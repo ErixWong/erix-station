@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# station-firewall-apply — 宿主侧把 portal reconciler 生成的 rules.v4 编进内核（issue #1163 Milestone C）
+#
+# 分工（deploy-contract.md §4.4 是模型的唯一真相）：
+#   · portal 侧（portal/src/firewall.js）**只生成**两个 own chain `STATION-INPUT` /
+#     `STATION-DOCKER-USER` 的定义与规则（iptables-restore 片段，**不含**跳转行）。
+#   · 本脚本**只负责应用**：确保 own chain 存在 → dry-run 校验 → 清 own chain → restore →
+#     把两个跳转（宿主 INPUT 流入 + Docker 转发）以「删旧插新」的方式挂上，跳转规则带标记 `station-fw`。
+#   · 本脚本**绝不**清空宿主/Docker 自己的链（INPUT / FORWARD / DOCKER-USER 本身），也不改任何
+#     链的默认策略：清场只发生在两个 own chain 里（它们是本平台专属，flush 才安全）。
+#
+# 幂等：同一份规则文件重复执行得到同一套规则（own chain 先清后写、跳转先删后插）。
+# fail-closed：规则文件缺失/读不到/为空、dry-run 失败、提交失败 ⇒ 写入「兜底 DROP」
+#   （把两个 FDE 池整体收紧，443 例外），并以非零码退出——宁可过度收紧，绝不回到放行态。
+#
+# 安装位置：/usr/local/bin/station-firewall-apply（mode 755，root 执行）。
+# 触发：systemd path unit（rules.v4 被改）+ docker.service drop-in 的 ExecStartPost
+#   （docker daemon 重启会清空 DOCKER-USER，靠它重放）+ 开机 station-firewall.service。
+#   安装步骤见同目录 README.md / README.zh.md。
+
+set -euo pipefail
+
+# —— 常量（口径来自 deploy-contract.md §4.4 / topology.md §6.1）——
+MARKER="station-fw"                          # 跳转规则的 comment 标记：删旧插新的判据，字面量不许改
+CHAIN_INPUT="STATION-INPUT"                  # 宿主本地服务面（被 INPUT 跳进来）
+CHAIN_DOCKER_USER="STATION-DOCKER-USER"      # 转发/发布面（被 DOCKER-USER 跳进来）
+POOL_DEFAULT="10.200.0.0/16"                 # 兜底 DROP 的覆盖范围（池段 ≠ 放行段，这里只用于「拒」）
+POOL_LARGE="10.201.0.0/16"
+DEFAULT_RULES_FILE="/docker/station-edge/firewall/rules.v4"
+ENV_FILE="/etc/default/station-firewall"     # 可选的开关落盘位置（systemd 单元里是 EnvironmentFile=-）
+
+log()  { printf '[station-firewall] %s\n' "$*"; }
+warn() { printf '[station-firewall] WARN: %s\n' "$*" >&2; }
+
+# —— 规则文件路径：环境变量优先，其次第一个参数，最后缺省值 ——
+RULES_FILE="${STATION_FIREWALL_RULES_FILE:-}"
+if [ -z "$RULES_FILE" ] && [ "$#" -ge 1 ]; then
+  RULES_FILE="$1"
+fi
+if [ -z "$RULES_FILE" ]; then
+  RULES_FILE="$DEFAULT_RULES_FILE"
+fi
+
+# —— 开关：FIREWALL_ENABLED=0 ⇒ 只打日志，不碰任何链（仅限无其它宿主服务的隔离开发机）——
+# 环境变量优先于 ENV_FILE：手工执行时「我在命令行上给了值」应当压过盘上的默认。
+ENABLED_FROM_ENV="${FIREWALL_ENABLED-}"
+if [ -r "$ENV_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+fi
+FIREWALL_ENABLED="${ENABLED_FROM_ENV:-${FIREWALL_ENABLED:-1}}"
+if [ "$FIREWALL_ENABLED" = "0" ]; then
+  log "firewall disabled (FIREWALL_ENABLED=0) — 未触碰任何链，exit 0"
+  exit 0
+fi
+
+# —— 依赖检查 ——
+if ! command -v iptables >/dev/null 2>&1; then
+  warn "iptables not found in PATH — 无法应用规则，exit 2"
+  exit 2
+fi
+if ! command -v iptables-restore >/dev/null 2>&1; then
+  warn "iptables-restore not found in PATH — 无法应用规则，exit 2"
+  exit 2
+fi
+# 期望 iptables-nft 后端（与 Docker 同一套；legacy 后端会和 Docker 的链分家）。
+# 不是致命错误：后端不匹配时仍然继续，但把话说明白，让验收的人自己判断。
+if ! iptables -V 2>/dev/null | grep -q 'nf_tables'; then
+  warn "iptables backend does not report nf_tables ('$(iptables -V 2>/dev/null || echo unknown)') — Docker 用 iptables-nft，legacy 后端下这些规则可能与 Docker 的链不在同一套里；继续执行"
+fi
+
+# —— 挂跳转：先按标记删掉所有旧跳转（不计数、删干净为止），再把新的插到链首 ——
+remove_jump() {
+  local hook="$1" target="$2"
+  # `iptables -C` 失败是**正常分支**（没有旧跳转 = 首次安装），所以放在 while 条件里，
+  # 而不是裸语句——set -e 不会因 while 条件为假而退出。
+  while iptables -C "$hook" -m comment --comment "$MARKER" -j "$target" 2>/dev/null; do
+    iptables -D "$hook" -m comment --comment "$MARKER" -j "$target"
+  done
+}
+
+install_jumps() {
+  remove_jump INPUT "$CHAIN_INPUT"
+  remove_jump DOCKER-USER "$CHAIN_DOCKER_USER"
+  iptables -I INPUT 1 -m comment --comment "$MARKER" -j "$CHAIN_INPUT"
+  iptables -I DOCKER-USER 1 -m comment --comment "$MARKER" -j "$CHAIN_DOCKER_USER"
+}
+
+ensure_own_chains() {
+  iptables -N "$CHAIN_INPUT" 2>/dev/null || true
+  iptables -N "$CHAIN_DOCKER_USER" 2>/dev/null || true
+}
+
+# —— 兜底 DROP（fail-closed）：规则文件缺失/校验失败/应用失败时写的最小收紧规则 ——
+# 形状（deploy-contract.md §4.4 ④）：两个 own chain 各自清空后写入——
+#   STATION-INPUT：放行回包；对两个池各一组「443 ACCEPT + 其余 DROP」（池整体收紧到宿主本地端口）。
+#   STATION-DOCKER-USER：放行回包；对两个池各一条 DNAT DROP（池整体收紧到发布/DNAT 路径）。
+# 兜底用的是**池段**（比期望态宽），这是「拒」的覆盖范围，与「pool range ≠ allow range」不冲突。
+apply_fallback_drop() {
+  local reason="$1"
+  warn "fallback DROP engaged: $reason"
+  ensure_own_chains
+  iptables -F "$CHAIN_INPUT"
+  iptables -F "$CHAIN_DOCKER_USER"
+  iptables -A "$CHAIN_INPUT" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  iptables -A "$CHAIN_DOCKER_USER" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  local pool
+  for pool in "$POOL_DEFAULT" "$POOL_LARGE"; do
+    iptables -A "$CHAIN_INPUT" -s "$pool" -p tcp --dport 443 -j ACCEPT
+    iptables -A "$CHAIN_INPUT" -s "$pool" -j DROP
+    iptables -A "$CHAIN_DOCKER_USER" -s "$pool" -m conntrack --ctstate DNAT -j DROP
+  done
+  install_jumps
+}
+
+# —— 流程 ——
+ensure_own_chains
+
+if [ ! -r "$RULES_FILE" ] || [ ! -s "$RULES_FILE" ]; then
+  apply_fallback_drop "rules file missing / unreadable / empty: $RULES_FILE"
+  log "fallback rules applied (over-tightened on purpose); rules file absent: $RULES_FILE"
+  exit 1
+fi
+
+# dry-run：先整表校验（--test 会回滚，不落进内核），失败不提交。
+if ! iptables-restore --test --noflush < "$RULES_FILE"; then
+  apply_fallback_drop "dry-run 'iptables-restore --test' rejected $RULES_FILE"
+  log "fallback rules applied; refusing to commit $RULES_FILE"
+  exit 1
+fi
+
+# 提交：只清这两个 own chain（**绝不**清空宿主 INPUT / FORWARD / Docker DOCKER-USER 本身），
+# 然后从文件重建。restore 用 --noflush：清场已由上面两条完成，不冲掉别人的链。
+if ! { iptables -F "$CHAIN_INPUT" && iptables -F "$CHAIN_DOCKER_USER" && iptables-restore --noflush < "$RULES_FILE"; }; then
+  apply_fallback_drop "committing $RULES_FILE failed"
+  log "fallback rules applied; commit of $RULES_FILE failed"
+  exit 1
+fi
+
+install_jumps
+
+rules_input="$(iptables -S "$CHAIN_INPUT" | wc -l)"
+rules_docker_user="$(iptables -S "$CHAIN_DOCKER_USER" | wc -l)"
+log "applied $RULES_FILE — chains: ${CHAIN_INPUT}=${rules_input} lines, ${CHAIN_DOCKER_USER}=${rules_docker_user} lines; jumps installed in INPUT / DOCKER-USER with comment ${MARKER}"
+exit 0

@@ -99,12 +99,14 @@
 | [`design/skill-snapshot.md`](design/skill-snapshot.md) | **平台技能快照与回滚**（#946 阶段 1–3）：技能从「镜像里 bundled + 用户空间可写」改为**平台持有的只读快照挂载**（宿主 `platform/skills` → 容器 `/run/erix/skills`，ro）+ 内容哈希指针，只允许平台审核发布的技能；本文讲落点与版本，市场契约看 [`design/capability-market.md`](design/capability-market.md) | ✅ |
 | [`design/skill-snapshot.zh.md`](design/skill-snapshot.zh.md) | **[`design/skill-snapshot.md`](design/skill-snapshot.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
 | [`../deploy/litellm/README.md`](../deploy/litellm/README.md) | LiteLLM 网关部署说明（#117）：模型目录与上游凭据的唯一事实源（`store_model_in_db: true`）、`--profile litellm` 才起、portal 的 LLM 腿经它路由、admin API 薄代理、镜像 pin（上游 release + digest）、建库与初始化步骤 | ✅ |
+| [`../deploy/firewall/README.md`](../deploy/firewall/README.md) | **宿主侧防火墙应用（issue #1163）**：apply 脚本 `station-firewall-apply`（dry-run → 只清两个 own chain → `iptables-restore --noflush` → 先删后插把 `station-fw` 跳转挂进 `INPUT` / `DOCKER-USER`）、systemd `station-firewall.service` / `station-firewall.path` 与 `docker.service` drop-in、`FIREWALL_ENABLED` 开关、fail-closed 兜底 DROP 的形状与退出码、安装步骤与手工验收命令 | ✅ |
 | [`../portal/README.md`](../portal/README.md) | portal 服务自述：零框架 `node:http` 的目录结构（`src/config.js` / `db.js` / `migrate.js` / `auth.js` / `http.js` / `cli.js`）、Vue SPA 产物注入 `static/app/` 的静态映射、前端构建与 `typecheck` / 单测命令 | ✅ |
 | [`../runner/README.md`](../runner/README.md) | runner 自述：容器内 `station-agentd` 与 `station-runner` worker 的职责切分（token 只在 agentd、全出站、事件批量上报）、进程模型与 UID 降权链（1000/1001/1002）、镜像构建命令、容器内环境变量 | ✅ |
 | [`assets/admin-console/README.md`](assets/admin-console/README.md) | 管理台证据截图的资产规矩：只放打码图、命名 `<issue 号>-<讲什么>.png`、引用一律用 `main` 上的地址、e2e 截图不入仓，附现存清单表 | ✅ |
 | [`README.zh.md`](README.zh.md) | 本文档地图的**中文镜像**：与英文版逐行同改（新增条目两边都要有），顶部是语言切换行 | ✅ 镜像（跟英文版走） |
 | [`../README.zh.md`](../README.zh.md) | 仓库门面 [`../README.md`](../README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 | [`../deploy/README.zh.md`](../deploy/README.zh.md) | 部署说明 [`../deploy/README.md`](../deploy/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
+| [`../deploy/firewall/README.zh.md`](../deploy/firewall/README.zh.md) | 宿主侧防火墙应用说明 [`../deploy/firewall/README.md`](../deploy/firewall/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 | [`../runner/README.zh.md`](../runner/README.zh.md) | runner 自述 [`../runner/README.md`](../runner/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 | [`../portal/README.zh.md`](../portal/README.zh.md) | portal 服务自述 [`../portal/README.md`](../portal/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 | [`assets/admin-console/README.zh.md`](assets/admin-console/README.zh.md) | 管理台证据截图的资产规矩 [`assets/admin-console/README.md`](assets/admin-console/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
