@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { runToolLoop } from 'erix-agent';
+import { foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS } from '../lib/fold-knobs.js';
 import {
   COMPACT_CONTEXT_KEYS,
   collectCompactContextProblems,
@@ -549,8 +550,12 @@ test('#440-K13c folding 旋钮被引擎**接受**的形态：省略 / undefined 
   // context 区间里写着 `assertCompactContext(…)` ⇒ 注入**真**校验器再求值（与 K1 同一姿势）。
   // ⚠ 先把解析结果落成具名变量：下面这几条形状断言要用它，不能只在对象字面量里内联一次就完事。
   const workerContext = new Function('assertCompactContext', `return {${ctxBlock[1]}}`)(assertCompactContext).context;
+  // 261214-29：区间里的两个值现在是变量（`TOOL_RESULT_TTL_ROUNDS` / `foldMinTokens`）⇒ 求值时注入
+  // 它们的真实来源（lib/fold-knobs.js），不是手抄常数。
   const workerFolding = {
-    ...new Function(`return {${ttlBlock[1]}}`)(),
+    ...new Function('TOOL_RESULT_TTL_ROUNDS', 'foldMinTokens', `return {${ttlBlock[1]}}`)(
+      TOOL_RESULT_TTL_ROUNDS, foldMinTokensFor(262144),
+    ),
     context: workerContext,
   };
   // **这条（context 内层形状）与下面那条（顶层键集合）是两张不同的嘴，都要留着**：

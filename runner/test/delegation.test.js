@@ -442,6 +442,13 @@ test('D9b 子的 run 配置：真 runId / parentRunId / 轮数 / 折叠策略与
   // 0.35.0（S1）起不再传 strategy：名字形态已删（上游 #898），缺省策略就是引擎内置 fold-llm，
   // 且自己造策略对象反而拿不到 foldLlmOptions（summarizer 在里面）。行为不变的等价性见 worker.js 同段注记。
   assert.deepEqual(cfg.folding.context, { keepRounds: 6 });
+  // 261214-28/29：子 run 以前**没传**这两个旋钮 ⇒ 落到引擎默认（ttl=2 / minTokens=4000）
+  // ⇒ 8 轮的子 run 第 2 轮读的文件第 4 轮就只剩占位符。现在与主 run 同源（lib/fold-knobs.js）。
+  assert.equal(cfg.folding.toolResultTtl, 12,
+    '子 run 必须显式传 toolResultTtl（缺了就是引擎默认 2 轮，8 轮预算下等于读一次就忘）');
+  // 没给 modelMetadata ⇒ 拿不到 context_window ⇒ 回退值（8000），不猜
+  assert.equal(cfg.folding.toolResultFoldMinTokens, 8000,
+    '没有 context_window 时按回退值 8000（见 lib/fold-knobs.js）');
   assert.equal(cfg.input.initialUserMessage, 't', '子的任务必须作为种子用户消息进去');
   assert.equal(Object.hasOwn(cfg, 'metadata'), false, '没给 modelMetadata / maxTokens ⇒ 整组缺席（不要写一个空对象上去）');
 
@@ -452,6 +459,9 @@ test('D9b 子的 run 配置：真 runId / parentRunId / 轮数 / 折叠策略与
     engineResult: { finalText: 'x' },
   });
   await h2.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  // 261214-29：给了 context_window ⇒ 尺寸阈值按比例算（262144 / 16 = 16384）
+  assert.equal(h2.engine.calls[0].config.folding.toolResultFoldMinTokens, 16384,
+    '子 run 的尺寸阈值必须按它自己的 context_window 比例算');
   assert.deepEqual(h2.engine.calls[0].config.metadata.modelMetadata,
     { contextWindowTokens: 262_144, maxOutputTokens: 32_768 });
   assert.equal(h2.engine.calls[0].config.tuning.maxTokens, 32_768);

@@ -49,6 +49,7 @@ import { createShellTools } from './lib/shell-tools.js';
 import { isReviewOnly, filterReviewExecutors, filterReviewSchemas } from './lib/review-tools.js';
 import { replyLocaleSection } from './lib/reply-locale.js'; // issue #1031：账号语言偏好 ⇒ 强制回复语言（纯函数，见该文件）
 import { renderRunContextSection } from './lib/run-context.js'; // 决策者 2026-12-14：把「本次 run 在哪个 folder」写进 system
+import { foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS } from './lib/fold-knobs.js'; // 261214-29：折叠旋钮按上下文窗口比例算（主 run 与子 run 同源）
 import { createNotesTools } from './lib/notes-tools.js';
 import { createFoldNoteSink } from './lib/fold-notes.js';
 import { engineDiagnosticNotice, summarizerFailureNotice, maxRoundsCapNotice } from './lib/engine-notices.js';
@@ -862,6 +863,8 @@ async function startRun(msg) {
   // 本处不传 probe 则守卫失效（小窗口元数据会把每个 run 炸死），所以**必须传**（源码级锁：
   // runner/test/model-metadata.test.js）。
   const engineModelMetadata = resolveModelMetadata(msg.models, { computeBudget });
+  // 261214-29：尺寸阈值按上下文窗口比例算（见 lib/fold-knobs.js 头注）。
+  const foldMinTokens = foldMinTokensFor(engineModelMetadata?.context_window);
   if (engineModelMetadata?.clamped) {
     // 填错元数据的模型行照跑，但必须留痕：走现成 IPC LOG（**不新增事件类型**，否则污染用户可见事件流）。
     sendIpc(process, {
@@ -1630,8 +1633,8 @@ async function startRun(msg) {
           //   714 行带中文注释的源码约 10–15k tokens，原来正好卡在 8000 上被折走）。
           //   ⚠ 这仍是**待验证的裁定**（要量 input 曲线 / 策略层触发次数 / 重复 readFile）；若量出来更贵，
           //   下一步是把 toolResultTtl 设成 0（关掉 TTL 层，把预算压力交给策略层），回退 = 改回这两行。
-          toolResultTtl: 12,
-          toolResultFoldMinTokens: 30000,
+          toolResultTtl: TOOL_RESULT_TTL_ROUNDS,
+          toolResultFoldMinTokens: foldMinTokens,
           /* #440:ttl-knobs:end */
         },
         run: {
