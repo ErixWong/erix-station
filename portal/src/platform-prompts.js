@@ -247,19 +247,15 @@ export const SAVE_SQL = `WITH snap AS (
                WHEN $1 = 'agents_md_override' THEN COALESCE(s.agents_md_override, '')
                ELSE COALESCE(s.title_prompt, '') END AS prev_text
      FROM (SELECT 1 AS one) AS d LEFT JOIN snap AS s ON TRUE
- ), gate AS (
-   SELECT nxt.*,
-          CASE WHEN $1 = 'title_prompt' THEN 0::bigint
-               ELSE (CASE WHEN nxt.override <> '' THEN octet_length(nxt.override) ELSE $4::bigint END)
-                    + (CASE WHEN nxt.addendum <> '' THEN $5::bigint + octet_length(nxt.addendum) ELSE 0::bigint END)
-                    + $6::bigint
-          END AS rendered_bytes
-     FROM nxt
- ), upd AS (
-   INSERT INTO platform_prompts (id, agents_md_addendum, agents_md_override, title_prompt, updated_at, updated_by)
-   SELECT 1, addendum, override, title_prompt, now(), $3::uuid
-     FROM gate
-    WHERE rendered_bytes <= $7::bigint
+   ), gate AS (
+    SELECT nxt.*,
+           $4::bigint AS rendered_tokens
+      FROM nxt
+  ), upd AS (
+    INSERT INTO platform_prompts (id, agents_md_addendum, agents_md_override, title_prompt, updated_at, updated_by)
+    SELECT 1, addendum, override, title_prompt, now(), $3::uuid
+      FROM gate
+     WHERE gate.rendered_tokens <= $5::bigint
    ON CONFLICT (id) DO UPDATE
       SET agents_md_addendum = EXCLUDED.agents_md_addendum,
           agents_md_override = EXCLUDED.agents_md_override,
@@ -269,7 +265,7 @@ export const SAVE_SQL = `WITH snap AS (
    RETURNING agents_md_addendum, agents_md_override, title_prompt, updated_at, updated_by
  ), aud AS (
    INSERT INTO audit_log (actor_id, action, target, details)
-   SELECT $3::uuid, $8::text, $9::text, jsonb_build_object(
+   SELECT $3::uuid, $6::text, $7::text, jsonb_build_object(
             'field', $1::text,
             'text_bytes', octet_length($2::text),
             'text_sha256', encode(sha256(convert_to($2::text, 'UTF8')), 'hex'),
@@ -279,7 +275,7 @@ export const SAVE_SQL = `WITH snap AS (
    RETURNING 1 AS audit_row
  )
 SELECT (SELECT count(*) FROM upd)::int AS written,
-       gate.rendered_bytes::int AS rendered_bytes,
+       gate.rendered_tokens::int AS rendered_tokens,
        (SELECT count(*) FROM aud)::int AS audit_rows,
        gate.prev_text,
        upd.agents_md_addendum, upd.agents_md_override, upd.title_prompt,
@@ -467,14 +463,15 @@ export async function resolveEffectiveTitlePrompt({ pool, userId, log, timeoutMs
 
 /** 管理台 DTO（契约 §6 那个形状；键名 camelCase）。`reason` 是 additive 的排障位。 */
 export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' }) {
-  // ★ `__budget` 是**写侧闸要用那份**（标识行按最长合法工位名），不是下面预览那一份：
-  //   单测要钉的是「送进 SQL 的常量是哪一份」，拿预览那份当 `__budget` 就把这件事自证了。
-  const budget = agentsMdGateRenderBudget();
-  // 下面三份文本/字节是**给人看的预览** ⇒ 用示例名 `example`（契约 §6）；与写侧闸用哪份预算是两件事。
+  // 下面几份文本/字节是**给人看的预览** ⇒ 用示例名 `example`（契约 §6）；与写侧 token 闸是两件事。
   const effectiveText = renderHomeAgentsMd({
     fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, addendum: resolved.addendum, override: resolved.override, locale,
   });
   const templateText = renderHomeAgentsMd({ fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, locale });
+  // 本次注入的那段正文（= 管理台框里的内容）：有覆写就是覆写，否则内置按语言选。token 展示用它。
+  const agentsMdBody = resolved.override !== ''
+    ? String(resolved.override)
+    : (locale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY);
   return {
     addendum: {
       text: resolved.addendum,
@@ -488,9 +485,7 @@ export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' })
       //   `body` = 本次注入的正文（有覆写就是覆写，否则内置按语言选）；
       //   `defaultBody` = 内置默认正文（「填入默认值」按钮用；与 body 相同 ⇒ 当前就是默认）。
       // 追加段 `addendum` 仍在 DTO 里（老调用点/单测还在读），但它**不再进 prompt**，管理台也不再给框。
-      body: resolved.override !== ''
-        ? String(resolved.override)
-        : (locale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY),
+      body: agentsMdBody,
       defaultBody: locale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY,
       isOverridden: resolved.override !== '',
       isDefault: resolved.override === '',
@@ -499,7 +494,10 @@ export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' })
       effectiveBytes: utf8Bytes(effectiveText),
       effectiveText,
       maxBytes: OVERRIDE_MAX_BYTES,
-      renderedLimitBytes: AGENTS_MD_INJECT_MAX_BYTES,
+      // token 口径（261214-26）：当前注入正文 tokens / 最坏情况内置模板 tokens / 上限 tokens。
+      bodyTokens: agentsMdBodyInjectTokens(agentsMdBody),
+      templateTokens: agentsMdTemplateWorstTokens(),
+      renderedLimitTokens: AGENTS_MD_INJECT_MAX_TOKENS,
     },
     titlePrompt: {
       text: resolved.titlePrompt,
@@ -518,7 +516,6 @@ export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' })
     updatedAt: isoOrNull(row?.updated_by == null ? null : row.updated_at ?? null),
     updatedBy: row?.updated_by ?? null,
     reason: resolved.reason ?? null,
-    __budget: budget, // 不参与响应（`buildDtoForResponse` 会剔掉）；就是写侧闸要送进 SQL 的那份算术
   };
 }
 
@@ -570,11 +567,11 @@ function cleanTextField(fieldKey, body) {
  * 渲染超限那一档的 `details`（**只有一处**拼这个形状：JS 预闸与 SQL 闸共用 ⇒ 两条路报出的错逐字同形）。
  * 契约 §6：`details = {field, max_bytes}`，渲染超限再带 `{rendered_bytes, render_limit_bytes}`。
  */
-function renderLimitDetails(spec, renderedBytes) {
+function renderLimitDetails(spec, renderedTokens) {
   return {
     max_bytes: spec.maxBytes,
-    rendered_bytes: renderedBytes,
-    render_limit_bytes: AGENTS_MD_INJECT_MAX_BYTES,
+    rendered_tokens: renderedTokens,
+    render_limit_tokens: AGENTS_MD_INJECT_MAX_TOKENS,
   };
 }
 
@@ -592,12 +589,12 @@ function renderLimitDetails(spec, renderedBytes) {
  *     一道图「并发下也不越线」。
  * 读不到（表不存在 / 无行 / 超时）⇒ 两列都当 `''`，不拦也不抛 ⇒ 交给 SQL 闸与后面的保存流程。
  */
-async function renderedBytesIfSaved({ pool, spec, value, budget, log }) {
+async function gateTokensIfSaved({ pool, spec, value, log }) {
   const { row } = await readRow({ pool, log });
   const text = (v) => (typeof v === 'string' ? v : '');
-  const addendum = spec.column === 'agents_md_addendum' ? value : text(row?.agents_md_addendum);
+  // 注入正文 = `override || 内置模板`：只有覆写列进闸（追加段不进 prompt ⇒ 不影响 token）。
   const override = spec.column === 'agents_md_override' ? value : text(row?.agents_md_override);
-  return agentsMdRenderedBytes(budget, { addendum, override });
+  return agentsMdGateRenderTokens(override);
 }
 
 /**
@@ -647,32 +644,29 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   const spec = PROMPT_FIELDS[field];
   if (!spec) fail('field', `未知字段：${String(field)}（只支持 addendum / agentsMd / titlePrompt）`, undefined, `unknown field: ${String(field)} (only addendum / agentsMd / titlePrompt are supported)`);
   const value = cleanTextField(field, { text });
-  // ★ 写侧闸按**最坏情况**算（评审 F2）：标识行取最长合法工位名（长度从 `FDE_NAME_RE` 导出），
-  //   不是 DTO 预览那个 `example`——否则 8192 这个字段上限会放过「示例名装得下、真工位名装不下」
-  //   那一档输入，而超那一档的后果是注入侧静默截断（写侧闸存在的全部理由）。
-  //   DTO 的 `effectiveText`/`templateBytes` 仍然按 `example` 渲染（那是预览，契约 §6）。
-  const budget = agentsMdGateRenderBudget();
-  // 闸一（JS 预闸，**写之前**）：只有参与渲染的两格需要（`title_prompt` 不进 `AGENTS.md` ⇒ 不多一次读）。
+  // ★ 写侧 token 闸按**最坏情况**算：注入正文 = `override || 内置模板`，模板取中 / 英 token 更大的一份
+  //   （见 `agentsMdGateRenderTokens`）；追加段与标识行都不进 prompt ⇒ 不进这道闸（261214-26）。
+  //   DTO 的 `effectiveText`/`templateBytes` 仍是字节预览（契约 §6），与这道 token 闸是两件事。
+  // 闸一（JS 预闸，**写之前**）：只有参与渲染的两格需要（`title_prompt` 不进注入正文 ⇒ 不多一次读）。
+  let gateTokens = 0;
   if (spec.renders) {
-    const preRendered = await renderedBytesIfSaved({ pool, spec, value, budget, log });
-    if (preRendered > AGENTS_MD_INJECT_MAX_BYTES) {
+    gateTokens = await gateTokensIfSaved({ pool, spec, value, log });
+    if (gateTokens > AGENTS_MD_INJECT_MAX_TOKENS) {
       fail('text',
-        `渲染后的整份 ~/AGENTS.md 超过注入上限 ${AGENTS_MD_INJECT_MAX_BYTES} 字节`
-        + `（本次 ${preRendered}）`
-        + '——追加段/覆写文会与内置模板争这 16 KiB，超限会被注入侧静默截断'
+        `注入正文超过 token 上限 ${AGENTS_MD_INJECT_MAX_TOKENS} tokens（本次 ${gateTokens} tokens）`
+        + '——注入正文 = 覆写文或内置模板（按最坏情况中 / 英取大），追加段与标识行不进 prompt、不进这道闸'
         + '（已拒，**未写库**）',
-        renderLimitDetails(spec, preRendered),
-        `the rendered ~/AGENTS.md exceeds the injection limit of ${AGENTS_MD_INJECT_MAX_BYTES} bytes (this attempt: ${preRendered})`
-        + ' — the addendum/override text competes with the built-in template for this 16 KiB;'
-        + ' over the limit it would be silently truncated by the injector (rejected, **not written to the DB**)');
+        renderLimitDetails(spec, gateTokens),
+        `the injected prompt body exceeds the ${AGENTS_MD_INJECT_MAX_TOKENS} token limit (this attempt: ${gateTokens} tokens)`
+        + ' — the injected body is the override or the built-in template (worst case across zh / en);'
+        + ' the addendum and the identity line are not injected and not counted here (rejected, **not written to the DB**)');
     }
   }
   let row;
   try {
     const written = await pool.query(SAVE_SQL, [
       spec.column, value, actorId,
-      budget.templateBytes, budget.addendumOverheadBytes, budget.identityTailBytes,
-      AGENTS_MD_INJECT_MAX_BYTES,
+      gateTokens, AGENTS_MD_INJECT_MAX_TOKENS,
       AUDIT_ACTION, AUDIT_TARGET,
     ]);
     row = written?.rows?.[0] ?? null;
@@ -690,17 +684,17 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
       en: 'failed to save the prompt (the database rejected this statement; see the portal log for the reason)',
     });
   }
-  const renderedBytes = Number(row?.rendered_bytes ?? 0);
+  const renderedTokens = Number(row?.rendered_tokens ?? 0);
   if (Number(row?.written) !== 1) {
     // 闸二（SQL 闸）：预闸之后、写入之前对面那一列被人改了（TOCTOU）⇒ 那条语句**一格没写**
     // （喂给 INSERT 的 SELECT 出 0 行），审计也是 0 行。报的错误与预闸逐字同形。
     fail('text',
-      `渲染后的整份 ~/AGENTS.md 超过注入上限 ${AGENTS_MD_INJECT_MAX_BYTES} 字节（本次 ${renderedBytes}）`
-      + '——追加段/覆写文会与内置模板争这 16 KiB，超限会被注入侧静默截断',
-      renderLimitDetails(spec, renderedBytes),
-      `the rendered ~/AGENTS.md exceeds the injection limit of ${AGENTS_MD_INJECT_MAX_BYTES} bytes (this attempt: ${renderedBytes})`
-      + ' — the addendum/override text competes with the built-in template for this 16 KiB;'
-      + ' over the limit it would be silently truncated by the injector');
+      `注入正文超过 token 上限 ${AGENTS_MD_INJECT_MAX_TOKENS} tokens（本次 ${renderedTokens} tokens）`
+      + '——注入正文 = 覆写文或内置模板（按最坏情况中 / 英取大），追加段与标识行不进 prompt、不进这道闸',
+      renderLimitDetails(spec, renderedTokens),
+      `the injected prompt body exceeds the ${AGENTS_MD_INJECT_MAX_TOKENS} token limit (this attempt: ${renderedTokens} tokens)`
+      + ' — the injected body is the override or the built-in template (worst case across zh / en);'
+      + ' the addendum and the identity line are not injected and not counted here');
   }
   if (Number(row?.audit_rows) !== 1) {
     // 理论上到不了：`aud` 与 `upd` 在同一条语句里同生共死。留着是因为它正是这条语句存在的理由。
@@ -716,5 +710,5 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   const materializeEnqueued = spec.materialize
     ? await enqueueMaterializeForAllFdes({ pool, log })
     : 0;
-  return { prompts: dto, materializeEnqueued, renderedBytes };
+  return { prompts: dto, materializeEnqueued, renderedTokens };
 }
