@@ -115,7 +115,7 @@ node scripts/seed-platform-skills.mjs --src <dir> --root <userSpaceRoot>/<fde>/p
 
 - **C1**（用户/项目通道关闭）：`runner/test/skills-channel.test.js`「用户/项目通道关闭」+「反证」两格
   （单元级）；真机版从 run 的工具清单/日志断言。
-- **C2**（平台快照里的技能可见）：`skill-snapshot.test.js` 装配 + `skills-channel.test.js` github 种子。
-- **C3**（切 active 下次 run 生效、容器不重建）：`skill-snapshot.test.js`「切 active ⇒ activeSnapshotDir 跟变」
+- **C2**（平台快照里的技能可见）：`portal/test/skill-snapshot.test.js` 装配 + `skills-channel.test.js` github 种子。
+- **C3**（切 active 下次 run 生效、容器不重建）：`portal/test/skill-snapshot.test.js`「切 active ⇒ activeSnapshotDir 跟变」
   + 真机 `docker inspect` `State.StartedAt` 不变。
 - **C4**（变异自证）：去掉 worker 的 `skillsDir` 行 ⇒ `skills-channel.test.js`「源契约」格红 + 真机 C1 红。

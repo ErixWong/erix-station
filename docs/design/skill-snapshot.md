@@ -105,7 +105,7 @@ node scripts/seed-platform-skills.mjs --src <dir> --root <userSpaceRoot>/<fde>/p
 ## 6. Criterion mapping
 
 - **C1** (the user/project channels are closed): `runner/test/skills-channel.test.js`, the two cases 「用户/项目通道关闭」 + 「反证」 (the verbatim Chinese test names: "user/project channels closed" + "counter-evidence", unit level); the on-machine version asserts from the run's tool inventory / logs.
-- **C2** (skills in the platform snapshot are visible): `skill-snapshot.test.js` assembly + the `skills-channel.test.js` github seed (verbatim Chinese test name 「github 种子」).
-- **C3** (switching active takes effect on the next run, container not rebuilt): `skill-snapshot.test.js` 「切 active ⇒ activeSnapshotDir 跟变」 (a citation of the test "switch active.json ⇒ activeSnapshotDir follows", verbatim Chinese)
+- **C2** (skills in the platform snapshot are visible): `portal/test/skill-snapshot.test.js` assembly + the `skills-channel.test.js` github seed (verbatim Chinese test name 「github 种子」).
+- **C3** (switching active takes effect on the next run, container not rebuilt): `portal/test/skill-snapshot.test.js` 「切 active ⇒ activeSnapshotDir 跟变」 (a citation of the test "switch active.json ⇒ activeSnapshotDir follows", verbatim Chinese)
   + the on-machine `docker inspect` `State.StartedAt` unchanged.
 - **C4** (mutation self-proof): remove the worker's `skillsDir` line ⇒ the 「源契约」 case (verbatim Chinese test name, "source contract") in `skills-channel.test.js` goes red + the on-machine C1 goes red.
