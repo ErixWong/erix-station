@@ -176,6 +176,8 @@ Traefik 侧对应配置：`certificatesResolvers.le.acme.dnsChallenge`，凭据�
 - **不得阻断容器出网 NAT 与 DNS**：容器默认出网（MASQUERADE）与跨 bridge 直接转发已由 Docker 自身规则 / DOCKER-ISOLATION 处理；上面的规则只**额外收紧** FDE 子网的 publish/DNAT 路径，默认策略保持 RETURN（落回 Docker 规则）。容器 DNS 是 netns 内 `127.0.0.11`（Docker 内嵌 DNS），**不经宿主 INPUT**，天然不受影响；若某容器显式改用外部 resolver（如网关 `.1` 或公网 DNS），需在 INPUT 放行对应 UDP/TCP 53（否则保持 `127.0.0.11` 默认）。
 - **规则持久化**：INPUT 链**不被 Docker 管理**（Docker 只管 FORWARD/DOCKER-USER 与 NAT 链）；DOCKER-USER 链在 Docker daemon 重启时会**重建并清空自定义规则**。两者都需在 **host 重启 / docker daemon reload 后重新应用**——用 systemd unit（`After=docker.service`）或 portal reconciler 启动钩子，从 `fde_networks` 全量生成并 `iptables-restore`/逐条下发。
 
+> **状态（issue #1163 Milestone B）**：本模型的**规则生成**侧已落地——portal reconciler（`portal/src/firewall.js`）从 `fde_networks` 的精确 CIDR（仅受限用户）生成上面两个 own chain `STATION-INPUT` / `STATION-DOCKER-USER`，以 `iptables-restore` 片段 `rules.v4`（权限 600）写到 compose 挂载的 `/etc/traefik/firewall`，只在内容变化时重写、每拍 `utimes` 触发宿主 path unit 重放。**宿主 apply**——INPUT / DOCKER-USER 的**跳转行**、`iptables-restore` 调用与 systemd unit——仍待 **Milestone C**，故 Milestone B 下 portal 产出规则，但平台尚未把它们编进内核。
+
 **验收矩阵（目标环境实测，逐项打勾）**：
 
 | 用例 | 期望 |
@@ -300,9 +302,10 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `LITELLM_DB_USER` / `LITELLM_DB_PASSWORD` | 独立 LiteLLM 数据库角色；新建 DB 数据目录时由 `deploy/db-init/01-litellm.sh` 创建角色与库；容器 `DATABASE_URL` 指向 `station-db:5432/litellm`，不得复用 portal 的 DB 角色 | `litellm` / 独立随机值 |
 | `DATABASE_URL`（LiteLLM 容器） | Compose 内部构造的 PostgreSQL URL，连接 `station-db` 上的 `litellm` 数据库 | `postgresql://litellm:…@station-db:5432/litellm` |
 | `COOKIE_PROFILE` | 平台规范固定（portal.md §2.5 已声明的同步点，本节落地） | `prod`（→ `__Host-fde_session` + `Secure=true`）\| `dev-http`（→ `fde_session_dev` + `Secure=false`，**仅限 HTTP 部署/联调**（无 `Secure` ⇒ 拿不到 `__Host-` 前缀，cookie 被看到即会话被冒用；2026-10-10 首次部署按决策者口径用于私有网 http 部署，代价与 https 两条路线见 #234）） |
-| `FIREWALL_ENABLED` | 平台规范固定（topology.md §6.1 / deploy-contract.md）；⚠ **未落地**（仓库里零读者 ⇒ §10.7 类 II） | `1`（生产恒 `1`；`0` 仅限无其它宿主服务的隔离开发机——关闭即放弃「FDE→宿主其它端口」收紧） |
+| `FIREWALL_ENABLED` | 平台规范固定（topology.md §6.1 / deploy-contract.md）；**规则生成已落地**（issue #1163 Milestone B）：`portal/src/firewall.js` reconciler + `config.js` 读它（`strictBoolEnv`）；宿主 apply（`iptables-restore` / systemd）仍待 Milestone C | `1`（生产恒 `1`；`0` 仅限无其它宿主服务的隔离开发机——关闭即放弃「FDE→宿主其它端口」收紧） |
 | `TRAEFIK_CONFIG_DIR` | 平台规范固定（deploy-contract.md；由 `DATA_ROOT` 派生）；⚠ **台账名且未落地**（⇒ §10.7） | `/docker/station-edge/`（静态 `traefik.yml` + `dynamic/` 目录 + `acme.json` + `logs/` + `firewall/` 规则文件） |
-| `FIREWALL_RULES_PATH` | 平台规范固定（deploy-contract.md；由 `TRAEFIK_CONFIG_DIR` 派生）；⚠ **未落地**：写 `rules.v4` 的代码与 compose 挂载都还没有（⇒ §10.7 类 II） | `/docker/station-edge/firewall/`（规则文件 `rules.v4`，权限 **600**） |
+| `FIREWALL_RULES_DIR` / `FIREWALL_RULES_DIR_HOST` | **账本名 `FIREWALL_RULES_PATH` 的实现侧名字**（deploy-contract.md §2.2 ③ / §4.4）；**规则生成已落地**（issue #1163 Milestone B）：portal reconciler 把 `rules.v4`（权限 **600**）写进 `FIREWALL_RULES_DIR`（容器内路径，固定 `/etc/traefik/firewall`），compose 把宿主目录 `FIREWALL_RULES_DIR_HOST` 挂到它（`${FIREWALL_RULES_DIR_HOST:-./traefik/firewall}`） | 容器内 `/etc/traefik/firewall`（规则文件 `rules.v4`，权限 **600**）；宿主侧默认 `./traefik/firewall` |
+| `FIREWALL_INTRANET_CIDRS` | **受限用户**（`internet_access_enabled=false`）仍允许访问的内网目标 CIDR（逗号分隔）；**留空 = 受限用户除宿主 Traefik/DNS 外无转发目标**；按公司内网实际网段配置；值不进仓库（issue #1163） | 留空 |
 | `DB_DATA_DIR` | ⚠ **台账名，实现里没有这个 env**（词边界：compose 0 / 代码 0）——pg 数据目录的宿主 bind source 实叫 `STATION_DB_DIR`（⇒ §10.6 类 D） | `/docker/station-db/`（pg data；见 §6） |
 | `ERIX_USERSPACE_ROOT` | portal 运行时环境变量：用户空间根（portal **容器内路径**，固定 `/srv/erix/users`，与宿主 bind mount 同路径，user-space §2.2） | 平台规范固定 | `/srv/erix/users` |
 | `ERIX_USERSPACE_ROOT_HOST` | compose 插值：宿主用户空间根路径（默认 `/srv/erix/users`；开发期可指向临时目录隔离，结构不变） | 平台规范固定 + 开发期隔离 | `/srv/erix/users` |
@@ -522,7 +525,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | 项 | 本文位置 | 现验判据（命令） | 现状 |
 |---|---|---|---|
 | ACME / DNS-01 自动签发（`ACME_EMAIL`、`DNS_PROVIDER` + API token） | §2、§10、附录 A | `grep -n "certificatesResolvers\|acme" deploy/traefik/traefik.yml deploy/docker-compose.yml` ⇒ 只有 compose `:413` 那句「开发期无 acme.json」的注释 | ❌ **未落地**：本仓没有 `certificatesResolvers` 段，已落地的只有「证书由运维手放 + portal `tlsassets` 物化 `dynamic/tls.yml`」（§2 的 2026-11-05 修订已记，本行只补判据） |
-| 分层防火墙（`FIREWALL_ENABLED`、`FIREWALL_RULES_PATH`/`rules.v4`） | §5.3、§10 | `grep -rn "firewall\|rules\.v4\|nft" deploy/docker-compose.yml deploy/traefik/traefik.yml portal/src runner` ⇒ **0 命中** | ❌ **未落地**：§5.3 是**模型**（规则怎么生成），仓库里既没有写 `rules.v4` 的代码，compose 也没挂 `firewall/` 目录；deploy-contract §2.2 的 portal 卷 ③ 也标着「接入防火墙时启用」⇒ 部署时要按 §5.3 手工落规则，平台不会替你落 |
+| 分层防火墙（`FIREWALL_ENABLED`、`FIREWALL_RULES_DIR`/`rules.v4`） | §5.3、§10 | `grep -rn "firewall\|rules\.v4" deploy/docker-compose.yml portal/src/firewall.js portal/src/config.js` ⇒ 有命中（reconciler 写 `rules.v4`；compose 挂 `/etc/traefik/firewall`） | ⚠ **规则生成已落地**（issue #1163 Milestone B）：§5.3 不再只是模型——`portal/src/firewall.js` 从 `fde_networks` 的精确 CIDR 生成 `rules.v4` 写到 compose 挂载的 `/etc/traefik/firewall`（权限 600），deploy-contract §2.2 的 portal 卷 ③ 已挂载。**宿主 apply**（`iptables-restore` + INPUT/DOCKER-USER 跳转行 + systemd path unit）仍待 **Milestone C** ⇒ 平台替你写规则，但尚未编进内核 |
 
 | Traefik 静态配置目录可换（`TRAEFIK_CONFIG_DIR`） | §10 | `grep -rn "TRAEFIK_CONFIG_DIR" deploy portal runner` ⇒ **0** | **未落地**：静态配置是**单文件** bind（`${TRAEFIK_STATIC_HOST:-./traefik/traefik.yml}` → `/etc/traefik/traefik.yml`），不是「目录可换」 |
 > 两类的共同纪律：**条目留着**（它们是「欠的账」，删了就等于账没了），但**取值列不许写成已落地的事实**；要推进就另单做，不许拿「本表已有这一行」当现状。
