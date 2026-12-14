@@ -982,7 +982,10 @@ test('F1（Round B 评审）：syncFdeLlmBindingOnOnboard（真实函数）resto
       return { data: [{
         model_name: 'deepseek-flash',
         litellm_params: { model: 'deepseek-flash', litellm_credential_name: 'deepseek' },
-        model_info: { id: 'deepseek-flash', type: 'text', tool_calling: true },
+        // issue #1174：四价齐全才可绑定（价目表命中形状）。
+        model_info: { id: 'deepseek-flash', type: 'text', tool_calling: true,
+          input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+          cache_read_input_token_cost: 0.0000001, cache_creation_input_token_cost: 0 },
       }] };
     },
     async createUser() { return { user_id: 'gateway-user-alice' }; },

@@ -182,8 +182,16 @@ function pricingOverrideFields(model) {
   return Array.isArray(overrides) ? overrides : [];
 }
 
+/** The four cost fields the portal manages end to end (issue #1174). */
+const PRICING_COST_FIELDS = Object.freeze([
+  'input_cost_per_token',
+  'output_cost_per_token',
+  'cache_read_input_token_cost',
+  'cache_creation_input_token_cost',
+]);
+
 /**
- * Custom per-model pricing (issue #164).
+ * Custom per-model pricing (issue #164, cache rates added in issue #1174).
  *
  * LiteLLM v1.103.2 resolves cost by model name against its built-in cost map; a custom
  * catalog name is not in that map, so the virtual key's `spend` stays 0. The authoritative
@@ -193,24 +201,62 @@ function pricingOverrideFields(model) {
  * `pricing_configured` is true only when both per-token rates are known, because LiteLLM
  * needs both to bill a request completely. When false the caller must surface it explicitly
  * instead of letting usage silently record 0.
+ *
+ * issue #1174 — cache rates. LiteLLM v1.103.2 resolves a model's cost from `litellm_params`
+ * alone once **any** explicit pricing field is set (custom pricing): the built-in cost map is
+ * then bypassed, and a cache field that was never set is billed at the **full input rate**
+ * (measured on dev with cache read/creation tokens). That fallback is not "configured": it is
+ * silently wrong money. So each of the four rates carries a provenance in `pricing_sources`:
+ *   * `override`        — written into `litellm_params` (or listed in `model_info.pricing_overrides`)
+ *   * `cost_map`        — no custom pricing in effect, value read from the built-in cost map
+ *   * `fallback_input`  — LiteLLM actually bills this at the effective input rate (custom pricing
+ *                         in effect with the cache field unset, or a cost-map hit with no cache row)
+ *   * `none`            — not even the input rate is available
+ * `cache_pricing_configured` is true only when both cache rates are `override`/`cost_map`, and
+ * `toModel().available` demands all four rates — an incompletely priced model must not be bindable.
  */
 function modelPricing(model) {
   const params = model?.litellm_params ?? {};
   const info = model?.model_info ?? {};
-  const explicitInput = costOrNull(params.input_cost_per_token);
-  const explicitOutput = costOrNull(params.output_cost_per_token);
   const overrides = pricingOverrideFields(model);
-  const overrideInput = explicitInput ?? (overrides.includes('input_cost_per_token') ? costOrNull(info.input_cost_per_token) : null);
-  const overrideOutput = explicitOutput ?? (overrides.includes('output_cost_per_token') ? costOrNull(info.output_cost_per_token) : null);
-  const input = overrideInput ?? costOrNull(info.input_cost_per_token);
-  const output = overrideOutput ?? costOrNull(info.output_cost_per_token);
-  const hasOverride = overrideInput !== null || overrideOutput !== null;
-  const hasCostMap = costOrNull(info.input_cost_per_token) !== null || costOrNull(info.output_cost_per_token) !== null;
+  // Explicit override wins per field: `litellm_params` first, then `model_info` when the server
+  // listed the field in `pricing_overrides` (the mirror of a params value we could not read back).
+  const override = {};
+  const catalog = {};
+  for (const field of PRICING_COST_FIELDS) {
+    const explicit = costOrNull(params[field]);
+    override[field] = explicit ?? (overrides.includes(field) ? costOrNull(info[field]) : null);
+    catalog[field] = costOrNull(info[field]);
+  }
+  const hasOverride = PRICING_COST_FIELDS.some((field) => override[field] !== null);
+  // A cost map row may hold only cache rates; counting it keeps `pricing_source` honest.
+  const hasCostMap = PRICING_COST_FIELDS.some((field) => catalog[field] !== null);
+  const input = override.input_cost_per_token ?? catalog.input_cost_per_token;
+  const output = override.output_cost_per_token ?? catalog.output_cost_per_token;
+  const sources = {};
+  for (const field of ['input_cost_per_token', 'output_cost_per_token']) {
+    sources[field] = override[field] !== null ? 'override' : (catalog[field] !== null ? 'cost_map' : 'none');
+  }
+  for (const field of ['cache_read_input_token_cost', 'cache_creation_input_token_cost']) {
+    // Under custom pricing LiteLLM never consults the cost map for this model, so an unset cache
+    // field resolves to the input rate no matter what `model_info` displays (that value is a
+    // catalog display artefact, not what gets billed) — hence `hasOverride` is checked first.
+    if (override[field] !== null) sources[field] = 'override';
+    else if (hasOverride) sources[field] = input === null ? 'none' : 'fallback_input';
+    else if (catalog[field] !== null) sources[field] = 'cost_map';
+    else sources[field] = input === null ? 'none' : 'fallback_input';
+  }
+  const cacheRate = (field) => override[field] ?? (hasOverride ? input : (catalog[field] ?? input));
+  const configured = (field) => sources[field] === 'override' || sources[field] === 'cost_map';
   return {
     input_cost_per_token: input,
     output_cost_per_token: output,
+    cache_read_input_token_cost: cacheRate('cache_read_input_token_cost'),
+    cache_creation_input_token_cost: cacheRate('cache_creation_input_token_cost'),
     pricing_configured: input !== null && output !== null,
     pricing_source: hasOverride ? 'override' : (hasCostMap ? 'cost_map' : 'none'),
+    pricing_sources: sources,
+    cache_pricing_configured: configured('cache_read_input_token_cost') && configured('cache_creation_input_token_cost'),
   };
 }
 
@@ -269,6 +315,7 @@ function toModel(model) {
   // 口径沿用切片 1 那一行（`model_info.context_window` 优先，历史值可能落在 `metadata.context_window`）
   // ⇒ 回退值与门户显示的窗口**必然同源**，不会出现「显示 200000 却按别的数算预算」。
   const contextWindow = info.context_window ?? metadata.context_window ?? null;
+  const pricing = modelPricing(model);
   return {
     id,
     provider_id: modelCredentialName(model),
@@ -285,7 +332,10 @@ function toModel(model) {
     // 别在别处再算一次除法。
     max_output_tokens: effectiveMaxOutputTokens({ info, params, contextWindow }),
     enabled: !isModelBlocked(model),
-    ...modelPricing(model),
+    // issue #1174: 可绑定判据 = 启用 且 四价齐全（input/output/cache read/cache write）。
+    // 定价不全的模型仍可保存（草稿态），但不得进入 FDE 绑定；管理台与 FDE 面板都按此字段告警。
+    available: !isModelBlocked(model) && pricing.pricing_configured && pricing.cache_pricing_configured,
+    ...pricing,
     litellm_params: redactCredential(params),
     model_info: redactCredential(info),
   };
@@ -680,6 +730,9 @@ export async function createModel(gateway, input = {}) {
   const maxOutputTokens = validateMaxOutputTokens(input.max_output_tokens, contextWindow);
   const inputCost = validateCost(input.input_cost_per_token, 'input_cost_per_token');
   const outputCost = validateCost(input.output_cost_per_token, 'output_cost_per_token');
+  // #1174：两个 cache 费率走同一条 `validateCost`（0 合法），且同样只写 `litellm_params`。
+  const cacheReadCost = validateCost(input.cache_read_input_token_cost, 'cache_read_input_token_cost');
+  const cacheCreationCost = validateCost(input.cache_creation_input_token_cost, 'cache_creation_input_token_cost');
   const modelName = input.model_name ?? input.model_id;
   if (typeof modelName !== 'string' || !modelName.trim()) {
     throw new LlmError('validation_failed', 'model_id 为必填字段', { en: 'model_id is required', details: { field: 'model_id' } });
@@ -696,6 +749,8 @@ export async function createModel(gateway, input = {}) {
   // Pricing belongs on litellm_params (LiteLLM strips pricing echoed back in model_info).
   if (inputCost !== null) params.input_cost_per_token = inputCost;
   if (outputCost !== null) params.output_cost_per_token = outputCost;
+  if (cacheReadCost !== null) params.cache_read_input_token_cost = cacheReadCost;
+  if (cacheCreationCost !== null) params.cache_creation_input_token_cost = cacheCreationCost;
   const suppliedInfo = input.model_info ?? {};
   const metadata = {
     ...(suppliedInfo.metadata ?? {}),
@@ -780,6 +835,7 @@ export async function updateModel(gateway, id, {
   name, call_name, type, enabled, tool_calling, context_window, max_tokens, model,
   max_output_tokens,
   input_cost_per_token, output_cost_per_token,
+  cache_read_input_token_cost, cache_creation_input_token_cost,
 } = {}) {
   const client = getGatewayClient(gateway);
   validateMaxTokens(max_tokens);
@@ -791,7 +847,10 @@ export async function updateModel(gateway, id, {
   const contextWindow = validateContextWindow(context_window);
   const inputCost = validateCost(input_cost_per_token, 'input_cost_per_token');
   const outputCost = validateCost(output_cost_per_token, 'output_cost_per_token');
-  const pricingTouched = input_cost_per_token !== undefined || output_cost_per_token !== undefined;
+  const cacheReadCost = validateCost(cache_read_input_token_cost, 'cache_read_input_token_cost');
+  const cacheCreationCost = validateCost(cache_creation_input_token_cost, 'cache_creation_input_token_cost');
+  const pricingTouched = input_cost_per_token !== undefined || output_cost_per_token !== undefined
+    || cache_read_input_token_cost !== undefined || cache_creation_input_token_cost !== undefined;
   // #296: 调用名非空且 trim 后非空；空串/空白/非字符串一律拒（数据面名不能为空，静默清空更不行）。
   let callName;
   if (call_name !== undefined) {
@@ -898,6 +957,11 @@ export async function updateModel(gateway, id, {
       else if (inputCost !== null) params.input_cost_per_token = inputCost;
       if (output_cost_per_token === null) params.output_cost_per_token = null;
       else if (outputCost !== null) params.output_cost_per_token = outputCost;
+      // #1174：两个 cache 费率同一三态（显式 null 写 null 清空 / 非 null 值写值 / undefined 不碰）。
+      if (cache_read_input_token_cost === null) params.cache_read_input_token_cost = null;
+      else if (cacheReadCost !== null) params.cache_read_input_token_cost = cacheReadCost;
+      if (cache_creation_input_token_cost === null) params.cache_creation_input_token_cost = null;
+      else if (cacheCreationCost !== null) params.cache_creation_input_token_cost = cacheCreationCost;
       update.litellm_params = params;
     }
     await client.updateModel(update);
@@ -1839,6 +1903,13 @@ function validateSlotModel(model, { slot, slotName, modelId, providerId }) {
     });
   };
   if (isModelBlocked(model)) fail(`${slotName} 模型已停用`, `the ${slotName} model is disabled`);
+  // #1174：四价不全（缺 input/output 或任一 cache 费率）的模型一律不可绑定。这是唯一的后端硬闸，
+  // 同时覆盖管理员开户（validateFdeLlmSelection）与 FDE 改配（selectGatewayModels）两条入口；
+  // 存量绑定不经过这里，所以存量照旧可跑，只在面板告警。
+  const pricing = modelPricing(model);
+  if (!pricing.pricing_configured || !pricing.cache_pricing_configured) {
+    fail(`${slotName} 模型定价不全，不可用`, `the ${slotName} model has incomplete pricing and is unavailable`);
+  }
   const actualCredential = modelCredentialName(model);
   if (providerId && actualCredential !== providerId) fail(`${slotName} 模型与 credential 不匹配`, `the ${slotName} model does not match the credential`);
   const type = modelType(model);
