@@ -1,0 +1,306 @@
+// 工单 261214-17：场景化（scenes）接进 runner 的工具装配面。
+//
+// 钉死的五件事（对应工单判据 a–e）：
+//   (a) 正常 run 的**声明集**只有直接声明的那批（文件 / shell / notes / recall / `mcp` 网关），
+//       **没有** `mcp__*`、也没有技能工具，但多了装载器 `scene_tools`。
+//   (b) 正常 run 的**目录**（`catalog()`，走 `systemCatalog` 每轮下发）列出 MCP server 场景 id 与
+//       技能场景 id —— 模型只有先在目录里看到 id，才可能调 `scene_tools({scene:<id>})`。
+//   (c) 审查 run：声明集只有文件工具，**没有** `scene_tools`，装载器为 `null`，目录为空
+//       （工具面 + 路由 + 目录三面一起断，与 recall 的隔离纪律一致）。
+//   (d) delegate 子 run 的工具面同样不含 `scene_tools`。
+//   (e) 反向自证：把 deferred 场景改成「直接声明」（等价于把所有场景都摊进 selected 且条目不带
+//       `exposure:'deferred'`）⇒ (a) 必须变红。
+//
+// 为什么 (e) 的杠杆是 `exposure` 而不是 `selected`（**不是放宽判据，是引擎形状**）：
+//   `createSceneSurface` 的 `catalog()` / `deferredByScene()` / 装载目录全部走
+//   `store.resolve(selected)`（`src/tools/scene-surface.js` 的 `scenes()`/`deferred()` 都取
+//   `current().scenes` = parts），所以「把场景留在 store 里但不 selected」的场景**既不进目录也装不上**
+//   ——本站实测：`selected=['station-core']` 时 `catalog()` 直接是 `undefined`。于是「不让它进声明集」
+//   只能靠 `exposure:'deferred'`，`selected` 必须把 deferred 场景也带上（否则能力整个消失）。
+//   本文件因此把「所有场景都被声明」这一状态直接构出来当反向钉：判据 (a) 的断言（不含 `mcp__*` 与
+//   技能名）在同一份 fixture 上必须变红。下方 K5b 另钉住「生产 selected 确实是 core + 全部场景」，
+//   使「有人把 selected 改回只给 core」也被 K5b/本文件 (b) 抓到。
+//
+// 不连网、不起容器、不跑 runToolLoop：装配 helper 是 `worker.js` 导出的纯函数（同
+// `runner/test/recall-wiring.test.js` 用 `buildRecallAssembly` 的写法）；(d) 是源码级锁（同
+// `runner/test/delegation.test.js` 的文本判据口径）。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { buildSceneSurface, buildMcpScenes, buildExtraDirectSchemas, CORE_SCENE_ID } from '../worker.js';
+import { createScene, SCENE_TOOLS_DEFINITION } from 'erix-agent/tools';
+
+const workerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'worker.js');
+const workerSource = readFileSync(workerPath, 'utf8');
+
+// ---------------------------------------------------------------------------
+// fixture：假 schema（真名字，避免与真工具面漂移）+ 两个 deferred 场景（一个 MCP server、一个技能）
+// ---------------------------------------------------------------------------
+
+/** 直接声明集的 schema（名字取真实工具名：文件 / shell / notes / recall / `mcp` 网关本体）。 */
+function directSchemas() {
+  return ['readFile', 'glob', 'edit', 'writeFile', 'tree',
+    'exec', 'note_take', 'note_list', 'recall_read', 'recall_ask', 'mcp',
+  ].map((name) => ({ name, description: `${name} desc`, inputSchema: { type: 'object', properties: {} } }));
+}
+
+const FILE_ONLY_SCHEMAS = () => ['readFile', 'glob', 'edit', 'writeFile', 'tree']
+  .map((name) => ({ name, description: `${name} desc`, inputSchema: { type: 'object', properties: {} } }));
+
+/** 假 `createMcpTool` 返回体：只喂 `buildMcpScenes` 真正消费的 `direct` + `executeTool`。 */
+function fakeMcpTool({ calls = [] } = {}) {
+  return {
+    schemas: [{ name: 'mcp', description: 'gateway', inputSchema: { type: 'object' } }],
+    direct: [
+      { name: 'mcp__github__fetch', server: 'github', tool: 'fetch', description: 'fetch a repo', inputSchema: { type: 'object', properties: {} } },
+      { name: 'mcp__github__issue', server: 'github', tool: 'issue', description: 'file an issue', inputSchema: { type: 'object', properties: {} } },
+      { name: 'mcp__postgres__query', server: 'postgres', tool: 'query', description: 'sql', inputSchema: { type: 'object', properties: {} } },
+    ],
+    executeTool: async (name, input, ctx) => {
+      calls.push({ name, signal: ctx?.signal ?? null });
+      return { content: `mcp:${name}` };
+    },
+  };
+}
+
+/** 假的一技能一场景（形状 = `buildSkillTools({perSkillScenes:true})` 的返回条目）。 */
+function fakeSkillScene(id, toolNames, exposure = 'deferred') {
+  return createScene({
+    id,
+    summary: `技能 ${id} 的工具`,
+    tools: toolNames.map((name) => ({
+      name,
+      description: `${name} desc`,
+      inputSchema: { type: 'object', properties: {} },
+      ...(exposure === 'deferred' ? { exposure: 'deferred' } : {}),
+      execute: async () => ({ content: `skill:${name}` }),
+    })),
+  });
+}
+
+/** MCP 场景（走真的 `buildMcpScenes`，所以 deferred 标记是生产代码写的，不是 fixture 写的）。 */
+function scenesFixture({ exposure = 'deferred' } = {}) {
+  const mcpScenes = buildMcpScenes({ mcpTool: fakeMcpTool(), runId: 'run-1' });
+  // 反向自证用的形态：MCP 条目也被摊成直接声明（等价于「所有场景都直接声明」）。
+  const scenes = exposure === 'deferred'
+    ? mcpScenes
+    : mcpScenes.map((s) => createScene({
+      id: s.id,
+      summary: s.summary,
+      tools: s.definitions.map((d) => ({ ...d, exposure: undefined, execute: async () => ({ content: 'x' }) })),
+    }));
+  return [...scenes, fakeSkillScene('skill:skill-code-review', ['reviewDiff', 'reviewSummary'], exposure)];
+}
+
+const DIRECT_NAMES = ['readFile', 'glob', 'edit', 'writeFile', 'tree', 'exec',
+  'note_take', 'note_list', 'recall_read', 'recall_ask', 'mcp'];
+
+// ---------------------------------------------------------------------------
+// K1 (a) 正常 run：声明集 = 直接声明 + scene_tools，不含 mcp__* / 技能名
+// ---------------------------------------------------------------------------
+test('K1 (a) 正常 run 的声明集只有直接声明 + scene_tools', () => {
+  const { surface, baseToolSchemas, sceneTools } = buildSceneSurface({
+    reviewOnly: false,
+    directTools: directSchemas(),
+    scenes: scenesFixture(),
+  });
+  const declared = surface.tools().map((t) => t.name);
+  for (const name of ['readFile', 'exec', 'note_take', 'recall_read', 'mcp']) {
+    assert.ok(declared.includes(name), `直接声明的工具 ${name} 必须在场，实得 ${declared.join(',')}`);
+  }
+  assert.deepEqual(declared.sort(), [...DIRECT_NAMES].sort(),
+    `声明集必须逐字等于直接声明集（多了谁就是场景漏了 deferred）：${declared.join(',')}`);
+  assert.ok(!declared.some((n) => n.startsWith('mcp__')),
+    `MCP direct 展开不得再每轮声明，实得 ${declared.filter((n) => n.startsWith('mcp__')).join(',')}`);
+  assert.ok(!declared.includes('reviewDiff'), '技能工具不得再每轮声明');
+  // baseToolSchemas 的新语义：直接声明集 + `SCENE_TOOLS_DEFINITION`（工单任务二）。
+  assert.deepEqual(baseToolSchemas.map((t) => t.name).sort(),
+    [...DIRECT_NAMES, 'scene_tools'].sort(), 'baseToolSchemas = 直接声明集 + scene_tools');
+  assert.equal(baseToolSchemas.find((t) => t.name === 'scene_tools'), SCENE_TOOLS_DEFINITION,
+    '下发的必须是引擎那一份 SCENE_TOOLS_DEFINITION（自带 replay:"safe"，别自己抄一份）');
+  assert.notEqual(sceneTools, null, '正常 run 必须有装载器');
+});
+
+// ---------------------------------------------------------------------------
+// K2 (b) 正常 run：目录列出 MCP server 场景 id 与技能场景 id；装载后从目录消失、进声明集
+// ---------------------------------------------------------------------------
+test('K2 (b) catalog 列出未装载的 MCP / 技能场景 id，装载后声明集真长出来', async () => {
+  const assembly = buildSceneSurface({
+    reviewOnly: false,
+    directTools: directSchemas(),
+    scenes: scenesFixture(),
+  });
+  const { surface, sceneTools } = assembly;
+  const catalog = surface.catalog();
+  assert.ok(typeof catalog === 'string' && catalog.length > 0, 'catalog 必须是非空字符串（走 systemCatalog 每轮下发）');
+  for (const id of ['mcp:github', 'mcp:postgres', 'skill:skill-code-review']) {
+    assert.ok(catalog.includes(id), `目录必须列出场景 id ${id}，实得：\n${catalog}`);
+  }
+  assert.ok(!surface.tools().some((t) => t.name === 'mcp__github__fetch'),
+    '未装载前 mcp__github__fetch 不在声明集');
+  const loaded = await sceneTools.executeTool('scene_tools', { scene: 'mcp:github' }, {});
+  assert.match(loaded.content, /github/, `装载回执要点名场景，实得 ${loaded.content}`);
+  assert.ok(surface.tools().map((t) => t.name).includes('mcp__github__fetch'),
+    '装载后下一轮（重算 tools()）必须真声明');
+  // 引擎口径（`scene-surface.js` 头注 :21）：`scenes()` / `catalog()` 每轮现算并**反映装载状态**，
+  // 一个场景的 deferred 全部装载后它从目录里消失；而 `deferredByScene()` 是**装载目录**（不过滤
+  // 已装载，装载器靠 `getLoaded` 自己挡）——两者不能混用，这里各自钉住。
+  assert.ok(assembly.loadState.isLoaded('mcp__github__fetch')
+    && assembly.loadState.isLoaded('mcp__github__issue'), '整场景装载 ⇒ 两条都进 loadState');
+  assert.ok(surface.deferredByScene().has('mcp:github'),
+    'deferredByScene 是装载目录（引擎语义：不过滤已装载），装载器自己按 getLoaded 挡');
+  assert.ok(!surface.catalog().includes('mcp:github'),
+    `已整场景装载的场景要从目录消失，实得：\n${surface.catalog()}`);
+  assert.ok(surface.catalog().includes('mcp:postgres') && surface.catalog().includes('skill:skill-code-review'),
+    '别的场景仍未装载，目录要留着');
+  // 装载后的工具确实能执行（执行路由回到 mcpTool.executeTool / 技能场景自己的 registry）。
+  assert.deepEqual((await surface.executeTool('mcp__github__fetch', {}, {})).content,
+    'mcp:mcp__github__fetch');
+});
+
+// ---------------------------------------------------------------------------
+// K3 (c) 审查 run：只有文件工具，装载器为 null，三面一起断
+// ---------------------------------------------------------------------------
+test('K3 (c) 审查 run 只有文件工具，装载器 null、目录空、不发 scene_tools', () => {
+  const { surface, baseToolSchemas, sceneTools } = buildSceneSurface({
+    reviewOnly: true,
+    directTools: FILE_ONLY_SCHEMAS(),
+    scenes: [],
+  });
+  const declared = surface.tools().map((t) => t.name);
+  assert.deepEqual(declared.sort(), ['edit', 'glob', 'readFile', 'tree', 'writeFile'].sort(),
+    `审查 run 的声明集只能有文件工具，实得 ${declared.join(',')}`);
+  assert.equal(sceneTools, null, '审查 run 不给装载器');
+  assert.ok(!baseToolSchemas.some((t) => t.name === 'scene_tools'),
+    '审查 run 不下发 scene_tools（工具面）');
+  assert.equal(surface.catalog(), undefined, '审查 run 没有目录（不注册 deferred 场景）');
+  assert.equal(surface.deferredByScene().size, 0, '审查 run 的装载目录必须为空');
+});
+
+// ---------------------------------------------------------------------------
+// K4 (d) delegate 子 run 的工具面不含 scene_tools + worker 的路由/装配形状（源码级）
+// ---------------------------------------------------------------------------
+test('K4 (d) delegate 子 run 不含 scene_tools；scene_tools 是 executeTool 的独立分支', () => {
+  // 逐行取形（不剔注释：worker.js 里 `/*` 也会出现在字符串/正则里，剔注释的 regex 会把真代码吐掉）。
+  const childLines = workerSource.split('\n').filter((l) => l.includes('childTools:'));
+  assert.equal(childLines.length, 1, `worker.js 必须只给 delegate 子 run 一处 childTools，实得 ${childLines.length} 处`);
+  assert.match(childLines[0], /childTools:\s*\[\.\.\.fileTools\.schemas,\s*\.\.\.shellTools\.schemas\],/,
+    `子的工具面必须逐字是「文件 + shell 的父实例 schemas」（不带装载器），实得 ${childLines[0].trim()}`);
+  assert.ok(!/scene_tools|SCENE_TOOLS_DEFINITION/.test(childLines[0]),
+    '子 run 的工具面不含 scene_tools');
+  // 第五条路由分支：与 delegate / notes / skills / mcp / recall 并列，且受装载器在场性保护。
+  assert.match(workerSource,
+    /if\s*\(\s*sceneToolsLoader\s*!==\s*null\s*&&\s*options\?\.name\s*===\s*SCENE_TOOLS_DEFINITION\.name\s*\)/,
+    'scene_tools 必须有独立路由分支，且以 `sceneToolsLoader !== null` 为门（审查 run 不路由）');
+  assert.ok(!/schemas:\s*\[[^\]]*SCENE_TOOLS_DEFINITION/.test(workerSource),
+    'scene_tools 不许丢进 createToolRegistry（registry 会先按自己的 schema 校验）');
+  assert.match(workerSource, /tools:\s*\(\)\s*=>\s*\[\.\.\.sceneSurface\.tools\(\),\s*\.\.\.extraDirectSchemas\]/,
+    'runToolLoop 的 tools 必须是每轮现算的函数');
+  assert.match(workerSource, /systemCatalog:\s*\(\)\s*=>\s*sceneSurface\.catalog\(\)/,
+    'systemCatalog 必须是每轮现算的函数（引擎 orchestrator.js:1016 要求函数形态）');
+  assert.match(workerSource, /perSkillScenes:\s*true/, '技能必须一技能一场景');
+  assert.match(workerSource, /exposure:\s*'deferred'/, '场景条目必须显式 deferred（否则既不进目录也装不上）');
+});
+
+// ---------------------------------------------------------------------------
+// K5 (e) 反向自证：把 deferred 摊成直接声明 ⇒ K1 的断言必须变红
+// ---------------------------------------------------------------------------
+test('K5 (e) 反向自证：所有场景都摊成直接声明 ⇒ (a) 变红', () => {
+  const { surface } = buildSceneSurface({
+    reviewOnly: false,
+    directTools: directSchemas(),
+    scenes: scenesFixture({ exposure: 'direct' }),
+  });
+  const declared = surface.tools().map((t) => t.name);
+  assert.ok(declared.some((n) => n.startsWith('mcp__')),
+    '反向钉失效：摊成直接声明后声明集里应当出现 mcp__*（说明 (a) 的判据真的在管这件事）');
+  assert.ok(declared.includes('reviewDiff'), '反向钉失效：摊成直接声明后技能工具应当回到每轮声明');
+  assert.notDeepEqual(declared.sort(), [...DIRECT_NAMES].sort(), '(a) 的等式断言必须在这份 fixture 下变红');
+  assert.equal(surface.catalog(), undefined,
+    '摊成直接声明后目录为空（deferred 条目没了）——正是「全量重发」的老形状');
+});
+
+// ---------------------------------------------------------------------------
+// K5b 生产 selected 的形状：core + 全部场景（且 deferred 场景不带 selected 就彻底消失）
+// ---------------------------------------------------------------------------
+test('K5b selected 缺省 = core + 全部场景；只给 core 时 deferred 场景既不进目录也装不上', () => {
+  const scenes = scenesFixture();
+  const prod = buildSceneSurface({ reviewOnly: false, directTools: directSchemas(), scenes });
+  assert.deepEqual([...prod.surface.scenes()].map((s) => s.id).sort(),
+    [CORE_SCENE_ID, 'mcp:github', 'mcp:postgres', 'skill:skill-code-review'].sort(),
+    '生产 selected 必须带上 deferred 场景（否则能力消失）');
+  const coreOnly = buildSceneSurface({
+    reviewOnly: false, directTools: directSchemas(), scenes, selected: [CORE_SCENE_ID],
+  });
+  assert.equal(coreOnly.surface.catalog(), undefined,
+    '引擎实测：未 selected 的场景不进 catalog（这就是本站不能只 selected core 的理由）');
+});
+
+// ---------------------------------------------------------------------------
+// K6 `mcp` 网关本体保持 direct；MCP 场景 id = server 名；装载后的执行带 signal 回 mcpTool
+// ---------------------------------------------------------------------------
+test('K6 mcp 网关保持 direct，场景 id = server 名，执行回到 mcpTool.executeTool', async () => {
+  const calls = [];
+  const mcpTool = fakeMcpTool({ calls });
+  const scenes = buildMcpScenes({ mcpTool, runId: 'run-9' });
+  assert.deepEqual(scenes.map((s) => s.id), ['mcp:github', 'mcp:postgres'],
+    '场景 id = 命名空间前缀 + server 名（按字典序稳定；前缀防与技能 id 撞名）');
+  assert.deepEqual(scenes[0].definitions.map((d) => d.name), ['mcp__github__fetch', 'mcp__github__issue']);
+  assert.deepEqual(scenes[0].definitions.map((d) => d.exposure), ['deferred', 'deferred'],
+    'MCP 条目必须 deferred（否则又变每轮全量重发）');
+  const controller = new AbortController();
+  await scenes[0].executeTool('mcp__github__fetch', {}, { signal: controller.signal });
+  assert.deepEqual(calls, [{ name: 'mcp__github__fetch', signal: controller.signal }],
+    'signal 必须一路带到 mcpTool.executeTool（#211 口径）');
+  const { baseToolSchemas } = buildSceneSurface({
+    reviewOnly: false, directTools: directSchemas(), scenes,
+  });
+  assert.ok(baseToolSchemas.some((t) => t.name === 'mcp'), '网关 `mcp` 本体保持 direct（deferred 档 server 的既有入口）');
+  assert.equal(buildMcpScenes({ mcpTool: null }).length, 0, 'MCP 缺席（降级）⇒ 零场景，不抛');
+});
+
+// ---------------------------------------------------------------------------
+// K7（评审 PR #1139 的 **blocker**）：装载器 `scene_tools` 必须真的进**每轮回调**的工具面
+//
+// 缺口形状：`sceneSurface.tools()` 不含 `scene_tools` 自己（装载器不属于任何场景），而回调原本只拼
+// `surface.tools() + extraDirectSchemas`，`extraDirectSchemas` 又是「`tools` 里不在 `baseToolSchemas`
+// 的那些」⇒ 装载器被过滤掉。后果不是「少一个工具」，是**目录里列着场景却没有任何工具能装载它们**
+// （技能与 `mcp__*` 彻底消失）。K1 只看 `baseToolSchemas`、K2 直接调装载器，两条都抓不到。
+// ---------------------------------------------------------------------------
+test('K7 装载器必须进每轮回调：normal run 有 scene_tools，审查 run 一个都不给', () => {
+  const scenes = scenesFixture();
+  const normal = buildSceneSurface({ reviewOnly: false, directTools: directSchemas(), scenes });
+  const extraNormal = buildExtraDirectSchemas({
+    baseToolSchemas: normal.baseToolSchemas, tools: [...normal.baseToolSchemas], sceneToolsLoader: normal.sceneTools,
+  });
+  // 真链路里 `runToolLoop` 收到的就是这一份（`tools: () => [...surface.tools(), ...extraDirectSchemas]`）。
+  const perRound = [...normal.surface.tools(), ...extraNormal].map((t) => t.name);
+  assert.ok(perRound.includes('scene_tools'),
+    `每轮工具面必须含 scene_tools，否则目录里的场景一个都装不上；实得：${perRound.join(', ')}`);
+  assert.equal(perRound.filter((n) => n === 'scene_tools').length, 1, 'scene_tools 不许重复声明');
+
+  const review = buildSceneSurface({ reviewOnly: true, directTools: FILE_ONLY_SCHEMAS(), scenes: [] });
+  const extraReview = buildExtraDirectSchemas({
+    baseToolSchemas: review.baseToolSchemas, tools: [...review.baseToolSchemas], sceneToolsLoader: review.sceneTools,
+  });
+  const reviewPerRound = [...review.surface.tools(), ...extraReview].map((t) => t.name);
+  assert.ok(!reviewPerRound.includes('scene_tools'), '审查 run 的每轮面不得有 scene_tools');
+
+  // 源码锁：生产链路必须用这个 helper（有人改回 `tools.filter(...)` 就红）。
+  assert.match(workerSource, /buildExtraDirectSchemas\(\{ baseToolSchemas, tools, sceneToolsLoader \}\)/,
+    'startRun 必须用 buildExtraDirectSchemas 算 extraDirectSchemas（手写 filter 会漏掉装载器）');
+});
+
+// ---------------------------------------------------------------------------
+// K8：场景 id 全局唯一 —— MCP server 名与技能 id 撞名时**不许打死 run**
+// ---------------------------------------------------------------------------
+test('K8 MCP server 与技能同名 ⇒ 两个前缀不同，装配不抛', () => {
+  const mcpScenes = buildMcpScenes({ mcpTool: fakeMcpTool(), runId: 'run-8' });
+  const skillScene = fakeSkillScene('skill:github', ['ghIssue']);
+  assert.doesNotThrow(() => buildSceneSurface({
+    reviewOnly: false, directTools: directSchemas(), scenes: [...mcpScenes, skillScene],
+  }), 'MCP server `github` 与技能 `github` 同名时，装配必须仍然成功（前缀保证 id 不同）');
+});
