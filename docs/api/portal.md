@@ -4054,16 +4054,16 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
 
 ### 4.19 The admin console's prompts panel (`/api/admin/prompts`, issue #596 slice A)
 
-**In one line**: the two things the platform says to the agent (the **full-section override** of `~/AGENTS.md`, the
-**full-section override** of `~/AGENTS.md`, and **the system prompt of the conversation title**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
+**In one line**: the two things the platform says to the agent (the **full-section override** of `~/AGENTS.md`
+and **the system prompt of the conversation title**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
 "an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename". The truth lives in `platform_prompts` (migration `0043`, a single-row table).
 The contract — including why it is designed this way — is this section: §4.19-1 (read side), §4.19-2 (write side), §4.19-3 (rendering and the byte gate), §4.19-4 (effective timing), §4.19-5 ("the copy actually in effect"). The dated design note this block came out of (issue #596 slice A, 2026-11-16) has been digested into those sections and deleted.
 
-**`""` means "follow the built-in"** (the same semantics in all three columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
+**`""` means "follow the built-in"** (the same semantics in both columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
 `"configured as empty", `isDefault` has exactly one criterion (`text === ''`). An empty full-section override = **do not override** —— there is no
 configuration called "override with an empty document" (the identity line is appended by code, so the file is never empty). **The database carries no length CHECK on purpose** — the layering is the one migration 0036 established: physical absurdity is the DB's job to stop, while the product's acceptable range is policy that the **write side** enforces (§4.19-2). `updated_by` is a uuid **with no foreign key**, deliberately (migration `0043`: an administrator's row being deactivated or deleted must not take the configuration with it).
 
-**The effective timing is the whole value of this block**, the three differ from each other, and the page must show them one by one:
+**The effective timing is the whole value of this block**, the two differ from each other, and the page must show them one by one:
 
 | Block | DB column | Where it lands | Effective when |
 |---|---|---|---|
@@ -4668,7 +4668,7 @@ says exactly this —— it is **copy meant for humans**, and this section stays
 #### The relationship to §4.15 / §4.19
 
 The three are the same kind of thing (platform configuration where "changing one line does not mean rebuilding an image"); they differ only in **storage shape** and **timing of effect**:
-§4.15's upload cap is a single-row table read live on every upload; §4.19's prompts are one row of three columns read live on every materialisation; this section's
+§4.15's upload cap is a single-row table read live on every upload; §4.19's prompts are one row of two columns read live on every materialisation; this section's
 `runtime_settings` is key-value (P3 keeps adding knobs batch after batch, and extra columns would mean a DDL change per batch, hence key-value).
 
 #### Scoped endpoints for the FDE env knobs (`GET/PUT /api/admin/fde-env-settings`)

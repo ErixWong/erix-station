@@ -34,7 +34,7 @@ import crypto from 'node:crypto';
 
 import { createPool } from '../src/db.js';
 import {
-  SAVE_SQL, updatePlatformPrompts, AGENTS_MD_INJECT_MAX_TOKENS, ADDENDUM_MAX_BYTES,
+  SAVE_SQL, updatePlatformPrompts, AGENTS_MD_INJECT_MAX_TOKENS,
   AUDIT_ACTION, AUDIT_TARGET,
 } from '../src/platform-prompts.js';
 import {

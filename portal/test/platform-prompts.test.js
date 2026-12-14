@@ -557,21 +557,6 @@ test('#1008P16g resolveEffectiveAgentsMd 按工位属主选语言，并把 local
 // ---------------------------------------------------------------------------
 // 2. 写侧：渲染规则与两条闸（`P3`–`P6`）
 // ---------------------------------------------------------------------------
-/**
- * 引言那一行与管理员正文之间的**空行数**（判据 `P3` 的分隔形状本体，也是常驻反向自证的入口）。
- * 返回 `0` = 正文紧贴引言（评审 R5 在真机宿主文件里看到的形状），`1` = 契约 §5 样例那一档。
- * 锚点找不到就直接抛：「什么都没找到」不许默成 0 或 1（那会把一条红变成一条绿的假绿）。
- */
-function blankLinesBetween(text, leftAnchor, rightAnchor) {
-  const at = text.indexOf(leftAnchor);
-  assert.ok(at >= 0, `反向自证失败：左锚点没找到（${leftAnchor.slice(0, 30)}…）`);
-  const from = at + leftAnchor.length;
-  const to = text.indexOf(rightAnchor, from);
-  assert.ok(to >= 0, '反向自证失败：右锚点在左锚点之后没出现');
-  const gap = text.slice(from, to);
-  assert.match(gap, /^\n+$/, '两个锚点之间只许是换行（夹了别的字 = 锚点选错了，得先修这里）');
-  return gap.length - 1;   // `\n` = 紧贴（0 个空行），`\n\n` = 恰好一个空行
-}
 
 test('P4 保存整段覆写 ⇒ 正文主体换掉、标识行仍在、内置那 8 条不再出现', async () => {
   const pool = new PromptsFakePool();
@@ -585,6 +570,8 @@ test('P4 保存整段覆写 ⇒ 正文主体换掉、标识行仍在、内置那
   assert.equal(eff.text.includes('## 应用约定'), false, '同上：内置模板的每一节都不该残留');
   assert.equal(eff.text.replace(/\n+$/, '').split('\n').pop(), '（FDE 标识：alice）',
     '标识行仍由代码追加 ⇒ 覆写模式也永远最后一行');
+  assert.equal(eff.text, `${myDoc}\n\n（FDE 标识：alice）\n`,
+    '排布钉死：正文 + 一个空行分隔 + 标识行 + 结尾换行（P3 退役后由这条承担分隔形状）');
 });
 
 test('P5 覆写设成 "" ⇒ 回到内置（逐字节等于 P1 的默认渲染）', async () => {
@@ -1267,7 +1254,6 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     }));
     assert.equal(put.status, 200, `保存必须 200；实际 ${put.status} ${put.text}`);
     assert.equal(put.json.agentsMd.override, '# 收工前跑 smoke。', '响应出自 RETURNING，不是回显输入');
-    assert.equal(put.json.agentsMd.bytes ?? bytes('# 收工前跑 smoke。'), bytes('# 收工前跑 smoke。'));
     assert.equal(put.json.materializeEnqueued, 2, '两台启用中的 FDE ⇒ 2');
     assert.ok(put.json.agentsMd.effectiveText.startsWith('# 收工前跑 smoke。'), 'PUT 响应就是**完整** GET DTO');
     assert.equal(put.json.updatedAt, '2026-11-16T09:00:00.000Z');

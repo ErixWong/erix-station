@@ -2,8 +2,8 @@
 // 契约：`docs/api/portal.md` §4.19（-1 读侧 / -2 写侧 / -3 渲染 / API / 判据已落在 `portal/test/platform-prompts.test.js`）；
 // API 文档：`docs/api/portal.md` §4.19。表：迁移 `0043-platform-prompts.sql`（单行表，`''` = 跟随内置）。
 //
-// 一句话：平台对 agent 说的三句话（`~/AGENTS.md` 的补充约定、`~/AGENTS.md` 的整段覆写、会话标题的
-// system）从「改代码 + 重建镜像」变成「管理台改一行，下一次 run / 下一次改名生效」。
+// 一句话：平台对 agent 说的两句话（`~/AGENTS.md` 的整段覆写、会话标题的 system）从「改代码 +
+// 重建镜像」变成「管理台改一行，下一次 run / 下一次改名生效」。
 //
 // 形状照 `portal/src/upload-settings.js`（迁移 0036 那一套），不发明第二套：
 //   1. **优先级 DB > 内置**，读侧**永不抛、永不 500**：表不存在 / 连接拒 / 到点不返回 ⇒ 回落内置 +
@@ -100,7 +100,7 @@ export const AUDIT_TARGET = 'platform_prompts';
 // 函数体里直接引用 import 绑定（判据 `P11` 钉住「两种加载顺序都不许抛」）。
 
 /**
- * 三块的字段表（**唯一一处**登记「列名 ↔ 上限 ↔ 是否参与渲染/物化」）。
+ * 两块的字段表（**唯一一处**登记「列名 ↔ 上限 ↔ 是否参与渲染/物化」）。
  * `key` 是 DTO / 路由用的 camelCase 名，`column` 是 DB 列名（也进审计的 `details.field`）。
  */
 export const PROMPT_FIELDS = {
@@ -213,19 +213,12 @@ const ACTIVE_FDE_SQL = `SELECT id FROM users
  * 插进来 —— 并发保存会把审计的 `previous_*` 记成「自己进来之前」的数；审计 `INSERT` 失败就是
  * 「设置已生效而审计一行没有」。一条语句 = 语句级原子 + 旧值是本语句快照（带 `FOR UPDATE` 行锁）。
  *
- * 渲染闸**也在这条语句里**（`gate` 那个 CTE）：闸要看的「另一列的当前值」（存追加段时看覆写列，
- * 存覆写时看追加列）只有本语句的快照能给；先在 JS 里 `SELECT` 一次再写就变成两条语句，
- * 既退回并发窗口，也让 `P8`（恰好一次 `pool.query`）不成立。超限 ⇒ 喂给 `INSERT` 的 `SELECT` 出 0 行
+ * 渲染闸**也在这条语句里**（`gate` 那个 CTE）：token 数由 JS 算好当 `$4` 送进来，SQL 只拿它与
+ * `$5`（token 上限）比较（#1153：SQL 不再做字节算术）。超限 ⇒ 喂给 `INSERT` 的 `SELECT` 出 0 行
  * ⇒ **一格没写、审计零行**（`aud` 从 `upd` 取行，`upd` 空就什么都不写），JS 侧据 `written = 0` 报 400。
  *
- * 算术与 `materializer.js` 的真渲染等价（判据 `P6b` 逐组钉住）：常量由 JS 当**参数**送进来
- * （`$4/$5/$6` ⇒ 上限常量仍然只有 JS 一处，SQL 里不抄数字，口径同 0036 的 `$5/$6`）。
- *
- * 参数：`$1` 列名 `$2` 新文本 `$3` actor `$4` 模板字节 `$5` 追加段开销 `$6` 标识行尾部
- * `$7` 渲染上限 `$8` 审计 action `$9` 审计 target。
- *
- * ⚠ `$4/$5/$6` 送的是**最坏情况预算**（`agentsMdGateRenderBudget()`，评审 F2）：标识行按最长合法
- *   工位名算，不是按示例名。导出来是给真库集成脚本直接跑一遍那段算术（`P6b` 的 SQL 那半边）。
+ * 参数：`$1` 列名 `$2` 新文本 `$3` actor `$4` 本次注入正文 token 数 `$5` token 上限
+ * `$6` 审计 action `$7` 审计 target。导出来是给真库集成脚本直接跑一遍那条语句（`P6b` 的 SQL 那半边）。
  */
 export const SAVE_SQL = `WITH snap AS (
    SELECT agents_md_override, title_prompt
