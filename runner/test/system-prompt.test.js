@@ -169,6 +169,21 @@ test('SYSTEM_PROMPT 里出现的退役别名必须是否定语境（不得把 rg
   }
 });
 
+test('SYSTEM_PROMPT 提醒「时间/日期用 date 现查」（不注入时间量 ⇒ 系统前缀里也不能有时间戳）', () => {
+  const prompt = extractSystemPrompt(fs.readFileSync(path.join(RUNNER_DIR, 'worker.js'), 'utf8'));
+  const dateLines = linesMentioning(prompt, 'date');
+  assert.ok(dateLines.length > 0, '提示词必须提醒用 date 现查（宿主不注入时间 ⇒ 模型只能现查）');
+  const line = dateLines.find((l) => /现查/.test(l));
+  assert.ok(line, `必须写明「现查」：${dateLines.join(' / ')}`);
+  assert.match(line, /`date`/, '必须点名具体命令 date');
+  assert.match(line, /date -Is/, '必须给出 ISO 写法（模型要的是可直接粘进文档的时间串）');
+  assert.match(line, /凭记忆/, '必须禁「凭记忆推日期」');
+  assert.match(line, /没有任何时间量/, '必须说明注入的上下文里没有时间量（否则模型会以为提示词里本该有）');
+  assert.match(line, /时区/, '必须说清时区以 date 输出为准（不写死 UTC+8）');
+  // 反向：提示词里不得出现具体日期字面量（写死一个日期 = 第二份必然过期的真相）。
+  assert.doesNotMatch(prompt, /\b20\d{2}-\d{2}-\d{2}\b/, '提示词里不得出现日期字面量');
+});
+
 test('提示词里的 shell 仍是命令执行面（文件工具不执行命令，这条不能随工具面改版丢）', () => {
   const prompt = extractSystemPrompt(fs.readFileSync(path.join(RUNNER_DIR, 'worker.js'), 'utf8'));
   assert.match(prompt, /shell/, '提示词必须点名 shell（issue #72 起它是唯一命令执行面）');
