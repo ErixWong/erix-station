@@ -1537,11 +1537,11 @@ async function routeApi(req, res, ctx, url) {
     requireJson(req);
     const body = await readJsonBody(req);
     if (!body || typeof body !== 'object' || !Object.hasOwn(body, 'locale')) {
-      throw new HttpError(400, 'validation_failed', 'locale 是必填（可为 null 以清除）', { en: 'locale is required (use null to clear)', details: { field: 'locale' } });
+      throw new HttpError(400, 'validation_failed', 'locale 是必填（必须选一个语言，不再支持「跟随浏览器」）', { en: 'locale is required (a language must be chosen; "follow browser" is gone)', details: { field: 'locale' } });
     }
     const norm = normalizeUserLocale(body.locale);
     if (!norm.ok) {
-      throw new HttpError(400, 'validation_failed', "locale 只允许 'zh-CN'、'en' 或 null", { en: "locale must be 'zh-CN', 'en', or null", details: { field: 'locale' } });
+      throw new HttpError(400, 'validation_failed', "locale 只允许 'zh-CN' 或 'en'", { en: "locale must be 'zh-CN' or 'en'", details: { field: 'locale' } });
     }
     const stored = await setUserLocale(ctx.pool, session.user.id, norm.value);
     // #1008：`~/AGENTS.md` 的内置文本在**物化时**按属主 `users.locale` 选语言 ⇒ 语言变了必须让这个

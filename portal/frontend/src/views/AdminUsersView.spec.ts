@@ -436,21 +436,24 @@ describe('AdminUsersView「默认语言」三档（mount + fetch 桩，#828）',
     return w;
   }
 
-  it('列表列：null 渲染「跟随浏览器」、zh-CN→简体中文、en→English', async () => {
+  // 工单 261214-21（用户 2026-12-14 拍板）：**「跟随浏览器」这一档取消**——库里 NOT NULL，
+  // 旧数据/缺键一律按平台默认 `zh-CN` 渲染（不再是第三档）。
+  it('列表列：zh-CN→简体中文、en→English；旧 null / 缺键按 zh-CN 渲染', async () => {
     const w = await mountWith([mk('a', null), mk('b', 'zh-CN'), mk('c', 'en'), mk('d', undefined)]);
     const texts = w.findAll('[data-test="user-locale-cell"]').map((c) => c.text());
-    expect(texts).toEqual(['跟随浏览器', '简体中文', 'English', '跟随浏览器']); // 缺键也归「跟随浏览器」
+    expect(texts).toEqual(['简体中文', '简体中文', 'English', '简体中文']);
     expect(w.text()).not.toContain('admin.fde.locale'); // 不出现裸 i18n key
+    expect(w.text()).not.toContain('跟随浏览器'); // 这一档已取消
   });
 
-  it('表单三档齐备，当前 null 回显「跟随浏览器」（非空选项、非字符串 "null"）', async () => {
+  it('表单只剩两档，旧 null 回显「简体中文」（必须选一个语言）', async () => {
     const w = await mountWith([mk('a', null)]);
     await w.find('[data-test="edit-user"]').trigger('click');
     const sel = w.find('[data-test="edit-locale"]');
-    expect(sel.findAll('option').map((o) => o.text())).toEqual(['跟随浏览器', '简体中文', 'English']);
+    expect(sel.findAll('option').map((o) => o.text())).toEqual(['简体中文', 'English']);
     const el = sel.element as unknown as HTMLSelectElement;
-    expect(el.options[el.selectedIndex]?.text).toBe('跟随浏览器');
-    expect(el.value).not.toBe('null'); // 不得退化成字符串 "null"
+    expect(el.options[el.selectedIndex]?.text).toBe('简体中文');
+    expect(el.value).not.toBe('null');
   });
 
   it('选「简体中文」保存 ⇒ PATCH body 里 locale:"zh-CN"', async () => {
@@ -462,17 +465,17 @@ describe('AdminUsersView「默认语言」三档（mount + fetch 桩，#828）',
     expect(patchBodies.some((b) => JSON.parse(b).locale === 'zh-CN')).toBe(true);
   });
 
-  it('当前 en 回显 English，改选「跟随浏览器」保存 ⇒ PATCH body 里 locale:null', async () => {
+  it('当前 en 回显 English，改选「简体中文」保存 ⇒ PATCH body 里 locale:"zh-CN"（不再有 null 档）', async () => {
     const w = await mountWith([mk('a', 'en')]);
     await w.find('[data-test="edit-user"]').trigger('click');
     const sel = w.find('[data-test="edit-locale"]');
     const el = sel.element as unknown as HTMLSelectElement;
     expect(el.options[el.selectedIndex]?.text).toBe('English'); // 回显正确
-    sel.findAll('option')[0].element.selected = true; // 选中第一档「跟随浏览器」
-    await sel.trigger('change');
+    await sel.setValue('zh-CN');
     await w.find('[data-test="user-profile-form"]').trigger('submit');
     await flushPromises();
-    expect(patchBodies.some((b) => JSON.parse(b).locale === null)).toBe(true);
+    expect(patchBodies.some((b) => JSON.parse(b).locale === 'zh-CN')).toBe(true);
+    expect(patchBodies.some((b) => JSON.parse(b).locale === null)).toBe(false);
   });
 
   it('英文态下字段名是 Default language（DOM 文本，非裸 key）', async () => {
@@ -482,7 +485,7 @@ describe('AdminUsersView「默认语言」三档（mount + fetch 桩，#828）',
     await flushPromises();
     const panel = w.find('[data-test="edit-panel-profile"]');
     expect(panel.text()).toContain('Default language');
-    expect(panel.text()).toContain('Follow browser'); // 选项与提示都是英文
+    expect(panel.text()).not.toContain('Follow browser'); // 工单 261214-21：这一档已取消
     expect(panel.text()).not.toContain('admin.fde.defaultLanguage');
     setLocale('zh-CN');
   });

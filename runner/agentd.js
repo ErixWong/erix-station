@@ -1708,6 +1708,9 @@ async function handleTicket(ticket) {
     model: run.model ?? null,
     resume: ctx.resume,
     attachments: Array.isArray(run.attachments) ? run.attachments : [],
+    // 工单 261214-21：**平台提示词正文**（DB 一份，portal 在 claim 时渲染好放进 ticket）。
+    // 原样递给 worker；缺席/非字符串 ⇒ null（旧 portal ⇒ worker 的平台段为空，不再读 `~/AGENTS.md`）。
+    agents_md: typeof run.agents_md === 'string' ? run.agents_md : null,
     // P3 PR③（issue #69 下行退役）：ticket 无 `history`、RUN_START 也不再透传——会话上下文
     // 唯一来源 = transcript resume（conversation-state.md §6 契约③）。
     // issue #46 → #392（B 片）：notesDir 下行。**作用域 = 会话**（`<home>/sessions/<sessionId>/notes`），

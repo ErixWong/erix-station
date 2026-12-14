@@ -633,7 +633,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
   if (Object.hasOwn(updates, 'locale')) {
     const norm = normalizeUserLocale(updates.locale);
     if (!norm.ok) {
-      throw new AdminError('validation_failed', "locale 只允许 'zh-CN'、'en' 或 null（清除）", { en: "locale must be 'zh-CN', 'en', or null (to clear)", details: { field: 'locale' } });
+      throw new AdminError('validation_failed', "locale 只允许 'zh-CN' 或 'en'（必须选一个语言）", { en: "locale must be 'zh-CN' or 'en' (a language is required)", details: { field: 'locale' } });
     }
     nextLocale = norm.value;
   }

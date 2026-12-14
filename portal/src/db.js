@@ -35,10 +35,12 @@ export function createPool(connectionString, options = {}) {
  * @returns {{ok: true, value: 'zh-CN'|'en'|null} | {ok: false}}
  */
 export function normalizeUserLocale(value) {
-  if (value === null) return { ok: true, value: null };
+  // 工单 261214-21（用户 2026-12-14 拍板）：**取消「跟随浏览器」这一档**——账号必须选一个语言。
+  // `null` / 空串 / 非字符串一律拒（以前它们表示「清空 = 跟随浏览器」）。理由：这一列同时决定
+  // agent 的回复语言，而 run 里没有浏览器 ⇒ NULL 在 agent 侧等于「没有任何语言指令」。
   if (typeof value !== 'string') return { ok: false };
   const t = value.trim();
-  if (t === '') return { ok: true, value: null };            // 空串 = 清空
+  if (t === '') return { ok: false };
   const lt = t.toLowerCase().replace(/_/g, '-');            // zh_CN→zh-cn、en_GB→en-gb
   if (lt === 'zh' || lt.startsWith('zh-')) return { ok: true, value: 'zh-CN' };
   if (lt === 'en' || lt.startsWith('en-')) return { ok: true, value: 'en' };

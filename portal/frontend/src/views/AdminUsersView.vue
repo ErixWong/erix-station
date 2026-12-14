@@ -354,7 +354,8 @@ function openEditModal(user: AdminUser) {
   editForm.role = user.role;
   editForm.fde_name = user.fde_name ?? '';
   // #828：回显——只认 `'zh-CN'` / `'en'` 两个真值，其余（`null` / 缺键 / 脏值）一律归到「跟随浏览器」（`null`）。
-  editForm.locale = user.locale === 'zh-CN' || user.locale === 'en' ? user.locale : null;
+  // 工单 261214-21：库里 locale 已 NOT NULL，缺省按平台默认 zh-CN（不再有「跟随浏览器」档）。
+  editForm.locale = user.locale === 'en' ? 'en' : 'zh-CN';
   resetPasswordValue.value = '';
   clearSectionFeedback();
 }
@@ -1001,7 +1002,8 @@ onBeforeUnmount(() => {
                 </td>
                 <!-- #828：默认语言列。`null` / 缺键 / 脏值一律渲染「跟随浏览器」（不退化成空或字符串 "null"）。 -->
                 <td class="truncate px-3 py-2.5" data-test="user-locale-cell">
-                  <span>{{ user.locale === 'zh-CN' ? t('admin.fde.localeZh') : user.locale === 'en' ? t('admin.fde.localeEn') : t('admin.fde.localeFollowBrowser') }}</span>
+                  <!-- 工单 261214-21：库里已 NOT NULL；旧数据/缺键按平台默认 zh-CN 渲染（不再有第三档）。 -->
+                  <span>{{ user.locale === 'en' ? t('admin.fde.localeEn') : t('admin.fde.localeZh') }}</span>
                 </td>
                 <td class="truncate px-3 py-2.5">
                   <span v-if="user.fde_name" class="max-w-full truncate">{{ user.fde_name }}</span>
@@ -1520,7 +1522,8 @@ onBeforeUnmount(() => {
               data-test="edit-locale"
               class="rounded-md border border-black/20 bg-white px-2 py-1.5 text-sm text-black"
             >
-              <option :value="null">{{ t('admin.fde.localeFollowBrowser') }}</option>
+              <!-- 工单 261214-21（用户 2026-12-14 拍板）：**取消「跟随浏览器」**——必须选一个语言。
+                   那一档在 agent 侧等于「没有语言指令」（run 里没有浏览器），中文提问会被英文平台文档带走。 -->
               <option value="zh-CN">{{ t('admin.fde.localeZh') }}</option>
               <option value="en">{{ t('admin.fde.localeEn') }}</option>
             </select>

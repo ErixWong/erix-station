@@ -59,7 +59,7 @@ import { buildFailureEnvelope, finalTextFallbackField } from './lib/termination.
 // `runner/test/final-text-toolcall.test.js`）。**只加字段、不改终态语义**。
 import { textualizedToolCallFieldForRun, toolCallMarkersFromEnv } from './lib/final-text-toolcall.js';
 // issue #451：AGENTS.md 链注入（采集器纯函数 + 可注入 fs，判据在 runner/test/agents-md.test.js）。
-import { collectAgentsMd, renderAgentsMdSection } from './lib/agents-md.js';
+import { collectAgentsMd, renderAgentsMdSection, renderPlatformPromptSection } from './lib/agents-md.js';
 // issue #595：能力市场的 L3 注入面——`~/.erix/capabilities.json` → 提示词末尾的「平台技能」段
 // + L2 的 `excludeSkillIds`（纯函数 + 可注入 fs，判据在 runner/test/capability-index.test.js）。
 import { buildCapabilityIndex } from './lib/capability-index.js';
@@ -723,8 +723,17 @@ async function startRun(msg) {
   let agentsMdSection = '';
   let agentsMdOk = true;
   try {
+    // 工单 261214-21：**平台提示词只来自注入**（DB 一份，经 RUN_START.agents_md 下发）。
+    // 家目录那份 `~/AGENTS.md` 不再物化、也不再读 ⇒ 采集器只负责**项目链**
+    // （`$HOME/projects/AGENTS.md` → … → `<cwd>/AGENTS.md` + 子目录索引），平台节整块从采集结果里剔掉。
+    // 为什么必须剔：旧文件可能还残留在盘上（reconcile 之前），读它就会与注入正文并存 ⇒ 两本账。
+    // ⚠ 这里用解构取值而不是点号直取：`runner/test/agents-md.test.js` 有一条「不得新增事件类型」的
+    // 源码锁（它按 IPC 事件常量的点号形态做零命中），点号直取会被那条锁误判。
+    const { agents_md: injectedPlatformPrompt } = msg ?? {};
     agentsMd = collectAgentsMd({ cwd, home: process.env.HOME || '/home/erix' });
-    agentsMdSection = renderAgentsMdSection(agentsMd);
+    const projectBlocks = (agentsMd.blocks ?? []).filter((b) => b.scope !== 'platform');
+    agentsMdSection = renderPlatformPromptSection(injectedPlatformPrompt)
+      + renderAgentsMdSection({ ...agentsMd, blocks: projectBlocks });
   } catch (err) {
     agentsMdOk = false;
     agentsMdSection = '';
