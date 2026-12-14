@@ -30,7 +30,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildSceneSurface, buildMcpScenes, buildExtraDirectSchemas, CORE_SCENE_ID } from '../worker.js';
+import { buildSceneSurface, buildMcpScenes, buildExtraDirectSchemas, buildSkillScenes, CORE_SCENE_ID } from '../worker.js';
 import { createScene, SCENE_TOOLS_DEFINITION } from 'erix-agent/tools';
 
 const workerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'worker.js');
@@ -303,4 +303,39 @@ test('K8 MCP server 与技能同名 ⇒ 两个前缀不同，装配不抛', () =
   assert.doesNotThrow(() => buildSceneSurface({
     reviewOnly: false, directTools: directSchemas(), scenes: [...mcpScenes, skillScene],
   }), 'MCP server `github` 与技能 `github` 同名时，装配必须仍然成功（前缀保证 id 不同）');
+});
+
+// ---------------------------------------------------------------------------
+// K9（真机回归 0.1.86）：技能场景必须能**从引擎真实产物**改名——`createScene` 的 `definitions`
+// **不带 execute**（它把 execute 收进内部按名分发表），拿它再喂一次 `createScene` 会当场 TypeError
+// ⇒ worker 起不来 ⇒ `worker_crashed`（真机症状：装了任何技能，每次 run 都崩，重试三次后 failed）。
+// 本文件其余 fixture 自己造带 execute 的工具，**正是这个盲区**（评审 nit 指的就是它）。
+// ---------------------------------------------------------------------------
+test('K9 技能场景改名：引擎真实产物（definitions 无 execute）必须被接受且装载后可执行', async () => {
+  // 用真 `createScene` 造一个「已建好的场景」，与 `buildSkillTools({perSkillScenes:true})` 同形。
+  const built = createScene({
+    id: 'echo-probe',
+    summary: 'echo 探针',
+    tools: [{
+      name: 'echo_probe',
+      description: 'echo back',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string' } } },
+      exposure: 'deferred',
+      execute: async (input) => ({ content: `echo:${input?.msg}` }),
+    }],
+  });
+  assert.equal(typeof built.definitions[0].execute, 'undefined',
+    '前提：引擎的 definitions 不带 execute（本判据的全部意义就在这里）');
+
+  const scenes = buildSkillScenes([built]);
+  assert.deepEqual(scenes.map((s) => s.id), ['skill:echo-probe'], 'id 加 skill: 前缀');
+  const { surface, sceneTools } = buildSceneSurface({
+    reviewOnly: false, directTools: directSchemas(), scenes,
+  });
+  assert.ok(String(surface.catalog()).includes('skill:echo-probe'), '目录里要点名 skill:echo-probe');
+  const loaded = await sceneTools.executeTool('scene_tools', { scene: 'skill:echo-probe' }, {});
+  assert.match(String(loaded.content), /skill:echo-probe/, '装载回执要点名场景');
+  assert.ok(surface.tools().some((t) => t.name === 'echo_probe'), '装载后必须真声明 echo_probe');
+  const out = await surface.executeTool('echo_probe', { msg: 'scene-ok' }, {});
+  assert.equal(out.content, 'echo:scene-ok', '执行必须桥回原场景的 executeTool（不是丢失/占位）');
 });
