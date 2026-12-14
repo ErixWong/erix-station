@@ -2418,8 +2418,7 @@ test('迁移 0059-coach-judge-prompt：platform_prompts 加 coach_judge_prompt�
   assert.match(sql, /ALTER TABLE platform_prompts ADD COLUMN IF NOT EXISTS coach_judge_prompt text NOT NULL DEFAULT ''/i,
     "列定义逐字：ADD COLUMN IF NOT EXISTS coach_judge_prompt text NOT NULL DEFAULT ''（幂等 + 跟随内置）");
   // ② 上限不进 DB：DDL 语句里不写 CHECK / 不写 4000（产品上限只在写侧常量）
-  assert.doesNotMatch(/CREATE TABLE/i.test(sql) ? sql : '', /CREATE TABLE platform_prompts/i,
-    '不重建表，只 ALTER 加一列');
+  assert.doesNotMatch(sql, /CREATE TABLE/i, '不重建表，只 ALTER 加一列');
   // ③ 重放证据 DO 块只读：RAISE NOTICE '0059:'，不含写 DDL/DML
   const doBlocks = sql.match(/DO\s+\$\$[\s\S]*?END\s+\$\$\s*;/gi) || [];
   assert.equal(doBlocks.length, 1, '恰好一个只读「重放证据」DO 块');

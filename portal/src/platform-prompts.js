@@ -699,7 +699,7 @@ export async function enqueueMaterializeForAllFdes({ pool, log = console } = {})
 }
 
 /**
- * `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}` 的写侧。
+ * `PUT /api/admin/prompts/{addendum,agents-md,title-prompt,coach-judge-prompt}` 的写侧。
  *
  * @param {object} opts `{ pool, field, text, actorId, log }`（`field` = DTO 键名）
  * @returns {Promise<{prompts:object, materializeEnqueued:number, renderedBytes:number}>}

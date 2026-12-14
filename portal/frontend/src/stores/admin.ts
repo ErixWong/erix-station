@@ -1139,9 +1139,9 @@ export const useAdminStore = defineStore('admin', {
     },
 
     /**
-     * issue #596 片 B：三个 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`（§4.19-2）。
+     * issue #596 片 B：四个 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt,coach-judge-prompt}`（§4.19-2）。
      *
-     * 三个入口只决定 `field`（路径 slug 的映射在 lib，别处不抄字面量），其余同一套：
+     * 四个入口只决定 `field`（路径 slug 的映射在 lib，别处不抄字面量），其余同一套：
      *   · 成功 ⇒ **用响应 DTO 回填**（它出自 `RETURNING` ⇒ 是真落库的那一份，不是回显输入）；
      *   · 同时收下 `materializeEnqueued` 并折成语义结论 `promptNotice`（`0` / 缺键都是要显式
      *     说出口的事：「已保存，但物化未通知」，不许静默，§4.19-4）；

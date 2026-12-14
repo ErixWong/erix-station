@@ -4056,22 +4056,23 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 ### 4.19 管理台提示词面板（`/api/admin/prompts`，issue #596 片 A）
 
-**一句话**：平台对 agent 说的三句话（`~/AGENTS.md` 的**补充约定**、`~/AGENTS.md` 的**整段覆写**、
-**会话标题的 system**）从「改 `portal/src/materializer.js` + 重建 station-portal 镜像」变成
-「管理台改一行 ⇒ 下一次 run / 下一次改名生效」。真相在 `platform_prompts`（迁移 `0043`，单行表）。
+**一句话**：平台对模型说的四段文本（`~/AGENTS.md` 的**补充约定**、`~/AGENTS.md` 的**整段覆写**、
+**会话标题的 system**、**进度教练判官的 system**）从「改 `portal/src/materializer.js` + 重建 station-portal 镜像」变成
+「管理台改一行 ⇒ 下一次 run / 下一次改名 / 下一次判定生效」。真相在 `platform_prompts`（迁移 `0043` + `0059`，单行表）。
 契约（含为什么这么设计）就是本节：§4.19-1（读侧）、§4.19-2（写侧）、§4.19-3（渲染与字节闸）、§4.19-4（生效时机）、§4.19-5（「真正生效的那份文本」）。这块当初出自的那份带日期设计稿（issue #596 A 片，2026-11-16）已消化进上述各节并删除。
 
-**`""` 就是「跟随内置」**（三列同语义，DB 里不出现 `NULL`）：读侧因此**不需要**区分「没配」与
+**`""` 就是「跟随内置」**（四列同语义，DB 里不出现 `NULL`）：读侧因此**不需要**区分「没配」与
 「配了空」，`isDefault` 判据只有一条（`text === ''`）。整段覆写取空串 = **不要覆写** —— 没有
 「覆写成一份空文档」这种配置（标识行由代码追加，文件永远不为空）。**库里故意不写长度 CHECK** —— 分层是迁移 0036 立下的那一套：物理上的荒谬归 DB 挡，产品可接受的区间是策略、由**写侧**挡（§4.19-2）。`updated_by` 是 uuid 但**故意不建外键**（迁移 `0043`：管理员那行被停用或删掉，不许把配置一起带走）。
 
-**生效时机是这块的全部价值**，三条各不相同，页面必须逐条显示：
+**生效时机是这块的全部价值**，四条各不相同，页面必须逐条显示：
 
 | 块 | DB 列 | 落点 | 生效时机 |
 |---|---|---|---|
 | 平台补充约定 | `agents_md_addendum` | `~/AGENTS.md` 末尾「平台补充约定」那一节 | 保存 ⇒ 入队重物化 ⇒ **该工位下一次 run** |
 | 平台约定整段覆写 | `agents_md_override` | 替换 `renderHomeAgentsMd()` 的正文主体（标识行仍由代码追加）| 同上 |
 | 会话标题提示词 | `title_prompt` | `title-llm.js` 发请求时的 system | 保存 ⇒ **下一次改名**（手工「AI 改名」与自动改名同一条解析路径）|
+| 教练判官提示词 | `coach_judge_prompt` | `coach-judge.js#judgeOnce` 发给判官的 system | 保存 ⇒ **下一次判定**（每拍现读，读不到回落内置）|
 
 与 §4.15 同口径**不缓存**：物化与改名每次现读那一行 ⇒ 保存即生效，写侧也不需要 `invalidate()`
 （没东西可失效）。表不存在 / 读失败 / 读超时 ⇒ **回落内置**（`reason` 见下），**永不 500**：
@@ -4158,10 +4159,10 @@ Content-Type: application/json
 ⚠ **不新增错误码**：这一节的全部失败都是既有的 `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited`（`details.field` 负责说清是哪一格）。
 
-**限流（#664）**：三条 `PUT` 各挂一个 `createRateLimiter`（口径照登录 / `mailtest` / `tls*`）；
+**限流（#664）**：四条 `PUT` 各挂一个 `createRateLimiter`（口径照登录 / `mailtest` / `tls*`）；
 只读的那条 `GET /api/admin/prompts` **不限流**。限的是**成功保存**（`createRateLimiter` 只有
 `recordFailure` 一个计数入口）——越界 / 形状错的 `400` 没有扇出，**不计入、不烧配额**。
-键 = `platformPrompt:<端点 slug>:<操作者 id>` ⇒ **三个端点各自独立计数**，不同管理员互不影响。
+键 = `platformPrompt:<端点 slug>:<操作者 id>` ⇒ **四个端点各自独立计数**，不同管理员互不影响。
 
 超阈的响应形状（与登录 / `mailtest` 同一个 429 信封）：
 

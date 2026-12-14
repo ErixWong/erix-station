@@ -4056,22 +4056,23 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
 
 ### 4.19 The admin console's prompts panel (`/api/admin/prompts`, issue #596 slice A)
 
-**In one line**: the three things the platform says to the agent (the **addendum convention** of `~/AGENTS.md`, the
-**full-section override** of `~/AGENTS.md`, and **the system prompt of the conversation title**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
-"an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename". The truth lives in `platform_prompts` (migration `0043`, a single-row table).
+**In one line**: the four pieces of text the platform hands to a model (the **addendum convention** of `~/AGENTS.md`, the
+**full-section override** of `~/AGENTS.md`, **the system prompt of the conversation title**, and **the progress-coach judge's system prompt**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
+"an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename / the next judgement". The truth lives in `platform_prompts` (migrations `0043` + `0059`, a single-row table).
 The contract — including why it is designed this way — is this section: §4.19-1 (read side), §4.19-2 (write side), §4.19-3 (rendering and the byte gate), §4.19-4 (effective timing), §4.19-5 ("the copy actually in effect"). The dated design note this block came out of (issue #596 slice A, 2026-11-16) has been digested into those sections and deleted.
 
-**`""` means "follow the built-in"** (the same semantics in all three columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
+**`""` means "follow the built-in"** (the same semantics in all four columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
 `"configured as empty", `isDefault` has exactly one criterion (`text === ''`). An empty full-section override = **do not override** —— there is no
 configuration called "override with an empty document" (the identity line is appended by code, so the file is never empty). **The database carries no length CHECK on purpose** — the layering is the one migration 0036 established: physical absurdity is the DB's job to stop, while the product's acceptable range is policy that the **write side** enforces (§4.19-2). `updated_by` is a uuid **with no foreign key**, deliberately (migration `0043`: an administrator's row being deactivated or deleted must not take the configuration with it).
 
-**The effective timing is the whole value of this block**, the three differ from each other, and the page must show them one by one:
+**The effective timing is the whole value of this block**, the four differ from each other, and the page must show them one by one:
 
 | Block | DB column | Where it lands | Effective when |
 |---|---|---|---|
 | The platform addendum convention | `agents_md_addendum` | the addendum section at the end of `~/AGENTS.md`, its heading `平台补充约定` is program-sent at portal/src/materializer.js:444 and its en variant at :457 | save ⇒ re-materialisation enqueued ⇒ **that workstation's next run** |
 | Full-section override of the platform convention | `agents_md_override` | replaces the body of `renderHomeAgentsMd()` (the identity line is still appended by code)| same as above |
 | Conversation-title prompt | `title_prompt` | the system used when `title-llm.js` sends the request | save ⇒ **the next rename** (manual "AI rename" and automatic rename share one parsing path)|
+| Coach judge prompt | `coach_judge_prompt` | the `system` message `coach-judge.js#judgeOnce` sends to the judge | save ⇒ **the next judgement** (read fresh every tick, falls back to the built-in when unreadable) |
 
 Same wording as §4.15: **no cache** —— materialisation and renaming read that row fresh every time ⇒ saving takes effect at once, and the write side needs no `invalidate()` either
 (there is nothing to invalidate). A missing table / a failed read / a read timeout ⇒ **fall back to the built-in** (`reason` below), **never a 500**:
@@ -4164,10 +4165,10 @@ Content-Type: application/json
 ⚠ **No new error code**: every failure in this section is one of the existing `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited` (`details.field` is what says which cell).
 
-**Rate limiting (#664)**: each of the three `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
+**Rate limiting (#664)**: each of the four `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
 the read-only `GET /api/admin/prompts` **is not rate limited**. What is limited is **successful saves** (`createRateLimiter` has only
 `recordFailure` as its counting entry) —— an out-of-bounds or wrongly shaped `400` has no fan-out, so it is **not counted and burns no quota**.
-Key = `platformPrompt:<endpoint slug>:<operator id>` ⇒ **the three endpoints count independently**, different administrators do not affect each other.
+Key = `platformPrompt:<endpoint slug>:<operator id>` ⇒ **the four endpoints count independently**, different administrators do not affect each other.
 
 The shape of the over-threshold response (the same 429 envelope as login / `mailtest`):
 

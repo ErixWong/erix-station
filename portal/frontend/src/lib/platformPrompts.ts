@@ -24,10 +24,10 @@
 //      不去读服务端的 `isDefault`：读侧的判据本来就是它，读两份真相迟早分叉。
 import type { ApiError } from '../api';
 
-/** `GET /api/admin/prompts`（也是三个 `PUT` 响应里 DTO 那一份的路径前缀）。 */
+/** `GET /api/admin/prompts`（也是四个 `PUT` 响应里 DTO 那一份的路径前缀）。 */
 export const PLATFORM_PROMPTS_PATH = '/api/admin/prompts';
 
-/** 三块的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
+/** 四块的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
 export const PROMPT_FIELD_KEYS = ['addendum', 'agentsMd', 'titlePrompt', 'coachJudgePrompt'] as const;
 export type PromptFieldKey = (typeof PROMPT_FIELD_KEYS)[number];
 

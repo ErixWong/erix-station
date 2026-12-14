@@ -141,6 +141,7 @@ async function freshSchema() {
   agents_md_addendum text NOT NULL DEFAULT '',
   agents_md_override text NOT NULL DEFAULT '',
   title_prompt       text NOT NULL DEFAULT '',
+  coach_judge_prompt text NOT NULL DEFAULT '',
   updated_at         timestamptz NOT NULL DEFAULT now(),
   updated_by         uuid
 )`);
@@ -238,7 +239,7 @@ async function saveOnce(column, text) {
 }
 
 const readRow = async () => (await pool.query(
-  `SELECT agents_md_addendum, agents_md_override, title_prompt, updated_by
+  `SELECT agents_md_addendum, agents_md_override, title_prompt, coach_judge_prompt, updated_by
      FROM ${SCHEMA}.platform_prompts WHERE id = 1`,
 )).rows[0];
 
@@ -410,6 +411,47 @@ test('P8-db：走 updatePlatformPrompts 保存一次 ⇒ 设置一行更新、au
       assert.deepEqual(out.rows.map((r) => r.state), ['pending', 'pending'],
         'state=pending（循环可消费）');
       assert.deepEqual(out.rows.map((r) => r.payload), [{}, {}], 'payload 空对象（latest-wins，不带正文）');
+    } finally {
+      await client.release();
+    }
+  });
+
+// ---------------------------------------------------------------------------
+// 2b) #1162：第四格 `coach_judge_prompt` 在真库上走一遍（`SAVE_SQL` 的 snap / nxt / RETURNING 新分支）
+// ---------------------------------------------------------------------------
+
+test('CJ-db：coach_judge_prompt 保存 / 回读 / 审计（field=coach_judge_prompt，previous_* 是紧邻前值）、不涉物化',
+  async () => {
+    await freshSchema();
+    const client = await schemaClient();
+    try {
+      const first = await updatePlatformPrompts({
+        pool: client, field: 'coachJudgePrompt', text: '只看测试与 git。', actorId: ACTOR,
+      });
+      assert.equal(first.prompts.coachJudgePrompt.text, '只看测试与 git。', '响应出自 RETURNING（库里那份）');
+      assert.equal(first.prompts.coachJudgePrompt.isDefault, false);
+      assert.equal(first.materializeEnqueued, 0, '判官不涉物化 ⇒ 真库里也不入队');
+      assert.equal((await readRow()).coach_judge_prompt, '只看测试与 git。', '真库里落的是新列');
+      // 其它三格没被整行覆盖刷掉
+      const row = await readRow();
+      assert.equal(row.agents_md_addendum, '');
+      assert.equal(row.agents_md_override, '');
+      assert.equal(row.title_prompt, '');
+
+      const second = await updatePlatformPrompts({
+        pool: client, field: 'coachJudgePrompt', text: '', actorId: ACTOR,
+      });
+      assert.equal(second.prompts.coachJudgePrompt.isDefault, true, '回空串 ⇒ 跟随内置');
+      assert.equal((await readRow()).coach_judge_prompt, '');
+
+      const audits = await auditRows();
+      assert.equal(audits.length, 2, '两次保存两条审计');
+      assert.equal(audits[0].details.field, 'coach_judge_prompt', '审计记列名');
+      assert.equal(audits[0].details.previous_sha256, sha(''), '首存旧值 = 空（跟随内置）');
+      assert.equal(audits[0].details.text_sha256, sha('只看测试与 git。'));
+      assert.equal(audits[1].details.previous_sha256, sha('只看测试与 git。'), '第二次的旧值是紧邻前值');
+      const out = await pool.query(`SELECT count(*)::int AS n FROM ${SCHEMA}.materialize_outbox`);
+      assert.equal(out.rows[0].n, 0, '不涉物化 ⇒ 一条 outbox 都没有');
     } finally {
       await client.release();
     }
