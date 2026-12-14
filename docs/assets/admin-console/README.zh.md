@@ -14,6 +14,10 @@
 - **一张图一件事**：它是给某个判据做证据的，不是产品宣传图；别拿它当 UI 参考基线（UI 会变，图不会）。
 - **别放截图做测试夹具**：e2e 截图仍落临时目录、不提交（口径见 `docs/testing.md` §1.2）。
 
+- **引用格式**：指向 `main` 上的地址 —— `https://github.com/ErixWong/erix-station/raw/main/docs/assets/admin-console/<文件名>.png`。
+  某条 issue 回复需要把证据**钉死**（日后改名也不改变它显示的内容）时，改用**带 commit SHA** 的形式：`.../raw/<完整 sha>/docs/assets/...`。
+- **删图之前先查还有没有 issue 回复指着它**：`gh api "search/issues?q=repo:ErixWong/erix-station+<不含扩展名的文件名>" --jq .total_count`。
+  2026-12-14 实测：#817 的评论里 4 处、#818 的评论里 4 处指向本目录 ⇒ **这六张图都在被引用**，删了就是把还在用的证据打断链。
 ## 现存清单
 
 | 文件 | 出处 | 讲什么 |
