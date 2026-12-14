@@ -919,4 +919,21 @@ describe('AdminUsersView 开户主模型接受 vision（mount + fetch 桩，fix-
     expect(expectedIdsFor('vision').length).toBeGreaterThan(0);
     expect(new Set(ALL_TYPE_MODELS.map((m) => m.type)).size).toBe(7);
   });
+
+  // issue #1174：定价不全（后端 available=false）的模型不进开户下拉，也不会让 provider 变不可选。
+  it('#1174 定价不全（available=false）的模型不进主模型下拉，同供应商其它模型仍在', async () => {
+    const w = await mountViewWithProviders([
+      {
+        id: 'pv', name: 'mixed', base_url: 'https://mixed.example.com/v1', enabled: true,
+        models: [
+          { id: 'm-incomplete', provider_id: 'pv', model_id: 'pk-incomplete', model_name: 'no-cache', name: 'No Cache', type: 'text', tool_calling: true, context_window: null, enabled: true, pricing_configured: true, cache_pricing_configured: false, available: false },
+          { id: 'm-full', provider_id: 'pv', model_id: 'pk-full', model_name: 'full', name: 'Full', type: 'text', tool_calling: true, context_window: null, enabled: true, pricing_configured: true, cache_pricing_configured: true, available: true },
+        ],
+      },
+    ]);
+    await w.find('[data-test="new-user-llm-provider"]').setValue('pv');
+    await flushPromises();
+    expect(optTexts(w, '[data-test="new-user-llm-provider"]')).toContain('mixed');
+    expect(optionIds(w, '[data-test="new-user-main-model"]')).toEqual(['m-full']);
+  });
 });

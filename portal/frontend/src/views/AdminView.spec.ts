@@ -832,6 +832,115 @@ describe('AdminView · LLM 管理', () => {
     wrapper.unmount();
   });
 
+  // issue #1174：cache read / cache write 单价，四价齐全才可用
+  it('#1174 定价：四价换算与极小值、逐字段回填（价目表值不冻结）、清空四字段、列表四价与定价不全徽标', async () => {
+    const providers = {
+      items: [
+        {
+          id: 'p1', name: 'openai', base_url: 'https://api.openai.com/v1',
+          models: [
+            {
+              // 四价都有生效值，但来源混合：input/cache read 是显式覆盖，output/cache write 来自价目表
+              id: 'm1', provider_id: 'p1', model_id: 'mixed-model', model_name: 'mixed-model', name: 'Mixed', type: 'text',
+              tool_calling: true, context_window: 128000, max_tokens: 16384, enabled: true,
+              litellm_params: { model: 'openai/mixed' },
+              input_cost_per_token: 0.00000028, output_cost_per_token: 0.0000011,
+              cache_read_input_token_cost: 0.000000028, cache_creation_input_token_cost: 0.00000035,
+              pricing_configured: true, pricing_source: 'override',
+              cache_pricing_configured: true, available: true,
+              pricing_sources: {
+                input_cost_per_token: 'override', output_cost_per_token: 'cost_map',
+                cache_read_input_token_cost: 'override', cache_creation_input_token_cost: 'cost_map',
+              },
+            },
+            {
+              // input/output 显式、cache 没设 ⇒ 生效值由 input 兜底 ⇒ 定价不全、不可用
+              id: 'm2', provider_id: 'p1', model_id: 'no-cache-model', model_name: 'no-cache-model', name: 'NoCache', type: 'text',
+              tool_calling: true, context_window: null, max_tokens: null, enabled: true,
+              input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+              cache_read_input_token_cost: 0.000001, cache_creation_input_token_cost: 0.000001,
+              pricing_configured: true, pricing_source: 'override',
+              cache_pricing_configured: false, available: false,
+              pricing_sources: {
+                input_cost_per_token: 'override', output_cost_per_token: 'override',
+                cache_read_input_token_cost: 'fallback_input', cache_creation_input_token_cost: 'fallback_input',
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const { wrapper, fetchFn } = await mountAdmin('/admin/llm', (url, init) => {
+      if (url === '/api/admin/llm/providers') return jsonResponse(200, providers);
+      if (url === '/api/admin/llm/providers/p1/models' && init?.method === 'POST') return jsonResponse(201, {});
+      if (url === '/api/admin/llm/models/m1' && init?.method === 'PATCH') return jsonResponse(200, {});
+      return undefined;
+    });
+    const rows = wrapper.findAll('[data-test="model-row"]');
+    // 四价齐全：价格列展示四个 USD/1M 价
+    const priced = rows[0].get('[data-test="model-pricing"]').text();
+    expect(priced).toContain('$0.28');
+    expect(priced).toContain('$1.1');
+    expect(priced).toContain('$0.028');
+    expect(priced).toContain('$0.35');
+    // cache 只有兜底值：徽标「定价不全」，不展示价格
+    expect(rows[1].get('[data-test="model-pricing-incomplete"]').text()).toBe('定价不全（缺 cache 单价）');
+    expect(rows[1].find('[data-test="model-pricing"]').exists()).toBe(false);
+
+    // 新增：USD/1M → 每 token，含极小值（cache read 0.1 → 1e-7）与 0（cache write 合法值）
+    await wrapper.get('[data-test="open-add-model"]').trigger('click');
+    const addForm = wrapper.get('[data-test="add-model-form"]');
+    await addForm.findAll('input')[0].setValue('four-price');
+    await addForm.get('[data-test="add-model-upstream-id"]').setValue('openai/four-price');
+    await addForm.findAll('input')[2].setValue('Four');
+    await addForm.get('[data-test="add-model-input-cost"]').setValue('0.5');
+    await addForm.get('[data-test="add-model-output-cost"]').setValue('1.5');
+    await addForm.get('[data-test="add-model-cache-read-cost"]').setValue('0.1');
+    await addForm.get('[data-test="add-model-cache-write-cost"]').setValue('0');
+    await addForm.trigger('submit.prevent');
+    await flushPromises();
+    const postBody = JSON.parse(String(callsTo(fetchFn, 'POST', '/api/admin/llm/providers/p1/models')[0][1]?.body));
+    expect(postBody.input_cost_per_token).toBeCloseTo(0.0000005, 12);
+    expect(postBody.output_cost_per_token).toBeCloseTo(0.0000015, 12);
+    expect(postBody.cache_read_input_token_cost).toBeCloseTo(0.0000001, 12);
+    expect(postBody.cache_creation_input_token_cost).toBe(0);
+
+    // 编辑：逐字段回填——只有 source=override 的字段回填，价目表值留空（不冻结成覆盖值）
+    await rows[0].get('[data-test="edit-model"]').trigger('click');
+    const editForm = wrapper.get('[data-test="edit-model-form"]');
+    const inputValue = (sel: string) => (editForm.get(sel).element as HTMLInputElement).value;
+    expect(inputValue('[data-test="edit-model-input-cost"]')).toBe('0.28');
+    expect(inputValue('[data-test="edit-model-output-cost"]')).toBe('');
+    expect(inputValue('[data-test="edit-model-cache-read-cost"]')).toBe('0.028');
+    expect(inputValue('[data-test="edit-model-cache-write-cost"]')).toBe('');
+    // 只有一个字段是 override 也要给出「清空定价」
+    expect(editForm.find('[data-test="edit-model-clear-pricing"]').exists()).toBe(true);
+
+    // 只补 cache write（3.75 USD/1M）：回填过的 override 字段原值重发，**没回填的价目表字段一个键都不带**
+    // ⇒ 不会被冻结成覆盖值。
+    await editForm.get('[data-test="edit-model-cache-write-cost"]').setValue('3.75');
+    await editForm.trigger('submit.prevent');
+    await flushPromises();
+    const patchBody = JSON.parse(String(callsTo(fetchFn, 'PATCH', '/api/admin/llm/models/m1')[0][1]?.body));
+    expect(patchBody.cache_creation_input_token_cost).toBeCloseTo(0.00000375, 12);
+    expect(patchBody.input_cost_per_token).toBeCloseTo(0.00000028, 12);
+    expect(patchBody.cache_read_input_token_cost).toBeCloseTo(0.000000028, 12);
+    expect(Object.hasOwn(patchBody, 'output_cost_per_token')).toBe(false);
+
+    // 清空定价：四个字段一起发 null
+    await wrapper.findAll('[data-test="model-row"]')[0].get('[data-test="edit-model"]').trigger('click');
+    const clearForm = wrapper.get('[data-test="edit-model-form"]');
+    await clearForm.get('[data-test="edit-model-clear-pricing"]').setValue(true);
+    await clearForm.trigger('submit.prevent');
+    await flushPromises();
+    const cleared = JSON.parse(String(callsTo(fetchFn, 'PATCH', '/api/admin/llm/models/m1')[1][1]?.body));
+    expect(cleared.input_cost_per_token).toBeNull();
+    expect(cleared.output_cost_per_token).toBeNull();
+    expect(cleared.cache_read_input_token_cost).toBeNull();
+    expect(cleared.cache_creation_input_token_cost).toBeNull();
+    wrapper.unmount();
+  });
+
   // --- #296：两个名字分开（调用名 = 数据面 model_name，显示名 = display_name） -----------------
   const TWO_NAMES_PROVIDERS = {
     items: [

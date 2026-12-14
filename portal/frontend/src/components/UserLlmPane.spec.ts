@@ -748,3 +748,25 @@ describe('UserLlmPane · 三个槽位的回填按单源谓词解析（#1091 二�
     expect(valueOf('[data-test="vision-model"]')).toBe('');
   });
 });
+
+// ── issue #1174：定价不全（后端 available=false）的模型不可选，存量绑定要告警 ──────────────
+describe('UserLlmPane · 定价不全的模型不进下拉（#1174）', () => {
+  const MIXED_PROVIDERS = [
+    {
+      id: 'p1', name: 'openai', base_url: 'https://api.openai.com/v1',
+      models: [
+        // 四价不全（GET_CONFIG 里正是它被绑着）：存量可跑，但不再可选
+        { id: 'm1', provider_id: 'p1', model_id: 'pk-m1', model_name: 'gpt-4o', name: 'GPT-4o', type: 'text', tool_calling: true, context_window: 128000, enabled: true, pricing_configured: true, cache_pricing_configured: false, available: false },
+        { id: 'm3', provider_id: 'p1', model_id: 'pk-m3', model_name: 'claude-x', name: 'Claude X', type: 'text', tool_calling: true, context_window: null, enabled: true, pricing_configured: true, cache_pricing_configured: true, available: true },
+      ],
+    },
+  ] as LlmProvider[];
+
+  it('available=false 不在主模型下拉里；存量绑定指向它时面板告警', async () => {
+    const { wrapper } = await mountPane(undefined, FDE_USER, [], MIXED_PROVIDERS);
+    expect(optionIds(wrapper, '[data-test="main-model"]')).toEqual(['m3']);
+    // 存量绑定仍指向定价不全的模型 ⇒ 必须告警，否则「下次保存会被拒」在界面上看不出来
+    expect(wrapper.find('[data-test="unpriced-warning"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="unpriced-warning"]').text()).toContain('定价不全');
+  });
+});

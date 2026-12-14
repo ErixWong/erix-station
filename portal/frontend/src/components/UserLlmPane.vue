@@ -68,9 +68,11 @@ const actionButtonSizeClass = 'inline-flex min-h-8 items-center whitespace-nowra
 // vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型。
 
 // 当前供应商下启用中的模型（旧 ms = (p?.models ?? []).filter((m) => m.enabled)）。
+// issue #1174：定价不全（`available === false`）的模型不出现在下拉（后端绑定同样会拒）。
+// 用 `!== false` 兼容旧后端没下发该字段的情形。
 const enabledModels = computed<LlmModel[]>(() => {
   const p = props.providers.find((x) => x.id === providerId.value);
-  return (p?.models ?? []).filter((m) => m.enabled);
+  return (p?.models ?? []).filter((m) => m.enabled && m.available !== false);
 });
 
 const mainOptions = computed(() => enabledModels.value.filter((m) => slotAcceptsType('main', m.type) && m.tool_calling === true));
@@ -288,7 +290,10 @@ const unpricedSelected = computed(() => {
   if (ids.length === 0) return [];
   return props.providers
     .flatMap((p) => p.models)
-    .filter((m) => m.pricing_configured === false && ids.includes(m.model_id));
+    // #1174：存量绑定照旧可跑，但缺 cache 单价（或后端判定 available=false）同样要告警——
+    // 否则「下次保存就被拒」这件事在界面上完全看不出来。
+    .filter((m) => ids.includes(m.model_id)
+      && (m.pricing_configured === false || m.cache_pricing_configured === false || m.available === false));
 });
 
 // 金额展示：后端给的是原始浮点（0.08440703999999999 这种二进制尾巴），

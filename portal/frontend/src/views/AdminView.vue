@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import ModalShell from '../components/ModalShell.vue';
-import { MODEL_TYPES, useAdminStore, type LlmModel, type LlmProvider } from '../stores/admin';
+import { MODEL_TYPES, useAdminStore, type LlmModel, type LlmPricingField, type LlmProvider } from '../stores/admin';
 
 const { t } = useI18n();
 const admin = useAdminStore();
@@ -29,11 +29,17 @@ const modelForm = reactive({
   max_output_tokens: '',
   input_cost_per_1m: '' as string | number,
   output_cost_per_1m: '' as string | number,
+  // issue #1174：cache 读写单价同样以 USD/1M 输入（换算复用 inputToPerToken / perTokenToInput，
+  // **前端不额外加数字校验**——判据只在后端一处）。
+  cache_read_cost_per_1m: '' as string | number,
+  cache_creation_cost_per_1m: '' as string | number,
 });
 const modelEditForm = reactive({
   model: '', call_name: '', name: '', type: 'text', tool_calling: false, context_window: '', max_tokens: '',
   max_output_tokens: '',
-  input_cost_per_1m: '' as string | number, output_cost_per_1m: '' as string | number, clear_pricing: false,
+  input_cost_per_1m: '' as string | number, output_cost_per_1m: '' as string | number,
+  cache_read_cost_per_1m: '' as string | number, cache_creation_cost_per_1m: '' as string | number,
+  clear_pricing: false,
 });
 // #296：改「调用名」= 改 FDE 手里正在用的那个名字 ⇒ 必须点一次确认（确认前零请求，同 #246 改块先例）。
 // 非 null 就渲染确认框；payload 是已组装好、等确认后才发出去的那一份 PATCH。
@@ -71,6 +77,25 @@ function formatPerMillion(value?: number | null): string {
 }
 
 const editPricingFromCostMap = computed(() => editingModel.value?.pricing_source === 'cost_map');
+
+// --- issue #1174：四价（input / output / cache read / cache write）逐字段来源 --------------
+// 回填**只认 override**：价目表命中或 input 兜底出来的数都不是管理员设过的，回填进表单就等于
+// 把当日价目表冻结成覆盖值（旧行为已为此踩过坑）。逐字段判，不按 pricing_source 一刀切。
+const PRICING_FIELDS: LlmPricingField[] = [
+  'input_cost_per_token', 'output_cost_per_token', 'cache_read_input_token_cost', 'cache_creation_input_token_cost',
+];
+
+/** 该字段是不是管理员显式设过的价（旧数据没有 `pricing_sources` 时退回 `pricing_source === 'override'`，且只给 input/output）。 */
+function isOverridePricing(model: LlmModel, field: LlmPricingField): boolean {
+  if (model.pricing_sources) return model.pricing_sources[field] === 'override';
+  return model.pricing_source === 'override' && (field === 'input_cost_per_token' || field === 'output_cost_per_token');
+}
+
+/** 「清空定价」复选框：任一价是显式覆盖就给出（清空 = 四个字段一起发 null）。 */
+const editPricingHasOverride = computed(() => {
+  const model = editingModel.value;
+  return model !== null && PRICING_FIELDS.some((field) => isOverridePricing(model, field));
+});
 
 type DeleteTarget = { type: 'provider'; provider: LlmProvider } | { type: 'model'; model: LlmModel };
 const deleteTarget = ref<DeleteTarget | null>(null);
@@ -136,6 +161,8 @@ function openAddModel(providerId: string) {
   modelForm.max_output_tokens = '';
   modelForm.input_cost_per_1m = '';
   modelForm.output_cost_per_1m = '';
+  modelForm.cache_read_cost_per_1m = '';
+  modelForm.cache_creation_cost_per_1m = '';
   selectedProviderId.value = providerId;
 }
 
@@ -148,6 +175,8 @@ async function onAddModel() {
   if (!providerId) return;
   const inputCost = inputToPerToken(modelForm.input_cost_per_1m);
   const outputCost = inputToPerToken(modelForm.output_cost_per_1m);
+  const cacheReadCost = inputToPerToken(modelForm.cache_read_cost_per_1m);
+  const cacheCreationCost = inputToPerToken(modelForm.cache_creation_cost_per_1m);
   const err = await admin.addModel(providerId, {
     model_id: modelForm.model_id.trim(),
     model: modelForm.model.trim(),
@@ -160,6 +189,8 @@ async function onAddModel() {
     max_output_tokens: modelForm.max_output_tokens ? Number(modelForm.max_output_tokens) : null,
     ...(inputCost === undefined ? {} : { input_cost_per_token: inputCost }),
     ...(outputCost === undefined ? {} : { output_cost_per_token: outputCost }),
+    ...(cacheReadCost === undefined ? {} : { cache_read_input_token_cost: cacheReadCost }),
+    ...(cacheCreationCost === undefined ? {} : { cache_creation_input_token_cost: cacheCreationCost }),
   });
   if (!err && !admin.llmErr) closeAddModel();
 }
@@ -175,10 +206,12 @@ function openEditModel(model: LlmModel) {
   modelEditForm.max_tokens = model.max_tokens === null ? '' : String(model.max_tokens);
   // #309：旧后端 / 旧数据可能没这个字段 ⇒ `== null` 一并当「留空（= 不改）」处理。
   modelEditForm.max_output_tokens = model.max_output_tokens == null ? '' : String(model.max_output_tokens);
-  // 只回填本模型「显式」定价；价目表自动命中时不回填，避免把当日价目表冻结成覆盖值。
-  const hasOverride = model.pricing_source === 'override';
-  modelEditForm.input_cost_per_1m = hasOverride ? perTokenToInput(model.input_cost_per_token) : '';
-  modelEditForm.output_cost_per_1m = hasOverride ? perTokenToInput(model.output_cost_per_token) : '';
+  // 只回填本模型「显式」定价，且**逐字段**判（#1174）：价目表命中或 input 兜底出来的数都不回填，
+  // 避免把当日价目表冻结成覆盖值。
+  modelEditForm.input_cost_per_1m = isOverridePricing(model, 'input_cost_per_token') ? perTokenToInput(model.input_cost_per_token) : '';
+  modelEditForm.output_cost_per_1m = isOverridePricing(model, 'output_cost_per_token') ? perTokenToInput(model.output_cost_per_token) : '';
+  modelEditForm.cache_read_cost_per_1m = isOverridePricing(model, 'cache_read_input_token_cost') ? perTokenToInput(model.cache_read_input_token_cost) : '';
+  modelEditForm.cache_creation_cost_per_1m = isOverridePricing(model, 'cache_creation_input_token_cost') ? perTokenToInput(model.cache_creation_input_token_cost) : '';
   modelEditForm.clear_pricing = false;
   pendingCallName.value = null;
   callNameError.value = '';
@@ -189,6 +222,9 @@ function openEditModel(model: LlmModel) {
 function buildModelPatch(callName: string | null): ModelPatch {
   const inputCost = modelEditForm.clear_pricing ? null : inputToPerToken(modelEditForm.input_cost_per_1m);
   const outputCost = modelEditForm.clear_pricing ? null : inputToPerToken(modelEditForm.output_cost_per_1m);
+  // #1174：四个价同一三态（留空 = 不带键 = 保持现值；勾选清空 = 四个一起发 null）。
+  const cacheReadCost = modelEditForm.clear_pricing ? null : inputToPerToken(modelEditForm.cache_read_cost_per_1m);
+  const cacheCreationCost = modelEditForm.clear_pricing ? null : inputToPerToken(modelEditForm.cache_creation_cost_per_1m);
   return {
     ...(modelEditForm.model.trim() ? { model: modelEditForm.model.trim() } : {}),
     ...(callName === null ? {} : { call_name: callName }),
@@ -202,6 +238,8 @@ function buildModelPatch(callName: string | null): ModelPatch {
     ...(modelEditForm.max_output_tokens ? { max_output_tokens: Number(modelEditForm.max_output_tokens) } : {}),
     ...(inputCost === undefined ? {} : { input_cost_per_token: inputCost }),
     ...(outputCost === undefined ? {} : { output_cost_per_token: outputCost }),
+    ...(cacheReadCost === undefined ? {} : { cache_read_input_token_cost: cacheReadCost }),
+    ...(cacheCreationCost === undefined ? {} : { cache_creation_input_token_cost: cacheCreationCost }),
   };
 }
 
@@ -387,8 +425,13 @@ onMounted(() => {
                       data-test="model-pricing-missing"
                       class="rounded border border-amber-600 bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-700"
                     >{{ t('admin.llm.pricingMissing') }}</span>
+                    <span
+                      v-else-if="m.cache_pricing_configured === false"
+                      data-test="model-pricing-incomplete"
+                      class="rounded border border-amber-600 bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-700"
+                    >{{ t('admin.llm.pricingIncomplete') }}</span>
                     <span v-else data-test="model-pricing" class="text-xs text-black/70">
-                      {{ formatPerMillion(m.input_cost_per_token) }} / {{ formatPerMillion(m.output_cost_per_token) }}<span class="text-black/40"> · /1M</span>
+                      {{ formatPerMillion(m.input_cost_per_token) }} / {{ formatPerMillion(m.output_cost_per_token) }} / {{ formatPerMillion(m.cache_read_input_token_cost) }} / {{ formatPerMillion(m.cache_creation_input_token_cost) }}<span class="text-black/40"> · /1M</span>
                     </span>
                   </td>
                   <td class="py-1 pr-3">
@@ -559,6 +602,14 @@ onMounted(() => {
         {{ t('admin.llm.outputCostLabel') }}
         <input v-model="modelForm.output_cost_per_1m" data-test="add-model-output-cost" type="number" min="0" step="any" placeholder="1.10" class="rounded-md border border-black/20 px-2 py-1 text-sm">
       </label>
+      <label class="flex flex-col gap-1 text-xs text-black/55">
+        {{ t('admin.llm.cacheReadCostLabel') }}
+        <input v-model="modelForm.cache_read_cost_per_1m" data-test="add-model-cache-read-cost" type="number" min="0" step="any" placeholder="0.30" class="rounded-md border border-black/20 px-2 py-1 text-sm">
+      </label>
+      <label class="flex flex-col gap-1 text-xs text-black/55">
+        {{ t('admin.llm.cacheWriteCostLabel') }}
+        <input v-model="modelForm.cache_creation_cost_per_1m" data-test="add-model-cache-write-cost" type="number" min="0" step="any" placeholder="3.75" class="rounded-md border border-black/20 px-2 py-1 text-sm">
+      </label>
       <p class="text-[0.7rem] text-black/45 sm:col-span-2">{{ t('admin.llm.pricingHintAdd') }}</p>
       <label class="flex items-center gap-1 text-xs text-black/55">
         <input v-model="modelForm.tool_calling" type="checkbox" class="accent-brand"> tool_calling
@@ -662,6 +713,14 @@ onMounted(() => {
         {{ t('admin.llm.outputCostLabel') }}
         <input v-model="modelEditForm.output_cost_per_1m" data-test="edit-model-output-cost" type="number" min="0" step="any" :disabled="modelEditForm.clear_pricing" class="rounded-md border border-black/20 px-2 py-1 text-sm disabled:bg-black/5">
       </label>
+      <label class="flex flex-col gap-1 text-xs text-black/55">
+        {{ t('admin.llm.cacheReadCostLabel') }}
+        <input v-model="modelEditForm.cache_read_cost_per_1m" data-test="edit-model-cache-read-cost" type="number" min="0" step="any" :disabled="modelEditForm.clear_pricing" class="rounded-md border border-black/20 px-2 py-1 text-sm disabled:bg-black/5">
+      </label>
+      <label class="flex flex-col gap-1 text-xs text-black/55">
+        {{ t('admin.llm.cacheWriteCostLabel') }}
+        <input v-model="modelEditForm.cache_creation_cost_per_1m" data-test="edit-model-cache-write-cost" type="number" min="0" step="any" :disabled="modelEditForm.clear_pricing" class="rounded-md border border-black/20 px-2 py-1 text-sm disabled:bg-black/5">
+      </label>
       <p class="text-[0.7rem] text-black/45 sm:col-span-2">
         <template v-if="editPricingFromCostMap">{{ t('admin.llm.pricingFromCostMap') }} </template>{{ t('admin.llm.pricingHintEdit') }}
       </p>
@@ -669,7 +728,7 @@ onMounted(() => {
         <input v-model="modelEditForm.tool_calling" type="checkbox" class="accent-brand"> tool_calling
       </label>
       <label
-        v-if="editingModel?.pricing_source === 'override'"
+        v-if="editPricingHasOverride"
         class="flex items-center gap-1 text-xs text-black/55"
       >
         <input v-model="modelEditForm.clear_pricing" data-test="edit-model-clear-pricing" type="checkbox" class="accent-brand"> {{ t('admin.llm.pricingClear') }}
