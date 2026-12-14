@@ -186,3 +186,13 @@ PDF 和 Office 文档都能渲染，面板上有「源码」切换和「下载�
 
 - 额度、模型、账号相关的问题：找管理员。
 - 缺陷与需求：到项目的 issue 区提一条。
+
+---
+
+## 可分发版本
+
+同一份内容还构建成了可以直接发出去的文件（由本文件加截图经 `docs/guides/tools/build.mjs` 生成）：
+
+- [`fde-user-environment.zh.html`](fde-user-environment.zh.html) —— 自包含 HTML（中文，图片内嵌）
+- [`fde-user-environment.zh.pdf`](fde-user-environment.zh.pdf) —— A4 PDF（中文）
+- [`fde-user-environment.slides.html`](fde-user-environment.slides.html) —— 16 页幻灯片 + 13 道小测，中英双语、1920×1080；`←` `→` 翻页，`F` 全屏，`L` 切换语言

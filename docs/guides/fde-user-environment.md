@@ -211,3 +211,15 @@ it follows you to another browser. The same menu exists on the login page.
 
 - Questions about your quota, model or account: ask your administrator.
 - Bugs and feature requests: open an issue on the project's issue tracker.
+
+---
+
+## Distributable versions
+
+The same content is also built into files you can hand out (both are generated from this
+document plus the screenshots by `docs/guides/tools/build.mjs`):
+
+- [`fde-user-environment.html`](fde-user-environment.html) — self-contained HTML, English, images embedded
+- [`fde-user-environment.pdf`](fde-user-environment.pdf) — A4 PDF, English
+- [`fde-user-environment.slides.html`](fde-user-environment.slides.html) — a 16-slide deck with 13 quizzes,
+  bilingual (中文 / English), 1920×1080; `←` `→` to move, `F` fullscreen, `L` switch language
