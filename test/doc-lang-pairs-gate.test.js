@@ -61,6 +61,7 @@ const WHITELIST = [
   'docs/design/directory-as-project.md',
   'docs/design/llm-gateway/llm-gateway-selection.md',
   'docs/design/skill-snapshot.md',
+  'docs/design/toolcall-args-truncation.md',
 
 ];
 
@@ -295,6 +296,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](skill-snapshot.zh.md)\n\nBody.\n',
   'docs/design/skill-snapshot.zh.md':
     '# 中文\n\n> **语言：** [English](skill-snapshot.md) · 简体中文\n\n正文。\n',
+  // docs(261214-12)：docs/design/toolcall-args-truncation.md 语言对——夹具跟着白名单走。
+  'docs/design/toolcall-args-truncation.md':
+    '# English\n\n> **Language:** English · [简体中文](toolcall-args-truncation.zh.md)\n\nBody.\n',
+  'docs/design/toolcall-args-truncation.zh.md':
+    '# 中文\n\n> **语言：** [English](toolcall-args-truncation.md) · 简体中文\n\n正文。\n',
 
 };
 

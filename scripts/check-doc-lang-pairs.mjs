@@ -67,6 +67,7 @@ const PAIR_WHITELIST = [
   'docs/design/directory-as-project.md',
   'docs/design/llm-gateway/llm-gateway-selection.md',
   'docs/design/skill-snapshot.md',
+  'docs/design/toolcall-args-truncation.md',
 
 ];
 
