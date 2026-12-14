@@ -157,9 +157,24 @@
 //     ③ `diff -q <0.36>/src/providers/errors.js <0.38>/src/providers/errors.js` **rc=0**（逐字节相同）
 //        ⇒ `RETRYABLE_CODES` 仍是 `timeout` / `rate_limited` / `server` / `disconnect`。
 //     ⇒ 本族零变化，**只追版本号、不放宽任何断言**。
+//   · 0.38.0 → **0.38.1**（工单 chore-261214-34）抬号时的复核现场（本 worktree 现跑；对照面 =
+//     `npm pack` 解包的 `/tmp/ea380/package`（0.38.0 发布包）与**装着的** `node_modules/erix-agent`（0.38.1））：
+//     ① 在**装着的 0.38.1** 上取 `src/loop/termination.js` 的 reason 字面值
+//        （`grep -oE '"(aborted|end_turn|failed|judge_done|max_rounds_cap|no_tool|stall|continuation_exhausted|final_guard_unverified)"' … | sort -u`）
+//        = **仍是那九个值、一字未动**（`aborted` / `continuation_exhausted` / `end_turn` / `failed` /
+//        `final_guard_unverified` / `judge_done` / `max_rounds_cap` / `no_tool` / `stall`）；
+//        `src/loop/orchestrator.d.ts` 里 `reason:` 联合仍是同一组九值、同一声明顺序，
+//        `persistence_failed` 仍在 `orchestrator.js`（第 391 行与第 1702 行 `? "failed" : "persistence_failed"`）；
+//     ② `src/providers/errors.js` 首行 `RETRYABLE_CODES` **仍是四码** `timeout` / `rate_limited` /
+//        `server` / `disconnect`，且 `diff -rq /tmp/ea380/package/src/providers <装着的 0.38.1>/src/providers`
+//        **rc=0、整目录无输出** ⇒ provider 层（含超时相与可重试码面）逐字节零差异；
+//     ③ `diff -rq /tmp/ea380/package/src <装着的 0.38.1>/src` 只点到四个文件
+//        （`loop/judge-runner.js` / `loop/orchestrator.js` / `reflection/judge.js` / `reflection/judge.d.ts`）
+//        —— 全是 judge 自由文本输出语言那一项行为变化，与 reason 值域 / 可重试码无关。
+//     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.0';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.1';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。

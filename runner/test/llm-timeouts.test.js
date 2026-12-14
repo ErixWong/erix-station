@@ -107,7 +107,15 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   /tmp/ea38/package/src/providers`——**无输出**（整个 `src/providers/` 目录逐字节相同，本文件深路径加载的
 //   `payload.js` / `timeout.js` 也在内；两份都是 `npm pack` 解包的发布包）⇒ 超时相语义零变化，
 //   下面断言一字未改，只追版本号。
-const ENGINE_VERSION_PINNED = '0.38.0';
+// · **0.38.0 → 0.38.1**（工单 chore-261214-34）：本 worktree 现跑——对照面 = `npm pack erix-agent@0.38.0`
+//   解包的 `/tmp/ea380/package` 与**装着的** `node_modules/erix-agent`（0.38.1，即本文件深路径加载的那一份）。
+//   `diff -rq /tmp/ea380/package/src/providers <装着的 0.38.1>/src/providers` **rc=0、整目录无输出**
+//   ⇒ 本文件深路径加载的 `payload.js` / `timeout.js` 与 `errors.js` **逐字节相同**，四相超时语义、
+//   legacy 120s 总闸、`RETRYABLE_CODES` 四码一字未动；`diff -rq` 两版整个 `src/` 只点到
+//   `loop/judge-runner.js` / `loop/orchestrator.js` / `reflection/judge.{js,d.ts}` 四个文件（judge 自由文本
+//   输出语言跟随任务目标 + 可选 `config.run.reflection.judgeOutputLanguage` 叶子），不在超时相上
+//   ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
+const ENGINE_VERSION_PINNED = '0.38.1';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。
