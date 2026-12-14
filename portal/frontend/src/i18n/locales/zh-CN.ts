@@ -282,6 +282,7 @@ export const zhCN = {
   tree: {
     title: '目录树',
     selectDirFirst: '先选择目录',
+    reloadHint: '刷新目录树',
     // issue #472：上传（`POST /api/files/upload`）。文案覆盖工单要求的八项：按钮 / 上传中 / 成功 /
     // 失败 / 覆盖确认 / upload_disabled / 超限 / 断流。
     upload: {

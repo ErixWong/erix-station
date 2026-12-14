@@ -277,6 +277,7 @@ export const en = {
   tree: {
     title: 'Directory tree',
     selectDirFirst: 'Select a directory first',
+    reloadHint: 'Reload directory tree',
     // issue #472: upload (`POST /api/files/upload`). Same eight entries as zh-CN (locale parity is a test).
     upload: {
       button: 'Upload',
