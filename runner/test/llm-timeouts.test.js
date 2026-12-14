@@ -103,7 +103,11 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   `compact/fold-llm.js` 与 `compact/provider-summarizer.js` 两文件不同（上游纯加法版，只给
 //   `error.details` 加预算事实），`src/providers/` 目录**逐字节相同**（本文件深路径加载的
 //   `payload.js` / `timeout.js` 一字未动）⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
-const ENGINE_VERSION_PINNED = '0.36.0';
+// · **0.36.0 → 0.38.0**（工单 feat-261214-16）：本 worktree 现跑 `diff -rq /tmp/ea36/package/src/providers
+//   /tmp/ea38/package/src/providers`——**无输出**（整个 `src/providers/` 目录逐字节相同，本文件深路径加载的
+//   `payload.js` / `timeout.js` 也在内；两份都是 `npm pack` 解包的发布包）⇒ 超时相语义零变化，
+//   下面断言一字未改，只追版本号。
+const ENGINE_VERSION_PINNED = '0.38.0';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。

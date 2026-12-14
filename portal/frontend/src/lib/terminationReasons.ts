@@ -147,9 +147,19 @@
 //     `RETRYABLE_CODES` 仍 = `timeout`/`rate_limited`/`server`/`disconnect` ⇒ 本族零变化。
 //     ⇒ **0.36.0 复核：本版只动 `compact/` 两件，reason 全集与 `RETRYABLE_CODES` 未变**；
 //     同样**只追版本号、不放宽任何断言**。
+//   · 0.36.0 → **0.38.0**（工单 feat-261214-16）抬号时的复核现场（对照面 = `npm pack` 解包的
+//     `/tmp/ea36/package` 与 `/tmp/ea38/package`，两份都是 npm 发布包，不是工作树）：
+//     ① `diff -u <0.36>/src/loop/termination.js <0.38>/src/loop/termination.js` = **纯追加**两处
+//        （`DETAIL_KEYS_FOR_RUN_STATE` 白名单 + `failureFactsForRunState()`，0.37 的 #1081 落盘事实），
+//        既有行一行未改 ⇒ reason 值域零变化；
+//     ② 两份包各自取 `src/loop/termination.js` 的 reason 字面值（`grep -oE '"(aborted|end_turn|…)"' | sort -u`）
+//        两侧**逐字相同**（九个值）；0.38 的 typedef 仍是同一组九值、同一声明顺序；
+//     ③ `diff -q <0.36>/src/providers/errors.js <0.38>/src/providers/errors.js` **rc=0**（逐字节相同）
+//        ⇒ `RETRYABLE_CODES` 仍是 `timeout` / `rate_limited` / `server` / `disconnect`。
+//     ⇒ 本族零变化，**只追版本号、不放宽任何断言**。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.36.0';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.0';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。
