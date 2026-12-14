@@ -85,6 +85,46 @@ test('judgeOnce：模型输出合协议 ⇒ 解析出 verdict/advice；fetch 注
   assert.equal(r.advice, '继续跑测试。');
 });
 
+// ---------- #1162：system 提示词可注入，但只影响 messages[0]，不改输出契约 ----------
+test('#1162 judgeOnce 注入 systemPrompt ⇒ 作为 system 消息发给模型（messages[0].content）', async () => {
+  const seen = [];
+  const fetchImpl = async (_url, opts) => {
+    seen.push(JSON.parse(opts.body));
+    return {
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ choices: [{ message: { content: '继续。\n\nCOACH_VERDICT: CONTINUE' } }] }),
+    };
+  };
+  const custom = '自定义判官：只看测试与 git。';
+  const r = await judgeOnce({
+    provider: { base_url: 'http://x/v1', api_key: 'sk-aaaaaaaaaaaa', model: 'm' },
+    evidence: 'e', fetchImpl, env: {}, systemPrompt: custom,
+  });
+  assert.equal(r.verdict, 'continue');
+  assert.ok(seen.length >= 1, 'fetch 应被调用');
+  assert.equal(seen[0].messages[0].role, 'system');
+  assert.equal(seen[0].messages[0].content, custom, '注入的 systemPrompt 逐字进了 messages[0]');
+  // 契约不因 system 换了而变：user 消息里仍有末行协议
+  assert.ok(seen[0].messages[1].content.includes('COACH_VERDICT: DONE|CONTINUE|BLOCKED'));
+});
+
+test('#1162 judgeOnce 不传 systemPrompt ⇒ messages[0].content 逐字等于 JUDGE_SYSTEM_PROMPT（内置默认不变）', async () => {
+  const seen = [];
+  const fetchImpl = async (_url, opts) => {
+    seen.push(JSON.parse(opts.body));
+    return {
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ choices: [{ message: { content: 'COACH_VERDICT: DONE' } }] }),
+    };
+  };
+  const r = await judgeOnce({
+    provider: { base_url: 'http://x/v1', api_key: 'sk-aaaaaaaaaaaa', model: 'm' },
+    evidence: 'e', fetchImpl, env: {},
+  });
+  assert.equal(r.verdict, 'done');
+  assert.equal(seen[0].messages[0].content, JUDGE_SYSTEM_PROMPT, '缺省 system 逐字等于内置默认（四句钉子串）');
+});
+
 // ---------- 证据包：总量 ≤ 8 KiB；超限截断并标注 ----------
 test('buildEvidencePack：小输入含全部证据字段；git=null ⇒ 写"无 git 证据"', () => {
   const ev = buildEvidencePack({

@@ -21,6 +21,9 @@ import {
   COACH_MAX_PER_TICK, COACH_ESCALATE_AT, COACH_JUDGE_LEASE_MS,
 } from './coach.js';
 import { buildEvidencePack, judgeOnce } from './coach-judge.js';
+// 管理台可配的判官 system 提示词（读失败回落内置）。platform-prompts 不 import coach-loop ⇒ 无循环；
+// 本模块只在默认 judge 函数体里用（同下面的注入纪律）。
+import { readCoachJudgePrompt } from './platform-prompts.js';
 
 /** 每拍一次的**心跳** SQL（issue #1157）：所有 enabled 行都刷，与候选筛选无关（设计稿 §3：`ticked_at` 每拍都写）。 */
 export const COACH_HEARTBEAT_SQL = `UPDATE session_coach SET ticked_at = now(), updated_at = now() WHERE enabled`;
@@ -186,7 +189,10 @@ function makeDefaultDeps(pool, cfg, log, now) {
     judge: async ({ candidate, evidence }) => {
       const provider = await resolveTitleLlmProvider(pool, candidate.user_id, { gatewayUrl: cfg.llmGatewayUrl }).catch(() => null);
       if (!provider) return { verdict: null, advice: '', raw: '', error: 'no_llm_binding' };
-      return judgeOnce({ provider, evidence, log, timeoutMs: cfg.coachJudgeTimeoutMs ?? 20_000 });
+      // 判定前读管理台覆写的 system 提示词（读失败 / 无行 / 空 ⇒ 回落内置，不阻断判定）。
+      // 只影响 system；末行输出契约由 coach-judge.js 固定。
+      const { text: systemPrompt } = await readCoachJudgePrompt({ pool, log });
+      return judgeOnce({ provider, evidence, systemPrompt, log, timeoutMs: cfg.coachJudgeTimeoutMs ?? 20_000 });
     },
 
     postMessage: (args) => sessionsPostMessage(pool, args),
