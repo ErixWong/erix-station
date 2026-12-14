@@ -52,6 +52,7 @@ only "the port-allocation anchor" is hard; the rest (session ownership, run cwd,
 - **Directory dropdown**: the one-level directories of `~/projects/` (portal reads the host bind mount directly to enumerate them, zero container changes);
   entries carry a running-state badge (`llm-smoke ●2`, the only entry point for cross-directory activity awareness); the list also holds 「＋ 新建目录」 ("+ New directory").
 - **↻ one button, two refreshes**: refreshes the directory dropdown and the directory tree together.
+- **Directory tree panel title row** has its own ↻ too, with the same semantics as the top one: clear the tree cache, collapse expanded directories, and reload the root level.
 - **Directory tree panel**: root = the selected directory (= session cwd = jail root, three anchors in one); lazy expansion
   (`GET /tree?path=` single-level API); fully collapsed by default, not remembered across refreshes; a node click is not handled yet.
 - **Session list**: the left-hand vertical list reuses the existing component, `WHERE cwd = <selected directory>`.

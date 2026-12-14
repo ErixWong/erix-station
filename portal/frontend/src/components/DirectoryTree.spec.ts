@@ -451,3 +451,44 @@ describe('DirectoryTree · 上传（issue #472）', () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1143：目录树面板标题行自己的 ↻ 刷新入口（复用 reload()：清缓存 + 折叠已展开目录 + 重载根层）。
+describe('DirectoryTree 标题行刷新按钮（issue #1143）', () => {
+  it('按钮存在：文本 ↻，title 与 aria-label = i18n 文案（zh 刷新目录树）', () => {
+    mockTreeFetch();
+    const wrapper = mountTree({ cwd: '~/projects/demo' });
+    const btn = wrapper.get('[data-test="tree-reload"]');
+    expect(btn.text()).toBe('↻');
+    expect(btn.attributes('title')).toBe('刷新目录树');
+    expect(btn.attributes('aria-label')).toBe('刷新目录树');
+  });
+
+  it('cwd=null ⇒ 刷新按钮 disabled（与上传按钮同口径）', () => {
+    mockTreeFetch();
+    const wrapper = mountTree({ cwd: null });
+    expect(wrapper.get('[data-test="tree-reload"]').attributes('disabled')).toBeDefined();
+  });
+
+  it('展开并加载根层后点刷新：再发一次根层请求（path 空），已展开目录回到折叠', async () => {
+    mockTreeFetch();
+    const wrapper = mountTree({ cwd: '~/projects/demo' });
+    await openPanel(wrapper);
+    const [src] = rowBtns(wrapper);
+    await src.trigger('click');
+    await vi.waitFor(() => expect(wrapper.text()).toContain('index.ts'));
+    const callsBefore = vi.mocked(fetch).mock.calls.length;
+
+    await wrapper.get('[data-test="tree-reload"]').trigger('click');
+    await wrapper.vm.$nextTick(); // shallowReactive 集合清空后 DOM 异步刷新
+    expect(wrapper.text()).not.toContain('index.ts');
+    expect(wrapper.text()).not.toContain('📂'); // 已展开目录回到折叠
+    // 面板开着 ⇒ 再发一次根层请求（path 空串）
+    await vi.waitFor(() => expect(wrapper.text()).toContain('src'));
+    const calls = vi.mocked(fetch).mock.calls.map(([u]) => String(u));
+    expect(calls.length).toBe(callsBefore + 1);
+    const last = new URL(calls.at(-1)!, 'http://localhost');
+    expect(last.searchParams.get('cwd')).toBe('~/projects/demo');
+    expect(last.searchParams.get('path')).toBe('');
+  });
+});

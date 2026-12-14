@@ -192,6 +192,16 @@ watch(open, (v) => { if (v && !childMap.has('') && !loadingSet.has('')) void loa
         class="min-w-0 flex-1 rounded px-1 py-[3px] text-left text-[11px] font-semibold tracking-[0.05em] hover:bg-black/5"
         @click="open = !open"
       >{{ open ? '▾' : '▸' }} {{ t('tree.title') }}</button>
+      <!-- issue #1143：标题行自己的刷新入口（复用 reload()；!cwd 禁用，与上传按钮同口径） -->
+      <button
+        type="button"
+        data-test="tree-reload"
+        class="shrink-0 rounded px-1 py-[2px] text-[11px] text-black/60 hover:bg-black/5 disabled:opacity-50"
+        :disabled="!cwd"
+        :title="t('tree.reloadHint')"
+        :aria-label="t('tree.reloadHint')"
+        @click="reload()"
+      >↻</button>
       <button
         v-if="canUpload"
         type="button"
