@@ -1,20 +1,22 @@
-// issue #261214-21（判据 · portal 侧）：claim ticket 必须把**渲染好的平台提示词正文**随 ticket 下行。
+// issue #261214-21（判据 · portal 侧）：claim ticket 必须把**平台提示词正文**随 ticket 下行。
+//
+// 口径（用户 2026-12-14 拍板后的形状）：注入的是**正文本身**——没有标识行、没有追加段，
+// 因为管理台那个框「所见即所注入」，而 `~/AGENTS.md` 那份文件平台已不再物化。
 //
 // 钉的三件事：
-//   1. `ticket.run.agents_md` **逐字等于** portal 那份渲染函数的输出（`materializer.js#renderHomeAgentsMd`
-//      经由 `platform-prompts.js#resolveEffectiveAgentsMd`）——「同一份函数，不另造模板」是这单的红线：
-//      如果 claim 侧自己抄了一份模板，这条断言立刻红（抄的那份和 renderHomeAgentsMd 不会逐字节相同）。
-//   2. DB 里的 `agents_md_override` / `agents_md_addendum` 非空时，注入的就是**带那两档的渲染结果**
-//      ⇒ 证明注入真的走 DB 正文，而不是硬编码内置模板。
-//   3. 降级面：读不到行 ⇒ 退回内置正文（仍是那份函数）；渲染抛 ⇒ **不阻断 claim**、整个键不出现；
-//      容器没有 `fde_name` ⇒ 不注入（不给一份署名错的正文）。
+//   1. `ticket.run.agents_md` **逐字等于** portal 那份正文（`platform-prompts.js#resolveEffectiveAgentsMd`
+//      的 `body`：DB 有 `agents_md_override` 就是它，否则是 `materializer.js` 里按语言选的内置正文）
+//      ——「同一处真相，不另造模板」是这单的红线。
+//   2. DB 里的 `agents_md_override` 非空 ⇒ 注入的就是它（证明真的走 DB，而不是硬编码内置模板）。
+//   3. 降级面：读不到行 ⇒ 退回内置正文；渲染抛 ⇒ **不阻断 claim**、整个键不出现；
+//      容器没有 `fde_name` ⇒ 不注入（不给一份署错名的正文）。
 //
 // 假 pool（`fake-internal-pool.js`）+ 一层 `platform_prompts` 拦截，不碰真库（docs/testing.md §2.1）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { authenticateContainer, claimRun } from '../src/internal.js';
-import { renderHomeAgentsMd } from '../src/materializer.js';
+import { AGENTS_MD_TEMPLATE_BODY, AGENTS_MD_TEMPLATE_BODY_EN } from '../src/materializer.js';
 import { seedClaimable } from './fake-internal-pool.js';
 
 const FDE = 'alice';
@@ -53,15 +55,15 @@ async function claimTicket(pool, token = 'tok_plain') {
   return { ticket, auth, warns };
 }
 
-test('#261214-21 claim ticket 的 run.agents_md 逐字等于 renderHomeAgentsMd 的输出（同一份函数，不另造）', async () => {
+test('#261214-21 claim ticket 的 run.agents_md 逐字等于内置正文（不另造模板、不带标识行）', async () => {
   const { pool } = seedClaimable();
   const wrapped = withPlatformPrompts(pool, { row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '' } });
   const { ticket } = await claimTicket(wrapped);
 
   assert.ok(ticket, 'claim 必须拿到 ticket');
-  const expected = renderHomeAgentsMd({ fdeName: FDE, addendum: '', override: '', locale: 'zh-CN' });
-  assert.equal(ticket.run.agents_md, expected, '注入正文必须逐字等于渲染函数的输出（含标识行与末尾换行）');
-  assert.ok(ticket.run.agents_md.includes(`（FDE 标识：${FDE}）`), '标识行按**本工位**名渲染，不是示例名');
+  assert.equal(ticket.run.agents_md, AGENTS_MD_TEMPLATE_BODY,
+    '注入的是正文本身（逐字等于 materializer 的内置正文），没有标识行、没有追加段');
+  assert.ok(!ticket.run.agents_md.includes('（FDE 标识：'), '标识行是「文件时代」的产物，已不再注入');
 });
 
 test('#261214-21 DB 正文非空 ⇒ 注入逐字等于「带 DB 正文」的渲染结果（证明走 DB，不是硬编码模板）', async () => {
@@ -73,10 +75,10 @@ test('#261214-21 DB 正文非空 ⇒ 注入逐字等于「带 DB 正文」的渲
   });
   const { ticket } = await claimTicket(wrapped);
 
-  assert.equal(ticket.run.agents_md, renderHomeAgentsMd({ fdeName: FDE, addendum, override, locale: 'zh-CN' }));
-  assert.ok(ticket.run.agents_md.startsWith(override), 'DB 正文原样在开头，没有被模板盖掉');
-  assert.ok(ticket.run.agents_md.includes(addendum), '追加节原样在场');
+  assert.equal(ticket.run.agents_md, override, 'DB 正文逐字注入');
   assert.ok(!ticket.run.agents_md.includes('# FDE 工位约定'), 'override 非空时内置正文不该再出现');
+  // 追加段那一档已退役（`users.locale` 必选后由 `replyLocaleSection()` 接管回复语言）⇒ 它不进 prompt。
+  assert.ok(!ticket.run.agents_md.includes(addendum), '追加段不再注入（那一档已取消）');
 });
 
 test('#261214-21 平台提示词按工位属主的 users.locale 渲染（en 属主拿到英文标识行）', async () => {
@@ -87,7 +89,7 @@ test('#261214-21 平台提示词按工位属主的 users.locale 渲染（en 属�
   });
   const { ticket } = await claimTicket(wrapped);
 
-  assert.equal(ticket.run.agents_md, renderHomeAgentsMd({ fdeName: FDE, addendum: '', override: '', locale: 'en' }));
+  assert.equal(ticket.run.agents_md, AGENTS_MD_TEMPLATE_BODY_EN, 'en 属主拿到英文内置正文');
 });
 
 test('#261214-21 读不到 platform_prompts 行 ⇒ 退回内置那份（仍是同一个函数，不阻断 claim）', async () => {
@@ -95,7 +97,7 @@ test('#261214-21 读不到 platform_prompts 行 ⇒ 退回内置那份（仍是�
   const wrapped = withPlatformPrompts(pool, { row: null });
   const { ticket } = await claimTicket(wrapped);
 
-  assert.equal(ticket.run.agents_md, renderHomeAgentsMd({ fdeName: FDE }));
+  assert.equal(ticket.run.agents_md, AGENTS_MD_TEMPLATE_BODY, '读不到 ⇒ 退回内置正文');
 });
 
 test('#261214-21 DB 读抛 ⇒ claim 照常成功、注入退回内置那一份（读侧永不抛，平台段不会是空）', async () => {
@@ -104,8 +106,8 @@ test('#261214-21 DB 读抛 ⇒ claim 照常成功、注入退回内置那一份�
   const { ticket, warns } = await claimTicket(wrapped);
 
   assert.ok(ticket?.run, '读库失败绝不能让 claim 失败');
-  assert.equal(ticket.run.agents_md, renderHomeAgentsMd({ fdeName: FDE }),
-    '读不到 ⇒ 退回内置正文（仍是同一个渲染函数），不注入半个正文');
+  assert.equal(ticket.run.agents_md, AGENTS_MD_TEMPLATE_BODY,
+    '读库抛 ⇒ 退回内置正文，不注入半个正文');
   assert.ok(warns.length > 0, '读失败要留痕');
 });
 

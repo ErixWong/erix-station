@@ -46,21 +46,12 @@ const cards = computed(() => {
   if (p === null) return [];
   return [
     {
-      field: 'addendum' as const,
-      text: p.addendum.text,
-      isDefault: p.addendum.isDefault,
-      bytes: p.addendum.bytes ?? utf8ByteLength(p.addendum.text),
-      maxBytes: p.addendum.maxBytes,
-      titleKey: 'admin.prompts.cardAddendum',
-      labelKey: 'admin.prompts.addendumLabel',
-      hintKey: 'admin.prompts.addendumHint',
-      timingKey: 'admin.prompts.timingAddendum',
-    },
-    {
       field: 'agentsMd' as const,
-      text: p.agentsMd.override,
+      // 工单 261214-21（用户 2026-12-14 拍板）：**框里就是会被注入的那段文本**（`body`），
+      // 没写过 DB 时它就是代码里的内置正文 ⇒ 打开页面直接看到、直接改。
+      text: p.agentsMd.body,
       isDefault: p.agentsMd.isDefault,
-      bytes: utf8ByteLength(p.agentsMd.override),
+      bytes: utf8ByteLength(p.agentsMd.body),
       maxBytes: p.agentsMd.maxBytes,
       titleKey: 'admin.prompts.cardAgentsMd',
       labelKey: 'admin.prompts.agentsMdLabel',
@@ -89,7 +80,8 @@ function fillFrom(next: PlatformPrompts | null) {
   // 回填的是**落库那份**（GET 或 PUT 响应），于是"我以为写进去的"与"实际生效的"永不分离。
   drafts.value = {
     addendum: next.addendum.text,
-    agentsMd: next.agentsMd.override,
+    // 回填的是**注入正文**（`body`），不是「覆写字段」——这样「页面显示的」与「模型收到的」是同一份。
+    agentsMd: next.agentsMd.body,
     titlePrompt: next.titlePrompt.text,
   };
 }
@@ -201,7 +193,7 @@ const anyDraftDirty = computed(() => {
   const p = prompts.value;
   if (p === null) return false;
   return draftDirtyOf(drafts.value.addendum, p.addendum.text)
-    || draftDirtyOf(drafts.value.agentsMd, p.agentsMd.override)
+    || draftDirtyOf(drafts.value.agentsMd, p.agentsMd.body)
     || draftDirtyOf(drafts.value.titlePrompt, p.titlePrompt.text);
 });
 /** 「重新读取」成功那一刻的本地时间（null ⇒ 不渲染那一行）。 */
@@ -307,6 +299,13 @@ async function onSave(field: PromptFieldKey) {
   // 成功：用服务端回读的那一份回填（不是把输入原样留着）。失败：草稿保持用户写的内容，
   // 免得他被 400 打回来时还得重打一遍。
   if (err === null) fillFrom(prompts.value);
+}
+
+/** 「填入默认值」：把**代码里的内置正文**写进框里（只是填草稿，还得点保存才落库）。 */
+function onFillDefault() {
+  const def = prompts.value?.agentsMd.defaultBody ?? '';
+  if (def === '') return;
+  drafts.value.agentsMd = def;
 }
 
 /** 「恢复内置」：就是往整段覆写那一格写空串（`{"text":""}`），不是另一个端点。 */
@@ -490,6 +489,13 @@ onMounted(async () => {
             class="rounded-md border border-black/20 px-2 py-1 text-xs"
             @click="copyEffective"
           >{{ t('admin.prompts.copy') }}</button>
+          <button
+            data-test="fill-default"
+            type="button"
+            class="rounded-md border border-black/20 px-2 py-1 text-xs"
+            :disabled="admin.promptSaving"
+            @click="onFillDefault"
+          >{{ t('admin.prompts.fillDefault') }}</button>
           <button
             v-if="prompts.agentsMd.isOverridden"
             data-test="restore-builtin"

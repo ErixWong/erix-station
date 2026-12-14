@@ -4085,6 +4085,11 @@ a broken configuration surface must not take materialisation and renaming down w
 {
   "addendum":    { "text": "", "isDefault": true, "maxBytes": 8192, "bytes": 0 },
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
+                   // body = what actually gets injected into the system prompt at run start (the admin console
+                   // shows and edits exactly this); defaultBody = the built-in body in code (the "fill default"
+                   // button). #261214-21: the platform no longer materializes ~/AGENTS.md, so the injected text is
+                   // the body alone — no identity line, no addendum.
+                   "body": "# FDE 工位约定\n…", "defaultBody": "# FDE 工位约定\n…",
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant "# FDE Seat Conventions" is at :367
                    "maxBytes": 16384, "renderedLimitBytes": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in TITLE_SYSTEM_PROMPT>",

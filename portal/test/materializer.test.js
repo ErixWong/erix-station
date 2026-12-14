@@ -468,7 +468,9 @@ test('buildFilePlan：P5 家目录骨架 + FDE 级 ports.json（无任何项目�
     allocations: [ALLOC],
   });
   const hostPaths = files.map((f) => f.hostPath);
-  assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', 'AGENTS.md')));
+  // 工单 261214-21：平台约定**不再物化成 `~/AGENTS.md`**（走 claim ticket 注入 system prompt）。
+  assert.equal(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', 'AGENTS.md')), false,
+    '~/AGENTS.md 不再由 materializer 生成');
   assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', '.erix', 'ports.json')));
   assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', '.erix', 'config.json')));
   assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', '.erix', 'mcp.json')));
@@ -682,8 +684,8 @@ test('materialize：P5 新 plan 收敛移除存量项目脚手架（stale 清理
     prevManifest: prevManifestWithScaffold(JSON.parse(fs.readFileSync(manifestPath, 'utf8'))),
   });
   for (const p of Object.values(scaffold)) assert.equal(fs.existsSync(p), false, '旧脚手架被移除');
-  // 家目录骨架不受影响。
-  assert.ok(fs.existsSync(path.join(root, 'alice', 'home', 'AGENTS.md')));
+  // 家目录骨架不受影响（`~/.erix/config.json` 仍在）。
+  assert.ok(fs.existsSync(path.join(root, 'alice', 'home', '.erix', 'config.json')));
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -732,10 +734,11 @@ test('F6：同内容 symlink 拒绝（lstat 不跟随，不静默保留 symlink�
   const mat = createMaterializer({ root, uid: SELF_UID, gid: SELF_GID });
   const snap = snapshot();
   await mat.materialize(snap);
-  const agentsPath = path.join(root, 'alice', 'home', 'AGENTS.md');
+  // 工单 261214-21：`~/AGENTS.md` 已不在 plan 里 ⇒ 靶子换成同属平台文件的 `.erix/config.json`。
+  const agentsPath = path.join(root, 'alice', 'home', '.erix', 'config.json');
   const content = fs.readFileSync(agentsPath, 'utf8');
   // 用 symlink 替换目标文件（指向同内容的他处文件）。
-  const elsewhere = path.join(root, 'alice', 'home', 'real-agents.md');
+  const elsewhere = path.join(root, 'alice', 'home', 'real-config.json');
   fs.writeFileSync(elsewhere, content);
   fs.unlinkSync(agentsPath);
   fs.symlinkSync(elsewhere, agentsPath);
@@ -1017,23 +1020,16 @@ const cls1008 = (s) => (s.startsWith('#') ? '#'
 // 主 agent 评审补：`locale` 必须真的透到**盘上那份文件**——`resolveEffectiveAgentsMd` 算出来的
 // `text` 只是预览/排障用，真正写盘的是 `buildFilePlan`，它只能从 `platformPrompts.locale` 拿语言。
 // （漏传的话英文属主的工作区里躺的仍是中文模板，而所有单测都是绿的：本条就是那个洞的钉子。）
-test('#1008-M2 buildFilePlan 把 locale 透到盘上那份 AGENTS.md', () => {
-  const plan = (platformPrompts) => buildFilePlan({
+// 工单 261214-21：`locale` 的落点从「盘上那份文件」搬到**注入正文**（`resolveEffectiveAgentsMd().body`
+// 按属主语言选内置正文，判据在 `portal/test/claim-platform-prompt.test.js`）。这里只钉反向那条：
+// 文件计划里**不再有** `~/AGENTS.md`（哪怕调用方还塞 platformPrompts 也不生成）。
+test('#261214-21 buildFilePlan 不再生成 ~/AGENTS.md（提示词只注入、不落盘）', () => {
+  const plan = buildFilePlan({
     fdeName: 'alice', baseDomain: 'example.test', llmBaseUrl: 'http://llm.example.test:4000',
-    allocations: [], root: '/tmp/unused', generation: 1, ...(platformPrompts ? { platformPrompts } : {}),
-  }).find((f) => f.containerPath === '/home/erix/AGENTS.md');
-
-  const en = plan({ addendum: '', override: '', locale: 'en' });
-  assert.ok(en, 'file plan 必须包含 AGENTS.md');
-  assert.ok(en.content.startsWith('# FDE Seat Conventions'), '英文属主 ⇒ 盘上那份是英文正文');
-  assert.ok(en.content.includes('(FDE identity: alice)'));
-
-  const zh = plan({ addendum: '', override: '', locale: 'zh-CN' });
-  assert.ok(zh.content.startsWith('# FDE 工位约定'), '中文属主 ⇒ 逐字节仍是今天那份');
-
-  // 兼容：不传 platformPrompts（或它没有 locale 这个键）⇒ 中文，与改动前一字不差
-  assert.equal(plan(null).content, zh.content);
-  assert.equal(plan({ addendum: '', override: '' }).content, zh.content);
+    allocations: [], root: '/tmp/unused', generation: 1,
+  });
+  assert.equal(plan.find((f) => f.containerPath === '/home/erix/AGENTS.md'), undefined,
+    '平台提示词不再物化成文件（它随 claim ticket 注入）');
 });
 
 test('#1008-M2 不传 locale / locale=zh-CN ⇒ 逐字节等于今天', () => {

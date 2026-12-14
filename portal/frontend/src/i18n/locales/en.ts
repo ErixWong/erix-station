@@ -1458,6 +1458,7 @@ export const en = {
       copied: 'Copied.',
       copyFailed: 'Copy failed (the browser gave no clipboard), select the text manually.',
       restoreBuiltin: 'Restore built-in',
+      fillDefault: 'Fill with the built-in default',
       titlePromptDefaultBytes: 'Built-in default (what actually goes out while following the default): {bytes}',
       titlePromptDefaultView: 'View the built-in default full text',
       titlePromptDefaultHide: 'Hide the built-in default full text',

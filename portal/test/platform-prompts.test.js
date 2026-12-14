@@ -1423,6 +1423,9 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     ], 'GET DTO 的键集（多一个键就得让前端切片 B 一起知道）');
     assert.deepEqual(Object.keys(get.json.addendum).sort(), ['bytes', 'isDefault', 'maxBytes', 'text']);
     assert.deepEqual(Object.keys(get.json.agentsMd).sort(), [
+      // 工单 261214-21：`body` = 会被注入的那份正文（管理台那个框显示/编辑的就是它）；
+      // `defaultBody` = 代码里的内置正文（「填入默认值」按钮用）。
+      'body', 'defaultBody',
       'effectiveBytes', 'effectiveText', 'isDefault', 'isOverridden', 'maxBytes', 'override', 'renderedLimitBytes', 'templateBytes',
     ]);
     assert.deepEqual(Object.keys(get.json.titlePrompt).sort(), ['bytes', 'defaultText', 'isDefault', 'maxBytes', 'text']);

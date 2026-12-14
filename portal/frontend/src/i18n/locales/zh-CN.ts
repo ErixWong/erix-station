@@ -1448,6 +1448,7 @@ export const zhCN = {
       copied: '已复制。',
       copyFailed: '复制失败（浏览器没给剪贴板能力），请手动选中。',
       restoreBuiltin: '恢复内置',
+      fillDefault: '填入默认值（代码里的内置正文）',
       titlePromptDefaultBytes: '内置默认（跟随内置时实际发出去的就是它）：{bytes}',
       titlePromptDefaultView: '查看内置默认全文',
       titlePromptDefaultHide: '收起内置默认全文',

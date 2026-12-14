@@ -679,20 +679,18 @@ export function effectiveMcpServers(servers, { log = null } = {}) {
 }
 
 export function buildFilePlan({ fdeName, baseDomain, llmBaseUrl, allocations, observedPorts, root, generation,
-  capabilities = [], mcpServers = [], platformPrompts = null, log = null }) {
+  capabilities = [], mcpServers = [], log = null }) {
   const files = [];
   const add = (containerPath, content, mode = FILE_MODE) => {
     files.push({ containerPath, hostPath: hostPathFor(root, fdeName, containerPath), content, mode });
   };
 
-  // #596 片 A：`AGENTS.md` 的追加段 / 覆写段来自 `platform_prompts`（由调用方从 DB 取好传进来 ⇒
-  // 本函数**仍是纯函数**：同 DB 快照 → 字节级相同输出，物化幂等判据不受影响）。不传 = 内置模板。
-  // #1008：`locale` 也必须从这里传进去——**盘上那份文件**的语言由 `resolveEffectiveAgentsMd` 按工位
-  // 属主定好并随 `platformPrompts` 下来；漏传 ⇒ 中文属主与英文属主都会写中文模板（本单最容易漏的一格）。
-  const prompts = platformPrompts ?? {};
-  add(`${CONTAINER_HOME}/AGENTS.md`, renderHomeAgentsMd({
-    fdeName, addendum: prompts.addendum ?? '', override: prompts.override ?? '', locale: prompts.locale,
-  }));
+  // 工单 261214-21（用户 2026-12-14 拍板）：**平台约定不再物化成 `~/AGENTS.md`**——它在 claim 时随
+  // ticket 的 `agents_md` 直接注入 system prompt（`internal.js` ⇒ `runner/worker.js`），盘上那份文件
+  // 于是成了「第二本会过期的账」：改了 DB 要等对账、跑着的 run 还读旧值、模型也可能自己去 cat 它。
+  // 现在**只注入、不落盘**。
+  // 老容器盘上那份仍在：它不在本次 desired plan 里、又在 `isPlatformManagedPath()` 的集合里 ⇒
+  // `collectStaleFiles()` 会把它当 stale 删掉（下一拍对账生效；用户自己建的同名文件不进 manifest，不动）。
   add(`${CONTAINER_HOME}/bin/github-pinproxy.py`, GITHUB_PINPROXY_SCRIPT);
   add(`${CONTAINER_HOME}/.erix/config.json`, renderConfigJson({ llmBaseUrl }));
   const effectiveMcp = effectiveMcpServers(mcpServers, { log });
@@ -739,12 +737,12 @@ export function createMaterializer({ root, uid = 1000, gid = 1000, log = console
    * 返回 manifest 内容与最终 generation（供测试断言）。
    */
   async function materialize({ fdeName, baseDomain, llmBaseUrl, allocations, observedPorts, generation, prevManifest,
-    capabilities = [], mcpServers = [], platformPrompts = null, materializedAt = new Date() }) {
+    capabilities = [], mcpServers = [], materializedAt = new Date() }) {
     const rootReal = path.resolve(root);
     const prevFiles = (prevManifest && prevManifest.files) || {};
 
     const files = buildFilePlan({ fdeName, baseDomain, llmBaseUrl, allocations, observedPorts, root: rootReal, generation,
-      capabilities, mcpServers, platformPrompts, log });
+      capabilities, mcpServers, log });
 
     ensureWorkspaceDirs(files);
 
@@ -1128,9 +1126,8 @@ export async function runMaterializerOnce(pool, config, { log = console, workerI
         continue;
       }
       const prevManifest = await readPrevManifest(config.userSpaceRoot, state.fdeName);
-      // #596：每次物化现读一次提示词（无缓存 ⇒ 管理台保存后下一次物化就按新值渲染）。
-      // 读失败/无行/超时 ⇒ 回落内置（`resolveEffectiveAgentsMd` 永不抛），物化照常跑。
-      const platformPrompts = await resolveEffectiveAgentsMd({ pool, fdeName: state.fdeName, log });
+      // 工单 261214-21：平台提示词**不再参与物化**（它走 claim ticket 注入），所以这里也不读它——
+      // 少一条每拍一次的 DB 查询，且物化结果与提示词内容彻底解耦（改提示词不再触发对账）。
       await mat.materialize({
         fdeName: state.fdeName,
         baseDomain: state.baseDomain,
@@ -1143,7 +1140,6 @@ export async function runMaterializerOnce(pool, config, { log = console, workerI
         mcpServers: state.mcpServers ?? [],
         generation: Number(row.revision),
         prevManifest,
-        platformPrompts,
       });
       await markMaterializePublished(pool, row.id);
       processed += 1;
@@ -1182,9 +1178,8 @@ export async function rebuildAllFdes(pool, config, { log = console } = {}) {
     const rev = await pool.query(`SELECT revision FROM materialize_revisions WHERE fde_id = $1`, [u.id]);
     const generation = Number(rev.rows[0]?.revision ?? 1);
     const prevManifest = await readPrevManifest(config.userSpaceRoot, state.fdeName);
-    // 同 `runMaterializerOnce`：启动全量重建也要把管理员写的提示词渲进去（否则重建会把它们抹掉）。
-    const platformPrompts = await resolveEffectiveAgentsMd({ pool, fdeName: state.fdeName, log });
-    await mat.materialize({ ...state, generation, prevManifest, platformPrompts });
+    // 同 `runMaterializerOnce`：提示词不参与物化（见那里的注释）。
+    await mat.materialize({ ...state, generation, prevManifest });
   }
   return users.rows.length;
 }
