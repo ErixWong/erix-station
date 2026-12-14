@@ -762,6 +762,20 @@ describe('UserLlmPane · 定价不全的模型不进下拉（#1174）', () => {
     },
   ] as LlmProvider[];
 
+  it('仅被 LiteLLM blocked（available=false 但四价齐全）的存量绑定不触发定价告警', async () => {
+    const BLOCKED_PROVIDERS = [
+      {
+        id: 'p1', name: 'openai', base_url: 'https://api.openai.com/v1',
+        // GET_CONFIG 的主模型正是它：blocked ⇒ available=false，但定价四项齐全 ⇒ 不该报「定价不全」
+        models: [
+          { id: 'm1', provider_id: 'p1', model_id: 'pk-m1', model_name: 'gpt-4o', name: 'GPT-4o', type: 'text', tool_calling: true, context_window: 128000, enabled: false, pricing_configured: true, cache_pricing_configured: true, available: false },
+        ],
+      },
+    ] as LlmProvider[];
+    const { wrapper } = await mountPane(undefined, FDE_USER, [], BLOCKED_PROVIDERS);
+    expect(wrapper.find('[data-test="unpriced-warning"]').exists()).toBe(false);
+  });
+
   it('available=false 不在主模型下拉里；存量绑定指向它时面板告警', async () => {
     const { wrapper } = await mountPane(undefined, FDE_USER, [], MIXED_PROVIDERS);
     expect(optionIds(wrapper, '[data-test="main-model"]')).toEqual(['m3']);

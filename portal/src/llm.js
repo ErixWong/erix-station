@@ -172,9 +172,13 @@ function modelId(model) {
   return model?.model_info?.id ?? model?.id ?? null;
 }
 
-/** A finite, non-negative number, or null for anything else (LiteLLM may echo null/strings). */
+/**
+ * A finite, **non-negative** number, or null for anything else (LiteLLM may echo null/strings).
+ * ⚠ #1174 评审：读侧必须与写侧 `validateCost()` **同一条口径**（那边拒负数）。读回一个负价说明它不是
+ * 一个配置过的价，而不是「配了个负价」⇒ 按未配置处理，否则会把半套定价算成已配置、把模型放行成可用。
+ */
 function costOrNull(value) {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function pricingOverrideFields(model) {
@@ -231,7 +235,15 @@ function modelPricing(model) {
     override[field] = explicit ?? (overrides.includes(field) ? costOrNull(info[field]) : null);
     catalog[field] = costOrNull(info[field]);
   }
-  const hasOverride = PRICING_COST_FIELDS.some((field) => override[field] !== null);
+  // ⚠ #1174 独立评审（blocker）：custom pricing 的开关不是「门户管的那四个 token 价」，而是 LiteLLM
+  // `use_custom_pricing_for_model` 看的 `CustomPricingLiteLLMParams` **全部字段**（`input_cost_per_second`、
+  // `output_cost_per_second`、`input_cost_per_audio_token`、`tiered_pricing` …）。其中任一字段显式设置，
+  // 该 deployment 就进入 custom pricing ⇒ 内置价目表对**所有**字段都不再生效，价目表四价只是 `model_info`
+  // 展示残留。网关已把「显式覆盖的字段」汇总在 `model_info.pricing_overrides`（`pricing_override_fields()`
+  // 覆盖 CustomPricingLiteLLMParams 全字段、且不含价目表展示值；实测：只设 input 的探针回
+  // `['input_cost_per_token']`，纯价目表命中的模型回 `[]`）⇒ 非空即意味着 custom pricing 生效，
+  // 哪怕里面一个门户认识的字段都没有。`pricing_source` 随之报 `override`。
+  const hasOverride = PRICING_COST_FIELDS.some((field) => override[field] !== null) || overrides.length > 0;
   // A cost map row may hold only cache rates; counting it keeps `pricing_source` honest.
   const hasCostMap = PRICING_COST_FIELDS.some((field) => catalog[field] !== null);
   // ⚠ 复审修正（#1174，dev 网关 v1.103.2 实测）：custom pricing 生效时，LiteLLM 对该 deployment 的

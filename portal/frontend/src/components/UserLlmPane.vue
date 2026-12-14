@@ -290,10 +290,11 @@ const unpricedSelected = computed(() => {
   if (ids.length === 0) return [];
   return props.providers
     .flatMap((p) => p.models)
-    // #1174：存量绑定照旧可跑，但缺 cache 单价（或后端判定 available=false）同样要告警——
-    // 否则「下次保存就被拒」这件事在界面上完全看不出来。
+    // #1174：存量绑定照旧可跑，但缺 input/output 或缺 cache 单价同样要告警——否则「下次保存就被拒」
+    // 在界面上完全看不出来。⚠ 只按**定价字段**判：`available === false` 也可能只是被 LiteLLM blocked
+    // （`enabled=false`），拿它当「定价不全」会误报（blocked 的模型价格可以是齐全的）。
     .filter((m) => ids.includes(m.model_id)
-      && (m.pricing_configured === false || m.cache_pricing_configured === false || m.available === false));
+      && (m.pricing_configured === false || m.cache_pricing_configured === false));
 });
 
 // 金额展示：后端给的是原始浮点（0.08440703999999999 这种二进制尾巴），

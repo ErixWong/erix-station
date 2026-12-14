@@ -198,11 +198,17 @@ class LlmFakePool {
           output_cost_per_token: m.output_cost_per_token ?? m.cost_map_output_cost_per_token ?? null,
           cache_read_input_token_cost: m.cache_read_input_token_cost ?? m.cost_map_cache_read_input_token_cost ?? null,
           cache_creation_input_token_cost: m.cache_creation_input_token_cost ?? m.cost_map_cache_creation_input_token_cost ?? null,
+          // #1174：`info_only_pricing` 模「值只镜像进了 model_info、litellm_params 读不回来」的形状
+          // （放在四个定价行**之后**才能盖住它们；这类字段不进 litellm_params，见下面 spread 的取数）。
+          ...(m.info_only_pricing ?? {}),
           pricing_overrides: [
             ...(m.input_cost_per_token == null ? [] : ['input_cost_per_token']),
             ...(m.output_cost_per_token == null ? [] : ['output_cost_per_token']),
             ...(m.cache_read_input_token_cost == null ? [] : ['cache_read_input_token_cost']),
             ...(m.cache_creation_input_token_cost == null ? [] : ['cache_creation_input_token_cost']),
+            ...Object.keys(m.info_only_pricing ?? {}),
+            // custom pricing 也可由**四价之外**的字段触发（CustomPricingLiteLLMParams 全字段）
+            ...(m.extra_pricing_overrides ?? []),
           ],
           metadata: { type: m.type, tool_calling: m.tool_calling, context_window: m.context_window },
         },
@@ -1804,6 +1810,29 @@ test('#1174 model list：pricing_sources 四键来源、cache_pricing_configured
         cost_map_cache_read_input_token_cost: 0.00000025,
         cost_map_cache_creation_input_token_cost: 0.00000125,
       },
+      // 读侧与写侧同口径（评审 should-fix）：负价不是「配置过的价」⇒ 读回 null、按未配置算
+      {
+        id: 'm-negative', provider_id: 'p1', model_id: 'custom-negative', type: 'text',
+        input_cost_per_token: -1, output_cost_per_token: 0.000002,
+        cache_read_input_token_cost: 0.0000001, cache_creation_input_token_cost: 0,
+      },
+      // custom pricing 由四价**之外**的字段触发（评审 blocker）：pricing_overrides 里有 input_cost_per_second
+      // ⇒ 内置价目表对该 deployment 全部失效，价目表四价只是展示残留
+      {
+        id: 'm-extra-custom-pricing', provider_id: 'p1', model_id: 'gpt-4o-extra-pricing', type: 'text',
+        extra_pricing_overrides: ['input_cost_per_second'],
+        cost_map_input_cost_per_token: 0.0000025,
+        cost_map_output_cost_per_token: 0.00001,
+        cost_map_cache_read_input_token_cost: 0.00000025,
+        cost_map_cache_creation_input_token_cost: 0.00000125,
+      },
+      // 值只出现在 model_info + pricing_overrides（litellm_params 读不回来）⇒ 仍是显式 override（评审 nit）
+      {
+        id: 'm-info-only-cache', provider_id: 'p1', model_id: 'custom-info-only', type: 'text',
+        input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+        cache_creation_input_token_cost: 0,
+        info_only_pricing: { cache_read_input_token_cost: 0.0000002 },
+      },
     ],
   });
   const { items } = await listModels(pool);
@@ -1860,6 +1889,35 @@ test('#1174 model list：pricing_sources 四键来源、cache_pricing_configured
   assert.equal(byId['m-input-only'].cache_creation_input_token_cost, 0.000001);
   assert.equal(byId['m-input-only'].cache_pricing_configured, false);
   assert.equal(byId['m-input-only'].available, false);
+
+  // 评审 should-fix：负价按「未配置」处理（与写侧 validateCost 同口径），不得把半套定价算成已配置
+  assert.equal(byId['m-negative'].input_cost_per_token, null);
+  assert.equal(byId['m-negative'].pricing_sources.input_cost_per_token, 'none');
+  assert.equal(byId['m-negative'].pricing_configured, false);
+  assert.equal(byId['m-negative'].available, false);
+  assert.equal(byId['m-negative'].cache_pricing_configured, true, '两个 cache 价本身仍是显式覆盖');
+
+  // 评审 blocker：custom pricing 的开关是 CustomPricingLiteLLMParams 全字段，不止门户那四个
+  assert.equal(byId['m-extra-custom-pricing'].pricing_source, 'override');
+  assert.deepEqual(byId['m-extra-custom-pricing'].pricing_sources, {
+    input_cost_per_token: 'none', output_cost_per_token: 'none',
+    cache_read_input_token_cost: 'none', cache_creation_input_token_cost: 'none',
+  });
+  assert.deepEqual(
+    ['input_cost_per_token', 'output_cost_per_token', 'cache_read_input_token_cost', 'cache_creation_input_token_cost']
+      .map((field) => byId['m-extra-custom-pricing'][field]),
+    [null, null, null, null],
+    '价目表里的四价在 custom pricing 生效时只是展示残留，不得算生效值',
+  );
+  assert.equal(byId['m-extra-custom-pricing'].pricing_configured, false);
+  assert.equal(byId['m-extra-custom-pricing'].cache_pricing_configured, false);
+  assert.equal(byId['m-extra-custom-pricing'].available, false);
+
+  // 评审 nit：pricing_overrides 列出、litellm_params 读不到该值 ⇒ 仍判 override，生效值取 model_info
+  assert.equal(byId['m-info-only-cache'].pricing_sources.cache_read_input_token_cost, 'override');
+  assert.equal(byId['m-info-only-cache'].cache_read_input_token_cost, 0.0000002);
+  assert.equal(byId['m-info-only-cache'].cache_pricing_configured, true);
+  assert.equal(byId['m-info-only-cache'].available, true);
 
   assert.deepEqual(byId['m-partial-cache'].pricing_sources, {
     input_cost_per_token: 'override', output_cost_per_token: 'none',
