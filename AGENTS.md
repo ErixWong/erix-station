@@ -105,10 +105,7 @@ docs/       # docs map docs/README.md + design/ + api/ + data/ + ops/ + deploy/ 
 - Commit messages: conventional commits + a Chinese summary; **commit no secrets**, credentials go through env vars / credential files
 - **CI & release** (`.github/workflows/ci.yml`, `release.yml`): gate scope, the semantics of the minute budget, digest pin,
   the reason for `--provenance=false`, why e2e isn't in CI, and the **version alignment before release must be re-verified live** — all ⇒ `docs/ops/ci-release.md`
-- **"Put the new version into the container" means release, never a local build**: a dependency / engine upgrade is finished
-  through the release flow — align versions → merge → tag and push to GitHub → `release.yml` builds and pushes the images →
-  update the digest pins in `deploy/.env` from `images-digest.json` → rebuild containers; **do not substitute a local
-  `docker build` for that path**
+- **"Put the new version into the container" = release, not a local `docker build`**: tag push → `release.yml` builds the images → digest pins into `deploy/.env` (`docs/ops/ci-release.md` §2)
 - **No per-ticket ledger**: what a ticket did and how it was verified goes into the **issue and PR body** (GitHub is the single source of truth);
   criteria you'll still need to follow go on this page (**requires a user decision**); environment / parameter / coordinate facts go into the matching `docs/` page.
   **Never create per-ticket narrative files**, and never write per-ticket narrative onto this page (this page is injected in full on every agent run).
