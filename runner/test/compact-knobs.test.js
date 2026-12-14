@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { runToolLoop } from 'erix-agent';
+import { foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS } from '../lib/fold-knobs.js';
 import {
   COMPACT_CONTEXT_KEYS,
   collectCompactContextProblems,
@@ -344,7 +345,7 @@ test('K12 本站从 foldSummary 读的每个键都在上游契约的字段面里
 // 逐条是在装着的 **erix-agent 0.33.0** 上跑真 `runToolLoop` 实测出来的（一次性探针
 // `/tmp/probe-folding-knobs-261115-08.mjs`，未提交），**抛的钉文案、被接受的钉「被接受」**，
 // 不预设引擎行为、不为凑红硬写「应该抛」——**不是**把退役的 `assertFoldingToolResultKnobs` 请回来。
-// 值本身（6 / 8000）的「在场 + 等于 N」仍由 `runner/test/fold-strategy.test.js` 的 #440-B4/B5 钉着，
+// 值本身（TTL 12 / 按窗口比例）的「在场 + 等于 N」仍由 `runner/test/fold-strategy.test.js` 的 #440-B4/B5 钉着，
 // **不依赖本站校验器**，所以退役没降低任何强度。
 // ── K13 一族的共用工位：把一份 `config.folding` 原样交给**真引擎**，看它启动期说什么 ──
 // 桦具只缺 `executeTool`（无工具 ⇒ 不会真调）⇒ 非法值必须在走到装配校验之前就把值错报出来；
@@ -508,7 +509,7 @@ test('#440-K13b folding 三叶子的非法值形态：null / NaN / ±Infinity / 
   for (const [label, folding, re] of intakeRejections) {
     const error = await foldingIntakeError(folding);
     assert.ok(error !== null,
-      `${label} 竞被引擎接受 ⇒ 0.33.0 实测是**启动期抛**（本站 worker 传的是字面量 6 / 8000，`
+      `${label} 竞被引擎接受 ⇒ 0.33.0 实测是**启动期抛**（本站 worker 传的是变量（TTL 12 / 按窗口比例），`
       + '引擎放宽值域不会让本站变错，但会让「配了但没生效」那族事故回来）⇒ 重看 #440 与 K13 的口径');
     // 抛错类型也在账上（探针实测：这道闸抛的是**裸 TypeError**，`code` / `retryable` / `termination`
     // 全 `undefined`）。本站 `lib/termination.js:89` 的失败信封只看 `err?.code ?? 'failed'`、
@@ -549,8 +550,12 @@ test('#440-K13c folding 旋钮被引擎**接受**的形态：省略 / undefined 
   // context 区间里写着 `assertCompactContext(…)` ⇒ 注入**真**校验器再求值（与 K1 同一姿势）。
   // ⚠ 先把解析结果落成具名变量：下面这几条形状断言要用它，不能只在对象字面量里内联一次就完事。
   const workerContext = new Function('assertCompactContext', `return {${ctxBlock[1]}}`)(assertCompactContext).context;
+  // 261214-29：区间里的两个值现在是变量（`TOOL_RESULT_TTL_ROUNDS` / `foldMinTokens`）⇒ 求值时注入
+  // 它们的真实来源（lib/fold-knobs.js），不是手抄常数。
   const workerFolding = {
-    ...new Function(`return {${ttlBlock[1]}}`)(),
+    ...new Function('TOOL_RESULT_TTL_ROUNDS', 'foldMinTokens', `return {${ttlBlock[1]}}`)(
+      TOOL_RESULT_TTL_ROUNDS, foldMinTokensFor(262144),
+    ),
     context: workerContext,
   };
   // **这条（context 内层形状）与下面那条（顶层键集合）是两张不同的嘴，都要留着**：

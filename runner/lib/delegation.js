@@ -32,6 +32,7 @@
 import path from 'node:path';
 
 import { createFileTranscriptStore, runToolLoop } from 'erix-agent';
+import { foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS } from './fold-knobs.js';
 import { createDelegateTool } from 'erix-agent/tools';
 
 /** 缺省子 run 轮数预算（env `ERIX_DELEGATE_CHILD_ROUNDS` 覆盖）。 */
@@ -318,7 +319,17 @@ export function createStationDelegation(o = {}) {
               tuning: { ...(childMaxTokens ? { maxTokens: childMaxTokens } : {}) },
             }
             : {}),
-          folding: { context: { keepRounds: 6 } },
+          folding: {
+            context: { keepRounds: 6 },
+            // 261214-28/29：子 run 以前**没传**这两个旋钮 ⇒ 落到引擎默认（ttl=2 / minTokens=4000，
+            // cacheCapable=false 那支）⇒ 8 轮的子 run 第 2 轮读的文件第 4 轮就只剩占位符。
+            // 与主 run 同源（lib/fold-knobs.js）：ttl 12 > 子 run 8 轮预算（生命周期内不折），
+            // 尺寸阈值按本模型的上下文窗口比例算。
+            // 评审（copilot 261214-19，MINOR①）：`ERIX_DELEGATE_CHILD_ROUNDS` 上限是 32 ⇒ 12 轮只够
+            // 默认 8 轮的子 run；按子 run 自己的轮数预算取大，才真是「子 run 生命周期内不折」。
+            toolResultTtl: Math.max(TOOL_RESULT_TTL_ROUNDS, childMaxRounds),
+            toolResultFoldMinTokens: foldMinTokensFor(childModelMetadata?.contextWindowTokens),
+          },
           // ⚠ **绝对时刻**：库里那个 `deadlineMs` 是时长（名册的 `deadlineAt = now + deadlineMs`），
           // 引擎读的是 epoch 毫秒 ⇒ 换算只在这一处（工单 §5 判据 9）。
           timing: { deadlineMs: clock() + budgetMs },
