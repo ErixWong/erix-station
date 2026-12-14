@@ -74,10 +74,11 @@
 | 管理 | `GET /api/admin/upload/settings` | **单文件上传上限：读**（#485 片 A，§4.15）。回的是**当前生效值** + **来源**（`db`/`env`/`default`）+ 允许区间；表不存在/读失败也回 `200`（不是 500）|
 | 管理 | `GET /api/admin/version` | **版本三格（「关于」面板）**（#586，§4.16）。只读：服务端 / 平台侧引擎 / 每台 FDE，三段各自标来源；不新增错误码 |
 | 管理 | `PUT /api/admin/upload/settings` | **单文件上传上限：写**（#485 片 A，§4.15）。`{maxFileBytes}` 必须是 `1 MiB`–`1 GiB` 的 JSON 整数，否则 `400 validation_failed` 且**不落库**；**下一次上传就生效**（无缓存 ⇒ 不需重启，也不需失效任何东西）|
-| 管理 | `GET /api/admin/prompts` | **平台提示词：读**（#596 片 A，§4.19）。三块（`~/AGENTS.md` 追加段 / 整段覆写 / 会话标题 system）的当前值 + 生效全文 + 字节预算 + 只读清单；**表不存在 / 读失败也回 `200`**（回落内置提示词，不是 500）|
+| 管理 | `GET /api/admin/prompts` | **平台提示词：读**（#596 片 A，§4.19）。四块（`~/AGENTS.md` 追加段 / 整段覆写 / 会话标题 system / 教练判官 system）的当前值 + 生效全文 + 字节预算 + 只读清单；**表不存在 / 读失败也回 `200`**（回落内置提示词，不是 500）|
 | 管理 | `PUT /api/admin/prompts/addendum` | **平台补充约定：写**（#596 片 A，§4.19）。`{text}`（`""` = 清空那一节）≤ 8192 字节，且**渲染后的整份 `~/AGENTS.md`** 必须 ≤ 16384 字节，否则 `400 validation_failed` 且**一条写语句都不发**；成功回完整 GET DTO + `materializeEnqueued` ⇒ **该工位下一次 run 生效** |
 | 管理 | `PUT /api/admin/prompts/agents-md` | **平台约定整段覆写：写**（#596 片 A，§4.19）。`{text}`（`""` = 恢复内置模板）≤ 16384 字节 + 同一条渲染闸；生效时机同上 |
 | 管理 | `PUT /api/admin/prompts/title-prompt` | **会话标题提示词：写**（#596 片 A，§4.19）。`{text}`（`""` = 用内置默认）≤ 2000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ **下一次改名就生效** |
+| 管理 | `PUT /api/admin/prompts/coach-judge-prompt` | **教练判官提示词：写**（#1162，§4.19）。`{text}`（`""` = 用内置 `JUDGE_SYSTEM_PROMPT`）≤ 4000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ **下一次判定就生效**；只开放判官的 system 文本，末行输出契约（`COACH_VERDICT`）不开放 |
 | 管理 | `GET /api/admin/tls` | **证书现状：读**（#456，§4.13）。盘上证书元数据 + 覆盖判定 + 最近一次真机校验结果（**只读缓存，不主动连接**）+ 有无可回滚备份。无证书 ⇒ `200` + `configured:false` |
 | 管理 | `PUT /api/admin/tls` | **证书上传/更新**（#456，§4.13）。校验（PEM/配对/未过期/覆盖 adminHost/confirmDomains）→ 备份上一代 → 写盘（key 0600）→ 重写 `tls.yml`（触发 reload）→ 台账 → 审计。每管理员 10 次/小时 |
 | 管理 | `POST /api/admin/tls/inspect` | **解析但不落盘**（#456 M2，§4.13-3a）：`{certPem,keyPem?}` → 证书元数据 + `keyMatches` 三态 + 覆盖判定 + `warnings`。**零副作用**（不写盘/DB/审计、不动 `tlsLive`、不烧上传配额）；每管理员 120 次/小时 |
@@ -4055,22 +4056,23 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 ### 4.19 管理台提示词面板（`/api/admin/prompts`，issue #596 片 A）
 
-**一句话**：平台对 agent 说的三句话（`~/AGENTS.md` 的**补充约定**、`~/AGENTS.md` 的**整段覆写**、
-**会话标题的 system**）从「改 `portal/src/materializer.js` + 重建 station-portal 镜像」变成
-「管理台改一行 ⇒ 下一次 run / 下一次改名生效」。真相在 `platform_prompts`（迁移 `0043`，单行表）。
+**一句话**：平台对模型说的四段文本（`~/AGENTS.md` 的**补充约定**、`~/AGENTS.md` 的**整段覆写**、
+**会话标题的 system**、**进度教练判官的 system**）从「改 `portal/src/materializer.js` + 重建 station-portal 镜像」变成
+「管理台改一行 ⇒ 下一次 run / 下一次改名 / 下一次判定生效」。真相在 `platform_prompts`（迁移 `0043` + `0059`，单行表）。
 契约（含为什么这么设计）就是本节：§4.19-1（读侧）、§4.19-2（写侧）、§4.19-3（渲染与字节闸）、§4.19-4（生效时机）、§4.19-5（「真正生效的那份文本」）。这块当初出自的那份带日期设计稿（issue #596 A 片，2026-11-16）已消化进上述各节并删除。
 
-**`""` 就是「跟随内置」**（三列同语义，DB 里不出现 `NULL`）：读侧因此**不需要**区分「没配」与
+**`""` 就是「跟随内置」**（四列同语义，DB 里不出现 `NULL`）：读侧因此**不需要**区分「没配」与
 「配了空」，`isDefault` 判据只有一条（`text === ''`）。整段覆写取空串 = **不要覆写** —— 没有
 「覆写成一份空文档」这种配置（标识行由代码追加，文件永远不为空）。**库里故意不写长度 CHECK** —— 分层是迁移 0036 立下的那一套：物理上的荒谬归 DB 挡，产品可接受的区间是策略、由**写侧**挡（§4.19-2）。`updated_by` 是 uuid 但**故意不建外键**（迁移 `0043`：管理员那行被停用或删掉，不许把配置一起带走）。
 
-**生效时机是这块的全部价值**，三条各不相同，页面必须逐条显示：
+**生效时机是这块的全部价值**，四条各不相同，页面必须逐条显示：
 
 | 块 | DB 列 | 落点 | 生效时机 |
 |---|---|---|---|
 | 平台补充约定 | `agents_md_addendum` | `~/AGENTS.md` 末尾「平台补充约定」那一节 | 保存 ⇒ 入队重物化 ⇒ **该工位下一次 run** |
 | 平台约定整段覆写 | `agents_md_override` | 替换 `renderHomeAgentsMd()` 的正文主体（标识行仍由代码追加）| 同上 |
 | 会话标题提示词 | `title_prompt` | `title-llm.js` 发请求时的 system | 保存 ⇒ **下一次改名**（手工「AI 改名」与自动改名同一条解析路径）|
+| 教练判官提示词 | `coach_judge_prompt` | `coach-judge.js#judgeOnce` 发给判官的 system | 保存 ⇒ **下一次判定**（每拍现读，读不到回落内置）|
 
 与 §4.15 同口径**不缓存**：物化与改名每次现读那一行 ⇒ 保存即生效，写侧也不需要 `invalidate()`
 （没东西可失效）。表不存在 / 读失败 / 读超时 ⇒ **回落内置**（`reason` 见下），**永不 500**：
@@ -4088,6 +4090,8 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
                    "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<内置 TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
+"coachJudgePrompt": { "text": "", "isDefault": true, "defaultText": "<内置 JUDGE_SYSTEM_PROMPT>",
+                        "maxBytes": 4000, "bytes": 0 },
   "readonly":    [ { "key": "runnerSystemPrompt" }, { "key": "childSystemPrompt" },
                    { "key": "toolDescriptions" }, { "key": "engineNotices" } ],
   "updatedAt": null, "updatedBy": null, "reason": "no_row"
@@ -4110,15 +4114,17 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | 键 | 语义 |
 |---|---|
 | `addendum.text` / `agentsMd.override` / `titlePrompt.text` | DB 里的当前值（`""` = 跟随内置）。读侧**不做长度校验**：手工 `UPDATE` 进来的超长值**照用**（换成内置会让管理台显示的和实际生效的对不上）|
+| `coachJudgePrompt.text` | 判官 system 的 DB 值（`""` = 跟随内置 `JUDGE_SYSTEM_PROMPT`，#1162）。读侧同样不做长度校验 |
 | `*.isDefault` | 该格是否在跟随内置（`= (text === '')`）—— 「来源」不许靠 UI 猜 |
 | `agentsMd.isOverridden` | `override !== ''`。页面要显式标「已偏离内置模板」并给「恢复内置」按钮 |
 | `agentsMd.templateBytes` / `effectiveBytes` | 都是**按固定示例工位名 `example` 渲染的整份文件字节数**：默认态下逐数相同，覆写/追加后的差值就是净变化。⚠ 这是**预览**口径；**写侧闸不是这个名**，见 §4.19-3 |
 | `agentsMd.effectiveText` | 同一份「现在生效的全文」，用固定示例名 `example` 渲染 ⇒ **零时间戳、零 run id**（页面要能对比文本、测试要能断言；这份文本会进模型请求的 system 位，动态量会让 prompt 缓存整条失效）|
-| `*.maxBytes` | 该格的**写侧**上限（8192 / 16384 / 2000）。DB 里没有 CHECK，这里才是闸 |
+| `*.maxBytes` | 该格的**写侧**上限（8192 / 16384 / 2000 / 4000）。DB 里没有 CHECK，这里才是闸 |
 | `agentsMd.bodyTokens` | **当前真正会被注入那段正文**（`override || 内置模板`）的 **token** 数，用 `erix-agent` 里**引擎自己那份** `estimateTokens` 估（中文 1.5 tok/字、非中文 3.5 字/tok、×1.15、向上取整）。管理台把这个数对着 `renderedLimitTokens` 显示（#1153） |
 | `agentsMd.templateTokens` | 内置模板的**最坏情况 token 数**（中 / 英取大，中 ≈ 4180 > 英 ≈ 3019）—— `override` 为空时写侧闸就按它计（唯一真相：`portal/src/materializer.js` 的 `agentsMdTemplateWorstTokens()`） |
 | `agentsMd.renderedLimitTokens` | 写侧对**注入正文**的 **token** 上限 = `16384`。⚠ **不再等于** `runner/lib/agents-md.js` 里的 `AGENTS_MD_MAX_FILE_BYTES`（那仍是盘上工程 `AGENTS.md` 的**字节**上限，本单不动）——两个 16384 只是数字巧合、量纲不同；判据 `P9` 现在检查它们各自守**不同的面**，不再做跨包等值 |
 | `titlePrompt.defaultText` | 内置 `TITLE_SYSTEM_PROMPT` 全文（`""` 时实际发出去的就是它）|
+| `coachJudgePrompt.isDefault` / `defaultText` | 判官格是否在跟随内置 / 内置 `JUDGE_SYSTEM_PROMPT` 全文（**只开放 system，不含**末行输出契约 `COACH_VERDICT`，#1162）|
 | `readonly[]` | 第一期**不开放在线覆写**的那 4 条，**只给 `key`**：portal 镜像不含 `runner/`（`portal/Dockerfile` 只 `COPY portal/ portal/`），运行时读不到 ⇒ 显示全文就是撒谎。中文说明在前端 i18n（zh + en）|
 | `updatedAt` / `updatedBy` | 最后一次保存的时间与操作人；「从未保存过」（= `updated_by IS NULL`，即**没有写者**，而不是「没有那一行」）⇒ 两个字段一起 `null`；见上面那条注记与判据 `P14` |
 
@@ -4130,7 +4136,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 | `reason` | `null`（DB 生效）/ `no_row`（未配置）/ `read_failed`（表缺失或 DB 抛错）/ `read_timeout`（查询发出去但 `PLATFORM_PROMPTS_READ_TIMEOUT_MS` 内没回）。三种回落**两两可区分**：把「DB 卡住」说成「管理台还没配过」会让值班去配一个值，而真故障在连接上 |
 
-#### 4.19-2 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`
+#### 4.19-2 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt,coach-judge-prompt}`
 
 ```
 PUT /api/admin/prompts/addendum
@@ -4153,10 +4159,10 @@ Content-Type: application/json
 ⚠ **不新增错误码**：这一节的全部失败都是既有的 `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited`（`details.field` 负责说清是哪一格）。
 
-**限流（#664）**：三条 `PUT` 各挂一个 `createRateLimiter`（口径照登录 / `mailtest` / `tls*`）；
+**限流（#664）**：四条 `PUT` 各挂一个 `createRateLimiter`（口径照登录 / `mailtest` / `tls*`）；
 只读的那条 `GET /api/admin/prompts` **不限流**。限的是**成功保存**（`createRateLimiter` 只有
 `recordFailure` 一个计数入口）——越界 / 形状错的 `400` 没有扇出，**不计入、不烧配额**。
-键 = `platformPrompt:<端点 slug>:<操作者 id>` ⇒ **三个端点各自独立计数**，不同管理员互不影响。
+键 = `platformPrompt:<端点 slug>:<操作者 id>` ⇒ **四个端点各自独立计数**，不同管理员互不影响。
 
 超阈的响应形状（与登录 / `mailtest` 同一个 429 信封）：
 
@@ -4237,7 +4243,7 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 设置本身就是真相，入队失败只意味着「下一次 portal 重启的全量重建才收敛」⇒ 必须 catch + warn，并把条数
 回给前端。**语义**：`materializeEnqueued` 是**实际入队条数**，`0` 有两种意思 —— 「一台启用中的工位都没有」
 或「通知没发出去（已保存）」，页面在 `0` 时必须说**「已保存，但物化未通知」**，不许说「已生效」。
-`title-prompt` 不涉物化 ⇒ 恒 `0`（键仍在：前端只有一套形状）。
+`title-prompt` 不涉物化 ⇒ 恒 `0`（键仍在：前端只有一套形状）。`coach-judge-prompt` 同样不涉物化 ⇒ 恒 `0`，生效时机是**下一次判定**（判官每拍现读 `readCoachJudgePrompt`，读不到回落内置，不等 run、不通知物化）。
 
 ⚠ **改名这条在真机上量到的边界（261117，合并后的分支镜像）**：
 管理员写的提示词**不是守卫**，它同时会改变模型的输出习惯。
@@ -4263,9 +4269,9 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 
 > 实现：`portal/src/platform-prompts.js`（读侧 + 写侧 + 两道渲染闸 + 读超时 + 保存与审计的同一条 CTE +
 > 入队通知）、`portal/src/materializer.js`（`renderHomeAgentsMd({fdeName, addendum, override})` +
-> 渲染预算 + 物化时现读）、`portal/src/http.js`（四个端点）、`portal/src/title-llm.js` +
+> 渲染预算 + 物化时现读）、`portal/src/http.js`（五个端点）、`portal/src/title-llm.js` +
 > `sessions.js` + `session-title.js`（改名链路吃 DB 生效值；**提示词不是守卫**，落库前照旧 `sanitizeTitle`）、
-> `deploy/migrations/0043-platform-prompts.sql`。
+> `deploy/migrations/0043-platform-prompts.sql`、`portal/src/coach-judge.js` + `portal/src/coach-loop.js`（判官链路吃 DB 生效值，经 `readCoachJudgePrompt`；**只开放 system，末行输出契约 `COACH_VERDICT` 固定在代码**）、`deploy/migrations/0059-coach-judge-prompt.sql`。
 > ⚠ `materializer.js` ⇄ `platform-prompts.js` 是**双向引用**：两边都只在**函数体里**用对面的导出，
 > 谁在模块顶层读一次对面的绑定就在求值期 TDZ（判据 `P11` 起两个子进程两种顺序各加载一次钉住）。
 > 单测：`portal/test/platform-prompts.test.js`（格子 `P1`–`P15` 及其变体 + `T1`/`T1b` + `D1`）、

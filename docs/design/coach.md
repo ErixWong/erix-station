@@ -236,7 +236,9 @@ all write "no git evidence" into the evidence bundle, and pass `gitlight`'s `no_
 
 The model the judge uses = that FDE's **live binding** (`resolveTitleLlmProvider`, `portal/src/title-llm.js:89`; returns `null` when there is no binding); no separate model is configured.
 
-### 5.2 The prompt contract (the judge prompt is part of this module; do not externalize it into configurable text)
+### 5.2 The prompt contract (the judge's system text is configurable since #1162; the output contract is not externalized, it is still part of this module)
+
+> #1162 splits this into two layers: the judge's **system text** is now configurable —— the "Coach judge prompt" cell in the admin console lands in the single-row table `platform_prompts.coach_judge_prompt`, `''` = follow the built-in default below, the 4000-byte ceiling lives on the write side (not a CHECK), and the judge reads it fresh every tick, falling back to the built-in when unreadable. But the **trailing output contract** (`COACH_VERDICT: DONE|CONTINUE|BLOCKED` + the immediately preceding blank line + the back-to-front mechanical parse, see §5.3) is NOT externalized, it is still part of this module. The half of the original "do not externalize" that still holds is exactly this: once the output contract becomes configurable text, §5.3's mechanical parse loses its fixed target —— an administrator editing one word could send every tick's verdict to `unclassified`, and two ticks in a row would auto-close the coach; putting the judgement wording into the system for the administrator to tune while nailing "how the host reads the verdict" into the code is what each side actually wants.
 
 Key points: you are a verdict machine, you do not do the work; **default to DONE** ("could be better / suggest adding tests / could still be optimized" are not work); a CONTINUE verdict must be able to name the evidence
 (which file / which command / which item); the user explicitly asks to stop or to wait for confirmation ⇒ BLOCKED (hand it to a human, do not nag on your own); the output format is a hard contract:

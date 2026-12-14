@@ -25,6 +25,7 @@ const PUT_PATHS = {
   addendum: '/api/admin/prompts/addendum',
   agentsMd: '/api/admin/prompts/agents-md',
   titlePrompt: '/api/admin/prompts/title-prompt',
+  coachJudgePrompt: '/api/admin/prompts/coach-judge-prompt',
 } as const;
 
 /**
@@ -51,6 +52,10 @@ function dto(over: Record<string, unknown> = {}): Record<string, unknown> {
     titlePrompt: {
       text: '', isDefault: true, maxBytes: 2000, bytes: 0,
       defaultText: 'TITLE-SYSTEM-PROMPT-FULL-TEXT',
+    },
+    coachJudgePrompt: {
+      text: '', isDefault: true, maxBytes: 4000, bytes: 0,
+      defaultText: 'JUDGE-SYSTEM-PROMPT-FULL-TEXT',
     },
     readonly: READONLY_PROMPT_KEYS.map((key) => ({ key })),
     updatedAt: null,
@@ -126,6 +131,15 @@ function savedDto(path: string, text: string): Record<string, unknown> {
       titlePrompt: {
         text, isDefault: text === '', maxBytes: 2000, bytes: text.length,
         defaultText: 'TITLE-SYSTEM-PROMPT-FULL-TEXT',
+      },
+      materializeEnqueued: 0,
+    });
+  }
+  if (path === PUT_PATHS.coachJudgePrompt) {
+    return dto({
+      coachJudgePrompt: {
+        text, isDefault: text === '', maxBytes: 4000, bytes: text.length,
+        defaultText: 'JUDGE-SYSTEM-PROMPT-FULL-TEXT',
       },
       materializeEnqueued: 0,
     });
@@ -699,5 +713,57 @@ describe('F13 只读卡仍然没有 4 条全文', () => {
     for (const snippet of RUNNER_TEXTS) {
       expect(html, `页面不该出现只读全文片段：${snippet}`).not.toContain(snippet);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1162：教练判官 system 提示词那一卡（渲染 / 保存 / 恢复内置 / 不涉物化）
+// ---------------------------------------------------------------------------
+describe('#1162 教练判官 system 提示词卡', () => {
+  it('默认态：内置默认字节数可见、全文默认收起（展开才现）、有保存、默认下无恢复', async () => {
+    stubDefault(dto());
+    const w = await mountView();
+    expect(exists(w, 'input-coachJudgePrompt')).toBe(true);
+    expect(text(w, 'coach-judge-prompt-default')).toContain('内置默认');
+    expect(exists(w, 'coach-judge-default-text')).toBe(false); // 全文默认收起
+    await click(w, 'toggle-coach-judge-default');
+    expect(text(w, 'coach-judge-default-text')).toContain('JUDGE-SYSTEM-PROMPT-FULL-TEXT');
+    expect(exists(w, 'save-coachJudgePrompt')).toBe(true);
+    expect(exists(w, 'restore-coachJudgePrompt')).toBe(false); // 默认态无「恢复内置」
+  });
+
+  it('保存走 coach-judge-prompt 的 PUT，页面回填响应 DTO 那份，且不出现物化行', async () => {
+    const calls = stubDefault(dto());
+    const w = await mountView();
+    await setDraft(w, 'coachJudgePrompt', '  只看测试  ');
+    await click(w, 'save-coachJudgePrompt');
+    expect(puts(calls)[0].url).toBe(PUT_PATHS.coachJudgePrompt);
+    expect(puts(calls)[0].body).toEqual({ text: '  只看测试  ' });
+    expect(textareaEl(w, 'coachJudgePrompt').value).toBe('  只看测试  ');
+    expect(exists(w, 'materialize-coachJudgePrompt')).toBe(false); // 不涉物化
+    expect(text(w, 'saved-coachJudgePrompt')).toContain('已保存');
+  });
+
+  it('非默认态⇒有恢复；点「恢复内置」往 coach 那一格 PUT 空串', async () => {
+    const calls = stubFetch((call) => {
+      if (call.url === GET_PATH && call.method === 'GET') {
+        return jsonResponse(200, dto({ coachJudgePrompt: { text: 'CUSTOM-JUDGE', isDefault: false, maxBytes: 4000, bytes: 12, defaultText: 'JUDGE-SYSTEM-PROMPT-FULL-TEXT' } }));
+      }
+      if (call.url === PUT_PATHS.coachJudgePrompt && call.method === 'PUT') {
+        return jsonResponse(200, savedDto(PUT_PATHS.coachJudgePrompt, (call.body as { text: string }).text));
+      }
+      return undefined;
+    });
+    const w = await mountView();
+    expect(exists(w, 'restore-coachJudgePrompt')).toBe(true);
+    await click(w, 'restore-coachJudgePrompt');
+    expect(puts(calls)[0].url).toBe(PUT_PATHS.coachJudgePrompt);
+    expect(puts(calls)[0].body).toEqual({ text: '' });
+  });
+
+  it('timing 那一行存在且说明「下一次判定生效」（不出现物化通知行）', async () => {
+    stubDefault(dto());
+    const w = await mountView();
+    expect(text(w, 'timing-coachJudgePrompt')).toContain('下一次判定');
   });
 });

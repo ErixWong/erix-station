@@ -33,6 +33,7 @@ const DTO = {
     maxBytes: 16384, bodyTokens: 512, templateTokens: 4180, renderedLimitTokens: 16384,
   },
   titlePrompt: { text: '', isDefault: true, defaultText: '给这段对话起个标题', maxBytes: 2000, bytes: 0 },
+  coachJudgePrompt: { text: '', isDefault: true, defaultText: '你是判定器，不干活，只判定。', maxBytes: 4000, bytes: 0 },
   readonly: [{ key: 'runnerSystemPrompt' }, { key: 'childSystemPrompt' },
     { key: 'toolDescriptions' }, { key: 'engineNotices' }],
   updatedAt: null,
@@ -71,6 +72,9 @@ describe('normalizePlatformPrompts：显式白名单 + 永不抛', () => {
     expect(got.agentsMd.templateTokens).toBe(4180);
     expect(got.agentsMd.renderedLimitTokens).toBe(16384);
     expect(got.titlePrompt.defaultText).toBe('给这段对话起个标题');
+    // #1162：教练判官那一格同样可用，来源同样由 `text === ''` 派生
+    expect(got.coachJudgePrompt.defaultText).toBe('你是判定器，不干活，只判定。');
+    expect(got.coachJudgePrompt.isDefault).toBe(true);
     expect(got.readonly).toEqual([...READONLY_PROMPT_KEYS]);
     expect(got.unknownReadonly).toEqual([]);
     expect(got.reason).toBe('no_row');
@@ -169,6 +173,7 @@ describe('platformPromptPath：slug 只有一处拼法', () => {
     expect(platformPromptPath('addendum')).toBe('/api/admin/prompts/addendum');
     expect(platformPromptPath('agentsMd')).toBe('/api/admin/prompts/agents-md');
     expect(platformPromptPath('titlePrompt')).toBe('/api/admin/prompts/title-prompt');
+    expect(platformPromptPath('coachJudgePrompt')).toBe('/api/admin/prompts/coach-judge-prompt');
   });
 });
 
@@ -211,6 +216,12 @@ describe('materializeNoticeOf：`0` 是要显式说出口的事，`titlePrompt` 
     expect(materializeNoticeOf('titlePrompt', 0)).toBe('no_materialize');
     expect(materializeNoticeOf('titlePrompt', 5)).toBe('no_materialize');
     expect(materializeNoticeOf('titlePrompt', null)).toBe('no_materialize');
+  });
+
+  it('#1162 教练判官也不涉物化 ⇒ 恒 `no_materialize`', () => {
+    expect(materializeNoticeOf('coachJudgePrompt', 0)).toBe('no_materialize');
+    expect(materializeNoticeOf('coachJudgePrompt', 5)).toBe('no_materialize');
+    expect(materializeNoticeOf('coachJudgePrompt', null)).toBe('no_materialize');
   });
 });
 
@@ -302,5 +313,20 @@ describe('draftDirtyOf：草稿是否偏离落库那份', () => {
     // 非串输入不抛
     expect(() => draftDirtyOf(undefined as unknown as string, '' as string)).not.toThrow();
     expect(draftDirtyOf(undefined as unknown as string, '' as string)).toBe(false);
+  });
+});
+
+describe('#1162 coachJudgePrompt 归一化（形状同 titlePrompt，旧后端缺格不抛）', () => {
+  it('空串⇒跟随内置（defaultText 原样带出）；非空⇒用 DB 值', () => {
+    const d = normalizePlatformPrompts({ ...DTO, coachJudgePrompt: { text: '', isDefault: true, defaultText: '判官内置默认', maxBytes: 4000, bytes: 0 } });
+    expect(d.coachJudgePrompt).toEqual({ text: '', isDefault: true, maxBytes: 4000, bytes: 0, defaultText: '判官内置默认' });
+    const o = normalizePlatformPrompts({ ...DTO, coachJudgePrompt: { text: '自定义判官', isDefault: false, defaultText: '判官内置默认', maxBytes: 4000, bytes: 18 } });
+    expect(o.coachJudgePrompt.text).toBe('自定义判官');
+    expect(o.coachJudgePrompt.isDefault).toBe(false);
+  });
+
+  it('缺格（旧后端没这键）⇒ 跟随内置、不抛（逐键取值的白名单语义）', () => {
+    const miss = normalizePlatformPrompts({ ...DTO, coachJudgePrompt: undefined });
+    expect(miss.coachJudgePrompt).toEqual({ text: '', isDefault: true, maxBytes: null, bytes: 0, defaultText: '' });
   });
 });
