@@ -960,7 +960,7 @@ async function startRun(msg) {
       skillsDir,
       builtinNames: [...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas].map((s) => s.name),
       // 工单 261214-17：技能不再是「每轮全量重发 schema」的常驻工具——**一技能一场景**，且整场景
-      // `deferred`（只进目录，模型调 `scene_tools({scene:<技能 id>})` 才装载）。`exposure: 'deferred'`
+      // `deferred`（只进目录，模型拿 `scene` 参数点技能 id 调 `scene_tools` 才装载）。`exposure: 'deferred'`
       // 是必需的：0.38 的 catalog 与装载器都只看 `store.resolve(selected)` 里的 deferred 条目，
       // 缺省 `direct` 的技能既不会出现在目录里、也不会被装载（等于彻底看不见）。
       perSkillScenes: true,
