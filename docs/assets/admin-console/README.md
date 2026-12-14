@@ -14,6 +14,10 @@ and later we ourselves saw that it was not dependable).
 - **One image, one thing**: it is evidence for some criterion, not a product promo shot; do not use it as a UI reference baseline (the UI changes, the image does not).
 - **Do not put screenshots in as test fixtures**: e2e screenshots still land in a temporary directory and are not committed (in the terms of `docs/testing.md` §1.2).
 
+- **Reference format**: point at the file on `main` — `https://github.com/ErixWong/erix-station/raw/main/docs/assets/admin-console/<file>.png`.
+  When an issue reply needs the evidence frozen (so a later rename cannot change what it shows), use the **commit-pinned** form instead: `.../raw/<full-sha>/docs/assets/...`.
+- **Before deleting an image, check that no issue reply still points at it**: `gh api "search/issues?q=repo:ErixWong/erix-station+<file name without extension>" --jq .total_count`.
+  Measured 2026-12-14: #817 carries 4 comment references and #818 carries 4 into this directory, so **these six images are in use** — deleting them breaks evidence that is still being cited.
 ## The current inventory
 
 | File | Source | What it shows |
