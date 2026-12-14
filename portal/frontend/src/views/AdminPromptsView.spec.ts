@@ -46,7 +46,7 @@ function dto(over: Record<string, unknown> = {}): Record<string, unknown> {
       body: 'BUILTIN-AGENTS-MD-BODY', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
       templateBytes: 9231, effectiveBytes: 9231,
       effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT',
-      maxBytes: 16384, renderedLimitBytes: 16384,
+      maxBytes: 16384, renderedLimitTokens: 16384, bodyTokens: 512, templateTokens: 4180,
     },
     titlePrompt: {
       text: '', isDefault: true, maxBytes: 2000, bytes: 0,
@@ -68,7 +68,7 @@ function overriddenDto(over: Record<string, unknown> = {}) {
       body: '- 收工前跑 smoke。', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
       templateBytes: 9231, effectiveBytes: 9260,
       effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT',
-      maxBytes: 16384, renderedLimitBytes: 16384,
+      maxBytes: 16384, renderedLimitTokens: 16384, bodyTokens: 512, templateTokens: 4180,
     },
     updatedAt: '2026-11-16T09:00:00.000Z',
     updatedBy: '3f2c0000-0000-4000-8000-0000000000a1',
@@ -116,7 +116,7 @@ function savedDto(path: string, text: string): Record<string, unknown> {
         defaultBody: 'BUILTIN-AGENTS-MD-BODY',
         templateBytes: 9231, effectiveBytes: 9231,
         effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT',
-        maxBytes: 16384, renderedLimitBytes: 16384,
+        maxBytes: 16384, renderedLimitTokens: 16384, bodyTokens: 512, templateTokens: 4180,
       },
       materializeEnqueued: 2,
     });
@@ -195,15 +195,16 @@ describe('F1 挂载只发 1 次 GET', () => {
     expect(puts(calls)).toHaveLength(0);
     // 「三块都在跟随内置」+ 每卡的字节数与上限（少一条这一页就没价值）
     expect(text(w, 'source-agentsMd')).toContain('跟随内置');
-    // 工单 261214-21：框里是注入正文（fixture 的 `BUILTIN-AGENTS-MD-BODY` = 22 B），不是空串。
-    expect(text(w, 'bytes-agentsMd')).toContain('22 B');
+    // #1153：agentsMd 那一卡现在按 token 显示（fixture bodyTokens=512）：当前正文 tokens vs 上限 tokens。
+    expect(text(w, 'bytes-agentsMd')).toContain('512 tokens');
+    expect(text(w, 'bytes-agentsMd')).toContain('16384 tokens');
     expect(exists(w, 'input-addendum')).toBe(false);
     expect(text(w, 'bytes-titlePrompt')).toContain('1.95 KiB');
-    expect(text(w, 'agents-md-render-budget')).toContain('16 KiB');
+    expect(text(w, 'agents-md-render-budget')).toContain('16384 tokens');
     // 预算口径必须说清：DTO 那个数用示例名 `example` 渲染，而写侧闸按最长合法工位名算
     // （契约 §4.19-3 评审 F2）⇒ 不写清就变成「页面没顶到上限就存得进去」的错承诺。
     expect(text(w, 'agents-md-render-budget-note')).toContain('example');
-    expect(text(w, 'agents-md-render-budget-note')).toContain('最长合法工位名');
+    expect(text(w, 'agents-md-render-budget-note')).toContain('token 闸');
   });
 
   it('store 侧：loadPlatformPrompts 成功返回 null 且 loaded=true（区分「没请求」与「服务端回的是内置」）', async () => {
@@ -246,7 +247,7 @@ describe('F2 保存后显示响应 DTO 的值，不是输入值', () => {
         override: '落库的（RETURNING 那份）', body: '落库的（RETURNING 那份）',
         defaultBody: 'BUILTIN-AGENTS-MD-BODY',
         isOverridden: true, isDefault: false, templateBytes: 9231, effectiveBytes: 9260,
-        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitBytes: 16384,
+        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitTokens: 16384, bodyTokens: 512, templateTokens: 4180,
       },
       materializeEnqueued: 2,
     })));
@@ -366,7 +367,7 @@ describe('F4 materializeEnqueued=0 的警告不许静默', () => {
       agentsMd: {
         override: '- 收工前跑 smoke。', body: '- 收工前跑 smoke。', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
         isOverridden: true, isDefault: false, templateBytes: 9231, effectiveBytes: 9260,
-        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitBytes: 16384,
+        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitTokens: 16384, bodyTokens: 512, templateTokens: 4180,
       },
       materializeEnqueued: 0,
     })));
@@ -384,7 +385,7 @@ describe('F4 materializeEnqueued=0 的警告不许静默', () => {
       agentsMd: {
         override: '- 收工前跑 smoke。', body: '- 收工前跑 smoke。', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
         isOverridden: true, isDefault: false, templateBytes: 9231, effectiveBytes: 9260,
-        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitBytes: 16384,
+        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitTokens: 16384, bodyTokens: 512, templateTokens: 4180,
       },
       materializeEnqueued: 2,
     })));
@@ -402,7 +403,7 @@ describe('F4 materializeEnqueued=0 的警告不许静默', () => {
       agentsMd: {
         override: 'x', body: 'x', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
         isOverridden: true, isDefault: false, templateBytes: 9231, effectiveBytes: 9260,
-        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitBytes: 16384,
+        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitTokens: 16384, bodyTokens: 512, templateTokens: 4180,
       },
     })));
     const w = await mountView();
@@ -430,12 +431,12 @@ describe('F4 materializeEnqueued=0 的警告不许静默', () => {
 
 describe('F5 400 按 details.field 标红对应的框', () => {
   it('保存追加段回 400 + details.field=text ⇒ 只有追加段那个框 aria-invalid', async () => {
-    stubDefault(dto(), () => errorResponse(400, 'validation_failed', '渲染后的整份 ~/AGENTS.md 超过注入上限', {
-      field: 'text', max_bytes: 8192, rendered_bytes: 20000, render_limit_bytes: 16384,
+    stubDefault(dto(), () => errorResponse(400, 'validation_failed', '注入正文超过注入上限（token）', {
+      field: 'text', max_bytes: 16384, rendered_tokens: 23000, render_limit_tokens: 16384,
     }));
     const w = await mountView();
-    // 工单 261214-21：这一格的上限是 16384（追加段那一卡没了）⇒ 越界样本要按它算。
-    await setDraft(w, 'agentsMd', 'x'.repeat(20000));
+    // #1153：这一格的上限是 16384 **tokens** ⇒ 越界样本要长到 tokens 过上限（~60000 ASCII）。
+    await setDraft(w, 'agentsMd', 'x'.repeat(60000));
     await click(w, 'save-agentsMd');
 
     expect(textareaEl(w, 'agentsMd').getAttribute('aria-invalid')).toBe('true');
