@@ -391,7 +391,14 @@ test('#451 接线锁②：config.input.system 是 SYSTEM_PROMPT + runContextSect
   assert.equal((src.match(/system: SYSTEM_PROMPT(?! \+ runContextSection \+ agentsMdSection \+ capabilitySection)/g) ?? []).length, 0,
     '不得有任何「裸 SYSTEM_PROMPT」的 system 拼装点（设计稿 §6.2 W1）：第二处会让人以为注入生效了');
   assert.equal((src.match(/renderAgentsMdSection\(/g) ?? []).length, 1, '渲染调用点必须唯一（W1）');
-  assert.equal((src.match(/renderRunContextSection\(/g) ?? []).length, 1, '位置段的渲染调用点必须唯一（两处 = 两份位置声明）');
+  // 位置段这三条按**去掉整行注释**后的源码判（评审 MINOR：注释里写同样的字面就能把 `indexOf`/正则喂绿）。
+  const codeOnly = src.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n');
+  assert.equal((codeOnly.match(/renderRunContextSection\(/g) ?? []).length, 1,
+    '位置段的渲染调用点在代码行里只能有一处（两处 = 两份位置声明）；写在注释里不算数');
+  assert.ok(codeOnly.includes("import { renderRunContextSection } from './lib/run-context.js'"),
+    '位置段必须真的被 import 进来（缺 import 时调用行会 ReferenceError）');
+  assert.equal((codeOnly.match(/system: SYSTEM_PROMPT \+ runContextSection \+ agentsMdSection \+ capabilitySection \+ localeSection,/g) ?? []).length, 1,
+    '拼装行必须在**代码行**里（写在注释里不算拼上了）');
   // M3：拼接口不得漂到函数外（`agentsMdSection` 是 startRun 的局部变量，搬出去直接 ReferenceError）。
   const { startRunAt, endAt } = startRunBodyRange(src);
   const systemAt = src.indexOf('system: SYSTEM_PROMPT + runContextSection + agentsMdSection + capabilitySection');

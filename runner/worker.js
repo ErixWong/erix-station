@@ -764,12 +764,15 @@ async function startRun(msg) {
     });
   }
 
-  // 决策者 2026-12-14 口头指令：把「本次 run 在哪个 folder 工作、不翻别的 folder」写进 system。
+  // 决策者 2026-12-14 口头指令：把「本次 run 在哪个 folder 工作」写进 system。
   // 为什么需要：`SYSTEM_PROMPT` 里只有**形状**（`~/projects/<project>` 这个占位符逐字进提示词、
   // 从不替换）⇒ 模型不知道自己的真实目录名，只能靠 `pwd` / `ls ~/projects` 去探，那一步正是
-  // 「一开新目录就跑到别的目录里去读」的来源（口径与三条纪律见 `lib/run-context.js` 头注）。
-  // 不需要 try/catch：该函数是全函数（入参脏 ⇒ 返回 `''`，system 逐字节等于没这一段），且它不引入
-  // 每次变化的内容（cwd 在一个会话内固定 ⇒ prompt 缓存稳定前缀不受影响）。
+  // 「一开新目录就跑到别的目录里去读」的来源（口径与四条纪律见 `lib/run-context.js` 头注）。
+  // ⚠ 这里**只讲路径**，不写「不翻别的 folder」那条规则：它住在平台约定里（materializer 的
+  // 目录约定节，单一真相）—— 同一句抄两份就是两份会漂的真相（#258）。
+  // 不需要 try/catch：该函数是全函数（入参脏 ⇒ 返回 `''`，system 逐字节等于没这一段）。
+  // ⚠ 别在这里写「cwd 在一个会话内固定」：会话 cwd 可以被 postMessage 改绑（sessions.js #627）⇒
+  // 改绑那一次 prompt 前缀会重算（一次性代价，之后又稳定）。
   const runContextSection = renderRunContextSection({ cwd, home: process.env.HOME || '/home/erix' });
 
   // issue #595 §6：能力市场的两面注入。**一次采集、两处消费**：
@@ -1468,7 +1471,7 @@ async function startRun(msg) {
           // issue #451：AGENTS.md 链已由宿主注入（`agentsMdSection` 为空时**逐字节等于**原 SYSTEM_PROMPT）。
           // issue #595：末尾再拼一段「平台技能」（`capabilitySection` 为空时同上，逐字节不变）。
           // 决策者 2026-12-14：`runContextSection` 紧跟 SYSTEM_PROMPT——它讲的是「你在哪个目录」，
-          // 必须排在所有按项目/按工位变化的内容之前，同一项目的每次 run 才共用同一段前缀。
+          // 排在其余按工位变化的内容之前；同目录下逐字节相同（cwd 改绑那一次会重算前缀，见上）。
           // 防漂移锁：runner/test/system-prompt.test.js 数本行的拼装形状（裸常量 = 注入整条死掉且不报错）。
           system: SYSTEM_PROMPT + runContextSection + agentsMdSection + capabilitySection + localeSection,
           wrapup: false,
