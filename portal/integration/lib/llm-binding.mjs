@@ -148,6 +148,12 @@ export async function ensureLlmBinding({
         type: 'text',
         tool_calling: true,
         model: 'openai/none',
+        // #1174：四价齐全模型才可用；不给 cache 价的 mock 模型也把 cache 显式填 0（0 是有效值），
+        // 否则建完马上被 PUT binding 以「模型定价不全，不可用」拒掉。
+        input_cost_per_token: 0.000001,
+        output_cost_per_token: 0.000002,
+        cache_read_input_token_cost: 0.0000001,
+        cache_creation_input_token_cost: 0,
         litellm_params: {
           model: 'openai/none',
           mock_response: modelResponse,

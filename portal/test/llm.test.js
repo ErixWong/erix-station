@@ -69,6 +69,16 @@ afterEach(() => {
 //               route_revisions head + route_outbox + audit_log（真记录，供断言）。
 // ---------------------------------------------------------------------------
 
+// issue #1174：四价齐全才可绑定。绑定/选择路径的 fake 模型都要带上这四价（0 是有效值，
+// 也算「已配置」）。写进 fake 的模型对象 ⇒ 落成 litellm_params 显式 override；直接摊进裸
+// 网关夹具的 model_info ⇒ 落成内置价目表命中（cost_map）。
+const FULL_PRICING = {
+  input_cost_per_token: 0.000001,
+  output_cost_per_token: 0.000002,
+  cache_read_input_token_cost: 0.0000001,
+  cache_creation_input_token_cost: 0,
+};
+
 class LlmFakePool {
   constructor({ users = [], providers = [], models = [], bindings = [] } = {}) {
     this.users = users.map((u) => ({ ...u }));
@@ -166,6 +176,9 @@ class LlmFakePool {
           ...(m.max_tokens == null ? {} : { max_tokens: m.max_tokens }),
           ...(m.input_cost_per_token == null ? {} : { input_cost_per_token: m.input_cost_per_token }),
           ...(m.output_cost_per_token == null ? {} : { output_cost_per_token: m.output_cost_per_token }),
+          // #1174：两个 cache 费率同一形状（只在非 null 时发，0 照发）。
+          ...(m.cache_read_input_token_cost == null ? {} : { cache_read_input_token_cost: m.cache_read_input_token_cost }),
+          ...(m.cache_creation_input_token_cost == null ? {} : { cache_creation_input_token_cost: m.cache_creation_input_token_cost }),
         },
         model_info: {
           id: m.id,
@@ -183,9 +196,19 @@ class LlmFakePool {
           // resolves from its built-in cost map for a known model name.
           input_cost_per_token: m.input_cost_per_token ?? m.cost_map_input_cost_per_token ?? null,
           output_cost_per_token: m.output_cost_per_token ?? m.cost_map_output_cost_per_token ?? null,
+          cache_read_input_token_cost: m.cache_read_input_token_cost ?? m.cost_map_cache_read_input_token_cost ?? null,
+          cache_creation_input_token_cost: m.cache_creation_input_token_cost ?? m.cost_map_cache_creation_input_token_cost ?? null,
+          // #1174：`info_only_pricing` 模「值只镜像进了 model_info、litellm_params 读不回来」的形状
+          // （放在四个定价行**之后**才能盖住它们；这类字段不进 litellm_params，见下面 spread 的取数）。
+          ...(m.info_only_pricing ?? {}),
           pricing_overrides: [
             ...(m.input_cost_per_token == null ? [] : ['input_cost_per_token']),
             ...(m.output_cost_per_token == null ? [] : ['output_cost_per_token']),
+            ...(m.cache_read_input_token_cost == null ? [] : ['cache_read_input_token_cost']),
+            ...(m.cache_creation_input_token_cost == null ? [] : ['cache_creation_input_token_cost']),
+            ...Object.keys(m.info_only_pricing ?? {}),
+            // custom pricing 也可由**四价之外**的字段触发（CustomPricingLiteLLMParams 全字段）
+            ...(m.extra_pricing_overrides ?? []),
           ],
           metadata: { type: m.type, tool_calling: m.tool_calling, context_window: m.context_window },
         },
@@ -210,6 +233,8 @@ class LlmFakePool {
       max_output_tokens: body.model_info?.max_output_tokens ?? null,
       input_cost_per_token: body.litellm_params?.input_cost_per_token ?? null,
       output_cost_per_token: body.litellm_params?.output_cost_per_token ?? null,
+      cache_read_input_token_cost: body.litellm_params?.cache_read_input_token_cost ?? null,
+      cache_creation_input_token_cost: body.litellm_params?.cache_creation_input_token_cost ?? null,
       upstream_model: body.litellm_params?.model,
       enabled: true,
     });
@@ -241,6 +266,12 @@ class LlmFakePool {
       }
       if ('output_cost_per_token' in body.litellm_params) {
         m.output_cost_per_token = body.litellm_params.output_cost_per_token ?? null;
+      }
+      if ('cache_read_input_token_cost' in body.litellm_params) {
+        m.cache_read_input_token_cost = body.litellm_params.cache_read_input_token_cost ?? null;
+      }
+      if ('cache_creation_input_token_cost' in body.litellm_params) {
+        m.cache_creation_input_token_cost = body.litellm_params.cache_creation_input_token_cost ?? null;
       }
     }
     return { model_id: m.id };
@@ -1690,6 +1721,297 @@ test('model create/update：定价必须是有限非负数', async () => {
   assert.equal(pool.gatewayCalls.length, 0);
 });
 
+// --- issue #1174：cache 单价（cache read / cache write）与「四价齐全才可用」 ----------------
+//
+// 为什么这一节必须钉死：LiteLLM v1.103.2 在 custom pricing（任一显式定价字段）下**不再查内置价目表**，
+// 没设的 cache 字段按 **input 全价**计费（dev 网关实测）。所以「有值」不等于「配好了」——
+// 读侧必须把来源（`pricing_sources`）摊开，写侧必须能单独写/清单个 cache 字段，闸必须按四价判。
+
+test('#1174 model create：四价写入 litellm_params，model_info 不含任何 cost 字段', async () => {
+  const pool = new LlmFakePool();
+  await createModel(pool, {
+    provider_id: 'p1',
+    model_id: 'claude-sonnet-4',
+    model: 'anthropic/claude-sonnet-4',
+    name: 'Claude Sonnet 4',
+    type: 'text',
+    input_cost_per_token: 0.000003,
+    output_cost_per_token: 0.000015,
+    cache_read_input_token_cost: 0.0000003,
+    cache_creation_input_token_cost: 0.00000375,
+  });
+  const call = pool.gatewayCalls.find((entry) => entry.method === 'createModel');
+  assert.equal(call.body.litellm_params.cache_read_input_token_cost, 0.0000003);
+  assert.equal(call.body.litellm_params.cache_creation_input_token_cost, 0.00000375);
+  for (const field of ['input_cost_per_token', 'output_cost_per_token', 'cache_read_input_token_cost', 'cache_creation_input_token_cost']) {
+    assert.equal(Object.hasOwn(call.body.model_info, field), false, `${field} 不得写进 model_info`);
+  }
+});
+
+test('#1174 model create：cache-only 允许创建（草稿态），但读回 available=false', async () => {
+  const pool = new LlmFakePool();
+  await createModel(pool, {
+    provider_id: 'p1',
+    model_id: 'draft-model',
+    model: 'openai/draft-model',
+    type: 'text',
+    cache_read_input_token_cost: 0.0000001,
+    cache_creation_input_token_cost: 0,
+  });
+  const call = pool.gatewayCalls.find((entry) => entry.method === 'createModel');
+  assert.equal(call.body.litellm_params.cache_read_input_token_cost, 0.0000001);
+  assert.equal(call.body.litellm_params.cache_creation_input_token_cost, 0);
+  assert.equal(Object.hasOwn(call.body.litellm_params, 'input_cost_per_token'), false);
+  const { items } = await listModels(pool);
+  const model = items.at(-1);
+  assert.equal(model.cache_pricing_configured, true, '两个 cache 价都是显式 override');
+  assert.equal(model.pricing_configured, false, 'input/output 还缺');
+  assert.equal(model.available, false, '四价不全 ⇒ 不可绑定');
+});
+
+test('#1174 model list：pricing_sources 四键来源、cache_pricing_configured 与 available', async () => {
+  const pool = new LlmFakePool({
+    models: [
+      // 完全没有定价：四键全是 none
+      { id: 'm-none', provider_id: 'p1', model_id: 'custom-a', type: 'text' },
+      // 显式 input/output，cache 没设 ⇒ LiteLLM 会按 input 全价计费 ⇒ fallback_input
+      {
+        id: 'm-io-only', provider_id: 'p1', model_id: 'custom-b', type: 'text',
+        input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+      },
+      // 四价显式（cache write = 0，0 是有效值）
+      {
+        id: 'm-full', provider_id: 'p1', model_id: 'custom-c', type: 'text',
+        ...FULL_PRICING,
+      },
+      // 价目表命中且带 cache 行 ⇒ 四键全是 cost_map
+      {
+        id: 'm-costmap', provider_id: 'p1', model_id: 'claude-sonnet-4', type: 'text',
+        cost_map_input_cost_per_token: 0.000003, cost_map_output_cost_per_token: 0.000015,
+        cost_map_cache_read_input_token_cost: 0.0000003, cost_map_cache_creation_input_token_cost: 0.00000375,
+      },
+      // 价目表命中但没有 cache 行 ⇒ cache 按 input 计费 ⇒ fallback_input（且不是「已配置」）
+      {
+        id: 'm-costmap-nocache', provider_id: 'p1', model_id: 'gpt-4o', type: 'text',
+        cost_map_input_cost_per_token: 0.0000025, cost_map_output_cost_per_token: 0.00001,
+      },
+      // 显式只覆盖 cache read，cache write 没设 ⇒ read=override、write=fallback_input
+      {
+        id: 'm-partial-cache', provider_id: 'p1', model_id: 'custom-d', type: 'text',
+        input_cost_per_token: 0.000001, cache_read_input_token_cost: 0.0000001,
+      },
+      // 复审修正的形状（dev 网关实测）：只显式设 input，价目表里 output 与两个 cache 都有值 ⇒
+      // custom pricing 生效 ⇒ **所有**字段都不再查价目表：output 是「没配、按 0 计」（不是 cost_map），
+      // cache 按 input 全价计费（fallback_input）。model_info 里那些价目表值只是展示残留。
+      {
+        id: 'm-input-only', provider_id: 'p1', model_id: 'gpt-4o-probe', type: 'text',
+        input_cost_per_token: 0.000001,
+        cost_map_output_cost_per_token: 0.00001,
+        cost_map_cache_read_input_token_cost: 0.00000025,
+        cost_map_cache_creation_input_token_cost: 0.00000125,
+      },
+      // 读侧与写侧同口径（评审 should-fix）：负价不是「配置过的价」⇒ 读回 null、按未配置算
+      {
+        id: 'm-negative', provider_id: 'p1', model_id: 'custom-negative', type: 'text',
+        input_cost_per_token: -1, output_cost_per_token: 0.000002,
+        cache_read_input_token_cost: 0.0000001, cache_creation_input_token_cost: 0,
+      },
+      // custom pricing 由四价**之外**的字段触发（评审 blocker）：pricing_overrides 里有 input_cost_per_second
+      // ⇒ 内置价目表对该 deployment 全部失效，价目表四价只是展示残留
+      {
+        id: 'm-extra-custom-pricing', provider_id: 'p1', model_id: 'gpt-4o-extra-pricing', type: 'text',
+        extra_pricing_overrides: ['input_cost_per_second'],
+        cost_map_input_cost_per_token: 0.0000025,
+        cost_map_output_cost_per_token: 0.00001,
+        cost_map_cache_read_input_token_cost: 0.00000025,
+        cost_map_cache_creation_input_token_cost: 0.00000125,
+      },
+      // 值只出现在 model_info + pricing_overrides（litellm_params 读不回来）⇒ 仍是显式 override（评审 nit）
+      {
+        id: 'm-info-only-cache', provider_id: 'p1', model_id: 'custom-info-only', type: 'text',
+        input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+        cache_creation_input_token_cost: 0,
+        info_only_pricing: { cache_read_input_token_cost: 0.0000002 },
+      },
+    ],
+  });
+  const { items } = await listModels(pool);
+  const byId = Object.fromEntries(items.map((m) => [m.id, m]));
+
+  assert.deepEqual(byId['m-none'].pricing_sources, {
+    input_cost_per_token: 'none', output_cost_per_token: 'none',
+    cache_read_input_token_cost: 'none', cache_creation_input_token_cost: 'none',
+  });
+  assert.equal(byId['m-none'].cache_read_input_token_cost, null);
+  assert.equal(byId['m-none'].cache_pricing_configured, false);
+  assert.equal(byId['m-none'].available, false);
+
+  assert.equal(byId['m-io-only'].pricing_configured, true, 'input/output 语义不变');
+  assert.deepEqual(byId['m-io-only'].pricing_sources, {
+    input_cost_per_token: 'override', output_cost_per_token: 'override',
+    cache_read_input_token_cost: 'fallback_input', cache_creation_input_token_cost: 'fallback_input',
+  });
+  assert.equal(byId['m-io-only'].cache_read_input_token_cost, 0.000001, '生效值 = input 价（LiteLLM 真会按它计费）');
+  assert.equal(byId['m-io-only'].cache_creation_input_token_cost, 0.000001);
+  assert.equal(byId['m-io-only'].cache_pricing_configured, false);
+  assert.equal(byId['m-io-only'].available, false);
+
+  assert.deepEqual(byId['m-full'].pricing_sources, {
+    input_cost_per_token: 'override', output_cost_per_token: 'override',
+    cache_read_input_token_cost: 'override', cache_creation_input_token_cost: 'override',
+  });
+  assert.equal(byId['m-full'].cache_creation_input_token_cost, 0, '0 原样读回，不被当成没配');
+  assert.equal(byId['m-full'].cache_pricing_configured, true);
+  assert.equal(byId['m-full'].available, true);
+
+  assert.equal(byId['m-costmap'].pricing_source, 'cost_map');
+  assert.deepEqual(byId['m-costmap'].pricing_sources, {
+    input_cost_per_token: 'cost_map', output_cost_per_token: 'cost_map',
+    cache_read_input_token_cost: 'cost_map', cache_creation_input_token_cost: 'cost_map',
+  });
+  assert.equal(byId['m-costmap'].cache_read_input_token_cost, 0.0000003);
+  assert.equal(byId['m-costmap'].available, true);
+
+  assert.equal(byId['m-costmap-nocache'].pricing_source, 'cost_map');
+  assert.equal(byId['m-costmap-nocache'].pricing_sources.cache_read_input_token_cost, 'fallback_input');
+  assert.equal(byId['m-costmap-nocache'].pricing_sources.cache_creation_input_token_cost, 'fallback_input');
+  assert.equal(byId['m-costmap-nocache'].available, false);
+
+  // 复审修正：custom pricing 生效 ⇒ 未显式覆盖的 input/output 一律 none（按 0 计），价目表值不算命中
+  assert.equal(byId['m-input-only'].pricing_source, 'override');
+  assert.deepEqual(byId['m-input-only'].pricing_sources, {
+    input_cost_per_token: 'override', output_cost_per_token: 'none',
+    cache_read_input_token_cost: 'fallback_input', cache_creation_input_token_cost: 'fallback_input',
+  });
+  assert.equal(byId['m-input-only'].output_cost_per_token, null, 'model_info 里的价目表值不得被当生效值');
+  assert.equal(byId['m-input-only'].pricing_configured, false, '半套定价不得算已配置');
+  assert.equal(byId['m-input-only'].cache_read_input_token_cost, 0.000001, 'cache 按 input 全价计费');
+  assert.equal(byId['m-input-only'].cache_creation_input_token_cost, 0.000001);
+  assert.equal(byId['m-input-only'].cache_pricing_configured, false);
+  assert.equal(byId['m-input-only'].available, false);
+
+  // 评审 should-fix：负价按「未配置」处理（与写侧 validateCost 同口径），不得把半套定价算成已配置
+  assert.equal(byId['m-negative'].input_cost_per_token, null);
+  assert.equal(byId['m-negative'].pricing_sources.input_cost_per_token, 'none');
+  assert.equal(byId['m-negative'].pricing_configured, false);
+  assert.equal(byId['m-negative'].available, false);
+  assert.equal(byId['m-negative'].cache_pricing_configured, true, '两个 cache 价本身仍是显式覆盖');
+
+  // 评审 blocker：custom pricing 的开关是 CustomPricingLiteLLMParams 全字段，不止门户那四个
+  assert.equal(byId['m-extra-custom-pricing'].pricing_source, 'override');
+  assert.deepEqual(byId['m-extra-custom-pricing'].pricing_sources, {
+    input_cost_per_token: 'none', output_cost_per_token: 'none',
+    cache_read_input_token_cost: 'none', cache_creation_input_token_cost: 'none',
+  });
+  assert.deepEqual(
+    ['input_cost_per_token', 'output_cost_per_token', 'cache_read_input_token_cost', 'cache_creation_input_token_cost']
+      .map((field) => byId['m-extra-custom-pricing'][field]),
+    [null, null, null, null],
+    '价目表里的四价在 custom pricing 生效时只是展示残留，不得算生效值',
+  );
+  assert.equal(byId['m-extra-custom-pricing'].pricing_configured, false);
+  assert.equal(byId['m-extra-custom-pricing'].cache_pricing_configured, false);
+  assert.equal(byId['m-extra-custom-pricing'].available, false);
+
+  // 评审 nit：pricing_overrides 列出、litellm_params 读不到该值 ⇒ 仍判 override，生效值取 model_info
+  assert.equal(byId['m-info-only-cache'].pricing_sources.cache_read_input_token_cost, 'override');
+  assert.equal(byId['m-info-only-cache'].cache_read_input_token_cost, 0.0000002);
+  assert.equal(byId['m-info-only-cache'].cache_pricing_configured, true);
+  assert.equal(byId['m-info-only-cache'].available, true);
+
+  assert.deepEqual(byId['m-partial-cache'].pricing_sources, {
+    input_cost_per_token: 'override', output_cost_per_token: 'none',
+    cache_read_input_token_cost: 'override', cache_creation_input_token_cost: 'fallback_input',
+  });
+  assert.equal(byId['m-partial-cache'].cache_read_input_token_cost, 0.0000001);
+  assert.equal(byId['m-partial-cache'].cache_creation_input_token_cost, 0.000001);
+  assert.equal(byId['m-partial-cache'].available, false);
+});
+
+test('#1174 model update：只改 cache 也发 PATCH；显式 null 清空；undefined 不碰', async () => {
+  const pool = new LlmFakePool({
+    models: [
+      {
+        id: 'm1', provider_id: 'p1', model_id: 'claude-sonnet-4', name: 'Sonnet', type: 'text',
+        upstream_model: 'anthropic/claude-sonnet-4',
+        ...FULL_PRICING,
+      },
+    ],
+  });
+  const lastCall = () => pool.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1);
+
+  // 只改 cache read ⇒ 必须触发 PATCH，并且不碰没提交的字段
+  await updateModel(pool, 'm1', { cache_read_input_token_cost: 0.0000002 });
+  let call = lastCall();
+  assert.equal(call.body.litellm_params.cache_read_input_token_cost, 0.0000002);
+  assert.equal(call.body.litellm_params.input_cost_per_token, 0.000001, '未提交的 input 原样带上，不被抹掉');
+  assert.equal(pool.models[0].cache_read_input_token_cost, 0.0000002);
+  assert.equal((await listModels(pool)).items[0].available, true);
+
+  // 显式 null ⇒ 清空，cache_pricing_configured 与 available 一起翻假
+  await updateModel(pool, 'm1', { cache_read_input_token_cost: null, cache_creation_input_token_cost: null });
+  call = lastCall();
+  assert.equal(call.body.litellm_params.cache_read_input_token_cost, null);
+  assert.equal(call.body.litellm_params.cache_creation_input_token_cost, null);
+  assert.equal(pool.models[0].cache_read_input_token_cost, null);
+  const cleared = (await listModels(pool)).items[0];
+  assert.equal(cleared.cache_pricing_configured, false);
+  assert.equal(cleared.available, false);
+  assert.equal(cleared.pricing_sources.cache_read_input_token_cost, 'fallback_input');
+
+  // undefined ⇒ 完全不碰定价
+  await updateModel(pool, 'm1', { name: 'Sonnet renamed' });
+  assert.equal(lastCall().body.litellm_params, undefined);
+});
+
+test('#1174 model create/update：cache 定价同样必须是有限非负数，且失败时零网关请求', async () => {
+  const pool = new LlmFakePool({
+    models: [{ id: 'm1', provider_id: 'p1', model_id: 'x', type: 'text', upstream_model: 'openai/x' }],
+  });
+  for (const value of [-1, Number.NaN, Number.POSITIVE_INFINITY, '0.1', true]) {
+    for (const field of ['cache_read_input_token_cost', 'cache_creation_input_token_cost']) {
+      await assert.rejects(
+        () => createModel(pool, { provider_id: 'p1', model_id: 'x', model: 'openai/x', [field]: value }),
+        (error) => error instanceof LlmError && error.code === 'validation_failed' && error.details.field === field,
+      );
+      await assert.rejects(
+        () => updateModel(pool, 'm1', { [field]: value }),
+        (error) => error instanceof LlmError && error.code === 'validation_failed' && error.details.field === field,
+      );
+    }
+  }
+  assert.equal(pool.gatewayCalls.length, 0, '校验必须排在任何网关请求之前');
+});
+
+test('#1174 绑定闸：四价不全的模型被拒（details.field 指到槽位），四价齐全的通过', async () => {
+  const seedIncomplete = () => new LlmFakePool({
+    users: [{ id: 'u1', fde_name: 'alice', status: 'active' }],
+    providers: [{ id: 'p1', name: 'deepseek', base_url: 'https://api.deepseek.com/v1', enabled: true }],
+    models: [
+      { id: 'm-nocache', provider_id: 'p1', model_id: 'no-cache-model', type: 'text', tool_calling: true,
+        input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 },
+      { id: 'm-full', provider_id: 'p1', model_id: 'full-model', type: 'text', tool_calling: true, ...FULL_PRICING },
+    ],
+  });
+  for (const pool of [seedIncomplete(), seedIncomplete()]) {
+    await assert.rejects(
+      () => setFdeLlmConfig(pool, { fdeName: 'alice', provider_id: 'p1', main_model_id: 'm-nocache', gateway: pool }),
+      (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+        && e.details.field === 'main' && e.message.includes('定价不全'),
+    );
+    await assert.rejects(
+      () => validateFdeLlmSelection(pool, { provider_id: 'p1', main_model_id: 'm-nocache' }),
+      (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+        && e.details.field === 'llm.main_model_id',
+    );
+    assert.equal(pool.gatewayCalls.filter((entry) => entry.method === 'generateKey').length, 0, '被拒时不能先铸 key');
+  }
+  const okPool = seedIncomplete();
+  await setFdeLlmConfig(okPool, { fdeName: 'alice', provider_id: 'p1', main_model_id: 'm-full', gateway: okPool });
+  assert.equal(okPool.bindings[0].main_model_id, 'm-full', '四价齐全的模型正常落库');
+  assert.equal(okPool.bindings[0].main_model_name, 'full-model');
+});
+
 test('model create：max_tokens 只接受正整数', async () => {
   const pool = new LlmFakePool();
   for (const max_tokens of [0, -1, 1.5, '1024', true]) {
@@ -1866,13 +2188,13 @@ function seedPool({ userStatus = 'active' } = {}) {
       { id: 'p2', name: 'other', base_url: 'https://other.example.com', enabled: true },
     ],
     models: [
-      { id: 'm-main', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
-      { id: 'm-main-notool', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash (no tools)', type: 'text', tool_calling: false, enabled: true },
-      { id: 'm-emb', provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', tool_calling: false, enabled: true },
-      { id: 'm-vis', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash Vision', type: 'vision', tool_calling: false, enabled: true },
-      { id: 'm-vis-tc', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash Vision TC', type: 'vision', tool_calling: true, enabled: true },
-      { id: 'm-other-provider', provider_id: 'p2', model_id: 'deepseek-flash', name: 'DeepSeek Flash (other)', type: 'text', tool_calling: true, enabled: true },
-      { id: 'm-disabled', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash (blocked)', type: 'text', tool_calling: true, enabled: false },
+      { id: 'm-main', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-main-notool', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash (no tools)', type: 'text', tool_calling: false, enabled: true },
+      { id: 'm-emb', ...FULL_PRICING, provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', tool_calling: false, enabled: true },
+      { id: 'm-vis', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash Vision', type: 'vision', tool_calling: false, enabled: true },
+      { id: 'm-vis-tc', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash Vision TC', type: 'vision', tool_calling: true, enabled: true },
+      { id: 'm-other-provider', ...FULL_PRICING, provider_id: 'p2', model_id: 'deepseek-flash', name: 'DeepSeek Flash (other)', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-disabled', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash (blocked)', type: 'text', tool_calling: true, enabled: false },
     ],
   });
 }
@@ -1983,8 +2305,8 @@ const onboardingGateway = {
   async listModels() {
     return {
       data: [
-        { model_name: 'k3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { id: 'vis-tc', mode: 'chat', type: 'vision', tool_calling: true } },
-        { model_name: 'emb3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { id: 'emb-1', mode: 'embedding', type: 'embedding' } },
+        { model_name: 'k3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { ...FULL_PRICING, id: 'vis-tc', mode: 'chat', type: 'vision', tool_calling: true } },
+        { model_name: 'emb3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { ...FULL_PRICING, id: 'emb-1', mode: 'embedding', type: 'embedding' } },
       ],
     };
   },
@@ -2409,8 +2731,8 @@ test('HTTP：credential/model 管理、虚拟 key 绑定与掩码回显', async 
   const seed = {
     providers: [{ id: 'p1', name: 'deepseek', base_url: 'https://api.deepseek.com/v1', enabled: true }],
     models: [
-      { id: 'm-main', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
-      { id: 'm-emb', provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', enabled: true },
+      { id: 'm-main', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-emb', ...FULL_PRICING, provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', enabled: true },
     ],
   };
   const { base, pool, admin, close } = await startAdminServer(seed);
@@ -2481,9 +2803,9 @@ test('HTTP：active run blocks model allowlist changes; force permits them, upst
       { id: 'p2', name: 'deepseek-secondary', base_url: 'https://api.deepseek.com', enabled: true },
     ],
     models: [
-      { id: 'm-main', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
-      { id: 'm-x', provider_id: 'p2', model_id: 'deepseek-flash', name: 'DeepSeek Flash secondary', type: 'text', tool_calling: true, enabled: true },
-      { id: 'm-x2', provider_id: 'p2', model_id: 'deepseek-flash', name: 'DeepSeek Flash secondary alternate', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-main', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-x', ...FULL_PRICING, provider_id: 'p2', model_id: 'deepseek-flash', name: 'DeepSeek Flash secondary', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-x2', ...FULL_PRICING, provider_id: 'p2', model_id: 'deepseek-flash', name: 'DeepSeek Flash secondary alternate', type: 'text', tool_calling: true, enabled: true },
     ],
   });
   try {
@@ -2535,7 +2857,7 @@ test('HTTP：FDE config cannot submit upstream API keys; same binding reuses its
   const { base, pool, admin, close } = await startAdminServer({
     providers: [{ id: 'p1', name: 'deepseek', base_url: 'https://api.deepseek.com/v1', enabled: true }],
     models: [
-      { id: 'm-main', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-main', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
     ],
   });
   try {
@@ -2571,7 +2893,7 @@ test('HTTP：credential PATCH changes LiteLLM upstream settings without provider
   const { base, pool, admin, close } = await startAdminServer({
     providers: [{ id: 'p1', name: 'deepseek', base_url: 'https://api.deepseek.com/v1', enabled: true }],
     models: [
-      { id: 'm-main', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-main', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
     ],
     bindings: [{
       fde_id: FDE_USER.id, gateway: 'litellm', key_alias: 'fde-alice', state: 'active',
@@ -2610,7 +2932,7 @@ test('HTTP：credential/model admin endpoints proxy create, update, block and de
   const seed = {
     providers: [{ id: 'p1', name: 'deepseek', base_url: 'https://api.deepseek.com/v1', enabled: true }],
     models: [
-      { id: 'm-main', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm-main', ...FULL_PRICING, provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true, enabled: true },
     ],
   };
   const { base, pool, admin, close } = await startAdminServer(seed);
@@ -2641,6 +2963,19 @@ test('HTTP：credential/model admin endpoints proxy create, update, block and de
     const listed = (await res.json()).items.find((model) => model.id === created.id);
     assert.equal(listed.pricing_configured, true);
     assert.equal(listed.pricing_source, 'override');
+    // issue #1174：只填 input/output ⇒ cache 走 input 全价 ⇒ 定价不全，不可用。
+    assert.equal(listed.cache_pricing_configured, false);
+    assert.equal(listed.available, false);
+    assert.equal(listed.pricing_sources.cache_read_input_token_cost, 'fallback_input');
+    res = await fetch(`${base}/api/admin/llm/models/${created.id}`, {
+      method: 'PATCH', headers: H,
+      body: JSON.stringify({ cache_read_input_token_cost: 0.0000003, cache_creation_input_token_cost: 0 }),
+    });
+    assert.equal(res.status, 200);
+    const priced = (await res.json()).model ?? (await (await fetch(`${base}/api/admin/llm/models`, { headers: { cookie: admin.cookie } })).json()).items.find((model) => model.id === created.id);
+    assert.equal(priced.cache_creation_input_token_cost, 0);
+    assert.equal(priced.cache_pricing_configured, true);
+    assert.equal(priced.available, true);
 
     // Credential base_url update; credential enable/disable is unsupported.
     res = await fetch(`${base}/api/admin/llm/providers/${p2.id}`, { method: 'PATCH', headers: H, body: JSON.stringify({ enabled: false }) });
@@ -2734,7 +3069,7 @@ test('B1：syncFdeLlmBindingOnOnboard——复用分支 revoked → active（rev
   const pool = new LlmFakePool({
     users: [{ id: 'u1', fde_name: 'alice', status: 'active' }],
     providers: [{ id: 'p1', name: 'deepseek' }],
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true }],
+    models: [{ ...FULL_PRICING, id: 'm1', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash', type: 'text', tool_calling: true }],
     bindings: [{
       fde_id: 'u1', provider_id: 'p1', api_key: null, state: 'revoked',
       revoked_at: new Date(), main_model_id: 'm1',
@@ -3025,8 +3360,8 @@ test('改白名单重存已有 key 时把 DB 里的额度（含周期）下发�
       main_model_id: 'm1', main_model_name: 'gpt-4o-mini', budget_usd: 8, budget_period: '1mo',
     }],
     models: [
-      { id: 'm1', provider_id: 'p1', model_id: 'gpt-4o-mini', name: 'GPT Mini', type: 'text', tool_calling: true, enabled: true },
-      { id: 'm2', provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', tool_calling: false, enabled: true },
+      { id: 'm1', ...FULL_PRICING, provider_id: 'p1', model_id: 'gpt-4o-mini', name: 'GPT Mini', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm2', ...FULL_PRICING, provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', tool_calling: false, enabled: true },
     ],
   });
   // 换了 embedding 白名单 ⇒ 不是 sameBinding ⇒ 走 updateKey 重存既有 key（不重铸），必须带 DB 里的额度。
@@ -3047,8 +3382,8 @@ test('重存既有 key 时 DB 无额度⇒显式清空 max_budget/budget_duratio
       main_model_id: 'm1', main_model_name: 'gpt-4o-mini', budget_usd: null,
     }],
     models: [
-      { id: 'm1', provider_id: 'p1', model_id: 'gpt-4o-mini', name: 'GPT Mini', type: 'text', tool_calling: true, enabled: true },
-      { id: 'm2', provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', tool_calling: false, enabled: true },
+      { id: 'm1', ...FULL_PRICING, provider_id: 'p1', model_id: 'gpt-4o-mini', name: 'GPT Mini', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm2', ...FULL_PRICING, provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', tool_calling: false, enabled: true },
     ],
   });
   await setFdeLlmConfig(pool, { fdeName: 'alice', provider_id: 'p1', main_model_id: 'm1', embedding_model_id: 'm2', gateway: pool });
@@ -3066,7 +3401,7 @@ test('重存（改主模型）时带 DB 额度+周期重新 updateKey（坑 2 �
       main_model_id: 'm1', main_model_name: 'gpt-4o-mini', budget_usd: 8, budget_period: '1mo',
     }],
     models: [
-      { id: 'm9', provider_id: 'p1', model_id: 'gpt-4o', name: 'GPT4', type: 'text', tool_calling: true, enabled: true },
+      { id: 'm9', ...FULL_PRICING, provider_id: 'p1', model_id: 'gpt-4o', name: 'GPT4', type: 'text', tool_calling: true, enabled: true },
     ],
   });
   await setFdeLlmConfig(pool, { fdeName: 'alice', provider_id: 'p1', main_model_id: 'm9', gateway: pool });
@@ -3085,7 +3420,7 @@ test('onboard 恢复 revoked binding 重铸时同样带额度+周期（同坑 2�
       gateway_user_id: 'litellm-user-u1',
       main_model_id: 'm1', main_model_name: 'gpt-4o-mini', budget_usd: 3.5, budget_period: '1d',
     }],
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'gpt-4o-mini', name: 'GPT Mini', type: 'text', tool_calling: true, enabled: true }],
+    models: [{ ...FULL_PRICING, id: 'm1', provider_id: 'p1', model_id: 'gpt-4o-mini', name: 'GPT Mini', type: 'text', tool_calling: true, enabled: true }],
   });
   await syncFdeLlmBindingOnOnboard(pool, { fdeId: 'u1', fdeName: 'alice', restoreRevoked: true, gateway: pool });
   assert.equal(gwBodies(pool, 'generateKey').length, 1);
@@ -3394,7 +3729,7 @@ const slotTableModelRow = (id, type, toolCalling) => ({
   model_name: `tbl-${id}`,
   litellm_params: { litellm_credential_name: SLOT_TABLE_PROVIDER },
   // `mode` 用被测模块自己的 `typeToMode` 推：本文件不手工维护第二份「类型→mode」对应关系。
-  model_info: { id, mode: typeToMode(type), type, tool_calling: toolCalling, enabled: true },
+  model_info: { ...FULL_PRICING, id, mode: typeToMode(type), type, tool_calling: toolCalling, enabled: true },
 });
 const slotTableGateway = {
   async listCredentials() {

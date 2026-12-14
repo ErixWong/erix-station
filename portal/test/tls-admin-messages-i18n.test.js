@@ -88,7 +88,12 @@ async function startServer({ rateMaxFailures = 100, baseDomain = null, withGitHo
         data: [{
           model_name: 'mock-chat',
           litellm_params: { litellm_credential_name: 'mock-provider' },
-          model_info: { id: 'mock-main', type: 'text', tool_calling: true },
+          // issue #1174：四价齐全才可绑定（价目表命中形状）。
+          model_info: {
+            id: 'mock-main', type: 'text', tool_calling: true,
+            input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+            cache_read_input_token_cost: 0.0000001, cache_creation_input_token_cost: 0,
+          },
         }],
       };
     },

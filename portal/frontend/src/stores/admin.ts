@@ -142,8 +142,28 @@ export interface LlmModel {
   output_cost_per_token?: number | null;
   pricing_configured?: boolean;
   pricing_source?: 'override' | 'cost_map' | 'none';
+  /**
+   * issue #1174：cache 读写单价（USD/token，后端从 litellm_params / 价目表读回的**生效值**）。
+   * 生效值可能来自「LiteLLM 按 input 全价兜底」——那种情形看 `pricing_sources`，别当成已配置。
+   */
+  cache_read_input_token_cost?: number | null;
+  cache_creation_input_token_cost?: number | null;
+  /** 两个 cache 价都来自显式覆盖或价目表命中时为 true（`fallback_input` 不算）。 */
+  cache_pricing_configured?: boolean;
+  /** 四价齐全且未停用 ⇒ 可被 FDE 绑定（后端 `toModel()` 的单一判据，前端只跟随）。 */
+  available?: boolean;
+  /** 四个单价各自的来源；后端读侧逐字段给出，前端据此决定回填与清空。 */
+  pricing_sources?: Partial<Record<LlmPricingField, LlmPricingSource>>;
   litellm_params?: { model?: string };
 }
+
+/** issue #1174：门户管理的四个单价字段与它们的来源枚举（与后端 `modelPricing` 同名同值）。 */
+export type LlmPricingField =
+  | 'input_cost_per_token'
+  | 'output_cost_per_token'
+  | 'cache_read_input_token_cost'
+  | 'cache_creation_input_token_cost';
+export type LlmPricingSource = 'override' | 'cost_map' | 'fallback_input' | 'none';
 
 export interface LlmProvider {
   id: string;
@@ -857,7 +877,7 @@ export const useAdminStore = defineStore('admin', {
     /** 旧供应商下新增模型表单：POST /api/admin/llm/providers/<id>/models。 */
     async addModel(
       providerId: string,
-      fields: { model_id: string; model: string; name: string; type: string; tool_calling: boolean; context_window: number | null; max_tokens: number | null; max_output_tokens?: number | null; input_cost_per_token?: number | null; output_cost_per_token?: number | null },
+      fields: { model_id: string; model: string; name: string; type: string; tool_calling: boolean; context_window: number | null; max_tokens: number | null; max_output_tokens?: number | null; input_cost_per_token?: number | null; output_cost_per_token?: number | null; cache_read_input_token_cost?: number | null; cache_creation_input_token_cost?: number | null },
     ): Promise<string | null> {
       this.llmErr = null;
       try {
@@ -878,7 +898,7 @@ export const useAdminStore = defineStore('admin', {
     /** 编辑模型可变字段：PATCH /api/admin/llm/models/<id>。 */
     async updateModel(
       m: LlmModel,
-      fields: { name: string; call_name?: string; type?: string; tool_calling: boolean; context_window?: number; max_tokens?: number | null; max_output_tokens?: number | null; model?: string; input_cost_per_token?: number | null; output_cost_per_token?: number | null },
+      fields: { name: string; call_name?: string; type?: string; tool_calling: boolean; context_window?: number; max_tokens?: number | null; max_output_tokens?: number | null; model?: string; input_cost_per_token?: number | null; output_cost_per_token?: number | null; cache_read_input_token_cost?: number | null; cache_creation_input_token_cost?: number | null },
     ): Promise<string | null> {
       this.llmErr = null;
       try {

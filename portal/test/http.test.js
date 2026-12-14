@@ -47,7 +47,12 @@ function createTestLlmGateway({ unavailable = false } = {}) {
         data: [{
           model_name: 'mock-chat',
           litellm_params: { litellm_credential_name: 'mock-provider' },
-          model_info: { id: 'mock-main', type: 'text', tool_calling: true },
+          // issue #1174：四价齐全（这里走内置价目表命中的形状）才可被绑定；缺任一 cache 价 ⇒ 400。
+          model_info: {
+            id: 'mock-main', type: 'text', tool_calling: true,
+            input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+            cache_read_input_token_cost: 0.0000001, cache_creation_input_token_cost: 0,
+          },
         }],
       };
     },

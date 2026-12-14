@@ -124,7 +124,9 @@ const onboardableGitHosts = computed(() =>
 );
 // 槽位允许的模型类型是**单源**（#1091）：判据一律取 `@shared/llm-slots`，不在此自己维护一份。
 // vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型。
-const isEnabledModel = (model: LlmModel) => model.enabled;
+// issue #1174：定价不全（`available === false`）的模型不进下拉——后端绑定时也会拒。
+// `available !== false` 而不是 `available === true`：旧后端没这个字段时保持原行为（只看 enabled）。
+const isEnabledModel = (model: LlmModel) => model.enabled && model.available !== false;
 const onboardableLlmProviders = computed<LlmProvider[]>(() =>
   admin.providers.filter((provider) =>
     provider.models.some((model) => isEnabledModel(model) && slotAcceptsType('main', model.type) && model.tool_calling)),
