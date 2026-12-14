@@ -1031,7 +1031,7 @@ export function createServer({
     blockMs: config.tlsInspectRateLimit?.blockMs ?? 60 * 60 * 1000,
     maxEntries: config.tlsInspectRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
   });
-  // #664 管理台提示词三条 PUT（`addendum` / `agents-md` / `title-prompt`）：每次**成功保存**都会给
+  // #664 管理台提示词两条 PUT（`agents-md` / `title-prompt`）：每次**成功保存**都会给
   // **全部启用中的 FDE** 各入队一条物化（`platform-prompts.js` 的 `enqueueMaterializeForAllFdes`：谓词
   // `fde_name IS NOT NULL AND status IN ('active','awaiting_credential')`）⇒ 一次保存扇出 W 条
   // outbox 行 + W 次 revision bump + W 次家目录重物化 + 一行审计（W = 启用中的工位数，真机 dev 实测 6）。
@@ -2754,8 +2754,8 @@ async function handleAdminApi(req, res, ctx, url) {
     throw methodNotAllowed();
   }
 
-  // 管理台「提示词」面板（issue #596 片 A，契约 portal.md §4.19）：`GET` 读三块当前值 + 生效全文，
-  // `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}` 写。与 upload/settings 同口径：
+  // 管理台「提示词」面板（issue #596 片 A，契约 portal.md §4.19）：`GET` 读两块当前值 + 生效全文，
+  // `PUT /api/admin/prompts/{agents-md,title-prompt}` 写。与 upload/settings 同口径：
   // **无需** `invalidate()`——物化与改名都每次现读。表不存在 / 读失败也回 `200`（回落内置，不是 500）；
   // **不新增错误码**，校验失败一律 `validation_failed`（`details.field`）。
   if (pathname === '/api/admin/prompts') {
@@ -2766,7 +2766,7 @@ async function handleAdminApi(req, res, ctx, url) {
     }
     throw methodNotAllowed();
   }
-  const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(addendum|agents-md|title-prompt|coach-judge-prompt)$/);
+  const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(agents-md|title-prompt|coach-judge-prompt)$/);
   if (adminPromptMatch) {
     if (req.method !== 'PUT') throw methodNotAllowed();
     // #664：保存一次会给**全部启用中的 FDE** 各扇出一条物化（见 `platformPromptsLimiter` 上方注释），
@@ -2784,7 +2784,7 @@ async function handleAdminApi(req, res, ctx, url) {
     }
     // 路由 slug → 写侧字段名（唯一一处映射；形状与上限的闸全在 `platform-prompts.js`）。
     const field = {
-      addendum: 'addendum', 'agents-md': 'agentsMd', 'title-prompt': 'titlePrompt',
+      'agents-md': 'agentsMd', 'title-prompt': 'titlePrompt',
       'coach-judge-prompt': 'coachJudgePrompt',
     }[slug];
     requireJson(req);

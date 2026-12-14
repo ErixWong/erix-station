@@ -1055,9 +1055,6 @@ test('#1008-M2 英文正文与中文正文条数一一对应（机械形状判�
   const enBytes = Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY_EN, 'utf8');
   assert.ok(enBytes <= zhBytes + 128,
     `英文正文 ${enBytes}B 比中文 ${zhBytes}B 多出 ${enBytes - zhBytes}B：超 128B 就不是「逐条对应」了，是重写`);
-  const hzh = M1008.AGENTS_MD_ADDENDUM_HEADER.split('\n');
-  const hen = M1008.AGENTS_MD_ADDENDUM_HEADER_EN.split('\n');
-  assert.deepEqual(hen.map((s) => s === ''), hzh.map((s) => s === ''));
 });
 
 test('#1008-M2 override 非空时不看 locale（正文逐字节照搬，只差标识行）', () => {
@@ -1067,9 +1064,6 @@ test('#1008-M2 override 非空时不看 locale（正文逐字节照搬，只差�
   assert.ok(zh.startsWith(o));
   assert.ok(en.startsWith(o));
   assert.equal(zh.replace('（FDE 标识：x）', 'I'), en.replace('(FDE identity: x)', 'I'));
-  const ad = '补充正文逐字节';
-  assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x', addendum: ad, locale: 'en' }).includes(ad));
-  assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x', addendum: ad, locale: 'en' }).includes('## Platform addendum'));
 });
 
 test('#1008-M2 写侧预算取两种语言的最坏情况', () => {

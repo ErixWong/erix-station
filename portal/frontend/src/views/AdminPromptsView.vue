@@ -4,8 +4,8 @@
 // 这一页存在的理由只有一条：**平台对 agent 说的话不该要重建容器**。所以判据不在"能不能编辑"，而在：
 //   ① 每卡显示**当前来源**（DB 覆写 / 跟随内置）、**字节数与上限**、**生效时机** —— 少了任何一条，
 //      管理员都不知道自己在改什么、什么时候能看见。
-//   ② 三条生效时机**各不相同**（追加段与整段覆写 = 下一次 run；标题提示词 = 下一次改名），
-//      所以这里刻意写三句不同的话，不共用一句"保存后生效"。
+//   ② 生效时机**各不相同**（整段覆写 = 下一次 run；标题提示词 = 下一次改名；教练判官 = 下一次判定），
+//      所以这里刻意写不同的话，不共用一句"保存后生效"。
 //   ③ 保存后**用响应 DTO 回填**（它出自 `RETURNING` ⇒ 是真落库的那一份，不是回显输入）。
 //   ④ `materializeEnqueued === 0` 必须**显式**出现「已保存，但物化未通知」——静默就是把
 //      "改了但工位还没吃到"藏起来（§4.19-4）。
@@ -85,8 +85,8 @@ const cards = computed(() => {
 });
 
 /** 文本框的一手值（DOM 永远是字符串）；换算与判据全在 lib（纯函数，见 `lib/platformPrompts.ts`）。 */
-/** 本页只有两格可编辑：平台提示词正文 + 改名提示词（`addendum` 是文件时代的遗留，页面不再给框）。 */
-type EditablePromptField = Exclude<PromptFieldKey, 'addendum'>;
+/** 本页只有两格可编辑：平台提示词正文 + 改名提示词。 */
+type EditablePromptField = PromptFieldKey;
 
 const drafts = ref<Record<EditablePromptField, string>>({ agentsMd: '', titlePrompt: '', coachJudgePrompt: '' });
 
@@ -401,7 +401,7 @@ onMounted(async () => {
         </p>
         <!-- 这一行是 token 口径的免责声明：DTO 里那几个数是按引擎估算器算的预览值（示例名渲染 ⇒ 可对比），
              而真正的写侧 token 闸只算注入正文（`override || 内置模板` 的最坏情况，中 / 英取大）；
-             追加段与标识行都不进 prompt ⇒ 不进闸（#1153）。不写清就会让人以为页面没顶到上限就存得进去。 -->
+             标识行不进 prompt ⇒ 不进闸（#1153）。不写清就会让人以为页面没顶到上限就存得进去。 -->
         <p data-test="agents-md-render-budget-note" class="text-xs text-black/40">
           {{ t('admin.prompts.renderBudgetNote') }}
         </p>

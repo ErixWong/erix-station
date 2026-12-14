@@ -69,16 +69,13 @@ test('#261214-21 claim ticket 的 run.agents_md 逐字等于内置正文（不�
 test('#261214-21 DB 正文非空 ⇒ 注入逐字等于「带 DB 正文」的渲染结果（证明走 DB，不是硬编码模板）', async () => {
   const { pool } = seedClaimable();
   const override = '# 平台约定（管理员覆写的正文）\n\n- 只准用中文回答\n';
-  const addendum = '本机额外约定：交付前跑 npm test';
   const wrapped = withPlatformPrompts(pool, {
-    row: { agents_md_addendum: addendum, agents_md_override: override, title_prompt: '' },
+    row: { agents_md_override: override, title_prompt: '' },
   });
   const { ticket } = await claimTicket(wrapped);
 
   assert.equal(ticket.run.agents_md, override, 'DB 正文逐字注入');
   assert.ok(!ticket.run.agents_md.includes('# FDE 工位约定'), 'override 非空时内置正文不该再出现');
-  // 追加段那一档已退役（`users.locale` 必选后由 `replyLocaleSection()` 接管回复语言）⇒ 它不进 prompt。
-  assert.ok(!ticket.run.agents_md.includes(addendum), '追加段不再注入（那一档已取消）');
 });
 
 test('#261214-21 平台提示词按工位属主的 users.locale 渲染（en 属主拿到英文标识行）', async () => {

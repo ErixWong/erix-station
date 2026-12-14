@@ -369,9 +369,9 @@ describe('markdown 星号不许进界面：admin.prompts.*（issue #596 提示�
     expect(offenders.join(' | '), '这些界面文案里还有 markdown 星号').toBe('');
   });
 
-  it('三张卡的生效时机与「不显示全文」那句连单个 * 都不许出现（单星号同样是杂字符）', () => {
-    // 这四句就是截图里被点名的位置（页面上的 data-test 是 timing-* / readonly-no-fulltext）。
-    const STRICT = ['timingAddendum', 'timingAgentsMd', 'timingTitlePrompt', 'readonlyNoFullText'];
+  it('两张卡的生效时机与「不显示全文」那句连单个 * 都不许出现（单星号同样是杂字符）', () => {
+    // 这三句就是截图里被点名的位置（页面上的 data-test 是 timing-* / readonly-no-fulltext）。
+    const STRICT = ['timingAgentsMd', 'timingTitlePrompt', 'readonlyNoFullText'];
     for (const [locale, subtree] of BOTH) {
       const bag = subtree as unknown as Record<string, string>;
       for (const key of STRICT) {

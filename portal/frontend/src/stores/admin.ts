@@ -1138,8 +1138,9 @@ export const useAdminStore = defineStore('admin', {
       }
     },
 
+
     /**
-     * issue #596 片 B：四个 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt,coach-judge-prompt}`（§4.19-2）。
+     * issue #596 片 B：`PUT /api/admin/prompts/{agents-md,title-prompt,coach-judge-prompt}`（§4.19-2）。
      *
      * 四个入口只决定 `field`（路径 slug 的映射在 lib，别处不抄字面量），其余同一套：
      *   · 成功 ⇒ **用响应 DTO 回填**（它出自 `RETURNING` ⇒ 是真落库的那一份，不是回显输入）；
@@ -1183,11 +1184,6 @@ export const useAdminStore = defineStore('admin', {
       } finally {
         this.promptSaving = false;
       }
-    },
-
-    /** `PUT /api/admin/prompts/addendum`：`''` = 清空「平台补充约定」那一节。 */
-    saveAddendumPrompt(text: unknown): Promise<string | null> {
-      return this.savePromptText('addendum', text);
     },
 
     /** `PUT /api/admin/prompts/agents-md`：`''` = **恢复内置模板**（「恢复内置」按钮就是它）。 */

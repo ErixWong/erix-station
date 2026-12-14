@@ -184,7 +184,7 @@ test('platform-prompts.js fail：text 缺失（cleanTextField 先于 DB）', asy
   const s = await startServer();
   try {
     await twoLeg(s, {
-      method: 'PUT', p: '/api/admin/prompts/addendum', cookie: s.adminCookie, body: {},
+      method: 'PUT', p: '/api/admin/prompts/title-prompt', cookie: s.adminCookie, body: {},
     }, {
       code: 'validation_failed',
       enMsg: 'text is required (a string; `""` = follow the built-in)',
@@ -198,7 +198,7 @@ test('platform-prompts.js fail：text 非字符串（cleanTextField 先于 DB）
   const s = await startServer();
   try {
     await twoLeg(s, {
-      method: 'PUT', p: '/api/admin/prompts/addendum', cookie: s.adminCookie, body: { text: 123 },
+      method: 'PUT', p: '/api/admin/prompts/title-prompt', cookie: s.adminCookie, body: { text: 123 },
     }, {
       code: 'validation_failed',
       enMsg: 'text must be a string (numbers / objects / null are not accepted)',

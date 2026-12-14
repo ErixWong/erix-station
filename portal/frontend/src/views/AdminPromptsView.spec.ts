@@ -22,7 +22,6 @@ import { READONLY_PROMPT_KEYS } from '../lib/platformPrompts';
 
 const GET_PATH = '/api/admin/prompts';
 const PUT_PATHS = {
-  addendum: '/api/admin/prompts/addendum',
   agentsMd: '/api/admin/prompts/agents-md',
   titlePrompt: '/api/admin/prompts/title-prompt',
   coachJudgePrompt: '/api/admin/prompts/coach-judge-prompt',
@@ -41,7 +40,6 @@ const RUNNER_TEXTS = [
 /** 后端 `P8c` 钉住的 GET DTO（默认态：三块全跟随内置）。全文位都是可识别的哨兵。 */
 function dto(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    addendum: { text: '', isDefault: true, maxBytes: 8192, bytes: 0 },
     agentsMd: {
       override: '', isOverridden: false, isDefault: true,
       body: 'BUILTIN-AGENTS-MD-BODY', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
@@ -145,7 +143,6 @@ function savedDto(path: string, text: string): Record<string, unknown> {
     });
   }
   return dto({
-    addendum: { text, isDefault: text === '', maxBytes: 8192, bytes: text.length },
     materializeEnqueued: 2,
   });
 }
@@ -212,7 +209,7 @@ describe('F1 挂载只发 1 次 GET', () => {
     // #1153：agentsMd 那一卡现在按 token 显示（fixture bodyTokens=512）：当前正文 tokens vs 上限 tokens。
     expect(text(w, 'bytes-agentsMd')).toContain('512 tokens');
     expect(text(w, 'bytes-agentsMd')).toContain('16384 tokens');
-    expect(exists(w, 'input-addendum')).toBe(false);
+    expect(exists(w, 'input-agentsMd')).toBe(true);
     expect(text(w, 'bytes-titlePrompt')).toContain('1.95 KiB');
     expect(text(w, 'agents-md-render-budget')).toContain('16384 tokens');
     // 预算口径必须说清：DTO 那个数用示例名 `example` 渲染，而写侧闸按最长合法工位名算
@@ -376,7 +373,7 @@ describe('F3 覆写态与默认态文案不同 + 恢复内置', () => {
 });
 
 describe('F4 materializeEnqueued=0 的警告不许静默', () => {
-  it('保存追加段回 0 ⇒ 出现「已保存，但物化未通知（portal 重启后全量重建收敛）」', async () => {
+  it('保存覆写回 0 ⇒ 出现「已保存，但物化未通知（portal 重启后全量重建收敛）」', async () => {
     stubDefault(dto(), () => jsonResponse(200, dto({
       agentsMd: {
         override: '- 收工前跑 smoke。', body: '- 收工前跑 smoke。', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
@@ -444,7 +441,7 @@ describe('F4 materializeEnqueued=0 的警告不许静默', () => {
 });
 
 describe('F5 400 按 details.field 标红对应的框', () => {
-  it('保存追加段回 400 + details.field=text ⇒ 只有追加段那个框 aria-invalid', async () => {
+  it('保存覆写回 400 + details.field=text ⇒ 只有覆写那个框 aria-invalid', async () => {
     stubDefault(dto(), () => errorResponse(400, 'validation_failed', '注入正文超过注入上限（token）', {
       field: 'text', max_bytes: 16384, rendered_tokens: 23000, render_limit_tokens: 16384,
     }));
@@ -559,7 +556,7 @@ describe('F7 生效时机各不相同', () => {
     stubDefault(dto());
     const w = await mountView();
 
-    // 工单 261214-21：追加段那一卡已删 ⇒ 只剩「平台提示词」（下一次 run 注入）与「标题提示词」。
+    // 工单 261214-21 / 261214-31：只剩「平台提示词」「标题提示词」「教练判官」三卡。
     const prompt = text(w, 'timing-agentsMd');
     const title = text(w, 'timing-titlePrompt');
     expect(prompt).not.toBe(title);
@@ -580,17 +577,16 @@ describe('F7 生效时机各不相同', () => {
   });
 });
 
-describe('store 层：三个 save action 与「连长度都算不出」那道闸', () => {
-  it('addendum / agentsMd / titlePrompt 各打自己的 URL（slug 只在 lib 一处）', async () => {
+describe('store 层：save action 与「连长度都算不出」那道闸', () => {
+  it('agentsMd / titlePrompt 各打自己的 URL（slug 只在 lib 一处）', async () => {
     const calls = stubDefault(dto());
     await mountView();
     const store = useAdminStore();
 
-    await store.saveAddendumPrompt('a');
     await store.saveAgentsMdPrompt('b');
     await store.saveTitlePrompt('c');
     expect(puts(calls).map((call) => call.url)).toEqual([
-      PUT_PATHS.addendum, PUT_PATHS.agentsMd, PUT_PATHS.titlePrompt,
+      PUT_PATHS.agentsMd, PUT_PATHS.titlePrompt,
     ]);
   });
 
@@ -599,24 +595,29 @@ describe('store 层：三个 save action 与「连长度都算不出」那道闸
     await mountView();
     const store = useAdminStore();
 
-    const err = await store.saveAddendumPrompt(undefined);
+    const err = await store.saveAgentsMdPrompt(undefined);
     expect(err).toContain('连长度都算不出');
     expect(puts(calls)).toHaveLength(0);
     expect(gets(calls).filter((c) => c.url === GET_PATH)).toHaveLength(1);
-    expect(store.promptSaveField).toBe('addendum');
+    expect(store.promptSaveField).toBe('agentsMd');
     expect(store.promptSavedField).toBeNull();
   });
 
   it('成功后状态里是响应 DTO（含 materializeEnqueued），`promptNotice` 是语义结论', async () => {
     stubDefault(dto(), () => jsonResponse(200, dto({
-      addendum: { text: '落库的', isDefault: false, maxBytes: 8192, bytes: 9 },
+      agentsMd: {
+        override: '落库的', isOverridden: true, isDefault: false,
+        body: '落库的', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
+        templateBytes: 9231, effectiveBytes: 9231,
+        effectiveText: '落库的', maxBytes: null, renderedLimitTokens: 16384, bodyTokens: 9, templateTokens: 4180,
+      },
       materializeEnqueued: 0,
     })));
     await mountView();
     const store = useAdminStore();
 
     await store.saveAgentsMdPrompt('x');
-    expect(store.platformPrompts?.addendum.text).toBe('落库的');
+    expect(store.platformPrompts?.agentsMd.override).toBe('落库的');
     expect(store.platformPrompts?.materializeEnqueued).toBe(0);
     expect(store.promptNotice).toBe('not_enqueued');
     expect(store.promptSavedField).toBe('agentsMd');
@@ -628,7 +629,6 @@ describe('英文 locale 的同一页（双语都真的写了）', () => {
   it('物化未通知那句、只读卡那句都是英文', async () => {
     setLocale('en');
     stubDefault(dto(), () => jsonResponse(200, dto({
-      addendum: { text: 'x', isDefault: false, maxBytes: 8192, bytes: 1 },
       materializeEnqueued: 0,
     })));
     const w = await mountView();

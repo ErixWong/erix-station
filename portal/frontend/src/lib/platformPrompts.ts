@@ -27,20 +27,19 @@ import type { ApiError } from '../api';
 /** `GET /api/admin/prompts`（也是四个 `PUT` 响应里 DTO 那一份的路径前缀）。 */
 export const PLATFORM_PROMPTS_PATH = '/api/admin/prompts';
 
-/** 四块的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
-export const PROMPT_FIELD_KEYS = ['addendum', 'agentsMd', 'titlePrompt', 'coachJudgePrompt'] as const;
+/** 三块的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
+export const PROMPT_FIELD_KEYS = ['agentsMd', 'titlePrompt', 'coachJudgePrompt'] as const;
 export type PromptFieldKey = (typeof PROMPT_FIELD_KEYS)[number];
 
 /** 路由 slug（唯一一处字段名 → URL 的映射；后端 `http.js` 用的是同一组 slug）。 */
 const PROMPT_SLUGS: Record<PromptFieldKey, string> = {
-  addendum: 'addendum',
   agentsMd: 'agents-md',
   titlePrompt: 'title-prompt',
   coachJudgePrompt: 'coach-judge-prompt',
 };
 
-/** `addendum` / `agentsMd` 参与物化，`titlePrompt` 不涉（§4.19-4）。 */
-const MATERIALIZING_FIELDS: readonly PromptFieldKey[] = ['addendum', 'agentsMd'];
+/** `agentsMd` 参与物化，`titlePrompt` 不涉（§4.19-4）。 */
+const MATERIALIZING_FIELDS: readonly PromptFieldKey[] = ['agentsMd'];
 
 /** 只读清单（第一期不开放在线覆写的那 4 条，§1/§6）。后端只给 `key`，说明文案在前端 i18n。 */
 export const READONLY_PROMPT_KEYS = [
@@ -61,7 +60,7 @@ export const PROMPT_FALLBACK_REASONS = ['no_row', 'read_failed', 'read_timeout']
 export type PromptKnownReason = (typeof PROMPT_FALLBACK_REASONS)[number];
 export type PromptFallbackReason = PromptKnownReason | 'unknown';
 
-/** 一块可编辑文本的当前状态（`addendum` / `titlePrompt` 同形）。 */
+/** 一块可编辑文本的当前状态（两格同形）。 */
 export interface PromptBlock {
   /** DB 里的当前值（`''` = 跟随内置）。服务端没给这一格 ⇒ `''`（并显示成「跟随内置」）。 */
   text: string;
@@ -110,7 +109,6 @@ export type CoachJudgePromptBlock = TitlePromptBlock;
 
 /** 归一化后的整页状态（GET DTO + PUT 响应多出来的 `materializeEnqueued`）。 */
 export interface PlatformPrompts {
-  addendum: PromptBlock;
   agentsMd: AgentsMdBlock;
   titlePrompt: TitlePromptBlock;
   /** #1162：教练判官的 system 提示词（`''` = 跟随内置；输出契约不在这一格）。 */
@@ -188,7 +186,7 @@ function readonlyKeysOf(value: unknown): string[] {
   return keys;
 }
 
-function normalizeAddendum(raw: unknown): PromptBlock {
+function normalizePromptBlock(raw: unknown): PromptBlock {
   const src = asRecord(raw) ?? {};
   const text = textOf(src.text);
   return {
@@ -220,7 +218,7 @@ function normalizeAgentsMd(raw: unknown): AgentsMdBlock {
 }
 
 function normalizeTitlePrompt(raw: unknown): TitlePromptBlock {
-  const base = normalizeAddendum(raw);
+  const base = normalizePromptBlock(raw);
   return { ...base, defaultText: textOf(asRecord(raw)?.defaultText) };
 }
 
@@ -235,7 +233,6 @@ export function normalizePlatformPrompts(raw: unknown): PlatformPrompts {
     (key): key is ReadonlyPromptKey => (READONLY_PROMPT_KEYS as readonly string[]).includes(key),
   );
   return {
-    addendum: normalizeAddendum(src.addendum),
     agentsMd: normalizeAgentsMd(src.agentsMd),
     titlePrompt: normalizeTitlePrompt(src.titlePrompt),
     coachJudgePrompt: normalizeTitlePrompt(src.coachJudgePrompt),
@@ -291,7 +288,7 @@ export function promptValidationFieldOf(
  * | 值 | 含义 | 页面 |
  * |---|---|---|
  * | `> 0` | 已通知 N 台启用中的工位重物化 | 「已通知 {count} 台 ⇒ 各自下一次 run 生效」 |
- * | `0`（追加段 / 整段覆写） | 一台启用中的工位都没有，**或通知没发出去** | 「已保存，但物化未通知（portal 重启后全量重建收敛）」 |
+ * | `0`（整段覆写 / 教练判官） | 一台启用中的工位都没有，**或通知没发出去** | 「已保存，但物化未通知（portal 重启后全量重建收敛）」 |
  * | `0`（标题提示词） | **本来就不涉物化**（恒 0） | 「已保存 ⇒ 下一次改名生效」——说「物化未通知」是撒谎 |
  * | `null` | 服务端没给这个键（旧后端 / 形状漂了） | 「已保存，但物化通知条数未给出」——不许当「已通知」 |
  */

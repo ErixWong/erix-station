@@ -26,7 +26,6 @@ import { fileURLToPath } from 'node:url';
 
 /** 后端 `P8c` 钉住的那份 GET DTO（默认态，三块全跟随内置）。 */
 const DTO = {
-  addendum: { text: '', isDefault: true, maxBytes: 8192, bytes: 0 },
   agentsMd: {
     override: '', isOverridden: false, isDefault: true,
     templateBytes: 9231, effectiveBytes: 9231, effectiveText: '# FDE 工位约定\n（FDE 标识：example）\n',
@@ -64,7 +63,6 @@ describe('utf8ByteLength：与后端的 UTF-8 口径一致（上限都是字节�
 describe('normalizePlatformPrompts：显式白名单 + 永不抛', () => {
   it('完整 DTO 归一化后逐块可用，来源由 `text === \'\'` 派生', () => {
     const got = normalizePlatformPrompts(DTO);
-    expect(got.addendum).toEqual({ text: '', isDefault: true, maxBytes: 8192, bytes: 0 });
     expect(got.agentsMd.isOverridden).toBe(false);
     expect(got.agentsMd.templateBytes).toBe(9231);
     // #1153：token 口径三件套必须被归一化（不是字节口径那个 renderedLimitBytes 了）。
@@ -125,12 +123,12 @@ describe('normalizePlatformPrompts：显式白名单 + 永不抛', () => {
 
   // #390-A 纪律：键缺席不是 0 / false。`maxBytes` 没给 ⇒ 不许显示一个编出来的上限。
   it('键缺席的形状（`{}`、块不是对象、上限是字符串）都不抛，且数值位是 null', () => {
-    for (const raw of [undefined, null, 'x', 42, [], { addendum: 'x', agentsMd: 7 }]) {
+    for (const raw of [undefined, null, 'x', 42, [], { titlePrompt: 'x', agentsMd: 7 }]) {
       expect(() => normalizePlatformPrompts(raw)).not.toThrow();
     }
-    const got = normalizePlatformPrompts({ addendum: { maxBytes: '8192' }, agentsMd: [] });
-    expect(got.addendum.maxBytes).toBeNull();
-    expect(got.addendum.bytes).toBe(0);
+    const got = normalizePlatformPrompts({ titlePrompt: { maxBytes: '2000' }, agentsMd: [] });
+    expect(got.titlePrompt.maxBytes).toBeNull();
+    expect(got.titlePrompt.bytes).toBe(0);
     expect(got.agentsMd.maxBytes).toBeNull();
     expect(got.agentsMd.effectiveText).toBe('');
     expect(got.readonly).toEqual([]);
@@ -138,10 +136,10 @@ describe('normalizePlatformPrompts：显式白名单 + 永不抛', () => {
 
   it('超长值照用（读侧不做长度校验）：手工 `UPDATE` 进来的 9 KiB 追加段不被换成内置', () => {
     const long = 'x'.repeat(9000);
-    const got = normalizePlatformPrompts({ ...DTO, addendum: { text: long, maxBytes: 8192 } });
-    expect(got.addendum.text).toBe(long);
-    expect(got.addendum.isDefault).toBe(false);
-    expect(got.addendum.bytes).toBe(9000);
+    const got = normalizePlatformPrompts({ ...DTO, titlePrompt: { text: long, maxBytes: 2000 } });
+    expect(got.titlePrompt.text).toBe(long);
+    expect(got.titlePrompt.isDefault).toBe(false);
+    expect(got.titlePrompt.bytes).toBe(9000);
   });
 
   it('`updatedAt` / `updatedBy` 只认非空字符串（空串当「没给」）', () => {
@@ -170,7 +168,7 @@ describe('buildPromptPayload：服务端才是闸 ⇒ 只有「连长度都算�
 describe('platformPromptPath：slug 只有一处拼法', () => {
   it('三个字段各自的 URL 与后端路由一致', () => {
     expect(PLATFORM_PROMPTS_PATH).toBe('/api/admin/prompts');
-    expect(platformPromptPath('addendum')).toBe('/api/admin/prompts/addendum');
+    expect(platformPromptPath('titlePrompt')).toBe('/api/admin/prompts/title-prompt');
     expect(platformPromptPath('agentsMd')).toBe('/api/admin/prompts/agents-md');
     expect(platformPromptPath('titlePrompt')).toBe('/api/admin/prompts/title-prompt');
     expect(platformPromptPath('coachJudgePrompt')).toBe('/api/admin/prompts/coach-judge-prompt');
@@ -189,23 +187,23 @@ describe('promptValidationFieldOf：`details.field` 不点卡片名，所以「�
   it('渲染超限的 400（details 带四个键）同样指到那张卡', () => {
     expect(promptValidationFieldOf(
       err(400, { field: 'text', max_bytes: 8192, rendered_tokens: 20000, render_limit_tokens: 16384 }),
-      'addendum',
-    )).toBe('addendum');
+      'agentsMd',
+    )).toBe('agentsMd');
   });
 
   it('非 400 / 没有 details / 认不出的 field ⇒ null（退化成整页一条错误，不猜是哪个框）', () => {
-    expect(promptValidationFieldOf(err(500, { field: 'text' }), 'addendum')).toBeNull();
-    expect(promptValidationFieldOf(err(403), 'addendum')).toBeNull();
-    expect(promptValidationFieldOf(err(400, { max_bytes: 8192 }), 'addendum')).toBeNull();
-    expect(promptValidationFieldOf(err(400, { field: 'unknown_thing' }), 'addendum')).toBeNull();
-    expect(promptValidationFieldOf(null, 'addendum')).toBeNull();
-    expect(promptValidationFieldOf('boom', 'addendum')).toBeNull();
+    expect(promptValidationFieldOf(err(500, { field: 'text' }), 'titlePrompt')).toBeNull();
+    expect(promptValidationFieldOf(err(403), 'titlePrompt')).toBeNull();
+    expect(promptValidationFieldOf(err(400, { max_bytes: 8192 }), 'titlePrompt')).toBeNull();
+    expect(promptValidationFieldOf(err(400, { field: 'unknown_thing' }), 'titlePrompt')).toBeNull();
+    expect(promptValidationFieldOf(null, 'titlePrompt')).toBeNull();
+    expect(promptValidationFieldOf('boom', 'titlePrompt')).toBeNull();
   });
 });
 
 describe('materializeNoticeOf：`0` 是要显式说出口的事，`titlePrompt` 的 0 是另一回事', () => {
-  it('追加段 / 整段覆写：>0 已通知；0 未通知；缺键未知', () => {
-    for (const field of ['addendum', 'agentsMd'] as const) {
+  it('整段覆写：>0 已通知；0 未通知；缺键未知', () => {
+    for (const field of ['agentsMd'] as const) {
       expect(materializeNoticeOf(field, 3)).toBe('enqueued');
       expect(materializeNoticeOf(field, 0)).toBe('not_enqueued');
       expect(materializeNoticeOf(field, null)).toBe('enqueued_unknown');

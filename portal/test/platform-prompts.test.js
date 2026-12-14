@@ -35,8 +35,6 @@ import {
   agentsMdTemplateWorstTokens,
   agentsMdBodyInjectTokens,
   AGENTS_MD_EXAMPLE_FDE_NAME,
-  AGENTS_MD_ADDENDUM_HEADER,
-  AGENTS_MD_ADDENDUM_HEADER_EN,
   AGENTS_MD_TEMPLATE_BODY,
   AGENTS_MD_TEMPLATE_BODY_EN,
 } from '../src/materializer.js';
@@ -49,7 +47,7 @@ import { FDE_NAME_MAX_LEN, FDE_NAME_RE } from '../src/projects.js';
 //   运行期引它 = portal 起不来（先例：`runner/test/system-prompt.test.js` import `portal/src/previewpool.js`）。
 import { AGENTS_MD_MAX_FILE_BYTES } from '../../runner/lib/agents-md.js';
 import {
-  ADDENDUM_MAX_BYTES, OVERRIDE_MAX_BYTES, TITLE_PROMPT_MAX_BYTES, AGENTS_MD_INJECT_MAX_TOKENS,
+  OVERRIDE_MAX_BYTES, TITLE_PROMPT_MAX_BYTES, AGENTS_MD_INJECT_MAX_TOKENS,
   AUDIT_ACTION, AUDIT_TARGET, DEFAULT_READ_TIMEOUT_MS, PROMPT_FIELDS,
   READONLY_PROMPT_KEYS, READ_TIMEOUT_ENV_VAR, SAVE_SQL,
   COACH_JUDGE_PROMPT_MAX_BYTES, readCoachJudgePrompt,
@@ -131,7 +129,6 @@ class PromptsFakePool {
   /** `snap … FOR UPDATE` 那一列的等价面：无行 ⇒ 三列全 `COALESCE(…, '')`（与 SQL 里同形）。 */
   snapshotForSave() {
     return {
-      agents_md_addendum: this.row?.agents_md_addendum ?? '',
       agents_md_override: this.row?.agents_md_override ?? '',
       title_prompt: this.row?.title_prompt ?? '',
       coach_judge_prompt: this.row?.coach_judge_prompt ?? '',
@@ -203,7 +200,7 @@ class PromptsFakePool {
     // `FROM gate LEFT JOIN upd ON TRUE` ⇒ 永远一行；被拒时 `upd` 那一半是 NULL。
     const upd = allowed
       ? { ...next, updated_at: this.row.updated_at, updated_by: this.row.updated_by ?? null }
-      : { agents_md_addendum: null, agents_md_override: null, title_prompt: null, coach_judge_prompt: null, updated_at: null, updated_by: null };
+      : { agents_md_override: null, title_prompt: null, coach_judge_prompt: null, updated_at: null, updated_by: null };
     return {
       rows: [{
         written,
@@ -291,12 +288,9 @@ function makeArrivalBarrier(n, { timeoutMs = 2_000 } = {}) {
   };
 }
 
-const PROMPT_FIELDS_FOR_FAKE = ['agents_md_addendum', 'agents_md_override', 'title_prompt', 'coach_judge_prompt'];
+const PROMPT_FIELDS_FOR_FAKE = ['agents_md_override', 'title_prompt', 'coach_judge_prompt'];
 
 const ACTOR = 'a1111111-1111-4111-8111-111111111111';
-/** 一个「8 KiB 追加段」——正好卡在字段自身上限（单靠字段闸拦不住，只有渲染闸会拦它 ⇒ `P6` 的靶子）。 */
-const FULL_ADDENDUM = '约'.repeat(0) + 'x'.repeat(ADDENDUM_MAX_BYTES);
-
 // ---------------------------------------------------------------------------
 // 1. 读侧：优先级、三种回落理由（`P1` / `P2`）
 // ---------------------------------------------------------------------------
@@ -305,8 +299,6 @@ test('P1 无行 ⇒ 三块全 isDefault（且 resolveEffectiveAgentsMd 逐字节
   const pool = new PromptsFakePool();
   const dto = await getPlatformPrompts({ pool, log: console });
 
-  assert.equal(dto.addendum.isDefault, true, '追加段无值 = 跟随内置');
-  assert.equal(dto.addendum.text, '');
   assert.equal(dto.agentsMd.isDefault, true, '覆写无值 = 用内置模板');
   assert.equal(dto.agentsMd.isOverridden, false);
   assert.equal(dto.titlePrompt.isDefault, true, '标题提示词无值 = 用内置');
@@ -325,7 +317,6 @@ test('P1 无行 ⇒ 三块全 isDefault（且 resolveEffectiveAgentsMd 逐字节
     assert.equal(eff.text, builtin);
     assert.deepEqual(Buffer.from(eff.text), Buffer.from(builtin), `${fdeName}：必须是字节级相同`);
     assert.equal(eff.source, 'builtin');
-    assert.equal(eff.addendum, '');
     assert.equal(eff.override, '');
   }
   const title = await resolveEffectiveTitlePrompt({ pool });
@@ -424,12 +415,12 @@ test('P14 「从未保存过」的定义是没有写者：迁移种的那一行�
 
   // 常驻反例：`updated_by` 非空 ⇒ 两个字段**都出真值**（这条绿不许是靠把 `updatedAt` 一律拍成
   // null 糊出来的）。
-  const byWriter = { ...seededRow, updated_by: ACTOR, agents_md_addendum: '已存的约定' };
+  const byWriter = { ...seededRow, updated_by: ACTOR, agents_md_override: '已存的约定' };
   const savePool = new PromptsFakePool({ row: byWriter });
   const saved = await getPlatformPrompts({ pool: savePool, log: console });
   assert.equal(saved.updatedAt, seededAt.toISOString(), '有写者 ⇒ 时间必须照出（不许连坐成 null）');
   assert.equal(saved.updatedBy, ACTOR, '有写者 ⇒ 操作人必须照出');
-  assert.equal(saved.addendum.isDefault, false, '反例那一行确实不是默认态（不然两个绿都是空跑）');
+  assert.equal(saved.agentsMd.isOverridden, true, '反例那一行确实不是默认态（不然两个绿都是空跑）');
 });
 
 // ---------------------------------------------------------------------------
@@ -569,96 +560,6 @@ test('#1008P16g resolveEffectiveAgentsMd 按工位属主选语言，并把 local
 // ---------------------------------------------------------------------------
 // 2. 写侧：渲染规则与两条闸（`P3`–`P6`）
 // ---------------------------------------------------------------------------
-/**
- * 引言那一行与管理员正文之间的**空行数**（判据 `P3` 的分隔形状本体，也是常驻反向自证的入口）。
- * 返回 `0` = 正文紧贴引言（评审 R5 在真机宿主文件里看到的形状），`1` = 契约 §5 样例那一档。
- * 锚点找不到就直接抛：「什么都没找到」不许默成 0 或 1（那会把一条红变成一条绿的假绿）。
- */
-function blankLinesBetween(text, leftAnchor, rightAnchor) {
-  const at = text.indexOf(leftAnchor);
-  assert.ok(at >= 0, `反向自证失败：左锚点没找到（${leftAnchor.slice(0, 30)}…）`);
-  const from = at + leftAnchor.length;
-  const to = text.indexOf(rightAnchor, from);
-  assert.ok(to >= 0, '反向自证失败：右锚点在左锚点之后没出现');
-  const gap = text.slice(from, to);
-  assert.match(gap, /^\n+$/, '两个锚点之间只许是换行（夹了别的字 = 锚点选错了，得先修这里）');
-  return gap.length - 1;   // `\n` = 紧贴（0 个空行），`\n\n` = 恰好一个空行
-}
-
-test('P3 保存追加段 ⇒ 渲染含平台写的节 + 引言与正文**恰为一个空行** + 正文逐字照搬 + 标识行仍是最后一行', async () => {
-  const pool = new PromptsFakePool();
-  const adminText = '- 上线前必须跑 `npm run smoke`，不过不许收工。\n- 周报周五交。';
-  const saved = await updatePlatformPrompts({ pool, field: 'addendum', text: adminText, actorId: ACTOR });
-  assert.equal(saved.prompts.addendum.isDefault, false);
-  assert.equal(saved.prompts.addendum.text, adminText, '响应出自 RETURNING：回的是落库那份');
-
-  const eff = await resolveEffectiveAgentsMd({ pool, fdeName: 'alice' });
-  // 节标题与引言**由平台写**（措辞是契约 §5 定稿的两句）
-  assert.ok(eff.text.includes('## 平台补充约定（由平台管理员撰写）'), '节标题必须在');
-  assert.ok(eff.text.includes('与上面的硬约束（预览链路那 8 条）冲突时，**以上面为准**'), '引言必须在');
-  assert.ok(eff.text.includes('除非本节明确写出「覆盖上面第 N 条」'), '引言第二行必须在');
-  // 管理员正文逐字节照搬（含反引号与中文标点，一个字符都不加工）
-  assert.ok(eff.text.includes(adminText), '正文必须逐字出现');
-  // 内置模板**仍在**（这是"追加"，不是覆写）
-  assert.ok(eff.text.includes('## 预览访问：外部浏览器要用这个应用，必须满足这 8 条'), '追加模式不许吃掉内置模板');
-  // 标识行永远是最后一行
-  const lastLine = eff.text.replace(/\n+$/, '').split('\n').pop();
-  assert.equal(lastLine, '（FDE 标识：alice）', '标识行必须是最后一行');
-  assert.ok(eff.text.endsWith('\n'), '文件仍以换行收尾（与内置渲染一致）');
-  // 节标题在标识行**之前**
-  assert.ok(eff.text.indexOf('## 平台补充约定') < eff.text.indexOf('（FDE 标识：alice）'));
-
-  // ★ 分隔形状（评审 R5）：引言与管理员正文之间**恰好一个**空行（契约 §5 样例就是那么画的）。
-  //   曾经的现场：渲染出来是 `…第 N 条」。\nADMIN正文`（紧贴），而 `materializer.js` 里的注释反说
-  //   「末尾自带一个空行」⇒ 裁决是**改代码向契约靠**，注释改成真话。
-  const INTRO_LAST_LINE = '> 除非本节明确写出「覆盖上面第 N 条」。';
-  assert.equal(blankLinesBetween(eff.text, INTRO_LAST_LINE, adminText), 1,
-    '引言与管理员正文之间必须恰好一个空行（少一个 = 向契约那个例子不像，多一个 = 多一个空行也要红）');
-  // 常量面同样钉住（这里就是那个空行的**产地**）：引言行之后必须两个 `\n`，且不得三个。
-  assert.ok(AGENTS_MD_ADDENDUM_HEADER.endsWith(`${INTRO_LAST_LINE}\n\n`),
-    '引言末尾必须恰好两个换行（= 一个空行）');
-  assert.equal(AGENTS_MD_ADDENDUM_HEADER.endsWith('\n\n\n'), false, '引言末尾不许多出第二个空行');
-  // 常驻反向自证：同一个函数必须把「紧贴」与「两个空行」两种退化式都算成≠ 1，
-  // 否则上面那条绿只是「恰好现在对上了」（新加的空行项被删回去时抓不到）。
-  const DEGENERATE = [
-    ['紧贴（评审 R5 的真实现场）', `X\n${adminText}`],
-    ['两个空行（往另一个方向多一个）', `X\n\n\n${adminText}`],
-  ];
-  for (const [label, text] of DEGENERATE) {
-    assert.notEqual(blankLinesBetween(text, 'X', adminText), 1,
-      `反向自证失败：退化式「${label}」在判据里必须算违规（实得 ${blankLinesBetween(text, 'X', adminText)}）`);
-  }
-  assert.equal(blankLinesBetween(`X\n\n${adminText}`, 'X', adminText), 1, '反向自证的正例那一档必须是 1');
-
-  // 追加段的开销字节 = 节标题 + 引言（含末尾那个空行）+ 两个分隔（口径与写侧预算同一处算）
-  // #1008：写侧预算取**两门语言的逐项最大值**（保存时不知道将来渲染给哪种语言的工位）⇒ 这里对的是
-  // 那份最大值；中文那一份的字节数与形状由上面几条（以及 `AGENTS_MD_ADDENDUM_HEADER` 自己的断言）钉住。
-  const budget = agentsMdRenderBudget({ fdeName: 'example' });
-  assert.equal(
-    budget.addendumOverheadBytes,
-    2 + Math.max(bytes(AGENTS_MD_ADDENDUM_HEADER), bytes(AGENTS_MD_ADDENDUM_HEADER_EN)),
-    '追加段开销 = 前置空行 + 节标题与引言（正文另计；按两门语言取大）',
-  );
-  // 那个空行的**字节账**：+1 字节就来自「引言最后一行之后」（从 `\n` 变成 `\n\n`），
-  // 所以下面三条必须同时成立：预算里那一段尾长恰好 2 字节；而渲染出来的整份文件比预算多一个
-  // 正文本身（无额外字节）。改回一个换行 ⇒ 第一条红（尾长变 1）。
-  assert.equal(
-    Buffer.byteLength(AGENTS_MD_ADDENDUM_HEADER.slice(
-      AGENTS_MD_ADDENDUM_HEADER.lastIndexOf(INTRO_LAST_LINE) + INTRO_LAST_LINE.length)),
-    2,
-    '引言最后一行之后只剩 2 个字节（行尾 `\n` + 空行 `\n`）——这就是评审 R5 那 +1 字节的位置');
-  const aliceBudget = agentsMdRenderBudget({ fdeName: 'alice' });
-  // #1008：写侧预算按**两门语言的逐项最大值**算（模板 / 节标题 / 标识行各自取大）⇒ 与任何**单门语言**的
-  // 真渲染相比它是个**上界**（三项的最大值未必来自同一门语言，所以永远差那几字节的「混算松弛」）。
-  // 这里钉两件事：① 不得低估任何一门语言（闸的安全属性）；② 松弛在几十字节量级（不是把某项拍大了）。
-  const aliceFormula = agentsMdRenderedBytes(aliceBudget, { addendum: adminText, override: '' });
-  const aliceZhReal = bytes(eff.text);
-  const aliceEnReal = bytes(renderHomeAgentsMd({ fdeName: 'alice', addendum: adminText, locale: 'en' }));
-  assert.ok(aliceFormula >= aliceZhReal && aliceFormula >= aliceEnReal,
-    `预算算式不得低估这一档的真渲染（算子 ${aliceFormula}B / 中文 ${aliceZhReal}B / 英文 ${aliceEnReal}B）`);
-  assert.ok(aliceFormula - Math.max(aliceZhReal, aliceEnReal) <= 100,
-    '混算松弛必须在几十字节量级（大起来就说明有人把某项预算拍大了，而不是「两门语言逐项取大」）');
-});
 
 test('P4 保存整段覆写 ⇒ 正文主体换掉、标识行仍在、内置那 8 条不再出现', async () => {
   const pool = new PromptsFakePool();
@@ -672,6 +573,8 @@ test('P4 保存整段覆写 ⇒ 正文主体换掉、标识行仍在、内置那
   assert.equal(eff.text.includes('## 应用约定'), false, '同上：内置模板的每一节都不该残留');
   assert.equal(eff.text.replace(/\n+$/, '').split('\n').pop(), '（FDE 标识：alice）',
     '标识行仍由代码追加 ⇒ 覆写模式也永远最后一行');
+  assert.equal(eff.text, `${myDoc}\n\n（FDE 标识：alice）\n`,
+    '排布钉死：正文 + 一个空行分隔 + 标识行 + 结尾换行（P3 退役后由这条承担分隔形状）');
 });
 
 test('P5 覆写设成 "" ⇒ 回到内置（逐字节等于 P1 的默认渲染）', async () => {
@@ -722,12 +625,12 @@ test('P6 注入正文 token 超限 ⇒ 400 且**不落库**（JS 预闸一条写
   const writes = pool.statements.filter((r) => /INSERT INTO platform_prompts|INSERT INTO audit_log/.test(r.sql));
   assert.deepEqual(writes.map((r) => r.sql.slice(0, 40)), [], `超限必须一条写语句都不发，实际 ${writes.length} 条`);
 
-  // 反向：另一格（addendum）不改注入正文 ⇒ 即使库里现存的覆写超长，也不该拦它（闸只看本次写入值）。
+  // 反向：另一格（titlePrompt）不改注入正文 ⇒ 即使库里现存的覆写超长，也不该拦它（闸只看本次写入值）。
   const poolAdd = new PromptsFakePool({
-    row: { agents_md_addendum: '', agents_md_override: OVER, title_prompt: '' },
+    row: { agents_md_override: OVER, title_prompt: '' },
   });
-  const ok = await updatePlatformPrompts({ pool: poolAdd, field: 'addendum', text: 'x'.repeat(100), actorId: ACTOR });
-  assert.equal(ok.prompts.addendum.text, 'x'.repeat(100), '写 addendum 不改注入正文 ⇒ 不拦');
+  const ok = await updatePlatformPrompts({ pool: poolAdd, field: 'titlePrompt', text: 'x'.repeat(100), actorId: ACTOR });
+  assert.equal(ok.prompts.titlePrompt.text, 'x'.repeat(100), '写 titlePrompt 不改注入正文 ⇒ 不拦');
 });
 // #1153（token 口径）：写侧闸按**两门语言模板的最坏情况**算。只取中文那一份就会留一个
 // 「中文那份模板 token 小、英文那份大」的洞（实测 zh≈4180 > en≈3019 ⇒ 这里是取大取到中文）。
@@ -751,11 +654,11 @@ test('P6c 最坏情况模板：override 空 ⇒ 闸按中 / 英模板取大（�
   assert.ok(st, '这条要真走到 SQL');
   assert.equal(st.params[3], worst, '$4 送进 SQL 的 token 数 = 模板最坏情况那份（取大）');
   assert.equal(st.params[4], AGENTS_MD_INJECT_MAX_TOKENS, '$5 token 上限');
-  // 写 addendum 不改注入正文 ⇒ 闸值 0
-  const addPool = new PromptsFakePool({ row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '' } });
-  await updatePlatformPrompts({ pool: addPool, field: 'addendum', text: 'x'.repeat(1000), actorId: ACTOR });
+  // 写 titlePrompt 不改注入正文 ⇒ 闸值 0
+  const addPool = new PromptsFakePool({ row: { agents_md_override: '', title_prompt: '' } });
+  await updatePlatformPrompts({ pool: addPool, field: 'titlePrompt', text: 'x'.repeat(100), actorId: ACTOR });
   const addSt = addPool.statements.find((r) => /INSERT INTO platform_prompts/.test(r.sql));
-  assert.equal(addSt.params[3], 0, '写 addendum 不改注入正文 ⇒ 闸值 0（不预读库）');
+  assert.equal(addSt.params[3], 0, '写 titlePrompt 不改注入正文 ⇒ 闸值 0（不预读库）');
 });
 
 test('P6b 等价性：SQL 侧那条渲染算术与 renderHomeAgentsMd 的真实字节逐组同数', () => {
@@ -765,31 +668,22 @@ test('P6b 等价性：SQL 侧那条渲染算术与 renderHomeAgentsMd 的真实�
   // ⚠ 这条**只**管 JS 这一侧：SQL 里 `gate` 那段算术（`octet_length` / `convert_to`）在单测里**没有**
   //   执行过——在这里拄一遍 SQL 算式只是把一份算术誊成两份。那半边由真库腿
   //   `portal/integration/platform-prompts-db.mjs` 真的跑一次 `SAVE_SQL` 钉住（评审 F4 第 3 项）。
-  const cases = [
-    ['', ''],
-    ['短', ''],
-    ['x'.repeat(8000), ''],
-    ['', '# 覆写'],
-    ['', 'O'.repeat(1000)],
-    ['追加', '覆写'],
-    ['\n\n', '\n'],
-    ['中文与 emoji 🚀 的字节数不是字符数', ''],
-  ];
+  const cases = ['', '# 覆写', 'O'.repeat(1000), '\n', '中文与 emoji 🚀 的字节数不是字符数'];
   const legs = [
     ['写侧闸那份（最坏情况名）', agentsMdGateRenderBudget(), agentsMdGateFdeName()],
     ['DTO 预览那份（示例名）', agentsMdRenderBudget({ fdeName: AGENTS_MD_EXAMPLE_FDE_NAME }), AGENTS_MD_EXAMPLE_FDE_NAME],
   ];
   for (const [label, budget, fdeName] of legs) {
-    for (const [addendum, override] of cases) {
-      const formula = agentsMdRenderedBytes(budget, { addendum, override });
+    for (const override of cases) {
+      const formula = agentsMdRenderedBytes(budget, { override });
       // #1008 方案 A：预算常量按**两门语言的逐项最大值**算（模板 / 节标题 / 标识行各自取大）⇒
       // 算子是「两门语言各自渲染的上界」，而**不是**某一次具体渲染的字节数：模板最大那份与标识行
       // 最大那份未必来自同一门语言（现在模板是英文大、标识行是中文大），混算的松弛最多几字节。
       // 所以这里钉的是**不得低估**（这才是闸的安全属性），不是逐字节相等。
-      const zhBytes = bytes(renderHomeAgentsMd({ fdeName, addendum, override }));
-      const enBytes = bytes(renderHomeAgentsMd({ fdeName, addendum, override, locale: 'en' }));
+      const zhBytes = bytes(renderHomeAgentsMd({ fdeName, override }));
+      const enBytes = bytes(renderHomeAgentsMd({ fdeName, override, locale: 'en' }));
       assert.ok(formula >= zhBytes && formula >= enBytes,
-        `${label}：addendum=${bytes(addendum)}B override=${bytes(override)}B 时算子不得低估任何一门语言`
+        `${label}：override=${bytes(override)}B 时算子不得低估任何一门语言`
         + `（算子 ${formula}B，中文 ${zhBytes}B，英文 ${enBytes}B）`);
     }
     // 默认态：预算常量必须**至少**装得下那一档名字下的两份文件（中文那份逐字节不变由 M1 钉住）。
@@ -897,11 +791,11 @@ test('P7 非字符串 / 缺字段 / 空 body ⇒ 400 validation_failed + details
     ['缺字段', undefined],
   ];
   for (const [label, value] of bad) {
-    const pool = new PromptsFakePool({ row: { agents_md_addendum: '旧', agents_md_override: '', title_prompt: '' } });
+    const pool = new PromptsFakePool({ row: { agents_md_override: '', title_prompt: '旧' } });
     let err = null;
     try {
       // `null` / `undefined` 走的是「键缺席」这一支（`text` 键值为 null ≡ 没填）。
-      await updatePlatformPrompts({ pool, field: 'addendum', text: value, actorId: ACTOR });
+      await updatePlatformPrompts({ pool, field: 'titlePrompt', text: value, actorId: ACTOR });
     } catch (caught) {
       err = caught;
     }
@@ -909,7 +803,7 @@ test('P7 非字符串 / 缺字段 / 空 body ⇒ 400 validation_failed + details
     assert.equal(err.code, 'validation_failed', `${label}：一律复用既有错误码`);
     assert.equal(err.details.field, 'text', `${label}：details.field 必须是 text`);
     assert.equal(pool.statements.length, 0, `${label}：一条语句都不该发（不落库）`);
-    assert.equal(pool.row.agents_md_addendum, '旧', `${label}：旧值仍在`);
+    assert.equal(pool.row.title_prompt, '旧', `${label}：旧值仍在`);
   }
 
   // 空 body（`{}`）与 body 不是对象
@@ -952,14 +846,12 @@ test('P9 各自守各自面：portal 的注入上限是 token，runner 的是字
   // 261214-30（评审 MINOR③）：覆写那一格的字节上限退役（唯一上限是 token 闸）⇒ 字段表里 maxBytes=null。
   assert.equal(OVERRIDE_MAX_BYTES, 16 * 1024, '常量还在（老引用不炸），但字段表已不再用它当闸');
   assert.equal(PROMPT_FIELDS.agentsMd.maxBytes, null, '覆写格的字节上限退役：只有 token 闸');
-  assert.equal(ADDENDUM_MAX_BYTES, 8192);
   assert.equal(TITLE_PROMPT_MAX_BYTES, 2000);
   assert.equal(COACH_JUDGE_PROMPT_MAX_BYTES, 4000, '教练判官 system 写侧上限 = 4000');
   // 字段表与契约 §4 那张表逐格对齐（加格子必须同时登记上限与是否入队）
   assert.deepEqual(
     Object.entries(PROMPT_FIELDS).map(([k, v]) => [k, v.column, v.maxBytes, v.materialize]),
     [
-      ['addendum', 'agents_md_addendum', 8192, true],
       ['agentsMd', 'agents_md_override', null, true],
       ['titlePrompt', 'title_prompt', 2000, false],
       ['coachJudgePrompt', 'coach_judge_prompt', 4000, false],
@@ -1020,16 +912,16 @@ test('P8 保存：写 platform_prompts 与审计在同一次 pool.query 里（�
   assert.equal(titlePool.audit.length, 2, '每次保存恰好一条审计，不多写');
   assert.equal(countOf(titlePool).saves, 2, '两次保存 = 两条写语句（一条都不能多）');
 
-  // —— 路径②：`agents_md_addendum`（预读 + 写 + 列 FDE + 每台两条入队）——
+  // —— 路径②：`agents_md_override`（写 + 列 FDE + 每台两条入队）——
   const addPool = new PromptsFakePool({ fdes: ['f1', 'f2'] });
-  const savedAdd = await updatePlatformPrompts({ pool: addPool, field: 'addendum', text: '新约定', actorId: ACTOR });
+  const savedAdd = await updatePlatformPrompts({ pool: addPool, field: 'agentsMd', text: '新约定', actorId: ACTOR });
   assertSameStatement(addPool);
   assert.deepEqual(countOf(addPool), {
     saves: 1, audits: 1, preReads: 0, fdeList: 1, revisions: 2, outbox: 2, total: 6, auditRows: 1,
   }, '261214-30：预读退役（闸只看本次写入值）⇒ 写 1 + 列 FDE 1 + 每台 2×2 入队 = 6 条');
   assert.equal(savedAdd.materializeEnqueued, 2);
 
-  // —— 路径③：`agents_md_override`（同一条路径，0 台启用中的工位 ⇒ 入队那四条不该存在）——
+  // —— 路径③：`agents_md_override` 0 台启用中的工位 ⇒ 入队那四条不该存在 ——
   const ovrPool = new PromptsFakePool();
   const savedOvr = await updatePlatformPrompts({ pool: ovrPool, field: 'agentsMd', text: '# 整段覆写', actorId: ACTOR });
   assertSameStatement(ovrPool);
@@ -1041,14 +933,14 @@ test('P8 保存：写 platform_prompts 与审计在同一次 pool.query 里（�
 
 test('P8b 审计写不进去 ⇒ 整条语句失败而设置一格没变（语句级原子）', async () => {
   const pool = new PromptsFakePool({
-    row: { agents_md_addendum: '旧', agents_md_override: '', title_prompt: '' }, failAudit: true,
+    row: { agents_md_override: '', title_prompt: '旧' }, failAudit: true,
   });
   await assert.rejects(
-    () => updatePlatformPrompts({ pool, field: 'addendum', text: '新', actorId: ACTOR }),
+    () => updatePlatformPrompts({ pool, field: 'titlePrompt', text: '新', actorId: ACTOR }),
     (e) => e.code === 'internal' && e.httpStatus === 500,
     '审计失败要报 500，不许静默回 200',
   );
-  assert.equal(pool.row.agents_md_addendum, '旧', '设置没被改（这正是"一条语句"存在的理由）');
+  assert.equal(pool.row.title_prompt, '旧', '设置没被改（这正是"一条语句"存在的理由）');
 });
 
 test('P15 保存炸在驱动手里 ⇒ 500 的 message 是静态串（表名/约束名不外泄），细节只进服务端日志', async () => {
@@ -1056,10 +948,10 @@ test('P15 保存炸在驱动手里 ⇒ 500 的 message 是静态串（表名/约
   // 把 `err.message` 原样 `sendJson` 出去的 ⇒ 拼进响应就等于把 schema 形状送给浏览器（评审 R6）。
   // 先例：`upload-settings.js` 那两条 `internal` 用的都是静态串。
   const driverMsg = 'insert or update on table "platform_prompts" violates '
-    + 'check constraint "platform_prompts_agents_md_addendum_len"';
+    + 'check constraint "platform_prompts_title_prompt_len"';
   const { log, warns } = captureLog();
   const pool = new PromptsFakePool({ row: SEEDED_ROW(), failSaveWith: new Error(driverMsg) });
-  const err = await updatePlatformPrompts({ pool, field: 'addendum', text: '新约定', actorId: ACTOR, log })
+  const err = await updatePlatformPrompts({ pool, field: 'titlePrompt', text: '新约定', actorId: ACTOR, log })
     .then(() => null, (e) => e);
   assert.ok(err instanceof Error && err.code === 'internal' && err.httpStatus === 500,
     `必须仍是 500 internal，实际 ${err?.code}/${err?.httpStatus}`);
@@ -1074,7 +966,7 @@ test('P15 保存炸在驱动手里 ⇒ 500 的 message 是静态串（表名/约
   const s = await startAdmin({ poolOpts: { failSaveWith: new Error(driverMsg) } });
   try {
     const got = await readResp(await call(s, {
-      path: '/api/admin/prompts/addendum', method: 'PUT', body: { text: '新约定' },
+      path: '/api/admin/prompts/title-prompt', method: 'PUT', body: { text: '新约定' },
     }));
     assert.equal(got.status, 500, `驱动失败必须 500；实际 ${got.status} ${got.text}`);
     assert.equal(got.json.error.code, 'internal', '不新增错误码（契约 §6）');
@@ -1093,14 +985,14 @@ test('P15 保存炸在驱动手里 ⇒ 500 的 message 是静态串（表名/约
 
 /** 迁移 0043 种下的那一行：三列都是 DEFAULT `''`（= 跟随内置）。 */
 const SEEDED_ROW = () => ({
-  agents_md_addendum: '', agents_md_override: '', title_prompt: '', updated_at: null, updated_by: null,
+  agents_md_override: '', title_prompt: '', updated_at: null, updated_by: null,
 });
 
 const saveAudit = (pool) => pool.audit.map((r) => JSON.parse(r.details));
 
 test('P12a 同字段并发首写（已种行）⇒ 后落笔那条的 previous_* 是前一条的正文，不是空串', async () => {
   const texts = ['第一版平台约定', '第二版平台约定'];
-  const run = (pool) => Promise.all(texts.map((text) => updatePlatformPrompts({ pool, field: 'addendum', text, actorId: ACTOR })));
+  const run = (pool) => Promise.all(texts.map((text) => updatePlatformPrompts({ pool, field: 'titlePrompt', text, actorId: ACTOR })));
 
   const pool = new PromptsFakePool({ row: SEEDED_ROW(), concurrent: 2 });
   const saved = await run(pool);
@@ -1120,7 +1012,7 @@ test('P12a 同字段并发首写（已种行）⇒ 后落笔那条的 previous_*
   assert.equal(audits[1].previous_bytes, bytes(textOf(audits[1].previous_sha256)),
     'previous_bytes 与 previous_sha256 得说同一件事');
   // 不假设谁先谁后：只要求「库里那份 = 后落笔那一条写的」。
-  assert.equal(sha(pool.row.agents_md_addendum), audits[1].text_sha256, '最后一笔赢，但绝不赢在空串上');
+  assert.equal(sha(pool.row.title_prompt), audits[1].text_sha256, '最后一笔赢，但绝不赢在空串上');
 
   // ★ 反向自证：同一个假池、同一对输入，把种子行拿掉（= 未种行的旧形态）⇒ 病必须复现得出来。
   //   复现不出来才真正可怕：那意味着上面那条绿是假池太宽松给的，不是种行给的。
@@ -1134,28 +1026,28 @@ test('P12a 同字段并发首写（已种行）⇒ 后落笔那条的 previous_*
 
 test('P12b 跨字段并发首写（已种行）⇒ 两格都在，先写那一格没被后一条刷成空', async () => {
   const run = (pool) => Promise.all([
-    updatePlatformPrompts({ pool, field: 'addendum', text: 'A：平台补充约定', actorId: ACTOR }),
+    updatePlatformPrompts({ pool, field: 'agentsMd', text: 'A：平台补充约定', actorId: ACTOR }),
     updatePlatformPrompts({ pool, field: 'titlePrompt', text: 'B：只用一句中文标题。', actorId: ACTOR }),
   ]);
 
   const pool = new PromptsFakePool({ row: SEEDED_ROW(), concurrent: 2 });
   await run(pool);
-  assert.equal(pool.row.agents_md_addendum, 'A：平台补充约定', '后写那条不得把别人那一格刷掉');
+  assert.equal(pool.row.agents_md_override, 'A：平台补充约定', '后写那条不得把别人那一格刷掉');
   assert.equal(pool.row.title_prompt, 'B：只用一句中文标题。');
   assert.equal(pool.audit.length, 2, '两格各一条审计');
-  assert.deepEqual(saveAudit(pool).map((d) => d.field).sort(), ['agents_md_addendum', 'title_prompt']);
+  assert.deepEqual(saveAudit(pool).map((d) => d.field).sort(), ['agents_md_override', 'title_prompt']);
 
   // ★ 反向自证（未种行的旧形态）：后一条拿的是空快照 ⇒ 它把先写那一格当「本来就没值」刷掉了。
   const old = new PromptsFakePool({ row: null, concurrent: 2 });
   await run(old);
-  const wiped = ['agents_md_addendum', 'title_prompt'].filter((c) => old.row[c] === '');
+  const wiped = ['agents_md_override', 'title_prompt'].filter((c) => old.row[c] === '');
   assert.equal(wiped.length, 1, `丢更新：两格里必须恰好被刷掉一格（实际 ${JSON.stringify(old.row)}）`);
   assert.equal(saveAudit(old)[1].previous_sha256, sha(''), '跨字段也一样：后一条的 previous_* 记的是空串');
 });
 
 test('P10 入队条数 = 启用中的 FDE 数；入队抛错 ⇒ 保存仍然成功 + materializeEnqueued=0 + warn', async () => {
   const pool = new PromptsFakePool({ fdes: ['f1', 'f2', 'f3'] });
-  const saved = await updatePlatformPrompts({ pool, field: 'addendum', text: '约定', actorId: ACTOR });
+  const saved = await updatePlatformPrompts({ pool, field: 'agentsMd', text: '约定', actorId: ACTOR });
   assert.equal(saved.materializeEnqueued, 3,
     '三台启用中的工位 ⇒ 三条入队（N 的口径 = `enqueueMaterializeForAllFdes` '
     + '列启用中工位的谓词 `fde_name IS NOT NULL AND status IN ('
@@ -1174,8 +1066,8 @@ test('P10 入队条数 = 启用中的 FDE 数；入队抛错 ⇒ 保存仍然成
   // 入队抛错：保存**仍然成功**（设置本身就是真相，入队只是通知）
   const { log, warns } = captureLog();
   const badPool = new PromptsFakePool({ fdes: ['f1', 'f2'], failEnqueue: true });
-  const saved2 = await updatePlatformPrompts({ pool: badPool, field: 'addendum', text: '约定', actorId: ACTOR, log });
-  assert.equal(saved2.prompts.addendum.text, '约定', '保存已成功');
+  const saved2 = await updatePlatformPrompts({ pool: badPool, field: 'agentsMd', text: '约定', actorId: ACTOR, log });
+  assert.equal(saved2.prompts.agentsMd.override, '约定', '保存已成功');
   assert.equal(saved2.materializeEnqueued, 0, '=0 ⇒ 页面要说「已保存，但物化未通知」');
   assert.ok(warns.length >= 1, '必须留 warn（否则运维以为已经通知过了）');
   assert.match(warns.join('\n'), /物化|重建/, 'warn 要说清后果（等全量重建才收敛）');
@@ -1299,12 +1191,12 @@ async function readResp(res) {
 test('P7b HTTP：空 body / 非字符串 ⇒ 400 validation_failed + details.field=text；表不存在也回 200', async () => {
   const s = await startAdmin();
   try {
-    const empty = await readResp(await call(s, { path: '/api/admin/prompts/addendum', method: 'PUT', body: {} }));
+    const empty = await readResp(await call(s, { path: '/api/admin/prompts/title-prompt', method: 'PUT', body: {} }));
     assert.equal(empty.status, 400, `空 body 必须 400；实际 ${empty.status} ${empty.text}`);
     assert.equal(empty.json.error.code, 'validation_failed', '不新增错误码（契约 §6）');
     assert.equal(empty.json.error.details.field, 'text');
 
-    const number = await readResp(await call(s, { path: '/api/admin/prompts/addendum', method: 'PUT', body: { text: 42 } }));
+    const number = await readResp(await call(s, { path: '/api/admin/prompts/title-prompt', method: 'PUT', body: { text: 42 } }));
     assert.equal(number.status, 400);
     assert.equal(number.json.error.details.field, 'text');
 
@@ -1314,7 +1206,7 @@ test('P7b HTTP：空 body / 非字符串 ⇒ 400 validation_failed + details.fie
     assert.equal(nul.json.error.details.field, 'text');
 
     // 体不是对象
-    const notObj = await readResp(await call(s, { path: '/api/admin/prompts/addendum', method: 'PUT', body: '"just a string"' }));
+    const notObj = await readResp(await call(s, { path: '/api/admin/prompts/title-prompt', method: 'PUT', body: '"just a string"' }));
     assert.equal(notObj.status, 400);
     assert.equal(notObj.json.error.details.field, 'body');
 
@@ -1335,9 +1227,8 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     const get = await readResp(await call(s, { path: '/api/admin/prompts' }));
     assert.equal(get.status, 200);
     assert.deepEqual(Object.keys(get.json).sort(), [
-      'addendum', 'agentsMd', 'coachJudgePrompt', 'readonly', 'reason', 'titlePrompt', 'updatedAt', 'updatedBy',
+      'agentsMd', 'coachJudgePrompt', 'readonly', 'reason', 'titlePrompt', 'updatedAt', 'updatedBy',
     ], 'GET DTO 的键集（多一个键就得让前端切片 B 一起知道）');
-    assert.deepEqual(Object.keys(get.json.addendum).sort(), ['bytes', 'isDefault', 'maxBytes', 'text']);
     assert.deepEqual(Object.keys(get.json.agentsMd).sort(), [
       // 工单 261214-21：`body` = 会被注入的那份正文；`defaultBody` = 代码里的内置正文。
       // #1153：`bodyTokens` / `templateTokens` / `renderedLimitTokens` 是 token 口径的展示与上限。
@@ -1364,13 +1255,12 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     assert.equal(again.json.agentsMd.effectiveText, get.json.agentsMd.effectiveText, '两次读逐字节相同（零动态量）');
 
     const put = await readResp(await call(s, {
-      path: '/api/admin/prompts/addendum', method: 'PUT', body: { text: '- 收工前跑 smoke。' },
+      path: '/api/admin/prompts/agents-md', method: 'PUT', body: { text: '# 收工前跑 smoke。' },
     }));
     assert.equal(put.status, 200, `保存必须 200；实际 ${put.status} ${put.text}`);
-    assert.equal(put.json.addendum.text, '- 收工前跑 smoke。', '响应出自 RETURNING，不是回显输入');
-    assert.equal(put.json.addendum.bytes, bytes('- 收工前跑 smoke。'));
+    assert.equal(put.json.agentsMd.override, '# 收工前跑 smoke。', '响应出自 RETURNING，不是回显输入');
     assert.equal(put.json.materializeEnqueued, 2, '两台启用中的 FDE ⇒ 2');
-    assert.ok(put.json.agentsMd.effectiveText.includes('## 平台补充约定'), 'PUT 响应就是**完整** GET DTO');
+    assert.ok(put.json.agentsMd.effectiveText.startsWith('# 收工前跑 smoke。'), 'PUT 响应就是**完整** GET DTO');
     assert.equal(put.json.updatedAt, '2026-11-16T09:00:00.000Z');
     assert.equal(s.pool.audit.length, 1, 'http.js 不得再补一笔 auth.audit ⇒ 审计恰好 1 条');
 
@@ -1383,7 +1273,7 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     assert.equal(over.json.error.details.render_limit_tokens, AGENTS_MD_INJECT_MAX_TOKENS);
     assert.ok(over.json.error.details.rendered_tokens > AGENTS_MD_INJECT_MAX_TOKENS,
       'details.rendered_tokens 是本次注入正文的 token 数（> 上限）');
-    assert.equal(s.pool.prompts.row.agents_md_override, '', '超限不落库');
+    assert.equal(s.pool.prompts.row.agents_md_override, '# 收工前跑 smoke。', '超限不落库（前一次成功保存的值不变）');
 
     // 鉴权与路由：非管理员 403、方法不对 405（零新错误码）
     const forbidden = await readResp(await call(s, { path: '/api/admin/prompts', login: 'alice' }));
@@ -1405,14 +1295,14 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
 //   key = 操作者 + 端点（换端点 / 换操作者互不影响）；反向自证见下一条 `P16b`。
 // ---------------------------------------------------------------------------
 
-test('#664P16 三条 PUT 各自独立限流：同端点第 4 次成功保存 ⇒ 429；换端点/换操作者不受影响', async () => {
+test('#664P16 两条 PUT 各自独立限流：同端点第 4 次成功保存 ⇒ 429；换端点/换操作者不受影响', async () => {
   const s = await startAdmin({
     rateLimit: { maxFailures: 3, windowMs: 60_000, blockMs: 60_000, maxEntries: 100 },
   });
   try {
-    // 三条端点逐个打满：前 3 次 200、第 4 次 429。key 含端点 slug ⇒ 三条互不影响
-    // ⇒ 若 key 只按操作者，后两条端点会在 addendum 已封后直接 429（这里前 3 次仍 200 ⇒ 键含端点）。
-    for (const slug of ['addendum', 'agents-md', 'title-prompt']) {
+    // 两条端点逐个打满：前 3 次 200、第 4 次 429。key 含端点 slug ⇒ 两条互不影响
+    // ⇒ 若 key 只按操作者，后一条端点会在 agents-md 已封后直接 429（这里前 3 次仍 200 ⇒ 键含端点）。
+    for (const slug of ['agents-md', 'title-prompt']) {
       for (let i = 0; i < 3; i += 1) {
         const ok = await readResp(await call(s, {
           path: `/api/admin/prompts/${slug}`, method: 'PUT', body: { text: `约定-${slug}-${i}` },
@@ -1430,18 +1320,18 @@ test('#664P16 三条 PUT 各自独立限流：同端点第 4 次成功保存 ⇒
       assert.ok(Number(res.headers.get('retry-after')) > 0,
         `端点 ${slug} 的 429 必须带正数 Retry-After 头`);
     }
-    // key 含操作者：root 已把三条都打到封禁，另一管理员 root2 保存 addendum 仍应 200。
+    // key 含操作者：root 已把两条都打到封禁，另一管理员 root2 保存 agents-md 仍应 200。
     const other = await readResp(await call(s, {
-      path: '/api/admin/prompts/addendum', method: 'PUT', body: { text: '另一个管理员' }, login: 'root2',
+      path: '/api/admin/prompts/agents-md', method: 'PUT', body: { text: '另一个管理员' }, login: 'root2',
     }));
     assert.equal(other.status, 200,
-      `限流 key 含操作者：root 已被封，root2 保存 addendum 仍应 200；实际 ${other.status} ${other.text}`);
+      `限流 key 含操作者：root 已被封，root2 保存 agents-md 仍应 200；实际 ${other.status} ${other.text}`);
   } finally {
     await s.close();
   }
 });
 
-test('#664P16b 反向自证：把限流器摘掉（阈值放到 1000）⇒ 三条端点连打 6 次全 200、绝不 429', async () => {
+test('#664P16b 反向自证：把限流器摘掉（阈值放到 1000）⇒ 两条端点连打 6 次全 200、绝不 429', async () => {
   // 把阈值放到一个管理员不可能达到的值 ⇒ 等于摘掉限流器。三条端点连打都回 200、
   // 一个 429 也没 ⇒ 上一格（P16）那个 429 确实是限流器造的（而不是假池 / 别的闸），且每个端点都挂了它。
   // 反向自证：把 `http.js` 里某个端点的限流闸摘掉，P16 那条带 `端点 <slug>` 的断言必红并点名该端点。
@@ -1449,7 +1339,7 @@ test('#664P16b 反向自证：把限流器摘掉（阈值放到 1000）⇒ 三�
     rateLimit: { maxFailures: 1000, windowMs: 60_000, blockMs: 60_000, maxEntries: 100 },
   });
   try {
-    for (const slug of ['addendum', 'agents-md', 'title-prompt']) {
+    for (const slug of ['agents-md', 'title-prompt']) {
       for (let i = 0; i < 6; i += 1) {
         const r = await readResp(await call(s, {
           path: `/api/admin/prompts/${slug}`, method: 'PUT', body: { text: `连点-${slug}-${i}` },
@@ -1821,7 +1711,7 @@ test('D1 两头说法：env 旋钮登记进 env.md 与 .env.example，端点与 
   const section = apiSectionOf(apiDoc, '4.19');
   // ① 端点表（文档开头那张清单）与 §4.19 都得写四条路径。
   for (const route of [
-    'GET /api/admin/prompts', 'PUT /api/admin/prompts/addendum',
+    'GET /api/admin/prompts',
     'PUT /api/admin/prompts/agents-md', 'PUT /api/admin/prompts/title-prompt',
   ]) {
     assert.ok(apiDoc.includes(route), `端点清单缺 ${route}`);
@@ -2024,7 +1914,7 @@ import { test as test1008b } from 'node:test';
 import assert1008 from 'node:assert/strict';
 
 test1008b('#1008-M3 toPlatformPromptsDto(locale=en) ⇒ 内置那份是英文', () => {
-  const resolved = { addendum: '', override: '', titlePrompt: '' };
+  const resolved = { override: '', titlePrompt: '' };
   const en = PP1008.toPlatformPromptsDto({ resolved, row: null, locale: 'en' });
   const zh = PP1008.toPlatformPromptsDto({ resolved, row: null });
   assert1008.equal(en.titlePrompt.defaultText, TITLE_SYSTEM_PROMPT_EN);
