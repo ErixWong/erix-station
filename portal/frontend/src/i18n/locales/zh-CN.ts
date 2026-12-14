@@ -1982,6 +1982,13 @@ export const zhCN = {
     fileUploadUnknown: '未知（该账号的开关未能读取，刷新后重试）—— 未知不等于已关闭，所以保存暂时禁用。',
     fileUploadSaved: '文件上传设置已保存。',
     saveFileUpload: '保存文件上传设置',
+    // issue #1163（Milestone A）：按用户「外网访问」开关（迁移 0059，默认 true = 今天的现状）。
+    internetAccessSection: '外网访问',
+    internetAccessHint: '控制该用户的工作台能不能访问外网。勾上 = 允许访问外网；取消 = 只允许内网。默认允许，与今天的行为一致；关闭后由平台宿主防火墙按该用户的子网执行（后续里程碑落地）。',
+    internetAccessEnabledLabel: '允许访问外网',
+    internetAccessEnabledHint: '关闭后该用户只允许访问内网（由平台宿主防火墙按该用户的 FDE 子网生效）。停用后重新开户会回到默认值「允许」，权限不跨任期继承。',
+    internetAccessSaved: '外网访问设置已保存。',
+    saveInternetAccess: '保存外网访问设置',
       sectionTitle: 'FDE 用户',
       emptyUsers: '暂无用户。',
       noFdeName: '无 fde_name',

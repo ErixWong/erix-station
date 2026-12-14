@@ -153,6 +153,9 @@ class AdminPool extends FakePool {
           id: user.id, login: user.login, display_name: user.display_name ?? null,
           email: user.email ?? null, mail_otp_enabled: user.mail_otp_enabled ?? false,
           file_upload_enabled: user.file_upload_enabled ?? false, totp_login_enabled: user.totp_login_enabled ?? false,
+          // issue #1163（迁移 0059）：SELECT 里写了这一列才回（同 `file_upload_enabled` 口径）；
+          // 真库该列的 DEFAULT 是 **true** ⇒ fake 的诚实兼平值是 true，不是 false。
+          ...(sql.includes('internet_access_enabled') ? { internet_access_enabled: user.internet_access_enabled ?? true } : {}),
           role: user.role ?? null, fde_name: user.fde_name ?? null, status: user.status ?? 'active', locale: user.locale ?? null,
         }] : [],
       };
@@ -208,6 +211,9 @@ class AdminPool extends FakePool {
         // #472 片 A：重激活的上传开关**同样按 SQL 文本落**（SQL 里没写 `file_upload_enabled = false`
         // 就保持原值——即「没写零就会继承旧权限」这个缺陷在 fake 里是真的能重现的，不是被兼平了）。
         ...(new RegExp(`file_upload_enabled\\s*=\\s*false\\b`).test(sql) ? { file_upload_enabled: false } : {}),
+        // issue #1163（迁移 0059）：「外网访问」**同样按 SQL 文本落**：写了 `internet_access_enabled = true`
+        // 才置回；没写就继承旧值 ⇒「权限跨任期继承」这个缺陷在 fake 里能真重现，不是被兼平了。
+        ...(new RegExp('internet_access_enabled\\s*=\\s*true\\b').test(sql) ? { internet_access_enabled: true } : {}),
       });
       return {
         rows: [{
@@ -216,6 +222,8 @@ class AdminPool extends FakePool {
           created_at: user.created_at, totp_enabled: user.totp_secret != null,
           //  RETURNING 里写了这一列才回（fake 不好心兼平，见 FakePool.projectFileUpload 同一口径）。
           ...(/RETURNING[^)]*\bfile_upload_enabled\b/i.test(sql) ? { file_upload_enabled: user.file_upload_enabled === true } : {}),
+          ...(new RegExp('RETURNING[^)]*\\binternet_access_enabled\\b', 'i').test(sql)
+            ? { internet_access_enabled: (user.internet_access_enabled ?? true) === true } : {}),
         }],
       };
     }
@@ -252,7 +260,7 @@ class AdminPool extends FakePool {
         return match ? params[Number(match[1]) - 1] : undefined;
       };
       // 2026-11-06：email 也在这条 SET 里（可改可清）；fake 按 SQL 的列清单走，不自己另写一套。
-      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled', 'mail_otp_enabled', 'totp_login_enabled', 'locale']) {
+      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled', 'mail_otp_enabled', 'totp_login_enabled', 'internet_access_enabled', 'locale']) {
         const value = field(name);
         if (value !== undefined) user[name] = value;
       }
@@ -291,6 +299,9 @@ class AdminPool extends FakePool {
           ...(/RETURNING[^)]*\bfile_upload_enabled\b/i.test(sql)
             ? { file_upload_enabled: user.file_upload_enabled === true }
             : {}),
+          ...(/RETURNING[^)]*\binternet_access_enabled\b/i.test(sql)
+            ? { internet_access_enabled: (user.internet_access_enabled ?? true) === true }
+            : {}),
         }],
       };
     }
@@ -321,6 +332,9 @@ class AdminPool extends FakePool {
             // #472：`enrollUserTotp` 的 RETURNING 里写了这一列才回。
             ...(/RETURNING[^)]*\bfile_upload_enabled\b/i.test(sql)
               ? { file_upload_enabled: user.file_upload_enabled === true }
+              : {}),
+            ...(/RETURNING[^)]*\binternet_access_enabled\b/i.test(sql)
+              ? { internet_access_enabled: (user.internet_access_enabled ?? true) === true }
               : {}),
           }],
         };
@@ -432,6 +446,14 @@ class AdminPool extends FakePool {
         // #255：旗标按 SQL 说的做——INSERT 的列清单里有这一列且 VALUES 对应位是 true 才置；
         // 删掉列 ⇒ false（与真库 DEFAULT 一致），fake 不自己另写一套判定。
         must_change_password: insertSetsMustChange(sql),
+        // issue #1163（迁移 0059）：INSERT 的列清单里没有 `internet_access_enabled` ⇒ 吃库默认值 **true**。
+        // 不写死 true：列一旦被人写进 INSERT 就按参数位取，否则「默认 true」会被 fake 掩盖。
+        internet_access_enabled: (() => {
+          const cols = /INSERT INTO users \(([^)]*)\)/i.exec(sql)?.[1] ?? '';
+          if (!/\binternet_access_enabled\b/i.test(cols)) return true;
+          const idx = cols.split(',').map((c) => c.trim().toLowerCase()).indexOf('internet_access_enabled');
+          return params[idx];
+        })(),
       };
       this.users.push(row);
       // #986 片 A3：事务里的用户 INSERT 记一条撤销 ⇒ ROLLBACK 真把用户撤掉，使「审计 INSERT 失败
@@ -455,6 +477,9 @@ class AdminPool extends FakePool {
           ...(/RETURNING[^)]*\bfile_upload_enabled\b/i.test(sql)
             ? { file_upload_enabled: row.file_upload_enabled === true }
             : {}),
+          ...(/RETURNING[^)]*\binternet_access_enabled\b/i.test(sql)
+            ? { internet_access_enabled: row.internet_access_enabled === true }
+            : {}),
         }],
       };
     }
@@ -462,6 +487,7 @@ class AdminPool extends FakePool {
     if (sql.includes('FROM users') && sql.includes('LEFT JOIN')) {
       const listHasEmail = /SELECT[^`]*users\.email/.test(sql);
       const listHasFileUpload = /SELECT[^`]*users\.file_upload_enabled/.test(sql);
+      const listHasInternetAccess = /SELECT[^`]*users\.internet_access_enabled/.test(sql);
       const rows = this.users.map((u) => ({
         id: u.id, login: u.login, display_name: u.display_name,
         ...(listHasEmail ? { email: u.email ?? null } : {}), role: u.role,
@@ -482,6 +508,8 @@ class AdminPool extends FakePool {
         workspace_purge_after: this.offboardings.find((entry) => entry.fde_id === u.id)?.workspace_purge_after ?? null,
         // #472：SELECT 里写了 `users.file_upload_enabled` 才回这一列。
         ...(listHasFileUpload ? { file_upload_enabled: u.file_upload_enabled === true } : {}),
+        // issue #1163：SELECT 里写了 `users.internet_access_enabled` 才回这一列；默认 true（迁移 0059 的 DEFAULT）。
+        ...(listHasInternetAccess ? { internet_access_enabled: (u.internet_access_enabled ?? true) === true } : {}),
       }));
       return { rows };
     }
@@ -1780,6 +1808,126 @@ test('#472 开户（POST /api/admin/users）不接受 file_upload_enabled：新�
     assert.equal(againBody.reactivated, true);
     assert.equal(againBody.user.file_upload_enabled, false, 'DTO 必须报 false');
     assert.equal(pool.users.find((u) => u.id === againBody.user.id).file_upload_enabled, false, '库里必须被清零');
+  } finally {
+    await close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」`users.internet_access_enabled`（迁移 0059）。
+// 口径：默认 true（= 今天的现状）；只有 PATCH 能改；非布尔当场 400 并点名 field；
+// 开户不吃该入参（新建吃 DEFAULT true）；重新开户显式置回 true（权限不跨任期继承）。
+// ---------------------------------------------------------------------------
+test('#1163 管理台 PATCH internet_access_enabled ⇒ 200 且 DTO/库里一致（默认 true，关与开都落库）', async () => {
+  const { base, cookie, pool, close } = await startAdminServer();
+  const patch = (body) => fetch(`${base}/api/admin/users/${FDE_USER.id}`, {
+    method: 'PATCH', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  try {
+    // 存量行（库里没写这一列）⇒ DTO 报 true：迁移 0059 的 DEFAULT true，零回填零行为变化。
+    const list0 = await (await fetch(`${base}/api/admin/users`, { headers: { cookie } })).json();
+    assert.equal(list0.items.find((u) => u.id === FDE_USER.id).internet_access_enabled, true,
+      '列表 DTO 必须带这一键且为 true（SELECT 漏列 ⇒ 这里是 false，不是缺键）');
+
+    const off = await patch({ internet_access_enabled: false });
+    assert.equal(off.status, 200, await off.clone().text());
+    assert.equal((await off.json()).user.internet_access_enabled, false, 'DTO 必须回读 false');
+    assert.equal(pool.users.find((u) => u.id === FDE_USER.id).internet_access_enabled, false, '库里也要是 false');
+
+    const list = await (await fetch(`${base}/api/admin/users`, { headers: { cookie } })).json();
+    assert.equal(list.items.find((u) => u.id === FDE_USER.id).internet_access_enabled, false, '列表要反改后的值');
+
+    const on = await patch({ internet_access_enabled: true });
+    assert.equal(on.status, 200);
+    assert.equal((await on.json()).user.internet_access_enabled, true);
+    assert.equal(pool.users.find((u) => u.id === FDE_USER.id).internet_access_enabled, true);
+  } finally {
+    await close();
+  }
+});
+
+test('#1163 管理台 PATCH 非布尔 internet_access_enabled ⇒ 400 validation_failed + details.field', async () => {
+  const { base, cookie, pool, close } = await startAdminServer();
+  try {
+    for (const bad of ['true', 1, null]) {
+      const res = await fetch(`${base}/api/admin/users/${FDE_USER.id}`, {
+        method: 'PATCH', headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ internet_access_enabled: bad }),
+      });
+      assert.equal(res.status, 400, `${JSON.stringify(bad)} 必须 400`);
+      const body = await res.json();
+      assert.equal(body.error.code, 'validation_failed');
+      assert.equal(body.error.details.field, 'internet_access_enabled', '必须点名是哪一格');
+      assert.equal(pool.users.find((u) => u.id === FDE_USER.id).internet_access_enabled ?? true, true,
+        '被拒的载荷不许落库');
+    }
+  } finally {
+    await close();
+  }
+});
+
+test('#1163 开户（POST /api/admin/users）不接受 internet_access_enabled：新建吃 DEFAULT true；重激活显式置回 true', async () => {
+  const { base, cookie, pool, close } = await startAdminServer();
+  try {
+    const res = await fetch(`${base}/api/admin/users`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        login: 'finn', display_name: 'Finn', password: 'secret-pass-1',
+        email: 'finn@example.test', fde_name: 'finn', internet_access_enabled: false,
+        git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM,
+      }),
+    });
+    assert.equal(res.status, 201, await res.clone().text());
+    const body = await res.json();
+    assert.equal(body.user.internet_access_enabled, true, '开户入参被忽略 ⇒ 新建吃 DEFAULT true');
+    assert.equal(pool.users.find((u) => u.id === body.user.id).internet_access_enabled, true, '库里也必须是 true');
+
+    // 曾关掉外网 → 停用 → 重新开户：不得继承旧任期（重激活分支必须显式置 true）。
+    await fetch(`${base}/api/admin/users/${body.user.id}`, {
+      method: 'PATCH', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ internet_access_enabled: false }),
+    });
+    assert.equal(pool.users.find((u) => u.id === body.user.id).internet_access_enabled, false, '前置条件：已关掉');
+    await fetch(`${base}/api/admin/users/${body.user.id}`, {
+      method: 'PATCH', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'disabled' }),
+    });
+    const again = await fetch(`${base}/api/admin/users`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        login: 'finn', display_name: 'Finn', password: 'secret-pass-2',
+        email: 'finn@example.test', fde_name: 'finn',
+        git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM,
+      }),
+    });
+    assert.equal(again.status, 201, await again.clone().text());
+    const againBody = await again.json();
+    assert.equal(againBody.reactivated, true);
+    assert.equal(againBody.user.internet_access_enabled, true, 'DTO 必须报 true（不跨任期继承）');
+    assert.equal(pool.users.find((u) => u.id === againBody.user.id).internet_access_enabled, true,
+      '库里必须被置回 true');
+  } finally {
+    await close();
+  }
+});
+
+test('#1163 safeUser 生产点逐个钉：listUsers / updateUser / createUser / enrollUserTotp 的 DTO 都带 internet_access_enabled', async () => {
+  const { base, cookie, close } = await startAdminServer();
+  try {
+    const list = await (await fetch(`${base}/api/admin/users`, { headers: { cookie } })).json();
+    for (const item of list.items) {
+      assert.equal(typeof item.internet_access_enabled, 'boolean', `listUsers 的 SELECT 漏列 ⇒ ${item.login} 缺键`);
+    }
+    const patched = await (await fetch(`${base}/api/admin/users/${FDE_USER.id}`, {
+      method: 'PATCH', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ internet_access_enabled: false }),
+    })).json();
+    assert.equal(patched.user.internet_access_enabled, false, 'updateUser 的 RETURNING 漏列 ⇒ 这里是 true');
+    const enrolled = await (await fetch(`${base}/api/admin/users/${FDE_USER.id}/totp-enroll`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+    })).json();
+    assert.equal(enrolled.user.internet_access_enabled, false,
+      'enrollUserTotp 的 RETURNING 漏列 ⇒ 这里是 true（列清单逐个钉）');
   } finally {
     await close();
   }

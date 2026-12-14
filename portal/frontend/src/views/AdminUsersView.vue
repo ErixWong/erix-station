@@ -49,6 +49,12 @@ const editForm = reactive({
   // 不是 false。未知 ⇒ 勾选框与保存都禁用并显示「未知」（评审 blocker 3：把缺键折叠成 false
   // 会让管理员看到「已关闭」这个**服务端未曾证实的事实**，并在一次保存里替用户改掉它）。
   file_upload_enabled: null as boolean | null,
+  // issue #1163（Milestone A，迁移 0059）：per-user「外网访问」开关。**两态**（不是 file_upload 那种三态）：
+  // 后端 `safeUser` 的每个生产点都已补上这一列 ⇒ 恒带键，缺键只可能是旧后端/部分响应；`=== true` 把缺键
+  // 读成「未勾」（保守读法）。本里程碑没有任何执行方读这一位，所以误提交不会断网——不象 file_upload
+  // 当年有 403 闸门（那是评审 blocker 3 要防的「把未知当已关闭，并在一次保存里替用户改掉它」）。
+  // 建真实防火墙那一批（Milestone B）若需要，可改成与 file_upload 同形的三态。
+  internet_access_enabled: false,
   // #828：默认语言三档。`null` = 跟随浏览器（也是表单默认值），`'zh-CN'` / `'en'` = 显式选定。
   // 底层直接存真值（而非 `'auto'` 哨兵），提交时 `null` 原样发 `null`。
   locale: null as string | null,
@@ -86,6 +92,10 @@ const fileUploadDraft = computed<boolean>({
   get: () => editForm.file_upload_enabled === true,
   set: (value) => { editForm.file_upload_enabled = value === true; },
 });
+// issue #1163（Milestone A）：「外网访问」开关的独立 busy/反馈（同样不共用 profile 的，避免串格）。
+const internetAccessBusy = ref(false);
+const internetAccessError = ref('');
+const internetAccessMessage = ref('');
 
 const editUser = computed(() =>
   admin.users.find((user) => user.id === editUserId.value) ?? null,
@@ -334,6 +344,8 @@ function clearSectionFeedback() {
   mfaMessage.value = '';
   fileUploadError.value = '';
   fileUploadMessage.value = '';
+  internetAccessError.value = '';
+  internetAccessMessage.value = '';
 }
 
 function openEditModal(user: AdminUser) {
@@ -351,6 +363,9 @@ function openEditModal(user: AdminUser) {
   // #472：三态读取 —— 只有拿到**布尔**才填 true/false，缺键（undefined）一律 `null` = 未知。
   // 这里写 `user.file_upload_enabled === true ? true : false` 就是把「未知」当作「关」，正是评审 blocker 3。
   editForm.file_upload_enabled = typeof user.file_upload_enabled === 'boolean' ? user.file_upload_enabled : null;
+  // issue #1163：与 `totp_login_enabled` 同形（两态）。判据 `=== true`：后端恒带这一键时读出真值；
+  // 缺键（旧后端）落在「未勾」那一侧，而本里程碑无人执行这一位 ⇒ 不会因猜值断网。
+  editForm.internet_access_enabled = user.internet_access_enabled === true;
   editForm.role = user.role;
   editForm.fde_name = user.fde_name ?? '';
   // #828：回显——只认 `'zh-CN'` / `'en'` 两个真值，其余（`null` / 缺键 / 脏值）一律归到「跟随浏览器」（`null`）。
@@ -560,6 +575,33 @@ async function saveFileUpload() {
     fileUploadMessage.value = t('admin.fde.fileUploadSaved');
   } finally {
     fileUploadBusy.value = false;
+  }
+}
+
+// 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」开关（迁移 0059）。与上一块对称：
+// 单独保存、单独反馈。载荷只带这一个字段（同 A-9 口径：夹带别的字段会把另一格的未保存编辑静默提交）。
+// 本里程碑只写这一位到库并经 DTO 回显；真正的执行（宿主防火墙）是后续里程碑。
+async function saveInternetAccess() {
+  const target = editUser.value;
+  if (!target || internetAccessBusy.value) return;
+  internetAccessError.value = '';
+  internetAccessMessage.value = '';
+  internetAccessBusy.value = true;
+  try {
+    const error = await admin.updateUser(target.id, {
+      internet_access_enabled: editForm.internet_access_enabled === true,
+    });
+    if (error) {
+      internetAccessError.value = error;
+      return;
+    }
+    // 同 saveFileUpload：`editUser` 是 computed（跟着 admin.users 走）⇒ 服务端回读后界面自动更新，
+    // 这里再对齐一次本地勾选框，避免「界面开了但服务端没改」的错觉。
+    const fresh = admin.users.find((u) => u.id === target.id);
+    editForm.internet_access_enabled = fresh?.internet_access_enabled === true;
+    internetAccessMessage.value = t('admin.fde.internetAccessSaved');
+  } finally {
+    internetAccessBusy.value = false;
   }
 }
 
@@ -1636,6 +1678,39 @@ onBeforeUnmount(() => {
               class="rounded-md border border-black/20 px-3 py-1.5 text-sm hover:bg-black/5 disabled:opacity-50"
               @click="saveFileUpload"
             >{{ t('admin.fde.saveFileUpload') }}</button>
+          </div>
+        </section>
+
+        <!-- 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」开关（迁移 0059）。
+             勾上 = 允许访问外网（默认，= 今天的现状）；取消 = 只允许内网，由平台宿主防火墙按该用户的
+             FDE 子网执行（后续里程碑）。本里程碑只负责把这一位写进账号并经 DTO 回显。两态：缺键读成
+             「未勾」（理由见 `editForm` 那一块的注释：本位暂无执行方）。 -->
+        <section class="rounded-lg border border-black/10 p-3" data-test="internet-access-section">
+          <h3 class="font-semibold">{{ t('admin.fde.internetAccessSection') }}</h3>
+          <p class="mt-1 text-sm text-black/65">{{ t('admin.fde.internetAccessHint') }}</p>
+          <label class="mt-3 flex items-start gap-2 text-sm">
+            <input
+              v-model="editForm.internet_access_enabled"
+              type="checkbox"
+              data-test="edit-internet-access"
+              :disabled="internetAccessBusy"
+              class="mt-0.5 rounded border-black/20"
+            >
+            <span>
+              {{ t('admin.fde.internetAccessEnabledLabel') }}
+              <span class="block text-xs text-black/50">{{ t('admin.fde.internetAccessEnabledHint') }}</span>
+            </span>
+          </label>
+          <p v-if="internetAccessError" class="syserr mt-2" role="alert">{{ internetAccessError }}</p>
+          <p v-if="internetAccessMessage" class="mt-2 text-sm text-green-700" role="status">{{ internetAccessMessage }}</p>
+          <div class="mt-3 flex justify-end">
+            <button
+              type="button"
+              data-test="save-internet-access"
+              :disabled="internetAccessBusy"
+              class="rounded-md border border-black/20 px-3 py-1.5 text-sm hover:bg-black/5 disabled:opacity-50"
+              @click="saveInternetAccess"
+            >{{ t('admin.fde.saveInternetAccess') }}</button>
           </div>
         </section>
       </section>

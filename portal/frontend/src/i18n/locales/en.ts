@@ -2000,6 +2000,13 @@ export const en = {
     fileUploadUnknown: 'Unknown (this account\'s switch could not be read — reload and retry) — unknown is not "off", so saving stays disabled.',
     fileUploadSaved: 'File upload setting saved.',
     saveFileUpload: 'Save file upload setting',
+    // issue #1163 (Milestone A): per-user "internet access" switch (migration 0059, default true = today's behaviour).
+    internetAccessSection: 'Internet access',
+    internetAccessHint: 'Controls whether this user\'s workspace can reach the external network. Checked = internet access allowed; unchecked = intranet only. The default is allowed, which matches today\'s behaviour; when off, the platform host firewall enforces it on this user\'s subnet (a later milestone).',
+    internetAccessEnabledLabel: 'Allow internet access',
+    internetAccessEnabledHint: 'When off this user may only reach the intranet (enforced by the platform host firewall on that user\'s FDE subnet). Re-creating a disabled account resets this to the default "allowed" — permissions do not carry over across terms.',
+    internetAccessSaved: 'Internet access setting saved.',
+    saveInternetAccess: 'Save internet access setting',
       sectionTitle: 'FDE users',
       emptyUsers: 'No users yet.',
       noFdeName: 'no fde_name',

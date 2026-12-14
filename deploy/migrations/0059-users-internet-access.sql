@@ -1,0 +1,26 @@
+-- 0059-users-internet-access.sql —— 按用户的「外网访问」开关（issue #1163，Milestone A）
+--
+-- 语义：`internet_access_enabled = true` ⇒ 允许该用户访问外网（= 今天的现状，谁都不拦）；
+--       `false` ⇒ 只允许内网——**本里程碑不执行它**，由后续里程碑由宿主防火墙按该用户的
+--       FDE 子网落地。本单只把这一位存进库、经管理 API 可改、管理台可勾选。
+--
+-- 为什么默认 **true**（而不是 false）：
+--   ① 零行为变化——`true` 就是今天的行为（现在根本没有外网拦截），上线后没有任何账号被新拦下；
+--   ② 零回填——存量行靠 `DEFAULT true` 直接得到允许语义，本文件**不写 UPDATE**，
+--      大表（用户数再大）也是纯 catalog 级加列，不锁数据。
+--
+-- 谁能改这一列：只有 `PATCH /api/admin/users/:id`（`portal/src/admin.js#updateUser`）。
+--   `createUser`（POST /api/admin/users）**不接受**该入参：新建一律吃 `DEFAULT true`
+--   ——与 `file_upload_enabled` 同一理由：开户是批量/脚本路径，多一个可选参数就多一条
+--   「脚本写错把权限开给所有人」的路（这里是反方向：关错 = 一开户就断网）。
+--
+-- 重新开户（同名 disabled 行被重新激活）：该分支走 UPDATE，列默认值根本碰不到它，
+--   所以 `createUser` 的重激活分支**显式 `internet_access_enabled = true`**——权限不跨任期继承，
+--   重新开户回到默认值（与 `file_upload_enabled` 在该分支显式清零是同一个理由：
+--   复用旧行不等于复用旧授权，只是方向相反：这一位的默认值是 true）。
+--
+-- 幂等：`ADD COLUMN IF NOT EXISTS` ⇒ 第二遍是 no-op（PG 直接跳过，0 变更）。
+-- 本文件不写 BEGIN/COMMIT（事务边界归 migrate.js runner）。
+-- ⚠ `docs/data/schema.sql` 是**冻结 baseline**（runner 按 sha256 比对），不回写这一列。
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS internet_access_enabled boolean NOT NULL DEFAULT true;

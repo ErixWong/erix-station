@@ -90,6 +90,13 @@ const safeUser = (row) => ({
   // ⚠ 代价是「SELECT 漏列 ⇒ DTO 说 false」，所以五个 safeUser 生产点的列清单都必须带上这一列
   //    （portal/test/user-totp-login-enabled.test.js 的 T-3 逐个钉）。
   totp_login_enabled: row.totp_login_enabled === true,
+  // issue #1163（Milestone A，迁移 0059）：per-user「外网访问」开关。`true` = 允许访问外网（= 今天的现状），
+  // `false` = 只允许内网——**本里程碑不执行它**（由后续里程碑的宿主防火墙按该用户 FDE 子网落地），
+  // 消费方今天只有管理台 DTO。默认 true ⇒ 上线零行为变化。
+  // 判据同 `file_upload_enabled` / `totp_login_enabled`：**必须 `=== true`，不是 `Boolean()`**
+  //（`Boolean('f') === true`，fake/旧驱动会给 `'f'` / `0` / `undefined` 这些形状）。
+  // ⚠ 同一代价：「SELECT 漏列 ⇒ DTO 说 false」⇒ 所有 safeUser 生产点的列清单都必须带上这一列。
+  internet_access_enabled: row.internet_access_enabled === true,
   // #828 P1：账号级语言偏好（迁移 0048，可空）。`null` = 未设过 = 跟随浏览器；fake/旧驱动缺列也给 `null`。
   // 与管理台用户表单的「默认语言」三档下拉对应（跟随浏览器/简体中文/English）。
   locale: row.locale ?? null,
@@ -285,7 +292,7 @@ async function computeFdeNameDrift(pool) {
 export async function listUsers(pool) {
   const r = await pool.query(
     `SELECT users.id, users.login, users.display_name, users.email, users.mail_otp_enabled,
-            users.file_upload_enabled, users.totp_login_enabled, users.locale,
+            users.file_upload_enabled, users.totp_login_enabled, users.internet_access_enabled, users.locale,
             users.role, users.fde_name,
             users.auth_source, users.status, users.created_at,
             (users.totp_secret IS NOT NULL) AS totp_enabled,
@@ -488,6 +495,11 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   // 复用旧行不等于复用旧授权）。
   // 新建分支不需要（INSERT 不带该列 ⇒ 吃 `DEFAULT false`），且 `createUser` **不接受** `file_upload_enabled`
   // 入参：开户是批量/脚本路径，多一个可选参数就多一条「脚本写错把上传开给所有人」的路。
+  //
+  // issue #1163（迁移 0059）：「外网访问」同一形状、默认值相反：重激活分支**显式 `internet_access_enabled = true`**。
+  // 理由与上面完全同构——权限不跨任期继承，重新开户 = 回到默认值；而这一位的默认值是 `true`，所以这里是
+  // 「置回 true」而不是「清零」。新建分支不写这一列 ⇒ 吃 `DEFAULT true`，且 `createUser` 同样**不接受**
+  // `internet_access_enabled` 入参：只有 `PATCH /api/admin/users/:id` 能改。
   let r;
   try {
     if (existing) {
@@ -495,9 +507,11 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
         `UPDATE users
             SET login = $2, email = $3, display_name = $4, password_hash = $5,
                 totp_secret = $6, last_totp_step = NULL, status = 'active', disabled_at = NULL,
-                must_change_password = true, file_upload_enabled = false
+                must_change_password = true, file_upload_enabled = false,
+                internet_access_enabled = true
           WHERE id = $1 AND status = 'disabled'
           RETURNING id, login, display_name, role, fde_name, auth_source, status, created_at, file_upload_enabled,
+                    internet_access_enabled,
                     totp_login_enabled, last_activity_at,
                     (totp_secret IS NOT NULL) AS totp_enabled`,
         [
@@ -522,7 +536,7 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
       r = await pool.query(
         `INSERT INTO users (login, email, display_name, role, auth_source, status, password_hash, totp_secret, fde_name, must_change_password)
          VALUES ($1, $2, $3, 'fde', 'local', 'active', $4, $5, $6, true)
-         RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, role, fde_name, auth_source, status, created_at, last_activity_at,
+         RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, internet_access_enabled, totp_login_enabled, role, fde_name, auth_source, status, created_at, last_activity_at,
                    (totp_secret IS NOT NULL) AS totp_enabled`,
         [
           trimmedLogin, trimmedEmail,
@@ -586,7 +600,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     throw new AdminError('validation_failed', '至少提供一个可更新字段', { en: 'provide at least one updatable field' });
   }
   const allowed = new Set(['display_name', 'email', 'mail_otp_enabled', 'file_upload_enabled',
-    'totp_login_enabled', 'role', 'fde_name', 'status', 'locale']);
+    'totp_login_enabled', 'internet_access_enabled', 'role', 'fde_name', 'status', 'locale']);
   for (const field of fields) {
     if (field === 'login') {
       throw new AdminError('validation_failed', 'login 不可修改', { en: 'login cannot be modified', details: { field: 'login' } });
@@ -626,6 +640,12 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
   // 拒绝一个无害的值只会把「先绑 TOTP 再打开」这个顺序变成两次往返。
   if (Object.hasOwn(updates, 'totp_login_enabled') && typeof updates.totp_login_enabled !== 'boolean') {
     throw new AdminError('validation_failed', 'totp_login_enabled 必须是布尔值', { en: 'totp_login_enabled must be a boolean', details: { field: 'totp_login_enabled' } });
+  }
+  // issue #1163（迁移 0059）：「外网访问」开关同样是布尔（照上面 `file_upload_enabled` 的形状）。
+  // `'true'` / `1` / `null` 都是「看起来像布尔但不是」，放进 PG 的 boolean 列会在驱动层报 22P02（人不话），
+  // 这里当场 400 并点名 field。**没有**交叉防护：这一位今天不拦任何东西（执行在后续里程碑）。
+  if (Object.hasOwn(updates, 'internet_access_enabled') && typeof updates.internet_access_enabled !== 'boolean') {
+    throw new AdminError('validation_failed', 'internet_access_enabled 必须是布尔值', { en: 'internet_access_enabled must be a boolean', details: { field: 'internet_access_enabled' } });
   }
   // #828 P1：语言偏好。`null` / 空串 = 清除（跟随浏览器），其余走白名单归一化（`en-US`→`en`、
   // `zh_CN`→`zh-CN` …）；非法值（`fr`、数字）当场 400 并点名 field（与 `file_upload_enabled` 同形状）。
@@ -672,6 +692,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     // before 与本事务即将改的行一致 ⇒ changes 的 from 不再过期（评审必修的第一半）。
     const existing = await client.query(
       `SELECT id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled,
+              internet_access_enabled,
               role, fde_name, status, locale FROM users WHERE id = $1 FOR UPDATE`,
       [userId],
     );
@@ -735,6 +756,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     if (Object.hasOwn(updates, 'mail_otp_enabled')) setField('mail_otp_enabled', updates.mail_otp_enabled);
     if (Object.hasOwn(updates, 'file_upload_enabled')) setField('file_upload_enabled', updates.file_upload_enabled);
     if (Object.hasOwn(updates, 'totp_login_enabled')) setField('totp_login_enabled', updates.totp_login_enabled);
+    if (Object.hasOwn(updates, 'internet_access_enabled')) setField('internet_access_enabled', updates.internet_access_enabled);
     if (Object.hasOwn(updates, 'locale')) setField('locale', nextLocale);
     if (Object.hasOwn(updates, 'role')) setField('role', updates.role);
     if (Object.hasOwn(updates, 'fde_name')) setField('fde_name', updates.fde_name);
@@ -803,7 +825,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
         `WITH updated AS (
            UPDATE users SET ${assignments.join(', ')}
             WHERE id = $1 ${offboardingGuard} ${immutableGuard} ${lastAdminGuard}
-            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, role, fde_name, auth_source, status, created_at, last_activity_at, locale,
+            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, internet_access_enabled, role, fde_name, auth_source, status, created_at, last_activity_at, locale,
                       (totp_secret IS NOT NULL) AS totp_enabled
          ), revoked AS (
            UPDATE login_sessions SET revoked_at = now()
@@ -1258,6 +1280,7 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
        UPDATE users SET totp_secret = $2, last_totp_step = NULL
         WHERE id = $1
         RETURNING id, login, display_name, role, fde_name, auth_source, status, created_at, file_upload_enabled,
+                  internet_access_enabled,
                   totp_login_enabled, last_activity_at,
                   (totp_secret IS NOT NULL) AS totp_enabled
      ), revoked AS (
