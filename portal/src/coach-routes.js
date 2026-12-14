@@ -72,12 +72,14 @@ export async function updateCoach(pool, { userId, sessionId, body, now } = {}) {
   }
 
   if (b.enabled === true) {
+    // issue #1157：重新武装旧行时把心跳也归到现在——否则该行 `created_at` 很老、`ticked_at`
+    // 停在关闭前（> 3 分钟），PUT 的响应体自己就会报 `degraded`，直到下一拍心跳。
     const res = await pool.query(
-      `INSERT INTO session_coach (session_id, enabled, disabled_reason, interval_ms, nudge_count, updated_at)
-       VALUES ($1, true, NULL, COALESCE($2, 1200000), 0, now())
+      `INSERT INTO session_coach (session_id, enabled, disabled_reason, interval_ms, nudge_count, updated_at, ticked_at)
+       VALUES ($1, true, NULL, COALESCE($2, 1200000), 0, now(), now())
        ON CONFLICT (session_id) DO UPDATE SET
          enabled = true, disabled_reason = NULL, nudge_count = 0,
-         interval_ms = COALESCE($2, session_coach.interval_ms), updated_at = now()
+         interval_ms = COALESCE($2, session_coach.interval_ms), ticked_at = now(), updated_at = now()
        RETURNING *`,
       [sessionId, interval],
     );

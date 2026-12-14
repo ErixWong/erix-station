@@ -4,6 +4,7 @@ import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import * as auth from '../src/auth.js';
 import { FakePool } from './fake-pool.js';
+import { fetchCoachDto } from '../src/sessions.js';
 
 const SESSION = '11111111-1111-4111-8111-111111111111';
 const USER = { id: '22222222-2222-4222-8222-222222222222', login: 'alice', passwordHash: 'p', status: 'active' };
@@ -67,7 +68,9 @@ class CoachTestPool extends FakePool {
     // enabled 首次开启 / 重新武装（enabled=true）：复位 nudge_count，保留 nudged_day_count
     if (s.includes('INSERT INTO session_coach') && s.includes('disabled_reason = NULL')) {
       const interval = params[1] ?? this.coachRow?.interval_ms ?? 1200000;
-      this.coachRow = { ...(this.coachRow ?? mkCoach()), enabled: true, disabled_reason: null, nudge_count: 0, interval_ms: interval };
+      this.lastEnableSql = s;
+      // 镜像实现：enabled=true 时连心跳一起归到现在（issue #1157，PUT 的响应体不再报 degraded）
+      this.coachRow = { ...(this.coachRow ?? mkCoach()), enabled: true, disabled_reason: null, nudge_count: 0, interval_ms: interval, ticked_at: new Date() };
       return { rows: [this.coachRow], rowCount: 1 };
     }
     // enabled=false：关并 user_off，复位 nudge_count
@@ -156,6 +159,30 @@ test('GET 无 coach 行 ⇒ 200 off 默认 DTO', async () => {
   } finally { await app.close(); }
 });
 
+// —— 测试 1b：issue #1157 缺陷 A —— 读侧 SELECT 必须带 created_at，刚建的行读出来是 waiting（不是 degraded）——
+// 写侧 PUT 走 `RETURNING *`（有 created_at）说「20 分钟后查」，读侧 GET 漏了这一列就翻成「判定不可用」。
+test('fetchCoachDto：SELECT 带 created_at；刚建的行（ticked_at 仍为 NULL）⇒ waiting 而非 degraded', async () => {
+  const now = Date.parse('2026-12-14T00:00:00.000Z');
+  const row = mkCoach({
+    enabled: true, ticked_at: null, created_at: new Date(now - 5_000),
+    last_run_ended_at: new Date(now - 60_000),
+  });
+  let seenSql = '';
+  const pool = {
+    query: async (sql) => { seenSql = String(sql).replace(/\s+/g, ' '); return { rows: [row] }; },
+  };
+  const dto = await fetchCoachDto(pool, SESSION, { now });
+  assert.ok(seenSql.includes('c.created_at'), '读侧 SELECT 必须选 created_at，否则 deriveCoachState 拿不到建行时刻');
+  assert.equal(dto.state, 'waiting', '刚建的行必须读作 waiting；判成 degraded 就是在说谎');
+  // 同一行放老 3 分钟以上（仍没 tick 过）⇒ 那才是真的 degraded（循环没跑到它）
+  const stale = mkCoach({
+    enabled: true, ticked_at: null, created_at: new Date(now - 600_000),
+    last_run_ended_at: new Date(now - 60_000),
+  });
+  const dto2 = await fetchCoachDto({ query: async () => ({ rows: [stale] }) }, SESSION, { now });
+  assert.equal(dto2.state, 'degraded');
+});
+
 // —— 测试 2：GET 有行 + 终态 run ⇒ 钉 waiting / due / checking 三格 state ——
 test('GET 有行钉字面 waiting / due / checking', async () => {
   const cases = [
@@ -194,6 +221,29 @@ test('PUT enabled:true ⇒ 开启且 disabled_reason=null；再开复位 nudge_c
     assert.equal(coach.enabled, true);
     assert.equal(coach.nudge_count, 0);
     assert.equal(pool.coachRow.nudged_day_count, 2, '重新开启不清 nudged_day_count');
+  } finally { await app.close(); }
+});
+
+// —— 测试 3b：issue #1157 —— 重新武装一条停了很久的旧行：PUT 响应体必须是 waiting，不能是 degraded ——
+// （旧行的 created_at 很老、ticked_at 停在关闭前 ⇒ 不改心跳的话，用户刚点开开关就报「判定不可用」）
+test('PUT enabled:true 重开旧行 ⇒ 心跳归到现在，响应 state=waiting 而非 degraded', async () => {
+  const old = new Date(Date.now() - 86_400_000);
+  const pool = new CoachTestPool({
+    coachRow: mkCoach({
+      enabled: false, disabled_reason: 'user_off', created_at: old, ticked_at: old,
+      last_run_ended_at: old,
+    }),
+  });
+  const app = await start(pool);
+  try {
+    const res = await fetch(`${app.base}/api/sessions/${SESSION}/coach`, {
+      method: 'PUT', headers: { ...app.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(res.status, 200);
+    const { coach } = await res.json();
+    assert.ok(String(pool.lastEnableSql).includes('ticked_at = now()'), '开启的写语句必须把 ticked_at 归到现在');
+    assert.equal(coach.state, 'waiting', '刚点开开关不许报 degraded');
   } finally { await app.close(); }
 });
 

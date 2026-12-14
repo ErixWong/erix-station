@@ -13,7 +13,7 @@ import {
   resolveJudgeStub,
   judgeOnce,
 } from '../src/coach-judge.js';
-import { COACH_CANDIDATE_SQL, startCoachLoop } from '../src/coach-loop.js';
+import { COACH_CANDIDATE_SQL, COACH_HEARTBEAT_SQL, startCoachLoop } from '../src/coach-loop.js';
 import { formatNudge, tz8Date } from '../src/coach.js';
 
 // ---------- §3.1 判定器提示词钉子串（四句，逐字） ----------
@@ -136,7 +136,7 @@ function candidate(over = {}) {
 
 // 假 deps 工厂：所有 DB/模型效应改一个 state 镜像 + 记录调用，逐格断言。
 function harness({ cand = candidate(), judgeResult, judgeThrows, userNudgesToday = 0, casGuard = true, casNudge = true, acquireLease = true, postMessageThrows } = {}) {
-  const calls = { ticked: [], disabled: [], fails: [], nudges: [], notifications: [], checked: [], releases: 0, posts: [], judgeCalls: 0 };
+  const calls = { ticked: [], tickedAll: 0, disabled: [], fails: [], nudges: [], notifications: [], checked: [], releases: 0, posts: [], judgeCalls: 0 };
   const state = { nudge_count: cand.nudge_count, fail_count: cand.fail_count };
   const deps = {
     log: SILENT,
@@ -157,6 +157,7 @@ function harness({ cand = candidate(), judgeResult, judgeThrows, userNudgesToday
     acquireLease: async () => acquireLease,
     releaseLease: async () => { calls.releases += 1; },
     markTicked: async (id) => { calls.ticked.push(id); },
+    markAllTicked: async () => { calls.tickedAll += 1; },
     casGuard: async () => casGuard,
     casNudge: async (_c, { today, advice }) => { calls.nudges.push({ today, advice }); if (casNudge) { state.nudge_count += 1; state.fail_count = 0; } return casNudge; },
     disableCoach: async (id, reason) => { calls.disabled.push({ id, reason }); },
@@ -299,6 +300,33 @@ test('COACH_CANDIDATE_SQL 形状钉（7 个关键片段齐备）', () => {
   ]) {
     assert.ok(COACH_CANDIDATE_SQL.includes(frag), `候选 SQL 缺片段：${frag}`);
   }
+});
+
+// 14 —— issue #1157 缺陷 B：心跳与候选筛选解耦——候选为空的一拍也要写 ticked_at
+// （候选 SQL 带间隔闸 + LIMIT 5，只靠 per-session 的 markTicked 会让没到点的会话永远 NULL
+//   ⇒ 3 分钟后健康槽必判 degraded；设计稿 §3：ticked_at 每拍都写，被闸挡下的也算）
+// 14b —— 心跳 SQL 形状钉 + 候选查询挂了就不算「循环看过」（issue #1157）
+test('14b COACH_HEARTBEAT_SQL 形状钉：只刷 enabled 行的 ticked_at / updated_at', () => {
+  for (const frag of ['UPDATE session_coach SET ticked_at = now()', 'updated_at = now()', 'WHERE enabled']) {
+    assert.ok(COACH_HEARTBEAT_SQL.includes(frag), `心跳 SQL 缺片段：${frag}`);
+  }
+});
+
+test('14c 候选查询抛错 ⇒ 本轮不写心跳（循环没看成，不算健康）', async () => {
+  const h = harness();
+  h.deps.loadCandidates = async () => { throw new Error('db down'); };
+  await h.run();
+  assert.equal(h.calls.tickedAll, 0, '候选查询挂了就不该刷心跳（否则真故障被心跳掩盖）');
+});
+
+test('14 候选为空（没到点）的一拍 ⇒ 仍写心跳（markAllTicked 被调一次），不判定、不投', async () => {
+  const h = harness();
+  h.deps.loadCandidates = async () => [];
+  await h.run();
+  assert.equal(h.calls.tickedAll, 1, '每拍必须刷一次心跳，与有没有候选无关');
+  assert.equal(h.calls.judgeCalls, 0);
+  assert.equal(h.calls.posts.length, 0);
+  assert.equal(h.calls.ticked.length, 0);
 });
 
 // 评审 #1 回归钉：证据包必须吃**真实返回形状**（`{messageId,seq,text,source}`），不是 `{content}`。

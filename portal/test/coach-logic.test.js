@@ -210,6 +210,11 @@ test('deriveCoachState：enabled 分支 checking / degraded / waiting / due', ()
     deriveCoachState({ coach: { enabled: true, ticked_at: now }, now, nextCheckAt: now + 60_000 }), 'waiting');
   assert.equal(
     deriveCoachState({ coach: { enabled: true, ticked_at: now }, now, nextCheckAt: now - 1 }), 'due');
+  // issue #1157：还没有终态 run（nextCheckAt=null）⇒ waiting，不是 due（Number(null)===0 会落进 due）
+  assert.equal(
+    deriveCoachState({ coach: { enabled: true, ticked_at: now }, now, nextCheckAt: null }), 'waiting');
+  assert.equal(
+    deriveCoachState({ coach: { enabled: true, ticked_at: now }, now, nextCheckAt: undefined }), 'waiting');
 });
 
 // ---------- tz8Date：UTC+8 日桶 ----------

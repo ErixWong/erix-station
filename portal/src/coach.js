@@ -121,5 +121,9 @@ export function deriveCoachState({ coach, now, nextCheckAt }) {
   }
   if ((now - Number(t)) > COACH_STALE_MS) return 'degraded';
   if (coach.enabled && Number(nextCheckAt) > now) return 'waiting';
+  // `nextCheckAt` 为空 = 还没有终态 run（§4.2 闸⑧：没证据不判）。它不能被当成「已到期」
+  // （`Number(null) === 0` 会让它落进 `due` ⇒ 前端报「即将检查」，但自动路径永远不会选它，
+  //   手动 /check 还会 409 coach_no_evidence）；与面板那支「还没判过 ⇒ 报间隔本身」同一件事。
+  if (coach.enabled && nextCheckAt == null) return 'waiting';
   return 'due';
 }

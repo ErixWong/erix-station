@@ -22,6 +22,9 @@ import {
 } from './coach.js';
 import { buildEvidencePack, judgeOnce } from './coach-judge.js';
 
+/** 每拍一次的**心跳** SQL（issue #1157）：所有 enabled 行都刷，与候选筛选无关（设计稿 §3：`ticked_at` 每拍都写）。 */
+export const COACH_HEARTBEAT_SQL = `UPDATE session_coach SET ticked_at = now(), updated_at = now() WHERE enabled`;
+
 /** 候选查询（设计稿 §4.1 / 工单 §4.1，逐字）。一拍一条，时间闸在 JS 里算（退避判定依赖 nudge/fail）。 */
 export const COACH_CANDIDATE_SQL = `SELECT c.session_id, c.enabled, c.interval_ms, c.nudge_count, c.fail_count,
        c.nudged_day, c.nudged_day_count, c.judging_at, c.ticked_at, c.checked_at, c.nudged_at,
@@ -198,6 +201,10 @@ function makeDefaultDeps(pool, cfg, log, now) {
     },
     releaseLease: (sessionId) => q(`UPDATE session_coach SET judging_at = NULL WHERE session_id = $1`, [sessionId]),
     markTicked: (sessionId) => q(`UPDATE session_coach SET ticked_at = now(), updated_at = now() WHERE session_id = $1`, [sessionId]),
+    // 每拍一次的**心跳**：给所有 enabled 行刷 `ticked_at`，与候选筛选**解耦**（issue #1157）。
+    // 设计稿 §3 要求 `ticked_at` 每拍都写（被闸挡下的也算）；而候选查询带着间隔闸 + `LIMIT 5`，
+    // 只靠 per-session 的 `markTicked` 会让「没到点」的会话永远 NULL ⇒ 3 分钟后 §11 第 9 行必判 degraded。
+    markAllTicked: () => q(COACH_HEARTBEAT_SQL),
     casGuard: async (candidate) => {
       const res = await q(CAS_GUARD_SQL, [candidate.session_id, candidate.nudge_count]);
       return res.rowCount > 0;
@@ -405,6 +412,9 @@ export function startCoachLoop(pool, config = {}, injected = {}) {
         log?.warn?.(`[coach] 取候选失败（本轮不处理任何会话）：${err?.message || err}`);
         return { handled: 0, roundError: String(err?.message || err) };
       }
+      // 心跳（issue #1157）：本轮真的读到候选之后才刷（候选查询自己挂了 ⇒ 不算「循环看过」）；
+      // 与候选筛选解耦，失败只 warn、不挡本轮判定。
+      try { await deps.markAllTicked(); } catch (err) { log?.warn?.(`[coach] 心跳写失败（本轮照常判定）：${err?.message || err}`); }
       // 按 ended_at 升序、取前 COACH_MAX_PER_TICK（5）个（等得最久的先判）。
       const list = (Array.isArray(candidates) ? candidates : [])
         .slice()
