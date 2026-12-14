@@ -240,6 +240,10 @@ branch first and let CI go green once; **a red PR is not merged**.
 → ⑥ If the FDE image changed, the FDE container must also be rebuilt (see item 5 below)
 ```
 
+⚠️ **This release flow is the only deploy path — a locally built FDE image is not a deployment artifact**: never replace
+steps ②–④ with `docker build runner/`. Local builds exist for e2e / build checks only; their tags are not what
+`deploy/.env` pins.
+
 ⚠️ **If this release includes changes to `deploy/litellm/config.yaml`** (e.g. `litellm_settings`): `up -d` does **not** restart
 `station-litellm` (it is a bind mount; when the file content changes the container does not rebuild or restart on its own) ⇒ you must
 explicitly run `docker compose --profile litellm restart station-litellm`, otherwise the configuration **takes no effect and raises no
