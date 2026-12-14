@@ -1,0 +1,23 @@
+# station-firewall.service — 开机（docker 起来之后）应用一次防火墙规则。
+# 安装：复制到 /etc/systemd/system/station-firewall.service，然后 `systemctl daemon-reload`
+#       再 `systemctl enable --now station-firewall.path`（path 单元会带起本单元）。
+# 模型的唯一真相：docs/design/deploy-contract.md §4.4；安装步骤：deploy/firewall/README.md。
+# 生产宿主的规则文件路径 = /docker/station-edge/firewall/rules.v4，必须与 compose 的
+# FIREWALL_RULES_DIR_HOST 一致（见 README）。
+
+[Unit]
+Description=Erix Station firewall apply (rules.v4 -> iptables-nft own chains)
+Documentation=file:/usr/local/bin/station-firewall-apply
+After=docker.service network.target
+
+[Service]
+# ⚠ 必须 RemainAfterExit=no（缺省）：rules.v4 被 portal 每拍 utimes 触发 path unit 重放，
+# 若 oneshot 结束后仍留在 active，systemd 再 Start 同一 active unit 是 no-op ⇒ 规则更新不会重放。
+Type=oneshot
+RemainAfterExit=no
+# 开关落盘处（FIREWALL_ENABLED=0 只用于无其它宿主服务的隔离开发机；缺省 = 应用规则）
+EnvironmentFile=-/etc/default/station-firewall
+ExecStart=/usr/local/bin/station-firewall-apply
+
+[Install]
+WantedBy=multi-user.target

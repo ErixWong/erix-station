@@ -262,3 +262,59 @@ test('#450 traefikAdminEntryPoint：默认 adminsecure，env 可覆盖', () => {
   assert.equal(loadConfig(ADMIN_BASE).traefikAdminEntryPoint, 'adminsecure');
   assert.equal(loadConfig({ ...ADMIN_BASE, TRAEFIK_ADMIN_ENTRYPOINT: 'adminx' }).traefikAdminEntryPoint, 'adminx');
 });
+
+// ---- issue #1163 Milestone B：防火墙 reconciler 的配置面 ----
+test('#1163 FIREWALL_ENABLED：默认 true；0/1 严格；非法值回落默认 + warn', () => {
+  assert.equal(loadConfig(ADMIN_BASE).firewallEnabled, true, '缺省默认开');
+  assert.equal(loadConfig({ ...ADMIN_BASE, FIREWALL_ENABLED: '1' }).firewallEnabled, true);
+  assert.equal(loadConfig({ ...ADMIN_BASE, FIREWALL_ENABLED: '0' }).firewallEnabled, false);
+  const origWarn = console.warn;
+  const warns = [];
+  console.warn = (msg) => warns.push(String(msg));
+  try {
+    assert.equal(loadConfig({ ...ADMIN_BASE, FIREWALL_ENABLED: 'nope' }).firewallEnabled, true, '非法值按默认 true');
+    assert.ok(warns.some((m) => m.includes('FIREWALL_ENABLED')));
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test('#1163 firewallRulesDir / firewallRulesFile：默认 /etc/traefik/firewall + rules.v4，env 可覆盖', () => {
+  const cfg = loadConfig(ADMIN_BASE);
+  assert.equal(cfg.firewallRulesDir, '/etc/traefik/firewall');
+  assert.equal(cfg.firewallRulesFile, 'rules.v4');
+  assert.equal(loadConfig({ ...ADMIN_BASE, FIREWALL_RULES_DIR: '/var/fw' }).firewallRulesDir, '/var/fw');
+  assert.equal(loadConfig({ ...ADMIN_BASE, FIREWALL_RULES_FILE: 'rules.custom.v4' }).firewallRulesFile, 'rules.custom.v4');
+});
+
+test('#1163 FIREWALL_INTRANET_CIDRS：合法多条（去重）、非法条目丢弃 warn、空 ⇒ []', () => {
+  assert.deepEqual(loadConfig(ADMIN_BASE).firewallIntranetCidrs, [], '缺省空 ⇒ []');
+  assert.deepEqual(
+    loadConfig({ ...ADMIN_BASE, FIREWALL_INTRANET_CIDRS: '192.168.10.0/24,10.10.0.0/16' }).firewallIntranetCidrs,
+    ['192.168.10.0/24', '10.10.0.0/16'],
+  );
+  // 去重（同一网络地址不同写法归一后去重）
+  assert.deepEqual(
+    loadConfig({ ...ADMIN_BASE, FIREWALL_INTRANET_CIDRS: '192.168.10.0/24,192.168.10.0/24' }).firewallIntranetCidrs,
+    ['192.168.10.0/24'],
+  );
+  const origWarn = console.warn;
+  const warns = [];
+  console.warn = (msg) => warns.push(String(msg));
+  try {
+    assert.deepEqual(
+      loadConfig({ ...ADMIN_BASE, FIREWALL_INTRANET_CIDRS: 'bogus,192.168.10.0/24,300.0.0.0/8' }).firewallIntranetCidrs,
+      ['192.168.10.0/24'],
+    );
+    assert.ok(warns.some((m) => m.includes('bogus')), '非法条目必须点名 warn');
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test('#1163 ipamPools：默认取 DEFAULT_IPAM_POOLS，env 越界覆盖 fail-closed', () => {
+  assert.equal(loadConfig(ADMIN_BASE).ipamPools.default.cidr, '10.200.0.0/16');
+  assert.equal(loadConfig(ADMIN_BASE).ipamPools.large.cidr, '10.201.0.0/16');
+  // 越界覆盖（不在 baseline 保留段 10.200.0.0/16 内）⇒ resolveIpamPools fail-closed 抛错。
+  assert.throws(() => loadConfig({ ...ADMIN_BASE, IPAM_POOL_DEFAULT: '10.210.0.0/16' }), /IPAM_POOL_DEFAULT|ipam_pool_env_invalid/);
+});

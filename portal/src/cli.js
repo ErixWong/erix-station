@@ -13,6 +13,8 @@ import { startOnboardingLoop } from './onboarding.js';
 import { startOffboardingLoop } from './offboarding.js';
 import { startRoutesLoop } from './routes.js';
 import { startRouteDriftMonitor } from './routesdrift.js';
+// issue #1163 Milestone B：按用户外网访问权限的防火墙规则 reconciler（写 rules.v4，宿主 apply 在 Milestone C）。
+import { startFirewallLoop } from './firewall.js';
 import { startMacroEvalLoop } from './macro-eval.js';
 import { startCoachLoop } from './coach-loop.js';
 // issue #616：意图消费者（dispatcher）与超时回收 loop——评估循环只产意图，执行/收尾在这里接线。
@@ -100,6 +102,9 @@ async function serve() {
   const routesLoop = startRoutesLoop(pool, effectiveConfig);
   // issue #474 S3 一期：动态文件漂移**只读**对账（60s + 启动一次；只 warn + 审计，绝不写盘）。
   const driftMonitor = startRouteDriftMonitor(pool, effectiveConfig);
+  // issue #1163 Milestone B：防火墙规则 reconciler（30s + 启动一次；只在内容变化时写 rules.v4）。
+  // `FIREWALL_ENABLED=0` 时 `rebuildFirewall` 不读库不写盘（自己看 `config.firewallEnabled`）。
+  const firewallLoop = startFirewallLoop(pool, effectiveConfig);
   // issue #525 W2：宏平台评估循环（只产触发意图，不执行；水位线逐条推进；60s + 启动一次）。
   // issue #616：评估器产出的意图由 dispatcher **消费**（onIntents 接线），否则三条主功能全断且留永久 pending 行。
   const intentDispatcher = createIntentDispatcher({ pool, config: effectiveConfig });
@@ -160,6 +165,7 @@ async function serve() {
     { name: 'offboarding', ...offboardingLoop },
     { name: 'routes', ...routesLoop },
     { name: 'routes-drift', ...driftMonitor },
+    { name: 'firewall', ...firewallLoop },
     { name: 'macro-eval', ...macroEvalLoop },
     { name: 'coach', ...coachLoop },
     { name: 'macro-sweep', ...macroSweepLoop },

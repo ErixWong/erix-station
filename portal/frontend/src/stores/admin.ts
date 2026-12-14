@@ -174,6 +174,12 @@ export interface AdminUser {
    */
   file_upload_enabled?: boolean;
   /**
+   * issue #1163（Milestone A，迁移 0060）：per-user「外网访问」开关。`true` = 允许访问外网
+   * （= 今天的现状，也是库里的 DEFAULT），`false` = 只允许内网（由宿主防火墙按该用户 FDE 子网执行：portal reconciler 生成 rules.v4 + deploy/firewall/ 应用，需宿主已装该单元）。
+   * 消费方一律 `=== true`（同 `file_upload_enabled`）；只有 `PATCH /api/admin/users/:id` 能改。
+   */
+  internet_access_enabled?: boolean;
+  /**
    * issue #828（portal.md §2.2）：这个用户的默认语言偏好。`'zh-CN'` / `'en'` 或 `null`（没设过）。
    * `null` = 「跟随浏览器」，**不是** 一个语言值——管理台表单与列表都据此渲染（`null` 显示「跟随浏览器」，
    * 不得退化成空选项或字符串 `"null"`）。可选：缺键（旧后端 / 部分响应）也当「跟随浏览器」处理。
@@ -329,7 +335,7 @@ export function testMailErrorText(err: unknown): string {
 }
 
 export type AdminUserUpdate = Partial<Pick<AdminUser,
-  'display_name' | 'email' | 'mail_otp_enabled' | 'totp_login_enabled' | 'file_upload_enabled' | 'locale' | 'role' | 'fde_name'>> & {
+  'display_name' | 'email' | 'mail_otp_enabled' | 'totp_login_enabled' | 'file_upload_enabled' | 'internet_access_enabled' | 'locale' | 'role' | 'fde_name'>> & {
   status?: 'active' | 'disabled';
 };
 

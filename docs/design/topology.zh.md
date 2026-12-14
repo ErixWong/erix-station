@@ -270,7 +270,7 @@ Traefik 求值顺序：**router 规则（含 `ClientIP`、`PathPrefix`）→ 中
 | 4 | internal 路由来源白名单 | `/api/internal/*` 加 `ipAllowList`（从 `fde_networks` 精确派生，每 `subnet` 一条 `/29` 或 `/28`，§5.1） | internal API 走 ingress，必须限制来源（含大 FDE `/28` 段） |
 | 5 | 流式 | 共享 LiteLLM service（`llm-gateway`）`responseForwarding.flushInterval` 调小（≤100ms） | 否则 token 流被缓冲成整段 |
 | 6 | LiteLLM admin API 隔离 | 管理 API 与数据面共用 listener；宿主仅 loopback publish，portal 通过 backend 网络访问；master key 只由 portal 配置 | FDE 只能经 Traefik 的受限数据面访问，不可直达管理 API |
-| 7 | **容器 → 宿主服务收紧（分层）** | INPUT（宿主本地服务）+ DOCKER-USER（转发/publish）两层，见 §6.1 | **实测**：FDE 容器可达宿主 `gitea:3000`/`mssql:1433`/`portainer:9000`（所有方案共同缺口）；原「只写 DOCKER-USER」不成立（§6.1） |
+| 7 | **容器 → 宿主服务收紧（分层）** | INPUT（宿主本地服务）+ DOCKER-USER（转发/publish）两层，见 §6.1 | **实测**：FDE 容器可达宿主 `gitea:3000`/`mssql:1433`/`portainer:9000`（所有方案共同缺口）；原「只写 DOCKER-USER」不成立（§6.1）。**已落地**（#233 选定的模型 + #1163 按用户外网 egress）：生成侧 `portal/src/firewall.js`，宿主 apply `deploy/firewall/`——见 §6.1 末尾的状态段；本格的实测值是「什么都没装的宿主」的**落地前**状态 |
 | 8 | Traefik 动态配置含 per-FDE LiteLLM virtual key（`llm-routes.yml`，独立文件 mode 600） | 宿主文件权限 **600**，仅 portal 可写、Traefik 只读 | 凭据集中点，必须锁死 |
 | 9 | per-container token | 仅存哈希 + `generation/revoked_at`；原文只注入容器 env、portal 不存明文；容器重建/离职原子吊销 | 见 issue #12；边界与残余风险见 §6.2 |
 | 10 | SSE 与长轮询超时 | 路由 read/write timeout ≥ 5min；SSE 禁缓冲 | claim 长轮询与 SSE 都用长连接 |
@@ -298,6 +298,21 @@ Traefik 求值顺序：**router 规则（含 `ClientIP`、`PathPrefix`）→ 中
 
 - **不得阻断容器出网 NAT 与 DNS**：容器出网（MASQUERADE）与跨 bridge 转发由 Docker 自身规则 / DOCKER-ISOLATION 处理；上面的规则只额外收紧 FDE 子网的 publish/DNAT 路径，默认策略保持 RETURN（落回 Docker 规则）。容器 DNS 是 netns 内 `127.0.0.11`（Docker 内嵌 DNS），**不经宿主 INPUT**；若容器显式改用外部 resolver（如网关 `.1` 或公网 DNS），需在 INPUT 放行对应 UDP/TCP 53（否则保持 `127.0.0.11` 默认）。
 - **规则持久化**：INPUT 不被 Docker 管理；DOCKER-USER 在 docker daemon 重启时重建并清空自定义规则。两者都需在 host 重启 / daemon reload 后重新应用（systemd unit `After=docker.service` 或 portal reconciler 启动钩子，从 `fde_networks` 全量生成）。
+
+**③ 按用户的外网 egress（issue #1163）**：用户行带 `users.internet_access_enabled`；为 `false`（**受限**）时，reconciler 在上面的 DNAT DROP 之后追加该 FDE 的 egress 规则组到 `STATION-DOCKER-USER`——组内顺序是承重的：
+
+```
+-A STATION-DOCKER-USER -s <FDE CIDR> -o br-+     -j RETURN   # 先放行内网桥，DOCKER-ISOLATION 继续说了算
+-A STATION-DOCKER-USER -s <FDE CIDR> -o docker0  -j RETURN
+-A STATION-DOCKER-USER -s <FDE CIDR> -d <ipamPoolDefault.cidr> -j DROP   # 池 DROP 先于内网 ACCEPT
+-A STATION-DOCKER-USER -s <FDE CIDR> -d <ipamPoolLarge.cidr>   -j DROP
+-A STATION-DOCKER-USER -s <FDE CIDR> -d <intranetCidrN> -j ACCEPT        # 按 FIREWALL_INTRANET_CIDRS 逐条
+-A STATION-DOCKER-USER -s <FDE CIDR> -j DROP                             # 最终兜底
+```
+
+RETURN 在池 DROP 之前，否则含 `10/8` 的内网 CIDR 会绕过 `DOCKER-ISOLATION` 而达到其它 FDE 桥 / 后端网络；池 DROP 在内网 ACCEPT 之前，因为**池段 ≠ 放行段**；最终 DROP 兜住其余一切——这才是这里「无外网」的含义。`internet_access_enabled = true` 的用户**不**生成 egress 规则组，保持普通 Docker NAT 路径。模型与分工见 [`deploy-contract.md`](deploy-contract.md) §4.4。
+
+> **状态（已落地，#233 选定的模型 + #1163 按用户外网 egress）**：规则集由 portal reconciler（`portal/src/firewall.js`）以全量 `iptables-restore` 片段 `rules.v4` 生成（只含两个 own chain `STATION-INPUT` / `STATION-DOCKER-USER`，无跳转行，权限 600，只在字节不同时重写、否则只 `utimes`），并在宿主上由 `deploy/firewall/station-firewall-apply` 及其 systemd 单元应用（`station-firewall.service` 开机、`station-firewall.path` 每次文件变化、`docker.service` drop-in 每次 daemon 起来后）：`iptables-restore --test` dry-run → **只**清两个 own chain → `iptables-restore --noflush` → 先删后插把带 `station-fw` 标记的跳转挂进 `INPUT` 与 `DOCKER-USER`。fail-closed：规则文件缺失/非法/提交失败时写入对两个池（`10.200.0.0/16`、`10.201.0.0/16`，443 例外）的兜底 DROP，而不是退回放行态。安装是逐台宿主的步骤（`deploy/firewall/README.md`）；下面那张表与 §6 第 7 格引的实测值，描述的是这些东西**尚未安装**时的宿主。
 
 **验收矩阵（目标环境实测，逐项打勾）**：
 
@@ -442,4 +457,4 @@ Traefik 求值顺序：**router 规则（含 `ClientIP`、`PathPrefix`）→ 中
 | 定稿原始依据（决策、证据、加固清单、影响面与落地顺序） | [issue #5](https://github.com/ErixWong/erix-station/issues/5) 两条定稿评论 |
 | 相关 issue | #6（L2 预览 cookie）、#7（D-6 文件投递）、#8（幂等/租约/barrier）、#9（per-allocation 路由 + outbox）、#10（L6 审批超时 `expired`）、#11、#12（token 哈希/轮换/吊销） |
 
-> **安全现状与风险清单（2026-11-05 真机实测）**：本文的加固清单里「`iptables-nft` 幂等 + fail-closed」那条（issue #233）**至今未落地**，其后果已实测成表——宿主 41 个 `0.0.0.0` 端口对全部 FDE 容器可达（含 sshd/Portainer/MSSQL/PostgreSQL/可用代理），而容器之间与「容器 → portal/DB/socket-proxy」跨 bridge 直连是被挡住的。完整矩阵、风险分级与建议方案见冷层 `~/projects/docs/station-dev-machine.md`（原先承载这些内容的带日期快照页已于 2026-12-14 退仓；这一行是这里剩下的全部）。
+> **安全现状与风险清单（2026-11-05 真机实测）**：本文的加固清单里「`iptables-nft` 幂等 + fail-closed」那条（issue #233）**当时尚未落地**，其后果已实测成表——宿主 41 个 `0.0.0.0` 端口对全部 FDE 容器可达（含 sshd/Portainer/MSSQL/PostgreSQL/可用代理），而容器之间与「容器 → portal/DB/socket-proxy」跨 bridge 直连是被挡住的。**代码侧此后已变**（issue #233 选定的模型 + issue #1163 按用户外网 egress，两者均已落地）：`portal/src/firewall.js` 从 `fde_networks` 的精确 CIDR 生成 `rules.v4`，`deploy/firewall/` 把它编进内核（`STATION-INPUT` / `STATION-DOCKER-USER` own chain、带 `station-fw` 标记的 `INPUT` / `DOCKER-USER` 跳转、对两个池的 fail-closed 兜底 DROP）——因此下面那张表描述的是**尚未安装那些单元**的宿主，在安装完成前它仍是一条运维敞口（步骤见 `deploy/firewall/README.md`；自 #1163 起收紧是按用户的：受限用户额外失去外网 egress，见 §6.1 ③）。完整矩阵、风险分级与建议方案见冷层 `~/projects/docs/station-dev-machine.md`（原先承载这些内容的带日期快照页已于 2026-12-14 退仓；这一行是这里剩下的全部）。

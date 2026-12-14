@@ -91,7 +91,7 @@
 
 | 服务 | network | publish | volumes（宿主源 → 容器目标，权限） | depends_on | healthcheck | env_file |
 |---|---|---|---|---|---|---|
-| `station-db` | `backend` | **无**（仅 backend 内可达） | `${STATION_DB_DIR:-/docker/station-db}/` → `/var/lib/postgresql/data`（RW，属主由 postgres 镜像初始化）；**首次初始化还要四条 `:ro` 挂载**（现验 compose `station-db.volumes`：`./db-init/00-init.sh`、`./db-init/01-litellm.sh`、`../docs/data/schema.sql`、`../docs/data/bootstrap.sql`；该服务总挂载 5 条 = 1 条数据目录 RW + 这 4 条 ro）；宿主端口是变量，开发期缺省 18080，⇒ env.md §0/§10） | ① 用户空间 `${ERIX_USERSPACE_ROOT_HOST:-/srv/erix/users}` → `/srv/erix/users`（RW，**同路径**，materializer 直写用户空间，user-space §2.2）；② 动态配置 `${TRAEFIK_DYNAMIC_DIR_HOST:-./traefik/dynamic}` → `/etc/traefik/dynamic`（RW，**单一写方**，reconciler 写 Traefik 动态配置；生产宿主目录为 `/docker/station-edge/dynamic/`，开发期默认仓库相对目录）；③ `/docker/station-edge/firewall/` → `/docker/station-edge/firewall/`（RW，600，reconciler 写 `rules.v4`，WP2b 接入防火墙时启用；⚠ **compose 现在没有这一条挂载**，现读只有 ①②④ 三条 ⇒ 防火墙面未落地，同 env.md §10.7 类 II）；④ run 终态产物 `${ERIX_ARTIFACTS_ROOT_HOST:-/srv/erix/artifacts}` → `/srv/erix/artifacts`（RW，issue #64 R1：agentd 经 internal API 上传的 worktree bundle tar.gz 落盘处，runner-integration §6.6）。**不挂整个 `/docker/station-edge`**（Traefik 静态配置 / `acme.json` / `logs/` 不挂给 portal）。portal 业务状态在 DB；**产物专用**的唯一持久卷（portal 另有 3 条 RW bind mount，别把这句读成「portal 只有一个卷」） = 产物卷 ④（文件产物不进 DB 大对象） | `station-db`（`condition: service_healthy`）+ `station-docker-proxy`（`condition: service_started`） | `station-portal healthcheck`（见下） | `/docker/station-portal/.env.portal`（600） |
+| `station-db` | `backend` | **无**（仅 backend 内可达） | `${STATION_DB_DIR:-/docker/station-db}/` → `/var/lib/postgresql/data`（RW，属主由 postgres 镜像初始化）；**首次初始化还要四条 `:ro` 挂载**（现验 compose `station-db.volumes`：`./db-init/00-init.sh`、`./db-init/01-litellm.sh`、`../docs/data/schema.sql`、`../docs/data/bootstrap.sql`；该服务总挂载 5 条 = 1 条数据目录 RW + 这 4 条 ro）；宿主端口是变量，开发期缺省 18080，⇒ env.md §0/§10） | ① 用户空间 `${ERIX_USERSPACE_ROOT_HOST:-/srv/erix/users}` → `/srv/erix/users`（RW，**同路径**，materializer 直写用户空间，user-space §2.2）；② 动态配置 `${TRAEFIK_DYNAMIC_DIR_HOST:-./traefik/dynamic}` → `/etc/traefik/dynamic`（RW，**单一写方**，reconciler 写 Traefik 动态配置；生产宿主目录为 `/docker/station-edge/dynamic/`，开发期默认仓库相对目录）；③ `${FIREWALL_RULES_DIR_HOST:-./traefik/firewall}` → `/etc/traefik/firewall`（RW，600，reconciler 写 `rules.v4`；issue #1163 Milestone B：**已挂载**——portal reconciler `portal/src/firewall.js` 生成 `rules.v4` 写到这里；容器内路径固定 `/etc/traefik/firewall`，宿主目录经 `FIREWALL_RULES_DIR_HOST` 注入；⚠ 只挂这一子目录，**不**挂整个 `/docker/station-edge`；**宿主 apply** 也已落地（`deploy/firewall/station-firewall-apply` + systemd 单元，逐台宿主安装一次 ⇒ §4.4 ⑥）；④ run 终态产物 `${ERIX_ARTIFACTS_ROOT_HOST:-/srv/erix/artifacts}` → `/srv/erix/artifacts`（RW，issue #64 R1：agentd 经 internal API 上传的 worktree bundle tar.gz 落盘处，runner-integration §6.6）。**不挂整个 `/docker/station-edge`**（Traefik 静态配置 / `acme.json` / `logs/` 不挂给 portal）。portal 业务状态在 DB；**产物专用**的唯一持久卷（portal 另有 3 条 RW bind mount，别把这句读成「portal 只有一个卷」） = 产物卷 ④（文件产物不进 DB 大对象） | `station-db`（`condition: service_healthy`）+ `station-docker-proxy`（`condition: service_started`） | `station-portal healthcheck`（见下） | `/docker/station-portal/.env.portal`（600） |
 | `station-litellm` | `backend` | **`127.0.0.1:${LITELLM_HOST_PORT:-4100}:4000`**（compose `:375`，变量名带缺省，别写成常量）（loopback；迁移期临时端口） | `./litellm/config.yaml` → `/app/config.yaml`（RO） | `station-db`（`condition: service_healthy`） | `GET /health/readiness`（见下） | `LITELLM_MASTER_KEY` / `LITELLM_SALT_KEY` / `DATABASE_URL`（deploy/.env 600）——**实现走 compose `environment:` 直接插值，不是 `env_file:`** |
 
 > **WP2a 开发期宿主管道路径参数**：用户空间与动态配置两个 bind mount 的宿主路径用 `ERIX_USERSPACE_ROOT_HOST` / `TRAEFIK_DYNAMIC_DIR_HOST` 注入（见 env §10），容器内路径固定（`/srv/erix/users` / `/etc/traefik/dynamic`）。（开发期指向临时目录时**建议 0755**——portal 虽已回加 `CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID`（§1），但开发期临时目录避免依赖特权位更稳；proxy 侧见 §5.1 运行身份说明。生产路径仍按本表默认（`/srv/erix/users` / `/docker/station-edge/dynamic/`）。
@@ -232,22 +232,35 @@
 -s <FDE CIDR> -j DROP                           # 其它宿主本地端口
 ```
 
-自有链 `STATION-DOCKER-USER`（转发/publish 收紧，被 DOCKER-USER 以 `-j STATION-DOCKER-USER` 引入）：
+自有链 `STATION-DOCKER-USER`（转发/publish 收紧，被 DOCKER-USER 以 `-j STATION-DOCKER-USER` 引入）。reconciler 按此顺序输出（顺序是关键）：**先**每个 FDE 一条 `-s <FDE CIDR> … DNAT -j DROP`（allowed + restricted 都有，它本身也压过 ESTABLISHED），**再**受限用户的 egress 规则（见下方按用户外网权限条），**最后**才是全局 `ESTABLISHED,RELATED ACCEPT`。全局 ACCEPT 放最后 ⇒ 受限用户的最终 `-s <FDE CIDR> -j DROP` 排在其前 ⇒ 管理员把用户翻成受限后，已建立的出站连接立即被 DROP（不需 conntrack 清理）；回包（dst=FDE）不匹配 `-s <FDE>` ⇒ 仍由末尾的 ACCEPT 放行。（`STATION-INPUT` 保持 ACCEPT 在前，这是 §4.4 既定形状，不动。）
 
 ```
--m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT   # 回包放行，放在**最后**（见下）
 -s <FDE CIDR> -m conntrack --ctstate DNAT -j DROP
 ```
 
 - **派生关系（topology §5.1 唯一口径）**：`<FDE CIDR>` 对 `fde_networks` 中 `state ∈ {allocated, active}` 的**每一行**取其精确 `subnet`（`/29` 或 `/28`）生成一条 `-s <CIDR>`。**禁止把 `/16` 聚合池写进放行范围**（池范围 ≠ 放行范围）。
 - **不影响非 FDE 流量与容器出网**：两条自有链默认 `RETURN`（非 FDE 流量直接落回 INPUT/DOCKER-USER 既有规则，不误伤宿主其它服务）；容器出网 MASQUERADE 在 nat 表 POSTROUTING、容器 DNS 在 netns `127.0.0.11`、跨 bridge 转发由 `DOCKER-ISOLATION`——三者都**不经过**这两条链，天然不受影响（topology §6.1）。
+- **按用户外网权限（issue #1163）**：对**受限用户**（`users.internet_access_enabled = false`），reconciler 在**所有** FDE 的 DNAT DROP 之后、全局 `ESTABLISHED,RELATED ACCEPT`（在最后）**之前**生成他们的 `STATION-DOCKER-USER` 规则，顺序如下（顺序是关键）：
+
+```
+-A STATION-DOCKER-USER -s <FDE CIDR> -o br-+     -j RETURN   # 先放行内网桥，避开 DOCKER-ISOLATION
+-A STATION-DOCKER-USER -s <FDE CIDR> -o docker0  -j RETURN
+-A STATION-DOCKER-USER -s <FDE CIDR> -d <ipamPoolDefault.cidr> -j DROP   # pool DROP 先于 intranet ACCEPT
+-A STATION-DOCKER-USER -s <FDE CIDR> -d <ipamPoolLarge.cidr>   -j DROP
+-A STATION-DOCKER-USER -s <FDE CIDR> -d <intranetCidrN> -j ACCEPT        # 多条，按 config.firewallIntranetCidrs 顺序
+-A STATION-DOCKER-USER -s <FDE CIDR> -j DROP                             # 最终兜底
+```
+
+  `-o br-+` / `-o docker0` 的 RETURN 在 pool DROP / intranet ACCEPT **之前**（否则内网 CIDR 若含 `10/8` 会绕过 DOCKER-ISOLATION 让受限用户可达其它 FDE 桥 / 后端网络）；pool DROP 在 intranet ACCEPT 之前（pool range ≠ allow range）；最终 `-s <FDE CIDR> -j DROP` 兜底，且因为全局 `ESTABLISHED,RELATED ACCEPT` 在所有受限规则**之后**才输出，它一被翻成受限就断掉已建立的出站连接（回包仍由那条末尾 ACCEPT 放行）。`internet_access_enabled = true` 的用户**不生成** egress 规则（照旧走 Docker NAT）。`FIREWALL_INTRANET_CIDRS` 留空时受限用户只剩 RETURN + pool DROP + 最终 DROP（无转发目标）。
+- **写盘纪律（issue #1163）**：reconciler 一拍把生成的文本与盘上现有文件比对，**只在字节不同时才重写**（字节相同的一拍只对文件 `utimes`——足够触发宿主 path unit 重放，但不重新 fsync）；path unit 本来就在每次 touch 时重放。校验 fail-closed：`fde_networks` 里某行 subnet 若 `parseCidr` 失败、或不落在 `ipamPools` 内 ⇒ 抛错、**不写盘**（保留 last-known-good 文件）。
 
 **③ 幂等**：规则由 reconciler 从 `fde_networks` **全量纯函数生成**（同 DB 快照 → 字节级相同）。应用时：① 两条自有链先 `iptables -F STATION-INPUT` / `-F STATION-DOCKER-USER` 再按派生结果重建（这两条链是本平台独占，flush 安全）；② 两条 jump 规则（`-A INPUT -j STATION-INPUT`、`-A DOCKER-USER -j STATION-DOCKER-USER`）带 `-m comment --comment "station-fw"` 标记、**先删后插**，不重复堆积。**不 flush INPUT/DOCKER-USER 本体**（避免误删宿主/Docker 既有规则）。
 
 **④ fail-closed**：
 
 - 规则生成后先 **dry-run 校验**（逐条 `iptables -C` 或 `iptables-restore --test` 到临时链），全部通过才提交；提交失败**保留上一版已生效规则 + 告警，绝不清空成放行态**。
-- **兜底 DROP**：当规则缺失 / 校验失败 / 应用不完整时，应用脚本**追加一条紧急 catch-all DROP**——对 FDE 两池 `10.200.0.0/16` 与 `10.201.0.0/16`（443 除外）整体收紧到宿主本地端口与 DNAT 路径——**宁可过度收紧**（连 released/未分配段一起挡），**绝不回到放行态**。此兜底 DROP 与「池范围 ≠ 放行范围」不冲突：那条只约束**放行**规则，不约束**兜底拒绝**（方向相反）。
+- **兜底 DROP**：当规则缺失 / 校验失败 / 应用不完整时，应用脚本**追加一条紧急 catch-all DROP**——对 FDE 两池 `10.200.0.0/16` 与 `10.201.0.0/16`（443 除外）整体收紧到宿主本地端口，并在 `STATION-DOCKER-USER` 上阻断它们的**全部**转发出站（一条一般 `-s <pool> -j DROP`，内网也断，使普通非 DNAT 的互联网流量不会从 ESTABLISHED ACCEPT 溜过去）——**宁可过度收紧**（连 released/未分配段一起挡），**绝不回到放行态**。此兜底 DROP 与「池范围 ≠ 放行范围」不冲突：那条只约束**放行**规则，不约束**兜底拒绝**（方向相反）。
 - `FIREWALL_ENABLED=0` 仅限无其它宿主服务的隔离开发机（env §10）。
 
 **⑤ docker 重启 / 宿主重启恢复**：
@@ -255,6 +268,20 @@
 - **宿主重启**：systemd unit `station-firewall.service`（`After=docker.service network.target`，`WantedBy=multi-user.target`）自动应用。
 - **docker daemon reload/重启**（`DOCKER-USER` 被 Docker 重建清空，jump 丢失）：① `docker.service` drop-in `ExecStartPost=/usr/local/bin/station-firewall-apply`；② reconciler 定时对账检测 `-j STATION-DOCKER-USER` jump 缺失 → 重写 rules.v4（触发 path unit 重应用）+ 告警。
 - **portal/reconciler 不直接持 root**：只写 `/docker/station-edge/firewall/rules.v4`（600）；`station-firewall.path`（path unit）监听文件变化自动触发 `station-firewall.service`。
+
+**⑥ 已落地（issue #1163：生成侧 = Milestone B，宿主 apply = Milestone C）**：
+
+| 交付文件 | 安装为 | 作用 |
+|---|---|---|
+| `deploy/firewall/station-firewall-apply` | `/usr/local/bin/station-firewall-apply`（权限 `755`） | 确保两个 own chain 存在 → `iptables-restore --test --noflush` dry-run → **只**清 `STATION-INPUT` / `STATION-DOCKER-USER` → `iptables-restore --noflush` → 先删后插把带 `station-fw` 标记的跳转挂进 `INPUT` 与 `DOCKER-USER` |
+| `deploy/firewall/station-firewall.service` | `/etc/systemd/system/station-firewall.service` | ⑤ 的**开机**路径（`Type=oneshot`、`After=docker.service network.target`、`WantedBy=multi-user.target`） |
+| `deploy/firewall/station-firewall.path` | `/etc/systemd/system/station-firewall.path` | ⑤ 的**文件变化**路径（`PathModified=/docker/station-edge/firewall/rules.v4` → `Unit=station-firewall.service`）；被盯路径必须等于栈的 `FIREWALL_RULES_DIR_HOST` + `/rules.v4` |
+| `deploy/firewall/docker.service.drop-in.conf` | `/etc/systemd/system/docker.service.d/station-firewall.conf` | ⑤ 的 **daemon 重启**路径（`ExecStartPost=` 重放） |
+
+- **生成侧（portal）**：`renderFirewallRules` 是 `fde_networks` 的全量纯函数（同一快照字节恒等）；每拍**只在字节不同时重写**，相同则只 `utimes` 文件——正是这一点让宿主 path unit **每拍**（30s）重放而不重复 fsync。校验 fail-closed：subnet 无法 parse 或落在池外 ⇒ 抛错、保留 last-known-good 文件。
+- **安装步骤不在这里重写**：它在 `deploy/firewall/README.md`（+ `README.zh.md`）——脚本装成 `755`、单元进 `/etc/systemd/system/`、`systemctl daemon-reload`、`systemctl enable --now station-firewall.path`、docker drop-in，以及手工验收命令（`iptables -S STATION-INPUT` / `iptables -S STATION-DOCKER-USER`、`iptables -S INPUT | head`、`iptables-restore --test`）。
+- **兜底 DROP 的形状（④，按实现口径）**：规则文件缺失/读不到/为空，或 dry-run / 提交失败时，脚本清空两个 own chain 后改写——`STATION-INPUT`：`ESTABLISHED,RELATED ACCEPT`，再对两个池（`10.200.0.0/16`、`10.201.0.0/16`）各写 `-p tcp --dport 443 ACCEPT` 与 `-j DROP`；`STATION-DOCKER-USER`：对两个池各写一条 `-m conntrack --ctstate DNAT -j DROP` **和**一条一般 `-s <pool> -j DROP`（两者都在 `ESTABLISHED,RELATED ACCEPT` **之前**，所以 FDE 池的普通非 DNAT 转发出站也被阻断——回包 dst 是容器、不匹配 `-s <pool>`，故仍由末尾的 ACCEPT 放行）。两种路径下跳转都会重挂。退出码：`0` 已应用（或被 `FIREWALL_ENABLED=0` 关掉）· `1` 走了兜底 DROP · `2` `iptables` / `iptables-restore` 缺失。
+- **代码不做的事**：没有安装器——单元需运维在每台宿主上装一次（没装之前 portal 写的规则无人应用）；脚本也从不执行 `iptables -F` 于 `INPUT` / `FORWARD` / `DOCKER-USER`，并从不改链默认策略。
 
 ---
 

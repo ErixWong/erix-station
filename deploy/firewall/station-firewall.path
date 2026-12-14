@@ -1,0 +1,17 @@
+# station-firewall.path — 盯住规则文件，portal reconciler 每拍 touch 它就重放一次。
+# 安装：复制到 /etc/systemd/system/station-firewall.path，然后 `systemctl daemon-reload`
+#       再 `systemctl enable --now station-firewall.path`。
+# ⚠ PathModified 的路径必须与 compose 的 `FIREWALL_RULES_DIR_HOST` 对齐：
+#   生产宿主是 `/docker/station-edge/firewall`（本单元按它写死），
+#   开发栈缺省是仓库相对目录 `./traefik/firewall` ⇒ 那种机器上按 README 改这一行，
+#   或干脆用 `FIREWALL_ENABLED=0` 把防火墙关掉（仅限隔离开发机）。
+
+[Unit]
+Description=Watch Erix Station firewall rules.v4 and re-apply it
+
+[Path]
+PathModified=/docker/station-edge/firewall/rules.v4
+Unit=station-firewall.service
+
+[Install]
+WantedBy=multi-user.target

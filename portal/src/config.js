@@ -5,7 +5,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateHostnameGrammar } from './projects.js';
-import { parseCidr } from './ipam.js';
+import { parseCidr, resolveIpamPools } from './ipam.js';
 
 const DEFAULT_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 天，portal.md §2.5
 
@@ -88,6 +88,31 @@ function resolveAdminIpAllowlist(env) {
   if (valid.length === 0) {
     // eslint-disable-next-line no-console
     console.warn('[config] ⚠️ ADMIN_IP_ALLOWLIST 全部条目非法 ⇒ 管理台入口**不挂 ipAllowList**（对任何来源放行）');
+  }
+  return valid;
+}
+
+/**
+ * 受限用户的外网阻断规则里「放行的内网目标 CIDR」（issue #1163 Milestone B）。
+ * 形状照 `resolveAdminIpAllowlist`：逗号分隔，逐条 trim/`parseCidr`，非法条目丢弃并 warn，去重；
+ * 空 ⇒ `[]`（= 受限用户除宿主 Traefik/DNS 外无转发目标，按公司内网实际网段配置，值不进仓库）。
+ */
+function resolveFirewallIntranetCidrs(env) {
+  const raw = String(env.FIREWALL_INTRANET_CIDRS ?? '').trim();
+  if (!raw) return [];
+  const entries = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  const valid = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    try {
+      const normalized = parseCidr(entry).cidr;
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      valid.push(normalized);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn(`[config] ⚠️ FIREWALL_INTRANET_CIDRS 条目 ${JSON.stringify(entry)} 非法（${err.message}），已丢弃`);
+    }
   }
   return valid;
 }
@@ -421,6 +446,14 @@ export function loadConfig(env = process.env) {
     },
     // issue #650：宿主资源监控（采样器只在 `cli.js serve` 启动，`createServer` 不启动它）。
     systemMetrics: systemMetricsSettings(env),
+    // issue #1163 Milestone B：按用户外网访问权限的防火墙规则生成（portal 写盘，宿主 apply 在 Milestone C）。
+    // ⚠ 这几项是**启动期读**的宿主集成/安全边界配置：reconciler 循环一启动就照着写盘，不能进 DB
+    //（与 deploy-env-bootstrap 闸的口径一致，见 scripts/deploy-env-baseline.json floorReason）。
+    firewallEnabled: strictBoolEnv(env, 'FIREWALL_ENABLED', true),
+    firewallRulesDir: env.FIREWALL_RULES_DIR || '/etc/traefik/firewall',
+    firewallRulesFile: env.FIREWALL_RULES_FILE || 'rules.v4',
+    firewallIntranetCidrs: resolveFirewallIntranetCidrs(env),
+    ipamPools: resolveIpamPools(env),
   };
 }
 

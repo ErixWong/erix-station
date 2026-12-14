@@ -163,6 +163,10 @@ services:
       - ${TRAEFIK_DYNAMIC_DIR_HOST:-./traefik/dynamic}:/etc/traefik/dynamic
       # issue #64 R1：run 终态产物（worktree bundle tar.gz）持久卷（deploy-contract §2.2 ④）。
       - ${ERIX_ARTIFACTS_ROOT_HOST:-/srv/erix/artifacts}:/srv/erix/artifacts
+      # issue #1163 Milestone B：防火墙规则目录（deploy-contract §2.2 ③）。reconciler 在此写 rules.v4（mode 600）。
+      # ⚠ 只挂这一子目录，**不要**挂整个 station-edge 目录：reconciler 写方只应看见规则文件，
+      #   不该拿到整个边缘配置面。宿主路径可注入（开发期隔离用临时目录）。
+      - ${FIREWALL_RULES_DIR_HOST:-./traefik/firewall}:/etc/traefik/firewall
     environment:
       PORT: "8080"
       # 运行时身份 station_portal（最小 DML，deploy-contract §2.4/§3）
@@ -208,6 +212,13 @@ services:
       # 管理台入口的来源白名单（逗号分隔 CIDR）：**留空 = 不挂 ipAllowList（放行全部，= 今天的现状）**。
       # #233 防火墙未落地 ⇒ FDE 容器可达宿主任意端口，这里给运维一根当场能收紧的光纤。
       ADMIN_IP_ALLOWLIST: ${ADMIN_IP_ALLOWLIST:-}
+      # issue #1163 Milestone B：按用户外网访问权限的防火墙规则生成器（portal reconciler 写 rules.v4；宿主 apply 在 Milestone C）。
+      # 应急开关：`0` 时 reconciler 不读库不写盘（仅隔离开发机用，同 ADMIN_IP_ALLOWLIST 留 env 是 break-glass）。
+      FIREWALL_ENABLED: ${FIREWALL_ENABLED:-1}
+      # 容器内规则目录（与上面的 volume 目标路径同值）；文件名为 `rules.v4`（固定）。
+      FIREWALL_RULES_DIR: /etc/traefik/firewall
+      # 受限用户放行的内网目标 CIDR（逗号分隔）；**留空 = 受限用户除宿主 Traefik/DNS 外无转发目标**。
+      FIREWALL_INTRANET_CIDRS: ${FIREWALL_INTRANET_CIDRS:-}
       # 容器经 Traefik 访问 portal/LLM 的公共入口 base URL（scheme://host[:port]）。dev http+高端口 / prod https+443。
       # 由 ERIX_STATION_BASE_URL（agentd）与 config.json endpoint（worker provider）使用。
       TRAEFIK_WEB_PORT: ${TRAEFIK_WEB_PORT:-8090}

@@ -920,3 +920,112 @@ describe('AdminUsersView 开户主模型接受 vision（mount + fetch 桩，fix-
     expect(new Set(ALL_TYPE_MODELS.map((m) => m.type)).size).toBe(7);
   });
 });
+
+// ── issue #1163（Milestone A）：按用户「外网访问」开关（迁移 0060）─────
+// 钉三件事：① 勾选框按 DTO 渲染（true ⇒ 已勾、false ⇒ 未勾），文案不是键名；
+// ② 保存只发**一个** PATCH，载荷恰好 `{ internet_access_enabled: <boolean> }`（不夹带别的字段）；
+// ③ 成功后有反馈文案，且勾选框跟服务端回读对齐（不是只改本地）。
+describe('AdminUsersView · 外网访问开关（per-user，#1163）', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const json = (status: number, body: unknown): Response =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  const userOf = (internetAccess: boolean): AdminUser => ({
+    id: 'u-alice', login: 'alice', display_name: 'Alice', email: null, mail_otp_enabled: false,
+    totp_login_enabled: true, file_upload_enabled: false, internet_access_enabled: internetAccess,
+    role: 'fde', fde_name: 'alice', status: 'active', totp_enabled: false,
+    last_login_at: null, last_activity_at: null, onboarding: null, offboarding: null,
+  } as unknown as AdminUser);
+
+  /** mount 到「Edit → Security 已打开」，返回该节与全部 PATCH 载荷（body 已解析）。 */
+  async function mountWithSecurity(internetAccess: boolean) {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    let current: { items: Array<Record<string, unknown>> } = {
+      items: [userOf(internetAccess) as unknown as Record<string, unknown>],
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method;
+      if (url === '/api/admin/users' && !method) return json(200, current);
+      if (url === '/api/admin/users/u-alice' && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        patches.push(body);
+        // 服务端语义：接受该字段 ⇒ 下一次 GET 回读就是新值（fake 照 PATCH 更新列表，不好心兼平）。
+        current = {
+          items: current.items.map((u) => (u.id === 'u-alice' ? { ...u, ...body } : u)),
+        };
+        return json(200, { user: current.items[0] });
+      }
+      return json(200, { items: [] });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    await w.find('[data-test="edit-user"]').trigger('click');
+    await flushPromises();
+    await w.find('[data-test="edit-tab-security"]').trigger('click');
+    await flushPromises();
+    return {
+      w,
+      fetchFn,
+      patches,
+      section: () => w.get('[data-test="internet-access-section"]'),
+    };
+  }
+
+  const isChecked = (w: { element: Element }) => (w.element as HTMLInputElement).checked;
+
+  it('① DTO=true ⇒ 勾选框渲染且初始为已勾，保存可用，文案已 i18n（不是键名）', async () => {
+    const { w, section } = await mountWithSecurity(true);
+    const box = section().get('[data-test="edit-internet-access"]');
+    expect(isChecked(box), 'DTO true ⇒ 勾选框必须已勾').toBe(true);
+    expect((section().get('[data-test="save-internet-access"]').element as HTMLButtonElement).disabled)
+      .toBe(false);
+    expect(section().text(), '键插错层级的老事故：界面上直接出现键名').not.toContain('admin.fde.internetAccess');
+    expect(section().text()).toContain('外网访问');
+    expect(section().text()).toContain('允许访问外网');
+    w.unmount();
+  });
+
+  it('② DTO=false ⇒ 初始未勾；勾上后保存发单个 PATCH {internet_access_enabled:true} 并有成功反馈', async () => {
+    const { w, fetchFn, patches, section } = await mountWithSecurity(false);
+    expect(isChecked(section().get('[data-test="edit-internet-access"]'))).toBe(false);
+    // 用 `setValue` 而不是 `trigger('click')`：本控件住在 `<label>` 里，实测 `trigger('click')`
+    // 在这棵 DOM 树上对勾选框的净效果为零（PATCH 仍发初值）。`setValue` 直接落 `checked` + 触发 `change`，
+    // 钉的是 v-model 的真接线，不拿事件数量当判据。
+    await section().get('[data-test="edit-internet-access"]').setValue(true);
+    await section().get('[data-test="save-internet-access"]').trigger('click');
+    await flushPromises();
+    const calls = fetchFn.mock.calls.filter(([input, init]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      return url === '/api/admin/users/u-alice' && init?.method === 'PATCH';
+    });
+    expect(calls, '保存只该发一个 PATCH').toHaveLength(1);
+    expect(patches).toEqual([{ internet_access_enabled: true }]);
+    expect(section().text(), '必须有成功反馈').toContain('外网访问设置已保存');
+    expect(isChecked(section().get('[data-test="edit-internet-access"]')), '回读后必须对齐').toBe(true);
+    w.unmount();
+  });
+
+  it('③ DTO=true ⇒ 取消勾选后保存发单个 PATCH {internet_access_enabled:false}', async () => {
+    const { w, patches, section } = await mountWithSecurity(true);
+    await section().get('[data-test="edit-internet-access"]').setValue(false);
+    await section().get('[data-test="save-internet-access"]').trigger('click');
+    await flushPromises();
+    expect(patches, `载荷只该含这一字段，实得：${JSON.stringify(patches)}`).toHaveLength(1);
+    expect(patches[0]).toEqual({ internet_access_enabled: false });
+    expect(isChecked(section().get('[data-test="edit-internet-access"]'))).toBe(false);
+    expect(section().text()).toContain('外网访问设置已保存');
+    w.unmount();
+  });
+});
