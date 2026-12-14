@@ -463,6 +463,7 @@ export async function fetchCoachDto(pool, sessionId, { now } = {}) {
     `SELECT c.enabled, c.interval_ms, c.nudge_count, c.fail_count,
             c.checked_at, c.ticked_at, c.nudged_at, c.judging_at,
             c.last_verdict, c.last_advice, c.last_error, c.disabled_reason,
+            c.created_at,
             r.ended_at AS last_run_ended_at
        FROM session_coach c
        LEFT JOIN LATERAL (

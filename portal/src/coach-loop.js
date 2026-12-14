@@ -198,6 +198,10 @@ function makeDefaultDeps(pool, cfg, log, now) {
     },
     releaseLease: (sessionId) => q(`UPDATE session_coach SET judging_at = NULL WHERE session_id = $1`, [sessionId]),
     markTicked: (sessionId) => q(`UPDATE session_coach SET ticked_at = now(), updated_at = now() WHERE session_id = $1`, [sessionId]),
+    // 每拍一次的**心跳**：给所有 enabled 行刷 `ticked_at`，与候选筛选**解耦**（issue #1157）。
+    // 设计稿 §3 要求 `ticked_at` 每拍都写（被闸挡下的也算）；而候选查询带着间隔闸 + `LIMIT 5`，
+    // 只靠 per-session 的 `markTicked` 会让「没到点」的会话永远 NULL ⇒ 3 分钟后 §11 第 9 行必判 degraded。
+    markAllTicked: () => q(`UPDATE session_coach SET ticked_at = now(), updated_at = now() WHERE enabled`),
     casGuard: async (candidate) => {
       const res = await q(CAS_GUARD_SQL, [candidate.session_id, candidate.nudge_count]);
       return res.rowCount > 0;
@@ -398,6 +402,8 @@ export function startCoachLoop(pool, config = {}, injected = {}) {
     if (stopped) return { handled: 0, stopped: true };
     if (inflight) return inflight; // 重入等同一轮（不并发、不静默丢弃）
     const round = (async () => {
+      // 心跳（issue #1157）：一拍一次，与候选无关；失败只 warn，不挡本轮判定。
+      try { await deps.markAllTicked(); } catch (err) { log?.warn?.(`[coach] 心跳写失败（本轮照常判定）：${err?.message || err}`); }
       let candidates;
       try {
         candidates = await deps.loadCandidates();

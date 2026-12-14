@@ -4,6 +4,7 @@ import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import * as auth from '../src/auth.js';
 import { FakePool } from './fake-pool.js';
+import { fetchCoachDto } from '../src/sessions.js';
 
 const SESSION = '11111111-1111-4111-8111-111111111111';
 const USER = { id: '22222222-2222-4222-8222-222222222222', login: 'alice', passwordHash: 'p', status: 'active' };
@@ -154,6 +155,30 @@ test('GET 无 coach 行 ⇒ 200 off 默认 DTO', async () => {
     assert.equal(coach.last_verdict, null);
     assertCoachShape(coach);
   } finally { await app.close(); }
+});
+
+// —— 测试 1b：issue #1157 缺陷 A —— 读侧 SELECT 必须带 created_at，刚建的行读出来是 waiting（不是 degraded）——
+// 写侧 PUT 走 `RETURNING *`（有 created_at）说「20 分钟后查」，读侧 GET 漏了这一列就翻成「判定不可用」。
+test('fetchCoachDto：SELECT 带 created_at；刚建的行（ticked_at 仍为 NULL）⇒ waiting 而非 degraded', async () => {
+  const now = Date.parse('2026-12-14T00:00:00.000Z');
+  const row = mkCoach({
+    enabled: true, ticked_at: null, created_at: new Date(now - 5_000),
+    last_run_ended_at: new Date(now - 60_000),
+  });
+  let seenSql = '';
+  const pool = {
+    query: async (sql) => { seenSql = String(sql).replace(/\s+/g, ' '); return { rows: [row] }; },
+  };
+  const dto = await fetchCoachDto(pool, SESSION, { now });
+  assert.ok(seenSql.includes('c.created_at'), '读侧 SELECT 必须选 created_at，否则 deriveCoachState 拿不到建行时刻');
+  assert.equal(dto.state, 'waiting', '刚建的行必须读作 waiting；判成 degraded 就是在说谎');
+  // 同一行放老 3 分钟以上（仍没 tick 过）⇒ 那才是真的 degraded（循环没跑到它）
+  const stale = mkCoach({
+    enabled: true, ticked_at: null, created_at: new Date(now - 600_000),
+    last_run_ended_at: new Date(now - 60_000),
+  });
+  const dto2 = await fetchCoachDto({ query: async () => ({ rows: [stale] }) }, SESSION, { now });
+  assert.equal(dto2.state, 'degraded');
 });
 
 // —— 测试 2：GET 有行 + 终态 run ⇒ 钉 waiting / due / checking 三格 state ——
