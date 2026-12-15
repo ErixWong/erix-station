@@ -119,6 +119,13 @@ describe('usageTone：≤50 不变色、锚点间线性插值、>100 钳到 100�
     expect(usageTone(75)?.text).toBe('rgb(194 65 12)');
   });
 
+  // 锚点之间的插值色也要钉死（否则改成「分段跳色」也能过上面那几条）。
+  it('锚点之间是线性插值：56.25 ⇒ rgb(81 49 4)、68.75 ⇒ rgb(178 82 10)、87.5 ⇒ rgb(190 47 20)', () => {
+    expect(usageTone(56.25)?.text).toBe('rgb(81 49 4)');
+    expect(usageTone(68.75)?.text).toBe('rgb(178 82 10)');
+    expect(usageTone(87.5)?.text).toBe('rgb(190 47 20)');
+  });
+
   it('100 ⇒ rgb(185 28 28)', () => {
     expect(usageTone(100)?.text).toBe('rgb(185 28 28)');
   });
