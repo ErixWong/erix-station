@@ -152,11 +152,12 @@ jobs:
             ${{ env.IMG_FDE }}:${{ steps.version.outputs.version }}
             ${{ env.IMG_FDE }}:latest
 
-      - name: '⑥ 构建并推送 fde-proxy 镜像（context = deploy/fde-proxy）'
+      - name: '⑥ 构建并推送 fde-proxy 镜像（context = 仓库根，#1197）'
         id: proxy
         uses: docker/build-push-action@v6
         with:
-          context: deploy/fde-proxy
+          # #1197 里程碑 2B：镜像要 COPY portal/shared/{user-space-dir,jail-mounts}.js ⇒ 上下文 = 仓库根。
+          context: .
           file: deploy/fde-proxy/Dockerfile
           push: true
           platforms: linux/amd64
