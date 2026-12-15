@@ -20,6 +20,8 @@ const EXPECTED = {
   TRAEFIK_DYNAMIC_DIR_HOST: '/docker/station-edge/dynamic',
   FIREWALL_RULES_DIR_HOST: '/docker/station-edge/firewall',
   ERIX_ARTIFACTS_ROOT_HOST: '/docker/station-portal/artifacts',
+  // 里程碑 2（#1197）：用户空间根也在这条判据里，宿主与 portal 容器内**同路径** `/docker`
+  ERIX_USERSPACE_ROOT_HOST: '/docker',
 };
 
 /** 取 compose 原文里所有 `${VAR:-默认}` 的默认段（可能多处：portal 写方与 edge 只读方共用同一宿主目录）。 */
@@ -72,6 +74,9 @@ const EXPECTED_MOUNT_LINES = {
   TRAEFIK_DYNAMIC_DIR_HOST: 2,   // portal 写方 + station-edge 只读方
   FIREWALL_RULES_DIR_HOST: 1,    // 只挂给 portal（reconciler 单一写方）
   ERIX_ARTIFACTS_ROOT_HOST: 1,   // 只挂给 portal（产物卷）
+  // 用户空间根：proxy 只读 + portal 读写，两处都必须走本变量（#1199 评审：只看整份原文时，
+  // 把这两条 volume 行删掉、只留 environment 里的插值，旧断言照样全绿 = 假绿）
+  ERIX_USERSPACE_ROOT_HOST: 2,
 };
 
 test('#1198 compose 里三个 WRITABLE 宿主目录的插值缺省必须是 /docker/<服务键>/ 下的字面值', () => {
@@ -103,6 +108,27 @@ test('#1198 挂载行数量与形态：读写两侧必须都走 `${VAR:-默认}:
     }
   }
   assert.deepEqual(problems, [], problems.join('\n  '));
+});
+
+test('#1197-2 用户空间根的两条挂载行：容器内目标必须就是 /docker（同路径，proxy 那条必须 ro）', () => {
+  // 「宿主与 portal 容器内同路径」是 2A 的裁决：materializer 因此不做路径翻译。
+  // 目标路径写成别的（如 /srv/erix/users 或 /workspace）⇒ 容器内看到的路径与宿主账不一致。
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  const re = /^\$\{ERIX_USERSPACE_ROOT_HOST:-([^}]*)\}:(.+)$/;
+  const rows = [];
+  for (const raw of compose.split('\n')) {
+    const line = raw.trim();
+    if (!line.startsWith('- ') || line.startsWith('- #')) continue;
+    const m = re.exec(line.slice(2).trim());
+    if (m) rows.push({ def: m[1], dest: m[2] });
+  }
+  assert.equal(rows.length, 2,
+    `用户空间根的挂载行应为 2 行（portal RW + proxy RO），实到 ${rows.length} 行：${JSON.stringify(rows)}`);
+  for (const r of rows) {
+    assert.equal(r.def, '/docker', `挂载行缺省 = ${JSON.stringify(r.def)}，期望 "/docker"`);
+  }
+  assert.deepEqual([...rows.map((r) => r.dest)].sort(), ['/docker', '/docker:ro'],
+    `两条挂载的容器内目标必须是 /docker（portal 一条 RW、proxy 一条 RO），实到 ${JSON.stringify(rows.map((r) => r.dest))}`);
 });
 
 test('#1198 portal 写方与 edge 只读方必须指向同一个 dynamic 宿主目录（只改一处会让读写分叉）', () => {

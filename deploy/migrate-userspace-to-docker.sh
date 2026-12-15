@@ -69,30 +69,72 @@ map_artifact_name() {
   printf '%s\n' "${DST_ARTIFACTS}/${name}"
 }
 
+# 枚举一层子项到全局数组 ENTRIES，并**检查 find 的退出码**。
+# `while read … < <(find …)` 里 find 的失败传不到外层（实测 `set -euo pipefail` 也照样吞），
+# 表现成"没枚举全 / 没迁完，但退出码 0"——比报错更糟。
+ENTRIES=()
+enum_children() {
+  local root="$1"; shift
+  local rc=0 f
+  f="$(mktemp -t migrate-enum.XXXXXX)"
+  find "$root" -mindepth 1 -maxdepth 1 "$@" -print0 > "$f" 2>/dev/null || rc=$?
+  ENTRIES=()
+  local p
+  while IFS= read -r -d '' p; do ENTRIES+=("$p"); done < "$f"
+  rm -f -- "$f"
+  if [ "$rc" -ne 0 ]; then die "枚举失败（find rc=$rc）：$root" 4; fi
+}
+
 # 两个路径所在「最近的已存在祖先」设备号是否相同（跨设备判定，不依赖路径本身存在）。
 nearest_existing_dir() {
   local p="$1"
   while [ ! -e "$p" ] && [ "$p" != "/" ]; do p="$(dirname "$p")"; done
   printf '%s\n' "$p"
 }
+# 设备号读不到就**返回非 0**，绝不返回空串：两个空串相等会被判成"同设备"，
+# 于是跨设备的迁移选走 `mv`，把脚本自己声明的"跨设备走 cp -a + verify"这条防线整个绕掉。
+device_of() {
+  local p d
+  p="$(nearest_existing_dir "$1")"
+  [ -n "$p" ] || { warn "找不到已存在的祖先目录：$1"; return 1; }
+  d="$(stat -c %d "$p" 2>/dev/null)" || { warn "读设备号失败：stat %d $p"; return 1; }
+  [ -n "$d" ] || { warn "设备号为空：$p"; return 1; }
+  printf '%s\n' "$d"
+}
+
+# 判不了就返回非 0 ⇒ 调用方落到 cp -a + verify（保守路径），不退回 mv。
 same_device() {
   local a b
-  a="$(stat -c %d "$(nearest_existing_dir "$1")")"
-  b="$(stat -c %d "$(nearest_existing_dir "$2")")"
+  a="$(device_of "$1")" || return 1
+  b="$(device_of "$2")" || return 1
   [ "$a" = "$b" ]
 }
 
-# 校验 cp -a 结果：字节数 + 文件数（至少 du 与文件数，够作删源前提）。
+# 校验 cp -a 结果：**逐条比内容**，不比汇总值。
+# 评审 #1199：只比"条目数 + du 字节数"挡不住同名同大小内容不同（实测 src=AAAA / dst=BBBB
+# 两个汇总值都相等），而校验一过就 `rm -rf` 源 ⇒ 丢掉迁移前唯一正确的那份。
 verify_copy() {
-  local src="$1" dst="$2" sc dc sb db
+  local src="$1" dst="$2" rel tgt
+  while IFS= read -r -d '' p; do
+    rel="${p#"$src"/}"
+    if [ -L "$p" ]; then
+      tgt="$(readlink "$p")"
+      [ "$(readlink "$dst/$rel" 2>/dev/null)" = "$tgt" ] || { warn "符号链接指向不一致：$rel -> $tgt"; return 1; }
+    elif [ -d "$p" ]; then
+      [ -d "$dst/$rel" ] || { warn "目标缺目录：$rel"; return 1; }
+    elif [ -f "$p" ]; then
+      [ -f "$dst/$rel" ] || { warn "目标缺文件：$rel"; return 1; }
+      cmp -s "$p" "$dst/$rel" || { warn "内容不一致：$rel"; return 1; }
+    else
+      warn "未覆盖的条目类型（设备/管道/socket 等）：$rel"
+      return 1
+    fi
+  done < <(find "$src" -mindepth 1 -print0)
+  # 反向兜住"目标多东西"（上面只走源侧清单）
+  local sc dc
   sc="$(find "$src" | wc -l | tr -d ' ')"
   dc="$(find "$dst" | wc -l | tr -d ' ')"
-  sb="$(du -sb "$src" | cut -f1)"
-  db="$(du -sb "$dst" | cut -f1)"
-  if [ "$sc" != "$dc" ] || [ "$sb" != "$db" ]; then
-    warn "校验不一致：src(files=$sc bytes=$sb) vs dst(files=$dc bytes=$db)"
-    return 1
-  fi
+  [ "$sc" = "$dc" ] || { warn "条目数不一致：src=$sc dst=$dc"; return 1; }
   return 0
 }
 
@@ -140,9 +182,10 @@ migrate_userspace_entry() {
 migrate_artifacts() {
   [ -d "$SRC_ARTIFACTS" ] || { log "(源 artifacts 目录不存在，跳过：$SRC_ARTIFACTS)"; return 0; }
   log "artifacts：$SRC_ARTIFACTS/*  ->  $DST_ARTIFACTS/"
-  local name dst
+  local name dst path
   # 用 NUL 分隔遍历，容忍怪名字
-  while IFS= read -r -d '' path; do
+  enum_children "$SRC_ARTIFACTS"
+  for path in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
     name="$(basename "$path")"
     COUNT_PLAN_ARTIFACTS=$((COUNT_PLAN_ARTIFACTS + 1))
     dst="$(map_artifact_name "$name")"
@@ -156,7 +199,7 @@ migrate_artifacts() {
       [ -d "$DST_ARTIFACTS" ] || mkdir -p "$DST_ARTIFACTS"
       move_one "$path" "$dst" "artifact/${name}"
     fi
-  done < <(find "$SRC_ARTIFACTS" -mindepth 1 -maxdepth 1 -print0)
+  done
 }
 
 # DST 下已存在、SRC 根里没有对应工位的 `fde-*` 目录 = **孤儿**（旧 D8 原案的容器 cwd 残留等）。
@@ -164,10 +207,11 @@ migrate_artifacts() {
 # ⚠ 必须在迁移循环**之前**调用：`mv` 之后源目录就没了，刚迁完的工位会被自己误判成孤儿。
 report_orphan_dirs() {
   [ -d "$DST_USERS_ROOT" ] || return 0
-  local name orphans=0
+  local name orphans=0 path
   log ""
   log "孤儿 ${DST_FDE_PREFIX}* 目录（目标根下有、源根里没有 ⇒ 不是迁移项，但会被 workspaceExists() 当真实工位）："
-  while IFS= read -r -d '' path; do
+  enum_children "$DST_USERS_ROOT" -type d -name "${DST_FDE_PREFIX}*"
+  for path in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
     name="$(basename "$path")"
     name="${name#"$DST_FDE_PREFIX"}"
     [ -e "$SRC_USERS_ROOT/$name" ] && continue
@@ -177,7 +221,7 @@ report_orphan_dirs() {
     else
       log "  - $path"
     fi
-  done < <(find "$DST_USERS_ROOT" -mindepth 1 -maxdepth 1 -type d -name "${DST_FDE_PREFIX}*" -print0 2>/dev/null)
+  done
   if [ "$orphans" = "0" ]; then
     log "  （无）"
   else
@@ -190,11 +234,12 @@ plan_and_run() {
   log "用户空间：$SRC_USERS_ROOT/<fde>  ->  $DST_USERS_ROOT/${DST_FDE_PREFIX}<fde>"
   report_orphan_dirs
   if [ -d "$SRC_USERS_ROOT" ]; then
-    local name
-    while IFS= read -r -d '' path; do
+    local name path
+    enum_children "$SRC_USERS_ROOT"
+    for path in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
       name="$(basename "$path")"
       migrate_userspace_entry "$name"
-    done < <(find "$SRC_USERS_ROOT" -mindepth 1 -maxdepth 1 -print0)
+    done
   else
     log "(源用户空间根不存在，跳过：$SRC_USERS_ROOT)"
   fi
@@ -241,6 +286,41 @@ self_test() {
 
   # 跨设备判定：同一 tmp 内应判同设备
   same_device "$tmp/a/b/c" "$tmp/d/e" && echo "  ok: 同 tmp 判同设备" || { echo "  FAIL: same_device 同目录"; fail=1; }
+
+  # 内容级校验：同名同大小、内容不同必须判失败（汇总值相等挡不住它；过校验就会 rm -rf 源）
+  mkdir -p "$tmp/vc/src" "$tmp/vc/dst"
+  printf 'AAAA' > "$tmp/vc/src/f"; printf 'BBBB' > "$tmp/vc/dst/f"
+  if verify_copy "$tmp/vc/src" "$tmp/vc/dst" >/dev/null 2>&1; then
+    echo "  FAIL: 内容不同却过了删源校验"; fail=1
+  else
+    echo "  ok: verify_copy 拒\"同名同大小内容不同\""
+  fi
+  printf 'AAAA' > "$tmp/vc/dst/f"
+  verify_copy "$tmp/vc/src" "$tmp/vc/dst" >/dev/null 2>&1 \
+    && echo "  ok: verify_copy 收内容相同" || { echo "  FAIL: 内容相同被误拒"; fail=1; }
+  # 符号链接指向必须一致（cp -a 若没保住 link 指向，删源后无从恢复）
+  ln -s ./f "$tmp/vc/src/l"; ln -s ./nope "$tmp/vc/dst/l"
+  if verify_copy "$tmp/vc/src" "$tmp/vc/dst" >/dev/null 2>&1; then
+    echo "  FAIL: 符号链接指向不同却过校验"; fail=1
+  else
+    echo "  ok: verify_copy 拒符号链接指向不同"
+  fi
+
+  # 枚举失败必须报错：`while read < <(find …)` 会吞掉 find 的退出码（实测 set -euo pipefail 也吞），
+  # 于是"没枚举全 + 退出码 0"= 迁移没做完却像成功了。enum_children 把 rc 检查接回来。
+  if ( enum_children "$tmp/no-such-root-here" ) >/dev/null 2>&1; then
+    echo "  FAIL: 枚举不存在的根没报错（退出码被吞）"; fail=1
+  else
+    echo "  ok: 枚举失败会报错，不静默"
+  fi
+
+  # stat 读不到设备号 ⇒ same_device 必须返回非 0（不许把两个空串当"同设备"而改走 mv）
+  mkdir -p "$tmp/stubbin"; printf '#!/bin/sh\nexit 1\n' > "$tmp/stubbin/stat"; chmod +x "$tmp/stubbin/stat"
+  if PATH="$tmp/stubbin:$PATH" same_device "$tmp/a/b/c" "$tmp/d/e" >/dev/null 2>&1; then
+    echo "  FAIL: stat 失败被判成同设备（会走 mv 绕开 cp -a + verify）"; fail=1
+  else
+    echo "  ok: stat 失败不再判同设备"
+  fi
 
   if [ "$fail" = "0" ]; then echo "self-test PASS"; return 0; else echo "self-test FAIL"; return 1; fi
 }
