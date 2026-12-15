@@ -253,6 +253,11 @@ export function generateTraefikConfig({
   // `/api/internal`，容器内经 http 直连）与 LLM 路由（容器内 http://station-litellm:4000）**不挂**——
   // 给它们加 `tls: {}` 会让容器里的 http 请求当场失败。
   secureEntryPoint = null,
+  // #1193：LiteLLM 管理面 host（litellm.<base>）与其后端 service URL。两者缺省（llmAdminHost == null
+  // 或空串）⇒ **不生成**管理面 router/service，老部署的 routes.yml 字节不变（与 adminHost/secureEntryPoint
+  // 同一 fail-closed 缺省口径）。生产路径由 config.js 按 LLM_ADMIN_HOST 决定。
+  llmAdminHost = null,
+  llmGatewayUrl = null,
 }) {
   // F9：渲染边界严格校验，拒绝换行/控制字符/非法字符（DB 无 CHECK，代码层挡）。
   if (!isValidHostname(portalHost)) throw new Error(`invalid portal hostname: ${JSON.stringify(portalHost)}`);
@@ -276,6 +281,13 @@ export function generateTraefikConfig({
     if (!isValidHostname(adminHost)) throw new Error(`invalid admin hostname: ${JSON.stringify(adminHost)}`);
     assertSafeToken(adminEntryPoint, 'adminEntryPoint');
     for (const r of adminIpAllowlist) parseCidr(r);
+  }
+  // #1193：LiteLLM 管理面 host 与其 service URL 同一 fail-closed 口径——非法 host（含换行/控制字符）或
+  // 非法/缺失的网关 URL 直接拒渲染（不落半截配置）。host 缺省/空串 ⇒ 整段不生成。
+  const llmAdminEnabled = typeof llmAdminHost === 'string' && llmAdminHost !== '';
+  if (llmAdminEnabled) {
+    if (!isValidHostname(llmAdminHost)) throw new Error(`invalid llm admin hostname: ${JSON.stringify(llmAdminHost)}`);
+    assertHttpUrl(llmGatewayUrl, 'llmGatewayUrl');
   }
 
   const forwardAuthAddress = `${portalBackendUrl.replace(/\/$/, '')}/api/forward-auth`;
@@ -411,6 +423,30 @@ export function generateTraefikConfig({
     }
   }
 
+  // ---- #1193：LiteLLM 管理面 host（litellm.<base>）----
+  // 给管理员从外部访问 LiteLLM 管理 API 与**内置 UI**（`/ui`；用户裁决反转了旧「不暴露自带 UI」口径）。
+  // · 双 router 形态同 portal：router 带 `tls: {}` 会从**非 TLS 入口消失**，故 web 一条不带 tls、
+  //   secure 入口一条带 `tls: {}`（本仓 websecure 无全局 tls，逐 router 开 TLS）。
+  // · rule 只有 `Host(...)`，**无 middlewares**：不加 ClientIP、不注入 headers ⇒ 客户端自带 Authorization
+  //   原样透传给 LiteLLM，管理端点无 key 时由 LiteLLM 自己回 401（管理面鉴权归 LiteLLM，不在边缘做）。
+  // · priority 200（Host 互斥，与 internal/预览同档，不互相抢注）。
+  if (llmAdminEnabled) {
+    lines.push('    litellm-admin:');
+    lines.push(`      entryPoints: [${entryPoint}]`);
+    lines.push(`      rule: ${yq(`Host(\`${llmAdminHost}\`)`)}`);
+    lines.push('      priority: 200');
+    lines.push('      service: llm-admin-gateway');
+    if (secure !== null) {
+      // 同上：TLS 与非 TLS 必须两个 router（一个 router 带 tls 会从 web 上消失）。
+      lines.push('    litellm-admin-secure:');
+      lines.push(`      entryPoints: [${secure}]`);
+      lines.push(`      rule: ${yq(`Host(\`${llmAdminHost}\`)`)}`);
+      lines.push('      priority: 200');
+      lines.push('      service: llm-admin-gateway');
+      lines.push('      tls: {}');
+    }
+  }
+
   lines.push('  middlewares:');
   lines.push('    fde-auth:');
   lines.push('      forwardAuth:');
@@ -459,6 +495,18 @@ export function generateTraefikConfig({
   lines.push('      loadBalancer:');
   lines.push('        servers:');
   lines.push(`          - url: ${yq(portalBackendUrl)}`);
+  // #1193：管理面 service。⚠ **不能复用 llm-gateway**——那条 service 定义在 llm-routes.yml，而零 active
+  // binding 时整份文件会被 unlink（见 generateLlmTraefikConfig / LLM_EMPTY_CONFIG），复用的话管理面会随
+  // 「无 FDE 数据面绑定」一起消失。故新建独立 service 指向同一 LiteLLM 网关 URL，并同样保留 flushInterval
+  // （内置 UI 的流式响应需要短 flush）。
+  if (llmAdminEnabled) {
+    lines.push('    llm-admin-gateway:');
+    lines.push('      loadBalancer:');
+    lines.push('        servers:');
+    lines.push(`          - url: ${yq(llmGatewayUrl)}`);
+    lines.push('        responseForwarding:');
+    lines.push('          flushInterval: 100ms');
+  }
   for (let i = 0; i < allocations.length; i++) {
     const name = routerNames[i];
     const a = allocations[i];
@@ -801,6 +849,9 @@ async function renderRouteFiles(pool, config, { assertText = assertRenderedRoute
       adminHost: config.adminHost,
       adminEntryPoint: config.traefikAdminEntryPoint,
       adminIpAllowlist: config.adminIpAllowlist ?? [],
+      // #1193：管理面 host + 其 service URL（config.js 提供；缺省空 ⇒ 不生成，老测试快照不变）。
+      llmAdminHost: config.llmAdminHost ?? null,
+      llmGatewayUrl: config.llmGatewayUrl,
     });
     validateTraefikConfig(text, state.allocations);
     llmText = generateLlmTraefikConfig({
@@ -829,6 +880,8 @@ async function renderRouteFiles(pool, config, { assertText = assertRenderedRoute
         adminHost: config.adminHost,
         llmHost: config.llmHost,
         llmGatewayUrl: config.llmGatewayUrl,
+        // #1193：让 assertText 把 `Host(litellm.<base>)` 当合法保留 host（见 reservedPlatformHosts）。
+        llmAdminHost: config.llmAdminHost ?? null,
       },
       file: config.traefikDynamicFile ?? 'routes.yml',
       llmFile: config.traefikLlmDynamicFile ?? 'llm-routes.yml',

@@ -104,7 +104,7 @@ export function assertFdeSubnet(cidr, { pools = FDE_IPAM_POOLS, expectedPrefix }
  */
 export function reservedPlatformHosts(config = {}) {
   const set = new Set();
-  for (const h of [config.portalHost, config.adminHost, config.llmHost]) {
+  for (const h of [config.portalHost, config.adminHost, config.llmHost, config.llmAdminHost]) {
     if (typeof h === 'string' && h !== '') set.add(h);
   }
   for (const h of config.portalInternalHosts ?? []) {

@@ -391,6 +391,10 @@ export function loadConfig(env = process.env) {
     adminIpAllowlist: resolveAdminIpAllowlist(env),
     adminPublicBaseUrl: resolveAdminPublicBaseUrl(adminHost, adminPort),
     llmHost: env.LLM_HOST || `llm.${env.BASE_DOMAIN || 'localhost'}`,
+    // #1193：LiteLLM 管理面（管理 API + 内置 UI `/ui`）对外 host。缺省 `litellm.<BASE_DOMAIN>`；
+    // `LLM_ADMIN_HOST` 与 `BASE_DOMAIN` 都没给 ⇒ 空串 ⇒ 路由生成器**不生成管理面 router/service**
+    // （与数据面 `llm.<base>` 分开；边缘不加 ClientIP/headers 注入，Authorization 透传给 LiteLLM）。
+    llmAdminHost: env.LLM_ADMIN_HOST || (env.BASE_DOMAIN ? `litellm.${env.BASE_DOMAIN}` : ''),
     // ---- 容器经 Traefik 访问 portal/LLM 的公共入口 base URL（scheme://host[:port]）----
     // dev：web entrypoint http + 高端口；prod：websecure entrypoint https + 443（隐式）。
     // 由 ERIX_STATION_BASE_URL（agentd）与 config.json endpoint（worker provider）使用。
