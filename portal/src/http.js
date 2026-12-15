@@ -2280,6 +2280,8 @@ async function handleAdminApi(req, res, ctx, url) {
       const provider = await llm.updateProvider(ctx.llmGateway, providerId, body);
       // §5 类3：远端 credential 已改 ⇒ 尽力补审计。**不记凭据内容**：`fields` 只列本次 patch 的键名，
       // `base_url_changed`/`credential_rotated` 是布尔形状（base_url 新值可记但这里只给「改没改」，凭据值一律不记）。
+      // #1179：门户简写 `api_key` 与整包 `credential_values` 都算轮换 ⇒ 两个都得进判据（只判后者时
+      // 前端「轮换密钥」这条路径在审计里显示为「没换过密钥」）。
       await auth.auditBestEffort(ctx.pool, ctx.log, {
         actorId: session.user.id,
         action: ACTIONS.ADMIN_LLM_PROVIDER_UPDATED,
@@ -2287,7 +2289,7 @@ async function handleAdminApi(req, res, ctx, url) {
         details: {
           fields: Object.keys(body ?? {}),
           base_url_changed: body?.base_url !== undefined,
-          credential_rotated: body?.credential_values !== undefined,
+          credential_rotated: body?.credential_values !== undefined || body?.api_key !== undefined,
         },
       });
       return sendJson(res, 200, { provider });
