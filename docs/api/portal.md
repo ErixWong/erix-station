@@ -2744,6 +2744,8 @@ Response `200`: the updated Approval; once the runner polls the decision it cont
 Errors: `404 not_found`; `409 already_decided` (already `approved`/`denied`); `409 approval_expired` (the approval has timed out to `expired`, a late decision is rejected, §9.10).
 
 ### 4.9 Admin console LLM model management (`/api/admin/llm/*`, #296)
+> ⚠️ **#1181 supersedes the `max_output_tokens` material in this section (2026-01-08).** The console now has a **single `max_tokens` field**; `max_output_tokens` is retired as a separate admin field and the "reset to 1/4" button is gone. Write side still binds `litellm_params.max_tokens` = `model_info.max_output_tokens` (backward compat), but the read side no longer derives a `floor(context_window/4)` "effective value" fallback (no explicit `max_tokens` ⇒ `null`). The runner also no longer clamps to 1/4 (§9.5 / `runner-integration.md`). The `#309`/`#314`/`#316` text below is historical rationale; #1181 wins on any conflict.
+
 
 The whole line is **admin-only** (non-admin ⇒ `403 forbidden`; error body in §1.1). This section covers only the **model** line,
 the focus being to split "rename" into two fields —— for the rest (provider add/delete, user LLM config, heartbeat, price list) the code and the tests are the source of truth.
@@ -5808,6 +5810,8 @@ portal only asks "is this event stream tier". Verified just now (engine installe
 Errors: `400 validation_failed` (count/byte overflow, `payload` not an object, `client_event_id` malformed); `401 token_invalid / token_revoked`; `403 run_ownership_mismatch`; `404 run_not_found`; `409 lease_lost`; `409 run_terminal` (a terminal run no longer accepts events——terminal barrier, runner §7.6); `429 rate_limited`; 5xx unbounded backoff retry (§9.13).
 
 ### 9.5 `POST /api/internal/heartbeat` (U4: heartbeat + lease renewal)
+> ⚠️ **#1181 note.** The heartbeat downlink still carries `max_output_tokens` (backend unchanged), but the runner no longer clamps it: it forwards `{context_window, max_output_tokens}` only when both are valid positive integers and `max_output_tokens ≤ floor(context_window/4)`; otherwise it omits model metadata entirely (no invented value). The console has no separate `max_output_tokens` field (§4.9).
+
 
 Request (interval **15s** ⚠️):
 

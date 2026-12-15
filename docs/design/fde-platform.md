@@ -704,6 +704,8 @@ Four cautions:
   to create the credential / mock model and FDE binding, covering the virtual key allowlist and the injection chain; it no longer depends on the old architecture.
 
 ### 11.5 Usage and billing (pricing, unknown pricing, spend and 429) (issue #164)
+> ⚠️ **#1181 supersedes the `max_output_tokens` bullet in this section.** The `max_output_tokens` / `litellm_params.max_tokens` same-value binding remains, but `max_output_tokens` is no longer an admin-visible field (single `max_tokens` in the console), and the `≤ floor(context_window/4)` write cap plus the runner 1/4 clamp are retired (see portal.md §4.9 / §9.5).
+
 
 > Background: the per-FDE virtual key minted by the admin console used to have `spend` permanently at `0.0` — LiteLLM's cost table **matches by model name**, and our model catalog uses custom names (`deepseek-v4-pro`, `glm-5.3-flash-awq`, etc.), which the built-in price table does not contain → the amount cannot be computed.
 

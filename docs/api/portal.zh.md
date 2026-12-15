@@ -2744,6 +2744,8 @@ judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls
 错误：`404 not_found`；`409 already_decided`（已 `approved`/`denied`）；`409 approval_expired`（审批已超时 `expired`，迟到决定被拒，§9.10）。
 
 ### 4.9 管理台 LLM 模型管理（`/api/admin/llm/*`，#296）
+> ⚠️ **#1181 取代本节关于 `max_output_tokens` 的内容（2026-01-08）。** 管理台现在只剩**一个 `max_tokens` 字段**；`max_output_tokens` 作为独立管理字段退役，「按 1/4 重设」按钮移除。写侧仍同值绑定 `litellm_params.max_tokens` = `model_info.max_output_tokens`（向后兼容），但读侧对新模型不再算 `floor(context_window/4)`「生效值」回退（没显式 `max_tokens` ⇒ `null`）。runner 也不再钳到 1/4（见 §9.5 / `runner-integration.md`）。下面 `#309`/`#314`/`#316` 文字保留为历史理由，与上文冲突处一律以 #1181 为准。
+
 
 整条线 **admin-only**（非 admin ⇒ `403 forbidden`，错误体见 §1.1）。本节只覆盖**模型**这条线，
 重点是把「改名」拆成两个字段——其余（供应商增删、用户 LLM 配置、心跳、价目表）行为以代码与测试为准。
@@ -5800,6 +5802,8 @@ portal 只问「这条事件是不是 stream 档」。现查（本机已安装�
 错误：`400 validation_failed`（条数/字节超限、`payload` 非对象、`client_event_id` 格式非法）；`401 token_invalid / token_revoked`；`403 run_ownership_mismatch`；`404 run_not_found`；`409 lease_lost`；`409 run_terminal`（终态 run 不再接受事件——终态 barrier，runner §7.6）；`429 rate_limited`；5xx 无限退避重试（§9.13）。
 
 ### 9.5 `POST /api/internal/heartbeat`（U4：心跳 + 租约续期）
+> ⚠️ **#1181 说明。** 心跳下行仍带 `max_output_tokens`（后端未改），但 runner 不再钳制它：只有当两值都是合法正整数且 `max_output_tokens ≤ floor(context_window/4)` 时才透传 `{context_window, max_output_tokens}`，否则整对不传元数据（不发明值）。管理台已无独立 `max_output_tokens` 字段（见 §4.9）。
+
 
 请求（间隔 **15s** ⚠️）：
 
