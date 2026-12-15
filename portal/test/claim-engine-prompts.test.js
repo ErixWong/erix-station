@@ -101,11 +101,11 @@ test('#1177B-4 读 platform_prompts 抛 ⇒ claim 不阻断、ticket 里没有 e
   assert.ok(ticket?.run, '读库失败绝不能让 claim 失败');
   assert.ok(!('engine_prompts' in ticket.run), '读不到 ⇒ 整个键不出现');
   // issue #1182 优化 3：`resolveEnginePrompts` 不再自己 warn（readRow 已经按 reason 留痕）；
-  //   claim 共用那一次 `loadResolved`→`readRow` 会在 read_failed 时 warn。新口径：仍有一条可定位的 warn。
-  assert.ok(warns.some((w) => /platform_prompts|platform prompt/i.test(w)),
-    `要留一条来自 readRow 的可定位 warn，实际：${JSON.stringify(warns)}`);
-  // 且不得是 resolveEnginePrompts 自己重复的引擎提示词文案（已降 debug）。
-  assert.ok(!warns.some((w) => /engine prompt render failed/i.test(w)),
+  //   claim 共用那一次 `loadResolved`→`readRow` 会在 read_failed 时 warn。新口径：**恰好一条**可定位的 warn。
+  assert.equal(warns.filter((w) => /platform_prompts|platform prompt/i.test(w)).length, 1,
+    `只允许一条来自 readRow 的可定位 warn，实际：${JSON.stringify(warns)}`);
+  // 且不得是 resolveEnginePrompts / internal 自己重复的告警（中英文两条文案都拦）。
+  assert.ok(!warns.some((w) => /engine prompt render failed|引擎提示词读不到/i.test(w)),
     `引擎提示词读侧不再自己 warn，实际：${JSON.stringify(warns)}`);
 });
 

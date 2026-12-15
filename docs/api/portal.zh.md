@@ -4287,9 +4287,9 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 
 **内置默认文本是双语的（issue #1008，方案 A）** [measured]：
 
-- `AGENTS_MD_TEMPLATE_BODY`、`TITLE_SYSTEM_PROMPT` 各有一份英文件（`AGENTS_MD_TEMPLATE_BODY_EN` 在 `portal/src/materializer.js`、`TITLE_SYSTEM_PROMPT_EN` 在 `portal/src/title-llm.js`），中文原件**一个字节都不动**。管理员的 override **逐字节照搬** —— 语言不参与对它的任何加工（`override !== ''` 时连 locale 都不查）。
+- `AGENTS_MD_TEMPLATE_BODY`、`TITLE_SYSTEM_PROMPT` 各有一份英文件（`AGENTS_MD_TEMPLATE_BODY_EN` 在 `portal/src/materializer.js`、`TITLE_SYSTEM_PROMPT_EN` 在 `portal/src/title-llm.js`），中文原件**一个字节都不动**。管理员的 override **逐字节照搬** —— 只有一个例外：覆写正文里含 `{{language}}` 时，该占位符在渲染时按属主语言替换（`~/AGENTS.md` 注入在 claim 时、会话标题在 `resolveEffectiveTitlePrompt` 里）；不含占位符的覆写不参与任何语言加工（`override !== ''` 且正文无占位符时连 locale 都不查，#1182）。
 - **语言怎么选**：`~/AGENTS.md` 那一份跟**工位属主**的 `users.locale`（按 `fde_name` 查，`portal/src/platform-prompts.js:360`）；会话标题的 system prompt 跟**会话属主**的 `users.locale`（`title-llm.js#titleSystemPromptFor`，`portal/src/title-llm.js:71`）。取值一律过 `normalizeUserLocale()`，**`null` / 脏值 / 查不到 / 读失败 ⇒ `zh-CN`**（= 那张单之前的逐字节行为，这也是它既有判据一条都不用改的原因）。管理台 DTO 与 HTTP 响应里的**内置默认文本**按**请求语言**渲染（`resolveRequestLocale(req)`）—— 两个问题不同，也保持分开。
-- **写侧字节闸取两种语言的更坏那份**：保存时不知道这份文本日后会渲染成哪种语言，所以 `agentsMdGateRenderBudget()`（`portal/src/materializer.js:546`）的 `templateBytes` 取两份模板正文的**较大**值，标识行取两者的**更长**那份（同一个 `fdeName`，按字节取 max）。覆写里的 `{{language}}` 占位符同样按**最坏情况渲染**计入 token 闸（#1182，见上）。
+- **写侧 token 闸取两种语言的更坏那份**：保存时不知道这份文本日后会注入给哪种语言的工位，所以闸按中 / 英两份内置模板里 `estimateTokens` 更大的那份算（`agentsMdTemplateWorstTokens()`，`portal/src/materializer.js`）；覆写里的 `{{language}}` 占位符同样按**最坏情况渲染**计入 token 闸（#1182，见上）。字节预算 `agentsMdGateRenderBudget()` 只服务展示 / 字节预览，不是这道闸。
 - 英文正文的自律：**条数与中文一一对应、字节数不超过中文** —— 而且**不靠抬高** `AGENTS_MD_INJECT_MAX_BYTES` 去绕过写侧闸。
 
 #### 4.19-4 `materializeEnqueued` 与生效时机

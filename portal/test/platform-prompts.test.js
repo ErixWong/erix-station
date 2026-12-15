@@ -2326,4 +2326,3 @@ test('#1182-B2b 贴着上限但最坏渲染仍不超 ⇒ 通过（最坏闸不�
   const ok = await updatePlatformPrompts({ pool, field: 'agentsMd', text: s, actorId: ACTOR });
   assert.equal(ok.prompts.agentsMd.isDefault, false, '贴上限但未超 ⇒ 保存成功');
 });
-
