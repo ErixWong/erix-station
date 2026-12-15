@@ -372,13 +372,13 @@ Still open (executable):
 
 Unit tests must satisfy:
 
-1. **Path-parameter injection**: for any code involving user configuration, container networks, bind mounts, or host paths (`/srv/erix/users`, `/docker`), the path must be injected via constructor/factory (the default values exist for production only); unit tests inject a temp directory (`fs.mkdtempSync` / `os.tmpdir()`) and **do not touch the real `/srv/erix/users`, `/docker`**.
+1. **Path-parameter injection**: for any code involving user configuration, container networks, bind mounts, or host paths (`/docker`), the path must be injected via constructor/factory (the default values exist for production only); unit tests inject a temp directory (`fs.mkdtempSync` / `os.tmpdir()`) and **do not touch the real `/docker`**.
 2. **Do not touch the real docker**: tests for container lifecycle, network, and socket logic all use an **interface-injected fake** (an in-memory/HTTP stub of the `DockerApi` interface) — no `docker.sock`, no `docker run`.
 3. **Do not touch the real DB**: unit tests for DB logic use a SQL-semantics-layer fake or an in-memory DB like `pg-mem`; verification that truly needs Postgres constraints (unique indexes, CAS, `FOR UPDATE SKIP LOCKED`, `NOTIFY`) goes to the integration tier (§2.2), because an in-memory DB cannot simulate these semantics.
 4. **Time is injectable**: the time for leases/heartbeats/TTL/retry-backoff is always clock-injected; unit tests use a fake clock; no `sleep`.
 5. **Random is reproducible**: anything involving `crypto.randomBytes` (token, run_id, claim_token) is injected via seed/stub; assertions use invariants (length, character set, uniqueness, hash stores only the hash), not the specific random value.
 
-> Verdict: if `/srv/erix/users`, `/var/run/docker.sock`, a real `docker ps`, or a real DB connection appears inside a unit-test process → isolation is considered broken and the test does not pass. Counterexample (allowed): the `psql -f schema.sql` empty-DB executability check is an **integration-tier** acceptance command (§2.2.2), not a unit test.
+> Verdict: if `/docker`, `/var/run/docker.sock`, a real `docker ps`, or a real DB connection appears inside a unit-test process → isolation is considered broken and the test does not pass. Counterexample (allowed): the `psql -f schema.sql` empty-DB executability check is an **integration-tier** acceptance command (§2.2.2), not a unit test.
 
 ### 2.2 Temporary stack for integration tests
 
@@ -513,7 +513,7 @@ Verdict: the dummy containers are reachable from the host (`docker run --rm --ne
 
 - **Disposable containers/networks**: always `--rm` + `docker rm -f`/`docker network rm`, with a `-test`/`-$RANDOM` prefix in the name, and **never** colliding with the production stack's names (`station-db`, `fde-<name>`, `backend`).
 - **Temporary DB**: after use, `docker rm -f` (`--rm` already guarantees it), **no host volume** (don't mount `/docker/station-db`); the data disappears with the container.
-- **Host bind mounts**: if an integration test needs materialization, write into a `$(mktemp -d)` temp directory injected (§2.1), **do not write `/srv/erix/users`**; `rm -rf` at the end of the test.
+- **Host bind mounts**: if an integration test needs materialization, write into a `$(mktemp -d)` temp directory injected (§2.1), **do not write `/docker`**; `rm -rf` at the end of the test.
 - **Failure fallback**: test scripts use `trap '... cleanup ...' EXIT` so that even an assertion failure cleans up the temp containers/networks/directories; both CI and local keep a `docker ps -a` assertion of "no `station-test-*` leftover".
 - **Cleanup assertion**: the last assertion of an integration test = the leftover check (`docker ps -a --filter name=station-test-` is empty, `docker network ls --filter name=station-test-net-` is empty).
 
@@ -644,7 +644,7 @@ to a phase name.
 
 ### 3.3 File materialization (guards invariant 3; contract = user-space §4/§5/§6/§7/§8)
 
-> Contract basis: user-space §5.1 (atomic write), §5.3 (manifest commit point), §5.5 (idempotent serialization), §6.1/§6.2 (UID/permissions), §7.3 (disk full / permission errors), §8 (rebuild idempotency). Tests use **temp-directory injection** (§2.1), never touching the real `/srv/erix/users`.
+> Contract basis: user-space §5.1 (atomic write), §5.3 (manifest commit point), §5.5 (idempotent serialization), §6.1/§6.2 (UID/permissions), §7.3 (disk full / permission errors), §8 (rebuild idempotency). Tests use **temp-directory injection** (§2.1), never touching the real `/docker`.
 
 | Case | Action | Expected | Pass criteria |
 |---|---|---|---|

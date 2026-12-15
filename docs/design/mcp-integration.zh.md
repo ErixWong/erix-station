@@ -228,7 +228,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS capability_param_values_fde_uq
 ### 4.5 skill 包红色形状（本单同时补，`validateBundle` 硬拒）
 
 `detached: true` · 模块级 `setInterval(`/`setTimeout(` · `listen(`/`createServer(` · `node-pty`/`pty.spawn` ·
-写包外持久目录（`~/.erix/`、`/var/`、`/srv/` 出现在写调用参数里）· 声明常驻（`is_resident` / `resident: true`）
+写包外持久目录（`~/.erix/`、`/var/`、`/docker/` 出现在写调用参数里）· 声明常驻（`is_resident` / `resident: true`）
 ⇒ `400 capability_package_shape`。
 
 ---

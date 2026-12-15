@@ -167,7 +167,7 @@ export async function web_search(input, context) {
 | 模块级 `setInterval(` / `setTimeout(` | 顶层长驻 ⇒ run 结束仍在跑 |
 | `listen(` / `createServer(` | 监听端口 ⇒ 绕过 ingress，且没人回收 |
 | `node-pty` / `pty.spawn` | PTY 会话属于形态②③ |
-| 写包外持久目录（`~/.erix/`、`/var/`、`/srv/` 出现在写调用参数里） | 状态该由平台持有 |
+| 写包外持久目录（`~/.erix/`、`/var/`、`/docker/` 出现在写调用参数里） | 状态该由平台持有 |
 | 声明常驻（`is_resident` / `resident: true`） | 见 `mcp-integration.md` §2 的形态表 |
 
 需要以上任何一条 ⇒ 这个能力应该做成 **MCP**（并选一条准入理由）。

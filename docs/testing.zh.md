@@ -372,13 +372,13 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 
 单元测试必须满足：
 
-1. **路径参数注入**：任何涉及用户配置、容器网络、bind mount 或宿主路径（`/srv/erix/users`、`/docker`）的代码，路径必须经构造器/工厂注入（默认值只为生产而存在）；单元测试注入临时目录（`fs.mkdtempSync` / `os.tmpdir()`），**不碰真实的 `/srv/erix/users`、`/docker`**。
+1. **路径参数注入**：任何涉及用户配置、容器网络、bind mount 或宿主路径（`/docker`）的代码，路径必须经构造器/工厂注入（默认值只为生产而存在）；单元测试注入临时目录（`fs.mkdtempSync` / `os.tmpdir()`），**不碰真实的 `/docker`**。
 2. **不碰真实 docker**：容器生命周期、网络与 socket 逻辑的测试一律用**接口注入的假货**（`DockerApi` 接口的内存/HTTP 桩）—— 没有 `docker.sock`，没有 `docker run`。
 3. **不碰真实 DB**：DB 逻辑的单元测试用 SQL 语义层的假货或 `pg-mem` 这类内存库；真正需要 Postgres 约束（唯一索引、CAS、`FOR UPDATE SKIP LOCKED`、`NOTIFY`）的验证走集成层（§2.2），因为内存库模拟不了这些语义。
 4. **时间可注入**：lease/心跳/TTL/重试退避的时间一律靠 clock 注入；单元测试用假 clock；不 `sleep`。
 5. **随机可复现**：任何涉及 `crypto.randomBytes` 的东西（token、run_id、claim_token）都经 seed/桩注入；断言用不变量（长度、字符集、唯一性、hash 只存哈希），不用具体随机值。
 
-> 判定：单元测试进程里出现 `/srv/erix/users`、`/var/run/docker.sock`、真实 `docker ps` 或真实 DB 连接 → 隔离算被破，该测试不算通过。反例（允许）：`psql -f schema.sql` 的空库可执行性检查是**集成层**的验收命令（§2.2.2），不是单元测试。
+> 判定：单元测试进程里出现 `/docker`、`/var/run/docker.sock`、真实 `docker ps` 或真实 DB 连接 → 隔离算被破，该测试不算通过。反例（允许）：`psql -f schema.sql` 的空库可执行性检查是**集成层**的验收命令（§2.2.2），不是单元测试。
 
 ### 2.2 集成测试的临时栈
 
@@ -513,7 +513,7 @@ SQL
 
 - **一次性容器/网络**：一律 `--rm` + `docker rm -f`/`docker network rm`，名字里带 `-test`/`-$RANDOM` 前缀，且**绝不**与生产栈的名字（`station-db`、`fde-<name>`、`backend`）相撞。
 - **临时 DB**：用完 `docker rm -f`（`--rm` 已保证），**不带宿主卷**（不挂 `/docker/station-db`）；数据随容器一起消失。
-- **宿主 bind mount**：集成测试若需要物化，写进注入的 `$(mktemp -d)` 临时目录（§2.1），**不要写 `/srv/erix/users`**；测试末尾 `rm -rf`。
+- **宿主 bind mount**：集成测试若需要物化，写进注入的 `$(mktemp -d)` 临时目录（§2.1），**不要写 `/docker`**；测试末尾 `rm -rf`。
 - **失败兜底**：测试脚本用 `trap '... cleanup ...' EXIT`，即使断言失败也能清掉临时容器/网络/目录；CI 与本地都保留「没有 `station-test-*` 残留」的 `docker ps -a` 断言。
 - **清理断言**：集成测试的最后一条断言 = 残留检查（`docker ps -a --filter name=station-test-` 为空，`docker network ls --filter name=station-test-net-` 为空）。
 
@@ -644,7 +644,7 @@ SQL
 
 ### 3.3 文件物化（守住不变式 3；契约 = user-space §4/§5/§6/§7/§8）
 
-> 契约依据：user-space §5.1（原子写）、§5.3（manifest 提交点）、§5.5（幂等序列化）、§6.1/§6.2（UID/权限）、§7.3（磁盘满 / 权限错误）、§8（重建幂等）。测试用**临时目录注入**（§2.1），绝不碰真实的 `/srv/erix/users`。
+> 契约依据：user-space §5.1（原子写）、§5.3（manifest 提交点）、§5.5（幂等序列化）、§6.1/§6.2（UID/权限）、§7.3（磁盘满 / 权限错误）、§8（重建幂等）。测试用**临时目录注入**（§2.1），绝不碰真实的 `/docker`。
 
 | 用例 | 动作 | 预期 | 通过判据 |
 |---|---|---|---|

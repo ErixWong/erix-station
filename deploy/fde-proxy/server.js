@@ -5,7 +5,7 @@
 //
 // 环境变量：
 //   SOCKET_PATH           /var/run/docker.sock 路径（默认 /var/run/docker.sock）
-//   USERSPACE_ROOT        容器内 bind source 根挂载路径（默认 /srv/erix/users）
+//   USERSPACE_ROOT        容器内 bind source 根挂载路径（默认 /docker，与宿主同路径）
 //   USERSPACE_ROOT_HOST   宿主侧 bind source 根路径（默认 = USERSPACE_ROOT；用于宿主路径→容器路径换算）
 //   IMAGE_ALLOWLIST       逗号分隔的镜像**全串精确**白名单（默认 traefik/whoami）
 //   MAX_MEMORY            允许的 Memory 上限（字节；0 = 不限）
@@ -516,7 +516,7 @@ export function validateNetworkBody(body, opts = {}) {
 /** POST /containers/create 策略校验（deploy-contract §5 B6 / §6.2 + R3/R5）。返回理由数组；空 = 通过。 */
 export function validateCreateBody(body, opts = {}) {
   const {
-    userSpaceRoot = '/srv/erix/users',
+    userSpaceRoot = '/docker',
     userSpaceRootHost = userSpaceRoot,
     imageAllowlist = '',
     maxMemory = 0,
@@ -851,7 +851,7 @@ export function createHandler({
   allowedUsers,
   ipamPools,
 } = {}) {
-  const root = userSpaceRoot || '/srv/erix/users';
+  const root = userSpaceRoot || '/docker';
   const hostRoot = userSpaceRootHost || root;
   const allowlist = imageAllowlist ?? 'traefik/whoami';
   const memMax = Number(maxMemory ?? 0) || 0;
@@ -986,8 +986,8 @@ function main() {
   const port = Number(process.env.PORT || 2375);
   const handler = createHandler({
     socketPath: process.env.SOCKET_PATH || '/var/run/docker.sock',
-    userSpaceRoot: process.env.USERSPACE_ROOT || '/srv/erix/users',
-    userSpaceRootHost: process.env.USERSPACE_ROOT_HOST || process.env.USERSPACE_ROOT || '/srv/erix/users',
+    userSpaceRoot: process.env.USERSPACE_ROOT || '/docker',
+    userSpaceRootHost: process.env.USERSPACE_ROOT_HOST || process.env.USERSPACE_ROOT || '/docker',
     imageAllowlist: process.env.IMAGE_ALLOWLIST || 'traefik/whoami',
     maxMemory: Number(process.env.MAX_MEMORY || 0) || 0,
     maxPids: Number(process.env.MAX_PIDS || 0) || 0,

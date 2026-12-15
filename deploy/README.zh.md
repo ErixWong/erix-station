@@ -60,3 +60,18 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 - 开发期 `COOKIE_PROFILE=dev-http` → cookie 名 `fde_session_dev`、无 `Secure`（仅本机 HTTP 联调；部署配置必须 `prod`）。
 - 默认开发栈包含 edge/portal/db 与 `station-docker-proxy`；`station-litellm` 需显式启用 profile（`--profile litellm`）。
 - **LiteLLM 是唯一 LLM 网关**（LLM 路由只发单一 `llm-gateway` service，上游 = `station-litellm`）；集成 e2e 通过管理台 API 创建 LiteLLM mock model 并验证白名单。新建 DB 数据目录时 `01-litellm.sh` 按 `deploy/.env` 的 `LITELLM_DB_PASSWORD` 创建专用角色和数据库。启动及模型管理见 [`litellm/README.md`](litellm/README.md) 与项目 `AGENTS.md` §4.2。
+
+## 把旧的 `/srv` 用户空间迁进 `/docker`（issue #1197）
+
+`deploy/migrate-userspace-to-docker.sh` 把 #1197 之前的用户空间与 artifacts 迁到新的 `/docker` 根：`/srv/erix/users/<fde>` → `/docker/fde-<fde>`、`/srv/erix/artifacts/*` → `/docker/station-portal/artifacts/*`。目标目录名的唯一真值是 `portal/shared/user-space-dir.js`（`fde-<fde_name>`），脚本沿用同一口径。
+
+三态（只有退出码是契约）：
+- **dry-run（默认，或 `--dry-run`）**：只打印计划 + 撞名清单；绝不 `mv` / `cp` / `rm` / `chmod` / `mkdir`。退出 `0`。
+- **execute（`--execute`，别名 `--apply`）**：真正落盘。同设备用 `mv`；跨设备（用 `stat -c %d` 比较最近的已存在祖先判出）走 `cp -a` + 校验（文件数 + `du -sb`）后才 `rm` 源。保属主 / `0770` 需要 root。绝不 `chmod -R`。
+- **allow-existing（`--allow-existing`，只对 `--execute` 有意义）**：目标已存在时跳过而非拒绝。
+
+退出码：`0` 正常 · `2` 未知参数 · `3` 目标已存在且未给 `--allow-existing` · `4` 非法名段 · `5` `cp -a` 校验失败（保留源、不删）。
+
+⚠ **#1197 本机硬事实**：参考宿主的 `/docker` 根下已有旧 D8 残留（24 个：`fde-check01`、`fde-c4a`、`fde-prov-*`、`fde-e2eopr-<hex>`，内含 `work/`）。新形态下 `workspaceExists()` 会把它们当成真实工位，所以脚本把每个「目标已存在」列成**撞名项**并拒绝（退出码 3）——只有 `--allow-existing` 才继续。务必先干跑并核对那份清单。
+
+辅助：`--map-name <fde>` 打印 `/docker/fde-<fde>`（纯函数，不碰文件系统）；`--self-test` 在 `mktemp -d` 里自测映射与撞名判定（绝不碰 `/docker` 或 `/srv`）。切片 CI 不执行本脚本（宿主迁移需 root），CI 只跑 `bash -n` + `--self-test` + `--map-name`。

@@ -9,6 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 
 const COMPOSE = new URL('../../deploy/docker-compose.yml', import.meta.url);
 const ENV_EXAMPLE = new URL('../../deploy/.env.example', import.meta.url);
@@ -142,4 +143,101 @@ test('#1197 整个 compose 与 .env.example 里 /srv 出现 0 次（旧顶层命
   const hits = (t) => (t.match(/\/srv/g) ?? []).length;
   assert.equal(hits(compose), 0, `deploy/docker-compose.yml 里 /srv 必须 0 次，实到 ${hits(compose)} 次`);
   assert.equal(hits(env), 0, `deploy/.env.example 里 /srv 必须 0 次，实到 ${hits(env)} 次`);
+});
+
+// ---------------------------------------------------------------------------
+// issue #1197 里程碑 2C：旧顶层命名空间 `/srv/erix` 已从源码里整体退场。
+// 不依赖 `/docker` 或 `/srv` 真实存在（只读仓库源文件），也不写死文件名清单。
+// ---------------------------------------------------------------------------
+const REPO_ROOT = new URL('../../', import.meta.url);
+const MIGRATE_SH = new URL('../../deploy/migrate-userspace-to-docker.sh', import.meta.url);
+
+/** 递归列出目录下 .js/.mjs 源文件（跳过 test 目录与 *.test.js）。 */
+function listSourceFiles(dirUrl, acc = []) {
+  const abs = decodeURIComponent(dirUrl.pathname);
+  const base = dirUrl.href.endsWith('/') ? dirUrl.href : dirUrl.href + '/';
+  for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+    const childUrl = new URL(encodeURIComponent(ent.name), base);
+    if (ent.isDirectory()) {
+      if (ent.name === 'test' || ent.name === 'node_modules') continue;
+      listSourceFiles(childUrl, acc);
+    } else if (/\.(js|mjs)$/.test(ent.name)) {
+      if (/\.test\.js$/.test(ent.name)) continue;
+      acc.push(childUrl);
+    }
+  }
+  return acc;
+}
+
+/** 剥掉块注释与行注释（不剥字符串里的 `://`，只剥非引号后的 `//`）。 */
+function stripComments(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:'"\\])\/\/.*$/gm, '$1');
+}
+
+function functionalLines(relDir) {
+  const out = [];
+  for (const f of listSourceFiles(new URL(relDir, REPO_ROOT.href))) {
+    const text = stripComments(fs.readFileSync(f, 'utf8'));
+    const rel = decodeURIComponent(f.pathname).slice(decodeURIComponent(REPO_ROOT.pathname).length);
+    text.split('\n').forEach((line, i) => out.push({ rel, line: i + 1, text: line }));
+  }
+  return out;
+}
+
+test('#1197-2C 用户空间根 /srv/erix/users 在 portal/src、portal/shared、runner 的功能性代码里必须为 0', () => {
+  const offenders = [];
+  for (const dir of ['portal/src/', 'portal/shared/', 'runner/']) {
+    for (const l of functionalLines(dir)) {
+      if (l.text.includes('/srv/erix/users')) offenders.push(`${l.rel}:${l.line}  ${l.text.trim()}`);
+    }
+  }
+  assert.deepEqual(offenders, [], '旧用户空间根 /srv/erix/users 不得出现在功能代码里：\n  ' + offenders.join('\n  '));
+});
+
+test('#1197-2C /srv/erix/artifacts 在功能代码里只能作为死分支缺省（?? 兑底）存在，不得当活路径写', () => {
+  // 已知遗留：http.js 的 `ctx.config.artifactsRoot ?? '/srv/erix/artifacts'` 是死分支（config.js:340 恒给 /docker 值）。
+  // 本闸不放过**新**的活路径写法（行里没有 `??` 就红），也不阻止他们清掉那两处（清完 0 条仍绿）。
+  const offenders = [];
+  for (const dir of ['portal/src/', 'portal/shared/', 'runner/']) {
+    for (const l of functionalLines(dir)) {
+      if (l.text.includes('/srv/erix/artifacts') && !l.text.includes('??')) {
+        offenders.push(`${l.rel}:${l.line}  ${l.text.trim()}`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, [], '/srv/erix/artifacts 只能作为 ?? 死兑底存在：\n  ' + offenders.join('\n  '));
+});
+
+test('#1197-2C /srv 在 portal/src、portal/shared、runner、deploy/fde-proxy 源码里出现 0 次（逐字面，含注释）', () => {
+  // 迁移后 /srv 只是历史；这四个目录的功能源码（含注释）里不该再把 /srv 当事实。
+  // 用 fs 递归遍历目录（不写死文件名清单），不依赖 /srv 或 /docker 真实存在；listSourceFiles 已跳过 test 目录与 *.test.js。
+  const dirs = ['portal/src/', 'portal/shared/', 'runner/', 'deploy/fde-proxy/'];
+  assert.equal(dirs.length, 4, '四个目录必须在列');
+  const offenders = [];
+  for (const d of dirs) {
+    for (const fileUrl of listSourceFiles(new URL(d, REPO_ROOT))) {
+      const raw = fs.readFileSync(fileUrl, 'utf8');
+      if (raw.includes('/srv')) offenders.push(decodeURIComponent(fileUrl.pathname));
+    }
+  }
+  assert.deepEqual(offenders, [], `源码里仍出现 /srv：\n  ${offenders.join('\n  ')}`);
+});
+
+test('#1197-2C 迁移脚本存在、bash -n 通过、含 --dry-run / --allow-existing / stat -c %d / cp -a 四类字面要素', () => {
+  assert.ok(fs.existsSync(MIGRATE_SH), 'deploy/migrate-userspace-to-docker.sh 必须存在');
+  const src = fs.readFileSync(MIGRATE_SH, 'utf8');
+  for (const lit of ['--dry-run', '--allow-existing', 'stat -c %d', 'cp -a', '/docker/fde-', '--self-test']) {
+    assert.ok(src.includes(lit), `迁移脚本缺字面要素：${lit}`);
+  }
+  execFileSync('bash', ['-n', decodeURIComponent(MIGRATE_SH.pathname)], { stdio: 'pipe' });
+});
+
+test('#1197-2C 迁移脚本纯逻辑钉死：--map-name alice → /docker/fde-alice；非法名拒；--self-test 退 0', () => {
+  const sh = decodeURIComponent(MIGRATE_SH.pathname);
+  assert.equal(execFileSync('bash', [sh, '--map-name', 'alice'], { encoding: 'utf8' }).trim(), '/docker/fde-alice');
+  assert.equal(execFileSync('bash', [sh, '--map-name', 'my-fde'], { encoding: 'utf8' }).trim(), '/docker/fde-my-fde');
+  assert.throws(() => execFileSync('bash', [sh, '--map-name', '..'], { encoding: 'utf8', stdio: 'pipe' })); // rc!=0
+  execFileSync('bash', [sh, '--self-test'], { stdio: 'pipe' }); // 抛错即红
 });

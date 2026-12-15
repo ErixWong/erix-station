@@ -228,7 +228,7 @@ characters other than `[a-zA-Z0-9_]` are replaced with `_`; on conflict the tool
 ### 4.5 skill package red-shape (also covered by this ticket, `validateBundle` hard reject)
 
 `detached: true` · module-level `setInterval(`/`setTimeout(` · `listen(`/`createServer(` · `node-pty`/`pty.spawn` ·
-writing to a persistent directory outside the package (`~/.erix/`, `/var/`, `/srv/` appear in write-call arguments) · declaring residency (`is_resident` / `resident: true`)
+writing to a persistent directory outside the package (`~/.erix/`, `/var/`, `/docker/` appear in write-call arguments) · declaring residency (`is_resident` / `resident: true`)
 ⇒ `400 capability_package_shape`.
 
 ---

@@ -164,7 +164,7 @@ export async function getOrCreateMacroSession(pool, { userId, templateName, cwd 
  * @param {object} intent  W2 产出的意图（含已占位的 `macroRunId` 与参数快照 params.cwd/task/maxRounds）
  * @param {object} [opts]
  *   - `reportsRoot` 产物根（**注入优先**；缺省 ⇒ 现算 = `config.userSpaceRoot` + `users.fde_name`，#637 ②；
- *                   测试注入临时目录，别真写 `/srv/erix`）
+ *                   测试注入临时目录，别真写 `/docker`）
  *   - `config`      仅用于读 `userSpaceRoot`（缺省产物根口径），其余字段忽略。
  *   - `runTask`     执行体（生产=真跑一次 run；测试注入桩 runner）。
  *                   `(ctx) => Promise<{ ok, text?, error? } | void>`；抛异常或 `ok===false` ⇒ 失败。
