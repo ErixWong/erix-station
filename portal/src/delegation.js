@@ -35,6 +35,7 @@ import { projectTranscriptForDisplay } from './display-projection.js';
 import { foldLedgerRecords } from './transcript-fold.js';
 import { fetchSession } from './sessions.js';
 import { validateFdeName } from './projects.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 
 /** 与 `SessionError` / `DirError` 同形的错误载体（`http.js` 顶层统一映射到标准错误信封）。 */
 export class DelegationError extends Error {
@@ -245,7 +246,7 @@ export function delegationRoot({ userSpaceRoot, fdeName } = {}) {
       en: 'the current user has no fde_name configured, cannot determine the home directory',
     });
   }
-  return path.resolve(userSpaceRoot, fdeName, 'home', 'delegation');
+  return path.join(userSpaceDir(userSpaceRoot, fdeName), 'home', 'delegation');
 }
 
 /** `<delegation>/roster/<parentRunId>`（名册按**父 run** 分片 ⇒ 一个 run 看不见别的 run 的子）。 */

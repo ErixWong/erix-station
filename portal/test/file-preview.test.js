@@ -10,7 +10,7 @@ import { readFilePreview, FILE_PREVIEW_MAX_BYTES, DirError } from '../src/dirs.j
 
 function tmpUserspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-file-'));
-  const projects = path.join(root, 'alice', 'projects');
+  const projects = path.join(root, 'fde-alice', 'projects');
   const proj = path.join(projects, 'proj1');
   fs.mkdirSync(path.join(proj, 'sub'), { recursive: true });
   return { root, projects, proj };
@@ -92,7 +92,7 @@ test('readFilePreview：牢笼逃逸——.. / 绝对路径 / 空 path → 400 v
   const { root, proj } = tmpUserspace();
   try {
     fs.writeFileSync(path.join(proj, 'note.txt'), 'n');
-    fs.writeFileSync(path.join(root, 'alice', 'secret.txt'), 'out-of-jail'); // jail 外文件
+    fs.writeFileSync(path.join(root, 'fde-alice', 'secret.txt'), 'out-of-jail'); // jail 外文件
     for (const bad of ['..', '../secret.txt', 'sub/../../alice/secret.txt', '/etc/passwd', '', '.', 123]) {
       await assert.rejects(
         () => readFilePreview({ ...ARGS, userSpaceRoot: root, relPath: bad }),

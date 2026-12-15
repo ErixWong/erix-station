@@ -46,11 +46,11 @@ const FDE_USER = {
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-git-credential-'));
-  const home = path.join(root, 'alice', 'home');
+  const home = path.join(root, 'fde-alice', 'home');
   fs.mkdirSync(home, { recursive: true, mode: 0o2770 });
   // #399：set/delete 现在写平台独占文件（portal 进程建目录，懒建）；home 里那份降为遗留只读存量。
   // target = 平台文件（断言主面）；homeTarget = 遗留文件（验证「不碰」与 stale 清理语义）。
-  const platform = path.join(root, 'alice', 'platform', 'git');
+  const platform = path.join(root, 'fde-alice', 'platform', 'git');
   fs.mkdirSync(platform, { recursive: true, mode: 0o755 });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return {

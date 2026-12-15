@@ -21,7 +21,7 @@ function git(args, cwd) {
 /** 夹具一律 mkdtemp；收尾由下方 afterEach 统一 rm（见 tmpRoots）。 */
 function tmpUserspace() {
   const root = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'erix-gitlight-')));
-  const projects = path.join(root, 'alice', 'projects');
+  const projects = path.join(root, 'fde-alice', 'projects');
   fs.mkdirSync(projects, { recursive: true });
   return { root, projects };
 }

@@ -62,9 +62,9 @@ afterEach(() => {
 
 async function startStack({ users = [ENABLED, DISABLED, UNKNOWN, NO_SEAT, RESTRICTED], config: configOverrides = {} } = {}) {
   const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-upload-http-'));
-  fs.mkdirSync(path.join(userspace, 'alice', 'projects', 'demo'), { recursive: true });
-  fs.mkdirSync(path.join(userspace, 'bob', 'projects', 'demo'), { recursive: true });
-  fs.mkdirSync(path.join(userspace, 'carol', 'projects', 'demo'), { recursive: true });
+  fs.mkdirSync(path.join(userspace, 'fde-alice', 'projects', 'demo'), { recursive: true });
+  fs.mkdirSync(path.join(userspace, 'fde-bob', 'projects', 'demo'), { recursive: true });
+  fs.mkdirSync(path.join(userspace, 'fde-carol', 'projects', 'demo'), { recursive: true });
   fs.mkdirSync(path.join(userspace, 'erin', 'projects', 'demo'), { recursive: true });
   const staticDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'station-static-')));
 
@@ -100,7 +100,7 @@ async function startStack({ users = [ENABLED, DISABLED, UNKNOWN, NO_SEAT, RESTRI
   };
   const server = createServer({ pool, config, llmGateway: { async listCredentials() { return { credentials: [] }; }, async listModels() { return { data: [] }; } } });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const proj = path.join(userspace, 'alice', 'projects', 'demo');
+  const proj = path.join(userspace, 'fde-alice', 'projects', 'demo');
   return {
     server,
     base: `http://127.0.0.1:${server.address().port}`,

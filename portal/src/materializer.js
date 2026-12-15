@@ -17,6 +17,7 @@ import { OBSERVATION_FRESHNESS_SECONDS } from './portalloc.js';
 // 写侧渲染闸要按「最长合法工位名」算标识行（评审 F2）：长度只有 `FDE_NAME_RE` 一份真相，
 // 它在 `projects.js`（与本文件无循环引用：那边只 import `previewpool.js`）⇒ 这里只拿长度，不拿正则。
 import { FDE_NAME_MAX_LEN } from './projects.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 // issue #596 片 A：`~/AGENTS.md` 的覆写段来自 `platform_prompts`。
 // ⚠ 这是一对**双向引用**（`platform-prompts.js` 要从本文件拿渲染器与渲染预算）。两边都**只在函数体里**
 //   用对面导出的东西（模块求值期不读）⇒ ESM 循环引用安全；把它改成顶层常量就会碰到 TDZ。
@@ -672,9 +673,9 @@ export function hostPathFor(root, fdeName, containerPath) {
   // 容器内 projects/cache 是独立挂载（user-space §2.4），直接映射到 <root>/<fde>/<top>；
   // 其余（home 内容：AGENTS.md、.erix/* 等）映射到 <root>/<fde>/home/<rel>。
   if (top === 'projects' || top === 'cache') {
-    return path.join(root, fdeName, rel);
+    return path.join(userSpaceDir(root, fdeName), rel);
   }
-  return path.join(root, fdeName, 'home', rel);
+  return path.join(userSpaceDir(root, fdeName), 'home', rel);
 }
 
 /**
@@ -808,7 +809,7 @@ export function createMaterializer({ root, uid = 1000, gid = 1000, log = console
 
     // 4) 提交点（F5）：新 manifest 先写 tmp（不 rename）→ 删除 stale → 最后 rename manifest。
     //    先备好新 manifest 再删除，避免「删了 stale 才发现 manifest 写失败」破坏旧版本。
-    const manifestPath = path.join(rootReal, fdeName, 'home', '.erix', 'manifest.json');
+    const manifestPath = path.join(userSpaceDir(rootReal, fdeName), 'home', '.erix', 'manifest.json');
     const manifestContent = renderManifest({ fdeName, generation, entries, materializedAt: effectiveMaterializedAt });
     if (readFileIfExists(manifestPath) !== manifestContent) {
       const tmp = writeTempFile(manifestPath, manifestContent, { mode: MANIFEST_MODE, root: rootReal });
@@ -866,7 +867,7 @@ export function isPlatformManagedPath(containerPath) {
  */
 function collectStaleFiles(prevFiles, desiredContainerPaths, root, fdeName) {
   const rootReal = path.resolve(root);
-  const fdeRoot = path.resolve(rootReal, fdeName);
+  const fdeRoot = userSpaceDir(rootReal, fdeName);
   const candidates = [];
   const skipped = [];
   for (const containerPath of Object.keys(prevFiles)) {
@@ -1065,7 +1066,7 @@ async function readFdeDesiredState(pool, fdeId, config, log = console) {
 }
 
 async function readPrevManifest(root, fdeName) {
-  const p = path.join(root, fdeName, 'home', '.erix', 'manifest.json');
+  const p = path.join(userSpaceDir(root, fdeName), 'home', '.erix', 'manifest.json');
   const raw = readFileIfExists(p);
   if (!raw) return null;
   try {

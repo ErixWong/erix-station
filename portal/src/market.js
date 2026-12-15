@@ -27,6 +27,7 @@ import { listPlatformCredentials } from './mcp-credentials.js';
 // #946 阶段3：技能不再物化到 `~/.erix/skills`，而是物化成**平台只读快照**（按 FDE 授权）。
 // 快照根与 ro 挂载同源（单一真值），快照/指针逻辑复用与 runner 读侧同款的 skill-snapshot 模块。
 import { jailHostDir } from '../shared/jail-mounts.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 import { writeSnapshotBundle, activateSnapshot, deactivateSnapshot } from '../shared/skill-snapshot.js';
 
 // ---------------------------------------------------------------------------
@@ -608,7 +609,7 @@ export function skillsRootDir(config, fdeName) {
       en: `invalid FDE name: ${fdeName}`,
     });
   }
-  return path.join(config.userSpaceRoot, fdeName, 'home', '.erix', 'skills');
+  return path.join(userSpaceDir(config.userSpaceRoot, fdeName), 'home', '.erix', 'skills');
 }
 
 export function skillDirFor(config, fdeName, slug) {

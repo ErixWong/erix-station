@@ -39,6 +39,7 @@ import * as llm from './llm.js';
 // `JAIL_RUN_CWD_HOST_SUFFIXES` 引回，供越狱检查之后「第一段子目录不可作 run 目录」（platform/git 等，
 // home/cache 之外的 jail 子目录）这一支照旧带 `allowed` 报出。`provisioner.js` 也仍是它的消费者。
 import { JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 
 export class SessionError extends Error {
   constructor(code, message, { httpStatus = 400, details, en } = {}) {
@@ -142,7 +143,7 @@ export function validateRunCwd(cwd, { userSpaceRoot, fdeName } = {}) {
       details: { field: 'cwd' },
     });
   }
-  const jailRoot = path.resolve(root, fde); // `<userSpaceRoot>/<fde>`（resolve 已吃掉 `..`）
+  const jailRoot = userSpaceDir(root, fde); // `<userSpaceRoot>/fde-<fde>`（#1197：目录名 = 容器名；resolve 已吃掉 `..`）
   const target = path.resolve(value);
   const rel = path.relative(jailRoot, target);
   // 逃出 jail（rel 为空/`.`/`..`/`..` 前缀/绝对）⇒ 拒（先于「是否 projects」判定，越界最严重）。
@@ -377,7 +378,7 @@ export async function createSession(pool, { userId, projectId, title, config }) 
   }
   ensureDirSafe(
     userSpaceRoot,
-    path.join(path.resolve(userSpaceRoot), fdeName, 'projects', name),
+    path.join(userSpaceDir(userSpaceRoot, fdeName), 'projects', name),
     { mode: 0o2770, uid: config?.fdeUid ?? 1000, gid: config?.fdeGid ?? 1000 },
   );
 

@@ -13,6 +13,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 
 import { postMessage, validateRunCwd } from './sessions.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 import { finishMacroRun, MacroError } from './macros.js';
 import { deliverIntent } from './notifications.js';
 
@@ -44,15 +45,23 @@ function safePathSegment(value, fallback = 'macro') {
 }
 
 /**
- * 产物根默认落点（issue #637 ②）：**用户可见的 RW 挂载** `/srv/erix/users/<fde_name>/reports`。
+ * 归属不明时的**显式哨兵段**（#1197 评审：空 fde_name 不要退化成 `user` 这种看着像真用户名的假目录）。
+ * 选 `_unattributed`：`FDE_NAME_RE` 要求首字符是 `[a-z0-9]` ⇒ 真 `fde_name` 永不等于它（零碰撞）；
+ * 目录会落在 `/docker/fde-_unattributed/reports`，仍 RW 挂载内（不退 `os.homedir()`），但一眼能看出是无主产物。
+ */
+const UNATTRIBUTED_FDE_SEGMENT = '_unattributed';
+
+/**
+ * 产物根默认落点（issue #637 ②）：**用户可见的 RW 挂载** `/docker/fde-<fde_name>/reports`。
  * 过去是 `os.homedir() + '/reports'` = 容器内 `/root/reports`，**没挂载** ⇒ 用户看不到、换镜像即丢。
- * 口径：`userSpaceRoot`（默认对齐 `config.userSpaceRoot` = `/srv/erix/users`，portal 对它是 RW 挂载）
- *   + `<fde_name>`（过 `safePathSegment` 挡穿越，空 ⇒ `'user'`）+ `reports`；`artifactPath` 再拼
- *   `<宏名>/<date>.md` ⇒ 最终 `/srv/erix/users/<fde_name>/reports/<宏名>/<date>.md`。
+ * 口径：`userSpaceRoot`（默认对齐 `config.userSpaceRoot` = `/docker`，portal 对它是 RW 挂载）
+ *   + `userSpaceDir` 拼出的 `fde-<fde_name>`（经 `safePathSegment` 挡穿越；空/查不到 ⇒ 显式哨兵
+ *     `UNATTRIBUTED_FDE_SEGMENT`，**不是** `user` 那种看着像真用户名的假目录）+ `reports`；`artifactPath` 再拼
+ *   `<宏名>/<date>.md` ⇒ 最终 `/docker/fde-<fde_name>/reports/<宏名>/<date>.md`。
  * ⚠ 绝不落 `~/projects`（模型 jail 在项目 cwd，平台写到那儿会把用户收工灯弄红，W7 原本就避开）。
  */
-export function defaultReportsRoot(fdeName, userSpaceRoot = '/srv/erix/users') {
-  return path.join(userSpaceRoot, safePathSegment(fdeName, 'user'), 'reports');
+export function defaultReportsRoot(fdeName, userSpaceRoot = '/docker') {
+  return path.join(userSpaceDir(userSpaceRoot, safePathSegment(fdeName, UNATTRIBUTED_FDE_SEGMENT)), 'reports');
 }
 
 /** 宏会话标题：`<宏名> · 长期`。 */
@@ -251,7 +260,8 @@ export async function executeScheduledIntent(pool, intent, {
   // —— 产物由**平台**落盘（模型被 jail 在项目 cwd，它写的文件会把用户收工灯弄红）——
   // 产物根：注入优先；缺省 ⇒ 按 `config.userSpaceRoot` + `users.fde_name` 现算（#637 ②）。
   // intent.userId 是 users.id，产物要落到用户可见的 RW 挂载 ⇒ 查 users.fde_name；查不到 ⇒ fde_name=null
-  // ⇒ defaultReportsRoot 兜底 'user'（仍在挂载里，**不**退回 os.homedir()，否则又回到不可见的容器内路径）。
+  // ⇒ defaultReportsRoot 落到显式哨兵目录 `fde-_unattributed`（仍在挂载里，**不**退回 os.homedir()，否则又回到不可见的容器内路径；
+  //   且不会伪装成名为 `user` 的真用户，#1197 评审）。
   let root = reportsRoot;
   if (root == null) {
     root = defaultReportsRoot(await lookupFdeName(pool, userId), config?.userSpaceRoot);

@@ -16,6 +16,7 @@
  * `platform/git` 是平台自己的挂载点，**不许**当 run 的 cwd（#676 ①）。
  */
 import path from 'node:path';
+import { userSpaceDir } from './user-space-dir.js';
 
 /** 缺省家目录用户名（provisioner `homeUser` 的默认值，同一口径）。 */
 export const DEFAULT_HOME_USER = 'erix';
@@ -52,6 +53,8 @@ export function jailMountByKey(key) {
 
 /**
  * 拼某个 jail 挂载点的**宿主绝对路径**（已 `path.resolve` 规范化）。
+ * 段名走 `userSpaceDir`（#1197：目录名 = `fde-<fde_name>`）——与 `provisioner.buildJailBinds` 的
+ * `hostRoot` 同源，两边拼出的宿主路径必须逐字相等（否则 skills 快照写到一个目录、bind 挂到另一个）。
  * @param {string} userSpaceRoot
  * @param {string} fdeName
  * @param {string} key 见 `JAIL_MOUNTS[].key`
@@ -60,7 +63,7 @@ export function jailMountByKey(key) {
 export function jailHostDir(userSpaceRoot, fdeName, key) {
   const mount = jailMountByKey(key);
   if (!mount) return null;
-  return path.resolve(userSpaceRoot ?? '', String(fdeName ?? ''), mount.hostSuffix);
+  return path.join(userSpaceDir(userSpaceRoot, fdeName), mount.hostSuffix);
 }
 
 /** 容器内目标路径（相对家目录的三类现拼；固定目标原样返回）。 */

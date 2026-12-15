@@ -93,3 +93,53 @@ test('#1163/#1197 station-firewall.path 的 PathModified 必须等于 FIREWALL_R
     `PathModified=${JSON.stringify(m[1])} 与 compose 缺省 ${defs[0]} + /rules.v4（=${expectedPath}）对不上`
     + ' ⇒ 缺省部署下 portal 写 rules.v4 不会触发宿主防火墙 apply');
 });
+
+// ---------------------------------------------------------------------------
+// issue #1197 里程碑 2：用户空间根迁入 `/docker`（自造的旧顶层命名空间废除），
+// FDE 目录名 = `fde-<fde_name>`。本段钉字面缺省与 `/srv` 清零。
+// ---------------------------------------------------------------------------
+
+/** 取 compose 里**非插值**的 `KEY: 值` 字面环变量（容器内路径类，直接写字面量，如 `ERIX_USERSPACE_ROOT: /docker`）。 */
+function composeLiteralEnv(text, key) {
+  const re = new RegExp('^\\s*' + key + ':\\s*(\\S.*)$', 'm');
+  const m = re.exec(text);
+  assert.ok(m, `compose 里找不到 \`${key}: <值>\` 字面环变量行（判据坐标先失效）`);
+  return m[1].trim();
+}
+
+test('#1197 compose：用户空间根插值缺省必须是 /docker（宿主与容器内同路径）', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  // ERIX_USERSPACE_ROOT_HOST 在 proxy(ro 挂载) 与 portal(RW 挂载) 多处插值 ⇒ 每一处缺省都必须是 /docker，
+  // 否则 proxy 只读根与 portal 读写根指向不同目录。
+  for (const def of composeDefaults(compose, 'ERIX_USERSPACE_ROOT_HOST')) {
+    assert.equal(def, '/docker', `compose \${ERIX_USERSPACE_ROOT_HOST:-…} 缺省 = ${JSON.stringify(def)}，期望 /docker`);
+  }
+});
+
+test('#1197 compose：ERIX_USERSPACE_ROOT / USERSPACE_ROOT 容器内路径字面缺省 = /docker', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  assert.equal(composeLiteralEnv(compose, 'ERIX_USERSPACE_ROOT'), '/docker',
+    'portal 的 ERIX_USERSPACE_ROOT 必须与宿主同路径 /docker');
+  assert.equal(composeLiteralEnv(compose, 'USERSPACE_ROOT'), '/docker',
+    'proxy 的 USERSPACE_ROOT（容器内 realpath 根）必须同为 /docker');
+});
+
+test('#1197 compose：ERIX_ARTIFACTS_ROOT 容器内路径字面缺省 = /docker/station-portal/artifacts（与宿主同名）', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  assert.equal(composeLiteralEnv(compose, 'ERIX_ARTIFACTS_ROOT'), '/docker/station-portal/artifacts',
+    'artifacts 容器内路径必须与宿主同名（消掉里程碑 1 留下的 /srv/erix/artifacts 分叉）');
+});
+
+test('#1197 .env.example：ERIX_USERSPACE_ROOT_HOST 必须等于 /docker', () => {
+  const env = fs.readFileSync(ENV_EXAMPLE, 'utf8');
+  assert.equal(envExampleValue(env, 'ERIX_USERSPACE_ROOT_HOST'), '/docker',
+    '.env.example 的 ERIX_USERSPACE_ROOT_HOST 必须与 compose 缺省同为 /docker');
+});
+
+test('#1197 整个 compose 与 .env.example 里 /srv 出现 0 次（旧顶层命名空间已整体废除）', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  const env = fs.readFileSync(ENV_EXAMPLE, 'utf8');
+  const hits = (t) => (t.match(/\/srv/g) ?? []).length;
+  assert.equal(hits(compose), 0, `deploy/docker-compose.yml 里 /srv 必须 0 次，实到 ${hits(compose)} 次`);
+  assert.equal(hits(env), 0, `deploy/.env.example 里 /srv 必须 0 次，实到 ${hits(env)} 次`);
+});

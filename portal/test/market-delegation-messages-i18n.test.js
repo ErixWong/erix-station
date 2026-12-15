@@ -223,8 +223,8 @@ async function startDelegationServer({ withTranscript } = {}) {
   const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'station-s2g-deleg-'));
   if (withTranscript) {
     // 名册 + 一份超 8 MiB 的账本，命中 `getDelegateTranscript` 的 413（在解析账本**之前**抛出）。
-    const roster = path.join(userspace, 'alice', 'home', 'delegation', 'roster', PARENT_RUN);
-    const transcripts = path.join(userspace, 'alice', 'home', 'delegation', 'transcripts');
+    const roster = path.join(userspace, 'fde-alice', 'home', 'delegation', 'roster', PARENT_RUN);
+    const transcripts = path.join(userspace, 'fde-alice', 'home', 'delegation', 'transcripts');
     fs.mkdirSync(roster, { recursive: true });
     fs.mkdirSync(transcripts, { recursive: true });
     fs.writeFileSync(path.join(roster, `${CHILD}.json`), JSON.stringify({ state: 'done' }));

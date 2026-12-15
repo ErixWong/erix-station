@@ -57,7 +57,7 @@ test('#890 跨侧一致性：portal 归一的 cwd ⇒ runner resolveRunCwd 解�
   const USR = '/srv/erix/users';
   const FDE = 'erix';
   const name = 'demo_app';
-  const hostAbs = path.join(USR, FDE, 'projects', name);
+  const hostAbs = path.join(USR, 'fde-' + FDE, 'projects', name); // #1197：宿主 jail 目录名 = fde-<fde_name>
   // portal 侧：绝对 → 归一必须是 tilde（这就是跨侧唯一的可传输契约形态）。
   const normalized = validateRunCwd(hostAbs, { userSpaceRoot: USR, fdeName: FDE });
   assert.equal(normalized, `~/projects/${name}`, 'portal 必须把绝对 projects/<name> 折叠成 tilde');
