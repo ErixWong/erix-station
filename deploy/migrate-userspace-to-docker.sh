@@ -159,9 +159,36 @@ migrate_artifacts() {
   done < <(find "$SRC_ARTIFACTS" -mindepth 1 -maxdepth 1 -print0)
 }
 
+# DST 下已存在、SRC 根里没有对应工位的 `fde-*` 目录 = **孤儿**（旧 D8 原案的容器 cwd 残留等）。
+# 新形态下 workspaceExists()/目录拉列表会把它们当成真实工位 ⇒ 必须列出来；脚本不删，只报。
+# ⚠ 必须在迁移循环**之前**调用：`mv` 之后源目录就没了，刚迁完的工位会被自己误判成孤儿。
+report_orphan_dirs() {
+  [ -d "$DST_USERS_ROOT" ] || return 0
+  local name orphans=0
+  log ""
+  log "孤儿 ${DST_FDE_PREFIX}* 目录（目标根下有、源根里没有 ⇒ 不是迁移项，但会被 workspaceExists() 当真实工位）："
+  while IFS= read -r -d '' path; do
+    name="$(basename "$path")"
+    name="${name#"$DST_FDE_PREFIX"}"
+    [ -e "$SRC_USERS_ROOT/$name" ] && continue
+    orphans=$((orphans + 1))
+    if [ -d "$path/work" ]; then
+      log "  - $path   ← 内含 work/，像旧 D8 原案的容器 cwd 残留"
+    else
+      log "  - $path"
+    fi
+  done < <(find "$DST_USERS_ROOT" -mindepth 1 -maxdepth 1 -type d -name "${DST_FDE_PREFIX}*" -print0 2>/dev/null)
+  if [ "$orphans" = "0" ]; then
+    log "  （无）"
+  else
+    log "共 $orphans 条 ⇒ 迁移前请人工确认并清掉（脚本不删任何东西）。"
+  fi
+}
+
 plan_and_run() {
-  log "#1197 用户空间迁移（$([ "$DRY_RUN" = 1 ] && echo DRY-RUN || echo EXECUTE)$，allow-existing=$ALLOW_EXISTING）"
+  log "#1197 用户空间迁移（$([ "$DRY_RUN" = 1 ] && echo DRY-RUN || echo EXECUTE)，allow-existing=$ALLOW_EXISTING）"
   log "用户空间：$SRC_USERS_ROOT/<fde>  ->  $DST_USERS_ROOT/${DST_FDE_PREFIX}<fde>"
+  report_orphan_dirs
   if [ -d "$SRC_USERS_ROOT" ]; then
     local name
     while IFS= read -r -d '' path; do
@@ -176,7 +203,7 @@ plan_and_run() {
 
   # 汇总 + 撞名处置
   log ""
-  log "计划条目：用户空间 $COUNT_PLAN_USERS 条，artifacts $COUNT_PLAN_ARTIFACTS 条；本次$([ "$DRY_RUN" = 1 ] && echo 计划 || echo 已迁) $COUNT_CREATED 条。"
+  log "清单：用户空间 $COUNT_PLAN_USERS 条 + artifacts $COUNT_PLAN_ARTIFACTS 条；本次落盘 $COUNT_CREATED 条（$([ "$DRY_RUN" = 1 ] && echo "DRY-RUN，一条都没落" || echo "已执行")）。"
   if [ "${#COLLISIONS[@]}" -gt 0 ]; then
     log ""
     log "⚠ 目标已存在（撞名）共 ${#COLLISIONS[@]} 条——这些默认**不迁、不覆盖**："

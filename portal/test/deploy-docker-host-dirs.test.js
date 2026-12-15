@@ -231,6 +231,11 @@ test('#1197-2C 迁移脚本存在、bash -n 通过、含 --dry-run / --allow-exi
   for (const lit of ['--dry-run', '--allow-existing', 'stat -c %d', 'cp -a', '/docker/fde-', '--self-test']) {
     assert.ok(src.includes(lit), `迁移脚本缺字面要素：${lit}`);
   }
+  // 孤儿清单必须**被调用**，不只是定义了：`/docker` 根下已有 24 个旧 D8 原案的 fde-*/work 残留，
+  // 新形态下它们会被 workspaceExists() 当成真实工位，迁移前不报出来 = 运维跑完仍有幽灵工位。
+  const orphanCalls = src.split('report_orphan_dirs').length - 1;
+  assert.ok(orphanCalls >= 2,
+    `迁移脚本必须定义并调用 report_orphan_dirs（定义 + 调用共 2 处），实到 ${orphanCalls} 处`);
   execFileSync('bash', ['-n', decodeURIComponent(MIGRATE_SH.pathname)], { stdio: 'pipe' });
 });
 
