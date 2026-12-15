@@ -2288,4 +2288,29 @@ describe('AdminView · 文件上传开关（per-user，#472 片 A）', () => {
     expect(patches[0].body).toEqual({ file_upload_enabled: false });
     wrapper.unmount();
   });
+
+  it('#1187 列出上游模型：打开 Modal 渲染上游 id、搜索过滤生效、点行带入新建表单且上游 id 预填', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) => {
+      if (url === '/api/admin/llm/providers/p1/upstream-models') {
+        return jsonResponse(200, { items: [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }] });
+      }
+      return undefined;
+    });
+    await flushPromises();
+    await wrapper.get('[data-test="open-upstream-models"]').trigger('click');
+    await flushPromises();
+    let rows = wrapper.findAll('[data-test="upstream-model-row"]');
+    expect(rows.map((row) => row.text())).toEqual(['gpt-4o', 'gpt-4o-mini']);
+
+    await wrapper.get('[data-test="upstream-models-filter"]').setValue('mini');
+    await flushPromises();
+    rows = wrapper.findAll('[data-test="upstream-model-row"]');
+    expect(rows.map((row) => row.text())).toEqual(['gpt-4o-mini']);
+
+    await rows[0].trigger('click');
+    await flushPromises();
+    const addForm = wrapper.get('[data-test="add-model-form"]');
+    expect((addForm.get('[data-test="add-model-upstream-id"]').element as HTMLInputElement).value).toBe('gpt-4o-mini');
+    wrapper.unmount();
+  });
 });

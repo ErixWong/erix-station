@@ -1898,6 +1898,13 @@ export const zhCN = {
       // 模型明细展开按钮：{count} 为模型数量
       modelsCount: '模型明细（{count}）',
       collapseModels: '收起模型',
+      // issue #1187：列出上游 OpenAI 兼容 `/models` 的弹框文案。
+      listUpstreamModels: '列出上游模型',
+      upstreamModelsTitle: '{name} 的上游模型',
+      upstreamModelsSearch: '搜索模型 id',
+      upstreamModelsLoading: '正在从上游读取模型列表…',
+      upstreamModelsEmpty: '没有匹配的模型',
+      upstreamModelsFailed: '读取上游模型列表失败',
       emptyModels: '该供应商下暂无模型',
       colCallName: '调用名（FDE 请求实际发的名字）',
       colDisplayName: '显示名',

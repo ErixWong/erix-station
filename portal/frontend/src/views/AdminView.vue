@@ -9,6 +9,11 @@ const admin = useAdminStore();
 
 const showAddProvider = ref(false);
 const editingProvider = ref<LlmProvider | null>(null);
+const upstreamModelsProvider = ref<LlmProvider | null>(null);
+const upstreamModels = ref<string[]>([]);
+const upstreamModelsLoading = ref(false);
+const upstreamModelsErr = ref('');
+const upstreamModelsFilter = ref('');
 const selectedProviderId = ref<string | null>(null);
 const editingModel = ref<LlmModel | null>(null);
 const deleting = ref(false);
@@ -164,6 +169,47 @@ function openAddModel(providerId: string) {
 
 function closeAddModel() {
   selectedProviderId.value = null;
+}
+
+// issue #1187：弹出当前 provider 的上游模型列表（只读）；选中某行后带入已有的「新增模型」表单。
+async function openUpstreamModels(provider: LlmProvider) {
+  upstreamModelsProvider.value = provider;
+  upstreamModels.value = [];
+  upstreamModelsErr.value = '';
+  upstreamModelsFilter.value = '';
+  upstreamModelsLoading.value = true;
+  try {
+    const { ids, error } = await admin.fetchUpstreamModels(String(provider.id));
+    upstreamModels.value = ids;
+    upstreamModelsErr.value = error ?? '';
+  } finally {
+    upstreamModelsLoading.value = false;
+  }
+}
+
+function closeUpstreamModels() {
+  upstreamModelsProvider.value = null;
+  upstreamModels.value = [];
+  upstreamModelsErr.value = '';
+  upstreamModelsFilter.value = '';
+}
+
+const filteredUpstreamModels = computed<string[]>(() => {
+  const needle = upstreamModelsFilter.value.trim().toLowerCase();
+  if (!needle) return upstreamModels.value;
+  return upstreamModels.value.filter((id) => id.toLowerCase().includes(needle));
+});
+
+// openAddModel 会清空 modelForm，所以必须**在它之后**再赋值（不改它既有语义）。
+function pickUpstreamModel(id: string) {
+  const provider = upstreamModelsProvider.value;
+  if (!provider) return;
+  const providerId = String(provider.id);
+  closeUpstreamModels();
+  openAddModel(providerId);
+  modelForm.model = id;
+  modelForm.model_id = id;
+  modelForm.name = id;
 }
 
 async function onAddModel() {
@@ -388,6 +434,12 @@ onMounted(() => {
             >{{ admin.expandedProviders.includes(String(p.id)) ? t('admin.llm.collapseModels') : t('admin.llm.modelsCount', { count: p.models.length }) }}</button>
             <button
               type="button"
+              data-test="open-upstream-models"
+              class="rounded-md border border-black/20 px-2 py-0.5 text-xs hover:bg-black/5"
+              @click="openUpstreamModels(p)"
+            >{{ t('admin.llm.listUpstreamModels') }}</button>
+            <button
+              type="button"
               data-test="edit-provider"
               class="rounded-md border border-black/20 px-2 py-0.5 text-xs hover:bg-black/5"
               @click="openEditProvider(p)"
@@ -554,6 +606,42 @@ onMounted(() => {
         <button type="button" class="flex-1 rounded-md border border-black/20 px-2.5 py-1 text-sm hover:bg-black/5" @click="closeEditProvider">{{ t('common.cancel') }}</button>
       </div>
     </form>
+  </ModalShell>
+
+  <ModalShell
+    v-if="upstreamModelsProvider"
+    :label="t('admin.llm.upstreamModelsTitle', { name: upstreamModelsProvider.name })"
+    dialog-class="max-h-[90vh] overflow-y-auto md:w-[32rem]"
+    @close="closeUpstreamModels"
+  >
+    <div class="flex items-center gap-2 border-b border-black/10 px-3 py-2">
+      <h2 class="text-sm font-medium">{{ t('admin.llm.upstreamModelsTitle', { name: upstreamModelsProvider.name }) }}</h2>
+      <button type="button" :aria-label="t('common.close')" class="ml-auto rounded-md px-2 py-1 text-sm hover:bg-black/5" @click="closeUpstreamModels">✕</button>
+    </div>
+    <div class="grid gap-2 px-3 py-3">
+      <input
+        v-model="upstreamModelsFilter"
+        data-test="upstream-models-filter"
+        type="search"
+        :placeholder="t('admin.llm.upstreamModelsSearch')"
+        class="rounded-md border border-black/20 px-2 py-1 text-sm"
+      >
+      <p v-if="upstreamModelsErr" class="syserr" role="alert">{{ t('admin.llm.upstreamModelsFailed') }}：{{ upstreamModelsErr }}</p>
+      <p v-else-if="upstreamModelsLoading" class="text-sm text-black/55">{{ t('admin.llm.upstreamModelsLoading') }}</p>
+      <template v-else>
+        <p v-if="filteredUpstreamModels.length === 0" class="text-sm text-black/55">{{ t('admin.llm.upstreamModelsEmpty') }}</p>
+        <ul v-else class="grid gap-1">
+          <li v-for="id in filteredUpstreamModels" :key="id">
+            <button
+              type="button"
+              data-test="upstream-model-row"
+              class="w-full rounded-md border border-black/15 px-2 py-1 text-left text-sm hover:bg-black/5"
+              @click="pickUpstreamModel(id)"
+            >{{ id }}</button>
+          </li>
+        </ul>
+      </template>
+    </div>
   </ModalShell>
 
   <ModalShell

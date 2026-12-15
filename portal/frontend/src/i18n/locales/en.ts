@@ -1918,6 +1918,13 @@ export const en = {
       emptyProviders: 'No providers yet; add one below.',
       modelsCount: 'Models ({count})',
       collapseModels: 'Hide models',
+      // issue #1187: modal copy for listing the provider's upstream OpenAI-compatible `/models`.
+      listUpstreamModels: 'List upstream models',
+      upstreamModelsTitle: 'Upstream models for {name}',
+      upstreamModelsSearch: 'Search model ids',
+      upstreamModelsLoading: 'Loading models from the upstream…',
+      upstreamModelsEmpty: 'No matching models',
+      upstreamModelsFailed: 'Failed to load the upstream model list',
       emptyModels: 'No models under this provider yet',
       colCallName: 'Call name (what FDE requests actually send)',
       colDisplayName: 'Display name',
