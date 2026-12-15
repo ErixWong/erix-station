@@ -2310,7 +2310,29 @@ describe('AdminView · 文件上传开关（per-user，#472 片 A）', () => {
     await rows[0].trigger('click');
     await flushPromises();
     const addForm = wrapper.get('[data-test="add-model-form"]');
-    expect((addForm.get('[data-test="add-model-upstream-id"]').element as HTMLInputElement).value).toBe('gpt-4o-mini');
+    // 评审 #1187（MAJOR-1）：`litellm_params.model` 必须带 provider 前缀（= credential 名 = provider.id），
+    // LiteLLM 不自动加；而**调用名/展示名仍是不带前缀的裸上游 id**。
+    expect((addForm.get('[data-test="add-model-upstream-id"]').element as HTMLInputElement).value).toBe('p1/gpt-4o-mini');
+    expect((addForm.get('[data-test="add-model-call-name"]').element as HTMLInputElement).value).toBe('gpt-4o-mini');
+    wrapper.unmount();
+  });
+
+  it('#1187 上游模型列表失败：Modal 内 role="alert" 显出服务端 error.message', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) => {
+      if (url === '/api/admin/llm/providers/p1/upstream-models') {
+        return jsonResponse(502, {
+          error: { code: 'llm_gateway_error', message: '上游 provider 模型列表请求失败' },
+        });
+      }
+      return undefined;
+    });
+    await flushPromises();
+    await wrapper.get('[data-test="open-upstream-models"]').trigger('click');
+    await flushPromises();
+    const alert = wrapper.get('[role="alert"]');
+    expect(alert.text()).toContain('上游 provider 模型列表请求失败');
+    // 错误态不假装有数据，也不停在 loading
+    expect(wrapper.findAll('[data-test="upstream-model-row"]')).toHaveLength(0);
     wrapper.unmount();
   });
 });

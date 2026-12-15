@@ -450,6 +450,12 @@ export async function listUpstreamModels(gateway, name, { fetchImpl = fetch, tim
       if (typeof id !== 'string' || id === '') continue;
       if (!seen.has(id)) seen.set(id, typeof item.owned_by === 'string' ? item.owned_by : null);
     }
+    // 评审 #1187（MAJOR-3）：`data` 非空却一个可用 id 都没有 ⇒ 这是**不兼容的响应形状**，不是「目录真的空白」。
+    // 静默返回 `{items:[]}` 会让前端显示「没有匹配的模型」，管理员分不清真空白与上游形状不对；
+    // 真空白（`data: []`）仍走 200 空列表。
+    if (data.length > 0 && seen.size === 0) {
+      throw upstreamFailed(safeMessage('upstream response has no usable model ids', secrets));
+    }
     const ids = [...seen.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     return { items: ids.map((id) => ({ id, owned_by: seen.get(id) })) };
   } finally {

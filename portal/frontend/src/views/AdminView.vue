@@ -172,7 +172,12 @@ function closeAddModel() {
 }
 
 // issue #1187：弹出当前 provider 的上游模型列表（只读）；选中某行后带入已有的「新增模型」表单。
+// 竞态守卫用**递增请求序号**，不比对象引用：关掉再重开**同一个** provider 时引用相同，
+// 只比引用会让上一次的慢响应覆盖新列表、或提前把 loading 置 false。
+let upstreamModelsSeq = 0;
+
 async function openUpstreamModels(provider: LlmProvider) {
+  const seq = ++upstreamModelsSeq;
   upstreamModelsProvider.value = provider;
   upstreamModels.value = [];
   upstreamModelsErr.value = '';
@@ -180,16 +185,17 @@ async function openUpstreamModels(provider: LlmProvider) {
   upstreamModelsLoading.value = true;
   try {
     const { ids, error } = await admin.fetchUpstreamModels(String(provider.id));
-    // 竞态守卫：等待期间 Modal 已关/已换到别的 provider ⇒ 旧响应不得写进当前视图。
-    if (upstreamModelsProvider.value !== provider) return;
+    // 竞态守卫：等待期间 Modal 已关/已重开/已换到别的 provider ⇒ 旧响应不得写进当前视图。
+    if (seq !== upstreamModelsSeq) return;
     upstreamModels.value = ids;
     upstreamModelsErr.value = error ?? '';
   } finally {
-    if (upstreamModelsProvider.value === provider) upstreamModelsLoading.value = false;
+    if (seq === upstreamModelsSeq) upstreamModelsLoading.value = false;
   }
 }
 
 function closeUpstreamModels() {
+  upstreamModelsSeq += 1; // 作废在途请求：关闭之后它回来也不许再写视图
   upstreamModelsProvider.value = null;
   upstreamModels.value = [];
   upstreamModelsErr.value = '';
@@ -209,7 +215,10 @@ function pickUpstreamModel(id: string) {
   const providerId = String(provider.id);
   closeUpstreamModels();
   openAddModel(providerId);
-  modelForm.model = id;
+  // 评审 #1187（MAJOR-1）：`litellm_params.model` 必须是 `<provider 前缀>/<上游模型 id>`——LiteLLM 不自动加
+  // 前缀（docs/design/fde-platform.md），而本项目的 provider 前缀就是 credential 名（= `provider.id`）。
+  // 上游已自带斜杠的 id 不重复加。**只有这一格带前缀**：调用名/展示名用的仍是裸上游 id。
+  modelForm.model = id.includes('/') ? id : `${providerId}/${id}`;
   modelForm.model_id = id;
   modelForm.name = id;
 }

@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { createServer as createUpstreamStubServer } from 'node:http';
 import {
   maskKey,
   listProviders,
@@ -3586,4 +3587,79 @@ test('listUpstreamModels：上游超时 → 504 固定双语', async () => {
     (e) => e.name === 'LlmGatewayError' && e.status === 504
       && e.message.includes('超时') && e.en.includes('timed out'),
   );
+});
+
+// 评审 #1187（MINOR-3）：「非空 data 但零个可用 id」是不兼容响应，不是空白目录 ⇒ 502；真空白仍 200。
+test('listUpstreamModels：data 非空但零个可用 id → 502；data:[] 真空白 → 200 空列表', async () => {
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: 'https://upstream.test/v1', api_key: UPSTREAM_KEY });
+  await assert.rejects(
+    () => listUpstreamModels(pool, 'provA', {
+      fetchImpl: async () => jsonResponse({ body: { data: [{}, null, { id: '' }] } }),
+    }),
+    (e) => {
+      assert.equal(e.name, 'LlmGatewayError');
+      assert.equal(e.status, 502);
+      assert.equal(e.message, '上游 provider 模型列表请求失败');
+      assert.equal(e.en, 'upstream provider model listing failed');
+      assert.ok(!JSON.stringify(e).includes(UPSTREAM_KEY));
+      return true;
+    },
+  );
+  const empty = await listUpstreamModels(pool, 'provA', {
+    fetchImpl: async () => jsonResponse({ body: { data: [] } }),
+  });
+  assert.deepEqual(empty, { items: [] });
+});
+
+// 评审 #1187（MINOR-4）：HTTP 层端到端（鉴权/404/200/上游失败 502），上游是**本地桩服务器**，不碰外网。
+test('HTTP：GET /api/admin/llm/providers/:id/upstream-models —— 200/401/404 与上游失败 502（本地桩）', async () => {
+  const stubKey = 'sk-http-stub-secret777';
+  let stubMode = 'ok';
+  let seenAuthorization = null;
+  const stub = createUpstreamStubServer((req, res) => {
+    seenAuthorization = req.headers.authorization ?? null;
+    if (stubMode === 'boom') {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: `upstream exploded ${stubKey}` } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: 'gpt-4o', owned_by: 'openai' }] }));
+  });
+  await new Promise((resolve) => stub.listen(0, '127.0.0.1', resolve));
+  const { base, admin, close } = await startAdminServer({
+    providers: [{
+      id: 'p1', name: 'stub', enabled: true,
+      base_url: `http://127.0.0.1:${stub.address().port}/v1`, api_key: stubKey,
+    }],
+  });
+  const url = `${base}/api/admin/llm/providers/p1/upstream-models`;
+  try {
+    // 200：经服务端用该凭据的原始 base_url + api_key 直连桩，投影为 {items:[{id, owned_by}]}
+    let res = await fetch(url, { headers: { cookie: admin.cookie } });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { items: [{ id: 'gpt-4o', owned_by: 'openai' }] });
+    assert.equal(seenAuthorization, `Bearer ${stubKey}`, '桩必须收到该 provider 的 api_key 作 Bearer');
+
+    // 401：鉴权在 requireAdmin（路由本身轮不到）
+    res = await fetch(url);
+    assert.equal(res.status, 401);
+
+    // 404：不存在的 provider
+    res = await fetch(`${base}/api/admin/llm/providers/nope/upstream-models`, { headers: { cookie: admin.cookie } });
+    assert.equal(res.status, 404);
+    assert.equal((await res.json()).error.code, 'not_found');
+
+    // 502：上游非 2xx ⇒ 固定双语 + 脱敏（响应体任何位置不得出现 api_key）
+    stubMode = 'boom';
+    res = await fetch(url, { headers: { cookie: admin.cookie } });
+    assert.equal(res.status, 502);
+    const body = await res.json();
+    assert.equal(body.error.code, 'llm_gateway_error');
+    assert.equal(body.error.message, '上游 provider 模型列表请求失败');
+    assert.ok(!JSON.stringify(body).includes(stubKey), '错误体不得出现 api_key');
+  } finally {
+    await close();
+    await new Promise((resolve) => stub.close(resolve));
+  }
 });
