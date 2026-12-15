@@ -2946,7 +2946,7 @@ This section **documents only this site's own contract + which upstream action i
 | Method + path | This site's request | This site's success response | The upstream action forwarded |
 |---|---|---|---|
 | `POST /api/admin/llm/providers` | `{ credential_name \| name (required), base_url?, api_key?, credential_info?, credential_values? }` (via `requireJson` in §1.5)| **`201`** `{ provider }` | `POST /credentials` (body: `credential_name` / `credential_info` / `credential_values`)|
-| `PATCH /api/admin/llm/providers/:id` | `{ base_url?, api_key?, credential_info?, credential_values? }` (the top-level `base_url` / `api_key` are this site's **shorthands** for `credential_values.api_base` / `credential_values.api_key`, #1179); ⚠ **any value of `enabled` ⇒ `400`**; the remaining keys are ignored | `200` `{ provider }` | `GET /credentials` (fetches the current state first only when a shorthand `base_url`/`api_key` was given **without** `credential_values`) + `PATCH /credentials/{name}` (the body always carries `credential_name`) |
+| `PATCH /api/admin/llm/providers/:id` | `{ base_url?, api_key?, credential_info?, credential_values? }` (the top-level `base_url` / `api_key` are this site's **shorthands** for `credential_values.api_base` / `credential_values.api_key`, #1179; ⚠ a given `credential_values` **must be an object** —— `null`/array/scalar ⇒ `400 validation_failed` with `details.field='credential_values'`); ⚠ **any value of `enabled` ⇒ `400`**; the remaining keys are ignored | `200` `{ provider }` | `GET /credentials` (fetches the current state first only when a shorthand `base_url`/`api_key` was given **without** `credential_values`) + `PATCH /credentials/{name}` (the body always carries `credential_name`) |
 | `DELETE /api/admin/llm/providers/:id` | no body | **`204` no response body** | `DELETE /credentials/{name}` |
 | `GET /api/admin/llm/models` | **no parameters** (not read even if given), **no pagination** | `200 { items: [model object] }` | `GET /model/info` |
 | `POST /api/admin/llm/models/:id/block` | **body not read** | `200 { model_id, enabled: false }` | `POST /model/block` (body `{model_id}`)|
@@ -2954,7 +2954,7 @@ This section **documents only this site's own contract + which upstream action i
 
 **The identity of the path parameters (easy to misread)**: on the two provider routes `:id` is the **credential name** (not a UUID), on the three model routes it is upstream's
 `model_info.id` (`llm.js:142-144`). Both only pass through `decodeURIComponent` (`http.js:2027`, `:2059`, `:2084`),
-**no shape validation**; when nothing is found this site **does not backstop** (only the branch that gives a shorthand `base_url` / `api_key` without `credential_values` queries the current state first and yields `404`, `llm.js:534-543`),
+**no shape validation**; when nothing is found this site **does not backstop** (only the branch that gives a shorthand `base_url` / `api_key` without `credential_values` queries the current state first and yields `404`, `llm.js:545-554`),
 everything else is handed to upstream verbatim, and upstream's error is mapped by `LlmGatewayError` into `llm_gateway_error` with **the status code passed through unchanged**
 (`http.js:1092-1094`, so when upstream replies 401/403/404/5xx you get that very number, not always 5xx).
 
@@ -2977,15 +2977,18 @@ everything else is handed to upstream verbatim, and upstream's error is mapped b
 `{ credential_name: <the trimmed name>, description: <input.description ?? the name> }`; `base_url` / `api_key` **are not separate columns**, they are written respectively into
 `credential_values.api_base` / `credential_values.api_key` (written only when those two keys are `!== undefined`, so passing `null` really does send `null` upstream).
 
-**The two-step semantics of `PATCH` and two traps (`updateProvider`, `llm.js:513-554`)**: the body sent upstream **must carry `credential_name`** (the value of the path parameter,
-`llm.js:545`) —— it is a **required** field of LiteLLM v1.103.2's `UpdateCredentialItem` (`litellm/models/credentials.py:34-38`), and omitting it is a hard `422`
+**The two-step semantics of `PATCH` and three traps (`updateProvider`, `llm.js:513-565`)**: the body sent upstream **must carry `credential_name`** (the value of the path parameter,
+`llm.js:556`) —— it is a **required** field of LiteLLM v1.103.2's `UpdateCredentialItem` (`litellm/models/credentials.py:34-38`), and omitting it is a hard `422`
 (`{"type":"missing","loc":["body","credential_name"],"msg":"Field required"}`, measured against the dev gateway); only once it is present does a nonexistent credential go
 back to answering `404`. The top-level `base_url` / `api_key` are **this site's shorthands** and land in `credential_values.api_base` / `credential_values.api_key` (the same
 rule as `createProvider`); when `credential_values` is given as well, the fields merge key by key and the **shorthand wins** on a shared key (`api_key` overrides
 `credential_values.api_key`). The pre-query semantics are unchanged: when only shorthands are given (`credential_values` absent), this site first `GET /credentials` to find
-the credential of that name (**not found ⇒ `404 not_found`**, `llm.js:538`) and then sends only the keys actually given (`llm.js:534-543`); when `credential_values` is given
-it **does not pre-query** (a credential that does not exist gets upstream's error, not our 404, `llm.js:528-533`). ⚠ The other trap: in the body sent to upstream
-`credential_info` is **always present** (when not given it is `{}`, `llm.js:544-548`) —— that is **this site's shape**, not a LiteLLM requirement for an empty dictionary.
+the credential of that name (**not found ⇒ `404 not_found`**, `llm.js:549`) and then sends only the keys actually given (`llm.js:545-554`); when `credential_values` is given
+it **does not pre-query** (a credential that does not exist gets upstream's error, not our 404, `llm.js:539-544`). ⚠ Trap two: in the body sent to upstream `credential_info`
+is **always present** (when not given it is `{}`, `llm.js:555-559`) —— that is **this site's shape**, not a LiteLLM requirement for an empty dictionary. ⚠ Trap three:
+`credential_values` **when present must be an object** —— `null`, an array or a scalar is rejected on the spot with `400 validation_failed` +
+`details.field='credential_values'`, **before any gateway request** (including that pre-query, `llm.js:525-531`); it is **never silently dropped** (the old shape check treated
+`credential_values: null` as "not given", so the caller got a `200` while the upstream credentials stayed untouched).
 
 **The collateral surface and idempotence of `DELETE`**: this site **does not pre-check** "are there still models hanging under it", and does not check `fde_llm_bindings` references either; upstream deleting a credential
 changes the model catalog along with it (the comment and the cache invalidation at `llm.js:438-443` exist for exactly that reason). A repeated second delete **is not idempotent on our side**: we do not backstop "already deleted",

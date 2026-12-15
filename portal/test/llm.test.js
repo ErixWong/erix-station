@@ -811,6 +811,33 @@ test('credential PATCH 只给 api_key 也走同一条 404 预检：凭据不存�
   assert.equal(pool.gatewayCalls.some((item) => item.method === 'updateCredential'), false);
 });
 
+// 评审返修：`credential_values` 出现就必须是对象。旧写法把 `null`/数组/标量当成「没给」⇒
+// 静默不发给上游（或退化成多预查一次），而 HTTP 层仍是 200。现在当场 `validation_failed`，
+// 且报错发生在**任何网关请求之前**。
+test('credential PATCH：credential_values 非法形状（null / [] / "x" / 1）⇒ validation_failed，零网关调用', async () => {
+  for (const bad of [null, [], 'x', 1]) {
+    for (const body of [{ credential_values: bad }, { base_url: 'https://proxy.internal/v2', credential_values: bad }]) {
+      const pool = seedProviderWithBindings();
+      await assert.rejects(
+        () => updateProvider(pool, 'p1', body),
+        (e) => e instanceof LlmError && e.code === 'validation_failed' && e.details.field === 'credential_values',
+        `${JSON.stringify(body)} ⇒ 必须是 validation_failed + details.field='credential_values'，不得静默忽略`,
+      );
+      assert.equal(pool.gatewayCalls.length, 0, `${JSON.stringify(body)} ⇒ 校验先于任何网关请求（含预检）`);
+    }
+  }
+});
+
+test('credential PATCH：合法 credential_values 对象不受新校验影响（不预查，直接 PATCH）', async () => {
+  const pool = seedProviderWithBindings();
+  await updateProvider(pool, 'p1', { credential_values: { api_key: 'sk-x' } });
+  const call = pool.gatewayCalls.find((item) => item.method === 'updateCredential');
+  assert.deepEqual(call.body.credential_values, { api_key: 'sk-x' });
+  assert.equal(call.body.credential_name, 'p1');
+  assert.equal(pool.providers[0].api_key, 'sk-x');
+  assert.equal(pool.gatewayCalls.some((item) => item.method === 'listCredentials'), false, '给了对象 ⇒ 不预查');
+});
+
 test('credential PATCH does not block or mutate based on an FDE active run', async () => {
   const pool = seedProviderWithBindings();
   pool.activeRun = true;

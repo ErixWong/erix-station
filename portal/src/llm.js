@@ -518,6 +518,17 @@ export async function updateProvider(gateway, name, { base_url, api_key, enabled
       details: { field: 'enabled' },
     });
   }
+  // 评审返修：`credential_values` **出现了就必须是对象**（非 null、非数组）。旧写法把它当成「没给」⇒
+  // `{credential_values: null}` 静默不发给上游、`{base_url, credential_values: null}` 还多打一次
+  // `GET /credentials` 预检，而且 HTTP 层是 200——成功形状的静默忽略最难查。非法形状当场拒。
+  // ⚠ 必须在**任何网关请求之前**（含预检的那一次 `GET /credentials`）。
+  if (credential_values !== undefined
+      && (typeof credential_values !== 'object' || credential_values === null || Array.isArray(credential_values))) {
+    throw new LlmError('validation_failed', 'credential_values 必须是对象', {
+      en: 'credential_values must be an object',
+      details: { field: 'credential_values' },
+    });
+  }
   // #1179：上游 body **必须带 `credential_name`**——它是 LiteLLM v1.103.2 `UpdateCredentialItem`
   // （`litellm/models/credentials.py:34-38`）的必填字段，缺它上游当场 `422`
   // （`{"type":"missing","loc":["body","credential_name"],"msg":"Field required"}`，dev 网关实测），
@@ -525,7 +536,7 @@ export async function updateProvider(gateway, name, { base_url, api_key, enabled
   // `api_key` 是门户简写，落到 `credential_values.api_key`（与 `createProvider` 同一个口径）；
   // 旧版没解构这个字段 ⇒ 前端「轮换密钥」发出去被静默丢弃，界面显示成功而上游凭据没动。
   let values;
-  if (credential_values !== undefined && credential_values !== null && typeof credential_values === 'object') {
+  if (credential_values !== undefined) {
     // 显式给了 credential_values：以它为基础，简写字段按给定值覆盖（`api_key` 覆盖其中的 `api_key`）。
     // 这一支**不预查** credentials：调用方给了完整形状，本站不替它判断凭据在不在。
     values = { ...credential_values };
