@@ -890,6 +890,22 @@ export const useAdminStore = defineStore('admin', {
       }
     },
 
+    /**
+     * issue #1187：只读列出该供应商上游 OpenAI 兼容 `/models` 的模型 id（去重+字典序由服务端保证）。
+     * 失败返回错误串（`admin.errorPrefix` + 服务端 error.message 原文，在 Modal 内显示），
+     * **不写 admin.llmErr**；成功返回 ids。
+     */
+    async fetchUpstreamModels(providerId: string): Promise<{ ids: string[]; error: string | null }> {
+      try {
+        const data = await api<{ items: { id: string }[] }>(
+          `/api/admin/llm/providers/${encodeURIComponent(providerId)}/upstream-models`,
+        );
+        return { ids: (data.items ?? []).map((item) => String(item.id)), error: null };
+      } catch (e) {
+        return { ids: [], error: t('admin.errorPrefix') + this.errText(e) };
+      }
+    },
+
     /** 编辑模型可变字段：PATCH /api/admin/llm/models/<id>。 */
     async updateModel(
       m: LlmModel,

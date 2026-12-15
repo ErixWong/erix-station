@@ -3,7 +3,7 @@
 // bindings and the virtual key returned once by /key/generate.
 
 import { enqueueRouteChange } from './outbox.js';
-import { createLlmGatewayClient, LlmGatewayError } from './llm-gateway.js';
+import { createLlmGatewayClient, LlmGatewayError, safeMessage } from './llm-gateway.js';
 import { SLOT_MODEL_TYPES, slotAcceptsType, slotRequiresToolCalling } from '../shared/llm-slots.js'; // #1091 槽位判据单源（先例：admin.js 的 ../shared/audit-actions.js）
 
 export { LlmGatewayError };
@@ -364,6 +364,103 @@ export async function listProviders(gateway) {
       return toProvider(credential, models.filter((model) => model.provider_id === name));
     }),
   };
+}
+
+// issue #1187：管理台「列出上游所有可用 models」。只读，用该 credential 的原始 base_url + api_key
+// 直连 OpenAI 兼容 `GET {api_base}/models`。失败文案是**固定双语**（上游回什么语言都不影响对外文案），
+// 脱敏后的细节只进 details.upstream；**api_key 绝不出现在任何 message/details**（脱敏 secrets 带上 apiKey）。
+// 只支持 OpenAI 兼容 `/models`；非兼容上游（没有 data 数组）⇒ 502。
+export async function listUpstreamModels(gateway, name, { fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+  const client = getGatewayClient(gateway);
+  const rows = rowsFrom(await client.listCredentials(), ['credentials', 'data']);
+  const target = String(name);
+  const row = rows.find((item) => credentialName(item) === target);
+  if (!row) {
+    throw new LlmError('not_found', '凭据不存在', { httpStatus: 404, en: 'credential not found' });
+  }
+  const values = credentialValues(row);
+  const apiBase = values.api_base ?? values.base_url ?? '';
+  const apiKey = values.api_key ?? '';
+  if (!apiBase) {
+    throw new LlmError('validation_failed', '该 provider 未配置 base_url', {
+      en: 'this provider has no base_url configured',
+      details: { field: 'base_url' },
+    });
+  }
+  if (!apiKey) {
+    throw new LlmError('validation_failed', '该 provider 未配置 api_key', {
+      en: 'this provider has no api_key configured',
+      details: { field: 'api_key' },
+    });
+  }
+
+  const url = `${String(apiBase).replace(/\/+$/, '')}/models`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const secrets = [apiKey];
+  const upstreamFailed = (detail) => new LlmGatewayError(502, '上游 provider 模型列表请求失败', {
+    en: 'upstream provider model listing failed',
+    details: { upstream: detail },
+    upstreamMessage: detail,
+  });
+  const timedOut = () => new LlmGatewayError(504, `上游 provider 模型列表请求超时（${timeoutMs}ms）`, {
+    en: `upstream provider model listing timed out after ${timeoutMs}ms`,
+  });
+
+  try {
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted) throw timedOut();
+      throw upstreamFailed(safeMessage(err?.message || 'upstream request failed', secrets));
+    }
+    let text;
+    try {
+      text = await response.text();
+    } catch (err) {
+      if (controller.signal.aborted) throw timedOut();
+      throw upstreamFailed(safeMessage(err?.message || 'upstream request failed', secrets));
+    }
+    let payload = null;
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = text;
+      }
+    }
+    if (!response.ok) {
+      const detail = typeof payload === 'string'
+        ? payload
+        : (payload?.error?.message ?? payload?.detail ?? payload?.message ?? 'upstream request failed');
+      throw upstreamFailed(safeMessage(detail, secrets));
+    }
+    const data = Array.isArray(payload?.data) ? payload.data : null;
+    if (!data) {
+      throw upstreamFailed(safeMessage('upstream response missing data array', secrets));
+    }
+    const seen = new Map();
+    for (const item of data) {
+      const id = item?.id;
+      if (typeof id !== 'string' || id === '') continue;
+      if (!seen.has(id)) seen.set(id, typeof item.owned_by === 'string' ? item.owned_by : null);
+    }
+    // 评审 #1187（MAJOR-3）：`data` 非空却一个可用 id 都没有 ⇒ 这是**不兼容的响应形状**，不是「目录真的空白」。
+    // 静默返回 `{items:[]}` 会让前端显示「没有匹配的模型」，管理员分不清真空白与上游形状不对；
+    // 真空白（`data: []`）仍走 200 空列表。
+    if (data.length > 0 && seen.size === 0) {
+      throw upstreamFailed(safeMessage('upstream response has no usable model ids', secrets));
+    }
+    const ids = [...seen.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return { items: ids.map((id) => ({ id, owned_by: seen.get(id) })) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function validateFdeLlmSelection(gateway, input = {}) {

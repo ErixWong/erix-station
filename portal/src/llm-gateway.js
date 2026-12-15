@@ -57,7 +57,7 @@ function collectSecrets(value, out = []) {
   return out;
 }
 
-function safeMessage(message, secrets) {
+export function safeMessage(message, secrets) {
   let safe = String(message ?? 'LiteLLM request failed');
   for (const secret of [...new Set(secrets)].sort((a, b) => b.length - a.length)) {
     safe = safe.split(secret).join('[redacted]');

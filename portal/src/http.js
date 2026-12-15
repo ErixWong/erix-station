@@ -2344,6 +2344,14 @@ async function handleAdminApi(req, res, ctx, url) {
     return sendJson(res, 201, { model });
   }
 
+  // issue #1187：只读列出上游 OpenAI 兼容 `/models`；服务端用该 credential 的原始 base_url + api_key 直连。
+  // 只读不写审计；错误固定双语 + 脱敏，api_key 不出后端（见 llm.listUpstreamModels）。
+  const adminProviderUpstreamModelsMatch = pathname.match(/^\/api\/admin\/llm\/providers\/([^/]+)\/upstream-models$/);
+  if (adminProviderUpstreamModelsMatch && req.method === 'GET') {
+    const providerId = decodeURIComponent(adminProviderUpstreamModelsMatch[1]);
+    return sendJson(res, 200, await llm.listUpstreamModels(ctx.llmGateway, providerId));
+  }
+
   if (pathname === '/api/admin/llm/models' && req.method === 'GET') {
     return sendJson(res, 200, await llm.listModels(ctx.llmGateway));
   }

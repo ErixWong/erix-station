@@ -128,6 +128,7 @@
 | LLM 管理 | `POST /api/admin/llm/models/:id/block` | **停用模型**（本站唯一的启停入口）：无 body ⇒ `{model_id, enabled:false}`，转发上游 `POST /model/block`（§4.9-1）|
 | LLM 管理 | `POST /api/admin/llm/models/:id/unblock` | **启用模型**：无 body ⇒ `{model_id, enabled:true}`，转发上游 `POST /model/unblock`（§4.9-1）|
 | LLM 管理 | `POST /api/admin/llm/providers/:id/models` | 新增模型 |
+| LLM 管理 | `GET /api/admin/llm/providers/:id/upstream-models` | **只读**：问该供应商自己的上游要它全部可用模型（OpenAI 兼容的 `GET {api_base}/models`，由服务端拿该 credential 的原始 base_url + api_key 直连）⇒ `{items:[{id, owned_by}]}`（去重 + 升序）；只支持 OpenAI 兼容上游，失败文案固定双语 + 脱敏，**api_key 不出后端**（§4.9-1）|
 | LLM 管理 | `PATCH /api/admin/llm/models/:id` | **改模型：调用名 `call_name`（数据面）与显示名 `name` 是两个字段**（#296，§4.9） |
 | LLM 管理 | `GET /api/admin/llm/models/:id/delete-impact` | 删除前算「会被打断的 run」——**当前无实现 ⇒ 404**（#777 A1）|
 | LLM 管理 | `DELETE /api/admin/llm/models/:id` | 删模型（附虚拟 key 清理） |
@@ -2952,6 +2953,9 @@ SELECT fde_id FROM fde_llm_bindings
 | `GET /api/admin/llm/models` | **无参数**（给了也不读）、**无分页** | `200 { items: [模型对象] }` | `GET /model/info` |
 | `POST /api/admin/llm/models/:id/block` | **不读 body** | `200 { model_id, enabled: false }` | `POST /model/block`（body `{model_id}`）|
 | `POST /api/admin/llm/models/:id/unblock` | **不读 body** | `200 { model_id, enabled: true }` | `POST /model/unblock`（body `{model_id}`）|
+| `GET /api/admin/llm/providers/:id/upstream-models` | **无参数**（给了也不读） | `200 { items: [{ id, owned_by }] }`（id 去重 + 升序；上游给非字符串时 `owned_by` 为 `null`） | 本站自己的 `GET {api_base}/models`（OpenAI 兼容），用该 credential 的原始 `api_base` + `api_key` **直连**——**不是** LiteLLM 管理面 |
+
+**`GET /api/admin/llm/providers/:id/upstream-models`——只读列出该供应商自己的上游（`llm.js#listUpstreamModels`）**：这**不是**一次 LiteLLM 管理面调用。服务端读该 credential 的**原始** `api_base` / `api_key`（来自 `credential_values`，脱敏之前），去掉 `api_base` 的尾部斜杠，发出 `GET {api_base}/models`（`Authorization: Bearer <api_key>` + `Accept: application/json`，带 `AbortController` 超时）。只支持 **OpenAI 兼容**的 `/models` 形状：`2xx` 且 `data` 是数组时投影为 `{items:[{id, owned_by}]}`（只有非空字符串 id 被保留；去重、升序；`owned_by` 是非字符串时变 `null`）。**非 OpenAI 兼容的上游（`2xx` 但没有 `data` 数组、响应体非 JSON、或 `data` 非空却一个可用 id 都没取到）报 `502`**——没有逐厂商适配器（`data` 非空但零可用 id 是不兼容形状，**不是**空目录；真正的空 `data: []` 仍是 `200 {items:[]}`）。失败文案是**固定双语**（上游回什么语言都不决定管理员读到什么）；脱敏后的上游细节只进 `details.upstream`。**`api_key` 永不出现在任何 message / `details` / 日志里**——`safeMessage` 的 secrets 里带着 `api_key`。缺 credential ⇒ `404 not_found`；credential 没 `base_url` / 没 `api_key` ⇒ `400 validation_failed`（`details.field` 是 `base_url` 或 `api_key`）；超时 ⇒ `504`。**只读：不写审计行。**
 
 **路径参数的身份（容易误读）**：`:id` 在供应商两条上是 **credential 名**（不是 UUID），在模型三条上是上游的
 `model_info.id`（`llm.js:171-173`）。两者都只过 `decodeURIComponent`（`http.js:2027`、`:2059`、`:2084`），
