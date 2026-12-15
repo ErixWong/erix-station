@@ -1,7 +1,7 @@
 // issue #808：判断源四函数的边界。红线：null 不猜 0、白名单外不猜日/月、budget_duration 压过 budget_period、
 // 超额钳 100、budget<=0 ⇒ percent null、overage 只在真超额时给值。
 import { describe, expect, it } from 'vitest';
-import { usageCadenceOf, usageKindOf, usageOverage, usagePercentUsed } from './usageLabel';
+import { usageCadenceOf, usageKindOf, usageOverage, usagePercentUsed, usageTone } from './usageLabel';
 
 describe('usageKindOf：spend_scope 是唯一判据，缺读数 ⇒ unknown（不得当 0）', () => {
   it('row 为空 / spend==null / spend_scope==null ⇒ unknown', () => {
@@ -97,5 +97,55 @@ describe('usageOverage：只有真超额才给正数，其余 null', () => {
 
   it('spend 空 ⇒ null', () => {
     expect(usageOverage(null, 10)).toBeNull();
+  });
+});
+
+describe('usageTone：≤50 不变色、锚点间线性插值、>100 钳到 100（#1195）', () => {
+  it('null / undefined / NaN / 0 / 49.9 / 50 ⇒ null（保持现状中性）', () => {
+    for (const p of [null, undefined, NaN, 0, 49.9, 50]) {
+      expect(usageTone(p as number | null | undefined)).toBeNull();
+    }
+  });
+
+  it('62.5 ⇒ 锚点 rgb(161 98 7)，三通道透明变体齐全', () => {
+    expect(usageTone(62.5)).toEqual({
+      text: 'rgb(161 98 7)',
+      border: 'rgb(161 98 7 / 0.5)',
+      hoverBg: 'rgb(161 98 7 / 0.1)',
+    });
+  });
+
+  it('75 ⇒ rgb(194 65 12)', () => {
+    expect(usageTone(75)?.text).toBe('rgb(194 65 12)');
+  });
+
+  it('100 ⇒ rgb(185 28 28)', () => {
+    expect(usageTone(100)?.text).toBe('rgb(185 28 28)');
+  });
+
+  it('120 ⇒ 与 100 相同（钳到 100，超额不继续变）', () => {
+    expect(usageTone(120)).toEqual(usageTone(100));
+  });
+
+  // 对比度扫描：从 50 到 100 每 0.5 步长取插值色，按 WCAG 相对亮度算白底对比度，全程 ≥ 4.5（AA）。
+  // 用测试内的小工具算，不引额外依赖。最暗点在 62.5%（最亮的橘/琥珀交界），实测约 4.92:1。
+  it('对比度扫描：50→100 每 0.5，白底对比全程 ≥ 4.5', () => {
+    const chan = (c: number) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.94 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    const contrastWhite = (rgbText: string) => {
+      const [r, g, b] = rgbText.slice(4, -1).trim().split(/\s+/).map(Number);
+      const L = 0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b);
+      return (1 + 0.05) / (L + 0.05);
+    };
+    let checked = 0;
+    for (let p = 50; p <= 100.0001; p += 0.5) {
+      const tone = usageTone(p);
+      if (tone === null) continue; // 恰 50 ⇒ null（黑色，对比极高，无需着色）
+      expect(contrastWhite(tone.text)).toBeGreaterThanOrEqual(4.5);
+      checked += 1;
+    }
+    expect(checked).toBeGreaterThan(50); // 确实扫到了大半个区间，不是空跑
   });
 });

@@ -10,7 +10,7 @@ import { useI18n } from 'vue-i18n';
 import ModalShell from './ModalShell.vue';
 import MetricChart from './MetricChart.vue';
 import { fmtUsdCompact } from '../lib/money';
-import { usageCadenceOf, usageKindOf, usageOverage, usagePercentUsed } from '../lib/usageLabel';
+import { usageCadenceOf, usageKindOf, usageOverage, usagePercentUsed, usageTone } from '../lib/usageLabel';
 import type { MyQuota, MyUsageDay, MyUsageTotals } from '../composables/useMyUsage';
 
 const props = defineProps<{
@@ -51,6 +51,19 @@ const spendText = computed(() => fmtUsdCompact(props.quota?.spend));
 const budgetText = computed(() => fmtUsdCompact(props.quota?.max_budget));
 const percent = computed(() => usagePercentUsed(props.quota?.spend, props.quota?.max_budget));
 const overage = computed(() => usageOverage(props.quota?.spend, props.quota?.max_budget));
+// #1195：徽标着色只在「有额度的周期态」生效；lifetime / unknown / pending 永远中性（tone=null）。
+// percent 已被 usagePercentUsed 钳到 100（usageTone 内部再钳一次对其冗余但无害）。
+const tone = computed(() => (state.value === 'period' ? usageTone(percent.value) : null));
+// 状态词：颜色不单独承重（色觉差异用户也要能读出「接近/用满/超额」）。只在周期态给。
+// 边界：spend==budget 时 usageOverage 返回 null（`over > 0 ? over : null`）⇒ 说「额度已用满」；
+// 只有 overage != null（真超额）才说「已超额度」。
+const statusWord = computed<string | null>(() => {
+  if (state.value !== 'period') return null;
+  if (overage.value != null) return t('workbench.usage.badgeOverLimit', { amount: fmtUsdCompact(overage.value) });
+  if (percent.value != null && percent.value >= 100) return t('workbench.usage.badgeUsedUp');
+  if (percent.value != null && percent.value >= 75) return t('workbench.usage.badgeNearLimit');
+  return null;
+});
 // 超额时剩余是负的 ⇒ 不显示（也不显示成负数）；只在不超额且 remaining>=0 时显。
 const showRemaining = computed(
   () => overage.value == null && props.quota?.remaining != null && (props.quota?.remaining ?? 0) >= 0,
@@ -81,7 +94,9 @@ const badgeText = computed(() => {
         : cadence.value === '1mo'
           ? t('workbench.usage.shortMonth')
           : t('workbench.usage.shortUnknown');
-      return `${short} ${spendText.value}/${budgetText.value}`;
+      const label = `${short} ${spendText.value}/${budgetText.value}`;
+      // 有状态词时追加 ` · ${状态词}`；无状态词时与现状逐字一致。
+      return statusWord.value ? `${label} · ${statusWord.value}` : label;
     }
   }
 });
@@ -110,6 +125,8 @@ const badgeTitle = computed(() => {
   if (props.quota?.max_budget != null) parts.push(t('workbench.usage.tipBudget', { budget: budgetText.value }));
   if (showRemaining.value) parts.push(t('workbench.usage.tipRemaining', { remaining: fmtUsdCompact(props.quota?.remaining) }));
   if (resetText.value) parts.push(t('workbench.usage.tipReset', { reset: resetText.value }));
+  // #1195：有状态词时也在 title/aria-label 末尾追加 ` · ${状态词}`（join 分隔符与状态词同形）。
+  if (statusWord.value) parts.push(statusWord.value);
   return parts.join(' · ');
 });
 
@@ -225,8 +242,9 @@ const chartNote = computed(() => {
     <button
       type="button"
       data-test="usage-badge"
-      class="rounded-md border px-2 py-0.5 text-sm whitespace-nowrap max-md:hidden"
-      :class="state === 'lifetime' || state === 'unknown' || state === 'pending' ? 'border-black/10 text-black/50 hover:bg-black/5' : 'border-black/20 hover:bg-black/5'"
+      class="rounded-md border px-2 py-0.5 text-sm whitespace-nowrap max-md:hidden transition-colors duration-300"
+      :class="state === 'lifetime' || state === 'unknown' || state === 'pending' ? 'border-black/10 text-black/50 hover:bg-black/5' : (tone ? 'border-black/20 hover:bg-[var(--usage-hover-bg)]' : 'border-black/20 hover:bg-black/5')"
+      :style="tone ? { color: tone.text, borderColor: tone.border, '--usage-hover-bg': tone.hoverBg } : null"
       :title="badgeTitle"
       :aria-label="badgeTitle"
       @click="open = true"
