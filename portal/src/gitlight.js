@@ -23,6 +23,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CWD_RE, validateSessionCwd } from './sessions.js';
 import { DirError } from './dirs.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 
 // ---- 预算与上限（口径来自 #359 §2.1 / §2.4）----
 /** 参与聚合的仓库数上限；超出不判色、计入 `truncated_repos`（保守：不猜）。 */
@@ -387,7 +388,7 @@ export async function getGitLight({ userSpaceRoot, fdeName, cwd, gitBin = 'git',
     });
   }
   const name = CWD_RE.exec(safeCwd)[1];
-  const root = path.resolve(userSpaceRoot, fdeName, 'projects', name);
+  const root = path.join(userSpaceDir(userSpaceRoot, fdeName), 'projects', name);
   let rootSt;
   try {
     rootSt = fs.lstatSync(root);

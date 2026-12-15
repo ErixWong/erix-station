@@ -217,7 +217,7 @@ branch first and let CI go green once; **a red PR is not merged**.
 |---|---|---|
 | portal | context `.` (repo root) + `portal/Dockerfile` (= `deploy/docker-compose.yml:111-113` service `station-portal`) | `portal/**`, `package.json`, `package-lock.json`, **`docs/data/**`, `deploy/migrations/**`, `.dockerignore`** |
 | FDE | context `runner/` (= the `build -t <img> runner/` at `portal/integration/lib/fde-image.mjs:36`) | `runner/**` |
-| fde-proxy | context `deploy/fde-proxy` (= `deploy/docker-compose.yml:63-65` service `station-docker-proxy`) | `deploy/fde-proxy/**` |
+| fde-proxy | context `.` (repo root) + `deploy/fde-proxy/Dockerfile` (= `deploy/docker-compose.yml:63-67` service `station-docker-proxy`) — **#1197 milestone 2B widened it**: the proxy imports the single source of truth in `portal/shared`, so the old `deploy/fde-proxy` context can no longer `COPY` it | `deploy/fde-proxy/**`, **`portal/shared/user-space-dir.js`**, **`portal/shared/jail-mounts.js`**, `.dockerignore` |
 
 - the last three kinds were **added per the actual repo**: `portal/Dockerfile:31` COPYs `docs/data/`, `:34` COPYs `deploy/migrations/`,
   the root `.dockerignore` participates in the context computation of context `.` ⇒ when they change the image content changes, and not building to validate is a false green.

@@ -142,9 +142,11 @@ jobs:
             console.log("build-info.json OK：" + j.station_version + " / engine " + j.engine_version + " / " + j.revision.slice(0, 7) + " / " + j.built_at);
           '
 
-      - name: '构建校验：fde-proxy 镜像（context = deploy/fde-proxy）'
+      - name: '构建校验：fde-proxy 镜像（context = 仓库根 + deploy/fde-proxy/Dockerfile，#1197）'
         run: |
           set -euo pipefail
+          # #1197 里程碑 2B：proxy 现在 import `portal/shared` 的单一真值，构建上下文必须是仓库根
+          # （与 compose `:63-67` 的 context/dockerfile 一致；用旧上下文 deploy/fde-proxy 会 COPY 不到 portal/shared）。
           docker buildx build --load \
             --tag "${IMG_PROXY}:ci-${GITHUB_SHA::7}" \
-            deploy/fde-proxy
+            -f deploy/fde-proxy/Dockerfile .

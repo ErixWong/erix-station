@@ -109,7 +109,7 @@
 |---|---|---|
 | portal | context `.`（仓库根）+ `portal/Dockerfile`（= `deploy/docker-compose.yml:111-113` service `station-portal`） | `portal/**`、`package.json`、`package-lock.json`、**`docs/data/**`、`deploy/migrations/**`、`.dockerignore`** |
 | FDE | context `runner/`（= `portal/integration/lib/fde-image.mjs:36` 的 `build -t <img> runner/`） | `runner/**` |
-| fde-proxy | context `deploy/fde-proxy`（= `deploy/docker-compose.yml:63-65` service `station-docker-proxy`） | `deploy/fde-proxy/**` |
+| fde-proxy | context `.`（仓库根）+ `deploy/fde-proxy/Dockerfile`（= `deploy/docker-compose.yml:63-67` service `station-docker-proxy`）——**#1197 里程碑 2B 扩了上下文**：proxy 现在 import `portal/shared` 里的单一真值，用旧的 `deploy/fde-proxy` 上下文 `COPY` 不到它 | `deploy/fde-proxy/**`、**`portal/shared/user-space-dir.js`**、**`portal/shared/jail-mounts.js`**、`.dockerignore` |
 
 - 后三类是**按仓库实际补的**：`portal/Dockerfile:31` COPY 了 `docs/data/`、`:34` COPY 了 `deploy/migrations/`、
   根 `.dockerignore` 参与 context `.` 的上下文计算 ⇒ 它们变了镜像内容就变，不构建校验就是假绿。

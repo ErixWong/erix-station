@@ -27,15 +27,15 @@ const FDE = 'erix';
 test('#890-2 绝对 projects/<name> ⇒ 归一 tilde；绝对 home/cache ⇒ validation_failed', () => {
   // ① projects/<name>：归一为 tilde 形态（宿主绝对路径不再原样返回）。
   assert.equal(
-    validateRunCwd(`${USR}/${FDE}/projects/x`, { userSpaceRoot: USR, fdeName: FDE }),
+    validateRunCwd(`${USR}/fde-${FDE}/projects/x`, { userSpaceRoot: USR, fdeName: FDE }),
     '~/projects/x',
   );
   assert.equal(
-    validateRunCwd(`${USR}/${FDE}/projects/app_a`, { userSpaceRoot: USR, fdeName: FDE }),
+    validateRunCwd(`${USR}/fde-${FDE}/projects/app_a`, { userSpaceRoot: USR, fdeName: FDE }),
     '~/projects/app_a',
   );
   // ② home / cache 绝对路径：runner 还原不出等价目录 ⇒ 当场拒（旧口径在此返回绝对，现收紧为抛错）。
-  for (const abs of [`${USR}/${FDE}/home/.snapshots/x`, `${USR}/${FDE}/cache/tmp`]) {
+  for (const abs of [`${USR}/fde-${FDE}/home/.snapshots/x`, `${USR}/fde-${FDE}/cache/tmp`]) {
     assert.throws(
       () => validateRunCwd(abs, { userSpaceRoot: USR, fdeName: FDE }),
       (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'cwd',
@@ -55,7 +55,7 @@ test('#676-3 ~/projects/<name> 形式仍通过（回归）', () => {
 // —— 用例 4：`..` 穿越被拒（resolve 后越界）——
 test('#676-4 .. 穿越被拒：<userSpaceRoot>/<fde>/projects/../../etc', () => {
   assert.throws(
-    () => validateRunCwd(`${USR}/${FDE}/projects/../../etc`, { userSpaceRoot: USR, fdeName: FDE }),
+    () => validateRunCwd(`${USR}/fde-${FDE}/projects/../../etc`, { userSpaceRoot: USR, fdeName: FDE }),
     (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'cwd',
   );
 });
@@ -63,7 +63,7 @@ test('#676-4 .. 穿越被拒：<userSpaceRoot>/<fde>/projects/../../etc', () => 
 // —— 用例 5：platform/git 被拒（平台挂载点，不许当 run cwd）——
 test('#676-5 platform/git 被拒（不是 run cwd）', () => {
   assert.throws(
-    () => validateRunCwd(`${USR}/${FDE}/platform/git`, { userSpaceRoot: USR, fdeName: FDE }),
+    () => validateRunCwd(`${USR}/fde-${FDE}/platform/git`, { userSpaceRoot: USR, fdeName: FDE }),
     (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'cwd',
   );
 });
@@ -89,7 +89,7 @@ test('#676-x 越界绝对路径（/root/.erix/...）与非 ~ 相对路径被拒'
 test('#919-A 绝对 cwd 带首尾空白 ⇒ validation_failed（details.field=cwd 且带 en）；尾空格', () => {
   // ① 尾部带一个空格
   assert.throws(
-    () => validateRunCwd(`${USR}/${FDE}/projects/x `, { userSpaceRoot: USR, fdeName: FDE }),
+    () => validateRunCwd(`${USR}/fde-${FDE}/projects/x `, { userSpaceRoot: USR, fdeName: FDE }),
     (e) => {
       assert.ok(e instanceof SessionError, '必须是 SessionError');
       assert.equal(e.code, 'validation_failed');
@@ -101,19 +101,19 @@ test('#919-A 绝对 cwd 带首尾空白 ⇒ validation_failed（details.field=cw
   );
   // ② 头部带空白同理
   assert.throws(
-    () => validateRunCwd(` ${USR}/${FDE}/projects/x`, { userSpaceRoot: USR, fdeName: FDE }),
+    () => validateRunCwd(` ${USR}/fde-${FDE}/projects/x`, { userSpaceRoot: USR, fdeName: FDE }),
     (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details.field === 'cwd' && typeof e.en === 'string' && e.en.length > 0,
   );
   // 首尾都带空白
   assert.throws(
-    () => validateRunCwd(`  ${USR}/${FDE}/projects/x\t`, { userSpaceRoot: USR, fdeName: FDE }),
+    () => validateRunCwd(`  ${USR}/fde-${FDE}/projects/x\t`, { userSpaceRoot: USR, fdeName: FDE }),
     (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details.field === 'cwd',
   );
   // ③ 反面对照：tilde 形态的尾部空格仍按既有行为通过（不能被一并拒）
   assert.equal(validateRunCwd('~/projects/x ', { userSpaceRoot: USR, fdeName: FDE }), '~/projects/x');
   assert.equal(validateRunCwd('  ~/projects/x', {}), '~/projects/x');
   // 反面对照：绝对且无首尾空白仍正常折叠
-  assert.equal(validateRunCwd(`${USR}/${FDE}/projects/x`, { userSpaceRoot: USR, fdeName: FDE }), '~/projects/x');
+  assert.equal(validateRunCwd(`${USR}/fde-${FDE}/projects/x`, { userSpaceRoot: USR, fdeName: FDE }), '~/projects/x');
 });
 
 // —— issue #919-C：恢复被 #890 误删的 details.allowed（API 契约回归）——
@@ -124,7 +124,7 @@ test('#919-A 绝对 cwd 带首尾空白 ⇒ validation_failed（details.field=cw
 test('#919-C platform/git 那一支仍带 details.allowed（完整键集合 + en 字面 + allowed 值）', () => {
   let err;
   try {
-    validateRunCwd(`${USR}/${FDE}/platform/git`, { userSpaceRoot: USR, fdeName: FDE });
+    validateRunCwd(`${USR}/fde-${FDE}/platform/git`, { userSpaceRoot: USR, fdeName: FDE });
     assert.fail('platform/git 必须被拒');
   } catch (e) {
     err = e;
@@ -228,7 +228,7 @@ test('#890 调用点：postMessage 传绝对 projects/<name> ⇒ 落库 cwd 是�
 
   await postMessage(pool, {
     userId, sessionId, content: 'hi',
-    cwd: '/srv/erix/users/erix/projects/demo_app',
+    cwd: '/srv/erix/users/fde-erix/projects/demo_app',
     config: { userSpaceRoot: '/srv/erix/users' },
   });
 
@@ -237,7 +237,7 @@ test('#890 调用点：postMessage 传绝对 projects/<name> ⇒ 落库 cwd 是�
   const cwdUpd = queries.find((q) => /UPDATE chat_sessions SET cwd/.test(q.sql));
   assert.ok(cwdUpd, 'cwd 与会话原值不同 ⇒ 必须发出 UPDATE chat_sessions SET cwd');
   assert.equal(cwdUpd.params[1], '~/projects/demo_app', '落库 cwd 必须是校验器归一的 tilde 形态');
-  assert.notEqual(cwdUpd.params[1], '/srv/erix/users/erix/projects/demo_app', '宿主绝对路径绝不能原样落库');
+  assert.notEqual(cwdUpd.params[1], '/srv/erix/users/fde-erix/projects/demo_app', '宿主绝对路径绝不能原样落库');
 });
 
 // —— issue #919②：postMessage 自己不再先 trim ⇒ 绝对 cwd 带首尾空白在这条主写入路径也被拒 ——
@@ -280,7 +280,7 @@ test('#919② postMessage 传尾空格绝对 projects ⇒ validation_failed（de
   try {
     await postMessage(pool, {
       userId, sessionId, content: 'hi',
-      cwd: '/srv/erix/users/erix/projects/demo_app ',
+      cwd: '/srv/erix/users/fde-erix/projects/demo_app ',
       config: { userSpaceRoot: '/srv/erix/users' },
     });
   } catch (e) {

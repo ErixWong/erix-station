@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateFdeName } from './projects.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 import { assertSafePath, atomicWriteFile, ensureDirSafe } from './fsutil.js';
 import {
   deleteGitCliConfig,
@@ -70,7 +71,7 @@ function getCredentialPath(config, fdeName) {
   }
 
   const root = path.resolve(config.userSpaceRoot);
-  const homeDir = path.join(root, fdeName, 'home');
+  const homeDir = path.join(userSpaceDir(config.userSpaceRoot, fdeName), 'home');
   const target = path.join(homeDir, CREDENTIAL_FILE);
   try {
     assertSafePath(root, target);
@@ -100,7 +101,7 @@ export function getPlatformCredentialPath(config, fdeName) {
     throw new GitCredentialError('credential_storage_unavailable', 'Git 凭据存储不可用', { httpStatus: 500, en: 'git credential storage unavailable' });
   }
   const root = path.resolve(config.userSpaceRoot);
-  const fdeDir = path.join(root, fdeName);
+  const fdeDir = userSpaceDir(config.userSpaceRoot, fdeName);
   const target = path.join(fdeDir, PLATFORM_SUBPATH);
   try {
     assertSafePath(root, target);
@@ -141,7 +142,7 @@ export function removeGitCredentialFile({ config, fdeName } = {}) {
     if (err?.code === 'ENOENT') return false;
     throw err;
   }
-  const fdeDir = path.join(root, fdeName);
+  const fdeDir = userSpaceDir(config.userSpaceRoot, fdeName);
   assertSafePath(root, fdeDir);
   try {
     fs.lstatSync(fdeDir);

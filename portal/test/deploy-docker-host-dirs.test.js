@@ -9,6 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 
 const COMPOSE = new URL('../../deploy/docker-compose.yml', import.meta.url);
 const ENV_EXAMPLE = new URL('../../deploy/.env.example', import.meta.url);
@@ -19,6 +20,8 @@ const EXPECTED = {
   TRAEFIK_DYNAMIC_DIR_HOST: '/docker/station-edge/dynamic',
   FIREWALL_RULES_DIR_HOST: '/docker/station-edge/firewall',
   ERIX_ARTIFACTS_ROOT_HOST: '/docker/station-portal/artifacts',
+  // 里程碑 2（#1197）：用户空间根也在这条判据里，宿主与 portal 容器内**同路径** `/docker`
+  ERIX_USERSPACE_ROOT_HOST: '/docker',
 };
 
 /** 取 compose 原文里所有 `${VAR:-默认}` 的默认段（可能多处：portal 写方与 edge 只读方共用同一宿主目录）。 */
@@ -71,6 +74,9 @@ const EXPECTED_MOUNT_LINES = {
   TRAEFIK_DYNAMIC_DIR_HOST: 2,   // portal 写方 + station-edge 只读方
   FIREWALL_RULES_DIR_HOST: 1,    // 只挂给 portal（reconciler 单一写方）
   ERIX_ARTIFACTS_ROOT_HOST: 1,   // 只挂给 portal（产物卷）
+  // 用户空间根：proxy 只读 + portal 读写，两处都必须走本变量（#1199 评审：只看整份原文时，
+  // 把这两条 volume 行删掉、只留 environment 里的插值，旧断言照样全绿 = 假绿）
+  ERIX_USERSPACE_ROOT_HOST: 2,
 };
 
 test('#1198 compose 里三个 WRITABLE 宿主目录的插值缺省必须是 /docker/<服务键>/ 下的字面值', () => {
@@ -102,6 +108,27 @@ test('#1198 挂载行数量与形态：读写两侧必须都走 `${VAR:-默认}:
     }
   }
   assert.deepEqual(problems, [], problems.join('\n  '));
+});
+
+test('#1197-2 用户空间根的两条挂载行：容器内目标必须就是 /docker（同路径，proxy 那条必须 ro）', () => {
+  // 「宿主与 portal 容器内同路径」是 2A 的裁决：materializer 因此不做路径翻译。
+  // 目标路径写成别的（如 /srv/erix/users 或 /workspace）⇒ 容器内看到的路径与宿主账不一致。
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  const re = /^\$\{ERIX_USERSPACE_ROOT_HOST:-([^}]*)\}:(.+)$/;
+  const rows = [];
+  for (const raw of compose.split('\n')) {
+    const line = raw.trim();
+    if (!line.startsWith('- ') || line.startsWith('- #')) continue;
+    const m = re.exec(line.slice(2).trim());
+    if (m) rows.push({ def: m[1], dest: m[2] });
+  }
+  assert.equal(rows.length, 2,
+    `用户空间根的挂载行应为 2 行（portal RW + proxy RO），实到 ${rows.length} 行：${JSON.stringify(rows)}`);
+  for (const r of rows) {
+    assert.equal(r.def, '/docker', `挂载行缺省 = ${JSON.stringify(r.def)}，期望 "/docker"`);
+  }
+  assert.deepEqual([...rows.map((r) => r.dest)].sort(), ['/docker', '/docker:ro'],
+    `两条挂载的容器内目标必须是 /docker（portal 一条 RW、proxy 一条 RO），实到 ${JSON.stringify(rows.map((r) => r.dest))}`);
 });
 
 test('#1198 portal 写方与 edge 只读方必须指向同一个 dynamic 宿主目录（只改一处会让读写分叉）', () => {
@@ -145,4 +172,156 @@ test('#1198/#1163 station-firewall.path 的 PathModified 必须等于 FIREWALL_R
   assert.equal(m[1], expectedPath,
     `PathModified=${JSON.stringify(m[1])} 与 compose 缺省 ${defs[0]} + /rules.v4（=${expectedPath}）对不上`
     + ' ⇒ 缺省部署下 portal 写 rules.v4 不会触发宿主防火墙 apply');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1197 里程碑 2：用户空间根迁入 `/docker`（自造的旧顶层命名空间废除），
+// FDE 目录名 = `fde-<fde_name>`。本段钉字面缺省与 `/srv` 清零。
+// ---------------------------------------------------------------------------
+
+/** 取 compose 里**非插值**的 `KEY: 值` 字面环变量（容器内路径类，直接写字面量，如 `ERIX_USERSPACE_ROOT: /docker`）。 */
+function composeLiteralEnv(text, key) {
+  const re = new RegExp('^\\s*' + key + ':\\s*(\\S.*)$', 'm');
+  const m = re.exec(text);
+  assert.ok(m, `compose 里找不到 \`${key}: <值>\` 字面环变量行（判据坐标先失效）`);
+  return m[1].trim();
+}
+
+test('#1197 compose：用户空间根插值缺省必须是 /docker（宿主与容器内同路径）', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  // ERIX_USERSPACE_ROOT_HOST 在 proxy(ro 挂载) 与 portal(RW 挂载) 多处插值 ⇒ 每一处缺省都必须是 /docker，
+  // 否则 proxy 只读根与 portal 读写根指向不同目录。
+  for (const def of composeDefaults(compose, 'ERIX_USERSPACE_ROOT_HOST')) {
+    assert.equal(def, '/docker', `compose \${ERIX_USERSPACE_ROOT_HOST:-…} 缺省 = ${JSON.stringify(def)}，期望 /docker`);
+  }
+});
+
+test('#1197 compose：ERIX_USERSPACE_ROOT / USERSPACE_ROOT 容器内路径字面缺省 = /docker', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  assert.equal(composeLiteralEnv(compose, 'ERIX_USERSPACE_ROOT'), '/docker',
+    'portal 的 ERIX_USERSPACE_ROOT 必须与宿主同路径 /docker');
+  assert.equal(composeLiteralEnv(compose, 'USERSPACE_ROOT'), '/docker',
+    'proxy 的 USERSPACE_ROOT（容器内 realpath 根）必须同为 /docker');
+});
+
+test('#1197 compose：ERIX_ARTIFACTS_ROOT 容器内路径字面缺省 = /docker/station-portal/artifacts（与宿主同名）', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  assert.equal(composeLiteralEnv(compose, 'ERIX_ARTIFACTS_ROOT'), '/docker/station-portal/artifacts',
+    'artifacts 容器内路径必须与宿主同名（消掉里程碑 1 留下的 /srv/erix/artifacts 分叉）');
+});
+
+test('#1197 .env.example：ERIX_USERSPACE_ROOT_HOST 必须等于 /docker', () => {
+  const env = fs.readFileSync(ENV_EXAMPLE, 'utf8');
+  assert.equal(envExampleValue(env, 'ERIX_USERSPACE_ROOT_HOST'), '/docker',
+    '.env.example 的 ERIX_USERSPACE_ROOT_HOST 必须与 compose 缺省同为 /docker');
+});
+
+test('#1197 整个 compose 与 .env.example 里 /srv 出现 0 次（旧顶层命名空间已整体废除）', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  const env = fs.readFileSync(ENV_EXAMPLE, 'utf8');
+  const hits = (t) => (t.match(/\/srv/g) ?? []).length;
+  assert.equal(hits(compose), 0, `deploy/docker-compose.yml 里 /srv 必须 0 次，实到 ${hits(compose)} 次`);
+  assert.equal(hits(env), 0, `deploy/.env.example 里 /srv 必须 0 次，实到 ${hits(env)} 次`);
+});
+
+// ---------------------------------------------------------------------------
+// issue #1197 里程碑 2C：旧顶层命名空间 `/srv/erix` 已从源码里整体退场。
+// 不依赖 `/docker` 或 `/srv` 真实存在（只读仓库源文件），也不写死文件名清单。
+// ---------------------------------------------------------------------------
+const REPO_ROOT = new URL('../../', import.meta.url);
+const MIGRATE_SH = new URL('../../deploy/migrate-userspace-to-docker.sh', import.meta.url);
+
+/** 递归列出目录下 .js/.mjs 源文件（跳过 test 目录与 *.test.js）。 */
+function listSourceFiles(dirUrl, acc = []) {
+  const abs = decodeURIComponent(dirUrl.pathname);
+  const base = dirUrl.href.endsWith('/') ? dirUrl.href : dirUrl.href + '/';
+  for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+    const childUrl = new URL(encodeURIComponent(ent.name), base);
+    if (ent.isDirectory()) {
+      if (ent.name === 'test' || ent.name === 'node_modules') continue;
+      listSourceFiles(childUrl, acc);
+    } else if (/\.(js|mjs)$/.test(ent.name)) {
+      if (/\.test\.js$/.test(ent.name)) continue;
+      acc.push(childUrl);
+    }
+  }
+  return acc;
+}
+
+/** 剥掉块注释与行注释（不剥字符串里的 `://`，只剥非引号后的 `//`）。 */
+function stripComments(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:'"\\])\/\/.*$/gm, '$1');
+}
+
+function functionalLines(relDir) {
+  const out = [];
+  for (const f of listSourceFiles(new URL(relDir, REPO_ROOT.href))) {
+    const text = stripComments(fs.readFileSync(f, 'utf8'));
+    const rel = decodeURIComponent(f.pathname).slice(decodeURIComponent(REPO_ROOT.pathname).length);
+    text.split('\n').forEach((line, i) => out.push({ rel, line: i + 1, text: line }));
+  }
+  return out;
+}
+
+test('#1197-2C 用户空间根 /srv/erix/users 在 portal/src、portal/shared、runner 的功能性代码里必须为 0', () => {
+  const offenders = [];
+  for (const dir of ['portal/src/', 'portal/shared/', 'runner/']) {
+    for (const l of functionalLines(dir)) {
+      if (l.text.includes('/srv/erix/users')) offenders.push(`${l.rel}:${l.line}  ${l.text.trim()}`);
+    }
+  }
+  assert.deepEqual(offenders, [], '旧用户空间根 /srv/erix/users 不得出现在功能代码里：\n  ' + offenders.join('\n  '));
+});
+
+test('#1197-2C /srv/erix/artifacts 在功能代码里只能作为死分支缺省（?? 兑底）存在，不得当活路径写', () => {
+  // 已知遗留：http.js 的 `ctx.config.artifactsRoot ?? '/srv/erix/artifacts'` 是死分支（config.js:340 恒给 /docker 值）。
+  // 本闸不放过**新**的活路径写法（行里没有 `??` 就红），也不阻止他们清掉那两处（清完 0 条仍绿）。
+  const offenders = [];
+  for (const dir of ['portal/src/', 'portal/shared/', 'runner/']) {
+    for (const l of functionalLines(dir)) {
+      if (l.text.includes('/srv/erix/artifacts') && !l.text.includes('??')) {
+        offenders.push(`${l.rel}:${l.line}  ${l.text.trim()}`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, [], '/srv/erix/artifacts 只能作为 ?? 死兑底存在：\n  ' + offenders.join('\n  '));
+});
+
+test('#1197-2C /srv 在 portal/src、portal/shared、runner、deploy/fde-proxy 源码里出现 0 次（逐字面，含注释）', () => {
+  // 迁移后 /srv 只是历史；这四个目录的功能源码（含注释）里不该再把 /srv 当事实。
+  // 用 fs 递归遍历目录（不写死文件名清单），不依赖 /srv 或 /docker 真实存在；listSourceFiles 已跳过 test 目录与 *.test.js。
+  const dirs = ['portal/src/', 'portal/shared/', 'runner/', 'deploy/fde-proxy/'];
+  assert.equal(dirs.length, 4, '四个目录必须在列');
+  const offenders = [];
+  for (const d of dirs) {
+    for (const fileUrl of listSourceFiles(new URL(d, REPO_ROOT))) {
+      const raw = fs.readFileSync(fileUrl, 'utf8');
+      if (raw.includes('/srv')) offenders.push(decodeURIComponent(fileUrl.pathname));
+    }
+  }
+  assert.deepEqual(offenders, [], `源码里仍出现 /srv：\n  ${offenders.join('\n  ')}`);
+});
+
+test('#1197-2C 迁移脚本存在、bash -n 通过、含 --dry-run / --allow-existing / stat -c %d / cp -a 四类字面要素', () => {
+  assert.ok(fs.existsSync(MIGRATE_SH), 'deploy/migrate-userspace-to-docker.sh 必须存在');
+  const src = fs.readFileSync(MIGRATE_SH, 'utf8');
+  for (const lit of ['--dry-run', '--allow-existing', 'stat -c %d', 'cp -a', '/docker/fde-', '--self-test']) {
+    assert.ok(src.includes(lit), `迁移脚本缺字面要素：${lit}`);
+  }
+  // 孤儿清单必须**被调用**，不只是定义了：`/docker` 根下已有 24 个旧 D8 原案的 fde-*/work 残留，
+  // 新形态下它们会被 workspaceExists() 当成真实工位，迁移前不报出来 = 运维跑完仍有幽灵工位。
+  const orphanCalls = src.split('report_orphan_dirs').length - 1;
+  assert.ok(orphanCalls >= 2,
+    `迁移脚本必须定义并调用 report_orphan_dirs（定义 + 调用共 2 处），实到 ${orphanCalls} 处`);
+  execFileSync('bash', ['-n', decodeURIComponent(MIGRATE_SH.pathname)], { stdio: 'pipe' });
+});
+
+test('#1197-2C 迁移脚本纯逻辑钉死：--map-name alice → /docker/fde-alice；非法名拒；--self-test 退 0', () => {
+  const sh = decodeURIComponent(MIGRATE_SH.pathname);
+  assert.equal(execFileSync('bash', [sh, '--map-name', 'alice'], { encoding: 'utf8' }).trim(), '/docker/fde-alice');
+  assert.equal(execFileSync('bash', [sh, '--map-name', 'my-fde'], { encoding: 'utf8' }).trim(), '/docker/fde-my-fde');
+  assert.throws(() => execFileSync('bash', [sh, '--map-name', '..'], { encoding: 'utf8', stdio: 'pipe' })); // rc!=0
+  execFileSync('bash', [sh, '--self-test'], { stdio: 'pipe' }); // 抛错即红
 });

@@ -308,7 +308,7 @@ async function harness({ publish = true, slug = 'demo-skill', state = 'published
   }
   // #946 阶段3：技能不再落 `~/.erix/skills`，而是落进平台快照 `<userSpaceRoot>/alice/platform/skills/snapshots/<active>/<slug>`。
   // dir() 透过 active.json 解析当前生效快照下的 slug 目录。
-  const snapshotRoot = path.join(userSpaceRoot, 'alice', 'platform', 'skills');
+  const snapshotRoot = path.join(userSpaceRoot, 'fde-alice', 'platform', 'skills');
   const activeDir = () => {
     try {
       const p = path.join(snapshotRoot, 'active.json');
@@ -957,7 +957,7 @@ test('MK-18 请求体上限常量存在且高于 bundle 上限（§4.15 那条�
   assert.deepEqual([LIMITS.maxFiles, LIMITS.maxFileBytes, LIMITS.maxTotalBytes, LIMITS.maxEnabledSkills],
     [50, 512 * KIB, 2 * MIB, 12], '天花板数字改了必须同步 docs/api/portal.md §4.17 与设计文档 §3');
   assert.equal(skillDirFor({ userSpaceRoot: '/srv/erix/users' }, 'alice', 'pdf-tools'),
-    '/srv/erix/users/alice/home/.erix/skills/pdf-tools');
+    '/srv/erix/users/fde-alice/home/.erix/skills/pdf-tools');
   assert.throws(() => skillDirFor({ userSpaceRoot: '/srv/erix/users' }, 'alice', '../escape'),
     (e) => e instanceof MarketError && e.code === 'capability_not_found',
       'slug 形状不对时不许拼出逃逸路径');

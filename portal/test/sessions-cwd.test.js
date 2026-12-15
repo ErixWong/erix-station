@@ -9,7 +9,7 @@ import { createSession, validateSessionCwd, SessionError } from '../src/sessions
 
 function tmpRoot() {
   const userSpaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-sessions-'));
-  return { userSpaceRoot, projectsRoot: path.join(userSpaceRoot, 'alice', 'projects') };
+  return { userSpaceRoot, projectsRoot: path.join(userSpaceRoot, 'fde-alice', 'projects') };
 }
 
 function poolWith({ fdeName = 'alice' } = {}) {
@@ -89,7 +89,7 @@ test('createSession：非法 project_id → 400 validation_failed（任何目录
       () => createSession(pool, { userId: 'u1', projectId: '~/projects/../escape', config: { userSpaceRoot } }),
       (e) => e instanceof SessionError && e.code === 'validation_failed' && e.httpStatus === 400,
     );
-    assert.equal(fs.existsSync(path.join(userSpaceRoot, 'alice')), false, '非法请求不落盘');
+    assert.equal(fs.existsSync(path.join(userSpaceRoot, 'fde-alice')), false, '非法请求不落盘');
     assert.equal(pool.queries.some((q) => q.sql.startsWith('INSERT INTO chat_sessions')), false);
   } finally {
     fs.rmSync(userSpaceRoot, { recursive: true, force: true });

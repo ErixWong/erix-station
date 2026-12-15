@@ -60,3 +60,18 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 - In the development phase `COOKIE_PROFILE=dev-http` → cookie name `fde_session_dev`, no `Secure` (local HTTP joint debugging only; deployment config must use `prod`).
 - By default the development stack includes edge/portal/db and `station-docker-proxy`; `station-litellm` requires explicitly enabling the profile (`--profile litellm`).
 - **LiteLLM is the only LLM gateway** (LLM routing sends only a single `llm-gateway` service, upstream = `station-litellm`); integration e2e creates a LiteLLM mock model through the admin-console API and verifies the allowlist. When creating a new DB data directory, `01-litellm.sh` creates a dedicated role and database from `LITELLM_DB_PASSWORD` in `deploy/.env`. For startup and model management, see [`litellm/README.md`](litellm/README.md) and the project `AGENTS.md` §4.2.
+
+## Migrate the old `/srv` user space into `/docker` (issue #1197)
+
+`deploy/migrate-userspace-to-docker.sh` moves the pre-#1197 user space and artifacts into the new `/docker` root: `/srv/erix/users/<fde>` → `/docker/fde-<fde>` and `/srv/erix/artifacts/*` → `/docker/station-portal/artifacts/*`. The single source of truth for the target directory name is `portal/shared/user-space-dir.js` (`fde-<fde_name>`); the script keeps the same rule.
+
+Three states (only the exit code is the contract):
+- **dry-run (default, or `--dry-run`)**: prints the plan + the collision list only; never `mv` / `cp` / `rm` / `chmod` / `mkdir`. Exit `0`.
+- **execute (`--execute`, alias `--apply`)**: does the move. Same-device entries use `mv`; cross-device entries (detected with `stat -c %d` on the nearest existing ancestor) use `cp -a` + a verify (file count + `du -sb`) and only then `rm` the source. Needs root to preserve owner / `0770`. Never `chmod -R`.
+- **allow-existing (`--allow-existing`, only meaningful with `--execute`)**: skip already-existing targets instead of refusing them.
+
+Exit codes: `0` ok · `2` unknown argument · `3` a target already exists and `--allow-existing` was not given · `4` an invalid name segment · `5` `cp -a` verify failed (source kept, not deleted).
+
+⚠ **Host fact for #1197**: the reference host's `/docker` root already holds stale D8-era leftovers (24 of them: `fde-check01`, `fde-c4a`, `fde-prov-*`, `fde-e2eopr-<hex>`, containing `work/`). Under the new layout `workspaceExists()` treats them as real workstations, so the script lists every already-existing target as a **name collision** and refuses (exit 3) — only `--allow-existing` proceeds. Always run the dry-run first and eyeball that list.
+
+Helpers: `--map-name <fde>` prints `/docker/fde-<fde>` (pure function, touches nothing); `--self-test` self-tests the mapping + collision logic inside a `mktemp -d` (never touches `/docker` or `/srv`). The script is not executed by slice CI (host migration needs root); CI only runs `bash -n` + `--self-test` + `--map-name`.

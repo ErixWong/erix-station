@@ -10,6 +10,11 @@ import path from 'node:path';
 import { CWD_RE, validateSessionCwd } from './sessions.js';
 import { commitTempFile, commitTempFileNoClobber, writeTempFileFromStream } from './fsutil.js';
 import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
+// issue #1197 里程碑 2：FDE 用户空间目录名（`fde-<fde_name>`）与段名安全口径的**单一真值**。
+// 本模块把 `<userSpaceRoot>/<fde>` 的两段拼接全部交给 `userSpaceDir`，不再各处各写 `path.join(root, fdeName, …)`；
+// 目录名防护 `isSafeDirName` 也从这里**反向导入**（以前本模块自写一份，#1197 评审要求只留一份字面规则）。
+import { userSpaceDir, isSafeDirName } from '../shared/user-space-dir.js';
+export { userSpaceDir } from '../shared/user-space-dir.js';
 
 export class DirError extends Error {
   constructor(code, message, { httpStatus = 400, details, retryable = false, en } = {}) {
@@ -44,15 +49,8 @@ function notFoundDirError(notFoundHint, options = {}) {
 }
 
 /**
- * 目录名自身防护：readdir 不可能产出 /，但仍防御性拒绝 . / ..（路径穿越红线）。
- */
-function isSafeDirName(name) {
-  return typeof name === 'string' && name.length > 0 && name !== '.' && name !== '..'
-    && !name.includes('/') && !/[\x00-\x1f\x7f]/.test(name);
-}
-
-/**
- * 目录下拉是否列出该目录名：安全名 + 非隐藏（`.` 开头一律不列）。
+ * 目录下拉是否列出该目录名：安全名（isSafeDirName，从 `shared/user-space-dir.js` 反向导入，
+ * #1197 评审：目录名防护不再在本模块自写一份）+ 非隐藏（`.` 开头一律不列）。
  * 理由（design/directory-as-project.md §2 列表口径）：下拉是「项目选择器」而非文件管理器，
  * `~/projects/` 一级常出现工具自建目录——最典型是 pnpm 在无可写 HOME 时把内容寻址缓存
  * `.pnpm-store` 建到挂载根（数百 MB，码点还排在所有真实项目之前，直接顶掉第一项）。
@@ -72,7 +70,7 @@ function isListedDirName(name) {
  */
 export async function listDirs(pool, { userId, userSpaceRoot, fdeName, log = console } = {}) {
   if (!userSpaceRoot || !fdeName) throw new DirError('internal', 'userSpaceRoot/fde_name 缺失', { httpStatus: 500, en: 'userSpaceRoot/fde_name is missing' });
-  const projectsRoot = path.join(path.resolve(userSpaceRoot), fdeName, 'projects');
+  const projectsRoot = path.join(userSpaceDir(userSpaceRoot, fdeName), 'projects');
 
   let names = [];
   try {
@@ -151,7 +149,7 @@ function resolveJailedRoot({
     });
   }
   const name = CWD_RE.exec(safeCwd)[1];
-  const root = path.resolve(userSpaceRoot, fdeName, 'projects', name);
+  const root = path.join(userSpaceDir(userSpaceRoot, fdeName), 'projects', name);
 
   // 根必须真实存在且不是 symlink（目录树只浏览已存在的目录；不存在 = 404）。
   let rootSt;
@@ -283,7 +281,7 @@ export function resolveJailedUnderProjects({ userSpaceRoot, fdeName, relPath = '
   if (!userSpaceRoot || !fdeName) {
     throw new DirError('internal', 'userSpaceRoot/fde_name 缺失', { httpStatus: 500, en: 'userSpaceRoot/fde_name is missing' });
   }
-  const root = path.resolve(userSpaceRoot, fdeName, 'projects');
+  const root = path.join(userSpaceDir(userSpaceRoot, fdeName), 'projects');
 
   let rootSt;
   try {

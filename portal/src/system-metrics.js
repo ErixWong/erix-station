@@ -228,7 +228,7 @@ export function parseUptime(text) {
  * `isRealBlockDevice` 判为 false，**不会被拿来当设备名**。
  *
  * ⚠ 容器内的 `/proc/mounts` 是**容器自己的命名空间**：bind mount 会报**宿主设备**（实测
- *   `/srv/erix/users` → `/dev/nvme0n1p2 ext4`）⇒ 设备名拿得到；而**没被挂进 portal 的盘根本不在这里**
+ *   `/docker/fde-alice` → `/dev/nvme0n1p2 ext4`）⇒ 设备名拿得到；而**没被挂进 portal 的盘根本不在这里**
  *   ⇒ 不会自动出现（`docs/ops/system-metrics.md` 的边界条）。
  * 八进制转义（`\040` = 空格）要还原，否则带空格的挂载点匹配不上。
  */
@@ -298,7 +298,7 @@ function statfsBytes(info) {
  * 被测路径 + 挂载表 + statfs ⇒ **每个文件系统一行**。
  *
  * 规则（issue #650「一个物理盘 = 一行」）：
- *   · 设备名 = 挂载表里**最长前缀**匹配到的 `/dev/` 来源（`/srv/erix/users` 匹配到它自己而不是 `/`）；
+ *   · 设备名 = 挂载表里**最长前缀**匹配到的 `/dev/` 来源（`/docker/fde-alice` 匹配到它自己而不是 `/`）；
  *     匹配不到 ⇒ `device='unknown'`、`fs='unknown'`（**仍然出这一行**，只是说不清它是谁；
  *     典型场合：容器里的 `/` 是 overlay，`/proc/mounts` 里那行的 source 不是 `/dev/`）；
  *   · **按 device 去重**：同一块盘 bind 了多个路径时 statfs 结果完全相同 ⇒ 只出一行，`path` 取
@@ -366,7 +366,7 @@ export async function diskRows({ paths, mounts, statfs }) {
   return { rows, unreadable };
 }
 
-/** 挂载表里与 `path` 前缀匹配**最长**的那一行（`/srv/erix/users` 优先于 `/`）。 */
+/** 挂载表里与 `path` 前缀匹配**最长**的那一行（`/docker/fde-alice` 优先于 `/`）。 */
 function longestPrefixMount(mounts, path) {
   let best = null;
   for (const mount of mounts) {

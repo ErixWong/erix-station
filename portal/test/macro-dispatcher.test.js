@@ -810,12 +810,12 @@ test('#890 调用点：createReviewSession 传绝对 projects/<name> ⇒ 落库 
     },
   };
   const id = await createReviewSession(pool, {
-    userId: crypto.randomUUID(), cwd: '/srv/erix/users/erix/projects/review_dir',
+    userId: crypto.randomUUID(), cwd: '/srv/erix/users/fde-erix/projects/review_dir',
     originalRunId: 'r-orig-12345678', macroRunId: 'm-1', config: { userSpaceRoot: '/srv/erix/users' },
   });
   assert.equal(id, 's-rv');
   const ins = queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
   assert.ok(ins, 'cwd 非空 ⇒ 必须发出 INSERT INTO chat_sessions');
   assert.equal(ins.params[1], '~/projects/review_dir', '落库 cwd 必须是校验器归一的 tilde 形态');
-  assert.notEqual(ins.params[1], '/srv/erix/users/erix/projects/review_dir', '宿主绝对路径绝不能原样落库');
+  assert.notEqual(ins.params[1], '/srv/erix/users/fde-erix/projects/review_dir', '宿主绝对路径绝不能原样落库');
 });

@@ -145,7 +145,7 @@ function engineLedgerLines(runId, { round = 1 } = {}) {
 
 async function makeHarness({ roster = [], transcripts = {}, parentRunId = PARENT_RUN, sessionId = SESSION_A } = {}) {
   const userSpaceRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'station-delegation-'));
-  const root = path.join(userSpaceRoot, 'alice', 'home', 'delegation');
+  const root = path.join(userSpaceRoot, 'fde-alice', 'home', 'delegation');
   await fsp.mkdir(path.join(root, 'roster', parentRunId), { recursive: true });
   await fsp.mkdir(path.join(root, 'transcripts'), { recursive: true });
   for (const [childRunId, record] of roster) {
@@ -254,7 +254,7 @@ async function expectDelegationError(promise, { code, httpStatus, details }) {
 
 test('A1 路径解析：两个 id 拼出的路径必须落在 <userSpaceRoot>/<fde>/home/delegation 之下', () => {
   const root = delegationRoot({ userSpaceRoot: '/srv/erix/users', fdeName: 'alice' });
-  assert.equal(root, '/srv/erix/users/alice/home/delegation');
+  assert.equal(root, '/srv/erix/users/fde-alice/home/delegation');
   assert.equal(rosterDir({ userSpaceRoot: '/srv/erix/users', fdeName: 'alice', parentRunId: PARENT_RUN }),
     `${root}/roster/${PARENT_RUN}`);
   assert.equal(transcriptPath({ userSpaceRoot: '/srv/erix/users', fdeName: 'alice', childRunId: CHILD_1 }),
@@ -716,9 +716,9 @@ async function startHttp() {
   };
 }
 
-/** 在 <userSpaceRoot>/<fde>/home/delegation 下写一份名册 + 账本（HTTP 用例走真盘）。 */
+/** 在 <userSpaceRoot>/fde-<fde>/home/delegation 下写一份名册 + 账本（HTTP 用例走真盘；#1197：目录名带 fde- 前缀）。 */
 async function seedFiles(userSpaceRoot, fde, { parentRunId = PARENT_RUN, roster = {}, transcripts = {} } = {}) {
-  const root = path.join(userSpaceRoot, fde, 'home', 'delegation');
+  const root = path.join(userSpaceRoot, 'fde-' + fde, 'home', 'delegation');
   await fsp.mkdir(path.join(root, 'roster', parentRunId), { recursive: true });
   await fsp.mkdir(path.join(root, 'transcripts'), { recursive: true });
   for (const [childRunId, record] of Object.entries(roster)) {

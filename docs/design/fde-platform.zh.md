@@ -352,7 +352,7 @@ SSO 只回答「你是谁」（按 email JIT 建档），「你能做什么」�
 1. 建 user 记录（角色来自 claim）
 2. **分配子网（IPAM）→ 建 `fde-<name>` 网络 → 起容器**（H-B 定稿 D-1/D-10，issue #5）：portal 查 `fde_networks` 推荐下一块空闲 `/29`（管理员可改），`docker network create --subnet` 显式创建；容器**只接自己这条网络**（不再有 `control` 接入），bind mount 用户空间
 3. **预分配一整段预览域名 + 同事务触发派生链**（issue #240 引入、issue #246 交付①把端口来源换成全局号池；决策者 2026-10-11 裁决）：`portal/src/portalloc.js` 的 `ensureFdePreviewPorts` 在**一个 DB 事务**里写 `port_allocations` **一整块 10 行**（`scope='fde'`、端口 = **全局号池 `22000–29999` 里最小的未占用对齐块**（#246；旧实现写死 `4000–4009`）、`role='spare'`、`exposure='private'`、`state='allocated'`，口径），并在**同一事务**内入队 route outbox/revision + materialize revision ⇒ reconciler **幂等发布** Traefik 路由、materializer 重写 `~/.erix/ports.json`，两条派生链都不需要人工触发（PG 事务无法含文件写入，故仍是「事务写 desired state + outbox」、由 reconciler 异步落盘，§8.1；历史上 `port_allocations` 从没被产品代码写过，手工插完之后路由与 `ports.json` 一律不动——这正是 #240 要消灭的动作）。幂等判据 = 既有部分唯一索引 `port_allocations_live_port_key (fde_id, port) WHERE state <> 'released'` + `ON CONFLICT DO NOTHING`（**与 #246 的全局索引并存**：同 FDE 重跑零插入，跳 FDE 撞号则整笔回滚并报 `preview_port_block_taken`）⇒ 重跑 `cli.js provision-fde` 只补缺口、已齐备则零插入零入队，输出行带 `block=<起>-<止>`
-4. **物化用户空间文件（bind mount）**：portal 直写宿主 `/srv/erix/users/<fde>/`（H-B 定稿 D-6，issue #7，无需任何入站网络；原「落容器内文件需容器网络可达」类表述随之作废）——含 `AGENTS.md`、`~/.erix/config.json`、项目 `.erix/ports.json`、模板与 `manifest.json`。**文件清单、路径映射、原子写、UID/权限、失败重试、重建幂等、项目目录归属的完整契约见 [`user-space.md`](user-space.md)**（本条由原「写模板/AGENTS.md」单点描述扩充为该契约）
+4. **物化用户空间文件（bind mount）**：portal 直写宿主 `/docker/fde-<fde>/`（H-B 定稿 D-6，issue #7，无需任何入站网络；原「落容器内文件需容器网络可达」类表述随之作废）——含 `AGENTS.md`、`~/.erix/config.json`、项目 `.erix/ports.json`、模板与 `manifest.json`。**文件清单、路径映射、原子写、UID/权限、失败重试、重建幂等、项目目录归属的完整契约见 [`user-space.md`](user-space.md)**（本条由原「写模板/AGENTS.md」单点描述扩充为该契约）
 5. **创建 LLM 绑定**：按建号表单必选的 LiteLLM provider 与主模型（可选 embedding / vision）创建模型白名单受限的 per-FDE 虚拟 key 并发布 LLM 注入路由；key 只写进宿主 Traefik 动态配置（600），**不进容器**（容器内零 LLM 凭据，§11）
 
 > **边界**：平台交付到「**容器内一个仓库目录** + 端口分配 + 模板」为止。平台不绑定单一 git host 产品；管理台可新建 Gitea/GitLab（可选平台代铸）与 GitHub host。GitHub 以 `per_fde_pat` 支持：平台无法为其代铸 per-FDE 凭据（凭据由管理员/FDE 提供，host 的 mode 恒为「需凭据」，配置 admin key 会被拒绝），azure 仍空悬。agent 代劳 clone，Git 凭据由 FDE 经 portal 投放（#110）到平台独占的 `platform/git/credentials`（#399：ro bind 进容器 `/run/erix/git`，git 的 401-erase 删不动；FDE 自配凭据仍写自己的 `home/.git-credentials`）；GitHub 另写 `~/.config/gh/hosts.yml` 供 gh CLI 读取。此 write-through 凭据文件不进 DB/日志/audit payload，细节见 [`user-space.md`](user-space.md) §4.1.1。平台不下发 SSH key（SSH 强制私钥 `0600` 与组可读 `0640` 冲突）。
@@ -375,7 +375,7 @@ SSO 只回答「你是谁」（按 email JIT 建档），「你能做什么」�
 
 管理台 `DELETE /api/admin/users/:id` **任何情况下都不删除 `users` 行**：事务内立即设 `status='disabled'` + `disabled_at`、清 `login_sessions`/`login_pending`/`api_tokens`、撤销 `preview_grants`（只撤 `state='active'`，`used` 保留原状，#252）；有 FDE 资源或 workspace 存在的返回 `202` 并持久化 offboarding 队列，否则返回 `204`（同样只是停用）。worker 按步骤幂等执行，失败可由管理员重试，账号保持 disabled。
 
-`ERIX_WORKSPACE_RETENTION_DAYS` 默认 **`0`（永不自动清理）**，此时 `workspace_purge_after` 恒为 `NULL`；显式正数才记录到期时间。到期 sweep 只处理 `fde_offboarding.state='done'` 的记录，先用真实路径守护删除 `/srv/erix/users/<fde_name>`，**不删除任何 DB 行**——用户、Git 绑定、offboarding 记录与审计全部保留。
+`ERIX_WORKSPACE_RETENTION_DAYS` 默认 **`0`（永不自动清理）**，此时 `workspace_purge_after` 恒为 `NULL`；显式正数才记录到期时间。到期 sweep 只处理 `fde_offboarding.state='done'` 的记录，先用真实路径守护删除 `/docker/fde-<fde_name>`，**不删除任何 DB 行**——用户、Git 绑定、offboarding 记录与审计全部保留。
 
 **重新雇用同名 FDE**（issue #161）：复用原 disabled 行而非新建，两次雇佣沿用同一用户 ID 与审计/历史；保留策略与重雇细节见 [`user-space.md`](user-space.md) 的「Offboarding 与保留策略」「重新激活」两段。
 
@@ -796,10 +796,10 @@ runner 那道上游闸（#309 切片 2b）——**带外配置根本不经过门
 
 ### 12.1 目录布局与路径映射
 
-宿主 `/srv/erix/users/<fde>/`，FDE 容器内映射为 `/home/<user>/`（HOME）。**路径映射表、文件清单、原子写、UID/权限、失败重试、重建幂等、项目目录归属的完整契约见 [`user-space.md`](user-space.md)**——本节只保留规格层面的骨架，细节以该契约为准（原「bind mount 到容器内同路径（路径一致性约定）」的临时表述已按 issue #7 修正为「宿主路径 ↔ `/home/<user>` 显式映射」）。
+宿主 `/docker/fde-<fde>/`，FDE 容器内映射为 `/home/<user>/`（HOME）。**路径映射表、文件清单、原子写、UID/权限、失败重试、重建幂等、项目目录归属的完整契约见 [`user-space.md`](user-space.md)**——本节只保留规格层面的骨架，细节以该契约为准（原「bind mount 到容器内同路径（路径一致性约定）」的临时表述已按 issue #7 修正为「宿主路径 ↔ `/home/<user>` 显式映射」）。
 
 ```
-/srv/erix/users/<fde>/            # 宿主机（user-space.md §2）
+/docker/fde-<fde>/                # 宿主机（user-space.md §2）
 ├── home/                          # 挂到容器 /home/<user>（HOME：.git-credentials[FDE 自配] + .erix/{config.json,mcp.json,skills,todos} + .cache/station/spool）
 ├── platform/git/                  # 平台托管 Git 凭据（#399：portal 独占写，ro bind → 容器 /run/erix/git）
 ├── projects/<project>/            # 仓库；含 .erix/{ports.json,AGENTS.md} + .gitignore
@@ -866,7 +866,7 @@ runner 那道上游闸（#309 切片 2b）——**带外配置根本不经过门
 
 - 平台栈用 `deploy/docker-compose.yml`：`station-edge`（Traefik，**host 网络**，独占 80/443，`--api=false`）+ `station-portal`（`backend` 网络，publish 仅 `127.0.0.1:8080` 回环）+ `station-db`（`backend` 网络，不 publish）+ `station-docker-proxy`（`backend` 网络，仅 portal 可达）；`station-litellm` 为显式 opt-in 的 `litellm` profile（H-B 定稿，issue #5；**compose 字段/healthcheck/volume/镜像 pin 见 deploy-contract.md §2/§3**）
 - FDE 容器由 portal 通过 Docker API 动态创建（模板化，非 compose）；**创建契约（网络 `--subnet`/`--add-host`/UID-GID/capability/agentd 命令）见 deploy-contract.md §5**
-- **数据持久化**：bind mount 一律 `/docker/<名称>/`（平台统一约定）；用户空间 `/srv/erix/users/<fde>/`（宿主路径，FDE 容器内映射 `/home/<user>`，见 [`user-space.md`](user-space.md) §2）；**宿主源↔容器目标↔权限见 deploy-contract.md §2**
+- **数据持久化**：bind mount 一律 `/docker/<名称>/`（平台统一约定）；用户空间 `/docker/fde-<fde>/`（宿主路径，FDE 容器内映射 `/home/<user>`，见 [`user-space.md`](user-space.md) §2）；**宿主源↔容器目标↔权限见 deploy-contract.md §2**
 - `restart: unless-stopped`；DB 与 portal 配 healthcheck（**阈值与 readiness 语义见 deploy-contract.md §2/§8**）
 - **容器资源限额**：FDE 容器的创建参数（如 `--memory` 限额）只能由 portal 经 Docker API 设置（容器创建参数为平台侧独有）；`node_modules` 每项目目录一份（v0.1.x 写的是「每 worktree 一份」）的磁盘/内存压力在容器内由 FDE 用 pnpm store / npm cache 自行缓解（§12.2）
 - **可靠性**：中心 DB 是全平台单点；portal 无状态（状态在 DB），可重启。**DB 备份/高可用不在本项目范围**（系统级方案负责，决策者 2026-09，issue #3 评论）——平台侧只保证数据落卷（bind mount，见上）、DB 处于可被系统级备份方案备份的形态

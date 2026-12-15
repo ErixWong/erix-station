@@ -337,7 +337,7 @@ export function loadConfig(env = process.env) {
     fileUploadMaxBytesSource: envValueSource(env, 'FILE_UPLOAD_MAX_BYTES'),
     // issue #64 R1：run 终态产物（worktree bundle tar.gz）存储与上限。
     // 持久卷 bind mount（deploy-contract §2.2 ④）；上限默认 20MB，与 agentd 侧截断口径一致。
-    artifactsRoot: env.ERIX_ARTIFACTS_ROOT || '/srv/erix/artifacts',
+    artifactsRoot: env.ERIX_ARTIFACTS_ROOT || '/docker/station-portal/artifacts',
     artifactMaxBytes: intEnv(env, 'ERIX_ARTIFACT_MAX_BYTES', 100 * 1024 * 1024), // 2026-09-24 20MB→100MB（与 runner 侧同 env 同默认）
     // issue #88：会话标题自动生成开关。issue #114 修订：**默认关**——run 终态不再自动起名
     // （默认标题改由「首条用户消息截断」+ 手工改名 + 「AI 改名」按钮承担，省 token）；
@@ -352,9 +352,9 @@ export function loadConfig(env = process.env) {
     staticDir: env.STATIC_DIR || defaultStaticDir(),
     // ---- WP2a：用户空间物化 + 路由 reconciler 配置 ----
     // 用户空间根（portal 容器内路径，= 宿主 bind mount 目标；user-space §2.2 / env §6）。
-    userSpaceRoot: env.ERIX_USERSPACE_ROOT || '/srv/erix/users',
+    userSpaceRoot: env.ERIX_USERSPACE_ROOT || '/docker',
     // F3：bind source 用的**宿主**路径（Docker API bind source 必须是宿主路径，与容器内 userSpaceRoot 解耦）。
-    userSpaceRootHost: env.ERIX_USERSPACE_ROOT_HOST || env.ERIX_USERSPACE_ROOT || '/srv/erix/users',
+    userSpaceRootHost: env.ERIX_USERSPACE_ROOT_HOST || env.ERIX_USERSPACE_ROOT || '/docker',
     // issue #676（丙=止血）：M9「完成审查」总开关。**缺省 'disabled'** ⇒ 只出事实、不下判决
     //（run-review 分派落 skipped/review_unavailable、不建快照、verdict NULL）。
     // 甲/乙 见 #673，拍板后改 `'snapshot'`（修快照）/ `'live-fingerprint'`（读活目录+前后指纹）。

@@ -85,7 +85,7 @@ flowchart TB
     DOCK -.-> fdeB
     POR -- "DB 事务：port_allocations + route outbox" --> DB2
     POR --> REC --> TRA
-    POR -- "物化用户空间<br/>/srv/erix/users/<fde> → HOME" --> CS
+    POR -- "物化用户空间<br/>/docker/fde-<fde> → HOME" --> CS
     RUN -.-> GIT
     RUN -. "非白名单目的地：网络层不可达" .-> EGRESS
     AGD <-.-> BLOCK
@@ -153,7 +153,7 @@ sequenceDiagram
 
     rect rgb(240, 244, 255)
     Note over A,DB: 阶段 0 —— onboarding（早已完成，图中背景）
-    Note over P,DB: 建 user · 分配 /29 · 起容器<br/>写端口分配 + 路由 · 建虚拟 key（只进 Traefik 配置）<br/>物化 /srv/erix/users/alice → HOME
+    Note over P,DB: 建 user · 分配 /29 · 起容器<br/>写端口分配 + 路由 · 建虚拟 key（只进 Traefik 配置）<br/>物化 /docker/fde-alice → HOME
     end
 
     rect rgb(240, 255, 240)

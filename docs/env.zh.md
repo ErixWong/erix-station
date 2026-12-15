@@ -27,7 +27,7 @@ P1 本地开发（写代码、起栈联调）只需：
 |---|---|
 | 入口端口 | **127.0.0.1 + 任意高端口**。默认建议：Traefik `websecure` → **`8443`**，`web` → **`8090`**（参考实例 A 上已用 `ss -tlnp` 确认两者空闲，2026-09）。**注意避开本机已占用端口**（本机端口占用实况见冷层 `~/projects/docs/station-dev-machine.md`）；换机器或换端口前一律先 `ss -tlnp` 自查 |
 | portal 发布端口 | **`127.0.0.1:18080:8080`**（本机宿主 8080 已被占用（占用者见冷层） → 开发期 portal 宿主端口改用 `18080`，`PORTAL_HOST_PORT=18080`；容器内仍听 8080） |
-| 用户空间根 / 动态配置目录 | 开发期**可注入临时目录隔离**：`ERIX_USERSPACE_ROOT_HOST`（宿主用户空间根，默认 `/srv/erix/users`）与 `TRAEFIK_DYNAMIC_DIR_HOST`（Traefik 动态配置宿主目录，默认 `/docker/station-edge/dynamic`）——两者都**建议 0755**（portal 虽回加了 `CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID`（deploy-contract §1），开发期临时目录仍避免依赖特权位；station-docker-proxy 以 gid 1000 穿越目录（deploy-contract §5.1）；`mktemp -d` 默认 0700 需先 chmod） |
+| 用户空间根 / 动态配置目录 | 开发期**可注入临时目录隔离**：`ERIX_USERSPACE_ROOT_HOST`（宿主用户空间根，默认 `/docker`，宿主与 portal 容器内同路径）与 `TRAEFIK_DYNAMIC_DIR_HOST`（Traefik 动态配置宿主目录，默认 `/docker/station-edge/dynamic`）——两者都**建议 0755**（portal 虽回加了 `CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID`（deploy-contract §1），开发期临时目录仍避免依赖特权位；station-docker-proxy 以 gid 1000 穿越目录（deploy-contract §5.1）；`mktemp -d` 默认 0700 需先 chmod） |
 | backend 子网 | **`172.32.0.0/24`**（本机该网段已被其他容器占用，取值见冷层 `~/projects/docs/station-dev-machine.md`）→ 开发期 `backend` 用 `172.32.0.0/24`，`BACKEND_SUBNET=172.32.0.0/24`；部署期规范值仍为 §5.2 的 `172.30.0.0/24`，由 `BACKEND_SUBNET` 覆盖） |
 | socket-proxy | 开发期**同样启用**：`station-docker-proxy` 单独挂 `/var/run/docker.sock`（RO），portal 经 `DOCKER_HOST=tcp://station-docker-proxy:2375` 访问 Docker API（不直挂 socket）；白名单见 deploy-contract §5.1（自研 admission proxy：方法+路径白名单 12 条 + create 参数级校验；**不再用** tecnativa 类别级 env 门） |
 | DB 首次初始化 | 由 `deploy/db-init/00-init.sh` 在 `station-db` **首次启动（空数据目录）**时以超级用户完成一次：`schema.sql`（baseline）→ 设两角色口令 → 回填 baseline checksum → `bootstrap.sql`（授权 + ownership 归正）→ 收紧跨库 CONNECT；**开发期同样**。增量迁移（`deploy/migrations/*.sql`）**由 portal 自己跑**：`MIGRATE_ON_START=1`（compose 显式值），portal 在监听端口前应用（§10） |
@@ -195,9 +195,9 @@ Traefik 侧对应配置：`certificatesResolvers.le.acme.dnsChallenge`，凭据�
 |---|---|---|---|
 | 容器命名 | 项目前缀 + 组件名 | 平台规范固定（规格 §14 已定） | 本平台：`station-edge` / `station-portal` / `station-db`；FDE 容器：`fde-<name>`（如 `fde-alice`） |
 | `DATA_ROOT` | 平台数据 bind mount 根目录，布局为 `<DATA_ROOT>/<名称>/` | 决策者/运维约定 | `/docker`（参考实例 A 的全机统一约定）；如 `/docker/station-db/`（pg data）、`/docker/station-edge/`（traefik 动态配置/证书存储 acme.json） |
-| `USER_SPACE_ROOT` | FDE 用户空间根，布局为 `<USER_SPACE_ROOT>/<fde>/`（宿主路径）；FDE 容器内映射 `/home/<user>`（见 [`design/user-space.md`](design/user-space.md) §2） | 路径结构平台规范固定；具体取值由决策者/运维提供 | `/srv/erix/users`（参考实例 A）；如 `/srv/erix/users/alice/{home,projects,cache}`（v0.1.x 的布局里还有第四项 `worktrees`，已随 D8 修订 + #81 P2.5 拆除 ⇒ [`design/fde-platform.md`](design/fde-platform.md) 附录 A.1；老工位里可能仍有残留目录） |
+| `USER_SPACE_ROOT` | FDE 用户空间根，布局为 `<USER_SPACE_ROOT>/fde-<fde_name>/`（宿主路径，portal 容器内**同路径**）；FDE 容器内映射 `/home/<user>`（见 [`design/user-space.md`](design/user-space.md) §2） | 路径结构平台规范固定；具体取值由决策者/运维提供 | `/docker`（参考实例；宿主与 portal 容器内同路径）；如 `/docker/fde-alice/{home,projects,cache}`（v0.1.x 的布局里还有第四项 `worktrees`，已随 D8 修订 + #81 P2.5 拆除 ⇒ [`design/fde-platform.md`](design/fde-platform.md) 附录 A.1；老工位里可能仍有残留目录） |
 | `FDE_CONTAINER_USER` / `FDE_HOME` | 容器内 FDE 用户名与 HOME（user-space.md §2.4；⚠️ 用户名固定 `erix` vs 按 FDE 名，倾向固定 `erix`） | 平台规范固定 | `erix` / `/home/erix` |
-| `ERIX_USERSPACE_ROOT` | portal 运行时读写的用户空间根（**容器内路径**，=`USER_SPACE_ROOT` 的 portal 运行时名；compose 以 `ERIX_USERSPACE_ROOT_HOST` 挂到该路径） | 平台规范固定 | `/srv/erix/users` |
+| `ERIX_USERSPACE_ROOT` | portal 运行时读写的用户空间根（**容器内路径**，=`USER_SPACE_ROOT` 的 portal 运行时名；compose 以 `ERIX_USERSPACE_ROOT_HOST` 挂到该路径） | 平台规范固定 | `/docker` |
 | `FDE_USER_UID` / `FDE_USER_GID` | FDE 工作区属主 UID/GID（工作区目录属主） | 平台规范固定（user-space.md §6） | `1000` / `1000` |
 | `AGENTD_UID` / `WORKER_UID` | agentd（唯一持 per-container token）/ worker（每 run）的 UID；GID 同 `1000` | 平台规范固定（runner-integration §11.3 不同 UID 优先） | `1001` / `1002` |
 | `PORTAL_RUNTIME_UID` | portal 容器运行身份 = materializer 物化写入身份（需 chown 工作区目录、写 Docker API） | 平台规范固定（user-space.md §6.1） | `0`（root） |
@@ -277,7 +277,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `ACME_EMAIL` | 决策者提供（§2 ⚠️） | 待填 |
 | `DNS_PROVIDER` / DNS-01 API token | 决策者提供，凭据文件注入（§2 ⚠️ / §6） | 待填 |
 | `DATA_ROOT` | 决策者/运维约定（§6）；⚠ **台账名：实现里没有同名 env**（⇒ §10.7 类 I） | `/docker` |
-| `USER_SPACE_ROOT` | 结构平台规范固定，取值决策者/运维提供（§6）；⚠ **台账名：compose/代码零命中**，实现侧的名字是 `ERIX_USERSPACE_ROOT`（容器内）/ `ERIX_USERSPACE_ROOT_HOST`（宿主）⇒ §10.7 类 I | `/srv/erix/users` |
+| `USER_SPACE_ROOT` | 结构平台规范固定，取值决策者/运维提供（§6）；⚠ **台账名：compose/代码零命中**，实现侧的名字是 `ERIX_USERSPACE_ROOT`（容器内）/ `ERIX_USERSPACE_ROOT_HOST`（宿主）⇒ §10.7 类 I | `/docker` |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | 超级用户（bootstrap）身份；部署时生成，`POSTGRES_PASSWORD` 存 **600 权限 `deploy/.env`**（§6），⚠️ 必须改 | `station` / — / `station` |
 | `PLATFORM_DB_USER` / `PLATFORM_DB_PASSWORD` | 迁移身份（DDL/表 owner）；口令存 **600 权限 `deploy/.env`**（§6），⚠️ 必须改 | `station_platform` / — |
 | `PORTAL_DB_USER` / `PORTAL_DB_PASSWORD` | 运行时身份（最小 DML GRANT）；口令存 **600 权限 `deploy/.env`**（§6），⚠️ 必须改 | `station_portal` / — |
@@ -307,8 +307,8 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `FIREWALL_RULES_DIR` / `FIREWALL_RULES_DIR_HOST` | **账本名 `FIREWALL_RULES_PATH` 的实现侧名字**（deploy-contract.md §2.2 ③ / §4.4）；**已落地**（issue #1163：生成侧 `portal/src/firewall.js` + 宿主 apply `deploy/firewall/`）：portal reconciler 把 `rules.v4`（权限 **600**）写进 `FIREWALL_RULES_DIR`（容器内路径，固定 `/etc/traefik/firewall`），compose 把宿主目录 `FIREWALL_RULES_DIR_HOST` 挂到它（`${FIREWALL_RULES_DIR_HOST:-/docker/station-edge/firewall}`）；同一个账本旋钮在宿主侧的读法是 apply 脚本的 `STATION_FIREWALL_RULES_FILE` / 第一个参数（缺省 `/docker/station-edge/firewall/rules.v4`，即 `station-firewall.path` 盯的路径——它必须等于 `FIREWALL_RULES_DIR_HOST` + `/rules.v4`；安装步骤见 `deploy/firewall/README.md`） | 容器内 `/etc/traefik/firewall`（规则文件 `rules.v4`，权限 **600**）；宿主侧默认 `/docker/station-edge/firewall` |
 | `FIREWALL_INTRANET_CIDRS` | **受限用户**（`internet_access_enabled=false`）仍允许访问的内网目标 CIDR（逗号分隔）；**留空 = 受限用户除宿主 Traefik/DNS 外无转发目标**；按公司内网实际网段配置；值不进仓库（issue #1163） | 留空 |
 | `DB_DATA_DIR` | ⚠ **台账名，实现里没有这个 env**（词边界：compose 0 / 代码 0）——pg 数据目录的宿主 bind source 实叫 `STATION_DB_DIR`（⇒ §10.6 类 D） | `/docker/station-db/`（pg data；见 §6） |
-| `ERIX_USERSPACE_ROOT` | portal 运行时环境变量：用户空间根（portal **容器内路径**，固定 `/srv/erix/users`，与宿主 bind mount 同路径，user-space §2.2） | 平台规范固定 | `/srv/erix/users` |
-| `ERIX_USERSPACE_ROOT_HOST` | compose 插值：宿主用户空间根路径（默认 `/srv/erix/users`；开发期可指向临时目录隔离，结构不变） | 平台规范固定 + 开发期隔离 | `/srv/erix/users` |
+| `ERIX_USERSPACE_ROOT` | portal 运行时环境变量：用户空间根（portal **容器内路径**，固定 `/docker`，与宿主 bind mount 同路径，user-space §2.2） | 平台规范固定 | `/docker` |
+| `ERIX_USERSPACE_ROOT_HOST` | compose 插值：宿主用户空间根路径（默认 `/docker`（宿主与 portal 容器内同路径）；开发期可指向临时目录隔离，结构不变） | 平台规范固定 + 开发期隔离 | `/docker` |
 | `ERIX_WORKSPACE_RETENTION_DAYS` | workspace 自动清理保留天数。自 #677 P3 第一批起它只是**兜底位**：真值在 `runtime_settings.workspace.retention_days`（管理台可改，`applyMode=hot`，契约 `docs/api/portal.md` §4.21）——**下一拍 offboarding 就用新值**，不用重建容器。`0`（默认）= 不自动清理且是**有效值**（不是「没配」）；显式正数只删 workspace 目录、不删用户或关联 DB 行。⚠ **关掉清理 ≠ 取消已排定的删除**：`0` 只决定「这一拍跑不跑清理查询」，它不写也不抹 `fde_offboarding.workspace_purge_after` ⇒ `0` 期间完成离职的工位**不会被补上期限**（改回正数也不追删），而 `0` 之前已排定且已过期的那一行在改回正数后的**下一拍就被删**（不重新等 N 天）——两个方向都不许改成「按今天的旋钮重排期限」；裁定与理由见 `docs/api/portal.md` §4.21「`0` 的语义」那一小节（判据 `portal/test/offboarding.test.js` `#677 P3⑤⑥⑦`）。⚠ env 值也要过 registry 那套闸（整数且 `0..3650`，上界理由见 `portal/src/runtime-settings.js` 里 `WORKSPACE_RETENTION_MAX_DAYS` 上面那段）：`1e3` / `7.5` / `-1` / `4000` 这类过不了闸的值**视为没给** ⇒ 回落默认 `0`（= 更保守：少删目录）+ 一条点名 key 与本变量名的 warn（判据 `runtime-settings.test.js` RS-27）。`nonNegativeIntEnv` 的 `Number()` 语义在这一格**不再算数**（闸落在 registry 驱动那一层，`nonNegativeIntEnv` 本身没改） | 默认关闭，可运维显式开启 | `0` |
 | `TRAEFIK_DYNAMIC_DIR` | portal 运行时环境变量：Traefik 动态配置目录（portal **容器内路径**，reconciler 单一写方，deploy-contract §4.2） | 平台规范固定 | `/etc/traefik/dynamic` |
 | `TRAEFIK_DYNAMIC_DIR_HOST` | compose 插值：Traefik 动态配置宿主目录（portal 写方与 Traefik 只读方共享；生产 `/docker/station-edge/dynamic/`，此处即 compose 缺省；开发期可覆盖到临时目录） | 平台规范固定 + 开发期隔离 | `/docker/station-edge/dynamic` |
@@ -455,7 +455,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `SYSTEM_METRICS_ENABLED` | 采样器总开关，兼**应急刹车**（issue #650）：`1` 开（默认）、`0` 关——关掉后 `startMetricsSampler` **不建定时器**（既不读 `/proc` 也不写库），而 `GET /api/admin/system/metrics` 仍返 `200` 且 `latest: null`（不是 500），管理台「系统」页据此显示「采样已关闭」。**只认严格 `0`/`1`**：`false`/`no`/带空格这类拼写错误会 `console.warn` 后**按默认（开）**处理——为什么不像 `MIGRATE_ON_START !== '0'` 那样「除 0 外都算开」：那种写法把拼错当成「开」，而应急刹车最坑的失败就是「运维以为关了、实际没关」 | `1` |
 | `SYSTEM_METRICS_INTERVAL_SECONDS` | 采样拍频（秒），**写入成本与曲线粒度的唯一旋钮**：5s 是最小可用粒度（低于它写放大开始咬人），300s 以上曲线已经不够看。**合法区间 5–300**；越界/非整数 ⇒ `console.warn` + **回落默认 30**（而不是夹到边界：`3` 想写 `30` 时默默夹成 5 会让写入频率与运维意图差 6 倍而没人知道） | `30` |
 | `SYSTEM_METRICS_RETENTION_DAYS` | 历史保留天数：清理挂在 reaper 的**小时级**清理槽上（`internal.js`，一小时一个事务，不单开循环），且 `ENABLED=0` 时**照清**（采样停了旧行还得缩）。**合法区间 1–365**，越界同样回落默认 + warn。生效口径同时决两个读数：API 响应的 `retentionDays` 字段与 `series` 的 `30d` 档能拉到多远 | `30` |
-| `SYSTEM_METRICS_DISK_PATHS` | 要监控的**容器内**路径，逗号分隔（如 `/,/srv/erix`）。解析：trim → 去空 → **去重**（同一路径写两遍会在配置面就重掉，否则面板「已监控 N 个文件系统」的 N 与 env 写的条数对不上）；全空 ⇒ 回落 `[/]`。⚠ 容器看不见宿主挂载表：这里写的必须是 **portal 容器内真实存在**的路径——**加盘 = `deploy/docker-compose.yml` 加一行 ro bind mount + 本变量加一条，同一次改动** | `/` |
+| `SYSTEM_METRICS_DISK_PATHS` | 要监控的**容器内**路径，逗号分隔（如 `/,/docker`）。解析：trim → 去空 → **去重**（同一路径写两遍会在配置面就重掉，否则面板「已监控 N 个文件系统」的 N 与 env 写的条数对不上）；全空 ⇒ 回落 `[/]`。⚠ 容器看不见宿主挂载表：这里写的必须是 **portal 容器内真实存在**的路径——**加盘 = `deploy/docker-compose.yml` 加一行 ro bind mount + 本变量加一条，同一次改动** | `/` |
 
 > **下发链路现状**（本单未动 `deploy/`）：这四个名字目前**不在** `deploy/docker-compose.yml` 的 `station-portal` env 里，
 > 也不在 fde-proxy `ENV_KEY_ALLOW` / provisioner 的 Env 下行集里——它们只作用于 **portal 进程自身**，不需要下发 FDE。

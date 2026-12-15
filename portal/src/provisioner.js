@@ -22,6 +22,7 @@ import { allocSeq } from './seq.js';
 import { broadcastRevoke, drainQueueAfterRun, runEndPartialKeys, retirePartialBuffer } from './internal.js';
 // issue #676：bind mount 表（含宿主子目录 / 容器目标）的单一真值——不再在本文件拄一遍。
 import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 import { revokeFdeLlmConfigTx, syncFdeLlmBindingOnOnboard } from './llm.js';
 import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential, assertNotLastActiveAdminOnDeactivate } from './git-credential.js';
 // issue #1001：复用 admin.js 的「最后一名 active admin」advisory 锁与 WHERE 护栏（同一把锁）。
@@ -309,7 +310,7 @@ export function buildContainerConfig({
   // #677 P3 第八批：FDE env 旋钮 7 格的**现读结果**（`resolveFdeEnv` 递进来）。不递就只拿 registry 默认。
   fdeEnv = null,
 }) {
-  const hostRoot = path.join(path.resolve(userSpaceRoot), fdeName);
+  const hostRoot = userSpaceDir(userSpaceRoot, fdeName);
   // #676：挂载点单一真值表（`shared/jail-mounts.js`）——home / projects / cache + 平台 git（ro）。
   //   #399：平台托管的 git 凭据——挂目录不挂文件、只读（bind 不存在的文件 Docker 会造目录）。
   const binds = buildJailBinds({ hostRoot, homeUser });
@@ -428,7 +429,7 @@ export function buildNetworkConfig({ name, subnet, gateway, fdeName, stackId = '
  *  D8 修订：worktrees 挂载已拆除（#81 P2.5，cwd 直达项目目录）。 */
 export function ensureUserSpaceMountDirs({ userSpaceRoot, fdeName, uid, gid, log = console }) {
   const root = path.resolve(userSpaceRoot);
-  const fdeRoot = path.join(root, fdeName);
+  const fdeRoot = userSpaceDir(userSpaceRoot, fdeName);
   for (const sub of JAIL_RUN_CWD_HOST_SUFFIXES) { // home / projects / cache（单一真值，#676）
     ensureDirSafe(root, path.join(fdeRoot, sub), { mode: 0o2770, uid, gid, log });
   }

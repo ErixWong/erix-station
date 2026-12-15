@@ -10,6 +10,7 @@ import { removeGitCredentialFile } from './git-credential.js';
 import { lockLastAdminGuard, lastAdminGuardSql } from './admin.js';
 import { assertSafePath } from './fsutil.js';
 import { validateFdeName } from './projects.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 import { disableGiteaAccount } from './git-mint.js';
 import { readWorkspaceRetentionDays, readOffboardingIdleBackoffMaxMs } from './runtime-settings.js';
 import { attachLoopWatch, idleDelayMs, sleepCancellable } from './loop-timing.js';
@@ -110,7 +111,7 @@ export function workspaceExists(config, fdeName) {
     throw err;
   }
   try {
-    fs.lstatSync(path.join(root, fdeName));
+    fs.lstatSync(userSpaceDir(config.userSpaceRoot, fdeName));
     return true;
   } catch (err) {
     if (err?.code === 'ENOENT') return false;
@@ -519,7 +520,7 @@ function safeWorkspaceDirectory(root, fdeName) {
     if (err?.code === 'ENOENT') return null;
     throw err;
   }
-  const target = path.join(resolvedRoot, fdeName);
+  const target = userSpaceDir(resolvedRoot, fdeName); // #1197：目录名 = `fde-<fde_name>`
   assertSafePath(resolvedRoot, target);
   let targetStat;
   try {
@@ -534,7 +535,7 @@ function safeWorkspaceDirectory(root, fdeName) {
   const realTarget = fs.realpathSync(target);
   assertSafePath(realRoot, realTarget);
   const relative = path.relative(realRoot, realTarget);
-  if (relative !== fdeName || path.isAbsolute(relative)) {
+  if (relative !== path.basename(target) || path.isAbsolute(relative)) {
     throw new Error(`workspace path escapes root: ${target}`);
   }
   return realTarget;

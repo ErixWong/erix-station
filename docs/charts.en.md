@@ -85,7 +85,7 @@ flowchart TB
     DOCK -.-> fdeB
     POR -- "DB tx: port_allocations + route outbox" --> DB2
     POR --> REC --> TRA
-    POR -- "materialize user space<br/>/srv/erix/users/<fde> → HOME" --> CS
+    POR -- "materialize user space<br/>/docker/fde-<fde> → HOME" --> CS
     RUN -.-> GIT
     RUN -. "non-allowlisted destinations: unreachable at network layer" .-> EGRESS
     AGD <-.-> BLOCK
@@ -153,7 +153,7 @@ sequenceDiagram
 
     rect rgb(240, 244, 255)
     Note over A,DB: Phase 0 — onboarding (done long ago, shown as context)
-    Note over P,DB: create user · allocate /29 · start container<br/>write port allocation + routes · create virtual key (Traefik config only)<br/>materialize /srv/erix/users/alice → HOME
+    Note over P,DB: create user · allocate /29 · start container<br/>write port allocation + routes · create virtual key (Traefik config only)<br/>materialize /docker/fde-alice → HOME
     end
 
     rect rgb(240, 255, 240)

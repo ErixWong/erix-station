@@ -167,7 +167,7 @@ all see it), it would also be inherited by delegation sub-runs, and it cannot be
 | module-level `setInterval(` / `setTimeout(` | top-level residents ⇒ still running after the run ends |
 | `listen(` / `createServer(` | listens on a port ⇒ bypasses ingress, and nothing reaps it |
 | `node-pty` / `pty.spawn` | a PTY session belongs to form ②③ |
-| writing to a persistent dir outside the package (`~/.erix/`, `/var/`, `/srv/` appear in a write-call argument) | state should be held by the platform |
+| writing to a persistent dir outside the package (`~/.erix/`, `/var/`, `/docker/` appear in a write-call argument) | state should be held by the platform |
 | declares residency (`is_resident` / `resident: true`) | see the form table in `mcp-integration.md` §2 |
 
 Need any of the above ⇒ this capability should be made an **MCP** (and pick one admission reason).

@@ -33,7 +33,7 @@ const tick = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function jail(opts = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-toctou-'));
-  const projects = path.join(root, 'alice', 'projects');
+  const projects = path.join(root, 'fde-alice', 'projects');
   const proj = path.join(projects, 'proj1');
   fs.mkdirSync(proj, { recursive: true });
   return { root, projects, proj, opts };

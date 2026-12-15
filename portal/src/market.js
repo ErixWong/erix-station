@@ -9,7 +9,7 @@
 // 的地方跑（发布时只有 bundle），副作用只有「落库」与「落盘」。
 //
 // 为什么校验函数是纯函数、副作用函数只吃 `{pool, config, fde}`：单测（test/market.test.js）用
-// tmp 目录当 userSpaceRoot + 注入 fake pool 跑完整安装流程，不碰真实 DB / 真实 `/srv/erix`
+// tmp 目录当 userSpaceRoot + 注入 fake pool 跑完整安装流程，不碰真实 DB / 真实 `/docker`
 // （docs/testing.md §2.1 的隔离约定）。
 //
 // 事务边界（§4）：磁盘写在 DB 落账**之前**。tmp+rename 让写盘要么整体可见要么不留痕；
@@ -27,6 +27,7 @@ import { listPlatformCredentials } from './mcp-credentials.js';
 // #946 阶段3：技能不再物化到 `~/.erix/skills`，而是物化成**平台只读快照**（按 FDE 授权）。
 // 快照根与 ro 挂载同源（单一真值），快照/指针逻辑复用与 runner 读侧同款的 skill-snapshot 模块。
 import { jailHostDir } from '../shared/jail-mounts.js';
+import { userSpaceDir } from '../shared/user-space-dir.js';
 import { writeSnapshotBundle, activateSnapshot, deactivateSnapshot } from '../shared/skill-snapshot.js';
 
 // ---------------------------------------------------------------------------
@@ -608,7 +609,7 @@ export function skillsRootDir(config, fdeName) {
       en: `invalid FDE name: ${fdeName}`,
     });
   }
-  return path.join(config.userSpaceRoot, fdeName, 'home', '.erix', 'skills');
+  return path.join(userSpaceDir(config.userSpaceRoot, fdeName), 'home', '.erix', 'skills');
 }
 
 export function skillDirFor(config, fdeName, slug) {
@@ -1549,7 +1550,7 @@ const PACKAGE_SHAPE_PATTERNS = Object.freeze([
   { code: 'module_level_timer', re: /^(?!\s*(?:\/\/|\*)).*?\bsetInterval\s*\(/m, note: '模块级定时器会活过 run' },
   { code: 'listens', re: /\b(?:\.listen\s*\(|createServer\s*\()/g, note: '监听端口绕过 ingress，且没人回收' },
   { code: 'pty', re: /\bnode-pty\b|\bpty\.spawn\b/g, note: 'PTY 会话属于形态②/③' },
-  { code: 'writes_persistent_dir', re: /(?:writeFileSync|writeFile|appendFileSync|mkdirSync|createWriteStream)\s*\([^)]*(?:~\/\.erix|\/var\/|\/srv\/)/g, note: '写包外持久目录：状态该由平台持有' },
+  { code: 'writes_persistent_dir', re: /(?:writeFileSync|writeFile|appendFileSync|mkdirSync|createWriteStream)\s*\([^)]*(?:~\/\.erix|\/var\/|\/docker\/)/g, note: '写包外持久目录：状态该由平台持有' },
   { code: 'declares_resident', re: /\bis_resident\b|\bresident\s*:\s*true\b/g, note: '声明常驻（P1 只支持形态①）' },
 ]);
 
