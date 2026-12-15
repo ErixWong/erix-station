@@ -282,51 +282,6 @@ function modelPricing(model) {
   };
 }
 
-/**
- * #309 切片 1.5（决策者定稿）：`max_output_tokens` 的**回退值** = `floor(context_window / 4)`。
- *
- * 为什么要回退（issue #309 的根因）：erix-agent 0.20.0 要 `contextWindowTokens` **和**
- * `maxOutputTokens` 同时到位才推得出 `budgetTokens`（压缩总开关），缺任一 ⇒ 压缩与单轮聚合输出
- * 预算一起关闭 ⇒ 长会话无压缩一路涨到 `ContextWindowExceededError`，run `failed`。而「从来没在
- * 门户手填过这个数」才是存量模型的常态，所以**缺元数据不再等于关压缩**：门户总会算出一个生效值
- * 并下发，引擎的压缩开关因此默认是开的。⚠ **三种**还关着压缩的情形（#317：原文写的「唯一一种」不对）：
- * ① 连 `context_window` 都没配；② 窗口形态 runner 不认（真小数 / `≤0` / 非数字 ⇒ `positiveIntOrNull()`
- * 判不可得 ⇒ 回退也算不出，口径见 `runner/lib/llm-models.js`）；③ 窗口小到 1/4 兜底仍算不出正预算
- * （`ctx ≤ 2666`，那道闸在 runner）。前两种上游的 `model_metadata_missing`
- * 诊断事件照发，就是它的告警。
- *
- * 1/4 这个数不是随手取的：**它恰好等于门户手填时的硬上限**（`validateMaxOutputTokens()` 里同为
- * `floor(window / 4)`）⇒ 平台自己永远不会造出一个被自己校验拒掉的值，回退算出来的数再提交回去也
- * 合法（同一条 `positiveIntOrNull()` 判据、同一个 `Math.floor`）——「1/4 既是上限又是回退」的
- * 一致性依据就是这条，两处若要改数必须一起改。
- *
- * 决策者明确否决了「区分配置值 vs 假定值」的字段拆分（原话：这有什么关系呢，不管怎么来的，有个
- * 数字就行）⇒ **不加** `effective_max_output_tokens` / `max_output_tokens_source` 之类的字段，
- * 门户 DTO、表单、心跳下行始终只有 `max_output_tokens` 这一列数字。
- */
-function maxOutputTokensFallback(contextWindow) {
-  // 窗口判据复用现成的 positiveIntOrNull()（函数声明提升 ⇒ 可前向引用），不另写一份：
-  // 真小数 / 0 / 负数 / 非数字串一律算「窗口不可得」⇒ 交回 null，绝不硬算出 0 或 NaN 下发（#316：
-  // 这里算得出而 runner 不认 = 压缩静默关）；历史上存成数字串的窗口（"128000"）照样能算。
-  const window = positiveIntOrNull(contextWindow);
-  return window === null ? null : Math.floor(window / 4);
-}
-
-/**
- * 读侧**生效值**：四级回退链（切片 1.5 定稿的最终形态）
- *   1. `model_info.max_output_tokens`            —— 上游 LiteLLM 配了什么就是什么（权威位）
- *   2. `litellm_params.max_tokens`               —— 同上（今天真正被网关注进请求体的那个）
- *   3. `floor(正数 context_window / 4)`           —— 都没配 ⇒ 按窗口的 1/4 假定
- *   4. `null`                                     —— 连 `context_window` 都没有 ⇒ 真的没有
- *
- * 回退到 `litellm_params.max_tokens`（第 2 级）是**刻意的**：写侧两者绑死同值，而存量模型只有
- * 后者，不回退就会把已经配好的模型显示成「没配」⇒ 管理员重存一次反而把数据面值改掉。
- * legacy `max_tokens` 字段自身的语义**一字未改**：这里只读它，不写它。
- */
-function effectiveMaxOutputTokens({ info, params, contextWindow }) {
-  return info.max_output_tokens ?? params.max_tokens ?? maxOutputTokensFallback(contextWindow) ?? null;
-}
-
 function toModel(model) {
   const id = modelId(model);
   const modelName = model?.model_name ?? '';
@@ -347,12 +302,9 @@ function toModel(model) {
     type,
     tool_calling: modelToolCalling(model),
     context_window: contextWindow,
+    // issue #1181：退役 max_output_tokens 独立设置——唯一输出上限字段 = litellm_params.max_tokens；
+    // 不再有 model_info.max_output_tokens 权威位，也不做 floor(ctx/4) 回退：没配就是 null。
     max_tokens: params.max_tokens ?? null,
-    // issue #309 切片 1：模型「单次响应输出预算上限」的权威位是 `model_info.max_output_tokens`；
-    // 切片 1.5 补上后两级回退（`floor(正数 ctx/4)` → `null`）⇒ 存量未配的模型也拿得到一个数。
-    // 值与心跳下行是**同一个 toModel() 生效值**（`indexGatewayModels()` 直接吃 toModel 的产物），
-    // 别在别处再算一次除法。
-    max_output_tokens: effectiveMaxOutputTokens({ info, params, contextWindow }),
     enabled: !isModelBlocked(model),
     // issue #1174: 可绑定判据 = 启用 且 四价齐全（input/output/cache read/cache write）。
     // 定价不全的模型仍可保存（草稿态），但不得进入 FDE 绑定；管理台与 FDE 面板都按此字段告警。
@@ -543,15 +495,38 @@ export async function deleteProvider(gateway, name) {
   return result;
 }
 
-function validateMaxTokens(value) {
-  if (value === undefined || value === null) return;
+/**
+ * issue #1181：`max_tokens` 是**唯一**输出上限字段（退役 max_output_tokens 独立设置）。
+ * 三态：`undefined`/`null` ⇒ 不动；正整数 ⇒ 设定。
+ * 硬拒绝（400 validation_failed，服务端唯一判定）：① 非正整数；② `> floor(context_window/4)`
+ * （1/4 产品上限保留）。contextWindow 不可得（缺失/非正整数）⇒ 放行 1/4 检查（缺窗口只提醒，
+ * 不硬拒，见前端 AdminView）。**不设硬下限**（不再有 `< 1024` 之类的拒绝）。
+ *
+ * @param {number|null|undefined} value 本次提交的 max_tokens
+ * @param {number|null|undefined} contextWindow 有效上下文窗口（已归一的 number；缺失则只放行）
+ * @returns {number|null|undefined} 原值透传（调用方按三态自行写 params.max_tokens）
+ */
+function validateMaxTokens(value, contextWindow) {
+  if (value === undefined || value === null) return value;
   if (!Number.isInteger(value) || value < 1) {
     throw new LlmError('validation_failed', 'max_tokens 必须为正整数', { en: 'max_tokens must be a positive integer', details: { field: 'max_tokens' } });
   }
+  const window = positiveIntOrNull(contextWindow);
+  if (window !== null) {
+    const maxAllowed = Math.floor(window / 4);
+    if (value > maxAllowed) {
+      throw new LlmError('validation_failed',
+        `max_tokens 不能超过 context_window 的 1/4（上限 = context_window 的 1/4 = ${maxAllowed}，传入 ${value}；context_window = ${window}）`, {
+        en: `max_tokens cannot exceed 1/4 of context_window (max_allowed = context_window / 4 = ${maxAllowed}, received ${value}; context_window = ${window})`,
+        details: { field: 'max_tokens', max_allowed: maxAllowed, context_window: window },
+      });
+    }
+  }
+  return value;
 }
 
 /**
- * issue #318：门户**写侧**的上下文窗口硬下限（与 `validateMaxOutputTokens()` 的 1/4 上限并列）。
+ * issue #318：门户**写侧**的上下文窗口硬下限（与 `validateMaxTokens()` 的 1/4 上限并列）。
  *
  * ⚠ **定性：这是产品约束，不是引擎安全必需**（与 1/4 上限同一条定性，别当安全不变量）。
  * 引擎唯一的致命判据是「压缩预算非正」（`erix-agent/src/compact/budget.js`：
@@ -620,8 +595,8 @@ function validateContextWindow(value) {
  * 数字串的值」），于是 `262144.5` 这类值能在门户算出一个回退值、而 runner 不认它 ⇒
  * **门户显示着窗口、压缩静默关**（#316 的病症）。今天起「窗口可得」与「runner 能算出预算」是同一件事。
  *
- * 影响面（工单 feat-261019-06 定稿）：读侧的**生效值**（`effectiveMaxOutputTokens()` 的第三级回退）与
- * **心跳下行的取值**（`attachHeartbeatModelMetadata()`）。写侧的 1/4 硬上限本身（`≤ floor(ctx/4)`、
+ * 影响面（工单 feat-261019-06 定稿，#1181 退役 max_output_tokens 后更新）：读侧不再有回退值，
+ * **心跳下行的取值**（`attachHeartbeatModelMetadata()` 现取单字段 `max_tokens`）。写侧的 1/4 硬上限本身（`≤ floor(ctx/4)`、
  * `model_info`/`litellm_params` 双写、`validation_failed`）**一字未动**，只是它读「窗口」用的就是这
  * 唯一一条判据（不另写一份 ⇒「1/4 既是上限又是回退」的同源性仍成立；真小数窗口现在在写侧也算
  * 「没窗口」⇒ `context_window_missing`，那是同一个口径的必然结果，不是放宽也不是收紧上限）。
@@ -634,98 +609,6 @@ function positiveIntOrNull(value) {
     raw = Number(trimmed);
   }
   return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
-}
-
-/**
- * issue #309 切片 1：`max_output_tokens`（引擎侧单次 `generate_response` 的**输出预算上限**）。
- *
- * 三态与 `max_tokens`/定价同一口径：`undefined` = 不动、`null` = 清空、正整数 = 设定。
- *
- * 硬上限（决策者定稿）：**不得超过 `context_window` 的 1/4**。⚠ **它的定性是「产品约束」，
- * 不是「引擎安全的必需条件」**（2026-10-20 独立审计判过我们原来的措辞过度，按它改口）：
- *  1. 引擎真正的致命判据只有 `ctx - max(2000, ⌈10%·ctx⌉) - maxOutputTokens ≤ 0` ⇒ 抛
- *     `KitError code=invalid_budget`（`retryable=false`，实测文案 `Computed context budget must be
- *     positive (got -71)`，`src/compact/budget.js:23-25`，调用点 `src/loop/orchestrator.js:1141-1148`
- *     **没有 try/catch** ⇒ 第 1 轮之前就死，且错误现场只指向引擎、不指向门户那个输入框）。
- *  2. 本上限比那条临界**更严**（`ctx=262144`：临界 ≈235928，1/4 = 65536）⇒ 它会拒掉**引擎其实跑得动**
- *     的值（同一个例子填 `200000`：预算 35929 为正、能跑，只是几乎每轮都在压缩）。所以「不拦就会启动即死」
- *     只对**超过临界**的值成立，对「超过 1/4 但未超临界」的值不成立 —— 别拿它当安全不变量。
- *  3. 而且**带外配置根本不经过这里**（直接在 LiteLLM 上改的数、历史存量）⇒ 真正兜住致命面的是
- *     runner 侧那道注入的上游闸（切片 2b，`runner/lib/llm-models.js`），不是这条写侧校验。
- * 留着的理由是**产品性的**（决策者 #309 原话：1/4 是管理员能心算的数，不必先去翻预算公式；同时给输入
- * 留出窗口空间）。**要改这个比例得过决策者**，不要以「引擎兜得住」为理由自行放宽或拆掉。
- *
- * 零新错误码（§8.20）：一律 `validation_failed`，细分靠 `details.field` / `details.reason`。
- *
- * ⚠ **它读「窗口」只走 `positiveIntOrNull()`（#316），且它拿到的窗口已是 `validateContextWindow()` 的归一结果。**
- * 返回值是给写侧用的**归一后正整数**（#325：落库写归一结果、不写调用方原值）。本函数的入口闸仍比
- * `positiveIntOrNull()` **更严**（数字串 `"2000"` 今天照旧拒，`#309` 既有用例钉着）⇒ 这一步归一对本字段是
- * 恒等的，保留它的理由是「写侧永远不拿原值」这条形状不变量，而不是为了兼容数字串。
- */
-function validateMaxOutputTokens(value, contextWindow) {
-  if (value === undefined || value === null) return value;
-  if (!Number.isInteger(value) || value < 1) {
-    throw new LlmError('validation_failed', 'max_output_tokens 必须为正整数', {
-      en: 'max_output_tokens must be a positive integer',
-      details: { field: 'max_output_tokens' },
-    });
-  }
-  const window = positiveIntOrNull(contextWindow);
-  if (window === null) {
-    // 没窗口就判不了 1/4 ⇒ 不能只改一半：放行了就是一个「配了预算却没配窗口」的半套配置落库，
-    // 而且这个值能否成立根本无法审计。
-    throw new LlmError('validation_failed', '设置 max_output_tokens 前必须先配置 context_window'
-      + '（或窗口形态非法：token 数必须是正整数，真小数按未配置处理）', {
-      en: 'context_window must be set before max_output_tokens (or its form is invalid: the token count must be a positive integer, and a fractional value is treated as unset)',
-      details: { field: 'max_output_tokens', reason: 'context_window_missing' },
-    });
-  }
-  const maxAllowed = Math.floor(window / 4);
-  if (value > maxAllowed) {
-    throw new LlmError(
-      'validation_failed',
-      `max_output_tokens 不能超过上限 = context_window 的 1/4（context_window=${window} ⇒ 上限 ${maxAllowed}，传入 ${value}）`,
-      { en: `max_output_tokens must not exceed the limit of one quarter of context_window (context_window=${window} ⇒ limit ${maxAllowed}, received ${value})`, details: { field: 'max_output_tokens', max_allowed: maxAllowed, context_window: window } },
-    );
-  }
-  // #325：归一后才是**落库的值**（本函数的入口闸已保证它是正整数 ⇒ 这里是恒等归一，但写侧不再拿原值）。
-  return positiveIntOrNull(value);
-}
-
-/**
- * #309 定稿：`max_output_tokens` 与 `litellm_params.max_tokens` **绑死同值**（一处写、两处落）。
- *
- * 为什么必须双写——与 #296 的 `call_name`/`name`「各写各的」结论**相反**：本字段是**数据面参数**
- * 而不是展示元数据。`litellm_params.max_tokens` 是「调用方没发 `max_tokens` 时由 LiteLLM 注入给
- * 上游的那个值」（#309 事故里那个 131072 就是这么来的）；只写
- * `model_info.max_output_tokens` 就是「门户显示 2000、数据面仍旧默认值」的第二套真相源
- * （#296 拆的正是这类坑）。反过来只写 `litellm_params.max_tokens` 则门户列表与心跳下行
- * 没有权威可读。所以：**设定同值双写、清空一起清**，不存在「只改了一处」的中间态。
- *
- * 写入顺序上的约定：本函数**必须在 legacy `max_tokens` 处理之后调用**，同一次请求里两个字段
- * 都传时以绑定字段为准（不留半套）。`isCreate`：新建无旧值可清，`null` 就是不写该键。
- *
- * 为什么今天还要留着 `litellm_params.max_tokens`（切片 1.5 补的口径）：自 #309 切片 2 起 runner
- * 会在请求体里**显式**发 `max_tokens`，所以网关这份 `litellm_params.max_tokens` 已经**不再是引擎
- * 取值的来源**，它退化为「非平台调用方」的兜底 —— FDE 自己 curl 这个 endpoint、或在网关 UI 里
- * 试跑，都不会带 `max_tokens`，靠的就是它。**保留它的理由是这个，不是「引擎读它」**。
- */
-function applyMaxOutputTokensWrite(params, modelInfo, value, { isCreate }) {
-  if (value === undefined) return;
-  if (value === null) {
-    // 显式 null 是**门户发给网关的请求形状**里的清空语义（NULL_CLEARABLE_LITELLM_PARAMS 会从
-    // litellm_params 与 model_info 两处移除）；params 侧用 delete，两边一起消失。
-    // ⚠ 但那是**单测里的 fake** 的行为：真 LiteLLM v1.103.2 对 JSON `null` 是**忽略**语义（手工与门户
-    // 两条路各实测一次：返 200 但值一字未动，issue #314）⇒ 真网关上今天**清不掉**，这个字段实际
-    // 是「只能设值」。本文件保留这条形状（钉的是我们发什么，不是网关做什么）；要改行为就改这里
-    // 并同步 portal.md §4.9（口径单一真相），别去把单测改松。
-    if (isCreate) delete modelInfo.max_output_tokens;
-    else modelInfo.max_output_tokens = null;
-    delete params.max_tokens;
-    return;
-  }
-  modelInfo.max_output_tokens = value;
-  params.max_tokens = value;
 }
 
 /**
@@ -743,13 +626,13 @@ function validateCost(value, field) {
 
 export async function createModel(gateway, input = {}) {
   const client = getGatewayClient(gateway);
-  validateMaxTokens(input.max_tokens);
-  // #318：**次序**——窗口自身的两条判据（形态 + 下限）排在「输出上限 ≤ 窗口 1/4」**之前**。
+  // #318：**次序**——窗口自身的两条判据（形态 + 下限）排在「max_tokens ≤ 窗口 1/4」**之前**。
   // 否则「窗口 1000 + 上限 500」会先报上限错（上限 250），把真正的病因（窗口配错了）藏起来。
   // 与 #325 一起：拿到的就是归一后的 number，下面落库一律用它，**不再拿 `input.context_window` 原值**。
   const contextWindow = validateContextWindow(input.context_window);
-  // #309：新建只能拿本次提交的 context_window 判 1/4（没有「现存值」可退）。
-  const maxOutputTokens = validateMaxOutputTokens(input.max_output_tokens, contextWindow);
+  // issue #1181：唯一输出上限字段 max_tokens；1/4 上限校验需要窗口 ⇒ 排在窗口校验之后。
+  // 新建只能拿本次提交的 context_window 判 1/4（没有「现存值」可退）。
+  validateMaxTokens(input.max_tokens, contextWindow);
   const inputCost = validateCost(input.input_cost_per_token, 'input_cost_per_token');
   const outputCost = validateCost(input.output_cost_per_token, 'output_cost_per_token');
   // #1174：两个 cache 费率走同一条 `validateCost`（0 合法），且同样只写 `litellm_params`。
@@ -789,8 +672,7 @@ export async function createModel(gateway, input = {}) {
     ...(input.context_window === undefined ? {} : { context_window: contextWindow }),
     ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
   };
-  // #309：绑死双写必须在 legacy `max_tokens` 之后（见 applyMaxOutputTokensWrite）。
-  applyMaxOutputTokensWrite(params, model_info, maxOutputTokens, { isCreate: true });
+  // issue #1181：退役 max_output_tokens 独立设置与绑死双写——输出上限只落 `params.max_tokens` 一处。
   const normalizedModelName = modelName.trim();
   const existingIds = new Set(
     gatewayModels(await client.listModels())
@@ -855,13 +737,11 @@ async function findGatewayModel(client, id) {
  */
 export async function updateModel(gateway, id, {
   name, call_name, type, enabled, tool_calling, context_window, max_tokens, model,
-  max_output_tokens,
   input_cost_per_token, output_cost_per_token,
   cache_read_input_token_cost, cache_creation_input_token_cost,
 } = {}) {
   const client = getGatewayClient(gateway);
-  validateMaxTokens(max_tokens);
-  // #318：**次序与位置**——窗口自身的两条判据（形态 + 下限）既排在「输出上限 ≤ 窗口 1/4」**之前**，
+  // #318：**次序与位置**——窗口自身的两条判据（形态 + 下限）既排在「max_tokens ≤ 窗口 1/4」**之前**，
   // 也排在**任何网关请求之前**（PATCH 要读的 `findGatewayModel` 也算请求）⇒ 窗口配错时网关**零请求**、
   // 零部分写入（与 #296 的 `model_name_conflict` 同一个形状）。理由：否则「窗口 1000 + 上限 500」会先报
   // 上限错（上限 250），把真正的病因（窗口配错了）藏起来。
@@ -892,14 +772,11 @@ export async function updateModel(gateway, id, {
     upstreamModel = model.trim() || undefined;
   }
   const current = await findGatewayModel(client, id);
-  // #309：1/4 校验用的**有效** context_window——本次提交的新值优先（同一条 PATCH 里两者都改时
-  // 不能拿旧窗口判新预算），否则退到该模型现存的 model_info.context_window（走 toModel，与门户
-  // 列表同一个口径，不另取字段）。两者都没有 ⇒ 拒绝，不写半套。
+  // issue #1181：唯一输出上限字段 max_tokens；1/4 上限校验用的**有效** context_window——本次提交的
+  // 新值优先（同一条 PATCH 里两者都改时不能拿旧窗口判新预算），否则退到该模型现存的
+  // model_info.context_window（走 toModel，与门户列表同一口径）。窗口不可得 ⇒ 只放行（前端另提醒）。
   // ⚠ 本函数在 `validateContextWindow()` **之后**（#318 D2 的次序），且拿的是已归一的窗口值。
-  const maxOutputTokens = validateMaxOutputTokens(
-    max_output_tokens,
-    context_window !== undefined ? contextWindow : toModel(current).context_window,
-  );
+  validateMaxTokens(max_tokens, context_window !== undefined ? contextWindow : toModel(current).context_window);
   // #296 实测：LiteLLM **不拦同名**（两个 deployment 改成同一个 model_name 都返 200），而数据面
   // 按名字选 deployment ⇒ 同名之后同一个名字的请求会在两个 deployment 间轮询（真机探针 5 发
   // 打出 PROBE_B/PROBE_A 交替），且 `GET /v1/models` 只列一个 ⇒ 完全看不出来。故门户必须拦。
@@ -935,7 +812,6 @@ export async function updateModel(gateway, id, {
     || tool_calling !== undefined
     || context_window !== undefined
     || max_tokens !== undefined
-    || max_output_tokens !== undefined
     || upstreamModel !== undefined
     || pricingTouched
   ) {
@@ -948,8 +824,7 @@ export async function updateModel(gateway, id, {
     // 顺手改或清 `model_info.display_name`（探针：改名后 display_name 原值仍在），所以两个字段
     // 可以同一条 PATCH 各写各的。
     const update = { model_id: id, ...(callName === undefined ? {} : { model_name: callName }) };
-    if (name !== undefined || type !== undefined || tool_calling !== undefined || context_window !== undefined
-      || max_output_tokens !== undefined) {
+    if (name !== undefined || type !== undefined || tool_calling !== undefined || context_window !== undefined) {
       update.model_info = {
         ...info,
         ...(type === undefined ? {} : { type, mode: typeToMode(type) }),
@@ -959,19 +834,13 @@ export async function updateModel(gateway, id, {
         metadata,
       };
     }
-    if (upstreamModel !== undefined || max_tokens !== undefined || max_output_tokens !== undefined || pricingTouched) {
+    if (upstreamModel !== undefined || max_tokens !== undefined || pricingTouched) {
       const params = { ...(current.litellm_params ?? {}) };
       if (upstreamModel !== undefined) params.model = upstreamModel;
       if (max_tokens === null) delete params.max_tokens;
       else if (max_tokens !== undefined) params.max_tokens = max_tokens;
-      // #309：绑死双写——同一份规则把值落到**两处**：`model_info.max_output_tokens`（权威位，
-      // 门户列表与心跳下行读它）与 `litellm_params.max_tokens`（引擎真正送到 provider 的那个），
-      // 传 null 则两处一起消失（见 applyMaxOutputTokensWrite 的「为什么与 #296 相反」）。
-      // 前提：上面 model_info 块的触发条件已包含 `max_output_tokens !== undefined` ⇒ 这里
-      // `update.model_info` 一定存在，不需要再兼容缺失分支。
-      if (max_output_tokens !== undefined) {
-        applyMaxOutputTokensWrite(params, update.model_info, maxOutputTokens, { isCreate: false });
-      }
+      // issue #1181：退役 max_output_tokens 双写——输出上限只落 `litellm_params.max_tokens` 一处，
+      // 心跳下行的 `max_output_tokens` 值即由此字段供给（见 attachHeartbeatModelMetadata）。
       // Explicit null clears the rate: LiteLLM removes a field that arrives as null from
       // both litellm_params and model_info (NULL_CLEARABLE_LITELLM_PARAMS). Omitting it
       // would instead leave the stored value untouched.
@@ -1236,7 +1105,8 @@ function attachHeartbeatModelMetadata(target, model) {
   // #316：下行的是**归一后的正整数**（同一个 positiveIntOrNull）：真小数 / 非数字串算不出就不带键，
   // 而不是把一个 runner 一定会丢掉的值发下去（那正是「门户显示着窗口、runner 丢键 ⇒ 压缩静默关」）。
   const contextWindow = positiveIntOrNull(model.context_window);
-  const maxOutputTokens = positiveIntOrNull(model.max_output_tokens);
+  // issue #1181：心跳下行键名保持 max_output_tokens（runner 契约不动），值改取单字段 max_tokens。
+  const maxOutputTokens = positiveIntOrNull(model.max_tokens);
   if (contextWindow !== null) target.context_window = contextWindow;
   if (maxOutputTokens !== null) target.max_output_tokens = maxOutputTokens;
 }
