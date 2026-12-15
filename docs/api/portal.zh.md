@@ -122,7 +122,7 @@
 | 审批 | `POST /api/approvals/:id` | 审批决定——⚠ **未交付**（同上；internal 面 U10/U11 保留作协议留档）|
 | LLM 管理 | `GET /api/admin/llm/providers` | 供应商 + 模型列表（模型对象的两个名字见 §4.9） |
 | LLM 管理 | `POST /api/admin/llm/providers` | **新建 credential**（一个供应商 = 一条 LiteLLM credential）：`{(credential_name\|name), base_url?, api_key?, description?, credential_info?, credential_values?}` ⇒ **`201`** `{provider}`，响应里 `models` **恒为 `[]`**（§4.9-1）|
-| LLM 管理 | `PATCH /api/admin/llm/providers/:id` | **改 credential**：`{base_url?, credential_info?, credential_values?}`；⚠ **带 `enabled` 就 `400`**——credential **没有启停**语义（§4.9-1）|
+| LLM 管理 | `PATCH /api/admin/llm/providers/:id` | **改 credential**：`{base_url?, api_key?, credential_info?, credential_values?}`；⚠ **带 `enabled` 就 `400`**——credential **没有启停**语义（§4.9-1）|
 | LLM 管理 | `DELETE /api/admin/llm/providers/:id` | 删 credential ⇒ **`204` 无体**；它名下的模型一并消失（§4.9-1）|
 | LLM 管理 | `GET /api/admin/llm/models` | **模型目录全量**（唯一真相源 = LiteLLM 的 DB，本站只转发 + 投影）⇒ `{items:[…]}`，**无分页、无筛选参数**（§4.9-1）|
 | LLM 管理 | `POST /api/admin/llm/models/:id/block` | **停用模型**（本站唯一的启停入口）：无 body ⇒ `{model_id, enabled:false}`，转发上游 `POST /model/block`（§4.9-1）|
@@ -2935,11 +2935,11 @@ SELECT fde_id FROM fde_llm_bindings
 本节**只写本站侧的契约 + 转发了上游哪个动作**。三条口径先说死（不然本节就会被读成「LiteLLM 的字段就是本站契约」）：
 
 - **模型目录的唯一真相源是 LiteLLM 的库**，本站**不落库**：`GET /api/admin/llm/models` 就是上游 `GET /model/info` 的
-  投影（`llm-gateway.js:155` → `llm.listModels` `llm.js:290-293`）。供应商（credential）同理，上游是 `GET/POST /credentials`
+  投影（`llm-gateway.js:155` → `llm.listModels` `llm.js:391-394`）。供应商（credential）同理，上游是 `GET/POST /credentials`
   与 `PATCH|DELETE /credentials/{name}`（`llm-gateway.js:141`、`:161-164`）——**一个供应商 = 一条 credential**（1:1）。
 - **启停语义只有一个：模型的 `block` / `unblock`**。credential **没有**启停：`PATCH` body 里带 `enabled` 会被**当场拒**
   （`llm.js:515-520`，文案「LiteLLM credential 不支持启停；请删除 credential 或管理其模型」，`details.field='enabled'`）。
-  读侧的 `enabled` 也不是本站的列，而是从上游封禁位**推出来的**：`enabled = !(model_info.blocked === true)`（`llm.js:138-140`、`:258`）。
+  读侧的 `enabled` 也不是本站的列，而是从上游封禁位**推出来的**：`enabled = !(model_info.blocked === true)`（`llm.js:167-169`、`:356`）。
 - **改 FDE 可用模型范（白名单）不走本节**：那是 per-FDE 虚拟 key 的白名单，口径是「`/key/update` 扩名单，
   **不重铸 key**」（§4.9 末段的 #289/#296 对账链）。本节的写面只动 credential / deployment，**不碰 key**。
 
@@ -2953,26 +2953,26 @@ SELECT fde_id FROM fde_llm_bindings
 | `POST /api/admin/llm/models/:id/unblock` | **不读 body** | `200 { model_id, enabled: true }` | `POST /model/unblock`（body `{model_id}`）|
 
 **路径参数的身份（容易误读）**：`:id` 在供应商两条上是 **credential 名**（不是 UUID），在模型三条上是上游的
-`model_info.id`（`llm.js:142-144`）。两者都只过 `decodeURIComponent`（`http.js:2027`、`:2059`、`:2084`），
+`model_info.id`（`llm.js:171-173`）。两者都只过 `decodeURIComponent`（`http.js:2027`、`:2059`、`:2084`），
 **不校形状**；查不到时本站**不兜**（只有「给了简写 `base_url` / `api_key` 但没给 `credential_values`」那一支会先查一次现状并给 `404`，`llm.js:545-554`），
 其余全部原样交给上游，由上游的错误经 `LlmGatewayError` 映射成 `llm_gateway_error` 且**状态码原样透传**
 （`http.js:1092-1094`，所以上游回 401/403/404/5xx 就是那个数，不是恒 5xx）。
 
-**`provider` 对象的键（逐字，`toProvider`，`llm.js:265-278`）七键**：`id`（= credential 名）、`name`
+**`provider` 对象的键（逐字，`toProvider`，`llm.js:366-379`）七键**：`id`（= credential 名）、`name`
 （`credential_info.display_name ?? credential_info.name ?? 名`）、`base_url`（`credential_values.api_base ??
 .base_url ?? ''`）、`api_format`、`credential_info`、`credential_values`、`models`。⚠ 三件事：
 
-1. **`api_format` 是本站写死的字面量 `'openai'`**（`llm.js:273`），**不是从上游读的**——它只是 DTO 形状的一部分，
+1. **`api_format` 是本站写死的字面量 `'openai'`**（`llm.js:374`），**不是从上游读的**——它只是 DTO 形状的一部分，
    不得当成「本站支持多种 API 格式」的契约（历史上它是本地表 `llm_providers.api_format` 的残留形状，该表已退役，见
    [`../data/model.md`](../data/model.md) 的退役标注）。
-2. **写面的 `models` 恒为 `[]`**（`toProviderMutationResult` 传的就是空数组，`llm.js:280-288`）：POST/PATCH 的响应**不**
+2. **写面的 `models` 恒为 `[]`**（`toProviderMutationResult` 传的就是空数组，`llm.js:381-389`）：POST/PATCH 的响应**不**
    顺带返回模型列表，前端改完必须重拉一次 GET。只有 `GET /api/admin/llm/providers` 会给真列表（§0.1 已登记那条）。
 3. **`credential_info` / `credential_values` 是上游对象的脱敏透传**：只对键名形如 `api_key`/`master_key` 的字符串做
-   `maskKey`（`sk-...<后 4 位>`，短于 8 字符 ⇒ `***`；`llm.js:45-48`、`:98-105`），**其余键原样回显**。⇒ 上游改了这两个
+   `maskKey`（`sk-...<后 4 位>`，短于 8 字符 ⇒ `***`；`llm.js:75-78`、`:127-134`），**其余键原样回显**。⇒ 上游改了这两个
    字典里的键名，响应也会跟着变；前端**不得依赖其内部键集**（除本站明确读的 `api_base` / `api_key`）。
    响应**永不回显密钥明文**。
 
-**`POST` 的字段归一（`createProvider`，`llm.js:389-410`）**：名字取 `credential_name ?? name`，trim 后为空 ⇒
+**`POST` 的字段归一（`createProvider`，`llm.js:490-511`）**：名字取 `credential_name ?? name`，trim 后为空 ⇒
 `400 validation_failed` + `details.field='name'`（**`details.field` 是 `name`，不是 `credential_name`**）。没给 `credential_info` 时本站**代填**
 `{ credential_name: <trim 后的名>, description: <input.description ?? 名> }`；`base_url` / `api_key` **不是独立列**，而是分别写进
 `credential_values.api_base` / `credential_values.api_key`（只在这两个键 `!== undefined` 时写，所以传 `null` 会真的把 `null` 发给上游）。
@@ -2989,7 +2989,7 @@ LiteLLM v1.103.2 `UpdateCredentialItem`（`litellm/models/credentials.py:34-38`�
 （含那次预检，`llm.js:525-531`）；**不静默忽略**（旧写法把 `credential_values: null` 当成「没给」，调用方拿到 `200` 而上游凭据根本没动）。
 
 **`DELETE` 的连带面与幂等**：本站**不预查**「还有没有模型挂在它下面」，也不查 `fde_llm_bindings` 引用；上游删 credential
-会连带改变模型目录（`llm.js:438-443` 的注释与缓存失效就是为此）。重复删第二次**不是本站幂等**：本站不兜「已删」，
+会连带改变模型目录（`llm.js:569-570` 的注释与缓存失效就是为此）。重复删第二次**不是本站幂等**：本站不兜「已删」，
 第 N 次的结果完全等上游回答（因此「删不存在的 ⇒ `204`」这说法**本站侧不成立**，不得写进前端）。
 
 **模型对象的键（逐字，`toModel`，`llm.js:330-364`）二十二键**：`id`、`provider_id`、`model_id`、`model_name`、`name`、`type`、
@@ -3013,12 +3013,12 @@ vs `name` 显示名）见上方 #296 那一段，`context_window` / `max_output_
 - `cache_pricing_configured` 仅当**两个** cache 价都是 `override` 或 `cost_map` 才为 `true` —— `fallback_input` **不算**，因为「按 input 全价计费」是静默算错钱，不是已配置。
 - ⚠ **custom pricing 一生效，该 deployment 的所有字段都不再查内置价目表**（网关实测：只设 `litellm_params.input_cost_per_token` 的 deployment，`model_info.output_cost_per_token` 仍显示价目表值，而真请求的 `cost_breakdown` 把 output 计成 `0`）。所以没显式设过的 input/output 读回是 `source='none'`、值 `null` —— **不是** `cost_map` 命中；`model_info` 里那个数只是展示残留，不是实际计费值。
 - ⚠ **开启 custom pricing 的判据不是门户管的那四个价**。LiteLLM 的 `use_custom_pricing_for_model` 看的是 `CustomPricingLiteLLMParams` **整组字段**（`input_cost_per_second`、`output_cost_per_second`、`input_cost_per_audio_token`、`tiered_pricing` …），所以按秒/按音频 token 计价的模型同样已进入 custom pricing，其价目表费率一并失效。网关把显式覆盖的字段汇总在 `model_info.pricing_overrides`（实测：只设 input 的探针回 `['input_cost_per_token']`，纯价目表命中的模型回 `[]`）⇒ 门户把 **非空**的 `pricing_overrides` 当作 custom pricing 生效，`pricing_source` 因此报 `override`。
-- `available = !model_info.blocked && pricing_configured && cache_pricing_configured` —— **四价齐全才可用**。定价不全的模型仍可创建、保存（草稿态；cache-only 也算这一类），但 `validateSlotModel()` 对每个槽位都拒：`400 validation_failed` + `details.field=<槽位>`（`llm.js:1931-1934`，管理员开户与 FDE 自助改配两条入口都经过它），管理台把它从槽位下拉里去掉并打徽标；而**存量**绑定照旧可跑，只告警（下次保存配置/改绑才会被拒）。
+- `available = !model_info.blocked && pricing_configured && cache_pricing_configured` —— **四价齐全才可用**。定价不全的模型仍可创建、保存（草稿态；cache-only 也算这一类），但 `validateSlotModel()` 对每个槽位都拒：`400 validation_failed` + `details.field=<槽位>`（`llm.js:1959-1962`，管理员开户与 FDE 自助改配两条入口都经过它），管理台把它从槽位下拉里去掉并打徽标；而**存量**绑定照旧可跑，只告警（下次保存配置/改绑才会被拒）。
 - ⚠ **前端依赖的回填口径**：编辑弹窗里某字段**只有在它自己的 `pricing_sources[field]` 是 `override` 时**才回填 —— 回填 `cost_map` 或 `fallback_input` 的值等于把当日价目表冻结成显式覆盖值。
 ⚠ **`model_id` 是 `id` 的重复别名**（同一个 `modelId(model)` 产物），不是另一个字段；`litellm_params` / `model_info` 同样是
 **上游字典的脱敏透传**（前端不得当本站契约读，除本站明确用的 `model_info.blocked` / `context_window` / `max_output_tokens` 等）。
-⚠ **`type` 是推导值**（`modelType`，`llm.js:119-129`）：先看上游 `model_info.type` / `model_type` / `metadata.type` / `metadata.model_type`
-是否在**七值名单** `text` / `embedding` / `vision` / `rerank` / `audio-tts` / `audio-stt` / `image-gen`（`llm.js:10`）里，否则按
+⚠ **`type` 是推导值**（`modelType`，`llm.js:148-158`）：先看上游 `model_info.type` / `model_type` / `metadata.type` / `metadata.model_type`
+是否在**七值名单** `text` / `embedding` / `vision` / `rerank` / `audio-tts` / `audio-stt` / `image-gen`（`llm.js:11`）里，否则按
 `mode` 推（`embedding` / `image_generation` / `rerank`），**都不中 ⇒ `text`**。⚠ **读侧七值 ≠ 写侧四值**：本节上面的
 `PATCH` 表只接受 `text` / `embedding` / `rerank` / `vision`，`audio-tts` / `audio-stt` / `image-gen` **写不进去**（只能从上游读出来）。
 
