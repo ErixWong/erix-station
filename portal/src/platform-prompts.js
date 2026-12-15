@@ -638,8 +638,9 @@ export async function resolveEnginePrompts({ pool, locale, log = console } = {})
     }
     const resolved = resolveFromRow(row, {});
     const put = (target, key, value) => {
-      // `NOT NULL DEFAULT ''` ⇒ 未配置是空串；只收非空键，空串一律不进下发对象。
-      if (typeof value === 'string' && value !== '') target[key] = renderLanguageToken(value, locale);
+      // `NOT NULL DEFAULT ''` ⇒ 未配置是空串；只收「trim 后非空」的键（issue #1182 缺陷 1(b)：
+      //   防手工 `UPDATE` 塞进来的空白串——写侧闸已拦，但读侧要自洽，否则空白串下发下去照样打死 run）。
+      if (typeof value === 'string' && value.trim() !== '') target[key] = renderLanguageToken(value, locale);
     };
     const judge = {};
     put(judge, 'system', resolved.engineJudgePromptSystem);
@@ -791,6 +792,12 @@ function cleanTextField(fieldKey, body) {
   }
   if (typeof value !== 'string') {
     fail('text', 'text 必须是字符串（不接受数字 / 对象 / null）', { max_bytes: spec.maxBytes }, 'text must be a string (numbers / objects / null are not accepted)');
+  }
+  // issue #1182 缺陷 1：只含空白的文本（`"   "` / `"\n"`）能过「是字符串 + 不超字节」，但下游
+  //   erix-agent（orchestrator / assembly-validators）与 `collectSummarizerPromptProblems` 都按
+  //   `value.trim() === ''` 拒 ⇒ 保存它会让后续每个 run 在启动期抛错。写侧当场 400，`""` 仍合法（= 跟随内置）。
+  if (value !== '' && value.trim() === '') {
+    fail('text', 'text 不能是只含空白的文本（`""` = 跟随内置；要去掉空白请改传 `""`）', { max_bytes: spec.maxBytes }, 'text must not be whitespace-only (pass `""` to follow the built-in)');
   }
   const bytes = utf8Bytes(value);
   if (spec.maxBytes !== null && bytes > spec.maxBytes) {

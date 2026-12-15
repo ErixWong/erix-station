@@ -4206,7 +4206,7 @@ Content-Type: application/json
 | HTTP | Body | When |
 |---|---|---|
 | `200` | **the full GET DTO** (from `RETURNING` ⇒ what comes back is the stored copy, the input is not echoed) + `materializeEnqueued: <count>` | the save succeeded |
-| `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` is not a string / the key is absent / `null` / out of bounds ⇒ **nothing is persisted** |
+| `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` is not a string / the key is absent / `null` / **whitespace-only** (trims to empty but is not `""`) / out of bounds ⇒ **nothing is persisted** (#1182: a whitespace-only value would otherwise save and make every later run fail at start-up, because the engine and the summarizer-knob validators reject `value.trim() === ''`) |
 | `400` | `validation_failed` + `details={field:'body'}` | the request body is not a JSON object (`"just a string"`, `42`, `[]`)|
 | `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_tokens, render_limit_tokens}` | **injected body over the token limit**: `override || template` > `render_limit_tokens` (16384 tokens) ⇒ **not one write statement is issued** |
 | `403` | `forbidden` | not an administrator |
@@ -4216,6 +4216,12 @@ Content-Type: application/json
 
 ⚠ **No new error code**: every failure in this section is one of the existing `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited` (`details.field` is what says which cell).
+
+**Whitespace-only text is rejected (#1182)**: a `text` whose `trim()` is empty but that is not `""` (e.g. `"   "`, `"\n"`)
+returns `400 validation_failed` with `details={field:'text', max_bytes}` and **not one write statement is issued** — such a
+value passes "is a string + within the byte cap" but every downstream validator (`erix-agent` orchestrator / assembly-validators,
+and `runner/lib/compact-knobs.js` `collectSummarizerPromptProblems`) rejects `value.trim() === ''`, so persisting it would make
+every later run throw at start-up. `""` stays legal (it means "follow the built-in").
 
 **Rate limiting (#664)**: each of the three `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
 the read-only `GET /api/admin/prompts` **is not rate limited**. What is limited is **successful saves** (`createRateLimiter` has only

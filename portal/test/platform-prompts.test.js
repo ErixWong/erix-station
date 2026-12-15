@@ -53,7 +53,7 @@ import {
   COACH_JUDGE_PROMPT_MAX_BYTES, ENGINE_PROMPT_FIELD_MAX_BYTES, readCoachJudgePrompt,
   toPlatformPromptsDto,
   getPlatformPrompts, readTimeoutMs, resolveEffectiveAgentsMd, resolveEffectiveTitlePrompt,
-  resolveFromRow, updatePlatformPrompts,
+  resolveFromRow, updatePlatformPrompts, resolveEnginePrompts,
 } from '../src/platform-prompts.js';
 import { JUDGE_SYSTEM_PROMPT } from '../src/coach-judge.js';
 
@@ -2229,3 +2229,49 @@ test('#261215-01E8 HTTP：七个新端点各 400（超 2000）/ 200（写入后 
     await s.close();
   }
 });
+
+// ==== issue #1182 缺陷 1：只含空白的文本不能保存，也不得下发 ====
+test('#1182-B1a 写侧：PUT "   " / "\n" ⇒ 400 validation_failed（details.field=text）且一条写语句都不发；"" 仍合法', async () => {
+  for (const [label, blank] of [['空格', '   '], ['换行', '\n'], ['混合空白', ' \t\n ']]) {
+    const pool = new PromptsFakePool({ row: { agents_md_override: '', title_prompt: '旧' } });
+    let err = null;
+    try {
+      await updatePlatformPrompts({ pool, field: 'titlePrompt', text: blank, actorId: ACTOR });
+    } catch (caught) {
+      err = caught;
+    }
+    assert.ok(err, `${label}：只含空白必须被拒`);
+    assert.equal(err.code, 'validation_failed', `${label}：复用既有错误码`);
+    assert.equal(err.details.field, 'text', `${label}：details.field 必须是 text`);
+    assert.equal(pool.statements.length, 0, `${label}：一条语句都不该发（不落库）`);
+    assert.equal(pool.row.title_prompt, '旧', `${label}：旧值仍在`);
+  }
+  // `""` 仍是合法值（= 跟随内置）：空白闸不能误伤空串。
+  const emptyPool = new PromptsFakePool();
+  const ok = await updatePlatformPrompts({ pool: emptyPool, field: 'titlePrompt', text: '', actorId: ACTOR });
+  assert.equal(ok.prompts.titlePrompt.isDefault, true, '"" 仍是合法的「跟随内置」值');
+});
+
+test('#1182-B1b 读侧 resolveEnginePrompts：空白串值不下发（防手工 UPDATE 绕过写侧闸）', async () => {
+  const log = { debug() {}, info() {}, warn() {}, error() {} };
+  // 部分空白：只保留 trim 后非空的那格。
+  const mixedPool = new PromptsFakePool({
+    row: {
+      agents_md_override: '', title_prompt: '',
+      engine_judge_prompt_system: '   ',
+      engine_judge_prompt_intro: '真实值',
+      summarizer_prompt_system: '\n\t',
+    },
+  });
+  assert.deepEqual(
+    await resolveEnginePrompts({ pool: mixedPool, locale: null, log }),
+    { judge: { intro: '真实值' } },
+    '空白串键被剔除，真实值保留，summarizer 全空 ⇒ 该组不出现',
+  );
+  // 全空白 ⇒ {}（与「未配置」逐字节同形）。
+  const allBlankPool = new PromptsFakePool({
+    row: { engine_judge_prompt_system: ' ', summarizer_prompt_guide: '  \n  ' },
+  });
+  assert.deepEqual(await resolveEnginePrompts({ pool: allBlankPool, locale: null, log }), {}, '全空白 ⇒ {}');
+});
+

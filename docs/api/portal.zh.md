@@ -4199,7 +4199,7 @@ Content-Type: application/json
 | HTTP | 体 | 何时 |
 |---|---|---|
 | `200` | **完整 GET DTO**（出自 `RETURNING` ⇒ 回的是落库那份，不回显输入）+ `materializeEnqueued: <条数>` | 保存成功 |
-| `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` 不是字符串 / 键缺席 / `null` / 越界 ⇒ **不落库** |
+| `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` 不是字符串 / 键缺席 / `null` / **只含空白**（trim 后为空但不是 `""`）/ 越界 ⇒ **不落库**（#1182：这种值本可以保存下去、却让后续每个 run 启动期报错，因为引擎与摘要器旋钮的校验都拒 `value.trim() === ''`）|
 | `400` | `validation_failed` + `details={field:'body'}` | 请求体不是 JSON 对象（`"just a string"`、`42`、`[]`）|
 | `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_tokens, render_limit_tokens}` | **注入正文超 token 上限**：`override || 模板` > `render_limit_tokens`（16384 tokens）⇒ **一条写语句都不发** |
 | `403` | `forbidden` | 非管理员 |
@@ -4209,6 +4209,11 @@ Content-Type: application/json
 
 ⚠ **不新增错误码**：这一节的全部失败都是既有的 `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited`（`details.field` 负责说清是哪一格）。
+
+**只含空白的 `text` 被拒（#1182）**：`trim()` 后为空但不是 `""` 的 `text`（如 `"   "`、`"\n"`）返回
+`400 validation_failed` 且 `details={field:'text', max_bytes}`、**一条写语句都不发**——这种值能过「是字符串 + 不超字节」，
+但下游每个校验（`erix-agent` orchestrator / assembly-validators，以及 `runner/lib/compact-knobs.js` 的 `collectSummarizerPromptProblems`）
+都按 `value.trim() === ''` 拒，落库会让后续每个 run 在启动期抛错。`""` 仍合法（= 跟随内置）。
 
 **限流（#664）**：三条 `PUT` 各挂一个 `createRateLimiter`（口径照登录 / `mailtest` / `tls*`）；
 只读的那条 `GET /api/admin/prompts` **不限流**。限的是**成功保存**（`createRateLimiter` 只有

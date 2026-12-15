@@ -45,16 +45,11 @@ test('#1177B-worker-3 context 三元展开 summarizerPrompt，且带 typeof 守�
 });
 
 test('#1177B-worker-4 派生量只在非空纯对象时非 undefined（未配置 ⇒ 两键都不出现）', () => {
-  assert.match(src, /const engineJudgePrompt = enginePromptsIn && nonEmptyPlainObj\(enginePromptsIn\.judge\)/,
-    'engineJudgePrompt 只在 judge 是非空纯对象时才非 undefined');
-  assert.match(src, /const engineSummarizerPrompt = enginePromptsIn && nonEmptyPlainObj\(enginePromptsIn\.summarizer\)/,
-    'engineSummarizerPrompt 只在 summarizer 是非空纯对象时才非 undefined');
-  // 复刻 worker 里的判据，钉「空对象 / 数组 / 非对象 ⇒ undefined ⇒ 键不出现」。
-  const nonEmptyPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-    && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
-    && Object.keys(v).length > 0;
-  assert.equal(nonEmptyPlainObj({ system: 'x' }), true);
-  for (const bad of [{}, [], 'x', 0, null, undefined]) {
-    assert.equal(nonEmptyPlainObj(bad), false, `${JSON.stringify(bad)} 不该被判为非空纯对象`);
-  }
+  // #1182 缺陷 1(c)：派生改走 `pruneBlankPromptKeys`（非字符串 / trim 后为空的键被剔，剔完为空 ⇒ undefined
+  //   ⇒ 键不出现，与「未配置 / 旧 portal」同形）；这里只钉 worker 确实接了它（形状锁）。
+  //   `pruneBlankPromptKeys` 自身的判据由 runner/test/engine-prompts-clean.test.js 直接单测，不再本地复刻。
+  assert.match(src, /const engineJudgePrompt = pruneBlankPromptKeys\(enginePromptsIn\?\.judge\)/,
+    'engineJudgePrompt 由 pruneBlankPromptKeys 从 judge 派生（剔空白键，剔完为空 ⇒ undefined）');
+  assert.match(src, /const engineSummarizerPrompt = pruneBlankPromptKeys\(enginePromptsIn\?\.summarizer\)/,
+    'engineSummarizerPrompt 由 pruneBlankPromptKeys 从 summarizer 派生');
 });
