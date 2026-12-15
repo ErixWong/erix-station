@@ -32,6 +32,33 @@ function composeDefaults(text, key) {
   return out;
 }
 
+/**
+ * **只算真正的挂载行**（`- ${VAR:-默认}:<容器路径>[:ro]`），注释里写的示例表达式不算。
+ *
+ * 为什么不能只看整份原文（#1198 评审实测出的两个洞）：
+ *   1. 把只读侧那一处改成 `${VAR:?required}`（无默认值）后，全文件扫描仍能在写方命中一次
+ *      ⇒ 去重后只剩一个值 ⇒ 旧断言全绿，而写方与读方已经指向不同目录；
+ *   2. 两处真挂载都改成别的目录、只在**注释**里留一份正确表达式，旧断言同样全绿。
+ * 所以这里按行判定：跳过注释行，只认形如 `- ${VAR:-…}:` 的挂载行，并把"用了该变量但不是
+ * `${VAR:-…}:` 形态"（如 `${VAR:?…}`、裸 `${VAR}`）也收进来当违规证据。
+ *
+ * @returns {{defaults: string[], wrongShape: string[]}}
+ */
+function composeMountLines(text, key) {
+  const shape = new RegExp('^\\$\\{' + key + ':-([^}]*)\\}:');
+  const defaults = [];
+  const wrongShape = [];
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#') || !line.startsWith('- ')) continue;
+    const body = line.slice(2).trim();
+    const m = shape.exec(body);
+    if (m) { defaults.push(m[1]); continue; }
+    if (body.includes('${' + key)) wrongShape.push(line);
+  }
+  return { defaults, wrongShape };
+}
+
 /** 取 `.env.example` 里 `KEY=值` 的字面值（要求该行存在，返回其值；`#KEY=` 注释行不算）。 */
 function envExampleValue(text, key) {
   const m = new RegExp('^' + key + '=(.*)$', 'm').exec(text);
@@ -39,7 +66,15 @@ function envExampleValue(text, key) {
   return m[1];
 }
 
-test('#1197 compose 里三个 WRITABLE 宿主目录的插值缺省必须是 /docker/<服务键>/ 下的字面值', () => {
+// 每个变量在 compose 里**必须出现的挂载行数**（写方 + 只读方）：少一处 = 有一处不再走这个变量，
+// 多一处 = 新增了挂载点却没进这条判据。#1198 评审：只断言"值相等"会被注释与 `${VAR:?}` 形态绕过。
+const EXPECTED_MOUNT_LINES = {
+  TRAEFIK_DYNAMIC_DIR_HOST: 2,   // portal 写方 + station-edge 只读方
+  FIREWALL_RULES_DIR_HOST: 1,    // 只挂给 portal（reconciler 单一写方）
+  ERIX_ARTIFACTS_ROOT_HOST: 1,   // 只挂给 portal（产物卷）
+};
+
+test('#1198 compose 里三个 WRITABLE 宿主目录的插值缺省必须是 /docker/<服务键>/ 下的字面值', () => {
   const compose = fs.readFileSync(COMPOSE, 'utf8');
   const problems = [];
   for (const [key, expected] of Object.entries(EXPECTED)) {
@@ -52,15 +87,33 @@ test('#1197 compose 里三个 WRITABLE 宿主目录的插值缺省必须是 /doc
   assert.deepEqual(problems, [], problems.join('\n  '));
 });
 
-test('#1197 portal 写方与 edge 只读方必须指向同一个 dynamic 宿主目录（只改一处会让读写分叉）', () => {
+test('#1198 挂载行数量与形态：读写两侧必须都走 `${VAR:-默认}:` 形态，注释不算', () => {
   const compose = fs.readFileSync(COMPOSE, 'utf8');
-  const defs = [...new Set(composeDefaults(compose, 'TRAEFIK_DYNAMIC_DIR_HOST'))];
+  const problems = [];
+  for (const [key, expectedLines] of Object.entries(EXPECTED_MOUNT_LINES)) {
+    const { defaults, wrongShape } = composeMountLines(compose, key);
+    if (wrongShape.length > 0) {
+      problems.push(`${key} 有挂载行用了非 \${${key}:-默认}: 的形态（\${VAR:?…} 或裸 \${${key}} ⇒ 读写分叉或换目录）:\n    ${wrongShape.join('\n    ')}`);
+    }
+    if (defaults.length !== expectedLines) {
+      problems.push(`${key} 的挂载行数 = ${defaults.length}，期望 ${expectedLines} 行（写方 + 只读方都在内；少一行 = 那个挂载点不再走本变量）`);
+    }
+    for (const def of defaults) {
+      if (def !== EXPECTED[key]) problems.push(`${key} 挂载行缺省 = ${JSON.stringify(def)}，期望 ${JSON.stringify(EXPECTED[key])}`);
+    }
+  }
+  assert.deepEqual(problems, [], problems.join('\n  '));
+});
+
+test('#1198 portal 写方与 edge 只读方必须指向同一个 dynamic 宿主目录（只改一处会让读写分叉）', () => {
+  const compose = fs.readFileSync(COMPOSE, 'utf8');
+  const defs = [...new Set(composeMountLines(compose, 'TRAEFIK_DYNAMIC_DIR_HOST').defaults)];
   assert.equal(defs.length, 1,
     `dynamic 宿主目录在 compose 里出现多个不同缺省 ⇒ 写方/读方指向不同目录：${defs.join(' vs ')}`);
   assert.equal(defs[0], '/docker/station-edge/dynamic');
 });
 
-test('#1197 .env.example 里这三个变量必须存在且等于同一批字面值', () => {
+test('#1198 .env.example 里这三个变量必须存在且等于同一批字面值', () => {
   const env = fs.readFileSync(ENV_EXAMPLE, 'utf8');
   for (const [key, expected] of Object.entries(EXPECTED)) {
     assert.equal(envExampleValue(env, key), expected,
@@ -68,7 +121,7 @@ test('#1197 .env.example 里这三个变量必须存在且等于同一批字面�
   }
 });
 
-test('#1197 这三个宿主路径在 compose 与 .env.example 里都不许出现 /srv（/srv 命名空间已废除）', () => {
+test('#1198 这三个宿主路径在 compose 与 .env.example 里都不许出现 /srv（/srv 命名空间已废除）', () => {
   const compose = fs.readFileSync(COMPOSE, 'utf8');
   const env = fs.readFileSync(ENV_EXAMPLE, 'utf8');
   const problems = [];
@@ -82,11 +135,11 @@ test('#1197 这三个宿主路径在 compose 与 .env.example 里都不许出现
   assert.deepEqual(problems, [], problems.join('\n  '));
 });
 
-test('#1163/#1197 station-firewall.path 的 PathModified 必须等于 FIREWALL_RULES_DIR_HOST 缺省 + /rules.v4', () => {
+test('#1198/#1163 station-firewall.path 的 PathModified 必须等于 FIREWALL_RULES_DIR_HOST 缺省 + /rules.v4', () => {
   const compose = fs.readFileSync(COMPOSE, 'utf8');
   const unit = fs.readFileSync(FW_PATH_UNIT, 'utf8');
-  const defs = composeDefaults(compose, 'FIREWALL_RULES_DIR_HOST');
-  assert.equal(defs.length, 1, `compose 里 FIREWALL_RULES_DIR_HOST 应只有一处插值默认，实到 ${defs.length} 处`);
+  const defs = composeMountLines(compose, 'FIREWALL_RULES_DIR_HOST').defaults;
+  assert.equal(defs.length, EXPECTED_MOUNT_LINES.FIREWALL_RULES_DIR_HOST, `compose 里 FIREWALL_RULES_DIR_HOST 的挂载行应为 ${EXPECTED_MOUNT_LINES.FIREWALL_RULES_DIR_HOST} 行，实到 ${defs.length} 行`);
   const expectedPath = defs[0] + '/rules.v4';
   const m = /^PathModified=(.*)$/m.exec(unit);
   assert.ok(m, 'deploy/firewall/station-firewall.path 里必须有 PathModified= 行');
