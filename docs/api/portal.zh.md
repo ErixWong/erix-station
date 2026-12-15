@@ -4171,6 +4171,8 @@ GET DTO 在 `titlePrompt` / `coachJudgePrompt` 旁边带两个**分组对象**�
 
 每一格由自己的 `PUT` 端点写（上面标题里的七个 slug），请求体 `{text}` 与 `title-prompt` 逐字一样；`""` = 跟随内置，超 `ENGINE_PROMPT_FIELD_MAX_BYTES`（2000）字节 ⇒ `400 validation_failed` 且 `details={field:'text', max_bytes:2000}`、**一格不落库**——与 `title` / `coach-judge` 超限同形。七格共用**同一条**写路径（那条 `FOR UPDATE → 写 → 审计` 的单条语句，见 §4.19-2/P8）；都不物化，故 `materializeEnqueued` 恒 `0`。把这些值下发进引擎（ticket / agentd / worker）在**第三片 B**；本片只建格子与读写侧。
 
+**管理台本身（#1177 片 D，就是这一页）**：面板渲染**十格**可编辑——上面那三条 portal 自己的，加上这七格——并按各自标题分组（引擎判官 5 段 / 摘要器 2 段）。因为 `defaultText` 是 `null`，这七格**不给「填入默认值」按钮**（给了就是谎称 portal 知道引擎内置长什么样）；取而代之的是一句「跟随引擎内置」，而空串仍是唯一确定的「跟随」信号——`null` 与 `""` 是两件事，界面把它们分开说。每格都保留实时字节计数与超限提示，且服务端仍是那道闸：`400` 只把那一格的输入框标红，草稿仍可改。保存往那一格自己的 slug 发 `{"text": …}`，并用响应 DTO 回填草稿；七格都不物化 ⇒ 面板对它们**不显示** `materializeEnqueued` 那一行（在那里说「已保存，但物化未通知」就是谎话）。面板只提「正文里可以写 `{{language}}`」，自己不展开它——替换发生在认领那一刻（见下面 `{{language}}` 那一小节：`zh-CN` ⇒ 中文、`en` ⇒ English、没设语言 ⇒ 跟随用户消息的语言）。
+
 ##### `{{language}}` 占位符（#1177 片 A，`portal/src/language-token.js`）
 
 任何可配提示词正文都能写一个字面占位符 `{{language}}`；渲染时按**当前用户 / 属主的账号语言**替换成一句话。三档替换值（`languageDisplayName`，严格白名单，脏值 / `null` 绝不瞎猜）：

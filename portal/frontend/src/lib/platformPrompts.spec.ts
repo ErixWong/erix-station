@@ -12,7 +12,12 @@ import { describe, expect, it } from 'vitest';
 import {
   PLATFORM_PROMPTS_PATH,
   READONLY_PROMPT_KEYS,
+  ENGINE_PROMPT_FIELD_KEYS,
+  LEGACY_PROMPT_FIELD_KEYS,
+  PROMPT_FIELD_KEYS,
+  LANGUAGE_PLACEHOLDER_TOKEN,
   buildPromptPayload,
+  enginePromptBlockOf,
   materializeNoticeOf,
   normalizePlatformPrompts,
   platformPromptPath,
@@ -326,5 +331,124 @@ describe('#1162 coachJudgePrompt 归一化（形状同 titlePrompt，旧后端�
   it('缺格（旧后端没这键）⇒ 跟随内置、不抛（逐键取值的白名单语义）', () => {
     const miss = normalizePlatformPrompts({ ...DTO, coachJudgePrompt: undefined });
     expect(miss.coachJudgePrompt).toEqual({ text: '', isDefault: true, maxBytes: null, bytes: 0, defaultText: '' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issue #1177 片 D：引擎 judge 5 段 + 摘要器 2 段的归一化与端点映射。
+// 为什么单独一档：这 7 格在 GET DTO 里住在**两个分组对象**里，写侧却是 7 个独立端点，
+// 而 `defaultText` 现契约**恒 null**（内置全文在 erix-agent 依赖里，portal 不复制第二份）。
+// 「null 不许塌成 `\'\'`」是界面那句「跟随引擎内置」成立的前提，只能在纯函数层钉住。
+// ---------------------------------------------------------------------------
+
+/** 引擎两组的契约形状（每格 `defaultText: null`、上限 2000 字节）。 */
+function engineGroups(over: Record<string, string> = {}) {
+  const cell = (field: string) => {
+    const text = over[field] ?? '';
+    return { text, isDefault: text === '', defaultText: null, maxBytes: 2000, bytes: utf8ByteLength(text) };
+  };
+  return {
+    engineJudgePrompt: {
+      system: cell('engineJudgePromptSystem'),
+      intro: cell('engineJudgePromptIntro'),
+      instruction: cell('engineJudgePromptInstruction'),
+      direction: cell('engineJudgePromptDirection'),
+      appendix: cell('engineJudgePromptAppendix'),
+    },
+    summarizerPrompt: {
+      system: cell('summarizerPromptSystem'),
+      promptGuide: cell('summarizerPromptGuide'),
+    },
+  };
+}
+
+describe('#1177 引擎 7 格归一化（分组对象 ⇒ 逐格可用，漏键/脏形状不炸）', () => {
+  it('完整两组逐格可用：文本、isDefault、上限照契约带出', () => {
+    const got = normalizePlatformPrompts({ ...DTO, ...engineGroups({ engineJudgePromptSystem: '只许判定，不许动手' }) });
+    expect(got.engineJudgePrompt.system.text).toBe('只许判定，不许动手');
+    expect(got.engineJudgePrompt.system.isDefault).toBe(false);
+    expect(got.engineJudgePrompt.system.maxBytes).toBe(2000);
+    expect(got.engineJudgePrompt.intro).toEqual({ text: '', isDefault: true, defaultText: null, maxBytes: 2000, bytes: 0 });
+    expect(got.summarizerPrompt.promptGuide.text).toBe('');
+  });
+
+  it('`defaultText` 恒 null：缺键、null、脏形状（数字/数组/空串之外的怪形状）都不许塌成 `\'\'`', () => {
+    const dirty = normalizePlatformPrompts({
+      ...DTO,
+      engineJudgePrompt: {
+        system: { text: 'x', isDefault: false, defaultText: 123, maxBytes: 2000, bytes: 1 },
+        intro: { text: '', isDefault: true, defaultText: ['a'], maxBytes: 2000, bytes: 0 },
+        // instruction / direction / appendix 整格缺失
+      },
+      summarizerPrompt: { system: null, promptGuide: '不是对象' },
+    });
+    expect(dirty.engineJudgePrompt.system.defaultText).toBeNull();
+    expect(dirty.engineJudgePrompt.intro.defaultText).toBeNull();
+    expect(dirty.engineJudgePrompt.instruction).toEqual({ text: '', isDefault: true, defaultText: null, maxBytes: null, bytes: 0 });
+    expect(dirty.summarizerPrompt.system.defaultText).toBeNull();
+    expect(dirty.summarizerPrompt.promptGuide.defaultText).toBeNull();
+    // 脏的那一格自身的其余位照归一（不连带整页崩）
+    expect(dirty.engineJudgePrompt.system.text).toBe('x');
+    expect(dirty.engineJudgePrompt.system.isDefault).toBe(false);
+  });
+
+  it('将来后端真给出内置全文 ⇒ 原样带出（类型本就是 `string | null`，不必改）', () => {
+    const got = normalizePlatformPrompts({
+      ...DTO,
+      engineJudgePrompt: { ...engineGroups().engineJudgePrompt, system: { text: '', isDefault: true, defaultText: 'ENGINE-BUILT-IN-SYSTEM', maxBytes: 2000, bytes: 0 } },
+    });
+    expect(got.engineJudgePrompt.system.defaultText).toBe('ENGINE-BUILT-IN-SYSTEM');
+  });
+
+  it('两组整个缺失（旧后端）⇒ 七格都在且都是「跟随内置」，不抛', () => {
+    const got = normalizePlatformPrompts(DTO);
+    expect(Object.keys(got.engineJudgePrompt)).toEqual(['system', 'intro', 'instruction', 'direction', 'appendix']);
+    expect(Object.keys(got.summarizerPrompt)).toEqual(['system', 'promptGuide']);
+    expect(got.engineJudgePrompt.appendix).toEqual({ text: '', isDefault: true, defaultText: null, maxBytes: null, bytes: 0 });
+    expect(got.summarizerPrompt.system).toEqual({ text: '', isDefault: true, defaultText: null, maxBytes: null, bytes: 0 });
+    // 分组是数组 / 数字这种整块脏形状也不抛
+    expect(() => normalizePlatformPrompts({ ...DTO, engineJudgePrompt: [], summarizerPrompt: 7 })).not.toThrow();
+  });
+
+  it('enginePromptBlockOf：按字段键解分组槽位；非引擎键 ⇒ null（视图不抄第二份槽位表）', () => {
+    const got = normalizePlatformPrompts({ ...DTO, ...engineGroups({ summarizerPromptGuide: '按问题摘' }) });
+    expect(enginePromptBlockOf(got, 'summarizerPromptGuide')?.text).toBe('按问题摘');
+    expect(enginePromptBlockOf(got, 'engineJudgePromptAppendix')?.defaultText).toBeNull();
+    expect(enginePromptBlockOf(got, 'agentsMd')).toBeNull();
+    expect(enginePromptBlockOf(got, 'coachJudgePrompt')).toBeNull();
+  });
+});
+
+describe('#1177 字段名单与 7 个端点 URL', () => {
+  it('3 + 7 = 10 个字段键，无重复（少一格或多一格都会在这里红）', () => {
+    expect(LEGACY_PROMPT_FIELD_KEYS).toEqual(['agentsMd', 'titlePrompt', 'coachJudgePrompt']);
+    expect(ENGINE_PROMPT_FIELD_KEYS).toHaveLength(7);
+    expect(PROMPT_FIELD_KEYS).toEqual([...LEGACY_PROMPT_FIELD_KEYS, ...ENGINE_PROMPT_FIELD_KEYS]);
+    expect(new Set(PROMPT_FIELD_KEYS).size).toBe(10);
+  });
+
+  it('七个引擎 slug 逐条与后端 `http.js` 的路由一致（不是 camel→kebab 的机械换算）', () => {
+    expect(platformPromptPath('engineJudgePromptSystem')).toBe('/api/admin/prompts/engine-judge-system');
+    expect(platformPromptPath('engineJudgePromptIntro')).toBe('/api/admin/prompts/engine-judge-intro');
+    expect(platformPromptPath('engineJudgePromptInstruction')).toBe('/api/admin/prompts/engine-judge-instruction');
+    expect(platformPromptPath('engineJudgePromptDirection')).toBe('/api/admin/prompts/engine-judge-direction');
+    expect(platformPromptPath('engineJudgePromptAppendix')).toBe('/api/admin/prompts/engine-judge-appendix');
+    expect(platformPromptPath('summarizerPromptSystem')).toBe('/api/admin/prompts/summarizer-system');
+    expect(platformPromptPath('summarizerPromptGuide')).toBe('/api/admin/prompts/summarizer-prompt-guide');
+  });
+
+  it('七个引擎格都不涉物化 ⇒ 恒 `no_materialize`（对它们说「物化未通知」是撒谎）', () => {
+    for (const field of ENGINE_PROMPT_FIELD_KEYS) {
+      expect(materializeNoticeOf(field, 0)).toBe('no_materialize');
+      expect(materializeNoticeOf(field, 3)).toBe('no_materialize');
+      expect(materializeNoticeOf(field, null)).toBe('no_materialize');
+    }
+  });
+
+  it('`{{language}}` 字面与后端 `portal/src/language-token.js` 认的那一个逐字相同', () => {
+    const here = fileURLToPath(new URL('./', import.meta.url));
+    const backend = readFileSync(here + '../../../src/language-token.js', 'utf8');
+    expect(LANGUAGE_PLACEHOLDER_TOKEN).toBe('{{language}}');
+    expect(backend).toContain(`export const LANGUAGE_TOKEN = '${LANGUAGE_PLACEHOLDER_TOKEN}';`);
   });
 });

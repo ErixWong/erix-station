@@ -23,6 +23,9 @@ import {
   shortUuid,
   utf8ByteLength,
   draftDirtyOf,
+  enginePromptBlockOf,
+  LANGUAGE_PLACEHOLDER_TOKEN,
+  type EnginePromptFieldKey,
   type PlatformPrompts,
   type PromptFieldKey,
   type ReadonlyPromptKey,
@@ -41,10 +44,58 @@ const loadError = computed(() => admin.platformPromptsErr);
  * `bytes` 是"当前落库那份"的字节数：`agentsMd` 的 DTO 没给 `override` 自身的字节数，
  * 所以那一卡自己按 UTF-8 现算（与后端 `Buffer.byteLength` 同口径，见 lib 的 `utf8ByteLength`）。
  */
-const cards = computed(() => {
+/**
+ * 一张可编辑卡渲染要用的全部东西。`isEngine` / `fillableDefault` 是 #1177 片 D 加的：
+ * 引擎那 7 格的内置全文住在 `erix-agent` 里、portal 不复制 ⇒ 契约 `defaultText` 恒 `null`
+ * ⇒ `fillableDefault === null` 的卡**不给**「填入默认值」（给了就是谎称 portal 知道内置长什么样），
+ * 只说「跟随引擎内置」。将来后端真把全文带出来，按钮自动出现，不必改类型。
+ */
+interface PromptCardView {
+  field: PromptFieldKey;
+  text: string;
+  isDefault: boolean;
+  bytes: number;
+  maxBytes: number | null;
+  titleKey: string;
+  labelKey: string;
+  hintKey: string;
+  timingKey: string;
+  isEngine: boolean;
+  fillableDefault: string | null;
+}
+
+/**
+ * 引擎 7 格的卡元数据（标题 / 标签 / 说明 / **生效时机**，以及它落在哪个分组）。
+ * 顺序 = 渲染顺序。`group` 只是标题归属，不改变卡本身的形状。
+ */
+const ENGINE_CARD_META: Array<{
+  field: EnginePromptFieldKey;
+  group: 'engineJudge' | 'summarizer';
+  titleKey: string;
+  labelKey: string;
+  hintKey: string;
+  timingKey: string;
+}> = [
+  { field: 'engineJudgePromptSystem', group: 'engineJudge', titleKey: 'admin.prompts.cardEngineJudgeSystem', labelKey: 'admin.prompts.engineJudgeSystemLabel', hintKey: 'admin.prompts.engineJudgeSystemHint', timingKey: 'admin.prompts.timingEngineJudgeSystem' },
+  { field: 'engineJudgePromptIntro', group: 'engineJudge', titleKey: 'admin.prompts.cardEngineJudgeIntro', labelKey: 'admin.prompts.engineJudgeIntroLabel', hintKey: 'admin.prompts.engineJudgeIntroHint', timingKey: 'admin.prompts.timingEngineJudgeIntro' },
+  { field: 'engineJudgePromptInstruction', group: 'engineJudge', titleKey: 'admin.prompts.cardEngineJudgeInstruction', labelKey: 'admin.prompts.engineJudgeInstructionLabel', hintKey: 'admin.prompts.engineJudgeInstructionHint', timingKey: 'admin.prompts.timingEngineJudgeInstruction' },
+  { field: 'engineJudgePromptDirection', group: 'engineJudge', titleKey: 'admin.prompts.cardEngineJudgeDirection', labelKey: 'admin.prompts.engineJudgeDirectionLabel', hintKey: 'admin.prompts.engineJudgeDirectionHint', timingKey: 'admin.prompts.timingEngineJudgeDirection' },
+  { field: 'engineJudgePromptAppendix', group: 'engineJudge', titleKey: 'admin.prompts.cardEngineJudgeAppendix', labelKey: 'admin.prompts.engineJudgeAppendixLabel', hintKey: 'admin.prompts.engineJudgeAppendixHint', timingKey: 'admin.prompts.timingEngineJudgeAppendix' },
+  { field: 'summarizerPromptSystem', group: 'summarizer', titleKey: 'admin.prompts.cardSummarizerSystem', labelKey: 'admin.prompts.summarizerSystemLabel', hintKey: 'admin.prompts.summarizerSystemHint', timingKey: 'admin.prompts.timingSummarizerSystem' },
+  { field: 'summarizerPromptGuide', group: 'summarizer', titleKey: 'admin.prompts.cardSummarizerPromptGuide', labelKey: 'admin.prompts.summarizerGuideLabel', hintKey: 'admin.prompts.summarizerGuideHint', timingKey: 'admin.prompts.timingSummarizerPromptGuide' },
+];
+
+/** 页面分组：portal 自己发出的三条 / 引擎判官 5 段 / 摘要器 2 段。`introKey` 为空串 ⇒ 不渲染那句说明。 */
+const PROMPT_GROUPS: Array<{ key: string; titleKey: string; introKey: string; fields: readonly PromptFieldKey[] }> = [
+  { key: 'portal', titleKey: 'admin.prompts.portalGroupTitle', introKey: '', fields: ['agentsMd', 'titlePrompt', 'coachJudgePrompt'] },
+  { key: 'engineJudge', titleKey: 'admin.prompts.engineJudgeGroupTitle', introKey: 'admin.prompts.engineGroupIntro', fields: ENGINE_CARD_META.filter((m) => m.group === 'engineJudge').map((m) => m.field) },
+  { key: 'summarizer', titleKey: 'admin.prompts.summarizerGroupTitle', introKey: 'admin.prompts.summarizerGroupIntro', fields: ENGINE_CARD_META.filter((m) => m.group === 'summarizer').map((m) => m.field) },
+];
+
+const cards = computed<PromptCardView[]>(() => {
   const p = prompts.value;
   if (p === null) return [];
-  return [
+  const legacy: PromptCardView[] = [
     {
       field: 'agentsMd' as const,
       // 工单 261214-21（用户 2026-12-14 拍板）：**框里就是会被注入的那段文本**（`body`），
@@ -57,6 +108,9 @@ const cards = computed(() => {
       labelKey: 'admin.prompts.agentsMdLabel',
       hintKey: 'admin.prompts.agentsMdHint',
       timingKey: 'admin.prompts.timingAgentsMd',
+      isEngine: false,
+      // 这一卡的「填入默认值」走它自己的 `onFillDefault`（读 `defaultBody`），不走 `fillableDefault`。
+      fillableDefault: null,
     },
     {
       field: 'titlePrompt' as const,
@@ -68,6 +122,8 @@ const cards = computed(() => {
       labelKey: 'admin.prompts.titlePromptLabel',
       hintKey: 'admin.prompts.titlePromptHint',
       timingKey: 'admin.prompts.timingTitlePrompt',
+      isEngine: false,
+      fillableDefault: null,
     },
     {
       // #1162：教练判官的 system 提示词（第四格）——形状同 `titlePrompt`，不涉物化；输出契约不在这一格。
@@ -80,15 +136,60 @@ const cards = computed(() => {
       labelKey: 'admin.prompts.coachJudgeLabel',
       hintKey: 'admin.prompts.coachJudgeHint',
       timingKey: 'admin.prompts.timingCoachJudge',
+      isEngine: false,
+      fillableDefault: null,
     },
   ];
+  // 引擎 7 格：分组结构只在 lib 的 `enginePromptBlockOf` 里解一次，这里不抄第二份槽位表。
+  const engine: PromptCardView[] = ENGINE_CARD_META.map((meta) => {
+    const block = enginePromptBlockOf(p, meta.field);
+    const text = block?.text ?? '';
+    return {
+      field: meta.field,
+      text,
+      isDefault: block?.isDefault ?? true,
+      bytes: block?.bytes ?? utf8ByteLength(text),
+      maxBytes: block?.maxBytes ?? null,
+      titleKey: meta.titleKey,
+      labelKey: meta.labelKey,
+      hintKey: meta.hintKey,
+      timingKey: meta.timingKey,
+      isEngine: true,
+      fillableDefault: block?.defaultText ?? null,
+    };
+  });
+  return [...legacy, ...engine];
 });
 
-/** 文本框的一手值（DOM 永远是字符串）；换算与判据全在 lib（纯函数，见 `lib/platformPrompts.ts`）。 */
-/** 本页只有两格可编辑：平台提示词正文 + 改名提示词。 */
+/** 分组渲染：卡片按 `fields` 落到各自标题下；没加载到数据（`cards` 为空）⇒ 整片分组都不出现。 */
+const groups = computed(() => {
+  const list = cards.value;
+  if (list.length === 0) return [];
+  return PROMPT_GROUPS
+    .map((group) => ({
+      key: group.key,
+      titleKey: group.titleKey,
+      introKey: group.introKey,
+      items: list.filter((card) => (group.fields as readonly string[]).includes(card.field)),
+    }))
+    .filter((group) => group.items.length > 0);
+});
+
+/** 十格可编辑：portal 自己发出的 3 条 + 引擎覆写 7 格（#1177 片 D）。 */
 type EditablePromptField = PromptFieldKey;
 
-const drafts = ref<Record<EditablePromptField, string>>({ agentsMd: '', titlePrompt: '', coachJudgePrompt: '' });
+const drafts = ref<Record<EditablePromptField, string>>({
+  agentsMd: '',
+  titlePrompt: '',
+  coachJudgePrompt: '',
+  engineJudgePromptSystem: '',
+  engineJudgePromptIntro: '',
+  engineJudgePromptInstruction: '',
+  engineJudgePromptDirection: '',
+  engineJudgePromptAppendix: '',
+  summarizerPromptSystem: '',
+  summarizerPromptGuide: '',
+});
 
 function fillFrom(next: PlatformPrompts | null) {
   if (next === null) return;
@@ -98,6 +199,14 @@ function fillFrom(next: PlatformPrompts | null) {
     agentsMd: next.agentsMd.body,
     titlePrompt: next.titlePrompt.text,
     coachJudgePrompt: next.coachJudgePrompt.text,
+    // 引擎 7 格：归一化保证每格都在（服务端漏了整个分组也只是每格回落成「跟随内置」）。
+    engineJudgePromptSystem: next.engineJudgePrompt.system.text,
+    engineJudgePromptIntro: next.engineJudgePrompt.intro.text,
+    engineJudgePromptInstruction: next.engineJudgePrompt.instruction.text,
+    engineJudgePromptDirection: next.engineJudgePrompt.direction.text,
+    engineJudgePromptAppendix: next.engineJudgePrompt.appendix.text,
+    summarizerPromptSystem: next.summarizerPrompt.system.text,
+    summarizerPromptGuide: next.summarizerPrompt.promptGuide.text,
   };
 }
 
@@ -131,9 +240,8 @@ const updatedByText = computed(() => shortUuid(prompts.value?.updatedBy ?? null)
 const anyDraftDirty = computed(() => {
   const p = prompts.value;
   if (p === null) return false;
-  return draftDirtyOf(drafts.value.agentsMd, p.agentsMd.body)
-    || draftDirtyOf(drafts.value.titlePrompt, p.titlePrompt.text)
-    || draftDirtyOf(drafts.value.coachJudgePrompt, p.coachJudgePrompt.text);
+  // 十格一起比（新增一格不需要在这里加一行：卡片清单就是可编辑格清单）。
+  return cards.value.some((card) => draftDirtyOf(drafts.value[card.field], card.text));
 });
 /** 「重新读取」成功那一刻的本地时间（null ⇒ 不渲染那一行）。 */
 const reloadedAtText = computed(() => {
@@ -239,10 +347,25 @@ function saveDisabled(field: EditablePromptField): boolean {
   return admin.promptSaving || !loaded.value || typeof draft !== 'string';
 }
 
+/**
+ * 字段 → store 里那个保存方法。`Record` 是刻意的：**漏一个字段编译就不过**
+ * （十格共用同一张卡模板，谁也不想出现「点了保存什么都没发生」的那一格）。
+ */
+const PROMPT_SAVERS: Record<EditablePromptField, (text: string) => Promise<string | null>> = {
+  agentsMd: admin.saveAgentsMdPrompt,
+  titlePrompt: admin.saveTitlePrompt,
+  coachJudgePrompt: admin.saveCoachJudgePrompt,
+  engineJudgePromptSystem: admin.saveEngineJudgeSystemPrompt,
+  engineJudgePromptIntro: admin.saveEngineJudgeIntroPrompt,
+  engineJudgePromptInstruction: admin.saveEngineJudgeInstructionPrompt,
+  engineJudgePromptDirection: admin.saveEngineJudgeDirectionPrompt,
+  engineJudgePromptAppendix: admin.saveEngineJudgeAppendixPrompt,
+  summarizerPromptSystem: admin.saveSummarizerSystemPrompt,
+  summarizerPromptGuide: admin.saveSummarizerPromptGuidePrompt,
+};
+
 function saveOf(field: EditablePromptField): (text: string) => Promise<string | null> {
-  if (field === 'agentsMd') return admin.saveAgentsMdPrompt;
-  if (field === 'coachJudgePrompt') return admin.saveCoachJudgePrompt;
-  return admin.saveTitlePrompt;
+  return PROMPT_SAVERS[field];
 }
 
 async function onSave(field: EditablePromptField) {
@@ -261,15 +384,24 @@ function onFillDefault() {
   drafts.value.agentsMd = def;
 }
 
-/** 「恢复内置」：就是往那一格写空串（`{"text":""}` = 跟随内置），不是另一个端点。 */
+/**
+ * 「恢复内置」：就是往那一格写空串（`{"text":""}` = 跟随内置），不是另一个端点。
+ * 十格同一条路（引擎那 7 格跟随的是**引擎**内置，语义在各自那张卡的说明里）。
+ */
 async function onRestoreBuiltin(field: EditablePromptField) {
   if (admin.promptSaving) return;
-  const err = field === 'titlePrompt'
-    ? await admin.saveTitlePrompt('')
-    : field === 'coachJudgePrompt'
-      ? await admin.saveCoachJudgePrompt('')
-      : await admin.saveAgentsMdPrompt('');
+  const err = await saveOf(field)('');
   if (err === null) fillFrom(prompts.value);
+}
+
+/**
+ * 引擎那 7 格的「填入默认值」：只有 `defaultText` 真是字符串时才可能有这个按钮
+ * （现契约恒 `null` ⇒ 界面上它不出现，改由一句「跟随引擎内置」说明代替）。
+ * 与 `onFillDefault` 一样只填草稿，不落库。
+ */
+function onFillEngineDefault(field: EditablePromptField, text: string | null) {
+  if (typeof text !== 'string' || text === '') return;
+  drafts.value[field] = text;
 }
 
 async function onReload() {
@@ -319,13 +451,24 @@ onMounted(async () => {
     </p>
 
 
-    <!-- ① / ② / ③ 三张可编辑卡 -->
-    <div
-      v-for="card in cards"
-      :key="card.field"
-      :data-test="`card-${card.field}`"
-      class="grid gap-2 rounded-md border border-black/10 p-3"
-    >
+    <!-- 可编辑卡，按三组呈现（#1177 片 D）：portal 自己发出的三条 / 引擎判官 5 段 / 摘要器 2 段。
+         分组只是「一个标题 + 一句说明」：卡片本身的形状（来源 / 字节与上限 / 生效时机 / 草稿 / 保存）十格共用。 -->
+    <div v-for="group in groups" :key="group.key" class="grid gap-3">
+      <h3 :data-test="`group-title-${group.key}`" class="text-sm font-semibold text-black/70">
+        {{ t(group.titleKey) }}
+      </h3>
+      <p
+        v-if="group.introKey !== ''"
+        :data-test="`group-intro-${group.key}`"
+        class="max-w-prose text-xs text-black/55"
+      >{{ t(group.introKey, { token: LANGUAGE_PLACEHOLDER_TOKEN }) }}</p>
+
+      <div
+        v-for="card in group.items"
+        :key="card.field"
+        :data-test="`card-${card.field}`"
+        class="grid gap-2 rounded-md border border-black/10 p-3"
+      >
       <h3 class="text-sm font-medium">{{ t(card.titleKey) }}</h3>
 
       <!-- 每卡必显示：当前来源 / 字节数与上限 / 生效时机（少一条这页就没价值） -->
@@ -490,6 +633,22 @@ onMounted(async () => {
         >{{ prompts.coachJudgePrompt.defaultText }}</pre>
       </template>
 
+      <!-- #1177 片 D：引擎那 7 格——`defaultText === null` ⇒ **不给**「填入默认值」（portal 手里没有那份全文），
+           改成一句「跟随引擎内置」。将来契约真给出全文，按钮自动出现（口径只看 `card.fillableDefault`）。 -->
+      <template v-if="card.isEngine">
+        <p :data-test="`engine-follows-${card.field}`" class="text-xs text-black/55">
+          {{ t('admin.prompts.followsEngineBuiltin') }}
+        </p>
+        <button
+          v-if="card.fillableDefault !== null"
+          :data-test="`fill-default-${card.field}`"
+          type="button"
+          class="rounded-md border border-black/20 px-2 py-1 text-xs"
+          :disabled="admin.promptSaving"
+          @click="onFillEngineDefault(card.field, card.fillableDefault)"
+        >{{ t('admin.prompts.fillDefault') }}</button>
+      </template>
+
       <div class="mt-1 flex items-center gap-2">
         <!-- 「恢复内置」：两卡都有（清空那一格 = 跟随内置），不是另一个端点。 -->
         <button
@@ -522,6 +681,7 @@ onMounted(async () => {
         :class="admin.promptNotice === 'not_enqueued' || admin.promptNotice === 'enqueued_unknown'
           ? 'text-amber-700' : 'text-black/55'"
       >{{ materializeText(card.field) }}</p>
+      </div>
     </div>
 
     <!-- ④ 只读说明卡：4 条住在镜像里的提示词，**只列位置与代价，不显示全文** -->
