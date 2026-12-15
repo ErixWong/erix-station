@@ -2938,7 +2938,7 @@ SELECT fde_id FROM fde_llm_bindings
   投影（`llm-gateway.js:155` → `llm.listModels` `llm.js:290-293`）。供应商（credential）同理，上游是 `GET/POST /credentials`
   与 `PATCH|DELETE /credentials/{name}`（`llm-gateway.js:141`、`:161-164`）——**一个供应商 = 一条 credential**（1:1）。
 - **启停语义只有一个：模型的 `block` / `unblock`**。credential **没有**启停：`PATCH` body 里带 `enabled` 会被**当场拒**
-  （`llm.js:412-419`，文案「LiteLLM credential 不支持启停；请删除 credential 或管理其模型」，`details.field='enabled'`）。
+  （`llm.js:515-520`，文案「LiteLLM credential 不支持启停；请删除 credential 或管理其模型」，`details.field='enabled'`）。
   读侧的 `enabled` 也不是本站的列，而是从上游封禁位**推出来的**：`enabled = !(model_info.blocked === true)`（`llm.js:138-140`、`:258`）。
 - **改 FDE 可用模型范（白名单）不走本节**：那是 per-FDE 虚拟 key 的白名单，口径是「`/key/update` 扩名单，
   **不重铸 key**」（§4.9 末段的 #289/#296 对账链）。本节的写面只动 credential / deployment，**不碰 key**。
@@ -2946,7 +2946,7 @@ SELECT fde_id FROM fde_llm_bindings
 | 方法 + 路径 | 本站侧请求 | 本站侧成功响应 | 转发的上游动作 |
 |---|---|---|---|
 | `POST /api/admin/llm/providers` | `{ credential_name \| name（必填）, base_url?, api_key?, credential_info?, credential_values? }`（走 §1.5 的 `requireJson`）| **`201`** `{ provider }` | `POST /credentials`（body：`credential_name` / `credential_info` / `credential_values`）|
-| `PATCH /api/admin/llm/providers/:id` | `{ base_url?, credential_info?, credential_values? }`；⚠ **`enabled` 任何值 ⇒ `400`**；其余键被忽略 | `200` `{ provider }` | `GET /credentials`（仅「只改了 `base_url`」时先取现状）+ `PATCH /credentials/{name}` |
+| `PATCH /api/admin/llm/providers/:id` | `{ base_url?, api_key?, credential_info?, credential_values? }`（顶层 `base_url` / `api_key` 是本站**简写**，分别落到 `credential_values.api_base` / `credential_values.api_key`，#1179；⚠ 给了 `credential_values` 就**必须是对象**——`null`/数组/标量 ⇒ `400 validation_failed`，`details.field='credential_values'`）；⚠ **`enabled` 任何值 ⇒ `400`**；其余键被忽略 | `200` `{ provider }` | `GET /credentials`（仅「给了简写 `base_url`/`api_key` 但**没给** `credential_values`」时先取现状）+ `PATCH /credentials/{name}`（body 恒带 `credential_name`） |
 | `DELETE /api/admin/llm/providers/:id` | 无 body | **`204` 无响应体** | `DELETE /credentials/{name}` |
 | `GET /api/admin/llm/models` | **无参数**（给了也不读）、**无分页** | `200 { items: [模型对象] }` | `GET /model/info` |
 | `POST /api/admin/llm/models/:id/block` | **不读 body** | `200 { model_id, enabled: false }` | `POST /model/block`（body `{model_id}`）|
@@ -2954,7 +2954,7 @@ SELECT fde_id FROM fde_llm_bindings
 
 **路径参数的身份（容易误读）**：`:id` 在供应商两条上是 **credential 名**（不是 UUID），在模型三条上是上游的
 `model_info.id`（`llm.js:142-144`）。两者都只过 `decodeURIComponent`（`http.js:2027`、`:2059`、`:2084`），
-**不校形状**；查不到时本站**不兜**（只有「只改 `base_url`」那一支会先查一次现状并给 `404`，`llm.js:421-426`），
+**不校形状**；查不到时本站**不兜**（只有「给了简写 `base_url` / `api_key` 但没给 `credential_values`」那一支会先查一次现状并给 `404`，`llm.js:545-554`），
 其余全部原样交给上游，由上游的错误经 `LlmGatewayError` 映射成 `llm_gateway_error` 且**状态码原样透传**
 （`http.js:1092-1094`，所以上游回 401/403/404/5xx 就是那个数，不是恒 5xx）。
 
@@ -2977,10 +2977,16 @@ SELECT fde_id FROM fde_llm_bindings
 `{ credential_name: <trim 后的名>, description: <input.description ?? 名> }`；`base_url` / `api_key` **不是独立列**，而是分别写进
 `credential_values.api_base` / `credential_values.api_key`（只在这两个键 `!== undefined` 时写，所以传 `null` 会真的把 `null` 发给上游）。
 
-**`PATCH` 的两步语义与一个陷阱（`updateProvider`，`llm.js:412-436`）**：只给 `base_url`（没给 `credential_values`）时，本站先
-`GET /credentials` 找到同名 credential（**找不到 ⇒ `404 not_found`**，`llm.js:423-424`），再只发 `{ api_base }`；给了 `credential_values`
-则**不预查**（不存在的 credential 会拿到上游的错，不是本站的 404）。⚠ 陷阱：发往上游的 body 里 `credential_info` **永远存**
-（没给就是 `{}`，`llm.js:427-430`）——那是**本站的形状**，不是 LiteLLM 要求空字典。
+**`PATCH` 的两步语义与三个陷阱（`updateProvider`，`llm.js:513-565`）**：发往上游的 body **必须带 `credential_name`**（取路径参数那个值，`llm.js:556`）——它是
+LiteLLM v1.103.2 `UpdateCredentialItem`（`litellm/models/credentials.py:34-38`）的**必填**字段，缺它当场 `422`
+（`{"type":"missing","loc":["body","credential_name"],"msg":"Field required"}`，dev 网关实测），补上之后不存在的 credential 才回到正常的 `404`。
+顶层 `base_url` / `api_key` 是**本站简写**，分别落到 `credential_values.api_base` / `credential_values.api_key`（与 `createProvider` 同口径）；同时给了
+`credential_values` 时按字段逐个覆盖、**同键简写胜**（`api_key` 覆盖 `credential_values.api_key`）。预检口径不变：只给简写（没给 `credential_values`）时
+本站先 `GET /credentials` 找同名 credential（**找不到 ⇒ `404 not_found`**，`llm.js:549`），再只发真被给了的那几格（`llm.js:545-554`）；给了
+`credential_values` 则**不预查**（不存在的 credential 会拿到上游的错，不是本站的 404，`llm.js:539-544`）。⚠ 陷阱二：发往上游的 body 里
+`credential_info` **永远存**（没给就是 `{}`，`llm.js:555-559`）——那是**本站的形状**，不是 LiteLLM 要求空字典。⚠ 陷阱三：`credential_values`
+**只要出现就必须是对象**——`null`、数组、标量都当场 `400 validation_failed` + `details.field='credential_values'`，且发生在**任何网关请求之前**
+（含那次预检，`llm.js:525-531`）；**不静默忽略**（旧写法把 `credential_values: null` 当成「没给」，调用方拿到 `200` 而上游凭据根本没动）。
 
 **`DELETE` 的连带面与幂等**：本站**不预查**「还有没有模型挂在它下面」，也不查 `fde_llm_bindings` 引用；上游删 credential
 会连带改变模型目录（`llm.js:438-443` 的注释与缓存失效就是为此）。重复删第二次**不是本站幂等**：本站不兜「已删」，

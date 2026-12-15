@@ -277,6 +277,21 @@ test('admin.llm_provider_updated：fields=patch 键名、两个布尔形状、�
   assert.equal(JSON.stringify(a.details).includes('https://new.example.test'), false); // 只给「改没改」，不记 base_url 值
 });
 
+test('admin.llm_provider_updated：门户简写 api_key 也算凭据轮换，且密钥值不入账（#1179）', async () => {
+  const { status, pool } = await withServer((s) => fetch(`${s.base}/api/admin/llm/providers/prov-x`, {
+    method: 'PATCH', headers: HDRS,
+    // 前端 `updateProvider` 发的就是这个形状：顶层 `api_key`，**没有** `credential_values`。
+    // 旧版只盯 `credential_values` ⇒ 「换了密钥」在审计里记成「没换过」（`credential_rotated: false`）。
+    body: JSON.stringify({ base_url: 'https://rotate.example.test', api_key: 'sk-rotate-5566' }),
+  }).then((r) => r.status));
+  assert.equal(status, 200);
+  const a = onlyAudit(pool, ACTIONS.ADMIN_LLM_PROVIDER_UPDATED);
+  assert.deepEqual(a.details, {
+    fields: ['base_url', 'api_key'], base_url_changed: true, credential_rotated: true,
+  });
+  assert.equal(JSON.stringify(a.details).includes('sk-rotate-5566'), false, 'details 只给布尔，绝不带密钥值');
+});
+
 test('admin.llm_provider_deleted：details.name = 被删 provider 名', async () => {
   const { status, pool } = await withServer((s) => fetch(`${s.base}/api/admin/llm/providers/prov-x`, {
     method: 'DELETE', headers: HDRS,
