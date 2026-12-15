@@ -160,13 +160,13 @@ services:
       # 用户空间（D-6 直写宿主 bind mount，RW 同路径，user-space §2.2）；宿主路径可注入（开发期隔离用临时目录）。
       - ${ERIX_USERSPACE_ROOT_HOST:-/srv/erix/users}:/srv/erix/users
       # Traefik 动态配置（reconciler 单一写方，deploy-contract §4.2）；与 Traefik 侧共享宿主目录。
-      - ${TRAEFIK_DYNAMIC_DIR_HOST:-./traefik/dynamic}:/etc/traefik/dynamic
+      - ${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/station-edge/dynamic}:/etc/traefik/dynamic
       # issue #64 R1：run 终态产物（worktree bundle tar.gz）持久卷（deploy-contract §2.2 ④）。
-      - ${ERIX_ARTIFACTS_ROOT_HOST:-/srv/erix/artifacts}:/srv/erix/artifacts
+      - ${ERIX_ARTIFACTS_ROOT_HOST:-/docker/station-portal/artifacts}:/srv/erix/artifacts
       # issue #1163 Milestone B：防火墙规则目录（deploy-contract §2.2 ③）。reconciler 在此写 rules.v4（mode 600）。
       # ⚠ 只挂这一子目录，**不要**挂整个 station-edge 目录：reconciler 写方只应看见规则文件，
       #   不该拿到整个边缘配置面。宿主路径可注入（开发期隔离用临时目录）。
-      - ${FIREWALL_RULES_DIR_HOST:-./traefik/firewall}:/etc/traefik/firewall
+      - ${FIREWALL_RULES_DIR_HOST:-/docker/station-edge/firewall}:/etc/traefik/firewall
     environment:
       PORT: "8080"
       # 运行时身份 station_portal（最小 DML，deploy-contract §2.4/§3）
@@ -447,6 +447,6 @@ services:
       # 缺省 = 共享同一份文件，渲染不变、不 recreate。
       - ${TRAEFIK_STATIC_HOST:-./traefik/traefik.yml}:/etc/traefik/traefik.yml:ro
       # 动态配置目录与 portal（reconciler）共享宿主目录；Traefik 侧只读（deploy-contract §4.2）。
-      - ${TRAEFIK_DYNAMIC_DIR_HOST:-./traefik/dynamic}:/etc/traefik/dynamic/:ro
+      - ${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/station-edge/dynamic}:/etc/traefik/dynamic/:ro
     # 开发期 http，无 acme.json / 证书；部署期证书与 logs 见 deploy-contract §2.2/§4.3
     # 注：开发期绑定 8090/8443（>1024）无需 NET_BIND_SERVICE；生产 80/443 需 cap_add: [NET_BIND_SERVICE]

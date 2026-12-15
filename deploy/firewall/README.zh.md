@@ -62,10 +62,10 @@ systemctl enable --now station-firewall.path
 ```
 
 **被盯的路径要和栈对齐。** `station-firewall.path` 盯的是
-`/docker/station-edge/firewall/rules.v4`，即 compose 变量 `FIREWALL_RULES_DIR_HOST` 背后的生产宿主目录
-（容器内路径固定为 `/etc/traefik/firewall`）。生产在栈的 env 文件里设
-`FIREWALL_RULES_DIR_HOST=/docker/station-edge/firewall`；开发缺省是仓库相对目录 `./traefik/firewall`
-⇒ 那种机器上要把 `PathModified=` 这一行改成一致，或者直接用下面的开关关掉。
+`/docker/station-edge/firewall/rules.v4`，即 compose 变量 `FIREWALL_RULES_DIR_HOST` 的**缺省值**
+（容器内路径固定为 `/etc/traefik/firewall`）⇒ 按缺省起的栈里，被盯的文件与 reconciler 写的文件是同一个，
+无需对齐。**只有**当这台机器**覆盖**了 `FIREWALL_RULES_DIR_HOST`（例如开发机把它指到临时目录），
+才要把 `PathModified=` 这一行改成一致，或者直接用下面的开关关掉。
 
 **可选开关文件**（只给隔离开发机——`0` 等于放弃「FDE → 宿主其它端口」的收紧，共享宿主别用）：
 

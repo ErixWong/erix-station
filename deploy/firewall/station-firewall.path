@@ -2,8 +2,10 @@
 # 安装：复制到 /etc/systemd/system/station-firewall.path，然后 `systemctl daemon-reload`
 #       再 `systemctl enable --now station-firewall.path`。
 # ⚠ PathModified 的路径必须与 compose 的 `FIREWALL_RULES_DIR_HOST` 对齐：
-#   生产宿主是 `/docker/station-edge/firewall`（本单元按它写死），
-#   开发栈缺省是仓库相对目录 `./traefik/firewall` ⇒ 那种机器上按 README 改这一行，
+#   本单元按该变量的 **compose 缺省**写死（`/docker/station-edge/firewall`）⇒ 按缺省起的栈里，
+#   被盯的文件就是 reconciler 写的那个文件，无需改这一行（对齐关系由
+#   `portal/test/deploy-docker-host-dirs.test.js` 钉住，#1197/#1198）。
+#   只有**覆盖**了该变量的机器（如把它指到临时目录的开发机）才要改这一行，
 #   或干脆用 `FIREWALL_ENABLED=0` 把防火墙关掉（仅限隔离开发机）。
 
 [Unit]
