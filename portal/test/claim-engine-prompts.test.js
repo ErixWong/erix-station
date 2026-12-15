@@ -94,14 +94,41 @@ test('#1177B-3 七键全空（DB 一行但值都是空串）⇒ 整个 engine_pr
   assert.ok(!('engine_prompts' in ticket.run), '两组都空 ⇒ 整个键不出现（ticket 形状逐字节不变）');
 });
 
-test('#1177B-4 读 platform_prompts 抛 ⇒ claim 不阻断、ticket 里没有 engine_prompts、留一条可定位 warn', async () => {
+test('#1177B-4 读 platform_prompts 抛 ⇒ claim 不阻断、ticket 里没有 engine_prompts、仍有一条来自 readRow 的 warn', async () => {
   const { pool } = seedClaimable();
   const wrapped = withPlatformPrompts(pool, { throws: true });
   const { ticket, warns } = await claimTicket(wrapped);
   assert.ok(ticket?.run, '读库失败绝不能让 claim 失败');
   assert.ok(!('engine_prompts' in ticket.run), '读不到 ⇒ 整个键不出现');
-  assert.ok(warns.some((w) => /engine_prompts|engine prompt/i.test(w)),
-    `要留一条能定位的 warn，实际：${JSON.stringify(warns)}`);
+  // issue #1182 优化 3：`resolveEnginePrompts` 不再自己 warn（readRow 已经按 reason 留痕）；
+  //   claim 共用那一次 `loadResolved`→`readRow` 会在 read_failed 时 warn。新口径：仍有一条可定位的 warn。
+  assert.ok(warns.some((w) => /platform_prompts|platform prompt/i.test(w)),
+    `要留一条来自 readRow 的可定位 warn，实际：${JSON.stringify(warns)}`);
+  // 且不得是 resolveEnginePrompts 自己重复的引擎提示词文案（已降 debug）。
+  assert.ok(!warns.some((w) => /engine prompt render failed/i.test(w)),
+    `引擎提示词读侧不再自己 warn，实际：${JSON.stringify(warns)}`);
+});
+
+test('#1177B-7 一次 claim 只发一条 FROM platform_prompts（agents_md 与 engine_prompts 共用同一次读）', async () => {
+  const { pool } = seedClaimable();
+  let ppReads = 0;
+  const counting = {
+    async query(sql, params) {
+      if (/\bFROM platform_prompts\b/i.test(String(sql).replace(/\s+/g, ' ').trim())) ppReads += 1;
+      return pool.query(sql, params);
+    },
+    async connect() {
+      const c = await pool.connect();
+      return { query: (s, p) => counting.query(s, p), release: () => c.release?.() };
+    },
+    async end() { return pool.end(); },
+  };
+  const auth = await authenticateContainer(counting, 'tok_plain');
+  await claimRun(counting, {
+    container: auth.container, user: auth.user, holdMs: 1, now: new Date(),
+    baseDomain: 'example.test', log: { warn() {}, info() {}, debug() {}, error() {} },
+  });
+  assert.equal(ppReads, 1, `一次 claim 必须只读一次 platform_prompts，实际 ${ppReads} 条`);
 });
 
 test('#1177B-5 {{language}} 按容器属主 locale 替换（en 属主 ⇒ English）', async () => {

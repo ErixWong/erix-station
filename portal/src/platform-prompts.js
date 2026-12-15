@@ -61,7 +61,7 @@ import { normalizeUserLocale } from './db.js';
 import { FDE_NAME_RE } from './projects.js';
 // `{{language}}` 占位符渲染（issue #1177 片 A）：零依赖、不 import 本模块 ⇒ 无新循环；
 // 在 `resolveEffectiveTitlePrompt` 的返回点上用它把覆写/内置文本里的占位符按属主语言替换。
-import { renderLanguageToken } from './language-token.js';
+import { renderLanguageToken, LANGUAGE_TOKEN } from './language-token.js';
 
 /**
  * 注入侧对「本次会被注入的那段正文」的 **token** 上限（issue #1153，261214-26）。
@@ -440,7 +440,7 @@ export async function readRow({ pool, log = console, timeoutMs = readTimeoutMs({
 }
 
 /** 读一次并解析（三个入口共用；每次现读、无缓存 ⇒ 管理台改完下一次就生效）。 */
-async function loadResolved({ pool, log, timeoutMs } = {}) {
+export async function loadResolved({ pool, log, timeoutMs } = {}) {
   const { row, error, timedOut } = await readRow({ pool, log, timeoutMs });
   return { resolved: resolveFromRow(row, { readError: error, timedOut }), row };
 }
@@ -559,9 +559,11 @@ export async function readCoachJudgePrompt({ pool, log = console, timeoutMs = re
  * 它才是模板的真相源；`text` 是同一份渲染的结果，给 DTO / 单测 / 排障看）。
  */
 export async function resolveEffectiveAgentsMd({
-  pool, fdeName = AGENTS_MD_EXAMPLE_FDE_NAME, locale, log, timeoutMs,
+  pool, fdeName = AGENTS_MD_EXAMPLE_FDE_NAME, locale, log, timeoutMs, resolved: preResolved = null,
 } = {}) {
-  const { resolved } = await loadResolved({ pool, log, timeoutMs });
+  // issue #1182 优化 5：调用方（claim）已经读过一次 platform_prompts ⇒ 传 `resolved` 进来共用，不再发第二条
+  //   `FROM platform_prompts`；没传才自己读（旧签名向后兼容）。
+  const resolved = preResolved ?? (await loadResolved({ pool, log, timeoutMs })).resolved;
   // #1008：没显式传 locale ⇒ 按工位属主的 `users.locale` 选内置文本（读不到 / 脏值 ⇒ 中文 = 今天行为）。
   // 这个 locale 必须**随返回值一起出去**：`buildFilePlan` 才是真写盘那一层，它只能从 `platformPrompts`
   // 拿到语言（否则盘上那份永远是中文模板，而 `text` 只是预览/排障用的那一份）。
@@ -599,11 +601,13 @@ export async function resolveEffectiveAgentsMd({
 export async function resolveEffectiveTitlePrompt({ pool, userId, log, timeoutMs } = {}) {
   const { resolved } = await loadResolved({ pool, log, timeoutMs });
   const isDefault = resolved.titlePrompt === '';
-  // 工单 261215-01（issue #1177 片 A）：**两个分支都要读属主语言**——非默认（覆写）分支现在也要 locale
-  //   才能把覆写正文里的 `{{language}}` 占位符替换成管理员想要的那句话。代价 = 覆写情形也多发一条
-  //   `SELECT locale`（可接受：改名是「每次起跑一次」而非每轮，且 `ownerLocaleOfUser` 永不抛）。
-  //   不传 `userId` ⇒ `ownerLocaleOfUser` 短路返回 null、一条都不发（向后兼容路径零额外语句，判据 #1008P16d）。
-  const locale = await ownerLocaleOfUser(pool, userId, { log, timeoutMs });
+  // issue #1182 优化 6：只有「内置默认」或「覆写正文里含 `{{language}}` 占位符」时才需要属主语言——
+  //   默认分支按属主语言选中/英内置文本；覆写分支只有正文真写了占位符才需要 locale 去替换它。
+  //   覆写且不含占位符 ⇒ 完全不必查语言 ⇒ 一条 `SELECT locale` 都不发（`renderLanguageToken` 对不含占位符
+  //   的文本逐字节不变，locale 传 null 也不影响）。内置文本本身不含占位符 ⇒ 默认分支仍需 locale 选中/英。
+  //   `ownerLocaleOfUser` 永不抛；不传 `userId` 时它短路返回 null、一条都不发（向后兼容零额外语句，判据 #1008P16d）。
+  const needsLocale = isDefault || resolved.titlePrompt.includes(LANGUAGE_TOKEN);
+  const locale = needsLocale ? await ownerLocaleOfUser(pool, userId, { log, timeoutMs }) : null;
   return {
     source: resolved.source,
     reason: resolved.reason,
@@ -627,17 +631,27 @@ export async function resolveEffectiveTitlePrompt({ pool, userId, log, timeoutMs
  * @param {{pool:object, locale?:unknown, log?:object}} opts `locale` 交给 `renderLanguageToken` 三档处理
  * @returns {Promise<object>} 下发形状；空 ⇒ `{}`
  */
-export async function resolveEnginePrompts({ pool, locale, log = console } = {}) {
+export async function resolveEnginePrompts({ pool, locale, log = console, resolved: preResolved = null } = {}) {
   try {
-    const { row, error, timedOut } = await readRow({ pool, log });
-    if (!row) {
-      log?.warn?.(
-        '[platform-prompts] 引擎提示词读不到（表不存在 / 读失败 / 超时 / 无行）⇒ ticket 不带 engine_prompts：'
-        + `${error ?? (timedOut ? 'read_timeout' : 'no_row')}`,
-      );
-      return {};
+    // issue #1182 优化 5：claim 已读过一次 platform_prompts ⇒ 传 `resolved` 进来共用，不再发第二条
+    //   `FROM platform_prompts`；没传才自己读（旧签名向后兼容）。读失败时 `preResolved` 各列已是空串 ⇒
+    //   下面天然收成 `{}`，不必再走 `!row` 那一支。
+    let resolved;
+    if (preResolved) {
+      resolved = preResolved;
+    } else {
+      const { row, error, timedOut } = await readRow({ pool, log });
+      if (!row) {
+        // issue #1182 优化 3：`readRow` 自己已按 reason 留痕（read_failed 已 warn、read_timeout 已 debug、
+        //   no_row 静默）⇒ 本函数不再重复 warn，降 debug（与两个既有 resolver 对 no_row 静默一致）。
+        log?.debug?.(
+          '[platform-prompts] 引擎提示词读不到（表不存在 / 读失败 / 超时 / 无行）⇒ ticket 不带 engine_prompts：'
+          + `${error ?? (timedOut ? 'read_timeout' : 'no_row')}`,
+        );
+        return {};
+      }
+      resolved = resolveFromRow(row, {});
     }
-    const resolved = resolveFromRow(row, {});
     const put = (target, key, value) => {
       // `NOT NULL DEFAULT ''` ⇒ 未配置是空串；只收「trim 后非空」的键（issue #1182 缺陷 1(b)：
       //   防手工 `UPDATE` 塞进来的空白串——写侧闸已拦，但读侧要自洽，否则空白串下发下去照样打死 run）。

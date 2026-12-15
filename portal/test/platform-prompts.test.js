@@ -494,12 +494,26 @@ test('#1008P16c 管理员覆写（title_prompt 非空）⇒ 无论属主语言�
     assert.equal(title.isDefault, false);
     assert.equal(title.text, OVERRIDE, '管理员写的是什么就是什么，语言不参与任何加工');
   }
-  // 工单 261215-01（issue #1177 片 A）：契约变化——覆写分支现在**也**读属主语言（才能替换覆写正文里的
-  //   `{{language}}` 占位符）。这条 `SELECT locale` 现在**会**发出；本例的覆写正文里没有占位符 ⇒ 读了也
-  //   不改文本（`text` 仍逐字节等于 OVERRIDE，见上面那条断言）。见 platform-prompts.js 内注释。
+  // issue #1182 优化 6：覆写正文里**不含** `{{language}}` 占位符 ⇒ 根本不需要属主语言 ⇒ 一条 `SELECT locale`
+  //   都不发（旧口径无条件多发一条，为 #1177 片的覆写占位符服务；现在只在默认分支或覆写含占位符时才读）。
+  //   `text` 仍逐字节等于 OVERRIDE（上面逐 userId 断言已钉）。
+  assert.equal(
+    pool.statements.filter((st) => st.sql.startsWith('SELECT locale FROM users')).length, 0,
+    '覆写且不含占位符 ⇒ 一条 SELECT locale 都不发',
+  );
+});
+
+test('#1008P16c2 覆写正文含 {{language}} ⇒ 仍会读属主语言（为替换占位符服务）', async () => {
+  const OVERRIDE = 'Answer in {{language}} only.';
+  const pool = new PromptsFakePool({
+    users: localeUsers(),
+    row: { agents_md_addendum: '', agents_md_override: '', title_prompt: OVERRIDE, updated_at: null, updated_by: ACTOR },
+  });
+  const title = await resolveEffectiveTitlePrompt({ pool, userId: OWNER_EN, log: console });
+  assert.equal(title.text, 'Answer in English only.', '覆写含占位符 ⇒ 按属主语言（en）替换');
   assert.ok(
     pool.statements.some((st) => st.sql.startsWith('SELECT locale FROM users')),
-    '覆写分支现在也读属主语言（为 `{{language}}` 服务）⇒ 这条 SELECT 应发出',
+    '覆写含占位符 ⇒ 需要 locale 去替换 ⇒ 这条 SELECT 应发出',
   );
 });
 
