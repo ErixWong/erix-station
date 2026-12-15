@@ -2768,8 +2768,8 @@ judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls
 | `type` | `'text'\|'embedding'\|'rerank'\|'vision'` | 非法值 ⇒ `400 validation_failed`（`details.field='type'`） |
 | `tool_calling` | boolean | 支持 function calling |
 | `context_window` | number \| null | **写侧两条校验**（#318 下限 + #325 形态归一，下一段）：不带键 = 不改、`null` = 没配窗口、其它值必须**是正整数且 ≥ 65536**。落点是 `model_info.context_window`，并同步镜像 `model_info.metadata.context_window`（门户读侧两处都读，必须同源） |
-| `max_tokens` | number | legacy 数据面参数 → `litellm_params.max_tokens`；只接受正整数或 `null`（`null` = 删键） |
-| `max_output_tokens` | number \| null | **单次响应的输出预算上限**（#309 切片 1，下一段）。权威位 `model_info.max_output_tokens`，并**同值自动跟随**写 `litellm_params.max_tokens`；**传 `null` 当前清不掉**：门户会按「清空」发请求（`model_info.max_output_tokens: null` + `litellm_params` 不带 `max_tokens`），但真 LiteLLM v1.103.2 对 JSON `null` 是**忽略**语义（实测 200 而值一字未动，issue **#314**；原因：显式 `null` 只对网关那个 `CLEARABLE_LITELLM_PARAMS` 白名单字段生效，`max_tokens` 不在里面）⇒ 门户侧只能**设值**，要清空得走网关。**出路是 #314 的「按当前窗口 1/4 重设」**（管理台编辑弹窗里的一个按钮，把值填成 `floor(窗口/4)`，只填值不提交），而不是「清空」。硬上限 `≤ floor(context_window/4)` ⇒ 超限 `400 validation_failed`。**读侧读到的是生效值**：没手填过时它是 `floor(context_window/4)` 算出来的（切片 1.5，见下；`context_window` 的形态口径见上面 `context_window` 那两行与「第 3 级」那一条，#316/#325） |
+| `max_tokens` | number \| null | **唯一输出上限字段（#1181）** → `litellm_params.max_tokens`；只接受正整数或 `null`（`null` = 删键）。硬上限 `≤ floor(context_window/4)` ⇒ 超限 `400 validation_failed`（`details.field='max_tokens'`）；不设硬下限；`context_window` 不可得时跳过 1/4 校验（管理台会提醒）。 |
+| ~~`max_output_tokens`~~ | — | **#1181 已作为管理字段退役**：门户不再读/写它；心跳下行键 `max_output_tokens` 改由 `litellm_params.max_tokens` 供给。下面保留历史理由。 |
 | `input_cost_per_token` / `output_cost_per_token` | number \| null | 显式定价（[`../design/fde-platform.md`](../design/fde-platform.md) §11.5）；管理台按 **USD/1M** 输入输出、原值回读 |
 | `cache_read_input_token_cost` / `cache_creation_input_token_cost` | number \| null | **显式 cache 单价（#1174）**，三态口径与上一行完全相同：不带键 = 不改、显式 `null` = 清空、有限非负数 = **只写进 `litellm_params`**（绝不写 `model_info`）。管理台同样按 **USD/1M** 输入，`0` 是合法单价（没有 cache write 加价的模型就填 0）。缺 cache 单价**不是中性的**：custom pricing 生效时 LiteLLM v1.103.2 会把 cache read/creation token 按 **input 全价**计费 ⇒ 四价不全的模型读回是 `available=false`，不可绑定（[`../design/fde-platform.md`](../design/fde-platform.md) §11.5）
 
@@ -2782,7 +2782,7 @@ judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls
 | **形态**：必须是正整数（唯一判据 `positiveIntOrNull()`，#316） | `400 validation_failed` | `{field:'context_window', reason:'not_positive_integer', min:65536, value:<原值>}` |
 | **下限**：`CONTEXT_WINDOW_MIN = 65_536` | `400 validation_failed` | `{field:'context_window', reason:'too_small', min:65536, value:<原值>}` |
 
-- **校验次序（写死了，不得互换）**：`context_window` 的**形态** → `context_window` 的**下限** → 「`max_output_tokens ≤ floor(窗口/4)`」。
+- **校验次序（写死了，不得互换）**：`context_window` 的**形态** → `context_window` 的**下限** → 「`max_tokens ≤ floor(窗口/4)`」。
   为什么：否则「窗口 1000 + 上限 500」会先报「上限 250、传入 500」，管理员去改预算，而真正的病因（窗口配错了）被藏起来。
   PATCH 里这两条还排在**任何网关请求之前**（连读目录那一次都不发）⇒ 窗口配错时**网关零请求、零部分写入**（与 `model_name_conflict` 同一个形状）。
 - **两种 `reason` 的文案都是写给管理员看的**（带算式与出路）：`too_small` → 「上下文窗口不能低于 65536（传入 …）。低于此值平台算不出正的压缩预算（`窗口 − 输出上限 − max(2000, 10%×窗口)`），压缩会静默关闭」；
@@ -2790,8 +2790,7 @@ judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls
 - **不带键 / `null` 不设下限**（#318 正文第 3 条）：「没配窗口」是另一条既有口径（配预算时报 `max_output_tokens / context_window_missing`）；
   而**新建表单留空发的是显式 `null`**（下面「新建与编辑不对称」那一条）⇒ 拒 `null` 会把「建一个没配窗口的模型」（典型：embedding 位）在门户里堵死。
 - **下限只管本次提交的值**：存量/带外配出来的小窗口（例：`context_window: 8000`）仍可以只改预算、只改名字，门户不会因为新下限而拒。
-- ⚠ **落库的是归一后的 `number`，不是调用方原字符串**（#325）：网关 `model_info.context_window`、镜像的 `metadata.context_window`、以及双写的
-  `model_info.max_output_tokens` / `litellm_params.max_tokens` 写的都是 `positiveIntOrNull()` 的结果。此前写侧**原样透传**
+- ⚠ **落库的是归一后的 `number`，不是调用方原字符串**（#325）：网关 `model_info.context_window`、镜像的 `metadata.context_window`、以及 `litellm_params.max_tokens` 写的都是 `positiveIntOrNull()` 的结果。此前写侧**原样透传**
   （带外 `PATCH {"model_info":{"context_window":"262144"}}` 真网关就存成字符串 `'262144'`，2026-10-20 dev 实测）
   ⇒ 数字串会永久留在目录里。⚠ **读侧（列表 DTO / 心跳下行）仍然原样回读存量值**：写侧归一只保证**今后经门户写入的**永远干净，
   带外写进来的旧形态靠 #316 的读侧归一兜（runner 不受影响），不靠这里。
@@ -5814,7 +5813,7 @@ portal 只问「这条事件是不是 stream 档」。现查（本机已安装�
 错误：`400 validation_failed`（条数/字节超限、`payload` 非对象、`client_event_id` 格式非法）；`401 token_invalid / token_revoked`；`403 run_ownership_mismatch`；`404 run_not_found`；`409 lease_lost`；`409 run_terminal`（终态 run 不再接受事件——终态 barrier，runner §7.6）；`429 rate_limited`；5xx 无限退避重试（§9.13）。
 
 ### 9.5 `POST /api/internal/heartbeat`（U4：心跳 + 租约续期）
-> ⚠️ **#1181 说明。** 心跳下行仍带 `max_output_tokens`（后端未改），但 runner 不再钳制它：只有当两值都是合法正整数且 `max_output_tokens ≤ floor(context_window/4)` 时才透传 `{context_window, max_output_tokens}`，否则整对不传元数据（不发明值）。管理台已无独立 `max_output_tokens` 字段（见 §4.9）。
+> ⚠️ **#1181 说明。** 心跳下行仍带 `max_output_tokens`（后端未改，值改由 `litellm_params.max_tokens` 供给），但 runner 不再钳制它：只有当两值都是合法正整数且 `max_output_tokens ≤ floor(context_window/4)` 时才透传 `{context_window, max_output_tokens}`，否则整对不传元数据（不发明值）。管理台已无独立 `max_output_tokens` 字段（见 §4.9）。
 
 
 请求（间隔 **15s** ⚠️）：
