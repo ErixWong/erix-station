@@ -132,7 +132,7 @@ describe('usageTone：≤50 不变色、锚点间线性插值、>100 钳到 100�
   it('对比度扫描：50→100 每 0.5，白底对比全程 ≥ 4.5', () => {
     const chan = (c: number) => {
       const s = c / 255;
-      return s <= 0.03928 ? s / 12.94 : ((s + 0.055) / 1.055) ** 2.4;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
     };
     const contrastWhite = (rgbText: string) => {
       const [r, g, b] = rgbText.slice(4, -1).trim().split(/\s+/).map(Number);
