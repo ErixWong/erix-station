@@ -68,11 +68,12 @@ systemctl enable --now station-firewall.path
 ```
 
 **Align the watched path with the stack.** `station-firewall.path` watches
-`/docker/station-edge/firewall/rules.v4`, which is the production host directory behind the compose
-variable `FIREWALL_RULES_DIR_HOST` (the container-internal path is fixed at `/etc/traefik/firewall`).
-In production set `FIREWALL_RULES_DIR_HOST=/docker/station-edge/firewall` in the stack's env file; the
-development default (`./traefik/firewall`, a repo-relative directory) needs that one `PathModified=` line
-edited to match — or the switch below.
+`/docker/station-edge/firewall/rules.v4`, which is the **compose default** of the variable
+`FIREWALL_RULES_DIR_HOST` (the container-internal path is fixed at `/etc/traefik/firewall`) ⇒ on a
+stack started with defaults the watched file and the file the reconciler writes are the same file,
+nothing to align. Only a stack that **overrides** `FIREWALL_RULES_DIR_HOST` (e.g. a development machine
+pointing it at a temporary directory) needs that one `PathModified=` line edited to match — or the
+switch below.
 
 **Optional switch file** (isolated development machines only — `0` gives up the "FDE → the host's other
 ports" tightening, so never use it on a shared host):
