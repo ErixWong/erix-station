@@ -28,6 +28,8 @@ import { listCapabilitiesForFde, listMcpServersForFde } from './market.js';
 // 估算器（`erix-agent` 的 `estimateTokens`，实现见 `node_modules/erix-agent/src/tokens.js`：
 // CJK 1.5 tok/char、非 CJK 3.5 char/tok、×1.15、向上取整）。本仓**不另写第二套 tokenizer**。
 import { estimateTokens } from 'erix-agent';
+// issue #1182 缺陷 2：写侧 token 闸按 `{{language}}` 渲染后的**最坏情况**估（见 `agentsMdGateWorstTokens`）。
+import { languageTokenWorstCase } from './language-token.js';
 
 // 容器内用户名固定 erix（⚠️ 待决策者确认，user-space §2.4）。
 export const FDE_CONTAINER_USER = 'erix';
@@ -549,6 +551,23 @@ export function agentsMdTemplateWorstTokens() {
 export function agentsMdGateRenderTokens(override) {
   return String(override ?? '') !== ''
     ? estimateTokens(String(override))
+    : agentsMdTemplateWorstTokens();
+}
+
+/**
+ * 写侧 token 闸真正该量的数：`{{language}}` **渲染后**的最坏情况 token 数（issue #1182 缺陷 2）。
+ *
+ * 与 `agentsMdGateRenderTokens` 的区别只在覆写那一支：后者量的是未渲染原文（展示用）；闸不能量那个——
+ * `{{language}}` 的替换发生在 claim 时（`internal.js`），缺省 / 非法 locale 时每处 `{{language}}`（12 字节）会
+ * 替换为兜底值 `跟随用户消息的语言`（27 字节），只看原文会低估 ⇒ 含若干占位符的覆写能绕过闸。
+ *   - `override` 非空 ⇒ `estimateTokens(languageTokenWorstCase(override))`（每处占位符按最长那份展开）；
+ *   - `override` 为空 ⇒ 内置模板最坏情况（`agentsMdTemplateWorstTokens`，模板本身不含占位符）。
+ *
+ * 仍是纯函数、不读库⇒无 TOCTOU。SQL 算不了 token ⇒ 这个数由 JS 算好后喂进 `SAVE_SQL`（见 `platform-prompts.js`）。
+ */
+export function agentsMdGateWorstTokens(override) {
+  return String(override ?? '') !== ''
+    ? estimateTokens(String(languageTokenWorstCase(override)))
     : agentsMdTemplateWorstTokens();
 }
 

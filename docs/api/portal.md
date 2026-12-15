@@ -4214,9 +4214,9 @@ Content-Type: application/json
 | HTTP | Body | When |
 |---|---|---|
 | `200` | **the full GET DTO** (from `RETURNING` ⇒ what comes back is the stored copy, the input is not echoed) + `materializeEnqueued: <count>` | the save succeeded |
-| `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` is not a string / the key is absent / `null` / out of bounds ⇒ **nothing is persisted** |
+| `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` is not a string / the key is absent / `null` / **whitespace-only** (trims to empty but is not `""`) / out of bounds ⇒ **nothing is persisted** (#1182: a whitespace-only value would otherwise save and make every later run fail at start-up, because the engine and the summarizer-knob validators reject `value.trim() === ''`) |
 | `400` | `validation_failed` + `details={field:'body'}` | the request body is not a JSON object (`"just a string"`, `42`, `[]`)|
-| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_tokens, render_limit_tokens}` | **injected body over the token limit**: `override || template` > `render_limit_tokens` (16384 tokens) ⇒ **not one write statement is issued** |
+| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_tokens, render_limit_tokens}` | **injected body over the token limit**: `override || template` > `render_limit_tokens` (16384 tokens), counted **after** the `{{language}}` worst-case expansion (see §4.19-3) ⇒ **not one write statement is issued** |
 | `403` | `forbidden` | not an administrator |
 | `405` | `method_not_allowed` | any method other than `PUT` |
 | `429` | `rate_limited` + a `Retry-After` header (`retryable:true`) | **saving too often** (#664): rate limited per "operator + endpoint", past the threshold ⇒ **not one write statement is issued** |
@@ -4224,6 +4224,12 @@ Content-Type: application/json
 
 ⚠ **No new error code**: every failure in this section is one of the existing `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited` (`details.field` is what says which cell).
+
+**Whitespace-only text is rejected (#1182)**: a `text` whose `trim()` is empty but that is not `""` (e.g. `"   "`, `"\n"`)
+returns `400 validation_failed` with `details={field:'text', max_bytes}` and **not one write statement is issued** — such a
+value passes "is a string + within the byte cap" but every downstream validator (`erix-agent` orchestrator / assembly-validators,
+and `runner/lib/compact-knobs.js` `collectSummarizerPromptProblems`) rejects `value.trim() === ''`, so persisting it would make
+every later run throw at start-up. `""` stays legal (it means "follow the built-in").
 
 **Rate limiting (#664)**: each of the three `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
 the read-only `GET /api/admin/prompts` **is not rate limited**. What is limited is **successful saves** (`createRateLimiter` has only
@@ -4265,7 +4271,7 @@ The gate sits in **two places** (not redundancy):
 
 | Place | What it stops | Shape |
 |---|---|---|
-| the JS pre-gate (before the **write**)| the ordinary over-the-limit | computes `estimateTokens` of the **value being written** (only writing `agents_md_override` changes the injected body; writing the other fields ⇒ gate value 0, no DB read ⇒ **no TOCTOU**) ⇒ past the limit a straight 400, **not one write statement is issued** (criterion `P6`)|
+| the JS pre-gate (before the **write**)| the ordinary over-the-limit | computes the token count of the **value being written**, on its **`{{language}}` worst-case rendering** (`agentsMdGateWorstTokens`, see below; only writing `agents_md_override` changes the injected body; writing the other fields ⇒ gate value 0, no DB read ⇒ **no TOCTOU**) ⇒ past the limit a straight 400, **not one write statement is issued** (criterion `P6`)|
 | the SQL gate (inside the same statement)| defence in depth | `INSERT … SELECT … WHERE rendered_tokens <= $5` (the token count is carried in as a parameter — SQL cannot count tokens) ⇒ past the limit the INSERT is fed 0 rows, **no cell written, zero audit rows**, the JS side reports the same 400 from `written = 0` |
 
 the `details` the two gates report are byte-for-byte the same shape (constants are carried into SQL by JS as parameters, SQL copies no numbers; this wording goes back earliest to
@@ -4295,11 +4301,13 @@ delivered through the claim ticket as a system-prompt injection, not as a `~/AGE
 identity line is injected any more ⇒ it is not counted by the token gate. The gate is
 `estimateTokens(override || template)` with the template taken as the **larger** of the zh / en copies.
 
+⚠ **The gate counts `{{language}}` at its worst case (#1182)**: the `{{language}}` replacement happens later, at **claim time** (`internal.js`), so the **raw** override text under-counts — under the default / invalid locale each `{{language}}` (12 bytes) grows into `跟随用户消息的语言` (27 bytes). The gate therefore charges `estimateTokens(languageTokenWorstCase(override))` — every `{{language}}` replaced by that longest fallback before counting (`agentsMdGateWorstTokens`, `portal/src/materializer.js`; the longest value is single-sourced from `languageDisplayName`'s fallback, `languageTokenWorstCase` in `language-token.js`). An override that fits when read raw but overflows once rendered is now rejected with `400` and **nothing written**. The DTO's `bodyTokens` display keeps the **un-rendered** wording (`agentsMdGateRenderTokens`) — display and gate are deliberately two different things.
+
 **The built-in default texts are bilingual (issue #1008, option A)** [measured]:
 
-- `AGENTS_MD_TEMPLATE_BODY` and `TITLE_SYSTEM_PROMPT` each have an English twin (`AGENTS_MD_TEMPLATE_BODY_EN` in `portal/src/materializer.js`, `TITLE_SYSTEM_PROMPT_EN` in `portal/src/title-llm.js`); the Chinese originals are **not moved by one byte**. The administrator's override is **copied byte for byte** — language takes no part in any processing of it (when `override !== ''` the locale is not even consulted).
+- `AGENTS_MD_TEMPLATE_BODY` and `TITLE_SYSTEM_PROMPT` each have an English twin (`AGENTS_MD_TEMPLATE_BODY_EN` in `portal/src/materializer.js`, `TITLE_SYSTEM_PROMPT_EN` in `portal/src/title-llm.js`); the Chinese originals are **not moved by one byte**. The administrator's override is **copied byte for byte** — with one exception: if the override contains `{{language}}`, that token is replaced by the owner's language at render time (claim time for the `~/AGENTS.md` injection, `resolveEffectiveTitlePrompt` for the title prompt); an override without the placeholder takes no part in any language processing (when `override !== ''` and the text has no placeholder the locale is not even consulted, #1182).
 - **How the language is chosen**: the `~/AGENTS.md` copy follows the **workstation owner's** `users.locale` (looked up by `fde_name`, `portal/src/platform-prompts.js:360`); the conversation-title system prompt follows the **session owner's** `users.locale` (`title-llm.js#titleSystemPromptFor`, `portal/src/title-llm.js:71`). Every value passes through `normalizeUserLocale()`, and **`null` / a dirty value / no row / a failed read ⇒ `zh-CN`** (= the byte-for-byte behaviour before that ticket, which is why its existing criteria did not have to move). The admin console DTO and the HTTP response render the **built-in default text** by the **request language** (`resolveRequestLocale(req)`) — the two questions are different and stay separate.
-- **The write-side token gate takes the worst case across the two languages**: at save time nobody knows which language a seat's template will render in, so the gate counts `estimateTokens` of the **larger** of the two built-in templates (`agentsMdTemplateWorstTokens()`, `portal/src/materializer.js`).
+- **The write-side token gate takes the worst case across the two languages**: at save time nobody knows which language a seat's template will render in, so the gate counts `estimateTokens` of the **larger** of the two built-in templates (`agentsMdTemplateWorstTokens()`, `portal/src/materializer.js`). The `{{language}}` placeholder in an override is likewise counted at its **worst-case rendering** (#1182, see the note above).
 - The English body's self-discipline: **the item count corresponds one-to-one with the Chinese** — and it does **not** reach for raising `AGENTS_MD_INJECT_MAX_TOKENS` to get past the write-side gate.
 
 #### 4.19-4 `materializeEnqueued` and the effective timing

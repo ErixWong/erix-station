@@ -32,6 +32,7 @@ import {
   agentsMdGateRenderBudget,
   agentsMdGateFdeName,
   agentsMdGateRenderTokens,
+  agentsMdGateWorstTokens,
   agentsMdTemplateWorstTokens,
   agentsMdBodyInjectTokens,
   AGENTS_MD_EXAMPLE_FDE_NAME,
@@ -40,6 +41,8 @@ import {
 } from '../src/materializer.js';
 // 写侧 token 闸用引擎同一个估算器（issue #1153，261214-26）；测试直接拿它对账闸算子。
 import { estimateTokens } from 'erix-agent';
+// issue #1182 缺陷 2：占位符字面是闸最坏展开的单一真相，测试同一源取用。
+import { LANGUAGE_TOKEN } from '../src/language-token.js';
 // `P13`：写侧闸的最坏情况标识行必须从 `FDE_NAME_RE` 这条单一真相导出（不是手抄的 63）。
 import { FDE_NAME_MAX_LEN, FDE_NAME_RE } from '../src/projects.js';
 // 判据 `P9` 的跨包对账：portal 的注入上限必须等于 runner 注入侧的那个常量。
@@ -53,7 +56,7 @@ import {
   COACH_JUDGE_PROMPT_MAX_BYTES, ENGINE_PROMPT_FIELD_MAX_BYTES, readCoachJudgePrompt,
   toPlatformPromptsDto,
   getPlatformPrompts, readTimeoutMs, resolveEffectiveAgentsMd, resolveEffectiveTitlePrompt,
-  resolveFromRow, updatePlatformPrompts,
+  resolveFromRow, updatePlatformPrompts, resolveEnginePrompts,
 } from '../src/platform-prompts.js';
 import { JUDGE_SYSTEM_PROMPT } from '../src/coach-judge.js';
 
@@ -491,12 +494,26 @@ test('#1008P16c 管理员覆写（title_prompt 非空）⇒ 无论属主语言�
     assert.equal(title.isDefault, false);
     assert.equal(title.text, OVERRIDE, '管理员写的是什么就是什么，语言不参与任何加工');
   }
-  // 工单 261215-01（issue #1177 片 A）：契约变化——覆写分支现在**也**读属主语言（才能替换覆写正文里的
-  //   `{{language}}` 占位符）。这条 `SELECT locale` 现在**会**发出；本例的覆写正文里没有占位符 ⇒ 读了也
-  //   不改文本（`text` 仍逐字节等于 OVERRIDE，见上面那条断言）。见 platform-prompts.js 内注释。
+  // issue #1182 优化 6：覆写正文里**不含** `{{language}}` 占位符 ⇒ 根本不需要属主语言 ⇒ 一条 `SELECT locale`
+  //   都不发（旧口径无条件多发一条，为 #1177 片的覆写占位符服务；现在只在默认分支或覆写含占位符时才读）。
+  //   `text` 仍逐字节等于 OVERRIDE（上面逐 userId 断言已钉）。
+  assert.equal(
+    pool.statements.filter((st) => st.sql.startsWith('SELECT locale FROM users')).length, 0,
+    '覆写且不含占位符 ⇒ 一条 SELECT locale 都不发',
+  );
+});
+
+test('#1008P16c2 覆写正文含 {{language}} ⇒ 仍会读属主语言（为替换占位符服务）', async () => {
+  const OVERRIDE = 'Answer in {{language}} only.';
+  const pool = new PromptsFakePool({
+    users: localeUsers(),
+    row: { agents_md_addendum: '', agents_md_override: '', title_prompt: OVERRIDE, updated_at: null, updated_by: ACTOR },
+  });
+  const title = await resolveEffectiveTitlePrompt({ pool, userId: OWNER_EN, log: console });
+  assert.equal(title.text, 'Answer in English only.', '覆写含占位符 ⇒ 按属主语言（en）替换');
   assert.ok(
     pool.statements.some((st) => st.sql.startsWith('SELECT locale FROM users')),
-    '覆写分支现在也读属主语言（为 `{{language}}` 服务）⇒ 这条 SELECT 应发出',
+    '覆写含占位符 ⇒ 需要 locale 去替换 ⇒ 这条 SELECT 应发出',
   );
 });
 
@@ -2228,4 +2245,84 @@ test('#261215-01E8 HTTP：七个新端点各 400（超 2000）/ 200（写入后 
   } finally {
     await s.close();
   }
+});
+
+// ==== issue #1182 缺陷 1：只含空白的文本不能保存，也不得下发 ====
+test('#1182-B1a 写侧：PUT "   " / "\n" ⇒ 400 validation_failed（details.field=text）且一条写语句都不发；"" 仍合法', async () => {
+  for (const [label, blank] of [['空格', '   '], ['换行', '\n'], ['混合空白', ' \t\n ']]) {
+    const pool = new PromptsFakePool({ row: { agents_md_override: '', title_prompt: '旧' } });
+    let err = null;
+    try {
+      await updatePlatformPrompts({ pool, field: 'titlePrompt', text: blank, actorId: ACTOR });
+    } catch (caught) {
+      err = caught;
+    }
+    assert.ok(err, `${label}：只含空白必须被拒`);
+    assert.equal(err.code, 'validation_failed', `${label}：复用既有错误码`);
+    assert.equal(err.details.field, 'text', `${label}：details.field 必须是 text`);
+    assert.equal(pool.statements.length, 0, `${label}：一条语句都不该发（不落库）`);
+    assert.equal(pool.row.title_prompt, '旧', `${label}：旧值仍在`);
+  }
+  // `""` 仍是合法值（= 跟随内置）：空白闸不能误伤空串。
+  const emptyPool = new PromptsFakePool();
+  const ok = await updatePlatformPrompts({ pool: emptyPool, field: 'titlePrompt', text: '', actorId: ACTOR });
+  assert.equal(ok.prompts.titlePrompt.isDefault, true, '"" 仍是合法的「跟随内置」值');
+});
+
+test('#1182-B1b 读侧 resolveEnginePrompts：空白串值不下发（防手工 UPDATE 绕过写侧闸）', async () => {
+  const log = { debug() {}, info() {}, warn() {}, error() {} };
+  // 部分空白：只保留 trim 后非空的那格。
+  const mixedPool = new PromptsFakePool({
+    row: {
+      agents_md_override: '', title_prompt: '',
+      engine_judge_prompt_system: '   ',
+      engine_judge_prompt_intro: '真实值',
+      summarizer_prompt_system: '\n\t',
+    },
+  });
+  assert.deepEqual(
+    await resolveEnginePrompts({ pool: mixedPool, locale: null, log }),
+    { judge: { intro: '真实值' } },
+    '空白串键被剔除，真实值保留，summarizer 全空 ⇒ 该组不出现',
+  );
+  // 全空白 ⇒ {}（与「未配置」逐字节同形）。
+  const allBlankPool = new PromptsFakePool({
+    row: { engine_judge_prompt_system: ' ', summarizer_prompt_guide: '  \n  ' },
+  });
+  assert.deepEqual(await resolveEnginePrompts({ pool: allBlankPool, locale: null, log }), {}, '全空白 ⇒ {}');
+});
+
+// ==== issue #1182 缺陷 2：{{language}} 不得绕过写侧 token 闸 ====
+test('#1182-B2a 原文 token 不超、含若干 {{language}} 且最坏渲染超 ⇒ PUT agentsMd 400、一条写语句不发', async () => {
+  // 每处 `{{language}}` 未渲染 12 ASCII 字节（≈几个 token），最坏展开为 `跟随用户消息的语言`（9 CJK 字 ⇒ ≈16 token）。
+  // 堆足够多占位符 ⇒ 原文不超闸、最坏渲染超闸；闸若只看原文就会漏放。
+  const over = LANGUAGE_TOKEN.repeat(1200);
+  assert.ok(agentsMdGateRenderTokens(over) <= AGENTS_MD_INJECT_MAX_TOKENS,
+    `前提：未渲染原文 token 不超（实际 ${agentsMdGateRenderTokens(over)}）`);
+  assert.ok(agentsMdGateWorstTokens(over) > AGENTS_MD_INJECT_MAX_TOKENS,
+    `前提：最坏渲染 token 超（实际 ${agentsMdGateWorstTokens(over)}）`);
+  const pool = new PromptsFakePool({ row: { agents_md_override: '', title_prompt: '' } });
+  let err = null;
+  try {
+    await updatePlatformPrompts({ pool, field: 'agentsMd', text: over, actorId: ACTOR });
+  } catch (caught) {
+    err = caught;
+  }
+  assert.ok(err, '最坏渲染超限必须被拒');
+  assert.equal(err.code, 'validation_failed');
+  assert.equal(err.details.field, 'text');
+  assert.equal(err.details.render_limit_tokens, AGENTS_MD_INJECT_MAX_TOKENS);
+  assert.ok(err.details.rendered_tokens > AGENTS_MD_INJECT_MAX_TOKENS, '报错里的 rendered_tokens 是最坏情况数');
+  assert.equal(pool.statements.filter((r) => /INSERT INTO platform_prompts/.test(r.sql)).length, 0,
+    '一条写语句都不发');
+});
+
+test('#1182-B2b 贴着上限但最坏渲染仍不超 ⇒ 通过（最坏闸不能误伤真能放下的覆写）', async () => {
+  // 逐字符铺到「最坏渲染正好 == 上限」（不超），含一处占位符 ⇒ 应能保存。
+  let s = LANGUAGE_TOKEN;
+  while (agentsMdGateWorstTokens(s) < AGENTS_MD_INJECT_MAX_TOKENS) s += 'x';
+  assert.equal(agentsMdGateWorstTokens(s), AGENTS_MD_INJECT_MAX_TOKENS, '正好贴上限（==不超）');
+  const pool = new PromptsFakePool({ row: { agents_md_override: '', title_prompt: '' } });
+  const ok = await updatePlatformPrompts({ pool, field: 'agentsMd', text: s, actorId: ACTOR });
+  assert.equal(ok.prompts.agentsMd.isDefault, false, '贴上限但未超 ⇒ 保存成功');
 });
