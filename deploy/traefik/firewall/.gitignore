@@ -1,0 +1,6 @@
+# 运行时生成物（issue #1163）：portal reconciler 在本目录写 `rules.v4`（mode 600，宿主侧防火墙规则，
+# 由 deploy/firewall/ 的 apply 脚本消费）。它属于部署期产物，**绝不入库**——否则开发栈里
+# portal 一写盘，主工作树就会多出未跟踪文件（且属主是容器 root，普通用户删不掉/读不了）。
+# 与本目录同级的 `dynamic/.gitignore` 同一口径：只留本文件，其余一律忽略。
+*
+!.gitignore
