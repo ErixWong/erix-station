@@ -44,6 +44,7 @@ import { createHash } from 'node:crypto';
 import {
   renderHomeAgentsMd,
   agentsMdGateRenderTokens,
+  agentsMdGateWorstTokens,
   agentsMdTemplateWorstTokens,
   agentsMdBodyInjectTokens,
   AGENTS_MD_EXAMPLE_FDE_NAME,
@@ -825,16 +826,20 @@ function renderLimitDetails(spec, renderedTokens) {
  * 口径（261214-26 token 化 + 261214-30 评审返修）：
  *   * 注入正文 = `override || 内置模板`（标识行不进 prompt）⇒ **只有写 `agents_md_override`
  *     这一格会改变注入正文**。写别的字段闸值恒 0（正文不变；那一格的旧值早在它自己被写时过了闸）。
- *   * 闸值是**本次要写进去的那个值本身**算出来的（`agentsMdGateRenderTokens(value)`，纯函数、不读库）
+ *   * 闸值是**本次要写进去的那个值本身**算出来的（`agentsMdGateWorstTokens(value)`，纯函数、不读库）
  *     ⇒ **没有 TOCTOU**：值就是要落库的值，不存在「预读的旧值 ≠ 锁行时的值」那一档
  *     （评审 MAJOR①：上一版先 `SELECT` 读对面那一列再算，而 SQL 只比较传进去的数 ⇒ 锁行前被别人改
  *     那一列时 SQL 闸形同虚设；改成只算本次写入值之后，这条缝不存在了）。
+ *   * 闸值按 `{{language}}` **渲染后的最坏情况**算（issue #1182 缺陷 2：占位符替换发生在 claim 时，
+ *     只看未渲染原文会低估 ⇒ 含占位符的覆写能绕过闸）；展示口径 `bodyTokens` 仍用未渲染原文的
+ *     `agentsMdGateRenderTokens`，与这道闸是两件事。
  *   * SQL 里那道 `WHERE rendered_tokens <= $5` 仍在（同一条语句里写设置 + 审计 + 闸，P8 的形状不变）：
  *     它拦的是「JS 预闸之后传参被改」这种不可能的形状，留着是纵深。
  */
 function gateTokensForWrite({ spec, value }) {
   if (spec.column !== 'agents_md_override') return 0;
-  return agentsMdGateRenderTokens(typeof value === 'string' ? value : '');
+  // issue #1182 缺陷 2：按 `{{language}}` 渲染后的最坏情况算（空 override ⇒ 模板最坏情况）。
+  return agentsMdGateWorstTokens(typeof value === 'string' ? value : '');
 }
 
 /**
@@ -885,7 +890,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   if (!spec) fail('field', `未知字段：${String(field)}（只支持 agentsMd / titlePrompt / coachJudgePrompt）`, undefined, `unknown field: ${String(field)} (only agentsMd / titlePrompt / coachJudgePrompt are supported)`);
   const value = cleanTextField(field, { text });
   // ★ 写侧 token 闸按**最坏情况**算：注入正文 = `override || 内置模板`，模板取中 / 英 token 更大的一份
-  //   （见 `agentsMdGateRenderTokens`）；标识行不进 prompt ⇒ 不进这道闸（261214-26）。
+  //   （见 `agentsMdGateWorstTokens`：按 `{{language}}` 渲染后最坏情况，#1182）；标识行不进 prompt ⇒ 不进这道闸（261214-26）。
   //   DTO 的 `effectiveText`/`templateBytes` 仍是字节预览（契约 §6），与这道 token 闸是两件事。
   // 闸一（JS 预闸，**写之前**）：只有写覆写那一格会改变注入正文（纯函数、不读库 ⇒ 无 TOCTOU）。
   let gateTokens = 0;

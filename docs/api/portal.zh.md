@@ -4155,6 +4155,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 ⚠ **写侧上限按 token 算，不是字节**（261214-26 / #1153）：`renderedLimitTokens = 16384`，用引擎同一个估算器
 （`erix-agent` 的 `estimateTokens`）数**注入正文** = `override || 内置模板`（内置模板取中/英里**更大**的那份——
 每个工位的模板语言跟它的属主）。标识行**不进**注入正文，也不进这道闸。
+⚠ **闸按 `{{language}}` 的最坏情况计（#1182）**：`{{language}}` 的替换发生在**claim 时**（`internal.js`），所以**未渲染的原文**会低估——缺省 / 非法 locale 时每处 `{{language}}`（12 字节）会长成 `跟随用户消息的语言`（27 字节）。闸因此按 `estimateTokens(languageTokenWorstCase(override))` 计——每处 `{{language}}` 先换成那句最长兜底值再数（`agentsMdGateWorstTokens`，`portal/src/materializer.js`；最长值与 `languageDisplayName` 兜底值同源，见 `language-token.js` 的 `languageTokenWorstCase`）。原文装得下、渲染后装不下的覆写现在会被 `400` 拒且**不落库**。DTO 的 `bodyTokens` 展示仍是**未渲染**口径（`agentsMdGateRenderTokens`）——展示与闸是两件事。
 `templateBytes` / `effectiveBytes` / `effectiveText` 仍是按固定示例工位名 `example` 渲染的字节预览，**只供展示、
 不是闸**；以 `PUT` 返回的 `details`（`rendered_tokens` / `render_limit_tokens`）为准。
 
@@ -4201,7 +4202,7 @@ Content-Type: application/json
 | `200` | **完整 GET DTO**（出自 `RETURNING` ⇒ 回的是落库那份，不回显输入）+ `materializeEnqueued: <条数>` | 保存成功 |
 | `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` 不是字符串 / 键缺席 / `null` / **只含空白**（trim 后为空但不是 `""`）/ 越界 ⇒ **不落库**（#1182：这种值本可以保存下去、却让后续每个 run 启动期报错，因为引擎与摘要器旋钮的校验都拒 `value.trim() === ''`）|
 | `400` | `validation_failed` + `details={field:'body'}` | 请求体不是 JSON 对象（`"just a string"`、`42`、`[]`）|
-| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_tokens, render_limit_tokens}` | **注入正文超 token 上限**：`override || 模板` > `render_limit_tokens`（16384 tokens）⇒ **一条写语句都不发** |
+| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_tokens, render_limit_tokens}` | **注入正文超 token 上限**：`override || 模板` > `render_limit_tokens`（16384 tokens），按 `{{language}}` **最坏情况展开后**计（见 §4.19-3）⇒ **一条写语句都不发** |
 | `403` | `forbidden` | 非管理员 |
 | `405` | `method_not_allowed` | `PUT` 之外的方法 |
 | `429` | `rate_limited` + `Retry-After` 头（`retryable:true`） | **保存过于频繁**（#664）：按「操作者 + 端点」限流，超阈值 ⇒ **一条写语句都不发** |
@@ -4254,7 +4255,7 @@ Content-Type: application/json
 
 | 位置 | 拦什么 | 形态 |
 |---|---|---|
-| JS 预闸（写**之前**）| 常态超限 | 算**本次要写的值**的 `estimateTokens`（只有写 `agents_md_override` 会改变注入正文；写别的字段 ⇒ 闸值 0，不读库 ⇒ **没有 TOCTOU**）⇒ 超了直接 400，**一条写语句都不发**（判据 `P6`）|
+| JS 预闸（写**之前**）| 常态超限 | 算**本次要写的值**的 token 数，按它的 **`{{language}}` 最坏情况渲染**（`agentsMdGateWorstTokens`，见下；只有写 `agents_md_override` 会改变注入正文；写别的字段 ⇒ 闸值 0，不读库 ⇒ **没有 TOCTOU**）⇒ 超了直接 400，**一条写语句都不发**（判据 `P6`）|
 | SQL 闸（同一条语句里）| 纵深 | `INSERT … SELECT … WHERE rendered_tokens <= $5`（token 数由 JS 算好当参数送进去——SQL 算不了 token）⇒ 超限就喂给 INSERT 0 行，**一格没写、审计零行**，JS 侧据 `written = 0` 报同一个 400 |
 
 两条闸报出的 `details` 逐字同形（常量由 JS 当参数送进 SQL，SQL 里不抄数字）。
@@ -4288,7 +4289,7 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 
 - `AGENTS_MD_TEMPLATE_BODY`、`TITLE_SYSTEM_PROMPT` 各有一份英文件（`AGENTS_MD_TEMPLATE_BODY_EN` 在 `portal/src/materializer.js`、`TITLE_SYSTEM_PROMPT_EN` 在 `portal/src/title-llm.js`），中文原件**一个字节都不动**。管理员的 override **逐字节照搬** —— 语言不参与对它的任何加工（`override !== ''` 时连 locale 都不查）。
 - **语言怎么选**：`~/AGENTS.md` 那一份跟**工位属主**的 `users.locale`（按 `fde_name` 查，`portal/src/platform-prompts.js:360`）；会话标题的 system prompt 跟**会话属主**的 `users.locale`（`title-llm.js#titleSystemPromptFor`，`portal/src/title-llm.js:71`）。取值一律过 `normalizeUserLocale()`，**`null` / 脏值 / 查不到 / 读失败 ⇒ `zh-CN`**（= 那张单之前的逐字节行为，这也是它既有判据一条都不用改的原因）。管理台 DTO 与 HTTP 响应里的**内置默认文本**按**请求语言**渲染（`resolveRequestLocale(req)`）—— 两个问题不同，也保持分开。
-- **写侧字节闸取两种语言的更坏那份**：保存时不知道这份文本日后会渲染成哪种语言，所以 `agentsMdGateRenderBudget()`（`portal/src/materializer.js:546`）的 `templateBytes` 取两份模板正文的**较大**值，标识行取两者的**更长**那份（同一个 `fdeName`，按字节取 max）。
+- **写侧字节闸取两种语言的更坏那份**：保存时不知道这份文本日后会渲染成哪种语言，所以 `agentsMdGateRenderBudget()`（`portal/src/materializer.js:546`）的 `templateBytes` 取两份模板正文的**较大**值，标识行取两者的**更长**那份（同一个 `fdeName`，按字节取 max）。覆写里的 `{{language}}` 占位符同样按**最坏情况渲染**计入 token 闸（#1182，见上）。
 - 英文正文的自律：**条数与中文一一对应、字节数不超过中文** —— 而且**不靠抬高** `AGENTS_MD_INJECT_MAX_BYTES` 去绕过写侧闸。
 
 #### 4.19-4 `materializeEnqueued` 与生效时机

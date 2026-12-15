@@ -52,3 +52,24 @@ export function renderLanguageToken(text, locale) {
   if (!text.includes(LANGUAGE_TOKEN)) return text;   // 快路径：不含占位符 ⇒ 逐字节不变（也是「既有文本零影响」的实现保证）
   return text.replaceAll(LANGUAGE_TOKEN, languageDisplayName(locale));
 }
+
+/**
+ * 把文本里的 `{{language}}` 按**最坏情况**展开（用于写侧 token 闸，issue #1182 缺陷 2）。
+ *
+ * 为什么要它：写侧 token 闸量的是**未渲染原文**，而 `{{language}}` 的替换发生在 claim 时
+ * （`internal.js`）。缺省 / 非法 locale 时每处 `{{language}}`（12 字节）会替换为兜底值
+ * `跟随用户消息的语言`（27 字节）⇒ 只看原文会低估，含若干占位符的覆写可以绕过 `AGENTS_MD_INJECT_MAX_TOKENS`。
+ * 闸因此按「每处占位符都换成最长那份」渲染后再估 token。
+ *
+ * 最长替换值与 `languageDisplayName` 的兜底值同源（`languageDisplayName(null)`），不另抄一份字面量；
+ * 非字符串入参原样返回（与 `renderLanguageToken` 一致）；不含占位符 ⇒ 逐字节不变。
+ *
+ * @param {unknown} text 待估文本
+ * @returns {unknown} 每处 `{{language}}` 都换成最长替换值后的文本；非字符串原样透传
+ */
+export function languageTokenWorstCase(text) {
+  if (typeof text !== 'string') return text;
+  if (!text.includes(LANGUAGE_TOKEN)) return text;
+  // 兜底值（`languageDisplayName(null)`）是三档中最长的一份 ⇒ 拿它展开就是 token 最坏情况。
+  return text.replaceAll(LANGUAGE_TOKEN, languageDisplayName(null));
+}
