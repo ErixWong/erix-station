@@ -222,6 +222,10 @@ export const zhCN = {
       shortUnknown: '?',
       shortLifetime: '累',
       badgeUnknownTitle: '暂时拿不到读数',
+      // #1195：徽标「状态词」（颜色不单独承重，色觉差异用户也要能读出接近/用满/超额）。
+      badgeNearLimit: '接近额度',
+      badgeUsedUp: '额度已用满',
+      badgeOverLimit: '已超额度 {amount}',
       fullDay: '本日',
       fullMonth: '本月',
       fullUnknown: '周期未知',

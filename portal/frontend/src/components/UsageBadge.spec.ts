@@ -282,3 +282,64 @@ describe('事件契约（父级回调 + DOM 复述）', () => {
     expect(w.get('[data-test="host-open"]').text()).toBe('1');
   });
 });
+
+// #1195：徽标按百分比连续变色 + 状态词。
+// jsdom/cssstyle 可能把 inline color 规范化成 'rgb(194, 65, 12)'，也可能保留 'rgb(194 65 12)'——
+// 两种写法都接受（去空白后比对）。
+const normColor = (s: string) => s.replace(/\s+/g, '');
+const expectColor = (styleColor: string, raw: string) => {
+  const comma = raw.replace(/ (\d)/g, ',$1').replace(/\s+/g, '');
+  expect([comma, raw.replace(/\s+/g, '')]).toContain(normColor(styleColor));
+};
+
+describe('徽标按百分比连续变色 + 状态词（#1195）', () => {
+  it('20%（≤50）：无 inline 颜色，文本与现状逐字一致', () => {
+    const w = mountBadge({ quota: quota() });
+    const badge = w.get('[data-test="usage-badge"]');
+    const el = badge.element as HTMLElement;
+    expect(el.style.color).toBe('');
+    expect(el.style.borderColor).toBe('');
+    expect(badge.attributes('style')).toBeUndefined();
+    expect(badge.text()).toBe('月 $2.05/$10.00');
+    expect(badge.text()).not.toContain('接近额度');
+  });
+
+  it('75%：文本含「接近额度」，按钮 style 有 color rgb(194 65 12)', () => {
+    const w = mountBadge({ quota: quota({ spend: 7.5, remaining: 2.5 }) });
+    const badge = w.get('[data-test="usage-badge"]');
+    expect(badge.text()).toContain('接近额度');
+    expectColor((badge.element as HTMLElement).style.color, 'rgb(194 65 12)');
+  });
+
+  it('正好 100%（spend==budget）：含「额度已用满」、不含「已超额度」，颜色 rgb(185 28 28)', () => {
+    const w = mountBadge({ quota: quota({ spend: 10, remaining: 0 }) });
+    const badge = w.get('[data-test="usage-badge"]');
+    expect(badge.text()).toContain('额度已用满');
+    expect(badge.text()).not.toContain('已超额度');
+    expectColor((badge.element as HTMLElement).style.color, 'rgb(185 28 28)');
+  });
+
+  it('120%（spend 超 budget）：含「已超额度」，颜色 rgb(185 28 28)', () => {
+    const w = mountBadge({ quota: quota({ spend: 12, remaining: -2 }) });
+    const badge = w.get('[data-test="usage-badge"]');
+    expect(badge.text()).toContain('已超额度');
+    expectColor((badge.element as HTMLElement).style.color, 'rgb(185 28 28)');
+  });
+
+  it('lifetime / unknown / pending：不加状态词、无 inline 颜色', () => {
+    const life = mountBadge({ quota: quota({ spend_scope: 'lifetime' }) }).get('[data-test="usage-badge"]');
+    expect((life.element as HTMLElement).style.color).toBe('');
+    expect(life.text()).not.toContain('接近额度');
+    expect(life.text()).not.toContain('已超额度');
+
+    const unk = mountBadge({ quota: null, reason: null, loading: false, loaded: false, error: '网关不可达' })
+      .get('[data-test="usage-badge"]');
+    expect((unk.element as HTMLElement).style.color).toBe('');
+    expect(unk.text()).not.toContain('接近额度');
+
+    const pend = mountBadge({ quota: null, reason: null, loading: true, loaded: false, error: null })
+      .get('[data-test="usage-badge"]');
+    expect((pend.element as HTMLElement).style.color).toBe('');
+    expect(pend.text()).toBe('…');
+  });
+});

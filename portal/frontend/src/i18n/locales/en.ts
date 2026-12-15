@@ -218,6 +218,10 @@ export const en = {
       shortUnknown: '?',
       shortLifetime: 'total',
       badgeUnknownTitle: 'Usage data unavailable',
+      // #1195: badge status word (color is not the only cue; color-blind users must read near/used-up/over).
+      badgeNearLimit: 'near limit',
+      badgeUsedUp: 'budget used up',
+      badgeOverLimit: 'over budget by {amount}',
       fullDay: 'this day',
       fullMonth: 'this month',
       fullUnknown: 'unknown period',

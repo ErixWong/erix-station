@@ -67,3 +67,44 @@ export function usageOverage(
   const over = spend - budget;
   return over > 0 ? over : null;
 }
+
+// issue #1195：顶栏用量徽标按「已用百分比」连续变色的判断源（纯函数，无副作用，可单测）。
+//
+// 为什么取 700 档而不是 500/600 档：徽标文字压在白底上，AA 要求正文对比度 ≥ 4.5:1。
+// 实测各档在白底上的对比度——`orange-500 #f97316` 只有 2.80:1、`amber-600 #d97706` 3.19:1、
+// `orange-600 #ea580c` 3.56:1，都不足 4.5:1，着色即不可读。700 档（62.5% 处 `#a16207` 一路
+// 到 100% 处 `#b91c1c`）全程最低也有 4.92:1（最亮的 62.5% 那个橘/琥珀交界点），满足 AA。
+//
+// 锚点（百分比 → sRGB 三元组），锚点之间逐通道线性插值、`Math.round` 取整：
+//   (50, [0,0,0]) (62.5, [161,98,7]) (75, [194,65,12]) (100, [185,28,28])
+// `≤ 50`（含恰好 50）⇒ null：保持现状中性、不上任何 inline 样式（50% 处插值到 [0,0,0]，与现状
+// 一致，着色只是徒增一个说不清的颜色）。`> 100` 一律按 100 算（超额不继续变红）。
+export function usageTone(
+  percent: number | null | undefined,
+): { text: string; border: string; hoverBg: string } | null {
+  if (percent == null || !Number.isFinite(percent) || percent <= 50) return null;
+  const p = percent > 100 ? 100 : percent;
+  const stops: Array<[number, [number, number, number]]> = [
+    [50, [0, 0, 0]],
+    [62.5, [161, 98, 7]],
+    [75, [194, 65, 12]],
+    [100, [185, 28, 28]],
+  ];
+  let from = stops[0];
+  let to = stops[stops.length - 1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    if (p >= stops[i][0] && p <= stops[i + 1][0]) {
+      from = stops[i];
+      to = stops[i + 1];
+      break;
+    }
+  }
+  const span = to[0] - from[0];
+  const t = span > 0 ? (p - from[0]) / span : 0;
+  const [r, g, b] = [0, 1, 2].map((i) => Math.round(from[1][i] + (to[1][i] - from[1][i]) * t));
+  return {
+    text: `rgb(${r} ${g} ${b})`,
+    border: `rgb(${r} ${g} ${b} / 0.5)`,
+    hoverBg: `rgb(${r} ${g} ${b} / 0.1)`,
+  };
+}
