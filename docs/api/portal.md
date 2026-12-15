@@ -122,7 +122,7 @@
 | Approval | `POST /api/approvals/:id` | the approval decision——⚠ **not delivered** (same as above; the internal surface U10/U11 is kept as an archived protocol) |
 | LLM admin | `GET /api/admin/llm/providers` | providers + model list (the two names of the model object are covered in §4.9) |
 | LLM admin | `POST /api/admin/llm/providers` | **create a credential** (one provider = one LiteLLM credential): `{(credential_name\|name), base_url?, api_key?, description?, credential_info?, credential_values?}` ⇒ **`201`** `{provider}`, `models` in the response is **always `[]`** (§4.9-1) |
-| LLM admin | `PATCH /api/admin/llm/providers/:id` | **change a credential**: `{base_url?, credential_info?, credential_values?}`; ⚠ **any `enabled` yields `400`**——credentials have **no enable/disable** semantics (§4.9-1) |
+| LLM admin | `PATCH /api/admin/llm/providers/:id` | **change a credential**: `{base_url?, api_key?, credential_info?, credential_values?}`; ⚠ **any `enabled` yields `400`**——credentials have **no enable/disable** semantics (§4.9-1) |
 | LLM admin | `DELETE /api/admin/llm/providers/:id` | delete a credential ⇒ **`204` with no body**; the models under it disappear with it (§4.9-1) |
 | LLM admin | `GET /api/admin/llm/models` | **the full model catalogue** (the single source of truth = LiteLLM's DB, this site only forwards + projects) ⇒ `{items:[…]}`, **no pagination, no filter parameters** (§4.9-1) |
 | LLM admin | `POST /api/admin/llm/models/:id/block` | **disable a model** (this site's only enable/disable entry point): no body ⇒ `{model_id, enabled:false}`, forwards to the upstream `POST /model/block` (§4.9-1) |
@@ -2935,11 +2935,11 @@ SELECT fde_id FROM fde_llm_bindings
 This section **documents only this site's own contract + which upstream action it forwards**. The three rulings are settled up front (otherwise this section gets read as "LiteLLM's fields are this site's contract"):
 
 - **The single source of truth for the model catalog is LiteLLM's database**, and this site **persists nothing**: `GET /api/admin/llm/models` is simply the
-  projection of upstream `GET /model/info` (`llm-gateway.js:155` → `llm.listModels` `llm.js:290-293`). Providers (credentials) are the same, upstream is `GET/POST /credentials`
+  projection of upstream `GET /model/info` (`llm-gateway.js:155` → `llm.listModels` `llm.js:391-394`). Providers (credentials) are the same, upstream is `GET/POST /credentials`
   and `PATCH|DELETE /credentials/{name}` (`llm-gateway.js:141`, `:161-164`) —— **one provider = one credential** (1:1).
 - **There is exactly one enable/disable semantic: the model's `block` / `unblock`**. A credential has **no** enable/disable: an `enabled` in the `PATCH` body is **rejected on the spot**
   (`llm.js:515-520`, message "LiteLLM credential does not support enable/disable; delete the credential or manage its models", `details.field='enabled'`).
-  The read-side `enabled` is not our column either, it is **derived** from the upstream block flag: `enabled = !(model_info.blocked === true)` (`llm.js:138-140`, `:258`).
+  The read-side `enabled` is not our column either, it is **derived** from the upstream block flag: `enabled = !(model_info.blocked === true)` (`llm.js:167-169`, `:356`).
 - **Changing which models an FDE may use (the allowlist) does not go through this section**: that is the per-FDE virtual key's allowlist, whose rule is "extend the allowlist via `/key/update`,
   **no key re-minting** (the #289/#296 reconciliation chain at the end of §4.9). This section's write surface touches only credential / deployment, **never a key**.
 
@@ -2953,26 +2953,26 @@ This section **documents only this site's own contract + which upstream action i
 | `POST /api/admin/llm/models/:id/unblock` | **body not read** | `200 { model_id, enabled: true }` | `POST /model/unblock` (body `{model_id}`)|
 
 **The identity of the path parameters (easy to misread)**: on the two provider routes `:id` is the **credential name** (not a UUID), on the three model routes it is upstream's
-`model_info.id` (`llm.js:142-144`). Both only pass through `decodeURIComponent` (`http.js:2027`, `:2059`, `:2084`),
+`model_info.id` (`llm.js:171-173`). Both only pass through `decodeURIComponent` (`http.js:2027`, `:2059`, `:2084`),
 **no shape validation**; when nothing is found this site **does not backstop** (only the branch that gives a shorthand `base_url` / `api_key` without `credential_values` queries the current state first and yields `404`, `llm.js:545-554`),
 everything else is handed to upstream verbatim, and upstream's error is mapped by `LlmGatewayError` into `llm_gateway_error` with **the status code passed through unchanged**
 (`http.js:1092-1094`, so when upstream replies 401/403/404/5xx you get that very number, not always 5xx).
 
-**The keys of the `provider` object (verbatim, `toProvider`, `llm.js:265-278`), seven of them**: `id` (= the credential name), `name`
+**The keys of the `provider` object (verbatim, `toProvider`, `llm.js:366-379`), seven of them**: `id` (= the credential name), `name`
 (`credential_info.display_name ?? credential_info.name ?? the name`), `base_url` (`credential_values.api_base ??
 .base_url ?? ''`), `api_format`, `credential_info`, `credential_values`, `models`. ⚠ three things:
 
-1. **`api_format` is a literal `'openai'` hard-coded by this site** (`llm.js:273`), **it is not read from upstream** —— it is merely part of the DTO shape,
+1. **`api_format` is a literal `'openai'` hard-coded by this site** (`llm.js:374`), **it is not read from upstream** —— it is merely part of the DTO shape,
    it must not be taken as a contract that "this site supports several API formats" (historically it was the leftover shape of the local table `llm_providers.api_format`, that table is retired, see
    the retirement note in [`../data/model.md`](../data/model.md)).
-2. **on the write surface `models` is always `[]`** (`toProviderMutationResult` passes exactly an empty array, `llm.js:280-288`): the POST/PATCH responses do **not**
+2. **on the write surface `models` is always `[]`** (`toProviderMutationResult` passes exactly an empty array, `llm.js:381-389`): the POST/PATCH responses do **not**
    return the model list on the side, so after a change the front end must re-pull a GET. Only `GET /api/admin/llm/providers` yields a real list (the entry already registered in §0.1).
 3. **`credential_info` / `credential_values` are masked pass-throughs of the upstream objects**: only strings whose key name looks like `api_key`/`master_key` go through
-   `maskKey` (`sk-...<last 4>`, shorter than 8 characters ⇒ `***`; `llm.js:45-48`, `:98-105`), **the remaining keys are echoed verbatim**. ⇒ if upstream renames the keys in those two
+   `maskKey` (`sk-...<last 4>`, shorter than 8 characters ⇒ `***`; `llm.js:75-78`, `:127-134`), **the remaining keys are echoed verbatim**. ⇒ if upstream renames the keys in those two
    dicts, the response changes along with them; the front end **must not depend on their internal key set** (except `api_base` / `api_key`, which this site explicitly reads).
    The response **never echoes the plaintext secret**.
 
-**Field normalisation on `POST` (`createProvider`, `llm.js:389-410`)**: the name is taken as `credential_name ?? name`, and empty after trim ⇒
+**Field normalisation on `POST` (`createProvider`, `llm.js:490-511`)**: the name is taken as `credential_name ?? name`, and empty after trim ⇒
 `400 validation_failed` + `details.field='name'` (**`details.field` is `name`, not `credential_name`**). When `credential_info` is not given, this site **fills it in for you**
 `{ credential_name: <the trimmed name>, description: <input.description ?? the name> }`; `base_url` / `api_key` **are not separate columns**, they are written respectively into
 `credential_values.api_base` / `credential_values.api_key` (written only when those two keys are `!== undefined`, so passing `null` really does send `null` upstream).
@@ -2991,7 +2991,7 @@ is **always present** (when not given it is `{}`, `llm.js:555-559`) —— that 
 `credential_values: null` as "not given", so the caller got a `200` while the upstream credentials stayed untouched).
 
 **The collateral surface and idempotence of `DELETE`**: this site **does not pre-check** "are there still models hanging under it", and does not check `fde_llm_bindings` references either; upstream deleting a credential
-changes the model catalog along with it (the comment and the cache invalidation at `llm.js:438-443` exist for exactly that reason). A repeated second delete **is not idempotent on our side**: we do not backstop "already deleted",
+changes the model catalog along with it (the comment and the cache invalidation at `llm.js:569-570` exist for exactly that reason). A repeated second delete **is not idempotent on our side**: we do not backstop "already deleted",
 the N-th attempt simply waits for upstream's answer (therefore the claim "deleting something nonexistent ⇒ `204`" **does not hold on our side** and must not be written into the front end).
 
 **The keys of the model object (verbatim, `toModel`, `llm.js:330-364`), twenty-two of them**: `id`, `provider_id`, `model_id`, `model_name`, `name`, `type`,
@@ -3016,12 +3016,12 @@ effective value actually comes from:
 - `cache_pricing_configured` is `true` only when **both** cache rates are `override` or `cost_map` — `fallback_input` does **not** count, because "billed at the input rate" is silently wrong money, not configured money.
 - ⚠ **Custom pricing suppresses the cost map for every field of that deployment** (measured on the gateway: a deployment that only sets `litellm_params.input_cost_per_token` still shows the cost-map `output_cost_per_token` in `model_info`, while the real request's `cost_breakdown` bills output as `0`). An input/output field that was not explicitly set is therefore reported as `source='none'` with value `null` — **not** as a `cost_map` hit — and the number still visible in `model_info` is a display leftover, not what gets billed.
 - ⚠ **What switches custom pricing on is not the four rates the portal manages.** LiteLLM's `use_custom_pricing_for_model` looks at the whole `CustomPricingLiteLLMParams` set (`input_cost_per_second`, `output_cost_per_second`, `input_cost_per_audio_token`, `tiered_pricing`, …), so a model priced per second or per audio token is in custom pricing too and its cost-map rates stop applying. The gateway summarises the explicitly overridden fields in `model_info.pricing_overrides` (measured: an input-only probe reports `['input_cost_per_token']`, a pure cost-map model reports `[]`) ⇒ the portal treats a **non-empty** `pricing_overrides` as custom pricing, and `pricing_source` then reads `override`.
-- `available = !model_info.blocked && pricing_configured && cache_pricing_configured` — **all four rates or the model is unusable**. A model with incomplete pricing can still be created and saved (a draft; cache-only counts as one too), but `validateSlotModel()` rejects it for every slot with `400 validation_failed` + `details.field=<slot>` (`llm.js:1931-1934`, reached by both the admin onboarding path and the FDE self-service change), the admin console drops it from the slot dropdowns and badges it, while **existing** bindings keep running and only warn (the next save / re-bind is what gets rejected).
+- `available = !model_info.blocked && pricing_configured && cache_pricing_configured` — **all four rates or the model is unusable**. A model with incomplete pricing can still be created and saved (a draft; cache-only counts as one too), but `validateSlotModel()` rejects it for every slot with `400 validation_failed` + `details.field=<slot>` (`llm.js:1959-1962`, reached by both the admin onboarding path and the FDE self-service change), the admin console drops it from the slot dropdowns and badges it, while **existing** bindings keep running and only warn (the next save / re-bind is what gets rejected).
 - ⚠ **The prefill rule the front end depends on**: a field is prefilled in the edit dialog **only when its own `pricing_sources[field]` is `override`** — prefilling a `cost_map` or `fallback_input` value would freeze today's cost map into an explicit override.
 ⚠ **`model_id` is a duplicate alias of `id`** (the very same `modelId(model)` product), not another field; `litellm_params` / `model_info` are likewise
 **masked pass-throughs of the upstream dictionaries** (the front end must not read them as our contract, apart from what this site explicitly uses such as `model_info.blocked` / `context_window` / `max_output_tokens`).
-⚠ **`type` is a derived value** (`modelType`, `llm.js:119-129`): first look at whether upstream's `model_info.type` / `model_type` / `metadata.type` / `metadata.model_type`
-are in the **seven-value list** `text` / `embedding` / `vision` / `rerank` / `audio-tts` / `audio-stt` / `image-gen` (`llm.js:10`), otherwise infer from
+⚠ **`type` is a derived value** (`modelType`, `llm.js:148-158`): first look at whether upstream's `model_info.type` / `model_type` / `metadata.type` / `metadata.model_type`
+are in the **seven-value list** `text` / `embedding` / `vision` / `rerank` / `audio-tts` / `audio-stt` / `image-gen` (`llm.js:11`), otherwise infer from
 `mode` (`embedding` / `image_generation` / `rerank`), **none match ⇒ `text`**. ⚠ **the read side's seven values ≠ the write side's four**: above in this section, the
 `PATCH` table accepts only `text` / `embedding` / `rerank` / `vision`; `audio-tts` / `audio-stt` / `image-gen` **cannot be written** (they can only be read out of upstream).
 
