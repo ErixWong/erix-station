@@ -180,10 +180,12 @@ async function openUpstreamModels(provider: LlmProvider) {
   upstreamModelsLoading.value = true;
   try {
     const { ids, error } = await admin.fetchUpstreamModels(String(provider.id));
+    // 竞态守卫：等待期间 Modal 已关/已换到别的 provider ⇒ 旧响应不得写进当前视图。
+    if (upstreamModelsProvider.value !== provider) return;
     upstreamModels.value = ids;
     upstreamModelsErr.value = error ?? '';
   } finally {
-    upstreamModelsLoading.value = false;
+    if (upstreamModelsProvider.value === provider) upstreamModelsLoading.value = false;
   }
 }
 
@@ -626,7 +628,7 @@ onMounted(() => {
         :placeholder="t('admin.llm.upstreamModelsSearch')"
         class="rounded-md border border-black/20 px-2 py-1 text-sm"
       >
-      <p v-if="upstreamModelsErr" class="syserr" role="alert">{{ t('admin.llm.upstreamModelsFailed') }}：{{ upstreamModelsErr }}</p>
+      <p v-if="upstreamModelsErr" class="syserr" role="alert">{{ upstreamModelsErr }}</p>
       <p v-else-if="upstreamModelsLoading" class="text-sm text-black/55">{{ t('admin.llm.upstreamModelsLoading') }}</p>
       <template v-else>
         <p v-if="filteredUpstreamModels.length === 0" class="text-sm text-black/55">{{ t('admin.llm.upstreamModelsEmpty') }}</p>

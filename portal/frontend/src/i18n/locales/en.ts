@@ -1924,7 +1924,6 @@ export const en = {
       upstreamModelsSearch: 'Search model ids',
       upstreamModelsLoading: 'Loading models from the upstream…',
       upstreamModelsEmpty: 'No matching models',
-      upstreamModelsFailed: 'Failed to load the upstream model list',
       emptyModels: 'No models under this provider yet',
       colCallName: 'Call name (what FDE requests actually send)',
       colDisplayName: 'Display name',

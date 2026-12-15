@@ -1904,7 +1904,6 @@ export const zhCN = {
       upstreamModelsSearch: '搜索模型 id',
       upstreamModelsLoading: '正在从上游读取模型列表…',
       upstreamModelsEmpty: '没有匹配的模型',
-      upstreamModelsFailed: '读取上游模型列表失败',
       emptyModels: '该供应商下暂无模型',
       colCallName: '调用名（FDE 请求实际发的名字）',
       colDisplayName: '显示名',
