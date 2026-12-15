@@ -1015,7 +1015,7 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 
 **Who writes, who reads**: write = `portal/src/secrets.js` / `market.js`; read = the value is fetched by `(item_id, name, scope)` while injections are assembled.
 
-### 1.46 `platform_prompts` — platform copy / prompt overrides (single-row table) (issue #596, migration 0043; #1162 adds `coach_judge_prompt`, migration 0059)
+### 1.46 `platform_prompts` — platform copy / prompt overrides (single-row table) (issue #596, migration 0043; #1162 adds `coach_judge_prompt`, migration 0059; #1177 slice A adds the engine-judge 5 + summarizer 2 columns, migration 0061)
 
 **Purpose**: an administrator overrides three pieces of platform text (the AGENTS.md overriding body, the title-generation prompt, the progress-coach judge's system prompt).
 
@@ -1028,10 +1028,17 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 | `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | replaces the built-in template's body wholesale; `''` = use the built-in |
 | `title_prompt` | `text` | `NOT NULL DEFAULT ''` | the system prompt for session title generation; `''` = use the built-in default |
 | `coach_judge_prompt` | `text` | `NOT NULL DEFAULT ''` | the system prompt for the progress-coach judge (#1162, migration 0059); `''` = use the built-in default; the limit (4000) lives only on the write side, not in a CHECK; the trailing output contract (COACH_VERDICT) is not in this table, it is fixed in code |
+| `engine_judge_prompt_system` | `text` | `NOT NULL DEFAULT ''` | engine judge `system` segment (#1177 slice A, migration 0061); `''` = follow the built-in in erix-agent (portal does not copy a second copy); limit 2000 write-side only, no CHECK |
+| `engine_judge_prompt_intro` | `text` | `NOT NULL DEFAULT ''` | engine judge `intro` segment (#1177 slice A, migration 0061); `''` = follow the built-in; limit 2000 write-side only, no CHECK |
+| `engine_judge_prompt_instruction` | `text` | `NOT NULL DEFAULT ''` | engine judge `instruction` segment (#1177 slice A, migration 0061); `''` = follow the built-in; limit 2000 write-side only, no CHECK |
+| `engine_judge_prompt_direction` | `text` | `NOT NULL DEFAULT ''` | engine judge `direction` segment (#1177 slice A, migration 0061); `''` = follow the built-in; limit 2000 write-side only, no CHECK |
+| `engine_judge_prompt_appendix` | `text` | `NOT NULL DEFAULT ''` | engine judge `appendix` segment (#1177 slice A, migration 0061); `''` = follow the built-in; limit 2000 write-side only, no CHECK |
+| `summarizer_prompt_system` | `text` | `NOT NULL DEFAULT ''` | summarizer `system` prompt (#1177 slice A, migration 0061); `''` = follow the built-in; limit 2000 write-side only, no CHECK |
+| `summarizer_prompt_guide` | `text` | `NOT NULL DEFAULT ''` | summarizer prompt `guide` (#1177 slice A, migration 0061); `''` = follow the built-in; limit 2000 write-side only, no CHECK |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |
 | `updated_by` | `uuid` | nullable | who changed it |
 
-**Value domain / state machine**: an empty string in the four text columns = fall back to the built-in; no state machine.
+**Value domain / state machine**: an empty string in the text columns = fall back to the built-in; no state machine.
 
 **Who writes, who reads**: write = `portal/src/http.js` (changed from the admin console); read = `portal/src/session-title.js` (the title) + `portal/src/materializer.js` (generating `AGENTS.md`) + `portal/src/coach-loop.js` (the judge, via `readCoachJudgePrompt` in `portal/src/platform-prompts.js`).
 

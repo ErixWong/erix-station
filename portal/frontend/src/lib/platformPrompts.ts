@@ -27,18 +27,63 @@ import type { ApiError } from '../api';
 /** `GET /api/admin/prompts`（也是四个 `PUT` 响应里 DTO 那一份的路径前缀）。 */
 export const PLATFORM_PROMPTS_PATH = '/api/admin/prompts';
 
-/** 三块的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
-export const PROMPT_FIELD_KEYS = ['agentsMd', 'titlePrompt', 'coachJudgePrompt'] as const;
+/** 老三块（#596 / #1162）的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
+export const LEGACY_PROMPT_FIELD_KEYS = ['agentsMd', 'titlePrompt', 'coachJudgePrompt'] as const;
+
+/**
+ * issue #1177 片 D：引擎判官 5 格 + 摘要器 2 格。字段名 = 后端 `PROMPT_FIELDS` 的名单；
+ * 但它们在 GET DTO 里**住在两个分组对象里**（`engineJudgePrompt` / `summarizerPrompt`，见
+ * `ENGINE_PROMPT_DTO_SLOTS`），写侧却是 7 个各自独立的端点 —— 「读一张、写一格」是刻意的形状。
+ */
+export const ENGINE_PROMPT_FIELD_KEYS = [
+  'engineJudgePromptSystem',
+  'engineJudgePromptIntro',
+  'engineJudgePromptInstruction',
+  'engineJudgePromptDirection',
+  'engineJudgePromptAppendix',
+  'summarizerPromptSystem',
+  'summarizerPromptGuide',
+] as const;
+export type EnginePromptFieldKey = (typeof ENGINE_PROMPT_FIELD_KEYS)[number];
+
+/** 全部可编辑字段（10 格）：老三块 + 引擎七格。 */
+export const PROMPT_FIELD_KEYS = [...LEGACY_PROMPT_FIELD_KEYS, ...ENGINE_PROMPT_FIELD_KEYS] as const;
 export type PromptFieldKey = (typeof PROMPT_FIELD_KEYS)[number];
 
-/** 路由 slug（唯一一处字段名 → URL 的映射；后端 `http.js` 用的是同一组 slug）。 */
+/**
+ * 路由 slug（唯一一处字段名 → URL 的映射；后端 `http.js` 用的是同一组 slug）。
+ * ⚠ slug **不是**字段名的机械 camel→kebab（`engineJudgePromptSystem` ⇒ `engine-judge-system`、
+ * `summarizerPromptGuide` ⇒ `summarizer-prompt-guide`），所以逐条照抄后端，不做换算。
+ */
 const PROMPT_SLUGS: Record<PromptFieldKey, string> = {
   agentsMd: 'agents-md',
   titlePrompt: 'title-prompt',
   coachJudgePrompt: 'coach-judge-prompt',
+  engineJudgePromptSystem: 'engine-judge-system',
+  engineJudgePromptIntro: 'engine-judge-intro',
+  engineJudgePromptInstruction: 'engine-judge-instruction',
+  engineJudgePromptDirection: 'engine-judge-direction',
+  engineJudgePromptAppendix: 'engine-judge-appendix',
+  summarizerPromptSystem: 'summarizer-system',
+  summarizerPromptGuide: 'summarizer-prompt-guide',
 };
 
-/** `agentsMd` 参与物化，`titlePrompt` 不涉（§4.19-4）。 */
+/** 只有这一处知道「引擎那 7 格在 GET DTO 里住在哪个分组的哪个槽」。 */
+const ENGINE_PROMPT_DTO_SLOTS: Record<EnginePromptFieldKey, { group: 'engineJudgePrompt' | 'summarizerPrompt'; slot: 'system' | 'intro' | 'instruction' | 'direction' | 'appendix' | 'promptGuide' }> = {
+  engineJudgePromptSystem: { group: 'engineJudgePrompt', slot: 'system' },
+  engineJudgePromptIntro: { group: 'engineJudgePrompt', slot: 'intro' },
+  engineJudgePromptInstruction: { group: 'engineJudgePrompt', slot: 'instruction' },
+  engineJudgePromptDirection: { group: 'engineJudgePrompt', slot: 'direction' },
+  engineJudgePromptAppendix: { group: 'engineJudgePrompt', slot: 'appendix' },
+  summarizerPromptSystem: { group: 'summarizerPrompt', slot: 'system' },
+  summarizerPromptGuide: { group: 'summarizerPrompt', slot: 'promptGuide' },
+};
+
+/**
+ * `agentsMd` 参与物化，`titlePrompt` 不涉（§4.19-4）。
+ * ⚠ #1177 那 7 格**不许**加进来：它们不写文件、不重物化，响应里那个 `materializeEnqueued` 恒 `0`，
+ * 对它们说「物化未通知」就是撒谎（与 `titlePrompt` 同一个道理）。
+ */
 const MATERIALIZING_FIELDS: readonly PromptFieldKey[] = ['agentsMd'];
 
 /** 只读清单（第一期不开放在线覆写的那 4 条，§1/§6）。后端只给 `key`，说明文案在前端 i18n。 */
@@ -107,12 +152,50 @@ export interface TitlePromptBlock extends PromptBlock {
  */
 export type CoachJudgePromptBlock = TitlePromptBlock;
 
+/**
+ * issue #1177 片 D：引擎那 7 格（判官 5 + 摘要器 2）。形状同上，但**内置全文住在 `erix-agent` 依赖里**，
+ * portal 刻意不再复制一份（那会变成每次升级都会漂的第二真相）⇒ 契约的 `defaultText` **恒 `null`**。
+ *
+ * `null` 与 `''` 是两件事，界面必须分开：
+ *   · `null` ⇒ 「这一格没有可显示的内置默认」⇒ 不给「填入默认值」按钮，只说「跟随引擎内置」；
+ *   · `''`   ⇒ 「内置默认本身就是空文本」——那是另一句实话，portal 手里没资格这么说。
+ * 所以类型是 `string | null`：现契约恒 `null`，将来后端若真给出全文会原样带出，不必改类型。
+ */
+export interface EnginePromptBlock extends PromptBlock {
+  defaultText: string | null;
+}
+
+/** `engineJudgePrompt` 分组对象（五格）。 */
+export interface EngineJudgePromptBlocks {
+  system: EnginePromptBlock;
+  intro: EnginePromptBlock;
+  instruction: EnginePromptBlock;
+  direction: EnginePromptBlock;
+  appendix: EnginePromptBlock;
+}
+
+/** `summarizerPrompt` 分组对象（两格）。 */
+export interface SummarizerPromptBlocks {
+  system: EnginePromptBlock;
+  promptGuide: EnginePromptBlock;
+}
+
+/**
+ * 提示词里可用的语言占位符字面（后端 `portal/src/language-token.js` 认的就是这个）。
+ * 界面只负责提醒「这个记号可用」，**不替引擎展开它**。
+ */
+export const LANGUAGE_PLACEHOLDER_TOKEN = '{{language}}';
+
 /** 归一化后的整页状态（GET DTO + PUT 响应多出来的 `materializeEnqueued`）。 */
 export interface PlatformPrompts {
   agentsMd: AgentsMdBlock;
   titlePrompt: TitlePromptBlock;
   /** #1162：教练判官的 system 提示词（`''` = 跟随内置；输出契约不在这一格）。 */
   coachJudgePrompt: CoachJudgePromptBlock;
+  /** #1177 片 D：引擎判官 5 格（分组对象；`defaultText` 恒 `null`，因为内置全文在引擎里）。 */
+  engineJudgePrompt: EngineJudgePromptBlocks;
+  /** #1177 片 D：摘要器 2 格（分组对象；同上）。 */
+  summarizerPrompt: SummarizerPromptBlocks;
   /** 后端给的只读 key，**按后端顺序**、只留认识的（未登记的进 `unknownReadonly`）。 */
   readonly: ReadonlyPromptKey[];
   /** `readonly[]` 里前端没有说明文案的 key（不猜它是什么，只按原文列出来）。 */
@@ -223,6 +306,37 @@ function normalizeTitlePrompt(raw: unknown): TitlePromptBlock {
 }
 
 /**
+ * 引擎那一格：`defaultText` **只认真字符串**。契约现值恒 `null` ⇒ 保持 `null`，
+ * 不硬塞成 `''`（那会让界面谎称「引擎内置是空的」，而真相是「portal 手里没有这一格的内置全文」）。
+ * 脏形状（数字 / 数组 / 对象）与缺键同样归 `null`，永不抛。
+ */
+function normalizeEnginePrompt(raw: unknown): EnginePromptBlock {
+  const base = normalizePromptBlock(raw);
+  const rawDefault = asRecord(raw)?.defaultText;
+  return { ...base, defaultText: typeof rawDefault === 'string' ? rawDefault : null };
+}
+
+/** 整个分组缺失（旧后端没这两块）⇒ 每格各自回落成「跟随内置」，整页不崩（逐键取值的老口径）。 */
+function normalizeEngineJudgePrompt(raw: unknown): EngineJudgePromptBlocks {
+  const src = asRecord(raw) ?? {};
+  return {
+    system: normalizeEnginePrompt(src.system),
+    intro: normalizeEnginePrompt(src.intro),
+    instruction: normalizeEnginePrompt(src.instruction),
+    direction: normalizeEnginePrompt(src.direction),
+    appendix: normalizeEnginePrompt(src.appendix),
+  };
+}
+
+function normalizeSummarizerPrompt(raw: unknown): SummarizerPromptBlocks {
+  const src = asRecord(raw) ?? {};
+  return {
+    system: normalizeEnginePrompt(src.system),
+    promptGuide: normalizeEnginePrompt(src.promptGuide),
+  };
+}
+
+/**
  * 归一化 DTO（`GET` 与 `PUT` 响应同一个形状 + `materializeEnqueued`）。**永不抛**。
  * 逐键取值 ⇒ 服务端漏一个键只会让那一格显示「未知」/「跟随内置」，不会连带整页崩。
  */
@@ -236,6 +350,8 @@ export function normalizePlatformPrompts(raw: unknown): PlatformPrompts {
     agentsMd: normalizeAgentsMd(src.agentsMd),
     titlePrompt: normalizeTitlePrompt(src.titlePrompt),
     coachJudgePrompt: normalizeTitlePrompt(src.coachJudgePrompt),
+    engineJudgePrompt: normalizeEngineJudgePrompt(src.engineJudgePrompt),
+    summarizerPrompt: normalizeSummarizerPrompt(src.summarizerPrompt),
     readonly: known,
     unknownReadonly: readonlyAll.filter((key) => !known.includes(key as ReadonlyPromptKey)),
     updatedAt: typeof src.updatedAt === 'string' && src.updatedAt !== '' ? src.updatedAt : null,
@@ -260,6 +376,20 @@ export function buildPromptPayload(input: unknown): PromptPayload | null {
 /** 单个字段的 `PUT` 路径（唯一拼法；slug 与后端 `http.js` 的路由一致）。 */
 export function platformPromptPath(field: PromptFieldKey): string {
   return `/api/admin/prompts/${PROMPT_SLUGS[field]}`;
+}
+
+/**
+ * 按字段键取回引擎那 7 格里的那一格（视图据此渲染，分组结构只在这里解一次）。
+ * 老三块（非引擎键）⇒ `null`；归一化保证 7 格恒存在，所以拿不到只会是「键不是引擎键」。
+ */
+export function enginePromptBlockOf(
+  prompts: PlatformPrompts,
+  field: PromptFieldKey,
+): EnginePromptBlock | null {
+  if (!(ENGINE_PROMPT_FIELD_KEYS as readonly string[]).includes(field)) return null;
+  const { group, slot } = ENGINE_PROMPT_DTO_SLOTS[field as EnginePromptFieldKey];
+  const cells = prompts[group] as unknown as Record<string, EnginePromptBlock | undefined>;
+  return cells[slot] ?? null;
 }
 
 /**

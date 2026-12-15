@@ -41,6 +41,9 @@ export const COMPACT_CONTEXT_KEYS = Object.freeze([
   //   至多 10 次模型请求。本行是「本站会传的键」的契约集，留着一个永不传的键就是假账。
   'recallTimeoutMs', 'recallContextWindowTokens', 'recallProtocol',
   'recallSubagentBudgetTokens', 'recallSliceTokens',
+  // 折叠摘要器提示词覆盖（工单 261215-01 / issue #1177 片 B）：`{system?, promptGuide?}` 两个可选
+  //   非空字符串键，逐字用。本站走直连 runToolLoop ⇒ 不补进白名单就会被 `assertCompactContext` 当非法键拒。形状校验见 `collectSummarizerPromptProblems`。
+  'summarizerPrompt',
 ]);
 
 /** `recallProtocol` 的合法枚举（引擎 recall-ask.js:165：缺省=subagent；唯一显式值 `"pointers"`=旧一次性路）。 */
@@ -63,6 +66,35 @@ export const COMPACT_POSITIVE_INT_KEYS = Object.freeze([
 
 const KEY_SET = new Set(COMPACT_CONTEXT_KEYS);
 const POSITIVE_INT_SET = new Set(COMPACT_POSITIVE_INT_KEYS);
+
+/**
+ * `summarizerPrompt` 的形状校验（工单 261215-01 / issue #1177 片 B），口径与引擎
+ * `assembly-validators.js:212-231` 逐字对齐：必须是**纯对象**；键只许 `system` / `promptGuide`；
+ * 值必须是**非空字符串**。合法缺省（两键都不给 / 空对象）不报错。本站 problem 文案沿用本文件无
+ * `config.folding.context.` 前缀的风格（同 `keepRounds must be …`）。
+ * @param {unknown} value
+ * @returns {string[]} 问题列表（空 = 通过）
+ */
+function collectSummarizerPromptProblems(value) {
+  const proto = value !== null && typeof value === 'object' ? Object.getPrototypeOf(value) : undefined;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)
+    || (proto !== Object.prototype && proto !== null)) {
+    return ['summarizerPrompt must be a plain object'];
+  }
+  const accepted = ['system', 'promptGuide'];
+  const problems = [];
+  for (const key of Object.keys(value)) {
+    if (!accepted.includes(key)) {
+      problems.push(`summarizerPrompt.${key} is not accepted (accepted: ${accepted.join(', ')})`);
+      continue;
+    }
+    const v = value[key];
+    if (typeof v !== 'string' || v.trim() === '') {
+      problems.push(`summarizerPrompt.${key} must be a non-empty string`);
+    }
+  }
+  return problems;
+}
 
 /**
  * @param {Record<string, unknown>|undefined} context 要交给 `runToolLoop({ config: { folding: { context } } })` 的那个对象
@@ -103,6 +135,9 @@ export function collectCompactContextProblems(context) {
     if (key === 'recallProtocol' && value !== undefined
       && !RECALL_PROTOCOL_VALUES.includes(value)) {
       problems.push(`recallProtocol must be one of ${JSON.stringify(RECALL_PROTOCOL_VALUES)}, got ${JSON.stringify(value)}`);
+    }
+    if (key === 'summarizerPrompt') {
+      problems.push(...collectSummarizerPromptProblems(value));
     }
   }
   return problems;

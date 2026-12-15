@@ -1227,6 +1227,45 @@ export const useAdminStore = defineStore('admin', {
       return this.savePromptText('coachJudgePrompt', text);
     },
 
+    // issue #1177 片 D：引擎内置提示词的 7 个覆写格（判官 5 段 + 摘要器 2 段）。
+    // 形状与上面三个完全一致（都走 `savePromptText`，路径 slug 只在 lib 一处），差别只有两点：
+    //   · `''` 跟随的是 **erix-agent 里的内置**（portal 不复制那份全文）；
+    //   · 都不涉物化 ⇒ `materializeNoticeOf` 对它们恒 `no_materialize`（`MATERIALIZING_FIELDS` 没收了它们）。
+    /** `PUT /api/admin/prompts/engine-judge-system`：引擎判官 system 段。 */
+    saveEngineJudgeSystemPrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('engineJudgePromptSystem', text);
+    },
+
+    /** `PUT /api/admin/prompts/engine-judge-intro`：引擎判官 intro 段。 */
+    saveEngineJudgeIntroPrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('engineJudgePromptIntro', text);
+    },
+
+    /** `PUT /api/admin/prompts/engine-judge-instruction`：引擎判官 instruction 段。 */
+    saveEngineJudgeInstructionPrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('engineJudgePromptInstruction', text);
+    },
+
+    /** `PUT /api/admin/prompts/engine-judge-direction`：引擎判官 direction 段。 */
+    saveEngineJudgeDirectionPrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('engineJudgePromptDirection', text);
+    },
+
+    /** `PUT /api/admin/prompts/engine-judge-appendix`：引擎判官 appendix 段。 */
+    saveEngineJudgeAppendixPrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('engineJudgePromptAppendix', text);
+    },
+
+    /** `PUT /api/admin/prompts/summarizer-system`：摘要器 system 段。 */
+    saveSummarizerSystemPrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('summarizerPromptSystem', text);
+    },
+
+    /** `PUT /api/admin/prompts/summarizer-prompt-guide`：摘要器 promptGuide 段。 */
+    saveSummarizerPromptGuidePrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('summarizerPromptGuide', text);
+    },
+
     /**
      * issue #449：`POST /api/admin/mail/test`（§4.12-4）——用**已保存的**配置真发一封探活信。
      *

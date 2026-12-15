@@ -48,6 +48,7 @@ import { createShellTools } from './lib/shell-tools.js';
 // 故能被 portal 侧测试跨目录 import 同一份口径）。#690：只读面与快照是两件事，快照删了、这里留。
 import { isReviewOnly, filterReviewExecutors, filterReviewSchemas } from './lib/review-tools.js';
 import { replyLocaleSection } from './lib/reply-locale.js'; // issue #1031：账号语言偏好 ⇒ 强制回复语言（纯函数，见该文件）
+import { engineLocaleKnobs } from './lib/engine-locale-knobs.js'; // issue #1177 ②：同一份 locale ⇒ 引擎的两个语言叶子（纯函数，见该文件）
 import { renderRunContextSection } from './lib/run-context.js'; // 决策者 2026-12-14：把「本次 run 在哪个 folder」写进 system
 import { foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS } from './lib/fold-knobs.js'; // 261214-29：折叠旋钮按上下文窗口比例算（主 run 与子 run 同源）
 import { createNotesTools } from './lib/notes-tools.js';
@@ -157,6 +158,11 @@ const SYSTEM_PROMPT = `你是运行在 FDE 工作台容器中的编码 agent，�
 // 生成逻辑抽在 lib/reply-locale.js（纯函数，可单测）；这里只把 env 喂进来。
 const RUN_LOCALE = process.env.RUN_LOCALE;
 const localeSection = replyLocaleSection(RUN_LOCALE);
+// issue #1177 第二片：同一个 `RUN_LOCALE` 还喂**引擎自己写出的文字**的两个语言叶子 ——
+// `config.run.controlTextLanguage`（引擎注入的控制文案）与 `config.run.reflection.judgeOutputLanguage`
+// （评审判官建议正文的语言）。没设 locale / 脏值 ⇒ `{}` ⇒ 下面两处展开什么都不加，`config` 与改动前
+// **逐字节相同**（生成逻辑在 lib/engine-locale-knobs.js，纯函数可单测；那里也记了两个叶子为何取值不同）。
+const LOCALE_KNOBS = engineLocaleKnobs(RUN_LOCALE);
 
 // issue #608 §6.1：等 agentd 代取配置的上限。为什么必需：`ipcRequest` 本身无超时，
 // agentd 一旦卡住，worker 就永远停在「还没开始跑」——而那比「本次 run 没 MCP」严重得多。
@@ -936,6 +942,18 @@ async function startRun(msg) {
   //   而只读装配不含 writeFile/edit/shell ⇒ 无任何工具能触发写 ⇒ `writable: [cwd]` 与 `[]` 对 agent
   //   的**可观测写面相同（皆空）**。这是有意取舍（详见交付报告偏差说明）。
   const reviewOnly = isReviewOnly();
+  // issue #1177 片 B：引擎提示词经 `ticket.run.engine_prompts` → `RUN_START.engine_prompts` 下行。
+  // 用**解构取值**而非点号直取（同上面 agents_md 那一处：`runner/test/agents-md.test.js` 的源码锁按
+  // 事件常量点号形态做零命中）。派生两个只在**非空纯对象**时才非 undefined 的量：
+  //   · engineJudgePrompt       → `config.run.reflection.judgePrompt`（非空才写该键）
+  //   · engineSummarizerPrompt  → `config.folding.context.summarizerPrompt`（非空才写该键）
+  // 旧 portal / 未配置 ⇒ engine_prompts 缺 ⇒ 两量都是 undefined ⇒ 两键都不出现 ⇒ config 逐字节等于今天。
+  const { engine_prompts: enginePromptsIn } = msg ?? {};
+  const nonEmptyPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+    && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
+    && Object.keys(v).length > 0;
+  const engineJudgePrompt = enginePromptsIn && nonEmptyPlainObj(enginePromptsIn.judge) ? enginePromptsIn.judge : undefined;
+  const engineSummarizerPrompt = enginePromptsIn && nonEmptyPlainObj(enginePromptsIn.summarizer) ? enginePromptsIn.summarizer : undefined;
   const jail = createJail({ root: cwd, writable: [cwd], maskedPaths: STATION_MASKED_PATHS, readExceptions: platformReadExceptions() });
   const fileTools = createStationFileTools({ jail, cwd, maskedPaths: STATION_MASKED_PATHS });
   // 一次性 info 记账（与 #451 的 AGENTS.md 注入记账同形态，走现成 MSG.LOG、**不新增事件类型**）：
@@ -1584,6 +1602,14 @@ async function startRun(msg) {
               //   ⚠ 上面那条 `recallTimeoutMs` **保留不动**：它是一条死线（不给 ⇒ 引擎不注入该键
               //     ⇒ 走「每次子调用不带超时」，那是真缺口），不是本段要撤的那类可调旋钮。
             } : {}),
+            // issue #1177 片 B：折叠摘要器提示词覆盖（`{system?,promptGuide?}`）。与上面 recall 分支
+            //   同一个守卫纪律：用 `typeof … !== 'undefined'`——这段块被 compact-knobs.test.js K1/K7 与
+            //   fold-strategy.test.js B1/B2 用 `new Function('assertCompactContext', …)` 求值，那个作用域里没有
+            //   `engineSummarizerPrompt`，裸引用会 ReferenceError；`typeof` 在未声明时不抛 ⇒ 测试路径短路取 `{}`
+            //   ⇒ context 键集逐字节不变（B1/B2 的三键 deepEqual 不破）。真 worker：有值⇒进键，无值⇒不进。
+            ...(typeof engineSummarizerPrompt !== 'undefined' && engineSummarizerPrompt
+              ? { summarizerPrompt: engineSummarizerPrompt }
+              : {}),
           }),
           /* #392:context-strategy:end */
           // ── issue #440：工具结果折叠的两个旋钮（A/B 的开关）─────────────────────────────────
@@ -1670,6 +1696,10 @@ async function startRun(msg) {
           // 5 个文件工具挂起时同样不重放（写文件是幂等的，少跑一次比多跑一次安全，模型可自行重试）。
           // 口径钉在 runner/test/replay-policy.test.js。
           replayPolicy: 'per-tool-declaration',
+          // issue #1177 ②：引擎控制文案的语言（`config.run.controlTextLanguage`，值域 `"auto"|"zh"|"en"`，
+          //   非法值构造函数直接 `TypeError`：`orchestrator.js:2349-2350`）。三元展开 ⇒ 没设 locale 时
+          //   **键根本不存在**（不是 `controlTextLanguage: undefined`，那样会多出一个「显式给了个空值」的假相）。
+          ...(LOCALE_KNOBS.controlTextLanguage !== undefined ? { controlTextLanguage: LOCALE_KNOBS.controlTextLanguage } : {}),
           // 8) reflection 显式传（§6.3-8）。judge（扩轮）已开：用户 2026-09-22 拍板，
           // 推翻「P1 mock 关 judge」决策（issue #43）——每轮 end_turn 走 round judge 评估，
           // nearLimit 时可 extend 扩轮；judgeIntercept 默认开（工具透明审计）。judge 输出非法
@@ -1682,7 +1712,16 @@ async function startRun(msg) {
           // 取数面已在 `portal/src/session-view.js` 里排掉（界面上不显示，也不当用户原话去起标题）。
           // 0.28 起三个**数据**成员住在这里（`config.run.reflection.*`）；两个被引擎**调用**的成员
           // （`onReflection` / `judge.provider`）才属 `capabilities`——本站两个都不传。
-          reflection: { enabled: true, roundJudge: true, judgeDoneAdvisory: true },
+          // issue #1177 ②：`judgeOutputLanguage` 被**逐字**写进判官提示词的语言要求（「必须使用 <value> 书写」），
+          //   所以给可读语言名（`English` / `中文`），同上一条：没设 locale ⇒ 键不存在，反射层行为逐字节不变。
+          reflection: {
+            enabled: true, roundJudge: true, judgeDoneAdvisory: true,
+            ...(LOCALE_KNOBS.judgeOutputLanguage !== undefined ? { judgeOutputLanguage: LOCALE_KNOBS.judgeOutputLanguage } : {}),
+            // issue #1177 片 B：引擎 judge 提示词 5 段（`{system?,intro?,instruction?,direction?,appendix?}`）。
+            //   只有非空对象（engineJudgePrompt 来自 runStart.engine_prompts.judge）才写这个键；无值 ⇒ 键不出现
+            //   ⇒ 判官提示词逐字节等于今天（引擎内置）。reflection 块从不被 new Function 求值 ⇒ 裸引用安全。
+            ...(engineJudgePrompt ? { judgePrompt: engineJudgePrompt } : {}),
+          },
         },
       },
       // 6) 回调：全桥接到 IPC event（§6.3-6）。

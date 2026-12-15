@@ -21,11 +21,44 @@ import { useAdminStore } from '../stores/admin';
 import { READONLY_PROMPT_KEYS } from '../lib/platformPrompts';
 
 const GET_PATH = '/api/admin/prompts';
+
+// 引擎那 7 格（#1177 片 D）：slug 逐条照拄后端 `portal/src/http.js` 的路由白名单。
+// 这里**故意不把字段名当输入去推 slug**：测试要能单独抓住「前端换算 slug」这类错。
+const ENGINE_CELLS: Array<{
+  field: string;
+  path: string;
+  group: 'engineJudgePrompt' | 'summarizerPrompt';
+  slot: string;
+}> = [
+  { field: 'engineJudgePromptSystem', path: '/api/admin/prompts/engine-judge-system', group: 'engineJudgePrompt', slot: 'system' },
+  { field: 'engineJudgePromptIntro', path: '/api/admin/prompts/engine-judge-intro', group: 'engineJudgePrompt', slot: 'intro' },
+  { field: 'engineJudgePromptInstruction', path: '/api/admin/prompts/engine-judge-instruction', group: 'engineJudgePrompt', slot: 'instruction' },
+  { field: 'engineJudgePromptDirection', path: '/api/admin/prompts/engine-judge-direction', group: 'engineJudgePrompt', slot: 'direction' },
+  { field: 'engineJudgePromptAppendix', path: '/api/admin/prompts/engine-judge-appendix', group: 'engineJudgePrompt', slot: 'appendix' },
+  { field: 'summarizerPromptSystem', path: '/api/admin/prompts/summarizer-system', group: 'summarizerPrompt', slot: 'system' },
+  { field: 'summarizerPromptGuide', path: '/api/admin/prompts/summarizer-prompt-guide', group: 'summarizerPrompt', slot: 'promptGuide' },
+];
+
+/** 一格的契约形状：`defaultText` 恒 `null`（内置全文在 erix-agent 里），上限 2000 字节。 */
+function engineCell(field: string, text: string, defaultText: string | null = null) {
+  return { text, isDefault: text === '', defaultText, maxBytes: 2000, bytes: text.length };
+}
+
+/** 两个分组对象（`over` 按字段键给覆写文本，其余跟随内置）。 */
+function engineDto(over: Record<string, string> = {}, defaults: Record<string, string | null> = {}) {
+  const groups: Record<string, Record<string, unknown>> = { engineJudgePrompt: {}, summarizerPrompt: {} };
+  for (const cell of ENGINE_CELLS) {
+    groups[cell.group][cell.slot] = engineCell(cell.field, over[cell.field] ?? '', defaults[cell.field] ?? null);
+  }
+  return groups;
+}
+
 const PUT_PATHS = {
   agentsMd: '/api/admin/prompts/agents-md',
   titlePrompt: '/api/admin/prompts/title-prompt',
   coachJudgePrompt: '/api/admin/prompts/coach-judge-prompt',
-} as const;
+  ...Object.fromEntries(ENGINE_CELLS.map((cell) => [cell.field, cell.path])),
+} as Record<string, string>;
 
 /**
  * 只读那 4 条**真实的开头**（取自 `runner/`）。它们一个字节都不该出现在页面上：
@@ -55,6 +88,8 @@ function dto(over: Record<string, unknown> = {}): Record<string, unknown> {
       text: '', isDefault: true, maxBytes: 4000, bytes: 0,
       defaultText: 'JUDGE-SYSTEM-PROMPT-FULL-TEXT',
     },
+    // #1177 片 D：引擎 7 格（全跟随内置，`defaultText` 按契约是 null）。
+    ...engineDto(),
     readonly: READONLY_PROMPT_KEYS.map((key) => ({ key })),
     updatedAt: null,
     updatedBy: null,
@@ -141,6 +176,11 @@ function savedDto(path: string, text: string): Record<string, unknown> {
       },
       materializeEnqueued: 0,
     });
+  }
+  // 引擎 7 格：只换刚写那一格，其余照旧跟随内置；物化恒不涉（那个 0 不会被页面当「未通知」）。
+  const engineCellHit = ENGINE_CELLS.find((cell) => cell.path === path);
+  if (engineCellHit) {
+    return dto({ ...engineDto({ [engineCellHit.field]: text }), materializeEnqueued: 0 });
   }
   return dto({
     materializeEnqueued: 2,
@@ -765,5 +805,169 @@ describe('#1162 教练判官 system 提示词卡', () => {
     stubDefault(dto());
     const w = await mountView();
     expect(text(w, 'timing-coachJudgePrompt')).toContain('下一次判定');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issue #1177 片 D：引擎 judge 5 段 + 摘要器 2 格（分组渲染 / 7 个端点 / 无「填入默认值」/ 超限）。
+// 判据集中在四件事：① 十格都得可编辑且每格都带来源/上限/时机；② URL 与请求体逐格对得上；
+// ③ `defaultText: null` 的格**不给**「填入默认值」（portal 手里没那份全文）；④ 超限只提示不拦。
+// ---------------------------------------------------------------------------
+describe('#1177 引擎 judge/摘要器 7 格', () => {
+  it('七格都成卡：来源、字节与上限、生效时机一样不缺，且不出现物化行', async () => {
+    stubDefault(dto());
+    const w = await mountView();
+    for (const cell of ENGINE_CELLS) {
+      expect(exists(w, `card-${cell.field}`), `缺卡：${cell.field}`).toBe(true);
+      expect(exists(w, `input-${cell.field}`), `缺输入框：${cell.field}`).toBe(true);
+      expect(text(w, `source-${cell.field}`)).toContain('跟随内置');
+      expect(text(w, `bytes-${cell.field}`)).toContain('1.95 KiB'); // 2000 字节上限
+      expect(text(w, `timing-${cell.field}`)).not.toBe('');
+      // 不涉物化：对它们说「已保存，但物化未通知」是撒谎
+      expect(exists(w, `materialize-${cell.field}`)).toBe(false);
+    }
+  });
+
+  it('服务端漏了两组 / 把分组写成脏形状 ⇒ 七格照旧渲染，不炸', async () => {
+    stubDefault(dto({ ...engineDto(), engineJudgePrompt: { system: 7, intro: '不是对象' }, summarizerPrompt: null }));
+    const w = await mountView();
+    for (const cell of ENGINE_CELLS) {
+      expect(exists(w, `card-${cell.field}`), `脏形状下缺卡：${cell.field}`).toBe(true);
+    }
+    expect(text(w, 'source-summarizerPromptGuide')).toContain('跟随内置');
+    expect(exists(w, 'prompts-load-error')).toBe(false);
+  });
+
+  it('分组呈现：判官 5 格一组、摘要器 2 格一组，说明里给全 `{{language}}` 的口径', async () => {
+    stubDefault(dto());
+    const w = await mountView();
+    expect(text(w, 'group-title-portal')).toContain('portal');
+    expect(text(w, 'group-title-engineJudge')).toContain('引擎判官');
+    expect(text(w, 'group-title-summarizer')).toContain('摘要器');
+
+    // 卡真的落在各自那一组里（不是只多了三个标题）
+    const judgeGroup = w.get('[data-test="group-title-engineJudge"]').element.parentElement as HTMLElement;
+    expect(judgeGroup.querySelectorAll('[data-test^="card-engineJudgePrompt"]').length).toBe(5);
+    expect(judgeGroup.querySelectorAll('[data-test^="card-summarizerPrompt"]').length).toBe(0);
+    const sumGroup = w.get('[data-test="group-title-summarizer"]').element.parentElement as HTMLElement;
+    expect(sumGroup.querySelectorAll('[data-test^="card-summarizerPrompt"]').length).toBe(2);
+
+    // 两句分组说明都必须把占位符原样写出来，并说清三档替换（中文 / English / 跟随用户消息）
+    for (const key of ['engineJudge', 'summarizer']) {
+      const intro = text(w, `group-intro-${key}`);
+      expect(intro).toContain('{{language}}');
+      expect(intro).toContain('留空');
+    }
+    expect(text(w, 'group-intro-engineJudge')).toContain('没设语言');
+    // portal 那一组没有引擎说明（那句只属于引擎那 7 格）
+    expect(exists(w, 'group-intro-portal')).toBe(false);
+  });
+
+  it('`defaultText: null` ⇒ 不出「填入默认值」，改成一句「跟随引擎内置」', async () => {
+    stubDefault(dto());
+    const w = await mountView();
+    for (const cell of ENGINE_CELLS) {
+      expect(exists(w, `fill-default-${cell.field}`), `不该有填入默认：${cell.field}`).toBe(false);
+      expect(text(w, `engine-follows-${cell.field}`)).toContain('跟随引擎内置');
+    }
+    // portal 自己那三格不受影响（agentsMd 那一卡的「填入默认值」仍在）
+    expect(exists(w, 'fill-default')).toBe(true);
+  });
+
+  it('将来契约真给出内置全文 ⇒ 按钮自动出现，点了只填草稿不发请求', async () => {
+    const calls = stubDefault(dto({ ...engineDto({}, { engineJudgePromptSystem: 'ENGINE-SYSTEM-BUILTIN' }) }));
+    const w = await mountView();
+    expect(exists(w, 'fill-default-engineJudgePromptSystem')).toBe(true);
+    await click(w, 'fill-default-engineJudgePromptSystem');
+    expect(textareaEl(w, 'engineJudgePromptSystem').value).toBe('ENGINE-SYSTEM-BUILTIN');
+    expect(puts(calls)).toHaveLength(0);
+  });
+
+  it('七格各自打对的 PUT URL、请求体 `{"text":…}`，且不出现物化行', async () => {
+    for (const cell of ENGINE_CELLS) {
+      setActivePinia(createPinia()); // 逐格隔离 store（promptSavedField 等不得串卡）
+      const calls = stubDefault(dto());
+      const w = await mountView();
+      const draft = `覆写-${cell.field}`;
+      await setDraft(w, cell.field, draft);
+      await click(w, `save-${cell.field}`);
+      const sent = puts(calls);
+      expect(sent, cell.field).toHaveLength(1);
+      expect(sent[0].url, cell.field).toBe(cell.path);
+      expect(sent[0].body, cell.field).toEqual({ text: draft });
+      expect(text(w, `saved-${cell.field}`)).toContain('已保存');
+      expect(exists(w, `materialize-${cell.field}`), cell.field).toBe(false);
+    }
+  });
+
+  it('保存后页面上是服务端回读那份（不是刚敲的那串），来源行同步切成覆写', async () => {
+    stubFetch((call) => {
+      if (call.url === GET_PATH && call.method === 'GET') return jsonResponse(200, dto());
+      if (call.url === PUT_PATHS.engineJudgePromptSystem && call.method === 'PUT') {
+        return jsonResponse(200, dto({ ...engineDto({ engineJudgePromptSystem: 'SERVER-READ-BACK' }) }));
+      }
+      return undefined;
+    });
+    const w = await mountView();
+    await setDraft(w, 'engineJudgePromptSystem', '  我敲的那一串  ');
+    await click(w, 'save-engineJudgePromptSystem');
+    expect(textareaEl(w, 'engineJudgePromptSystem').value).toBe('SERVER-READ-BACK');
+    expect(text(w, 'source-engineJudgePromptSystem')).toContain('DB 覆写');
+    expect(exists(w, 'restore-engineJudgePromptSystem')).toBe(true);
+  });
+
+  it('覆写态才有「恢复内置」，点一下往那一格发 `{"text":""}`（不是另一个端点）', async () => {
+    const calls = stubDefault(dto({ ...engineDto({ summarizerPromptGuide: 'ENGINE-GUIDE-OVERRIDE' }) }));
+    const w = await mountView();
+    expect(exists(w, 'restore-summarizerPromptGuide')).toBe(true);
+    await click(w, 'restore-summarizerPromptGuide');
+    expect(puts(calls)[0].url).toBe(PUT_PATHS.summarizerPromptGuide);
+    expect(puts(calls)[0].body).toEqual({ text: '' });
+  });
+
+  it('超限提示按 2000 字节算，只说不动手（保存按钮仍可点）', async () => {
+    stubDefault(dto());
+    const w = await mountView();
+    await setDraft(w, 'engineJudgePromptIntro', 'x'.repeat(2001));
+    expect(text(w, 'over-limit-engineJudgePromptIntro')).toContain('2001');
+    expect(text(w, 'over-limit-engineJudgePromptIntro')).toContain('2000');
+    expect(text(w, 'draft-bytes-engineJudgePromptIntro')).toContain('2001');
+    // 其他格不被连带误报
+    expect(exists(w, 'over-limit-engineJudgePromptSystem')).toBe(false);
+    expect(w.get('[data-test="save-engineJudgePromptIntro"]').attributes('disabled')).toBeUndefined();
+    // 回到阈值内那句话消失
+    await setDraft(w, 'engineJudgePromptIntro', 'x'.repeat(2000));
+    expect(exists(w, 'over-limit-engineJudgePromptIntro')).toBe(false);
+  });
+
+  it('en 语言下这七格同样齐全（不缺译：分组标题 / 跟随内置那句 / 占位符 / 生效时机都是英文）', async () => {
+    setLocale('en');
+    try {
+      stubDefault(dto());
+      const w = await mountView();
+      expect(text(w, 'group-title-engineJudge')).toContain('Engine judge');
+      expect(text(w, 'group-title-summarizer')).toContain('Summarizer');
+      expect(text(w, 'group-intro-engineJudge')).toContain('{{language}}');
+      expect(text(w, 'engine-follows-summarizerPromptGuide')).toContain('engine built-in');
+      expect(text(w, 'timing-engineJudgePromptSystem')).toContain('next run');
+    } finally {
+      setLocale('zh-CN');
+    }
+  });
+
+  it('越界被服务端 400 打回 ⇒ 只标红那一格的输入框（前端不抢闸）', async () => {
+    stubFetch((call) => {
+      if (call.url === GET_PATH && call.method === 'GET') return jsonResponse(200, dto());
+      if (call.method === 'PUT' && call.url === PUT_PATHS.summarizerPromptSystem) {
+        return errorResponse(400, 'validation_failed', 'too big', { field: 'text' });
+      }
+      return undefined;
+    });
+    const w = await mountView();
+    await setDraft(w, 'summarizerPromptSystem', 'x'.repeat(2001));
+    await click(w, 'save-summarizerPromptSystem');
+    expect(text(w, 'field-error-summarizerPromptSystem')).not.toBe('');
+    expect(w.get('[data-test="input-summarizerPromptSystem"]').attributes('aria-invalid')).toBe('true');
+    expect(exists(w, 'field-error-engineJudgePromptSystem')).toBe(false);
   });
 });

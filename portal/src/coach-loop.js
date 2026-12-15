@@ -21,9 +21,16 @@ import {
   COACH_MAX_PER_TICK, COACH_ESCALATE_AT, COACH_JUDGE_LEASE_MS,
 } from './coach.js';
 import { buildEvidencePack, judgeOnce } from './coach-judge.js';
+// issue #1177 ②：建议正文的语言段（纯函数，零依赖）。与下面两个读取同属「用户语言只有一份真相」
+// 的一个消费点：locale 从 `users.locale` 现查，脏值/没设 ⇒ `''` ⇒ system 与改动前逐字节相同。
+import { coachJudgeLocaleSection } from './coach-locale.js';
+// issue #1177 片 A：`{{language}}` 占位符（纯函数、零依赖）。先把它在 system 提示词里替换完，
+// 再拼语言段（顺序不能反，见下面 `judge` 里的注释）。
+import { renderLanguageToken } from './language-token.js';
 // 管理台可配的判官 system 提示词（读失败回落内置）。platform-prompts 不 import coach-loop ⇒ 无循环；
 // 本模块只在默认 judge 函数体里用（同下面的注入纪律）。
-import { readCoachJudgePrompt } from './platform-prompts.js';
+// `ownerLocaleOfUser`：按会话属主现查 `users.locale`（归一与读失败口径共用那个模块，**不复制 SQL**）。
+import { readCoachJudgePrompt, ownerLocaleOfUser } from './platform-prompts.js';
 
 /** 每拍一次的**心跳** SQL（issue #1157）：所有 enabled 行都刷，与候选筛选无关（设计稿 §3：`ticked_at` 每拍都写）。 */
 export const COACH_HEARTBEAT_SQL = `UPDATE session_coach SET ticked_at = now(), updated_at = now() WHERE enabled`;
@@ -133,7 +140,10 @@ function makeNotify(notify, candidate, { titleKey, title, body }) {
  * 默认外部效应（打库 / 打模型）。自动 tick（`startCoachLoop`）与手动 `runCoachForSession` **共用同一份**，
  * 各自再按注入覆盖（injected 覆盖了才换）——这是「循环与手动共用一套判定/动作」的落点，别复制粘贴。
  */
-function makeDefaultDeps(pool, cfg, log, now) {
+// 已导出（issue #1177 ②）：只为了给「默认 judge 到底把语言段拼在哪」这类**调用点**用例能拿到真 deps
+//   （注入假 pool 就能跑），不是为了把 DB 接线面开放出去——外部一律走 `startCoachLoop` /
+//   `runCoachForSession` 的 `injected` 覆盖（`withOverrides` 只认已定义的键）。
+export function makeDefaultDeps(pool, cfg, log, now) {
   const q = (sql, params) => pool.query(sql, params);
   return {
     loadCandidates: async () => (await q(COACH_CANDIDATE_SQL)).rows,
@@ -192,7 +202,17 @@ function makeDefaultDeps(pool, cfg, log, now) {
       // 判定前读管理台覆写的 system 提示词（读失败 / 无行 / 空 ⇒ 回落内置，不阻断判定）。
       // 只影响 system；末行输出契约由 coach-judge.js 固定。
       const { text: systemPrompt } = await readCoachJudgePrompt({ pool, log });
-      return judgeOnce({ provider, evidence, systemPrompt, log, timeoutMs: cfg.coachJudgeTimeoutMs ?? 20_000 });
+      // issue #1177 ②：按**会话属主**的 `users.locale` 决定建议正文的语言。该读函数永不抛（读失败 /
+      // 无行 / 脏值 ⇒ null），所以不包 `.catch`：语言只是文案开关，它读不到时最坏的后果是「文案不是
+      // 你要的那门语言」，不是「本次判定挂掉」（口径同 `readCoachJudgePrompt`）。
+      const userLocale = await ownerLocaleOfUser(pool, candidate.user_id, { log });
+      // ⚠ 必须拼在 `systemPrompt` **之后**：它是靠「排在所有段落（含管理台覆写正文）之后」来取得
+      //   覆盖力的，拼在前面会被覆写正文里的中文措辞压掉。null/脏值 ⇒ `''` ⇒ 这里逐字节等于今天。
+      return judgeOnce({
+        provider, evidence, log,
+        systemPrompt: renderLanguageToken(systemPrompt, userLocale) + coachJudgeLocaleSection(userLocale),
+        timeoutMs: cfg.coachJudgeTimeoutMs ?? 20_000,
+      });
     },
 
     postMessage: (args) => sessionsPostMessage(pool, args),

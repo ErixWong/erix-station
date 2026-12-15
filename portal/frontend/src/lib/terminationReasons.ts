@@ -172,9 +172,26 @@
 //        （`loop/judge-runner.js` / `loop/orchestrator.js` / `reflection/judge.js` / `reflection/judge.d.ts`）
 //        —— 全是 judge 自由文本输出语言那一项行为变化，与 reason 值域 / 可重试码无关。
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
+//   · 0.38.1 → **0.38.2**（工单 261215-01）抬号时的复核现场（本 worktree 现跑；对照面 = `npm pack`
+//     解包的 `/tmp/ea381/package`（0.38.1 发布包）与**装着的** `node_modules/erix-agent`（0.38.2））：
+//     ① 在**装着的 0.38.2** 上取 `src/loop/termination.js` 的 reason 字面值
+//        （同②那条 `grep -oE '"(aborted|end_turn|failed|judge_done|max_rounds_cap|no_tool|stall|continuation_exhausted|final_guard_unverified)"' … | sort -u`）
+//        = **仍是那九个值、一字未动**；`src/loop/orchestrator.d.ts` 里 `reason:` 联合（JSDoc 在 `:355`、
+//        TS typedef 在 `:610`）仍是同一组九值、同一声明顺序，`persistence_failed` 仍在 `orchestrator.js`
+//        （第 397 行白名单与第 1711 行 `? "failed" : "persistence_failed"` 定值三元；行号相对 0.38.1 因上方
+//        新增注释下移 6/9 行，**值与形状一字未变**）；
+//     ② `src/providers/errors.js` 首行 `RETRYABLE_CODES` **仍是四码** `timeout` / `rate_limited` /
+//        `server` / `disconnect`，且 `diff -rq /tmp/ea381/package/src/providers <装着的 0.38.2>/src/providers`
+//        **rc=0、整目录无输出**，`diff -q` 单点 `errors.js` 亦 rc=0 ⇒ provider 层逐字节零差异；
+//     ③ `diff -rq /tmp/ea381/package/src <装着的 0.38.2>/src` 点到 15 个文件 differ + 2 个新增
+//        （`loop/control-text.{js,d.ts}`）—— 0.38.2 是**加法版**：新增 `run.reflection.judgePrompt` /
+//        `folding.context.summarizerPrompt` 两组提示词旋钮与 `run.controlTextLanguage`，并把引擎注入的
+//        控制文案改为跟随任务简报语言，外加 `reflection/l0.js` 同时剥离中/英预算提示后缀的修复；
+//        这些都不在 reason 值域 / 可重试码面上。
+//     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.1';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.2';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。
