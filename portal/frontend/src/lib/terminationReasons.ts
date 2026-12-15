@@ -189,9 +189,27 @@
 //        控制文案改为跟随任务简报语言，外加 `reflection/l0.js` 同时剥离中/英预算提示后缀的修复；
 //        这些都不在 reason 值域 / 可重试码面上。
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
+//   · 0.38.2 → **0.38.3**（工单 chore-261215-06 / issue #1190）抬号时的复核现场（本 worktree 现跑；
+//     对照面 = `npm pack` 解包的 `/tmp/ea-diff/382/package`（0.38.2 发布包）与**装着的**
+//     `node_modules/erix-agent`（0.38.3））：
+//     ① 在**装着的 0.38.3** 上取 `src/loop/termination.js` 的 reason 字面值（同②那条 grep）
+//        = **仍是那九个值、一字未动**；`src/loop/orchestrator.d.ts` 里 `reason:` 联合（JSDoc 在 `:336`、
+//        TS typedef 在 `:591`）仍是同一组九值、同一声明顺序；`persistence_failed` 的定值三元仍在
+//        `orchestrator.js:1516-1520`（`? "failed" : "persistence_failed"`），而 `makePersistenceFailure`
+//        本次随 0.38.3 的纯函数抽取搬到了新文件 `src/loop/run-error-helpers.js:47`（`"persistence_failed"`
+//        在 `:49`）——**值与形状一字未变**，只是住址变了（同版还新抽了 `compact/fold-range.js` 与
+//        `loop/governor-history.js`）；
+//     ② `src/providers/errors.js` 首行 `RETRYABLE_CODES` **仍是四码** `timeout` / `rate_limited` /
+//        `server` / `disconnect`，且 `diff -rq /tmp/ea-diff/382/package/src/providers <装着的 0.38.3>/src/providers`
+//        **rc=0、整目录无输出** ⇒ provider 层逐字节零差异；
+//     ③ `diff -rq /tmp/ea-diff/382/package/src <装着的 0.38.3>/src` 点到 6 个文件 differ + 4 个新增
+//        （`compact/fold-range.js`、`loop/governor-history.{js,d.ts}`、`loop/run-error-helpers.{js,d.ts}`）
+//        —— 0.38.3 全是**折叠摘要器**那一侧（输入字节上限与分块整折死线按窗口/块数派生 + 注定跑不完
+//        提前收手 `details.failFast`），这些都不在 reason 值域 / 可重试码面上。
+//     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.2';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.3';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。

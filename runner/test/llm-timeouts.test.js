@@ -127,7 +127,18 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   `folding.context.summarizerPrompt` / `run.controlTextLanguage` 三处新旋钮 + 引擎注入的控制文案改跟
 //   任务简报语言 + `reflection/l0.js` 同时剥离中/英预算提示后缀的修复），没一个在 `src/providers/` 上
 //   ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
-const ENGINE_VERSION_PINNED = '0.38.2';
+// · **0.38.2 → 0.38.3**（工单 chore-261215-06 / issue #1190）：本 worktree 现跑——对照面 = `npm pack
+//   erix-agent@0.38.2` 解包的 `/tmp/ea-diff/382/package` 与**装着的** `node_modules/erix-agent`（0.38.3，即本文件
+//   深路径加载的那一份）。`diff -rq /tmp/ea-diff/382/package/src/providers <装着的 0.38.3>/src/providers`
+//   **rc=0、整目录无输出** ⇒ 本文件深路径加载的 `payload.js` / `timeout.js` 与 `errors.js` **逐字节相同**，
+//   四相超时语义（`firstByte` / `streamIdle` / `streamTotal` / `request`）、legacy 120s 总闸与
+//   `RETRYABLE_CODES` 四码一字未动（下面 ② 那两条断言在装着的 0.38.3 上实跑仍绿：helper 四相 ⇒
+//   `explicitPhase=true` 且 `legacyTimeoutMs=undefined`；空参 ⇒ `explicitPhase=false` /
+//   `legacyTimeoutMs=120_000` / `streamTotal=300_000`）；`diff -rq` 两版整个 `src/` 点到 6 个文件 differ
+//   + 4 个新增（`compact/fold-range.js`、`loop/governor-history.{js,d.ts}`、`loop/run-error-helpers.{js,d.ts}`）
+//   —— 0.38.3 全是**折叠摘要器**那一侧（输入字节上限与整折死线按窗口/块数派生 + 注定跑不完提前收手
+//   `details.failFast`），没一个在 `src/providers/` 上 ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
+const ENGINE_VERSION_PINNED = '0.38.3';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。
