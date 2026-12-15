@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import {
   maskKey,
   listProviders,
+  listUpstreamModels,
   listModels,
   createProvider,
   updateProvider,
@@ -3444,5 +3445,145 @@ test('validateFdeLlmSelection：主槽额外要求 tool_calling（拒的理由�
       && e.details.field === 'llm.main_model_id'
       && e.message.includes('tool_calling') && !e.message.includes('类型不匹配'),
     '这条模型的类型在单源主槽那一行里，被拒只能是因为 slotRequiresToolCalling 这一额外要求',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// issue #1187：listUpstreamModels——注入 fetchImpl，不碰网络。
+// ---------------------------------------------------------------------------
+const UPSTREAM_KEY = 'sk-realsecret999';
+function upstreamPool(provider) {
+  return new LlmFakePool({ providers: [provider] });
+}
+function jsonResponse({ ok = true, status = 200, body }) {
+  return {
+    ok,
+    status,
+    async text() {
+      return typeof body === 'string' ? body : JSON.stringify(body);
+    },
+  };
+}
+
+test('listUpstreamModels：成功返回排序去重后的 id 列表，去尾斜杠拼 /models，带 Bearer', async () => {
+  let seenUrl = '';
+  let seenAuth = '';
+  const fetchImpl = async (url, opts) => {
+    seenUrl = url;
+    seenAuth = opts.headers.Authorization;
+    assert.equal(opts.headers.Accept, 'application/json');
+    return jsonResponse({
+      body: {
+        data: [
+          { id: 'gpt-4o-mini', owned_by: 'openai' },
+          { id: 'gpt-4o', owned_by: 'openai' },
+          { id: 'gpt-4o', owned_by: 'dup' },
+          { id: 123, owned_by: 'x' },
+          { id: 'claude-3', owned_by: 5 },
+        ],
+      },
+    });
+  };
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: 'https://upstream.test/v1/', api_key: UPSTREAM_KEY });
+  const result = await listUpstreamModels(pool, 'provA', { fetchImpl });
+  assert.deepEqual(
+    result.items.map((i) => i.id),
+    ['claude-3', 'gpt-4o', 'gpt-4o-mini'],
+  );
+  assert.equal(result.items.find((i) => i.id === 'claude-3').owned_by, null);
+  assert.equal(result.items.find((i) => i.id === 'gpt-4o').owned_by, 'openai');
+  assert.equal(seenUrl, 'https://upstream.test/v1/models');
+  assert.equal(seenAuth, `Bearer ${UPSTREAM_KEY}`);
+});
+
+test('listUpstreamModels：凭据不存在 → LlmError 404 not_found', async () => {
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: 'https://upstream.test/v1', api_key: UPSTREAM_KEY });
+  await assert.rejects(
+    () => listUpstreamModels(pool, 'nope', { fetchImpl: async () => jsonResponse({ body: { data: [] } }) }),
+    (e) => e instanceof LlmError && e.httpStatus === 404 && e.code === 'not_found' && e.en === 'credential not found',
+  );
+});
+
+test('listUpstreamModels：缺 base_url → 400 validation_failed field=base_url', async () => {
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: '', api_key: UPSTREAM_KEY });
+  await assert.rejects(
+    () => listUpstreamModels(pool, 'provA', { fetchImpl: async () => jsonResponse({ body: { data: [] } }) }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'base_url' && e.en === 'this provider has no base_url configured',
+  );
+});
+
+test('listUpstreamModels：缺 api_key → 400 validation_failed field=api_key', async () => {
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: 'https://upstream.test/v1' });
+  await assert.rejects(
+    () => listUpstreamModels(pool, 'provA', { fetchImpl: async () => jsonResponse({ body: { data: [] } }) }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'api_key' && e.en === 'this provider has no api_key configured',
+  );
+});
+
+test('listUpstreamModels：上游非 2xx → 502 固定双语，api_key 不入 JSON/message/details', async () => {
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: 'https://upstream.test/v1', api_key: UPSTREAM_KEY });
+  const fetchImpl = async () => jsonResponse({
+    ok: false,
+    status: 500,
+    body: { error: { message: `upstream boom ${UPSTREAM_KEY}` } },
+  });
+  await assert.rejects(
+    () => listUpstreamModels(pool, 'provA', { fetchImpl }),
+    (e) => {
+      assert.equal(e.name, 'LlmGatewayError');
+      assert.equal(e.status, 502);
+      assert.equal(e.message, '上游 provider 模型列表请求失败');
+      assert.equal(e.en, 'upstream provider model listing failed');
+      assert.ok(!JSON.stringify(e).includes(UPSTREAM_KEY), 'JSON 序列化不得出现 api_key');
+      assert.ok(!e.message.includes(UPSTREAM_KEY));
+      assert.ok(!String(e.details.upstream).includes(UPSTREAM_KEY), 'details.upstream 必须脱敏');
+      return true;
+    },
+  );
+});
+
+test('listUpstreamModels：网络异常 → 502 固定双语，api_key 不入 JSON', async () => {
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: 'https://upstream.test/v1', api_key: UPSTREAM_KEY });
+  const fetchImpl = async () => { throw new Error(`connect ECONNREFUSED using ${UPSTREAM_KEY}`); };
+  await assert.rejects(
+    () => listUpstreamModels(pool, 'provA', { fetchImpl }),
+    (e) => {
+      assert.equal(e.name, 'LlmGatewayError');
+      assert.equal(e.status, 502);
+      assert.equal(e.en, 'upstream provider model listing failed');
+      assert.ok(!JSON.stringify(e).includes(UPSTREAM_KEY));
+      assert.ok(!String(e.details.upstream).includes(UPSTREAM_KEY));
+      return true;
+    },
+  );
+});
+
+test('listUpstreamModels：上游形状不合法（无 data 数组 / 非 JSON）→ 502 固定双语', async () => {
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: 'https://upstream.test/v1', api_key: UPSTREAM_KEY });
+  for (const body of [{ models: [] }, 'this is not json']) {
+    await assert.rejects(
+      () => listUpstreamModels(pool, 'provA', { fetchImpl: async () => jsonResponse({ body }) }),
+      (e) => e.name === 'LlmGatewayError' && e.status === 502
+        && e.message === '上游 provider 模型列表请求失败'
+        && e.en === 'upstream provider model listing failed',
+    );
+  }
+});
+
+test('listUpstreamModels：上游超时 → 504 固定双语', async () => {
+  const pool = upstreamPool({ id: 'provA', name: 'A', base_url: 'https://upstream.test/v1', api_key: UPSTREAM_KEY });
+  const fetchImpl = (_url, opts) => new Promise((_resolve, reject) => {
+    opts.signal.addEventListener('abort', () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      reject(err);
+    });
+  });
+  await assert.rejects(
+    () => listUpstreamModels(pool, 'provA', { fetchImpl, timeoutMs: 20 }),
+    (e) => e.name === 'LlmGatewayError' && e.status === 504
+      && e.message.includes('超时') && e.en.includes('timed out'),
   );
 });
