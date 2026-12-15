@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { LANGUAGE_TOKEN, languageDisplayName, renderLanguageToken } from '../src/language-token.js';
+import { LANGUAGE_TOKEN, languageDisplayName, renderLanguageToken, languageTokenWorstCase } from '../src/language-token.js';
 
 test('LANGUAGE_TOKEN 的字面就是 `{{language}}`', () => {
   assert.equal(LANGUAGE_TOKEN, '{{language}}');
@@ -50,5 +50,34 @@ test('renderLanguageToken：非字符串入参原样透传（渲染点不许因�
   for (const v of [null, undefined, 0, 42, NaN, true, false, {}, [], Symbol('x')]) {
     // 原样返回同一值（引用/原语都一致）；连含占位符的可能都没有，更不该抛。
     assert.ok(Object.is(renderLanguageToken(v, 'en'), v), `非字符串原样返回：${String(v)}`);
+  }
+});
+
+// ==== issue #1182 缺陷 2：languageTokenWorstCase —— 每处占位符都换成最长兜底值 ====
+test('languageTokenWorstCase：每处 {{language}} 都换成最长替换值（与兜底值同源，不看传入 locale）', () => {
+  const worst = languageDisplayName(null); // '跟随用户消息的语言'，三档中最长的一份
+  assert.ok(Buffer.byteLength(worst, 'utf8') > Buffer.byteLength('English', 'utf8'), '兜底值确实是最长替换值');
+  assert.ok(Buffer.byteLength(worst, 'utf8') > Buffer.byteLength('中文', 'utf8'), '兜底值比中文长');
+  // 多处一起换，且用的永远是兜底值（与 locale 无关——worst case 不关心具体语言）。
+  assert.equal(languageTokenWorstCase('请用 {{language}} 回答'), `请用 ${worst} 回答`);
+  assert.equal(
+    languageTokenWorstCase('{{language}} / {{language}}'),
+    `${worst} / ${worst}`,
+  );
+  // 最坏展开后字节严格变长（每处 12 字节 ⇒ 27 字节）：这就是只看原文会低估的根源。
+  assert.ok(
+    Buffer.byteLength(languageTokenWorstCase(LANGUAGE_TOKEN), 'utf8') > Buffer.byteLength(LANGUAGE_TOKEN, 'utf8'),
+    '展开后变长',
+  );
+});
+
+test('languageTokenWorstCase：不含占位符逐字节不变 / 非字符串原样透传', () => {
+  for (const t of ['', '无占位符的一句提示词。', '{{ language }} 带空格的不是精确字面']) {
+    const out = languageTokenWorstCase(t);
+    assert.equal(out, t);
+    assert.ok(Object.is(out, t), '不含精确占位符 ⇒ 同一引用返回');
+  }
+  for (const v of [null, undefined, 0, 42, true, {}, [], Symbol('x')]) {
+    assert.ok(Object.is(languageTokenWorstCase(v), v), `非字符串原样返回：${String(v)}`);
   }
 });

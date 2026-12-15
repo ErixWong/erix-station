@@ -43,7 +43,7 @@ import { normalizeLocale } from './locale.js';
 // issue #261214-21：平台提示词（`platform_prompts` 一行 → 渲染正文）随 claim ticket 下行。
 // 必须复用 portal 那**一份**渲染入口（它内部才是 `materializer.js#renderHomeAgentsMd`），
 // 在 runner 侧另抄一份模板就是长出第二个会过期的真相源。
-import { resolveEffectiveAgentsMd, resolveEnginePrompts } from './platform-prompts.js';
+import { resolveEffectiveAgentsMd, resolveEnginePrompts, loadResolved } from './platform-prompts.js';
 // `{{language}}` 占位符（issue #1177 片 A）：claim 时把平台约定正文里的占位符按容器属主语言替换。
 import { renderLanguageToken } from './language-token.js';
 
@@ -418,15 +418,29 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   // 归一后传进去；脏值 ⇒ `undefined` ⇒ 由 `resolveEffectiveAgentsMd` 自己按工位属主查（今天的行为）。
   // 代价：每次 claim 多一条 `SELECT ... FROM platform_prompts`（claim 是「每个 run 一次」，不是每轮）。
   // 纪律：**绝不因为渲染不出来而阻断 claim**——抛出去 ⇒ ticket 发不出去 ⇒ run 卡在队列里。
+  // issue #1182 优化 5：`platform_prompts` 一行只读一次，agents_md 与 engine_prompts 共用同一份 `resolved`
+  //   （旧版分别调 `resolveEffectiveAgentsMd` 与 `resolveEnginePrompts`，各发一条 `FROM platform_prompts`）。
+  //   `loadResolved`→`readRow` 永不抛（读失败 / 超时 / 无行都折成 fallback resolved），故这条读不阻断 claim；
+  //   两处 resolver 拿到 fallback（各列空串）后天然回落内置 / `{}`，纪律不变。
+  let sharedResolved = null;
+  try {
+    sharedResolved = (await loadResolved({ pool, log })).resolved;
+  } catch (err) {
+    // loadResolved 本不抛，这是纵深：真抛了也不能把 claim 打死。
+    log?.warn?.(`[internal] platform prompts read failed, claim ticket ships without overrides: ${String(err?.message ?? err)}`);
+  }
+
   let agentsMd = null;
   try {
+    // 注意：`container.fde_name` 在某些注入下是会抛的 getter ⇒ 访问必须留在 try 内（旧行为：抛了
+    //   被下面 catch 接住、留一条可定位 warn，claim 不受影响）。
     const seatName = typeof container?.fde_name === 'string' ? container.fde_name : '';
     if (seatName === '') {
       // 没有工位名就渲染不出标识行（会落示例名 `example`），宁可不注入也不给一份署名错的正文。
       log?.warn?.('[internal] no fde_name on container, claim ticket ships without agents_md');
     } else {
       const eff = await resolveEffectiveAgentsMd({
-        pool, fdeName: seatName, locale: normalizeLocale(user?.locale) ?? undefined, log,
+        pool, fdeName: seatName, locale: normalizeLocale(user?.locale) ?? undefined, log, resolved: sharedResolved,
       });
       // 注入的是**正文**（`body`），不是整份「文件」（`text` 含标识行，那是文件时代的口径）。
       if (typeof eff?.body === 'string' && eff.body.trim() !== '') {
@@ -444,9 +458,10 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   // 渲染不出来只 warn、**绝不阻断 claim**。语言取容器属主 `users.locale`（与上面 `{{language}}` 渲染同一个
   // `normalizeLocale` 口径）。`resolveEnginePrompts` 自己永不抛（读失败 ⇒ `{}`）；这里再包一层 try/catch
   // 是纵深：万一读侧改动引入新抛错，也不能把 claim 打死。空对象 ⇒ assembleTicket 不写 engine_prompts 键。
+  // issue #1182 优化 5：`resolved: sharedResolved` 复用上面那一次读 ⇒ 不再发第二条 `FROM platform_prompts`。
   let enginePrompts = null;
   try {
-    const ep = await resolveEnginePrompts({ pool, locale: normalizeLocale(user?.locale), log });
+    const ep = await resolveEnginePrompts({ pool, locale: normalizeLocale(user?.locale), log, resolved: sharedResolved });
     if (ep && Object.keys(ep).length > 0) enginePrompts = ep;
   } catch (err) {
     log?.warn?.(`[internal] engine prompt render failed, claim ticket ships without engine_prompts: ${String(err?.message ?? err)}`);

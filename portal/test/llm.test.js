@@ -149,6 +149,12 @@ class LlmFakePool {
 
   async updateCredential(name, body) {
     this.gatewayCalls.push({ method: 'updateCredential', name, body });
+    // #1179：按**真网关形状**校必填——LiteLLM v1.103.2 `UpdateCredentialItem`（`credentials.py:34-38`）
+    // 必填 `credential_name`，dev 网关实测缺它 ⇒ `422 {"loc":["body","credential_name"],"msg":"Field required"}`。
+    // FastAPI 先校 body 再查库 ⇒ 422 排在 404 前面，与真网关同序（缺 `credential_name` 的回归就此钉死）。
+    if (typeof body?.credential_name !== 'string' || body.credential_name.trim() === '') {
+      throw this.#gatewayError(422, 'credential_name: Field required (loc body.credential_name)');
+    }
     const p = this.providers.find((x) => x.id === name);
     if (!p) throw this.#gatewayError(404, 'credential not found');
     if (body.credential_info?.display_name !== undefined) p.name = body.credential_info.display_name;
@@ -682,6 +688,11 @@ test('credential CRUD：create → list（含 models）→ update base_url → d
 
   const updated = await updateProvider(pool, p.id, { base_url: 'https://proxy.deepseek.example/v1' });
   assert.equal(updated.base_url, 'https://proxy.deepseek.example/v1');
+  assert.equal(
+    pool.gatewayCalls.find((call) => call.method === 'updateCredential').body.credential_name,
+    'deepseek',
+    '#1179：PATCH 上游 body 必须带 credential_name（UpdateCredentialItem 必填，缺它 422）',
+  );
   assert.equal(pool.providers[0].api_key, 'sk-test-upstream-secret');
 
   await deleteProvider(pool, p.id);
@@ -732,7 +743,10 @@ test('credential PATCH base_url preserves credentials and does not write route o
   const pool = seedProviderWithBindings();
   const updated = await updateProvider(pool, 'p1', { base_url: 'https://proxy.internal/v2' });
   assert.equal(updated.base_url, 'https://proxy.internal/v2');
-  assert.equal(pool.gatewayCalls.find((call) => call.method === 'updateCredential').body.credential_values.api_base, 'https://proxy.internal/v2');
+  const call = pool.gatewayCalls.find((item) => item.method === 'updateCredential');
+  assert.equal(call.body.credential_values.api_base, 'https://proxy.internal/v2');
+  assert.equal(call.body.credential_name, 'p1', '#1179：缺 credential_name 上游直接 422');
+  assert.equal(typeof call.body.credential_info, 'object', 'credential_info 恒传（缺省 {}）');
   assert.equal(pool.outbox.length, 0);
 });
 
@@ -750,6 +764,78 @@ test('credential PATCH forwards empty updates and propagates missing credential 
   await assert.rejects(() => updateProvider(pool, 'p-ghost', { base_url: 'https://proxy.internal/v2' }),
     (e) => e.httpStatus === 404);
   assert.equal(pool.outbox.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// #1179：门户简写 `api_key` 与上游必填 `credential_name`。
+// 旧版：上游 body 不带 `credential_name` ⇒ LiteLLM v1.103.2 `UpdateCredentialItem` 当场 422；
+//       且 `updateProvider` 没解构 `api_key` ⇒ 前端「轮换密钥」被静默丢弃（界面报成功、上游没动）。
+// ---------------------------------------------------------------------------
+
+test('credential PATCH api_key：顶层简写落进 credential_values.api_key，上游真被改', async () => {
+  const pool = seedProviderWithBindings();
+  const updated = await updateProvider(pool, 'p1', { base_url: 'https://new-upstream.example.com', api_key: 'sk-rotated' });
+  const call = pool.gatewayCalls.find((item) => item.method === 'updateCredential');
+  assert.equal(call.body.credential_name, 'p1');
+  assert.equal(call.body.credential_values.api_key, 'sk-rotated');
+  assert.equal(call.body.credential_values.api_base, 'https://new-upstream.example.com');
+  assert.equal(pool.providers[0].api_key, 'sk-rotated', '上游凭据真的被轮换，不是只回显成功');
+  assert.equal(updated.base_url, 'https://new-upstream.example.com');
+});
+
+test('credential PATCH 只给 api_key：不发没给的 api_base 键（不把没给的写成空）', async () => {
+  const pool = seedProviderWithBindings();
+  await updateProvider(pool, 'p1', { api_key: 'sk-only-key' });
+  const call = pool.gatewayCalls.find((item) => item.method === 'updateCredential');
+  assert.deepEqual(call.body.credential_values, { api_key: 'sk-only-key' });
+  assert.equal(pool.providers[0].base_url, 'https://api.openai.com/v1', '没给 base_url ⇒ 上游 base_url 不动');
+});
+
+test('credential PATCH 同时给 credential_values 与 api_key：顶层 api_key 覆盖，整包其余键保留', async () => {
+  const pool = seedProviderWithBindings();
+  await updateProvider(pool, 'p1', {
+    credential_values: { api_key: 'sk-from-body', api_version: '2024-02' },
+    api_key: 'sk-top-level',
+  });
+  const call = pool.gatewayCalls.find((item) => item.method === 'updateCredential');
+  assert.equal(call.body.credential_values.api_key, 'sk-top-level', '简写与整包同键时简写胜（覆盖优先级合理）');
+  assert.equal(call.body.credential_values.api_version, '2024-02', '整包里的其余键不得被丢掉');
+  assert.equal(call.body.credential_name, 'p1');
+  assert.equal(pool.providers[0].api_key, 'sk-top-level');
+});
+
+test('credential PATCH 只给 api_key 也走同一条 404 预检：凭据不存在 ⇒ 404 且不打 update', async () => {
+  const pool = seedProviderWithBindings();
+  await assert.rejects(() => updateProvider(pool, 'p-ghost', { base_url: 'https://proxy.internal/v2', api_key: 'sk-x' }),
+    (e) => e.httpStatus === 404);
+  assert.equal(pool.gatewayCalls.some((item) => item.method === 'updateCredential'), false);
+});
+
+// 评审返修：`credential_values` 出现就必须是对象。旧写法把 `null`/数组/标量当成「没给」⇒
+// 静默不发给上游（或退化成多预查一次），而 HTTP 层仍是 200。现在当场 `validation_failed`，
+// 且报错发生在**任何网关请求之前**。
+test('credential PATCH：credential_values 非法形状（null / [] / "x" / 1）⇒ validation_failed，零网关调用', async () => {
+  for (const bad of [null, [], 'x', 1]) {
+    for (const body of [{ credential_values: bad }, { base_url: 'https://proxy.internal/v2', credential_values: bad }]) {
+      const pool = seedProviderWithBindings();
+      await assert.rejects(
+        () => updateProvider(pool, 'p1', body),
+        (e) => e instanceof LlmError && e.code === 'validation_failed' && e.details.field === 'credential_values',
+        `${JSON.stringify(body)} ⇒ 必须是 validation_failed + details.field='credential_values'，不得静默忽略`,
+      );
+      assert.equal(pool.gatewayCalls.length, 0, `${JSON.stringify(body)} ⇒ 校验先于任何网关请求（含预检）`);
+    }
+  }
+});
+
+test('credential PATCH：合法 credential_values 对象不受新校验影响（不预查，直接 PATCH）', async () => {
+  const pool = seedProviderWithBindings();
+  await updateProvider(pool, 'p1', { credential_values: { api_key: 'sk-x' } });
+  const call = pool.gatewayCalls.find((item) => item.method === 'updateCredential');
+  assert.deepEqual(call.body.credential_values, { api_key: 'sk-x' });
+  assert.equal(call.body.credential_name, 'p1');
+  assert.equal(pool.providers[0].api_key, 'sk-x');
+  assert.equal(pool.gatewayCalls.some((item) => item.method === 'listCredentials'), false, '给了对象 ⇒ 不预查');
 });
 
 test('credential PATCH does not block or mutate based on an FDE active run', async () => {

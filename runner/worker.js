@@ -49,6 +49,7 @@ import { createShellTools } from './lib/shell-tools.js';
 import { isReviewOnly, filterReviewExecutors, filterReviewSchemas } from './lib/review-tools.js';
 import { replyLocaleSection } from './lib/reply-locale.js'; // issue #1031：账号语言偏好 ⇒ 强制回复语言（纯函数，见该文件）
 import { engineLocaleKnobs } from './lib/engine-locale-knobs.js'; // issue #1177 ②：同一份 locale ⇒ 引擎的两个语言叶子（纯函数，见该文件）
+import { pruneBlankPromptKeys } from './lib/engine-prompts-clean.js'; // issue #1182 缺陷 1(c)：剔掉引擎提示词组里的空白键（纯函数，见该文件）
 import { renderRunContextSection } from './lib/run-context.js'; // 决策者 2026-12-14：把「本次 run 在哪个 folder」写进 system
 import { foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS } from './lib/fold-knobs.js'; // 261214-29：折叠旋钮按上下文窗口比例算（主 run 与子 run 同源）
 import { createNotesTools } from './lib/notes-tools.js';
@@ -945,11 +946,10 @@ async function startRun(msg) {
   //   · engineSummarizerPrompt  → `config.folding.context.summarizerPrompt`（非空才写该键）
   // 旧 portal / 未配置 ⇒ engine_prompts 缺 ⇒ 两量都是 undefined ⇒ 两键都不出现 ⇒ config 逐字节等于今天。
   const { engine_prompts: enginePromptsIn } = msg ?? {};
-  const nonEmptyPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-    && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
-    && Object.keys(v).length > 0;
-  const engineJudgePrompt = enginePromptsIn && nonEmptyPlainObj(enginePromptsIn.judge) ? enginePromptsIn.judge : undefined;
-  const engineSummarizerPrompt = enginePromptsIn && nonEmptyPlainObj(enginePromptsIn.summarizer) ? enginePromptsIn.summarizer : undefined;
+  // issue #1182 缺陷 1(c)：`pruneBlankPromptKeys` 先剔掉「非字符串或 trim 后为空」的键，剔完为空 ⇒
+  //   undefined ⇒ 对应 config 键不出现（与「旧 portal / 未配置」同形）；非空纯对象的判定也收进同一函数。
+  const engineJudgePrompt = pruneBlankPromptKeys(enginePromptsIn?.judge);
+  const engineSummarizerPrompt = pruneBlankPromptKeys(enginePromptsIn?.summarizer);
   const jail = createJail({ root: cwd, writable: [cwd], maskedPaths: STATION_MASKED_PATHS, readExceptions: platformReadExceptions() });
   const fileTools = createStationFileTools({ jail, cwd, maskedPaths: STATION_MASKED_PATHS });
   // 一次性 info 记账（与 #451 的 AGENTS.md 注入记账同形态，走现成 MSG.LOG、**不新增事件类型**）：
