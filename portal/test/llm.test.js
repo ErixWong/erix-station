@@ -1200,6 +1200,54 @@ test('#1181 PATCH 省略 max_tokens / context_window = 不改，且不因窗口�
   assert.equal(after.context_window, 32768, '省略 context_window ⇒ 存量小窗口（< 65536）不被下限误伤');
 });
 
+test('#1181 评审返修：嵌套 litellm_params.max_tokens 同样过 1/4 校验（不能绕过唯一输出上限）', async () => {
+  const bad = new LlmFakePool();
+  const error = await createModel(bad, {
+    provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144,
+    litellm_params: { max_tokens: 65537 },
+  }).then(() => null, (caught) => caught);
+  assertOverLimit(error, { field: 'max_tokens', max_allowed: 65536, context_window: 262144 });
+  assert.equal(bad.gatewayCalls.length, 0, '嵌套超限被拦下时不得打到网关');
+
+  // 嵌套合法值照旧放行。
+  const ok = new LlmFakePool();
+  await createModel(ok, {
+    provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144,
+    litellm_params: { max_tokens: 32768 },
+  });
+  assert.equal(ok.gatewayCalls.find((entry) => entry.method === 'createModel').body.litellm_params.max_tokens, 32768);
+});
+
+test('#1181 评审返修：PATCH 的 1/4 上限按有效窗口判（同一次 PATCH 新窗口优先；否则现存窗口）', async () => {
+  // 现存 ctx=262144 ⇒ 上限 65536；只改 max_tokens 超限必拒（零网关 PATCH）。
+  const p1 = new LlmFakePool({
+    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144, max_tokens: 32768 }],
+  });
+  const err1 = await updateModel(p1, 'm1', { max_tokens: 65537 }).then(() => null, (caught) => caught);
+  assertOverLimit(err1, { field: 'max_tokens', max_allowed: 65536, context_window: 262144 });
+  assert.equal(p1.gatewayCalls.some((entry) => entry.method === 'updateModel'), false);
+
+  // 同一次 PATCH 把窗口改成 1000000（上限 250000）⇒ 200000 合法（必须用新窗口判，不能拿旧窗口拒）。
+  const p2 = new LlmFakePool({
+    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144, max_tokens: 32768 }],
+  });
+  await updateModel(p2, 'm1', { context_window: 1000000, max_tokens: 200000 });
+  const body = p2.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
+  assert.equal(body.litellm_params.max_tokens, 200000);
+  assert.equal(body.model_info.context_window, 1000000);
+});
+
+test('#1181 评审返修：DTO 与 PATCH 不再携带存量 model_info.max_output_tokens', async () => {
+  const pool = new LlmFakePool({
+    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144, max_tokens: 32768, max_output_tokens: 9999 }],
+  });
+  const dto = (await listModels(pool)).items[0];
+  assert.equal('max_output_tokens' in (dto.model_info ?? {}), false, 'DTO 的嵌套 model_info 不暴露已退役字段');
+  await updateModel(pool, 'm1', { name: 'renamed' });
+  const patchBody = pool.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
+  assert.equal('max_output_tokens' in (patchBody.model_info ?? {}), false, 'PATCH 不把存量 max_output_tokens 原样回写');
+});
+
 
 // --- issue #164：自定义模型定价（虚拟 key spend 恒 0） -------------------------------
 

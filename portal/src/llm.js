@@ -133,6 +133,13 @@ function redactCredential(value) {
   ]));
 }
 
+/** issue #1181：`model_info.max_output_tokens` 已退役——存量网关里可能残留，门户不读也不再转发/DTO 暴露。 */
+function withoutRetiredModelInfo(info) {
+  if (!info || typeof info !== 'object' || Array.isArray(info)) return info;
+  const { max_output_tokens: _retired, ...rest } = info;
+  return rest;
+}
+
 function gatewayModels(payload) {
   return rowsFrom(payload, ['data', 'models']);
 }
@@ -311,7 +318,9 @@ function toModel(model) {
     available: !isModelBlocked(model) && pricing.pricing_configured && pricing.cache_pricing_configured,
     ...pricing,
     litellm_params: redactCredential(params),
-    model_info: redactCredential(info),
+    // issue #1181：`model_info.max_output_tokens` 已退役——存量网关里可能还留着这个键，
+    // 门户不读它，也不再经 DTO 暴露（清掉嵌套字段）。
+    model_info: redactCredential(withoutRetiredModelInfo(info)),
   };
 }
 
@@ -679,6 +688,8 @@ export async function createModel(gateway, input = {}) {
     : { ...input.litellm_params, model: upstreamModel.trim() };
   if (input.max_tokens === null) delete params.max_tokens;
   else if (input.max_tokens !== undefined) params.max_tokens = input.max_tokens;
+  // issue #1181：嵌套的 `litellm_params.max_tokens` 同样必须过正整数 + 1/4 校验（不能绕过唯一输出上限）。
+  validateMaxTokens(params.max_tokens, contextWindow);
   // Pricing belongs on litellm_params (LiteLLM strips pricing echoed back in model_info).
   if (inputCost !== null) params.input_cost_per_token = inputCost;
   if (outputCost !== null) params.output_cost_per_token = outputCost;
@@ -843,7 +854,8 @@ export async function updateModel(gateway, id, {
     || upstreamModel !== undefined
     || pricingTouched
   ) {
-    const info = current.model_info ?? {};
+    // issue #1181：退役字段不再回写——把存量 model_info 里残留的 max_output_tokens 剔掉再展开。
+    const info = withoutRetiredModelInfo(current.model_info ?? {});
     const metadata = { ...(info.metadata ?? {}) };
     if (type !== undefined) metadata.type = type;
     if (tool_calling !== undefined) metadata.tool_calling = tool_calling === true;
