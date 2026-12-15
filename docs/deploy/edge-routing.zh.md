@@ -19,6 +19,8 @@
 
 `admin.<伞域>` 被既有泛解析 `*.fde.erix.vip` 覆盖 ⇒ **零 DNS 动作**。
 
+**LiteLLM 管理面（`litellm.<伞域>`，issue #1193）。** LiteLLM 管理 API 与其**内置 UI**（`/ui`）通过 host `litellm.<伞域>`（env `LLM_ADMIN_HOST`）暴露给管理员。router 对仗 portal/预览的双 router 形态：`web` 入口一条 `litellm-admin`（不带 `tls`）+ `websecure` 入口一条 `litellm-admin-secure`（`tls: {}`，priority 200）。rule **只有 `Host(litellm.<伞域>)`，无 middlewares**：不加 ClientIP、不注入 headers ⇒ 客户端自带 `Authorization` 原样透传给 LiteLLM（无 key 的管理端点由 LiteLLM 自己回 401）。service `llm-admin-gateway` 指向 LiteLLM 网关 URL（`flushInterval: 100ms`），是**独立于 `llm-gateway`** 的一条（后者在 `llm-routes.yml`，零 active 数据面绑定时会被删）。该管理 host **与 `llm.<base>` 数据面分开**（上面那些 LLM 注入 router）。
+
 ## 2. 每个入口只够得到自己那套 API（隔离矩阵）
 
 管理台入口（`adminsecure`，带 `tls: {}`）只有三条 router：

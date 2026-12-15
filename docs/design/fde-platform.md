@@ -698,7 +698,7 @@ Four cautions:
 - **A credential has no enable/disable semantics**: a model's enable/disable can only be mapped to `/model/block|unblock`.
 - **`litellm_params.model` (the admin console's "Upstream model id") is not auto-prefixed**: write it as
   `<provider prefix>/<upstream model>` (e.g. `openai/deepseek-flash`) — explicit beats implicit.
-- **Do not expose LiteLLM's built-in UI externally** (it is not on the acceptance surface, and its front end has known defects).
+- **LiteLLM's built-in UI is exposed to admins via `litellm.<umbrella domain>`** (issue #1193, on the Traefik TLS entrypoint); its front end has known defects, and how admins use it is their own call.
 - **End-to-end mock responses are provided by LiteLLM's native `mock_response`**; `station-mock-llm` and
   `portal/mock-gateway/` have been deleted. The LLM integration e2e (`wp3a`/`wp3b`/`wp4`/`wp5`/`wp6`) goes through the admin console API
   to create the credential / mock model and FDE binding, covering the virtual key allowlist and the injection chain; it no longer depends on the old architecture.

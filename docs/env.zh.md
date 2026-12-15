@@ -267,6 +267,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `PORTAL_INTERNAL_HOSTS` | internal API router 的额外 Host（逗号分隔；只接受合法 hostname 或 IPv4，不改变 portal UI Host） | 空（仅匹配 `PORTAL_HOST`） |
 | `FDE_WILDCARD_HOST` | 平台规范固定 = `*.fde.` + `BASE_DOMAIN`（§1） | `*.fde.erix.vip` |
 | `LLM_HOST` | 平台规范固定 = `llm.` + `BASE_DOMAIN`（§1；容器内 hosts 注入解析为主、不依赖 DNS；伞域下顺带被泛解析覆盖） | `llm.fde.erix.vip` |
+| `LLM_ADMIN_HOST` | LiteLLM **管理面**（管理 API + 内置 UI `/ui`，issue #1193）对外 host；缺省 = `litellm.` + `BASE_DOMAIN`；`LLM_ADMIN_HOST` 与 `BASE_DOMAIN` 都没给 ⇒ 空串 ⇒ 不生成路由（与 `llm.<base>` 数据面分开；边缘不加 ClientIP/headers 注入，客户端 `Authorization` 透传给 LiteLLM） | `litellm.fde.erix.vip` |
 | `TRAEFIK_WEB_PORT` | 平台规范固定 + 目标环境探测可用性（§5/§9） | `80` |
 | `TRAEFIK_WEBSECURE_PORT` | 平台规范固定 + 目标环境探测可用性（§5/§9） | `443`（冲突未解时 `8443`，见 §5.1/§8.3） |
 | `TRAEFIK_ADMIN_PORT` | 管理台入口端口（#450 D0 定 `9443`）；**必须与 `deploy/traefik/traefik.yml` 的 `adminsecure.address` 字面量一致**，改了两处都要改并重启边缘（§5，`deploy/edge-routing.md` §4） | `9443` |

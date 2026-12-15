@@ -84,7 +84,7 @@ docs/       # 文档地图 docs/README.md + design/ + api/ + data/ + ops/ + depl
 - **credential 没有启停语义**：模型启停只能映射到 `/model/block|unblock`
 - **上游模型 id 必须自带 provider 前缀**（`openai/<model>`），系统不会自动加
 - **`LITELLM_SALT_KEY` 写过之后不可更改**（旧密文将无法解密）
-- **不对外暴露 LiteLLM 自带 UI**（不在验收面上）
+- **LiteLLM 自带 UI 通过 `litellm.<base>` 暴露给管理员**（issue #1193）；怎么用由管理员自行决定
 - 端口 / 凭据变量 / 路由细节 / 遗留项 ⇒ `docs/env.md`、`docs/design/deploy-contract.md`、
   `docs/deploy/edge-routing.md`、`docs/design/fde-platform.md` §11.4–§11.5
 

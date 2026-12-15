@@ -20,6 +20,8 @@
 
 `admin.<umbrella domain>` is already covered by the existing wildcard `*.fde.erix.vip` ⇒ **zero DNS actions**.
 
+**LiteLLM admin plane (`litellm.<umbrella domain>`, issue #1193).** The LiteLLM admin API and its **built-in UI** (`/ui`) are exposed to admins on the host `litellm.<umbrella domain>` (env `LLM_ADMIN_HOST`). The router pair mirrors the portal/preview form: a `litellm-admin` router on the `web` entrypoint (no `tls`) plus a `litellm-admin-secure` router on the `websecure` entrypoint (`tls: {}`, priority 200). Its rule is **`Host(litellm.<umbrella domain>)` only — no middlewares**: no ClientIP, no header injection, so the client's own `Authorization` is passed through to LiteLLM verbatim (an admin endpoint without a key is rejected by LiteLLM itself with 401). The service `llm-admin-gateway` points at the LiteLLM gateway URL (`flushInterval: 100ms`) and is a **separate service** from `llm-gateway` (which lives in `llm-routes.yml` and is removed when there are zero active data-plane bindings). This admin host is **separate from the `llm.<base>` data plane** (the LLM injection routers above).
+
 ## 2. Each entrypoint only reaches its own API surface (isolation matrix)
 
 The admin-console entrypoint (`adminsecure`, with `tls: {}`) has exactly three routers:

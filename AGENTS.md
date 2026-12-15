@@ -87,7 +87,7 @@ docs/       # docs map docs/README.md + design/ + api/ + data/ + ops/ + deploy/ 
 - **A credential has no enable/disable semantics**: model enable/disable can only map to `/model/block|unblock`
 - **An upstream model id must carry its provider prefix** (`openai/<model>`); the system won't add it automatically
 - **`LITELLM_SALT_KEY` cannot be changed once written** (old ciphertext would become undecryptable)
-- **Do not expose LiteLLM's built-in UI** (not part of the acceptance surface)
+- **LiteLLM's built-in UI is exposed to admins via `litellm.<base>`** (issue #1193); how admins use it is their own call
 - Ports / credential variables / routing details / leftovers ⇒ `docs/env.md`, `docs/design/deploy-contract.md`,
   `docs/deploy/edge-routing.md`, `docs/design/fde-platform.md` §11.4–§11.5
 

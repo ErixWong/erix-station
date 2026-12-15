@@ -698,7 +698,7 @@ hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57：<BASE_DOMAIN> �
 - **credential 没有启停语义**：模型的启停只能映射到 `/model/block|unblock`。
 - **`litellm_params.model`（管理台「Upstream model id」）不自动加前缀**：要写成
   `<provider 前缀>/<上游模型>`（如 `openai/deepseek-flash`）——显式优于隐式。
-- **不对外暴露 LiteLLM 自带 UI**（不在验收面上，其前端有已知缺陷）。
+- **LiteLLM 自带 UI 通过 `litellm.<伞域>` 暴露给管理员**（issue #1193，挂在 Traefik TLS 入口）；其前端有已知缺陷，怎么用由管理员自行决定。
 - **端到端 mock 响应由 LiteLLM 原生 `mock_response` 提供**；`station-mock-llm` 与
   `portal/mock-gateway/` 已删除。LLM 集成 e2e（`wp3a`/`wp3b`/`wp4`/`wp5`/`wp6`）通过管理台 API
   建 credential / mock model 与 FDE binding，覆盖虚拟 key 白名单与注入链，已不依赖旧架构。
