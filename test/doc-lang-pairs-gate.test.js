@@ -62,6 +62,7 @@ const WHITELIST = [
   'docs/design/llm-gateway/llm-gateway-selection.md',
   'docs/design/skill-snapshot.md',
   'docs/design/toolcall-args-truncation.md',
+  'docs/guides/fde-user-environment.md',
 
 ];
 
@@ -301,6 +302,10 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](toolcall-args-truncation.zh.md)\n\nBody.\n',
   'docs/design/toolcall-args-truncation.zh.md':
     '# 中文\n\n> **语言：** [English](toolcall-args-truncation.md) · 简体中文\n\n正文。\n',
+  'docs/guides/fde-user-environment.md':
+    '# English\n\n> **Language:** English · [简体中文](fde-user-environment.zh.md)\n\nBody.\n',
+  'docs/guides/fde-user-environment.zh.md':
+    '# 中文\n\n> **语言：** [English](fde-user-environment.md) · 简体中文\n\n正文。\n',
 
 };
 

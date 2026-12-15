@@ -68,6 +68,7 @@ const PAIR_WHITELIST = [
   'docs/design/llm-gateway/llm-gateway-selection.md',
   'docs/design/skill-snapshot.md',
   'docs/design/toolcall-args-truncation.md',
+  'docs/guides/fde-user-environment.md',
 
 ];
 

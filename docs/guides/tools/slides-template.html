@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FDE workbench — slides</title>
+<style>
+  :root {
+    --brand: #10b981;
+    --brand-dark: #0b7a5b;
+    --ink: #111827;
+    --muted: #6b7280;
+    --line: #e5e7eb;
+    --soft: #f3f6f5;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0f172a; overflow: hidden; }
+  body { font-family: -apple-system, "Segoe UI", "Noto Sans CJK SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ink); }
+  #viewport { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  #stage { width: 1920px; height: 1080px; background: #fff; border-radius: 21px; overflow: hidden;
+    box-shadow: 0 45px 120px rgba(0,0,0,.45); display: flex; flex-direction: column; transform-origin: center center; }
+
+  header { height: 78px; flex: 0 0 78px; display: flex; align-items: center; gap: 21px; padding: 0 30px;
+    border-bottom: 1px solid var(--line); background: #fff; }
+  header .brand { font-weight: 600; font-size: 21px; color: var(--muted); letter-spacing: .01em; }
+  header .spacer { flex: 1; }
+  .dots { display: flex; gap: 8px; align-items: center; }
+  .dots i { width: 11px; height: 11px; border-radius: 50%; background: #d8dde3; display: block; }
+  .dots i.on { background: var(--brand); }
+  .dots i.done { background: #a7e3cd; }
+  .pill { font-size: 18px; color: #374151; background: var(--soft); border: 1px solid var(--line);
+    padding: 6px 15px; border-radius: 999px; }
+  .pill b { color: var(--brand-dark); }
+  header button { font: inherit; font-size: 18px; padding: 8px 15px; border-radius: 12px; border: 1px solid var(--line);
+    background: #fff; color: #374151; cursor: pointer; }
+  header button:hover { background: var(--soft); }
+
+  main { flex: 1; min-height: 0; padding: 33px 42px 12px; display: flex; flex-direction: column; }
+  h1.title { margin: 0 0 21px; font-size: 39px; line-height: 1.25; letter-spacing: -.01em; }
+
+  .cols { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.35fr 1fr; gap: 36px; align-items: start; }
+  figure { margin: 0; min-height: 0; display: flex; align-items: flex-start; justify-content: center; }
+  figure img { max-width: 100%; max-height: 678px; border: 1px solid var(--line); border-radius: 15px; display: block; }
+  figure.small img { max-height: 645px; }
+  figure.strip img { max-height: 120px; width: 100%; object-fit: contain; }
+
+  .side { display: flex; flex-direction: column; gap: 21px; min-height: 0; }
+  ul.bullets { margin: 0; padding-left: 27px; font-size: 23px; line-height: 1.62; }
+  ul.bullets li { margin: 10px 0; }
+  ul.bullets code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; background: var(--soft);
+    padding: 2px 8px; border-radius: 6px; border: 1px solid var(--line); }
+
+  .legend { list-style: none; margin: 0; padding: 0; font-size: 22px; line-height: 1.5; display: grid; gap: 12px; }
+  .legend li { display: flex; gap: 15px; align-items: flex-start; }
+  .legend .tag { flex: 0 0 auto; width: 36px; height: 36px; border-radius: 18px; background: var(--brand); color: #fff;
+    font-weight: 700; font-size: 18px; display: flex; align-items: center; justify-content: center; }
+  .legend.wide { grid-template-columns: 1fr 1fr; gap: 12px 33px; font-size: 21px; }
+  .stack { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 21px; }
+  .quiz-wrap { max-width: 1350px; }
+
+  /* quiz */
+  .quiz { margin-top: auto; border: 1px solid var(--line); border-radius: 18px; padding: 18px 21px; background: #fbfdfc; }
+  .quiz .qlabel { font-size: 16px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--brand-dark); }
+  .quiz .q { font-size: 23px; font-weight: 600; margin: 6px 0 15px; }
+  .quiz .opts { display: grid; gap: 10px; }
+  .quiz button.opt { font: inherit; font-size: 20px; text-align: left; padding: 12px 16px; border-radius: 13px;
+    border: 1px solid var(--line); background: #fff; cursor: pointer; color: var(--ink); }
+  .quiz button.opt:hover:not(:disabled) { border-color: #9fd9c2; background: #f2fbf7; }
+  .quiz button.opt:disabled { cursor: default; }
+  .quiz button.opt.correct { border-color: var(--brand); background: #e7f8f0; font-weight: 600; }
+  .quiz button.opt.wrong { border-color: #f2a4a4; background: #fdf0f0; }
+  .quiz .fb { margin-top: 13px; font-size: 19px; line-height: 1.5; }
+  .quiz .fb.ok { color: var(--brand-dark); }
+  .quiz .fb.no { color: #b42318; }
+
+  /* cover */
+  .cover { flex: 1; display: grid; grid-template-columns: 1.05fr 1fr; gap: 45px; align-items: center; padding: 0 9px; }
+  .cover h1 { font-size: 66px; line-height: 1.15; margin: 0 0 21px; letter-spacing: -.02em; }
+  .cover .sub { font-size: 27px; color: #374151; margin: 0 0 27px; }
+  .cover .foot { font-size: 20px; color: var(--muted); margin: 0 0 39px; }
+  .cover .hint { font-size: 19px; color: #6b7280; background: var(--soft); border: 1px solid var(--line);
+    display: inline-block; padding: 9px 15px; border-radius: 12px; }
+  .cover figure img { max-height: 570px; opacity: .96; }
+
+  /* agenda */
+  .agenda { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 18px 42px; align-content: start; margin-top: 9px; }
+  .agenda .item { display: flex; gap: 18px; align-items: center; font-size: 26px; padding: 13px 18px;
+    border: 1px solid var(--line); border-radius: 15px; background: #fbfdfc; }
+  .agenda .n { width: 39px; height: 39px; border-radius: 20px; background: var(--brand); color: #fff; font-weight: 700;
+    font-size: 20px; display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+
+  /* end */
+  .end { flex: 1; display: flex; flex-direction: column; gap: 24px; }
+  .end .score { font-size: 33px; font-weight: 700; }
+  .end .score span { color: var(--brand-dark); }
+  .cheat { border: 1px solid var(--line); border-radius: 18px; overflow: hidden; }
+  .cheat .row { display: grid; grid-template-columns: 195px 1fr; border-top: 1px solid var(--line); font-size: 21px; }
+  .cheat .row:first-child { border-top: 0; }
+  .cheat .row > div { padding: 13px 21px; }
+  .cheat .row > div:first-child { background: var(--soft); font-weight: 600; color: #374151; }
+  .end .restart { align-self: flex-start; font: inherit; font-size: 21px; padding: 13px 24px; border-radius: 15px;
+    border: 1px solid var(--brand); color: #fff; background: var(--brand); cursor: pointer; }
+
+  footer { flex: 0 0 69px; display: flex; align-items: center; gap: 21px; padding: 0 30px; border-top: 1px solid var(--line);
+    font-size: 19px; color: var(--muted); }
+  footer .spacer { flex: 1; }
+  footer button { font: inherit; font-size: 20px; padding: 9px 18px; border-radius: 13px; border: 1px solid var(--line);
+    background: #fff; cursor: pointer; color: #374151; }
+  footer button:disabled { opacity: .4; cursor: default; }
+  .progress { height: 6px; background: #e9edf0; border-radius: 3px; width: 270px; overflow: hidden; }
+  .progress i { display: block; height: 100%; background: var(--brand); width: 0; transition: width .2s; }
+</style>
+</head>
+<body>
+<div id="viewport"><div id="stage">
+  <header>
+    <div class="brand" id="brand"></div>
+    <div class="spacer"></div>
+    <div class="dots" id="dots"></div>
+    <div class="pill" id="scorePill"></div>
+    <button id="btnLang" title="L"></button>
+    <button id="btnFs" title="F"></button>
+  </header>
+  <main id="main"></main>
+  <footer>
+    <button id="btnPrev"></button>
+    <div class="progress"><i id="prog"></i></div>
+    <span id="pageno"></span>
+    <div class="spacer"></div>
+    <span id="hint"></span>
+    <button id="btnNext"></button>
+  </footer>
+</div></div>
+
+<script>
+const DECK = /*__DECK__*/;
+const IMG = /*__IMG__*/;
+
+let lang = (() => {
+  const q = new URLSearchParams(location.search).get('lang');
+  if (q === 'zh' || q === 'en') return q;
+  const nav = (navigator.language || 'zh').toLowerCase();
+  return nav.startsWith('zh') ? 'zh' : 'en';
+})();
+let idx = 0;
+const answers = {};   // slideIdx -> { picked, ok }
+
+const $ = (id) => document.getElementById(id);
+const main = $('main');
+
+function t() { return DECK[lang]; }
+function slides() { return t().slides; }
+
+function fitStage() {
+  const s = Math.min(window.innerWidth / 1920, window.innerHeight / 1080) * 0.98;
+  $('stage').style.transform = `scale(${s})`;
+}
+
+function quizCount() { return slides().filter((s) => s.quiz).length; }
+function score() { return Object.values(answers).filter((a) => a.ok).length; }
+
+function esc(s) { return s; }
+
+function imgTag(key, cls) {
+  const src = IMG[key];
+  if (!src) return '';
+  return `<figure class="${cls || ''}"><img src="${src}" alt=""></figure>`;
+}
+
+function renderQuiz(slide, i) {
+  const q = slide.quiz;
+  if (!q) return '';
+  const ans = answers[i];
+  const ui = t().ui;
+  const opts = q.options.map((o, k) => {
+    let cls = 'opt';
+    let dis = ans ? 'disabled' : '';
+    if (ans) {
+      if (k === q.answer) cls += ' correct';
+      else if (k === ans.picked) cls += ' wrong';
+    }
+    return `<button class="${cls}" data-opt="${k}" ${dis}>${String.fromCharCode(65 + k)}. ${o}</button>`;
+  }).join('');
+  let fb = '';
+  if (ans) {
+    fb = ans.ok
+      ? `<div class="fb ok"><b>${ui.correct} ✓</b> — ${q.why}</div>`
+      : `<div class="fb no"><b>${ui.wrong}</b> — ${ui.answerIs}: ${String.fromCharCode(65 + q.answer)}. ${q.options[q.answer]}<br>${q.why}</div>`;
+  }
+  return `<div class="quiz" data-quiz>
+    <div class="qlabel">${ui.quizLabel}</div>
+    <div class="q">${q.q}</div>
+    <div class="opts">${opts}</div>${fb}
+  </div>`;
+}
+
+function renderSlide() {
+  const list = slides();
+  const s = list[idx];
+  const ui = t().ui;
+  $('brand').textContent = t().brand;
+  $('btnLang').textContent = ui.lang;
+  $('btnFs').textContent = ui.fullscreen;
+  $('btnPrev').textContent = ui.prev;
+  $('btnNext').textContent = ui.next;
+  $('hint').textContent = ui.hint;
+  $('pageno').textContent = `${idx + 1} / ${list.length}`;
+  $('prog').style.width = `${((idx + 1) / list.length) * 100}%`;
+  $('btnPrev').disabled = idx === 0;
+  $('btnNext').disabled = idx === list.length - 1;
+  $('scorePill').innerHTML = `${ui.scoreLabel} <b>${score()}</b> / ${quizCount()}`;
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+
+  // dots
+  $('dots').innerHTML = list.map((_, k) => `<i class="${k === idx ? 'on' : (k < idx ? 'done' : '')}"></i>`).join('');
+
+  if (s.kind === 'cover') {
+    main.innerHTML = `<div class="cover">
+      <div>
+        <h1>${s.title}</h1>
+        <p class="sub">${s.sub}</p>
+        <p class="foot">${s.foot}</p>
+        <p class="hint">${ui.hint}</p>
+      </div>
+      ${imgTag(s.img)}
+    </div>`;
+  } else if (s.kind === 'agenda') {
+    main.innerHTML = `<h1 class="title">${s.title}</h1>
+      <div class="agenda">${s.items.map((it, k) => `<div class="item"><span class="n">${k + 1}</span><span>${it}</span></div>`).join('')}</div>`;
+  } else if (s.kind === 'overview') {
+    const strip = s.imgClass === 'strip';
+    const legendHtml = `<ul class="legend ${strip ? 'wide' : ''}">${s.legend.map(([tag, text]) => `<li><span class="tag">${tag}</span><span>${text}</span></li>`).join('')}</ul>`;
+    if (strip) {
+      main.innerHTML = `<h1 class="title">${s.title}</h1>
+        <div class="stack">
+          ${imgTag(s.img, s.imgClass)}
+          ${legendHtml}
+          <div class="quiz-wrap">${renderQuiz(s, idx)}</div>
+        </div>`;
+    } else {
+      main.innerHTML = `<h1 class="title">${s.title}</h1>
+        <div class="cols">
+          ${imgTag(s.img, s.imgClass)}
+          <div class="side">${legendHtml}${renderQuiz(s, idx)}</div>
+        </div>`;
+    }
+  } else if (s.kind === 'content') {
+    main.innerHTML = `<h1 class="title">${s.title}</h1>
+      <div class="cols">
+        ${imgTag(s.img, s.imgClass)}
+        <div class="side">
+          <ul class="bullets">${s.bullets.map((b) => `<li>${b}</li>`).join('')}</ul>
+          ${renderQuiz(s, idx)}
+        </div>
+      </div>`;
+  } else if (s.kind === 'end') {
+    main.innerHTML = `<div class="end">
+      <h1 class="title">${s.title}</h1>
+      <p class="sub" style="margin:0;color:#374151;font-size:16px">${s.sub}</p>
+      <div class="score">${ui.scoreLabel}: <span>${score()} / ${quizCount()}</span></div>
+      <div class="cheat">${s.cheat.map(([k, v]) => `<div class="row"><div>${k}</div><div>${v}</div></div>`).join('')}</div>
+      <button class="restart" id="btnRestart">${ui.restart}</button>
+    </div>`;
+    $('btnRestart').onclick = () => { for (const k of Object.keys(answers)) delete answers[k]; idx = 0; renderSlide(); };
+  }
+  bindQuiz();
+}
+
+function bindQuiz() {
+  document.querySelectorAll('.quiz button.opt').forEach((btn) => {
+    btn.onclick = () => {
+      const s = slides()[idx];
+      if (answers[idx]) return;
+      const picked = Number(btn.dataset.opt);
+      answers[idx] = { picked, ok: picked === s.quiz.answer };
+      renderSlide();
+    };
+  });
+}
+
+function go(delta) {
+  const n = idx + delta;
+  if (n < 0 || n >= slides().length) return;
+  idx = n;
+  renderSlide();
+}
+
+$('btnPrev').onclick = () => go(-1);
+$('btnNext').onclick = () => go(1);
+$('btnLang').onclick = () => { lang = lang === 'zh' ? 'en' : 'zh'; renderSlide(); };
+$('btnFs').onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
+};
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); go(1); }
+  else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); go(-1); }
+  else if (e.key === 'Home') { idx = 0; renderSlide(); }
+  else if (e.key === 'End') { idx = slides().length - 1; renderSlide(); }
+  else if (e.key.toLowerCase() === 'f') { $('btnFs').click(); }
+  else if (e.key.toLowerCase() === 'l') { $('btnLang').click(); }
+  else if (['1', '2', '3'].includes(e.key)) {
+    const b = document.querySelector(`.quiz button.opt[data-opt="${Number(e.key) - 1}"]`);
+    if (b && !b.disabled) b.click();
+  }
+});
+
+window.addEventListener('resize', fitStage);
+fitStage();
+renderSlide();
+</script>
+</body>
+</html>

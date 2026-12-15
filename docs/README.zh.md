@@ -80,6 +80,8 @@
 | [`data/schema.sql`](data/schema.sql) | **可执行建表 DDL**：约束/索引/外键齐全，postgres:16 空库实测 `psql -f` 可执行 | ✅ |
 | [`data/model.md`](data/model.md) | **数据模型说明**：表用途、字段语义、状态机、三份数据边界、归档与记账口径 | ✅ |
 | [`data/model.zh.md`](data/model.zh.md) | **[`data/model.md`](data/model.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
+| [`guides/fde-user-environment.md`](guides/fde-user-environment.md) | **FDE 用户环境——工作台速览**：面向新手的网页工作台用法（登录与第二因素、七块区域、顶栏、左侧栏、会话与转向、收工灯、额度、进度教练、文件、预览端口、语言），带双语标注截图 | ✅ |
+| [`guides/fde-user-environment.zh.md`](guides/fde-user-environment.zh.md) | **[`guides/fde-user-environment.md`](guides/fde-user-environment.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为中文镜像） | ✅ |
 | [`testing.md`](testing.md) | **测试与验收契约（D5）**：测试分层与命令表、隔离约定（路径注入/临时栈/伪造 FDE 容器）、必测清单（网络隔离/认证/文件物化/崩溃恢复/路由发布/API 契约/浏览器验证）、验收判定与门禁、已知不可测项 | ✅ |
 | [`testing.zh.md`](testing.zh.md) | **[`testing.md`](testing.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
 | [`deploy/edge-routing.zh.md`](deploy/edge-routing.zh.md) | **[`deploy/edge-routing.md`](deploy/edge-routing.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
