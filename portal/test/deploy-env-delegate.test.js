@@ -4249,7 +4249,7 @@ test('#587-S1-⑩ portal helper 间接读由**代码推出**并归 host-source�
     // 坐标登记（不抄快照）：调用点行号会随 `portal/src/config.js` 上方增删漂移 ⇒ **先现查再对账**。
     // 尺子有两条：下面用朴素的按行切分算出真树现值，`shadowGapSemantic` 的理由里是扫描器自己的 `lineAt`；
     // 两者不等 ⇒ 红（fix-261201-09 实测：删掉预览 cookie 的 TTL 形参就让这里漂了 1 行）。
-    const WORKER_UID_SITE_PIN = 423;   // review 记下的调用点：`workerUid: intEnv(env, 'FDE_WORKER_UID', 1002)`（#1163 Milestone B：config.js 上方新增 resolveFirewallIntranetCidrs 使行号 398→423）
+    const WORKER_UID_SITE_PIN = 427;   // review 记下的调用点：`workerUid: intEnv(env, 'FDE_WORKER_UID', 1002)`（#1193：config.js 上方新增 llmAdminHost（含 4 行注释）使行号 423→427）
     const realCfg = srcFacts(REPO_ROOT, 'portal/src/config.js');
     const workerUidLine = realCfg.code.split('\n')
       .findIndex((ln) => ln.includes('FDE_WORKER_UID') && ln.includes('intEnv(')) + 1;
