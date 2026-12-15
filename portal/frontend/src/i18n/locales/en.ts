@@ -1937,7 +1937,7 @@ export const en = {
       maxTokensRecommended: 'Recommended: {value} (= min(window/4, 65536))',
       maxTokensFillRecommended: 'Fill recommended value',
       maxTokensFillNeedsWindow: 'No context window entered, so the recommended value cannot be computed.',
-      maxTokensWarnMissing: 'Max output tokens not set (the engine will use a default output cap).',
+      maxTokensWarnMissing: 'Max output tokens not set (the engine cannot compute the context budget; compaction will be off).',
       maxTokensWarnTruncate: 'Below 8192 - a single reply may be truncated.',
       maxTokensWarnOverBudget: 'Above 65536 - this eats into the context-compaction budget.',
       maxTokensWarnSmallWindow: 'Context window below 128000 (small window) - confirm this is intended.',

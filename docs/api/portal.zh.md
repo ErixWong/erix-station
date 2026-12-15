@@ -2744,7 +2744,7 @@ judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls
 错误：`404 not_found`；`409 already_decided`（已 `approved`/`denied`）；`409 approval_expired`（审批已超时 `expired`，迟到决定被拒，§9.10）。
 
 ### 4.9 管理台 LLM 模型管理（`/api/admin/llm/*`，#296）
-> ⚠️ **#1181 取代本节关于 `max_output_tokens` 的内容（2026-01-08）。** 管理台现在只剩**一个 `max_tokens` 字段**；`max_output_tokens` 作为独立管理字段退役，「按 1/4 重设」按钮移除。写侧仍同值绑定 `litellm_params.max_tokens` = `model_info.max_output_tokens`（向后兼容），但读侧对新模型不再算 `floor(context_window/4)`「生效值」回退（没显式 `max_tokens` ⇒ `null`）。runner 也不再钳到 1/4（见 §9.5 / `runner-integration.md`）。下面 `#309`/`#314`/`#316` 文字保留为历史理由，与上文冲突处一律以 #1181 为准。
+> ⚠️ **#1181 取代本节关于 `max_output_tokens` 的内容（2026-12-15）。** 管理台现在只剩**一个 `max_tokens` 字段**；`max_output_tokens` 作为独立管理字段退役，「按 1/4 重设」按钮移除。写侧只写 `litellm_params.max_tokens`（不再写 `model_info.max_output_tokens`），`≤ floor(context_window/4)` 的写侧校验仍作用于 `max_tokens`，但读侧不再算 `floor(context_window/4)`「生效值」回退（没显式 `max_tokens` ⇒ `null`）。runner 也不再钳到 1/4（见 §9.5 / `runner-integration.md`）。下面 `#309`/`#314`/`#316` 文字保留为历史理由，与上文冲突处一律以 #1181 为准。
 
 
 整条线 **admin-only**（非 admin ⇒ `403 forbidden`，错误体见 §1.1）。本节只覆盖**模型**这条线，

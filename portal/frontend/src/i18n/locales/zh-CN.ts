@@ -1917,7 +1917,7 @@ export const zhCN = {
       maxTokensRecommended: '推荐值：{value}（= min(窗口/4, 65536)）',
       maxTokensFillRecommended: '填入推荐值',
       maxTokensFillNeedsWindow: '没填上下文窗口 ⇒ 算不出推荐值，先填窗口。',
-      maxTokensWarnMissing: '未设置最大输出 tokens（引擎会用默认输出上限）。',
+      maxTokensWarnMissing: '未设置最大输出 tokens（引擎无法计算上下文预算，压缩将关闭）。',
       maxTokensWarnTruncate: '小于 8192，单次回复可能被截断。',
       maxTokensWarnOverBudget: '大于 65536，会挤占上下文折叠预算。',
       maxTokensWarnSmallWindow: '上下文窗口小于 128000（小窗口），请确认是否有意为之。',
