@@ -61,8 +61,10 @@ services:
   station-docker-proxy:
     container_name: "${STATION_DOCKER_PROXY_NAME:-station-docker-proxy}"
     build:
-      context: ./fde-proxy
-      dockerfile: Dockerfile
+      # #1197 2B：proxy 现在 import portal/shared 的单一真值，构建上下文须含 portal/shared ⇒ 扩到仓库根
+      # （与 portal 服务同构：context: .. + 显式 dockerfile）。.dockerignore 已 `!deploy/fde-proxy` 放行 server.js。
+      context: ..
+      dockerfile: deploy/fde-proxy/Dockerfile
     # 镜像引用无缺省值：缺值即报错（`${VAR:?}`，#643）。
     # 事实：deploy/.env 不入库 ⇒ 缺它时 `up -d` 静默换掉共享 dev 栈的镜像。
     # 形态① scratch 本地构建显式写 `erix-station/fde-proxy:local`

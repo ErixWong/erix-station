@@ -20,6 +20,10 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+// #1197 里程碑 2B：FDE 目录名（`fde-<fde_name>`）与 jail 子目录集合的**单一真值**都来自 portal/shared。
+// 不在 proxy 里再写一份 `'fde-'` 字面量 / 再写一份段名校验（见 deploy/fde-proxy/Dockerfile 已 COPY portal/shared）。
+import { userSpaceDir, FDE_DIR_PREFIX } from '../../portal/shared/user-space-dir.js';
+import { JAIL_RUN_CWD_HOST_SUFFIXES } from '../../portal/shared/jail-mounts.js';
 
 const NAME_SEG = '[^/]+';
 
@@ -335,6 +339,66 @@ export function validateContainerDest(dest, { allowPlatformGit = false } = {}) {
   return null;
 }
 
+/** 由平台 ro 挂载的源后缀（如 `platform/git`）反查其 dest 与 spec；无则 null。 */
+function platformMountBySrcSuffix(relNorm) {
+  for (const [dest, spec] of Object.entries(PLATFORM_RO_MOUNTS)) {
+    if (spec.hostSuffix === relNorm) return { dest, spec };
+  }
+  return null;
+}
+
+/**
+ * #1197 里程碑 2B：bind source 的**显式前缀白名单**（deny-by-default，取代旧的「只要在 USERSPACE_ROOT 下就放行」）。
+ *
+ * 用户空间根现在就是 `/docker`，契约旧文的「尤其拒绝 `/docker/**`」在新形态下自相矛盾（FDE 空间自己就在
+ * `/docker` 下），因此改成**按本 FDE 目录下的固定后缀判定**——只允许下面两类，其余全拒：
+ *   • `<userSpaceRoot>/fde-<fde>/{home,projects,cache}` —— 必须 rw（后缀集合 = jail-mounts 单一真值）；
+ *   • `<userSpaceRoot>/fde-<fde>/platform/<git|skills>` —— 必须 ro，且 dest 恰为对应固定挂载点。
+ * 其余一律拒（含：本 FDE 目录本身、其它 FDE 的目录（跨 FDE）、`/docker` 本身、`/docker/station-*` 任何子路径、
+ * `/var/run/docker.sock`、`/`、任何含 `..` 的穿越）。前缀/目录名全部走 `userSpaceDir`/`FDE_DIR_PREFIX` 口径，
+ * proxy 不再自写 `fde-` 字面量。
+ *
+ * @returns {string|null} 理由字符串（非空即拒）；null = 源/目标/模式三类均合法。
+ */
+export function validateBindAllowlist(src, dest, mode, { fdeName, userSpaceRootHost, userSpaceRoot } = {}) {
+  if (!src || typeof src !== 'string') return 'bind source is empty';
+  if (typeof fdeName !== 'string' || fdeName === '') return 'bind create missing fde name';
+  // 拒绝含 `..` 段的穿越：`fde-alice/home/../home` 被 resolve 会塌成合法名 `fde-alice/home`，故必须按**原始段**判。
+  if (String(src).split('/').includes('..')) return `bind source contains ".." (traversal): ${src}`;
+
+  const fdeRoot = userSpaceDir(userSpaceRootHost || userSpaceRoot, fdeName);
+  const rel = path.relative(fdeRoot, path.resolve(src));
+  // 本 FDE 目录本身（rel 空）、跨 FDE / 越出本 FDE（rel 起 `..` / 绝对）⇒ 拒。
+  if (rel === '' || rel === '.' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return `bind source not under this FDE's user space: ${src}`;
+  }
+  const relNorm = rel.split(path.sep).join('/');
+
+  // RW 三类：home / projects / cache（集合来自 jail-mounts 单一真值）。
+  if (JAIL_RUN_CWD_HOST_SUFFIXES.includes(relNorm)) {
+    if (mode !== undefined && mode !== 'rw') {
+      return `writable bind (${relNorm}) must be mounted rw: ${src}:${dest}:${mode}`;
+    }
+    const destReason = validateContainerDest(dest);
+    if (destReason) return destReason;
+    return null;
+  }
+
+  // 平台固定 ro 挂载（git / skills）：源后缀命中 ⇒ 必须 ro 且 dest 为固定挂载点。
+  const pm = platformMountBySrcSuffix(relNorm);
+  if (pm) {
+    if (mode !== 'ro') {
+      return `platform ${pm.spec.label} bind must be "<fde>/${pm.spec.hostSuffix}:${pm.dest}:ro": ${src}:${dest}:${mode ?? ''}`;
+    }
+    if (dest !== pm.dest) {
+      return `platform ${pm.spec.label} bind destination must be ${pm.dest}: ${src}:${dest}`;
+    }
+    return null;
+  }
+
+  return `bind source not in allowlist: ${src}`;
+}
+
 // ---------------------------------------------------------------------------
 // CIDR / IP 工具（network create subnet 池校验，R2）
 // ---------------------------------------------------------------------------
@@ -457,7 +521,7 @@ export function validateCreateBody(body, opts = {}) {
     imageAllowlist = '',
     maxMemory = 0,
     fdeName = null, // 裸 FDE 名（'alice'），来自 ?name=fde-alice
-    containerName = fdeName ? `fde-${fdeName}` : null,
+    containerName = fdeName ? `${FDE_DIR_PREFIX}${fdeName}` : null,
     allowedUsers = '1001:1000',
     maxPids = 0, // 0 = 不限
   } = opts;
@@ -543,8 +607,10 @@ export function validateCreateBody(body, opts = {}) {
     if (!Array.isArray(h.Binds)) {
       reasons.push('Binds must be an array');
     } else {
-      const fdeRootHost = fdeName ? path.join(path.resolve(userSpaceRootHost), fdeName) : path.resolve(userSpaceRootHost);
-      const fdeRootContainer = fdeName ? path.join(path.resolve(userSpaceRoot), fdeName) : path.resolve(userSpaceRoot);
+      // #1197 2B：本 FDE 目录根 = `userSpaceDir(<root>, fde)` = `<root>/fde-<fde>`（以前这里直接 join fdeName
+      // 漏了 `fde-` 前缀 ⇒ 真实部署下 `<root>/fde-alice/home` 会被当成越界。前缀统一走单一真值）。
+      const fdeRootHost = fdeName ? userSpaceDir(userSpaceRootHost, fdeName) : path.resolve(userSpaceRootHost);
+      const fdeRootContainer = fdeName ? userSpaceDir(userSpaceRoot, fdeName) : path.resolve(userSpaceRoot);
       for (const b of h.Binds) {
         if (typeof b !== 'string') {
           reasons.push('Binds entries must be strings');
@@ -560,9 +626,20 @@ export function validateCreateBody(body, opts = {}) {
           continue;
         }
         const [src, dest, mode] = parts;
-        // #399/#946 平台固定 ro 挂载（git 凭据 / skills 快照）：目标固定，源必须落在本 FDE 用户空间的
-        // platform/<name>，且必须 ro——封死「拿 ro 往 home 里挂任意目录」与「把平台挂载挂成 rw」两条偏路；
-        // source 白名单（USERSPACE_ROOT + realpath）照旧要过。
+        // #1197 2B：有 fdeName（真实 create，proxy 从 `?name=fde-<fde>` 推得）⇒ 走**显式前缀白名单**。
+        // 白名单已含源后缀/dest/mode/ro 全部判据；拒就记因并跳过，过再跑 realpath 防 symlink 逃逸（P3）。
+        if (fdeName) {
+          const allowReason = validateBindAllowlist(src, dest, mode, { fdeName, userSpaceRootHost, userSpaceRoot });
+          if (allowReason) {
+            reasons.push(allowReason);
+            continue;
+          }
+          const escReason = validateBindSource(src, { userSpaceRootHost: fdeRootHost, userSpaceRoot: fdeRootContainer });
+          if (escReason) reasons.push(escReason);
+          continue;
+        }
+        // 无 fdeName（P3 symlink-escape 单测等非 create 路径）：沿用旧的 under-root + dest/mode 校验。
+        // #399/#946 平台固定 ro 挂载（git 凭据 / skills 快照）：目标固定，源必须落在本 FDE 的 platform/<name>且 ro。
         const platformSpec = PLATFORM_RO_MOUNTS[dest];
         if (platformSpec && mode !== 'ro') {
           reasons.push(`platform ${platformSpec.label} bind must be "<fde>/${platformSpec.hostSuffix}:${dest}:ro": ${b}`);
@@ -571,16 +648,12 @@ export function validateCreateBody(body, opts = {}) {
         const srcReason = validateBindSource(src, { userSpaceRootHost: fdeRootHost, userSpaceRoot: fdeRootContainer });
         if (srcReason) reasons.push(srcReason);
         if (platformSpec) {
-          // #947④：**全等**而不是 `endsWith`。旧判据只看后缀，于是同一 FDE 内**任何**以
-          // `platform/skills` 结尾的路径都能过（如 `<fde>/projects/x/platform/skills`、
-          // `<fde>/home/whatever/platform/skills`）⇒ 把平台只读快照挂载点指到另一个目录，
-          // 而那个目录是 FDE 自己能写的（home/projects 在其下）。期望值是**这个 FDE 的那一个**
-          // 绝对路径：`<fdeRootHost>/<hostSuffix>`（与 `portal/shared/jail-mounts.js` 同源），resolve 后逐字相等。
+          // #947④：**全等**而不是 `endsWith`（期望值 = 本 FDE 的那一个绝对路径，与 jail-mounts 同源）。
           const expectedSrc = path.resolve(fdeRootHost, platformSpec.suffix);
           if (path.resolve(src) !== expectedSrc) {
             reasons.push(`platform ${platformSpec.label} bind source must be <fde>/${platformSpec.hostSuffix}: ${b}`);
           }
-          continue; // dest 就是平台固定挂载点，home 规则不适用；mode 已按 ro 验过
+          continue;
         }
         const destReason = validateContainerDest(dest);
         if (destReason) reasons.push(destReason);
@@ -844,7 +917,7 @@ export function createHandler({
       if (!name || !NETWORK_NAME_RE.test(name)) {
         return sendJson(res, 403, { error: 'create_policy_denied', reasons: ['name query param must match ^fde-[a-z0-9-]+$'] });
       }
-      const fdeName = name.slice('fde-'.length);
+      const fdeName = name.slice(FDE_DIR_PREFIX.length); // 剥容器名的 `fde-` 前缀（前缀走单一真值，与 containerName 拼法对称）
       let raw;
       try {
         raw = await readBody(req);
