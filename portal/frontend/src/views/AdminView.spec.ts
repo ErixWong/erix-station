@@ -463,12 +463,10 @@ describe('AdminView · LLM 管理', () => {
       return undefined;
     });
     const modelRow = wrapper.get('[data-test="model-row"]');
-    // #296：两列都在（调用名在最左、是操作面），列数 8 → 9；#309 切片 1 再加一列（输出预算上限）→ 10
-    expect(modelRow.findAll('td')).toHaveLength(10);
+    // #296：调用名在最左；#1181 退役 max_output_tokens 后回到 9 列（去掉了「输出预算上限」那一列）
+    expect(modelRow.findAll('td')).toHaveLength(9);
     expect(modelRow.findAll('td')[5].text()).toBe('16384');
     expect(wrapper.findAll('[data-test="model-row"]')[1].findAll('td')[5].text()).toBe('—');
-    // #309：新列在 max_tokens 右边一列；共享 fixture 没配这个字段 ⇒ 走回退后的 `—` 占位
-    expect(modelRow.findAll('td')[6].text()).toBe('—');
     expect(modelRow.text, '上游模型 id 不渲染').not.toContain('openai/gpt-4o');
     await modelRow.findAll('button')[0].trigger('click');
     await flushPromises();
@@ -501,8 +499,6 @@ describe('AdminView · LLM 管理', () => {
     const post = callsTo(fetchFn, 'POST', '/api/admin/llm/providers/p1/models')[0];
     expect(JSON.parse(String(post[1]?.body))).toEqual({
       model_id: 'gpt-4o-mini', model: 'openai/gpt-4o-mini', name: 'GPT-4o mini', type: 'text', tool_calling: true, context_window: null, max_tokens: 2048,
-      // #309：新增表单多一个字段，没填就发 null（= 后端「不写」语义，不是「填了 0」）。
-      max_output_tokens: null,
     });
 
     const refreshedRow = wrapper.get('[data-test="model-row"]');
@@ -566,189 +562,105 @@ describe('AdminView · LLM 管理', () => {
     wrapper.unmount();
   });
 
-  // --- issue #309 切片 1：`max_output_tokens`（前端只透传，**不做本地数字校验**）-----------
-  // 为什么前端不卡 1/4：上限公式只有一个判据才有意义（服务端那一处带 context_window 的现存值，
-  // 前端拿不到也不能猜）⇒ 前端只写提示，超限一律由服务端拒并把 message 原样显示。
-  const PROVIDERS_MAX_OUTPUT = {
+  // --- issue #1181：退役 max_output_tokens，只剩一个 max_tokens 字段（推荐填充 + 软提醒，均不阻断）----------
+  // 前端不再有任何 max_output_tokens 输入框/列/重设按钮；只剩单字段 max_tokens，配「填入推荐值」
+  // 按钮（min(floor(ctx/4),65536)，只填值不自动保存）与一组软提醒。硬 1/4 校验仍在服务端（前端不复制）。
+  const PROVIDERS_MAXTOKENS = {
     items: [
       {
-        id: 'p1', name: 'openai', base_url: 'https://api.openai.com/v1',
+        id: 'p1', name: 'openai', base_url: 'https://api.openai.com/v1', enabled: true, credential_ok: true,
         models: [
-          { id: 'm1', provider_id: 'p1', model_id: 'gpt-4o', model_name: 'gpt-4o', name: 'GPT-4o', type: 'text', tool_calling: true, context_window: 200000, max_tokens: 16384, max_output_tokens: 50000, enabled: true, litellm_params: { model: 'openai/gpt-4o' } },
-          // 没配过 ⇒ 后端读侧的四级回退也算不出（连 context_window 都没有）⇒ 拿到的是 null
-          { id: 'm2', provider_id: 'p1', model_id: 'gpt-4o-mini', model_name: 'gpt-4o-mini', name: 'GPT-4o mini', type: 'text', tool_calling: false, context_window: null, max_tokens: null, max_output_tokens: null, enabled: true, litellm_params: { model: 'openai/gpt-4o-mini' } },
+          { id: 'm1', provider_id: 'p1', model_id: 'gpt-4o', model_name: 'gpt-4o', name: 'GPT-4o', type: 'text', tool_calling: true, context_window: 200000, max_tokens: 50000, enabled: true, litellm_params: { model: 'openai/gpt-4o' } },
+          { id: 'm2', provider_id: 'p1', model_id: 'gpt-4o-mini', model_name: 'gpt-4o-mini', name: 'GPT-4o mini', type: 'text', tool_calling: false, context_window: null, max_tokens: null, enabled: true, litellm_params: { model: 'openai/gpt-4o-mini' } },
         ],
       },
     ],
   };
-  const CAP_MESSAGE = 'max_output_tokens 不能超过上限 = context_window 的 1/4（context_window=200000 ⇒ 上限 50000，传入 60000）';
 
-  it('#309 列表渲染输出预算上限（没配则占位符），新增表单带提示且照发越界值', async () => {
+  it('#1181 模型表只有一个 max_tokens 列，不再有 max_output_tokens 列', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) => (url === '/api/admin/llm/providers' ? jsonResponse(200, PROVIDERS_MAXTOKENS) : undefined));
+    await flushPromises();
+    expect(wrapper.find('[data-test="model-max-output-tokens"]').exists()).toBe(false);
+    expect(wrapper.findAll('[data-test="model-row"]')).toHaveLength(2);
+    wrapper.unmount();
+  });
+
+  it('#1181 新建表单：去掉 max_output 框，「填入推荐值」按 min(floor(ctx/4),65536) 填值且只填不存；保存不带 max_output_tokens', async () => {
     const { wrapper, fetchFn } = await mountAdmin('/admin/llm', (url, init) => {
-      if (url === '/api/admin/llm/providers') return jsonResponse(200, PROVIDERS_MAX_OUTPUT);
-      if (url === '/api/admin/llm/providers/p1/models' && init?.method === 'POST') return jsonResponse(201, {});
+      if (url === '/api/admin/llm/providers') return jsonResponse(200, PROVIDERS_MAXTOKENS);
+      if (url === '/api/admin/llm/providers/p1/models' && init?.method === 'POST') return jsonResponse(200, { model_id: 'm-new' });
       return undefined;
     });
-    const rows = wrapper.findAll('[data-test="model-row"]');
-    expect(rows[0].get('[data-test="model-max-output-tokens"]').text()).toBe('50000');
-    expect(rows[1].get('[data-test="model-max-output-tokens"]').text()).toBe('—');
-
+    await flushPromises();
     await wrapper.get('[data-test="open-add-model"]').trigger('click');
     const addForm = wrapper.get('[data-test="add-model-form"]');
-    // 提示写「上限 = 上下文窗口的 1/4」（让人知道规则），但不写本地校验。
-    expect(addForm.text()).toContain('1/4');
-    await addForm.findAll('input')[0].setValue('gpt-4o-big');
-    await addForm.get('[data-test="add-model-upstream-id"]').setValue('openai/gpt-4o-big');
-    await addForm.findAll('input')[2].setValue('Big');
-    const maxOutputTokensField = addForm.get('[data-test="add-model-max-output-tokens"]');
-    expect(maxOutputTokensField.attributes('type')).toBe('number');
-    expect(maxOutputTokensField.attributes('min')).toBe('1');
-    // 故意发一个越界值：前端不卡，照发 ⇒ 由服务端拒（唯一判据）。
-    await maxOutputTokensField.setValue('60000');
+    expect(addForm.find('[data-test="add-model-max-output-tokens"]').exists()).toBe(false);
+    const maxTokens = addForm.get('[data-test="add-model-max-tokens"]');
+    const fillBtn = addForm.get('[data-test="fill-recommended-add-max-tokens"]');
+    expect((fillBtn.element as HTMLButtonElement).disabled).toBe(true);
+    expect(addForm.find('[data-test="add-recommended-hint"]').exists()).toBe(false);
+    await addForm.get('[data-test="add-model-context-window"]').setValue('200000');
+    expect((fillBtn.element as HTMLButtonElement).disabled).toBe(false);
+    expect(addForm.get('[data-test="add-recommended-hint"]').text()).toContain('50000');
+    await fillBtn.trigger('click');
+    expect((maxTokens.element as HTMLInputElement).value).toBe('50000');
+    await addForm.findAll('input')[0].setValue('new-model');
+    await addForm.get('[data-test="add-model-upstream-id"]').setValue('openai/new-model');
     await addForm.trigger('submit.prevent');
     await flushPromises();
-    const post = JSON.parse(String(callsTo(fetchFn, 'POST', '/api/admin/llm/providers/p1/models')[0]?.[1]?.body));
-    // 前端不做本地数字校验 ⇒ 越界值也原样提交给服务端判。
-    expect(post.max_output_tokens).toBe(60000);
+    const post = callsTo(fetchFn, 'POST', '/api/admin/llm/providers/p1/models')[0];
+    const body = JSON.parse(String(post?.[1]?.body));
+    expect(body.max_tokens).toBe(50000);
+    expect(body).not.toHaveProperty('max_output_tokens');
     wrapper.unmount();
   });
 
-  it('#309 编辑表单回填现值（含 ?? 回退）：PATCH 带 model_info 全量字段，服务端超限文案原样显示在页面上', async () => {
-    const { wrapper, fetchFn } = await mountAdmin('/admin/llm', (url, init) => {
-      if (url === '/api/admin/llm/providers') return jsonResponse(200, PROVIDERS_MAX_OUTPUT);
-      if (url === '/api/admin/llm/models/m1' && init?.method === 'PATCH') {
-        return jsonResponse(400, { error: { code: 'validation_failed', message: CAP_MESSAGE } });
-      }
-      return undefined;
-    });
-    await wrapper.findAll('[data-test="model-row"]')[0].get('[data-test="edit-model"]').trigger('click');
-    const editForm = wrapper.get('[data-test="edit-model-form"]');
-    const maxOutputTokensField = editForm.get('[data-test="edit-model-max-output-tokens"]');
-    // 回填的是后端给的值（已含回退链，切片 1.5 之后还可能是在门户里算出来的）。
-    expect((maxOutputTokensField.element as HTMLInputElement).value).toBe('50000');
-    expect(editForm.text()).toContain('1/4');
-    await maxOutputTokensField.setValue('60000');
-    await editForm.trigger('submit.prevent');
+  it('#1181 新建表单软提醒：缺失 / <8192 / >65536 / 小窗口 / 设了值缺窗口 都不阻断（渲染提醒文案）', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) => (url === '/api/admin/llm/providers' ? jsonResponse(200, PROVIDERS_MAXTOKENS) : undefined));
     await flushPromises();
-
-    const patch = JSON.parse(String(callsTo(fetchFn, 'PATCH', '/api/admin/llm/models/m1')[0]?.[1]?.body));
-    expect(patch.max_output_tokens).toBe(60000);
-    // 没改 legacy `max_tokens` ⇒ 回填的**现值**原样发回（16384），前端不替它双写成 60000
-    // —— 双写是**后端**的事（B-7），前端只负责不代劳（变异靶子：前端代劳双写会藏住后端漏写）。
-    expect(patch.max_tokens).toBe(16384);
-    // 服务端 message 透传（stores/admin.ts 的口径：只拼「错误：」前缀，正文不译）。
-    // 取整页文本而不是第一个 [role=alert]：页面与弹层各有一个 alert，错一个就假红。
-    expect(wrapper.text()).toContain(CAP_MESSAGE);
-    expect(wrapper.get('[role="alert"]').text()).toContain('1/4');
+    await wrapper.get('[data-test="open-add-model"]').trigger('click');
+    const addForm = wrapper.get('[data-test="add-model-form"]');
+    const window = addForm.get('[data-test="add-model-context-window"]');
+    const maxTokens = addForm.get('[data-test="add-model-max-tokens"]');
+    expect(addForm.find('[data-test="add-max-tokens-warn-maxTokensWarnMissing"]').exists()).toBe(true);
+    await window.setValue('262144');
+    await maxTokens.setValue('1024');
+    expect(addForm.find('[data-test="add-max-tokens-warn-maxTokensWarnTruncate"]').exists()).toBe(true);
+    expect(addForm.find('[data-test="add-max-tokens-warn-maxTokensWarnMissing"]').exists()).toBe(false);
+    await maxTokens.setValue('100000');
+    expect(addForm.find('[data-test="add-max-tokens-warn-maxTokensWarnOverBudget"]').exists()).toBe(true);
+    await window.setValue('100000');
+    await maxTokens.setValue('20000');
+    expect(addForm.find('[data-test="add-max-tokens-warn-maxTokensWarnSmallWindow"]').exists()).toBe(true);
+    await window.setValue('');
+    expect(addForm.find('[data-test="add-max-tokens-warn-maxTokensWarnNoWindow"]').exists()).toBe(true);
     wrapper.unmount();
   });
 
-  it('#309 切片1.5 列表渲染的是后端算好的**生效值**，且前端绝不自己除一个 1/4', async () => {
-    // m-eff：存量模型从未手填过预算 ⇒ 后端读侧回退成 floor(262144/4)=65536，DTO 里已经是这个数
-    //         ⇒ 列表直接显示它（而不是「—」），管理员看到的就是心跳真正下发的值。
-    // m-no-math：故意给一个「有窗口但那一列是 null」的形状 ⇒ 前端**不许**自己算出 65536，
-    //         照原样显示占位符：前端算一遍就是第二套真相源，会与门户读侧/心跳下行漂移。
-    const providers = {
-      items: [{
-        id: 'p1', name: 'openai', base_url: 'https://api.openai.com/v1',
-        models: [
-          { id: 'm-eff', provider_id: 'p1', model_id: 'ctx-big', model_name: 'ctx-big', name: 'CTX Big', type: 'text', tool_calling: true, context_window: 262144, max_tokens: null, max_output_tokens: 65536, enabled: true, litellm_params: { model: 'openai/ctx-big' } },
-          { id: 'm-no', provider_id: 'p1', model_id: 'ctx-raw', model_name: 'ctx-raw', name: 'CTX Raw', type: 'text', tool_calling: true, context_window: 262144, max_tokens: null, max_output_tokens: null, enabled: true, litellm_params: { model: 'openai/ctx-raw' } },
-        ],
-      }],
-    };
-    const { wrapper } = await mountAdmin('/admin/llm', (url) => (
-      url === '/api/admin/llm/providers' ? jsonResponse(200, providers) : undefined
-    ));
-    const rows = wrapper.findAll('[data-test="model-row"]');
-    // 后端回退出来的生效值照原样显示（列表与心跳下行同一个数）
-    expect(rows[0].get('[data-test="model-max-output-tokens"]').text()).toBe('65536');
-    // 前端不自己算 1/4：DTO 里是 null 就显示占位符，不拿 context_window 现场除一个
-    expect(rows[1].get('[data-test="model-max-output-tokens"]').text()).toBe('—');
-    wrapper.unmount();
-  });
-
-  // --- issue #314：「按当前窗口 1/4 重设」与「留空 = 不修改」------------------------------------
-  // 真网关上这个字段**只能设值不能清空**（v1.103.2 对 `litellm_params.max_tokens` 的显式 null 是忽略
-  // 语义）⇒ 不再做「清空」，改给一个把值填成 `floor(窗口/4)` 的动作。**只填值不提交**是这张单的硬要求。
-  it('#314 「按当前窗口 1/4 重设」只填值（PATCH 数为 0），点保存才发出 PATCH 且形状对', async () => {
+  it('#1181 编辑表单：去掉 max_output 框与重设按钮，「填入推荐值」填进 max_tokens，保存带 max_tokens 且不带 max_output_tokens', async () => {
     const { wrapper, fetchFn } = await mountAdmin('/admin/llm', (url, init) => {
-      if (url === '/api/admin/llm/providers') return jsonResponse(200, PROVIDERS_MAX_OUTPUT);
+      if (url === '/api/admin/llm/providers') return jsonResponse(200, PROVIDERS_MAXTOKENS);
       if (url === '/api/admin/llm/models/m1' && init?.method === 'PATCH') return jsonResponse(200, {});
       return undefined;
     });
+    await flushPromises();
     await wrapper.findAll('[data-test="model-row"]')[0].get('[data-test="edit-model"]').trigger('click');
     const editForm = wrapper.get('[data-test="edit-model-form"]');
-    const maxOutput = editForm.get('[data-test="edit-model-max-output-tokens"]');
-    const reset = editForm.get('[data-test="reset-max-output-tokens"]');
-    // 它是个普通按钮，不是提交按钮（否则点一下就发 PATCH 了）。
-    expect(reset.attributes('type')).toBe('button');
-
-    // 先把它改成别的数，否则「重设后的值」与回填值相同，断言分不出重设真的算了还是什么都没做。
-    await maxOutput.setValue('60000');
-    await reset.trigger('click');
-    // 行现值 context_window = 200000 ⇒ floor(200000/4) = 50000（不是 60000、不是窗口本身）。
-    expect((maxOutput.element as HTMLInputElement).value).toBe('50000');
-    // **只是填值**：一个 PATCH 都没发。
-    expect(callsTo(fetchFn, 'PATCH', '/api/admin/llm/models/m1')).toHaveLength(0);
-
-    // 窗口取的是**这一行**当前那张表单里的窗口：改了窗口再重设 ⇒ 跟着新窗口走
-    // （「把窗口从 200000 改到 262144 后按新窗口重设」就是 #314 的主场景）。
+    expect(editForm.find('[data-test="edit-model-max-output-tokens"]').exists()).toBe(false);
+    expect(editForm.find('[data-test="reset-max-output-tokens"]').exists()).toBe(false);
+    const maxTokens = editForm.get('[data-test="edit-model-max-tokens"]');
     await editForm.get('[data-test="edit-model-context-window"]').setValue('262144');
-    await reset.trigger('click');
-    expect((maxOutput.element as HTMLInputElement).value).toBe('65536');
-    expect(callsTo(fetchFn, 'PATCH', '/api/admin/llm/models/m1'),
-      '重设本身永远不发请求（用户还要继续编辑，提交得由他点保存）').toHaveLength(0);
-
+    expect(editForm.get('[data-test="edit-recommended-hint"]').text()).toContain('65536');
+    await editForm.get('[data-test="fill-recommended-max-tokens"]').trigger('click');
+    expect((maxTokens.element as HTMLInputElement).value).toBe('65536');
     await editForm.trigger('submit.prevent');
     await flushPromises();
-    const patches = callsTo(fetchFn, 'PATCH', '/api/admin/llm/models/m1');
-    expect(patches).toHaveLength(1);
-    const body = JSON.parse(String(patches[0]?.[1]?.body));
-    expect(body.max_output_tokens, '重设填进去的数真的会随保存提交').toBe(65536);
+    const patch = callsTo(fetchFn, 'PATCH', '/api/admin/llm/models/m1')[0];
+    const body = JSON.parse(String(patch?.[1]?.body));
+    expect(body.max_tokens).toBe(65536);
     expect(body.context_window).toBe(262144);
-    expect(body.name).toBe('GPT-4o');
+    expect(body).not.toHaveProperty('max_output_tokens');
     wrapper.unmount();
-  });
-
-  it('#314 没填窗口 ⇒ 重设按钮禁用（不拿 null 去算一个数）', async () => {
-    const { wrapper } = await mountAdmin('/admin/llm', (url) => (
-      url === '/api/admin/llm/providers' ? jsonResponse(200, PROVIDERS_MAX_OUTPUT) : undefined
-    ));
-    await wrapper.findAll('[data-test="model-row"]')[1].get('[data-test="edit-model"]').trigger('click');
-    const editForm = wrapper.get('[data-test="edit-model-form"]');
-    // m2：context_window 与 max_output_tokens 都是 null ⇒ 算不出 1/4
-    const reset = editForm.get('[data-test="reset-max-output-tokens"]');
-    expect((reset.element as HTMLButtonElement).disabled).toBe(true);
-    await reset.trigger('click');
-    expect((editForm.get('[data-test="edit-model-max-output-tokens"]').element as HTMLInputElement).value).toBe('');
-    wrapper.unmount();
-  });
-
-  it('#314 字段说明里写明了「留空 = 不修改」，新建侧写明留空 = 不写该字段（两个表单不同义）', async () => {
-    const { wrapper } = await mountAdmin('/admin/llm', (url) => (
-      url === '/api/admin/llm/providers' ? jsonResponse(200, PROVIDERS_MAX_OUTPUT) : undefined
-    ));
-    await wrapper.get('[data-test="model-row"]').get('[data-test="edit-model"]').trigger('click');
-    const editForm = wrapper.get('[data-test="edit-model-form"]');
-    // 说明就挂在这个字段上（不是满屏找一句总括）。
-    const hint = editForm.get('[data-test="edit-model-max-output-tokens-hint"]');
-    expect(hint.text()).toContain('留空 = 不修改');
-    expect(hint.text(), '上限规则一句也要在同一处（前端不做本地校验，只靠文案）').toContain('1/4');
-    // 重设按钮自己说清「只填值、不保存」（避免被当成「点一下就生效」）。
-    expect(editForm.get('[data-test="reset-max-output-tokens"]').text()).toContain('按当前窗口 1/4 重设');
-    expect(editForm.text()).toContain('不会自动保存');
-    wrapper.unmount();
-
-    // 新建表单：留空**不是**「不修改」，发的是显式 null（= 不写该键）⇒ 文案不得两边同句。
-    const add = await mountAdmin('/admin/llm', (url) => (
-      url === '/api/admin/llm/providers' ? jsonResponse(200, PROVIDERS_MAX_OUTPUT) : undefined
-    ));
-    await add.wrapper.get('[data-test="open-add-model"]').trigger('click');
-    const addForm = add.wrapper.get('[data-test="add-model-form"]');
-    expect(addForm.text()).toContain('新建时留空 = 不写这个字段');
-    expect(addForm.text()).not.toContain('留空 = 不修改');
-    add.wrapper.unmount();
   });
 
   it('删除请求失败时确认 modal 保持打开并展示错误', async () => {

@@ -1933,16 +1933,15 @@ export const en = {
       colType: 'Type',
       colContextWindow: 'Context window',
       colMaxTokens: 'Max output tokens',
-      // #309: these keys serve exactly one field, `max_output_tokens` (one spelling on our side).
-      // The list column shows the **effective** value the backend computed (1/4 of the window when unset).
-      colMaxOutputTokens: 'Output budget cap (tokens)',
-      // #314: "blank = no change" has to be spelled out, together with the create/edit asymmetry
-      // (create sends an explicit `null`, edit omits the field) — that asymmetry is the confusion source.
-      maxOutputTokensHint: 'The engine uses this as the output budget cap for a single response. Cap = 1/4 of the context window (validated by the server; anything above is rejected). On create, leaving it blank means the field is not sent at all (not "no change" — there is nothing to keep yet); the backend then assumes 1/4 of the window and ships that as the effective value.',
-      editMaxOutputTokensHint: 'Blank = no change (the edit form sends a PATCH, so a blank field is simply omitted). Cap = 1/4 of the context window; the server rejects anything above it. The list always shows the effective value (1/4 of the window when nothing was configured).',
-      maxOutputReset: 'Reset to 1/4 of the window',
-      maxOutputResetHint: 'Fills the box above with "1/4 of the current window". It only fills the value — it does not save (the real gateway cannot clear this field, #314; to stop overriding, reset and then save).',
-      maxOutputResetNeedsWindow: 'No window entered, so 1/4 cannot be computed — fill the context window first.',
+      // #1181: after retiring max_output_tokens there is a single output-cap field max_tokens. Keys below are the recommended value + soft warnings (none block save).
+      maxTokensRecommended: 'Recommended: {value} (= min(window/4, 65536))',
+      maxTokensFillRecommended: 'Fill recommended value',
+      maxTokensFillNeedsWindow: 'No context window entered, so the recommended value cannot be computed.',
+      maxTokensWarnMissing: 'Max output tokens not set (the engine cannot compute the context budget; compaction will be off).',
+      maxTokensWarnTruncate: 'Below 8192 - a single reply may be truncated.',
+      maxTokensWarnOverBudget: 'Above 65536 - this eats into the context-compaction budget.',
+      maxTokensWarnSmallWindow: 'Context window below 128000 (small window) - confirm this is intended.',
+      maxTokensWarnNoWindow: 'max_tokens set but context_window missing - the 1/4 cap cannot be validated.',
       colPricing: 'Pricing',
       inputCostLabel: 'Input price (USD / 1M tokens)',
       outputCostLabel: 'Output price (USD / 1M tokens)',

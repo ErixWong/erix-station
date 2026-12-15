@@ -704,6 +704,8 @@ hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57：<BASE_DOMAIN> �
   建 credential / mock model 与 FDE binding，覆盖虚拟 key 白名单与注入链，已不依赖旧架构。
 
 ### 11.5 用量与计费（定价、未知定价、spend 与 429）（issue #164）
+> ⚠️ **#1181 取代本节 `max_output_tokens` 那条。** `max_output_tokens` 不再是管理可见字段（控制台只剩一个 `max_tokens`），也不再写 `model_info`；`≤ floor(context_window/4)` 的写侧上限仍作用于 `max_tokens`，runner 的 1/4 钳制退役（见 portal.md §4.9 / §9.5）。
+
 
 > 背景：管理台铸出的 per-FDE 虚拟 key `spend` 曾恒为 `0.0`——LiteLLM 成本表**按模型名匹配**，而我们的模型目录是自定义名（`deepseek-v4-pro`、`glm-5.3-flash-awq` 等），内置价目表里没有这些名字 → 金额算不出来。
 

@@ -9,9 +9,10 @@
 // null → state.llmModels=null → RUN_START 不带 models → worker 用占位 config 的 model 名（现状行为）。
 //
 // issue #309 切片 2：main 槽位多带两个**可选**元数据键 `context_window` / `max_output_tokens`
-// （portal 心跳原样，snake_case；权威位 = litellm `model_info.context_window` /
-// `model_info.max_output_tokens`）。它们决定引擎的压缩总开关与单轮输出上限，因此
-// **必须经过本模块的纯函数 resolveModelMetadata 钳制**后才能喂给引擎（见该函数注释里的死法）。
+// （portal 心跳原样，snake_case；#1181 后值来自门户单字段 `max_tokens`，下行键名仍 `max_output_tokens`，
+// `context_window` 不变）。它们决定引擎的压缩总开关与单轮输出上限，因此**必须经过本模块的纯函数
+// resolveModelMetadata 校验**后才能喂给引擎（见该函数注释里的死法）。#1181：**不再钳制兼兜底**——任何
+// 不合法（非正整数 / 超 floor(ctx/4) / 预算非正）一律返回 null（不发明值），由 worker 告警、run 照跑压缩关。
 // 命名纪律（决策者定稿）：整条链只有两种形态——心跳原样的 `context_window`/`max_output_tokens`
 // 与引擎入参的 `contextWindowTokens`/`maxOutputTokens`/`maxTokens`；camelCase 那三个只允许出现在
 // worker 构造引擎入参的那一处（映射点唯一），本模块内一律 snake_case，也不要发明第四个名字。
@@ -114,46 +115,40 @@ export function resolveRunModel(defaultModel, models) {
  * `KitError invalid_budget`，`retryable:false`）与 `validateBudget()`（非正安全整数同样抛）。
  * 后果不是「这一轮不好」，而是**每个 run 第 1 轮之前就失败**——比现在「不压缩」更糟。
  *
- * 规则（决策者定稿，非法值按 1/4 兜底）：
- * 1. `context_window` 是正整数且 `max_output_tokens` 是正整数且 `≤ floor(context_window/4)` → 原样（候选）；
- * 2. `max_output_tokens` 非法（非正整数）**或** `> floor(context_window/4)` → **钳成 `floor(context_window/4)`**
- *    （`clamped: true` + `clamped_from` 回报原值，调用方据此发 warn，run 照跑）；
- *    边界：正好等于 `floor(context_window/4)` **不算被钳**（portal 侧 1/4 校验用的就是同一个上限）；
- * 3. `context_window` 非法 / 缺失（无论 `max_output_tokens` 是什么，也无论有没有下行）→ **返回 `null`**
- *    = 「什么都不传」= 现状行为（引擎自己发一次性 `model_metadata_missing`，压缩开关不进入）。
- *    这一支不硬塞 0：`context_window: 0` 会让 computeBudget 直接抛 invalid_budget。
- *
- * 规则 4（切片 2b 补的最后一条死法）：`context_window` **合法但很小**时，1/4 钳完预算仍然非正 ⇒ 照样炸。
- * 实测（钳后 `max_output_tokens = floor(ctx/4)`）：ctx=1001 → 预算 −1249、ctx=2000 → −500、
- * ctx=2666 → 0（都是「抛」）；ctx=2667 → 1（勉强活）。现实触发面是管理员把 `context_window`
- * 误填成 2048 这类笔误 ⇒ 该 FDE **每次 run 都启动即死**且错误不可重试。
- * 所以拿到候选值（原样**或**钳后）之后还要再过一道闸，**闸本身来自上游**：
- * `erix-agent` 包根导出的 `computeBudget({ contextWindowTokens, maxOutputTokens })`（同一个
- * `src/loop/budget.js`，公式随上游版本漂，我们这边**一个常量都不复制**）。
- * 它**抛** ⇒ 本函数返回 `null` = 「什么都不传」= 规则 3 的支路（压缩关、run 照活、
- * 引擎自己发一次性 `model_metadata_missing`）。**这条优先于「钳了」的结论**：钳完还是非正 ⇒ `null`，
- * 不是把那个钳后值交出去。告警文案由 worker 自己算（它手上就有 ctx 与原值），返回值里不塞第三个概念。
+ * 规则（#1181 定稿：**不做任何兜底/钳制**，不合法就不发明值 ⇒ null）：
+ * 1. `context_window` 非正整数 / 缺失 → **返回 `null`**（= 「什么都不传」= 现状：压缩关、run 照活、
+ *    引擎自己发一次性 `model_metadata_missing`）。这一支不硬塞 0（`context_window: 0` 会让 computeBudget 直接抛）。
+ * 2. `context_window` 合法但 `max_output_tokens` 非正整数 / 缺失 → **返回 `null`**（#1181：不再钳成 floor(ctx/4)，
+ *    也不按窗口 1/4 假定——宁缺毋滥）。
+ * 3. `max_output_tokens` 合法但 `> floor(context_window/4)`（产品上限）→ **返回 `null`**（不钳、不发明值，交 worker 告警）。
+ *    边界：正好等于 `floor(context_window/4)` 合法（portal 侧 1/4 校验用的就是同一个上限）。
+ * 4. （上游闸）前三条都过但 `computeBudget({ contextWindowTokens, maxOutputTokens })` **抛** ⇒ 预算非正 ⇒
+ *    **返回 `null`**（闸本身来自上游 `erix-agent` 包根导出，公式随版本漂，本模块一个常量都不复制）。
+ *    **未注入 computeBudget 则跳过本条**（与本模块改动前逐字节相同——纯函数零依赖这个既有性质的保持手段）。
+ * 否则返回 `{ context_window, max_output_tokens }`（**不再带 clamped / clamped_from**）。
+ * 告警文案由 worker 自己算（它手上就有 ctx 与原值），返回值里不塞第三个概念。
  *
  * @param {{main?:{model?:string,context_window?:unknown,max_output_tokens?:unknown}}|null|undefined} models RUN_START 的下行模型快照
  * @param {{computeBudget?: (input:{contextWindowTokens:number, maxOutputTokens:number}) => number}} [deps] 依赖注入位：
- *   `computeBudget` = 上游那道闸（worker 传真包；**不传则跳过规则 4**，与本模块改动前逐字节相同——
- *   这是纯函数零依赖这个既有性质的保持手段，也是既有 18 条纯函数用例不必改的兼容面）
- * @returns {{context_window:number, max_output_tokens:number, clamped:boolean, clamped_from:unknown}|null}
+ *   `computeBudget` = 上游那道闸（worker 传真包；**不传则跳过规则 4**）
+ * @returns {{context_window:number, max_output_tokens:number}|null}
  */
 export function resolveModelMetadata(models, { computeBudget } = {}) {
   const main = models?.main;
   if (!main || typeof main !== 'object') return null; // 无下行（旧 portal / 无配置）→ 现状行为
   const ctx = main.context_window;
-  if (!isPositiveInt(ctx)) return null; // 规则 3：ctx 是唯一的「整对不传」判据，maxOut 再体面也没用
-  const quarter = Math.floor(ctx / 4);
+  // 规则 1：context_window 是唯一的「整对不传」第一道闸，maxOut 再体面也没用。
+  if (!isPositiveInt(ctx)) return null;
   const maxOut = main.max_output_tokens;
-  const candidate = isPositiveInt(maxOut) && maxOut <= quarter
-    ? { context_window: ctx, max_output_tokens: maxOut, clamped: false, clamped_from: maxOut }
-    : { context_window: ctx, max_output_tokens: quarter, clamped: true, clamped_from: maxOut };
-  if (typeof computeBudget !== 'function') return candidate; // 没注入闸 → 切片 2 的现状（兼容面）
+  // 规则 2（#1181）：不做兜底——max_output_tokens 非正整数 ⇒ null（不再钳成 floor(ctx/4)）。
+  if (!isPositiveInt(maxOut)) return null;
+  // 规则 3（#1181）：超产品上限 floor(context_window/4) ⇒ 不钳、不发明值 ⇒ null（交 worker 告警，run 照跑压缩关）。
+  if (maxOut > Math.floor(ctx / 4)) return null;
+  const candidate = { context_window: ctx, max_output_tokens: maxOut };
+  if (typeof computeBudget !== 'function') return candidate; // 没注入闸 → 现状兼容面（跳过规则 4）
   try {
     // 规则 4：入参是**一个对象**（不是两个位置参数），键名是上游的 camelCase 入参名。
-    // 只看「抛不抛」，不用返回值——用返回值就得在这里重算公式（= 复制上游，本单明令禁止）。
+    // 只看「抛不抛」，不用返回值——用返回值就得在这里重算公式（= 复制上游）。
     computeBudget({ contextWindowTokens: ctx, maxOutputTokens: candidate.max_output_tokens });
   } catch {
     return null; // 预算非正 ⇒ 整对不传（= 现状：压缩关，但 run 不炸）

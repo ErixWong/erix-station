@@ -861,47 +861,43 @@ async function startRun(msg) {
   // issue #309 切片 2：把下行元数据（context_window / max_output_tokens）喂给引擎，并**显式**发输出上限。
   // 为什么值得接：缺这两个数时引擎的压缩总开关不进入（budgetTokens 未定义→overBudget 恒 false）、
   // 单轮聚合输出预算整体关闭、输出截断上限退回 4096，而此前全链路零告警（真机 92 轮 run compaction=0）。
-  // ⚠ 判据与钳制**全在 lib/llm-models.js 的纯函数 resolveModelMetadata 里**（那里能单测），本处只做
-  // 装配 + 告警，**不要再算一遍**。必须钳的硬红线：引擎启动期算预算无 try/catch
-  // （erix-agent 0.20.0 src/loop/orchestrator.js:1141-1148），越界值抛 KitError invalid_budget ⇒
-  // **每个 run 第 1 轮之前就死**（不是「这一轮不好」，也不是「不压缩」）。
-  // 切片 2b：第二入参把**上游那道闸**注进去（包根 computeBudget，公式不复制到本站）——ctx 合法但
-  // 很小（1001/2000/2666 这类）时 1/4 钳完预算仍非正，闸会抛 ⇒ 纯函数兜成 null ⇒ 同样是「什么都不传」。
+  // ⚠ 校验判据**全在 lib/llm-models.js 的纯函数 resolveModelMetadata 里**（那里能单测），本处只做装配
+  // + 告警，**不要再算一遍**。#1181：**不钳制、不兜底**——任何不合法（非正整数 / 超 floor(ctx/4) /
+  // 预算非正）纯函数一律返回 null ⇒ 这里就「什么都不传」（引擎压缩关、run 照跑）。为什么绝不把坏值发下去：
+  // 引擎启动期算预算无 try/catch（erix-agent 0.20.0 src/loop/orchestrator.js:1141-1148），越界值抛
+  // KitError invalid_budget ⇒ **每个 run 第 1 轮之前就死**（比「不压缩」更糟），所以宁可不传。
+  // 切片 2b：第二入参把**上游那道闸**注进去（包根 computeBudget，公式不复制到本站）——即使 ctx 与
+  // max_output_tokens 形态都合法、且未超 1/4，小窗口预算仍可能非正，闸抛 ⇒ 纯函数返回 null ⇒ 同样「什么都不传」。
   // 本处不传 probe 则守卫失效（小窗口元数据会把每个 run 炸死），所以**必须传**（源码级锁：
   // runner/test/model-metadata.test.js）。
   const engineModelMetadata = resolveModelMetadata(msg.models, { computeBudget });
   // 261214-29：尺寸阈值按上下文窗口比例算（见 lib/fold-knobs.js 头注）。
   const foldMinTokens = foldMinTokensFor(engineModelMetadata?.context_window);
-  if (engineModelMetadata?.clamped) {
-    // 填错元数据的模型行照跑，但必须留痕：走现成 IPC LOG（**不新增事件类型**，否则污染用户可见事件流）。
+  if (!engineModelMetadata && msg.models?.main) {
+    // #1181：不再有钳制分支——元数据不可用只有「设置不合理 ⇒ 纯函数返回 null」一种结局 ⇒ run 照跑、
+    // 压缩关。warn 点名「max_tokens 设置不合理」并说清具体成因（走现成 IPC LOG，**不新增事件类型**）。
+    // 判据与 resolveModelMetadata 同源：本站只允许 floor(ctx/4) 这一条产品判据，引擎那两个常量一个也不抄；
+    // 只点名、不重算预算公式（预算非正是「上游闸抛」这一事实，不在此复算）。
+    const mainRaw = msg.models.main;
+    const ctxRaw = mainRaw.context_window;
+    const maxOutRaw = mainRaw.max_output_tokens;
+    const isPosInt = (v) => Number.isSafeInteger(v) && v > 0;
+    const ctxShapeOk = isPosInt(ctxRaw);
+    const maxOutShapeOk = isPosInt(maxOutRaw);
+    let reason;
+    if (!ctxShapeOk) {
+      reason = `context_window 缺失或形态非法（下行值=${String(ctxRaw)}；token 数须为正整数，数字串/整值浮点已在入口归一，真小数/≤0/非数字会被 parseHeartbeatModels 丢弃）`;
+    } else if (!maxOutShapeOk) {
+      reason = `max_tokens(max_output_tokens) 缺失或形态非法（下行值=${String(maxOutRaw)}；#1181 起缺值不兜底）`;
+    } else if (maxOutRaw > Math.floor(ctxRaw / 4)) {
+      reason = `max_tokens 超过 context_window 的 1/4（上限 ${Math.floor(ctxRaw / 4)}，传入 ${maxOutRaw}，context_window=${ctxRaw}）`;
+    } else {
+      reason = '预算非正（context_window 与 max_output_tokens 形态都合法且未超 1/4，但引擎 computeBudget 上游闸在本对值上抛错）';
+    }
     sendIpc(process, {
       type: MSG.LOG, run_id: runId, level: 'warn',
-      msg: `model metadata clamped: max_output_tokens ${String(engineModelMetadata.clamped_from)}`
-        + ` → ${engineModelMetadata.max_output_tokens}`
-        + ` (limit = floor(context_window/4), context_window=${engineModelMetadata.context_window})`,
-    });
-  } else if (!engineModelMetadata && msg.models?.main) {
-    // 同一个 LOG，但要把**两种成因**说清（共用一条 = 不新增事件类型，文案各自点名）：
-    //   a) `context_window` **下行未带或形态非法**（#316：入口 `parseHeartbeatModels` 把真小数 / ≤0 /
-    //      非数字串这类值**整键丢掉** ⇒ 到这里只能看到「键不在」；数字串与整值浮点已在入口归一成正整数）；
-    //   b) context_window 合法但很**小**，1/4 钳完预算仍非正——上游闸抛了（纯函数规则 4）。
-    // 两种都落到「什么都不传」= 压缩关掉但 run 照活。⚠ 这里只区分成因、**不重算公式**（本站不许出现
-    // floor(/4) 以外的钳制判据，引擎那两个常量一个也不抄）；候选值也不从返回值拿，直接报下行原值。
-    // ⚠ 成因 a 的文案必须同时点名「未带」与「形态非法」两种可能（#316 的运维教训：旧文案只报
-    // `context_window=undefined`，读起来像 portal 根本没发，而真因是形态被入口判不可得）。
-    const ctxRaw = msg.models.main.context_window;
-    const ctxShapeOk = Number.isSafeInteger(ctxRaw) && ctxRaw > 0; // 与规则 3 同一形状判据（非引擎公式）
-    sendIpc(process, {
-      type: MSG.LOG, run_id: runId, level: 'warn',
-      msg: `model metadata unusable: context_window=${String(ctxRaw)}`
-        + (ctxShapeOk
-          ? ` with max_output_tokens=${String(msg.models.main.max_output_tokens)}`
-            + ' → computed context budget is not positive (engine computeBudget rejected this pair,'
-            + ' even at the 1/4 cap)'
-          : ' (not carried by the downlink, or dropped as an invalid shape by parseHeartbeatModels:'
-            + ' a token count must be a positive integer; see runner/lib/llm-models.js)')
-        + ' → engine metadata and the explicit output cap are not sent;'
-        + ' engine compaction stays off (= 现状)',
+      msg: `max_tokens 设置不合理：${reason}`
+        + ' → 引擎模型元数据与显式输出上限都不下发；run 照跑，引擎压缩保持关闭（= 现状）',
     });
   }
   // issue #261：显式传相超时（四项默认与 env 覆盖见 lib/llm-timeouts.js）。真正要的效果不是数值本身，

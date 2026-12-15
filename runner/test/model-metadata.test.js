@@ -199,30 +199,29 @@ test('#309 行为级：maxOut 正好等于 floor(ctx/4) ⇒ max_tokens 就是那
   assert.equal(maxTokensOf(bodies[0]).value, 65536);
 });
 
-test('#309 行为级：喂会触发钳制的组合（ctx=262144, maxOut=200000）⇒ run 不失败且 max_tokens=65536', async () => {
-  const { bodies, events, error, result } = await runOnce({
+test('#1181 行为级：超 1/4 的组合（ctx=262144, maxOut=200000）⇒ run 不失败，但不传元数据（无 max_tokens 键 + model_metadata_missing）', async () => {
+  const { bodies, events, error, result, params, engineModelMetadata } = await runOnce({
     models: { main: { model: 'glm-4.6', type: 'text', context_window: 262144, max_output_tokens: 200000 } },
   });
-  assert.equal(error, undefined,
-    `填错元数据的行必须照跑（不钳 ⇒ 引擎启动期抛 invalid_budget ⇒ 每个 run 第 1 轮前就死）；`
-    + `实际：code=${String(error?.code)} message=${String(error?.message)}`);
-  assert.equal(maxTokensOf(bodies[0]).value, 65536,
-    '桩必须看到钳后值 65536（看到 200000 = 钳制被改成原样透传，变异 b 的红点就在这里）');
-  assert.deepEqual(missingEvents(events), [], '钳后仍在喂元数据 ⇒ 压缩开关进入，不该发缺元数据事件');
+  assert.equal(error, undefined, `超 1/4 不发明值、整对不传 ⇒ run 必须照跑；实际 code=${String(error?.code)} message=${String(error?.message)}`);
+  assert.equal(engineModelMetadata, null, '200000 > floor(262144/4)=65536 ⇒ 纯函数返回 null（#1181 不再钳成 65536）');
+  assert.deepEqual(modelParamsOf(params), {}, '装配段必须什么都不传（钳后值 65536 也不发）');
+  assert.equal(maxTokensOf(bodies[0]).present, false, '请求体里必须没有 max_tokens 键（不是 65536、也不是 200000）');
+  assert.equal(missingEvents(events).length, 1, '不传 = 现状可观测：引擎发恰好一条 model_metadata_missing');
   assert.equal(result?.finalText, 'done');
 });
 
-test('#309 行为级：会压负预算的元数据（ctx=100000, maxOut=95000）——钳了才活，原样透传必死 invalid_budget', async () => {
-  // 这一条同时是「本单修的是真问题」的证据：不钳时引擎在**第 1 轮之前**就抛 invalid_budget。
+test('#1181 行为级：超 1/4 的元数据（ctx=100000, maxOut=95000）⇒ 不传元数据 run 照跑；反证原样透传必死 invalid_budget', async () => {
+  // 这一条同时是「不发明值才是对的」的证据：不传 ⇒ run 照活；原样透传 95000 ⇒ 引擎在第 1 轮之前就抛 invalid_budget。
   const models = { main: { model: 'glm-4.6', type: 'text', context_window: 100000, max_output_tokens: 95000 } };
-  const clamped = await runOnce({ models });
-  assert.equal(clamped.error, undefined,
-    `钳到 floor(100000/4)=25000 后必须能跑；实际 code=${String(clamped.error?.code)}`);
-  assert.equal(maxTokensOf(clamped.bodies[0]).value, 25000);
+  const guarded = await runOnce({ models });
+  assert.equal(guarded.error, undefined, `95000 > floor(100000/4)=25000 ⇒ 不发明值、整对不传 ⇒ run 照跑；实际 code=${String(guarded.error?.code)}`);
+  assert.equal(guarded.engineModelMetadata, null, '纯函数返回 null（#1181 不再钳成 25000）');
+  assert.equal(maxTokensOf(guarded.bodies[0]).present, false, '请求体里必须没有 max_tokens 键（既不是钳后 25000、也不是原值 95000）');
+  assert.equal(missingEvents(guarded.events).length, 1, '不传 = 现状可观测：引擎发恰好一条 model_metadata_missing');
 
   const raw = await runOnce({
     models,
-    // 反证：把「原样透传」显式装回去（等价变异 b 的效果），必须死在引擎启动期的预算推导上。
     extraParams: {
       config: {
         metadata: { modelMetadata: { contextWindowTokens: 100000, maxOutputTokens: 95000 } },
@@ -231,8 +230,7 @@ test('#309 行为级：会压负预算的元数据（ctx=100000, maxOut=95000）
     },
   });
   assert.equal(raw.error?.code, 'invalid_budget',
-    `不钳时必须是 invalid_budget（红得有内容）；实际 code=${String(raw.error?.code)} `
-    + `message=${String(raw.error?.message)}，请求发了 ${raw.bodies.length} 次`);
+    `原样透传必须是 invalid_budget（红得有内容）；实际 code=${String(raw.error?.code)} message=${String(raw.error?.message)}`);
   assert.equal(raw.bodies.length, 0, 'invalid_budget 在启动期抛出 ⇒ 一次请求都不会发出去（= 第 1 轮之前就死）');
 });
 
@@ -298,7 +296,7 @@ test('#316 行为级【#316 判据本体】：context_window 存成数字串 ⇒
   });
   assert.equal(error, undefined, `run 不该失败：code=${String(error?.code)} message=${String(error?.message)}`);
   assert.deepEqual(engineModelMetadata,
-    { context_window: 262144, max_output_tokens: 32768, clamped: false, clamped_from: 32768 },
+    { context_window: 262144, max_output_tokens: 32768 },
     '前置诊断：数字串窗口经入口归一后必须过纯函数（这里拿到 null = #316 复发）');
   assert.equal(typeof engineModelMetadata.context_window, 'number', '递给引擎的必须是 number，不是原字符串');
   assert.deepEqual(modelParamsOf(params), {
@@ -325,29 +323,17 @@ test('#316 行为级：真小数窗口（配错）依旧走「什么都不传」
   assert.equal(missingEvents(events).length, 1, '压缩关掉仍可观测：恰好一条一次性诊断事件');
 });
 
-test('#316 告警文案：不可用支路的 warn 必须同时点名两种成因（下行未带 / 形态非法）并指向判据', () => {
-  // 把 worker 那条文案拼出来跑两种现值：运维必须能从一行日志里看到「去查 parseHeartbeatModels」，
-  // 而不是被 `context_window=undefined` 引向「portal 根本没发」这条错路（#316 的告警面）。
-  const src = read('worker.js');
-  const branch = src.match(/\} else if \(!engineModelMetadata && msg\.models\?\.main\) \{([\s\S]*?)\n  \}/);
-  assert.ok(branch, '不可用支路没了 ⇒ 本用例的判据对象消失');
-  const expr = branch[1].match(/msg: ([\s\S]*?),\n\s*\}\);/)[1];
-  // 文案里用了 `ctxRaw` / `ctxShapeOk` 两个局部量 ⇒ 把 worker 里那两行**真声明**抠出来一起求值
-  // （技法同本文件顶部的 `workerEngineModelParams`：测试里不另抄一份字面量，否则「删掉那行」这类
-  // 变异永远测不出来）。
-  const decls = branch[1].split('\n').filter((line) => /^\s*const\s+ctx/.test(line)).join('\n');
-  assert.equal(decls.split('\n').length, 2,
-    '不可用支路必须仍带 `ctxRaw` 与 `ctxShapeOk` 两行（本用例靠它们拼文案；少了就红在这里而不是静默测不到）');
-  const build = new Function('msg', `${decls}\nreturn ${expr};`);
-  const illegalShape = build({ models: { main: { model: 'm' } } });   // 形态非法 ⇒ 入口已把键丢掉
-  const smallWindow = build({ models: { main: { model: 'm', context_window: 2000, max_output_tokens: 500 } } });
-  assert.match(illegalShape, /context_window=undefined/, '未带/形态非法两支合流后现值就是 undefined');
-  assert.match(illegalShape, /not carried by the downlink, or dropped as an invalid shape by parseHeartbeatModels/,
-    '两种成因必须并列写在同一行里（只报一种 = 运维被引向错路）');
-  assert.match(illegalShape, /runner\/lib\/llm-models\.js/, '必须把运维指向判据所在');
-  assert.doesNotMatch(illegalShape, /budget is not positive/, '形态非法那一支不得误报成「预算非正」');
-  assert.match(smallWindow, /computed context budget is not positive/, '成因 b 的文案照旧（切片 2b 的既有锁）');
-  assert.match(smallWindow, /context_window=2000/, '成因 b 要报得出下行原值');
+test('#1181 告警文案：不可用支路 warn 点名「max_tokens 设置不合理」并列全四种成因', () => {
+  // #1181 后不再有钳制，只有一条「不可用支路」warn。源码级钉它把四种成因都点名，且说清「run 照跑、压缩关」，
+  // 而不是把运维引向「portal 根本没发」这条错路（#316 的告警面教训）。
+  const body = stripComments(read('worker.js'));
+  assert.match(body, /max_tokens 设置不合理/, '统一前缀必须点名「设置不合理」');
+  assert.match(body, /context_window 缺失或形态非法/, '成因①：窗口缺失/形态非法（含入口丢键，两面都点）');
+  assert.match(body, /parseHeartbeatModels/, '把运维指向形态归一/判据所在');
+  assert.match(body, /max_tokens\(max_output_tokens\) 缺失或形态非法/, '成因②：max_tokens 缺失/形态非法（缺值不兜底）');
+  assert.match(body, /超过 context_window 的 1\/4/, '成因③：超 1/4');
+  assert.match(body, /预算非正/, '成因④：形态合法未超 1/4 但上游闸抛 ⇒ 预算非正');
+  assert.match(body, /run 照跑，引擎压缩保持关闭/, '必须说清后果：run 照跑、压缩关（不 fail fast）');
 });
 
 test('#309 防漂移：camelCase 三键在 worker.js 里各只出现 1 次，且全在 #309 装配段内', () => {
@@ -384,21 +370,16 @@ test('#309 防漂移：装配段确实在 runToolLoop 调用里，且 worker 走
   // 判据必须在纯函数里：worker 只 import + 调用，不许就地重算 1/4。
   assert.match(src, /import \{[^}]*\bresolveModelMetadata\b[^}]*\} from '\.\/lib\/llm-models\.js'/,
     'worker 必须从 lib/llm-models.js 引入 resolveModelMetadata（钳制住纯函数里，否则测不住）');
-  assert.doesNotMatch(src, /Math\.floor\([^)]*\/\s*4\)/,
-    'worker 里不许就地重算 floor(ctx/4)（判据在纯函数里；两处各算一份必然漂移）');
-
-  // 告警走现成 IPC LOG，**不新增事件类型**（否则多出一条 run_events/U3 用户可见事件）。
-  // 取「钳制告警那一段」再核内容：必须同时带原值（clamped_from）与钳后值，且就是 MSG.LOG + warn。
-  const clampBranch = src.match(/if \(engineModelMetadata\?\.clamped\)\s*\{([\s\S]*?)\n\s*\} else if/);
-  assert.ok(clampBranch, 'worker 必须有「if (engineModelMetadata?.clamped) { … } else if」这段告警分支');
-  const clampBody = clampBranch[1];
-  assert.match(clampBody, /type: MSG\.LOG/, '钳制告警必须走现成 IPC MSG.LOG（本单不新增事件类型）');
-  assert.match(clampBody, /level: .warn./, '等级必须是 warn');
-  assert.match(clampBody, /model metadata clamped: max_output_tokens/, '告警文案必须点名被钳的字段');
-  assert.match(clampBody, /clamped_from/, '告警必须带原值（「从多少钳到多少」）');
-  assert.match(clampBody, /max_output_tokens\}/, '告警必须带钳后值');
-  assert.match(src, /model metadata unusable: context_window=/,
-    'ctx 非法/缺失支路也必须 warn（含原因），否则「压缩被关掉」这件事再次零告警');
+  // #1181：worker 不再钳制，floor(ctx/4) 只用于「告警文案」点名 1/4 上限——决策（返回 null）仍在纯函数
+  // （行为级用例钉死）。故这里不再禁止 floor/4，只锁「决策不落在 worker 的告警支路」。
+  // 告警走现成 IPC LOG，**不新增事件类型**。#1181 后只剩「不可用支路」一条 warn，取它再核内容。
+  const warnBranch = src.match(/if \(!engineModelMetadata && msg\.models\?\.main\) \{([\s\S]*?)\n  \}/);
+  assert.ok(warnBranch, 'worker 必须有「if (!engineModelMetadata && msg.models?.main) { … }」这条不可用支路');
+  const warnBody = stripComments(warnBranch[1]);
+  assert.match(warnBody, /type: MSG\.LOG/, '告警必须走现成 IPC MSG.LOG（本单不新增事件类型）');
+  assert.match(warnBody, /level: 'warn'/, '级别必须是 warn（不升级成 error，run 照跑）');
+  assert.match(warnBody, /max_tokens 设置不合理/, '告警文案必须点名「max_tokens 设置不合理」（#1181）');
+  assert.doesNotMatch(warnBody, /resolveModelMetadata\s*\(/, '告警支路不得再调纯函数重算判据（决策只在装配处一次）');
   assert.doesNotMatch(src, /emitEvent\(\s*['"]model_metadata/,
     '元数据告警不得走 emitEvent（本单明令不新增事件类型）');
 });
@@ -513,23 +494,18 @@ test('#309-2b 源码级：worker.js 必须从包根 import computeBudget 并作�
   assert.doesNotMatch(code, /computeBudget\(\s*\{\s*contextWindowTokens/,
     'worker 里不许出现 camelCase 字面量调用闸（会撞上一条防漂移用例，也是映射点唯一的要求）');
 
-  // 不可用支路：两种成因**共用一条** MSG.LOG，但文案各自点名（不新增事件类型）。
-  const branch = src.match(/\} else if \(!engineModelMetadata && msg\.models\?\.main\) \{([\s\S]*?)\n  \}/);
-  assert.ok(branch, 'worker 必须有「} else if (!engineModelMetadata && msg.models?.main) { … }」这条不可用支路');
+  // 不可用支路：#1181 统一为一条「max_tokens 设置不合理」warn（四种成因），MSG.LOG，不新增事件类型。
+  const branch = src.match(/if \(!engineModelMetadata && msg\.models\?\.main\) \{([\s\S]*?)\n  \}/);
+  assert.ok(branch, 'worker 必须有「if (!engineModelMetadata && msg.models?.main) { … }」这条不可用支路');
   const body = stripComments(branch[1]);
-  assert.equal(countOccurrences(body, 'type: MSG.LOG'), 1, '两种成因共用一条 LOG（各发一条也行，但本单要求措辞说清是哪一种）');
+  assert.equal(countOccurrences(body, 'type: MSG.LOG'), 1, '所有成因共用一条 LOG（不新增事件类型）');
   assert.match(body, /level: .warn./);
-  assert.match(body, /model metadata unusable: context_window=/, 'ctx 不可用那条文案不得改散（切片 2 的既有锁）');
-  // #316：成因 a 的文案从「(not a positive integer)」改成同时点名「下行未带」与「形态非法」（外加指向判据）。
-  // 为什么必须两个都说：入口 `parseHeartbeatModels` 把形态非法的值**整键丢掉**了 ⇒ worker 手上只能看见
-  // 「键不在」，根本分不出是 portal 没发还是发了一个不合法的数；旧文案只报一种 ⇒ 运维被引向「portal 没发」
-  // 这条错路（#316 的告警面）。三条子断言各钉一个词，改散就红。
-  assert.match(body, /not carried by the downlink/, '成因 a（#316）：要说「下行未带」');
-  assert.match(body, /or dropped as an invalid shape by parseHeartbeatModels/,
-    '成因 a（#316）：要说「或形态非法被入口丢掉」并点名判据在哪');
-  assert.match(body, /must be a positive integer/, '成因 a（#316）：要写清什么是合法形态（正整数，含数字串归一）');
-  assert.doesNotMatch(body, /\(not a positive integer\)/, '#316 前的旧文案（只报一种成因）不得回流');
-  assert.match(body, /budget is not positive/, '成因 b（切片 2b 新增）：钳完预算仍非正，文案必须点名');
-  assert.match(body, /max_output_tokens=/, '成因 b 要带上下行的原值，运维才配得出来');
-  assert.doesNotMatch(body, /Math\.floor/, '告警文案不许重算钳制（判据在纯函数里）');
+  assert.match(body, /max_tokens 设置不合理/, '统一前缀点名 #1181');
+  assert.match(body, /context_window 缺失或形态非法/, '成因①：窗口缺失/形态非法（#316 入口丢键，须两面都点）');
+  assert.match(body, /parseHeartbeatModels/, '把运维指向形态归一/判据所在');
+  assert.match(body, /max_tokens\(max_output_tokens\) 缺失或形态非法/, '成因②：max_tokens 缺失/形态非法（#1181 缺值不兜底）');
+  assert.match(body, /超过 context_window 的 1\/4/, '成因③：超 1/4（点名两个数字与 context_window）');
+  assert.match(body, /预算非正/, '成因④：形态合法且未超 1/4 但上游闸抛 ⇒ 预算非正');
+  assert.match(body, /下行值=/, '各成因都带下行原值，运维才配得出来');
+  assert.match(body, /run 照跑，引擎压缩保持关闭/, '说清后果：run 照跑、压缩关（不 fail fast）');
 });

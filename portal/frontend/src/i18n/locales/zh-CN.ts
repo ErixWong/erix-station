@@ -1913,16 +1913,15 @@ export const zhCN = {
       colType: '类型',
       colContextWindow: '上下文窗口',
       colMaxTokens: '最大输出 tokens',
-      // #309：下面这组键只服务 `max_output_tokens` 一个字段（门户侧只有一个拼写）。
-      // 列表里显示的是后端算好的**生效值**（没手填过时 = 上下文窗口的 1/4）。
-      colMaxOutputTokens: '输出预算上限 tokens',
-      // #314：「留空 = 不修改」必须是明文，且要写明**新建与编辑不对称**（新建发显式 `null`、编辑是省略字段）——
-      // 这是管理员困惑的直接来源（#317 已记在 §4.9，界面上也得说清）。
-      maxOutputTokensHint: '引擎侧把它当单次响应的输出预算上限。上限 = 上下文窗口的 1/4（由服务端校验，超限会被拒）。新建时留空 = 不写这个字段（不是「不修改」，新建没有现值），后端会按窗口的 1/4 假定一个生效值并下发。',
-      editMaxOutputTokensHint: '留空 = 不修改（编辑发的是 PATCH，留空就是不带这个字段）。上限 = 上下文窗口的 1/4，超限由服务端拒绝；列表里显示的始终是生效值（没配过时按窗口 1/4 假定）。',
-      maxOutputReset: '按当前窗口 1/4 重设',
-      maxOutputResetHint: '把上面那个框填成「当前窗口的 1/4」，只是**填值、不会自动保存**（真网关清不掉这个字段，#314；想停止手填覆盖就重设后保存）。',
-      maxOutputResetNeedsWindow: '没填窗口 ⇒ 算不出 1/4，先填上下文窗口。',
+      // #1181：退役 max_output_tokens 后只剩一个输出上限字段 max_tokens。下面是推荐值与软提醒键（都不阻断保存）。
+      maxTokensRecommended: '推荐值：{value}（= min(窗口/4, 65536)）',
+      maxTokensFillRecommended: '填入推荐值',
+      maxTokensFillNeedsWindow: '没填上下文窗口 ⇒ 算不出推荐值，先填窗口。',
+      maxTokensWarnMissing: '未设置最大输出 tokens（引擎无法计算上下文预算，压缩将关闭）。',
+      maxTokensWarnTruncate: '小于 8192，单次回复可能被截断。',
+      maxTokensWarnOverBudget: '大于 65536，会挤占上下文折叠预算。',
+      maxTokensWarnSmallWindow: '上下文窗口小于 128000（小窗口），请确认是否有意为之。',
+      maxTokensWarnNoWindow: '设置了 max_tokens 但缺 context_window，无法校验 1/4 上限。',
       colPricing: '定价',
       inputCostLabel: 'Input 单价（USD / 1M tokens）',
       outputCostLabel: 'Output 单价（USD / 1M tokens）',

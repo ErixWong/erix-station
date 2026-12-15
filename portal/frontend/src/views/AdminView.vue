@@ -25,8 +25,6 @@ const modelForm = reactive({
   tool_calling: false,
   context_window: '',
   max_tokens: '',
-  // #309 切片 1：输出预算上限。**前端不做本地数字校验**（服务端是唯一判据，避免第二套规则）。
-  max_output_tokens: '',
   input_cost_per_1m: '' as string | number,
   output_cost_per_1m: '' as string | number,
   // issue #1174：cache 读写单价同样以 USD/1M 输入（换算复用 inputToPerToken / perTokenToInput，
@@ -36,7 +34,6 @@ const modelForm = reactive({
 });
 const modelEditForm = reactive({
   model: '', call_name: '', name: '', type: 'text', tool_calling: false, context_window: '', max_tokens: '',
-  max_output_tokens: '',
   input_cost_per_1m: '' as string | number, output_cost_per_1m: '' as string | number,
   cache_read_cost_per_1m: '' as string | number, cache_creation_cost_per_1m: '' as string | number,
   clear_pricing: false,
@@ -158,7 +155,6 @@ function openAddModel(providerId: string) {
   modelForm.tool_calling = false;
   modelForm.context_window = '';
   modelForm.max_tokens = '';
-  modelForm.max_output_tokens = '';
   modelForm.input_cost_per_1m = '';
   modelForm.output_cost_per_1m = '';
   modelForm.cache_read_cost_per_1m = '';
@@ -184,9 +180,8 @@ async function onAddModel() {
     type: modelForm.type,
     tool_calling: modelForm.tool_calling,
     context_window: modelForm.context_window ? Number(modelForm.context_window) : null,
+    // #1181：唯一输出上限字段（退役 max_output_tokens）。没填就发 null（后端「不写」语义）；填了就原样发，超限由服务端判。
     max_tokens: modelForm.max_tokens ? Number(modelForm.max_tokens) : null,
-    // #309：没填就发 null（后端的「清空/不写」语义），填了就原样发——超限与否由服务端判。
-    max_output_tokens: modelForm.max_output_tokens ? Number(modelForm.max_output_tokens) : null,
     ...(inputCost === undefined ? {} : { input_cost_per_token: inputCost }),
     ...(outputCost === undefined ? {} : { output_cost_per_token: outputCost }),
     ...(cacheReadCost === undefined ? {} : { cache_read_input_token_cost: cacheReadCost }),
@@ -204,8 +199,6 @@ function openEditModel(model: LlmModel) {
   modelEditForm.tool_calling = model.tool_calling;
   modelEditForm.context_window = model.context_window === null ? '' : String(model.context_window);
   modelEditForm.max_tokens = model.max_tokens === null ? '' : String(model.max_tokens);
-  // #309：旧后端 / 旧数据可能没这个字段 ⇒ `== null` 一并当「留空（= 不改）」处理。
-  modelEditForm.max_output_tokens = model.max_output_tokens == null ? '' : String(model.max_output_tokens);
   // 只回填本模型「显式」定价，且**逐字段**判（#1174）：价目表命中或 input 兜底出来的数都不回填，
   // 避免把当日价目表冻结成覆盖值。
   modelEditForm.input_cost_per_1m = isOverridePricing(model, 'input_cost_per_token') ? perTokenToInput(model.input_cost_per_token) : '';
@@ -233,9 +226,6 @@ function buildModelPatch(callName: string | null): ModelPatch {
     tool_calling: modelEditForm.tool_calling,
     ...(modelEditForm.context_window ? { context_window: Number(modelEditForm.context_window) } : {}),
     ...(modelEditForm.max_tokens ? { max_tokens: Number(modelEditForm.max_tokens) } : {}),
-    // #309：与 `max_tokens`/窗口同口径——**留空 = 不带键 = 保持现有值**（PATCH 里清空是显式 null，
-    // 表单不提供「清空」按钮，避免把「留空」误读成「清空」）。超限由服务端拒，文案直接透传。
-    ...(modelEditForm.max_output_tokens ? { max_output_tokens: Number(modelEditForm.max_output_tokens) } : {}),
     ...(inputCost === undefined ? {} : { input_cost_per_token: inputCost }),
     ...(outputCost === undefined ? {} : { output_cost_per_token: outputCost }),
     ...(cacheReadCost === undefined ? {} : { cache_read_input_token_cost: cacheReadCost }),
@@ -243,28 +233,59 @@ function buildModelPatch(callName: string | null): ModelPatch {
   };
 }
 
-// --- issue #314：「按当前窗口 1/4 重设」 ----------------------------------------------------
-// 为什么不是「清空」：真 LiteLLM v1.103.2 对 `litellm_params.max_tokens` 的显式 JSON `null` 是**忽略**
-// 语义（管理台与手工两条路各实测一次：返 200 但值一字未动；网关源码里能被 `null` 清的字段在一个
-// frozenset 白名单里，`max_tokens` 不在）⇒ 「手填过就再也撤不掉」。而管理员真正想要的不是「清空」，
-// 是「让平台重新按新窗口兜底」⇒ 直接把值设成 `floor(窗口/4)` 就覆盖了这个需求（与门户读侧回退同一个算法）。
-// ⚠ **这里不复制一份服务端的数字校验**（下限 65536 / 1/4 上限只有一处真相源：`portal/src/llm.js`）：
-// 下面的 `floor(/4)` 只是「替人按一下计算器」，填进去的值照样要过服务端，超限就把 `error.message` 原样透出。
-// 写第二套校验 = 多一个会过期的真相源（#309/#314 定死的口径），所以宁可不做本地拦截。
-const editWindowValue = computed<number | null>(() => {
-  // 窗口取**这一行**的现值：弹窗打开时输入框回填的就是它；管理员若在同一次编辑里改了窗口，
-  // 就用改后的那个数（否则「把窗口从 262144 扩到 512000 后按新窗口重设」这个主场景根本成立不了）。
-  const raw = modelEditForm.context_window;
-  const candidate = raw === '' ? editingModel.value?.context_window : Number(raw);
-  return typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate > 0 ? candidate : null;
-});
-const maxOutputQuarterWindow = computed(() => (editWindowValue.value === null ? null : Math.floor(editWindowValue.value / 4)));
+// --- issue #1181：单字段 max_tokens 的推荐填充值 + 保存提醒 ----------------------------------
+// 退役 max_output_tokens 后只剩一个输出上限字段 `max_tokens`。这里只帮管理员「按一下计算器」：
+// 推荐值 = min(floor(窗口/4), 65536)；提醒只是软提示（不阻断保存），硬校验（正整数 + ≤ floor(窗口/4)）
+// 的唯一真相源在服务端 `portal/src/llm.js`——⚠ 这里不复制第二套服务端数字校验，超限仍由服务端拒、文案透传。
+const RECOMMEND_CAP = 65536;          // 推荐值封顶（也用作「挤占折叠预算」提醒阈值）
+const WARN_TRUNCATE = 8192;           // 小于此值提醒「回复可能被截断」
+const WARN_SMALL_WINDOW = 128000;     // 窗口小于此值提醒「小窗口」
 
-/** #314：把输出预算上限**填进输入框**（不提交、不发请求）；用户还能继续改，改完自己点保存。 */
-function resetMaxOutputToQuarterWindow() {
-  const quarter = maxOutputQuarterWindow.value;
-  if (quarter === null) return;
-  modelEditForm.max_output_tokens = String(quarter);
+/** 正整数解析（软提示用，与服务端同一形状判据；不是拦截，只决定提醒该不该亮）。 */
+function positiveInt(raw: string | number): number | null {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+/** 提醒集合（软提示，返回 i18n key 列表）：缺失 / 截断风险 / 挤占预算 / 小窗口 / 设了值却缺窗口。 */
+function maxTokenWarnings(window: number | null, rawMaxTokens: string | number): string[] {
+  const hasCtx = window !== null;
+  const hasMt = rawMaxTokens !== '' && rawMaxTokens !== null && rawMaxTokens !== undefined;
+  const mt = hasMt ? Number(rawMaxTokens) : null;
+  const out: string[] = [];
+  if (!hasMt) out.push('admin.llm.maxTokensWarnMissing');
+  if (hasMt && mt !== null && Number.isFinite(mt)) {
+    if (mt < WARN_TRUNCATE) out.push('admin.llm.maxTokensWarnTruncate');
+    if (mt > RECOMMEND_CAP) out.push('admin.llm.maxTokensWarnOverBudget');
+  }
+  if (hasCtx && (window as number) < WARN_SMALL_WINDOW) out.push('admin.llm.maxTokensWarnSmallWindow');
+  if (hasMt && !hasCtx) out.push('admin.llm.maxTokensWarnNoWindow');
+  return out;
+}
+
+// 编辑表单：窗口取这一行现值（同一次编辑里改了窗口就用改后的数）。
+const editWindowValue = computed<number | null>(() => {
+  const raw = modelEditForm.context_window;
+  return raw === '' ? (editingModel.value?.context_window ?? null) : positiveInt(raw);
+});
+const editRecommended = computed<number | null>(
+  () => (editWindowValue.value === null ? null : Math.min(Math.floor(editWindowValue.value / 4), RECOMMEND_CAP)));
+const editMaxTokensWarnings = computed<string[]>(() => maxTokenWarnings(editWindowValue.value, modelEditForm.max_tokens));
+/** 只把推荐值填进输入框（不提交、不发请求）；用户仍可继续改，改完自己点保存。 */
+function fillEditRecommended() {
+  const v = editRecommended.value;
+  if (v !== null) modelEditForm.max_tokens = String(v);
+}
+
+// 新建表单：窗口取新建表单现值。
+const addWindowValue = computed<number | null>(() => positiveInt(modelForm.context_window));
+const addRecommended = computed<number | null>(
+  () => (addWindowValue.value === null ? null : Math.min(Math.floor(addWindowValue.value / 4), RECOMMEND_CAP)));
+const addMaxTokensWarnings = computed<string[]>(() => maxTokenWarnings(addWindowValue.value, modelForm.max_tokens));
+function fillAddRecommended() {
+  const v = addRecommended.value;
+  if (v !== null) modelForm.max_tokens = String(v);
 }
 
 async function submitModelEdit(payload: ModelPatch) {
@@ -388,7 +409,6 @@ onMounted(() => {
                   <th class="py-1 pr-3 font-medium">tool_calling</th>
                   <th class="py-1 pr-3 font-medium">{{ t('admin.llm.colContextWindow') }}</th>
                   <th class="py-1 pr-3 font-medium">{{ t('admin.llm.colMaxTokens') }}</th>
-                  <th class="py-1 pr-3 font-medium" :title="t('admin.llm.maxOutputTokensHint')">{{ t('admin.llm.colMaxOutputTokens') }}</th>
                   <th class="py-1 pr-3 font-medium">{{ t('admin.llm.colPricing') }}</th>
                   <th class="py-1 pr-3 font-medium">{{ t('admin.llm.colStatus') }}</th>
                   <th class="py-1 font-medium"></th>
@@ -396,7 +416,7 @@ onMounted(() => {
               </thead>
               <tbody>
                 <tr v-if="p.models.length === 0">
-                  <td colspan="10" class="muted py-1">{{ t('admin.llm.emptyModels') }}</td>
+                  <td colspan="9" class="muted py-1">{{ t('admin.llm.emptyModels') }}</td>
                 </tr>
                 <tr v-for="m in p.models" :key="m.id" data-test="model-row" class="border-t border-black/5">
                   <td class="py-1 pr-3">
@@ -416,9 +436,6 @@ onMounted(() => {
                   <td class="py-1 pr-3">{{ m.tool_calling ? '✓' : '—' }}</td>
                   <td class="py-1 pr-3">{{ m.context_window ?? '—' }}</td>
                   <td class="py-1 pr-3">{{ m.max_tokens ?? '—' }}</td>
-                  <!-- #309 切片 1.5：这一列显示的是后端给的**生效值**（没手填过时它是 floor(context_window/4)）
-                       —— 前端不参与算，也就永远不会出现「列表与心跳下行各执一词」。 -->
-                  <td class="py-1 pr-3" data-test="model-max-output-tokens">{{ m.max_output_tokens ?? '—' }}</td>
                   <td class="py-1 pr-3">
                     <span
                       v-if="!m.pricing_configured"
@@ -582,17 +599,21 @@ onMounted(() => {
       </label>
       <label class="flex flex-col gap-1 text-xs text-black/55">
         {{ t('admin.llm.colContextWindow') }}
-        <input v-model="modelForm.context_window" type="number" min="1" placeholder="128000" class="rounded-md border border-black/20 px-2 py-1 text-sm">
+        <input v-model="modelForm.context_window" data-test="add-model-context-window" type="number" min="1" placeholder="128000" class="rounded-md border border-black/20 px-2 py-1 text-sm">
       </label>
       <label class="flex flex-col gap-1 text-xs text-black/55">
         {{ t('admin.llm.colMaxTokens') }}
         <input v-model="modelForm.max_tokens" data-test="add-model-max-tokens" type="number" min="1" placeholder="16384" class="rounded-md border border-black/20 px-2 py-1 text-sm">
-      </label>
-      <!-- #309 切片 1：只加提示，**不在前端卡数字**（上限由服务端单一判定，失败文案直接透传）。 -->
-      <label class="flex flex-col gap-1 text-xs text-black/55">
-        {{ t('admin.llm.colMaxOutputTokens') }}
-        <input v-model="modelForm.max_output_tokens" data-test="add-model-max-output-tokens" type="number" min="1" placeholder="32000" class="rounded-md border border-black/20 px-2 py-1 text-sm">
-        <span class="text-[0.7rem] text-black/45">{{ t('admin.llm.maxOutputTokensHint') }}</span>
+        <button
+          type="button"
+          data-test="fill-recommended-add-max-tokens"
+          :disabled="addRecommended === null"
+          :title="addRecommended === null ? t('admin.llm.maxTokensFillNeedsWindow') : t('admin.llm.maxTokensRecommended', { value: addRecommended })"
+          class="self-start rounded-md border border-black/20 px-2 py-1 text-xs hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-50"
+          @click="fillAddRecommended"
+        >{{ t('admin.llm.maxTokensFillRecommended') }}</button>
+        <span v-if="addRecommended !== null" data-test="add-recommended-hint" class="text-[0.7rem] text-black/45">{{ t('admin.llm.maxTokensRecommended', { value: addRecommended }) }}</span>
+        <span v-for="w in addMaxTokensWarnings" :key="w" :data-test="`add-max-tokens-warn-${w.split('.').pop()}`" class="text-[0.7rem] text-amber-600">{{ t(w) }}</span>
       </label>
       <label class="flex flex-col gap-1 text-xs text-black/55">
         {{ t('admin.llm.inputCostLabel') }}
@@ -685,26 +706,17 @@ onMounted(() => {
         {{ t('admin.llm.colMaxTokens') }}
         <input v-model="modelEditForm.max_tokens" data-test="edit-model-max-tokens" type="number" min="1" placeholder="16384" class="rounded-md border border-black/20 px-2 py-1 text-sm">
         <span class="text-[0.7rem] text-black/45">{{ t('admin.llm.editMaxTokensHint') }}</span>
-      </label>
-      <!-- #309 切片 1：同上——提示可以写，本地校验不要写（否则就是第二套会过期的规则）。
-           #314：字段说明里写死「留空 = 不修改」（PATCH 省略字段），与新建表单的「留空发显式 null」不对称同屏说清；
-           「清空」做不到的事不给它「看起来能做」的错觉，只给一个把值填成 floor(窗口/4) 的重设按钮（不自动提交）。 -->
-      <div class="flex flex-col gap-1 text-xs text-black/55">
-        <label class="flex flex-col gap-1">
-          {{ t('admin.llm.colMaxOutputTokens') }}
-          <input v-model="modelEditForm.max_output_tokens" data-test="edit-model-max-output-tokens" type="number" min="1" placeholder="32000" class="rounded-md border border-black/20 px-2 py-1 text-sm">
-        </label>
         <button
           type="button"
-          data-test="reset-max-output-tokens"
-          :disabled="maxOutputQuarterWindow === null"
-          :title="maxOutputQuarterWindow === null ? t('admin.llm.maxOutputResetNeedsWindow') : t('admin.llm.maxOutputResetHint')"
+          data-test="fill-recommended-max-tokens"
+          :disabled="editRecommended === null"
+          :title="editRecommended === null ? t('admin.llm.maxTokensFillNeedsWindow') : t('admin.llm.maxTokensRecommended', { value: editRecommended })"
           class="self-start rounded-md border border-black/20 px-2 py-1 text-xs hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-50"
-          @click="resetMaxOutputToQuarterWindow"
-        >{{ t('admin.llm.maxOutputReset') }}</button>
-        <span data-test="edit-model-max-output-tokens-hint" class="text-[0.7rem] text-black/45">{{ t('admin.llm.editMaxOutputTokensHint') }}</span>
-        <span class="text-[0.7rem] text-black/45">{{ t('admin.llm.maxOutputResetHint') }}</span>
-      </div>
+          @click="fillEditRecommended"
+        >{{ t('admin.llm.maxTokensFillRecommended') }}</button>
+        <span v-if="editRecommended !== null" data-test="edit-recommended-hint" class="text-[0.7rem] text-black/45">{{ t('admin.llm.maxTokensRecommended', { value: editRecommended }) }}</span>
+        <span v-for="w in editMaxTokensWarnings" :key="w" :data-test="`edit-max-tokens-warn-${w.split('.').pop()}`" class="text-[0.7rem] text-amber-600">{{ t(w) }}</span>
+      </label>
       <label class="flex flex-col gap-1 text-xs text-black/55">
         {{ t('admin.llm.inputCostLabel') }}
         <input v-model="modelEditForm.input_cost_per_1m" data-test="edit-model-input-cost" type="number" min="0" step="any" :disabled="modelEditForm.clear_pricing" class="rounded-md border border-black/20 px-2 py-1 text-sm disabled:bg-black/5">

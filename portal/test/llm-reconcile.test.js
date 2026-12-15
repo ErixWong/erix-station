@@ -798,14 +798,14 @@ const metaModel = (id, name, { contextWindow = null, maxOutputTokens = null, leg
   ...(legacyMaxTokens == null ? {} : { litellm_params: { model: `upstream/${id}`, max_tokens: legacyMaxTokens } }),
 });
 
-test('#309 心跳下行：main 带 context_window + max_output_tokens，且取的是**对账后新名**那个 deployment', async () => {
+test('#1181 心跳下行：main 带 context_window + max_output_tokens（值取 litellm_params.max_tokens），且取**对账后新名**那个 deployment', async () => {
   const pool = fakePool([ROW]);
   // binding 存量名是 deepseek-flash，而目录里这个名字现在属于**另一个**部署（8192/2048）；
-  // m-main 的真名是 deepseek-v4（200000/50000）⇒ 按存量旧名取就带错部署，本用例立刻红。
+  // m-main 的真名是 deepseek-v4（200000/50000）⇒ 按存量旧名取就带错部署。
   const { gw, state } = fakeGateway([
-    metaModel('m-main', 'deepseek-v4', { contextWindow: 200000, maxOutputTokens: 50000 }),
-    metaModel('m-other', 'deepseek-flash', { contextWindow: 8192, maxOutputTokens: 2048 }),
-    metaModel('m-emb', 'text-embedding-3', { contextWindow: 8191, maxOutputTokens: 2047 }),
+    metaModel('m-main', 'deepseek-v4', { contextWindow: 200000, legacyMaxTokens: 50000 }),
+    metaModel('m-other', 'deepseek-flash', { contextWindow: 8192, legacyMaxTokens: 2048 }),
+    metaModel('m-emb', 'text-embedding-3', { contextWindow: 8191, legacyMaxTokens: 2047 }),
   ]);
 
   const models = await getFdeLlmHeartbeatModels(pool, 'u1', {
@@ -818,15 +818,28 @@ test('#309 心跳下行：main 带 context_window + max_output_tokens，且取�
 
   assert.deepEqual(models.main, {
     model: 'deepseek-v4', type: 'text', context_window: 200000, max_output_tokens: 50000,
-  }, 'main 带两个元数据字段，且值来自对账后的新名所在的那个部署');
+  }, '#1181：下行键名仍 max_output_tokens，值来自单字段 litellm_params.max_tokens，且取对账后新名那个部署');
   assert.deepEqual(models.embedding, { model: 'text-embedding-3', type: 'embedding' },
-    'embedding / vision 不带元数据（切片 1 只给 main）');
+    'embedding / vision 不带元数据（只给 main）');
   assert.equal(Object.hasOwn(models.embedding, 'context_window'), false);
   assert.equal(Object.hasOwn(models.embedding, 'max_output_tokens'), false);
   assert.equal(state.listCalls, 1, '元数据必须复用对账那一次 GET /model/info，不得新增网关调用');
 });
 
-test('#309 心跳下行：只有 litellm_params.max_tokens 的存量部署，max_output_tokens 走同一条回退链', async () => {
+test('#1181 心跳下行：model_info.max_output_tokens 被忽略（值只认 litellm_params.max_tokens）', async () => {
+  const pool = fakePool([ROW]);
+  const { gw } = fakeGateway([
+    metaModel('m-main', 'deepseek-flash', { contextWindow: 262144, maxOutputTokens: 99999, legacyMaxTokens: 4096 }),
+    metaModel('m-emb', 'text-embedding-3'),
+  ]);
+  const models = await getFdeLlmHeartbeatModels(pool, 'u1', {
+    gateway: gw, now: () => 1000, ttlMs: 0, listModels: () => gw.listModels(), updateKey: () => Promise.resolve({}),
+  });
+  assert.deepEqual(models.main, { model: 'deepseek-flash', type: 'text', context_window: 262144, max_output_tokens: 4096 },
+    'model_info.max_output_tokens 即使存在也被忽略 ⇒ 心跳取 params.max_tokens');
+});
+
+test('#1181 心跳下行：只有 litellm_params.max_tokens 的存量部署 ⇒ max_output_tokens 取它（单字段即真值，非回退）', async () => {
   const pool = fakePool([ROW]);
   const { gw } = fakeGateway([
     metaModel('m-main', 'deepseek-flash', { contextWindow: 32768, legacyMaxTokens: 4096 }),
@@ -843,12 +856,12 @@ test('#309 心跳下行：只有 litellm_params.max_tokens 的存量部署，max
 
   assert.deepEqual(models.main, {
     model: 'deepseek-flash', type: 'text', context_window: 32768, max_output_tokens: 4096,
-  }, 'model_info 里没有 max_output_tokens 时回退到 litellm_params.max_tokens（与门户列表同一口径）');
+  }, '唯一输出上限字段 litellm_params.max_tokens ⇒ 心跳直接取它（与门户列表同一口径，不再叫「回退」）');
 });
 
-test('#309 切片1.5 行为变化：配了窗口但从未手填预算的存量模型 ⇒ main 开始带 ctx + max_output_tokens=floor(ctx/4)', async () => {
-  // 这就是本单唯一的行为变化（有意）：切片 1 里这种模型两个键都不出现 ⇒ runner 拿不到元数据 ⇒
-  // 引擎压缩开关关着（#309 事故的形态）。回退生效后它会开始带两个键。
+test('#1181 心跳下行：配了窗口但没有 max_tokens ⇒ 只带 context_window，不再 floor(ctx/4) 假定 max_output_tokens', async () => {
+  // #1181 退役回退：过去这种「配了窗口从未手填预算」的存量模型会带 ctx + max_output_tokens=floor(ctx/4)；
+  // 今天没配 max_tokens ⇒ 不带 max_output_tokens（runner 侧改为告警而非发明值）。
   const pool = fakePool([ROW]);
   const { gw } = fakeGateway([
     metaModel('m-main', 'deepseek-flash', { contextWindow: 262144 }),
@@ -858,10 +871,9 @@ test('#309 切片1.5 行为变化：配了窗口但从未手填预算的存量�
     gateway: gw, now: () => 1000, ttlMs: 0, listModels: () => gw.listModels(), updateKey: () => Promise.resolve({}),
   });
   assert.deepEqual(models.main, {
-    model: 'deepseek-flash', type: 'text', context_window: 262144, max_output_tokens: 65536,
-  }, 'model_info 里没有 max_output_tokens ⇒ 心跳带的是同一个回退生效值（不在心跳里另算一次除法）');
-  assert.equal(models.main.max_output_tokens, Math.floor(models.main.context_window / 4),
-    '下行值与下行窗口同源（同一个 toModel 生效值）');
+    model: 'deepseek-flash', type: 'text', context_window: 262144,
+  }, '没配 max_tokens ⇒ 只带窗口，不再按 ctx/4 发明 max_output_tokens');
+  assert.equal(Object.hasOwn(models.main, 'max_output_tokens'), false, '宁缺毋滥：没配就是不出现');
 });
 
 test('#309 心跳下行：连 context_window 都没配 ⇒ 两键都不出现（不是 key: null）；只配预算也只出现预算', async () => {
@@ -877,7 +889,7 @@ test('#309 心跳下行：连 context_window 都没配 ⇒ 两键都不出现（
   // 两个键各自独立：只配了预算（没窗口 ⇒ 算不出但也不需要算）就只出现预算，不补 null 占位。
   const partial = fakePool([ROW]);
   const { gw: partialGw } = fakeGateway([
-    metaModel('m-main', 'deepseek-flash', { maxOutputTokens: 2048 }),
+    metaModel('m-main', 'deepseek-flash', { legacyMaxTokens: 2048 }),
     metaModel('m-emb', 'text-embedding-3'),
   ]);
   const partialModels = await getFdeLlmHeartbeatModels(partial, 'u1', {
@@ -888,23 +900,22 @@ test('#309 心跳下行：连 context_window 都没配 ⇒ 两键都不出现（
   assert.equal(Object.hasOwn(partialModels.main, 'context_window'), false);
 });
 
-test('#316 心跳下行：数字串窗口归一成正整数后带下去；真小数/非数字 ⇒ 两键都不出现（不是 key: null）', async () => {
-  // #316 的病症：门户列表显示着窗口、runner 解析层整键丢掉 ⇒ 压缩静默关。今天两侧同一条规则
-  //（`portal/src/llm.js` 的 `positiveIntOrNull()` ↔ `runner/lib/llm-models.js`），下行只会带
-  // **归一后的正整数**，算不出来就整个键不出现（runner 用「键在不在」判有无，不解析 null/怪形态）。
+test('#1181 心跳下行：数字串窗口归一成正整数后带下去；真小数/非数字 ⇒ context_window 不出现（两键各自独立）', async () => {
+  // #316 的两侧同一条规则（positiveIntOrNull）仍在；#1181 之后不再有 floor(ctx/4) 预算 ⇒
+  // 下行只带**归一后的正整数窗口**与**单字段 max_tokens**（两键可得性彼此独立，不再同源）。
   const cases = [
-    { ctx: '262144', expected: 262144, why: '数字串 ⇒ 归一成 number 带下去（旧行为：原样带字符串下去）' },
+    { ctx: '262144', expected: 262144, why: '数字串 ⇒ 归一成 number 带下去' },
     { ctx: 262144.0, expected: 262144, why: '整值浮点 ⇒ 原样' },
-    { ctx: 262144.5, expected: null, why: '真小数 = 配错 ⇒ 不可得（不 floor，也别把一个 runner 一定丢的数发下去）' },
-    { ctx: 0, expected: null, why: '0 ⇒ 不可得（runner 收到 0 会让 computeBudget 直接抛）' },
+    { ctx: 262144.5, expected: null, why: '真小数 = 配错 ⇒ 不可得（不 floor）' },
+    { ctx: 0, expected: null, why: '0 ⇒ 不可得' },
     { ctx: -8000, expected: null, why: '负数 ⇒ 不可得' },
     { ctx: 'abc', expected: null, why: '非数字串 ⇒ 不可得' },
   ];
   for (const { ctx, expected, why } of cases) {
     const pool = fakePool([ROW]);
     const { gw } = fakeGateway([
-      // 只给窗口、不给预算：max_output_tokens 走同一条回退链，所以两键的「可得性」必须同源。
-      metaModel('m-main', 'deepseek-flash', { contextWindow: ctx }),
+      // 固定给一个合法的 max_tokens：验证 max_output_tokens 不受窗口形态影响（两键独立）。
+      metaModel('m-main', 'deepseek-flash', { contextWindow: ctx, legacyMaxTokens: 65536 }),
       metaModel('m-emb', 'text-embedding-3'),
     ]);
     const models = await getFdeLlmHeartbeatModels(pool, 'u1', {
@@ -913,13 +924,12 @@ test('#316 心跳下行：数字串窗口归一成正整数后带下去；真小
     });
     const label = `context_window=${JSON.stringify(ctx)}`;
     if (expected === null) {
-      assert.deepEqual(models.main, { model: 'deepseek-flash', type: 'text' },
-        `${label}：${why} ⇒ 两键都不出现（回退值也算不出，两者同源）`);
-      assert.deepEqual(Object.keys(models.main), ['model', 'type'], `${label}：不补 null 占位`);
+      assert.deepEqual(models.main, { model: 'deepseek-flash', type: 'text', max_output_tokens: 65536 },
+        `${label}：${why} ⇒ context_window 不出现（不补 null 占位），max_output_tokens 仍独立带`);
+      assert.equal(Object.hasOwn(models.main, 'context_window'), false, `${label}：不补 context_window 占位`);
     } else {
       assert.deepEqual(models.main, {
-        model: 'deepseek-flash', type: 'text',
-        context_window: expected, max_output_tokens: Math.floor(expected / 4),
+        model: 'deepseek-flash', type: 'text', context_window: expected, max_output_tokens: 65536,
       }, `${label}：${why}，且下行的是 number`);
       assert.equal(typeof models.main.context_window, 'number', `${label}：下行必须是 number（#316 的核心）`);
     }

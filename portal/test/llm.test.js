@@ -1041,651 +1041,213 @@ test('model list：toModel exposes max_tokens and defaults missing values to nul
   assert.equal(items[1].max_tokens, null);
 });
 
-// --- issue #309 切片 1：`max_output_tokens`（1/4 硬上限 + 绑死双写 + 读侧回退） ----------------
-// 背景：引擎侧算预算用这个值（`budgetTokens = ctx − maxOutput − max(2000, ⌈10%·ctx⌉)`），
-// 填得不合公式会让**每个 run 第 1 轮之前就死**：`computeBudget` 抱 `invalid_budget`（实测文案
-// "Computed context budget must be positive (got -71)"，`erix-agent/src/compact/budget.js:23-25`，
-// 调用点 `orchestrator.js:1141-1148` 无 try/catch）。
-// 上限 = floor(context_window / 4)：**产品约束**（比引擎临界更严，会拒掉引擎其实跑得动的值）；
-// 真正致命面（预算非正）由 runner 侧上游闸兜 —— 定性见 portal/src/llm.js 的 validateMaxOutputTokens 注释。
+// --- issue #1181：退役 max_output_tokens 独立设置，只留一个输出上限字段 max_tokens ------------
+// 定稿口径（issue #1181）：门户只有一个输出上限字段 `max_tokens`，读写统一到 LiteLLM
+// `litellm_params.max_tokens`；不再有 `model_info.max_output_tokens` 权威位，也不做 floor(ctx/4)
+// 回退（没配就是 null）。硬拒绝（服务端唯一判定，400 validation_failed，零新错误码 §8.20）只有两条：
+//   ① max_tokens 非正整数；② max_tokens > floor(context_window/4)（1/4 产品上限保留）。
+// 不设硬下限（不再有 < 1024 之类的拒绝）；缺/非正整数窗口 ⇒ 放行 1/4（缺窗口、小窗口只在前端提醒）。
+// context_window 自身的硬下限（65536）是另一条独立产品约束，仍保留。
 
-/** 超限拒的公共断言：零新错误码（§8.20）⇒ 一律 validation_failed，细分看 details。 */
+/** 超限/形态拒的公共断言：零新错误码 ⇒ 一律 validation_failed，细分看 details。 */
 function assertOverLimit(error, expected) {
   assert.equal(error.code, 'validation_failed');
   assert.deepEqual(error.details, expected);
   return true;
 }
 
-test('#309 max_output_tokens：硬上限就是 floor(context_window/4) —— 边界值放行、+1 被拒', async () => {
-  // ⚠ #318 上线后写侧多了「窗口 ≥ 65536」硬下限 ⇒ 本用例的窗口值全部改成坐在下限之上的数。
-  // 窗口在这里只是分母：1/4 边界本身（边界放行 / +1 拒 / `Math.floor` 口径）**一条都没放宽**。
+test('#1181 写侧：max_tokens 只写 litellm_params.max_tokens，不再双写 model_info.max_output_tokens', async () => {
+  const pool = new LlmFakePool();
+  const { model_id: id } = await createModel(pool, {
+    provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', type: 'text',
+    context_window: 262144, max_tokens: 65536,
+  });
+  const body = pool.gatewayCalls.find((entry) => entry.method === 'createModel').body;
+  assert.equal(body.litellm_params.max_tokens, 65536);
+  assert.equal('max_output_tokens' in body.model_info, false, '退役后 model_info 不再带 max_output_tokens');
+
+  // PATCH 改值：同样只写数据面一处（128000/4=32000 ⇒ 32768 越界，故换 262144 分母下用 32768 合法）。
+  await updateModel(pool, id, { max_tokens: 32768 });
+  const patchBody = pool.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
+  assert.equal(patchBody.litellm_params.max_tokens, 32768);
+  assert.equal('max_output_tokens' in (patchBody.model_info ?? {}), false, 'PATCH 不再往 model_info 写该键');
+
+  // 传 null 清空数据面（形状：直接不带该键）。
+  await updateModel(pool, id, { max_tokens: null });
+  const clearBody = pool.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
+  assert.equal(Object.hasOwn(clearBody.litellm_params, 'max_tokens'), false, '数据面一侧显式 null ⇒ 不带该键');
+});
+
+test('#1181 读侧：max_tokens 只来自 litellm_params；model_info.max_output_tokens 即使存在也被忽略；无值读回 null（不再按 ctx/4 假定）', async () => {
+  const pool = new LlmFakePool({
+    models: [
+      { id: 'r1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 200000, max_output_tokens: 3000 },
+      { id: 'r2', provider_id: 'p1', model_id: 'b', type: 'text', context_window: 200000, max_tokens: 4096 },
+      { id: 'r3', provider_id: 'p1', model_id: 'c', type: 'text', context_window: 200000, max_output_tokens: 3000, max_tokens: 1000 },
+      { id: 'r4', provider_id: 'p1', model_id: 'd', type: 'text', context_window: 200000 },
+    ],
+  });
+  const byId = Object.fromEntries((await listModels(pool)).items.map((m) => [m.id, m]));
+  assert.equal(byId.r1.max_tokens, null, '只剩 model_info.max_output_tokens ⇒ 读不到（该位已退役）');
+  assert.equal(byId.r1.max_output_tokens, undefined, 'DTO 不再暴露 max_output_tokens 字段');
+  assert.equal(byId.r2.max_tokens, 4096);
+  assert.equal(byId.r3.max_tokens, 1000, '两处都有不同值 ⇒ 读 litellm_params.max_tokens（不再读 model_info 权威位）');
+  assert.equal(byId.r4.max_tokens, null, '都没配 ⇒ null，不按 floor(ctx/4)=50000 假定');
+});
+
+test('#1181 max_tokens > floor(context_window/4) ⇒ 400 validation_failed（details.field=max_tokens，边界放行、+1 拒、零网关请求）', async () => {
   const cases = [
     { context_window: 262144, allowed: 65536 },
     { context_window: 200000, allowed: 50000 },
-    { context_window: 65538, allowed: 16384 }, // 钉住 Math.floor（16384.5 ⇒ 16384）：不是四舍五入、不是浮点 /4
+    { context_window: 65538, allowed: 16384 }, // 钉 Math.floor（16384.5 ⇒ 16384），不是四舍五入
   ];
   for (const { context_window, allowed } of cases) {
-    const pool = new LlmFakePool();
-    await createModel(pool, {
-      provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', type: 'text',
-      context_window, max_output_tokens: allowed,
-    });
-    const body = pool.gatewayCalls.find((entry) => entry.method === 'createModel').body;
-    assert.equal(body.model_info.max_output_tokens, allowed, `ctx=${context_window}：上限 ${allowed} 必须放行`);
-    assert.equal(body.litellm_params.max_tokens, allowed);
+    const ok = new LlmFakePool();
+    await createModel(ok, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', type: 'text', context_window, max_tokens: allowed });
+    assert.equal(
+      ok.gatewayCalls.find((entry) => entry.method === 'createModel').body.litellm_params.max_tokens,
+      allowed,
+      `ctx=${context_window}：上限 ${allowed} 应放行`,
+    );
 
-    const rejected = new LlmFakePool();
-    const error = await createModel(rejected, {
-      provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', type: 'text',
-      context_window, max_output_tokens: allowed + 1,
+    const bad = new LlmFakePool();
+    const error = await createModel(bad, {
+      provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', type: 'text', context_window, max_tokens: allowed + 1,
     }).then(() => null, (caught) => caught);
     assert.ok(error, `ctx=${context_window}：${allowed + 1} 必须被拒`);
-    assertOverLimit(error, { field: 'max_output_tokens', max_allowed: allowed, context_window });
-    // message 要能当人读：点名「上限 = context_window 的 1/4」与两个数字（前端不做本地校验，
-    // 直接透传 error.message ⇒ 这句话就是用户看到的全部）。
+    assertOverLimit(error, { field: 'max_tokens', max_allowed: allowed, context_window });
+    // 文案要能当人读：点名「上限 = context_window 的 1/4」与两个数字（前端不做本地校验，直接透传）。
     assert.match(error.message, /1\/4/);
     assert.match(error.message, new RegExp(String(allowed)));
     assert.match(error.message, new RegExp(String(allowed + 1)));
-    assert.equal(rejected.gatewayCalls.some((entry) => entry.method === 'createModel'), false,
-      '被校验拦下时不得打到网关');
+    assert.equal(bad.gatewayCalls.some((entry) => entry.method === 'createModel'), false, '被校验拦下时不得打到网关');
   }
 });
 
-test('#309 max_output_tokens：非正整数一律拒（details 只点名字段）', async () => {
+test('#1181 max_tokens 非正整数一律拒（details 只点名字段）；且**不设硬下限**（小正整数放行）', async () => {
   for (const value of [0, -1, 1.5, '2000', true, Number.NaN, Number.POSITIVE_INFINITY]) {
     const pool = new LlmFakePool();
     await assert.rejects(
       () => createModel(pool, {
-        provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144, max_output_tokens: value,
+        provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144, max_tokens: value,
       }),
-      (error) => assertOverLimit(error, { field: 'max_output_tokens' }),
-      `max_output_tokens=${String(value)} 必须被拒`,
+      (error) => assertOverLimit(error, { field: 'max_tokens' }),
+      `max_tokens=${String(value)} 必须被拒`,
     );
     assert.equal(pool.gatewayCalls.length, 0);
   }
+  // 不设硬下限：旧 applyMaxOutputTokensWrite 的 `minOutput=1024` 已删 ⇒ 只要 ≤ 1/4，小值放行。
+  const small = new LlmFakePool();
+  await createModel(small, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144, max_tokens: 512 });
+  assert.equal(small.gatewayCalls.find((entry) => entry.method === 'createModel').body.litellm_params.max_tokens, 512);
 });
 
-test('#309 max_output_tokens：没有 context_window 就判不了 1/4 ⇒ 拒（context_window_missing），不写半套', async () => {
-  const missing = { field: 'max_output_tokens', reason: 'context_window_missing' };
-
-  const created = new LlmFakePool();
-  await assert.rejects(
-    () => createModel(created, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', max_output_tokens: 2000 }),
-    (error) => assertOverLimit(error, missing),
-  );
-  assert.equal(created.gatewayCalls.some((entry) => entry.method === 'createModel'), false,
-    '新建被拒时不得打到网关');
-
-  // 存量模型真的没窗口（model_info.context_window 为 null）同样拒；且**不产生任何网关写**。
-  const pool = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'gpt-4o', type: 'text', context_window: null }],
-  });
-  await assert.rejects(() => updateModel(pool, 'm1', { max_output_tokens: 2000 }),
-    (error) => assertOverLimit(error, missing));
-  assert.equal(pool.gatewayCalls.some((entry) => entry.method === 'updateModel'), false,
-    '缺窗口时不得只把 max_tokens 写进数据面（那正是「半套」）');
-
-  // 同一条 PATCH 里补上窗口则可放行（新值优先，不拿旧值判；窗口取 ≥ #318 下限 65536 的数）。
-  const both = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'gpt-4o', type: 'text', context_window: null }],
-  });
-  await updateModel(both, 'm1', { context_window: 262144, max_output_tokens: 2000 });
-  assert.equal(both.gatewayCalls.find((entry) => entry.method === 'updateModel').body.model_info.max_output_tokens, 2000);
-});
-
-test('#309 max_output_tokens：1/4 用「有效窗口」——本次提交的新值优先，否则退到现存值', async () => {
-  // 存量窗口 8000（上限 2000）：同一条 PATCH 把窗口抬到 200000 并配 50000 ⇒ 必须放行。
-  const grow = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'gpt-4o', type: 'text', context_window: 8000 }],
-  });
-  await updateModel(grow, 'm1', { context_window: 200000, max_output_tokens: 50000 });
-  const body = grow.gatewayCalls.find((entry) => entry.method === 'updateModel').body;
-  assert.equal(body.model_info.context_window, 200000);
-  assert.equal(body.model_info.max_output_tokens, 50000);
-  assert.equal(body.litellm_params.max_tokens, 50000);
-
-  // 反向：存量 200000，同一条 PATCH 把窗口压到 66000（仍在 #318 的 65536 下限之上）却仍带 50000
-  // ⇒ 按**新**窗口拒（本用例钉的是「新值优先」这个优先级，不是某个具体的窗口数）。
-  const shrink = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'gpt-4o', type: 'text', context_window: 200000 }],
-  });
-  await assert.rejects(() => updateModel(shrink, 'm1', { context_window: 66000, max_output_tokens: 50000 }),
-    (error) => assertOverLimit(error, { field: 'max_output_tokens', max_allowed: 16500, context_window: 66000 }));
-  assert.equal(shrink.gatewayCalls.some((entry) => entry.method === 'updateModel'), false);
-
-  // 不提交窗口 ⇒ 退到该模型现存的 model_info.context_window。存量 8000 低于 #318 的下限，但那条下限
-  // 只管**本次提交的**窗口（带外/存量配错的模型仍得改预算），所以这里报的仍是 1/4 超限而不是 too_small。
-  const stored = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'gpt-4o', type: 'text', context_window: 8000 }],
-  });
-  await assert.rejects(() => updateModel(stored, 'm1', { max_output_tokens: 2001 }),
-    (error) => assertOverLimit(error, { field: 'max_output_tokens', max_allowed: 2000, context_window: 8000 }));
-});
-
-test('#309 回归锚：不传 / 传 null ⇒ 写入体与改前一致（model_info 无该键、litellm_params 无 max_tokens）', async () => {
-  for (const value of [undefined, null]) {
-    const pool = new LlmFakePool();
-    await createModel(pool, {
-      provider_id: 'p1', model_id: 'gpt-4o', model: 'openai/gpt-4o', type: 'text', context_window: 128000,
-      ...(value === undefined ? {} : { max_output_tokens: null }),
-    });
-    const body = pool.gatewayCalls.find((entry) => entry.method === 'createModel').body;
-    assert.equal(Object.hasOwn(body.model_info, 'max_output_tokens'), false,
-      `max_output_tokens=${String(value)} 时 model_info 不得多出该键`);
-    assert.equal(Object.hasOwn(body.litellm_params, 'max_tokens'), false,
-      `max_output_tokens=${String(value)} 时 litellm_params 不得多出 max_tokens`);
-  }
-
-  // PATCH 只改展示名：既不带 max_output_tokens 也不带 max_tokens，也不得多出空 litellm_params。
-  const pool = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'gpt-4o', type: 'text', context_window: 128000 }],
-  });
-  await updateModel(pool, 'm1', { name: '只改展示名' });
-  const body = pool.gatewayCalls.find((entry) => entry.method === 'updateModel').body;
-  assert.equal(Object.hasOwn(body.model_info, 'max_output_tokens'), false);
-  assert.equal(body.litellm_params, undefined, '没碰数据面参数就别带 litellm_params');
-});
-
-test('#309 双写（**发给网关的请求形状**）：新建传了 ⇒ 两处同值；PATCH 改 ⇒ 两处一起改；传 null ⇒ 请求体里两处都是「清除」形状', async () => {
-  // ⚠ 用例名里的「形状」是 #317 加的限定词：本用例钉的是**门户往网关发什么**（fake 会按 NULL_CLEARABLE
-  // 真清），而真 LiteLLM v1.103.2 对 JSON `null` 是**忽略**语义（实测 200 但值一字未动，#314）
-  // ⇒ 断言一条都不许改松，也不要把它当「真网关能清空」的证据。
-  const created = new LlmFakePool();
-  await createModel(created, {
-    provider_id: 'p1', model_id: 'gpt-4o', model: 'openai/gpt-4o', type: 'text',
-    context_window: 128000, max_output_tokens: 16384,
-  });
-  const createBody = created.gatewayCalls.find((entry) => entry.method === 'createModel').body;
-  assert.equal(createBody.model_info.max_output_tokens, 16384, '权威位：model_info.max_output_tokens');
-  assert.equal(createBody.litellm_params.max_tokens, 16384,
-    '绑死同值：引擎真正送到 provider 的是 litellm_params.max_tokens，只写 model_info 就是第二套真相源');
-  const createdItem = (await listModels(created)).items[0];
-  assert.equal(createdItem.max_output_tokens, 16384);
-  assert.equal(createdItem.max_tokens, 16384);
-
-  // PATCH 改值：两处一起改。（128000 / 4 = 32000 ⇒ 24576 是合法值，别拿一个越界的数当「改值」。）
-  await updateModel(created, 'm1', { max_output_tokens: 24576 });
-  const patchBody = created.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
-  assert.equal(patchBody.model_info.max_output_tokens, 24576);
-  assert.equal(patchBody.litellm_params.max_tokens, 24576, '同一次 PATCH 里数据面必须跟到新值');
-  const patched = (await listModels(created)).items[0];
-  assert.equal(patched.max_output_tokens, 24576);
-  assert.equal(patched.max_tokens, 24576);
-
-  // 传 null：两处一起消失（不留「model_info 没了、max_tokens 还挂着旧值」的半套）。
-  await updateModel(created, 'm1', { max_output_tokens: null });
-  const clearBody = created.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
-  assert.equal(clearBody.model_info.max_output_tokens, null, '形状：显式 null 才是门户的清空请求（缺省是「不动」）；真网关 v1.103.2 会忽略它（#314）');
-  assert.equal(Object.hasOwn(clearBody.litellm_params, 'max_tokens'), false, '数据面一侧直接不带该键');
-  const cleared = (await listModels(created)).items[0];
-  // ⚠ 切片 1.5 行为变化（有意）：清空后读侧不再是 null 而是回退值 floor(128000/4)=32000。
-  // 这条断言同时**反证两处真的都清了**：只要 model_info.max_output_tokens 或 litellm_params.max_tokens
-  // 还剩一个（旧值 24576），`??` 链就会让它赢，这里就不可能是 32000。
-  assert.equal(cleared.max_output_tokens, 32000, '两处清空 ⇒ 读侧退到 floor(ctx/4)（而不是退到旧值）');
-  assert.equal(cleared.max_tokens, null, '两处真的都消失了，而不是只清了权威位（legacy 读侧一字未改）');
-});
-
-test('#309 双写优先级：同一次请求同时传 legacy max_tokens 与 max_output_tokens ⇒ 以绑定字段为准', async () => {
+test('#1181 缺 context_window ⇒ max_tokens 不做 1/4 硬拒（放行；缺窗口只在前端提醒）', async () => {
   const pool = new LlmFakePool();
-  await createModel(pool, {
-    provider_id: 'p1', model_id: 'gpt-4o', model: 'openai/gpt-4o', type: 'text',
-    context_window: 128000, max_tokens: 1024, max_output_tokens: 8192,
-  });
-  const body = pool.gatewayCalls.find((entry) => entry.method === 'createModel').body;
-  assert.equal(body.litellm_params.max_tokens, 8192, '绑死字段后写 ⇒ 数据面不会出现「两个入口各执一词」的中间态');
-  assert.equal(body.model_info.max_output_tokens, 8192);
+  await createModel(pool, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', type: 'text', max_tokens: 999999 });
+  assert.equal(pool.gatewayCalls.find((entry) => entry.method === 'createModel').body.litellm_params.max_tokens, 999999);
 });
 
-test('#309 回退与 legacy：model_info 优先、没有则退 litellm_params.max_tokens、都没有则 null', async () => {
+test('#1181 context_window 硬下限独立保留（65536 放行、低于拒 too_small）；缺窗口(null)不设下限', async () => {
+  const ok = new LlmFakePool();
+  await createModel(ok, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 65536, max_tokens: 16384 });
+  assert.ok(ok.gatewayCalls.find((entry) => entry.method === 'createModel'), '65536 恰好放行');
+
+  const bad = new LlmFakePool();
+  const error = await createModel(bad, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 65535, max_tokens: 16000 })
+    .then(() => null, (caught) => caught);
+  assert.equal(error.code, 'validation_failed');
+  assert.equal(error.details.field, 'context_window');
+  assert.equal(error.details.reason, 'too_small');
+
+  // 缺窗口（null，新建表单留空）不设下限，照旧放行。
+  const noWin = new LlmFakePool();
+  await createModel(noWin, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: null, max_tokens: 100 });
+  assert.ok(noWin.gatewayCalls.find((entry) => entry.method === 'createModel'), '缺窗口(null)不设下限');
+});
+
+test('#1181 次序：窗口过小先报 too_small（不报 max_tokens 1/4 错），零网关请求', async () => {
+  const pool = new LlmFakePool();
+  const error = await createModel(pool, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 1000, max_tokens: 900 })
+    .then(() => null, (caught) => caught);
+  assert.equal(error.code, 'validation_failed');
+  assert.equal(error.details.field, 'context_window');
+  assert.equal(error.details.reason, 'too_small');
+  assert.equal(pool.gatewayCalls.length, 0);
+});
+
+test('#1181 数字串/整值浮点 context_window 归一成 number 落库；真小数/0/负/非数字串拒', async () => {
+  const pool = new LlmFakePool();
+  await createModel(pool, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: '262144', max_tokens: 65536 });
+  assert.strictEqual(pool.gatewayCalls.find((entry) => entry.method === 'createModel').body.model_info.context_window, 262144);
+  for (const bad of [262144.5, 0, -10, 'abc']) {
+    const p2 = new LlmFakePool();
+    const err = await createModel(p2, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: bad })
+      .then(() => null, (caught) => caught);
+    assert.equal(err?.code, 'validation_failed', `context_window=${String(bad)} 应拒`);
+  }
+});
+
+test('#1181 PATCH 省略 max_tokens / context_window = 不改，且不因窗口下限误伤存量小窗口', async () => {
   const pool = new LlmFakePool({
-    models: [
-      // 两处都有且不同值 ⇒ 读 model_info（权威位）
-      { id: 'm-auth', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 128000, max_output_tokens: 3000, max_tokens: 1000 },
-      // 只有 litellm_params.max_tokens 的存量模型（写入侧上线前配好的）
-      { id: 'm-legacy', provider_id: 'p1', model_id: 'b', type: 'text', context_window: 128000, max_tokens: 4096 },
-      // 什么都没有
-      { id: 'm-none', provider_id: 'p1', model_id: 'c', type: 'text' },
-    ],
+    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 32768, max_tokens: 8000 }],
   });
-  const byId = Object.fromEntries((await listModels(pool)).items.map((m) => [m.id, m]));
-  assert.equal(byId['m-auth'].max_output_tokens, 3000, 'model_info.max_output_tokens 是权威位');
-  assert.equal(byId['m-legacy'].max_output_tokens, 4096, '存量模型只有 litellm_params.max_tokens ⇒ 回退必须取到（否则显示成「没配」）');
-  assert.equal(byId['m-none'].max_output_tokens, null);
-  // legacy `max_tokens` 自己的读侧一字未改（兼容面）
-  assert.equal(byId['m-auth'].max_tokens, 1000);
-  assert.equal(byId['m-legacy'].max_tokens, 4096);
-  assert.equal(byId['m-none'].max_tokens, null);
-});
-
-// --- issue #309 切片 1.5：读侧回退值 = `floor(context_window / 4)` ------------------------------
-// 定稿的四级链（决策者 2026-10-19）：
-//   生效值 = model_info.max_output_tokens          -- 上游配了什么就是什么
-//        ?? litellm_params.max_tokens            -- 同上（今天真正被网关注进请求体的那个）
-//        ?? floor(正数 context_window / 4)         -- 都没配 ⇒ 按窗口 1/4 假定
-//        ?? null                                  -- 连 context_window 都没有 ⇒ 真的没有
-// 意义：**缺元数据不再等于关压缩**（引擎要 ctx 与 maxOutputTokens 同时存在才推得出 budgetTokens）。
-// 决策者否决了「区分配置值 vs 假定值」的字段拆分 ⇒ 断言只能看到一列 `max_output_tokens`。
-
-/** 一批只给窗口、不给预算的存量形状。 */
-function onlyWindowPool(contextWindows) {
-  return new LlmFakePool({
-    models: contextWindows.map(({ id, context_window }) => ({
-      id, provider_id: 'p1', model_id: `m-${id}`, type: 'text', context_window,
-    })),
-  });
-}
-
-async function itemsById(pool) {
-  return Object.fromEntries((await listModels(pool)).items.map((m) => [m.id, m]));
-}
-
-test('#309 切片1.5 回退四级链逐支钉：只 model_info / 只 max_tokens / 都没有但 ctx 有 / 连 ctx 也没有', async () => {
-  const pool = new LlmFakePool({
-    models: [
-      // 第 1 级：model_info 配了（哪怕同时也有 legacy max_tokens）—— 上游配了什么就是什么
-      { id: 'l1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 200000, max_output_tokens: 3000, max_tokens: 1000 },
-      // 第 2 级：只有 litellm_params.max_tokens（写入侧上线前配好的存量模型）
-      { id: 'l2', provider_id: 'p1', model_id: 'b', type: 'text', context_window: 200000, max_tokens: 4096 },
-      // 第 3 级：都没配、但 ctx 可得 ⇒ 按 1/4 假定（200000/4 = 50000）
-      { id: 'l3', provider_id: 'p1', model_id: 'c', type: 'text', context_window: 200000 },
-      // 第 4 级：连 ctx 都没有 ⇒ 真的是 null（不是 0、不是 NaN）
-      { id: 'l4', provider_id: 'p1', model_id: 'd', type: 'text' },
-    ],
-  });
-  const byId = await itemsById(pool);
-  assert.equal(byId.l1.max_output_tokens, 3000, '第 1 级：model_info.max_output_tokens 是权威位，配了就不算');
-  assert.equal(byId.l2.max_output_tokens, 4096, '第 2 级：回退到 litellm_params.max_tokens（网关今天真用的那个）');
-  assert.equal(byId.l3.max_output_tokens, 50000, '第 3 级：都没配 ⇒ floor(ctx/4)，而不是 null');
-  assert.equal(byId.l4.max_output_tokens, null, '第 4 级：连 ctx 都没配才是真的没有');
-  // 形状约束：没有新增「它是怎么来的」这类字段（决策者明确否决），也只有这一个拼写。
-  assert.equal(Object.hasOwn(byId.l3, 'effective_max_output_tokens'), false, '不加 effective_ 前缀的旁证字段');
-  assert.equal(Object.hasOwn(byId.l3, 'max_output_tokens_source'), false, '不加来源字段：就一列数字');
-});
-
-test('#309 切片1.5 回退值是 floor(ctx/4)：边界与取整口径钉死（262144/512000/非 4 的倍数/数字串）', async () => {
-  const cases = [
-    { ctx: 262144, expected: 65536 },
-    { ctx: 512000, expected: 128000 },
-    { ctx: 99999, expected: 24999 },  // 不是 4 的倍数 ⇒ floor，不是四舍五入（25000 就红）
-    { ctx: 999, expected: 249 },
-    { ctx: 7, expected: 1 },           // 商不是整数时也至少留个正整数（7/4=1.75 ⇒ 1），不会下发 0
-    { ctx: '128000', expected: 32000 }, // 历史上存成数字串的窗口：与手填校验同一口径，照样能算
-  ];
-  const pool = onlyWindowPool(cases.map((c, i) => ({ id: `c${i}`, context_window: c.ctx })));
-  const byId = await itemsById(pool);
-  cases.forEach((c, i) => {
-    assert.equal(byId[`c${i}`].max_output_tokens, c.expected,
-      `ctx=${String(c.ctx)} ⇒ 回退值必须是 floor(ctx/4)=${c.expected}`);
-    assert.ok(Number.isInteger(byId[`c${i}`].max_output_tokens) && byId[`c${i}`].max_output_tokens >= 1,
-      `ctx=${String(c.ctx)}：下发的是正整数，不是小数/0/NaN`);
-  });
-});
-
-test('#309 切片1.5 窗口不可得 ⇒ 不算回退（0 / 负数 / 非数字串 / 空串 / NaN ⇒ null，绝不是 0 或 NaN）', async () => {
-  const unusable = [0, -8000, 'abc', '', Number.NaN, -0.5];
-  const pool = onlyWindowPool(unusable.map((ctx, i) => ({ id: `u${i}`, context_window: ctx })));
-  // 对照组：没这个键与显式 null 同样算不可得
-  const baseline = new LlmFakePool({ models: [
-    { id: 'missing', provider_id: 'p1', model_id: 'missing', type: 'text' },
-    { id: 'explicit-null', provider_id: 'p1', model_id: 'explicit-null', type: 'text', context_window: null },
-  ] });
-  const byId = { ...await itemsById(pool), ...await itemsById(baseline) };
-  [...unusable.map((_, i) => `u${i}`), 'missing', 'explicit-null'].forEach((id) => {
-    const value = byId[id].max_output_tokens;
-    assert.equal(value, null, `${id}：窗口不可得 ⇒ 生效值 null（不硬算出 0/NaN 下发）`);
-    assert.ok(!Number.isNaN(value), `${id}：不得把 NaN 下发给 runner`);
-  });
-  // 窗口本身照原样显示（读侧口径没改），只有预算算不出来
-  assert.equal(byId.u0.context_window, 0, 'context_window=0 照原样显示，不被回退逻辑改写');
-});
-
-test('#309 切片1.5 一致性：回退算出的值再提交也合法（1/4 既是上限也是回退，平台不自打）', async () => {
-  for (const context_window of [262144, 512000, 99999, 8000]) {
-    const pool = onlyWindowPool([{ id: 'x1', context_window }]);
-    const fallback = (await itemsById(pool)).x1.max_output_tokens;
-    assert.equal(fallback, Math.floor(context_window / 4));
-
-    // 把回退值当手填值提交回去：必须放行，且两处同值落库
-    await updateModel(pool, 'x1', { max_output_tokens: fallback });
-    const body = pool.gatewayCalls.find((entry) => entry.method === 'updateModel').body;
-    assert.equal(body.model_info.max_output_tokens, fallback, `ctx=${context_window}：回退值自己必须过得了自己的校验`);
-    assert.equal(body.litellm_params.max_tokens, fallback);
-
-    // 上限仍然只高一就不放：回退**没有**把校验抹掉
-    const over = new LlmFakePool({ models: [{ id: 'x1', provider_id: 'p1', model_id: 'x', type: 'text', context_window }] });
-    await assert.rejects(() => updateModel(over, 'x1', { max_output_tokens: fallback + 1 }),
-      (error) => {
-        assert.equal(error.code, 'validation_failed');
-        assert.deepEqual(error.details, { field: 'max_output_tokens', max_allowed: fallback, context_window });
-        return true;
-      }, `ctx=${context_window}：上限仍是 floor(ctx/4)=${fallback}`);
-  }
-});
-
-test('#309 切片1.5 回退不动 legacy 语义：max_tokens 的读侧与写入体一个字节都没改', async () => {
-  const pool = new LlmFakePool({ models: [
-    { id: 'k1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 128000, max_tokens: 1024 },
-    { id: 'k2', provider_id: 'p1', model_id: 'b', type: 'text', max_tokens: 512 },
-  ] });
-  const byId = await itemsById(pool);
-  assert.equal(byId.k1.max_tokens, 1024, 'legacy 读侧只看 litellm_params.max_tokens，不会被回退污染');
-  assert.equal(byId.k2.max_tokens, 512, '没窗口的模型 legacy 值照旧可读（只有 max_output_tokens 变）');
-  assert.equal(byId.k2.max_output_tokens, 512);
-
-  await updateModel(pool, 'k1', { max_tokens: 2048 });
-  const body = pool.gatewayCalls.find((entry) => entry.method === 'updateModel').body;
-  assert.equal(body.litellm_params.max_tokens, 2048);
-  assert.equal(body.model_info, undefined,
-    '只改 legacy max_tokens 不得捎带写权威位（没传 max_output_tokens 就是不动，连 model_info 块都不带）');
-  const after = (await itemsById(pool)).k1;
-  assert.equal(after.max_tokens, 2048, 'legacy 字段照旧只读自己那一位');
-  assert.equal(after.max_output_tokens, 2048, '生效值退到刚写的 max_tokens（第 2 级），而不是退到 ctx/4');
-});
-
-// --- issue #316：token 数的「正整数」口径归一（与 runner 同一条规则，镜像 fixture） --------------
-// 规则（工单 feat-261019-06 定稿，两侧各执行一次）：数字串与整值浮点**归一成正整数**；
-// 真小数 / ≤0 / NaN / Infinity / 非数字串一律**判不可得**（不 floor、不兜 0）。
-// ⚠ `TOKEN_FIXTURES` 在对面有一份**逐行镜像**：`runner/test/llm-models.test.js`（那边断言解析与下行
-// 形状，这边断言显示与回退值）。判据本身：`portal/src/llm.js` 的 `positiveIntOrNull()`
-// ↔ `runner/lib/llm-models.js` 的 `positiveIntOrNull()`。改一侧必须改对面。
-
-/** #316 两侧镜像的 fixture 表（与 runner 同名同内容）：`accepted` = 归一后的正整数，`null` = 不可得。 */
-const TOKEN_FIXTURES = [
-  { value: 262144, accepted: 262144, why: '正整数：原样' },
-  { value: '262144', accepted: 262144, why: '#316 病症本体：数字串归一（历史存量，门户一直容忍而 runner 不认）' },
-  { value: ' 262144 ', accepted: 262144, why: '带空白的数字串：trim 后同一条规则' },
-  { value: '262144.0', accepted: 262144, why: '整值浮点的字符串形态：值就是 262144' },
-  { value: 262144.0, accepted: 262144, why: '整值浮点（JS 里 262144.0 === 262144）：原样' },
-  { value: 1000, accepted: 1000, why: '小但合法的正整数（能不能算出预算是 runner 那道闸的活）' },
-  { value: '1e3', accepted: 1000, why: '科学计数法数字串：值是整数 1000 ⇒ 归一（沿用旧 `Number()` 口径）' },
-  { value: 262144.5, accepted: null, why: '真小数 = 配错：判不可得，**不 floor**（floor 是替管理员编数）' },
-  { value: '262144.5', accepted: null, why: '真小数字符串形态同样不可得' },
-  { value: 0, accepted: null, why: '0 不可得（绝不能下发 0）' },
-  { value: -5, accepted: null, why: '负数不可得' },
-  { value: 'abc', accepted: null, why: '非数字串不可得' },
-  { value: '', accepted: null, why: '空串不可得' },
-  { value: '   ', accepted: null, why: '空白串不可得（trim 后空）' },
-  { value: null, accepted: null, why: '显式 null = 没配' },
-  { value: undefined, accepted: null, why: '缺键' },
-  { value: Number.NaN, accepted: null, why: 'NaN' },
-  { value: Number.POSITIVE_INFINITY, accepted: null, why: 'Infinity：不是安全整数 ⇒ 不可得（旧口径会当正数算出 NaN）' },
-  { value: true, accepted: null, why: '布尔' },
-  { value: false, accepted: null, why: '布尔' },
-  { value: {}, accepted: null, why: '对象' },
-  { value: [], accepted: null, why: '数组' },
-];
-
-test('#316 读侧表驱动：窗口形态归一后才算回退值（镜像面在 runner/test/llm-models.test.js）', async () => {
-  const pool = onlyWindowPool(TOKEN_FIXTURES.map((f, i) => ({ id: `t${i}`, context_window: f.value })));
-  const byId = await itemsById(pool);
-  TOKEN_FIXTURES.forEach((f, i) => {
-    const item = byId[`t${i}`];
-    const label = `ctx=${JSON.stringify(f.value)}`;
-    // 显示面：`context_window` 照原样回读（切片 1 的既有口径，本单**不改显示**，只改算不算得出预算）。
-    assert.deepEqual(item.context_window ?? null, f.value ?? null, `${label}：显示不被回退逻辑改写`);
-    if (f.accepted === null) {
-      assert.equal(item.max_output_tokens, null,
-        `${label}：窗口判不可得 ⇒ 生效值 null（不 floor、不兜 0、不下发 NaN）：${f.why}`);
-      assert.ok(!Number.isNaN(item.max_output_tokens), `${label}：绝不能把 NaN 下发给 runner`);
-    } else {
-      const expected = Math.floor(f.accepted / 4);
-      assert.equal(item.max_output_tokens, expected,
-        `${label}：先归一成 ${f.accepted} 再算 floor(/4)=${expected}：${f.why}`);
-      assert.ok(Number.isInteger(item.max_output_tokens) && item.max_output_tokens >= 1,
-        `${label}：下发的是正整数：${f.why}`);
-    }
-  });
-  // 本单真正的行为变化（只有真小数那一支）：旧口径把 262144.5 当正数算出 65536 并下发，
-  // 而 runner 整键丢掉 ⇒ 「门户显示 65536、压缩静默关」（#316）。今天两侧同一句：算不出就是 null。
-  const decimal = TOKEN_FIXTURES.findIndex((f) => f.value === 262144.5);
-  assert.equal(byId[`t${decimal}`].max_output_tokens, null,
-    '#316 病症那一格：真小数窗口不再算出 floor(262144.5/4)=65536 ⇒ 与 runner 的「丢键」结论对齐');
-});
-
-test('#316 写侧校验一字未动（#325 归一除外）：数字串窗口与整值浮点窗口照旧能算 1/4 上限；真小数拒', async () => {
-  // 上限本身（≤ floor(ctx/4)）、双写、validation_failed 三者一个字节都没改；只是读「窗口」用的
-  // 是那条唯一判据 ⇒ 真小数窗口不再能定上限（与读侧/runner 同一口径），而不是把上限改宽或改紧。
-  for (const context_window of ['262144', 262144.0, '262144.0']) {
-    const ok = new LlmFakePool();
-    await createModel(ok, {
-      provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window, max_output_tokens: 65536,
-    });
-    const body = ok.gatewayCalls.find((entry) => entry.method === 'createModel').body;
-    assert.equal(body.model_info.max_output_tokens, 65536, `ctx=${JSON.stringify(context_window)}：归一后上限 65536 放行`);
-    assert.equal(body.litellm_params.max_tokens, 65536, '双写照旧（同值两处）');
-    // #325 只加不减：数字串/整值浮点形态**不得落库**，网关收到的必须是归一后的 number。
-    assert.equal(body.model_info.context_window, 262144, `ctx=${JSON.stringify(context_window)}：落库是 number 262144`);
-    assert.equal(typeof body.model_info.context_window, 'number', '字符串形态不得原样存进目录（#325 的病根）');
-    assert.equal(body.model_info.metadata.context_window, 262144, 'metadata 镜像位也必须是归一后的 number');
-
-    const over = new LlmFakePool();
-    await assert.rejects(
-      () => createModel(over, {
-        provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window, max_output_tokens: 65537,
-      }),
-      (error) => assertOverLimit(error, { field: 'max_output_tokens', max_allowed: 65536, context_window: 262144 }),
-      `ctx=${JSON.stringify(context_window)}：+1 仍被拒（上限没被改宽）`,
-    );
-    assert.equal(over.gatewayCalls.length, 0, '被拦下时不得打到网关');
-  }
-
-  // 真小数窗口：写侧也拒。⚠ **#318 只改了它报哪个 `reason`**：以前要拿窗口去算 1/4 才发现它不可得
-  // ⇒ `max_output_tokens / context_window_missing`；现在窗口自身的形态判据**排在 1/4 之前**（#318 D2）
-  // ⇒ 直接报 `context_window / not_positive_integer`，点名真正的病因。**不是放宽**：同样拒、同样零网关写，
-  // 而且今天连「不带预算只带坏窗口」也拒（以前那条能静默落库）。
-  const decimal = new LlmFakePool();
-  await assert.rejects(
-    () => createModel(decimal, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144.5, max_output_tokens: 2000 }),
-    (error) => assertOverLimit(error, { field: 'context_window', reason: 'not_positive_integer', min: 65536, value: 262144.5 }),
-    '真小数窗口在写侧就是非法形态（旧口径会拿它算出 65536 当上限并放行）',
-  );
-  assert.equal(decimal.gatewayCalls.some((entry) => entry.method === 'createModel'), false);
-  // 不带动预算也拒（#325 补上的那一格：以前静默落库）。
-  const shapeOnly = new LlmFakePool();
-  await assert.rejects(
-    () => createModel(shapeOnly, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144.5 }),
-    (error) => assertOverLimit(error, { field: 'context_window', reason: 'not_positive_integer', min: 65536, value: 262144.5 }),
-  );
-  assert.equal(shapeOnly.gatewayCalls.length, 0, '零请求：校验不过不得打网关');
-});
-
-test('#316 一致性仍然成立：真小数归一后的回退值再提交回去也合法（1/4 既是上限也是回退）', async () => {
-  for (const context_window of ['262144', 262144.0, 512000]) {
-    const pool = onlyWindowPool([{ id: 'x1', context_window }]);
-    const fallback = (await itemsById(pool)).x1.max_output_tokens;
-    await updateModel(pool, 'x1', { max_output_tokens: fallback });
-    const body = pool.gatewayCalls.find((entry) => entry.method === 'updateModel').body;
-    assert.equal(body.model_info.max_output_tokens, fallback, `ctx=${JSON.stringify(context_window)}：回退值过得了自己的校验`);
-    assert.equal(body.litellm_params.max_tokens, fallback);
-  }
-});
-
-// --- issue #318 + #325：门户写侧的「窗口硬下限 65536」与「token 数形态归一」 -------------------------
-// 病症（#318）：管理员把窗口手滑配成 2048、输出上限留空 ⇒ 门户**保存成功、零提示**，而引擎算不出
-// 正的压缩预算 ⇒ runner 那道上游闸把整对元数据不发给引擎 ⇒ **压缩静默关**（界面上看不见）。
-// 病症（#325）：写侧以前**原样透传**——带外 `PATCH {"context_window":"262144"}` 真网关就存成字符串
-// `'262144'`（2026-10-20 dev 实测），脏形态会永久留在目录里。读侧/心跳早已归一（#316），runner 不受影响。
-// 两条都在 `validateContextWindow()` 一处完成：形态（唯一判据 `positiveIntOrNull()`）+ 下限 65536。
-
-/** #318/#325 的拒法：零新错误码 ⇒ `validation_failed` + details 逐字段钉死。 */
-function assertWindowRejected(error, expected) {
-  assert.equal(error.code, 'validation_failed', '零新错误码（§8.20）：细分只能靠 details.reason');
-  assert.deepEqual(error.details, expected, 'details 形状逐字段');
-  return true;
-}
-
-test('#318 窗口硬下限：65536 放行、65535 与 2048 拒（POST/PATCH 都是），details 与文案逐字段钉死', async () => {
-  // 下边界本身：65536 必须**放行**（不是「> 65536」）。
-  const edge = new LlmFakePool();
-  await createModel(edge, {
-    provider_id: 'p1', model_id: 'm-edge', model: 'openai/m-edge', context_window: 65536, max_output_tokens: 16384,
-  });
-  const edgeBody = edge.gatewayCalls.find((e) => e.method === 'createModel').body;
-  assert.equal(edgeBody.model_info.context_window, 65536, '65536 本身必须放行');
-
-  const patched = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144 }],
-  });
-  await updateModel(patched, 'm1', { context_window: 65536 });
-  assert.equal(patched.gatewayCalls.find((e) => e.method === 'updateModel').body.model_info.context_window, 65536,
-    'PATCH 把窗口改到恰好下边界也必须放行');
-
-  // 差一（65535）与典型手滑值（2048）：两个入口都拒，且 details 逐字段对。
-  for (const value of [65535, 2048]) {
-    const details = { field: 'context_window', reason: 'too_small', min: 65536, value };
-
-    const post = new LlmFakePool();
-    await assert.rejects(
-      () => createModel(post, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: value }),
-      (error) => assertWindowRejected(error, details),
-      `POST context_window=${value} 必须被拒`,
-    );
-    assert.equal(post.gatewayCalls.length, 0, 'POST 被拦下时不得打网关（连读请求都不发）');
-
-    // 正是 #318 的病症形状：窗口配小、输出上限**留空** ⇒ 以前保存成功、零提示。
-    const patch = new LlmFakePool({
-      models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144 }],
-    });
-    await assert.rejects(() => updateModel(patch, 'm1', { context_window: value }),
-      (error) => assertWindowRejected(error, details), `PATCH context_window=${value} 必须被拒`);
-    assert.equal(patch.gatewayCalls.length, 0, 'PATCH 被拦下时网关零请求（含 findGatewayModel 那次读）');
-  }
-
-  // 文案是写给**管理员**看的：点名下限、传入值、算式与后果（照 §4.9 那条 1/4 上限的写法）。
-  const err = await createModel(new LlmFakePool(), {
-    provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 2048,
-  }).then(() => null, (caught) => caught);
-  assert.match(err.message, /不能低于 65536/);
-  assert.match(err.message, /传入 2048/);
-  assert.match(err.message, /窗口 − 输出上限 − max\(2000, 10%×窗口\)/, '文案必须带算式（否则人不知道为什么是 64k）');
-  assert.match(err.message, /压缩会静默关闭/, '文案必须带后果/出路');
-});
-
-test('#325 写侧形态归一：落到网关的是 number（不是调用方原值）；真小数/0/负数/非数字串拒', async () => {
-  // 数字串→归一成 number 落库（两个入口、三个落点：model_info / metadata / 以及双写的两个预算位）。
-  const created = new LlmFakePool();
-  await createModel(created, {
-    provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: '262144', max_output_tokens: 65536,
-  });
-  const body = created.gatewayCalls.find((e) => e.method === 'createModel').body;
-  assert.equal(body.model_info.context_window, 262144, '#325 病症本体：数字串不得原样落库');
-  assert.equal(typeof body.model_info.context_window, 'number');
-  assert.equal(body.model_info.metadata.context_window, 262144, 'metadata 镜像位同样归一（否则两处形态不一致）');
-  // max_output_tokens 的入口闸比 positiveIntOrNull 更严（#309 既有用例钉着「2000」这类数字串照旧拒），
-  // 所以归一对它是恒等的；这里钉的是「两处落库都是 number」这条形状不变量。
-  assert.equal(body.model_info.max_output_tokens, 65536);
-  assert.equal(body.litellm_params.max_tokens, 65536);
-
-  const patched = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144 }],
-  });
-  await updateModel(patched, 'm1', { context_window: ' 512000 ' });
-  const patchBody = patched.gatewayCalls.find((e) => e.method === 'updateModel').body;
-  assert.equal(patchBody.model_info.context_window, 512000, 'PATCH 同样归一（带空白也 trim）');
-  assert.equal(typeof patchBody.model_info.context_window, 'number');
-  assert.equal(patchBody.model_info.metadata.context_window, 512000);
-
-  // 形态不可得一律拒（`details.value` 存的是**调用方原值**，方便对账）。
-  for (const [value, reason] of [[262144.5, 'not_positive_integer'], [0, 'not_positive_integer'],
-    [-1, 'not_positive_integer'], ['abc', 'not_positive_integer'], [true, 'not_positive_integer']]) {
-    const pool = new LlmFakePool();
-    await assert.rejects(
-      () => createModel(pool, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: value }),
-      (error) => assertWindowRejected(error, { field: 'context_window', reason, min: 65536, value }),
-      `context_window=${JSON.stringify(value)} 必须被拒`,
-    );
-    assert.equal(pool.gatewayCalls.length, 0, '形态不可得时零请求');
-    const shapePool = new LlmFakePool();
-    await assert.rejects(
-      () => createModel(shapePool, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: value }),
-      (error) => {
-        assert.match(error.message, /上下文窗口必须是正整数/, '形态错的文案与下限错的文案不同一句');
-        return true;
-      },
-    );
-  }
-  // 整值浮点（JS 里 262144.0 === 262144）仍归一放行：不是「小数」。
-  const wholeFloat = new LlmFakePool();
-  await createModel(wholeFloat, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144.0 });
-  assert.equal(wholeFloat.gatewayCalls.find((e) => e.method === 'createModel').body.model_info.context_window, 262144);
-});
-
-test('#318 次序：窗口 1000 + 上限 500 ⇒ 报 too_small（而不是 1/4 上限错），两个入口都是', async () => {
-  // 拿旧顺序跑：1/4 校验会先报「上限 250、传入 500」⇒ 管理员去改预算，真正的病因（窗口配错了）被藏掉。
-  const details = { field: 'context_window', reason: 'too_small', min: 65536, value: 1000 };
-
-  const post = new LlmFakePool();
-  await assert.rejects(
-    () => createModel(post, {
-      provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 1000, max_output_tokens: 500,
-    }),
-    (error) => assertWindowRejected(error, details),
-  );
-  const earlyError = await createModel(new LlmFakePool(), {
-    provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 1000, max_output_tokens: 500,
-  }).then(() => null, (caught) => caught);
-  assert.doesNotMatch(earlyError.message, /1\/4/, '不得抢在 1/4 上限错前面（那会把病因藏起来）');
-  assert.equal(post.gatewayCalls.length, 0);
-
-  const patch = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144 }],
-  });
-  await assert.rejects(() => updateModel(patch, 'm1', { context_window: 1000, max_output_tokens: 500 }),
-    (error) => assertWindowRejected(error, details));
-  assert.equal(patch.gatewayCalls.length, 0, 'PATCH 抢在 1/4 之前 ⇒ 连那次读目录的请求都不发');
-});
-
-test('#318/#325 PATCH 省略字段 = 不改（窗口与预算都是），且不因下限而误伤存量小窗口', async () => {
-  const pool = new LlmFakePool({
-    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144, max_output_tokens: 65536, max_tokens: 65536 }],
-  });
-  await updateModel(pool, 'm1', { name: '只改展示名' });
-  const body = pool.gatewayCalls.find((e) => e.method === 'updateModel').body;
-  // 没提交窗口/预算 ⇒ 写侧不往 model_info 里新增这两个键（体里出现的只是 `...current.model_info` 原样镜像
-  // 回来的现值，网关自己也是「没带就不动」）；数据面块干脆不带。
-  assert.equal(body.model_info.context_window, 262144, '没提交窗口 ⇒ 镜像回来的仍是现值，没被改写');
-  assert.equal(body.model_info.max_output_tokens, 65536, '没提交预算 ⇒ 现值原样');
-  assert.notEqual(body.model_info.context_window, undefined);
-  assert.equal(body.litellm_params, undefined, '不碰数据面参数就别带 litellm_params');
+  await updateModel(pool, 'm1', { name: 'renamed' });
+  const patchBody = pool.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
+  assert.equal(patchBody.litellm_params?.max_tokens, undefined, '省略 max_tokens ⇒ 不建 litellm_params（数据面不动）');
   const after = (await listModels(pool)).items[0];
-  assert.equal(after.context_window, 262144, '存量窗口一字不动');
-  assert.equal(after.max_output_tokens, 65536, '存量预算一字不动');
-
-  // 存量小窗口（带外配出来的 8000）仍能只改预算：下限只管**本次提交的**窗口，不回头禁掉存量。
-  const legacy = new LlmFakePool({
-    models: [{ id: 'm2', provider_id: 'p1', model_id: 'b', type: 'text', context_window: 8000 }],
-  });
-  await updateModel(legacy, 'm2', { max_output_tokens: 2000 });
-  const legacyBody = legacy.gatewayCalls.find((e) => e.method === 'updateModel').body;
-  assert.equal(legacyBody.model_info.max_output_tokens, 2000);
-  assert.equal(legacyBody.model_info.context_window, 8000,
-    '没提交窗口就不得替它「顺手归一」一个窗口进去（存量脏值由带外面自己负的责任）');
+  assert.equal(after.max_tokens, 8000, '省略即保持原值');
+  assert.equal(after.context_window, 32768, '省略 context_window ⇒ 存量小窗口（< 65536）不被下限误伤');
 });
 
-test('#318 缺窗口不设下限：POST 的 context_window: null（新建表单的「留空」）照旧放行', async () => {
-  // ⚠ 这是对 D1「出现了（非 undefined）就校验」的**唯一一处收窄**，理由全部在代码与工单里：
-  //   1. #318 正文第 3 条把「缺窗口」划为另一条既有口径（输出上限留空 ⇒ `context_window_missing`）；
-  //   2. `positiveIntOrNull(null)` 在 #316 的镜像表里写的是「显式 null = 没配」，不是「配错」；
-  //   3. 新建表单留空发的就是显式 `null`（`AdminView.vue` 的 `context_window: … ? Number(…) : null`）
-  //      ⇒ 拒 `null` 会把「建一个没配窗口的模型」（典型：embedding 位）在门户里直接堵死。
-  const created = new LlmFakePool();
-  await createModel(created, {
-    provider_id: 'p1', model_id: 'm-emb', model: 'openai/embed', type: 'embedding', context_window: null,
-  });
-  const body = created.gatewayCalls.find((e) => e.method === 'createModel').body;
-  assert.equal(body.model_info.context_window, null, '显式 null 仍是「没配窗口」的形状，不得被下限拒');
-  assert.equal(body.model_info.metadata.context_window, null);
+test('#1181 评审返修：嵌套 litellm_params.max_tokens 同样过 1/4 校验（不能绕过唯一输出上限）', async () => {
+  const bad = new LlmFakePool();
+  const error = await createModel(bad, {
+    provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144,
+    litellm_params: { max_tokens: 65537 },
+  }).then(() => null, (caught) => caught);
+  assertOverLimit(error, { field: 'max_tokens', max_allowed: 65536, context_window: 262144 });
+  assert.equal(bad.gatewayCalls.length, 0, '嵌套超限被拦下时不得打到网关');
 
-  // 没窗口时「配预算」仍按既有口径拒（本单没把它改成「只能配 ≥ 下限的窗口」）。
-  const missing = new LlmFakePool();
-  await assert.rejects(
-    () => createModel(missing, { provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', max_output_tokens: 2000 }),
-    (error) => {
-      assert.deepEqual(error.details, { field: 'max_output_tokens', reason: 'context_window_missing' });
-      return true;
-    },
-  );
+  // 嵌套合法值照旧放行。
+  const ok = new LlmFakePool();
+  await createModel(ok, {
+    provider_id: 'p1', model_id: 'm-a', model: 'openai/m-a', context_window: 262144,
+    litellm_params: { max_tokens: 32768 },
+  });
+  assert.equal(ok.gatewayCalls.find((entry) => entry.method === 'createModel').body.litellm_params.max_tokens, 32768);
 });
+
+test('#1181 评审返修：PATCH 的 1/4 上限按有效窗口判（同一次 PATCH 新窗口优先；否则现存窗口）', async () => {
+  // 现存 ctx=262144 ⇒ 上限 65536；只改 max_tokens 超限必拒（零网关 PATCH）。
+  const p1 = new LlmFakePool({
+    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144, max_tokens: 32768 }],
+  });
+  const err1 = await updateModel(p1, 'm1', { max_tokens: 65537 }).then(() => null, (caught) => caught);
+  assertOverLimit(err1, { field: 'max_tokens', max_allowed: 65536, context_window: 262144 });
+  assert.equal(p1.gatewayCalls.some((entry) => entry.method === 'updateModel'), false);
+
+  // 同一次 PATCH 把窗口改成 1000000（上限 250000）⇒ 200000 合法（必须用新窗口判，不能拿旧窗口拒）。
+  const p2 = new LlmFakePool({
+    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144, max_tokens: 32768 }],
+  });
+  await updateModel(p2, 'm1', { context_window: 1000000, max_tokens: 200000 });
+  const body = p2.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
+  assert.equal(body.litellm_params.max_tokens, 200000);
+  assert.equal(body.model_info.context_window, 1000000);
+});
+
+test('#1181 评审返修：DTO 与 PATCH 不再携带存量 model_info.max_output_tokens', async () => {
+  const pool = new LlmFakePool({
+    models: [{ id: 'm1', provider_id: 'p1', model_id: 'a', type: 'text', context_window: 262144, max_tokens: 32768, max_output_tokens: 9999 }],
+  });
+  const dto = (await listModels(pool)).items[0];
+  assert.equal('max_output_tokens' in (dto.model_info ?? {}), false, 'DTO 的嵌套 model_info 不暴露已退役字段');
+  await updateModel(pool, 'm1', { name: 'renamed' });
+  const patchBody = pool.gatewayCalls.filter((entry) => entry.method === 'updateModel').at(-1).body;
+  assert.equal('max_output_tokens' in (patchBody.model_info ?? {}), false, 'PATCH 不把存量 max_output_tokens 原样回写');
+});
+
 
 // --- issue #164：自定义模型定价（虚拟 key spend 恒 0） -------------------------------
 
@@ -2246,7 +1808,10 @@ test('model update：max_tokens 只接受 null 或正整数', async () => {
         && error.details.field === 'max_tokens',
     );
   }
-  assert.equal(pool.gatewayCalls.length, 0);
+  // #1181：update 侧的 1/4 校验需要先读 current 拿现存窗口 ⇒ findGatewayModel(listModels) 会先跑，
+  // 不再「零网关请求」；但正整数校验仍在**任何写之前**拦下 ⇒ 零 PATCH（读不算写）。
+  assert.equal(pool.gatewayCalls.some((entry) => entry.method === 'updateModel'), false,
+    '正整数校验拦下 ⇒ 零 PATCH 写');
 });
 
 test('model delete：forwards the LiteLLM model_info.id; missing model propagates 404', async () => {
