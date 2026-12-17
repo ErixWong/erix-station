@@ -106,7 +106,7 @@ describe('termination reason 单一常量（issue #212）', () => {
     // ⚠ 为什么必须**重核**而不是只改字面量：这个常量唯一的用途就是逼人重读一遍 reason 全集——
     // 只改字面量等于把 tripwire 拆了：它会一直绿，哪怕上游哪天多产一个 reason，前端就会拿**没有
     // 文案的 reason** 上屏（#236 那条「任何 reason 都不许裸英文上屏」的红线随之破）。
-    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.38.3'); // 工单 chore-261215-06：0.38.3 追号（已重核 reason 全集与 RETRYABLE_CODES；0.38.3 是折叠摘要器补丁：缺省输入字节上限与分块整折死线按窗口/块数派生 + 注定跑不完提前收手 details.failFast，全都不在本族上：现验装着的 0.38.3 上 termination.js reason 仍是九值、orchestrator.d.ts typedef（JSDoc :336 / TS :591）同九值同序、persistence_failed 定值三元仍在 orchestrator.js:1516-1520（makePersistenceFailure 搬到新文件 run-error-helpers.js:47）、errors.js RETRYABLE_CODES 仍四码且 src/providers 整目录 diff rc=0）
+    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.38.4'); // 工单 chore-261218-01 / issue #1200：0.38.4 追号（已重核 reason 全集与 RETRYABLE_CODES；0.38.4 是滚动折叠分片 + 回忆检索补丁：超块上界的 tool_result 按块切成只喂摘要器的片（canonical 账本不动）、切不动才 fail-closed 并补报 details.reason / details.items[]，recall 能搜 tool_result 正文与 tool_use 入参、collectRoundMessagesInRange 的行新增 additive 字段 unitRanges，全都不在本族上：现验装着的 0.38.4 上 termination.js 与 orchestrator.d.ts 对 0.38.3 发布包 diff -q 均 rc=0（逐字节相同 ⇒ reason 字面值集合与 typedef（JSDoc :336 / TS :591）那九值同序一字未动）、persistence_failed 定值三元现读在 orchestrator.js:1528-1532（本版该文件的 diff 只有文件头那 12 行分区目录注释）、errors.js RETRYABLE_CODES 仍四码且 src/providers 整目录 diff rc=0）
     for (const legacy of LEGACY_TERMINATION_REASONS) expect(TERMINATION_REASON_SET.has(legacy)).toBe(false);
   });
 

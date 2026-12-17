@@ -138,7 +138,21 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   + 4 个新增（`compact/fold-range.js`、`loop/governor-history.{js,d.ts}`、`loop/run-error-helpers.{js,d.ts}`）
 //   —— 0.38.3 全是**折叠摘要器**那一侧（输入字节上限与整折死线按窗口/块数派生 + 注定跑不完提前收手
 //   `details.failFast`），没一个在 `src/providers/` 上 ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
-const ENGINE_VERSION_PINNED = '0.38.3';
+// · **0.38.3 → 0.38.4**（工单 chore-261218-01 / issue #1200）：本 worktree 现跑——对照面 = `npm pack
+//   erix-agent@0.38.3` 解包的 `/tmp/ea-diff-0.38.4/ea383` 与**装着的** `node_modules/erix-agent`（0.38.4，
+//   即本文件深路径加载的那一份；先证明它就是 registry 上那一页：对 `npm pack erix-agent@0.38.4` 的解包
+//   `diff -rq …/src` **无输出**，那份 tarball 的 `dist.shasum` = `f6631149060287801675c9cb74d58e68ebd4834e`）。
+//   `diff -rq /tmp/ea-diff-0.38.4/ea383/src/providers <装着的 0.38.4>/src/providers`
+//   **rc=0、整目录无输出** ⇒ 本文件深路径加载的 `payload.js` / `timeout.js` 与 `errors.js` **逐字节相同**，
+//   四相超时语义（`firstByte` / `streamIdle` / `streamTotal` / `request`）、legacy 120s 总闸与
+//   `RETRYABLE_CODES` 四码一字未动（下面 ② 那两条断言在装着的 0.38.4 上实跑仍绿：helper 四相 ⇒
+//   `explicitPhase=true` 且 `legacyTimeoutMs=undefined`；空参 ⇒ `explicitPhase=false` /
+//   `legacyTimeoutMs=120_000` / `streamTotal=300_000`）；`diff -rq` 两版整个 `src/` 点到 **9 个文件 differ +
+//   0 个新增**（`compact/fold-llm.js`、`compact/provider-summarizer.js`、`compact/rolling-fold.{js,d.ts}`、
+//   `loop/orchestrator.js`、`loop/recall-runner.js`、`tools/recall.{js,d.ts}`、`tools/recall-ask.js`）
+//   —— 0.38.4 是**滚动折叠分片**（超块上界的 `tool_result` 按块切成只喂摘要器的片）与**回忆检索**那一侧，
+//   没一个在 `src/providers/` 上 ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
+const ENGINE_VERSION_PINNED = '0.38.4';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。

@@ -207,9 +207,35 @@
 //        —— 0.38.3 全是**折叠摘要器**那一侧（输入字节上限与分块整折死线按窗口/块数派生 + 注定跑不完
 //        提前收手 `details.failFast`），这些都不在 reason 值域 / 可重试码面上。
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
+//   · 0.38.3 → **0.38.4**（工单 chore-261218-01 / issue #1200）抬号时的复核现场（本 worktree 现跑；
+//     对照面 = `npm pack` 解包的 `/tmp/ea-diff-0.38.4/ea383`（0.38.3 发布包）与**装着的**
+//     `node_modules/erix-agent`（0.38.4），并先证明装着的那一份就是 registry 上那一页：
+//     `diff -rq /tmp/ea-diff-0.38.4/ea384/src <装着的 0.38.4>/src` **无输出**，那份 0.38.4 tarball 的
+//     `dist.shasum` = `f6631149060287801675c9cb74d58e68ebd4834e`）：
+//     ① `src/loop/termination.js` 对两版 `diff -q` **rc=0（逐字节相同）**，reason 字面值集合（同②那条
+//        grep）两版**逐字相同**（十值全在）；`src/loop/orchestrator.d.ts` 对两版 `diff -q` **同样 rc=0**
+//        ⇒ `reason:` 联合仍在 JSDoc `:336` / TS typedef `:591`、同九值同序；`persistence_failed` 的定值
+//        三元现读在 `orchestrator.js:1528-1532`（`const reason = signal?.aborted` 在 `:1528`、
+//        `: "persistence_failed";` 在 `:1532`），比 0.38.3 记录的 `:1516-1520` **整段下移 12 行**——
+//        因为本版 `orchestrator.js` 的 diff 是 **+12 / −0 且全是文件头那 12 行「分区目录」注释**
+//        （上游 #1147 的符号锚点，零逻辑改动）；`operation: persistenceFailure.operation` 在 `:1542`，
+//        `makePersistenceFailure` 仍在 `src/loop/run-error-helpers.js:49`（该文件 `diff -q` rc=0）
+//        ——**值、形状、文件住址一字未变，只是被注释顶下去 12 行**；
+//     ② `src/providers/errors.js` 首行 `RETRYABLE_CODES` **仍是四码** `timeout` / `rate_limited` /
+//        `server` / `disconnect`（该文件 `diff -q` rc=0），且 `diff -rq /tmp/ea-diff-0.38.4/ea383/src/providers <装着的 0.38.4>/src/providers`
+//        **rc=0、整目录无输出** ⇒ provider 层逐字节零差异；
+//     ③ `diff -rq /tmp/ea-diff-0.38.4/ea383/src <装着的 0.38.4>/src` 点到 **9 个文件 differ + 0 个新增**
+//        （`compact/fold-llm.js`、`compact/provider-summarizer.js`、`compact/rolling-fold.{js,d.ts}`、
+//        `loop/orchestrator.js`、`loop/recall-runner.js`、`tools/recall.{js,d.ts}`、`tools/recall-ask.js`）
+//        —— 0.38.4 全是**滚动折叠分片**与**回忆检索**那一侧（超块上界的 `tool_result` 按块切成只喂摘要器
+//        的片、切不动才 fail-closed 并补报 `details.reason` / `details.items[]`；`recall_read` / `recall_ask`
+//        能搜 `tool_result` 正文与 `tool_use` 入参、`collectRoundMessagesInRange` 行新增 `unitRanges`），
+//        唯一「缺省变了」的 `erix_run` `async` 落在 `examples/pi-extension/`（**不在 `src/`**，且库入口
+//        `runToolLoop` / `runErixRun` 未动）；这些都不在 reason 值域 / 可重试码面上。
+//     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.3';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.4';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。
