@@ -219,7 +219,8 @@
 //        `: "persistence_failed";` 在 `:1532`），比 0.38.3 记录的 `:1516-1520` **整段下移 12 行**——
 //        因为本版 `orchestrator.js` 的 diff 是 **+12 / −0 且全是文件头那 12 行「分区目录」注释**
 //        （上游 #1147 的符号锚点，零逻辑改动）；`operation: persistenceFailure.operation` 在 `:1542`，
-//        `makePersistenceFailure` 仍在 `src/loop/run-error-helpers.js:49`（该文件 `diff -q` rc=0）
+//        `makePersistenceFailure` 仍在 `src/loop/run-error-helpers.js:47`（定值字面量 `"persistence_failed"`
+//        在 `:49`；该文件 `diff -q` rc=0）
 //        ——**值、形状、文件住址一字未变，只是被注释顶下去 12 行**；
 //     ② `src/providers/errors.js` 首行 `RETRYABLE_CODES` **仍是四码** `timeout` / `rate_limited` /
 //        `server` / `disconnect`（该文件 `diff -q` rc=0），且 `diff -rq /tmp/ea-diff-0.38.4/ea383/src/providers <装着的 0.38.4>/src/providers`

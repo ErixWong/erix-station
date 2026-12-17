@@ -161,7 +161,11 @@
 //   超块上界的 `tool_result` 消息按块切成**只喂摘要器**的片（每片仍是一个合法 `tool_result` 块：
 //   `tool_use_id` / `is_error` 照留 + `partRange` 声明残缺，canonical 账本不动），切不动才 fail-closed
 //   并补报 `details.reason` / `details.items[]`；`messageTextUnits` 补上 `tool_result` 正文与 `tool_use`
-//   入参，`collectRoundMessagesInRange` 的行**新增 additive 字段 `unitRanges`**（`text` 本身逐字不变）。
+//   入参，`collectRoundMessagesInRange` 的行**新增 additive 字段 `unitRanges`**（additive 只指**字段**：
+//   行内没有 `tool_result` / `tool_use` 块时 `text` 逐字不变；有这些块时 `text` 会变长（以前被丢掉的
+//   正文现在进了合成串），因此**同一行内后续内容的偏移会漂**——本 worktree 现验：一块 `alpha` +
+//   `tool_result(secret)` + `omega` 的行，`text` 从 `"alphaomega"` 变成 `"alphasecretomega"`，
+//   `unitRanges` = `[[0,5],[5,11],[11,16]]` ⇒ 旧坐标不能直接拄到新版本用）。
 //   **无导出被删除 / 改名 / 改默认值**（两个入口文件逐字节相同，`exports` 字段与 0.38.3 **逐字相同**，
 //   package.json 的 diff 只有 `version` 与 `files` 里多出的两份升级指南页；唯一缺省变化是 pi 扩展
 //   `erix_run` 的 `async` → `true`，落在 `examples/pi-extension/`，**不在 `src/`**，库入口未动）。
