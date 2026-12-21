@@ -47,37 +47,37 @@ function onClick() {
       <span v-if="props.loadingSet.has(nodeKey)" class="text-[11px] text-black/50">…</span>
     </button>
     <div v-if="props.type === 'dir' && props.expandedSet.has(nodeKey)">
-      <template v-if="!props.loadingSet.has(nodeKey)">
-        <p
-          v-if="!props.childMap.get(nodeKey)?.length"
-          class="text-[11px] text-black/50"
-          :style="{ paddingLeft: 18 + props.depth * 14 + 'px' }"
-        >{{ t('common.emptyDir') }}</p>
-        <DirTreeNode
-          v-for="c in props.childMap.get(nodeKey) ?? []"
-          :key="nodeKey + '/' + c.name"
-          v-bind="c"
-          :path="nodeKey"
-          :depth="props.depth + 1"
-          :child-map="props.childMap"
-          :expanded-set="props.expandedSet"
-          :loading-set="props.loadingSet"
-          :next-after-map="props.nextAfterMap"
-          :toggle-node="props.toggleNode"
-          :file-click="props.fileClick"
-          :load-more="props.loadMore"
-        />
-        <!-- issue #1213 第一片：该目录还有下一页 ⇒ 子项末尾一行「加载更多」；到底了整行不渲染。 -->
-        <LoadMore
-          v-if="props.nextAfterMap.get(nodeKey)"
-          :has-more="Boolean(props.nextAfterMap.get(nodeKey))"
-          :loading="props.loadingSet.has(nodeKey)"
-          :label="t('tree.loadMore')"
-          :style="{ marginLeft: 18 + props.depth * 14 + 'px' }"
-          data-test="tree-load-more"
-          @load-more="props.loadMore(nodeKey)"
-        />
-      </template>
+      <!-- issue #1213 第一片：子项**不因 loading 藏掉**——续页（加载更多）时已有子项必须留在屏上
+           （旧形状只在首次展开时 loading，那时本来没有子项；现在 loadingSet 也覆盖续页）。 -->
+      <p
+        v-if="!props.loadingSet.has(nodeKey) && !props.childMap.get(nodeKey)?.length"
+        class="text-[11px] text-black/50"
+        :style="{ paddingLeft: 18 + props.depth * 14 + 'px' }"
+      >{{ t('common.emptyDir') }}</p>
+      <DirTreeNode
+        v-for="c in props.childMap.get(nodeKey) ?? []"
+        :key="nodeKey + '/' + c.name"
+        v-bind="c"
+        :path="nodeKey"
+        :depth="props.depth + 1"
+        :child-map="props.childMap"
+        :expanded-set="props.expandedSet"
+        :loading-set="props.loadingSet"
+        :next-after-map="props.nextAfterMap"
+        :toggle-node="props.toggleNode"
+        :file-click="props.fileClick"
+        :load-more="props.loadMore"
+      />
+      <!-- issue #1213 第一片：该目录还有下一页 ⇒ 子项末尾一行「加载更多」；到底了整行不渲染。 -->
+      <LoadMore
+        v-if="props.nextAfterMap.get(nodeKey)"
+        :has-more="Boolean(props.nextAfterMap.get(nodeKey))"
+        :loading="props.loadingSet.has(nodeKey)"
+        :label="t('tree.loadMore')"
+        :style="{ marginLeft: 18 + props.depth * 14 + 'px' }"
+        data-test="tree-load-more"
+        @load-more="props.loadMore(nodeKey)"
+      />
     </div>
   </div>
 </template>

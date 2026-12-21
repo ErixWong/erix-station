@@ -214,6 +214,26 @@ test('#1213 listUsers：SQL 形状钉死（全序 ORDER BY / LIMIT 探针 / 三�
   assert.equal(main.params[main.params.length - 1], 8, '多取一行探针（limit + 1）');
 });
 
+test('#1213 listUsers：q 的 LIKE 通配符按字面转义（ESCAPE）+ 超长 100 字符 ⇒ 400', async () => {
+  const pool = new UsersPool(makeUsers(3));
+  await listUsers(pool, { q: '50%_a\\b' });
+  const main = pool.statements.find((s) => /ORDER BY users\.created_at/.test(s.sql));
+  assert.ok(main, '必须真跑过主查询');
+  assert.match(main.sql, /ESCAPE '\\'/, 'ILIKE 必须带 ESCAPE 反斜杠（否则转义符不生效）');
+  assert.equal(main.params[0], '%50\\%\\_a\\\\b%', '`%` / `_` / `\\` 都必须被转义成字面量');
+  await assert.rejects(
+    () => listUsers(pool, { q: 'x'.repeat(101) }),
+    (err) => {
+      assert.ok(err instanceof AdminError);
+      assert.equal(err.code, 'validation_failed');
+      assert.equal(err.httpStatus, 400);
+      assert.equal(err.details?.field, 'q');
+      assert.equal(typeof err.en, 'string');
+      return true;
+    },
+  );
+});
+
 test('#1213 listAdminFdes：只回 fde_name 非空用户，字段只有 fde_name/login，按 fde_name 升序', async () => {
   const pool = new UsersPool([
     { id: mkId(1), login: 'bob', display_name: 'Bob', fde_name: 'seat-z', created_at: mkAt(1), email: 'bob@x' },

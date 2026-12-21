@@ -288,6 +288,11 @@ async function computeFdeNameDrift(pool) {
   return byUser;
 }
 
+/** LIKE/ILIKE 通配符转义（与 `sessions.js#escapeLikePattern` 同口径；`\` 必须第一个转）。 */
+function escapeLikePattern(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
 /** `listUsers` 的页长默认值与上限（issue #1213；口径同 docs/api/portal.md §1.3：默认 20、上限 100）。 */
 export const LIST_USERS_DEFAULT_LIMIT = 20;
 export const LIST_USERS_MAX_LIMIT = 100;
@@ -347,10 +352,18 @@ export async function listUsers(pool, { q = null, limit = LIST_USERS_DEFAULT_LIM
   const params = [];
   const where = [];
   const keyword = typeof q === 'string' ? q.trim() : '';
+  // 口径同 `sessions.listSessions`（#727）：q 超长（>100 字符）⇒ 400，不把任意长串丢给 ILIKE。
+  if (keyword.length > 100) {
+    throw new AdminError('validation_failed', 'q 超过 100 字符', {
+      en: 'q exceeds 100 characters', details: { field: 'q' },
+    });
+  }
   if (keyword !== '') {
-    params.push(`%${keyword}%`);
+    // `%` / `_` / `\` 按字面匹配（转义 + ESCAPE '\\'），与 `sessions.js#escapeLikePattern` 同口径：
+    // 否则搜一个 `%` 会匹配所有人（不是注入，但「搜什么就是什么」必须成立）。
+    params.push(`%${escapeLikePattern(keyword)}%`);
     const p = `$${params.length}`;
-    where.push(`(users.login ILIKE ${p} OR users.display_name ILIKE ${p} OR users.fde_name ILIKE ${p})`);
+    where.push(`(users.login ILIKE ${p} ESCAPE '\\' OR users.display_name ILIKE ${p} ESCAPE '\\' OR users.fde_name ILIKE ${p} ESCAPE '\\')`);
   }
   if (cursor != null && cursor !== '') {
     const c = decodeUserCursor(cursor);

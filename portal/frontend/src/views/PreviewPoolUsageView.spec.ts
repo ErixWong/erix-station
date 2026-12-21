@@ -82,7 +82,7 @@ type Handler = (url: string, init?: RequestInit) => Response | undefined | Promi
 
 function defaultHandler(url: string): Response | undefined {
   if (url === '/api/me') return jsonResponse(200, { user: ADMIN_USER });
-  if (url === '/api/admin/users') return jsonResponse(200, USERS);
+  if (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) return jsonResponse(200, USERS);
   if (url === '/api/admin/git-hosts') return jsonResponse(200, { items: [] });
   if (url === '/api/admin/llm/providers') return jsonResponse(200, { items: [] });
   if (url === '/api/admin/fdes/alpha-fde/ports') return jsonResponse(200, PORTS);

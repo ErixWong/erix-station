@@ -90,7 +90,7 @@ function fetchMock(handler: Handler) {
 function defaultHandler(url: string): Response {
   if (url === '/api/me') return jsonResponse(200, { user: ADMIN_USER });
   if (url === '/api/admin/llm/providers') return jsonResponse(200, PROVIDERS);
-  if (url === '/api/admin/users') return jsonResponse(200, USERS);
+  if (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) return jsonResponse(200, USERS);
   if (url === '/api/admin/git-hosts') return jsonResponse(200, GIT_HOSTS);
   return jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
 }
@@ -1059,7 +1059,7 @@ describe('AdminView · FDE 用户', () => {
       totp_secret: 'JBSWY3DPEHPK3PXP',
     };
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && init?.method === 'POST') return jsonResponse(201, created);
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && init?.method === 'POST') return jsonResponse(201, created);
       return undefined;
     });
     const list = wrapper.find('[data-test="user-list"]');
@@ -1163,7 +1163,7 @@ describe('AdminView · FDE 用户', () => {
       last_login_at: null, last_activity_at: null,
       ...over,
     });
-    const { wrapper } = await mountAdmin('/admin/users', (url, init) => url === '/api/admin/users' && !init?.method
+    const { wrapper } = await mountAdmin('/admin/users', (url, init) => (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method
       ? jsonResponse(200, {
         items: [
           mk({ login: 'spoke', last_activity_at: '2026-11-11T01:32:38.000Z', last_login_at: '2026-10-03T12:00:00.000Z' }),
@@ -1307,7 +1307,7 @@ describe('AdminView · FDE 用户', () => {
       reactivated: true,
     };
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && init?.method === 'POST') return jsonResponse(201, created);
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && init?.method === 'POST') return jsonResponse(201, created);
       return undefined;
     });
     try {
@@ -1430,7 +1430,7 @@ describe('AdminView · FDE 用户', () => {
   it('重置 TOTP 保留编辑 modal 并按最新状态隐藏重置动作', async () => {
     let users = USERS.items.map((user) => ({ ...user }));
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       if (url === '/api/admin/users/u1/totp-reset' && init?.method === 'POST') {
         users = users.map((user) => user.id === 'u1' ? { ...user, totp_enabled: false } : user);
         return new Response(null, { status: 204 });
@@ -1524,18 +1524,40 @@ describe('AdminView · FDE 用户', () => {
     wrapper.unmount();
   });
 
-  it('用户搜索按登录名、显示名和 FDE 名称不区分大小写过滤', async () => {
-    const { wrapper } = await mountAdmin();
+  it('用户搜索走服务端：输入经防抖后发 ?q=（login/display_name/fde_name 匹配在服务端）', async () => {
+    // issue #1213 第一片：搜索不再客户端过滤——浏览器只把 q 交给服务端，
+    // 下面这个桩模拟服务端按三类字段不区分大小写匹配。
+    const urls: string[] = [];
+    const { wrapper } = await mountAdmin('/admin/users', (url, init) => {
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) {
+        urls.push(url);
+        const q = (new URL(url, 'http://x').searchParams.get('q') ?? '').toLowerCase();
+        const items = (USERS.items as Array<Record<string, unknown>>).filter((u) =>
+          [u.login, u.display_name ?? '', u.fde_name ?? '']
+            .some((v) => String(v).toLowerCase().includes(q)));
+        return jsonResponse(200, { items, next_cursor: null });
+      }
+      return undefined;
+    });
     const search = wrapper.get('[data-test="user-search"]');
+    const waitSearch = async () => {
+      await new Promise((r) => setTimeout(r, 350)); // 防抖 300ms + 余量
+      await flushPromises();
+    };
+
     await search.setValue('ALIce');
+    await waitSearch();
+    expect(new URL(urls[urls.length - 1]!, 'http://x').searchParams.get('q')).toBe('ALIce');
     expect(wrapper.findAll('[data-test="user-row"]')).toHaveLength(1);
     expect(wrapper.find('[data-test="user-row"]').text()).toContain('alice');
 
     await search.setValue('bOB');
+    await waitSearch();
     expect(wrapper.findAll('[data-test="user-row"]')).toHaveLength(1);
     expect(wrapper.find('[data-test="user-row"]').text()).toContain('bob');
 
     await search.setValue('ALPHA-FDE');
+    await waitSearch();
     expect(wrapper.findAll('[data-test="user-row"]')).toHaveLength(1);
     expect(wrapper.find('[data-test="user-row"]').text()).toContain('alpha-fde');
     wrapper.unmount();
@@ -1544,7 +1566,7 @@ describe('AdminView · FDE 用户', () => {
   it('切换状态向用户 PATCH status 并刷新表格', async () => {
     let users = USERS.items.map((user) => ({ ...user }));
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       if (url === '/api/admin/users/u1' && init?.method === 'PATCH') {
         const fields = JSON.parse(String(init.body)) as { status: string };
         users = users.map((user) => user.id === 'u1' ? { ...user, ...fields } : user);
@@ -1608,7 +1630,7 @@ describe('AdminView · FDE 用户', () => {
       last_login_at: null,
     };
     const { wrapper } = await mountAdmin('/admin/users', (url, init) =>
-      url === '/api/admin/users' && !init?.method ? jsonResponse(200, { items: [self] }) : undefined);
+      (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method ? jsonResponse(200, { items: [self] }) : undefined);
     expect(wrapper.find('[data-test="user-menu-button"]').exists()).toBe(false);
     await wrapper.get('[data-test="user-row"]').get('[data-test="edit-user"]').trigger('click');
     const editor = wrapper.get('[data-test="user-edit-modal"]');
@@ -1621,7 +1643,7 @@ describe('AdminView · FDE 用户', () => {
 
   it('空列表显示创建引导；用户请求加载中显示三条 skeleton 行', async () => {
     const empty = await mountAdmin('/admin/users', (url, init) =>
-      url === '/api/admin/users' && !init?.method ? jsonResponse(200, { items: [] }) : undefined);
+      (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method ? jsonResponse(200, { items: [] }) : undefined);
     expect(empty.wrapper.find('[data-test="user-list"]').text()).toContain('暂无用户。');
     expect(empty.wrapper.find('[data-test="user-list"] [data-test="open-add-user"]').exists()).toBe(false);
     expect(empty.wrapper.find('[data-test="open-add-user"]').exists()).toBe(true);
@@ -1629,7 +1651,7 @@ describe('AdminView · FDE 用户', () => {
 
     let resolveUsers: ((response: Response) => void) | undefined;
     const loading = await mountAdmin('/admin/users', (url, init) =>
-      url === '/api/admin/users' && !init?.method
+      (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method
         ? new Promise<Response>((resolve) => { resolveUsers = resolve; })
         : undefined);
     expect(loading.wrapper.get('[data-test="user-skeleton"]').findAll('div')).toHaveLength(3);
@@ -1660,7 +1682,7 @@ describe('AdminView · FDE 用户', () => {
     };
     let users: TestUser[] = USERS.items.map((user) => ({ ...user }));
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       if (url === '/api/admin/users/u1/onboard/retry' && init?.method === 'POST') {
         users = users.map((user) => user.id === 'u1'
           ? { ...user, onboarding: { state: 'pending', step: 'provision', error: null } }
@@ -1705,7 +1727,7 @@ describe('AdminView · FDE 用户', () => {
       },
     }];
     const { wrapper } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       return undefined;
     });
     await wrapper.get('[data-test="edit-user"]').trigger('click');
@@ -1741,7 +1763,7 @@ describe('AdminView · FDE 用户', () => {
       },
     }];
     const { wrapper } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       return undefined;
     });
     // 该行 offboarding 失败 ⇒ `seatCell` 的优先级是 `ob` 先于 `ib`（源码 `:750-760`），
@@ -1771,7 +1793,7 @@ describe('AdminView · FDE 用户', () => {
       },
     }];
     const { wrapper } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       return undefined;
     });
     await wrapper.get('[data-test="edit-user"]').trigger('click');
@@ -1795,7 +1817,7 @@ describe('AdminView · FDE 用户', () => {
       },
     }];
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       if (url === '/api/admin/users/u-llm/onboard/retry' && init?.method === 'POST') {
         users = users.map((user) => ({
           ...user,
@@ -1830,7 +1852,7 @@ describe('AdminView · FDE 用户', () => {
       offboarding: null,
     }];
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       if (url === '/api/admin/users/u1' && init?.method === 'DELETE') {
         users = users.map((user) => ({
           ...user,
@@ -1872,7 +1894,7 @@ describe('AdminView · FDE 用户', () => {
       },
     }];
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, { items: users });
       if (url === '/api/admin/users/u1/offboarding/retry' && init?.method === 'POST') {
         users = users.map((user) => ({
           ...user,
@@ -1977,7 +1999,7 @@ describe('AdminView · 二次验证 tab（两个勾选框 + 勾选展开）', ()
     let current: unknown = usersPayload(totpLogin, mailOtp, overrides);
     const patches: Array<Record<string, unknown>> = [];
     const mounted = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, current);
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, current);
       if (url === '/api/admin/users/u1' && init?.method === 'PATCH') {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         patches.push(body);
@@ -2062,7 +2084,7 @@ describe('AdminView · 二次验证 tab（两个勾选框 + 勾选展开）', ()
   it('未绑定 TOTP ⇒ 那一位禁用 + 「未绑定」+ 既有绑定按钮在这一行；邮件码仍可勾', async () => {
     // bob：`totp_enabled: false` 但 `totp_login_enabled: true`（迁移 0030 的列默认）。
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) {
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) {
         return jsonResponse(200, { items: USERS.items.map((user) => ({ ...user, totp_login_enabled: true })) });
       }
       return undefined;
@@ -2203,7 +2225,7 @@ describe('AdminView · 文件上传开关（per-user，#472 片 A）', () => {
     let current: unknown = payloadFor(flag);
     const patches: Array<{ url: string; method: string | undefined; body: Record<string, unknown> }> = [];
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
-      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, current);
+      if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) return jsonResponse(200, current);
       if (url === '/api/admin/users/u1' && init?.method === 'PATCH') {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         patches.push({ url, method: init.method, body });

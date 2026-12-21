@@ -1205,6 +1205,39 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
     expect(notice.text()).not.toContain('keyUsageTruncated');
   });
 
+  it('搜索无命中 ⇒ 显示「没有匹配的用户」，不是「还没有用户，去建一个」（反向判据）', async () => {
+    vi.useFakeTimers();
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (matchesUsersList(url)) {
+        const u = new URL(url, 'http://x');
+        const hit = u.searchParams.get('q') === 'alice';
+        return json(200, { items: hit ? [mkUser('alice')] : [], next_cursor: null });
+      }
+      return json(200, { items: [], rows: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    // 初始无搜索且列表为空 ⇒ 才是「还没有用户」（创建入口在）。
+    expect(w.text()).toContain('暂无用户');
+
+    await w.get('[data-test="user-search"]').setValue('zzz');
+    await vi.advanceTimersByTimeAsync(350);
+    await flushPromises();
+    expect(w.text()).toContain('没有匹配的用户');
+    expect(w.text()).not.toContain('暂无用户');
+    w.unmount();
+  });
+
   it('key-usage 未截断 ⇒ 不渲染该提示（反向判据）', async () => {
     const { w } = await mountPaged({ users: [mkUser('alice')], keyUsage: { rows: [], truncated: false } });
     expect(w.find('[data-test="key-usage-truncated"]').exists()).toBe(false);

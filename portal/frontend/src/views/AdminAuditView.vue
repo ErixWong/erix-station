@@ -440,6 +440,7 @@ function exportCsv(): void {
       :loading="loading"
       :label="t('admin.audit.loadMore')"
       data-test="audit-load-more"
+      class="rounded border px-3 py-1 text-sm"
       @load-more="loadMore"
     />
   </section>

@@ -106,6 +106,7 @@ const deleteUser = computed(() =>
   admin.users.find((user) => user.id === deleteUserId.value) ?? null,
 );
 const filteredUsers = computed(() => admin.users);
+// 注：`filteredUsers` 现在是 `admin.users` 的透传（服务端已过滤）。
 /**
  * issue #1213 第一片：列表不再做客户端过滤——搜索词现在走**服务端**（`?q=`），
  * 所以渲染的就是 `admin.users` 本身。保留这个名字只为少改模板（口径已变：它是一个透传）。
@@ -984,7 +985,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-else-if="admin.usersLoaded && admin.users.length === 0" class="px-4 py-10 text-center">
+      <!-- issue #1213 第一片：搜索现在走服务端 ⇒ 空结果分两种（「一个用户都没有」vs「搜索没命中」）：
+           判据取 `admin.usersQuery`（当前已加载列表对应的搜索词），不能只看 `users.length === 0`——
+           否则搜一个不存在的词会弹出「还没有用户，去建一个」的误导空态。 -->
+      <div v-else-if="admin.usersLoaded && admin.users.length === 0 && admin.usersQuery.trim() === ''" class="px-4 py-10 text-center">
         <p class="muted">{{ t('admin.fde.emptyUsers') }}</p>
         <button
           type="button"
@@ -993,7 +997,7 @@ onBeforeUnmount(() => {
         >{{ t('admin.fde.createUser') }}</button>
       </div>
 
-      <div v-else-if="admin.usersLoaded && filteredUsers.length === 0" class="px-4 py-8 text-center muted">
+      <div v-else-if="admin.usersLoaded && admin.users.length === 0" class="px-4 py-8 text-center muted">
         {{ t('admin.fde.searchEmpty') }}
       </div>
 
