@@ -553,8 +553,8 @@ test('#1034⑰ 重设后待决登录（旧口令过了第一步的 pending）不
   const h = await harness();
   try {
     // 造一枚「用旧口令过了第一步、还没走完二因素」的未消费 pending。
-    const { token } = await auth.createPendingToken(h.pool, 'u1');
-    assert.equal(await auth.findPendingUser(h.pool, token), 'u1', '前置：pending 现在可用');
+    const { token } = await auth.createPendingToken(h.pool, 'u1', { authEpoch: 0, authPolicyEpoch: 0 });
+    assert.deepEqual(await auth.findPendingUser(h.pool, token), { userId: 'u1', authPolicyEpoch: 0 }, '前置：pending 现在可用');
 
     const code = await requestAndCode(h.base, h.mailState, 'alice', undefined, h);
     assert.equal((await verifyReset(h.base, { code })).status, 200);
@@ -600,7 +600,7 @@ test('#1034⑲ 审计写失败 ⇒ 口令/码/会话/待决登录全部回滚（
   try {
     const code = await requestAndCode(h.base, h.mailState, 'alice', undefined, h);
     await login(h.base); // 造一条既有会话，以便验证回滚
-    const { token } = await auth.createPendingToken(h.pool, 'u1');
+    const { token } = await auth.createPendingToken(h.pool, 'u1', { authEpoch: 0, authPolicyEpoch: 0 });
 
     const before = {
       passwordHash: h.pool.users[0].password_hash,

@@ -284,55 +284,49 @@ export async function loadLoginPolicyState(client, userId) {
  * 随 pending 行一起落库**携带**到第二步。为什么必须由调用方带进来、而不是这里自己读一次：
  * 「pending 创建」本身就发生在口令验证**之后**，若此刻自己现读，落在两者之间的重设会把新版当期望值带下去
  * ⇒ 第二步的条件插入照过 ⇒ 又是一枚基于旧口令证明的会话（正是本单要堵的那个窗口）。
- * 不传（非登录路径的旧调用点）才回退成 SQL 里的现读子查询。
+ * #1219 片 3a：`authEpoch` / `authPolicyEpoch` 收敛成**必填**（旧的两个「不给就回退成 SQL 现读子查询」
+ * 分支已删）：现读会让「口令验证之后才落库的重设」被当成新版带下去，正是上面要堵的那个窗口；
+ * 调用方确实没有值时传 0（与「从未重设 / 策略从未被改过」同义）。
  */
 export async function createPendingToken(
   pool,
   userId,
   { ip = null, userAgent = null, ttlSeconds = 120, now = new Date(), authEpoch, authPolicyEpoch } = {},
 ) {
+  // #1214 片 1a：`auth_policy_epoch` 与 `auth_epoch` 完全同构——两者一起随 pending 行**携带**到下一步。
+  // #1219 片 3a：两者必填，参数槽固定为 `$7` / `$8`。
+  if (authEpoch === undefined || authPolicyEpoch === undefined) {
+    throw new TypeError('createPendingToken: authEpoch 与 authPolicyEpoch 均为必填（没有值时传 0）');
+  }
   const token = await generatePendingToken();
   const tokenHash = hashToken(token);
   const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
-  // #1214 片 1a：`auth_policy_epoch` 与 `auth_epoch` 完全同构——给了就把值写进 pending 行**携带**
-  //   到下一步（登录路径给的是 `authenticate` 那一行读到的值）；没给就回退成 SQL 里的现读子查询，
-  //   既有调用点的行为不变。
-  // 两个版本号**各自独立**决定「写参数槽」还是「写子查询」，参数编号按实际写入顺序接在 $6 之后
-  //   （不能固定写 $7/$8：只给 policy 不给 epoch 时 $8 会变成一个没人用的参数，PG 会报数据类型不定）。
-  const cols = [userId, tokenHash, now, expiresAt, ip, userAgent];
-  const colNames = ['user_id', 'token_hash', 'created_at', 'expires_at', 'created_ip', 'created_ua'];
-  const valueExprs = ['$1', '$2', '$3', '$4', '$5', '$6'];
-  const pushEpochCol = (col, value) => {
-    colNames.push(col);
-    if (value !== undefined) {
-      cols.push(value);
-      valueExprs.push(`$${cols.length}`);
-    } else {
-      valueExprs.push(`(SELECT ${col} FROM users WHERE id = $1)`);
-    }
-  };
-  pushEpochCol('auth_epoch', authEpoch);
-  pushEpochCol('auth_policy_epoch', authPolicyEpoch);
   await pool.query(
-    `INSERT INTO login_pending (${colNames.join(', ')})
-     VALUES (${valueExprs.join(', ')})`,
-    cols,
+    `INSERT INTO login_pending (user_id, token_hash, created_at, expires_at, created_ip, created_ua, auth_epoch, auth_policy_epoch)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [userId, tokenHash, now, expiresAt, ip, userAgent, authEpoch, authPolicyEpoch],
   );
   return { token, tokenHash, expiresAt };
 }
 
 /**
- * 非消费读取待决令牌（TOTP 失败可重试，不烧 token）：返回 userId 或 null（过期/已用/不存在）。
+ * 非消费读取待决令牌（TOTP 失败可重试，不烧 token）：
+ * 返回 `{ userId, authPolicyEpoch }` 或 null（过期/已用/不存在）。
+ *
+ * #1219 片 3a：返回形状从裸 `userId` 扩成 `{ userId, authPolicyEpoch }`——重发这一步（resend）也要与第二/三步
+ * 同口径读「这枚 pending 行携带的策略版本」（缺列按 0），才能在发码前把「策略已经变过」拦下来。
  */
 export async function findPendingUser(pool, token, { now = new Date() } = {}) {
   if (!token || typeof token !== 'string') return null;
   const tokenHash = hashToken(token);
   const res = await pool.query(
-    `SELECT user_id FROM login_pending
+    `SELECT user_id, auth_policy_epoch FROM login_pending
       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2`,
     [tokenHash, now],
   );
-  return res.rows?.[0]?.user_id ?? null;
+  const row = res.rows?.[0];
+  if (!row) return null;
+  return { userId: row.user_id, authPolicyEpoch: Number(row.auth_policy_epoch ?? 0) };
 }
 
 /**
@@ -488,10 +482,12 @@ export async function hasTotpEnrollment(pool, userId) {
  * 按 id 读活跃用户（issue #449：邮箱码第二步要发会话，`verifyEmailCode` 只判码、不碰 users）。
  * 返回 `{ user, mustChangePassword, email }` 或 `null`（停用/不存在）。
  * 与 `findSessionUser` 同口径：`must_change_password` 收成显式布尔（门的判据是 `=== true`）。
+ * #1219 片 3a：`totpLoginEnabled` 已删——合取模型下「登录允不允许用 TOTP」由 `requiredFactors`
+ * 在第二步用当刻事实（`loadLoginPolicyState`）判定，审计里也只有「过了哪几项」、没有二选一的分支。
  */
 export async function loadActiveUser(pool, userId) {
   const res = await pool.query(
-    `SELECT id, login, display_name, role, fde_name, auth_source, email, must_change_password, file_upload_enabled, totp_login_enabled, locale
+    `SELECT id, login, display_name, role, fde_name, auth_source, email, must_change_password, file_upload_enabled, locale
        FROM users WHERE id = $1 AND status = 'active'`,
     [userId],
   );
@@ -501,10 +497,6 @@ export async function loadActiveUser(pool, userId) {
     user: toSessionUser(row),
     mustChangePassword: row.must_change_password === true,
     email: typeof row.email === 'string' && row.email.trim() !== '' ? row.email : null,
-    // feat-261110-02：邮箱码第二步与重发路径也要能看见「登录允不允许用 TOTP」——审计那一侧靠它区分
-    // `email_code`（唯一可用的一条）与 `email_code_alt`（明明有 TOTP 却走了较弱的那条）。
-    // 漏这一处就是「第一步判对了、第二步审计说胡话」。缺键按 true，理由同 `authenticate`。
-    totpLoginEnabled: row.totp_login_enabled !== false,
   };
 }
 
@@ -523,61 +515,28 @@ export async function createSession(
   const token = await generateSessionToken();
   const tokenHash = hashToken(token);
   const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
-  // #1082：给了 expectedAuthEpoch ⇒ 用**一条**条件 INSERT 把「凭据是否已被撤销」并进插入本身：
-  //   只有当 users.auth_epoch 仍等于登录路径读到的那一版时才插得进去。口令重设在「读到版本号」与
-  //   「插入」之间又 bump 了 auth_epoch ⇒ SELECT 分支命中 0 行 ⇒ 不插入 ⇒ 返回 null（**不抛**）：
-  //   「这次会话不能签发」的裁决交回调用方（登录路径据此 401、不写 cookie）。
+  // #1082 / #1214 片 1a / #1219 片 3a：**只有一条**条件 INSERT（`u.auth_epoch = $7 AND u.auth_policy_epoch = $8`，
+  //   两个版本号均**必填**）：只有当 users 的两个版本仍等于登录路径读到的那一版时才插得进去。
+  //   口令重设 / 管理员改勾选落在「读到版本号」与「插入」之间 ⇒ SELECT 分支命中 0 行 ⇒ 不插入 ⇒ 返回 null
+  //   （**不抛**）：「这次会话不能签发」的裁决交回调用方（登录路径据此 401、不写 cookie）。
   //   ⚠ 必须是单条 INSERT…SELECT，不能拆成「先读 epoch 再插」——那两步之间还能被重设插队。
   //   #1087 应修项 #3：同一句里把 `$7` **也写进会话行的 `auth_epoch` 列**（不只当 WHERE 谓词）——
   //   会话行因此记住「我是按哪一版认证状态签的」，`findSessionUser` 才能在读取时兜住写偏斜：
   //   插入语句的快照比重设提交更早时，它看到的还是旧 epoch ⇒ 插得进去，但那枚会话带着旧版本号，
   //   读取时对不上当前 epoch ⇒ 401。**两道闸都要在**（插入条件是正常竞态的第一道，读取校验是偏斜的第二道）。
-  if (expectedAuthEpoch !== undefined) {
-    // #1214 片 1a：`expectedAuthPolicyEpoch` 给了就**并进同一条条件 INSERT 的谓词**（`u.auth_policy_epoch = $8`）：
-    //   管理员在「凭据读到版本号」与「插入」之间改了勾选（勾除/勾上某项）⇒ 命不中 0 行 ⇒ 返回 null。
-    //   **没给时 SQL 逐字不变**（既有的所有调用点行为一字不改）。
-    //   注：它只在 `expectedAuthEpoch` 同时给出时生效（不带 epoch 的那条旧分支是 VALUES 裸插，没有谓词可扩）。
-    const gatesOnPolicy = expectedAuthPolicyEpoch !== undefined;
-    const params = [userId, tokenHash, now, expiresAt, ip, userAgent, expectedAuthEpoch];
-    if (gatesOnPolicy) params.push(expectedAuthPolicyEpoch);
-    const res = await pool.query(
-      gatesOnPolicy
-        ? `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, auth_epoch)
-           SELECT u.id, $2, $3, $4, $3, $5, $6, $7 FROM users u WHERE u.id = $1 AND u.auth_epoch = $7 AND u.auth_policy_epoch = $8
-           RETURNING id`
-        : `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, auth_epoch)
-           SELECT u.id, $2, $3, $4, $3, $5, $6, $7 FROM users u WHERE u.id = $1 AND u.auth_epoch = $7
-           RETURNING id`,
-      params,
-    );
-    if ((res.rowCount ?? res.rows?.length ?? 0) === 0) return null;
-    return { token, tokenHash, expiresAt };
+  // #1219 片 3a：「只给 authEpoch」与「都不给（VALUES 裸插）」两条旧分支已删——它们给出的是
+  //   **无校验**的发会话路径（与上面那条窗口等价的缺口）；随之 `readAuthEpoch` 也不再导出。
+  if (expectedAuthEpoch === undefined || expectedAuthPolicyEpoch === undefined) {
+    throw new TypeError('createSession: expectedAuthEpoch 与 expectedAuthPolicyEpoch 均为必填（没有值时传 0）');
   }
-  // 不带 expectedAuthEpoch：条件谓词逐字不变（既有内部用途的调用点不受影响）。
-  // #1087：但会话行的 `auth_epoch` 要取该用户**当前**值（读一次）——**不能写 0**：写 0 会让这条老路径
-  // 建出的会话在读取时被 `findSessionUser` 的版本号校验误拒（用户没改过口令却被踢下线）。
-  const currentAuthEpoch = await readAuthEpoch(pool, userId);
-  await pool.query(
+  const res = await pool.query(
     `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, auth_epoch)
-     VALUES ($1, $2, $3, $4, $3, $5, $6, $7)`,
-    [userId, tokenHash, now, expiresAt, ip, userAgent, currentAuthEpoch ?? 0],
+     SELECT u.id, $2, $3, $4, $3, $5, $6, $7 FROM users u WHERE u.id = $1 AND u.auth_epoch = $7 AND u.auth_policy_epoch = $8
+     RETURNING id`,
+    [userId, tokenHash, now, expiresAt, ip, userAgent, expectedAuthEpoch, expectedAuthPolicyEpoch],
   );
+  if ((res.rowCount ?? res.rows?.length ?? 0) === 0) return null;
   return { token, tokenHash, expiresAt };
-}
-
-/**
- * 读账号当前的认证版本号（#1082）。
- * ⚠ #1087 之后登录路径**不许**再拿它当 `expectedAuthEpoch`：现读拿到的是「读的那一刻」的版本，
- *   不是「凭据验证那一刻」的版本（重设落在两者之间就会被当成新版，正是阻断项 #1 的窗口）。
- *   登录侧的版本号只从 `authenticate` 的行（口令步）或 `consumePendingToken` 的带回值（二因素步）来。
- *   它现在只服务两件事：给不带 `expectedAuthEpoch` 的 `createSession` 旧分支取当前值，以及测试/运维读。
- * 查不到账号返回 null（调用方据此按认证失败处理）。
- */
-export async function readAuthEpoch(pool, userId) {
-  const res = await pool.query(`SELECT auth_epoch FROM users WHERE id = $1`, [userId]);
-  const row = res.rows?.[0];
-  if (!row || row.auth_epoch === null || row.auth_epoch === undefined) return null;
-  return Number(row.auth_epoch);
 }
 
 /**

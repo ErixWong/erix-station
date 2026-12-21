@@ -65,7 +65,7 @@ function seedResetCode(pool, { userId = 'u1', codeHash = 'reset-code-hash' } = {
 test('#1082 竞态单元：重设落在「pending 已消费、createSession 之前」⇒ createSession 返回 null', async () => {
   const pool = new FakePool({ users: [await unitUser()] });
   // 登录路径在消费 pending 之前读 auth_epoch（此刻还是 0）——这个值就是它带进 createSession 的期望版本。
-  const expectedAuthEpoch = await auth.readAuthEpoch(pool, 'u1');
+  const expectedAuthEpoch = Number(pool.users.find((u) => u.id === 'u1')?.auth_epoch ?? 0);
   assert.equal(expectedAuthEpoch, 0, '读到的应是 consume 之前的 auth_epoch=0');
 
   // 窗口内：口令重设事务落库（重设的 ③b 只能命中 used_at IS NULL 的 pending ⇒ 命中不到这次已消费的 pending；
@@ -75,11 +75,11 @@ test('#1082 竞态单元：重设落在「pending 已消费、createSession 之�
     userId: 'u1', codeHash, passwordHash: 'a-brand-new-hash', now: new Date(),
   });
   assert.ok(reset.ok, '重设本身应成功');
-  assert.equal(await auth.readAuthEpoch(pool, 'u1'), 1, '重设必须把 auth_epoch +1');
+  assert.equal(Number(pool.users.find((u) => u.id === 'u1')?.auth_epoch ?? 0), 1, '重设必须把 auth_epoch +1');
 
   // 拿着 consume 之前读到的旧 epoch 去建会话 ⇒ 认证状态已变 ⇒ 条件 INSERT 命中 0 行 ⇒ 返回 null（不抛）。
   const sessionsBefore = pool.sessions.length;
-  const session = await auth.createSession(pool, 'u1', { ip: '203.0.113.9', expectedAuthEpoch });
+  const session = await auth.createSession(pool, 'u1', { ip: '203.0.113.9', expectedAuthEpoch, expectedAuthPolicyEpoch: 0 });
   assert.equal(session, null, 'auth_epoch 已变 ⇒ 会话不能签发（返回 null，不是抛错）');
   assert.equal(pool.sessions.length, sessionsBefore, '返回 null 时不得留下半截会话行');
   // GET /api/me 用那枚（从未签出来的）token ⇒ 认不到会话 ⇒ 401（findSessionUser 回 null）。
@@ -87,15 +87,16 @@ test('#1082 竞态单元：重设落在「pending 已消费、createSession 之�
     '没签出的会话不存在 ⇒ 拿任何 token 走读会话都是未认证');
 });
 
-test('#1082 对照（防假绿）：认证状态没变时同一 expectedAuthEpoch 能建出会话；不带参数行为逐字不变', async () => {
+test('#1082 对照（防假绿）：认证状态没变时同一 expectedAuthEpoch 能建出会话（两个版本号现在均必填）', async () => {
   const pool = new FakePool({ users: [await unitUser()] });
-  const expectedAuthEpoch = await auth.readAuthEpoch(pool, 'u1'); // 0
-  const s = await auth.createSession(pool, 'u1', { ip: 'x', expectedAuthEpoch });
+  const expectedAuthEpoch = Number(pool.users.find((u) => u.id === 'u1')?.auth_epoch ?? 0); // 0
+  const s = await auth.createSession(pool, 'u1', { ip: 'x', expectedAuthEpoch, expectedAuthPolicyEpoch: 0 });
   assert.ok(s && typeof s.token === 'string' && s.token.length > 0, 'epoch 没变 ⇒ 条件插入应命中 ⇒ 会话签发');
   assert.equal(pool.sessions.length, 1, '对照用例必须真的插进会话（否则上面那条 null 是假绿）');
-  // 不带 expectedAuthEpoch：走逐字不变的 VALUES 分支（既有内部签发会话的调用点）。
-  const s2 = await auth.createSession(pool, 'u1', { ip: 'x' });
-  assert.ok(s2 && s2.token, '不带 epoch 参数仍应签发会话');
+  // #1219 片 3a：「不带 expectedAuthEpoch」的 VALUES 裸插旧分支已删（两个版本号现在均必填）——
+  //   这里改传该用户当刻的两个版本（都还是 0），走的仍是一条带谓词的条件 INSERT。
+  const s2 = await auth.createSession(pool, 'u1', { ip: 'x', expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
+  assert.ok(s2 && s2.token, '两个版本号都对得上 ⇒ 照样签发会话');
 });
 
 // ---- HTTP 级夹具：把「重设」注入到登录 consume 与 createSession 之间（正是 issue 里的窗口）----
@@ -308,15 +309,16 @@ test('#1087#1（单元）口令直通：口令验证之后才落库的重设 ⇒
   assert.equal(pool.users[0].auth_epoch, 1, '重设把版本号抬到 1');
 
   // ③ 拿①带回来的那一版建会话 ⇒ 条件插入命中 0 行 ⇒ null ⇒ 会话一行都没多出来。
-  assert.equal(await auth.createSession(pool, 'u1', { expectedAuthEpoch: result.authEpoch }), null,
+  assert.equal(await auth.createSession(pool, 'u1', { expectedAuthEpoch: result.authEpoch, expectedAuthPolicyEpoch: result.authPolicyEpoch }), null,
     '基于旧口令证明的这次登录必须签不出会话');
   assert.equal(pool.sessions.length, 0, '不许留下任何会话行');
 
-  // ④ 反面对照（钉住「不许改回现读」）：#1082 那版是在建会话前 readAuthEpoch 现读的 —— 现读拿到的是
+  // ④ 反面对照（钉住「不许改回现读」）：#1082 那版是在建会话前现读 epoch 的 —— 现读拿到的是
   //    重设后的新版，条件插入照过 ⇒ 坏会话照样签出。这一行就是本单阻断项 #1 的根因证据。
-  const nowRead = await auth.readAuthEpoch(pool, 'u1');
+  //    （#1219 片 3a 起 `readAuthEpoch` 已删，这里直接从库里读那一版，语义不变。）
+  const nowRead = Number(pool.users.find((u) => u.id === 'u1')?.auth_epoch ?? 0);
   assert.equal(nowRead, 1, '现读 = 新版（正是问题所在）');
-  const bad = await auth.createSession(pool, 'u1', { expectedAuthEpoch: nowRead });
+  const bad = await auth.createSession(pool, 'u1', { expectedAuthEpoch: nowRead, expectedAuthPolicyEpoch: 0 });
   assert.ok(bad, '现读那一版会插得进去 ⇒ 证明现读必须换成携带');
 });
 
@@ -385,7 +387,7 @@ test('#1087#2 三条口令变更路径一把尺子：都 bump auth_epoch 且都�
     {
       name: 'admin.changeOwnPassword（自助改密：POST /api/me/password）',
       run: async ({ pool, user }) => {
-        const cur = await auth.createSession(pool, user.id, { expectedAuthEpoch: user.auth_epoch });
+        const cur = await auth.createSession(pool, user.id, { expectedAuthEpoch: user.auth_epoch, expectedAuthPolicyEpoch: user.auth_policy_epoch ?? 0 });
         const r = await admin.changeOwnPassword(pool, user.id, PASSWORD, 'self-chosen-pw', {
           currentSessionId: pool.sessions.find((x) => x.token_hash === cur.tokenHash).id,
         });
@@ -400,7 +402,7 @@ test('#1087#2 三条口令变更路径一把尺子：都 bump auth_epoch 且都�
     const user = pool.users[0];
     // 攻击者手上那枚「已过第一步、还没走完二因素」的 pending：它**还没被消费**，所以 bump 之外必须
     // 有一笔作废（#2 的事故现场）。
-    const attacker = await auth.createPendingToken(pool, user.id, { authEpoch: 3, ttlSeconds: 120, now: new Date() });
+    const attacker = await auth.createPendingToken(pool, user.id, { authEpoch: 3, authPolicyEpoch: 0, ttlSeconds: 120, now: new Date() });
     assert.equal(pool.pending[0].used_at, null, '起手：pending 未消费');
 
     await c.run({ pool, user });
@@ -437,7 +439,7 @@ test('#1087#2（HTTP）管理员重设后，攻击者手上未完成的 pending 
 
 test('#1087#3（独立用例）会话行 auth_epoch 落后于账号 ⇒ findSessionUser 一律 null（写偏斜的正面防线）', async () => {
   const pool = new FakePool({ users: [{ ...(await unitUser()), auth_epoch: 0 }] });
-  const session = await auth.createSession(pool, 'u1', { expectedAuthEpoch: 0 });
+  const session = await auth.createSession(pool, 'u1', { expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   assert.ok(session, '正常签发');
   const row = pool.sessions.find((x) => x.token_hash === session.tokenHash);
   assert.equal(row.auth_epoch, 0, '会话行记下自己签出时的版本号（#3 的前提）');
@@ -454,7 +456,7 @@ test('#1087#3（独立用例）会话行 auth_epoch 落后于账号 ⇒ findSess
   row.auth_epoch = 1;
   assert.ok(await auth.findSessionUser(pool, session.token), '版本号对上就应正常读出');
   // 对照 ②：新签的会话（epoch=1）不受影响 ⇒ 这道闸不误伤正常登录。
-  assert.ok(await auth.createSession(pool, 'u1', { expectedAuthEpoch: 1 }), '新会话照旧能签');
+  assert.ok(await auth.createSession(pool, 'u1', { expectedAuthEpoch: 1, expectedAuthPolicyEpoch: 0 }), '新会话照旧能签');
 });
 
 test('#1087 两道闸都在（源码钉）：插入时的条件不许被读取时校验顶替', async () => {
@@ -465,6 +467,8 @@ test('#1087 两道闸都在（源码钉）：插入时的条件不许被读取�
     'createSession 的条件插入必须仍在，且把 $7 同时写进会话列');
   assert.match(src, /AND s\.auth_epoch = u\.auth_epoch/,
     'findSessionUser 的读取时版本校验必须仍在');
-  assert.match(src, /const currentAuthEpoch = await readAuthEpoch\(pool, userId\);/,
-    '不带 expectedAuthEpoch 的旧分支必须取用户当前值（写 0 会把老路径的会话自己踢下线）');
+  assert.doesNotMatch(src, /export async function readAuthEpoch/,
+    '#1219 片 3a：`readAuthEpoch` 不再导出（无校验的建会话旧分支已删，没有调用方了）');
+  assert.match(src, /AND u\.auth_policy_epoch = \$8/,
+    '#1214 / #1219 片 3a：两个版本号闸都在同一条条件 INSERT 里');
 });

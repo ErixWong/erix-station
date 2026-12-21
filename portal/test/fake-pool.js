@@ -226,17 +226,6 @@ export class FakePool {
       return { rows: u ? [{ '?column?': 1 }] : [] };
     }
 
-    // #1082 `readAuthEpoch`：登录路径在建会话前读认证版本号。**刻意用「只读一列」的窄形状**
-    //   （含 SELECT auth_epoch）——它含 `FROM users WHERE id` 但不含 must_change_password / totp_secret，
-    //   本不会被下面 loadActiveUser / verifyTotp 两条分支接走；显式前置只为免日后加列时误撞。
-    // ⚠ #1087：必须锁死**开头是 SELECT**。`createPendingToken` 不带 authEpoch 时那条 INSERT 的值位
-    //   是个 `(SELECT auth_epoch FROM users WHERE id = $1)` 子查询，按 `includes` 会被这条误接走
-    //   ⇒ pending 行根本没插进去（表现为 `pool.pending.length === 0`）。
-    if (sql.trimStart().startsWith('SELECT auth_epoch FROM users WHERE id')) {
-      const u = this.users.find((x) => x.id === params[0]);
-      return { rows: u ? [{ auth_epoch: Number(u.auth_epoch ?? 0) }] : [] };
-    }
-
     // loadActiveUser（#449 邮箱码第二步发会话）：按 id 查活跃用户，按 SQL 的列清单回列。
     if (sql.includes('FROM users WHERE id') && sql.includes('must_change_password') && !sql.includes('totp_secret')) {
       const userId = params[0];
@@ -311,12 +300,20 @@ export class FakePool {
     }
 
     // findPendingUser：非消费读取（过期/已用拒绝）
-    if (sql.includes('SELECT user_id FROM login_pending')) {
+    // #1219 片 3a：返回形状扩成 `{ userId, authPolicyEpoch }`——SQL 里写了 `auth_policy_epoch` 才回这一列
+    //   （产品漏选列 ⇒ 恒 undefined ⇒ `Number(?? 0)` 归 0 ⇒ 「发码前校验策略版本」的用例会红）。
+    if (sql.includes('FROM login_pending') && sql.includes('SELECT user_id')) {
       const [tokenHash, now] = params;
       const p = this.pending.find(
         (x) => x.token_hash === tokenHash && x.used_at === null && new Date(x.expires_at) > new Date(now),
       );
-      return { rows: p ? [{ user_id: p.user_id }] : [] };
+      if (!p) return { rows: [] };
+      return {
+        rows: [{
+          user_id: p.user_id,
+          ...(sql.includes('auth_policy_epoch') ? { auth_policy_epoch: Number(p.auth_policy_epoch ?? 0) } : {}),
+        }],
+      };
     }
 
     // #1034 #3：重设口令事务里作废该用户全部**未消费**的待决登录（按 `user_id` 命中，非 token_hash）。
@@ -400,7 +397,8 @@ export class FakePool {
       return { rows: [] };
     }
 
-    // #1082 `createSession` 的**条件插入**（带 expectedAuthEpoch）：一条 INSERT…SELECT，谓词命中才插。
+    // #1082 `createSession` 的**条件插入**：一条 INSERT…SELECT，谓词命中才插。
+    //   #1219 片 3a：产品侧只剩这一条（两个版本号均必填，不再有 VALUES 裸插的旧分支），这里是唯一的建会话分支。
     //   「按 SQL 说的做」：只有当 SQL 真的写了 `u.auth_epoch = $7` 才据此判命中；产品若把这半句删了
     //   （变异验证），这里就无条件插 ⇒ rowCount:1 ⇒ createSession 返回会话而非 null ⇒ 竞态用例转红。
     if (sql.includes('INSERT INTO login_sessions') && sql.includes('FROM users u')) {
@@ -429,25 +427,6 @@ export class FakePool {
         return { rows: [{ id: s.id }], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
-    }
-
-    // createSession
-    if (sql.includes('INSERT INTO login_sessions')) {
-      const [userId, tokenHash, createdAt, expiresAt, , , authEpoch] = params;
-      const s = {
-        id: 's' + (this.sessions.length + 1),
-        user_id: userId,
-        token_hash: tokenHash,
-        created_at: createdAt,
-        expires_at: expiresAt,
-        last_seen_at: createdAt,
-        revoked_at: null,
-        // #1087：不带 expectedAuthEpoch 的旧分支也要落版本号（产品从 `readAuthEpoch` 读当前值后作为 `$7` 传入）。
-        //   漏传/漏列 ⇒ 会话带 0 ⇒ 读取时被版本校验拒 ⇒「老路径建出的会话自己被踢」这类回归在单测里看得见。
-        ...(/INSERT INTO login_sessions \([^)]*\bauth_epoch\b/i.test(sql) ? { auth_epoch: Number(authEpoch ?? 0) } : {}),
-      };
-      this.sessions.push(s);
-      return { rows: [] };
     }
 
     // findSessionUser：过期 + 吊销 + 用户 active 全真校验

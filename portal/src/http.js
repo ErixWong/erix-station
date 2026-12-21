@@ -5390,8 +5390,8 @@ async function handleLoginStep1(req, res, ctx) {
   if (required.length === 1 && required[0] === 'password') {
     // #677 P2a：会话 TTL 热读（口径与 `/api/me` 那一处逐字相同：DB > env > 默认，5s 缓存）。
     const ttlSeconds = await runtimeSettings.readSessionTtlSeconds({ pool, config, log: ctx.log });
-    // #1087 阻断项 #1：期望版本号取**口令验证那一刻**从同一行读到的 `result.authEpoch`，**不再**在建会话前
-    // 现读一次（`readAuthEpoch`）：现读会把落在「口令验过 → 读 epoch」之间的重设当成新版 ⇒ 条件插入照过
+    // #1087 阻断项 #1：期望版本号取**口令验证那一刻**从同一行读到的 `result.authEpoch`，**不许**在建会话前
+    // 现读一次（#1219 片 3a 起 `readAuthEpoch` 已删）：现读会把落在「口令验过 → 读 epoch」之间的重设当成新版 ⇒ 条件插入照过
     // ⇒ 签出基于旧口令证明的会话。本路径无 pending，口令步那一行就是凭据验证现场。
     // #1214：策略版本（`authPolicyEpoch`）走同一条条件 INSERT，两步之间管理员改了勾选 ⇒ 命不中 0 行。
     const session = await auth.createSession(pool, result.user.id, {
@@ -5583,8 +5583,10 @@ async function createLoginPending(ctx, { user, ip, userAgent, required, authEpoc
  * 返回：
  *   · `{ verifyFailed: true, verifyResult }`（因素本身没过；调用方记限流/审计并回 401）
  *   · `{ expired: true }`（pending 无效 / 策略变了 / 账号没了 / 死配置 —— 一律 401 pending_expired）
- *   · `{ covered: false, required, verified, email }`（还没过齐 ⇒ 回 pending 响应）
- *   · `{ covered: true, required, verified, email, consumed }`（齐了 ⇒ 建会话）
+ *   · `{ covered: false, required, verified, email, passwordless }`（还没过齐 ⇒ 回 pending 响应）
+ *   · `{ covered: true, required, verified, email, consumed, passwordless }`（齐了 ⇒ 建会话）
+ *
+ * `passwordless` 取自 `requiredFactors(state).passwordless`（#1219 片 3a：审计 `passwordless` 位的单一口径）。
  */
 async function finalizeSecondFactor(pool, { pendingToken, userId, factor, verify }) {
   const client = await pool.connect();
@@ -5610,7 +5612,11 @@ async function finalizeSecondFactor(pool, { pendingToken, userId, factor, verify
       await client.query('ROLLBACK');
       return { expired: true };
     }
-    const required = loginEmailCode.requiredFactors(state).factors;
+    // #1219 片 3a：`passwordless` 的**单一来源**就是这个纯函数的返回值（与 `factors` 同一份判据）。
+    //   调用方（两处 `auditLoginSuccess`）不再自己写一份「required 里没有 password」的重复判定。
+    const policy = loginEmailCode.requiredFactors(state);
+    const required = policy.factors;
+    const { passwordless } = policy;
     if (required.length === 0) {
       await client.query('ROLLBACK');
       return { expired: true };
@@ -5618,7 +5624,7 @@ async function finalizeSecondFactor(pool, { pendingToken, userId, factor, verify
     const verified = recorded.verifiedFactors;
     if (!required.every((f) => verified.includes(f))) {
       await client.query('COMMIT');
-      return { covered: false, required, verified, email: state.email };
+      return { covered: false, required, verified, email: state.email, passwordless };
     }
     const consumed = await auth.consumePendingToken(client, pendingToken);
     if (!consumed) {
@@ -5626,7 +5632,7 @@ async function finalizeSecondFactor(pool, { pendingToken, userId, factor, verify
       return { expired: true };
     }
     await client.query('COMMIT');
-    return { covered: true, required, verified, email: state.email, consumed };
+    return { covered: true, required, verified, email: state.email, consumed, passwordless };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;
@@ -5720,7 +5726,10 @@ async function handleLoginEmailCode(req, res, ctx) {
 
   const ip = clientIp(req);
   // 非消费读取（码错可重试，不烧 pending）；成功才原子消费。
-  const userId = await auth.findPendingUser(pool, pendingToken);
+  // #1219 片 3a：`findPendingUser` 返回 `{ userId, authPolicyEpoch }`（本步只用 userId，策略版本闸在
+  //   `finalizeSecondFactor` 事务里用当刻事实校）。
+  const pendingUser = await auth.findPendingUser(pool, pendingToken);
+  const userId = pendingUser?.userId ?? null;
   if (!userId) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
@@ -5814,7 +5823,7 @@ async function handleLoginEmailCode(req, res, ctx) {
     // 顺序按 `required` 的固定顺序（`['password','email_code','totp']`）归一：
     // `verified` 是**追加顺序**（谁先过谁在前），审计里要的是稳定的集合形状。
     factors: finalize.required.filter((f) => finalize.verified.includes(f)),
-    passwordless: !finalize.required.includes('password'),
+    passwordless: finalize.passwordless,
   });
   // 片 D：邮件码第二因素成功 ⇒ 清去重键（用 DB 的 login，与该步失败时解析出的 login 同形）。
   loginAudit.resetLoginFailure(loaded.user.login, ip);
@@ -5843,9 +5852,28 @@ async function handleLoginEmailCodeResend(req, res, ctx) {
   }
 
   const ip = clientIp(req);
-  const userId = await auth.findPendingUser(pool, pendingToken);
-  if (!userId) {
+  // #1219 片 3a：`findPendingUser` 返回 `{ userId, authPolicyEpoch }`——重发这一步现在要与第二/三步同口径
+  //   （把「这枚 pending 行携带的策略版本」读出来再与当刻对账）。
+  const pendingUser = await auth.findPendingUser(pool, pendingToken);
+  if (!pendingUser) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
+  const { userId } = pendingUser;
+
+  // #1219 片 3a 前置闸（发码**之前**，口径与 `finalizeSecondFactor` 逐字一致）：
+  //   ① 账号没了/停了、② pending 行携带的策略版本与当刻对不上 ⇒ 401 pending_expired
+  //     （那一半登录已被旧策略判过，不许可靠重发续命）；
+  //   ③ 当刻的 `required` 里没有 `email_code` ⇒ 400 validation_failed（不新增错误码）：
+  //     策略已经不需要邮箱验证码了，再发一封只会把用户往死路上引。
+  const state = await auth.loadLoginPolicyState(pool, userId);
+  if (!state) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
+  if (Number(pendingUser.authPolicyEpoch ?? 0) !== Number(state.authPolicyEpoch ?? 0)) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
+  if (!loginEmailCode.requiredFactors(state).factors.includes('email_code')) {
+    throw new HttpError(400, 'validation_failed', '这次登录不需要邮箱验证码', { en: 'this login does not require an email verification code' });
   }
 
   // 按 IP 计发信频率（重发也计数：被当成邮件放大器时最先撞这条）。
@@ -5863,13 +5891,11 @@ async function handleLoginEmailCodeResend(req, res, ctx) {
   if (!loaded) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
+  // #1219 片 3a：上面的 `requiredFactors` 闸已保证当刻有邮箱（`email_code` = `mailOtpEnabled && 有邮箱`），
+  //   这里只是防御性兜底，而且归到同一个 400（不再抛 409 `email_not_registered`：那种「当刻有 email_code
+  //   需求却没有邮箱」的行是 DB 层面的意外，不是用户能自己修的状况）。
   if (!loaded.email) {
-    throw new HttpError(
-      409,
-      'email_not_registered',
-      '当前账号未登记邮箱，无法接收登录验证码；请联系管理员补录邮箱后再登录',
-      { en: 'The current account has no registered email address and cannot receive a login verification code; please contact an administrator to add one, then log in again', retryable: false },
-    );
+    throw new HttpError(400, 'validation_failed', '这次登录不需要邮箱验证码', { en: 'this login does not require an email verification code' });
   }
 
   const policy = emailCodePolicy(config);
@@ -6208,7 +6234,9 @@ async function handleLoginTotp(req, res, ctx) {
 
   // 非消费读取：TOTP 错误允许用同一 pending_token 重试（错误码不烧 token）；
   // 只有全部因素都过齐才原子消费（单次消费）。先解出用户，再按「账户 + IP」限流。
-  const userId = await auth.findPendingUser(pool, pendingToken);
+  // #1219 片 3a：`findPendingUser` 返回 `{ userId, authPolicyEpoch }`（本步只用 userId）。
+  const pendingUser = await auth.findPendingUser(pool, pendingToken);
+  const userId = pendingUser?.userId ?? null;
   if (!userId) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
@@ -6305,7 +6333,7 @@ async function handleLoginTotp(req, res, ctx) {
     // 顺序按 `required` 的固定顺序（`['password','email_code','totp']`）归一：
     // `verified` 是**追加顺序**（谁先过谁在前），审计里要的是稳定的集合形状。
     factors: finalize.required.filter((f) => finalize.verified.includes(f)),
-    passwordless: !finalize.required.includes('password'),
+    passwordless: finalize.passwordless,
   });
   // 片 D：TOTP 第二因素成功 ⇒ 清去重键（用 DB 的 login，与该步失败时解析的 login 同形）。
   loginAudit.resetLoginFailure(loaded.user.login, ip);

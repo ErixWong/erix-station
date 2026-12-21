@@ -427,7 +427,7 @@ test('W-3d 反例·登录本身不许动活动位（它允许比 last_login_at �
     async connect() { return { query: (sql, params) => this.query(sql, params), release() {} }; },
   };
 
-  const { tokenHash } = await auth.createSession(pool, USER_ID, { ip: '10.0.0.1', userAgent: 'pytest' });
+  const { tokenHash } = await auth.createSession(pool, USER_ID, { ip: '10.0.0.1', userAgent: 'pytest', expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   assert.ok(tokenHash, '登录会话真的建了（写的是 login_sessions）');
   assert.ok(pool.journal.some((s) => s.startsWith('INSERT INTO login_sessions')), '写的是登录会话，不是活动位');
   assert.equal(world.writes.length, 0, '登录本身**不算**活动（工单契约：不算登录）');

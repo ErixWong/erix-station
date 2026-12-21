@@ -7,8 +7,10 @@ import * as totp from '../src/totp.js';
 import { FakePool } from './fake-pool.js';
 
 test('createSession 只存 token_hash，DB 里查不到原文', async () => {
-  const pool = new FakePool();
-  const { token, tokenHash } = await auth.createSession(pool, 'user-1', { ttlSeconds: 604800 });
+  // #1219 片 3a：会话只能建在“已校验的版本号”上（单条条件 INSERT + 必须命中 users 行），
+  // 所以这里得先有一个用户（版本号都还是 0）。
+  const pool = new FakePool({ users: [{ id: 'user-1', login: 'user1', status: 'active' }] });
+  const { token, tokenHash } = await auth.createSession(pool, 'user-1', { ttlSeconds: 604800, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   assert.ok(token);
   assert.equal(pool.sessions.length, 1);
   assert.equal(pool.sessions[0].token_hash, tokenHash);
@@ -84,13 +86,13 @@ test('authenticate：用户不存在也跑 dummy scrypt（防用户枚举），�
 test('createPendingToken 只存 hash；consumePendingToken 单次消费、过期拒绝', async () => {
   const pool = new FakePool({ users: [{ id: 'u1' }] });
   const t0 = new Date('2026-01-01T00:00:00Z');
-  const { token, tokenHash } = await auth.createPendingToken(pool, 'u1', { ttlSeconds: 120, now: t0 });
+  const { token, tokenHash } = await auth.createPendingToken(pool, 'u1', { ttlSeconds: 120, now: t0, authEpoch: 0, authPolicyEpoch: 0 });
   assert.equal(pool.pending.length, 1);
   assert.equal(pool.pending[0].token_hash, tokenHash);
   assert.ok(!JSON.stringify(pool.pending).includes(token)); // 不存原文
 
-  // 非消费读取可重复拿到 user
-  assert.equal(await auth.findPendingUser(pool, token, { now: new Date(t0.getTime() + 1000) }), 'u1');
+  // 非消费读取可重复拿到 user（#1219 片 3a：返回形状扩成 `{ userId, authPolicyEpoch }`）
+  assert.deepEqual(await auth.findPendingUser(pool, token, { now: new Date(t0.getTime() + 1000) }), { userId: 'u1', authPolicyEpoch: 0 });
 
   const consumed = await auth.consumePendingToken(pool, token, { now: new Date(t0.getTime() + 1000) });
   // #1087 阻断项 #1：返回形状由 `userId` 改为 `{ userId, authEpoch }`——二因素第二步要用**第一步那一刻**的
@@ -106,7 +108,7 @@ test('createPendingToken 只存 hash；consumePendingToken 单次消费、过期
 test('consumePendingToken：过期 → null', async () => {
   const pool = new FakePool({ users: [{ id: 'u1' }] });
   const t0 = new Date('2026-01-01T00:00:00Z');
-  const { token } = await auth.createPendingToken(pool, 'u1', { ttlSeconds: 120, now: t0 });
+  const { token } = await auth.createPendingToken(pool, 'u1', { ttlSeconds: 120, now: t0, authEpoch: 0, authPolicyEpoch: 0 });
   const userId = await auth.consumePendingToken(pool, token, { now: new Date(t0.getTime() + 121 * 1000) });
   assert.equal(userId, null);
 });
@@ -116,7 +118,7 @@ test('#1087 pending 携带口令那一刻的 auth_epoch：consumePendingToken �
   // 账号已被重设过两次口令（auth_epoch=7）；第一步口令验证时读到 7。
   const pool = new FakePool({ users: [{ id: 'u1', login: 'alice', status: 'active', auth_epoch: 7 }] });
   const t0 = new Date('2026-01-01T00:00:00Z');
-  const { token } = await auth.createPendingToken(pool, 'u1', { ttlSeconds: 120, now: t0, authEpoch: 7 });
+  const { token } = await auth.createPendingToken(pool, 'u1', { ttlSeconds: 120, now: t0, authEpoch: 7, authPolicyEpoch: 0 });
   assert.equal(pool.pending[0].auth_epoch, 7, 'pending 行落下了第一步那一刻的版本号（#1 的携带）');
 
   // 第一步之后口令又被重设（现库 auth_epoch=9）：消费带回的仍必须是**旧的那一版 7**。
@@ -126,7 +128,7 @@ test('#1087 pending 携带口令那一刻的 auth_epoch：consumePendingToken �
     '带回的是携带的那一版，不是库里的当前版（#1214 片 1a 又 additive 带出 verifiedFactors / authPolicyEpoch）');
 
   // 拿它去建会话 ⇒ 条件插入按 7 比对、库里已是 9 ⇒ 插不进去（会话不签发）。
-  assert.equal(await auth.createSession(pool, 'u1', { expectedAuthEpoch: consumed.authEpoch, now: t0 }), null,
+  assert.equal(await auth.createSession(pool, 'u1', { expectedAuthEpoch: consumed.authEpoch, expectedAuthPolicyEpoch: consumed.authPolicyEpoch, now: t0 }), null,
     '凭据验证后口令又被重设 ⇒ 不得签出会话');
 });
 
@@ -134,7 +136,7 @@ test('findSessionUser：过期与吊销都拒绝（真校验，不再假覆盖�
   const user = { id: 'u1', login: 'alice', display_name: 'Alice', role: 'admin', fde_name: null, auth_source: 'local', status: 'active' };
   const pool = new FakePool({ users: [user] });
   const t0 = new Date('2026-01-01T00:00:00Z');
-  const { token } = await auth.createSession(pool, 'u1', { ttlSeconds: 100, now: t0 });
+  const { token } = await auth.createSession(pool, 'u1', { ttlSeconds: 100, now: t0, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
 
   // 未过期 → 找到
   assert.ok(await auth.findSessionUser(pool, token, { now: new Date(t0.getTime() + 50 * 1000) }));
@@ -142,7 +144,7 @@ test('findSessionUser：过期与吊销都拒绝（真校验，不再假覆盖�
   assert.equal(await auth.findSessionUser(pool, token, { now: new Date(t0.getTime() + 101 * 1000) }), null);
 
   // 吊销 → null
-  const { token: token2 } = await auth.createSession(pool, 'u1', { ttlSeconds: 100, now: t0 });
+  const { token: token2 } = await auth.createSession(pool, 'u1', { ttlSeconds: 100, now: t0, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   await auth.revokeSession(pool, token2);
   assert.equal(await auth.findSessionUser(pool, token2, { now: t0 }), null);
 });
@@ -151,7 +153,7 @@ test('renewSession：距上次续期超阈值才写库并返回新 expires_at；
   const user = { id: 'u1', login: 'alice', display_name: 'Alice', role: 'admin', fde_name: null, auth_source: 'local', status: 'active' };
   const pool = new FakePool({ users: [user] });
   const t0 = new Date('2026-01-01T00:00:00Z');
-  const { token } = await auth.createSession(pool, 'u1', { ttlSeconds: 100, now: t0 });
+  const { token } = await auth.createSession(pool, 'u1', { ttlSeconds: 100, now: t0, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   const found = await auth.findSessionUser(pool, token, { now: t0 });
   const sessionId = found.session.id;
 
@@ -169,7 +171,7 @@ test('renewSession：连续多次活动请求 expires_at 持续前移，last_see
   const user = { id: 'u1', login: 'alice', display_name: 'Alice', role: 'admin', fde_name: null, auth_source: 'local', status: 'active' };
   const pool = new FakePool({ users: [user] });
   const t0 = new Date('2026-01-01T00:00:00Z');
-  const { token } = await auth.createSession(pool, 'u1', { ttlSeconds: 100, now: t0 });
+  const { token } = await auth.createSession(pool, 'u1', { ttlSeconds: 100, now: t0, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   const found = await auth.findSessionUser(pool, token, { now: t0 });
   const sessionId = found.session.id;
   const interval = 60 * 60 * 1000;

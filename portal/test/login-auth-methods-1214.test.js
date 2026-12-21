@@ -193,22 +193,22 @@ test('authenticate：password_login_enabled 非布尔/为 null ⇒ 仍按「没�
 // ---------------------------------------------------------------------------
 // E. createPendingToken / consumePendingToken：`auth_policy_epoch` 与 `verified_factors` 的携带
 // ---------------------------------------------------------------------------
-test('createPendingToken：给了 authPolicyEpoch 就写进 pending 行；没给就按用户当前值（与 auth_epoch 同一口径）', async () => {
+test('createPendingToken：两个版本号均由参数携带（必填，参数槽固定 $7/$8）', async () => {
   const user = userRow({ auth_epoch: 2, auth_policy_epoch: 9 });
   const pool = new FakePool({ users: [user] });
-  // ① 给了：落参数值（不是用户当下的 9）
+  // 落的是参数值（不是用户当下的 9）
   const a = await auth.createPendingToken(pool, USER_ID, { authEpoch: 2, authPolicyEpoch: 1 });
-  assert.equal(pool.pending[0].auth_epoch, 2, 'auth_epoch 照旧由参数携带');
+  assert.equal(pool.pending[0].auth_epoch, 2, 'auth_epoch 由参数携带');
   assert.equal(pool.pending[0].auth_policy_epoch, 1, 'auth_policy_epoch 由参数携带（第一步读到的那一版）');
   assert.equal(a.tokenHash.length > 0, true);
-  // ② 没给：回退成子查询（现读用户当前值）——既有调用点行为不变
-  await auth.createPendingToken(pool, USER_ID, {});
-  assert.equal(pool.pending[1].auth_epoch, 2, '没给 authEpoch ⇒ 子查询取用户当前值');
-  assert.equal(pool.pending[1].auth_policy_epoch, 9, '没给 authPolicyEpoch ⇒ 子查询取用户当前值');
-  // ③ 只给 policy 不给 epoch：两个版本号各自独立决定「参数还是子查询」，且参数编号不能错位
-  await auth.createPendingToken(pool, USER_ID, { authPolicyEpoch: 6 });
-  assert.equal(pool.pending[2].auth_epoch, 2, 'epoch 走子查询');
-  assert.equal(pool.pending[2].auth_policy_epoch, 6, 'policy 走参数 $7（编号接在 $6 之后，不能跳号）');
+  // #1219 片 3a：缺任一版本号即抛——「回退成 SQL 现读子查询」的旧分支已删（那等于把重设窗口又开回来）
+  await assert.rejects(() => auth.createPendingToken(pool, USER_ID, {}),
+    /authEpoch 与 authPolicyEpoch 均为必填/);
+  await assert.rejects(() => auth.createPendingToken(pool, USER_ID, { authPolicyEpoch: 6 }),
+    /authEpoch 与 authPolicyEpoch 均为必填/);
+  await assert.rejects(() => auth.createPendingToken(pool, USER_ID, { authEpoch: 3 }),
+    /authEpoch 与 authPolicyEpoch 均为必填/);
+  assert.equal(pool.pending.length, 1, '抛错时不得留下半截 pending 行');
 });
 
 test('consumePendingToken：additive 带出 verifiedFactors（数组）与 authPolicyEpoch', async () => {
@@ -249,12 +249,12 @@ test('recordVerifiedFactor：合并、去重、按追加顺序；返回 user_id/
 test('recordVerifiedFactor：过期 / 已消费 / 不存在的 token ⇒ null（且不改库）', async () => {
   const pool = new FakePool({ users: [userRow()] });
   // 过期：ttl 为负 ⇒ expires_at 在过去
-  const expired = await auth.createPendingToken(pool, USER_ID, { ttlSeconds: -1 });
+  const expired = await auth.createPendingToken(pool, USER_ID, { ttlSeconds: -1, authEpoch: 0, authPolicyEpoch: 0 });
   assert.equal(await auth.recordVerifiedFactor(pool, expired.tokenHash, 'password'), null, '过期 ⇒ null');
   assert.equal(pool.pending[0].verified_factors ?? '', '', '过期行不被改写');
 
   // 已消费
-  const live = await auth.createPendingToken(pool, USER_ID, {});
+  const live = await auth.createPendingToken(pool, USER_ID, { authEpoch: 0, authPolicyEpoch: 0 });
   assert.ok(await auth.consumePendingToken(pool, live.token), '起手：先正常消费掉');
   assert.equal(await auth.recordVerifiedFactor(pool, live.tokenHash, 'email_code'), null,
     '已消费（used_at 非 NULL）⇒ null');
@@ -268,7 +268,7 @@ test('recordVerifiedFactor：过期 / 已消费 / 不存在的 token ⇒ null（
 
 test('recordVerifiedFactor：factor 只收 [a-z_]+（带逗号的值会一行写出两个「已通过」，必须拦）', async () => {
   const pool = new FakePool({ users: [userRow()] });
-  const { tokenHash } = await auth.createPendingToken(pool, USER_ID, {});
+  const { tokenHash } = await auth.createPendingToken(pool, USER_ID, { authEpoch: 0, authPolicyEpoch: 0 });
   await assert.rejects(() => auth.recordVerifiedFactor(pool, tokenHash, 'password,totp'),
     /factor 必须是/, 'factor 里带逗号 ⇒ 抛（不静默写出一行两个因素）');
   await assert.rejects(() => auth.recordVerifiedFactor(pool, tokenHash, ''), /factor 必须是/, '空串 ⇒ 抛');
@@ -295,16 +295,13 @@ test('createSession：expectedAuthPolicyEpoch 对不上 ⇒ 返回 null 且不�
   assert.equal(pool.sessions.length, 1);
 });
 
-test('createSession：不传 expectedAuthPolicyEpoch ⇒ 行为逐字不变（策略版本号对不上也照旧签会话）', async () => {
-  // 用户当前 auth_policy_epoch = 5，这里既不传 policy 期望值，也就没有那道谓词。
+test('createSession：两个版本号均必填（缺任一即抛；旧的两条无校验分支已删）', async () => {
+  // #1219 片 3a：「只给 authEpoch」与「都不给（VALUES 裸插 + 现读当前版本号）」两条旧分支已删——
+  //   它们给的是**无校验**的发会话路径。现在缺任一版本号直接抛，且一枚会话都不许落。
   const pool = new FakePool({ users: [userRow({ auth_epoch: 1, auth_policy_epoch: 5 })] });
-  const ok = await auth.createSession(pool, USER_ID, { expectedAuthEpoch: 1 });
-  assert.ok(ok && ok.token, '不传 expectedAuthPolicyEpoch ⇒ 旧行为（只看 auth_epoch）');
-  assert.equal(pool.sessions.length, 1, '会话照建');
-
-  // 不带任何期望值的老分支：仍是 VALUES 裸插 + 现读当前版本号
-  const pool2 = new FakePool({ users: [userRow({ auth_epoch: 1, auth_policy_epoch: 5 })] });
-  const legacy = await auth.createSession(pool2, USER_ID, {});
-  assert.ok(legacy && legacy.token, '两个期望值都不给 ⇒ 走原来那条 VALUES 插入');
-  assert.equal(pool2.sessions[0].auth_epoch, 1, '老分支仍按当前 auth_epoch 落会话行的版本号');
+  await assert.rejects(() => auth.createSession(pool, USER_ID, { expectedAuthEpoch: 1 }),
+    /expectedAuthEpoch 与 expectedAuthPolicyEpoch 均为必填/);
+  await assert.rejects(() => auth.createSession(pool, USER_ID, {}),
+    /expectedAuthEpoch 与 expectedAuthPolicyEpoch 均为必填/);
+  assert.equal(pool.sessions.length, 0, '一次会话都不许落');
 });

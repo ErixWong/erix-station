@@ -310,8 +310,10 @@ test('#255① 同名 disabled 行重新激活也置 true（漏这条 = 离职回
 test('#255① 管理员重置口令置 true 并吊销全部现存会话（对照：本人改密保留当前会话）', async () => {
   const pool = new MustChangePool({ users: [ADMIN] });
   const user = await seedUser(pool, { login: 'dave', password: 'old-secret', fdeName: 'dave' });
-  const s1 = await auth.createSession(pool, user.id);
-  const s2 = await auth.createSession(pool, user.id);
+  // #1219 片 3a：两个版本号均必填 —— 传该用户当刻的值（起手都是 0）。
+  const epochs = { expectedAuthEpoch: Number(user.auth_epoch ?? 0), expectedAuthPolicyEpoch: Number(user.auth_policy_epoch ?? 0) };
+  const s1 = await auth.createSession(pool, user.id, epochs);
+  const s2 = await auth.createSession(pool, user.id, epochs);
   assert.equal(user.must_change_password, false, '起手：未被要求改密');
 
   await admin.resetUserPassword(pool, user.id, 'admin-chosen', { actorId: ADMIN.id });
@@ -369,7 +371,10 @@ async function setupSelfService({ mustChange = true } = {}) {
   });
   const s = await startServer({ pool });
   const current = await loginCookieFor({ ...s, login: 'erin', password: OLD_PW });
-  const other = await auth.createSession(pool, user.id);
+  // #1219 片 3a：两个版本号均必填 —— 传该用户当刻的值。
+  const other = await auth.createSession(pool, user.id, {
+    expectedAuthEpoch: Number(user.auth_epoch ?? 0), expectedAuthPolicyEpoch: Number(user.auth_policy_epoch ?? 0),
+  });
   return { pool, user, server: s.server, config: s.config, base: s.base, close: s.close,
     cookie: current.cookie, currentToken: current.token, otherToken: other.token };
 }

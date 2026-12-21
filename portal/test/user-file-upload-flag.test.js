@@ -347,7 +347,7 @@ test('A-6 四条 user DTO 路径的键集完全一致（同一夹具），且都
   assert.equal(p2.ok, true, 'TOTP 必须过');
   const p3 = await auth.loadActiveUser(pool, seed.id);
   assert.ok(p3);
-  const { token } = await auth.createSession(pool, seed.id, { ttlSeconds: 100, now });
+  const { token } = await auth.createSession(pool, seed.id, { ttlSeconds: 100, now, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   const p4 = await auth.findSessionUser(pool, token, { now });
   assert.ok(p4, '会话必须能读出用户');
 
@@ -374,7 +374,7 @@ test('A-6b 库里是 false 时四条路径都报 false（不是 undefined，也�
 
   const p1 = await auth.authenticate(pool, 'alice', 'secret-pass');
   const p3 = await auth.loadActiveUser(pool, seed.id);
-  const { token } = await auth.createSession(pool, seed.id, { ttlSeconds: 100, now });
+  const { token } = await auth.createSession(pool, seed.id, { ttlSeconds: 100, now, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   const p4 = await auth.findSessionUser(pool, token, { now });
 
   for (const [label, dto] of [['authenticate', p1.user], ['loadActiveUser', p3.user],
@@ -390,7 +390,7 @@ test('A-6c 库里给 \'f\'（pg 文本形状）时四条路径都收成 false', 
   const now = new Date('2026-01-01T00:00:00Z');
   const p1 = await auth.authenticate(pool, 'alice', 'secret-pass');
   const p3 = await auth.loadActiveUser(pool, seed.id);
-  const { token } = await auth.createSession(pool, seed.id, { ttlSeconds: 100, now });
+  const { token } = await auth.createSession(pool, seed.id, { ttlSeconds: 100, now, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
   const p4 = await auth.findSessionUser(pool, token, { now });
   for (const [label, dto] of [['authenticate', p1.user], ['loadActiveUser', p3.user],
     ['findSessionUser', p4.user]]) {

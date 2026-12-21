@@ -298,7 +298,7 @@ test('T-5b 没绑 TOTP 也允许写这一位（无害，且省一次往返）', 
 // T-6：登录侧的两条读取路径
 // ---------------------------------------------------------------------------
 
-test('T-6 authenticate 与 loadActiveUser 都把这一位带出去；缺键按 true', async () => {
+test('T-6 authenticate 把这一位带出去；缺键按 true（loadActiveUser 的投影已删，见下）', async () => {
   const off = userRow({ totp_login_enabled: false });
   const pool = new FakePool({ users: [off] });
   const viaLogin = await auth.authenticate(pool, off.login, 'wrong-password-just-for-shape');
@@ -311,9 +311,14 @@ test('T-6 authenticate 与 loadActiveUser 都把这一位带出去；缺键按 t
   assert.equal(authenticated.totpLoginEnabled, false,
     'authenticate 的 SELECT 漏这一列 ⇒ 这里会是 true ⇒ 「关掉」在登录路径上根本不生效');
 
+  // #1219 片 3a：`loadActiveUser` 不再投影这一位——合取模型下第二步的 `required` 由
+  //   `loadLoginPolicyState`（`auth.js`，SELECT 里显式选 totp_login_enabled）在事务里用当刻事实重算，
+  //   审计里也只有「过了哪几项」。这里钉住那个**唯一**的策略事实来源仍读得到「关掉」。
+  const state = await auth.loadLoginPolicyState(pool2, okUser.id);
+  assert.equal(state.totpLoginEnabled, false,
+    '第二步/重发读的是 loadLoginPolicyState ⇒ 漏选这一列就是「关掉」在登录路径上不生效');
   const loaded = await auth.loadActiveUser(pool2, okUser.id);
-  assert.equal(loaded.totpLoginEnabled, false,
-    '第二步（邮箱码）与重发路径读的是这一条 ⇒ 漏一处就是「第一步判对了、审计说胡话」');
+  assert.equal('totpLoginEnabled' in loaded, false, 'loadActiveUser 不再带这一位（单一来源已收归 loadLoginPolicyState）');
 
   // 缺键（旧后端 / 旧形状的 users 行）⇒ 两侧都按 true，绝不打回口令直通
   const legacy = { ...userRow(), password_hash: await passwordHash() };
@@ -321,5 +326,6 @@ test('T-6 authenticate 与 loadActiveUser 都把这一位带出去；缺键按 t
   const pool3 = new FakePool({ users: [legacy] });
   assert.equal((await auth.authenticate(pool3, legacy.login, PASSWORD)).totpLoginEnabled, true,
     '缺键 = 没人关过 ⇒ true（`=== true` 会把所有人打成「只剩口令」）');
-  assert.equal((await auth.loadActiveUser(pool3, legacy.id)).totpLoginEnabled, true);
+  assert.equal((await auth.loadLoginPolicyState(pool3, legacy.id)).totpLoginEnabled, true,
+    '缺键同样按 true（列默认 true = 没被谁关掉过）');
 });
