@@ -971,10 +971,17 @@ test('#255④ TOTP 分支（第二步才发会话）同样带该字段；中间�
         body: JSON.stringify({ login, password: OLD_PW }),
       });
       const body1 = await step1.json();
-      assert.equal(body1.status, 'totp_required');
+      // #1214 片 1b：第一步状态一律 `pending`（`required`/`verified` 说清进度）。
+      assert.equal(body1.status, 'pending');
+      assert.deepEqual(body1.required, ['password', 'totp']);
+      assert.deepEqual(body1.verified, ['password']);
       assert.equal(step1.headers.get('set-cookie'), null, '第一步尚未登录，不发 cookie');
       // 中间响应**不加**这一位：此刻还没有会话，谈不上受限（口径写进 §2.2/§2.3）。
-      assert.deepEqual(Object.keys(body1).sort(), ['expires_in', 'pending_token', 'status']);
+      assert.deepEqual(
+        Object.keys(body1).sort(),
+        ['expires_in', 'pending_token', 'required', 'status', 'verified'],
+        'pending 响应不带 password_change_required（此刻无会话）',
+      );
 
       const step2 = await fetch(`${s.base}/api/auth/login/totp`, {
         method: 'POST', headers: { 'content-type': 'application/json' },

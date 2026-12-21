@@ -5276,14 +5276,30 @@ async function handleGetRunArtifact(req, res, ctx, runId) {
   fs.createReadStream(filePath).pipe(res);
 }
 
+/**
+ * #1214 片 1b：三开关**合取**的第一步（`POST /api/auth/login`，portal.md §2.2）。
+ *
+ * 要求集合 = `requiredFactors(...)` 的 factors（固定顺序 `['password','email_code','totp']`）——
+ * **勾选的每一项都必须通过**，不再有「TOTP 或邮箱码任选一条」的降级。
+ *
+ * 两条入口：
+ *   * `password` 非空 ⇒ 口令路径：口令通过后算 `required`；恰为 `['password']` ⇒ 直接建会话，
+ *     否则建 pending 并把「password 已过」记进 pending 行（`verified: ['password']`）。
+ *   * `password` 缺省或空串 ⇒ **免口令路径**（`password_login_enabled === false` 的账号）：
+ *     只允许用户面 host，失败一律 `401 invalid_credentials`。
+ *   * `required` 含 `email_code` 且邮件通道当下不可用 ⇒ `503 email_channel_unavailable`，**不降级**
+ *     （静默降级是安全洞：用户以为自己过了第二因素，其实只过了口令）。
+ *
+ * 懒发信：第一步**一封邮件都不发**（码由 `POST /api/auth/login/email-code/resend` 发）。
+ */
 async function handleLoginStep1(req, res, ctx) {
   const { pool, config } = ctx;
   requireJson(req);
   const body = await readJsonBody(req);
   const login = typeof body.login === 'string' ? body.login.trim() : '';
   const password = typeof body.password === 'string' ? body.password : '';
-  if (!login || !password) {
-    throw new HttpError(400, 'validation_failed', 'login 与 password 均为必填', { en: 'Both login and password are required' });
+  if (!login) {
+    throw new HttpError(400, 'validation_failed', 'login 为必填', { en: 'login is required' });
   }
   // #677 Tier 2A：两个长度上限是热读旋钮 ⇒ 本请求各现读一次并复用（不进循环、不读两遍）。
   const maxLoginLength = await runtimeSettings.readMaxLoginLength({ pool, config, log: ctx.log });
@@ -5300,6 +5316,7 @@ async function handleLoginStep1(req, res, ctx) {
   const ip = clientIp(req);
   // 限流键里的 login 用 JS toLowerCase() 归一：这是**近似归一**——限流在查库前构造，拿不到 PG 的
   // lower()；身份判定仍以 SQL 侧 lower() 为准（auth.js 走 lower(login)=lower($1)）。别以为限流键与身份匹配同键。
+  // #1214 片 1b：免口令路径与口令路径共用**同一把闸、同一个键**（换条路就重置计数 = 送一把爆破闸）。
   const rlKey = `login:${ip}:${login.toLowerCase()}`;
   const check = ctx.loginLimiter.check(rlKey);
   if (!check.allowed) {
@@ -5310,6 +5327,11 @@ async function handleLoginStep1(req, res, ctx) {
       retryable: true,
       headers: { 'Retry-After': String(check.retryAfterSeconds) },
     });
+  }
+
+  // ---- 免口令路径（`password` 缺省或空串）----
+  if (password === '') {
+    return handlePasswordlessLoginStep1(req, res, ctx, { login, ip, rlKey });
   }
 
   // 限制并发 KDF：未认证请求不能无界并发触发 scrypt（S3）。
@@ -5349,85 +5371,48 @@ async function handleLoginStep1(req, res, ctx) {
 
   ctx.loginLimiter.reset(rlKey);
 
-  // ---- 第二因素选择（issue #449 决策 2，纯函数在 login-email-code.js）----
-  //   ① 已注册 TOTP            → totp_required（现状一字不改）
-  //   ② 未注册 + 邮件通道启用 + 有邮箱 → email_code_required
-  //   ③ 未注册 + 邮件通道启用 + 无邮箱 → 409 email_not_registered（**绝不静默退回口令**）
-  //   ④ 邮件通道未启用（默认）  → 口令直通，但审计 method 标明「没有第二因素」
-  const mailer = await ctx.mailerProvider.get();
-  const secondFactor = loginEmailCode.chooseSecondFactor({
-    hasTotpEnrollment: await auth.hasTotpEnrollment(pool, result.user.id),
-    // feat-261110-02：「绑过 TOTP」与「登录允许用 TOTP」分开传（迁移 0030）。这一位不传就等于
-    // 「所有人照旧」，于是管理台那个「允许 TOTP」的勾选框在界面上生效、在服务端是装饰。
-    totpLoginEnabled: result.totpLoginEnabled !== false,
-    // 2026-11-06：**唯一**判据是 per-user 开关（迁移 0028）。全局 `transport` 只是 SMTP 连接配置，
-    // 不再一票否决 —— 否则「管理员打开了开关、界面显示已启用、实际永远走口令」是必然的死光纤。
-    mailOtpEnabled: result.mailOtpEnabled === true,
-    email: result.email,
-  });
-  // ⑤（#449 二选一）已绑 TOTP + 开关开 + 有邮箱 ⇒ 两条路并存。**必须在这一条里自己处理 SMTP**：
-  //    下面那条 503 只属于 `email_code_required`（无 TOTP 时邮件码是唯一第二因素，发不出去就不能进）；
-  //    二选一分支里 TOTP 是离线可用的强因素，绝不能因为 SMTP 抖动把人锁在门外。
-  if (secondFactor === 'second_factor_choice') {
-    return handleSecondFactorChoice(req, res, ctx, {
-      user: result.user,
-      email: result.email,
-      ip,
-      mailer,
-      // #1087 阻断项 #1：凭据验证那一刻的版本号随 pending 携带下去（下游不现读）。
-      authEpoch: result.authEpoch,
-    });
+  // ---- 有效因素集合（合取，纯函数在 login-email-code.js）----
+  const required = await requiredFactorsForLogin(pool, result);
+  // 一个方式都过不了的死配置（口令不勾、另两项也没勾）：拒登，绝不静默放行。
+  if (required.length === 0) {
+    ctx.log.warn?.(`[auth] no usable login factor for login=${JSON.stringify(login)}`);
+    throw new HttpError(401, 'invalid_credentials', '用户名或口令错误', { en: 'Invalid username or password' });
   }
-  // 开关开着但 SMTP 没配 / 不可用 ⇒ **明确报错，绝不静默降级到口令**（静默降级是安全洞：
-  // 用户以为自己过了第二因素，其实只是口令）。这是「全局 disabled 不再是功能闸」的代价，必须显式化。
-  if (secondFactor === 'email_code_required' && mailer.enabled !== true) {
+  const mailer = await ctx.mailerProvider.get();
+  // 要求邮箱码但邮件通道当下不可用 ⇒ **明确报错，绝不静默降级到「只过口令」**（合取语义下没有
+  // 「还有另一条可用」这回事：勾上的每一项都必须过）。
+  if (required.includes('email_code') && mailer.enabled !== true) {
     throw new HttpError(503, 'email_channel_unavailable',
       '该账号要求邮件验证码，但邮件通道未配置或不可用，请联系管理员', { en: 'This account requires an email verification code, but the mail channel is not configured or unavailable; please contact an administrator', retryable: false });
   }
 
-  if (secondFactor === 'email_not_registered') {
-    // 邮件通道开着却没有邮箱 = 第二因素做不成。让人去找管理员补录，不给他「反正能进」的错觉。
-    throw new HttpError(
-      409,
-      'email_not_registered',
-      '当前账号未登记邮箱，无法接收登录验证码；请联系管理员补录邮箱后再登录',
-      { en: 'The current account has no registered email address and cannot receive a login verification code; please contact an administrator to add one, then log in again', retryable: false },
-    );
-  }
-
-  if (secondFactor === 'email_code_required') {
-    return handleEmailCodeRequired(req, res, ctx, { user: result.user, email: result.email, ip, authEpoch: result.authEpoch });
-  }
-  // 未注册 TOTP（totp_secret 为空）且邮件通道未启用 → 跳过第二因素，口令直通建会话。
-  // （偏离规格 §7.1「强制 TOTP」：NULL secret 原语义 = 第二步永远失败 = 永久锁死；
-  //   现改为「未注册即跳过」，用户决策 2026-09-22，规格同步见 issue）
-  if (secondFactor === 'password_direct_no_second_factor') {
+  // required 恰为 ['password'] ⇒ 口令直通建会话（没有别的因素要过）。
+  if (required.length === 1 && required[0] === 'password') {
     // #677 P2a：会话 TTL 热读（口径与 `/api/me` 那一处逐字相同：DB > env > 默认，5s 缓存）。
     const ttlSeconds = await runtimeSettings.readSessionTtlSeconds({ pool, config, log: ctx.log });
     // #1087 阻断项 #1：期望版本号取**口令验证那一刻**从同一行读到的 `result.authEpoch`，**不再**在建会话前
     // 现读一次（`readAuthEpoch`）：现读会把落在「口令验过 → 读 epoch」之间的重设当成新版 ⇒ 条件插入照过
     // ⇒ 签出基于旧口令证明的会话。本路径无 pending，口令步那一行就是凭据验证现场。
-    const expectedAuthEpoch = result.authEpoch;
+    // #1214：策略版本（`authPolicyEpoch`）走同一条条件 INSERT，两步之间管理员改了勾选 ⇒ 命不中 0 行。
     const session = await auth.createSession(pool, result.user.id, {
       ip,
       userAgent: req.headers['user-agent'] ?? null,
       ttlSeconds,
-      expectedAuthEpoch,
+      expectedAuthEpoch: result.authEpoch,
+      expectedAuthPolicyEpoch: result.authPolicyEpoch,
     });
-    // #1082：createSession 返回 null ⇒ 认证状态在校验之后、签发之前被改过（口令被重设 bump 了 auth_epoch）
-    //   ⇒ 按认证失败处理（既有码 unauthorized，不新增错误码），不写会话 cookie。
+    // #1082：createSession 返回 null ⇒ 认证状态在校验之后、签发之前被改过（口令被重设 bump 了 auth_epoch，
+    //   或管理员刚改了策略）⇒ 按认证失败处理（既有码 unauthorized，不新增错误码），不写会话 cookie。
     if (!session) {
       throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
     }
-    // #449：method 明确写出「这一层没做第二因素」（邮件通道未配置）——审计能区分「有两层」与「只有一层」。
-    await auditLoginSuccess(pool, result.user, 'password_direct_no_second_factor');
+    await auditLoginSuccess(pool, result.user, { factors: required, passwordless: false });
     // 片 D：登录成功 ⇒ 清掉该 login+IP 的去重键（否则这人下一次失败会被上一轮计数吃掉）。
     loginAudit.resetLoginFailure(login, ip);
     return sendJson(res, 200, {
       status: 'authenticated',
       // #255（纯 additive）：登录时就告诉前端「这枚会话是受限的」，不必等它去碰第一个 403。
-      // 两个**发会话**的分支都有（下面是 TOTP 分支）；`totp_required` 中间响应**不带**：
-      // 那一步尚未登录、无 cookie，谈不上受限（口径见 portal.md §2.2/§2.3）。
+      // 发会话的分支都有；pending 中间响应**不带**：那一步尚未登录、无 cookie。
       password_change_required: result.mustChangePassword === true,
       user: result.user,
     }, {
@@ -5435,22 +5420,219 @@ async function handleLoginStep1(req, res, ctx) {
     });
   }
 
-  // #677 Tier 2A：待决令牌 TTL 现读一次，同时喂落库 ttlSeconds 与响应 expires_in（同请求同源）。
-  const pendingTtlSeconds = await runtimeSettings.readPendingTokenTtlSeconds({
-    pool, config, log: ctx.log,
-  });
-  const pending = await auth.createPendingToken(pool, result.user.id, {
+  // 还有别的因素要过 ⇒ 建 pending，并把「password 已过」记进 pending 行（后续步骤往上并）。
+  const pendingInfo = await createLoginPending(ctx, {
+    user: result.user,
     ip,
     userAgent: req.headers['user-agent'] ?? null,
-    ttlSeconds: pendingTtlSeconds,
-    // #1087 阻断项 #1：把口令那一刻的版本号随 pending 行携带到第二步（第二步不现读）。
+    required,
+    // #1087 阻断项 #1 / #1214：两个版本号都随 pending 行携带到下一步（下一步不现读）。
     authEpoch: result.authEpoch,
+    authPolicyEpoch: result.authPolicyEpoch,
   });
-  return sendJson(res, 200, {
-    status: 'totp_required',
-    pending_token: pending.token,
-    expires_in: pendingTtlSeconds,
+  const recorded = await auth.recordVerifiedFactor(pool, pendingInfo.pending.tokenHash, 'password');
+  if (!recorded) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
+  return sendJson(res, 200, pendingLoginBody({
+    pendingToken: pendingInfo.pending.token,
+    expiresIn: pendingInfo.expiresIn,
+    required,
+    verified: recorded.verifiedFactors,
+    email: result.email,
+    emailCodeTtlSeconds: pendingInfo.emailCodeTtlSeconds,
+  }));
+}
+
+/**
+ * #1214 片 1b：**免口令**第一步（`password` 缺省或空串——口令那一项没被勾）。
+ *
+ * 放行条件（全部满足才建 pending；任一不满足 ⇒ 统一 `401 invalid_credentials`，**不区分原因**：
+ * 区分 = 向未认证者泄漏「这个账号存在 / 这个账号支持免口令登录」）：
+ *   ① 请求打在**用户面 host**：`requestHostname(req) === baseUrlHostname(config.portalPublicBaseUrl)`；
+ *      管理台 host / 未知 host / 缺 Host 一律不匹配；`portalPublicBaseUrl` 没配 ⇒ 两个 null ⇒ fail-closed；
+ *   ② 账号存在且 active；③ `password_login_enabled === false`（不免口令的账号走到这里 = 猜错了路）；
+ *   ④ `must_change_password === false`（受限账号必须先改密，不允许由免口令路签出会话）；
+ *   ⑤ 有效因素非空（一个方式都过不了的死配置拒登，不是放行）。
+ *
+ * 失败出口与口令路径同口径：同一把限流闸（同一个键）+ 同一条 `login_failed` 审计 + 一次 dummy scrypt
+ * （`auth.burnDummyKdf`）拉平时序——否则「这个号支持免口令」可以被计时探出来。
+ */
+async function handlePasswordlessLoginStep1(req, res, ctx, { login, ip, rlKey }) {
+  const { pool, config } = ctx;
+  const fail = async () => {
+    ctx.loginLimiter.recordFailure(rlKey);
+    void loginAudit.recordLoginFailure({ pool, log: ctx.log, login, ip, reason: 'invalid_credentials' }).catch(() => {});
+    // 拉平时序：与口令路径的失败出口同口径（必须 await 完再抛，否则计时差把判据漏出去）。
+    await auth.burnDummyKdf().catch(() => {});
+    throw new HttpError(401, 'invalid_credentials', '用户名或口令错误', { en: 'Invalid username or password' });
+  };
+
+  // ① 只允许用户面 host（管理台 host / 未知 host / 缺 Host ⇒ fail-closed）。
+  const userHost = baseUrlHostname(config.portalPublicBaseUrl);
+  if (!userHost || requestHostname(req) !== userHost) return fail();
+
+  const candidate = await auth.loadLoginCandidate(pool, login);
+  if (!candidate) return fail();
+  if (candidate.passwordLoginEnabled !== false) return fail();
+  if (candidate.mustChangePassword === true) return fail();
+
+  const required = await requiredFactorsForLogin(pool, candidate);
+  // 上面已判 `passwordLoginEnabled === false` ⇒ password 不在集合里；空集合 = 死配置。
+  if (required.length === 0) return fail();
+
+  const mailer = await ctx.mailerProvider.get();
+  // 含 email_code 但邮件通道不可用 ⇒ 503，**不降级、不建 pending**（与口令路径逐字同口径）。
+  if (required.includes('email_code') && mailer.enabled !== true) {
+    throw new HttpError(503, 'email_channel_unavailable',
+      '该账号要求邮件验证码，但邮件通道未配置或不可用，请联系管理员', { en: 'This account requires an email verification code, but the mail channel is not configured or unavailable; please contact an administrator', retryable: false });
+  }
+
+  ctx.loginLimiter.reset(rlKey);
+  const pendingInfo = await createLoginPending(ctx, {
+    user: candidate.user,
+    ip,
+    userAgent: req.headers['user-agent'] ?? null,
+    required,
+    authEpoch: candidate.authEpoch,
+    authPolicyEpoch: candidate.authPolicyEpoch,
   });
+  // 免口令 = 没有 password 那一步 ⇒ 一项都没过（`verified: []`，也不写 `verified_factors`）。
+  return sendJson(res, 200, pendingLoginBody({
+    pendingToken: pendingInfo.pending.token,
+    expiresIn: pendingInfo.expiresIn,
+    required,
+    verified: [],
+    email: candidate.email,
+    emailCodeTtlSeconds: pendingInfo.emailCodeTtlSeconds,
+  }));
+}
+
+/**
+ * #1214 片 1b：从 `authenticate` / `loadLoginCandidate` 的结果算**有效因素集合**（合取）。
+ * `hasTotpEnrollment` 要查库（绑没绑密钥）——它是判据的一位，不能省。
+ */
+async function requiredFactorsForLogin(pool, result) {
+  const hasTotpEnrollment = await auth.hasTotpEnrollment(pool, result.user.id);
+  return loginEmailCode.requiredFactors({
+    passwordLoginEnabled: result.passwordLoginEnabled,
+    hasTotpEnrollment,
+    totpLoginEnabled: result.totpLoginEnabled,
+    mailOtpEnabled: result.mailOtpEnabled,
+    email: result.email,
+  }).factors;
+}
+
+/**
+ * #1214 片 1b：**pending 响应形状**（三个端点共用）。
+ *
+ * `email_hint` / `email_code_ttl_seconds` / `email_deferred: true` 只在 `required` 含 `email_code` 时出现
+ *（懒发信：第一步一封邮件都不发，码由 `POST /api/auth/login/email-code/resend` 发）。
+ * `expiresIn` 缺省时不出现 `expires_in`：第二/三步「还没过齐」回 pending 时 pending_token 原样带回、
+ * 有效期不变（不重新建 pending，也就没有新的 TTL 可报）。
+ */
+function pendingLoginBody({ pendingToken, expiresIn, required, verified, email, emailCodeTtlSeconds }) {
+  const body = { status: 'pending', pending_token: pendingToken };
+  if (expiresIn !== undefined) body.expires_in = expiresIn;
+  body.required = required;
+  body.verified = verified;
+  if (required.includes('email_code')) {
+    body.email_hint = maskEmail(email);
+    body.email_code_ttl_seconds = emailCodeTtlSeconds;
+    body.email_deferred = true;
+  }
+  return body;
+}
+
+/**
+ * #1214 片 1b：第一步建 pending。落库的 `ttlSeconds` 与下发的 `expires_in` 是**同一个数**：
+ * `max(pendingBaseTtl, emailCodeTtl)`（后者只在 required 含 `email_code` 时参与）——
+ * 码比 pending 长命会让「码还没过期、pending 先没了」变成一次假错。
+ */
+async function createLoginPending(ctx, { user, ip, userAgent, required, authEpoch, authPolicyEpoch }) {
+  const { pool, config } = ctx;
+  // #677 Tier 2A：待决令牌 TTL 现读一次，同时喂落库 ttlSeconds 与响应 expires_in（同请求同源）。
+  const pendingBaseTtlSeconds = await runtimeSettings.readPendingTokenTtlSeconds({
+    pool, config, log: ctx.log,
+  });
+  const emailCodeTtlSeconds = emailCodePolicy(config).ttlSeconds;
+  const expiresIn = required.includes('email_code')
+    ? Math.max(pendingBaseTtlSeconds, emailCodeTtlSeconds)
+    : pendingBaseTtlSeconds;
+  const pending = await auth.createPendingToken(pool, user.id, {
+    ip,
+    userAgent,
+    ttlSeconds: expiresIn,
+    // #1087 阻断项 #1 / #1214：口令那一刻（或免口令路径读行那一刻）的两个版本号随 pending 携带下去。
+    authEpoch,
+    authPolicyEpoch,
+  });
+  return { pending, expiresIn, emailCodeTtlSeconds };
+}
+
+/**
+ * #1214 片 1b：第二/三因素的**事务化收尾**（TOTP 与邮箱码共用同一段）。
+ *
+ * 一个事务里做完四件事，任何一步不成立都 ROLLBACK 后把裁决交回调用方：
+ *   ① `verify(client)` —— 因素本身的校验（TOTP 的 `last_totp_step` 推进 / 码行的消费都在事务内）；
+ *   ② `recordVerifiedFactor(client, tokenHash, factor)` —— 把这一项并进 pending 行；
+ *   ③ 用**当刻**的用户行重算 `required`，并校验**策略版本**：pending 行携带的 `auth_policy_epoch`
+ *      ≠ 当下 `users.auth_policy_epoch` ⇒ 这一半登录是被旧策略判过的 ⇒ `401 pending_expired`；
+ *   ④ `verified` 覆盖 `required` ⇒ 同一事务里 `consumePendingToken`（置 `used_at`）。
+ *
+ * 返回：
+ *   · `{ verifyFailed: true, verifyResult }`（因素本身没过；调用方记限流/审计并回 401）
+ *   · `{ expired: true }`（pending 无效 / 策略变了 / 账号没了 / 死配置 —— 一律 401 pending_expired）
+ *   · `{ covered: false, required, verified, email }`（还没过齐 ⇒ 回 pending 响应）
+ *   · `{ covered: true, required, verified, email, consumed }`（齐了 ⇒ 建会话）
+ */
+async function finalizeSecondFactor(pool, { pendingToken, userId, factor, verify }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const verifyResult = await verify(client);
+    if (!verifyResult?.ok) {
+      await client.query('ROLLBACK');
+      return { verifyFailed: true, verifyResult };
+    }
+    const recorded = await auth.recordVerifiedFactor(client, auth.hashToken(pendingToken), factor);
+    if (!recorded) {
+      await client.query('ROLLBACK');
+      return { expired: true };
+    }
+    const state = await auth.loadLoginPolicyState(client, userId);
+    if (!state) {
+      await client.query('ROLLBACK');
+      return { expired: true };
+    }
+    // 策略版本闸：pending 行携带的那一版必须与当下一致（管理员在两步之间改了勾选 ⇒ 拒）。
+    if (Number(recorded.authPolicyEpoch ?? 0) !== Number(state.authPolicyEpoch ?? 0)) {
+      await client.query('ROLLBACK');
+      return { expired: true };
+    }
+    const required = loginEmailCode.requiredFactors(state).factors;
+    if (required.length === 0) {
+      await client.query('ROLLBACK');
+      return { expired: true };
+    }
+    const verified = recorded.verifiedFactors;
+    if (!required.every((f) => verified.includes(f))) {
+      await client.query('COMMIT');
+      return { covered: false, required, verified, email: state.email };
+    }
+    const consumed = await auth.consumePendingToken(client, pendingToken);
+    if (!consumed) {
+      await client.query('ROLLBACK');
+      return { expired: true };
+    }
+    await client.query('COMMIT');
+    return { covered: true, required, verified, email: state.email, consumed };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /** 邮箱验证码参数的缺省值（测试/旧配置没带 `loginEmailCode` 段时仍可工作；口径同 config.js 默认）。 */
@@ -5519,251 +5701,12 @@ export function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
 }
 
 /**
- * 决策 2 的第②分支：发一枚邮箱验证码（`status='email_code_required'`）。
- * 发信失败 ⇒ `503 email_send_failed`（retryable），但 **pending_token 不作废**：用户点重发即可，不必重输口令。
- *
- * 顺序契约（评审返修 ①，issue #449）：**先发信、成功后才插码行**。
- * 反过来（先插码再发信）会让失败重试被自己插的那行的 `created_at` 卡在 60s 冷却里——
- * 用户看到的是「503 让我重试」紧接着「429 请稍后再试」，而 pending 只有 600s 寿命。
- * 发信失败时库里**一条码行都没有**，所以 `recordResend` 的重试路径（无码行 ⇒ 当首次发信）成立。
- *
- * 发信限流（评审返修 ②）：与重发同一把闸（`email:<ip>`），否则持有效口令的人可以反复调第一步刷邮箱。
- *
- * #737 口令步发信幂等：取证发现刷屏来自脚本**重复走口令步**（拿不到 cookie 就重试，每重试一封）。
- * 所以：**窗口（`policy.resendCooldownSeconds`，现值 60s，不新增旋钮）内同账号已有「未消费且未过期」
- * 的码 ⇒ 不再铸新码、不再发信**，而是把那枚已发出的码挂到本次新建的 pending 上（`adoptEmailCode`，
- * 复制 `code_hash` 字面值即可让旧邮件里的码在新 pending 上过 §2.3a）——同一个人在重试，不该再寄一封。
- * 复用**不续命**（`expires_at` 用旧码字面值）：反复登录不许把码的寿命无限延长；旧行同时作废，
- * 一枚码同一时刻只服务一个 pending。复用没发信 ⇒ 不占发信限流配额、审计记 `auth.email_code_reused`。
- */
-async function handleEmailCodeRequired(req, res, ctx, { user, email, ip, authEpoch }) {
-  const { pool, config } = ctx;
-  // 这里再取一次（拿到的还是同一份 60s 缓存对象）；不用登录选择时那份是为了让本函数的依赖自己写清楚。
-  const mailer = await ctx.mailerProvider.get();
-  const policy = emailCodePolicy(config);
-
-  // 发信频率闸先于建 pending：被限流时连 pending 行都不该留下（客户端稍后重走第一步即可）。
-  const sendKey = `email:${ip}`;
-  const sendCheck = ctx.emailSendLimiter.check(sendKey);
-  if (!sendCheck.allowed) {
-    throw new HttpError(429, 'rate_limited', '发信过于频繁，请稍后再试', {
-      en: 'Sending is too frequent, please try again later',
-      retryable: true,
-      headers: { 'Retry-After': String(sendCheck.retryAfterSeconds) },
-    });
-  }
-
-  // 待决令牌的 TTL 取 max(口令步 TTL, 码 TTL)：否则码还没过期、令牌先过期，`expires_in` 就是一句谎。
-  // #677 Tier 2A：口令步 TTL 现读一次（默认 120），再与码 TTL 取 max；与 TOTP 分支同一个旋钮。
-  const pendingBaseTtlSeconds = await runtimeSettings.readPendingTokenTtlSeconds({
-    pool, config, log: ctx.log,
-  });
-  const pendingTtlSeconds = Math.max(pendingBaseTtlSeconds, policy.ttlSeconds);
-  const pending = await auth.createPendingToken(pool, user.id, {
-    ip,
-    userAgent: req.headers['user-agent'] ?? null,
-    ttlSeconds: pendingTtlSeconds,
-    // #1087 阻断项 #1：携带第一步（口令验证）那刻的版本号；本函数自己**不**读 auth_epoch。
-    authEpoch,
-  });
-
-  // #737：窗口内同账号已有未消费未过期的码 ⇒ 复用，不铸新码、不发信（`now` 现取一次，两处共用同值）。
-  const now = new Date();
-  const reusable = await loginEmailCode.findReusableCode(pool, {
-    userId: user.id,
-    windowSeconds: policy.resendCooldownSeconds,
-    now,
-  });
-  if (reusable) {
-    const adopted = await loginEmailCode.adoptEmailCode(pool, {
-      pendingTokenHash: pending.tokenHash,
-      from: reusable,
-      ttlSeconds: policy.ttlSeconds,
-      maxAttempts: policy.maxAttempts,
-      ip,
-      userAgent: req.headers['user-agent'] ?? null,
-      now,
-    });
-    // 没发信就不占 `email:<ip>` 配额（那把闸计的是「真的发了一封信」）；审计也不写 `sent`（假账）。
-    await auth.audit(pool, {
-      actorId: user.id,
-      action: 'auth.email_code_reused',
-      target: user.login,
-      details: {
-        login: user.login,
-        email_hint: maskEmail(email),
-        code_hash_prefix: adopted.codeHash.slice(0, 12),
-        reused_from_code_id: reusable.id,
-        expires_at: adopted.expiresAt.toISOString(),
-        at: new Date().toISOString(),
-      },
-    }).catch(() => {});
-    // 成功形状在既有五字段之外加 `email_reused`/`resend_after`（与 §2.3b 同口径）；**不带** `email_sent`。
-    return sendJson(res, 200, {
-      status: 'email_code_required',
-      pending_token: pending.token,
-      expires_in: pendingTtlSeconds,
-      email_hint: maskEmail(email),
-      email_code_ttl_seconds: policy.ttlSeconds,
-      email_reused: true,
-      resend_after: policy.resendCooldownSeconds,
-    });
-  }
-
-  const code = loginEmailCode.generateEmailCode();
-
-  // #1031 第 1 片：单语发信，语言以该账号的 `users.locale` 为权威，NULL 才谈判本次请求。
-  const sent = await mailer.send({
-    to: email,
-    ...emailCodeMessage(code, policy.ttlSeconds, resolveMailLocale({ userLocale: user.locale, req })),
-  });
-  if (!sent.ok) {
-    await auth.audit(pool, {
-      actorId: user.id,
-      action: 'auth.email_code_failed',
-      target: user.login,
-      details: { login: user.login, reason: sent.reason ?? 'send_failed', at: new Date().toISOString() },
-    }).catch(() => {});
-    // `details` 里带上 pending_token：发信失败时第一次响应就是 503（客户端还没拿到过令牌），
-    // 不带它「pending 不作废、用户点重试即可」在协议上就不成立（只能回去重输口令）。
-    throw new HttpError(503, 'email_send_failed', '验证码邮件发送失败，请稍后重试', {
-      en: 'Failed to send the verification code email, please try again later',
-      retryable: true,
-      headers: { 'Retry-After': '5' },
-      details: {
-        pending_token: pending.token,
-        expires_in: pendingTtlSeconds,
-        email_hint: maskEmail(email),
-        email_code_ttl_seconds: policy.ttlSeconds,
-      },
-    });
-  }
-  ctx.emailSendLimiter.recordFailure(sendKey); // 发信计数（限流器只有这一个计数入口）
-
-  // 发信成功后才落库：这样「重发冷却」的起算点就是用户真的收到信的时刻。
-  const created = await loginEmailCode.createEmailCode(pool, {
-    pendingTokenHash: pending.tokenHash,
-    code,
-    ttlSeconds: policy.ttlSeconds,
-    maxAttempts: policy.maxAttempts,
-    ip,
-    userAgent: req.headers['user-agent'] ?? null,
-  });
-
-  // 审计只记脱敏收件人 + 码哈希前缀（12 位）+ 过期时刻；**绝不出现明文码**（portal.md §2.3a）。
-  await auth.audit(pool, {
-    actorId: user.id,
-    action: 'auth.email_code_sent',
-    target: user.login,
-    details: {
-      login: user.login,
-      email_hint: maskEmail(email),
-      code_hash_prefix: created.codeHash.slice(0, 12),
-      expires_at: created.expiresAt.toISOString(),
-      at: new Date().toISOString(),
-    },
-  }).catch(() => {});
-
-  return sendJson(res, 200, {
-    status: 'email_code_required',
-    pending_token: pending.token,
-    expires_in: pendingTtlSeconds,
-    email_hint: maskEmail(email),
-    // 登录页要写「N 分钟内有效」：TTL 由 `EMAIL_CODE_TTL_SECONDS` 决定（默认 600s），
-    // 前端不许自己写死 10 分钟 —— 配置一改就是一句谎。
-    email_code_ttl_seconds: policy.ttlSeconds,
-  });
-}
-
-/**
- * 二选一分支（issue #449 + #449 尾巴「懒发信」，portal.md §2.2）：已绑 TOTP + `mail_otp_enabled` + 有邮箱
- * ⇒ 第一步同时给出 **TOTP 与邮箱验证码两条路**，共用同一枚 `pending_token`（单次消费 ⇒ 谁先成功谁建会话，
- * 另一条自然失效）。
- *
- * **懒发信（2026-11-10 用户反馈）**：本分支**第一步一封邮件都不发**。旧行为是「口令一通过就发信」，
- * 于是每次登录都寄一封没人要的验证码（用户两天收了 7 封）。现在码子的第一封由**前端切到邮箱档那一刻**
- * 调 §2.3b 的 resend 端点发出 —— `recordResend` 本来就支持「该 pending 下零码行 ⇒ 当首次发信」且不套
- * 60s 冷却，所以懒发信不需要新端点、也不改 `login-email-code.js` 一个字。
- *
- * 但第一步仍要**预判这条通道当下可用**，否则用户切过去才撞错：
- *   ① `mailer.enabled !== true`（SMTP 未配置 / 急停）；② `email:<ip>` 的发信限流当下不允许。
- * `check()` 是**非消费型**预检，真正计数仍在 resend 端点里的 `recordFailure`。
- * 两种不可用都走 #449 既有的降级形状（不新造错误码）：`200` + `methods:["totp"]` + `email_sent:false` +
- * `email_unavailable:true` + `notice`，**绝不 503**（TOTP 离线可用，让它输于 SMTP 抖动比现状更糟）。
- *
- * ⚠ 成功形状**不带 `email_sent`**：那条降级的判据是 `email_sent:false`，而「还没发」不等于「不可用」——
- * 用**缺席**表达「还没发」，并用 `email_deferred:true` 明示「这条路可走，但码要等你切过来才发」。
- * 既然什么都没尝试过，就**不写** `auth.email_code_failed` 审计（写失败审计是假账）；只有真的判定了
- * 「邮件通道不可用」才留审计痕（运维要能查到为什么这个人只有一条路）。
- *
- * 与 `handleEmailCodeRequired` 的关键差别：那边邮件码是**唯一**第二因素 ⇒ 第一步就发信、发不出去就 503；
- * 这边只是**多给一条路** ⇒ 不发信、且永不因邮件而失败。
- * `expires_in` 与邮件码路径同口径 `max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)`：两路共用一枚
- * pending，取短的那个会让先到的邮件码比 TOTP 窗口还短，没有理由这么于。
- */
-async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer, authEpoch }) {
-  const { pool, config } = ctx;
-  const policy = emailCodePolicy(config);
-  // #677 Tier 2A：口令步 TTL 现读一次（默认 120）再与码 TTL 取 max；与另两条发码路径同一旋钮。
-  const pendingBaseTtlSeconds = await runtimeSettings.readPendingTokenTtlSeconds({
-    pool, config, log: ctx.log,
-  });
-  const pendingTtlSeconds = Math.max(pendingBaseTtlSeconds, policy.ttlSeconds);
-  // pending 是两条路共同的入口：它建不成才是真错误（发信与它无关了）。
-  const pending = await auth.createPendingToken(pool, user.id, {
-    ip,
-    userAgent: req.headers['user-agent'] ?? null,
-    ttlSeconds: pendingTtlSeconds,
-    // #1087 阻断项 #1：携带第一步（口令验证）那刻的版本号；本函数自己**不**读 auth_epoch。
-    authEpoch,
-  });
-
-  // 非消费型预检（见函数头）：不占配额、不计数，只回答「现在切过去发得出信吗」。
-  const sendKey = `email:${ip}`;
-  const emailUnavailable = mailer.enabled !== true || !ctx.emailSendLimiter.check(sendKey).allowed;
-  if (emailUnavailable) {
-    const reason = mailer.enabled !== true ? 'email_channel_disabled' : 'rate_limited';
-    // 审计留痕：这条通道的不可用不是静默失败（运维能查到原因，但不影响登录）。
-    await auth.audit(pool, {
-      actorId: user.id,
-      action: 'auth.email_code_failed',
-      target: user.login,
-      details: {
-        login: user.login,
-        reason,
-        second_factor_choice: true,
-        at: new Date().toISOString(),
-      },
-    }).catch(() => {});
-    return sendJson(res, 200, {
-      status: 'second_factor_choice',
-      pending_token: pending.token,
-      expires_in: pendingTtlSeconds,
-      methods: ['totp'],
-      email_hint: maskEmail(email),
-      email_code_ttl_seconds: policy.ttlSeconds,
-      email_sent: false,
-      email_unavailable: true,
-      notice: '邮件通道当前不可用，本次仅可用验证器应用（TOTP）',
-    });
-  }
-
-  // 懒发信：这里**没有** `mailer.send`、没有码行、没有 `email_sent` 键（缺席 = 还没发）。
-  return sendJson(res, 200, {
-    status: 'second_factor_choice',
-    pending_token: pending.token,
-    expires_in: pendingTtlSeconds,
-    methods: ['totp', 'email_code'],
-    email_hint: maskEmail(email),
-    email_code_ttl_seconds: policy.ttlSeconds,
-    email_deferred: true,
-  });
-}
-
-/**
- * `POST /api/auth/login/email-code`（portal.md §2.3a）：校验邮箱验证码 → 建会话。
+ * `POST /api/auth/login/email-code`（portal.md §2.3a）：校验邮箱验证码 → （过齐则）建会话。
  * 失败一律 `401 email_code_invalid`（不区分「码错」与「码不存在」，防探测；`too_many_attempts` 同样映射，
- * 只是 message 说明要重走第一步）；`pending_token` 无效/已用/过期 → 复用 `401 pending_expired`。
+ * 只是 message 说明要重走第一步）；`pending_token` 无效/已用/过期/策略已变 → 复用 `401 pending_expired`。
+ *
+ * #1214 片 1b（合取）：邮箱码只是**其中一个**因素——过了以后若还有别的没过的（比如 TOTP），
+ * 回 pending 继续（不再直接发会话）；全过齐才建会话（事务化收尾见 `finalizeSecondFactor`）。
  */
 async function handleLoginEmailCode(req, res, ctx) {
   const { pool, config } = ctx;
@@ -5793,12 +5736,20 @@ async function handleLoginEmailCode(req, res, ctx) {
     });
   }
 
-  const result = await loginEmailCode.verifyEmailCode(pool, {
-    pendingTokenHash: auth.hashToken(pendingToken),
-    code,
-    now: new Date(),
+  const finalize = await finalizeSecondFactor(pool, {
+    pendingToken,
+    userId,
+    factor: 'email_code',
+    // 码的消费（`consumed_at`）在这个事务里：后面任何一步回滚，这枚码都不会被白烧掉。
+    verify: (client) => loginEmailCode.verifyEmailCode(client, {
+      pendingTokenHash: auth.hashToken(pendingToken),
+      code,
+      now: new Date(),
+    }),
   });
-  if (!result.ok) {
+
+  if (finalize.verifyFailed) {
+    const result = finalize.verifyResult;
     ctx.emailCodeLimiter.recordFailure(limiterKey);
     // 片 D：邮箱码失败要记。此处只有 userId（pending 第二步尚无 login），best-effort 取 login 作 target；
     // **绝不因审计查不到 login 而改变 401**（reason 固定 'email_code_invalid'：不区分「码错」与「码不存在」，防探测）。
@@ -5813,54 +5764,60 @@ async function handleLoginEmailCode(req, res, ctx) {
       : 'The verification code is incorrect or has expired';
     throw new HttpError(401, 'email_code_invalid', message, { en });
   }
-
-  // #1087 阻断项 #1：版本号不在此处现读，而是由 `consumePendingToken` 从 pending 行**带回**——
-  //   那是第一步口令验证那一刻写进去的那一版。#1082 那版靠「读得比消费早」抢时序，只能缩小窗口而不能消除：
-  //   重设只要落在「口令验证之后、读 epoch 之前」，读到的就是新版 ⇒ 条件 INSERT 照插 ⇒ 坏会话。
-  //   现在重设落在两步之间任何一点，带回的都是旧版 ⇒ 条件 INSERT 命中 0 行。
-  const consumed = await auth.consumePendingToken(pool, pendingToken);
-  if (!consumed) {
+  if (finalize.expired) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
-  const { userId: consumedUserId, authEpoch: expectedAuthEpoch } = consumed;
   ctx.emailCodeLimiter.reset(limiterKey);
 
-  const loaded = await auth.loadActiveUser(pool, consumedUserId);
+  // 审计/响应要的 user DTO（`verifyEmailCode` 只判码、不碰 users，所以这里按 id 现读）。
+  const loaded = await auth.loadActiveUser(pool, userId);
   if (!loaded) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
+  // 片 1b：`method` 恒为 `email_code`（合取模型下没有「有 TOTP 却走邮件码」这回事，
+  // 旧的 `email_code_alt` 口径随二选一一起退场）。
+  await auth.audit(pool, {
+    actorId: loaded.user.id,
+    action: 'auth.email_code_verified',
+    target: loaded.user.login,
+    details: { login: loaded.user.login, method: 'email_code', at: new Date().toISOString() },
+  }).catch(() => {});
 
+  if (!finalize.covered) {
+    // 还没过齐（合取）⇒ 回 pending，pending_token 原样带回。
+    return sendJson(res, 200, pendingLoginBody({
+      pendingToken,
+      required: finalize.required,
+      verified: finalize.verified,
+      email: loaded.email,
+      emailCodeTtlSeconds: emailCodePolicy(config).ttlSeconds,
+    }));
+  }
+
+  const consumed = finalize.consumed;
   // #677 P2a：会话 TTL 热读（DB > env > 默认，5s 缓存；见 `/api/me` 那一段的完整口径）。
   const ttlSeconds = await runtimeSettings.readSessionTtlSeconds({ pool, config, log: ctx.log });
   const session = await auth.createSession(pool, loaded.user.id, {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds,
-    expectedAuthEpoch,
+    // #1087/#1214：两个版本号都取 `consumePendingToken` 从 pending 行**带回**的那一版（不现读）。
+    expectedAuthEpoch: consumed.authEpoch,
+    expectedAuthPolicyEpoch: consumed.authPolicyEpoch,
   });
-  // #1082：null ⇒ 认证状态已变（口令在二因素期间被重设）⇒ 按认证失败处理（本步既有等价码 pending_expired，
-  //   不新增错误码），不写会话 cookie。
+  // #1082：null ⇒ 认证状态已变（口令在二因素期间被重设 / 策略被改）⇒ 按认证失败处理
+  //   （本步既有等价码 pending_expired，不新增错误码），不写会话 cookie。
   if (!session) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
-  // 审计要能区分「走的是哪条」：同一枚 pending 可以是 `second_factor_choice` 签发的（该账号有 TOTP），
-  // 用户选了邮件码 = 主动走了较弱的那一条 ⇒ 记 `email_code_alt`（#449 OR 语义的可审计口径）。
-  // 无 TOTP 的账号（`email_code_required`）仍是 `email_code`（现状值不改）。
-  // feat-261110-02：`alt` 的语义是「**明明有可用的 TOTP 却选了较弱的那条**」。管理员把
-  // `totp_login_enabled` 关掉之后，邮件码是这个账号**唯一**被允许的第二因素，没有「放弃更强的一条」
-  // 这回事 ⇒ 记 `email_code`，否则审计会让人以为运维在两档里挑了弱的（而界面上根本没有第二档）。
-  const totpWasUsable = (await auth.hasTotpEnrollment(pool, loaded.user.id))
-    && loaded.totpLoginEnabled !== false;
-  const loginMethod = totpWasUsable ? 'email_code_alt' : 'email_code';
-  await auditLoginSuccess(pool, loaded.user, loginMethod);
+  await auditLoginSuccess(pool, loaded.user, {
+    // 顺序按 `required` 的固定顺序（`['password','email_code','totp']`）归一：
+    // `verified` 是**追加顺序**（谁先过谁在前），审计里要的是稳定的集合形状。
+    factors: finalize.required.filter((f) => finalize.verified.includes(f)),
+    passwordless: !finalize.required.includes('password'),
+  });
   // 片 D：邮件码第二因素成功 ⇒ 清去重键（用 DB 的 login，与该步失败时解析出的 login 同形）。
   loginAudit.resetLoginFailure(loaded.user.login, ip);
-  await auth.audit(pool, {
-    actorId: loaded.user.id,
-    action: 'auth.email_code_verified',
-    target: loaded.user.login,
-    details: { login: loaded.user.login, method: loginMethod, at: new Date().toISOString() },
-  }).catch(() => {});
 
   return sendJson(
     res,
@@ -6250,7 +6207,7 @@ async function handleLoginTotp(req, res, ctx) {
   const ip = clientIp(req);
 
   // 非消费读取：TOTP 错误允许用同一 pending_token 重试（错误码不烧 token）；
-  // 只有 TOTP 通过才原子消费（单次消费）。先解出用户，再按「账户 + IP」限流。
+  // 只有全部因素都过齐才原子消费（单次消费）。先解出用户，再按「账户 + IP」限流。
   const userId = await auth.findPendingUser(pool, pendingToken);
   if (!userId) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
@@ -6278,13 +6235,22 @@ async function handleLoginTotp(req, res, ctx) {
     });
   }
 
-  const result = await auth.verifyTotpForUser(pool, userId, code, {
-    digits: config.totp.digits,
-    period: config.totp.period,
-    window: config.totp.window,
-    log: ctx.log,
+  // #1214 片 1b：`verifyTotpForUser`（推进 `last_totp_step`）、`recordVerifiedFactor`、
+  //   当刻重算 required + 策略版本校验、以及「过齐了才消费 pending」全在**一个事务**里（见 finalizeSecondFactor）。
+  const finalize = await finalizeSecondFactor(pool, {
+    pendingToken,
+    userId,
+    factor: 'totp',
+    verify: (client) => auth.verifyTotpForUser(client, userId, code, {
+      digits: config.totp.digits,
+      period: config.totp.period,
+      window: config.totp.window,
+      log: ctx.log,
+    }),
   });
-  if (!result.ok) {
+
+  if (finalize.verifyFailed) {
+    const result = finalize.verifyResult;
     ctx.totpLimiter.recordFailure(accountKey);
     ctx.totpTokenLimiter.recordFailure(tokenKey);
     // 片 D：TOTP 失败要记；`verifyTotpForUser` 会把重放单独报成 'totp_replay'（并发/重放攻击的信号）——
@@ -6293,58 +6259,87 @@ async function handleLoginTotp(req, res, ctx) {
     void loginAudit.recordLoginFailure({ pool, log: ctx.log, login: failedLogin, ip, reason: result.reason }).catch(() => {});
     throw new HttpError(401, 'totp_invalid', 'TOTP 校验失败', { en: 'TOTP verification failed' });
   }
-
-  // #1087 阻断项 #1：版本号由 `consumePendingToken` 从 pending 行带回（第一步口令那刻写进去的），
-  //   本处不再现读 `users.auth_epoch`（理由同邮箱码路径：现读会把「口令验过之后才落库的重设」当成新版）。
-  const consumed = await auth.consumePendingToken(pool, pendingToken);
-  if (!consumed) {
+  // #1087 阻断项 #1 的等价码：pending 已失效 / 策略版本对不上 / 账号没了 —— 一律 401 pending_expired。
+  if (finalize.expired) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
-  const { userId: consumedUserId, authEpoch: expectedAuthEpoch } = consumed;
 
   ctx.totpLimiter.reset(accountKey);
   ctx.totpTokenLimiter.reset(tokenKey);
+
+  if (!finalize.covered) {
+    // 还没过齐（合取：别的因素还没过）⇒ 回 pending，pending_token 原样带回、有效期不变。
+    return sendJson(res, 200, pendingLoginBody({
+      pendingToken,
+      required: finalize.required,
+      verified: finalize.verified,
+      email: finalize.email,
+      emailCodeTtlSeconds: emailCodePolicy(config).ttlSeconds,
+    }));
+  }
+
+  const consumed = finalize.consumed;
+  const loaded = await auth.loadActiveUser(pool, consumed.userId);
+  if (!loaded) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
   // #677 P2a：会话 TTL 热读。工单上列了三处消费点（续期 / 口令直通 / 邮件码），**TOTP 这一步是第四处**：
   // 漏掉它的后果不是报错而是「注册了 TOTP 的人登录还是拿 env 的 TTL」，且界面上看不出来。
   const ttlSeconds = await runtimeSettings.readSessionTtlSeconds({ pool, config, log: ctx.log });
-  const session = await auth.createSession(pool, result.user.id, {
+  const session = await auth.createSession(pool, consumed.userId, {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds,
-    expectedAuthEpoch,
+    // #1087 阻断项 #1：版本号由 `consumePendingToken` 从 pending 行带回（第一步那一刻写进去的），
+    //   本处不再现读 `users.auth_epoch`（理由同邮箱码路径：现读会把「口令验过之后才落库的重设」当成新版）。
+    // #1214：策略版本同一条口径（同一句条件 INSERT 的 `u.auth_policy_epoch = $8`）。
+    expectedAuthEpoch: consumed.authEpoch,
+    expectedAuthPolicyEpoch: consumed.authPolicyEpoch,
   });
-  // #1082：null ⇒ 认证状态已变（口令在 TOTP 二因素期间被重设，正是 issue 里的那个窗口）⇒ 按认证失败
+  // #1082：null ⇒ 认证状态已变（口令在二因素期间被重设，正是 issue 里的那个窗口）⇒ 按认证失败
   //   处理（本步既有等价码 pending_expired，不新增错误码），不写会话 cookie。
   if (!session) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
-  await auditLoginSuccess(pool, result.user, 'totp');
-  // 片 D：TOTP 第二因素成功 ⇒ 清去重键（用 result.user.login，与该步失败时解析的 login 同形）。
-  loginAudit.resetLoginFailure(result.user.login, ip);
+  await auditLoginSuccess(pool, loaded.user, {
+    // 顺序按 `required` 的固定顺序（`['password','email_code','totp']`）归一：
+    // `verified` 是**追加顺序**（谁先过谁在前），审计里要的是稳定的集合形状。
+    factors: finalize.required.filter((f) => finalize.verified.includes(f)),
+    passwordless: !finalize.required.includes('password'),
+  });
+  // 片 D：TOTP 第二因素成功 ⇒ 清去重键（用 DB 的 login，与该步失败时解析的 login 同形）。
+  loginAudit.resetLoginFailure(loaded.user.login, ip);
   const cookieHeader = sessionCookieHeader({ ...config.cookie, maxAge: ttlSeconds }, session.token);
-  // #255：与上一直通分支同口径——第二步才是本分支真正发会话的地方，受限旗标必须在这里带出去
+  // #255：本分支是真正发会话的地方，受限旗标必须在这里带出去
   // （否则注册了 TOTP 的受限账号只能靠「第一个请求返 403」发现自己要改密）。
-  return sendJson(res, 200, { password_change_required: result.mustChangePassword === true, user: result.user }, {
+  return sendJson(res, 200, { password_change_required: loaded.mustChangePassword === true, user: loaded.user }, {
     'Set-Cookie': cookieHeader,
   });
 }
 
 /**
- * 成功登录审计（`audit_log.action='auth.login_success'`）：各成功分支各写一条，`method` 四值——
- * `password_direct_no_second_factor`（未注册 TOTP 且邮件通道未启用，口令直通）、
- * `totp`（TOTP 校验通过）、`email_code`（邮箱验证码校验通过且该账号无 TOTP，issue #449）、
- * `email_code_alt`（邮箱验证码校验通过、但**该账号同时有 TOTP** ⇒ 用户走的是 `second_factor_choice`
- * 里较弱的那一条，#449 二选一；运维拿这个值就能查出「本来有 TOTP 却用邮件码进来」）。
- * details 只记 login / method / at，**不含口令、TOTP 码、邮箱验证码、session token 等敏感字段**。
+ * 成功登录审计（`audit_log.action='auth.login_success'`）。
+ *
+ * #1214 片 1b：`method` 四值（`password_direct_no_second_factor` / `totp` / `email_code` /
+ * `email_code_alt`）退场——合取模型下一条登录就是「过了哪几项」，没有「走的是哪一条」。
+ * details = `{ login, factors: string[], passwordless: boolean, at }`：
+ *   * `factors`：这条登录**实际通过**的因素集合（`authenticate` 的固定顺序 `['password','email_code','totp']`）；
+ *   * `passwordless`：口令那一项没被勾（免口令登录）；
+ *   * 其余敏感字段（口令 / TOTP 码 / 邮箱验证码 / session token 等）**一律不入 details**。
  * best-effort（同 §2.7 forward-auth 审计口径）：审计写失败不阻断已成功的登录。
  */
-async function auditLoginSuccess(pool, user, method) {
+async function auditLoginSuccess(pool, user, { factors = [], passwordless = false } = {}) {
   await auth
     .audit(pool, {
       actorId: user.id,
       action: 'auth.login_success',
       target: user.login,
-      details: { login: user.login, method, at: new Date().toISOString() },
+      details: {
+        login: user.login,
+        factors: Array.isArray(factors) ? factors : [],
+        passwordless: passwordless === true,
+        at: new Date().toISOString(),
+      },
     })
     .catch(() => {});
 }

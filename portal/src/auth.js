@@ -111,6 +111,18 @@ function getDummyHash() {
 }
 
 /**
+ * #1214 片 1b：**空跑一次 dummy scrypt**（拉平时序）。
+ *
+ * 免口令路径（`password_login_enabled = false`）的失败出口（账号不存在 / 不免口令 / 停用 / 要求改密 /
+ * host 不对）必须与成功路径同量级耗时——否则「这个号支持免口令登录」可以被计时探出来。
+ * 与 `authenticate` 的失败路径共用同一份 dummy hash（同一个 module 私有值），口径不会漂。
+ * 调用方自己决定失败出口要不要 await 它（本函数只负责那一次 scrypt）。
+ */
+export async function burnDummyKdf() {
+  await verifyPassword('', await getDummyHash());
+}
+
+/**
  * user DTO 的**唯一**构造点（issue #472 片 A）。四条路径（`authenticate` / `verifyTotpForUser` /
  * `loadActiveUser` / `findSessionUser`）共用：加一个键就必须一次到位，否则「登录能拿到、/api/me 拿不到」
  * 这种半截 DTO 会让前端在首登路径上永远看不见能力位（评审 blocker 1 的现场：`stores/auth.ts` 的
@@ -174,6 +186,16 @@ export async function authenticate(pool, login, password, { log } = {}) {
     await verifyPassword(password, await getDummyHash());
   }
   if (!valid) return { ok: false, reason: malformed ? 'malformed_hash' : 'invalid_credentials' };
+  return loginResultFromRow(row);
+}
+
+/**
+ * #1214 片 1b：`authenticate` 与 `loadLoginCandidate` 共用的 row → result 映射（口径只有一份）。
+ * 登录流程的**判定输入**全在这里（email / mailOtpEnabled / totpLoginEnabled / authEpoch /
+ * passwordLoginEnabled / authPolicyEpoch）：改一处两条路径同时改，不会出现「口令路径读了 email、
+ * 免口令路径漏读」这种半截形状（漏一位 = 免口令登录永远算不出有效因素）。
+ */
+function loginResultFromRow(row) {
   return {
     ok: true,
     // #472：user DTO 的唯一构造点（见 `toSessionUser` 的注释）。四条路径共用，不在此处手写对象字面量。
@@ -204,6 +226,53 @@ export async function authenticate(pool, login, password, { log } = {}) {
     //   这是**口令校验这同一刻**从同一行读到的值，登录路径拿它当 `createSession` 的
     //   `expectedAuthPolicyEpoch`（**不许**在建会话前另读一次——那个窗口里管理员可能刚改完策略）。
     //   缺键（旧驱动/漏选列）按 0：与「策略从未被改过」同义，条件插入照旧命中。
+    authPolicyEpoch: Number(row.auth_policy_epoch ?? 0),
+  };
+}
+
+/**
+ * #1214 片 1b：免口令路径的**候选账号读取**（**不校验口令**）。
+ *
+ * 返回形状与 `authenticate` 的成功结果逐键一致（含 `ok: true`）——直接喂给 `requiredFactors`。
+ * `null` = 账号不存在 / 已停用（两者同形，不区分）。
+ * ⚠ **放行裁决归调用方**：本函数只读行，不判 `passwordLoginEnabled` / `mustChangePassword` / host。
+ */
+export async function loadLoginCandidate(pool, login) {
+  const res = await pool.query(
+    `SELECT id, login, display_name, role, fde_name, auth_source, status, must_change_password, email,
+            mail_otp_enabled, file_upload_enabled, totp_login_enabled, locale, auth_epoch,
+            password_login_enabled, auth_policy_epoch
+       FROM users WHERE lower(login) = lower($1) AND status = 'active'`,
+    [login],
+  );
+  const row = res.rows?.[0];
+  return row ? loginResultFromRow(row) : null;
+}
+
+/**
+ * #1214 片 1b：第二/三步在**事务里**用「当刻事实」重算 `required` 所需的策略事实。
+ *
+ * 为什么必须当刻重读（不能用第一步那份）：管理员在两步之间改了勾选（勾除 / 勾上某项）
+ * ⇒ 已走完的那一半登录是被旧策略判过的。这里读到的 `authPolicyEpoch` 与 pending 行携带的那一版
+ * 对不上 ⇒ 调用方回滚并 401 pending_expired。
+ * 列口径与 `authenticate` 逐字相同（缺键按列默认：`password_login_enabled` / `totp_login_enabled` 默认 true）。
+ * `null` = 账号不存在 / 已停用。
+ */
+export async function loadLoginPolicyState(client, userId) {
+  const res = await client.query(
+    `SELECT email, mail_otp_enabled, totp_login_enabled, password_login_enabled, auth_policy_epoch,
+            (NULLIF(totp_secret, '') IS NOT NULL) AS has_totp_enrollment
+       FROM users WHERE id = $1 AND status = 'active'`,
+    [userId],
+  );
+  const row = res.rows?.[0];
+  if (!row) return null;
+  return {
+    passwordLoginEnabled: row.password_login_enabled !== false,
+    hasTotpEnrollment: row.has_totp_enrollment === true,
+    totpLoginEnabled: row.totp_login_enabled !== false,
+    mailOtpEnabled: row.mail_otp_enabled === true,
+    email: typeof row.email === 'string' && row.email.trim() !== '' ? row.email : null,
     authPolicyEpoch: Number(row.auth_policy_epoch ?? 0),
   };
 }

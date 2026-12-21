@@ -297,47 +297,6 @@ export async function adoptEmailCode(
 }
 
 /**
- * 第二因素选择规则（纯函数，HTTP 层唯一的判据来源）。五分支：
- *   `second_factor_choice`             允许 TOTP + 允许邮件码 + 有邮箱 ⇒ **TOTP 或 邮箱码任一通过**
- *                                      （issue #449 二选一：不清 TOTP 配置，两者并存）
- *   `totp_required`                    允许 TOTP 的其余情况（邮件码关 / 没邮箱）——现状一字不改
- *   `email_code_required`              允许邮件码 + 有邮箱（**与 TOTP 绑没绑无关**，见下）
- *   `email_not_registered`             允许邮件码 + **无邮箱** ⇒ 409，绝不静默退回口令
- *   `password_direct_no_second_factor` 两条都不允许（默认形态）⇒ 口令直通（审计 method 标明没有第二因素）
- *
- * ⚠ feat-261110-02 新增了一维：`hasTotpEnrollment`（**绑过密钥**）与 `totpLoginEnabled`
- * （**登录允许用它**，迁移 0030）是两件事。此前二者是同一位，于是「密钥留着、但登录只走邮箱码」
- * 在界面上根本表达不出来（要嘛重绑、要嘛删密钥）。现在：
- *   绑了 + 允许 + 邮件码开 ⇒ `second_factor_choice`；绑了 + 允许 + 邮件码关 ⇒ `totp_required`；
- *   **绑了 + 不允许 + 邮件码开 ⇒ `email_code_required`（密钥原样保留，登录不碰它）**；
- *   绑了 + 不允许 + 邮件码关 ⇒ `password_direct_no_second_factor`（只剩口令，管理台会红字警告）。
- * `totpLoginEnabled` **缺参/缺键按 true**：迁移 0030 的列默认 true，「没读到」= 「没人关过」，
- * 存量 TOTP 用户必须照旧能用 TOTP（漏传这一维的旧调用也保持现状语义）。
- */
-export function chooseSecondFactor({ hasTotpEnrollment, totpLoginEnabled = true, mailOtpEnabled, email } = {}) {
-  const hasEmail = typeof email === 'string' && email.trim() !== '';
-  // 「TOTP 这一条到底走不走得通」= 有密钥 **且** 管理员没关掉它。关掉**不清密钥**（`totp_secret` 一字不动），
-  // 所以这一位随时可以再打开，重绑/重置的语义也不受影响。
-  const totpUsable = hasTotpEnrollment === true && totpLoginEnabled !== false;
-  // ①（#449 二选一）TOTP 可用 **且** 邮件码允许 **且** 有邮箱 ⇒ 给两条路。**必须排在 ② 之前**：
-  //    否则已绑 TOTP 的账号打开 `mail_otp_enabled` 仍是死开关（界面显示已启用、实际永不发码）。
-  //    「TOTP 可用但没邮箱」不在这条（走 ②）：绝不能因为缺邮箱把已绑 TOTP 的人挡在门外。
-  if (totpUsable && mailOtpEnabled === true && hasEmail) return 'second_factor_choice';
-  // ② TOTP 兜底：可用且拿不出「第二条路」就一定走它（per-user 邮件开关不影响这条）。
-  if (totpUsable) return 'totp_required';
-  // ③ per-user 邮件码开关（迁移 0028，管理员在 Edit → 二次验证 里设，默认 false = 不允许）。
-  //    **这是唯一的「用不用邮件码」判据**（2026-11-06 用户拍板）：全局 `transport` 只是 SMTP 连接配置，
-  //    不再是功能闸。原来的 `mailEnabled` 一票否决会让这个开关变成死光纤 —— 管理员打开它、
-  //    界面显示已启用、而实际永远走口令直通，没有任何信号。
-  //    ⚠ 走到这里**不再问 TOTP 绑没绑**：上面那条 `totpUsable` 已经把「绑了但不允许」分流到这里，
-  //    这正是本单要能表达的那一格（密钥在、登录不用）。
-  if (mailOtpEnabled !== true) return 'password_direct_no_second_factor';
-  if (hasEmail) return 'email_code_required';
-  // ④ 允许了邮件码却没有邮箱：保存时已被 admin.js 的交叉防护拒掉；走到这里说明是历史数据 / 带外改库。
-  return 'email_not_registered';
-}
-
-/**
  * 三开关模型（issue #1214 片 1a）：**合取**的认证方式判据——管理员勾选的每一项都必须通过。
  *
  * 输入（全部来自 `authenticate` 那一行读到的运行时事实，**不存快照**）：
@@ -357,8 +316,8 @@ export function chooseSecondFactor({ hasTotpEnrollment, totpLoginEnabled = true,
  *   * `passwordless = factors 里不含 'password'`：口令不勾即免口令登录（前提：另两项至少勾一项，
  *     否则 `factors` 为空 —— 那是「一个方式都过不了」的死配置，由调用方按配置错误拒登，不是放行）。
  *
- * ⚠ `chooseSecondFactor`（上面那条「口令恒开 + 第二因素二选一」）**保留不动**：片 1a 只加新地基，
- *   接线与拆除在片 1b。
+ * ⚠ 旧判据 `chooseSecondFactor`（「口令恒开 + 第二因素二选一」四分支）已由片 1b 删除：
+ *   登录接线的判定来源只有本函数（合取）。
  */
 export function requiredFactors(
   { passwordLoginEnabled = true, hasTotpEnrollment, totpLoginEnabled = true, mailOtpEnabled, email } = {},
@@ -366,7 +325,7 @@ export function requiredFactors(
   // 有效因素逐条判：
   //   password   = 开关为 true（缺键/缺参按 true，理由同 `totpLoginEnabled`：列默认 true）
   //   email_code = 开关为 true **且** 有邮箱（没邮箱的邮件码是不可用的路，不能算「勾上了」）
-  //   totp       = 绑过密钥 **且** 登录允许用 TOTP（与 `chooseSecondFactor` 的 `totpUsable` 同口径）
+  //   totp       = 绑过密钥 **且** 登录允许用 TOTP（与旧 chooseSecondFactor 的 `totpUsable` 同口径）
   const hasEmail = typeof email === 'string' && email.trim() !== '';
   const password = passwordLoginEnabled === true;
   const emailCode = mailOtpEnabled === true && hasEmail;

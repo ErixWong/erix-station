@@ -263,6 +263,25 @@ export class FakePool {
       };
     }
 
+    // #1214 片 1b：`loadLoginPolicyState`（第二/三步在事务里用「当刻事实」重算 required）。
+    //   锁在 `has_totp_enrollment` 这个别名上：只有这一条查询会点它的名（同理：产品漏写这一列 ⇒
+    //   这里回归普通分支 ⇒ `has_totp_enrollment` 恒 undefined ⇒ 用例看得见）。
+    if (sql.includes('FROM users WHERE id') && sql.includes('has_totp_enrollment')) {
+      const userId = params[0];
+      const u = this.users.find((x) => x.id === userId && x.status === 'active');
+      if (!u) return { rows: [] };
+      return {
+        rows: [{
+          email: u.email ?? null,
+          mail_otp_enabled: u.mail_otp_enabled === true,
+          totp_login_enabled: u.totp_login_enabled !== false,
+          password_login_enabled: u.password_login_enabled !== false,
+          auth_policy_epoch: Number(u.auth_policy_epoch ?? 0),
+          has_totp_enrollment: u.totp_secret != null && u.totp_secret !== '',
+        }],
+      };
+    }
+
     // verifyTotpForUser：按 id 查活跃用户（含 totp_secret/last_totp_step）
     if (sql.includes('FROM users WHERE id') && sql.includes('totp_secret')) {
       const userId = params[0];

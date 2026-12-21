@@ -420,7 +420,7 @@ export const AUDIT_ACTIONS = Object.freeze([
   Object.freeze({
     action: 'auth.login_success', namespace: 'auth', severity: 'normal',
     readAudit: 'not_required', why: '登录成功（写侧）；非读他人私域。与 `auth.login_failed` 成对。', labelKey: 'audit.action.auth.login_success',
-    fields: Object.freeze(['login', 'method', 'at']),
+    fields: Object.freeze(['login', 'factors', 'passwordless', 'at']),
   }),
   Object.freeze({
     action: 'auth.forward_auth', namespace: 'auth', severity: 'normal',

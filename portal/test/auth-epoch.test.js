@@ -173,6 +173,15 @@ function lastCode(state) {
 }
 
 /**
+ * #1214 片 1b：第一步**懒发信**（一封都不发，码由 resend 端点发）⇒ 要拿第一枚码必须走一次 resend。
+ */
+async function requestEmailCode(base, pendingToken, state) {
+  const res = await postJson(base, '/api/auth/login/email-code/resend', { pending_token: pendingToken });
+  assert.equal(res.status, 200, 'resend 必须能把第一封验证码发出去');
+  return lastCode(state);
+}
+
+/**
  * 把一次口令重设注入到「登录消费 pending（token_hash）之后」。
  * 只认 login consume（`UPDATE login_pending SET used_at ... token_hash`）——重设的 ③b 是按 user_id 消费，
  * 不带 token_hash，不会被这里二次触发（无递归）。这正是 issue 里的并发顺序：登录先消费，重设随后提交。
@@ -194,11 +203,14 @@ test('#1082 HTTP 竞态（邮箱码二因素窗口）：重设在消费之后、
   const { mailer, state } = fakeMailer();
   const s = await startServer({ users: [await makeEmailUser()], mailer });
   try {
-    // 第一步：口令过 ⇒ email_code_required + pending_token，邮箱码经 fake mailer 发出。
+    // 第一步：口令过 ⇒ pending（required 含 email_code）；#1214 片 1b 起**懒发信**（第一步一封都不发）。
     const step1 = await (await postJson(s.base, '/api/auth/login', { login: 'alice', password: PASSWORD })).json();
-    assert.equal(step1.status, 'email_code_required', '该账号应走邮箱码第二因素（= consume→createSession 那条窗口）');
+    assert.equal(step1.status, 'pending', '该账号应走邮箱码第二因素（= consume→createSession 那条窗口）');
+    assert.deepEqual(step1.required, ['password', 'email_code']);
+    assert.deepEqual(step1.verified, ['password']);
+    assert.equal(step1.email_deferred, true, '第一步懒发信');
     assert.ok(step1.pending_token.startsWith('pt_'));
-    const code = lastCode(state);
+    const code = await requestEmailCode(s.base, step1.pending_token, state);
 
     // 预置一枚可消费的重设码 + 注入竞态：登录在第二步消费 pending 后、建会话前，重设落库（bump auth_epoch）。
     const codeHash = seedResetCode(s.pool);
@@ -227,8 +239,9 @@ test('#1082 HTTP 对照（回归：正常邮箱码登录全绿）：无重设时
   const s = await startServer({ users: [await makeEmailUser()], mailer });
   try {
     const step1 = await (await postJson(s.base, '/api/auth/login', { login: 'alice', password: PASSWORD })).json();
-    assert.equal(step1.status, 'email_code_required');
-    const code = lastCode(state);
+    assert.equal(step1.status, 'pending');
+    assert.deepEqual(step1.required, ['password', 'email_code']);
+    const code = await requestEmailCode(s.base, step1.pending_token, state);
     const res = await postJson(s.base, '/api/auth/login/email-code', { pending_token: step1.pending_token, code });
     const body = await res.json();
     assert.equal(res.status, 200, '认证状态没变 ⇒ 第二步应正常签发会话');
@@ -333,11 +346,13 @@ test('#1087#1（HTTP）两步验证：重设落在「首次验证后、pending �
       userId: 'u1', codeHash: seedResetCode(s.pool), passwordHash: 'a-brand-new-hash', now: new Date(),
     }));
     const step1 = await (await postJson(s.base, '/api/auth/login', { login: 'alice', password: PASSWORD })).json();
-    assert.equal(step1.status, 'email_code_required', '第一步仍应正常进入二因素');
+    assert.equal(step1.status, 'pending', '第一步仍应正常进入二因素');
+    assert.deepEqual(step1.required, ['password', 'email_code']);
     assert.equal(s.pool.users[0].auth_epoch, 1, '重设已落库');
     assert.equal(s.pool.pending[0].auth_epoch, 0, 'pending 携带的是口令那一刻的旧版本号（不是重设后的新版）');
 
-    const res = await postJson(s.base, '/api/auth/login/email-code', { pending_token: step1.pending_token, code: lastCode(state) });
+    const code = await requestEmailCode(s.base, step1.pending_token, state);
+    const res = await postJson(s.base, '/api/auth/login/email-code', { pending_token: step1.pending_token, code });
     assert.equal(res.status, 401, '第二步必须 401（不得签出基于旧口令证明的会话）');
     assert.equal((await res.json()).error.code, 'pending_expired', '复用本步既有等价码');
     assert.ok(!/fde_session/.test(res.headers.get('set-cookie') || ''));
@@ -403,8 +418,9 @@ test('#1087#2（HTTP）管理员重设后，攻击者手上未完成的 pending 
   try {
     // 攻击者拿盗来的口令过第一步（这枚 pending 之后不会被他自己消费）。
     const step1 = await (await postJson(s.base, '/api/auth/login', { login: 'alice', password: PASSWORD })).json();
-    assert.equal(step1.status, 'email_code_required');
-    const code = lastCode(state);
+    assert.equal(step1.status, 'pending');
+    assert.deepEqual(step1.required, ['password', 'email_code']);
+    const code = await requestEmailCode(s.base, step1.pending_token, state);
     assert.equal(s.pool.users[0].auth_epoch ?? 0, 0, '起手：从未重设');
 
     // 管理员随后重设口令（典型处置：账号被盗）。
