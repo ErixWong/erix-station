@@ -290,7 +290,14 @@ interface ProvidersResponse {
 
 interface UsersResponse {
   items: AdminUser[];
+  // issue #1213 第一片：服务端分页的游标（`null` = 到底）。旧后端缺该键 ⇒ 读作 `null`（不报错）。
+  next_cursor?: string | null;
 }
+
+/** 用户列表页长（与服务端 `admin.js#LIST_USERS_DEFAULT_LIMIT` / `docs/api/portal.md` §1.3 同口径）。 */
+const USERS_PAGE_SIZE = 20;
+/** 服务端上限（`LIST_USERS_MAX_LIMIT`）：轮询刷新一次要回「已加载条数」时不得越过它。 */
+const USERS_MAX_LIMIT = 100;
 
 interface GitHostsResponse {
   items: GitHost[];
@@ -370,11 +377,20 @@ export const useAdminStore = defineStore('admin', {
     totpOnce: null as TotpOnce | null, // 旧 #totpOnce 内联盒
     lastReactivatedUserId: null as string | null,
     usersLoading: false,
+    // issue #1213 第一片：用户列表的服务端分页状态。
+    //   `usersNextCursor`：下一页游标（`null` = 已到底，列表底部的「加载更多」就不显示）。
+    //   `usersQuery`：**当前已加载那份列表对应的搜索词**（轮询刷新与翻页必须用同一个口径，
+    //   否则刷新会把搜索结果覆盖成无搜索的第一页）。
+    usersNextCursor: null as string | null,
+    usersQuery: '',
     // issue #800：用户列表「周期 / 用量」列。与 users 的加载**分开**：网关挂了只让这一列空着。
     keyUsage: [] as KeyUsageRow[],
     keyUsageLoaded: false,
     keyUsageLoading: false,
     keyUsageErr: null as string | null,
+    // issue #1213 第一片：后端 `listFdeKeyUsage` 会明说「这是部分结果（网关 key 没取完）」
+    //（`truncated`）。不说出来的话，一列缺钥匙的 `—` 会被读成「真的没花钱」——钱的事不能含糊。
+    keyUsageTruncated: false,
     // issue #350：号池占用总览。`previewUsageLoaded` 与 `previewUsage` 分开：
     // 「还没请求」（loaded=false）与「服务端说一个被占段都没有」（loaded=true + 空数组）不是同一件事。
     previewUsage: null as PreviewPoolUsage | null,
@@ -601,13 +617,32 @@ export const useAdminStore = defineStore('admin', {
       }
     },
 
-    /** 旧 loadUsers：GET /api/admin/users。 */
-    async loadUsers(): Promise<string | null> {
+    /**
+     * 旧 loadUsers：`GET /api/admin/users`。
+     *
+     * issue #1213 第一片：改为**服务端分页**。
+     *   - `{ q, cursor, append }`：`q` = 服务端搜索词（对 login/display_name/fde_name 子串匹配）；
+     *     `cursor` = 上一页的 `next_cursor`；`append` = 把本页追加到已加载列表（加载更多）。
+     *   - 不传 `q` ⇒ **沿用当前搜索词**（`usersQuery`）—— 所以 `loadUsers()` 无参调用在编辑/删除后
+     *     重拉第一页时不会静静地把搜索中的列表换回全量。
+     *   - 不传 `cursor` / `append: false` ⇒ 重置为第一页（首次加载与搜索变化时走这条）。
+     *   - `usersNextCursor` 来自响应 `next_cursor`（`null` = 到底）。
+     */
+    async loadUsers(opts: { q?: string; cursor?: string | null; append?: boolean } = {}): Promise<string | null> {
+      const append = opts.append === true;
+      const q = (typeof opts.q === 'string' ? opts.q : this.usersQuery).trim();
       this.usersLoading = true;
       this.fdeErr = null;
       try {
-        const data = await api<UsersResponse>('/api/admin/users');
-        this.users = data.items ?? [];
+        const params = new URLSearchParams();
+        if (q !== '') params.set('q', q);
+        params.set('limit', String(USERS_PAGE_SIZE));
+        if (append && opts.cursor) params.set('cursor', opts.cursor);
+        const data = await api<UsersResponse>(`/api/admin/users?${params.toString()}`);
+        const items = data.items ?? [];
+        this.users = append ? [...this.users, ...items] : items;
+        this.usersNextCursor = data.next_cursor ?? null;
+        this.usersQuery = q;
         this.usersLoaded = true;
         return null;
       } catch (e) {
@@ -615,6 +650,30 @@ export const useAdminStore = defineStore('admin', {
         return this.fdeErr;
       } finally {
         this.usersLoading = false;
+      }
+    },
+
+    /**
+     * issue #1213 第一片：**只刷新已加载那份**（管理台每 3s 的生命周期轮询走这里）。
+     *
+     * 为什么不是再调一次 `loadUsers()`：那会把列表**重置回第一页 20 条** —— 管理员刚「加载更多」
+     * 刷了两页，三秒后就自己缩回去，而且 append 的页全丢。这里按「当前已加载的条数」一次要回同样多
+     *（`limit` 夹在 1..100）：内容/状态变化照样可见，页面不会被重置。
+     * `usersNextCursor` 用本次响应重算（保持翻页能力）；请求失败时**不动列表**（也不报错——
+     * 轮询失败不应该每 3s 往页面上掸一次错）。
+     */
+    async refreshUsers(): Promise<void> {
+      const want = Math.min(Math.max(this.users.length, USERS_PAGE_SIZE), USERS_MAX_LIMIT);
+      const params = new URLSearchParams();
+      if (this.usersQuery !== '') params.set('q', this.usersQuery);
+      params.set('limit', String(want));
+      try {
+        const data = await api<UsersResponse>(`/api/admin/users?${params.toString()}`);
+        this.users = data.items ?? [];
+        this.usersNextCursor = data.next_cursor ?? null;
+        this.usersLoaded = true;
+      } catch {
+        // 轮询失败：保留已渲染的列表（不报错、不重置）。下一次轮询会再试。
       }
     },
 
@@ -626,9 +685,12 @@ export const useAdminStore = defineStore('admin', {
       this.keyUsageErr = null;
       this.keyUsage = [];
       this.keyUsageLoaded = false;
+      // issue #1213 第一片：`truncated` 与 rows 同生同死（拿不到新数就不得举旧旗）。
+      this.keyUsageTruncated = false;
       try {
-        const data = await api<{ rows: KeyUsageRow[] }>('/api/admin/llm/key-usage');
+        const data = await api<{ rows: KeyUsageRow[]; truncated?: boolean }>('/api/admin/llm/key-usage');
         this.keyUsage = data.rows ?? [];
+        this.keyUsageTruncated = data.truncated === true;
         this.keyUsageLoaded = true;
         return null;
       } catch (e) {

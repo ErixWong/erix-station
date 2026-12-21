@@ -464,3 +464,125 @@ describe('loadKeyUsage（GET /api/admin/llm/key-usage，issue #800）', () => {
     expect(admin.keyUsageErr).toContain('网关不可达');
   });
 });
+
+// ── issue #1213 第一片：用户列表服务端分页 + key-usage 截断旗标 ───────────────────────────────
+describe('loadUsers / refreshUsers（GET /api/admin/users?q=&limit=[&cursor=]，issue #1213）', () => {
+  const user = (login: string) => ({
+    id: `u-${login}`, login, display_name: login, fde_name: `fde-${login}`,
+    role: 'fde', status: 'active', totp_enabled: false,
+  });
+
+  it('不带参数：URL 只带 limit=20（不带 q / cursor），并把 next_cursor 存进 store', async () => {
+    const calls = stubFetch(() => jsonResponse(200, { items: [user('alice')], next_cursor: 'CUR-1' }));
+    const admin = useAdminStore();
+
+    const err = await admin.loadUsers();
+
+    expect(err).toBeNull();
+    expect(calls).toHaveLength(1);
+    const u = new URL(calls[0]!.url, 'http://x');
+    expect(u.pathname).toBe('/api/admin/users');
+    expect(u.searchParams.get('limit')).toBe('20');
+    expect(u.searchParams.has('q')).toBe(false);
+    expect(u.searchParams.has('cursor')).toBe(false);
+    expect(admin.users.map((x) => x.login)).toEqual(['alice']);
+    expect(admin.usersNextCursor).toBe('CUR-1');
+    expect(admin.usersQuery).toBe('');
+  });
+
+  it('q 进 URL（trim 后非空才带），空搜索词不拼空壳 q=', async () => {
+    const calls = stubFetch(() => jsonResponse(200, { items: [], next_cursor: null }));
+    const admin = useAdminStore();
+
+    await admin.loadUsers({ q: '  Alice ' });
+    expect(new URL(calls[0]!.url, 'http://x').searchParams.get('q')).toBe('Alice');
+
+    await admin.loadUsers({ q: '   ' });
+    expect(new URL(calls[1]!.url, 'http://x').searchParams.has('q')).toBe(false);
+  });
+
+  it('append：带 cursor 追加到已有列表尾部（而不是替换），游标随响应更新', async () => {
+    const calls = stubFetch(({ url }) => (url.includes('cursor=CUR-1')
+      ? jsonResponse(200, { items: [user('bob')], next_cursor: null })
+      : jsonResponse(200, { items: [user('alice')], next_cursor: 'CUR-1' })));
+    const admin = useAdminStore();
+
+    await admin.loadUsers();
+    await admin.loadUsers({ cursor: 'CUR-1', append: true });
+
+    expect(calls).toHaveLength(2);
+    expect(new URL(calls[1]!.url, 'http://x').searchParams.get('cursor')).toBe('CUR-1');
+    expect(admin.users.map((x) => x.login)).toEqual(['alice', 'bob']);
+    expect(admin.usersNextCursor).toBeNull();
+  });
+
+  it('不传 q 的重拉沿用当前搜索词（编辑/删除后的 loadUsers() 不会把搜索列表换回全量）', async () => {
+    const calls = stubFetch(() => jsonResponse(200, { items: [], next_cursor: null }));
+    const admin = useAdminStore();
+
+    await admin.loadUsers({ q: 'ali' });
+    await admin.loadUsers();
+
+    expect(new URL(calls[1]!.url, 'http://x').searchParams.get('q')).toBe('ali');
+  });
+
+  it('refreshUsers：按已加载条数要一次（limit=已加载数，夹上限 100、下限 20），不带 cursor', async () => {
+    const calls = stubFetch(() => jsonResponse(200, { items: [], next_cursor: null }));
+    const admin = useAdminStore();
+    admin.users = Array.from({ length: 45 }, (_, i) => user(`u${i}`)) as never;
+    admin.usersQuery = 'x';
+
+    await admin.refreshUsers();
+
+    const u = new URL(calls[0]!.url, 'http://x');
+    expect(u.searchParams.get('limit')).toBe('45');
+    expect(u.searchParams.get('q')).toBe('x');
+    expect(u.searchParams.has('cursor')).toBe(false);
+
+    // 上限夹 100
+    admin.users = Array.from({ length: 300 }, (_, i) => user(`v${i}`)) as never;
+    await admin.refreshUsers();
+    expect(new URL(calls[1]!.url, 'http://x').searchParams.get('limit')).toBe('100');
+
+    // 一条都没有 ⇒ 至少按页长 20 要（首屏口径）
+    admin.users = [];
+    await admin.refreshUsers();
+    expect(new URL(calls[2]!.url, 'http://x').searchParams.get('limit')).toBe('20');
+  });
+
+  it('refreshUsers 失败：保留已渲染列表、不写 fdeErr（轮询失败不该每 3s 往页面掸一次错）', async () => {
+    stubFetch(() => errorResponse(500, 'internal', 'boom'));
+    const admin = useAdminStore();
+    admin.users = [user('alice')] as never;
+    admin.fdeErr = null;
+
+    await admin.refreshUsers();
+
+    expect(admin.users.map((x) => x.login)).toEqual(['alice']);
+    expect(admin.fdeErr).toBeNull();
+  });
+
+  it('loadKeyUsage 把响应里的 truncated 存进 store（true/false/缺键三态都按 `=== true` 落地）', async () => {
+    const admin = useAdminStore();
+
+    stubFetch(() => jsonResponse(200, { rows: [], truncated: true }));
+    await admin.loadKeyUsage();
+    expect(admin.keyUsageTruncated).toBe(true);
+
+    stubFetch(() => jsonResponse(200, { rows: [], truncated: false }));
+    await admin.loadKeyUsage();
+    expect(admin.keyUsageTruncated).toBe(false);
+
+    stubFetch(() => jsonResponse(200, { rows: [] })); // 旧后端缺键 ⇒ 不举旗
+    await admin.loadKeyUsage();
+    expect(admin.keyUsageTruncated).toBe(false);
+
+    // 反向护栏：上一轮是 true，这一轮失败 ⇒ 不得继续举着旧旗
+    stubFetch(() => jsonResponse(200, { rows: [], truncated: true }));
+    await admin.loadKeyUsage();
+    expect(admin.keyUsageTruncated).toBe(true);
+    stubFetch(() => errorResponse(502, 'llm_gateway_error', '网关不可达'));
+    await admin.loadKeyUsage();
+    expect(admin.keyUsageTruncated).toBe(false);
+  });
+});

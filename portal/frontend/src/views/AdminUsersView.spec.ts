@@ -45,6 +45,12 @@ const MAIL_OTP_BLOCK = adminUsersViewSource.slice(
 const MAIL_CHECKBOX_TAG = MFA_FACTORS_BLOCK.match(/<input[^>]*data-test="mail-otp-enabled"[^>]*>/)?.[0] ?? '';
 const TOTP_CHECKBOX_TAG = MFA_FACTORS_BLOCK.match(/<input[^>]*data-test="mfa-totp-checkbox"[^>]*>/)?.[0] ?? '';
 
+/** issue #1213 第一片：用户列表是分页端点（`/api/admin/users?q=&limit=[&cursor=]`）——
+ * 桩按「路径 + 可能带 query」匹配；User 单条的 PATCH 路径（`/u-alice`）不会误命中。 */
+function matchesUsersList(url: string): boolean {
+  return url === '/api/admin/users' || url.startsWith('/api/admin/users?');
+}
+
 describe('#449 管理台：TOTP 账号的邮件验证码开关不再是死开关', () => {
   it('开关本体没有被置灰（TOTP 账号也能真打开它）', () => {
     expect(MAIL_OTP_BLOCK, '找不到邮件验证码设置那一块').not.toBe('');
@@ -291,7 +297,9 @@ describe('AdminUsersView「周期 / 用量」列（mount + fetch 桩，issue #80
     void useAdminStore();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === '/api/admin/users') return json(200, { items: users });
+      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&limit=[&cursor=]）
+      // ⇒ 桩按「路径前缀」匹配（含 query），不再用逐字等于。
+      if (matchesUsersList(url)) return json(200, { items: users });
       if (url === '/api/admin/llm/key-usage') {
         return keyUsage
           ? json(200, keyUsage)
@@ -422,7 +430,9 @@ describe('AdminUsersView「默认语言」三档（mount + fetch 桩，#828）',
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (init?.method === 'PATCH') { patchBodies.push(String(init.body)); return json(200, { user: {} }); }
-      if (url === '/api/admin/users') return json(200, { items: users });
+      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&limit=[&cursor=]）
+      // ⇒ 桩按「路径前缀」匹配（含 query），不再用逐字等于。
+      if (matchesUsersList(url)) return json(200, { items: users });
       if (url === '/api/admin/llm/key-usage') return json(200, { rows: [] });
       return json(200, { items: [] });
     }));
@@ -518,7 +528,9 @@ describe('issue #817：工位列四态一行 + 状态形状 + 动作图标 + 版
     void useAdminStore();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === '/api/admin/users') return json(200, { items: users });
+      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&limit=[&cursor=]）
+      // ⇒ 桩按「路径前缀」匹配（含 query），不再用逐字等于。
+      if (matchesUsersList(url)) return json(200, { items: users });
       return json(200, { items: [] });
     }));
     const w = mount(AdminUsersView, {
@@ -705,7 +717,9 @@ describe('AdminUsersView FDE 名漂移（标红 + `!` 展开，#648）', () => {
     void useAdminStore();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === '/api/admin/users') return json(200, { items: users });
+      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&limit=[&cursor=]）
+      // ⇒ 桩按「路径前缀」匹配（含 query），不再用逐字等于。
+      if (matchesUsersList(url)) return json(200, { items: users });
       return json(200, { items: [] });
     }));
     const w = mount(AdminUsersView, {
@@ -783,7 +797,7 @@ describe('#1011 删号确认框：确认判据大小写无关（mount + DOM）',
     void useAdminStore();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === '/api/admin/users') return json(200, { items: [userOf(login)] });
+      if (matchesUsersList(url)) return json(200, { items: [userOf(login)] });
       return json(200, { items: [] });
     }));
     const w = mount(AdminUsersView, {
@@ -968,7 +982,7 @@ describe('AdminUsersView · 外网访问开关（per-user，#1163）', () => {
     const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const method = init?.method;
-      if (url === '/api/admin/users' && !method) return json(200, current);
+      if (matchesUsersList(url) && !method) return json(200, current);
       if (url === '/api/admin/users/u-alice' && method === 'PATCH') {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
         patches.push(body);
@@ -1044,5 +1058,155 @@ describe('AdminUsersView · 外网访问开关（per-user，#1163）', () => {
     expect(isChecked(section().get('[data-test="edit-internet-access"]'))).toBe(false);
     expect(section().text()).toContain('外网访问设置已保存');
     w.unmount();
+  });
+});
+
+// ── issue #1213 第一片：服务端分页（搜索走服务端 / 加载更多追加 / 轮询不重置 / key-usage 截断提示）──
+describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第一片）', () => {
+  // `enableAutoUnmount` 本文件已在前面调过（同一文件里调两次直接报错），这里只补自己的副作用。
+  afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  const json = (status: number, body: unknown): Response =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  const mkUser = (login: string, over: Record<string, unknown> = {}): AdminUser => ({
+    id: `u-${login}`, login, display_name: login, email: null, mail_otp_enabled: false,
+    totp_login_enabled: true, file_upload_enabled: false,
+    role: 'fde', fde_name: `${login}-fde`, status: 'active', totp_enabled: false,
+    last_login_at: null, last_activity_at: null, onboarding: null, offboarding: null,
+    ...over,
+  } as unknown as AdminUser);
+
+  interface MountOpts {
+    users?: AdminUser[];
+    nextCursor?: string | null;
+    keyUsage?: { rows: unknown[]; truncated?: boolean };
+  }
+
+  async function mountPaged(opts: MountOpts = {}) {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    const urls: string[] = [];
+    const handler = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (matchesUsersList(url)) {
+        urls.push(url);
+        return json(200, { items: opts.users ?? [], next_cursor: opts.nextCursor ?? null });
+      }
+      if (url === '/api/admin/llm/key-usage') {
+        return json(200, opts.keyUsage ?? { rows: [] });
+      }
+      return json(200, { items: [] });
+    });
+    vi.stubGlobal('fetch', handler);
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    return { w, urls };
+  }
+
+  it('首次加载就带服务端分页参数（limit=20，不带 q / cursor）', async () => {
+    const { urls } = await mountPaged({ users: [mkUser('alice')] });
+    expect(urls).toHaveLength(1);
+    const u = new URL(urls[0]!, 'http://x');
+    expect(u.searchParams.get('limit')).toBe('20');
+    expect(u.searchParams.has('q')).toBe(false);
+    expect(u.searchParams.has('cursor')).toBe(false);
+  });
+
+  it('搜索走服务端：输入经防抖（300ms）后发 ?q=，且重置到第一页（不带 cursor）', async () => {
+    vi.useFakeTimers();
+    const { w, urls } = await mountPaged({ users: [mkUser('alice')], nextCursor: 'CUR-1' });
+    expect(urls).toHaveLength(1);
+
+    await w.get('[data-test="user-search"]').setValue('ali');
+    // 防抖窗口内：一个请求都不多发
+    await vi.advanceTimersByTimeAsync(200);
+    expect(urls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(150);
+    await flushPromises();
+    expect(urls).toHaveLength(2);
+    const u = new URL(urls[1]!, 'http://x');
+    expect(u.searchParams.get('q')).toBe('ali');
+    expect(u.searchParams.has('cursor')).toBe(false);
+  });
+
+  it('加载更多：点 users-load-more ⇒ 带 cursor 追加；到底后按钮消失', async () => {
+    const first = [mkUser('alice')];
+    const second = [mkUser('bob')];
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (matchesUsersList(url)) {
+        urls.push(url);
+        const u = new URL(url, 'http://x');
+        return u.searchParams.get('cursor') === 'CUR-1'
+          ? json(200, { items: second, next_cursor: null })
+          : json(200, { items: first, next_cursor: 'CUR-1' });
+      }
+      return json(200, { items: [], rows: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    expect(w.findAll('[data-test="user-row"]')).toHaveLength(1);
+
+    await w.get('[data-test="users-load-more"]').trigger('click');
+    await flushPromises();
+
+    expect(urls).toHaveLength(2);
+    expect(new URL(urls[1]!, 'http://x').searchParams.get('cursor')).toBe('CUR-1');
+    expect(w.findAll('[data-test="user-row"]')).toHaveLength(2); // 追加，不是替换
+    expect(w.find('[data-test="users-load-more"]').exists()).toBe(false); // 到底了
+  });
+
+  it('轮询（3s）只刷新已加载那份：limit=已加载条数、不带 cursor，已追加的页不丢', async () => {
+    vi.useFakeTimers();
+    const { w, urls } = await mountPaged({
+      // onboarding=running ⇒ 生命周期轮询被启动
+      users: [mkUser('alice', { onboarding: { state: 'running', step: null, error: null } }), mkUser('bob')],
+      nextCursor: 'CUR-1',
+    });
+    expect(w.findAll('[data-test="user-row"]')).toHaveLength(2);
+    expect(urls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushPromises();
+
+    expect(urls).toHaveLength(2);
+    const u = new URL(urls[1]!, 'http://x');
+    expect(u.searchParams.get('limit')).toBe('20'); // max(已加载 2, 页长 20)
+    expect(u.searchParams.has('cursor')).toBe(false);
+    expect(w.findAll('[data-test="user-row"]')).toHaveLength(2); // 没被重置成 0 / 1 条
+  });
+
+  it('key-usage 响应 truncated=true ⇒ 用量列附近出现可见提示（文案是中文而不是键名）', async () => {
+    const { w } = await mountPaged({
+      users: [mkUser('alice')],
+      keyUsage: { rows: [], truncated: true },
+    });
+    const notice = w.get('[data-test="key-usage-truncated"]');
+    expect(notice.text()).toContain('用量数据不完整');
+    expect(notice.text()).not.toContain('keyUsageTruncated');
+  });
+
+  it('key-usage 未截断 ⇒ 不渲染该提示（反向判据）', async () => {
+    const { w } = await mountPaged({ users: [mkUser('alice')], keyUsage: { rows: [], truncated: false } });
+    expect(w.find('[data-test="key-usage-truncated"]').exists()).toBe(false);
   });
 });

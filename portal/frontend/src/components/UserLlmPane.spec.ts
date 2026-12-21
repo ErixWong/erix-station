@@ -86,7 +86,8 @@ async function mountPane(
   const fetchFn = fetchMock((url, init) => extra?.(url, init)
     ?? (url === '/api/admin/fdes/alice/llm' && !init?.method
       ? jsonResponse(200, GET_CONFIG)
-      : url === '/api/admin/users'
+      // issue #1213 第一片：用户列表是分页端点（带 ?q=&limit=）⇒ 按路径前缀匹配。
+      : url === '/api/admin/users' || url.startsWith('/api/admin/users?')
         ? jsonResponse(200, { items: [user] })
       : jsonResponse(404, { error: { code: 'not_found', message: 'not found' } })));
   vi.stubGlobal('fetch', fetchFn);
@@ -391,7 +392,7 @@ describe('UserLlmPane · 周期额度（#719）', () => {
           ? jsonResponse(200, QUOTA)
         : url.startsWith('/api/admin/fdes/alice/llm/usage') && !init?.method
           ? jsonResponse(200, USAGE)
-        : url === '/api/admin/users'
+        : url === '/api/admin/users' || url.startsWith('/api/admin/users?')
           ? jsonResponse(200, { items: [FDE_USER] })
           : jsonResponse(404, { error: { code: 'not_found', message: 'not found' } })));
     vi.stubGlobal('fetch', fetchFn);

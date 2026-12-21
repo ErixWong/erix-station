@@ -15,6 +15,7 @@
 import { onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api, ApiError } from '../api';
+import LoadMore from '../components/LoadMore.vue';
 
 const { t, te } = useI18n();
 
@@ -431,14 +432,15 @@ function exportCsv(): void {
       </tbody>
     </table>
 
-    <button
-      v-if="nextBefore !== null && !loadError"
+    <!-- issue #1213 第一片：抽出通用「加载更多」页脚组件（本页的 data-test 与行为不变）。
+         `hasMore` 由 next_before 非 null 且无错决定；按钮文案仍走本页自己的 i18n 键。 -->
+    <LoadMore
+      v-if="!loadError"
+      :has-more="nextBefore !== null"
+      :loading="loading"
+      :label="t('admin.audit.loadMore')"
       data-test="audit-load-more"
-      class="rounded border px-3 py-1 text-sm disabled:opacity-50"
-      :disabled="loading"
-      @click="loadMore"
-    >
-      {{ t('admin.audit.loadMore') }}
-    </button>
+      @load-more="loadMore"
+    />
   </section>
 </template>

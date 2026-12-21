@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useI18n } from 'vue-i18n';
 import ModalShell from '../components/ModalShell.vue';
 import AppIcon from '../components/AppIcon.vue'; // #817 步 3：表格动作列的图标（几何在 `lib/icons.ts`）
+import LoadMore from '../components/LoadMore.vue'; // issue #1213 第一片：用户列表底部「加载更多」
 import UserLlmPane from '../components/UserLlmPane.vue';
 import FdePreviewPortsPane from '../components/FdePreviewPortsPane.vue';
 import { useAdminStore, type LlmModel, type AdminUser, type LlmProvider, type KeyUsageRow } from '../stores/admin';
@@ -104,14 +105,27 @@ const editUser = computed(() =>
 const deleteUser = computed(() =>
   admin.users.find((user) => user.id === deleteUserId.value) ?? null,
 );
-const filteredUsers = computed(() => {
-  const query = searchTerm.value.trim().toLocaleLowerCase(locale.value);
-  if (!query) return admin.users;
-  return admin.users.filter((user) =>
-    [user.login, user.display_name ?? '', user.fde_name ?? '']
-      .some((value) => value.toLocaleLowerCase(locale.value).includes(query)),
-  );
-});
+const filteredUsers = computed(() => admin.users);
+/**
+ * issue #1213 第一片：列表不再做客户端过滤——搜索词现在走**服务端**（`?q=`），
+ * 所以渲染的就是 `admin.users` 本身。保留这个名字只为少改模板（口径已变：它是一个透传）。
+ * 搜索输入防抖（同 AdminAuditView 的 300ms）：连打不逐字发请求；到点后**重置到第一页**
+ *（`append: false`）—— 数据集变了，旧游标作废。
+ */
+const SEARCH_DEBOUNCE_MS = 300;
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+function onSearchInput() {
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    void admin.loadUsers({ q: searchTerm.value, append: false });
+  }, SEARCH_DEBOUNCE_MS);
+}
+/** 加载更多：拿当前游标追加下一页（无游标那么没得可加载，按钮此时也不显示）。 */
+function loadMoreUsers() {
+  if (!admin.usersNextCursor) return;
+  void admin.loadUsers({ q: admin.usersQuery, cursor: admin.usersNextCursor, append: true });
+}
 const deleteMatchesLogin = computed(() =>
   // 口径与后端一致（大小写无关）：UI 层是 JS 归一，仅用于确认框（真正唯一性以 SQL 侧 lower() 为准）。
   Boolean(
@@ -880,7 +894,10 @@ watch(
   (active) => {
     if (active && lifecyclePoll === null) {
       lifecyclePoll = setInterval(() => {
-        if (!admin.usersLoading) void admin.loadUsers();
+        // issue #1213 第一片：**不再每 3s 重拉全量第一页**（那会把刚「加载更多」出来的页全丢掉、
+        // 列表自己缩回 20 条）。`refreshUsers()` 只要回「当前已加载的条数」（同搜索词），
+        // 状态变化（onboarding/offboarding 进度）照样可见，已追加的页不会被重置。
+        if (!admin.usersLoading) void admin.refreshUsers();
       }, 3000);
     } else if (!active && lifecyclePoll !== null) {
       clearInterval(lifecyclePoll);
@@ -893,6 +910,8 @@ watch(
 onBeforeUnmount(() => {
   if (lifecyclePoll !== null) clearInterval(lifecyclePoll);
   lifecyclePoll = null;
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = null;
   if (admin.totpOnce) admin.dismissTotpOnce();
 });
 </script>
@@ -919,6 +938,7 @@ onBeforeUnmount(() => {
             type="search"
             class="w-full rounded-md border border-black/20 py-1.5 pl-8 pr-2 text-sm"
             :placeholder="t('admin.fde.searchPlaceholder')"
+            @input="onSearchInput"
           >
         </label>
         <button
@@ -939,6 +959,15 @@ onBeforeUnmount(() => {
         @click="admin.loadUsers()"
       >{{ t('common.retry') }}</button>
     </p>
+
+    <!-- issue #1213 第一片：后端 `key-usage` 会明说「这是部分结果（网关 key 没取完）」。
+         不说的话，一列缺钥匙的 `—` 会被读成「真的没花钱」——钱的事不能含糊。 -->
+    <p
+      v-if="admin.keyUsageTruncated"
+      data-test="key-usage-truncated"
+      class="mb-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-amber-800"
+      role="status"
+    >{{ t('admin.fde.keyUsageTruncated') }}</p>
 
     <div data-test="user-list" class="rounded-lg border border-black/10 bg-white">
       <div
@@ -1206,6 +1235,16 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div><!-- /user-table-scroll（#817 步 4：整表横滚的容器） -->
+      <!-- issue #1213 第一片：服务端分页的「加载更多」页脚（详情同样走服务端，不再客户端过滤）。 -->
+      <LoadMore
+        v-if="admin.usersLoaded && admin.users.length > 0"
+        class="px-4 py-2"
+        :has-more="admin.usersNextCursor !== null"
+        :loading="admin.usersLoading"
+        :label="t('admin.fde.loadMore')"
+        data-test="users-load-more"
+        @load-more="loadMoreUsers"
+      />
     </div>
   </section>
 

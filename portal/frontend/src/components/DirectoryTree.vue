@@ -10,6 +10,7 @@ import { api, ApiError } from '../api';
 import { useAuthStore } from '../stores/auth';
 import type { TreeEntry } from '../lib/tree';
 import DirTreeNode from './DirTreeNode.vue';
+import LoadMore from './LoadMore.vue';
 
 // issue #101 P2：用户可见文案走 i18n（tree.* / common.*）。
 const { t } = useI18n();
@@ -32,22 +33,53 @@ const open = ref(false); // 面板展开开关（默认收起）
 const childMap = shallowReactive(new Map<string, TreeEntry[]>()); // pathKey → 单层条目
 const expandedSet = shallowReactive(new Set<string>()); // 已展开目录（pathKey）
 const loadingSet = shallowReactive(new Set<string>()); // 加载中的 pathKey
+/**
+ * issue #1213 第一片：每个目录自己的 keyset 游标（`pathKey → next_after`）。
+ * 非空 = 还有下一页（子项末尾渲染「加载更多」）；缺键 / `null` = 到底（不渲染按钮）。
+ * 与 `childMap/expandedSet/loadingSet` 同一模式（同一份状态由 DirectoryTree 持有、透传给节点），
+ * 所以 `reload()` 一处清完就全树归位。
+ */
+const nextAfterMap = shallowReactive(new Map<string, string | null>());
 const error = ref('');
 
-async function load(path: string) {
+/** `GET /api/files/tree` 的响应形状（issue #1213 第一片：多了 `truncated` / `next_after`）。 */
+interface TreePage {
+  entries?: TreeEntry[];
+  truncated?: boolean;
+  next_after?: string | null;
+}
+
+/**
+ * 拉一层目录。`more=true` 时带 `after=<该目录的游标>` 续页（结果**追加**到已有子项尾部）。
+ * 游标口径（服务端）：复合游标 `<rank>:<name>`，不透明，前端只原样回传。
+ * 续页失败**不**收起目录（已有子项还在，只是多一行错误）。
+ */
+async function load(path: string, more = false) {
   if (!props.cwd) return;
+  const after = more ? nextAfterMap.get(path) ?? null : null;
   loadingSet.add(path);
   try {
-    const data = await api<{ entries?: TreeEntry[] }>(
-      `/api/files/tree?cwd=${encodeURIComponent(props.cwd)}&path=${encodeURIComponent(path)}`,
-    );
-    childMap.set(path, data.entries ?? []);
+    // 手拼 query（不用 `URLSearchParams`）：它把 `~` 编成 `%7E`，与既有 URL 字节不一致
+    //（既有判据按 `encodeURIComponent` 的写法钉着）。
+    let url = `/api/files/tree?cwd=${encodeURIComponent(props.cwd)}&path=${encodeURIComponent(path)}`;
+    if (after) url += `&after=${encodeURIComponent(after)}`;
+    const data = await api<TreePage>(url);
+    const page = data.entries ?? [];
+    childMap.set(path, more ? [...(childMap.get(path) ?? []), ...page] : page);
+    nextAfterMap.set(path, data.truncated === true && typeof data.next_after === 'string' ? data.next_after : null);
   } catch (e) {
-    expandedSet.delete(path); // 加载失败：展开态回滚，错误行留在面板顶部
+    if (!more) expandedSet.delete(path); // 首次加载失败：展开态回滚，错误行留在面板顶部
     error.value = t('errors.treeLoadFailed', { message: e instanceof Error ? e.message : String(e) });
   } finally {
     loadingSet.delete(path);
   }
+}
+
+/** 展开目录的子项末尾点了「加载更多」⇒ 拿该目录自己的游标续一页。 */
+function loadMore(pathKey: string) {
+  if (!nextAfterMap.get(pathKey)) return;
+  error.value = '';
+  void load(pathKey, true);
 }
 
 /** 目录节点点击：展开/收起；首次展开触发下一层懒加载（点一级出一层）。 */
@@ -71,6 +103,7 @@ function reload() {
   childMap.clear();
   expandedSet.clear();
   loadingSet.clear();
+  nextAfterMap.clear(); // issue #1213：分页游标也跟着归位（否则 ↻ 之后旧游标还会被当下一页的起点）
   error.value = '';
   if (open.value) void load('');
 }
@@ -243,8 +276,20 @@ watch(open, (v) => { if (v && !childMap.has('') && !loadingSet.has('')) void loa
           :child-map="childMap"
           :expanded-set="expandedSet"
           :loading-set="loadingSet"
+          :next-after-map="nextAfterMap"
           :toggle-node="toggleNode"
           :file-click="fileClick"
+          :load-more="loadMore"
+        />
+        <!-- issue #1213 第一片：根层还有下一页时的「加载更多」（状态同节点透传那一套）。 -->
+        <LoadMore
+          v-if="nextAfterMap.get('')"
+          class="pl-4"
+          :has-more="Boolean(nextAfterMap.get(''))"
+          :loading="loadingSet.has('')"
+          :label="t('tree.loadMore')"
+          data-test="tree-load-more"
+          @load-more="loadMore('')"
         />
       </template>
     </div>

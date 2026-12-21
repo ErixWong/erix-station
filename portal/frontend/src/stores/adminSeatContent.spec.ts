@@ -1,0 +1,79 @@
+// issue #1213 第一片：管理台工位内容 store 的 FDE 下拉数据源改走 `GET /api/admin/fdes`。
+// 判据：
+//   • 请求的是 `/api/admin/fdes`（**不再**是分页的 `/api/admin/users`）；
+//   • 只保留 `fde_name` 非空的用户，字段只取 `{ fde_name, login }`；
+//   • 失败时写 error、usersLoaded 保持 false（不假装加载过）。
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { useAdminSeatContentStore } from './adminSeatContent';
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+function stubFetch(handler: (url: string) => Response): string[] {
+  const urls: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    urls.push(url);
+    return handler(url);
+  }));
+  return urls;
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  setActivePinia(createPinia());
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('adminSeatContent.loadUsers（GET /api/admin/fdes，issue #1213 第一片）', () => {
+  it('打的是 /api/admin/fdes（最小读面），不是分页的 /api/admin/users', async () => {
+    const urls = stubFetch(() => jsonResponse(200, {
+      items: [
+        { fde_name: 'alpha', login: 'alice' },
+        { fde_name: null, login: 'nobody' },
+        { fde_name: '', login: 'empty' },
+        { fde_name: 'beta', login: 'bob' },
+      ],
+    }));
+    const store = useAdminSeatContentStore();
+
+    const err = await store.loadUsers();
+
+    expect(err).toBeNull();
+    expect(urls).toEqual(['/api/admin/fdes']);
+    expect(store.fdeOptions).toEqual([
+      { fde_name: 'alpha', login: 'alice' },
+      { fde_name: 'beta', login: 'bob' },
+    ]);
+    expect(store.usersLoaded).toBe(true);
+    expect(store.loading).toBe(false);
+  });
+
+  it('缺 login / 整份 items 缺位都不炸（旧后端形状兜底）', async () => {
+    stubFetch(() => jsonResponse(200, { items: [{ fde_name: 'alpha' }] }));
+    const store = useAdminSeatContentStore();
+    await store.loadUsers();
+    expect(store.fdeOptions).toEqual([{ fde_name: 'alpha', login: '' }]);
+
+    stubFetch(() => jsonResponse(200, {}));
+    await store.loadUsers();
+    expect(store.fdeOptions).toEqual([]);
+  });
+
+  it('失败：返回并写入 error 原文，usersLoaded 保持 false', async () => {
+    stubFetch(() => jsonResponse(403, { error: { code: 'forbidden', message: '需要管理员权限' } }));
+    const store = useAdminSeatContentStore();
+
+    const err = await store.loadUsers();
+
+    expect(err).toBe('需要管理员权限');
+    expect(store.error).toBe('需要管理员权限');
+    expect(store.usersLoaded).toBe(false);
+    expect(store.loading).toBe(false);
+  });
+});

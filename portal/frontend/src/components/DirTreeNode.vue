@@ -5,6 +5,7 @@
 // 状态（childMap/expandedSet/loadingSet）由 DirectoryTree 持有并透传，保证 ↻ 与切目录时全树归位。
 import { useI18n } from 'vue-i18n';
 import type { TreeEntry } from '../lib/tree';
+import LoadMore from './LoadMore.vue';
 
 // issue #101 P2：用户可见文案走 i18n（common.emptyDir）。
 const { t } = useI18n();
@@ -15,8 +16,11 @@ const props = defineProps<TreeEntry & {
   childMap: Map<string, TreeEntry[]>;
   expandedSet: Set<string>;
   loadingSet: Set<string>;
+  /** issue #1213 第一片：每个目录自己的 keyset 游标（有值 = 还有下一页，子项末尾渲染「加载更多」）。 */
+  nextAfterMap: Map<string, string | null>;
   toggleNode: (pathKey: string) => void;
   fileClick: (pathKey: string) => void;
+  loadMore: (pathKey: string) => void;
 }>();
 
 // 节点键 = 相对路径（根层子节点即名字；嵌套为 a/b/c）。节点生命周期内静态。
@@ -58,8 +62,20 @@ function onClick() {
           :child-map="props.childMap"
           :expanded-set="props.expandedSet"
           :loading-set="props.loadingSet"
+          :next-after-map="props.nextAfterMap"
           :toggle-node="props.toggleNode"
           :file-click="props.fileClick"
+          :load-more="props.loadMore"
+        />
+        <!-- issue #1213 第一片：该目录还有下一页 ⇒ 子项末尾一行「加载更多」；到底了整行不渲染。 -->
+        <LoadMore
+          v-if="props.nextAfterMap.get(nodeKey)"
+          :has-more="Boolean(props.nextAfterMap.get(nodeKey))"
+          :loading="props.loadingSet.has(nodeKey)"
+          :label="t('tree.loadMore')"
+          :style="{ marginLeft: 18 + props.depth * 14 + 'px' }"
+          data-test="tree-load-more"
+          @load-more="props.loadMore(nodeKey)"
         />
       </template>
     </div>

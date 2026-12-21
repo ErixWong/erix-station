@@ -287,6 +287,9 @@ export const zhCN = {
     title: '文件树',
     selectDirFirst: '先选择应用',
     reloadHint: '刷新文件树',
+    // issue #1213 第一片：目录树的 keyset 分页（`GET /api/files/tree?after=&limit=`）——每个还有下一页的
+    // 目录在其子项末尾多一行「加载更多」（复用通用 `LoadMore` 组件）。
+    loadMore: '加载更多',
     // issue #472：上传（`POST /api/files/upload`）。文案覆盖工单要求的八项：按钮 / 上传中 / 成功 /
     // 失败 / 覆盖确认 / upload_disabled / 超限 / 断流。
     upload: {
@@ -2048,6 +2051,9 @@ export const zhCN = {
       noFdeNameHint: '该用户未配置 fde_name，无需 LLM 配置。',
       searchPlaceholder: '搜索登录名、显示名或 FDE 名称',
       searchEmpty: '没有匹配的用户。',
+      // issue #1213 第一片：服务端分页的「加载更多」页脚 + key-usage 截断提示。
+      loadMore: '加载更多',
+      keyUsageTruncated: '用量数据不完整：网关的密钥未全部取回，部分用户的「周期 / 用量」显示为「—」。以下数据仅供参照。',
       loadingUsers: '正在加载用户',
       // issue #648：FDE 名漂移（`users.fde_name` 被改名后 5 张表还钉旧名）的标红与展开原因文案。
       fdeNameDriftTitle: 'FDE 名已漂移（有表还钉在旧名上），点击查看原因',

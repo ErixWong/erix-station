@@ -492,3 +492,88 @@ describe('DirectoryTree 标题行刷新按钮（issue #1143）', () => {
     expect(last.searchParams.get('path')).toBe('');
   });
 });
+
+// ── issue #1213 第一片：目录树的 keyset 分页（`?after=&limit=` / `truncated` / `next_after`）──
+describe('DirectoryTree 分页（issue #1213 第一片）', () => {
+  /** 根层两页：第一页 src + README.md（还有下一页），第二页 zzz.txt（到底）。 */
+  function mockPagedFetch() {
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      const u = new URL(String(url), 'http://localhost');
+      const path = u.searchParams.get('path') ?? '';
+      const after = u.searchParams.get('after');
+      if (path === '' && after === null) {
+        return jsonResponse(200, {
+          entries: TREE['']!, truncated: true, next_after: 'f:README.md',
+        });
+      }
+      if (path === '' && after === 'f:README.md') {
+        return jsonResponse(200, {
+          entries: [{ name: 'zzz.txt', type: 'file' }], truncated: false, next_after: null,
+        });
+      }
+      if (path === 'src') {
+        return jsonResponse(200, { entries: TREE.src!, truncated: false, next_after: null });
+      }
+      return jsonResponse(200, { entries: [], truncated: false, next_after: null });
+    }));
+  }
+
+  it('truncated ⇒ 根层末尾渲染「加载更多」；到底（next_after=null）⇒ 按钮消失', async () => {
+    mockPagedFetch();
+    const wrapper = mountTree({ cwd: '~/projects/demo' });
+    await openPanel(wrapper);
+    expect(wrapper.get('[data-test="tree-load-more"]').text()).toBe('加载更多');
+
+    await wrapper.get('[data-test="tree-load-more"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.text()).toContain('zzz.txt'));
+    // 续页必须带 after 游标，且 path 不变
+    const last = new URL(String(vi.mocked(fetch).mock.calls.at(-1)![0]), 'http://localhost');
+    expect(last.searchParams.get('after')).toBe('f:README.md');
+    expect(last.searchParams.get('path')).toBe('');
+    // 到底 ⇒ 按钮消失
+    expect(wrapper.find('[data-test="tree-load-more"]').exists()).toBe(false);
+  });
+
+  it('加载更多是**追加**而不是替换（第一页的条目仍在），且不重复发第一页', async () => {
+    mockPagedFetch();
+    const wrapper = mountTree({ cwd: '~/projects/demo' });
+    await openPanel(wrapper);
+    await wrapper.get('[data-test="tree-load-more"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.text()).toContain('zzz.txt'));
+    expect(wrapper.text()).toContain('src');
+    expect(wrapper.text()).toContain('README.md');
+    // 恰好两次根层请求（第一页 + 续页）
+    const rootCalls = vi.mocked(fetch).mock.calls
+      .map(([u]) => new URL(String(u), 'http://localhost'))
+      .filter((u) => u.searchParams.get('path') === '');
+    expect(rootCalls).toHaveLength(2);
+  });
+
+  it('到底（truncated=false）的目录不渲染「加载更多」（反向判据）', async () => {
+    mockPagedFetch();
+    const wrapper = mountTree({ cwd: '~/projects/demo' });
+    await openPanel(wrapper);
+    const [srcBtn] = rowBtns(wrapper);
+    await srcBtn.trigger('click');
+    await vi.waitFor(() => expect(wrapper.text()).toContain('index.ts'));
+    // src 那层 truncated=false ⇒ 全屏只有根层那一个按钮（不是每层一个）
+    const buttons = wrapper.findAll('[data-test="tree-load-more"]');
+    expect(buttons).toHaveLength(1);
+  });
+
+  it('reload()：清掉各目录的游标（↻ 之后根层从第一页重来、按钮重新出现）', async () => {
+    mockPagedFetch();
+    const wrapper = mountTree({ cwd: '~/projects/demo' });
+    await openPanel(wrapper);
+    await wrapper.get('[data-test="tree-load-more"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.text()).toContain('zzz.txt'));
+    expect(wrapper.find('[data-test="tree-load-more"]').exists()).toBe(false);
+
+    await wrapper.get('[data-test="tree-reload"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.text()).toContain('src'));
+    expect(wrapper.text()).not.toContain('zzz.txt'); // 第二页不再残留
+    expect(wrapper.get('[data-test="tree-load-more"]').text()).toBe('加载更多');
+    const last = new URL(String(vi.mocked(fetch).mock.calls.at(-1)![0]), 'http://localhost');
+    expect(last.searchParams.has('after')).toBe(false); // 刷新后不带旧游标
+  });
+});

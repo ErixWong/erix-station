@@ -465,7 +465,7 @@ export async function fileTreeUnderProjects(
     // 其余类型（symlink/socket 等）不列：与 `fileTree` 一致，
     // 既不显示也不跟随。
   }
-  entries.sort(sortTreeEntries);
+  sortTreeEntries(entries);
 
   return pageTreeEntries(entries, {
     after, limit, defaultLimit: 500, maxLimit: PROJECTS_TREE_MAX,
