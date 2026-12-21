@@ -278,6 +278,8 @@ To switch to a review run later, change only the implementation, not the loop or
 |---|---|
 | no LLM binding (`resolveTitleLlmProvider` returns `null`) | `last_error='no_llm_binding'`, `fail_count++`, do not post; **2 in a row ⇒ auto-off** (`disabled_reason='degraded'`) + notify |
 | gateway unreachable / timeout / non-2xx | same as above (`last_error` records the **error code**, not the upstream raw text: it may contain a key echo) |
+
+The judge's gateway address follows the same selection as AI title: `llmGatewayAdminUrl ?? llmGatewayUrl` — inside the portal container only the backend address is reachable (`llmGatewayUrl` is the host loopback address used by host-network Traefik, see `docs/env.md`).
 | the judge's output does not fit the protocol (`verdict=null`) | `last_verdict='unclassified'`, `fail_count++`, **do not post** (do not guess CONTINUE and nag blindly); 2 in a row ⇒ off + notify |
 | 409 `run_in_progress` on delivery | a normal race (the user just sent one) ⇒ this tick skips silently, **not counted as a failure**, do not post |
 | 409 `no_active_container` on delivery / other delivery errors | `fail_count++` + `last_error`; 2 in a row ⇒ off + notify (§4.2 ④ already blocks most of it at the candidate layer) |

@@ -197,7 +197,7 @@ export function makeDefaultDeps(pool, cfg, log, now) {
     },
 
     judge: async ({ candidate, evidence }) => {
-      const provider = await resolveTitleLlmProvider(pool, candidate.user_id, { gatewayUrl: cfg.llmGatewayUrl }).catch(() => null);
+      const provider = await resolveTitleLlmProvider(pool, candidate.user_id, { gatewayUrl: cfg.llmGatewayAdminUrl ?? cfg.llmGatewayUrl }).catch(() => null);
       if (!provider) return { verdict: null, advice: '', raw: '', error: 'no_llm_binding' };
       // 判定前读管理台覆写的 system 提示词（读失败 / 无行 / 空 ⇒ 回落内置，不阻断判定）。
       // 只影响 system；末行输出契约由 coach-judge.js 固定。

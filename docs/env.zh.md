@@ -119,7 +119,7 @@ Traefik 侧对应配置：`certificatesResolvers.le.acme.dnsChallenge`，凭据�
 | `TRAEFIK_WEBSECURE_PORT` | Traefik `websecure` entrypoint 的监听端口（同上，host 网络） | 同上 | `443`（目标环境冲突未解时过渡用 `8443`，见 §5.1 与 §8.3） |
 | `TRAEFIK_ADMIN_PORT` | **管理台入口** `adminsecure` 的端口（#450 D0 定为 `9443`；避开 80/443/8090/8443 与号池 22000–29999）。⚠️ **两处耦合**：Traefik 真正 listen 的端口写在 `deploy/traefik/traefik.yml` 的 `adminsecure.address` 里**字面量**（静态文件不做 `${VAR}` 插值，实测见 `deploy/edge-routing.md` §4），而 `station-edge` 是 `network_mode: host`（宿主端口 = 容器端口，没有 `ports:` 可跟着 env 走）⇒ **改端口要同时改这两处，并且重启边缘**（静态配置只在启动时读）。两处一致性由 `portal/test/deploy-env-defaults.test.js` 机器判据钉住。管理台**不提供**端口写入口（写错静态配置 = 整个边缘起不来） | 部署面 `deploy/.env`（决策者 2026-11-05 定 9443） | `9443` |
 | portal 8080 | portal 服务端口，**publish 仅 `127.0.0.1:8080`（回环）**：portal 在 `backend` 网络，回环 publish 供 Traefik（host 网络）反代与 forwardAuth；不暴露 LAN（H-B 定稿 D-3，issue #5，规格 §5） | 平台规范固定 + 目标环境探测（回环 8080 可用性，§9 第 7 项） | `127.0.0.1:8080`（⚠️ 参考实例 A 上宿主 8080 已被占用——占用者见冷层 `~/projects/docs/station-dev-machine.md`；该机部署需迁移占用者或改 publish 端口） |
-| LiteLLM 数据面/管理面 | `station-litellm` 仅在 `litellm` profile 启动；宿主只发布到 `127.0.0.1`，默认端口由 `LITELLM_HOST_PORT` 控制。Traefik 通过 `LLM_GATEWAY_HOST` 访问；portal 容器内 AI-title 使用 `LLM_GATEWAY_ADMIN_URL`（backend 地址） | 平台规范固定 + 目标环境探测 | `127.0.0.1:4100`（默认） |
+| LiteLLM 数据面/管理面 | `station-litellm` 仅在 `litellm` profile 启动；宿主只发布到 `127.0.0.1`，默认端口由 `LITELLM_HOST_PORT` 控制。Traefik 通过 `LLM_GATEWAY_HOST` 访问；portal 容器内 AI-title 与教练判官使用 `LLM_GATEWAY_ADMIN_URL`（backend 地址） | 平台规范固定 + 目标环境探测 | `127.0.0.1:4100`（默认） |
 | station-db 5432 | 数据库端口，**仅 `backend` 网络内**（H-B：`control` 已取消），不 publish 宿主机；station-db 是独立 postgres 容器，与宿主既有实例互不可见 | 平台规范固定 | —（同上） |
 
 ### 5.1 通用部署前检查：ingress 端口可用性
