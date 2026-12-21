@@ -278,6 +278,8 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 |---|---|
 | 无 LLM 绑定（`resolveTitleLlmProvider` 返回 `null`） | `last_error='no_llm_binding'`、`fail_count++`，不投；**连续 2 次 ⇒ 自动关**（`disabled_reason='degraded'`）+ 通知 |
 | 网关不可达 / 超时 / 非 2xx | 同上（`last_error` 记**错误码**，不记上游原文：可能含密钥回显） |
+
+判官取网关地址与 AI 标题同一选型：`llmGatewayAdminUrl ?? llmGatewayUrl`——portal 容器内只有 backend 地址可达（`llmGatewayUrl` 是 host 网络 Traefik 用的宿主回环地址，见 `docs/env.md`）。
 | 判官输出不合协议（`verdict=null`） | `last_verdict='unclassified'`、`fail_count++`，**不投**（不猜 CONTINUE 去盲催）；连续 2 次 ⇒ 关 + 通知 |
 | 投递时 409 `run_in_progress` | 正常竞态（用户刚发了一条）⇒ 本拍静默跳过，**不计失败**、不投 |
 | 投递时 409 `no_active_container` / 其它投递错误 | `fail_count++` + `last_error`；连续 2 次 ⇒ 关 + 通知（§4.2 ④ 已在候选层挡掉大部分） |
