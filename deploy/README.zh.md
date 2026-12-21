@@ -78,13 +78,13 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 - **目标已存在**：未给 `--allow-existing` ⇒ exit 3（dry-run 与 `--execute` 同，写入之前退出）；给了 `--allow-existing` ⇒ 这些项从计划里剔除（跳过），其余照跑。
 
 三态（只有退出码是契约）：
-- **dry-run（默认，或 `--dry-run`）**：只打印计划 + 撞名清单；绝不 `mv` / `cp` / `rm` / `chmod` / `mkdir`。有撞名且未给 `--allow-existing` 时它**也** exit `3`，可当闸门用。
+- **dry-run（默认，或 `--dry-run`）**：只打印计划 + 撞名清单；**不修改迁移源与目标数据**（唯一的磁盘动作是在 `/tmp` 建一个枚举用的临时文件、随即删掉）。有撞名且未给 `--allow-existing` 时它**也** exit `3`，可当闸门用。
 - **execute（`--execute`，别名 `--apply`）**：阶段二按计划落盘。同设备用 `mv`；跨设备（用 `stat -c %d` 比较最近的已存在祖先判出）走 `cp -a` + `verify_copy` 校验（逐文件 `cmp` 内容比对 + 符号链接指向校验 + 条目计数）后才 `rm` 源。保属主 / `0770` 需要 root。绝不 `chmod -R`。
 - **allow-existing（`--allow-existing`）**：对 dry-run **与** `--execute` 都生效；只把「目标已存在」的项从计划里剔除（跳过）；跨源撞名仍 exit `3`，不因它放行。
 
 退出码：`0` 正常 · `2` 未知参数 · `3` 撞名（跨源：一律；目标已存在：未给 `--allow-existing`）——**尚未写入任何东西** · `4` 非法名段 · `5` `cp -a` 校验失败（保留源、不删）。
 
-⚠ **脚本实际扫的范围**（别指望更多）：脚本读目标根 `/docker/fde-station/users`（用于下面的纯提示清单）加上上面那两个源布局——`/docker` 下只认**名为 `fde-*`（`fde-station` 除外）且看起来像工位**的子目录为源：目录下至少有 `home` / `projects` / `cache` 之一（`looks_like_workstation_dir`；`fde-` 是约定保留给工位的前缀）。名字是 `fde-*` 但不具工位结构的，列入**跳过（不像工位：缺 home/projects/cache）**清单、绝不搬。撞名指「目标已存在」或「两个源指向同一目标」——脚本从不猜哪边对。仍留在目标根里的旧 D8 期残留**只列出来做提示**：脚本不删任何东西，也**不要据此去清理**（迁移成功后，每一个合法迁入的工位都满足同一个条件）。旧 `/docker` 根下其它位置（不属于上面那两个源）的残留本脚本压根不扫——如果还留在那儿，需人工处理，不归本脚本。
+⚠ **脚本实际扫的范围**（别指望更多）：脚本读目标根 `/docker/fde-station/users`（用于下面的纯提示清单）加上上面那两个源布局——`/docker` 下只认**名为 `fde-*`（`fde-station` 除外）且看起来像工位**的子目录为源：目录下至少有 `home` / `projects` / `cache` 之一（**且必须是目录**）（`looks_like_workstation_dir`；`fde-` 是约定保留给工位的前缀）。名字是 `fde-*` 但不具工位结构的，列入**跳过（不像工位：缺 home/projects/cache）**清单、绝不搬。撞名指「目标已存在」或「两个源指向同一目标」——脚本从不猜哪边对。仍留在目标根里的旧 D8 期残留**只列出来做提示**：脚本不删任何东西，也**不要据此去清理**（迁移成功后，每一个合法迁入的工位都满足同一个条件）。旧 `/docker` 根下其它位置（不属于上面那两个源）的残留本脚本压根不扫——如果还留在那儿，需人工处理，不归本脚本。
 
 辅助：`--map-name <fde>` 打印 `/docker/fde-station/users/<fde>`；`--map-legacy-name fde-<fde>` 对 #1197 布局目录名做同一映射（两者均为纯函数，不碰文件系统）；`--self-test` 在 `mktemp -d` 里自测映射 + 撞名 + 计划闸门逻辑 + 工位判据（绝不碰 `/docker` 或 `/srv`）。切片 CI 不执行本脚本（宿主迁移需 root），CI 只跑 `bash -n` + `--self-test` + `--map-name`。
 
@@ -98,9 +98,11 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
 
 # 2) 搬宿主基础设施目录
 #    先显式前置检查：目标已存在时 `mv` 会把源搬进目标**里面**（compose 仍挂目标本身 ⇒ 起空库），
-#    所以见到就停、人工处理。用 `mv -T`：目标存在时拒绝搬，而不是嵌套进去。
+#    所以见到就停、人工处理。`mv -T` 把目标当普通路径、不会把源**嵌套**进已有目录；
+#    但它**不是** no-clobber 保证（目标若被并发创建仍可能被覆盖）——所以下面这道前置检查是必需的。
+#    检查行同时覆盖悬空 symlink（`-L`）：`-e` 对悬空链接为假，但这样的目标依旧会被 `mv -T` 拦下/覆盖。
 for d in /docker/fde-station/db /docker/fde-station/edge/dynamic /docker/fde-station/edge/firewall; do
-  [ -e "$d" ] && { echo "STOP: 目标已存在，先人工处理：$d"; exit 1; }
+  if [ -e "$d" ] || [ -L "$d" ]; then echo "STOP: 目标已存在（或为悬空链接），先人工处理：$d"; exit 1; fi
 done
 mkdir -p /docker/fde-station/edge
 mv -T /docker/station-db           /docker/fde-station/db

@@ -36,7 +36,8 @@
 #
 # 安全语义（每条都在下面实现）：
 #   1. 两阶段：阶段一只读地扫完两个源、生成计划数组（PLAN_SRC/PLAN_DST/PLAN_LABEL）并登记撞名，
-#      不写盘；阶段二只有 --execute 且闸门通过后才按计划落盘。默认 DRY-RUN：只打印计划 + 撞名清单，
+#      不改动源/目标数据（只在 /tmp 建一个枚举用临时文件、随即删掉）；阶段二只有 --execute 且闸门通过后
+#      才按计划落盘。默认 DRY-RUN：只打印计划 + 撞名清单，
 #      绝不 mv/cp/chmod/mkdir；**有撞名且未给 --allow-existing 时 dry-run 也 exit 3**（脚本可据此当闸）。
 #   2. 跨文件系统不许 mv：先用 `stat -c %d` 比设备号；跨设备走 `cp -a` + 逐文件 cmp + 符号链接指向
 #      校验 + 条目计数（见 verify_copy）后才删源。
@@ -46,7 +47,7 @@
 #      脚本把这类"目标已存在"单独成清单报出，非零退出，除非 --allow-existing；绝不静默跳过。
 #   4. 保属主与权限：mv 天然保；cp -a 保 mode/owner/时间戳；用户空间目录口径 0770（落盘值，见 materializer），
 #      脚本不顺手 chmod -R，也不改属主（要 root 才保得住原 uid/gid）。
-#   5. 源 B 再叠一层判据：目录还要「看起来像工位」（至少含 home/projects/cache 之一，
+#   5. 源 B 再叠一层判据：目录还要「看起来像工位」（至少含 home/projects/cache 之一，**且必须是目录**，
 #      见 looks_like_workstation_dir）；只有名字像 fde-* 但没工位结构的只跳过、绝不搬。
 #
 # 本脚本不在切片 CI 里执行（宿主迁移需 root）；CI 只做 bash -n + --self-test + --map-name。
@@ -130,12 +131,13 @@ map_legacy_docker_userspace_name() {
 }
 
 # 纯函数：源 B 的目录是否「看起来像工位」。
-# 只看目录结构：至少有 home / projects / cache 三者之一才返回 0。
+# 只看目录结构：至少有 home / projects / cache 三者之一（**且必须是目录**）才返回 0。
 # 只看名字太宽：/docker 下任何 fde-* （含别的项目的 fde-station-* 之类）都会被当成工位迁走。
+# 评审 #1216（第三轮）：判据用 `-d` 而不是 `-e`——工位子项是目录，一个叫 `home` 的普通文件不算工位。
 looks_like_workstation_dir() {
   local dir="${1-}"
   [ -d "$dir" ] || return 1
-  [ -e "$dir/home" ] || [ -e "$dir/projects" ] || [ -e "$dir/cache" ] || return 1
+  [ -d "$dir/home" ] || [ -d "$dir/projects" ] || [ -d "$dir/cache" ] || return 1
   return 0
 }
 
@@ -198,6 +200,23 @@ same_device() {
 # 两个汇总值都相等），而校验一过就 `rm -rf` 源 ⇒ 丢掉迁移前唯一正确的那份。
 verify_copy() {
   local src="$1" dst="$2" rel tgt
+  # 按**源自身类型**分流：源可以是单个文件 / 符号链接（artifacts 就是文件！），
+  # 而下面的遍历只走 `find "$src" -mindepth 1`（源**子项**）——单文件源时循环 0 次，
+  # 随后只比 `find|wc -l`（1 = 1）⇒ 内容/指向根本没比过就返回 0、然后 rm -rf 源。
+  if [ -L "$src" ]; then
+    tgt="$(readlink "$src")"
+    [ "$(readlink "$dst" 2>/dev/null)" = "$tgt" ] || { warn "符号链接指向不一致：$src -> $tgt"; return 1; }
+    return 0
+  fi
+  if [ -f "$src" ]; then
+    [ -f "$dst" ] || { warn "目标缺文件：$dst"; return 1; }
+    cmp -s "$src" "$dst" || { warn "内容不一致：$src"; return 1; }
+    return 0
+  fi
+  if [ ! -d "$src" ]; then
+    warn "未覆盖的源条目类型（设备/管道/socket 等）：$src"
+    return 1
+  fi
   while IFS= read -r -d '' p; do
     rel="${p#"$src"/}"
     if [ -L "$p" ]; then
@@ -524,6 +543,28 @@ self_test() {
     echo "  ok: verify_copy 拒符号链接指向不同"
   fi
 
+  # 单文件源（artifacts 就是文件！）：旧实现只遍历源的**子项** ⇒ 单文件时循环 0 次，
+  # 只剩 `find|wc -l`（1 = 1）就返 0，内容/指向没比过就 rm -rf 源。
+  mkdir -p "$tmp/vcs"
+  printf 'AAAA' > "$tmp/vcs/src-file"; printf 'AAAA' > "$tmp/vcs/dst-file"
+  verify_copy "$tmp/vcs/src-file" "$tmp/vcs/dst-file" >/dev/null 2>&1 \
+    && echo "  ok: verify_copy 收单文件同内容" || { echo "  FAIL: 单文件同内容被误拒"; fail=1; }
+  printf 'BBBB' > "$tmp/vcs/dst-file"
+  if verify_copy "$tmp/vcs/src-file" "$tmp/vcs/dst-file" >/dev/null 2>&1; then
+    echo "  FAIL: 单文件同大小内容不同却过校验"; fail=1
+  else
+    echo "  ok: verify_copy 拒\"单文件同大小内容不同\""
+  fi
+  ln -s ./target-x "$tmp/vcs/src-link"; ln -s ./target-x "$tmp/vcs/dst-link"
+  verify_copy "$tmp/vcs/src-link" "$tmp/vcs/dst-link" >/dev/null 2>&1 \
+    && echo "  ok: verify_copy 收单文件符号链接指向一致" || { echo "  FAIL: 单文件符号链接指向一致被误拒"; fail=1; }
+  rm -f -- "$tmp/vcs/dst-link"; ln -s ./target-y "$tmp/vcs/dst-link"
+  if verify_copy "$tmp/vcs/src-link" "$tmp/vcs/dst-link" >/dev/null 2>&1; then
+    echo "  FAIL: 单文件符号链接指向不同却过校验"; fail=1
+  else
+    echo "  ok: verify_copy 拒单文件符号链接指向不同"
+  fi
+
   # 枚举失败必须报错：`while read < <(find …)` 会吞掉 find 的退出码（实测 set -euo pipefail 也吞），
   # 于是"没枚举全 + 退出码 0"= 迁移没做完却像成功了。enum_children 把 rc 检查接回来。
   if ( enum_children "$tmp/no-such-root-here" ) >/dev/null 2>&1; then
@@ -571,6 +612,11 @@ self_test() {
   looks_like_workstation_dir "$tmp/ws2" && echo "  ok: 含 projects 的目录判像工位" || { echo "  FAIL: 含 projects 没被判像工位"; fail=1; }
   mkdir -p "$tmp/ws3/cache"
   looks_like_workstation_dir "$tmp/ws3" && echo "  ok: 含 cache 的目录判像工位" || { echo "  FAIL: 含 cache 没被判像工位"; fail=1; }
+  # 工位子项是**目录**：一个叫 home 的普通文件不算工位（`-e` 会把它当成工位迁走）
+  mkdir -p "$tmp/wsfile"; printf 'x' > "$tmp/wsfile/home"
+  looks_like_workstation_dir "$tmp/wsfile" \
+    && { echo "  FAIL: home 是普通文件却被判像工位"; fail=1; } \
+    || echo "  ok: home 是普通文件判不像工位"
 
   # 计划层（两阶段）：撞名不产生待执行项，且闸门在任何写入之前返回非零
   # a) 跨源撞名：永远 exit 3，--allow-existing 也不放行

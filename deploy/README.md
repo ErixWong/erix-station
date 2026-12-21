@@ -78,13 +78,13 @@ The script is **two-phase**: phase 1 scans both sources read-only (userspace + a
 - **target already exists**: without `--allow-existing` → exit 3 (dry-run and `--execute` alike, before any write); with `--allow-existing` → those entries are dropped from the plan (skipped) and the rest runs.
 
 Three states (only the exit code is the contract):
-- **dry-run (default, or `--dry-run`)**: prints the plan + the collision list only; never `mv` / `cp` / `rm` / `chmod` / `mkdir`. It still exits `3` when there is a collision and `--allow-existing` was not given, so it can be used as a gate.
+- **dry-run (default, or `--dry-run`)**: prints the plan + the collision list only; it does **not** modify the migration sources or the target data (the only disk activity is one temporary file under `/tmp` used to enumerate entries, removed right after). It still exits `3` when there is a collision and `--allow-existing` was not given, so it can be used as a gate.
 - **execute (`--execute`, alias `--apply`)**: phase 2 writes the plan. Same-device entries use `mv`; cross-device entries (detected with `stat -c %d` on the nearest existing ancestor) use `cp -a` followed by `verify_copy` — a per-file `cmp` content comparison, a symlink-target check and an entry-count check — and only then `rm` the source. Needs root to preserve owner / `0770`. Never `chmod -R`.
 - **allow-existing (`--allow-existing`)**: applies to dry-run **and** `--execute`; it only drops "target already exists" entries from the plan (they are skipped). A cross-source collision still exits `3` and is never let through by it.
 
 Exit codes: `0` ok · `2` unknown argument · `3` a collision (cross-source: always; target already exists: `--allow-existing` not given) — nothing has been written · `4` an invalid name segment · `5` `cp -a` verify failed (source kept, not deleted).
 
-⚠ **Scope of what the script scans** (do not expect more than this): the script reads the target root `/docker/fde-station/users` (for the informational listing below) plus the two source layouts above — under `/docker` only sub-directories that are named `fde-*` (excluding `fde-station`) **and look like a workstation** count as sources: at least one of `home` / `projects` / `cache` must exist under the directory (`looks_like_workstation_dir`; the `fde-` prefix is a reserved convention for workstations). Anything named `fde-*` that does not have that shape is listed as **skipped (not a workstation: missing home/projects/cache)** and is never moved. A collision means *the target already exists* or *both sources map to the same target* — the script never guesses which side is right. D8-era leftovers that are still in the target root are only listed, for information: the script deletes nothing, and **do not clean them up on the strength of that listing** (after a successful migration every legitimately migrated workstation satisfies the same condition). Leftovers still sitting elsewhere under the old `/docker` root (anything that is not a source above) are not scanned by this script at all — if any are left, handle them manually; that is outside this script's job.
+⚠ **Scope of what the script scans** (do not expect more than this): the script reads the target root `/docker/fde-station/users` (for the informational listing below) plus the two source layouts above — under `/docker` only sub-directories that are named `fde-*` (excluding `fde-station`) **and look like a workstation** count as sources: at least one of `home` / `projects` / `cache` must exist **as a directory** under it (`looks_like_workstation_dir`; the `fde-` prefix is a reserved convention for workstations). Anything named `fde-*` that does not have that shape is listed as **skipped (not a workstation: missing home/projects/cache)** and is never moved. A collision means *the target already exists* or *both sources map to the same target* — the script never guesses which side is right. D8-era leftovers that are still in the target root are only listed, for information: the script deletes nothing, and **do not clean them up on the strength of that listing** (after a successful migration every legitimately migrated workstation satisfies the same condition). Leftovers still sitting elsewhere under the old `/docker` root (anything that is not a source above) are not scanned by this script at all — if any are left, handle them manually; that is outside this script's job.
 
 Helpers: `--map-name <fde>` prints `/docker/fde-station/users/<fde>`; `--map-legacy-name fde-<fde>` prints the same for a #1197-layout directory name (both are pure functions, touching nothing); `--self-test` self-tests the mapping + collision + plan-gate logic + the workstation-shape predicate inside a `mktemp -d` (never touches `/docker` or `/srv`). The script is not executed by slice CI (host migration needs root); CI only runs `bash -n` + `--self-test` + `--map-name`.
 
@@ -99,9 +99,13 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
 # 2) move the host infrastructure directories
 #    Pre-check first: if the destination already exists, `mv` would nest the source INSIDE it
 #    (resulting in an empty DB when compose mounts the target itself), so stop and resolve by hand.
-#    Hence `mv -T`: it refuses to move into an existing directory instead of nesting.
+#    Hence `mv -T`: it treats the destination as a plain path and never nests the source INSIDE an
+#    existing directory. It is NOT a no-clobber guarantee (a destination created concurrently can still
+#    be overwritten) — which is why the pre-check below is mandatory, not optional.
+#    The check also covers dangling symlinks (`-L`): `-e` is false for them, yet `mv -T` would still fail
+#    on (or clobber) such a target.
 for d in /docker/fde-station/db /docker/fde-station/edge/dynamic /docker/fde-station/edge/firewall; do
-  [ -e "$d" ] && { echo "STOP: 目标已存在，先人工处理：$d"; exit 1; }
+  if [ -e "$d" ] || [ -L "$d" ]; then echo "STOP: 目标已存在（或为悬空链接），先人工处理：$d"; exit 1; fi
 done
 mkdir -p /docker/fde-station/edge
 mv -T /docker/station-db           /docker/fde-station/db
