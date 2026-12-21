@@ -32,7 +32,7 @@ services:
       - SETGID
       - SETUID
     volumes:
-      - ${STATION_DB_DIR:-/docker/station-db}/:/var/lib/postgresql/data
+      - ${STATION_DB_DIR:-/docker/fde-station/db}/:/var/lib/postgresql/data
       # 首次初始化（空数据目录时执行一次）：建角色 + 设口令 + baseline + bootstrap + ownership 归正。
       # 角色口令经 600 权限的 deploy/.env 注入（deploy-contract §2.4），不进镜像/仓库。
       - ./db-init/00-init.sh:/docker-entrypoint-initdb.d/00-init.sh:ro
@@ -88,13 +88,13 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       # P3：ro 挂载用户空间根，供 proxy realpath 校验 bind source（防 symlink 逃逸）。
-      - ${ERIX_USERSPACE_ROOT_HOST:-/docker}:/docker:ro
+      - ${ERIX_USERSPACE_ROOT_HOST:-/docker/fde-station/users}:/docker/fde-station/users:ro
     environment:
       PORT: "2375"
       SOCKET_PATH: /var/run/docker.sock
       # bind source 根：USERSPACE_ROOT = 容器内路径（realpath 校验用）；USERSPACE_ROOT_HOST = 宿主路径（路径换算）。
-      USERSPACE_ROOT: /docker
-      USERSPACE_ROOT_HOST: ${ERIX_USERSPACE_ROOT_HOST:-/docker}
+      USERSPACE_ROOT: /docker/fde-station/users
+      USERSPACE_ROOT_HOST: ${ERIX_USERSPACE_ROOT_HOST:-/docker/fde-station/users}
       # 镜像白名单：与 FDE_IMAGE 同源 env（全串精确匹配；无缺省值，#643）
       # pin 形态 ① image@sha256:… 或 ② sha256:<imageId>（#27）
       IMAGE_ALLOWLIST: ${FDE_IMAGE:?FDE_IMAGE 必填：
@@ -160,16 +160,17 @@ services:
       - "127.0.0.1:${PORTAL_HOST_PORT:-18080}:8080"
     volumes:
       # 用户空间（D-6 直写宿主 bind mount，RW 同路径，user-space §2.2）；宿主路径可注入（开发期隔离用临时目录）。
-      # #1197：宿主与容器内同路径 `/docker`（自造的旧顶层命名空间已废除）。
-      - ${ERIX_USERSPACE_ROOT_HOST:-/docker}:/docker
+      # #1216：新部署的宿主数据目录统一收进 `/docker/fde-station/`；用户空间根宿主与容器内同路径
+      # `/docker/fde-station/users`（自造的旧顶层命名空间已废除）。
+      - ${ERIX_USERSPACE_ROOT_HOST:-/docker/fde-station/users}:/docker/fde-station/users
       # Traefik 动态配置（reconciler 单一写方，deploy-contract §4.2）；与 Traefik 侧共享宿主目录。
-      - ${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/station-edge/dynamic}:/etc/traefik/dynamic
+      - ${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/fde-station/edge/dynamic}:/etc/traefik/dynamic
       # issue #64 R1：run 终态产物（worktree bundle tar.gz）持久卷（deploy-contract §2.2 ④）。
-      - ${ERIX_ARTIFACTS_ROOT_HOST:-/docker/station-portal/artifacts}:/docker/station-portal/artifacts
+      - ${ERIX_ARTIFACTS_ROOT_HOST:-/docker/fde-station/portal/artifacts}:/docker/fde-station/portal/artifacts
       # issue #1163 Milestone B：防火墙规则目录（deploy-contract §2.2 ③）。reconciler 在此写 rules.v4（mode 600）。
       # ⚠ 只挂这一子目录，**不要**挂整个 station-edge 目录：reconciler 写方只应看见规则文件，
       #   不该拿到整个边缘配置面。宿主路径可注入（开发期隔离用临时目录）。
-      - ${FIREWALL_RULES_DIR_HOST:-/docker/station-edge/firewall}:/etc/traefik/firewall
+      - ${FIREWALL_RULES_DIR_HOST:-/docker/fde-station/edge/firewall}:/etc/traefik/firewall
     environment:
       PORT: "8080"
       # 运行时身份 station_portal（最小 DML，deploy-contract §2.4/§3）
@@ -187,9 +188,9 @@ services:
       STATION_STACK_ID: ${STATION_STACK_ID:-default}
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-604800}
       # ---- WP2a：materializer + 路由 reconciler ----
-      ERIX_USERSPACE_ROOT: /docker
+      ERIX_USERSPACE_ROOT: /docker/fde-station/users
       # F3：bind source 用宿主路径（与容器内 ERIX_USERSPACE_ROOT 解耦）
-      ERIX_USERSPACE_ROOT_HOST: ${ERIX_USERSPACE_ROOT_HOST:-/docker}
+      ERIX_USERSPACE_ROOT_HOST: ${ERIX_USERSPACE_ROOT_HOST:-/docker/fde-station/users}
       # workspace 自动清理默认关闭；显式正数才启用目录清理（数据库记录永久保留）。
       ERIX_WORKSPACE_RETENTION_DAYS: ${ERIX_WORKSPACE_RETENTION_DAYS:-0}
       TRAEFIK_DYNAMIC_DIR: /etc/traefik/dynamic
@@ -197,8 +198,8 @@ services:
       PORTAL_HOST: ${PORTAL_HOST:-station.localhost}
       PORTAL_INTERNAL_HOSTS: ${PORTAL_INTERNAL_HOSTS:-}
       PORTAL_BACKEND_URL: http://127.0.0.1:${PORTAL_HOST_PORT:-18080}
-      # issue #64 R1：run 终态产物持久卷（容器内路径；#1197 与宿主同名 `/docker/station-portal/artifacts`；宿主路径经 ERIX_ARTIFACTS_ROOT_HOST 注入）。
-      ERIX_ARTIFACTS_ROOT: /docker/station-portal/artifacts
+      # issue #64 R1：run 终态产物持久卷（容器内路径；#1216 与宿主同名 `/docker/fde-station/portal/artifacts`；宿主路径经 ERIX_ARTIFACTS_ROOT_HOST 注入）。
+      ERIX_ARTIFACTS_ROOT: /docker/fde-station/portal/artifacts
       TRAEFIK_ENTRYPOINT: web
       # 2026-11-06：用户面 HTTPS 入口（工作台 + 预览 host 同时挂 websecure + tls）。
       # **缺省空 = 不挂**（老部署 routes.yml 字节不变）；本机设 `websecure`（:8443，443 被本机 nginx 占着）。
@@ -398,7 +399,8 @@ services:
     tmpfs:
       - /tmp:mode=1777,uid=65532,gid=65532
     volumes:
-      - ./litellm/config.yaml:/app/config.yaml:ro
+      # LiteLLM 持久化配置（宿主侧可注入；仓库里的 deploy/litellm/config.yaml 只是建站模板）。
+      - ${LITELLM_CONFIG_HOST:-/docker/fde-station/litellm/config.yaml}:/app/config.yaml:ro
     environment:
       HOME: /home/nonroot
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
@@ -450,6 +452,6 @@ services:
       # 缺省 = 共享同一份文件，渲染不变、不 recreate。
       - ${TRAEFIK_STATIC_HOST:-./traefik/traefik.yml}:/etc/traefik/traefik.yml:ro
       # 动态配置目录与 portal（reconciler）共享宿主目录；Traefik 侧只读（deploy-contract §4.2）。
-      - ${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/station-edge/dynamic}:/etc/traefik/dynamic/:ro
+      - ${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/fde-station/edge/dynamic}:/etc/traefik/dynamic/:ro
     # 开发期 http，无 acme.json / 证书；部署期证书与 logs 见 deploy-contract §2.2/§4.3
     # 注：开发期绑定 8090/8443（>1024）无需 NET_BIND_SERVICE；生产 80/443 需 cap_add: [NET_BIND_SERVICE]

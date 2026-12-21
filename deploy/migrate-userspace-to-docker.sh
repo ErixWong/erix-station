@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
 #
-# migrate-userspace-to-docker.sh —— 把旧的 `/srv/erix` 用户空间/artifacts 迁到新形态 `/docker`（issue #1197）。
+# migrate-userspace-to-docker.sh —— 把旧的 `/srv/erix` 用户空间/artifacts 迁到新形态 `/docker/fde-station`（issue #1197 / #1216）。
 #
-# 映射（唯一真值口径来自 portal/shared/user-space-dir.js：目录名 = `fde-<fde_name>`）：
-#   /srv/erix/users/<fde>      ->   /docker/fde-<fde>
-#   /srv/erix/artifacts/<x>    ->   /docker/station-portal/artifacts/<x>
+# 映射（唯一真值口径来自 portal/shared/user-space-dir.js：#1216 起宿主目录名 = `<fde_name>`，不再带 `fde-` 前缀）：
+#   /srv/erix/users/<fde>      ->   /docker/fde-station/users/<fde>
+#   /srv/erix/artifacts/<x>    ->   /docker/fde-station/portal/artifacts/<x>
 #
 # 用法：
 #   deploy/migrate-userspace-to-docker.sh                      # 默认 = DRY-RUN，不落任何写操作
 #   deploy/migrate-userspace-to-docker.sh --dry-run            # 同上，显式
 #   deploy/migrate-userspace-to-docker.sh --execute            # 真正落盘（宿主侧需 root：保属主/0770）
 #   deploy/migrate-userspace-to-docker.sh --execute --allow-existing   # 目标已存在的项跳过而非拒绝
-#   deploy/migrate-userspace-to-docker.sh --map-name alice     # 纯函数：打印 /docker/fde-alice（不碰文件系统）
+#   deploy/migrate-userspace-to-docker.sh --map-name alice     # 纯函数：打印 /docker/fde-station/users/alice（不碰文件系统）
 #   deploy/migrate-userspace-to-docker.sh --self-test          # 在 mktemp 目录里自测映射与撞名判定（不碰 /docker、/srv）
 #
 # 安全语义（每条都在下面实现）：
 #   1. 默认 DRY-RUN：只打印计划 + 撞名清单，绝不 mv/cp/chmod/mkdir。
 #   2. 跨文件系统不许 mv：先用 `stat -c %d` 比设备号；跨设备走 `cp -a` + 校验（du 字节 + 文件数）后才删源。
 #   3. 目标已存在：默认**拒绝**（退出码 3），不覆盖；`--allow-existing` 才跳过继续。
-#      ⚠ #1197 硬需求：/docker 根下残留的旧 D8 目录（fde-check01、fde-c4a、fde-prov-*、fde-e2eopr-<hex> …，内含 work/）
+#      ⚠ #1197 硬需求：旧部署残留的 D8 目录（fde-check01、fde-c4a、fde-prov-*、fde-e2eopr-<hex> …，内含 work/）
 #      会被 workspaceExists() 当成真实工位。脚本把这类"目标已存在"单独成清单报出，非零退出，
 #      除非 --allow-existing；绝不静默跳过。
 #   4. 保属主与权限：mv 天然保；cp -a 保 mode/owner/时间戳；用户空间目录口径 0770（落盘值，见 materializer），
@@ -31,10 +31,9 @@ set -euo pipefail
 # --- 常量（与 portal/shared/user-space-dir.js、config.js 缺省一致）-----------------
 readonly SRC_USERS_ROOT='/srv/erix/users'
 readonly SRC_ARTIFACTS='/srv/erix/artifacts'
-readonly DST_ROOT='/docker'
-readonly DST_FDE_PREFIX='fde-'                       # userSpaceDir 的前缀口径
-readonly DST_USERS_ROOT="${DST_ROOT}"                # 新形态：用户空间根就是 /docker
-readonly DST_ARTIFACTS='/docker/station-portal/artifacts'
+readonly DST_ROOT='/docker/fde-station'
+readonly DST_USERS_ROOT="${DST_ROOT}/users"        # #1216：用户空间根 = /docker/fde-station/users
+readonly DST_ARTIFACTS='/docker/fde-station/portal/artifacts'
 
 DRY_RUN=1
 ALLOW_EXISTING=0
@@ -57,7 +56,7 @@ map_userspace_name() {
     printf 'invalid fde name: %q\n' "$name" >&2
     return 4
   fi
-  printf '%s\n' "${DST_USERS_ROOT}/${DST_FDE_PREFIX}${name}"
+  printf '%s\n' "${DST_USERS_ROOT}/${name}"
 }
 
 map_artifact_name() {
@@ -166,7 +165,7 @@ move_one() {
   COUNT_CREATED=$((COUNT_CREATED + 1))
 }
 
-# 用户空间目录迁移：源 /srv/erix/users/<fde> -> /docker/fde-<fde>
+# 用户空间目录迁移：源 /srv/erix/users/<fde> -> /docker/fde-station/users/<fde>
 migrate_userspace_entry() {
   local name="$1" dst
   dst="$(map_userspace_name "$name")"   # 非法名会 return 4 -> set -e 触发；已在上层过滤
@@ -178,7 +177,7 @@ migrate_userspace_entry() {
   move_one "${SRC_USERS_ROOT}/${name}" "$dst" "userspace/${name}"
 }
 
-# artifacts 内容迁移：/srv/erix/artifacts/<x> -> /docker/station-portal/artifacts/<x>
+# artifacts 内容迁移：/srv/erix/artifacts/<x> -> /docker/fde-station/portal/artifacts/<x>
 migrate_artifacts() {
   [ -d "$SRC_ARTIFACTS" ] || { log "(源 artifacts 目录不存在，跳过：$SRC_ARTIFACTS)"; return 0; }
   log "artifacts：$SRC_ARTIFACTS/*  ->  $DST_ARTIFACTS/"
@@ -202,18 +201,17 @@ migrate_artifacts() {
   done
 }
 
-# DST 下已存在、SRC 根里没有对应工位的 `fde-*` 目录 = **孤儿**（旧 D8 原案的容器 cwd 残留等）。
+# DST 下已存在、SRC 根里没有对应工位的目录 = **孤儿**（旧 D8 原案的容器 cwd 残留等）。
 # 新形态下 workspaceExists()/目录拉列表会把它们当成真实工位 ⇒ 必须列出来；脚本不删，只报。
 # ⚠ 必须在迁移循环**之前**调用：`mv` 之后源目录就没了，刚迁完的工位会被自己误判成孤儿。
 report_orphan_dirs() {
   [ -d "$DST_USERS_ROOT" ] || return 0
   local name orphans=0 path
   log ""
-  log "孤儿 ${DST_FDE_PREFIX}* 目录（目标根下有、源根里没有 ⇒ 不是迁移项，但会被 workspaceExists() 当真实工位）："
-  enum_children "$DST_USERS_ROOT" -type d -name "${DST_FDE_PREFIX}*"
+  log "孤儿目录（目标根下有、源根里没有 ⇒ 不是迁移项，但会被 workspaceExists() 当真实工位）："
+  enum_children "$DST_USERS_ROOT" -type d
   for path in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
     name="$(basename "$path")"
-    name="${name#"$DST_FDE_PREFIX"}"
     [ -e "$SRC_USERS_ROOT/$name" ] && continue
     orphans=$((orphans + 1))
     if [ -d "$path/work" ]; then
@@ -231,7 +229,7 @@ report_orphan_dirs() {
 
 plan_and_run() {
   log "#1197 用户空间迁移（$([ "$DRY_RUN" = 1 ] && echo DRY-RUN || echo EXECUTE)，allow-existing=$ALLOW_EXISTING）"
-  log "用户空间：$SRC_USERS_ROOT/<fde>  ->  $DST_USERS_ROOT/${DST_FDE_PREFIX}<fde>"
+  log "用户空间：$SRC_USERS_ROOT/<fde>  ->  $DST_USERS_ROOT/<fde>"
   report_orphan_dirs
   if [ -d "$SRC_USERS_ROOT" ]; then
     local name path
@@ -255,7 +253,7 @@ plan_and_run() {
     local c
     for c in "${COLLISIONS[@]}"; do log "  - $c"; done
     log ""
-    log "  注意：/docker 根下残留的旧 D8 目录（fde-check01、fde-c4a、fde-prov-*、fde-e2eopr-<hex> …）"
+    log "  注意：旧部署残留的旧 D8 目录（fde-check01、fde-c4a、fde-prov-*、fde-e2eopr-<hex> …）"
     log "  在新形态下会被 workspaceExists() 当成真实工位；名字撞车但来源不同的，请人工核对后处理。"
     if [ "$ALLOW_EXISTING" != "1" ]; then
       log ""
@@ -271,18 +269,18 @@ self_test() {
   eq() { if [ "$1" = "$2" ]; then echo "  ok: $3"; else echo "  FAIL: $3 (got '$1' want '$2')"; fail=1; fi; }
 
   # 映射
-  eq "$(map_userspace_name alice)"          "/docker/fde-alice"    "map alice"
-  eq "$(map_userspace_name my-fde)"         "/docker/fde-my-fde"   "map 含连字符 my-fde"
-  eq "$(map_userspace_name fde-x)"          "/docker/fde-fde-x"    "map 已带前缀 fde-x -> 再前缀一次"
-  eq "$(map_artifact_name run123.tar.gz)"   "/docker/station-portal/artifacts/run123.tar.gz" "map artifact"
+  eq "$(map_userspace_name alice)"          "/docker/fde-station/users/alice"      "map alice"
+  eq "$(map_userspace_name my-fde)"         "/docker/fde-station/users/my-fde"     "map 含连字符 my-fde"
+  eq "$(map_userspace_name fde-x)"          "/docker/fde-station/users/fde-x"      "map fde-x -> 原名直通"
+  eq "$(map_artifact_name run123.tar.gz)"   "/docker/fde-station/portal/artifacts/run123.tar.gz" "map artifact"
   # 非法名被拒
   map_userspace_name '..' >/dev/null 2>&1 && { echo "  FAIL: .. 应被拒"; fail=1; } || echo "  ok: 拒 .."
   map_userspace_name ''   >/dev/null 2>&1 && { echo "  FAIL: 空串应被拒"; fail=1; } || echo "  ok: 拒 空串"
   map_userspace_name 'a/b' >/dev/null 2>&1 && { echo "  FAIL: 含斜杠应被拒"; fail=1; } || echo "  ok: 拒 含斜杠"
 
   # 撞名判定（在 tmp 里造目标已存在）
-  mkdir -p "$tmp/docker/fde-alice"
-  [ -e "$tmp/docker/fde-alice" ] && echo "  ok: 目标存在可被检测为撞名" || { echo "  FAIL: 撞名检测"; fail=1; }
+  mkdir -p "$tmp/docker/fde-station/users/alice"
+  [ -e "$tmp/docker/fde-station/users/alice" ] && echo "  ok: 目标存在可被检测为撞名" || { echo "  FAIL: 撞名检测"; fail=1; }
 
   # 跨设备判定：同一 tmp 内应判同设备
   same_device "$tmp/a/b/c" "$tmp/d/e" && echo "  ok: 同 tmp 判同设备" || { echo "  FAIL: same_device 同目录"; fail=1; }
