@@ -1756,7 +1756,11 @@ async function startRun(msg) {
         if (typeof chunk === 'string' && chunk.length > 0) emitEvent('reasoning_delta', { text: chunk });
       },
       onToolCall: (fragment) => {
-        if (fragment && typeof fragment === 'object') emitEvent('tool_call_delta', fragment);
+        // issue #1206：引擎 fragment 是 camelCase（`{ index, id, name, argumentsDelta, toolCallKey }`），
+        // 必须经 `toolCallDeltaPayload` 规范化成契约三键再发（原样转发 ⇒ 前端 `d.tool_call_id` 恒 undefined）。
+        // 约定：`payload` 为 `null` 或**没有任何键**（如 fragment 只有 `index`）就不发，避免往流里推空帧。
+        const payload = toolCallDeltaPayload(fragment);
+        if (payload !== null && Object.keys(payload).length > 0) emitEvent('tool_call_delta', payload);
       },
       onJudge: (info) => {
         if (info && typeof info === 'object') emitEvent('judge', info);
@@ -1984,6 +1988,35 @@ async function startRun(msg) {
     // 给 agentd 足够时间接收 run_finished 后再退出（IPC 有序，send 即已入队，短延迟防 race）。
     setTimeout(() => process.exit(0), 200);
   }
+}
+
+/**
+ * `tool_call_delta` 载荷规范化：引擎 fragment → 本站契约三键（issue #1206）。
+ *
+ * 引擎 fragment 的实际形状（erix-agent 0.39.0）：`{ index, id?, name?, argumentsDelta?, toolCallKey? }`——
+ * `id`/`name`/`argumentsDelta` 出自 `src/messages/openai-normalization.js` 的 `addToolCallDelta`，
+ * `toolCallKey` 是 `src/loop/provider-runner.js` 再挂上去的。
+ * 本站契约的读点是 `docs/api/portal.md` §5.3 第 11 行（`tool_call_id` / `name?` / `arguments_delta`）
+ * 与前端 `portal/frontend/src/composables/useEventStream.ts` 的 `case 'tool_call_delta'`
+ * （读 `d.tool_call_id` / `d.name` / `d.arguments_delta`）。
+ *
+ * issue #1206 的缺陷口径：`onToolCall` 原样转发引擎 fragment ⇒ 前端 `d.tool_call_id` 恒 `undefined`，
+ * 整条分支成了死代码，流式工具卡的参数从未渲染（原有前端单测喂 snake_case 夹具，抓不到）。
+ * 这里只取契约三键，且**只在值为非空字符串时写键**（缺 / 空串 / 非字符串 ⇒ 不写该键）；
+ * **不带** `index` / `toolCallKey` / camelCase 键。
+ * 返回 `null` 表示入参不是普通对象；返回空对象（如 fragment 只有 `index`）由调用方约定不发
+ * （`onToolCall` 见 `Object.keys(payload).length === 0` ⇒ 不 emit，避免往流里推空帧）。
+ * `export` 仅为单测可见面，同 `loopEventPayload` 的先例。
+ */
+export function toolCallDeltaPayload(fragment) {
+  if (typeof fragment !== 'object' || fragment === null || Array.isArray(fragment)) return null;
+  const payload = {};
+  if (typeof fragment.id === 'string' && fragment.id !== '') payload.tool_call_id = fragment.id;
+  if (typeof fragment.name === 'string' && fragment.name !== '') payload.name = fragment.name;
+  if (typeof fragment.argumentsDelta === 'string' && fragment.argumentsDelta !== '') {
+    payload.arguments_delta = fragment.argumentsDelta;
+  }
+  return payload;
 }
 
 process.send?.({ type: MSG.WORKER_READY, pid: process.pid });
