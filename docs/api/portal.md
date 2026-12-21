@@ -50,13 +50,14 @@
 | Project | `PATCH /api/projects/:id` | **retired `410 project_api_retired`** (§3.5) |
 | Project | `DELETE /api/projects/:id` | **retired `410 project_api_retired`** (§3.6) |
 | Directory | `GET /api/dirs` | Directory dropdown: the first-level directories of `~/projects/` + a badge for non-terminal runs (P5 "directories are projects"; **this table had missed it before, now added**) |
-| Directory | `GET /api/files/tree?cwd=&path=` | One-level lazy expansion of the directory tree (read-only, rejects symlinks segment by segment; missed before, now added) |
+| Directory | `GET /api/files/tree?cwd=&path=&after=&limit=` | One-level lazy expansion of the directory tree (read-only, rejects symlinks segment by segment; missed before, now added). **keyset pagination (#1213)**: `limit` defaults to 500, capped at 2000; `after` is an opaque composite cursor `<rank>:<name>` (`rank` in `d`\|`f`, directories first + code-point order on the name; an invalid `after` gives 400 `validation_failed` with `details.field='after'`); the response is `{entries, truncated, next_after}` (`next_after` is `null` when `truncated === false`) |
 | Directory | `GET /api/file?cwd=&path=` | Read-only preview of a single file (≤ 2MB, over the limit errors out rather than truncating; missed before, now added) |
 | Directory | `GET /api/git-light?cwd=` | **the wrap-up light** (issue #359, decision D9): `{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`; read-only, zero writes, the host reads `.git` directly. **discovery is limited to within 2 levels of the project directory** (root = depth 0, `root/x` = 1, `root/x/y` = 2; repos at depth 3 and below do not participate, and `partial` is not recorded, #494). **if the scan did not finish (budget exhausted by directory count or repo count capped), only the green/yellow promise is voided, not the red already seen** (`partial:true` but `light:red` is kept, #494). **runtime prerequisite: the image needs `git`** (the `portal/Dockerfile` apt layer), and when it is missing everything reports `grey / git_unavailable` |
 | Admin | `GET /api/admin/fdes/:fdeName/git-credential` | Queries a Git credential's host, username and mask |
 | Admin | `PUT /api/admin/fdes/:fdeName/git-credential` | Configures a Git host credential |
 | Admin | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | Deletes a Git host credential |
-| Admin | `GET /api/admin/users` | User list (excludes password hash/TOTP seed) |
+| Admin | `GET /api/admin/fdes` | Minimal read surface for the FDE dropdown (always complete, unaffected by user-list pagination; #1213): `{items: [{fde_name, login}]}`, only users with a non-empty `fde_name`, ascending by `fde_name`; admin-only |
+| Admin | `GET /api/admin/users?q=&limit=&cursor=` | User list (excludes password hash/TOTP seed). **Server-side pagination (#1213)**: `q` is a case-insensitive substring match over `login`/`display_name`/`fde_name` (empty/whitespace means absent); `limit` defaults to 20, capped at 100; `cursor` is the previous page's `next_cursor` (keyset, no drops or repeats; invalid gives 400 `validation_failed` with `details.field='cursor'`); the response is `{items, next_cursor}` (`next_cursor` is `null` at the end); no parameters = the first page of 20 |
 | Admin | `POST /api/admin/users` | Creates a local FDE user |
 | Admin | `PATCH /api/admin/users/:id` | Updates a user's profile, role, FDE name, or status |
 | Admin | `DELETE /api/admin/users/:id` | Deactivates a user; when it has FDE resources, offboards asynchronously (the user row is kept permanently) |
@@ -6529,9 +6530,22 @@ When the status alignment would take the **last active administrator** out of th
 
 All user-management routes require `requireAdmin`: no session returns `401 unauthorized`; a non-admin session returns `403 forbidden`. User IDs are UUIDs. User objects never contain `password_hash` or `totp_secret`.
 
+### `GET /api/admin/fdes`
+
+The **minimal read surface** behind the FDE dropdown (issue #1213 slice 1). `GET /api/admin/users` is now server-paginated
+(20 per page by default), so a dropdown reading it would silently lose FDE seats past the 20th — hence a separate, **always
+complete** endpoint:
+
+```json
+{ "items": [ { "fde_name": "alpha", "login": "alice" } ] }
+```
+
+Only users with a non-empty `fde_name` are returned, the fields are just `fde_name` / `login`, ordered ascending by `fde_name`;
+admin-only (same guard as the neighbouring admin endpoints).
+
 ### `GET /api/admin/users`
 
-Returns `{ "items": [...] }`. Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale` (#828 P1: per-account language preference, `null` = follow the browser), and `offboarding` (`null` or `{ "state", "step", "error", "errorEn", "workspace_purge_after" }`; `errorEn` is an **additive optional** English leg — see the note below the onboarding retry endpoint). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
+Returns `{ "items": [...], "next_cursor": <string|null> }` (#1213: `next_cursor` is the keyset cursor for the next page, `null` at the end). Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale` (#828 P1: per-account language preference, `null` = follow the browser), and `offboarding` (`null` or `{ "state", "step", "error", "errorEn", "workspace_purge_after" }`; `errorEn` is an **additive optional** English leg — see the note below the onboarding retry endpoint). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
 
 **Rendering of the admin user table (issue #817, pure frontend, this contract is untouched)**: these fields occupy **one column** in the table, headed `工位` in the zh locale and Seat in the en locale; the header strings live in portal/frontend/src/i18n/locales/zh-CN.ts:2030 and en.ts:2049,
 and **one row per state**: `—` (no `onboarding` and no `offboarding`; the dash itself is emitted at portal/frontend/src/views/AdminUsersView.vue:819) / `就绪` — gloss "ready" (zh-CN.ts:2034), `onboarding.state=done` and not retired, faint text——the default state must not grab attention) /
