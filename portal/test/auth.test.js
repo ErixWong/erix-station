@@ -122,7 +122,8 @@ test('#1087 pending 携带口令那一刻的 auth_epoch：consumePendingToken �
   // 第一步之后口令又被重设（现库 auth_epoch=9）：消费带回的仍必须是**旧的那一版 7**。
   pool.users[0].auth_epoch = 9;
   const consumed = await auth.consumePendingToken(pool, token, { now: new Date(t0.getTime() + 1000) });
-  assert.deepEqual(consumed, { userId: 'u1', authEpoch: 7 }, '带回的是携带的那一版，不是库里的当前版');
+  assert.deepEqual(consumed, { userId: 'u1', authEpoch: 7, verifiedFactors: [], authPolicyEpoch: 0 },
+    '带回的是携带的那一版，不是库里的当前版（#1214 片 1a 又 additive 带出 verifiedFactors / authPolicyEpoch）');
 
   // 拿它去建会话 ⇒ 条件插入按 7 比对、库里已是 9 ⇒ 插不进去（会话不签发）。
   assert.equal(await auth.createSession(pool, 'u1', { expectedAuthEpoch: consumed.authEpoch, now: t0 }), null,

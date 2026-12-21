@@ -154,7 +154,7 @@ export async function authenticate(pool, login, password, { log } = {}) {
   // `expectedAuthEpoch`，**不许**在建会话前另读一次：另读 = 读到的是重设后的新版 ⇒ 条件插入照过
   // ⇒ 签出一枚基于旧口令证明的会话（本单阻断项 #1）。它只在登录流程内部用，**不进** user DTO。
   const res = await pool.query(
-    `SELECT id, login, display_name, role, fde_name, auth_source, status, password_hash, must_change_password, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, locale, auth_epoch
+    `SELECT id, login, display_name, role, fde_name, auth_source, status, password_hash, must_change_password, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, locale, auth_epoch, password_login_enabled, auth_policy_epoch
        FROM users WHERE lower(login) = lower($1) AND status = 'active'`,
     [login],
   );
@@ -195,6 +195,16 @@ export async function authenticate(pool, login, password, { log } = {}) {
     // 口令直通路径直接拿它当 `expectedAuthEpoch`；要过二因素的路径把它写进 pending 行携带下去。
     // 缺键（旧驱动/漏选列）按 0：与存量账号「从未重设」同义，条件插入照旧命中。
     authEpoch: Number(row.auth_epoch ?? 0),
+    // #1214 片 1a：「允许用口令登录」这一开关（迁移 0063）。与 `mailOtpEnabled` 同一层（判定输入，
+    // 不是给前端的 user DTO）。
+    // ⚠ **缺键按 true**（`!== false`，同 `totpLoginEnabled` 的理由：列默认 true，「没读到」的正确含义是
+    //   「没被谁关掉过」）—— 写成 `=== true` 就等于让一次漏选列把所有人打成免口令登录。
+    passwordLoginEnabled: row.password_login_enabled !== false,
+    // #1214 片 1a：认证**策略**版本号（迁移 0063）。与 `authEpoch` 完全同口径：
+    //   这是**口令校验这同一刻**从同一行读到的值，登录路径拿它当 `createSession` 的
+    //   `expectedAuthPolicyEpoch`（**不许**在建会话前另读一次——那个窗口里管理员可能刚改完策略）。
+    //   缺键（旧驱动/漏选列）按 0：与「策略从未被改过」同义，条件插入照旧命中。
+    authPolicyEpoch: Number(row.auth_policy_epoch ?? 0),
   };
 }
 
@@ -210,23 +220,34 @@ export async function authenticate(pool, login, password, { log } = {}) {
 export async function createPendingToken(
   pool,
   userId,
-  { ip = null, userAgent = null, ttlSeconds = 120, now = new Date(), authEpoch } = {},
+  { ip = null, userAgent = null, ttlSeconds = 120, now = new Date(), authEpoch, authPolicyEpoch } = {},
 ) {
   const token = await generatePendingToken();
   const tokenHash = hashToken(token);
   const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
-  if (authEpoch !== undefined) {
-    await pool.query(
-      `INSERT INTO login_pending (user_id, token_hash, created_at, expires_at, created_ip, created_ua, auth_epoch)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [userId, tokenHash, now, expiresAt, ip, userAgent, authEpoch],
-    );
-    return { token, tokenHash, expiresAt };
-  }
+  // #1214 片 1a：`auth_policy_epoch` 与 `auth_epoch` 完全同构——给了就把值写进 pending 行**携带**
+  //   到下一步（登录路径给的是 `authenticate` 那一行读到的值）；没给就回退成 SQL 里的现读子查询，
+  //   既有调用点的行为不变。
+  // 两个版本号**各自独立**决定「写参数槽」还是「写子查询」，参数编号按实际写入顺序接在 $6 之后
+  //   （不能固定写 $7/$8：只给 policy 不给 epoch 时 $8 会变成一个没人用的参数，PG 会报数据类型不定）。
+  const cols = [userId, tokenHash, now, expiresAt, ip, userAgent];
+  const colNames = ['user_id', 'token_hash', 'created_at', 'expires_at', 'created_ip', 'created_ua'];
+  const valueExprs = ['$1', '$2', '$3', '$4', '$5', '$6'];
+  const pushEpochCol = (col, value) => {
+    colNames.push(col);
+    if (value !== undefined) {
+      cols.push(value);
+      valueExprs.push(`$${cols.length}`);
+    } else {
+      valueExprs.push(`(SELECT ${col} FROM users WHERE id = $1)`);
+    }
+  };
+  pushEpochCol('auth_epoch', authEpoch);
+  pushEpochCol('auth_policy_epoch', authPolicyEpoch);
   await pool.query(
-    `INSERT INTO login_pending (user_id, token_hash, created_at, expires_at, created_ip, created_ua, auth_epoch)
-     VALUES ($1, $2, $3, $4, $5, $6, (SELECT auth_epoch FROM users WHERE id = $1))`,
-    [userId, tokenHash, now, expiresAt, ip, userAgent],
+    `INSERT INTO login_pending (${colNames.join(', ')})
+     VALUES (${valueExprs.join(', ')})`,
+    cols,
   );
   return { token, tokenHash, expiresAt };
 }
@@ -260,12 +281,69 @@ export async function consumePendingToken(pool, token, { now = new Date() } = {}
   const res = await pool.query(
     `UPDATE login_pending SET used_at = $2
       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2
-      RETURNING user_id, auth_epoch`,
+      RETURNING user_id, auth_epoch, verified_factors, auth_policy_epoch`,
     [tokenHash, now],
   );
   const row = res.rows?.[0];
   if (!row) return null;
-  return { userId: row.user_id, authEpoch: Number(row.auth_epoch ?? 0) };
+  return {
+    userId: row.user_id,
+    authEpoch: Number(row.auth_epoch ?? 0),
+    // #1214 片 1a：这枚 pending 上「已经通过的因素」（逗号分隔的文本列 → 数组；空串 ⇒ [空数组]）。
+    // 合取判定靠它：调用方再与 `requiredFactors` 的当刻结果对账，没过的继续过，都过了才建会话。
+    verifiedFactors: String(row.verified_factors ?? '').split(',').filter((s) => s !== ''),
+    // #1214 片 1a：第一步「算有效因素那一刻」的策略版本号（与 authEpoch 同构的携带）。
+    authPolicyEpoch: Number(row.auth_policy_epoch ?? 0),
+  };
+}
+
+/**
+ * #1214 片 1a：把一个「已通过的因素」**原子地**并进 `login_pending.verified_factors`（逗号分隔、去重）。
+ *
+ * 为什么是单条 UPDATE（不是「先 SELECT 再 UPDATE」）：合取模型下同一枚 pending 会被多个因素
+ * 先后（甚至并发）记录——并发两次记录读到的旧值相同，后写的那次会把前一次的因素冲掉
+ * ⇒ 「都过了」变成「只过了一项」而无人看得见。把「读当前值 + 判重 + 追加」整个放进一条语句，
+ * 并发由行锁串行化，没有任何客户端侧的读-改-写窗口。
+ *
+ * `WHERE used_at IS NULL AND expires_at > $now`：过期或已消费的 pending 直接命中 0 行 ⇒ 返回 null
+ *（调用方按认证失败处理，不得再往上建会话）。
+ *
+ * ⚠ 第一参数是 **client**（同 `bumpAuthEpoch` 的口径：它可以在调用方的事务里跑）；只拿一个 pool
+ *   进来也完全可用（单条语句自带原子性，不需要显式事务）。
+ *
+ * 返回值（命中 0 行 ⇒ `null`）：`{ userId, verifiedFactors, authEpoch, authPolicyEpoch }`；
+ * `verifiedFactors` 是数组（已去重、保持追加顺序），两个版本号缺列时按 0（同 `consumePendingToken`）。
+ */
+export async function recordVerifiedFactor(client, tokenHash, factor, { now = new Date() } = {}) {
+  if (!tokenHash || typeof tokenHash !== 'string') return null;
+  // factor 只能是我们认识的三种（`password` / `email_code` / `totp`）：不拦的话一个带逗号的值
+  // 就能一行写出两个「已通过的因素」⇒ 合取判定被一行数据绕过，而且事后看不出来。
+  if (typeof factor !== 'string' || !/^[a-z_]+$/.test(factor)) {
+    throw new TypeError(`recordVerifiedFactor: factor 必须是 [a-z_]+，收到 ${JSON.stringify(factor)}`);
+  }
+  // 去重那一半（`(',' || verified_factors || ',') LIKE '%,' || $2 || ',%'`）**必须在 SQL 里**：
+  // 放到 JS 里就先读后写了（见上方的并发理由）。空串（一项都没过）直接落这一项，不加前导逗号。
+  const res = await client.query(
+    `UPDATE login_pending
+        SET verified_factors = CASE
+              WHEN verified_factors = '' THEN $2
+              WHEN (',' || verified_factors || ',') LIKE ('%,' || $2 || ',%') THEN verified_factors
+              ELSE verified_factors || ',' || $2
+            END
+      WHERE token_hash = $1
+        AND used_at IS NULL
+        AND expires_at > $3
+      RETURNING user_id, verified_factors, auth_epoch, auth_policy_epoch`,
+    [tokenHash, factor, now],
+  );
+  const row = res.rows?.[0];
+  if (!row) return null;
+  return {
+    userId: row.user_id,
+    verifiedFactors: String(row.verified_factors ?? '').split(',').filter((s) => s !== ''),
+    authEpoch: Number(row.auth_epoch ?? 0),
+    authPolicyEpoch: Number(row.auth_policy_epoch ?? 0),
+  };
 }
 
 /**
@@ -364,7 +442,14 @@ export async function loadActiveUser(pool, userId) {
 export async function createSession(
   pool,
   userId,
-  { ip = null, userAgent = null, ttlSeconds = DEFAULT_SESSION_TTL_SECONDS, now = new Date(), expectedAuthEpoch } = {},
+  {
+    ip = null,
+    userAgent = null,
+    ttlSeconds = DEFAULT_SESSION_TTL_SECONDS,
+    now = new Date(),
+    expectedAuthEpoch,
+    expectedAuthPolicyEpoch,
+  } = {},
 ) {
   const token = await generateSessionToken();
   const tokenHash = hashToken(token);
@@ -379,11 +464,22 @@ export async function createSession(
   //   插入语句的快照比重设提交更早时，它看到的还是旧 epoch ⇒ 插得进去，但那枚会话带着旧版本号，
   //   读取时对不上当前 epoch ⇒ 401。**两道闸都要在**（插入条件是正常竞态的第一道，读取校验是偏斜的第二道）。
   if (expectedAuthEpoch !== undefined) {
+    // #1214 片 1a：`expectedAuthPolicyEpoch` 给了就**并进同一条条件 INSERT 的谓词**（`u.auth_policy_epoch = $8`）：
+    //   管理员在「凭据读到版本号」与「插入」之间改了勾选（勾除/勾上某项）⇒ 命不中 0 行 ⇒ 返回 null。
+    //   **没给时 SQL 逐字不变**（既有的所有调用点行为一字不改）。
+    //   注：它只在 `expectedAuthEpoch` 同时给出时生效（不带 epoch 的那条旧分支是 VALUES 裸插，没有谓词可扩）。
+    const gatesOnPolicy = expectedAuthPolicyEpoch !== undefined;
+    const params = [userId, tokenHash, now, expiresAt, ip, userAgent, expectedAuthEpoch];
+    if (gatesOnPolicy) params.push(expectedAuthPolicyEpoch);
     const res = await pool.query(
-      `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, auth_epoch)
-       SELECT u.id, $2, $3, $4, $3, $5, $6, $7 FROM users u WHERE u.id = $1 AND u.auth_epoch = $7
-       RETURNING id`,
-      [userId, tokenHash, now, expiresAt, ip, userAgent, expectedAuthEpoch],
+      gatesOnPolicy
+        ? `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, auth_epoch)
+           SELECT u.id, $2, $3, $4, $3, $5, $6, $7 FROM users u WHERE u.id = $1 AND u.auth_epoch = $7 AND u.auth_policy_epoch = $8
+           RETURNING id`
+        : `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, auth_epoch)
+           SELECT u.id, $2, $3, $4, $3, $5, $6, $7 FROM users u WHERE u.id = $1 AND u.auth_epoch = $7
+           RETURNING id`,
+      params,
     );
     if ((res.rowCount ?? res.rows?.length ?? 0) === 0) return null;
     return { token, tokenHash, expiresAt };

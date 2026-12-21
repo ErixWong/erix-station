@@ -2617,7 +2617,9 @@ test('迁移 0063-login-auth-methods：四条幂等加列（零回填、不写 B
     assert.match(a, /ADD COLUMN IF NOT EXISTS/, `第 ${i + 1} 条 ALTER 必须 ADD COLUMN IF NOT EXISTS（单文件可重放）`);
   }
   assert.doesNotMatch(noComment, /\bUPDATE\b|\bINSERT\b|\bDELETE\b/i, '零回填、不动既有行');
-  const withoutDo = sql.replace(/DO\s+(\$[A-Za-z_]*\$)[\s\S]*?END\s+\1\s*;/gi, '');
+  // ⚠ 这一行必须基于 `noComment`（已剔注释）：头注里有一句「本文件不写 UPDATE」——
+  //   拿未剔注释的文本去判会被这句注释自己打红（不是语句里有写入）。
+  const withoutDo = noComment.replace(/DO\s+(\$[A-Za-z_]*\$)[\s\S]*?END\s+\1\s*;/gi, '');
   assert.doesNotMatch(withoutDo, /\bUPDATE\b|\bINSERT\b|\bDELETE\b/i, '顶层语句里也不许出现数据写入');
   // ④ 重放证据 DO 块只读
   const doBlocks = sql.match(/DO\s+(\$[A-Za-z_]*\$)[\s\S]*?END\s+\1\s*;/gi) || [];
