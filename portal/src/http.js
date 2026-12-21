@@ -2419,10 +2419,23 @@ async function handleAdminApi(req, res, ctx, url) {
     return sendJson(res, 200, { model_id: modelId, enabled: !block });
   }
 
+  // ---- issue #1213 第一片：管理台 FDE 下拉的最小读面（`{ items: [{ fde_name, login }] }`）。----
+  // 只读、零副作用、零新错误码；鉴权继承 handleAdminApi 入口的 requireAdmin。
+  // 不随 `/api/admin/users` 的分页失效：下拉要的是**全量**工位名（少一页就是静静地少选项）。
+  if (pathname === '/api/admin/fdes' && req.method === 'GET') {
+    return sendJson(res, 200, await admin.listAdminFdes(ctx.pool));
+  }
+
   // admin 用户管理（issue #38 Phase B2 admin UI）
   if (pathname === '/api/admin/users') {
     if (req.method === 'GET') {
-      return sendJson(res, 200, await admin.listUsers(ctx.pool));
+      // issue #1213 第一片：服务端分页（keyset）。`q` / `limit` / `cursor` 校验与缺省回落全在
+      // `admin.listUsers`（非法 cursor ⇒ 400 `validation_failed` + `details.field='cursor'`）。
+      return sendJson(res, 200, await admin.listUsers(ctx.pool, {
+        q: url.searchParams.get('q'),
+        limit: url.searchParams.get('limit'),
+        cursor: url.searchParams.get('cursor'),
+      }));
     }
     if (req.method === 'POST') {
       requireJson(req);
@@ -6921,6 +6934,10 @@ async function handleFileTree(req, res, ctx, url) {
     fdeName: session.user.fde_name,
     cwd: url.searchParams.get('cwd'),
     relPath: url.searchParams.get('path') ?? '.',
+    // issue #1213 第一片：keyset 分页（§1.3 同形变体，见 `dirs.fileTree`）。
+    // `after` 原样透传：非法值由 `dirs.js#parseTreeCursor` 抵成 400 `validation_failed` + `details.field='after'`。
+    after: url.searchParams.get('after'),
+    limit: url.searchParams.get('limit'),
   });
   return sendJson(res, 200, result);
 }

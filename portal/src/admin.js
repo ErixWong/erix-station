@@ -288,8 +288,79 @@ async function computeFdeNameDrift(pool) {
   return byUser;
 }
 
-/** 用户列表（无**秘密**字段：无 password_hash / totp_secret；email 是管理员可维护的运维信息，已在 DTO 里）。 */
-export async function listUsers(pool) {
+/** `listUsers` 的页长默认值与上限（issue #1213；口径同 docs/api/portal.md §1.3：默认 20、上限 100）。 */
+export const LIST_USERS_DEFAULT_LIMIT = 20;
+export const LIST_USERS_MAX_LIMIT = 100;
+
+/**
+ * `listUsers` 的 keyset 游标（不透明串）：`base64url(JSON({ c: created_at, l: login, i: id }))`。
+ *
+ * ⚠ 为什么不用 OFFSET：用户表在翻页期间会被建号/改名插入或挪位，OFFSET 会让同一行被翻两次、
+ * 或整行被跳过；keyset 按全序 `(created_at, login, id)` 走，翻页与写入并发也不重不漏
+ *（`users.id` 是兜底位：`created_at` 可撞（同批建号）、`login` 唯一但历史行可能被改过，
+ * 补上主键后这个序是全序 ⇒ 游标断点唯一）。
+ * 形状与 `macros.js#encodeMacroRunCursor` 同法（base64url(JSON)），只是键位不同。
+ */
+export function encodeUserCursor(row) {
+  if (!row) return null;
+  const c = row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at);
+  return Buffer.from(JSON.stringify({ c, l: row.login, i: row.id }), 'utf8').toString('base64url');
+}
+
+/** 解 `cursor`；解不开 / 形状不对 ⇒ 400 `validation_failed`（不静默当第一页：那会默默重复上一页）。 */
+export function decodeUserCursor(cursor) {
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.from(String(cursor), 'base64url').toString('utf8'));
+  } catch {
+    throw new AdminError('validation_failed', 'cursor 无法解析', {
+      en: 'the cursor cannot be parsed', details: { field: 'cursor' },
+    });
+  }
+  const c = parsed?.c;
+  const l = parsed?.l;
+  const i = parsed?.i;
+  if (typeof c !== 'string' || c === '' || Number.isNaN(Date.parse(c))
+      || typeof l !== 'string' || l === ''
+      || typeof i !== 'string' || i === '') {
+    throw new AdminError('validation_failed', 'cursor 形状非法', {
+      en: 'invalid cursor shape', details: { field: 'cursor' },
+    });
+  }
+  return { createdAt: c, login: l, id: i };
+}
+
+/**
+ * 用户列表（无**秘密**字段：无 password_hash / totp_secret；email 是管理员可维护的运维信息，已在 DTO 里）。
+ *
+ * issue #1213 第一片：改为**服务端分页**（keyset，见上 `encodeUserCursor`）。
+ *   - `q`：对 `login` / `display_name` / `fde_name` 做大小写无关子串匹配（`ILIKE '%' || $n || '%'`）；
+ *     空串 / 纯空白 = 未给筛选。
+ *   - `limit`：默认 20、上限 100（§1.3 同口径；非法/缺省回落默认，与既有端点做法一致）。
+ *   - `cursor`：`next_cursor` 原样回传；非法 ⇒ 400 `validation_failed` + `details.field='cursor'`。
+ *   - 排序仍是 `created_at ASC, login ASC`（补 `id ASC` 兜底成**全序**，游标断点才唯一）。
+ *   - 返回 `{ items, next_cursor }`；`next_cursor === null` 表示到底。
+ * ⚠ **兼容面**：不传任何参数时只回第一页（20 条）——既有调用点（管理台旧版、测试）拿到的
+ *   仍是 `{ items }` 形状，只是长表会被截到 20 条（新前端用 `next_cursor` 续页）。
+ */
+export async function listUsers(pool, { q = null, limit = LIST_USERS_DEFAULT_LIMIT, cursor = null } = {}) {
+  const params = [];
+  const where = [];
+  const keyword = typeof q === 'string' ? q.trim() : '';
+  if (keyword !== '') {
+    params.push(`%${keyword}%`);
+    const p = `$${params.length}`;
+    where.push(`(users.login ILIKE ${p} OR users.display_name ILIKE ${p} OR users.fde_name ILIKE ${p})`);
+  }
+  if (cursor != null && cursor !== '') {
+    const c = decodeUserCursor(cursor);
+    params.push(c.createdAt, c.login, c.id);
+    // 行值比较 = `(created_at, login, id) > (…)`，与下面的 ORDER BY 同序（keyset 口径）。
+    // 显式 cast：游标里全是文本，`created_at` 是 timestamptz、`id` 是 uuid。
+    where.push(`(users.created_at, users.login, users.id) > ($${params.length - 2}::timestamptz, $${params.length - 1}::text, $${params.length}::uuid)`);
+  }
+  const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit)) || LIST_USERS_DEFAULT_LIMIT, LIST_USERS_MAX_LIMIT));
+  params.push(safeLimit + 1); // 多取 1 行探针（§1.3 keyset 口径，对齐 macros.js / admin-seat-content.js）
   const r = await pool.query(
     `SELECT users.id, users.login, users.display_name, users.email, users.mail_otp_enabled,
             users.file_upload_enabled, users.totp_login_enabled, users.internet_access_enabled, users.locale,
@@ -313,16 +384,44 @@ export async function listUsers(pool) {
            FROM login_sessions
           GROUP BY user_id
        ) sessions ON sessions.user_id = users.id
-      ORDER BY users.created_at ASC, users.login ASC`,
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY users.created_at ASC, users.login ASC, users.id ASC
+      LIMIT $${params.length}`,
+    params,
   );
   // issue #648：额外跑一次**漂移体检**（按 users.id 关联，不改上面主查询的字段与排序），
   // 把结果按 id 注回每一行。无名字 / 无任何漂移的用户 ⇒ `{ ok:true, reasons: [] }`。
   const drift = await computeFdeNameDrift(pool);
+  const rows = r.rows;
+  const hasMore = rows.length > safeLimit;
+  const page = hasMore ? rows.slice(0, safeLimit) : rows;
   return {
-    items: r.rows.map((row) => {
+    items: page.map((row) => {
       const reasons = drift.get(row.id) ?? [];
       return safeUser({ ...row, fde_name_drift: { ok: reasons.length === 0, reasons } });
     }),
+    next_cursor: hasMore ? encodeUserCursor(page[page.length - 1]) : null,
+  };
+}
+
+/**
+ * issue #1213 第一片：管理台 FDE 下拉的**专用**读面 `GET /api/admin/fdes`。
+ *
+ * 为什么另开端点而不是复用 `listUsers`：`listUsers` 现在是分页的（默认一页 20 条），
+ * 下拉里少 20 个工位是静默错误（管理员看不出少了谁）；为了让下拉永远完整，又不想让
+ * 前端循环翻页/请求全量 DTO（含邮箱等运维字段），就给一个只含 `{ fde_name, login }` 的
+ * 最小投影：恒全量、字段最小、按 `fde_name` 升序（`login` 位兜底，保证有序可复现）。
+ * 只列 `fde_name` 非空的用户（没工位就没有内容可看，同前端旧口径）。
+ */
+export async function listAdminFdes(pool) {
+  const r = await pool.query(
+    `SELECT users.fde_name, users.login
+       FROM users
+      WHERE users.fde_name IS NOT NULL AND users.fde_name <> ''
+      ORDER BY users.fde_name ASC, users.login ASC`,
+  );
+  return {
+    items: r.rows.map((row) => ({ fde_name: row.fde_name, login: row.login })),
   };
 }
 

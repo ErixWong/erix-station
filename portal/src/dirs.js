@@ -209,13 +209,24 @@ function resolveJailedRoot({
   return { root, target, rel, project: name };
 }
 
+/** `fileTree` 的页长默认值与上限（issue #1213；目录树懒展开一屏通常几十项，默认值给宽一点）。 */
+const FILE_TREE_DEFAULT_LIMIT = 500;
+const FILE_TREE_MAX_LIMIT = 2000;
+
 /**
- * GET /api/files/tree?cwd=<相对cwd>&path=<相对路径> → 单层目录列表 { entries: [{ name, type }] }。
+ * GET /api/files/tree?cwd=<相对cwd>&path=<相对路径>[&after=&limit=] → 单层目录列表
+ * `{ entries: [{ name, type }], truncated, next_after }`。
  * 根 = cwd（必须解析后落在 ~/projects/<name> 内）；path 默认 '.'，只向下展开一级（懒加载，P6 前
  * 点击不处理）。路径穿越 / symlink 红线见 `resolveJailedRoot`（与 resolveJailedFile 同一条）；
  * 本函数只保留自己的语义：目标必须是目录，否则 400（文件点击是 P6 预览，不在树里）。
+ * issue #1213 第一片：加上 keyset 分页（与 `fileTreeUnderProjects` 同一复合游标口径
+ * `<rank>:<name>`，`rank` ∈ `d`|`f`），`limit` 默认 500、上限 2000，非法 `after` ⇒ 400
+ * `validation_failed` + `details.field='after'`。**过滤/牢笼语义一字未动**（这里仍按
+ * `isSafeDirName` 过滤，不额外排除 `.git`——那是管理台入口的口径）。
  */
-export async function fileTree({ userSpaceRoot, fdeName, cwd, relPath = '.' } = {}) {
+export async function fileTree({
+  userSpaceRoot, fdeName, cwd, relPath = '.', after = null, limit = FILE_TREE_DEFAULT_LIMIT,
+} = {}) {
   const { target } = resolveJailedRoot({
     userSpaceRoot, fdeName, cwd, relPath: relPath ?? '.', notFoundHint: 'path', symlinkHint: '列出',
   });
@@ -234,11 +245,10 @@ export async function fileTree({ userSpaceRoot, fdeName, cwd, relPath = '.' } = 
     // 其余类型（symlink/socket 等）不列出：树面板只认 dir/file，symlink 既不显示也不跟随。
   }
   // 确定性输出：目录在前、各按名称码点字典序（与 locale 无关，同快照字节级相同）。
-  entries.sort((a, b) => {
-    if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
-    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  sortTreeEntries(entries);
+  return pageTreeEntries(entries, {
+    after, limit, defaultLimit: FILE_TREE_DEFAULT_LIMIT, maxLimit: FILE_TREE_MAX_LIMIT,
   });
-  return { entries };
 }
 
 /**
@@ -355,7 +365,45 @@ export function resolveJailedUnderProjects({ userSpaceRoot, fdeName, relPath = '
   return { root, target, rel };
 }
 
-/** 管理台文件树的 keyset 页大小上限（单层列得完为主，不是性能参数）。 */
+/**
+ * 树条目排序（**单一真源**：`fileTree` 与 `fileTreeUnderProjects` 共用）：
+ * 目录在前 + 各按名称码点字典序（与 locale 无关，同快照字节级相同）。
+ * ⚠ 这个排序是 `pageTreeEntries` 的游标口径的前提（rank 主序 + name 次序）——两边不能分开写。
+ */
+function sortTreeEntries(entries) {
+  entries.sort((a, b) => {
+    if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+  return entries;
+}
+
+/**
+ * 已排序条目的 keyset 分页（issue #1213；`fileTree` 与 `fileTreeUnderProjects` 共用）。
+ * `after` / `next_after` 都是复合游标 `<rank>:<name>`（见 `parseTreeCursor` / `treeRankOf`）。
+ * 返回值形状：`{ entries, truncated, next_after }`，`truncated === false` 时 `next_after` 恒为 null。
+ * ⚠ 调用方**必须**先把 entries 按 `sortTreeEntries` 排好（本函数不再排：顺序就是游标口径）。
+ */
+function pageTreeEntries(entries, { after, limit, defaultLimit, maxLimit }) {
+  const n = Math.min(Math.max(Number(limit) || defaultLimit, 1), maxLimit);
+  const cursor = after == null || after === '' ? null : parseTreeCursor(after);
+  const candidates = cursor === null
+    ? entries
+    // (rank, name) 严格大于：与上面的排序同一个比较，翻页不漏整组文件也不重发。
+    : entries.filter((e) => treeRankOf(e.type) > cursor.rank
+      || (treeRankOf(e.type) === cursor.rank && e.name > cursor.name));
+  const truncated = candidates.length > n;
+  const page = candidates.slice(0, n);
+  // 尾项游标与 `after` 同格式（带组序）：`truncated === false` 时仍给 null，客户端据此停翻页。
+  const last = page.length > 0 ? page[page.length - 1] : null;
+  return {
+    entries: page,
+    truncated,
+    next_after: truncated && last ? `${treeRankOf(last.type)}:${last.name}` : null,
+  };
+}
+
+/** 管理台项目文件树的 keyset 页大小上限（单层列得完为主，不是性能参数）。 */
 const PROJECTS_TREE_MAX = 2000;
 
 /**
@@ -417,27 +465,11 @@ export async function fileTreeUnderProjects(
     // 其余类型（symlink/socket 等）不列：与 `fileTree` 一致，
     // 既不显示也不跟随。
   }
-  entries.sort((a, b) => {
-    if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
-    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-  });
+  entries.sort(sortTreeEntries);
 
-  const n = Math.min(Math.max(Number(limit) || 500, 1), PROJECTS_TREE_MAX);
-  const cursor = after == null || after === '' ? null : parseTreeCursor(after);
-  const candidates = cursor === null
-    ? entries
-    // (rank, name) 严格大于：与上面的排序同一个比较，翻页不漏整组文件也不重发。
-    : entries.filter((e) => treeRankOf(e.type) > cursor.rank
-      || (treeRankOf(e.type) === cursor.rank && e.name > cursor.name));
-  const truncated = candidates.length > n;
-  const page = candidates.slice(0, n);
-  // 尾项游标与 `after` 同格式（带组序）：`truncated === false` 时仍给 null，客户端据此停翻页。
-  const last = page.length > 0 ? page[page.length - 1] : null;
-  return {
-    entries: page,
-    truncated,
-    next_after: truncated && last ? `${treeRankOf(last.type)}:${last.name}` : null,
-  };
+  return pageTreeEntries(entries, {
+    after, limit, defaultLimit: 500, maxLimit: PROJECTS_TREE_MAX,
+  });
 }
 
 /**

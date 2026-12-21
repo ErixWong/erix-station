@@ -204,3 +204,109 @@ test('fileTree：cwd 根不存在 → 404；根本身是 symlink → 404', async
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ---- issue #1213 第一片：`fileTree` 的 keyset 分页（复合游标 `<rank>:<name>`）----
+
+test('fileTree 分页：after/limit 逐页翻完的并集 = 全量，且不重不漏', async () => {
+  const { root, projects } = tmpUserspace();
+  try {
+    const proj = path.join(projects, 'proj1');
+    fs.mkdirSync(proj, { recursive: true });
+    // 2 个目录 + 5 个文件；文件名码点故意排在目录名**之前**（`a*` < `z-dir`），
+    // 于是「只拿 name 比大小」的游标会把整组文件跳过（跨 d→f 组边界的判据）。
+    fs.mkdirSync(path.join(proj, 'z-dir'), { recursive: true });
+    fs.mkdirSync(path.join(proj, 'y-dir'), { recursive: true });
+    for (const n of ['a1.txt', 'a2.txt', 'b1.txt', 'b2.txt', 'z.txt']) {
+      fs.writeFileSync(path.join(proj, n), 'x');
+    }
+
+    const all = await fileTree({ userSpaceRoot: root, fdeName: 'alice', cwd: '~/projects/proj1' });
+    assert.deepEqual(all.entries.map((e) => `${e.type}:${e.name}`), [
+      'dir:y-dir', 'dir:z-dir', 'file:a1.txt', 'file:a2.txt', 'file:b1.txt', 'file:b2.txt', 'file:z.txt',
+    ]);
+    assert.equal(all.truncated, false);
+    assert.equal(all.next_after, null, 'truncated===false 时 next_after 必须是 null');
+
+    const seen = [];
+    let after = null;
+    let rounds = 0;
+    for (;;) {
+      const page = await fileTree({
+        userSpaceRoot: root, fdeName: 'alice', cwd: '~/projects/proj1', after, limit: 2,
+      });
+      seen.push(...page.entries.map((e) => `${e.type}:${e.name}`));
+      rounds += 1;
+      if (!page.truncated) {
+        assert.equal(page.next_after, null, '到底必须给 null');
+        break;
+      }
+      assert.equal(page.entries.length, 2, '非末页必须满页');
+      assert.ok(page.next_after, 'truncated 为真必须有 next_after');
+      after = page.next_after;
+      assert.ok(rounds < 10, '翻页不收敛');
+    }
+    assert.equal(rounds, 4);
+    assert.deepEqual(seen, all.entries.map((e) => `${e.type}:${e.name}`), '逐页并集 = 全量、顺序一致');
+    assert.equal(new Set(seen).size, seen.length, '不得重复');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fileTree 分页：游标跨 d→f 组边界不漏（页尾是目录、下一页是码点更小的文件名）', async () => {
+  const { root, projects } = tmpUserspace();
+  try {
+    const proj = path.join(projects, 'proj1');
+    fs.mkdirSync(path.join(proj, 'z-dir'), { recursive: true });
+    fs.writeFileSync(path.join(proj, 'aaa.txt'), 'x');
+
+    const p1 = await fileTree({ userSpaceRoot: root, fdeName: 'alice', cwd: '~/projects/proj1', limit: 1 });
+    assert.deepEqual(p1.entries, [{ name: 'z-dir', type: 'dir' }]);
+    assert.equal(p1.next_after, 'd:z-dir');
+
+    const p2 = await fileTree({
+      userSpaceRoot: root, fdeName: 'alice', cwd: '~/projects/proj1', after: p1.next_after, limit: 1,
+    });
+    assert.deepEqual(p2.entries, [{ name: 'aaa.txt', type: 'file' }], '组序在名称比较之前：文件不得被跳过');
+    assert.equal(p2.truncated, false);
+    assert.equal(p2.next_after, null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fileTree 分页：非法 after ⇒ 400 validation_failed + details.field=after', async () => {
+  const { root, projects } = tmpUserspace();
+  try {
+    fs.mkdirSync(path.join(projects, 'proj1'), { recursive: true });
+    for (const bad of ['', 'zzz', 'd:', ':foo', 'x:y']) {
+      if (bad === '') continue; // 空串 = 首页（与 fileTreeUnderProjects 同口径），不在此列
+      await assert.rejects(
+        () => fileTree({ userSpaceRoot: root, fdeName: 'alice', cwd: '~/projects/proj1', after: bad }),
+        (e) => {
+          assert.ok(e instanceof DirError, `${bad} ⇒ 必须是 DirError`);
+          assert.equal(e.code, 'validation_failed');
+          assert.equal(e.httpStatus, 400);
+          assert.equal(e.details?.field, 'after');
+          return true;
+        },
+      );
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fileTree 分页：limit 上限 2000（超限被夹住，不报错）', async () => {
+  const { root, projects } = tmpUserspace();
+  try {
+    fs.mkdirSync(path.join(projects, 'proj1'), { recursive: true });
+    fs.writeFileSync(path.join(projects, 'proj1', 'a.txt'), 'x');
+    const r = await fileTree({
+      userSpaceRoot: root, fdeName: 'alice', cwd: '~/projects/proj1', limit: 999999,
+    });
+    assert.deepEqual(r.entries, [{ name: 'a.txt', type: 'file' }]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
