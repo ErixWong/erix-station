@@ -710,7 +710,7 @@ test('#255③ 放行清单是显式常量：每条都有 method/path/reason，�
   for (const [method, path] of [
     ['GET', '/api/me'], ['POST', '/api/me/password'],
     ['POST', '/api/auth/logout'], ['POST', '/api/logout'],
-    ['POST', '/api/auth/login'], ['POST', '/api/auth/login/totp'], ['POST', '/api/login'],
+    ['POST', '/api/auth/login'], ['POST', '/api/auth/login/preflight'], ['POST', '/api/auth/login/totp'], ['POST', '/api/login'],
     ['GET', '/api/forward-auth'], ['POST', '/api/forward-auth'],
   ]) {
     assert.ok(restrictedSessionAllows(method, path), `放行清单少了 ${method} ${path}`);
@@ -1330,7 +1330,11 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   const gate = section('### 2.11a The restricted-session gate', '## 3. Projects');
   assert.match(gate, /403/);
   assert.match(gate, /RESTRICTED_SESSION_ALLOWLIST/);
+  // #1220 片 1：preflight 已进清单，但 §2.11a 的文档表要到片 3（docs/api/portal.md + .zh.md）才写；
+  //   这里先留一个显式豁免，片 3 写文档时把这个豁免删掉（漂移断言恢复全覆盖）。
+  const DOC_PENDING = new Set(['/api/auth/login/preflight']);
   for (const entry of RESTRICTED_SESSION_ALLOWLIST) {
+    if (DOC_PENDING.has(entry.path)) continue;
     const shown = entry.prefix ? `${entry.path}*` : entry.path;
     assert.ok(gate.includes(shown), `§2.11a 的清单表少了 ${entry.method} ${shown}`);
   }

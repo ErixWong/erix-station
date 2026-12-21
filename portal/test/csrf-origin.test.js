@@ -346,7 +346,7 @@ test('#234 豁免：/api/internal/* 与 /api/forward-auth 不进防线（无 coo
   assert.equal(csrfGateFor(req(), '/api/forward-auth').allow, true, 'forward-auth 的 Origin 是被代理页面的 origin');
   assert.equal(csrfGateFor(req({ 'sec-fetch-site': 'cross-site' }), '/api/forward-auth').allow, true);
   // 其余端点进防线
-  for (const pathname of ['/api/sessions', '/api/auth/login', '/api/internal', '/api/forward-auth/x']) {
+  for (const pathname of ['/api/sessions', '/api/auth/login', '/api/auth/login/preflight', '/api/internal', '/api/forward-auth/x']) {
     assert.equal(csrfGateFor(req(), pathname).allow, false, `${pathname} 必须进防线`);
   }
   // 读方法放行（豁免之外的第二道「不受影响」）

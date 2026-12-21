@@ -350,10 +350,12 @@ export class FakePool {
       );
       if (!p) return { rows: [], rowCount: 0 };
       const cur = typeof p.verified_factors === 'string' ? p.verified_factors : '';
+      const before = cur;
       const guardsDedupe = /LIKE/i.test(sql) && /\|\|\s*','/.test(sql);
       const already = cur.split(',').includes(factor);
       if (cur === '') p.verified_factors = factor;
       else if (!(guardsDedupe && already)) p.verified_factors = `${cur},${factor}`;
+      if (this._txUndo) this._txUndo.push(() => { p.verified_factors = before; });
       const returning = /RETURNING([\s\S]*)$/i.exec(sql)?.[1] ?? '';
       const row = {};
       if (/\buser_id\b/.test(returning)) row.user_id = p.user_id;
@@ -392,6 +394,7 @@ export class FakePool {
       const last = u.last_totp_step == null ? null : Number(u.last_totp_step);
       if (last === null || last < Number(step)) {
         u.last_totp_step = Number(step);
+        if (this._txUndo) this._txUndo.push(() => { u.last_totp_step = last; });
         return { rows: [{ id: userId }] };
       }
       return { rows: [] };
@@ -903,7 +906,9 @@ export class FakePool {
         && (!requireUnexpired || new Date(x.expires_at) > new Date(now))
         && (!requireAttemptsLeft || x.attempts < x.max_attempts));
       if (!row) return { rows: [], rowCount: 0 };
+      const before = row.consumed_at;
       row.consumed_at = now;
+      if (this._txUndo) this._txUndo.push(() => { row.consumed_at = before; });
       return { rows: [{ id: row.id }], rowCount: 1 };
     }
 
