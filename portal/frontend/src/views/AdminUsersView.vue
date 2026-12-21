@@ -46,8 +46,10 @@ const editForm = reactive({
   // 2026-11-06：per-user 邮件验证码开关（与 TOTP 对称，管理员在 Security 里设）。
   mail_otp_enabled: false,
   // 工单 feat-261110-03（迁移 0030）：**允许用 TOTP 登录**，跟「绑过 TOTP」是两个维度；关掉
-  // **不清 `totp_secret`**，随时可以再打开。跟后端 `chooseSecondFactor` 同口径：两位独立，
-  // 可同时勾、可都不勾（都不勾 ⇒ 服务端走口令直通 `password_direct_no_second_factor`）。
+  // **不清 `totp_secret`**，随时可以再打开。现行口径是**合取**（旧「二选一」与 `chooseSecondFactor` /
+  // `password_direct_no_second_factor` 已退场）：登录要过的是**有效因素集合** `requiredFactors(...)`
+  // 算出的全部因素（`password` / `email_code` / `totp`），本开关与「绑过密钥」同时为真时 `totp`
+  // 才进集合；各开关彼此独立，可同时勾、可都不勾。
   totp_login_enabled: false,
   // 2026-11-09（#472 片 A）：per-user「文件上传」开关。**三态**：`null` = 未知（DTO 缺键），
   // 不是 false。未知 ⇒ 勾选框与保存都禁用并显示「未知」（评审 blocker 3：把缺键折叠成 false

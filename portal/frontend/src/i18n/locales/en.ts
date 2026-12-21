@@ -2334,8 +2334,6 @@ export const en = {
     // EMAIL_LOGIN_ERROR_KEYS). Only “what to do next” — no promise that a retry will succeed.
     emailCodeInvalid:
       'That code is wrong or has expired: resend a new one, or go back and sign in again.',
-    emailNotRegistered:
-      'This account has no email address on file, so no sign-in code can be sent: ask your administrator to add one and try again.',
     emailSendFailed:
       'The code email could not be sent this time: click “Send again” — you do not need to retype your password.',
     pendingExpired: 'This sign-in attempt has expired: please enter your login name and password again.',

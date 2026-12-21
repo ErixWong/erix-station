@@ -2321,7 +2321,6 @@ export const zhCN = {
     // issue #449：邮箱验证码这条链路的错误码文案（码 → 可行动文案，映射见 stores/auth.ts 的
     // EMAIL_LOGIN_ERROR_KEYS）。只写「下一步做什么」；不承诺「重试必成功」，也不写强度口径。
     emailCodeInvalid: '验证码不对或已失效：可以点「重发验证码」换一枚，或返回上一步重新登录。',
-    emailNotRegistered: '当前账号未登记邮箱，收不到登录验证码：请联系管理员补录邮箱后再登录。',
     emailSendFailed: '验证码邮件这次没发出去：点「重新发送」再试一次，不用重新输入口令。',
     pendingExpired: '这次登录等待已过期：请重新输入登录名与口令。',
     // feat-261211-05（issue #1034）：`401 password_reset_code_invalid`（映射见 stores/passwordReset.ts）。

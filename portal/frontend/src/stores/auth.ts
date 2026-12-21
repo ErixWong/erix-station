@@ -103,7 +103,6 @@ interface ResendEmailCodeResponse {
  */
 const EMAIL_LOGIN_ERROR_KEYS = {
   email_code_invalid: 'errors.emailCodeInvalid',
-  email_not_registered: 'errors.emailNotRegistered',
   email_send_failed: 'errors.emailSendFailed',
   pending_expired: 'errors.pendingExpired',
 } as const;
