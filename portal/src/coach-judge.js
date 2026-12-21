@@ -193,7 +193,7 @@ export async function judgeOnce({ provider, evidence, fetchImpl = fetch, timeout
   ];
   try {
     const res = await chatCompletion({
-      provider, messages, maxTokens: 400, temperature: 0, timeoutMs, fetchImpl, log,
+      provider, messages, maxTokens: 400, temperature: 0, timeoutMs, fetchImpl, log, logTag: 'coach-judge',
     });
     const raw = res?.text ?? '';
     const { verdict, advice } = parseCoachVerdict(raw);
