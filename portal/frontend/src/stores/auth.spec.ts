@@ -3,7 +3,6 @@
 // #1214 片 2a：旧形状 `totp_required` / `email_code_required` / `second_factor_choice` 已删，
 // 改成 `required` / `verified` 驱动（管理员勾了几项就得过几项）。
 import { beforeEach, describe, expect, it, vi, afterEach } from 'vitest';
-import { nextTick } from 'vue';
 import { setActivePinia, createPinia } from 'pinia';
 import { useAuthStore, afterLoginRoute } from './auth';
 // issue #431：登出/会话过期必须触发「本轮用户结束」信号（收口三颗登出按钮）
