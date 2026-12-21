@@ -166,6 +166,9 @@ const EXEMPT_FROM_TIMELINE = {
   board_rejected: '引擎内部「白板」更新被闸挡下（发射点 0.35.0 orchestrator.js:4443，闸在 run-state.js:708-725），detail 只有 over-limit / empty-over-nonempty 两个枚举值 ⇒ 用户没有任何可操作对象；事实已在 run_events 与引擎 run state 两处留账（要看去那两处）；不进回放不下发',
   store_folds_channel_absent: 'store 没实现 appendFold/loadFolds ⇒ 专用 folds 通道被跳过（三个发射点 0.35.0 orchestrator.js:1499/:1509/:1527 都在通道探测上），而本站 store 结构上就是这样 ⇒ **每跑必发**；进时间线就是每跑一行固定噪声，折叠仍落轮记录、用户看的折叠可见性由历史块负责；runner 侧不建 notice（每跑事件会刷屏）；不进回放不下发',
   history_block_budget: '历史块装进请求后的 token 账（apiInputBefore/apiEstimateBefore/apiInputAfter/tokensAfter，发射点 0.35.0 orchestrator.js:4762）是诊断量而非用户可行动事实；时间线里 compaction 行已在说「折了/没折」，runner 侧 S3b 的 E1b 已钉「块被丢要响」；runner 侧不建 notice（每轮事件会刷屏）；不进回放不下发',
+  // 工单 261221-01 / issue #1202（erix-agent 0.39.0，上游 #1192）：`LoopEvent` 联合类型 32 → 33 类，
+  // 新增的这一条是事实档事件（发射点 0.39.0 orchestrator.js:6113）。
+  max_tokens_tool_use_dropped: '一轮输出撞 max_tokens 且带 tool_use ⇒ 引擎整轮作废并 nudge 重发（run 继续，下一轮 round_start 就清掉实时正文），连续 3 次才以既有 continuation_exhausted 终局；事实档落 run_events，用户面没有独立动作；订得到不进回放不下发',
 };
 
 /**

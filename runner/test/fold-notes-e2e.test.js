@@ -100,11 +100,13 @@ const SUMMARY_MARKER = '【LLM 摘要】已完成：把折叠策略切到 fold-l
 
 // ── erix-agent 0.35：历史块（工单 261204-04 / S3b）─────────────────────────────────────
 // 0.35 起「摘要进上下文」的唯一落点是**历史块**（`orchestrator.js:4703-4745` 在请求组装时插入，
-// 前缀是引擎常量 `HISTORY_BLOCK_PREFIX`），而块本身是**行表**（`src/compact/history-render.js`）：
-// 一折一行，只渲染「标题」列 + `## 遗留` 首行 + 白板层。
-// ⇒ 摘要桩必须按引擎要求的元信息格式（`src/compact/fold-llm.js:36-56` 的 `标题：` / `描述：` /
-//   分节 / `白板：`）回，否则 `titleMissing` ⇒ 行表里只剩轮区间 ⇒ 「请求里有摘要正文」这个探针
-// 永远捕不到东西（那是 0.35 的行表形态，不是「折叠没发生」）。
+// 前缀是引擎常量 `HISTORY_BLOCK_PREFIX`）。0.35 的块本体是**行表**（一折一行，只渲染「标题」列 +
+// `## 遗留` 首行 + 白板层）；**erix-agent 0.39.0 起改成四层梯度**（`src/compact/history-render.js`，
+// 上游 #1174）：越新的折越详细，最新几折渲染成一行 `第 a–b 轮 · <title>：<description>`
+//（`detailedLine`，0.39.0 `history-render.js:134-137`），更老的折依次退成 title 行与分组行——
+// **不再有白板层 / 行表**。⇒ 摘要桩仍必须按引擎要求的元信息格式（`src/compact/fold-llm.js` 的
+//   `标题：` / `描述：` / 分节 / `白板：`）回，否则 `titleMissing` ⇒ 详细层退化成只有轮区间的行 ⇒
+//   「请求里有摘要正文」这个探针永远捕不到东西（那是摘要格式，不是「折叠没发生」）。
 //
 // `HISTORY_BLOCK_PREFIX` **不是包根导出**（装的 0.35.0：包根 `src/index.js` 没有它，`package.json`
 // 的 `exports` 只开 `.` / `./tools` / `./contract-tests` ⇒ 深路径 import 走不通），所以这里用它在
@@ -118,10 +120,12 @@ const HISTORY_BLOCK_PREFIX = '【历史层·v1】';
 // → `export const CANNOT_FIT_NOTE = "（历史层：预算装不下任何记录）";`。
 const CANNOT_FIT_NOTE = '（历史层：预算装不下任何记录）';
 
-/** 行表里能认出的桩摘要探针（标题列与白板层——这两处才是 0.35 历史块真的渲染的东西）。 */
+// 0.39.0 的详细层渲染成 `第 a–b 轮 · <title>：<description>` ⇒ 桩摘要的探针是**同一行**里的
+// title 与 description（白板层随四层梯度那一版退场，不再做探针）。
 const SUMMARY_TITLE_MARKER = '【E1摘要】折叠已发生：策略 fold-llm，验证 A/B/C 全过';
 const SUMMARY_LEGACY_MARKER = '【E1摘要】遗留：portal DTO 三份测试待去过期键';
-const SUMMARY_BOARD_MARKER = '折叠已发生，桩摘要器工作正常。';
+/** 摘要桩「描述：」正文的开头（E1 用在详细层的 `<description>` 位上）。 */
+const SUMMARY_DESCRIPTION_MARKER = 'runner 的折叠策略已从 fold-statistical 切到 fold-llm';
 
 /** 按引擎出厂格式写的摘要桩正文（E1 / E1b 用；其余格仍用 `SUMMARY_MARKER`）。 */
 const SUMMARIZER_V1_TEXT = [
@@ -318,18 +322,23 @@ test('E1 真预算 + fold-llm：run 里真发生了折叠，摘要以历史块�
   assert.ok((result?.compactionStats ?? []).some((s) => s.foldedRounds > 0),
     '前置：引擎账上必须有折走的轮（否则下面的断言证的是「没折」而不是「折了并可见」）');
 
-  // 真发生了折叠还不够：必须在**喂给模型的请求体**里认出引擎插的历史块，且块里带着桩摘要的行表内容。
-  // 从块本体里探（见 `historyBlockOf` 的注释）：0.35 的行表把桩摘要带回上下文的有**两处**——标题列
-  // （`history-render.js` 的 `rowLine` 只给语义折写 title）与**白板层**（`白板：` 那一段）。
-  // ⚠ `## 遗留` 行不在此列：它从折记录的 `description` 里提（`extractLegacy`），不是从摘要正文分节里提。
+  // 真发生了折叠还不够：必须在**喂给模型的请求体**里认出引擎插的历史块，且块里带着桩摘要的正文。
+  // 从块本体里探（见 `historyBlockOf` 的注释）：erix-agent 0.39.0 起历史块是**四层梯度**
+  // （`src/compact/history-render.js`，上游 #1174 回正），最新几折走详细层、渲染成一行
+  // `第 a–b 轮 · <title>：<description>`（详见 `detailedLine`）—— **不再有白板层 / 行表**。
+  // ⇒ 探针钉新形态：`SUMMARY_TITLE_MARKER` 与 `SUMMARY_DESCRIPTION_MARKER` 必须在**同一条**
+  // `第 … 轮 · <title>：<description>` 行里（title / description 分家或整行被丢都红）。
   const blocks = provider.mainRequests.map(historyBlockOf).filter((t) => t !== null);
   assert.ok(blocks.length >= 1,
     '没有任何一份请求带 `HISTORY_BLOCK_PREFIX` 段 ⇒ 摘要没进上下文（折叠对模型等于没发生，下游断言全失去对象）');
   const block = blocks[0];
-  assert.match(block, new RegExp(SUMMARY_TITLE_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
-    '历史块里没有桩摘要的标题行 ⇒ 语义折的 title 没上行表（替代物对模型不可见）');
-  assert.match(block, new RegExp(SUMMARY_BOARD_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
-    '历史块里没有桩摘要的白板层 ⇒ 行表的白板段没渲染（只剩一个轮区间）');
+  const detailLine = block.split('\n').find((line) => line.includes(SUMMARY_TITLE_MARKER));
+  assert.ok(detailLine !== undefined,
+    '历史块里没有桩摘要的 title ⇒ 详细层没渲染（替代物对模型不可见）');
+  assert.match(detailLine, /^第 \d+–\d+ 轮 · /,
+    `0.39.0 详细层应渲染成 \`第 a–b 轮 · <title>：<description>\`，实得：${detailLine}`);
+  assert.ok(detailLine.includes(`：${SUMMARY_DESCRIPTION_MARKER}`),
+    `详细层那一行里没带上桩摘要的描述正文（预期包含「：${SUMMARY_DESCRIPTION_MARKER}」），实得：${detailLine}`);
   assert.doesNotMatch(block, /摘要失败，已降级为统计摘要/,
     '摘要器明明回了正文，上下文里却是降级标记 ⇒ 这条路上 fold-llm 没真跑');
   // 装得下 ⇒ 不许响（与 E1b 构成一对：同一钩子，一个静默一个响）

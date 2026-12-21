@@ -141,6 +141,12 @@ export const EVENT_TYPES = [
   // #243 写的 `textualized_tool_call` 首次进集合那一次同类——现在不再是那个形态了。
   'round_usage', 'board_rejected', 'store_folds_channel_absent',
   'resume_input_dropped', 'history_block_budget',
+  // 工单 261221-01 / issue #1202（erix-agent 0.39.0，上游 #1192）：`LoopEvent` 联合类型 32 → 33 类，
+  // 新增的就是这一条事实档事件（发射点 0.39.0 `orchestrator.js:6113`，`src/loop/event-tiers.js:118`
+  // 归 `EVENT_TIER_FACT` ⇒ 落 `run_events`）。本站 **订得到 + 豁免**（不刷行、不进回放、不下发）：
+  // 一轮输出撞 `max_tokens` 且带 `tool_use` ⇒ 引擎整轮作废并 nudge 重发（run 继续，下一轮
+  // `round_start` 清掉实时正文），连续 3 次才以既有 `continuation_exhausted` 终局；用户面没有独立动作。
+  'max_tokens_tool_use_dropped',
 ] as const;
 
 // issue #42：run_end 分级文案的异常终止集合（end_turn 之外的正常/未知原因保持灰色中性）。
@@ -1230,6 +1236,12 @@ export function useEventStream(hooks: EventStreamHooks) {
         // **豁免**：四个数（`apiInputBefore` / `apiEstimateBefore` / `apiInputAfter` / `tokensAfter`）
         // 是「历史块装进请求后的 token 账」= 诊断量，不是用户可行动的事实；时间线里 `compaction` 行
         // 已经把「折了 / 没折」说给用户在案，runner 侧 E1b 也钉了「块被丢要响」。
+        return;
+      case 'max_tokens_tool_use_dropped':
+        // **豁免**（erix-agent 0.39.0 新增的事实档事件，工单 261221-01 / issue #1202）：一轮输出撞
+        // `max_tokens` 且带 `tool_use` ⇒ 引擎整轮作废并 nudge 重发（run 继续，下一轮 `round_start`
+        // 就把实时正文清掉了）；连续 3 次才以既有 `continuation_exhausted` 终局。事实档落 `run_events`，
+        // 用户面没有独立动作 ⇒ 订得到、不进回放、不下发（理由同时钉在豁免表里）。
         return;
       case 'tool_output_aggregate':
       case 'final_guard_extend':
