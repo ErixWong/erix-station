@@ -351,8 +351,8 @@ function platformMountBySrcSuffix(relNorm) {
 /**
  * #1197 里程碑 2B：bind source 的**显式前缀白名单**（deny-by-default，取代旧的「只要在 USERSPACE_ROOT 下就放行」）。
  *
- * 用户空间根现在就是 `/docker`，契约旧文的「尤其拒绝 `/docker/**`」在新形态下自相矛盾（FDE 空间自己就在
- * `/docker` 下），因此改成**按本 FDE 目录下的固定后缀判定**——只允许下面两类，其余全拒：
+ * 用户空间根现在是 `/docker/fde-station/users`（#1216；#1197 时曾是整个 `/docker` 根），契约旧文的「尤其拒绝 `/docker/**`」在新形态下自相矛盾（FDE 空间自己就在
+ * `/docker/fde-station/users` 下），因此改成**按本 FDE 目录下的固定后缀判定**——只允许下面两类，其余全拒：
  * `<userSpaceRoot>/<fde>/{home,projects,cache}` —— 必须 rw（后缀集合 = jail-mounts 单一真值）；
  * `<userSpaceRoot>/<fde>/platform/<git|skills>` —— 必须 ro，且 dest 恰为对应固定挂载点。
  * （issue #1216：宿主目录名 = `<fde_name>`，不再带 `fde-` 前缀；容器/网络名仍是 `fde-<fde_name>`）

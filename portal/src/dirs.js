@@ -10,7 +10,7 @@ import path from 'node:path';
 import { CWD_RE, validateSessionCwd } from './sessions.js';
 import { commitTempFile, commitTempFileNoClobber, writeTempFileFromStream } from './fsutil.js';
 import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
-// issue #1197 里程碑 2：FDE 用户空间目录名（`fde-<fde_name>`）与段名安全口径的**单一真值**。
+// issue #1197 里程碑 2：FDE 用户空间目录名（#1216 起 = `<fde_name>`，不带 `fde-` 前缀；`fde-<fde_name>` 只是容器/网络名）与段名安全口径的**单一真值**。
 // 本模块把 `<userSpaceRoot>/<fde>` 的两段拼接全部交给 `userSpaceDir`，不再各处各写 `path.join(root, fdeName, …)`；
 // 目录名防护 `isSafeDirName` 也从这里**反向导入**（以前本模块自写一份，#1197 评审要求只留一份字面规则）。
 import { userSpaceDir, isSafeDirName } from '../shared/user-space-dir.js';

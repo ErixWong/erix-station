@@ -47,7 +47,7 @@ function safePathSegment(value, fallback = 'macro') {
 /**
  * 归属不明时的**显式哨兵段**（#1197 评审：空 fde_name 不要退化成 `user` 这种看着像真用户名的假目录）。
  * 选 `_unattributed`：`FDE_NAME_RE` 要求首字符是 `[a-z0-9]` ⇒ 真 `fde_name` 永不等于它（零碰撞）；
- * 目录会落在 `/docker/fde-_unattributed/reports`，仍 RW 挂载内（不退 `os.homedir()`），但一眼能看出是无主产物。
+ * 目录会落在 `/docker/fde-station/users/_unattributed/reports`，仍 RW 挂载内（不退 `os.homedir()`），但一眼能看出是无主产物。
  */
 const UNATTRIBUTED_FDE_SEGMENT = '_unattributed';
 

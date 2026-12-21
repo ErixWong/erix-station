@@ -512,7 +512,7 @@ Verdict: the dummy containers are reachable from the host (`docker run --rm --ne
 #### 2.2.4 Test-data cleanup conventions (hard rules)
 
 - **Disposable containers/networks**: always `--rm` + `docker rm -f`/`docker network rm`, with a `-test`/`-$RANDOM` prefix in the name, and **never** colliding with the production stack's names (`station-db`, `fde-<name>`, `backend`).
-- **Temporary DB**: after use, `docker rm -f` (`--rm` already guarantees it), **no host volume** (don't mount `/docker/station-db`); the data disappears with the container.
+- **Temporary DB**: after use, `docker rm -f` (`--rm` already guarantees it), **no host volume** (don't mount `/docker/fde-station/db`); the data disappears with the container.
 - **Host bind mounts**: if an integration test needs materialization, write into a `$(mktemp -d)` temp directory injected (§2.1), **do not write `/docker`**; `rm -rf` at the end of the test.
 - **Failure fallback**: test scripts use `trap '... cleanup ...' EXIT` so that even an assertion failure cleans up the temp containers/networks/directories; both CI and local keep a `docker ps -a` assertion of "no `station-test-*` leftover".
 - **Cleanup assertion**: the last assertion of an integration test = the leftover check (`docker ps -a --filter name=station-test-` is empty, `docker network ls --filter name=station-test-net-` is empty).

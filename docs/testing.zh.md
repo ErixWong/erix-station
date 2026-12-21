@@ -512,7 +512,7 @@ SQL
 #### 2.2.4 测试数据清理约定（硬规则）
 
 - **一次性容器/网络**：一律 `--rm` + `docker rm -f`/`docker network rm`，名字里带 `-test`/`-$RANDOM` 前缀，且**绝不**与生产栈的名字（`station-db`、`fde-<name>`、`backend`）相撞。
-- **临时 DB**：用完 `docker rm -f`（`--rm` 已保证），**不带宿主卷**（不挂 `/docker/station-db`）；数据随容器一起消失。
+- **临时 DB**：用完 `docker rm -f`（`--rm` 已保证），**不带宿主卷**（不挂 `/docker/fde-station/db`）；数据随容器一起消失。
 - **宿主 bind mount**：集成测试若需要物化，写进注入的 `$(mktemp -d)` 临时目录（§2.1），**不要写 `/docker`**；测试末尾 `rm -rf`。
 - **失败兜底**：测试脚本用 `trap '... cleanup ...' EXIT`，即使断言失败也能清掉临时容器/网络/目录；CI 与本地都保留「没有 `station-test-*` 残留」的 `docker ps -a` 断言。
 - **清理断言**：集成测试的最后一条断言 = 残留检查（`docker ps -a --filter name=station-test-` 为空，`docker network ls --filter name=station-test-net-` 为空）。
