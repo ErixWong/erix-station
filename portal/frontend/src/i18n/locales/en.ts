@@ -282,6 +282,9 @@ export const en = {
     title: 'File tree',
     selectDirFirst: 'Select an application first',
     reloadHint: 'Reload file tree',
+    // issue #1213 slice 1: keyset pagination for the directory tree (`GET /api/files/tree?after=&limit=`) —
+    // any directory that still has a next page gets a "load more" row after its children.
+    loadMore: 'Load more',
     // issue #472: upload (`POST /api/files/upload`). Same eight entries as zh-CN (locale parity is a test).
     upload: {
       button: 'Upload',
@@ -2067,6 +2070,9 @@ export const en = {
       noFdeNameHint: 'This user has no fde_name configured; no LLM config needed.',
       searchPlaceholder: 'Search login, display name, or FDE name',
       searchEmpty: 'No users match your search.',
+      // issue #1213 slice 1: server-side pagination "load more" footer + key-usage truncation notice.
+      loadMore: 'Load more',
+      keyUsageTruncated: 'Usage data is incomplete: not every gateway key could be fetched, so some users show “—” for period / usage. Treat the numbers below as partial.',
       loadingUsers: 'Loading users',
       // issue #648: red marker + expandable reasons for FDE-name drift (users.fde_name renamed while
       // the 5 seat tables still pin the old name).

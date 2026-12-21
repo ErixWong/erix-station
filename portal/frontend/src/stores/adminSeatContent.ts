@@ -114,7 +114,7 @@ export interface SeatFoldedPayload {
 
 interface DirsResponse { dirs: SeatDir[] }
 interface SessionsResponse { items: SeatSession[]; next_cursor: string | null }
-interface UsersListResponse { items: Array<{ fde_name: string | null }> }
+interface UsersListResponse { items: Array<{ fde_name: string | null; login?: string }> }
 
 // ── URL 构造 ──
 
@@ -167,12 +167,20 @@ export const useAdminSeatContentStore = defineStore('adminSeatContent', {
     error: null as string | null,
   }),
   actions: {
-    /** `GET /api/admin/users`：只保留 `fde_name` 非空的用户（没有工位就没有内容可看）。 */
+    /**
+     * `GET /api/admin/fdes`（issue #1213 第一片）：**FDE 下拉的最小读面**。
+     *
+     * 为何不再用 `/api/admin/users`：那个端点现在是**服务端分页的**（默认一页 20 条）⇒
+     * 下拉里会静静地少掉第 21 个以后的工位（管理员看不出少了谁）。这里要的是**恒全量**的
+     * 最小投影（只回 `fde_name` 非空的用户，字段只有 `fde_name` / `login`，按 fde_name 升序），
+     * 既不会因为分页变短，也不会为了凑个下拉把邮箱等运维字段拉到前端。
+     * 过滤仍保留（防空串等旧后端形状）：没有工位就没有内容可看。
+     */
     async loadUsers(): Promise<string | null> {
       this.loading = true;
       this.error = null;
       try {
-        const data = await api<UsersListResponse>('/api/admin/users');
+        const data = await api<UsersListResponse>('/api/admin/fdes');
         const withFde = (data.items ?? []).filter(
           (item): item is { fde_name: string; login?: string } =>
             typeof item.fde_name === 'string' && item.fde_name !== '',

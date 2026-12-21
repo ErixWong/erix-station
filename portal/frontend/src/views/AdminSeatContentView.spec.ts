@@ -98,6 +98,16 @@ const TREE_REPO_A = {
   next_after: null,
 };
 
+/**
+ * `GET /api/admin/fdes` 的应答：只含 `{ fde_name, login }`（#1213 第一片的最小投影）。
+ * 与 USERS 同源：只有 fde_name 非空的用户进这个列表。
+ */
+const FDE_OPTIONS = {
+  items: USERS.items
+    .filter((u) => typeof u.fde_name === 'string' && u.fde_name !== '')
+    .map((u) => ({ fde_name: u.fde_name, login: u.login })),
+};
+
 const FILE_MD = { name: 'notes.md', path: 'notes.md', kind: 'text', data: '# 标题\n正文' };
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -108,7 +118,10 @@ type Handler = (url: string, init?: RequestInit) => Response | undefined | Promi
 
 function defaultHandler(url: string): Response | undefined {
   if (url === '/api/me') return jsonResponse(200, { user: ADMIN_USER });
-  if (url === '/api/admin/users') return jsonResponse(200, USERS);
+  if (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) return jsonResponse(200, USERS);
+  // issue #1213 第一片：FDE 下拉改走最小读面 `GET /api/admin/fdes`（恒全量、只回 fde_name/login），
+  // 不再从分页的 `/api/admin/users` 里拿 ⇒ 桩也得应答这个端点。
+  if (url === '/api/admin/fdes') return jsonResponse(200, FDE_OPTIONS);
   return undefined;
 }
 
@@ -190,12 +203,13 @@ describe('issue #727 判据①：进 tab 才发请求，未选 FDE 不发工位�
       expect(seatCalls(fetchMock)).toHaveLength(0);
       expect(wrapper.find('[data-test="seat-content-page"]').exists()).toBe(false);
 
-      const usersBefore = callsTo(fetchMock, '/api/admin/users').length;
+      // issue #1213 第一片：下拉的数据源是 `GET /api/admin/fdes`（不是分页的 users 列表）。
+      const sourcesBefore = callsTo(fetchMock, '/api/admin/fdes').length;
       await clickTab(router, wrapper, '工位内容', '[data-test="seat-content-page"]');
-      // 页面挂上了：只读了下拉的数据源（用户表，恰好 1 次），没有读任何 `/api/admin/fdes/*`。
+      // 页面挂上了：只读了下拉的数据源（FDE 下拉最小读面，恰好 1 次），没有读任何 `/api/admin/fdes/*`。
       expect(wrapper.find('[data-test="seat-content-page"]').exists()).toBe(true);
       expect(seatCalls(fetchMock)).toHaveLength(0);
-      expect(callsTo(fetchMock, '/api/admin/users').length - usersBefore).toBe(1);
+      expect(callsTo(fetchMock, '/api/admin/fdes').length - sourcesBefore).toBe(1);
     } finally {
       wrapper.unmount();
     }

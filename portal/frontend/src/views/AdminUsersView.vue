@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useI18n } from 'vue-i18n';
 import ModalShell from '../components/ModalShell.vue';
 import AppIcon from '../components/AppIcon.vue'; // #817 步 3：表格动作列的图标（几何在 `lib/icons.ts`）
+import LoadMore from '../components/LoadMore.vue'; // issue #1213 第一片：用户列表底部「加载更多」
 import UserLlmPane from '../components/UserLlmPane.vue';
 import FdePreviewPortsPane from '../components/FdePreviewPortsPane.vue';
 import { useAdminStore, type LlmModel, type AdminUser, type LlmProvider, type KeyUsageRow } from '../stores/admin';
@@ -15,7 +16,7 @@ import { slotAcceptsType } from '@shared/llm-slots';
 const { t, locale } = useI18n();
 const admin = useAdminStore();
 const auth = useAuthStore();
-const searchTerm = ref('');
+const searchTerm = ref(admin.usersQuery);
 const rowErrors = reactive<Record<string, string>>({});
 const rowMessages = reactive<Record<string, string>>({});
 // issue #648：FDE 名漂移原因展开态（按 user.id 记住开/关）。**只在组件内**，不进 store。
@@ -104,14 +105,28 @@ const editUser = computed(() =>
 const deleteUser = computed(() =>
   admin.users.find((user) => user.id === deleteUserId.value) ?? null,
 );
-const filteredUsers = computed(() => {
-  const query = searchTerm.value.trim().toLocaleLowerCase(locale.value);
-  if (!query) return admin.users;
-  return admin.users.filter((user) =>
-    [user.login, user.display_name ?? '', user.fde_name ?? '']
-      .some((value) => value.toLocaleLowerCase(locale.value).includes(query)),
-  );
-});
+const filteredUsers = computed(() => admin.users);
+// 注：`filteredUsers` 现在是 `admin.users` 的透传（服务端已过滤）。
+/**
+ * issue #1213 第一片：列表不再做客户端过滤——搜索词现在走**服务端**（`?q=`），
+ * 所以渲染的就是 `admin.users` 本身。保留这个名字只为少改模板（口径已变：它是一个透传）。
+ * 搜索输入防抖（同 AdminAuditView 的 300ms）：连打不逐字发请求；到点后**重置到第一页**
+ *（`append: false`）—— 数据集变了，旧游标作废。
+ */
+const SEARCH_DEBOUNCE_MS = 300;
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+function onSearchInput() {
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    void admin.loadUsers({ q: searchTerm.value, append: false });
+  }, SEARCH_DEBOUNCE_MS);
+}
+/** 加载更多：拿当前游标追加下一页（无游标那么没得可加载，按钮此时也不显示）。 */
+function loadMoreUsers() {
+  if (!admin.usersNextCursor) return;
+  void admin.loadUsers({ q: admin.usersQuery, cursor: admin.usersNextCursor, append: true });
+}
 const deleteMatchesLogin = computed(() =>
   // 口径与后端一致（大小写无关）：UI 层是 JS 归一，仅用于确认框（真正唯一性以 SQL 侧 lower() 为准）。
   Boolean(
@@ -239,8 +254,17 @@ async function onAddUser() {
         delete rowErrors[admin.lastReactivatedUserId];
         rowMessages[admin.lastReactivatedUserId] = t('admin.fde.userReactivated');
       }
+      // issue #1213 第一片（评审返修）：列表已服务端分页（按 `created_at ASC`，新建/刚重新激活的用户
+      // 排最后）⇒ 总数超过 20 条时新建完根本看不到。`addUser` 里那次 `loadUsers()` 拿到的仍是
+      // 搜索词下的第一页，所以这里**把搜索框换成新用户的 login 并重新按它掉一次**，
+      // 让刚建的那一行一定在列表里。login 必须在 `closeAddUser()` 清空表单前先存下来。
+      const createdLogin = userForm.login.trim();
       closeAddUser();
       if (admin.totpOnce) showTotp.value = true;
+      if (createdLogin !== '') {
+        searchTerm.value = createdLogin;
+        await admin.loadUsers({ q: createdLogin, append: false });
+      }
     }
   } finally {
     submitting.value = false;
@@ -880,7 +904,10 @@ watch(
   (active) => {
     if (active && lifecyclePoll === null) {
       lifecyclePoll = setInterval(() => {
-        if (!admin.usersLoading) void admin.loadUsers();
+        // issue #1213 第一片：**不再每 3s 重拉全量第一页**（那会把刚「加载更多」出来的页全丢掉、
+        // 列表自己缩回 20 条）。`refreshUsers()` 只要回「当前已加载的条数」（同搜索词），
+        // 状态变化（onboarding/offboarding 进度）照样可见，已追加的页不会被重置。
+        if (!admin.usersLoading) void admin.refreshUsers();
       }, 3000);
     } else if (!active && lifecyclePoll !== null) {
       clearInterval(lifecyclePoll);
@@ -893,6 +920,8 @@ watch(
 onBeforeUnmount(() => {
   if (lifecyclePoll !== null) clearInterval(lifecyclePoll);
   lifecyclePoll = null;
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = null;
   if (admin.totpOnce) admin.dismissTotpOnce();
 });
 </script>
@@ -919,6 +948,7 @@ onBeforeUnmount(() => {
             type="search"
             class="w-full rounded-md border border-black/20 py-1.5 pl-8 pr-2 text-sm"
             :placeholder="t('admin.fde.searchPlaceholder')"
+            @input="onSearchInput"
           >
         </label>
         <button
@@ -940,6 +970,15 @@ onBeforeUnmount(() => {
       >{{ t('common.retry') }}</button>
     </p>
 
+    <!-- issue #1213 第一片：后端 `key-usage` 会明说「这是部分结果（网关 key 没取完）」。
+         不说的话，一列缺钥匙的 `—` 会被读成「真的没花钱」——钱的事不能含糊。 -->
+    <p
+      v-if="admin.keyUsageTruncated"
+      data-test="key-usage-truncated"
+      class="mb-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-amber-800"
+      role="status"
+    >{{ t('admin.fde.keyUsageTruncated') }}</p>
+
     <div data-test="user-list" class="rounded-lg border border-black/10 bg-white">
       <div
         v-if="!admin.usersLoaded && admin.usersLoading"
@@ -955,7 +994,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-else-if="admin.usersLoaded && admin.users.length === 0" class="px-4 py-10 text-center">
+      <!-- issue #1213 第一片：搜索现在走服务端 ⇒ 空结果分两种（「一个用户都没有」vs「搜索没命中」）：
+           判据取 `admin.usersQuery`（当前已加载列表对应的搜索词），不能只看 `users.length === 0`——
+           否则搜一个不存在的词会弹出「还没有用户，去建一个」的误导空态。 -->
+      <div v-else-if="admin.usersLoaded && admin.users.length === 0 && admin.usersQuery.trim() === ''" class="px-4 py-10 text-center">
         <p class="muted">{{ t('admin.fde.emptyUsers') }}</p>
         <button
           type="button"
@@ -964,7 +1006,7 @@ onBeforeUnmount(() => {
         >{{ t('admin.fde.createUser') }}</button>
       </div>
 
-      <div v-else-if="admin.usersLoaded && filteredUsers.length === 0" class="px-4 py-8 text-center muted">
+      <div v-else-if="admin.usersLoaded && admin.users.length === 0" class="px-4 py-8 text-center muted">
         {{ t('admin.fde.searchEmpty') }}
       </div>
 
@@ -1206,6 +1248,16 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div><!-- /user-table-scroll（#817 步 4：整表横滚的容器） -->
+      <!-- issue #1213 第一片：服务端分页的「加载更多」页脚（详情同样走服务端，不再客户端过滤）。 -->
+      <LoadMore
+        v-if="admin.usersLoaded && admin.users.length > 0"
+        class="px-4 py-2"
+        :has-more="admin.usersNextCursor !== null"
+        :loading="admin.usersLoading"
+        :label="t('admin.fde.loadMore')"
+        data-test="users-load-more"
+        @load-more="loadMoreUsers"
+      />
     </div>
   </section>
 

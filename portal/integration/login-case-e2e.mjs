@@ -150,6 +150,29 @@ function matchingLogin(items, login) {
   return items.filter((item) => typeof item?.login === 'string' && item.login.toLowerCase() === folded);
 }
 
+/**
+ * 按 login 取用户行（issue #1213：`GET /api/admin/users` 已服务端分页——不带参数只回第一页 20 条，
+ * 且按 `created_at ASC` 排，**新建的用户在最后** ⇒ 直接 `items.find(login === …)` 会查不到）。
+ *
+ * 所以这里带 `q=<login>` 收窄，并按 `next_cursor` 翻完（`q` 是大小写无关**子串**匹配，
+ * 候选可能超过一页，比如 `eric` 也命中 `erica`），最后再按 login 精确过滤。
+ */
+async function fetchUsersByLogin(loginValue, cookies) {
+  const rows = [];
+  let cursor = null;
+  for (let page = 0; page < 50; page += 1) {
+    const query = new URLSearchParams({ q: loginValue, limit: '100' });
+    if (cursor) query.set('cursor', cursor);
+    const response = await requestJson(`/api/admin/users?${query}`, { cookies });
+    assert.equal(response.status, 200, `管理员用户列表不可用：${statusMessage(response)}`);
+    assert.ok(Array.isArray(response.json?.items), 'GET /api/admin/users 未返回 items 列表');
+    rows.push(...response.json.items);
+    if (!response.json.next_cursor) break;
+    cursor = response.json.next_cursor;
+  }
+  return matchingLogin(rows, loginValue);
+}
+
 function shQuote(value) {
   return /^[A-Za-z0-9_./:=@%+-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -311,10 +334,8 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
       `管理员登录未建立会话：${statusMessage(adminLoginResponse)}`);
     assert.ok(adminCookies.size > 0, '管理员登录成功响应没有会话 cookie');
 
-    const usersResponse = await requestJson('/api/admin/users', { cookies: adminCookies });
-    assert.equal(usersResponse.status, 200, `管理员用户列表不可用：${statusMessage(usersResponse)}`);
-    assert.ok(Array.isArray(usersResponse.json?.items), 'GET /api/admin/users 未返回 items 列表');
-    const existingUsers = usersResponse.json.items;
+    // 列表已分页（#1213）⇒ 只有存量 `eric` 需要判存在，按 login 查（不再拉全量第一页）。
+    const existingUsers = await fetchUsersByLogin('eric', adminCookies);
 
     const gitHostsResponse = await requestJson('/api/admin/git-hosts', { cookies: adminCookies });
     assert.equal(gitHostsResponse.status, 200, `Git host 目录不可用：${statusMessage(gitHostsResponse)}`);
@@ -557,10 +578,8 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
   } finally {
     if (login && adminCookies.size > 0) {
       await t.test('8. 删除本次创建的用户（软停用）并回读确认 status=disabled 且 login 仍原样', async (cleanupTest) => {
-        const beforeDelete = await requestJson('/api/admin/users', { cookies: adminCookies });
-        assert.equal(beforeDelete.status, 200, `收尾前用户列表回读失败：${statusMessage(beforeDelete)}`);
-        assert.ok(Array.isArray(beforeDelete.json?.items), '收尾前用户列表没有 items');
-        const matches = matchingLogin(beforeDelete.json.items, login);
+        const beforeDeleteItems = await fetchUsersByLogin(login, adminCookies);
+        const matches = matchingLogin(beforeDeleteItems, login);
         if (matches.length === 0 && !userCreated) {
           const reason = '本次创建请求未返回 201，列表中也没有本测试账号，无需删除';
           console.log(`[login-case-e2e] SKIP 8：${reason}`);
@@ -584,16 +603,14 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
           assert.equal(deleted.json?.offboarding?.step, 'disable-user',
             `下线任务首步不是 disable-user：${JSON.stringify(deleted.json?.offboarding)}`);
         }
-        const afterDelete = await requestJson('/api/admin/users', { cookies: adminCookies });
-        assert.equal(afterDelete.status, 200, `删除后用户列表回读失败：${statusMessage(afterDelete)}`);
-        assert.ok(Array.isArray(afterDelete.json?.items), '删除后用户列表没有 items');
+        const afterDeleteItems = await fetchUsersByLogin(login, adminCookies);
         // 契约（**现验**于 `portal/src/admin.js:958` 与 `listUsers` 的 SQL：无 status 过滤）：
         // `DELETE /api/admin/users/:id` 是**软停用 + 排下线**（返 202 带 `offboarding`，实测
         // `{state:'pending',step:'disable-user'}`），行照旧在列表里。上一版这里断「列表里已无该
         // login」= 断了一个产品从未承诺的事，会让本腿永久红在错的地方。
         // 现在断真实契约：行在、`status=disabled`，且 `login` 仍是提交时的原样大小写
         //（「原样存」不因停用而变 —— 顺带再证一次 #1011 的存储语义）。
-        const rows = matchingLogin(afterDelete.json.items, login);
+        const rows = matchingLogin(afterDeleteItems, login);
         assert.equal(rows.length, 1, `软停用后该 login 应仍在列表里（实测契约），实际 ${rows.length} 行`);
         assert.equal(rows[0]?.status, 'disabled',
           `软停用没把 status 置成 disabled，实际 ${JSON.stringify(rows[0]?.status)}`);
