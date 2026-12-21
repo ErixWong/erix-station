@@ -297,15 +297,33 @@ test('fileTree 分页：非法 after ⇒ 400 validation_failed + details.field=a
   }
 });
 
-test('fileTree 分页：limit 上限 2000（超限被夹住，不报错）', async () => {
+test('fileTree 分页：limit 上限 2000（超限被夹住，不报错）且 truncated/next_after 真能续页', async () => {
   const { root, projects } = tmpUserspace();
   try {
-    fs.mkdirSync(path.join(projects, 'proj1'), { recursive: true });
-    fs.writeFileSync(path.join(projects, 'proj1', 'a.txt'), 'x');
-    const r = await fileTree({
+    const dir = path.join(projects, 'proj1');
+    fs.mkdirSync(dir, { recursive: true });
+    // 真建 >2000 个文件（只建 1 个的话 limit 夹取根本量不出来：一条也会全回）。
+    const TOTAL = 2005;
+    for (let i = 1; i <= TOTAL; i += 1) {
+      fs.writeFileSync(path.join(dir, `f${String(i).padStart(4, '0')}.txt`), '');
+    }
+    const first = await fileTree({
       userSpaceRoot: root, fdeName: 'alice', cwd: '~/projects/proj1', limit: 999999,
     });
-    assert.deepEqual(r.entries, [{ name: 'a.txt', type: 'file' }]);
+    assert.equal(first.entries.length, 2000, 'limit 被夹到 2000 条');
+    assert.equal(first.truncated, true, '还有剩余 ⇒ truncated 必须为 true');
+    assert.ok(first.next_after, '还有剩余 ⇒ next_after 必须非空');
+    // 再翻一页，两页并集必须盖住全部 2005 个文件（不重不漏）。
+    const second = await fileTree({
+      userSpaceRoot: root, fdeName: 'alice', cwd: '~/projects/proj1', limit: 999999, after: first.next_after,
+    });
+    assert.equal(second.entries.length, TOTAL - 2000, '第二页只应回剩下的 5 条');
+    assert.equal(second.truncated, false, '到底了 ⇒ truncated 为 false');
+    assert.equal(second.next_after, null, '到底了 ⇒ next_after 为 null');
+    const names = [...first.entries, ...second.entries].map((e) => e.name);
+    assert.equal(names.length, TOTAL);
+    assert.equal(new Set(names).size, TOTAL, '两页不得重复');
+    assert.deepEqual(names, [...names].sort(), '两页拼接后仍按确定性顺序');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

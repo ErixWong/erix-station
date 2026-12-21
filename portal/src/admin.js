@@ -301,9 +301,13 @@ export const LIST_USERS_MAX_LIMIT = 100;
  * `listUsers` 的 keyset 游标（不透明串）：`base64url(JSON({ c: created_at, l: login, i: id }))`。
  *
  * ⚠ 为什么不用 OFFSET：用户表在翻页期间会被建号/改名插入或挪位，OFFSET 会让同一行被翻两次、
- * 或整行被跳过；keyset 按全序 `(created_at, login, id)` 走，翻页与写入并发也不重不漏
+ * 或整行被跳过；keyset 按全序 `(created_at, login, id)` 走，翻页与写入并发也不重不漏——
+ * **但这句承诺的前提是排序键 `(created_at, login, id)` 在翻页期间未变**。
  *（`users.id` 是兜底位：`created_at` 可撞（同批建号）、`login` 唯一但历史行可能被改过，
  * 补上主键后这个序是全序 ⇒ 游标断点唯一）。
+ * ⚠ 已知例外：`login` 会在**重新激活**时被改写（下面 `createUser` 的重新激活分支
+ * `UPDATE users SET login = $2 …`），因此跨重新激活改名不保证不重不漏（被改名的行会落到
+ * 新位置，可能重复或被跳过）。
  * 形状与 `macros.js#encodeMacroRunCursor` 同法（base64url(JSON)），只是键位不同。
  */
 export function encodeUserCursor(row) {
@@ -330,6 +334,13 @@ export function decodeUserCursor(cursor) {
       || typeof i !== 'string' || i === '') {
     throw new AdminError('validation_failed', 'cursor 形状非法', {
       en: 'invalid cursor shape', details: { field: 'cursor' },
+    });
+  }
+  // `i` 是 users.id，下面会 cast 成 `::uuid`：非 UUID 会让 SQL 抛错升成 500，
+  // 与文档承诺的 400 validation_failed 不符 ⇒ 这里先按 UUID 正则拦（与 http.js 同口径）。
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(i)) {
+    throw new AdminError('validation_failed', 'cursor 的 id 不是合法 UUID', {
+      en: 'the cursor id is not a valid UUID', details: { field: 'cursor' },
     });
   }
   return { createdAt: c, login: l, id: i };
@@ -372,7 +383,12 @@ export async function listUsers(pool, { q = null, limit = LIST_USERS_DEFAULT_LIM
     // 显式 cast：游标里全是文本，`created_at` 是 timestamptz、`id` 是 uuid。
     where.push(`(users.created_at, users.login, users.id) > ($${params.length - 2}::timestamptz, $${params.length - 1}::text, $${params.length}::uuid)`);
   }
-  const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit)) || LIST_USERS_DEFAULT_LIMIT, LIST_USERS_MAX_LIMIT));
+  // 口径（§1.3）：非法/缺省 ⇒ 回落默认 20，超上限 ⇒ 夹到 100。
+  // ⚠ 不用 `Math.max(1, …)`：那会把 `limit=-1` 夹成 1（请求方要越界值，却拿到「只要一条」）。
+  const rawLimit = Math.floor(Number(limit));
+  const safeLimit = (!Number.isFinite(rawLimit) || rawLimit < 1)
+    ? LIST_USERS_DEFAULT_LIMIT
+    : Math.min(rawLimit, LIST_USERS_MAX_LIMIT);
   params.push(safeLimit + 1); // 多取 1 行探针（§1.3 keyset 口径，对齐 macros.js / admin-seat-content.js）
   const r = await pool.query(
     `SELECT users.id, users.login, users.display_name, users.email, users.mail_otp_enabled,

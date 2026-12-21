@@ -57,7 +57,7 @@
 | 管理 | `PUT /api/admin/fdes/:fdeName/git-credential` | 配置一个 Git 主机凭据 |
 | 管理 | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | 删除一个 Git 主机凭据 |
 | 管理 | `GET /api/admin/fdes` | FDE 下拉的最小读面（恒全量，不随用户表分页失效；#1213）：`{items: [{fde_name, login}]}`，只含 `fde_name` 非空用户，按 `fde_name` 升序；需 admin 权限 |
-| 管理 | `GET /api/admin/users?q=&limit=&cursor=` | 用户列表（不含密码哈希/TOTP 种子）。**服务端分页（#1213）**：`q` 对 `login`/`display_name`/`fde_name` 大小写无关子串匹配（空/纯空白视同未给）；`limit` 默认 20、上限 100；`cursor` 为上页 `next_cursor`（keyset，不重不漏；非法 ⇒ 400 `validation_failed`，`details.field='cursor'`）；响应 `{items, next_cursor}`（`next_cursor` 为 `null` = 到底）；不传参数 = 第一页 20 条 |
+| 管理 | `GET /api/admin/users?q=&limit=&cursor=` | 用户列表（不含密码哈希/TOTP 种子）。**服务端分页（#1213）**：`q` 对 `login`/`display_name`/`fde_name` 大小写无关子串匹配（空/纯空白视同未给；超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`）；`limit` 默认 20、上限 100（非数字或非正数回落默认 20）；`cursor` 为上页 `next_cursor`（按 `(created_at, login, id)` 的 keyset，**在排序键 `(created_at, login, id)` 翻页期间未变**的前提下不重不漏——重新激活会改写 `login`，所以跨改名不保证；非法 ⇒ 400 `validation_failed`，`details.field='cursor'`）；响应 `{items, next_cursor}`（`next_cursor` 为 `null` = 到底）；不传参数 = 第一页 20 条 |
 | 管理 | `POST /api/admin/users` | 创建本地 FDE 用户 |
 | 管理 | `PATCH /api/admin/users/:id` | 更新用户资料、角色、FDE 名称或状态 |
 | 管理 | `DELETE /api/admin/users/:id` | 停用用户；有 FDE 资源时异步下线（用户行永久保留） |
@@ -6532,6 +6532,9 @@ FDE 下拉用的**最小读面**（issue #1213 第一片）。`GET /api/admin/us
 ### `GET /api/admin/users`
 
 Returns `{ "items": [...], "next_cursor": <string|null> }` (#1213: `next_cursor` is the keyset cursor for the next page, `null` at the end). Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale`（#828 P1：账号级语言偏好，`null` = 跟随浏览器）, and `offboarding` (`null` or `{ "state", "step", "error", "errorEn", "workspace_purge_after" }`; `errorEn` is an **additive optional** English leg — see the note below the onboarding retry endpoint). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
+
+分页参数（#1213）：`q` 对 `login`/`display_name`/`fde_name` 做大小写无关子串匹配（空/纯空白 = 未给）；**`q` 超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`**。`limit` 默认 20、上限 100（非数字或非正数回落默认 20）。`cursor` 为上页 `next_cursor`；解不开或形状非法——包括 `id` 不是合法 UUID——⇒ 400 `validation_failed`，`details.field='cursor'`。keyset 的「不重不漏」承诺**仅在排序键 `(created_at, login, id)` 翻页期间未变时成立**：重新激活会改写 `login`，所以翻页中改过名的行可能重复或被跳过。
+
 
 **管理台用户表的渲染口径（issue #817，纯前端，不动本契约）**：这些字段在表里只占**一列**（列名「工位 / Seat」），
 且**一态一行**：`—`（无 `onboarding` 无 `offboarding`）/ `就绪`（`onboarding.state=done` 且未下线，淡字——默认态不抢注意力）/

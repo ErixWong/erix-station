@@ -155,6 +155,15 @@ test('#1213 listUsers：limit 上限 100（请求 500 ⇒ 只回 100 条）', as
   // 非法 limit（非数字 / 0）回落默认 20。
   assert.equal((await listUsers(pool, { limit: 'abc' })).items.length, 20);
   assert.equal((await listUsers(pool, { limit: 0 })).items.length, 20);
+  // 负数也是一类**非法** limit：旧实现 `Math.max(1, …)` 会把它夹成 1，与注释/§1.3 的
+  // 「非法/缺省回落默认」不符 ⇒ 现在必须回落 20。
+  assert.equal((await listUsers(pool, { limit: -1 })).items.length, 20);
+  assert.equal((await listUsers(pool, { limit: '-1' })).items.length, 20);
+  // 小数向下取整后是合法页长（2.7 ⇒ 2），而不是回落默认也不向上取整。
+  assert.equal((await listUsers(pool, { limit: 2.7 })).items.length, 2);
+  assert.equal((await listUsers(pool, { limit: '2.7' })).items.length, 2);
+  // 小于 1 的小数（0.5）取整后是 0 ⇒ 回落默认 20。
+  assert.equal((await listUsers(pool, { limit: 0.5 })).items.length, 20);
 });
 
 test('#1213 listUsers：q 对 login/display_name/fde_name 做大小写无关子串匹配；空/纯空白视为未给', async () => {
@@ -202,6 +211,33 @@ test('#1213 listUsers：非法 cursor ⇒ AdminError(validation_failed, field=cu
   assert.match(decoded.createdAt, /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(decoded.login, 'user001');
   assert.equal(decoded.id, mkId(1));
+});
+
+test('#1213 listUsers：cursor 的 i 不是合法 UUID ⇒ AdminError(validation_failed, field=cursor)', async () => {
+  const pool = new UsersPool(makeUsers(3));
+  const mkCursor = (i) => Buffer.from(
+    JSON.stringify({ c: mkAt(1).toISOString(), l: 'user001', i }), 'utf8',
+  ).toString('base64url');
+  // 这些都是「形状看着像但过不了 UUID 正则」的 id：不拦的话会被 cast 成 `::uuid`
+  // 丢给 Postgres ⇒ SQL 报错 ⇒ 500，而文档承诺的是 400。
+  for (const bad of ['b', 'not-a-uuid', '1213f000-0000-4000-8000-00000000000g',
+    '1213f000-0000-9000-8000-000000000001', '1213f000-0000-4000-7000-000000000001',
+    '1213f000-0000-4000-8000-00000000000', '']) {
+    await assert.rejects(
+      () => listUsers(pool, { cursor: mkCursor(bad) }),
+      (err) => {
+        assert.ok(err instanceof AdminError, `${bad} ⇒ 必须是 AdminError`);
+        assert.equal(err.code, 'validation_failed');
+        assert.equal(err.httpStatus, 400);
+        assert.equal(err.details?.field, 'cursor');
+        assert.equal(typeof err.en, 'string');
+        return true;
+      },
+    );
+  }
+  // 合法 UUID 的游标照旧可用（不把好路一并拦死）。
+  const ok = decodeUserCursor(mkCursor(mkId(1)));
+  assert.equal(ok.id, mkId(1));
 });
 
 test('#1213 listUsers：SQL 形状钉死（全序 ORDER BY / LIMIT 探针 / 三个 keyset 位）', async () => {
