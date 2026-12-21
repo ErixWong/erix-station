@@ -209,7 +209,7 @@ cases.push(expectThrow('assertComposeEnvFile() --env-file 不存在（不得让 
 //     变异入口：把 unreadable 归进 missing（或把 unreadableConfirmations 改成 ∞）⇒ 本陷阱失灵
 //     → 回到 #412 原症状：白等 120s，报一句与「真的没物化」逐字相同的 timeout。
 cases.push(await expectReject('waitForHostFile() 目录读不到 ⇒ 提前放弃并点名 uid 口径',
-  () => waitForHostFile('/srv/erix/users/alice/home/.erix/config.json', {
+  () => waitForHostFile('/docker/fde-station/users/alice/home/.erix/config.json', {
     fsImpl: {
       statSync: () => ({ mode: 0o40770, uid: 0, gid: 1000, isDirectory: () => true }),
       accessSync: (p) => { if (String(p).endsWith('alice')) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); },
@@ -238,7 +238,7 @@ cases.push(await expectReject('waitForHostFile() 目录读不到 ⇒ 提前放�
       timeoutMs: 60, intervalMs: 10,
       sleepImpl: async (ms) => { await new Promise((resolve) => { setTimeout(resolve, ms); }); },
       label: 'carol config.json materialized',
-      describe: () => `ls: cannot access '/srv/erix/users/carol/home/.erix/config.json': No such file or directory`,
+      describe: () => `ls: cannot access '/docker/fde-station/users/carol/home/.erix/config.json': No such file or directory`,
     }),
     {
       namesMustInclude: ['carol config.json materialized', '不存在', 'No such file or directory'],
@@ -248,7 +248,7 @@ cases.push(await expectReject('waitForHostFile() 目录读不到 ⇒ 提前放�
 }
 
 // 18) PR #554 复审 BLOCKER：`deploy/.env` 里**未加引号的行内注释**会把值变成
-//     `/docker/station-edge/dynamic # shared` ⇒ 与真路径**不相等** ⇒ 「与共享 `.env` 的值不相等」这条
+//     `/docker/fde-station/edge/dynamic # shared` ⇒ 与真路径**不相等** ⇒ 「与共享 `.env` 的值不相等」这条
 //     隔离判据在**危险方向上恒真**（隔离栈照旧往生产边缘写，预检却绿；#227① 当年就是这类「绿着写错」）。
 //     必须当场拒，并点名 文件:行号:键名 + 原文。只盯 HOST_WRITE_PATH_ENVS 那四个键：全文件一律拒会误杀
 //     真 `.env` 里 `POSTGRES_PASSWORD=xxxx # 说明` 这种合法行（实测本仓库 `deploy/.env` 就有三行）。
@@ -256,16 +256,16 @@ cases.push(await expectReject('waitForHostFile() 目录读不到 ⇒ 提前放�
 {
   const envDir = fs.mkdtempSync(path.join(os.tmpdir(), `erix-554-env-${process.pid}-`));
   const isolatedFour = {
-    TRAEFIK_DYNAMIC_DIR_HOST: '/docker/station-edge/dynamic',
+    TRAEFIK_DYNAMIC_DIR_HOST: '/docker/fde-station/edge/dynamic',
     ERIX_USERSPACE_ROOT_HOST: '/erix-e2e/users',
     ERIX_ARTIFACTS_ROOT_HOST: '/erix-e2e/artifacts',
     STATION_DB_DIR: '/erix-e2e/db',
   };
   const inlineFile = path.join(envDir, 'shared-inline.env');
-  fs.writeFileSync(inlineFile, '# 共享栈\n\nTRAEFIK_DYNAMIC_DIR_HOST=/docker/station-edge/dynamic # shared\n');
+  fs.writeFileSync(inlineFile, '# 共享栈\n\nTRAEFIK_DYNAMIC_DIR_HOST=/docker/fde-station/edge/dynamic # shared\n');
   cases.push(expectThrow('assertHostWritePathsIsolated() 共享路径带未加引号行内注释 ⇒ 当场拒并点名 文件:行号:键名',
     () => assertHostWritePathsIsolated({ env: isolatedFour, envFile: inlineFile, label: 'wp3b-e2e' }),
-    { namesMustInclude: [':3 TRAEFIK_DYNAMIC_DIR_HOST', '未加引号', 'TRAEFIK_DYNAMIC_DIR_HOST=/docker/station-edge/dynamic # shared'] }));
+    { namesMustInclude: [':3 TRAEFIK_DYNAMIC_DIR_HOST', '未加引号', 'TRAEFIK_DYNAMIC_DIR_HOST=/docker/fde-station/edge/dynamic # shared'] }));
   // 19) 同族第二形：比对键的值里有 `$` 插值（compose 会展开，我们看不到它的展开上下文）⇒ 无从证明
   //     compose 拿到的就是这个字符串 ⇒ 也只能拒。变异入口：删掉 `interpolates` 那条分支 ⇒ 本陷阱失灵。
   const interpFile = path.join(envDir, 'interp.env');
@@ -294,10 +294,10 @@ try {
     const okFile = path.join(okDir, 'ok.env');
     fs.writeFileSync(okFile, [
       '# 说明', '', '   # 缩进注释',
-      'TRAEFIK_DYNAMIC_DIR_HOST="/docker/station-edge/dynamic # odd"',
+      'TRAEFIK_DYNAMIC_DIR_HOST="/docker/fde-station/edge/dynamic # odd"',
       'ERIX_USERSPACE_ROOT_HOST=/erix/users#nospace',
       'ERIX_ARTIFACTS_ROOT_HOST=/erix/artifacts',
-      'STATION_DB_DIR=/docker/station-db',
+      'STATION_DB_DIR=/docker/fde-station/db',
       'POSTGRES_PASSWORD=Sup3r#cret # 生产库密码',
     ].join('\n') + '\n');
     assertHostWritePathsIsolated({
@@ -308,7 +308,7 @@ try {
       envFile: okFile, label: 'wp3b-e2e',
     });
     const sharedValues = parseComposeEnvFile(okFile).values;
-    assert.equal(sharedValues.TRAEFIK_DYNAMIC_DIR_HOST, '/docker/station-edge/dynamic # odd',
+    assert.equal(sharedValues.TRAEFIK_DYNAMIC_DIR_HOST, '/docker/fde-station/edge/dynamic # odd',
       '引号内的 `#` 是正文（误剥就是把合法路径改短 ⇒ 判据又在危险方向上漂）');
     assert.equal(sharedValues.ERIX_USERSPACE_ROOT_HOST, '/erix/users#nospace', '`#` 前不是空格就不是注释（实测 compose 同口径）');
     assert.equal(sharedValues.POSTGRES_PASSWORD, 'Sup3r#cret', '非比对键：注释照剥但不因此拒（真 `deploy/.env` 里三行密码就是这个写法）');
@@ -554,7 +554,7 @@ try {
     assert.equal(asDangling.link.targetExists, false);
     assert.match(formatLastSegmentLinkLine(asDangling.link), /缺的是\*\*链接目标\*\*/, '要说清缺的是目标，不是链接本身');
 
-    // 链上**更早**的段是链接（`/srv/erix -> /data/erix` 那种「bind 源本身就是链接」的真实摆法）：
+    // 链上**更早**的段是链接（`/docker/fde-station/users -> /data/users` 那种「bind 源本身就是链接」的真实摆法）：
     // 末段根本不像链接 ⇒ 只看末段就等于完全看不见它，逐段事实必须在账上。
     const realAlice = path.join(userspace, 'alice');
     const mount = path.join(userspace, 'mount');
@@ -588,7 +588,7 @@ try {
     // 真没物化的文案不许喊权限（否则人会被带去改 uid，而真正缺的是 materializer）
     const timeoutError = await waitForHostFile(path.join(userspace, 'nobody', 'home', '.erix', 'config.json'), {
       timeoutMs: 5, intervalMs: 1, sleepImpl: async () => {}, label: 'nobody config.json materialized',
-      describe: () => 'ls: cannot access /srv/erix/users/nobody: No such file or directory',
+      describe: () => 'ls: cannot access /docker/fde-station/users/nobody: No such file or directory',
     }).then(() => null, (error) => error);
     assert.ok(timeoutError, '没物化必须最终拒绝');
     assert.match(timeoutError.message, /timeout waiting for nobody config\.json materialized/, '旧文案形状保留（历史 grep 仍有效）');
@@ -609,13 +609,13 @@ try {
     assert.equal(writes.join(''), '', '预检成功不许打印任何东西：' + JSON.stringify(writes));
 
     // 宿主路径 ↔ 容器路径与现场快照的形状（同路径 bind mount + 一条不抛错的 ls）
-    assert.equal(toContainerPath(cfg, { hostRoot: userspace }), '/srv/erix/users/alice/home/.erix/config.json');
+    assert.equal(toContainerPath(cfg, { hostRoot: userspace }), '/docker/fde-station/users/alice/home/.erix/config.json');
     assert.throws(() => toContainerPath('/totally/other/root/config.json', { hostRoot: userspace }), /不在宿主挂载根/);
     const lsCalls = [];
     materializeSnapshot({
-      docker: (args) => { lsCalls.push(args); return 'drwxrws--- 3 root node 4096 /srv/erix/users/alice/home/.erix'; },
+      docker: (args) => { lsCalls.push(args); return 'drwxrws--- 3 root node 4096 /docker/fde-station/users/alice/home/.erix'; },
       container: 'station-portal-e2e226',
-      containerPath: '/srv/erix/users/alice/home/.erix/config.json',
+      containerPath: '/docker/fde-station/users/alice/home/.erix/config.json',
     });
     assert.equal(lsCalls.length, 1, '现场快照只花一次 docker（成本敏感的判据不能查三次）');
     assert.match(lsCalls[0], /2>&1 \|\| true/, '远端 stderr 合并 + 不吃退出码（ls 对缺失段返回 2，那句话正是要的）');
@@ -856,12 +856,12 @@ const singleSourceProblems = [];
       }
     });
   }
-  // 缺省陷阱本体：#226 收编的四支 + 公共模块里再出现 `STATION_DB_DIR || '/docker/station-db'`
+  // 缺省陷阱本体：#226 收编的四支 + 公共模块里再出现 `STATION_DB_DIR || '/docker/fde-station/db'`
   // 就是回到 #226 的坑。wp3b/wp2b/wp4 的共享栈缺省是**存量已知遗留**（不查它们，见交付报告「遗留问题」）。
   for (const file of [...ISOLATION_SCRIPTS.map((s) => path.join(HERE, s)), path.join(HERE, 'lib/isolated-env.mjs')]) {
     const text = fs.readFileSync(file, 'utf8');
-    if (/STATION_DB_DIR\s*\|\|\s*['"]\/docker\/station-db/.test(text)) {
-      singleSourceProblems.push(`${path.relative(path.resolve(HERE, '../..'), file)}: 重新给 STATION_DB_DIR 挂了共享栈缺省值 /docker/station-db`);
+    if (/STATION_DB_DIR\s*\|\|\s*['"]\/docker\/fde-station\/db/.test(text)) {
+      singleSourceProblems.push(`${path.relative(path.resolve(HERE, '../..'), file)}: 重新给 STATION_DB_DIR 挂了共享栈缺省值 /docker/fde-station/db`);
     }
   }
   // #224：wp6 cleanup 结构断言——清场失败必须红，不允许回到静默吞错。删掉任一零件（teardown 记录 /
@@ -1033,8 +1033,8 @@ const singleSourceProblems = [];
   // 自己算宿主→容器路径（拼错了就是快照指到别处，看了白看）。
   for (const file of files) {
     if (path.basename(file) === 'e2e-preflight.mjs') continue;
-    if (/['"]\/srv\/erix\/users['"]/.test(fs.readFileSync(file, 'utf8'))) {
-      singleSourceProblems.push(`${path.relative(path.resolve(HERE, '../..'), file)}: 又硬编码了 portal 容器内的 userspace 路径 '/srv/erix/users'（#495 ② 应 import lib/e2e-preflight.mjs 的 PORTAL_USERSPACE_CONTAINER_ROOT + toContainerPath）`);
+    if (/['"]\/docker\/fde-station\/users['"]/.test(fs.readFileSync(file, 'utf8'))) {
+      singleSourceProblems.push(`${path.relative(path.resolve(HERE, '../..'), file)}: 又硬编码了 portal 容器内的 userspace 路径 '/docker/fde-station/users'（#495 ② 应 import lib/e2e-preflight.mjs 的 PORTAL_USERSPACE_CONTAINER_ROOT + toContainerPath）`);
     }
   }
   // 工单 F-6：所有要过 docker 包装层 `${JSON.stringify(cmd)}` 的命令串必须**单行**——真实换行会被

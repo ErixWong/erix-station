@@ -17,7 +17,7 @@
 //    另加一条**独立事实**（不改成第四态）：链上**每一段**是符号链接时把链接与目标说出来
 //    （逐段：`observeSegmentLink`；末段：`observeLastSegmentLink`）——bind 源做成链接是合法配置，但
 //    「宿主上 `ls` 到的」与「portal 容器里读到的那一侧」不是同一个 inode，不说出来就是拿状态去猜挂载形态。
-//    尤其要看**非末段**：`/srv/erix -> /data/erix` 这种「bind 源本身就是链接」的常见摆法里，末段根本不像链接，
+//    尤其要看**非末段**：`/docker/fde-station/users -> /data/users` 这种「bind 源本身就是链接」的常见摆法里，末段根本不像链接，
 //    只看末段就等于完全看不见它。
 //
 // ⚠️ 本文件是 assertComposeEnvFile / inspectHostPathChain / observeHostPath / observeSegmentLink /
@@ -42,7 +42,7 @@ export const COMPOSE_ENV_FILE = 'deploy/.env';
  * 与宿主侧 `ERIX_USERSPACE_ROOT_HOST` 同路径挂载）——拉容器侧现场快照时要把宿主路径换算成它。
  * 写死在这里是单一来源：各 e2e 一律 import，不在脚本里抄字面量（isolation-negative 钉住）。
  */
-export const PORTAL_USERSPACE_CONTAINER_ROOT = '/srv/erix/users';
+export const PORTAL_USERSPACE_CONTAINER_ROOT = '/docker/fde-station/users';
 
 const R_OK = fs.constants.R_OK;
 const X_OK = fs.constants.X_OK;
@@ -340,7 +340,7 @@ export function inspectHostPathChain(filePath, { fsImpl = fs } = {}) {
  * 链上**某一段**是不是符号链接、它指向哪（本体只说事实，不参与任何归属判断）。
  *
  * 为什么连**非末段**也要记（issue #495 本轮补的那一条）：真实部署里「bind 源本身是个链接」很常见
- * （`/srv/erix -> /data/erix`、home 整棵挂在另一块盘上）。这种形态下链上**每个段**用 `statSync` 看都是
+ * （`/docker/fde-station/users -> /data/users`、home 整棵挂在另一块盘上）。这种形态下链上**每个段**用 `statSync` 看都是
  * 「正常的目录」，末段也不是链接 ⇒ 上一轮的末段事实完全看不见它，而容器里那一侧走的是链接目标，
  * 宿主侧改的可能是链接本体——两者不是同一个 inode，排查时会改错地方。
  *

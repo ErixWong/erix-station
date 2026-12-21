@@ -790,7 +790,7 @@ test('issue #33：run 收敛失败不回滚 offboard（best-effort：token 仍�
 
 test('offboarding 凭据路径不安全时拒绝标记 removed，避免误删用户空间外文件', async () => {
   const home = path.join(DEPROVISION_USER_SPACE_ROOT, 'alice', 'home');
-  fs.rmSync(path.join(DEPROVISION_USER_SPACE_ROOT, 'fde-alice'), { recursive: true, force: true });
+  fs.rmSync(path.join(DEPROVISION_USER_SPACE_ROOT, 'alice'), { recursive: true, force: true });
   fs.mkdirSync(home, { recursive: true });
   const outside = path.join(DEPROVISION_USER_SPACE_ROOT, 'outside-credential');
   fs.writeFileSync(outside, 'https://x-access-token:secret@github.com\n');

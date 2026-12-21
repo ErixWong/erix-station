@@ -230,7 +230,7 @@ test('#495② P7 等待：真的没物化 ⇒ 等满超时，且文案不喊「�
     waitForHostFile(never, {
       timeoutMs, intervalMs: 5, sleepImpl: async (ms) => { await new Promise((r) => { setTimeout(r, ms); }); },
       label: 'nobody config.json materialized',
-      describe: () => 'ls: cannot access /srv/erix/users/nobody: No such file or directory',
+      describe: () => 'ls: cannot access /docker/fde-station/users/nobody: No such file or directory',
     }),
     (error) => {
       const m = String(error.message);
@@ -297,13 +297,13 @@ test('#495② P10 宿主路径 → portal 容器内路径（同路径 bind mount
 test('#495② P11 现场快照 = 一条不抛错的 ls（父目录 + 目标一起看）', () => {
   const calls = [];
   const out = materializeSnapshot({
-    docker: (args) => { calls.push(args); return 'drwxrws--- 3 root node ... /srv/erix/users/alice/home/.erix\n'; },
+    docker: (args) => { calls.push(args); return 'drwxrws--- 3 root node ... /docker/fde-station/users/alice/home/.erix\n'; },
     container: 'station-portal-e2e1',
-    containerPath: '/srv/erix/users/alice/home/.erix/config.json',
+    containerPath: '/docker/fde-station/users/alice/home/.erix/config.json',
   });
   assert.equal(calls.length, 1, '一次 docker 调用就够（成本敏感的判据不能查三次）');
   assert.ok(
-    calls[0].startsWith('exec station-portal-e2e1 sh -c "ls -ld /srv/erix/users/alice/home/.erix /srv/erix/users/alice/home/.erix/config.json'),
+    calls[0].startsWith('exec station-portal-e2e1 sh -c "ls -ld /docker/fde-station/users/alice/home/.erix /docker/fde-station/users/alice/home/.erix/config.json'),
     `快照命令的形状不对（父目录 + 目标一起看）：${calls[0]}`,
   );
   assert.match(calls[0], /2>&1 \|\| true/, '远端 stderr 合并 + 不吃退出码（ls 对缺失段返回 2，那句话正是要的）');
@@ -312,7 +312,7 @@ test('#495② P11 现场快照 = 一条不抛错的 ls（父目录 + 目标一�
   const broken = materializeSnapshot({
     docker: () => { throw new Error('Command failed: docker exec ...'); },
     container: 'station-portal-x',
-    containerPath: '/srv/erix/users/alice/home/.erix/config.json',
+    containerPath: '/docker/fde-station/users/alice/home/.erix/config.json',
   });
   assert.match(broken, /快照取不到/, '取不到时返回说明文本，不抛');
 });
@@ -394,7 +394,7 @@ test('#495② L4 叶子级不存在（stat 能进、叶子没物化）⇒ 与权
 // ---------------------------------------------------------------------------
 
 test('#495② L5 ① ancestor 是链接（mount -> real）⇒ links 里有那一段、文案点名它与目标', async (t) => {
-  // 真实部署里这是 `/srv/erix -> /data/erix` 那种：bind 源自己是个链接，而**末段根本不像链接**
+  // 真实部署里这是 `/docker/fde-station/users -> /data/users` 那种：bind 源自己是个链接，而**末段根本不像链接**
   // ⇒ 只看末段等于完全看不见它（上一轮自报的边界，本轮就补这一条）。
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-495-anc-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -1066,8 +1066,8 @@ test('#495 接线静态自检：脚本必须在**任何 docker 之前**做预检
 // #227① E1–E5：`deploy/.env` 的值解析 ⇔「与共享路径不同」这条隔离判据（PR #554 复审 BLOCKER）
 //
 // 坑的形状：旧 `readEnvFile` 的正则在**未加引号**的值上把 ` # …` 整段留在值里 ⇒
-// `TRAEFIK_DYNAMIC_DIR_HOST=/docker/station-edge/dynamic # shared` 解析成
-// `"/docker/station-edge/dynamic # shared"`，**不等于**真路径 `/docker/station-edge/dynamic`
+// `TRAEFIK_DYNAMIC_DIR_HOST=/docker/fde-station/edge/dynamic # shared` 解析成
+// `"/docker/fde-station/edge/dynamic # shared"`，**不等于**真路径 `/docker/fde-station/edge/dynamic`
 // ⇒ `assertHostWritePathsIsolated` 那条「与共享 `.env` 的值不相等」在**危险方向上恒真**：
 // 隔离栈照旧往生产边缘的目录写（#227① 现场：8090 全线 502 而容器全绿），预检却报绿。
 //
@@ -1115,38 +1115,38 @@ test('#227① E1 共享路径带未加引号的行内注释 ⇒ 预检必须红�
   const { root, envFile } = envFileFixture(t, [
     '# 共享栈（生产边缘读的就是这一份）',
     '',
-    'TRAEFIK_DYNAMIC_DIR_HOST=/docker/station-edge/dynamic # shared',
+    'TRAEFIK_DYNAMIC_DIR_HOST=/docker/fde-station/edge/dynamic # shared',
   ]);
-  const mine = { ...ISOLATED_FOUR, TRAEFIK_DYNAMIC_DIR_HOST: '/docker/station-edge/dynamic' };
+  const mine = { ...ISOLATED_FOUR, TRAEFIK_DYNAMIC_DIR_HOST: '/docker/fde-station/edge/dynamic' };
   assert.throws(() => assertHostWritePathsIsolated({ env: mine, envFile, label: 'wp3b-e2e' }), (error) => {
     const text = String(error.message);
     assert.match(text, /shared\.env:3 TRAEFIK_DYNAMIC_DIR_HOST/, `必须点名 文件:行号:键名，实际：${text}`);
     assert.ok(text.includes('未加引号'), `要说清拒的是哪一形，实际：${text}`);
-    assert.ok(text.includes('TRAEFIK_DYNAMIC_DIR_HOST=/docker/station-edge/dynamic # shared'),
+    assert.ok(text.includes('TRAEFIK_DYNAMIC_DIR_HOST=/docker/fde-station/edge/dynamic # shared'),
       `必须带上原文（不给人看原文，人就看不出这行为什么危险）：${text}`);
     return true;
   });
   // 同一行去掉注释 ⇒ 碰撞判据照常工作。别让它变成「只有拒」活着、真碰撞反倒没人管。
   const clean = path.join(root, 'clean.env');
-  fs.writeFileSync(clean, 'TRAEFIK_DYNAMIC_DIR_HOST=/docker/station-edge/dynamic\n');
+  fs.writeFileSync(clean, 'TRAEFIK_DYNAMIC_DIR_HOST=/docker/fde-station/edge/dynamic\n');
   assert.throws(() => assertHostWritePathsIsolated({ env: mine, envFile: clean, label: 'wp3b-e2e' }), /与共享栈共用同一份/);
   // 机器事实：compose 对那一行读到的**就是**那条真路径（旧解析留下的字符串与真值不等 ⇒ E1 的红有依据，不是文案红）
-  assert.equal(parseComposeEnvFile(envFile).values.TRAEFIK_DYNAMIC_DIR_HOST, '/docker/station-edge/dynamic');
+  assert.equal(parseComposeEnvFile(envFile).values.TRAEFIK_DYNAMIC_DIR_HOST, '/docker/fde-station/edge/dynamic');
 });
 
 test('#227① E2 合法 env 不误杀：注释行 / 空行 / 缩进注释 / 引号内含 # / # 前无空格 / 非比对键带行内注释', (t) => {
   const { envFile } = envFileFixture(t, [
     '# 说明', '', '   # 缩进注释',
-    'TRAEFIK_DYNAMIC_DIR_HOST="/docker/station-edge/dynamic # odd"',
+    'TRAEFIK_DYNAMIC_DIR_HOST="/docker/fde-station/edge/dynamic # odd"',
     'ERIX_USERSPACE_ROOT_HOST=/erix/users#nospace',
     'ERIX_ARTIFACTS_ROOT_HOST=/erix/artifacts',
-    'STATION_DB_DIR=/docker/station-db',
+    'STATION_DB_DIR=/docker/fde-station/db',
     'POSTGRES_PASSWORD=Sup3r#cret # 生产库密码',
     'PLATFORM_DB_PASSWORD=p1 # 平台库',
   ]);
   assert.doesNotThrow(() => assertHostWritePathsIsolated({ env: ISOLATED_FOUR, envFile, label: 'wp3b-e2e' }));
   const values = parseComposeEnvFile(envFile).values;
-  assert.equal(values.TRAEFIK_DYNAMIC_DIR_HOST, '/docker/station-edge/dynamic # odd',
+  assert.equal(values.TRAEFIK_DYNAMIC_DIR_HOST, '/docker/fde-station/edge/dynamic # odd',
     '引号内的 `#` 必须是正文（误剥就是把一条合法路径改短 ⇒ 又在危险方向上漂）');
   assert.equal(values.ERIX_USERSPACE_ROOT_HOST, '/erix/users#nospace', '`#` 前不是空格就不是注释（compose 实测同口径）');
   assert.equal(values.POSTGRES_PASSWORD, 'Sup3r#cret',
@@ -1223,10 +1223,10 @@ test('#227① E5 同族拒：比对键的值带 $ 插值 / 未闭合引号 / 引
   }
   // 反向自证：`$` 出现在**非比对键**上不误杀（密码里带 `$` 很常见，一律拒就是把 e2e 关在门外）
   const { envFile } = envFileFixture(t, [
-    'TRAEFIK_DYNAMIC_DIR_HOST=/docker/station-edge/dynamic',
+    'TRAEFIK_DYNAMIC_DIR_HOST=/docker/fde-station/edge/dynamic',
     'ERIX_USERSPACE_ROOT_HOST=/docker/erix/users',
     'ERIX_ARTIFACTS_ROOT_HOST=/docker/erix/artifacts',
-    'STATION_DB_DIR=/docker/station-db',
+    'STATION_DB_DIR=/docker/fde-station/db',
     'POSTGRES_PASSWORD=p$a$sw0rd # 生产库密码',
   ]);
   assert.doesNotThrow(() => assertHostWritePathsIsolated({ env: ISOLATED_FOUR, envFile, label: 'wp3b-e2e' }));

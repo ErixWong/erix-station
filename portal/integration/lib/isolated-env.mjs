@@ -3,8 +3,8 @@
 // DB 数据目录/入口 URL）必须由 env 显式派生，且每一个都不像共享栈的既定值。
 //
 // 判据口径（#215 立、#226 复核）：宁可拒绝起跑，也不能默默对共享栈动手——
-// 缺省 STATION_DB_DIR = `/docker/station-db`，正是共享 dev 栈 station-db 的 bind 源（#226 取证：
-// `docker inspect station-db` → `/docker/station-db -> /var/lib/postgresql/data`），
+// 缺省 STATION_DB_DIR = `/docker/fde-station/db`，正是共享 dev 栈 station-db 的 bind 源（#226 取证：
+// `docker inspect station-db` → `/docker/fde-station/db -> /var/lib/postgresql/data`），
 // 一旦按缺省跑 teardown，就是 `rm -rf` 真机 dev 库的数据目录。
 //
 // ⚠️ 本文件是 assertIsolatedEnvironment / resolveDbDir / writeTraefikStatic 的**唯一定义处**；
@@ -26,7 +26,7 @@ export const TRAEFIK_DEFAULT_STATIC = path.join(REPO_ROOT, 'deploy/traefik/traef
 
 /** 共享 dev 栈的既定句柄（e2e 未派生就会命中的那些值，#226 取证行号即指向它们）。 */
 export const SHARED_STACK = {
-  dbDir: '/docker/station-db',
+  dbDir: '/docker/fde-station/db',
   composeProjectName: 'station',
   stackId: 'default',
   dbContainer: 'station-db',
@@ -186,14 +186,14 @@ export function applyStackIpamPoolEnv(env = process.env, stackId = env.STATION_S
 }
 
 /**
- * `STATION_DB_DIR` 解析（issue #226 修法第 4 条：缺省即抛，不再回退 `/docker/station-db`）。
+ * `STATION_DB_DIR` 解析（issue #226 修法第 4 条：缺省即抛，不再回退 `/docker/fde-station/db`）。
  *
  * 两条硬失败分支（同修于每一支用到 teardown 的 e2e）：
  *  1. 未设置 ⇒ 抛错，并点名「缺省会 rm -rf 共享 dev 库数据目录」；
  *  2. 设了但不在 OS 临时目录内 ⇒ 也抛（`ERIX_E2E_ALLOW_DB_DIR=1` 是显式豁免，用于真机有意复用某路径）。
  *
  * `allowSharedReset`（#227.1；#661 起 **wp2b 已退役 ⇒ 没有任何调用方**，仅作隔离护栏的夹具语义保留）：调用方**显式声明「我就是要重置共享 dev 库」**——
- * 未设置时不抛、直接解析为共享栈的 `/docker/station-db`；解析结果恰等于该路径时豁免临时目录检查，
+ * 未设置时不抛、直接解析为共享栈的 `/docker/fde-station/db`；解析结果恰等于该路径时豁免临时目录检查，
  * 其余路径照旧严格（不把豁免面扩大成「任意非临时路径」）。确认这个重置语义前不要复制到别的脚本
  * （`isolation-negative.mjs` 的单一来源断言把出现处钉在 lib + wp2b）。
  *
