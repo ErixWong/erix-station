@@ -33,6 +33,7 @@
 //   ⑭ 邮件通道不可用 / 发信限流占满：第一步照旧 pending（懒发信不试发），resend 才 503 / 429
 //   ⑮ 同一 pending_token 单次消费：过齐即作废，之后再交任一因素 ⇒ 401 pending_expired
 //   ⑯ 审计 details 的 factors 说清过了哪几项（旧 method 四值整体退场，没有 email_code_alt）
+//   ⑰~ 邮件单语 / 账号 locale 优先（issue #1031）；「#1214」「#1219 片 3b 返修」那几条用例不在编号序列里。
 
 import test, { after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -2101,5 +2102,104 @@ test('#1214 评审返修｜口令直通路径上发生 TOTP 绑定（策略版�
     const span = adminSrc.slice(at, at + 600);
     assert.match(span, /auth_policy_epoch\s*=\s*auth_policy_epoch\s*\+\s*1/,
       `${name} 的 UPDATE 必须自己裸推 auth_policy_epoch（TOTP 绑定/重置改了有效因素集合）`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PR #1218 评审返修（#1219 片 3b）：`POST /api/auth/login/email-code/resend` 的**三个前置闸**
+// （docs/api/portal.md §2.3b；实现：`http.js#handleLoginEmailCodeResend`）。
+//   ① pending 有效 + 账号还在、还 active；② 策略版本一致；③ 当刻有效因素集合含 `email_code`。
+// 下面两条钉的是 ②③：失败时**一封邮件都不许发**（发了等于把用户往死路上引），且不新增错误码。
+// ---------------------------------------------------------------------------
+
+test('#1219 片 3b 返修｜resend 前置闸③：TOTP-only pending（邮件码开关关着）⇒ 400 validation_failed，一封邮件都不发', async () => {
+  const secret = totp.generateSecret(20);
+  const { mailer, state } = fakeMailer();
+  // 账号**有邮箱**（所以「没有 email_code」只能来自开关）：mail_otp_enabled=false + 绑了 TOTP
+  // ⇒ required = ['password','totp']，当刻有效因素集合里没有 email_code。
+  const s = await startServer({
+    users: [await makeUser({ totpSecret: secret, mailOtpEnabled: false })],
+    mailer,
+  });
+  try {
+    const step1Res = await login(s.base);
+    assert.equal(step1Res.status, 200);
+    const step1 = await step1Res.json();
+    assert.deepEqual(step1.required, ['password', 'totp'], '夹具自证：required 里没有 email_code');
+    assert.equal(step1.email_deferred, undefined, '没有 email_code ⇒ 不带懒发信标志');
+
+    const res = await postJson(s.base, '/api/auth/login/email-code/resend', {
+      pending_token: step1.pending_token,
+    });
+    assert.equal(res.status, 400, await res.clone().text());
+    const body = await res.json();
+    assert.equal(body.error.code, 'validation_failed', '不新增错误码（旧的 409 email_not_registered 已删）');
+    assert.equal(res.headers.get('set-cookie'), null);
+    assert.equal(state.sent.length, 0, '一封邮件都不许发');
+    assert.equal(s.pool.emailCodes.length, 0, '也不许落码行');
+    assert.equal(s.pool.pending[0].used_at, null, 'pending 不作废（用户还能走 TOTP 那一步）');
+    assert.ok(!s.pool.audit.some((a) => a.action === 'auth.email_code_sent'), '没有发信审计');
+
+    // 反证：把这一位打开（当刻有效因素集合含 email_code）⇒ 同一端点照旧 200 发信。
+    const { mailer: mailer2, state: state2 } = fakeMailer();
+    const s2 = await startServer({
+      users: [await makeUser({ totpSecret: secret, mailOtpEnabled: true })],
+      mailer: mailer2,
+    });
+    try {
+      const okStep1 = await (await login(s2.base)).json();
+      assert.deepEqual(okStep1.required, ['password', 'email_code', 'totp'], '夹具自证：开了邮件码就有 email_code');
+      const ok = await postJson(s2.base, '/api/auth/login/email-code/resend', {
+        pending_token: okStep1.pending_token,
+      });
+      assert.equal(ok.status, 200, await ok.clone().text());
+      assert.equal(state2.sent.length, 1, '反证：前置闸过得了就能发信');
+      assert.equal(s2.pool.emailCodes.length, 1);
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1219 片 3b 返修｜resend 前置闸②：管理员中途改策略（auth_policy_epoch +1）⇒ 401 pending_expired，一封邮件都不发', async () => {
+  const { mailer, state } = fakeMailer();
+  const s = await startServer({ users: [await makeUser()], mailer });
+  try {
+    const step1 = await (await login(s.base)).json();
+    assert.equal(step1.status, 'pending');
+    assert.deepEqual(step1.required, ['password', 'email_code'], '夹具自证：这枚 pending 确实要邮件码');
+
+    // = `admin.js` 里的 `auth_policy_epoch = auth_policy_epoch + 1`（在线改策略的等价效果）。
+    s.pool.users[0].auth_policy_epoch = Number(s.pool.users[0].auth_policy_epoch ?? 0) + 1;
+
+    const res = await postJson(s.base, '/api/auth/login/email-code/resend', {
+      pending_token: step1.pending_token,
+    });
+    assert.equal(res.status, 401, await res.clone().text());
+    const body = await res.json();
+    assert.equal(body.error.code, 'pending_expired', '策略版本对不上 ⇒ 与「pending 过期」同一个码（不新增错误码）');
+    assert.equal(res.headers.get('set-cookie'), null);
+    assert.equal(state.sent.length, 0, '一封邮件都不许发：这一半登录是被旧策略判过的，不许靠重发续命');
+    assert.equal(s.pool.emailCodes.length, 0, '也不许落码行');
+    assert.ok(!s.pool.audit.some((a) => a.action === 'auth.email_code_sent'), '没有发信审计');
+
+    // 反证：不翻策略时同一条路径照旧 200 发信（否则这条 401 可能只是路径坏了）。
+    const { mailer: mailer2, state: state2 } = fakeMailer();
+    const s2 = await startServer({ users: [await makeUser()], mailer: mailer2 });
+    try {
+      const okStep1 = await (await login(s2.base)).json();
+      const ok = await postJson(s2.base, '/api/auth/login/email-code/resend', {
+        pending_token: okStep1.pending_token,
+      });
+      assert.equal(ok.status, 200, await ok.clone().text());
+      assert.equal(state2.sent.length, 1);
+      assert.equal(s2.pool.emailCodes.length, 1);
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    await s.close();
   }
 });

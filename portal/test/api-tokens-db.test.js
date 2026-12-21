@@ -188,7 +188,11 @@ test('#736 真库④ findApiTokenUser 折的 user 与 cookie 全等，session.id
       const user = await seedUser(pool, { login: 'a4-fold', email: 'a4@example.com' });
 
       // cookie 路径：真插一行 login_sessions，折出 user 作对照基准。
-      const sess = await auth.createSession(pool, user.id, { ttlSeconds: 3600 });
+      // #1219 片 3a：`expectedAuthEpoch` / `expectedAuthPolicyEpoch` 两个均**必填**（缺一个就 TypeError），
+      // 传该种子账号当刻的值——`seedUser` 的 INSERT 不写这两列，两列 DEFAULT 0 ⇒ 都是 0。
+      const sess = await auth.createSession(pool, user.id, {
+        ttlSeconds: 3600, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0,
+      });
       const viaCookie = await auth.findSessionUser(pool, sess.token);
       assert.ok(viaCookie, 'cookie 路径应折出会话');
 
