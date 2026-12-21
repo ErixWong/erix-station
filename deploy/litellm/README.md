@@ -47,6 +47,22 @@ Set `LITELLM_MASTER_KEY` (must start with `sk-`), `LITELLM_SALT_KEY`, and
 `LITELLM_DB_PASSWORD` in `deploy/.env`, then restrict the file to mode `600`.
 Do not commit the file or any of these values.
 
+## Configuration file
+
+The compose service mounts `LITELLM_CONFIG_HOST` (default
+`/docker/fde-station/litellm/config.yaml`) at `/app/config.yaml`, read-only.
+The `deploy/litellm/config.yaml` in this repository is only the **site-build
+template** (#1216): on a new site, copy it onto the host path once
+
+```sh
+mkdir -p /docker/fde-station/litellm
+install -m 600 deploy/litellm/config.yaml /docker/fde-station/litellm/config.yaml
+```
+
+then edit the host copy. Pointing `LITELLM_CONFIG_HOST` at a file that does not
+exist makes Docker create a directory at that path (or the service refuse to
+start) — create the file before the first `up`.
+
 ## Start and seed a model
 
 ```sh

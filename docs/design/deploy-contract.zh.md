@@ -91,12 +91,12 @@
 
 | 服务 | network | publish | volumes（宿主源 → 容器目标，权限） | depends_on | healthcheck | env_file |
 |---|---|---|---|---|---|---|
-| `station-db` | `backend` | **无**（仅 backend 内可达） | `${STATION_DB_DIR:-/docker/station-db}/` → `/var/lib/postgresql/data`（RW，属主由 postgres 镜像初始化）；**首次初始化还要四条 `:ro` 挂载**（现验 compose `station-db.volumes`：`./db-init/00-init.sh`、`./db-init/01-litellm.sh`、`../docs/data/schema.sql`、`../docs/data/bootstrap.sql`；该服务总挂载 5 条 = 1 条数据目录 RW + 这 4 条 ro）；宿主端口是变量，开发期缺省 18080，⇒ env.md §0/§10） | ① 用户空间 `${ERIX_USERSPACE_ROOT_HOST:-/docker}` → `/docker`（RW，**同路径**，materializer 直写用户空间，user-space §2.2）；② 动态配置 `${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/station-edge/dynamic}` → `/etc/traefik/dynamic`（RW，**单一写方**，reconciler 写 Traefik 动态配置；生产宿主目录为 `/docker/station-edge/dynamic/`，此处即 compose 缺省；开发期可覆盖到临时目录）；③ `${FIREWALL_RULES_DIR_HOST:-/docker/station-edge/firewall}` → `/etc/traefik/firewall`（RW，600，reconciler 写 `rules.v4`；issue #1163 Milestone B：**已挂载**——portal reconciler `portal/src/firewall.js` 生成 `rules.v4` 写到这里；容器内路径固定 `/etc/traefik/firewall`，宿主目录经 `FIREWALL_RULES_DIR_HOST` 注入；⚠ 只挂这一子目录，**不**挂整个 `/docker/station-edge`；**宿主 apply** 也已落地（`deploy/firewall/station-firewall-apply` + systemd 单元，逐台宿主安装一次 ⇒ §4.4 ⑥）；④ run 终态产物 `${ERIX_ARTIFACTS_ROOT_HOST:-/docker/station-portal/artifacts}` → `/docker/station-portal/artifacts`（RW，issue #64 R1：agentd 经 internal API 上传的 worktree bundle tar.gz 落盘处，runner-integration §6.6）。**不挂整个 `/docker/station-edge`**（Traefik 静态配置 / `acme.json` / `logs/` 不挂给 portal）。portal 业务状态在 DB；**产物专用**的唯一持久卷（portal 另有 3 条 RW bind mount，别把这句读成「portal 只有一个卷」） = 产物卷 ④（文件产物不进 DB 大对象） | `station-db`（`condition: service_healthy`）+ `station-docker-proxy`（`condition: service_started`） | `station-portal healthcheck`（见下） | `/docker/station-portal/.env.portal`（600） |
+| `station-db` | `backend` | **无**（仅 backend 内可达） | `${STATION_DB_DIR:-/docker/fde-station/db}/` → `/var/lib/postgresql/data`（RW，属主由 postgres 镜像初始化）；**首次初始化还要四条 `:ro` 挂载**（现验 compose `station-db.volumes`：`./db-init/00-init.sh`、`./db-init/01-litellm.sh`、`../docs/data/schema.sql`、`../docs/data/bootstrap.sql`；该服务总挂载 5 条 = 1 条数据目录 RW + 这 4 条 ro）；宿主端口是变量，开发期缺省 18080，⇒ env.md §0/§10） | ① 用户空间 `${ERIX_USERSPACE_ROOT_HOST:-/docker/fde-station/users}` → `/docker/fde-station/users`（RW，**同路径**，materializer 直写用户空间，user-space §2.2）；② 动态配置 `${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/fde-station/edge/dynamic}` → `/etc/traefik/dynamic`（RW，**单一写方**，reconciler 写 Traefik 动态配置；生产宿主目录为 `/docker/fde-station/edge/dynamic/`，此处即 compose 缺省；开发期可覆盖到临时目录）；③ `${FIREWALL_RULES_DIR_HOST:-/docker/fde-station/edge/firewall}` → `/etc/traefik/firewall`（RW，600，reconciler 写 `rules.v4`；issue #1163 Milestone B：**已挂载**——portal reconciler `portal/src/firewall.js` 生成 `rules.v4` 写到这里；容器内路径固定 `/etc/traefik/firewall`，宿主目录经 `FIREWALL_RULES_DIR_HOST` 注入；⚠ 只挂这一子目录，**不**挂整个 `/docker/fde-station/edge`；**宿主 apply** 也已落地（`deploy/firewall/station-firewall-apply` + systemd 单元，逐台宿主安装一次 ⇒ §4.4 ⑥）；④ run 终态产物 `${ERIX_ARTIFACTS_ROOT_HOST:-/docker/fde-station/portal/artifacts}` → `/docker/fde-station/portal/artifacts`（RW，issue #64 R1：agentd 经 internal API 上传的 worktree bundle tar.gz 落盘处，runner-integration §6.6）。**不挂整个 `/docker/fde-station/edge`**（Traefik 静态配置 / `acme.json` / `logs/` 不挂给 portal）。portal 业务状态在 DB；**产物专用**的唯一持久卷（portal 另有 3 条 RW bind mount，别把这句读成「portal 只有一个卷」） = 产物卷 ④（文件产物不进 DB 大对象） | `station-db`（`condition: service_healthy`）+ `station-docker-proxy`（`condition: service_started`） | `station-portal healthcheck`（见下） | `/docker/fde-station/portal/.env.portal`（600） |
 | `station-litellm` | `backend` | **`127.0.0.1:${LITELLM_HOST_PORT:-4100}:4000`**（compose `:375`，变量名带缺省，别写成常量）（loopback；迁移期临时端口） | `./litellm/config.yaml` → `/app/config.yaml`（RO） | `station-db`（`condition: service_healthy`） | `GET /health/readiness`（见下） | `LITELLM_MASTER_KEY` / `LITELLM_SALT_KEY` / `DATABASE_URL`（deploy/.env 600）——**实现走 compose `environment:` 直接插值，不是 `env_file:`** |
 
-> **WP2a 开发期宿主管道路径参数**：用户空间与动态配置两个 bind mount 的宿主路径用 `ERIX_USERSPACE_ROOT_HOST` / `TRAEFIK_DYNAMIC_DIR_HOST` 注入（见 env §10），容器内路径固定（`/docker` / `/etc/traefik/dynamic`）。（开发期指向临时目录时**建议 0755**——portal 虽已回加 `CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID`（§1），但开发期临时目录避免依赖特权位更稳；proxy 侧见 §5.1 运行身份说明。生产路径仍按本表默认（`/docker` / `/docker/station-edge/dynamic/`）。
-| `station-docker-proxy` | `backend` | **无**（仅 portal 可达；FDE 不在 backend，天然不可达） | `/var/run/docker.sock` → `/var/run/docker.sock`（**RO**）；另一条 `${ERIX_USERSPACE_ROOT_HOST:-/docker}` → `/docker`（**RO**，P3：realpath 校验 bind source 用） | — | **有**（`GET http://127.0.0.1:2375/_ping`，见 §2.3；compose 里 portal 对它的依赖仍写 `service_started`） | **无**（现验 compose 全文 `env_file:` 出现 **0** 处）；⚠ 它的「方法+路径白名单 12 条 + create 参数级校验」是**准入语义**，口径在 §5.1，不属于本列 |
-| `station-edge` | `host` | **无**（host 网络直接监听 **`traefik.yml` 里写死的** `:8090` / `:8443`（`deploy/traefik/traefik.yml:12`、`:16`）与入口 `:9443`（`:29`）；⚠ `TRAEFIK_WEB_PORT` / `TRAEFIK_WEBSECURE_PORT` 是 **portal 的输入**（compose `:213-214`），**不是 edge 的配置来源**） | ① `${TRAEFIK_STATIC_HOST:-./traefik/traefik.yml}` → `/etc/traefik/traefik.yml`（RO，**整份可替换**是 F8 并行隔离的入口，别改成 CLI 覆盖）；② `${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/station-edge/dynamic}` → `/etc/traefik/dynamic/`（RO，**与 portal 共享宿主目录、Traefik 侧只读**）；③ `/docker/station-edge/acme.json` → `/acme.json`（RW，**600**，**仅 Traefik 读写、不挂给 portal**）；④ `/docker/station-edge/logs/` → `/var/log/traefik/`（RW，**仅 Traefik、不挂给 portal**）——⚠ **③④ 在 compose 里没有**（现读只有 ①②；compose 自己写了「开发期 http，无 acme.json / 证书」）⇒ 属部署期挂载，别当现状 | —（host 网络独立启动；路由在 portal 就绪后自然可用） | 无（`--api=false` 关闭 ping；靠 restart policy + reconciler 对账兜底，§8） | `/docker/station-edge/.env.edge`（600，含 ACME/DNS-01 凭据，经环境变量注入、**不进 traefik.yml**）——**未落地**（ACME/DNS-01 整条未实现，⇒ env.md §10.7） |
+> **WP2a 开发期宿主管道路径参数**：用户空间与动态配置两个 bind mount 的宿主路径用 `ERIX_USERSPACE_ROOT_HOST` / `TRAEFIK_DYNAMIC_DIR_HOST` 注入（见 env §10），容器内路径固定（`/docker/fde-station/users` / `/etc/traefik/dynamic`）。（开发期指向临时目录时**建议 0755**——portal 虽已回加 `CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID`（§1），但开发期临时目录避免依赖特权位更稳；proxy 侧见 §5.1 运行身份说明。生产路径仍按本表默认（`/docker/fde-station/users` / `/docker/fde-station/edge/dynamic/`）。
+| `station-docker-proxy` | `backend` | **无**（仅 portal 可达；FDE 不在 backend，天然不可达） | `/var/run/docker.sock` → `/var/run/docker.sock`（**RO**）；另一条 `${ERIX_USERSPACE_ROOT_HOST:-/docker/fde-station/users}` → `/docker/fde-station/users`（**RO**，P3：realpath 校验 bind source 用） | — | **有**（`GET http://127.0.0.1:2375/_ping`，见 §2.3；compose 里 portal 对它的依赖仍写 `service_started`） | **无**（现验 compose 全文 `env_file:` 出现 **0** 处）；⚠ 它的「方法+路径白名单 12 条 + create 参数级校验」是**准入语义**，口径在 §5.1，不属于本列 |
+| `station-edge` | `host` | **无**（host 网络直接监听 **`traefik.yml` 里写死的** `:8090` / `:8443`（`deploy/traefik/traefik.yml:12`、`:16`）与入口 `:9443`（`:29`）；⚠ `TRAEFIK_WEB_PORT` / `TRAEFIK_WEBSECURE_PORT` 是 **portal 的输入**（compose `:213-214`），**不是 edge 的配置来源**） | ① `${TRAEFIK_STATIC_HOST:-./traefik/traefik.yml}` → `/etc/traefik/traefik.yml`（RO，**整份可替换**是 F8 并行隔离的入口，别改成 CLI 覆盖）；② `${TRAEFIK_DYNAMIC_DIR_HOST:-/docker/fde-station/edge/dynamic}` → `/etc/traefik/dynamic/`（RO，**与 portal 共享宿主目录、Traefik 侧只读**）；③ `/docker/fde-station/edge/acme.json` → `/acme.json`（RW，**600**，**仅 Traefik 读写、不挂给 portal**）；④ `/docker/fde-station/edge/logs/` → `/var/log/traefik/`（RW，**仅 Traefik、不挂给 portal**）——⚠ **③④ 在 compose 里没有**（现读只有 ①②；compose 自己写了「开发期 http，无 acme.json / 证书」）⇒ 属部署期挂载，别当现状 | —（host 网络独立启动；路由在 portal 就绪后自然可用） | 无（`--api=false` 关闭 ping；靠 restart policy + reconciler 对账兜底，§8） | `/docker/fde-station/edge/.env.edge`（600，含 ACME/DNS-01 凭据，经环境变量注入、**不进 traefik.yml**）——**未落地**（ACME/DNS-01 整条未实现，⇒ env.md §10.7） |
 
 > **`env_file` 列的口径（#777 D3 现验更正）**：本列写的是**部署期目标形态**（凭据拆进宿主 600 文件），而 compose 现在
 > **一条 `env_file:` 都没有**——判据：`grep -c 'env_file:' deploy/docker-compose.yml` ⇒ **0**（全部变量走 `deploy/.env` 插值 + 显式 `environment:` 列表，§2.4）。
@@ -205,7 +205,7 @@
 
 ### 4.2 动态配置目录与权限
 
-- 目录：宿主 `/docker/station-edge/dynamic/`（600 文件），容器内 `/etc/traefik/dynamic/`（RO）。
+- 目录：宿主 `/docker/fde-station/edge/dynamic/`（600 文件），容器内 `/etc/traefik/dynamic/`（RO）。
 - **单一写方**：portal（reconciler）生成整份动态配置 → 临时文件 → schema 校验 → `mv` 原子替换 → file provider reload；失败保留上一版文件（topology §8）。
 - **写边界（B5）**：portal 只 RW `dynamic/` 与 `firewall/` 两个子目录；`traefik.yml`（静态）、`acme.json`、`logs/` **不挂给 portal**（§2.2）。Traefik 对 `dynamic/` 只读、对 `acme.json` 单独 RW（600，仅 Traefik）、对 `logs/` RW（仅 Traefik）。
 - 动态配置内容（P1 最小集）：portal 路由 + internal 路由（`Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList` 由 `fde_networks` 精确派生）+ `fde-auth` forwardAuth 中间件（P2）。**P1 不含预览路由、不含真实 LLM 注入路由**（§7）；仅 P1 开发期可**可选启用** dev-only LLM mock 路由（`llm.<base>` → 回环 mock，§7.3 选项 1，零真实凭据）。
@@ -213,7 +213,7 @@
 
 ### 4.3 证书/ACME 存储与权限
 
-- `acme.json`：`/docker/station-edge/acme.json`，权限 **600**，仅 Traefik 读写（§2.2）。
+- `acme.json`：`/docker/fde-station/edge/acme.json`，权限 **600**，仅 Traefik 读写（§2.2）。
 - P1 开发期：自签证书或直接 http（cookie 走 `COOKIE_PROFILE=dev-http`，env §0/§10）；部署期：DNS-01（env §2，🕓）。
 
 ### 4.4 防火墙应用方式（选定）
@@ -267,7 +267,7 @@
 
 - **宿主重启**：systemd unit `station-firewall.service`（`After=docker.service network.target`，`WantedBy=multi-user.target`）自动应用。
 - **docker daemon reload/重启**（`DOCKER-USER` 被 Docker 重建清空，jump 丢失）：① `docker.service` drop-in `ExecStartPost=/usr/local/bin/station-firewall-apply`；② reconciler 定时对账检测 `-j STATION-DOCKER-USER` jump 缺失 → 重写 rules.v4（触发 path unit 重应用）+ 告警。
-- **portal/reconciler 不直接持 root**：只写 `/docker/station-edge/firewall/rules.v4`（600）；`station-firewall.path`（path unit）监听文件变化自动触发 `station-firewall.service`。
+- **portal/reconciler 不直接持 root**：只写 `/docker/fde-station/edge/firewall/rules.v4`（600）；`station-firewall.path`（path unit）监听文件变化自动触发 `station-firewall.service`。
 
 **⑥ 已落地（issue #1163：生成侧 = Milestone B，宿主 apply = Milestone C）**：
 
@@ -275,7 +275,7 @@
 |---|---|---|
 | `deploy/firewall/station-firewall-apply` | `/usr/local/bin/station-firewall-apply`（权限 `755`） | 确保两个 own chain 存在 → `iptables-restore --test --noflush` dry-run → **只**清 `STATION-INPUT` / `STATION-DOCKER-USER` → `iptables-restore --noflush` → 先删后插把带 `station-fw` 标记的跳转挂进 `INPUT` 与 `DOCKER-USER` |
 | `deploy/firewall/station-firewall.service` | `/etc/systemd/system/station-firewall.service` | ⑤ 的**开机**路径（`Type=oneshot`、`After=docker.service network.target`、`WantedBy=multi-user.target`） |
-| `deploy/firewall/station-firewall.path` | `/etc/systemd/system/station-firewall.path` | ⑤ 的**文件变化**路径（`PathModified=/docker/station-edge/firewall/rules.v4` → `Unit=station-firewall.service`）；被盯路径必须等于栈的 `FIREWALL_RULES_DIR_HOST` + `/rules.v4` |
+| `deploy/firewall/station-firewall.path` | `/etc/systemd/system/station-firewall.path` | ⑤ 的**文件变化**路径（`PathModified=/docker/fde-station/edge/firewall/rules.v4` → `Unit=station-firewall.service`）；被盯路径必须等于栈的 `FIREWALL_RULES_DIR_HOST` + `/rules.v4` |
 | `deploy/firewall/docker.service.drop-in.conf` | `/etc/systemd/system/docker.service.d/station-firewall.conf` | ⑤ 的 **daemon 重启**路径（`ExecStartPost=` 重放） |
 
 - **生成侧（portal）**：`renderFirewallRules` 是 `fde_networks` 的全量纯函数（同一快照字节恒等）；每拍**只在字节不同时重写**，相同则只 `utimes` 文件——正是这一点让宿主 path unit **每拍**（30s）重放而不重复 fsync。校验 fail-closed：subnet 无法 parse 或落在池外 ⇒ 抛错、保留 last-known-good 文件。
@@ -328,7 +328,7 @@
 >
 > - **镜像**：只允许**预拉取/本地 build 的 `FDE_IMAGE` 不可变引用**（issue #27 双轨两形态：① `image@sha256:…`；② `sha256:<imageId>`，env §10）；拒绝任何 tag-only / 其它镜像 / `image` 为空。
 > - **网络**：只允许 `fde-<name>`（本 FDE 的网络名，与 `fde_networks.network_name` 一致）；拒绝 `backend` / `host` / `bridge` / 其它网络名。
-> - **bind mount**：**deny-by-default 前缀白名单**（#1197 2B；旧文写「尤其拒绝 `/docker/**`」，而 FDE 空间自己就在 `/docker` 下，新形态下自相矛盾）。唯一被接受的源：三条 rw `USER_SPACE_ROOT/fde-<fde>/{home,projects,cache}`（后缀集合 = 单一真值 `portal/shared/jail-mounts.js#JAIL_RUN_CWD_HOST_SUFFIXES`；目录根由 `portal/shared/user-space-dir.js#userSpaceDir` 拼出 = `<root>/fde-<fde>`），加只读源 `USER_SPACE_ROOT/fde-<fde>/platform/{git,skills}`（dest 固定 `/run/erix/git` / `/run/erix/skills`、mode 必须 `ro`、源必须以 `platform/git` / `platform/skills` 结尾，任一不满足即 403）（user-space §2.4 / §6.4）。**其余一律拒**——本 FDE 目录本身、其它 FDE 的目录（跨 FDE）、**`/docker` 本身与 `/docker/station-*`**、`/var/run/docker.sock`、`/`、任何含 `..` 的穿越。v0.1.x 白名单里还有第四条 `worktrees`，已随 **D8 修订 + #81 P2.5** 拆除（⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）。
+> - **bind mount**：**deny-by-default 前缀白名单**（#1197 2B；旧文写「尤其拒绝 `/docker/**`」，而 FDE 空间自己就在 `/docker/fde-station/users` 下，新形态下自相矛盾）。唯一被接受的源：三条 rw `USER_SPACE_ROOT/<fde>/{home,projects,cache}`（后缀集合 = 单一真值 `portal/shared/jail-mounts.js#JAIL_RUN_CWD_HOST_SUFFIXES`；目录根由 `portal/shared/user-space-dir.js#userSpaceDir` 拼出 = `<root>/<fde>`），加只读源 `USER_SPACE_ROOT/<fde>/platform/{git,skills}`（dest 固定 `/run/erix/git` / `/run/erix/skills`、mode 必须 `ro`、源必须以 `platform/git` / `platform/skills` 结尾，任一不满足即 403）（user-space §2.4 / §6.4）。**其余一律拒**——本 FDE 目录本身、其它 FDE 的目录（跨 FDE）、**`/docker` 本身、`/docker/fde-station` 与遗留的 `/docker/station-*`**、`/var/run/docker.sock`、`/`、任何含 `..` 的穿越。v0.1.x 白名单里还有第四条 `worktrees`，已随 **D8 修订 + #81 P2.5** 拆除（⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）。
 > - **禁止项（硬拒绝）**：`--privileged`、`--pid=host`、`--network=host`、`--device`、`--cap-add` 超出 §6.2 白名单、`--security-opt` 以外的任意 security 选项、`--publish`（`-p`）。
 > - **`--ip`**：只允许该 FDE `/29`（或 `/28`）内的固定位（`.2`）；其它 IP 拒绝。
 >
@@ -389,11 +389,11 @@
 
 | 宿主源 | FDE 容器目标 | 属主 |
 |---|---|---|
-| `/docker/fde-<fde>/home` | `/home/<user>` | `erix`(1000) |
-| `/docker/fde-<fde>/projects` | `/home/<user>/projects` | `erix`(1000) |
-| `/docker/fde-<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5，原 `erix`(1000)）：agentd 不再建 worktree，老工位里可能仍有残留目录 |
-| `/docker/fde-<fde>/cache` | `/home/<user>/cache` | `erix`(1000) |
-| `/docker/fde-<fde>/platform/git`（**`:ro`**，#399） | `/run/erix/git` | portal(root)，目录 `0755`/文件 `0644` |
+| `/docker/fde-station/users/<fde>/home` | `/home/<user>` | `erix`(1000) |
+| `/docker/fde-station/users/<fde>/projects` | `/home/<user>/projects` | `erix`(1000) |
+| `/docker/fde-station/users/<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5，原 `erix`(1000)）：agentd 不再建 worktree，老工位里可能仍有残留目录 |
+| `/docker/fde-station/users/<fde>/cache` | `/home/<user>/cache` | `erix`(1000) |
+| `/docker/fde-station/users/<fde>/platform/git`（**`:ro`**，#399） | `/run/erix/git` | portal(root)，目录 `0755`/文件 `0644` |
 
 > 平台文件（`config.json`/`ports.json`/`AGENTS.md`/`manifest.json`）由 portal（materializer）以 root 直写宿主 bind mount（tmp+fsync+rename 原子替换），属主 root:root、模式 `0644`/`0444`，容器只读（防误改，非安全边界）——完整契约见 user-space §4/§5/§6。
 

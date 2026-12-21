@@ -51,7 +51,7 @@ docker exec -i station-portal node portal/src/cli.js bootstrap-admin --login adm
 ```bash
 # 停止（保留数据卷）
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
-# 重置（删除数据卷 /docker/station-db/ 内容，慎重）
+# 重置（删除数据卷 /docker/fde-station/db/ 内容，慎重）
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 ```
 
@@ -61,9 +61,9 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 - 默认开发栈包含 edge/portal/db 与 `station-docker-proxy`；`station-litellm` 需显式启用 profile（`--profile litellm`）。
 - **LiteLLM 是唯一 LLM 网关**（LLM 路由只发单一 `llm-gateway` service，上游 = `station-litellm`）；集成 e2e 通过管理台 API 创建 LiteLLM mock model 并验证白名单。新建 DB 数据目录时 `01-litellm.sh` 按 `deploy/.env` 的 `LITELLM_DB_PASSWORD` 创建专用角色和数据库。启动及模型管理见 [`litellm/README.md`](litellm/README.md) 与项目 `AGENTS.md` §4.2。
 
-## 把旧的 `/srv` 用户空间迁进 `/docker`（issue #1197）
+## 把旧的 `/srv` 用户空间迁进 `/docker/fde-station`（issue #1197 / #1216）
 
-`deploy/migrate-userspace-to-docker.sh` 把 #1197 之前的用户空间与 artifacts 迁到新的 `/docker` 根：`/srv/erix/users/<fde>` → `/docker/fde-<fde>`、`/srv/erix/artifacts/*` → `/docker/station-portal/artifacts/*`。目标目录名的唯一真值是 `portal/shared/user-space-dir.js`（`fde-<fde_name>`），脚本沿用同一口径。
+`deploy/migrate-userspace-to-docker.sh` 把 #1197 之前的用户空间与 artifacts 迁到新的 `/docker/fde-station` 根：`/srv/erix/users/<fde>` → `/docker/fde-station/users/<fde>`、`/srv/erix/artifacts/*` → `/docker/fde-station/portal/artifacts/*`。目标目录名的唯一真值是 `portal/shared/user-space-dir.js`（`userSpaceDir(root, fdeName)` = `<root>/<fde_name>`——#1216 起宿主目录就用 FDE 本名，`fde-` 前缀只再标记容器名/网络名），脚本沿用同一口径。
 
 三态（只有退出码是契约）：
 - **dry-run（默认，或 `--dry-run`）**：只打印计划 + 撞名清单；绝不 `mv` / `cp` / `rm` / `chmod` / `mkdir`。退出 `0`。
@@ -74,4 +74,4 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 
 ⚠ **#1197 本机硬事实**：参考宿主的 `/docker` 根下已有旧 D8 残留（24 个：`fde-check01`、`fde-c4a`、`fde-prov-*`、`fde-e2eopr-<hex>`，内含 `work/`）。新形态下 `workspaceExists()` 会把它们当成真实工位，所以脚本把每个「目标已存在」列成**撞名项**并拒绝（退出码 3）——只有 `--allow-existing` 才继续。务必先干跑并核对那份清单。
 
-辅助：`--map-name <fde>` 打印 `/docker/fde-<fde>`（纯函数，不碰文件系统）；`--self-test` 在 `mktemp -d` 里自测映射与撞名判定（绝不碰 `/docker` 或 `/srv`）。切片 CI 不执行本脚本（宿主迁移需 root），CI 只跑 `bash -n` + `--self-test` + `--map-name`。
+辅助：`--map-name <fde>` 打印 `/docker/fde-station/users/<fde>`（纯函数，不碰文件系统）；`--self-test` 在 `mktemp -d` 里自测映射与撞名判定（绝不碰 `/docker` 或 `/srv`）。切片 CI 不执行本脚本（宿主迁移需 root），CI 只跑 `bash -n` + `--self-test` + `--map-name`。

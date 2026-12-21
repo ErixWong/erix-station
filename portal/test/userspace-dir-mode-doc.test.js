@@ -31,9 +31,10 @@ function section62(text) {
 
 /** 列出 §6.2 里描述「工作区目录」的那一行（`<fde>/` 及其下目录那行）。 */
 function workspaceDirRow(sec) {
-  const rows = sec.split('\n').filter((l) => l.startsWith('|') && l.includes('/docker/fde-<fde>/'));
+  // #1216 起宿主目录根是 /docker/fde-station/users/<fde>/（不带 fde- 前缀的目录名）。
+  const rows = sec.split('\n').filter((l) => l.startsWith('|') && l.includes('/docker/fde-station/users/<fde>/'));
   assert.equal(rows.length, 1,
-    `§6.2 里描述工作区目录（/docker/fde-<fde>/ 及其下）的表格行必须恰好 1 行，实得 ${rows.length} 行`);
+    `§6.2 里描述工作区目录（/docker/fde-station/users/<fde>/ 及其下）的表格行必须恰好 1 行，实得 ${rows.length} 行`);
   return rows[0];
 }
 

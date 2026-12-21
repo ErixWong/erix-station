@@ -51,7 +51,7 @@ docker exec -i station-portal node portal/src/cli.js bootstrap-admin --login adm
 ```bash
 # stop (keep the data volume)
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
-# reset (delete the contents of the data volume /docker/station-db/, do so with care)
+# reset (delete the contents of the data volume /docker/fde-station/db/, do so with care)
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 ```
 
@@ -61,9 +61,9 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 - By default the development stack includes edge/portal/db and `station-docker-proxy`; `station-litellm` requires explicitly enabling the profile (`--profile litellm`).
 - **LiteLLM is the only LLM gateway** (LLM routing sends only a single `llm-gateway` service, upstream = `station-litellm`); integration e2e creates a LiteLLM mock model through the admin-console API and verifies the allowlist. When creating a new DB data directory, `01-litellm.sh` creates a dedicated role and database from `LITELLM_DB_PASSWORD` in `deploy/.env`. For startup and model management, see [`litellm/README.md`](litellm/README.md) and the project `AGENTS.md` §4.2.
 
-## Migrate the old `/srv` user space into `/docker` (issue #1197)
+## Migrate the old `/srv` user space into `/docker/fde-station` (issue #1197 / #1216)
 
-`deploy/migrate-userspace-to-docker.sh` moves the pre-#1197 user space and artifacts into the new `/docker` root: `/srv/erix/users/<fde>` → `/docker/fde-<fde>` and `/srv/erix/artifacts/*` → `/docker/station-portal/artifacts/*`. The single source of truth for the target directory name is `portal/shared/user-space-dir.js` (`fde-<fde_name>`); the script keeps the same rule.
+`deploy/migrate-userspace-to-docker.sh` moves the pre-#1197 user space and artifacts into the new `/docker/fde-station` root: `/srv/erix/users/<fde>` → `/docker/fde-station/users/<fde>` and `/srv/erix/artifacts/*` → `/docker/fde-station/portal/artifacts/*`. The single source of truth for the target directory name is `portal/shared/user-space-dir.js` (`userSpaceDir(root, fdeName)` = `<root>/<fde_name>` — since #1216 the host directory keeps the bare FDE name, the `fde-` prefix now only marks the container / network name); the script keeps the same rule.
 
 Three states (only the exit code is the contract):
 - **dry-run (default, or `--dry-run`)**: prints the plan + the collision list only; never `mv` / `cp` / `rm` / `chmod` / `mkdir`. Exit `0`.
@@ -74,4 +74,4 @@ Exit codes: `0` ok · `2` unknown argument · `3` a target already exists and `-
 
 ⚠ **Host fact for #1197**: the reference host's `/docker` root already holds stale D8-era leftovers (24 of them: `fde-check01`, `fde-c4a`, `fde-prov-*`, `fde-e2eopr-<hex>`, containing `work/`). Under the new layout `workspaceExists()` treats them as real workstations, so the script lists every already-existing target as a **name collision** and refuses (exit 3) — only `--allow-existing` proceeds. Always run the dry-run first and eyeball that list.
 
-Helpers: `--map-name <fde>` prints `/docker/fde-<fde>` (pure function, touches nothing); `--self-test` self-tests the mapping + collision logic inside a `mktemp -d` (never touches `/docker` or `/srv`). The script is not executed by slice CI (host migration needs root); CI only runs `bash -n` + `--self-test` + `--map-name`.
+Helpers: `--map-name <fde>` prints `/docker/fde-station/users/<fde>` (pure function, touches nothing); `--self-test` self-tests the mapping + collision logic inside a `mktemp -d` (never touches `/docker` or `/srv`). The script is not executed by slice CI (host migration needs root); CI only runs `bash -n` + `--self-test` + `--map-name`.
