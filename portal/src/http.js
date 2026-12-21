@@ -6046,7 +6046,7 @@ async function handlePasswordResetRequest(req, res, ctx) {
   const ip = clientIp(req);
   const policy = passwordReset.passwordResetPolicy(config);
 
-  // 闸在动作之前（与 `handleEmailCodeRequired` 同一顺序契约：被限流时连码行都不该留下）。
+  // 闸在动作之前（与登录发码同一顺序契约：被限流时连码行都不该留下）。
   const keys = passwordResetSendKeys(login, ip);
   for (const key of keys) {
     const cooldown = ctx.passwordResetSendCooldownLimiter.check(key);
@@ -6348,8 +6348,8 @@ async function handleLoginTotp(req, res, ctx) {
 /**
  * 成功登录审计（`audit_log.action='auth.login_success'`）。
  *
- * #1214 片 1b：`method` 四值（`password_direct_no_second_factor` / `totp` / `email_code` /
- * `email_code_alt`）退场——合取模型下一条登录就是「过了哪几项」，没有「走的是哪一条」。
+ * #1214 片 1b：旧的 `method` 四值（「这一条登录走的是哪一条」）已退场——合取模型下一条登录就是
+ * 「过了哪几项」，没有「走的是哪一条」。
  * details = `{ login, factors: string[], passwordless: boolean, at }`：
  *   * `factors`：这条登录**实际通过**的因素集合（`authenticate` 的固定顺序 `['password','email_code','totp']`）；
  *   * `passwordless`：口令那一项没被勾（免口令登录）；

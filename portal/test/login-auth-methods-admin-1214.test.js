@@ -8,8 +8,9 @@
 //   A-4 合取前置闸：关掉口令认证却没有任何可用第二因素 ⇒ 400；三个都关 ⇒ 400；
 //       有可用第二因素（已绑 TOTP 且允许 / 有邮箱且开邮件码）⇒ 通过
 //   A-5 `must_change_password === true` 时不许关口令登录 ⇒ 400
-//   A-6 策略版本：三个开关任一**值变化** ⇒ `auth_policy_epoch` +1；写回同值 / 只改别的字段 ⇒ 不 bump；
-//       改策略**不** bump `auth_epoch`
+//   A-6 策略版本：**有效因素集合变了** ⇒ `auth_policy_epoch` +1（#1219 片 3a-2 改成前后集合按内容比较，
+//       不再手工枚举三个开关）：集合成员变化（真开了 / 真关了）/ `email_code` 有效时换邮箱 ⇒ bump；
+//       写回同值 / 只改别的字段 / 开关关了但集合没变 ⇒ 不 bump；改策略**不** bump `auth_epoch`
 //   A-7 `resetUserPassword` ⇒ 同一条 UPDATE 里 `password_login_enabled = true` 且 `auth_policy_epoch` +1
 //       （`must_change_password` 仍是 true、`auth_epoch` 仍由 `bumpAuthEpoch` 单独推进）
 //   A-8 `admin.user_updated` 审计 `changes` 里带 `password_login_enabled` 的 from/to
@@ -399,10 +400,11 @@ test('A-5 must_change_password === true 时拒绝把 password_login_enabled 置 
 // A-6：策略版本号
 // ---------------------------------------------------------------------------
 
-test('A-6a 改三个开关任一（值真的变了）⇒ auth_policy_epoch +1', async () => {
+test('A-6a 有效因素集合成员变化（开关真改了值）⇒ auth_policy_epoch +1', async () => {
   const cases = [
     { updates: { password_login_enabled: false }, row: userRow({ totp_secret: 'SEEDSEEDSEEDSEEDSEED' }) },
-    { updates: { totp_login_enabled: false }, row: userRow() },
+    // `totp_login_enabled` 关掉只有在真绑了密钥时才会把 `totp` 踢出集合（没绑时集合本来就那样 ⇒ 不 bump，见 A-6e）。
+    { updates: { totp_login_enabled: false }, row: userRow({ totp_secret: 'SEEDSEEDSEEDSEEDSEED' }) },
     { updates: { mail_otp_enabled: true }, row: userRow({ email: 'alice@example.test' }) },
   ];
   for (const c of cases) {
@@ -413,6 +415,33 @@ test('A-6a 改三个开关任一（值真的变了）⇒ auth_policy_epoch +1', 
     assert.equal(pool.users[0].auth_epoch, 7,
       `${JSON.stringify(c.updates)} ⇒ 改策略**不**吊销已签会话（auth_epoch 不许动）`);
   }
+});
+
+test('A-6c mail_otp_enabled=true（email_code 有效）时改邮箱 A→B ⇒ auth_policy_epoch +1', async () => {
+  const pool = new AdminPolicyPool([userRow({
+    email: 'alice@example.test', mail_otp_enabled: true, auth_policy_epoch: 3, auth_epoch: 7,
+  })]);
+  await admin.updateUser(pool, USER_ID, { email: 'alice.b@example.test' });
+  assert.equal(pool.users[0].email, 'alice.b@example.test', '邮箱真的换了');
+  assert.equal(pool.users[0].auth_policy_epoch, 4,
+    'email_code 有效且邮箱身份变了 ⇒ 策略版本号必须 3 → 4（换的是一枚新投递目标）');
+  assert.equal(pool.users[0].auth_epoch, 7, 'auth_epoch 不许动');
+});
+
+test('A-6d mail_otp_enabled=false（email_code 无效）时改邮箱 A→B ⇒ 不 bump', async () => {
+  const pool = new AdminPolicyPool([userRow({
+    email: 'alice@example.test', mail_otp_enabled: false, auth_policy_epoch: 3, auth_epoch: 7,
+  })]);
+  await admin.updateUser(pool, USER_ID, { email: 'alice.b@example.test' });
+  assert.equal(pool.users[0].auth_policy_epoch, 3,
+    '`email_code` 两侧都无效 ⇒ 有效因素集合没变 ⇒ 不 bump（实得 ' + pool.users[0].auth_policy_epoch + '）');
+});
+
+test('A-6e 开关关了但有效集合没变（没绑 TOTP 时关 totp_login_enabled）⇒ 不 bump', async () => {
+  const pool = new AdminPolicyPool([userRow({ totp_secret: null, auth_policy_epoch: 3, auth_epoch: 7 })]);
+  await admin.updateUser(pool, USER_ID, { totp_login_enabled: false });
+  assert.equal(pool.users[0].auth_policy_epoch, 3,
+    '没绑密钥 ⇒ `totp` 本来就不在集合里 ⇒ 关开关不改变集合 ⇒ 不 bump');
 });
 
 test('A-6b 写回同值 / 只改 display_name ⇒ auth_policy_epoch 不 bump', async () => {

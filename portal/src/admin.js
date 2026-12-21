@@ -15,6 +15,21 @@ import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了�
 import { changes } from '../shared/audit-actions.js'; // #986 片 A3：admin.user_updated 的新旧值差分唯一口径（纯函数、零 IO）
 import { requiredFactors } from './login-email-code.js'; // #1214 片 1c：管理台写侧前置闸复用登录同源的合取判据（纯函数，无环）
 
+// issue #1219 片 3a-2（C-2）：把「一组开关 + 邮箱事实」⇒「**有效因素集合**」收敛成一个本地小函数
+// （内部就是登录侧那个纯函数 `requiredFactors`，不另写一份判据）。策略版本号 bump 的判据从「三个开关
+// 任一改了值」改成「有效集合变了」，靠的就是它前后各算一次。
+function effectiveFactors({
+  passwordLoginEnabled, hasTotpEnrollment, totpLoginEnabled, mailOtpEnabled, email,
+} = {}) {
+  return requiredFactors({
+    passwordLoginEnabled, hasTotpEnrollment, totpLoginEnabled, mailOtpEnabled, email,
+  }).factors;
+}
+
+// **按内容比较**集合：`requiredFactors` 每次返回一个新数组，比引用恒 false；排序后 join 成一把键
+// （顺序无关，`requiredFactors` 本身也按固定顺序产出，排序只是纵深防御）。
+const factorKey = (factors) => [...factors].sort().join(',');
+
 export class AdminError extends Error {
   constructor(code, message, { httpStatus = 400, details, en } = {}) {
     super(message);
@@ -72,8 +87,9 @@ const safeUser = (row) => ({
   login: row.login,
   display_name: row.display_name,
   // 2026-11-06：email 进 DTO。它**不是**秘密（管理员开户时就填过），而列表里看不到它导致
-  // 「管理台无法维护邮箱」——`admin` / `<fde_name>` 至今没有邮箱，一旦启用 `transport=smtp` 就会被
-  // 409 `email_not_registered` 锁在门外，而管理员连在哪儿补都不知道。
+  // 「管理台无法维护邮箱」——`admin` / `<fde_name>` 至今没有邮箱，一旦想给这个账号开邮件验证码就不行
+  // （合取模型下 `email_code` 的有效性是「开关 × 有邮箱」，缺邮箱这个因素根本不算数），而管理员连在
+  // 哪儿补都不知道。
   // 仍**不**进 DTO 的：`password_hash` / `totp_secret`（真正的秘密）。
   email: row.email ?? null,
   // 2026-11-06：per-user「邮件验证码」开关（迁移 0028）。默认 false = 不启用，
@@ -771,7 +787,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     throw new AdminError('validation_failed', 'file_upload_enabled 必须是布尔值', { en: 'file_upload_enabled must be a boolean', details: { field: 'file_upload_enabled' } });
   }
   // feat-261110-02：「允许用 TOTP 登录」同样是布尔（同一形状）。**没有**「必须已绑 TOTP」的交叉防护：
-  // 没绑时这一位本来就不起作用（`chooseSecondFactor` 的 `totpUsable` 还要看 `hasTotpEnrollment`），
+  // 没绑时这一位本来就不起作用（有效因素里的 `totp` 还要看 `hasTotpEnrollment`），
   // 拒绝一个无害的值只会把「先绑 TOTP 再打开」这个顺序变成两次往返。
   if (Object.hasOwn(updates, 'totp_login_enabled') && typeof updates.totp_login_enabled !== 'boolean') {
     throw new AdminError('validation_failed', 'totp_login_enabled 必须是布尔值', { en: 'totp_login_enabled must be a boolean', details: { field: 'totp_login_enabled' } });
@@ -798,7 +814,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     nextLocale = norm.value;
   }
   // 两条交叉防护（都在写库之前）：开了开关却没邮箱 / 清空邮箱却还开着开关 ⇒ 都会让人**登不进去**
-  // （`chooseSecondFactor` 走 `email_not_registered` 那条 409）。这里拒绝保存，而不是让它在登录时才炸。
+  // （开了开关却没邮箱时 `email_code` 在合取模型下不算有效因素）。这里拒绝保存，而不是让它在登录时才炸。
   // #986 片 A3（第三方评审 MERGE_NO 必修）：updateUser 过去完全不在事务里——SELECT 与 UPDATE 之间没有
   // BEGIN/COMMIT，审计又走 `recordAdminAudit` 的 `.catch(() => {})` ⇒ 审计失败时用户已改、账缺失；并发
   // PATCH 下 SELECT 到的旧值会过期（`from === to` 还会把真实变化滤成不记）。现按类 1 形状重做：
@@ -952,13 +968,34 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
         { en: 'at least one login method (password / email code / TOTP) must remain enabled',
           details: { field: turnedOff ?? 'password_login_enabled' } });
     }
-    // issue #1214 片 1c：三个认证方式开关任一**真的改了值**⇒ 同一条 UPDATE 里裸推 `auth_policy_epoch`
-    // （不进 `auditAfter`：它不是用户可见字段，不该出现在审计 changes 里）。写回同值 / 只改 display_name
-    // 等别的字段不 bump；**不动 `auth_epoch`**——改登录策略不吊销已签会话（与既有 `totp_login_enabled` 口径一致）。
-    const policyChanged =
-      (Object.hasOwn(updates, 'password_login_enabled') && updates.password_login_enabled !== (current.password_login_enabled === true))
-      || (Object.hasOwn(updates, 'totp_login_enabled') && updates.totp_login_enabled !== (current.totp_login_enabled === true))
-      || (Object.hasOwn(updates, 'mail_otp_enabled') && updates.mail_otp_enabled !== Boolean(current.mail_otp_enabled));
+    // issue #1219 片 3a-2（C-2）：判据由「三个开关任一真的改了值」收敛成「**有效因素集合**变了」
+    // （同一个 UPDATE 里裸推 `auth_policy_epoch`，不进 `auditAfter`：它不是用户可见字段、不属审计 changes）。
+    //   · before = 锁内 `current` 的运行时事实（与登录侧算 `requiredFactors` 的输入同口径：开关「没被关」
+    //     就是开/勾，邮箱为空串/NULL 一律算未登记）；
+    //   · after  = 本次写入后的值（`updates` 优先，没写就用 `current`）。
+    //   bump 条件：① 集合成员不同；② 成员看着一样但 `email_code` 在 before/after **任一侧**有效且邮箱身份
+    //   变了（换了信箱就是在换投递目标，在飞挂起登录里算出的旧 required 不能继续用）。
+    // 写回同值 / 只改 display_name 等别的字段 ⇒ 集合不变 ⇒ 不 bump。**不动 `auth_epoch`**——改登录策略
+    // 不吊销已签会话（与既有 `totp_login_enabled` 口径一致）。
+    const beforeEmail = current.email ?? null;
+    const beforeFactors = effectiveFactors({
+      passwordLoginEnabled: current.password_login_enabled !== false,
+      hasTotpEnrollment: current.has_totp_enrollment === true,
+      totpLoginEnabled: current.totp_login_enabled !== false,
+      mailOtpEnabled: current.mail_otp_enabled === true,
+      email: beforeEmail,
+    });
+    const afterFactors = effectiveFactors({
+      passwordLoginEnabled: nextPasswordLoginEnabled,
+      hasTotpEnrollment: current.has_totp_enrollment === true,
+      totpLoginEnabled: nextTotpLoginEnabled,
+      mailOtpEnabled: nextMailOtpEnabled,
+      email: nextEmail,
+    });
+    const emailIdentityChanged = (beforeEmail ?? '') !== (nextEmail ?? '');
+    const policyChanged = factorKey(beforeFactors) !== factorKey(afterFactors)
+      || (emailIdentityChanged
+        && (beforeFactors.includes('email_code') || afterFactors.includes('email_code')));
     if (policyChanged) assignments.push('auth_policy_epoch = auth_policy_epoch + 1');
 
     let result;
@@ -1479,8 +1516,9 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
   const result = await pool.query(
     `WITH target AS (
        UPDATE users SET totp_secret = $2, last_totp_step = NULL,
-              -- issue #1214 评审返修：绑定 TOTP 会把 totp 加进**有效因素集合**（totp_login_enabled=true 时），
-              -- 不 bump auth_policy_epoch 就会留下一条已算出旧 required 的直通登录路径：会话被吊销了、
+              -- issue #1214 评审返修 / #1219 片 3a-2：绑定 TOTP **可能改变有效因素集合**（totp_login_enabled
+              -- 为真时 totp 会被加进集合）⇒ 无条件**保守 bump**（这里只有一条 SQL、没有拿到行内开关，不判是否
+              -- 真的变了）。不 bump 就会留下一条已算出旧 required 的直通登录路径：会话被吊销了、
               -- 条件插入仍命中 ⇒ 签出一枚绕过新生效 TOTP 要求的会话。同语句裸推（原子，不动 auth_epoch）。
               auth_policy_epoch = auth_policy_epoch + 1
         WHERE id = $1
@@ -1512,7 +1550,8 @@ export async function resetUserTotp(pool, userId, { actorId = null } = {}) {
   const result = await pool.query(
     `WITH target AS (
        UPDATE users SET totp_secret = NULL, last_totp_step = NULL,
-              -- issue #1214 评审返修：删种子同样会改有效因素集合（totp 退出），同语句裸推策略版本号。
+              -- issue #1214 评审返修 / #1219 片 3a-2：删种子同样**可能改变有效因素集合**（totp 退出）
+              -- ⇒ 与 enrollUserTotp 一样保守 bump（不判本行 totp_login_enabled，无条件推）。
               auth_policy_epoch = auth_policy_epoch + 1
         WHERE id = $1 RETURNING id, login
      ), revoked AS (

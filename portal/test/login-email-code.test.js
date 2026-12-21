@@ -1,25 +1,38 @@
-// issue #449 后端切片：登录第二因素「邮箱验证码」——HTTP 端到端（FakePool + fake mailer provider）。
+// 登录认证方式（#449 → #1214 片 1b → #1219 片 3a）：**合取模型**下的 HTTP 端到端回归（FakePool + fake mailer provider）。
 //
-// 判据来源：docs/api/portal.md §2.2（第二因素选择规则）/§2.3a/§2.3b、issue #449 决策 1~6。
+// 判据来源：docs/api/portal.md §2.2（**合取**的有效因素集合）/§2.3a/§2.3b、issue #449 / #1214 / #1219。
 // 隔离约定（docs/testing.md §2.1）：注入 fake pool + fake provider，不碰真实 DB / 真实 SMTP。
 //
-// 12 条判据（编号与工单 §3 对齐，每条都能被打红）：
-//   ① 口令对 + 无 TOTP + 有邮箱 + 邮件通道启用 ⇒ email_code_required，码能通过 verifyEmailCode
+// 现行模型（**合取**：管理员勾的每一项都要过一遍；没有「二选一」、没有「降级」、也没有「这条登录走哪条路」）：
+//   · 有效因素集合由 `requiredFactors` 从**当刻运行时事实**算：`password`（开关，缺键按 true）、
+//     `email_code`（开关 `=== true` **且** 有邮箱）、`totp`（绑过密钥 **且** 登录允许 TOTP）；
+//     `passwordless` = 集合里没有 `password`（口令不勾即免口令登录）。
+//   · 第一步 `POST /api/auth/login` 一律回 `{ status:'pending', pending_token, required, verified, ... }`；
+//     **懒发信**——这一步一封邮件都不发，`email_hint` / `email_code_ttl_seconds` / `email_deferred`
+//     只在 `required` 含 `email_code` 时出现（码随后由 resend 端点发）。
+//   · 邮件码由 `POST /api/auth/login/email-code/resend` 发（前置闸：`required` 必须含 `email_code`，片 3a-1）。
+//   · 第二/三步分别是 `/api/auth/login/totp` 与 `/api/auth/login/email-code`（顺序任意）：
+//     `verified` 攒齐 `required` 那一刻才建会话，没攒齐就回同一枚 `pending_token` 的 `pending`。
+//   · 审计 `auth.login_success` 的 details 是 `{ login, factors, passwordless }`（旧 `method` 四值已退场）。
+//
+// 下面的编号沿用早期 #449 工单（便于对着历史条目追溯），其中 ③④⑫⑬⑭⑯ 的条文已按现行合取模型改写：
+//   ① 口令对 + 无 TOTP + 有邮箱 + 邮件码启用 ⇒ required 含 email_code，resend 发的 6 位码能通过 verifyEmailCode
 //   ② 口令错 ⇒ 不发信、401 invalid_credentials
-//   ③ 无邮箱 + 邮件通道启用 ⇒ 409 email_not_registered，且没有建会话
-//   ④ 邮件通道未启用 ⇒ 现状 authenticated，审计 method=password_direct_no_second_factor
-//   ⑤ 正确码 ⇒ 200 + cookie + password_change_required；同码重放 ⇒ 401
+//   ③ 无邮箱 ⇒ `email_code` 不算有效因素（不是「做不成的第二因素」），required 只剩口令，口令直通建会话
+//   ④ per-user 开关关闭 ⇒ 该账号的 required 不含 email_code（审计 factors=[password]）；
+//      开关打开但邮件通道不可用 ⇒ 503 email_channel_unavailable（**绝不静默降级**）
+//   ⑤ 正确码 + 过齐 ⇒ 200 + cookie + password_change_required；同码重放 ⇒ 401
 //   ⑥ 错码 5 次 ⇒ 第 6 次给正确码也 401；attempts 落库正确
 //   ⑦ 过期 ⇒ 401 email_code_invalid（模块层 reason='expired'）
 //   ⑧ 发信失败 ⇒ 503 email_send_failed，且同一 pending_token 还能重试成功
 //   ⑨ 重发冷却 ⇒ 429 + Retry-After；重发成功后旧码失效、新码可用
 //   ⑩ 审计三条在册，details 序列化后搜不到明文码（正向有 code_hash_prefix）
 //   ⑪ 接线判据：ctx 里有 mailerProvider，登录路径读 ctx.mailerProvider.get()（防 #331「没人读的光纤」）
-//   ⑫ 选择规则纯函数五分支参数化（#449 二选一）
-//   ⑬ 二选一的 HTTP 响应逐字段 + 懒发信（status / methods / email_deferred / email_hint / expires_in；第一步零发信）
-//   ⑭ 邮件通道不可用（未启用 / 发信限流占满）⇒ 200 降级仅 TOTP（绝不 503），且同一 pending_token 仍能过 /login/totp 建会话
-//   ⑮ 同一 pending_token 单次消费：任一路径先成功后，另一路径 401 pending_expired
-//   ⑯ 审计 method 三值各自可达且不串：totp / email_code / email_code_alt
+//   ⑫ `requiredFactors` 三开关合取的参数化表 + 6 位码生成 / email_hint 脱敏口径
+//   ⑬ 模块层重放保护：同一 pending + 同一码，第二次 verifyEmailCode 必须 ok:false
+//   ⑭ 邮件通道不可用 / 发信限流占满：第一步照旧 pending（懒发信不试发），resend 才 503 / 429
+//   ⑮ 同一 pending_token 单次消费：过齐即作废，之后再交任一因素 ⇒ 401 pending_expired
+//   ⑯ 审计 details 的 factors 说清过了哪几项（旧 method 四值整体退场，没有 email_code_alt）
 
 import test, { after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -153,7 +166,8 @@ async function startServer({
       maxResends: 3,
       ...loginEmailCodeOverrides,
     },
-    // #449 尾巴：「发信限流当下被占满」是二选一降级的那条预检判据，测试要能把这把闸单独调小。
+    // #449 尾巴：「发信限流当下被占满」是「当下能不能发码」的一条判据（resend 时才试发），
+    // 测试要能把这把闸单独调小。
     ...(emailSendRateLimit ? { emailSendRateLimit } : {}),
     ...(portalPublicBaseUrl !== undefined ? { portalPublicBaseUrl } : {}),
   };
@@ -767,7 +781,7 @@ test('#449⑪ 接线：ctx 里挂了 mailerProvider，登录/重发路径都经 
   assert.match(ctxBlock, /mailerProvider: mailProvider/, 'ctx 里必须有 mailerProvider（否则 handler 读不到）');
   assert.ok(!/ctx\.mailer\b/.test(src), '不许再留模块级/单例式的 ctx.mailer 旧形态');
 
-  // #1214 片 1b：旧的两条分支函数（handleEmailCodeRequired / handleSecondFactorChoice）已删除 ⇒
+  // #1214 片 1b：旧的两条分支入口函数已删除 ⇒
   // 这一段切到第一步的两个入口之后（`requiredFactorsForLogin` 起就是公用 helper）。
   const loginStart = src.indexOf('async function handleLoginStep1');
   const loginEnd = src.indexOf('async function requiredFactorsForLogin');
@@ -783,13 +797,13 @@ test('#449⑪ 接线：ctx 里挂了 mailerProvider，登录/重发路径都经 
 });
 
 // ---------------------------------------------------------------------------
-// ⑫ 选择规则纯函数：四分支参数化
+// ⑫ 合取判据纯函数 `requiredFactors`：组合穷举
 // ---------------------------------------------------------------------------
 
-// 片 1b（#1214）：旧的「口令恒开 + 第二因素二选一」判据 `chooseSecondFactor` 已删除，
-// 这里把原表按**合取**口径改写成 `requiredFactors` 的等价断言（8 组合穷举表另见
-// `portal/test/login-auth-methods-1214.test.js`）。顺序恒为 ['password','email_code','totp']。
-test('#1214 片 1b requiredFactors：三开关合取（旧 chooseSecondFactor 判据表的等价改写）', () => {
+// 片 1b（#1214）：旧的「二选一」判据已删除，这里把它按**合取**口径改写成 `requiredFactors` 的等价
+// 断言（8 组合穷举表另见 `portal/test/login-auth-methods-1214.test.js`）。顺序恒为
+// ['password','email_code','totp']。
+test('#1214 片 1b requiredFactors：三开关合取（参数化组合表）', () => {
   const E = 'alice@example.com';
   const cases = [
     // [passwordLoginEnabled, hasTotpEnrollment, totpLoginEnabled, mailOtpEnabled, email, 期望 factors]
@@ -1308,7 +1322,7 @@ test('#449⑱ email_code_ttl_seconds 随第一步下发，分钟数跟着 EMAIL_
       await s.close();
     }
   }
-  // 二选一分支（有 TOTP + 邮件开关）同样要带这个字段：登录页在两档之间切换时不能丢掉有效期。
+  // 三大因素均有效（含 TOTP + 邮件开关）时，响应同样要带这个字段（登录页无论 `required` 是几项都要用到有效期）。
   {
     const secret = totp.generateSecret(20);
     const { mailer } = fakeMailer();
@@ -1347,7 +1361,8 @@ test('#449⑱ email_code_ttl_seconds 随第一步下发，分钟数跟着 EMAIL_
 // ㉑~㉔ #737 口令步发信幂等（窗口内复用已发的码）：**随「第一步发信」一起退场**
 //   #1214 片 1b 之后第一步**一封都不发** ⇒ 没有「已经寄出的那封」可复用。
 //   现在的判据改成：重复口令步 = 两枚各自独立的 pending，各自零发信，码一律由 resend 端点发。
-//   （`login-email-code.js` 里的复用读侧仍在库里，但 http.js 已无调用点。）
+//   （#1219 片 3a-2（D-1）：连 `login-email-code.js` 里的复用读/写侧（`findReusableCode` /
+//   `adoptEmailCode`）也已删除 ⇒ 窗口内复用的语义整体退场。）
 // ---------------------------------------------------------------------------
 
 test('#1214 片 1b｜重复口令步：两枚独立 pending、两次都零发信，码一律由 resend 发且与 pending 配对', async () => {

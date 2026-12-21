@@ -202,13 +202,14 @@ function loginResultFromRow(row) {
     user: toSessionUser(row),
     // #255：登录响应里的 `password_change_required` 就取这一位（收成显式布尔，理由同 findSessionUser）。
     mustChangePassword: row.must_change_password === true,
-    // #449：第二因素选择规则（http.js `chooseSecondFactor`）要的邮箱；空串/NULL 一律按「未登记」。
+    // #449：合取模型下算 `requiredFactors` 要的邮箱（`email_code` 的有效性 = 开关 × 有邮箱）；
+    // 空串/NULL 一律按「未登记」。
     email: typeof row.email === 'string' && row.email.trim() !== '' ? row.email : null,
     // 2026-11-06：per-user「邮件验证码」开关（迁移 0028）。**放在 result 顶层**而不是 user 里：
     // `user` 是登录响应会下发的 DTO，而这个开关只是宿主侧的判定输入（前端不需要知道）。
     mailOtpEnabled: row.mail_otp_enabled === true,
     // 工单 feat-261110-02：「**允许用 TOTP 登录**」这一维（迁移 0030）。与 `mailOtpEnabled` 同一层：
-    // 它是 `chooseSecondFactor` 的判定输入，不是给前端的用户 DTO。
+    // 它是 `requiredFactors` 的判定输入，不是给前端的用户 DTO。
     // ⚠ **缺键按 true**（`!== false`），与 `mailOtpEnabled` 的 `=== true` 相反：迁移 0030 的列默认就是
     //    true，「没读到」的正确含义是「没被谁关掉过」⇒ 存量 TOTP 用户必须照旧能用 TOTP。
     //    写成 `=== true` 就等于让一次漏选列把所有人打回口令直通。

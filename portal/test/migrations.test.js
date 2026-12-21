@@ -897,7 +897,7 @@ test('迁移 0027-tls-certificates：审计表幂等、无 PEM 列、kind 两态
 
 // 0028（2026-11-06，per-user「邮件验证码」开关）：布尔列、NOT NULL DEFAULT false、可重放、零 baseline 回写。
 // 默认 false 是**有意的行为变化**：升级后「开了全局邮件通道」不再自动要求所有用户输邮箱码，
-// 必须由管理员逐个启用（判据见 login-email-code.test.js 的 chooseSecondFactor 参数化表）。
+// 必须由管理员逐个启用（合取模型的判据见 `login-email-code.js` 的 `requiredFactors`，参数化表在 login-email-code.test.js）。
 test('迁移 0028-user-mail-otp：布尔列幂等、NOT NULL DEFAULT false、零 baseline 回写', () => {
   const dir = path.join(HERE, '../../deploy/migrations');
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();

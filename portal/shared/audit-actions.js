@@ -447,11 +447,6 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '邮箱通道失败（发信失败 / 校验不可用）；只记 reason，不记码。', labelKey: 'audit.action.auth.email_code_failed',
     fields: Object.freeze(['login', 'reason', 'at']),
   }),
-  Object.freeze({
-    action: 'auth.email_code_reused', namespace: 'auth', severity: 'normal',
-    readAudit: 'not_required', why: '复用未过期码（免重发）留痕；记哈希前缀不记明文码。', labelKey: 'audit.action.auth.email_code_reused',
-    fields: Object.freeze(['login', 'email_hint', 'code_hash_prefix', 'reused_from_code_id', 'expires_at', 'at']),
-  }),
   // #1034：自助重设口令（忘记口令）。两条都与登录邮箱码同族，但 **fields 里一个与码有关的键都没有**：
   // 这枚码能直接改口令（登录码只能登进去），所以连 12 位哈希前缀也不记——外泄面越小越好。
   Object.freeze({
