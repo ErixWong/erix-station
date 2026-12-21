@@ -1,6 +1,6 @@
 {
   "name": "erix-station",
-  "version": "0.1.92",
+  "version": "0.1.93",
   "private": true,
   "type": "module",
   "description": "FDE Station \u2014 the host platform that runs FDE workstations (one container per FDE; the agent engine itself lives upstream)",
