@@ -31,6 +31,7 @@
 | Site | `GET /api/site` | **Public, zero secrets**: the outward-facing URL of the two entrypoints (`userBaseUrl` / `adminBaseUrl`, §2.12; #450 A2). `200` even with no session |
 | Site | `GET /api/health` | **Readiness probe** (the same handler as `/healthz`, `http.js:1218-1237`): ready `200 {status:"ok", version:{station,revision,builtAt}}` (`partialBuffer` only when buffered instances exist); not ready `503 migration_failed`; **no authentication required**, non-`GET` ⇒ `405` |
 | Authentication | `POST /api/auth/login` | Step one: password check |
+| Authentication | `POST /api/auth/login/preflight` | identifier-first preflight (#1220): `{login}` ⇒ `{required, email_code_ttl_seconds?}` —— creates no pending, sends no mail, needs no session (§2.2) |
 | Authentication | `POST /api/auth/login/totp` | Step two: TOTP check, issues a cookie |
 | Authentication | `POST /api/auth/login/email-code` | Step two: **email verification code** check, issues a cookie (#449, §2.3a)|
 | Authentication | `POST /api/auth/login/email-code/resend` | Resends the email verification code (#449, §2.3b)|
@@ -429,6 +430,48 @@ Errors:
 
 **Audit**: a successful login writes `auth.login_success` with `details = {login, factors, passwordless, at}` (the `fields` declared in `portal/shared/audit-actions.js`) —— `factors` is the set this login **required and passed** (`["password","totp"]` …), and `passwordless` is `true` when the passphrase was not among them. The old four-value `method` enum (`password_direct_no_second_factor` / `totp` / `email_code` / `email_code_alt`) is retired with the conjunctive model: "which way did this login go through" is now read off `factors`. A failed login still writes `auth.login_failed` without any `method`.
 
+#### identifier-first preflight (issue #1220)
+
+`POST /api/auth/login/preflight` answers **"which factors does this login name require"**, so the sign-in page can be an **identifier-first** two-step form (identify → render only what this account actually requires) instead of letting the user guess which boxes to tick. It **creates no pending, sends no mail and requires no session** —— §2.11a lists it in the allow-through list for exactly that reason.
+
+Request (`Content-Type` must be `application/json`, otherwise `400 validation_failed`; `login` is **required** and is `trim`med, and a `login` over the runtime's maximum login length ⇒ `400 validation_failed`):
+
+```json
+{ "login": "alice" }
+```
+
+Response `200`:
+
+```json
+{ "required": ["password", "email_code"], "email_code_ttl_seconds": 600 }
+```
+
+| field | description |
+|---|---|
+| `required` | the factors this login must all pass, in the **fixed order `['password','email_code','totp']`**. The identifier-first form renders its mandatory inputs off this array |
+| `email_code_ttl_seconds` | the validity of the code (seconds, `EMAIL_CODE_TTL_SECONDS`); **present only when `required` contains `email_code`** (an absent key means "no email step"). It is the same field name as in §2.3b |
+
+**`email_hint` is not returned** —— nor any other account detail: at preflight nothing has been sent yet, and the endpoint answers without a session, so the masked recipient belongs to the §2.2 pending response / §2.3a only.
+
+**Fallback**: an unknown login name, a disabled account, or an **empty effective factor set** (a dead configuration) all answer `200 { "required": ["password"] }` —— **the same response body as an account that really is passphrase-only**. What is promised is **body-identical**; the lookup path / the timing is **not** promised to be indistinguishable.
+
+**Host rule**: on the **user face host** (`requestHostname(req) === baseUrlHostname(config.portalPublicBaseUrl)`) the answer is taken as-is. On **any non-user-face host** —— the admin console host, an unknown host, or a deployment that has not configured `portalPublicBaseUrl` at all —— `password` is **prepended whenever it is not already there** ⇒ **the admin console entry never accepts a passwordless login**.
+
+**One and the same rule runs through the whole chain**: `requiredForRequest(state, { onUserFace })` (fixed order `['password','email_code','totp']`, prepending `password` off the user face) is what yields `required` in `handleLoginStep1` **and** what `finalizeSecondFactor` recomputes at the closing step. Consequences: a **pending created on the user face without a password cannot be finished on the admin console host** —— at the second step (`/login/totp`、`/login/email-code`) the pending's `verified_factors` does not contain `password` while the request is off the user face ⇒ `401 pending_expired`; and an `auth.login_success` written on the admin console host always carries `passwordless: false`.
+
+**Rate limiting —— two gates sharing `preflightLimiter` (thresholds identical to `loginRateLimit`)**:
+
+| key | when it counts |
+|---|---|
+| `preflight:${ip}` | **every** request that passes validation counts (a successful one counts too) —— this is the wall against batch probing |
+| `preflight:${ip}:${login}` | counts **only** when the account is unknown / disabled / a dead configuration (i.e. only on the fallback path), so probing one known account cannot exhaust another person's per-login budget |
+
+Over the limit ⇒ `429 rate_limited` with `Retry-After` (seconds); both keys are checked **before** the lookup, so an exhausted bucket answers 429 even for a known account. The `login` inside the key is normalized with `trim` + lowercase —— the same terms as step one's `login:${ip}:${login.toLowerCase()}`.
+
+**On enumeration**: identifier-first inherently discloses "this login name exists **and** has a non-fallback method configured" —— that is the very premise of asking before logging in. Unknown / disabled / dead-configuration accounts answer **shape-identically to a password-only account**, and **rate limiting is what carries the weight against batch probing**; the product decision **accepts** this trade-off (rationale: issue #1220) —— the alternative (one form offering checkboxes) disclosed its own bit ("which methods does the page offer at all").
+
+**The sign-in page shape**: identify (login name + "Next") → render the mandatory inputs from `required`, **with no checkboxes** —— which factor is needed is decided by the server, and the `pending` responses of §2.2 / §2.3 / §2.3a overwrite `required` again. The admin console entry has **the same shape**, but the server forces `password` into `required` there. `isAdminEntry` (derived from `GET /api/site`, §2.12) serves **only the entry notice and the `guardEntryRole` guard** —— it is **not** a security criterion.
+
 ### 2.3 `POST /api/auth/login/totp`
 
 Step two: verify the TOTP; once it passes, issue the session.
@@ -580,6 +623,7 @@ Response `200`:
 - **the sending rate is counted per IP** (`email:<ip>`, default a 20-times / 15-minutes window, **sharing the same gate** as the first send of §2.3a): when it is treated as a mail amplifier, this is the first thing it hits.
 - **if there is not a single code row under this `pending_token` ⇒ treat it as "a retry of the first send"**: the cooldown is not checked, `resend_count` starts from 0, and a new code is sent directly (this is the mechanism by which "click retry" can succeed immediately after the `503 email_send_failed` of §2.2). The validity of `pending_token` is still judged by `findPendingUser` (invalid ⇒ `401 pending_expired`).
 - a failed send is in the same terms as §2.3a: `503 email_send_failed` (`retryable: true`), and `pending_token` is not invalidated.
+- **under identifier-first (#1220)**: when the user clicks "send the code" on the factors step while there is **no pending yet**, the frontend first calls `POST /api/auth/login` (§2.2) to obtain one and only then calls this endpoint. The preconditions here (**a valid pending + matching policy version + the current effective factor set contains `email_code`**) are **unchanged**.
 
 Errors:
 
@@ -1101,6 +1145,7 @@ Four kinds of subjects: `admin` (the local break-glass admin), `ordinary FDE` (t
 | `POST /api/me/password` (**not restricted to one method**)| the **only way out** of the restricted state (§2.6a), and blocking it is a deadlock. The whole path is let through without picking a method: a non-`POST` should be answered `405` by the route itself and must not be rewritten by the gate into 403 —— 403 would make the front end think that "even the way out of changing the password is locked" |
 | `POST /api/auth/logout` | logging out is always reachable: someone who does not want to change the password can at least switch accounts or leave; blocking it would pin a person into a session they cannot get out of |
 | `POST /api/auth/login`, `POST /api/auth/login/totp`, `POST /api/auth/login/email-code`, `POST /api/auth/login/email-code/resend` | the three second steps of logging in and the resend must not be blocked (§2.2/§2.3/§2.3a/§2.3b): at the first step there is no session yet, so this gate is inert for session-less requests anyway; they are listed to keep "a restricted user logging in again" from being hurt by its own old session shape (the old cookie of a restricted account goes out together with the new login request), and to keep the list aligned with the endpoint table of §0.1 |
+| `POST /api/auth/login/preflight` | the same family as the first step of logging in (#1220 identifier-first): preflight only asks "which factors does this login name require", there is **no session yet**, and it **produces none** —— so this gate is inert for it anyway; it is listed so that a restricted user's old session cookie cannot have it turned into a 403 |
 | `POST /api/login`, `POST /api/logout` (**the old paths**)| ⚠ **both the old entry and the new one are covered**: the rewrite pair `POST /api/login → 307 → /api/auth/login` (§0.1) runs **after** this gate, so the old paths **do reach this gate** (it is not "unreachable, so there is no need to list them"). Without them, a restricted user still carrying an old session cookie is locked out by 403 of the two actions themselves, "log in again" and "log out" |
 | `GET /api/site` | the host-information endpoint of #450 A2 (§2.12) **is itself a public endpoint** (200 even with no session, and it only returns **the one** outward base URL of this face); using "whether a password change is owed" to block it is incoherent, and the consequence of blocking it is not 403 but **silent degradation** —— the front-end route guard treats "site unavailable" as fail-open (no reroute, no redirect), so a restricted session on the wrong host still renders a field of 404 pages |
 | `* /api/forward-auth` | ⚠ **the biggest landmine of this ticket**: the Traefik forwardAuth callback (§2.7). The `authRequestHeaders` allowlist in `routes.js` carries `Cookie` ⇒ the browser cookie goes into this callback verbatim; yet its meaning is "should this preview be let through", and when the gate blocks it into 403 `password_change_required`, **Traefik treats it only as an authentication failure** ⇒ **every** preview port under that user's `*.fde.<base>` goes down together, when all they owe is a passphrase change |

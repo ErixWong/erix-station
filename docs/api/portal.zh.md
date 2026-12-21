@@ -31,6 +31,7 @@
 | 站点 | `GET /api/site` | **公开、零秘密**：两个入口的对外 URL（`userBaseUrl` / `adminBaseUrl`，§2.12；#450 A2）。无会话也 `200` |
 | 站点 | `GET /api/health` | **就绪探针**（与 `/healthz` 同一个 handler，`http.js:1218-1237`）：就绪 `200 {status:"ok", version:{station,revision,builtAt}}`（有缓冲实例时才多 `partialBuffer`）；未就绪 `503 migration_failed`；**无需鉴权**，非 `GET` ⇒ `405` |
 | 认证 | `POST /api/auth/login` | 第一步：口令校验 |
+| 认证 | `POST /api/auth/login/preflight` | identifier-first 预检（#1220）：`{login}` ⇒ `{required, email_code_ttl_seconds?}`——不建 pending、不发信、无会话要求（§2.2） |
 | 认证 | `POST /api/auth/login/totp` | 第二步：TOTP 校验，发 cookie |
 | 认证 | `POST /api/auth/login/email-code` | 第二步：**邮箱验证码**校验，发 cookie（#449，§2.3a）|
 | 认证 | `POST /api/auth/login/email-code/resend` | 重发邮箱验证码（#449，§2.3b）|
@@ -429,6 +430,48 @@
 
 **审计**：登录成功写 `auth.login_success`，`details = {login, factors, passwordless, at}`（`fields` 声明在 `portal/shared/audit-actions.js`）——`factors` 是这次登录**要求并已通过**的因素集（`["password","totp"]` …），`passwordless` 在口令不在其中时为 `true`。老的 `method` 四值枚举（`password_direct_no_second_factor` / `totp` / `email_code` / `email_code_alt`）随合取模型退场：「这次登录走的哪条路」现在从 `factors` 上看。登录失败照旧写 `auth.login_failed`，没有 `method`。
 
+#### identifier-first 预检（issue #1220）
+
+`POST /api/auth/login/preflight` 只回答**「这个登录名要过哪些因素」**，好让登录页做成 **identifier-first** 的两步形态（先识别 → 再按该账号的要求只渲染必填项），不必让用户去猜该勾哪几个框。它**不建 pending、不发信、不要求会话**——§2.11a 的放行清单列它正是为此。
+
+请求（`Content-Type` 必须是 `application/json`，否则 `400 validation_failed`；`login` **必填**且做 `trim`，超过运行时设置的最大登录名长度 ⇒ `400 validation_failed`）：
+
+```json
+{ "login": "alice" }
+```
+
+响应 `200`：
+
+```json
+{ "required": ["password", "email_code"], "email_code_ttl_seconds": 600 }
+```
+
+| 字段 | 说明 |
+|---|---|
+| `required` | 这次登录必须全部通过的因素，**固定顺序 `['password','email_code','totp']`**。identifier-first 形态的必填项完全按这个数组渲染 |
+| `email_code_ttl_seconds` | 验证码有效期（秒，`EMAIL_CODE_TTL_SECONDS`）；**仅在 `required` 含 `email_code` 时出现**（键缺席 = 没有邮箱步骤）。字段名与 §2.3b 一致 |
+
+**不返回 `email_hint`**——也不返回任何其它账号细节：预检时一封信都还没发，且本端点无会话也能调，掩码收信人只属于 §2.2 的 pending 响应 / §2.3a。
+
+**兜底**：未知登录名、已停用账号、或**有效因素集合为空**（死配置）一律回 `200 { "required": ["password"] }`——**与真的仅口令账号响应体同形**。承诺的是**响应体同形**；查询路径 / 时序**不**承诺不可区分。
+
+**host 规则**：在**用户面 host**（`requestHostname(req) === baseUrlHostname(config.portalPublicBaseUrl)`）上原样回答。在**任何非用户面 host**——管理台 host、未知 host、或根本没配 `portalPublicBaseUrl` 的部署——只要 `password` 不在 `required` 里就**前置补上** ⇒ **管理台入口不接受免口令登录**。
+
+**同一条规则贯穿全链**：`requiredForRequest(state, { onUserFace })`（固定顺序 `['password','email_code','totp']`，非用户面前置补 `password`）既是 `handleLoginStep1` 产出 `required` 的那一处，也是 `finalizeSecondFactor` 收尾时重算 `required` 的那一处。后果：**在用户面建的免口令 pending 不能在管理台 host 上收尾**——到第二步（`/login/totp`、`/login/email-code`）时该 pending 的 `verified_factors` 不含 `password` 而请求不在用户面 ⇒ `401 pending_expired`；且管理台 host 上写的 `auth.login_success` 的 `passwordless` 恒为 `false`。
+
+**限流——双闸共用 `preflightLimiter`（阈值同 `loginRateLimit`）**：
+
+| 键 | 何时计数 |
+|---|---|
+| `preflight:${ip}` | **每一个**通过校验的请求都计（成功也计）——这是挡批量探测的那道墙 |
+| `preflight:${ip}:${login}` | **只在**账号未知 / 停用 / 死配置时计（即只在兜底路径上计），于是拿已知账号探测不会花掉别人的按 login 预算 |
+
+超限 ⇒ `429 rate_limited` + `Retry-After`（秒）；两个键都在**查库之前**先 `check()`，所以桶空了对已知账号照样回 429。键里的 `login` 用 `trim` + 小写归一——与第一步的 `login:${ip}:${login.toLowerCase()}` 同一口径。
+
+**枚举口径**：identifier-first 有固有披露——「这个登录名存在，**且**配了非兜底方式」，这本来就是「先问再登」的前提。未知 / 停用 / 死配置与仅口令账号**响应体同形**，**批量探测由限流挡**；这一权衡**产品裁定接受**（依据 issue #1220）——另一种做法（一页给几个勾选框）同样披露了一个比特（「这页提供了哪些方式」）。
+
+**登录页形态**：识别（登录名 +「下一步」）→ 按 `required` 渲染必填项，**没有勾选框**——要不要过某个因素由服务端定，且 §2.2 / §2.3 / §2.3a 的 `pending` 响应会再覆盖 `required`。管理台入口**同一形态**，但服务端强制把 `password` 放进 `required`。`isAdminEntry`（来自 `GET /api/site`，§2.12）**只作提示与 `guardEntryRole` 守卫**——**不作安全判据**。
+
 ### 2.3 `POST /api/auth/login/totp`
 
 第二步：校验 TOTP，成功后建立会话。
@@ -581,6 +624,7 @@
 - **按 IP 计发信频率**（`email:<ip>`，默认 20 次 / 15 分钟窗口，与 §2.3a 的初次发信**共用同一把闸**）：被当成邮件放大器时最先撞这条。
 - **该 `pending_token` 下一条码行都没有 ⇒ 当「首次发信的重试」处理**：不查冷却、`resend_count` 从 0 起算，直接发新码（这是 §2.2 的 `503 email_send_failed` 之后「点重试」能立刻成功的机制）。`pending_token` 的有效性仍由 `findPendingUser` 判（无效 ⇒ `401 pending_expired`）。
 - 发信失败与 §2.3a 同口径：`503 email_send_failed`（`retryable: true`），`pending_token` 不作废。
+- **identifier-first（#1220）下**：用户在 methods 步点「发送验证码」时若**还没有 pending**，前端会先跑 `POST /api/auth/login`（§2.2）拿到 pending，再调本端点。这里的前置（**有效 pending + 策略版本一致 + 当刻 `required` 含 `email_code`**）**不变**。
 
 错误：
 
@@ -1102,6 +1146,7 @@ station-portal user enable  --login <login>
 | `POST /api/me/password`（**不限方法**）| 受限状态的**唯一出口**（§2.6a），挡掉就是死锁。整条路径放行而不挑方法：非 `POST` 该由路由自己回 `405`，不能被门改写成 403——403 会让前端以为「连改密这条路也被锁了」 |
 | `POST /api/auth/logout` | 登出永远可达：不想改密的人至少能换账号/退出；挡住它会把人钉在一个自己进不去的会话里 |
 | `POST /api/auth/login`、`POST /api/auth/login/totp`、`POST /api/auth/login/email-code`、`POST /api/auth/login/email-code/resend` | 登录的三个第二步与重发不得被挡（§2.2/§2.3/§2.3a/§2.3b）：第一步此刻还没有会话，本门对无会话请求本就无效；列进来是防「受限用户重新登录」被自己的旧会话形状误伤（受限账号的旧 cookie 会跟着新登录请求一起发出），也让清单与 §0.1 端点表对齐 |
+| `POST /api/auth/login/preflight` | 登录第一步同族（#1220 identifier-first）：preflight 只问「这个登录名要过哪些因素」，此刻**还没有会话**、也**不产生会话**——本门对它本来就无效；列进来是防受限用户的旧会话 cookie 把它误伤成 403 |
 | `POST /api/login`、`POST /api/logout`（**旧路径**）| ⚠ **新旧两条都覆盖**：`POST /api/login → 307 → /api/auth/login`（§0.1）这对重写在本门**之后**，所以旧路径**确实会走到本门**（不是「到不了所以不用列」）。不列，一个还带着旧会话 cookie 的受限用户连「重新登录」「退出」这两个动作本身都会被 403 锁死 |
 | `GET /api/site` | #450 A2 的 host 信息端点（§2.12）**本身就是公开端点**（无会话也 200、只回**本面那一个**对外 base URL），拿「欠不欠改密」去挡它不自洽；而它被挡的后果不是 403 而是**静默降级**——前端路由守卫把「site 不可用」当成 fail-open（不改道、不跳转），于是受限会话在错的 host 上照样渲染出一片 404 的页面 |
 | `* /api/forward-auth` | ⚠ **本单最大的雷**：Traefik forwardAuth 回调（§2.7）。`routes.js` 的 `authRequestHeaders` 白名单带 `Cookie` ⇒ 浏览器 cookie 会原样进这条回调；而它的语义是「这片预览该不该放行」，被门挡成 403 `password_change_required` 时 **Traefik 只把它当成认证失败** ⇒ 该用户 `*.fde.<base>` 名下**全部**预览端口一起挂，而他要改的只是口令 |

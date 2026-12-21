@@ -1052,6 +1052,15 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   // §0.1 端点清单
   const toc = section('### 0.1 The endpoint inventory', '## 1. General conventions');
   assert.match(toc, /POST \/api\/me\/password/, '新端点必须进端点表');
+  // #1220 片 3：identifier-first preflight 也必须进端点表（英文 + 中文镜像各钉一次）。
+  assert.match(toc, /POST \/api\/auth\/login\/preflight/, '#1220 preflight 必须进 §0.1 端点表（英文）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhTocStart = zhDoc.indexOf('### 0.1 端点清单');
+    assert.notEqual(zhTocStart, -1, 'portal.zh.md 的 §0.1 中文抬头必须还在');
+    const zhToc = zhDoc.slice(zhTocStart, zhDoc.indexOf('## 1. 通用约定', zhTocStart));
+    assert.match(zhToc, /POST \/api\/auth\/login\/preflight/, '#1220 preflight 必须进 §0.1 端点表（中文镜像）');
+  }
 
   // §1.2 错误码表
   const codes = section('### 1.2 The general error codes', '### 1.3 Pagination');
@@ -1330,11 +1339,7 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   const gate = section('### 2.11a The restricted-session gate', '## 3. Projects');
   assert.match(gate, /403/);
   assert.match(gate, /RESTRICTED_SESSION_ALLOWLIST/);
-  // #1220 片 1：preflight 已进清单，但 §2.11a 的文档表要到片 3（docs/api/portal.md + .zh.md）才写；
-  //   这里先留一个显式豁免，片 3 写文档时把这个豁免删掉（漂移断言恢复全覆盖）。
-  const DOC_PENDING = new Set(['/api/auth/login/preflight']);
   for (const entry of RESTRICTED_SESSION_ALLOWLIST) {
-    if (DOC_PENDING.has(entry.path)) continue;
     const shown = entry.prefix ? `${entry.path}*` : entry.path;
     assert.ok(gate.includes(shown), `§2.11a 的清单表少了 ${entry.method} ${shown}`);
   }
