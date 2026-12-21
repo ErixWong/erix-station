@@ -2024,29 +2024,35 @@ export const en = {
     },
     fde: {
     mailOtpSection: 'Email verification code',
-    mailOtpHint: 'Require an emailed code as the second factor for this user. This is a per-user switch, parallel to TOTP; the mail channel (SMTP) only decides whether mail can be sent at all.',
+    // issue #1214 slice 2b: the three methods (password / email code / TOTP) are ticked **independently**
+    // and combined by AND — every ticked option must pass. The old "alternative to TOTP" wording and the
+    // `email_code_alt` audit note are gone with the OR model.
+    mailOtpHint: 'Require an emailed code for this user. This is a per-user switch, parallel to password and TOTP: every ticked option must pass. The mail channel (SMTP) only decides whether mail can be sent at all.',
     mailOtpEnabledLabel: 'Require an emailed code at sign-in',
-    mailOtpEnabledHint: 'When off, this user signs in with the password only (no second factor).',
-    // #449 second-factor choice (`second_factor_choice`): for accounts with TOTP enrolled this switch is no
-    // longer inert — it adds a second way in. The audit wording matters: the weaker path is logged as
-    // `email_code_alt`, so operators must be able to see that from this very row.
-    mailOtpEnabledLabelAlt: 'Email code (as an alternative to TOTP)',
-    mailOtpAltHint: 'This account has TOTP enrolled. Once enabled, sign-in accepts either TOTP or an emailed code; the email-code path is recorded in the audit log as email_code_alt.',
+    mailOtpEnabledHint: 'When unticked, sign-in does not require an emailed code; when ticked, this option must pass.',
+    mailOtpEnabledLabelAlt: 'Verification code (when ticked together with TOTP, both must pass)',
+    mailOtpAltHint: 'This account has TOTP enrolled. When both the email code and TOTP are ticked, sign-in must pass both — no longer either-or.',
     mailOtpCurrentEmail: 'Codes will be sent to: {email}',
     mailOtpNeedsEmail: 'This user has no email yet — fill it in on the Profile tab first.',
-    // feat-261110-03: the two-factor tab became two checkboxes + expand-on-check.
-    // This is the red line shown when the account ends up with no second factor at all. The predicate is
-    // "no usable factor", not literally "neither box ticked": the server's `chooseSecondFactor` also
-    // requires an enrolled secret, so legacy accounts (migration 0030 defaults `totp_login_enabled` to
-    // true, nothing enrolled) still get the warning.
-    mailOtpSwitchWarning: 'This account will sign in with the password only (no second factor).',
+    // feat-261110-03 turned the two-factor tab into checkboxes + expand-on-check; #1214 slice 2b turned it
+    // into "sign-in methods" with three checkboxes. This is the red line shown when **only the password**
+    // is ticked and no second factor is usable (saving stays allowed).
+    mailOtpSwitchWarning: 'Password is the only ticked option for this account: sign-in uses the password alone, with no second factor.',
     // Short label on the checkbox row; the long sentences stay inside the expanded block.
-    mailOtpCheckboxLabel: 'Email verification code',
-    totpLoginEnabledLabel: 'Authenticator app (TOTP)',
+    mailOtpCheckboxLabel: 'Verification code',
+    totpLoginEnabledLabel: 'TOTP authentication',
     totpEnrolledState: 'Enrolled',
     totpNotEnrolled: 'Not enrolled',
-    saveMfaSettings: 'Save two-factor settings',
-    mfaSettingsSaved: 'Two-factor settings saved.',
+    // issue #1214 slice 2b: the fixed AND sentence at the top of the checkbox row.
+    loginMethodsAndNote: 'Every ticked option must pass.',
+    // Empty effective factor set (password unticked + no usable second factor) — same rule as the server's
+    // `updateUser`: saving is not allowed.
+    loginMethodsNoUsableFactor: 'This account has no usable sign-in method: password is not ticked, and no second factor is usable (an enrolled and ticked TOTP, or a ticked email code with an email on file).',
+    passwordLoginSection: 'Password sign-in',
+    passwordLoginHint: 'Sign-in requires the password. Untick it and the account takes the password-less path; the other ticked options are still required.',
+    passwordLoginEnabledLabel: 'Password',
+    saveMfaSettings: 'Save sign-in methods',
+    mfaSettingsSaved: 'Sign-in methods saved.',
     // 2026-11-09 (#472 slice A): per-user "file upload" switch (migration 0029).
     fileUploadSection: 'File upload',
     fileUploadHint: 'Lets this user upload files into their own workspace from the workbench. Per-user switch, same pattern as TOTP / email codes: new accounts always start off and an admin has to turn it on here.',
@@ -2160,7 +2166,7 @@ export const en = {
       editTabProfile: 'Profile',
       editTabSecurity: 'Security',
       // feat-261110-02: TOTP + email codes moved out of Security into their own tab.
-      editTabMfa: 'Two-factor',
+      editTabMfa: 'Sign-in methods',
       editTabLlm: 'LLM & Repository',
       editTabPorts: 'Preview ports',
       editTabDanger: 'Danger zone',
