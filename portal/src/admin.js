@@ -13,6 +13,22 @@ import { removeGitCredentialFile } from './git-credential.js';
 import { normalizeUserLocale } from './db.js'; // #828 P1：语言偏好写侧归一化（纯函数，db.js 只依 pg，无环）
 import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 import { changes } from '../shared/audit-actions.js'; // #986 片 A3：admin.user_updated 的新旧值差分唯一口径（纯函数、零 IO）
+import { requiredFactors } from './login-email-code.js'; // #1214 片 1c：管理台写侧前置闸复用登录同源的合取判据（纯函数，无环）
+
+// issue #1219 片 3a-2（C-2）：把「一组开关 + 邮箱事实」⇒「**有效因素集合**」收敛成一个本地小函数
+// （内部就是登录侧那个纯函数 `requiredFactors`，不另写一份判据）。策略版本号 bump 的判据从「三个开关
+// 任一改了值」改成「有效集合变了」，靠的就是它前后各算一次。
+function effectiveFactors({
+  passwordLoginEnabled, hasTotpEnrollment, totpLoginEnabled, mailOtpEnabled, email,
+} = {}) {
+  return requiredFactors({
+    passwordLoginEnabled, hasTotpEnrollment, totpLoginEnabled, mailOtpEnabled, email,
+  }).factors;
+}
+
+// **按内容比较**集合：`requiredFactors` 每次返回一个新数组，比引用恒 false；排序后 join 成一把键
+// （顺序无关，`requiredFactors` 本身也按固定顺序产出，排序只是纵深防御）。
+const factorKey = (factors) => [...factors].sort().join(',');
 
 export class AdminError extends Error {
   constructor(code, message, { httpStatus = 400, details, en } = {}) {
@@ -71,8 +87,9 @@ const safeUser = (row) => ({
   login: row.login,
   display_name: row.display_name,
   // 2026-11-06：email 进 DTO。它**不是**秘密（管理员开户时就填过），而列表里看不到它导致
-  // 「管理台无法维护邮箱」——`admin` / `<fde_name>` 至今没有邮箱，一旦启用 `transport=smtp` 就会被
-  // 409 `email_not_registered` 锁在门外，而管理员连在哪儿补都不知道。
+  // 「管理台无法维护邮箱」——`admin` / `<fde_name>` 至今没有邮箱，一旦想给这个账号开邮件验证码就不行
+  // （合取模型下 `email_code` 的有效性是「开关 × 有邮箱」，缺邮箱这个因素根本不算数），而管理员连在
+  // 哪儿补都不知道。
   // 仍**不**进 DTO 的：`password_hash` / `totp_secret`（真正的秘密）。
   email: row.email ?? null,
   // 2026-11-06：per-user「邮件验证码」开关（迁移 0028）。默认 false = 不启用，
@@ -90,6 +107,11 @@ const safeUser = (row) => ({
   // ⚠ 代价是「SELECT 漏列 ⇒ DTO 说 false」，所以五个 safeUser 生产点的列清单都必须带上这一列
   //    （portal/test/user-totp-login-enabled.test.js 的 T-3 逐个钉）。
   totp_login_enabled: row.totp_login_enabled === true,
+  // issue #1214 片 1c（迁移 0063）：per-user「允许用口令登录」开关。`false` = 该账号免口令登录
+  //（合取模型的其余开关仍需全过）。口径同 `totp_login_enabled`：**必须 `=== true`**（不是 `Boolean()`），
+  // 所以所有 safeUser 生产点的 SELECT / RETURNING 列清单都必须带上 `password_login_enabled`
+  //（漏列 ⇒ DTO 误报 false），由 portal/test/login-auth-methods-admin-1214.test.js 逐个钉住。
+  password_login_enabled: row.password_login_enabled === true,
   // issue #1163（Milestone A，迁移 0060）：per-user「外网访问」开关。`true` = 允许访问外网（= 今天的现状），
   // `false` = 只允许内网——执行已落地：portal reconciler 据这一位生成 rules.v4，宿主 `deploy/firewall/` 的 systemd
   // 单元按该用户 FDE 子网应用（前提宿主已装该单元）。消费方还有管理台 DTO。默认 true ⇒ 上线零行为变化。
@@ -392,7 +414,7 @@ export async function listUsers(pool, { q = null, limit = LIST_USERS_DEFAULT_LIM
   params.push(safeLimit + 1); // 多取 1 行探针（§1.3 keyset 口径，对齐 macros.js / admin-seat-content.js）
   const r = await pool.query(
     `SELECT users.id, users.login, users.display_name, users.email, users.mail_otp_enabled,
-            users.file_upload_enabled, users.totp_login_enabled, users.internet_access_enabled, users.locale,
+            users.file_upload_enabled, users.totp_login_enabled, users.password_login_enabled, users.internet_access_enabled, users.locale,
             users.role, users.fde_name,
             users.auth_source, users.status, users.created_at,
             (users.totp_secret IS NOT NULL) AS totp_enabled,
@@ -636,10 +658,11 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
             SET login = $2, email = $3, display_name = $4, password_hash = $5,
                 totp_secret = $6, last_totp_step = NULL, status = 'active', disabled_at = NULL,
                 must_change_password = true, file_upload_enabled = false,
-                internet_access_enabled = true
+                internet_access_enabled = true, password_login_enabled = true
           WHERE id = $1 AND status = 'disabled'
           RETURNING id, login, display_name, role, fde_name, auth_source, status, created_at, file_upload_enabled,
                     internet_access_enabled,
+                    password_login_enabled,
                     totp_login_enabled, last_activity_at,
                     (totp_secret IS NOT NULL) AS totp_enabled`,
         [
@@ -664,7 +687,7 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
       r = await pool.query(
         `INSERT INTO users (login, email, display_name, role, auth_source, status, password_hash, totp_secret, fde_name, must_change_password)
          VALUES ($1, $2, $3, 'fde', 'local', 'active', $4, $5, $6, true)
-         RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, internet_access_enabled, totp_login_enabled, role, fde_name, auth_source, status, created_at, last_activity_at,
+         RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, internet_access_enabled, totp_login_enabled, password_login_enabled, role, fde_name, auth_source, status, created_at, last_activity_at,
                    (totp_secret IS NOT NULL) AS totp_enabled`,
         [
           trimmedLogin, trimmedEmail,
@@ -728,7 +751,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     throw new AdminError('validation_failed', '至少提供一个可更新字段', { en: 'provide at least one updatable field' });
   }
   const allowed = new Set(['display_name', 'email', 'mail_otp_enabled', 'file_upload_enabled',
-    'totp_login_enabled', 'internet_access_enabled', 'role', 'fde_name', 'status', 'locale']);
+    'password_login_enabled', 'totp_login_enabled', 'internet_access_enabled', 'role', 'fde_name', 'status', 'locale']);
   for (const field of fields) {
     if (field === 'login') {
       throw new AdminError('validation_failed', 'login 不可修改', { en: 'login cannot be modified', details: { field: 'login' } });
@@ -764,10 +787,15 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     throw new AdminError('validation_failed', 'file_upload_enabled 必须是布尔值', { en: 'file_upload_enabled must be a boolean', details: { field: 'file_upload_enabled' } });
   }
   // feat-261110-02：「允许用 TOTP 登录」同样是布尔（同一形状）。**没有**「必须已绑 TOTP」的交叉防护：
-  // 没绑时这一位本来就不起作用（`chooseSecondFactor` 的 `totpUsable` 还要看 `hasTotpEnrollment`），
+  // 没绑时这一位本来就不起作用（有效因素里的 `totp` 还要看 `hasTotpEnrollment`），
   // 拒绝一个无害的值只会把「先绑 TOTP 再打开」这个顺序变成两次往返。
   if (Object.hasOwn(updates, 'totp_login_enabled') && typeof updates.totp_login_enabled !== 'boolean') {
     throw new AdminError('validation_failed', 'totp_login_enabled 必须是布尔值', { en: 'totp_login_enabled must be a boolean', details: { field: 'totp_login_enabled' } });
+  }
+  // issue #1214 片 1c：「允许用口令登录」开关（迁移 0063）同样是布尔（照 `totp_login_enabled` 的形状）。
+  // `'true'` / `1` / `null` 都是「看起来像布尔但不是」⇒ 当场 400 并点名 field。
+  if (Object.hasOwn(updates, 'password_login_enabled') && typeof updates.password_login_enabled !== 'boolean') {
+    throw new AdminError('validation_failed', 'password_login_enabled 必须是布尔值', { en: 'password_login_enabled must be a boolean', details: { field: 'password_login_enabled' } });
   }
   // issue #1163（迁移 0060）：「外网访问」开关同样是布尔（照上面 `file_upload_enabled` 的形状）。
   // `'true'` / `1` / `null` 都是「看起来像布尔但不是」，放进 PG 的 boolean 列会在驱动层报 22P02（人不话），
@@ -786,7 +814,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     nextLocale = norm.value;
   }
   // 两条交叉防护（都在写库之前）：开了开关却没邮箱 / 清空邮箱却还开着开关 ⇒ 都会让人**登不进去**
-  // （`chooseSecondFactor` 走 `email_not_registered` 那条 409）。这里拒绝保存，而不是让它在登录时才炸。
+  // （开了开关却没邮箱时 `email_code` 在合取模型下不算有效因素）。这里拒绝保存，而不是让它在登录时才炸。
   // #986 片 A3（第三方评审 MERGE_NO 必修）：updateUser 过去完全不在事务里——SELECT 与 UPDATE 之间没有
   // BEGIN/COMMIT，审计又走 `recordAdminAudit` 的 `.catch(() => {})` ⇒ 审计失败时用户已改、账缺失；并发
   // PATCH 下 SELECT 到的旧值会过期（`from === to` 还会把真实变化滤成不记）。现按类 1 形状重做：
@@ -820,6 +848,8 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     // before 与本事务即将改的行一致 ⇒ changes 的 from 不再过期（评审必修的第一半）。
     const existing = await client.query(
       `SELECT id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled,
+              password_login_enabled, must_change_password,
+              (NULLIF(totp_secret, '') IS NOT NULL) AS has_totp_enrollment,
               internet_access_enabled,
               role, fde_name, status, locale FROM users WHERE id = $1 FOR UPDATE`,
       [userId],
@@ -884,6 +914,9 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     if (Object.hasOwn(updates, 'mail_otp_enabled')) setField('mail_otp_enabled', updates.mail_otp_enabled);
     if (Object.hasOwn(updates, 'file_upload_enabled')) setField('file_upload_enabled', updates.file_upload_enabled);
     if (Object.hasOwn(updates, 'totp_login_enabled')) setField('totp_login_enabled', updates.totp_login_enabled);
+    // issue #1214 片 1c：`password_login_enabled` 走同一个 setField ⇒ `admin.user_updated` 的 changes
+    // 自动带上它的 `{from, to}`（current 里已读到锁内旧值）。
+    if (Object.hasOwn(updates, 'password_login_enabled')) setField('password_login_enabled', updates.password_login_enabled);
     if (Object.hasOwn(updates, 'internet_access_enabled')) setField('internet_access_enabled', updates.internet_access_enabled);
     if (Object.hasOwn(updates, 'locale')) setField('locale', nextLocale);
     if (Object.hasOwn(updates, 'role')) setField('role', updates.role);
@@ -894,6 +927,76 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
       auditAfter.status = updates.status; // 与 setField 同口径（status 走原始 push，不经 setField）
       assignments.push(`disabled_at = CASE WHEN $${params.length} = 'disabled' THEN now() ELSE NULL END`);
     }
+
+    // issue #1214 片 1c（三开关「合取」模型的管理台写侧）：**有效因素集合不能为空**。
+    // 登录侧（片 1b）对「一个方式都过不了」的死配置是拒登；管理台如果照样让它存进库，
+    // 管理员就等于把账号锁死在外面。这里拿**锁内 `current` + 本次 updates** 算出写入后的
+    // 有效值，交给与登录**同一纯函数** `requiredFactors` 判（不另写一份判据，避免两处漂移）。
+    const nextPasswordLoginEnabled = Object.hasOwn(updates, 'password_login_enabled')
+      ? updates.password_login_enabled
+      : current.password_login_enabled !== false;
+    const nextTotpLoginEnabled = Object.hasOwn(updates, 'totp_login_enabled')
+      ? updates.totp_login_enabled
+      : current.totp_login_enabled !== false;
+    const nextMailOtpEnabled = Object.hasOwn(updates, 'mail_otp_enabled')
+      ? updates.mail_otp_enabled
+      : Boolean(current.mail_otp_enabled);
+    // 有效邮箱口径与上面 `mail_otp_enabled × email` 交叉防护完全一致。
+    const nextEmail = Object.hasOwn(updates, 'email') ? trimmedEmail : (current.email ?? null);
+    // `must_change_password === true` 时不许关口令登录：管理员刚重置过口令（`resetUserPassword` 会同时
+    // 置 `must_change_password = true` 与 `password_login_enabled = true`），此时把口令认证关掉会造出
+    // 「既不能免口令登录、也不能改密」的账号。
+    if (Object.hasOwn(updates, 'password_login_enabled') && updates.password_login_enabled === false
+        && current.must_change_password === true) {
+      throw new AdminError('validation_failed', '该账号必须先修改口令，在此之前不能关闭口令登录',
+        { en: 'this account must change its password first, so password login cannot be turned off yet',
+          details: { field: 'password_login_enabled' } });
+    }
+    const nextFactors = requiredFactors({
+      passwordLoginEnabled: nextPasswordLoginEnabled,
+      hasTotpEnrollment: current.has_totp_enrollment === true,
+      totpLoginEnabled: nextTotpLoginEnabled,
+      mailOtpEnabled: nextMailOtpEnabled,
+      email: nextEmail,
+    }).factors;
+    if (nextFactors.length === 0) {
+      // `details.field` 指到「本次关掉的那一位」（真正触发的那一格），都没关（例如只清了邮箱）则回落到
+      // `password_login_enabled`（合取模型的默认落点）。
+      const turnedOff = ['password_login_enabled', 'totp_login_enabled', 'mail_otp_enabled']
+        .find((k) => Object.hasOwn(updates, k) && updates[k] === false && current[k] !== false);
+      throw new AdminError('validation_failed', '至少要保留一种登录认证方式（口令 / 邮件验证码 / TOTP）',
+        { en: 'at least one login method (password / email code / TOTP) must remain enabled',
+          details: { field: turnedOff ?? 'password_login_enabled' } });
+    }
+    // issue #1219 片 3a-2（C-2）：判据由「三个开关任一真的改了值」收敛成「**有效因素集合**变了」
+    // （同一个 UPDATE 里裸推 `auth_policy_epoch`，不进 `auditAfter`：它不是用户可见字段、不属审计 changes）。
+    //   · before = 锁内 `current` 的运行时事实（与登录侧算 `requiredFactors` 的输入同口径：开关「没被关」
+    //     就是开/勾，邮箱为空串/NULL 一律算未登记）；
+    //   · after  = 本次写入后的值（`updates` 优先，没写就用 `current`）。
+    //   bump 条件：① 集合成员不同；② 成员看着一样但 `email_code` 在 before/after **任一侧**有效且邮箱身份
+    //   变了（换了信箱就是在换投递目标，在飞挂起登录里算出的旧 required 不能继续用）。
+    // 写回同值 / 只改 display_name 等别的字段 ⇒ 集合不变 ⇒ 不 bump。**不动 `auth_epoch`**——改登录策略
+    // 不吊销已签会话（与既有 `totp_login_enabled` 口径一致）。
+    const beforeEmail = current.email ?? null;
+    const beforeFactors = effectiveFactors({
+      passwordLoginEnabled: current.password_login_enabled !== false,
+      hasTotpEnrollment: current.has_totp_enrollment === true,
+      totpLoginEnabled: current.totp_login_enabled !== false,
+      mailOtpEnabled: current.mail_otp_enabled === true,
+      email: beforeEmail,
+    });
+    const afterFactors = effectiveFactors({
+      passwordLoginEnabled: nextPasswordLoginEnabled,
+      hasTotpEnrollment: current.has_totp_enrollment === true,
+      totpLoginEnabled: nextTotpLoginEnabled,
+      mailOtpEnabled: nextMailOtpEnabled,
+      email: nextEmail,
+    });
+    const emailIdentityChanged = (beforeEmail ?? '') !== (nextEmail ?? '');
+    const policyChanged = factorKey(beforeFactors) !== factorKey(afterFactors)
+      || (emailIdentityChanged
+        && (beforeFactors.includes('email_code') || afterFactors.includes('email_code')));
+    if (policyChanged) assignments.push('auth_policy_epoch = auth_policy_epoch + 1');
 
     let result;
     // #648 B（判据来自 issue #648）：**最后一名 active admin 不能消失**。
@@ -953,7 +1056,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
         `WITH updated AS (
            UPDATE users SET ${assignments.join(', ')}
             WHERE id = $1 ${offboardingGuard} ${immutableGuard} ${lastAdminGuard}
-            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, internet_access_enabled, role, fde_name, auth_source, status, created_at, last_activity_at, locale,
+            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, password_login_enabled, internet_access_enabled, role, fde_name, auth_source, status, created_at, last_activity_at, locale,
                       (totp_secret IS NOT NULL) AS totp_enabled
          ), revoked AS (
            UPDATE login_sessions SET revoked_at = now()
@@ -1254,8 +1357,15 @@ export async function resetUserPassword(pool, userId, password, { actorId = null
   try {
     await client.query('BEGIN');
     // ① 换哈希 + 置首登改密旗标。
+    // issue #1214 片 1c：同一条 UPDATE 里同时 `password_login_enabled = true` 且 `auth_policy_epoch` +1。
+    // 为什么：重置口令的前提是「这个人还能用口令登进来改密」——若该账号已被设为免口令（片 1c 的开关），
+    // 重置后管理员给的新口令就永远用不上（`must_change_password` 变成一条无出口的锁）。策略版本号同事务
+    // 裸推（与登录侧 `login_pending.auth_policy_epoch` 闸同口径，改策略即失效在飞挂起登录）。
     result = await client.query(
-      `UPDATE users SET password_hash = $2, must_change_password = true WHERE id = $1 RETURNING id, login`,
+      `UPDATE users
+          SET password_hash = $2, must_change_password = true,
+              password_login_enabled = true, auth_policy_epoch = auth_policy_epoch + 1
+        WHERE id = $1 RETURNING id, login`,
       [userId, passwordHash],
     );
     if (!result.rows[0]) {
@@ -1405,10 +1515,16 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
   const totpSecret = totp.generateSecret(20);
   const result = await pool.query(
     `WITH target AS (
-       UPDATE users SET totp_secret = $2, last_totp_step = NULL
+       UPDATE users SET totp_secret = $2, last_totp_step = NULL,
+              -- issue #1214 评审返修 / #1219 片 3a-2：绑定 TOTP **可能改变有效因素集合**（totp_login_enabled
+              -- 为真时 totp 会被加进集合）⇒ 无条件**保守 bump**（这里只有一条 SQL、没有拿到行内开关，不判是否
+              -- 真的变了）。不 bump 就会留下一条已算出旧 required 的直通登录路径：会话被吊销了、
+              -- 条件插入仍命中 ⇒ 签出一枚绕过新生效 TOTP 要求的会话。同语句裸推（原子，不动 auth_epoch）。
+              auth_policy_epoch = auth_policy_epoch + 1
         WHERE id = $1
         RETURNING id, login, display_name, role, fde_name, auth_source, status, created_at, file_upload_enabled,
                   internet_access_enabled,
+                  password_login_enabled,
                   totp_login_enabled, last_activity_at,
                   (totp_secret IS NOT NULL) AS totp_enabled
      ), revoked AS (
@@ -1433,7 +1549,10 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
 export async function resetUserTotp(pool, userId, { actorId = null } = {}) {
   const result = await pool.query(
     `WITH target AS (
-       UPDATE users SET totp_secret = NULL, last_totp_step = NULL
+       UPDATE users SET totp_secret = NULL, last_totp_step = NULL,
+              -- issue #1214 评审返修 / #1219 片 3a-2：删种子同样**可能改变有效因素集合**（totp 退出）
+              -- ⇒ 与 enrollUserTotp 一样保守 bump（不判本行 totp_login_enabled，无条件推）。
+              auth_policy_epoch = auth_policy_epoch + 1
         WHERE id = $1 RETURNING id, login
      ), revoked AS (
        UPDATE login_sessions SET revoked_at = now()

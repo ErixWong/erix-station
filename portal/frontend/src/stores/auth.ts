@@ -3,8 +3,12 @@
 // 语义逐字段对照旧 portal/static/index.html 的 renderLogin()/boot()：
 //   ① 未注册 TOTP 且邮件通道未启用 → 密码直通建会话（响应含 user）；② 已注册 TOTP → pending_token 切第二步；
 //   ③ 错误展示取服务端 error.message；④ 登出后回到未登录态。
-// issue #449：② 的第二步现在有**两条通道**（`factor`）——`'totp'`（现状，一字不改）与 `'email'`（邮箱验证码，
-// portal.md §2.2/§2.3a/§2.3b）。两条通道共用同一枚 `pending_token`，故它的生命周期只由本 store 决定。
+// #1214 片 2a（新契约）：登录改成**合取多因素**——管理员勾了几项，登录就必须过几项。
+// 第一步 `POST /api/auth/login` 要么直通（`{status:'authenticated', user}` + cookie），要么回
+// `{status:'pending', pending_token, required, verified}`；`required`/`verified` 是后端的字面值
+// （`'password' | 'email_code' | 'totp'`），本 store 只照抄、不重排、不补项。
+// 旧的 `totp_required` / `email_code_required` / `second_factor_choice` 三个形状与「二选一通道」已删；
+// 第二步的 `login/totp` 与 `login/email-code` 都可能回 pending（还没过齐）或直接发会话。
 import { defineStore } from 'pinia';
 import { api, ApiError, toDisplayText } from '../api';
 import { seatAwareLanding } from '../lib/seat';
@@ -47,25 +51,24 @@ interface MeResponse {
   user: AuthUser;
 }
 
-/** #449：登录第二步走哪条通道（`null` = 还在第一步 / 已登录）。 */
-export type LoginSecondFactor = 'totp' | 'email';
+/**
+ * #1214：一次登录要过的因素（后端 `required` / `verified` 的字面值）。
+ * 顺序口径是 `['password', 'email_code', 'totp']`，但**本前端不自己排序**：`required` 原样照抄。
+ */
+export type LoginFactor = 'password' | 'email_code' | 'totp';
 
 interface LoginResponse {
+  /** `'authenticated'`（直通，已发会话）或 `'pending'`（还有因素没过齐）。 */
   status?: string;
   user?: AuthUser;
   pending_token?: string;
   expires_in?: number;
+  /** #1214 合取：本次登录**要求**过的因素（`required` 里每一项都过了才发会话）。 */
+  required?: string[];
+  /** #1214：已经过掉的因素（第一步的密码过了就含 `'password'`）。 */
+  verified?: string[];
   /** #449（§2.2）：`email_code_required` 带的脱敏收件人（`a***@e***.com`），只用于「发到哪个邮箱了」。 */
   email_hint?: string;
-  /**
-   * #449 二选一（§2.2）：`second_factor_choice` 给的可选通道（后端只发 `totp` / `email_code`）。
-   * SMTP 不可用时后端已经把它剪成 `['totp']`——前端**不得**自己补上邮箱入口。
-   */
-  methods?: string[];
-  /** #449 二选一：`false` = 码没发出去（邮件通道不可用），本次只能走 TOTP。 */
-  email_sent?: boolean;
-  /** #449 二选一：与 `email_sent:false` 同时出现的服务端旗标（口径以后端为准）。 */
-  email_unavailable?: boolean;
   /**
    * #449（2026-11-10）：邮箱验证码的有效期（秒）。登录页要写「N 分钟内有效」——
    * TTL 由后端 `EMAIL_CODE_TTL_SECONDS` 决定（默认 600s）⇒ **前端不许写死 10 分钟**。
@@ -73,15 +76,13 @@ interface LoginResponse {
    */
   email_code_ttl_seconds?: number;
   /**
-   * 工单 feat-261110-01（懒发信）：`true` = 邮箱档**可用，但码还没发**（第一步一封都不发）。
-   * 本 store **不读它做判据**：「还没发」本地就是 `emailSent === false`，而「不可用」仍是
-   * `email_sent === false || email_unavailable === true`——两边不能合三为一，否则邮箱档会在
-   * 第一步就被剥掉（就是本单要修的那个「二选一在界面上不存在」）。它存在的意义是让协议与日志可读。
+   * #1214：`true` = 邮件通道可用，但**第一步一封邮件都不发**（合取模型下懒发信是常态）。
+   * 本 store 不读它做判据：「手上有没有码」本地就是 `emailSent`，第一条码只由 resend 发出去。
    */
   email_deferred?: boolean;
   /**
-   * #255（§2.2/§2.3）：本次下发的会话是否受限。**两个发会话的分支都带**（直通与 TOTP 第二步），
-   * `totp_required` 中间响应与 401 失败响应都不带。后端保证「恒为布尔」，前端仍用 `=== true` 收口：
+   * #255（§2.2/§2.3）：本次下发的会话是否受限。**两个发会话的分支都带**（第一步直通与第二步过齐），
+   * `pending` 中间响应与 401 失败响应都不带。后端保证「恒为布尔」，前端仍用 `=== true` 收口：
    * 缺字段 ⇒ false ⇒ 不会把所有人误挡在门外（前后端缺省同为「不受限」）。
    */
   password_change_required?: boolean;
@@ -102,7 +103,6 @@ interface ResendEmailCodeResponse {
  */
 const EMAIL_LOGIN_ERROR_KEYS = {
   email_code_invalid: 'errors.emailCodeInvalid',
-  email_not_registered: 'errors.emailNotRegistered',
   email_send_failed: 'errors.emailSendFailed',
   pending_expired: 'errors.pendingExpired',
 } as const;
@@ -133,27 +133,6 @@ function isPendingExpired(err: unknown): boolean {
 /** #449：`503 email_send_failed`（发信失败，`retryable: true`，pending 不作废）。 */
 function isEmailSendFailed(err: unknown): boolean {
   return err instanceof ApiError && err.code === 'email_send_failed';
-}
-
-/**
- * #449：第一步发信失败（§2.2 的 `503 email_send_failed`）——`details` 里带着 `pending_token`，
- * 那是客户端**唯一**能拿到这枚令牌的时机（服务端已经把 pending 建好了，只是信没发出去）。
- * 收下它 ⇒ 用户点「重新发送」即可，**不必回去重输口令**。
- *
- * 没有 `pending_token` 时返回 `null`：没有令牌就进不了第二步，只能按普通错误展示。
- */
-function emailSendFailurePatch(
-  err: unknown,
-): { pendingToken: string; emailHint: string | null; ttlSeconds: number | null } | null {
-  if (!isEmailSendFailed(err)) return null;
-  const details = (err as ApiError).details ?? {};
-  const token = typeof details.pending_token === 'string' ? details.pending_token : '';
-  if (!token) return null;
-  return {
-    pendingToken: token,
-    emailHint: typeof details.email_hint === 'string' ? details.email_hint : null,
-    ttlSeconds: normalizeEmailCodeTtl(details.email_code_ttl_seconds),
-  };
 }
 
 /**
@@ -227,18 +206,15 @@ export const useAuthStore = defineStore('auth', {
     user: null as AuthUser | null,
     pendingToken: null as string | null,
     /**
-     * #449：第二步走哪条通道。**与 `pendingToken` 同生共死**——pending 只对签发它的那条通道有效
-     * （`/login/totp` 与 `/login/email-code` 是两个端点），所以所有清 pending 的地方都走 `resetPendingLogin()`。
+     * #1214 合取：本次登录**要求**过的因素（后端 `required` 原样照抄：`password` / `email_code` / `totp`）。
+     * 空 = 还在第一步 / 已登录。与 `pendingToken` 同生共死（都只在 `resetPendingLogin()` 里清）。
      */
-    factor: null as LoginSecondFactor | null,
+    required: [] as string[],
     /**
-     * #449 二选一：`second_factor_choice` 本次**真的提供**的通道（直接来自后端 `methods`，已映射成
-     * 本地的 `'totp' | 'email'`）。非空 = 第二步可以互切；空 = 单一通道（`totp_required` /
-     * `email_code_required`，现状形态）。与 `pendingToken` 同生共死（切换不换令牌，但换人整组作废）。
+     * #1214：已经过掉的因素（后端 `verified` 原样照抄）。`required` 与它的差集就是「还缺什么」
+     * （见 `missingFactors`）——**不自己在本地猜**已过项。
      */
-    choiceMethods: [] as LoginSecondFactor[],
-    /** #449 二选一：邮件通道不可用（`email_sent:false`）⇒ 第二步只给 TOTP + 一句说明。 */
-    emailUnavailable: false,
+    verified: [] as string[],
     /** #449：脱敏收件人（`email_hint`），只用于「验证码发到哪个邮箱了」。 */
     emailHint: null as string | null,
     /**
@@ -247,13 +223,13 @@ export const useAuthStore = defineStore('auth', {
      */
     emailCodeTtlSeconds: null as number | null,
     /**
-     * 工单 feat-261110-01：**手上到底有一枚发出去的码没有**。懒发信之后这事必须本地记着：
-     * 第一步不再发信 ⇒ 切到邮箱档那一刻才发第一封；而已经发过就不该因为反复切档反复寄信。
-     * 置 `true` 的三条路：`email_code_required`（第一步就发了）、resend 成功、`email_send_failed`
-     * 的 patch 路径（用户已有码或可立刻重试，保持 #449 既有行为）。与 `pendingToken` 同生共死。
+     * #1214：**手上到底有一枚发出去的码没有**。合取模型下第一步一封都不发 ⇒ 第一条码只由
+     * 「发送验证码」（`resendEmailCode`）发出去；已经发过就不再重复寄。
+     * 置 `true` 的两条路：resend 成功、`email_send_failed` 的 patch 路径（用户已有码或可立即重试）。
+     * 与 `pendingToken` 同生共死。
      */
     emailSent: false,
-    /** 懒发信/重发**正在请求中**：UI 据此禁用输入框与 switch，`requestEmailCode()` 据此不重入。 */
+    /** 发信**正在请求中**：UI 据此禁用按钮，`requestEmailCode()` 据此不重入。 */
     emailSending: false,
     /** #449：发信失败（503 `email_send_failed`）——UI 把按钮换成「重新发送」，且不受冷却限制（服务端此时还没有码行）。 */
     sendFailed: false,
@@ -292,6 +268,16 @@ export const useAuthStore = defineStore('auth', {
     passwordChangeRequired: false,
     changePasswordError: null as ChangePasswordError | null,
   }),
+  getters: {
+    /**
+     * #1214 合取：`required` 里**还没过**的因素（顺序沿用后端 `required`）。
+     * 空数组 = 没有没过的（或根本不在 pending 态）——**不自己补项、不自己排序**。
+     */
+    missingFactors(state): string[] {
+      if (!state.pendingToken) return [];
+      return state.required.filter((f) => !state.verified.includes(f));
+    },
+  },
   actions: {
     /** boot() 等价：GET /api/me；401/403 → 保持未登录（守卫跳 /login）。 */
     async ensureMe() {
@@ -375,10 +361,14 @@ export const useAuthStore = defineStore('auth', {
     },
 
     /**
-     * 第一步：login + password（§2.2 的五种响应）。
-     * ① 直通 → user；② `totp_required` → 第二步（factor='totp'）；③ `email_code_required` → 第二步
-     * （factor='email'）；④ `second_factor_choice` → 第二步（默认 TOTP，可切邮箱码）；
-     * ⑤ `409 email_not_registered` / `503 email_send_failed` 走 catch。
+     * 第一步（#1214 合取模型）：`{login, password?}`。
+     * - `password` 缺省/空串 ⇒ **免口令路径**——本 store 只是把空串**照发**，判据全在服务端
+     *   （仅用户面 host 生效；管理台 host / 未知 host / 未配 portalPublicBaseUrl / 受限账号 ⇒ 401）；
+     * - 直通（`required` 恰为 `['password']`）⇒ 响应带 `user` + cookie，这里直接建会话；
+     * - 其余 ⇒ `{status:'pending', pending_token, required, verified}`，落进 pending 态；
+     * - 第一步**一封邮件都不发**（懒发信）⇒ `emailSent` 保持 false，第一条码由「发送验证码」发。
+     * 错误码（`401 invalid_credentials` / `429 rate_limited` / `503 email_channel_unavailable` /
+     * `400 validation_failed` / `503 kdf_busy`）一律走 `loginErrorText`（服务端 message 为真相）。
      */
     async login(login: string, password: string) {
       this.loading = true;
@@ -390,120 +380,100 @@ export const useAuthStore = defineStore('auth', {
           method: 'POST',
           body: JSON.stringify({ login: login.trim(), password }),
         });
-        if (data.user) {
-          this.user = data.user;
-          this.resetPendingLogin();
-          // #255：cookie 落下的这一刻就知道受限（§2.2），不等「先碰一个 403 再猜」。
-          this.passwordChangeRequired = data.password_change_required === true;
-          applyAccountLocale(data.user); // #828：登录成功即应用账号语言（null ⇒ 不动）
-          void this.flushPendingLocale(); // #828：登录建会话后补发未就绪时被丢弃的语言回写（若有）
-        } else if (data.status === 'email_code_required') {
-          // #449（§2.2）：邮箱验证码第二步。本响应**不带**受限旗标（还没会话，§2.3a 的成功响应才带）。
-          this.pendingToken = data.pending_token ?? null;
-          this.factor = 'email';
-          this.emailHint = data.email_hint ?? null;
-          this.emailCodeTtlSeconds = normalizeEmailCodeTtl(data.email_code_ttl_seconds);
-          // 懒发信**不改这一条**：邮件码是这个账号唯一的第二因素，第一步就发了信（后端 ⑱b 钉着）。
-          this.emailSent = true;
-          this.passwordChangeRequired = false;
-        } else if (data.status === 'second_factor_choice') {
-          // #449 二选一：TOTP 与邮箱码并存，**共用这一枚 pending_token**。默认停在 TOTP（两者中较强的
-          // 那条）；切到邮箱码只改 `factor`（见 `switchFactor`）：不重新登录、不重新发码。
-          this.pendingToken = data.pending_token ?? null;
-          this.emailHint = data.email_hint ?? null;
-          this.emailCodeTtlSeconds = normalizeEmailCodeTtl(data.email_code_ttl_seconds);
-          // `methods` 一律以服务端为准（SMTP 不可用时后端已经只给 `['totp']`）；未知值一律丢弃。
-          const offered = Array.isArray(data.methods) ? data.methods : [];
-          const wanted: LoginSecondFactor[] = [];
-          if (offered.includes('totp')) wanted.push('totp');
-          if (offered.includes('email_code')) wanted.push('email');
-          this.choiceMethods = wanted.length > 0 ? wanted : ['totp'];
-          this.emailUnavailable = data.email_sent === false || data.email_unavailable === true;
-          // 没真的发出码 ⇒ 不给邮箱入口（否则用户对着一个收不到信的输入框）。
-          if (this.emailUnavailable) this.choiceMethods = this.choiceMethods.filter((m) => m !== 'email');
-          // 懒发信（feat-261110-01）：新后端在这条路上**不带 `email_sent`**（只有 `email_deferred`）
-          // ⇒ `emailSent` 保持 false，等用户切到邮箱档才发第一封。
-          // 写成 `=== true` 而不是直接 false，是为了兼容「新前端 + 旧后端」（旧后端第一步真发了信，
-          // 那就别为一次切换白寄一封）；判据只认服务端真的说了「已发出」。
-          this.emailSent = data.email_sent === true;
-          this.factor = 'totp';
-          this.passwordChangeRequired = false;
+        if (data.status !== 'pending' && data.user) {
+          // 直通：`required` 恰为 `['password']`，会话已经随 cookie 发下来了。
+          this.adoptSession(data.user, data.password_change_required === true);
         } else {
-          // totp_required：进入第二步（旧版切 totpForm 显示）。本响应**不带**受限旗标（还没会话）。
-          this.pendingToken = data.pending_token ?? null;
-          this.factor = 'totp';
-          this.passwordChangeRequired = false;
+          // 其余一律是 pending（合取模型）：`required`/`verified` 原样收下，不发信、不猜。
+          this.adoptPending(data);
         }
       } catch (err) {
-        // #449：503 `email_send_failed` **不是致命错误**——服务端把 pending 建好了、只是信没发出去，
-        // `details` 里带着令牌 ⇒ 收下它直接进第二步（「重新发送」），用户不必重输口令。
-        const patch = emailSendFailurePatch(err);
-        if (patch) {
-          this.pendingToken = patch.pendingToken;
-          this.emailHint = patch.emailHint;
-          this.emailCodeTtlSeconds = patch.ttlSeconds;
-          this.factor = 'email';
-          this.sendFailed = true;
-          // 算「已经发过了」：这条路径的出口是用户主动点「重新发送」（#449 既有行为），
-          // 不是 `requestEmailCode()` 再偷发一封——否则 503 会直接变成第二个并发请求。
-          this.emailSent = true;
-          // 服务端此时**一条码行都没有**（§2.3b 的评审返修 ①）⇒ 没有冷却可言，重发不该被卡。
-          this.cooldownSeconds = 0;
-          this.error = i18n.global.t('errors.emailSendFailed');
-          return;
-        }
         this.error = loginErrorText(err);
       } finally {
         this.loading = false;
       }
     },
 
-    /** 第二步（TOTP，§2.3）：pending_token + code → 建会话。 */
+    /**
+     * #1214：一条登录响应**真的发到会话**时的唯一收口（第一步直通 / 第二步过齐，两条路共用）。
+     * pending 态与错误一并收摊（进了会话就不该留着上一个人的令牌）。
+     */
+    adoptSession(user: AuthUser, passwordChangeRequired: boolean) {
+      this.user = user;
+      this.resetPendingLogin();
+      // #255：cookie 落下的这一刻就知道受限（§2.2），不等「先碰一个 403 再猜」。
+      this.passwordChangeRequired = passwordChangeRequired === true;
+      applyAccountLocale(user); // #828：登录成功即应用账号语言（null ⇒ 不动）
+      void this.flushPendingLocale(); // #828：登录建会话后补发未就绪时被丢弃的语言回写（若有）
+    },
+
+    /**
+     * #1214：把一条 `pending` 响应落进 pending 态（第一步 / TOTP 第二步 / 邮箱码第二步，三条路共用）。
+     * `required` / `verified` **原样照抄**后端（不排序、不裁剪、不补项）；`email_*` 只在 `required`
+     * 含 `'email_code'` 时才有值。**不发信**：`emailSent` 保持原值（第一步过后恒为 false）。
+     */
+    adoptPending(data: LoginResponse) {
+      this.pendingToken = data.pending_token ?? this.pendingToken ?? null;
+      this.required = Array.isArray(data.required) ? data.required.filter((f) => typeof f === 'string') : [];
+      this.verified = Array.isArray(data.verified) ? data.verified.filter((f) => typeof f === 'string') : [];
+      this.emailHint = data.email_hint ?? null;
+      this.emailCodeTtlSeconds = normalizeEmailCodeTtl(data.email_code_ttl_seconds);
+      // 还没会话 ⇒ 受限旗标无从谈起（它是「这条会话」的属性，§2.2）。
+      this.passwordChangeRequired = false;
+    },
+
+    /**
+     * 第二步（TOTP，#1214）：`pending_token + code`。**两种成功形状**：
+     * ① 过齐了 ⇒ 发会话（`{password_change_required, user}` + cookie）⇒ `adoptSession`；
+     * ② 还没过齐（合取，还有别的因素没验）⇒ `200 {status:'pending', required, verified, …}` ⇒
+     *    `adoptPending`（**不算失败**：同一个 pending 接着补下一项）。
+     * 失败：`401 totp_invalid`（留在 pending 可重试）/ `401 pending_expired`（含策略变更 ⇒ 清 pending 回第一步）/
+     * `429 rate_limited`（`Retry-After` 落成冷却秒数）。
+     */
     async submitTotp(code: string) {
       this.loading = true;
       this.error = null;
       try {
-        const body = await api<MeResponse & LoginResponse>('/api/auth/login/totp', {
+        const body = await api<LoginResponse>('/api/auth/login/totp', {
           method: 'POST',
           body: JSON.stringify({ pending_token: this.pendingToken, code: code.trim() }),
         });
-        this.user = body.user;
-        this.resetPendingLogin();
-        // §2.3：第二步才是本分支真正发会话的地方 ⇒ 受限旗标在这里带出去（口径与 §2.2 一致）。
-        this.passwordChangeRequired = body.password_change_required === true;
-        applyAccountLocale(body.user); // #828：TOTP 第二步建会话后应用账号语言
-        void this.flushPendingLocale(); // #828：建会话后补发未就绪时被丢弃的语言回写（若有）
+        if (body.status !== 'pending' && body.user) {
+          this.adoptSession(body.user, body.password_change_required === true);
+        } else {
+          this.adoptPending(body);
+        }
       } catch (err) {
-        // #449：pending 过期/已用 ⇒ 第二步不可能再成功，回第一步（文案仍是服务端原文，TOTP 路径一字不改）。
         if (isPendingExpired(err)) this.resetPendingLogin();
-        this.error = err instanceof Error ? err.message : String(err);
+        else this.adoptRetryAfter(err);
+        this.error = loginErrorText(err);
       } finally {
         this.loading = false;
       }
     },
 
     /**
-     * 第二步（邮箱验证码，#449 §2.3a）：`pending_token + code` → 建会话（成功响应与 §2.3 逐字同口径）。
-     * 失败：`401 email_code_invalid`（码错/过期/次数用尽）⇒ **留在第二步**可重发；
-     * `401 pending_expired` ⇒ 清干净回第一步；`429 rate_limited` ⇒ `Retry-After` 落成可显示的秒数。
+     * 第二步（邮箱验证码，#1214）：`pending_token + code`，成功形状与 TOTP 逐字同口径
+     * （过齐 ⇒ 发会话；还没过齐 ⇒ `200 pending`，接着补下一项）。
+     * 失败：`401 email_code_invalid`（留在 pending 可重发）/ `401 pending_expired`（清干净回第一步）/
+     * `429 rate_limited`（`Retry-After` 落成可显示的秒数）。
      */
     async submitEmailCode(code: string) {
       this.loading = true;
       this.error = null;
       try {
-        const body = await api<MeResponse & LoginResponse>('/api/auth/login/email-code', {
+        const body = await api<LoginResponse>('/api/auth/login/email-code', {
           method: 'POST',
           body: JSON.stringify({ pending_token: this.pendingToken, code: code.trim() }),
         });
-        this.user = body.user;
-        this.resetPendingLogin();
-        // §2.3a：与 §2.3 同口径——第二步才是真正发会话的地方，受限旗标在这里带出去。
-        this.passwordChangeRequired = body.password_change_required === true;
-        applyAccountLocale(body.user); // #828：邮箱码第二步建会话后应用账号语言
-        void this.flushPendingLocale(); // #828：建会话后补发未就绪时被丢弃的语言回写（若有）
+        if (body.status !== 'pending' && body.user) {
+          this.adoptSession(body.user, body.password_change_required === true);
+        } else {
+          this.adoptPending(body);
+        }
       } catch (err) {
         if (isPendingExpired(err)) {
-          // pending 没了（过期/已消费）⇒ 第二步不可能再成功：清干净回第一步，并说清为什么。
+          // pending 没了（过期/已消费/策略变了）⇒ 第二步不可能再成功：清干净回第一步，并说清为什么。
           this.resetPendingLogin();
           this.error = i18n.global.t('errors.pendingExpired');
           return;
@@ -562,13 +532,13 @@ export const useAuthStore = defineStore('auth', {
     },
 
     /**
-     * 懒发信（工单 feat-261110-01）：**切到邮箱档那一刻**才发第一封码。
-     * 全部请求细节（冷却、`sendFailed`、pending 过期的收摊）都在既有的 `resendEmailCode()` 里，
-     * 本函数只加三件事：**不重入**（已发过 / 正在发 ⇒ 直接返回）、`emailSending` 给 UI 禁用用、
-     * 失败时**不**把 `factor` 强切回 TOTP（用户自己切，界面上有明确的错误文案）。
+     * 「发送验证码」（#1214）：**必须先有 pending**（第一步已经跑过）。
+     * 没 pending / 已经发过 / 正在发 ⇒ 空操作（不重入）——「没 pending 就先跑第一步」那一步是**视图**的事
+     * （它手上有口令与勾选，store 这里只有令牌）。
+     * 请求细节（冷却、`sendFailed`、pending 过期的收摊）全在 `resendEmailCode()` 里。
      */
     async requestEmailCode(): Promise<void> {
-      if (this.emailSent || this.emailSending) return;
+      if (!this.pendingToken || this.emailSent || this.emailSending) return;
       this.emailSending = true;
       try {
         await this.resendEmailCode();
@@ -594,38 +564,18 @@ export const useAuthStore = defineStore('auth', {
     },
 
     /**
-     * #449 二选一：在第二步的两条通道之间切换。**只改 `factor`**——`pendingToken` / `emailHint` /
-     * `cooldownSeconds` 一律不动：同一枚 pending 不需要重新登录，已经发出去的码也不因为切换而作废
-     * （要新码只能用户主动点「重发」）。单一通道（`choiceMethods` 为空）或本次没提供这条 ⇒ 空操作。
-     *
-     * 懒发信（feat-261110-01）：切到 `'email'` 且手上还没码 ⇒ 调一次 `requestEmailCode()`（第一封由这里发）。
-     * 切回 `'totp'` **绠不发信**（下面只在 `factor === 'email'` 时触发）；已在请求中也不重入。
-     * 不 `await`：切换的视觉反馈不依赖发信成败（发不出去也得让人看见表单与错误，而不是转圈）。
-     */
-    switchFactor(factor: LoginSecondFactor) {
-      if (!this.pendingToken || !this.choiceMethods.includes(factor) || this.factor === factor) return;
-      this.factor = factor;
-      this.error = null;
-      if (factor === 'email' && this.emailSent !== true && this.emailSending !== true) {
-        void this.requestEmailCode();
-      }
-    },
-
-    /**
-     * #449：清掉「第二步」的全部本地态。**pending 是一个人的凭证**（#428/#431 的纪律）——
+     * #1214：清掉「第二步」的全部本地态。**pending 是一个人的凭证**（#428/#431 的纪律）——
      * 换账号 / 登出 / 会话过期 / 回第一步 / 登录成功，五条路径都只走这里，不各清各的。
      */
     resetPendingLogin() {
       this.pendingToken = null;
-      this.factor = null;
+      this.required = [];
+      this.verified = [];
       this.emailHint = null;
       this.emailCodeTtlSeconds = null;
       this.sendFailed = false;
       this.cooldownSeconds = 0;
-      // #449 二选一：可选通道也是「上一个人」的态，跟着 pending 一起作废。
-      this.choiceMethods = [];
-      this.emailUnavailable = false;
-      // 懒发信：「手上有没有码」也是上一个人的账（新的一次登录必须从「还没发」重新开始）。
+      // 「手上有没有码」也是上一个人的账（新的一次登录必须从「还没发」重新开始）。
       this.emailSent = false;
       this.emailSending = false;
     },

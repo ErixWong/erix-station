@@ -52,33 +52,31 @@ export const zhCN = {
     title: 'FDE Station 登录',
     loginName: '登录名',
     password: '口令',
-    next: '下一步',
+    submit: '登录',
+    submitting: '登录中…',
+    // #1214 片 2a（合取多因素）：一张卡、三种认证方式并排多选——管理员勾了几项，登录就必须过几项。
+    // 口径：名字只说方式本身，不承诺强度；「密码认证」在管理台入口固定勾上且禁用。
+    methodsLabel: '登录认证方式',
+    methodPassword: '密码认证',
+    methodEmailCode: '邮箱验证码',
+    methodTotp: '验证器（TOTP）',
+    // pending 建立后口令块锁住（只补码，不重输口令）时的说明。
+    passwordVerified: '口令已通过验证，不用再输一遍。',
+    // 还没过齐时那句提示：`{factors}` 是仍缺的因素名（用 ` / ` 连接，见 LoginView.factorLabel）。
+    stillRequired: '还需：{factors}',
     totpHint: '输入认证器 6 位码（本地账号两步登录）。',
     totpLabel: 'TOTP',
-    totpSubmit: '验证并登录',
-    backToLogin: '← 返回重新登录',
-    // issue #449：第二步的另一条通道——邮箱验证码（portal.md §2.2/§2.3a/§2.3b）。
-    // 措辞口径：只说「第二因素（邮箱验证码）」，**不写**「双因素强认证 / 防钓鱼」（前端不替后端承诺强度）。
-    emailStepTitle: '输入邮箱验证码',
-    emailStepHint: '验证码已发送到 {email}（第二因素）。没收到可以重发。',
+    // 合取模型下第一步一封邮件都不发 ⇒ 第一封由「发送验证码」发出去（`emailSend`）。
+    emailStepHint: '验证码已发送到 {email}。没收到可以重发。',
     emailCodeLabel: '验证码',
     // 2026-11-10 用户要求「10 分钟有效这个写到 web 页面上」：分钟数来自服务端 `email_code_ttl_seconds`
     // （`EMAIL_CODE_TTL_SECONDS` 可覆盖），**前端不写死 10**；服务端没给 ⇒ 整句不渲染。
     emailCodeTtl: '验证码 {minutes} 分钟内有效。',
-    emailCodeSubmit: '验证并登录',
+    emailSend: '发送验证码',
     emailResend: '重发验证码',
     emailResendIn: '{seconds} 秒后可重发',
     emailResendFailed: '重新发送',
-    emailBackToPassword: '← 返回上一步',
-    // issue #449 二选一（`second_factor_choice`）：TOTP 与邮箱码并存时的入口，与降级说明。
-    // 工单 feat-261110-01：旧的两行小字链接（useEmailCode / useTotp）已删，由下面的**两档 switch** 取代。
-    // 口径：档名只说通道本身，不承诺强度；「已发到哪邮箱」直接复用上面的 emailStepHint，不另造近义键。
-    factorSwitchLabel: '第二因素方式',
-    factorTotp: '验证器应用',
-    factorEmail: '邮箱验证码',
-    // 懒发信（feat-261110-01）：切到邮箱档才发第一封，这段等待期输入框是禁用的，得说清在干什么。
     emailSending: '正在发送验证码…',
-    emailChannelUnavailable: '邮件通道当前不可用，请使用验证器应用。',
   },
   // 工单 feat-261211-05（issue #1034）：「忘记口令」两步重设（stores/passwordReset.ts + 登录卡内面板）。
   // ⚠ 防枚举红线：`/api/auth/password-reset/request` **恒 200**（账号不存在 / 停用 / 没绑邮箱 / 发信失败
@@ -2008,27 +2006,36 @@ export const zhCN = {
     // FDE 用户区（AdminView #fdeSection）
     fde: {
     mailOtpSection: '邮件验证码',
-    mailOtpHint: '为该用户启用邮箱验证码作为第二因素。这是按用户的开关，与 TOTP 并列；邮件通道（SMTP）只决定「能不能发信」。',
+    // issue #1214 片 2b：三种方式（密码认证 / 验证码认证 / TOTP 认证）**并列多选**，口径从「二选一」
+    // 改成**合取**——勾选的每一项都必须通过。旧的「作为 TOTP 的替代方式」与审计口径 `email_code_alt`
+    // 已随合取模型退场（不再有「较弱的那一条」）。
+    mailOtpHint: '为该用户启用邮箱验证码。这是按用户的开关，与密码认证、TOTP 认证并列：勾选的每一项都必须通过。邮件通道（SMTP）只决定「能不能发信」。',
     mailOtpEnabledLabel: '登录时要求邮箱验证码',
-    mailOtpEnabledHint: '关闭时该用户只用口令登录（没有第二因素）。',
-    // #449 二选一（`second_factor_choice`）：已绑 TOTP 的账号不再「本开关不生效」，而是多一条可走的路；
-    // 审计口径（较弱的那一条记 `email_code_alt`）必须写在这里，运维才不会以为开了就是强二因素。
-    mailOtpEnabledLabelAlt: '邮件验证码（作为 TOTP 的替代方式）',
-    mailOtpAltHint: '该账号已启用 TOTP。打开后，登录时可用 TOTP 或邮箱验证码任一通过；邮件码路径会在审计里记为 email_code_alt。',
+    mailOtpEnabledHint: '未勾选时登录流程不要求邮箱验证码；勾选后这一项必须通过。',
+    // 已绑 TOTP 的账号：合取模型下两项都要过（不再二选一），标签与说明跟着分叉。
+    mailOtpEnabledLabelAlt: '验证码认证（与 TOTP 同时勾选时两项都要通过）',
+    mailOtpAltHint: '该账号已绑定 TOTP。同时勾选验证码认证与 TOTP 认证时，登录必须两项都通过，不再是二选一。',
     mailOtpCurrentEmail: '验证码将发到：{email}',
     mailOtpNeedsEmail: '该用户还没有邮箱 —— 请先在「基本资料」里填写，否则无法启用。',
-    // 工单 feat-261110-03：「二次验证」改成两个勾选框 + 勾上才展开。
-    // 这一句是**两个都没勾**时的红字。口径不是「两个 checkbox 都没勾」而是「这个账号现在拿不出
-    // 第二因素」：`chooseSecondFactor` 的 `totpUsable` 还要看「绑没绑密钥」，所以上线迁移 0030 后
-    // 「未绑定但 `totp_login_enabled` 为默认 true」的存量账号也算没有第二因素，红字照旧要出现。
-    mailOtpSwitchWarning: '该账号将只用口令登录（没有第二因素）。',
+    // 工单 feat-261110-03：「二次验证」改成勾选框 + 勾上才展开；#1214 片 2b 改成「登录认证方式」三勾选。
+    // 这一句是「**只勾了密码认证**、没有任何可用第二因素」时的红字（**允许保存**）。
+    // 「可用」拄后端同口径：TOTP 要已绑密钥且勾上、邮箱码要有邮箱且勾上。
+    mailOtpSwitchWarning: '该账号只勾选了密码认证：登录时只用口令，没有第二因素。',
     // 勾选框行上的短标签（长句说明仍在折叠块里的 mailOtpEnabled* / mailOtpAlt 那几条）。
-    mailOtpCheckboxLabel: '邮件验证码',
-    totpLoginEnabledLabel: '验证器应用（TOTP）',
+    mailOtpCheckboxLabel: '验证码认证',
+    totpLoginEnabledLabel: 'TOTP 认证',
     totpEnrolledState: '已绑定',
     totpNotEnrolled: '未绑定',
-    saveMfaSettings: '保存二次验证设置',
-    mfaSettingsSaved: '二次验证设置已保存。',
+    // issue #1214 片 2b：勾选框行顶上的固定口径句（AND，不随账号状态分叉）。
+    loginMethodsAndNote: '勾选的每一项都必须通过。',
+    // 有效因素集合为空（密码认证未勾 + 没有可用第二因素）⇒ 与后端 `updateUser` 同口径：不许保存。
+    loginMethodsNoUsableFactor: '该账号没有任何可用的登录认证方式：密码认证未勾选，且没有可用的第二因素（已绑定并勾选的 TOTP 认证，或已有邮箱并勾选的验证码认证）。',
+    // 密码认证（新，迁移 0063）：合取模型下三个勾选之一。
+    passwordLoginSection: '密码认证',
+    passwordLoginHint: '登录时必须输入口令；取消勾选后该账号走免口令路径，其余被勾选的方式仍须全过。',
+    passwordLoginEnabledLabel: '密码认证',
+    saveMfaSettings: '保存登录认证方式',
+    mfaSettingsSaved: '登录认证方式已保存。',
     // 2026-11-09（#472 片 A）：per-user「文件上传」开关（迁移 0029 / docs/api/portal.md）。
     // 开关只决定「能不能传」，服务端 403 才是闸；界面把三态说清（开启 / 关闭 / 未知）。
     fileUploadSection: '文件上传',
@@ -2143,7 +2150,7 @@ export const zhCN = {
       editTabProfile: '资料',
       editTabSecurity: '安全',
       // feat-261110-02：TOTP 与邮件验证码从「安全」里搬出来单独一档。
-      editTabMfa: '二次验证',
+      editTabMfa: '登录认证方式',
       editTabLlm: 'LLM 与仓库',
       editTabPorts: '预览端口',
       editTabDanger: '危险操作',
@@ -2314,7 +2321,6 @@ export const zhCN = {
     // issue #449：邮箱验证码这条链路的错误码文案（码 → 可行动文案，映射见 stores/auth.ts 的
     // EMAIL_LOGIN_ERROR_KEYS）。只写「下一步做什么」；不承诺「重试必成功」，也不写强度口径。
     emailCodeInvalid: '验证码不对或已失效：可以点「重发验证码」换一枚，或返回上一步重新登录。',
-    emailNotRegistered: '当前账号未登记邮箱，收不到登录验证码：请联系管理员补录邮箱后再登录。',
     emailSendFailed: '验证码邮件这次没发出去：点「重新发送」再试一次，不用重新输入口令。',
     pendingExpired: '这次登录等待已过期：请重新输入登录名与口令。',
     // feat-261211-05（issue #1034）：`401 password_reset_code_invalid`（映射见 stores/passwordReset.ts）。

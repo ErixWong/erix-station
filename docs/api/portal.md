@@ -233,7 +233,6 @@ All non-2xx responses use a single shared envelope:
 | 400 | `preview_hostname_invalid`(#246 delivery ① introduced it, delivery ② keeps it): the FDE name cannot form a legal preview domain (the first label exceeds the DNS limit 63 ⇒ **budget 55**, `details.field='fde_name'`). Landpoints: opening an account (`admin.js createUser`) and the pre-check before pre-allocation (`portalloc.js`), and **delivery ②'s admin block change** (§4.7a)——**not downgraded to warn**, otherwise it only blows up at INSERT, when migration 0017's CHECK rejects it with a bare 23514 (the root of #202) | no |
 | 400 | besides `validation_failed`, the account-opening path may also return `preview_port_block_invalid` (the block start explicitly specified by the admin is misaligned/out of range/cannot fit N ports, `field='preview_block_start'`). When the number pool is exhausted it returns `preview_port_pool_exhausted` (a 500-class, with `used`/`total` counts)——an 800-segment pool, extremely hard to trigger [measured]. **delivery ②'s block-change endpoint does not surface `preview_port_block_invalid`**: the same invalidity on the browser side is always `validation_failed` (`details.field='block_start'`, §4.7a) | no |
 | 409 | `idempotency_conflict` | concurrent requests with the same `Idempotency-Key` did not converge (first-come, first-served)——the key's first execution is still in progress (the `in_progress` placeholder is < 5 minutes old), or this request's placeholder has been taken over by another owner (`claim_token` fencing mismatch, §1.4); retrying shortly gets the first execution's result | yes |
-| 409 | `email_not_registered`(#449)| **the mail channel is enabled, but this account has no email** ⇒ the second factor cannot be done (`users.email` is empty). `retryable: false`: retrying ten thousand times will not grow an email, and `message` states the way out directly: "contact an admin to add an email". **Key semantics: never silently fall back to password-only** (otherwise "second factor enabled" would be just a console illusion). Landpoints: the first step of §2.2 and the resend of §2.3b | no |
 | 409 | `mail_not_configured`(#449, admin-console slice)| **the mail channel is not enabled when testing sending** (no row in `mail_settings` / `transport='disabled'` / `MAIL_TRANSPORT=disabled` kill switch / the config is only half set ⇒ the read side is always `enabled:false`). `retryable: false`: retrying ten thousand times still cannot send, and `message` states the way out directly: "first configure SMTP in the admin console". The only landpoint is `POST /api/admin/mail/test` (§4.12)——the same state on the login path is **not an error** (it falls back to password-only normally as "no second factor", §2.2 branch ③)| no |
 | 409 | `llm_model_not_found`(#261014 slice B2, ticket `fix-261014-05b2`)| **send-message pre-check fail-fast**: `POST /api/sessions/:id/messages` finds, before creating a run, that "the `model_info.id` of some **configured slot** in the session owner's active LiteLLM binding cannot be found in the gateway's `/model/info`" (the model was deleted/rebuilt ⇒ **the id changed**). **Key difference from `llm_not_configured`: that one means "never configured at all"; this code means "it was configured, but that model no longer exists"**. `details` = `{slot, model_id}` (`slot` takes `main` / `embedding` / `vision`). **Chose 409 rather than 424**: the request itself is legal and authenticated; the failure cause is "the binding configuration and the gateway catalog's state contradict each other", in the same family as this endpoint's existing `409 llm_not_configured` / `409 run_in_progress` (424 Failed Dependency means "a prerequisite request the dependency relies on failed", but here there is no prerequisite request at all, and the whole §4.3 table has no 424 precedent). **It blocks only on the single exit that creates a run** (issue #905: both pre-checks were funneled from the http layer into `sessions.postMessage` ⇒ a person sending a message / a macro-task run / a read-only review run are all covered at once; the macro side cannot get the gateway singleton ⇒ it only passes the first hard block, and the second leans the same way as fail-open): on the heartbeat path the same criterion still only `warn`s (§9.5, `reason: 'unknown_model_id'`); **an unreachable gateway is always let through** (fail-open, so gateway jitter does not escalate into users being unable to send messages)| yes (after the admin fixes the config, an as-is retry can succeed; this pre-check has zero side effects and writes no idempotency ledger, so an `Idempotency-Key` retry re-claims, §1.4.**a blind immediate retry is still the same code**——there is only one fix: change the config) |
 | 400 | `tls_cert_invalid`(#456, §4.13)| **the uploaded certificate PEM cannot be parsed** (`new X509Certificate()` throws; empty string / non-PEM / truncated all count). `retryable:false`: retrying the same bytes ten thousand times is the same. `details` carries no PEM fragment | no |
@@ -313,36 +312,43 @@ All write-method endpoints that **read a JSON body** (`POST` / `PUT` / `DELETE`,
 
 **P1 uses local accounts**: passphrase hashing + the TOTP second factor (the same mechanism as the local channel of spec §7.1; the P1 skeleton provisionally uses Node's built-in `crypto.scrypt`, with the goal of argon2id and to migrate smoothly per §2.9.4; env §4 ⚠️ awaiting the decision-maker's confirmation: the OIDC provider facts are missing, OIDC integration is deferred to P2, at which point it follows spec §7.1 with JIT provisioning; **roles are still assigned locally by the platform**, not synced from claims (ruling `2026-11-30`)).
 
-- **Scope of two-step login (current state)**: local accounts with **TOTP enrolled** (`users.totp_secret` not NULL/empty string) go through two steps (§2.2 → §2.3); local accounts with **TOTP not enrolled** (`totp_secret` NULL or empty string)——**when the email channel is enabled, go through an email verification code** (§2.2 → §2.3a/§2.3b, issue #449), **when the email channel is not enabled, the passphrase pass-through creates a session** (§2.2 returns `authenticated` directly, no second step)——user decision 2026-09-22, implementation d605015. **TOTP is opt-in**: no account on the live deployment has enrolled TOTP, so the second factor is actually carried by the email-code layer (on the condition that the admin console configures `mail_settings` to `transport='smtp'`, §2.3a). Spec §7.1 "force TOTP" is a **design goal**, and here is a shipped deviation: account creation via the CLI (§2.9.1/§2.9.2) and `reset-totp` always issue a seed, so accounts created through the CLI are still forced two-step; the deviation only takes effect for accounts whose "seed is empty" (under the original semantics the second step would necessarily fail = the account is locked forever).
+- **How the login authentication methods are chosen (issue #1214)**: each local account has **three independently tickable** methods —— passphrase (`users.password_login_enabled`, migration `0063`, default `true`), email verification code (`users.mail_otp_enabled`, migration `0028`, default `false`, needs an email on record), and TOTP (`users.totp_login_enabled`, migration `0030`, default `true`, needs a bound key). **Conjunctive**: every ticked item must pass (§2.2). Turning the passphrase off (`password_login_enabled=false`) means **passwordless login** —— user face only, and only while at least one of the other two is ticked and workable right now. #449's "TOTP **or** the email code, pick one" (`status='second_factor_choice'`) is gone. **TOTP is still opt-in**: an account that has never bound a key has `totp_login_enabled` on but not workable, so it is not counted. Spec §7.1 "force TOTP" remains a **design goal**; account creation via the CLI (§2.9.1/§2.9.2) and `reset-totp` still issue a seed, so CLI-created accounts keep two steps.
 - The first admin is created locally by the deployment bootstrap (spec §7.1); **the TOTP seed is generated and issued by the bootstrap flow, not through the public API** (the P1 contract contains no registration endpoint; self-service reset of a forgotten passphrase has §2.3c since #1034, but **registration is still not open**).
 - After OIDC integration the login entry changes (redirect to SSO), but **the cookie, session semantics, and all the other endpoints in this document remain unchanged**——the frontend need not be aware.
 
 ### 2.2 `POST /api/auth/login`
 
-Step one: verify the passphrase. The response branches into five kinds according to "the selection rule for the second factor" (table below): `totp_required` (proceed to §2.3), `email_code_required` (proceed to §2.3a), **`second_factor_choice` (#449 pick-one-of-two: either §2.3 or §2.3a passes)**, `authenticated` (passphrase pass-through, creates a session and issues a cookie directly), or straight to `409 email_not_registered`.
+Step one (issue #1214): it verifies whatever can be verified right here (the passphrase, when the account asks for it) and decides **which login authentication methods this account must pass**. There are two kinds of success response: `authenticated` (every required factor is already satisfied ⇒ a session is created and a cookie issued straight away) or `pending` (some factors are still outstanding ⇒ proceed to §2.3 / §2.3a).
 
-#### The selection rule for the second factor (issue #449, implemented as a pure function `login-email-code.js#chooseSecondFactor`)
+#### The login authentication methods (issue #1214: three independent switches, conjunctive)
 
-Take the first branch that matches, in order (**the order itself is the contract**, do not swap it). There are **five branches** in total.
+Three **independently tickable** login authentication methods, one boolean column each on `users`:
 
-In the criteria, "whether TOTP is workable" = **a key has been bound** (`users.totp_secret IS NOT NULL`, the `totp_enabled` in the DTO) **and**
-**the administrator has not turned off "allow logging in with TOTP"** (`users.totp_login_enabled`, migration `0030`, default `true`).
-⚠ Before 2026-11-10 these two things were **the same bit**, so "keep the key but let login go only through the email code" simply could not be expressed in the UI
-(either rebind, or delete the key). Now they are split: **turning off `totp_login_enabled` does not clear the key**, it can be reopened at any time.
+| Method (`factors` value) | Column | Migration | Default | "workable" = counted this time |
+|---|---|---|---|---|
+| passphrase | `users.password_login_enabled` | `0063` | `true` | the switch is on |
+| email verification code | `users.mail_otp_enabled` | `0028` | `false` | the switch is on **and** `users.email` is non-empty |
+| TOTP | `users.totp_login_enabled` | `0030` | `true` | a key is bound (`users.totp_secret IS NOT NULL`, the DTO's `totp_enabled`) **and** the switch is on |
 
-| # | whether TOTP is workable (bound **and** allowed) | `users.mail_otp_enabled` (per-user switch, migration 0028) | `users.email` non-empty | result | description |
-|---|---|---|---|---|---|
-| ① | yes | yes | yes | `200 status='second_factor_choice'` | **new in #449**: either the TOTP **or** the email verification code passes. **Step one sends no mail** (lazy send, feat-261110-01): the first code is sent by calling §2.3b when the client switches to the email-code tab. Response shown below |
-| ② | yes | — | — | `200 status='totp_required'` | proceed to §2.3. **Includes "switch on but no email"**——never keep a person who has bound TOTP out the door just because the email is missing |
-| ③ | no | not `true` | — | `200 status='authenticated'` | passphrase pass-through (audit `method='password_direct_no_second_factor'`, end of §2.2). **Includes "bound TOTP but the administrator turned off both"**——the admin console shows a red-text warning, see end of §2.2 |
-| ④ | no | yes | yes | `200 status='email_code_required'` | issue an email verification code (§2.3a), **not logged in yet at this point**. **Includes "bound TOTP but only the email code is allowed"** (the key is kept as-is, login does not touch it). **A repeated passphrase step within the window (default 60s) ⇒ does not mint a new code and sends no mail again, reuses the code already sent** (#737: to keep a script that "retries when it can't get a session" from flooding; the response carries `email_reused:true` and `resend_after`, see the field table below)|
-| ⑤ | no | yes | no | `409 email_not_registered` | **never silently fall back to passphrase only**; `message` gives a way out, "please contact the administrator to add an email" |
+**Conjunction**: every ticked item must pass. There is no "TOTP **or** the email code, pick one" any more —— #449's `status='second_factor_choice'`, its `methods` / `email_sent` / `email_unavailable` fields, and the audit value `email_code_alt` are **all gone**.
 
-- ⚠ **① must be ordered before ②** (writing it backwards is exactly the dead switch this ticket fixes): after an account that has bound TOTP turns on `mail_otp_enabled`, the UI shows "enabled" yet not a single code is actually sent, and there is no hint either.
+The required set comes from a pure function `login-email-code.js#requiredFactors` ⇒ `{factors, passwordless}`; `factors` is in the **fixed order** `['password', 'email_code', 'totp']` (fixed so that the same account always gets the same JSON, in unit tests and audits alike).
 
-- Both "allowed" flags are **per-user**: `users.mail_otp_enabled` (migration 0028, default `false`) and `users.totp_login_enabled` (migration `0030`, default `true`). In the admin's user-edit → **two-factor** tab they are two **independent checkboxes** (both can be ticked, or neither; neither = only the passphrase remains, with a red-text warning in the UI). The global `mail_settings.transport` is only the SMTP connection configuration, **no longer a feature gate** (in the 2026-11-06 terms: otherwise "the administrator turned the switch on, the UI shows enabled, but in practice it always goes through the passphrase" would be an inevitable dead fiber). It only decides **whether the mail can go out at all**: ④ cannot go out ⇒ `503 email_channel_unavailable` (if the only second factor cannot go out, no one can proceed); ① under the two predictable conditions of **not enabled / send-rate-limited** degrades to TOTP only (**no error**, see the response below and §1.2), while "configured but cannot go out right now" cannot be seen at step one (lazy send does not try sending), deferred to when §2.3b sends the first mail and it surfaces as `503`. The fail-open in the terms of "read failure / kill switch" is at the end of §2.3a.
-- The passphrase pass-through when not enabled **is not silent**: the startup log prints one `level:'warn'` line (`[auth] email verification code disabled (mail settings unavailable or MAIL_TRANSPORT=disabled); accounts without TOTP log in with password only`), and the `method` of the successful-login audit is written as `password_direct_no_second_factor` (not the blanket `password_direct`)——"this layer did no second factor" can be found in both the log and the audit.
-- `details.method` of `auth.login_success` is a **four-value enum** (ops uses it to tell "which second factor was taken"): `password_direct_no_second_factor` (passphrase pass-through) / `totp` (TOTP passed) / `email_code` (email code passed and **the account has no** TOTP) / **`email_code_alt`** (new in #449: email code passed, but **the account also has TOTP** ⇒ the user deliberately took the weaker of the two). The OR semantics make "the second-factor strength = the weaker of the two", which is not a bug (it is the decision-maker's choice), but it **must be auditable**.
+- `password_login_enabled = false` ⇒ **passwordless login**: the passphrase is not asked for at all. Precondition: at least one of the other two is ticked **and** workable right now (TOTP bound, or an email on record); otherwise the effective factor set is empty (see the errors below).
+
+| ticked (and workable) | `required` | step one | step two |
+|---|---|---|---|
+| passphrase only | `["password"]` | `200 status='authenticated'` (pass-through, **already logged in**) | — |
+| passphrase + TOTP | `["password","totp"]` | `200 status='pending'`, `verified:["password"]` | §2.3 |
+| passphrase + email code | `["password","email_code"]` | `200 status='pending'`, `verified:["password"]` | §2.3a |
+| all three | `["password","email_code","totp"]` | `200 status='pending'`, `verified:["password"]` | both, in any order |
+| passwordless + TOTP | `["totp"]` | `200 status='pending'`, `verified:[]` | §2.3 |
+| passwordless + email code | `["email_code"]` | `200 status='pending'`, `verified:[]` | §2.3a |
+| passwordless + both | `["email_code","totp"]` | `200 status='pending'`, `verified:[]` | both, in any order |
+
+- Both "allowed" flags are **per-user**; the global `mail_settings.transport` is only the SMTP connection configuration, **not a feature gate**——it decides only **whether mail can go out at all**: when `required` contains `email_code` and the channel is unavailable right now, step one answers `503 email_channel_unavailable` and **never degrades** (dropping a required factor silently would let the user believe the second factor had passed).
+- **Existing accounts are not migrated**: `password_login_enabled` defaults to `true`, so "passphrase only" accounts behave exactly as before. ⚠ An existing account that has **both** `totp_login_enabled` and `mail_otp_enabled` ticked with an email on record changes from "pick one" to "**both** must pass" —— the admin console now says so on the tab.
+- **Lazy send**: step one sends **not a single mail** (the first code is sent by §2.3b when the client asks for it); the pending response carries `email_deferred: true` to say "the email path is available, the code has not been sent yet".
 
 Request:
 
@@ -350,19 +356,52 @@ Request:
 { "login": "alice", "password": "••••••••" }
 ```
 
-Response `200` (the passphrase is correct **and TOTP is enrolled**, proceed to step two; **not logged in yet at this point**):
+`password` **may be omitted or be the empty string** = the passwordless path (`password_login_enabled=false`); the two are the same thing, there is no third form.
+
+#### The passwordless path (issue #1214)
+
+When `password` is absent / empty, step one takes the passwordless path. It is allowed only when **all** of these hold; every single one of them failing answers the **same** `401 invalid_credentials` (as does a wrong passphrase) —— no reason is distinguished, no account can be enumerated:
+
+| Condition | Detail |
+|---|---|
+| the request is on the **user face host** | `requestHostname(req) === baseUrlHostname(config.portalPublicBaseUrl)`. No `portalPublicBaseUrl` configured / the admin console host / any other unknown host ⇒ `401 invalid_credentials`. **The admin console never offers the passwordless path** |
+| the account exists and is active | — |
+| `password_login_enabled = false` | the switch really is off |
+| `must_change_password ≠ true` | an account that owes a password change is **not** allowed through passwordlessly (403 is reachable only by a session; an account that has never had a passphrase must not get one here) |
+| the effective factor set is non-empty | at least one of TOTP / email code is ticked **and** workable right now |
+
+Also: the failure is **shape-identical** to the passphrase path and performs a **dummy KDF** so the timing cannot be told apart; it shares the very same rate-limit key `login:${ip}:${login.toLowerCase()}` of `loginLimiter`.
+
+Response `200` (**some factors still outstanding**: not logged in yet, **no cookie issued**):
 
 ```json
-{ "status": "totp_required", "pending_token": "pt_9f2c...", "expires_in": 120 }
+{
+  "status": "pending",
+  "pending_token": "pt_9f2c...",
+  "expires_in": 600,
+  "required": ["password", "email_code"],
+  "verified": ["password"],
+  "email_hint": "a***@e***.com",
+  "email_code_ttl_seconds": 600,
+  "email_deferred": true
+}
 ```
 
 | Field | Description |
 |---|---|
-| `pending_token` | a one-time, short-lived (default 120s, configurable via `PENDING_TOKEN_TTL_SECONDS`) pending token, usable only for `/api/auth/login/totp`; the server stores only its `sha256` |
+| `pending_token` | a one-time, short-lived pending token, usable only for §2.3 / §2.3a / §2.3b; the server stores only its `sha256` (`login_pending.token_hash`) |
+| `expires_in` | the actual validity of the token (seconds) = `max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)` when `required` contains `email_code` (default `600`), otherwise `PENDING_TOKEN_TTL_SECONDS` (default `120`). **Why not always 120**: the code is valid for 600s, a 120s token would make "the code has not expired yet but the token dies first" the norm |
+| `required` | **the factors that must all be passed for this login** (fixed order, see the table above). **The client must always take this array as the authority**; do not decide "which inputs to show" from the account's switches on its own |
+| `verified` | **the factors already passed under this pending token** (fixed order as well). Step one puts `["password"]` here when the passphrase was required, and `[]` on the passwordless path. §2.3 / §2.3a answer the merged result after each step |
+| `email_hint` | the masked recipient: the local part keeps its first character + `***`; the first domain label keeps its first character + `***`, the TLD and later labels stay as-is ⇒ `alice@example.com` → `a***@e***.com`. **Used only to confirm "which mailbox it was sent to"**, never the full address |
+| `email_code_ttl_seconds` | the validity of **the code** (seconds) = `EMAIL_CODE_TTL_SECONDS` (default `600`). **The client must not hardcode 10 minutes**; it is not the same number as `expires_in` (the validity of **the token**), do not substitute one for the other |
+| `email_deferred` | `true` = the email path is **available, but the code has not been sent yet** (the explicit signal of lazy send). The first mail is sent when the client calls §2.3b |
 
-> This response does **not carry** `password_change_required` (#255): at `totp_required` the user is not logged in yet and no cookie is issued, so there is no such thing as "the restricted session"; this bit is given in the success response of step two (§2.3).
+> **`email_hint` / `email_code_ttl_seconds` / `email_deferred` appear only when `required` contains `email_code`.** On a pending that does not ask for the email code the three keys are **absent** (absence is the shape of "no email step"), so a client cannot render a verification-code box for an account that will never send a code.
 
-Response `200` (**an account with TOTP not enrolled**: passphrase pass-through, **logged in at this point**):
+> This response does **not carry** `password_change_required` (#255): at `pending` the user is not logged in yet and no cookie has been issued, so there is no such thing as "the restricted session"; this bit is given in the success response of §2.3 / §2.3a.
+
+Response `200` (**every required factor is already satisfied**: pass-through, **logged in at this point**):
 
 ```json
 {
@@ -372,83 +411,11 @@ Response `200` (**an account with TOTP not enrolled**: passphrase pass-through, 
 }
 ```
 
-It also issues the session cookie (attributes in §2.5); **no `pending_token`**, there is no need (nor a way) to call `/api/auth/login/totp` again.
-
-Response `200` (**the passphrase is correct, TOTP not enrolled, the email channel is enabled, and the account has an email**: proceed to the email-code step two; **not logged in yet at this point**):
-
-```json
-{ "status": "email_code_required", "pending_token": "pt_9f2c...", "expires_in": 600, "email_hint": "a***@e***.com", "email_code_ttl_seconds": 600 }
-```
-
-The shape of **a repeated passphrase step within the window** for the same account (≤ `EMAIL_CODE_RESEND_COOLDOWN_SECONDS`, default 60s) (#737): **no new code is minted and no mail is sent**; the code of the one mail the user already has is attached to the `pending_token` newly created this time (copies `code_hash`; `expires_at` and `attempts` travel with the code, **they are not extended or refreshed by the new pending**):
-
-```json
-{ "status": "email_code_required", "pending_token": "pt_7ab4...", "expires_in": 600, "email_hint": "a***@e***.com", "email_code_ttl_seconds": 600, "email_reused": true, "resend_after": 60 }
-```
+It also issues the session cookie (attributes in §2.5); **no `pending_token`** —— there is nothing (nor any way) to call §2.3 / §2.3a for.
 
 | Field | Description |
 |---|---|
-| `pending_token` | a one-time pending token, usable only for §2.3a/§2.3b; the server stores only its `sha256` (`login_pending.token_hash`) |
-| `expires_in` | the actual validity of the token (seconds) = `max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)`, default `600`. **Why not just use 120**: the code is valid for 600s, a 120s token would make "the code has not expired yet but the token dies first" the norm, and this field would become a lie |
-| `email_hint` | the masked recipient: the local part keeps its first character + `***`; the first domain label keeps its first character + `***`, the TLD and later labels stay as-is ⇒ `alice@example.com` → `a***@e***.com`. **Used only to confirm "which mailbox it was sent to"**, does not contain the full address |
-| `email_code_ttl_seconds` | the validity of **the code** (seconds) = `EMAIL_CODE_TTL_SECONDS` (default `600`). The login page renders "the verification code is valid for N minutes" from it——**the client must not hardcode 10 minutes**; once the config changes that becomes a lie; it is not the same number as `expires_in` (the validity of **the token**), do not substitute one for the other |
-| `email_reused` | **optional**, appears only when `true` (#737): a repeated passphrase step within the window ⇒ **reuses the code already sent, sends no new mail this time** (the plaintext code in the old email still passes §2.3a on the new `pending_token`). **Absence = this time a mail really went out** (expressed by absence, in the same family of terms as `email_sent`/`email_deferred`); reuse does not consume the `email:<ip>` send-rate-limit quota |
-| `resend_after` | appears only alongside `email_reused: true`: the seconds until the next **true resend** (§2.3b) is allowed = `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` (default `60`); **same name, same meaning** as the `resend_after` in the §2.3b response |
-
-> This response likewise does **not carry** `password_change_required` (#255): no cookie has been issued yet, so there is no such thing as the restricted session; this bit is given in the success response of §2.3a.
-
-Response `200` (**#449 pick one of two: TOTP is enrolled + the switch is on + there is an email on record**, proceed to the optional step two; **not logged in yet at this point**):
-
-```json
-{
-  "status": "second_factor_choice",
-  "pending_token": "pt_9f2c...",
-  "expires_in": 600,
-  "methods": ["totp", "email_code"],
-  "email_hint": "a***@e***.com",
-  "email_deferred": true,
-  "email_code_ttl_seconds": 600
-}
-```
-
-> **Lazy send (ticket feat-261110-01, 2026-11-10)**: on this branch **step one sends not a single mail**.
-> The old behaviour was "send the moment the passphrase passes", so every login mailed a verification code nobody wanted (a user received 7 in two days).
-> Now the **first mail** of the code is sent out when the client **switches to the email-code tab** and calls the `resend` endpoint of §2.3b ——
-> That endpoint already supports "zero code rows under that pending ⇒ treat it as the first send, no 60s cooldown" (§2.3b),
-> so lazy send **adds no new endpoint**, and does not touch a single function of `login-email-code.js`.
-> People who take TOTP (the default tab) henceforth **receive not a single mail**.
-
-| Field | Description |
-|---|---|
-| `methods` | the channels that **really work** this time. Both available ⇒ `["totp", "email_code"]`; the email unavailable ⇒ `["totp"]`. **The client must always take this field as the authority**; do not add an email entry of your own |
-| `email_deferred` | `true` = the email path is **available, but the code has not been sent yet** (the explicit signal of lazy send). At this point the response **does not carry** the `email_sent` key: "not sent yet" is expressed by **absence**; do not write it as `email_sent: false` —— the latter means **"unavailable"** (the next row); if the two are conflated into one, the client will strip the email tab at step one (exactly the "pick one of two does not exist on the UI" this ticket fixes). When the user switches to the email tab, the client calls §2.3b to send the first mail |
-| `email_sent` | **appears only when the email channel is unavailable** (`false`): the database has **no** code row and nothing can be sent right now either, so this time only TOTP can be taken. The available branch (lazy send) **does not carry** this key |
-| `email_unavailable` | appears only when the email channel is unavailable (`true`), appearing together with `email_sent:false` / `methods:["totp"]`; may carry `notice` (a human-readable one-line explanation) |
-| `pending_token` / `expires_in` / `email_hint` / `email_code_ttl_seconds` | word-for-word in the terms of §2.2 `email_code_required`: `expires_in = max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)` (default 600); `email_code_ttl_seconds` is the TTL of **the code**; the two paths share this one token, and taking the shorter side would make the email code shorter than the TOTP window. The degraded response (`methods:["totp"]`) also carries `email_code_ttl_seconds` (the field is always there, so the client needs no second shape) |
-
-Three hard criteria:
-
-1. **The email must never block TOTP**. Step one does not try to send; it runs only two **non-consuming** pre-checks: `mailer.enabled !== true` (SMTP not configured /
-   the kill switch / reading the config failed) or the send rate limit of `email:<ip>` does not allow (`check()` does not count; the real counting still lives in §2.3b's
-   `recordFailure`). If either one hits ⇒ it is not `503`, not `500`, but `200` + `methods: ["totp"]` +
-   `email_sent: false` + `email_unavailable: true` (+ `notice`). TOTP is a strong factor that works offline; letting it lose to
-   SMTP jitter would be worse than it was before this ticket.
-   ```json
-   { "status": "second_factor_choice", "pending_token": "pt_9f2c...", "expires_in": 600,
-     "methods": ["totp"], "email_hint": "a***@e***.com", "email_sent": false, "email_unavailable": true,
-     "notice": "the email channel is unavailable right now, this time only the authenticator app (TOTP) is available" }
-   ```
-   ⚠ **The known cost of lazy send**: "SMTP is configured but cannot send right now" (upstream jitter, dead credentials) **cannot be seen at step one**
-   —— without trying to send there is no way to know, so that branch still offers both channels + `email_deferred`, and the failure is deferred until the user switches to the email tab
-   and calls for the first mail, where it surfaces as §2.3b's `503 email_send_failed` (`pending_token` is not invalidated; the client just switches back to
-   the "resend" path, and TOTP is unaffected throughout). This swaps "every login mails one" for "only after switching over do you learn it cannot send",
-   a conscious trade-off, not a regression.
-2. **No new token type is invented**: this `pending_token` can be consumed by **both** §2.3 (`/login/totp`) and §2.3a (`/login/email-code`). Whichever succeeds first establishes the session; `login_pending` is single-use, so after success the other path expires naturally (calling it again ⇒ `401 pending_expired`).
-3. The audit can tell which path was taken: TOTP succeeds ⇒ `method='totp'`; the email code succeeds and **the account has TOTP** ⇒ `method='email_code_alt'`; the email code succeeds with no TOTP (the ④ branch) ⇒ `method='email_code'` (the enum at the end of §2.2). **Lazy send adds no audit action at all**: step one has tried nothing, so it **writes no** send audit (writing a failure audit is a false entry); `auth.email_code_sent` / `auth.email_code_failed` are now produced by §2.3a and §2.3b (the audit table at the end of §2.3a).
-
-| Field | Description |
-|---|---|
-| `password_change_required` (#255, ticket `feat-261013-03`, purely additive) | `true` ⇒ the session issued this time is a **restricted session** (`users.must_change_password=true`: the passphrase was set on the user's behalf when the admin opened or reset the account, and has never passed through the person's own hands), and every `/api/*` outside the §2.11a allow-list gets `403 password_change_required` (§1.2). **The frontend should bounce the user to the change-password screen the moment it gets the cookie**, rather than hitting a 403 first and then guessing. `false` must also **appear** (always a boolean, do not skip it by relying on a default). Both branches that **issue a session** carry it (this branch and the step two of §2.3); the `totp_required` intermediate response and all failure responses (401) **do not carry it at all** —— a person who has no session yet cannot be called restricted, and sending it would instead leak "this account owes one password change" |
+| `password_change_required` (#255, ticket `feat-261013-03`, purely additive) | `true` ⇒ the session issued this time is a **restricted session** (`users.must_change_password=true`: the passphrase was set on the user's behalf when the admin opened or reset the account, and has never passed through the person's own hands), and every `/api/*` outside the §2.11a allow-list gets `403 password_change_required` (§1.2). **The frontend should bounce the user to the change-password screen the moment it gets the cookie**, rather than hitting a 403 first and then guessing. `false` must also **appear** (always a boolean, do not skip it by relying on a default). Every branch that **issues a session** carries it (this pass-through and the step two of §2.3 / §2.3a); the `pending` intermediate response and all failure responses (401) **do not carry it at all** —— a person who has no session yet cannot be called restricted, and sending it would instead leak "this account owes one password change" |
 
 Request constraints (S3): `Content-Type` must be `application/json` (otherwise `400 validation_failed`); `login` ≤ 128 and `password` ≤ 256 characters (otherwise `400 validation_failed`); a request body over the cap (default 64KiB, `Content-Length` or streamed bytes) → `413 payload_too_large` (the standard error envelope). `login` matching is **case-insensitive** (`ERIC` / `Eric` both hit `eric`, #1011): the normalization is done on the SQL side by `lower(login) = lower($1)`, and the database **keeps the original case of the input** (display fidelity; do not lowercase on the write side when storing).
 
@@ -456,17 +423,18 @@ Errors:
 
 | HTTP | code | Scenario |
 |---|---|---|
-| 401 | `invalid_credentials` | wrong login name or passphrase (**no distinction between the two**, prevents user enumeration) |
-| 409 | `email_not_registered` | the passphrase is correct, TOTP not enrolled, the email channel enabled, but the account **has no email on record** (§1.2 / the ⑤ branch of the §2.2 selection rule). **It does not fall back to the passphrase alone** |
-| 429 | `rate_limited` | consecutive failures for the same login / IP trigger the rate limit; the response carries the `Retry-After` header (seconds) |
-| 503 | `email_send_failed` | the ④ branch fails to send (SMTP timeout / rejected / the config cannot be read). `retryable: true`, `error.details` = `{pending_token, expires_in, email_hint, email_code_ttl_seconds}` (the very first response already fails and the client has never been given the token, so without it there is no way to "click retry"; `email_code_ttl_seconds` lets a client that received the token and went straight into step two still write out the validity period); `pending_token` is not invalidated, and **the database has no code row** ⇒ calling §2.3b to resend right away works (not bound by the 60s cooldown). ⚠ **#449 pick one of two (the ① branch) does not apply here**: there a failed send is not an error, it only degrades to TOTP only (`200`) |
-| 503 | `email_channel_unavailable` | the ④ branch: `mail_otp_enabled` is on but the email channel as a whole is unavailable (not configured / kill switch / cannot be read). **Never silently degrade to the passphrase** (otherwise the user believes the second factor passed, when in fact only the passphrase passed). Likewise **not applicable to the ① branch** (there it degrades to TOTP only and reports no error) |
+| 401 | `invalid_credentials` | wrong login name or passphrase (**no distinction between the two**, prevents user enumeration). **On the passwordless path this is also the answer to** "not the user-face host", "`password_login_enabled` is still `true`", "`must_change_password=true`", "no workable factor at all" —— the same code, the same shape, the same rate-limit key, plus a dummy KDF to level the timing |
+| 429 | `rate_limited` | consecutive failures for the same login / IP trigger the limit; the response carries the `Retry-After` header (seconds). The password and the passwordless path share the key `login:${ip}:${login.toLowerCase()}` |
+| 503 | `email_channel_unavailable` | `required` contains `email_code` but the email channel as a whole is unavailable right now (not configured / kill switch / cannot be read). **No degradation** (it does not quietly drop the email factor, nor answer `200` with a shorter `required`) |
+
+**Audit**: a successful login writes `auth.login_success` with `details = {login, factors, passwordless, at}` (the `fields` declared in `portal/shared/audit-actions.js`) —— `factors` is the set this login **required and passed** (`["password","totp"]` …), and `passwordless` is `true` when the passphrase was not among them. The old four-value `method` enum (`password_direct_no_second_factor` / `totp` / `email_code` / `email_code_alt`) is retired with the conjunctive model: "which way did this login go through" is now read off `factors`. A failed login still writes `auth.login_failed` without any `method`.
 
 ### 2.3 `POST /api/auth/login/totp`
 
 Step two: verify the TOTP; once it passes, issue the session.
 
-> **#449 pick one of two**: this endpoint also accepts the `pending_token` issued by §2.2 ① `second_factor_choice` (the very same token shared with §2.3a/§2.3b, consumed once). A success through this endpoint is always recorded as `method='totp'` (the current value is not changed, whether the token came from ② or from ①).
+
+> **Conjunctive steps (issue #1214)**: this endpoint takes any `pending_token` whose `required` contains `totp` —— including the passwordless path's `required:["totp"]` (no passphrase ever asked) and mixed sets such as `["password","email_code","totp"]`. The other endpoints of the same token are §2.3a / §2.3b; the token is consumed exactly once, and only when **every** required factor has passed. Each step runs in **one transaction**: verify → `recordVerifiedFactor` (atomically merge into `login_pending.verified_factors`, comma-separated, deduplicated inside the SQL) → recompute `required` from the current facts → call `consumePendingToken` only once everything has passed.
 
 Request:
 
@@ -491,17 +459,25 @@ Response `200`:
 
 At the same time the session cookie is issued (attributes in §2.5). `password_change_required` (#255) is in the terms of the §2.2 pass-through branch——**step two is where this branch really issues the session**, so the restricted flag must be carried out here (otherwise a restricted account that has enrolled TOTP could only find out that it owes a password change by "the first request returning 403"); the key set of `user` is word-for-word the same as in §2.2, and **does not change because this field was added**.
 
+**When the required factors are not all passed yet** the answer is not an error but one more `200` of the `pending` shape of §2.2 —— the same `pending_token` comes back (no `expires_in`: nothing was re-issued), with the merged `verified` and the freshly recomputed `required`:
+
+```json
+{ "status": "pending", "pending_token": "pt_9f2c...", "required": ["password", "email_code", "totp"], "verified": ["password", "totp"] }
+```
+
+This partial `200` likewise does **not carry** `password_change_required` (#255): it is still an intermediate response, no session has been issued. So a client never has to track "which step am I on" by itself: it reads `required` / `verified` off the response and renders the inputs for `required \ verified` (the `email_*` keys follow the §2.2 rule: present only when `required` contains `email_code`).
+
 Errors:
 
 | HTTP | code | Scenario |
 |---|---|---|
 | 401 | `totp_invalid` | the TOTP code is wrong |
-| 401 | `pending_expired` | `pending_token` expired / does not exist / already used → go through step one again |
+| 401 | `pending_expired` | `pending_token` expired / does not exist / already used → go through step one again. **Also covers "the policy version does not match"** (`login_pending.auth_policy_epoch ≠ users.auth_policy_epoch`, #1214): the admin changed the account's login authentication switches while this login was halfway through, so the `required` set this token was minted for is no longer today's truth ⇒ the token is refused and the person goes through step one again |
 | 429 | `rate_limited` | the rate limit for consecutive TOTP failures (carries `Retry-After`) |
 
 ### 2.3a `POST /api/auth/login/email-code` (issue #449: the email verification code as step two)
 
-The other path for step two: accounts that **have not enrolled TOTP and whose switch is on** (the ④ branch of the §2.2 second-factor selection rule) hand over the verification code here, and the session is issued once it passes. **This endpoint also accepts the `pending_token` issued by ① `second_factor_choice`** (#449 pick one of two: the two paths share this one token, consumed once ⇒ whichever succeeds first establishes the session, and the other one expires naturally); when this path is taken and **the account has TOTP**, the audit `method` records `email_code_alt`.
+The other step two, for the **email verification code**: any pending whose `required` contains `email_code` hands the code over here —— whether or not the passphrase was required as well, and whether or not TOTP is still outstanding. The session is issued once **every** factor has passed; if something is still outstanding the answer is the `200 pending` shape of §2.3 (same `pending_token`, merged `verified`, recomputed `required`). Each step runs in one transaction (verify → `recordVerifiedFactor` → recompute `required` → `consumePendingToken` only when everything has passed). The `method` of the `auth.email_code_verified` audit is **always `email_code`** —— `email_code_alt` is gone with #449's pick-one-of-two.
 
 Request:
 
@@ -530,9 +506,8 @@ The verification code and the attempt limits (decision 6, all configurable):
 | resend cooldown | 60s | `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` |
 | maximum resends per `pending_token` | 3 times | `EMAIL_CODE_MAX_RESENDS` |
 
-- **the mail itself is bilingual** (user request of 2026-11-10): the subject is `FDE Station 登录验证码 / Sign-in verification code`,
-  the body has one Chinese line + one English line (each language writes out the same code and the same validity period once), and the two safety notices at the end are bilingual as well.
-  Rationale: the recipient may not read Chinese, and the verification-code mail is the **only** source of credentials for logging in——not understanding it is the same as not receiving it.
+- **the mail itself is single-language** (issue #1031 part 1 **overturns** the 2026-11-10 「验证码邮件请使用双语」 request): one mail carries **one** language only——`emailCodeMessage(code, ttlSeconds, locale)` (`portal/src/http.js`) picks one complete template out of `EMAIL_CODE_TEMPLATES` (`zh-CN` / `en`); no Chinese+English mix-up (`zh-CN` has not a single English sentence, `en` not a single Han character).
+  Which language: **the account `locale` wins** (`resolveMailLocale({ userLocale, req })`, `portal/src/locale.js`)——once set it is authoritative (consistent across devices); only when it has never been set (`NULL` / empty string) is the request negotiated (`Accept-Language` / `locale` cookie), finally falling back to `DEFAULT_LOCALE`. A non-empty but unsupported account `locale` (e.g. `fr`) counts as **set wrong**, not as unset ⇒ it falls back to the default instead of letting the request header stand in for it.
   The number of minutes of validity is computed on the spot from `EMAIL_CODE_TTL_SECONDS` (default 600s ⇒ 10 minutes); the body and the response field `email_code_ttl_seconds` share the same source.
 - **only `sha256(code)` is stored** (`login_email_codes.code_hash`), never the plaintext; a successful verification is one atomic `UPDATE … WHERE consumed_at IS NULL AND expires_at > now AND code_hash = $h AND attempts < max_attempts … RETURNING id` ⇒ at most one success under concurrency / replay.
 - **a wrong code does not burn the `pending_token`**: it only does `attempts + 1` on that code (when the limit is reached the code is invalidated at the same time), the user can keep trying / resending; the `pending_token` itself is consumed only on success.
@@ -553,21 +528,20 @@ Errors:
 |---|---|---|
 | 400 | `validation_failed` | `pending_token` / `code` missing |
 | 401 | `email_code_invalid` | wrong code / the code does not exist / the code has expired / the attempts are used up——**the same code** (no distinction, prevents probing). The `message` of `too_many_attempts` spells out `请重新登录获取新验证码`, in English: log in again to get a new verification code |
-| 401 | `pending_expired` | `pending_token` expired / does not exist / **already consumed** (including "a replay of the same code": the successful attempt has already consumed the pending) → go through step one again |
+| 401 | `pending_expired` | `pending_token` expired / does not exist / **already consumed** (including "a replay of the same code": the successful attempt has already consumed the pending) / **the policy version does not match** (`login_pending.auth_policy_epoch ≠ users.auth_policy_epoch`, #1214) → go through step one again |
 | 429 | `rate_limited` | the account-level failure rate limit above (carries `Retry-After`) |
 
 **Where the SMTP configuration comes from (finalized by the decision-maker on 2026-11-04/05)**: the `mail_settings` single-row table (maintained by the admin console, with `GET/PUT` left to the next slice), read at runtime by `portal/src/mail-provider.js` and held in the cache for 60s. The passphrase is a **plaintext column** `smtp_password`——the target is an internal email relay and the passphrase is not high-value, in the same terms as the existing `git_hosts.admin_key` (migration 0011); if it is later switched to a public SMTP, an encrypted column is added then. **The API / audit / logs never return the passphrase in plaintext** (the admin console only exposes a `hasPassword` boolean, next slice).
 
-**fail-open, in the terms of (D3b)**: when `mail_settings` cannot be read (the migration was not run / DB flapping) or the configuration is incomplete (only half configured) ⇒ the email channel is treated as **not enabled** (one `level:'warn'` line), and login falls back to the ③ branch of §2.2 (passphrase only + audit `password_direct_no_second_factor`). **"Not configured", "`transport='disabled'`", and "the ops emergency stop" are normal states and raise no alarm** (review rework ④: otherwise the 60s cache emits one line of noise every time it expires). **Never fail-closed to "nobody can log in".** The ops emergency stop uses `MAIL_TRANSPORT=disabled`: when it is true, no mail is sent no matter how the DB is configured (the database is not read, and the cache is not consulted).
+**fail-open, in the terms of (D3b)**: when `mail_settings` cannot be read (the migration was not run / DB flapping) or the configuration is incomplete (only half configured) ⇒ the email channel is treated as **not enabled** (one `level:'warn'` line), then a login whose `required` contains `email_code` answers `503 email_channel_unavailable` (§2.2) —— the email factor is **not** quietly dropped and it does **not** fall back to passphrase-only. **"Not configured", "`transport='disabled'`", and "the ops emergency stop" are normal states and raise no alarm** (review rework ④: otherwise the 60s cache emits one line of noise every time it expires). **Never fail-closed to "nobody can log in"**: only the logins that actually require the email code get the 503, every other login is unaffected. The ops emergency stop uses `MAIL_TRANSPORT=disabled`: when it is true, no mail is sent no matter how the DB is configured (the database is not read, and the cache is not consulted).
 
 Audit (`audit_log`):
 
 | action | when | `details` |
 |---|---|---|
 | `auth.email_code_sent` | the code was sent | `{login, email_hint, code_hash_prefix, expires_at, resend_count?, at}`——`code_hash_prefix` is the **first 12 characters** of `sha256(code)`; **never the plaintext code** |
-| `auth.email_code_reused` | a repeated password step within the window (#737): the same account already has a code that is unconsumed and not expired ⇒ **no mail is sent**, and that code is attached to the newly created pending (insert a new row + retire the old one) | `{login, email_hint, code_hash_prefix, reused_from_code_id, expires_at, at}`——`code_hash_prefix` is from the same source as the `sent` row (it is the very same code); `reused_from_code_id` points to the retired old row; **never the plaintext code**. Reuse **does not write** `auth.email_code_sent` (writing it would be a false entry), and does not consume the `email:<ip>` send-rate limit either |
-| `auth.email_code_failed` | send failed (the `503` of the ④ branch of §2.2; a failed resend in §2.3b; **or** the downgrade of the ① pick-one-of-two branch, which reports no error and only returns `200`, additionally carrying `second_factor_choice: true`) | `{login, reason, at}`——`reason` is a summary of the SMTP error (without the body/passphrase). The ① branch downgrade is not "one mail was sent but did not succeed" but **it is judged at that moment that it cannot go out**, so `reason` is a channel fact: `email_channel_disabled` (SMTP not enabled / kill switch) or `rate_limited` (the `email:<ip>` pre-check does not allow it). The available path of the lazy send **writes no send audit at all** |
-| `auth.email_code_verified` | verification passed and a session was issued | `{login, method, at}`, `method` = `email_code` (the account has no TOTP, the ④ branch of §2.2) or **`email_code_alt`** (the account **also has TOTP**, and it took the weaker of the two in the ① branch, #449); at the same time there is also an `auth.login_success`, and **the `method` in both places is the same value** (one login, one value in the terms of it) |
+| `auth.email_code_failed` | the send failed (the first send / a resend of §2.3b). **Step one of §2.2 sends no mail and writes no send audit at all** (it has tried nothing, so writing a failure audit would be a false entry); the `503 email_channel_unavailable` of §2.2 is a channel fact and likewise writes no send audit | `{login, reason, at}`——`reason` is a summary of the SMTP error (without the body/passphrase) |
+| `auth.email_code_verified` | the verification code passed | `{login, method, at}`, and `method` is **always `email_code`** —— #449's `email_code_alt` ("the account also has TOTP and took the weaker of the two") is retired with the pick-one-of-two model, issue #1214. A session-creating login additionally writes `auth.login_success` (the two audit entries are paired) |
 | `auth.email_code_invalid` | ——**not written** | a wrong code is not recorded in the audit: this is an everyday retryable action, and writing it would only be flooded into noise by brute-force attempts; the failure count is held by the rate limiter |
 
 **The authentication epoch (`users.auth_epoch`, #1082 → #1087 review rework)**: the password reset and the three login steps (verify credentials / consume the pending / create the session) are **not in the same transaction**, so merely "revoking the existing sessions at reset time" cannot block the login that **has already passed credential verification but has not yet created a session**. The four points, in the terms of:
@@ -581,7 +555,7 @@ Audit (`audit_log`):
 
 ### 2.3b `POST /api/auth/login/email-code/resend` (issue #449: resend the verification code)
 
-**This endpoint also accepts the `pending_token` issued by the ① `second_factor_choice`** (#449 pick one of two), and from ticket feat-261110-01 onward **it also serves as the first send**: the pick-one-of-two branch sends no mail at step one, and the client calls this endpoint to send the first mail when the user **switches to the email-code tier** —— zero code rows in the DB ⇒ the `recordResend` "zero rows = first send" semantics, **the 60s cooldown does not apply** (lazy sending needs no new endpoint, and `login-email-code.js` is not changed either). Once a mail has been sent, repeatedly switching tiers does not repeatedly send mail (the client uses `emailSent` to prevent duplicates); the user actively clicking "resend" also goes through this endpoint, and only then is it a resend in the semantic sense (retire the old code + issue a new code + start the 60s cooldown).
+**This endpoint is the one and only send path for the login verification code (issue #1214)**: step one of §2.2 sends no mail at all (the pending response carries `email_deferred: true`), so the client calls this endpoint to send the **first** mail the moment the user asks for the code —— zero code rows under that `pending_token` ⇒ `recordResend`'s "zero rows = first send" semantics, **the 60s cooldown does not apply** (lazy sending needs no extra endpoint). Once a mail has gone out, switching boxes back and forth does not send again; only the user actively clicking "resend" is a resend in the semantic sense (retire the old code + issue a new code + start the 60s cooldown).
 
 Request:
 
@@ -601,6 +575,7 @@ Response `200`:
 | `resend_after` | the cooldown seconds until the next resend is allowed (`EMAIL_CODE_RESEND_COOLDOWN_SECONDS`) |
 | `email_code_ttl_seconds` | **the same value** as `expires_in`, only its name is unified with the two §2.2 login responses: the sign-in page's "verification code valid for N minutes" recognizes only this one field name, so there is no need to read two different names per endpoint |
 
+- **the precondition gate before any mail goes out (#1219 part 3a)**: three checks run before the cooldown is even looked at, and **all three** must hold —— ① the `pending_token` is valid **and** the account is still there and active (otherwise `401 pending_expired`); ② **the policy versions agree**, i.e. `login_pending.auth_policy_epoch = users.auth_policy_epoch` (the admin changed this account's effective factor set while this login was halfway through ⇒ that half-finished login was judged on old policy and must not be kept alive by a resend ⇒ `401 pending_expired`); ③ **the current effective factor set contains `email_code`** (`requiredFactors(...)`, the very same pure function as the login side: `mailOtpEnabled && has a mailbox`). This endpoint **never returns `409 email_not_registered`** any more (the code was removed with #1219 part 3a): "the account has no mailbox" is not a state a resend can be in —— an account without an email never has `email_code` in its required set, so it lands on ③ as `400 validation_failed`.
 - **a resend must issue a new code and retire the old one**: send the mail first, and only after it succeeds insert a new row (`resend_count = previous + 1`), then set `consumed_at = now` for the other unconsumed rows under the same `pending_token`. Verification only accepts "the latest unconsumed one", so the old code is necessarily rejected from this moment on. **When the send fails, neither a new code is inserted nor the old code retired** (the old code in the user's hand is still valid and can be retried immediately).
 - **the sending rate is counted per IP** (`email:<ip>`, default a 20-times / 15-minutes window, **sharing the same gate** as the first send of §2.3a): when it is treated as a mail amplifier, this is the first thing it hits.
 - **if there is not a single code row under this `pending_token` ⇒ treat it as "a retry of the first send"**: the cooldown is not checked, `resend_count` starts from 0, and a new code is sent directly (this is the mechanism by which "click retry" can succeed immediately after the `503 email_send_failed` of §2.2). The validity of `pending_token` is still judged by `findPendingUser` (invalid ⇒ `401 pending_expired`).
@@ -610,9 +585,8 @@ Errors:
 
 | HTTP | code | scenario |
 |---|---|---|
-| 400 | `validation_failed` | `pending_token` missing |
-| 401 | `pending_expired` | `pending_token` expired / does not exist / already consumed |
-| 409 | `email_not_registered` | the account has no email (the second factor cannot be done, ask an admin to add one) |
+| 400 | `validation_failed` | ① `pending_token` missing; ② **the current effective factor set does not contain `email_code`** (this login needs no email verification code —— e.g. the admin turned mail OTP off, cleared the account's mailbox, or turned the conjunction down to "passphrase only" while this login was halfway through). **No new error code**: the fix is to go through step one again, not to send another mail |
+| 401 | `pending_expired` | `pending_token` expired / does not exist / already consumed; **also: the account is gone or disabled, or the policy version does not match** (`login_pending.auth_policy_epoch ≠ users.auth_policy_epoch`, #1219 part 3a) —— what this pending was judged on is old policy ⇒ no resend can extend its life, go through step one again |
 | 429 | `rate_limited` | ① in the cooldown (`Retry-After` = the remaining cooldown seconds); ② the resend count is used up (`Retry-After` is still given, but the fix is to go through step one again); ③ the per-IP send-rate limit exceeded (20 times / 15 minutes, shared with the first send) |
 | 503 | `email_send_failed` | SMTP cannot send it out (`retryable: true`, can be retried as-is) |
 
@@ -6611,7 +6585,7 @@ Reactivation starts a new provisioning pass for the retained identity, including
 
 ### `PATCH /api/admin/users/:id`
 
-Accepts one or more of `display_name` (trimmed; blank falls back to `login`), `email` (may be changed and may be cleared; `null` / empty string = clear it), `mail_otp_enabled` (boolean; before it is turned on the account must already have an email address and the mail channel must be usable), `file_upload_enabled` (boolean, #472 slice A), `internet_access_enabled` (boolean, #1163 Milestone A: `users.internet_access_enabled`, migration `0060`, default `true` — a non-boolean ⇒ `400 validation_failed` + `details.field='internet_access_enabled'`, and it is **only** changeable here, see the paragraph below), `locale` (#828 P1: `'zh-CN'` / `'en'` / `null`, where `null` = clear = follow the browser; normalized through the same write-side allowlist, `db.js#normalizeUserLocale`, an invalid value ⇒ `400 validation_failed` + `details.field='locale'`. When `locale` actually changed, the audit writes one extra row `admin.user_locale_updated` whose value is the human-readable name (`null` is recorded as "follow the browser", never as the string `"null"`)), `role` (`fde` or `admin`), `fde_name` (valid FDE DNS label or `null`), and `status` (`active` or `disabled`). `login` is immutable. Empty updates, unknown fields, invalid values, or an invalid UUID return `400 validation_failed`; duplicate `fde_name` returns `409 fde_name_conflict`; a missing user returns `404 not_found`. Disabling sets `disabled_at` and atomically revokes every unrevoked login session; re-enabling clears `disabled_at`. One more **control bit** was added (it is not an updatable column): `confirm_last_admin` (#648, see the paragraph below).
+Accepts one or more of `display_name` (trimmed; blank falls back to `login`), `email` (may be changed and may be cleared; `null` / empty string = clear it), `mail_otp_enabled` (boolean; before it is turned on the account must already have an email address and the mail channel must be usable), `password_login_enabled` (boolean, #1214: `users.password_login_enabled`, migration `0063`, default `true`; `false` = this account logs in **without a passphrase** on the user face, §2.2), `file_upload_enabled` (boolean, #472 slice A), `internet_access_enabled` (boolean, #1163 Milestone A: `users.internet_access_enabled`, migration `0060`, default `true` — a non-boolean ⇒ `400 validation_failed` + `details.field='internet_access_enabled'`, and it is **only** changeable here, see the paragraph below), `locale` (#828 P1: `'zh-CN'` / `'en'` / `null`, where `null` = clear = follow the browser; normalized through the same write-side allowlist, `db.js#normalizeUserLocale`, an invalid value ⇒ `400 validation_failed` + `details.field='locale'`. When `locale` actually changed, the audit writes one extra row `admin.user_locale_updated` whose value is the human-readable name (`null` is recorded as "follow the browser", never as the string `"null"`)), `role` (`fde` or `admin`), `fde_name` (valid FDE DNS label or `null`), and `status` (`active` or `disabled`). `login` is immutable. Empty updates, unknown fields, invalid values, or an invalid UUID return `400 validation_failed`; duplicate `fde_name` returns `409 fde_name_conflict`; a missing user returns `404 not_found`. Disabling sets `disabled_at` and atomically revokes every unrevoked login session; re-enabling clears `disabled_at`. One more **control bit** was added (it is not an updatable column): `confirm_last_admin` (#648, see the paragraph below).
 
 **The seat name cannot be changed (#648 A)**: if this PATCH really means to change `fde_name` (`updates.fde_name` differs from the current value) and that user's seat is already **materialized** (a `containers` row or an `fde_networks` row exists) ⇒ `409 fde_name_immutable` + `details.field='fde_name'`, and **not a single cell is persisted**. Reason: `fde_name` is the identity of a physical seat——the redundant `containers.fde_name` column, `containers.container_name = fde-<name>`, `fde_networks.network_name = fde-<name>`, the home directory `userSpaceRoot/<fde_name>` and the docker container / network themselves are all pinned to the old name; an honest cascade would have to change docker plus the filesystem (runner/deploy territory), which this endpoint does not cross ⇒ **the rename is refused (a new seat must be created)**. The predicate shares the same SQL statement as the UPDATE (`UPDATE ... WHERE ... NOT EXISTS containers / fde_networks`), so concurrent requests cannot both get a rename through. When the seat is **not materialized** (no container and no network, e.g. not yet provisioned) the name is not bound to any physical resource yet ⇒ the change is allowed and the `fde_name_conflict` duplicate-check path is unchanged (the duplicate check runs ahead of this guardrail, so renaming onto someone else's name still reports `fde_name_conflict` first).
 
@@ -6626,6 +6600,8 @@ Accepts one or more of `display_name` (trimmed; blank falls back to `login`), `e
 **`file_upload_enabled` (#472 slice A, issue #472)**: a non-boolean (`'true'` / `1` / `null`) ⇒ `400 validation_failed` + `details.field: "file_upload_enabled"`. It **can only be turned on here**: `POST /api/admin/users` (account creation) **does not accept** this input and always creates `false` (creation is the batch/scripted path, and every optional parameter added is one more path for "a script typos and opens uploads to everyone"). ⚠ **Re-opening the account = re-granting authorization**: when a disabled row with the same name is re-opened (the UPDATE branch of §12 `POST /api/admin/users`), this column is **explicitly zeroed** and does not inherit the previous term's permission (otherwise "uploads were once on → disabled → re-opened" would silently keep write-to-disk ability). In the server-issued user DTO this key is always a boolean; for a **missing key** (older backend / unreadable) the admin console shows `未知` "unknown" and disables saving, rather than collapsing it into `已关闭` "closed"; the tri-state wording is emitted at portal/frontend/src/i18n/locales/zh-CN.ts:2006.
 
 **`internet_access_enabled` (#1163 Milestone A, issue #1163)**: a per-user "internet access" switch = `users.internet_access_enabled` (migration `0060`, `boolean NOT NULL DEFAULT true`). `true` = this user may reach the external network (= **today's behaviour**); `false` = intranet only, **enforced on that user's FDE subnet by the platform host firewall**: the portal reconciler renders `rules.v4` and the host `deploy/firewall/` systemd unit applies it (provided the host has installed that unit; see `deploy/firewall/README.md`); flipping a user to restricted drops their existing outbound connections immediately. A non-boolean (`'true'` / `1` / `null`) ⇒ `400 validation_failed` + `details.field: "internet_access_enabled"`. It **can only be changed here**: `POST /api/admin/users` (account creation) **does not accept** this input and new accounts take the DEFAULT `true` (same stance as `file_upload_enabled` — creation is the batch/scripted path). ⚠ **Re-opening the account = back to the default**: when a `disabled` row with the same name is re-opened (the UPDATE branch of §12 `POST /api/admin/users`), this column is **explicitly set back to `true`** — permissions do not carry over across terms (same reasoning as the explicit zeroing of `file_upload_enabled`; only the direction differs, because this default is `true`). In the server-issued user DTO the key is always a boolean; the admin console renders it with `=== true` (two-state: a missing key reads as "unchecked" = intranet only, the conservative safe-on-error reading; unlike `file_upload_enabled`, whose missing key has to stay visibly "unknown" because its live 403 gate distinguishes "unknown" from "closed").
+
+**The three login authentication switches and `auth_policy_epoch` (#1214)**: `password_login_enabled` / `mail_otp_enabled` / `totp_login_enabled` are the three conjunctive login authentication methods of §2.2. Write-side validation: a non-boolean ⇒ `400 validation_failed` + `details.field`; an **empty effective factor set** (all three off, or the remaining ones not workable) ⇒ `400 validation_failed`; `mail_otp_enabled=true` with no email on record ⇒ `400 validation_failed`; switching `password_login_enabled` off while `must_change_password=true` ⇒ `400 validation_failed` (that account has no passphrase of its own, it could not log in at all). When the **effective factor set** changes (the member set differs, or the mailbox identity changes while `email_code` is effective on **either** side) `users.auth_policy_epoch` is bumped by 1 in the same transaction (#1219 part 3a-2: before/after are each computed with the very same pure function `requiredFactors(...)` as the login side and compared by content; writing the same value back or touching only unrelated fields such as `display_name` leaves the set unchanged ⇒ no bump) —— it does **not** bump `auth_epoch` and does **not** revoke already-issued sessions (people who are already logged in are unaffected); what it does is refuse in-flight pending logins at their next step with `401 pending_expired` (§2.3 / §2.3a). The user DTO carries `password_login_enabled`. `POST /api/admin/users/:id/reset-password` sets `password_login_enabled = true` and bumps `auth_policy_epoch` in the same transaction. **TOTP enrollment / reset (`totp-enroll` / `totp-reset`, i.e. anything that changes `totp_secret`) bumps `auth_policy_epoch` in the same statement too** —— an **unconditional conservative bump** (it may change the effective factor set; that single SQL does not look at this row's `totp_login_enabled`, it just pushes the version); without the bump a race is left open: a password-only account that already computed `required = ['password']` and entered the pass-through path has its session revoked by the enrollment (but the policy version does not move) ⇒ the conditional `createSession` insert still matches ⇒ a session is minted that bypasses the freshly effective TOTP requirement. The admin console's user-edit tab is named **"login authentication methods"** (it was "two-factor"), holds the three checkboxes, and says "every ticked item must pass".
 
 ### `DELETE /api/admin/users/:id`
 

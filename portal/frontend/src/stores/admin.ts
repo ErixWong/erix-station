@@ -182,6 +182,13 @@ export interface AdminUser {
    */
   totp_login_enabled?: boolean;
   /**
+   * issue #1214 片 2b（迁移 0063）：per-user「**允许用口令登录**」开关。`true` = 登录时必须输入口令
+   * （= 库里 DEFAULT，也是存量账号的现状）。合取模型下它与 `mail_otp_enabled` / `totp_login_enabled`
+   * **并列**：勾选的每一项都必须通过。后端 `safeUser` 恒带这一键（`=== true` 口令，缺键落在
+   * 「未勾」侧，与 `totp_login_enabled` 同形）。
+   */
+  password_login_enabled?: boolean;
+  /**
    * 2026-11-09（#472 片 A）：per-user「文件上传」开关（迁移 0029）。默认 false。
    * **可选是语义的一部分**：缺键 = 「这个账号的开关没能读取」（旧后端 / 部分响应），
    * 管理台因此**三态**而非两态：不得把缺键折叠成 false（评审 blocker 3）。
@@ -357,7 +364,7 @@ export function testMailErrorText(err: unknown): string {
 }
 
 export type AdminUserUpdate = Partial<Pick<AdminUser,
-  'display_name' | 'email' | 'mail_otp_enabled' | 'totp_login_enabled' | 'file_upload_enabled' | 'internet_access_enabled' | 'locale' | 'role' | 'fde_name'>> & {
+  'display_name' | 'email' | 'mail_otp_enabled' | 'totp_login_enabled' | 'password_login_enabled' | 'file_upload_enabled' | 'internet_access_enabled' | 'locale' | 'role' | 'fde_name'>> & {
   status?: 'active' | 'disabled';
 };
 

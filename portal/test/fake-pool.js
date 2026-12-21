@@ -1,6 +1,66 @@
 // 共享 in-memory fake pool：模拟 auth.js / http.js 用到的 SQL，**真校验过期/吊销/单次消费**。
 // 隔离约定（docs/testing.md §2.1）：注入 fake pool，不碰真实 DB。
 
+/**
+ * #1214 片 1a：按**顶层逗号**切字符串（允许嵌套括号 / 子查询）。
+ * 用在「INSERT 的列清单」与「VALUES 槽位」的对齐上：两者都含嵌套括号
+ *（如 `(SELECT auth_epoch FROM users WHERE id = $1)`），朴素 `split(',')` 会把一个槽位切碎。
+ */
+function splitTopLevel(text) {
+  const out = [];
+  let depth = 0;
+  let cur = '';
+  for (const ch of text) {
+    if (ch === '(') depth += 1;
+    if (ch === ')') depth -= 1;
+    if (ch === ',' && depth === 0) {
+      out.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim() !== '') out.push(cur.trim());
+  return out;
+}
+
+/**
+ * #1214 片 1a：取 `INSERT INTO <tbl> (…cols) VALUES (…slots)` 里**某一列**落下去的值。
+ *
+ * fake 红线「按 SQL 说的做」（写在这里是为了让两种形状**同一个口径**）：
+ *   · 列清单里没写这一列 ⇒ `undefined`（产品漏列 ⇒ 行里没这一键 ⇒ 用例看得见）；
+ *   · 槽位是 `$n` ⇒ `params[n-1]`；
+ *   · 槽位是 `(SELECT <col> FROM users WHERE id = $k)` 子查询 ⇒ 取该用户行**当下**的值（与真 PG 同义）。
+ * `userFor()` 由调用方给（拿哪个用户行由那条语句自己的语义定）。
+ */
+function insertColumnValue(sql, col, params, userFor) {
+  const head = /INSERT INTO\s+\w+\s*\(([^)]*)\)\s*VALUES\s*\(/i.exec(sql);
+  if (!head) return undefined;
+  const cols = splitTopLevel(head[1]).map((c) => c.toLowerCase());
+  const idx = cols.indexOf(col.toLowerCase());
+  if (idx < 0) return undefined;
+  // 从 `VALUES (` 之后取到与之配对的右括号（槽位里可能有子查询，必须数括号）。
+  const rest = sql.slice(head.index + head[0].length);
+  let depth = 1;
+  let body = '';
+  for (const ch of rest) {
+    if (ch === '(') depth += 1;
+    if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) break;
+    }
+    body += ch;
+  }
+  const slot = (splitTopLevel(body)[idx] ?? '').trim();
+  const paramRef = /^\$(\d+)$/.exec(slot);
+  if (paramRef) return params[Number(paramRef[1]) - 1];
+  if (new RegExp(`SELECT\\s+${col}\\s+FROM\\s+users`, 'i').test(slot)) {
+    const u = userFor();
+    return u ? Number(u[col] ?? 0) : 0;
+  }
+  return undefined;
+}
+
 export class FakePool {
   constructor({ users = [] } = {}) {
     this.users = users; // [{id, login, display_name, role, fde_name, auth_source, status, password_hash, totp_secret, last_totp_step}]
@@ -166,17 +226,6 @@ export class FakePool {
       return { rows: u ? [{ '?column?': 1 }] : [] };
     }
 
-    // #1082 `readAuthEpoch`：登录路径在建会话前读认证版本号。**刻意用「只读一列」的窄形状**
-    //   （含 SELECT auth_epoch）——它含 `FROM users WHERE id` 但不含 must_change_password / totp_secret，
-    //   本不会被下面 loadActiveUser / verifyTotp 两条分支接走；显式前置只为免日后加列时误撞。
-    // ⚠ #1087：必须锁死**开头是 SELECT**。`createPendingToken` 不带 authEpoch 时那条 INSERT 的值位
-    //   是个 `(SELECT auth_epoch FROM users WHERE id = $1)` 子查询，按 `includes` 会被这条误接走
-    //   ⇒ pending 行根本没插进去（表现为 `pool.pending.length === 0`）。
-    if (sql.trimStart().startsWith('SELECT auth_epoch FROM users WHERE id')) {
-      const u = this.users.find((x) => x.id === params[0]);
-      return { rows: u ? [{ auth_epoch: Number(u.auth_epoch ?? 0) }] : [] };
-    }
-
     // loadActiveUser（#449 邮箱码第二步发会话）：按 id 查活跃用户，按 SQL 的列清单回列。
     if (sql.includes('FROM users WHERE id') && sql.includes('must_change_password') && !sql.includes('totp_secret')) {
       const userId = params[0];
@@ -203,6 +252,25 @@ export class FakePool {
       };
     }
 
+    // #1214 片 1b：`loadLoginPolicyState`（第二/三步在事务里用「当刻事实」重算 required）。
+    //   锁在 `has_totp_enrollment` 这个别名上：只有这一条查询会点它的名（同理：产品漏写这一列 ⇒
+    //   这里回归普通分支 ⇒ `has_totp_enrollment` 恒 undefined ⇒ 用例看得见）。
+    if (sql.includes('FROM users WHERE id') && sql.includes('has_totp_enrollment')) {
+      const userId = params[0];
+      const u = this.users.find((x) => x.id === userId && x.status === 'active');
+      if (!u) return { rows: [] };
+      return {
+        rows: [{
+          email: u.email ?? null,
+          mail_otp_enabled: u.mail_otp_enabled === true,
+          totp_login_enabled: u.totp_login_enabled !== false,
+          password_login_enabled: u.password_login_enabled !== false,
+          auth_policy_epoch: Number(u.auth_policy_epoch ?? 0),
+          has_totp_enrollment: u.totp_secret != null && u.totp_secret !== '',
+        }],
+      };
+    }
+
     // verifyTotpForUser：按 id 查活跃用户（含 totp_secret/last_totp_step）
     if (sql.includes('FROM users WHERE id') && sql.includes('totp_secret')) {
       const userId = params[0];
@@ -216,26 +284,36 @@ export class FakePool {
       const [userId, tokenHash, createdAt, expiresAt] = params;
       // #1087 阻断项 #1：**按 SQL 说的做**——只有列清单里真的写了 `auth_epoch` 才落这一列。
       //   产品漏写 ⇒ pending 行不带版本号 ⇒ consumePendingToken 带回 0 ⇒ 建会话按 0 比 ⇒ 竞态用例转红。
-      //   两种形状：`$7` 参数（登录路径携带**口令那一刻**的版本号）与 `(SELECT auth_epoch FROM users …)`
+      //   两种形状：`$n` 参数（登录路径携带**口令那一刻**的版本号）与 `(SELECT auth_epoch FROM users …)`
       //   子查询（非登录旧调用点，现读当前值）——后者按用户当前 auth_epoch 落值。
-      const writesEpochCol = /INSERT INTO login_pending \([^)]*\bauth_epoch\b/i.test(sql);
-      const epochVal = /\$7/.test(sql) && params.length >= 7
-        ? Number(params[6] ?? 0)
-        : Number(this.users.find((x) => x.id === userId)?.auth_epoch ?? 0);
-      this.pending.push({
+      // #1214 片 1a：同一口径推广到 `auth_policy_epoch` 与 `verified_factors`（同一个 `insertColumnValue`）。
+      const userFor = () => this.users.find((x) => x.id === userId);
+      const row = {
         user_id: userId, token_hash: tokenHash, created_at: createdAt, expires_at: expiresAt, used_at: null,
-        ...(writesEpochCol ? { auth_epoch: epochVal } : {}),
-      });
+      };
+      for (const col of ['auth_epoch', 'auth_policy_epoch', 'verified_factors']) {
+        const v = insertColumnValue(sql, col, params, userFor);
+        if (v !== undefined) row[col] = v;
+      }
+      this.pending.push(row);
       return { rows: [] };
     }
 
     // findPendingUser：非消费读取（过期/已用拒绝）
-    if (sql.includes('SELECT user_id FROM login_pending')) {
+    // #1219 片 3a：返回形状扩成 `{ userId, authPolicyEpoch }`——SQL 里写了 `auth_policy_epoch` 才回这一列
+    //   （产品漏选列 ⇒ 恒 undefined ⇒ `Number(?? 0)` 归 0 ⇒ 「发码前校验策略版本」的用例会红）。
+    if (sql.includes('FROM login_pending') && sql.includes('SELECT user_id')) {
       const [tokenHash, now] = params;
       const p = this.pending.find(
         (x) => x.token_hash === tokenHash && x.used_at === null && new Date(x.expires_at) > new Date(now),
       );
-      return { rows: p ? [{ user_id: p.user_id }] : [] };
+      if (!p) return { rows: [] };
+      return {
+        rows: [{
+          user_id: p.user_id,
+          ...(sql.includes('auth_policy_epoch') ? { auth_policy_epoch: Number(p.auth_policy_epoch ?? 0) } : {}),
+        }],
+      };
     }
 
     // #1034 #3：重设口令事务里作废该用户全部**未消费**的待决登录（按 `user_id` 命中，非 token_hash）。
@@ -255,6 +333,36 @@ export class FakePool {
       return { rows: [], rowCount: n };
     }
 
+    // #1214 片 1a：`recordVerifiedFactor` —— 单条原子 UPDATE 把 factor 并进 `verified_factors`。
+    //   必须排在 consumePendingToken 那条**之前**：那条把 `params[0]` 当 token_hash、且只认 `SET used_at`；
+    //   这里认的是「`UPDATE login_pending` + 提到 `verified_factors`」。
+    //   fake 红线「按 SQL 说的做」：
+    //     · 去重那一半（`(',' || verified_factors || ',') LIKE …`）**写在 SQL 里才算**——
+    //       产品把那半句删掉/写错 ⇒ 这里就无脑追加 ⇒ 重复项看得见 ⇒ 去重用例红；
+    //     · 谓词 `used_at IS NULL AND expires_at > $n` 在 SQL 里就真校验（过期/已消费 ⇒ 命中 0 行）；
+    //     · RETURNING 里点了哪一列才回哪一列（漏 `auth_policy_epoch` 之类 ⇒ 产品侧拿到的恒 undefined）。
+    //   ⚠ 判据必须锁在 **SET 子句**上（`SET verified_factors = …`）：consumePendingToken 的 `RETURNING`
+    //   里也点了 `verified_factors`，按 `includes('verified_factors')` 会把那条误接走（它才是后面那条）。
+    if (/\bUPDATE\s+login_pending\b/i.test(sql) && /\bSET\s+verified_factors\b/i.test(sql)) {
+      const [tokenHash, factor, now] = params;
+      const p = this.pending.find(
+        (x) => x.token_hash === tokenHash && x.used_at === null && new Date(x.expires_at) > new Date(now),
+      );
+      if (!p) return { rows: [], rowCount: 0 };
+      const cur = typeof p.verified_factors === 'string' ? p.verified_factors : '';
+      const guardsDedupe = /LIKE/i.test(sql) && /\|\|\s*','/.test(sql);
+      const already = cur.split(',').includes(factor);
+      if (cur === '') p.verified_factors = factor;
+      else if (!(guardsDedupe && already)) p.verified_factors = `${cur},${factor}`;
+      const returning = /RETURNING([\s\S]*)$/i.exec(sql)?.[1] ?? '';
+      const row = {};
+      if (/\buser_id\b/.test(returning)) row.user_id = p.user_id;
+      if (/\bverified_factors\b/.test(returning)) row.verified_factors = p.verified_factors;
+      if (/\bauth_epoch\b/.test(returning)) row.auth_epoch = Number(p.auth_epoch ?? 0);
+      if (/\bauth_policy_epoch\b/.test(returning)) row.auth_policy_epoch = Number(p.auth_policy_epoch ?? 0);
+      return { rows: [row], rowCount: 1 };
+    }
+
     // consumePendingToken：单次消费 + 过期校验
     if (sql.includes('UPDATE login_pending SET used_at')) {
       const [tokenHash, now] = params;
@@ -269,6 +377,9 @@ export class FakePool {
         rows: [{
           user_id: p.user_id,
           ...(/\bauth_epoch\b/.test(sql) ? { auth_epoch: Number(p.auth_epoch ?? 0) } : {}),
+          // #1214 片 1a：同理，RETURNING 里点了 `verified_factors` / `auth_policy_epoch` 才回这两列。
+          ...(/\bverified_factors\b/.test(sql) ? { verified_factors: p.verified_factors ?? '' } : {}),
+          ...(/\bauth_policy_epoch\b/.test(sql) ? { auth_policy_epoch: Number(p.auth_policy_epoch ?? 0) } : {}),
         }],
       };
     }
@@ -286,14 +397,20 @@ export class FakePool {
       return { rows: [] };
     }
 
-    // #1082 `createSession` 的**条件插入**（带 expectedAuthEpoch）：一条 INSERT…SELECT，谓词命中才插。
+    // #1082 `createSession` 的**条件插入**：一条 INSERT…SELECT，谓词命中才插。
+    //   #1219 片 3a：产品侧只剩这一条（两个版本号均必填，不再有 VALUES 裸插的旧分支），这里是唯一的建会话分支。
     //   「按 SQL 说的做」：只有当 SQL 真的写了 `u.auth_epoch = $7` 才据此判命中；产品若把这半句删了
     //   （变异验证），这里就无条件插 ⇒ rowCount:1 ⇒ createSession 返回会话而非 null ⇒ 竞态用例转红。
     if (sql.includes('INSERT INTO login_sessions') && sql.includes('FROM users u')) {
-      const [userId, tokenHash, createdAt, expiresAt, , , authEpoch] = params;
+      const [userId, tokenHash, createdAt, expiresAt, , , authEpoch, authPolicyEpoch] = params;
       const u = this.users.find((x) => x.id === userId);
       const gatesOnEpoch = /u\.auth_epoch\s*=\s*\$7/.test(sql);
-      if (u && (!gatesOnEpoch || Number(u.auth_epoch ?? 0) === Number(authEpoch))) {
+      // #1214 片 1a：「按 SQL 说的做」同理——SQL 里真的写了 `u.auth_policy_epoch = $8` 才校这一道。
+      //   产品若把那半句删了（变异验证）⇒ 这里不校 ⇒ 策略变更后的条件插入照命中 ⇒ 用例转红。
+      const gatesOnPolicy = /u\.auth_policy_epoch\s*=\s*\$8/.test(sql);
+      if (u
+        && (!gatesOnEpoch || Number(u.auth_epoch ?? 0) === Number(authEpoch))
+        && (!gatesOnPolicy || Number(u.auth_policy_epoch ?? 0) === Number(authPolicyEpoch))) {
         const s = {
           id: 's' + (this.sessions.length + 1),
           user_id: userId,
@@ -310,25 +427,6 @@ export class FakePool {
         return { rows: [{ id: s.id }], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
-    }
-
-    // createSession
-    if (sql.includes('INSERT INTO login_sessions')) {
-      const [userId, tokenHash, createdAt, expiresAt, , , authEpoch] = params;
-      const s = {
-        id: 's' + (this.sessions.length + 1),
-        user_id: userId,
-        token_hash: tokenHash,
-        created_at: createdAt,
-        expires_at: expiresAt,
-        last_seen_at: createdAt,
-        revoked_at: null,
-        // #1087：不带 expectedAuthEpoch 的旧分支也要落版本号（产品从 `readAuthEpoch` 读当前值后作为 `$7` 传入）。
-        //   漏传/漏列 ⇒ 会话带 0 ⇒ 读取时被版本校验拒 ⇒「老路径建出的会话自己被踢」这类回归在单测里看得见。
-        ...(/INSERT INTO login_sessions \([^)]*\bauth_epoch\b/i.test(sql) ? { auth_epoch: Number(authEpoch ?? 0) } : {}),
-      };
-      this.sessions.push(s);
-      return { rows: [] };
     }
 
     // findSessionUser：过期 + 吊销 + 用户 active 全真校验
@@ -726,15 +824,10 @@ export class FakePool {
     // ---- #449：登录邮箱验证码（login_email_codes） ----
     // 写侧：只接受 sha256 hex（产品代码的契约是「绝不存明文码」，fake 按契约拒明文）。
     if (sql.includes('INSERT INTO login_email_codes')) {
-      // #737：`adoptEmailCode` 的 INSERT 比 `createEmailCode` 多一列 `attempts`（预算随码走）；
-      // 按 SQL 文本判列形（同族纪律：产品改列形 fake 必须跟着变）。
-      const withAttempts = /expires_at,\s*attempts,/.test(sql);
-      const [pendingTokenHash, codeHash, createdAt, expiresAt, a, b, c, d, e] = params;
-      const attempts = withAttempts ? Number(a ?? 0) : 0;
-      const maxAttempts = withAttempts ? b : a;
-      const resendCount = withAttempts ? c : b;
-      const ip = withAttempts ? d : c;
-      const ua = withAttempts ? e : d;
+      // #1219 片 3a-2（D-1）：`adoptEmailCode` 已删 ⇒ 只剩 `createEmailCode` 一种列形
+      // （INSERT 里没有 `attempts` 列，新码的尝试预算从 0 起算）。
+      const [pendingTokenHash, codeHash, createdAt, expiresAt, maxAttempts, resendCount, ip, ua] = params;
+      const attempts = 0;
       if (!/^[0-9a-f]{64}$/.test(String(pendingTokenHash))) throw new Error('fake: pending_token_hash 必须是 sha256 hex');
       if (!/^[0-9a-f]{64}$/.test(String(codeHash))) throw new Error('fake: code_hash 必须是 sha256 hex（绝不存明文码）');
       if (!Number.isInteger(Number(maxAttempts))) throw new Error('fake: max_attempts NOT NULL');
@@ -767,38 +860,6 @@ export class FakePool {
           ? [{
             id: row.id, code_hash: row.code_hash, expires_at: row.expires_at,
             attempts: row.attempts, max_attempts: row.max_attempts,
-          }]
-          : [],
-        rowCount: row ? 1 : 0,
-      };
-    }
-
-    // #737 复用读：同一账号窗口内「未消费且未过期」的最新一枚码（JOIN login_pending 按账号筛）。
-    // 谓词**按 SQL 文本真解析**（同 453 行上方纪律）：产品侧漏写 `consumed_at IS NULL` / 漏过期谓词 /
-    // 漏窗口谓词时，fake 跟着放宽 ⇒ 漏条件会被用例打红。窗口判定按传入参数算（$2=now、$3=windowSeconds），
-    // 产品侧 `now` 是 `new Date()` 不好注入 ⇒ 用例靠推早旧行的 created_at 来造「窗口外」。
-    if (sql.includes('FROM login_email_codes') && sql.includes('JOIN login_pending')) {
-      const [userId, now, windowSeconds] = params;
-      const requireUnconsumed = /c\.consumed_at\s+IS NULL/.test(sql);
-      const requireUnexpired = /c\.expires_at\s*>\s*\$2/.test(sql);
-      const requireWindow = /\$2\s*-\s*make_interval/.test(sql);
-      const windowStartMs = new Date(now).getTime() - Number(windowSeconds ?? 0) * 1000;
-      const rows = this.emailCodes
-        .filter((x) => {
-          const p = this.pending.find((pp) => pp.token_hash === x.pending_token_hash && pp.user_id === userId);
-          if (!p) return false;
-          if (requireUnconsumed && x.consumed_at !== null) return false;
-          if (requireUnexpired && !(new Date(x.expires_at) > new Date(now))) return false;
-          if (requireWindow && !(new Date(x.created_at) > new Date(windowStartMs))) return false;
-          return true;
-        })
-        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at) || String(b.id).localeCompare(String(a.id)));
-      const row = rows[0];
-      return {
-        rows: row
-          ? [{
-            id: row.id, code_hash: row.code_hash, created_at: row.created_at,
-            expires_at: row.expires_at, attempts: row.attempts, max_attempts: row.max_attempts,
           }]
           : [],
         rowCount: row ? 1 : 0,

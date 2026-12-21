@@ -506,7 +506,10 @@ test('两步登录：口令正确仅返回 pending_token（不发 cookie），TO
     });
     assert.equal(step1.status, 200);
     const body1 = await step1.json();
-    assert.equal(body1.status, 'totp_required');
+    // #1214 片 1b：第一步状态一律 `pending`（合取模型；`required`/`verified` 说清进度）。
+    assert.equal(body1.status, 'pending');
+    assert.deepEqual(body1.required, ['password', 'totp']);
+    assert.deepEqual(body1.verified, ['password']);
     assert.ok(body1.pending_token);
     assert.equal(step1.headers.get('set-cookie'), null); // 第一步不发 cookie
     // issue #50：仅口令通过（尚未完成第二因素）不得写「成功登录」审计。
@@ -540,9 +543,11 @@ test('两步登录：口令正确仅返回 pending_token（不发 cookie），TO
     assert.equal(loginAudits[0].actor_id, 'u1');
     assert.equal(loginAudits[0].target, 'alice');
     const auditDetails = JSON.parse(loginAudits[0].details);
-    assert.deepEqual(Object.keys(auditDetails).sort(), ['at', 'login', 'method'], 'details 只含 login/method/at');
+    // #1214 片 1b：`method` 退场，details = { login, factors, passwordless, at }。
+    assert.deepEqual(Object.keys(auditDetails).sort(), ['at', 'factors', 'login', 'passwordless'], 'details 只含 login/factors/passwordless/at');
     assert.equal(auditDetails.login, 'alice');
-    assert.equal(auditDetails.method, 'totp');
+    assert.deepEqual(auditDetails.factors, ['password', 'totp']);
+    assert.equal(auditDetails.passwordless, false);
     assert.ok(!Number.isNaN(Date.parse(auditDetails.at)), 'at 是合法时间戳');
     const auditJson = JSON.stringify(loginAudits[0]);
     assert.ok(!auditJson.includes(password), '审计不含口令');
@@ -580,10 +585,12 @@ test('未注册 TOTP（totp_secret 为 NULL）→ step1 口令直通建会话', 
     assert.equal(loginAudits[0].actor_id, 'u1');
     assert.equal(loginAudits[0].target, 'alice');
     const auditDetails = JSON.parse(loginAudits[0].details);
-    assert.deepEqual(Object.keys(auditDetails).sort(), ['at', 'login', 'method'], 'details 只含 login/method/at');
+    // #1214 片 1b：`method` 退场，details = { login, factors, passwordless, at }。
+    assert.deepEqual(Object.keys(auditDetails).sort(), ['at', 'factors', 'login', 'passwordless'], 'details 只含 login/factors/passwordless/at');
     assert.equal(auditDetails.login, 'alice');
-    // #449：邮件通道未启用 ⇒ 口令直通，但 method 明确标出「这一层没做第二因素」。
-    assert.equal(auditDetails.method, 'password_direct_no_second_factor');
+    // 口令直通 ⇒ factors 恰为 ['password']、passwordless=false。
+    assert.deepEqual(auditDetails.factors, ['password']);
+    assert.equal(auditDetails.passwordless, false);
     assert.ok(!Number.isNaN(Date.parse(auditDetails.at)), 'at 是合法时间戳');
     assert.ok(!JSON.stringify(loginAudits[0]).includes(password), '审计不含口令');
   } finally {
@@ -1455,7 +1462,8 @@ test('#677 Tier 2A pending_token：expires_in 与落库 ttlSeconds 现读同源�
       });
       assert.equal(step1.status, 200);
       const body1 = await step1.json();
-      assert.equal(body1.status, 'totp_required');
+      assert.equal(body1.status, 'pending');
+      assert.deepEqual(body1.required, ['password', 'totp']);
       assert.equal(body1.expires_in, 45,
         `expires_in 必须是现读的 45（实得 ${body1.expires_in}；= 改回了启动快照 120）`);
       assert.notEqual(body1.expires_in, 120, '不许是启动快照的 120（= expires_in 没接现读）');
@@ -1526,16 +1534,67 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
       if (sql.includes('FROM users WHERE lower(login) = lower($1)')) return { rows: [user] };
       if (sql.includes('FROM users WHERE id') && sql.includes('totp_secret')) return { rows: [user] };
       if (sql.includes('INSERT INTO login_pending')) {
-        this.pending = { user_id: user.id, token_hash: params[1], created_at: params[2], expires_at: params[3], used_at: null };
+        // #1214 片 1b：`verified_factors` / 两个版本号随行落下（真实形状：列默认 ''/0）。
+        this.pending = {
+          user_id: user.id, token_hash: params[1], created_at: params[2], expires_at: params[3], used_at: null,
+          auth_epoch: Number(params[6] ?? 0), auth_policy_epoch: Number(params[7] ?? 0), verified_factors: '',
+        };
         return { rows: [] };
       }
-      if (sql.includes('SELECT user_id FROM login_pending')) {
+      // #1219 片 3a：`findPendingUser` 现在多读一列 `auth_policy_epoch`（返回 `{ userId, authPolicyEpoch }`）⇒ 按列清单宽松匹配。
+      if (sql.includes('FROM login_pending') && sql.includes('SELECT user_id')) {
         const p = this.pending;
-        return { rows: p && p.used_at === null && new Date(p.expires_at) > new Date(params[1]) ? [{ user_id: p.user_id }] : [] };
+        return {
+          rows: p && p.used_at === null && new Date(p.expires_at) > new Date(params[1])
+            ? [{ user_id: p.user_id, auth_policy_epoch: p.auth_policy_epoch }]
+            : [],
+        };
       }
       if (sql.includes('UPDATE login_pending SET used_at')) {
-        if (this.pending && this.pending.used_at === null) { this.pending.used_at = new Date(); return { rows: [{ user_id: this.pending.user_id }] }; }
+        if (this.pending && this.pending.used_at === null) {
+          this.pending.used_at = new Date();
+          return {
+            rows: [{
+              user_id: this.pending.user_id,
+              auth_epoch: this.pending.auth_epoch,
+              verified_factors: this.pending.verified_factors,
+              auth_policy_epoch: this.pending.auth_policy_epoch,
+            }],
+          };
+        }
         return { rows: [] };
+      }
+      // #1214 片 1b：`recordVerifiedFactor`（把已通过的因素并进 pending 行）。
+      if (sql.includes('UPDATE login_pending') && sql.includes('verified_factors = CASE')) {
+        const p = this.pending;
+        if (!p || p.used_at !== null || new Date(p.expires_at) <= new Date(params[2])) return { rows: [] };
+        const factor = params[1];
+        const have = p.verified_factors ? p.verified_factors.split(',').filter((s) => s !== '') : [];
+        if (!have.includes(factor)) have.push(factor);
+        p.verified_factors = have.join(',');
+        return {
+          rows: [{
+            user_id: p.user_id,
+            verified_factors: p.verified_factors,
+            auth_epoch: p.auth_epoch,
+            auth_policy_epoch: p.auth_policy_epoch,
+          }],
+        };
+      }
+      // #1214 片 1b：`loadActiveUser`（二因素过齐之后按 id 现读 user DTO + 受限旗标）。
+      if (sql.includes('FROM users WHERE id') && sql.includes('must_change_password')) return { rows: [user] };
+      // #1214 片 1b：`loadLoginPolicyState`（当刻策略事实 + 策略版本号）。
+      if (sql.includes('FROM users WHERE id') && sql.includes('has_totp_enrollment')) {
+        return {
+          rows: [{
+            email: user.email ?? null,
+            mail_otp_enabled: user.mail_otp_enabled === true,
+            totp_login_enabled: user.totp_login_enabled !== false,
+            password_login_enabled: user.password_login_enabled !== false,
+            auth_policy_epoch: Number(user.auth_policy_epoch ?? 0),
+            has_totp_enrollment: user.totp_secret != null && user.totp_secret !== '',
+          }],
+        };
       }
       if (sql.includes('UPDATE users SET last_totp_step')) { user.last_totp_step = Number(params[1]); return { rows: [{ id: user.id }] }; }
       if (sql.includes('INSERT INTO login_sessions')) {
@@ -1556,6 +1615,17 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
       return { rows: [] };
     },
     async end() {},
+    /** #1214 片 1b：二因素收尾走事务（`BEGIN`/`COMMIT`/`ROLLBACK` + client.query）⇒ 补一个最小事务句柄。 */
+    async connect() {
+      return {
+        query: async (sql, params) => {
+          const head = String(sql).trim().split(/\s+/)[0].toUpperCase();
+          if (head === 'BEGIN' || head === 'COMMIT' || head === 'ROLLBACK') return { rows: [] };
+          return pool.query(sql, params);
+        },
+        release() {},
+      };
+    },
   };
   const s = await startServer({ pool, overrides: {
     previewTicketTtlSeconds: 60,

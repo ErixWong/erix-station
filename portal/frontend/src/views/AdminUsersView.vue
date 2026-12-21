@@ -40,11 +40,16 @@ const deleteUserId = ref<string | null>(null);
 const returnToEditAfterDelete = ref(false);
 const editForm = reactive({
   display_name: '', email: '', role: 'fde' as AdminUser['role'], fde_name: '',
+  // issue #1214 片 2b（迁移 0063）：per-user「**允许用口令登录**」。合取模型下它与下面两位**并列勾选**：
+  // 勾选的每一项都必须通过。`=== true` 读法（缺键落在「未勾」侧，与 `totp_login_enabled` 同形）。
+  password_login_enabled: false,
   // 2026-11-06：per-user 邮件验证码开关（与 TOTP 对称，管理员在 Security 里设）。
   mail_otp_enabled: false,
   // 工单 feat-261110-03（迁移 0030）：**允许用 TOTP 登录**，跟「绑过 TOTP」是两个维度；关掉
-  // **不清 `totp_secret`**，随时可以再打开。跟后端 `chooseSecondFactor` 同口径：两位独立，
-  // 可同时勾、可都不勾（都不勾 ⇒ 服务端走口令直通 `password_direct_no_second_factor`）。
+  // **不清 `totp_secret`**，随时可以再打开。现行口径是**合取**（旧「二选一」与 `chooseSecondFactor` /
+  // `password_direct_no_second_factor` 已退场）：登录要过的是**有效因素集合** `requiredFactors(...)`
+  // 算出的全部因素（`password` / `email_code` / `totp`），本开关与「绑过密钥」同时为真时 `totp`
+  // 才进集合；各开关彼此独立，可同时勾、可都不勾。
   totp_login_enabled: false,
   // 2026-11-09（#472 片 A）：per-user「文件上传」开关。**三态**：`null` = 未知（DTO 缺键），
   // 不是 false。未知 ⇒ 勾选框与保存都禁用并显示「未知」（评审 blocker 3：把缺键折叠成 false
@@ -313,7 +318,7 @@ function closeTotp() {
   copiedTotpValue.value = '';
   totpCopyError.value = '';
   if (resumeEditAfterTotp.value && editUserId.value) {
-    // feat-261110-02：TOTP 那一块已从「安全」搬进「二次验证」⇒ 这个跳转的目标块动了，跟着改目标。
+    // feat-261110-02：TOTP 那一块已从「安全」搬进「登录认证方式」（#1214 片 2b 改名）⇒ 这个跳转的目标块动了，跟着改目标。
     editTab.value = 'mfa';
     void nextTick(() => {
       editModalOpen.value = true;
@@ -383,6 +388,8 @@ function openEditModal(user: AdminUser) {
   editModalOpen.value = true;
   editForm.display_name = user.display_name ?? '';
   editForm.email = user.email ?? '';
+  // issue #1214 片 2b：密码认证（三勾选之一）。`=== true` 读法同 `totp_login_enabled`（缺键落在「未勾」侧）。
+  editForm.password_login_enabled = user.password_login_enabled === true;
   editForm.mail_otp_enabled = user.mail_otp_enabled === true;
   // 工单 feat-261110-03：与上一行同形。后端 `safeUser` 恒带这一键（缺键 = 旧后端/部分响应），
   // 所以 `=== true` 把「没读到」落在「未勾」那一侧，呷不了「管理员真的关掉了」这个事实。
@@ -501,8 +508,10 @@ async function submitPasswordReset() {
   }
 }
 
-// 工单 feat-261110-03：「二次验证」那一档的两个勾选位（`totp_login_enabled` / `mail_otp_enabled`）
-// 的**共用**保存动作。为什么不是一个勾选框一个按钮：勾选框住在折叠块**外面**（否则「取消勾选」
+// 工单 feat-261110-03 + issue #1214 片 2b：「登录认证方式」那一档的三个勾选位
+// （`password_login_enabled` / `mail_otp_enabled` / `totp_login_enabled`）的**共用**保存动作。
+// 合取模型：**勾选的每一项都必须通过**（不再是「TOTP 或邮箱码二选一」）。
+// 为什么不是一个勾选框一个按钮：勾选框住在折叠块**外面**（否则「取消勾选」
 // 会把保存按钮一起收起 ⇒ 关掉这件事永远好不了），所以需要一个永远可见的出口。
 const mfaBusy = ref(false);
 const mfaError = ref('');
@@ -516,8 +525,12 @@ const mfaMessage = ref('');
  */
 const mfaChanges = computed(() => {
   const user = editUser.value;
-  const changes: { totp_login_enabled?: boolean; mail_otp_enabled?: boolean } = {};
+  const changes: { password_login_enabled?: boolean; totp_login_enabled?: boolean; mail_otp_enabled?: boolean } = {};
   if (!user) return changes;
+  // issue #1214 片 2b：密码认证也是 diff 的一位（服务端 `updateUser` 收这一个字段，值真变才 bump 策略版本号）。
+  if (editForm.password_login_enabled !== (user.password_login_enabled === true)) {
+    changes.password_login_enabled = editForm.password_login_enabled;
+  }
   if (editForm.totp_login_enabled !== (user.totp_login_enabled === true)) {
     changes.totp_login_enabled = editForm.totp_login_enabled;
   }
@@ -536,13 +549,20 @@ const mfaMailNeedsEmail = computed(() =>
   && mfaChanges.value.mail_otp_enabled === true
   && !editUser.value?.email);
 /**
- * 这个账号现在到底有没有第二因素（红字警告的判据）。口径拄 `chooseSecondFactor` 的 `totpUsable`：
- * **绑过密钥且允许登录**，TOTP 这一条才走得通。所以「没绑但 `totp_login_enabled` 为 true」
- * （迁移 0030 的列默认值，存量未绑账号就是这个形状）**仍然算没有第二因素**，红字照旧。
+ * 这个账号现在有没有**可用**的第二因素（#1214 片 2b：与后端「有效因素集合」同口径）：
+ * ① 邮箱码勾了**且有邮箱**（没邮箱时服务端直接 400，这一条根本走不通）；
+ * ② TOTP 勾了**且已绑密钥**（`totpUsable` 还要看 `hasTotpEnrollment`，所以「未绑定但列默认 true」不算）。
  */
 const mfaHasSecondFactor = computed(() =>
-  editForm.mail_otp_enabled === true
+  (editForm.mail_otp_enabled === true && Boolean(editUser.value?.email))
   || (editForm.totp_login_enabled === true && editUser.value?.totp_enabled === true));
+/** 勾了密码认证（合取模型下它也是一项「必须通过」的方式）。 */
+const mfaPasswordEnabled = computed(() => editForm.password_login_enabled === true);
+/**
+ * 有效因素集合为空（密码认证未勾 + 没有可用第二因素）⇒ 服务端 `updateUser` 会 400 `validation_failed`。
+ * 前端只做「禁用保存 + 红字」，与后端同口径。
+ */
+const mfaNoUsableFactor = computed(() => !mfaPasswordEnabled.value && !mfaHasSecondFactor.value);
 
 async function saveMfaSettings() {
   const target = editUser.value;
@@ -552,6 +572,11 @@ async function saveMfaSettings() {
   if (Object.keys(changes).length === 0) return;
   if (mfaMailNeedsEmail.value) {
     mfaError.value = t('admin.fde.mailOtpNeedsEmail');
+    return;
+  }
+  // #1214 片 2b：有效因素集合为空 ⇒ 服务端 400（第二道闸：按钮已禁用，但不把不可能的事发出去）。
+  if (mfaNoUsableFactor.value) {
+    mfaError.value = t('admin.fde.loginMethodsNoUsableFactor');
     return;
   }
   mfaError.value = '';
@@ -567,6 +592,7 @@ async function saveMfaSettings() {
     // 避免「界面开了但服务端没改」的错觉。
     const fresh = admin.users.find((user) => user.id === target.id);
     if (fresh) {
+      editForm.password_login_enabled = fresh.password_login_enabled === true;
       editForm.totp_login_enabled = fresh.totp_login_enabled === true;
       editForm.mail_otp_enabled = fresh.mail_otp_enabled === true;
     }
@@ -1772,8 +1798,8 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- feat-261110-02：TOTP 与邮件验证码从「安全」里搬出来单独一档。
-           feat-261110-03：形态改成「两个勾选框 + 勾上才展开对应块」。语义没动：
-           `mail_otp_enabled` 仍是「TOTP 或邮箱验证码任一通过即可」，与 TOTP 不互斥、不清密钥。 -->
+           feat-261110-03 + issue #1214 片 2b：形态是「三个勾选框（密码认证 / 验证码认证 / TOTP 认证）+
+           勾上才展开对应块」，语义改成**合取**：勾选的每一项都必须通过（旧的「或」口径已退场）。 -->
       <section
         id="edit-panel-mfa"
         v-show="editTab === 'mfa'"
@@ -1783,15 +1809,52 @@ onBeforeUnmount(() => {
         aria-labelledby="edit-tab-mfa"
         class="space-y-3"
       >
-        <!-- 两个都没勾 ⇒ 服务端 `chooseSecondFactor` 走 `password_direct_no_second_factor`（口令直通）。
-             这是这一档里**唯一**能说「该账号现在没有第二因素」的地方，所以用 .syserr 红字而不是 muted。 -->
-        <p v-if="!mfaHasSecondFactor" class="syserr" role="alert" data-test="mfa-no-factor">
+        <!-- #1214 片 2b：两档校验（与后端 `updateUser` 同口径，前端只做禁用 + 红字）。
+             ① 有效因素集合为空（密码认证未勾 + 没有可用第二因素）⇒ **禁用保存** + 红字；
+             ② 只勾了密码认证、没有可用第二因素 ⇒ 红字警告，**允许保存**（现状）。 -->
+        <p v-if="mfaNoUsableFactor" class="syserr" role="alert" data-test="mfa-no-usable-factor">
+          ⚠ {{ t('admin.fde.loginMethodsNoUsableFactor') }}
+        </p>
+        <p v-else-if="mfaPasswordEnabled && !mfaHasSecondFactor" class="syserr" role="alert" data-test="mfa-no-factor">
           ⚠ {{ t('admin.fde.mailOtpSwitchWarning') }}
         </p>
 
         <!-- 勾选框行。刻意住在折叠块**外面**：若勾选框也在 v-if 里，「取消勾选」这个动作会把
              自己与保存按钮一起收起 ⇒ 关掉这件事再也无法提交（上一版的同类陷阱）。 -->
-        <div class="grid gap-2 rounded-lg border border-black/10 p-3">
+        <div class="grid gap-2 rounded-lg border border-black/10 p-3" data-test="mfa-factors">
+          <!-- 写死一句 AND 口径（不随账号状态分叉）：勾选的每一项都必须通过。 -->
+          <p class="text-xs text-black/60" data-test="login-methods-and">{{ t('admin.fde.loginMethodsAndNote') }}</p>
+          <!-- #1214 片 2b：三个勾选位并列（密码认证 / 验证码认证 / TOTP 认证），各自的前提状态就地显示。 -->
+          <div class="flex flex-wrap items-center gap-2" data-test="password-login-row">
+            <label class="flex items-start gap-2 text-sm">
+              <input
+                v-model="editForm.password_login_enabled"
+                type="checkbox"
+                data-test="password-login-checkbox"
+                :disabled="mfaBusy"
+                class="mt-0.5 rounded border-black/20"
+              >
+              {{ t('admin.fde.passwordLoginEnabledLabel') }}
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2" data-test="mfa-mail-otp-row">
+            <label class="flex items-start gap-2 text-sm">
+              <input
+                v-model="editForm.mail_otp_enabled"
+                type="checkbox"
+                data-test="mail-otp-enabled"
+                :disabled="mfaBusy || !editUser.email"
+                class="mt-0.5 rounded border-black/20"
+              >
+              {{ t('admin.fde.mailOtpCheckboxLabel') }}
+            </label>
+            <!-- 前提状态就地可见：没邮箱时这一项根本走不通（服务端直接 400）。 -->
+            <span
+              class="text-xs"
+              :class="editUser.email ? 'text-black/50' : 'text-red-700'"
+              data-test="mail-otp-email-state"
+            >{{ editUser.email ? t('admin.fde.mailOtpCurrentEmail', { email: editUser.email }) : t('admin.fde.mailOtpNeedsEmail') }}</span>
+          </div>
           <div class="flex flex-wrap items-center gap-2" data-test="mfa-totp-row">
             <label class="flex items-start gap-2 text-sm">
               <input
@@ -1820,16 +1883,6 @@ onBeforeUnmount(() => {
               @click="confirmTotpEnroll"
             >{{ t('admin.fde.enrollTotp') }}</button>
           </div>
-          <label class="flex items-start gap-2 text-sm">
-            <input
-              v-model="editForm.mail_otp_enabled"
-              type="checkbox"
-              data-test="mail-otp-enabled"
-              :disabled="mfaBusy"
-              class="mt-0.5 rounded border-black/20"
-            >
-            {{ t('admin.fde.mailOtpCheckboxLabel') }}
-          </label>
           <!-- 保存必须永远可见（两个折叠块都收起时也得能提交「都关掉」）。 -->
           <p v-if="mfaError" class="syserr" role="alert">{{ mfaError }}</p>
           <p v-if="mfaMessage" class="text-sm text-green-700" role="status">{{ mfaMessage }}</p>
@@ -1837,12 +1890,22 @@ onBeforeUnmount(() => {
             <button
               type="button"
               data-test="save-mfa-settings"
-              :disabled="mfaBusy || !mfaHasChanges || mfaMailNeedsEmail"
+              :disabled="mfaBusy || !mfaHasChanges || mfaMailNeedsEmail || mfaNoUsableFactor"
               class="rounded-md border border-black/20 px-3 py-1.5 text-sm hover:bg-black/5 disabled:opacity-50"
               @click="saveMfaSettings"
             >{{ t('admin.fde.saveMfaSettings') }}</button>
           </div>
         </div>
+
+        <!-- #1214 片 2b：密码认证勾上才展开的说明块（与下面两块同形态）。 -->
+        <section
+          v-if="editForm.password_login_enabled"
+          class="rounded-lg border border-black/10 p-3"
+          data-test="password-login-section"
+        >
+          <h3 class="font-semibold">{{ t('admin.fde.passwordLoginSection') }}</h3>
+          <p class="mt-1 text-sm text-black/65">{{ t('admin.fde.passwordLoginHint') }}</p>
+        </section>
 
         <!-- 勾上才展开（v-if，不是 v-show：没启用就不该把一堆按钮留在 DOM 里）。原有整块原样搬进来。 -->
         <section
@@ -1879,8 +1942,8 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 2026-11-06：per-user「邮件验证码」说明块（迁移 0028）；勾上才展开。
-             语义一字未动：仍是「TOTP 或邮箱验证码任一通过即可」，不是互斥、不清密钥。 -->
+        <!-- 2026-11-06：per-user「验证码认证」说明块（迁移 0028）；勾上才展开。
+             #1214 片 2b：语义改成合取 —— 与 TOTP / 密码同时勾选时必须全过；仍不与 TOTP 互斥、不清密钥。 -->
         <section
           v-if="editForm.mail_otp_enabled"
           class="rounded-lg border border-black/10 p-3"
@@ -1889,7 +1952,7 @@ onBeforeUnmount(() => {
           <h3 class="font-semibold">{{ t('admin.fde.mailOtpSection') }}</h3>
           <p class="mt-1 text-sm text-black/65">{{ t('admin.fde.mailOtpHint') }}</p>
           <p class="mt-2 text-sm text-black/65">
-            <!-- #449 二选一：已绑 TOTP 的账号不是「开关不生效」，而是多一条可选的路 ⇒ 标签与说明跟着分叉。 -->
+            <!-- #1214 片 2b：已绑 TOTP 的账号在合取模型下要两项全过（旧的分叉口径已退场）⇒ 标签与说明跟着分叉。 -->
             {{ editUser.totp_enabled ? t('admin.fde.mailOtpEnabledLabelAlt') : t('admin.fde.mailOtpEnabledLabel') }}
             <span class="block text-xs text-black/50">
               {{ editUser.totp_enabled ? t('admin.fde.mailOtpAltHint') : t('admin.fde.mailOtpEnabledHint') }}

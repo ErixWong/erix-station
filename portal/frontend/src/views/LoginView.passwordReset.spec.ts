@@ -115,10 +115,13 @@ describe('LoginView 忘记口令（issue #1034 两步重设）', () => {
     expect(router.currentRoute.value.path).toBe('/login');
   });
 
-  it('入口只在第一步：进了二因素第二步就没有「忘记口令？」', async () => {
+  it('#1214 一张卡：pending 建起来后同一张卡上仍有「忘记口令？」（不再有独占的第二步屏）', async () => {
     stubResetFetch({
       other: (url) => (url.includes('/api/auth/login')
-        ? jsonResponse(200, { status: 'totp_required', pending_token: 'ptok', expires_in: 120 })
+        ? jsonResponse(200, {
+          status: 'pending', pending_token: 'ptok', expires_in: 120,
+          required: ['password', 'totp'], verified: ['password'],
+        })
         : loggedOut()),
     });
     const { wrapper } = await mountLogin();
@@ -126,8 +129,10 @@ describe('LoginView 忘记口令（issue #1034 两步重设）', () => {
     await wrapper.find('#loginPass').setValue('secret');
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
+    // pending 建立 ⇒ 口令块锁住（不重输口令），缺的 TOTP 块自己展开；同一张卡上「忘记口令？」还在。
+    expect(wrapper.find('#loginPass').attributes('disabled')).toBeDefined();
     expect(wrapper.find('#totpCode').exists()).toBe(true);
-    expect(wrapper.find('[data-test="forgot-password-link"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="forgot-password-link"]').exists()).toBe(true);
   });
 
   it('第一步提交 ⇒ POST /api/auth/password-reset/request，body 只有 {login}', async () => {

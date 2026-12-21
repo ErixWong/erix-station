@@ -310,8 +310,10 @@ test('#255① 同名 disabled 行重新激活也置 true（漏这条 = 离职回
 test('#255① 管理员重置口令置 true 并吊销全部现存会话（对照：本人改密保留当前会话）', async () => {
   const pool = new MustChangePool({ users: [ADMIN] });
   const user = await seedUser(pool, { login: 'dave', password: 'old-secret', fdeName: 'dave' });
-  const s1 = await auth.createSession(pool, user.id);
-  const s2 = await auth.createSession(pool, user.id);
+  // #1219 片 3a：两个版本号均必填 —— 传该用户当刻的值（起手都是 0）。
+  const epochs = { expectedAuthEpoch: Number(user.auth_epoch ?? 0), expectedAuthPolicyEpoch: Number(user.auth_policy_epoch ?? 0) };
+  const s1 = await auth.createSession(pool, user.id, epochs);
+  const s2 = await auth.createSession(pool, user.id, epochs);
   assert.equal(user.must_change_password, false, '起手：未被要求改密');
 
   await admin.resetUserPassword(pool, user.id, 'admin-chosen', { actorId: ADMIN.id });
@@ -369,7 +371,10 @@ async function setupSelfService({ mustChange = true } = {}) {
   });
   const s = await startServer({ pool });
   const current = await loginCookieFor({ ...s, login: 'erin', password: OLD_PW });
-  const other = await auth.createSession(pool, user.id);
+  // #1219 片 3a：两个版本号均必填 —— 传该用户当刻的值。
+  const other = await auth.createSession(pool, user.id, {
+    expectedAuthEpoch: Number(user.auth_epoch ?? 0), expectedAuthPolicyEpoch: Number(user.auth_policy_epoch ?? 0),
+  });
   return { pool, user, server: s.server, config: s.config, base: s.base, close: s.close,
     cookie: current.cookie, currentToken: current.token, otherToken: other.token };
 }
@@ -971,10 +976,17 @@ test('#255④ TOTP 分支（第二步才发会话）同样带该字段；中间�
         body: JSON.stringify({ login, password: OLD_PW }),
       });
       const body1 = await step1.json();
-      assert.equal(body1.status, 'totp_required');
+      // #1214 片 1b：第一步状态一律 `pending`（`required`/`verified` 说清进度）。
+      assert.equal(body1.status, 'pending');
+      assert.deepEqual(body1.required, ['password', 'totp']);
+      assert.deepEqual(body1.verified, ['password']);
       assert.equal(step1.headers.get('set-cookie'), null, '第一步尚未登录，不发 cookie');
       // 中间响应**不加**这一位：此刻还没有会话，谈不上受限（口径写进 §2.2/§2.3）。
-      assert.deepEqual(Object.keys(body1).sort(), ['expires_in', 'pending_token', 'status']);
+      assert.deepEqual(
+        Object.keys(body1).sort(),
+        ['expires_in', 'pending_token', 'required', 'status', 'verified'],
+        'pending 响应不带 password_change_required（此刻无会话）',
+      );
 
       const step2 = await fetch(`${s.base}/api/auth/login/totp`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -1058,14 +1070,14 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   assert.match(login, /"password_change_required"/, '§2.2 的直通响应示例要带这一位');
   // M-7：§2.2 的字段说明行已英文化 ⇒ 锚点换成英文字面（ASCII 括号 + 空格 + 工单号），中文原语挪进下面的镜像钉。
   assert.match(login, /`password_change_required` \(#255, ticket `feat-261013-03`, purely additive\)/, '§2.2 要有这一位的字段说明行（英文原语）');
-  assert.match(login, /the `totp_required` intermediate response and all failure responses \(401\) \*\*do not carry it at all\*\*/, '§2.2 的字段表必须明写英文的「都不带」（M-7：防 §2.3 译完后这条否定整段消失）');
+  assert.match(login, /the `pending` intermediate response and all failure responses \(401\) \*\*do not carry it at all\*\*/, '§2.2 的字段表必须明写英文的「都不带」（M-7：防 §2.3 译完后这条否定整段消失）');
   assert.match(login, /is a \*\*restricted session\*\*/, '§2.2 的字段表要留下「受限会话」的英文原语（M-7）');
   assert.match(login, /a person who has no session yet cannot be called restricted/, '要写明中间响应不带这一位的理由（英文原语，M-10：§2.3c 英文化后不再蹭旧 §2.3c 的中文「不带」）');
 
   // M-6c：§2.2 的示例区已英文化，钉英文原语，防有人把「中间响应不带这一位」的否定断言整段删掉（只增不删）。
-  assert.match(login, /does \*\*not carry\*\* `password_change_required`/, '§2.2 的 totp_required 中间响应必须明写英文的「不带」');
-  assert.match(login, /likewise does \*\*not carry\*\* `password_change_required`/, '§2.2 的 email_code_required 响应也要明写「不带」');
-  assert.match(login, /at `totp_required` the user is not logged in yet/, '中间响应不带的理由（尚未登录）要留在英文文档里');
+  assert.match(login, /does \*\*not carry\*\* `password_change_required`/, '§2.2 的 pending 中间响应必须明写英文的「不带」');
+  assert.match(login, /likewise does \*\*not carry\*\* `password_change_required`/, '§2.3 的「没过齐」pending 响应也要明写「不带」（#1214 合取模型：只剩一枚 pending 形状的中间响应）');
+  assert.match(login, /at `pending` the user is not logged in yet/, '中间响应不带的理由（尚未登录）要留在英文文档里');
 
   // 中文钉（只增不删）：镜像 portal.zh.md 仍保留中文原语，防有人误把中文文档一起改掉。
   {
