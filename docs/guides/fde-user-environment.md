@@ -17,18 +17,21 @@ your container are out of scope.
 
 ## 1. Signing in
 
-Open the workbench address your administrator gave you. The login card has one row of **sign-in method** checkboxes ——
-**password authentication**, **email verification code**, and **authenticator app (TOTP)** —— and the box of each ticked
-method opens an input right below it. A box that is not ticked is never asked for. Most accounts have only
-**password authentication** ticked.
+Open the workbench address your administrator gave you. Signing in is **identifier-first**: first you type your
+login name and press **Next**; the card then asks **only** for what your account actually requires —— a password, an
+emailed verification code, an authenticator app (TOTP) code, or several of them. **There are no checkboxes**: which
+inputs appear is decided by the server for your account —— **the card does not switch pages**, it just shows the
+boxes you have to fill. Most accounts ask only for **password**.
 
 ![Login page, step 1](../assets/fde-user-environment/en/01-login.png)
 
-- **Every ticked box must be passed.** If your account has both the email code and the authenticator app ticked, you
-  clear both —— **in either order** —— before the workbench opens. One click submits one step.
-- **Passwordless accounts**: if your administrator turned password authentication off for you, the card never shows a
-  password box, it asks straight away for the method(s) that are ticked. This works **only on the workbench address**
-  your administrator gave you (the admin console always requires a password).
+- **Every input shown must be passed.** If your account requires both the email code and the authenticator app, you
+  clear both —— **in either order** —— before the workbench opens. **One click submits the password and every code you
+  have filled in, one after another**; if a method is still missing the card says so in place —— supply it and press
+  the button again.
+- **Passwordless accounts**: if your administrator turned password authentication off for you, the card shows **no
+  password box** after `Next` —— it asks straight away for the method(s) your account requires. This works **only on the
+  workbench address** your administrator gave you (the admin console entry asks for a password).
 - **Missing a method**: the card stays as it is, says which method is still outstanding and puts the focus on the box
   that is left —— nothing is lost, you just supply it.
 - **The emailed code** is sent the moment you ask for it. `← Back` returns to the login-name step.

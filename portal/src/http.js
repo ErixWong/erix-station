@@ -632,6 +632,12 @@ export const RESTRICTED_SESSION_ALLOWLIST = Object.freeze([
   }),
   Object.freeze({
     method: 'POST',
+    path: '/api/auth/login/preflight',
+    reason: '登录第一步同族（#1220 identifier-first）：preflight 只查「这个登录名要过哪些因素」，'
+      + '此刻**还没有会话**，本门对无会话请求本就无效；列进来是防受限用户的旧会话形状把它误伤成 403。',
+  }),
+  Object.freeze({
+    method: 'POST',
     path: '/api/auth/login/totp',
     reason: '第二步（TOTP）同上：注册了 TOTP 的受限账号要能走完两步登录，否则连改密前的会话都拿不到。',
   }),
@@ -928,6 +934,10 @@ export function createServer({
   mcpHub = null,
 }) {
   const loginLimiter = createRateLimiter(config.loginRateLimit);
+  // #1220 片 1：preflight（identifier-first 预检）限流。两把键共用同一把闸、阈值同 `loginRateLimit`：
+  //   `preflight:${ip}` —— 每个请求都记（成功也记，挡批量探测）；
+  //   `preflight:${ip}:${login}` —— 只有未知/停用/死配置才记（探测预算；已知账号不计）。
+  const preflightLimiter = createRateLimiter(config.loginRateLimit);
   // TOTP 失败限流按「账户 + IP」计数（防换新 pending_token 绕过）；单 token 尝试上限单独计。
   const totpLimiter = createRateLimiter({
     maxFailures: config.totpRateLimit.maxFailures,
@@ -1082,7 +1092,7 @@ export function createServer({
       .catch(() => {}); // 探针永不拖垮启动（provider 自己已经把读取失败降级成 disabled）
   }
   const ctx = {
-    pool, config, log, loginLimiter, totpLimiter, totpTokenLimiter, kdfSemaphore, previewTicketLimiter,
+    pool, config, log, loginLimiter, preflightLimiter, totpLimiter, totpTokenLimiter, kdfSemaphore, previewTicketLimiter,
     mailerProvider: mailProvider, emailCodeLimiter, emailSendLimiter, mailTestLimiter, docker,
     tlsUploadLimiter, tlsVerifyLimiter, tlsInspectLimiter, platformPromptsLimiter,
     authTokenMintLimiter,
@@ -1416,6 +1426,11 @@ async function routeApi(req, res, ctx, url) {
   // 容器 → portal 全出站通道（per-container token 鉴权，不经 forwardAuth，portal.md §9）。
   if (pathname.startsWith('/api/internal/')) {
     return handleInternal(req, res, ctx, url);
+  }
+
+  // #1220 片 1：identifier-first 预检——只回答「这个登录名要过哪些因素」，不建 pending、不发信、不回账号细节。
+  if (req.method === 'POST' && pathname === '/api/auth/login/preflight') {
+    return handleLoginPreflight(req, res, ctx);
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/login') {
@@ -5372,7 +5387,10 @@ async function handleLoginStep1(req, res, ctx) {
   ctx.loginLimiter.reset(rlKey);
 
   // ---- 有效因素集合（合取，纯函数在 login-email-code.js）----
-  const required = await requiredFactorsForLogin(pool, result);
+  // #1220 片 1：管理台 host 上口令必须被算进 required（`requiredForRequest` 会前置补 `password`）。
+  const required = await requiredFactorsForLogin(pool, result, {
+    onUserFace: onUserFaceHost(req, config),
+  });
   // 一个方式都过不了的死配置（口令不勾、另两项也没勾）：拒登，绝不静默放行。
   if (required.length === 0) {
     ctx.log.warn?.(`[auth] no usable login factor for login=${JSON.stringify(login)}`);
@@ -5469,15 +5487,14 @@ async function handlePasswordlessLoginStep1(req, res, ctx, { login, ip, rlKey })
   };
 
   // ① 只允许用户面 host（管理台 host / 未知 host / 缺 Host ⇒ fail-closed）。
-  const userHost = baseUrlHostname(config.portalPublicBaseUrl);
-  if (!userHost || requestHostname(req) !== userHost) return fail();
+  if (!onUserFaceHost(req, config)) return fail();
 
   const candidate = await auth.loadLoginCandidate(pool, login);
   if (!candidate) return fail();
   if (candidate.passwordLoginEnabled !== false) return fail();
   if (candidate.mustChangePassword === true) return fail();
 
-  const required = await requiredFactorsForLogin(pool, candidate);
+  const required = await requiredFactorsForLogin(pool, candidate, { onUserFace: true });
   // 上面已判 `passwordLoginEnabled === false` ⇒ password 不在集合里；空集合 = 死配置。
   if (required.length === 0) return fail();
 
@@ -5511,16 +5528,76 @@ async function handlePasswordlessLoginStep1(req, res, ctx, { login, ip, rlKey })
 /**
  * #1214 片 1b：从 `authenticate` / `loadLoginCandidate` 的结果算**有效因素集合**（合取）。
  * `hasTotpEnrollment` 要查库（绑没绑密钥）——它是判据的一位，不能省。
+ * #1220 片 1：统一走 `requiredForRequest`（管理台 host 前置补 `password`）。
  */
-async function requiredFactorsForLogin(pool, result) {
+async function requiredFactorsForLogin(pool, result, { onUserFace } = {}) {
   const hasTotpEnrollment = await auth.hasTotpEnrollment(pool, result.user.id);
-  return loginEmailCode.requiredFactors({
+  return requiredForRequest({
     passwordLoginEnabled: result.passwordLoginEnabled,
     hasTotpEnrollment,
     totpLoginEnabled: result.totpLoginEnabled,
     mailOtpEnabled: result.mailOtpEnabled,
     email: result.email,
-  }).factors;
+  }, { onUserFace });
+}
+
+/**
+ * #1220 片 1：`POST /api/auth/login/preflight`（identifier-first 预检）。
+ *
+ * 只回答「这个登录名要过哪些因素」（`required`）；不建 pending、不发信、**不返回 `email_hint`**
+ * 或任何其它账号细节。未知/停用/死配置一律兜底成 `{ required: ['password'] }`（响应体与仅口令账号同形）。
+ *
+ * 限流双闸（共用 `preflightLimiter`，阈值同 `loginRateLimit`）：
+ *   `preflight:${ip}` —— **每个**通过校验的请求都记（成功也记，挡批量探测）；
+ *   `preflight:${ip}:${login}` —— **只在**账号未知/停用/死配置时记（探测预算；已知账号不计）。
+ */
+async function handleLoginPreflight(req, res, ctx) {
+  const { pool, config } = ctx;
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const login = typeof body.login === 'string' ? body.login.trim() : '';
+  if (!login) {
+    throw new HttpError(400, 'validation_failed', 'login 为必填', { en: 'login is required' });
+  }
+  const maxLoginLength = await runtimeSettings.readMaxLoginLength({ pool, config, log: ctx.log });
+  if (login.length > maxLoginLength) {
+    throw new HttpError(400, 'validation_failed', `login 长度超过上限 ${maxLoginLength}`, { en: `login exceeds the limit of ${maxLoginLength} characters` });
+  }
+
+  const ip = clientIp(req);
+  const ipKey = `preflight:${ip}`;
+  // 限流键里的 login 用 trim + toLowerCase 归一（与第一步 `rlKey` 同一口径）。
+  const loginKey = `preflight:${ip}:${login.toLowerCase()}`;
+  // 两个键都先 check() 再查库：任一不允许 ⇒ 429 + Retry-After。
+  const ipCheck = ctx.preflightLimiter.check(ipKey);
+  const loginCheck = ctx.preflightLimiter.check(loginKey);
+  if (!ipCheck.allowed || !loginCheck.allowed) {
+    const blocked = !ipCheck.allowed ? ipCheck : loginCheck;
+    throw new HttpError(429, 'rate_limited', '尝试过于频繁，请稍后再试', {
+      en: 'Too many attempts, please try again later',
+      retryable: true,
+      headers: { 'Retry-After': String(blocked.retryAfterSeconds) },
+    });
+  }
+  // IP 桶：每个通过校验与限流检查的请求都计数（查到/没查到、成功/失败）。
+  ctx.preflightLimiter.recordFailure(ipKey);
+
+  const fallback = () => {
+    // 未知 / 停用 / 死配置：兜底成仅口令形态，并计入该 login 的探测预算。
+    ctx.preflightLimiter.recordFailure(loginKey);
+    return sendJson(res, 200, { required: ['password'] });
+  };
+
+  const onUserFace = onUserFaceHost(req, config);
+  const candidate = await auth.loadLoginCandidate(pool, login);
+  if (!candidate) return fallback();
+  const required = await requiredFactorsForLogin(pool, candidate, { onUserFace });
+  if (required.length === 0) return fallback();
+
+  const out = { required };
+  // 只附 TTL（不含 email_hint 或任何其它账号细节）。
+  if (required.includes('email_code')) out.email_code_ttl_seconds = emailCodePolicy(config).ttlSeconds;
+  return sendJson(res, 200, out);
 }
 
 /**
@@ -5588,7 +5665,7 @@ async function createLoginPending(ctx, { user, ip, userAgent, required, authEpoc
  *
  * `passwordless` 取自 `requiredFactors(state).passwordless`（#1219 片 3a：审计 `passwordless` 位的单一口径）。
  */
-async function finalizeSecondFactor(pool, { pendingToken, userId, factor, verify }) {
+async function finalizeSecondFactor(pool, { pendingToken, userId, factor, verify, onUserFace }) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -5612,16 +5689,21 @@ async function finalizeSecondFactor(pool, { pendingToken, userId, factor, verify
       await client.query('ROLLBACK');
       return { expired: true };
     }
-    // #1219 片 3a：`passwordless` 的**单一来源**就是这个纯函数的返回值（与 `factors` 同一份判据）。
-    //   调用方（两处 `auditLoginSuccess`）不再自己写一份「required 里没有 password」的重复判定。
-    const policy = loginEmailCode.requiredFactors(state);
-    const required = policy.factors;
-    const { passwordless } = policy;
+    // #1220 片 1：用当刻 `state` 重算 required，统一走 `requiredForRequest`（管理台 host 前置补 password）。
+    // #1219 片 3a：`passwordless` 的**单一来源**就是这个函数的返回值（与 `factors` 同一份判据）。
+    const required = requiredForRequest(state, { onUserFace });
+    const passwordless = !required.includes('password');
     if (required.length === 0) {
       await client.query('ROLLBACK');
       return { expired: true };
     }
     const verified = recorded.verifiedFactors;
+    // #1220 片 1（跨 host blocker）：用户面创建的免口令 pending（口令那一步没验过）不能在非用户面
+    //   （管理台 / 未知 host）用 TOTP / 邮箱码收尾换出会话——管理台入口不接受免口令。
+    if (!onUserFace && !verified.includes('password')) {
+      await client.query('ROLLBACK');
+      return { expired: true };
+    }
     if (!required.every((f) => verified.includes(f))) {
       await client.query('COMMIT');
       return { covered: false, required, verified, email: state.email, passwordless };
@@ -5749,6 +5831,7 @@ async function handleLoginEmailCode(req, res, ctx) {
     pendingToken,
     userId,
     factor: 'email_code',
+    onUserFace: onUserFaceHost(req, config),
     // 码的消费（`consumed_at`）在这个事务里：后面任何一步回滚，这枚码都不会被白烧掉。
     verify: (client) => loginEmailCode.verifyEmailCode(client, {
       pendingTokenHash: auth.hashToken(pendingToken),
@@ -6269,6 +6352,7 @@ async function handleLoginTotp(req, res, ctx) {
     pendingToken,
     userId,
     factor: 'totp',
+    onUserFace: onUserFaceHost(req, config),
     verify: (client) => auth.verifyTotpForUser(client, userId, code, {
       digits: config.totp.digits,
       period: config.totp.period,
@@ -6605,6 +6689,28 @@ function requestHostname(req) {
   if (!host) return null;
   const hostname = /^\[/.test(host) ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0];
   return hostname ? hostname.toLowerCase() : null;
+}
+
+/**
+ * #1220 片 1：请求是否打在**用户面 host**（`config.portalPublicBaseUrl` 的 hostname 与请求 host 逐字相等）。
+ * 缺 Host / 未配 `portalPublicBaseUrl` / 管理台 host / 其它 host ⇒ false（fail-closed）。
+ */
+export function onUserFaceHost(req, config) {
+  const h = baseUrlHostname(config.portalPublicBaseUrl);
+  return !!h && requestHostname(req) === h;
+}
+
+/**
+ * #1220 片 1：**请求口径的 `required`**（preflight / 第一步 / 第二三步收尾三处共用）。
+ *   `requiredFactors(state).factors`；**非用户面 host 且不含 `password` ⇒ 前置补 `password`**
+ *   （固定顺序 `['password','email_code','totp']`）。管理台入口因此不接受免口令。
+ */
+export function requiredForRequest(state, { onUserFace } = {}) {
+  const { factors } = loginEmailCode.requiredFactors(state);
+  if (!onUserFace && !factors.includes('password')) {
+    return ['password', ...factors];
+  }
+  return factors;
 }
 
 function entryBaseFromRequest(req, { expectHost = null } = {}) {

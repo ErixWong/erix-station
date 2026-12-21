@@ -54,12 +54,10 @@ export const zhCN = {
     password: '口令',
     submit: '登录',
     submitting: '登录中…',
-    // #1214 片 2a（合取多因素）：一张卡、三种认证方式并排多选——管理员勾了几项，登录就必须过几项。
-    // 口径：名字只说方式本身，不承诺强度；「密码认证」在管理台入口固定勾上且禁用。
-    methodsLabel: '登录认证方式',
-    methodPassword: '密码认证',
-    methodEmailCode: '邮箱验证码',
-    methodTotp: '验证器（TOTP）',
+    // #1220 identifier-first：先填登录名（下一步 preflight），再按后端 `required` 渲染必填项表单。
+    next: '下一步',
+    changeAccount: '换账号',
+    methodsTitle: '请完成以下验证',
     // pending 建立后口令块锁住（只补码，不重输口令）时的说明。
     passwordVerified: '口令已通过验证，不用再输一遍。',
     // 还没过齐时那句提示：`{factors}` 是仍缺的因素名（用 ` / ` 连接，见 LoginView.factorLabel）。
@@ -68,6 +66,7 @@ export const zhCN = {
     totpLabel: 'TOTP',
     // 合取模型下第一步一封邮件都不发 ⇒ 第一封由「发送验证码」发出去（`emailSend`）。
     emailStepHint: '验证码已发送到 {email}。没收到可以重发。',
+    emailSentGeneric: '验证码已发送。没收到可以重发。',
     emailCodeLabel: '验证码',
     // 2026-11-10 用户要求「10 分钟有效这个写到 web 页面上」：分钟数来自服务端 `email_code_ttl_seconds`
     // （`EMAIL_CODE_TTL_SECONDS` 可覆盖），**前端不写死 10**；服务端没给 ⇒ 整句不渲染。

@@ -710,7 +710,7 @@ test('#255③ 放行清单是显式常量：每条都有 method/path/reason，�
   for (const [method, path] of [
     ['GET', '/api/me'], ['POST', '/api/me/password'],
     ['POST', '/api/auth/logout'], ['POST', '/api/logout'],
-    ['POST', '/api/auth/login'], ['POST', '/api/auth/login/totp'], ['POST', '/api/login'],
+    ['POST', '/api/auth/login'], ['POST', '/api/auth/login/preflight'], ['POST', '/api/auth/login/totp'], ['POST', '/api/login'],
     ['GET', '/api/forward-auth'], ['POST', '/api/forward-auth'],
   ]) {
     assert.ok(restrictedSessionAllows(method, path), `放行清单少了 ${method} ${path}`);
@@ -1052,6 +1052,15 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   // §0.1 端点清单
   const toc = section('### 0.1 The endpoint inventory', '## 1. General conventions');
   assert.match(toc, /POST \/api\/me\/password/, '新端点必须进端点表');
+  // #1220 片 3：identifier-first preflight 也必须进端点表（英文 + 中文镜像各钉一次）。
+  assert.match(toc, /POST \/api\/auth\/login\/preflight/, '#1220 preflight 必须进 §0.1 端点表（英文）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhTocStart = zhDoc.indexOf('### 0.1 端点清单');
+    assert.notEqual(zhTocStart, -1, 'portal.zh.md 的 §0.1 中文抬头必须还在');
+    const zhToc = zhDoc.slice(zhTocStart, zhDoc.indexOf('## 1. 通用约定', zhTocStart));
+    assert.match(zhToc, /POST \/api\/auth\/login\/preflight/, '#1220 preflight 必须进 §0.1 端点表（中文镜像）');
+  }
 
   // §1.2 错误码表
   const codes = section('### 1.2 The general error codes', '### 1.3 Pagination');

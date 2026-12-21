@@ -1660,10 +1660,11 @@ test('#1214 片 1b 返修｜免口令第一步（仅 totp）⇒ pending + requir
     assert.equal(s.pool.sessions.length, 0);
 
     // 这枚 pending 真的能用：过 TOTP ⇒ 会话 + 成功审计（factors=['totp']、passwordless=true）。
+    // #1220 片 1：免口令 pending 只能在用户面 host 收尾（管理台 host ⇒ 401 pending_expired）。
     const step2 = await postJson(s.base, '/api/auth/login/totp', {
       pending_token: body.pending_token,
       code: totp.totp(secret),
-    });
+    }, { 'X-Forwarded-Host': USER_HOST });
     assert.equal(step2.status, 200, await step2.clone().text());
     assert.ok(/fde_session_dev=/.test(step2.headers.get('set-cookie') ?? ''), '过齐 ⇒ 发会话 cookie');
     const audits = s.pool.audit.filter((a) => a.action === 'auth.login_success');
@@ -1701,10 +1702,11 @@ test('#1214 片 1b 返修｜免口令第一步（仅 email_code）⇒ pending + 
 
     // 码由 resend 发，校验后建会话（免口令只过这一项）。
     const code = await firstCode(s.base, body, state);
+    // #1220 片 1：免口令 pending 只能在用户面 host 收尾。
     const verified = await postJson(s.base, '/api/auth/login/email-code', {
       pending_token: body.pending_token,
       code,
-    });
+    }, { 'X-Forwarded-Host': USER_HOST });
     assert.equal(verified.status, 200, await verified.clone().text());
     assert.ok(/fde_session_dev=/.test(verified.headers.get('set-cookie') ?? ''));
     const audits = s.pool.audit.filter((a) => a.action === 'auth.login_success');
@@ -1733,8 +1735,9 @@ test('#1214 片 1b 返修｜免口令第一步（email_code + totp，无 passwor
     assert.equal(state.sent.length, 0, '第一步零发信');
 
     // 只过 email_code ⇒ 还差 totp（仍 pending，不发会话）。
+    // #1220 片 1：免口令 pending 只能在用户面 host 收尾。
     const code = await firstCode(s.base, body, state);
-    const midRes = await postJson(s.base, '/api/auth/login/email-code', { pending_token: body.pending_token, code });
+    const midRes = await postJson(s.base, '/api/auth/login/email-code', { pending_token: body.pending_token, code }, { 'X-Forwarded-Host': USER_HOST });
     assert.equal(midRes.status, 200);
     const mid = await midRes.json();
     assert.equal(mid.status, 'pending');
@@ -1746,7 +1749,7 @@ test('#1214 片 1b 返修｜免口令第一步（email_code + totp，无 passwor
     const totpRes = await postJson(s.base, '/api/auth/login/totp', {
       pending_token: body.pending_token,
       code: totp.totp(secret),
-    });
+    }, { 'X-Forwarded-Host': USER_HOST });
     assert.equal(totpRes.status, 200, await totpRes.clone().text());
     assert.ok(/fde_session_dev=/.test(totpRes.headers.get('set-cookie') ?? ''));
     const details = JSON.parse(s.pool.audit.filter((a) => a.action === 'auth.login_success')[0].details);

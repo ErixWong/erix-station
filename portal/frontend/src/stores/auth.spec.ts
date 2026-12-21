@@ -84,6 +84,9 @@ describe('login 第一步', () => {
     });
     vi.stubGlobal('fetch', fetchFn);
     const auth = useAuthStore();
+    auth.stage = 'methods';
+    auth.preflightLogin = 'alice';
+    auth.required = ['password'];
     await auth.login('  alice  ', 'secret');
     expect(auth.user?.login).toBe('alice');
     expect(auth.pendingToken).toBeNull();
@@ -96,25 +99,32 @@ describe('login 第一步', () => {
       required: ['password', 'totp'], verified: ['password'],
     })));
     const auth = useAuthStore();
+    auth.required = ['password'];
     await auth.login('alice', 'secret');
     expect(auth.user).toBeNull();
     expect(auth.pendingToken).toBe('ptok');
     expect(auth.error).toBeNull();
   });
 
-  it('401 invalid_credentials：展示服务端 message', async () => {
+  it('401 invalid_credentials：展示服务端 message，且留在 methods、不清 preflight 给的 required', async () => {
     vi.stubGlobal('fetch', fetchMock(() =>
       jsonResponse(401, { error: { code: 'invalid_credentials', message: '用户名或口令错误' } })));
     const auth = useAuthStore();
+    auth.stage = 'methods';
+    auth.preflightLogin = 'alice';
+    auth.required = ['password'];
     await auth.login('alice', 'wrong');
     expect(auth.user).toBeNull();
     expect(auth.error).toBe('用户名或口令错误');
+    expect(auth.stage).toBe('methods');
+    expect(auth.required).toEqual(['password']);
   });
 
   it('429 rate_limited：同样落 error', async () => {
     vi.stubGlobal('fetch', fetchMock(() =>
       jsonResponse(429, { error: { code: 'rate_limited', message: '尝试过于频繁，请稍后再试' } })));
     const auth = useAuthStore();
+    auth.required = ['password'];
     await auth.login('alice', 'secret');
     expect(auth.error).toBe('尝试过于频繁，请稍后再试');
   });
@@ -308,6 +318,9 @@ describe('#1214 第一步：直通 / pending 两种成功形状', () => {
     expect(auth.required).toEqual([]);
     expect(auth.verified).toEqual([]);
     expect(auth.missingFactors).toEqual([]);
+    // #1220：进了会话就回 identify，preflight 阶段收摊
+    expect(auth.stage).toBe('identify');
+    expect(auth.preflightLogin).toBe('');
   });
 
   it('免口令：口令为空串时**照发** password:""（判据全在服务端）', async () => {
@@ -318,6 +331,7 @@ describe('#1214 第一步：直通 / pending 两种成功形状', () => {
     });
     vi.stubGlobal('fetch', fetchFn);
     const auth = useAuthStore();
+    auth.required = ['totp']; // 免口令：required 不含 password ⇒ 即便有口令也不发
     await auth.login('alice', '');
     expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(auth.user?.login).toBe('alice');
@@ -353,19 +367,22 @@ describe('#1214 第一步：直通 / pending 两种成功形状', () => {
     expect(auth.missingFactors).toEqual(['totp', 'password']);
   });
 
-  it('重新提交口令清掉上一轮的 pending 残留（含 required / verified / 冷却）', async () => {
+  it('重新提交口令清掉上一轮的 pending 残留（含 verified / 冷却），但保留 preflight 给的 required', async () => {
     vi.stubGlobal('fetch', fetchMock(() =>
       jsonResponse(401, { error: { code: 'invalid_credentials', message: '口令错' } })));
     const auth = useAuthStore();
-    auth.pendingToken = 'ptok';
+    auth.stage = 'methods';
+    auth.preflightLogin = 'alice';
     auth.required = ['password', 'totp'];
+    auth.pendingToken = 'ptok';
     auth.verified = ['password'];
     auth.emailHint = 'a***@e***.com';
     auth.cooldownSeconds = 60;
     auth.sendFailed = true;
     await auth.login('alice', 'wrong');
     expect(auth.pendingToken).toBeNull();
-    expect(auth.required).toEqual([]);
+    // #1220：required 是 preflight 给的，login 失败不把它清掉（留在 methods 还有表单要看）
+    expect(auth.required).toEqual(['password', 'totp']);
     expect(auth.verified).toEqual([]);
     expect(auth.emailHint).toBeNull();
     expect(auth.cooldownSeconds).toBe(0);
@@ -458,6 +475,7 @@ describe('#1214 第二步 submitEmailCode / submitTotp（还没过齐 ⇒ 200 pe
     expect(auth.required).toEqual([]);
     expect(auth.verified).toEqual([]);
     expect(auth.error).toBe(zhCN.errors.pendingExpired);
+    expect(auth.stage).toBe('identify');
   });
 
   it('submitTotp 401 pending_expired：同样清 pending（回第一步）', async () => {
@@ -646,5 +664,118 @@ describe('#1214 换账号复位清第二步状态', () => {
     expect(auth.emailHint).toBeNull();
     expect(auth.sendFailed).toBe(false);
     expect(auth.cooldownSeconds).toBe(0);
+  });
+});
+
+// ---- #1220 片 2：identifier-first 前端状态机 ----
+describe('#1220 identifier-first：preflight 与 required 驱动', () => {
+  it('preflight 成功：POST {login(trim)} → stage=methods、required 照抄、TTL 收下、pending 残留清空', async () => {
+    const fetchFn = fetchMock((url, init) => {
+      expect(url).toBe('/api/auth/login/preflight');
+      expect(JSON.parse(String(init?.body))).toEqual({ login: 'alice' });
+      return jsonResponse(200, { required: ['password', 'email_code'], email_code_ttl_seconds: 600 });
+    });
+    vi.stubGlobal('fetch', fetchFn);
+    const auth = useAuthStore();
+    auth.pendingToken = 'old';
+    auth.verified = ['password'];
+    auth.emailSent = true;
+    auth.sendFailed = true;
+    auth.cooldownSeconds = 30;
+    auth.error = '旧错误';
+    await auth.preflight('  alice  ');
+    expect(auth.stage).toBe('methods');
+    expect(auth.preflightLogin).toBe('alice');
+    expect(auth.required).toEqual(['password', 'email_code']);
+    expect(auth.emailCodeTtlSeconds).toBe(600);
+    expect(auth.pendingToken).toBeNull();
+    expect(auth.verified).toEqual([]);
+    expect(auth.emailSent).toBe(false);
+    expect(auth.sendFailed).toBe(false);
+    expect(auth.cooldownSeconds).toBe(0);
+    expect(auth.error).toBeNull();
+  });
+
+  it('preflight 400 validation_failed：留在 identify、错误走 loginErrorText', async () => {
+    vi.stubGlobal('fetch', fetchMock(() =>
+      jsonResponse(400, { error: { code: 'validation_failed', message: '登录名不能为空' } })));
+    const auth = useAuthStore();
+    await auth.preflight('   ');
+    expect(auth.stage).toBe('identify');
+    expect(auth.required).toEqual([]);
+    expect(auth.error).toBe('登录名不能为空');
+  });
+
+  it('preflight 429 rate_limited：留在 identify，Retry-After 落成冷却秒数（不新造状态）', async () => {
+    vi.stubGlobal('fetch', fetchMock(() => jsonResponse(429, {
+      error: { code: 'rate_limited', message: '尝试过于频繁', retryable: true },
+    }, { 'Retry-After': '25' })));
+    const auth = useAuthStore();
+    await auth.preflight('alice');
+    expect(auth.stage).toBe('identify');
+    expect(auth.cooldownSeconds).toBe(25);
+    expect(auth.error).toBe('尝试过于频繁');
+  });
+
+  it('pending 响应的 required 覆盖 preflight 给的 required', async () => {
+    vi.stubGlobal('fetch', fetchMock(() => jsonResponse(200, {
+      status: 'pending', pending_token: 'ptok', required: ['password', 'totp'], verified: ['password'],
+    })));
+    const auth = useAuthStore();
+    auth.stage = 'methods';
+    auth.preflightLogin = 'alice';
+    auth.required = ['password'];
+    await auth.login('alice', 'secret');
+    expect(auth.required).toEqual(['password', 'totp']);
+  });
+
+  it('missingFactors 不要求 pendingToken：methods 未建 pending 时缺全部', () => {
+    const auth = useAuthStore();
+    auth.stage = 'methods';
+    auth.required = ['password', 'email_code'];
+    expect(auth.pendingToken).toBeNull();
+    expect(auth.missingFactors).toEqual(['password', 'email_code']);
+  });
+
+  it('password 只在 required 含 password 时提交（不含 ⇒ 即便填了口令也发空串）', async () => {
+    const bodies: unknown[] = [];
+    vi.stubGlobal('fetch', fetchMock((url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return jsonResponse(200, { status: 'pending', pending_token: 'ptok', required: ['totp'], verified: [] });
+    }));
+    const auth = useAuthStore();
+    auth.stage = 'methods';
+    auth.required = ['totp'];
+    await auth.login('alice', 'should-not-be-sent');
+    expect(bodies).toEqual([{ login: 'alice', password: '' }]);
+  });
+
+  it('resetAll：回 identify 并清掉 preflightLogin / required / pending / 错误 / TTL', () => {
+    const auth = useAuthStore();
+    auth.stage = 'methods';
+    auth.preflightLogin = 'alice';
+    auth.required = ['password', 'email_code'];
+    auth.pendingToken = 'ptok';
+    auth.verified = ['password'];
+    auth.emailHint = 'a***@e***.com';
+    auth.emailCodeTtlSeconds = 600;
+    auth.emailSent = true;
+    auth.emailSending = true;
+    auth.sendFailed = true;
+    auth.cooldownSeconds = 60;
+    auth.error = 'x';
+    auth.resetAll();
+    expect(auth.stage).toBe('identify');
+    expect(auth.preflightLogin).toBe('');
+    expect(auth.required).toEqual([]);
+    expect(auth.verified).toEqual([]);
+    expect(auth.pendingToken).toBeNull();
+    expect(auth.emailHint).toBeNull();
+    expect(auth.emailCodeTtlSeconds).toBeNull();
+    expect(auth.emailSent).toBe(false);
+    expect(auth.emailSending).toBe(false);
+    expect(auth.sendFailed).toBe(false);
+    expect(auth.cooldownSeconds).toBe(0);
+    expect(auth.error).toBeNull();
   });
 });
