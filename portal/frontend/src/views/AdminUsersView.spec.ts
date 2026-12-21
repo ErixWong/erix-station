@@ -1,10 +1,12 @@
-// issue #449 二选一的**管理台**判据（工单 §三）：`mail_otp_enabled` 对已绑 TOTP 的账号不再是死开关。
+// issue #1214 片 2b 的**管理台**判据：「二次验证」档已改名「登录认证方式」，语义从「二选一（OR）」
+// 改成**合取（AND）——勾选的每一项都必须通过**：三个并列勾选（密码认证 / 验证码认证 / TOTP 认证）。
 //
 // 手法：本视图（1400+ 行、要桩一整套 admin 端点）没有行为级夹具，沿用本仓库既有的**源码级结构判据**
 // （同 `LoginView.spec.ts` 的 `?raw` 用例）+ 直接断 locale 文案对象。
-// 覆盖：① 开关不置灰；② TOTP 用户走「替代方式」标签 + 说明（且说明点名 `email_code_alt`）；
-// ③ 非 TOTP 用户文案一字不改；④ 旧的「本开关不影响」死开关文案彻底退场（zh/en 都删）；
-// ⑤（feat-261110-03）控制件必须是原生勾选框，手搓 switch 已退场。
+// 覆盖：① 三个原生勾选框各归各位（`password_login_enabled` 新入 diff）；
+// ② 前提状态就地显示（未绑 TOTP / 无邮箱）；③ AND 口径文案写死（`email_code_alt` 与「任一通过」全部退场）；
+// ④ 两档校验（空有效因素集 ⇒ 禁保存 + 红字；只勾密码 + 无第二因素 ⇒ 红字但允许保存）；
+// ⑤ 手搓 switch 已退场。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import adminUsersViewSource from './AdminUsersView.vue?raw';
 import AdminUsersView from './AdminUsersView.vue';
@@ -18,11 +20,12 @@ import { useAdminStore, type AdminUser, type KeyUsageRow } from '../stores/admin
 import { SLOT_MODEL_TYPES } from '@shared/llm-slots';
 
 /**
- * 「二次验证」那一档里两个勾选框所在的那一块（feat-261110-03）。
+ * 「登录认证方式」那一档里三个勾选框所在的那一块（feat-261110-03 + #1214 片 2b）。
  * 勾选框刻意住在折叠块**外面**：否则「取消勾选」会把自己和保存按钮一起 v-if 掉 ⇒ 关掉无法提交。
+ * 锚点取 `data-test="mfa-factors"`（整块），不用其中一个行锚：否则先排在前的两个勾选框会游出切片。
  */
 const MFA_FACTORS_BLOCK = adminUsersViewSource.slice(
-  adminUsersViewSource.indexOf('data-test="mfa-totp-row"'),
+  adminUsersViewSource.indexOf('data-test="mfa-factors"'),
   adminUsersViewSource.indexOf('data-test="totp-settings-section"'),
 );
 /**
@@ -44,6 +47,7 @@ const MAIL_OTP_BLOCK = adminUsersViewSource.slice(
  * 把两个标签的 `:disabled` 当成一个读）。 */
 const MAIL_CHECKBOX_TAG = MFA_FACTORS_BLOCK.match(/<input[^>]*data-test="mail-otp-enabled"[^>]*>/)?.[0] ?? '';
 const TOTP_CHECKBOX_TAG = MFA_FACTORS_BLOCK.match(/<input[^>]*data-test="mfa-totp-checkbox"[^>]*>/)?.[0] ?? '';
+const PASSWORD_CHECKBOX_TAG = MFA_FACTORS_BLOCK.match(/<input[^>]*data-test="password-login-checkbox"[^>]*>/)?.[0] ?? '';
 
 /** issue #1213 第一片：用户列表是分页端点（`/api/admin/users?q=&limit=[&cursor=]`）——
  * 桩按「路径 + 可能带 query」匹配；User 单条的 PATCH 路径（`/u-alice`）不会误命中。 */
@@ -51,7 +55,7 @@ function matchesUsersList(url: string): boolean {
   return url === '/api/admin/users' || url.startsWith('/api/admin/users?');
 }
 
-describe('#449 管理台：TOTP 账号的邮件验证码开关不再是死开关', () => {
+describe('#1214 片 2b 管理台：「登录认证方式」三个勾选（密码 / 验证码 / TOTP）', () => {
   it('开关本体没有被置灰（TOTP 账号也能真打开它）', () => {
     expect(MAIL_OTP_BLOCK, '找不到邮件验证码设置那一块').not.toBe('');
     // 但「非空」不够：结束锚点失配时 `indexOf` 返回 -1，`slice(start, -1)` **不报错也不切空**，而是切到
@@ -66,10 +70,11 @@ describe('#449 管理台：TOTP 账号的邮件验证码开关不再是死开关
     // 旧的「死开关」形态 = 因 `totp_enabled` 而置灰。勾选框仍可以因「请求在途」禁用，
     // 所以断言从「一个 :disabled 也不能有」改成「:disabled 的取值里不得出现 TOTP」——语义更窄且不失原意。
     const disabledBinding = MAIL_CHECKBOX_TAG.match(/:disabled="([^"]*)"/)?.[1] ?? '';
-    expect(disabledBinding, '禁用不得因 TOTP 而起（置灰 = 死开关的旧形态）').not.toMatch(/totp|editUser/i);
+    expect(disabledBinding, '禁用不得因 TOTP 而起（置灰 = 死开关的旧形态）').not.toMatch(/totp/i);
     // feat-261111-01：在途闸从旧的 `mailOtpBusy`（块内那个单独保存按钮专用）换成共用保存动作的 `mfaBusy`。
-    // 语义一字未动：「禁用只应来自请求在途」——只是那个已退场的 ref 不能再当字面锚点。
-    expect(disabledBinding, '禁用只应来自请求在途').toContain('mfaBusy');
+    expect(disabledBinding, '禁用必须包含在途闸').toContain('mfaBusy');
+    // #1214 片 2b：另加一道前提闸 —— 没邮箱时这一项根本走不通（服务端会 400），与「未绑 TOTP」同形。
+    expect(disabledBinding, '无邮箱 ⇒ 这一位禁用（前提状态就地显示）').toContain('editUser.email');
   });
 
   it('未绑定 TOTP ⇒ 那一位的勾选框禁用并说「未绑定」（而不是让人勾一个走不通的因素）', () => {
@@ -87,12 +92,46 @@ describe('#449 管理台：TOTP 账号的邮件验证码开关不再是死开关
   it('勾选框取代了自实现的 switch：整视不得再有 role="switch" / aria-checked 的手搓开关', () => {
     expect(adminUsersViewSource, '本视图不得再出现自实现的 switch').not.toContain('role="switch"');
     expect(adminUsersViewSource, '本视图不得再有手搓 switch 的 aria-checked').not.toMatch(/<button[\s\S]*?aria-checked/);
-    // 上一版「旧的裸勾选框必须退场」的锚点已随用户改口径而反转：勾选框才是这一版的交付形态，
-    // 而且这一档恰好两个（TOTP / 邮件码）。
-    expect(MFA_FACTORS_BLOCK.match(/type="checkbox"/g), '两个勾选框都得是原生 checkbox').toHaveLength(2);
+    // #1214 片 2b：这一档现在是三个勾选框（密码认证 / 验证码认证 / TOTP 认证）。
+    expect(MFA_FACTORS_BLOCK.match(/type="checkbox"/g), '三个勾选框都得是原生 checkbox').toHaveLength(3);
   });
 
-  it('标签与说明按 `totp_enabled` 分叉：TOTP 用户看到「作为 TOTP 的替代方式」+ 审计口径说明', () => {
+  it('三个勾选各就各位：v-model 分则三个字段，密码认证是新入的一个', () => {
+    expect(PASSWORD_CHECKBOX_TAG, '找不到密码认证勾选框本体').not.toBe('');
+    expect(PASSWORD_CHECKBOX_TAG, '必须是原生勾选框').toContain('type="checkbox"');
+    expect(PASSWORD_CHECKBOX_TAG, '勾的值必须是 password_login_enabled')
+      .toContain('v-model="editForm.password_login_enabled"');
+    // 三位的 v-model 一字不差（不能把一个字段接到另一个人身上）。
+    expect(MAIL_CHECKBOX_TAG).toContain('v-model="editForm.mail_otp_enabled"');
+    expect(TOTP_CHECKBOX_TAG).toContain('v-model="editForm.totp_login_enabled"');
+    // 顺序：密码 / 验证码 / TOTP（与工单口径一致）。
+    const order = ['password-login-row', 'mfa-mail-otp-row', 'mfa-totp-row']
+      .map((mark) => MFA_FACTORS_BLOCK.indexOf(`data-test="${mark}"`));
+    expect(order.every((i) => i >= 0), '三个勾选行必须都在 mfa-factors 块里').toBe(true);
+    expect(order, '顺序：密码认证 / 验证码认证 / TOTP 认证').toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it('无邮箱 / 未绑定：前提状态就地显示（不让人勾一个走不通的因素）', () => {
+    expect(MFA_FACTORS_BLOCK, '邮箱码行必须带邮箱前提状态').toContain('data-test="mail-otp-email-state"');
+    expect(MFA_FACTORS_BLOCK, '无邮箱文案挂在同一行')
+      .toContain("t('admin.fde.mailOtpNeedsEmail')");
+    expect(MFA_FACTORS_BLOCK, '有邮箱时显示发到哪个地址')
+      .toContain("t('admin.fde.mailOtpCurrentEmail', { email: editUser.email })");
+    expect(MFA_FACTORS_BLOCK, '未绑定文案挂在 TOTP 那一行')
+      .toContain("t('admin.fde.totpNotEnrolled')");
+  });
+
+  it('AND 口径写死：模板里有一句「勾选的每一项都必须通过」，且没有「任一通过」的旧口径', () => {
+    expect(MFA_FACTORS_BLOCK, 'AND 口径句必须渲染在勾选框行里')
+      .toContain("t('admin.fde.loginMethodsAndNote')");
+    expect(MFA_FACTORS_BLOCK).toContain('data-test="login-methods-and"');
+    // 旧的 OR 口径不得再出现在模板里（包括注释）。
+    expect(adminUsersViewSource).not.toContain('任一通过');
+    expect(adminUsersViewSource).not.toContain('email_code_alt');
+    expect(adminUsersViewSource).not.toContain('替代方式');
+  });
+
+  it('标签与说明按 `totp_enabled` 分叉（合取模型下两项都要过）', () => {
     expect(MAIL_OTP_BLOCK).toContain(
       "{{ editUser.totp_enabled ? t('admin.fde.mailOtpEnabledLabelAlt') : t('admin.fde.mailOtpEnabledLabel') }}",
     );
@@ -103,22 +142,40 @@ describe('#449 管理台：TOTP 账号的邮件验证码开关不再是死开关
     expect(adminUsersViewSource).not.toContain('mailOtpHiddenByTotp');
   });
 
-  it('文案成对且口径正确：zh/en 都有替代标签与说明，说明点名 email_code_alt', () => {
+  it('文案成对且口径正确：zh/en 都是 AND（勾选的每一项都必须通过），`email_code_alt` 已退场', () => {
     const zhFde = zhCN.admin.fde as unknown as Record<string, string>;
     const enFde = en.admin.fde as unknown as Record<string, string>;
 
-    expect(zhFde.mailOtpEnabledLabelAlt).toBe('邮件验证码（作为 TOTP 的替代方式）');
-    expect(zhFde.mailOtpAltHint).toContain('TOTP 或邮箱验证码任一通过');
-    expect(zhFde.mailOtpAltHint).toContain('email_code_alt');
-    expect(enFde.mailOtpEnabledLabelAlt).toBe('Email code (as an alternative to TOTP)');
-    expect(enFde.mailOtpAltHint).toContain('either TOTP or an emailed code');
-    expect(enFde.mailOtpAltHint).toContain('email_code_alt');
+    // 写死的那一句 AND 口径（zh/en 逐字成对）。
+    expect(zhFde.loginMethodsAndNote).toBe('勾选的每一项都必须通过。');
+    expect(enFde.loginMethodsAndNote).toBe('Every ticked option must pass.');
+    // 空有效因素集的红字（zh/en 都有、都不是裸 key）。
+    for (const [locale, bag] of [['zh-CN', zhFde], ['en', enFde]] as const) {
+      expect(bag.loginMethodsNoUsableFactor, `${locale} 缺 loginMethodsNoUsableFactor`).toBeTruthy();
+      expect(bag.loginMethodsNoUsableFactor, `${locale} 不得漏翻译`)
+        .not.toMatch(/admin\.fde\.|loginMethodsNoUsableFactor/);
+      expect(bag.loginMethodsNoUsableFactor, `${locale} 必须说清三个方式都没得用`)
+        .toMatch(/密码|password/i);
+    }
 
-    // 非 TOTP 用户的文案保持现状（工单 §三：未绑 TOTP 时文案不变）。
+    // TOTP 账号的校验文案：改成 AND（不再「替代方式」、不再点名 `email_code_alt`）。
+    expect(zhFde.mailOtpEnabledLabelAlt).toContain('都要通过');
+    expect(zhFde.mailOtpAltHint).toContain('两项都通过');
+    expect(enFde.mailOtpEnabledLabelAlt).toContain('both must pass');
+    expect(enFde.mailOtpAltHint).toContain('must pass both');
+    for (const [locale, bag] of [['zh-CN', zhFde], ['en', enFde]] as const) {
+      for (const key of ['mailOtpEnabledLabelAlt', 'mailOtpAltHint', 'mailOtpHint', 'mailOtpEnabledHint']) {
+        expect(bag[key], `${locale}.${key} 不得再写 email_code_alt`).not.toContain('email_code_alt');
+        expect(bag[key], `${locale}.${key} 不得再写「二选一/替代」`).not.toMatch(/替代|alternative|either/i);
+      }
+    }
+
+    // 非 TOTP 用户的文案（口径从「关闭时只用口令」改成「未勾选则不要求」）。
     expect(zhFde.mailOtpEnabledLabel).toBe('登录时要求邮箱验证码');
     expect(enFde.mailOtpEnabledLabel).toBe('Require an emailed code at sign-in');
-    expect(zhFde.mailOtpEnabledHint).toBe('关闭时该用户只用口令登录（没有第二因素）。');
-    // 「此项不生效」这句已经不再成立（TOTP 账号现在会拿到二选一），留在文案里就是假话。
+    expect(zhFde.mailOtpEnabledHint).toContain('未勾选');
+    expect(enFde.mailOtpEnabledHint).toContain('unticked');
+    // 「此项不生效」这一句不得回流。
     expect(zhFde.mailOtpEnabledHint).not.toContain('不生效');
     expect(enFde.mailOtpEnabledHint).not.toMatch(/ignore|no effect/);
     // 死开关时代的键彻底删掉（zh/en 同步删，localeParity 兜另一半）。
@@ -127,8 +184,8 @@ describe('#449 管理台：TOTP 账号的邮件验证码开关不再是死开关
   });
 
   // 工单 feat-261110-03 §2.7：键集对齐由 localeParity 兜，这里额外钉「警告文案真的两边都写了、
-  // 且说的确实是“没第二因素”」（否则红字会变成未翻译的键名，或把“没勾”误写成“没第二因素”）。
-  it('zh/en 都有 mailOtpSwitchWarning，且口径是「只用口令登录（无第二因素）」', () => {
+  // 且说的确实是“只勾了密码认证、没有第二因素”」（否则红字会变成未翻译的键名）。
+  it('zh/en 都有 mailOtpSwitchWarning，且口径是「只勾了密码认证（无第二因素）」', () => {
     const zhFde = zhCN.admin.fde as unknown as Record<string, string>;
     const enFde = en.admin.fde as unknown as Record<string, string>;
     for (const [locale, bag] of [['zh-CN', zhFde], ['en', enFde]] as const) {
@@ -146,12 +203,73 @@ describe('#449 管理台：TOTP 账号的邮件验证码开关不再是死开关
     }
     expect(zhFde.totpNotEnrolled).toBe('未绑定');
     expect(enFde.totpNotEnrolled).toBe('Not enrolled');
-    expect(zhFde.totpLoginEnabledLabel).toBe('验证器应用（TOTP）');
+    // #1214 片 2b：三个勾选框的标签统一成「XX 认证」（密码认证 / 验证码认证 / TOTP 认证）。
+    expect(zhFde.totpLoginEnabledLabel).toBe('TOTP 认证');
+    expect(zhFde.mailOtpCheckboxLabel).toBe('验证码认证');
+    expect(zhFde.passwordLoginEnabledLabel).toBe('密码认证');
+    expect(enFde.passwordLoginEnabledLabel).toBe('Password');
     // 上一版为手搓 switch 加的左右档位文案已退场（控件形态变了，留着就是孤儿键）。
     expect(zhFde.mailOtpSwitchOff).toBeUndefined();
     expect(enFde.mailOtpSwitchOff).toBeUndefined();
     expect(zhFde.mailOtpSwitchOn).toBeUndefined();
     expect(enFde.mailOtpSwitchOn).toBeUndefined();
+  });
+
+  it('tab 改名：「登录认证方式」（zh/en 成对），不再是「二次验证」', () => {
+    const zhFde = zhCN.admin.fde as unknown as Record<string, string>;
+    const enFde = en.admin.fde as unknown as Record<string, string>;
+    expect(zhFde.editTabMfa).toBe('登录认证方式');
+    expect(enFde.editTabMfa).toBe('Sign-in methods');
+    // 本档里的标题/按钮/反馈同口径（不得一边叫「登录认证方式」一边叫「二次验证设置」）。
+    expect(zhFde.saveMfaSettings).toBe('保存登录认证方式');
+    expect(zhFde.mfaSettingsSaved).toBe('登录认证方式已保存。');
+    expect(enFde.saveMfaSettings).toBe('Save sign-in methods');
+    expect(enFde.mfaSettingsSaved).toBe('Sign-in methods saved.');
+    // 本视图的模板拿的确实是这个键。
+    expect(adminUsersViewSource).toContain("t('admin.fde.editTabMfa')");
+    expect(adminUsersViewSource).toContain("t('admin.fde.saveMfaSettings')");
+  });
+
+  it('diff 与回填：`password_login_enabled` 进了 mfaChanges（改哪一位只发哪一位）', () => {
+    // 回填：初值与打开编辑面板时都按 `=== true` 读 DTO（缺键落在「未勾」侧，同 totp_login_enabled）。
+    expect(adminUsersViewSource).toContain('editForm.password_login_enabled = user.password_login_enabled === true;');
+    // 两个 diff 位（打开面板时回填 + 保存成功后回填）。
+    expect(adminUsersViewSource.match(/editForm\.password_login_enabled = /g) ?? []).toHaveLength(2);
+    // diff：只带相对服务端当前值真变了的那几位。
+    expect(adminUsersViewSource).toMatch(
+      /if \(editForm\.password_login_enabled !== \(user\.password_login_enabled === true\)\) \{\n\s+changes\.password_login_enabled = editForm\.password_login_enabled;/,
+    );
+    // 三个字段一个不能少（否则「开了却不发」或「没开却发了」）。
+    for (const field of ['password_login_enabled', 'totp_login_enabled', 'mail_otp_enabled']) {
+      expect(adminUsersViewSource).toContain(`changes.${field} = editForm.${field};`);
+    }
+  });
+
+  it('两档校验：空有效因素集 ⇒ 禁保存 + 红字；只勾密码 + 无第二因素 ⇒ 红字但允许保存', () => {
+    // 「可用第二因素」与后端「有效因素集合」同口径：邮箱码要**有邮箱**、TOTP 要**已绑密钥**。
+    expect(adminUsersViewSource).toMatch(
+      /const mfaHasSecondFactor = computed\(\(\) =>\n\s+\(editForm\.mail_otp_enabled === true && Boolean\(editUser\.value\?\.email\)\)/,
+    );
+    expect(adminUsersViewSource).toMatch(
+      /const mfaPasswordEnabled = computed\(\(\) => editForm\.password_login_enabled === true\);/,
+    );
+    expect(adminUsersViewSource)
+      .toContain('const mfaNoUsableFactor = computed(() => !mfaPasswordEnabled.value && !mfaHasSecondFactor.value);');
+    // 两档红字是两个独立的 data-test：前者**禁保存**，后者是现状警告（允许保存）。
+    expect(adminUsersViewSource).toContain('v-if="mfaNoUsableFactor"');
+    expect(adminUsersViewSource).toContain('data-test="mfa-no-usable-factor"');
+    expect(adminUsersViewSource).toContain('v-else-if="mfaPasswordEnabled && !mfaHasSecondFactor"');
+    expect(adminUsersViewSource).toContain('data-test="mfa-no-factor"');
+    // 保存按钮的 :disabled 必须包含空因素集那一位（只禁用不报错 = 管理员不知道为什么点不了）。
+    const saveTag = adminUsersViewSource.match(/<button[^>]*data-test="save-mfa-settings"[^>]*>/)?.[0] ?? '';
+    expect(saveTag, '找不到保存按钮本体').not.toBe('');
+    const saveDisabled = saveTag.match(/:disabled="([^"]*)"/)?.[1] ?? '';
+    expect(saveDisabled, '空有效因素集必须禁用保存').toContain('mfaNoUsableFactor');
+    // 既有那道「开邮箱码但没邮箱 ⇒ 禁保存」必须保留。
+    expect(saveDisabled, 'mfaMailNeedsEmail 必须保留').toContain('mfaMailNeedsEmail');
+    expect(adminUsersViewSource).toContain('mfaMailNeedsEmail');
+    // 后端会 400：前端只做禁用 + 红字（不拿服务端当唯一防线），保存函数里也有一道闸。
+    expect(adminUsersViewSource).toMatch(/if \(mfaNoUsableFactor\.value\) \{[\s\S]*?loginMethodsNoUsableFactor/);
   });
 });
 

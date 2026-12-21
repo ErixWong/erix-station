@@ -40,6 +40,8 @@ const USERS = {
       id: 'u1', login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alpha-fde',
       // 2026-11-06：email + per-user 邮件验证码开关（迁移 0028）
       email: 'alice@example.test', mail_otp_enabled: false,
+      // issue #1214 片 2b：`safeUser` 恒带 `password_login_enabled`（库里默认 true）⇒ 流水账号就得写 true。
+      password_login_enabled: true,
       // 工单 feat-261110-03（迁移 0030）：`safeUser` 现在**恒带** `totp_login_enabled`，库里默认 true
       // ⇒ 流水账号的 DTO 就得写 true（不写就是把「旧形状」当现状，界面上会变成「未勾」）。
       totp_login_enabled: true,
@@ -54,6 +56,7 @@ const USERS = {
       // bob 未绑定 TOTP（`totp_enabled: false`）但这一位仍是 true —— 这正是迁移 0030 后存量账号的形状，
       // 「允许登录」与「绑过密钥」两个维度因此得以在界面上分开（勾选框禁用 + 「未绑定」）。
       totp_login_enabled: true,
+      password_login_enabled: true,
       status: 'active', totp_enabled: false, last_login_at: null,
       // issue #497：bob 从没登录过也从没说过话 ⇒ 两行都该是「从未」，
       // 而「从未登录」那一行**整行不渲染**（不许出现「登录于 从未登录」）。
@@ -1248,7 +1251,7 @@ describe('AdminView · FDE 用户', () => {
     await flushPromises();
     expect(editor.get('[data-test="edit-tab-profile"]').text()).toBe('Profile');
     expect(editor.get('[data-test="edit-tab-security"]').text()).toBe('Security');
-    expect(editor.get('[data-test="edit-tab-mfa"]').text()).toBe('Two-factor');
+    expect(editor.get('[data-test="edit-tab-mfa"]').text()).toBe('Sign-in methods');
     expect(editor.get('[data-test="edit-tab-llm"]').text()).toBe('LLM & Repository');
     expect(editor.get('[data-test="edit-tab-danger"]').text()).toBe('Danger zone');
     setLocale('zh-CN');
@@ -1988,13 +1991,13 @@ describe('AdminView · 邮件验证码开关（per-user）', () => {
 // 钉的是四件容易做错的事：① 控制件形态（原生 checkbox，不是手搓 switch）；② 展开关系真的是
 // v-if（不是 v-show，也不是“只销颜色”）；③ 未绑定那一位的禁用与出口；④ 保存只带改动那一位。
 // ---------------------------------------------------------------------------
-describe('AdminView · 二次验证 tab（两个勾选框 + 勾选展开）', () => {
+describe('AdminView · 登录认证方式 tab（三个勾选框 + 勾选展开，#1214 片 2b）', () => {
   /** 把 `totp_login_enabled` / `mail_otp_enabled` 接成任意形状的用户（后端 DTO 恒带这两个键）。 */
   function usersPayload(totpLogin: boolean, mailOtp: boolean, overrides: Record<string, unknown> = {}) {
     return { items: USERS.items.map((user) => ({ ...user, totp_login_enabled: totpLogin, mail_otp_enabled: mailOtp, ...overrides })) };
   }
 
-  /** 打开 alice 的抽屉并切到「二次验证」；PATCH 按体回写到 GET（跟服务端同语义）。 */
+  /** 打开 alice 的抽屉并切到「登录认证方式」；PATCH 按体回写到 GET（跟服务端同语义）。 */
   async function openMfaTab(totpLogin = true, mailOtp = false, patchDelay = false, overrides: Record<string, unknown> = {}) {
     let current: unknown = usersPayload(totpLogin, mailOtp, overrides);
     const patches: Array<Record<string, unknown>> = [];
@@ -2062,13 +2065,16 @@ describe('AdminView · 二次验证 tab（两个勾选框 + 勾选展开）', ()
     wrapper.unmount();
   });
 
-  it('拿不出第二因素 ⇒ tab 顶部红字；勾任一 ⇒ 红字消失（勾的是“有因素”，不是“有 DOM”）', async () => {
+  it('只勾了密码认证、拿不出第二因素 ⇒ tab 顶部红字（允许保存）；勾任一 ⇒ 红字消失', async () => {
     const { wrapper, panel } = await openMfaTab(false, false);
     const box = panel();
     const warning = box.get('[data-test="mfa-no-factor"]');
     expect(warning.classes(), '红字用既有 .syserr 形态').toContain('syserr');
     expect(warning.attributes('role')).toBe('alert');
-    expect(warning.text()).toContain('只用口令登录');
+    // #1214 片 2b：口径改成「只勾了密码认证」——红字在，但**不禁保存**（现状警告）。
+    expect(warning.text()).toContain('只用口令');
+    expect(warning.text()).toContain('密码认证');
+    expect(box.find('[data-test="mfa-no-usable-factor"]').exists(), '密码还勾着 ⇒ 不是空有效因素集').toBe(false);
     expect(warning.text()).not.toMatch(/undefined|admin\.fde\./);
 
     await box.get('[data-test="mail-otp-enabled"]').setValue(true);
@@ -2078,6 +2084,13 @@ describe('AdminView · 二次验证 tab（两个勾选框 + 勾选展开）', ()
     expect(box.find('[data-test="mfa-no-factor"]').exists(), '勾上验证器（已绑）⇒ 警告消失').toBe(false);
     await box.get('[data-test="mfa-totp-checkbox"]').setValue(false);
     expect(box.find('[data-test="mfa-no-factor"]').exists(), '两个都关掉 ⇒ 警告回来').toBe(true);
+
+    // #1214 片 2b：再把密码认证也取消（三位都没勾）⇒ 有效因素集为空 ⇒ 红字换成另一档，且**禁用保存**。
+    await box.get('[data-test="password-login-checkbox"]').setValue(false);
+    expect(box.find('[data-test="mfa-no-factor"]').exists(), '只勾密码那一档的红字退场').toBe(false);
+    expect(box.find('[data-test="mfa-no-usable-factor"]').exists(), '空有效因素集 ⇒ 另一句红字').toBe(true);
+    expect((box.get('[data-test="save-mfa-settings"]').element as HTMLButtonElement).disabled,
+      '空有效因素集 ⇒ 保存禁用').toBe(true);
     wrapper.unmount();
   });
 
@@ -2085,7 +2098,12 @@ describe('AdminView · 二次验证 tab（两个勾选框 + 勾选展开）', ()
     // bob：`totp_enabled: false` 但 `totp_login_enabled: true`（迁移 0030 的列默认）。
     const { wrapper, fetchFn } = await mountAdmin('/admin/users', (url, init) => {
       if ((url === '/api/admin/users' || url.startsWith('/api/admin/users?')) && !init?.method) {
-        return jsonResponse(200, { items: USERS.items.map((user) => ({ ...user, totp_login_enabled: true })) });
+        return jsonResponse(200, { items: USERS.items.map((user) => ({
+          ...user, totp_login_enabled: true, password_login_enabled: true,
+          // #1214 片 2b：邮箱码勾选框的前提是「有邮箱」⇒ 这条用例钉的是「TOTP 不约制邮件码」，
+          // 所以先给 bob 补上邮箱，不要把它和被邮箱前提置灰混为一谈。
+          email: (user as { email?: string }).email ?? `${user.login}@example.test`,
+        })) });
       }
       return undefined;
     });
@@ -2147,7 +2165,27 @@ describe('AdminView · 二次验证 tab（两个勾选框 + 勾选展开）', ()
     await flushPromises();
     expect(Object.keys(patches[2]).sort()).toEqual(['mail_otp_enabled', 'totp_login_enabled']);
     expect(patches).toHaveLength(3);
-    expect(box.text()).toContain('二次验证设置已保存');
+    expect(box.text()).toContain('登录认证方式已保存');
+    wrapper.unmount();
+  });
+
+  it('#1214 片 2b：取消密码认证 ⇒ PATCH 只带 {password_login_enabled:false}（还有 TOTP 兑底）', async () => {
+    const { wrapper, panel, patches } = await openMfaTab(true, false);
+    const box = panel();
+    const pwd = box.get('[data-test="password-login-checkbox"]');
+    expect(pwd.attributes('type')).toBe('checkbox');
+    // DTO 是 true ⇒ 初始已勾；密码认证勾上才展开自己的说明块。
+    expect(isChecked(pwd), 'DTO 里 password_login_enabled 是 true').toBe(true);
+    expect(box.find('[data-test="password-login-section"]').exists(), '勾着就展开自己的块').toBe(true);
+    expect(box.find('[data-test="login-methods-and"]').text(), 'AND 口径句写在勾选框行里')
+      .toContain('勾选的每一项都必须通过');
+    // TOTP 已绑且勾着 ⇒ 取消密码仍有一个可用因素，不落进「空有效因素集」。
+    await pwd.setValue(false);
+    expect(box.find('[data-test="password-login-section"]').exists(), '取消勾选 ⇒ 块一起收起').toBe(false);
+    expect(box.find('[data-test="mfa-no-usable-factor"]').exists()).toBe(false);
+    await box.get('[data-test="save-mfa-settings"]').trigger('click');
+    await flushPromises();
+    expect(patches).toEqual([{ password_login_enabled: false }]);
     wrapper.unmount();
   });
 
@@ -2161,7 +2199,12 @@ describe('AdminView · 二次验证 tab（两个勾选框 + 勾选展开）', ()
   it('没邮箱 ⇒ 保存禁用；绕过禁用硬点也不发 PATCH，并回一句「还没有邮箱」（两道闸各自钉住）', async () => {
     const { wrapper, fetchFn, panel } = await openMfaTab(true, false, false, { email: null });
     const box = panel();
-    await box.get('[data-test="mail-otp-enabled"]').setValue(true);
+    // #1214 片 2b：无邮箱 ⇒ 邮箱码勾选框本身禁用（前提状态就地显示，与「未绑 TOTP」同形）。
+    const mailBox = box.get('[data-test="mail-otp-enabled"]');
+    expect((mailBox.element as HTMLInputElement).disabled, '无邮箱 ⇒ 这一位拨不动').toBe(true);
+    // 绕过这一道（摘掉 disabled）才能把邮件码勾上，下面两道闸才能验得到。
+    (mailBox.element as HTMLInputElement).disabled = false;
+    await mailBox.setValue(true);
     const save = box.get('[data-test="save-mfa-settings"]');
 
     // 闸一：按钮禁用，普通点击不排队。

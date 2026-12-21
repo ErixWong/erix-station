@@ -1797,7 +1797,7 @@ onBeforeUnmount(() => {
 
       <!-- feat-261110-02：TOTP 与邮件验证码从「安全」里搬出来单独一档。
            feat-261110-03 + issue #1214 片 2b：形态是「三个勾选框（密码认证 / 验证码认证 / TOTP 认证）+
-           勾上才展开对应块」，语义改成**合取**：勾选的每一项都必须通过（不再是「任一通过」）。 -->
+           勾上才展开对应块」，语义改成**合取**：勾选的每一项都必须通过（旧的「或」口径已退场）。 -->
       <section
         id="edit-panel-mfa"
         v-show="editTab === 'mfa'"
@@ -1841,7 +1841,7 @@ onBeforeUnmount(() => {
                 v-model="editForm.mail_otp_enabled"
                 type="checkbox"
                 data-test="mail-otp-enabled"
-                :disabled="mfaBusy"
+                :disabled="mfaBusy || !editUser.email"
                 class="mt-0.5 rounded border-black/20"
               >
               {{ t('admin.fde.mailOtpCheckboxLabel') }}
@@ -1950,7 +1950,7 @@ onBeforeUnmount(() => {
           <h3 class="font-semibold">{{ t('admin.fde.mailOtpSection') }}</h3>
           <p class="mt-1 text-sm text-black/65">{{ t('admin.fde.mailOtpHint') }}</p>
           <p class="mt-2 text-sm text-black/65">
-            <!-- #1214 片 2b：已绑 TOTP 的账号在合取模型下要两项全过（不再是二选一）⇒ 标签与说明跟着分叉。 -->
+            <!-- #1214 片 2b：已绑 TOTP 的账号在合取模型下要两项全过（旧的分叉口径已退场）⇒ 标签与说明跟着分叉。 -->
             {{ editUser.totp_enabled ? t('admin.fde.mailOtpEnabledLabelAlt') : t('admin.fde.mailOtpEnabledLabel') }}
             <span class="block text-xs text-black/50">
               {{ editUser.totp_enabled ? t('admin.fde.mailOtpAltHint') : t('admin.fde.mailOtpEnabledHint') }}

@@ -2031,7 +2031,7 @@ export const en = {
     mailOtpEnabledLabel: 'Require an emailed code at sign-in',
     mailOtpEnabledHint: 'When unticked, sign-in does not require an emailed code; when ticked, this option must pass.',
     mailOtpEnabledLabelAlt: 'Verification code (when ticked together with TOTP, both must pass)',
-    mailOtpAltHint: 'This account has TOTP enrolled. When both the email code and TOTP are ticked, sign-in must pass both — no longer either-or.',
+    mailOtpAltHint: 'This account has TOTP enrolled. When both the email code and TOTP are ticked, sign-in must pass both.',
     mailOtpCurrentEmail: 'Codes will be sent to: {email}',
     mailOtpNeedsEmail: 'This user has no email yet — fill it in on the Profile tab first.',
     // feat-261110-03 turned the two-factor tab into checkboxes + expand-on-check; #1214 slice 2b turned it
