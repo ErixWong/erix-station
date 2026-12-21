@@ -323,11 +323,12 @@ test('#1197-2C 迁移脚本存在、bash -n 通过、含 --dry-run / --allow-exi
   for (const lit of ['--dry-run', '--allow-existing', 'stat -c %d', 'cp -a', '/docker/fde-station', '--self-test']) {
     assert.ok(src.includes(lit), `迁移脚本缺字面要素：${lit}`);
   }
-  // 孤儿清单必须**被调用**，不只是定义了：`/docker` 根下已有 24 个旧 D8 原案的 fde-*/work 残留，
-  // 新形态下它们会被 workspaceExists() 当成真实工位，迁移前不报出来 = 运维跑完仍有幽灵工位。
-  const orphanCalls = src.split('report_orphan_dirs').length - 1;
-  assert.ok(orphanCalls >= 2,
-    `迁移脚本必须定义并调用 report_orphan_dirs（定义 + 调用共 2 处），实到 ${orphanCalls} 处`);
+  // 「目标根下已有、源根里没有同名项」的目录清单必须**被调用**，不只是定义了：旧布局残留的 D8 期目录
+  // （内含 work/）在新形态下会被 workspaceExists() 当成真实工位，迁移前不报出来 = 运维跑完仍有幽灵工位。
+  // 返修 #1216-2：函数改名（不再叫「孤儿」，也不再让人「清掉」），调用仍在（定义 + 调用共 2 处）。
+  const reportCalls = src.split('report_target_only_dirs').length - 1;
+  assert.ok(reportCalls >= 2,
+    `迁移脚本必须定义并调用 report_target_only_dirs（定义 + 调用共 2 处），实到 ${reportCalls} 处`);
   execFileSync('bash', ['-n', decodeURIComponent(MIGRATE_SH.pathname)], { stdio: 'pipe' });
 });
 
@@ -337,4 +338,20 @@ test('#1197-2C 迁移脚本纯逻辑钉死：--map-name alice → /docker/fde-st
   assert.equal(execFileSync('bash', [sh, '--map-name', 'my-fde'], { encoding: 'utf8' }).trim(), '/docker/fde-station/users/my-fde');
   assert.throws(() => execFileSync('bash', [sh, '--map-name', '..'], { encoding: 'utf8', stdio: 'pipe' })); // rc!=0
   execFileSync('bash', [sh, '--self-test'], { stdio: 'pipe' }); // 抛错即红
+});
+
+test('#1216 迁移脚本认两个源：#1197 布局 /docker/fde-<name> 与 /srv/erix，且不再把已迁入工位叫「孤儿」', () => {
+  const sh = decodeURIComponent(MIGRATE_SH.pathname);
+  const src = fs.readFileSync(MIGRATE_SH, 'utf8');
+  // #1197 布局作为第二个迁移源
+  assert.ok(src.includes('/docker/station-portal/artifacts'), '迁移脚本必须把 #1197 布局的 artifacts 源列为迁移源');
+  assert.ok(src.includes('map_legacy_docker_userspace_name'), '必须有 #1197 布局目录名的纯函数');
+  assert.equal(
+    execFileSync('bash', [sh, '--map-legacy-name', 'fde-alice'], { encoding: 'utf8' }).trim(),
+    '/docker/fde-station/users/alice',
+    '#1197 布局 /docker/fde-alice 必须映射到 users/alice（剥 fde- 前缀）');
+  assert.throws(() => execFileSync('bash', [sh, '--map-legacy-name', 'fde-station'], { encoding: 'utf8', stdio: 'pipe' }));
+  // 报告口径：不得出现「清掉」类指令（迁移后重跑 dry-run 会把所有已迁入工位列进去）
+  assert.ok(!/清掉/.test(src.split('\n').filter((l) => l.trim().startsWith('log ')).join('\n')),
+    '迁移脚本的提示文案里不得让运维「清掉」目标根下已有目录');
 });

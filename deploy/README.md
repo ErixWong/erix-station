@@ -61,9 +61,17 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 - By default the development stack includes edge/portal/db and `station-docker-proxy`; `station-litellm` requires explicitly enabling the profile (`--profile litellm`).
 - **LiteLLM is the only LLM gateway** (LLM routing sends only a single `llm-gateway` service, upstream = `station-litellm`); integration e2e creates a LiteLLM mock model through the admin-console API and verifies the allowlist. When creating a new DB data directory, `01-litellm.sh` creates a dedicated role and database from `LITELLM_DB_PASSWORD` in `deploy/.env`. For startup and model management, see [`litellm/README.md`](litellm/README.md) and the project `AGENTS.md` §4.2.
 
-## Migrate the old `/srv` user space into `/docker/fde-station` (issue #1197 / #1216)
+## Migrate the old user space into `/docker/fde-station` (issue #1197 / #1216)
 
-`deploy/migrate-userspace-to-docker.sh` moves the pre-#1197 user space and artifacts into the new `/docker/fde-station` root: `/srv/erix/users/<fde>` → `/docker/fde-station/users/<fde>` and `/srv/erix/artifacts/*` → `/docker/fde-station/portal/artifacts/*`. The single source of truth for the target directory name is `portal/shared/user-space-dir.js` (`userSpaceDir(root, fdeName)` = `<root>/<fde_name>` — since #1216 the host directory keeps the bare FDE name, the `fde-` prefix now only marks the container / network name); the script keeps the same rule.
+`deploy/migrate-userspace-to-docker.sh` moves the pre-#1216 user space and artifacts into the new `/docker/fde-station` root. There are **two sources**, migrated side by side:
+
+| layout | users | artifacts |
+|---|---|---|
+| pre-#1197 (`/srv/erix`) | `/srv/erix/users/<fde>` | `/srv/erix/artifacts/*` |
+| #1197 (`/docker/station-*`, the default on `main`) | `/docker/fde-<fde>` (the `fde-` prefix is stripped) | `/docker/station-portal/artifacts/*` |
+| → **target** | `/docker/fde-station/users/<fde>` | `/docker/fde-station/portal/artifacts/*` |
+
+The single source of truth for the target directory name is `portal/shared/user-space-dir.js` (`userSpaceDir(root, fdeName)` = `<root>/<fde_name>` — since #1216 the host directory keeps the bare FDE name, the `fde-` prefix now only marks the container / network name); the script keeps the same rule. Two sources that map to the **same** target (`/srv/erix/users/alice` **and** `/docker/fde-alice` both exist) count as a **collision** and are refused (exit 3) unless `--allow-existing`.
 
 Three states (only the exit code is the contract):
 - **dry-run (default, or `--dry-run`)**: prints the plan + the collision list only; never `mv` / `cp` / `rm` / `chmod` / `mkdir`. Exit `0`.
@@ -72,6 +80,32 @@ Three states (only the exit code is the contract):
 
 Exit codes: `0` ok · `2` unknown argument · `3` a target already exists and `--allow-existing` was not given · `4` an invalid name segment · `5` `cp -a` verify failed (source kept, not deleted).
 
-⚠ **Host fact for #1197**: the reference host's `/docker` root already holds stale D8-era leftovers (24 of them: `fde-check01`, `fde-c4a`, `fde-prov-*`, `fde-e2eopr-<hex>`, containing `work/`). Under the new layout `workspaceExists()` treats them as real workstations, so the script lists every already-existing target as a **name collision** and refuses (exit 3) — only `--allow-existing` proceeds. Always run the dry-run first and eyeball that list.
+⚠ **Scope of what the script scans** (do not expect more than this): the script reads the target root `/docker/fde-station/users` (for the informational listing below) plus the two source layouts above — under `/docker` only sub-directories named `fde-*` (excluding `fde-station`) count as sources. A collision means *the target already exists* or *both sources map to the same target* — the script never guesses which side is right. D8-era leftovers that are still in the target root are only listed, for information: the script deletes nothing, and **do not clean them up on the strength of that listing** (after a successful migration every legitimately migrated workstation satisfies the same condition). Leftovers still sitting elsewhere under the old `/docker` root (anything that is not a source above) are not scanned by this script at all — if any are left, handle them manually; that is outside this script's job.
 
-Helpers: `--map-name <fde>` prints `/docker/fde-station/users/<fde>` (pure function, touches nothing); `--self-test` self-tests the mapping + collision logic inside a `mktemp -d` (never touches `/docker` or `/srv`). The script is not executed by slice CI (host migration needs root); CI only runs `bash -n` + `--self-test` + `--map-name`.
+Helpers: `--map-name <fde>` prints `/docker/fde-station/users/<fde>`; `--map-legacy-name fde-<fde>` prints the same for a #1197-layout directory name (both are pure functions, touching nothing); `--self-test` self-tests the mapping + collision logic inside a `mktemp -d` (never touches `/docker` or `/srv`). The script is not executed by slice CI (host migration needs root); CI only runs `bash -n` + `--self-test` + `--map-name`.
+
+### Upgrade from the #1197 layout (sites already running the `/docker/station-*` layout)
+
+`/docker/station-db` and `/docker/station-edge/{dynamic,firewall}` are **not** moved by the script (the stack has to be stopped, and they are host infrastructure directories, not per-FDE state). Do it by hand, in this order:
+
+```bash
+# 1) stop the stack
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
+
+# 2) move the host infrastructure directories
+mkdir -p /docker/fde-station/edge
+mv /docker/station-db          /docker/fde-station/db
+mv /docker/station-edge/dynamic  /docker/fde-station/edge/dynamic
+mv /docker/station-edge/firewall /docker/fde-station/edge/firewall
+
+# 3) migrate user space + artifacts (dry-run first, then execute)
+deploy/migrate-userspace-to-docker.sh --dry-run
+deploy/migrate-userspace-to-docker.sh --execute        # add --allow-existing only after eyeballing the collision list
+
+# 4) start the stack with the new compose file
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
+
+# 5) recreate the FDE containers (their mounts point at the new root now)
+```
+
+Order matters: Postgres must be moved **before** the new compose starts (otherwise it initialises an empty DB in the new directory), and the FDE containers must be recreated after the move (otherwise they keep the old binds and stop seeing `users/<fde_name>`).
