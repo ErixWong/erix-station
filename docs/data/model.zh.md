@@ -14,7 +14,7 @@
 
 ## 0. 总览
 
-环境事实（env.md）：DB 为独立 `station-db` 容器，**postgres:16**（env §10），仅 `backend` 网络内可达（H-B：`control` 已取消）、不 publish 宿主机（env §5），数据目录 `/docker/station-db/`（env §6）。
+环境事实（env.md）：DB 为独立 `station-db` 容器，**postgres:16**（env §10），仅 `backend` 网络内可达（H-B：`control` 已取消）、不 publish 宿主机（env §5），数据目录 `/docker/fde-station/db/`（env §6）。
 
 DDL 全局约定（schema.sql 头部亦有注）：
 
@@ -1399,7 +1399,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 **运维注记**：
 
-- 冷存导出 = 「可恢复但不在线」，属**将来可选项（当前不实施**，决策者 2026-09，issue #3 评论**）**：若启用，导出目标可用 `/docker/station-db/archive/`（env §6 目录约定）。需要在线可查的长期归档（P3 之后）再评估分区表（按 `day`/`created_at` RANGE 分区）或独立归档库，**v1 DDL 不上分区**（过早复杂化）。
+- 冷存导出 = 「可恢复但不在线」，属**将来可选项（当前不实施**，决策者 2026-09，issue #3 评论**）**：若启用，导出目标可用 `/docker/fde-station/db/archive/`（env §6 目录约定）。需要在线可查的长期归档（P3 之后）再评估分区表（按 `day`/`created_at` RANGE 分区）或独立归档库，**v1 DDL 不上分区**（过早复杂化）。
 - 若将来启用 `run_events` 冷存删除，则 `DELETE` 密集，需关注 autovacuum；膨胀监控直接查 DB（原理三：状态在中心）。
 - `0033` 清完存量后**空间不会自己还给磁盘**（普通 `VACUUM` 只回收页、不缩文件）：需要在低峰期手工
   `VACUUM (FULL, ANALYZE) run_events;`（`FULL` 持 `ACCESS EXCLUSIVE`，本站规模下秒级到十秒级）。

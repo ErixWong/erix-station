@@ -239,7 +239,7 @@ test('#1031·委派·名册缺件（父 run 在、名册文件没有这个子 ru
 test('#1031·委派·账本缺件（名册有件、账本文件不在 → 404，delegation.js:617）', async () => {
   const s = await startServer({ runs: [PARENT_RUN_ROW] });
   try {
-    const roster = path.join(s.userspace, 'fde-' + ADMIN.fde_name, 'home', 'delegation', 'roster', PARENT_RUN);
+    const roster = path.join(s.userspace, ADMIN.fde_name, 'home', 'delegation', 'roster', PARENT_RUN);
     fs.mkdirSync(roster, { recursive: true });
     fs.writeFileSync(path.join(roster, `${CHILD}.json`), JSON.stringify({ state: 'done' }));
     const req = {

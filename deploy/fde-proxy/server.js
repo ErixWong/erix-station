@@ -5,7 +5,7 @@
 //
 // 环境变量：
 //   SOCKET_PATH           /var/run/docker.sock 路径（默认 /var/run/docker.sock）
-//   USERSPACE_ROOT        容器内 bind source 根挂载路径（默认 /docker，与宿主同路径）
+//   USERSPACE_ROOT        容器内 bind source 根挂载路径（默认 /docker/fde-station/users，与宿主同路径）
 //   USERSPACE_ROOT_HOST   宿主侧 bind source 根路径（默认 = USERSPACE_ROOT；用于宿主路径→容器路径换算）
 //   IMAGE_ALLOWLIST       逗号分隔的镜像**全串精确**白名单（默认 traefik/whoami）
 //   MAX_MEMORY            允许的 Memory 上限（字节；0 = 不限）
@@ -20,9 +20,10 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
-// #1197 里程碑 2B：FDE 目录名（`fde-<fde_name>`）与 jail 子目录集合的**单一真值**都来自 portal/shared。
+// #1216：宿主用户空间目录名 = `<fde_name>`（不再带 `fde-` 前缀）；容器/网络名仍为 `fde-<fde_name>`。
+// #1197 里程碑 2B：FDE 目录名与 jail 子目录集合的**单一真值**都来自 portal/shared。
 // 不在 proxy 里再写一份 `'fde-'` 字面量 / 再写一份段名校验（见 deploy/fde-proxy/Dockerfile 已 COPY portal/shared）。
-import { userSpaceDir, FDE_DIR_PREFIX } from '../../portal/shared/user-space-dir.js';
+import { userSpaceDir, CONTAINER_NAME_PREFIX } from '../../portal/shared/user-space-dir.js';
 import { JAIL_RUN_CWD_HOST_SUFFIXES } from '../../portal/shared/jail-mounts.js';
 
 const NAME_SEG = '[^/]+';
@@ -350,12 +351,13 @@ function platformMountBySrcSuffix(relNorm) {
 /**
  * #1197 里程碑 2B：bind source 的**显式前缀白名单**（deny-by-default，取代旧的「只要在 USERSPACE_ROOT 下就放行」）。
  *
- * 用户空间根现在就是 `/docker`，契约旧文的「尤其拒绝 `/docker/**`」在新形态下自相矛盾（FDE 空间自己就在
- * `/docker` 下），因此改成**按本 FDE 目录下的固定后缀判定**——只允许下面两类，其余全拒：
- *   • `<userSpaceRoot>/fde-<fde>/{home,projects,cache}` —— 必须 rw（后缀集合 = jail-mounts 单一真值）；
- *   • `<userSpaceRoot>/fde-<fde>/platform/<git|skills>` —— 必须 ro，且 dest 恰为对应固定挂载点。
- * 其余一律拒（含：本 FDE 目录本身、其它 FDE 的目录（跨 FDE）、`/docker` 本身、`/docker/station-*` 任何子路径、
- * `/var/run/docker.sock`、`/`、任何含 `..` 的穿越）。前缀/目录名全部走 `userSpaceDir`/`FDE_DIR_PREFIX` 口径，
+ * 用户空间根现在是 `/docker/fde-station/users`（#1216；#1197 时曾是整个 `/docker` 根），契约旧文的「尤其拒绝 `/docker/**`」在新形态下自相矛盾（FDE 空间自己就在
+ * `/docker/fde-station/users` 下），因此改成**按本 FDE 目录下的固定后缀判定**——只允许下面两类，其余全拒：
+ * `<userSpaceRoot>/<fde>/{home,projects,cache}` —— 必须 rw（后缀集合 = jail-mounts 单一真值）；
+ * `<userSpaceRoot>/<fde>/platform/<git|skills>` —— 必须 ro，且 dest 恰为对应固定挂载点。
+ * （issue #1216：宿主目录名 = `<fde_name>`，不再带 `fde-` 前缀；容器/网络名仍是 `fde-<fde_name>`）
+ * 其余一律拒（含：本 FDE 目录本身、其它 FDE 的目录（跨 FDE）、用户空间根本身、`/docker/station-*` 任何子路径、
+ * `/var/run/docker.sock`、`/`、任何含 `..` 的穿越）。前缀/目录名全部走 `userSpaceDir`/`CONTAINER_NAME_PREFIX` 口径，
  * proxy 不再自写 `fde-` 字面量。
  *
  * @returns {string|null} 理由字符串（非空即拒）；null = 源/目标/模式三类均合法。
@@ -516,12 +518,12 @@ export function validateNetworkBody(body, opts = {}) {
 /** POST /containers/create 策略校验（deploy-contract §5 B6 / §6.2 + R3/R5）。返回理由数组；空 = 通过。 */
 export function validateCreateBody(body, opts = {}) {
   const {
-    userSpaceRoot = '/docker',
+    userSpaceRoot = '/docker/fde-station/users',
     userSpaceRootHost = userSpaceRoot,
     imageAllowlist = '',
     maxMemory = 0,
     fdeName = null, // 裸 FDE 名（'alice'），来自 ?name=fde-alice
-    containerName = fdeName ? `${FDE_DIR_PREFIX}${fdeName}` : null,
+    containerName = fdeName ? `${CONTAINER_NAME_PREFIX}${fdeName}` : null,
     allowedUsers = '1001:1000',
     maxPids = 0, // 0 = 不限
   } = opts;
@@ -607,8 +609,8 @@ export function validateCreateBody(body, opts = {}) {
     if (!Array.isArray(h.Binds)) {
       reasons.push('Binds must be an array');
     } else {
-      // #1197 2B：本 FDE 目录根 = `userSpaceDir(<root>, fde)` = `<root>/fde-<fde>`（以前这里直接 join fdeName
-      // 漏了 `fde-` 前缀 ⇒ 真实部署下 `<root>/fde-alice/home` 会被当成越界。前缀统一走单一真值）。
+      // #1216：本 FDE 目录根 = `userSpaceDir(<root>, fde)` = `<root>/<fde>`（宿主目录名不再带 `fde-` 前缀；
+      // 历史教训：曾经这里直接 join fdeName 而挂载处多了前缀 ⇒ 真实部署下被当成越界。拼法统一走单一真值）。
       const fdeRootHost = fdeName ? userSpaceDir(userSpaceRootHost, fdeName) : path.resolve(userSpaceRootHost);
       const fdeRootContainer = fdeName ? userSpaceDir(userSpaceRoot, fdeName) : path.resolve(userSpaceRoot);
       for (const b of h.Binds) {
@@ -851,7 +853,7 @@ export function createHandler({
   allowedUsers,
   ipamPools,
 } = {}) {
-  const root = userSpaceRoot || '/docker';
+  const root = userSpaceRoot || '/docker/fde-station/users';
   const hostRoot = userSpaceRootHost || root;
   const allowlist = imageAllowlist ?? 'traefik/whoami';
   const memMax = Number(maxMemory ?? 0) || 0;
@@ -917,7 +919,7 @@ export function createHandler({
       if (!name || !NETWORK_NAME_RE.test(name)) {
         return sendJson(res, 403, { error: 'create_policy_denied', reasons: ['name query param must match ^fde-[a-z0-9-]+$'] });
       }
-      const fdeName = name.slice(FDE_DIR_PREFIX.length); // 剥容器名的 `fde-` 前缀（前缀走单一真值，与 containerName 拼法对称）
+      const fdeName = name.slice(CONTAINER_NAME_PREFIX.length); // 剥容器名的 `fde-` 前缀（前缀走单一真值，与 containerName 拼法对称）
       let raw;
       try {
         raw = await readBody(req);
@@ -986,8 +988,8 @@ function main() {
   const port = Number(process.env.PORT || 2375);
   const handler = createHandler({
     socketPath: process.env.SOCKET_PATH || '/var/run/docker.sock',
-    userSpaceRoot: process.env.USERSPACE_ROOT || '/docker',
-    userSpaceRootHost: process.env.USERSPACE_ROOT_HOST || process.env.USERSPACE_ROOT || '/docker',
+    userSpaceRoot: process.env.USERSPACE_ROOT || '/docker/fde-station/users',
+    userSpaceRootHost: process.env.USERSPACE_ROOT_HOST || process.env.USERSPACE_ROOT || '/docker/fde-station/users',
     imageAllowlist: process.env.IMAGE_ALLOWLIST || 'traefik/whoami',
     maxMemory: Number(process.env.MAX_MEMORY || 0) || 0,
     maxPids: Number(process.env.MAX_PIDS || 0) || 0,

@@ -47,20 +47,20 @@ function safePathSegment(value, fallback = 'macro') {
 /**
  * 归属不明时的**显式哨兵段**（#1197 评审：空 fde_name 不要退化成 `user` 这种看着像真用户名的假目录）。
  * 选 `_unattributed`：`FDE_NAME_RE` 要求首字符是 `[a-z0-9]` ⇒ 真 `fde_name` 永不等于它（零碰撞）；
- * 目录会落在 `/docker/fde-_unattributed/reports`，仍 RW 挂载内（不退 `os.homedir()`），但一眼能看出是无主产物。
+ * 目录会落在 `/docker/fde-station/users/_unattributed/reports`，仍 RW 挂载内（不退 `os.homedir()`），但一眼能看出是无主产物。
  */
 const UNATTRIBUTED_FDE_SEGMENT = '_unattributed';
 
 /**
- * 产物根默认落点（issue #637 ②）：**用户可见的 RW 挂载** `/docker/fde-<fde_name>/reports`。
+ * 产物根默认落点（issue #637 ②）：**用户可见的 RW 挂载** `/docker/fde-station/users/<fde_name>/reports`。
  * 过去是 `os.homedir() + '/reports'` = 容器内 `/root/reports`，**没挂载** ⇒ 用户看不到、换镜像即丢。
- * 口径：`userSpaceRoot`（默认对齐 `config.userSpaceRoot` = `/docker`，portal 对它是 RW 挂载）
- *   + `userSpaceDir` 拼出的 `fde-<fde_name>`（经 `safePathSegment` 挡穿越；空/查不到 ⇒ 显式哨兵
+ * 口径：`userSpaceRoot`（默认对齐 `config.userSpaceRoot` = `/docker/fde-station/users`，portal 对它是 RW 挂载）
+ *   + `userSpaceDir` 拼出的 `<fde_name>`（#1216：宿主目录名不再带 `fde-` 前缀；经 `safePathSegment` 挡穿越；空/查不到 ⇒ 显式哨兵
  *     `UNATTRIBUTED_FDE_SEGMENT`，**不是** `user` 那种看着像真用户名的假目录）+ `reports`；`artifactPath` 再拼
- *   `<宏名>/<date>.md` ⇒ 最终 `/docker/fde-<fde_name>/reports/<宏名>/<date>.md`。
+ *   `<宏名>/<date>.md` ⇒ 最终 `/docker/fde-station/users/<fde_name>/reports/<宏名>/<date>.md`。
  * ⚠ 绝不落 `~/projects`（模型 jail 在项目 cwd，平台写到那儿会把用户收工灯弄红，W7 原本就避开）。
  */
-export function defaultReportsRoot(fdeName, userSpaceRoot = '/docker') {
+export function defaultReportsRoot(fdeName, userSpaceRoot = '/docker/fde-station/users') {
   return path.join(userSpaceDir(userSpaceRoot, safePathSegment(fdeName, UNATTRIBUTED_FDE_SEGMENT)), 'reports');
 }
 

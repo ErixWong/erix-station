@@ -107,7 +107,7 @@ test('apply 脚本：标记字面量 station-fw、两个池的兜底 DROP、dry-
 test('apply 脚本：规则文件路径口径、FIREWALL_ENABLED 开关、缺依赖退出码 2', () => {
   const src = read(SCRIPT);
   assert.ok(src.includes('STATION_FIREWALL_RULES_FILE'), '必须支持环境变量 STATION_FIREWALL_RULES_FILE');
-  assert.ok(src.includes('/docker/station-edge/firewall/rules.v4'), '缺省规则文件路径 = /docker/station-edge/firewall/rules.v4');
+  assert.ok(src.includes('/docker/fde-station/edge/firewall/rules.v4'), '缺省规则文件路径 = /docker/fde-station/edge/firewall/rules.v4');
   assert.ok(src.includes('FIREWALL_ENABLED'), '必须读 FIREWALL_ENABLED 开关');
   assert.ok(src.includes('/etc/default/station-firewall'), '必须支持可选的 /etc/default/station-firewall（与 service 的 EnvironmentFile 同一处）');
   assert.match(src, /firewall disabled/, 'FIREWALL_ENABLED=0 时要打一行「firewall disabled」');
@@ -125,8 +125,8 @@ test('systemd 单元：service / path / docker drop-in 指向正确的可执行�
   assert.match(svc, /^EnvironmentFile=-\/etc\/default\/station-firewall$/m, 'service 应可选加载开关文件');
 
   const p = read(PATH_UNIT);
-  assert.match(p, /^PathModified=\/docker\/station-edge\/firewall\/rules\.v4$/m,
-    'path 必须盯生产路径 /docker/station-edge/firewall/rules.v4（与 compose 的 FIREWALL_RULES_DIR_HOST 对齐）');
+  assert.match(p, /^PathModified=\/docker\/fde-station\/edge\/firewall\/rules\.v4$/m,
+    'path 必须盯生产路径 /docker/fde-station/edge/firewall/rules.v4（与 compose 的 FIREWALL_RULES_DIR_HOST 对齐）');
   assert.match(p, /^Unit=station-firewall\.service$/m, 'path 必须触发 station-firewall.service');
   assert.match(p, /^WantedBy=multi-user\.target$/m, 'path 必须 WantedBy=multi-user.target');
 

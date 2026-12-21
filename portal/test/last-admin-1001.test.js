@@ -153,8 +153,8 @@ function assertGuardPresent(calls, label) {
 // ============================================================================
 function gcFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-1001-gitcred-'));
-  const home = path.join(root, 'fde-admin1', 'home');
-  const platform = path.join(root, 'fde-admin1', 'platform', 'git');
+  const home = path.join(root, 'admin1', 'home');
+  const platform = path.join(root, 'admin1', 'platform', 'git');
   fs.mkdirSync(home, { recursive: true, mode: 0o2770 });
   fs.mkdirSync(platform, { recursive: true, mode: 0o755 });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

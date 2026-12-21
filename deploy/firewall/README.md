@@ -25,7 +25,7 @@ as root: creates the own chains, validates the file, commits it, and installs th
 ## Behaviour of the apply script
 
 - **Rules file path**: `$STATION_FIREWALL_RULES_FILE`, else the first argument, else
-  `/docker/station-edge/firewall/rules.v4`.
+  `/docker/fde-station/edge/firewall/rules.v4`.
 - **Switch**: `FIREWALL_ENABLED` (environment, or the optional `/etc/default/station-firewall`, which the
   service unit also loads as `EnvironmentFile=-`). `0` ⇒ log "firewall disabled" and exit `0` without
   touching any chain. Unset or `1` ⇒ apply normally.
@@ -68,7 +68,7 @@ systemctl enable --now station-firewall.path
 ```
 
 **Align the watched path with the stack.** `station-firewall.path` watches
-`/docker/station-edge/firewall/rules.v4`, which is the **compose default** of the variable
+`/docker/fde-station/edge/firewall/rules.v4`, which is the **compose default** of the variable
 `FIREWALL_RULES_DIR_HOST` (the container-internal path is fixed at `/etc/traefik/firewall`) ⇒ on a
 stack started with defaults the watched file and the file the reconciler writes are the same file,
 nothing to align. Only a stack that **overrides** `FIREWALL_RULES_DIR_HOST` (e.g. a development machine
@@ -92,7 +92,7 @@ iptables -S STATION-DOCKER-USER    # expect: ESTABLISHED,RELATED ACCEPT, per-FDE
                                    #         then restricted users' RETURN(br-/docker0) → pool DROP → intranet ACCEPT → DROP
 iptables -S INPUT | head -3        # expect the station-fw jump at position 1
 iptables -S DOCKER-USER | head -3  # ditto (re-appears after a docker daemon restart, thanks to the drop-in)
-sudo iptables-restore --test --noflush < /docker/station-edge/firewall/rules.v4   # validate the file alone
+sudo iptables-restore --test --noflush < /docker/fde-station/edge/firewall/rules.v4   # validate the file alone
 sudo systemctl restart station-firewall.service && systemctl status station-firewall.service --no-pager
 sudo /usr/local/bin/station-firewall-apply   # idempotent: running it twice changes nothing
 ```

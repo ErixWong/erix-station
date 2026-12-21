@@ -29,7 +29,7 @@ const CONFIG_PATHS = {
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-git-cli-config-'));
-  const homeDir = path.join(root, 'fde-alice', 'home');
+  const homeDir = path.join(root, 'alice', 'home');
   fs.mkdirSync(homeDir, { recursive: true, mode: 0o2770 });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return {
@@ -155,7 +155,7 @@ test('set writes escaped provider-specific YAML with FDE ownership and permissio
   }
 
   // #399：凭据行现在落平台独占文件（home 里只有 CLI 配置）。
-  assert.ok(fs.readFileSync(path.join(f.root, 'fde-alice', 'platform', 'git', 'credentials'), 'utf8').includes(encodeURIComponent(token)));
+  assert.ok(fs.readFileSync(path.join(f.root, 'alice', 'platform', 'git', 'credentials'), 'utf8').includes(encodeURIComponent(token)));
   for (const call of pool.calls) assert.ok(!JSON.stringify(call.params).includes(token));
 });
 
@@ -224,7 +224,7 @@ test('unregistered hosts and providers without a supported CLI only write git cr
   });
 
   // #399：凭据落平台文件；home 里不再出现 .git-credentials，也不得出现 CLI 配置。
-  assert.ok(fs.existsSync(path.join(f.root, 'fde-alice', 'platform', 'git', 'credentials')));
+  assert.ok(fs.existsSync(path.join(f.root, 'alice', 'platform', 'git', 'credentials')));
   assert.equal(fs.existsSync(path.join(f.homeDir, '.git-credentials')), false);
   assert.equal(fs.existsSync(path.join(f.homeDir, '.config')), false);
 });

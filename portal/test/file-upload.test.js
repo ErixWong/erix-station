@@ -53,10 +53,10 @@ function pickGidProbe(dir) {
 /** 夹具：<root>/alice/projects/proj1（含 sub/ 子目录与 sub/deep/ 两层）。 */
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-upload-'));
-  fs.mkdirSync(path.join(root, 'fde-alice', 'projects', 'proj1', 'sub', 'deep'), { recursive: true });
-  fs.mkdirSync(path.join(root, 'fde-alice', 'projects', 'empty'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'alice', 'projects', 'proj1', 'sub', 'deep'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'alice', 'projects', 'empty'), { recursive: true });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  return { root, proj: path.join(root, 'fde-alice', 'projects', 'proj1'), sub: path.join(root, 'fde-alice', 'projects', 'proj1', 'sub') };
+  return { root, proj: path.join(root, 'alice', 'projects', 'proj1'), sub: path.join(root, 'alice', 'projects', 'proj1', 'sub') };
 }
 
 const BASE = { fdeName: 'alice', cwd: '~/projects/proj1' };
@@ -405,7 +405,7 @@ function shape(fn) {
 
 test('B-7① resolveJailedDir 与 resolveJailedFile 在同一组夹具上同口径（逐项相等）', async (t) => {
   const { root, proj } = fixture(t);
-  fs.symlinkSync(path.join(root, 'fde-alice', 'projects'), path.join(proj, 'link-out'));
+  fs.symlinkSync(path.join(root, 'alice', 'projects'), path.join(proj, 'link-out'));
   fs.mkdirSync(path.join(proj, 'sub', 'real'), { recursive: true });
   fs.symlinkSync(path.join(root, 'etc'), path.join(proj, 'sub', 'deep', 'ghost-link'));
 
@@ -574,7 +574,7 @@ test('目录不存在 ⇒ 404 not_found（不为此收 body，也不 mkdir）', 
     receiveUpload({ ...BASE, userSpaceRoot: root, relPath: 'ghost', name: 'x.txt', stream: streamOf(Buffer.from('x')) }),
     { code: 'not_found', httpStatus: 404 },
   );
-  assert.equal(fs.existsSync(path.join(root, 'fde-alice', 'projects', 'proj1', 'ghost')), false, '上传不许顺手建目录');
+  assert.equal(fs.existsSync(path.join(root, 'alice', 'projects', 'proj1', 'ghost')), false, '上传不许顺手建目录');
 });
 
 test('cwd 缺 fde_name / userSpaceRoot ⇒ 500 internal（配置缺失是服务端问题，不是用户错误）', async (t) => {

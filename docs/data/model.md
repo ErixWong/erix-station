@@ -14,7 +14,7 @@
 
 ## 0. Overview
 
-Environment facts (env.md): the DB is a standalone `station-db` container, **postgres:16** (env §10), reachable only within the `backend` network (H-B: `control` has been removed), not published to the host (env §5), with data directory `/docker/station-db/` (env §6).
+Environment facts (env.md): the DB is a standalone `station-db` container, **postgres:16** (env §10), reachable only within the `backend` network (H-B: `control` has been removed), not published to the host (env §5), with data directory `/docker/fde-station/db/` (env §6).
 
 DDL global conventions (also noted in the schema.sql header):
 
@@ -1399,7 +1399,7 @@ This table originally read "`transcript_rounds.messages` (a single run can reach
 
 **Ops notes**:
 
-- Cold-storage export = "recoverable but not online"; it belongs to **the future option (not implemented now**, decision-maker 2026-09, issue #3 comment**)**: if enabled, the export target can be `/docker/station-db/archive/` (the env §6 directory convention). Only if an online-queryable long-term archive is needed (after P3) should partitioned tables (RANGE partitioning by `day`/`created_at`) or a separate archive DB be assessed; **v1 DDL does not go for partitioning** (premature complexity).
+- Cold-storage export = "recoverable but not online"; it belongs to **the future option (not implemented now**, decision-maker 2026-09, issue #3 comment**)**: if enabled, the export target can be `/docker/fde-station/db/archive/` (the env §6 directory convention). Only if an online-queryable long-term archive is needed (after P3) should partitioned tables (RANGE partitioning by `day`/`created_at`) or a separate archive DB be assessed; **v1 DDL does not go for partitioning** (premature complexity).
 - If `run_events` cold-storage deletion is ever enabled, `DELETE` becomes dense and autovacuum needs attention; bloat monitoring queries the DB directly (principle three: state lives in the centre).
 - After `0033` has cleared the pre-existing backlog, **the space does not return to the disk by itself** (a plain `VACUUM` only reclaims pages, it does not shrink the file): off-peak, a manual run of
   `VACUUM (FULL, ANALYZE) run_events;` is required (`FULL` holds `ACCESS EXCLUSIVE`, seconds to tens of seconds at this site's scale).

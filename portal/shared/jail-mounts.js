@@ -53,7 +53,7 @@ export function jailMountByKey(key) {
 
 /**
  * 拼某个 jail 挂载点的**宿主绝对路径**（已 `path.resolve` 规范化）。
- * 段名走 `userSpaceDir`（#1197：目录名 = `fde-<fde_name>`）——与 `provisioner.buildJailBinds` 的
+ * 段名走 `userSpaceDir`（#1216：宿主目录名 = `<fde_name>`，不再带 `fde-` 前缀）——与 `provisioner.buildJailBinds` 的
  * `hostRoot` 同源，两边拼出的宿主路径必须逐字相等（否则 skills 快照写到一个目录、bind 挂到另一个）。
  * @param {string} userSpaceRoot
  * @param {string} fdeName

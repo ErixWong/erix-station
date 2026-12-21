@@ -5264,7 +5264,7 @@ async function handleGetRunArtifact(req, res, ctx, runId) {
   const { filePath, row } = await artifacts.getRunArtifact(ctx.pool, {
     sessionUser: session.user,
     runId,
-    artifactsRoot: ctx.config.artifactsRoot ?? '/docker/station-portal/artifacts',
+    artifactsRoot: ctx.config.artifactsRoot ?? '/docker/fde-station/portal/artifacts',
   });
   const stat = fs.statSync(filePath);
   res.writeHead(200, {
@@ -7554,7 +7554,7 @@ async function handleInternal(req, res, ctx, url) {
       const result = await artifacts.putRunArtifact(ctx.pool, {
         user, runId, data,
         sha256: typeof shaHeader === 'string' ? shaHeader.trim() : null,
-        artifactsRoot: ctx.config.artifactsRoot ?? '/docker/station-portal/artifacts',
+        artifactsRoot: ctx.config.artifactsRoot ?? '/docker/fde-station/portal/artifacts',
         maxBytes,
         log: ctx.log,
       });

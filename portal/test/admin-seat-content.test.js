@@ -195,7 +195,7 @@ class SeatPool extends FakePool {
 }
 
 function buildTree(userspace) {
-  const root = path.join(userspace, 'fde-alice', 'projects');
+  const root = path.join(userspace, 'alice', 'projects');
   fs.mkdirSync(path.join(root, 'proj-a', 'nested'), { recursive: true });
   fs.mkdirSync(path.join(root, 'proj-a', '.git'), { recursive: true });
   // 点开头的**目录**：唯一的排除项是 `.git`，其余照常列（复审 MAJOR 1）

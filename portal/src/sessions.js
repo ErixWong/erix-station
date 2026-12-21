@@ -143,7 +143,7 @@ export function validateRunCwd(cwd, { userSpaceRoot, fdeName } = {}) {
       details: { field: 'cwd' },
     });
   }
-  const jailRoot = userSpaceDir(root, fde); // `<userSpaceRoot>/fde-<fde>`（#1197：目录名 = 容器名；resolve 已吃掉 `..`）
+  const jailRoot = userSpaceDir(root, fde); // `<userSpaceRoot>/<fde_name>`（#1216：宿主目录名不带 `fde-` 前缀，容器/网络名才带；resolve 已吃掉 `..`）
   const target = path.resolve(value);
   const rel = path.relative(jailRoot, target);
   // 逃出 jail（rel 为空/`.`/`..`/`..` 前缀/绝对）⇒ 拒（先于「是否 projects」判定，越界最严重）。

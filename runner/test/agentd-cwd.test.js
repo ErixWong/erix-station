@@ -54,10 +54,10 @@ test('P5：capacity 默认 1 → 2（同项目并行放行，pi 对齐；env 可
 //     resolveRunCwd 会对绝对形态走那条 warn 回退分支 ⇒ 落到哨兵 WRONG_SENTINEL ≠ <name> ⇒ 当场红。
 //   两侧各自跑真实的纯函数、比对的是独立从宿主路径推出的项目身份，不是同一条 message，故非恒真。
 test('#890 跨侧一致性：portal 归一的 cwd ⇒ runner resolveRunCwd 解析出同一项目目录', () => {
-  const USR = '/srv/erix/users';
+  const USR = '/docker/fde-station/users';
   const FDE = 'erix';
   const name = 'demo_app';
-  const hostAbs = path.join(USR, 'fde-' + FDE, 'projects', name); // #1197：宿主 jail 目录名 = fde-<fde_name>
+  const hostAbs = path.join(USR, FDE, 'projects', name); // #1216：宿主目录名 = `<fde_name>`（不带 `fde-` 前缀）
   // portal 侧：绝对 → 归一必须是 tilde（这就是跨侧唯一的可传输契约形态）。
   const normalized = validateRunCwd(hostAbs, { userSpaceRoot: USR, fdeName: FDE });
   assert.equal(normalized, `~/projects/${name}`, 'portal 必须把绝对 projects/<name> 折叠成 tilde');

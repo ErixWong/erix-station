@@ -24,7 +24,7 @@ root 在宿主上**应用**：建 own chain、校验文件、提交，并挂上�
 ## apply 脚本的行为
 
 - **规则文件路径**：`$STATION_FIREWALL_RULES_FILE` 优先，其次是第一个参数，最后是缺省值
-  `/docker/station-edge/firewall/rules.v4`。
+  `/docker/fde-station/edge/firewall/rules.v4`。
 - **开关**：`FIREWALL_ENABLED`（环境变量，或可选的 `/etc/default/station-firewall`，service 单元也以
   `EnvironmentFile=-` 加载它）。值为 `0` ⇒ 打一行 "firewall disabled" 并 `exit 0`，一条链都不碰。
   未设或 `1` ⇒ 正常应用。
@@ -62,7 +62,7 @@ systemctl enable --now station-firewall.path
 ```
 
 **被盯的路径要和栈对齐。** `station-firewall.path` 盯的是
-`/docker/station-edge/firewall/rules.v4`，即 compose 变量 `FIREWALL_RULES_DIR_HOST` 的**缺省值**
+`/docker/fde-station/edge/firewall/rules.v4`，即 compose 变量 `FIREWALL_RULES_DIR_HOST` 的**缺省值**
 （容器内路径固定为 `/etc/traefik/firewall`）⇒ 按缺省起的栈里，被盯的文件与 reconciler 写的文件是同一个，
 无需对齐。**只有**当这台机器**覆盖**了 `FIREWALL_RULES_DIR_HOST`（例如开发机把它指到临时目录），
 才要把 `PathModified=` 这一行改成一致，或者直接用下面的开关关掉。
@@ -83,7 +83,7 @@ iptables -S STATION-DOCKER-USER    # 期望：ESTABLISHED,RELATED ACCEPT、每 F
                                    #       随后受限用户的 RETURN(br-/docker0) → 池 DROP → 内网 ACCEPT → DROP
 iptables -S INPUT | head -3        # 期望位置 1 是带 station-fw 标记的跳转
 iptables -S DOCKER-USER | head -3  # 同上（docker daemon 重启后靠 drop-in 重新出现）
-sudo iptables-restore --test --noflush < /docker/station-edge/firewall/rules.v4   # 只校验文件本身
+sudo iptables-restore --test --noflush < /docker/fde-station/edge/firewall/rules.v4   # 只校验文件本身
 sudo systemctl restart station-firewall.service && systemctl status station-firewall.service --no-pager
 sudo /usr/local/bin/station-firewall-apply   # 幂等：连跑两次规则不变
 ```

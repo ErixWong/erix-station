@@ -125,11 +125,11 @@ test('buildContainerConfig：不 publish 端口 / bind mount 只允许本 FDE / 
   // bind mount 只允许本 FDE 用户空间（user-space §2.4）；D8 修订：worktrees 挂载已拆除（#81 P2.5）。
   // #399：第四条是平台托管凭据的 ro bind——ro 必须硬锁在 create body 里，它是凭据不被 erase 的全部保障。
   assert.deepEqual(body.HostConfig.Binds, [
-    '/srv/erix/users/fde-alice/home:/home/erix',
-    '/srv/erix/users/fde-alice/projects:/home/erix/projects',
-    '/srv/erix/users/fde-alice/cache:/home/erix/cache',
-    '/srv/erix/users/fde-alice/platform/git:/run/erix/git:ro',
-    '/srv/erix/users/fde-alice/platform/skills:/run/erix/skills:ro',
+    '/srv/erix/users/alice/home:/home/erix',
+    '/srv/erix/users/alice/projects:/home/erix/projects',
+    '/srv/erix/users/alice/cache:/home/erix/cache',
+    '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
+    '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
   ]);
   // 只接自己的 /29
   assert.equal(body.HostConfig.NetworkMode, 'fde-alice');
@@ -751,7 +751,7 @@ const DEPROVISION_DOCKER_OK = {
 test('issue #33：deprovision 收敛 active run（queue cancelled + runs finished/aborted + 合成 run_end）+ 推 SSE', async () => {
   const sqls = [];
   const notified = [];
-  const home = path.join(DEPROVISION_USER_SPACE_ROOT, 'fde-alice', 'home');
+  const home = path.join(DEPROVISION_USER_SPACE_ROOT, 'alice', 'home');
   fs.mkdirSync(home, { recursive: true });
   const credentialFile = path.join(home, '.git-credentials');
   fs.writeFileSync(credentialFile, 'https://x-access-token:secret@github.com\n', { mode: 0o640 });
@@ -789,8 +789,8 @@ test('issue #33：run 收敛失败不回滚 offboard（best-effort：token 仍�
 });
 
 test('offboarding 凭据路径不安全时拒绝标记 removed，避免误删用户空间外文件', async () => {
-  const home = path.join(DEPROVISION_USER_SPACE_ROOT, 'fde-alice', 'home');
-  fs.rmSync(path.join(DEPROVISION_USER_SPACE_ROOT, 'fde-alice'), { recursive: true, force: true });
+  const home = path.join(DEPROVISION_USER_SPACE_ROOT, 'alice', 'home');
+  fs.rmSync(path.join(DEPROVISION_USER_SPACE_ROOT, 'alice'), { recursive: true, force: true });
   fs.mkdirSync(home, { recursive: true });
   const outside = path.join(DEPROVISION_USER_SPACE_ROOT, 'outside-credential');
   fs.writeFileSync(outside, 'https://x-access-token:secret@github.com\n');
@@ -1322,16 +1322,16 @@ test('#399 ensureUserSpaceMountDirs 建出 platform/git（portal 属主 0755，�
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-provisioner-399-'));
   try {
     ensureUserSpaceMountDirs({ userSpaceRoot: root, fdeName: 'bob', uid: SELF_UID, gid: SELF_GID, log: { warn() {} } });
-    const dir = path.join(root, 'fde-bob', 'platform', 'git');
+    const dir = path.join(root, 'bob', 'platform', 'git');
     const stat = fs.statSync(dir);
     assert.ok(stat.isDirectory());
     assert.equal(stat.mode & 0o777, 0o755, 'ro bind 的宿主侧权限就是容器内读权限，必须 0755');
     // home/projects/cache 三兄弟行为不回退
     for (const sub of ['home', 'projects', 'cache']) {
-      assert.ok(fs.statSync(path.join(root, 'fde-bob', sub)).isDirectory(), `${sub} 仍要创建`);
+      assert.ok(fs.statSync(path.join(root, 'bob', sub)).isDirectory(), `${sub} 仍要创建`);
     }
     // #946：platform/skills 也要建出（portal 独占写快照的宿主目录，同 git 的 0755/不给 FDE 写权）
-    const skillsDir = path.join(root, 'fde-bob', 'platform', 'skills');
+    const skillsDir = path.join(root, 'bob', 'platform', 'skills');
     assert.ok(fs.statSync(skillsDir).isDirectory(), 'platform/skills 必须创建');
     assert.equal(fs.statSync(skillsDir).mode & 0o777, 0o755, 'platform/skills 宿主侧 0755（容器内 worker 穿越+读）');
     // 重跑幂等

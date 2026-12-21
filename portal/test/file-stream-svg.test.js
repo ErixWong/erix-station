@@ -16,7 +16,7 @@ const ARGS = { userSpaceRoot: '', fdeName: 'alice', cwd: '~/projects/proj1' };
 
 function tmpUserspace(files = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-svg-'));
-  const proj = path.join(root, 'fde-alice', 'projects', 'proj1');
+  const proj = path.join(root, 'alice', 'projects', 'proj1');
   fs.mkdirSync(proj, { recursive: true });
   for (const [name, data] of Object.entries(files)) fs.writeFileSync(path.join(proj, name), data);
   return { root, proj };

@@ -8,7 +8,7 @@
 > **本文只定义「平台 ↔ FDE 用户空间」的物化契约**：路径映射、文件清单、原子写、属主/权限、失败重试、变更感知、重建幂等、与路由的一致性、项目目录归属。**不定义实现**（materializer 代码、Docker 模板、compose 字段），实现者可按本文照做。
 >
 > **已定决策（不可改）**：
-> - **D-6 文件投递走 portal 直写宿主 bind mount**（`/docker/fde-<fde>/`），无需任何入站网络（topology §1 D-6，issue #7）。
+> - **D-6 文件投递走 portal 直写宿主 bind mount**（`/docker/fde-station/users/<fde>/`），无需任何入站网络（topology §1 D-6，issue #7）。
 > - **容器内零 LLM 凭据**：仅占位 key + `endpoint=https://llm.<base>/v1`；真实虚拟 key 由 Traefik 按来源子网注入，永不下发容器（topology §1 D-4 / 规格 §11.4）。
 > - **DB 是状态真相**：用户空间文件是 DB 的**派生视图**，不是真相（principles §1 原理三；规格 §8.1）。`ports.json` 是 `port_allocations` 的派生视图。
 > - **每 FDE 一条独立 `/29`**、**Traefik 走 host 网络**、**portal 不主动访问容器**——文件投递只走「portal 直写宿主 bind mount」，无网络路径（topology §1 D-1/D-2/D-6）。
@@ -17,7 +17,7 @@
 
 ## 0. 总览（一句话）
 
-平台物化的 FDE 侧文件（模板、`AGENTS.md`、`ports.json`、`config.json`、`manifest.json`）由 **portal（materializer）** 在 **DB 事务提交之后**、以**同目录 tmp + `fsync` + `rename` 原子替换**的方式直写宿主 `/docker/fde-<fde>/`；FDE 容器通过 bind mount 只读到**完整、自洽**的文件（靠单文件原子替换 + `manifest.json` 的 generation/sha256 保证多文件一致）。凭据类文件不属于物化/对账覆盖集，见 §4.1.1。
+平台物化的 FDE 侧文件（模板、`AGENTS.md`、`ports.json`、`config.json`、`manifest.json`）由 **portal（materializer）** 在 **DB 事务提交之后**、以**同目录 tmp + `fsync` + `rename` 原子替换**的方式直写宿主 `/docker/fde-station/users/<fde>/`；FDE 容器通过 bind mount 只读到**完整、自洽**的文件（靠单文件原子替换 + `manifest.json` 的 generation/sha256 保证多文件一致）。凭据类文件不属于物化/对账覆盖集，见 §4.1.1。
 
 ---
 
@@ -29,40 +29,40 @@
 | **物化（materialize）** | 把 DB 快照派生为文件并原子落盘的过程 |
 | **平台文件** | 由 portal/materializer 生成、写入用户空间的文件（`config.json` / `ports.json` / `AGENTS.md` / `.gitignore` / `manifest.json` / 模板）。见 §4 |
 | **generation** | 每个 FDE 用户空间的物化批次号，单调递增；是多文件一致性的提交点（见 §5.3） |
-| **宿主路径** | `/docker/fde-<fde>/...`，materializer 写盘的真实路径 |
+| **宿主路径** | `/docker/fde-station/users/<fde>/...`，materializer 写盘的真实路径 |
 | **容器路径** | `/home/<user>/...`，FDE 容器内进程（agentd/worker）看到的路径 |
 
 ---
 
 ## 2. 路径映射表（宿主 ↔ portal 容器 ↔ FDE 容器）
 
-### 2.1 为什么宿主路径放在 `/docker/fde-<fde>/`（被否决的是自造的 `/srv` 顶层命名空间——issue #1197）
+### 2.1 为什么宿主路径放在 `/docker/fde-station/users/<fde>/`（被否决的是自造的 `/srv` 顶层命名空间——issue #1197）
 
-早期草案把用户空间放在 `/srv/erix/users/<fde>/`，在**顶层就与 `/docker/` 分开**。**issue #1197 否决了这个自造的 `/srv` 顶层命名空间**——被否决的是那根多出来的根，不是它想编码的那些差异。现在每个容器（含 FDE 工位）都直接落在 `/docker/` 下，FDE 工位目录名 = `fde-<fde_name>`（= 容器名）。这些差异改由**同一根下的前缀**加挂载策略表达，而不是第二根顶层根。
-- `/docker/<名称>/`（`DATA_ROOT`）仍装着**平台服务自身的持久数据**（`station-db` 的 pg data、`station-edge` 的 acme.json / 动态配置）。它的生命周期、备份口径、属主都跟平台服务绑定（env §6）。
-- `/docker/fde-<fde>/` 是**FDE 的私人工作区**，属「用户数据」，与平台服务数据仍分属两类——下面三条差异**仍然成立**，只是不再构成另立顶层命名空间的理由：
+早期草案把用户空间放在 `/srv/erix/users/<fde>/`，在**顶层就与 `/docker/` 分开**。**issue #1197 否决了这个自造的 `/srv` 顶层命名空间**——被否决的是那根多出来的根，不是它想编码的那些差异。自 #1216 起，每一个部署数据目录都落在 `/docker/fde-station/` 下：FDE 工位目录名就是 `<fde_name>`，**不再带 `fde-` 前缀**——该前缀现在只标记**容器名/网络名**（`fde-<fde_name>`，`portal/shared/user-space-dir.js` 的 `CONTAINER_NAME_PREFIX`），旧的「目录名 = 容器名」恒等式已作废。这些差异改由 `/docker/fde-station/` 这根专门的根加挂载策略表达，而不是第二根顶层根。
+- `/docker/fde-station/<名称>/`（`DATA_ROOT`）仍装着**平台服务自身的持久数据**（`station-db` 的 pg data、`station-edge` 的 acme.json / 动态配置）。它的生命周期、备份口径、属主都跟平台服务绑定（env §6）。
+- `/docker/fde-station/users/<fde>/` 是**FDE 的私人工作区**，属「用户数据」，与平台服务数据仍分属两类——下面三条差异**仍然成立**，只是不再构成另立顶层命名空间的理由：
   1. **生命周期不同**：offboarding 只停用账号；平台 `users` 行永久保留，workspace 默认不自动清理。只有显式设置 `ERIX_WORKSPACE_RETENTION_DAYS > 0` 才会到期删除 workspace 目录，且不会删除用户或关联 DB 行。
   2. **访问主体不同**：用户空间要被 FDE 容器 bind mount（读/写）；平台服务数据**绝不**挂进 FDE 容器（否则 FDE 可读 pg data / traefik 配置）。
   3. **属主/容量隔离不同**：用户空间按 FDE 分目录、按 FDE 计容量；平台服务数据按服务分目录。
-- **被否决（留档，#1197）**：自造的顶层 `/srv/erix/users` 命名空间（FHS `/srv` = 本机提供的服务的数据目录），与 `/docker/` 在**顶层就分开**，以免备份脚本/运维混为一谈。这根额外的根已被废除——同样的隔离现由 `/docker` 下的 `fde-` 前缀、`userSpaceDir` 的段名校验、materializer/provisioner 的 realpath 归属校验，以及 proxy 的 deny-by-default bind 白名单（#1197 2B）承担。
-- **结论**：`USER_SPACE_ROOT = /docker`（env §6），每 FDE 一个 `fde-<fde_name>` 子目录。目录名在**单一处**拼出——`portal/shared/user-space-dir.js` 的 `userSpaceDir(root, fdeName)`（`= <root>/fde-<fde_name>`）；无调用方手拼 `fde-` 前缀。宿主路径与 portal 容器内路径**同为** `/docker/fde-<fde>/`。
+- **被否决（留档，#1197）**：自造的顶层 `/srv/erix/users` 命名空间（FHS `/srv` = 本机提供的服务的数据目录），与 `/docker/` 在**顶层就分开**，以免备份脚本/运维混为一谈。这根额外的根已被废除——同样的隔离现由专门的根 `/docker/fde-station/users`、`userSpaceDir` 的段名校验、materializer/provisioner 的 realpath 归属校验，以及 proxy 的 deny-by-default bind 白名单（#1197 2B）承担。
+- **结论**：`USER_SPACE_ROOT = /docker/fde-station/users`（env §6），每 FDE 一个 `<fde_name>` 子目录（#1216 起不带 `fde-` 前缀——只有容器名/网络名仍带）。目录名在**单一处**拼出——`portal/shared/user-space-dir.js` 的 `userSpaceDir(root, fdeName)`（`= <root>/<fde_name>`）；无调用方手拼前缀。宿主路径与 portal 容器内路径**同为** `/docker/fde-station/users/<fde>/`。
 
 ### 2.2 三层路径映射
 
 | 层 | 路径 | 说明 |
 |---|---|---|
-| **宿主** | `/docker/fde-<fde>/` | materializer 写盘的真实根；子目录见 §2.3 |
-| **portal 容器** | `/docker/fde-<fde>/`（**同路径**，RW bind mount） | portal 需要创建/删除 `fde-<fde>` 目录、直写任意 FDE 的文件，故挂**整个 `/docker` 根**，且容器内路径与宿主一致，materializer 无需做路径翻译 |
+| **宿主** | `/docker/fde-station/users/<fde>/` | materializer 写盘的真实根；子目录见 §2.3 |
+| **portal 容器** | `/docker/fde-station/users/<fde>/`（**同路径**，RW bind mount） | portal 需要创建/删除 `<fde>` 目录、直写任意 FDE 的文件，故挂**整个用户空间根**（`/docker/fde-station/users`，#1216；容器内与宿主同路径），且因为同路径，materializer 无需做路径翻译 |
 | **FDE 容器** | `/home/<user>/`（HOME）+ 三条子挂载，另有一条**只读**凭据挂载 `/run/erix/git`（#399，不在 HOME 下；见 §2.4） | 容器内进程看到的路径；**与宿主路径不一致**（见 §2.4 理由） |
 
-> **是否挂到 portal 容器：是**。portal 是写用户空间的服务（D-6），所以 portal 以 RW 挂 `/docker`——挂的是**整个** `/docker` 根，不只是用户空间。`station-edge`（Traefik）与 `station-db` **不挂**用户空间（Traefik 只读自己 `/docker/station-edge/` 的动态配置，station-db 只挂自己的 pg data）。
+> **是否挂到 portal 容器：是**。portal 是写用户空间的服务（D-6），所以 portal 以 RW 挂用户空间根——#1216 起就是 `${ERIX_USERSPACE_ROOT_HOST:-/docker/fde-station/users}:/docker/fde-station/users`，只挂 users 这棵子树，不再是整个 `/docker`。`station-edge`（Traefik）与 `station-db` **不挂**用户空间（Traefik 只读自己 `/docker/fde-station/edge/` 的动态配置，station-db 只挂自己的 pg data）。
 >
-> ⚠️ **一条因 #1197 而变的边界（诚实写清）**：因为 portal 现在 RW 挂整个 `/docker`，旧防线「平台服务数据不在用户空间里、portal 碰不到」**不再成立**——同一根下 portal 按路径可以走到平台服务目录。新防线**不是**「portal 只能写用户空间」（那样会把隔离说得过硬）；而是：`userSpaceDir` 的段名校验（拒 `..`/空串/`/`）、materializer/provisioner 的 realpath 归属校验，以及判定 FDE 容器能挂什么的 proxy deny-by-default bind 白名单（#1197 2B）。
+> ⚠️ **一条变了两次的边界（#1197，随后被 #1216 又收紧回来；诚实写清）**：#1197 曾 RW 挂整个 `/docker`，于是旧防线「平台服务数据不在用户空间里、portal 碰不到」不再成立——同一根下 portal 按路径可以走到平台服务目录。**#1216 把它收紧回来**：compose 现在挂的是 `${ERIX_USERSPACE_ROOT_HOST:-/docker/fde-station/users}:/docker/fde-station/users`，portal 只 RW 挂 users 这棵子树，平台服务目录（`/docker/fde-station/db` 的 pg data、`/docker/fde-station/edge` 的 acme.json / 动态配置）**不挂进 portal**——旧防线靠挂载范围重新成立。没被放松的是第二条线：`userSpaceDir` 的段名校验（拒 `..`/空串/`/`）、materializer/provisioner 的 realpath 归属校验，以及判定 FDE 容器能挂什么的 proxy deny-by-default bind 白名单（#1197 2B）。
 
-### 2.3 宿主目录布局（`/docker/fde-<fde>/`）
+### 2.3 宿主目录布局（`/docker/fde-station/users/<fde>/`）
 
 ```
-/docker/fde-<fde>/
+/docker/fde-station/users/<fde>/
 ├── home/                       # 容器 HOME 的内容（挂到 /home/<user>）
 │   ├── AGENTS.md               # 平台文件（**工位约定 + 平台约束的单一真相**：含预览访问要求链，§4.1.2）
 │   ├── .git-credentials        # 遗留/FDE 自配凭据（github 等自配 host 归它；平台托管行已迁 platform/，§4.1.1）
@@ -92,11 +92,11 @@
 
 | 宿主源 | FDE 容器目标 | 用途 | 属主（§6） |
 |---|---|---|---|
-| `/docker/fde-<fde>/home` | `/home/<user>` | HOME | `erix`(1000) |
-| `/docker/fde-<fde>/projects` | `/home/<user>/projects` | 项目目录 | `erix`(1000) |
-| `/docker/fde-<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5：cwd 直达项目目录，agentd 不再建 worktree；实现 = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES` = home/projects/cache）。老用户空间里可能仍有残留目录，但已不是挂载项也不是 run 工作区 | — |
-| `/docker/fde-<fde>/cache` | `/home/<user>/cache` | 依赖缓存 | `erix`(1000) |
-| `/docker/fde-<fde>/platform/git`（**ro**） | `/run/erix/git` | 平台托管 Git 凭据（#399）：portal 独占写，容器内连 root 都写不动；镜像 `/etc/gitconfig` 的 fill-only helper 读 `/run/erix/git/credentials`（排在 `store` 前，先答先赢） | portal(root)，`0755`/文件 `0644`（ro bind 不改权限、只拦写；容器内按 UID 可读） |
+| `/docker/fde-station/users/<fde>/home` | `/home/<user>` | HOME | `erix`(1000) |
+| `/docker/fde-station/users/<fde>/projects` | `/home/<user>/projects` | 项目目录 | `erix`(1000) |
+| `/docker/fde-station/users/<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5：cwd 直达项目目录，agentd 不再建 worktree；实现 = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES` = home/projects/cache）。老用户空间里可能仍有残留目录，但已不是挂载项也不是 run 工作区 | — |
+| `/docker/fde-station/users/<fde>/cache` | `/home/<user>/cache` | 依赖缓存 | `erix`(1000) |
+| `/docker/fde-station/users/<fde>/platform/git`（**ro**） | `/run/erix/git` | 平台托管 Git 凭据（#399）：portal 独占写，容器内连 root 都写不动；镜像 `/etc/gitconfig` 的 fill-only helper 读 `/run/erix/git/credentials`（排在 `store` 前，先答先赢） | portal(root)，`0755`/文件 `0644`（ro bind 不改权限、只拦写；容器内按 UID 可读） |
 
 > **为什么容器内路径是 `/home/<user>` 而不是「宿主路径与容器内一致」**：原规格 §12.1 写「bind mount 到容器内同路径（路径一致性约定）」，那是**未定稿的临时表述**（issue #7 指出的缺口之一）。把容器内 HOME 定为 `/home/<user>`（标准 Linux 家目录）有三个好处：
 > 1. **避免把宿主路径泄漏进容器**：容器内进程、`$HOME`、shell 提示符、`~` 展开、各类工具写 `~/.config` / `~/.cache` 都落到 `/home/<user>`，而不是 `/docker/...`——镜像与工具对「家目录」的假设全部成立。
@@ -128,7 +128,7 @@
 
 ## 4. 文件清单表（每个生成文件的契约）
 
-> 路径一律用**容器内绝对路径**（读者视角）；宿主路径 = 把 `/home/<user>` 换成 `/docker/fde-<fde>/home`、`/home/<user>/projects` 换成 `/docker/fde-<fde>/projects`（§2.4）。
+> 路径一律用**容器内绝对路径**（读者视角）；宿主路径 = 把 `/home/<user>` 换成 `/docker/fde-station/users/<fde>/home`、`/home/<user>/projects` 换成 `/docker/fde-station/users/<fde>/projects`（§2.4）。
 >
 > 「是否随 allocation 变化」指：`port_allocations`（端口分配）发生变化时，该文件内容是否必须重写。
 
@@ -374,8 +374,8 @@ materializer 对所有 JSON 统一「**固定键序**（按渲染模板插入序
 
 | 对象 | 属主 | 模式 | 说明 |
 |---|---|---|---|
-| `/docker`（宿主根） | root:root | `0755` | 由 materializer `ensureDirSafe(root, root, { mode: 0o755, uid: null, gid: null })` 创建。仅 portal（root）可写；portal 以 RW 挂**整个** `/docker`，所以平台服务目录同根、按路径可达（见 §2.2 诚实边界）；`station-edge`/`station-db` 只 RW 挂自己那一份服务子目录 |
-| `/docker/fde-<fde>/` 及其下**每轮 reconcile 的**工作区目录（`home`、`projects`、`cache`） | `erix`(1000):`erix`(1000) | **`0770`**（组 rwx，**无 setgid**） | 组 rwx 使 agentd(1001)/worker(1002) 可读写（三者主组恒为 1000）；**不需要 setgid**——新建子项的 GID 由写入进程的**主组**决定（恒 1000），不由目录的 setgid 位决定。口径与成因见本节末「为什么不需要 setgid」 |
+| `/docker/fde-station/users`（宿主用户空间根） | root:root | `0755` | 由 materializer `ensureDirSafe(root, root, { mode: 0o755, uid: null, gid: null })` 创建。仅 portal（root）可写；#1216 起 portal 只 RW 挂这棵子树（见 §2.2 诚实边界），因此与它并列的平台服务目录（`/docker/fde-station/db`、`/docker/fde-station/edge`、`/docker/fde-station/portal/artifacts`）不挂进 portal；`station-edge`/`station-db` 只 RW 挂自己那一份服务子目录 |
+| `/docker/fde-station/users/<fde>/` 及其下**每轮 reconcile 的**工作区目录（`home`、`projects`、`cache`） | `erix`(1000):`erix`(1000) | **`0770`**（组 rwx，**无 setgid**） | 组 rwx 使 agentd(1001)/worker(1002) 可读写（三者主组恒为 1000）；**不需要 setgid**——新建子项的 GID 由写入进程的**主组**决定（恒 1000），不由目录的 setgid 位决定。口径与成因见本节末「为什么不需要 setgid」 |
 | `projects/<p>/`（**只创建一次**的那类，由 `sessions.js` `createSession` 建） | `erix`(1000):`erix`(1000) | **实测 `2770`**（首轮 `chmod` 时属组仍 == 进程 egid 0 ⇒ setgid 落得下，见成因 (a) 第 2 步） | ⚠ **同一棵树里 setgid 位是混的，别当一致状态**（真机实测 `<fde>/projects/probe-343`、`blind/projects/r1-app` = `2770`，同树 `<fde>/projects/probe-261014` = `770`）：同一项目再建第二个 session 会被下一轮 `chmod` 清成 `0770`。遗留的 `home/worktrees` 还见过 `2755`（在 `2770` 父目录里新建会**继承** setgid + umask `0022`）⇒ 结论同上：setgid 在这里不承载访问权 |
 | `.erix/`（HOME 级与项目级） | `erix`(1000):`erix`(1000) | `0750` | FDE 可管理 `skills/todos`；平台文件在其中为 root 属只读（下一行）；agentd/worker 只读 |
 | `.cache/station/spool/`（事件 spool，**尚未实现**） | `erix`(1000):`erix`(1000) | 口径随创建者，**先不给数字** | spool 目前不落盘（runner README §7.5 待定项），全仓无创建该目录的代码 ⇒ 无法指到实测。将来落盘时按成因 (a) 判：**portal 建 ⇒ `0770`**（属组交出后被清）；**agentd/worker 建 ⇒ `2770` 会真落下**（其主组 1000 == egid，`chmod` 清不掉）。需要组写的结论不变（agentd 与 worker 都写） |
@@ -419,7 +419,7 @@ setgid 只影响**新建子项的属组**，一个 mode 位都不改；「组能
 
 materializer 所有写入路径**只能由 DB 白名单值派生**，并做符号链接防御：
 
-1. **名字白名单**：`<fde>` 与 `<project>` 只取 DB 值，`<project>` 受 `CHECK (name ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')` 约束（schema.sql），`<fde>` 同受用户名校验——**不可能**出现 `..`、`/`、绝对路径、空段。任何拼出的路径先 `realpath`/规范校验，且每 FDE 目录根由单点 `userSpaceDir(root, fdeName)`（`= /docker/fde-<fde>`）拼出；越出 `/docker/fde-<fde>/` 即拒。
+1. **名字白名单**：`<fde>` 与 `<project>` 只取 DB 值，`<project>` 受 `CHECK (name ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')` 约束（schema.sql），`<fde>` 同受用户名校验——**不可能**出现 `..`、`/`、绝对路径、空段。任何拼出的路径先 `realpath`/规范校验，且每 FDE 目录根由单点 `userSpaceDir(root, fdeName)`（`= /docker/fde-station/users/<fde>`）拼出；越出 `/docker/fde-station/users/<fde>/` 即拒。
 2. **`O_NOFOLLOW` + `O_EXCL`**：写 temp 用 `O_CREAT|O_EXCL|O_NOFOLLOW`；rename 前对**目标路径的每一段目录**做 `lstat` 校验：是符号链接 → **拒绝 + 告警**（视为 FDE 篡改，`materialize_path_tampered`）。`rename()` 本身**不跟随目标文件的符号链接**（替换的是链接本身），所以最终文件不能被预置 symlink 劫持；真正要防的是**目录段**被换成 symlink（如把 `projects/proj1/.erix` 换成指向他 FDE 目录的链接）。
 3. **先建目录、后写文件**：materializer 先 `mkdir -p` 并校验目录属主（不满足则 `chown`/重建），再写文件；目录缺失时创建，目录为 symlink 时拒写。
 4. **从不读回用户空间内容做决策**：materializer 的输入**只来自 DB**，不把用户空间文件当输入——避免「FDE 篡改文件 → 平台行为被污染」。
@@ -597,7 +597,7 @@ materializer 所有写入路径**只能由 DB 白名单值派生**，并做符�
 | 文件权限是安全边界吗 | **不是**（principles §1 原理四）。只防误改；真正边界是网络（每 FDE 独立 `/29`、不 publish、ingress 唯一、LLM 唯一出口）。 |
 | 平台文件泄漏什么 | 物化平台文件无真实密钥：占位 key 无价值、endpoint 是内网 `llm.<base>`、`ports.json` 是 FDE 自己的端口。`.git-credentials` 是 FDE 单独授权的 Git 主机凭据文件；**真实 LLM key / DB 凭据 / runner token 永不进入用户空间文件**。宿主侧有权访问该用户空间的进程可读取 Git token 明文，这是接受的残余风险。 |
 | FDE 能否破坏自己 | 能（有 root）——**接受**（runner §11.3 同口径）；只保证「他人/平台状态不被单个 FDE 破坏」。 |
-| 跨 FDE 隔离 | bind mount 每 FDE 只挂自己的 `/docker/fde-<fde>/`（且只四条白名单子路径，#1197 2B）；materializer 只按 DB `fde_id` 写对应目录；名字白名单 + 无 `..`（§6.3）防越目录。 |
+| 跨 FDE 隔离 | bind mount 每 FDE 只挂自己的 `/docker/fde-station/users/<fde>/`（且只四条白名单子路径，#1197 2B）；materializer 只按 DB `fde_id` 写对应目录；名字白名单 + 无 `..`（§6.3）防越目录。 |
 | 单 FDE 写入路径 | materializer 不读回用户空间内容做决策（§6.3-4），杜绝「FDE 篡改文件反灌平台」。 |
 
 ---

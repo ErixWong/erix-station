@@ -520,7 +520,7 @@ function safeWorkspaceDirectory(root, fdeName) {
     if (err?.code === 'ENOENT') return null;
     throw err;
   }
-  const target = userSpaceDir(resolvedRoot, fdeName); // #1197：目录名 = `fde-<fde_name>`
+  const target = userSpaceDir(resolvedRoot, fdeName); // #1216：宿主目录名 = `<fde_name>`（不带 `fde-` 前缀）
   assertSafePath(resolvedRoot, target);
   let targetStat;
   try {

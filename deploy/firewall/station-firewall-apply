@@ -27,7 +27,7 @@ CHAIN_INPUT="STATION-INPUT"                  # 宿主本地服务面（被 INPUT
 CHAIN_DOCKER_USER="STATION-DOCKER-USER"      # 转发/发布面（被 DOCKER-USER 跳进来）
 POOL_DEFAULT="10.200.0.0/16"                 # 兜底 DROP 的覆盖范围（池段 ≠ 放行段，这里只用于「拒」）
 POOL_LARGE="10.201.0.0/16"
-DEFAULT_RULES_FILE="/docker/station-edge/firewall/rules.v4"
+DEFAULT_RULES_FILE="/docker/fde-station/edge/firewall/rules.v4"
 ENV_FILE="/etc/default/station-firewall"     # 可选的开关落盘位置（systemd 单元里是 EnvironmentFile=-）
 
 log()  { printf '[station-firewall] %s\n' "$*"; }
