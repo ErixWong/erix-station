@@ -71,18 +71,22 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 | #1197（`/docker/station-*`，main 的缺省） | `/docker/fde-<fde>`（剥掉 `fde-` 前缀） | `/docker/station-portal/artifacts/*` |
 | → **目标** | `/docker/fde-station/users/<fde>` | `/docker/fde-station/portal/artifacts/*` |
 
-目标目录名的唯一真值是 `portal/shared/user-space-dir.js`（`userSpaceDir(root, fdeName)` = `<root>/<fde_name>`——#1216 起宿主目录就用 FDE 本名，`fde-` 前缀只再标记容器名/网络名），脚本沿用同一口径。两个源映射到**同一个目标**（`/srv/erix/users/alice` 与 `/docker/fde-alice` 同时存在）算**撞名**，默认拒绝（退出码 3），除非给 `--allow-existing`。
+目标目录名的唯一真值是 `portal/shared/user-space-dir.js`（`userSpaceDir(root, fdeName)` = `<root>/<fde_name>`——#1216 起宿主目录就用 FDE 本名，`fde-` 前缀只再标记容器名/网络名），脚本沿用同一口径。
+
+脚本是**两阶段**的：阶段一只读地扫完两个源（userspace + artifacts）、生成计划与撞名清单，不写任何东西；阶段二只有 `--execute` 且闸门通过后才按计划落盘。**任何 exit 3 都发生在任何写入之前。** 撞名两种，处置不同：
+- **跨源撞名**（两个不同的源映射到**同一个目标**，`/srv/erix/users/alice` 与 `/docker/fde-alice` 同时存在）：**永远拒绝（退出码 3）**，`--allow-existing` **不能**放行（脚本不猜哪份对，人工先挪开一份再跑）。
+- **目标已存在**：未给 `--allow-existing` ⇒ exit 3（dry-run 与 `--execute` 同，写入之前退出）；给了 `--allow-existing` ⇒ 这些项从计划里剔除（跳过），其余照跑。
 
 三态（只有退出码是契约）：
-- **dry-run（默认，或 `--dry-run`）**：只打印计划 + 撞名清单；绝不 `mv` / `cp` / `rm` / `chmod` / `mkdir`。退出 `0`。
-- **execute（`--execute`，别名 `--apply`）**：真正落盘。同设备用 `mv`；跨设备（用 `stat -c %d` 比较最近的已存在祖先判出）走 `cp -a` + 校验（文件数 + `du -sb`）后才 `rm` 源。保属主 / `0770` 需要 root。绝不 `chmod -R`。
-- **allow-existing（`--allow-existing`，只对 `--execute` 有意义）**：目标已存在时跳过而非拒绝。
+- **dry-run（默认，或 `--dry-run`）**：只打印计划 + 撞名清单；绝不 `mv` / `cp` / `rm` / `chmod` / `mkdir`。有撞名且未给 `--allow-existing` 时它**也** exit `3`，可当闸门用。
+- **execute（`--execute`，别名 `--apply`）**：阶段二按计划落盘。同设备用 `mv`；跨设备（用 `stat -c %d` 比较最近的已存在祖先判出）走 `cp -a` + `verify_copy` 校验（逐文件 `cmp` 内容比对 + 符号链接指向校验 + 条目计数）后才 `rm` 源。保属主 / `0770` 需要 root。绝不 `chmod -R`。
+- **allow-existing（`--allow-existing`）**：对 dry-run **与** `--execute` 都生效；只把「目标已存在」的项从计划里剔除（跳过）；跨源撞名仍 exit `3`，不因它放行。
 
-退出码：`0` 正常 · `2` 未知参数 · `3` 目标已存在且未给 `--allow-existing` · `4` 非法名段 · `5` `cp -a` 校验失败（保留源、不删）。
+退出码：`0` 正常 · `2` 未知参数 · `3` 撞名（跨源：一律；目标已存在：未给 `--allow-existing`）——**尚未写入任何东西** · `4` 非法名段 · `5` `cp -a` 校验失败（保留源、不删）。
 
-⚠ **脚本实际扫的范围**（别指望更多）：脚本读目标根 `/docker/fde-station/users`（用于下面的纯提示清单）加上上面那两个源布局——`/docker` 下只认名为 `fde-*` 的子目录（`fde-station` 除外）为源。撞名指「目标已存在」或「两个源指向同一目标」——脚本从不猜哪边对。仍留在目标根里的旧 D8 期残留**只列出来做提示**：脚本不删任何东西，也**不要据此去清理**（迁移成功后，每一个合法迁入的工位都满足同一个条件）。旧 `/docker` 根下其它位置（不属于上面那两个源）的残留本脚本压根不扫——如果还留在那儿，需人工处理，不归本脚本。
+⚠ **脚本实际扫的范围**（别指望更多）：脚本读目标根 `/docker/fde-station/users`（用于下面的纯提示清单）加上上面那两个源布局——`/docker` 下只认**名为 `fde-*`（`fde-station` 除外）且看起来像工位**的子目录为源：目录下至少有 `home` / `projects` / `cache` 之一（`looks_like_workstation_dir`；`fde-` 是约定保留给工位的前缀）。名字是 `fde-*` 但不具工位结构的，列入**跳过（不像工位：缺 home/projects/cache）**清单、绝不搬。撞名指「目标已存在」或「两个源指向同一目标」——脚本从不猜哪边对。仍留在目标根里的旧 D8 期残留**只列出来做提示**：脚本不删任何东西，也**不要据此去清理**（迁移成功后，每一个合法迁入的工位都满足同一个条件）。旧 `/docker` 根下其它位置（不属于上面那两个源）的残留本脚本压根不扫——如果还留在那儿，需人工处理，不归本脚本。
 
-辅助：`--map-name <fde>` 打印 `/docker/fde-station/users/<fde>`；`--map-legacy-name fde-<fde>` 对 #1197 布局目录名做同一映射（两者均为纯函数，不碰文件系统）；`--self-test` 在 `mktemp -d` 里自测映射与撞名判定（绝不碰 `/docker` 或 `/srv`）。切片 CI 不执行本脚本（宿主迁移需 root），CI 只跑 `bash -n` + `--self-test` + `--map-name`。
+辅助：`--map-name <fde>` 打印 `/docker/fde-station/users/<fde>`；`--map-legacy-name fde-<fde>` 对 #1197 布局目录名做同一映射（两者均为纯函数，不碰文件系统）；`--self-test` 在 `mktemp -d` 里自测映射 + 撞名 + 计划闸门逻辑 + 工位判据（绝不碰 `/docker` 或 `/srv`）。切片 CI 不执行本脚本（宿主迁移需 root），CI 只跑 `bash -n` + `--self-test` + `--map-name`。
 
 ### 从 #1197 布局升级（已上过 `/docker/station-*` 布局的站）
 
@@ -93,14 +97,19 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
 
 # 2) 搬宿主基础设施目录
+#    先显式前置检查：目标已存在时 `mv` 会把源搬进目标**里面**（compose 仍挂目标本身 ⇒ 起空库），
+#    所以见到就停、人工处理。用 `mv -T`：目标存在时拒绝搬，而不是嵌套进去。
+for d in /docker/fde-station/db /docker/fde-station/edge/dynamic /docker/fde-station/edge/firewall; do
+  [ -e "$d" ] && { echo "STOP: 目标已存在，先人工处理：$d"; exit 1; }
+done
 mkdir -p /docker/fde-station/edge
-mv /docker/station-db          /docker/fde-station/db
-mv /docker/station-edge/dynamic  /docker/fde-station/edge/dynamic
-mv /docker/station-edge/firewall /docker/fde-station/edge/firewall
+mv -T /docker/station-db           /docker/fde-station/db
+mv -T /docker/station-edge/dynamic /docker/fde-station/edge/dynamic
+mv -T /docker/station-edge/firewall /docker/fde-station/edge/firewall
 
 # 3) 迁用户空间 + artifacts（先干跑，再 --execute）
 deploy/migrate-userspace-to-docker.sh --dry-run
-deploy/migrate-userspace-to-docker.sh --execute        # 只有看过撞名清单后才加 --allow-existing
+deploy/migrate-userspace-to-docker.sh --execute        # 只有看过撞名清单后才加 --allow-existing（它不会放行跨源撞名）
 
 # 4) 用新 compose 起栈
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d

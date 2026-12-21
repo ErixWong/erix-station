@@ -71,18 +71,22 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down -v
 | #1197 (`/docker/station-*`, the default on `main`) | `/docker/fde-<fde>` (the `fde-` prefix is stripped) | `/docker/station-portal/artifacts/*` |
 | → **target** | `/docker/fde-station/users/<fde>` | `/docker/fde-station/portal/artifacts/*` |
 
-The single source of truth for the target directory name is `portal/shared/user-space-dir.js` (`userSpaceDir(root, fdeName)` = `<root>/<fde_name>` — since #1216 the host directory keeps the bare FDE name, the `fde-` prefix now only marks the container / network name); the script keeps the same rule. Two sources that map to the **same** target (`/srv/erix/users/alice` **and** `/docker/fde-alice` both exist) count as a **collision** and are refused (exit 3) unless `--allow-existing`.
+The single source of truth for the target directory name is `portal/shared/user-space-dir.js` (`userSpaceDir(root, fdeName)` = `<root>/<fde_name>` — since #1216 the host directory keeps the bare FDE name, the `fde-` prefix now only marks the container / network name); the script keeps the same rule.
+
+The script is **two-phase**: phase 1 scans both sources read-only (userspace + artifacts) and builds the plan plus the collision lists, without writing anything; phase 2 only writes the plan under `--execute`, after the gate. **Every exit 3 happens before any write.** Two kinds of collision, handled differently:
+- **cross-source collision** — two different sources map to the **same** target (`/srv/erix/users/alice` **and** `/docker/fde-alice` both exist): **always refused (exit 3)**; `--allow-existing` does **not** let it through (the script never guesses which side is right — move one aside by hand and re-run).
+- **target already exists**: without `--allow-existing` → exit 3 (dry-run and `--execute` alike, before any write); with `--allow-existing` → those entries are dropped from the plan (skipped) and the rest runs.
 
 Three states (only the exit code is the contract):
-- **dry-run (default, or `--dry-run`)**: prints the plan + the collision list only; never `mv` / `cp` / `rm` / `chmod` / `mkdir`. Exit `0`.
-- **execute (`--execute`, alias `--apply`)**: does the move. Same-device entries use `mv`; cross-device entries (detected with `stat -c %d` on the nearest existing ancestor) use `cp -a` + a verify (file count + `du -sb`) and only then `rm` the source. Needs root to preserve owner / `0770`. Never `chmod -R`.
-- **allow-existing (`--allow-existing`, only meaningful with `--execute`)**: skip already-existing targets instead of refusing them.
+- **dry-run (default, or `--dry-run`)**: prints the plan + the collision list only; never `mv` / `cp` / `rm` / `chmod` / `mkdir`. It still exits `3` when there is a collision and `--allow-existing` was not given, so it can be used as a gate.
+- **execute (`--execute`, alias `--apply`)**: phase 2 writes the plan. Same-device entries use `mv`; cross-device entries (detected with `stat -c %d` on the nearest existing ancestor) use `cp -a` followed by `verify_copy` — a per-file `cmp` content comparison, a symlink-target check and an entry-count check — and only then `rm` the source. Needs root to preserve owner / `0770`. Never `chmod -R`.
+- **allow-existing (`--allow-existing`)**: applies to dry-run **and** `--execute`; it only drops "target already exists" entries from the plan (they are skipped). A cross-source collision still exits `3` and is never let through by it.
 
-Exit codes: `0` ok · `2` unknown argument · `3` a target already exists and `--allow-existing` was not given · `4` an invalid name segment · `5` `cp -a` verify failed (source kept, not deleted).
+Exit codes: `0` ok · `2` unknown argument · `3` a collision (cross-source: always; target already exists: `--allow-existing` not given) — nothing has been written · `4` an invalid name segment · `5` `cp -a` verify failed (source kept, not deleted).
 
-⚠ **Scope of what the script scans** (do not expect more than this): the script reads the target root `/docker/fde-station/users` (for the informational listing below) plus the two source layouts above — under `/docker` only sub-directories named `fde-*` (excluding `fde-station`) count as sources. A collision means *the target already exists* or *both sources map to the same target* — the script never guesses which side is right. D8-era leftovers that are still in the target root are only listed, for information: the script deletes nothing, and **do not clean them up on the strength of that listing** (after a successful migration every legitimately migrated workstation satisfies the same condition). Leftovers still sitting elsewhere under the old `/docker` root (anything that is not a source above) are not scanned by this script at all — if any are left, handle them manually; that is outside this script's job.
+⚠ **Scope of what the script scans** (do not expect more than this): the script reads the target root `/docker/fde-station/users` (for the informational listing below) plus the two source layouts above — under `/docker` only sub-directories that are named `fde-*` (excluding `fde-station`) **and look like a workstation** count as sources: at least one of `home` / `projects` / `cache` must exist under the directory (`looks_like_workstation_dir`; the `fde-` prefix is a reserved convention for workstations). Anything named `fde-*` that does not have that shape is listed as **skipped (not a workstation: missing home/projects/cache)** and is never moved. A collision means *the target already exists* or *both sources map to the same target* — the script never guesses which side is right. D8-era leftovers that are still in the target root are only listed, for information: the script deletes nothing, and **do not clean them up on the strength of that listing** (after a successful migration every legitimately migrated workstation satisfies the same condition). Leftovers still sitting elsewhere under the old `/docker` root (anything that is not a source above) are not scanned by this script at all — if any are left, handle them manually; that is outside this script's job.
 
-Helpers: `--map-name <fde>` prints `/docker/fde-station/users/<fde>`; `--map-legacy-name fde-<fde>` prints the same for a #1197-layout directory name (both are pure functions, touching nothing); `--self-test` self-tests the mapping + collision logic inside a `mktemp -d` (never touches `/docker` or `/srv`). The script is not executed by slice CI (host migration needs root); CI only runs `bash -n` + `--self-test` + `--map-name`.
+Helpers: `--map-name <fde>` prints `/docker/fde-station/users/<fde>`; `--map-legacy-name fde-<fde>` prints the same for a #1197-layout directory name (both are pure functions, touching nothing); `--self-test` self-tests the mapping + collision + plan-gate logic + the workstation-shape predicate inside a `mktemp -d` (never touches `/docker` or `/srv`). The script is not executed by slice CI (host migration needs root); CI only runs `bash -n` + `--self-test` + `--map-name`.
 
 ### Upgrade from the #1197 layout (sites already running the `/docker/station-*` layout)
 
@@ -93,14 +97,20 @@ Helpers: `--map-name <fde>` prints `/docker/fde-station/users/<fde>`; `--map-leg
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
 
 # 2) move the host infrastructure directories
+#    Pre-check first: if the destination already exists, `mv` would nest the source INSIDE it
+#    (resulting in an empty DB when compose mounts the target itself), so stop and resolve by hand.
+#    Hence `mv -T`: it refuses to move into an existing directory instead of nesting.
+for d in /docker/fde-station/db /docker/fde-station/edge/dynamic /docker/fde-station/edge/firewall; do
+  [ -e "$d" ] && { echo "STOP: 目标已存在，先人工处理：$d"; exit 1; }
+done
 mkdir -p /docker/fde-station/edge
-mv /docker/station-db          /docker/fde-station/db
-mv /docker/station-edge/dynamic  /docker/fde-station/edge/dynamic
-mv /docker/station-edge/firewall /docker/fde-station/edge/firewall
+mv -T /docker/station-db           /docker/fde-station/db
+mv -T /docker/station-edge/dynamic /docker/fde-station/edge/dynamic
+mv -T /docker/station-edge/firewall /docker/fde-station/edge/firewall
 
 # 3) migrate user space + artifacts (dry-run first, then execute)
 deploy/migrate-userspace-to-docker.sh --dry-run
-deploy/migrate-userspace-to-docker.sh --execute        # add --allow-existing only after eyeballing the collision list
+deploy/migrate-userspace-to-docker.sh --execute        # add --allow-existing only after eyeballing the collision list (it never overrides a cross-source collision)
 
 # 4) start the stack with the new compose file
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
