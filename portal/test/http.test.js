@@ -1541,9 +1541,14 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
         };
         return { rows: [] };
       }
-      if (sql.includes('SELECT user_id FROM login_pending')) {
+      // #1219 片 3a：`findPendingUser` 现在多读一列 `auth_policy_epoch`（返回 `{ userId, authPolicyEpoch }`）⇒ 按列清单宽松匹配。
+      if (sql.includes('FROM login_pending') && sql.includes('SELECT user_id')) {
         const p = this.pending;
-        return { rows: p && p.used_at === null && new Date(p.expires_at) > new Date(params[1]) ? [{ user_id: p.user_id }] : [] };
+        return {
+          rows: p && p.used_at === null && new Date(p.expires_at) > new Date(params[1])
+            ? [{ user_id: p.user_id, auth_policy_epoch: p.auth_policy_epoch }]
+            : [],
+        };
       }
       if (sql.includes('UPDATE login_pending SET used_at')) {
         if (this.pending && this.pending.used_at === null) {
