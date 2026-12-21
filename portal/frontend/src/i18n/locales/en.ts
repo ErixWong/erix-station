@@ -38,34 +38,32 @@ export const en = {
     title: 'Sign in to FDE Station',
     loginName: 'Login name',
     password: 'Password',
-    next: 'Next',
+    submit: 'Sign in',
+    submitting: 'Signing in…',
+    // #1214 part 2a (conjunctive multi-factor): one card, three sign-in methods side by side —
+    // whatever the administrator ticked is what a sign-in must clear. Names describe the method only
+    // (no strength claims); “Password” is ticked and locked on the admin-console entry.
+    methodsLabel: 'Sign-in methods',
+    methodPassword: 'Password',
+    methodEmailCode: 'Email code',
+    methodTotp: 'Authenticator (TOTP)',
+    // Shown once pending is established and the password block is locked (fill in codes only).
+    passwordVerified: 'Password verified — no need to type it again.',
+    // `{factors}` is the list of still-missing method names, joined with ` / ` (see LoginView.factorLabel).
+    stillRequired: 'Still needed: {factors}',
     totpHint: 'Enter the 6-digit code from your authenticator app (two-step sign-in for local accounts).',
     totpLabel: 'TOTP',
-    totpSubmit: 'Verify & sign in',
-    backToLogin: '← Back to login',
-    // issue #449: the other second-factor channel — email verification code (portal.md §2.2/§2.3a/§2.3b).
-    // Wording: only “second factor (email code)”; never claim “strong two-factor” or “phishing-resistant”.
-    emailStepTitle: 'Enter your email code',
-    emailStepHint: 'A code was sent to {email} (second factor). If it does not arrive, you can resend it.',
+    // Under the conjunctive model the first step sends no email — the first code goes out via “Send code”.
+    emailStepHint: 'A code was sent to {email}. If it does not arrive, you can send it again.',
     emailCodeLabel: 'Verification code',
     // 2026-11-10: the validity window is shown on the login page; the number comes from the server
     // (`email_code_ttl_seconds`, overridable via `EMAIL_CODE_TTL_SECONDS`) — never hard-code 10 here.
     emailCodeTtl: 'The code is valid for {minutes} minutes.',
-    emailCodeSubmit: 'Verify & sign in',
+    emailSend: 'Send code',
     emailResend: 'Resend code',
     emailResendIn: 'Resend in {seconds}s',
     emailResendFailed: 'Send again',
-    emailBackToPassword: '← Back to the previous step',
-    // issue #449 second-factor choice (`second_factor_choice`): the switch, and the notice shown when the
-    // email channel is down. feat-261110-01 dropped the two inline links (`useEmailCode` / `useTotp`) in
-    // favour of a real two-option switch. Wording: name the channel only (no strength claims), and reuse
-    // `emailStepHint` for “a code was sent” rather than inventing a near-duplicate key.
-    factorSwitchLabel: 'Second factor method',
-    factorTotp: 'Authenticator app',
-    factorEmail: 'Email code',
-    // Lazy send (feat-261110-01): the first code goes out only when this tab is picked, so say what the wait is.
     emailSending: 'Sending a code…',
-    emailChannelUnavailable: 'Email is unavailable right now — please use your authenticator app.',
   },
   // Ticket feat-261211-05 (issue #1034): the two-step “forgot password” reset
   // (stores/passwordReset.ts + a panel inside the login card).

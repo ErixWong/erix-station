@@ -52,33 +52,31 @@ export const zhCN = {
     title: 'FDE Station 登录',
     loginName: '登录名',
     password: '口令',
-    next: '下一步',
+    submit: '登录',
+    submitting: '登录中…',
+    // #1214 片 2a（合取多因素）：一张卡、三种认证方式并排多选——管理员勾了几项，登录就必须过几项。
+    // 口径：名字只说方式本身，不承诺强度；「密码认证」在管理台入口固定勾上且禁用。
+    methodsLabel: '登录认证方式',
+    methodPassword: '密码认证',
+    methodEmailCode: '邮箱验证码',
+    methodTotp: '验证器（TOTP）',
+    // pending 建立后口令块锁住（只补码，不重输口令）时的说明。
+    passwordVerified: '口令已通过验证，不用再输一遍。',
+    // 还没过齐时那句提示：`{factors}` 是仍缺的因素名（用 ` / ` 连接，见 LoginView.factorLabel）。
+    stillRequired: '还需：{factors}',
     totpHint: '输入认证器 6 位码（本地账号两步登录）。',
     totpLabel: 'TOTP',
-    totpSubmit: '验证并登录',
-    backToLogin: '← 返回重新登录',
-    // issue #449：第二步的另一条通道——邮箱验证码（portal.md §2.2/§2.3a/§2.3b）。
-    // 措辞口径：只说「第二因素（邮箱验证码）」，**不写**「双因素强认证 / 防钓鱼」（前端不替后端承诺强度）。
-    emailStepTitle: '输入邮箱验证码',
-    emailStepHint: '验证码已发送到 {email}（第二因素）。没收到可以重发。',
+    // 合取模型下第一步一封邮件都不发 ⇒ 第一封由「发送验证码」发出去（`emailSend`）。
+    emailStepHint: '验证码已发送到 {email}。没收到可以重发。',
     emailCodeLabel: '验证码',
     // 2026-11-10 用户要求「10 分钟有效这个写到 web 页面上」：分钟数来自服务端 `email_code_ttl_seconds`
     // （`EMAIL_CODE_TTL_SECONDS` 可覆盖），**前端不写死 10**；服务端没给 ⇒ 整句不渲染。
     emailCodeTtl: '验证码 {minutes} 分钟内有效。',
-    emailCodeSubmit: '验证并登录',
+    emailSend: '发送验证码',
     emailResend: '重发验证码',
     emailResendIn: '{seconds} 秒后可重发',
     emailResendFailed: '重新发送',
-    emailBackToPassword: '← 返回上一步',
-    // issue #449 二选一（`second_factor_choice`）：TOTP 与邮箱码并存时的入口，与降级说明。
-    // 工单 feat-261110-01：旧的两行小字链接（useEmailCode / useTotp）已删，由下面的**两档 switch** 取代。
-    // 口径：档名只说通道本身，不承诺强度；「已发到哪邮箱」直接复用上面的 emailStepHint，不另造近义键。
-    factorSwitchLabel: '第二因素方式',
-    factorTotp: '验证器应用',
-    factorEmail: '邮箱验证码',
-    // 懒发信（feat-261110-01）：切到邮箱档才发第一封，这段等待期输入框是禁用的，得说清在干什么。
     emailSending: '正在发送验证码…',
-    emailChannelUnavailable: '邮件通道当前不可用，请使用验证器应用。',
   },
   // 工单 feat-261211-05（issue #1034）：「忘记口令」两步重设（stores/passwordReset.ts + 登录卡内面板）。
   // ⚠ 防枚举红线：`/api/auth/password-reset/request` **恒 200**（账号不存在 / 停用 / 没绑邮箱 / 发信失败

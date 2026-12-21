@@ -1,17 +1,17 @@
 <script setup lang="ts">
-// 登录页：观感对齐旧 index.html renderLogin() 的 Bootstrap 登录卡（居中卡、品牌绿主按钮、
-// 两步切换）。字段/按钮文案/错误展示位置保持逐字等价。
+// 登录页：观感对齐旧 index.html renderLogin() 的 Bootstrap 登录卡（居中卡、品牌绿主按钮）。
+// 字段/按钮文案/错误展示位置保持逐字等价。
 // issue #101 P1：用户可见文案走 i18n（login.*，zh-CN/en 逐字等价），卡片右上角挂语言切换菜单。
 // 注意：错误提示 auth.error 来自 auth store（P2 归 errors.*），本阶段保持原样。
-// issue #449：第二步现在按 `auth.factor` 分叉——`'totp'` 与 `'email'`（邮箱验证码，口径见
-// portal.md §2.3a/§2.3b：6 位码 + 重发 + 冷却倒计时 + 返回上一步）。
-// 工单 feat-261110-01：二选一的入口从「TOTP 表单下面一行下划线小字」换成**真正的两档 switch**
-//（默认 TOTP，UI 随档位变）；邮箱码改成懒发信——切到邮箱档那一刻才发第一封（store 里
-// `switchFactor('email')` → `requestEmailCode()` → 既有的 §2.3b resend 端点）。
+// #1214 片 2a（合取多因素）：**一张卡、三种认证方式并排多选**（密码 / 邮箱验证码 / 验证器）。
+// 管理员勾了几项，登录就必须过几项；勾上才展开对应输入块（默认只勾「密码认证」）。
+// 「登录」一次点击**串现有两步 API**：先 `login()` 拿 pending，再按 `required` 与 `verified` 的
+// 差集把已填的码依次提交（`submitTotp` / `submitEmailCode`）；还没过齐就不切屏，只标出「还需…」并聚焦。
+// 旧的 `factor` / `choiceMethods` / `switchFactor` 二选一与「两步独占表单」（切屏）已删。
 import { ref, nextTick, computed, watch, onUnmounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { useAuthStore, afterLoginRoute, type LoginSecondFactor } from '../stores/auth';
+import { useAuthStore, afterLoginRoute } from '../stores/auth';
 // 工单 feat-261211-05（issue #1034）：忘记口令的两步重设（独立 store，不挤登录 store）。
 import { usePasswordResetStore } from '../stores/passwordReset';
 import { useSiteStore } from '../stores/site';
@@ -87,67 +87,149 @@ const login = ref('');
 const password = ref('');
 const code = ref('');
 const totpInput = ref<HTMLInputElement | null>(null);
-// #449：邮箱验证码输入框（与 TOTP 那个分开：两条通道不会同时在场，但各自要能自动聚焦）。
 const emailCode = ref('');
 const emailInput = ref<HTMLInputElement | null>(null);
 
-async function onLoginSubmit() {
-  await auth.login(login.value, password.value);
-  if (auth.user) {
-    if (!(await guardEntryRole())) return;
-    router.replace(loginRedirect());
+/**
+ * 一张卡、三种认证方式并排多选（#1214 合取模型）：管理员勾了几项，登录就必须过几项。
+ * 默认**只勾「密码认证」**，另两个不勾；勾上才展开对应输入块。
+ * 管理台入口（`isAdminEntry`）：「密码认证」固定勾上且**禁用**——免口令只在用户面 host 生效，
+ * 后端也会拒（这里连勾选框都不给取消，用户不会看到一个注定 401 的选项）。
+ */
+const checkPassword = ref(true);
+const checkEmailCode = ref(false);
+const checkTotp = ref(false);
+const passwordChecked = computed({
+  get: () => isAdminEntry.value || checkPassword.value,
+  set: (value: boolean) => {
+    if (!isAdminEntry.value) checkPassword.value = value;
+  },
+});
+/** 邮箱验证码块 / 验证器块：勾上才展开（与 AdminUsersView 的「勾选框 + 勾上才展开」同形态）。 */
+const emailBlockOpen = computed(() => checkEmailCode.value);
+const totpBlockOpen = computed(() => checkTotp.value);
+/** 一次点击会串多步 API（口令 → 码 → 码）：「登录」与「发送验证码」互斥，防重入。 */
+const submitting = ref(false);
+
+/** 因素 key → 界面上那块的名字（「还需：…」与 i18n 的**唯一**映射点）。 */
+function factorLabel(factor: string): string {
+  if (factor === 'password') return t('login.methodPassword');
+  if (factor === 'email_code') return t('login.methodEmailCode');
+  if (factor === 'totp') return t('login.methodTotp');
+  return factor;
+}
+
+/** 还缺什么（顺序沿用后端 `required`）——「不切屏」时那句提示读它。 */
+const stillRequiredText = computed(() => {
+  const missing = auth.missingFactors;
+  if (missing.length === 0) return '';
+  return t('login.stillRequired', { factors: missing.map(factorLabel).join(' / ') });
+});
+
+/** 收到会话就收摊：入口角色闸 → 跳落地页。返回「是不是已经处理完了」。 */
+async function finishIfAuthenticated(): Promise<boolean> {
+  if (!auth.user) return false;
+  if (!(await guardEntryRole())) return true;
+  router.replace(loginRedirect());
+  return true;
+}
+
+/** 第一步真正要发的口令：勾了「密码认证」才带值；没勾 ⇒ 空串走免口令（判据全在服务端）。 */
+function passwordForLogin(): string {
+  return passwordChecked.value ? password.value : '';
+}
+
+/**
+ * pending 建立后把「仍缺的块」展开：用户可能没勾那一项、或勾了还没填——
+ * 两块都得在屏上才填得了，否则「还需：邮箱验证码」指着一个不存在的输入框。
+ */
+function openBlocksForMissing(): void {
+  const missing = auth.missingFactors;
+  if (missing.includes('email_code')) checkEmailCode.value = true;
+  if (missing.includes('totp')) checkTotp.value = true;
+}
+
+/** 把光标交给第一个还缺的因素（没得聚焦就什么都不做）。 */
+async function focusFirstMissing(): Promise<void> {
+  const missing = auth.missingFactors;
+  await nextTick();
+  if (missing.includes('totp') && totpBlockOpen.value) {
+    totpInput.value?.focus();
     return;
   }
-  if (auth.pendingToken) {
-    // 切第二步后聚焦验证码输入框（旧版 $('totpCode').focus() 等价；邮箱通道同理）。
-    await nextTick();
-    if (auth.factor === 'email') emailInput.value?.focus();
-    else totpInput.value?.focus();
+  if (missing.includes('email_code') && emailBlockOpen.value) {
+    emailInput.value?.focus();
   }
-}
-
-async function onTotpSubmit() {
-  await auth.submitTotp(code.value);
-  if (auth.user) {
-    if (!(await guardEntryRole())) return;
-    router.replace(loginRedirect());
-  }
-}
-
-// ---- issue #449：邮箱验证码第二步 ----
-async function onEmailSubmit() {
-  await auth.submitEmailCode(emailCode.value);
-  if (auth.user) {
-    if (!(await guardEntryRole())) return;
-    router.replace(loginRedirect());
-  }
-}
-
-async function onEmailResend() {
-  // 冷却倒计时由下面的 watcher 接管（成功拿到 resend_after / 被 429 的 Retry-After 都会落到 cooldownSeconds）。
-  await auth.resendEmailCode();
 }
 
 /**
- * feat-261110-01：**只有两条通道时**才渲染 switch。
- * `choiceMethods` 直接来自后端 `methods`（`email_sent:false` 那条已被 store 剥成只剩 `['totp']`），
- * 而单一通道（`totp_required` / `email_code_required` / 降级）都是 1 条 ⇒ 不渲染，表单走原样。
+ * 按「还缺什么」把手上**已经填了**的码依次提交，直到拿到会话或没有可提交的。
+ * 合取语义（#1214）：一次点击就可能连着过 TOTP 与邮箱码两项（管理员勾了几项就得过几项）；
+ * 某一步失败（码错 / 限流）立刻停手，错误照常展示在卡片底部那条 `role="alert"`。
  */
-const showFactorSwitch = computed(() => auth.choiceMethods.length === 2);
+async function submitAvailableCodes(): Promise<void> {
+  for (let pass = 0; pass < 2; pass += 1) {
+    const missing = auth.missingFactors;
+    if (missing.length === 0) break;
+    let submitted = false;
+    if (missing.includes('totp') && totpBlockOpen.value && code.value.trim() !== '') {
+      await auth.submitTotp(code.value);
+      submitted = true;
+      if (await finishIfAuthenticated()) return;
+      if (auth.error) return;
+    }
+    if (missing.includes('email_code') && emailBlockOpen.value && emailCode.value.trim() !== '') {
+      await auth.submitEmailCode(emailCode.value);
+      submitted = true;
+      if (await finishIfAuthenticated()) return;
+      if (auth.error) return;
+    }
+    if (!submitted) break;
+  }
+  if (!auth.user) await focusFirstMissing();
+}
 
 /**
- * 选档。切换本身在 store 里（懒发信的第一封也在：`switchFactor('email')` → `requestEmailCode()`），
- * 这里只补一句「把光标交给即将出现的那个输入框」。发送中不 focus：禁用中的输入框 focus 不进去，
- * 而且会把光标从「正在发送…」上抢走。
+ * 「登录」一次点击串现有两步 API（#1214 合取）：
+ *   ① 还没有 pending ⇒ 先跑第一步（勾了密码且有值就带口令，否则发空串走免口令）；
+ *   ② pending 在手 ⇒ 按 `required` 与 `verified` 的差集，把**已经填了**的码依次提交；
+ *   ③ 还没过齐 ⇒ **不切屏**：同一张卡上把仍缺的块展开 + 聚焦 + 一句「还需：…」。
  */
-async function onPickFactor(factor: LoginSecondFactor): Promise<void> {
-  auth.switchFactor(factor);
-  if (auth.factor !== factor) return; // 单通道 / 这条不可用 ⇒ store 是空操作，别动焦点
-  await nextTick();
-  if (factor === 'email') {
-    if (!auth.emailSending) emailInput.value?.focus();
-  } else {
-    totpInput.value?.focus();
+async function onLoginSubmit() {
+  if (submitting.value) return;
+  submitting.value = true;
+  try {
+    if (!auth.pendingToken) {
+      await auth.login(login.value, passwordForLogin());
+      if (await finishIfAuthenticated()) return;
+      // 第一步就被拒（401 / 429 / 503…）：错误行已经写进 `auth.error`，什么也别做。
+      if (!auth.pendingToken) return;
+      openBlocksForMissing();
+    }
+    await submitAvailableCodes();
+  } finally {
+    submitting.value = false;
+  }
+}
+
+/**
+ * 邮箱码块里的「发送验证码 / 重发验证码」（#1214）：没有 pending 时**先跑第一步**（用当前口令 /
+ * 免口令）拿到 pending，再调 resend；第一步失败就**不发信**（错误照常展示，由卡片底部那条 alert 说）。
+ */
+async function onEmailSend() {
+  if (submitting.value) return;
+  submitting.value = true;
+  try {
+    if (!auth.pendingToken) {
+      await auth.login(login.value, passwordForLogin());
+      if (await finishIfAuthenticated()) return;
+      if (!auth.pendingToken) return;
+    }
+    // 手上还没有码 ⇒ `requestEmailCode`（第一封由它发，不重入）；已经有 ⇒ 走重发。
+    if (auth.emailSent) await auth.resendEmailCode();
+    else await auth.requestEmailCode();
+  } finally {
+    submitting.value = false;
   }
 }
 
@@ -163,13 +245,13 @@ const emailCodeTtlMinutes = computed(() => {
 });
 
 /**
- * 重发按钮文案：发信失败 ⇒ 「重新发送」（且不受冷却限制，§2.3b 评审返修 ①：此时服务端还没有码行）；
- * 冷却中 ⇒ 「{n} 秒后可重发」；其余 ⇒ 「重发验证码」。
+ * 按钮文案：发信失败 ⇒ 「重新发送」（且不受冷却限制，§2.3b 评审返修 ①：此时服务端还没有码行）；
+ * 冷却中 ⇒ 「{n} 秒后可重发」；还没发过第一封 ⇒ 「发送验证码」；其余 ⇒ 「重发验证码」。
  */
 const resendLabel = computed(() => {
   if (auth.sendFailed) return t('login.emailResendFailed');
   if (auth.cooldownSeconds > 0) return t('login.emailResendIn', { seconds: auth.cooldownSeconds });
-  return t('login.emailResend');
+  return auth.emailSent ? t('login.emailResend') : t('login.emailSend');
 });
 
 // 冷却倒计时：秒数由 store 持有（服务端 `resend_after` / `Retry-After`），这里只负责每秒滴答。
@@ -409,24 +491,107 @@ onUnmounted(stopResetCooldownTicker);
           {{ resetDoneNotice }}
         </p>
 
-        <!-- 第一步：login + password -->
-        <form v-if="!auth.pendingToken" @submit.prevent="onLoginSubmit">
+        <!-- 一张卡、三种认证方式并排多选（#1214 合取）：管理员勾了几项，登录就必须过几项。
+             默认只勾「密码认证」；勾上才展开对应输入块。管理台入口的「密码认证」勾选框固定勾上且禁用
+             （免口令只在用户面 host 生效，后端也会拒）。 -->
+        <form @submit.prevent="onLoginSubmit">
           <label class="block text-xs text-black/50 mb-1" for="loginName">{{ t('login.loginName') }}</label>
           <input
-            id="loginName" v-model="login" autocomplete="username"
+            id="loginName" data-test="login-name" v-model="login" autocomplete="username"
             class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
           >
-          <label class="block text-xs text-black/50 mb-1" for="loginPass">{{ t('login.password') }}</label>
-          <input
-            id="loginPass" v-model="password" type="password" autocomplete="current-password"
-            class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
-          >
+
+          <div role="group" :aria-label="t('login.methodsLabel')" data-test="login-methods" class="mb-3">
+            <label class="flex items-center gap-2 text-sm mb-1">
+              <input
+                v-model="passwordChecked" type="checkbox" data-test="method-password"
+                :disabled="isAdminEntry"
+              >
+              <span>{{ t('login.methodPassword') }}</span>
+            </label>
+            <label class="flex items-center gap-2 text-sm mb-1">
+              <input v-model="checkEmailCode" type="checkbox" data-test="method-email-code">
+              <span>{{ t('login.methodEmailCode') }}</span>
+            </label>
+            <label class="flex items-center gap-2 text-sm">
+              <input v-model="checkTotp" type="checkbox" data-test="method-totp">
+              <span>{{ t('login.methodTotp') }}</span>
+            </label>
+          </div>
+
+          <!-- 密码认证块（勾上才展开）。pending 一建立就锁住：只补码，不重输口令。 -->
+          <template v-if="passwordChecked">
+            <label class="block text-xs text-black/50 mb-1" for="loginPass">{{ t('login.password') }}</label>
+            <input
+              id="loginPass" data-test="login-password" v-model="password" type="password" autocomplete="current-password"
+              :disabled="!!auth.pendingToken"
+              class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand disabled:opacity-60"
+            >
+            <p
+              v-if="auth.pendingToken"
+              data-test="password-locked"
+              class="text-black/50 text-xs mb-3 -mt-2"
+            >{{ t('login.passwordVerified') }}</p>
+          </template>
+
+          <!-- 邮箱验证码块（勾上才展开）。第一步一封邮件都不发：第一条码只由这里的按钮发出去。 -->
+          <template v-if="emailBlockOpen">
+            <div data-test="email-block" class="mb-3 rounded-md border border-black/10 p-2">
+              <label class="block text-xs text-black/50 mb-1" for="emailCode">{{ t('login.emailCodeLabel') }}</label>
+              <input
+                id="emailCode" ref="emailInput" v-model="emailCode" data-test="email-code-input"
+                :disabled="auth.emailSending"
+                inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+                class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-2 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand disabled:opacity-60"
+              >
+              <!-- 2026-11-10：有效期写在页面上。分钟数来自服务端 `email_code_ttl_seconds`，缺省整句不出。 -->
+              <p
+                v-if="emailCodeTtlMinutes > 0"
+                data-test="emailCodeTtl"
+                class="text-black/50 text-xs mb-2"
+              >{{ t('login.emailCodeTtl', { minutes: emailCodeTtlMinutes }) }}</p>
+              <p v-if="auth.emailSending" data-test="emailSendingHint" class="text-black/50 text-xs mb-2">
+                {{ t('login.emailSending') }}
+              </p>
+              <p v-else-if="auth.emailSent" data-test="emailSentHint" class="text-black/50 text-xs mb-2">
+                {{ t('login.emailStepHint', { email: auth.emailHint ?? '' }) }}
+              </p>
+              <button
+                id="emailResend" type="button"
+                :disabled="auth.loading || submitting || auth.emailSending || (!auth.sendFailed && auth.cooldownSeconds > 0)"
+                class="w-full rounded-md border border-black/20 text-black/80 py-1.5 hover:bg-black/5 disabled:opacity-75"
+                @click="onEmailSend"
+              >{{ resendLabel }}</button>
+            </div>
+          </template>
+
+          <!-- 验证器（TOTP）块（勾上才展开）。 -->
+          <template v-if="totpBlockOpen">
+            <div data-test="totp-block" class="mb-3 rounded-md border border-black/10 p-2">
+              <p class="text-black/50 text-xs mb-1">{{ t('login.totpHint') }}</p>
+              <label class="block text-xs text-black/50 mb-1" for="totpCode">{{ t('login.totpLabel') }}</label>
+              <input
+                id="totpCode" ref="totpInput" v-model="code" data-test="totp-code-input"
+                inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+                class="w-full rounded-md border border-black/20 px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
+              >
+            </div>
+          </template>
+
+          <!-- 还没过齐时的那句「还需：…」（`role="status"`，不与下面那条 `role="alert"` 抢位置）。 -->
+          <p
+            v-if="stillRequiredText"
+            data-test="login-still-required"
+            role="status"
+            class="text-black/60 text-sm mb-2"
+          >{{ stillRequiredText }}</p>
+
           <button
-            type="submit" :disabled="auth.loading"
+            type="submit" data-test="login-submit" :disabled="auth.loading || submitting"
             class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
-          >{{ t('login.next') }}</button>
-          <!-- 工单 feat-261211-05（issue #1034）：忘记口令入口。**只在第一步出现**（本表单就是第一步，
-               二因素第二步在下面的 `<template v-else>` 里）；`auth.loading` 时禁用（提交中不插队）。
+          >{{ submitting ? t('login.submitting') : t('login.submit') }}</button>
+
+          <!-- 工单 feat-261211-05（issue #1034）：忘记口令入口。`auth.loading` 时禁用（提交中不插队）。
                用 `<button type="button">` 而不是 `<a href>`：点了不换路由，只切卡片内的面板。 -->
           <button
             type="button" data-test="forgot-password-link" :disabled="auth.loading"
@@ -435,123 +600,11 @@ onUnmounted(stopResetCooldownTicker);
           >{{ t('passwordReset.link') }}</button>
         </form>
 
-        <!-- 第二步（#449）：两条通道共用一枚 pending_token ⇒ 上方放 switch，下方是当前档的表单。
-             整块挂在 `<template v-else>` 上：Vue 要求 `v-else` 与 `v-if` 紧邻，而 switch 必须排在
-             表单**上方** ⇒ 不能把 switch 插进旧的三段 `v-if / v-else-if / v-else` 链中间。 -->
-        <template v-else>
-          <!-- feat-261110-01：两档 switch（默认 TOTP）。可访问性：radiogroup + radio/aria-checked；
-               键盘直接用 `<button type="button">` 自带的 Tab 聚焦 + Enter/Space 触发，不自己重实现 tabindex 轮换。 -->
-          <div
-            v-if="showFactorSwitch"
-            data-test="factor-switch"
-            role="radiogroup"
-            :aria-label="t('login.factorSwitchLabel')"
-            class="mb-3 grid grid-cols-2 gap-1 rounded-md border border-black/15 bg-black/[0.03] p-1"
-          >
-            <button
-              type="button"
-              role="radio"
-              :aria-checked="auth.factor === 'totp'"
-              data-test="factor-option-totp"
-              :disabled="auth.emailSending"
-              :class="auth.factor === 'totp' ? 'bg-white text-black shadow-sm' : 'text-black/60 hover:bg-black/5'"
-              class="rounded px-2 py-1.5 text-sm font-medium disabled:opacity-75"
-              @click="onPickFactor('totp')"
-            >{{ t('login.factorTotp') }}</button>
-            <button
-              type="button"
-              role="radio"
-              :aria-checked="auth.factor === 'email'"
-              data-test="factor-option-email"
-              :disabled="auth.emailSending"
-              :class="auth.factor === 'email' ? 'bg-white text-black shadow-sm' : 'text-black/60 hover:bg-black/5'"
-              class="rounded px-2 py-1.5 text-sm font-medium disabled:opacity-75"
-              @click="onPickFactor('email')"
-            >{{ t('login.factorEmail') }}</button>
-          </div>
-
-          <!-- 第二步：邮箱验证码（pending_token 已换取，factor==='email'） -->
-          <form v-if="auth.factor === 'email'" @submit.prevent="onEmailSubmit">
-            <p class="text-sm mb-1">{{ t('login.emailStepTitle') }}</p>
-            <!-- 懒发信的三个态：正在发 / 已发到。「已发到」直接复用既有的 emailStepHint（不另造键）；
-                 既没发也没在发（= 第一封失败了）就不写「已发」这种谎，错误走卡片底部那个 role="alert"。 -->
-            <p v-if="auth.emailSending" data-test="emailSendingHint" class="text-black/50 text-sm mb-3">
-              {{ t('login.emailSending') }}
-            </p>
-            <p v-else-if="auth.emailSent" data-test="emailSentHint" class="text-black/50 text-sm mb-3">
-              {{ t('login.emailStepHint', { email: auth.emailHint ?? '' }) }}
-            </p>
-            <label class="block text-xs text-black/50 mb-1" for="emailCode">{{ t('login.emailCodeLabel') }}</label>
-            <input
-              id="emailCode" ref="emailInput" v-model="emailCode"
-              :disabled="auth.emailSending"
-              inputmode="numeric" maxlength="6" autocomplete="one-time-code"
-              class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand disabled:opacity-60"
-            >
-            <!-- 2026-11-10：有效期写在页面上（用户要求）。分钟数来自服务端，缺省整句不出。
-                 `-mt-2` 抵掉输入框自带的 `mb-3`，这样有/无这一行时下方按钮的位置不变。 -->
-            <p
-              v-if="emailCodeTtlMinutes > 0"
-              data-test="emailCodeTtl"
-              class="text-black/50 text-xs mb-3 -mt-2"
-            >{{ t('login.emailCodeTtl', { minutes: emailCodeTtlMinutes }) }}</p>
-            <button
-              type="submit" :disabled="auth.loading || auth.emailSending"
-              class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
-            >{{ t('login.emailCodeSubmit') }}</button>
-            <button
-              id="emailResend" type="button"
-              :disabled="auth.loading || auth.emailSending || (!auth.sendFailed && auth.cooldownSeconds > 0)"
-              class="w-full rounded-md border border-black/20 text-black/80 py-1.5 mt-2 hover:bg-black/5 disabled:opacity-75"
-              @click="onEmailResend"
-            >{{ resendLabel }}</button>
-            <button
-              id="emailBack" type="button"
-              class="w-full text-black/60 text-sm py-1.5 mt-1 underline"
-              @click="auth.backToLogin()"
-            >{{ t('login.emailBackToPassword') }}</button>
-            <!-- #449 旧版「改用验证器应用（TOTP）」小字链接已删：职责并入上面的 switch
-                 （单通道的 `email_code_required` 本来也不渲染它；「返回上一步」`#emailBack` 仍在）。 -->
-          </form>
-
-          <!-- 第二步：TOTP（pending_token 已换取） -->
-          <form v-else @submit.prevent="onTotpSubmit">
-            <p class="text-black/50 text-sm mb-3">{{ t('login.totpHint') }}</p>
-            <label class="block text-xs text-black/50 mb-1" for="totpCode">{{ t('login.totpLabel') }}</label>
-            <input
-              id="totpCode" ref="totpInput" v-model="code"
-              inputmode="numeric" maxlength="6" autocomplete="one-time-code"
-              class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
-            >
-            <button
-              type="submit" :disabled="auth.loading"
-              class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
-            >{{ t('login.totpSubmit') }}</button>
-            <button
-              type="button"
-              class="w-full rounded-md border border-black/20 text-black/80 py-1.5 mt-2 hover:bg-black/5"
-              @click="auth.backToLogin()"
-            >{{ t('login.backToLogin') }}</button>
-          </form>
-        </template>
-
-        <!-- #449：`email_sent:false` ⇒ 不给邮箱入口，换成一句「邮件通道当前不可用」的说明。
-             旧版并列的「改用邮箱验证码」小字链接已由 switch 取代：降级时 store 已把 `choiceMethods`
-             剥成只剩 `['totp']` ⇒ switch 根本不渲染，这句话就是唯一的说明。 -->
-        <p
-          v-if="auth.factor === 'totp' && auth.emailUnavailable"
-          id="emailUnavailableNotice"
-          class="text-black/50 text-sm mt-2 mb-0"
-        >
-          {{ t('login.emailChannelUnavailable') }}
-        </p>
-
         <p class="text-red-600 text-sm mt-3 mb-0" role="alert">{{ auth.error }}</p>
         </template>
-        <!-- ↑ 闭合上面的 `<template v-else>`（工单 feat-261211-05）：登录第一步、二因素第二步、
-             邮箱通道不可用说明与 `auth.error` 这一整块都是「登录面」的东西，面板在屏上时整块隐掉
-             （面板自带一条 `data-test="forgot-password-error"`，不要把登录错误漏到面板下面）。
-             内部行**不重新缩进**：#449 那条源码级断言只比对 trim 后的行，缩进不影响它。 -->
+        <!-- ↑ 闭合上面的 `<template v-else>`（工单 feat-261211-05）：登录面（含 `auth.error`）这一整块
+             在面板在屏上时隐掉（面板自带一条 `data-test="forgot-password-error"`，不要把登录错误漏到
+             面板下面）。内部行**不重新缩进**：源码级断言只比对 trim 后的行，缩进不影响它。 -->
       </div>
     </div>
   </div>
