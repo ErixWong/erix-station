@@ -3,11 +3,12 @@
 // 字段/按钮文案/错误展示位置保持逐字等价。
 // issue #101 P1：用户可见文案走 i18n（login.*，zh-CN/en 逐字等价），卡片右上角挂语言切换菜单。
 // 注意：错误提示 auth.error 来自 auth store（P2 归 errors.*），本阶段保持原样。
-// #1214 片 2a（合取多因素）：**一张卡、三种认证方式并排多选**（密码 / 邮箱验证码 / 验证器）。
-// 管理员勾了几项，登录就必须过几项；勾上才展开对应输入块（默认只勾「密码认证」）。
+// #1220 identifier-first：登录页分两步（同一张卡）——
+//   ① identify：只收登录名 →「下一步」调 `auth.preflight(login)`；
+//   ② methods：按后端 `required` 渲染必填项（口令 / 邮箱码 / TOTP），**没有任何勾选框**。
 // 「登录」一次点击**串现有两步 API**：先 `login()` 拿 pending，再按 `required` 与 `verified` 的
 // 差集把已填的码依次提交（`submitTotp` / `submitEmailCode`）；还没过齐就不切屏，只标出「还需…」并聚焦。
-// 旧的 `factor` / `choiceMethods` / `switchFactor` 二选一与「两步独占表单」（切屏）已删。
+// 旧的 `factor` / `choiceMethods` / `switchFactor` / 三勾选框已删。
 import { ref, nextTick, computed, watch, onUnmounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
@@ -85,42 +86,36 @@ function loginRedirect(): string {
 }
 const login = ref('');
 const password = ref('');
+const passwordInput = ref<HTMLInputElement | null>(null);
 const code = ref('');
 const totpInput = ref<HTMLInputElement | null>(null);
 const emailCode = ref('');
 const emailInput = ref<HTMLInputElement | null>(null);
 
 /**
- * 一张卡、三种认证方式并排多选（#1214 合取模型）：管理员勾了几项，登录就必须过几项。
- * 默认**只勾「密码认证」**，另两个不勾；勾上才展开对应输入块。
- * 管理台入口（`isAdminEntry`）：「密码认证」固定勾上且**禁用**——免口令只在用户面 host 生效，
- * 后端也会拒（这里连勾选框都不给取消，用户不会看到一个注定 401 的选项）。
+ * #1220 identifier-first：必填项**完全由后端 `required` 驱动**（preflight 给、pending 响应覆盖），
+ * 界面不再有任何勾选框。三项各自是否渲染只看 `auth.required` 里有没有它。
  */
-const checkPassword = ref(true);
-const checkEmailCode = ref(false);
-const checkTotp = ref(false);
-const passwordChecked = computed({
-  get: () => isAdminEntry.value || checkPassword.value,
-  set: (value: boolean) => {
-    if (!isAdminEntry.value) checkPassword.value = value;
-  },
-});
-/** 邮箱验证码块 / 验证器块：勾上才展开（与 AdminUsersView 的「勾选框 + 勾上才展开」同形态）。 */
-const emailBlockOpen = computed(() => checkEmailCode.value);
-const totpBlockOpen = computed(() => checkTotp.value);
-/** 一次点击会串多步 API（口令 → 码 → 码）：「登录」与「发送验证码」互斥，防重入。 */
+const hasPassword = computed(() => auth.required.includes('password'));
+const hasTotp = computed(() => auth.required.includes('totp'));
+const hasEmailCode = computed(() => auth.required.includes('email_code'));
+/** 一次点击会串多步 API（口令 → 码 → 码）：「下一步」「登录」「发送验证码」互斥，防重入。 */
 const submitting = ref(false);
 
 /** 因素 key → 界面上那块的名字（「还需：…」与 i18n 的**唯一**映射点）。 */
 function factorLabel(factor: string): string {
-  if (factor === 'password') return t('login.methodPassword');
-  if (factor === 'email_code') return t('login.methodEmailCode');
-  if (factor === 'totp') return t('login.methodTotp');
+  if (factor === 'password') return t('login.password');
+  if (factor === 'email_code') return t('login.emailCodeLabel');
+  if (factor === 'totp') return t('login.totpLabel');
   return factor;
 }
 
 /** 还缺什么（顺序沿用后端 `required`）——「不切屏」时那句提示读它。 */
 const stillRequiredText = computed(() => {
+  // 只在**已经过了第一步（pending 在手）**时才说「还需：…」：methods 刚进屏、或第一步就被拒
+  // （401 invalid_credentials / 429…）时什么也没建立，此时列缺项只是噪音（`missingFactors` 本身按
+  // #1220 契约为「不依赖 pendingToken」，所以这道闸在视图这一层）。
+  if (!auth.pendingToken) return '';
   const missing = auth.missingFactors;
   if (missing.length === 0) return '';
   return t('login.stillRequired', { factors: missing.map(factorLabel).join(' / ') });
@@ -134,51 +129,68 @@ async function finishIfAuthenticated(): Promise<boolean> {
   return true;
 }
 
-/** 第一步真正要发的口令：勾了「密码认证」才带值；没勾 ⇒ 空串走免口令（判据全在服务端）。 */
+/** 第一步真正要发的口令：#1220 只有 `required` 含 `password` 才带值；否则空串走免口令（判据全在服务端）。 */
 function passwordForLogin(): string {
-  return passwordChecked.value ? password.value : '';
+  return hasPassword.value ? password.value : '';
 }
 
-/**
- * pending 建立后把「仍缺的块」展开：用户可能没勾那一项、或勾了还没填——
- * 两块都得在屏上才填得了，否则「还需：邮箱验证码」指着一个不存在的输入框。
- */
-function openBlocksForMissing(): void {
-  const missing = auth.missingFactors;
-  if (missing.includes('email_code')) checkEmailCode.value = true;
-  if (missing.includes('totp')) checkTotp.value = true;
+/** 识别步（identify）：「下一步」提交登录名 → preflight。失败错误由 store 落进 `auth.error`。 */
+async function onIdentifySubmit() {
+  if (submitting.value) return;
+  submitting.value = true;
+  try {
+    await auth.preflight(login.value);
+  } finally {
+    submitting.value = false;
+  }
+}
+
+/** 「换账号」：store 完整复位（回 identify），并清掉视图里的口令/码输入。 */
+function onChangeAccount() {
+  auth.resetAll();
+  password.value = '';
+  code.value = '';
+  emailCode.value = '';
 }
 
 /** 把光标交给第一个还缺的因素（没得聚焦就什么都不做）。 */
 async function focusFirstMissing(): Promise<void> {
   const missing = auth.missingFactors;
   await nextTick();
-  if (missing.includes('totp') && totpBlockOpen.value) {
-    totpInput.value?.focus();
-    return;
-  }
-  if (missing.includes('email_code') && emailBlockOpen.value) {
-    emailInput.value?.focus();
+  for (const factor of missing) {
+    // 口令块在 pending 建立后锁住（只补码），锁着的不聚焦。
+    if (factor === 'password' && hasPassword.value && !auth.pendingToken) {
+      passwordInput.value?.focus();
+      return;
+    }
+    if (factor === 'totp' && hasTotp.value) {
+      totpInput.value?.focus();
+      return;
+    }
+    if (factor === 'email_code' && hasEmailCode.value) {
+      emailInput.value?.focus();
+      return;
+    }
   }
 }
 
 /**
  * 按「还缺什么」把手上**已经填了**的码依次提交，直到拿到会话或没有可提交的。
- * 合取语义（#1214）：一次点击就可能连着过 TOTP 与邮箱码两项（管理员勾了几项就得过几项）；
- * 某一步失败（码错 / 限流）立刻停手，错误照常展示在卡片底部那条 `role="alert"`。
+ * 合取语义（#1214）：一次点击就可能连着过 TOTP 与邮箱码两项；某一步失败（码错 / 限流）立刻停手，
+ * 错误照常展示在卡片底部那条 `role="alert"`。
  */
 async function submitAvailableCodes(): Promise<void> {
   for (let pass = 0; pass < 2; pass += 1) {
     const missing = auth.missingFactors;
     if (missing.length === 0) break;
     let submitted = false;
-    if (missing.includes('totp') && totpBlockOpen.value && code.value.trim() !== '') {
+    if (missing.includes('totp') && hasTotp.value && code.value.trim() !== '') {
       await auth.submitTotp(code.value);
       submitted = true;
       if (await finishIfAuthenticated()) return;
       if (auth.error) return;
     }
-    if (missing.includes('email_code') && emailBlockOpen.value && emailCode.value.trim() !== '') {
+    if (missing.includes('email_code') && hasEmailCode.value && emailCode.value.trim() !== '') {
       await auth.submitEmailCode(emailCode.value);
       submitted = true;
       if (await finishIfAuthenticated()) return;
@@ -190,21 +202,20 @@ async function submitAvailableCodes(): Promise<void> {
 }
 
 /**
- * 「登录」一次点击串现有两步 API（#1214 合取）：
- *   ① 还没有 pending ⇒ 先跑第一步（勾了密码且有值就带口令，否则发空串走免口令）；
+ * 「登录」一次点击串现有两步 API（#1220 identifier-first + #1214 合取）：
+ *   ① 还没有 pending ⇒ 用 `auth.preflightLogin` 与（`required` 含 password 时的）口令跑 `auth.login()`；
  *   ② pending 在手 ⇒ 按 `required` 与 `verified` 的差集，把**已经填了**的码依次提交；
- *   ③ 还没过齐 ⇒ **不切屏**：同一张卡上把仍缺的块展开 + 聚焦 + 一句「还需：…」。
+ *   ③ 还没过齐 ⇒ **不切屏**：同一张卡上聚焦仍缺的输入框 + 一句「还需：…」。
  */
 async function onLoginSubmit() {
   if (submitting.value) return;
   submitting.value = true;
   try {
     if (!auth.pendingToken) {
-      await auth.login(login.value, passwordForLogin());
+      await auth.login(auth.preflightLogin, passwordForLogin());
       if (await finishIfAuthenticated()) return;
       // 第一步就被拒（401 / 429 / 503…）：错误行已经写进 `auth.error`，什么也别做。
       if (!auth.pendingToken) return;
-      openBlocksForMissing();
     }
     await submitAvailableCodes();
   } finally {
@@ -213,15 +224,16 @@ async function onLoginSubmit() {
 }
 
 /**
- * 邮箱码块里的「发送验证码 / 重发验证码」（#1214）：没有 pending 时**先跑第一步**（用当前口令 /
- * 免口令）拿到 pending，再调 resend；第一步失败就**不发信**（错误照常展示，由卡片底部那条 alert 说）。
+ * 邮箱码块里的「发送验证码 / 重发验证码」（#1214/#1220）：没有 pending 时**先跑第一步**（用当前口令 /
+ * 免口令，登录名取 preflight 记下的那个）拿到 pending，再调 resend；第一步失败就**不发信**
+ * （错误照常展示，由卡片底部那条 alert 说）。
  */
 async function onEmailSend() {
   if (submitting.value) return;
   submitting.value = true;
   try {
     if (!auth.pendingToken) {
-      await auth.login(login.value, passwordForLogin());
+      await auth.login(auth.preflightLogin, passwordForLogin());
       if (await finishIfAuthenticated()) return;
       if (!auth.pendingToken) return;
     }
@@ -491,105 +503,19 @@ onUnmounted(stopResetCooldownTicker);
           {{ resetDoneNotice }}
         </p>
 
-        <!-- 一张卡、三种认证方式并排多选（#1214 合取）：管理员勾了几项，登录就必须过几项。
-             默认只勾「密码认证」；勾上才展开对应输入块。管理台入口的「密码认证」勾选框固定勾上且禁用
-             （免口令只在用户面 host 生效，后端也会拒）。 -->
-        <form @submit.prevent="onLoginSubmit">
+        <!-- #1220 identifier-first：两张子形态共享同一张卡 —— 识别（只要登录名）→ 必填项（按后端 required 渲染）。
+             界面**没有任何勾选框**：哪些因素要过由服务端 preflight 的 `required` 决定（pending 响应会覆盖它）。 -->
+        <!-- 第一步（identify）：登录名 + 「下一步」（preflight）。忘记口令入口原样保留。 -->
+        <form v-if="auth.stage === 'identify'" @submit.prevent="onIdentifySubmit">
           <label class="block text-xs text-black/50 mb-1" for="loginName">{{ t('login.loginName') }}</label>
           <input
             id="loginName" data-test="login-name" v-model="login" autocomplete="username"
             class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
           >
-
-          <div role="group" :aria-label="t('login.methodsLabel')" data-test="login-methods" class="mb-3">
-            <label class="flex items-center gap-2 text-sm mb-1">
-              <input
-                v-model="passwordChecked" type="checkbox" data-test="method-password"
-                :disabled="isAdminEntry"
-              >
-              <span>{{ t('login.methodPassword') }}</span>
-            </label>
-            <label class="flex items-center gap-2 text-sm mb-1">
-              <input v-model="checkEmailCode" type="checkbox" data-test="method-email-code">
-              <span>{{ t('login.methodEmailCode') }}</span>
-            </label>
-            <label class="flex items-center gap-2 text-sm">
-              <input v-model="checkTotp" type="checkbox" data-test="method-totp">
-              <span>{{ t('login.methodTotp') }}</span>
-            </label>
-          </div>
-
-          <!-- 密码认证块（勾上才展开）。pending 一建立就锁住：只补码，不重输口令。 -->
-          <template v-if="passwordChecked">
-            <label class="block text-xs text-black/50 mb-1" for="loginPass">{{ t('login.password') }}</label>
-            <input
-              id="loginPass" data-test="login-password" v-model="password" type="password" autocomplete="current-password"
-              :disabled="!!auth.pendingToken"
-              class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand disabled:opacity-60"
-            >
-            <p
-              v-if="auth.pendingToken"
-              data-test="password-locked"
-              class="text-black/50 text-xs mb-3 -mt-2"
-            >{{ t('login.passwordVerified') }}</p>
-          </template>
-
-          <!-- 邮箱验证码块（勾上才展开）。第一步一封邮件都不发：第一条码只由这里的按钮发出去。 -->
-          <template v-if="emailBlockOpen">
-            <div data-test="email-block" class="mb-3 rounded-md border border-black/10 p-2">
-              <label class="block text-xs text-black/50 mb-1" for="emailCode">{{ t('login.emailCodeLabel') }}</label>
-              <input
-                id="emailCode" ref="emailInput" v-model="emailCode" data-test="email-code-input"
-                :disabled="auth.emailSending"
-                inputmode="numeric" maxlength="6" autocomplete="one-time-code"
-                class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-2 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand disabled:opacity-60"
-              >
-              <!-- 2026-11-10：有效期写在页面上。分钟数来自服务端 `email_code_ttl_seconds`，缺省整句不出。 -->
-              <p
-                v-if="emailCodeTtlMinutes > 0"
-                data-test="emailCodeTtl"
-                class="text-black/50 text-xs mb-2"
-              >{{ t('login.emailCodeTtl', { minutes: emailCodeTtlMinutes }) }}</p>
-              <p v-if="auth.emailSending" data-test="emailSendingHint" class="text-black/50 text-xs mb-2">
-                {{ t('login.emailSending') }}
-              </p>
-              <p v-else-if="auth.emailSent" data-test="emailSentHint" class="text-black/50 text-xs mb-2">
-                {{ t('login.emailStepHint', { email: auth.emailHint ?? '' }) }}
-              </p>
-              <button
-                id="emailResend" type="button"
-                :disabled="auth.loading || submitting || auth.emailSending || (!auth.sendFailed && auth.cooldownSeconds > 0)"
-                class="w-full rounded-md border border-black/20 text-black/80 py-1.5 hover:bg-black/5 disabled:opacity-75"
-                @click="onEmailSend"
-              >{{ resendLabel }}</button>
-            </div>
-          </template>
-
-          <!-- 验证器（TOTP）块（勾上才展开）。 -->
-          <template v-if="totpBlockOpen">
-            <div data-test="totp-block" class="mb-3 rounded-md border border-black/10 p-2">
-              <p class="text-black/50 text-xs mb-1">{{ t('login.totpHint') }}</p>
-              <label class="block text-xs text-black/50 mb-1" for="totpCode">{{ t('login.totpLabel') }}</label>
-              <input
-                id="totpCode" ref="totpInput" v-model="code" data-test="totp-code-input"
-                inputmode="numeric" maxlength="6" autocomplete="one-time-code"
-                class="w-full rounded-md border border-black/20 px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
-              >
-            </div>
-          </template>
-
-          <!-- 还没过齐时的那句「还需：…」（`role="status"`，不与下面那条 `role="alert"` 抢位置）。 -->
-          <p
-            v-if="stillRequiredText"
-            data-test="login-still-required"
-            role="status"
-            class="text-black/60 text-sm mb-2"
-          >{{ stillRequiredText }}</p>
-
           <button
-            type="submit" data-test="login-submit" :disabled="auth.loading || submitting"
+            type="submit" data-test="login-next" :disabled="auth.loading || submitting"
             class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
-          >{{ submitting ? t('login.submitting') : t('login.submit') }}</button>
+          >{{ auth.loading || submitting ? t('login.submitting') : t('login.next') }}</button>
 
           <!-- 工单 feat-261211-05（issue #1034）：忘记口令入口。`auth.loading` 时禁用（提交中不插队）。
                用 `<button type="button">` 而不是 `<a href>`：点了不换路由，只切卡片内的面板。 -->
@@ -599,6 +525,103 @@ onUnmounted(stopResetCooldownTicker);
             @click="openResetPanel()"
           >{{ t('passwordReset.link') }}</button>
         </form>
+
+        <!-- 第二步（methods）：当前登录名 + 「换账号」，下面按 `auth.required` 渲染必填项输入块。 -->
+        <template v-else>
+          <div class="mb-3 flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <p class="text-sm font-medium break-all" data-test="login-preflight-login">{{ auth.preflightLogin }}</p>
+              <p class="text-black/50 text-xs" data-test="login-methods-title">{{ t('login.methodsTitle') }}</p>
+            </div>
+            <button
+              type="button" data-test="login-change-account" :disabled="auth.loading || submitting"
+              class="shrink-0 text-black/60 text-sm underline hover:text-black disabled:opacity-60"
+              @click="onChangeAccount()"
+            >{{ t('login.changeAccount') }}</button>
+          </div>
+
+          <form @submit.prevent="onLoginSubmit">
+            <!-- 口令块（required 含 password 才渲染）。pending 一建立就锁住：只补码，不重输口令。 -->
+            <template v-if="hasPassword">
+              <label class="block text-xs text-black/50 mb-1" for="loginPass">{{ t('login.password') }}</label>
+              <input
+                id="loginPass" ref="passwordInput" data-test="login-password" v-model="password" type="password" autocomplete="current-password"
+                :disabled="!!auth.pendingToken"
+                class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand disabled:opacity-60"
+              >
+              <p
+                v-if="auth.pendingToken"
+                data-test="password-locked"
+                class="text-black/50 text-xs mb-3 -mt-2"
+              >{{ t('login.passwordVerified') }}</p>
+            </template>
+
+            <!-- 邮箱验证码块（required 含 email_code 才渲染）。第一步一封邮件都不发：第一条码只由这里的按钮发出去。 -->
+            <template v-if="hasEmailCode">
+              <div data-test="email-block" class="mb-3 rounded-md border border-black/10 p-2">
+                <label class="block text-xs text-black/50 mb-1" for="emailCode">{{ t('login.emailCodeLabel') }}</label>
+                <input
+                  id="emailCode" ref="emailInput" v-model="emailCode" data-test="email-code-input"
+                  :disabled="auth.emailSending"
+                  inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+                  class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-2 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand disabled:opacity-60"
+                >
+                <!-- 2026-11-10：有效期写在页面上。分钟数来自服务端 `email_code_ttl_seconds`，缺省整句不出。 -->
+                <p
+                  v-if="emailCodeTtlMinutes > 0"
+                  data-test="emailCodeTtl"
+                  class="text-black/50 text-xs mb-2"
+                >{{ t('login.emailCodeTtl', { minutes: emailCodeTtlMinutes }) }}</p>
+                <p v-if="auth.emailSending" data-test="emailSendingHint" class="text-black/50 text-xs mb-2">
+                  {{ t('login.emailSending') }}
+                </p>
+                <p v-else-if="auth.emailSent" data-test="emailSentHint" class="text-black/50 text-xs mb-2">
+                  {{ auth.emailHint ? t('login.emailStepHint', { email: auth.emailHint }) : t('login.emailSentGeneric') }}
+                </p>
+                <button
+                  id="emailResend" type="button"
+                  :disabled="auth.loading || submitting || auth.emailSending || (!auth.sendFailed && auth.cooldownSeconds > 0)"
+                  class="w-full rounded-md border border-black/20 text-black/80 py-1.5 hover:bg-black/5 disabled:opacity-75"
+                  @click="onEmailSend"
+                >{{ resendLabel }}</button>
+              </div>
+            </template>
+
+            <!-- 验证器（TOTP）块（required 含 totp 才渲染）。 -->
+            <template v-if="hasTotp">
+              <div data-test="totp-block" class="mb-3 rounded-md border border-black/10 p-2">
+                <p class="text-black/50 text-xs mb-1">{{ t('login.totpHint') }}</p>
+                <label class="block text-xs text-black/50 mb-1" for="totpCode">{{ t('login.totpLabel') }}</label>
+                <input
+                  id="totpCode" ref="totpInput" v-model="code" data-test="totp-code-input"
+                  inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+                  class="w-full rounded-md border border-black/20 px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
+                >
+              </div>
+            </template>
+
+            <!-- 还没过齐时的那句「还需：…」（`role="status"`，不与下面那条 `role="alert"` 抢位置）。 -->
+            <p
+              v-if="stillRequiredText"
+              data-test="login-still-required"
+              role="status"
+              class="text-black/60 text-sm mb-2"
+            >{{ stillRequiredText }}</p>
+
+            <button
+              type="submit" data-test="login-submit" :disabled="auth.loading || submitting"
+              class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
+            >{{ submitting ? t('login.submitting') : t('login.submit') }}</button>
+
+            <!-- 工单 feat-261211-05（issue #1034）：忘记口令入口。`auth.loading` 时禁用（提交中不插队）。
+                 用 `<button type="button">` 而不是 `<a href>`：点了不换路由，只切卡片内的面板。 -->
+            <button
+              type="button" data-test="forgot-password-link" :disabled="auth.loading"
+              class="w-full text-black/60 text-sm py-1.5 mt-1 underline hover:text-black"
+              @click="openResetPanel()"
+            >{{ t('passwordReset.link') }}</button>
+          </form>
+        </template>
 
         <p class="text-red-600 text-sm mt-3 mb-0" role="alert">{{ auth.error }}</p>
         </template>

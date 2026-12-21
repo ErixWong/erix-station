@@ -94,6 +94,10 @@ function stubFetch(opts: StubOptions) {
       // 身份恒定是 alice（受限与否只改旗标）：否则断言「会话保留」会被桩换人，假红。
       return jsonResponse(200, { user: { ...RESTRICTED_USER, must_change_password: meFlag } });
     }
+    // #1220 identifier-first：识别步的 preflight（先登录名，再口令）。
+    if (url.startsWith('/api/auth/login/preflight')) {
+      return jsonResponse(200, { required: ['password'] });
+    }
     if (url.startsWith('/api/auth/login/totp')) {
       const body: Record<string, unknown> = {
         user: { ...(opts.loginFlag === true ? RESTRICTED_USER : NORMAL_USER) },
@@ -213,6 +217,9 @@ describe('#255 强制改密屏 · 闸门（挂 App 验「工作台没挂载」�
     expect(wrapper.find('#loginName').exists()).toBe(true);
 
     await wrapper.find('#loginName').setValue('alice');
+    // #1220：识别步（登录名 → 下一步 / preflight）之后才轮到口令框。
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
     await wrapper.find('#loginPass').setValue('pw');
     // A 类：导航由组件里的 router.replace 触发 ⇒ **先订阅**再触发（反了会漏掉已发生的导航）。
     const landed = nextRouteLanding(router);
@@ -234,6 +241,9 @@ describe('#255 强制改密屏 · 闸门（挂 App 验「工作台没挂载」�
     stubFetch({ loginFlag: false });
     const { wrapper, router } = await mountApp('/login');
     await wrapper.find('#loginName').setValue('bob');
+    // #1220：识别步（登录名 → 下一步 / preflight）之后才轮到口令框。
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
     await wrapper.find('#loginPass').setValue('pw');
     // A 类：先订阅（这一条就是 #473 复现到的那条假红：墙钟 1000ms < 实测导航 1195ms）。
     const landed = nextRouteLanding(router);

@@ -40,13 +40,10 @@ export const en = {
     password: 'Password',
     submit: 'Sign in',
     submitting: 'Signing in…',
-    // #1214 part 2a (conjunctive multi-factor): one card, three sign-in methods side by side —
-    // whatever the administrator ticked is what a sign-in must clear. Names describe the method only
-    // (no strength claims); “Password” is ticked and locked on the admin-console entry.
-    methodsLabel: 'Sign-in methods',
-    methodPassword: 'Password',
-    methodEmailCode: 'Email code',
-    methodTotp: 'Authenticator (TOTP)',
+    // #1220 identifier-first: enter the login name first (preflight), then the required-factor form.
+    next: 'Next',
+    changeAccount: 'Use another account',
+    methodsTitle: 'Complete the verification below',
     // Shown once pending is established and the password block is locked (fill in codes only).
     passwordVerified: 'Password verified — no need to type it again.',
     // `{factors}` is the list of still-missing method names, joined with ` / ` (see LoginView.factorLabel).
@@ -55,6 +52,7 @@ export const en = {
     totpLabel: 'TOTP',
     // Under the conjunctive model the first step sends no email — the first code goes out via “Send code”.
     emailStepHint: 'A code was sent to {email}. If it does not arrive, you can send it again.',
+    emailSentGeneric: 'A code was sent. If it does not arrive, you can send it again.',
     emailCodeLabel: 'Verification code',
     // 2026-11-10: the validity window is shown on the login page; the number comes from the server
     // (`email_code_ttl_seconds`, overridable via `EMAIL_CODE_TTL_SECONDS`) — never hard-code 10 here.

@@ -88,6 +88,13 @@ interface LoginResponse {
   password_change_required?: boolean;
 }
 
+/** #1220 identifier-first preflight 响应：`required` 固定顺序 `['password','email_code','totp']`。 */
+interface PreflightResponse {
+  required?: string[];
+  /** 仅当 `required` 含 `'email_code'` 时出现。**没有 `email_hint`**（未认证面不暴露掩码邮箱）。 */
+  email_code_ttl_seconds?: number;
+}
+
 /** #449（§2.3b）重发响应：新码有效期 + 下一次允许重发的冷却秒数。 */
 interface ResendEmailCodeResponse {
   expires_in?: number;
@@ -204,10 +211,18 @@ function applyAccountLocale(user: AuthUser | null | undefined): void {
 export const useAuthStore = defineStore('auth', {
   state: () => ({
     user: null as AuthUser | null,
+    /**
+     * #1220 identifier-first：登录页两步的阶段。`identify` = 只收登录名（下一步调 preflight）；
+     * `methods` = 按 `required` 渲染必填项表单。preflight 成功才进 methods；`resetAll()` 回 identify。
+     */
+    stage: 'identify' as 'identify' | 'methods',
+    /** #1220：preflight 成功时收下的登录名（trim 过）——后续 login / 换账号都以它为准。 */
+    preflightLogin: '',
     pendingToken: null as string | null,
     /**
-     * #1214 合取：本次登录**要求**过的因素（后端 `required` 原样照抄：`password` / `email_code` / `totp`）。
-     * 空 = 还在第一步 / 已登录。与 `pendingToken` 同生共死（都只在 `resetPendingLogin()` 里清）。
+     * #1214 合取 / #1220：本次登录**要求**过的因素（`password` / `email_code` / `totp`）。
+     * preflight 给，pending 响应的 `required` 覆盖它；**不因 pendingToken 缺席而清空**
+     * （methods 阶段未建 pending 时也要能按它渲染表单）。`resetAll()` 才清。
      */
     required: [] as string[],
     /**
@@ -274,7 +289,7 @@ export const useAuthStore = defineStore('auth', {
      * 空数组 = 没有没过的（或根本不在 pending 态）——**不自己补项、不自己排序**。
      */
     missingFactors(state): string[] {
-      if (!state.pendingToken) return [];
+      // #1220：**不再要求 `pendingToken` 存在**——methods 阶段未建 pending 时 `verified=[]` ⇒ 缺全部。
       return state.required.filter((f) => !state.verified.includes(f));
     },
   },
@@ -370,15 +385,47 @@ export const useAuthStore = defineStore('auth', {
      * 错误码（`401 invalid_credentials` / `429 rate_limited` / `503 email_channel_unavailable` /
      * `400 validation_failed` / `503 kdf_busy`）一律走 `loginErrorText`（服务端 message 为真相）。
      */
+    /**
+     * #1220 identifier-first 第一步：`POST /api/auth/login/preflight` `{login}`。
+     * - 成功 ⇒ 进 `methods` 阶段：`preflightLogin` 记下登录名、`required` 照抄后端、清掉上一轮
+     *   pending 残留（`resetPending()` 保留 `required`，随后由响应覆盖）；`email_code_ttl_seconds` 同源收下。
+     * - 失败（400 validation_failed / 429 rate_limited / 网络）⇒ **留在 identify**，错误走 `loginErrorText`；
+     *   429 的 `Retry-After` 沿用既有冷却字段（不新造状态）。
+     */
+    async preflight(login: string) {
+      this.loading = true;
+      this.error = null;
+      try {
+        const data = await api<PreflightResponse>('/api/auth/login/preflight', {
+          method: 'POST',
+          body: JSON.stringify({ login: login.trim() }),
+        });
+        this.stage = 'methods';
+        this.preflightLogin = login.trim();
+        this.resetPending();
+        this.required = Array.isArray(data.required) ? data.required.filter((f) => typeof f === 'string') : [];
+        this.emailCodeTtlSeconds = normalizeEmailCodeTtl(data.email_code_ttl_seconds);
+      } catch (err) {
+        this.stage = 'identify';
+        this.adoptRetryAfter(err);
+        this.error = loginErrorText(err);
+      } finally {
+        this.loading = false;
+      }
+    },
+
     async login(login: string, password: string) {
       this.loading = true;
       this.error = null;
       // 上一轮第二步的残留（含发信失败收下的 pending）先清干净：新的一次口令提交必须从干净的第一步开始。
-      this.resetPendingLogin();
+      // #1220：只清 pending 残留、**保留** preflight 给的 `required`（下面按它决定发不发口令）。
+      this.resetPending();
       try {
+        // #1220：口令**只在 `required` 含 `'password'` 时提交**；否则发空串走免口令（判据全在服务端）。
+        const submittedPassword = this.required.includes('password') ? password : '';
         const data = await api<LoginResponse>('/api/auth/login', {
           method: 'POST',
-          body: JSON.stringify({ login: login.trim(), password }),
+          body: JSON.stringify({ login: login.trim(), password: submittedPassword }),
         });
         if (data.status !== 'pending' && data.user) {
           // 直通：`required` 恰为 `['password']`，会话已经随 cookie 发下来了。
@@ -400,7 +447,8 @@ export const useAuthStore = defineStore('auth', {
      */
     adoptSession(user: AuthUser, passwordChangeRequired: boolean) {
       this.user = user;
-      this.resetPendingLogin();
+      // 进了会话：pending 与 preflight 阶段一并收摊，回 identify（下次登录从第一步开始）。
+      this.resetAll();
       // #255：cookie 落下的这一刻就知道受限（§2.2），不等「先碰一个 403 再猜」。
       this.passwordChangeRequired = passwordChangeRequired === true;
       applyAccountLocale(user); // #828：登录成功即应用账号语言（null ⇒ 不动）
@@ -444,7 +492,8 @@ export const useAuthStore = defineStore('auth', {
           this.adoptPending(body);
         }
       } catch (err) {
-        if (isPendingExpired(err)) this.resetPendingLogin();
+        // #1220：`pending_expired`（任一步）⇒ 回 identify 并清全部，再落本地化提示。
+        if (isPendingExpired(err)) this.resetAll();
         else this.adoptRetryAfter(err);
         this.error = loginErrorText(err);
       } finally {
@@ -474,7 +523,7 @@ export const useAuthStore = defineStore('auth', {
       } catch (err) {
         if (isPendingExpired(err)) {
           // pending 没了（过期/已消费/策略变了）⇒ 第二步不可能再成功：清干净回第一步，并说清为什么。
-          this.resetPendingLogin();
+          this.resetAll();
           this.error = i18n.global.t('errors.pendingExpired');
           return;
         }
@@ -512,7 +561,7 @@ export const useAuthStore = defineStore('auth', {
         return true;
       } catch (err) {
         if (isPendingExpired(err)) {
-          this.resetPendingLogin();
+          this.resetAll();
           this.error = i18n.global.t('errors.pendingExpired');
           return false;
         }
@@ -564,12 +613,12 @@ export const useAuthStore = defineStore('auth', {
     },
 
     /**
-     * #1214：清掉「第二步」的全部本地态。**pending 是一个人的凭证**（#428/#431 的纪律）——
-     * 换账号 / 登出 / 会话过期 / 回第一步 / 登录成功，五条路径都只走这里，不各清各的。
+     * #1220：清掉 pending（第二轮以后）的本地态，**保留 `required` / `stage` / `preflightLogin`**。
+     * 用于 preflight 成功后的收摊、以及 `login()` 起手清上一轮残留——preflight 给的 `required`
+     * 必须活到 `login()` 里决定发不发口令（不能一进来就把它清掉）。
      */
-    resetPendingLogin() {
+    resetPending() {
       this.pendingToken = null;
-      this.required = [];
       this.verified = [];
       this.emailHint = null;
       this.emailCodeTtlSeconds = null;
@@ -578,6 +627,27 @@ export const useAuthStore = defineStore('auth', {
       // 「手上有没有码」也是上一个人的账（新的一次登录必须从「还没发」重新开始）。
       this.emailSent = false;
       this.emailSending = false;
+    },
+
+    /**
+     * #1220：**换账号 / 登出**的完整复位：回 `identify` 并清掉全部登录态（含 `preflightLogin` / `required`）。
+     * 视图侧还要顺手清掉口令/码输入（那是视图态）。
+     */
+    resetAll() {
+      this.resetPending();
+      this.required = [];
+      this.preflightLogin = '';
+      this.stage = 'identify';
+      this.error = null;
+    },
+
+    /**
+     * #1214：清掉「第二步」的全部本地态。**pending 是一个人的凭证**（#428/#431 的纪律）——
+     * 换账号 / 登出 / 会话过期 / 登录成功，统一走完整复位（#1220 `resetAll()`）。
+     * 保留旧名给非登录页的调用点（workbench 的换账号复位）。
+     */
+    resetPendingLogin() {
+      this.resetAll();
     },
 
     /**
@@ -644,18 +714,17 @@ export const useAuthStore = defineStore('auth', {
       this.user = null;
       // #828：会话已确认死 ⇒ 上一位的语言待补发一并清掉，不能留给下一位（与 logout 同口径）。
       this.pendingLocaleWrite = null;
-      // #449：登录第二步的待决凭证也属于「上一个人」，跟着一起清。
-      this.resetPendingLogin();
+      // #449：登录第二步的待决凭证也属于「上一个人」，跟着一起清（#1220 连 preflight 阶段一起复位）。
+      this.resetAll();
       this.ready = true;
       this.passwordChangeRequired = false;
       this.error = null;
       // 保留 changePasswordError：改密屏已卸载，但下一轮进屏时 onSubmit 会重置它。
     },
 
-    /** 返回重新登录：清 pendingToken/factor 与错误（旧版 location.reload() 的等价重置）。 */
+    /** 返回重新登录：清全部登录态（旧版 location.reload() 的等价重置）。 */
     backToLogin() {
-      this.resetPendingLogin();
-      this.error = null;
+      this.resetAll();
     },
 
     /** 登出：撤销服务端会话 + 清本地态（旧版 reload 走渲染未登录，SPA 改为跳 /login）。 */
@@ -672,8 +741,8 @@ export const useAuthStore = defineStore('auth', {
       this.user = null;
       // #828：登出 = 换人的起点 ⇒ 上一位未补发的语言回写一并清掉，不能隔会话漏给下一个账号。
       this.pendingLocaleWrite = null;
-      // #449：登出 = 换人的起点 ⇒ 第二步的待决凭证（pending/factor/sendFailed/冷却）一并清掉。
-      this.resetPendingLogin();
+      // #449/#1220：登出 = 换人的起点 ⇒ 第二步的待决凭证与 preflight 阶段一并复位（回 identify）。
+      this.resetAll();
       this.error = null;
       // 登出后没有会话 ⇒ 受限态一并清掉（否则 App 的闸门会把登录页也挡死）。
       this.passwordChangeRequired = false;
