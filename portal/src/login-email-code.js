@@ -336,3 +336,44 @@ export function chooseSecondFactor({ hasTotpEnrollment, totpLoginEnabled = true,
   // ④ 允许了邮件码却没有邮箱：保存时已被 admin.js 的交叉防护拒掉；走到这里说明是历史数据 / 带外改库。
   return 'email_not_registered';
 }
+
+/**
+ * 三开关模型（issue #1214 片 1a）：**合取**的认证方式判据——管理员勾选的每一项都必须通过。
+ *
+ * 输入（全部来自 `authenticate` 那一行读到的运行时事实，**不存快照**）：
+ *   `passwordLoginEnabled`  用户开关（迁移 0063），缺键按 true（列默认 true = 没被谁关掉过）；
+ *   `hasTotpEnrollment`     绑过 TOTP 密钥（`totp_secret` 非空）；
+ *   `totpLoginEnabled`      「登录允许用 TOTP」（迁移 0030），缺键/缺参按 true（同上）；
+ *   `mailOtpEnabled`        per-user「邮件验证码」开关（迁移 0028），`=== true` 才算开；
+ *   `email`                 账号邮箱；空串 / 非字符串一律按「未登记」。
+ *
+ * 为什么「运行时算、不存快照」：勾选只是一组开关，**当下可用**取决于绑没绑密钥 / 有没有邮箱 /
+ * 用户是否还在——把算出来的结果存进库里，密钥被删或邮箱被清之后那份快照就变成一枚死掉的通行证。
+ * 所以每次登录都用当刻的事实重算（`requiredFactors` 是纯函数，便于穷举组合的单测）。
+ *
+ * 返回 `{ factors, passwordless }`：
+ *   * `factors` 按**固定顺序** `['password', 'email_code', 'totp']` 取出有效的那些——固定顺序是为了让
+ *     调用方（`login_pending.verified_factors` 的合并去重、审计里的 method 串）不必依赖入参顺序；
+ *   * `passwordless = factors 里不含 'password'`：口令不勾即免口令登录（前提：另两项至少勾一项，
+ *     否则 `factors` 为空 —— 那是「一个方式都过不了」的死配置，由调用方按配置错误拒登，不是放行）。
+ *
+ * ⚠ `chooseSecondFactor`（上面那条「口令恒开 + 第二因素二选一」）**保留不动**：片 1a 只加新地基，
+ *   接线与拆除在片 1b。
+ */
+export function requiredFactors(
+  { passwordLoginEnabled = true, hasTotpEnrollment, totpLoginEnabled = true, mailOtpEnabled, email } = {},
+) {
+  // 有效因素逐条判：
+  //   password   = 开关为 true（缺键/缺参按 true，理由同 `totpLoginEnabled`：列默认 true）
+  //   email_code = 开关为 true **且** 有邮箱（没邮箱的邮件码是不可用的路，不能算「勾上了」）
+  //   totp       = 绑过密钥 **且** 登录允许用 TOTP（与 `chooseSecondFactor` 的 `totpUsable` 同口径）
+  const hasEmail = typeof email === 'string' && email.trim() !== '';
+  const password = passwordLoginEnabled === true;
+  const emailCode = mailOtpEnabled === true && hasEmail;
+  const totp = hasTotpEnrollment === true && totpLoginEnabled !== false;
+  const factors = [];
+  if (password) factors.push('password');
+  if (emailCode) factors.push('email_code');
+  if (totp) factors.push('totp');
+  return { factors, passwordless: !factors.includes('password') };
+}
