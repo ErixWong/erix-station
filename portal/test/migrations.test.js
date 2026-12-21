@@ -2386,10 +2386,10 @@ test('迁移 0058-users-locale-required：存量 NULL 落成 zh-CN + 列 NOT NUL
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0058-users-locale-required.sql';
   assert.ok(files.includes(file), '0058-users-locale-required 存在');
-  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 60：0060 已在末尾，本单只钉「序列仍在进位」）');
+  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 62：0062 已在末尾，本单只钉「序列仍在进位」）');
   assert.equal(Number(file.slice(0, 4)), 58, '0058 自己是 58（已应用 ⇒ 号不可改；head 由上一行钉）');
-  assert.notEqual(files[files.length - 1], file, '0059-coach / 0060-users-internet-access 已追加 ⇒ 0058 不再是末位（head 进位到 60）');
-  assert.ok(Number(file.slice(0, 4)) < MIGRATION_HEAD, '0058 号 < MIGRATION_HEAD（head 已进位到 60）');
+  assert.notEqual(files[files.length - 1], file, '0059-coach / 0060-users-internet-access 已追加 ⇒ 0058 不再是末位（head 进位到 62）');
+  assert.ok(Number(file.slice(0, 4)) < MIGRATION_HEAD, '0058 号 < MIGRATION_HEAD（head 已进位到 62）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // ① 存量回填：必须带 `WHERE locale IS NULL`（重放零行 ⇒ 幂等；不带上就是每次重放全表写一遍）
@@ -2471,7 +2471,7 @@ test('迁移 0059-coach-judge-prompt：platform_prompts 加 coach_judge_prompt�
   const file = '0059-coach-judge-prompt.sql';
   assert.ok(files.includes(file), '0059-coach-judge-prompt 存在');
   assert.equal(files[files.length - 4], file, '0059-coach 在倒数第四（0060-users-internet-access / 0061-engine-prompts / 0062-coach-rearm-degraded 追加在它之后，连续无空洞）');
-  assert.ok(Number(file.slice(0, 4)) < MIGRATION_HEAD, '0059-coach 号 < MIGRATION_HEAD（head 已进位到 0060）');
+  assert.ok(Number(file.slice(0, 4)) < MIGRATION_HEAD, '0059-coach 号 < MIGRATION_HEAD（head 已进位到 62）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // ① 幂等 DDL：只有 ADD COLUMN IF NOT EXISTS，带 NOT NULL DEFAULT ''
@@ -2529,24 +2529,36 @@ test('迁移 0062-coach-rearm-degraded：一次性重开 degraded 存量行（�
   assert.match(replay, /RAISE NOTICE '0062:/, "重放证据用 RAISE NOTICE，前缀 '0062:'");
   assert.doesNotMatch(replay, /\bUPDATE\b|\bINSERT\b|\bDELETE\b|\bALTER\b/i, '重放块只读：不含任何 DDL/DML');
   assert.match(replay, /SELECT/i, '重放块只读计数');
-  // ④ 顶层语句剔注释与 DO 后恰 2 条，且都以 UPDATE session_coach 开头（顺序固定：先重开、再清 fail_count）
+  // ④ 顶层语句剔注释与 DO 后恰 4 条：两条超时纪律 SET LOCAL + 两条 UPDATE（顺序固定：先超时、再重开、再清 fail_count）
   const withoutDo = sql.replace(/DO\s+(\$[A-Za-z_]*\$)[\s\S]*?END\s+\1\s*;/gi, '');
   const statements = withoutDo.replace(/^\s*--.*$/gm, '').split(';').map((s) => s.trim()).filter((s) => s.length > 0);
-  assert.equal(statements.length, 2, `顶层语句应恰为 2 条（两条 UPDATE），实得 ${statements.length}`);
-  for (const [i, st] of statements.entries()) {
-    assert.ok(/^UPDATE\s+session_coach\b/i.test(st), `第 ${i + 1} 条顶层语句必须以 UPDATE session_coach 开头`);
+  assert.equal(statements.length, 4, `顶层语句应恰为 4 条（2 条 SET LOCAL 超时 + 2 条 UPDATE），实得 ${statements.length}`);
+  assert.match(statements[0], /^SET\s+LOCAL\s+lock_timeout\s*=\s*'5s'$/i, '第一条顶层语句：SET LOCAL lock_timeout = 5s（README「单文件约定」要求数据迁移显式设超时）');
+  assert.match(statements[1], /^SET\s+LOCAL\s+statement_timeout\s*=\s*'120s'$/i, '第二条顶层语句：SET LOCAL statement_timeout = 120s');
+  for (const [i, st] of statements.slice(2).entries()) {
+    assert.ok(/^UPDATE\s+session_coach\b/i.test(st), `第 ${i + 3} 条顶层语句必须以 UPDATE session_coach 开头`);
   }
+  const updates = statements.slice(2);
   // ① 两条顶层 UPDATE 的谓词逐字：只碰网关不可达类，不碰配置缺失类。
-  // ⚠ 必须断言在 `statements[i]` 上、不能断言整份 `noComment`：只读 DO 块里有同样的 WHERE 文本，
+  // ⚠ 必须断言在 `updates[i]` 上、不能断言整份 `noComment`：只读 DO 块里有同样的 WHERE 文本，
   //   拿整份文本判会让 DO 块替真 UPDATE 顶包（实测变异：摘掉第一条 UPDATE 的 last_error 条件，整份断言仍绿）。
-  assert.match(statements[0], /WHERE enabled = false\s+AND disabled_reason = 'degraded'\s+AND last_error = 'llm_upstream_failed'$/,
+  assert.match(updates[0], /WHERE enabled = false\s+AND disabled_reason = 'degraded'\s+AND last_error = 'llm_upstream_failed'$/,
     '第一条 UPDATE：只挑「关着 + degraded + llm_upstream_failed」的存量行');
-  assert.match(statements[0], /SET enabled = true,\s+disabled_reason = NULL,\s+nudge_count = 0,\s+fail_count = 0,\s+ticked_at = now\(\),\s+updated_at = now\(\)/,
+  assert.match(updates[0], /SET enabled = true,\s+disabled_reason = NULL,\s+nudge_count = 0,\s+fail_count = 0,\s+ticked_at = now\(\),\s+updated_at = now\(\)/,
     '第一条 UPDATE：同时改 enabled 与 disabled_reason（满足 CHECK ((enabled) = (disabled_reason IS NULL))）、清零两个计数、刷 ticked_at');
-  assert.match(statements[1], /WHERE enabled = true\s+AND last_error = 'llm_upstream_failed'\s+AND fail_count > 0$/,
+  assert.match(updates[1], /WHERE enabled = true\s+AND last_error = 'llm_upstream_failed'\s+AND fail_count > 0$/,
     '第二条 UPDATE：只清零开着的行上的 fail_count（只碰网关不可达类）');
-  assert.match(statements[1], /SET fail_count = 0,\s+updated_at = now\(\)/,
+  assert.match(updates[1], /SET fail_count = 0,\s+updated_at = now\(\)/,
     '第二条 UPDATE：只改 fail_count 与 updated_at');
+  // ①b 两条 UPDATE 的 SET 子句不得出现 last_error / nudged_day_count（只靠「不写 NULL」的负断言不够：
+  //   在 updated_at 后追加 `, last_error = 'recovered'` 时旧断言仍绿，实测变异已补钉）
+  for (const [i, st] of updates.entries()) {
+    const setPart = st.split(/\bWHERE\b/i)[0];
+    assert.doesNotMatch(setPart, /last_error/i,
+      `第 ${i + 1} 条 UPDATE 的 SET 子句不得碰 last_error（保留历史事实）`);
+    assert.doesNotMatch(setPart, /nudged_day_count/i,
+      `第 ${i + 1} 条 UPDATE 的 SET 子句不得碰 nudged_day_count`);
+  }
   assert.doesNotMatch(noComment, /no_llm_binding/,
     '可执行 SQL 里不出现 no_llm_binding（配置缺失类一行都不碰）');
   assert.doesNotMatch(noComment, /nudged_day_count|last_error\s*=\s*NULL/i,

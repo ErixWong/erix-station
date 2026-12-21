@@ -284,7 +284,7 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 | 投递时 409 `run_in_progress` | 正常竞态（用户刚发了一条）⇒ 本拍静默跳过，**不计失败**、不投 |
 | 投递时 409 `no_active_container` / 其它投递错误 | `fail_count++` + `last_error`；连续 2 次 ⇒ 关 + 通知（§4.2 ④ 已在候选层挡掉大部分） |
 
-**`degraded` 是硬状态，不是自动重试**：一行被自动关成 `disabled_reason='degraded'` 之后不会自己重试——候选查询只选 `enabled = true` 的行。存量因网关不可达被关的行（`last_error='llm_upstream_failed'`，正是 #1204 那个缺陷）由迁移 `0062-coach-rearm-degraded.sql` **一次性**重开（它不碰 `no_llm_binding` 等配置缺失类，也保留 `last_error` 作为历史事实）。此后新产生的 `degraded` 行由用户在界面上重新打开：`PUT /api/sessions/:id/coach {enabled:true}` 清 `disabled_reason`、`nudge_count` 归零。
+**`degraded` 是硬状态，不是自动重试**：一行被自动关成 `disabled_reason='degraded'` 之后不会自己重试——候选查询只选 `enabled = true` 的行。存量因网关不可达被关的行（`last_error='llm_upstream_failed'`，正是 #1204 那个缺陷）由迁移 `0062-coach-rearm-degraded.sql` **一次性**重开（它不碰 `no_llm_binding` 等配置缺失类，也保留 `last_error` 作为历史事实；同一迁移还把 `enabled=true` 且 `last_error='llm_upstream_failed'` 的行的 `fail_count` 清零，那是同一缺陷留下的悬空计数）。此后新产生的 `degraded` 行由用户在界面上重新打开：`PUT /api/sessions/:id/coach {enabled:true}` 清 `disabled_reason`、`nudge_count` 归零。
 
 **失败也要退避**（§4.2）：`fail_count` 让下一次尝试的间隔翻倍（封顶 4×），所以"绑定坏了"不会变成每 60 秒烧一次判定。
 

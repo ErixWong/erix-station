@@ -19,8 +19,15 @@
 --     `fail_count` 归零 ⇒ `fail_count > 0` 恒假、同样命中 0 行。末尾只读 DO 块打印重放证据。
 --   * 纯数据修复：**无 DDL**，因此冻结 baseline `docs/data/schema.sql` 一字节不改（sha256 有闸）。
 --   * 不写顶层 BEGIN/COMMIT（事务边界归 migrate.js runner）。
+--   * 超时纪律（deploy/migrations/README.md「单文件约定」）：数据迁移必须显式 `SET lock_timeout` /
+--     `SET statement_timeout`。第一条 UPDATE 的 `enabled = false` 谓词不被部分索引
+--     `session_coach_enabled_idx`（`WHERE enabled`）覆盖 ⇒ 可能全表扫；拿不到锁就放弃整次迁移（可重放），
+--     不要排长队把读侧一起堵住。用 `SET LOCAL`：只在 runner 的事务里生效，不泄漏到连接池的后续语句。
 --   * `session_coach` 有 `CHECK ((enabled) = (disabled_reason IS NULL))` ⇒ 第一条同时改
 --     `enabled` 与 `disabled_reason` 才满足该约束（关 ⇒ 必有原因，开 ⇒ 必无原因）。
+
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
 
 UPDATE session_coach
    SET enabled = true,
