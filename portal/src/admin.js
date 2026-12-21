@@ -1478,7 +1478,11 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
   const totpSecret = totp.generateSecret(20);
   const result = await pool.query(
     `WITH target AS (
-       UPDATE users SET totp_secret = $2, last_totp_step = NULL
+       UPDATE users SET totp_secret = $2, last_totp_step = NULL,
+              -- issue #1214 评审返修：绑定 TOTP 会把 totp 加进**有效因素集合**（totp_login_enabled=true 时），
+              -- 不 bump auth_policy_epoch 就会留下一条已算出旧 required 的直通登录路径：会话被吊销了、
+              -- 条件插入仍命中 ⇒ 签出一枚绕过新生效 TOTP 要求的会话。同语句裸推（原子，不动 auth_epoch）。
+              auth_policy_epoch = auth_policy_epoch + 1
         WHERE id = $1
         RETURNING id, login, display_name, role, fde_name, auth_source, status, created_at, file_upload_enabled,
                   internet_access_enabled,
@@ -1507,7 +1511,9 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
 export async function resetUserTotp(pool, userId, { actorId = null } = {}) {
   const result = await pool.query(
     `WITH target AS (
-       UPDATE users SET totp_secret = NULL, last_totp_step = NULL
+       UPDATE users SET totp_secret = NULL, last_totp_step = NULL,
+              -- issue #1214 评审返修：删种子同样会改有效因素集合（totp 退出），同语句裸推策略版本号。
+              auth_policy_epoch = auth_policy_epoch + 1
         WHERE id = $1 RETURNING id, login
      ), revoked AS (
        UPDATE login_sessions SET revoked_at = now()

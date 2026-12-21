@@ -2017,3 +2017,74 @@ test('#1214 片 1b 返修｜口令直通路径：`expectedAuthPolicyEpoch` 命�
     await s.close();
   }
 });
+
+/**
+ * 评审返修（PR #1218，#1214 片 1c）：把 hook 写成管理员 **TOTP 绑定（`admin.enrollUserTotp`）** 的
+ * 等价效果——种子上库 + `auth_policy_epoch` 裸推。
+ *
+ * 为何这是真实威胁：纯口令账号登录第一步算出 `required = ['password']` 后进入直通路径，此时管理员
+ * 完成 TOTP 绑定 ⇒ 会话虽被吊销，但**策略版本没变**的话紧随其后的 `createSession` 条件插入照样命中
+ * ⇒ 签出一枚绕过新生效 TOTP 要求的会话。
+ *
+ * 裸推那一半不是凭空假设：用例末尾的源码钉证明 `admin.js#enrollUserTotp` 那条 UPDATE 里确实有它
+ *（功能性断言在 `portal/test/login-auth-methods-admin-1214.test.js` 的 A-9 里，假库「按 SQL 说的做」）。
+ */
+class TotpEnrollOnSessionInsertPool extends FakePool {
+  constructor(options) {
+    super(options);
+    this.enrolled = false;
+  }
+
+  async query(sql, params = []) {
+    if (!this.enrolled && sql.includes('INSERT INTO login_sessions') && sql.includes('FROM users u')) {
+      this.enrolled = true;
+      // = enrollUserTotp 那条 CTE 的效果：落种子 + 策略版本号 +1（不动 auth_epoch）。
+      this.users[0].totp_secret = 'SEEDSEEDSEEDSEEDSEED';
+      this.users[0].auth_policy_epoch = Number(this.users[0].auth_policy_epoch ?? 0) + 1;
+    }
+    return super.query(sql, params);
+  }
+}
+
+test('#1214 评审返修｜口令直通路径上发生 TOTP 绑定（策略版本 +1）⇒ 401 unauthorized、不发 cookie、不写成功审计', async () => {
+  const { mailer } = fakeMailer();
+  const user = await makeUser({ mailOtpEnabled: false, totpSecret: null }); // required 恰为 ['password']
+  const pool = new TotpEnrollOnSessionInsertPool({ users: [user] });
+  const s = await startServer({ users: [user], mailer, pool });
+  try {
+    const res = await login(s.base, { login: 'alice', password: PASSWORD });
+    assert.equal(res.status, 401, '绑定后策略版本命不中 ⇒ 按认证失败处理（既有码 unauthorized）');
+    assert.equal((await res.json()).error.code, 'unauthorized');
+    assert.equal(res.headers.get('set-cookie'), null, '绝不发会话 cookie');
+    assert.ok(pool.enrolled, '夹具自证：绑定确实发生在条件 INSERT 那一刻');
+    assert.equal(s.pool.sessions.length, 0, '一枚会话都不许签出（否则就是绕过新生效 TOTP 要求的那一枚）');
+    assert.ok(!s.pool.audit.some((a) => a.action === 'auth.login_success'), '没有成功审计');
+    assert.equal(s.pool.pending.length, 0, '口令直通路径不建 pending');
+
+    // 反证：不绑定（策略版本不动）时同一条路径照旧 200 + cookie。
+    const s2 = await startServer({ users: [await makeUser({ mailOtpEnabled: false, totpSecret: null })], mailer });
+    try {
+      const ok = await login(s2.base, { login: 'alice', password: PASSWORD });
+      assert.equal(ok.status, 200, await ok.clone().text());
+      assert.ok(/fde_session_dev=/.test(ok.headers.get('set-cookie') ?? ''));
+      assert.equal(s2.pool.sessions.length, 1);
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    await s.close();
+  }
+
+  // 源码钉（防回归）：TOTP 绑定 / 重置那两条 UPDATE 自己带裸推——否则上面 hook 里的那半 +1 就是空转。
+  const adminSrc = fs.readFileSync(new URL('../src/admin.js', import.meta.url), 'utf8');
+  for (const [name, head] of [
+    ['enrollUserTotp', 'UPDATE users SET totp_secret = $2, last_totp_step = NULL,'],
+    ['resetUserTotp', 'UPDATE users SET totp_secret = NULL, last_totp_step = NULL,'],
+  ]) {
+    const at = adminSrc.indexOf(head);
+    assert.ok(at >= 0, `admin.js 里必须还能找到 ${name} 的 UPDATE 头`);
+    const span = adminSrc.slice(at, at + 600);
+    assert.match(span, /auth_policy_epoch\s*=\s*auth_policy_epoch\s*\+\s*1/,
+      `${name} 的 UPDATE 必须自己裸推 auth_policy_epoch（TOTP 绑定/重置改了有效因素集合）`);
+  }
+});

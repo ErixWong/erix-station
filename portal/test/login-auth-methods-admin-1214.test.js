@@ -163,7 +163,24 @@ class AdminPolicyPool extends FakePool {
       if (!user) return { rows: [] };
       user.totp_secret = params[1];
       user.last_totp_step = null;
+      // 评审返修：绑定改了有效因素集合 ⇒ 同一条语句裸推策略版本号（**按 SQL 说的做**：
+      // SQL 里没写就不推）——漏写的那一半在 A-9 里直接红。
+      if (/auth_policy_epoch\s*=\s*auth_policy_epoch\s*\+\s*1/.test(sql)) {
+        user.auth_policy_epoch = Number(user.auth_policy_epoch ?? 0) + 1;
+      }
       return { rows: [{ ...this.#returning(sql, user), totp_enabled: true, last_login_at: null }] };
+    }
+
+    // ---- resetUserTotp ----
+    if (sql.includes('WITH target AS') && sql.includes('totp_secret = NULL')) {
+      const user = this.users.find((u) => u.id === params[0]);
+      if (!user) return { rows: [] };
+      user.totp_secret = null;
+      user.last_totp_step = null;
+      if (/auth_policy_epoch\s*=\s*auth_policy_epoch\s*\+\s*1/.test(sql)) {
+        user.auth_policy_epoch = Number(user.auth_policy_epoch ?? 0) + 1;
+      }
+      return { rows: [{ id: user.id, login: user.login }] };
     }
 
     // ---- listUsers ----
@@ -455,4 +472,49 @@ test('A-8 admin.user_updated 的 changes 里有 password_login_enabled 的 from/
     `changes 必须带 password_login_enabled 的 from/to（实得 ${JSON.stringify(details.changes)}）`);
   assert.equal(Object.hasOwn(details.changes, 'auth_policy_epoch'), false,
     'auth_policy_epoch 不是用户可见字段，不许出现在审计 changes 里（裸 push）');
+});
+
+// ---------------------------------------------------------------------------
+// A-9 / A-10：TOTP 绑定与重置也改有效因素集合 ⇒ 也必须裸推策略版本号
+//（PR #1218 评审返修）
+// ---------------------------------------------------------------------------
+
+// 竞态：纯口令账号算出 `required = ['password']` 后走直通路径，这时管理员完成 TOTP 绑定 ⇒
+// 会话虽被吊销，但策略版本没变 ⇒ `createSession` 的条件插入照样命中 ⇒ 签出一枚绕过新生效
+// TOTP 要求的会话。`resetUserTotp`（删种子）同理——任何改动 `totp_secret` 的操作都改有效因素集合。
+
+test('A-9 enrollUserTotp ⇒ 同一条 UPDATE 里 auth_policy_epoch +1（不动 auth_epoch）', async () => {
+  const pool = new AdminPolicyPool([userRow({
+    totp_secret: null, auth_policy_epoch: 3, auth_epoch: 7,
+  })]);
+  await admin.enrollUserTotp(pool, USER_ID, { actorId: 'a0000000-0000-4000-8000-000000000001' });
+  const u = pool.users[0];
+  assert.notEqual(u.totp_secret, null, '绑定必须落种子');
+  assert.equal(u.auth_policy_epoch, 4, '绑定 TOTP 改了有效因素集合 ⇒ 策略版本号 3 → 4');
+  assert.equal(u.auth_epoch, 7, '不动 auth_epoch（吊销已签会话是另一条逻辑，与策略版本号无关）');
+
+  // 「同一条语句」：不能拆成两条（拆开就留下半路可见的窗口）。
+  const enrollSql = pool.sqlLog.find((s) => s.sql.includes('WITH target AS')
+    && s.sql.includes('totp_secret = $2'));
+  assert.ok(enrollSql, '必须找到 enrollUserTotp 那条 CTE');
+  assert.match(enrollSql.sql, /auth_policy_epoch\s*=\s*auth_policy_epoch\s*\+\s*1/,
+    'enrollUserTotp 的 UPDATE 里必须自己裸推 auth_policy_epoch（不靠第二条语句）');
+});
+
+test('A-10 resetUserTotp ⇒ 同一条 UPDATE 里 auth_policy_epoch +1（不动 auth_epoch）', async () => {
+  const pool = new AdminPolicyPool([userRow({
+    totp_secret: 'SEEDSEEDSEEDSEEDSEED', auth_policy_epoch: 3, auth_epoch: 7,
+  })]);
+  const r = await admin.resetUserTotp(pool, USER_ID, { actorId: 'a0000000-0000-4000-8000-000000000001' });
+  assert.equal(r.ok, true);
+  const u = pool.users[0];
+  assert.equal(u.totp_secret, null, '重置必须清种子');
+  assert.equal(u.auth_policy_epoch, 4, '删种子同样改了有效因素集合 ⇒ 策略版本号 3 → 4');
+  assert.equal(u.auth_epoch, 7, '不动 auth_epoch');
+
+  const resetSql = pool.sqlLog.find((s) => s.sql.includes('WITH target AS')
+    && s.sql.includes('totp_secret = NULL'));
+  assert.ok(resetSql, '必须找到 resetUserTotp 那条 CTE');
+  assert.match(resetSql.sql, /auth_policy_epoch\s*=\s*auth_policy_epoch\s*\+\s*1/,
+    'resetUserTotp 的 UPDATE 里必须自己裸推 auth_policy_epoch');
 });
