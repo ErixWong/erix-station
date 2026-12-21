@@ -562,6 +562,100 @@ describe('loadUsers / refreshUsers（GET /api/admin/users?q=&limit=[&cursor=]，
     expect(admin.fdeErr).toBeNull();
   });
 
+  it('乱序响应：旧搜索/旧加载更多比新搜索晚回 ⇒ 丢弃旧响应（列表仍是新搜索的结果）', async () => {
+    let releaseOld!: (r: Response) => void;
+    const oldResponse = new Promise<Response>((resolve) => { releaseOld = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const q = new URL(url, 'http://x').searchParams.get('q');
+      if (q === 'old') return oldResponse;
+      return jsonResponse(200, { items: [user('newbie')], next_cursor: null });
+    }));
+    const admin = useAdminStore();
+
+    const oldReq = admin.loadUsers({ q: 'old' }); // 发起但挂住
+    await admin.loadUsers({ q: 'new' }); // 新搜索后发、先回
+    expect(admin.users.map((x) => x.login)).toEqual(['newbie']);
+    expect(admin.usersQuery).toBe('new');
+
+    // 旧请求现在才回（带自己的条目与游标）——已被代次淘汰，一个字也不许写。
+    releaseOld(jsonResponse(200, { items: [user('stale')], next_cursor: 'CUR-OLD' }));
+    await oldReq;
+
+    expect(admin.users.map((x) => x.login)).toEqual(['newbie']);
+    expect(admin.usersQuery).toBe('new');
+    expect(admin.usersNextCursor).toBeNull();
+    expect(admin.usersLoading).toBe(false);
+    // 过期请求的错也不得拂页面：反向护栏——旧请求直接 500。
+    admin.fdeErr = null;
+    let releaseBad!: (r: Response) => void;
+    const badResponse = new Promise<Response>((resolve) => { releaseBad = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const q = new URL(url, 'http://x').searchParams.get('q');
+      if (q === 'boom') return badResponse;
+      return jsonResponse(200, { items: [user('latest')], next_cursor: null });
+    }));
+    const badReq = admin.loadUsers({ q: 'boom' });
+    await admin.loadUsers({ q: 'latest' });
+    releaseBad(errorResponse(500, 'internal', 'boom'));
+    await badReq;
+    expect(admin.fdeErr).toBeNull();
+    expect(admin.users.map((x) => x.login)).toEqual(['latest']);
+  });
+
+  it('refreshUsers：已加载 120 条 ⇒ 按页循环刷新（limit=100 + 剩余 20），刷新后仍是 120 条', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push(url);
+      const u = new URL(url, 'http://x');
+      const limit = Number(u.searchParams.get('limit'));
+      const start = u.searchParams.get('cursor') === 'CUR-100' ? 100 : 0;
+      const items = Array.from({ length: limit }, (_, i) => user(`u${start + i}`));
+      return jsonResponse(200, { items, next_cursor: start === 0 ? 'CUR-100' : null });
+    }));
+    const admin = useAdminStore();
+    admin.users = Array.from({ length: 120 }, (_, i) => user(`u${i}`)) as never;
+
+    await admin.refreshUsers();
+
+    expect(calls).toHaveLength(2);
+    const first = new URL(calls[0]!, 'http://x');
+    expect(first.searchParams.get('limit')).toBe('100');
+    expect(first.searchParams.has('cursor')).toBe(false);
+    const second = new URL(calls[1]!, 'http://x');
+    expect(second.searchParams.get('limit')).toBe('20');
+    expect(second.searchParams.get('cursor')).toBe('CUR-100');
+    // 不得静静削成 100 条
+    expect(admin.users.map((x) => x.login)).toEqual(Array.from({ length: 120 }, (_, i) => `u${i}`));
+    expect(admin.usersNextCursor).toBeNull();
+  });
+
+  it('refreshUsers：任一页失败 ⇒ 整体放弃、保留旧列表（不报错）', async () => {
+    let page = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      page += 1;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (page === 1) {
+        const limit = Number(new URL(url, 'http://x').searchParams.get('limit'));
+        return jsonResponse(200, {
+          items: Array.from({ length: limit }, (_, i) => user(`n${i}`)), next_cursor: 'CUR-NEXT',
+        });
+      }
+      return errorResponse(500, 'internal', 'boom');
+    }));
+    const admin = useAdminStore();
+    admin.users = Array.from({ length: 120 }, (_, i) => user(`u${i}`)) as never;
+    admin.fdeErr = null;
+
+    await admin.refreshUsers();
+
+    expect(admin.users).toHaveLength(120);
+    expect(admin.users[0]!.login).toBe('u0');
+    expect(admin.fdeErr).toBeNull();
+  });
+
   it('loadKeyUsage 把响应里的 truncated 存进 store（true/false/缺键三态都按 `=== true` 落地）', async () => {
     const admin = useAdminStore();
 

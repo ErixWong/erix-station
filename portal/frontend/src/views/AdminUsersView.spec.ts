@@ -1242,4 +1242,113 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
     const { w } = await mountPaged({ users: [mkUser('alice')], keyUsage: { rows: [], truncated: false } });
     expect(w.find('[data-test="key-usage-truncated"]').exists()).toBe(false);
   });
+
+  it('挂载时 store 已有 usersQuery ⇒ 输入框初值就是它，且首请求带同一个 q', async () => {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const admin = useAdminStore();
+    // 上一轮搜索词活在 store 里（Pinia 状态跳路由存活）——若输入框是空串，就会出现
+    // 「框里空着、列表却按旧词过滤」。
+    admin.usersQuery = 'ali';
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (matchesUsersList(url)) {
+        urls.push(url);
+        return json(200, { items: [mkUser('alice')], next_cursor: null });
+      }
+      return json(200, { items: [], rows: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+
+    expect((w.get('[data-test="user-search"]').element as HTMLInputElement).value).toBe('ali');
+    expect(urls).toHaveLength(1);
+    expect(new URL(urls[0]!, 'http://x').searchParams.get('q')).toBe('ali');
+  });
+
+  it('新建用户成功（总数 >20 / 新用户排在最后）⇒ 按新 login 重新搜索，新用户在列表里可见', async () => {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    const urls: string[] = [];
+    const NEW_LOGIN = 'zoe-new';
+    const fullPage = Array.from({ length: 20 }, (_, i) => mkUser(`u${i}`, { email: 'ops@example.com', fde_name: 'alpha' }));
+    const created = mkUser(NEW_LOGIN, { email: 'zoe@example.com', fde_name: 'alpha' });
+    const createdBody = { id: created.id, login: NEW_LOGIN, display_name: NEW_LOGIN, role: 'fde', fde_name: 'alpha', status: 'active' };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/admin/users' && method === 'POST') {
+        return json(201, { user: createdBody, reactivated: false });
+      }
+      if (matchesUsersList(url)) {
+        urls.push(url);
+        // 总数 >20：不带 q 只回第一页（新建用户按 created_at ASC 排最后 ⇒ 不在这一页里）；
+        // 带 q=新 login 才看得到它（服务端子串匹配）。
+        const q = new URL(url, 'http://x').searchParams.get('q');
+        return json(200, { items: q === NEW_LOGIN ? [created] : fullPage, next_cursor: q === NEW_LOGIN ? null : 'CUR-1' });
+      }
+      if (url === '/api/admin/git-hosts') {
+        return json(200, {
+          items: [{ id: 'gh1', name: 'gitea', provider: 'gitea', base_url: 'https://g.example.com', admin_key: null, admin_key_configured: true, mode: 'minted', enabled: true }],
+        });
+      }
+      if (url === '/api/admin/llm/providers') {
+        return json(200, {
+          items: [
+            {
+              id: 'pv', name: 'prov', base_url: 'https://llm.example.com/v1', enabled: true,
+              models: [
+                { id: 'm-text', provider_id: 'pv', model_id: 'mk', model_name: 'text-m', name: 'Text M', type: 'text', tool_calling: true, context_window: null, enabled: true },
+              ],
+            },
+          ],
+        });
+      }
+      return json(200, { items: [], rows: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    expect(w.findAll('[data-test="user-row"]')).toHaveLength(20);
+    expect(w.text()).not.toContain(NEW_LOGIN);
+
+    await w.get('[data-test="open-add-user"]').trigger('click');
+    await flushPromises();
+    const form = w.get('[data-test="add-user-form"]');
+    const textInputs = form.findAll('input').filter((i) => i.attributes('type') !== 'checkbox');
+    await textInputs[0]!.setValue(NEW_LOGIN); // login
+    await textInputs[1]!.setValue(NEW_LOGIN); // display_name
+    await form.get('#new-user-password').setValue('pw-12345678');
+    await form.get('[data-test="user-email"]').setValue('zoe@example.com');
+    await form.get('[data-test="user-fde-name"]').setValue('alpha');
+    await form.get('[data-test="new-user-git-host"]').setValue('gh1');
+    await form.get('[data-test="new-user-llm-provider"]').setValue('pv');
+    await flushPromises();
+    await form.get('[data-test="new-user-main-model"]').setValue('m-text');
+    await flushPromises();
+    await form.get('button[type="submit"]').trigger('submit');
+    await flushPromises();
+
+    // 新建后必须按新 login 重新查一次（否则新用户在 20 条之后，根本看不见）。
+    const qCalls = urls.filter((u) => new URL(u, 'http://x').searchParams.get('q') === NEW_LOGIN);
+    expect(qCalls.length).toBeGreaterThanOrEqual(1);
+    // 搜索框也切成新 login（与列表口径一致）
+    expect((w.get('[data-test="user-search"]').element as HTMLInputElement).value).toBe(NEW_LOGIN);
+    // 新用户那一行真的渲染出来了
+    expect(w.findAll('[data-test="user-row"]')).toHaveLength(1);
+    expect(w.text()).toContain(NEW_LOGIN);
+  });
 });

@@ -40,7 +40,20 @@ const loadingSet = shallowReactive(new Set<string>()); // 加载中的 pathKey
  * 所以 `reload()` 一处清完就全树归位。
  */
 const nextAfterMap = shallowReactive(new Map<string, string | null>());
+/**
+ * issue #1213 第一片（评审返修）：**续页失败的错误按目录存**（`pathKey → message`）。
+ * 为何不写全局 `error`：模板里 `v-else-if="error"` 会把**整棵树**替换成一行错误——
+ * 可续页失败时已有子项还在屏上，把它们藏掉是倒退。首次加载失败仍走全局 `error`。
+ * 下一次 `loadMore` / `reload` 就清掉（重试成功后不该还挂着旧错）。
+ */
+const moreErrorMap = shallowReactive(new Map<string, string>());
 const error = ref('');
+/**
+ * **代次**：`reload()`（包括 `props.cwd` 变化走的那条路）自增。每次 `load` 开头捕获自己的
+ * 代次，响应/错误回来时对上号才写——否则「↻ 之后旧响应晚到」会把旧目录的条目和旧游标
+ * 写回到刚清空的树上。
+ */
+let treeSeq = 0;
 
 /** `GET /api/files/tree` 的响应形状（issue #1213 第一片：多了 `truncated` / `next_after`）。 */
 interface TreePage {
@@ -57,6 +70,7 @@ interface TreePage {
 async function load(path: string, more = false) {
   if (!props.cwd) return;
   const after = more ? nextAfterMap.get(path) ?? null : null;
+  const mySeq = treeSeq;
   loadingSet.add(path);
   try {
     // 手拼 query（不用 `URLSearchParams`）：它把 `~` 编成 `%7E`，与既有 URL 字节不一致
@@ -64,14 +78,25 @@ async function load(path: string, more = false) {
     let url = `/api/files/tree?cwd=${encodeURIComponent(props.cwd)}&path=${encodeURIComponent(path)}`;
     if (after) url += `&after=${encodeURIComponent(after)}`;
     const data = await api<TreePage>(url);
+    // 过期响应（期间 reload / 切了 cwd）：一个字也不写（不写 childMap/nextAfterMap/error）。
+    if (mySeq !== treeSeq) return;
     const page = data.entries ?? [];
     childMap.set(path, more ? [...(childMap.get(path) ?? []), ...page] : page);
     nextAfterMap.set(path, data.truncated === true && typeof data.next_after === 'string' ? data.next_after : null);
+    moreErrorMap.delete(path); // 这一路径拿回了干净的一页 ⇒ 旧错误清掉
   } catch (e) {
-    if (!more) expandedSet.delete(path); // 首次加载失败：展开态回滚，错误行留在面板顶部
-    error.value = t('errors.treeLoadFailed', { message: e instanceof Error ? e.message : String(e) });
+    if (mySeq !== treeSeq) return;
+    const message = t('errors.treeLoadFailed', { message: e instanceof Error ? e.message : String(e) });
+    if (more) {
+      // 续页失败：**已有子项不动**，错误按目录挂在那一行的「加载更多」旁边。
+      moreErrorMap.set(path, message);
+    } else {
+      expandedSet.delete(path); // 首次加载失败：展开态回滚，错误行留在面板顶部
+      error.value = message;
+    }
   } finally {
-    loadingSet.delete(path);
+    // 过期请求不收 `loadingSet`（reload 已经清过一轮，那之后的 loading 属于新请求）。
+    if (mySeq === treeSeq) loadingSet.delete(path);
   }
 }
 
@@ -79,6 +104,7 @@ async function load(path: string, more = false) {
 function loadMore(pathKey: string) {
   if (!nextAfterMap.get(pathKey)) return;
   error.value = '';
+  moreErrorMap.delete(pathKey); // 重试先把上一次的续页错误清掉（否则新旧错叠在一起）
   void load(pathKey, true);
 }
 
@@ -100,10 +126,12 @@ function fileClick(pathKey: string) {
 
 /** ↻ 双刷之一：清缓存与展开态（全折叠）；面板若开着则重载根层。SidebarPanel 经 ref 调用。 */
 function reload() {
+  treeSeq += 1; // 在途响应全部作废（旧响应不得写回刚清空的树）
   childMap.clear();
   expandedSet.clear();
   loadingSet.clear();
   nextAfterMap.clear(); // issue #1213：分页游标也跟着归位（否则 ↻ 之后旧游标还会被当下一页的起点）
+  moreErrorMap.clear();
   error.value = '';
   if (open.value) void load('');
 }
@@ -280,6 +308,7 @@ watch(open, (v) => { if (v && !childMap.has('') && !loadingSet.has('')) void loa
           :toggle-node="toggleNode"
           :file-click="fileClick"
           :load-more="loadMore"
+          :more-error-map="moreErrorMap"
         />
         <!-- issue #1213 第一片：根层还有下一页时的「加载更多」（状态同节点透传那一套）。 -->
         <LoadMore
@@ -291,6 +320,13 @@ watch(open, (v) => { if (v && !childMap.has('') && !loadingSet.has('')) void loa
           data-test="tree-load-more"
           @load-more="loadMore('')"
         />
+        <!-- 根层续页失败：小字挂在「加载更多」下面，**不**走全局 error（那会把整棵树换成一行错）。 -->
+        <p
+          v-if="moreErrorMap.get('')"
+          class="syserr px-1 py-0.5 pl-4 text-[11px]"
+          role="alert"
+          data-test="tree-more-error"
+        >{{ moreErrorMap.get('') }}</p>
       </template>
     </div>
   </div>

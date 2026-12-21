@@ -18,6 +18,8 @@ const props = defineProps<TreeEntry & {
   loadingSet: Set<string>;
   /** issue #1213 第一片：每个目录自己的 keyset 游标（有值 = 还有下一页，子项末尾渲染「加载更多」）。 */
   nextAfterMap: Map<string, string | null>;
+  /** 续页失败的错误（评审返修）：按目录存，只该目录附近显示一行小字，**不**写全局 error。 */
+  moreErrorMap: Map<string, string>;
   toggleNode: (pathKey: string) => void;
   fileClick: (pathKey: string) => void;
   loadMore: (pathKey: string) => void;
@@ -64,10 +66,19 @@ function onClick() {
         :expanded-set="props.expandedSet"
         :loading-set="props.loadingSet"
         :next-after-map="props.nextAfterMap"
+        :more-error-map="props.moreErrorMap"
         :toggle-node="props.toggleNode"
         :file-click="props.fileClick"
         :load-more="props.loadMore"
       />
+      <!-- 续页失败：已有子项留在屏上（不动 childMap），只在「加载更多」前面多一行小字。 -->
+      <p
+        v-if="props.moreErrorMap.get(nodeKey)"
+        class="syserr text-[11px]"
+        role="alert"
+        data-test="tree-more-error"
+        :style="{ marginLeft: 18 + props.depth * 14 + 'px' }"
+      >{{ props.moreErrorMap.get(nodeKey) }}</p>
       <!-- issue #1213 第一片：该目录还有下一页 ⇒ 子项末尾一行「加载更多」；到底了整行不渲染。 -->
       <LoadMore
         v-if="props.nextAfterMap.get(nodeKey)"

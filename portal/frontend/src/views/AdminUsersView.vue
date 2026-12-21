@@ -16,7 +16,7 @@ import { slotAcceptsType } from '@shared/llm-slots';
 const { t, locale } = useI18n();
 const admin = useAdminStore();
 const auth = useAuthStore();
-const searchTerm = ref('');
+const searchTerm = ref(admin.usersQuery);
 const rowErrors = reactive<Record<string, string>>({});
 const rowMessages = reactive<Record<string, string>>({});
 // issue #648：FDE 名漂移原因展开态（按 user.id 记住开/关）。**只在组件内**，不进 store。
@@ -254,8 +254,17 @@ async function onAddUser() {
         delete rowErrors[admin.lastReactivatedUserId];
         rowMessages[admin.lastReactivatedUserId] = t('admin.fde.userReactivated');
       }
+      // issue #1213 第一片（评审返修）：列表已服务端分页（按 `created_at ASC`，新建/刚重新激活的用户
+      // 排最后）⇒ 总数超过 20 条时新建完根本看不到。`addUser` 里那次 `loadUsers()` 拿到的仍是
+      // 搜索词下的第一页，所以这里**把搜索框换成新用户的 login 并重新按它掉一次**，
+      // 让刚建的那一行一定在列表里。login 必须在 `closeAddUser()` 清空表单前先存下来。
+      const createdLogin = userForm.login.trim();
       closeAddUser();
       if (admin.totpOnce) showTotp.value = true;
+      if (createdLogin !== '') {
+        searchTerm.value = createdLogin;
+        await admin.loadUsers({ q: createdLogin, append: false });
+      }
     }
   } finally {
     submitting.value = false;
