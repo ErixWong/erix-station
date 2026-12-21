@@ -1430,6 +1430,10 @@ async function startRun(msg) {
   // ⚠ 声明在 `try` **外面**：失败路径（下面的 `catch`）也要读它，声明在 try 块内时 catch 看不见它。
   const maxRoundsBudget = parseMaxRounds(process.env.ERIX_MAX_ROUNDS);
   try {
+    // issue #1206：`tool_call_delta` 的每 run 规范化器（按 `tool_call_id` 记「已开过首帧」）。
+    // 放在这里（而不是文件顶部）是为了不动 `runner/worker.js:1304-1306` / `:1311` 那组行号坐标
+    // （`deploy/env-legs-exceptions.json` 钉着，`portal/test/deploy-env-delegate.test.js` 会红）。
+    const normalizeToolCallDelta = createToolCallDeltaNormalizer();
     const result = await runToolLoop({
       provider,
       // erix-agent 0.28.0（上游 issue #498 S3）起「一个值只有一个住址」：**数据**只能写进
@@ -1757,10 +1761,12 @@ async function startRun(msg) {
       },
       onToolCall: (fragment) => {
         // issue #1206：引擎 fragment 是 camelCase（`{ index, id, name, argumentsDelta, toolCallKey }`），
-        // 必须经 `toolCallDeltaPayload` 规范化成契约三键再发（原样转发 ⇒ 前端 `d.tool_call_id` 恒 undefined）。
-        // 约定：`payload` 为 `null` 或**没有任何键**（如 fragment 只有 `index`）就不发，避免往流里推空帧。
-        const payload = toolCallDeltaPayload(fragment);
-        if (payload !== null && Object.keys(payload).length > 0) emitEvent('tool_call_delta', payload);
+        // 必须经 `normalizeToolCallDelta` 规范化成契约三键再发（原样转发 ⇒ 前端 `d.tool_call_id` 恒 undefined）。
+        // 规范化器同时守住两条契约：① `tool_call_id` / `arguments_delta` 都是必需字符串（缺 id 的片不发）；
+        // ② 一个 tool_call 的首帧必须带 `name`（前端 `toolCard` 的 name 首写冻结，先发无 name 的帧会把
+        // 空名字冻进卡片）——规则见 `createToolCallDeltaNormalizer` 的注释。
+        const payload = normalizeToolCallDelta(fragment);
+        if (payload !== null) emitEvent('tool_call_delta', payload);
       },
       onJudge: (info) => {
         if (info && typeof info === 'object') emitEvent('judge', info);
@@ -1996,27 +2002,58 @@ async function startRun(msg) {
  * 引擎 fragment 的实际形状（erix-agent 0.39.0）：`{ index, id?, name?, argumentsDelta?, toolCallKey? }`——
  * `id`/`name`/`argumentsDelta` 出自 `src/messages/openai-normalization.js` 的 `addToolCallDelta`，
  * `toolCallKey` 是 `src/loop/provider-runner.js` 再挂上去的。
- * 本站契约的读点是 `docs/api/portal.md` §5.3 第 11 行（`tool_call_id` / `name?` / `arguments_delta`）
- * 与前端 `portal/frontend/src/composables/useEventStream.ts` 的 `case 'tool_call_delta'`
- * （读 `d.tool_call_id` / `d.name` / `d.arguments_delta`）。
+ * 本站契约的读点是 `docs/api/portal.md` §5.3 第 11 行（`tool_call_id: string` / `name?: string` /
+ * `arguments_delta: string`）与前端 `portal/frontend/src/composables/useEventStream.ts` 的
+ * `case 'tool_call_delta'`（读 `d.tool_call_id` / `d.name` / `d.arguments_delta`）。
  *
  * issue #1206 的缺陷口径：`onToolCall` 原样转发引擎 fragment ⇒ 前端 `d.tool_call_id` 恒 `undefined`，
  * 整条分支成了死代码，流式工具卡的参数从未渲染（原有前端单测喂 snake_case 夹具，抓不到）。
- * 这里只取契约三键，且**只在值为非空字符串时写键**（缺 / 空串 / 非字符串 ⇒ 不写该键）；
- * **不带** `index` / `toolCallKey` / camelCase 键。
- * 返回 `null` 表示入参不是普通对象；返回空对象（如 fragment 只有 `index`）由调用方约定不发
- * （`onToolCall` 见 `Object.keys(payload).length === 0` ⇒ 不 emit，避免往流里推空帧）。
+ * 这里只取契约三键，**不带** `index` / `toolCallKey` / camelCase 键：
+ *   · `tool_call_id` 是**必需**非空字符串（取自 `fragment.id`）⇒ 没 id 的片返回 `null`（前端
+ *     `if (d.tool_call_id)` 本来也会忽略它；ID 一旦到达，引擎的 `slot.id` 会让后续每片都带 id，
+ *     终稿参数由 `tool_use` 的 `input` 整体覆盖）；
+ *   · `arguments_delta` 是**必需**字符串 ⇒ 本片没带参数时给空串（前端 `card.args += ''` 是空操作），
+ *     这样「只有 id+name 的首帧」也是契约合法载荷（名字能落进卡片）；
+ *   · `name` 可选 ⇒ 只在非空字符串时写键。
+ * 返回 `null` 表示不能构成契约合法载荷（非普通对象，或没有非空字符串 `id`）。
  * `export` 仅为单测可见面，同 `loopEventPayload` 的先例。
  */
 export function toolCallDeltaPayload(fragment) {
   if (typeof fragment !== 'object' || fragment === null || Array.isArray(fragment)) return null;
-  const payload = {};
-  if (typeof fragment.id === 'string' && fragment.id !== '') payload.tool_call_id = fragment.id;
+  if (typeof fragment.id !== 'string' || fragment.id === '') return null;
+  const payload = {
+    tool_call_id: fragment.id,
+    arguments_delta: typeof fragment.argumentsDelta === 'string' ? fragment.argumentsDelta : '',
+  };
   if (typeof fragment.name === 'string' && fragment.name !== '') payload.name = fragment.name;
-  if (typeof fragment.argumentsDelta === 'string' && fragment.argumentsDelta !== '') {
-    payload.arguments_delta = fragment.argumentsDelta;
-  }
   return payload;
+}
+
+/**
+ * 每个 run 一个 `tool_call_delta` 规范化器（issue #1206 评审返修）：在 `toolCallDeltaPayload` 之上
+ * 再守一条——**一个 `tool_call_id` 的首帧必须带 `name`**。
+ *
+ * 为什么：前端 `toolCard` 的 `name` 是**首写冻结**（issue #279，已有卡不覆写）⇒ 先发一帧无 `name`
+ * 的 delta 会把空名字冻进卡片，后来的 `tool_use` 也改不回来。引擎的 `name` 只在含它的那一片出现
+ * （`openai-normalization.js:156` 取的是 `parts.name` 不是 `slot.name`），所以：
+ *   · 标准 OpenAI 兼容流：首帧同时带 `id` + `name`（+ 空参数）⇒ 照发，后续片（无 name）照发；
+ *   · `name` 迟到的流：先到的无 name 片不发（没有卡可落；那些早到的参数片也就丢了，但终稿参数
+ *     由 `tool_use` 的 `input` 整体覆盖，不会缺），等带 `name` 的那一片到了再开卡；
+ *   · `name` 永不出现：整条流不发 `tool_call_delta`，卡片由 `tool_use` 建成（名字正确）。
+ * 返回的函数返回 `null` 表示这一片不发。
+ */
+export function createToolCallDeltaNormalizer() {
+  /** @type {Set<string>} 已经发过带 name 首帧的 tool_call_id */
+  const opened = new Set();
+  return (fragment) => {
+    const payload = toolCallDeltaPayload(fragment);
+    if (payload === null) return null;
+    if (!opened.has(payload.tool_call_id)) {
+      if (payload.name === undefined) return null;
+      opened.add(payload.tool_call_id);
+    }
+    return payload;
+  };
 }
 
 process.send?.({ type: MSG.WORKER_READY, pid: process.pid });
