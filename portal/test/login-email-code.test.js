@@ -24,6 +24,7 @@
 import test, { after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../src/http.js';
@@ -32,6 +33,7 @@ import * as auth from '../src/auth.js';
 import * as loginEmailCode from '../src/login-email-code.js';
 import { maskEmail } from '../src/mailer.js';
 import * as totp from '../src/totp.js';
+import * as loginAudit from '../src/login-audit.js';
 import { FakePool } from './fake-pool.js';
 
 // ---- 夹具生命周期：mkdtemp 与注册 rm 必须在同一条用例内闭环（#880）----
@@ -82,6 +84,8 @@ function fakeProvider(mailer) {
 async function makeUser({
   id = 'u1', login = 'alice', email = 'alice@example.com', totpSecret = null,
   mailOtpEnabled = true, totpLoginEnabled = true, locale = null,
+  // #1214 片 1b：免口令第一步的两个判据位（缺省即存量形态：口令可用、不被要求改密）。
+  passwordLoginEnabled = true, mustChangePassword = false,
 } = {}) {
   return {
     id,
@@ -101,13 +105,21 @@ async function makeUser({
     // feat-261110-02（迁移 0030）：「允许用 TOTP 登录」。默认 **true** = 该列的 DEFAULT，
     // 于是这个文件里所有既有用例（都没声明这一位）跑的就是升级后的存量形态：绑了就能用。
     totp_login_enabled: totpLoginEnabled,
+    // #1214 片 1b（迁移 0063）：`password_login_enabled = false` ⇒ 这个号走**免口令**路径。
+    password_login_enabled: passwordLoginEnabled,
+    must_change_password: mustChangePassword,
     // #1031 第 1 片：验证码邮件的语言权威。默认 `null` = 从没设过 ⇒ 落回请求谈判（⇒ zh-CN），
     // 于是所有既有用例跑的还是「没设过语言」的存量形态。
     locale,
   };
 }
 
-async function startServer({ users = [], mailer, loginEmailCodeOverrides = {}, emailSendRateLimit } = {}) {
+async function startServer({
+  users = [], mailer, loginEmailCodeOverrides = {}, emailSendRateLimit,
+  // #1214 片 1b：免口令路径只在「请求打在用户面 host」时放行（`requestHostname(req)` 比对
+  // `baseUrlHostname(config.portalPublicBaseUrl)`）。**不传 = 没配** ⇒ 两个 null ⇒ fail-closed。
+  portalPublicBaseUrl, loginRateLimit, pool: poolOverride,
+} = {}) {
   const staticDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'station-static-emailcode-')));
   fs.writeFileSync(path.join(staticDir, 'index.html'), 'SECRET_INDEX');
   fs.mkdirSync(path.join(staticDir, 'app'), { recursive: true });
@@ -118,7 +130,7 @@ async function startServer({ users = [], mailer, loginEmailCodeOverrides = {}, e
     sessionRenewIntervalSeconds: 3600,
     pendingTokenTtlSeconds: 120,
     totp: { issuer: 'FDE Station', digits: 6, period: 30, window: 1 },
-    loginRateLimit: { maxFailures: 5, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, maxEntries: 10000 },
+    loginRateLimit: loginRateLimit ?? { maxFailures: 5, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, maxEntries: 10000 },
     totpRateLimit: {
       maxFailures: 5,
       windowMs: 15 * 60 * 1000,
@@ -143,8 +155,9 @@ async function startServer({ users = [], mailer, loginEmailCodeOverrides = {}, e
     },
     // #449 尾巴：「发信限流当下被占满」是二选一降级的那条预检判据，测试要能把这把闸单独调小。
     ...(emailSendRateLimit ? { emailSendRateLimit } : {}),
+    ...(portalPublicBaseUrl !== undefined ? { portalPublicBaseUrl } : {}),
   };
-  const pool = new FakePool({ users });
+  const pool = poolOverride ?? new FakePool({ users });
   const provider = fakeProvider(mailer);
   const server = createServer({ pool, config, mailerProvider: provider });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -1559,6 +1572,447 @@ test('#449⑲-3 重发路径：账号 locale=en ⇒ 第二封仍是英文（即�
       `重发邮件残留汉字（说明取的是请求语言而不是账号语言）：${text}`,
     );
     assert.ok(text.includes('Your sign-in verification code'), `重发邮件不是英文版：${text}`);
+  } finally {
+    await s.close();
+  }
+});
+
+// ===========================================================================
+// #1214 片 1b 返修：**免口令第一步**（`POST /api/auth/login`，password 缺省或空串）
+//   + 管理员中途改策略（`auth_policy_epoch` 变）⇒ 第二步 401 pending_expired
+//   + `createSession(expectedAuthPolicyEpoch)` 命不中的 HTTP 级表现（口令直通路径）
+// 工单「新增单测」里漏掉的 HTTP 层判据全部补齐在下面。
+// ===========================================================================
+
+/** 用户面 host（`config.portalPublicBaseUrl` 的 hostname 必须与请求 host 逐字相等才放行）。 */
+const USER_HOST = 'station.localhost';
+/** `password` 缺省 ⇒ 免口令路径。 */
+const NO_PW_BODY = { login: 'alice' };
+
+/** 打用户面 host 的免口令第一步（`requestHostname` 优先读 `x-forwarded-host`）。 */
+function passwordlessLogin(base, body = NO_PW_BODY, headers = { 'X-Forwarded-Host': USER_HOST }) {
+  return postJson(base, '/api/auth/login', body, headers);
+}
+
+/** 直连发一个**完全不带 Host 头**的请求（`fetch` 不允许摘掉 Host ⇒ 用 node:http + `setHost:false`）。 */
+function postJsonNoHost(base, pathname, body) {
+  const url = new URL(base);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: url.hostname,
+      port: url.port,
+      path: pathname,
+      method: 'POST',
+      setHost: false,
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+test('#1214 片 1b 返修｜免口令第一步（仅 totp）⇒ pending + required:[totp] + verified:[]', async () => {
+  const { mailer, state } = fakeMailer();
+  const secret = totp.generateSecret(20);
+  const s = await startServer({
+    users: [await makeUser({ passwordLoginEnabled: false, mailOtpEnabled: false, totpSecret: secret })],
+    mailer,
+    portalPublicBaseUrl: `https://${USER_HOST}:8443`,
+  });
+  try {
+    const res = await passwordlessLogin(s.base);
+    assert.equal(res.status, 200, await res.clone().text());
+    const body = await res.json();
+    assert.equal(body.status, 'pending');
+    assert.deepEqual(body.required, ['totp'], '口令不勾 ⇒ required 里没有 password');
+    assert.deepEqual(body.verified, [], '免口令 = 没有任何一项「先过」');
+    assert.ok(body.pending_token.startsWith('pt_'));
+    assert.equal(body.expires_in, 120, '不含 email_code ⇒ expires_in 就是 pendingTokenTtlSeconds');
+    // 不含 email_code ⇒ 三个懒发信字段**一起缺席**（缺席 ≠ 空值）。
+    assert.ok(!('email_hint' in body), '不含 email_code 就不该带 email_hint');
+    assert.ok(!('email_code_ttl_seconds' in body));
+    assert.ok(!('email_deferred' in body));
+    assert.equal(res.headers.get('set-cookie'), null, '第一步不发会话 cookie');
+    assert.equal(state.sent.length, 0, '一封邮件都不发');
+    assert.equal(s.pool.pending.length, 1, '建了一枚 pending');
+    assert.equal(s.pool.pending[0].verified_factors ?? '', '', '免口令 ⇒ 一项都没先过（不写 verified_factors）');
+    assert.equal(s.pool.sessions.length, 0);
+
+    // 这枚 pending 真的能用：过 TOTP ⇒ 会话 + 成功审计（factors=['totp']、passwordless=true）。
+    const step2 = await postJson(s.base, '/api/auth/login/totp', {
+      pending_token: body.pending_token,
+      code: totp.totp(secret),
+    });
+    assert.equal(step2.status, 200, await step2.clone().text());
+    assert.ok(/fde_session_dev=/.test(step2.headers.get('set-cookie') ?? ''), '过齐 ⇒ 发会话 cookie');
+    const audits = s.pool.audit.filter((a) => a.action === 'auth.login_success');
+    assert.equal(audits.length, 1);
+    const details = JSON.parse(audits[0].details);
+    assert.deepEqual(details.factors, ['totp'], 'factors 里没有 password');
+    assert.equal(details.passwordless, true, '免口令 ⇒ passwordless:true');
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1214 片 1b 返修｜免口令第一步（仅 email_code）⇒ pending + required:[email_code] + email_deferred，第一步零发信', async () => {
+  const { mailer, state } = fakeMailer();
+  const s = await startServer({
+    users: [await makeUser({ passwordLoginEnabled: false, mailOtpEnabled: true, totpSecret: null })],
+    mailer,
+    portalPublicBaseUrl: `https://${USER_HOST}:8443`,
+  });
+  try {
+    const res = await passwordlessLogin(s.base);
+    assert.equal(res.status, 200, await res.clone().text());
+    const body = await res.json();
+    assert.equal(body.status, 'pending');
+    assert.deepEqual(body.required, ['email_code']);
+    assert.deepEqual(body.verified, []);
+    assert.equal(body.email_deferred, true, '懒发信：码还没发');
+    assert.equal(body.email_hint, maskEmail('alice@example.com'));
+    assert.equal(body.email_code_ttl_seconds, 600);
+    assert.equal(body.expires_in, 600, 'expires_in = max(pending 120s, 码 600s)');
+    assert.equal(res.headers.get('set-cookie'), null);
+    assert.equal(state.sent.length, 0, '第一步一封邮件都不发');
+    assert.equal(s.pool.emailCodes.length, 0, '零发信 ⇒ 零码行');
+    assert.equal(s.pool.pending.length, 1);
+
+    // 码由 resend 发，校验后建会话（免口令只过这一项）。
+    const code = await firstCode(s.base, body, state);
+    const verified = await postJson(s.base, '/api/auth/login/email-code', {
+      pending_token: body.pending_token,
+      code,
+    });
+    assert.equal(verified.status, 200, await verified.clone().text());
+    assert.ok(/fde_session_dev=/.test(verified.headers.get('set-cookie') ?? ''));
+    const audits = s.pool.audit.filter((a) => a.action === 'auth.login_success');
+    const details = JSON.parse(audits[0].details);
+    assert.deepEqual(details.factors, ['email_code']);
+    assert.equal(details.passwordless, true);
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1214 片 1b 返修｜免口令第一步（email_code + totp，无 password）⇒ pending + required:[email_code,totp]', async () => {
+  const { mailer, state } = fakeMailer();
+  const secret = totp.generateSecret(20);
+  const s = await startServer({
+    users: [await makeUser({ passwordLoginEnabled: false, mailOtpEnabled: true, totpSecret: secret })],
+    mailer,
+    portalPublicBaseUrl: `https://${USER_HOST}:8443`,
+  });
+  try {
+    const body = await (await passwordlessLogin(s.base)).json();
+    assert.equal(body.status, 'pending');
+    assert.deepEqual(body.required, ['email_code', 'totp'], '两项都勾着 ⇒ 两项都要过（合取）');
+    assert.deepEqual(body.verified, []);
+    assert.equal(body.email_deferred, true);
+    assert.equal(state.sent.length, 0, '第一步零发信');
+
+    // 只过 email_code ⇒ 还差 totp（仍 pending，不发会话）。
+    const code = await firstCode(s.base, body, state);
+    const midRes = await postJson(s.base, '/api/auth/login/email-code', { pending_token: body.pending_token, code });
+    assert.equal(midRes.status, 200);
+    const mid = await midRes.json();
+    assert.equal(mid.status, 'pending');
+    assert.deepEqual(mid.verified, ['email_code']);
+    assert.ok(!midRes.headers.get('set-cookie'), '还差一项就不许发会话');
+    assert.equal(s.pool.sessions.length, 0);
+
+    // 再过 totp ⇒ 会话；审计 factors 按 required 顺序、passwordless=true。
+    const totpRes = await postJson(s.base, '/api/auth/login/totp', {
+      pending_token: body.pending_token,
+      code: totp.totp(secret),
+    });
+    assert.equal(totpRes.status, 200, await totpRes.clone().text());
+    assert.ok(/fde_session_dev=/.test(totpRes.headers.get('set-cookie') ?? ''));
+    const details = JSON.parse(s.pool.audit.filter((a) => a.action === 'auth.login_success')[0].details);
+    assert.deepEqual(details.factors, ['email_code', 'totp']);
+    assert.equal(details.passwordless, true);
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1214 片 1b 返修｜免口令第一步只允许**用户面 host**：管理台 / 未知 host / 缺 Host ⇒ 401 invalid_credentials', async () => {
+  const { mailer } = fakeMailer();
+  const secret = totp.generateSecret(20);
+  const s = await startServer({
+    users: [await makeUser({ passwordLoginEnabled: false, mailOtpEnabled: false, totpSecret: secret })],
+    mailer,
+    portalPublicBaseUrl: `https://${USER_HOST}:8443`,
+  });
+  try {
+    for (const [label, headers] of [
+      ['管理台 host', { 'X-Forwarded-Host': 'admin.localhost' }],
+      ['未知 host', { 'X-Forwarded-Host': 'evil.example' }],
+      ['用户面子域冒充（前缀不算命中）', { 'X-Forwarded-Host': `evil.${USER_HOST}` }],
+    ]) {
+      const res = await passwordlessLogin(s.base, NO_PW_BODY, headers);
+      assert.equal(res.status, 401, `${label} ⇒ 401`);
+      assert.equal((await res.json()).error.code, 'invalid_credentials', `${label} ⇒ 与口令错同形`);
+      assert.equal(res.headers.get('set-cookie'), null);
+    }
+    // 缺 Host：直连发一个**完全不带 Host 头**的请求。
+    // 注意口径：HTTP/1.1 缺 Host 会被 Node 的 HTTP 服务器自己先拒掉（400），请求根本到不了 handler；
+    // handler 里那条 `requestHostname(req) === null ⇒ fail-closed` 是它背后的第二道闸。
+    // 这里判的是**安全性质**：缺 Host 一定进不去（400 或 401 都算拒），且一个 pending 都不建。
+    const noHost = await postJsonNoHost(s.base, '/api/auth/login', JSON.stringify(NO_PW_BODY));
+    assert.ok([400, 401].includes(noHost.status), `缺 Host 必须被拒（实得 ${noHost.status}：${noHost.text}）`);
+    if (noHost.status === 401) {
+      assert.equal(JSON.parse(noHost.text).error.code, 'invalid_credentials');
+    }
+    assert.equal(s.pool.pending.length, 0, '缺 Host ⇒ 不建 pending');
+    assert.equal(s.pool.sessions.length, 0);
+
+    // 反证：同一账号打在用户面 host 上就 200（否则上面那组 401 可能只是「永远 401」）。
+    const ok = await passwordlessLogin(s.base);
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.deepEqual((await ok.json()).required, ['totp']);
+    assert.equal(s.pool.pending.length, 1, '只有用户面 host 那一次建了 pending');
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1214 片 1b 返修｜免口令第一步：`portalPublicBaseUrl` 未配 ⇒ fail-closed 401（两个 hostname 都是 null）', async () => {
+  const { mailer } = fakeMailer();
+  const secret = totp.generateSecret(20);
+  // 刻意**不传** portalPublicBaseUrl：免口令路径不能因为「配置缺一项」而放行。
+  const s = await startServer({
+    users: [await makeUser({ passwordLoginEnabled: false, mailOtpEnabled: false, totpSecret: secret })],
+    mailer,
+  });
+  try {
+    assert.equal(s.config.portalPublicBaseUrl, undefined, '夹具自证：这一格确实没配');
+    const res = await passwordlessLogin(s.base);
+    assert.equal(res.status, 401, '配置缺项 ⇒ fail-closed');
+    assert.equal((await res.json()).error.code, 'invalid_credentials');
+    assert.equal(s.pool.pending.length, 0);
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1214 片 1b 返修｜免口令账号 must_change_password=true ⇒ 401（受限账号不许由免口令路进门）', async () => {
+  const { mailer } = fakeMailer();
+  const secret = totp.generateSecret(20);
+  const s = await startServer({
+    users: [await makeUser({
+      passwordLoginEnabled: false, mailOtpEnabled: false, totpSecret: secret, mustChangePassword: true,
+    })],
+    mailer,
+    portalPublicBaseUrl: `https://${USER_HOST}:8443`,
+  });
+  try {
+    const res = await passwordlessLogin(s.base);
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_credentials');
+    assert.equal(res.headers.get('set-cookie'), null);
+    assert.equal(s.pool.pending.length, 0, '不许建 pending（更不许发会话）');
+    assert.equal(s.pool.sessions.length, 0);
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1214 片 1b 返修｜免口令账号但**有效因素为空** ⇒ 401（死配置拒登，不是放行）', async () => {
+  const secret = totp.generateSecret(20);
+  for (const [label, patch] of [
+    ['三个开关全不勾', { passwordLoginEnabled: false, totpLoginEnabled: false, mailOtpEnabled: false, totpSecret: secret }],
+    ['勾了 TOTP 但未绑密钥、也没有邮箱码', {
+      passwordLoginEnabled: false, totpLoginEnabled: true, mailOtpEnabled: false, totpSecret: null,
+    }],
+    ['勾了邮箱码但没有邮箱', {
+      passwordLoginEnabled: false, totpLoginEnabled: false, mailOtpEnabled: true, totpSecret: null, email: null,
+    }],
+  ]) {
+    const { mailer } = fakeMailer();
+    const s = await startServer({
+      users: [await makeUser(patch)],
+      mailer,
+      portalPublicBaseUrl: `https://${USER_HOST}:8443`,
+    });
+    try {
+      const res = await passwordlessLogin(s.base);
+      assert.equal(res.status, 401, `${label} ⇒ 401`);
+      assert.equal((await res.json()).error.code, 'invalid_credentials', `${label} ⇒ 与口令错同形`);
+      assert.equal(s.pool.pending.length, 0, `${label} ⇒ 不建 pending`);
+    } finally {
+      await s.close();
+    }
+  }
+});
+
+test('#1214 片 1b 返修｜**要求口令的账号**用空口令 ⇒ 401 invalid_credentials（不许被「空口令」蒙过去）', async () => {
+  const { mailer } = fakeMailer();
+  const secret = totp.generateSecret(20);
+  const s = await startServer({
+    users: [await makeUser({ mailOtpEnabled: false, totpSecret: secret })], // password_login_enabled 默认 true
+    mailer,
+    portalPublicBaseUrl: `https://${USER_HOST}:8443`,
+  });
+  try {
+    const res = await passwordlessLogin(s.base);
+    assert.equal(res.status, 401, '口令这一项勾着 ⇒ 空口令不算过');
+    assert.equal((await res.json()).error.code, 'invalid_credentials');
+    assert.equal(s.pool.pending.length, 0);
+    assert.equal(s.pool.sessions.length, 0);
+
+    // 反证：同一账号**带上口令**照旧 200（否则这条 401 可能只是端点坏了）。
+    const ok = await login(s.base, { login: 'alice', password: PASSWORD });
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.deepEqual((await ok.json()).required, ['password', 'totp']);
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1214 片 1b 返修｜免口令失败计入 loginLimiter，且与口令路径**共用同一个键** `login:${ip}:${login}`', async () => {
+  const { mailer } = fakeMailer();
+  const secret = totp.generateSecret(20);
+  const s = await startServer({
+    users: [await makeUser({ passwordLoginEnabled: false, mailOtpEnabled: false, totpSecret: secret })],
+    mailer,
+    portalPublicBaseUrl: `https://${USER_HOST}:8443`,
+    loginRateLimit: { maxFailures: 3, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, maxEntries: 1000 },
+  });
+  try {
+    // 三次免口令失败（打在管理台 host ⇒ 走 fail 出口，计入同一把闸）。
+    for (let i = 0; i < 3; i += 1) {
+      const res = await passwordlessLogin(s.base, NO_PW_BODY, { 'X-Forwarded-Host': 'admin.localhost' });
+      assert.equal(res.status, 401, `第 ${i + 1} 次失败应 401（还没到上限）`);
+      assert.equal((await res.json()).error.code, 'invalid_credentials');
+    }
+    // 同一个键被打满 ⇒ 换走**口令路径**（口令还是对的）也照样 429：
+    // 两条路各自计数 = 送一把爆破闸。
+    const blocked = await login(s.base, { login: 'alice', password: PASSWORD });
+    assert.equal(blocked.status, 429, '口令路径与免口令路径共用同一把闸');
+    assert.equal((await blocked.json()).error.code, 'rate_limited');
+    assert.ok(Number(blocked.headers.get('retry-after')) > 0, '429 必须带 Retry-After');
+    // 用户面 host 的免口令路同样被挡。
+    const blockedPwless = await passwordlessLogin(s.base);
+    assert.equal(blockedPwless.status, 429);
+    assert.equal(s.pool.pending.length, 0, '限流期间一个 pending 都不许建');
+    // 失败要留审计（去重后至少一条 `auth.login_failed`；写账是 fire-and-forget ⇒ 先 drain）。
+    await loginAudit.__drain();
+    assert.ok(s.pool.audit.some((a) => a.action === 'auth.login_failed'), '免口令失败要记 auth.login_failed');
+  } finally {
+    await s.close();
+  }
+});
+
+test('#1214 片 1b 返修｜管理员中途改策略（auth_policy_epoch 变）⇒ 第二步 401 pending_expired，不发会话', async () => {
+  // ① TOTP 分支（口令第一步 → 第二步 TOTP）。
+  {
+    const { mailer } = fakeMailer();
+    const secret = totp.generateSecret(20);
+    const s = await startServer({
+      users: [await makeUser({ mailOtpEnabled: false, totpSecret: secret })],
+      mailer,
+    });
+    try {
+      const body = await (await login(s.base)).json();
+      assert.equal(body.status, 'pending');
+      assert.deepEqual(body.required, ['password', 'totp']);
+      assert.equal(s.pool.pending[0].auth_policy_epoch, 0, 'pending 携带建它那一刻的策略版本');
+
+      // 管理员在两步之间改了策略（勾选变了 ⇒ auth_policy_epoch 抬一版）。
+      s.pool.users[0].auth_policy_epoch = 1;
+
+      const step2 = await postJson(s.base, '/api/auth/login/totp', {
+        pending_token: body.pending_token,
+        code: totp.totp(secret),
+      });
+      assert.equal(step2.status, 401, '策略版本对不上 ⇒ 第二步必须失败');
+      assert.equal((await step2.json()).error.code, 'pending_expired');
+      assert.equal(step2.headers.get('set-cookie'), null, '绝不发会话 cookie');
+      assert.equal(s.pool.sessions.length, 0, '一枚会话都不许签出');
+      assert.ok(!s.pool.audit.some((a) => a.action === 'auth.login_success'), '没有成功审计');
+      // pending 没被消费（版本号闸拦在建会话之前 ⇒ 这枚 pending 只是过期了，不是「已用」）。
+      assert.equal(s.pool.pending[0].used_at ?? null, null, '策略版本对不上 ⇒ 不走消费');
+    } finally {
+      await s.close();
+    }
+  }
+  // ② 邮箱码分支（口令第一步 → resend → 第二步邮箱码）。
+  {
+    const { mailer, state } = fakeMailer();
+    const s = await startServer({ users: [await makeUser()], mailer });
+    try {
+      const body = await (await login(s.base)).json();
+      assert.deepEqual(body.required, ['password', 'email_code']);
+      const code = await firstCode(s.base, body, state);
+
+      s.pool.users[0].auth_policy_epoch = 1;
+
+      const step2 = await postJson(s.base, '/api/auth/login/email-code', {
+        pending_token: body.pending_token,
+        code,
+      });
+      assert.equal(step2.status, 401);
+      assert.equal((await step2.json()).error.code, 'pending_expired');
+      assert.equal(step2.headers.get('set-cookie'), null);
+      assert.equal(s.pool.sessions.length, 0);
+      assert.ok(!s.pool.audit.some((a) => a.action === 'auth.login_success'));
+    } finally {
+      await s.close();
+    }
+  }
+});
+
+/**
+ * 把「管理员刚好在建会话那一刻改了策略」注入 `createSession` 的条件 INSERT：
+ * 命中前先抬 `auth_policy_epoch` ⇒ `u.auth_policy_epoch = $8` 那条谓词命不中 ⇒ 返回 null。
+ * （假库「按 SQL 说的做」：产品删掉那半句谓词 ⇒ 这里不再拦住 ⇒ 用例转红。）
+ */
+class PolicyFlipOnSessionInsertPool extends FakePool {
+  constructor(options) {
+    super(options);
+    this.flipped = false;
+  }
+
+  async query(sql, params = []) {
+    if (!this.flipped && sql.includes('INSERT INTO login_sessions') && sql.includes('FROM users u')) {
+      this.flipped = true;
+      this.users[0].auth_policy_epoch = 1;
+    }
+    return super.query(sql, params);
+  }
+}
+
+test('#1214 片 1b 返修｜口令直通路径：`expectedAuthPolicyEpoch` 命不中 ⇒ 401 且不发 cookie（createSession 回 null）', async () => {
+  const { mailer } = fakeMailer();
+  const user = await makeUser({ mailOtpEnabled: false, totpSecret: null }); // required 恰为 ['password']
+  const pool = new PolicyFlipOnSessionInsertPool({ users: [user] });
+  const s = await startServer({ users: [user], mailer, pool });
+  try {
+    const res = await login(s.base, { login: 'alice', password: PASSWORD });
+    assert.equal(res.status, 401, '策略版本命不中 ⇒ 按认证失败处理（既有码 unauthorized）');
+    assert.equal((await res.json()).error.code, 'unauthorized');
+    assert.equal(res.headers.get('set-cookie'), null, '绝不发会话 cookie');
+    assert.ok(pool.flipped, '夹具自证：策略版本确实在条件 INSERT 那一刻被抬过');
+    assert.equal(s.pool.sessions.length, 0, '一枚会话都不许签出');
+    assert.ok(!s.pool.audit.some((a) => a.action === 'auth.login_success'), '没有成功审计');
+    assert.equal(s.pool.pending.length, 0, '口令直通路径不建 pending');
+
+    // 反证：策略不再变时同一条路径是 200 + cookie（否则这条 401 可能只是路径坏了）。
+    const s2 = await startServer({ users: [await makeUser({ mailOtpEnabled: false, totpSecret: null })], mailer });
+    try {
+      const ok = await login(s2.base, { login: 'alice', password: PASSWORD });
+      assert.equal(ok.status, 200, await ok.clone().text());
+      assert.ok(/fde_session_dev=/.test(ok.headers.get('set-cookie') ?? ''));
+      assert.equal(s2.pool.sessions.length, 1);
+    } finally {
+      await s2.close();
+    }
   } finally {
     await s.close();
   }
