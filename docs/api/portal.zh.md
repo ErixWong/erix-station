@@ -427,6 +427,8 @@
 | 429 | `rate_limited` | 同一 login / IP 连续失败触发限流；响应带 `Retry-After`（秒）。口令路径与免口令路径**共用**键 `login:${ip}:${login.toLowerCase()}` |
 | 503 | `email_channel_unavailable` | `required` 含 `email_code`，但邮件通道整体当下不可用（未配置 / 急停 / 读不到配置）。**不降级**（不会悄悄丢掉邮箱因素，也不会回一个更短的 `required` 的 `200`） |
 
+**审计**：登录成功写 `auth.login_success`，`details = {login, factors, passwordless, at}`（`fields` 声明在 `portal/shared/audit-actions.js`）——`factors` 是这次登录**要求并已通过**的因素集（`["password","totp"]` …），`passwordless` 在口令不在其中时为 `true`。老的 `method` 四值枚举（`password_direct_no_second_factor` / `totp` / `email_code` / `email_code_alt`）随合取模型退场：「这次登录走的哪条路」现在从 `factors` 上看。登录失败照旧写 `auth.login_failed`，没有 `method`。
+
 ### 2.3 `POST /api/auth/login/totp`
 
 第二步：校验 TOTP，成功后建立会话。

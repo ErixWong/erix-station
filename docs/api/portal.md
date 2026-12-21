@@ -427,6 +427,8 @@ Errors:
 | 429 | `rate_limited` | consecutive failures for the same login / IP trigger the limit; the response carries the `Retry-After` header (seconds). The password and the passwordless path share the key `login:${ip}:${login.toLowerCase()}` |
 | 503 | `email_channel_unavailable` | `required` contains `email_code` but the email channel as a whole is unavailable right now (not configured / kill switch / cannot be read). **No degradation** (it does not quietly drop the email factor, nor answer `200` with a shorter `required`) |
 
+**Audit**: a successful login writes `auth.login_success` with `details = {login, factors, passwordless, at}` (the `fields` declared in `portal/shared/audit-actions.js`) —— `factors` is the set this login **required and passed** (`["password","totp"]` …), and `passwordless` is `true` when the passphrase was not among them. The old four-value `method` enum (`password_direct_no_second_factor` / `totp` / `email_code` / `email_code_alt`) is retired with the conjunctive model: "which way did this login go through" is now read off `factors`. A failed login still writes `auth.login_failed` without any `method`.
+
 ### 2.3 `POST /api/auth/login/totp`
 
 Step two: verify the TOTP; once it passes, issue the session.

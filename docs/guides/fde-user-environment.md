@@ -17,18 +17,25 @@ your container are out of scope.
 
 ## 1. Signing in
 
-Open the workbench address your administrator gave you. The login page asks for two fields:
-**login** and **password**.
+Open the workbench address your administrator gave you. The login card has one row of **sign-in method** checkboxes ——
+**password authentication**, **email verification code**, and **authenticator app (TOTP)** —— and the box of each ticked
+method opens an input right below it. A box that is not ticked is never asked for. Most accounts have only
+**password authentication** ticked.
 
 ![Login page, step 1](../assets/fde-user-environment/en/01-login.png)
 
-If your account has a second factor, the page moves to a second step once the password is accepted and
-asks for a 6-digit code from your authenticator app (or an emailed code, when your administrator enabled
-that channel). `← Back` returns to the password step.
+- **Every ticked box must be passed.** If your account has both the email code and the authenticator app ticked, you
+  clear both —— **in either order** —— before the workbench opens. One click submits one step.
+- **Passwordless accounts**: if your administrator turned password authentication off for you, the card never shows a
+  password box, it asks straight away for the method(s) that are ticked. This works **only on the workbench address**
+  your administrator gave you (the admin console always requires a password).
+- **Missing a method**: the card stays as it is, says which method is still outstanding and puts the focus on the box
+  that is left —— nothing is lost, you just supply it.
+- **The emailed code** is sent the moment you ask for it. `← Back` returns to the login-name step.
 
 ![Login page, second factor](../assets/fde-user-environment/en/02-login-totp.png)
 
-- **Forgot your password?** Use the link under the *Next* button; the reset flow sends a code to the
+- **Forgot your password?** Use the link under the login card; the reset flow sends a code to the
   email address on your account.
 - **Language** can be switched from the top-right corner of the card before you sign in.
 - The first login may ask you to set a new password before the workbench opens.
