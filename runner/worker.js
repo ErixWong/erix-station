@@ -1460,8 +1460,12 @@ async function startRun(msg) {
         //     - fold-llm 压缩 summarizer 也继承 maxTokens（0.29.0 `orchestrator.js` 的摘要那一发）
         //       ——**自 #438 切片 B 起本站真选了 `fold-llm` ⇒ 这条路现在是活的**。
         //     ⚠ 0.29.0 起这条口径的**一半**已经落地：erix-agent #493 把摘要的 maxTokens 改成
-        //     `min(宿主 maxTokens, context.maxSummaryTokens ?? 1400)` ⇒ 本站那个按窗口算出来的
-        //     `max_output_tokens` 在摘要这条路上不再说了算（上限 32 768 → 1 400，方向仍是**变严**）。
+        //     `min(宿主 maxTokens, context.maxSummaryTokens ?? 缺省)`；**0.39.0 起（上游 #1195）缺省不再是
+        //     写死的 1400，而是按窗口派生的 `max(1400, 白板上限 + 700)`**
+        //     （`max(1400, clamp(floor(窗口 × 0.5%), 300, 4000) + 700)`，`src/board-budget.js`：
+        //     128k ⇒ 1400、256k ⇒ 2010、512k ⇒ 3321、1M ⇒ 4700；宿主显式传 `context.maxSummaryTokens`
+        //     时那个值逐字权威）。**本站不传 `context.maxSummaryTokens`** ⇒ 吃派生缺省；本站那个按窗口算出来的
+        //     `max_output_tokens`（实测 32 768）在摘要这条路上仍不再说了算（32 768 → 1400~4700，方向仍是**变严**）。
         //     判据：`runner/test/compact-knobs.test.js` K5（上游默认值 = 本站裁定值）与
         //     `runner/test/fold-strategy.test.js` A5（四个上限**故意不在场**）。
         /* #309:engine-model-params:start */

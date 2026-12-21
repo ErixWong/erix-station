@@ -127,7 +127,10 @@ const SUMMARY_LEGACY_MARKER = '【E1摘要】遗留：portal DTO 三份测试待
 /** 摘要桩「描述：」正文的开头（E1 用在详细层的 `<description>` 位上）。 */
 const SUMMARY_DESCRIPTION_MARKER = 'runner 的折叠策略已从 fold-statistical 切到 fold-llm';
 
-/** 按引擎出厂格式写的摘要桩正文（E1 / E1b 用；其余格仍用 `SUMMARY_MARKER`）。 */
+/** 摘要桩正文（E1 / E1b 用；其余格仍用 `SUMMARY_MARKER`）：按 **0.35 行表时代**的出厂格式写的
+ * （`标题：` / `描述：` / `## 行动` / `## 遗留` / `## 关键词` / `白板：`）。⚠ 0.39.0 起摘要器提示词只要求
+ * `标题：` / `描述：` / `白板：`（上游 #1198），旧分节不再产出；这里保留旧形态是有意的：它同时证明
+ * 引擎解析器对旧格式的容忍，而 E1 只拿 `标题：` 与 `描述：` 两段做探针。 */
 const SUMMARIZER_V1_TEXT = [
   `标题：${SUMMARY_TITLE_MARKER}`,
   '描述：runner 的折叠策略已从 fold-statistical 切到 fold-llm；本段由桩摘要器逐字返回，用作请求体探针。',
