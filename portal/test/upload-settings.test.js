@@ -199,7 +199,7 @@ afterEach(() => {
 async function startStack({ configOverrides = {}, users = [ADMIN, UPLOADER, NO_UPLOAD] } = {}) {
   const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-485a-'));
   for (const u of users) {
-    if (u.fde_name) fs.mkdirSync(path.join(userspace, 'fde-' + u.fde_name, 'projects', 'demo'), { recursive: true });
+    if (u.fde_name) fs.mkdirSync(path.join(userspace, u.fde_name, 'projects', 'demo'), { recursive: true });
   }
   const pool = new FakePool({ users });
   const tokens = new Map();
@@ -238,7 +238,7 @@ async function startStack({ configOverrides = {}, users = [ADMIN, UPLOADER, NO_U
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return {
     server, pool, config, userspace,
-    proj: path.join(userspace, 'fde-alice', 'projects', 'demo'),
+    proj: path.join(userspace, 'alice', 'projects', 'demo'),
     base: `http://127.0.0.1:${server.address().port}`,
     cookieFor: (login) => `fde_session_dev=${tokens.get(login)}`,
     close: () => new Promise((r) => server.close(r)).finally(() => fs.rmSync(userspace, { recursive: true, force: true })),
@@ -403,7 +403,7 @@ test('US-11 关着的账号仍然是「读 body 之前」就 403：#485 新增�
     const res = await readResp(await upload({ s, login: 'bob', name: 'no.bin', bytes: 4 * MIB }));
     assert.equal(res.status, 403, `未开上传的账号必须 403；实际 ${res.status} ${res.text}`);
     assert.equal(res.json.error.code, 'upload_disabled');
-    assert.deepEqual(fs.readdirSync(path.join(s.userspace, 'fde-bob', 'projects', 'demo')), [], '盘上零痕迹');
+    assert.deepEqual(fs.readdirSync(path.join(s.userspace, 'bob', 'projects', 'demo')), [], '盘上零痕迹');
     // #472 的判据形状是「答复那一刻 data 事件 0 次」（http-upload.test.js 里已钉）；这一层补的是
     // **#485 自己的破坏面**：新加的取上限查询必须在能力位**之后** —— 关着的账号一次配置都不该读。
     assert.equal(uploadSettingsStatements(s.pool).length, 0,

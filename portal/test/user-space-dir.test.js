@@ -1,32 +1,34 @@
-// 单测（#1197 里程碑 2 闸 2）：钉住用户空间目录名 helper 的**字面期望**。
-// 隔离约定（docs/testing.md §2.1）：只喂字面 root（'/docker'、'/x'、''），不碰真实 `/docker` 或 `/srv`。
+// 单测（#1197 里程碑 2 闸 2 / #1216 改约定）：钉住用户空间目录名 helper 的**字面期望**。
+// 隔离约定（docs/testing.md §2.1）：只喂字面 root（'/docker/fde-station/users'、'/x'、''），不碰真实宿主目录。
 // 钉的三件事：
-//   ① 目录名 = 容器名 = `fde-<fde_name>`（宿主与 portal 容器内同路径，不做翻译）；
+//   ① 宿主目录名 = `<fde_name>` 本身（#1216：不再带 `fde-` 前缀；宿主与 portal 容器内同路径，不做翻译）；
 //   ② 段名边界按 `isSafeDirName` 口径拒（`..` / 空串 / 含 `/` / 控制字符 ⇒ 400）；
 //   ③ root 空 ⇒ 500（userSpaceRoot 未配置是内部错，不是用户输入错）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { userSpaceDir, isSafeDirName, FDE_DIR_PREFIX } from '../shared/user-space-dir.js';
+import { userSpaceDir, isSafeDirName, CONTAINER_NAME_PREFIX } from '../shared/user-space-dir.js';
 
-test('#1197 userSpaceDir：目录名 = 容器名 = fde-<fde_name>（字面钉死）', () => {
-  assert.equal(userSpaceDir('/docker', 'alice'), '/docker/fde-alice');
-  // 含连字符的名字：前缀照加，段名原样保留。
-  assert.equal(userSpaceDir('/docker', 'foo-bar'), '/docker/fde-foo-bar');
-  // 数字/下划线组合也照加前缀（helper 只加前缀，不判名字合法性之外的形态——合法性由 validateFdeName 上游把关）。
-  assert.equal(userSpaceDir('/docker', 'a1'), '/docker/fde-a1');
+test('#1216 userSpaceDir：宿主目录名 = <fde_name>（不再带 fde- 前缀，字面钉死）', () => {
+  assert.equal(userSpaceDir('/docker/fde-station/users', 'alice'), '/docker/fde-station/users/alice');
+  assert.equal(userSpaceDir('/docker', 'alice'), '/docker/alice');
+  // 含连字符的名字：段名原样保留。
+  assert.equal(userSpaceDir('/docker', 'foo-bar'), '/docker/foo-bar');
+  // 数字/下划线组合也直通（helper 不判名字合法性之外的形态——合法性由 validateFdeName 上游把关）。
+  assert.equal(userSpaceDir('/docker', 'a1'), '/docker/a1');
   // 相对 root 会被 path.resolve 规范化为绝对。
-  assert.equal(userSpaceDir('docker', 'alice'), process.cwd() + '/docker/fde-alice');
+  assert.equal(userSpaceDir('docker', 'alice'), process.cwd() + '/docker/alice');
 });
 
-test('#1197 userSpaceDir：fde_name 已带 fde- 前缀 ⇒ 恒等式（不剥、再叠一层，目录名恒 = 容器名）', () => {
+test('#1216 userSpaceDir：fde_name 已带 fde- 前缀 ⇒ 原名直通（不剥、也不再加一层）', () => {
   // FDE_NAME_RE 允许名字本身以 `fde-` 开头（如 'fde-alice'）。
-  // 目录名恒等式 = `fde-` + <fde_name>；容器名同样是 `fde-${fdeName}`（provisioner）⇒ 两边一致：
-  assert.equal(userSpaceDir('/docker', 'fde-alice'), '/docker/fde-fde-alice');
+  // #1216：宿主目录名 = <fde_name>，因此 —— 不剥不加，就是 `fde-alice`：
+  assert.equal(userSpaceDir('/docker', 'fde-alice'), '/docker/fde-alice');
+  assert.equal(userSpaceDir('/docker/fde-station/users', 'fde-alice'), '/docker/fde-station/users/fde-alice');
 });
 
-test('#1197 userSpaceDir：前缀常量只此一处 = fde-', () => {
-  assert.equal(FDE_DIR_PREFIX, 'fde-');
+test('#1216 容器/网络名前缀常量只此一处 = fde-（与宿主目录名已解耦）', () => {
+  assert.equal(CONTAINER_NAME_PREFIX, 'fde-');
 });
 
 test('#1197 userSpaceDir：危险段名一律抛 400（.. / 空串 / 含 / / 控制字符）', () => {

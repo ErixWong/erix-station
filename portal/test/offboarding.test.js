@@ -609,7 +609,7 @@ test('offboarding retries a failed upstream Gitea access revocation', async (t) 
 test('workspace sweep leaves future jobs untouched, purges expired jobs, and honors retention 0', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-workspace-purge-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const workspace = path.join(root, 'fde-' + FDE_NAME);
+  const workspace = path.join(root, FDE_NAME);
   fs.mkdirSync(workspace);
   const now = new Date('2026-10-07T00:00:00Z');
   const futurePool = new OffboardingPool({
@@ -690,7 +690,7 @@ test('workspace sweep rejects a symlink escape and retains the DB job for retry'
   });
   const sentinel = path.join(outside, 'keep.txt');
   fs.writeFileSync(sentinel, 'keep');
-  fs.symlinkSync(outside, path.join(root, 'fde-' + FDE_NAME), 'dir');
+  fs.symlinkSync(outside, path.join(root, FDE_NAME), 'dir');
   const pool = new OffboardingPool({ state: 'done', purgeAfter: new Date('2026-10-06T00:00:00Z') });
   const warnings = [];
   const result = await sweepOffboardedWorkspaces(pool, {
@@ -969,7 +969,7 @@ const quietLog = { warn() {}, error() {}, debug() {}, log() {} };
 test('#677 P3① sweep 的开关判据按**传入的** retentionDays，不按 config 快照（变异 M-2）', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-p3-sweep-value-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const workspace = path.join(root, 'fde-' + FDE_NAME);
+  const workspace = path.join(root, FDE_NAME);
   const now = new Date('2026-10-07T00:00:00Z');
   const expired = () => new Date(now.getTime() - 1);
   const passthrough = { lockFde: async (_pool, _name, work) => work(), now };
@@ -1012,7 +1012,7 @@ test('#677 P3② 循环：清理那一拍**现读**保留天数 ⇒ 下一拍用
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-p3-loop-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const workspace = path.join(root, 'fde-' + FDE_NAME);
+    const workspace = path.join(root, FDE_NAME);
     fs.mkdirSync(workspace);
     // 到期时刻按**墙钟**判（`sweepOffboardedWorkspaces` 的 `now` 缺省是 `new Date()`，循环没换它）。
     const pool = new OffboardingPoolWithSettings({
@@ -1170,7 +1170,7 @@ test('#677 P3⑤ A 方向：0 期间完成离职 ⇒ 期限留 NULL，改回 7 �
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-p3-a-dir-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const workspace = path.join(root, 'fde-' + FDE_NAME);
+    const workspace = path.join(root, FDE_NAME);
     fs.mkdirSync(workspace);           // 目录先存在，「还在不在」才是可观察的效果
 
     // ① 离职在**库里写着 0** 的那一拍做完（启动快照 config 是 30 = 干扰项，现读必须压过它）。
@@ -1226,7 +1226,7 @@ test('#677 P3⑥ B 方向：已过期的旧期限在 0 那一拍只是暂停，�
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-p3-b-dir-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const workspace = path.join(root, 'fde-' + FDE_NAME);
+    const workspace = path.join(root, FDE_NAME);
     fs.mkdirSync(workspace);
     // 期限按**墙钟**排（`sweepOffboardedWorkspaces` 的 `now` 缺省是 `new Date()`，循环没换它）。
     const purgeAt = new Date(Date.now() - 30 * DAY_MS);

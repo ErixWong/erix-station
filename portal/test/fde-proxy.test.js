@@ -31,7 +31,7 @@ function okBody(overrides = {}) {
     Env: ['ERIX_FDE_NAME=alice'],
     Labels: { 'station.managed': 'true', 'fde.name': 'alice' },
     HostConfig: {
-      Binds: ['/srv/erix/users/fde-alice/home:/home/erix'],
+      Binds: ['/srv/erix/users/alice/home:/home/erix'],
       NetworkMode: 'fde-alice',
       CapDrop: ['ALL'],
       CapAdd: ['SETUID', 'SETGID', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'KILL'],
@@ -316,7 +316,7 @@ test('R3 create 绑定具体 FDE：评审利用场景逐字段全拒', () => {
 
   // 跨 FDE bind（attacker 挂 victim 的 home）
   const crossFde = okBody({
-    HostConfig: { ...okBody().HostConfig, Binds: ['/srv/erix/users/fde-victim/home:/home/erix'] },
+    HostConfig: { ...okBody().HostConfig, Binds: ['/srv/erix/users/victim/home:/home/erix'] },
   });
   const crossReasons = validateCreateBody(crossFde, cfgAttacker);
   assert.ok(crossReasons.some((r) => r.includes("not under this FDE's user space")), `跨 FDE bind 应拒: ${JSON.stringify(crossReasons)}`);
@@ -470,10 +470,10 @@ test('#399 平台凭据 ro bind：正确形状放行', () => {
     HostConfig: {
       ...okBody().HostConfig,
       Binds: [
-        '/srv/erix/users/fde-alice/home:/home/erix',
-        '/srv/erix/users/fde-alice/projects:/home/erix/projects',
-        '/srv/erix/users/fde-alice/cache:/home/erix/cache',
-        '/srv/erix/users/fde-alice/platform/git:/run/erix/git:ro',
+        '/srv/erix/users/alice/home:/home/erix',
+        '/srv/erix/users/alice/projects:/home/erix/projects',
+        '/srv/erix/users/alice/cache:/home/erix/cache',
+        '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
       ],
     },
   });
@@ -484,13 +484,13 @@ test('#399 平台凭据 bind 偏路全拒：rw / 越界源 / home 里的 ro / �
   const withBinds = (binds) => okBody({ HostConfig: { ...okBody().HostConfig, Binds: binds } });
   const cases = [
     // 平台凭据挂成 rw（erase 又活了）
-    ['/srv/erix/users/fde-alice/platform/git:/run/erix/git:rw', /platform git bind/],
-    ['/srv/erix/users/fde-alice/platform/git:/run/erix/git', /platform git bind/],
+    ['/srv/erix/users/alice/platform/git:/run/erix/git:rw', /platform git bind/],
+    ['/srv/erix/users/alice/platform/git:/run/erix/git', /platform git bind/],
     // 源不对：home 被拿去当平台 dest 且 ro → RW 目录必须 rw；假 platform 子路径 → 不在名单。
-    ['/srv/erix/users/fde-alice/home:/run/erix/git:ro', /must be mounted rw/],
-    ['/srv/erix/users/fde-alice/platform/git/credentials:/run/erix/git:ro', /not in allowlist/],
+    ['/srv/erix/users/alice/home:/run/erix/git:ro', /must be mounted rw/],
+    ['/srv/erix/users/alice/platform/git/credentials:/run/erix/git:ro', /not in allowlist/],
     // 别的容器内 ro（dest 不是固定挂载点）
-    ['/srv/erix/users/fde-alice/platform/git:/mnt/creds:ro', /destination must be/],
+    ['/srv/erix/users/alice/platform/git:/mnt/creds:ro', /destination must be/],
   ];
   for (const [bind, re] of cases) {
     const reasons = validateCreateBody(withBinds([bind]), CFG);
@@ -512,11 +512,11 @@ test('#946 平台 skills ro bind 合法；五条 bind 全收 = 零拒因', () =>
     HostConfig: {
       ...okBody().HostConfig,
       Binds: [
-        '/srv/erix/users/fde-alice/home:/home/erix',
-        '/srv/erix/users/fde-alice/projects:/home/erix/projects',
-        '/srv/erix/users/fde-alice/cache:/home/erix/cache',
-        '/srv/erix/users/fde-alice/platform/git:/run/erix/git:ro',
-        '/srv/erix/users/fde-alice/platform/skills:/run/erix/skills:ro',
+        '/srv/erix/users/alice/home:/home/erix',
+        '/srv/erix/users/alice/projects:/home/erix/projects',
+        '/srv/erix/users/alice/cache:/home/erix/cache',
+        '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
+        '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
       ],
     },
   });
@@ -531,17 +531,17 @@ test('#946 平台 skills bind 偏路全拒：rw / 错源 / 借 ro 往 home 外�
   //   • 同 FDE 内后缀对但不是那一个目录 → `bind source not in allowlist`（比旧全等更严）；
   //   • 别的 FDE 同后缀 → `not under this FDE's user space`。
   const cases = [
-    ['/srv/erix/users/fde-alice/platform/skills:/run/erix/skills:rw', /platform skills bind/],
-    ['/srv/erix/users/fde-alice/platform/skills:/run/erix/skills', /platform skills bind/],
-    ['/srv/erix/users/fde-alice/home:/run/erix/skills:ro', /must be mounted rw/],
-    ['/srv/erix/users/fde-alice/platform/skills/active.json:/run/erix/skills:ro', /not in allowlist/],
+    ['/srv/erix/users/alice/platform/skills:/run/erix/skills:rw', /platform skills bind/],
+    ['/srv/erix/users/alice/platform/skills:/run/erix/skills', /platform skills bind/],
+    ['/srv/erix/users/alice/home:/run/erix/skills:ro', /must be mounted rw/],
+    ['/srv/erix/users/alice/platform/skills/active.json:/run/erix/skills:ro', /not in allowlist/],
     // 同一 FDE 内、以 `/platform/skills` 结尾但不是那一个目录 → 不在名单。
-    ['/srv/erix/users/fde-alice/projects/x/platform/skills:/run/erix/skills:ro', /not in allowlist/],
-    ['/srv/erix/users/fde-alice/home/e/.erix/platform/skills:/run/erix/skills:ro', /not in allowlist/],
+    ['/srv/erix/users/alice/projects/x/platform/skills:/run/erix/skills:ro', /not in allowlist/],
+    ['/srv/erix/users/alice/home/e/.erix/platform/skills:/run/erix/skills:ro', /not in allowlist/],
     // 别的 FDE 恰好同后缀 → 越出本 FDE。
     ['/srv/erix/users/fde-bob/platform/skills:/run/erix/skills:ro', /not under this FDE/],
     // git 挂成 rw 仍报 git（回归）。
-    ['/srv/erix/users/fde-alice/platform/git:/run/erix/git:rw', /platform git bind/],
+    ['/srv/erix/users/alice/platform/git:/run/erix/git:rw', /platform git bind/],
   ];
   for (const [bind, re] of cases) {
     const reasons = validateCreateBody(withBinds([bind]), CFG);
@@ -553,10 +553,10 @@ test('#947④ 平台 bind 源 = 全等而非后缀：同后缀但不同路径必
   const withBinds = (binds) => okBody({ HostConfig: { ...okBody().HostConfig, Binds: binds } });
   const rejected = [
     // #1197 2B：deny-by-default 下“后缀对但不是那一个目录”一律落 `bind source not in allowlist`。
-    ['/srv/erix/users/fde-alice/projects/deep/platform/skills:/run/erix/skills:ro', /not in allowlist/],
-    ['/srv/erix/users/fde-alice/projects/deep/platform/git:/run/erix/git:ro', /not in allowlist/],
+    ['/srv/erix/users/alice/projects/deep/platform/skills:/run/erix/skills:ro', /not in allowlist/],
+    ['/srv/erix/users/alice/projects/deep/platform/git:/run/erix/git:ro', /not in allowlist/],
     // 名字只是**包含**后缀 → 也不在名单。
-    ['/srv/erix/users/fde-alice/my-platform/skills:/run/erix/skills:ro', /not in allowlist/],
+    ['/srv/erix/users/alice/my-platform/skills:/run/erix/skills:ro', /not in allowlist/],
   ];
   for (const [bind, re] of rejected) {
     const reasons = validateCreateBody(withBinds([bind]), CFG);
@@ -567,8 +567,8 @@ test('#947④ 平台 bind 源 = 全等而非后缀：同后缀但不同路径必
     HostConfig: {
       ...okBody().HostConfig,
       Binds: [
-        '/srv/erix/users/fde-alice/platform/git:/run/erix/git:ro',
-        '/srv/erix/users/fde-alice/platform/skills:/run/erix/skills:ro',
+        '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
+        '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
       ],
     },
   });
@@ -581,27 +581,27 @@ test('#947④ 平台 bind 源 = 全等而非后缀：同后缀但不同路径必
 test('#1197-2B bind 前缀白名单：收本 FDE 的 home/projects/cache(rw) 与 platform/git(ro)，其余全拒', () => {
   const A = { fdeName: 'alice', userSpaceRootHost: '/docker', userSpaceRoot: '/docker' };
   // 收：本 FDE 的三类 RW 目录（mode 缺省或 rw）
-  assert.equal(validateBindAllowlist('/docker/fde-alice/home', '/home/erix', undefined, A), null);
-  assert.equal(validateBindAllowlist('/docker/fde-alice/projects', '/home/erix/projects', 'rw', A), null);
-  assert.equal(validateBindAllowlist('/docker/fde-alice/cache', '/home/erix/cache', 'rw', A), null);
+  assert.equal(validateBindAllowlist('/docker/alice/home', '/home/erix', undefined, A), null);
+  assert.equal(validateBindAllowlist('/docker/alice/projects', '/home/erix/projects', 'rw', A), null);
+  assert.equal(validateBindAllowlist('/docker/alice/cache', '/home/erix/cache', 'rw', A), null);
   // 收：平台 git 必须 ro，dest 固定
-  assert.equal(validateBindAllowlist('/docker/fde-alice/platform/git', '/run/erix/git', 'ro', A), null);
+  assert.equal(validateBindAllowlist('/docker/alice/platform/git', '/run/erix/git', 'ro', A), null);
   // 拒：RW 目录挂成 ro
-  assert.match(validateBindAllowlist('/docker/fde-alice/projects', '/home/erix/projects', 'ro', A), /must be mounted rw/);
+  assert.match(validateBindAllowlist('/docker/alice/projects', '/home/erix/projects', 'ro', A), /must be mounted rw/);
   // 拒：本 FDE 目录本身
-  assert.match(validateBindAllowlist('/docker/fde-alice', '/home/erix', 'rw', A), /not under this FDE's user space/);
+  assert.match(validateBindAllowlist('/docker/alice', '/home/erix', 'rw', A), /not under this FDE's user space/);
   // 拒：穿越（home/../home，resolve 会塌成合法名，故按原始段拒）
-  assert.match(validateBindAllowlist('/docker/fde-alice/home/../home', '/home/erix', 'rw', A), /traversal/);
+  assert.match(validateBindAllowlist('/docker/alice/home/../home', '/home/erix', 'rw', A), /traversal/);
   // 拒：跨 FDE（fde-bob 的源挂给 alice）
-  assert.match(validateBindAllowlist('/docker/fde-bob/projects', '/home/erix/projects', 'rw', A), /not under this FDE's user space/);
+  assert.match(validateBindAllowlist('/docker/bob/projects', '/home/erix/projects', 'rw', A), /not under this FDE's user space/);
   // 拒：/docker/station-db
   assert.match(validateBindAllowlist('/docker/station-db', '/home/erix', 'rw', A), /not under this FDE's user space/);
   // 拒：/docker 本身
   assert.match(validateBindAllowlist('/docker', '/home/erix', 'rw', A), /not under this FDE's user space/);
   // 拒：平台 git 以 rw 挂
-  assert.match(validateBindAllowlist('/docker/fde-alice/platform/git', '/run/erix/git', 'rw', A), /platform git bind/);
+  assert.match(validateBindAllowlist('/docker/alice/platform/git', '/run/erix/git', 'rw', A), /platform git bind/);
   // 拒：平台 git 挂到非固定 dest
-  assert.match(validateBindAllowlist('/docker/fde-alice/platform/git', '/home/erix/git', 'ro', A), /destination must be/);
+  assert.match(validateBindAllowlist('/docker/alice/platform/git', '/home/erix/git', 'ro', A), /destination must be/);
 });
 
 test('#1197-2B docker.sock 与非名单路径经 create body 被拒', () => {
@@ -613,6 +613,6 @@ test('#1197-2B docker.sock 与非名单路径经 create body 被拒', () => {
   const dcfg = { ...CFG, userSpaceRoot: '/docker', userSpaceRootHost: '/docker' };
   assert.ok(validateCreateBody(withBinds(['/docker:/home/erix:rw']), dcfg)
     .some((r) => r.includes("not under this FDE's user space")), '/docker 本身应拒');
-  // 正例：/docker/fde-alice/projects rw 零拒因
-  assert.deepEqual(validateCreateBody(withBinds(['/docker/fde-alice/projects:/home/erix/projects:rw']), dcfg), []);
+  // 正例：/docker/alice/projects rw 零拒因
+  assert.deepEqual(validateCreateBody(withBinds(['/docker/alice/projects:/home/erix/projects:rw']), dcfg), []);
 });

@@ -61,13 +61,13 @@ test('#919-B 宏会话 getOrCreateMacroSession：绝对 projects/<name> ⇒ SELE
   const pool = fakeMacroPool();
   const out = await getOrCreateMacroSession(pool, {
     userId: crypto.randomUUID(), templateName: 'daily-report',
-    cwd: '/srv/erix/users/fde-erix/projects/demo_app', config: { userSpaceRoot: '/srv/erix/users' },
+    cwd: '/srv/erix/users/erix/projects/demo_app', config: { userSpaceRoot: '/srv/erix/users' },
   });
   assert.equal(out.created, true);
   const ins = pool.queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
   assert.ok(ins, '未命中 ⇒ 必须 INSERT');
   assert.equal(ins.params[2], '~/projects/demo_app', 'INSERT 的 cwd 参数必须是归一的 tilde');
-  assert.notEqual(ins.params[2], '/srv/erix/users/fde-erix/projects/demo_app', '宿主绝对路径绝不能原样落库');
+  assert.notEqual(ins.params[2], '/srv/erix/users/erix/projects/demo_app', '宿主绝对路径绝不能原样落库');
   // SELECT 比对参数与 INSERT 参数必须一致（同一个归一值），否则会查不中已有会话、重复建。
   const sel = pool.queries.find((q) => /SELECT id FROM chat_sessions/.test(q.sql));
   assert.ok(sel, '必须先按 (user,origin,cwd) 查复用');
@@ -506,8 +506,8 @@ test('#919① executeScheduledIntent：绝对 cwd ⇒ 会话行与传给 postMes
   };
   const intent = {
     macroRunId: 'm-919', userId: crypto.randomUUID(), templateName: 'daily-report', bucket: '2026-11-16',
-    cwd: '/srv/erix/users/fde-erix/projects/demo_app',
-    params: { cwd: '/srv/erix/users/fde-erix/projects/demo_app', task: '整理今日变更', maxRounds: 16 },
+    cwd: '/srv/erix/users/erix/projects/demo_app',
+    params: { cwd: '/srv/erix/users/erix/projects/demo_app', task: '整理今日变更', maxRounds: 16 },
   };
   let out;
   try {

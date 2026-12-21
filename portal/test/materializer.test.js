@@ -165,7 +165,7 @@ test('runMaterializerOnce：#240 开户写入的 10 行落进盘上 ~/.erix/port
       baseDomain: 'fde.erix.vip',
     });
     assert.deepEqual(result, { processed: 1, claimed: 1 });
-    const ports = JSON.parse(fs.readFileSync(path.join(root, 'fde-alice', 'home', '.erix', 'ports.json'), 'utf8'));
+    const ports = JSON.parse(fs.readFileSync(path.join(root, 'alice', 'home', '.erix', 'ports.json'), 'utf8'));
     assert.equal(ports.allocations.length, 10, '盘上 ports.json 必须是 10 条');
     assert.deepEqual(ports.allocations.map((a) => a.port), PREVIEW_PORTS);
     assert.deepEqual(ports.allocations.map((a) => a.url), PREVIEW_PORTS.map((p) => `http://alice-p-${p}.fde.erix.vip:8090`));
@@ -450,11 +450,11 @@ test('renderManifest：files 键字典序 + generation + materialized_at', () =>
 test('hostPathFor：容器绝对路径 → 宿主 <root>/<fde>/...（D8/P5：worktrees 挂载已拆，home 内容落 home/）', () => {
   assert.equal(
     hostPathFor('/srv/erix/users', 'alice', `${CONTAINER_HOME}/projects/proj1/.erix/ports.json`),
-    path.join('/srv/erix/users', 'fde-alice', 'projects/proj1/.erix/ports.json'),
+    path.join('/srv/erix/users', 'alice', 'projects/proj1/.erix/ports.json'),
   );
   assert.equal(
     hostPathFor('/srv/erix/users', 'alice', `${CONTAINER_HOME}/.erix/ports.json`),
-    path.join('/srv/erix/users', 'fde-alice', 'home', '.erix/ports.json'),
+    path.join('/srv/erix/users', 'alice', 'home', '.erix/ports.json'),
   );
 });
 
@@ -469,11 +469,11 @@ test('buildFilePlan：P5 家目录骨架 + FDE 级 ports.json（无任何项目�
   });
   const hostPaths = files.map((f) => f.hostPath);
   // 工单 261214-21：平台约定**不再物化成 `~/AGENTS.md`**（走 claim ticket 注入 system prompt）。
-  assert.equal(hostPaths.includes(path.join('/srv/erix/users', 'fde-alice', 'home', 'AGENTS.md')), false,
+  assert.equal(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', 'AGENTS.md')), false,
     '~/AGENTS.md 不再由 materializer 生成');
-  assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'fde-alice', 'home', '.erix', 'ports.json')));
-  assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'fde-alice', 'home', '.erix', 'config.json')));
-  assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'fde-alice', 'home', '.erix', 'mcp.json')));
+  assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', '.erix', 'ports.json')));
+  assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', '.erix', 'config.json')));
+  assert.ok(hostPaths.includes(path.join('/srv/erix/users', 'alice', 'home', '.erix', 'mcp.json')));
   // 项目级物化整体退役：.gitignore / 项目 .erix/ 一律不生成。
   assert.equal(files.filter((f) => f.containerPath.includes('/projects/')).length, 0, '无项目级平台文件');
   const portsFile = files.find((f) => f.containerPath.endsWith('.erix/ports.json'));
@@ -518,7 +518,7 @@ test('runMaterializerOnce：P5 不再查询 projects；allocations 平铺落 FDE
     });
     assert.deepEqual(result, { processed: 1, claimed: 1 });
 
-    const ports = JSON.parse(fs.readFileSync(path.join(root, 'fde-alice', 'home', '.erix', 'ports.json'), 'utf8'));
+    const ports = JSON.parse(fs.readFileSync(path.join(root, 'alice', 'home', '.erix', 'ports.json'), 'utf8'));
     assert.equal(ports.fde, 'alice');
     assert.equal(ports.allocations.length, 1);
     assert.equal(ports.allocations[0].url, ALLOC.url);
@@ -568,7 +568,7 @@ const MATERIALIZER_CONFIG = (root) => ({
 });
 
 function configJsonPath(root) {
-  return path.join(root, 'fde-alice', 'home', '.erix', 'config.json');
+  return path.join(root, 'alice', 'home', '.erix', 'config.json');
 }
 
 test('runMaterializerOnce：awaiting_credential 的 FDE 照常物化平台文件（issue #183）', async () => {
@@ -632,7 +632,7 @@ test('materialize：幂等（同一快照两次 → generation 不变、字节�
   const mat = createMaterializer({ root, uid: SELF_UID, gid: SELF_GID });
   const snap = snapshot({ generation: 5, allocations: [ALLOC] });
   const r1 = await mat.materialize(snap);
-  const manifestPath = path.join(root, 'fde-alice', 'home', '.erix', 'manifest.json');
+  const manifestPath = path.join(root, 'alice', 'home', '.erix', 'manifest.json');
   const prevManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const mtime1 = fs.statSync(manifestPath).mtimeMs;
   const r2 = await mat.materialize({ ...snap, prevManifest });
@@ -647,9 +647,9 @@ test('materialize：幂等（同一快照两次 → generation 不变、字节�
 /** 在磁盘 + prevManifest 里预置一份「旧版平台生成」的项目脚手架（模拟 0008 前的存量状态）。 */
 function seedLegacyProjectScaffold(root, mat) {
   const scaffold = {
-    gitignore: path.join(root, 'fde-alice', 'projects', 'proj1', '.gitignore'),
-    ports: path.join(root, 'fde-alice', 'projects', 'proj1', '.erix', 'ports.json'),
-    agents: path.join(root, 'fde-alice', 'projects', 'proj1', '.erix', 'AGENTS.md'),
+    gitignore: path.join(root, 'alice', 'projects', 'proj1', '.gitignore'),
+    ports: path.join(root, 'alice', 'projects', 'proj1', '.erix', 'ports.json'),
+    agents: path.join(root, 'alice', 'projects', 'proj1', '.erix', 'AGENTS.md'),
   };
   for (const p of Object.values(scaffold)) fs.mkdirSync(path.dirname(p), { recursive: true });
   fs.writeFileSync(scaffold.gitignore, '.erix/\n');
@@ -674,7 +674,7 @@ test('materialize：P5 新 plan 收敛移除存量项目脚手架（stale 清理
   const root = tmpdir();
   const mat = createMaterializer({ root, uid: SELF_UID, gid: SELF_GID });
   await mat.materialize(snapshot());
-  const manifestPath = path.join(root, 'fde-alice', 'home', '.erix', 'manifest.json');
+  const manifestPath = path.join(root, 'alice', 'home', '.erix', 'manifest.json');
   const scaffold = seedLegacyProjectScaffold(root, mat);
   for (const p of Object.values(scaffold)) assert.ok(fs.existsSync(p), '预置脚手架存在');
 
@@ -685,7 +685,7 @@ test('materialize：P5 新 plan 收敛移除存量项目脚手架（stale 清理
   });
   for (const p of Object.values(scaffold)) assert.equal(fs.existsSync(p), false, '旧脚手架被移除');
   // 家目录骨架不受影响（`~/.erix/config.json` 仍在）。
-  assert.ok(fs.existsSync(path.join(root, 'fde-alice', 'home', '.erix', 'config.json')));
+  assert.ok(fs.existsSync(path.join(root, 'alice', 'home', '.erix', 'config.json')));
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -694,10 +694,10 @@ test('materialize：ports.json generation == manifest generation（跨文件一�
   const mat = createMaterializer({ root, uid: SELF_UID, gid: SELF_GID });
   const r = await mat.materialize(snapshot({ generation: 42, allocations: [ALLOC] }));
   const manifest = JSON.parse(r.manifest);
-  const ports = JSON.parse(fs.readFileSync(path.join(root, 'fde-alice', 'home', '.erix', 'ports.json'), 'utf8'));
+  const ports = JSON.parse(fs.readFileSync(path.join(root, 'alice', 'home', '.erix', 'ports.json'), 'utf8'));
   assert.equal(manifest.generation, 42);
   assert.equal(ports.generation, 42);
-  assert.equal(sha256(fs.readFileSync(path.join(root, 'fde-alice', 'home', '.erix', 'manifest.json'))), sha256(r.manifest));
+  assert.equal(sha256(fs.readFileSync(path.join(root, 'alice', 'home', '.erix', 'manifest.json'))), sha256(r.manifest));
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -706,7 +706,7 @@ test('F1：prevManifest 被篡改含 ../ 时，不删除其他 FDE 的文件（�
   const warnings = [];
   const mat = createMaterializer({ root, uid: SELF_UID, gid: SELF_GID, log: { warn: (m) => warnings.push(m) } });
   // 受害者：另一个 FDE 的 .erix 文件（不可被删除）。
-  const victim = path.join(root, 'fde-bob', 'home', '.erix', 'config.json');
+  const victim = path.join(root, 'bob', 'home', '.erix', 'config.json');
   fs.mkdirSync(path.dirname(victim), { recursive: true });
   fs.writeFileSync(victim, 'VICTIM');
 
@@ -735,14 +735,14 @@ test('F6：同内容 symlink 拒绝（lstat 不跟随，不静默保留 symlink�
   const snap = snapshot();
   await mat.materialize(snap);
   // 工单 261214-21：`~/AGENTS.md` 已不在 plan 里 ⇒ 靶子换成同属平台文件的 `.erix/config.json`。
-  const agentsPath = path.join(root, 'fde-alice', 'home', '.erix', 'config.json');
+  const agentsPath = path.join(root, 'alice', 'home', '.erix', 'config.json');
   const content = fs.readFileSync(agentsPath, 'utf8');
   // 用 symlink 替换目标文件（指向同内容的他处文件）。
-  const elsewhere = path.join(root, 'fde-alice', 'home', 'real-config.json');
+  const elsewhere = path.join(root, 'alice', 'home', 'real-config.json');
   fs.writeFileSync(elsewhere, content);
   fs.unlinkSync(agentsPath);
   fs.symlinkSync(elsewhere, agentsPath);
-  const prevManifest = JSON.parse(fs.readFileSync(path.join(root, 'fde-alice', 'home', '.erix', 'manifest.json'), 'utf8'));
+  const prevManifest = JSON.parse(fs.readFileSync(path.join(root, 'alice', 'home', '.erix', 'manifest.json'), 'utf8'));
 
   await assert.rejects(
     mat.materialize({ ...snap, prevManifest }),
@@ -757,7 +757,7 @@ test('F8：未传 materializedAt 时同快照仍字节级幂等（沿用旧 mate
   const snap = snapshot({ generation: 5, allocations: [ALLOC] });
   delete snap.materializedAt; // 走默认 new Date()
   const r1 = await mat.materialize(snap);
-  const manifestPath = path.join(root, 'fde-alice', 'home', '.erix', 'manifest.json');
+  const manifestPath = path.join(root, 'alice', 'home', '.erix', 'manifest.json');
   const prev = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const mtime1 = fs.statSync(manifestPath).mtimeMs;
   // 第二次不传 materializedAt（默认 new Date()）→ 内容未变应沿用旧 materialized_at，字节级相同。
@@ -774,14 +774,14 @@ test('M1：root 内用户自建 .gitignore/AGENTS.md 在 stale 清理后存活�
   await mat.materialize(snapshot());
 
   // 用户在 root 内自建嵌套 .gitignore / AGENTS.md（不属于平台管理路径集合）。
-  const userGitignore = path.join(root, 'fde-alice', 'projects', 'user', 'repo', '.gitignore');
-  const userAgents = path.join(root, 'fde-alice', 'projects', 'user', 'repo', 'AGENTS.md');
+  const userGitignore = path.join(root, 'alice', 'projects', 'user', 'repo', '.gitignore');
+  const userAgents = path.join(root, 'alice', 'projects', 'user', 'repo', 'AGENTS.md');
   fs.mkdirSync(path.dirname(userGitignore), { recursive: true });
   fs.writeFileSync(userGitignore, 'node_modules/\n');
   fs.writeFileSync(userAgents, '# my own agents\n');
 
   // 篡改 prevManifest：把用户自建路径塞进上一版 files（模拟 manifest 被污染 / 映射错误）。
-  const manifestPath = path.join(root, 'fde-alice', 'home', '.erix', 'manifest.json');
+  const manifestPath = path.join(root, 'alice', 'home', '.erix', 'manifest.json');
   const prev = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   prev.files[`${CONTAINER_HOME}/projects/user/repo/.gitignore`] = { sha256: 'x'.repeat(64), revision: 1 };
   prev.files[`${CONTAINER_HOME}/projects/user/repo/AGENTS.md`] = { sha256: 'y'.repeat(64), revision: 1 };
@@ -806,7 +806,7 @@ test('M2：stale-only 变更（仅删 stale）时 materialized_at 更新', async
   const mat = createMaterializer({ root, uid: SELF_UID, gid: SELF_GID });
   const t1 = new Date('2026-09-12T08:30:00.000Z');
   await mat.materialize(snapshot({ materializedAt: t1 }));
-  const manifestPath = path.join(root, 'fde-alice', 'home', '.erix', 'manifest.json');
+  const manifestPath = path.join(root, 'alice', 'home', '.erix', 'manifest.json');
   let prev = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   assert.equal(prev.materialized_at, t1.toISOString());
 
@@ -887,7 +887,7 @@ test('#595 capabilities.json：§5 形状 + 逐字节确定 + 落盘模式；空
   });
   const entry = plan.find((f) => f.containerPath === `${CONTAINER_HOME}/.erix/capabilities.json`);
   assert.ok(entry, 'buildFilePlan 必须下发 capabilities.json（runner 读的就是它）');
-  assert.equal(entry.hostPath, '/tmp/unused/fde-alice/home/.erix/capabilities.json', '宿主路径必须落在 home 骨架下');
+  assert.equal(entry.hostPath, '/tmp/unused/alice/home/.erix/capabilities.json', '宿主路径必须落在 home 骨架下');
   assert.equal(entry.mode, 0o644, '模式必须 0644（§4：平台文件同 ports.json）');
   assert.ok(isPlatformManagedPath('/home/erix/.erix/capabilities.json'),
     '必须归平台管理路径（否则 stale 清理会把用户自己放的同名文件当平台文件误删，反之也是）');
@@ -928,7 +928,7 @@ test('#595 capabilities.json：§5 形状 + 逐字节确定 + 落盘模式；空
     fdeName: 'alice', baseDomain: 'example.test', llmBaseUrl: 'http://llm.example.test:4000',
     allocations: [], generation: 1, capabilities: CAP_ROWS,
   });
-  const onDisk = path.join(root, 'fde-alice', 'home', '.erix', 'capabilities.json');
+  const onDisk = path.join(root, 'alice', 'home', '.erix', 'capabilities.json');
   assert.equal(fs.readFileSync(onDisk, 'utf8'), entry.content, '落盘内容必须与 plan 逐字节相同');
   assert.equal(fs.statSync(onDisk).mode & 0o777, 0o644, '落盘模式必须 0644');
   fs.rmSync(root, { recursive: true, force: true });
@@ -997,7 +997,7 @@ test('#595 市场读失败 ⇒ capabilities.json 降级成空清单 + 一条 war
   try {
     const result = await runMaterializerOnce(pool, MATERIALIZER_CONFIG(root), { log });
     assert.deepEqual(result, { processed: 1, claimed: 1 }, '市场读失败不得让这一轮对账失败');
-    const p = path.join(root, 'fde-alice', 'home', '.erix', 'capabilities.json');
+    const p = path.join(root, 'alice', 'home', '.erix', 'capabilities.json');
     assert.ok(fs.existsSync(p), '读失败也必须落下这个文件（runner 需要一条确定的读路径）');
     assert.deepEqual(JSON.parse(fs.readFileSync(p, 'utf8')), { version: 1, skills: [], mcp: [] },
       '降级值必须是**空清单**，不是旧值、不是 null');

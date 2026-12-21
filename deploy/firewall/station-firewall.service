@@ -2,7 +2,7 @@
 # 安装：复制到 /etc/systemd/system/station-firewall.service，然后 `systemctl daemon-reload`
 #       再 `systemctl enable --now station-firewall.path`（path 单元会带起本单元）。
 # 模型的唯一真相：docs/design/deploy-contract.md §4.4；安装步骤：deploy/firewall/README.md。
-# 生产宿主的规则文件路径 = /docker/station-edge/firewall/rules.v4，必须与 compose 的
+# 生产宿主的规则文件路径 = /docker/fde-station/edge/firewall/rules.v4，必须与 compose 的
 # FIREWALL_RULES_DIR_HOST 一致（见 README）。
 
 [Unit]

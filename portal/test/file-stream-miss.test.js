@@ -31,7 +31,7 @@ afterEach(() => {
 
 function tmpUserspace() {
   const root = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'erix-stream-')));
-  const proj = path.join(root, 'fde-alice', 'projects', 'proj1');
+  const proj = path.join(root, 'alice', 'projects', 'proj1');
   fs.mkdirSync(path.join(proj, 'sub'), { recursive: true });
   return { root, proj };
 }
@@ -165,8 +165,8 @@ test('openFileStream：Range 命中 → 206 + Content-Range + 只发该段字节
 test('openFileStream：牢笼抽查（同 resolveJailedFile 红线）——symlink 段与 .. 逃逸都拒', async () => {
   const { root, proj } = tmpUserspace();
   try {
-    fs.writeFileSync(path.join(root, 'fde-alice', 'secret.pdf'), 'x');
-    fs.symlinkSync(path.join(root, 'fde-alice', 'secret.pdf'), path.join(proj, 'link.pdf'));
+    fs.writeFileSync(path.join(root, 'alice', 'secret.pdf'), 'x');
+    fs.symlinkSync(path.join(root, 'alice', 'secret.pdf'), path.join(proj, 'link.pdf'));
     for (const bad of ['link.pdf', '../secret.pdf', '']) {
       await assert.rejects(
         () => openFileStream({ ...ARGS, userSpaceRoot: root, relPath: bad }),

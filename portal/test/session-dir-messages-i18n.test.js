@@ -59,7 +59,7 @@ const SOME_UUID = '11111111-1111-4111-8111-111111111111';
 
 async function startServer() {
   const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'station-s2c-userspace-'));
-  const demo = path.join(userspace, 'fde-alice', 'projects', 'demo');
+  const demo = path.join(userspace, 'alice', 'projects', 'demo');
   fs.mkdirSync(demo, { recursive: true });
   fs.writeFileSync(path.join(demo, 'hello.txt'), 'hi'); // D3（path 是文件）、D4（目标已存在）都要它
   const staticDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'station-s2c-static-')));
