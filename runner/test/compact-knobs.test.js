@@ -95,6 +95,10 @@ test('K4 省略 = 用引擎默认（本站当前的裁定）；`keepRounds: 0` �
 
 test('K5 上游给本站定的那批默认值都能过（将来写死时不会被自己拦下）', () => {
   // erix-agent #488/#490/#493 的默认值 = 本站的裁定值 ⇒ 省略与写死等价；写死也要能过这道门。
+  // ⚠ 工单 261221-01 / issue #1202（erix-agent 0.39.0，上游 #1195）：`maxSummaryTokens` 的**上游缺省**
+  // 不再是扁平 1400，而是按窗口派生的 `max(1400, 白板上限 + 700)`（`src/board-budget.js`，1400 现在是
+  // 下限）；本站不传 `context.maxSummaryTokens` ⇒ 吃派生缺省。下面那个 1_400 现在只证「显式写死 1400
+  // 仍能过本站白名单闸」，不再等于「与上游缺省同值」。断言一字未改。
   assert.deepEqual(collectCompactContextProblems({
     summarizerTimeoutMs: 30_000,
     summarizerBudgetMs: 30_000,

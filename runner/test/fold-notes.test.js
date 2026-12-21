@@ -218,6 +218,10 @@ test('C14 【防回装】onFoldSummary 不得被塞回 context——引擎只从
   // 真实现场（本单自己踩的）：把它放进 `context` 后，折叠照跑、`record.foldedFacts` 照落账、
   // 注**一条也不写**，且不报错——#331 那根「没人读的光纤」原样重现。判据不抄进测试：
   // 直接与**已安装引擎**的选项白名单比对（上游改名/搬走 ⇒ 本格红，与 termination-contract 同族）。
+  // ⚠ 工单 261221-01 / issue #1202（erix-agent 0.38.4 → 0.39.0，上游 #1180）：`RUN_TOOL_LOOP_OPTION_NAMES`
+  // 从 `src/loop/option-normalization.js` **下沉**到 `src/loop/option-names.js`（纯搬迁：名字与顺序
+  // 一字未变，规范化逻辑仍在 option-normalization.js，只是白名单表换了住址）⇒ 读取路径跟着搬到新地址；
+  // 下面的断言（包括 `"onFoldSummary",`）一字未改（0.39.0 实测该行在 option-names.js:214）。
   // 路径不拼！根 `npm test` 的 glob **也覆盖 `runner/test/`**（CI 里根套件那 1641 格就含本文件），而那时
   // `runner/node_modules` 可能还没装（runner 安装在第③步）⇒ 拼路径会 ENOENT。用 `import.meta.url`
   // 走**与本文件 `import { runToolLoop } from 'erix-agent'` 完全同源**的解析，拿到那份引擎再读文件。
@@ -233,7 +237,7 @@ test('C14 【防回装】onFoldSummary 不得被塞回 context——引擎只从
     engineRoot = path.dirname(engineRoot);
   }
   const engineOptSrc = fs.readFileSync(
-    path.join(engineRoot, 'src/loop/option-normalization.js'), 'utf8');
+    path.join(engineRoot, 'src/loop/option-names.js'), 'utf8');
   assert.match(engineOptSrc, /"onFoldSummary",/,
     '已安装引擎的 RUN_TOOL_LOOP_OPTION_NAMES 里找不到 onFoldSummary ⇒ 上游改了/移了它，'
     + 'worker 的接线口径与本文件需同步重核');

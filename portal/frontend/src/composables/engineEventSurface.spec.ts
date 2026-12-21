@@ -61,6 +61,10 @@ const EXEMPT_EVENTS = [
   // `board_rejected` 是引擎内部白板闸（`detail` 只有两个枚举值）、`store_folds_channel_absent` 在本站
   // 结构上每跑必发、`history_block_budget` 是四个数组成的诊断账。
   'round_usage', 'board_rejected', 'store_folds_channel_absent', 'history_block_budget',
+  // 工单 261221-01 / issue #1202（erix-agent 0.39.0，联合类型 32 → 33 类）：新增的事实档事件
+  // `max_tokens_tool_use_dropped`——撞 max_tokens 且带 tool_use 时引擎整轮作废并 nudge 重发（run 继续），
+  // 连续 3 次才以既有 `continuation_exhausted` 终局；事实档落 `run_events`，用户面无独立动作 ⇒ 豁免。
+  'max_tokens_tool_use_dropped',
 ];
 
 class FakeEventSource {
