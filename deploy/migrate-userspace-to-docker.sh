@@ -9,32 +9,45 @@
 #   B) #1197 布局（main c156d067 的缺省，已经上过 /docker/station-* 的站）
 #      /docker/fde-<fde>                ->  /docker/fde-station/users/<fde>   （剥掉 `fde-` 前缀）
 #      /docker/station-portal/artifacts/<x> -> /docker/fde-station/portal/artifacts/<x>
+#      ⚠ 源 B 只认「看起来像工位」的 `fde-<name>` 目录：目录下至少有 home / projects / cache 之一
+#        （见 looks_like_workstation_dir）。`fde-` 是约定保留给工位的前缀；名字对但缺工位结构的
+#        只列进「跳过（不像工位）」清单，绝不搬。
 #   注：`/docker/station-db`、`/docker/station-edge/{dynamic,firewall}` **不由本脚本搬**（要停栈，
 #       且是宿主基础设施目录）——步骤见 deploy/README.md/deploy/README.zh.md 的
 #       「Upgrade from the #1197 layout」一节。
 #
 # 映射（唯一真值口径来自 portal/shared/user-space-dir.js：#1216 起宿主目录名 = `<fde_name>`，不再带 `fde-` 前缀）：
-#   两个源映射到**同一个目标**（如 /srv/erix/users/alice 与 /docker/fde-alice 同时存在）算**撞名**，
-#   默认拒绝（exit 3），不覆盖、不猜哪份是对的。
+# 两阶段：阶段一只读地扫完两个源（userspace + artifacts）、生成计划并登记撞名；阶段二只有 --execute
+# 且闸门通过后才按计划落盘。**任何 exit 3 都发生在任何写入之前**。
+# 撞名两种，处置不同：
+#   - 跨源撞名（两个不同的源 -> 同一目标，如 /srv/erix/users/alice 与 /docker/fde-alice 同时存在）：
+#     **永远拒绝，exit 3，`--allow-existing` 不能放行**（脚本不猜哪份对，人工先挪开一份再跑）。
+#   - 目标已存在：未给 `--allow-existing` ⇒ exit 3（dry-run 与 --execute 同，写入之前退出）；
+#     给了 `--allow-existing` ⇒ 这些项从计划里剔除（跳过），其余照跑。
 #
 # 用法：
 #   deploy/migrate-userspace-to-docker.sh                      # 默认 = DRY-RUN，不落任何写操作
 #   deploy/migrate-userspace-to-docker.sh --dry-run            # 同上，显式
 #   deploy/migrate-userspace-to-docker.sh --execute            # 真正落盘（宿主侧需 root：保属主/0770）
-#   deploy/migrate-userspace-to-docker.sh --execute --allow-existing   # 目标已存在的项跳过而非拒绝
+#   deploy/migrate-userspace-to-docker.sh --execute --allow-existing   # 目标已存在的项跳过而非拒绝（跨源撞名仍 exit 3）
 #   deploy/migrate-userspace-to-docker.sh --map-name alice     # 纯函数：打印 /docker/fde-station/users/alice（不碰文件系统）
 #   deploy/migrate-userspace-to-docker.sh --map-legacy-name fde-alice  # 纯函数：#1197 布局目录名 -> /docker/fde-station/users/alice
 #   deploy/migrate-userspace-to-docker.sh --self-test          # 在 mktemp 目录里自测映射与撞名判定（不碰 /docker、/srv）
 #
 # 安全语义（每条都在下面实现）：
-#   1. 默认 DRY-RUN：只打印计划 + 撞名清单，绝不 mv/cp/chmod/mkdir。
-#   2. 跨文件系统不许 mv：先用 `stat -c %d` 比设备号；跨设备走 `cp -a` + 校验（du 字节 + 文件数）后才删源。
-#   3. 目标已存在：默认**拒绝**（退出码 3），不覆盖；`--allow-existing` 才跳过继续。
+#   1. 两阶段：阶段一只读地扫完两个源、生成计划数组（PLAN_SRC/PLAN_DST/PLAN_LABEL）并登记撞名，
+#      不写盘；阶段二只有 --execute 且闸门通过后才按计划落盘。默认 DRY-RUN：只打印计划 + 撞名清单，
+#      绝不 mv/cp/chmod/mkdir；**有撞名且未给 --allow-existing 时 dry-run 也 exit 3**（脚本可据此当闸）。
+#   2. 跨文件系统不许 mv：先用 `stat -c %d` 比设备号；跨设备走 `cp -a` + 逐文件 cmp + 符号链接指向
+#      校验 + 条目计数（见 verify_copy）后才删源。
+#   3. 撞名：跨源撞名**永远** exit 3（--allow-existing 不放行）；目标已存在未给 --allow-existing 也 exit 3；
+#      给了才把该项从计划里剔除（跳过）。任何 exit 3 都在**任何写入之前**退出。
 #      ⚠ #1197 硬需求：旧布局残留的 D8 期目录（内含 work/）会被 workspaceExists() 当成真实工位。
-#      脚本把这类"目标已存在"（包括两个迁移源撞到同一个目标）单独成清单报出，非零退出，
-#      除非 --allow-existing；绝不静默跳过。
+#      脚本把这类"目标已存在"单独成清单报出，非零退出，除非 --allow-existing；绝不静默跳过。
 #   4. 保属主与权限：mv 天然保；cp -a 保 mode/owner/时间戳；用户空间目录口径 0770（落盘值，见 materializer），
 #      脚本不顺手 chmod -R，也不改属主（要 root 才保得住原 uid/gid）。
+#   5. 源 B 再叠一层判据：目录还要「看起来像工位」（至少含 home/projects/cache 之一，
+#      见 looks_like_workstation_dir）；只有名字像 fde-* 但没工位结构的只跳过、绝不搬。
 #
 # 本脚本不在切片 CI 里执行（宿主迁移需 root）；CI 只做 bash -n + --self-test + --map-name。
 
@@ -54,9 +67,16 @@ readonly DST_ARTIFACTS='/docker/fde-station/portal/artifacts'
 
 DRY_RUN=1
 ALLOW_EXISTING=0
-# 撞名清单收集
-COLLISIONS=()
-# 本次已计划/已落盘的目标登记（key = "<类别>|<目标路径>" -> 源路径）：跨源撞名判定用
+# 计划数组（阶段一填，阶段二用）
+PLAN_SRC=()
+PLAN_DST=()
+PLAN_LABEL=()
+# 撞名分类清单（两阶段的闸门就只看这两份）
+CROSS_COLLISIONS=()   # 跨源撞名：永远 exit 3，--allow-existing 不放行
+EXISTING_COLLISIONS=() # 目标已存在：未给 --allow-existing 则 exit 3；给了则剔除（跳过）
+# 源 B 名字像 fde-* 但不像工位的目录（只列出，不搬）
+SKIPPED_NOT_WORKSTATION=()
+# 本次已计划的目标登记（key = "<类别>|<目标路径>" -> 源路径）：跨源撞名判定用
 # （/srv/erix/users/alice 与 /docker/fde-alice 都映射到 /docker/fde-station/users/alice）
 declare -A SEEN_TARGET_SRC=()
 LAST_CONFLICT_SRC=''
@@ -107,6 +127,16 @@ map_legacy_docker_userspace_name() {
   fi
   bare="${name#"$SRC_LEGACY_USERS_PREFIX"}"
   map_userspace_name "$bare"
+}
+
+# 纯函数：源 B 的目录是否「看起来像工位」。
+# 只看目录结构：至少有 home / projects / cache 三者之一才返回 0。
+# 只看名字太宽：/docker 下任何 fde-* （含别的项目的 fde-station-* 之类）都会被当成工位迁走。
+looks_like_workstation_dir() {
+  local dir="${1-}"
+  [ -d "$dir" ] || return 1
+  [ -e "$dir/home" ] || [ -e "$dir/projects" ] || [ -e "$dir/cache" ] || return 1
+  return 0
 }
 
 # 登记本次已计划/已落盘的目标（跨源撞名判定）：返回 0 = 新目标（已登记），返回 1 = 已被另一个源占用。
@@ -219,26 +249,36 @@ move_one() {
   COUNT_CREATED=$((COUNT_CREATED + 1))
 }
 
-# 用户空间目录迁移：把一个源目录（src）迁到 /docker/fde-station/users/<name>。
+# 登记一条计划项（阶段一）：跨源撞名 / 目标已存在 ⇒ 只登记撞名并返回 1（不进计划）。
+# 返回 0 = 已进计划（PLAN_SRC/PLAN_DST/PLAN_LABEL 各追加一条）。只读，不写盘。
+plan_add() {
+  local kind="$1" src="$2" dst="$3" label="$4"
+  if ! claim_target "$kind" "$dst" "$src"; then
+    CROSS_COLLISIONS+=("$dst  <-  ${src}（跨源撞名：与 ${LAST_CONFLICT_SRC} 映射到同一目标）")
+    return 1
+  fi
+  if [ -e "$dst" ]; then
+    EXISTING_COLLISIONS+=("$dst  <-  ${src}")
+    return 1
+  fi
+  PLAN_SRC+=("$src")
+  PLAN_DST+=("$dst")
+  PLAN_LABEL+=("$label")
+  return 0
+}
+
+# 用户空间目录入计划：把一个源目录（src）规划到 /docker/fde-station/users/<name>。
 # 两个源（/srv/erix 与 /docker/fde-*）都走这里，跨源撞名靠 claim_target 登记。
-migrate_userspace_entry() {
+plan_userspace_entry() {
   local src="$1" name="$2" dst
   dst="$(map_userspace_name "$name")"   # 非法名会 return 4 -> set -e 触发；已在上层过滤
   COUNT_PLAN_USERS=$((COUNT_PLAN_USERS + 1))
-  if ! claim_target users "$dst" "$src"; then
-    COLLISIONS+=("$dst  <-  ${src}（与同目标的 ${LAST_CONFLICT_SRC} 撞名：两个迁移源映射到同一目标）")
-    return 0
-  fi
-  if [ -e "$dst" ]; then
-    COLLISIONS+=("$dst  <-  ${src}")
-    return 0
-  fi
-  move_one "$src" "$dst" "userspace/${name}"
+  plan_add users "$src" "$dst" "userspace/${name}" || true
 }
 
-# artifacts 内容迁移：src_root/* -> /docker/fde-station/portal/artifacts/*
+# artifacts 内容入计划：src_root/* -> /docker/fde-station/portal/artifacts/*
 # 两个源都跑（/srv/erix/artifacts 与 /docker/station-portal/artifacts）；跨源撞名同样靠 claim_target。
-migrate_artifacts_from() {
+plan_artifacts_from() {
   local src_root="$1"
   [ -d "$src_root" ] || { log "(源 artifacts 目录不存在，跳过：$src_root)"; return 0; }
   log "artifacts：$src_root/*  ->  $DST_ARTIFACTS/"
@@ -249,20 +289,7 @@ migrate_artifacts_from() {
     name="$(basename "$path")"
     COUNT_PLAN_ARTIFACTS=$((COUNT_PLAN_ARTIFACTS + 1))
     dst="$(map_artifact_name "$name")"
-    if ! claim_target artifacts "$dst" "$path"; then
-      COLLISIONS+=("$dst  <-  $path（与同目标的 ${LAST_CONFLICT_SRC} 撞名：两个迁移源映射到同一目标）")
-      continue
-    fi
-    if [ -e "$dst" ]; then
-      COLLISIONS+=("$dst  <-  $path")
-      continue
-    fi
-    if [ "$DRY_RUN" = "1" ]; then
-      log "  [dry-run] artifacts 条目  $path -> $dst"
-    else
-      [ -d "$DST_ARTIFACTS" ] || mkdir -p "$DST_ARTIFACTS"
-      move_one "$path" "$dst" "artifact/${name}"
-    fi
+    plan_add artifacts "$path" "$dst" "artifact/${name}" || true
   done
 }
 
@@ -296,28 +323,31 @@ report_target_only_dirs() {
   fi
 }
 
-plan_and_run() {
-  log "#1197 用户空间迁移（$([ "$DRY_RUN" = 1 ] && echo DRY-RUN || echo EXECUTE)，allow-existing=$ALLOW_EXISTING）"
-  log "源（两个，并列迁移）："
-  log "  A) $SRC_USERS_ROOT/<fde>（/srv 旧布局）  ->  $DST_USERS_ROOT/<fde>"
-  log "  B) $SRC_LEGACY_DOCKER_ROOT/${SRC_LEGACY_USERS_PREFIX}<fde>（#1197 布局）  ->  $DST_USERS_ROOT/<fde>（剥掉 ${SRC_LEGACY_USERS_PREFIX} 前缀）"
-  log "artifacts 源：$SRC_ARTIFACTS/* 与 $SRC_LEGACY_ARTIFACTS/*  ->  $DST_ARTIFACTS/"
-  log "（/docker/station-db 与 /docker/station-edge/{dynamic,firewall} 不由本脚本搬：见 deploy/README 的 #1197 升级节）"
-  report_target_only_dirs "$DST_USERS_ROOT" "$SRC_USERS_ROOT" "$SRC_LEGACY_DOCKER_ROOT"
+# 闸门（纯逻辑，可单测）：0 = 可继续；3 = 应在任何写入之前拒绝。
+# 跨源撞名永远拒（--allow-existing 不放行）；目标已存在仅在没给 --allow-existing 时拒。
+plan_gate_rc() {
+  if [ "${#CROSS_COLLISIONS[@]}" -gt 0 ]; then return 3; fi
+  if [ "${#EXISTING_COLLISIONS[@]}" -gt 0 ] && [ "$ALLOW_EXISTING" != "1" ]; then return 3; fi
+  return 0
+}
 
+# --- 阶段一：全量只读计划（扫完两个源，不写盘）-------------------------------------
+build_plan() {
   local name path
   # 源 A：/srv/erix/users/<fde>
   if [ -d "$SRC_USERS_ROOT" ]; then
     enum_children "$SRC_USERS_ROOT"
     for path in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
       name="$(basename "$path")"
-      migrate_userspace_entry "$path" "$name"
+      plan_userspace_entry "$path" "$name"
     done
   else
     log "(源 A 用户空间根不存在，跳过：$SRC_USERS_ROOT)"
   fi
 
-  # 源 B：#1197 布局 /docker/fde-<fde>（剥 fde- 前缀）；其余子目录（station-*、fde-station）不是工位，跳过
+  # 源 B：#1197 布局 /docker/fde-<fde>（剥 fde- 前缀）
+  # 名字要对（fde-<name>，fde-station 除外）**且**看起来像工位（home/projects/cache 至少一个）；
+  # 其余（station-*、fde-station、名字像但没工位结构的）都不搬。
   if [ -d "$SRC_LEGACY_DOCKER_ROOT" ]; then
     enum_children "$SRC_LEGACY_DOCKER_ROOT" -type d
     for path in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
@@ -325,32 +355,110 @@ plan_and_run() {
       if ! map_legacy_docker_userspace_name "$name" >/dev/null 2>&1; then
         continue
       fi
-      migrate_userspace_entry "$path" "${name#"$SRC_LEGACY_USERS_PREFIX"}"
+      if ! looks_like_workstation_dir "$path"; then
+        SKIPPED_NOT_WORKSTATION+=("$path")
+        continue
+      fi
+      plan_userspace_entry "$path" "${name#"$SRC_LEGACY_USERS_PREFIX"}"
     done
   else
     log "(源 B #1197 布局根不存在，跳过：$SRC_LEGACY_DOCKER_ROOT)"
   fi
 
-  migrate_artifacts_from "$SRC_ARTIFACTS"
-  migrate_artifacts_from "$SRC_LEGACY_ARTIFACTS"
+  plan_artifacts_from "$SRC_ARTIFACTS"
+  plan_artifacts_from "$SRC_LEGACY_ARTIFACTS"
+}
 
-  # 汇总 + 撞名处置
+# 打印计划：dry-run 下由 move_one 打 [dry-run] 行（不写盘）；execute 下先报计划供审阅。
+print_plan() {
+  if [ "${#PLAN_SRC[@]}" = "0" ]; then log "  本次无待执行项。"; return 0; fi
+  local i
+  for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+    if [ "$DRY_RUN" = "1" ]; then
+      move_one "${PLAN_SRC[$i]}" "${PLAN_DST[$i]}" "${PLAN_LABEL[$i]}"
+    else
+      log "  [计划] ${PLAN_SRC[$i]} -> ${PLAN_DST[$i]}  (${PLAN_LABEL[$i]})"
+    fi
+  done
+}
+
+# --- 阶段二：只有 --execute 才按计划落盘 -------------------------------------------
+run_plan() {
+  local i
+  for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+    move_one "${PLAN_SRC[$i]}" "${PLAN_DST[$i]}" "${PLAN_LABEL[$i]}"
+  done
+}
+
+plan_and_run() {
+  log "#1197 用户空间迁移（$([ "$DRY_RUN" = 1 ] && echo DRY-RUN || echo EXECUTE)，allow-existing=$ALLOW_EXISTING）"
+  log "源（两个，并列迁移）："
+  log "  A) $SRC_USERS_ROOT/<fde>（/srv 旧布局）  ->  $DST_USERS_ROOT/<fde>"
+  log "  B) $SRC_LEGACY_DOCKER_ROOT/${SRC_LEGACY_USERS_PREFIX}<fde>（#1197 布局，且看起来像工位）  ->  $DST_USERS_ROOT/<fde>（剥掉 ${SRC_LEGACY_USERS_PREFIX} 前缀）"
+  log "artifacts 源：$SRC_ARTIFACTS/* 与 $SRC_LEGACY_ARTIFACTS/*  ->  $DST_ARTIFACTS/"
+  log "（/docker/station-db 与 /docker/station-edge/{dynamic,firewall} 不由本脚本搬：见 deploy/README 的 #1197 升级节）"
+  report_target_only_dirs "$DST_USERS_ROOT" "$SRC_USERS_ROOT" "$SRC_LEGACY_DOCKER_ROOT"
+
   log ""
-  log "清单：用户空间 $COUNT_PLAN_USERS 条 + artifacts $COUNT_PLAN_ARTIFACTS 条；本次落盘 $COUNT_CREATED 条（$([ "$DRY_RUN" = 1 ] && echo "DRY-RUN，一条都没落" || echo "已执行")）。"
-  if [ "${#COLLISIONS[@]}" -gt 0 ]; then
+  log "— 阶段一：全量只读计划（不写盘）—"
+  build_plan
+
+  log ""
+  log "计划（待执行 ${#PLAN_SRC[@]} 条）："
+  print_plan
+
+  if [ "${#SKIPPED_NOT_WORKSTATION[@]}" -gt 0 ]; then
     log ""
-    log "⚠ 撞名（目标已存在 / 两个迁移源指向同一目标）共 ${#COLLISIONS[@]} 条——这些默认**不迁、不覆盖**："
-    local c
-    for c in "${COLLISIONS[@]}"; do log "  - $c"; done
+    log "跳过（不像工位：缺 home/projects/cache）共 ${#SKIPPED_NOT_WORKSTATION[@]} 条："
+    log "  （\`fde-\` 是约定保留给工位的前缀；这些目录不满足工位结构，脚本不搬）"
+    local s
+    for s in "${SKIPPED_NOT_WORKSTATION[@]}"; do log "  - $s"; done
+  fi
+
+  log ""
+  log "清单：扫描到用户空间 $COUNT_PLAN_USERS 条 + artifacts $COUNT_PLAN_ARTIFACTS 条；待执行 ${#PLAN_SRC[@]} 条。"
+
+  local c
+  if [ "${#CROSS_COLLISIONS[@]}" -gt 0 ]; then
+    log ""
+    log "⚠ 跨源撞名（两个不同源指向同一目标）共 ${#CROSS_COLLISIONS[@]} 条——**永远拒绝**（--allow-existing 不放行，先人工挪开一份再跑）："
+    for c in "${CROSS_COLLISIONS[@]}"; do log "  - $c"; done
+  fi
+  if [ "${#EXISTING_COLLISIONS[@]}" -gt 0 ]; then
+    log ""
+    if [ "$ALLOW_EXISTING" = "1" ]; then
+      log "⚠ 目标已存在共 ${#EXISTING_COLLISIONS[@]} 条——已按 --allow-existing 从计划里剔除（跳过）："
+    else
+      log "⚠ 目标已存在共 ${#EXISTING_COLLISIONS[@]} 条——默认不迁、不覆盖（加 --allow-existing 才跳过继续）："
+    fi
+    for c in "${EXISTING_COLLISIONS[@]}"; do log "  - $c"; done
+  fi
+  if [ "${#CROSS_COLLISIONS[@]}" -gt 0 ] || [ "${#EXISTING_COLLISIONS[@]}" -gt 0 ]; then
     log ""
     log "  注意：旧布局残留的 D8 期目录（内含 work/）在新形态下会被 workspaceExists() 当成真实工位；"
     log "  名字撞车但来源不同的，请人工核对后处理。"
-    if [ "$ALLOW_EXISTING" != "1" ]; then
-      log ""
-      log "拒绝继续（不加 --allow-existing 不会迁这些撞名项）。"
-      exit 3
-    fi
   fi
+
+  # 闸门：任何 exit 3 都在**任何写入之前**退出（dry-run 与 --execute 同）。
+  local gate=0
+  plan_gate_rc || gate=$?
+  if [ "$gate" != "0" ]; then
+    log ""
+    log "拒绝继续：任何写入之前退出（exit $gate）。"
+    exit "$gate"
+  fi
+
+  # --- 阶段二：只有 --execute 才按计划落盘 ---
+  if [ "$DRY_RUN" = "1" ]; then
+    log ""
+    log "DRY-RUN：未写盘（以上为完整计划）。"
+    return 0
+  fi
+  log ""
+  log "— 阶段二：按计划落盘 —"
+  run_plan
+  log ""
+  log "完成：本次落盘 $COUNT_CREATED 条。"
 }
 
 self_test() {
@@ -453,6 +561,61 @@ self_test() {
     *"$tmp/rep/dst/alice"*) echo "  ok: 目标有、源无的目录仍会被列出（仅提示）" ;;
     *) echo "  FAIL: 目标有、源无的目录没被列出"; fail=1 ;;
   esac
+
+  # 源 B 判据：看起来像工位（至少含 home / projects / cache 之一）
+  mkdir -p "$tmp/ws/home"
+  looks_like_workstation_dir "$tmp/ws" && echo "  ok: 含 home 的目录判像工位" || { echo "  FAIL: 含 home 没被判像工位"; fail=1; }
+  mkdir -p "$tmp/notws/work"
+  looks_like_workstation_dir "$tmp/notws" && { echo "  FAIL: 只有 work/ 却被判像工位"; fail=1; } || echo "  ok: 只有 work/ 的目录判不像工位"
+  mkdir -p "$tmp/ws2/projects"
+  looks_like_workstation_dir "$tmp/ws2" && echo "  ok: 含 projects 的目录判像工位" || { echo "  FAIL: 含 projects 没被判像工位"; fail=1; }
+  mkdir -p "$tmp/ws3/cache"
+  looks_like_workstation_dir "$tmp/ws3" && echo "  ok: 含 cache 的目录判像工位" || { echo "  FAIL: 含 cache 没被判像工位"; fail=1; }
+
+  # 计划层（两阶段）：撞名不产生待执行项，且闸门在任何写入之前返回非零
+  # a) 跨源撞名：永远 exit 3，--allow-existing 也不放行
+  mkdir -p "$tmp/plan/srca/users/alice" "$tmp/plan/srcb/users/alice" "$tmp/plan/dst/users"
+  PLAN_SRC=(); PLAN_DST=(); PLAN_LABEL=()
+  CROSS_COLLISIONS=(); EXISTING_COLLISIONS=(); SEEN_TARGET_SRC=()
+  plan_add users "$tmp/plan/srca/users/alice" "$tmp/plan/dst/users/alice" "userspace/alice" \
+    && echo "  ok: 计划层收第一条" || { echo "  FAIL: plan_add 第一条就被拒"; fail=1; }
+  if plan_add users "$tmp/plan/srcb/users/alice" "$tmp/plan/dst/users/alice" "userspace/alice"; then
+    echo "  FAIL: 跨源撞名仍被加进计划"; fail=1
+  else
+    [ "${#PLAN_SRC[@]}" = "1" ] && echo "  ok: 跨源撞名不进计划（待执行项只有 1 条）" \
+      || { echo "  FAIL: 跨源撞名污染了计划数组"; fail=1; }
+  fi
+  [ "${#CROSS_COLLISIONS[@]}" = "1" ] && echo "  ok: 跨源撞名被登记" || { echo "  FAIL: 跨源撞名没登记"; fail=1; }
+  ALLOW_EXISTING=1
+  if plan_gate_rc; then
+    echo "  FAIL: 有跨源撞名却过了闸门（--allow-existing 不应放行）"; fail=1
+  else
+    eq "$?" "3" "跨源撞名：闸门 rc=3（--allow-existing=1 也不放行）"
+  fi
+  ALLOW_EXISTING=0
+  if plan_gate_rc; then
+    echo "  FAIL: 有跨源撞名却过了闸门"; fail=1
+  else
+    eq "$?" "3" "跨源撞名：闸门 rc=3（默认）"
+  fi
+
+  # b) 目标已存在：未给 --allow-existing ⇒ 闸门 3；给了 ⇒ 该项从计划里剔除，闸门放行
+  mkdir -p "$tmp/plan/dst2/users/bob"
+  PLAN_SRC=(); PLAN_DST=(); PLAN_LABEL=()
+  CROSS_COLLISIONS=(); EXISTING_COLLISIONS=(); SEEN_TARGET_SRC=()
+  ALLOW_EXISTING=0
+  plan_add users "$tmp/plan/srcb/users/bob" "$tmp/plan/dst2/users/bob" "userspace/bob" || true
+  [ "${#EXISTING_COLLISIONS[@]}" = "1" ] && [ "${#PLAN_SRC[@]}" = "0" ] \
+    && echo "  ok: 目标已存在不进计划" || { echo "  FAIL: 目标已存在处置不对"; fail=1; }
+  if plan_gate_rc; then
+    echo "  FAIL: 目标已存在未给 --allow-existing 却过了闸门"; fail=1
+  else
+    eq "$?" "3" "目标已存在：闸门 rc=3（未给 --allow-existing）"
+  fi
+  ALLOW_EXISTING=1
+  plan_gate_rc && echo "  ok: --allow-existing 下已存在项被剔除后闸门放行" \
+    || { echo "  FAIL: --allow-existing 仍被闸门拒"; fail=1; }
+  ALLOW_EXISTING=0
 
   if [ "$fail" = "0" ]; then echo "self-test PASS"; return 0; else echo "self-test FAIL"; return 1; fi
 }
