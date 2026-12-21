@@ -145,13 +145,31 @@ async function onIdentifySubmit() {
   }
 }
 
-/** 「换账号」：store 完整复位（回 identify），并清掉视图里的口令/码输入。 */
-function onChangeAccount() {
-  auth.resetAll();
+/** 清掉视图里的口令/码输入（登录名 `login` 不动：人正在识别步打字，或者刚被回退到识别步）。 */
+function clearFactorInputs() {
   password.value = '';
   code.value = '';
   emailCode.value = '';
 }
+
+/** 「换账号」：store 完整复位（回 identify），并清掉视图里的口令/码输入。 */
+function onChangeAccount() {
+  auth.resetAll();
+  clearFactorInputs();
+}
+
+/**
+ * #1220 评审返修：**任何**路径回到识别步（不只「换账号」——`pending_expired` / 会话过期 / 登录成功都走
+ * `resetAll()`）都要把口令/验证码从内存里清掉。否则回 identify 再重新 preflight 进 methods 时，
+ * 上一个人（或上一轮）的旧验证码会原样回到输入框里——那是别人的凭证痕迹。
+ * 只在 stage 真的发生迁移（methods → identify）时清：进屏时 stage 本就是 identify，不能白清一次。
+ */
+watch(
+  () => auth.stage,
+  (stage, previous) => {
+    if (stage === 'identify' && previous === 'methods') clearFactorInputs();
+  },
+);
 
 /** 把光标交给第一个还缺的因素（没得聚焦就什么都不做）。 */
 async function focusFirstMissing(): Promise<void> {

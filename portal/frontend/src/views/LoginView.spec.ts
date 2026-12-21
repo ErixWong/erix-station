@@ -380,6 +380,44 @@ describe('#1220 缺项提示与聚焦 / 口令块锁住', () => {
     expect(wrapper.find('[data-test="login-still-required"]').exists()).toBe(false);
     expect(wrapper.find('[role="alert"]').text()).toBe(zhCN.errors.pendingExpired);
   });
+
+  // #1220 评审返修：`pending_expired` 回 identify 后，视图里的口令/验证码不能留在内存里——
+  // 否则重新 preflight 进 methods 时旧验证码会原样回填（别人的凭证痕迹）。
+  it('pending_expired 复位后重新进 methods：口令/验证码输入都是空的（不回填上一轮的码）', async () => {
+    vi.stubGlobal('fetch', loginFetch((url) => {
+      if (url.includes('/api/auth/login/preflight')) {
+        return jsonResponse(200, { required: ['password', 'email_code', 'totp'], email_code_ttl_seconds: 600 });
+      }
+      if (url.includes('/api/auth/login/totp')) {
+        return jsonResponse(401, { error: { code: 'pending_expired', message: 'pending 已过期' } });
+      }
+      if (url.includes('/api/auth/login/email-code')) {
+        return jsonResponse(401, { error: { code: 'pending_expired', message: 'pending 已过期' } });
+      }
+      return jsonResponse(200, {
+        status: 'pending', pending_token: 'ptok', expires_in: 300,
+        required: ['password', 'email_code', 'totp'], verified: ['password'],
+        email_code_ttl_seconds: 600,
+      });
+    }));
+    const { wrapper, auth } = await mountLogin();
+    await goToMethods(wrapper);
+    await wrapper.find('#loginPass').setValue('secret');
+    await wrapper.find('#emailCode').setValue('246810');
+    await wrapper.find('#totpCode').setValue('123456');
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    // ① pending_expired ⇒ 回 identify（登录名留着：人不用重打）。
+    expect(auth.stage).toBe('identify');
+    expect((wrapper.find('#loginName').element as HTMLInputElement).value).toBe('alice');
+    // ② 重新 preflight 进 methods：三个输入框里的值都是空的（不只断言输入框存在）。
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(auth.stage).toBe('methods');
+    expect((wrapper.find('#loginPass').element as HTMLInputElement).value).toBe('');
+    expect((wrapper.find('#emailCode').element as HTMLInputElement).value).toBe('');
+    expect((wrapper.find('#totpCode').element as HTMLInputElement).value).toBe('');
+  });
 });
 
 describe('#1220 换账号（resetAll）', () => {
