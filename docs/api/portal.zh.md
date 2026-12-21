@@ -506,9 +506,9 @@
 | 重发冷却 | 60s | `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` |
 | 单 `pending_token` 最多重发 | 3 次 | `EMAIL_CODE_MAX_RESENDS` |
 
-- **邮件本身是双语的**（2026-11-10 用户要求）：主题 `FDE Station 登录验证码 / Sign-in verification code`，
-  正文中文一行 + 英文一行（两种语言各写一次同一个码与同一个有效期），末尾两句安全提示同样双语。
-  理由：收件人未必读得懂中文，而验证码邮件是登录的**唯一**凭据来源——看不懂就等于收不到。
+- **邮件本身是单语的**（issue #1031 第 1 片**推翻** 2026-11-10 的「验证码邮件请使用双语」要求）：一封只写**一种**语言——
+  `emailCodeMessage(code, ttlSeconds, locale)`（`portal/src/http.js`）从 `EMAIL_CODE_TEMPLATES`（`zh-CN` / `en`）里取一套完整模板，不中英混排（`zh-CN` 里一个英文句子都没有，`en` 里一个汉字都没有）。
+  取哪一种：**账号 `locale` 优先**（`resolveMailLocale({ userLocale, req })`，`portal/src/locale.js`）——设过就以账号为准（跨设备一致）；只有从没设过（`NULL` / 空串）才谈判请求（`Accept-Language` / `locale` cookie），最终落回 `DEFAULT_LOCALE`。账号上是「非空但不支持的值」（如 `fr`）算**设错了**、不算没设过 ⇒ 直接落回默认，不拿请求头顶替。
   有效期分钟数由 `EMAIL_CODE_TTL_SECONDS` 现算（默认 600s ⇒ 10 分钟），正文与响应字段 `email_code_ttl_seconds` 同源。
 - **只存 `sha256(码)`**（`login_email_codes.code_hash`），绝不存明文；成功校验是一条原子 `UPDATE … WHERE consumed_at IS NULL AND expires_at > now AND code_hash = $h AND attempts < max_attempts … RETURNING id` ⇒ 并发/重放至多一次成功。
 - **码错不烧 `pending_token`**：只把该码的 `attempts + 1`（达到上限时同时作废该码），用户还能接着试/重发；`pending_token` 本身只在成功时被消费。
@@ -541,7 +541,6 @@
 | action | 时机 | `details` |
 |---|---|---|
 | `auth.email_code_sent` | 码发出去了 | `{login, email_hint, code_hash_prefix, expires_at, resend_count?, at}`——`code_hash_prefix` 是 `sha256(码)` 的**前 12 位**；**绝无明文码** |
-| `auth.email_code_reused` | 窗口内重复口令步（#737）：同账号已有未消费且未过期的码 ⇒ **不发信**，把那枚码挂到新建 pending（插新行 + 废旧行） | `{login, email_hint, code_hash_prefix, reused_from_code_id, expires_at, at}`——`code_hash_prefix` 与 `sent` 那行同源（本来就是同一枚码）；`reused_from_code_id` 指向被作废的旧行；**绝无明文码**。复用**不写** `auth.email_code_sent`（写了是假账），也不占 `email:<ip>` 发信限流 |
 | `auth.email_code_failed` | 发信失败（§2.3b 的首次发信 / 重发）。**§2.2 第一步不发信，也一条发信审计都不写**（它什么都没试，写失败审计是假账）；§2.2 的 `503 email_channel_unavailable` 是通道事实，同样不写发信审计 | `{login, reason, at}`——`reason` 是 SMTP 错误的摘要（不含正文/口令） |
 | `auth.email_code_verified` | 验证码校验通过 | `{login, method, at}`，`method` **恒为 `email_code`**——#449 的 `email_code_alt`（「该账号也有 TOTP，却取了弱的那条」）随二选一模型在 issue #1214 退场。会建会话的那次登录另外还写一条 `auth.login_success`（两条审计成对） |
 | `auth.email_code_invalid` | ——**不写** | 码错不落审计：这是可重试的日常动作，写了只会被爆破尝试刷成噪声；失败次数由限流器持有 |
@@ -577,6 +576,7 @@
 | `resend_after` | 下一次允许重发的冷却秒数（`EMAIL_CODE_RESEND_COOLDOWN_SECONDS`） |
 | `email_code_ttl_seconds` | 与 `expires_in` **同值**，只是名字与 §2.2 两个登录响应统一：登录页的「验证码 N 分钟内有效」只认这一个字段名，不必按端点分两套读法 |
 
+- **发码前的三个前置闸（#1219 片 3a）**：连冷却都不看之前先跑三条，**三条全成立**才能发：① `pending_token` 有效**且**账号还在、还 active（否则 `401 pending_expired`）；② **策略版本一致**，即 `login_pending.auth_policy_epoch = users.auth_policy_epoch`（管理员在这次登录走到一半时改了这个账号的**有效因素集合** ⇒ 那一半登录是被旧策略判过的，不许靠重发续命 ⇒ `401 pending_expired`）；③ **当刻的有效因素集合含 `email_code`**（`requiredFactors(...)`，与登录侧同一纯函数：`mailOtpEnabled && 有邮箱`）。本端点**永不再回 `409 email_not_registered`**（该码已随 #1219 片 3a 删掉）：「账号没登邮箱」不是重发能处的状态——没邮箱的账号 `email_code` 从来不在 `required` 里，它落在 ③ 上回 `400 validation_failed`。
 - **重发必须换新码并作废旧码**：先发信、成功后才插新行（`resend_count = 上一条 + 1`），再把同一 `pending_token` 下其余未消费行 `consumed_at = now`。校验只认「最新一条未消费」，所以旧码从这一刻起必然被拒。**发信失败时既不插新码、也不作废旧码**（用户手上的旧码仍然有效，且可立刻再试）。
 - **按 IP 计发信频率**（`email:<ip>`，默认 20 次 / 15 分钟窗口，与 §2.3a 的初次发信**共用同一把闸**）：被当成邮件放大器时最先撞这条。
 - **该 `pending_token` 下一条码行都没有 ⇒ 当「首次发信的重试」处理**：不查冷却、`resend_count` 从 0 起算，直接发新码（这是 §2.2 的 `503 email_send_failed` 之后「点重试」能立刻成功的机制）。`pending_token` 的有效性仍由 `findPendingUser` 判（无效 ⇒ `401 pending_expired`）。
@@ -586,8 +586,8 @@
 
 | HTTP | code | 场景 |
 |---|---|---|
-| 400 | `validation_failed` | `pending_token` 缺失 |
-| 401 | `pending_expired` | `pending_token` 过期/不存在/已消费 |
+| 400 | `validation_failed` | ① `pending_token` 缺失；② **当刻有效因素集合不含 `email_code`**（这次登录不需要邮箱验证码——比如管理员关了这个账号的邮件验证码、清掉了邮箱，或把合取降到只剩口令）。**不新增错误码**：解法是重走第一步，而不是再发一封信 |
+| 401 | `pending_expired` | `pending_token` 过期/不存在/已消费；**还包括：账号没了或已停用，或策略版本对不上**（`login_pending.auth_policy_epoch ≠ users.auth_policy_epoch`，#1219 片 3a）——这枚 pending 是被旧策略判过的 ⇒ 重发不能给它续命，请重走第一步 |
 | 429 | `rate_limited` | ① 冷却中（`Retry-After` = 剩余冷却秒数）；② 重发次数用尽（`Retry-After` 仍给出，但解法是重走第一步）；③ 按 IP 的发信频率超限（20 次 / 15 分钟，与初次发信共用） |
 | 503 | `email_send_failed` | SMTP 发不出去（`retryable: true`，可原样再试） |
 
@@ -6588,7 +6588,7 @@ Accepts one or more of `display_name` (trimmed; blank falls back to `login`), `e
 
 **`internet_access_enabled`（#1163 Milestone A，issue #1163）**：按用户的「外网访问」开关 = `users.internet_access_enabled`（迁移 `0060`，`boolean NOT NULL DEFAULT true`）。`true` = 允许该用户访问外网（= **今天的现状**）；`false` = 只允许内网，**由平台宿主防火墙按该用户的 FDE 子网执行**：portal reconciler 生成 `rules.v4`，宿主 `deploy/firewall/` 的 systemd 单元应用（前提是宿主已装该单元，见 `deploy/firewall/README.md`）；翻成受限即立即断开既有出站连接。非布尔（`'true'` / `1` / `null`）⇒ `400 validation_failed` + `details.field: "internet_access_enabled"`。**只能在这里改**：`POST /api/admin/users`（开户）**不接受**该入参，新建一律吃默认值 `true`（与 `file_upload_enabled` 同一口径：开户是批量/脚本路径）。⚠ **重新开户 = 回到默认值**：同名 `disabled` 行被重新激活时（§12 `POST /api/admin/users` 的 UPDATE 分支）本列**显式置回 `true`**——权限不跨任期继承（与 `file_upload_enabled` 的显式清零同一理由，只因本列默认值是 `true` 而方向相反）。服务端发的 user DTO 里这一键恒为布尔；管理台按 `=== true` 渲染（两态：缺键读成「未勾」= 只允许内网，是宁紧勿松的保守读法——不像 `file_upload_enabled`，那里的缺键必须可见地停在「未知」，因为它的 403 闸门要区分「未知」与「已关闭」）。
 
-**三个登录认证开关与 `auth_policy_epoch`（#1214）**：`password_login_enabled` / `mail_otp_enabled` / `totp_login_enabled` 就是 §2.2 的三个合取登录认证方式。写侧校验：非布尔 ⇒ `400 validation_failed` + `details.field`；**有效因素集为空**（三项全关，或剩下的都不可用）⇒ `400 validation_failed`；`mail_otp_enabled=true` 但没邮箱 ⇒ `400 validation_failed`；`must_change_password=true` 时把 `password_login_enabled` 关掉 ⇒ `400 validation_failed`（这种账号自己没有口令，关掉就彻底登不进）。三个值**真的变了**时，同事务 `users.auth_policy_epoch + 1`——它**不** bump `auth_epoch`，也**不**吊销已签发的会话（已登录的人不受影响）；它做的是让进行中的 pending 在下一步被 `401 pending_expired` 拒掉（§2.3 / §2.3a）。用户 DTO 带 `password_login_enabled`。`POST /api/admin/users/:id/reset-password` 同事务置 `password_login_enabled = true` 并 `auth_policy_epoch + 1`。**TOTP 绑定 / 重置（`totp-enroll` / `totp-reset`，即任何改动 `totp_secret` 的操作）也同语句 `auth_policy_epoch + 1`**——它们同样在改有效因素集合；不 bump 就会留下一条竞态：纯口令账号已算出 `required = ['password']` 进入直通路径，管理员这时完成绑定（会话被吊销但策略版本未变）⇒ `createSession` 的条件插入照样命中 ⇒ 签出一枚绕过新生效 TOTP 要求的会话。管理台用户编辑页的 tab 名是**「登录认证方式」**（原「二次验证」），三个勾选框，并写着「勾选的每一项都必须通过」。
+**三个登录认证开关与 `auth_policy_epoch`（#1214）**：`password_login_enabled` / `mail_otp_enabled` / `totp_login_enabled` 就是 §2.2 的三个合取登录认证方式。写侧校验：非布尔 ⇒ `400 validation_failed` + `details.field`；**有效因素集为空**（三项全关，或剩下的都不可用）⇒ `400 validation_failed`；`mail_otp_enabled=true` 但没邮箱 ⇒ `400 validation_failed`；`must_change_password=true` 时把 `password_login_enabled` 关掉 ⇒ `400 validation_failed`（这种账号自己没有口令，关掉就彻底登不进）。**有效因素集合**变了（成员集合不同，或 `email_code` 在前后**任一侧**有效时邮箱身份变了）时，同事务 `users.auth_policy_epoch + 1`（#1219 片 3a-2：前后各用与登录侧**同一纯函数** `requiredFactors(...)` 算一次、按内容比；写回同值或只改 `display_name` 这类别的字段 ⇒ 集合不变 ⇒ 不 bump）——它**不** bump `auth_epoch`，也**不**吊销已签发的会话（已登录的人不受影响）；它做的是让进行中的 pending 在下一步被 `401 pending_expired` 拒掉（§2.3 / §2.3a）。用户 DTO 带 `password_login_enabled`。`POST /api/admin/users/:id/reset-password` 同事务置 `password_login_enabled = true` 并 `auth_policy_epoch + 1`。**TOTP 绑定 / 重置（`totp-enroll` / `totp-reset`，即任何改动 `totp_secret` 的操作）也同语句 `auth_policy_epoch + 1`**——那是**无条件保守 bump**（可能改变有效因素集合；那条 SQL 没去判本行开关，直接裸推版本）；不 bump 就会留下一条竞态：纯口令账号已算出 `required = ['password']` 进入直通路径，管理员这时完成绑定（会话被吊销但策略版本未变）⇒ `createSession` 的条件插入照样命中 ⇒ 签出一枚绕过新生效 TOTP 要求的会话。管理台用户编辑页的 tab 名是**「登录认证方式」**（原「二次验证」），三个勾选框，并写着「勾选的每一项都必须通过」。
 
 ### `DELETE /api/admin/users/:id`
 
