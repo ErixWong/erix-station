@@ -268,11 +268,11 @@ async function gather() {
       probe.loginBody = login.json;
       probe.cookies = login.cookies;
       if (login.status !== 200 || login.cookies.length === 0) {
-        // 口令不对/已轮换、开了第二因素（pending_token / email_code_required）、限流
+        // 口令不对/已轮换、要求多因素（200 带 pending_token / status=pending）、限流
         // ⇒ 都是环境形状，不是产品坏了：留成 skip，不硬失败。
         const code = login.json?.error?.code;
         const why = `admin 登录没拿到会话 cookie（HTTP ${login.status}${code ? ` ${code}` : ''}`
-          + `${login.json?.pending_token ? '，响应带 pending_token ⇒ 这个账号开了第二因素，本脚本只会口令直通' : ''}）`;
+          + `${login.json?.pending_token ? '，响应带 pending_token ⇒ 这个账号要求多因素，本脚本只会口令直通' : ''}）`;
         probe.reasons.http = why;
         probe.reasons.budget = why;
         probe.reasons.ui = `${why} ⇒ UI 腿要登管理台`;
@@ -295,7 +295,7 @@ async function gather() {
 
   // ── 非管理员腿：**只依赖 FDE 自己的口令文件**。以前这段嵌在「管理员口令存在」的分支里，
   // 于是缺 admin 口令会连带把这条腿也 skip，与「两账号各读各的口令」不符。现在搬出来了。
-  // 登得上才测 403；只有**已知环境形状**（缺口令文件 / 口令未配 401 / 二因素 / 限流 / 邮件通道未配 /
+  // 登得上才测 403；只有**已知环境形状**（缺口令文件 / 口令未配 401 / 多因素 / 限流 / 邮件通道未配 /
   // 强制改密受限会话 / 连不上）才留 skip，其余非 200 与「200 但没 cookie」都是产品故障 ⇒ nonadminFatal 判红。
   try {
     const fdePw = readPassword(FDE_PASSWORD_FILE_CANDIDATES);
@@ -310,32 +310,35 @@ async function gather() {
       const code = fl.json?.error?.code;
       // 判据（照 `portal/src/http.js` 登录流的真实 wire 形状；**别照抄被截断过的日志**——本单先写成
       // `invalid_cred` 没命中，真码是 `invalid_credentials`，是变异自己抓到的）：
-      //  · 二因素/步出：**HTTP 200** 且响应体顶层 `status ∈ {email_code_required, totp_required,
-      //    second_factor_choice}`，或顶层带 `pending_token`。边界要写进判据，不能只写在注释里。
-      //  · 强制改密：`password_change_required` 是**成功响应的顶层布尔**，不是二因素、也不是错误码。
+      //  · 多因素（pending）：**HTTP 200** 且响应体顶层 `status === 'pending'`（#1214 片 1b 之后的唯一
+      //    pending 形状，待过的因素写在 `required` / `verified` 里；旧的 `email_code_required` /
+      //    `totp_required` / `second_factor_choice` 与「二选一通道」已随合取模型退场），或顶层带
+      //    `pending_token`。边界要写进判据，不能只写在注释里。
+      //  · 强制改密：`password_change_required` 是**成功响应的顶层布尔**，不是多因素、也不是错误码。
       //    带着它的是**受限会话**：拿它去验授权隔离，收到的 403 可能只是「先去改密码」⇒ 那是假过，
       //    所以这条腿不测，但**显式记名**（不静默混进「环境形状」那一大堆）。
       //  · 环境形状必须**状态码与错误码成对**才认——只看错误码会把带这些码的 500/413 一起放走：
-      //      401（口令未配/轮换）与 429（限流）按状态码算；409 `email_not_registered`；
+      //      401（口令未配/轮换）与 429（限流）按状态码算；
       //      503 `email_channel_unavailable`；503 `email_send_failed`（502 那条属管理端测试邮件路由）。
+      //    （旧判据里的 `409 email_not_registered` 已删：登录接口不再返回它——resend 的同类情形
+      //    现在是 `400 validation_failed`，而这里本来就不把 409 当环境形状。）
       //  · 其余一律判红：500、503 `kdf_busy`（容量/可用性信号，要测可用性就不该被洗绿）、
       //    400 `validation_failed`、413（我们自己的请求形状错了），以及「200 却没有会话 cookie」。
-      const stepUpStatuses = ['email_code_required', 'totp_required', 'second_factor_choice'];
-      // 二因素信号**只在 HTTP 200 上成立**（`portal/src/http.js` 的步出响应都是 200 + 顶层字段）。
-      // 不绑这个边界，「500 带 pending_token」就会被当二因素洗成 skip——注释说 200 而判据不守，等于假绿。
+      const stepUpStatuses = ['pending'];
+      // 多因素信号**只在 HTTP 200 上成立**（`portal/src/http.js` 的 pending 响应都是 200 + 顶层 `status`）。
+      // 不绑这个边界，「500 带 pending_token」就会被当多因素洗成 skip——注释说 200 而判据不守，等于假绿。
       // 注意读的是响应体**顶层**的 `pending_token`：登录发码失败（503 `email_send_failed`）那枚 token 在
-      // `error.details` 里，不该被这里当二因素（它由 503 配对规则处理）。
+      // `error.details` 里，不该被这里当多因素（它由 503 配对规则处理）。
       const secondFactor = fl.status === 200
         && (!!fl.json?.pending_token || stepUpStatuses.includes(fl.json?.status));
       const restricted = fl.json?.password_change_required === true;
       const envShape = (st, cd) => st === 401 || st === 429
-        || (st === 409 && cd === 'email_not_registered')
         || (st === 503 && (cd === 'email_channel_unavailable' || cd === 'email_send_failed'));
       if (fl.status === 200 && fl.cookies.length > 0 && !restricted) {
         // 登进去了（且不是受限会话）⇒ H3 的 403 断言正常跑
       } else {
         const why = `非管理员 ${FDE_LOGIN} 登录 HTTP ${fl.status}${code ? ` ${code}` : ''}`
-          + `${secondFactor ? '（带 pending_token ⇒ 这个账号开了第二因素，本脚本只会口令直通）' : ''}`;
+          + `${secondFactor ? '（带 pending_token ⇒ 这个账号要求多因素，本脚本只会口令直通）' : ''}`;
         if (restricted) {
           probe.reasons.nonadmin = `${why} ⇒ 账号处于**强制改密**态（受限会话）：拿它验授权隔离会假过 ⇒ 本腿不测`;
         } else if (secondFactor || envShape(fl.status, code)) {

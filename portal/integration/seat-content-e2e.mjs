@@ -19,7 +19,7 @@
 //   3. 走 docker 包装层时命令串**不许含换行**（version-surface 头注 F-6）。
 //   4. UI 腿把 playwright 留在**容器里**（`/app/node_modules/playwright`），仓库**不**加
 //      这个依赖；采集脚本自包含，断言全在外层做（容器里 assert 拿不到有用信息）。
-//   5. 缺口令 / 第二因素（pending_token / email_code_required）/ 限流 ⇒ 环境形状，skip。
+//   5. 缺口令 / 要求多因素（200 带 pending_token / status=pending）/ 限流 ⇒ 环境形状，skip。
 //   6. 截图落 `os.tmpdir()`，路径打在测试输出里，不提交图片。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -271,11 +271,11 @@ async function gather() {
       probe.loginBody = login.json;
       probe.cookies = login.cookies;
       if (login.status !== 200 || login.cookies.length === 0) {
-        // 口令不对/已轮换、开了第二因素（pending_token / email_code_required）、限流
+        // 口令不对/已轮换、要求多因素（200 带 pending_token / status=pending）、限流
         // ⇒ 都是环境形状，不是产品坏了：留成 skip，不硬失败。
         const code = login.json?.error?.code;
         probe.reasons.http = `登录没拿到会话 cookie（HTTP ${login.status}${code ? ` ${code}` : ''}`
-          + `${login.json?.pending_token ? '，响应带 pending_token ⇒ 这个账号开了第二因素，本脚本只会口令直通' : ''}`
+          + `${login.json?.pending_token ? '，响应带 pending_token ⇒ 这个账号要求多因素，本脚本只会口令直通' : ''}`
           + `）`;
         probe.reasons.ui = `${probe.reasons.http} ⇒ UI 腿要登管理台`;
       }
