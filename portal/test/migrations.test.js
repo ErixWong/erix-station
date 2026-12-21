@@ -2519,17 +2519,6 @@ test('迁移 0062-coach-rearm-degraded：一次性重开 degraded 存量行（�
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
-  // ① 两条顶层 UPDATE 的谓词逐字：只碰网关不可达类，不碰配置缺失类
-  assert.match(noComment, /WHERE enabled = false\s+AND disabled_reason = 'degraded'\s+AND last_error = 'llm_upstream_failed';/,
-    '第一条 UPDATE：只挑「关着 + degraded + llm_upstream_failed」的存量行');
-  assert.match(noComment, /WHERE enabled = true\s+AND last_error = 'llm_upstream_failed'\s+AND fail_count > 0;/,
-    '第二条 UPDATE：只清零开着的行上的 fail_count（否则每次重放都要全表扫）');
-  assert.match(noComment, /SET enabled = true,\s+disabled_reason = NULL,/,
-    '同时改 enabled 与 disabled_reason（满足 CHECK ((enabled) = (disabled_reason IS NULL))）');
-  assert.doesNotMatch(noComment, /no_llm_binding/,
-    '可执行 SQL 里不出现 no_llm_binding（配置缺失类一行都不碰）');
-  assert.doesNotMatch(noComment, /nudged_day_count|last_error\s*=\s*NULL/i,
-    'last_error 不擦（保留历史事实）；nudged_day_count 不动');
   // ② 不写顶层 BEGIN/COMMIT（事务边界归 runner）
   assert.doesNotMatch(sql, /^\s*BEGIN\s*;/im, '不写顶层 BEGIN');
   assert.doesNotMatch(sql, /^\s*COMMIT\s*;/im, '不写顶层 COMMIT');
@@ -2547,6 +2536,21 @@ test('迁移 0062-coach-rearm-degraded：一次性重开 degraded 存量行（�
   for (const [i, st] of statements.entries()) {
     assert.ok(/^UPDATE\s+session_coach\b/i.test(st), `第 ${i + 1} 条顶层语句必须以 UPDATE session_coach 开头`);
   }
+  // ① 两条顶层 UPDATE 的谓词逐字：只碰网关不可达类，不碰配置缺失类。
+  // ⚠ 必须断言在 `statements[i]` 上、不能断言整份 `noComment`：只读 DO 块里有同样的 WHERE 文本，
+  //   拿整份文本判会让 DO 块替真 UPDATE 顶包（实测变异：摘掉第一条 UPDATE 的 last_error 条件，整份断言仍绿）。
+  assert.match(statements[0], /WHERE enabled = false\s+AND disabled_reason = 'degraded'\s+AND last_error = 'llm_upstream_failed'$/,
+    '第一条 UPDATE：只挑「关着 + degraded + llm_upstream_failed」的存量行');
+  assert.match(statements[0], /SET enabled = true,\s+disabled_reason = NULL,\s+nudge_count = 0,\s+fail_count = 0,\s+ticked_at = now\(\),\s+updated_at = now\(\)/,
+    '第一条 UPDATE：同时改 enabled 与 disabled_reason（满足 CHECK ((enabled) = (disabled_reason IS NULL))）、清零两个计数、刷 ticked_at');
+  assert.match(statements[1], /WHERE enabled = true\s+AND last_error = 'llm_upstream_failed'\s+AND fail_count > 0$/,
+    '第二条 UPDATE：只清零开着的行上的 fail_count（只碰网关不可达类）');
+  assert.match(statements[1], /SET fail_count = 0,\s+updated_at = now\(\)/,
+    '第二条 UPDATE：只改 fail_count 与 updated_at');
+  assert.doesNotMatch(noComment, /no_llm_binding/,
+    '可执行 SQL 里不出现 no_llm_binding（配置缺失类一行都不碰）');
+  assert.doesNotMatch(noComment, /nudged_day_count|last_error\s*=\s*NULL/i,
+    'last_error 不擦（保留历史事实）；nudged_day_count 不动');
   // ⑤ 纯数据修复：零 DDL，且 baseline 未回写
   assert.doesNotMatch(noComment, /\bALTER TABLE\b|\bCREATE\b|\bDROP\b/i, '纯数据修复：不许有 DDL');
   assert.doesNotMatch(noComment, /INSERT INTO schema_migrations/, '台账由 runner 写，迁移自己别写');
