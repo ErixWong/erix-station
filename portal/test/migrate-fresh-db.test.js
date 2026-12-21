@@ -398,7 +398,7 @@ test('0032 撤退役/备份表：全新库跑到 head、三张表确实不在、
 // ---------------------------------------------------------------------------
 // issue #640：`run_checkpoints` 随 erix-agent 0.33.0 退役（run snapshot 整条竖切）。
 // 静态形状闸在 `portal/test/migrations.test.js`，这里补**只有真库能给**的四件事：
-//   ① 全新库跑完整条迁移链（含 0041）不炸，head 就是 0044-system-metrics；
+//   ① 全新库跑完整条迁移链（含 0041）不炸，head 是当前最后一个迁移（断言在用例里逐字钉住）；
 //   ② 跑完之后 `run_checkpoints` **确实不存在**（「先按冻结 baseline 建、再由 0041 撤」这条路真的走通）；
 //   ③ DROP 是真 DROP：把 baseline + 0006 的现场重建出来（带 0006 的 session 侧键与部分唯一索引），
 //      再跑一遍 0041 ⇒ 表与它的索引一起没了，而 `runs`（FK 的 parent 端）毫发无伤；
@@ -423,8 +423,8 @@ test('0041 撤 run_checkpoints：全新库跑到 head、表确实不在、DROP �
       // includes('0041') 断「0041 确在链上」，head 断「链末」——两件事。
       assert.ok(versions.includes('0041-retire-run-checkpoints'),
         '台账必须有 0041（迁移 runner 真的应用了它，而不是只躺在目录里）');
-      assert.equal(versions[versions.length - 1], '0057-runs-model',
-        'head 就是 0057-runs-model（#1088 的 runs.model + 删 chat_sessions.model；#1034 的 0054 之后追加至 57；只在有 PG 时跑）');
+      assert.equal(versions[versions.length - 1], '0062-coach-rearm-degraded',
+        'head 就是 0062-coach-rearm-degraded（#1207 存量 degraded 重开；0057 之后追加至 62；只在有 PG 时跑）');
       assert.equal(versions.length, computeExpectedVersions().length, '台账 = baseline + 全部增量');
 
       // ② 表真的不在了（`to_regclass` 不存在给 NULL，不因缺表报错）。
@@ -496,7 +496,7 @@ test('0054-password-reset-codes：全新库建表成功、整文件重放两次�
       const ledger = await pool.query('SELECT version FROM schema_migrations ORDER BY version');
       const versions = ledger.rows.map((r) => r.version);
       assert.ok(versions.includes('0054-password-reset-codes'), '台账必须有 0054（runner 真应用了它）');
-      assert.equal(versions[versions.length - 1], '0057-runs-model', '0054 之后 0057 是当前 head（#1088）');
+      assert.equal(versions[versions.length - 1], '0062-coach-rearm-degraded', '0054 之后 0062 是当前 head（#1207）');
 
       // 建表确实到位（to_regclass 不存在给 NULL）。
       assert.notEqual(
