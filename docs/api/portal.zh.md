@@ -399,7 +399,7 @@
 
 > **`email_hint` / `email_code_ttl_seconds` / `email_deferred` 只在 `required` 含 `email_code` 时出现。** 不要求邮箱码的 pending 里这三个键**缺席**（「没有邮箱这一步」用缺席表达），客户端因此不会给一个永远不会发码的账号渲染验证码输入框。
 
-> 本响应同样**不带** `password_change_required`（#255）：还没发 cookie，就不存在「受限会话」这回事；这一位在 §2.3 / §2.3a 的成功响应里给。
+> 本响应**不带** `password_change_required`（#255）：`pending` 时还没登录、还没发 cookie，就不存在「受限会话」这回事；这一位在 §2.3 / §2.3a 的成功响应里给。
 
 响应 `200`（**要求的因素已经全过**：直通，**此时已登录**）：
 
@@ -415,7 +415,7 @@
 
 | 字段 | 说明 |
 |---|---|
-| `password_change_required`（#255，工单 `feat-261013-03`，纯增量） | `true` ⇒ 这次会话是**受限会话**（`users.must_change_password=true`：口令是管理员代开/重置时设的，从未经过本人手），§2.11a 白名单之外的所有 `/api/*` 都会拿到 `403 password_change_required`（§1.2）。**前端拿到 cookie 就该立刻把人弹到改密页**，而不是先吃一个 403 再猜。`false` 也必须**出现**（永远是布尔，不许靠默认值省略）。**凡是发会话的分支**都带它（本直通与 §2.3 / §2.3a 的第二步）；`pending` 中间响应与所有失败响应（401 / 503）**完全不带**——还没会话的人谈不上受限，带上反而是泄露「这个账号欠一次改密」 |
+| `password_change_required`（#255，工单 `feat-261013-03`，纯 additive） | `true` ⇒ 这次会话是**受限会话**（`users.must_change_password=true`：口令是管理员代开/重置时设的，从未经过本人手），§2.11a 白名单之外的所有 `/api/*` 都会拿到 `403 password_change_required`（§1.2）。**前端拿到 cookie 就该立刻把人弹到改密页**，而不是先吃一个 403 再猜。`false` 也必须**出现**（永远是布尔，不许靠默认值省略）。**凡是发会话的分支**都带它（本直通与 §2.3 / §2.3a 的第二步）；`pending` 中间响应与所有失败响应（401）**都不带**——还没会话的人谈不上受限，带上反而是泄露「这个账号欠一次改密」 |
 
 请求约束（S3）：`Content-Type` 必须是 `application/json`（否则 `400 validation_failed`）；`login` ≤ 128、`password` ≤ 256 字符（否则 `400 validation_failed`）；请求体超限（默认 64KiB，`Content-Length` 或流式字节）→ `413 payload_too_large`（标准错误信封）。`login` 匹配**大小写不敏感**（`ERIC` / `Eric` 都命中 `eric`，#1011）：归一化在 SQL 侧由 `lower(login) = lower($1)` 完成，库里**保留输入的原样大小写**（显示保真；写侧不入库时转小写）。
 
@@ -467,7 +467,7 @@
 { "status": "pending", "pending_token": "pt_9f2c...", "required": ["password", "email_code", "totp"], "verified": ["password", "totp"] }
 ```
 
-客户端因此不必自己记「我走到第几步了」：从响应里读 `required` / `verified`，渲染 `required \ verified` 的那些输入框就行（`email_*` 几个键照 §2.2 的口径：只在 `required` 含 `email_code` 时出现）。
+这个部分的 `200` 同样**不带** `password_change_required`（#255）：它仍是中间响应，还没有会话。客户端因此不必自己记「我走到第几步了」：从响应里读 `required` / `verified`，渲染 `required \ verified` 的那些输入框就行（`email_*` 几个键照 §2.2 的口径：只在 `required` 含 `email_code` 时出现）。
 
 | HTTP | code | 场景 |
 |---|---|---|
@@ -557,7 +557,7 @@
 
 ### 2.3b `POST /api/auth/login/email-code/resend`（issue #449：重发验证码）
 
-**本端点是登录验证码唯一的发信路径（issue #1214）**：§2.2 第一步一封邮件都不发（pending 响应带 `email_deferred: true`），所以客户端一收到用户要码就调本端点发**第一封**——该 `pending_token` 下零条码行 ⇒ `recordResend` 的「零行 = 首次发信」语义，**60s 冷却不适用**（懒发信不需要新端点）。发过一封之后来回切档不会重复发；只有用户主动点「重发」才是语义上的重发（作废旧码 + 发新码 + 起 60s 冷却）。
+**本端点是登录验证码唯一的发信路径（issue #1214）**：§2.2 第一步一封邮件都不发（pending 响应带 `email_deferred: true`），所以客户端一收到用户要码就调本端点发**第一封**——该 `pending_token` 下零条码行 ⇒ `recordResend` 的「零行 = 首次发信」语义，**不套 60s 冷却**（懒发信不需要新端点）。发过一封之后来回切档不会重复发；只有用户主动点「重发」才是语义上的重发（作废旧码 + 发新码 + 起 60s 冷却）。
 
 请求：
 

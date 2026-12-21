@@ -1065,14 +1065,14 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   assert.match(login, /"password_change_required"/, '§2.2 的直通响应示例要带这一位');
   // M-7：§2.2 的字段说明行已英文化 ⇒ 锚点换成英文字面（ASCII 括号 + 空格 + 工单号），中文原语挪进下面的镜像钉。
   assert.match(login, /`password_change_required` \(#255, ticket `feat-261013-03`, purely additive\)/, '§2.2 要有这一位的字段说明行（英文原语）');
-  assert.match(login, /the `totp_required` intermediate response and all failure responses \(401\) \*\*do not carry it at all\*\*/, '§2.2 的字段表必须明写英文的「都不带」（M-7：防 §2.3 译完后这条否定整段消失）');
+  assert.match(login, /the `pending` intermediate response and all failure responses \(401\) \*\*do not carry it at all\*\*/, '§2.2 的字段表必须明写英文的「都不带」（M-7：防 §2.3 译完后这条否定整段消失）');
   assert.match(login, /is a \*\*restricted session\*\*/, '§2.2 的字段表要留下「受限会话」的英文原语（M-7）');
   assert.match(login, /a person who has no session yet cannot be called restricted/, '要写明中间响应不带这一位的理由（英文原语，M-10：§2.3c 英文化后不再蹭旧 §2.3c 的中文「不带」）');
 
   // M-6c：§2.2 的示例区已英文化，钉英文原语，防有人把「中间响应不带这一位」的否定断言整段删掉（只增不删）。
-  assert.match(login, /does \*\*not carry\*\* `password_change_required`/, '§2.2 的 totp_required 中间响应必须明写英文的「不带」');
-  assert.match(login, /likewise does \*\*not carry\*\* `password_change_required`/, '§2.2 的 email_code_required 响应也要明写「不带」');
-  assert.match(login, /at `totp_required` the user is not logged in yet/, '中间响应不带的理由（尚未登录）要留在英文文档里');
+  assert.match(login, /does \*\*not carry\*\* `password_change_required`/, '§2.2 的 pending 中间响应必须明写英文的「不带」');
+  assert.match(login, /likewise does \*\*not carry\*\* `password_change_required`/, '§2.3 的「没过齐」pending 响应也要明写「不带」（#1214 合取模型：只剩一枚 pending 形状的中间响应）');
+  assert.match(login, /at `pending` the user is not logged in yet/, '中间响应不带的理由（尚未登录）要留在英文文档里');
 
   // 中文钉（只增不删）：镜像 portal.zh.md 仍保留中文原语，防有人误把中文文档一起改掉。
   {

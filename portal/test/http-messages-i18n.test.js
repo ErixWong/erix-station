@@ -105,11 +105,11 @@ const CASES = [
     en: 'Content-Type must be application/json',
   },
   {
-    name: '登录体形状：login/password 必填',
+    name: '登录体形状：login 必填（#1214 起 password 可空 = 免口令路径）',
     withCookie: false,
     req: (base) => ({ method: 'POST', p: '/api/auth/login', body: {} }),
-    zh: 'login 与 password 均为必填',
-    en: 'Both login and password are required',
+    zh: 'login 为必填',
+    en: 'login is required',
   },
   {
     name: '退役端点：POST /api/projects（项目注册已退役）',

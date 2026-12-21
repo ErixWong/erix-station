@@ -399,7 +399,7 @@ Response `200` (**some factors still outstanding**: not logged in yet, **no cook
 
 > **`email_hint` / `email_code_ttl_seconds` / `email_deferred` appear only when `required` contains `email_code`.** On a pending that does not ask for the email code the three keys are **absent** (absence is the shape of "no email step"), so a client cannot render a verification-code box for an account that will never send a code.
 
-> This response does **not carry** `password_change_required` (#255): no cookie has been issued yet, so there is no such thing as "the restricted session"; this bit is given in the success response of §2.3 / §2.3a.
+> This response does **not carry** `password_change_required` (#255): at `pending` the user is not logged in yet and no cookie has been issued, so there is no such thing as "the restricted session"; this bit is given in the success response of §2.3 / §2.3a.
 
 Response `200` (**every required factor is already satisfied**: pass-through, **logged in at this point**):
 
@@ -415,7 +415,7 @@ It also issues the session cookie (attributes in §2.5); **no `pending_token`** 
 
 | Field | Description |
 |---|---|
-| `password_change_required` (#255, ticket `feat-261013-03`, purely additive) | `true` ⇒ the session issued this time is a **restricted session** (`users.must_change_password=true`: the passphrase was set on the user's behalf when the admin opened or reset the account, and has never passed through the person's own hands), and every `/api/*` outside the §2.11a allow-list gets `403 password_change_required` (§1.2). **The frontend should bounce the user to the change-password screen the moment it gets the cookie**, rather than hitting a 403 first and then guessing. `false` must also **appear** (always a boolean, do not skip it by relying on a default). Every branch that **issues a session** carries it (this pass-through and the step two of §2.3 / §2.3a); the `pending` intermediate response and all failure responses (401 / 503) **do not carry it at all** —— a person who has no session yet cannot be called restricted, and sending it would instead leak "this account owes one password change" |
+| `password_change_required` (#255, ticket `feat-261013-03`, purely additive) | `true` ⇒ the session issued this time is a **restricted session** (`users.must_change_password=true`: the passphrase was set on the user's behalf when the admin opened or reset the account, and has never passed through the person's own hands), and every `/api/*` outside the §2.11a allow-list gets `403 password_change_required` (§1.2). **The frontend should bounce the user to the change-password screen the moment it gets the cookie**, rather than hitting a 403 first and then guessing. `false` must also **appear** (always a boolean, do not skip it by relying on a default). Every branch that **issues a session** carries it (this pass-through and the step two of §2.3 / §2.3a); the `pending` intermediate response and all failure responses (401) **do not carry it at all** —— a person who has no session yet cannot be called restricted, and sending it would instead leak "this account owes one password change" |
 
 Request constraints (S3): `Content-Type` must be `application/json` (otherwise `400 validation_failed`); `login` ≤ 128 and `password` ≤ 256 characters (otherwise `400 validation_failed`); a request body over the cap (default 64KiB, `Content-Length` or streamed bytes) → `413 payload_too_large` (the standard error envelope). `login` matching is **case-insensitive** (`ERIC` / `Eric` both hit `eric`, #1011): the normalization is done on the SQL side by `lower(login) = lower($1)`, and the database **keeps the original case of the input** (display fidelity; do not lowercase on the write side when storing).
 
@@ -465,7 +465,7 @@ At the same time the session cookie is issued (attributes in §2.5). `password_c
 { "status": "pending", "pending_token": "pt_9f2c...", "required": ["password", "email_code", "totp"], "verified": ["password", "totp"] }
 ```
 
-So a client never has to track "which step am I on" by itself: it reads `required` / `verified` off the response and renders the inputs for `required \ verified` (the `email_*` keys follow the §2.2 rule: present only when `required` contains `email_code`).
+This partial `200` likewise does **not carry** `password_change_required` (#255): it is still an intermediate response, no session has been issued. So a client never has to track "which step am I on" by itself: it reads `required` / `verified` off the response and renders the inputs for `required \ verified` (the `email_*` keys follow the §2.2 rule: present only when `required` contains `email_code`).
 
 Errors:
 
