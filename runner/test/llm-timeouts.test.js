@@ -152,7 +152,22 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   `loop/orchestrator.js`、`loop/recall-runner.js`、`tools/recall.{js,d.ts}`、`tools/recall-ask.js`）
 //   —— 0.38.4 是**滚动折叠分片**（超块上界的 `tool_result` 按块切成只喂摘要器的片）与**回忆检索**那一侧，
 //   没一个在 `src/providers/` 上 ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
-const ENGINE_VERSION_PINNED = '0.38.4';
+// · **0.38.4 → 0.39.0**（工单 chore-261221-01 / issue #1202）：本 worktree 现跑——对照面 = 已解包的两版发布包
+//   `/tmp/ea-diff-0.39.0/ea384`（0.38.4）与 `/tmp/ea-diff-0.39.0/ea390`（0.39.0），并先验本文件深路径加载的
+//   那一份就是它（`diff -rq <装着的>/src /tmp/ea-diff-0.39.0/ea390/src` **无输出**；0.39.0 tarball 的
+//   `shasum` = `7d9af3a59c5ec071401290eedbc505cd0dff6205`）。
+//   逐文件 `diff -q`：`providers/payload.js` / `providers/timeout.js` / `providers/errors.js` 两版
+//   **均 rc=0（逐字节相同）** ⇒ 本文件深路径加载的三个模块与 0.38.4 一字不差，四相超时语义（`firstByte` /
+//   `streamIdle` / `streamTotal` / `request`）、legacy 120s 总闸与 `RETRYABLE_CODES` 四码一字未动
+//   （下面 ② 那两条断言在装着的 0.39.0 上实跑仍绿：helper 四相 ⇒ `explicitPhase=true` 且
+//   `legacyTimeoutMs=undefined`；空参 ⇒ `explicitPhase=false` / `legacyTimeoutMs=120_000` /
+//   `streamTotal=300_000`）；`providers/openai.js` / `http-shared.js` / `openai.d.ts` 两版 differ，
+//   但**不在这条深路径加载面上**（本文件只加载 payload / timeout / errors）；`diff -rq` 两版整个 `src/`
+//   点到的 **49 个文件 differ + 6 个新增 + 3 个删除**（新增 `board-budget.{js,d.ts}`、
+//   `loop/option-names.{js,d.ts}`、`loop/tool-surface.{js,d.ts}`；删除 `compact/fold-fidelity.{js,d.ts}`、
+//   `tools/providers.js`）全在折叠/摘要/历史块渲染与事件面上 ⇒ 超时相语义零变化，下面断言一字未改，
+//   只追版本号。
+const ENGINE_VERSION_PINNED = '0.39.0';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。

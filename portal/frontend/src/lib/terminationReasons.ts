@@ -234,9 +234,32 @@
 //        唯一「缺省变了」的 `erix_run` `async` 落在 `examples/pi-extension/`（**不在 `src/`**，且库入口
 //        `runToolLoop` / `runErixRun` 未动）；这些都不在 reason 值域 / 可重试码面上。
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
+//   · 0.38.4 → **0.39.0**（工单 chore-261221-01 / issue #1202）抬号时的复核现场（本 worktree 现跑；
+//     对照面 = 已解包的两版发布包 `/tmp/ea-diff-0.39.0/ea384`（0.38.4）与 `/tmp/ea-diff-0.39.0/ea390`
+//     （0.39.0），并先验装着的 `node_modules/erix-agent/src` 对 ea390 的 `diff -rq` **无输出**
+//     （runner 那份同样）；0.39.0 tarball 的 `shasum` = `7d9af3a59c5ec071401290eedbc505cd0dff6205`）：
+//     ① `src/loop/termination.js` 与 `src/providers/errors.js` 两版 `diff -q` **均 rc=0（逐字节相同）**
+//        ⇒ reason 字面值集合（同②那条 grep）两版**逐字相同**（`persistence_failed` 之外的九值全在）；
+//        `src/providers/payload.js` / `timeout.js` 同样 rc=0；
+//     ② `persistence_failed` 这第十个值仍由 `orchestrator.js:1589-1593` 的定值三元产出
+//        （`const reason = signal?.aborted` 在 `:1589`、`? "failed" : "persistence_failed"` 在
+//        `:1592-1593`，比 0.38.4 记录的 `:1528-1532` **整段下移 61 行**）；`makePersistenceFailure` 仍在
+//        `src/loop/run-error-helpers.js:47`（定值字面量 `"persistence_failed"` 在 `:49`，该文件 `diff -q`
+//        rc=0）——**值、形状、文件住址一字未变**；
+//     ③ `src/loop/orchestrator.d.ts` 本版**有 differ**（新增事件面等），但 `reason:` 联合那条 JSDoc
+//        （0.39.0 在 `:342`）与 TS typedef（在 `:597`）仍是**同九值同序**（对 0.38.4 的 `:336` / `:591`
+//        整体下移 6 行，内容逐字不变）；`src/providers/errors.js` 首行 `RETRYABLE_CODES` **仍四码**
+//        `timeout` / `rate_limited` / `server` / `disconnect`；
+//     ④ `diff -rq /tmp/ea-diff-0.39.0/ea384/src /tmp/ea-diff-0.39.0/ea390/src` = **49 differ + 6 新增 +
+//        3 删除**（新增 `board-budget.{js,d.ts}`、`loop/option-names.{js,d.ts}`、`loop/tool-surface.{js,d.ts}`；
+//        删除 `compact/fold-fidelity.{js,d.ts}`、`tools/providers.js`）—— 0.39.0 的改动全在**折叠/摘要/
+//        历史块渲染与事件面**（`compact/*`、`store/*`、`loop/event-tiers.js` 新增事实档事件
+//        `max_tokens_tool_use_dropped`、`RUN_TOOL_LOOP_OPTION_NAMES` 下沉到 `loop/option-names.js`），
+//        都不在 reason 值域 / 可重试码面上。
+//     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.38.4';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.39.0';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。
