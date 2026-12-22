@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import ModalShell from '../components/ModalShell.vue';
+import Pagination from '../components/Pagination.vue';
+import type { PaginationMeta } from '../lib/pagination';
 import { MODEL_TYPES, useAdminStore, type LlmModel, type LlmPricingField, type LlmProvider } from '../stores/admin';
 
 const { t } = useI18n();
@@ -57,6 +59,79 @@ const duplicateCallNames = computed(() => {
   }
   return new Set([...counts.entries()].filter(([, count]) => count > 1).map(([name]) => name));
 });
+
+// ── 模型目录的**客户端**分页（issue #1213 切片 4）───────────────────────────────
+// `GET /api/admin/llm/models` 是**全量**下发（不改后端形状）：分页、过滤全在前端做。
+// 页态**按 provider 记账**（卡片里的模型表各自一套 page / page_size / 搜索）：
+//   • 搜过滤 / 切每页条数 ⇒ 页码归 1（`Pagination.vue` 切条数时会同时发 page=1）；
+//   • 增删改模型后条数变了 ⇒ 页码**夹回有效页**（`modelPageOf` 里夹，不信任存着的 page）；
+//   • 折叠/再展开该 provider ⇒ 页码归 1（`toggleProvider` 会清）。
+const MODELS_PAGE_SIZE_DEFAULT = 10;
+const MODELS_PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
+const modelPage = reactive<Record<string, number>>({});
+const modelPageSize = reactive<Record<string, number>>({});
+const modelSearch = reactive<Record<string, string>>({});
+
+/** 当前过滤后的模型列表（搜调用名 / 展示名 / 上游 model id，大小写不敏感）。 */
+function modelsFiltered(provider: LlmProvider): LlmModel[] {
+  const needle = (modelSearch[String(provider.id)] ?? '').trim().toLowerCase();
+  if (!needle) return provider.models;
+  return provider.models.filter((m) =>
+    `${m.model_name} ${m.name} ${m.model_id}`.toLowerCase().includes(needle));
+}
+
+function modelPageSizeOf(provider: LlmProvider): number {
+  return modelPageSize[String(provider.id)] ?? MODELS_PAGE_SIZE_DEFAULT;
+}
+
+/** 生效的页码：存着的 page 越界（数据缩水/删完最后一页）⇒ 夹回最后一页（至少 1）。 */
+function modelPageOf(provider: LlmProvider): number {
+  const size = modelPageSizeOf(provider);
+  const total = modelsFiltered(provider).length;
+  const last = Math.max(1, Math.ceil(total / size));
+  const want = modelPage[String(provider.id)] ?? 1;
+  return Math.min(Math.max(1, want), last);
+}
+
+/** 当前页要渲染的那些行。 */
+function modelsOnPage(provider: LlmProvider): LlmModel[] {
+  const size = modelPageSizeOf(provider);
+  const page = modelPageOf(provider);
+  return modelsFiltered(provider).slice((page - 1) * size, page * size);
+}
+
+/** 给 `Pagination.vue` 的元数据（total 来自当前过滤后的列表，不是全量）。 */
+function modelPaginationOf(provider: LlmProvider): PaginationMeta {
+  const size = modelPageSizeOf(provider);
+  const total = modelsFiltered(provider).length;
+  return {
+    page: modelPageOf(provider),
+    page_size: size,
+    total,
+    total_pages: total === 0 ? 0 : Math.ceil(total / size),
+  };
+}
+
+function setModelPage(provider: LlmProvider, page: number): void {
+  modelPage[String(provider.id)] = page;
+}
+
+function setModelPageSize(provider: LlmProvider, size: number): void {
+  modelPageSize[String(provider.id)] = size;
+  modelPage[String(provider.id)] = 1;
+}
+
+function setModelSearch(provider: LlmProvider, value: string): void {
+  modelSearch[String(provider.id)] = value;
+  modelPage[String(provider.id)] = 1;
+}
+
+/** 展开/折叠 provider：再展开时页码归 1（搜索词保留，不悄悄吃掉人的输入）。 */
+function toggleProviderModels(provider: LlmProvider): void {
+  const id = String(provider.id);
+  if (!admin.expandedProviders.includes(id)) modelPage[id] = 1;
+  admin.toggleExpandedProvider(id);
+}
 
 /** 每 token 单价 → 「每 1M tokens」输入框字符串（空值保持为空）。 */
 function perTokenToInput(value?: number | null): string {
@@ -441,7 +516,7 @@ onMounted(() => {
               type="button"
               data-test="toggle-provider-models"
               class="rounded-md border border-black/20 px-2 py-0.5 text-xs hover:bg-black/5"
-              @click="admin.toggleExpandedProvider(String(p.id))"
+              @click="toggleProviderModels(p)"
             >{{ admin.expandedProviders.includes(String(p.id)) ? t('admin.llm.collapseModels') : t('admin.llm.modelsCount', { count: p.models.length }) }}</button>
             <button
               type="button"
@@ -463,6 +538,17 @@ onMounted(() => {
           </div>
 
           <div v-if="admin.expandedProviders.includes(String(p.id))" class="border-t border-dashed border-black/15 px-3 py-2">
+            <div class="mb-1 flex flex-wrap items-center gap-2">
+              <input
+                data-test="model-search"
+                type="search"
+                class="w-56 rounded border border-black/15 px-2 py-0.5 text-xs"
+                :value="modelSearch[String(p.id)] ?? ''"
+                :placeholder="t('admin.llm.modelSearchPlaceholder')"
+                :aria-label="t('admin.llm.modelSearchPlaceholder')"
+                @input="setModelSearch(p, ($event.target as HTMLInputElement).value)"
+              >
+            </div>
             <table class="w-full text-sm">
               <thead>
                 <tr class="text-left text-black/60">
@@ -481,7 +567,12 @@ onMounted(() => {
                 <tr v-if="p.models.length === 0">
                   <td colspan="9" class="muted py-1">{{ t('admin.llm.emptyModels') }}</td>
                 </tr>
-                <tr v-for="m in p.models" :key="m.id" data-test="model-row" class="border-t border-black/5">
+                <tr v-else-if="modelsFiltered(p).length === 0">
+                  <td colspan="9" data-test="model-search-empty" class="muted py-1">
+                    {{ t('admin.llm.modelSearchEmpty') }}
+                  </td>
+                </tr>
+                <tr v-for="m in modelsOnPage(p)" :key="m.id" data-test="model-row" class="border-t border-black/5">
                   <td class="py-1 pr-3">
                     <!-- #296：调用名是**操作面**（FDE 请求实际发的名字）；网关不拦重名 ⇒ 重复就标出来 -->
                     <span data-test="model-call-name" class="font-mono text-xs">{{ m.model_name }}</span>
@@ -541,6 +632,16 @@ onMounted(() => {
                 </tr>
               </tbody>
             </table>
+            <Pagination
+              data-test="models-pagination"
+              :page="modelPaginationOf(p).page"
+              :page_size="modelPaginationOf(p).page_size"
+              :total="modelPaginationOf(p).total"
+              :total_pages="modelPaginationOf(p).total_pages"
+              :page-size-options="MODELS_PAGE_SIZE_OPTIONS"
+              @update:page="setModelPage(p, $event)"
+              @update:pageSize="setModelPageSize(p, $event)"
+            />
           </div>
         </div>
       </div>

@@ -558,7 +558,9 @@ export async function getSession(
     pool, sessionId, userId, { withMessageCount: true, includeArchived },
   );
   const n = Math.min(Math.max(Number(limit) || 20, 1), 100);
-  const params = [sessionId, n];
+  // 多取 1 条（n + 1）用于判断「还有更早消息」——与 listSessions 同一手法；
+  // 旧写法 LIMIT 恰好 n ⇒ rows.length > n 恒假 ⇒ next_cursor 恒 null（游标翻不到更早）。
+  const params = [sessionId, n + 1];
   let where = `session_id = $1`;
   if (messagesCursor != null) {
     if (!Number.isInteger(Number(messagesCursor)) || Number(messagesCursor) < 1) {

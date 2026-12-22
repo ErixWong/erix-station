@@ -36,6 +36,8 @@ import { foldLedgerRecords } from './transcript-fold.js';
 import { fetchSession } from './sessions.js';
 import { validateFdeName } from './projects.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
+import { DELEGATE_LIVE_STATES, DELEGATE_ROSTER_STATES } from '../shared/delegate-states.js';
 
 /** 与 `SessionError` / `DirError` 同形的错误载体（`http.js` 顶层统一映射到标准错误信封）。 */
 export class DelegationError extends Error {
@@ -63,20 +65,23 @@ export const DELEGATE_TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
 export const DELEGATE_TAIL_DEFAULT = 100;
 export const DELEGATE_TAIL_MAX = 500;
 
-/** 名册 `state` 的封闭 7 值（引擎 `roster.js#ROSTER_STATES` 同值；文档 §4.4c 写的是同一份词汇）。 */
-export const ROSTER_STATES = Object.freeze([
-  'queued', 'running', 'completed', 'failed', 'aborted', 'timeout', 'interrupted',
-]);
+/**
+ * 名册 `state` 的封闭 7 值（引擎 `roster.js#ROSTER_STATES` 同值；文档 §4.4c 写的是同一份词汇）。
+ *
+ * **单一真源** = `portal/shared/delegate-states.js`（issue #1213 切片 4 独立评审 MAJOR ①）：
+ * `live_count` 聚合与前端徽标必须逐值同尺，两边各抄一份字面量就是「徒标说 0、服务端说 1」。
+ */
+export const ROSTER_STATES = DELEGATE_ROSTER_STATES;
 
 /**
  * `#593`：**活态**名册 state —— 只有这两个 state 的子才允许读它的账本（设计
  * `docs/api/portal.md` §4.4c（轮询口径））。与前端 `portal/frontend/src/lib/delegate.ts#DELEGATE_LIVE_STATES`
- * 逐值同尺（那边是 TS，本模块是 Node 侧，两边各存一份由判据 `J2`/前端的对拍钉住）。
+ * **同一份对象**（`portal/shared/delegate-states.js`），不再两边各存一份。
  * ⚠ **在 7 值之外的 state 一律按非活态**（不读盘）：词汇表封闭性是写侧（引擎）的不变量，读侧只拿它
  * 决定「要不要多花一次磁盘读」，不拿它过滤条目（`B11` 钉住「未知 state 照原样下发」）。代价：引擎
  * 哪天新增一个*活态*，这边会先给一版 `activity.kind:'none'`（不是错数据，只是没有摘要）。
  */
-export const LIVE_ROSTER_STATES = Object.freeze(new Set(['queued', 'running']));
+export const LIVE_ROSTER_STATES = DELEGATE_LIVE_STATES;
 
 /**
  * `#593`：`runs.status` 的**终态**集（`docs/data/schema.sql:206` 的 CHECK 六值减去
@@ -375,13 +380,18 @@ async function resolveScope({ pool, sessionId, userId, parentRunId, userSpaceRoo
   // 越权的人不该从错误码里读出「这个 session 存在」——所以 404 永远先于 400 抛出。
   delegationRoot(root);
   const owned = await pool.query(
-    `SELECT 1 FROM runs WHERE id = $1 AND session_id = $2`,
+    // 取 `status`（而非旧日的 `SELECT 1`）：同一个查询、同一个行数，只是多一列。它是
+    // 响应里 `live_count` 聚合的 `stale` 判据（父 run 终态 ⇒ 名册里写着活态的子全是 stale ⇒ 不算活）。
+    `SELECT status FROM runs WHERE id = $1 AND session_id = $2`,
     [parentRunId, sessionId],
   );
   if (!owned.rows?.length) {
     throw new DelegationError('not_found', '子 run 不存在', { httpStatus: 404, en: 'delegate not found' });
   }
-  return { fdeName, parentRunId, userSpaceRoot };
+  // 与 `resolveScopeWithRunStatus` 逐字段同形：两个入口的 scope 必须能互换（`listDelegates` 两种
+  // `activity` 取值共用一条 `live_count` 计算，不许因为走了哪条前置而口径不一）。
+  const rawStatus = owned.rows[0].status;
+  return { fdeName, parentRunId, userSpaceRoot, parentRunStatus: typeof rawStatus === 'string' ? rawStatus : null };
 }
 
 /**
@@ -488,6 +498,26 @@ async function buildActivity({ scope, childRunId, state, parentRunStatus, fsImpl
 }
 
 /**
+ * 全名册「在跑」子 run 数（`#1213` 切片 4 独立评审 MAJOR ① 的**服务端聚合**）。
+ *
+ * 口径与前端徒标 `useDelegateActivity.ts#liveCount` 逐条同尺：
+ *   · 活态集合 = **共享**的 `DELEGATE_LIVE_STATES`（`portal/shared/delegate-states.js`），不在这边另写；
+ *   · **排除 stale**（父 run 已终态而名册还写着活态 ⇒ 「状态未知」而不是在跑）：按两者均同的
+ *     判据（`TERMINAL_RUN_STATUSES`）直接置 0，不逐条展开。
+ *
+ * 为什么要在服务端算：前端只有当前页那几条，第 1 页全终态、活态子在第 2 页时，
+ * 徒标不出、面板自动收起、停轮询判据也会错 ⇒ “翻到下一页”的入口不可达。
+ */
+function countLiveChildren(roster, parentRunStatus) {
+  if (TERMINAL_RUN_STATUSES.has(parentRunStatus) === true) return 0;
+  let n = 0;
+  for (const entry of roster) {
+    if (LIVE_ROSTER_STATES.has(entry.state)) n += 1;
+  }
+  return n;
+}
+
+/**
  * `GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1]` —— 某个父 run 的子 run 名册。
  *
  * 名册目录不存在 ⇒ `{ items: [], skipped: 0 }`（**不是 404**：还没派过子 run 是正常态，
@@ -495,14 +525,21 @@ async function buildActivity({ scope, childRunId, state, parentRunStatus, fsImpl
  * 坏文件（JSON 解析失败、runId 与文件名不符、非对象）跳过并计数，**不 500**。
  *
  * `activity: true`（`#593`，上游 query 只认字符串 `1`）：给每条 item 追加一个 `activity` 对象，
- * 并改走一条 join。**不带（或带 `activity=0`/`activity=xyz`）时响应与今天逐字段相同**：一个键不多、
- * 一个键不少，也不读任何账本（判据 1）。DTO 白名单不变：`transcriptPath`/`pid`/`statusPath`/
+ * 并改走一条 join。**不带（或带 `activity=0`/`activity=xyz`）时除分页与 `live_count` 外的字段与今天相同**：
+ * 一个键不多、一个键不少，也不读任何账本（判据 1）。DTO 白名单不变：`transcriptPath`/`pid`/`statusPath`/
  * `verification` 仍不下发，`activity` 是**新加的一个键**，不是把 record 摊开。
+ *
+ * `#1213` 切片 4 独立评审 MAJOR ①：响应除了当前页的 `items`，还回**全名册**的 `live_count`（整数）——
+ * 名册里处于活态且父 run 非终态（即排除 stale）的子 run 数。口径与前端徒标/停轮询同尺，活态集合
+ * 取共享的 `portal/shared/delegate-states.js#DELEGATE_LIVE_STATES`。**越界页/空名册也照回**（它不是本页的聚合）。
  */
 export async function listDelegates({
   pool, sessionId, userId, parentRunId, userSpaceRoot, fsImpl = nodeFs, activity = false,
+  page = 1, pageSize = 10,
 } = {}) {
   const wantActivity = activity === true;
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(pageSize);
   const scope = wantActivity
     // eslint-disable-next-line no-await-in-loop
     ? await resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId, userSpaceRoot })
@@ -513,11 +550,19 @@ export async function listDelegates({
   try {
     names = await fsImpl.readdir(dir);
   } catch (err) {
-    if (err?.code === 'ENOENT') return { items: [], skipped: 0 }; // 从未派生子 run：正常空态
+    if (err?.code === 'ENOENT') {
+      // 从未派生子 run：正常空态（分页元数据照出，page / page_size 回显生效值）。
+      return {
+        items: [], skipped: 0, pagination: paginationOf({ page: safePage, pageSize: safePageSize, total: 0 }),
+        live_count: 0,
+      };
+    }
     throw err;
   }
 
-  const items = [];
+  // 先把名册扫完、排好序（序列只看 createdAt，与 activity 无关）—— `total` 要的是**全部**子 run 数，
+  // 不拿本页条数当分母；`activity` 的账本读则只为本页那几条做（成本红线）。
+  const roster = [];
   let skipped = 0;
   for (const name of names) {
     const m = ROSTER_FILE_RE.exec(name);
@@ -555,19 +600,46 @@ export async function listDelegates({
     const file = transcriptPath({ ...scope, childRunId });
     // 成本红线：填这个字段只许 `existsSync`，**不许**为了它读文件内容（判据 10）。
     const item = rosterItem(record, childRunId, fsImpl.existsSync(file) === true);
-    if (wantActivity) {
+    roster.push({ item, state: record.state });
+  }
+
+  // 稳定全序（§1.3，独立评审 MAJOR ②）：`createdAt` 相同（同一毫秒派两个子）或缺失（旧记录）
+  // 是真存在的形态，单比时间会让次序退回 `readdir` 顺序（文件系统任意）⇒ 跨页取时同一条
+  // 可能在第 1 页和第 2 页各出现一次，另一条永不可见。补一条**唯一**的次序：`childRunId`
+  // 字符串比较（文件名互异 ⇒ 排序是全序）。不用减法：`Infinity - Infinity` 是 `NaN`。
+  roster.sort((a, b) => {
+    const ta = a.item.createdAt ?? Number.POSITIVE_INFINITY;
+    const tb = b.item.createdAt ?? Number.POSITIVE_INFINITY;
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    if (a.item.childRunId === b.item.childRunId) return 0;
+    return a.item.childRunId < b.item.childRunId ? -1 : 1;
+  });
+
+  // 全名册的「在跑」数（独立评审 MAJOR ①）：徽标/停轮询判据不能只数当前页——
+  // 第 1 页全终态、活态子在第 2 页时，面板入口和“再翻一页”的路就都没了。
+  const liveCount = countLiveChildren(roster, scope.parentRunStatus);
+
+  const total = roster.length;
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0，极大 `page` 也算）：不读任何账本、不调 activity，直接回空 items + 真实元数据。
+  // ⚠ `live_count` 照回（它不是本页的聚合，越界页上也得真话）。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], skipped, pagination, live_count: liveCount };
+  }
+
+  const pageEntries = roster.slice((safePage - 1) * safePageSize, safePage * safePageSize);
+  const items = pageEntries.map((entry) => entry.item);
+  if (wantActivity) {
+    for (const [i, entry] of pageEntries.entries()) {
       // 串行而不是 `Promise.all`：子 run 个位数（并发缺省 2），而串行让「最多读几个账本」可人数
       // （判据 2/3 靠 spy 计数），并发会把读面搅成不可断言。
       // eslint-disable-next-line no-await-in-loop
-      item.activity = await buildActivity({
-        scope, childRunId, state: record.state, parentRunStatus: scope.parentRunStatus, fsImpl,
+      items[i].activity = await buildActivity({
+        scope, childRunId: items[i].childRunId, state: entry.state, parentRunStatus: scope.parentRunStatus, fsImpl,
       });
     }
-    items.push(item);
   }
-
-  items.sort((a, b) => (a.createdAt ?? Number.POSITIVE_INFINITY) - (b.createdAt ?? Number.POSITIVE_INFINITY));
-  return { items, skipped };
+  return { items, skipped, pagination, live_count: liveCount };
 }
 
 /**

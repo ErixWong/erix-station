@@ -26,6 +26,7 @@ import {
   shortRunId,
 } from '../lib/delegate';
 import { formatDuration } from '../lib/toolSummary';
+import Pagination from './Pagination.vue';
 import type { DelegateActivityItem } from '../composables/useDelegateActivity';
 
 const store = useWorkbenchStore();
@@ -33,12 +34,20 @@ const { t } = useI18n();
 
 const rows = computed(() => store.delegateRows);
 const unavailable = computed(() => store.delegateRowsUnavailable);
+/** 名册分页（#1213 切片 4）：一页装得下时整条页码条不出（不占空白）。 */
+const pagination = computed(() => store.delegatePagination);
+const paged = computed(() => pagination.value.total_pages > 1);
+/** 翻页请求在途 ⇒ 页码条禁用（独立评审 MINOR③：连点不发重复请求，翻页有反馈）。 */
+const paginationLoading = computed(() => store.delegateLoading);
 /** 挂不挂：徽标点开了且有内容，或者已经降级成「暂不可读」那一行（那时徽标可能已经没了）。 */
 const visible = computed(() => store.delegatePanelOpen && (rows.value.length > 0 || unavailable.value));
 
 /**
  * 没有活态子了就自己收起来：徽标在 `liveCount === 0` 时整段不出，面板要是继续挂着就成了
  * 「关不掉的孤儿」（它的唯一开关就是那颗徽标）。终态子 run 的归属是工具卡，不是这里。
+ *
+ * ⚠ 分页（独立评审 MAJOR ①）：`liveCount` 现在是**全名册**聚合（服务端 `live_count`，旧后端才回退
+ * 到当前页）⇒ 当前页全是终态、活态子在第 2 页时**不**收起，否则用户永远翻不到那一页。
  */
 const liveCount = computed(() => store.delegateLiveCount);
 watch(liveCount, (n) => {
@@ -191,5 +200,17 @@ onUnmounted(() => {
         >{{ t('delegate.activity.view') }}</button>
       </li>
     </ul>
+    <!-- 页码条：只有多页时才渲染（一页装得下就不给一条无用的翻页条）。轮询只刷当前页。 -->
+    <Pagination
+      v-if="paged"
+      data-test="delegate-activity-pagination"
+      :page="pagination.page"
+      :page_size="pagination.page_size"
+      :total="pagination.total"
+      :total_pages="pagination.total_pages"
+      :loading="paginationLoading"
+      @update:page="store.delegateSetPage"
+      @update:pageSize="store.delegateSetPageSize"
+    />
   </section>
 </template>

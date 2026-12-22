@@ -22,34 +22,26 @@
 
 import { RUN_TERMINATION_SYSERR_REASONS } from './terminationReasons';
 import { hasOwnKey } from './ownValue';
+import {
+  DELEGATE_LIVE_STATES,
+  DELEGATE_ROSTER_STATES,
+  DELEGATE_TERMINAL_STATES,
+  isDelegateLive,
+  isDelegateTerminal,
+} from '@shared/delegate-states';
 
-/** 名册 `state` 的封闭 7 值（引擎 `roster.js#ROSTER_STATES`，portal 读侧同源）。 */
-export const DELEGATE_ROSTER_STATES = [
-  'queued',
-  'running',
-  'completed',
-  'failed',
-  'aborted',
-  'timeout',
-  'interrupted',
-] as const;
+// 名册 `state` 词汇表（7 值 / 活态 / 终态 / 两个判据）**单一真源**在 `portal/shared/delegate-states.js`
+// （issue #1213 切片 4 独立评审 MAJOR ①）：服务端的 `live_count` 聚合与这边的徽标数字必须同尺，
+// 两边各抄一份字面量就是「徽标说 0、服务端说 1」的起源。这里只做**再导出**，名字一字未改。
+export {
+  DELEGATE_LIVE_STATES,
+  DELEGATE_ROSTER_STATES,
+  DELEGATE_TERMINAL_STATES,
+  isDelegateLive,
+  isDelegateTerminal,
+};
 
 export type DelegateRosterState = (typeof DELEGATE_ROSTER_STATES)[number];
-
-/**
- * 活态（还要继续刷新的两种 state）。**只有这两种**算活态：
- * `queued` 在 P1 之后其实已经被引擎改成写 `running`，留它是为名册里的旧记录兜底，
- * 不是为了「将来可能有」。
- */
-export const DELEGATE_LIVE_STATES: ReadonlySet<string> = new Set<string>(['queued', 'running']);
-
-/**
- * 终态（轮询**必须**停下来的一组 state）。与活态互斥，且**逐值**由 7 值封闭集减去活态导出，
- * 不手抄第二份清单（将来引擎加第 8 个 state 时这里会自己长出来，而不是悄悄漏掉一种不停的）。
- */
-export const DELEGATE_TERMINAL_STATES: ReadonlySet<string> = new Set<string>(
-  DELEGATE_ROSTER_STATES.filter((state) => !DELEGATE_LIVE_STATES.has(state)),
-);
 
 /** 抽屉与卡片的轮询间隔（毫秒）。照 pi-web `SubagentViewer.tsx` 的 `POLL_MS = 2000`。 */
 export const DELEGATE_POLL_MS = 2000;
@@ -60,14 +52,6 @@ export const DELEGATE_TAIL = 100;
 /** 短码：runId 后 8 位。脏值（非字符串/空）→ 原样返回 ''，调用方 `v-if` 整段不出。 */
 export function shortRunId(runId: unknown): string {
   return typeof runId === 'string' ? runId.slice(-8) : '';
-}
-
-export function isDelegateLive(state: unknown): boolean {
-  return typeof state === 'string' && DELEGATE_LIVE_STATES.has(state);
-}
-
-export function isDelegateTerminal(state: unknown): boolean {
-  return typeof state === 'string' && DELEGATE_TERMINAL_STATES.has(state);
 }
 
 /**

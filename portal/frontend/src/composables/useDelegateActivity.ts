@@ -25,6 +25,7 @@
 //      **不当故障**（不置 error、不计入连续失败）。
 import { computed, getCurrentScope, onScopeDispose, ref, watch } from 'vue';
 import { api } from '../api';
+import { clampPageOf, normalizePagination, type PaginationMeta } from '../lib/pagination';
 import {
   DELEGATE_LIVE_STATES,
   DELEGATE_POLL_MS,
@@ -49,9 +50,22 @@ export const DELEGATE_ACTIVITY_TICK_MS = 1000;
  * ⇒ 消费端逐字段兜底，见 `normalizeActivity`）。它不读 DB、只 `stat` + 读活态子的账本，
  * 缓存键 `(childRunId, size, mtimeMs)` 在服务端 ⇒ 我们这边不需要再加一层。
  */
-export function delegateRosterUrl(sessionId: string, parentRunId: string): string {
-  return `/api/sessions/${encodeURIComponent(sessionId)}/delegates?runId=${encodeURIComponent(parentRunId)}&activity=1`;
+export function delegateRosterUrl(
+  sessionId: string,
+  parentRunId: string,
+  paging?: { page?: number; pageSize?: number },
+): string {
+  const base = `/api/sessions/${encodeURIComponent(sessionId)}/delegates?runId=${encodeURIComponent(parentRunId)}&activity=1`;
+  // issue #1213 切片 4：名册改页码式分页（§1.3）。不给 paging 时 URL 与旧口径逐字相同（既有 spec 靠它）。
+  if (!paging) return base;
+  const page = Math.max(1, Math.floor(Number(paging.page ?? 1)) || 1);
+  const rawSize = Math.floor(Number(paging.pageSize ?? DELEGATE_ROSTER_PAGE_SIZE));
+  const pageSize = Number.isFinite(rawSize) && rawSize >= 1 ? rawSize : DELEGATE_ROSTER_PAGE_SIZE;
+  return `${base}&page=${page}&page_size=${pageSize}`;
 }
+
+/** 名册默认每页 10 条（与 `Pagination.vue` 的默认选项同一套，§1.3）。 */
+export const DELEGATE_ROSTER_PAGE_SIZE = 10;
 
 /** 触发判据要读的卡片字段（`ToolCardState` 的结构子集 ⇒ 真实卡片直接可用，不必适配）。 */
 export interface DelegateActivityCardLike {
@@ -223,10 +237,24 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   const nowFn = options.now ?? (() => Date.now());
 
   const items = ref<DelegateActivityItem[]>([]);
+  /** 当前页码 / 每页条数（issue #1213 切片 4）。轮询只刷**当前页**，不把页码归 1。 */
+  const page = ref(1);
+  const pageSize = ref(DELEGATE_ROSTER_PAGE_SIZE);
+  /** 服务端回显的分页元数据（缺键/旧后端 ⇒ 按本轮请求值与条数兜底）。 */
+  const pagination = ref<PaginationMeta>({
+    page: 1, page_size: DELEGATE_ROSTER_PAGE_SIZE, total: 0, total_pages: 0,
+  });
   /** 中性降级标记（连续失败到阈值才 true）：UI 只出一行灰字，**不**渲染告警底色。 */
   const error = ref(false);
   /** 至少成功拉到过一次（UI 用它区分「还没拉到」与「真的没有子任务」）。 */
   const loaded = ref(false);
+  /** 一发请求在途（页码条的 `loading`；单飞守卫下最多只一个 true）。 */
+  const loading = ref(false);
+  /**
+   * 服务端聚合的**全名册**活态子 run 数（`live_count`，独立评审 MAJOR ①）。
+   * `null` = 响应里没这个字段（旧后端）⇒ `liveCount` 回退到「当前页现算」，行为与修前一致。
+   */
+  const aggregateLiveCount = ref<number | null>(null);
   /** 1s 时钟（已跑时长的基准；只在轮询期间走表，面板收起/终态后不白跑）。 */
   const nowMs = ref(nowFn());
 
@@ -235,6 +263,8 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let clockTimer: ReturnType<typeof setInterval> | null = null;
   let failures = 0;
+  /** 本发落定后需要再补一发（越界页夹回后自动续取）。 */
+  let repoll = false;
 
   /** 有会话且有活跃 run 时的 parentRunId；否则 `''`（空串 = 不轮询，且能当 watch 的「换 run」信号）。 */
   const parentRunId = computed(() => {
@@ -266,9 +296,17 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   });
 
   /** 名册里**全部**子都终态（一条都没拉到 ⇒ 不算「全部终态」，可能只是文件还没落）。 */
-  const allChildrenTerminal = computed(
-    () => items.value.length > 0 && items.value.every((item) => isDelegateTerminal(item.state)),
-  );
+  // ⚠ 分页口径（#1213 + 独立评审 MAJOR ①）：判据不能只看当前页——第 1 页全终态、活态子在第 2 页
+  // 时，拿本页算就会「页数>1 就不停轮询」（修前）或「本页终态就停」（修后会错）。现在：
+  //   * 全名册活态数（服务端聚合 `live_count`）> 0 ⇒ 一定没全终态；
+  //   * 聚合说 0 ⇒ 再看本页逐行（未知 state 的行不算终态 ⇒ 不启停轮询，与修前同一条宽口径）；
+  //   * 没有聚合值（旧后端回退）⇒ 仍按修前的口径：多页时不敢停。
+  const allChildrenTerminal = computed(() => {
+    if (pagination.value.total <= 0) return false;
+    if (liveCount.value > 0) return false;
+    if (aggregateLiveCount.value === null && pagination.value.total_pages > 1) return false;
+    return items.value.every((item) => isDelegateTerminal(item.state));
+  });
 
   /** 纪律 3：终态即停（还留着 pending 卡就不停——那个卡可能还要再生子）。 */
   const shouldPoll = computed(
@@ -278,14 +316,24 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   );
 
   /**
+   * 当前页的「在跑」数（旧后端 / 响应缺 `live_count` 时的回退口径）。
+   * 活态集合 = `lib/delegate.ts#DELEGATE_LIVE_STATES`（判据 5 的唯一尺规，本文件不另造）。
+   */
+  const pageLiveCount = computed(
+    () => items.value.filter((item) => isDelegateLive(item.state) && item.activity.stale !== true).length,
+  );
+  /**
    * 徽标数字。**两个条件缺一不可**：
    *   * 活态集合 = `lib/delegate.ts#DELEGATE_LIVE_STATES`（判据 5 的唯一尺规，本文件不另造）；
    *   * **减去 `activity.stale`**（#593 / 设计 §4.4 ③）：父 run 已终态而名册还写着 `running` 的行，
    *     它**不是**「在跑」而是「状态未知」——把它计进「几个在跑」就是谎报，与 D9 的「⚪ 不得渲染成绿」
    *     同一条口径（门户不判子 run 死活：名册里的 `pid` 是容器内 PID，与门户不在同一个 namespace）。
+   *
+   * ⚠ 分页（独立评审 MAJOR ①）：优先用服务端给的**全名册**聚合 `live_count`（与上两条同尺，
+   * 服务端共用同一份活态集合）；响应缺该字段（旧后端）才回退到当前页现算。
    */
   const liveCount = computed(
-    () => items.value.filter((item) => isDelegateLive(item.state) && item.activity.stale !== true).length,
+    () => aggregateLiveCount.value ?? pageLiveCount.value,
   );
   const hasLive = computed(() => liveCount.value > 0);
   /**
@@ -324,22 +372,55 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     }
   }
 
+  /**
+   * 服务端聚合的 `live_count` → 非负整数；缺位/脏值 ⇒ `null`（交给当前页回退口径）。
+   * 只认有限数且 `>= 0`：`0` 是一个**有效答案**（读到且真的没活态），不能和 `null` 混。
+   */
+  function normalizeLiveCount(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+  }
+
   async function poll(): Promise<void> {
     if (inFlight) return; // §4.4c 轮询口径：单飞（上一发没落定就一个都不多发）
     const sessionId = options.sessionId();
     const runId = parentRunId.value;
     if (typeof sessionId !== 'string' || sessionId === '' || runId === '') return;
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return; // 纪律 2
+    // 本次请求要的页码/条数（独立评审 MINOR③）：响应回来时拿它们与**当前**值对比，
+    // 对不上就说明用户在途期间切了页/切了条数 ⇒ 这一发是旧页的答案，丢掉并立刻补发。
+    const reqPage = page.value;
+    const reqPageSize = pageSize.value;
     inFlight = true;
+    loading.value = true;
     const own = new AbortController();
     controller = own;
     try {
-      const dto = await api<unknown>(delegateRosterUrl(sessionId, runId), { signal: own.signal });
+      const dto = await api<unknown>(delegateRosterUrl(sessionId, runId, {
+        page: reqPage, pageSize: reqPageSize,
+      }), { signal: own.signal });
       // abort 之后 fetch 可能仍然**正常 resolve**（桩/某些实现不一定抛），所以还要看信号；
       // 换 run / 换会话之后迟到的响应也不许盖到新 run 头上（同 store 里 loadSessions 的 reqSeq 口径）。
       if (own.signal.aborted) return;
       if (sessionId !== options.sessionId() || runId !== parentRunId.value) return;
-      items.value = normalizeDelegateItems(dto);
+      // 在途期间换了页 / 换了每页条数 ⇒ **丢掉这发旧页的响应**（不然会把用户刚翻到的那页覆盖回去），
+      // 并在 `finally` 里立刻重拉当前页（`repoll`）。
+      if (reqPage !== page.value || reqPageSize !== pageSize.value) {
+        repoll = true;
+        return;
+      }
+      const rows = normalizeDelegateItems(dto);
+      items.value = rows;
+      const root = asRecord(dto);
+      aggregateLiveCount.value = normalizeLiveCount(root?.live_count);
+      pagination.value = normalizePagination(root?.pagination, {
+        page: page.value, pageSize: pageSize.value, itemCount: rows.length,
+      });
+      // 数据缩水后的越界页（page > total_pages）：夹回末页，并在 finally 后再补一发。
+      const clamp = clampPageOf(pagination.value);
+      if (clamp !== null && clamp !== page.value) {
+        page.value = clamp;
+        repoll = true;
+      }
       loaded.value = true;
       failures = 0;
       error.value = false;
@@ -351,6 +432,11 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     } finally {
       if (controller === own) controller = null;
       inFlight = false;
+      loading.value = false;
+      if (repoll) {
+        repoll = false;
+        void poll();
+      }
     }
   }
 
@@ -382,10 +468,36 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   /** 换 run / 换会话：上一个 run 的儿子不是这个 run 的儿子，一项都不许留。 */
   function reset(): void {
     items.value = [];
+    page.value = 1;
+    pagination.value = { page: 1, page_size: pageSize.value, total: 0, total_pages: 0 };
     loaded.value = false;
     error.value = false;
+    aggregateLiveCount.value = null;
+    repoll = false;
     failures = 0;
     abortInFlight();
+  }
+
+  /** 翻页（用户点页码）：立即拉那一页；轮询依旧只刷当前页。 */
+  function setPage(next: number): void {
+    const n = Math.floor(Number(next));
+    if (!Number.isFinite(n) || n < 1 || n === page.value) return;
+    page.value = n;
+    if (parentRunId.value === '') return;
+    // inFlight 时 `poll()` 会直接返回（单飞）⇒ 必须置 `repoll`，让在途那一发落定后立刻拉新页。
+    if (inFlight) repoll = true;
+    else void poll();
+  }
+
+  /** 切每页条数：页码归 1 并立即拉。 */
+  function setPageSize(next: number): void {
+    const size = Math.floor(Number(next));
+    if (!Number.isFinite(size) || size < 1) return;
+    pageSize.value = size;
+    page.value = 1;
+    if (parentRunId.value === '') return;
+    if (inFlight) repoll = true;
+    else void poll();
   }
 
   // 换 run / 换会话（含 `activeRunId` 变 null）⇒ 先清账，再让下面的 watch 决定停不停。
@@ -434,8 +546,14 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
 
   return {
     items,
+    page,
+    pageSize,
+    pagination,
+    setPage,
+    setPageSize,
     error,
     loaded,
+    loading,
     degraded,
     liveCount,
     hasLive,

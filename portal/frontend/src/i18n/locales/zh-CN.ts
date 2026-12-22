@@ -1125,6 +1125,8 @@ export const zhCN = {
       transcript: {
         loadEarlier: '加载更早',
         noEarlier: '已到最早一条',
+        loadEarlierMessages: '加载更早消息',
+        noEarlierMessages: '消息已到最早一条',
         empty: '这条会话还没有消息。',
         toolDetails: '展开/收起详情',
         toolDuration: '耗时 {duration}',
@@ -1923,6 +1925,8 @@ export const zhCN = {
       upstreamModelsLoading: '正在从上游读取模型列表…',
       upstreamModelsEmpty: '没有匹配的模型',
       emptyModels: '该供应商下暂无模型',
+      modelSearchPlaceholder: '搜索模型（调用名 / 展示名）',
+      modelSearchEmpty: '没有匹配的模型',
       colCallName: '调用名（FDE 请求实际发的名字）',
       colDisplayName: '显示名',
       editCallNameHint: '数据面真名：FDE 请求里发的就是它，`fde_llm_bindings.*_model_name` 与虚拟 key 白名单存的都是它。改了会立刻同步到这些 FDE 的绑定与白名单（新旧名并存，在途请求不断）。',

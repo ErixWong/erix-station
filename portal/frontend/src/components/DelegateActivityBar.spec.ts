@@ -474,3 +474,159 @@ describe('判据 15/16：pending 卡触发与失败静默', () => {
     expect(visibleHtml(panel)).not.toContain('⚠');
   });
 });
+
+// issue #1213 切片 4：面板里多页名册的页码条（服务端分页；面板只画当页行）。
+describe('#1213 切片 4：名册分页', () => {
+  const PAGE_META = (page: number, total: number, totalPages: number) => ({
+    page, page_size: 10, total, total_pages: totalPages,
+  });
+
+  it('一页装得下 ⇒ 不渲染页码条；多页 ⇒ 渲染，且点第 2 页带 page=2 重拉、行换成第 2 页的', async () => {
+    let page = 1;
+    fetchMock.mockImplementation(async (input: unknown) => {
+      const url = String(input);
+      const p = Number(new URL(url, 'http://x').searchParams.get('page') ?? 1);
+      page = p;
+      return jsonResponse(200, {
+        items: [rosterItem({ childRunId: p === 1 ? 'sub-page1-aaaa' : 'sub-page2-bbbb' })],
+        skipped: 0,
+        pagination: PAGE_META(p, 12, 2),
+      });
+    });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+
+    const bar = wrapper.get('[data-testid="delegate-activity-panel"]');
+    expect(bar.find('[data-test="delegate-activity-pagination"]').exists()).toBe(true);
+    expect(bar.get('[data-test="pagination-summary"]').text()).toContain('12');
+    expect(bar.findAll('li')).toHaveLength(1);
+    expect(bar.get('li').attributes('data-child-run-id')).toBe('sub-page1-aaaa');
+
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await tick(0);
+    expect(page).toBe(2);
+    expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain('&page=2&page_size=10');
+    expect(wrapper.get('[data-testid="delegate-activity-panel"] li').attributes('data-child-run-id'))
+      .toBe('sub-page2-bbbb');
+
+    // 轮询一拍：仍停在第 2 页（不把页码重置回 1）。
+    await tick(2_000);
+    expect(page).toBe(2);
+  });
+
+  it('只有一页（total_pages=1）⇒ 面板里没有页码条', async () => {
+    fetchMock.mockImplementation(async () => jsonResponse(200, {
+      items: [rosterItem()], skipped: 0, pagination: PAGE_META(1, 1, 1),
+    }));
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    expect(wrapper.get('[data-testid="delegate-activity-panel"]')
+      .find('[data-test="delegate-activity-pagination"]').exists()).toBe(false);
+  });
+
+  it('第 1 页全终态但服务端 live_count>0 ⇒ 徒标可见、面板不自动收起、翻页入口可达（MAJOR ①）', async () => {
+    // 服务端聚合：全名册里有 1 个在跑（在第 2 页）。修前 liveCount 只看当前页 ⇒ 0 ⇒
+    // 徒标不出 + 面板自动收起 + 停轮询判据错 ⇒ 「翻到下一页」的入口根本不可达。
+    fetchMock.mockImplementation(async (input: unknown) => {
+      const p = Number(new URL(String(input), 'http://x').searchParams.get('page') ?? 1);
+      return jsonResponse(200, {
+        items: [rosterItem({
+          childRunId: p === 1 ? 'sub-done-aaaa' : 'sub-live-bbbb',
+          state: p === 1 ? 'completed' : 'running',
+        })],
+        skipped: 0,
+        pagination: PAGE_META(p, 12, 2),
+        live_count: 1,
+      });
+    });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+
+    // 第 1 页那一行是终态，但全名册 live_count=1 ⇒ 徽标仍在（面板入口不消失）
+    expect(store.delegateLiveCount).toBe(1);
+    expect(wrapper.find('[data-testid="delegate-activity-badge"]').exists()).toBe(true);
+
+    // 再推一拍轮询：**不**自动收起（修前 watch 看到 0 立刻将面板收回去）
+    await tick(2_000);
+    expect(store.delegatePanelOpen).toBe(true);
+    expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists()).toBe(true);
+
+    // 页码条可达：点第 2 页拿到那一页的活态行
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await tick(0);
+    expect(wrapper.get('[data-testid="delegate-activity-panel"] li').attributes('data-child-run-id'))
+      .toBe('sub-live-bbbb');
+    wrapper.unmount();
+  });
+
+  it('全名册 live_count=0（读到了且真的没在跑）⇒ 面板仍自动收起、徒标不出', async () => {
+    stubRoster(
+      { items: [rosterItem({ childRunId: 'sub-done-aaaa', state: 'completed' })], skipped: 0, pagination: PAGE_META(1, 12, 2), live_count: 1 },
+      { items: [rosterItem({ childRunId: 'sub-done-bbbb', state: 'completed' })], skipped: 0, pagination: PAGE_META(1, 12, 2), live_count: 0 },
+    );
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    expect(store.delegatePanelOpen).toBe(true);
+
+    await tick(2_000); // 第二发：live_count 翻到 0
+    expect(store.delegateLiveCount).toBe(0);
+    expect(store.delegatePanelOpen).toBe(false);
+    expect(wrapper.find('[data-testid="delegate-activity-badge"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('页码条绑 loading（MINOR③）：请求在途时全部禁用，落定后恢复', async () => {
+    const deferred: { release: (() => void) | null } = { release: null };
+    fetchMock.mockImplementation((input: unknown) => {
+      const p = Number(new URL(String(input), 'http://x').searchParams.get('page') ?? 1);
+      const body = {
+        items: [rosterItem({ childRunId: p === 1 ? 'sub-page1-aaaa' : 'sub-page2-bbbb' })],
+        skipped: 0,
+        pagination: PAGE_META(p, 12, 2),
+        live_count: 1,
+      };
+      if (p === 2 && deferred.release === null) {
+        // 第 2 页这一发挂住：用它的在途窗口断言页码条的 `loading` 真的绑上了。
+        return new Promise((resolve) => {
+          deferred.release = () => resolve(jsonResponse(200, body));
+        });
+      }
+      return Promise.resolve(jsonResponse(200, body));
+    });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    expect(wrapper.get('[data-test="pagination-size"]').attributes('disabled')).toBeUndefined();
+
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await tick(0);
+    expect(store.delegateLoading).toBe(true);
+    expect(wrapper.get('[data-test="pagination-size"]').attributes('disabled')).toBeDefined();
+    expect(wrapper.get('[data-test="pagination-next"]').attributes('disabled')).toBeDefined();
+
+    deferred.release?.();
+    await tick(0);
+    expect(store.delegateLoading).toBe(false);
+    expect(wrapper.get('[data-test="pagination-size"]').attributes('disabled')).toBeUndefined();
+    wrapper.unmount();
+  });
+});

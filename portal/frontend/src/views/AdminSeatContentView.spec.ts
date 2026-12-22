@@ -1184,3 +1184,91 @@ describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
     }
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #1213 切片 4：会话详情的**消息游标**接上（后端 `cursor`/`limit` → `next_cursor`）。
+// 首屏不带 cursor；有 `next_cursor` 才出现「加载更早消息」，点击带 cursor 续取并前插，到底隐藏。
+// ⚠ 断言一律走 DOM / fetch 桩（不用 `w.emitted()`）。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('#1213 切片 4：管理台会话详情消息游标', () => {
+  const OLDER_MESSAGE = {
+    id: 'm-0', run_id: null, seq: 0, role: 'user', content: '最早一句',
+    synthetic: false, attachments: [], created_at: '2026-01-01T00:00:00.000Z',
+  };
+
+  /** `hasOlder` 决定首屏详情是否给 `next_cursor`。 */
+  function pagedHandler(hasOlder: boolean): Handler {
+    return (url: string) => {
+      if (url.startsWith('/api/admin/fdes/alpha-fde/sessions/s-1/events/history')) {
+        return jsonResponse(200, { events: [], next_cursor: null });
+      }
+      if (url.startsWith('/api/admin/fdes/alpha-fde/sessions/s-1?')) {
+        return jsonResponse(200, {
+          ...SESSION_DETAIL, messages: [OLDER_MESSAGE], next_cursor: null,
+        });
+      }
+      if (url.startsWith('/api/admin/fdes/alpha-fde/sessions/s-1')) {
+        return jsonResponse(200, { ...SESSION_DETAIL, next_cursor: hasOlder ? 1 : null });
+      }
+      if (url.startsWith('/api/admin/fdes/alpha-fde/sessions?')) {
+        return jsonResponse(200, SESSIONS_PAGE_1);
+      }
+      if (url.startsWith('/api/admin/fdes/alpha-fde/files/tree')) {
+        return url.includes('path=repo-a')
+          ? jsonResponse(200, TREE_REPO_A)
+          : jsonResponse(200, TREE_ROOT_PAGE_1);
+      }
+      return undefined;
+    };
+  }
+
+  function sessionCalls(fetchMock: ReturnType<typeof vi.fn>) {
+    return callsTo(fetchMock, '/api/admin/fdes/alpha-fde/sessions/s-1')
+      .filter(([url]) => !String(url).includes('/events/history'));
+  }
+
+  it('首屏详情不带 cursor；有点击入口 ⇒ 带 cursor 续取并前插，到底后入口消失', async () => {
+    const { wrapper, fetchMock } = await mountSeat(pagedHandler(true), '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      await wrapper.get('[data-test="session-row"]').trigger('click');
+      await flushPromises();
+
+      const first = sessionCalls(fetchMock);
+      expect(first).toHaveLength(1);
+      const firstParams = new URL(String(first[0]![0]), 'http://x').searchParams;
+      expect(firstParams.get('cursor')).toBe(null);
+      expect(firstParams.get('limit')).toBe(null);
+
+      expect(wrapper.get('[data-test="load-earlier-messages"]').text()).toContain('加载更早消息');
+      await wrapper.get('[data-test="load-earlier-messages"]').trigger('click');
+      await flushPromises();
+
+      const all = sessionCalls(fetchMock);
+      expect(all).toHaveLength(2);
+      const params = new URL(String(all[1]![0]), 'http://x').searchParams;
+      expect(params.get('cursor')).toBe('1');
+      expect(params.get('limit')).toBe(null);
+
+      const rows = wrapper.findAll('[data-test="msg-user"]').map((r) => r.text());
+      expect(rows).toEqual(['最早一句', '把按钮改蓝']);
+      expect(wrapper.find('[data-test="load-earlier-messages"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('`next_cursor` 为 null（没有更早消息）⇒ 一开始就没有入口', async () => {
+    const { wrapper } = await mountSeat(pagedHandler(false), '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      await wrapper.get('[data-test="session-row"]').trigger('click');
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="load-earlier-messages"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="no-earlier-messages"]').exists()).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});

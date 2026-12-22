@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import App from '../App.vue';
@@ -2525,5 +2525,148 @@ describe('AdminView · 文件上传开关（per-user，#472 片 A）', () => {
     // 错误态不假装有数据，也不停在 loading
     expect(wrapper.findAll('[data-test="upstream-model-row"]')).toHaveLength(0);
     wrapper.unmount();
+  });
+});
+
+// issue #1213 切片 4：LLM provider/model 目录的**客户端**分页（`GET /api/admin/llm/*` 仍是全量下发）。
+// 判据：默认每页 10、翻页只渲染该页行、切条数回第 1 页、搜索过滤后重置页码、模型数 ≤10 单页、
+// 增删模型后页码夹回有效页。⚠ 断言走 DOM（不用 `w.emitted()`）。
+describe('#1213 切片 4：LLM 模型目录客户端分页', () => {
+  /** n 个模型（调用名 `m-01`…`m-NN`）。 */
+  function modelsOf(count: number) {
+    return Array.from({ length: count }, (_, i) => {
+      const n = String(i + 1).padStart(2, '0');
+      return {
+        id: `m${n}`, provider_id: 'p1', model_id: `m-${n}`, model_name: `m-${n}`,
+        name: `Model ${n}`, type: 'text', tool_calling: false,
+        context_window: null, max_tokens: null, enabled: true,
+      };
+    });
+  }
+
+  function providersWith(count: number) {
+    return {
+      items: [{ id: 'p1', name: 'openai', base_url: 'https://api.openai.com/v1', models: modelsOf(count) }],
+    };
+  }
+
+  function rowNames(wrapper: VueWrapper): string[] {
+    return wrapper.findAll('[data-test="model-row"]')
+      .map((row) => row.get('[data-test="model-call-name"]').text());
+  }
+
+  it('默认每页 10 条：25 个模型只渲染前 10 行，分页条报 25 / 3 页', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) =>
+      (url === '/api/admin/llm/providers' ? jsonResponse(200, providersWith(25)) : undefined));
+    try {
+      expect(rowNames(wrapper)).toEqual(modelsOf(10).map((m) => m.model_name));
+      expect(wrapper.get('[data-test="models-pagination"]').find('[data-test="pagination-summary"]').text())
+        .toContain('25');
+      expect(wrapper.find('[data-test="pagination-page-2"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="pagination-page-3"]').exists()).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('翻页只渲染该页的行，再翻回第 1 页仍是前 10 行', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) =>
+      (url === '/api/admin/llm/providers' ? jsonResponse(200, providersWith(25)) : undefined));
+    try {
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+      expect(rowNames(wrapper)).toEqual(modelsOf(25).slice(10, 20).map((m) => m.model_name));
+      await wrapper.get('[data-test="pagination-page-3"]').trigger('click');
+      expect(rowNames(wrapper)).toEqual(modelsOf(25).slice(20).map((m) => m.model_name));
+      await wrapper.get('[data-test="pagination-page-1"]').trigger('click');
+      expect(rowNames(wrapper)).toEqual(modelsOf(10).map((m) => m.model_name));
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('切「每页 20 条」⇒ 页码回到第 1 页（不是停在第 2 页上）', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) =>
+      (url === '/api/admin/llm/providers' ? jsonResponse(200, providersWith(25)) : undefined));
+    try {
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+      expect(rowNames(wrapper)).toHaveLength(10);
+      await wrapper.get('[data-test="pagination-size"]').setValue('20');
+      await flushPromises();
+      // 回第 1 页 = 头 20 行（不是第 2 页的 20..25 那 5 行）。
+      expect(rowNames(wrapper)).toEqual(modelsOf(25).slice(0, 20).map((m) => m.model_name));
+      expect(wrapper.get('[data-test="pagination-page-1"]').attributes('aria-current')).toBe('page');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('搜索过滤后页码重置为 1，total 来自过滤后的列表', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) =>
+      (url === '/api/admin/llm/providers' ? jsonResponse(200, providersWith(25)) : undefined));
+    try {
+      await wrapper.get('[data-test="pagination-page-3"]').trigger('click');
+      expect(rowNames(wrapper)).toHaveLength(5);
+
+      // `m-1` 命中 m-01 / m-10..m-19（共 11 个）；再收紧到 `m-1` 且看第 1 页的前 10 行。
+      await wrapper.get('[data-test="model-search"]').setValue('m-1');
+      await flushPromises();
+      const filtered = modelsOf(25).filter((m) => m.model_name.includes('m-1'));
+      expect(rowNames(wrapper)).toEqual(filtered.slice(0, 10).map((m) => m.model_name));
+      expect(wrapper.get('[data-test="models-pagination"]').find('[data-test="pagination-summary"]').text())
+        .toContain(String(filtered.length));
+      expect(wrapper.get('[data-test="pagination-page-1"]').attributes('aria-current')).toBe('page');
+
+      // 搜不到 ⇒ 表体给「没有匹配的模型」，不是空白也不是拿别的行顶。
+      await wrapper.get('[data-test="model-search"]').setValue('不存在的名字');
+      await flushPromises();
+      expect(wrapper.find('[data-test="model-row"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="model-search-empty"]').text()).toContain('没有匹配');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('模型数 ≤ 10 ⇒ 单页：全部渲染且没有第 2 页按钮', async () => {
+    const { wrapper } = await mountAdmin('/admin/llm', (url) =>
+      (url === '/api/admin/llm/providers' ? jsonResponse(200, providersWith(10)) : undefined));
+    try {
+      expect(rowNames(wrapper)).toHaveLength(10);
+      expect(wrapper.find('[data-test="pagination-page-2"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="pagination-next"]').attributes('disabled')).toBeDefined();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('删掉最后一页唯一那行 ⇒ 页码夹回有效页（不留在空页上）', async () => {
+    let deleted = false;
+    const { wrapper, fetchFn } = await mountAdmin('/admin/llm', (url, init) => {
+      if (url === '/api/admin/llm/providers') {
+        // 删除后 store 会重读 providers：桩也得把删掉的那条拿掉。
+        return jsonResponse(200, providersWith(deleted ? 10 : 11));
+      }
+      if (url === '/api/admin/llm/models/m11' && init?.method === 'DELETE') {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      }
+      return undefined;
+    });
+    try {
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+      expect(rowNames(wrapper)).toEqual(['m-11']);
+
+      await wrapper.get('[data-test="model-row"]').findAll('button')
+        .find((button) => button.text() === '删除')!.trigger('click');
+      await wrapper.get('[data-test="confirm-delete"]').trigger('click');
+      await flushPromises();
+      expect(callsTo(fetchFn, 'DELETE', '/api/admin/llm/models/m11')).toHaveLength(1);
+
+      // 只剩 10 条 ⇒ 只有 1 页：渲染第 1 页的 10 行，页码条不再有第 2 页。
+      expect(rowNames(wrapper)).toHaveLength(10);
+      expect(wrapper.find('[data-test="pagination-page-2"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="pagination-page-1"]').attributes('aria-current')).toBe('page');
+    } finally {
+      wrapper.unmount();
+    }
   });
 });

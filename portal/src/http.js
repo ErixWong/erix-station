@@ -4967,6 +4967,9 @@ async function handleSessionDelegates(req, res, ctx, sessionId) {
     parentRunId: requireDelegateRunId(url),
     userSpaceRoot: ctx.config.userSpaceRoot,
     activity: url.searchParams.get('activity') === '1',
+    // #1213 切片 4：页码式分页（§1.3）——默认 10、上限 100，非法/缺省回落，生效值回显在 `pagination`。
+    page: url.searchParams.get('page'),
+    pageSize: url.searchParams.get('page_size'),
   });
   return sendJson(res, 200, result);
 }
