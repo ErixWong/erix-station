@@ -77,3 +77,32 @@ describe('adminSeatContent.loadUsers（GET /api/admin/fdes，issue #1213 第一�
     expect(store.loading).toBe(false);
   });
 });
+
+// issue #1213 评审返修：旧后端只回 `{ dirs }`（无 `items`）⇒ 合成单页分页元数据。
+describe('adminSeatContent.loadDirs（issue #1213 评审返修：旧 `{dirs}` 形状）', () => {
+  it('旧形状 15 个目录 ⇒ 单页元数据（page=1 / page_size=15 / total_pages=1）', async () => {
+    const dirs = Array.from({ length: 15 }, (_, i) => ({
+      name: `d${i + 1}`, cwd: `~/projects/d${i + 1}`, running_count: 0, queued_count: 0,
+    }));
+    const urls = stubFetch(() => jsonResponse(200, { dirs }));
+    const store = useAdminSeatContentStore();
+
+    const data = await store.loadDirs('alpha-fde', { page: 1, pageSize: 10 });
+
+    expect(urls[0]).toContain('/api/admin/fdes/alpha-fde/dirs?page=1&page_size=10');
+    expect(data.items).toHaveLength(15);
+    expect(data.pagination).toEqual({ page: 1, page_size: 15, total: 15, total_pages: 1 });
+  });
+
+  it('新形状（带 `items` + `pagination`）照旧原样透传，不被旧形状判定吃掉', async () => {
+    stubFetch(() => jsonResponse(200, {
+      items: [{ name: 'd1', cwd: '~/projects/d1', running_count: 0, queued_count: 0 }],
+      pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 },
+    }));
+    const store = useAdminSeatContentStore();
+
+    const data = await store.loadDirs('alpha-fde', { page: 1, pageSize: 10 });
+
+    expect(data.pagination).toEqual({ page: 1, page_size: 10, total: 12, total_pages: 2 });
+  });
+});

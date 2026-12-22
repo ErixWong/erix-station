@@ -183,4 +183,28 @@ describe('DirSelect · issue #1213 目录分页', () => {
     expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(false);
     expect(dirOptions(wrapper)).toHaveLength(4); // 3 目录 + ＋ 新建应用
   });
+
+  // issue #1213 评审返修：旧后端只回 `{ dirs }` ⇒ 全量单页，15 个目录也不得出现页码条。
+  it('旧 `{dirs}` 形状 15 个目录：全量渲染、页码条不出现（不按请求的 page_size=10 造多页）', async () => {
+    const many = Array.from({ length: 15 }, (_, i) => ({
+      name: `d${i + 1}`, cwd: `~/projects/d${i + 1}`, running_count: 0, queued_count: 0,
+    }));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/dirs')) {
+        return new Response(JSON.stringify({ dirs: many }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{"items":[]}', { status: 200 });
+    }));
+    const store = useWorkbenchStore();
+    const wrapper = mount(DirSelect, { props: {}, global: { plugins: [i18n] } });
+    await store.initWorkspace();
+    await flushPromises();
+    expect(store.dirs).toHaveLength(15);
+    expect(store.dirsTotalPages).toBe(1);
+    expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(false);
+    expect(dirOptions(wrapper)).toHaveLength(16); // 15 目录 + ＋ 新建应用（不重复）
+  });
 });

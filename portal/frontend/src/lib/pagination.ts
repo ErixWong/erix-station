@@ -51,6 +51,23 @@ export function normalizePagination(
 }
 
 /**
+ * 旧后端 / 旧桩的「全量列表」形状（只有 `dirs`、没有 `items`/`pagination`）的分页元数据
+ * （issue #1213 评审返修）：前端一次就拿到了**全量**，所以只能是**单页**——
+ * `page: 1`、`page_size: max(itemCount, 1)`、`total: itemCount`、`total_pages: itemCount === 0 ? 0 : 1`。
+ * 若仍按请求的 `page_size=10` 推导 `total_pages`，目录 >10 时会显示多页页码条，而翻页拿回来
+ * 的还是同一份全量列表（页码条骗人）。
+ */
+export function legacySinglePageMeta(itemCount: number): PaginationMeta {
+  const count = itemCount > 0 ? itemCount : 0;
+  return {
+    page: 1,
+    page_size: Math.max(count, 1),
+    total: count,
+    total_pages: count === 0 ? 0 : 1,
+  };
+}
+
+/**
  * 越界页判据（issue #1213 评审返修）：数据缩水后服务端按契约回空 `items` + 更小的 `total_pages`，
  * 但请求里的 `page` 被原样回显 ⇒ `page > total_pages` 且 `total > 0`。
  * 返回应当夹回的页码（= `total_pages`），否则 `null`。四视图共用这一个判据，口径只有一份。

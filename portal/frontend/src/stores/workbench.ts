@@ -25,7 +25,7 @@ import { DIR_NAME_RE, SESSION_TITLE_MAX_LEN } from '../lib/constants';
 // issue #85：工具卡片折叠记忆的会话级复位（挂在各 resetStreamState 宿主调用点）。
 import { clearExpandedToolCalls } from '../lib/toolCallExpansion';
 // issue #1213 分页切片 3：目录下拉改页码式（`GET /api/dirs?page=&page_size=` → `{items, pagination}`）。
-import { normalizePagination, type PaginatedResponse } from '../lib/pagination';
+import { legacySinglePageMeta, normalizePagination, type PaginatedResponse } from '../lib/pagination';
 // #449：换账号复位要把登录第二步的待决凭证（pending_token/factor）一起清掉——它住在 auth store。
 // 方向只有这一个（workbench → auth）：反向 import 会把整个工作台面拖进登录页首屏 chunk，
 // 理由与 lib/userScope.ts 头注同源。
@@ -1232,9 +1232,14 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       const data = await api<PaginatedResponse<DirInfo> & { dirs?: DirInfo[] }>(`/api/dirs?${qs.toString()}`);
       if (reqSeq !== dirsReqSeq.value) return; // 过期响应：这轮目录列表已被更新的请求（或换账号复位）接管
       const items = Array.isArray(data.items) ? data.items : (data.dirs ?? []);
-      const meta = normalizePagination(data.pagination, {
-        page: wantPage, pageSize: wantSize, itemCount: items.length,
-      });
+      // issue #1213 评审返修：旧后端/旧桩只回 `{ dirs }`（没有 `items`）⇒ 那一份就是**全量**，
+      // 固定成单页（`page_size = items.length`）；再按请求的 page_size 推 total_pages 会凭空
+      // 生成多页页码条，翻页却还是拿回同一份全量列表。
+      const meta = Array.isArray(data.items)
+        ? normalizePagination(data.pagination, {
+          page: wantPage, pageSize: wantSize, itemCount: items.length,
+        })
+        : legacySinglePageMeta(items.length);
       dirs.value = items;
       dirsPage.value = meta.page;
       dirsPageSize.value = meta.page_size;

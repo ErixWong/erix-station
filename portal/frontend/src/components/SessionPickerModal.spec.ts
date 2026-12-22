@@ -231,6 +231,42 @@ describe('SessionPickerModal（issue #94 评审裁决瘦身版）', () => {
     expect(wrapper.find('[data-test="picker-load-more"]').exists()).toBe(false); // 到底 ⇒ 消失
     wrapper.unmount();
   });
+
+  // issue #1213 评审返修：焦点在「加载更多」按钮上按 Enter 要走原生激活（加载更多），不能误选高亮会话。
+  it('评审返修：聚焦 `picker-load-more` 按 Enter ⇒ 带 cursor 加载更多，不选中/不关闭会话', async () => {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => {
+      return fetchMock.mock.calls.length === 1
+        ? okBody(ITEMS, 'cur-picker-enter')
+        : okBody([{ id: 's3', title: '第三条', cwd: '~/projects/demo', updated_at: T0 }], null);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onSelect = vi.fn();
+    const onClose = vi.fn();
+    const wrapper = mountModal({}, { onSelect, onClose });
+    await tick();
+
+    const more = wrapper.get('[data-test="picker-load-more"]');
+    (more.element as HTMLElement).focus();
+    expect(document.activeElement).toBe(more.element);
+    // dialog 上的 keydown 会收到这个冒泡的 Enter；按钮自带的原生激活不在 jsdom 里，
+    // 所以直接调目标处的行为判据：处理器不得 preventDefault、不得选会话。
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    more.element.dispatchEvent(ev);
+    await tick();
+
+    expect(ev.defaultPrevented).toBe(false); // 没被 dialog 抠走（否则按钮的原生激活就没了）
+    expect(onSelect).not.toHaveBeenCalled(); // 没选中高亮会话
+    expect(onClose).not.toHaveBeenCalled();
+    // 再直接触发一次点击（模拟原生激活）⇒ 带 cursor 的续页请求，列表追加。
+    await more.trigger('click');
+    await tick();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const url = new URL(String(fetchMock.mock.calls[1][0]), 'http://x');
+    expect(url.searchParams.get('cursor')).toBe('cur-picker-enter');
+    expect(wrapper.findAll('li[role="option"]')).toHaveLength(3);
+    expect(onSelect).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
 });
 
 // ---------------------------------------------------------------------------

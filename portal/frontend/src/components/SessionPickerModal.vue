@@ -44,6 +44,10 @@ function onKeydown(e: KeyboardEvent) {
     return;
   }
   const n = items.value.length;
+  // issue #1213 评审返修：焦点在交互元素（如底部的「加载更多」按钮）上时，Enter 要放行给原生激活，
+  // 不能被 dialog 抠走（否则按 Enter 选中的是高亮会话，而不是加载更多）。
+  const target = e.target;
+  if (target instanceof Element && target.closest('button, a, input, select, textarea, [role="button"]')) return;
   if (n === 0) return;
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();

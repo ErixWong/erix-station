@@ -2603,7 +2603,7 @@ run 终态产物 bundle 取回（runner §6.6）。鉴权：**admin 或 run 属�
 | `occupied_count` | 该段活行数（`released` 不计） |
 | `fde_names` | **数组**（按名字升序、去重）。单端口覆盖可以造出「一段里多个 FDE」的 mixed 形状 ⇒ 只显示第一个会骗人 |
 | `free_blocks.items` | **整段无人占用**的对齐块起点，升序，默认前 `50` 段（`?limit=` 可改）。段内有 1 个活行就整段不进这里（与 `firstFreePreviewBlockStart` 的整块跳过一致，避免把外来行侵吞进自己的段里） |
-| `free_blocks.has_more` / `limit` / `next_after` | `has_more=true` ⇒ 还有更多空闲段没列出来（等价于 `summary.free > items.length`）；`limit` = 本次 `items` 的条数上限；`next_after` = 续页游标（本页最后一个空闲段起点，`has_more=false` 时为 `null`）——回传给 `?after=<next_after>` 取下一批 |
+| `free_blocks.has_more` / `limit` / `next_after` | `has_more=true` ⇒ 当前游标（无 `after` 时即从头）之后还有未列出的空闲段；`summary.free` 是整号池空闲段总数（不随 `after` 变）；`limit` = 本次 `items` 的条数上限；`next_after` = 续页游标（本页最后一个空闲段起点，`has_more=false` 时为 `null`）——回传给 `?after=<next_after>` 取下一批 |
 | `summary` | `partial` = 该段被占 1–9 个；`occupied` = 占满整块。`free + partial + occupied == total_blocks`，且 `partial + occupied == occupied_blocks.length`（数的是**全部**段，不是列出来的那几条） |
 
 `?limit=` 口径：**缺省 / 空串（`?limit=`）= 不修改 ⇒ 用默认值 50**（与门户「留空 = 不修改」的既有语义一致）；

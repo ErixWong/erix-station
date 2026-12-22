@@ -1120,4 +1120,67 @@ describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
       wrapper.unmount();
     }
   });
+
+  it('评审返修：旧形状（只回 `{dirs}`，15 个）⇒ 全量单页（不出现多页页码条、不重复）', async () => {
+    const LEGACY_DIRS = Array.from({ length: 15 }, (_, i) => ({
+      name: `d${i + 1}`, cwd: `~/projects/d${i + 1}`, running_count: 0, queued_count: 0,
+    }));
+    const handler = (url: string): Response | undefined => {
+      if (url.startsWith('/api/admin/fdes/alpha-fde/dirs')) {
+        return jsonResponse(200, { dirs: LEGACY_DIRS }); // 旧后端：没有 items/pagination
+      }
+      return pagedDirsHandler(url);
+    };
+    const { wrapper } = await mountSeat(handler, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      // 全量渲染（15 个目录 + 「全部应用」），且只请求了一次（没有凭空多出的第 2 页）。
+      expect(dirOptions(wrapper)).toHaveLength(16);
+      expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('评审返修：翻到第 2 页失败 ⇒ 保留上一页目录与页码条 + 错误行可见，点重试成功恢复第 2 页', async () => {
+    let failPage2 = true;
+    const handler = (url: string): Response | undefined => {
+      if (url.startsWith('/api/admin/fdes/alpha-fde/dirs')) {
+        const p = new URL(url, 'http://x').searchParams;
+        if (p.get('page') === '2' && failPage2) {
+          return jsonResponse(500, { error: { code: 'boom', message: '目录炸了' } });
+        }
+        return pagedDirsHandler(url);
+      }
+      return pagedDirsHandler(url);
+    };
+    const { wrapper, fetchMock } = await mountSeat(handler, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      expect(dirOptions(wrapper)).toHaveLength(11); // d1..d10 + 「全部应用」
+
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+      await flushPromises();
+      // 上一页数据与分页元数据都还在（清零会把页码条一起抹掉、也没法重试）。
+      expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(true);
+      const kept = dirOptions(wrapper).map((o) => o.attributes('value'));
+      expect(kept).toContain('~/projects/d1');
+      expect(kept).not.toContain('~/projects/d11');
+      // 错误可见，且有重试按钮。
+      expect(wrapper.get('[data-test="dirs-error"]').text()).toContain('目录炸了');
+      expect(wrapper.find('[data-test="dirs-retry"]').exists()).toBe(true);
+
+      failPage2 = false;
+      await wrapper.get('[data-test="dirs-retry"]').trigger('click');
+      await flushPromises();
+      // 重试重发的是失败的那一页（第 2 页），而不是回到已展示的第 1 页。
+      expect(dirParams(fetchMock, 2).get('page')).toBe('2');
+      expect(wrapper.find('[data-test="dirs-error"]').exists()).toBe(false); // 成功清错
+      const after = dirOptions(wrapper).map((o) => o.attributes('value'));
+      expect(after).toContain('~/projects/d11');
+      expect(after).toContain('~/projects/d12');
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

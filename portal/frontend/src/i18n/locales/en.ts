@@ -1099,6 +1099,7 @@ export const en = {
         untitled: '(untitled)',
         dirLabel: 'Application',
         dirAll: 'All applications',
+        dirsLoadFailed: 'Failed to load the application list (previous page kept): ',
         refresh: 'Refresh',
         running: 'running',
         runningCount: '{count} running',

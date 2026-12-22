@@ -1101,6 +1101,7 @@ export const zhCN = {
         untitled: '（无标题）',
         dirLabel: '应用',
         dirAll: '全部应用',
+        dirsLoadFailed: '应用列表加载失败（已保留上一页）：',
         refresh: '刷新',
         running: '运行中',
         runningCount: '{count} 运行',

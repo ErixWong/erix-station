@@ -69,6 +69,10 @@ const dirsPageSize = ref(DIRS_PAGE_SIZE_DEFAULT);
 const dirsTotal = ref(0);
 const dirsTotalPages = ref(0);
 const dirsLoading = ref(false);
+/** 目录下拉的加载错误（issue #1213 评审返修）：失败时保留上一页数据，错误行 + 重试按钮在旁边。 */
+const dirsError = ref('');
+/** 失败时记住用户请求的那一页，重试直接重发它（不是回到已展示的那一页）。 */
+const dirsRetryTarget = ref<{ page: number; pageSize: number } | null>(null);
 /** 见过的目录项（按 cwd 缓存）：选中项不在当前页时仍能把它显示出来。 */
 const dirsKnown = ref(new Map<string, SeatDir>());
 /** 会话目录过滤：`''` = 全部目录；否则是某个目录的 `cwd`（形如 `~/projects/<name>`）。 */
@@ -255,8 +259,11 @@ function applyDirFilter(cwd: string): void {
 }
 
 /**
- * 读目录下拉的数据源（`dirs` 端点，页码式）；失败不阻断会话/树（下拉退化为只有「全部」）。
- * issue #1213 分页切片 3：`page`/`page_size` 透传；分页元数据用 `normalizePagination` 兼容。
+ * 读目录下拉的数据源（`dirs` 端点，页码式）；失败不阻断会话/树。
+ * issue #1213 分页切片 3：`page`/`page_size` 透传；分页元数据用 `normalizePagination` 兼容
+ *（旧形状的全量单页元数据由 store.loadDirs 合成，见 `legacySinglePageMeta`）。
+ * 评审返修：失败时**保留上一页数据与分页元数据**（清掉会把页码条一起抹掉、也没法重试当前页），
+ * 只置 `dirsError`，错误行 + 重试按钮重发当前页。
  */
 async function loadDirsInto(page = dirsPage.value, pageSize = dirsPageSize.value): Promise<void> {
   if (!selectedFde.value) return;
@@ -273,13 +280,20 @@ async function loadDirsInto(page = dirsPage.value, pageSize = dirsPageSize.value
     dirsPageSize.value = meta.page_size;
     dirsTotal.value = meta.total;
     dirsTotalPages.value = meta.total_pages;
-  } catch {
-    dirs.value = [];
-    dirsTotal.value = 0;
-    dirsTotalPages.value = 0;
+    dirsError.value = '';
+    dirsRetryTarget.value = null;
+  } catch (e) {
+    dirsError.value = e instanceof Error ? e.message : String(e);
+    dirsRetryTarget.value = { page, pageSize };
   } finally {
     dirsLoading.value = false;
   }
+}
+
+/** 点错误行的「重试」：重发上一次失败的那一页（没记录就重发当前页）。 */
+function retryDirs(): void {
+  const target = dirsRetryTarget.value;
+  void loadDirsInto(target?.page ?? dirsPage.value, target?.pageSize ?? dirsPageSize.value);
 }
 
 function onDirsPageChange(next: number): void {
@@ -373,6 +387,8 @@ function onFdeChange(): void {
   dirsPageSize.value = DIRS_PAGE_SIZE_DEFAULT;
   dirsTotal.value = 0;
   dirsTotalPages.value = 0;
+  dirsError.value = '';
+  dirsRetryTarget.value = null;
   dirsKnown.value = new Map();
   dirFilter.value = '';
   childMap.value = new Map();
@@ -627,6 +643,22 @@ watch(includeArchived, () => {
               @update:page="onDirsPageChange"
               @update:page-size="onDirsPageSizeChange"
             />
+            <!-- issue #1213 评审返修：目录加载失败时保留上一页数据，错误行 + 重试重发当前页 -->
+            <div
+              v-if="dirsError"
+              data-test="dirs-error"
+              class="flex items-center gap-2 text-xs"
+            >
+              <p class="syserr min-w-0 flex-1">
+                {{ t('admin.seatContent.sessions.dirsLoadFailed') }}{{ dirsError }}
+              </p>
+              <button
+                type="button"
+                data-test="dirs-retry"
+                class="shrink-0 rounded border border-black/15 px-2 py-0.5 text-xs hover:bg-black/5"
+                @click="retryDirs"
+              >{{ t('common.retry') }}</button>
+            </div>
             <input
               v-model="searchQ"
               type="search"

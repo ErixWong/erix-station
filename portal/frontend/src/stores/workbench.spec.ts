@@ -3632,3 +3632,36 @@ describe('workbench store · issue #1213 会话列表游标续页', () => {
     expect(store.sessionsNextCursor).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1213 评审返修：旧后端只回 `{ dirs }`（无 `items`/`pagination`）时按**全量单页**处理
+// ---------------------------------------------------------------------------
+describe('workbench store · issue #1213 评审返修：旧 `{dirs}` 形状不造多页', () => {
+  const MANY_DIRS = Array.from({ length: 15 }, (_, i) => ({
+    name: `d${i + 1}`,
+    cwd: `~/projects/d${i + 1}`,
+    running_count: 0,
+    queued_count: 0,
+  }));
+
+  it('旧形状 15 个目录 ⇒ 分页元数据固定单页（page_size=15、total_pages=1），不按请求的 10 推多页', async () => {
+    mockFetch((url) => {
+      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: MANY_DIRS } };
+      return { status: 200, body: { items: [], next_cursor: null } };
+    });
+    const store = useWorkbenchStore();
+    await store.loadDirs();
+
+    expect(store.dirs).toHaveLength(15); // 全量渲染
+    expect(store.dirsPage).toBe(1);
+    expect(store.dirsTotal).toBe(15);
+    expect(store.dirsPageSize).toBe(15); // = items.length（而不是请求里的 10）
+    expect(store.dirsTotalPages).toBe(1); // 单页 ⇒ 页码条不出现
+
+    // 就算有人硬发第 2 页，旧后端仍回同一份全量 ⇒ 仍落回单页、不重复（不会 15+15）。
+    await store.setDirsPage(2);
+    expect(store.dirs).toHaveLength(15);
+    expect(store.dirsPage).toBe(1);
+    expect(store.dirsTotalPages).toBe(1);
+  });
+});
