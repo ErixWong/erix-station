@@ -59,10 +59,20 @@
 - **总时限**：每次操作有总 deadline（默认 `timeout_ms = 60 000`，上限 300 000 ms），覆盖协商、握手
   与调用；超时即中止连接。
 - **结果形状**：把上游内容归一成 `content:[{type:'text',text}]`；保留 `isError` 与
-  `structuredContent`；非文本块给摘要（如 `[image omitted]`）。给模型的大结果做裁剪（头 12 KiB +
-  尾 8 KiB + 截断标记）；完整原文保留在 `mcp_call_logs`。
+  `structuredContent`；非文本块给摘要（如 `[image omitted]`）。给模型的结果超过 20 KiB 时截为头 12 KiB +
+  尾 8 KiB + 截断标记（标出省略字节数，并指向调用历史）；`structuredContent` 序列化后超过 8 KiB 则省略，
+  换成一行省略说明。`mcp_call_logs` 保留**完整原文**（不静默截断），`bytes` = request + response 的
+  UTF-8 字节数。
+- **凭据脱敏**：上游回显的凭据值在离开平台运行时前一律替换为 `***` —— 归一化结果
+  （`content[].text` 与 `structuredContent`）、映射后的错误消息、以及写入 `mcp_call_logs` 的
+  `request` / `response` 文本里都换。脱敏在平台侧做（长的值先换），同时覆盖原始字面与 JSON 转义
+  形态（值含 `"` / `\` / 换行时在 JSON 报文里是转义形态）；结构化深度脱敏也改写对象**键名**且
+  不设深度上限（防环用 `WeakSet`），所以值不会到模型、管理界面或历史行。
 - **URL 策略**：只允许 `http` / `https`；拒绝带 `userinfo` 的 URL。不加 host allowlist：URL 由
-  管理员配置，按配置信任。重定向逐跳重新校验，跨源时丢弃注入的凭据头。
+  管理员配置，按配置信任。重定向逐跳重新校验，跨源时丢弃注入的凭据头、`authorization` /
+  `proxy-authorization` 与会话头 `mcp-session-id`。（实现方式：客户端用
+  `redirect: 'manual'` 发请求、自己逐跳跟 —— 每一跳都校目标 URL、超过跳数上限就报错，源变了就把下一跳请求里
+  注入的凭据头名剔除。）
 - **头策略**：凭据头名必须是合法 HTTP token，且不得与传输层自管头（`Host`、`Content-Length`、
   `Content-Type`、`Accept`、`Transfer-Encoding`、`Connection`、`Mcp-Session-Id`、
   `Mcp-Protocol-Version`、`Mcp-Method`、`Mcp-Name`）大小写不敏感地冲突。头名与值禁止 CR/LF 与
@@ -164,7 +174,15 @@ CREATE INDEX mcp_call_logs_created_idx   ON mcp_call_logs (created_at);
 也永不物化进 FDE 容器。
 
 **配置失效**：修改 `url`、`protocol`、`timeout_ms` 或任一凭据槽值，都会把 `last_check_ok` 置回
-false、`tools_cache` 清成 `'[]'`、`tools_cache_at` 清空；必须重新测试与刷新后才能启用。
+false、`tools_cache` 清成 `'[]'`、`tools_cache_at` 清空；必须重新测试与刷新后才能启用。同一批写入还会把
+`mcp_servers.config_version` +1（迁移 `0066`）。`testServer` / `refreshTools` 在网络调用前读一次该值，
+成功与**失败**分支都校**原子** CAS（都与 `mcp_call_logs` / 审计写入同一事务）：写入用带行锁的
+`UPDATE ... WHERE id = $1 AND config_version = $n`；刷新**失败**分支在事务里 `SELECT config_version ...
+FOR UPDATE` 锁行后比对（不写缓存也不写闸）——行锁把「比对 → 写日志 → 提交」与配置更新
+（`updateServer` / `setCredentialValue` / `clearCredentialValue`）串行化，所以比对通过后到日志落库之前
+不可能再插进一次配置变更；对不上 ⇒ 运行期间配置变过 ⇒ 旧结果被丢弃（既不写 `last_check_ok` / 旧
+`last_error_code` / `tools_cache`，也不把旧错误冒充当前配置的结果，只记一条 `mcp_config_changed` 日志），
+调用回 `mcp_config_changed`。
 
 ---
 
@@ -225,7 +243,10 @@ MCP 平台运行时（portal）
 - 每次调用平台侧都重新查授权；停用服务器或撤销 grant 在下一次调用生效（正在跑的 run 可能仍显示
   旧目录）。
 - 错误码：`mcp_unreachable`、`mcp_call_timeout`、`mcp_bad_response`、`mcp_credential_missing`、
-  `mcp_policy_denied`、`mcp_disabled`、`mcp_not_ready`、`mcp_tool_unknown`。
+  `mcp_policy_denied`、`mcp_disabled`、`mcp_not_ready`、`mcp_tool_unknown`；`test` / `refresh-tools`
+  在配置中途被改时额外回 `mcp_config_changed`（§3）。
+- 策略拒绝即使审计写入本身失败也是 fail-closed：依旧拒绝、零上游请求、响应形状不变，只是 body 附带
+  `auditFailed: true`，并记一行 `warn` 日志（不含 args、不含凭据值）。不会把 403 变成 500。
 
 ---
 
@@ -285,8 +306,12 @@ MCP 平台运行时（portal）
 | | `audit_log` | `mcp_call_logs` |
 |---|---|---|
 | 记什么 | 管理配置变更（服务器增改删、凭据设置/删除记 `{slot,set}`、授权切换、历史清理条数）+ 授权拒绝 | 每次上游交互：`call`、`tools_list`、`test` |
-| 内容 | 只有元数据；**无 args、无结果、无凭据值** | 完整 request/response 原文（仅管理员可见） |
+| 内容 | 只有元数据；**无 args、无结果、无凭据值** | 完整 request/response 原文（仅管理员可见），上游回显的凭据值换为 `***` |
 | 生命周期 | 长期保留 | 手动清理 + 自动保留期 |
+
+补充：历史文本原样落库 —— 不静默截断；`bytes` = `request` + `response` 的 UTF-8 字节数。面向模型的
+裁剪（§2）只影响模型看到的内容。策略拒绝的审计写失败时调用依旧被拒，带 `auditFailed: true` 与
+`warn` 日志。
 
 ---
 
@@ -349,14 +374,29 @@ POST /api/internal/mcp/call      # { mark, tool, args }
 
 `capability_*` 表留给技能市场；旧 `kind='mcp'` 行退役/惰性化。
 
+**实现注记（issue #1237 切片 5，已落地）**：
+
+- 退役本体是纯数据迁移 `deploy/migrations/0065-retire-legacy-mcp.sql`
+  （`DELETE FROM capability_items WHERE kind = 'mcp'`，不可逆；级联清掉 `capability_params` /
+  `capability_param_values` / `capability_files` / `fde_capability_installs`）。冻结的 `schema.sql` 基线不动；
+- `portal/src/mcp-hub.js`、`portal/src/mcp-credentials.js`、`portal/src/capability-metrics.js` 及其测试已删除；
+  `kind:'mcp'` 回到 `409 capability_kind_unsupported`（portal.md §4.18），审计动作
+  `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked` / `internal.mcp_servers_resolved` /
+  `internal.mcp_hub_call` / `capability_policy_denied` 一并删除；
+- 管理面另有 `GET /api/admin/mcp/logs/:id`（单行完整请求/响应原文），`GET /api/admin/mcp/servers/:id`
+  附带缓存的 `tools` 清单（portal.md §4.26）；
+- `mcp_call_logs` 的保留期是后台职责 `purgeOldLogs`（分批，由小时级 reaper 槽位驱动），不是端点。
+
 ---
 
 ## 11. 安全红线
 
 1. 容器 token → FDE → 用户 → 角色；body 永不自报身份。
 2. 拒绝 ⇒ 403 + 审计 + 零上游请求。
-3. 凭据不离开平台 DB/运行时：不进物化文件、日志、审计、错误或响应；写面只回 `has_value`。
-4. URL 只允许 `http`/`https`；禁 userinfo；重定向逐跳校验且跨源丢注入头；保留头名与 CRLF 拒绝。
+3. 凭据不离开平台 DB/运行时：不进物化文件、日志、审计、错误或响应；写面只回 `has_value`；上游回显的
+   凭据值在结果、错误与调用历史文本里一律脱敏为 `***`。
+4. URL 只允许 `http`/`https`；禁 userinfo；重定向逐跳校验且跨源丢注入头与会话头 `mcp-session-id`
+   （`redirect: 'manual'`，逐跳由客户端自跟）；保留头名与 CRLF 拒绝。
 5. 管理 UI/API 要求 `is_admin`；`is_admin` 本身不给 MCP 调用权。
 6. 不做运行时审批；靠 grant、启用闸、服务器停用做到 fail-closed。
 

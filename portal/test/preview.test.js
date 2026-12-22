@@ -225,6 +225,17 @@ class PreviewPool {
       const u = this.users.find((x) => x.id === params[0]);
       return { rows: u ? [{ ...u }] : [] };
     }
+    // 切片 1（迁移 0064）：`checkExposure` 的凭证主体判定（`SELECT u.id, r.is_admin, u.status
+    // FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`）。
+    // 按 SQL 说的做：is_admin 来自角色行（本假池只两条种子角色：admin ⇒ true，其余 ⇒ false）。
+    if (sql.includes('FROM users u JOIN roles r ON r.id = u.role_id')) {
+      const u = this.users.find((x) => x.id === params[0]);
+      return {
+        rows: u
+          ? [{ id: u.id, is_admin: u.is_admin === true || u.role === 'admin', status: u.status }]
+          : [],
+      };
+    }
 
     if (sql.includes("kind = 'ticket'")) {
       const h = params[0];
@@ -381,10 +392,12 @@ test('issuePreviewTicket：private owner 可签、存哈希不存明文、他人
 });
 
 test('issuePreviewTicket：admin 代签他人 private 放行（issuer=subject=admin）', async () => {
-  const { pool } = makePool({ users: [{ id: 'u1', role: 'fde', status: 'active' }, { id: 'u9', role: 'admin', status: 'active' }] });
+  const { pool } = makePool({ users: [{ id: 'u1', role: 'fde', status: 'active' }, { id: 'u9', role: 'admin', is_admin: true, status: 'active' }] });
   const out = await issuePreviewTicket(pool, config, {
     allocationId: 'pa1',
-    session: { user: { id: 'u9', role: 'admin' } },
+    // 切片 1（迁移 0064）：会话用户的 DTO 现在带 `is_admin`（来自 `roles.is_admin`）——
+    // issuePreviewTicket 的可见性判据读的是这一位，不再是角色名。
+    session: { user: { id: 'u9', role: 'admin', is_admin: true } },
     now: NOW,
   });
   assert.ok(out.ticket);

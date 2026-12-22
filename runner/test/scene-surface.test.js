@@ -30,14 +30,20 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildSceneSurface, buildMcpScenes, buildExtraDirectSchemas, buildSkillScenes, CORE_SCENE_ID } from '../worker.js';
+import { buildSceneSurface, buildExtraDirectSchemas, buildSkillScenes, CORE_SCENE_ID } from '../worker.js';
 import { createScene, SCENE_TOOLS_DEFINITION } from 'erix-agent/tools';
 
 const workerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'worker.js');
 const workerSource = readFileSync(workerPath, 'utf8');
 
 // ---------------------------------------------------------------------------
-// fixture：假 schema（真名字，避免与真工具面漂移）+ 两个 deferred 场景（一个 MCP server、一个技能）
+// fixture：假 schema（真名字，避免与真工具面漂移）+ 两个 deferred 场景（一个带命名空间前缀的
+// 外部工具场景、一个技能）。
+//
+// 切片 3（docs/design/mcp-platform.md §5/§10）：MCP 侧**不再**有 `mcp__*` 的 direct 展开、
+// 也没有 per-server 的 deferred 场景（旧 `buildMcpScenes` 已删）——MCP 只剩 `mcp` 一个网关
+// 直接声明工具。本文件原来用 `buildMcpScenes` 造的那两个场景改成**本地夹具**：它们要钉的
+// 判据（deferred 不进声明集 / 进目录 / 装载后长出来 / 前缀防撞名）与来源无关。
 // ---------------------------------------------------------------------------
 
 /** 直接声明集的 schema（名字取真实工具名：文件 / shell / notes / recall / `mcp` 网关本体）。 */
@@ -50,20 +56,34 @@ function directSchemas() {
 const FILE_ONLY_SCHEMAS = () => ['readFile', 'glob', 'edit', 'writeFile', 'tree']
   .map((name) => ({ name, description: `${name} desc`, inputSchema: { type: 'object', properties: {} } }));
 
-/** 假 `createMcpTool` 返回体：只喂 `buildMcpScenes` 真正消费的 `direct` + `executeTool`。 */
-function fakeMcpTool({ calls = [] } = {}) {
-  return {
-    schemas: [{ name: 'mcp', description: 'gateway', inputSchema: { type: 'object' } }],
-    direct: [
-      { name: 'mcp__github__fetch', server: 'github', tool: 'fetch', description: 'fetch a repo', inputSchema: { type: 'object', properties: {} } },
-      { name: 'mcp__github__issue', server: 'github', tool: 'issue', description: 'file an issue', inputSchema: { type: 'object', properties: {} } },
-      { name: 'mcp__postgres__query', server: 'postgres', tool: 'query', description: 'sql', inputSchema: { type: 'object', properties: {} } },
-    ],
-    executeTool: async (name, input, ctx) => {
-      calls.push({ name, signal: ctx?.signal ?? null });
-      return { content: `mcp:${name}` };
-    },
-  };
+/** 带命名空间前缀的 deferred 场景（`mcp:<server>` 那个形状）：本地夹具，不依赖生产代码。 */
+function fakePrefixedScenes({ calls = [] } = {}) {
+  const rows = [
+    { name: 'mcp__github__fetch', server: 'github', description: 'fetch a repo' },
+    { name: 'mcp__github__issue', server: 'github', description: 'file an issue' },
+    { name: 'mcp__postgres__query', server: 'postgres', description: 'sql' },
+  ];
+  const byServer = new Map();
+  for (const row of rows) {
+    if (!byServer.has(row.server)) byServer.set(row.server, []);
+    byServer.get(row.server).push(row);
+  }
+  return [...byServer.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([server, list]) => createScene({
+      id: `mcp:${server}`,
+      summary: `${server} 的 deferred 工具（按需装载）`,
+      tools: list.map((row) => ({
+        name: row.name,
+        description: row.description,
+        inputSchema: { type: 'object', properties: {} },
+        exposure: 'deferred',
+        execute: async (input, context) => {
+          calls.push({ name: row.name, signal: context?.signal ?? null });
+          return { content: `mcp:${row.name}` };
+        },
+      })),
+    }));
 }
 
 /** 假的一技能一场景（形状 = `buildSkillTools({perSkillScenes:true})` 的返回条目）。 */
@@ -81,9 +101,9 @@ function fakeSkillScene(id, toolNames, exposure = 'deferred') {
   });
 }
 
-/** MCP 场景（走真的 `buildMcpScenes`，所以 deferred 标记是生产代码写的，不是 fixture 写的）。 */
+/** 场景夹具：前缀场景 + 技能场景，全部按 `exposure` 生产（反向自证时摊成直接声明）。 */
 function scenesFixture({ exposure = 'deferred' } = {}) {
-  const mcpScenes = buildMcpScenes({ mcpTool: fakeMcpTool(), runId: 'run-1' });
+  const mcpScenes = fakePrefixedScenes();
   // 反向自证用的形态：MCP 条目也被摊成直接声明（等价于「所有场景都直接声明」）。
   const scenes = exposure === 'deferred'
     ? mcpScenes
@@ -242,24 +262,25 @@ test('K5b selected 缺省 = core + 全部场景；只给 core 时 deferred 场�
 // ---------------------------------------------------------------------------
 // K6 `mcp` 网关本体保持 direct；MCP 场景 id = server 名；装载后的执行带 signal 回 mcpTool
 // ---------------------------------------------------------------------------
-test('K6 mcp 网关保持 direct，场景 id = server 名，执行回到 mcpTool.executeTool', async () => {
+test('K6 `mcp` 网关保持 direct；切片 3 起 MCP 侧不再有 direct 展开与 per-server 场景', async () => {
   const calls = [];
-  const mcpTool = fakeMcpTool({ calls });
-  const scenes = buildMcpScenes({ mcpTool, runId: 'run-9' });
+  const scenes = fakePrefixedScenes({ calls });
   assert.deepEqual(scenes.map((s) => s.id), ['mcp:github', 'mcp:postgres'],
     '场景 id = 命名空间前缀 + server 名（按字典序稳定；前缀防与技能 id 撞名）');
   assert.deepEqual(scenes[0].definitions.map((d) => d.name), ['mcp__github__fetch', 'mcp__github__issue']);
   assert.deepEqual(scenes[0].definitions.map((d) => d.exposure), ['deferred', 'deferred'],
-    'MCP 条目必须 deferred（否则又变每轮全量重发）');
+    '场景条目必须 deferred（否则又变每轮全量重发）');
   const controller = new AbortController();
   await scenes[0].executeTool('mcp__github__fetch', {}, { signal: controller.signal });
   assert.deepEqual(calls, [{ name: 'mcp__github__fetch', signal: controller.signal }],
-    'signal 必须一路带到 mcpTool.executeTool（#211 口径）');
+    'signal 必须一路带到场景的 execute（#211 口径）');
   const { baseToolSchemas } = buildSceneSurface({
     reviewOnly: false, directTools: directSchemas(), scenes,
   });
-  assert.ok(baseToolSchemas.some((t) => t.name === 'mcp'), '网关 `mcp` 本体保持 direct（deferred 档 server 的既有入口）');
-  assert.equal(buildMcpScenes({ mcpTool: null }).length, 0, 'MCP 缺席（降级）⇒ 零场景，不抛');
+  assert.ok(baseToolSchemas.some((t) => t.name === 'mcp'), '网关 `mcp` 本体保持 direct');
+  // 源码锁：worker 里不再有 MCP 场景装配（旧 `buildMcpScenes` 已删，标注逐字禁回引）。
+  assert.ok(!/buildMcpScenes|createMcpTool|createMcpPool/.test(workerSource),
+    'worker.js 不得再引旧 MCP 装配（旧 MCP 通道已退役）');
 });
 
 // ---------------------------------------------------------------------------
@@ -297,8 +318,8 @@ test('K7 装载器必须进每轮回调：normal run 有 scene_tools，审查 ru
 // ---------------------------------------------------------------------------
 // K8：场景 id 全局唯一 —— MCP server 名与技能 id 撞名时**不许打死 run**
 // ---------------------------------------------------------------------------
-test('K8 MCP server 与技能同名 ⇒ 两个前缀不同，装配不抛', () => {
-  const mcpScenes = buildMcpScenes({ mcpTool: fakeMcpTool(), runId: 'run-8' });
+test('K8 带前缀场景与技能同名 ⇒ 两个前缀不同，装配不抛', () => {
+  const mcpScenes = fakePrefixedScenes();
   const skillScene = fakeSkillScene('skill:github', ['ghIssue']);
   assert.doesNotThrow(() => buildSceneSurface({
     reviewOnly: false, directTools: directSchemas(), scenes: [...mcpScenes, skillScene],

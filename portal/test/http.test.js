@@ -154,15 +154,16 @@ class AdminCreateHttpPool extends FakePool {
       this.gitAccounts.push({ fde_id: params[0], git_host_id: params[1] });
       return { rows: [] };
     }
-    if (sql.includes('INSERT INTO users (login, email, display_name, role, auth_source, status, password_hash, totp_secret, fde_name')) {
-      const [login, email, displayName, passwordHash, totpSecret, fdeName] = params;
+    // 切片 1（迁移 0064）：`createUser` 的 INSERT 现在写 `role_id`（不再写 `role` 旧枚举）。
+    if (sql.includes('INSERT INTO users (login, email, display_name, role_id, auth_source, status, password_hash, totp_secret, fde_name')) {
+      const [login, email, displayName, roleId, passwordHash, totpSecret, fdeName] = params;
       this.createdTotpSecrets.push(totpSecret);
       const row = {
         id: `created-${this.createdTotpSecrets.length}`,
         login,
         email,
         display_name: displayName,
-        role: 'fde',
+        role_id: roleId,
         fde_name: fdeName,
         auth_source: 'local',
         status: 'active',
@@ -171,9 +172,11 @@ class AdminCreateHttpPool extends FakePool {
         created_at: new Date(),
       };
       this.users.push(row);
+      const role = this.roleFields(row);
       return {
         rows: [{
-          id: row.id, login: row.login, display_name: row.display_name, role: row.role,
+          id: row.id, login: row.login, display_name: row.display_name, role: role.role_name,
+          role_id: role.role_id, role_name: role.role_name, is_admin: role.is_admin,
           fde_name: row.fde_name, auth_source: row.auth_source, status: row.status,
           created_at: row.created_at, totp_enabled: row.totp_secret !== null,
         }],
@@ -1033,10 +1036,10 @@ test('KDF 队列满 → 503 kdf_busy（快速失败，不无限排队）', async
     async query(sql) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
       // #1011：0053 后登录查询文案变 `lower(login) = lower($1)`，旧子串已不命中。
-      if (sql.includes('FROM users WHERE lower(login) = lower($1)')) {
+      if (/FROM users u JOIN roles r ON r\.id = u\.role_id\s+WHERE lower\(u\.login\) = lower\(\$1\)/.test(sql)) {
         await gate; // 持有 KDF 信号量，制造并发
         return {
-          rows: [{ id: 'u1', login: 'alice', display_name: 'Alice', role: 'admin', fde_name: null, auth_source: 'local', status: 'active', password_hash: passwordHash }],
+          rows: [{ id: 'u1', login: 'alice', display_name: 'Alice', role: 'admin', role_id: 'role-admin', role_name: 'admin', is_admin: true, fde_name: null, auth_source: 'local', status: 'active', password_hash: passwordHash }],
         };
       }
       if (sql.includes('INSERT INTO login_sessions')) return { rows: [{ id: 's1' }], rowCount: 1 }; // #1082：条件插入按 RETURNING 判命中，薄夹具须建模「插入 1 行」
@@ -1295,7 +1298,7 @@ test('forward-auth：Host 带端口（dev :8090）——cookie 已签发路径 2
         const g = grants.get(params[0]);
         return { rows: g ? [g] : [] };
       }
-      if (sql.includes('SELECT id, role, status FROM users WHERE id = $1')) {
+      if (sql.includes('FROM users u JOIN roles r ON r.id = u.role_id')) {
         return { rows: [{ id: 'u1', role: 'fde', status: 'active' }] };
       }
       return { rows: [] };
@@ -1361,7 +1364,7 @@ test('#997 预览 cookie 不带 Max-Age（会话 cookie）；TTL 现读只作用
           const g = grants.get(params[0]);
           return { rows: g ? [g] : [] };
         }
-        if (sql.includes('SELECT id, role, status FROM users WHERE id = $1')) {
+        if (sql.includes('FROM users u JOIN roles r ON r.id = u.role_id')) {
           return { rows: [{ id: 'u1', role: 'fde', status: 'active' }] };
         }
         if (/FROM runtime_settings/.test(String(sql))) {
@@ -1521,7 +1524,7 @@ test('#677 Tier 2A max_password_length：登录长度校验现读（非 config.m
 test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存哈希（portal.md §2.8）', async () => {
   const password = 'pw';
   const user = {
-    id: 'u1', login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alice',
+    id: 'u1', login: 'alice', display_name: 'Alice', role: 'fde', role_id: 'role-fde', role_name: 'fde', is_admin: false, fde_name: 'alice',
     auth_source: 'local', status: 'active',
     password_hash: await auth.hashPassword(password),
     totp_secret: totp.generateSecret(20), last_totp_step: null,
@@ -1531,8 +1534,8 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
     grants,
     async query(sql, params = []) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE lower(login) = lower($1)')) return { rows: [user] };
-      if (sql.includes('FROM users WHERE id') && sql.includes('totp_secret')) return { rows: [user] };
+      if (/FROM users(?: u JOIN roles r ON r\.id = u\.role_id)?\s+WHERE lower\((?:u\.)?login\) = lower\(\$1\)/.test(sql)) return { rows: [user] };
+      if (/FROM users(?: u JOIN roles r ON r\.id = u\.role_id)?\s+WHERE (?:u\.)?id = \$1/.test(sql) && sql.includes('totp_secret') && !sql.includes('has_totp_enrollment')) return { rows: [user] };
       if (sql.includes('INSERT INTO login_pending')) {
         // #1214 片 1b：`verified_factors` / 两个版本号随行落下（真实形状：列默认 ''/0）。
         this.pending = {
@@ -1582,7 +1585,7 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
         };
       }
       // #1214 片 1b：`loadActiveUser`（二因素过齐之后按 id 现读 user DTO + 受限旗标）。
-      if (sql.includes('FROM users WHERE id') && sql.includes('must_change_password')) return { rows: [user] };
+      if (/FROM users(?: u JOIN roles r ON r\.id = u\.role_id)?\s+WHERE (?:u\.)?id = \$1/.test(sql) && sql.includes('must_change_password')) return { rows: [user] };
       // #1214 片 1b：`loadLoginPolicyState`（当刻策略事实 + 策略版本号）。
       if (sql.includes('FROM users WHERE id') && sql.includes('has_totp_enrollment')) {
         return {
@@ -1603,7 +1606,7 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
       }
       if (sql.includes('FROM login_sessions s') && sql.includes('JOIN users')) {
         if (!this.session || this.session.revoked_at) return { rows: [] };
-        return { rows: [{ id: user.id, login: user.login, display_name: user.display_name, role: user.role, fde_name: user.fde_name, auth_source: user.auth_source, status: user.status, session_id: this.session.id, expires_at: this.session.expires_at, last_seen_at: this.session.last_seen_at }] };
+        return { rows: [{ id: user.id, login: user.login, display_name: user.display_name, role: user.role, role_id: user.role_id, role_name: user.role_name, is_admin: user.is_admin, fde_name: user.fde_name, auth_source: user.auth_source, status: user.status, session_id: this.session.id, expires_at: this.session.expires_at, last_seen_at: this.session.last_seen_at }] };
       }
       if (sql.includes('FROM port_allocations WHERE id = $1')) {
         return { rows: [{ id: 'pa1', fde_id: 'u1', state: 'allocated', exposure: 'private', hostname: 'alice-p-4000.fde.erix.vip', url: 'https://alice-p-4000.fde.erix.vip' }] };
@@ -1777,7 +1780,7 @@ test('#429 登出撤销本登录会话签发的预览凭证；旧 cookie 打 for
         const g = grants.find((x) => x.parent_ticket_id === params[0] && x.kind === 'session');
         return { rows: g ? [{ ...g }] : [] };
       }
-      if (sql.includes('SELECT id, role, status FROM users WHERE id = $1')) return { rows: [{ id: user.id, role: user.role, status: user.status }] };
+      if (sql.includes('FROM users u JOIN roles r ON r.id = u.role_id')) return { rows: [{ id: user.id, is_admin: user.role === 'admin', status: user.status }] };
       if (sql.includes('UPDATE preview_grants SET expires_at')) return { rows: [] };
       if (sql.includes('SET state = \'active\' WHERE id = $1')) return { rows: [] };
       return { rows: [] };
@@ -1882,7 +1885,7 @@ test('#997 bootstrap 302 下发的预览 cookie 不带 Max-Age（会话 cookie�
         if (g && g.state === 'active' && g.used_at == null) { g.state = 'used'; g.used_at = new Date(); return { rows: [{ id: g.id }] }; }
         return { rows: [] };
       }
-      if (sql.includes('SELECT id, role, status FROM users WHERE id = $1')) return { rows: [{ id: user.id, role: user.role, status: user.status }] };
+      if (sql.includes('FROM users u JOIN roles r ON r.id = u.role_id')) return { rows: [{ id: user.id, is_admin: user.role === 'admin', status: user.status }] };
       if (sql.includes('UPDATE preview_grants SET expires_at')) return { rows: [] };
       return { rows: [] };
     },

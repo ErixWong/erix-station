@@ -223,6 +223,24 @@ export const AUDIT_ACTIONS = Object.freeze([
     fields: Object.freeze([]),
   }),
 
+  // ── admin.role_*：角色（roles 表）管理写操作（portal/src/admin.js）。
+  // 值面只记元数据（name / display_name / description / is_admin），不记任何凭据。
+  Object.freeze({
+    action: 'admin.role_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '角色配置写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.role_created',
+    fields: Object.freeze(['name', 'display_name', 'description', 'is_admin']),
+  }),
+  Object.freeze({
+    action: 'admin.role_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '角色配置写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.role_updated',
+    fields: Object.freeze(['changes']),
+  }),
+  Object.freeze({
+    action: 'admin.role_deleted', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '删除角色是安全相关配置变更（可能影响授权面），写侧同事务记审计；只记元数据。', labelKey: 'audit.action.admin.role_deleted',
+    fields: Object.freeze(['name', 'display_name', 'is_admin']),
+  }),
+
   // ── admin.fde_*：管理台**读他人私域内容**的读面留痕（§2 口径，readAudit: required）。
   // 这批是 GET：admin 看别人的目录/会话/文件，必须反记一行；否则「谁在何时读了谁的内容」查无实据。
   Object.freeze({
@@ -295,15 +313,66 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '删 FDE git 凭据是安全信号（high）；只记 host + 是否真删。', labelKey: 'audit.action.admin.git_credential_deleted',
     fields: Object.freeze(['fde_name', 'host', 'deleted']),
   }),
+  // ── MCP 平台配置面（issue #1237 切片 2a-1；`portal/src/mcp-platform.js` 写侧同事务记账）。
+  // 值面红线（设计契约 §7）：凭据值/URL 全文/查询串永不入 details，只记字段名、槽名与主机名。
   Object.freeze({
-    action: 'admin.mcp_credential_rotated', namespace: 'admin', severity: 'high',
-    readAudit: 'not_required', why: '轮转 MCP 凭据是安全信号（high）；target=capability:slug，值不入账只记 slot。', labelKey: 'audit.action.admin.mcp_credential_rotated',
+    action: 'admin.mcp_server_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器配置写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.mcp_server_created',
+    // `url_host` 只到 host（不是整条 URL：query 里可能有 token）；`credential_slots` 只列槽名、不含值。
+    fields: Object.freeze(['mark', 'name', 'url_host', 'credential_slots']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_server_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器配置写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.mcp_server_updated',
+    // `changed` 是本次变化字段的**名字**列表（mark/name/description/url/protocol/timeout_ms/credentials），不含值。
+    fields: Object.freeze(['changed']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_server_deleted', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器配置写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.mcp_server_deleted',
+    fields: Object.freeze(['mark']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_server_enabled', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器启停写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.mcp_server_enabled',
+    fields: Object.freeze(['mark', 'enabled']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_server_disabled', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器启停写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.mcp_server_disabled',
+    fields: Object.freeze(['mark', 'enabled']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_credential_set', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '写 MCP 平台凭据值是安全信号（high）；只记 {slot, set}，值/长度/哈希绝不入账。', labelKey: 'audit.action.admin.mcp_credential_set',
     fields: Object.freeze(['slot', 'set']),
   }),
   Object.freeze({
-    action: 'admin.mcp_credential_revoked', namespace: 'admin', severity: 'high',
-    readAudit: 'not_required', why: '吊销 MCP 凭据是安全信号（high）；只记 slot + set=false。', labelKey: 'audit.action.admin.mcp_credential_revoked',
+    action: 'admin.mcp_credential_cleared', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '清 MCP 平台凭据值是安全信号（high）；只记 {slot, set:false}。', labelKey: 'audit.action.admin.mcp_credential_cleared',
     fields: Object.freeze(['slot', 'set']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_grant_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 授权矩阵写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.mcp_grant_updated',
+    fields: Object.freeze(['role_id', 'server_id', 'allowed']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_logs_cleared', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 调用历史清理写操作（只记删除计数，不含任何 payload）；写侧同事务记审计。', labelKey: 'audit.action.admin.mcp_logs_cleared',
+    fields: Object.freeze(['server_id', 'deleted']),
+  }),
+  // ── issue #1237 切片 2a-2：连通性测试 / 工具刷新（写服务器行 + 调用历史，同事务记审计）。
+  Object.freeze({
+    action: 'admin.mcp_server_tested', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器连通性测试写操作（写 last_check_* 与一条调用历史）；不记凭据值/报文。', labelKey: 'audit.action.admin.mcp_server_tested',
+    // `error_code` 仅失败时出现。
+    fields: Object.freeze(['server_id', 'mark', 'ok', 'error_code']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_tools_refreshed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器工具缓存刷新写操作（写 tools_cache 与一条调用历史）；只记工具个数。', labelKey: 'audit.action.admin.mcp_tools_refreshed',
+    fields: Object.freeze(['server_id', 'mark', 'tool_count']),
   }),
 
   // ── admin 平台配置写操作（本地单行配置，同事务记审计）。
@@ -534,23 +603,15 @@ export const AUDIT_ACTIONS = Object.freeze([
     fields: Object.freeze(['fde', 'network', 'subnet', 'status', 'docker_message']),
   }),
 
-  // ── internal 命名空间：MCP hub 解析 / 调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
+  // ── internal 命名空间：MCP 平台调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
+  // 旧 MCP hub 的 `internal.mcp_servers_resolved` / `internal.mcp_hub_call` 已随切片 5 退役删除。
+  // 旧 MCP hub 的 `capability_policy_denied`（无点号裸名）也已随切片 5 退役删除。
+  // issue #1237 切片 2a-2：MCP 平台策略拒绝（internal 调用面）。
+  // ⚠ 只记 `{fde, mark, tool, reason}`——**绝不记 args**（参数体可能带用户数据，而审计是长期留存面）。
   Object.freeze({
-    action: 'internal.mcp_servers_resolved', namespace: 'internal', severity: 'normal',
-    readAudit: 'not_required', why: '解析 FDE 可用 MCP server 的运行面事件；只记 server/slot 名与缺失项。', labelKey: 'audit.action.internal.mcp_servers_resolved',
-    fields: Object.freeze(['servers', 'slots', 'missing']),
-  }),
-  Object.freeze({
-    action: 'internal.mcp_hub_call', namespace: 'internal', severity: 'normal',
-    readAudit: 'not_required', why: 'MCP hub 工具调用留痕；只记形状（谁/哪个 server/工具/成不成/多久），不记 args。', labelKey: 'audit.action.internal.mcp_hub_call',
-    // `code` 仅错误分支出现（成功形状无此键）。
-    fields: Object.freeze(['fde', 'slug', 'tool', 'outcome', 'durationMs', 'code']),
-  }),
-  // ⚠ 无点号前缀的动作名：历史遗留（`capability_policy_denied`），namespace 归 `internal`（hub 面的策略执行）。
-  Object.freeze({
-    action: 'capability_policy_denied', namespace: 'internal', severity: 'normal',
-    readAudit: 'not_required', why: '能力策略拒绝的 403 留痕；只记 fde/slug/tool/reason，不记 args。', labelKey: 'audit.action.capability_policy_denied',
-    fields: Object.freeze(['fde', 'slug', 'tool', 'reason']),
+    action: 'mcp_policy_denied', namespace: 'internal', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 平台调用被策略拒绝的 403 留痕；只记 fde/mark/tool/reason，不记 args、不记凭据值。', labelKey: 'audit.action.mcp_policy_denied',
+    fields: Object.freeze(['fde', 'mark', 'tool', 'reason']),
   }),
 ]);
 

@@ -2,6 +2,9 @@
 // CLI 入口：serve / migrate / bootstrap-admin / healthcheck。
 import { parseArgs } from 'node:util';
 import crypto from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.js';
 import { createPool } from './db.js';
 import { migrate } from './migrate.js';
@@ -37,6 +40,13 @@ import { warnIfLocalBuild } from './version-info.js';
 // issue #677 P1：运行时配置覆盖层（`runtime_settings`，DB > env > 默认）。**只在 `serve` 用**——
 // 其它子命令不服务请求，接了只是给 `migrate` 那类一次性进程多一次无谓的 DB 往返。
 import { applyRuntimeOverrides } from './runtime-settings.js';
+// 切片 6：bootstrap-admin 与 admin.js 共用同一把 last-admin 锁（取锁顺序：锁 → 角色 → 检查 → INSERT）；
+// 默认角色解析与 admin.js 同源（`resolveDefaultRole` 只要非管理员，`resolveBootstrapAdminRole` 只要管理员）。
+import {
+  lockLastAdminGuard,
+  resolveDefaultRole,
+  resolveBootstrapAdminRole,
+} from './admin.js';
 
 function usage() {
   // eslint-disable-next-line no-console
@@ -44,7 +54,8 @@ function usage() {
     'usage:\n' +
       '  cli.js serve\n' +
       '  cli.js migrate\n' +
-      '  cli.js bootstrap-admin --login <name> [--password <pw>] [--display-name <name>] [--allow-extra] [--print-secret]\n' +
+      '  cli.js bootstrap-admin --login <name> [--password <pw>] [--display-name <name>] [--role <name|id>] [--allow-extra] [--print-secret]\n' +
+      '  cli.js create-user --login <name> [--password <pw>] [--display-name <name>] [--email <email>] [--fde-name <name>] [--role <name|id>]\n' +
       '  cli.js provision-fde --fde-name <name>\n' +
       '  cli.js deprovision-fde --fde-name <name>\n' +
       '  cli.js migrate-git-credentials [--fde-name <name>]\n' +
@@ -123,8 +134,10 @@ async function serve() {
   const provisionerLoop = startProvisionerLoop(pool, effectiveConfig);
   // issue #650：宿主指标的保留期清理**不单开循环**，挂 reaper 已有的小时级清理槽（一小时一个事务）。
   // `ENABLED=0` 时也照清：采样停了但旧行还得按保留期缩，否则「关掉采样」反而让表永远堆在那儿。
+  // issue #1237 切片 2a-2（设计 §8）：`mcp_call_logs` 保留期挂**同一个小时级槽**（`MCP_LOG_RETENTION_DAYS`，0 = 永久保留）。
   const reaperLoop = startReaperLoop(pool, {
     systemMetricsRetentionDays: effectiveConfig.systemMetrics?.retentionDays ?? null,
+    mcpLogRetentionDays: effectiveConfig.mcpLogRetentionDays ?? 30,
   });
   // issue #650：宿主资源采样器（CPU/内存/磁盘/容器数）。与其余 reconciler 同形：只在 `serve` 里起、
   // 挂进 `loops` 走关停路径。`SYSTEM_METRICS_ENABLED=0` 时 `startMetricsSampler` **不建定时器**（它
@@ -254,21 +267,6 @@ async function bootstrapAdmin(values) {
     process.exit(1);
   }
   try {
-    const loginTaken = await pool.query(`SELECT 1 FROM users WHERE lower(login) = lower($1)`, [login]);
-    if (loginTaken.rows.length > 0) {
-      // eslint-disable-next-line no-console
-      console.error(`login ${login} 已存在`);
-      process.exit(1);
-    }
-    const existing = await pool.query(
-      `SELECT 1 FROM users WHERE role = 'admin' AND status = 'active' LIMIT 1`,
-    );
-    if (existing.rows.length > 0 && !values['allow-extra']) {
-      // eslint-disable-next-line no-console
-      console.error('已有 active admin；如需再建请加 --allow-extra');
-      process.exit(1);
-    }
-
     let password = values.password;
     let generated = false;
     if (!password) {
@@ -278,19 +276,13 @@ async function bootstrapAdmin(values) {
     const passwordHash = await auth.hashPassword(password);
     const totpSecret = totp.generateSecret(20);
     const displayName = values['display-name'] || login;
-    // #255（首登强制改密）：这条 INSERT **故意不写 `must_change_password`** ⇒ 吃 DB 默认值 false。
-    // 理由：bootstrap-admin 是「运维自己给自己设第一个 admin」——口令就是这次 CLI 打印出来的那枚，
-    // 已经经过本人之手，再要求「首登改密」是空转；而 dev/CI 的 bootstrap 账号（AGENTS §4.1 的 admin/<fde_name>）
-    // 一旦被打上旗标就会被锁进改密屏，而本单不含前端界面 ⇒ 锁了没有出口，dev 栈与 CI 直接不可用。
-    // 对照：admin.js 的 createUser / resetUserPassword 两条分支都写 `must_change_password = true`
-    //（那里是「管理员代设」= 本单要治的场景）。默认值契约由迁移 0021 的 DO 守卫钉住。
-    await pool.query(
-      `INSERT INTO users (login, display_name, role, auth_source, status, password_hash, totp_secret)
-       VALUES ($1, $2, 'admin', 'local', 'active', $3, $4)`,
-      [login, displayName, passwordHash, totpSecret],
-    );
+    // 角色解析 + 「已有 active admin」检查 + INSERT 用户：**同一事务 + 同一把 last-admin 锁**（切片 6）。
+    const created = await bootstrapAdminAccount(pool, {
+      login, displayName, passwordHash, totpSecret,
+      role: values.role ?? null, allowExtra: values['allow-extra'] === true,
+    });
     // eslint-disable-next-line no-console
-    console.log(`created admin login=${login} display_name=${displayName}`);
+    console.log(`created admin login=${login} display_name=${displayName} role=${created.roleName}`);
     // eslint-disable-next-line no-console
     console.log(`${generated ? 'generated password' : 'password'}: ${password}`);
     if (generated) {
@@ -299,9 +291,161 @@ async function bootstrapAdmin(values) {
     }
     // 默认打印 otpauth provisioning URI 与 secret（一次性展示）；--print-secret 保留为兼容开关（无额外行为）。
     printTotpProvisioning(totpSecret, login, config.totp.issuer);
+  } catch (err) {
+    const exit = Number.isInteger(err?.exitCode) ? err.exitCode : 1;
+    // eslint-disable-next-line no-console
+    console.error(err?.message ?? String(err));
+    process.exit(exit);
   } finally {
     await pool.end().catch(() => {});
   }
+}
+
+/** bootstrap-admin 的业务错误（带退出码）：CLI 只负责打印与 exit。 */
+export class BootstrapError extends Error {
+  constructor(reason, message, exitCode = 1) {
+    super(message);
+    this.name = 'BootstrapError';
+    this.reason = reason;
+    this.exitCode = exitCode;
+  }
+}
+
+async function withCliTransaction(pool, work) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await work(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* 连接已断，回滚失败不改写原始错误 */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * `bootstrap-admin` 的写面（切片 6，评审阻断项 4）：
+ *   ① 先取 `lockLastAdminGuard(client)`（与 admin.js 同一把锁）；
+ *   ② `--role` 必须解析到 `is_admin=true` 的角色（否则抛错，exit 2）；未指定则找管理员角色/建 `admin`；
+ *   ③ login 占位检查；
+ *   ④ 「已有 active admin」检查（不带 `--allow-extra` ⇒ 拒）；
+ *   ⑤ INSERT 用户（**故意不写 `must_change_password`**，吃 DEFAULT false）。
+ * 全部在**同一事务**里（并发 bootstrap 不会因为「先查后插」的窗口产出两个 admin 或抢锁死锁）。
+ * @returns {Promise<{roleId: string, roleName: string, isAdmin: boolean}>}
+ */
+export async function bootstrapAdminAccount(pool, {
+  login, displayName = null, passwordHash, totpSecret, role = null, allowExtra = false,
+}) {
+  if (typeof login !== 'string' || login.trim() === '') {
+    throw new BootstrapError('login_required', '--login is required', 2);
+  }
+  return withCliTransaction(pool, async (client) => {
+    await lockLastAdminGuard(client);
+    let resolved;
+    try {
+      resolved = await resolveBootstrapAdminRole(client, role);
+    } catch (err) {
+      throw new BootstrapError('role_invalid', err?.message ?? String(err), 2);
+    }
+    const loginTaken = await client.query(`SELECT 1 FROM users WHERE lower(login) = lower($1)`, [login]);
+    if (loginTaken.rows.length > 0) {
+      throw new BootstrapError('login_taken', `login ${login} 已存在`, 1);
+    }
+    const existing = await client.query(
+      `SELECT 1 FROM users u JOIN roles r ON r.id = u.role_id WHERE r.is_admin AND u.status = 'active' LIMIT 1`,
+    );
+    if (existing.rows.length > 0 && !allowExtra) {
+      throw new BootstrapError('admin_exists', '已有 active admin；如需再建请加 --allow-extra', 1);
+    }
+    // #255（首登强制改密）：这条 INSERT **故意不写 `must_change_password`** ⇒ 吃 DB 默认值 false。
+    // 理由：bootstrap-admin 是「运维自己给自己设第一个 admin」——口令就是这次 CLI 打印出来的那枚，
+    // 已经经过本人之手，再要求「首登改密」是空转；而 dev/CI 的 bootstrap 账号（AGENTS §4.1 的 admin/<fde_name>）
+    // 一旦被打上旗标就会被锁进改密屏，而本单不含前端界面 ⇒ 锁了没有出口，dev 栈与 CI 直接不可用。
+    // 对照：admin.js 的 createUser / resetUserPassword 两条分支都写 `must_change_password = true`
+    //（那里是「管理员代设」= 本单要治的场景）。默认值契约由迁移 0021 的 DO 守卫钉住。
+    await client.query(
+      `INSERT INTO users (login, display_name, role_id, auth_source, status, password_hash, totp_secret)
+       VALUES ($1, $2, $3, 'local', 'active', $4, $5)`,
+      [login, displayName || login, resolved.id, passwordHash, totpSecret],
+    );
+    return { roleId: resolved.id, roleName: resolved.name, isAdmin: resolved.is_admin === true };
+  });
+}
+
+async function createUser(values) {
+  const login = values.login;
+  if (!login) {
+    // eslint-disable-next-line no-console
+    console.error('--login is required');
+    process.exit(2);
+  }
+  const config = loadConfig();
+  const pool = createPool(config.bootstrapDatabaseUrl);
+  try {
+    await migrate(pool, { migrateDatabaseUrl: config.bootstrapDatabaseUrl });
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error('[migrate] failed:', err.message);
+    await pool.end().catch(() => {});
+    process.exit(1);
+  }
+  try {
+    const loginTaken = await pool.query(`SELECT 1 FROM users WHERE lower(login) = lower($1)`, [login]);
+    if (loginTaken.rows.length > 0) {
+      // eslint-disable-next-line no-console
+      console.error(`login ${login} 已存在`);
+      process.exit(1);
+    }
+    // 切片 1（迁移 0064）+ 切片 6：默认角色**必须非管理员**，与 admin.createUser 共用同一函数
+    //（`name='fde' AND is_admin=false` → 任一非管理员 → 新建；以前两处各写一份，fde 被提成管理员后静默升权）。
+    let roleId;
+    if (values.role) {
+      roleId = await resolveRoleForCli(pool, values.role, { field: '--role' });
+    } else {
+      roleId = (await resolveDefaultRole(pool)).id;
+    }
+    let password = values.password;
+    let generated = false;
+    if (!password) {
+      password = crypto.randomBytes(12).toString('base64url');
+      generated = true;
+    }
+    const passwordHash = await auth.hashPassword(password);
+    const totpSecret = totp.generateSecret(20);
+    const displayName = values['display-name'] || login;
+    const fdeName = values['fde-name'] || null;
+    const email = values.email || null;
+    await pool.query(
+      `INSERT INTO users (login, email, display_name, role_id, fde_name, auth_source, status, password_hash, totp_secret, must_change_password)
+       VALUES ($1, $2, $3, $4, $5, 'local', 'active', $6, $7, true)`,
+      [login, email, displayName, roleId, fdeName, passwordHash, totpSecret],
+    );
+    // eslint-disable-next-line no-console
+    console.log(`created user login=${login} display_name=${displayName} role_id=${roleId}`);
+    // eslint-disable-next-line no-console
+    console.log(`${generated ? 'generated password' : 'password'}: ${password}`);
+    printTotpProvisioning(totpSecret, login, config.totp.issuer);
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
+/** CLI 角色解析：接受角色名或 uuid；找不到 ⇒ 报错退出（exit 2）。 */
+// 切片 1（迁移 0064）：`field` 由调用方必传（`--role`），不再给 `'role'` 默认标签——
+// 那个字面量会被 #648-D 闸（只许 admin.js 写 users.role）误判成写面。
+async function resolveRoleForCli(pool, value, { field }) {
+  const role = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? (await pool.query(`SELECT id FROM roles WHERE id = $1`, [value])).rows[0]
+    : (await pool.query(`SELECT id FROM roles WHERE name = $1`, [value])).rows[0];
+  if (!role) {
+    // eslint-disable-next-line no-console
+    console.error(`${field}: 角色 ${value} 不存在`);
+    process.exit(2);
+  }
+  return role.id;
 }
 
 async function runProvisionFde(values) {
@@ -443,6 +587,8 @@ async function main() {
       'allow-extra': { type: 'boolean', default: false },
       'print-secret': { type: 'boolean', default: false },
       'fde-name': { type: 'string' },
+      role: { type: 'string' },
+      email: { type: 'string' },
     },
   });
   const [command] = positionals;
@@ -453,6 +599,8 @@ async function main() {
       return runMigrate();
     case 'bootstrap-admin':
       return bootstrapAdmin(values);
+    case 'create-user':
+      return createUser(values);
     case 'provision-fde':
       return runProvisionFde(values);
     case 'deprovision-fde':
@@ -467,4 +615,16 @@ async function main() {
   }
 }
 
-main();
+// 只直接执行时才跑 `main()`：单测可以 `import` 本模块拿导出的写面（`bootstrapAdminAccount` / `BootstrapError`），
+// 不会因为 import 就把 serve/healthcheck 跑起来。
+const isDirectInvoke = (() => {
+  const arg = process.argv[1];
+  if (!arg) return false;
+  try {
+    return realpathSync(arg) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(arg) === fileURLToPath(import.meta.url);
+  }
+})();
+
+if (isDirectInvoke) main();

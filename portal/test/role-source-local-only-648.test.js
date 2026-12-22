@@ -69,12 +69,14 @@ test('#648-D 裁决：写 `users.role` 的地方只有 admin 那条 UPDATE（OID
     `除 admin.js 外不得有任何文件写 users.role（裁决 2026-11-30：role 本地指派，不从 OIDC claim 同步）。`
     + ` 实际命中：${JSON.stringify(nonAdmin)}`);
 
-  // 「本地指派这条路还在」要钉**具体入口**，不能只钉「admin.js 里还有命中」——
-  //   实测：只删白名单里的 `'role'` 时，`Object.hasOwn(updates,'role')` / `setField('role'` 还在，
-  //   那种断言照样绿（判据太松）。这里钉 `setField('role', …)`：它就是往 SET 子句里塞列的那一步。
+  // 「本地指派这条路还在」要钉**具体入口**，不能只钉「admin.js 里还有命中」。
+  // 切片 1（迁移 0064）后 SET 子句写的是真列 `role_id`（不是角色名），审计继续记角色名（`auditAfter.role`）
+  // ⇒ 这里钉的两处：① `role_id` 进 SET 子句的那一步；② `auditAfter.role` 写角色名（台账口径不变）。
   const adminSrc = fs.readFileSync(path.join(SRC, 'admin.js'), 'utf8');
-  assert.match(adminSrc, /setField\('role'\s*,/,
-    'admin.js 必须保留 `setField(\'role\', …)`——那是「role 由平台本地指派」的唯一写入动作');
+  assert.match(adminSrc, /assignments\.push\(`role_id = \$\$\{params\.length\}`\)/,
+    'admin.js 必须保留 `assignments.push(`role_id = $n`)`——那是「role 由平台本地指派」的唯一写入动作');
+  assert.match(adminSrc, /auditAfter\.role = nextRole\.name/,
+    'admin.js 的审计必须继续记角色名（`auditAfter.role = nextRole.name`）');
   assert.ok(hits.some((h) => h.startsWith('admin.js:')),
     `admin.js 里必须有 role 的写面命中（判据自检）。实际命中：${JSON.stringify(hits)}`);
 });

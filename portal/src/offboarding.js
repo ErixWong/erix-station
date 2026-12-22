@@ -208,8 +208,11 @@ async function disableUser(pool, fdeId) {
     // 目标此刻确为唯一 active admin ⇒ 抛 last_admin（offboarding 无专错类，按本文件惯例 plain
     // Error + .code/.httpStatus；本事务回滚 ⇒ status 仍为 active）。
     if (r.rows.length === 0) {
-      const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [fdeId]);
-      if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
+      const still = await client.query(
+        `SELECT r.is_admin, u.status FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`,
+        [fdeId],
+      );
+      if (still.rows[0]?.is_admin === true && still.rows[0]?.status === 'active') {
         // #1031 第 4 片：手搓错误对象，`en` 自己挂（理由同 provisioner.js 同族那条）。
         const err = new Error('这会让系统里没有 active 管理员，因此不能停用该账号（销号）');
         err.en = 'this is the last active administrator, so offboarding (disabling) this account would leave no one in the admin console';

@@ -6,9 +6,10 @@
 > 并把「模型怎么知道有这个东西」变成宿主侧确定性注入**。管理台负责发布/下线，工作台负责浏览/安装/启用。
 > ⚠ **#946 起落点已改**：技能不再铺在 `~/.erix/skills/`，而是平台持有的内容哈希快照（旧目录仅留读兼容、
 > loader 已不再看见）——快照/指针/回滚见 `skill-snapshot.md`。
-> ⚠ **MCP 消费者已交付**（#946 阶段 2a–3d，`2026-11-30`）：`kind='mcp'` 不再 409，run 内 stdio / 远端
-> HTTP / **平台侧共享 hub（形态③）** 三种都能装能跑；协议契约、平台凭据文件、授权判据、指标口径见
-> [`mcp-integration.md`](mcp-integration.md) 开头那节「现状」。本页只讲「包」与市场通用契约。
+> ⚠ **旧 MCP 消费者已退役**（issue #1237 切片 5，迁移 `0065-retire-legacy-mcp.sql`）：`kind='mcp'` 条目、
+> run 内 stdio / 远端 HTTP 与平台侧共享 hub（形态③）全部删除，`kind:'mcp'` 回到 `409 capability_kind_unsupported`。
+> 旧契约 [`mcp-integration.md`](mcp-integration.md) 只作为被取代的历史记录保留；MCP 现在长在平台上——见
+> [`mcp-platform.md`](mcp-platform.md)（管理面 portal.md §4.26，内部端点 §4.18-3）。本页只讲「包」与市场通用契约。
 >
 > 三层机制分开看（设计讨论 2026-11-16）：
 > - **L1 落盘面**：包目录 + 脚本 + 依赖 ⇒ 平台一次性写入，属主 `erix`(1000):1000

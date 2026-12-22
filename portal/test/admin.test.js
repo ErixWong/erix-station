@@ -111,6 +111,78 @@ class AdminPool extends FakePool {
 
   async query(sql, params = []) {
     this.sqlLog.push({ sql, params });
+    // 切片 1（迁移 0064）：roles 查询（缺省角色解析 / role_id 存在性 / 角色 CRUD 用）。
+    if (sql.includes('FROM roles')) {
+      const byId = /WHERE id = \$1/.test(sql) || /WHERE r\.id = \$1/.test(sql);
+      if (sql.includes("WHERE name = 'fde' AND is_admin = false")) {
+        const r = this.roles.find((x) => x.name === 'fde' && x.is_admin !== true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes("WHERE name = 'admin' AND is_admin = true")) {
+        const r = this.roles.find((x) => x.name === 'admin' && x.is_admin === true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes("WHERE name = 'fde'")) {
+        const r = this.roles.find((x) => x.name === 'fde');
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes('WHERE is_admin = false')) {
+        const r = this.roles.find((x) => x.is_admin !== true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes('WHERE is_admin = true')) {
+        const r = this.roles.find((x) => x.is_admin === true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (/FROM roles WHERE id = \$1|FROM roles WHERE name = \$1/.test(sql)) {
+        const byName = /WHERE name = \$1/.test(sql);
+        const r = byName ? this.roles.find((x) => x.name === params[0]) : this.roles.find((x) => x.id === params[0]);
+        return { rows: r ? [{ id: r.id, name: r.name, display_name: r.display_name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes('SELECT 1 FROM roles WHERE name = $1')) {
+        const r = this.roles.find((x) => x.name === params[0] && (params.length < 2 || x.id !== params[1]));
+        return { rows: r ? [{ '?column?': 1 }] : [] };
+      }
+      if (sql.includes('SELECT id, name, name') || /SELECT id, name, display_name, is_admin FROM roles WHERE/.test(sql)) {
+        return { rows: [] };
+      }
+      if (sql.includes('SELECT id, name, display_name, is_admin FROM roles')) {
+        const r = byId ? this.roles.find((x) => x.id === params[0]) : this.roles.find((x) => x.name === params[0]);
+        return { rows: r ? [{ id: r.id, name: r.name, display_name: r.display_name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes('SELECT r.id, r.name, r.display_name, r.description, r.is_admin, r.created_at, r.updated_at')) {
+        return {
+          rows: this.roles.map((r) => ({
+            ...r,
+            user_count: this.users.filter((u) => this.roleFields(u).role_id === r.id).length,
+            mcp_grant_count: 0,
+          })),
+        };
+      }
+      if (/INSERT INTO roles/.test(sql)) {
+        const [name, displayName, description, isAdmin] = params;
+        const r = {
+          id: `role-${this.roles.length + 1}`, name, display_name: displayName,
+          description: description ?? '', is_admin: isAdmin === true, created_at: new Date(), updated_at: new Date(),
+        };
+        this.roles.push(r);
+        return { rows: [{ id: r.id, name: r.name, display_name: r.display_name, description: r.description, is_admin: r.is_admin, created_at: r.created_at, updated_at: r.updated_at }] };
+      }
+      if (/UPDATE roles/.test(sql)) {
+        const r = this.roles.find((x) => x.id === params[0]);
+        if (!r) return { rows: [] };
+        Object.assign(r, {
+          name: params[1], display_name: params[2], description: params[3],
+          is_admin: params[4] === true, updated_at: new Date(),
+        });
+        return { rows: [{ id: r.id, name: r.name, display_name: r.display_name, description: r.description, is_admin: r.is_admin, created_at: r.created_at, updated_at: r.updated_at }] };
+      }
+      if (/DELETE FROM roles WHERE id = \$1/.test(sql)) {
+        const idx = this.roles.findIndex((x) => x.id === params[0]);
+        if (idx >= 0) this.roles.splice(idx, 1);
+        return { rows: [], rowCount: idx >= 0 ? 1 : 0 };
+      }
+    }
     // 建用户：login / fde_name 唯一性核查（含非 active 行——真实 DB 有 UNIQUE 约束）。
     // 0053 后 login 预检走 `lower(login) = lower($1)`（大小写无关）⇒ fake 同步按小写比，与下方 email 预检同口径。
     if (sql.includes('SELECT 1 FROM users WHERE lower(login) = lower($1)')) {
@@ -148,6 +220,18 @@ class AdminPool extends FakePool {
       const user = this.users.find((u) => u.id === params[0]);
       return { rows: user ? [{ id: user.id, login: user.login }] : [] };
     }
+    if (sql.includes('SELECT users.id, users.login, users.display_name') && sql.includes('FOR UPDATE OF users')) {
+      const user = this.users.find((u) => u.id === params[0]);
+      return {
+        rows: user ? [{
+          id: user.id, login: user.login, display_name: user.display_name ?? null,
+          email: user.email ?? null, mail_otp_enabled: user.mail_otp_enabled ?? false,
+          file_upload_enabled: user.file_upload_enabled ?? false, totp_login_enabled: user.totp_login_enabled ?? false,
+          ...(sql.includes('internet_access_enabled') ? { internet_access_enabled: user.internet_access_enabled ?? true } : {}),
+          ...this.roleFields(user), fde_name: user.fde_name ?? null, status: user.status ?? 'active', locale: user.locale ?? null,
+        }] : [],
+      };
+    }
     // #986 片 A3：updateUser 的「更新前当前行」（审计 before 唯一源）现在一次读齐可审计列。
     // fake 按真库 DEFAULT 诚实兜底：布尔列缺省 false、可空文本列缺省 null（否则 before 会是
     // undefined ⇒ JSON.stringify 把 `from: undefined` 丢掉，审计口径在单测里就失真了）。
@@ -161,19 +245,19 @@ class AdminPool extends FakePool {
           // issue #1163（迁移 0060）：SELECT 里写了这一列才回（同 `file_upload_enabled` 口径）；
           // 真库该列的 DEFAULT 是 **true** ⇒ fake 的诚实兼平值是 true，不是 false。
           ...(sql.includes('internet_access_enabled') ? { internet_access_enabled: user.internet_access_enabled ?? true } : {}),
-          role: user.role ?? null, fde_name: user.fde_name ?? null, status: user.status ?? 'active', locale: user.locale ?? null,
+          ...this.roleFields(user), fde_name: user.fde_name ?? null, status: user.status ?? 'active', locale: user.locale ?? null,
         }] : [],
       };
     }
     // deleteUser 的目标行（#986 A4：现在多读 `role, status` 供末位 admin 护栏判定）。
-    if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id')) {
+    if (sql.includes('SELECT u.id, u.login, u.fde_name, u.role_id, r.is_admin') || sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id')) {
       const user = this.users.find((u) => u.id === params[0]);
       return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name ?? null,
-        role: user.role ?? null, status: user.status ?? 'active' }] : [] };
+        ...this.roleFields(user), status: user.status ?? 'active' }] : [] };
     }
     // deleteUser 的末位 admin 护栏（#986 A4）：锁内数「除目标外还有几名 active admin」。
     if (sql.includes('remaining_active_admins')) {
-      const n = this.users.filter((u) => u.role === 'admin' && u.status === 'active' && u.id !== params[0]).length;
+      const n = this.users.filter((u) => this.roleFields(u).is_admin === true && u.status === 'active' && u.id !== params[0]).length;
       return { rows: [{ remaining_active_admins: n }] };
     }
     if (sql.includes('SELECT id, provider, enabled FROM git_hosts WHERE id')) {
@@ -205,12 +289,13 @@ class AdminPool extends FakePool {
       return { rows: [] };
     }
     if (sql.includes('UPDATE users') && sql.includes('SET login = $2')) {
-      const [id, login, email, displayName, passwordHash, totpSecret] = params;
+      const [id, login, email, displayName, passwordHash, totpSecret, roleId] = params;
       const user = this.users.find((u) => u.id === id && u.status === 'disabled');
       if (!user) return { rows: [] };
       Object.assign(user, {
         login, email, display_name: displayName, password_hash: passwordHash,
         totp_secret: totpSecret, last_totp_step: null, status: 'active', disabled_at: null,
+        ...(roleId !== undefined ? { role_id: roleId } : {}),
         // #255：重新激活也是「管理员代设口令」⇒ 与新建同口径置 true（按 SQL 文本判定，不另写一套谓词）。
         must_change_password: assignsMustChange(sql, 'true'),
         // #472 片 A：重激活的上传开关**同样按 SQL 文本落**（SQL 里没写 `file_upload_enabled = false`
@@ -222,7 +307,8 @@ class AdminPool extends FakePool {
       });
       return {
         rows: [{
-          id: user.id, login: user.login, display_name: user.display_name, role: user.role,
+          id: user.id, login: user.login, display_name: user.display_name,
+          ...this.roleFields(user),
           fde_name: user.fde_name, auth_source: user.auth_source, status: user.status,
           created_at: user.created_at, totp_enabled: user.totp_secret != null,
           //  RETURNING 里写了这一列才回（fake 不好心兼平，见 FakePool.projectFileUpload 同一口径）。
@@ -265,7 +351,7 @@ class AdminPool extends FakePool {
         return match ? params[Number(match[1]) - 1] : undefined;
       };
       // 2026-11-06：email 也在这条 SET 里（可改可清）；fake 按 SQL 的列清单走，不自己另写一套。
-      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled', 'mail_otp_enabled', 'totp_login_enabled', 'internet_access_enabled', 'locale']) {
+      for (const name of ['display_name', 'email', 'role_id', 'fde_name', 'file_upload_enabled', 'mail_otp_enabled', 'totp_login_enabled', 'internet_access_enabled', 'locale']) {
         const value = field(name);
         if (value !== undefined) user[name] = value;
       }
@@ -296,7 +382,7 @@ class AdminPool extends FakePool {
         rows: [{
           id: user.id, login: user.login, display_name: user.display_name,
           ...(retHasEmail ? { email: user.email ?? null } : {}),
-          role: user.role,
+          ...this.roleFields(user),
           fde_name: user.fde_name ?? null, auth_source: user.auth_source, status: user.status,
           created_at: user.created_at ?? new Date(), totp_enabled: user.totp_secret != null,
           last_login_at: null,
@@ -331,7 +417,7 @@ class AdminPool extends FakePool {
       if (sql.includes('totp_secret = $2')) {
         return {
           rows: [{
-            id: user.id, login: user.login, display_name: user.display_name, role: user.role,
+            id: user.id, login: user.login, display_name: user.display_name, ...this.roleFields(user),
             fde_name: user.fde_name ?? null, auth_source: user.auth_source, status: user.status,
             created_at: user.created_at ?? new Date(), totp_enabled: true, last_login_at: null,
             // #472：`enrollUserTotp` 的 RETURNING 里写了这一列才回。
@@ -420,7 +506,7 @@ class AdminPool extends FakePool {
     }
     if (sql.includes('DELETE FROM users')) assert.fail('user rows must never be deleted');
     // 建用户 INSERT（RETURNING 安全字段）
-    if (sql.includes('INSERT INTO users (login, email, display_name, role, auth_source, status, password_hash, totp_secret, fde_name')) {
+    if (sql.includes('INSERT INTO users (login, email, display_name, role_id, auth_source, status, password_hash, totp_secret, fde_name')) {
       // #1011：「先查后写」漏掉的并发只能靠索引兵→ 必须映成 409 `login_conflict`，而不是 500。
       if (this.forceLoginConflict) {
         const error = new Error('duplicate login');
@@ -446,8 +532,8 @@ class AdminPool extends FakePool {
         // UUID 形态（真库 id 是 uuid；端点会校验，fake 用 `u-new-N` 会让 PATCH 一律 400 —— 假绿/假红都从这里来）。
         id: `b0000000-0000-4000-8000-${String(this.nextUser).padStart(12, '0')}`,
         login: params[0], email: params[1], display_name: params[2],
-        role: 'fde', fde_name: params[5], auth_source: 'local', status: 'active',
-        password_hash: params[3], totp_secret: params[4], created_at: new Date(),
+        role_id: params[3], fde_name: params[6], auth_source: 'local', status: 'active',
+        password_hash: params[4], totp_secret: params[5], created_at: new Date(),
         // #255：旗标按 SQL 说的做——INSERT 的列清单里有这一列且 VALUES 对应位是 true 才置；
         // 删掉列 ⇒ false（与真库 DEFAULT 一致），fake 不自己另写一套判定。
         must_change_password: insertSetsMustChange(sql),
@@ -475,7 +561,7 @@ class AdminPool extends FakePool {
         rows: [{
           id: row.id, login: row.login, display_name: row.display_name,
           ...(returningHasEmail ? { email: row.email ?? null } : {}),
-          role: row.role, fde_name: row.fde_name, auth_source: row.auth_source, status: row.status,
+          ...this.roleFields(row), fde_name: row.fde_name, auth_source: row.auth_source, status: row.status,
           created_at: row.created_at, totp_enabled: row.totp_secret !== null,
           // #472：INSERT 的列清单里没有 `file_upload_enabled` ⇒ 吃库默认值 false（与真库一致）；
           // RETURNING 里写了这一列才回。
@@ -500,7 +586,7 @@ class AdminPool extends FakePool {
       const listHasInternetAccess = /SELECT[^`]*users\.internet_access_enabled/.test(sql);
       const rows = this.users.map((u) => ({
         id: u.id, login: u.login, display_name: u.display_name,
-        ...(listHasEmail ? { email: u.email ?? null } : {}), role: u.role,
+        ...(listHasEmail ? { email: u.email ?? null } : {}), ...this.roleFields(u),
         fde_name: u.fde_name ?? null, auth_source: u.auth_source, status: u.status, created_at: u.created_at ?? new Date(),
         totp_enabled: u.totp_secret != null,
         last_login_at: this.sessions
@@ -1308,8 +1394,8 @@ function makeDeleteUserPool(fdeName) {
     async query(sql, params = []) {
       calls.push(sql);
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
-      if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
-        return { rows: [user] };
+      if (sql.includes('SELECT u.id, u.login, u.fde_name, u.role_id, r.is_admin') || sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
+        return { rows: [{ ...user, role_id: 'role-fde', role_name: 'fde', is_admin: false }] };
       }
       if (sql.includes('AS has_resources')) return { rows: [{ has_resources: false }] };
       if (sql.includes('DELETE FROM login_sessions') || sql.includes('DELETE FROM login_pending')) return { rows: [] };
@@ -1383,8 +1469,8 @@ test('deleteUser（#986 片 A4 四轮评审必修3）：审计 INSERT 抛 ⇒ de
     async query(sql) {
       calls.push({ executor: 'client', sql });
       if (sql === 'BEGIN') return { rows: [] };
-      if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
-        return { rows: [{ id: 'deleted-user', login: 'alice', fde_name: null, role: 'fde', status: 'active' }] };
+      if (sql.includes('SELECT u.id, u.login, u.fde_name, u.role_id, r.is_admin') || sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
+        return { rows: [{ id: 'deleted-user', login: 'alice', fde_name: null, role_id: 'role-fde', role_name: 'fde', is_admin: false, status: 'active' }] };
       }
       if (sql.includes('AS has_resources')) return { rows: [{ has_resources: false }] };
       if (sql.includes("UPDATE users SET status = 'disabled'")) { pendingStatus = 'disabled'; return { rows: [] }; }
@@ -2059,7 +2145,7 @@ test('#986 A3 updateUser SQL 顺序：BEGIN → SELECT … FOR UPDATE → UPDATE
   await updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
   const log = pool.sqlLog;
   const begin = firstIdx(log, (s) => s.trim() === 'BEGIN');
-  const lock = firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s));
+  const lock = firstIdx(log, (s) => /FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(s));
   const upd = firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET'));
   const audit = firstIdx(log, (s) => s.includes('INSERT INTO audit_log'));
   const commit = firstIdx(log, (s) => s.trim() === 'COMMIT');
@@ -2087,7 +2173,7 @@ test('#986 A3 updateUser 失败注入：审计 INSERT 抛 ⇒ updateUser 抛错�
   }
   const log = pool.sqlLog;
   assert.ok(firstIdx(log, (s) => s.trim() === 'BEGIN') >= 0, '事务已 BEGIN');
-  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0, '已拿到行锁');
+  assert.ok(firstIdx(log, (s) => /FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(s)) >= 0, '已拿到行锁');
   assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) >= 0, '已发 UPDATE');
   assert.ok(firstIdx(log, (s) => s.includes('INSERT INTO audit_log')) >= 0, '已尝试写审计');
   assert.ok(firstIdx(log, (s) => s.trim() === 'ROLLBACK') >= 0, '审计失败必须 ROLLBACK');
@@ -2133,7 +2219,7 @@ test('#986 A4 必修1 库里 email 为空 ⇒ PATCH {mail_otp_enabled:true} 被�
     '应 400 validation_failed + details.field=mail_otp_enabled',
   );
   const log = pool.sqlLog;
-  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0,
+  assert.ok(firstIdx(log, (s) => /FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(s)) >= 0,
     '交叉校验前必须已拿到 FOR UPDATE 行锁（读的是锁内 current）');
   assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) === -1,
     '校验失败必须拦在 UPDATE 之前，绝不落库');
@@ -2156,7 +2242,7 @@ test('#986 A4 必修1 变异②判据：开开关的交叉校验读的是 FOR UP
   // 库里确有邮箱 ⇒ 开开关成功。
   await updateUser(pool, A4_WITHEMAIL.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
   const log = pool.sqlLog;
-  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0,
+  assert.ok(firstIdx(log, (s) => /FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(s)) >= 0,
     '交叉校验所依据的读必须来自 FOR UPDATE 行锁');
   assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) >= 0,
     '有邮箱时开开关应真正落库');

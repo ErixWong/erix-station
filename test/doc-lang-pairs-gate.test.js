@@ -40,6 +40,7 @@ const WHITELIST = [
   'deploy/migrations/README.md',
   'docs/api/portal.md',
   'docs/design/mcp-integration.md',
+  'docs/design/mcp-platform.md',
   'docs/design/coach.md',
   'docs/design/admin-audit.md',
   'docs/design/conversation-state.md',
@@ -187,6 +188,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](portal.zh.md)\n\nBody.\n',
   'docs/api/portal.zh.md':
     '# 中文\n\n> **语言：** [English](portal.md) · 简体中文\n\n正文。\n',
+  // docs(261223-02)：docs/design/mcp-platform.md 语言对——夹具跟着白名单走。
+  'docs/design/mcp-platform.md':
+    '# English\n\n> **Language:** English · [简体中文](mcp-platform.zh.md)\n\nBody.\n',
+  'docs/design/mcp-platform.zh.md':
+    '# 中文\n\n> **语言：** [English](mcp-platform.md) · 简体中文\n\n正文。\n',
   // docs(261213-02)：docs/design/mcp-integration.md 语言对——夹具跟着白名单走。
   'docs/design/mcp-integration.md':
     '# English\n\n> **Language:** English · [简体中文](mcp-integration.zh.md)\n\nBody.\n',

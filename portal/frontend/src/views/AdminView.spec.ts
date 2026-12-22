@@ -19,7 +19,7 @@ vi.mock('qrcode', () => ({
 }));
 
 const ADMIN_USER = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: null, auth_source: 'local',
 };
 
 const PROVIDERS = {
@@ -39,6 +39,8 @@ const USERS = {
     {
       id: 'u1', login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alpha-fde',
       // 2026-11-06：email + per-user 邮件验证码开关（迁移 0028）
+      // 切片 1（迁移 0064）：`role_id` / `role_name` / `is_admin` 是 DTO 的真字段（`role` 是兼容名）。
+      role_id: 'r-fde', role_name: 'fde', is_admin: false,
       email: 'alice@example.test', mail_otp_enabled: false,
       // issue #1214 片 2b：`safeUser` 恒带 `password_login_enabled`（库里默认 true）⇒ 流水账号就得写 true。
       password_login_enabled: true,
@@ -1605,7 +1607,7 @@ describe('AdminView · FDE 用户', () => {
     await flushPromises();
     const patch = callsTo(fetchFn, 'PATCH', '/api/admin/users/u1')[0];
     expect(JSON.parse(String(patch[1]?.body))).toEqual({
-      display_name: 'Alice Updated', email: 'alice@example.test', role: 'fde', fde_name: 'alpha-renamed',
+      display_name: 'Alice Updated', email: 'alice@example.test', role_id: 'r-fde', fde_name: 'alpha-renamed',
       // 工单 261214-21：「跟随浏览器」这一档已取消 ⇒ 没设过（旧数据 null）按平台默认 zh-CN 提交。
       locale: 'zh-CN',
     });

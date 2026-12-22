@@ -46,6 +46,10 @@ import { normalizeLocale } from './locale.js';
 import { resolveEffectiveAgentsMd, resolveEnginePrompts, loadResolved } from './platform-prompts.js';
 // `{{language}}` 占位符（issue #1177 片 A）：claim 时把平台约定正文里的占位符按容器属主语言替换。
 import { renderLanguageToken } from './language-token.js';
+// issue #1237 切片 2a-2：MCP 调用历史保留期清理挂同一个小时级槽（§8）。
+// ⚠ 依赖方向：`mcp-platform.js` 只 import `admin.js` / `audit-actions.js` / `mcp-platform-client.js`，
+//   **不** import `internal.js` ⇒ 这条不成环。
+import { purgeOldLogs } from './mcp-platform.js';
 
 const LEASE_SECONDS = 90; // ⚠️ runner §4.2（待决策者确认）
 const REAPER_INTERVAL_MS = 15000; // run 租约 reaper 扫描间隔（lease 90s 的 1/6，schema.sql §8 注释）
@@ -162,7 +166,7 @@ export function validateTransition(from, to) {
  *  run.cwd）。 */
 export function assembleTicket({
   queueId, claimToken, leaseUntil, run, project, message, attempts, gitIdentity, baseDomain,
-  agentsMd, enginePrompts,
+  agentsMd, enginePrompts, roleName, roleDescription,
 }) {
   const gitName = typeof gitIdentity?.display_name === 'string' && gitIdentity.display_name.length > 0
     ? gitIdentity.display_name
@@ -177,6 +181,12 @@ export function assembleTicket({
       : undefined;
   // issue #1031：账号语言设定。`normalizeLocale` 对非字符串/脏值返回 `null`（读侧防御：读不到/脏值按未设处理）。
   const locale = normalizeLocale(gitIdentity?.locale);
+  // issue #1237 切片 2a-2（设计 §4）：**角色描述进 claim ticket**。与 `locale` / `git_identity` 同一手法：
+  // 非空字符串才写键，空串 / 非字符串 ⇒ **整个键不出现**，既有 ticket 形状逐字节不变。
+  const seatRoleName = typeof roleName === 'string' && roleName.trim() !== '' ? roleName : null;
+  const seatRoleDescription = typeof roleDescription === 'string' && roleDescription.trim() !== ''
+    ? roleDescription
+    : null;
   return {
     queue_id: queueId,
     claim_token: claimToken,
@@ -202,6 +212,10 @@ export function assembleTicket({
       // issue #1031：账号语言设定（`users.locale` 经 `normalizeLocale` 收成 'zh-CN'/'en'/null）。
       // 与 `git_identity` 同一手法：`null`（读不到/脏值）⇒ **整个键不出现**，既有 ticket 形状逐字节不变。
       ...(locale ? { locale } : {}),
+      // issue #1237 切片 2a-2：容属主的角色名/描述（供 runner 做角色提示用）。
+      // 空值 / 空串 ⇒ 键不出现（与 `locale` 同口径）。
+      ...(seatRoleName ? { role_name: seatRoleName } : {}),
+      ...(seatRoleDescription ? { role_description: seatRoleDescription } : {}),
       resume: attempts > 1,
       attachments: Array.isArray(message?.attachments) ? message.attachments : [],
       ...(gitName || gitEmail ? { git_identity: { name: gitName, email: gitEmail } } : {}),
@@ -241,9 +255,11 @@ export async function authenticateContainer(pool, token, { now = new Date() } = 
   const res = await pool.query(
     `SELECT c.id AS container_id, c.user_id, c.revoked_at, c.status AS container_status,
             c.fde_name, c.container_name, c.token_generation,
-            u.login, u.display_name, u.email, u.status AS user_status, u.locale
+            u.login, u.display_name, u.email, u.status AS user_status, u.locale,
+            r.name AS role_name, r.description AS role_description
        FROM containers c
        JOIN users u ON u.id = c.user_id
+       LEFT JOIN roles r ON r.id = u.role_id
       WHERE c.runner_token_hash = $1`,
     [tokenHash],
   );
@@ -263,7 +279,13 @@ export async function authenticateContainer(pool, token, { now = new Date() } = 
     // `resolveRequestLocale` 只认 `Cookie: locale=` / `Accept-Language`，**单靠请求头会落回默认语言（zh-CN）**——
     // 那只说了「请求头这一路」的后果，不是恒中文。属主的真实语言由下面这条既有的 JOIN 顺带取出（**零额外查询**），
     // 供 `http.js#handleInternal` 挂成 `req.localeHint`（#853：内部通道的语言取自容器属主的 `users.locale`）。
-    user: { id: row.user_id, login: row.login, display_name: row.display_name, email: row.email, locale: row.locale ?? null },
+    user: {
+      id: row.user_id, login: row.login, display_name: row.display_name, email: row.email,
+      locale: row.locale ?? null,
+      // issue #1237 切片 2a-2（设计 §4）：角色名/描述顺带 JOIN 取出（零额外查询），供 claim ticket 下行。
+      role_name: row.role_name ?? null,
+      role_description: row.role_description ?? null,
+    },
   };
 }
 
@@ -473,6 +495,9 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     leaseUntil: row.lease_until,
     agentsMd,
     enginePrompts,
+    // issue #1237 切片 2a-2：角色名/描述来自 `authenticateContainer` 的 JOIN（`identity.user`）。
+    roleName: user?.role_name ?? null,
+    roleDescription: user?.role_description ?? null,
     run: { id: runRow.id, session_id: runRow.session_id, model: runRow[SESSION_BOUND_MODEL_COLUMN] ?? null, cwd: runRow.cwd ?? null,
       max_rounds: runRow.max_rounds ?? null, review_only: runRow.review_only === true ? true : null },
     project,
@@ -2786,6 +2811,9 @@ export function startReaperLoop(pool, {
   // issue #650：宿主指标保留期清理。两个旋钮由调用方（`cli.js serve`）从 `config.systemMetrics` 递过来；
   // **默认 `null` = 不挂这一支**，单测与旧调用点（`startReaperLoop(pool)`）一行不改也不会多一条 SQL。
   systemMetricsRetentionDays = null,
+  // issue #1237 切片 2a-2（设计 §8）：`mcp_call_logs` 保留期清理（同一个小时级槽）。
+  // 同样默认 `null` = 不挂；`0` 也是不删（由 `purgeOldLogs` 自己判）。
+  mcpLogRetentionDays = null,
 } = {}) {
   let lastPurgeAt = 0;
   const abort = new AbortController();
@@ -2821,6 +2849,18 @@ export function startReaperLoop(pool, {
             }
           } catch (err) {
             log.warn?.(`[reaper] system_metrics purge error: ${err?.message ?? err}`);
+          }
+        }
+        // issue #1237 切片 2a-2：MCP 调用历史保留期（同一个小时级槽，一天一大事务而非一拍一个）。
+        // 失败只 warn：少清一小时不弄地任何东西，reaper 的主职（租约回收）不得被它拖住。
+        if (mcpLogRetentionDays !== null && mcpLogRetentionDays !== undefined) {
+          try {
+            const purged = await purgeOldLogs(pool, { retentionDays: mcpLogRetentionDays });
+            if (purged > 0) {
+              log.log?.(`[reaper] purged ${purged} mcp_call_logs rows older than ${mcpLogRetentionDays}d`);
+            }
+          } catch (err) {
+            log.warn?.(`[reaper] mcp_call_logs purge error: ${err?.message ?? err}`);
           }
         }
       }

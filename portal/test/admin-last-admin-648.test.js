@@ -65,25 +65,25 @@ class LastAdminPool extends FakePool {
     this.statements.push({ sql: text, params });
 
     // updateUser 的前置读（既有产品 SQL，列清单照原样回）。
-    if (/SELECT id, login, display_name, email, mail_otp_enabled/.test(text)) {
+    if (/SELECT users\.id, users\.login/.test(text) || /SELECT id, login, display_name, email, mail_otp_enabled/.test(text)) {
       const u = this.users.find((x) => x.id === params[0]);
       return { rows: u ? [{ id: u.id, login: u.login, display_name: u.display_name ?? null, email: u.email ?? null,
         mail_otp_enabled: u.mail_otp_enabled ?? false, file_upload_enabled: u.file_upload_enabled ?? false,
-        totp_login_enabled: u.totp_login_enabled ?? false, role: u.role ?? null, fde_name: u.fde_name ?? null,
+        totp_login_enabled: u.totp_login_enabled ?? false, ...this.roleFields(u), fde_name: u.fde_name ?? null,
         status: u.status ?? 'active', locale: u.locale ?? null }] : [] };
     }
 
     // #648：UPDATE 一行没命中后的**选错误码**回查（「这一行是否仍是唯一的 active admin」）。
     if (/FROM users guarded/.test(text)) {
       const u = this.users.find((x) => x.id === params[0]);
-      const isLast = !!u && u.role === 'admin' && u.status === 'active'
-        && !this.users.some((o) => o.id !== u.id && o.role === 'admin' && o.status === 'active');
+      const isLast = !!u && this.roleFields(u).is_admin === true && u.status === 'active'
+        && !this.users.some((o) => o.id !== u.id && this.roleFields(o).is_admin === true && o.status === 'active');
       return { rows: isLast ? [{ '?column?': 1 }] : [] };
     }
 
     // #648：确认位落审计前的事实核对（**更新之后**还剩几名 active admin）。
     if (/AS active_admins FROM users/.test(text)) {
-      const n = this.users.filter((u) => u.role === 'admin' && u.status === 'active').length;
+      const n = this.users.filter((u) => this.roleFields(u).is_admin === true && u.status === 'active').length;
       return { rows: [{ active_admins: n }] };
     }
 
@@ -98,9 +98,9 @@ class LastAdminPool extends FakePool {
       // #648 的 active-admin 护栏：**按 SQL 说的做** —— 谓词在 SQL 里才判它。
       // 判定用的是改前的行（PG 的 UPDATE WHERE 看到的就是改前值），且必须把目标行自己排掉。
       if (text.includes(GUARD_MARK)) {
-        const wasActiveAdmin = user.role === 'admin' && user.status === 'active';
+        const wasActiveAdmin = this.roleFields(user).is_admin === true && user.status === 'active';
         const hasOtherActiveAdmin = this.users.some(
-          (o) => o.id !== user.id && o.role === 'admin' && o.status === 'active',
+          (o) => o.id !== user.id && this.roleFields(o).is_admin === true && o.status === 'active',
         );
         if (wasActiveAdmin && !hasOtherActiveAdmin) return { rows: [] };
       }
@@ -108,10 +108,15 @@ class LastAdminPool extends FakePool {
         const m = new RegExp(`${name} = \\$([0-9]+)`).exec(text);
         return m ? params[Number(m[1]) - 1] : undefined;
       };
-      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled',
+      for (const name of ['display_name', 'email', 'role_id', 'fde_name', 'file_upload_enabled',
         'mail_otp_enabled', 'totp_login_enabled', 'locale']) {
         const value = field(name);
         if (value !== undefined) user[name] = value;
+      }
+      // 写 role_id ⇒ 同步旧名（测试读 user.role 看角色名）。
+      if (user.role_id !== undefined) {
+        const role = this.roles.find((r) => r.id === user.role_id);
+        if (role) user.role = role.name;
       }
       const status = field('status');
       if (status !== undefined) {
@@ -133,7 +138,7 @@ class LastAdminPool extends FakePool {
           ...(has('file_upload_enabled') ? { file_upload_enabled: user.file_upload_enabled === true } : {}),
           ...(has('totp_login_enabled') ? { totp_login_enabled: user.totp_login_enabled === true } : {}),
           ...(has('locale') ? { locale: user.locale ?? null } : {}),
-          role: user.role,
+          ...this.roleFields(user),
           fde_name: user.fde_name ?? null,
           auth_source: user.auth_source,
           status: user.status,

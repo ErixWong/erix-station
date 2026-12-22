@@ -27,7 +27,7 @@ import { SYSTEM_METRICS_PATH } from '../lib/systemMetrics';
 const t = i18n.global.t;
 
 const ADMIN_USER = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: null, auth_source: 'local',
 };
 
 const GIB = 1024 ** 3;

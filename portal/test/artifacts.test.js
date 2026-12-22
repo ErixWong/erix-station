@@ -146,13 +146,13 @@ test('getRunArtifact：属主可取、admin 可取、非属主 404、无行 404'
   const opts = { user: { id: 'u1' }, runId: RUN_ID, sha256: null, artifactsRoot: root, maxBytes: 20 * 1024 * 1024, log: { info: () => {} } };
   await putRunArtifact(pool, { ...opts, data });
   const base = { runId: RUN_ID, artifactsRoot: root };
-  const got = await getRunArtifact(pool, { ...base, sessionUser: { id: 'u1', role: 'fde' } });
+  const got = await getRunArtifact(pool, { ...base, sessionUser: { id: 'u1', role: 'fde', is_admin: false } });
   assert.equal(got.filePath, path.join(root, `${RUN_ID}.tar.gz`));
   assert.equal(got.row.manifest.run_id, RUN_ID);
-  await getRunArtifact(pool, { ...base, sessionUser: { id: 'admin1', role: 'admin' } });
-  await assert.rejects(() => getRunArtifact(pool, { ...base, sessionUser: { id: 'u2', role: 'fde' } }),
+  await getRunArtifact(pool, { ...base, sessionUser: { id: 'admin1', role: 'admin', is_admin: true } });
+  await assert.rejects(() => getRunArtifact(pool, { ...base, sessionUser: { id: 'u2', role: 'fde', is_admin: false } }),
     (e) => e.status === 404);
-  await assert.rejects(() => getRunArtifact(makePool(), { ...base, sessionUser: { id: 'u1', role: 'fde' } }),
+  await assert.rejects(() => getRunArtifact(makePool(), { ...base, sessionUser: { id: 'u1', role: 'fde', is_admin: false } }),
     (e) => e.status === 404 && e.code === 'artifact_not_found');
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -163,7 +163,8 @@ test('getRunArtifact：属主可取、admin 可取、非属主 404、无行 404'
 
 function makeSessionPool({ userId = 'u1', role = 'fde', ownerId = 'u1', rows = [] } = {}) {
   const user = {
-    id: userId, login: userId, display_name: userId, role, fde_name: userId,
+    id: userId, login: userId, display_name: userId, role, role_name: role,
+    role_id: role === 'admin' ? 'role-admin' : 'role-fde', is_admin: role === 'admin', fde_name: userId,
     auth_source: 'local', status: 'active',
     session_id: 'sess-1', expires_at: new Date(Date.now() + 3600e3), last_seen_at: new Date(),
   };
@@ -301,7 +302,7 @@ test('GET /api/runs/:id/artifact：属主流式取回 tar.gz；非属主 404；a
 // 最小专用池：只服务 requireSession 的 login_sessions 鉴权 + handleGetRun 的 runs 查询（其余空行）。
 function makeRunDtoPool({ userId = 'u1', row = null } = {}) {
   const user = {
-    id: userId, login: userId, display_name: userId, role: 'fde', fde_name: userId,
+    id: userId, login: userId, display_name: userId, role: 'fde', role_name: 'fde', role_id: 'role-fde', is_admin: false, fde_name: userId,
     auth_source: 'local', status: 'active',
     session_id: 'sess-1', expires_at: new Date(Date.now() + 3600e3), last_seen_at: new Date(),
   };

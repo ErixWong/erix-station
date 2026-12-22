@@ -3,7 +3,8 @@
 > **Language:** English · [简体中文](skill-authoring.zh.md)
 
 > For **people who publish skills** (admins) and **people who write skill code** (agents included). Contract sources:
-> [`capability-market.md`](capability-market.md) §3 (package spec / validation), [`mcp-integration.md`](mcp-integration.md) §4 (config slots, red shapes).
+> [`capability-market.md`](capability-market.md) §3 (package spec / validation), portal.md §4.18-2 (config slots, write-only).
+> ⚠ The legacy MCP channel (market `kind='mcp'` entries, `transport`/`reason`/`exposure` fields, `secret` slots) was retired in issue #1237 slice 5 — since then a skill slot may only `inject:'context'`; see [`mcp-platform.md`](mcp-platform.md).
 > This doc covers only "how to write a package that the market accepts and the model calls correctly"; the publish / install product surface lives in those two docs.
 
 ---
@@ -168,9 +169,9 @@ all see it), it would also be inherited by delegation sub-runs, and it cannot be
 | `listen(` / `createServer(` | listens on a port ⇒ bypasses ingress, and nothing reaps it |
 | `node-pty` / `pty.spawn` | a PTY session belongs to form ②③ |
 | writing to a persistent dir outside the package (`~/.erix/`, `/var/`, `/docker/` appear in a write-call argument) | state should be held by the platform |
-| declares residency (`is_resident` / `resident: true`) | see the form table in `mcp-integration.md` §2 |
+| declares residency (`is_resident` / `resident: true`) | the legacy MCP channel is retired (issue #1237 slice 5) — MCP servers are configured in [`mcp-platform.md`](mcp-platform.md), not published in the market |
 
-Need any of the above ⇒ this capability should be made an **MCP** (and pick one admission reason).
+Need any of the above ⇒ this capability should be made an **MCP** server of the MCP platform (see [`mcp-platform.md`](mcp-platform.md); the legacy market-coupled `kind='mcp'` channel is retired).
 
 ---
 

@@ -58,6 +58,10 @@
 | Admin | `PUT /api/admin/fdes/:fdeName/git-credential` | Configures a Git host credential |
 | Admin | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | Deletes a Git host credential |
 | Admin | `GET /api/admin/fdes` | Minimal read surface for the FDE dropdown (always complete, unaffected by user-list pagination; #1213): `{items: [{fde_name, login}]}`, only users with a non-empty `fde_name`, ascending by `fde_name`; admin-only |
+| Admin | `GET /api/admin/roles` | Role list (issue #1237 slice 1, migration 0064): `{items: [{id, name, display_name, description, is_admin, user_count, mcp_grant_count, created_at, updated_at}]}`, ordered by `created_at ASC, name ASC`; admin-only |
+| Admin | `POST /api/admin/roles` | Creates a role: `{name, display_name, description?, is_admin?}` ⇒ `201 {role}`; name already taken ⇒ `409 role_name_conflict` (`details.field='name'`); audit `admin.role_created` written in the same transaction |
+| Admin | `PUT /api/admin/roles/:id` | Updates a role (partial, at least one field): `name` / `display_name` / `description` / `is_admin` ⇒ `200 {role}`; name taken ⇒ `409 role_name_conflict`; turning `is_admin` off when no other admin role has an active user ⇒ `409 last_admin`; unknown id ⇒ `404 not_found`; audit `admin.role_updated` |
+| Admin | `DELETE /api/admin/roles/:id` | Deletes a role ⇒ `200 {deleted:true}`; still referenced by users ⇒ `409 role_in_use` (`details.user_count`); deleting the only remaining admin role ⇒ `409 last_admin`; unknown id ⇒ `404 not_found`; audit `admin.role_deleted` |
 | Admin | `GET /api/admin/users?q=&page=&page_size=` | User list (excludes password hash/TOTP seed). **Page-number pagination (#1213, §1.3)**: `q` is a case-insensitive substring match over `login`/`display_name`/`fde_name` (empty/whitespace means absent; longer than 100 characters gives 400 `validation_failed` with `details.field='q'`); `page` starts at 1 (illegal ⇒ 1), `page_size` defaults to 10 and is capped at 100 (illegal ⇒ 10, above the cap ⇒ 100); the response is `{items, pagination: {page, page_size, total, total_pages}}` with `total_pages = ceil(total / page_size)` (0 when `total = 0`) and an out-of-range page returning empty `items` plus the real metadata; ordering is the stable total order `created_at ASC, login ASC, id ASC` |
 | Admin | `POST /api/admin/users` | Creates a local FDE user |
 | Admin | `PATCH /api/admin/users/:id` | Updates a user's profile, role, FDE name, or status |
@@ -4005,48 +4009,38 @@ content must be canonical base64 and decode to valid UTF-8; the `id` literal sta
 2 MiB of raw text encodes to roughly 2.75 MiB, while the default `maxBodyBytes` is only 64 KiB — keeping the default would make 413 fire before any validation,
 and the caller would get "body too large" instead of "what is wrong with your bundle" (§4.15 records the other half of this same trap).
 
-### 4.18 The MCP channel (`kind='mcp'` entries, config slots, internal delivery, issue #608)
+### 4.18 The legacy MCP channel — **retired (issue #1237 slice 5)**
 
-The contract body lives in `docs/design/mcp-integration.md` (v2); this section records only the **endpoint surface and the error codes**.
-Relation to §4.17: MCP and skill share the same `capability_items` table (split by `kind`) and the same
-set of `/api/market/*` user-facing endpoints; **the differences are only in three places**: the publish body has no `bundle`, it gains `transport/command/url`,
-and it gains one independent channel of its own, the "config slots" (credentials).
+> **Status: retired.** The whole legacy MCP channel (`kind='mcp'` capability entries, their stdio/HTTP config, the
+> platform-resident credential surface and the plaintext internal delivery) was removed in issue #1237 slice 5, together with
+> migration `0065-retire-legacy-mcp.sql` (`DELETE FROM capability_items WHERE kind='mcp'`, cascading to `capability_params`,
+> `capability_param_values`, `capability_files` and `fde_capability_installs`; irreversible — roll back from backup only).
+> MCP now lives in the platform: admin surface **§4.26** (`/api/admin/mcp/*`), internal endpoints
+> `GET /api/internal/mcp/servers` + `POST /api/internal/mcp/call` (§4.18-3), design contract `docs/design/mcp-platform.md`.
+> The old contract `docs/design/mcp-integration.md` is kept as a **superseded historical record** — it does **not** describe the current code.
+>
+> What the code does today:
+> - `POST /api/admin/market/items` with `kind:'mcp'` ⇒ `409 capability_kind_unsupported`; `PUT /api/admin/market/items/:id`
+>   with `kind:'mcp'` ⇒ `400 validation_failed` (`details.field='kind'`; `kind` only accepts `skill`); publishing a legacy
+>   `kind='mcp'` row (§4.17-6) ⇒ `409 capability_kind_unsupported` as well.
+> - Deleted with the channel: `GET/PUT/DELETE /api/admin/mcp/credentials*` (the old form ③ credential files),
+>   `POST /api/internal/mcp/hub/call`, `POST /api/internal/mcp/tools-cache`, the plaintext `GET /api/internal/mcp/servers`
+>   shape, the `capabilities` block of the system-metrics payload, and the audit actions
+>   `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked` / `internal.mcp_servers_resolved` /
+>   `internal.mcp_hub_call` / `capability_policy_denied`.
+> - Error codes gone with it: `capability_secret_missing` (the enable gate no longer resolves slots), `capability_reason_required`,
+>   `mcp_config_incomplete`, `mcp_frame_too_large`, `mcp_backoff`, `mcp_hub_closed`.
+> - What survives for the skill market: the config-slot declaration + value surface (§4.18-2) and the `capability_*` tables.
 
-#### 4.18-1 Publish / edit `kind='mcp'`
+#### 4.18-1 Publishing / editing a `kind='mcp'` entry — **no longer possible**
 
-The bodies of `POST /api/admin/market/items` and `PUT /api/admin/market/items/:id` carry these extra fields
-(when `kind:"mcp"` there is **no** `bundle`):
+There is no `kind='mcp'` publish path any more: `kind` only accepts `skill`, and an explicit `kind:'mcp'` on create is
+`409 capability_kind_unsupported` (on update it is `400 validation_failed`, `details.field='kind'`). A new MCP server is
+configured through §4.26 `POST /api/admin/mcp/servers` (remote Streamable HTTP), not through the capability market.
+The historical field set (`transport`/`command`/`args`/`url`/`reason`/`exposure`/`lifecycle`/`timeout_ms`, `validateMcpFields`,
+`capability_reason_required`, `mcp_config_incomplete`) is recorded only in the superseded `docs/design/mcp-integration.md`.
 
-```jsonc
-{ "kind": "mcp", "slug": "erix-search", "name": "…", "summary": "…",
-  "when_to_use": "…", "version": "1.0.0",
-  "transport": "stdio" | "http",
-  "command": "node", "args": ["server.mjs"],        // transport=stdio requires command
-  "url": "https://…/mcp",                            // transport=http requires url (only http/https allowed)
-  "reason": "stateful|tool_surface_gt_12|shared_quota|credential_boundary",
-  "exposure": "direct" | "deferred" | "hidden",      // defaults to deferred
-  "lifecycle": "run" | "run-keep-alive",             // in P1 both behave the same, reserved for P2
-  "timeout_ms": 30000,
-  "slots": [ { "name": "ERIX_SEARCH_TOKEN", "kind": "secret" | "config",
-               "inject": "env" | "header", "required": true, "description": "…" } ] }
-```
-
-Validation points (implemented only in `validateMcpFields` inside `portal/src/market.js`, judged by `portal/test/market-mcp.test.js`):
-
-- `transport`: two of the three (anything else such as `sse` is a flat 400); `stdio` must give `command` and it must **contain no space**
-  (`command` is argv[0], not a shell string); `http` must give `url` and its scheme must be ∈ {http,https}; the two are mutually exclusive.
-- `reason` missing or not one of the four ⇒ **`capability_reason_required`** (a dedicated code, the frontend highlights that dropdown because of it).
-- `resident` accepts `false` (the default) / `'platform'`; `'container'` and every other value ⇒ `capability_kind_unsupported`
-  (form ② is not delivered; form ③ is delivered, see §2 of `design/mcp-integration.md` and the "current state" block at the head of that document).
-- `resident='platform'` **supports only `transport='stdio'`** (the platform hub has no HTTP implementation): giving both at once ⇒ `409 capability_kind_unsupported`,
-  `details.field='transport'`; a partial update that changes only one of the two is rejected too (judged on the merged manifest, issue #981 ①).
-- `slots` is capped at 16 entries; `name` must match `^[A-Z][A-Z0-9_]{0,63}$` and **must not hit a reserved name**
-  (`PATH`/`HOME`/`ERIX_*`/`MCP_*`/`NODE_*` and the like, checked on both sides); `kind:'secret'` may only `inject:'env'` or `'header'`
-  (`context` is never allowed: that is model-visible context, and a secret there is the same as writing it into the prompt); `stdio` may only use `env`, only `http` may use `header`; duplicate names ⇒ `capability_slot_invalid`.
-- The publish gate (`POST …/publish`): a skill needs "the current version has a bundle", **MCP needs "the config complete"** — `command` or `url`,
-  otherwise `409 capability_not_published` with `details.reason` = `mcp_config_incomplete`.
-
-#### 4.18-2 Config slots (credentials): **write-only**
+#### 4.18-2 Config slots — **write-only** (survives, skill entries only)
 
 | Endpoint | Method | Notes |
 | --- | --- | --- |
@@ -4055,128 +4049,69 @@ Validation points (implemented only in `validateMcpFields` inside `portal/src/ma
 
 ```jsonc
 // the GET response
-{ "item": { "id": "…", "slug": "erix-search", "slots": [
-  { "name": "ERIX_SEARCH_TOKEN", "kind": "secret", "inject": "env", "required": true,
-    "description": "…", "scope": "global", "fde_id": null,
-    "updated_at": "…", "updated_by": "…", "has_value": true } ] } }
+{ "item": { "id": "…", "slug": "my-skill", "slots": [
+  { "name": "API_BASE", "kind": "config", "inject": "context", "required": true,
+    "description": "…", "has_value": true, "updated_at": "…", "updated_by": "…",
+    "fde_overrides": [ { "fde_id": "<uuid>", "updated_at": "…" } ] } ] } }
 // the PUT request body
 { "scope": "global" | "fde", "fde_id": "<uuid, required when scope=fde>",
-  "values": { "ERIX_SEARCH_TOKEN": "a plaintext value", "OTHER": null } }
+  "values": { "API_BASE": "a plaintext value", "OTHER": null } }
 ```
 
+- A skill slot may only `inject:'context'` (`validateSlots` in `portal/src/market.js`), so the `env` / `header` targets and the
+  `secret`-slot combinations existed only for the legacy `kind='mcp'` entries and are unreachable through the API today; the
+  DB-level `CHECK`s on `capability_params` / `capability_param_values` are unchanged (history).
 - **Storage is plaintext** (`capability_param_values.value_plain`, migration `0042`): the v2 AES-256-GCM scheme was withdrawn,
   the reasons are in §3.1 of `docs/design/mcp-integration.md`——in short "portal and the DB share one machine ⇒ encryption only blocks a single-point DB leak,
   it does not block a compromised host, and the price is one more variable to guard + refilling everything after a key change".
 - The empty string is **not allowed** (its meaning cannot be split from "not set") ⇒ `400 capability_slot_invalid`; to delete, pass `null`.
   A single value is capped at 1024 characters (a credential should not be longer, and past that it is almost certainly the wrong thing pasted in).
-- Resolution precedence: **fde overrides global**; a value that cannot be resolved counts as "not set" (fail-closed into `missing`).
+- Resolution precedence: **fde overrides global**; a value that cannot be resolved counts as "not set".
+- An unknown `scope` is a flat `400 validation_failed` (`details.field='scope'`) — never silently treated as `global`.
 - Audit: `admin.capability_secrets_updated`, `details` holds only `{scope, fde_id, names[], changed}`, **no value**.
 
-#### 4.18-2b The platform-resident credential admin surface (`/api/admin/mcp/credentials/*`, issue #946 stage 3a)
+#### 4.18-2b The platform-resident credential surface — **retired (issue #1237 slice 5)**
 
-Credentials of form ③ (`resident='platform'`) **do not enter the database**, they live only in platform credential files `<credsDir>/<slug>.<slot>` (`0600`);
-`credsDir` comes from the env `MCP_CREDS_DIR`, default `<the user's home directory>/.config/mcp/creds` (the same source as the hub's `resolveCredsDir`).
-This surface lets an admin see only "which slots are declared / whether they are configured", write values and delete values——**the value is never read back** (GET returns only the `set` boolean, and the write/delete reply carries no value either).
-**Authentication**: `/api/admin/*` goes through `requireAdmin` (non-admin ⇒ 403). `slug`/`slot` must match `^[A-Za-z0-9._-]{1,64}$`
-and must not be `.`/`..` (path traversal guard) ⇒ otherwise `400 validation_failed`, rejected before any write to disk (zero disk side effects).
-
-| Endpoint | Method | Notes |
-| --- | --- | --- |
-| `/api/admin/mcp/credentials` | `GET` | `{"items":[{"slug","slots":[{"name","required","set"}]}]}`; scope = published entries with `kind='mcp'` and `manifest.resident='platform'`. **Returns only the `set` boolean, never reads the value back** |
-| `/api/admin/mcp/credentials/:slug/:slot` | `PUT` | body `{"value": "<1..4096 characters>"}` ⇒ writes `<credsDir>/<slug>.<slot>` (`0600`, a temp file first then `rename`, the directory is created `0700` by default) ⇒ `200 {"ok":true,"set":true}`, **no value** |
-| `/api/admin/mcp/credentials/:slug/:slot` | `DELETE` | delete the file (a missing file still counts as success) ⇒ `200 {"ok":true,"set":false}` |
-
-> **Rotation / revocation invalidates the resident processes at once** (issue #981 ②/⑦): after a successful PUT/DELETE the platform hub reaps the whole group of child processes of that `slug`,
-> the next call starts a new process with the new credentials (or a new manifest); the call already in flight fails with `mcp_unreachable`.
-> An entry manifest update (`PUT /api/admin/market/items/:id`) triggers the same invalidation.
-> **A failed invalidation only logs a warn** (the credential / entry was already written successfully, 200 is not turned into 500): invalidation is the "safe direction" wrap-up, a request whose write succeeded must not be answered as a failure; the degraded fact is left for the admin surface's health to report.
-
-- Audit: a write logs `admin.mcp_credential_rotated` / a delete `admin.mcp_credential_revoked`, `target: capability:<slug>`,
-  `details` holds only `{slot, set}`, it **never carries the value** (not even the length is recorded).
-- Value length `1..4096`; empty string / non-string / too long ⇒ `400 validation_failed` (`details.field=value`).
+The old `/api/admin/mcp/credentials` and `/api/admin/mcp/credentials/:slug/:slot` endpoints (the platform credential files
+`<credsDir>/<slug>.<slot>`, `MCP_CREDS_DIR`, audits `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked`) are gone
+with the legacy channel. Credentials now belong to a platform MCP server and are managed through §4.26
+`/api/admin/mcp/servers/:id/credentials` (write-only red line unchanged: no response ever returns a value).
 
 #### 4.18-3 The internal channel (agentd only, the worker cannot reach it)
 
 | Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/internal/mcp/servers` | `GET` | the resolved MCP config of the FDE this container belongs to (**plaintext slot values included**, `no-store`) |
-| `/api/internal/mcp/tools-cache` | `POST` | backfills `manifest.tools_cache` (reported by the runner after `list`) |
-| `POST /api/internal/mcp/hub/call` | #946 form ③ hub | the platform makes one stdio MCP tool call on the container's behalf (credentials are **not delivered**, see below) |
+| `/api/internal/mcp/servers` | `GET` | issue #1237 slice 2a-2: the MCP platform's **authorized list** for the container owner. Returns only the servers the owner's role is **granted** and that pass the enable gate (`enabled` + every `required` credential has a value + `last_check_ok` + non-empty `tools_cache`), shaped `{"servers":[{id,mark,name,description,tools:[{name,description,inputSchema}]}]}` sorted by `mark`; `tools` is filtered down to the grant's `tools` (`null` = every tool). **No `url`, no credential values or slot names, no `missing` list** (`no-store`). A user with no `role_id` gets `{"servers":[]}` |
+| `/api/internal/mcp/call` | `POST` | issue #1237 slice 2a-2: the MCP platform makes one remote Streamable HTTP `tools/call` on the container's behalf. Body `{"mark","tool","args"}`; authorization is **fail-closed** (`not_found` / `disabled` / `not_ready` / `not_granted`) ⇒ `403 {"ok":false,"error":{"code":"mcp_policy_denied","reason":"…"}}` with **zero upstream requests** and audit `mcp_policy_denied` `{fde, mark, tool, reason}` (**never `args`**); success ⇒ `200 {"ok":true,"result":{content,isError?,structuredContent?}}`; upstream failure ⇒ `502` (or `504` when `error.code` is `mcp_call_timeout`) `{"ok":false,"error":{"code","message"}}`. Every allowed call or failed upstream call writes one `mcp_call_logs` row (`kind='call'`, snapshot of user/role, full request/response text, `no-store`) |
 
 ```jsonc
 // GET /api/internal/mcp/servers
-{ "servers": [ { "name": "erix-search", "slug": "erix-search", "transport": "stdio",
-                 "command": "node", "args": ["server.mjs"], "url": null,
-                 "exposure": "deferred", "lifecycle": "run", "timeout_ms": 30000,
-                 "slots": [ … ], "values": { "ERIX_SEARCH_TOKEN": "a plaintext value" } } ],
-  "missing": [ { "slug": "other", "names": ["TOKEN"] } ] }
-// POST /api/internal/mcp/tools-cache
-{ "slug": "erix-search",
-  "tools": [ { "name": "search", "description": "…", "inputSchema": { … } } ] }
+{ "servers": [ { "id": "<uuid>", "mark": "erix-search", "name": "Erix Search",
+                 "description": "…",
+                 "tools": [ { "name": "search", "description": "…", "inputSchema": { … } } ] } ] }
 ```
 
-`tools_cache` has two uses: on the `deferred` tier the model first "retrieves on demand" to learn the tool names and only then calls the gateway; the admin console / user-facing page shows
-"how many tools this server has and what each one is called". It is a **cache** (the next `list` may overwrite it), not a source of truth.
-
-> **issue #981 ⑤ (the concurrency semantics of `recordToolsCache`)**: `manifest` gains a monotonic counter `tools_cache_gen`
-> (written by `to_jsonb(int)` ⇒ what is stored is a **JSON number**, read back as text through `manifest->>'tools_cache_gen'`; a missing value counts as
-> `0`). The expression is dirty-value safe: anything that is not 1..9 decimal digits (hand edits / historical pollution) counts as `0` (+1 ⇒ `1`), so `::int` cannot
-> throw 22P02/22003 on the database side and turn the backfill into a 500. The hub's lazy backfill reads the generation **before** `listTools`, and writes with a dirty-value-safe CAS predicate
-> `WHERE CASE WHEN … ~ '^[0-9]{1,9}$' THEN … ELSE '0' END = $expected` and a +1 inside SET; the generation has changed ⇒ the write is abandoned
-> (`{written:false, reason:'stale'}`, no throw), so an older result cannot overwrite a newer one (the first to commit wins).
-> ⚠ **`reason:'stale'` appears only on the backfill path (with a generation, going through CAS)**. This endpoint (the runner reports on its own initiative) **passes no generation**,
-> it takes the **unconditional write that still does +1** (so that later backfills' CAS invalidates correctly), therefore it **never returns `stale`**; a missing entry is still `notFound` (404).
-> The response body gains `written` (`reason` is attached only when the backfill misses); old callers that only use `slug`/`tools` are unaffected (additive).
-
+- **The plaintext delivery is gone**: no endpoint hands slot values or `~/.erix/mcp.json` to the container any more — the
+  platform holds the credentials and calls upstream itself (`POST /api/internal/mcp/call`).
+- `POST /api/internal/mcp/tools-cache` and `POST /api/internal/mcp/hub/call` are deleted; the tool catalogue now lives in
+  `mcp_servers.tools_cache`, written by `POST /api/admin/mcp/servers/:id/refresh-tools` (or by `POST …/test`).
 - Authentication: the per-container token (`X-Station-Token`, the same middleware as the other `/api/internal/*` endpoints);
-  **the FDE identity is derived only from the token**, a query/body never specifies it ⇒ you cannot reach somebody else's slot values.
-- Slot resolution failure (missing key / decryption failure / entry disabled) **does not kill the run**: it degrades to "this FDE has no MCP at all"
-  + a `warn` log, and the run continues normally (the symptom is tools disappearing, not the run 500ing).
-- Audit: `internal.mcp_servers_resolved`, `details` holds only `{servers[], slots[] (names), missing[]}`.
+  **the identity is derived only from the token**, a query/body never specifies it.
+- Audit: only `mcp_policy_denied` (`details` `{fde, mark, tool, reason}`) — the old `internal.mcp_servers_resolved` /
+  `internal.mcp_hub_call` / `capability_policy_denied` actions were retired with the channel. Calls and their outcomes go to
+  `mcp_call_logs`, not to the audit log.
 
-##### `POST /api/internal/mcp/hub/call` (#946 stage 2a, form ③ hub)
+#### 4.18-4 What the user-facing surface carries today
 
-The first two endpoints of the table above hand the configuration (plaintext values included) to the container; this endpoint has the opposite shape: **the values never leave the platform**,
-the container hands over only "which server's which tool to call with what arguments", and the platform itself calls out holding the credentials.
-The design contract is §14 of `docs/design/mcp-integration.md` (the call surface / the authorisation criteria / the credential carrier / the audit events).
-
-Request body (the input has only three parts):
-
-```jsonc
-{ "slug": "erix-search", "tool": "search", "args": { "q": "…" } }
-```
-
-Response: success `200 { "ok": true, "result": <the MCP tools/call result verbatim> }`;
-failure `4xx/5xx { "ok": false, "error": { "code": "…" } }`.
-Errors expose only the **error code** (no `message`: the tail of the upstream stderr may carry something); both responses are `no-store`.
-
-| Situation | Status | `error.code` |
-| --- | --- | --- |
-| not installed / `enabled=false` / entry not `published` / `kind≠mcp` / the container identity lacks `fde_name` | `403` | `capability_policy_denied` (with a `reason`) |
-| `slug` invalid / `tool` missing | `400` | `validation_failed` (the HttpError envelope, not the `ok:false` shape) |
-| upstream down / required credential missing / bad response | `502` | `mcp_unreachable` / `mcp_credential_missing` / `mcp_bad_response` |
-| a single frame exceeds 32 MiB (the server never emits a newline) ⇒ the process is reaped | `502` | `mcp_frame_too_large` |
-| upstream timeout | `504` | `mcp_call_timeout` |
-| inside the crash-restart backoff window | `429` | `mcp_backoff` |
-| the hub is closed | `503` | `mcp_hub_closed` |
-
-- **Refusal ⇒ zero upstream requests**: if the criteria do not pass it returns at once, spawning no child process and sending not one frame (the unit test pins this
-  two ways, by the fake server's call counter and by the hub's spy counter).
-- Audit: refusal ⇒ `capability_policy_denied` (`details` holds only `{fde, slug, tool, reason}`);
-  reaching the upstream ⇒ `internal.mcp_hub_call` (`details` holds only `{fde, slug, tool, outcome, durationMs[, code]}`).
-  **neither one records `args`, the result body, or a credential value**.
-- Authentication matches the other endpoints in this block (a per-container Bearer token); the FDE identity is **derived only from the token**.
-
-#### 4.18-4 Differences on the user-facing surface (relative to §4.17)
-
-- Each item of `GET /api/market/items` / `GET /api/market/items/:slug` additionally carries
-  `kind`, `exposure`, `reason`, `transport`, `secrets_ready` (bool; **every required slot** of that entry has a value on this FDE).
-- **The enable gate**: `POST /api/market/items/:slug/enabled` resolves the slots first for an MCP entry, and a missing required one ⇒
-  `409 capability_secret_missing` with `details.missing = ["NAME", …]`. This gate is checked **on every `enabled:true`**
-  (not only on a state transition)——a slot value may be deleted after enabling, or become unresolvable after a key rotation, and then "clicking enable again" must be blocked just the same.
-- **Installation touches no disk**: `install` for MCP writes only `fde_capability_installs`, the response says `disk:"none"` (there is no bundle to write).
-  What really lands in the container is only two materialised artefacts: `~/.erix/mcp.json` (`{version, servers[]}`, **no values**) and
-  the `mcp` section of `~/.erix/capabilities.json` (which holds only `name/description/exposure/tool_count`).
+- `GET /api/market/items` / `GET /api/market/items/:slug` items still carry the `exposure`, `reason`, `transport` and
+  `secrets_ready` keys for compatibility, but they are **historical shapes**: a skill manifest has none of them, so those keys
+  are `null` and `secrets_ready` is no longer computed. The list `budget` block carries only `{max_enabled, enabled_now}` —
+  the MCP line of the budget was removed with the channel.
+- **The enable gate no longer resolves slots**: `POST /api/market/items/:slug/enabled` only checks the install row and the
+  budget (`capability_budget_exceeded`, `capability_not_found` with `reason:"not_installed"`); `409 capability_secret_missing` is gone.
+- `install` writes `fde_capability_installs` and returns `{changed, slug, version, enabled, files, snapshot}` (an idempotent
+  hit answers `idempotent:true`, and `disk:"untouched"` when only the `enabled` flag changed). Materialization produces a single
+  artefact: `~/.erix/capabilities.json` (`{version:1, skills:[…]}`); **`~/.erix/mcp.json` is no longer written**.
 
 ### 4.19 The admin console's prompts panel (`/api/admin/prompts`, issue #596 slice A)
 
@@ -4496,11 +4431,8 @@ The bucket width is not a query parameter but is chosen by the server from `rang
   "seriesError": null,                          // a reason string when the history query fails, null on success
   "disksError": null,                           // the reason string for the failed disk-series query (#814); null on success, independent of `seriesError`
   "enabled": true,                              // whether the sampler is actually on (`sampler?.enabled === true`; no sampler ⇒ false)
-  "capabilities": {                             // #946 3c (**additive**): in-process counters for capability calls (proxied through hub)
-    "hub": { "calls": { "ok": 3, "error": 1 },          // two buckets, success / failure (rejected ones do not count as calls)
-             "byErrorClass": { "mcp_call_timeout": 1 },  // failures bucketed by **stable error code** (`HUB_ERRORS`)
-             "denied": { "not_installed": 2 } }          // 403 bucketed by **deny reason** (`DENY_REASONS`)
-  }
+  // 切片 5: the `capabilities` block (in-process capability-call counters fed by the legacy MCP hub, #946 stage 3c)
+  // was removed together with the legacy MCP channel — the payload carries no such key any more.
 }
 ```
 
@@ -4546,14 +4478,10 @@ The per-field semantics (four of them are pinned by unit tests in `portal/test/s
   why it is needed instead of letting the frontend infer from `latest === null`: that shape is compatible with both "sampling disabled" and "just restarted, no first tick yet"
   —— two opposite conclusions (the former needs an env change + restart, the latter just a 30s wait); the frontend cannot tell them apart ⇒ this statement must be made by the side that can say it.
 
-- `capabilities` (**additive**, #946 stage 3c): in-process counters for capability calls (the `POST /api/internal/mcp/hub/call` path)
-  an **in-process** counter snapshot (the body lives in `portal/src/capability-metrics.js`; this endpoint only hands it out as-is). Three rules:
-  ① **Why not open a separate `/metrics`**: portal has no Prometheus surface today and will not open a new public surface for one observation need (the only external entry is
-  the one ingress path, and one more surface means one more bill for auth / redaction / exposure), and this endpoint already passes `requireAdmin`; nor does it **introduce**
-  new dependencies such as prom-client. ② **Cardinality and identity**: the keys are only the three closed sets `outcome` / error code / deny reason, and **never** include `slug` /
-  `fde` / `fde_id` (one new FDE means one more series, a cardinality explosion, and those two fields are themselves business identity); they are already recorded by the audit.
-  ③ **the shape is always determined**: if no one has called ⇒ all `0` and `byErrorClass` / `denied` are `{}` (not `null`, not a missing key), keys ordered lexicographically;
-  it is an in-memory reading (reset to zero on restart, zero SQL, zero degradation branch), so it has **no** `*Error` field of its own.
+- `capabilities` (**removed in issue #1237 slice 5**): this additive block (#946 stage 3c) used to carry the in-process counters of
+  capability calls proxied through the legacy MCP hub (`portal/src/capability-metrics.js`). The hub, the counter module and the field
+  itself were retired together with the legacy channel, so the payload carries no `capabilities` key — the MCP platform records its
+  calls in `mcp_call_logs` (§4.26) instead.
 
 **Error semantics (this endpoint has zero new error codes, every degradation branch is 200)**:
 
@@ -5248,7 +5176,7 @@ is swallowed as a run id ⇒ it turns into a `404`.
 
 ### 4.25 Admin console audit-log reads (`GET /api/admin/audit`, issue #964)
 
-`audit_log` has always been written to (admin / git-credential / mcp-credentials / mcp-hub); this surface is its **read-only read surface**:
+`audit_log` has always been written to (admin / git-credential / the MCP platform); this surface is its **read-only read surface**:
 one `SELECT`, zero writes, zero audit; authorization is the same as the rest of `/api/admin/*` (non-admin `403`, no session `401`).
 
 - **Page-number pagination (#1213 §1.3)**: `page` starts at 1 (illegal ⇒ 1) and `page_size` defaults to 10 with a cap of 100 (illegal ⇒ 10);
@@ -6787,3 +6715,62 @@ Clears `totp_secret` and `last_totp_step`, then revokes every unrevoked login se
 ### `POST /api/admin/users/:id/totp-enroll`
 
 Creates a new 20-byte TOTP seed for an existing user (replacing any previous binding), clears `last_totp_step`, and atomically revokes every unrevoked login session. Returns `{ "user": <safe user>, "totp_secret": "...", "totp_uri": "otpauth://..." }`; the seed is shown only in this response and never appears in user listings or later endpoints. A missing user returns `404 not_found`; a non-admin session returns `403 forbidden`.
+
+### 4.26 MCP platform admin API (`/api/admin/mcp/*`, issue #1237 slice 2a-1)
+
+The management face of the MCP platform (`docs/design/mcp-platform.md` §6 / §9). Every endpoint below sits inside
+`handleAdminApi` and therefore passes the entry `requireAdmin` gate: a non-admin session gets `403 forbidden` before
+any handler runs. Errors use the usual envelope, carried by `McpPlatformError` (`httpStatus` / `code` / `details`):
+
+- `400 validation_failed` + `details.field` for bad input (mark/url/timeout/protocol/header/slot/value, malformed `:id`);
+- `404 not_found` when the server / credential slot / call-log row does not exist (`role_not_found` /
+  `server_not_found` on the grants matrix);
+- `409 mark_taken` when the `mark` is already used; `409 mcp_not_ready` from the enable gate (see below).
+
+`:id` path parameters must be UUIDs (`decodeMcpPlatformId`): a wrong shape is `400 validation_failed` with
+`details.field='id'` — it never reaches the database (no `22P02`).
+
+**Validation rules (pure functions in `portal/src/mcp-platform.js`, unit-testable on their own)**:
+`mark` matches `^[a-z0-9][a-z0-9_-]{0,31}$`; `url` must be `http`/`https` and must not carry userinfo
+(`user:pass@host`); `timeout_ms` is an integer in `1000..300000`; `protocol` is one of `auto` / `2025-11-25` /
+`2026-07-28`; a credential `target` must be a valid HTTP token (no CR/LF, no control characters) and must not
+collide case-insensitively with the transport-managed headers (`Host`, `Content-Length`, `Content-Type`, `Accept`,
+`Transfer-Encoding`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Mcp-Method`, `Mcp-Name`); the same
+`target` may not be declared twice on one server (case-insensitive). A slot name is 1..64 characters and matches
+either the mark charset or `^[A-Za-z_][A-Za-z0-9_]*$`. `name` is non-empty (≤200), `description` is non-empty (≤500).
+
+**Credential write-only red line (design §11.3)**: no response on this surface ever returns a credential value —
+the credential list returns only `has_value`, and the `SELECT` does not even read the `value_plain` column.
+Audit details for credential writes are exactly `{slot, set}` — no value, no length, no hash.
+
+| Method + path | Request | Response |
+|---|---|---|
+| `GET /api/admin/mcp/servers` | — | `200 {"items":[...]}`; each row carries `id/mark/name/description/url/protocol/timeout_ms/enabled/last_check_at/last_check_ok/last_error_code/tools_cache_at/updated_at/created_at` plus `tool_count` (length of `tools_cache`), `granted_role_count` and `history_bytes` (`COALESCE(SUM(mcp_call_logs.bytes),0)` grouped by `server_id`). No credential values |
+| `POST /api/admin/mcp/servers` | `{"mark","name","description","url","protocol?","timeout_ms?","credentials?":[{"name","target","required?","description?"}]}` | `201` with the created server detail. `enabled` is always `false`. `mark` clash ⇒ `409 mark_taken`. Audit `admin.mcp_server_created` (details: `mark`, `name`, `url_host` only — never the URL's userinfo/query — and `credential_slots`, names only) |
+| `GET /api/admin/mcp/servers/:id` | — | `200` server detail: the list fields plus `credentials:[{name,target,required,description,has_value,updated_at}]` (**declaration + `has_value` only**) and `tools` (the cached `tools_cache` list: `name`/`description`/`inputSchema`, added in issue #1237 slice 4 so the console can show the catalogue; `[]` when nothing is cached). Missing ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id` | any subset of `{"mark","name","description","url","protocol","timeout_ms","credentials"}` | `200` updated server detail. Credential declarations are aligned by `name`: an existing slot updates `target`/`required`/`description`, a new slot is inserted (value `NULL`), a slot missing from the list is deleted together with its value. **Config invalidation**: when `url`/`protocol`/`timeout_ms` or any credential declaration changes, `last_check_ok` resets to `false`, `tools_cache` to `[]` and `tools_cache_at` to `NULL` (a `name`/`description`/`mark`-only edit does **not** reset the gate). `mark` clash ⇒ `409 mark_taken`. Audit `admin.mcp_server_updated` with `changed` = the list of field **names** |
+| `DELETE /api/admin/mcp/servers/:id` | — | `200 {"id","mark","deleted":true}`. Credentials and grants cascade; `mcp_call_logs` rows are kept (no foreign key — history stays readable through its snapshots). Audit `admin.mcp_server_deleted` |
+| `POST /api/admin/mcp/servers/:id/enabled` | `{"enabled": true|false}` | `200` server detail. **Enable gate**: enabling requires every `required` credential slot to have a value, `last_check_ok === true` **and** a non-empty `tools_cache`; otherwise `409 mcp_not_ready` with `details.reasons` a subset of `["missing_credentials","not_tested","tools_not_refreshed"]`. Disabling is always allowed. Audit `admin.mcp_server_enabled` / `admin.mcp_server_disabled` |
+| `POST /api/admin/mcp/servers/:id/test` | — | `200 {"ok":true,"latencyMs":N,"toolCount":N}` or `200 {"ok":false,"latencyMs":N,"toolCount":0,"errorCode":"…"}`. Connects with a **10 s deadline** (`CHECK_TIMEOUT_MS`) and runs `tools/list`; writes `last_check_at`/`last_check_ok`/`last_error_code`, one `mcp_call_logs` row (`kind='test'`, full request/response text, `bytes` = both texts' UTF-8 sum) and audit `admin.mcp_server_tested` `{server_id, mark, ok, error_code?}`. The upstream failing is **not** a 500 — only a missing server is `404 not_found` |
+| `POST /api/admin/mcp/servers/:id/refresh-tools` | — | `200 {"ok":true,"tools":[…],"count":N}` or `200 {"ok":false,"tools":[],"count":0,"errorCode":"…"}`. Runs `tools/list` with the same 10 s deadline and normalizes the list (non-empty `name`, `description` ≤1000 chars, `inputSchema` object fallback, at most 500 entries); on success writes `tools_cache` + `tools_cache_at` (it does **not** touch `last_check_ok`), always writes one `mcp_call_logs` row (`kind='tools_list'`) and audit `admin.mcp_tools_refreshed` `{server_id, mark, tool_count}` |
+| `GET /api/admin/mcp/servers/:id/credentials` | — | `200 {"items":[{"name","target","required","description","has_value","updated_at"}]}` — **never** `value_plain`. Missing server ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id/credentials/:slot` | `{"value": "<1..4096 characters>"}` | `200 {"slot","set":true}` (no value). Empty or oversized `value` ⇒ `400 validation_failed` (`details.field='value'`; clearing is expressed with the delete verb, not an empty string); unknown slot ⇒ `404 not_found`. Writing a value resets the gate. Audit `admin.mcp_credential_set` with `{slot, set:true}` |
+| `DELETE /api/admin/mcp/servers/:id/credentials/:slot` | — | `200 {"slot","set":false}`; sets `value_plain` to `NULL` and resets the gate. Audit `admin.mcp_credential_cleared` with `{slot, set:false}` |
+| `GET /api/admin/mcp/grants` | — | `200 {"roles":[{id,name,display_name,is_admin}],"servers":[{id,mark,name,enabled}],"grants":[{role_id,server_id,tools}]}` — the matrix data. `tools: null` means "all current and future tools of that server" (design §4) |
+| `PUT /api/admin/mcp/grants` | `{"role_id","server_id","allowed"}` | `200 {"role_id","server_id","allowed"}`. `allowed: true` inserts with `tools = NULL` (`ON CONFLICT DO NOTHING`); `false` deletes the row. Non-boolean `allowed` ⇒ `400 validation_failed`; unknown role ⇒ `404 role_not_found`; unknown server ⇒ `404 server_not_found`. Audit `admin.mcp_grant_updated` with `{role_id, server_id, allowed}` |
+| `GET /api/admin/mcp/logs` | query `server`, `role`, `user`, `kind`, `outcome`, `before`, `limit` | `200 {"items":[...],"limit":N}`. Default `limit` 50, capped at 200. Rows carry `id/server_id/server_mark/role_id/role_name/user_id/user_login/kind/tool/outcome/error_code/duration_ms/bytes/created_at` — **no `request`/`response` text**. Ordered `created_at DESC, id DESC`; `before` is a `created_at` cursor (ISO or any parseable date-time). Unknown `kind`/`outcome` or an unparseable `before` ⇒ `400 validation_failed` |
+| `GET /api/admin/mcp/logs/:id` | — | `200` the full row, including the original `request` and `response` text. Missing ⇒ `404 not_found` |
+| `POST /api/admin/mcp/servers/:id/logs/clear` | — | `200 {"deleted":N}` — deletes the call history of that server only. Audit `admin.mcp_logs_cleared` with `{server_id, deleted}` |
+| `POST /api/admin/mcp/logs/clear` | — | `200 {"deleted":N}` — clears the whole call history. Audit `admin.mcp_logs_cleared` with `{server_id: null, deleted}` |
+
+Notes:
+- `POST …/test` / `POST …/refresh-tools` (slice 2a-2): an upstream failure is **not** a 500 — it returns
+  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response|mcp_credential_missing"}`;
+  only an unknown server is `404 not_found`. `tools/call` and the check requests are **never retried**.
+- The slice 2a-2 internal endpoints are `GET /api/internal/mcp/servers` (now the platform's authorized list — see
+  §4.18-3) and `POST /api/internal/mcp/call` (authorization-gated upstream tool call, §4.18-3).
+- The legacy `/api/admin/mcp/credentials` surface (§4.18-2b, platform-resident capability credentials) was **retired in
+  slice 5** and is no longer live — platform MCP credentials belong to a server and go through
+  `…/servers/:id/credentials` above, which is a different path and a different model.
+- Retention (design §8) is a background duty, not an endpoint: `purgeOldLogs` deletes `created_at` older than the
+  configured retention window in batches (`batchSize`, default 1000) and is driven by the hourly reaper slot.

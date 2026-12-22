@@ -272,7 +272,7 @@ function raceResetAfterCredentialRead(pool, onFire) {
   let fired = false;
   pool.query = async (sql, params) => {
     const r = await orig(sql, params);
-    if (!fired && /FROM users WHERE lower\(login\) = lower\(\$1\)/.test(sql)) {
+    if (!fired && /FROM users u JOIN roles r[\s\S]*lower\(u\.login\) = lower\(\$1\)/.test(sql)) {
       fired = true;
       await onFire();
     }

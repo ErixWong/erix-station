@@ -318,3 +318,25 @@ test('#1163 ipamPools：默认取 DEFAULT_IPAM_POOLS，env 越界覆盖 fail-clo
   // 越界覆盖（不在 baseline 保留段 10.200.0.0/16 内）⇒ resolveIpamPools fail-closed 抛错。
   assert.throws(() => loadConfig({ ...ADMIN_BASE, IPAM_POOL_DEFAULT: '10.210.0.0/16' }), /IPAM_POOL_DEFAULT|ipam_pool_env_invalid/);
 });
+
+test('#1237 切片 2a-2 mcpLogRetentionDays：默认 30；0 = 永久保留；空串/非法值回落 30 + warn', () => {
+  assert.equal(loadConfig(ADMIN_BASE).mcpLogRetentionDays, 30, '缺省 30 天');
+  assert.equal(loadConfig({ ...ADMIN_BASE, MCP_LOG_RETENTION_DAYS: '0' }).mcpLogRetentionDays, 0, '0 = 永久保留');
+  assert.equal(loadConfig({ ...ADMIN_BASE, MCP_LOG_RETENTION_DAYS: '7' }).mcpLogRetentionDays, 7);
+  assert.equal(loadConfig({ ...ADMIN_BASE, MCP_LOG_RETENTION_DAYS: ' 14 ' }).mcpLogRetentionDays, 14, '两侧空白被 trim');
+  // 空串（compose env_file 里写了键却没填）⇒ 回落默认，**不是** 0
+  assert.equal(loadConfig({ ...ADMIN_BASE, MCP_LOG_RETENTION_DAYS: '' }).mcpLogRetentionDays, 30);
+  assert.equal(loadConfig({ ...ADMIN_BASE, MCP_LOG_RETENTION_DAYS: '   ' }).mcpLogRetentionDays, 30);
+
+  const origWarn = console.warn;
+  const warns = [];
+  console.warn = (msg) => warns.push(String(msg));
+  try {
+    for (const bad of ['-1', '1.5', 'abc', '1e999', '30d']) {
+      assert.equal(loadConfig({ ...ADMIN_BASE, MCP_LOG_RETENTION_DAYS: bad }).mcpLogRetentionDays, 30, `${bad} ⇒ 30`);
+    }
+    assert.ok(warns.some((m) => m.includes('MCP_LOG_RETENTION_DAYS')), '非法值必须点名 warn');
+  } finally {
+    console.warn = origWarn;
+  }
+});

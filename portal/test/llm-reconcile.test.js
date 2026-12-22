@@ -678,7 +678,7 @@ function adminPool(rows, token) {
         return {
           rows: params[0] === hashToken(token)
             ? [{
-              id: 'u1', login: 'root', display_name: 'root', role: 'admin', fde_name: null,
+              id: 'u1', login: 'root', display_name: 'root', role: 'admin', role_id: 'role-admin', role_name: 'admin', is_admin: true, fde_name: null,
               auth_source: 'local', status: 'active', must_change_password: false,
               session_id: 'ls-296', expires_at: new Date(Date.now() + 3_600_000), last_seen_at: new Date(),
             }]

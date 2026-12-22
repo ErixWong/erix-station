@@ -1296,8 +1296,11 @@ export async function onboardFde(pool, config, {
             // 本条 UPDATE 已回滚 ⇒ status 仍为 active；但更早在 onboardFde 里的网络分配/容器行可能已提交
             // （任何失败都有的既有形状，不是 last_admin 特有）。
             if (r.rows.length === 0) {
-              const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [userId]);
-              if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
+              const still = await client.query(
+                `SELECT r.is_admin, u.status FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`,
+                [userId],
+              );
+              if (still.rows[0]?.is_admin === true && still.rows[0]?.status === 'active') {
                 // #1031 第 4 片：这条是**手搓错误对象**（不经 AdminError 类），`en` 得自己挂上——
                 //   `http.js:3092` 把它重包成 HttpError 时透传 `err.en`，缺了英文腿中文管理员就只能看英文。
                 //   中文口径与 `admin.js` 的 last_admin 两条同族（「至少留一名 active admin」）。

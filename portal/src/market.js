@@ -24,7 +24,6 @@ import { validateFdeName } from './projects.js';
 import { enqueueMaterializeChange } from './outbox.js';
 import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 import { normalizeValue, resolveSlots } from './secrets.js';
-import { listPlatformCredentials } from './mcp-credentials.js';
 // #946 阶段3：技能不再物化到 `~/.erix/skills`，而是物化成**平台只读快照**（按 FDE 授权）。
 // 快照根与 ro 挂载同源（单一真值），快照/指针逻辑复用与 runner 读侧同款的 skill-snapshot 模块。
 import { jailHostDir } from '../shared/jail-mounts.js';
@@ -488,7 +487,8 @@ export function validateMetadata(fields, { requireAll = false } = {}) {
     out.tags = fields.tags;
   }
   if (fields.kind !== undefined) {
-    if (!['skill', 'mcp'].includes(fields.kind)) throw bad("kind 只允许 'skill' | 'mcp'", { field: 'kind' }, "kind must be one of 'skill' | 'mcp'");
+    // 切片 5：旧 MCP 通道退役 ⇒ `kind` 只接受 'skill'（契约 docs/design/mcp-platform.md §10）。
+    if (fields.kind !== 'skill') throw bad("kind 只允许 'skill'（kind='mcp' 已随旧 MCP 通道退役）", { field: 'kind' }, "kind must be 'skill' (kind='mcp' was retired along with the legacy MCP channel)");
     out.kind = fields.kind;
   }
   if (fields.state !== undefined) {
@@ -569,7 +569,7 @@ export function toUserItemDto(row) {
     installed_version: row.installed_version ?? null,
     enabled: row.enabled === true,
     updated_at: row.updated_at,
-    // §8.2：MCP 卡片要显示「为什么它是 MCP」与曝光档；skill 条目这三格为 null。
+    // §8.2：这三格是历史 MCP 条目留下的形状（切片 5 退役后 skill 条目恒为 null），保留 DTO 键不破坏既有调用方。
     exposure: asJson(row.manifest, {}).exposure ?? null,
     reason: asJson(row.manifest, {}).reason ?? null,
     transport: asJson(row.manifest, {}).transport ?? null,
@@ -941,8 +941,7 @@ async function selectInstall(pool, fdeId, slug) {
 }
 
 async function countEnabled(pool, fdeId, kind = 'skill') {
-  // §4：技能与 MCP 分开算预算——技能的账是「每轮铺多少 schema」，MCP 的账是「网关 + direct 工具」，
-  // 合成一个计数器会让「装了 12 个技能」把 MCP 也一起锁死。
+  // §4：预算只算技能（`kind='skill'`）——历史 MCP 条目的独立预算已随旧通道退役（切片 5）。
   const r = await pool.query(
     `SELECT count(*)::int AS n
        FROM fde_capability_installs inst JOIN capability_items i ON i.id = inst.item_id
@@ -979,12 +978,12 @@ async function insertFiles(pool, { itemId, version, files }) {
 /**
  * §7 `POST /api/admin/market/items`：新建条目 + bundle。
  * 默认落在 `draft`（§2：`state` 是发布态），显式 `state:"published"` 时一并写 `published_at`。
- * §9：`kind='mcp'` 今天没有消费者 ⇒ 409 `capability_kind_unsupported`。
+ * §9：`kind='mcp'` 已随旧 MCP 通道退役（切片 5）⇒ 409 `capability_kind_unsupported`。
  */
 export async function publishItem({ pool, actorId = null, fields = {} }) {
+  // 切片 5：旧 MCP 通道退役 ⇒ `kind='mcp'` 回到「不支持」（契约 docs/design/mcp-platform.md §10）。
+  if (fields?.kind === 'mcp') throw kindUnsupported(fields?.slug);
   const meta = validateMetadata(fields, { requireAll: true });
-  // §4 MCP 条目：没有包，只有配置（transport/command|url/exposure/lifecycle/reason/slots）。
-  if (meta.kind === 'mcp') return publishMcpItem({ pool, actorId, meta, fields });
   // bundle 不是元数据（它是字节），不进 `validateMetadata` 的白名单，从**原始体**里取。
   const bundle = fields.bundle;
   if (bundle === undefined || bundle === null) throw bad('bundle 必填（发布必须带包）', { field: 'bundle' }, 'bundle is required (publishing must include a package)');
@@ -1018,64 +1017,8 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
   let manifest = asJson(cur.manifest, {});
   let security = { score: cur.security_score, warnings: asJson(cur.security_warnings, []) };
 
-  // §4 MCP 条目：配置面编辑（没有 bundle）。transport 变了要 bump version（runner 侧的连接方式变了）。
-  if (cur.kind === 'mcp') {
-    const { manifest: mcpManifest, slots } = validateMcpFields(fields, { requireAll: false });
-    const merged = { ...manifest, ...mcpManifest };
-    // issue #981 ①：部分更新时两个字段可能分别来自请求与库里 ⇒ 必须对**合并后**的 manifest 再判一次。
-    assertPlatformResidentTransport(merged);
-    if (fields.transport !== undefined && fields.transport !== asJson(cur.manifest, {}).transport
-        && !meta.version) {
-      throw bad('改 transport 必须同时 bump version', { field: 'version', current: cur.version }, 'changing the transport must bump the version as well');
-    }
-    return withTransaction(pool, async (client) => {
-      // #946 阶段 3a（修正 2b 的错误口径）：平台常驻**可以**有槽位**声明**——hub 靠 `capability_params`
-      // 的声明去平台凭据文件 `<credsDir>/<slug>.<slot>` 取值（见 mcp-hub.js `loadServerSpec`）。
-      // 2b 那句「不得声明任何槽位」会让平台常驻条目无法告诉 hub 要注入什么 ⇒ 需鉴权的 MCP 在形态③下用不了。
-      // 真正的约束是**不得有任何值**：值一旦进 `capability_param_values`，就会经 `resolveMcpServersForFde`
-      // 下发到 FDE 容器（越权面），且与平台凭据文件形成两份真相。所以这里只查值表。
-      // 请求侧 `slots` 只带声明、不带值（形状见 `validateSlots`），无需再拦「本次请求带值」。
-      // 评审 `cp-2611300231-awcx3v` 必修：**与值写入串行化**。
-      // 不锁行时存在这个交错：A 读「不是 platform」→ B 切 platform（此刻库里无值 ⇒ 通过）
-      // → A 写入值 ⇒ platform 条目带值。两个方向都锁同一条 `capability_items` 行
-      // （`FOR UPDATE`）即可，因为值写入那一侧也会先锁它（见 `setSlotValues`）。
-      await client.query('SELECT id FROM capability_items WHERE id = $1 FOR UPDATE', [itemId]);
-      // issue #981 ⑤（评审必修①）：**拿到行锁后重读 manifest** 再合并。
-      // 锁前读到的 `cur.manifest` 可能是旧的：这期间回填可能把 `tools_cache_gen` 推进了（甚至写了新的
-      // `tools_cache`）；把旧快照整体写回会让代号**回退**，之前读到旧代号的回填就能再次命中 CAS
-      // ⇒ CAS 形同虚设。所以合并基线必须是锁内这一份。
-      const freshRow = (await client.query(
-        'SELECT manifest FROM capability_items WHERE id = $1', [itemId])).rows[0];
-      const freshManifest = asJson(freshRow?.manifest, {});
-      const mergedFresh = { ...freshManifest, ...mcpManifest };
-      // 合并面再判一次（①②：platform+http）——基线换了，判据必须跟着换。
-      assertPlatformResidentTransport(mergedFresh);
-      if (mergedFresh.resident === 'platform') {
-        const hasValues = await client.query(
-          `SELECT 1 AS one FROM capability_param_values WHERE item_id = $1 LIMIT 1`, [itemId]);
-        if (hasValues.rows?.length > 0) {
-          throw new MarketError(
-            '平台常驻条目的值只放平台凭据文件，不进库（先把这些槽位的值删干净再切 resident=platform）', {
-            code: 'capability_resident_conflict', httpStatus: 400,
-            details: {
-              field: 'values', resident: 'platform', item: itemId,
-              source: 'database', hadValuesInDb: true,
-            },
-            en: 'a platform-resident entry keeps its values only in the platform credential files, never in the database: remove all parameter values before switching to resident=platform',
-          });
-        }
-      }
-      const r = await client.query(
-        `UPDATE capability_items
-            SET name = $2, summary = $3, when_to_use = $4, description_md = $5, version = $6, author = $7,
-                tags = $8, license = $9, manifest = $10::jsonb, updated_at = now()
-          WHERE id = $1 RETURNING ${ITEM_COLUMNS}`,
-        [itemId, next.name, next.summary, next.when_to_use, next.description_md ?? '', next.version,
-          next.author ?? null, next.tags ?? [], next.license ?? null, JSON.stringify(mergedFresh)]);
-      if (fields.slots !== undefined) await replaceParams(client, { itemId, slots });
-      return toAdminItemDto(r.rows[0]);
-    });
-  }
+  // 切片 5：旧 MCP 通道退役（migration 0065 已删掉 `kind='mcp'` 的行）；万一还有存量行 ⇒ 409。
+  if (cur.kind === 'mcp') throw kindUnsupported(cur.slug);
 
   if (fields.bundle !== undefined && fields.bundle !== null) {
     if (!meta.version) throw bad('带 bundle 时必须给新的 version', { field: 'version' }, 'when a bundle is present you must supply a new version');
@@ -1108,8 +1051,8 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
   return toAdminItemDto(row);
 }
 
-const kindUnsupported = (slug) => new MarketError('kind="mcp" 的条目本期待发布/安装（runner 侧 MCP 客户端是 P1）',
-  { code: 'capability_kind_unsupported', httpStatus: 409, details: { slug }, en: 'entries of kind "mcp" cannot be published or installed in this iteration (the runner-side MCP client is P1)' });
+const kindUnsupported = (slug) => new MarketError('kind="mcp" 的条目已随旧 MCP 通道退役，不能发布/安装（用新 MCP 平台：/api/admin/mcp/servers）',
+  { code: 'capability_kind_unsupported', httpStatus: 409, details: { slug }, en: 'entries of kind "mcp" were retired along with the legacy MCP channel and cannot be published or installed (use the MCP platform: /api/admin/mcp/servers)' });
 const notFound = (key) => new MarketError('条目不存在', { code: 'capability_not_found', httpStatus: 404, details: { item: key }, en: 'item does not exist' });
 
 /**
@@ -1142,31 +1085,16 @@ export function stateForVerb(verb) {
 export async function setItemState({ pool, itemId, state }) {
   if (!['draft', 'published', 'retired'].includes(state)) throw bad("state 只允许 draft/published/retired", { field: 'state' }, 'state must be one of draft/published/retired');
   if (state === 'published') {
-    const cur = (await pool.query('SELECT kind, manifest FROM capability_items WHERE id = $1', [itemId])).rows[0];
+    const cur = (await pool.query('SELECT kind FROM capability_items WHERE id = $1', [itemId])).rows[0];
     if (!cur) throw notFound(itemId);
-    if (cur.kind === 'mcp') {
-      // §4 MCP 的发布闸门不是「有包」而是「配置完整」：transport 必须有 command 或 url，
-      // 否则 runner 拿到一条什么都起不来的配置（症状是「装了但 list 里什么都没有」）。
-      const m = asJson(cur.manifest, {});
-      // issue #981 ①（评审必修）：**存量**条目可能是在校验层拒之前就写进去的 `platform+http`
-      // （或先 draft 后被直接改库）。发布是最后一道闸门，必须在这里再判一次，否则
-      // 「改状态」这条动词能绕过 `validateMcpFields` 与 `updateItem` 两处新校验。
-      assertPlatformResidentTransport(m);
-      const ok = (m.transport === 'stdio' && typeof m.command === 'string' && m.command !== '')
-        || (m.transport === 'http' && typeof m.url === 'string' && m.url !== '');
-      if (!ok) {
-        throw new MarketError('MCP 条目缺 transport/command/url，不能发布',
-          { code: 'capability_not_published', httpStatus: 409, details: { reason: 'mcp_config_incomplete' }, en: 'MCP entry is missing transport/command/url and cannot be published' });
-      }
-    } else {
-      // 发布闸门：当前版本必须真的**有包**。否则装上去是个空目录，而 capabilities.json 会告诉模型「有」。
-      const n = (await pool.query(
-        `SELECT count(*)::int AS n FROM capability_files
-          WHERE item_id = $1 AND version = (SELECT version FROM capability_items WHERE id = $1)`, [itemId])).rows[0]?.n ?? 0;
-      if (Number(n) === 0) {
-        throw new MarketError('当前版本没有包内容，不能发布',
-          { code: 'capability_not_published', httpStatus: 409, details: { reason: 'no_files_for_current_version' }, en: 'the current version has no package files and cannot be published' });
-      }
+    if (cur.kind === 'mcp') throw kindUnsupported(itemId);
+    // 发布闸门：当前版本必须真的**有包**。否则装上去是个空目录，而 capabilities.json 会告诉模型「有」。
+    const n = (await pool.query(
+      `SELECT count(*)::int AS n FROM capability_files
+        WHERE item_id = $1 AND version = (SELECT version FROM capability_items WHERE id = $1)`, [itemId])).rows[0]?.n ?? 0;
+    if (Number(n) === 0) {
+      throw new MarketError('当前版本没有包内容，不能发布',
+        { code: 'capability_not_published', httpStatus: 409, details: { reason: 'no_files_for_current_version' }, en: 'the current version has no package files and cannot be published' });
     }
   }
   const r = await pool.query(
@@ -1235,8 +1163,6 @@ export async function listUserItems({ pool, fdeId, page, page_size } = {}) {
   const budget = {
     max_enabled: LIMITS.maxEnabledSkills,
     enabled_now: await countEnabled(pool, fdeId, 'skill'),
-    max_enabled_mcp: MCP_LIMITS.maxEnabledMcp,
-    enabled_now_mcp: await countEnabled(pool, fdeId, 'mcp'),
   };
   if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
     return { items: [], pagination, budget };
@@ -1248,14 +1174,8 @@ export async function listUserItems({ pool, fdeId, page, page_size } = {}) {
       WHERE i.state = 'published'
       ORDER BY i.slug, i.id
       LIMIT $2 OFFSET $3`, [fdeId, safePageSize, (safePage - 1) * safePageSize]);
-  // §7.2：MCP 条目要带 `secrets_ready`（缺必填槽 ⇒ 前端禁用启用）。一次查完，别 N+1。
-  const mcpIds = r.rows.filter((row) => row.kind === 'mcp').map((row) => row.id);
-  const missingByItem = await mcpSecretsReadyMap(pool, fdeId, mcpIds);
   return {
-    items: r.rows.map((row) => toUserItemDto({
-      ...row,
-      secrets_ready: row.kind === 'mcp' ? !missingByItem.has(row.id) : null,
-    })),
+    items: r.rows.map((row) => toUserItemDto(row)),
     pagination,
     budget,
   };
@@ -1274,9 +1194,8 @@ export async function getUserItem({ pool, fdeId, slug }) {
     `SELECT path, bytes, content FROM capability_files WHERE item_id = $1 AND version = $2 ORDER BY path`,
     [row.id, row.version])).rows;
   const readme = rows.find((f) => f.path === README_FILE);
-  const missingByItem = row.kind === 'mcp' ? await mcpSecretsReadyMap(pool, fdeId, [row.id]) : new Map();
   return {
-    ...toUserItemDto({ ...row, secrets_ready: row.kind === 'mcp' ? !missingByItem.has(row.id) : null }),
+    ...toUserItemDto(row),
     description_md: row.description_md ?? '',
     // 缺 SKILL.md ⇒ 空串（**不是 null**）：前端把它直接塞进 markdown 渲染器，null 会渲染成 "null"。
     readme_md: readme ? Buffer.from(readme.content).toString('utf8') : '',
@@ -1286,12 +1205,8 @@ export async function getUserItem({ pool, fdeId, slug }) {
     // （界面只显示 exposure 与工具数），管理面（`getAdminItem`）照旧给全。
     security_warnings: asJson(row.security_warnings, []),
     files: rows.map((f) => ({ path: f.path, bytes: f.bytes })),
-    // §8.1/§8.2：MCP 条目把槽位**声明**给用户看（「需要管理员配置凭据」的说明），但**没有值**。
-    slots: row.kind === 'mcp'
-      ? (await listSlots({ pool, itemId: row.id })).map((s) => ({
-        name: s.name, kind: s.kind, inject: s.inject, required: s.required, description: s.description,
-      }))
-      : [],
+    // 切片 5：旧 MCP 通道退役 ⇒ 用户面不再展示槽位声明。
+    slots: [],
   };
 }
 
@@ -1309,35 +1224,6 @@ export async function getUserItem({ pool, fdeId, slug }) {
  * @param {{pool: object, config: object, fde: {id: string, name: string}, slug: string,
  *          enabled?: boolean, force?: boolean}} p
  */
-/**
- * 启用闸的「缺哪些必填槽」——分两条真相源：
- *   · 平台常驻（`manifest.resident === 'platform'`）：值**只**在平台凭据文件里，库里一行值都没有，
- *     所以**不能**用 `resolveSlots`（它查 `capability_param_values`，对 platform 恒空 ⇒ 永远误判缺凭据）。
- *     改成复用 3a 的管理面 `listPlatformCredentials`（它已实现 slug/slot 防穿越 + 文件存在判定）：
- *     缺的必填槽 = 声明了 `required` 但凭据文件不存在（`set:false`）的那些。复用，不造第二份。
- *   · 其余条目：`resolveSlots` 原样（库里值行），一个字节都不动。
- * @returns {Promise<string[]>} 缺失的槽位名数组（空 ⇒ 可启用）
- */
-export async function missingRequiredSlotsForEnable({ pool, item, fdeId, config }) {
-  if (item.manifest?.resident === 'platform') {
-    const { items } = await listPlatformCredentials({ pool, credsDir: config?.mcpCredsDir ?? null });
-    const entry = items.find((x) => x.slug === item.slug);
-    // 评审 `cp-2611300309-88b8cw` 必修①：**找不到条目 ⇒ 不能当成「没有缺槽」**。
-    // `listPlatformCredentials` 只列 `state='published'` 的条目；而 `setCapabilityEnabled`
-    // 不检查状态 ⇒ 一个 retired 的平台条目会查不到 entry ⇒ 旧写法回 `[]` ⇒ 启用闸放行。
-    // 这里是**失败即闭**：查不到就按「该条目声明的必填槽全都缺」处理，让启用被拦下。
-    if (!entry) {
-      const declared = (await pool.query(
-        `SELECT name FROM capability_params WHERE item_id = $1 AND required ORDER BY name`,
-        [item.id])).rows.map((r) => r.name);
-      return declared;
-    }
-    return entry.slots.filter((s) => s.required && !s.set).map((s) => s.name);
-  }
-  const { missing } = await resolveSlots({ pool, itemId: item.id, fdeId });
-  return missing;
-}
-
 export async function installCapability({ pool, config, fde, slug, enabled, force = false, log = console }) {
   const item = await selectItemBySlug(pool, slug);
   if (!item) throw notFound(slug);
@@ -1346,48 +1232,18 @@ export async function installCapability({ pool, config, fde, slug, enabled, forc
       { code: 'capability_not_published', httpStatus: 409, details: { slug, state: item.state }, en: `item state is ${item.state}; only published items can be installed` });
   }
   const existing = await selectInstall(pool, fde.id, slug);
-  // ⚠ MCP 的「安装即启用」默认值必须是 **false**（审计必修）：启用要过「必填槽齐」那道闸，
-  // 而安装面没有那道闸——默认 true 等于让「装上就生效」绕过凭据校验（症状：库里 enabled=true、
-  // 运行时缺槽、工具静默不存在）。skill 保持原语义（装上即启用）。
-  const wantEnabled = enabled === undefined
-    ? (existing ? existing.enabled : item.kind !== 'mcp')
-    : Boolean(enabled);
+  const wantEnabled = enabled === undefined ? (existing ? existing.enabled : true) : Boolean(enabled);
   // 预算闸必须排在幂等判定**之前**：同版本但这次要求「从停用变启用」的请求，走的是下面那条
   // 只改账的分支——排在后面就会绕过预算（§4 的上限管的是 enabled 计数，与有没有写盘无关）。
-  const isMcp = item.kind === 'mcp';
-  const budget = isMcp
-    ? { limit: MCP_LIMITS.maxEnabledMcp, kind: 'mcp' }
-    : { limit: LIMITS.maxEnabledSkills, kind: 'skill' };
+  const budget = { limit: LIMITS.maxEnabledSkills, kind: 'skill' };
   if (wantEnabled && !(existing && existing.enabled)) {
     const n = await countEnabled(pool, fde.id, budget.kind);
     if (n >= budget.limit) {
-      throw new MarketError(`启用的${isMcp ? ' MCP server' : '技能'}已达上限 ${budget.limit} 个`,
+      throw new MarketError(`启用的技能已达上限 ${budget.limit} 个`,
         { code: 'capability_budget_exceeded', httpStatus: 409,
           details: { max_enabled: budget.limit, enabled_now: n, kind: budget.kind },
-          en: `enabled ${isMcp ? 'MCP servers' : 'skills'} have reached the limit of ${budget.limit}` });
+          en: `enabled skills have reached the limit of ${budget.limit}` });
     }
-  }
-  // 显式 `enabled:true` 的安装也要过同一道槽位闸（否则 install 就是 setCapabilityEnabled 的旁路）。
-  if (isMcp && wantEnabled) {
-    const missing = await missingRequiredSlotsForEnable({ pool, item, fdeId: fde.id, config });
-    if (missing.length > 0) {
-      throw new MarketError('还有必填凭据没配置，无法启用（等管理员配置）', {
-        code: 'capability_secret_missing', httpStatus: 409, details: { slug, missing },
-        en: 'required credentials are not configured yet, cannot enable (waiting for an administrator to configure them)' });
-    }
-  }
-  // §4 MCP：**不落盘**（没有包内容），只落账 + 排物化。
-  if (isMcp) {
-    await withTransaction(pool, async (client) => {
-      await client.query(
-        `INSERT INTO fde_capability_installs (fde_id, item_id, version, enabled)
-         VALUES ($1,$2,$3,$4)
-         ON CONFLICT (fde_id, item_id) DO UPDATE
-           SET version = EXCLUDED.version, enabled = EXCLUDED.enabled, updated_at = now()`,
-        [fde.id, item.id, item.version, wantEnabled]);
-      await enqueueMaterializeChange(client, { fdeId: fde.id, op: 'upsert' });
-    });
-    return { changed: true, slug, version: item.version, enabled: wantEnabled, disk: 'none' };
   }
   if (existing && existing.version === item.version && !force) {
     // 同版本 ⇒ **一个字节都不写盘**。但 `enabled` 是账本字段，请求里明确要变就得变：
@@ -1473,28 +1329,14 @@ export async function setCapabilityEnabled({ pool, fde, slug, enabled, config = 
     throw new MarketError('该条目尚未安装，无法启停',
       { code: 'capability_not_found', httpStatus: 404, details: { slug, reason: 'not_installed' }, en: 'this entry is not installed yet and cannot be enabled or disabled' });
   }
-  const isMcp = item.kind === 'mcp';
-  const budget = isMcp
-    ? { limit: MCP_LIMITS.maxEnabledMcp, kind: 'mcp' }
-    : { limit: LIMITS.maxEnabledSkills, kind: 'skill' };
+  const budget = { limit: LIMITS.maxEnabledSkills, kind: 'skill' };
   if (enabled && !existing.enabled) {
     const n = await countEnabled(pool, fde.id, budget.kind);
     if (n >= budget.limit) {
-      throw new MarketError(`启用的${isMcp ? ' MCP server' : '技能'}已达上限 ${budget.limit} 个`,
+      throw new MarketError(`启用的技能已达上限 ${budget.limit} 个`,
         { code: 'capability_budget_exceeded', httpStatus: 409,
           details: { max_enabled: budget.limit, enabled_now: n, kind: budget.kind },
-          en: `enabled ${isMcp ? 'MCP servers' : 'skills'} have reached the limit of ${budget.limit}` });
-    }
-  }
-  // §4：MCP 只要请求「启用」就要查槽位——**不只在状态迁移时查**。
-  // 为什么：槽值可能在启用后被管理员删掉（或 key 轮换后解不开），此时「再点一次启用」必须同样拦住，
-  // 否则会出现「库里 enabled=true、运行时缺凭据、工具静默不存在」这种最难查的形态。
-  if (enabled && isMcp) {
-    const missing = await missingRequiredSlotsForEnable({ pool, item, fdeId: fde.id, config });
-    if (missing.length > 0) {
-      throw new MarketError('还有必填凭据没配置，无法启用（等管理员配置）', {
-        code: 'capability_secret_missing', httpStatus: 409, details: { slug, missing },
-        en: 'required credentials are not configured yet, cannot enable (waiting for an administrator to configure them)' });
+          en: `enabled skills have reached the limit of ${budget.limit}` });
     }
   }
   const r = await withTransaction(pool, async (client) => {
@@ -1526,22 +1368,17 @@ export async function listCapabilitiesForFde(pool, fdeId) {
        JOIN capability_items i ON i.id = inst.item_id
       WHERE inst.fde_id = $1 AND i.state = 'published' AND i.kind = 'skill'
       ORDER BY i.slug`, [fdeId]);
-  // ⚠ `kind = 'skill'` 这条不能省（#608 真机 e2e 抓到的）：MCP 条目没有包，混进 skills 清单会让
-  // capabilities.json 宣称「有个技能叫 mock-echo」，而 runner 去 `~/.erix/skills/mock-echo` 找不到东西
-  // ——症状是「装了个技能但工具不存在」，且 MCP 的 id 与 skill 的 id 在同一个命名空间里互相顶。
+  // ⚠ `kind = 'skill'` 这条不能省（#608 真机 e2e 抓到的）：历史上 `kind='mcp'` 的条目没有包，混进
+  // skills 清单会让 capabilities.json 宣称「有个技能叫 mock-echo」而磁盘上找不到东西。切片 5 退役旧
+  // MCP 通道后库里已无 `kind='mcp'` 行（migration 0065），这条谓词作为纵深防御留下。
   return r.rows.map(toCapabilityIndexEntry);
 }
 
 // ---------------------------------------------------------------------------
-// §4/§5 MCP 通道（issue #608）：槽位声明、准入、安装面、物化读面
+// §4 槽位声明（技能市场）：槽位名校验 / 保留名（历史 MCP 通道的配置面已退役）
 // ---------------------------------------------------------------------------
-
 /** §4.1：槽位名同时是 env / header 名，字符集必须对两者都安全。 */
 export const SLOT_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
-export const MCP_TRANSPORTS = Object.freeze(['stdio', 'http']);
-export const MCP_EXPOSURES = Object.freeze(['direct', 'deferred', 'hidden']);
-export const MCP_LIFECYCLES = Object.freeze(['run', 'run-keep-alive']);
-export const MCP_REASONS = Object.freeze(['stateful', 'tool_surface_gt_12', 'shared_quota', 'credential_boundary']);
 
 /**
  * §4.1 保留名：照 touwaka `buildSkillEnvironment` 的思路——参数名不许把安全关键变量顶掉。
@@ -1558,16 +1395,8 @@ export function isReservedSlotName(name) {
   return RESERVED_SLOT_PREFIXES.some((p) => name.startsWith(p));
 }
 
-/** §4.3 的硬数字。`maxDirectTools` 与技能预算分账：direct 工具每轮都付上下文。 */
-export const MCP_LIMITS = Object.freeze({
-  maxEnabledMcp: 12,
-  maxDirectTools: 8,
-  maxServerSchemaBytes: 64 * 1024,
-  maxArgs: 32,
-  maxTimeoutMs: 300_000,
-  defaultTimeoutMs: 60_000,
-  maxSlots: 16,
-});
+/** §4 槽位条数上限（技能与历史槽位声明共用同一把尺）。 */
+const MAX_SLOTS = 16;
 
 /**
  * §4.5 skill 包的**红色形状**：这些形状在包里几乎必然是错的（它们属于形态②/③的服务）。
@@ -1598,7 +1427,7 @@ export function scanPackageShape(files) {
 }
 
 /**
- * §4.2 组合矩阵：skill → context；mcp stdio → env；mcp http → header。
+ * §4.2 组合矩阵：skill → context（历史 mcp stdio → env；mcp http → header，切片 5 起不再有新 MCP 条目）。
  * `secret` 另加一条：不许 `context`（那是技能进程内面）。
  * @param {Array<object>} slots 原始输入（未校验）
  * @param {{kind: 'skill'|'mcp', transport?: string}} ctx
@@ -1608,10 +1437,10 @@ export function validateSlots(slots, { kind, transport }) {
   if (!Array.isArray(slots)) {
     throw new MarketError('slots 必须是数组', { code: 'capability_slot_invalid', httpStatus: 400, details: { field: 'slots' }, en: 'slots must be an array' });
   }
-  if (slots.length > MCP_LIMITS.maxSlots) {
-    throw new MarketError(`slots 条数超过 ${MCP_LIMITS.maxSlots}`, {
+  if (slots.length > MAX_SLOTS) {
+    throw new MarketError(`slots 条数超过 ${MAX_SLOTS}`, {
       code: 'capability_slot_invalid', httpStatus: 400, details: { field: 'slots', actual: slots.length },
-      en: `slots count exceeds ${MCP_LIMITS.maxSlots}`,
+      en: `slots count exceeds ${MAX_SLOTS}`,
     });
   }
   const allowedInject = kind === 'skill' ? ['context'] : transport === 'stdio' ? ['env'] : ['header'];
@@ -1672,133 +1501,6 @@ export function validateSlots(slots, { kind, transport }) {
   return out;
 }
 
-/**
- * issue #981 ①：`resident='platform'` 只支持 stdio（平台 hub 没有 HTTP 实现）。
- * ⚠ 同时给两个字段时才看得见；**部分更新**要靠 `updateItem` 对**合并后**的 manifest 再判一次。
- */
-export function assertPlatformResidentTransport(manifest) {
-  if (manifest?.resident === 'platform' && manifest?.transport === 'http') {
-    throw new MarketError('平台常驻（形态③）今天只支持 stdio 命令，http 传输还没有 hub 实现', {
-      code: 'capability_kind_unsupported', httpStatus: 409,
-      details: { field: 'transport', resident: 'platform', transport: 'http' },
-      en: 'platform-resident entries support only stdio today; http transport has no hub implementation',
-    });
-  }
-}
-
-/**
- * §4.1/§4.3/§4.4：MCP 条目的字段面校验。
- * 与 skill 的 `validateBundle` 互补：这里只校验**配置**，不碰包内容（MCP 没有包）。
- * @returns {{meta: object, manifest: object, slots: Array<object>}}
- */
-export function validateMcpFields(fields, { requireAll = false } = {}) {
-  if (fields === null || typeof fields !== 'object' || Array.isArray(fields)) throw bad('请求体必须是 JSON 对象', { field: 'body' }, 'request body must be a JSON object');
-  const pick = (k) => fields[k];
-  const need = (k, msg) => {
-    const v = pick(k);
-    if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) {
-      if (requireAll) throw bad(msg ?? `${k} 必填`, { field: k }, `${k} is required`);
-      return undefined;
-    }
-    return v;
-  };
-  const transport = need('transport', 'transport 必填（stdio | http）');
-  if (transport !== undefined && !MCP_TRANSPORTS.includes(transport)) {
-    throw bad("transport 只允许 'stdio' | 'http'", { field: 'transport', transport }, "transport must be one of 'stdio' | 'http'");
-  }
-  // ⚠ `requireAll:false`（PUT 部分更新）时**不许**填缺省值：填了就等于「没提 exposure 就把它改回
-  // deferred」——一次只改 timeout 的 PUT 会把 `hidden` 静默放出来（审计必修，2026-11-17）。
-  const exposure = pick('exposure') ?? (requireAll ? 'deferred' : undefined);
-  if (exposure !== undefined && !MCP_EXPOSURES.includes(exposure)) {
-    throw bad(`exposure 只允许 ${MCP_EXPOSURES.join('|')}`, { field: 'exposure', exposure }, `exposure must be one of ${MCP_EXPOSURES.join('|')}`);
-  }
-  const lifecycle = pick('lifecycle') ?? (requireAll ? 'run' : undefined);
-  if (lifecycle !== undefined && !MCP_LIFECYCLES.includes(lifecycle)) {
-    throw bad(`lifecycle 只允许 ${MCP_LIFECYCLES.join('|')}`, { field: 'lifecycle', lifecycle }, `lifecycle must be one of ${MCP_LIFECYCLES.join('|')}`);
-  }
-  const residentVal = pick('resident');
-  if (residentVal !== undefined && residentVal !== false) {
-    if (residentVal !== 'platform') {
-      throw new MarketError('resident 只支持 false 或 "platform"（形态③ 仍未实现）', {
-        code: 'capability_kind_unsupported', httpStatus: 409, details: { field: 'resident', resident: residentVal },
-        en: 'resident supports only false or "platform" (shape 3 is still not implemented)',
-      });
-    }
-    // #946 阶段 3a：平台常驻**允许**声明槽位（hub 据此去平台凭据文件取值），不再因「声明了槽位」而拒
-    // （2b 那句「不得声明任何槽位」是错的）。禁的是「有值行」——那在 updateItem 落库处按
-    // `capability_param_values` 拦（capability_resident_conflict）。本处只校验 resident 取值本身。
-  }
-  // issue #981 ①：平台常驻（形态③）今天只有 stdio 实现——`mcp-hub.js` 的 `loadServerSpec`/`spawn`
-  // 只处理 command+args，`transport:'http'` 会被物化成 `transport:'hub'` 但**没有消费者**。
-  // 校验层当场拒，别让管理员发布一条「装完调用才炸」的条目。
-  assertPlatformResidentTransport({ resident: residentVal, transport });
-  const reasonRaw = pick('reason');
-  const reason = typeof reasonRaw === 'string' && reasonRaw.trim() !== '' ? reasonRaw.trim() : undefined;
-  if (reason === undefined && requireAll) {
-    // §7.3：缺准入理由用专属错误码（前端要据此高亮那个下拉，而不是显示一句泛泛的「参数不合法」）。
-    throw new MarketError('MCP 条目必须给准入理由（stateful / tool_surface_gt_12 / shared_quota / credential_boundary）', {
-      code: 'capability_reason_required', httpStatus: 400, details: { field: 'reason', allowed: MCP_REASONS },
-      en: 'MCP entries must provide an admission reason (stateful / tool_surface_gt_12 / shared_quota / credential_boundary)',
-    });
-  }
-  if (reason !== undefined && !MCP_REASONS.includes(reason)) {
-    throw new MarketError(`reason 只允许 ${MCP_REASONS.join('|')}`, {
-      code: 'capability_reason_required', httpStatus: 400, details: { field: 'reason', reason },
-      en: `reason must be one of ${MCP_REASONS.join('|')}`,
-    });
-  }
-  const timeoutRaw = pick('timeout_ms');
-  let timeoutMs = MCP_LIMITS.defaultTimeoutMs;
-  if (timeoutRaw !== undefined && timeoutRaw !== null) {
-    if (!Number.isInteger(timeoutRaw) || timeoutRaw < 1000 || timeoutRaw > MCP_LIMITS.maxTimeoutMs) {
-      throw bad(`timeout_ms 必须是 1000..${MCP_LIMITS.maxTimeoutMs} 的整数`, { field: 'timeout_ms', actual: timeoutRaw }, `timeout_ms must be an integer between 1000 and ${MCP_LIMITS.maxTimeoutMs}`);
-    }
-    timeoutMs = timeoutRaw;
-  }
-
-  // transport 必须进 manifest（它是 runner 侧选传输的唯一依据；只放 meta 会让物化出来没有传输方式）
-  // 只把**真的给了**的字段放进 manifest：`undefined` 进对象后 `JSON.stringify` 会把它丢掉，
-  // 但 `{...old, ...new}` 合并那一步已经先把旧值盖成 undefined 了 ⇒ 字段凭空消失（审计必修）。
-  // #946 2b 必修③：部分更新（PUT）**没给 resident** 时**不许**填 false——填了就会把已有的
-  // `'platform'` 盖成 false（“编辑一次就漏凭据”那条路的根源）。发布（requireAll）才缺省 false。
-  const manifest = {};
-  if (residentVal !== undefined) manifest.resident = residentVal === 'platform' ? 'platform' : false;
-  else if (requireAll) manifest.resident = false;
-  for (const [k, v] of Object.entries({ transport, exposure, lifecycle, timeout_ms: timeoutMs })) {
-    if (v !== undefined) manifest[k] = v;
-  }
-  if (reason !== undefined) manifest.reason = reason;
-  if (transport === 'stdio') {
-    const command = need('command', 'stdio 必须给 command');
-    if (command !== undefined) {
-      if (typeof command !== 'string' || /\s/.test(command.trim())) {
-        throw bad('command 必须是**一个**可执行文件（不含空格；参数放 args）', { field: 'command', command }, 'command must be a SINGLE executable (no spaces; put arguments in args)');
-      }
-      manifest.command = command.trim();
-    }
-    const args = pick('args');
-    if (args !== undefined) {
-      if (!Array.isArray(args) || args.length > MCP_LIMITS.maxArgs || args.some((a) => typeof a !== 'string' || a.length > 500)) {
-        throw bad(`args 必须是最多 ${MCP_LIMITS.maxArgs} 条、每条 ≤500 字符的字符串数组`, { field: 'args' }, `args must be a string array of at most ${MCP_LIMITS.maxArgs} entries, each at most 500 characters`);
-      }
-      manifest.args = args;
-    }
-    if (pick('url') !== undefined) throw bad('stdio 条目不许给 url', { field: 'url' }, 'a stdio entry must not provide url');
-  } else if (transport === 'http') {
-    const url = need('url', 'http 必须给 url');
-    if (url !== undefined) {
-      let u;
-      try { u = new URL(url); } catch { throw bad('url 不是合法 URL', { field: 'url', url }, 'url is not a valid URL'); }
-      if (!['http:', 'https:'].includes(u.protocol)) {
-        throw bad('url 只允许 http / https（file:/gopher:/data: 一律拒）', { field: 'url', protocol: u.protocol }, 'url may only be http / https (file:/gopher:/data: are all rejected)');
-      }
-      manifest.url = u.toString();
-    }
-    if (pick('command') !== undefined) throw bad('http 条目不许给 command', { field: 'command' }, 'an http entry must not provide command');
-  }
-  const slots = validateSlots(pick('slots'), { kind: 'mcp', transport });
-  return { meta: { kind: 'mcp', transport }, manifest, slots };
-}
 
 /** 用给定 slots 覆盖条目的槽位声明（发布/编辑时用；同一事务内调用）。 */
 export async function replaceParams(client, { itemId, slots }) {
@@ -1851,10 +1553,8 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
   if (scope === 'fde' && (typeof fdeId !== 'string' || fdeId === '')) throw bad('scope=fde 时必须给 fde_id', { field: 'fde_id' }, 'when scope=fde you must provide fde_id');
   if (values === null || typeof values !== 'object' || Array.isArray(values)) throw bad('values 必须是对象', { field: 'values' }, 'values must be an object');
   // #946 阶段 3a（评审 `cp-2611300220-by4pqp` 必修）：**平台常驻条目不许有值**。
-  // 这条约束原先只写在 `updateItem` 的 resident 校验里，而**这条** secrets 写入路径
-  // 能绕过它（管理员给 platform 条目 PUT 值 ⇒ 值进 `capability_param_values` ⇒ 与平台
-  // 凭据文件形成两份真相，且 `resolveSlots` 有再次下发的风险）。所以在写入口也拦一次：
-  // 平台常驻的**值**只走凭据管理面（`mcp-credentials.js`），不进库。
+  // 旧 MCP 通道（`resident='platform'`）已随切片 5 退役 ⇒ 库里不会再有这种条目；这条写入口的闸
+  // 作为纵深防御保留（存量脏数据也不会在库里长出第二份真相）。
   // #946 剩余缺口：槽位**声明读取必须在事务内、且在 FOR UPDATE 之后**（评审本单）。
   // 原先 `declared` 在事务**外**读 ⇒ 「读完声明 → 别的请求 updateItem/删声明把某槽位删掉 →
   // 这里按过期声明写值」这个竞态窗口里，写值会撞 `capability_param_values` 的复合外键
@@ -1895,7 +1595,7 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
 
     if (residentRow.rows?.[0]?.resident === 'platform') {
       throw new MarketError(
-        '平台常驻条目的值只放平台凭据文件，不进库（用 /api/admin/mcp/credentials 设置）',
+        '平台常驻条目的值只放平台凭据文件，不进库（旧 MCP 通道已退役，该形态不再有写入入口）',
         {
           code: 'capability_resident_conflict', httpStatus: 400,
           details: { field: 'values', resident: 'platform', item: itemId },
@@ -1922,189 +1622,4 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
     }
   });
   return { changed: writes.length, scope, fde_id: scope === 'fde' ? fdeId : null };
-}
-
-/**
- * §5.1 物化读面：一个 FDE 的 MCP server 清单（**只取 published && enabled && 非 hidden**）。
- * 返回的形状就是 `renderMcpJson` 的输入（槽位只带声明，**不带值**）。
- */
-export async function listMcpServersForFde(pool, fdeId) {
-  const r = await pool.query(
-    `SELECT i.slug, i.name, i.summary, i.manifest
-       FROM fde_capability_installs inst
-       JOIN capability_items i ON i.id = inst.item_id
-      WHERE inst.fde_id = $1 AND inst.enabled AND i.state = 'published' AND i.kind = 'mcp'
-      ORDER BY i.slug`, [fdeId]);
-  const out = [];
-  for (const row of r.rows) {
-    const m = asJson(row.manifest, {});
-    if (m.exposure === 'hidden') continue;                 // §5.1：hidden 整条不物化
-    const resident = m.resident ?? false;
-    // issue #946 阶段 2b：平台常驻 ⇒ hub 传输，FDE 侧**零槽位/零凭据**（凭据在平台）。
-    // 连 capability_params 都不查（它本来就不该有行；不查 = 双保险）。
-    const isHub = resident === 'platform';
-    const slots = isHub ? [] : (await pool.query(
-      `SELECT name, inject, required FROM capability_params WHERE item_id = $1 ORDER BY name`,
-      [(await pool.query('SELECT id FROM capability_items WHERE slug = $1', [row.slug])).rows[0]?.id])).rows;
-    out.push({
-      name: row.slug,
-      description: row.summary ?? '',
-      transport: isHub ? 'hub' : m.transport,
-      command: isHub ? null : (m.command ?? null),
-      args: isHub ? [] : (Array.isArray(m.args) ? m.args : []),
-      url: isHub ? null : (m.url ?? null),
-      resident,
-      exposure: m.exposure ?? 'deferred',
-      lifecycle: m.lifecycle ?? 'run',
-      timeout_ms: m.timeout_ms ?? MCP_LIMITS.defaultTimeoutMs,
-      slots: slots.map((s) => ({ name: s.name, inject: s.inject, required: s.required === true })),
-      tools: Array.isArray(m.tools_cache) ? m.tools_cache : [],
-    });
-  }
-  return out;
-}
-
-/**
- * §6.1 内部通道的读面：给 agentd 的「已解析」清单（**含明文值**）。
- * 只给 `published && enabled && 非 hidden`；缺必填槽 ⇒ 进 `missing` 且**不进 servers**（fail-closed）。
- */
-export async function resolveMcpServersForFde({ pool, fde }) {
-  const servers = await listMcpServersForFde(pool, fde.id);
-  const ids = new Map((await pool.query(
-    `SELECT id, slug FROM capability_items WHERE slug = ANY($1::text[])`, [servers.map((s) => s.name)])).rows
-    .map((r) => [r.slug, r.id]));
-  const resolved = [];
-  const missing = [];
-  for (const s of servers) {
-    // issue #946 阶段 2b：hub 条目**不查 capability_param_values**（不配 `resolveSlots`）——
-    // 凭据在平台侧，FDE 侧零槽位，`values` 恒空，绝不进 `missing`。
-    if (s.transport === 'hub') { resolved.push({ ...s, values: {} }); continue; }
-    const itemId = ids.get(s.name);
-    const { values, missing: miss } = await resolveSlots({ pool, itemId, fdeId: fde.id });
-    if (miss.length > 0) { missing.push({ name: s.name, slots: miss }); continue; }
-    resolved.push({ ...s, values });
-  }
-  return { servers: resolved, missing };
-}
-
-/** 用户面 `secrets_ready`：按「必填槽是否有值」算（不解密，只看有没有行）。 */
-export async function mcpSecretsReadyMap(pool, fdeId, itemIds) {
-  if (!Array.isArray(itemIds) || itemIds.length === 0) return new Map();
-  const r = await pool.query(
-    `SELECT p.item_id, p.name,
-            EXISTS (SELECT 1 FROM capability_param_values v
-                     WHERE v.item_id = p.item_id AND v.name = p.name
-                       AND (v.scope = 'global' OR v.fde_id = $1)) AS has_value
-       FROM capability_params p
-      WHERE p.item_id = ANY($2::uuid[]) AND p.required`, [fdeId, itemIds]);
-  const bad = new Map();
-  for (const row of r.rows) {
-    if (row.has_value === true) continue;
-    const list = bad.get(row.item_id) ?? [];
-    list.push(row.name);
-    bad.set(row.item_id, list);
-  }
-  return bad;   // item_id → 缺的槽位名（空 = ready）
-}
-
-/**
- * 读 hub 条目的 tools_cache 状态（issue #981 ⑤ 的 CAS 前置）：`{ exists, empty, gen }`。
- * `gen` = manifest 里的 `tools_cache_gen`（由 `to_jsonb(int)` 存成 **JSON 数字**，读时经 `->>` 取成文本，缺省 `'0'`）——
- * 回填方在**慢操作（listTools）之前**读它，写的时候把它当 CAS 谓词。
- */
-export async function readToolsCacheState({ pool, slug }) {
-  const r = await pool.query(
-    `SELECT manifest->'tools_cache' AS tools_cache,
-            COALESCE(manifest->>'tools_cache_gen', '0') AS tools_cache_gen
-       FROM capability_items WHERE slug = $1 AND kind = 'mcp'`, [slug]);
-  const row = r.rows?.[0];
-  if (!row) return { exists: false, empty: false, gen: '0' };
-  const tc = asJson(row.tools_cache, null);
-  const empty = !(Array.isArray(tc) && tc.length > 0);
-  const gen = typeof row.tools_cache_gen === 'string' && /^\d{1,18}$/.test(row.tools_cache_gen)
-    ? row.tools_cache_gen : '0';
-  return { exists: true, empty, gen };
-}
-
-/**
- * 某 hub 条目的 `manifest.tools_cache` 是否为空（#946 2b 必修①惰性补齐的判据）。
- * 空 = 无行 / manifest 非对象 / `tools_cache` 非数组或长度为 0。只读不改。
- */
-export async function toolsCacheIsEmpty({ pool, slug }) {
-  const st = await readToolsCacheState({ pool, slug });
-  return st.exists ? st.empty : false;
-}
-
-/** §6.6 元数据回填：runner 连上某个 server 后把 tools 报回来。 */
-export async function recordToolsCache({ pool, slug, tools, expectedGen = null }) {
-  if (!Array.isArray(tools) || tools.length > 200) throw bad('tools 必须是 ≤200 条的数组', { field: 'tools' }, 'tools must be an array of at most 200 entries');
-  const clean = tools
-    .filter((t) => t && typeof t.name === 'string' && t.name !== '')
-    .map((t) => ({
-      name: t.name.slice(0, 200),
-      description: typeof t.description === 'string' ? t.description.slice(0, 500) : '',
-      ...(t.inputSchema && typeof t.inputSchema === 'object' ? { inputSchema: t.inputSchema } : {}),
-    }));
-  // issue #981 ⑤：**DB 级 CAS**。`expectedGen` 非空时，只有「库里代号仍是它」才写，
-  // 写成功顺带把代号 +1（单调）；代号已变 ⇒ 放弃（`written:false, reason:'stale'`），**不抛**。
-  // 为什么必须落 DB：回填是跨副本并发的（多个 portal 实例都会触发），进程内 revision 挡不住。
-  // issue #981 ⑤（评审必修②）：代号是「我们自己的单调计数器」，但库里可能被手改/历史数据污染 ⇒ 表达式必须自己兜住脏值：
-  // 非 1..9 位十进制一律当作 0（⇒ +1 = 1），避免 `::int` 在库侧抛 22P02/22003 把回填（含无代号的上报路径）变成 500。
-  const genText = `COALESCE(manifest->>'tools_cache_gen', '0')`;
-  const genExpr = `to_jsonb(CASE WHEN ${genText} ~ '^[0-9]{1,9}$' THEN (${genText})::int + 1 ELSE 1 END)`;
-  const casSql = expectedGen === null
-    ? `UPDATE capability_items
-          SET manifest = jsonb_set(jsonb_set(jsonb_set(manifest, '{tools_cache}', $2::jsonb),
-                                            '{tools_cache_at}', to_jsonb(now()::text)),
-                                   '{tools_cache_gen}', ${genExpr}),
-              updated_at = now()
-        WHERE slug = $1 AND kind = 'mcp'
-        RETURNING id, slug`
-    : `UPDATE capability_items
-          SET manifest = jsonb_set(jsonb_set(jsonb_set(manifest, '{tools_cache}', $3::jsonb),
-                                            '{tools_cache_at}', to_jsonb(now()::text)),
-                                   '{tools_cache_gen}', ${genExpr}),
-              updated_at = now()
-        WHERE slug = $1 AND kind = 'mcp'
-          AND CASE WHEN ${genText} ~ '^[0-9]{1,9}$' THEN ${genText} ELSE '0' END = $2
-        RETURNING id, slug`;
-  const params = expectedGen === null ? [slug, JSON.stringify(clean)] : [slug, String(expectedGen), JSON.stringify(clean)];
-  const r = await pool.query(casSql, params);
-  if (!r.rows[0]) {
-    if (expectedGen !== null) {
-      // 代号已变（别人先写了）或条目被删：CAS 落空 ⇒ 放弃写，让**先提交的那份**留下。
-      // 条目真的没了的话，调用方本来就会在下一次读到 `exists:false`，这里不重复报 notFound。
-      return { slug, tools: clean.length, written: false, reason: 'stale' };
-    }
-    throw notFound(slug);
-  }
-  return { slug, tools: clean.length, written: true };
-}
-
-/**
- * §4 MCP 条目的发布（`publishItem` 的 mcp 分支）：不写 `capability_files`，只写条目 + 槽位声明。
- * 为什么单独一个函数而不是塞进 `publishItem`：两条路径的**字段面完全不同**（一个吃 bundle，
- * 一个吃 transport/command/url/slots），塞在一起会让「bundle 必填」这类判据变成条件分支迷宫。
- */
-async function publishMcpItem({ pool, actorId, meta, fields }) {
-  const { manifest: mcpManifest, slots } = validateMcpFields(fields, { requireAll: true });
-  const manifest = { ...mcpManifest };
-  const state = meta.state ?? 'draft';
-  return withTransaction(pool, async (client) => {
-    // 参数顺序与 skill 那条**逐字相同**（kind 也走 $1）：测试里的 FakePool 是按位置认列的，
-    // 两条 INSERT 用不同布局会让 fake 分叉成两套（fake 越像真 SQL，判据才越可信）。
-    const r = await client.query(
-      `INSERT INTO capability_items
-         (kind, slug, name, summary, when_to_use, description_md, version, author, tags, license,
-          state, manifest, security_score, security_warnings, created_by, published_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,$15,
-               CASE WHEN $11 = 'published' THEN now() ELSE NULL END)
-       RETURNING ${ITEM_COLUMNS}`,
-      ['mcp', meta.slug, meta.name, meta.summary, meta.when_to_use, meta.description_md ?? '', meta.version,
-        meta.author ?? null, meta.tags ?? [], meta.license ?? null, state, JSON.stringify(manifest),
-        100, '[]', actorId]);
-    const item = r.rows[0];
-    await replaceParams(client, { itemId: item.id, slots });
-    return toAdminItemDto(item);
-  });
 }

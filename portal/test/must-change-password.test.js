@@ -129,8 +129,8 @@ class MustChangePool extends FakePool {
     if (sql.includes('INSERT INTO users (login, display_name, role')) {
       this.nextUser += 1;
       const row = {
-        id: `u-bootstrap-${this.nextUser}`, login: params[0], display_name: params[1], role: 'admin',
-        auth_source: 'local', status: 'active', password_hash: params[2], totp_secret: params[3],
+        id: `u-bootstrap-${this.nextUser}`, login: params[0], display_name: params[1], role_id: params[2],
+        auth_source: 'local', status: 'active', password_hash: params[3], totp_secret: params[4],
         email: null, fde_name: null, created_at: new Date(),
         must_change_password: insertSetsMustChange(sql),
       };
@@ -144,31 +144,32 @@ class MustChangePool extends FakePool {
       this.nextUser += 1;
       const row = {
         id: `u-new-${this.nextUser}`, login: params[0], email: params[1], display_name: params[2],
-        role: 'fde', fde_name: params[5], auth_source: 'local', status: 'active',
-        password_hash: params[3], totp_secret: params[4], created_at: new Date(),
+        role_id: params[3], fde_name: params[6], auth_source: 'local', status: 'active',
+        password_hash: params[4], totp_secret: params[5], created_at: new Date(),
         must_change_password: true,
       };
       this.users.push(row);
       return {
         rows: [{
-          id: row.id, login: row.login, display_name: row.display_name, role: row.role,
+          id: row.id, login: row.login, display_name: row.display_name, ...this.roleFields(row),
           fde_name: row.fde_name, auth_source: row.auth_source, status: row.status,
           created_at: row.created_at, totp_enabled: row.totp_secret !== null,
         }],
       };
     }
     if (sql.includes('UPDATE users') && sql.includes('SET login = $2')) {
-      const [id, login, email, displayName, passwordHash, totpSecret] = params;
+      const [id, login, email, displayName, passwordHash, totpSecret, roleId] = params;
       const user = this.users.find((u) => u.id === id && u.status === 'disabled');
       if (!user) return { rows: [] };
       Object.assign(user, {
         login, email, display_name: displayName, password_hash: passwordHash, totp_secret: totpSecret,
         last_totp_step: null, status: 'active', disabled_at: null,
+        ...(roleId !== undefined ? { role_id: roleId } : {}),
         must_change_password: assignsMustChange(sql, 'true'),
       });
       return {
         rows: [{
-          id: user.id, login: user.login, display_name: user.display_name, role: user.role,
+          id: user.id, login: user.login, display_name: user.display_name, ...this.roleFields(user),
           fde_name: user.fde_name, auth_source: user.auth_source, status: user.status,
           created_at: user.created_at ?? new Date(), totp_enabled: user.totp_secret != null,
         }],
@@ -938,7 +939,8 @@ test('#255③ 端到端闭环：改完密门立即解锁（清旗标后同一会
 
 // #472 片 A：登录/会话的 user DTO 多一个 `file_upload_enabled`（四条路径共用的 `toSessionUser`）。
 // 这一行就是「新增键必须同时改这条用例」的那一处：删掉它 ⇒ 新用例（user-file-upload-flag.test.js）该红。
-const USER_DTO_KEYS = ['id', 'login', 'display_name', 'role', 'fde_name', 'auth_source', 'file_upload_enabled', 'locale'].sort();
+// 切片 1（迁移 0064）：同一个 `toSessionUser` 的 user DTO 多了 `role_id` / `role_name` / `is_admin`（`role` 兼容保留）。
+const USER_DTO_KEYS = ['id', 'login', 'display_name', 'role', 'role_id', 'role_name', 'is_admin', 'fde_name', 'auth_source', 'file_upload_enabled', 'locale'].sort();
 
 test('#255④ 口令直通分支：flag 真 / 假两种用户的 password_change_required 各为 true / false', async () => {
   for (const mustChange of [true, false]) {

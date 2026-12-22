@@ -333,7 +333,7 @@ class ProvisionPool extends FakePool {
     }
     // `assertNotLastActiveAdminOnDeactivate` 的只读计数：唯一 active admin（others=0）⇒ 报 last_admin。
     if (s.includes('::int AS others')) {
-      return { rows: [{ role: 'admin', status: 'active', others: 0 }] };
+      return { rows: [{ is_admin: true, status: 'active', others: 0 }] };
     }
     return super.query(sql, params);
   }

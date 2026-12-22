@@ -30,7 +30,7 @@ const FDE_USER = {
 // （lib/workbenchGate.ts）之后这个形状进不到工作台（会被改写到 /admin），拿它当夹具等于给不可达
 // 状态做覆盖。换成第 ② 类人：`admin` **且**有工位（闸放行，可站上工作台）。
 const ADMIN_WITH_SEAT = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: 'root', auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: 'root', auth_source: 'local',
 } as AuthUser;
 // `who` 的无 fde_name 分支仍然可达：**本文件直接 mount 视图组件**，全局守卫压根不参与 ⇒ 闸拦不到它
 //（#648 之后 `role='fde'` + `fde_name=null` 的第 ④ 类人在真路由下已被改写去 /admin，

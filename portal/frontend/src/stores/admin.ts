@@ -4,7 +4,7 @@
 // 已兼容（空体 → {}，调用方本就丢弃返回值），故 api.ts 无需改动（结论已核对 http.js）。
 import { defineStore } from 'pinia';
 import QRCode from 'qrcode';
-import { api, toDisplayText } from '../api';
+import { api, ApiError, toDisplayText } from '../api';
 import { normalizePagination, type PaginatedResponse, type PaginationMeta } from '../lib/pagination';
 import { i18n } from '../i18n';
 // issue #350：号池占用总览（GET /api/admin/preview-ports/usage）的请求面与归一化都在 lib 里（纯函数可单测）。
@@ -211,7 +211,21 @@ export interface AdminUser {
    * `zh-CN` 渲染（不得退化成空选项或字符串 `"null"`）。
    */
   locale?: string | null;
-  role: 'fde' | 'admin';
+  /**
+   * 切片 1（迁移 0064）：`users.role_id` 是真列（外键到 `roles`）。单角色指派，编辑提交用它。
+   */
+  role_id?: string | null;
+  /** 切片 1：角色名（`roles.name`，如 `admin` / `fde`）；界面行内显示用。 */
+  role_name?: string | null;
+  /**
+   * 切片 1：**代码里「管理员」的唯一真相**（来自 `roles.is_admin`）。
+   * 判据一律 `=== true`（缺键 = 旧后端/残缺响应 ⇒ 按非管理员处理，不放大权限）。
+   */
+  is_admin?: boolean;
+  /**
+   * 兼容字段：值等于 `role_name`（后端仍下发）。**新代码不要拿它判管理员**——用 `is_admin`。
+   */
+  role: string;
   fde_name: string | null;
   /**
    * issue #648：FDE 名**漂移体检**。后端 `listUsers` 逐表比对「按当前名应得的值」与
@@ -367,14 +381,43 @@ export function testMailErrorText(err: unknown): string {
 }
 
 export type AdminUserUpdate = Partial<Pick<AdminUser,
-  'display_name' | 'email' | 'mail_otp_enabled' | 'totp_login_enabled' | 'password_login_enabled' | 'file_upload_enabled' | 'internet_access_enabled' | 'locale' | 'role' | 'fde_name'>> & {
+  'display_name' | 'email' | 'mail_otp_enabled' | 'totp_login_enabled' | 'password_login_enabled' | 'file_upload_enabled' | 'internet_access_enabled' | 'locale' | 'role' | 'role_id' | 'fde_name'>> & {
   status?: 'active' | 'disabled';
 };
+
+/**
+ * 切片 1（迁移 0064）：角色（`roles` 表）DTO。`is_admin` 是「管理员」的唯一真相；
+ * `name` 只是名字（不是内置概念，可改名/删）。
+ */
+export interface AdminRole {
+  id: string;
+  name: string;
+  display_name: string;
+  description?: string;
+  is_admin: boolean;
+  user_count?: number;
+  mcp_grant_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** `POST /api/admin/roles` 的入参；`PUT /api/admin/roles/:id` 是它的部分更新。 */
+export interface AdminRoleInput {
+  name?: string;
+  display_name?: string;
+  description?: string;
+  is_admin?: boolean;
+}
 
 export const useAdminStore = defineStore('admin', {
   state: () => ({
     providers: [] as LlmProvider[],
     users: [] as AdminUser[],
+    // 切片 1（迁移 0064）：角色列表（用户表单的角色下拉就从这里来，不再硬编码两档）。
+    roles: [] as AdminRole[],
+    rolesLoaded: false,
+    rolesLoading: false,
+    rolesErr: null as string | null,
     gitHosts: [] as GitHost[],
     // issue #1213：git host 列表页码式分页状态 + 下拉用的最小全量选项。
     gitHostsPage: 1,
@@ -538,6 +581,22 @@ export const useAdminStore = defineStore('admin', {
       // `[object Object]`。改用 api.ts 的 toDisplayText（#255 的同一把尺子）：对象退化成 JSON 文本，
       // 宁可难看也不丢信息。字符串/Error.message 的行为一字不改。
       return toDisplayText(err instanceof Error ? err.message : err);
+    },
+
+    /**
+     * 切片 4：角色写面的错误收口。已知 409 码给可读文案（`role_name_conflict` / `role_in_use` /
+     * `last_admin`），其余回落 `admin.errorPrefix` + 服务端 message（与其它 action 同口径）。
+     */
+    roleErrText(err: unknown): string {
+      if (err instanceof ApiError) {
+        if (err.code === 'role_name_conflict') return t('admin.roles.errors.nameConflict');
+        if (err.code === 'role_in_use') {
+          const n = Number((err.details as { user_count?: unknown } | undefined)?.user_count ?? 0);
+          return t('admin.roles.errors.roleInUse', { count: Number.isFinite(n) ? n : 0 });
+        }
+        if (err.code === 'last_admin') return t('admin.roles.errors.lastAdmin');
+      }
+      return t('admin.errorPrefix') + this.errText(err);
     },
 
     /**
@@ -827,6 +886,59 @@ export const useAdminStore = defineStore('admin', {
         return await this.loadUsers();
       } catch (e) {
         return t('admin.errorPrefix') + this.errText(e);
+      }
+    },
+
+    // ---- 切片 1（迁移 0064）：角色（roles）列表/CRUD 客户端。 ----
+    async loadRoles(): Promise<string | null> {
+      this.rolesErr = null;
+      this.rolesLoading = true;
+      try {
+        const data = await api<{ items: AdminRole[] }>('/api/admin/roles');
+        this.roles = data.items ?? [];
+        this.rolesLoaded = true;
+        return null;
+      } catch (e) {
+        this.rolesErr = this.roleErrText(e);
+        return this.rolesErr;
+      } finally {
+        this.rolesLoading = false;
+      }
+    },
+
+    async createRole(input: AdminRoleInput): Promise<string | null> {
+      this.rolesErr = null;
+      try {
+        await api<{ role: AdminRole }>('/api/admin/roles', {
+          method: 'POST',
+          body: JSON.stringify(input),
+        });
+        return await this.loadRoles();
+      } catch (e) {
+        return this.roleErrText(e);
+      }
+    },
+
+    async updateRole(id: string, fields: AdminRoleInput): Promise<string | null> {
+      this.rolesErr = null;
+      try {
+        await api<{ role: AdminRole }>(`/api/admin/roles/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(fields),
+        });
+        return await this.loadRoles();
+      } catch (e) {
+        return this.roleErrText(e);
+      }
+    },
+
+    async deleteRole(id: string): Promise<string | null> {
+      this.rolesErr = null;
+      try {
+        await api(`/api/admin/roles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        return await this.loadRoles();
+      } catch (e) {
+        return this.roleErrText(e);
       }
     },
 

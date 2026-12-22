@@ -36,7 +36,7 @@ test('registry：每条动作元数据齐全、枚举合法、labelKey=audit.act
       assert.ok(typeof meta.why === 'string' && meta.why.trim().length > 0,
         `${action}：not_required 须写非空 why`);
     }
-    // 带点动作的 namespace 必须等于 action 的点号前缀；裸名（无点，如 capability_policy_denied）归 internal。
+    // 带点动作的 namespace 必须等于 action 的点号前缀；裸名（无点，历史遗留）归 internal。
     if (action.includes('.')) {
       assert.equal(meta.namespace, action.split('.')[0], `${action}：namespace 应等于 action 前缀`);
     }
@@ -78,7 +78,6 @@ const HIGH_LOCK = [
   'auth.login_failed', 'auth.csrf_denied', 'auth.token_created', 'auth.token_revoked',
   'admin.user_password_reset', 'admin.user_totp_reset',
   'admin.tls_updated', 'admin.tls_rolled_back',
-  'admin.mcp_credential_rotated', 'admin.mcp_credential_revoked',
   'admin.git_credential_set', 'admin.git_credential_deleted',
   'admin.capability_secrets_updated',
 ];

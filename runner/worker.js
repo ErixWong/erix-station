@@ -69,13 +69,11 @@ import { collectAgentsMd, renderAgentsMdSection, renderPlatformPromptSection } f
 import { buildCapabilityIndex } from './lib/capability-index.js';
 // #946 阶段2：平台技能快照只读挂载的读侧（从 active.json 解析出该传给 loader 的 skillsDir）。
 import { platformSkillsDir } from './lib/skill-snapshot.js';
-// issue #608：MCP 通道（网关工具 + direct 展开 + 进程组上报）。三个模块都是**可选能力**：
-// 装配失败只降级成「本次 run 无 MCP」，绝不允许把 run 打死（与 notes/skills 同口径）。
-import { createMcpPool } from './lib/mcp-client.js';
-import { createMcpTool, MCP_GATEWAY_TOOL } from './lib/mcp-tool.js';
-import {
-  loadMcpServers, createMcpConfigFetcher, createProcessReporter,
-} from './lib/mcp-servers.js';
+// 切片 3（MCP 平台，docs/design/mcp-platform.md §4/§5）：网关工具 + 目录段 + 角色段。
+// 目录来自平台（经 agentd 代取），**只有 `mcp` 一个网关工具**；装配失败只降级成「本次 run 无 MCP」，
+// 绝不允许把 run 打死（与 notes/skills 同口径）。
+import { createMcpPlatformTool, renderMcpCatalogSection, MCP_GATEWAY_TOOL } from './lib/mcp-platform-tool.js';
+import { renderRoleSection } from './lib/role-context.js';
 
 // issue #64（R2）：system prompt 为 runToolLoop 合法顶层选项（erix-llm-kit
 // docs/host-consumer-contract.md §runToolLoop options 白名单含 system）——
@@ -164,8 +162,9 @@ const localeSection = replyLocaleSection(RUN_LOCALE);
 // **逐字节相同**（生成逻辑在 lib/engine-locale-knobs.js，纯函数可单测；那里也记了两个叶子为何取值不同）。
 const LOCALE_KNOBS = engineLocaleKnobs(RUN_LOCALE);
 
-// issue #608 §6.1：等 agentd 代取配置的上限。为什么必需：`ipcRequest` 本身无超时，
-// agentd 一旦卡住，worker 就永远停在「还没开始跑」——而那比「本次 run 没 MCP」严重得多。
+// 切片 3（MCP 平台 §5）：等 agentd 代取 MCP 目录的上限（沿用旧配置代取的 env 名，运维面不变）。
+// 为什么必需：`ipcRequest` 本身无超时，agentd 一旦卡住，worker 就永远停在「还没开始跑」——
+// 而那比「本次 run 没 MCP」严重得多（超时 ⇒ 降级成无 MCP，run 照跑）。
 const MCP_CONFIG_TIMEOUT_MS = Number(process.env.ERIX_MCP_CONFIG_TIMEOUT_MS ?? 10_000);
 
 const nextReqId = createReqIdGenerator();
@@ -199,20 +198,10 @@ process.on('message', (msg) => {
     case MSG.ABORT:
       if (abortController) abortController.abort();
       break;
-    // issue #608 §6.1：槽值只能由 agentd 代取（worker 环境里 `ERIX_STATION_TOKEN` 被删）。
-    // ⚠ 这里 resolve 的是**整条消息**而不是 `msg.result`：归一化在 `normalizeConfigResponse`
-    // 里做，它需要 `ok / servers / missing / error` 四个字段，只递 `result` 会丢掉降级信息。
-    case MSG.MCP_CONFIG_RESPONSE: {
-      const p = pendingStore.get(msg.req_id);
-      if (p) {
-        pendingStore.delete(msg.req_id);
-        p.resolve(msg);
-      }
-      break;
-    }
-    // issue #946 阶段 2b：hub 调用的回包。照 MCP_CONFIG_RESPONSE 的写法 resolve 整条消息（包含
-    // `ok / result / error`）；解包与降级在 `hubCall` 包装里做（那里才需要“ok:false ⇒ throw”。
-    case MSG.MCP_HUB_CALL_RESPONSE: {
+    // 切片 3（MCP 平台）：目录回包与调用回包都是「整条消息」resolve（归一化在调用方，
+    // 它需要 ok / servers / result / error 四个字段，只递 result 会丢掉降级信息）。
+    case MSG.MCP_CATALOG_RESPONSE:
+    case MSG.MCP_PLATFORM_CALL_RESPONSE: {
       const p = pendingStore.get(msg.req_id);
       if (p) {
         pendingStore.delete(msg.req_id);
@@ -634,46 +623,6 @@ export function buildSceneSurface({
   };
 }
 
-/**
- * 工单 261214-17：每个 MCP server 一个 **deferred** 场景（id = server 名）。
- * schema 来源是 `createMcpTool` 已经算好的 `direct` 行（预算 / 降级 / 撞名剪枝都在它里，不重算）；
- * 网关 `mcp` 本体**不在这里**（保持 direct，由调用方留在 `directTools` 里）。
- * 执行一律回到 `mcpTool.executeTool(name, input, {signal, runId})`——signal 从 context 取（#211 口径：
- * 引擎把 run 的 signal 放在结构化 options 顶层，worker 的路由分支会把它搭进 context）。
- * @param {{ mcpTool: any|null, runId?: string|null }} args
- * @returns {any[]} 场景数组（server 名按字典序，保证目录稳定）
- */
-export function buildMcpScenes({ mcpTool = null, runId = null } = {}) {
-  if (mcpTool === null || mcpTool === undefined) return [];
-  const byServer = new Map();
-  for (const row of mcpTool.direct ?? []) {
-    const server = String(row?.server ?? '');
-    if (server === '') continue;
-    if (!byServer.has(server)) byServer.set(server, []);
-    byServer.get(server).push(row);
-  }
-  return [...byServer.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([server, rows]) => createScene({
-      // **id 必须带命名空间前缀**（评审 PR #1139 的 should-fix）：场景 id 在 store 里**全局唯一**，
-      // `createSceneStore.register` 撞名直接抛 ⇒ 一个叫 `github` 的 MCP server 与一个 id 也叫
-      // `github` 的技能会让**整条 run 的装配失败**（这个失效模式是本单新引入的，不能留）。
-      // 两个来源各用一个前缀 ⇒ 结构上不可能撞名，且目录里一眼看得出这条 id 来自哪边。
-      // `createScene` 只禁换行（id 会逐字进目录行），故先把换行压掉（不静默改名字，只在真出现时做最小消毒）。
-      id: `mcp:${server.replace(/[\r\n]+/g, '-')}`,
-      summary: `MCP server「${server}」的 direct 工具（按需装载）`,
-      tools: rows.map((row) => ({
-        name: row.name,
-        description: row.description,
-        inputSchema: row.inputSchema,
-        exposure: 'deferred',
-        execute: (input, context) => mcpTool.executeTool(
-          row.name, input ?? {}, { signal: context?.signal, runId },
-        ),
-      })),
-    }));
-}
-
 // ---------------------------------------------------------------------------
 // run 主流程（§6.3 组装 runToolLoop 参数）
 // ---------------------------------------------------------------------------
@@ -1076,14 +1025,14 @@ async function startRun(msg) {
   const skillSceneByTool = new Map(
     skillScenes.flatMap((s) => s.definitions.map((d) => [d.name, s])),
   );
-  // issue #608 §6.2：MCP 装配。三个设计点：
-  //   ① **一次 run 只取一次配置**（§6.1）：槽值经 agentd 代理拿，不热更新；
-  //   ② 装配失败只降级：本段在 `runToolLoop` 之前，抛出去 = worker 死 = requeue（#451 F1b）；
-  //   ③ 不预先连接任何 server（§13 懒启动）：这里只是把声明组装成 client 造厂。
-  // reviewOnly 一律不给（§6.2 接线项）：审查快照的隔离靠「工具面没有能改外部世界的口」，
+  // 切片 3（MCP 平台，§5）：网关工具装配。三个设计点：
+  //   ① **一次 run 只取一次目录**（经 agentd 代取，worker 不持 token）；
+  //   ② 取不到只降级：本段在 `runToolLoop` 之前，抛出去 = worker 死 = requeue；
+  //   ③ 只有 `mcp` 一个网关工具，**不做 direct 展开、不进场景**（形状不随服务器数变化）。
+  // reviewOnly 一律不给：审查快照的隔离靠「工具面没有能改外部世界的口」，
   // 而 `mcp call` 能删仓库、能发 PR，正是那种口。
-  let mcpTool = null;
-  let mcpPool = null;
+  let mcpPlatformTool = null;
+  let mcpServers = [];
   const mcpLog = (level, text, extra) => sendIpc(process, {
     type: MSG.LOG, run_id: runId, level,
     msg: extra && Object.keys(extra).length > 0
@@ -1092,72 +1041,44 @@ async function startRun(msg) {
   });
   if (!reviewOnly) {
     try {
-      const fetcher = createMcpConfigFetcher({
-        runId,
-        log: mcpLog,
-        // 给 IPC 一个上限：agentd 挂了不应让本 worker 永远停在「等配置」上。
-        request: () => Promise.race([
-          ipcRequest(MSG.MCP_CONFIG_REQUEST, { run_id: runId }),
-          new Promise((resolve) => setTimeout(() => resolve({
-            ok: false, error: 'mcp config request timed out',
-          }), MCP_CONFIG_TIMEOUT_MS).unref()),
-        ]),
-      });
-      const loaded = await loadMcpServers({
-        home: process.env.HOME || '/home/erix',
-        fetchConfig: () => fetcher.fetch(),
-        log: mcpLog,
-      });
-      // 没 server 也没缺槽 ⇒ 工具面逐字不变（一个只会回「没有可用 server」的
-      // 工具白占 schema 字节，还骗模型去试）。
-      if (loaded.servers.length > 0 || loaded.missing.length > 0) {
-        mcpPool = createMcpPool({
-          servers: loaded.servers,
-          missing: loaded.missing,
-          log: mcpLog,
-          runId,
-          // §6.8：spawn/exit 上报 pgid（与 shell 的 `SHELL_LIVENESS` 同族，绝不走 emitEvent）。
-          onProcess: createProcessReporter({ runId, send: (m) => sendIpc(process, m) }),
-          // issue #946 阶段 2b：`transport:'hub'` 的 server 不 spawn、不直连，由 agentd 代发
-          // `POST /api/internal/mcp/hub/call`。worker 不持 token、也看不到平台凭据；回包
-          // `ok:false` 转为抛错（交给 mcp-client 的 callTool 整形为 isError 结果，不重试）。
-          hubCall: async (payload) => {
-            const resp = await ipcRequest(MSG.MCP_HUB_CALL, { run_id: runId, ...payload });
-            if (resp && resp.ok) return resp.result;
-            const err = new Error(resp?.error?.message ?? 'mcp hub call failed');
-            err.code = resp?.error?.code ?? 'mcp_hub_error';
-            throw err;
-          },
-        });
-        mcpTool = createMcpTool({
-          pool: mcpPool,
-          hidden: loaded.hidden,
-          log: mcpLog,
-          runId,
-          // §6.6 元数据回填：只上送给 agentd，portal 写库由它代发（worker 无 token）。
-          onToolsCache: (slug, tools) => sendIpc(process, {
-            type: MSG.MCP_TOOLS_CACHE, run_id: runId, req_id: nextReqId(), slug, tools,
-          }),
+      // 给 IPC 一个上限：agentd 卡住不应让本 worker 永远停在「等目录」上（同旧配置代取的手法）。
+      const resp = await Promise.race([
+        ipcRequest(MSG.MCP_CATALOG_REQUEST, { run_id: runId }),
+        new Promise((resolve) => setTimeout(() => resolve({
+          ok: false, error: 'mcp catalog request timed out',
+        }), MCP_CONFIG_TIMEOUT_MS).unref()),
+      ]);
+      if (resp && resp.ok === true) {
+        mcpServers = Array.isArray(resp.servers) ? resp.servers : [];
+      } else {
+        mcpServers = [];
+        mcpLog('warn', 'mcp catalog unavailable, run continues without it', {
+          error: String(resp?.error ?? 'unknown'),
         });
       }
-      mcpLog('info', 'mcp assembled', {
-        status: loaded.status,
-        servers: loaded.servers.length,
-        missing: loaded.missing.length,
-        hidden: loaded.hidden.length,
-        rejected: loaded.rejected.length,
-        tools: mcpTool ? mcpTool.schemas.length : 0,
+      // 没服务器 ⇒ 工具面逐字不变（一个只会回「没有可用 MCP」的工具白占 schema 字节）。
+      if (mcpServers.length > 0) {
+        mcpPlatformTool = createMcpPlatformTool({
+          servers: mcpServers,
+          // 凭据在平台侧：worker 只递 mark/tool/args，由 agentd 代发
+          // `POST /api/internal/mcp/call`（worker 无 token，也看不到任何凭据值）。
+          callPlatform: (payload) => ipcRequest(MSG.MCP_PLATFORM_CALL, { run_id: runId, ...payload }),
+          log: mcpLog,
+        });
+      }
+      mcpLog('info', 'mcp platform assembled', {
+        servers: mcpPlatformTool ? mcpPlatformTool.servers.length : 0,
+        tools: mcpPlatformTool ? mcpPlatformTool.schemas.length : 0,
       });
     } catch (err) {
       // 组装层已经兜住了失败；这里只是防「装配自己抛」（同 AGENTS.md/capabilities 冗余防线）。
-      mcpTool = null;
-      mcpPool = null;
-      mcpLog('warn', 'mcp unavailable, run continues without it', {
+      mcpPlatformTool = null;
+      mcpServers = [];
+      mcpLog('warn', 'mcp platform unavailable, run continues without it', {
         error: String(err?.message ?? err),
       });
     }
   }
-  const mcpToolNames = new Set(mcpTool ? mcpTool.schemas.map((s) => s.name) : []);
   // 工单 261204-09 / 261204-10：recall 工具 + recallProvider 端口装配（纯 helper 见上方 `buildRecallAssembly`）。
   //   `foldSlot` **取自容器 config.json 的 `fold` 槽**（`resolve('fold')`，与主 provider 同一个实例、同一个文件）——
   //   心跳下行里没有 fold（`parseHeartbeatModels` 只认 main/embedding/vision），但 portal 的 `renderConfigJson`
@@ -1174,21 +1095,19 @@ async function startRun(msg) {
   // 路由集与工具面同源：`recall_ask` 未挂（端口缺席）时不在集里 ⇒ 即使被叫到也不走 recall 分支。
   const recallToolNames = new Set(recallAssembly.schemas.map((s) => s.name));
   // issue #537 装配点②（baseToolSchemas，送给模型的面）：**必须与装配点①同口径**——只改一处等于没改。
-  // 工单 261214-17：语义变了——它不再是「全量 schema」，而是**直接声明集 + `SCENE_TOOLS_DEFINITION`**；
-  // 技能与 `mcp__*` 退到场景里（目录走 `systemCatalog`，装载走 `scene_tools`）。`mcp` 网关本体保持
-  // direct（它是 deferred 档 server 的既有入口，行为不动）。审查 run：只有文件工具，且不装装载器。
-  const mcpScenes = reviewOnly ? [] : buildMcpScenes({ mcpTool, runId });
+  // 工单 261214-17：只有技能进场景（MCP 侧只留 `mcp` 网关一个直接声明工具，
+  // 不再有 `mcp__*` 的 direct 展开与 deferred 场景）。
   const sceneAssembly = buildSceneSurface({
     reviewOnly,
     directTools: reviewOnly
       ? filterReviewSchemas(fileTools.schemas)
       : [
         ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas,
-        ...(mcpTool ? mcpTool.schemas.filter((s) => s.name === MCP_GATEWAY_TOOL) : []),
+        ...(mcpPlatformTool ? mcpPlatformTool.schemas : []),
         // 工单 261204-09 / 261204-10：两个 recall 工具；审查 run 已在上面的 `filterReviewSchemas` 分支隔掉。
         ...recallAssembly.schemas,
       ],
-    scenes: reviewOnly ? [] : [...mcpScenes, ...skillScenes],
+    scenes: reviewOnly ? [] : [...skillScenes],
   });
   const sceneSurface = sceneAssembly.surface;
   const sceneToolsLoader = sceneAssembly.sceneTools;
@@ -1232,12 +1151,13 @@ async function startRun(msg) {
         signal: options.signal,
       });
     }
-    // issue #608 §6.2/§6.7：MCP 工具（网关 `mcp` + `mcp__<server>__<tool>`）同为**独立分支**：
-    // registry 只吃纯 executors，而 MCP 要拿 run 的 `signal`（中止时必须取消 in-flight 请求），
-    // 那个 signal 只在引擎结构化 options 的顶层。`ctx.signal` 不能丢：丢了就是「用户点了停止，
-    // 第三方 server 还在跑」，与 #211 那条 shell 的老账同一个病。
-    if (!reviewOnly && mcpTool !== null && mcpToolNames.has(options.name)) {
-      return mcpTool.executeTool(options.name, options.input, { signal: options.signal, runId });
+    // 切片 3（MCP 平台）：**只有网关 `mcp` 一个工具**（不再有 `mcp__*` 的 direct 展开）。
+    // 同为**独立分支**：registry 只吃纯 executors，而 MCP 要拿 run 的 `signal`（中止时必须
+    // 取消在途请求），那个 signal 只在引擎结构化 options 的顶层。`ctx.signal` 不能丢。
+    if (!reviewOnly && mcpPlatformTool !== null && options.name === MCP_GATEWAY_TOOL) {
+      return mcpPlatformTool.executeTool(options.name, options.input, {
+        signal: options.signal, runId,
+      });
     }
     // 工单 261204-09 / 261204-10：`recall_read`（零模型成本）吃结构化 options；`recall_ask`（花钱的子代理）要把
     //   signal 搭进 context（引擎把它放在顶层 options.signal，run-snapshot-executor.js:298，而子代理读
@@ -1433,6 +1353,14 @@ async function startRun(msg) {
     // 放在这里（而不是文件顶部）是为了不动 `runner/worker.js:1303-1305` / `:1310` 那组行号坐标
     // （`deploy/env-legs-exceptions.json` 钉着，`portal/test/deploy-env-delegate.test.js` 会红）。
     const normalizeToolCallDelta = createToolCallDeltaNormalizer();
+    // 切片 3（MCP 平台 §4）：角色段 + MCP 目录段。两段都是**纯函数 + 只来自输入**：
+    // role 来自 RUN_START（agentd 从 claim ticket 透传 `role_name` / `role_description`），
+    // 目录来自 run 启动时 agentd 代取的 `servers`。空 ⇒ 各自 `''` ⇒ system prompt 逐字节不变。
+    const roleSection = renderRoleSection({
+      roleName: msg?.role_name ?? null,
+      roleDescription: msg?.role_description ?? null,
+    });
+    const mcpCatalogSection = renderMcpCatalogSection(mcpServers);
     const result = await runToolLoop({
       provider,
       // erix-agent 0.28.0（上游 issue #498 S3）起「一个值只有一个住址」：**数据**只能写进
@@ -1493,11 +1421,14 @@ async function startRun(msg) {
         // 上下文唯一来源 = transcript（conversation-state.md §6 契约③）。
         input: {
           // issue #451：AGENTS.md 链已由宿主注入（`agentsMdSection` 为空时**逐字节等于**原 SYSTEM_PROMPT）。
+          // 切片 3：角色段 + MCP 目录段（空时各自 `''`，system 逐字节不变）。顺序固定：
+          // SYSTEM_PROMPT → runContext（你在哪）→ AGENTS.md → 角色（你是谁）→ MCP 目录（你能调什么）
+          // → 平台技能 → locale。runner/test/system-prompt.test.js 与 role-mcp-prompt.test.js 钉死它。
           // issue #595：末尾再拼一段「平台技能」（`capabilitySection` 为空时同上，逐字节不变）。
           // 决策者 2026-12-14：`runContextSection` 紧跟 SYSTEM_PROMPT——它讲的是「你在哪个目录」，
           // 排在其余按工位变化的内容之前；同目录下逐字节相同（cwd 改绑那一次会重算前缀，见上）。
           // 防漂移锁：runner/test/system-prompt.test.js 数本行的拼装形状（裸常量 = 注入整条死掉且不报错）。
-          system: SYSTEM_PROMPT + runContextSection + agentsMdSection + capabilitySection + localeSection,
+          system: SYSTEM_PROMPT + runContextSection + agentsMdSection + roleSection + mcpCatalogSection + capabilitySection + localeSection,
           wrapup: false,
           ...buildEngineSeedOptions({ resume: transcriptPlan.resume === true, task }),
         },
@@ -1976,20 +1907,7 @@ async function startRun(msg) {
         });
       }
     }
-    // issue #608 §6.8：MCP server 子进程收尾（`stdin.end → SIGTERM → 200ms → SIGKILL`）。
-    // ⚠ 本 `finally` **盖不到 watchdog 的 SIGKILL**（那时 worker 根本没跑 handler）⇒ 真正的
-    // 兜底是 agentd 侧的 `ctx.mcpPgids`（#288 同款），这里只负责正常路径不残留。
-    // 失败只记日志：收尾错误不得覆盖 run 主错误（同 notes `onRunComplete` 的口径）。
-    if (mcpPool !== null) {
-      try {
-        await mcpPool.closeAll();
-      } catch (err) {
-        sendIpc(process, {
-          type: MSG.LOG, run_id: runId, level: 'warn',
-          msg: `mcp closeAll failed: ${String(err?.message ?? err)}`,
-        });
-      }
-    }
+    // 切片 3：MCP 侧不再有子进程（stdio 通道已随旧 MCP 体系退役），收尾无需进程组清理。
     // 给 agentd 足够时间接收 run_finished 后再退出（IPC 有序，send 即已入队，短延迟防 race）。
     setTimeout(() => process.exit(0), 200);
   }

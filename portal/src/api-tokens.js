@@ -56,10 +56,11 @@ export async function findActiveByToken(pool, token) {
   const tokenHash = hashApiToken(token);
   const res = await pool.query(
     `SELECT t.id AS token_id, t.name, t.scopes, t.created_at, t.last_used_at,
-            u.id, u.login, u.display_name, u.role, u.fde_name, u.auth_source,
+            u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source,
             u.status, u.must_change_password, u.file_upload_enabled, u.locale
        FROM api_tokens t
        JOIN users u ON u.id = t.user_id
+       JOIN roles r ON r.id = u.role_id
       WHERE t.token_hash = $1
         AND t.revoked_at IS NULL
         AND u.status = 'active'`,
@@ -84,7 +85,10 @@ export async function findApiTokenUser(pool, token) {
       id: row.id,
       login: row.login,
       display_name: row.display_name,
-      role: row.role,
+      role_id: row.role_id ?? null,
+      role: row.role_name ?? row.role ?? null,
+      role_name: row.role_name ?? row.role ?? null,
+      is_admin: row.is_admin === true,
       fde_name: row.fde_name,
       auth_source: row.auth_source,
       // 与会话同口径：判据 `=== true`，显式收布尔（旧驱动可能给 'f'）。

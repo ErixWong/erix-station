@@ -202,9 +202,9 @@ export async function deliverIntent(pool, intent, {
   );
   if (list.length === 0) return { wrote: 0, severity: null, notifications: [] };
   const roleRes = await pool.query(
-    'SELECT id, role FROM users WHERE id = ANY($1::uuid[])', [list],
+    'SELECT u.id, r.is_admin FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ANY($1::uuid[])', [list],
   );
-  const nonAdmins = roleRes.rows.filter((r) => r.role !== 'admin').map((r) => r.id);
+  const nonAdmins = roleRes.rows.filter((r) => r.is_admin !== true).map((r) => r.id);
   if (nonAdmins.length === 0) {
     if (roleRes.rows.length > 0) {
       // 收件人存在但全是管理员 ⇒ 契约 §3.4：不写 notifications，只进执行历史。

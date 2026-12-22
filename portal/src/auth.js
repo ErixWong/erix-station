@@ -136,11 +136,17 @@ export async function burnDummyKdf() {
  * `mailOtpEnabled`）是登录流程内部的返回值，在 result 顶层，不进 user DTO。
  */
 function toSessionUser(row) {
+  const roleName = row.role_name ?? row.role ?? null;
   return {
     id: row.id,
     login: row.login,
     display_name: row.display_name,
-    role: row.role,
+    // 切片 1（迁移 0064）：users.role_id 取代 users.role。代码只认 `is_admin`（roles.is_admin），
+    // `role` 是兼容字段（值 = 角色名，供旧前端/审计读取）。
+    role_id: row.role_id ?? null,
+    role: roleName,
+    role_name: roleName,
+    is_admin: row.is_admin === true,
     fde_name: row.fde_name,
     auth_source: row.auth_source,
     // #472：per-user「文件上传」开关（迁移 0029）。**显式收成布尔**：fake/旧驱动可能给 `undefined` /
@@ -166,8 +172,11 @@ export async function authenticate(pool, login, password, { log } = {}) {
   // `expectedAuthEpoch`，**不许**在建会话前另读一次：另读 = 读到的是重设后的新版 ⇒ 条件插入照过
   // ⇒ 签出一枚基于旧口令证明的会话（本单阻断项 #1）。它只在登录流程内部用，**不进** user DTO。
   const res = await pool.query(
-    `SELECT id, login, display_name, role, fde_name, auth_source, status, password_hash, must_change_password, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, locale, auth_epoch, password_login_enabled, auth_policy_epoch
-       FROM users WHERE lower(login) = lower($1) AND status = 'active'`,
+    `SELECT u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source,
+            u.status, u.password_hash, u.must_change_password, u.email, u.mail_otp_enabled, u.file_upload_enabled,
+            u.totp_login_enabled, u.locale, u.auth_epoch, u.password_login_enabled, u.auth_policy_epoch
+       FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE lower(u.login) = lower($1) AND u.status = 'active'`,
     [login],
   );
   const row = res.rows?.[0];
@@ -240,10 +249,11 @@ function loginResultFromRow(row) {
  */
 export async function loadLoginCandidate(pool, login) {
   const res = await pool.query(
-    `SELECT id, login, display_name, role, fde_name, auth_source, status, must_change_password, email,
-            mail_otp_enabled, file_upload_enabled, totp_login_enabled, locale, auth_epoch,
-            password_login_enabled, auth_policy_epoch
-       FROM users WHERE lower(login) = lower($1) AND status = 'active'`,
+    `SELECT u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source, u.status, u.must_change_password, u.email,
+            u.mail_otp_enabled, u.file_upload_enabled, u.totp_login_enabled, u.locale, u.auth_epoch,
+            u.password_login_enabled, u.auth_policy_epoch
+       FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE lower(u.login) = lower($1) AND u.status = 'active'`,
     [login],
   );
   const row = res.rows?.[0];
@@ -428,8 +438,9 @@ export async function verifyTotpForUser(
   } = {},
 ) {
   const res = await pool.query(
-    `SELECT id, login, display_name, role, fde_name, auth_source, totp_secret, last_totp_step, must_change_password, file_upload_enabled, locale
-       FROM users WHERE id = $1 AND status = 'active'`,
+    `SELECT u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source, u.totp_secret, u.last_totp_step, u.must_change_password, u.file_upload_enabled, u.locale
+       FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE u.id = $1 AND u.status = 'active'`,
     [userId],
   );
   const row = res.rows?.[0];
@@ -488,8 +499,9 @@ export async function hasTotpEnrollment(pool, userId) {
  */
 export async function loadActiveUser(pool, userId) {
   const res = await pool.query(
-    `SELECT id, login, display_name, role, fde_name, auth_source, email, must_change_password, file_upload_enabled, locale
-       FROM users WHERE id = $1 AND status = 'active'`,
+    `SELECT u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source, u.email, u.must_change_password, u.file_upload_enabled, u.locale
+       FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE u.id = $1 AND u.status = 'active'`,
     [userId],
   );
   const row = res.rows?.[0];
@@ -586,10 +598,11 @@ export async function findSessionUser(pool, token, { now = new Date() } = {}) {
   //   ⚠ **不许**因此去掉 `createSession` 插入时的条件——那是第一道闸，挡的是正常竞态（无需偏斜就能中），
   //   本条只兜「快照偏斜」这一种。两道闸各挡一半，都不可省。
   const res = await pool.query(
-    `SELECT u.id, u.login, u.display_name, u.role, u.fde_name, u.auth_source, u.status,
+    `SELECT u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source, u.status,
             u.must_change_password, u.file_upload_enabled, u.locale, s.id AS session_id, s.expires_at, s.last_seen_at
        FROM login_sessions s
        JOIN users u ON u.id = s.user_id
+       JOIN roles r ON r.id = u.role_id
       WHERE s.token_hash = $1
         AND s.revoked_at IS NULL
         AND s.expires_at > $2

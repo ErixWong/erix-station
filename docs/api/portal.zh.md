@@ -58,6 +58,10 @@
 | 管理 | `PUT /api/admin/fdes/:fdeName/git-credential` | 配置一个 Git 主机凭据 |
 | 管理 | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | 删除一个 Git 主机凭据 |
 | 管理 | `GET /api/admin/fdes` | FDE 下拉的最小读面（恒全量，不随用户表分页失效；#1213）：`{items: [{fde_name, login}]}`，只含 `fde_name` 非空用户，按 `fde_name` 升序；需 admin 权限 |
+| 管理 | `GET /api/admin/roles` | 角色列表（issue #1237 切片 1，迁移 0064）：`{items: [{id, name, display_name, description, is_admin, user_count, mcp_grant_count, created_at, updated_at}]}`，按 `created_at ASC, name ASC` 排序；需 admin 权限 |
+| 管理 | `POST /api/admin/roles` | 新建角色：`{name, display_name, description?, is_admin?}` ⇒ `201 {role}`；撞名 ⇒ `409 role_name_conflict`（`details.field='name'`）；审计 `admin.role_created` 同事务写 |
+| 管理 | `PUT /api/admin/roles/:id` | 改角色（部分更新，至少提供一个字段）：`name` / `display_name` / `description` / `is_admin` ⇒ `200 {role}`；撞名 ⇒ `409 role_name_conflict`；关闭 `is_admin` 而系统将无活跃管理员 ⇒ `409 last_admin`；角色不存在 ⇒ `404 not_found`；审计 `admin.role_updated` |
+| 管理 | `DELETE /api/admin/roles/:id` | 删角色 ⇒ `200 {deleted:true}`；仍被用户引用 ⇒ `409 role_in_use`（`details.user_count`）；删掉仅剩的管理员角色 ⇒ `409 last_admin`；角色不存在 ⇒ `404 not_found`；审计 `admin.role_deleted` |
 | 管理 | `GET /api/admin/users?q=&page=&page_size=` | 用户列表（不含密码哈希/TOTP 种子）。**页码式分页（#1213，§1.3）**：`q` 对 `login`/`display_name`/`fde_name` 大小写无关子串匹配（空/纯空白视同未给；超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`）；`page` 从 1 开始（非法 ⇒ 1），`page_size` 缺省 10、上限 100（非法 ⇒ 10，超上限 ⇒ 100）；响应 `{items, pagination: {page, page_size, total, total_pages}}`，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界页返回空 `items` + 真实元数据；排序为全序 `created_at ASC, login ASC, id ASC` |
 | 管理 | `POST /api/admin/users` | 创建本地 FDE 用户 |
 | 管理 | `PATCH /api/admin/users/:id` | 更新用户资料、角色、FDE 名称或状态 |
@@ -4002,178 +4006,103 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 2 MiB 原文编码后约 2.75 MiB，而 `maxBodyBytes` 默认只有 64 KiB —— 沿用默认值会让 413 先于任何校验发生，
 调用方拿到的是「体太大」而不是「你的包哪里不对」（§4.15 记的是同一个坑的另一半）。
 
-### 4.18 MCP 通道（`kind='mcp'` 条目、配置槽、内部下发，issue #608）
+### 4.18 旧 MCP 通道 —— **已退役（issue #1237 切片 5）**
 
-契约正文在 `docs/design/mcp-integration.md`（v2）；本节只记**端点面与错误码**。
-与 §4.17 的关系：MCP 与 skill 共用同一张 `capability_items`（`kind` 分家）与同一套
-`/api/market/*` 用户面端点，**差异只在三处**：发布体没有 `bundle`、多了 `transport/command/url`、
-多了「配置槽」（凭据）这条独立通道。
+> **状态：已退役。** 整条旧 MCP 通道（能力市场 `kind='mcp'` 条目、它们的 stdio/HTTP 配置、平台常驻凭据面与明文内部下发）
+> 已在 issue #1237 切片 5 中连同迁移 `0065-retire-legacy-mcp.sql` 一并删除（`DELETE FROM capability_items WHERE kind='mcp'`，
+> 级联清掉 `capability_params` / `capability_param_values` / `capability_files` / `fde_capability_installs`；不可逆，只能从备份恢复）。
+> MCP 现在长在平台上：管理面见 **§4.26**（`/api/admin/mcp/*`），内部端点是 `GET /api/internal/mcp/servers` +
+> `POST /api/internal/mcp/call`（§4.18-3），设计契约见 `docs/design/mcp-platform.md`。
+> 旧契约 `docs/design/mcp-integration.md` 只作为**已被取代的历史记录**保留 —— 它**不**描述当前代码。
+>
+> 当前代码实际行为：
+> - `POST /api/admin/market/items` 带 `kind:'mcp'` ⇒ `409 capability_kind_unsupported`；`PUT /api/admin/market/items/:id`
+>   带 `kind:'mcp'` ⇒ `400 validation_failed`（`details.field='kind'`，`kind` 只认 `skill`）；对存量 `kind='mcp'` 行做发布
+>   （§4.17-6）⇒ 同样 `409 capability_kind_unsupported`。
+> - 随通道删除：`GET/PUT/DELETE /api/admin/mcp/credentials*`（旧形态③的平台凭据文件）、`POST /api/internal/mcp/hub/call`、
+>   `POST /api/internal/mcp/tools-cache`、明文口径的 `GET /api/internal/mcp/servers`、系统指标载荷里的 `capabilities`
+>   段，以及审计动作 `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked` / `internal.mcp_servers_resolved` /
+>   `internal.mcp_hub_call` / `capability_policy_denied`。
+> - 一并消失的错误码：`capability_secret_missing`（启用闸不再解析槽值）、`capability_reason_required`、
+>   `mcp_config_incomplete`、`mcp_frame_too_large`、`mcp_backoff`、`mcp_hub_closed`。
+> - 技能市场保留下来的部分：配置槽声明与取值面（§4.18-2）与 `capability_*` 表。
 
-#### 4.18-1 发布 / 编辑 `kind='mcp'`
+#### 4.18-1 发布 / 编辑 `kind='mcp'` —— **已无此路径**
 
-`POST /api/admin/market/items` 与 `PUT /api/admin/market/items/:id` 的请求体多出这些字段
-（`kind:"mcp"` 时**没有** `bundle`）：
+不再存在 `kind='mcp'` 的发布路径：`kind` 只接受 `skill`，显式 `kind:'mcp'` 新建 ⇒ `409 capability_kind_unsupported`
+（更新时是 `400 validation_failed`，`details.field='kind'`）。新的 MCP 服务器走 §4.26 `POST /api/admin/mcp/servers`
+（远端 Streamable HTTP），不走能力市场。历史字段集（`transport`/`command`/`args`/`url`/`reason`/`exposure`/`lifecycle`/`timeout_ms`、
+`validateMcpFields`、`capability_reason_required`、`mcp_config_incomplete`）只记在已被取代的 `docs/design/mcp-integration.md` 里。
 
-```jsonc
-{ "kind": "mcp", "slug": "erix-search", "name": "…", "summary": "…",
-  "when_to_use": "…", "version": "1.0.0",
-  "transport": "stdio" | "http",
-  "command": "node", "args": ["server.mjs"],        // transport=stdio 必填 command
-  "url": "https://…/mcp",                            // transport=http 必填 url（只允许 http/https）
-  "reason": "stateful|tool_surface_gt_12|shared_quota|credential_boundary",
-  "exposure": "direct" | "deferred" | "hidden",      // 缺省 deferred
-  "lifecycle": "run" | "run-keep-alive",             // P1 两者行为相同，为 P2 预留
-  "timeout_ms": 30000,
-  "slots": [ { "name": "ERIX_SEARCH_TOKEN", "kind": "secret" | "config",
-               "inject": "env" | "header", "required": true, "description": "…" } ] }
-```
+#### 4.18-2 配置槽 —— **只写不读**（保留，仅技能条目）
 
-校验要点（实现只在 `portal/src/market.js` 的 `validateMcpFields`，判据 `portal/test/market-mcp.test.js`）：
-
-- `transport` 三选一里的两个（`sse` 等一律 400）；`stdio` 必须给 `command` 且**不含空格**
-  （`command` 是 argv[0]，不是 shell 串）；`http` 必须给 `url` 且 scheme ∈ {http,https}；两者互斥。
-- `reason` 缺或不在四选一 ⇒ **`capability_reason_required`**（专属码，前端据此高亮那个下拉）。
-- `resident` 接受 `false`（缺省）/`'platform'`；`'container'` 与其它值 ⇒ `capability_kind_unsupported`
-  （形态② 未交付；形态③ 已交付，见 `design/mcp-integration.md` §2 与文首「现状」）。
-- `resident='platform'` **只支持 `transport='stdio'`**（平台 hub 没有 HTTP 实现）：同时给两者 ⇒ `409 capability_kind_unsupported`，
-  `details.field='transport'`；部分更新只改其中一侧也拒（按合并后的 manifest 判，issue #981 ①）。
-- `slots` 上限 16 条；`name` 匹配 `^[A-Z][A-Z0-9_]{0,63}$` 且**不许撞保留名**
-  （`PATH`/`HOME`/`ERIX_*`/`MCP_*`/`NODE_*` 等，两侧都判）；`kind:'secret'` 只能 `inject:'env'` 或 `'header'`
-  （`context` 一律不许：那是模型可见的上下文，秘密进那里等于写进提示词）；`stdio` 只能 `env`、`http` 才能 `header`；重名 ⇒ `capability_slot_invalid`。
-- 发布闸门（`POST …/publish`）：skill 要「当前版本有包」，**MCP 要「配置完整」**（`command` 或 `url`），
-  否则 `409 capability_not_published`，`details.reason` = `mcp_config_incomplete`。
-
-#### 4.18-2 配置槽（凭据）：**只写不读**
-
-| 端点 | 方法 | 说明 |
+| Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/admin/market/items/:id/secrets` | `GET` | 槽位元数据（**响应里没有任何字段承载值**，连长度都没有） |
-| `/api/admin/market/items/:id/secrets` | `PUT` | 写/删值（`null` = 删除）⇒ 200 回新的槽位元数据 |
+| `/api/admin/market/items/:id/secrets` | `GET` | 槽位元数据（**响应里没有任何字段带值**，连长度都没有） |
+| `/api/admin/market/items/:id/secrets` | `PUT` | 写 / 删值（`null` = 删除）⇒ 200 回新的槽位元数据 |
 
 ```jsonc
-// GET 的响应
-{ "item": { "id": "…", "slug": "erix-search", "slots": [
-  { "name": "ERIX_SEARCH_TOKEN", "kind": "secret", "inject": "env", "required": true,
-    "description": "…", "scope": "global", "fde_id": null,
-    "updated_at": "…", "updated_by": "…", "has_value": true } ] } }
-// PUT 的请求体
+// GET 响应
+{ "item": { "id": "…", "slug": "my-skill", "slots": [
+  { "name": "API_BASE", "kind": "config", "inject": "context", "required": true,
+    "description": "…", "has_value": true, "updated_at": "…", "updated_by": "…",
+    "fde_overrides": [ { "fde_id": "<uuid>", "updated_at": "…" } ] } ] } }
+// PUT 请求体
 { "scope": "global" | "fde", "fde_id": "<uuid，scope=fde 时必填>",
-  "values": { "ERIX_SEARCH_TOKEN": "明文", "OTHER": null } }
+  "values": { "API_BASE": "一个明文值", "OTHER": null } }
 ```
 
+- 技能槽位只允许 `inject:'context'`（`portal/src/market.js` 的 `validateSlots`），所以 `env` / `header` 目标与 `secret`
+  槽位组合只属于旧的 `kind='mcp'` 条目，今天通过 API 已经走不到；`capability_params` / `capability_param_values` 上的
+  库级 `CHECK` 一字未改（历史遗留）。
 - **存储是明文**（`capability_param_values.value_plain`，迁移 `0042`）：v2 的 AES-256-GCM 方案已撤销，
-  理由见 `docs/design/mcp-integration.md` §3.1——简言之「portal 与 DB 同机 ⇒ 加密只挡 DB 单点泄漏，
-  不挡主机沦陷，而代价是多一个必须保管的变量 + 换 key 要重填」。
-- 空串**不允许**（与「未设置」语义分不开）⇒ `400 capability_slot_invalid`；删除请传 `null`。
-  单值上限 1024 字符（凭据不该更长，超了几乎必然是贴错东西）。
-- 解析优先级：**fde 覆盖 global**；解不开的值按「没设置」处理（fail-closed 进 `missing`）。
-- 审计：`admin.capability_secrets_updated`，`details` 只有 `{scope, fde_id, names[], changed}`，**无值**。
+  理由见 `docs/design/mcp-integration.md` §3.1 —— 一句话「portal 与库同机 ⇒ 加密只挡得住单点脱库，挡不住宿主机失陷，
+  代价是多一个要守的变量 + 换密钥后全部重填」。
+- 空串**不允许**（语义与「没设」分不开）⇒ `400 capability_slot_invalid`；要删就传 `null`。
+  单个值上限 1024 字符（凭据不该更长，超过了几乎一定是贴错了）。
+- 解析优先级：**fde 覆盖 global**；解析不出来的值算「没设」。
+- `scope` 非法是干脆的 `400 validation_failed`（`details.field='scope'`）—— 绝不静默当 `global`。
+- 审计：`admin.capability_secrets_updated`，`details` 只有 `{scope, fde_id, names[], changed}`，**没有值**。
 
-#### 4.18-2b 平台常驻凭据管理面（`/api/admin/mcp/credentials/*`，issue #946 阶段 3a）
+#### 4.18-2b 平台常驻凭据面 —— **已退役（issue #1237 切片 5）**
 
-形态③（`resident='platform'`）的凭据**不进库**，只存平台凭据文件 `<credsDir>/<slug>.<slot>`（`0600`）；
-`credsDir` 取 env `MCP_CREDS_DIR`，缺省 `<用户主目录>/.config/mcp/creds`（与 hub `resolveCredsDir` 同源）。
-本面只让管理员看「声明了哪些槽 / 是否已配」、写值、删值——**永不回读值**（GET 只回 `set` 布尔，写/删回包也不含值）。
-**鉴权**：`/api/admin/*` 走 `requireAdmin`（非 admin ⇒ 403）。`slug`/`slot` 必须匹配 `^[A-Za-z0-9._-]{1,64}$`
-且不为 `.`/`..`（防路径穿越）⇒ 否则 `400 validation_failed`，且在任何写盘前拒（零磁盘副作用）。
-
-| 端点 | 方法 | 说明 |
-| --- | --- | --- |
-| `/api/admin/mcp/credentials` | `GET` | `{"items":[{"slug","slots":[{"name","required","set"}]}]}`；范围 = `kind='mcp'` 且 `manifest.resident='platform'` 的已发布条目。**只回 set 布尔，永不回读值** |
-| `/api/admin/mcp/credentials/:slug/:slot` | `PUT` | body `{"value": "<1..4096 字符>"}` ⇒ 写 `<credsDir>/<slug>.<slot>`（`0600`，先临时文件后 `rename`，目录缺省建 `0700`）⇒ `200 {"ok":true,"set":true}`，**不含值** |
-| `/api/admin/mcp/credentials/:slug/:slot` | `DELETE` | 删文件（不存在也算成功）⇒ `200 {"ok":true,"set":false}` |
-
-> **轮换/撤销会立即失效常驻进程**（issue #981 ②/⑦）：PUT/DELETE 成功后平台 hub 会整组回收该 `slug` 的子进程，
-> 下一次调用用新凭据（或新 manifest）起新进程；正在跑的那一次调用会以 `mcp_unreachable` 失败。
-> 条目 manifest 更新（`PUT /api/admin/market/items/:id`）同样触发失效。
-> **失效失败只记 warn**（凭据/条目已写成功，不把 200 变 500）：失效是「安全方向」的收尾，不能把已写成功的请求回成失败；降级事实留给管理面 health 看。
-
-- 审计：写 `admin.mcp_credential_rotated` / 删 `admin.mcp_credential_revoked`，`target: capability:<slug>`，
-  `details` 只有 `{slot, set}`，**绝不含值**（连长度都不记）。
-- 值长度 `1..4096`；空串/非字符串/超长 ⇒ `400 validation_failed`（`details.field=value`）。
+旧的 `/api/admin/mcp/credentials` 与 `/api/admin/mcp/credentials/:slug/:slot`（平台凭据文件 `<credsDir>/<slug>.<slot>`、
+`MCP_CREDS_DIR`、审计 `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked`）已随旧通道删除。
+凭据现在挂在平台 MCP 服务器下，走 §4.26 `/api/admin/mcp/servers/:id/credentials`（只写不读红线不变：任何响应都不返回值）。
 
 #### 4.18-3 内部通道（只给 agentd，worker 拿不到）
 
-| 端点 | 方法 | 说明 |
+| Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/internal/mcp/servers` | `GET` | 本容器所属 FDE 的已解析 MCP 配置（**含明文槽值**，`no-store`） |
-| `/api/internal/mcp/tools-cache` | `POST` | 回填 `manifest.tools_cache`（`list` 之后由 runner 上报） |
-| `POST /api/internal/mcp/hub/call` | #946 形态③ hub | 平台代打一次 stdio MCP 工具调用（凭据**不下发**，见下） |
+| `/api/internal/mcp/servers` | `GET` | issue #1237 切片 2a-2：MCP 平台的**授权清单**。只返回容器所有者所属角色**被授权**且过启用闸（`enabled` + 每个 `required` 凭据都有值 + `last_check_ok` + `tools_cache` 非空）的服务器，形状 `{"servers":[{id,mark,name,description,tools:[{name,description,inputSchema}]}]}`，按 `mark` 排序；`tools` 按授权的 `tools` 过滤（`null` = 全部工具）。**没有 `url`、没有凭据值或槽名、没有 `missing` 列表**（`no-store`）。没有 `role_id` 的用户拿到 `{"servers":[]}` |
+| `/api/internal/mcp/call` | `POST` | issue #1237 切片 2a-2：MCP 平台代容器打一次远端 Streamable HTTP `tools/call`。请求体 `{"mark","tool","args"}`；授权**fail-closed**（`not_found` / `disabled` / `not_ready` / `not_granted`）⇒ `403 {"ok":false,"error":{"code":"mcp_policy_denied","reason":"…"}}`，**零上游请求**，审计 `mcp_policy_denied` `{fde, mark, tool, reason}`（**绝不记 `args`**）；成功 ⇒ `200 {"ok":true,"result":{content,isError?,structuredContent?}}`；上游失败 ⇒ `502`（`error.code` 为 `mcp_call_timeout` 时 `504`）`{"ok":false,"error":{"code","message"}}`。每次放行调用或上游失败都写一行 `mcp_call_logs`（`kind='call'`、user/role 快照、完整请求/响应文本、`no-store`） |
 
 ```jsonc
 // GET /api/internal/mcp/servers
-{ "servers": [ { "name": "erix-search", "slug": "erix-search", "transport": "stdio",
-                 "command": "node", "args": ["server.mjs"], "url": null,
-                 "exposure": "deferred", "lifecycle": "run", "timeout_ms": 30000,
-                 "slots": [ … ], "values": { "ERIX_SEARCH_TOKEN": "明文" } } ],
-  "missing": [ { "slug": "other", "names": ["TOKEN"] } ] }
-// POST /api/internal/mcp/tools-cache
-{ "slug": "erix-search",
-  "tools": [ { "name": "search", "description": "…", "inputSchema": { … } } ] }
+{ "servers": [ { "id": "<uuid>", "mark": "erix-search", "name": "Erix Search",
+                 "description": "…",
+                 "tools": [ { "name": "search", "description": "…", "inputSchema": { … } } ] } ] }
 ```
 
-`tools_cache` 的用途有两个：`deferred` 档让模型先「按需检索」到工具名再调网关；管理台/用户面显示
-「这个 server 有几个工具、分别叫什么」。它是**缓存**（可被下一次 `list` 覆盖），不是真相源。
+- **明文下发已经消失**：不再有把槽值或 `~/.erix/mcp.json` 交给容器的端点 —— 凭据留在平台，由平台自己打上游
+  （`POST /api/internal/mcp/call`）。
+- `POST /api/internal/mcp/tools-cache` 与 `POST /api/internal/mcp/hub/call` 已删除；工具目录现在存在
+  `mcp_servers.tools_cache`，由 `POST /api/admin/mcp/servers/:id/refresh-tools`（或 `POST …/test`）写入。
+- 鉴权：容器级 token（`X-Station-Token`，与其余 `/api/internal/*` 端点同一套中间件）；
+  **身份只从 token 推**，query/body 一律不许指定。
+- 审计：只剩 `mcp_policy_denied`（`details` 为 `{fde, mark, tool, reason}`）—— 旧的 `internal.mcp_servers_resolved` /
+  `internal.mcp_hub_call` / `capability_policy_denied` 已随通道退役。调用与结果进 `mcp_call_logs`，不进审计。
 
-> **issue #981 ⑤（`recordToolsCache` 的并发语义）**：`manifest` 里新增单调计数器 `tools_cache_gen`
-> （由 `to_jsonb(int)` 写入 ⇒ 存的是 **JSON 数字**，读时靠 `manifest->>'tools_cache_gen'` 取成文本；缺省视为
-> `0`）。该表达式对脏值安全：非 1..9 位十进制（手改/历史污染）一律当 `0`（+1 ⇒ `1`），不让 `::int` 在库侧
-> 抛 22P02/22003 把回填变成 500。hub 惰性回填在 `listTools` **之前**读代号，写时带脏值安全的 CAS 谓词
-> `WHERE CASE WHEN … ~ '^[0-9]{1,9}$' THEN … ELSE '0' END = $expected` 且 SET 里 +1；代号已变 ⇒ 放弃写
-> （`{written:false, reason:'stale'}`，不抛），避免旧结果覆盖新结果（先提交的赢）。
-> ⚠ **`reason:'stale'` 只出现在回填（带代号、走 CAS）路径**。本端点（runner 主动上报）**不传代号**，
-> 走**无条件写但仍 +1**（让后续回填的 CAS 正确失效），因此**永远不会返 `stale`**；条目不存在仍是 `notFound`（404）。
-> 响应体新增 `written`（仅回填落空时附 `reason`）；旧调用方只用 `slug`/`tools` 时不受影响（additive）。
+#### 4.18-4 用户面今天还带什么
 
-- 鉴权：per-container token（`X-Station-Token`，与其它 `/api/internal/*` 同一条中间件）；
-  **FDE 身份只从 token 推出**，不接受 query/body 指定 ⇒ 拿不到别人的槽值。
-- 槽值解析失败（缺 key / 解密失败 / 条目被停用）**不让 run 死**：降级成「这台 FDE 一个 MCP 都没有」
-  + `warn` 日志，run 正常继续（症状是工具消失，而不是 run 500）。
-- 审计：`internal.mcp_servers_resolved`，`details` 只有 `{servers[], slots[](名字), missing[]}`。
-
-##### `POST /api/internal/mcp/hub/call`（#946 阶段 2a，形态③ hub）
-
-上表前两个端点是「把配置（含明值）交给容器」；本端点是相反的形状：**值不出平台**，
-容器只把「调哪个 server 的哪个工具、参数是什么」交给平台，平台自己拿着凭据去调。
-设计契约见 `docs/design/mcp-integration.md` §14（调用面 / 授权判据 / 凭据载体 / 审计事件）。
-
-请求体（入参只有三样）：
-
-```jsonc
-{ "slug": "erix-search", "tool": "search", "args": { "q": "…" } }
-```
-
-响应：成功 `200 { "ok": true, "result": <MCP tools/call 的 result 原样> }`；
-失败 `4xx/5xx { "ok": false, "error": { "code": "…" } }`。
-错误只外递**错误码**（不带 `message`：上游 stderr 尾巴可能夹带东西）；两个响应都 `no-store`。
-
-| 情况 | 状态 | `error.code` |
-| --- | --- | --- |
-| 未安装 / `enabled=false` / 条目非 `published` / `kind≠mcp` / 容器身份缺 `fde_name` | `403` | `capability_policy_denied`（附 `reason`） |
-| `slug` 非法 / `tool` 缺失 | `400` | `validation_failed`（HttpError 信封，不是 `ok:false` 形状） |
-| 上游挂了 / 必填凭据缺 / 坏响应 | `502` | `mcp_unreachable` / `mcp_credential_missing` / `mcp_bad_response` |
-| 单帧超过 32 MiB（server 不吐换行）⇒ 进程被回收 | `502` | `mcp_frame_too_large` |
-| 上游超时 | `504` | `mcp_call_timeout` |
-| 崩溃重启退避窗口内 | `429` | `mcp_backoff` |
-| hub 已关闭 | `503` | `mcp_hub_closed` |
-
-- **拒绝 ⇒ 零上游请求**：判据不过就直接返回，既不 spawn 子进程也不发一帧（单测用假 server 的
-  调用计数与 hub 的 spy 计数两路分别钉住）。
-- 审计：拒 ⇒ `capability_policy_denied`（`details` 只有 `{fde, slug, tool, reason}`）；
-  走到上游 ⇒ `internal.mcp_hub_call`（`details` 只有 `{fde, slug, tool, outcome, durationMs[, code]}`）。
-  **两条都不记 `args`、不记结果正文、不记凭据值**。
-- 鉴权与同段其它端点一致（per-container Bearer token）；FDE 身份**只从 token 推出**。
-
-#### 4.18-4 用户面的差异（相对 §4.17）
-
-- `GET /api/market/items` / `GET /api/market/items/:slug` 的每项多带
-  `kind`、`exposure`、`reason`、`transport`、`secrets_ready`（bool；该条目**所有必填槽**在本 FDE 都有值）。
-- **启用闸**：`POST /api/market/items/:slug/enabled` 对 MCP 条目先解析槽位，缺必填 ⇒
-  `409 capability_secret_missing`，`details.missing = ["NAME", …]`。这条闸**每次 `enabled:true` 都查**
-  （不只在状态迁移时查）——槽值可能在启用后被删掉或 key 轮换后解不开，此时「再点一次启用」必须同样拦住。
-- **安装不落盘**：MCP 的 `install` 只写 `fde_capability_installs`，响应 `disk:"none"`（没有包可写）。
-  真正落到容器里的只有两处物化产物：`~/.erix/mcp.json`（`{version, servers[]}`，**不含值**）与
-  `~/.erix/capabilities.json` 的 `mcp` 段（只放 `name/description/exposure/tool_count`）。
+- `GET /api/market/items` / `GET /api/market/items/:slug` 的条目仍带 `exposure` / `reason` / `transport` /
+  `secrets_ready` 四个键（为了兼容），但它们是**历史形状**：技能条目的 manifest 里没有这几格，所以前三个恒为 `null`，
+  `secrets_ready` 也不再计算。列表 `budget` 只剩 `{max_enabled, enabled_now}` —— 预算里的 MCP 那条线已随通道删除。
+- **启用闸不再解析槽值**：`POST /api/market/items/:slug/enabled` 只查安装行与预算
+  （`capability_budget_exceeded`、`capability_not_found` 且 `reason:"not_installed"`）；`409 capability_secret_missing` 已删除。
+- `install` 写 `fde_capability_installs`，返回 `{changed, slug, version, enabled, files, snapshot}`（幂等命中回
+  `idempotent:true`，只有 `enabled` 变化时回 `disk:"untouched"`）。物化只产出一份产物：`~/.erix/capabilities.json`
+  （`{version:1, skills:[…]}`）；**不再写 `~/.erix/mcp.json`**。
 
 ### 4.19 管理台提示词面板（`/api/admin/prompts`，issue #596 片 A）
 
@@ -4484,11 +4413,8 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
   "seriesError": null,                          // 历史查询失败时是原因字符串，成功时是 null
   "disksError": null,                           // 磁盘那条序列查询失败的原因串（#814）；成功时 null，与 `seriesError` 各自独立
   "enabled": true,                              // 采样器到底开没开（`sampler?.enabled === true`；没有采样器 ⇒ false）
-  "capabilities": {                             // #946 3c（**additive**）：能力调用（hub 代打）的进程内计数
-    "hub": { "calls": { "ok": 3, "error": 1 },          // 成功 / 失败两桶（被拒的不算调用）
-             "byErrorClass": { "mcp_call_timeout": 1 },  // 失败按**稳定错误码**分桶（`HUB_ERRORS`）
-             "denied": { "not_installed": 2 } }          // 403 按**拒绝原因**分桶（`DENY_REASONS`）
-  }
+  // 切片 5：`capabilities` 段（旧 MCP hub 代打的能力调用进程内计数，#946 阶段 3c）已随旧 MCP 通道删除，
+  // 载荷里不再有这个键。
 }
 ```
 
@@ -4534,14 +4460,9 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
   为什么需要它而不是让前端从 `latest === null` 反推：那个形状同时兼容「采样已关闭」与「刚重启还没第一拍」
   两个相反结论（前者要去改 env + 重启，后者只要等 30s），前端分不出来 ⇒ 这句话必须由说得出它的一方说。
 
-- `capabilities`（**additive**，#946 阶段 3c）：能力调用（`POST /api/internal/mcp/hub/call` 那条路径）的
-  **进程内**计数快照（本体在 `portal/src/capability-metrics.js`，本端点只是把它原样递出去）。三点口径：
-  ① **为什么不另开 `/metrics`**：portal 今天没有 Prometheus 面，也不为一个观测需求新开公开面（对外入口只有
-  ingress 那一条路，多一个面就多一份鉴权/脱敏/暴露面的账），而本端点已经过了 `requireAdmin`；也**不引入**
-  prom-client 等新依赖。② **基数与身份**：键只有 `outcome` / 错误码 / 拒绝原因三个闭集，**绝不**含 `slug` /
-  `fde` / `fde_id`（一台新 FDE 多一条序列是基数爆炸，而这两个字段本身就是业务身份）；它们已经由审计在记。
-  ③ **形状恒确定**：没人调过 ⇒ 全 `0` 且 `byErrorClass` / `denied` 是 `{}`（不是 `null`、不是缺键），键序按字典序；
-  它是内存读数（重启归零、零 SQL、零降级分支），所以**没有**自己的 `*Error` 字段。
+- `capabilities`（**issue #1237 切片 5 已移除**）：这一格 additive 字段（#946 阶段 3c）曾是旧 MCP hub 代打能力调用的
+  进程内计数（本体在 `portal/src/capability-metrics.js`）。hub、计数模块与该字段本身已随旧通道一并退役，
+  载荷里不再有 `capabilities` 键——MCP 平台的调用改记在 `mcp_call_logs`（§4.26）。
 
 **错误语义（本端点零新错误码，所有降级分支都是 200）**：
 
@@ -5236,7 +5157,7 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 
 ### 4.25 管理台审计日志读取（`GET /api/admin/audit`，issue #964）
 
-`audit_log` 一直在被写（admin / git-credential / mcp-credentials / mcp-hub），本面是它的**只读读面**：
+`audit_log` 一直在被写（admin / git-credential / MCP 平台），本面是它的**只读读面**：
 一条 `SELECT`，零写、零审计；鉴权同其余 `/api/admin/*`（非管理员 `403`，无会话 `401`）。
 
 - **页码式分页（#1213 §1.3）**：`page` 从 1 开始（非法 ⇒ 1）、`page_size` 缺省 10 上限 100（非法 ⇒ 10）；
@@ -6773,3 +6694,59 @@ Clears `totp_secret` and `last_totp_step`, then revokes every unrevoked login se
 ### `POST /api/admin/users/:id/totp-enroll`
 
 Creates a new 20-byte TOTP seed for an existing user (replacing any previous binding), clears `last_totp_step`, and atomically revokes every unrevoked login session. Returns `{ "user": <safe user>, "totp_secret": "...", "totp_uri": "otpauth://..." }`; the seed is shown only in this response and never appears in user listings or later endpoints. A missing user returns `404 not_found`; a non-admin session returns `403 forbidden`.
+
+### 4.26 MCP 平台管理面（`/api/admin/mcp/*`，issue #1237 切片 2a-1）
+
+MCP 平台的管理台面（`docs/design/mcp-platform.md` §6 / §9）。下面每个端点都在 `handleAdminApi` 里，因此先过
+入口的 `requireAdmin`：非管理员会话在任何 handler 跑起来之前就得到 `403 forbidden`。错误走统一信封，由
+`McpPlatformError` 承载（`httpStatus` / `code` / `details`）：
+
+- 输入非法（mark/url/timeout/protocol/头名/槽名/凭据值、`:id` 形状不对）⇒ `400 validation_failed` + `details.field`；
+- 服务器 / 凭据槽 / 调用历史行不存在 ⇒ `404 not_found`（授权矩阵上是 `role_not_found` / `server_not_found`）；
+- `mark` 已被占用 ⇒ `409 mark_taken`；启用闸不满足 ⇒ `409 mcp_not_ready`（见下）。
+
+`:id` 路径参数必须是 UUID（`decodeMcpPlatformId`）：形状不对就是 `400 validation_failed`
+（`details.field='id'`），**不**交给数据库（不产生 `22P02`）。
+
+**校验规则（`portal/src/mcp-platform.js` 里的纯函数，可单独单测）**：`mark` 匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`；
+`url` 只允许 `http`/`https` 且不得带 userinfo（`user:pass@host`）；`timeout_ms` 是 `1000..300000` 的整数；
+`protocol` 取 `auto` / `2025-11-25` / `2026-07-28`；凭据 `target` 必须是合法 HTTP token（不得含 CR/LF 或控制字符），
+且不得与传输层自管头（`Host`、`Content-Length`、`Content-Type`、`Accept`、`Transfer-Encoding`、`Connection`、
+`Mcp-Session-Id`、`Mcp-Protocol-Version`、`Mcp-Method`、`Mcp-Name`）大小写不敏感地撞名；同一台服务器上同一个
+`target` 也不得声明两次（大小写不敏感）。槽名 1..64 字符，**或**匹配 mark 字符集**或**匹配
+`^[A-Za-z_][A-Za-z0-9_]*$`。`name` 非空（≤200），`description` 非空（≤500）。
+
+**凭据只写不读红线（设计契约 §11.3）**：本面的任何响应都不回凭据值——凭据列表只给 `has_value`，
+而且 `SELECT` 里**根本不读** `value_plain` 列。凭据写入的审计 `details` 就 `{slot, set}` 两个键——不含值、不含长度、
+不含哈希。
+
+| Method + path | 请求 | 响应 |
+|---|---|---|
+| `GET /api/admin/mcp/servers` | — | `200 {"items":[...]}`；每行含 `id/mark/name/description/url/protocol/timeout_ms/enabled/last_check_at/last_check_ok/last_error_code/tools_cache_at/updated_at/created_at`，外加 `tool_count`（`tools_cache` 数组长度）、`granted_role_count` 与 `history_bytes`（按 `server_id` 聚合的 `COALESCE(SUM(mcp_call_logs.bytes),0)`）。不含凭据值 |
+| `POST /api/admin/mcp/servers` | `{"mark","name","description","url","protocol?","timeout_ms?","credentials?":[{"name","target","required?","description?"}]}` | `201` + 新建服务器详情。`enabled` 恒为 `false`。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_created`（details 只记 `mark`、`name`、`url_host`（只到主机名，绝不记 userinfo/查询串）与 `credential_slots`（只有槽名）） |
+| `GET /api/admin/mcp/servers/:id` | — | `200` 服务器详情：列表字段 + `credentials:[{name,target,required,description,has_value,updated_at}]`（**只有声明与 `has_value`**）+ `tools`（缓存的 `tools_cache` 清单：`name`/`description`/`inputSchema`，issue #1237 切片 4 为管理台展示工具清单而下发；未缓存时为 `[]`）。不存在 ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id` | `{"mark","name","description","url","protocol","timeout_ms","credentials"}` 的任意子集 | `200` + 更新后的服务器详情。凭据声明按 `name` 对齐：已有槽更新 `target`/`required`/`description`，新槽插入（值 `NULL`），列表里消失的槽连同其值一起删除。**配置失效**：`url`/`protocol`/`timeout_ms` 或任一凭据声明变化 ⇒ `last_check_ok` 复位 `false`、`tools_cache` 置 `[]`、`tools_cache_at` 置 `NULL`（只改 `name`/`description`/`mark` **不**重置闸）。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_updated`，`changed` 是变化字段的**名字**列表 |
+| `DELETE /api/admin/mcp/servers/:id` | — | `200 {"id","mark","deleted":true}`。凭据与授权级联删；`mcp_call_logs` 行保留（无外键——历史靠快照仍可读）。审计 `admin.mcp_server_deleted` |
+| `POST /api/admin/mcp/servers/:id/enabled` | `{"enabled": true|false}` | `200` + 服务器详情。**启用闸**：启用要求所有 `required` 凭据槽都有值、`last_check_ok === true` **且** `tools_cache` 非空；任一不满足 ⇒ `409 mcp_not_ready`，`details.reasons` 是 `["missing_credentials","not_tested","tools_not_refreshed"]` 的子集。停用总是允许。审计 `admin.mcp_server_enabled` / `admin.mcp_server_disabled` |
+| `POST /api/admin/mcp/servers/:id/test` | — | `200 {"ok":true,"latencyMs":N,"toolCount":N}` 或 `200 {"ok":false,"latencyMs":N,"toolCount":0,"errorCode":"…"}`。**10 秒 deadline**（`CHECK_TIMEOUT_MS`）连接并跑一次 `tools/list`；写 `last_check_at`/`last_check_ok`/`last_error_code`、一条 `mcp_call_logs`（`kind='test'`，完整请求/响应原文，`bytes` = 两段 UTF-8 字节和）与审计 `admin.mcp_server_tested` `{server_id, mark, ok, error_code?}`。上游失败**不是** 500——只有服务器不存在才 `404 not_found` |
+| `POST /api/admin/mcp/servers/:id/refresh-tools` | — | `200 {"ok":true,"tools":[…],"count":N}` 或 `200 {"ok":false,"tools":[],"count":0,"errorCode":"…"}`。同样 10 秒 deadline 跑 `tools/list` 并归一化（`name` 非空、`description` 截到 1000 字符、`inputSchema` 保底为对象、上限 500 个）；成功写 `tools_cache` + `tools_cache_at`（**不动** `last_check_ok`），总是写一条 `mcp_call_logs`（`kind='tools_list'`）与审计 `admin.mcp_tools_refreshed` `{server_id, mark, tool_count}` |
+| `GET /api/admin/mcp/servers/:id/credentials` | — | `200 {"items":[{"name","target","required","description","has_value","updated_at"}]}`——**绝不含** `value_plain`。服务器不存在 ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id/credentials/:slot` | `{"value": "<1..4096 个字符>"}` | `200 {"slot","set":true}`（不含值）。`value` 为空或超长 ⇒ `400 validation_failed`（`details.field='value'`；清空用删除动词表达，不用空串）；槽不存在 ⇒ `404 not_found`。写值会重置闸。审计 `admin.mcp_credential_set`，details `{slot, set:true}` |
+| `DELETE /api/admin/mcp/servers/:id/credentials/:slot` | — | `200 {"slot","set":false}`；把 `value_plain` 置 `NULL` 并重置闸。审计 `admin.mcp_credential_cleared`，details `{slot, set:false}` |
+| `GET /api/admin/mcp/grants` | — | `200 {"roles":[{id,name,display_name,is_admin}],"servers":[{id,mark,name,enabled}],"grants":[{role_id,server_id,tools}]}`——授权矩阵数据。`tools: null` 表示「该服务器当前与未来的全部工具」（设计契约 §4） |
+| `PUT /api/admin/mcp/grants` | `{"role_id","server_id","allowed"}` | `200 {"role_id","server_id","allowed"}`。`allowed: true` ⇒ 插入（`tools = NULL`，`ON CONFLICT DO NOTHING`）；`false` ⇒ 删行。`allowed` 非布尔 ⇒ `400 validation_failed`；角色不存在 ⇒ `404 role_not_found`；服务器不存在 ⇒ `404 server_not_found`。审计 `admin.mcp_grant_updated`，details `{role_id, server_id, allowed}` |
+| `GET /api/admin/mcp/logs` | 查询串 `server`、`role`、`user`、`kind`、`outcome`、`before`、`limit` | `200 {"items":[...],"limit":N}`。`limit` 默认 50、上限 200。行含 `id/server_id/server_mark/role_id/role_name/user_id/user_login/kind/tool/outcome/error_code/duration_ms/bytes/created_at`，**不含 `request`/`response` 全文**。按 `created_at DESC, id DESC` 排序；`before` 是 `created_at` 游标（ISO 或任何可解析时间串）。`kind`/`outcome` 不在枚举内或 `before` 不可解析 ⇒ `400 validation_failed` |
+| `GET /api/admin/mcp/logs/:id` | — | `200` 完整行，含 `request` 与 `response` 原文。不存在 ⇒ `404 not_found` |
+| `POST /api/admin/mcp/servers/:id/logs/clear` | — | `200 {"deleted":N}`——只清该服务器的调用历史。审计 `admin.mcp_logs_cleared`，details `{server_id, deleted}` |
+| `POST /api/admin/mcp/logs/clear` | — | `200 {"deleted":N}`——清空全部调用历史。审计 `admin.mcp_logs_cleared`，details `{server_id: null, deleted}` |
+
+补充：
+- `POST …/test` / `POST …/refresh-tools`（切片 2a-2）：上游失败**不是** 500——返回
+  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response|mcp_credential_missing"}`；
+  只有服务器不存在才是 `404 not_found`。`tools/call` 与检查类请求**永不重试**。
+- 切片 2a-2 的内部端点是 `GET /api/internal/mcp/servers`（已换成平台的授权清单——见 §4.18-3）与
+  `POST /api/internal/mcp/call`（带授权判据的上游工具调用，§4.18-3）。
+- 旧 `/api/admin/mcp/credentials`（§4.18-2b，能力条目的平台凭据）已在**切片 5 退役**，不再存在；平台 MCP 的凭据挂在
+  服务器下，走上面的 `…/servers/:id/credentials`，路径与模型都不同。
+- 保留期（设计契约 §8）是后台职责而非端点：`purgeOldLogs` 按配置的保留天数**分批**（`batchSize` 默认 1000）
+  删除更早的 `created_at` 行，由小时级 reaper 槽位驱动。

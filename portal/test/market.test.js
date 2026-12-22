@@ -605,10 +605,10 @@ test('MK-12 预算闸：启用数上限 12，第 13 个 409；停用的安装不
       await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug });
     }
     const list = await listUserItems({ pool: h.pool, fdeId: h.fde.id });
-    // #608：预算分账——技能与 MCP 各一条线（合成一个计数器会让 12 个技能把 MCP 一起锁死）。
+    // 切片 5：旧 MCP 通道退役 ⇒ 预算只剩技能一条线（原 max_enabled_mcp / enabled_now_mcp 已删）。
     assert.deepEqual(list.budget, {
-      max_enabled: 12, enabled_now: 12, max_enabled_mcp: 12, enabled_now_mcp: 0,
-    }, '列表必须把预算回给页面（两个 kind 各一条）');
+      max_enabled: 12, enabled_now: 12,
+    }, '列表必须把预算回给页面（技能一条线）');
 
     const slug13 = 's12';
     await publishItem({ pool: h.pool, fields: { ...META(slug13), bundle: minimalBundle(slug13) } });
@@ -822,15 +822,16 @@ test('#947⑤ 并发物化被 per-FDE advisory lock 串行化：active 指向**�
   } finally { h.after(); }
 });
 
-test('MK-13 kind="mcp"：P1 可发布（无包），但 resident≠false 仍 409；安装不落盘', async () => {
+test('MK-13 kind="mcp" 已随旧 MCP 通道退役（切片 5）：发布/更新的 kind 只接受 skill', async () => {
   const h = await harness({ publish: false });
   try {
-    // ① 缺 MCP 必填字段 ⇒ 400（不是「kind 不支持」了，是「字段不全」）
+    // ① 发布 kind='mcp' ⇒ 409 capability_kind_unsupported（MCP 定义改走新平台 /api/admin/mcp/servers）
     const e0 = await expectErr(publishItem({ pool: h.pool, fields: { ...META('mcp-one'), kind: 'mcp' } }));
-    assert.equal(e0.code, 'validation_failed');
+    assert.equal(e0.code, 'capability_kind_unsupported');
+    assert.equal(e0.httpStatus, 409);
     assert.equal(h.pool.items.length, 0, '被拒的发布不该留下条目行');
 
-    // ② resident 非 false ⇒ 409 capability_kind_unsupported（形态②/③ 未实现，fail-closed）
+    // ② 不带 bundle 的 kind='mcp' 也一样 409（不再有「无包 MCP 条目」这条路径）
     const e1 = await expectErr(publishItem({
       pool: h.pool,
       fields: {
@@ -841,19 +842,13 @@ test('MK-13 kind="mcp"：P1 可发布（无包），但 resident≠false 仍 409
     assert.equal(e1.code, 'capability_kind_unsupported');
     assert.equal(e1.httpStatus, 409);
 
-    // ③ 合法 MCP 条目：发布成功、无包行、安装只落账（磁盘上不该出现 skills/<slug>）
-    const item = await publishItem({
-      pool: h.pool,
-      fields: {
-        ...META('mcp-two'), kind: 'mcp', transport: 'stdio', command: 'node', args: ['s.mjs'],
-        reason: 'tool_surface_gt_12', slots: [],
-      },
-    });
-    assert.equal(item.kind, 'mcp');
-    await setItemState({ pool: h.pool, itemId: item.id, state: 'published' });
-    const r = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'mcp-two' });
-    assert.equal(r.disk, 'none', 'MCP 没有包内容 ⇒ 安装不落盘');
-    assert.equal(fs.existsSync(h.dir('mcp-two')), false, 'MCP 条目的目录不该被创建');
+    // ③ 元数据校验层本身也只认 'skill'（updateItem 也走 validateMetadata ⇒ 改 kind='mcp' 是 400）
+    const skill = await publishItem({ pool: h.pool, fields: { ...META('skill-x'), bundle: minimalBundle('skill-x') } });
+    const e2 = await expectErr(updateItem({
+      pool: h.pool, itemId: skill.id, fields: { ...META('skill-x'), kind: 'mcp' },
+    }));
+    assert.equal(e2.code, 'validation_failed');
+    assert.equal((await updateItem({ pool: h.pool, itemId: skill.id, fields: { ...META('skill-x'), name: '技能 X' } })).kind, 'skill');
   } finally { h.after(); }
 });
 
@@ -1405,7 +1400,7 @@ test('#1213 MK-17 市场列表页码式分页：翻页不重不漏、pagination 
     const u2 = await listUserItems({ pool: h.pool, fdeId: h.fde.id, page: '2', page_size: '5' });
     assert.deepEqual(u1.pagination, { page: 1, page_size: 5, total: publishedCount, total_pages: 2 });
     assert.equal(new Set([...u1.items, ...u2.items].map((i) => i.slug)).size, publishedCount);
-    assert.deepEqual(u1.budget, { max_enabled: 12, enabled_now: 0, max_enabled_mcp: 12, enabled_now_mcp: 0 });
+    assert.deepEqual(u1.budget, { max_enabled: 12, enabled_now: 0 });
     const uoob = await listUserItems({ pool: h.pool, fdeId: h.fde.id, page: '999' });
     assert.deepEqual(uoob.items, []);
     assert.equal(uoob.pagination.total, publishedCount);

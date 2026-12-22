@@ -69,7 +69,7 @@ const FDE_USER = {
   id: 'u1', login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alice', auth_source: 'local',
 } as AuthUser;
 const ADMIN_USER = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: null, auth_source: 'local',
 } as AuthUser;
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -189,7 +189,7 @@ describe('全局路由守卫', () => {
 describe('#332 用户面无工位准入闸的守卫接线', () => {
   /** 第 ③ 类人：`role='admin'` 且 `fde_name` 为 null ⇒ 没有工位。 */
   const SEATLESS_ADMIN = {
-    id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
+    id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: null, auth_source: 'local',
   } as AuthUser;
   /** 第 ② 类人：`role='admin'` 但 `fde_name` 有值 ⇒ 有工位，必须放他进工作台。 */
   const ADMIN_WITH_SEAT = { ...SEATLESS_ADMIN, id: 'u9', login: 'root2', display_name: 'Root2', fde_name: 'root' } as AuthUser;

@@ -23,7 +23,17 @@ export interface AuthUser {
   id: string;
   login: string;
   display_name: string | null;
+  /** 兼容字段：值 = 角色名（`role_name`）。**不要拿它判管理员**——用 `is_admin`。 */
   role: string;
+  /** 切片 1（迁移 0064）：`users.role_id`（外键到 `roles`）。 */
+  role_id?: string | null;
+  /** 切片 1：角色名（`roles.name`）。 */
+  role_name?: string | null;
+  /**
+   * 切片 1：**「管理员」的唯一真相**（`roles.is_admin`）。判据一律 `=== true`：
+   * 缺键（旧后端/残缺响应）按非管理员处理，不放大权限。
+   */
+  is_admin?: boolean;
   fde_name: string | null;
   auth_source: string;
   /**

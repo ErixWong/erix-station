@@ -27,7 +27,7 @@ enableAutoUnmount(afterEach);
 
 /** 第 ③ 类人：`role='admin'` 且 `fde_name` 为 null ⇒ 没有工位。 */
 const SEATLESS_ADMIN = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: null, auth_source: 'local',
 } as AuthUser;
 /** 第 ② 类人：`role='admin'` 但 `fde_name` 有值 ⇒ 有工位，该照常挂在工作台里。 */
 const ADMIN_WITH_SEAT = {

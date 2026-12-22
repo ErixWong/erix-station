@@ -46,7 +46,7 @@
 | `PUT /api/admin/mail/settings` | ✅ | `http.js:2380` |
 | `POST /api/admin/mail/test` | ✅ | `admin.mail_test_sent` |
 | 市场：`POST/PUT items`、`publish/retire`、`secrets` | ✅ | `http.js:2618/2637/2669/2691` |
-| `PUT/DELETE /api/admin/mcp/credentials/:s/:k` | ✅ | `mcp-credentials.js:144/162` |
+| ~~`PUT/DELETE /api/admin/mcp/credentials/:s/:k`~~ | ⛔ 已退役（issue #1237 切片 5） | 旧的 `mcp-credentials.js` 已删除；平台面是 `PUT/DELETE /api/admin/mcp/servers/:id/credentials/:slot` ⇒ `admin.mcp_credential_set` / `admin.mcp_credential_cleared`（闸：`scripts/check-audit-coverage.mjs`，登记在 `portal/shared/audit-actions.js`） |
 | `PUT/DELETE /api/admin/fdes/:n/git-credential` | ✅ | `git-credential.js:269` |
 | `PUT /api/admin/tls`、`tls/rollback` | ✅ | 现网 `admin.tls_updated` 4 / `admin.tls_rolled_back` 3 |
 | `POST /api/admin/fdes/:n/provision` | ✅ | `provisioner.js:523/1008/1056` |
@@ -59,7 +59,7 @@
 | **`PUT /api/admin/fdes/:n/llm/budget`** | ❌ 零审计 | `llm.js:1457` `setFdeBudget` 无 audit；`http.js:2821` |
 | **`POST/PATCH/DELETE /api/admin/macro-templates`** | ❌ 零审计 | `macros.js` 全文无 `audit`；`http.js:1981-2000` |
 | 读他人私域：`fdes/:n/{sessions,files,dirs,ports}` | ✅ `admin.fde_*_listed` / `_read` | `admin.js:281/293` 等 |
-| 读他人私域：`GET /api/admin/llm/key-usage`、`GET /api/admin/mail/settings`、`GET /api/admin/mcp/credentials` | ❌ 不审计 | `admin.js:279` 的注释自己承认「评审已查实现有 admin GET 并未一致落实审计」 |
+| 读他人私域：`GET /api/admin/llm/key-usage`、`GET /api/admin/mail/settings` | ❌ 不审计 | `admin.js:279` 的注释自己承认「评审已查实现有 admin GET 并未一致落实审计」（这里原先点名的旧 `GET /api/admin/mcp/credentials` 已在 issue #1237 切片 5 退役） |
 | **登录失败（口令错 / TOTP 错 / 邮箱码错 / 账号停用 / 限流打满）** | ✅ 已补（片 D，PR #992） | 当时现验：`http.js:4742` 口令错只 `recordFailure` 限流计数，不写账；全仓只有 `auth.login_malformed_hash` 与 `auth.login_success`，现网 `auth.*` 里**没有**任何 `login_failed` 动作 |
 
 **根因**：没有「哪些动作必须被审计」的单一清单，也没有机械闸 ⇒ 新端点靠人记得加。上述 6 类漏掉的端点

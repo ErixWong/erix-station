@@ -39,7 +39,7 @@ const editTab = ref<EditTab>('profile');
 const deleteUserId = ref<string | null>(null);
 const returnToEditAfterDelete = ref(false);
 const editForm = reactive({
-  display_name: '', email: '', role: 'fde' as AdminUser['role'], fde_name: '',
+  display_name: '', email: '', role_id: '' as string, fde_name: '',
   // issue #1214 片 2b（迁移 0063）：per-user「**允许用口令登录**」。合取模型下它与下面两位**并列勾选**：
   // 勾选的每一项都必须通过。`=== true` 读法（缺键落在「未勾」侧，与 `totp_login_enabled` 同形）。
   password_login_enabled: false,
@@ -108,6 +108,27 @@ const internetAccessMessage = ref('');
 const editUser = computed(() =>
   admin.users.find((user) => user.id === editUserId.value) ?? null,
 );
+
+// 切片 1（迁移 0064）：角色显示名与下拉选项。
+// 行内显示用 `role_name`（真值）映射到 roles 列表的 `display_name`（拿不到就回退到名字本身）；
+// 下拉选项来自 `GET /api/admin/roles`；若当前用户的 `role_id` 不在列表里（旧后端 / 尚未拉到）
+// 就把它自己补进选项，以免表单显示空选项、保存时又把角色静静丢掉。
+function roleLabel(user: AdminUser): string {
+  const name = user.role_name ?? user.role ?? '';
+  const hit = admin.roles.find((r) => (user.role_id && r.id === user.role_id) || r.name === name);
+  if (hit) return hit.display_name || hit.name;
+  if (name) return name;
+  return user.is_admin === true ? t('admin.fde.roleAdmin') : t('admin.fde.roleFde');
+}
+const roleOptions = computed(() => {
+  const list = admin.roles.map((r) => ({ id: r.id, name: r.name, display_name: r.display_name }));
+  const cur = editUser.value;
+  if (cur && cur.role_id && !list.some((r) => r.id === cur.role_id)) {
+    const name = cur.role_name ?? cur.role ?? '';
+    list.push({ id: cur.role_id, name, display_name: name });
+  }
+  return list;
+});
 const deleteUser = computed(() =>
   admin.users.find((user) => user.id === deleteUserId.value) ?? null,
 );
@@ -421,7 +442,8 @@ function openEditModal(user: AdminUser) {
   // issue #1163：与 `totp_login_enabled` 同形（两态）。判据 `=== true`：后端恒带这一键时读出真值；
   // 缺键（旧后端）落在「未勾」那一侧，而本里程碑无人执行这一位 ⇒ 不会因猜值断网。
   editForm.internet_access_enabled = user.internet_access_enabled === true;
-  editForm.role = user.role;
+  // 切片 1（迁移 0064）：角色下拉按 `role_id` 绑定（选项来自 `GET /api/admin/roles`）。
+  editForm.role_id = user.role_id ?? '';
   editForm.fde_name = user.fde_name ?? '';
   // #828 + 工单 261214-21：回显——只认 `'zh-CN'` / `'en'` 两个真值；其余（`null` / 缺键 / 脏值）按平台默认
   // zh-CN 处理。库里 `users.locale` 自迁移 0058 起已 `NOT NULL DEFAULT 'zh-CN'`，没有「跟随浏览器」这一档。
@@ -493,7 +515,7 @@ async function saveProfile() {
       display_name: editForm.display_name.trim(),
       // 留空 ⇒ 清空（`null`）。#449 的邮箱验证码通道需要它；清空后该账号只能走 TOTP 或口令。
       email: editForm.email.trim() || null,
-      role: editForm.role,
+      role_id: editForm.role_id,
       fde_name: editForm.fde_name.trim() || null,
       // #828 + 工单 261214-21：默认语言（`'zh-CN'` / `'en'`；迁移 0058 取消「跟随浏览器」，写侧 `null` 会被 400 拒）。
       locale: editForm.locale,
@@ -940,7 +962,7 @@ function seatCell(user: AdminUser): SeatCell {
 
 onMounted(() => {
   // issue #800：这一列与列表并行拉，且**各自吞错**（load* 返回 null/字符串）：网关挂了只影响那一列。
-  void Promise.all([admin.loadUsers(), admin.loadProviders(), admin.loadGitHostOptions(), admin.loadKeyUsage()]);
+  void Promise.all([admin.loadUsers(), admin.loadProviders(), admin.loadGitHostOptions(), admin.loadKeyUsage(), admin.loadRoles()]);
 });
 
 let lifecyclePoll: ReturnType<typeof setInterval> | null = null;
@@ -1129,7 +1151,7 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="px-3 py-2.5">
                   <span class="inline-flex rounded-full border border-black/20 px-2 py-0.5 text-xs text-black/70">
-                    {{ user.role === 'admin' ? t('admin.fde.roleAdmin') : t('admin.fde.roleFde') }}
+                    {{ roleLabel(user) }}
                   </span>
                 </td>
                 <!-- #828 + 工单 261214-21：默认语言列。迁移 0058 起库里 NOT NULL，`null` / 缺键 / 脏值一律按平台默认 zh-CN 渲染（不再有「跟随浏览器」档）。 -->
@@ -1654,9 +1676,12 @@ onBeforeUnmount(() => {
           </label>
           <label class="flex flex-col gap-1 text-xs text-black/55">
             {{ t('admin.fde.colRole') }}
-            <select v-model="editForm.role" class="rounded-md border border-black/20 bg-white px-2 py-1.5 text-sm text-black">
-              <option value="fde">{{ t('admin.fde.roleFde') }}</option>
-              <option value="admin">{{ t('admin.fde.roleAdmin') }}</option>
+            <select
+              v-model="editForm.role_id"
+              data-test="edit-role"
+              class="rounded-md border border-black/20 bg-white px-2 py-1.5 text-sm text-black"
+            >
+              <option v-for="r in roleOptions" :key="r.id" :value="r.id">{{ r.display_name || r.name }}</option>
             </select>
           </label>
           <label class="flex flex-col gap-1 text-xs text-black/55">

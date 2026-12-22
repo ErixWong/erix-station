@@ -69,11 +69,26 @@
   300 000 ms) covering negotiation, handshake and the call. Timeout aborts the connection.
 - **Result shape**: normalize upstream content into `content:[{type:'text',text}]`; preserve
   `isError` and `structuredContent` when present; non-text blocks are summarized (e.g. `[image omitted]`).
-  Large results returned to the model are clipped (head 12 KiB + tail 8 KiB with a truncation marker);
-  the full original is kept in `mcp_call_logs`.
+  Results larger than 20 KiB returned to the model are clipped to head 12 KiB + tail 8 KiB plus an
+  explicit truncation marker naming the omitted byte count and pointing at the call history; a
+  `structuredContent` whose serialized form exceeds 8 KiB is omitted and replaced by a one-line
+  omission note. `mcp_call_logs` keeps the **full original** request/response text (never silently
+  truncated), and `bytes` is the UTF-8 byte length of request + response.
+- **Credential redaction**: a credential value that the upstream echoes back is replaced with `***`
+  before it leaves the platform runtime — in the normalized result (`content[].text` and
+  `structuredContent`), in mapped error messages, and in the `request` / `response` text written to
+  `mcp_call_logs`. Redaction happens platform-side (longest value first) and covers both the literal
+  value and its JSON-escaped form (a value holding `"` / `\` / newline shows up escaped in the upstream
+  JSON body); the structured deep-redaction also rewrites object **keys** and has no depth cut-off
+  (cycles are guarded by a `WeakSet`), so the value reaches neither the model nor the admin UI nor
+  the history row.
 - **URL policy**: only `http` / `https`; URLs with `userinfo` are rejected. No host allowlist: the URL
   is configured by an administrator and trusted as configured. Redirects are re-validated per hop and
-  injected credential headers are dropped when the origin changes.
+  injected credential headers, `authorization` / `proxy-authorization` and the session header
+  `mcp-session-id` are dropped when the origin changes. (Implementation: the client fetches
+  with `redirect: 'manual'` and follows hops itself — checking the target URL on every hop, refusing
+  past the hop limit, and stripping the injected credential header names from the next request when
+  the origin changes.)
 - **Header policy**: credential header names must be valid HTTP tokens and must not collide
   (case-insensitively) with transport-managed headers (`Host`, `Content-Length`, `Content-Type`,
   `Accept`, `Transfer-Encoding`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Mcp-Method`,
@@ -177,7 +192,18 @@ audited, echoed in errors, or materialized into an FDE container.
 
 **Config invalidation.** Changing `url`, `protocol`, `timeout_ms` or any credential slot value
 resets `last_check_ok = false`, `tools_cache = '[]'`, `tools_cache_at = NULL`; the server must be
-tested and refreshed again before it can be enabled.
+tested and refreshed again before it can be enabled. Those same writes also bump
+`mcp_servers.config_version` (migration `0066`). `testServer` / `refreshTools` read it before the
+network call and check it with an **atomic** CAS on **both** the success and the failure branch (the
+check, the `mcp_call_logs` write and the audit row all share one transaction): writes use a row-locking
+`UPDATE ... WHERE id = $1 AND config_version = $n`, while the failed-refresh branch locks the row
+with `SELECT config_version ... FOR UPDATE` inside the transaction and compares under that lock (it
+writes no cache and no gate). The row lock serialises "compare → write log → commit" against config
+updates (`updateServer` / `setCredentialValue` / `clearCredentialValue`), so no config change can slip
+in between the comparison and the log write. A mismatch means the config changed while the operation
+was running, so the stale result (old `last_check_ok` / `last_error_code` / `tools_cache`, or a stale
+error) is discarded — only an `mcp_config_changed` log row is recorded — and the call answers
+`mcp_config_changed`.
 
 ---
 
@@ -243,7 +269,11 @@ remote MCP server (anywhere)
 - Every call re-checks authorization in the platform; disabling a server or revoking a grant takes
   effect on the next call (an already-running run may still show the old catalog).
 - Errors: `mcp_unreachable`, `mcp_call_timeout`, `mcp_bad_response`, `mcp_credential_missing`,
-  `mcp_policy_denied`, `mcp_disabled`, `mcp_not_ready`, `mcp_tool_unknown`.
+  `mcp_policy_denied`, `mcp_disabled`, `mcp_not_ready`, `mcp_tool_unknown`; `test` / `refresh-tools`
+  additionally answer `mcp_config_changed` when the config was edited mid-flight (§3).
+- A policy denial stays fail-closed even when the audit write itself fails: the call is still denied
+  with zero upstream requests and the same response shape, but the body carries `auditFailed: true`
+  and a `warn` line (no args, no credential values) is logged. Nothing turns a 403 into a 500.
 
 ---
 
@@ -305,8 +335,12 @@ All pages require `is_admin`; every write is audited.
 | | `audit_log` | `mcp_call_logs` |
 |---|---|---|
 | Records | admin config changes (server create/update/delete, credential set/delete with `{slot,set}`, grant toggles, history cleanup counts) + policy denials | every upstream interaction: `call`, `tools_list`, `test` |
-| Content | metadata only; **no args, no results, no credential values** | full original request/response text (admin-only) |
+| Content | metadata only; **no args, no results, no credential values** | full original request/response text (admin-only), credential values echoed by the upstream replaced with `***` |
 | Lifecycle | long-lived | manual cleanup + automatic retention |
+
+Notes: the history text is stored as-is — no silent truncation; `bytes` is the UTF-8 byte length of
+`request` + `response`. Model-facing clipping (§2) applies only to what the model sees. A policy-denial
+audit write that fails still leaves the call denied, flagged with `auditFailed: true` plus a `warn` log.
 
 ---
 
@@ -371,6 +405,19 @@ Retired together with this design:
 
 `capability_*` tables stay for the skill market; legacy `kind='mcp'` rows are retired/inert.
 
+**Implementation note (issue #1237 slice 5, landed)**:
+
+- the retirement itself is the data-only migration `deploy/migrations/0065-retire-legacy-mcp.sql`
+  (`DELETE FROM capability_items WHERE kind = 'mcp'`, irreversible; it cascades to `capability_params` /
+  `capability_param_values` / `capability_files` / `fde_capability_installs`). The frozen `schema.sql` baseline is untouched;
+- `portal/src/mcp-hub.js`, `portal/src/mcp-credentials.js`, `portal/src/capability-metrics.js` and their tests are deleted;
+  `kind:'mcp'` is `409 capability_kind_unsupported` again (portal.md §4.18), and so are the audit actions
+  `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked` / `internal.mcp_servers_resolved` /
+  `internal.mcp_hub_call` / `capability_policy_denied`;
+- the admin surface also carries `GET /api/admin/mcp/logs/:id` (full request/response text of one row) and
+  `GET /api/admin/mcp/servers/:id` returns the cached `tools` list (portal.md §4.26);
+- retention of `mcp_call_logs` is the background duty `purgeOldLogs` (batched, driven by the hourly reaper slot), not an endpoint.
+
 ---
 
 ## 11. Security red lines
@@ -378,9 +425,11 @@ Retired together with this design:
 1. Container token → FDE → user → role; the body never supplies identity.
 2. Deny ⇒ 403 + audit + zero upstream requests.
 3. Credentials never leave the platform DB/runtime: no values in materialized files, logs, audit,
-   error messages or responses; write-only API returns only `has_value`.
-4. Only `http`/`https` URLs; no userinfo; redirects re-validated per hop with injected headers
-   dropped across origins; reserved headers and CRLF rejected.
+   error messages or responses; write-only API returns only `has_value`; a value echoed back by the
+   upstream is redacted to `***` in results, errors and call-history text.
+4. Only `http`/`https` URLs; no userinfo; redirects re-validated per hop with injected headers and
+   `mcp-session-id` dropped across origins (`redirect: 'manual'`, hops followed by the client);
+   reserved headers and CRLF rejected.
 5. Admin UI and APIs require `is_admin`; `is_admin` alone grants no MCP consumption.
 6. No runtime approval flow; fail-closed via grants, enable gate and server disable.
 

@@ -46,7 +46,7 @@ That last line is the central evidence of this document: **these families are si
 | `PUT /api/admin/mail/settings` | ✅ | `http.js:2380` |
 | `POST /api/admin/mail/test` | ✅ | `admin.mail_test_sent` |
 | Market: `POST/PUT items`, `publish/retire`, `secrets` | ✅ | `http.js:2618/2637/2669/2691` |
-| `PUT/DELETE /api/admin/mcp/credentials/:s/:k` | ✅ | `mcp-credentials.js:144/162` |
+| ~~`PUT/DELETE /api/admin/mcp/credentials/:s/:k`~~ | ⛔ retired (issue #1237 slice 5) | the legacy `mcp-credentials.js` is gone; the platform surface is `PUT/DELETE /api/admin/mcp/servers/:id/credentials/:slot` ⇒ `admin.mcp_credential_set` / `admin.mcp_credential_cleared` (gate: `scripts/check-audit-coverage.mjs`, registered in `portal/shared/audit-actions.js`) |
 | `PUT/DELETE /api/admin/fdes/:n/git-credential` | ✅ | `git-credential.js:269` |
 | `PUT /api/admin/tls`, `tls/rollback` | ✅ | production `admin.tls_updated` 4 / `admin.tls_rolled_back` 3 |
 | `POST /api/admin/fdes/:n/provision` | ✅ | `provisioner.js:523/1008/1056` |
@@ -59,7 +59,7 @@ That last line is the central evidence of this document: **these families are si
 | **`PUT /api/admin/fdes/:n/llm/budget`** | ❌ zero audit | `llm.js:1457` `setFdeBudget` no audit; `http.js:2821` |
 | **`POST/PATCH/DELETE /api/admin/macro-templates`** | ❌ zero audit | `macros.js` has no `audit` anywhere; `http.js:1981-2000` |
 | Reading someone else's private area: `fdes/:n/{sessions,files,dirs,ports}` | ✅ `admin.fde_*_listed` / `_read` | `admin.js:281/293` etc. |
-| Reading someone else's private area: `GET /api/admin/llm/key-usage`, `GET /api/admin/mail/settings`, `GET /api/admin/mcp/credentials` | ❌ not audited | the comment at `admin.js:279` itself admits that "a review already found that existing admin GET routes do not apply auditing consistently" |
+| Reading someone else's private area: `GET /api/admin/llm/key-usage`, `GET /api/admin/mail/settings` | ❌ not audited | the comment at `admin.js:279` itself admits that "a review already found that existing admin GET routes do not apply auditing consistently" (the legacy `GET /api/admin/mcp/credentials` named here was retired in issue #1237 slice 5) |
 | **Login failure (wrong password / wrong TOTP / wrong email code / account disabled / rate limit exhausted)** | ✅ added (slice D, PR #992) | verified live at the time: `http.js:4742` on a wrong password only does `recordFailure` rate-limit counting, does not write the ledger; the whole repo has only `auth.login_malformed_hash` and `auth.login_success`, and in production `auth.*` there is **no** `login_failed` action |
 
 **Root cause**: there is no single list of "which actions must be audited" and no mechanical gate ⇒ new endpoints rely on someone remembering to add it. The 6 families of missed endpoints above

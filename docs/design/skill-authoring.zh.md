@@ -3,7 +3,9 @@
 > **语言：** [English](skill-authoring.md) · 简体中文
 
 > 给**发布技能的人**（管理员）与**写技能代码的人**（含 agent）看。契约来源：
-> [`capability-market.md`](capability-market.md) §3（包规范/校验）、[`mcp-integration.md`](mcp-integration.md) §4（配置槽、红色形状）。
+> [`capability-market.md`](capability-market.md) §3（包规范/校验）、portal.md §4.18-2（配置槽，只写不读）。
+> ⚠ 旧 MCP 通道（市场的 `kind='mcp'` 条目、`transport`/`reason`/`exposure` 字段、`secret` 槽）已在 issue #1237 切片 5 退役 ——
+> 那之后技能槽只允许 `inject:'context'`；见 [`mcp-platform.md`](mcp-platform.md)。
 > 本文只写「怎么写一个能被市场收下、能被模型正确调用」的包；发布/安装的产品面见前两份。
 
 ---
@@ -168,9 +170,9 @@ export async function web_search(input, context) {
 | `listen(` / `createServer(` | 监听端口 ⇒ 绕过 ingress，且没人回收 |
 | `node-pty` / `pty.spawn` | PTY 会话属于形态②③ |
 | 写包外持久目录（`~/.erix/`、`/var/`、`/docker/` 出现在写调用参数里） | 状态该由平台持有 |
-| 声明常驻（`is_resident` / `resident: true`） | 见 `mcp-integration.md` §2 的形态表 |
+| 声明常驻（`is_resident` / `resident: true`） | 旧 MCP 通道已退役（issue #1237 切片 5）—— MCP 服务器在 [`mcp-platform.md`](mcp-platform.md) 配置，不再通过市场发布 |
 
-需要以上任何一条 ⇒ 这个能力应该做成 **MCP**（并选一条准入理由）。
+需要以上任何一条 ⇒ 这个能力应该做成 MCP 平台的 **MCP** 服务器（见 [`mcp-platform.md`](mcp-platform.md)；市场耦合的 `kind='mcp'` 旧通道已退役）。
 
 ---
 
