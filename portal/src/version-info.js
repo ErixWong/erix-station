@@ -23,6 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { readBuildInfo, UNKNOWN } from './build-info.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -209,7 +210,11 @@ export function healthVersionBlock(read = readStationVersion) {
 export const FDE_VERSION_SQL = `
   SELECT fde_name, agent_version, image, created_at, rotated_at, last_heartbeat, revoked_at
     FROM containers
-   ORDER BY fde_name`;
+   ORDER BY fde_name, id
+   LIMIT $1 OFFSET $2`;
+
+/** 同 WHERE 的总数查询（#1213 §1.3：`total` 取与主查询同 WHERE 的 `COUNT(*)`）。 */
+export const FDE_VERSION_COUNT_SQL = 'SELECT COUNT(*)::int AS total FROM containers';
 
 /** 一行 containers → 面板项。脏形状（缺列 / 非字符串版本）不猜：**整行不丢，版本落 `unknown`**。 */
 export function normalizeFdeRow(row) {
@@ -271,16 +276,26 @@ export function provenanceForValue(value, source) {
 
 /**
  * 管理台「关于」面板的三段（判据 C）。
- * @param {{pool: object, readVersion?: () => object, log?: {warn?: (m: string) => void}}} opts
+ * @param {{pool: object, readVersion?: () => object, log?: {warn?: (m: string) => void}, page?: unknown, page_size?: unknown}} opts
  */
-export async function aboutPanel({ pool, readVersion = readStationVersion, log = console }) {
+export async function aboutPanel({ pool, readVersion = readStationVersion, log = console, page, page_size }) {
   const v = readVersion();
-  let fdes = [];
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(page_size);
+  let items = [];
   let fdesPresent = false;
+  let pagination = paginationOf({ page: safePage, pageSize: safePageSize, total: 0 });
   try {
-    const res = await pool.query(FDE_VERSION_SQL);
-    fdesPresent = Array.isArray(res?.rows);
-    fdes = (fdesPresent ? res.rows : []).map((row) => normalizeFdeRow(row));
+    // #1213 / §1.3 页码式：先同 WHERE 的 COUNT(*)，越界页直接短路（不跑主查询）。
+    const countRes = await pool.query(FDE_VERSION_COUNT_SQL);
+    fdesPresent = Array.isArray(countRes?.rows);
+    const total = Number(countRes?.rows?.[0]?.total) || 0;
+    pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+    if (pagination.total_pages !== 0 && safePage <= pagination.total_pages) {
+      const res = await pool.query(FDE_VERSION_SQL, [safePageSize, (safePage - 1) * safePageSize]);
+      fdesPresent = Array.isArray(res?.rows);
+      items = (fdesPresent ? res.rows : []).map((row) => normalizeFdeRow(row));
+    }
   } catch (err) {
     // 读不到 ≠ 「一台 FDE 都没有」（#350 同口径）：`fdesPresent:false` 让页面说「读不到」而不是「空」。
     fdesPresent = false;
@@ -308,7 +323,9 @@ export async function aboutPanel({ pool, readVersion = readStationVersion, log =
     // 顶层布尔的先例就在同一层：`fdesPresent`。值**只由 `isLocalBuild(v)` 推**：不读 env、
     // 也不许前端自己猜（前端猜版本号是本单一贯要消灭的形状）。
     localBuild: isLocalBuild(v),
-    fdes,
+    // #1213：每台 FDE 列表改成页码式（`items` + `pagination`），其余段形状不变。
+    items,
+    pagination,
     fdesPresent,
     provenance: {
       // **由实际来源推导**（`readStationVersion()` 返回的 `source`），不是常量：写死 `'build-info.json'`
