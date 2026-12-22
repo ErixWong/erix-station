@@ -916,4 +916,62 @@ describe('#1213 管理市场分页', () => {
     await flushPromises();
     expect(calls.at(-1)!.url).toBe(`${ADMIN_MARKET_ITEMS_PATH}?state=published&page=1&page_size=10`);
   });
+
+  it('切 page_size 到 20 ⇒ 请求带新的 page_size 且 page=1', async () => {
+    const { wrapper, calls } = await mountWith((call) => {
+      if (call.method !== 'GET') return undefined;
+      if (!call.url.startsWith(ADMIN_MARKET_ITEMS_PATH)) return undefined;
+      const u = new URL(call.url, 'http://x');
+      const page = Number(u.searchParams.get('page') ?? 1);
+      const pageSize = Number(u.searchParams.get('page_size') ?? 10);
+      return json(200, {
+        items: [item(`row-${page}`, { state: 'draft' })],
+        pagination: { page, page_size: pageSize, total: 30, total_pages: Math.ceil(30 / pageSize) },
+      });
+    });
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(calls.at(-1)!.url).toBe(`${ADMIN_MARKET_ITEMS_PATH}?page=2&page_size=10`);
+
+    await wrapper.get('[data-test="pagination-size"]').setValue('20');
+    await flushPromises();
+    expect(calls.at(-1)!.url).toBe(`${ADMIN_MARKET_ITEMS_PATH}?page=1&page_size=20`);
+  });
+
+  it('数据缩水后页码越界（page=3 而 total_pages 变 2、total=15）⇒ 自动夹到末页重拉，不显示全局空态', async () => {
+    let shrunk = false;
+    const { wrapper, calls } = await mountWith((call) => {
+      if (call.method !== 'GET') return undefined;
+      if (!call.url.startsWith(ADMIN_MARKET_ITEMS_PATH)) return undefined;
+      const u = new URL(call.url, 'http://x');
+      const page = Number(u.searchParams.get('page') ?? 1);
+      if (!shrunk) {
+        return json(200, {
+          items: [item(`row-${page}`, { state: 'draft' })],
+          pagination: { page, page_size: 10, total: 25, total_pages: 3 },
+        });
+      }
+      if (page > 2) {
+        return json(200, {
+          items: [],
+          pagination: { page, page_size: 10, total: 15, total_pages: 2 },
+        });
+      }
+      return json(200, {
+        items: [item('row-page-2', { state: 'draft' })],
+        pagination: { page, page_size: 10, total: 15, total_pages: 2 },
+      });
+    });
+
+    shrunk = true;
+    await wrapper.get('[data-test="pagination-page-3"]').trigger('click');
+    await flushPromises();
+    await flushPromises();
+
+    expect(calls.map((c) => c.url)).toContain(`${ADMIN_MARKET_ITEMS_PATH}?page=3&page_size=10`);
+    expect(calls.at(-1)!.url).toBe(`${ADMIN_MARKET_ITEMS_PATH}?page=2&page_size=10`);
+    expect(wrapper.find('[data-test="market-empty"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="market-row-row-page-2"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="pagination-page-2"]').attributes('aria-current')).toBe('page');
+  });
 });

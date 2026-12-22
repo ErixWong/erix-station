@@ -12,7 +12,7 @@ import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { renderMarkdown } from '../lib/markdown';
 import Pagination from '../components/Pagination.vue';
-import { normalizePagination } from '../lib/pagination';
+import { clampPageOf, normalizePagination } from '../lib/pagination';
 import {
   MARKET_ITEMS_PATH,
   bytesText,
@@ -49,7 +49,7 @@ const total = ref(0);
 const totalPages = ref(0);
 let loadSeq = 0;
 
-async function load(): Promise<void> {
+async function load(allowClamp = true): Promise<void> {
   const seq = ++loadSeq;
   const wantPage = page.value;
   const wantSize = pageSize.value;
@@ -66,6 +66,12 @@ async function load(): Promise<void> {
     pageSize.value = p.page_size;
     total.value = p.total;
     totalPages.value = p.total_pages;
+    const clampTo = clampPageOf(p);
+    if (allowClamp && clampTo !== null) {
+      // 数据缩水后页码越界：夹到末页并重拉一次（只重拉一次，防循环），不显示全局空态。
+      page.value = clampTo;
+      return load(false);
+    }
   } catch (e) {
     if (seq !== loadSeq) return;
     items.value = [];

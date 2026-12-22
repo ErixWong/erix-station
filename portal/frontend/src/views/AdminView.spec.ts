@@ -238,6 +238,84 @@ describe('#1213 git hosts 页码式分页与下拉 options', () => {
       users.wrapper.unmount();
     }
   });
+
+  it('切 page_size 到 20 ⇒ 请求带新的 page_size 且 page=1', async () => {
+    const { wrapper, fetchFn } = await mountAdmin('/admin/repos', (url) => {
+      if (url.startsWith('/api/admin/git-hosts?')) {
+        const u = new URL(url, 'http://x');
+        const page = Number(u.searchParams.get('page') ?? 1);
+        const pageSize = Number(u.searchParams.get('page_size') ?? 10);
+        return jsonResponse(200, {
+          items: [{
+            id: 'gh1', name: 'host-name', provider: 'gitea', base_url: 'https://g.example.com',
+            admin_key: null, admin_key_configured: false, mode: 'minted', enabled: true,
+          }],
+          pagination: { page, page_size: pageSize, total: 30, total_pages: Math.ceil(30 / pageSize) },
+        });
+      }
+      return undefined;
+    });
+    try {
+      const listCalls = () => fetchFn.mock.calls
+        .map(([u]) => String(u)).filter((u) => u.startsWith('/api/admin/git-hosts?'));
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+      await flushPromises();
+      expect(listCalls().at(-1)).toBe('/api/admin/git-hosts?page=2&page_size=10');
+
+      await wrapper.get('[data-test="pagination-size"]').setValue('20');
+      await flushPromises();
+      expect(listCalls().at(-1)).toBe('/api/admin/git-hosts?page=1&page_size=20');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('数据缩水后页码越界（page=3 而 total_pages 变 2、total=15）⇒ 自动夹到末页重拉，不显示全局空态', async () => {
+    let shrunk = false;
+    const { wrapper, fetchFn } = await mountAdmin('/admin/repos', (url) => {
+      if (url.startsWith('/api/admin/git-hosts?')) {
+        const u = new URL(url, 'http://x');
+        const page = Number(u.searchParams.get('page') ?? 1);
+        const host = (name: string) => ({
+          id: `gh-${name}`, name, provider: 'gitea', base_url: 'https://g.example.com',
+          admin_key: null, admin_key_configured: false, mode: 'minted', enabled: true,
+        });
+        if (!shrunk) {
+          return jsonResponse(200, {
+            items: [host(`host-${page}`)],
+            pagination: { page, page_size: 10, total: 25, total_pages: 3 },
+          });
+        }
+        if (page > 2) {
+          return jsonResponse(200, {
+            items: [],
+            pagination: { page, page_size: 10, total: 15, total_pages: 2 },
+          });
+        }
+        return jsonResponse(200, {
+          items: [host('host-page-2')],
+          pagination: { page, page_size: 10, total: 15, total_pages: 2 },
+        });
+      }
+      return undefined;
+    });
+    try {
+      const listCalls = () => fetchFn.mock.calls
+        .map(([u]) => String(u)).filter((u) => u.startsWith('/api/admin/git-hosts?'));
+      shrunk = true;
+      await wrapper.get('[data-test="pagination-page-3"]').trigger('click');
+      await flushPromises();
+      await flushPromises();
+
+      expect(listCalls()).toContain('/api/admin/git-hosts?page=3&page_size=10');
+      expect(listCalls().at(-1)).toBe('/api/admin/git-hosts?page=2&page_size=10');
+      expect(wrapper.text()).not.toContain(String(i18n.global.t('admin.repos.empty')));
+      expect(wrapper.text()).toContain('host-page-2');
+      expect(wrapper.get('[data-test="pagination-page-2"]').attributes('aria-current')).toBe('page');
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });
 
 describe('AdminReposView · Git host registry', () => {

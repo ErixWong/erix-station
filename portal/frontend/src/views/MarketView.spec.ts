@@ -575,4 +575,70 @@ describe('#1213 市场用户面分页', () => {
     expect(wrapper.find('[data-test="market-card-s-11"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="market-card-s-00"]').exists()).toBe(false);
   });
+
+  it('切 page_size 到 20 ⇒ 请求带新的 page_size 且 page=1', async () => {
+    const calls = stubFetch((call) => {
+      if (call.method === 'GET' && isListUrl(call.url)) {
+        const u = new URL(call.url, 'http://x');
+        const page = Number(u.searchParams.get('page') ?? 1);
+        const pageSize = Number(u.searchParams.get('page_size') ?? 10);
+        return json(200, {
+          items: [{ ...freshItem(), slug: `p-${page}` }],
+          pagination: { page, page_size: pageSize, total: 30, total_pages: Math.ceil(30 / pageSize) },
+          budget: { max_enabled: 12, enabled_now: 0 },
+        });
+      }
+      return undefined;
+    });
+    const wrapper = mount(MarketView, { global: { plugins: [i18n, makeRouter()] } });
+    await flushPromises();
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(calls.at(-1)!.url).toBe(`${MARKET_ITEMS_PATH}?page=2&page_size=10`);
+
+    await wrapper.get('[data-test="pagination-size"]').setValue('20');
+    await flushPromises();
+    expect(calls.at(-1)!.url).toBe(`${MARKET_ITEMS_PATH}?page=1&page_size=20`);
+  });
+
+  it('数据缩水后页码越界（page=3 而 total_pages 变 2、total=15）⇒ 自动夹到末页重拉，不显示全局空态', async () => {
+    let shrunk = false;
+    const calls = stubFetch((call) => {
+      if (call.method !== 'GET' || !isListUrl(call.url)) return undefined;
+      const u = new URL(call.url, 'http://x');
+      const page = Number(u.searchParams.get('page') ?? 1);
+      if (!shrunk) {
+        return json(200, {
+          items: [{ ...freshItem(), slug: `p-${page}` }],
+          pagination: { page, page_size: 10, total: 25, total_pages: 3 },
+          budget: { max_enabled: 12, enabled_now: 0 },
+        });
+      }
+      if (page > 2) {
+        return json(200, {
+          items: [],
+          pagination: { page, page_size: 10, total: 15, total_pages: 2 },
+          budget: { max_enabled: 12, enabled_now: 0 },
+        });
+      }
+      return json(200, {
+        items: [{ ...freshItem(), slug: 'p-page-2' }],
+        pagination: { page, page_size: 10, total: 15, total_pages: 2 },
+        budget: { max_enabled: 12, enabled_now: 0 },
+      });
+    });
+    const wrapper = mount(MarketView, { global: { plugins: [i18n, makeRouter()] } });
+    await flushPromises();
+
+    shrunk = true;
+    await wrapper.get('[data-test="pagination-page-3"]').trigger('click');
+    await flushPromises();
+    await flushPromises();
+
+    expect(calls.map((c) => c.url)).toContain(`${MARKET_ITEMS_PATH}?page=3&page_size=10`);
+    expect(calls.at(-1)!.url).toBe(`${MARKET_ITEMS_PATH}?page=2&page_size=10`);
+    expect(wrapper.find('[data-test="market-empty"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="market-card-p-page-2"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="pagination-page-2"]').attributes('aria-current')).toBe('page');
+  });
 });

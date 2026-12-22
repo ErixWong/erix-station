@@ -263,6 +263,44 @@ describe('UserLlmPane · LLM 配置表单', () => {
     expect(wrapper.text()).not.toContain('ghp-secret-value');
     expect(wrapper.text()).toContain('凭据已保存，FDE 账号已启用。');
   });
+
+  it('awaiting_credential 时 git host 选项为空 / 失败 ⇒ 显示错误与重试，不静默隐藏凭据表单（#1213 评审返修）', async () => {
+    const AWAITING = {
+      ...FDE_USER, status: 'awaiting_credential', git_host_id: 'gh1',
+    } as unknown as AdminUser;
+    const fetchFn = fetchMock((url) => (url === '/api/admin/fdes/alice/llm'
+      ? jsonResponse(200, GET_CONFIG)
+      : undefined));
+    vi.stubGlobal('fetch', fetchFn);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const wrapper = mount(UserLlmPane, {
+      props: { user: AWAITING, providers: PROVIDERS, gitHosts: [] },
+      global: { plugins: [pinia, i18n] },
+    });
+    await flushPromises();
+
+    // 选项为空：不得静默隐藏凭据表单 ⇒ 显示错误 + 重试。
+    expect(wrapper.find('[data-test="git-credential-form"]').exists()).toBe(false);
+    const missing = wrapper.find('[data-test="git-credential-git-hosts-error"]');
+    expect(missing.exists()).toBe(true);
+    expect(missing.text()).toContain(String(i18n.global.t('admin.repos.credentialGitHostMissing')));
+    await wrapper.get('[data-test="retry-git-hosts"]').trigger('click');
+    expect(wrapper.emitted('retry-git-hosts')).toHaveLength(1);
+
+    // 加载中 ⇒ 显示 loading，不报错。
+    await wrapper.setProps({ gitHostsLoading: true, gitHostsError: null });
+    expect(wrapper.find('[data-test="git-credential-git-hosts-loading"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="git-credential-git-hosts-error"]').exists()).toBe(false);
+
+    // 加载失败 ⇒ 错误原文 + 重试按钮。
+    await wrapper.setProps({ gitHostsLoading: false, gitHostsError: '服务不可达' });
+    const errBox = wrapper.find('[data-test="git-credential-git-hosts-error"]');
+    expect(errBox.exists()).toBe(true);
+    expect(errBox.text()).toContain('服务不可达');
+    expect(errBox.find('[data-test="retry-git-hosts"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="git-credential-form"]').exists()).toBe(false);
+  });
 });
 
 // issue #101 P3：切 English 的双向断言（zh 基线断言在上面各用例中逐字未改）。

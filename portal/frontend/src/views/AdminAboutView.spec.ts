@@ -554,4 +554,73 @@ describe('#1213 关于面板 FDE 列表页码式分页', () => {
     expect(fresh.pagination).toEqual({ page: 2, page_size: 5, total: 7, total_pages: 2 });
     expect(normalizeVersionInfo({ fdes: [{ name: 'b' }], fdesPresent: true }).fdes).toHaveLength(1);
   });
+
+  it('切 page_size 到 20 ⇒ 请求带新的 page_size 且 page=1', async () => {
+    const urls: string[] = [];
+    const { wrapper } = await openAbout((url) => {
+      if (!url.startsWith(VERSION_PATH)) return undefined;
+      urls.push(url);
+      const u = new URL(url, 'http://x');
+      const page = Number(u.searchParams.get('page') ?? 1);
+      const pageSize = Number(u.searchParams.get('page_size') ?? 10);
+      return jsonResponse(200, {
+        ...ABOUT,
+        items: ABOUT.items.slice(0, pageSize),
+        pagination: { page, page_size: pageSize, total: 30, total_pages: Math.ceil(30 / pageSize) },
+      });
+    });
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(urls.at(-1)).toBe(`${VERSION_PATH}?page=2&page_size=10`);
+
+    await wrapper.get('[data-test="pagination-size"]').setValue('20');
+    await flushPromises();
+    expect(urls.at(-1)).toBe(`${VERSION_PATH}?page=1&page_size=20`);
+  });
+
+  it('数据缩水后页码越界（page=3 而 total_pages 变 2、total=15）⇒ 自动夹到末页重拉，不显示全局空态', async () => {
+    const urls: string[] = [];
+    let shrunk = false;
+    const row = (name: string) => ({
+      name, agentVersion: '0.910.1', image: 'unknown', provisionedAt: null, lastHeartbeatAt: null,
+      revoked: false, versionSource: 'containers.agent_version', snapshot: 'provision',
+    });
+    const { wrapper } = await openAbout((url) => {
+      if (!url.startsWith(VERSION_PATH)) return undefined;
+      urls.push(url);
+      const u = new URL(url, 'http://x');
+      const page = Number(u.searchParams.get('page') ?? 1);
+      if (!shrunk) {
+        return jsonResponse(200, {
+          ...ABOUT,
+          items: [row(`fde-${page}-a`)],
+          pagination: { page, page_size: 10, total: 25, total_pages: 3 },
+        });
+      }
+      if (page > 2) {
+        // 数据缩水：请求的第 3 页已越界，后端按契约回空 items + 较小的 total_pages。
+        return jsonResponse(200, {
+          ...ABOUT,
+          items: [],
+          pagination: { page, page_size: 10, total: 15, total_pages: 2 },
+        });
+      }
+      return jsonResponse(200, {
+        ...ABOUT,
+        items: [row('fde-page-2-a')],
+        pagination: { page, page_size: 10, total: 15, total_pages: 2 },
+      });
+    });
+
+    shrunk = true;
+    await wrapper.get('[data-test="pagination-page-3"]').trigger('click');
+    await flushPromises();
+    await flushPromises();
+
+    expect(urls).toContain(`${VERSION_PATH}?page=3&page_size=10`);
+    expect(urls.at(-1)).toBe(`${VERSION_PATH}?page=2&page_size=10`);
+    expect(wrapper.find('[data-test="fdes-empty"]').exists()).toBe(false);
+    expect(wrapper.findAll('[data-test="fde-item"]')).toHaveLength(1);
+    expect(wrapper.get('[data-test="pagination-page-2"]').attributes('aria-current')).toBe('page');
+  });
 });

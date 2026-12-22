@@ -380,8 +380,11 @@ export const useAdminStore = defineStore('admin', {
     gitHostsTotal: 0,
     gitHostsTotalPages: 0,
     gitHostsReqSeq: 0,
+    // issue #1213 评审返修：分页器 loading 走 store（旧写法固定 false ⇒ 翻页时页码条还能连点）。
+    gitHostsLoading: false,
     gitHostOptions: [] as GitHostOption[],
     gitHostOptionsLoaded: false,
+    gitHostOptionsLoading: false,
     gitHostOptionsErr: null as string | null,
     providersLoaded: false, // 「加载中…」空态用（旧 #providerList 初始文案）
     usersLoaded: false,
@@ -429,6 +432,9 @@ export const useAdminStore = defineStore('admin', {
     versionInfoLoaded: false,
     versionInfoLoading: false,
     versionInfoErr: null as string | null,
+    // issue #1213 评审返修：**请求代次**（同 usersReqSeq）。乱序响应（旧页晚到）不许覆盖新页的
+    // 数据 / 页码，过期的失败也不许写错误、不许提前关 loading。
+    versionInfoReqSeq: 0,
     // issue #650：宿主资源快照（§4.20）。与版本三格同构：`…Loaded` 与 `…Metrics` 分开
     // （「还没请求」≠「服务端说没有这一拍」）。轮询**覆盖上一份**而不追历史：本页只要最新一拍
     // 与当前区间的分桶结果，历史真相在库里。
@@ -572,18 +578,23 @@ export const useAdminStore = defineStore('admin', {
         ? Math.floor(opts.page) : 1;
       const pageSize = typeof opts.page_size === 'number' && Number.isFinite(opts.page_size) && opts.page_size >= 1
         ? Math.floor(opts.page_size) : 10;
+      const seq = ++this.versionInfoReqSeq;
       this.versionInfoLoading = true;
       this.versionInfoErr = null;
       try {
         const data = await api<unknown>(`${VERSION_PATH}?page=${page}&page_size=${pageSize}`);
+        // 过期响应（期间又发了新区请求）⇒ 一个字也不写：数据与页码都留给最新那次。
+        if (seq !== this.versionInfoReqSeq) return null;
         this.versionInfo = normalizeVersionInfo(data);
         this.versionInfoLoaded = true;
         return null;
       } catch (e) {
+        if (seq !== this.versionInfoReqSeq) return null;
         this.versionInfoErr = t('admin.errorPrefix') + versionErrorText(e);
         return this.versionInfoErr;
       } finally {
-        this.versionInfoLoading = false;
+        // loading 只由当代请求收尾（过期请求不许提前关 loading）。
+        if (seq === this.versionInfoReqSeq) this.versionInfoLoading = false;
       }
     },
 
@@ -843,6 +854,7 @@ export const useAdminStore = defineStore('admin', {
         ? Math.floor(opts.page_size) : this.gitHostsPageSize;
       this.gitHostsPageSize = pageSize;
       const seq = ++this.gitHostsReqSeq;
+      this.gitHostsLoading = true;
       try {
         const data = await api<GitHostsResponse>(
           `/api/admin/git-hosts?page=${page}&page_size=${pageSize}`);
@@ -859,6 +871,8 @@ export const useAdminStore = defineStore('admin', {
       } catch (e) {
         if (seq !== this.gitHostsReqSeq) return null;
         this.gitHostsErr = t('admin.errorPrefix') + this.errText(e);
+      } finally {
+        if (seq === this.gitHostsReqSeq) this.gitHostsLoading = false;
       }
       return this.gitHostsErr;
     },
@@ -866,12 +880,15 @@ export const useAdminStore = defineStore('admin', {
     /** 下拉用的最小字段全量读面（#1213）：建号表单 / 工位 LLM 选 git host 不能用分页列表。 */
     async loadGitHostOptions(): Promise<string | null> {
       this.gitHostOptionsErr = null;
+      this.gitHostOptionsLoading = true;
       try {
         const data = await api<{ items?: GitHostOption[] }>('/api/admin/git-hosts/options');
         this.gitHostOptions = data.items ?? [];
         this.gitHostOptionsLoaded = true;
       } catch (e) {
         this.gitHostOptionsErr = t('admin.errorPrefix') + this.errText(e);
+      } finally {
+        this.gitHostOptionsLoading = false;
       }
       return this.gitHostOptionsErr;
     },

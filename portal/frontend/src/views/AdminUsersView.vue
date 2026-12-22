@@ -1362,7 +1362,12 @@ onBeforeUnmount(() => {
           <option disabled value="">{{ t('admin.fde.selectGitHost') }}</option>
           <option v-for="host in onboardableGitHosts" :key="host.id" :value="host.id">{{ host.name }} ({{ host.provider }})</option>
         </select>
-        <span v-if="admin.gitHostOptionsLoaded && onboardableGitHosts.length === 0" class="text-amber-800">{{ t('admin.fde.noOnboardableGitHosts') }}</span>
+        <span v-if="admin.gitHostOptionsLoading" data-test="git-host-options-loading" class="text-black/55" role="status">{{ t('admin.fde.loadingGitHosts') }}</span>
+        <span v-else-if="admin.gitHostOptionsErr" data-test="git-host-options-error" class="syserr" role="alert">
+          {{ t('admin.fde.gitHostsLoadError', { error: admin.gitHostOptionsErr }) }}
+          <button type="button" data-test="retry-git-hosts" class="ml-1 underline" @click="admin.loadGitHostOptions()">{{ t('admin.fde.retryGitHosts') }}</button>
+        </span>
+        <span v-else-if="admin.gitHostOptionsLoaded && onboardableGitHosts.length === 0" class="text-amber-800">{{ t('admin.fde.noOnboardableGitHosts') }}</span>
       </label>
       <section class="grid gap-2 rounded-md border border-black/10 p-2" data-test="new-user-llm">
         <h3 class="text-xs font-medium text-black/70">{{ t('admin.fde.llmModelSection') }}</h3>
@@ -2009,6 +2014,9 @@ onBeforeUnmount(() => {
             :user="editUser"
             :providers="admin.providers"
             :git-hosts="admin.gitHostOptions"
+            :git-hosts-loading="admin.gitHostOptionsLoading"
+            :git-hosts-error="admin.gitHostOptionsErr"
+            @retry-git-hosts="admin.loadGitHostOptions()"
           />
         </div>
       </section>

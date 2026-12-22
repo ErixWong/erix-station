@@ -390,9 +390,23 @@ test('S7 404 同形：跨 FDE 的 sessionId 与不存在的 uuid ⇒ 两次响�
   { skip: probe.reasons.http || false, timeout: 90_000 }, async (t) => {
     need(t, 'http', probe.cookies);
     // 取一个「存在但不属于 <fde_name>」的会话 id：从 /api/admin/version 找另一台有会话的 FDE。
-    // #1213：`/api/admin/version` 的 FDE 列表是页码式（`items` + `pagination`）⇒ 取一页大页并兼容旧字段名。
-    const ver = await adminGet('/api/admin/version', { params: { page: 1, page_size: 100 } });
-    const others = (ver.json?.items ?? ver.json?.fdes ?? []).map((r) => r.name).filter((n) => n && n !== FDE);
+    // #1213：`/api/admin/version` 的 FDE 列表是页码式（`items` + `pagination`）⇒ 按 total_pages 逐页取，
+    // 直到找到有会话的外部 FDE 或遍历完（设页数上限保护），不静默只读第一页。
+    const MAX_VERSION_PAGES = 20;
+    const others = [];
+    let totalPages = 1;
+    for (let page = 1; page <= totalPages && page <= MAX_VERSION_PAGES; page += 1) {
+      const ver = await adminGet('/api/admin/version', { params: { page, page_size: 100 } });
+      const rows = ver.json?.items ?? ver.json?.fdes ?? [];
+      for (const row of rows) {
+        const name = row?.name;
+        if (name && name !== FDE && !others.includes(name)) others.push(name);
+      }
+      totalPages = Number(ver.json?.pagination?.total_pages) || 1;
+    }
+    if (totalPages > MAX_VERSION_PAGES) {
+      t.diagnostic(`/api/admin/version 共 ${totalPages} 页，超过遍历上限 ${MAX_VERSION_PAGES} ⇒ 只检查了前 ${MAX_VERSION_PAGES} 页的外部 FDE`);
+    }
     let foreignId = null;
     for (const name of others) {
       const s = await adminGet(`/api/admin/fdes/${encodeURIComponent(name)}/sessions`, { params: { page: 1, page_size: 1 } });

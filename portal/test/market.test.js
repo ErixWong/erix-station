@@ -13,6 +13,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { createServer } from '../src/http.js';
+import { cookieSettings } from '../src/config.js';
+import * as auth from '../src/auth.js';
+import { FakePool } from './fake-pool.js';
+
 import {
   LIMITS, ENTRYPOINT, README_FILE, SKILL_SLUG_RE, BUNDLE_MAX_BODY_BYTES,
   MarketError, validateFilePath, validateLayout, extractSkillMeta, scanSecurity, validateBundle,
@@ -1406,4 +1411,57 @@ test('#1213 MK-17 市场列表页码式分页：翻页不重不漏、pagination 
     assert.equal(uoob.pagination.total, publishedCount);
     assert.ok(uoob.budget, '越界响应仍带 budget 摘要');
   } finally { h.after(); }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1213 评审返修：路由层参数组合——非法 `state` 不得被分页参数掩盖
+// ---------------------------------------------------------------------------
+test('MK-24 GET /api/admin/market/items?state=非法值&page=2 ⇒ 仍 400（分页参数不掩盖非法 state）', async () => {
+  const ADMIN = {
+    id: 'c0000000-0000-4000-8000-00000000000c', login: 'root', display_name: 'Root',
+    role: 'admin', fde_name: 'alice', auth_source: 'local', status: 'active',
+  };
+  const TOKEN = 'tok-mk24-admin';
+  const pool = new FakePool({ users: [ADMIN] });
+  pool.sessions.push({
+    id: 'ls-mk24', user_id: ADMIN.id, token_hash: auth.hashToken(TOKEN),
+    created_at: new Date(), expires_at: new Date(Date.now() + 86_400_000), last_seen_at: new Date(), revoked_at: null,
+  });
+  const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'market-mk24-'));
+  const config = {
+    cookie: cookieSettings('dev-mk24', 604800),
+    sessionTtlSeconds: 604800,
+    sessionRenewIntervalSeconds: 3600,
+    loginRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 100, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    totp: { issuer: 'erix-station-test', digits: 6, period: 30, window: 1 },
+    dockerHost: 'tcp://127.0.0.1:1',
+    staticDir: trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'market-mk24-static-'))),
+    userSpaceRoot: userspace,
+    fdeUid: process.getuid?.() ?? 1000,
+    fdeGid: process.getgid?.() ?? 1000,
+    fileUploadMaxBytes: 32 * 1024 * 1024,
+    traefikDynamicDir: trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'market-mk24-tls-'))),
+  };
+  const server = createServer({
+    pool, config, docker: null, llmGateway: null,
+    log: { error: () => {}, warn: () => {}, log: () => {}, debug: () => {} },
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await fetch(`${base}/api/admin/market/items?state=bogus&page=2`, {
+      headers: { Cookie: `${config.cookie.name}=${TOKEN}` },
+    });
+    const body = await res.json();
+    assert.equal(res.status, 400, `非法 state 必须 400，不受分页参数影响（实际 ${res.status}）`);
+    assert.equal(body?.error?.code, 'validation_failed');
+    assert.equal(body?.error?.details?.field, 'state');
+    assert.equal(body?.error?.details?.state, 'bogus');
+  } finally {
+    await new Promise((res) => server.close(res));
+    fs.rmSync(userspace, { recursive: true, force: true });
+  }
 });

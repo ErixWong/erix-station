@@ -16,7 +16,7 @@ import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAdminStore } from '../stores/admin';
 import Pagination from '../components/Pagination.vue';
-import { normalizePagination } from '../lib/pagination';
+import { clampPageOf, normalizePagination } from '../lib/pagination';
 import {
   formatInstant,
   shortRevision,
@@ -41,10 +41,12 @@ const total = ref(0);
 const totalPages = ref(0);
 let loadSeq = 0;
 
-async function load(): Promise<void> {
+async function load(allowClamp = true): Promise<void> {
   const seq = ++loadSeq;
   const wantPage = page.value;
   const wantSize = pageSize.value;
+  // issue #1213 评审返修：store 侧用 versionInfoReqSeq 丢弃乱序响应的数据/错误，
+  // 这里的 loadSeq 只保护本地分页状态，两层职责不重。
   await admin.loadVersionInfo({ page: wantPage, page_size: wantSize });
   if (seq !== loadSeq) return;
   const p = normalizePagination(info.value?.pagination, {
@@ -54,6 +56,12 @@ async function load(): Promise<void> {
   pageSize.value = p.page_size;
   total.value = p.total;
   totalPages.value = p.total_pages;
+  const clampTo = clampPageOf(p);
+  if (allowClamp && clampTo !== null) {
+    // 数据缩水后页码越界：夹到末页并重拉一次（只重拉一次，防循环），不显示全局空态。
+    page.value = clampTo;
+    await load(false);
+  }
 }
 
 function onPageChange(next: number): void {

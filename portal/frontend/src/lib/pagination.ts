@@ -16,21 +16,45 @@ export interface PaginatedResponse<T> {
 }
 
 /**
+ * 只剩「真正的非负整数」才算有效（issue #1213 评审返修）：
+ * `Number(null) === 0`、`Number('12') === 12`、`Number('') === 0` 都会把脏值伪装成合法数字
+ * （`total_pages: null` 被当 0 ⇒ 隐藏所有翻页入口）。这里只认 typeof number 且 `Number.isInteger`。
+ */
+function validInt(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isInteger(raw) ? raw : null;
+}
+
+/**
  * 响应里的 `pagination` 归一化（§1.3，issue #1213）：缺键 / 旧后端 / 脏值 ⇒ 用本轮请求值与条目数兜底，
  * 不留 0 页（与 AdminAuditView 的 applyPagination 同口径，抽出来免得每个页面各写一遍）。
+ *
+ * `total_pages` 必须与 `total` / `page_size` 自洽（`total===0 ⇒ 0`，否则 `Math.ceil(total/page_size)`）：
+ * 自相矛盾的元数据（例如 `total_pages: 0` 但 `total: 12`）一律按有效值重算，不照抄。
  */
 export function normalizePagination(
   raw: unknown,
   fallback: { page: number; pageSize: number; itemCount: number },
 ): PaginationMeta {
-  const p = (raw !== null && typeof raw === 'object' ? raw : {}) as Partial<PaginationMeta>;
-  const totalRaw = Number(p.total);
-  const total = Number.isFinite(totalRaw) && totalRaw >= 0 ? totalRaw : fallback.itemCount;
-  const pageRaw = Number(p.page);
-  const sizeRaw = Number(p.page_size);
-  const pagesRaw = Number(p.total_pages);
-  const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? pageRaw : fallback.page;
-  const pageSize = Number.isFinite(sizeRaw) && sizeRaw >= 1 ? sizeRaw : fallback.pageSize;
-  const totalPages = Number.isFinite(pagesRaw) ? pagesRaw : Math.ceil(total / pageSize);
+  const p = (raw !== null && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const totalRaw = validInt(p.total);
+  const total = totalRaw !== null && totalRaw >= 0 ? totalRaw : fallback.itemCount;
+  const pageRaw = validInt(p.page);
+  const page = pageRaw !== null && pageRaw >= 1 ? pageRaw : fallback.page;
+  const sizeRaw = validInt(p.page_size);
+  const pageSize = sizeRaw !== null && sizeRaw >= 1 ? sizeRaw : fallback.pageSize;
+  const expectedPages = total === 0 ? 0 : Math.ceil(total / pageSize);
+  const pagesRaw = validInt(p.total_pages);
+  const totalPages = pagesRaw !== null && pagesRaw >= 0 && pagesRaw === expectedPages
+    ? pagesRaw
+    : expectedPages;
   return { page, page_size: pageSize, total, total_pages: totalPages };
+}
+
+/**
+ * 越界页判据（issue #1213 评审返修）：数据缩水后服务端按契约回空 `items` + 更小的 `total_pages`，
+ * 但请求里的 `page` 被原样回显 ⇒ `page > total_pages` 且 `total > 0`。
+ * 返回应当夹回的页码（= `total_pages`），否则 `null`。四视图共用这一个判据，口径只有一份。
+ */
+export function clampPageOf(p: PaginationMeta): number | null {
+  return p.total > 0 && p.total_pages >= 1 && p.page > p.total_pages ? p.total_pages : null;
 }
