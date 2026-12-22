@@ -1074,7 +1074,7 @@ describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
       await selectFde(wrapper);
       expect(dirParams(fetchMock, 0).get('page')).toBe('1');
       expect(dirParams(fetchMock, 0).get('page_size')).toBe('10');
-      expect(wrapper.get('[data-test="dirs-pagination"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(true);
       // 10 目录 + 「全部应用」
       expect(dirOptions(wrapper)).toHaveLength(11);
 

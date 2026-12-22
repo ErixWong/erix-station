@@ -131,8 +131,7 @@ describe('DirSelect · issue #1213 目录分页', () => {
     expect(first.get('page_size')).toBe('10');
 
     // 多于一页 ⇒ 页码条出现；下拉只列当前页 10 条 + 末项「＋ 新建应用」。
-    const pager = wrapper.get('[data-test="dirs-pagination"]');
-    expect(pager.exists()).toBe(true);
+    expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(true);
     expect(dirOptions(wrapper)).toHaveLength(11);
 
     await wrapper.get('[data-test="pagination-page-2"]').trigger('click');

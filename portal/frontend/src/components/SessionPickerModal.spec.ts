@@ -201,7 +201,7 @@ describe('SessionPickerModal（issue #94 评审裁决瘦身版）', () => {
 
   // issue #1213 分页切片 3：会话浏览接上 `next_cursor`（列表底部「加载更多会话」）。
   it('加载更多：有 next_cursor 时底部出现「加载更多会话」，点击带 cursor 请求并**追加**，到底后消失', async () => {
-    const fetchMock = vi.fn(async () => {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => {
       // 第 1 次：首屏（带游标）；第 2 次：续页（到底）。
       return fetchMock.mock.calls.length === 1
         ? okBody(ITEMS, 'cur-picker-1')
