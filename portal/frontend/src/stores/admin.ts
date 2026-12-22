@@ -10,7 +10,9 @@ import { i18n } from '../i18n';
 // issue #350：号池占用总览（GET /api/admin/preview-ports/usage）的请求面与归一化都在 lib 里（纯函数可单测）。
 import {
   PREVIEW_USAGE_PATH,
+  appendFreePage,
   normalizeUsage,
+  previewUsagePath,
   usageErrorText,
   type PreviewPoolUsage,
 } from '../lib/previewPoolUsage';
@@ -426,6 +428,10 @@ export const useAdminStore = defineStore('admin', {
     previewUsageLoaded: false,
     previewUsageLoading: false,
     previewUsageErr: null as string | null,
+    // issue #1213 分页切片 3：空闲段续页（`?after=`）的独立 loading / 错误状态——
+    // 续页失败不能把已有快照抹掉（失败保留已列出的段，可重试）。
+    previewUsageLoadingMore: false,
+    previewUsageMoreErr: null as string | null,
     // issue #586：「关于」面板的版本三格（§4.16）。与号池占用同构：`…Loaded` 与 `…info` 分开
     // （「还没请求」≠「服务端说没数据」），且不缓存——本页要的就是「现在跑的是哪份构建」。
     versionInfo: null as VersionInfo | null,
@@ -552,6 +558,7 @@ export const useAdminStore = defineStore('admin', {
         // 归一化在 lib：脏值/缺字段 ⇒ null 或空 + Present 旗标，页面据此显示「—」而不是 0。
         this.previewUsage = normalizeUsage(data);
         this.previewUsageLoaded = true;
+        this.previewUsageMoreErr = null;
         return null;
       } catch (e) {
         const { message } = usageErrorText(e);
@@ -559,6 +566,40 @@ export const useAdminStore = defineStore('admin', {
         return this.previewUsageErr;
       } finally {
         this.previewUsageLoading = false;
+      }
+    },
+
+    /**
+     * 空闲段续页（issue #1213 分页切片 3）：带 `?limit=&after=<next_after>` 取下一批并**接到已有快照后面**。
+     *
+     * 口径：
+     *   - 只在已有快照且 `hasMore=true` 且有游标（`nextAfter`）时发请求；
+     *   - 成功：只合并 `freeBlocks`（`occupiedBlocks` / `summary` / `pool` 保持首屏快照，它们本来就会全列）；
+     *   - 失败：**保留已列出的段** + `previewUsageMoreErr`（页面给重试）；
+     *   - 并发：`previewUsageLoadingMore` 期间直接返回（连点不重复发同一个游标）。
+     */
+    async loadMorePreviewUsage(): Promise<string | null> {
+      const current = this.previewUsage;
+      const after = current?.freeBlocks.nextAfter ?? null;
+      if (!current || current.freeBlocks.hasMore !== true || after === null) return null;
+      if (this.previewUsageLoadingMore) return null;
+      this.previewUsageLoadingMore = true;
+      this.previewUsageMoreErr = null;
+      try {
+        const data = await api<unknown>(previewUsagePath(current.freeBlocks.limit, after));
+        const page = normalizeUsage(data);
+        if (this.previewUsage !== current) return null; // 首屏重载过了：这页作废
+        this.previewUsage = {
+          ...current,
+          freeBlocks: appendFreePage(current.freeBlocks, page.freeBlocks),
+        };
+        return null;
+      } catch (e) {
+        const { message } = usageErrorText(e);
+        this.previewUsageMoreErr = t('admin.errorPrefix') + message;
+        return this.previewUsageMoreErr;
+      } finally {
+        this.previewUsageLoadingMore = false;
       }
     },
 

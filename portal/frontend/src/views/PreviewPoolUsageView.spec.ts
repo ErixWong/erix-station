@@ -20,6 +20,7 @@ import { nextRouteLanding } from '../test-utils/navigation';
 import { useAdminStore } from '../stores/admin';
 import { i18n, setLocale } from '../i18n';
 import {
+  appendFreePage,
   blockEnd,
   classifyBlock,
   formatBlockLabel,
@@ -648,12 +649,12 @@ describe('issue #350 lib 纯函数（归一化 / 段标签 / 块归属 / 错误�
       pool: { start: '31000', end: 31999, block_size: 10, total_blocks: 100 },
       summary: { total_blocks: 100, free: '97', partial: null },
       occupied_blocks: [{ start: 31000, fde_names: ['eric', '', 42] }, { end: 1 }, 'junk'],
-      free_blocks: { items: [31010, '31030', null], limit: '3', has_more: 'yes' },
+      free_blocks: { items: [31010, '31030', null], limit: '3', has_more: 'yes', next_after: '31010' },
     });
     expect(usage.pool).toBeNull(); // start 是字符串 ⇒ 整段不可信
     expect(usage.summary).toEqual({ totalBlocks: 100, free: null, partial: null, occupied: null });
     expect(usage.occupiedBlocks).toEqual([{ start: 31000, end: null, occupiedCount: null, fdeNames: ['eric'] }]);
-    expect(usage.freeBlocks).toEqual({ items: [31010], limit: null, hasMore: null });
+    expect(usage.freeBlocks).toEqual({ items: [31010], limit: null, hasMore: null, nextAfter: null });
     expect(usage.occupiedPresent).toBe(true);
     expect(usage.freePresent).toBe(true);
   });
@@ -664,8 +665,35 @@ describe('issue #350 lib 纯函数（归一化 / 段标签 / 块归属 / 错误�
       expect(usage.pool).toBeNull();
       expect(usage.occupiedPresent).toBe(false);
       expect(usage.freePresent).toBe(false);
-      expect(usage.freeBlocks).toEqual({ items: [], limit: null, hasMore: null });
+      expect(usage.freeBlocks).toEqual({ items: [], limit: null, hasMore: null, nextAfter: null });
     }
+  });
+
+  // issue #1213 分页切片 3：空闲段续页（`?after=` 游标 / 追加合并 / URL 拼法）。
+  it('normalizeUsage：free_blocks.next_after 只认非负整数游标，脏值 ⇒ null', () => {
+    expect(normalizeUsage({ free_blocks: { items: [31010], next_after: 31010 } }).freeBlocks.nextAfter)
+      .toBe(31010);
+    for (const bad of ['31010', null, 1.5, -1, {}, Number.NaN, undefined]) {
+      expect(normalizeUsage({ free_blocks: { items: [], next_after: bad } }).freeBlocks.nextAfter)
+        .toBeNull();
+    }
+  });
+
+  it('previewUsagePath：limit/after 只在合法时拼入（脏值不拼参数）', () => {
+    expect(previewUsagePath()).toBe('/api/admin/preview-ports/usage');
+    expect(previewUsagePath(5)).toBe('/api/admin/preview-ports/usage?limit=5');
+    expect(previewUsagePath(5, 31010)).toBe('/api/admin/preview-ports/usage?limit=5&after=31010');
+    expect(previewUsagePath(null, 31010)).toBe('/api/admin/preview-ports/usage?after=31010');
+    expect(previewUsagePath(0, -3)).toBe('/api/admin/preview-ports/usage');
+    expect(previewUsagePath(2.5, 1.5)).toBe('/api/admin/preview-ports/usage');
+  });
+
+  it('appendFreePage：items 去重升序拼接，hasMore/limit/nextAfter 以新页为准', () => {
+    const prev = { items: [31010, 31030], limit: 2, hasMore: true, nextAfter: 31030 };
+    const next = { items: [31030, 31050], limit: 2, hasMore: false, nextAfter: null };
+    expect(appendFreePage(prev, next)).toEqual({
+      items: [31010, 31030, 31050], limit: 2, hasMore: false, nextAfter: null,
+    });
   });
 
   it('blockEnd/formatBlockLabel：末端由 block_size 推导；块大小未知就不编末端', () => {

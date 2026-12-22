@@ -2,8 +2,10 @@
 // 目录下拉（issue #84 P5.4）：替换原「项目下拉」。数据源 GET /api/dirs（~/projects/ 一级
 // 目录 + running/queued 计数）；选项 = 目录名 + 运行态徽标（●N，N=running+queued，0 不显）；
 // 末项「＋ 新建目录」选中即弹 NewDirectoryModal；↻ 一次双刷（/api/dirs + 目录树）。
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useWorkbenchStore, type DirInfo } from '../stores/workbench';
+import Pagination from './Pagination.vue';
 
 // issue #101 P2：用户可见文案走 i18n（sidebar.* / common.*）。
 const { t } = useI18n();
@@ -17,6 +19,35 @@ const emit = defineEmits<{
 function badge(d: DirInfo): number {
   return (d.running_count ?? 0) + (d.queued_count ?? 0);
 }
+
+// issue #1213 分页切片 3：目录下拉接页码式分页（默认每页 10 条）。
+// 「当前选中的目录即使不在当前页也要保持选中/可见」：见过的目录项按 cwd 缓存，
+// 选中项不在本页时也把它并到选项最前面（否则 select 的 value 会变成一个不存在的 option）。
+const known = ref(new Map<string, DirInfo>());
+watch(() => store.dirs, (list) => {
+  if (!list || list.length === 0) return;
+  const next = new Map(known.value);
+  for (const d of list) next.set(d.cwd, d);
+  known.value = next;
+}, { immediate: true });
+
+const selectedDir = computed<DirInfo | null>(() => {
+  const cwd = store.dirCwd;
+  if (!cwd) return null;
+  return store.dirs.find((d) => d.cwd === cwd) ?? known.value.get(cwd) ?? {
+    name: cwd.split('/').pop() ?? cwd, cwd, running_count: 0, queued_count: 0,
+  };
+});
+
+/** 选项列表 = 当前页目录；选中项不在当前页时把它并到最前（保持选中/可见）。 */
+const options = computed<DirInfo[]>(() => {
+  const sel = selectedDir.value;
+  if (!sel) return store.dirs;
+  return store.dirs.some((d) => d.cwd === sel.cwd) ? store.dirs : [sel, ...store.dirs];
+});
+
+/** 多于一页时才显示页码条（单页时下拉不多占一行）。 */
+const showPagination = computed(() => store.dirsTotal > store.dirsPageSize || store.dirsTotalPages > 1);
 
 function onChange(e: Event) {
   const el = e.target as HTMLSelectElement;
@@ -32,6 +63,7 @@ function onChange(e: Event) {
 
 <template>
   <!-- issue #112：控件收敛——32px 高 / 7px 圆角 / 12px 字号（label 11px）；仅 class 变动，交互不动 -->
+  <div class="flex flex-col gap-1">
   <div class="flex items-center gap-1">
     <label class="shrink-0 text-[11px] text-black/50" for="dirSel">{{ t('sidebar.dirLabel') }}</label>
     <select
@@ -41,7 +73,7 @@ function onChange(e: Event) {
       @change="onChange"
     >
       <option v-if="store.dirs.length === 0" value="">{{ t('common.noDir') }}</option>
-      <option v-for="d in store.dirs" :key="d.cwd" :value="d.cwd">
+      <option v-for="d in options" :key="d.cwd" :value="d.cwd">
         {{ d.name }}<template v-if="badge(d) > 0"> ●{{ badge(d) }}</template>
       </option>
       <!-- issue #332：原 `:disabled="store.newDirDisabled"`（平台管理员专用）已随入口拦截拆除——
@@ -58,5 +90,18 @@ function onChange(e: Event) {
       class="h-8 w-8 shrink-0 rounded-[7px] border border-black/20 bg-black/[.03] text-[12px] hover:bg-black/10"
       @click="emit('refresh')"
     >↻</button>
+  </div>
+  <!-- issue #1213 分页切片 3：目录下拉页码条（默认每页 10 条；只有多于一页才显示） -->
+  <Pagination
+    v-if="showPagination"
+    data-test="dirs-pagination"
+    :page="store.dirsPage"
+    :page_size="store.dirsPageSize"
+    :total="store.dirsTotal"
+    :total_pages="store.dirsTotalPages"
+    :loading="store.dirsLoading"
+    @update:page="store.setDirsPage"
+    @update:page-size="store.setDirsPageSize"
+  />
   </div>
 </template>

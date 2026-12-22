@@ -17,7 +17,7 @@ import { useRoute, useRouter } from 'vue-router';
 import AdminSeatTreeNode from '../components/AdminSeatTreeNode.vue';
 import AdminTranscript from '../components/AdminTranscript.vue';
 import Pagination from '../components/Pagination.vue';
-import type { PaginationMeta } from '../lib/pagination';
+import { normalizePagination, type PaginationMeta } from '../lib/pagination';
 import { renderMarkdown } from '../lib/markdown';
 import { isMarkdownName, previewChannel, streamMediaKind } from '../lib/previewRoute';
 import {
@@ -62,8 +62,30 @@ const includeArchived = ref(false);
 // ── 会话二级菜单：目录（folder / project）下拉 ──
 /** 该 FDE `~/projects` 的一级目录（下拉的数据源，复用页面已加载的 `dirs` 端点）。 */
 const dirs = ref<SeatDir[]>([]);
+/** issue #1213 分页切片 3：目录下拉改页码式（默认每页 10 条；选中项不在当前页也保持可见）。 */
+const DIRS_PAGE_SIZE_DEFAULT = 10;
+const dirsPage = ref(1);
+const dirsPageSize = ref(DIRS_PAGE_SIZE_DEFAULT);
+const dirsTotal = ref(0);
+const dirsTotalPages = ref(0);
+const dirsLoading = ref(false);
+/** 见过的目录项（按 cwd 缓存）：选中项不在当前页时仍能把它显示出来。 */
+const dirsKnown = ref(new Map<string, SeatDir>());
 /** 会话目录过滤：`''` = 全部目录；否则是某个目录的 `cwd`（形如 `~/projects/<name>`）。 */
 const dirFilter = ref('');
+
+/** 下拉选项 = 当前页目录；当前选中的目录不在当前页时把它并到最前（保持选中/可见）。 */
+const dirOptions = computed<SeatDir[]>(() => {
+  const cwd = dirFilter.value;
+  if (!cwd) return dirs.value;
+  if (dirs.value.some((d) => d.cwd === cwd)) return dirs.value;
+  const known = dirsKnown.value.get(cwd) ?? {
+    name: cwd.split('/').pop() ?? cwd, cwd, running_count: 0, queued_count: 0,
+  };
+  return [known, ...dirs.value];
+});
+/** 多于一页时才显示页码条。 */
+const showDirsPagination = computed(() => dirsTotal.value > dirsPageSize.value || dirsTotalPages.value > 1);
 
 // ── 左栏下：文件树（状态按路径记账，全树共享一份）──
 // 键是**路径**——由服务端返回的目录名拼出来的任意字符串（`constructor` / `toString` / `__proto__`
@@ -232,14 +254,43 @@ function applyDirFilter(cwd: string): void {
   resetSessionsAndReload();
 }
 
-/** 读目录下拉的数据源（`dirs` 端点）；失败不阻断会话/树（下拉退化为只有「全部」）。 */
-async function loadDirsInto(): Promise<void> {
+/**
+ * 读目录下拉的数据源（`dirs` 端点，页码式）；失败不阻断会话/树（下拉退化为只有「全部」）。
+ * issue #1213 分页切片 3：`page`/`page_size` 透传；分页元数据用 `normalizePagination` 兼容。
+ */
+async function loadDirsInto(page = dirsPage.value, pageSize = dirsPageSize.value): Promise<void> {
   if (!selectedFde.value) return;
+  dirsLoading.value = true;
   try {
-    dirs.value = await store.loadDirs(selectedFde.value);
+    const data = await store.loadDirs(selectedFde.value, { page, pageSize });
+    const items = data.items ?? [];
+    const meta = normalizePagination(data.pagination, { page, pageSize, itemCount: items.length });
+    dirs.value = items;
+    const next = new Map(dirsKnown.value);
+    for (const d of items) next.set(d.cwd, d);
+    dirsKnown.value = next;
+    dirsPage.value = meta.page;
+    dirsPageSize.value = meta.page_size;
+    dirsTotal.value = meta.total;
+    dirsTotalPages.value = meta.total_pages;
   } catch {
     dirs.value = [];
+    dirsTotal.value = 0;
+    dirsTotalPages.value = 0;
+  } finally {
+    dirsLoading.value = false;
   }
+}
+
+function onDirsPageChange(next: number): void {
+  if (next === dirsPage.value) return;
+  void loadDirsInto(next, dirsPageSize.value);
+}
+
+function onDirsPageSizeChange(next: number): void {
+  dirsPageSize.value = next;
+  dirsPage.value = 1;
+  void loadDirsInto(1, next);
 }
 
 /** 会话的 `cwd`（`~/projects/<name>`）→ 树里的一级目录名；形状不符就不高亮（不猜）。 */
@@ -318,6 +369,11 @@ function onFdeChange(): void {
   sessionsTotalPages.value = 0;
   sessionsError.value = '';
   dirs.value = [];
+  dirsPage.value = 1;
+  dirsPageSize.value = DIRS_PAGE_SIZE_DEFAULT;
+  dirsTotal.value = 0;
+  dirsTotalPages.value = 0;
+  dirsKnown.value = new Map();
   dirFilter.value = '';
   childMap.value = new Map();
   expanded.value = new Map();
@@ -548,7 +604,7 @@ watch(includeArchived, () => {
                 @change="onDirSelect"
               >
                 <option value="">{{ t('admin.seatContent.sessions.dirAll') }}</option>
-                <option v-for="dir in dirs" :key="dir.cwd" :value="dir.cwd">
+                <option v-for="dir in dirOptions" :key="dir.cwd" :value="dir.cwd">
                   {{ dirOptionLabel(dir) }}
                 </option>
               </select>
@@ -559,6 +615,18 @@ watch(includeArchived, () => {
                 @click="refreshAll"
               >{{ t('admin.seatContent.sessions.refresh') }}</button>
             </div>
+            <!-- issue #1213 分页切片 3：目录下拉页码条（默认每页 10 条；只有多于一页才显示） -->
+            <Pagination
+              v-if="showDirsPagination"
+              data-test="dirs-pagination"
+              :page="dirsPage"
+              :page_size="dirsPageSize"
+              :total="dirsTotal"
+              :total_pages="dirsTotalPages"
+              :loading="dirsLoading"
+              @update:page="onDirsPageChange"
+              @update:page-size="onDirsPageSizeChange"
+            />
             <input
               v-model="searchQ"
               type="search"

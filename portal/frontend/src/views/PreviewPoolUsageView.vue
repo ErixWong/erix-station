@@ -18,6 +18,7 @@
 import { computed, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAdminStore } from '../stores/admin';
+import LoadMore from '../components/LoadMore.vue';
 import {
   blockEnd,
   formatBlockLabel,
@@ -38,7 +39,17 @@ const summary = computed(() => usage.value?.summary ?? {
   totalBlocks: null, free: null, partial: null, occupied: null,
 });
 const occupiedBlocks = computed(() => usage.value?.occupiedBlocks ?? []);
-const freeBlocks = computed(() => usage.value?.freeBlocks ?? { items: [], limit: null, hasMore: null });
+const freeBlocks = computed(() => usage.value?.freeBlocks ?? {
+  items: [], limit: null, hasMore: null, nextAfter: null,
+});
+/** issue #1213 分页切片 3：空闲段续页（`?after=`）的 loading / 错误（失败保留已列出的段，可重试）。 */
+const loadingMore = computed(() => admin.previewUsageLoadingMore);
+const moreError = computed(() => admin.previewUsageMoreErr);
+const canLoadMore = computed(() => freeBlocks.value.hasMore === true && freeBlocks.value.nextAfter !== null);
+
+function onLoadMore(): void {
+  void admin.loadMorePreviewUsage();
+}
 const blockSize = computed(() => pool.value?.blockSize ?? null);
 const issues = computed<UsageIssueKey[]>(() => (usage.value ? usageConsistencyIssues(usage.value) : []));
 
@@ -192,6 +203,17 @@ onMounted(() => {
         >{{ freeBlocks.limit === null
           ? t('admin.previewPool.freeMoreNoLimit', { shown: freeBlocks.items.length })
           : t('admin.previewPool.freeMore', { shown: freeBlocks.items.length, limit: freeBlocks.limit }) }}</p>
+        <!-- 分页切片三：空闲段续页（`?after=<next_after>`）；失败保留已列出的段 + 可重试 -->
+        <LoadMore
+          v-if="canLoadMore"
+          data-test="free-load-more"
+          class="mt-1"
+          :has-more="canLoadMore"
+          :loading="loadingMore"
+          :label="t('admin.previewPool.loadMore')"
+          @load-more="onLoadMore"
+        />
+        <p v-if="moreError" data-test="free-more-error" class="syserr mt-1 text-sm" role="alert">{{ moreError }}</p>
       </section>
     </template>
   </section>

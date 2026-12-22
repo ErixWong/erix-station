@@ -261,6 +261,8 @@ export const en = {
     browse: 'Browse sessions',
     browseTitle: 'Browse sessions (Ctrl/⌘+K)',
     noSessions: 'No sessions',
+    // issue #1213 pagination slice 3: sidebar session list continues with `next_cursor` (LoadMore label)
+    loadMoreSessions: 'Load more sessions',
     // issue #107：inline rename entry（pencil button title/aria-label + edit input placeholder；#112 SVG icon）
     rename: 'Rename session',
     renamePlaceholder: 'Session name',
@@ -690,6 +692,8 @@ export const en = {
     listLabel: 'Session list',
     empty: 'No sessions in this scope',
     staleListKept: '(previous list kept)',
+    // issue #1213 pagination slice 3: continues with `next_cursor` (LoadMore label)
+    loadMore: 'Load more sessions',
   },
   // Sub-run (delegation) read-only drawer + tool card (issue #delegate P3).
   // Key set = the 7 `DELEGATE_ROSTER_STATES` values + `unknown` (missing/dirty state);
@@ -1781,6 +1785,8 @@ export const en = {
       freeMissing: 'The server did not return the free block list (free_blocks is missing).',
       freeMore: 'Only the first {shown} blocks are listed and there are more (server limit={limit}): do not assume these are all the free blocks left.',
       freeMoreNoLimit: 'Only the first {shown} blocks are listed and there are more: do not assume these are all the free blocks left.',
+      // issue #1213 pagination slice 3: idle-segment continuation (`?after=<next_after>`, LoadMore label)
+      loadMore: 'Load more free segments',
       partialTitle: 'Careful: {count} blocks are partially used — avoid them when picking a block',
       partialBody: 'These blocks already hold between 1 and “ports per block − 1” live ports, so they are not free (and are not listed as free). Pick another block when relocating, otherwise the server returns 409.',
       inconsistent: 'The numbers returned by the server contradict each other ({issues}): this page shows them as-is, do not pick a block from them.',

@@ -9,6 +9,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useSessionBrowser, type PickerSession } from '../composables/useSessionBrowser';
+import LoadMore from './LoadMore.vue';
 import { useBodyScrollLock } from '../composables/useBodyScrollLock';
 
 // issue #101 P2：用户可见文案走 i18n（picker.* / common.*）；issue #105 ③：时间戳亦随 locale。
@@ -24,7 +25,7 @@ const emit = defineEmits<{
 const scope = ref(props.scope);
 const cwdRef = computed(() => props.cwd ?? null);
 const dirShortName = computed(() => props.cwd?.split('/').pop() ?? '');
-const { items, loading, error, empty, retry } = useSessionBrowser({ scope, cwd: cwdRef });
+const { items, loading, loadingMore, error, empty, hasMore, loadMore, retry } = useSessionBrowser({ scope, cwd: cwdRef });
 
 // ---- 键盘高亮（↑↓ 移动、Enter 进入；列表刷新后回第一条）----
 const activeIndex = ref(-1);
@@ -140,6 +141,16 @@ const abs = (iso?: string) => new Date(iso ?? 0).toLocaleString(locale.value);
             </div>
           </li>
         </ul>
+
+        <!-- issue #1213 分页切片 3：会话浏览接上 `next_cursor`（后端 `/api/sessions` 仍是 cursor 式） -->
+        <LoadMore
+          data-test="picker-load-more"
+          class="w-full py-2 text-center"
+          :has-more="hasMore"
+          :loading="loadingMore"
+          :label="t('picker.loadMore')"
+          @load-more="loadMore"
+        />
 
         <!-- 三态：加载中 / 无结果 / 失败（保留旧列表 + 重试）；空态文案 11px（issue #112） -->
         <p v-if="loading" class="py-4 text-center text-[11px] text-black/50">{{ t('common.loading') }}</p>

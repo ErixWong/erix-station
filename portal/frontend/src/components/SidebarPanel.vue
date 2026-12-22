@@ -29,6 +29,7 @@ import NewDirectoryModal from './NewDirectoryModal.vue';
 import { listenerItemsForProject } from '../lib/previewPorts';
 import PreviewPortsPanel from './PreviewPortsPanel.vue';
 import SessionPickerModal from './SessionPickerModal.vue';
+import LoadMore from './LoadMore.vue';
 import { usePreviewPorts } from '../composables/usePreviewPorts';
 
 // issue #101 P2：用户可见文案走 i18n（sidebar.* / common.*；代码注释保持中文原文）。
@@ -498,6 +499,16 @@ function messageCountSuffix(s: Session): string {
             </template>
           </template>
         </div>
+        <!-- issue #1213 分页切片 3：侧栏会话列表游标续页（`/api/sessions` 仍是 cursor 式，
+             带 `next_cursor` 追加；切目录/刷新时游标重置）。 -->
+        <LoadMore
+          data-test="sidebar-load-more"
+          class="w-full px-2.5"
+          :has-more="store.sessionsNextCursor !== null"
+          :loading="store.sessionsLoadingMore"
+          :label="t('sidebar.loadMoreSessions')"
+          @load-more="store.loadMoreSessions()"
+        />
       </div>
     </div>
 
