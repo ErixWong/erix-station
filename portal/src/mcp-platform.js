@@ -1039,7 +1039,8 @@ export async function testServer(pool, id, {
  * 连接 + `tools/list`，归一化（`name` 非空、`description` 字符串≤1000、`inputSchema` 对象；
  * 上限 500 个），写 `tools_cache` + `tools_cache_at`，写 `mcp_call_logs`（`kind='tools_list'`）、
  * 同事务记审计 `admin.mcp_tools_refreshed`。失败同样不抛 500。
- * 并发闸同 `testServer`：CAS 写 `tools_cache`，0 行命中 ⇒ 不写缓存、返回 `mcp_config_changed`。
+ * 并发闸同 `testServer`（成功/失败分支都校 CAS）：成功分支 CAS 写 `tools_cache`，失败分支只读比对
+ * `config_version`（不写缓存/闸/错误码）；代际对不上 ⇒ 不写缓存、日志记旧结果作废，返回 `mcp_config_changed`。
  * @returns {Promise<{ok: boolean, tools: Array, count: number, errorCode?: string}>}
  */
 export async function refreshTools(pool, id, {
@@ -1081,22 +1082,28 @@ export async function refreshTools(pool, id, {
 
   let configChanged = false;
   await withTransaction(pool, async (tx) => {
-    if (ok) {
-      const applied = await tx.query(
+    // 两个分支都校 `config_version`（CAS）：
+    //   · 成功：CAS 写 tools_cache；
+    //   · 失败：只读比对代际（不写缓存/闸/错误码），代际变了就不把旧错误冒充当前配置的结果。
+    const applied = ok
+      ? await tx.query(
         `UPDATE mcp_servers
             SET tools_cache = $2::jsonb, tools_cache_at = $3, updated_at = now()
-          WHERE id = $1 AND config_version = $4`, [id, JSON.stringify(tools), at, configVersion]);
-      if (Number(applied?.rowCount ?? 0) === 0) {
-        // 配置在刷新期间变了：旧工具清单不得写回缓存（它可能对应旧 URL / 旧凭据）。
-        configChanged = true;
-        await recordCallLog(tx, {
-          server_id: id, server_mark: server.mark,
-          role_id: actor.role_id, role_name: actor.role_name, user_id: actor.user_id, user_login: actor.user_login,
-          kind: 'tools_list', tool: null, outcome: 'error', error_code: 'mcp_config_changed',
-          duration_ms: latencyMs, request: requestText, response: responseText,
-        });
-        return;
-      }
+          WHERE id = $1 AND config_version = $4`, [id, JSON.stringify(tools), at, configVersion])
+      : await tx.query('SELECT config_version FROM mcp_servers WHERE id = $1', [id]);
+    const matches = ok
+      ? Number(applied?.rowCount ?? 0) > 0
+      : (applied?.rows?.length ?? 0) > 0 && Number(applied.rows[0].config_version) === Number(configVersion);
+    if (!matches) {
+      // 配置在刷新期间变了：旧结果（工具清单或错误）不得写回缓存 / 冒充当前配置的结果。
+      configChanged = true;
+      await recordCallLog(tx, {
+        server_id: id, server_mark: server.mark,
+        role_id: actor.role_id, role_name: actor.role_name, user_id: actor.user_id, user_login: actor.user_login,
+        kind: 'tools_list', tool: null, outcome: 'error', error_code: 'mcp_config_changed',
+        duration_ms: latencyMs, request: requestText, response: responseText,
+      });
+      return;
     }
     await recordCallLog(tx, {
       server_id: id, server_mark: server.mark,

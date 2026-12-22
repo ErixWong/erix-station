@@ -180,34 +180,56 @@ export function normalizeToolList(result) {
  * @param {Array<string>} values
  * @returns {string}
  */
+/** 凭据值在 JSON 报文里的转义形态（`a"b\c` ⇒ `a\"b\\c`）。 */
+function jsonEscaped(value) {
+  try {
+    const s = JSON.stringify(value);
+    return typeof s === 'string' ? s.slice(1, -1) : value;
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * 脱敏用的「针」列表：每个凭据值同时给出原始字面与 JSON 转义后的字面
+ * （上游把凭据回显在 JSON 响应里时是转义形态，只替换原始值会漏），去重、长值优先。
+ */
+export function redactionNeedles(values = []) {
+  const list = Array.isArray(values) ? values : [values];
+  const set = new Set();
+  for (const value of list) {
+    if (typeof value !== 'string' || value === '' || value === REDACT_MASK) continue;
+    set.add(value);
+    const escaped = jsonEscaped(value);
+    if (typeof escaped === 'string' && escaped !== '' && escaped !== value) set.add(escaped);
+  }
+  return [...set].sort((a, b) => b.length - a.length);
+}
+
 export function redactSecrets(text, values = []) {
   if (typeof text !== 'string' || text === '') return typeof text === 'string' ? text : '';
-  const list = (Array.isArray(values) ? values : [values])
-    .filter((v) => typeof v === 'string' && v !== '')
-    .sort((a, b) => b.length - a.length);
   let out = text;
-  for (const value of list) {
-    if (value === REDACT_MASK) continue;
-    out = out.split(value).join(REDACT_MASK);
+  for (const needle of redactionNeedles(values)) {
+    out = out.split(needle).join(REDACT_MASK);
   }
   return out;
 }
 
 /**
- * 递归脱敏（对象/数组/字符串）：`structuredContent` 之类的结构化出口用它，
- * 这样**字符串值逐个脱敏**（JSON 转义过的引号/换行也能正确匹配），且保留非字符串类型。
- * 带深度上限与环保护（上游可能给自引用对象）。
+ * 递归脱敏（对象/数组/字符串/键）：`structuredContent` 之类的结构化出口用它，
+ * 这样**字符串值与对象键逐个脱敏**（含 JSON 转义形态），且保留非字符串类型。
+ * 不设深度上限（旧实现 >32 层原样返回 ⇒ 深处凭据会漏），只靠 `WeakSet` 防环；
+ * 上游 JSON 本身无环，遇环返回 `[Circular]` 占位（绝不把原对象引用漏出去）。
  */
 export function redactDeep(value, values = [], { depth = 0, seen = new WeakSet() } = {}) {
   if (typeof value === 'string') return redactSecrets(value, values);
   if (value === null || typeof value !== 'object') return value;
-  if (depth > 32) return value;
-  if (seen.has(value)) return value;
+  if (seen.has(value)) return '[Circular]';
   seen.add(value);
   if (Array.isArray(value)) return value.map((item) => redactDeep(item, values, { depth: depth + 1, seen }));
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    out[k] = redactDeep(v, values, { depth: depth + 1, seen });
+    out[redactSecrets(k, values)] = redactDeep(v, values, { depth: depth + 1, seen });
   }
   return out;
 }
@@ -412,7 +434,11 @@ export function createUpstreamClient({
     // 303 一律降 GET；301/302 上的 POST 也降 GET（fetch 语义）；307/308 保留方法与 body。
     const downgrades = status === 303 || ((status === 301 || status === 302) && method === 'POST');
     const next = { ...currentInit, headers: currentInit?.headers };
-    if (crossOrigin) next.headers = filterHeaders(currentInit?.headers, credentialHeaderNames);
+    // 跨源：注入的凭据头 + authorization/proxy-authorization + 会话头（mcp-session-id）一律不带过去，
+    // 否则本平台的会话 ID 会被转发到别的源（会话固定 / 侧信道）。
+    if (crossOrigin) {
+      next.headers = filterHeaders(currentInit?.headers, new Set([...credentialHeaderNames, 'mcp-session-id']));
+    }
     if (downgrades) {
       next.method = method === 'HEAD' ? 'HEAD' : 'GET';
       delete next.body;

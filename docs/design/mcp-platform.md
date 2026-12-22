@@ -77,11 +77,15 @@
 - **Credential redaction**: a credential value that the upstream echoes back is replaced with `***`
   before it leaves the platform runtime — in the normalized result (`content[].text` and
   `structuredContent`), in mapped error messages, and in the `request` / `response` text written to
-  `mcp_call_logs`. Redaction happens platform-side (longest value first) so the value reaches neither
-  the model nor the admin UI nor the history row.
+  `mcp_call_logs`. Redaction happens platform-side (longest value first) and covers both the literal
+  value and its JSON-escaped form (a value holding `"` / `\` / newline shows up escaped in the upstream
+  JSON body); the structured deep-redaction also rewrites object **keys** and has no depth cut-off
+  (cycles are guarded by a `WeakSet`), so the value reaches neither the model nor the admin UI nor
+  the history row.
 - **URL policy**: only `http` / `https`; URLs with `userinfo` are rejected. No host allowlist: the URL
   is configured by an administrator and trusted as configured. Redirects are re-validated per hop and
-  injected credential headers are dropped when the origin changes. (Implementation: the client fetches
+  injected credential headers, `authorization` / `proxy-authorization` and the session header
+  `mcp-session-id` are dropped when the origin changes. (Implementation: the client fetches
   with `redirect: 'manual'` and follows hops itself — checking the target URL on every hop, refusing
   past the hop limit, and stripping the injected credential header names from the next request when
   the origin changes.)
@@ -190,9 +194,11 @@ audited, echoed in errors, or materialized into an FDE container.
 resets `last_check_ok = false`, `tools_cache = '[]'`, `tools_cache_at = NULL`; the server must be
 tested and refreshed again before it can be enabled. Those same writes also bump
 `mcp_servers.config_version` (migration `0066`). `testServer` / `refreshTools` read it before the
-network call and write the gate with a CAS (`WHERE id = $1 AND config_version = $n`); a 0-row hit
-means the config changed while the operation was running, so the stale result is discarded (neither
-`last_check_ok` nor `tools_cache` is written) and the call answers `mcp_config_changed`.
+network call and check it with a CAS on **both** the success and the failure branch (`WHERE id = $1
+AND config_version = $n` for writes; a read-only compare for a failed refresh, which writes no cache
+or gate); a mismatch means the config changed while the operation was running, so the stale result
+(old `last_check_ok` / `last_error_code` / `tools_cache`, or a stale error) is discarded and the call
+answers `mcp_config_changed`.
 
 ---
 
@@ -416,9 +422,9 @@ Retired together with this design:
 3. Credentials never leave the platform DB/runtime: no values in materialized files, logs, audit,
    error messages or responses; write-only API returns only `has_value`; a value echoed back by the
    upstream is redacted to `***` in results, errors and call-history text.
-4. Only `http`/`https` URLs; no userinfo; redirects re-validated per hop with injected headers
-   dropped across origins (`redirect: 'manual'`, hops followed by the client); reserved headers and
-   CRLF rejected.
+4. Only `http`/`https` URLs; no userinfo; redirects re-validated per hop with injected headers and
+   `mcp-session-id` dropped across origins (`redirect: 'manual'`, hops followed by the client);
+   reserved headers and CRLF rejected.
 5. Admin UI and APIs require `is_admin`; `is_admin` alone grants no MCP consumption.
 6. No runtime approval flow; fail-closed via grants, enable gate and server disable.
 

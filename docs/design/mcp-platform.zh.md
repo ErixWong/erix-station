@@ -65,9 +65,12 @@
   UTF-8 字节数。
 - **凭据脱敏**：上游回显的凭据值在离开平台运行时前一律替换为 `***` —— 归一化结果
   （`content[].text` 与 `structuredContent`）、映射后的错误消息、以及写入 `mcp_call_logs` 的
-  `request` / `response` 文本里都换。脱敏在平台侧做（长的值先换），所以值不会到模型、管理界面或历史行。
+  `request` / `response` 文本里都换。脱敏在平台侧做（长的值先换），同时覆盖原始字面与 JSON 转义
+  形态（值含 `"` / `\` / 换行时在 JSON 报文里是转义形态）；结构化深度脱敏也改写对象**键名**且
+  不设深度上限（防环用 `WeakSet`），所以值不会到模型、管理界面或历史行。
 - **URL 策略**：只允许 `http` / `https`；拒绝带 `userinfo` 的 URL。不加 host allowlist：URL 由
-  管理员配置，按配置信任。重定向逐跳重新校验，跨源时丢弃注入的凭据头。（实现方式：客户端用
+  管理员配置，按配置信任。重定向逐跳重新校验，跨源时丢弃注入的凭据头、`authorization` /
+  `proxy-authorization` 与会话头 `mcp-session-id`。（实现方式：客户端用
   `redirect: 'manual'` 发请求、自己逐跳跟 —— 每一跳都校目标 URL、超过跳数上限就报错，源变了就把下一跳请求里
   注入的凭据头名剔除。）
 - **头策略**：凭据头名必须是合法 HTTP token，且不得与传输层自管头（`Host`、`Content-Length`、
@@ -173,8 +176,9 @@ CREATE INDEX mcp_call_logs_created_idx   ON mcp_call_logs (created_at);
 **配置失效**：修改 `url`、`protocol`、`timeout_ms` 或任一凭据槽值，都会把 `last_check_ok` 置回
 false、`tools_cache` 清成 `'[]'`、`tools_cache_at` 清空；必须重新测试与刷新后才能启用。同一批写入还会把
 `mcp_servers.config_version` +1（迁移 `0066`）。`testServer` / `refreshTools` 在网络调用前读一次该值，
-写闸时用 CAS（`WHERE id = $1 AND config_version = $n`）；0 行命中 ⇒ 运行期间配置变过 ⇒ 旧结果被丢弃
-（既不写 `last_check_ok` 也不写 `tools_cache`），调用回 `mcp_config_changed`。
+成功与**失败**分支都校 CAS（写入用 `WHERE id = $1 AND config_version = $n`；刷新失败分支只读比对，不写
+缓存也不写闸）；对不上 ⇒ 运行期间配置变过 ⇒ 旧结果被丢弃（既不写 `last_check_ok` / 旧 `last_error_code` /
+`tools_cache`，也不把旧错误冒充当前配置的结果），调用回 `mcp_config_changed`。
 
 ---
 
@@ -387,8 +391,8 @@ POST /api/internal/mcp/call      # { mark, tool, args }
 2. 拒绝 ⇒ 403 + 审计 + 零上游请求。
 3. 凭据不离开平台 DB/运行时：不进物化文件、日志、审计、错误或响应；写面只回 `has_value`；上游回显的
    凭据值在结果、错误与调用历史文本里一律脱敏为 `***`。
-4. URL 只允许 `http`/`https`；禁 userinfo；重定向逐跳校验且跨源丢注入头（`redirect: 'manual'`，逐跳由
-   客户端自跟）；保留头名与 CRLF 拒绝。
+4. URL 只允许 `http`/`https`；禁 userinfo；重定向逐跳校验且跨源丢注入头与会话头 `mcp-session-id`
+   （`redirect: 'manual'`，逐跳由客户端自跟）；保留头名与 CRLF 拒绝。
 5. 管理 UI/API 要求 `is_admin`；`is_admin` 本身不给 MCP 调用权。
 6. 不做运行时审批；靠 grant、启用闸、服务器停用做到 fail-closed。
 
