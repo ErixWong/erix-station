@@ -174,12 +174,17 @@ describe('⑧ 筛选全走服务端（#986 片 B）：actor/target 入 URL、改
   });
 
   it('改任一项筛选 ⇒ 页码归 1 重拉（之前翻到第 3 页也不再带 page=3）', async () => {
-    const fullPage = {
-      items: [{ id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'admin.a', target: 't', details: {} }],
-      pagination: { page: 1, page_size: 10, total: 30, total_pages: 3 },
-    };
+    const fullItems = [{ id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'admin.a', target: 't', details: {} }];
     const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
-      if (url.startsWith(AUDIT_PATH)) return jsonResponse(200, fullPage);
+      if (url.startsWith(AUDIT_PATH)) {
+        // 回显请求的 page（不写死 1）：否则 `applyPagination` 会把 page 归 1，
+        // 掩盖「改筛选忘了把页码归 1」的缺陷（变异取证：去掉 onRangeChange 的归 1 必须红）。
+        const reqPage = Number(new URL(url, 'http://x').searchParams.get('page')) || 1;
+        return jsonResponse(200, {
+          items: fullItems,
+          pagination: { page: reqPage, page_size: 10, total: 30, total_pages: 3 },
+        });
+      }
       return undefined;
     });
     // 先翻到第 2 页
@@ -384,9 +389,11 @@ describe('⑦ 时间区间（#946 ④）：服务端过滤、页码归 1 重拉'
   it('时间区间 ⇒ 服务端过滤：from/to 以 ISO 发出，且页码归 1 重拉', async () => {
     const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
       if (url.startsWith(AUDIT_PATH)) {
+        // 回显请求的 page（同 ⑧ 那条：写死 1 会让页码重置缺陷假绿）。
+        const reqPage = Number(new URL(url, 'http://x').searchParams.get('page')) || 1;
         return jsonResponse(200, {
           items: PAGE.items,
-          pagination: { page: 1, page_size: 10, total: 20, total_pages: 2 },
+          pagination: { page: reqPage, page_size: 10, total: 20, total_pages: 2 },
         });
       }
       return undefined;
