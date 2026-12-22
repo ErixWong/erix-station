@@ -905,7 +905,6 @@ export function buildInventory(root = DEFAULT_ROOT) {
         ],
         realRepoExamples: [
           'runner/worker.js process.env[name]（下标来自数组，登记为 unsupported）',
-          'runner/lib/mcp-client.js baseEnv[key]（key 来自 STDIO_ENV_ALLOWLIST，登记为 unsupported）',
           'deploy/platform-skills/github/skill.mjs `…process.env`（三点展开）（.mjs + skills 双重排除出扫描面）',
         ],
       },

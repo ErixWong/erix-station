@@ -144,9 +144,6 @@ function makeRunCtx(runId) {
     // attempt 1 的孤儿 `bash -c sleep 360` 与 attempt 2 新起的）⇒ 每一条终止路径补杀整组。
     // Set 而非单值：同一次 attempt 内可以多次 shell 调用（并发/串行都有）。随 attempt 结束清空。
     shellPgids: new Set(),
-    // issue #608 §6.8：MCP server 的 detached 进程组，与 `shellPgids` **并列记账**（两条账
-    // 各有各的注销时机，合成一本只会让「谁该被杀」变成考古）。
-    mcpPgids: new Set(),
     // issue #288（缺陷 B）：本 attempt 的死因（watchdog 写入）；null = 还没杀过。
     killReport: null,
   };
@@ -1011,76 +1008,23 @@ function applyShellLiveness(ctx, msg, { now = Date.now, logImpl = log } = {}) {
 }
 
 /**
- * MCP server 子进程组的补杀（issue #608 §6.8）——与 `killShellChildGroups` **同构、同教训**：
- * worker 的 `finally`（`pool.closeAll()`）只能盖住「自己走到收尾」那一条路，盖不住 watchdog 的
- * **SIGKILL** ⇒ 账本必须在宿主侧，并在**每一条** worker 终止路径上过一遍。
- * stdio MCP server 用 `detached:true` 自成进程组（pgid = child.pid），组杀不到它。
- * @returns {number[]} 实际发了信号的 pgid 列表（登记集已消费，重复调用为空）
- */
-function killMcpChildGroups(ctx, { kill = defaultProcessKill, logImpl = log } = {}) {
-  const pgids = [...(ctx.mcpPgids ?? [])];
-  if (pgids.length === 0) return [];
-  // 先清空再杀（与 shell 侧同理）：同一次终止会在多条路径上过，登记集只能被消费一次。
-  ctx.mcpPgids = new Set();
-  const killed = [];
-  for (const pgid of pgids) {
-    try {
-      kill(-pgid, 'SIGKILL');
-      killed.push(pgid);
-    } catch (err) {
-      // ESRCH = 已自然退出（竞态，正常）；其它失败也不能阻断终止流程，但要留痕。
-      logImpl('warn', 'mcp child group kill failed (ignored)', {
-        run_id: ctx.runId, pgid, code: err?.code ?? null, msg: String(err?.message ?? err),
-      });
-    }
-  }
-  if (killed.length > 0) {
-    // 只报 pgid 与条数：MCP 侧的名字是管理员起的，可能带凭据线索，不进日志（§10.3）。
-    logImpl('warn', 'orphan mcp child groups killed', { run_id: ctx.runId, pgids: killed, count: killed.length });
-  }
-  return killed;
-}
-
-/**
  * 两类 detached 子进程组的一次性补杀（§6.8）。**所有终止路径统一走这里**，新增路径时
  * 只需记得一个函数名——漏一条就是「跨 attempt 无限累加的常驻服务」（#288 的真机形状）。
+ * 切片 3（MCP 平台）：MCP 侧已无 stdio 子进程（连接与凭据都在平台侧），这里只剩 shell 一本账。
  */
 function killChildGroups(ctx, deps = {}) {
   const shell = killShellChildGroups(ctx, deps);
-  const mcp = killMcpChildGroups(ctx, deps);
-  return { shell, mcp };
+  return { shell };
 }
 
 /**
- * `mcp_process` 消息的宿主侧账本（issue #608 §6.8）：与 `applyShellLiveness` 同型，但**没有**
- * 心跳相（MCP 的长调用自带超时，不靠心跳保活）。**不是**事件通道：绝不进 `enqueueEvent`。
- * @returns {'spawn'|'exit'|'ignored'}
+ * 代 worker 取 MCP 服务器目录（切片 3 §5）：worker 不持 per-container token（`buildWorkerEnv`
+ * 删掉了 `ERIX_STATION_TOKEN`），只能由 agentd 用**自己的** token 调
+ * `GET /api/internal/mcp/servers`。响应 `{servers:[{id, mark, name, description, tools:[...]}]}`
+ * （只含已授权 + 启用 + 闸通过，**不含 URL、不含凭据值**）。
+ * ⚠ 失败 ⇒ `{ok:false}` 回给 worker（worker 降级为「本次 run 无 MCP」），**绝不把 run 打死**。
  */
-function applyMcpProcess(ctx, msg, { now = Date.now, logImpl = log } = {}) {
-  const phase = msg?.phase;
-  if (phase !== 'spawn' && phase !== 'exit') return 'ignored';
-  const pgid = Number(msg.pgid);
-  if (!Number.isInteger(pgid) || pgid <= 0) {
-    logImpl('warn', 'mcp process report without usable pgid', { run_id: ctx.runId, phase, pgid: msg.pgid ?? null });
-    return 'ignored';
-  }
-  if (!ctx.mcpPgids) ctx.mcpPgids = new Set();
-  if (phase === 'spawn') ctx.mcpPgids.add(pgid);
-  else ctx.mcpPgids.delete(pgid);
-  logImpl('debug', 'mcp child group registered', {
-    run_id: ctx.runId, phase, pgid, pending: ctx.mcpPgids.size,
-  });
-  ctx.lastIpcAt = now();   // 单测直接驱动时不依赖调用点（与 applyShellLiveness 同口径）
-  return phase;
-}
-
-/**
- * 代 worker 取 MCP 配置（§6.1）：worker 不持 per-container token（`buildWorkerEnv` 删掉了
- * `ERIX_STATION_TOKEN`），只能由 agentd 用**自己的** token 调 `GET /api/internal/mcp/servers`。
- * ⚠ 失败 ⇒ `{ok:false}` 回给 worker（worker 降级为「本次 run 无 MCP」），**绝不把 run 打死**；
- * ⚠ 响应里的明文槽值只走 IPC 内存：**不写盘、不写日志**（§10.3，日志只报条数）。
- */
-async function mcpConfigResponse(ctx, msg, { request = internalRequest, logImpl = log } = {}) {
+async function mcpCatalogResponse(ctx, msg, { request = internalRequest, logImpl = log } = {}) {
   let out;
   try {
     const { data } = await request('GET', '/mcp/servers', { retries: 0 });
@@ -1088,91 +1032,73 @@ async function mcpConfigResponse(ctx, msg, { request = internalRequest, logImpl 
       req_id: msg.req_id,
       ok: true,
       servers: Array.isArray(data?.servers) ? data.servers : [],
-      missing: Array.isArray(data?.missing) ? data.missing : [],
     };
-    logImpl('info', 'mcp config proxied for run', {
-      run_id: ctx.runId, servers: out.servers.length, missing: out.missing.length,
+    logImpl('info', 'mcp catalog proxied for run', {
+      run_id: ctx.runId, servers: out.servers.length,
     });
   } catch (err) {
     out = {
       req_id: msg.req_id, ok: false, servers: [],
-      missing: err instanceof InternalError && err.code === 'lease_lost' ? [] : [],
       error: `${err?.code ?? 'internal'}:${String(err?.message ?? err)}`,
     };
     // 401 的两种语义要分开（与本站其它内部调用同径）：run 的 claim 被抢 ≠ token 被吊。
-    if (err instanceof InternalError && err.code === 'lease_lost') ctx.dropped = true;
-    logImpl('warn', 'mcp config proxy failed, run continues without mcp', {
+    if (err?.code === 'lease_lost') ctx.dropped = true;
+    logImpl('warn', 'mcp catalog proxy failed, run continues without mcp', {
       run_id: ctx.runId, code: err?.code ?? null, msg: String(err?.message ?? err),
     });
   }
-  sendIpc(ctx.worker, { type: MSG.MCP_CONFIG_RESPONSE, ...out });
+  sendIpc(ctx.worker, { type: MSG.MCP_CATALOG_RESPONSE, ...out });
   return out;
 }
 
 /**
- * hub 调用超时的钳制（#946 2b 必修②）：钳到 [1000,300000]；非法/缺省退回旧的 30s 默认。
- * 导出以便单测直接钉住钳位（传 999999 ⇒ 300000）。
+ * 代 worker 跑一次平台 MCP 工具调用（切片 3 §5）：`POST /api/internal/mcp/call`，
+ * body **只带 mark / tool / args**——身份由 per-container token ⇒ FDE ⇒ 用户 ⇒ 角色决定，
+ * body 从不提供身份；授权判据由平台侧**再查一遍**（禁用服务器/撤权在下次调用即生效）。
+ * 回包 `{ok:true, result}` 或 `{ok:false, error:{code,message}}`；`lease_lost` 置 `ctx.dropped=true`；
+ * **失败只记日志、不抛**（任何异常都在本函数内内化成 `ok:false`）。
+ * 脱敏：`args` 只往平台递、不回写日志；日志行只记 mark/tool/code，不记参数体与结果正文。
  */
-export function clampHubTimeoutMs(value) {
-  const n = Number(value);
-  const base = Number.isFinite(n) && n > 0 ? Math.floor(n) : 30_000;
-  return Math.min(Math.max(base, 1_000), 300_000);
-}
-
-/**
- * issue #946 阶段 2b：代 worker 跑一次「平台常驻」hub 调用（`transport:'hub'`）。
- * 照 `mcpConfigResponse` 的形状写：`POST /api/internal/mcp/hub/call`，回包
- * `{req_id, ok, result}` 或 `{req_id, ok:false, error:{code,message}}`；`lease_lost` 与配置代取同口径
- * 置 `ctx.dropped=true`；**失败只记日志、不抛**（任何异常都在本函数内内化成 `ok:false`）。
- * 脱敏：`args` 只往平台递、不回写日志；错误 message 只取 `err.code`/`err.message`（portal 端只回错误码，
- * 不回参数体），日志行也只记 slug/tool/code，绝不记 args 或结果正文。
- */
-async function mcpHubCallResponse(ctx, msg, { request = internalRequest, logImpl = log } = {}) {
-  const slug = typeof msg.slug === 'string' ? msg.slug : '';
+async function mcpPlatformCallResponse(ctx, msg, { request = internalRequest, logImpl = log } = {}) {
+  const mark = typeof msg.mark === 'string' ? msg.mark : '';
   const tool = typeof msg.tool === 'string' ? msg.tool : '';
   const args = msg.args && typeof msg.args === 'object' && !Array.isArray(msg.args) ? msg.args : {};
-  // #946 2b 必修②：把 worker 传来的条目超时透传给平台（否则 internalRequest 固定 30s ⇒ 条目配
-  // 300s 时 FDE 先报错、平台还在跑）。钳到 [1000,300000]；非法值退回旧的 30s 默认再钳。
-  const timeoutMs = clampHubTimeoutMs(msg.timeout_ms);
   let out;
   try {
-    const { data } = await request('POST', '/mcp/hub/call', { body: { slug, tool, args }, retries: 0, timeoutMs });
-    out = { req_id: msg.req_id, ok: true, result: data?.result ?? { content: [] } };
-    logImpl('info', 'mcp hub call proxied for run', {
-      run_id: ctx.runId, slug, tool, ok: true,
+    const { data } = await request('POST', '/mcp/call', { body: { mark, tool, args }, retries: 0 });
+    if (data && data.ok === true) {
+      out = { req_id: msg.req_id, ok: true, result: data.result ?? { content: [] } };
+    } else {
+      out = {
+        req_id: msg.req_id,
+        ok: false,
+        error: {
+          code: data?.error?.code ?? 'mcp_bad_response',
+          message: data?.error?.message ?? 'mcp platform call failed',
+        },
+      };
+    }
+    logImpl('info', 'mcp platform call proxied for run', {
+      run_id: ctx.runId, mark, tool, ok: out.ok,
     });
   } catch (err) {
-    // lease_lost（claim 被抢）与 mcpConfigResponse 一致：置 dropped；其余失败只降级这一次调用。
-    if (err instanceof InternalError && err.code === 'lease_lost') ctx.dropped = true;
+    // lease_lost（claim 被抢）与目录代取一致：置 dropped；其余失败只降级这一次调用。
+    // （判据按 `err.code`：注入的假 request 也能走到这里，口径与 InternalError 一致。）
+    if (err?.code === 'lease_lost') ctx.dropped = true;
+    // 403 拒绝的响应体是 `{ok:false,error:{code,reason}}`，`internalRequest` 把整段文本当 message 抛出来
+    // ⇒ 压成一行并截短（模型读的是这行：要能看出「被拒 + 理由」，不能是 2KB 的 JSON 串）。
+    const rawMsg = String(err?.message ?? err).replace(/\s+/g, ' ').trim();
     out = {
-      req_id: msg.req_id, ok: false,
-      error: { code: err?.code ?? 'internal', message: String(err?.message ?? err) },
+      req_id: msg.req_id,
+      ok: false,
+      error: { code: err?.code ?? 'internal', message: rawMsg.slice(0, 300) },
     };
-    logImpl('warn', 'mcp hub call proxy failed', {
-      run_id: ctx.runId, slug, tool, code: err?.code ?? null,
+    logImpl('warn', 'mcp platform call proxy failed', {
+      run_id: ctx.runId, mark, tool, code: err?.code ?? null,
     });
   }
-  sendIpc(ctx.worker, { type: MSG.MCP_HUB_CALL_RESPONSE, ...out });
+  sendIpc(ctx.worker, { type: MSG.MCP_PLATFORM_CALL_RESPONSE, ...out });
   return out;
-}
-
-/**
- * 代 worker 回填工具元数据缓存（§6.6）：`POST /api/internal/mcp/tools-cache`。
- * 失败只记日志——回填是优化（让下一个 run 能离线 search），不是本次 run 的依赖。
- */
-async function mcpToolsCacheAck(ctx, msg, { request = internalRequest, logImpl = log } = {}) {
-  const slug = typeof msg.slug === 'string' ? msg.slug : '';
-  const tools = Array.isArray(msg.tools) ? msg.tools : [];
-  if (slug === '' || tools.length === 0) return 'ignored';
-  try {
-    await request('POST', '/mcp/tools-cache', { body: { slug, tools }, retries: 0 });
-    logImpl('info', 'mcp tools cache backfilled', { run_id: ctx.runId, slug, tools: tools.length });
-  } catch (err) {
-    logImpl('warn', 'mcp tools cache backfill failed (ignored)', {
-      run_id: ctx.runId, slug, code: err?.code ?? null, msg: String(err?.message ?? err),
-    });
-  }
-  return 'sent';
 }
 
 /**
@@ -1284,6 +1210,23 @@ export function perRunKnobs(run) {
   // issue #1031：账号语言。白名单严格收（与 `buildWorkerEnv` 同一口径）——这里漏一个字段，
   // 整条 `run_state → ticket → runStart → childEnv` 就在最后一米静默断开（#627/#662 的真机事故）。
   if (run?.locale === 'zh-CN' || run?.locale === 'en') out.locale = run.locale;
+  return out;
+}
+
+/**
+ * 切片 3（MCP 平台 §4）：RUN_START 的**当前用户角色**字段（来自 claim ticket 的
+ * `run.role_name` / `run.role_description`）。
+ * 与 `perRunKnobs` 同一手法抽出：字面量在巨型函数里没法直接测，抽出来才能单测 + 用源码锁钉住
+ * 「字面量真的展开了它」。
+ * 非空字符串才带（缺字段 / 旧 portal / 空角色 ⇒ 整个键不出现）——worker 那边视为空 ⇒
+ * system prompt 逐字节不变（prompt 缓存前缀不许漂）。
+ */
+export function buildRoleStartFields(run) {
+  const out = {};
+  if (typeof run?.role_name === 'string' && run.role_name !== '') out.role_name = run.role_name;
+  if (typeof run?.role_description === 'string' && run.role_description !== '') {
+    out.role_description = run.role_description;
+  }
   return out;
 }
 
@@ -1401,28 +1344,18 @@ function onWorkerMessage(ctx, runStart, msg) {
       if (msg.run_id === ctx.runId) applyShellLiveness(ctx, msg);
       break;
     }
-    case MSG.MCP_PROCESS: {
-      // issue #608 §6.8：MCP server 进程组登记。与 `SHELL_LIVENESS` 同类：宿主内部信号，
-      // **本分支绝不往事件队列里塞东西**（否则多出一条 run_events/U3 事件）。
-      if (msg.run_id === ctx.runId) applyMcpProcess(ctx, msg);
+    case MSG.MCP_CATALOG_REQUEST: {
+      // 切片 3（MCP 平台）：代 worker 取目录（worker 没 token）。异步回包，**不卡住消息循环**；
+      // 任何失败都在 `mcpCatalogResponse` 里内化成 `ok:false`，不会把 agentd 抛进未处理拒绝。
+      void mcpCatalogResponse(ctx, msg);
       break;
     }
-    case MSG.MCP_CONFIG_REQUEST: {
-      // issue #608 §6.1：代 worker 取配置（worker 没 token）。异步回包，**不卡住消息循环**；
-      // 任何失败都在 `mcpConfigResponse` 里内化成 `ok:false`，不会把 agentd 抛进未处理拒绝。
-      void mcpConfigResponse(ctx, msg);
+    case MSG.MCP_PLATFORM_CALL: {
+      // 切片 3：代 worker 跑一次平台 MCP 调用（worker 没 token，也看不到凭据）。
+      // 同目录代取：异步回包不卡消息循环，失败在 `mcpPlatformCallResponse` 内内化成 `ok:false`。
+      void mcpPlatformCallResponse(ctx, msg);
       break;
     }
-    case MSG.MCP_HUB_CALL: {
-      // issue #946 阶段 2b：代 worker 跑平台常驻 hub 调用（worker 没 token、也看不到凭据）。
-      // 同 `MCP_CONFIG_REQUEST`：异步回包不卡消息循环，失败在 `mcpHubCallResponse` 内内化成 `ok:false`。
-      void mcpHubCallResponse(ctx, msg);
-      break;
-    }
-    case MSG.MCP_TOOLS_CACHE:
-      // issue #608 §6.6：元数据回填（fire-and-forget，失败只记日志）。
-      void mcpToolsCacheAck(ctx, msg);
-      break;
     default:
       break;
   }
@@ -1717,6 +1650,11 @@ async function handleTicket(ticket) {
       && Object.keys(run.engine_prompts).length > 0
       ? { engine_prompts: run.engine_prompts }
       : {}),
+    // 切片 3（MCP 平台 §4）：**当前用户角色**（portal 在 claim 时从 `roles` 表 JOIN 出来放进 ticket
+    // 的 `run.role_name` / `run.role_description`）。
+    // 与 `agents_md` 同一手法：非空字符串才带（缺字段 / 旧 portal / 角色无名 ⇒ 整个键不出现，
+    // worker 那边视为空 ⇒ system prompt 逐字节不变）。
+    ...buildRoleStartFields(run),
     // P3 PR③（issue #69 下行退役）：ticket 无 `history`、RUN_START 也不再透传——会话上下文
     // 唯一来源 = transcript resume（conversation-state.md §6 契约③）。
     // issue #46 → #392（B 片）：notesDir 下行。**作用域 = 会话**（`<home>/sessions/<sessionId>/notes`），
@@ -1946,9 +1884,8 @@ export {
   resolveRunCwd, buildWorkerEnv, CFG as testConfig,
   // issue #288：watchdog 巡检 / shell 子进程组账本 / 启动不变式，均为**单测可见面**（非对外契约）。
   sweepWatchdog, killShellChildGroups, applyShellLiveness, warnIfWatchdogBelowShellMax, makeRunCtx,
-  // issue #608 §6.8：MCP 侧的进程组账本与代理（与 shell 侧同一批测试入口，否则「每条终止
-  // 路径都补杀」只能靠真进程验，而本仓的单测约 5ms 一轮）。
-  killMcpChildGroups, killChildGroups, applyMcpProcess, mcpConfigResponse, mcpToolsCacheAck, mcpHubCallResponse,
+  // 切片 3：MCP 侧的代理（目录 + 平台调用）与 shell 侧同一批测试入口。
+  killChildGroups, mcpCatalogResponse, mcpPlatformCallResponse,
   // 「代 worker 取配置」的**承重项是 token**，所以必须能让单测注入假 fetch 验一遍请求头。
   internalRequest as testInternalRequest,
   // issue #500：`withRetry` 的重试判据是 `err instanceof InternalError && err.retryable`，
