@@ -1608,15 +1608,21 @@ test('N8 稳定全序：相同 / 缺失 createdAt 时跨页并集仍 = 全量，
   const ids = childIds(7);
   // 前 4 条 createdAt 完全相同（同一毫秒派出去），后 3 条**没有** createdAt（旧/脏记录）
   const h = await makeHarness({
-    roster: ids.map((id, i) => [
+    // ⚠ readdir 顺序**故意倒序**：夹具若按 childRunId 升序摆，去掉 tiebreak 的变异也会假绿
+    //（退回 readdir 顺序恰好与期望相同）——倒序后只有显式按 childRunId 兜底才能得到稳定全序。
+    roster: [...ids].reverse().map((id) => [
       id,
       rosterRecord({
         childRunId: id,
         createdAt: 1_700_000_000_000,
-        extra: i >= 4 ? { createdAt: undefined } : {},
+        extra: Number(id.split('-').pop()) >= 5 ? { createdAt: undefined } : {},
       }),
     ]),
   });
+  // ⚠ 本机文件系统 readdir 恰好按名字升序回（实测 tmpfs/ext4 都这样），夹具不造反序的话
+  // 「只比时间、平局退回 readdir」的变异也会假绿 ⇒ 这里显式把 readdir 包成**倒序**。
+  const rawReaddir = h.fsSpy.readdir;
+  h.fsSpy.readdir = async (p) => (await rawReaddir(p)).reverse();
   try {
     const seen = [];
     for (let page = 1; page <= 4; page += 1) {
