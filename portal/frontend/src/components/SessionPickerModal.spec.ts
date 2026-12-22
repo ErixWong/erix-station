@@ -22,8 +22,8 @@ const ITEMS: BodyItem[] = [
   { id: 's2', title: '数据库迁移', cwd: '~/projects/other', updated_at: T0, active_run_id: 'r1' },
 ];
 
-function okBody(items: BodyItem[] = ITEMS) {
-  return new Response(JSON.stringify({ items, next_cursor: null }), {
+function okBody(items: BodyItem[] = ITEMS, nextCursor: string | null = null) {
+  return new Response(JSON.stringify({ items, next_cursor: nextCursor }), {
     status: 200, headers: { 'Content-Type': 'application/json' },
   });
 }
@@ -190,11 +190,45 @@ describe('SessionPickerModal（issue #94 评审裁决瘦身版）', () => {
     wrapper.unmount();
   });
 
-  it('无「共 N 个会话」总数显示、无「加载更多」按钮（评审裁决：选择器纯浏览）', async () => {
+  it('无「共 N 个会话」总数显示；到底（next_cursor: null）时不显示「加载更多」按钮', async () => {
     const wrapper = mountModal();
     await tick();
     expect(wrapper.text()).not.toContain('共 2 个会话');
-    expect(wrapper.text()).not.toContain('加载更多');
+    // issue #1213 分页切片 3：LoadMore 只在 hasMore（next_cursor 非空）时渲染，到底就消失。
+    expect(wrapper.find('[data-test="picker-load-more"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  // issue #1213 分页切片 3：会话浏览接上 `next_cursor`（列表底部「加载更多会话」）。
+  it('加载更多：有 next_cursor 时底部出现「加载更多会话」，点击带 cursor 请求并**追加**，到底后消失', async () => {
+    const fetchMock = vi.fn(async () => {
+      // 第 1 次：首屏（带游标）；第 2 次：续页（到底）。
+      return fetchMock.mock.calls.length === 1
+        ? okBody(ITEMS, 'cur-picker-1')
+        : okBody([{ id: 's3', title: '第三条', cwd: '~/projects/demo', updated_at: T0 }], null);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const wrapper = mountModal();
+    await tick();
+    expect(wrapper.findAll('li[role="option"]')).toHaveLength(2);
+    const more = wrapper.get('[data-test="picker-load-more"]');
+    expect(more.text()).toBe('加载更多会话');
+
+    await more.trigger('click');
+    await tick();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const url = new URL(String(fetchMock.mock.calls[1][0]), 'http://x');
+    expect(url.searchParams.get('cursor')).toBe('cur-picker-1');
+    expect(url.searchParams.get('limit')).toBe('100');
+    expect(url.searchParams.get('cwd')).toBe('~/projects/demo');
+    // 追加：前两条还在，第三条接在后面（append 改 replace 就会在这里红）。
+    const rows = wrapper.findAll('li[role="option"]');
+    expect(rows).toHaveLength(3);
+    expect(rows.map((r) => r.text())).toEqual(expect.arrayContaining([
+      expect.stringContaining('部署脚本'),
+      expect.stringContaining('第三条'),
+    ]));
+    expect(wrapper.find('[data-test="picker-load-more"]').exists()).toBe(false); // 到底 ⇒ 消失
     wrapper.unmount();
   });
 });

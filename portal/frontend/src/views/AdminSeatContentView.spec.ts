@@ -1032,3 +1032,92 @@ describe('PR #1113 应修A：路径是任意目录名，记账表只能是 Map�
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1213 分页切片三：管理台目录下拉页码式分页（`/api/admin/fdes/:fde/dirs?page=&page_size=`）
+// ---------------------------------------------------------------------------
+describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
+  const SEAT_DIRS = Array.from({ length: 12 }, (_, i) => ({
+    name: `d${i + 1}`,
+    cwd: `~/projects/d${i + 1}`,
+    running_count: 0,
+    queued_count: 0,
+  }));
+
+  /** 分页桩：目录按 `page`/`page_size` 真切片；会话与树给最小应答。 */
+  function pagedDirsHandler(url: string): Response | undefined {
+    if (url.startsWith('/api/admin/fdes/alpha-fde/dirs')) {
+      const p = new URL(url, 'http://x').searchParams;
+      const page = Number(p.get('page') ?? '1');
+      const size = Number(p.get('page_size') ?? '10');
+      const items = SEAT_DIRS.slice((page - 1) * size, page * size);
+      return jsonResponse(200, {
+        items,
+        pagination: { page, page_size: size, total: SEAT_DIRS.length, total_pages: Math.ceil(SEAT_DIRS.length / size) },
+      });
+    }
+    if (url.startsWith('/api/admin/fdes/alpha-fde/sessions?')) return jsonResponse(200, SESSIONS_PAGE_1);
+    if (url.startsWith('/api/admin/fdes/alpha-fde/files/tree')) {
+      return jsonResponse(200, { entries: [], truncated: false, next_after: null });
+    }
+    return undefined;
+  }
+
+  const dirParams = (fetchMock: ReturnType<typeof vi.fn>, i: number) =>
+    new URL(String(callsTo(fetchMock, '/api/admin/fdes/alpha-fde/dirs')[i]![0]), 'http://x').searchParams;
+  /** 只看目录下拉自己的 option（页码条的「每页 N 条」select 也有 option）。 */
+  const dirOptions = (wrapper: VueWrapper) => wrapper.get('[data-test="session-dir-select"]').findAll('option');
+
+  it('首请求 page=1&page_size=10；点第 2 页带 page=2；切 page_size 回第 1 页（单页后页码条隐去）', async () => {
+    const { wrapper, fetchMock } = await mountSeat(pagedDirsHandler, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      expect(dirParams(fetchMock, 0).get('page')).toBe('1');
+      expect(dirParams(fetchMock, 0).get('page_size')).toBe('10');
+      expect(wrapper.get('[data-test="dirs-pagination"]').exists()).toBe(true);
+      // 10 目录 + 「全部应用」
+      expect(dirOptions(wrapper)).toHaveLength(11);
+
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+      await flushPromises();
+      expect(dirParams(fetchMock, 1).get('page')).toBe('2');
+      expect(dirParams(fetchMock, 1).get('page_size')).toBe('10');
+      const page2Values = dirOptions(wrapper).map((o) => o.attributes('value'));
+      expect(page2Values).toContain('~/projects/d11');
+      expect(page2Values).toContain('~/projects/d12');
+      expect(page2Values).not.toContain('~/projects/d1');
+
+      await wrapper.get('[data-test="pagination-size"]').setValue('20');
+      await flushPromises();
+      expect(dirParams(fetchMock, 2).get('page')).toBe('1'); // 切条数 ⇒ 页码归 1
+      expect(dirParams(fetchMock, 2).get('page_size')).toBe('20');
+      expect(callsTo(fetchMock, '/api/admin/fdes/alpha-fde/dirs')).toHaveLength(3);
+      expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(false); // 12 ≤ 20 ⇒ 单页
+      expect(dirOptions(wrapper)).toHaveLength(13); // 12 目录 + 「全部应用」
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('选中目录不在当前页时仍出现在选项里且保持选中（翻到第 2 页不丢选中）', async () => {
+    const { wrapper } = await mountSeat(pagedDirsHandler, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      const select = wrapper.get('[data-test="session-dir-select"]');
+      await select.setValue('~/projects/d1');
+      await flushPromises();
+
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+      await flushPromises();
+      const values = dirOptions(wrapper).map((o) => o.attributes('value'));
+      // 当前页是 d11/d12；选中的 d1 仍在选项里（并到最前）。
+      expect(values).toContain('~/projects/d1');
+      expect(values).toContain('~/projects/d11');
+      expect(values).toContain('~/projects/d12');
+      expect((wrapper.get('[data-test="session-dir-select"]').element as HTMLSelectElement).value)
+        .toBe('~/projects/d1'); // 保持选中
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});

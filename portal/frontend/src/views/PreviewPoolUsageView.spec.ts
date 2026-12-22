@@ -721,3 +721,108 @@ describe('issue #350 lib 纯函数（归一化 / 段标签 / 块归属 / 错误�
     expect(usageErrorText('plain')).toEqual({ code: 'unknown', message: 'plain' });
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1213 分页切片三：空闲段 `after` 续页（store.loadMorePreviewUsage + 视图「加载更多」链路）
+// ---------------------------------------------------------------------------
+describe('issue #1213 分页切片三：空闲段 after 续页', () => {
+  // 首屏：has_more=true + next_after=31040（未到底）；第二页：has_more=false + next_after=null（到底）。
+  const USAGE_PAGE_1 = {
+    ...USAGE,
+    free_blocks: { items: [31010, 31030, 31040], limit: 3, has_more: true, next_after: 31040 },
+  };
+  const USAGE_PAGE_2 = {
+    ...USAGE,
+    free_blocks: { items: [31060, 31080], limit: 3, has_more: false, next_after: null },
+  };
+  /** 空闲段条目的段起点（标签形态是 `31010–31019`）。 */
+  const freeStarts = (wrapper: VueWrapper) => wrapper
+    .findAll('[data-test="free-block"]')
+    .map((node) => node.text().split('–')[0]);
+
+  it('点「加载更多空闲段」：请求带 after=<next_after> 与 limit；空闲段追加（不替换）；has_more/next_after 更新后到底按钮消失', async () => {
+    const { wrapper, fetchMock } = await mountAdmin(
+      (url) => (url.startsWith(PREVIEW_USAGE_PATH)
+        ? jsonResponse(200, url.includes('after=') ? USAGE_PAGE_2 : USAGE_PAGE_1)
+        : undefined),
+      '/admin/preview-pool',
+    );
+    try {
+      expect(freeStarts(wrapper)).toEqual(['31010', '31030', '31040']);
+      const more = wrapper.get('[data-test="free-load-more"]');
+      expect(more.text()).toBe('加载更多空闲段');
+
+      await more.trigger('click');
+      await flushPromises();
+      const calls = usageCalls(fetchMock);
+      expect(calls).toHaveLength(2);
+      const params = new URL(String(calls[1]![0]), 'http://x').searchParams;
+      expect(params.get('after')).toBe('31040'); // 游标 = 上一页的 next_after
+      expect(params.get('limit')).toBe('3'); // 首屏给的 limit 原样透传
+
+      // 追加而不是替换，且升序排列（append 改 replace 就会在这里红）。
+      expect(freeStarts(wrapper)).toEqual(['31010', '31030', '31040', '31060', '31080']);
+      // has_more=false / next_after=null ⇒ 「还有更多」提示与按钮一起消失。
+      expect(wrapper.find('[data-test="free-more"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="free-load-more"]').exists()).toBe(false);
+      expect(usageCalls(fetchMock)).toHaveLength(2); // 到底后不再发请求
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('续页失败：保留已列出的段 + 可重试错误；再点重试发同一个 after，成功后追加并到底', async () => {
+    let fail = true;
+    const { wrapper, fetchMock } = await mountAdmin(
+      (url) => {
+        if (!url.startsWith(PREVIEW_USAGE_PATH)) return undefined;
+        if (!url.includes('after=')) return jsonResponse(200, USAGE_PAGE_1);
+        if (fail) return jsonResponse(500, { error: { code: 'x', message: '续页炸了' } });
+        return jsonResponse(200, USAGE_PAGE_2);
+      },
+      '/admin/preview-pool',
+    );
+    try {
+      await wrapper.get('[data-test="free-load-more"]').trigger('click');
+      await flushPromises();
+      // 旧列表保留（失败不抹掉已列出的段）。
+      expect(freeStarts(wrapper)).toEqual(['31010', '31030', '31040']);
+      const err = wrapper.get('[data-test="free-more-error"]').text();
+      expect(err).toContain('错误：');
+      expect(err).toContain('续页炸了');
+      // 游标未变 + has_more 仍为 true ⇒ 按钮还在，可重试。
+      const retry = wrapper.get('[data-test="free-load-more"]');
+      fail = false;
+      await retry.trigger('click');
+      await flushPromises();
+      const afterCalls = usageCalls(fetchMock).filter(([u]) => String(u).includes('after='));
+      expect(afterCalls).toHaveLength(2);
+      expect(new URL(String(afterCalls[1]![0]), 'http://x').searchParams.get('after')).toBe('31040');
+      expect(freeStarts(wrapper)).toEqual(['31010', '31030', '31040', '31060', '31080']);
+      expect(wrapper.find('[data-test="free-more-error"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="free-load-more"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('store 级：到底（has_more=false / next_after=null）与并发中（loadingMore）调 loadMorePreviewUsage() 都不发请求', async () => {
+    const { wrapper, fetchMock } = await mountAdmin(
+      (url) => (url.startsWith(PREVIEW_USAGE_PATH) ? jsonResponse(200, USAGE_PAGE_2) : undefined),
+      '/admin/preview-pool',
+    );
+    try {
+      const store = useAdminStore();
+      const before = usageCalls(fetchMock).length;
+      expect(await store.loadMorePreviewUsage()).toBeNull(); // 已到底：空操作
+      expect(usageCalls(fetchMock)).toHaveLength(before);
+
+      store.previewUsage = normalizeUsage(USAGE_PAGE_1); // 有游标，但仍在飞
+      store.previewUsageLoadingMore = true;
+      expect(await store.loadMorePreviewUsage()).toBeNull(); // 连点不重复发同一个游标
+      expect(usageCalls(fetchMock)).toHaveLength(before);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
