@@ -62,8 +62,9 @@ const editForm = reactive({
   // 当年有 403 闸门（那是评审 blocker 3 要防的「把未知当已关闭，并在一次保存里替用户改掉它」）。
   // 建真实防火墙那一批（Milestone B）若需要，可改成与 file_upload 同形的三态。
   internet_access_enabled: false,
-  // #828：默认语言三档。`null` = 跟随浏览器（也是表单默认值），`'zh-CN'` / `'en'` = 显式选定。
-  // 底层直接存真值（而非 `'auto'` 哨兵），提交时 `null` 原样发 `null`。
+  // #828 + 工单 261214-21：默认语言两档（`'zh-CN'` / `'en'`）。迁移 0058 取消「跟随浏览器」⇒ 库里无 `null`
+  // 这一档、写侧 `null` 也已被 400 拒。底层直接存真值（而非 `'auto'` 哨兵）；此处 `null` 只是表单初始占位，
+  // 打开编辑窗时由 `user.locale` 回显覆盖（见下面的 `editForm.locale = …`）。
   locale: null as string | null,
 });
 const resetPasswordValue = ref('');
@@ -422,8 +423,8 @@ function openEditModal(user: AdminUser) {
   editForm.internet_access_enabled = user.internet_access_enabled === true;
   editForm.role = user.role;
   editForm.fde_name = user.fde_name ?? '';
-  // #828：回显——只认 `'zh-CN'` / `'en'` 两个真值，其余（`null` / 缺键 / 脏值）一律归到「跟随浏览器」（`null`）。
-  // 工单 261214-21：库里 locale 已 NOT NULL，缺省按平台默认 zh-CN（不再有「跟随浏览器」档）。
+  // #828 + 工单 261214-21：回显——只认 `'zh-CN'` / `'en'` 两个真值；其余（`null` / 缺键 / 脏值）按平台默认
+  // zh-CN 处理。库里 `users.locale` 自迁移 0058 起已 `NOT NULL DEFAULT 'zh-CN'`，没有「跟随浏览器」这一档。
   editForm.locale = user.locale === 'en' ? 'en' : 'zh-CN';
   resetPasswordValue.value = '';
   clearSectionFeedback();
@@ -494,7 +495,7 @@ async function saveProfile() {
       email: editForm.email.trim() || null,
       role: editForm.role,
       fde_name: editForm.fde_name.trim() || null,
-      // #828：默认语言（`null` = 跟随浏览器，`JSON.stringify` 会把 `null` 原样带出去）。
+      // #828 + 工单 261214-21：默认语言（`'zh-CN'` / `'en'`；迁移 0058 取消「跟随浏览器」，写侧 `null` 会被 400 拒）。
       locale: editForm.locale,
     });
     if (error) setSectionError(user, error, 'profile');
@@ -1131,7 +1132,7 @@ onBeforeUnmount(() => {
                     {{ user.role === 'admin' ? t('admin.fde.roleAdmin') : t('admin.fde.roleFde') }}
                   </span>
                 </td>
-                <!-- #828：默认语言列。`null` / 缺键 / 脏值一律渲染「跟随浏览器」（不退化成空或字符串 "null"）。 -->
+                <!-- #828 + 工单 261214-21：默认语言列。迁移 0058 起库里 NOT NULL，`null` / 缺键 / 脏值一律按平台默认 zh-CN 渲染（不再有「跟随浏览器」档）。 -->
                 <td class="truncate px-3 py-2.5" data-test="user-locale-cell">
                   <!-- 工单 261214-21：库里已 NOT NULL；旧数据/缺键按平台默认 zh-CN 渲染（不再有第三档）。 -->
                   <span>{{ user.locale === 'en' ? t('admin.fde.localeEn') : t('admin.fde.localeZh') }}</span>
@@ -1657,8 +1658,8 @@ onBeforeUnmount(() => {
             {{ t('admin.fde.fdeNameLabel') }}
             <input v-model="editForm.fde_name" autocomplete="off" class="rounded-md border border-black/20 px-2 py-1.5 text-sm text-black">
           </label>
-          <!-- #828：默认语言三档。第一档（跟随浏览器）绑定 `:value="null"`⇒ 当前为 `null` 时 v-model 自动选中它
-               （不是空选项、也不是字符串 "null"）；选中后提交 `locale: null`。后两档提交 'zh-CN' / 'en'。 -->
+          <!-- #828 + 工单 261214-21：默认语言两档（`'zh-CN'` / `'en'`）。迁移 0058 取消「跟随浏览器」这一档
+               ⇒ 表单不再有绑定 `:value="null"` 的选项，写侧 `null` 会被 400 拒。 -->
           <label class="flex flex-col gap-1 text-xs text-black/55">
             {{ t('admin.fde.defaultLanguageLabel') }}
             <select

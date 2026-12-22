@@ -40,9 +40,10 @@ export interface AuthUser {
    */
   file_upload_enabled?: boolean;
   /**
-   * issue #828（portal.md §2.2）：账号上存的界面语言偏好。`'zh-CN'` / `'en'` 或 `null`（没设过）。
-   * `null` 的含义是「跟随浏览器」，**不是** 一个语言值——登录侧据此决定要不要改界面语言（见
-   * `applyAccountLocale`）：非 `null` 且与当前不同才应用，`null` 一字不动既有优先级链。
+   * issue #828（portal.md §2.2）：账号上存的界面语言偏好。`'zh-CN'` / `'en'`（迁移 0058 起库里
+   * `users.locale` 是 `NOT NULL DEFAULT 'zh-CN'`，「跟随浏览器」那一档已取消）。
+   * `null` 只是签名上的缺省/缺键（旧后端、残缺响应），**不是** 一个语言值——登录侧据此决定要不要改
+   * 界面语言（见 `applyAccountLocale`）：非 `null` 且与当前不同才应用，`null` 一字不动既有优先级链。
    */
   locale?: string | null;
 }

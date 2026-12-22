@@ -304,7 +304,7 @@ const TEST_MAIL_TEMPLATES = {
  * 收件人/时间戳由调用方给，本函数保持纯函数（单测好钉）。
  * issue #1031 第 1 片：推翻 feat-261111-01 的中英双语——一封探活信只写一种语言，取哪一种由调用方
  * （`http.js` 里 `resolveMailLocale({ userLocale: session.user.locale, req })`）决定：点测试信那位管理员
- * 的账号 locale 是权威，没设过才谈判请求。表里没有的 locale 落回 `zh-CN`。
+ * 的账号 locale 是权威；读不到/空值时才谈判请求（0058 起列 NOT NULL）。表里没有的 locale 落回 `zh-CN`。
  * @param {{to: string, at?: Date|string, locale?: unknown}} opts
  * @returns {{to: string, subject: string, text: string}}
  */

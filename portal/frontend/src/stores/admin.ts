@@ -203,9 +203,10 @@ export interface AdminUser {
    */
   internet_access_enabled?: boolean;
   /**
-   * issue #828（portal.md §2.2）：这个用户的默认语言偏好。`'zh-CN'` / `'en'` 或 `null`（没设过）。
-   * `null` = 「跟随浏览器」，**不是** 一个语言值——管理台表单与列表都据此渲染（`null` 显示「跟随浏览器」，
-   * 不得退化成空选项或字符串 `"null"`）。可选：缺键（旧后端 / 部分响应）也当「跟随浏览器」处理。
+   * issue #828（portal.md §2.2）：这个用户的默认语言偏好。`'zh-CN'` / `'en'`（逻辑上必填：迁移 0058 起
+   * `users.locale` 是 `NOT NULL DEFAULT 'zh-CN'`，「跟随浏览器」那一档已取消）。
+   * 这里仍标可选 + 可 `null`：缺键 / `null` 只可能是旧后端或残缺响应，管理台表单与列表按平台默认
+   * `zh-CN` 渲染（不得退化成空选项或字符串 `"null"`）。
    */
   locale?: string | null;
   role: 'fde' | 'admin';

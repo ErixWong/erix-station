@@ -147,9 +147,9 @@ function toSessionUser(row) {
     // `'f'` 等形状，而消费方（片 B 的 403 闸、前端按钮显隐）的判据是 `=== true` ⇒ 不能靠真值性。
     // 它在 **user DTO 里**，不在登录响应顶层（顶层那个位置是 `mailOtpEnabled`，属宿主判定输入）。
     file_upload_enabled: row.file_upload_enabled === true,
-    // #828 P1：账号级语言偏好（迁移 0048，可空）。`null` = 未设过 = 跟随浏览器。**登录响应与
-    // `GET /api/me` 都靠这一位带出**（四条登录路径与 findSessionUser 均共用本构造点）；P2 前端拿到
-    // 非 `null` 就写 cookie + localStorage。`row.locale` 缺（旧驱动/漏选列）也给 `null`。
+    // #828 P1：账号级语言偏好（迁移 0048 建列；迁移 0058 起 `NOT NULL DEFAULT 'zh-CN'`，不再有「跟随浏览器」那一档）。
+    // **登录响应与 `GET /api/me` 都靠这一位带出**（四条登录路径与 findSessionUser 均共用本构造点）；
+    // 前端拿到该值就写 cookie + localStorage。`row.locale` 缺（旧驱动/漏选列）仍给 `null`（读侧防御兜底）。
     locale: row.locale ?? null,
   };
 }

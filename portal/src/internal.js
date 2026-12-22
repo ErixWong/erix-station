@@ -175,7 +175,7 @@ export function assembleTicket({
         typeof baseDomain === 'string' && baseDomain.length > 0
       ? `${gitIdentity.login}@${baseDomain}`
       : undefined;
-  // issue #1031：账号语言设定。`normalizeLocale` 对非字符串/脏值返回 `null`，正是我们要的「没设过」。
+  // issue #1031：账号语言设定。`normalizeLocale` 对非字符串/脏值返回 `null`（读侧防御：读不到/脏值按未设处理）。
   const locale = normalizeLocale(gitIdentity?.locale);
   return {
     queue_id: queueId,
@@ -200,7 +200,7 @@ export function assembleTicket({
       // 严格布尔：`true` ⇒ agentd 置 `RUN_REVIEW_ONLY='1'`；`false`/null（没声明）⇒ 不设（回落容器默认）。
       review_only: run.review_only === true ? true : null,
       // issue #1031：账号语言设定（`users.locale` 经 `normalizeLocale` 收成 'zh-CN'/'en'/null）。
-      // 与 `git_identity` 同一手法：`null`（没设过）⇒ **整个键不出现**，既有 ticket 形状逐字节不变。
+      // 与 `git_identity` 同一手法：`null`（读不到/脏值）⇒ **整个键不出现**，既有 ticket 形状逐字节不变。
       ...(locale ? { locale } : {}),
       resume: attempts > 1,
       attachments: Array.isArray(message?.attachments) ? message.attachments : [],
