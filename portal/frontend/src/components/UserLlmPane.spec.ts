@@ -270,12 +270,17 @@ describe('UserLlmPane · LLM 配置表单', () => {
     } as unknown as AdminUser;
     const fetchFn = fetchMock((url) => (url === '/api/admin/fdes/alice/llm'
       ? jsonResponse(200, GET_CONFIG)
-      : undefined));
+      : jsonResponse(404, { error: { code: 'not_found', message: 'not found' } })));
     vi.stubGlobal('fetch', fetchFn);
     const pinia = createPinia();
     setActivePinia(pinia);
+    // 事件观测用父级回调（仓库红线：spec 里不许取走 `emitted()`，NODE_ENV=production 下恒空）。
+    const onRetryGitHosts = vi.fn();
     const wrapper = mount(UserLlmPane, {
-      props: { user: AWAITING, providers: PROVIDERS, gitHosts: [] },
+      props: {
+        user: AWAITING, providers: PROVIDERS, gitHosts: [],
+        'onRetry-git-hosts': onRetryGitHosts,
+      },
       global: { plugins: [pinia, i18n] },
     });
     await flushPromises();
@@ -286,7 +291,7 @@ describe('UserLlmPane · LLM 配置表单', () => {
     expect(missing.exists()).toBe(true);
     expect(missing.text()).toContain(String(i18n.global.t('admin.repos.credentialGitHostMissing')));
     await wrapper.get('[data-test="retry-git-hosts"]').trigger('click');
-    expect(wrapper.emitted('retry-git-hosts')).toHaveLength(1);
+    expect(onRetryGitHosts).toHaveBeenCalledTimes(1);
 
     // 加载中 ⇒ 显示 loading，不报错。
     await wrapper.setProps({ gitHostsLoading: true, gitHostsError: null });
