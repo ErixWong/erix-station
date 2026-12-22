@@ -63,6 +63,7 @@ import * as coachRoutes from './coach-routes.js'; // coach S3（工单 §5）：
 import * as market from './market.js'; // #595：能力市场（校验/安装面），本文件只做「匹配+鉴权+转发+审计」
 import * as mcpHubLib from './mcp-hub.js'; // #946 形态③ hub：平台侧 stdio MCP 进程池（本文件只做鉴权+审计+转发）
 import * as mcpCreds from './mcp-credentials.js'; // #946 阶段 3a：平台常驻条目的凭据管理面（只回是否已配、永不回读值）
+import * as mcpPlatform from './mcp-platform.js'; // #1237 切片 2a-1：MCP 平台后端核心（服务器/凭据/授权矩阵/调用历史）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
 // #946 3c：能力调用的进程内计数器（只计数，不往本文件加形状；读数经 `system-metrics.js` 的 `capabilities` 字段下发）
 import { incCapabilityCall, incPolicyDenied } from './capability-metrics.js';
@@ -1242,6 +1243,12 @@ export function createServer({
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
+      if (err instanceof mcpPlatform.McpPlatformError) {
+        // #1237 切片 2a-1：MCP 平台的错误载体（httpStatus/code/details 自带）。
+        // `details` 只有字段名/槽名/原因列/计数，**无凭据值、无 URL 全文**。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        return;
+      }
       if (err instanceof tlsCert.TlsCertError) {
         // #456：证书面的错误一律 `retryable:false`（`tls_cert_expired` 也是——换一张证书才是出路，
         // 重试一万次还是同一张）。`details` 里只有字段名/域名/指纹，**没有 PEM、没有私钥**。
@@ -1303,6 +1310,23 @@ function decodeAdminUserUuid(raw) {
   }
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
     throw new HttpError(400, 'validation_failed', '用户 id 必须是 UUID', { en: 'User id must be a UUID', details: { field: 'id' } });
+  }
+  return id;
+}
+
+/**
+ * MCP 平台面的路径 id 解码（issue #1237）：`:id` 必须是 UUID。
+ * 先判形状再交给 `WHERE id = $1`——畸形串会让 PG 直接 22P02（500），而这是客户端输入。
+ */
+function decodeMcpPlatformId(raw, { entity = 'MCP 服务器', entityEn = 'MCP server' } = {}) {
+  let id;
+  try {
+    id = decodeUuid(raw);
+  } catch {
+    throw new HttpError(400, 'validation_failed', `${entity} id 必须是 UUID`, { en: `${entityEn} id must be a UUID`, details: { field: 'id' } });
+  }
+  if (!UUID_RE.test(id)) {
+    throw new HttpError(400, 'validation_failed', `${entity} id 必须是 UUID`, { en: `${entityEn} id must be a UUID`, details: { field: 'id' } });
   }
   return id;
 }
@@ -2483,6 +2507,144 @@ async function handleAdminApi(req, res, ctx, url) {
       // audit: 委托 — admin.deleteRole 同事务记 admin.role_deleted。
       return sendJson(res, 200, await admin.deleteRole(ctx.pool, roleId, { actorId: session.user.id }));
     }
+  }
+
+  // ---- issue #1237（MCP 平台切片 2a-1）：管理台 MCP 平台配置面 ----
+  // 服务器 CRUD + 凭据写面（只写不读）+ 授权矩阵 + 调用历史。全部已在入口过 `requireAdmin`；
+  // 错误由 `McpPlatformError` 自带 `httpStatus` / `code` / `details`，本文件只做「匹配 + 转发」。
+  // ⚠ 路由顺序：**长路径在前**（`/servers/:id/logs/clear` → `/servers/:id/credentials[/:slot]` →
+  // `/servers/:id/enabled` → `/servers/:id`）。正则都锚定 `$` 不会真撞，但排长→短能让后来加路由的人
+  // 不用先证明「不会撞」。旧 `/api/admin/mcp/credentials`（能力条目平台凭据，§4.18-2b）**暂留**，路径不重叠。
+  if (pathname === '/api/admin/mcp/servers') {
+    if (req.method === 'GET') return sendJson(res, 200, await mcpPlatform.listServers(ctx.pool));
+    if (req.method === 'POST') {
+      // audit: 委托 — mcp-platform.createServer 同事务记 admin.mcp_server_created。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      return sendJson(res, 201, await mcpPlatform.createServer(ctx.pool, body, { actorId: session.user.id }));
+    }
+    throw methodNotAllowed();
+  }
+
+  if (pathname === '/api/admin/mcp/grants') {
+    if (req.method === 'GET') return sendJson(res, 200, await mcpPlatform.listGrants(ctx.pool));
+    if (req.method === 'PUT') {
+      // audit: 委托 — mcp-platform.setGrant 同事务记 admin.mcp_grant_updated。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, await mcpPlatform.setGrant(ctx.pool, {
+        role_id: body?.role_id, server_id: body?.server_id, allowed: body?.allowed,
+      }, { actorId: session.user.id }));
+    }
+    throw methodNotAllowed();
+  }
+
+  if (pathname === '/api/admin/mcp/logs') {
+    if (req.method === 'GET') {
+      return sendJson(res, 200, await mcpPlatform.listLogs(ctx.pool, {
+        server_id: url.searchParams.get('server'),
+        role_id: url.searchParams.get('role'),
+        user_id: url.searchParams.get('user'),
+        kind: url.searchParams.get('kind'),
+        outcome: url.searchParams.get('outcome'),
+        before: url.searchParams.get('before'),
+        limit: url.searchParams.get('limit'),
+      }));
+    }
+    throw methodNotAllowed();
+  }
+
+  if (pathname === '/api/admin/mcp/logs/clear') {
+    if (req.method === 'POST') {
+      // audit: 委托 — mcpPlatform.clearLogs 同事务记 admin.mcp_logs_cleared。
+      return sendJson(res, 200, await mcpPlatform.clearLogs(ctx.pool, { serverId: null }, { actorId: session.user.id }));
+    }
+    throw methodNotAllowed();
+  }
+
+  const adminMcpLogMatch = pathname.match(/^\/api\/admin\/mcp\/logs\/([^/]+)$/);
+  if (adminMcpLogMatch) {
+    if (req.method === 'GET') {
+      const logId = decodeMcpPlatformId(adminMcpLogMatch[1], { entity: '调用历史', entityEn: 'call log' });
+      return sendJson(res, 200, await mcpPlatform.getLog(ctx.pool, logId));
+    }
+    throw methodNotAllowed();
+  }
+
+  const adminMcpServerLogsClearMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)\/logs\/clear$/);
+  if (adminMcpServerLogsClearMatch) {
+    if (req.method === 'POST') {
+      // audit: 委托 — mcpPlatform.clearLogs 同事务记 admin.mcp_logs_cleared。
+      const serverId = decodeMcpPlatformId(adminMcpServerLogsClearMatch[1]);
+      return sendJson(res, 200, await mcpPlatform.clearLogs(ctx.pool, { serverId }, { actorId: session.user.id }));
+    }
+    throw methodNotAllowed();
+  }
+
+  const adminMcpCredSlotMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)\/credentials\/([^/]+)$/);
+  if (adminMcpCredSlotMatch) {
+    // audit: 委托 — mcp-platform.setCredentialValue / clearCredentialValue 同事务记
+    // admin.mcp_credential_set / admin.mcp_credential_cleared（details 只有 {slot,set}，绝不含值）。
+    const serverId = decodeMcpPlatformId(adminMcpCredSlotMatch[1]);
+    let slot;
+    try {
+      slot = decodeURIComponent(adminMcpCredSlotMatch[2]);
+    } catch {
+      throw new HttpError(400, 'validation_failed', 'slot 编码非法', { en: 'invalid slot encoding', details: { field: 'slot' } });
+    }
+    if (req.method === 'PUT') {
+      // audit: 委托 — mcpPlatform.setCredentialValue 同事务记 admin.mcp_credential_set。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, await mcpPlatform.setCredentialValue(ctx.pool, serverId, slot, body?.value, { actorId: session.user.id }));
+    }
+    if (req.method === 'DELETE') {
+      // audit: 委托 — mcpPlatform.clearCredentialValue 同事务记 admin.mcp_credential_cleared。
+      return sendJson(res, 200, await mcpPlatform.clearCredentialValue(ctx.pool, serverId, slot, { actorId: session.user.id }));
+    }
+    throw methodNotAllowed();
+  }
+
+  const adminMcpCredListMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)\/credentials$/);
+  if (adminMcpCredListMatch) {
+    if (req.method === 'GET') {
+      const serverId = decodeMcpPlatformId(adminMcpCredListMatch[1]);
+      return sendJson(res, 200, { items: await mcpPlatform.listCredentials(ctx.pool, serverId) });
+    }
+    throw methodNotAllowed();
+  }
+
+  const adminMcpEnabledMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)\/enabled$/);
+  if (adminMcpEnabledMatch) {
+    if (req.method === 'POST') {
+      // audit: 委托 — mcpPlatform.setServerEnabled 同事务记 admin.mcp_server_enabled / _disabled。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      const serverId = decodeMcpPlatformId(adminMcpEnabledMatch[1]);
+      return sendJson(res, 200, await mcpPlatform.setServerEnabled(ctx.pool, serverId, body?.enabled, { actorId: session.user.id }));
+    }
+    throw methodNotAllowed();
+  }
+
+  const adminMcpServerMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)$/);
+  if (adminMcpServerMatch) {
+    // audit: 委托 — mcp-platform 的 updateServer / deleteServer 同事务记
+    // admin.mcp_server_updated / admin.mcp_server_deleted。
+    const serverId = decodeMcpPlatformId(adminMcpServerMatch[1]);
+    if (req.method === 'GET') {
+      return sendJson(res, 200, await mcpPlatform.getServer(ctx.pool, serverId));
+    }
+    if (req.method === 'PUT') {
+      // audit: 委托 — mcpPlatform.updateServer 同事务记 admin.mcp_server_updated。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, await mcpPlatform.updateServer(ctx.pool, serverId, body, { actorId: session.user.id }));
+    }
+    if (req.method === 'DELETE') {
+      // audit: 委托 — mcpPlatform.deleteServer 同事务记 admin.mcp_server_deleted。
+      return sendJson(res, 200, await mcpPlatform.deleteServer(ctx.pool, serverId, { actorId: session.user.id }));
+    }
+    throw methodNotAllowed();
   }
 
   // admin 用户管理（issue #38 Phase B2 admin UI）

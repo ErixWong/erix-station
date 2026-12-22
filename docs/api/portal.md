@@ -6791,3 +6791,56 @@ Clears `totp_secret` and `last_totp_step`, then revokes every unrevoked login se
 ### `POST /api/admin/users/:id/totp-enroll`
 
 Creates a new 20-byte TOTP seed for an existing user (replacing any previous binding), clears `last_totp_step`, and atomically revokes every unrevoked login session. Returns `{ "user": <safe user>, "totp_secret": "...", "totp_uri": "otpauth://..." }`; the seed is shown only in this response and never appears in user listings or later endpoints. A missing user returns `404 not_found`; a non-admin session returns `403 forbidden`.
+
+### 4.26 MCP platform admin API (`/api/admin/mcp/*`, issue #1237 slice 2a-1)
+
+The management face of the MCP platform (`docs/design/mcp-platform.md` §6 / §9). Every endpoint below sits inside
+`handleAdminApi` and therefore passes the entry `requireAdmin` gate: a non-admin session gets `403 forbidden` before
+any handler runs. Errors use the usual envelope, carried by `McpPlatformError` (`httpStatus` / `code` / `details`):
+
+- `400 validation_failed` + `details.field` for bad input (mark/url/timeout/protocol/header/slot/value, malformed `:id`);
+- `404 not_found` when the server / credential slot / call-log row does not exist (`role_not_found` /
+  `server_not_found` on the grants matrix);
+- `409 mark_taken` when the `mark` is already used; `409 mcp_not_ready` from the enable gate (see below).
+
+`:id` path parameters must be UUIDs (`decodeMcpPlatformId`): a wrong shape is `400 validation_failed` with
+`details.field='id'` — it never reaches the database (no `22P02`).
+
+**Validation rules (pure functions in `portal/src/mcp-platform.js`, unit-testable on their own)**:
+`mark` matches `^[a-z0-9][a-z0-9_-]{0,31}$`; `url` must be `http`/`https` and must not carry userinfo
+(`user:pass@host`); `timeout_ms` is an integer in `1000..300000`; `protocol` is one of `auto` / `2025-11-25` /
+`2026-07-28`; a credential `target` must be a valid HTTP token (no CR/LF, no control characters) and must not
+collide case-insensitively with the transport-managed headers (`Host`, `Content-Length`, `Content-Type`, `Accept`,
+`Transfer-Encoding`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Mcp-Method`, `Mcp-Name`); the same
+`target` may not be declared twice on one server (case-insensitive). A slot name is 1..64 characters and matches
+either the mark charset or `^[A-Za-z_][A-Za-z0-9_]*$`. `name` is non-empty (≤200), `description` is non-empty (≤500).
+
+**Credential write-only red line (design §11.3)**: no response on this surface ever returns a credential value —
+the credential list returns only `has_value`, and the `SELECT` does not even read the `value_plain` column.
+Audit details for credential writes are exactly `{slot, set}` — no value, no length, no hash.
+
+| Method + path | Request | Response |
+|---|---|---|
+| `GET /api/admin/mcp/servers` | — | `200 {"items":[...]}`; each row carries `id/mark/name/description/url/protocol/timeout_ms/enabled/last_check_at/last_check_ok/last_error_code/tools_cache_at/updated_at/created_at` plus `tool_count` (length of `tools_cache`), `granted_role_count` and `history_bytes` (`COALESCE(SUM(mcp_call_logs.bytes),0)` grouped by `server_id`). No credential values |
+| `POST /api/admin/mcp/servers` | `{"mark","name","description","url","protocol?","timeout_ms?","credentials?":[{"name","target","required?","description?"}]}` | `201` with the created server detail. `enabled` is always `false`. `mark` clash ⇒ `409 mark_taken`. Audit `admin.mcp_server_created` (details: `mark`, `name`, `url_host` only — never the URL's userinfo/query — and `credential_slots`, names only) |
+| `GET /api/admin/mcp/servers/:id` | — | `200` server detail: the list fields plus `credentials:[{name,target,required,description,has_value,updated_at}]` (**declaration + `has_value` only**). Missing ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id` | any subset of `{"mark","name","description","url","protocol","timeout_ms","credentials"}` | `200` updated server detail. Credential declarations are aligned by `name`: an existing slot updates `target`/`required`/`description`, a new slot is inserted (value `NULL`), a slot missing from the list is deleted together with its value. **Config invalidation**: when `url`/`protocol`/`timeout_ms` or any credential declaration changes, `last_check_ok` resets to `false`, `tools_cache` to `[]` and `tools_cache_at` to `NULL` (a `name`/`description`/`mark`-only edit does **not** reset the gate). `mark` clash ⇒ `409 mark_taken`. Audit `admin.mcp_server_updated` with `changed` = the list of field **names** |
+| `DELETE /api/admin/mcp/servers/:id` | — | `200 {"id","mark","deleted":true}`. Credentials and grants cascade; `mcp_call_logs` rows are kept (no foreign key — history stays readable through its snapshots). Audit `admin.mcp_server_deleted` |
+| `POST /api/admin/mcp/servers/:id/enabled` | `{"enabled": true|false}` | `200` server detail. **Enable gate**: enabling requires every `required` credential slot to have a value, `last_check_ok === true` **and** a non-empty `tools_cache`; otherwise `409 mcp_not_ready` with `details.reasons` a subset of `["missing_credentials","not_tested","tools_not_refreshed"]`. Disabling is always allowed. Audit `admin.mcp_server_enabled` / `admin.mcp_server_disabled` |
+| `GET /api/admin/mcp/servers/:id/credentials` | — | `200 {"items":[{"name","target","required","description","has_value","updated_at"}]}` — **never** `value_plain`. Missing server ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id/credentials/:slot` | `{"value": "<1..4096 characters>"}` | `200 {"slot","set":true}` (no value). Empty or oversized `value` ⇒ `400 validation_failed` (`details.field='value'`; clearing is expressed with the delete verb, not an empty string); unknown slot ⇒ `404 not_found`. Writing a value resets the gate. Audit `admin.mcp_credential_set` with `{slot, set:true}` |
+| `DELETE /api/admin/mcp/servers/:id/credentials/:slot` | — | `200 {"slot","set":false}`; sets `value_plain` to `NULL` and resets the gate. Audit `admin.mcp_credential_cleared` with `{slot, set:false}` |
+| `GET /api/admin/mcp/grants` | — | `200 {"roles":[{id,name,display_name,is_admin}],"servers":[{id,mark,name,enabled}],"grants":[{role_id,server_id,tools}]}` — the matrix data. `tools: null` means "all current and future tools of that server" (design §4) |
+| `PUT /api/admin/mcp/grants` | `{"role_id","server_id","allowed"}` | `200 {"role_id","server_id","allowed"}`. `allowed: true` inserts with `tools = NULL` (`ON CONFLICT DO NOTHING`); `false` deletes the row. Non-boolean `allowed` ⇒ `400 validation_failed`; unknown role ⇒ `404 role_not_found`; unknown server ⇒ `404 server_not_found`. Audit `admin.mcp_grant_updated` with `{role_id, server_id, allowed}` |
+| `GET /api/admin/mcp/logs` | query `server`, `role`, `user`, `kind`, `outcome`, `before`, `limit` | `200 {"items":[...],"limit":N}`. Default `limit` 50, capped at 200. Rows carry `id/server_id/server_mark/role_id/role_name/user_id/user_login/kind/tool/outcome/error_code/duration_ms/bytes/created_at` — **no `request`/`response` text**. Ordered `created_at DESC, id DESC`; `before` is a `created_at` cursor (ISO or any parseable date-time). Unknown `kind`/`outcome` or an unparseable `before` ⇒ `400 validation_failed` |
+| `GET /api/admin/mcp/logs/:id` | — | `200` the full row, including the original `request` and `response` text. Missing ⇒ `404 not_found` |
+| `POST /api/admin/mcp/servers/:id/logs/clear` | — | `200 {"deleted":N}` — deletes the call history of that server only. Audit `admin.mcp_logs_cleared` with `{server_id, deleted}` |
+| `POST /api/admin/mcp/logs/clear` | — | `200 {"deleted":N}` — clears the whole call history. Audit `admin.mcp_logs_cleared` with `{server_id: null, deleted}` |
+
+Notes:
+- The connectivity-test and refresh-tools endpoints (`POST …/test`, `POST …/refresh-tools`) and the internal call
+  endpoints belong to slice 2a-2 and are **not** part of this contract yet.
+- The legacy `/api/admin/mcp/credentials` surface (§4.18-2b, platform-resident capability credentials) is still live
+  and is a different path — it is not affected by this section.
+- Retention (design §8) is a background duty, not an endpoint: `purgeOldLogs` deletes `created_at` older than the
+  configured retention window in batches (`batchSize`, default 1000) and is driven by the hourly reaper slot.

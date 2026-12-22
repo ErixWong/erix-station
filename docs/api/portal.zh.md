@@ -6777,3 +6777,52 @@ Clears `totp_secret` and `last_totp_step`, then revokes every unrevoked login se
 ### `POST /api/admin/users/:id/totp-enroll`
 
 Creates a new 20-byte TOTP seed for an existing user (replacing any previous binding), clears `last_totp_step`, and atomically revokes every unrevoked login session. Returns `{ "user": <safe user>, "totp_secret": "...", "totp_uri": "otpauth://..." }`; the seed is shown only in this response and never appears in user listings or later endpoints. A missing user returns `404 not_found`; a non-admin session returns `403 forbidden`.
+
+### 4.26 MCP 平台管理面（`/api/admin/mcp/*`，issue #1237 切片 2a-1）
+
+MCP 平台的管理台面（`docs/design/mcp-platform.md` §6 / §9）。下面每个端点都在 `handleAdminApi` 里，因此先过
+入口的 `requireAdmin`：非管理员会话在任何 handler 跑起来之前就得到 `403 forbidden`。错误走统一信封，由
+`McpPlatformError` 承载（`httpStatus` / `code` / `details`）：
+
+- 输入非法（mark/url/timeout/protocol/头名/槽名/凭据值、`:id` 形状不对）⇒ `400 validation_failed` + `details.field`；
+- 服务器 / 凭据槽 / 调用历史行不存在 ⇒ `404 not_found`（授权矩阵上是 `role_not_found` / `server_not_found`）；
+- `mark` 已被占用 ⇒ `409 mark_taken`；启用闸不满足 ⇒ `409 mcp_not_ready`（见下）。
+
+`:id` 路径参数必须是 UUID（`decodeMcpPlatformId`）：形状不对就是 `400 validation_failed`
+（`details.field='id'`），**不**交给数据库（不产生 `22P02`）。
+
+**校验规则（`portal/src/mcp-platform.js` 里的纯函数，可单独单测）**：`mark` 匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`；
+`url` 只允许 `http`/`https` 且不得带 userinfo（`user:pass@host`）；`timeout_ms` 是 `1000..300000` 的整数；
+`protocol` 取 `auto` / `2025-11-25` / `2026-07-28`；凭据 `target` 必须是合法 HTTP token（不得含 CR/LF 或控制字符），
+且不得与传输层自管头（`Host`、`Content-Length`、`Content-Type`、`Accept`、`Transfer-Encoding`、`Connection`、
+`Mcp-Session-Id`、`Mcp-Protocol-Version`、`Mcp-Method`、`Mcp-Name`）大小写不敏感地撞名；同一台服务器上同一个
+`target` 也不得声明两次（大小写不敏感）。槽名 1..64 字符，**或**匹配 mark 字符集**或**匹配
+`^[A-Za-z_][A-Za-z0-9_]*$`。`name` 非空（≤200），`description` 非空（≤500）。
+
+**凭据只写不读红线（设计契约 §11.3）**：本面的任何响应都不回凭据值——凭据列表只给 `has_value`，
+而且 `SELECT` 里**根本不读** `value_plain` 列。凭据写入的审计 `details` 就 `{slot, set}` 两个键——不含值、不含长度、
+不含哈希。
+
+| Method + path | 请求 | 响应 |
+|---|---|---|
+| `GET /api/admin/mcp/servers` | — | `200 {"items":[...]}`；每行含 `id/mark/name/description/url/protocol/timeout_ms/enabled/last_check_at/last_check_ok/last_error_code/tools_cache_at/updated_at/created_at`，外加 `tool_count`（`tools_cache` 数组长度）、`granted_role_count` 与 `history_bytes`（按 `server_id` 聚合的 `COALESCE(SUM(mcp_call_logs.bytes),0)`）。不含凭据值 |
+| `POST /api/admin/mcp/servers` | `{"mark","name","description","url","protocol?","timeout_ms?","credentials?":[{"name","target","required?","description?"}]}` | `201` + 新建服务器详情。`enabled` 恒为 `false`。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_created`（details 只记 `mark`、`name`、`url_host`（只到主机名，绝不记 userinfo/查询串）与 `credential_slots`（只有槽名）） |
+| `GET /api/admin/mcp/servers/:id` | — | `200` 服务器详情：列表字段 + `credentials:[{name,target,required,description,has_value,updated_at}]`（**只有声明与 `has_value`**）。不存在 ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id` | `{"mark","name","description","url","protocol","timeout_ms","credentials"}` 的任意子集 | `200` + 更新后的服务器详情。凭据声明按 `name` 对齐：已有槽更新 `target`/`required`/`description`，新槽插入（值 `NULL`），列表里消失的槽连同其值一起删除。**配置失效**：`url`/`protocol`/`timeout_ms` 或任一凭据声明变化 ⇒ `last_check_ok` 复位 `false`、`tools_cache` 置 `[]`、`tools_cache_at` 置 `NULL`（只改 `name`/`description`/`mark` **不**重置闸）。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_updated`，`changed` 是变化字段的**名字**列表 |
+| `DELETE /api/admin/mcp/servers/:id` | — | `200 {"id","mark","deleted":true}`。凭据与授权级联删；`mcp_call_logs` 行保留（无外键——历史靠快照仍可读）。审计 `admin.mcp_server_deleted` |
+| `POST /api/admin/mcp/servers/:id/enabled` | `{"enabled": true|false}` | `200` + 服务器详情。**启用闸**：启用要求所有 `required` 凭据槽都有值、`last_check_ok === true` **且** `tools_cache` 非空；任一不满足 ⇒ `409 mcp_not_ready`，`details.reasons` 是 `["missing_credentials","not_tested","tools_not_refreshed"]` 的子集。停用总是允许。审计 `admin.mcp_server_enabled` / `admin.mcp_server_disabled` |
+| `GET /api/admin/mcp/servers/:id/credentials` | — | `200 {"items":[{"name","target","required","description","has_value","updated_at"}]}`——**绝不含** `value_plain`。服务器不存在 ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id/credentials/:slot` | `{"value": "<1..4096 个字符>"}` | `200 {"slot","set":true}`（不含值）。`value` 为空或超长 ⇒ `400 validation_failed`（`details.field='value'`；清空用删除动词表达，不用空串）；槽不存在 ⇒ `404 not_found`。写值会重置闸。审计 `admin.mcp_credential_set`，details `{slot, set:true}` |
+| `DELETE /api/admin/mcp/servers/:id/credentials/:slot` | — | `200 {"slot","set":false}`；把 `value_plain` 置 `NULL` 并重置闸。审计 `admin.mcp_credential_cleared`，details `{slot, set:false}` |
+| `GET /api/admin/mcp/grants` | — | `200 {"roles":[{id,name,display_name,is_admin}],"servers":[{id,mark,name,enabled}],"grants":[{role_id,server_id,tools}]}`——授权矩阵数据。`tools: null` 表示「该服务器当前与未来的全部工具」（设计契约 §4） |
+| `PUT /api/admin/mcp/grants` | `{"role_id","server_id","allowed"}` | `200 {"role_id","server_id","allowed"}`。`allowed: true` ⇒ 插入（`tools = NULL`，`ON CONFLICT DO NOTHING`）；`false` ⇒ 删行。`allowed` 非布尔 ⇒ `400 validation_failed`；角色不存在 ⇒ `404 role_not_found`；服务器不存在 ⇒ `404 server_not_found`。审计 `admin.mcp_grant_updated`，details `{role_id, server_id, allowed}` |
+| `GET /api/admin/mcp/logs` | 查询串 `server`、`role`、`user`、`kind`、`outcome`、`before`、`limit` | `200 {"items":[...],"limit":N}`。`limit` 默认 50、上限 200。行含 `id/server_id/server_mark/role_id/role_name/user_id/user_login/kind/tool/outcome/error_code/duration_ms/bytes/created_at`，**不含 `request`/`response` 全文**。按 `created_at DESC, id DESC` 排序；`before` 是 `created_at` 游标（ISO 或任何可解析时间串）。`kind`/`outcome` 不在枚举内或 `before` 不可解析 ⇒ `400 validation_failed` |
+| `GET /api/admin/mcp/logs/:id` | — | `200` 完整行，含 `request` 与 `response` 原文。不存在 ⇒ `404 not_found` |
+| `POST /api/admin/mcp/servers/:id/logs/clear` | — | `200 {"deleted":N}`——只清该服务器的调用历史。审计 `admin.mcp_logs_cleared`，details `{server_id, deleted}` |
+| `POST /api/admin/mcp/logs/clear` | — | `200 {"deleted":N}`——清空全部调用历史。审计 `admin.mcp_logs_cleared`，details `{server_id: null, deleted}` |
+
+补充：
+- 连通性测试与刷新工具端点（`POST …/test`、`POST …/refresh-tools`）以及内部调用端点属于切片 2a-2，**不在**本契约内。
+- 旧 `/api/admin/mcp/credentials`（§4.18-2b，能力条目的平台凭据）仍然保留，路径不同，不受本节影响。
+- 保留期（设计契约 §8）是后台职责而非端点：`purgeOldLogs` 按配置的保留天数**分批**（`batchSize` 默认 1000）
+  删除更早的 `created_at` 行，由小时级 reaper 槽位驱动。
