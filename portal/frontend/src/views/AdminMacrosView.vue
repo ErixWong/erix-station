@@ -16,6 +16,8 @@ import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { kindMessageKey } from '../lib/macroView';
 import MacroTemplateForm from '../components/MacroTemplateForm.vue';
+import Pagination from '../components/Pagination.vue';
+import type { PaginationMeta } from '../lib/pagination';
 
 interface AdminTemplate {
   id: string;
@@ -43,25 +45,66 @@ const includeDeleted = ref(false);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const resultText = ref<string | null>(null);
+/** 页码式分页状态（#1213 §1.3）：1-based 当前页 / 每页条数（缺省 10）/ 后端给的 total 与 total_pages。 */
+const PAGE_SIZE_DEFAULT = 10;
+const page = ref(1);
+const pageSize = ref(PAGE_SIZE_DEFAULT);
+const total = ref(0);
+const totalPages = ref(0);
+/** 请求代次：只有最新一次列表请求的响应能落地（翻页/切 includeDeleted 交错时不串味）。 */
+let listSeq = 0;
 
 // ── 列表 ──────────────────────────────────────────────────────────────────────
 async function load(): Promise<void> {
+  const seq = ++listSeq;
+  const wantPage = page.value;
+  const wantSize = pageSize.value;
   loading.value = true;
   error.value = null;
   try {
-    const res = await api<{ items: AdminTemplate[] }>(
-      `/api/admin/macro-templates${includeDeleted.value ? '?includeDeleted=true' : ''}`,
+    const q = new URLSearchParams();
+    if (includeDeleted.value) q.set('includeDeleted', 'true');
+    q.set('page', String(wantPage));
+    q.set('page_size', String(wantSize));
+    const res = await api<{ items: AdminTemplate[]; pagination?: Partial<PaginationMeta> }>(
+      `/api/admin/macro-templates?${q.toString()}`,
     );
-    rows.value = res.items;
+    if (seq !== listSeq) return;
+    rows.value = res.items ?? [];
+    const p = res.pagination ?? {};
+    const safeTotal = Number.isFinite(Number(p.total)) && Number(p.total) >= 0
+      ? Number(p.total) : rows.value.length;
+    page.value = Number.isFinite(Number(p.page)) && Number(p.page) >= 1 ? Number(p.page) : wantPage;
+    pageSize.value = Number.isFinite(Number(p.page_size)) && Number(p.page_size) >= 1
+      ? Number(p.page_size) : wantSize;
+    total.value = safeTotal;
+    totalPages.value = Number.isFinite(Number(p.total_pages))
+      ? Number(p.total_pages) : Math.ceil(safeTotal / pageSize.value);
   } catch (e) {
+    if (seq !== listSeq) return;
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
-    loading.value = false;
+    if (seq === listSeq) loading.value = false;
   }
+}
+
+/** 翻页：带当前筛选重取该页。 */
+function onPageChange(next: number): void {
+  if (next === page.value) return; // 吞掉切条数配对的 `update:page`(1)
+  page.value = next;
+  void load();
+}
+
+/** 切每页条数：页码归 1。 */
+function onPageSizeChange(next: number): void {
+  pageSize.value = next;
+  page.value = 1;
+  void load();
 }
 
 function toggleIncludeDeleted(): void {
   includeDeleted.value = !includeDeleted.value;
+  page.value = 1; // 数据集变了 ⇒ 页码归 1
   void load();
 }
 
@@ -258,6 +301,19 @@ onMounted(() => { void load(); });
     <p v-if="!loading && rows.length === 0 && !error" data-test="macros-empty" class="text-sm text-black/60">
       {{ t('admin.macros.empty') }}
     </p>
+
+    <!-- 页码条（#1213）：`total > 0` 才显示；越界页（items 空而 total 真）也保留页码条。 -->
+    <Pagination
+      v-if="!error && total > 0"
+      :page="page"
+      :page_size="pageSize"
+      :total="total"
+      :total_pages="totalPages"
+      :loading="loading"
+      data-test="macros-pagination"
+      @update:page="onPageChange"
+      @update:page-size="onPageSizeChange"
+    />
 
     <!-- 删除规则说明（两句话，常驻在列表下方） -->
     <p data-test="macros-delete-hint" class="text-xs text-black/55">{{ t('admin.macros.deleteHint') }}</p>

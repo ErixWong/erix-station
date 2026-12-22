@@ -5,7 +5,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import AdminMacrosView from './AdminMacrosView.vue';
 import { i18n, setLocale } from '../i18n';
 import { AUDIENCES } from '@shared/macro-kinds';
-import { readFileSync } from 'node:fs';
+import macroTemplateFormSource from '../components/MacroTemplateForm.vue?raw';
 
 interface Recorded { url: string; method: string; body: unknown; params: URLSearchParams }
 type Handler = (c: Recorded) => Response | undefined;
@@ -388,9 +388,51 @@ describe('审查修复：防重提交 / 整数清空 / 软删行 / audience 单�
     // ⚠ 光断渲染值**抓不到「抄字面量」**：当前 `AUDIENCES` 恰好就是 ['all','admin']，
     //   硬编码一份一模一样的选项，上面那条照样绿（实测变异就是这么活下来的）。
     //   ⇒ 必须从**源码**断「选项是遍历 shared 枚举渲染的」。
-    // vitest 的 cwd = portal/frontend（npm test 的工作目录）
-    const src = readFileSync('src/components/MacroTemplateForm.vue', 'utf8');
+    // vitest 下 jsdom 环境里 `node:fs` 会被 externalize（`No such built-in module: node:`）
+    // ⇒ 源码文本走 vite `?raw` 导入（同 terminationReasons.spec 的做法）。
+    const src = macroTemplateFormSource;
     expect(src).toContain('v-for="a in AUDIENCES"');
     expect(src).not.toMatch(/<option\s+value="(all|admin)"/);
+  });
+});
+
+describe('⑥ 页码式分页（#1213）：page/page_size 请求、翻页、切条数回第 1 页', () => {
+  const pg = (n: number, ids: string[]) => json(200, {
+    items: ids.map((id) => tpl(id)),
+    pagination: { page: n, page_size: 10, total: 21, total_pages: 3 },
+  });
+
+  it('首屏带 page=1&page_size=10；total_pages>1 ⇒ 页码条可见', async () => {
+    const { wrapper, calls } = await mountView((c) => (c.url.startsWith('/api/admin/macro-templates')
+      ? pg(1, ['t-1']) : undefined));
+    expect(calls[0].params.get('page')).toBe('1');
+    expect(calls[0].params.get('page_size')).toBe('10');
+    expect(calls[0].params.has('cursor')).toBe(false);
+    const bar = wrapper.get('[data-test="macros-pagination"]');
+    expect(bar.find('[data-test="pagination-page-3"]').exists()).toBe(true);
+  });
+
+  it('点第 2 页 ⇒ 带 page=2 重拉，行被替换', async () => {
+    const { wrapper, calls } = await mountView((c) => {
+      if (!c.url.startsWith('/api/admin/macro-templates')) return undefined;
+      return c.params.get('page') === '2' ? pg(2, ['t-page2']) : pg(1, ['t-1']);
+    });
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(calls[calls.length - 1].params.get('page')).toBe('2');
+    expect(wrapper.findAll('[data-test="macro-row"]').map((r) => r.attributes('data-template-id')))
+      .toEqual(['t-page2']);
+  });
+
+  it('勾「含已删除」⇒ 页码归 1 且带 includeDeleted=true', async () => {
+    const { wrapper, calls } = await mountView((c) => (c.url.startsWith('/api/admin/macro-templates')
+      ? pg(1, ['t-1']) : undefined));
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="macros-include-deleted"]').setValue(true);
+    await flushPromises();
+    const last = calls[calls.length - 1].params;
+    expect(last.get('includeDeleted')).toBe('true');
+    expect(last.get('page')).toBe('1');
   });
 });

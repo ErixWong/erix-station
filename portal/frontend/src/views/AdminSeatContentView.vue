@@ -16,6 +16,8 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import AdminSeatTreeNode from '../components/AdminSeatTreeNode.vue';
 import AdminTranscript from '../components/AdminTranscript.vue';
+import Pagination from '../components/Pagination.vue';
+import type { PaginationMeta } from '../lib/pagination';
 import { renderMarkdown } from '../lib/markdown';
 import { isMarkdownName, previewChannel, streamMediaKind } from '../lib/previewRoute';
 import {
@@ -33,8 +35,8 @@ const store = useAdminSeatContentStore();
 const route = useRoute();
 const router = useRouter();
 
-/** 会话列表一页的条数（工单定稿：50；「加载更多」再要一页）。 */
-const SESSION_PAGE_SIZE = 50;
+/** 会话列表一页的条数缺省（#1213 §1.3：十进一页；页码式分页）。 */
+const SESSION_PAGE_SIZE_DEFAULT = 10;
 /** 文件树根：相对该工位 `~/projects` 的 `'.'`（与后端缺省一致，前端不拼绝对路径）。 */
 const TREE_ROOT = '.';
 /** 会话 `cwd` 与一级目录互转用的公共前缀（`~/projects`，与 `dirNameOfCwd` 同口径）。 */
@@ -46,8 +48,14 @@ const usersLoading = ref(false);
 
 // ── 左栏上：会话清单 ──
 const sessions = ref<SeatSession[]>([]);
-const sessionsCursor = ref<string | null>(null);
 const sessionsLoading = ref(false);
+/** 页码式分页状态（#1213）：1-based 当前页 / 每页条数 / 后端给的 total 与 total_pages。 */
+const sessionsPage = ref(1);
+const sessionsPageSize = ref(SESSION_PAGE_SIZE_DEFAULT);
+const sessionsTotal = ref(0);
+const sessionsTotalPages = ref(0);
+/** 会话列表请求代次：过期响应（翻页/改筛选交错）直接丢弃。 */
+let sessionsSeq = 0;
 const sessionsError = ref('');
 const searchQ = ref('');
 const includeArchived = ref(false);
@@ -124,8 +132,11 @@ function syncQuery(): void {
 
 // ── 取数 ──
 
-async function reloadSessions(append = false): Promise<void> {
+async function reloadSessions(): Promise<void> {
   if (!selectedFde.value) return;
+  const seq = ++sessionsSeq;
+  const wantPage = sessionsPage.value;
+  const wantSize = sessionsPageSize.value;
   sessionsLoading.value = true;
   sessionsError.value = '';
   try {
@@ -133,18 +144,48 @@ async function reloadSessions(append = false): Promise<void> {
       cwd: dirFilter.value || undefined,
       q: searchQ.value.trim() || undefined,
       includeArchived: includeArchived.value,
-      cursor: append ? sessionsCursor.value ?? undefined : undefined,
-      limit: SESSION_PAGE_SIZE,
+      page: wantPage,
+      pageSize: wantSize,
     });
+    if (seq !== sessionsSeq) return; // 过期响应丢弃
     const items = page.items ?? [];
-    sessions.value = append ? [...sessions.value, ...items] : items;
-    // 游标原样保存（不透明字符串），下一页原样传回。
-    sessionsCursor.value = page.next_cursor ?? null;
+    sessions.value = items;
+    const p = (page.pagination ?? {}) as Partial<PaginationMeta>;
+    const safeTotal = Number.isFinite(Number(p.total)) && Number(p.total) >= 0
+      ? Number(p.total) : items.length;
+    sessionsPage.value = Number.isFinite(Number(p.page)) && Number(p.page) >= 1
+      ? Number(p.page) : wantPage;
+    sessionsPageSize.value = Number.isFinite(Number(p.page_size)) && Number(p.page_size) >= 1
+      ? Number(p.page_size) : wantSize;
+    sessionsTotal.value = safeTotal;
+    sessionsTotalPages.value = Number.isFinite(Number(p.total_pages))
+      ? Number(p.total_pages) : Math.ceil(safeTotal / sessionsPageSize.value);
   } catch (e) {
+    if (seq !== sessionsSeq) return;
     sessionsError.value = e instanceof Error ? e.message : String(e);
   } finally {
-    sessionsLoading.value = false;
+    if (seq === sessionsSeq) sessionsLoading.value = false;
   }
+}
+
+/** 数据集变了（改筛选 / 换 FDE / 换目录）：页码归 1 后重取。 */
+function resetSessionsAndReload(): void {
+  sessionsPage.value = 1;
+  void reloadSessions();
+}
+
+/** 翻页：带当前筛选重取该页。 */
+function onSessionsPageChange(next: number): void {
+  if (next === sessionsPage.value) return; // 吞掉切条数配对的 `update:page`(1)
+  sessionsPage.value = next;
+  void reloadSessions();
+}
+
+/** 切每页条数：页码归 1。 */
+function onSessionsPageSizeChange(next: number): void {
+  sessionsPageSize.value = next;
+  sessionsPage.value = 1;
+  void reloadSessions();
 }
 
 async function loadDir(path: string, append = false): Promise<void> {
@@ -188,8 +229,7 @@ function toggleDir(path: string): void {
 function applyDirFilter(cwd: string): void {
   if (dirFilter.value === cwd) return;
   dirFilter.value = cwd;
-  sessionsCursor.value = null;
-  void reloadSessions();
+  resetSessionsAndReload();
 }
 
 /** 读目录下拉的数据源（`dirs` 端点）；失败不阻断会话/树（下拉退化为只有「全部」）。 */
@@ -273,7 +313,9 @@ async function selectFile(path: string): Promise<void> {
 
 function onFdeChange(): void {
   sessions.value = [];
-  sessionsCursor.value = null;
+  sessionsPage.value = 1;
+  sessionsTotal.value = 0;
+  sessionsTotalPages.value = 0;
   sessionsError.value = '';
   dirs.value = [];
   dirFilter.value = '';
@@ -300,8 +342,7 @@ function onFdeChange(): void {
 
 /** 目录下拉直接改动（`@change`）：`v-model` 已先写好 `dirFilter`，这里只重置游标重取。 */
 function onDirSelect(): void {
-  sessionsCursor.value = null;
-  void reloadSessions();
+  resetSessionsAndReload();
 }
 
 /** 只重取当前会话详情（不碰目录/树），供「刷新」按钮用。 */
@@ -326,8 +367,7 @@ async function reloadSessionDetail(): Promise<void> {
  */
 function refreshAll(): void {
   if (!selectedFde.value) return;
-  sessionsCursor.value = null;
-  void reloadSessions();
+  resetSessionsAndReload();
   void reloadSessionDetail();
 }
 
@@ -434,10 +474,9 @@ onMounted(async () => {
   }
 });
 
-// 勾选「含已归档」= 重新取一页（过滤条件变了，旧游标属于旧查询，不能续用）。
+// 勾选「含已归档」= 重取第 1 页（过滤条件变了，旧页码属于旧查询）。
 watch(includeArchived, () => {
-  sessionsCursor.value = null;
-  void reloadSessions();
+  resetSessionsAndReload();
 });
 </script>
 
@@ -526,8 +565,8 @@ watch(includeArchived, () => {
               data-test="session-search"
               :placeholder="t('admin.seatContent.sessions.searchPlaceholder')"
               class="w-full rounded border border-black/15 px-1.5 py-1 text-xs"
-              @keyup.enter="reloadSessions()"
-              @change="reloadSessions()"
+              @keyup.enter="resetSessionsAndReload()"
+              @change="resetSessionsAndReload()"
             >
             <label class="flex items-center gap-1 text-xs text-black/60">
               <input
@@ -576,15 +615,20 @@ watch(includeArchived, () => {
               <span class="block truncate text-[11px] text-black/45">{{ item.cwd }}</span>
               <span class="block text-[11px] text-black/40">{{ item.updated_at }}</span>
             </button>
-            <button
-              v-if="sessionsCursor"
-              type="button"
-              data-test="sessions-load-more"
-              class="block w-full px-2 py-1.5 text-left text-xs underline disabled:opacity-50"
-              :disabled="sessionsLoading"
-              @click="reloadSessions(true)"
-            >{{ t('admin.seatContent.sessions.loadMore') }}</button>
+            <!-- 页码条（#1213）：`total > 0` 才显示；越界页（items 空而 total 真）也保留页码条。 -->
           </div>
+          <Pagination
+            v-if="selectedFde && sessionsTotal > 0"
+            :page="sessionsPage"
+            :page_size="sessionsPageSize"
+            :total="sessionsTotal"
+            :total_pages="sessionsTotalPages"
+            :loading="sessionsLoading"
+            data-test="sessions-pagination"
+            class="shrink-0 border-t border-black/10"
+            @update:page="onSessionsPageChange"
+            @update:page-size="onSessionsPageSizeChange"
+          />
         </section>
 
         <section class="flex h-[60%] min-h-0 flex-col rounded-md border border-black/10">

@@ -88,7 +88,7 @@ const PAGE = {
       action: 'internal.mcp_hub_call', target: 'fde:eric', details: { slug: 'x', tool: 'echo', outcome: 'ok' },
     },
   ],
-  next_before: null,
+  pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 },
 };
 
 // registry 投影 fixture：admin.user_created 被映射（labelKey 指向一个真存在的 i18n 键 + fields 指定顺序）。
@@ -122,8 +122,16 @@ describe('① 正常渲染：时间格式化 / 动作 / 目标 / 操作者（字
     expect(rows[1].get('[data-test="audit-cell-actor"]').text()).toBe('—');
     expect(rows[1].get('[data-test="audit-cell-action"]').text()).toBe('internal.mcp_hub_call');
 
-    // 不满页（next_before=null）⇒ 「加载更多」隐藏
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    // total_pages=1 ⇒ 页码条可见但只有 1 页（上一页/下一页都禁用）
+    const bar = wrapper.get('[data-test="audit-pagination"]');
+    expect(bar.find('[data-test="pagination-page-1"]').exists()).toBe(true);
+    expect(bar.get('[data-test="pagination-next"]').attributes('disabled')).toBeDefined();
+    // 首屏请求就是页码式（#1213）：page=1 + page_size=10
+    const first = lastAuditQuery(fetchMock);
+    expect(first.get('page')).toBe('1');
+    expect(first.get('page_size')).toBe('10');
+    expect(first.has('before')).toBe(false);
+    expect(first.has('limit')).toBe(false);
     // 有数据时不显示空态
     expect(wrapper.find('[data-test="audit-empty"]').exists()).toBe(false);
   });
@@ -160,50 +168,51 @@ describe('⑧ 筛选全走服务端（#986 片 B）：actor/target 入 URL、改
     expect(auditCalls(fetchMock).length).toBeGreaterThan(before);
     expect(qs.get('actor')).toBe('alice');
     expect(qs.get('target')).toBe('user:');
+    expect(qs.get('page')).toBe('1');
     expect(qs.has('before')).toBe(false);
     vi.useRealTimers();
   });
 
-  it('改任一项筛选 ⇒ 清游标、从第一页重拉（上一满页的 before 不再带上）', async () => {
+  it('改任一项筛选 ⇒ 页码归 1 重拉（之前翻到第 3 页也不再带 page=3）', async () => {
     const fullPage = {
       items: [{ id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'admin.a', target: 't', details: {} }],
-      next_before: '9',
+      pagination: { page: 1, page_size: 10, total: 30, total_pages: 3 },
     };
     const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
       if (url.startsWith(AUDIT_PATH)) return jsonResponse(200, fullPage);
       return undefined;
     });
-    // 满页 ⇒ next_before 非空（加载更多可见）
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(true);
-    // 改筛选 ⇒ 重拉不带旧游标
+    // 先翻到第 2 页
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(lastAuditQuery(fetchMock).get('page')).toBe('2');
+    // 改筛选 ⇒ 重拉回第 1 页
     await wrapper.get('[data-test="audit-filter-actor"]').setValue('bob');
     await new Promise((r) => setTimeout(r, 320));
     await flushPromises();
     const qs = lastAuditQuery(fetchMock);
     expect(qs.has('before')).toBe(false);
+    expect(qs.get('page')).toBe('1');
     expect(qs.get('actor')).toBe('bob');
   });
 
   // 评审 `cp-26120106` 必修 2：debounce 的 300ms 窗口里，旧请求与旧游标必须**立即**作废。
   // 下面两条分别钉住两条串味路径（旧游标被拼进新筛选 / 旧响应晚到覆盖新结果）。
-  it('输入 ⇒ 立刻点「加载更多」：窗口内旧游标已作废（按钮消失、不会请求旧页），列表只来自新筛选', async () => {
+  it('输入 ⇒ 窗口内旧页数据/页码条立即作废（列表清空、页码条消失、不发旧页请求），列表只来自新筛选', async () => {
     vi.useFakeTimers();
     const oldFirst = { id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'old.first', target: 't', details: {} };
-    const oldPage2 = { id: '8', at: '2026-01-01T00:00:00.000Z', actor: 'a', action: 'old.page2', target: 't', details: {} };
     const fresh = { id: '5', at: '2026-01-02T06:00:00.000Z', actor: 'carol', action: 'fresh.only', target: 't', details: {} };
     const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
       if (!url.startsWith(AUDIT_PATH)) return undefined;
       const qs = new URL(url, 'http://x').searchParams;
-      // 旧游标 9 被拼进任何请求都当作「旧数据集的第二页」返回，一旦出现在列表里就能被发现
-      if (qs.get('before') === '9') return jsonResponse(200, { items: [oldPage2], next_before: null });
-      if (qs.get('actor') === 'carol') return jsonResponse(200, { items: [fresh], next_before: null });
-      return jsonResponse(200, { items: [oldFirst], next_before: '9' });
+      if (qs.get('actor') === 'carol') return jsonResponse(200, { items: [fresh], pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 } });
+      return jsonResponse(200, { items: [oldFirst], pagination: { page: 1, page_size: 10, total: 40, total_pages: 4 } });
     });
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="audit-pagination"]').exists()).toBe(true);
 
     await wrapper.get('[data-test="audit-filter-actor"]').setValue('carol');
-    // 不等 debounce：旧游标已作废 ⇒ 按钮消失、列表已清空并置 loading
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    // 不等 debounce：旧数据集的结果立即作废 ⇒ 列表清空、页码条消失并置 loading
+    expect(wrapper.find('[data-test="audit-pagination"]').exists()).toBe(false);
     expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(0);
     expect(wrapper.find('[data-test="audit-loading"]').exists()).toBe(true);
 
@@ -211,14 +220,13 @@ describe('⑧ 筛选全走服务端（#986 片 B）：actor/target 入 URL、改
     await flushPromises();
     const qs = lastAuditQuery(fetchMock);
     expect(qs.get('actor')).toBe('carol');
+    expect(qs.get('page')).toBe('1');
     expect(qs.has('before')).toBe(false);
-    // 旧游标绝不允许被拼进新筛选的请求（任何一条分页请求都不能带 before=9）
-    expect(auditCalls(fetchMock).some((c) => String(c[0]).includes('before=9'))).toBe(false);
     expect(wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text())).toEqual(['fresh.only']);
     vi.useRealTimers();
   });
 
-  it('输入 ⇒ 在飞的旧筛选响应晚到：不得覆盖新结果，也不得把旧 next_before 落地', async () => {
+  it('输入 ⇒ 在飞的旧筛选响应晚到：不得覆盖新结果，也不得把旧分页元数据落地', async () => {
     vi.useFakeTimers();
     const pending: Array<(r: Response) => void> = [];
     const initial = { id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'init', target: 't', details: {} };
@@ -229,8 +237,8 @@ describe('⑧ 筛选全走服务端（#986 片 B）：actor/target 入 URL、改
       const actor = new URL(url, 'http://x').searchParams.get('actor');
       // actor=b 这条挂起（模拟慢响应）；actor=bo 这条立即返回
       if (actor === 'b') return new Promise<Response>((resolve) => { pending.push(resolve); });
-      if (actor === 'bo') return jsonResponse(200, { items: [fresh], next_before: null });
-      return jsonResponse(200, { items: [initial], next_before: '9' });
+      if (actor === 'bo') return jsonResponse(200, { items: [fresh], pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 } });
+      return jsonResponse(200, { items: [initial], pagination: { page: 1, page_size: 10, total: 30, total_pages: 3 } });
     });
 
     // ① 输入 `b` ⇒ debounce 后发出 R1（挂起，还在飞）
@@ -239,24 +247,24 @@ describe('⑧ 筛选全走服务端（#986 片 B）：actor/target 入 URL、改
     await flushPromises();
     expect(pending).toHaveLength(1);
 
-    // ② 再输入一个字符 ⇒ 旧结果/旧游标**当场**作废（列表已空、按钮已消失）
+    // ② 再输入一个字符 ⇒ 旧结果/页码条**当场**作废（列表已空、页码条已消失）
     await wrapper.get('[data-test="audit-filter-actor"]').setValue('bo');
     expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(0);
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="audit-pagination"]').exists()).toBe(false);
 
     // ③ 旧筛选 R1 在 **debounce 窗口内**返回（新请求还没发出 ⇒ 仅靠 `load()` 里的序号保护顶不住）
-    pending[0](jsonResponse(200, { items: [stale], next_before: '7' }));
+    pending[0](jsonResponse(200, { items: [stale], pagination: { page: 1, page_size: 10, total: 99, total_pages: 10 } }));
     await flushPromises();
     // 旧响应的行不得写进来（窗口内落地也算旧）
     expect(wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text())).toEqual([]);
-    // 旧响应的 next_before 不得落地（否则会把旧数据集游标带进新筛选）
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    // 旧响应的分页元数据不得落地（否则页码条会拿旧数据集的 99 条）
+    expect(wrapper.find('[data-test="audit-pagination"]').exists()).toBe(false);
 
     // ④ debounce 到点 ⇒ 新筛选结果落地
     await vi.advanceTimersByTimeAsync(300);
     await flushPromises();
     expect(wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text())).toEqual(['fresh.bo']);
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="audit-pagination"]').get('[data-test="pagination-summary"]').text()).toContain('共 1 条');
     vi.useRealTimers();
   });
 });
@@ -264,7 +272,7 @@ describe('⑧ 筛选全走服务端（#986 片 B）：actor/target 入 URL、改
 describe('② 空态：无数据时显示「暂无」，不伪装成错误', () => {
   it('items 为空 ⇒ audit-empty 可见、无数据行、无错误', async () => {
     const { wrapper } = await mountAndOpenAudit(
-      (url) => (url.startsWith(AUDIT_PATH) ? jsonResponse(200, { items: [], next_before: null }) : undefined),
+      (url) => (url.startsWith(AUDIT_PATH) ? jsonResponse(200, { items: [], pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 } }) : undefined),
     );
     expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(0);
     const empty = wrapper.find('[data-test="audit-empty"]');
@@ -304,36 +312,65 @@ describe('④ 错误态：admin.errorPrefix + 服务端 message 原文', () => {
   });
 });
 
-describe('⑤「加载更多」：走后端 keyset，不满页时隐藏', () => {
-  it('满页(next_before 非空) ⇒ 显示按钮，点击带 before 再拉一页并追加', async () => {
-    const page1 = {
-      items: [{ id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'admin.a', target: 't', details: {} }],
-      next_before: '9',
-    };
-    const page2 = {
-      items: [{ id: '8', at: '2026-01-01T00:00:00.000Z', actor: 'b', action: 'admin.b', target: 'u', details: {} }],
-      next_before: null,
-    };
+describe('⑤ 页码条（#1213）：page/page_size 请求、翻页替换、切条数回第 1 页', () => {
+  const page1 = {
+    items: [{ id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'admin.a', target: 't', details: {} }],
+    pagination: { page: 1, page_size: 10, total: 21, total_pages: 3 },
+  };
+  const page2 = {
+    items: [{ id: '8', at: '2026-01-01T00:00:00.000Z', actor: 'b', action: 'admin.b', target: 'u', details: {} }],
+    pagination: { page: 2, page_size: 10, total: 21, total_pages: 3 },
+  };
+
+  it('total_pages>1 ⇒ 页码条可见；点第 2 页带 page=2 重拉并**替换**（不追加）', async () => {
     const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
       if (!url.startsWith(AUDIT_PATH)) return undefined;
-      // 第二页（带 before）返回 page2，否则返回 page1
-      return url.includes('before=') ? jsonResponse(200, page2) : jsonResponse(200, page1);
+      return url.includes('page=2') ? jsonResponse(200, page2) : jsonResponse(200, page1);
     });
-    // 满页 ⇒ 加载更多可见
-    const more = wrapper.get('[data-test="audit-load-more"]');
     expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(1);
-
-    await more.trigger('click');
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
     await flushPromises();
 
-    // 第二趟请求必须带 before 游标
     const calls = auditCalls(fetchMock);
     expect(calls.length).toBeGreaterThanOrEqual(2);
-    expect(String(calls[1][0])).toContain('before=9');
-    // 追加而非替换：现在两行
-    expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(2);
-    // 第二页不满 ⇒ 按钮消失
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    const qs = new URL(String(calls[calls.length - 1][0]), 'http://x').searchParams;
+    expect(qs.get('page')).toBe('2');
+    expect(qs.get('page_size')).toBe('10');
+    // 替换而非追加：仍是一行，且是第 2 页那行
+    const actions = wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text());
+    expect(actions).toEqual(['admin.b']);
+    // 当前页高亮并 aria-current
+    expect(wrapper.get('[data-test="pagination-page-2"]').attributes('aria-current')).toBe('page');
+  });
+
+  it('切每页条数 ⇒ 带新 page_size 且页码归 1（只发一次请求）', async () => {
+    const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
+      if (!url.startsWith(AUDIT_PATH)) return undefined;
+      return url.includes('page=2') ? jsonResponse(200, page2) : jsonResponse(200, page1);
+    });
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    const before = auditCalls(fetchMock).length;
+    await wrapper.get('[data-test="pagination-size"]').setValue('20');
+    await flushPromises();
+    const qs = lastAuditQuery(fetchMock);
+    expect(qs.get('page_size')).toBe('20');
+    expect(qs.get('page')).toBe('1');
+    expect(auditCalls(fetchMock).length).toBe(before + 1);
+  });
+
+  it('越界页（items 空而 total 真）⇒ 仍保留页码条，可翻回去', async () => {
+    const { wrapper } = await mountAndOpenAudit((url) => {
+      if (!url.startsWith(AUDIT_PATH)) return undefined;
+      if (url.includes('page=3')) {
+        return jsonResponse(200, { items: [], pagination: { page: 3, page_size: 10, total: 21, total_pages: 3 } });
+      }
+      return jsonResponse(200, { items: page1.items, pagination: page1.pagination });
+    });
+    await wrapper.get('[data-test="pagination-page-3"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(0);
+    expect(wrapper.find('[data-test="audit-pagination"]').exists()).toBe(true);
   });
 });
 
@@ -343,14 +380,23 @@ function lastAuditQuery(fetchMock: ReturnType<typeof vi.fn>): URLSearchParams {
   return new URL(String(calls[calls.length - 1][0]), 'http://x').searchParams;
 }
 
-describe('⑦ 时间区间（#946 ④）：服务端过滤、清游标从第一页重拉', () => {
-  it('时间区间 ⇒ 服务端过滤：from/to 以 ISO 发出，且清掉游标从第一页重拉', async () => {
+describe('⑦ 时间区间（#946 ④）：服务端过滤、页码归 1 重拉', () => {
+  it('时间区间 ⇒ 服务端过滤：from/to 以 ISO 发出，且页码归 1 重拉', async () => {
     const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
-      if (url.startsWith(AUDIT_PATH)) return jsonResponse(200, { items: PAGE.items, next_before: '41' });
+      if (url.startsWith(AUDIT_PATH)) {
+        return jsonResponse(200, {
+          items: PAGE.items,
+          pagination: { page: 1, page_size: 10, total: 20, total_pages: 2 },
+        });
+      }
       return undefined;
     });
     // 首屏不带时间参数
     expect(auditCalls(fetchMock)[0][0]).not.toContain('from=');
+    // 先翻到第 2 页
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(lastAuditQuery(fetchMock).get('page')).toBe('2');
 
     const from = wrapper.get('[data-test="audit-from"]');
     await from.setValue('2026-01-02T03:04');
@@ -359,7 +405,7 @@ describe('⑦ 时间区间（#946 ④）：服务端过滤、清游标从第一�
     let qs = lastAuditQuery(fetchMock);
     expect(qs.get('from')).toBe(new Date('2026-01-02T03:04').toISOString());
     expect(qs.get('to')).toBeNull();
-    expect(qs.has('before')).toBe(false);
+    expect(qs.get('page')).toBe('1');
 
     const to = wrapper.get('[data-test="audit-to"]');
     await to.setValue('2026-01-03T00:00');
@@ -368,7 +414,7 @@ describe('⑦ 时间区间（#946 ④）：服务端过滤、清游标从第一�
     qs = lastAuditQuery(fetchMock);
     expect(qs.get('from')).toBe(new Date('2026-01-02T03:04').toISOString());
     expect(qs.get('to')).toBe(new Date('2026-01-03T00:00').toISOString());
-    expect(qs.has('before')).toBe(false);
+    expect(qs.get('page')).toBe('1');
     // 表格仍然渲染（时间过滤不破坏渲染）
     expect(wrapper.findAll('[data-test="audit-row"]').length).toBe(PAGE.items.length);
   });
@@ -403,15 +449,15 @@ describe('⑦ 时间区间（#946 ④）：服务端过滤、清游标从第一�
       action: 'fresh.action', target: '', details: {},
     };
     // 新请求（结束时间那条）先落地，旧请求（起始时间那条）后落地
-    pending[1](jsonResponse(200, { items: [fresh], next_before: null }));
+    pending[1](jsonResponse(200, { items: [fresh], pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 } }));
     await flushPromises();
-    pending[0](jsonResponse(200, { items: [stale], next_before: '7' }));
+    pending[0](jsonResponse(200, { items: [stale], pagination: { page: 1, page_size: 10, total: 50, total_pages: 5 } }));
     await flushPromises();
 
     const actions = wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text());
     expect(actions).toEqual(['fresh.action']);
-    // 旧响应的 next_before 也不许落地（否则「加载更多」会把旧区间的游标带进新区间）
-    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    // 旧响应的分页元数据也不许落地（否则页码条会拿旧区间的 50 条）
+    expect(wrapper.get('[data-test="audit-pagination"]').get('[data-test="pagination-summary"]').text()).toContain('共 1 条');
   });
 });
 
@@ -441,7 +487,7 @@ describe('⑨ 动作列：registry label + 次要原动作名 + 无映射回落�
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const page = {
       items: [{ id: '7', at: '2026-01-02T03:04:05.000Z', actor: 'admin', action: 'admin.mail_test_sent', target: 'mail_settings', details: {} }],
-      next_before: null,
+      pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 },
     };
     const { wrapper } = await mountAndOpenAudit((url) => {
       if (url.startsWith(AUDIT_ACTIONS_PATH)) return jsonResponse(200, fixture);
@@ -469,7 +515,7 @@ describe('⑩ details 按 fields 顺序渲染、fields 外的键列末尾（不�
         // 插入顺序 extra→role→other，fields 只声明 role,extra ⇒ 先 role、extra，再 other
         details: { extra: 'X', role: 'fde', other: 'Z' },
       }],
-      next_before: null,
+      pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 },
     };
     const { wrapper } = await mountAndOpenAudit((url) => {
       if (url.startsWith(AUDIT_ACTIONS_PATH)) return jsonResponse(200, ACTIONS_FIXTURE);

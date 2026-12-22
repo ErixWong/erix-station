@@ -3,7 +3,7 @@
 //   ① 进 tab 才发请求；未选 FDE 时一个工位端点请求都不发
 //   ② 只读红线：整条交互流程里 fetch 的 method 全是 GET、URL 不含 `/pv/`、没有 EventSource 实例
 //   ③ 点会话 ⇒ 文件树自动展开并高亮该 `cwd` 对应的一级目录
-//   ④ 会话「加载更多」用 `next_cursor`；文件树「加载更多」用 `next_after`（复合游标原样透传）
+//   ④ 会话列表页码式（#1213：`page`/`page_size`，行被替换）；文件树「加载更多」用 `next_after`（复合游标原样透传）
 //   ⑥ AdminUsersView 的跳转链接带 `?fde=`
 // ⚠ 断言一律走 DOM / fetch 桩（不用 `w.emitted()`：NODE_ENV=production 下恒空）。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -44,7 +44,7 @@ const SESSIONS_PAGE_1 = {
       active_run_id: null, message_count: 3,
     },
   ],
-  next_cursor: '2026-01-05T00:00:00.000Z:s-1',
+  pagination: { page: 1, page_size: 10, total: 11, total_pages: 2 },
 };
 
 const SESSIONS_PAGE_2 = {
@@ -56,7 +56,7 @@ const SESSIONS_PAGE_2 = {
       active_run_id: null, message_count: 1,
     },
   ],
-  next_cursor: null,
+  pagination: { page: 2, page_size: 10, total: 11, total_pages: 2 },
 };
 
 // ⚠ 这份夹具**故意不含** `created_at` / `updated_at`：详情端点的 `session` 来自
@@ -274,7 +274,7 @@ describe('issue #727 判据②：只读红线（全程 GET、不碰 `/pv/`、不
         return jsonResponse(200, SESSION_DETAIL);
       }
       if (url.startsWith('/api/admin/fdes/alpha-fde/sessions?')) {
-        return url.includes('cursor=') ? jsonResponse(200, SESSIONS_PAGE_2) : jsonResponse(200, SESSIONS_PAGE_1);
+        return url.includes('page=2') ? jsonResponse(200, SESSIONS_PAGE_2) : jsonResponse(200, SESSIONS_PAGE_1);
       }
       if (url.startsWith('/api/admin/fdes/alpha-fde/files/tree')) {
         return url.includes('after=') ? jsonResponse(200, TREE_ROOT_PAGE_2)
@@ -290,7 +290,7 @@ describe('issue #727 判据②：只读红线（全程 GET、不碰 `/pv/`、不
       await flushPromises();
       await wrapper.get('[data-test="tree-node"][data-node-path="repo-a/README.md"]').trigger('click');
       await flushPromises();
-      await wrapper.get('[data-test="sessions-load-more"]').trigger('click');
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
       await flushPromises();
       await wrapper.get('[data-test="tree-load-more"]').trigger('click');
       await flushPromises();
@@ -441,10 +441,10 @@ describe('issue #727 判据③：点会话 ⇒ 文件树展开并高亮该 cwd �
 
 // ─────────────────────────────────────────────────────────────────────────────
 describe('issue #727 判据④：两条游标各自原样透传', () => {
-  it('判据④：会话「加载更多」把 `next_cursor` 原样放进 `cursor`', async () => {
+  it('判据④：会话页码式翻页（#1213）⇒ 第 2 页请求带 `page=2&page_size=10`，行被替换', async () => {
     const { wrapper, fetchMock } = await mountSeat((url) => {
       if (url.startsWith('/api/admin/fdes/alpha-fde/sessions?')) {
-        return url.includes('cursor=') ? jsonResponse(200, SESSIONS_PAGE_2) : jsonResponse(200, SESSIONS_PAGE_1);
+        return url.includes('page=2') ? jsonResponse(200, SESSIONS_PAGE_2) : jsonResponse(200, SESSIONS_PAGE_1);
       }
       if (url.startsWith('/api/admin/fdes/alpha-fde/files/tree')) {
         return jsonResponse(200, { entries: [], truncated: false, next_after: null });
@@ -453,15 +453,18 @@ describe('issue #727 判据④：两条游标各自原样透传', () => {
     }, '/admin/seat-content');
     try {
       await selectFde(wrapper);
-      await wrapper.get('[data-test="sessions-load-more"]').trigger('click');
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
       await flushPromises();
       const pages = callsTo(fetchMock, '/api/admin/fdes/alpha-fde/sessions?');
       expect(pages).toHaveLength(2);
-      const cursor = new URL(String(pages[1]![0]), 'http://x').searchParams.get('cursor');
-      expect(cursor).toBe(SESSIONS_PAGE_1.next_cursor);
-      // 第二页到底 ⇒ 按钮消失，两条会话都在列表里。
-      expect(wrapper.findAll('[data-test="session-row"]')).toHaveLength(2);
-      expect(wrapper.find('[data-test="sessions-load-more"]').exists()).toBe(false);
+      const params = new URL(String(pages[1]![0]), 'http://x').searchParams;
+      expect(params.get('page')).toBe('2');
+      expect(params.get('page_size')).toBe('10');
+      expect(params.has('cursor')).toBe(false);
+      // 翻页是替换而非追加：只剩第 2 页那一行。
+      const ids = wrapper.findAll('[data-test="session-row"]').map((r) => r.attributes('data-session-id'));
+      expect(ids).toEqual(['s-2']);
+      expect(wrapper.get('[data-test="pagination-page-2"]').attributes('aria-current')).toBe('page');
     } finally {
       wrapper.unmount();
     }
@@ -504,7 +507,9 @@ describe('issue #727 判据④：两条游标各自原样透传', () => {
     try {
       await selectFde(wrapper);
       const first = new URL(String(callsTo(fetchMock, '/api/admin/fdes/alpha-fde/sessions?')[0]![0]), 'http://x');
-      expect(first.searchParams.get('limit')).toBe('50');
+      expect(first.searchParams.get('page')).toBe('1');
+      expect(first.searchParams.get('page_size')).toBe('10');
+      expect(first.searchParams.has('limit')).toBe(false);
       expect(first.searchParams.has('include_archived')).toBe(false);
 
       await wrapper.get('[data-test="session-search"]').setValue('登录');

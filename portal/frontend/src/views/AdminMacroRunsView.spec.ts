@@ -62,7 +62,7 @@ describe('③ 百分比分母是 done 而不是 triggered', () => {
         return json(200, { triggered: 5, done: 3, skipped: 2, failed: 0,
           byVerdict: { pass: 1, red: 1, 'no-op-claim': 0, 'needs-human': 0, unclassified: 1 }, usage: null });
       }
-      if (c.url.startsWith('/api/admin/macro-runs')) return json(200, { items: [], nextCursor: null });
+      if (c.url.startsWith('/api/admin/macro-runs')) return json(200, { items: [], pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 } });
       return undefined;
     });
     const wrapper = await mountView();
@@ -84,7 +84,7 @@ describe('① 「跳过」单独成列（不并进「完成」）', () => {
         return json(200, { triggered: 5, done: 3, skipped: 2, failed: 1,
           byVerdict: { pass: 3, red: 0, 'no-op-claim': 0, 'needs-human': 0, unclassified: 0 }, usage: null });
       }
-      if (c.url.startsWith('/api/admin/macro-runs')) return json(200, { items: [], nextCursor: null });
+      if (c.url.startsWith('/api/admin/macro-runs')) return json(200, { items: [], pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 } });
       return undefined;
     });
     const wrapper = await mountView();
@@ -107,7 +107,7 @@ describe('③ LEFT JOIN：软删模板显示「（已删除）」', () => {
           byVerdict: { pass: 0, red: 0, 'no-op-claim': 0, 'needs-human': 0, unclassified: 0 }, usage: null });
       }
       if (c.url.startsWith('/api/admin/macro-runs')) {
-        return json(200, { items: [run('1', 'tpl-deleted', '旧告警', 'done', 'pass'), run('2', 'tpl-live', '失败告警', 'done', 'red')], nextCursor: null });
+        return json(200, { items: [run('1', 'tpl-deleted', '旧告警', 'done', 'pass'), run('2', 'tpl-live', '失败告警', 'done', 'red')], pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 } });
       }
       return undefined;
     });
@@ -123,35 +123,94 @@ describe('③ LEFT JOIN：软删模板显示「（已删除）」', () => {
   });
 });
 
-describe('④ keyset 翻页不重不漏', () => {
-  it('首页 2 条 + 带 cursor 翻出 1 条 ⇒ 共 3 条且 id 不重复；more 请求带 cursor；到底显示 noMore', async () => {
+describe('④ 页码式分页（#1213）：page/page_size 请求、翻页替换、汇总不跟页码变', () => {
+  it('首屏带 page=1&page_size=10；total_pages=2 ⇒ 页码条可见，无 cursor', async () => {
     const calls = stubFetch((c) => {
       if (c.url.startsWith('/api/admin/macro-templates')) return json(200, { items: TEMPLATES });
       if (c.url.startsWith('/api/admin/macro-runs/summary')) {
         return json(200, { triggered: 3, done: 3, skipped: 0, failed: 0,
           byVerdict: { pass: 3, red: 0, 'no-op-claim': 0, 'needs-human': 0, unclassified: 0 }, usage: null });
       }
-      if (c.url.startsWith('/api/admin/macro-runs')) {
-        const cursor = c.params.get('cursor');
-        if (cursor === 'c1') return json(200, { items: [run('3', 'tpl-c', '记录三', 'done')], nextCursor: null });
-        return json(200, { items: [run('1', 'tpl-a', '记录一', 'done'), run('2', 'tpl-b', '记录二', 'done')], nextCursor: 'c1' });
+      if (c.url.startsWith('/api/admin/macro-runs?')) {
+        return json(200, {
+          items: [run('1', 'tpl-a', '记录一', 'done'), run('2', 'tpl-b', '记录二', 'done')],
+          pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 },
+        });
       }
       return undefined;
     });
     const wrapper = await mountView();
+    const listCall = calls.find((c) => c.url.startsWith('/api/admin/macro-runs?'));
+    expect(listCall?.params.get('page')).toBe('1');
+    expect(listCall?.params.get('page_size')).toBe('10');
+    expect(listCall?.params.has('cursor')).toBe(false);
+    expect(listCall?.params.has('limit')).toBe(false);
     expect(wrapper.findAll('[data-test="macro-run-row"]')).toHaveLength(2);
+    const bar = wrapper.get('[data-test="macro-runs-pagination"]');
+    expect(bar.find('[data-test="pagination-page-2"]').exists()).toBe(true);
+  });
 
-    await wrapper.get('[data-test="macro-runs-more"]').trigger('click');
+  it('点第 2 页 ⇒ 带 page=2 重拉列表（替换不追加），且不重发 summary', async () => {
+    const calls = stubFetch((c) => {
+      if (c.url.startsWith('/api/admin/macro-templates')) return json(200, { items: TEMPLATES });
+      if (c.url.startsWith('/api/admin/macro-runs/summary')) {
+        return json(200, { triggered: 3, done: 3, skipped: 0, failed: 0,
+          byVerdict: { pass: 3, red: 0, 'no-op-claim': 0, 'needs-human': 0, unclassified: 0 }, usage: null });
+      }
+      if (c.url.startsWith('/api/admin/macro-runs?')) {
+        const page = c.params.get('page');
+        return json(200, {
+          items: page === '2'
+            ? [run('3', 'tpl-c', '记录三', 'done')]
+            : [run('1', 'tpl-a', '记录一', 'done'), run('2', 'tpl-b', '记录二', 'done')],
+          pagination: { page: Number(page ?? '1'), page_size: 10, total: 12, total_pages: 2 },
+        });
+      }
+      return undefined;
+    });
+    const wrapper = await mountView();
+    const summaryBefore = calls.filter((c) => c.url.startsWith('/api/admin/macro-runs/summary')).length;
+
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
     await flushPromises();
 
     const rows = wrapper.findAll('[data-test="macro-run-row"]');
-    expect(rows).toHaveLength(3);
-    const ids = rows.map((r) => r.attributes('data-template-id'));
-    expect(new Set(ids).size).toBe(3); // 不漏不重（三条不同模板行都在）
-    // 翻页请求必须带 cursor（keyset，而不是 offset）。
-    expect(calls.some((c) => c.url.startsWith('/api/admin/macro-runs?') && c.params.get('cursor') === 'c1')).toBe(true);
-    expect(wrapper.find('[data-test="macro-runs-no-more"]').exists()).toBe(true);
-    expect(wrapper.find('[data-test="macro-runs-more"]').exists()).toBe(false);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].attributes('data-template-id')).toBe('tpl-c');
+    const last = calls[calls.length - 1];
+    expect(last.url.startsWith('/api/admin/macro-runs?')).toBe(true);
+    expect(last.params.get('page')).toBe('2');
+    expect(last.params.has('cursor')).toBe(false);
+    expect(calls.filter((c) => c.url.startsWith('/api/admin/macro-runs/summary')).length)
+      .toBe(summaryBefore);
+  });
+
+  it('改筛选 ⇒ 页码归 1 重拉列表与汇总', async () => {
+    const calls = stubFetch((c) => {
+      if (c.url.startsWith('/api/admin/macro-templates')) return json(200, { items: TEMPLATES });
+      if (c.url.startsWith('/api/admin/macro-runs/summary')) {
+        return json(200, { triggered: 5, done: 0, skipped: 0, failed: 0,
+          byVerdict: { pass: 0, red: 0, 'no-op-claim': 0, 'needs-human': 0, unclassified: 0 }, usage: null });
+      }
+      if (c.url.startsWith('/api/admin/macro-runs?')) {
+        const page = c.params.get('page');
+        return json(200, {
+          items: [run('1', 'tpl-a', '记录一', 'done')],
+          pagination: { page: Number(page ?? '1'), page_size: 10, total: 12, total_pages: 2 },
+        });
+      }
+      return undefined;
+    });
+    const wrapper = await mountView();
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+
+    await wrapper.get('[data-test="filter-status"]').setValue('failed');
+    await flushPromises();
+
+    const lastList = [...calls].reverse().find((c) => c.url.startsWith('/api/admin/macro-runs?'));
+    expect(lastList?.params.get('page')).toBe('1');
+    expect(lastList?.params.get('status')).toBe('failed');
   });
 });
 
@@ -165,7 +224,7 @@ describe('② 筛选后汇总跟着变', () => {
         return json(200, { triggered, done: 0, skipped: 0, failed: 0,
           byVerdict: { pass: 0, red: 0, 'no-op-claim': 0, 'needs-human': 0, unclassified: 0 }, usage: null });
       }
-      if (c.url.startsWith('/api/admin/macro-runs')) return json(200, { items: [], nextCursor: null });
+      if (c.url.startsWith('/api/admin/macro-runs')) return json(200, { items: [], pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 } });
       return undefined;
     });
     const wrapper = await mountView();
