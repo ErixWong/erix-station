@@ -23,7 +23,7 @@ emailed verification code, an authenticator app (TOTP) code, or several of them.
 inputs appear is decided by the server for your account —— **the card does not switch pages**, it just shows the
 boxes you have to fill. Most accounts ask only for **password**.
 
-![Login page, step 1](../assets/fde-user-environment/en/01-login.png)
+![Login page, step 1: login name](../assets/fde-user-environment/en/01-login.png)
 
 - **Every input shown must be passed.** If your account requires both the email code and the authenticator app, you
   clear both —— **in either order** —— before the workbench opens. **One click submits the password and every code you
@@ -36,7 +36,7 @@ boxes you have to fill. Most accounts ask only for **password**.
   that is left —— nothing is lost, you just supply it.
 - **The emailed code** is sent the moment you ask for it. `← Back` returns to the login-name step.
 
-![Login page, second factor](../assets/fde-user-environment/en/02-login-totp.png)
+![Login page, step 2: the inputs your account requires](../assets/fde-user-environment/en/02-login-totp.png)
 
 - **Forgot your password?** Use the link under the login card; the reset flow sends a code to the
   email address on your account.
