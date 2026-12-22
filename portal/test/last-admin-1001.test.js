@@ -32,58 +32,368 @@ const GUARD_MARK = 'last_admin_guard';
 const POOL_CLIENT = 'pool';
 
 // ---- fake 内核：把 SQL 里的谓词**真的执行**一遍 ----
-// `rowsMatching` 只做三件直译：AND/OR → &&/||，`<>`/`=` → !==/===，`别名.列` → cand/outer 的字段。
-// 于是谓词形状一变（相关性条件被删、被 `OR true` 淹没）判定结果就跟着变；形状翻译成不了 JS 时
-// **直接抛**（宁可 fake 报错，也不要它「猜一个预期答案」把格子洗成假绿）。
-function toJsPredicate(bodyText, innerAlias) {
-  const js = bodyText
-    .replace(/\bAND\b/gi, ' && ')
-    .replace(/\bOR\b/gi, ' || ')
-    .replace(/\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b/g, (_m, alias, col) =>
-      (alias === innerAlias ? `cand.${col}` : `outer.${col}`))
-    .replace(/<>/g, ' !== ')
-    .replace(/([^=!<>])=(?!=)/g, '$1 === ');
-  try {
-    // eslint-disable-next-line no-new-func
-    return new Function('outer', 'cand', `"use strict"; return (${js});`);
-  } catch (err) {
-    throw new Error(`fake 无法把 SQL 谓词翻译成可执行 JS（谓词形状变了？请同步 fake）：${err.message}\n谓词原文：${bodyText}`);
+// 切片 1（迁移 0064）：users 不再有 `role` 列，管理员语义 = `users.role_id → roles.is_admin`。
+// 所以 fake 的数据模型也跟着换：users 行带 `role_id`，另有真 `roles` 表（两条真数据行：
+// admin is_admin=true / fde is_admin=false）。谓词**按 SQL 文本与数据真值求值**——不是
+// 「见到 last_admin_guard 就套『唯一 admin ⇒ 0 行』的预期规则」。于是把相关性条件改坏
+// （`id <> users.id OR true`）或整段删掉，判定结果会跟着变（谓词格见文件末尾）。
+//
+// 支持的是一个**很小的 SQL 子集**（够本题用）：布尔 AND/OR/NOT、比较 `= <> < > <= >=`、
+// `IS [NOT] NULL`、`true/false/null`、字面量、`$N` 参数、`别名.列`，以及
+// `EXISTS (SELECT 1 FROM <表> <别名> [JOIN <表> <别名> ON <谓词>]* [WHERE <谓词>])` 和
+// `SELECT <别名.列列表|(SELECT count(*) ...)::int AS x> FROM ... [WHERE ...]`。
+// 解析不了就**直接抛**：宁可 fake 报错，也不要它「猜一个预期答案」把格子洗成假绿。
+const ROLE_ADMIN = 'role-admin';
+const ROLE_FDE = 'role-fde';
+const FAKE_ROLES = [
+  { id: ROLE_ADMIN, name: 'admin', display_name: '管理员', description: '', is_admin: true },
+  { id: ROLE_FDE, name: 'fde', display_name: 'FDE', description: '', is_admin: false },
+];
+// fake 的「库」：只有这两张表会被查（roles 是真数据行，不是硬编码语义）。
+const fakeDb = (users) => ({ users, roles: FAKE_ROLES });
+
+const truthy = (v) => v === true || (v !== false && v !== null && v !== undefined);
+const isNull = (v) => v === null || v === undefined;
+
+function compareOp(l, op, r) {
+  if (isNull(l) || isNull(r)) return null; // SQL 三值逻辑：与 NULL 比较得 NULL
+  switch (op) {
+    case '=': return l === r;
+    case '<>': case '!=': return l !== r;
+    case '<': return l < r;
+    case '>': return l > r;
+    case '<=': return l <= r;
+    case '>=': return l >= r;
+    default: throw new Error(`fake 谓词不认识比较符 ${op}`);
   }
 }
 
-/** 按 SQL 里的 WHERE 谓词在候选集 users 上真跑一遍，返回命中行（外层行 = target）。 */
-function rowsMatching(users, target, bodyText, innerAlias) {
-  const fn = toJsPredicate(bodyText, innerAlias);
-  return users.filter((cand) => Boolean(fn(target, cand)));
+/** 词法：只认本题 SQL 里会出现的记号（裸标识符/数字/字符串/$N/比较符/标点 ::）。 */
+function sqlTokens(text) {
+  const toks = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (ch === "'") {
+      let j = i + 1;
+      let s = '';
+      while (j < text.length) {
+        if (text[j] === "'" && text[j + 1] === "'") { s += "'"; j += 2; continue; }
+        if (text[j] === "'") break;
+        s += text[j];
+        j += 1;
+      }
+      toks.push({ t: 'str', v: s });
+      i = j + 1;
+      continue;
+    }
+    if (ch === '$' && /\d/.test(text[i + 1] ?? '')) {
+      let j = i + 1;
+      while (/\d/.test(text[j] ?? '')) j += 1;
+      toks.push({ t: 'param', v: Number(text.slice(i + 1, j)) });
+      i = j;
+      continue;
+    }
+    const two = text.slice(i, i + 2);
+    if (['<>', '!=', '<=', '>=', '::'].includes(two)) { toks.push({ t: 'op', v: two }); i += 2; continue; }
+    if ('=<>'.includes(ch)) { toks.push({ t: 'op', v: ch }); i += 1; continue; }
+    if ('(),.*'.includes(ch)) { toks.push({ t: 'punct', v: ch }); i += 1; continue; }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i;
+      while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) j += 1;
+      toks.push({ t: 'ident', v: text.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i;
+      while (j < text.length && /[0-9]/.test(text[j])) j += 1;
+      toks.push({ t: 'num', v: Number(text.slice(i, j)) });
+      i = j;
+      continue;
+    }
+    throw new Error(`fake SQL 词法无法识别「${ch}」（谓词形状变了？请同步 fake）：${text.slice(Math.max(0, i - 40), i + 40)}`);
+  }
+  return toks;
+}
+
+// 这些关键字（大小写无关）在深度 0 处会**终止**一个 FROM 项 / WHERE 谓词。
+const SQL_STOP = new Set(['JOIN', 'INNER', 'LEFT', 'WHERE', 'ON', 'GROUP', 'ORDER', 'LIMIT', 'RETURNING', 'SET', 'SELECT', 'VALUES']);
+
+/** 递归下降求值器：边解析边对给定行环境求值（EXISTS/JOIN 会按数据展开成多行环境）。 */
+class SqlEval {
+  constructor(toks, ctx, env = {}) {
+    this.toks = toks;
+    this.i = 0;
+    this.ctx = ctx;
+    this.env = env;
+  }
+
+  peek(k = 0) { return this.toks[this.i + k]; }
+
+  next() {
+    const t = this.toks[this.i];
+    if (!t) throw new Error(`fake SQL 意外结束（谓词形状变了？请同步 fake）：${this.ctx.sql}`);
+    this.i += 1;
+    return t;
+  }
+
+  kw(w) { const t = this.peek(); return Boolean(t) && t.t === 'ident' && t.v.toUpperCase() === w; }
+
+  eatKw(w) { if (this.kw(w)) { this.i += 1; return true; } return false; }
+
+  expectKw(w) {
+    if (!this.eatKw(w)) {
+      throw new Error(`fake SQL 期望 ${w}，实际 ${JSON.stringify(this.peek())}（谓词形状变了？请同步 fake）：${this.ctx.sql}`);
+    }
+  }
+
+  expectPunct(v) {
+    const t = this.peek();
+    if (!t || t.v !== v) {
+      throw new Error(`fake SQL 期望「${v}」，实际 ${JSON.stringify(t)}（谓词形状变了？请同步 fake）：${this.ctx.sql}`);
+    }
+    this.i += 1;
+  }
+
+  parseOr(env = this.env) {
+    let v = this.parseAnd(env);
+    while (this.eatKw('OR')) { const r = this.parseAnd(env); v = truthy(v) || truthy(r); }
+    return v;
+  }
+
+  parseAnd(env = this.env) {
+    let v = this.parseNot(env);
+    while (this.eatKw('AND')) { const r = this.parseNot(env); v = truthy(v) && truthy(r); }
+    return v;
+  }
+
+  parseNot(env) {
+    if (this.eatKw('NOT')) return !truthy(this.parseNot(env));
+    return this.parseAtom(env);
+  }
+
+  parseAtom(env) {
+    if (this.eatKw('EXISTS')) {
+      this.expectPunct('(');
+      const v = this.parseSubqueryExists(env);
+      this.expectPunct(')');
+      return v;
+    }
+    const t = this.peek();
+    if (t && t.v === '(') {
+      this.i += 1;
+      const v = this.parseOr(env);
+      this.expectPunct(')');
+      return v;
+    }
+    const left = this.parseOperand(env);
+    if (this.eatKw('IS')) {
+      const neg = this.eatKw('NOT');
+      this.expectKw('NULL');
+      return neg ? !isNull(left) : isNull(left);
+    }
+    const op = this.peek();
+    if (op && op.t === 'op' && ['=', '<>', '!=', '<', '>', '<=', '>='].includes(op.v)) {
+      this.i += 1;
+      const right = this.parseOperand(env);
+      return compareOp(left, op.v, right);
+    }
+    return left;
+  }
+
+  parseOperand(env) {
+    const t = this.next();
+    if (t.t === 'str' || t.t === 'num') return t.v;
+    if (t.t === 'param') return this.ctx.params[t.v - 1];
+    if (t.t === 'ident') {
+      const up = t.v.toUpperCase();
+      if (up === 'TRUE') return true;
+      if (up === 'FALSE') return false;
+      if (up === 'NULL') return null;
+      if (this.peek()?.v === '.') {
+        this.i += 1;
+        const col = this.next();
+        if (col.t !== 'ident') throw new Error(`fake 谓词里的列名非法：${JSON.stringify(col)}（${this.ctx.sql}）`);
+        const row = env[t.v];
+        if (!row) throw new Error(`fake 谓词里的别名 ${t.v} 没有绑定行（谓词形状变了？请同步 fake）：${this.ctx.sql}`);
+        return row[col.v];
+      }
+      // 裸列名（如 WHERE id = $1 里的 `id`）：按「内层优先」在该作用域的行绑定里找同名列
+      // （env 的插入顺序 = 外层 → 内层，所以倒着找）。找不到 / 多处歧义就抛。
+      const keys = Object.keys(env).reverse();
+      const hits = keys.filter((k) => env[k] && Object.prototype.hasOwnProperty.call(env[k], t.v));
+      if (hits.length >= 1) return env[hits[0]][t.v]; // 最内层作用域优先（与 SQL 的作用域解析同序）
+      throw new Error(`fake 谓词里出现裸标识符「${t.v}」（没有行绑定持该列；谓词形状变了？请同步 fake）：${this.ctx.sql}`);
+    }
+    throw new Error(`fake 谓词无法求值：${JSON.stringify(t)}（${this.ctx.sql}）`);
+  }
+
+  /** 深度 0 扫到终止关键字（或配平不了的同层 `)`）为止，返回该区间 token 切片。 */
+  scanUntil() {
+    const start = this.i;
+    let depth = 0;
+    while (this.i < this.toks.length) {
+      const t = this.toks[this.i];
+      if (t.v === '(') depth += 1;
+      else if (t.v === ')') { if (depth === 0) break; depth -= 1; }
+      else if (depth === 0 && t.t === 'ident' && SQL_STOP.has(t.v.toUpperCase())) break;
+      this.i += 1;
+    }
+    return this.toks.slice(start, this.i);
+  }
+
+  /** `FROM t a [JOIN t2 b ON <谓词>]* [WHERE <谓词>]` —— 返回 from 项与 WHERE 的 token 切片。 */
+  parseFrom() {
+    const readItem = () => {
+      const table = this.next();
+      if (table.t !== 'ident') throw new Error(`fake SQL FROM 期望表名，实际 ${JSON.stringify(table)}（${this.ctx.sql}）`);
+      let alias = table.v;
+      const a = this.peek();
+      if (a && a.t === 'ident' && !SQL_STOP.has(a.v.toUpperCase())) { this.i += 1; alias = a.v; }
+      return { table: table.v, alias };
+    };
+    const items = [{ ...readItem(), on: null }];
+    for (;;) {
+      if (this.eatKw('JOIN')) { items.push({ ...readItem(), on: this.eatKw('ON') ? this.scanUntil() : null }); continue; }
+      if (this.eatKw('INNER') || this.eatKw('LEFT')) {
+        this.expectKw('JOIN');
+        items.push({ ...readItem(), on: this.eatKw('ON') ? this.scanUntil() : null });
+        continue;
+      }
+      break;
+    }
+    const where = this.eatKw('WHERE') ? this.scanUntil() : null;
+    return { items, where };
+  }
+
+  /** 按数据把 FROM 项展开成若干「行环境」（outer 别名仍可被相关子查询看到）。 */
+  buildCombos(items, outerEnv) {
+    let combos = [outerEnv];
+    for (const it of items) {
+      const rows = this.ctx.db?.[it.table];
+      if (!Array.isArray(rows)) throw new Error(`fake 没有表 ${it.table}（谓词形状变了？请同步 fake）：${this.ctx.sql}`);
+      const next = [];
+      for (const env of combos) {
+        for (const row of rows) {
+          const e2 = { ...env, [it.alias]: row };
+          if (it.on && it.on.length > 0 && !truthy(new SqlEval(it.on, this.ctx, e2).parseOr())) continue;
+          next.push(e2);
+        }
+      }
+      combos = next;
+    }
+    return combos;
+  }
+
+  /** `EXISTS (SELECT 1 FROM ... [WHERE ...])` 的真值（按数据真跑）。 */
+  parseSubqueryExists(outerEnv) {
+    this.expectKw('SELECT');
+    while (!this.kw('FROM')) {
+      if (this.i >= this.toks.length) throw new Error(`fake SQL 的 EXISTS 子查询缺 FROM：${this.ctx.sql}`);
+      this.i += 1;
+    }
+    this.i += 1;
+    const { items, where } = this.parseFrom();
+    const combos = this.buildCombos(items, outerEnv);
+    if (!where) return combos.length > 0;
+    return combos.some((e) => truthy(new SqlEval(where, this.ctx, e).parseOr()));
+  }
+}
+
+/** `(SELECT count(*) FROM ... [WHERE ...])` 的计数（按数据真跑，外层别名可见）。 */
+function countSubquery(ctx, toks, outerEnv) {
+  const p = new SqlEval(toks, ctx, outerEnv);
+  p.expectKw('SELECT');
+  p.expectKw('COUNT');
+  p.expectPunct('(');
+  p.expectPunct('*');
+  p.expectPunct(')');
+  p.expectKw('FROM');
+  const { items, where } = p.parseFrom();
+  const combos = p.buildCombos(items, outerEnv);
+  if (!where) return combos.length;
+  return combos.filter((e) => truthy(new SqlEval(where, ctx, e).parseOr())).length;
 }
 
 /**
- * 执行一条带护栏的 `UPDATE users ... <护栏> RETURNING id`：
- * 先按 WHERE 里的 `status = $N` 幂等前置判，再把护栏子句**真执行**决定放行/过滤。
+ * 在 fake 数据上真跑一条 `SELECT <别名.列,...> FROM ... [WHERE ...]`
+ * （另支持 select list 里的 `(SELECT count(*) ...)::int AS x` 标量子查询）。
+ */
+function miniSelect(db, sql, params) {
+  const ctx = { db, params, sql };
+  const p = new SqlEval(sqlTokens(sql), ctx, {});
+  p.expectKw('SELECT');
+  const cols = [];
+  for (;;) {
+    if (p.peek()?.v === '(') {
+      p.i += 1;
+      const start = p.i;
+      let depth = 0;
+      while (p.i < p.toks.length) {
+        const t = p.toks[p.i];
+        if (t.v === '(') depth += 1;
+        else if (t.v === ')') { if (depth === 0) break; depth -= 1; }
+        p.i += 1;
+      }
+      const inner = p.toks.slice(start, p.i);
+      p.expectPunct(')');
+      if (p.peek()?.v === '::') { p.i += 1; p.next(); } // ::int
+      let name = null;
+      if (p.eatKw('AS')) name = p.next().v;
+      cols.push({ kind: 'count', inner, name });
+    } else {
+      const alias = p.next();
+      if (alias.t !== 'ident') throw new Error(`fake SELECT 列表项无法识别：${JSON.stringify(alias)}（${sql}）`);
+      p.expectPunct('.');
+      const col = p.next();
+      let name = col.v;
+      if (p.eatKw('AS')) name = p.next().v;
+      cols.push({ kind: 'col', alias: alias.v, col: col.v, name });
+    }
+    if (p.peek()?.v === ',') { p.i += 1; continue; }
+    break;
+  }
+  p.expectKw('FROM');
+  const { items, where } = p.parseFrom();
+  const combos = p.buildCombos(items, {});
+  const out = [];
+  for (const env of combos) {
+    if (where && !truthy(new SqlEval(where, ctx, env).parseOr())) continue;
+    const row = {};
+    for (const c of cols) {
+      if (c.kind === 'col') {
+        const r = env[c.alias];
+        if (!r) throw new Error(`fake SELECT 里的别名 ${c.alias} 没有绑定行（${sql}）`);
+        row[c.name] = r[c.col];
+      } else {
+        row[c.name] = countSubquery(ctx, c.inner, env);
+      }
+    }
+    out.push(row);
+  }
+  return out;
+}
+
+/**
+ * 执行一条带护栏的 `UPDATE users ... WHERE ... RETURNING id`：
+ * 把 WHERE 整段**按 SQL 文本在 users/roles 上真跑**，命中才落库。
  * 返回 `{ guarded }`：guarded=false 表示这条 SQL 根本没有护栏（护栏被删 ⇒ 无条件落库）。
  */
 function execGuardedUsersUpdate(users, sql, params, newStatus, id) {
+  const db = fakeDb(users);
+  const ctx = { db, params, sql };
+  const guarded = sql.includes(GUARD_MARK);
   const target = users.find((u) => u.id === id);
-  if (!target) return { rows: [], guarded: false };
+  if (!target) return { rows: [], guarded };
   const outerAlias = (sql.match(/UPDATE\s+(\w+)/i) ?? [])[1] ?? 'users';
-  const pre = sql.match(/\bAND\s+status\s*=\s*\$(\d)/i);
-  if (pre && target.status !== params[Number(pre[1]) - 1]) return { rows: [], guarded: false };
-  const clause = sql.match(/AND\s*\(([\s\S]*?)\)\s*RETURNING/i);
-  if (!clause) {
-    // SQL 里根本没有护栏（实现被删）⇒ fake 老老实实落库，**不自己补一条护栏**。
-    target.status = newStatus;
-    return { rows: [{ id }], guarded: false };
-  }
-  let text = clause[1];
-  const ex = text.match(/\bEXISTS\s*\(\s*SELECT 1 FROM users\s+(\w+)\s+WHERE([\s\S]*?)\)/i);
-  if (ex) {
-    const others = rowsMatching(users, target, ex[2], ex[1]);
-    text = text.replace(ex[0], others.length > 0 ? 'true' : 'false');
-  }
-  const allowed = Boolean(toJsPredicate(text, ex ? ex[1] : outerAlias)(target, target));
-  if (!allowed) return { rows: [], guarded: true }; // 护栏把目标过滤掉 ⇒ 0 行，status 一格不动
+  const m = sql.match(/\bWHERE([\s\S]*?)\bRETURNING\b/i);
+  if (!m) throw new Error(`fake 无法从 UPDATE 里切出 WHERE ... RETURNING：${sql}`);
+  const hit = truthy(new SqlEval(sqlTokens(m[1]), ctx, { [outerAlias]: target }).parseOr());
+  if (!hit) return { rows: [], guarded }; // 谓词把目标过滤掉 ⇒ 0 行，status 一格不动
   target.status = newStatus;
-  return { rows: [{ id }], guarded: true };
+  return { rows: [{ id: target.id }], guarded };
 }
 
 // 兼容旧名字的薄壳（护栏语义全在 execGuardedUsersUpdate 里，这里只保留 pg 的返回形状）。
@@ -172,15 +482,12 @@ function gitAssignedPool(users, { baseUrl = 'https://github.com', afterPrecheck 
       const u = users.find((x) => x.fde_name === params[0]);
       return { rows: u ? [{ id: u.id }] : [] };
     }
-    // 提前预判（只读）：数「除目标外还有几名 active admin」，谓词**真执行**
+    // 提前预判（只读）：数「除目标外还有几名 active admin」。切片 1 后 SQL 走 roles.is_admin，
+    // 这里**不套预期规则**，而是把那句 SQL 在 fake 库（users + roles 两张真表）上真跑。
     if (/AS others/i.test(sql)) {
-      const target = users.find((x) => x.id === params[0]);
-      const body = (sql.match(/\bFROM users\s+(\w+)\s+WHERE([\s\S]*?)\)\s*::int/i) ?? [])[2];
-      const alias = (sql.match(/\bFROM users\s+(\w+)\s+WHERE/i) ?? [])[1] ?? 'o';
-      const others = body ? rowsMatching(users, target, body, alias).length : 0;
-      const r = target ? [{ role: target.role, status: target.status, others }] : [];
+      const rows = miniSelect(fakeDb(users), sql, params);
       if (afterPrecheck) afterPrecheck();
-      return { rows: r };
+      return { rows };
     }
     if (sql.includes('SELECT u.id AS fde_id')) {
       return { rows: [{ fde_id: fdeId, git_host_id: 'host-1', base_url: baseUrl }] };
@@ -189,9 +496,9 @@ function gitAssignedPool(users, { baseUrl = 'https://github.com', afterPrecheck 
     if (sql.includes('UPDATE users SET status') && sql.includes('RETURNING id')) {
       return guardAwareUsersUpdate(users, sql, params, params[1] /* status = $2 */, params[0]);
     }
-    if (/SELECT role, status FROM users WHERE id/.test(sql)) {
-      const u = users.find((x) => x.id === params[0]);
-      return { rows: u ? [{ role: u.role, status: u.status }] : [] };
+    // 同事务补判定：`SELECT r.is_admin, u.status FROM users u JOIN roles r ... WHERE u.id = $1`（真跑）。
+    if (/FROM users u JOIN roles r/i.test(sql)) {
+      return { rows: miniSelect(fakeDb(users), sql, params) };
     }
     return { rows: [] };
   };
@@ -212,7 +519,7 @@ async function runDeleteCredential(users, { afterPrecheck = null } = {}) {
 }
 
 test('#1001 ① git-credential：唯一 active admin 撤销凭据 ⇒ last_admin、status 仍 active、锁序与管理台同序', async () => {
-  const admin = { id: 'u-solo-admin', role: 'admin', status: 'active', fde_name: 'admin1' };
+  const admin = { id: 'u-solo-admin', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin1' };
   const { pool, err, users, file } = await runDeleteCredential([admin]);
   assert.ok(err instanceof GitCredentialError, `应抛 GitCredentialError，实际 ${err && err.constructor.name}: ${err && err.message}`);
   assert.equal(err.code, 'last_admin');
@@ -227,8 +534,8 @@ test('#1001 ① git-credential：唯一 active admin 撤销凭据 ⇒ last_admin
 });
 
 test('#1001 ① git-credential 对照：还有第二名 active admin ⇒ 放行、status→awaiting_credential、四件事同 client 有序', async () => {
-  const admin = { id: 'u-admin-a', role: 'admin', status: 'active', fde_name: 'admin1' };
-  const other = { id: 'u-admin-b', role: 'admin', status: 'active', fde_name: 'admin2' };
+  const admin = { id: 'u-admin-a', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin1' };
+  const other = { id: 'u-admin-b', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin2' };
   const { pool, err, users } = await runDeleteCredential([admin, other]);
   assert.equal(err, null, `还有别人时不该抛错，实际 ${err && err.code}: ${err && err.message}`);
   assert.equal(users.find((u) => u.id === 'u-admin-a').status, 'awaiting_credential', '目标应被翻成 awaiting_credential');
@@ -236,8 +543,8 @@ test('#1001 ① git-credential 对照：还有第二名 active admin ⇒ 放行�
 });
 
 test('#1001 ① git-credential 纵深防御：提前预判放行、事务内护栏仍拦住（竞态下第二道判据不是摆设）', async () => {
-  const admin = { id: 'u-admin-a', role: 'admin', status: 'active', fde_name: 'admin1' };
-  const other = { id: 'u-admin-b', role: 'admin', status: 'active', fde_name: 'admin2' };
+  const admin = { id: 'u-admin-a', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin1' };
+  const other = { id: 'u-admin-b', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin2' };
   // 只读预判看到「还有别人」⇒ 放行到写路径；预判之后、事务之前另一人退出 active ⇒ 护栏必须兜住。
   let flipped = false;
   const { pool, err, users } = await runDeleteCredential([admin, other], {
@@ -281,22 +588,18 @@ function provUsersPool(users, { gitMode = 'shared' } = {}) {
     }
     // IPAM/入队会顺带 bump 一个 route revision（RETURNING revision）。
     if (sql.includes('INSERT INTO route_revisions')) return { rows: [{ revision: 1 }] };
-    // 评审必修③的提前预判（只读，谓词真执行）
+    // 评审必修③的提前预判（只读）：整句 SQL 在 fake 库（users + roles）上真跑，不套预期规则。
     if (/AS others/i.test(sql)) {
-      const target = users.find((x) => x.id === params[0]);
-      const body = (sql.match(/\bFROM users\s+(\w+)\s+WHERE([\s\S]*?)\)\s*::int/i) ?? [])[2];
-      const alias = (sql.match(/\bFROM users\s+(\w+)\s+WHERE/i) ?? [])[1] ?? 'o';
-      const others = body ? rowsMatching(users, target, body, alias).length : 0;
-      return { rows: target ? [{ role: target.role, status: target.status, others }] : [] };
+      return { rows: miniSelect(fakeDb(users), sql, params) };
     }
     if (/SELECT id FROM users WHERE id = \$1 FOR UPDATE/i.test(sql)) return { rows: [{ id: params[0] }] };
     // 目标：active→awaiting_credential 的护栏 UPDATE
     if (sql.includes("SET status = 'awaiting_credential'") && sql.includes('UPDATE users')) {
       return guardAwareUsersUpdate(users, sql, params, 'awaiting_credential', params[0]);
     }
-    if (/SELECT role, status FROM users WHERE id/.test(sql)) {
-      const u = users.find((x) => x.id === params[0]);
-      return { rows: u ? [{ role: u.role, status: u.status }] : [] };
+    // 同事务补判定：`SELECT r.is_admin, u.status FROM users u JOIN roles r ... WHERE u.id = $1`（真跑）。
+    if (/FROM users u JOIN roles r/i.test(sql)) {
+      return { rows: miniSelect(fakeDb(users), sql, params) };
     }
     return { rows: [] };
   };
@@ -336,7 +639,7 @@ async function runOnboard(users, t) {
 }
 
 test('#1001 ② provisioner：唯一 active admin 对齐 git→awaiting_credential ⇒ last_admin、status 仍 active', async (t) => {
-  const admin = { id: 'u-solo-admin', role: 'admin', status: 'active', fde_name: 'admin1' };
+  const admin = { id: 'u-solo-admin', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin1' };
   const { pool, err, users } = await runOnboard([admin], t);
   assert.ok(err, '应抛错');
   assert.equal(err.code, 'last_admin', `期望 last_admin，实际 ${err.code}: ${err.message}`);
@@ -351,8 +654,8 @@ test('#1001 ② provisioner：唯一 active admin 对齐 git→awaiting_credenti
 });
 
 test('#1001 ② provisioner 对照：还有第二名 active admin ⇒ 放行到目标值、四件事同 client 有序', async (t) => {
-  const admin = { id: 'u-admin-a', role: 'admin', status: 'active', fde_name: 'admin1' };
-  const other = { id: 'u-admin-b', role: 'admin', status: 'active', fde_name: 'admin2' };
+  const admin = { id: 'u-admin-a', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin1' };
+  const other = { id: 'u-admin-b', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin2' };
   const { pool, err, users } = await runOnboard([admin, other], t);
   assert.equal(err, null, `还有别人时不该抛错，实际 ${err && err.code}: ${err && err.message}`);
   // 放行后流程会继续到建网/建容器（本 fake 只喂到护栏那步），status 已在护栏事务里落到目标值。
@@ -376,9 +679,9 @@ function offbPool(users) {
     if (sql.includes("SET status = 'disabled'") && sql.includes('UPDATE users')) {
       return guardAwareUsersUpdate(users, sql, params, 'disabled', params[0]);
     }
-    if (/SELECT role, status FROM users WHERE id/.test(sql)) {
-      const u = users.find((x) => x.id === params[0]);
-      return { rows: u ? [{ role: u.role, status: u.status }] : [] };
+    // 同事务补判定：`SELECT r.is_admin, u.status FROM users u JOIN roles r ... WHERE u.id = $1`（真跑）。
+    if (/FROM users u JOIN roles r/i.test(sql)) {
+      return { rows: miniSelect(fakeDb(users), sql, params) };
     }
     return { rows: [] };
   };
@@ -401,7 +704,7 @@ async function runOffboard(users) {
 }
 
 test('#1001 ③ offboarding.disableUser：唯一 active admin 下线 ⇒ 步骤失败 last_admin、status 仍 active、锁序与管理台同序', async () => {
-  const admin = { id: 'u-solo-admin', role: 'admin', status: 'active', fde_name: 'admin1' };
+  const admin = { id: 'u-solo-admin', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin1' };
   const { pool, res, users } = await runOffboard([admin]);
   assert.equal(res.state, 'failed', `期望步骤失败，实际 ${res.state}`);
   assert.equal(res.step, 'disable-user');
@@ -414,8 +717,8 @@ test('#1001 ③ offboarding.disableUser：唯一 active admin 下线 ⇒ 步骤�
 });
 
 test('#1001 ③ offboarding.disableUser 对照：还有第二名 active admin ⇒ 放行、status→disabled、四件事同 client 有序', async () => {
-  const admin = { id: 'u-admin-a', role: 'admin', status: 'active', fde_name: 'admin1' };
-  const other = { id: 'u-admin-b', role: 'admin', status: 'active', fde_name: 'admin2' };
+  const admin = { id: 'u-admin-a', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin1' };
+  const other = { id: 'u-admin-b', role_id: ROLE_ADMIN, status: 'active', fde_name: 'admin2' };
   const { pool, res, users } = await runOffboard([admin, other]);
   assert.equal(users.find((u) => u.id === 'u-admin-a').status, 'disabled', '目标应被置 disabled');
   assert.equal(res.state, 'done', `全流程应跑完，实际 ${res.state} step=${res.step} err=${res.error}`);
@@ -430,25 +733,25 @@ test('#1001 ④ 谓词格：护栏谓词被改坏（id <> users.id → id <> use
         WHERE id = $1 ${lastAdminGuardSql('users')}
         RETURNING id`;
   // (a) 真谓词 + 唯一 active admin ⇒ 目标被 WHERE 过滤 ⇒ 0 行、一格不落
-  const solo = [{ id: 'u1', role: 'admin', status: 'active' }];
+  const solo = [{ id: 'u1', role_id: ROLE_ADMIN, status: 'active' }];
   assert.deepEqual(execGuardedUsersUpdate(solo, mkSql(), ['u1'], 'disabled', 'u1').rows, [],
     '真谓词下唯一 active admin 必须被护栏过滤');
   assert.equal(solo[0].status, 'active');
   // (b) 真谓词 + 还有第二名 ⇒ 放行
-  const pair = [{ id: 'u1', role: 'admin', status: 'active' }, { id: 'u2', role: 'admin', status: 'active' }];
+  const pair = [{ id: 'u1', role_id: ROLE_ADMIN, status: 'active' }, { id: 'u2', role_id: ROLE_ADMIN, status: 'active' }];
   assert.equal(execGuardedUsersUpdate(pair, mkSql(), ['u1'], 'disabled', 'u1').rows.length, 1);
   assert.equal(pair[0].status, 'disabled');
   // (c) 把相关性条件改坏成恒真 ⇒ 「别人」把自己也算进去 ⇒ 护栏形同虚设。
   //     fake 若只是「见到 last_admin_guard 就套预期规则」，这一格会假绿。
   const brokenSql = mkSql().replace('last_admin_guard.id <> users.id', 'last_admin_guard.id <> users.id OR true');
   assert.notEqual(brokenSql, mkSql(), '谓词原文必须含 `last_admin_guard.id <> users.id`（形状变了请同步本格子）');
-  const brokenSolo = [{ id: 'u1', role: 'admin', status: 'active' }];
+  const brokenSolo = [{ id: 'u1', role_id: ROLE_ADMIN, status: 'active' }];
   assert.equal(execGuardedUsersUpdate(brokenSolo, brokenSql, ['u1'], 'disabled', 'u1').rows.length, 1,
     '谓词被改坏 ⇒ 唯一 active admin 也放行（＝管理台与三条路径都会把集合清零）');
   assert.equal(brokenSolo[0].status, 'disabled');
   // (d) 整段护栏被删（guarded=false）⇒ fake 老老实实落库，不许「自己补一条护栏」。
   const noGuard = `UPDATE users SET status = 'disabled' WHERE id = $1 RETURNING id`;
-  const naked = [{ id: 'u1', role: 'admin', status: 'active' }];
+  const naked = [{ id: 'u1', role_id: ROLE_ADMIN, status: 'active' }];
   const r = execGuardedUsersUpdate(naked, noGuard, ['u1'], 'disabled', 'u1');
   assert.equal(r.guarded, false, 'SQL 里没有护栏时必须报“没护栏”');
   assert.equal(naked[0].status, 'disabled');

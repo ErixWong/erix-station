@@ -1970,7 +1970,7 @@ async function routeApi(req, res, ctx, url) {
 // admin LLM 配置端点（issue #38 Phase A）
 // ---------------------------------------------------------------------------
 
-/** admin 鉴权：session 用户 role 必须为 'admin'，否则 403 forbidden。 */
+/** admin 鉴权：session 用户必须有管理员角色（`roles.is_admin === true`），否则 403 forbidden。 */
 /**
  * #595：把 session 折成 `{id, name}` 的 FDE 坐标。
  * `fde_name` 缺失 = 这个账号没有自己的家目录（平台里 FDE 账号一定有），所以 400 而不是 403：
@@ -1987,7 +1987,7 @@ function marketFdeOf(session) {
 
 async function requireAdmin(req, ctx) {
   const session = await requireSession(req, ctx);
-  if (session.user.role !== 'admin') throw new HttpError(403, 'forbidden', '无权访问', { en: 'forbidden' });
+  if (session.user.is_admin !== true) throw new HttpError(403, 'forbidden', '无权访问', { en: 'forbidden' });
   return session;
 }
 
@@ -2040,7 +2040,7 @@ async function handleUserApiTokens(req, res, ctx, match) {
   }
   // 角色闸：非 admin ⇒ 403 `insufficient_role`（§2.13；与 blanket requireAdmin 的 `forbidden` 区分）。
   const actor = await requireSession(req, ctx);
-  if (actor.user.role !== 'admin') {
+  if (actor.user.is_admin !== true) {
     throw new HttpError(403, 'insufficient_role', '只有管理员能签发 API 令牌', { en: 'Only administrators can issue API tokens' });
   }
   const targetUserId = await apiTokens.findUserIdByLogin(pool, login);
@@ -2449,6 +2449,40 @@ async function handleAdminApi(req, res, ctx, url) {
   // 不随 `/api/admin/users` 的分页失效：下拉要的是**全量**工位名（少一页就是静静地少选项）。
   if (pathname === '/api/admin/fdes' && req.method === 'GET') {
     return sendJson(res, 200, await admin.listAdminFdes(ctx.pool));
+  }
+
+  // ---- 切片 1（迁移 0064）：角色（roles）CRUD 端点（管理台用；全部过入口 requireAdmin）。----
+  if (pathname === '/api/admin/roles') {
+    if (req.method === 'GET') {
+      return sendJson(res, 200, await admin.listRoles(ctx.pool));
+    }
+    if (req.method === 'POST') {
+      // audit: 委托 — admin.createRole 同事务记 admin.role_created。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      const created = await admin.createRole(ctx.pool, body, { actorId: session.user.id });
+      return sendJson(res, 201, created);
+    }
+  }
+  const adminRoleMatch = pathname.match(/^\/api\/admin\/roles\/([^/]+)$/);
+  if (adminRoleMatch) {
+    // audit: 委托 — admin.updateRole/deleteRole 同事务记 admin.role_updated / admin.role_deleted。
+    let roleId;
+    try {
+      roleId = decodeUuid(adminRoleMatch[1]);
+    } catch {
+      throw new HttpError(400, 'validation_failed', '角色 id 必须是 UUID', { en: 'Role id must be a UUID', details: { field: 'id' } });
+    }
+    if (req.method === 'PUT') {
+      // audit: 委托 — admin.updateRole 同事务记 admin.role_updated。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, await admin.updateRole(ctx.pool, roleId, body, { actorId: session.user.id }));
+    }
+    if (req.method === 'DELETE') {
+      // audit: 委托 — admin.deleteRole 同事务记 admin.role_deleted。
+      return sendJson(res, 200, await admin.deleteRole(ctx.pool, roleId, { actorId: session.user.id }));
+    }
   }
 
   // admin 用户管理（issue #38 Phase B2 admin UI）

@@ -347,8 +347,11 @@ async function updateAssignedAccount(pool, fdeName, host, username, configured) 
       // 的正常幂等路径，不能一律报错——只在「目标此刻确为唯一 active admin」时翻成 409 last_admin
       // （补判定同事务内、取护栏刚拦下的那一行，与 admin.js 的选错误码回查同法）。
       if (shrinkSet && flipped.rows.length === 0) {
-        const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [row.fde_id]);
-        if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
+        const still = await client.query(
+          `SELECT r.is_admin, u.status FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`,
+          [row.fde_id],
+        );
+        if (still.rows[0]?.is_admin === true && still.rows[0]?.status === 'active') {
           throw new GitCredentialError('last_admin',
             '这是最后一名 active 管理员，撤销/未配置凭据会把他移出 active admin 集合（管理台将无人可进）',
             { en: 'this is the last active administrator, so removing the credential would move them out of the active admin set (no one would be left in the admin console)',
@@ -378,12 +381,12 @@ async function updateAssignedAccount(pool, fdeName, host, username, configured) 
  */
 export async function assertNotLastActiveAdminOnDeactivate(pool, fdeId, { host = null } = {}) {
   const r = await pool.query(
-    `SELECT role, status, (SELECT count(*) FROM users o
-                            WHERE o.role = 'admin' AND o.status = 'active' AND o.id <> users.id)::int AS others
-       FROM users WHERE id = $1`, [fdeId],
+    `SELECT r.is_admin, u.status, (SELECT count(*) FROM users o JOIN roles orl ON orl.id = o.role_id
+                                    WHERE orl.is_admin AND o.status = 'active' AND o.id <> u.id)::int AS others
+       FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [fdeId],
   );
   const row = r.rows?.[0];
-  if (row && row.role === 'admin' && row.status === 'active' && Number(row.others) === 0) {
+  if (row && row.is_admin === true && row.status === 'active' && Number(row.others) === 0) {
     throw new GitCredentialError('last_admin',
       '这是最后一名 active 管理员，撤销/未配置凭据会把他移出 active admin 集合（管理台将无人可进）',
       { en: 'this is the last active administrator, so removing its credential (which deactivates the account) would leave no one in the admin console',

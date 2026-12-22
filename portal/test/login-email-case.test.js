@@ -28,7 +28,8 @@ test('auth.authenticate 的按名查询走 lower(login) = lower($1)', async () =
   await auth.authenticate(pool, 'Eric', 'whatever-1');
   const sent = pool.statements.find((s) => /FROM users/.test(s.sql));
   const loginSql = sent?.sql ?? '';
-  assert.match(loginSql, /lower\(login\)\s*=\s*lower\(\$1\)/, '登录查询必须按 lower(login)=lower($1) 归一');
+  // 切片 1（迁移 0064）后登录查询走 `FROM users u JOIN roles r …` ⇒ 列名带表别名 `u.`。
+  assert.match(loginSql, /lower\((?:u\.)?login\)\s*=\s*lower\(\$1\)/, '登录查询必须按 lower(login)=lower($1) 归一');
   assert.ok(/status = 'active'/.test(loginSql), '仍保留 status = active 过滤');
   // 补刀（评审建议）：**参数必须是原样输入**。只断 SQL 文案含 `lower()` 分不出「PG 归一」与
   // 「JS 先小写化再发」——后者文案照样通过，而那条路正是本单实测否掉的（PG `lower('İ')`=`i`、

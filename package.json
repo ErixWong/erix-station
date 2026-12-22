@@ -45,6 +45,7 @@
     "inventory:env-knobs": "node scripts/env-knob-inventory.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
     "erix-agent": "0.39.0",
     "nodemailer": "10.3.1",
     "pg": "^8.23.0",

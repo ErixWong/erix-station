@@ -11,7 +11,7 @@ import { useSiteStore } from '../stores/site';
 import { i18n, setLocale } from '../i18n';
 
 const ADMIN_USER = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: null, auth_source: 'local',
 };
 
 const USERS = {

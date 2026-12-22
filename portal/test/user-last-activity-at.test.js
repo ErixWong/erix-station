@@ -492,8 +492,11 @@ class AdminActivityPool {
 
   #returning(sql, user) {
     const segment = /RETURNING([\s\S]*?)(?:\n\s*\)|$)/.exec(sql)?.[1] ?? '';
+    // 切片 1（迁移 0064）：`roles` 表的两条种子行（本假池只关心 role 投影，不建模角色 CRUD）。
+    const role = ROLES.find((r) => r.name === (user.role ?? 'fde')) ?? ROLES[1];
     const row = {
       id: user.id, login: user.login, display_name: user.display_name, role: user.role,
+      role_id: role.id, role_name: role.name, is_admin: role.is_admin,
       fde_name: user.fde_name ?? null, auth_source: user.auth_source, status: user.status,
       created_at: user.created_at, email: user.email ?? null,
       mail_otp_enabled: user.mail_otp_enabled === true,
@@ -617,9 +620,42 @@ class AdminActivityPool {
         && typeof u[col] === 'string' && u[col].toLowerCase() === needle);
       return { rows: hit ? [{ '?column?': 1 }] : [] };
     }
+    // 切片 1（迁移 0064）：`updateUser` 的锁内预读（`FROM users JOIN roles r ON r.id = users.role_id
+    // WHERE users.id = $1 FOR UPDATE OF users`）。按 SQL 说的做：role_id / role_name / is_admin 来自 roles 行；
+    // 只有 SQL 里点了 `has_totp_enrollment` 才给这一别名。
+    if (/FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1/.test(sql)) {
+      const u = this.find(params[0]);
+      if (!u) return { rows: [] };
+      const role = ROLES.find((r) => r.name === (u.role ?? 'fde')) ?? ROLES[1];
+      return {
+        rows: [{
+          ...u, role_id: role.id, role_name: role.name, is_admin: role.is_admin,
+          ...(sql.includes('has_totp_enrollment')
+            ? { has_totp_enrollment: u.totp_secret != null && u.totp_secret !== '' }
+            : {}),
+        }],
+      };
+    }
+    // 切片 1：角色回查（`resolveRoleByIdOrName` / `ensureRoleFields` / `createRole` 的默认角色）。
+    if (/SELECT id, name, is_admin FROM roles WHERE name = 'fde'/.test(sql)) return { rows: [ROLES[1]] };
+    if (/FROM roles WHERE is_admin = false/.test(sql)) return { rows: [ROLES[1]] };
+    if (/FROM roles WHERE id = \$1/.test(sql)) {
+      const hit = ROLES.find((r) => r.id === params[0]);
+      return { rows: hit ? [hit] : [] };
+    }
+    if (/FROM roles WHERE name = \$1/.test(sql)) {
+      const hit = ROLES.find((r) => r.name === params[0]);
+      return { rows: hit ? [hit] : [] };
+    }
     throw new Error(`AdminActivityPool：未预期的 SQL\n${sql.replace(/\s+/g, ' ').slice(0, 160)}`);
   }
 }
+
+/** 切片 1（迁移 0064）：`roles` 表的两条种子行。 */
+const ROLES = [
+  { id: 'role-admin', name: 'admin', display_name: '管理员', description: '', is_admin: true },
+  { id: 'role-fde', name: 'fde', display_name: 'FDE', description: '', is_admin: false },
+];
 
 /** 库里的一个用户（默认「上周说过话」；`over` 用来造 disabled / 新建等形状）。 */
 const ADMIN_USER = (over = {}) => ({

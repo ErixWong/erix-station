@@ -223,6 +223,24 @@ export const AUDIT_ACTIONS = Object.freeze([
     fields: Object.freeze([]),
   }),
 
+  // ── admin.role_*：角色（roles 表）管理写操作（portal/src/admin.js）。
+  // 值面只记元数据（name / display_name / description / is_admin），不记任何凭据。
+  Object.freeze({
+    action: 'admin.role_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '角色配置写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.role_created',
+    fields: Object.freeze(['name', 'display_name', 'description', 'is_admin']),
+  }),
+  Object.freeze({
+    action: 'admin.role_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '角色配置写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.role_updated',
+    fields: Object.freeze(['changes']),
+  }),
+  Object.freeze({
+    action: 'admin.role_deleted', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '删除角色是安全相关配置变更（可能影响授权面），写侧同事务记审计；只记元数据。', labelKey: 'audit.action.admin.role_deleted',
+    fields: Object.freeze(['name', 'display_name', 'is_admin']),
+  }),
+
   // ── admin.fde_*：管理台**读他人私域内容**的读面留痕（§2 口径，readAudit: required）。
   // 这批是 GET：admin 看别人的目录/会话/文件，必须反记一行；否则「谁在何时读了谁的内容」查无实据。
   Object.freeze({

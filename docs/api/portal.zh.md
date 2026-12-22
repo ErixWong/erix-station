@@ -58,6 +58,10 @@
 | 管理 | `PUT /api/admin/fdes/:fdeName/git-credential` | 配置一个 Git 主机凭据 |
 | 管理 | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | 删除一个 Git 主机凭据 |
 | 管理 | `GET /api/admin/fdes` | FDE 下拉的最小读面（恒全量，不随用户表分页失效；#1213）：`{items: [{fde_name, login}]}`，只含 `fde_name` 非空用户，按 `fde_name` 升序；需 admin 权限 |
+| 管理 | `GET /api/admin/roles` | 角色列表（issue #1237 切片 1，迁移 0064）：`{items: [{id, name, display_name, description, is_admin, user_count, mcp_grant_count, created_at, updated_at}]}`，按 `created_at ASC, name ASC` 排序；需 admin 权限 |
+| 管理 | `POST /api/admin/roles` | 新建角色：`{name, display_name, description?, is_admin?}` ⇒ `201 {role}`；撞名 ⇒ `409 role_name_conflict`（`details.field='name'`）；审计 `admin.role_created` 同事务写 |
+| 管理 | `PUT /api/admin/roles/:id` | 改角色（部分更新，至少提供一个字段）：`name` / `display_name` / `description` / `is_admin` ⇒ `200 {role}`；撞名 ⇒ `409 role_name_conflict`；关闭 `is_admin` 而系统将无活跃管理员 ⇒ `409 last_admin`；角色不存在 ⇒ `404 not_found`；审计 `admin.role_updated` |
+| 管理 | `DELETE /api/admin/roles/:id` | 删角色 ⇒ `200 {deleted:true}`；仍被用户引用 ⇒ `409 role_in_use`（`details.user_count`）；删掉仅剩的管理员角色 ⇒ `409 last_admin`；角色不存在 ⇒ `404 not_found`；审计 `admin.role_deleted` |
 | 管理 | `GET /api/admin/users?q=&page=&page_size=` | 用户列表（不含密码哈希/TOTP 种子）。**页码式分页（#1213，§1.3）**：`q` 对 `login`/`display_name`/`fde_name` 大小写无关子串匹配（空/纯空白视同未给；超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`）；`page` 从 1 开始（非法 ⇒ 1），`page_size` 缺省 10、上限 100（非法 ⇒ 10，超上限 ⇒ 100）；响应 `{items, pagination: {page, page_size, total, total_pages}}`，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界页返回空 `items` + 真实元数据；排序为全序 `created_at ASC, login ASC, id ASC` |
 | 管理 | `POST /api/admin/users` | 创建本地 FDE 用户 |
 | 管理 | `PATCH /api/admin/users/:id` | 更新用户资料、角色、FDE 名称或状态 |

@@ -61,7 +61,7 @@ async function setupPanel(
   // 管理员身份在本组件已不再改变渲染（用户面「管理台」入口已拆除，fix-261126-03），夹具仍留第 ② 类人以免形状漂移。
   const auth = useAuthStore();
   auth.user = opts.adminUser
-    ? { id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: 'root', auth_source: 'local' }
+    ? { id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: 'root', auth_source: 'local' }
     : { id: 'u1', login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alice', auth_source: 'local' };
   // 已探测过：路由守卫不再打 /api/me（否则 fetch 桩的响应会把刚置的 user 覆写成 undefined）。
   auth.ready = true;

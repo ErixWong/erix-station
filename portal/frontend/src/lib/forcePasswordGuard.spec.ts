@@ -16,7 +16,7 @@ const FDE = {
 } as AuthUser;
 /** 平台管理员（admin 且无 fde_name）⇒ 落地页是 /admin（与 stores/auth.afterLoginRoute 同口径）。 */
 const ADMIN = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: null, auth_source: 'local',
 } as AuthUser;
 
 /** 受限 + 有会话：守卫唯一需要的那对事实。 */

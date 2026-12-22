@@ -20,7 +20,7 @@ const FDE_USER = {
 // **进不到工作台**，拿它当夹具等于给不可达状态做覆盖。换成第 ② 类人（`admin` **且**有工位，闸放行）：
 // 他同样能走到「端口列表为空」这条路径（尚未分段），空态覆盖因此保住。
 const ADMIN_WITH_SEAT = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: 'root', auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: 'root', auth_source: 'local',
 } as AuthUser;
 const DIRS = [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }];
 

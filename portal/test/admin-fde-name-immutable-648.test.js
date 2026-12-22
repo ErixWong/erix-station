@@ -49,11 +49,11 @@ class SeatPool extends FakePool {
     this.statements.push({ sql: text, params });
 
     // updateUser 的前置读（既有产品 SQL）。
-    if (/SELECT id, login, display_name, email, mail_otp_enabled/.test(text)) {
+    if (/SELECT users\.id, users\.login/.test(text) || /SELECT id, login, display_name, email, mail_otp_enabled/.test(text)) {
       const u = this.users.find((x) => x.id === params[0]);
       return { rows: u ? [{ id: u.id, login: u.login, display_name: u.display_name ?? null, email: u.email ?? null,
         mail_otp_enabled: u.mail_otp_enabled ?? false, file_upload_enabled: u.file_upload_enabled ?? false,
-        totp_login_enabled: u.totp_login_enabled ?? false, role: u.role ?? null, fde_name: u.fde_name ?? null,
+        totp_login_enabled: u.totp_login_enabled ?? false, ...this.roleFields(u), fde_name: u.fde_name ?? null,
         status: u.status ?? 'active', locale: u.locale ?? null }] : [] };
     }
 
@@ -86,15 +86,19 @@ class SeatPool extends FakePool {
         const m = new RegExp(`${name} = \\$([0-9]+)`).exec(text);
         return m ? params[Number(m[1]) - 1] : undefined;
       };
-      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled',
+      for (const name of ['display_name', 'email', 'role_id', 'fde_name', 'file_upload_enabled',
         'mail_otp_enabled', 'totp_login_enabled', 'locale']) {
         const value = field(name);
         if (value !== undefined) user[name] = value;
       }
+      if (user.role_id !== undefined) {
+        const role = this.roles.find((r) => r.id === user.role_id);
+        if (role) user.role = role.name;
+      }
       return {
         rows: [{
           id: user.id, login: user.login, display_name: user.display_name,
-          role: user.role, fde_name: user.fde_name ?? null,
+          ...this.roleFields(user), fde_name: user.fde_name ?? null,
           auth_source: user.auth_source, status: user.status,
           created_at: user.created_at ?? new Date(), last_activity_at: user.last_activity_at ?? null,
           locale: user.locale ?? null, totp_enabled: false, last_login_at: null,

@@ -18,7 +18,7 @@ import { routes } from '../router';
 import { setUserScopeResetListener } from '../lib/userScope';
 
 const ADMIN_WITH_SEAT = {
-  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: 'root', auth_source: 'local',
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: 'root', auth_source: 'local',
 };
 
 /** 真路由表里 `/admin` 的子路由名字（= AdminLayout 的 tab 名字集合）。 */

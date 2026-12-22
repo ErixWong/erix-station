@@ -57,7 +57,7 @@ DDL 全局约定（schema.sql 头部亦有注）：
 |---|---|
 | `login` | 登录名。**库里保留输入的原始大小写**（显示保真），唯一性**大小写无关**（#1011）：载体是表达式唯一索引 `users_login_lower_ux`（建在 `lower(login)` 上，增量迁移 `0053`）；baseline `docs/data/schema.sql` 里的 `users_login_key`（原样列唯一约束）是**冻结件**，被 0053 `DROP CONSTRAINT` 后**不回写** baseline。所有按名查找走 SQL 侧 `lower(login) = lower($1)`（归一化只有 PG 一份实现） |
 | `email` | 邮箱。同样**原样存**、唯一性**大小写无关**：载体是表达式唯一索引 `users_email_lower_ux`（建在 `lower(email)` 上，迁移 `0053`），baseline 的 `users_email_key` 冻结不回写。「不同人共用同一 email」仍**不允许**（唯一性保留，只是变成大小写无关）；`email` 为 `NULL` **可多行**（Postgres 唯一约束/唯一索引都不管 `NULL`，现状即如此，0053 不改） |
-| `role` | `fde` / `admin`。**平台本地指派**（管理台 / `bootstrap-admin`），OIDC 只做认证、不从 claim 同步（裁决 2026-11-30，规格 §7.1）；P1 本地账号在本地表维护（env §4 ⚠️） |
+| `role_id` | uuid → `roles (id)`（`NOT NULL`，迁移 `0064`，issue #1237 切片 1）：一个用户**恰好属于一个角色**。它取代了旧的 `users.role` 枚举列——迁移 `0064` 先回填 `role_id`（`'admin'` → `admin` 角色行，其余一律 → `fde` 角色行，保守方向：历史脏值不会被升成管理员），再 `SET NOT NULL`，最后 `DROP COLUMN role`。**代码不再按角色名判断**：「管理员」= `roles.is_admin`（见 §1.51 `roles`）。**平台本地指派**（管理台 / `bootstrap-admin`），OIDC 只做认证、不从 claim 同步（裁决 2026-11-30，规格 §7.1） |
 | `fde_name` | FDE 标识 = 容器名 `fde-<name>` 的 `<name>`、预览域名首段；未建容器时 `NULL`。全表唯一 |
 | `auth_source` / `oidc_sub` | `local` / `oidc`；OIDC JIT 建档按 `email` + `oidc_sub`（规格 §7.1）。P1 恒为 `local`（portal.md §2.1） |
 | `password_hash` / `totp_secret` | 本地账号：argon2id 哈希 + **强制 TOTP**（规格 §7.1）；TOTP 种子只经 bootstrap 下发，不走公开 API（portal.md §2.1） |
@@ -1134,6 +1134,27 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 读 = 同一模块的 `verifyCode`。**没有第二个消费者**（不参与 SSE、不影响任何状态机）。
 换口令与全量吊销会话在 `completePasswordReset` 的**一个事务**里与消费码同批完成（`users.password_hash` /
 `must_change_password=false` + `login_sessions.revoked_at=now()` + 审计）——否则存在「口令已换、会话未刷」的中间态。
+
+### 1.51 `roles` —— 角色表（单角色鉴权，issue #1237 切片 1，迁移 `0064`）
+
+| 字段 | 语义 |
+|---|---|
+| `name` | 角色名，**全表唯一**（`UNIQUE`）。种子是 `admin`（`is_admin = true`）与 `fde`（`is_admin = false`）——**两条普通数据行，不是内置概念**：管理员可以改名、改显示名/描述、改 `is_admin`（受最后管理员不变量约束），在无用户引用时删掉 |
+| `display_name` / `description` | 管理台显示名 / 自由描述（`description` 默认 `''`） |
+| `is_admin` | **代码里「管理员」的唯一真相**（`lastAdminGuardSql` 与全部 admin 闸门只读这一位，不按角色名判断）。boolean，`NOT NULL DEFAULT false`。关掉仍持有活跃用户的那个唯一管理员角色 ⇒ `409 last_admin` |
+| `created_at` / `updated_at` | `timestamptz NOT NULL DEFAULT now()`；`updated_at` 由 `PUT /api/admin/roles/:id` 刷新 |
+
+`users.role_id` 引用 `roles (id)`（`NOT NULL`）；`mcp_role_grants.role_id` 引用它并 `ON DELETE CASCADE`。
+产生方：`admin.js` 的角色 CRUD（`createRole` / `updateRole` / `deleteRole`，审计 `admin.role_created` / `admin.role_updated` / `admin.role_deleted`）。消费方：全部 admin 闸门（`roles.is_admin`）与用户身上的单角色指派（`users.role_id`）。仍被用户引用的角色删不掉 ⇒ `409 role_in_use`；删掉最后一个 `is_admin` 角色 ⇒ `409 last_admin`。
+
+### 1.52 MCP 平台四张表（issue #1237 切片 1，迁移 `0064`；**切片 1 只建表，尚无业务逻辑**）
+
+| 表 | 语义 |
+|---|---|
+| `mcp_servers` | 远端 MCP 服务器定义：`mark`（唯一标记）、`name`、`description`、`url`、`protocol`（默认 `auto`）、`timeout_ms`、`enabled`（默认 `false`）、`last_check_at` / `last_check_ok` / `last_error_code`、`tools_cache`（jsonb，默认 `'[]'`）/ `tools_cache_at`、`created_by` → `users (id)` |
+| `mcp_server_credentials` | 每台服务器的凭据槽位：主键 `(server_id, name)`，`target`、`required`、`description`、`value_plain`（**`NULL` = 未设置**；值永不外泄——写侧 API 只回 `has_value`）、`updated_at` / `updated_by` |
+| `mcp_role_grants` | 角色 ↔ 服务器授权：主键 `(server_id, role_id)`，`tools text[]`（NULL = 全部工具）；两侧均 `ON DELETE CASCADE` |
+| `mcp_call_logs` | 调用历史（完整原始 request/response 文本，仅管理员可见）：`kind` CHECK `IN ('call', 'tools_list', 'test')`、`outcome` CHECK `IN ('ok', 'error')`、`tool`、`error_code`、`duration_ms`、`request` / `response`、`bytes`、`created_at`；`server_id` **无 FK**（历史快照）。索引：`mcp_call_logs_server_ts_idx (server_id, created_at DESC)` 与 `mcp_call_logs_created_idx (created_at)` |
 
 ---
 

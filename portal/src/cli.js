@@ -44,7 +44,8 @@ function usage() {
     'usage:\n' +
       '  cli.js serve\n' +
       '  cli.js migrate\n' +
-      '  cli.js bootstrap-admin --login <name> [--password <pw>] [--display-name <name>] [--allow-extra] [--print-secret]\n' +
+      '  cli.js bootstrap-admin --login <name> [--password <pw>] [--display-name <name>] [--role <name|id>] [--allow-extra] [--print-secret]\n' +
+      '  cli.js create-user --login <name> [--password <pw>] [--display-name <name>] [--email <email>] [--fde-name <name>] [--role <name|id>]\n' +
       '  cli.js provision-fde --fde-name <name>\n' +
       '  cli.js deprovision-fde --fde-name <name>\n' +
       '  cli.js migrate-git-credentials [--fde-name <name>]\n' +
@@ -261,12 +262,29 @@ async function bootstrapAdmin(values) {
       process.exit(1);
     }
     const existing = await pool.query(
-      `SELECT 1 FROM users WHERE role = 'admin' AND status = 'active' LIMIT 1`,
+      `SELECT 1 FROM users u JOIN roles r ON r.id = u.role_id WHERE r.is_admin AND u.status = 'active' LIMIT 1`,
     );
     if (existing.rows.length > 0 && !values['allow-extra']) {
       // eslint-disable-next-line no-console
       console.error('已有 active admin；如需再建请加 --allow-extra');
       process.exit(1);
+    }
+
+    // 切片 1（迁移 0064）：bootstrap 的 admin 角色按 roles.is_admin 找：
+    // 已有 is_admin=true 角色则复用（可指定 --role 覆盖）；都没有则建默认 `admin` 角色。
+    let roleId = null;
+    if (values.role) {
+      roleId = await resolveRoleForCli(pool, values.role, { field: '--role' });
+    } else {
+      const adminRole = (await pool.query(
+        `SELECT id FROM roles WHERE is_admin = true ORDER BY created_at ASC, id ASC LIMIT 1`,
+      )).rows[0]
+        ?? (await pool.query(`SELECT id FROM roles WHERE name = 'admin'`)).rows[0]
+        ?? (await pool.query(
+          `INSERT INTO roles (name, display_name, description, is_admin) VALUES ('admin', '管理员', '', true)
+           ON CONFLICT (name) DO UPDATE SET is_admin = true RETURNING id`,
+        )).rows[0];
+      roleId = adminRole.id;
     }
 
     let password = values.password;
@@ -285,9 +303,9 @@ async function bootstrapAdmin(values) {
     // 对照：admin.js 的 createUser / resetUserPassword 两条分支都写 `must_change_password = true`
     //（那里是「管理员代设」= 本单要治的场景）。默认值契约由迁移 0021 的 DO 守卫钉住。
     await pool.query(
-      `INSERT INTO users (login, display_name, role, auth_source, status, password_hash, totp_secret)
-       VALUES ($1, $2, 'admin', 'local', 'active', $3, $4)`,
-      [login, displayName, passwordHash, totpSecret],
+      `INSERT INTO users (login, display_name, role_id, auth_source, status, password_hash, totp_secret)
+       VALUES ($1, $2, $3, 'local', 'active', $4, $5)`,
+      [login, displayName, roleId, passwordHash, totpSecret],
     );
     // eslint-disable-next-line no-console
     console.log(`created admin login=${login} display_name=${displayName}`);
@@ -302,6 +320,84 @@ async function bootstrapAdmin(values) {
   } finally {
     await pool.end().catch(() => {});
   }
+}
+
+async function createUser(values) {
+  const login = values.login;
+  if (!login) {
+    // eslint-disable-next-line no-console
+    console.error('--login is required');
+    process.exit(2);
+  }
+  const config = loadConfig();
+  const pool = createPool(config.bootstrapDatabaseUrl);
+  try {
+    await migrate(pool, { migrateDatabaseUrl: config.bootstrapDatabaseUrl });
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error('[migrate] failed:', err.message);
+    await pool.end().catch(() => {});
+    process.exit(1);
+  }
+  try {
+    const loginTaken = await pool.query(`SELECT 1 FROM users WHERE lower(login) = lower($1)`, [login]);
+    if (loginTaken.rows.length > 0) {
+      // eslint-disable-next-line no-console
+      console.error(`login ${login} 已存在`);
+      process.exit(1);
+    }
+    // 切片 1（迁移 0064）：角色按名字/id 解析；缺省找 name='fde'，否则第一个非管理员角色，否则建一个 `fde`。
+    let roleId;
+    if (values.role) {
+      roleId = await resolveRoleForCli(pool, values.role, { field: '--role' });
+    } else {
+      const fdeRole = (await pool.query(`SELECT id FROM roles WHERE name = 'fde'`)).rows[0]
+        ?? (await pool.query(`SELECT id FROM roles WHERE is_admin = false ORDER BY created_at ASC, id ASC LIMIT 1`)).rows[0]
+        ?? (await pool.query(
+          `INSERT INTO roles (name, display_name, description, is_admin) VALUES ('fde', 'FDE', '', false)
+           ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
+        )).rows[0];
+      roleId = fdeRole.id;
+    }
+    let password = values.password;
+    let generated = false;
+    if (!password) {
+      password = crypto.randomBytes(12).toString('base64url');
+      generated = true;
+    }
+    const passwordHash = await auth.hashPassword(password);
+    const totpSecret = totp.generateSecret(20);
+    const displayName = values['display-name'] || login;
+    const fdeName = values['fde-name'] || null;
+    const email = values.email || null;
+    await pool.query(
+      `INSERT INTO users (login, email, display_name, role_id, fde_name, auth_source, status, password_hash, totp_secret, must_change_password)
+       VALUES ($1, $2, $3, $4, $5, 'local', 'active', $6, $7, true)`,
+      [login, email, displayName, roleId, fdeName, passwordHash, totpSecret],
+    );
+    // eslint-disable-next-line no-console
+    console.log(`created user login=${login} display_name=${displayName} role_id=${roleId}`);
+    // eslint-disable-next-line no-console
+    console.log(`${generated ? 'generated password' : 'password'}: ${password}`);
+    printTotpProvisioning(totpSecret, login, config.totp.issuer);
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
+/** CLI 角色解析：接受角色名或 uuid；找不到 ⇒ 报错退出（exit 2）。 */
+// 切片 1（迁移 0064）：`field` 由调用方必传（`--role`），不再给 `'role'` 默认标签——
+// 那个字面量会被 #648-D 闸（只许 admin.js 写 users.role）误判成写面。
+async function resolveRoleForCli(pool, value, { field }) {
+  const role = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? (await pool.query(`SELECT id FROM roles WHERE id = $1`, [value])).rows[0]
+    : (await pool.query(`SELECT id FROM roles WHERE name = $1`, [value])).rows[0];
+  if (!role) {
+    // eslint-disable-next-line no-console
+    console.error(`${field}: 角色 ${value} 不存在`);
+    process.exit(2);
+  }
+  return role.id;
 }
 
 async function runProvisionFde(values) {
@@ -443,6 +539,8 @@ async function main() {
       'allow-extra': { type: 'boolean', default: false },
       'print-secret': { type: 'boolean', default: false },
       'fde-name': { type: 'string' },
+      role: { type: 'string' },
+      email: { type: 'string' },
     },
   });
   const [command] = positionals;
@@ -453,6 +551,8 @@ async function main() {
       return runMigrate();
     case 'bootstrap-admin':
       return bootstrapAdmin(values);
+    case 'create-user':
+      return createUser(values);
     case 'provision-fde':
       return runProvisionFde(values);
     case 'deprovision-fde':

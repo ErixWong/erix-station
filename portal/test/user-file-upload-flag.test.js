@@ -355,7 +355,8 @@ test('A-6 四条 user DTO 路径的键集完全一致（同一夹具），且都
   assert.ok(p4, '会话必须能读出用户');
 
   // issue #828 P1：账号级语言偏好 `locale` 与 `file_upload_enabled` 同为 user DTO 的常驻键（四条路径均经 toSessionUser）。
-  const base = ['id', 'login', 'display_name', 'role', 'fde_name', 'auth_source', 'file_upload_enabled', 'locale'].sort();
+  // 切片 1（迁移 0064）：`role_id` / `role_name` / `is_admin` 是同一支 DTO 的常驻键（`role` 作为兼容字段保留）。
+  const base = ['id', 'login', 'display_name', 'role', 'role_id', 'role_name', 'is_admin', 'fde_name', 'auth_source', 'file_upload_enabled', 'locale'].sort();
   assert.deepEqual(Object.keys(p1.user).sort(), base, 'authenticate');
   assert.deepEqual(Object.keys(p2.user).sort(), base, 'verifyTotpForUser');
   assert.deepEqual(Object.keys(p3.user).sort(), base, 'loadActiveUser');

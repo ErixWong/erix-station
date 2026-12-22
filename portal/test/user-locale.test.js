@@ -75,7 +75,7 @@ class LocalePool extends FakePool {
         const m = sql.match(new RegExp(`${name} = \\$([0-9]+)`));
         return m ? params[Number(m[1]) - 1] : undefined;
       };
-      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled', 'totp_login_enabled', 'mail_otp_enabled', 'locale']) {
+      for (const name of ['display_name', 'email', 'role_id', 'fde_name', 'file_upload_enabled', 'totp_login_enabled', 'mail_otp_enabled', 'locale']) {
         const v = field(name);
         if (v !== undefined) user[name] = v;
       }
@@ -87,7 +87,7 @@ class LocalePool extends FakePool {
           email: user.email ?? null, mail_otp_enabled: user.mail_otp_enabled ?? false,
           file_upload_enabled: user.file_upload_enabled ?? false,
           totp_login_enabled: user.totp_login_enabled ?? false,
-          role: user.role, fde_name: user.fde_name ?? null, auth_source: user.auth_source,
+          ...this.roleFields(user), fde_name: user.fde_name ?? null, auth_source: user.auth_source,
           status: user.status, created_at: user.created_at ?? new Date(),
           last_activity_at: user.last_activity_at ?? null, locale: user.locale ?? null,
         }],
@@ -117,17 +117,17 @@ class LocalePool extends FakePool {
         rows: [{
           id: user.id, login: user.login, display_name: user.display_name, email: user.email ?? null,
           mail_otp_enabled: false, file_upload_enabled: false, totp_login_enabled: false,
-          role: user.role ?? 'fde', fde_name: user.fde_name ?? null, auth_source: 'local',
+          ...this.roleFields(user), fde_name: user.fde_name ?? null, auth_source: 'local',
           status: 'active', created_at: new Date(), last_activity_at: null,
         }],
       };
     }
     // updateUser 的存在性预检。
-    if (sql.includes('SELECT id, login, display_name, email, mail_otp_enabled')) {
+    if (sql.includes('SELECT users.id, users.login') || sql.includes('SELECT id, login, display_name, email, mail_otp_enabled')) {
       const u = this.users.find((x) => x.id === params[0]);
       return { rows: u ? [{ id: u.id, login: u.login, display_name: u.display_name ?? null, email: u.email ?? null,
         mail_otp_enabled: u.mail_otp_enabled ?? false, file_upload_enabled: u.file_upload_enabled ?? false,
-        totp_login_enabled: u.totp_login_enabled ?? false, role: u.role ?? null, fde_name: u.fde_name ?? null,
+        totp_login_enabled: u.totp_login_enabled ?? false, ...this.roleFields(u), fde_name: u.fde_name ?? null,
         status: u.status ?? 'active', locale: u.locale ?? null }] : [] };
     }
     if (sql.includes('SELECT email, mail_otp_enabled FROM users WHERE id = $1')) {
@@ -311,7 +311,7 @@ test('登录响应与 GET /api/me 带 locale；NULL 用户响应除新增键外�
     assert.equal(body.user.locale, null);
     // user DTO 形状：除新增 locale 外与既有契约逐字一致（无 password_hash / totp_secret / must_change_password）
     assert.deepEqual(Object.keys(body.user).sort(), [
-      'auth_source', 'display_name', 'fde_name', 'file_upload_enabled', 'id', 'locale', 'login', 'role',
+      'auth_source', 'display_name', 'fde_name', 'file_upload_enabled', 'id', 'is_admin', 'locale', 'login', 'role', 'role_id', 'role_name',
     ].sort());
   } finally { await s.close(); }
 });

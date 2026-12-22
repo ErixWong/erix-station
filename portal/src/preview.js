@@ -84,11 +84,11 @@ function redirect(allocation, extra = {}) {
 
 /** exposure 判定（portal.md §2.7 第 5 步）：用凭证主体（user_id）比对；返回 deny 或 null。 */
 async function checkExposure(pool, allocation, subjectId) {
-  const r = await pool.query(`SELECT id, role, status FROM users WHERE id = $1`, [subjectId]);
+  const r = await pool.query(`SELECT u.id, r.is_admin, u.status FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [subjectId]);
   const u = r.rows?.[0];
   if (!u || u.status !== 'active') return deny(403, 'forbidden', '无权访问', { en: 'forbidden' });
   if (allocation.exposure === 'private') {
-    if (u.role === 'admin' || u.id === allocation.fde_id) return null;
+    if (u.is_admin === true || u.id === allocation.fde_id) return null;
     return deny(403, 'forbidden', '无权访问', { en: 'forbidden' });
   }
   // org-visible（public 已在入口短路）：任意 active 用户。
@@ -391,7 +391,7 @@ export async function issuePreviewTicket(pool, config, {
   const user = session.user;
   let visible = false;
   if (allocation.exposure === 'private') {
-    visible = user.role === 'admin' || user.id === allocation.fde_id;
+    visible = user.is_admin === true || user.id === allocation.fde_id;
   } else {
     visible = true; // org-visible / public：任意已认证用户
   }

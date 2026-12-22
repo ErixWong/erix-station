@@ -57,7 +57,7 @@ Table group overview (writer / reader see each table's entry; the "no mixing" bo
 |---|---|
 | `login` | Login name. **The database keeps the original case as typed** (display fidelity); uniqueness is **case-insensitive** (#1011): the carrier is the expression unique index `users_login_lower_ux` (built on `lower(login)`, incremental migration `0053`); `users_login_key` in the baseline `docs/data/schema.sql` (the verbatim-column unique constraint) is a **frozen artifact**, after being `DROP CONSTRAINT`d by 0053 it is **not written back** to the baseline. All lookups by name go through the SQL side `lower(login) = lower($1)` (normalization has only one implementation in PG) |
 | `email` | Email. Also **stored verbatim**, uniqueness **case-insensitive**: the carrier is the expression unique index `users_email_lower_ux` (built on `lower(email)`, migration `0053`); the baseline's `users_email_key` is frozen and not written back. "Different people sharing the same email" is still **not allowed** (uniqueness is kept, it just becomes case-insensitive); a `NULL` `email` **may have many rows** (Postgres unique constraints / unique indexes ignore `NULL`, this is already the case, 0053 does not change it) |
-| `role` | `fde` / `admin`. **Assigned locally by the platform** (admin console / `bootstrap-admin`); OIDC only authenticates and does not sync from the claim (ruling 2026-11-30, Spec §7.1); P1 local accounts are maintained in the local table (env §4 ⚠️) |
+| `role_id` | uuid → `roles (id)` (`NOT NULL`, migration `0064`, issue #1237 slice 1): a user holds **exactly one role**. It replaced the old `users.role` enum column —— migration `0064` backfills `role_id` (`'admin'` → the `admin` role row, everything else → the `fde` role row, the conservative direction so no historical dirty value ever becomes an admin), `SET NOT NULL`, then `DROP COLUMN role`. **Code no longer judges by a role name**: "administrator" is `roles.is_admin` (see §1.51 `roles`). **Locally assigned by the platform** (admin console / `bootstrap-admin`); OIDC only authenticates and does not sync from the claim (ruling 2026-11-30, Spec §7.1) |
 | `fde_name` | FDE identifier = the `<name>` of the container name `fde-<name>`, and the first segment of the preview domain; `NULL` when no container exists. Unique across the whole table |
 | `auth_source` / `oidc_sub` | `local` / `oidc`; OIDC JIT provisioning keys off `email` + `oidc_sub` (Spec §7.1). P1 is always `local` (portal.md §2.1) |
 | `password_hash` / `totp_secret` | Local accounts: argon2id hash + **mandatory TOTP** (Spec §7.1); the TOTP seed is delivered only via bootstrap, not through the public API (portal.md §2.1) |
@@ -1134,6 +1134,27 @@ Index: `password_reset_codes_user_idx (user_id, created_at DESC)` — there is e
 read = `verifyCode` in the same module. **There is no second consumer** (it joins no SSE stream and affects no state machine).
 Changing the password and revoking every session complete in the same batch as consuming the code, inside **one transaction** of `completePasswordReset` (`users.password_hash` /
 `must_change_password=false` + `login_sessions.revoked_at=now()` + the audit row) — otherwise there is an intermediate state of "password already changed, sessions not yet refreshed".
+
+### 1.51 `roles` — role table (single-role authorisation, issue #1237 slice 1, migration `0064`)
+
+| Field | Semantics |
+|---|---|
+| `name` | Role name, **unique across the table** (`UNIQUE`). The seed rows are `admin` (`is_admin = true`) and `fde` (`is_admin = false`) — **ordinary data rows, not a built-in concept**: an admin may rename, re-describe, flip `is_admin` (subject to the last-administrator invariant) and delete a role that no user references |
+| `display_name` / `description` | UI display name / free-form description (`description` defaults to `''`) |
+| `is_admin` | **The single source of truth for "administrator" in code** (`lastAdminGuardSql` and every admin gate only ever read this bit, never a role name). Boolean, `NOT NULL DEFAULT false`. Turning it off on the only role that still has active users ⇒ `409 last_admin` |
+| `created_at` / `updated_at` | `timestamptz NOT NULL DEFAULT now()`; `updated_at` is bumped by `PUT /api/admin/roles/:id` |
+
+`users.role_id` references `roles (id)` (`NOT NULL`); `mcp_role_grants.role_id` references it with `ON DELETE CASCADE`.
+Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, audit `admin.role_created` / `admin.role_updated` / `admin.role_deleted`). Consumers: every admin gate (`roles.is_admin`) and the single-role assignment on a user (`users.role_id`). Deleting a role still referenced by users ⇒ `409 role_in_use`; deleting the last `is_admin` role ⇒ `409 last_admin`.
+
+### 1.52 MCP platform tables (issue #1237 slice 1, migration `0064`; **slice 1 only creates the tables — no business logic yet**)
+
+| Table | Semantics |
+|---|---|
+| `mcp_servers` | Remote MCP server definitions: `mark` (unique mark), `name`, `description`, `url`, `protocol` (default `auto`), `timeout_ms`, `enabled` (default `false`), `last_check_at` / `last_check_ok` / `last_error_code`, `tools_cache` (jsonb, default `'[]'`) / `tools_cache_at`, `created_by` → `users (id)` |
+| `mcp_server_credentials` | Credential slots per server: primary key `(server_id, name)`, `target`, `required`, `description`, `value_plain` (**`NULL` = not set**; the value is never returned by the API — the write side only answers `has_value`), `updated_at` / `updated_by` |
+| `mcp_role_grants` | role ↔ server grants: primary key `(server_id, role_id)`, `tools text[]` (NULL = all tools); both sides `ON DELETE CASCADE` |
+| `mcp_call_logs` | Call history (raw request/response text, admin-visible only): `kind` CHECK `IN ('call', 'tools_list', 'test')`, `outcome` CHECK `IN ('ok', 'error')`, `tool`, `error_code`, `duration_ms`, `request` / `response`, `bytes`, `created_at`; `server_id` has **no FK** (historical snapshot). Indexes: `mcp_call_logs_server_ts_idx (server_id, created_at DESC)` and `mcp_call_logs_created_idx (created_at)` |
 
 ---
 

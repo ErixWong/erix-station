@@ -91,7 +91,7 @@ function makePool({ items }) {
     if (s.includes('FROM login_sessions s') && s.includes('JOIN users u')) {
       if (params[0] === hashToken(ADMIN_SESSION_TOKEN)) {
         return { rows: [{
-          id: 'admin-1', login: 'admin', display_name: 'Admin', role: 'admin', fde_name: null,
+          id: 'admin-1', login: 'admin', display_name: 'Admin', role: 'admin', role_id: 'role-admin', role_name: 'admin', is_admin: true, fde_name: null,
           auth_source: 'local', status: 'active', must_change_password: false,
           file_upload_enabled: false, locale: 'zh-CN', session_id: 'admin-session-1',
           expires_at: new Date(Date.now() + 600_000), last_seen_at: new Date(),

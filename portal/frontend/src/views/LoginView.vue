@@ -61,7 +61,8 @@ async function guardEntryRole(): Promise<boolean> {
   await site.ensureSite();
   // ① 管理台入口：只接受管理员（否则会话种在管理台 host，而 FDE 落地页在用户面 ⇒ 立刻 401 被踢回）。
   if (isAdminEntry.value) {
-    if (auth.user.role === 'admin') return true;
+    // 切片 1（迁移 0064）：管理员判据是 `is_admin === true`（roles.is_admin）。
+    if (auth.user.is_admin === true) return true;
     const message = t('login.adminEntryFdeOnly');
     await auth.logout();          // 清本地态（管理台 host 上那个会话对用户面无效，留着只会再触发跳转）
     entryRoleError.value = message; // logout 之后设，免得被它清掉

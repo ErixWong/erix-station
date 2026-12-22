@@ -245,8 +245,8 @@ test('② 两条认证路径的 user 逐字段一致', async () => {
   assert.equal(viaToken.status, 200);
   assert.deepEqual(
     Object.keys(viaToken.json.user).sort(),
-    ['auth_source', 'display_name', 'fde_name', 'file_upload_enabled', 'id', 'locale', 'login',
-      'must_change_password', 'role'],
+    ['auth_source', 'display_name', 'fde_name', 'file_upload_enabled', 'id', 'is_admin', 'locale', 'login',
+      'must_change_password', 'role', 'role_id', 'role_name'],
     '令牌路径的 user 键集 = cookie 路径的键集（秘密列不许混进来）',
   );
   assert.deepEqual(viaToken.json.user, viaCookie.json.user,

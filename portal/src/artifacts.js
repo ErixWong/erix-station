@@ -151,7 +151,7 @@ export async function getRunArtifact(pool, { sessionUser, runId, artifactsRoot }
   );
   const row = r.rows?.[0];
   if (!row) throw new InternalError(404, 'artifact_not_found', '该运行没有交付物', { en: 'no artifact for this run' });
-  if (sessionUser.role !== 'admin' && row.owner_id !== sessionUser.id) {
+  if (sessionUser.is_admin !== true && row.owner_id !== sessionUser.id) {
     throw new InternalError(404, 'artifact_not_found', '该运行没有交付物', { en: 'no artifact for this run' });
   }
   const filePath = row.path || path.join(artifactsRoot, `${runId}.tar.gz`);

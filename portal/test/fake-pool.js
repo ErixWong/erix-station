@@ -99,6 +99,25 @@ export class FakePool {
     // 记一份，而它们未处理的语句会落到 `super.query` ⇒ 共用一个数组会多出重复条目，把「每请求恰查一次」
     // 那类计数判据误打红（实测 7 条）。
     this.statements = [];
+    // 切片 1（迁移 0064）：roles 表（普通数据行）。种子用户仍写 `role: 'admin'|'fde'`，
+    // FakePool 按 name 解析到这里的角色行（roleFields）。
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    this.roles = [
+      { id: 'role-admin', name: 'admin', display_name: '管理员', description: '', is_admin: true, created_at: now, updated_at: now },
+      { id: 'role-fde', name: 'fde', display_name: 'FDE', description: '', is_admin: false, created_at: now, updated_at: now },
+    ];
+  }
+
+  /** 切片 1：把用户行折成 roles 投影（role_id / role_name / is_admin），按 role_id 或旧 role 名找角色行。 */
+  roleFields(user) {
+    const role = this.roles.find((r) => r.id === user.role_id)
+      ?? this.roles.find((r) => r.name === (user.role ?? 'fde'))
+      ?? null;
+    return {
+      role_id: role?.id ?? user.role_id ?? null,
+      role_name: role?.name ?? user.role ?? null,
+      is_admin: role ? role.is_admin === true : user.role === 'admin',
+    };
   }
 
   /**
@@ -139,6 +158,85 @@ export class FakePool {
       return { rows: [{ version: '0000_baseline' }] };
     }
 
+    // 切片 1（迁移 0064）：`deleteRole` 的「仍被 users 引用」计数（`SELECT count(*)::int AS n FROM users WHERE role_id = $1`）。
+    // 真库按 SQL 聚合，fake 按 SQL 说的算同一口径（不建模 ⇒ “引用中就绝删”在单测里永远测不出来）。
+    if (/SELECT count\(\*\)::int AS n FROM users WHERE role_id = \$1/.test(sql)) {
+      const n = this.users.filter((u) => this.roleFields(u).role_id === params[0]).length;
+      return { rows: [{ n }] };
+    }
+
+    // 切片 1（迁移 0064）：`updateRole` 的 last_admin 预检（`role_active` / `others` 两个聚合）与
+    // `deleteRole` 的「删掉后还有没有别的活跃管理员」（`AS n`）。
+    // ❗ 必须排在下面那个 `FROM roles` 大块**之前、并在块外**：这些语句写的是 `JOIN roles r`（不是
+    // `FROM roles`），落到默认分支就成了空行集 —— `last_admin` 用例会变成永远不触发的假绿。
+    // 口径全是「活跃管理员 = is_admin 角色且 status='active' 的用户」。
+    if (/\bAS role_active\b/.test(sql)) {
+      const roleId = params[0];
+      const roleActive = this.users.filter((u) => this.roleFields(u).role_id === roleId && u.status === 'active').length;
+      const others = this.users.filter((u) => this.roleFields(u).role_id !== roleId
+        && this.roleFields(u).is_admin === true && u.status === 'active').length;
+      return { rows: [{ role_active: roleActive, others }] };
+    }
+    if (/SELECT count\(\*\)::int AS n FROM users u JOIN roles r/.test(sql)) {
+      const roleId = params[0];
+      const n = this.users.filter((u) => this.roleFields(u).role_id !== roleId
+        && this.roleFields(u).is_admin === true && u.status === 'active').length;
+      return { rows: [{ n }] };
+    }
+
+    // 切片 1（迁移 0064）：roles 表的最小建模（所有 FakePool 子类共享）。
+    if (/\bFROM roles\b|\bINSERT INTO roles\b|\bUPDATE roles\b|\bDELETE FROM roles\b/.test(sql)) {
+      if (sql.includes("WHERE name = 'fde'")) {
+        const r = this.roles.find((x) => x.name === 'fde');
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes('WHERE is_admin = false')) {
+        const r = this.roles.find((x) => x.is_admin !== true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes('WHERE is_admin = true')) {
+        const r = this.roles.find((x) => x.is_admin === true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes('SELECT 1 FROM roles WHERE name = $1')) {
+        const r = this.roles.find((x) => x.name === params[0] && (params.length < 2 || x.id !== params[1]));
+        return { rows: r ? [{ '?column?': 1 }] : [] };
+      }
+      if (/DELETE FROM roles WHERE id = \$1/.test(sql)) {
+        const idx = this.roles.findIndex((x) => x.id === params[0]);
+        if (idx >= 0) this.roles.splice(idx, 1);
+        return { rows: [], rowCount: idx >= 0 ? 1 : 0 };
+      }
+      if (/FROM roles WHERE id = \$1|FROM roles WHERE name = \$1/.test(sql)) {
+        const byName = /WHERE name = \$1/.test(sql);
+        const r = byName ? this.roles.find((x) => x.name === params[0]) : this.roles.find((x) => x.id === params[0]);
+        return { rows: r ? [{ id: r.id, name: r.name, display_name: r.display_name, is_admin: r.is_admin }] : [] };
+      }
+      if (/INSERT INTO roles/.test(sql)) {
+        const [name, displayName, description, isAdmin] = params;
+        const r = {
+          id: `role-${this.roles.length + 1}`, name, display_name: displayName,
+          description: description ?? '', is_admin: isAdmin === true, created_at: new Date(), updated_at: new Date(),
+        };
+        this.roles.push(r);
+        return { rows: [{ id: r.id, name: r.name, display_name: r.display_name, description: r.description, is_admin: r.is_admin, created_at: r.created_at, updated_at: r.updated_at }] };
+      }
+      if (/UPDATE roles/.test(sql)) {
+        const r = this.roles.find((x) => x.id === params[0]);
+        if (!r) return { rows: [] };
+        Object.assign(r, { name: params[1], display_name: params[2], description: params[3], is_admin: params[4] === true, updated_at: new Date() });
+        return { rows: [{ id: r.id, name: r.name, display_name: r.display_name, description: r.description, is_admin: r.is_admin, created_at: r.created_at, updated_at: r.updated_at }] };
+      }
+      // 带统计的 listRoles
+      return {
+        rows: this.roles.map((r) => ({
+          ...r,
+          user_count: this.users.filter((u) => this.roleFields(u).role_id === r.id).length,
+          mcp_grant_count: 0,
+        })),
+      };
+    }
+
     // #1011：管理员开户/改号的**按名占用预检**（`SELECT 1 FROM users WHERE lower(login|email) = lower($1)`，
     // 重激活/改号时带 `AND id <> $2`）。以前基类不建模它 ⇒ 各测试文件各自补、补不到就静默回空
     //（= “永远不撞”，在单测里根本测不出大小写无关）。现在基类统一按小写比建模。
@@ -171,6 +269,23 @@ export class FakePool {
       const projected = {};
       for (const c of cols) if (Object.hasOwn(u, c)) projected[c] = u[c];
       return { rows: [projected], rowCount: 1 };
+    }
+
+    if (sql.includes('FROM users') && sql.includes('WHERE lower(u.login) = lower($1)')) {
+      const login = String(params[0] ?? '').toLowerCase();
+      const u = this.users.find((x) => x.login.toLowerCase() === login && x.status === 'active');
+      if (!u) return { rows: [] };
+      const m = /SELECT ([\s\S]*?) FROM users/.exec(sql);
+      if (!m) return { rows: [u] };
+      const full = { ...u, ...this.roleFields(u) };
+      const cols = m[1].split(',').map((c) => {
+        const t = c.trim();
+        const as = /\s+AS\s+(\w+)$/i.exec(t);
+        return as ? as[1] : t.split('.').pop();
+      });
+      const projected = {};
+      for (const c of cols) if (Object.hasOwn(full, c)) projected[c] = full[c];
+      return { rows: [projected] };
     }
 
     // authenticate：按 login 查活跃用户（#1011 后 SQL 走 `lower(login) = lower($1)` ⇒ fake 同步按小写比）。
@@ -226,8 +341,9 @@ export class FakePool {
       return { rows: u ? [{ '?column?': 1 }] : [] };
     }
 
-    // loadActiveUser（#449 邮箱码第二步发会话）：按 id 查活跃用户，按 SQL 的列清单回列。
-    if (sql.includes('FROM users WHERE id') && sql.includes('must_change_password') && !sql.includes('totp_secret')) {
+    // loadActiveUser / verifyTotpForUser（切片 1 后都改走 `FROM users u JOIN roles r … WHERE u.id = $1`）。
+    if ((/FROM users(?: u)? JOIN roles r ON r\.id = u\.role_id\s+WHERE u\.id = \$1/.test(sql) || sql.includes('FROM users WHERE id'))
+        && sql.includes('must_change_password') && !sql.includes('totp_secret')) {
       const userId = params[0];
       const u = this.users.find((x) => x.id === userId && x.status === 'active');
       if (!u) return { rows: [] };
@@ -236,7 +352,7 @@ export class FakePool {
           id: u.id,
           login: u.login,
           display_name: u.display_name,
-          role: u.role,
+          ...this.roleFields(u),
           fde_name: u.fde_name,
           auth_source: u.auth_source,
           email: u.email ?? null,
@@ -271,12 +387,34 @@ export class FakePool {
       };
     }
 
+    // 切片 1（迁移 0064）：`updateUser` 的**锁内预读**（`FROM users JOIN roles r ON r.id = users.role_id
+    // WHERE users.id = $1 FOR UPDATE OF users`，选的是 users.* + `r.name AS role_name` + `r.is_admin`）。
+    //   按 SQL 说的做：行里的 `role_id` / `role_name` / `is_admin` 一定来自 `roleFields(u)`（角色真值），
+    //   只有 SQL 里点了 `has_totp_enrollment` 才给这一别名（产品漏写 ⇒ 合取模型算错）。
+    if (/FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1/.test(sql)) {
+      const userId = params[0];
+      const u = this.users.find((x) => x.id === userId);
+      if (!u) return { rows: [] };
+      return {
+        rows: [{
+          ...u,
+          ...this.roleFields(u),
+          ...(sql.includes('has_totp_enrollment')
+            ? { has_totp_enrollment: u.totp_secret != null && u.totp_secret !== '' }
+            : {}),
+          ...this.projectFileUpload(sql, u),
+          ...this.projectTotpLogin(sql, u),
+        }],
+      };
+    }
+
     // verifyTotpForUser：按 id 查活跃用户（含 totp_secret/last_totp_step）
-    if (sql.includes('FROM users WHERE id') && sql.includes('totp_secret')) {
+    if ((/FROM users(?: u)? JOIN roles r ON r\.id = u\.role_id\s+WHERE u\.id = \$1/.test(sql) || sql.includes('FROM users WHERE id'))
+        && sql.includes('totp_secret') && !sql.includes('has_totp_enrollment')) {
       const userId = params[0];
       const u = this.users.find((x) => x.id === userId && x.status === 'active');
       // #472：同上（`verifyTotpForUser` 的 SELECT）。
-      return { rows: u ? [{ ...u, ...this.projectFileUpload(sql, u) }] : [] };
+      return { rows: u ? [{ ...u, ...this.roleFields(u), ...this.projectFileUpload(sql, u) }] : [] };
     }
 
     // createPendingToken
@@ -453,7 +591,10 @@ export class FakePool {
             id: u.id,
             login: u.login,
             display_name: u.display_name,
-            role: u.role,
+            role_id: this.roleFields(u).role_id,
+            role: this.roleFields(u).role_name,
+            role_name: this.roleFields(u).role_name,
+            is_admin: this.roleFields(u).is_admin,
             fde_name: u.fde_name,
             auth_source: u.auth_source,
             status: u.status,
@@ -999,7 +1140,7 @@ export class FakePool {
           id: u.id,
           login: u.login,
           display_name: u.display_name,
-          role: u.role,
+          ...this.roleFields(u),
           fde_name: u.fde_name,
           auth_source: u.auth_source,
           status: u.status,

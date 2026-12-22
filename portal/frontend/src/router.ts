@@ -252,7 +252,8 @@ export function createAppRouter(
     //    只在**拿到了 site 信息**时执行（判不出 host 就不知道自己在哪个面 ⇒ 宁可不拦）。
     if (siteInfo && auth.user) {
       // 管理台 host 挂着非管理员会话 ⇒ 登出（他在管理台没有目的地，任何跳转都会成环）。
-      if (onAdmin && auth.user.role !== 'admin') {
+      // 切片 1（迁移 0064）：管理员判据是 `is_admin === true`（roles.is_admin），不再看角色名。
+      if (onAdmin && auth.user.is_admin !== true) {
         await auth.logout();
         return { path: '/login' };
       }
@@ -288,8 +289,12 @@ export function createAppRouter(
     if (!auth.user) return { path: '/login', query: { redirect: to.fullPath } };
     // requiresRole 不满足 → 回工作台（旧版 /admin 403 的 SPA 等价）。两面隔离后无工位/非管理员会话已在④
     // 被就地登出，能走到这条的要么是命中的 admin、要么是有工位的人访了别的 requiresRole 路由 ⇒ 不再需要 `!hasNoSeat` 兜环。
-    if (to.meta.requiresRole && auth.user.role !== to.meta.requiresRole) {
-      return { path: '/' };
+    if (to.meta.requiresRole) {
+      // 当前只有 `admin` 一个 requiredRole；切片 1 起判据是 `is_admin === true`（不是角色名）。
+      const allowed = to.meta.requiresRole === 'admin'
+        ? auth.user.is_admin === true
+        : auth.user.role === to.meta.requiresRole;
+      if (!allowed) return { path: '/' };
     }
     return true;
   });

@@ -78,12 +78,70 @@ export async function lockLastAdminGuard(client) {
  * 把目标行自己排掉，否则「它自己」会被当成「还有别人」。
  */
 export function lastAdminGuardSql(alias = 'users') {
-  return `AND (${alias}.role <> 'admin' OR ${alias}.status <> 'active'
+  return `AND (NOT EXISTS (SELECT 1 FROM roles last_admin_guard_role
+                            WHERE last_admin_guard_role.id = ${alias}.role_id
+                              AND last_admin_guard_role.is_admin)
+              OR ${alias}.status <> 'active'
               OR EXISTS (SELECT 1 FROM users last_admin_guard
-                          WHERE last_admin_guard.role = 'admin'
+                           JOIN roles last_admin_guard_role2 ON last_admin_guard_role2.id = last_admin_guard.role_id
+                          WHERE last_admin_guard_role2.is_admin
                             AND last_admin_guard.status = 'active'
                             AND last_admin_guard.id <> ${alias}.id))`;
 }
+
+/** 角色存在性/解析：值可以是角色 id（uuid）或角色名。找不到 ⇒ 400 validation_failed。 */
+async function resolveRoleByIdOrName(client, value, { field = 'role_id' } = {}) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new AdminError('validation_failed', '角色必须是有效的角色 id 或角色名', { en: 'role must be a valid role id or role name', details: { field } });
+  }
+  const role = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? (await client.query(`SELECT id, name, display_name, is_admin FROM roles WHERE id = $1`, [value])).rows[0]
+    : (await client.query(`SELECT id, name, display_name, is_admin FROM roles WHERE name = $1`, [value])).rows[0];
+  if (!role) {
+    throw new AdminError('validation_failed', `角色 ${value} 不存在`, { en: `role ${value} does not exist`, details: { field } });
+  }
+  return role;
+}
+
+/**
+ * 创建用户时的默认角色：优先 name='fde'；没有则取第一个非管理员角色；都没有则建一个 `fde` 非管理员角色。
+ * （roles 是普通数据行，允许管理员改名/删行；这里保证「总有非管理员角色可用」而不是写死）。
+ */
+async function resolveDefaultRole(client) {
+  let row = (await client.query(`SELECT id, name, is_admin FROM roles WHERE name = 'fde'`)).rows[0];
+  if (row) return row;
+  row = (await client.query(
+    `SELECT id, name, is_admin FROM roles WHERE is_admin = false ORDER BY created_at ASC, id ASC LIMIT 1`,
+  )).rows[0];
+  if (row) return row;
+  row = (await client.query(
+    `INSERT INTO roles (name, display_name, description, is_admin) VALUES ('fde', 'FDE', '', false)
+     ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id, name, is_admin`,
+  )).rows[0];
+  return row;
+}
+
+/** 给只含 `role_id` 的行补水 `role_name` / `is_admin`（safeUser 的 role 字段需要）。 */
+async function attachRole(client, row) {
+  if (!row) return row;
+  if (row.role_name !== undefined || row.is_admin !== undefined) return row;
+  if (!row.role_id) return { ...row, role_name: null, is_admin: false };
+  const role = (await client.query(`SELECT name, is_admin FROM roles WHERE id = $1`, [row.role_id])).rows[0];
+  return { ...row, role_name: role?.name ?? null, is_admin: role?.is_admin === true };
+}
+
+/** 角色行 → 管理台 DTO。 */
+const roleDto = (row) => ({
+  id: row.id,
+  name: row.name,
+  display_name: row.display_name,
+  description: row.description ?? '',
+  is_admin: row.is_admin === true,
+  user_count: Number(row.user_count ?? 0),
+  mcp_grant_count: Number(row.mcp_grant_count ?? 0),
+  created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at ?? null,
+  updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at ?? null,
+});
 
 const safeUser = (row) => ({
   id: row.id,
@@ -125,7 +183,11 @@ const safeUser = (row) => ({
   // #828 P1：账号级语言偏好（迁移 0048 建列；迁移 0058 起 `NOT NULL DEFAULT 'zh-CN'`，不再有「跟随浏览器」那一档）。
   // 取不到列时给 `null`（读侧防御兜底）；与管理台表单的「默认语言」下拉对应（简体中文 / English 两档）。
   locale: row.locale ?? null,
-  role: row.role,
+  // 切片 1（迁移 0064）：role_id 是真列；`role` 是兼容字段（值 = 角色名）；`is_admin` 来自 roles.is_admin。
+  role_id: row.role_id ?? null,
+  role: row.role_name ?? row.role ?? null,
+  role_name: row.role_name ?? row.role ?? null,
+  is_admin: row.is_admin === true,
   fde_name: row.fde_name ?? null,
   // issue #648：FDE 名**漂移**体检结果。只有 `listUsers` 会算并注入它（见 `computeFdeNameDrift`）；
   // 其余 safeUser 生产点（updateUser / createUser / enrollUserTotp …）不带这个键 ⇒ 透传 `null`，
@@ -375,7 +437,8 @@ export async function listUsers(pool, { q = null, page = 1, page_size = LIST_USE
   const r = await pool.query(
     `SELECT users.id, users.login, users.display_name, users.email, users.mail_otp_enabled,
             users.file_upload_enabled, users.totp_login_enabled, users.password_login_enabled, users.internet_access_enabled, users.locale,
-            users.role, users.fde_name,
+            users.role_id, roles.name AS role_name, roles.is_admin,
+            users.fde_name,
             users.auth_source, users.status, users.created_at,
             (users.totp_secret IS NOT NULL) AS totp_enabled,
             -- issue #497：本列就在 users 表上，直接选它（不像 last_login_at 那样要从 login_sessions 聚合）
@@ -388,6 +451,7 @@ export async function listUsers(pool, { q = null, page = 1, page_size = LIST_USE
             offboarding.last_error AS offboarding_error,
             offboarding.workspace_purge_after
        FROM users
+       JOIN roles ON roles.id = users.role_id
        LEFT JOIN fde_onboarding onboarding ON onboarding.fde_id = users.id
        LEFT JOIN fde_offboarding offboarding ON offboarding.fde_id = users.id
        LEFT JOIN (
@@ -607,17 +671,19 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   // 理由与上面完全同构——权限不跨任期继承，重新开户 = 回到默认值；而这一位的默认值是 `true`，所以这里是
   // 「置回 true」而不是「清零」。新建分支不写这一列 ⇒ 吃 `DEFAULT true`，且 `createUser` 同样**不接受**
   // `internet_access_enabled` 入参：只有 `PATCH /api/admin/users/:id` 能改。
+  // 切片 1（迁移 0064）：新建用户的默认角色（name='fde'，否则第一个非管理员角色，否则建一个）。
+  const defaultRole = await resolveDefaultRole(pool);
   let r;
   try {
     if (existing) {
       r = await pool.query(
         `UPDATE users
-            SET login = $2, email = $3, display_name = $4, password_hash = $5,
+            SET login = $2, email = $3, display_name = $4, password_hash = $5, role_id = $7,
                 totp_secret = $6, last_totp_step = NULL, status = 'active', disabled_at = NULL,
                 must_change_password = true, file_upload_enabled = false,
                 internet_access_enabled = true, password_login_enabled = true
           WHERE id = $1 AND status = 'disabled'
-          RETURNING id, login, display_name, role, fde_name, auth_source, status, created_at, file_upload_enabled,
+          RETURNING id, login, display_name, role_id, fde_name, auth_source, status, created_at, file_upload_enabled,
                     internet_access_enabled,
                     password_login_enabled,
                     totp_login_enabled, last_activity_at,
@@ -625,7 +691,7 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
         [
           existing.id, trimmedLogin, trimmedEmail,
           typeof display_name === 'string' && display_name.trim() !== '' ? display_name.trim() : trimmedLogin,
-          passwordHash, totpSecret,
+          passwordHash, totpSecret, defaultRole.id,
         ],
       );
       if (!r.rows[0]) {
@@ -642,14 +708,14 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
       );
     } else {
       r = await pool.query(
-        `INSERT INTO users (login, email, display_name, role, auth_source, status, password_hash, totp_secret, fde_name, must_change_password)
-         VALUES ($1, $2, $3, 'fde', 'local', 'active', $4, $5, $6, true)
-         RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, internet_access_enabled, totp_login_enabled, password_login_enabled, role, fde_name, auth_source, status, created_at, last_activity_at,
+        `INSERT INTO users (login, email, display_name, role_id, auth_source, status, password_hash, totp_secret, fde_name, must_change_password)
+         VALUES ($1, $2, $3, $4, 'local', 'active', $5, $6, $7, true)
+         RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, internet_access_enabled, totp_login_enabled, password_login_enabled, role_id, fde_name, auth_source, status, created_at, last_activity_at,
                    (totp_secret IS NOT NULL) AS totp_enabled`,
         [
           trimmedLogin, trimmedEmail,
           typeof display_name === 'string' && display_name.trim() !== '' ? display_name.trim() : trimmedLogin,
-          passwordHash, totpSecret, fde_name,
+          defaultRole.id, passwordHash, totpSecret, fde_name,
         ],
       );
     }
@@ -674,7 +740,7 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
     }
     throw err;
   }
-  const user = safeUser(r.rows[0]);
+  const user = safeUser(await attachRole(pool, r.rows[0]));
   const totpUri = totpSecret ? totp.otpauthUri(totpSecret, { issuer: totpIssuer, label: user.login }) : null;
   // 审计：details 不含口令/种子（红线）。
   if (!deferAudit) {
@@ -708,7 +774,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     throw new AdminError('validation_failed', '至少提供一个可更新字段', { en: 'provide at least one updatable field' });
   }
   const allowed = new Set(['display_name', 'email', 'mail_otp_enabled', 'file_upload_enabled',
-    'password_login_enabled', 'totp_login_enabled', 'internet_access_enabled', 'role', 'fde_name', 'status', 'locale']);
+    'password_login_enabled', 'totp_login_enabled', 'internet_access_enabled', 'role', 'role_id', 'fde_name', 'status', 'locale']);
   for (const field of fields) {
     if (field === 'login') {
       throw new AdminError('validation_failed', 'login 不可修改', { en: 'login cannot be modified', details: { field: 'login' } });
@@ -786,8 +852,12 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     await client.query('BEGIN');
     // 邮箱 / 邮件验证码的交叉校验**依赖存量行值**，已下移到下方 `FOR UPDATE` 读到锁内 `current` 之后
     // 重验（#986 片 A4 二轮评审必修1）：放在拿锁之前读的是事务外非锁快照，并发下不可信。
-    if (Object.hasOwn(updates, 'role') && !['fde', 'admin'].includes(updates.role)) {
-      throw new AdminError('validation_failed', "role 只允许 'fde' 或 'admin'", { en: "role must be 'fde' or 'admin'", details: { field: 'role' } });
+    // 切片 1（迁移 0064）：角色由「角色名枚举」改成 roles 表引用。`role_id` 是主入参；
+    // `role`（角色名）保留兼容，二者都解析成真实存在的角色行，找不到 ⇒ 400 validation_failed。
+    const hasRoleId = Object.hasOwn(updates, 'role_id');
+    const hasRoleName = Object.hasOwn(updates, 'role');
+    if (hasRoleId && hasRoleName) {
+      throw new AdminError('validation_failed', 'role 与 role_id 只能提供其一', { en: 'provide either role or role_id, not both', details: { field: 'role_id' } });
     }
     if (Object.hasOwn(updates, 'status') && !['active', 'disabled'].includes(updates.status)) {
       throw new AdminError('validation_failed', "status 只允许 'active' 或 'disabled'", { en: "status must be 'active' or 'disabled'", details: { field: 'status' } });
@@ -805,15 +875,21 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     // fde_name 兼作改名判据、login 兼作 target。`FOR UPDATE` 是行锁：并发 PATCH 在此串行，读到的
     // before 与本事务即将改的行一致 ⇒ changes 的 from 不再过期（评审必修的第一半）。
     const existing = await client.query(
-      `SELECT id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled,
-              password_login_enabled, must_change_password,
-              (NULLIF(totp_secret, '') IS NOT NULL) AS has_totp_enrollment,
-              internet_access_enabled,
-              role, fde_name, status, locale FROM users WHERE id = $1 FOR UPDATE`,
+      `SELECT users.id, users.login, users.display_name, users.email, users.mail_otp_enabled, users.file_upload_enabled, users.totp_login_enabled,
+              users.password_login_enabled, users.must_change_password,
+              (NULLIF(users.totp_secret, '') IS NOT NULL) AS has_totp_enrollment,
+              users.internet_access_enabled,
+              users.role_id, r.name AS role_name, r.is_admin, users.fde_name, users.status, users.locale
+         FROM users JOIN roles r ON r.id = users.role_id
+        WHERE users.id = $1 FOR UPDATE OF users`,
       [userId],
     );
     if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
     const current = existing.rows[0];
+    const roleField = hasRoleId ? 'role_id' : 'role';
+    const nextRole = hasRoleId
+      ? await resolveRoleByIdOrName(client, updates.role_id, { field: 'role_id' })
+      : (hasRoleName ? await resolveRoleByIdOrName(client, updates.role, { field: 'role' }) : null);
     // #986 片 A4（二轮评审 MERGE_NO 必修1）：邮箱 / 邮件验证码的交叉校验**依赖存量行值**，必须
     // 在 `FOR UPDATE` 读到锁内 `current` **之后**做。放在拿锁之前读的是事务外非锁快照：并发下
     // 「A 开 `mail_otp_enabled`（当时有邮箱）× B 同时清空 `email`」两个请求的前置校验会双双通过，
@@ -877,7 +953,12 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     if (Object.hasOwn(updates, 'password_login_enabled')) setField('password_login_enabled', updates.password_login_enabled);
     if (Object.hasOwn(updates, 'internet_access_enabled')) setField('internet_access_enabled', updates.internet_access_enabled);
     if (Object.hasOwn(updates, 'locale')) setField('locale', nextLocale);
-    if (Object.hasOwn(updates, 'role')) setField('role', updates.role);
+    if (nextRole) {
+      // 列写 role_id（真列）；审计键保留 `role`（角色名 from→to）以兼容既有台账口径。
+      params.push(nextRole.id);
+      assignments.push(`role_id = $${params.length}`);
+      auditAfter.role = nextRole.name;
+    }
     if (Object.hasOwn(updates, 'fde_name')) setField('fde_name', updates.fde_name);
     if (Object.hasOwn(updates, 'status')) {
       params.push(updates.status);
@@ -970,7 +1051,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     // 两个触发条件**分开留名**：错误里的 `details.field` 必须指到**真正在改的那一格**
     // （`docs/api/portal.md` PATCH 用户端点写的就是这个口径）。只看「请求里有没有 role」会指错：
     // `{role:'admin', status:'disabled'}` 里 role 根本没离开集合，触发者是 status。
-    const leavesByRole = Object.hasOwn(updates, 'role') && updates.role !== 'admin';
+    const leavesByRole = nextRole !== null && nextRole.is_admin !== true;
     const leavesByStatus = Object.hasOwn(updates, 'status') && updates.status !== 'active';
     const leavesActiveAdminSet = leavesByRole || leavesByStatus;
     // #986 片 A4（二轮评审 MERGE_NO 必修2）：把「会让 active admin 集合变小」的更新在全局串行化。
@@ -1014,7 +1095,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
         `WITH updated AS (
            UPDATE users SET ${assignments.join(', ')}
             WHERE id = $1 ${offboardingGuard} ${immutableGuard} ${lastAdminGuard}
-            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, password_login_enabled, internet_access_enabled, role, fde_name, auth_source, status, created_at, last_activity_at, locale,
+            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, password_login_enabled, internet_access_enabled, role_id, fde_name, auth_source, status, created_at, last_activity_at, locale,
                       (totp_secret IS NOT NULL) AS totp_enabled
          ), revoked AS (
            UPDATE login_sessions SET revoked_at = now()
@@ -1069,11 +1150,11 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
       // 与 offboarding 那条既有写法同法）。护栏没参与时不多花这一次查询。
       if (lastAdminGuard) {
         const lastOne = await client.query(
-          `SELECT 1 FROM users guarded
+          `SELECT 1 FROM users guarded JOIN roles gr ON gr.id = guarded.role_id
             WHERE guarded.id = $1
-              AND guarded.role = 'admin' AND guarded.status = 'active'
-              AND NOT EXISTS (SELECT 1 FROM users other
-                               WHERE other.role = 'admin' AND other.status = 'active'
+              AND gr.is_admin AND guarded.status = 'active'
+              AND NOT EXISTS (SELECT 1 FROM users other JOIN roles orl ON orl.id = other.role_id
+                               WHERE orl.is_admin AND other.status = 'active'
                                  AND other.id <> guarded.id)`,
           [userId],
         );
@@ -1089,18 +1170,19 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
               ? 'this is the last active administrator, so you cannot demote or disable your own account (no one would be left to restore it; confirm_last_admin does not override)'
               : 'this is the last active administrator, so demoting or disabling the account would leave no one in the admin console (send confirm_last_admin: true to override)',
               httpStatus: 409,
-              details: { field: leavesByRole ? 'role' : 'status' } });
+              details: { field: leavesByRole ? roleField : 'status' } });
         }
       }
       throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
     }
+    const resultingRole = nextRole ?? { name: current.role_name, is_admin: current.is_admin };
     await writeAuditOrThrow(client, actorId, 'admin.user_updated', current.login, {
       // #986 片 A3：details 记「改成了什么」而非只记字段名。before=current（更新前读到的行），
       // after=auditAfter（本次写库值），键集=auditAfter 的键（= 真正写过的列；changes 会滤掉没变的）。
       // sensitive 目前为空：updateUser 不能改口令/种子，可审计列全是短标量 ⇒ 记真值。
       // ⚠ 若将来加入凭据类字段（口令 / TOTP 种子 / API key 等），必须把它的列名放进 sensitive：
       //    changes() 对它只记 {changed:true}，绝不把值写进账上（§3/§8 脱敏红线）。
-      changes: changes(current, auditAfter, Object.keys(auditAfter), { sensitive: [] }),
+      changes: changes({ ...current, role: current.role_name }, auditAfter, Object.keys(auditAfter), { sensitive: [] }),
     });
     // #648 B：显式确认位**真的救下了一次拦截**才多落这一行。#986 片 A3：这行**也在同一事务里、同样严格**
     // （走 `writeAuditOrThrow`）——过去它跟 `admin.user_updated` 一样是 COMMIT 后吞错的 `recordAdminAudit`，
@@ -1108,13 +1190,13 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     //（库里还有别人）时不多写一行假台账。
     if (confirmLastAdmin === true && leavesActiveAdminSet) {
       const remaining = await client.query(
-        `SELECT count(*)::int AS active_admins FROM users WHERE role = 'admin' AND status = 'active'`,
+        `SELECT count(*)::int AS active_admins FROM users u JOIN roles r ON r.id = u.role_id WHERE r.is_admin AND u.status = 'active'`,
       );
       if (Number(remaining.rows[0]?.active_admins ?? 0) === 0) {
         await writeAuditOrThrow(client, actorId, 'admin.user_last_admin_confirmed', current.login, {
           confirm_last_admin: true,
           remaining_active_admins: 0,
-          role: result.rows[0].role,
+          role: resultingRole.name,
           status: result.rows[0].status,
         });
       }
@@ -1133,7 +1215,8 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
       }
     }
     await client.query('COMMIT');
-    return { user: safeUser(result.rows[0]) };
+    const updatedRow = { ...result.rows[0], role_name: resultingRole.name, is_admin: resultingRole.is_admin === true };
+    return { user: safeUser(updatedRow) };
   } catch (err) {
     // 任一步失败（校验/写/严格审计）⇒ 回滚，业务写与审计一并撤销，再原样抛给上层（PATCH 处理器）映射成响应。
     // 这里绝不吞：吞了就是「到底改没改成」无人知晓，正是评审要修的那个病。
@@ -1158,7 +1241,9 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
     client = await pool.connect();
     await client.query('BEGIN');
     const target = await client.query(
-      `SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE`,
+      `SELECT u.id, u.login, u.fde_name, u.role_id, r.is_admin, u.status
+         FROM users u JOIN roles r ON r.id = u.role_id
+        WHERE u.id = $1 FOR UPDATE OF u`,
       [userId],
     );
     if (!target.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
@@ -1181,7 +1266,7 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
     // 串行化，也不该为一台无关账号的下线上一把全局锁。护栏按**目标账号**判、不按 actor（与 updateUser
     // 同口径）；上面的 `self_delete` 自停用护栏**保留**——两者互不替代（self_delete 管“别停自己”，
     // 本护栏管“别把最后一名停掉”，交叠但不等价）。
-    if (target.rows[0].role === 'admin' && target.rows[0].status === 'active') {
+    if (target.rows[0].is_admin === true && target.rows[0].status === 'active') {
       await lockLastAdminGuard(client);   // issue #1001：抽成导出（行为不变），与 updateUser 复用同一把锁
       // 判定用**锁内**事实，不是请求体（请求体里没有集合信息）。目标行已被本事务 `FOR UPDATE` 锁住、
       // advisory 又把其它“缩集合”写者挡在门外 ⇒ 这个 count 在本事务提交前不会变。数的是“除目标外还有
@@ -1189,8 +1274,8 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
       // 同 details.field='status'（前端已能处理）。
       const remaining = await client.query(
         `SELECT count(*)::int AS remaining_active_admins
-           FROM users
-          WHERE role = 'admin' AND status = 'active' AND id <> $1`,
+           FROM users u JOIN roles r ON r.id = u.role_id
+          WHERE r.is_admin AND u.status = 'active' AND u.id <> $1`,
         [userId],
       );
       if (Number(remaining.rows[0]?.remaining_active_admins ?? 0) === 0) {
@@ -1480,7 +1565,7 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
               -- 条件插入仍命中 ⇒ 签出一枚绕过新生效 TOTP 要求的会话。同语句裸推（原子，不动 auth_epoch）。
               auth_policy_epoch = auth_policy_epoch + 1
         WHERE id = $1
-        RETURNING id, login, display_name, role, fde_name, auth_source, status, created_at, file_upload_enabled,
+        RETURNING id, login, display_name, role_id, fde_name, auth_source, status, created_at, file_upload_enabled,
                   internet_access_enabled,
                   password_login_enabled,
                   totp_login_enabled, last_activity_at,
@@ -1497,7 +1582,7 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
     [userId, totpSecret],
   );
   if (!result.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
-  const user = safeUser(result.rows[0]);
+  const user = safeUser(await attachRole(pool, result.rows[0]));
   const totpUri = totp.otpauthUri(totpSecret, { issuer: totpIssuer, label: user.login });
   await recordAdminAudit(pool, actorId, 'admin.user_totp_enroll', user.login);
   return { user, totp_secret: totpSecret, totp_uri: totpUri };
@@ -1539,4 +1624,217 @@ export async function fdeHasActiveRun(pool, userId) {
     [userId],
   );
   return r.rows.length > 0;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// 切片 1（迁移 0064）：角色（roles 表）CRUD
+// 全部经 HTTP 层的 requireAdmin 保护；写操作同事务记审计（admin.role_created/updated/deleted）；
+// 涉及 is_admin 的修改/删除一律先取 LAST_ADMIN_LOCK_KEY（与 updateUser/deleteUser 同一把锁）。
+// ══════════════════════════════════════════════════════════════════════
+
+const ROLE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+function validateRoleFields(input, { partial = false } = {}) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new AdminError('validation_failed', '请求体必须是对象', { en: 'the request body must be an object' });
+  }
+  const out = {};
+  if (Object.hasOwn(input, 'name') || !partial) {
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    if (!ROLE_NAME_RE.test(name)) {
+      throw new AdminError('validation_failed', 'name 必填（字母/数字/下划线/连字符，1..64）', { en: 'name is required (letters, digits, underscore, hyphen; 1..64)', details: { field: 'name' } });
+    }
+    out.name = name;
+  }
+  if (Object.hasOwn(input, 'display_name') || !partial) {
+    const displayName = typeof input.display_name === 'string' ? input.display_name.trim() : '';
+    if (displayName.length < 1 || displayName.length > 120) {
+      throw new AdminError('validation_failed', 'display_name 必填且 1..120 字符', { en: 'display_name is required and must be 1..120 characters', details: { field: 'display_name' } });
+    }
+    out.display_name = displayName;
+  }
+  if (Object.hasOwn(input, 'description')) {
+    if (input.description !== null && typeof input.description !== 'string') {
+      throw new AdminError('validation_failed', 'description 必须是字符串', { en: 'description must be a string', details: { field: 'description' } });
+    }
+    out.description = typeof input.description === 'string' ? input.description : '';
+  } else if (!partial) {
+    out.description = '';
+  }
+  if (Object.hasOwn(input, 'is_admin') || !partial) {
+    if (Object.hasOwn(input, 'is_admin') && typeof input.is_admin !== 'boolean') {
+      throw new AdminError('validation_failed', 'is_admin 必须是布尔值', { en: 'is_admin must be a boolean', details: { field: 'is_admin' } });
+    }
+    out.is_admin = input.is_admin === true;
+  }
+  return out;
+}
+
+/** `GET /api/admin/roles`：列表（含用户数与已授权 MCP 数（本切片固定 0））。 */
+export async function listRoles(pool) {
+  const r = await pool.query(
+    `SELECT r.id, r.name, r.display_name, r.description, r.is_admin, r.created_at, r.updated_at,
+            (SELECT count(*)::int FROM users u WHERE u.role_id = r.id) AS user_count,
+            0::int AS mcp_grant_count
+       FROM roles r
+      ORDER BY r.created_at ASC, r.name ASC`,
+  );
+  return { items: r.rows.map(roleDto) };
+}
+
+/** `POST /api/admin/roles`：新建角色（撞名 ⇒ 409 `role_name_conflict`）。 */
+export async function createRole(pool, input, { actorId = null } = {}) {
+  const fields = validateRoleFields(input);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const dup = await client.query(`SELECT 1 FROM roles WHERE name = $1`, [fields.name]);
+    if (dup.rows.length > 0) {
+      throw new AdminError('role_name_conflict', `角色名 ${fields.name} 已被占用`, { en: `role name ${fields.name} is already taken`, httpStatus: 409, details: { field: 'name' } });
+    }
+    let row;
+    try {
+      row = (await client.query(
+        `INSERT INTO roles (name, display_name, description, is_admin)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, name, display_name, description, is_admin, created_at, updated_at`,
+        [fields.name, fields.display_name, fields.description, fields.is_admin],
+      )).rows[0];
+    } catch (err) {
+      if (err?.code === '23505') {
+        throw new AdminError('role_name_conflict', `角色名 ${fields.name} 已被占用`, { en: `role name ${fields.name} is already taken`, httpStatus: 409, details: { field: 'name' } });
+      }
+      throw err;
+    }
+    await writeAuditOrThrow(client, actorId, 'admin.role_created', row.name, {
+      name: row.name,
+      display_name: row.display_name,
+      description: row.description ?? '',
+      is_admin: row.is_admin === true,
+    });
+    await client.query('COMMIT');
+    return { role: roleDto({ ...row, user_count: 0, mcp_grant_count: 0 }) };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** `PUT /api/admin/roles/:id`：改 name/display_name/description/is_admin。关掉 is_admin 若会让活跃管理员归零 ⇒ 409 last_admin。 */
+export async function updateRole(pool, roleId, input, { actorId = null } = {}) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new AdminError('validation_failed', '请求体必须是对象', { en: 'the request body must be an object' });
+  }
+  const fields = validateRoleFields(input, { partial: true });
+  if (Object.keys(fields).length === 0) {
+    throw new AdminError('validation_failed', '至少提供一个可更新字段', { en: 'provide at least one updatable field' });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const current = (await client.query(
+      `SELECT id, name, display_name, description, is_admin, created_at, updated_at FROM roles WHERE id = $1 FOR UPDATE`,
+      [roleId],
+    )).rows[0];
+    if (!current) throw new AdminError('not_found', '角色不存在', { en: 'role does not exist', httpStatus: 404 });
+
+    const turnsAdminOff = current.is_admin === true && Object.hasOwn(fields, 'is_admin') && fields.is_admin === false;
+    if (turnsAdminOff || (current.is_admin === true && Object.hasOwn(fields, 'is_admin'))) {
+      await lockLastAdminGuard(client);
+    }
+    if (turnsAdminOff) {
+      const counts = (await client.query(
+        `SELECT (SELECT count(*)::int FROM users WHERE role_id = $1 AND status = 'active') AS role_active,
+                (SELECT count(*)::int FROM users u JOIN roles r ON r.id = u.role_id
+                  WHERE r.is_admin AND u.status = 'active' AND u.role_id <> $1) AS others`,
+        [roleId],
+      )).rows[0];
+      if (Number(counts?.role_active ?? 0) > 0 && Number(counts?.others ?? 0) === 0) {
+        throw new AdminError('last_admin',
+          '关闭 is_admin 后系统将没有活跃管理员，不能关闭这个角色（可先给其他角色开启 is_admin 或调整用户角色）',
+          { en: 'turning off is_admin would leave no active administrator, so this role cannot be de-administered', httpStatus: 409, details: { field: 'is_admin' } });
+      }
+    }
+    if (Object.hasOwn(fields, 'name') && fields.name !== current.name) {
+      const dup = await client.query(`SELECT 1 FROM roles WHERE name = $1 AND id <> $2`, [fields.name, roleId]);
+      if (dup.rows.length > 0) {
+        throw new AdminError('role_name_conflict', `角色名 ${fields.name} 已被占用`, { en: `role name ${fields.name} is already taken`, httpStatus: 409, details: { field: 'name' } });
+      }
+    }
+    const after = {
+      name: Object.hasOwn(fields, 'name') ? fields.name : current.name,
+      display_name: Object.hasOwn(fields, 'display_name') ? fields.display_name : current.display_name,
+      description: Object.hasOwn(fields, 'description') ? fields.description : (current.description ?? ''),
+      is_admin: Object.hasOwn(fields, 'is_admin') ? fields.is_admin : (current.is_admin === true),
+    };
+    let row;
+    try {
+      row = (await client.query(
+        `UPDATE roles
+            SET name = $2, display_name = $3, description = $4, is_admin = $5, updated_at = now()
+          WHERE id = $1
+          RETURNING id, name, display_name, description, is_admin, created_at, updated_at`,
+        [roleId, after.name, after.display_name, after.description, after.is_admin],
+      )).rows[0];
+    } catch (err) {
+      if (err?.code === '23505') {
+        throw new AdminError('role_name_conflict', `角色名 ${after.name} 已被占用`, { en: `role name ${after.name} is already taken`, httpStatus: 409, details: { field: 'name' } });
+      }
+      throw err;
+    }
+    await writeAuditOrThrow(client, actorId, 'admin.role_updated', row.name, {
+      changes: changes(current, after, ['name', 'display_name', 'description', 'is_admin']),
+    });
+    await client.query('COMMIT');
+    return { role: roleDto(row) };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** `DELETE /api/admin/roles/:id`：仍被 users 引用 ⇒ 409 role_in_use；会破坏最后管理员不变量 ⇒ 409 last_admin。 */
+export async function deleteRole(pool, roleId, { actorId = null } = {}) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const current = (await client.query(
+      `SELECT id, name, display_name, is_admin FROM roles WHERE id = $1 FOR UPDATE`,
+      [roleId],
+    )).rows[0];
+    if (!current) throw new AdminError('not_found', '角色不存在', { en: 'role does not exist', httpStatus: 404 });
+    // is_admin 角色的删除可能动摇「至少一名 active admin」不变量 ⇒ 先取与 updateUser 同一把锁。
+    if (current.is_admin === true) await lockLastAdminGuard(client);
+    const inUse = (await client.query(`SELECT count(*)::int AS n FROM users WHERE role_id = $1`, [roleId])).rows[0];
+    if (Number(inUse?.n ?? 0) > 0) {
+      throw new AdminError('role_in_use', '仍有用户属于该角色，不能删除', { en: 'the role is still assigned to users and cannot be deleted', httpStatus: 409, details: { user_count: Number(inUse?.n ?? 0) } });
+    }
+    if (current.is_admin === true) {
+      const others = (await client.query(
+        `SELECT count(*)::int AS n FROM users u JOIN roles r ON r.id = u.role_id
+          WHERE r.is_admin AND u.status = 'active' AND r.id <> $1`,
+        [roleId],
+      )).rows[0];
+      if (Number(others?.n ?? 0) === 0) {
+        throw new AdminError('last_admin', '删除这个角色会让系统失去唯一的管理员角色，不能删除', { en: 'deleting this role would remove the last administrator role', httpStatus: 409 });
+      }
+    }
+    await client.query(`DELETE FROM roles WHERE id = $1`, [roleId]);
+    await writeAuditOrThrow(client, actorId, 'admin.role_deleted', current.name, {
+      name: current.name,
+      display_name: current.display_name,
+      is_admin: current.is_admin === true,
+    });
+    await client.query('COMMIT');
+    return { deleted: true };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
