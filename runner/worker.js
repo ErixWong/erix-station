@@ -143,8 +143,7 @@ const SYSTEM_PROMPT = `你是运行在 FDE 工作台容器中的编码 agent，�
 3. 收尾回复只写简短摘要：做了什么、写入/修改了哪些文件、如何运行与验证；不要在回复里粘贴代码全文或大段文件内容。
 4. 若任务只是问答或解释、不产生交付物，直接回答即可，无需写文件。
 5. 交付前尽量用 shell 工具运行验证命令（构建/测试/lint），跑通再交付；命令在容器内执行，不要改动项目目录之外的状态。
-6. 始终使用用户消息所用的语言进行回复与会话摘要；用户消息是英文就用英文，中文就用中文。
-7. 需要当前时间或日期（写文档/提交/报告里的日期、算 cron、对账日志时间戳）时，用 shell 跑 \`date\` 现查（ISO 格式用 \`date -Is\`）：注入的上下文里**没有任何时间量**，凭记忆推出来的日期一定是错的；时区以 \`date\` 的输出为准（别假定是 UTC+8）。
+6. 需要当前时间或日期（写文档/提交/报告里的日期、算 cron、对账日志时间戳）时，用 shell 跑 \`date\` 现查（ISO 格式用 \`date -Is\`）：注入的上下文里**没有任何时间量**，凭记忆推出来的日期一定是错的；时区以 \`date\` 的输出为准（别假定是 UTC+8）。
 
 过程播报（用户看不见你的内部动作，只看得见你写的字）：
 1. 收到任务后**先回一句**再动手：要开工就用一两句说清你理解到的目标与第一步要查什么；要先谈方案（见上）就把问题列出来。这句话之后的工具调用不会有人知道你在干什么——只有正文会显示给用户。
@@ -154,7 +153,7 @@ const SYSTEM_PROMPT = `你是运行在 FDE 工作台容器中的编码 agent，�
 5. 播报是**进度**不是报告：一句话就够，不要为了播报而反复读同一个文件、也不要把它写成第二段交付摘要（提问那一轮不受此限：问题该说清就说清）。`;
 
 // issue #1031：账号语言偏好（env RUN_LOCALE，由 agentd 从 ticket.run.locale 落下）。
-// 设过 ⇒ 追加一段**显式优先于「交付规则」第 6 条**的语言指令；没设/脏值 ⇒ 空串，
+// 设过 ⇒ 追加一段账号语言指令（回复语言以账号设定为准）；没设/脏值 ⇒ 空串，
 // 于是 `system` 的拼接结果与本次改动前**逐字节相同**（既有 #451 断言不破）。
 // 生成逻辑抽在 lib/reply-locale.js（纯函数，可单测）；这里只把 env 喂进来。
 const RUN_LOCALE = process.env.RUN_LOCALE;
@@ -1431,7 +1430,7 @@ async function startRun(msg) {
   const maxRoundsBudget = parseMaxRounds(process.env.ERIX_MAX_ROUNDS);
   try {
     // issue #1206：`tool_call_delta` 的每 run 规范化器（按 `tool_call_id` 记「已开过首帧」）。
-    // 放在这里（而不是文件顶部）是为了不动 `runner/worker.js:1304-1306` / `:1311` 那组行号坐标
+    // 放在这里（而不是文件顶部）是为了不动 `runner/worker.js:1303-1305` / `:1310` 那组行号坐标
     // （`deploy/env-legs-exceptions.json` 钉着，`portal/test/deploy-env-delegate.test.js` 会红）。
     const normalizeToolCallDelta = createToolCallDeltaNormalizer();
     const result = await runToolLoop({

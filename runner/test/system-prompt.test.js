@@ -587,6 +587,6 @@ test("system prompt tells the agent to look at the project docs before acting", 
   assert.match(section, /写进项目文档|写回|写进[^\n]{0,8}docs/);
   assert.match(section, /不许自评/);
   assert.match(section, /文档跟事实不符时先说|哪一页哪一句、跟什么不符/);
-  // 与「交付规则」第 6 条（回复语言跟随用户）不得冲突：本节不许规定某个固定句式
+  // 回复语言由 system 末尾的账号语言设定段（localeSection）决定：本节不许规定某个固定句式
   assert.doesNotMatch(section, /直接说「/, '本节不许把某个中文固定句式写成必答（否则英文任务无法同时满足语言规则）');
 });

@@ -25,18 +25,20 @@ test('RUN_LOCALE 未设 / 脏值 ⇒ localeSection 为空串（system 拼接结�
   assert.ok(!replyLocaleSection(undefined).includes('## Reply language'));
 });
 
-test('RUN_LOCALE=zh-CN ⇒ 注入中文指令段，且显式声明优先于「交付规则」第 6 条', () => {
+test('RUN_LOCALE=zh-CN ⇒ 注入中文指令段：回复语言以账号设定为准，除非用户明确要求语言', () => {
   const s = replyLocaleSection('zh-CN');
-  assert.ok(s.startsWith('\n\n'), '必须以 \\n\\n 起头，才接得住「拼在最后覆盖前文」的语义');
+  assert.ok(s.startsWith('\n\n'), '必须以 \\n\\n 起头，才接得住「拼在最后」的语义');
   assert.ok(s.includes('## 回复语言'));
-  assert.ok(s.includes('优先于上文「交付规则」第 6 条'));
-  assert.ok(s.includes('一律用中文回复与会话摘要'));
+  assert.ok(s.includes('回复与会话摘要一律用中文书写'));
+  assert.ok(s.includes('以账号设定为准'));
+  assert.ok(s.includes('除非用户明确要求用某种语言回复'));
 });
 
-test('RUN_LOCALE=en ⇒ 注入英文指令段，且显式声明 overrides rule 6', () => {
+test('RUN_LOCALE=en ⇒ 注入英文指令段：回复语言以账号设定为准，除非用户明确要求语言', () => {
   const s = replyLocaleSection('en');
   assert.ok(s.startsWith('\n\n'), '必须以 \\n\\n 起头');
   assert.ok(s.includes('## Reply language'));
-  assert.ok(s.includes('overrides rule 6'));
-  assert.ok(s.includes("Reply and summarise in English regardless of the language of the user's message"));
+  assert.ok(s.includes('Write replies and conversation summaries in English'));
+  assert.ok(s.includes('the account setting wins'));
+  assert.ok(s.includes('unless the user explicitly asks you to reply in a specific language'));
 });
