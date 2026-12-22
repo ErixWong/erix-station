@@ -124,9 +124,11 @@ async function withLegGuard(label, bag, body) {
 }
 
 /**
- * 建一张最小的 `platform_prompts` + `audit_log`（+ 入队面那三张）：形状照迁移 0043 与 0026/0036，
- * 只留这条语句用得上的东西（整库迁移不是这一腿的职责，那是 `db-integration.mjs`）。
+ * 建一张最小的 `platform_prompts` + `audit_log`（+ 入队面那三张）：形状照迁移 0043 / 0059 / 0061 与
+ * 0026/0036，只留这条语句用得上的东西（整库迁移不是这一腿的职责，那是 `db-integration.mjs`）。
  * ⚠ 种首行必须在这里也有：它正是被验那件事的前提（没有它，①的结论只能解释成"锁不住才正常"）。
+ * ⚠ 0061 的 7 列必须跟 `portal/src/platform-prompts.js` 的 `PROMPT_FIELDS` 同步：`SAVE_SQL` 按列名
+ *   动态写这几格，夹具少一列 ⇒ 整条腿 7 红（261222 实测：缺 0061 三列起就红，release 前闸抓到）。
  */
 async function freshSchema() {
   // 先清掉**本库里**卡着事务的残留后端（上一轮硬超时杀剩的 / 人工跑挂的），否则下面的
@@ -142,6 +144,13 @@ async function freshSchema() {
   agents_md_override text NOT NULL DEFAULT '',
   title_prompt       text NOT NULL DEFAULT '',
   coach_judge_prompt text NOT NULL DEFAULT '',
+  engine_judge_prompt_system      text NOT NULL DEFAULT '',
+  engine_judge_prompt_intro       text NOT NULL DEFAULT '',
+  engine_judge_prompt_instruction text NOT NULL DEFAULT '',
+  engine_judge_prompt_direction   text NOT NULL DEFAULT '',
+  engine_judge_prompt_appendix    text NOT NULL DEFAULT '',
+  summarizer_prompt_system        text NOT NULL DEFAULT '',
+  summarizer_prompt_guide         text NOT NULL DEFAULT '',
   updated_at         timestamptz NOT NULL DEFAULT now(),
   updated_by         uuid
 )`);
@@ -348,34 +357,41 @@ test('P6b-db：SQL 回传的 rendered_tokens ≡ JS 传入的注入正文 token 
       { override: '中文与 emoji 🚀 混排的 token 数', fits: true },
       { override: 'y'.repeat(70000), fits: false },
     ];
-    let fits = 0;
-    for (const c of cases) {
-      await pool.query(
-        `UPDATE ${SCHEMA}.platform_prompts SET agents_md_override = $1`,
-        [c.override]);
-      const toks = agentsMdGateRenderTokens(c.override);
-      if (c.override === '') assert.equal(toks, worst, '空覆写 ⇒ 闸值 = 模板最坏情况');
-      else assert.equal(toks, estimateTokens(c.override), '覆写 ⇒ 闸值 = 这段文本的 token 数');
-      const got = (await pool.query(SAVE_SQL, [
-        'agents_md_override', c.override, ACTOR, toks, AGENTS_MD_INJECT_MAX_TOKENS, AUDIT_ACTION, AUDIT_TARGET,
-      ])).rows[0];
-      const label = `override=${c.override.length}c`;
-      assert.equal(Number(got.rendered_tokens), toks,
-        `${label}：SQL 回传的 rendered_tokens 必须 ≡ JS 传入的 token 数`);
-      if (c.fits) {
-        fits += 1;
-        assert.ok(toks <= AGENTS_MD_INJECT_MAX_TOKENS, `${label}：线内前提`);
-        assert.equal(Number(got.written), 1, `${label}：线内必须写`);
-        assert.equal(Number(got.audit_rows), 1, `${label}：写了就必须恰好一条审计`);
-      } else {
-        assert.ok(toks > AGENTS_MD_INJECT_MAX_TOKENS, `${label}：超限前提`);
-        assert.equal(Number(got.written), 0, `${label}：超限 ⇒ 喂给 INSERT 的 SELECT 出 0 行`);
-        assert.equal(Number(got.audit_rows), 0, `${label}：超限 ⇒ 审计也 0 行（同生共死）`);
-        const row = await readRow();
-        assert.equal(row.agents_md_override, c.override, `${label}：一格没写（覆写仍是原值）`);
+    // SAVE_SQL 用非限定表名（product 靠连接的 search_path 落到 public；本腿在临时 schema 里）
+    // ⇒ 必须走 schemaClient 绑 search_path，直接用 pool 会报 relation "platform_prompts" does not exist。
+    const client = await schemaClient();
+    try {
+      let fits = 0;
+      for (const c of cases) {
+        await client.query(
+          `UPDATE ${SCHEMA}.platform_prompts SET agents_md_override = $1`,
+          [c.override]);
+        const toks = agentsMdGateRenderTokens(c.override);
+        if (c.override === '') assert.equal(toks, worst, '空覆写 ⇒ 闸值 = 模板最坏情况');
+        else assert.equal(toks, estimateTokens(c.override), '覆写 ⇒ 闸值 = 这段文本的 token 数');
+        const got = (await client.query(SAVE_SQL, [
+          'agents_md_override', c.override, ACTOR, toks, AGENTS_MD_INJECT_MAX_TOKENS, AUDIT_ACTION, AUDIT_TARGET,
+        ])).rows[0];
+        const label = `override=${c.override.length}c`;
+        assert.equal(Number(got.rendered_tokens), toks,
+          `${label}：SQL 回传的 rendered_tokens 必须 ≡ JS 传入的 token 数`);
+        if (c.fits) {
+          fits += 1;
+          assert.ok(toks <= AGENTS_MD_INJECT_MAX_TOKENS, `${label}：线内前提`);
+          assert.equal(Number(got.written), 1, `${label}：线内必须写`);
+          assert.equal(Number(got.audit_rows), 1, `${label}：写了就必须恰好一条审计`);
+        } else {
+          assert.ok(toks > AGENTS_MD_INJECT_MAX_TOKENS, `${label}：超限前提`);
+          assert.equal(Number(got.written), 0, `${label}：超限 ⇒ 喂给 INSERT 的 SELECT 出 0 行`);
+          assert.equal(Number(got.audit_rows), 0, `${label}：超限 ⇒ 审计也 0 行（同生共死）`);
+          const row = await readRow();
+          assert.equal(row.agents_md_override, c.override, `${label}：一格没写（覆写仍是原值）`);
+        }
       }
+      assert.equal((await auditRows()).length, fits, '审计只由写成功的那些笔产生');
+    } finally {
+      await client.release();
     }
-    assert.equal((await auditRows()).length, fits, '审计只由写成功的那些笔产生');
   });
 
 // ---------------------------------------------------------------------------
@@ -402,7 +418,7 @@ test('P8-db：走 updatePlatformPrompts 保存一次 ⇒ 设置一行更新、au
       assert.equal(audits[0].target, AUDIT_TARGET);
       assert.deepEqual(Object.keys(audits[0].details).sort(),
         ['field', 'previous_bytes', 'previous_sha256', 'text_bytes', 'text_sha256'], '审计只存摘要不存正文');
-      assert.equal(audits[0].details.text_sha256, sha('收工前跑 npm test。'),
+      assert.equal(audits[0].details.text_sha256, sha('# 收工前跑 npm test。'),
         'encode(sha256(convert_to(…))) 与 JS 的 sha256 同数');
       assert.equal(audits[0].details.previous_sha256, sha(''), '种下来的那一行就是「之前没人配过」');
       const out = await pool.query(
