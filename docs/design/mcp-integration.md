@@ -1,6 +1,10 @@
 # MCP channel P1 — the design contract (issue #608)
 
 > **Language:** English · [简体中文](mcp-integration.zh.md)
+>
+> ⛔ **Superseded by [`mcp-platform.md`](mcp-platform.md) (issue #1237)**: the new MCP platform replaces this
+> channel entirely (remote HTTP only, no capability market, per-role authorization). This page is kept
+> as the historical contract of the retired channel until the code is removed.
 
 > Positioning: **MCP is the carrier of "stateful capabilities", a skill is the carrier of "a one-shot function call"**. This document covers only the MCP channel itself;
 > The general market contract is in [`capability-market.md`](capability-market.md), the skill-package spec is in
