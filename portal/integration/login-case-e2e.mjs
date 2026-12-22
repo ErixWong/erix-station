@@ -151,24 +151,22 @@ function matchingLogin(items, login) {
 }
 
 /**
- * 按 login 取用户行（issue #1213：`GET /api/admin/users` 已服务端分页——不带参数只回第一页 20 条，
+ * 按 login 取用户行（issue #1213：`GET /api/admin/users` 是**页码式**分页——默认每页 10 条，
  * 且按 `created_at ASC` 排，**新建的用户在最后** ⇒ 直接 `items.find(login === …)` 会查不到）。
  *
- * 所以这里带 `q=<login>` 收窄，并按 `next_cursor` 翻完（`q` 是大小写无关**子串**匹配，
+ * 所以这里带 `q=<login>` 收窄，并按 `pagination.total_pages` 翻完（`q` 是大小写无关**子串**匹配，
  * 候选可能超过一页，比如 `eric` 也命中 `erica`），最后再按 login 精确过滤。
  */
 async function fetchUsersByLogin(loginValue, cookies) {
   const rows = [];
-  let cursor = null;
-  for (let page = 0; page < 50; page += 1) {
-    const query = new URLSearchParams({ q: loginValue, limit: '100' });
-    if (cursor) query.set('cursor', cursor);
+  for (let page = 1; page <= 50; page += 1) {
+    const query = new URLSearchParams({ q: loginValue, page: String(page), page_size: '100' });
     const response = await requestJson(`/api/admin/users?${query}`, { cookies });
     assert.equal(response.status, 200, `管理员用户列表不可用：${statusMessage(response)}`);
     assert.ok(Array.isArray(response.json?.items), 'GET /api/admin/users 未返回 items 列表');
     rows.push(...response.json.items);
-    if (!response.json.next_cursor) break;
-    cursor = response.json.next_cursor;
+    const totalPages = Number(response.json?.pagination?.total_pages ?? 0);
+    if (!Number.isFinite(totalPages) || page >= totalPages) break;
   }
   return matchingLogin(rows, loginValue);
 }
