@@ -26,6 +26,7 @@ import { resolveEffectiveTitlePrompt } from './platform-prompts.js';
 import { appendUserInputTurn } from './transcript-store.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20：保险丝拒绝文案要报真值（与写入口同一个常量）
 import { allocSeq } from './seq.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 // #322：本文件**不再直接调** `chatCompletion`（手工改名走 `./title-llm.js` 的唯一生成入口）；
 // 下面三个「一次对话请求」的通用件仍在此重新导出，只为既有调用方与文档口径不受影响。
 import { chatCompletionsUrl, extractAssistantText, redactSecret } from './llm-chat.js';
@@ -275,23 +276,11 @@ function escapeLikePattern(value) {
   return String(value).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
-/** GET /api/sessions?project_id=&cwd=&cursor=&limit=（可选过滤，updated_at DESC, id DESC
- *  复合 keyset 分页 §1.3：默认 20、上限 100；issue #94）。
- *  P5：cwd 过滤为「该目录的会话列表」（directory-as-project §4 左栏；精确匹配会话绑定 cwd）。
- *  排序键为 (updated_at, id) 复合——仅按 updated_at 会在同时间戳记录间跳页（旧游标缺陷修复）。
- *  评审裁决（issue #94 瘦身）：q 搜索/total 计数已拆除（前端选择器降级为单次全量浏览），
- *  待 #88 标题自动生成后再评估是否加回。
- *  issue #727（管理台只读浏览，默认行为逐字节不变）：
- *    · includeArchived=true ⇒ where 去掉 status 条件（默认仍过滤 active）；
- *    · q 是**新增的可选参数**（不是恢复 #94 拆掉的搜索框）：非空白时按
- *      title/cwd 做 ILIKE 子串匹配（转义 \ % _ 并 ESCAPE 反斜杠）；
- *      **超长（>100 字符）⇒ 400 `validation_failed`（`details.field='q'`）**；
- *      未传 / 全空白 ⇒ 不加条件。
+/**
+ * 会话列表的筛选谓词（`listSessions` 游标式 / `listSessionsPaged` 页码式 **共用**）。
+ * 返回 `{ where, params }`：`userId` 先占 `$1`，其余条件按序往后接。
  */
-export async function listSessions(
-  pool, { userId, projectId, cwd, cursor, limit = 20, includeArchived = false, q = null },
-) {
-  const n = Math.min(Math.max(Number(limit) || 20, 1), 100);
+function sessionListFilters({ userId, projectId, cwd, includeArchived = false, q = null }) {
   const params = [userId];
   let where = includeArchived === true ? `user_id = $1` : `user_id = $1 AND status = 'active'`;
   if (projectId) {
@@ -315,14 +304,11 @@ export async function listSessions(
     const p = params.length;
     where += ` AND (title ILIKE $${p} ESCAPE '\\' OR cwd ILIKE $${p} ESCAPE '\\')`;
   }
-  if (cursor) {
-    const boundary = decodeSessionCursor(cursor);
-    params.push(boundary.updatedAt, boundary.id);
-    where += ` AND (s.updated_at, s.id) < ($${params.length - 1}, $${params.length})`;
-  }
-  params.push(n + 1);
-  const res = await pool.query(
-    `SELECT s.id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.last_seq, s.origin, s.created_at, s.updated_at,
+  return { where, params };
+}
+
+/** 会话列表 SELECT 的列与 FROM（游标式与页码式共用一份，避免两处列清单漂）。 */
+const SESSION_LIST_SELECT = `SELECT s.id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.last_seq, s.origin, s.created_at, s.updated_at,
             (SELECT r.id FROM runs r WHERE r.session_id = s.id AND r.status IN ${ACTIVE_RUN_STATES} ORDER BY r.queued_at DESC LIMIT 1) AS active_run_id,
             -- issue #197：每会话消息数（侧栏列表展示）。口径与头部状态行同源（StreamPanel sessionStats ←
             -- getSession DTO 的 messages 长度）：= 该会话在 messages 表的全部行数，含 synthetic、
@@ -330,19 +316,95 @@ export async function listSessions(
             -- 索引：messages 无 session_id 专列索引，但 UNIQUE (session_id, seq) 隐式唯一索引首列即
             -- session_id，等值 COUNT 可走该索引（schema baseline 冻结，不新增迁移）。
             (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count
-       FROM chat_sessions s
+       FROM chat_sessions s`;
+
+/** 会话列表行 → DTO（游标式与页码式共用）。 */
+function mapSessionListRow(r) {
+  return {
+    ...rowToSession(r),
+    active_run_id: r.active_run_id ?? null,
+    message_count: Number(r.message_count), // 与头部状态行同源口径（见上方 SQL 注释）
+  };
+}
+
+/** GET /api/sessions?project_id=&cwd=&cursor=&limit=（可选过滤，updated_at DESC, id DESC
+ *  复合 keyset 分页 §1.3：默认 20、上限 100；issue #94）。
+ *  P5：cwd 过滤为「该目录的会话列表」（directory-as-project §4 左栏；精确匹配会话绑定 cwd）。
+ *  排序键为 (updated_at, id) 复合——仅按 updated_at 会在同时间戳记录间跳页（旧游标缺陷修复）。
+ *  评审裁决（issue #94 瘦身）：q 搜索/total 计数已拆除（前端选择器降级为单次全量浏览），
+ *  待 #88 标题自动生成后再评估是否加回。
+ *  issue #727（管理台只读浏览，默认行为逐字节不变）：
+ *    · includeArchived=true ⇒ where 去掉 status 条件（默认仍过滤 active）；
+ *    · q 是**新增的可选参数**（不是恢复 #94 拆掉的搜索框）：非空白时按
+ *      title/cwd 做 ILIKE 子串匹配（转义 \ % _ 并 ESCAPE 反斜杠）；
+ *      **超长（>100 字符）⇒ 400 `validation_failed`（`details.field='q'`）**；
+ *      未传 / 全空白 ⇒ 不加条件。
+ * ⚠ 本函数仍是**游标式** `{ items, next_cursor }`（用户面 `GET /api/sessions` 走它）；
+ *   管理台 `GET /api/admin/fdes/:fdeName/sessions` 走同文件下方的页码式 `listSessionsPaged`。
+ */
+export async function listSessions(
+  pool, { userId, projectId, cwd, cursor, limit = 20, includeArchived = false, q = null },
+) {
+  const n = Math.min(Math.max(Number(limit) || 20, 1), 100);
+  const { where: baseWhere, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q });
+  let where = baseWhere;
+  if (cursor) {
+    const boundary = decodeSessionCursor(cursor);
+    params.push(boundary.updatedAt, boundary.id);
+    where += ` AND (s.updated_at, s.id) < ($${params.length - 1}, $${params.length})`;
+  }
+  params.push(n + 1);
+  const res = await pool.query(
+    `${SESSION_LIST_SELECT}
       WHERE ${where}
       ORDER BY s.updated_at DESC, s.id DESC
       LIMIT $${params.length}`,
     params,
   );
-  const items = res.rows.slice(0, n).map((r) => ({
-    ...rowToSession(r),
-    active_run_id: r.active_run_id ?? null,
-    message_count: Number(r.message_count), // 与头部状态行同源口径（见上方 SQL 注释）
-  }));
+  const items = res.rows.slice(0, n).map(mapSessionListRow);
   const nextCursor = res.rows.length > n ? encodeSessionCursor(res.rows[n - 1]) : null;
   return { items, next_cursor: nextCursor };
+}
+
+/**
+ * 管理台会话列表的**页码式**分页（issue #1213 / §1.3 页码式；`GET /api/admin/fdes/:fdeName/sessions`）。
+ *
+ * 为什么另开一个函数而不是把 `listSessions` 改成页码式：`listSessions` 还被**用户面**
+ * `GET /api/sessions`（SidebarPanel / SessionPickerModal → `useSessionBrowser`）共用，它仍是游标式
+ * `{ items, next_cursor }`（本次不改用户面契约）。两边共用 `sessionListFilters` 与列清单，口径不漂。
+ *
+ * `page` 从 1 开始（非法 ⇒ 1）、`page_size` 默认 10 / 上限 100（非法 ⇒ 10）；`total` 是与主查询
+ * **同 WHERE** 的 `COUNT(*)`；稳定全序 `ORDER BY s.updated_at DESC, s.id DESC`；越界页 ⇒ 空
+ * `items` + 真实元数据。筛选 `cwd` / `q` / `include_archived` 全部保留。
+ */
+export async function listSessionsPaged(
+  pool, { userId, projectId, cwd, includeArchived = false, q = null, page, page_size },
+) {
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(page_size);
+  const { where, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q });
+  const countRes = await pool.query(
+    `SELECT COUNT(*)::int AS total\n       FROM chat_sessions s\n      WHERE ${where}`,
+    [...params],
+  );
+  const total = Number(countRes.rows?.[0]?.total ?? 0);
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0）不跑主查询：极大 `page` 的 OFFSET 会超出 PostgreSQL 可表示范围报 DB 错。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination };
+  }
+  const listParams = [...params, safePageSize, (safePage - 1) * safePageSize];
+  const res = await pool.query(
+    `${SESSION_LIST_SELECT}
+      WHERE ${where}
+      ORDER BY s.updated_at DESC, s.id DESC
+      LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+    listParams,
+  );
+  return {
+    items: res.rows.map(mapSessionListRow),
+    pagination,
+  };
 }
 
 /**

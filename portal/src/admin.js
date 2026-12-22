@@ -14,6 +14,9 @@ import { normalizeUserLocale } from './db.js'; // #828 P1：语言偏好写侧�
 import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 import { changes } from '../shared/audit-actions.js'; // #986 片 A3：admin.user_updated 的新旧值差分唯一口径（纯函数、零 IO）
 import { requiredFactors } from './login-email-code.js'; // #1214 片 1c：管理台写侧前置闸复用登录同源的合取判据（纯函数，无环）
+import {
+  DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, parsePageNumber, parsePageSize, paginationOf,
+} from './pagination.js'; // #1213：页码式分页 helpers（共享一份口径，见 pagination.js 头注释）
 
 // issue #1219 片 3a-2（C-2）：把「一组开关 + 邮箱事实」⇒「**有效因素集合**」收敛成一个本地小函数
 // （内部就是登录侧那个纯函数 `requiredFactors`，不另写一份判据）。策略版本号 bump 的判据从「三个开关
@@ -315,43 +318,12 @@ function escapeLikePattern(value) {
   return String(value).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
-/** `listUsers` 的每页条数默认值与上限（issue #1213；口径同 `docs/api/portal.md` §1.3 页码式：默认 10、上限 100）。 */
-export const LIST_USERS_DEFAULT_PAGE_SIZE = 10;
-export const LIST_USERS_MAX_PAGE_SIZE = 100;
-
-/**
- * 页码式分页的 `page` 解析（issue #1213 / `docs/api/portal.md` §1.3）：
- * 从 1 开始；非数字 / 非有限 / <1 ⇒ 回落 1。小数向下取整（`2.7` ⇒ 2）。
- */
-export function parsePageNumber(value) {
-  const n = Math.floor(Number(value));
-  return (!Number.isFinite(n) || n < 1) ? 1 : n;
-}
-
-/**
- * 页码式分页的 `page_size` 解析（§1.3）：缺省 / 非法（非数字、<1）⇒ 默认值；超上限 ⇒ 夹到上限。
- * ⚠ 不用 `Math.max(1, …)`：那会把 `page_size=-1` 夹成 1（请求方给了越界值却拿到「每页一条」）。
- */
-export function parsePageSize(value, { defaultSize = LIST_USERS_DEFAULT_PAGE_SIZE, maxSize = LIST_USERS_MAX_PAGE_SIZE } = {}) {
-  const n = Math.floor(Number(value));
-  if (!Number.isFinite(n) || n < 1) return defaultSize;
-  return Math.min(n, maxSize);
-}
-
-/**
- * 通用分页 DTO（§1.3 页码式）：`{ page, page_size, total, total_pages }`。
- * `total_pages = ceil(total / page_size)`（`total === 0` ⇒ 0）；`page` 原样回显**生效值**
- *（越界页不夹回来——调用方要能看出自己要的页超了范围）。
- */
-export function paginationOf({ page, pageSize, total }) {
-  const safeTotal = Number(total) || 0;
-  return {
-    page,
-    page_size: pageSize,
-    total: safeTotal,
-    total_pages: safeTotal === 0 ? 0 : Math.ceil(safeTotal / pageSize),
-  };
-}
+/** `listUsers` 的每页条数默认值与上限（issue #1213；口径同 `docs/api/portal.md` §1.3 页码式）。
+ *  helpers 已搬到 `pagination.js`（`admin.js` 仍 re-export 同名/同值，旧 import 路径不破）。 */
+export const LIST_USERS_DEFAULT_PAGE_SIZE = DEFAULT_PAGE_SIZE;
+export const LIST_USERS_MAX_PAGE_SIZE = MAX_PAGE_SIZE;
+// 共享分页 helpers（issue #1213，§1.3）：实现见 `pagination.js`；这里 re-export 保持旧 import 路径可用。
+export { parsePageNumber, parsePageSize, paginationOf };
 
 /**
  * 用户列表（无**秘密**字段：无 password_hash / totp_secret；email 是管理员可维护的运维信息，已在 DTO 里）。
@@ -391,6 +363,12 @@ export async function listUsers(pool, { q = null, page = 1, page_size = LIST_USE
     [...params],
   );
   const total = Number(countResult.rows?.[0]?.total ?? 0);
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0）不跑主查询：极大 `page` 的 OFFSET 会超出 PostgreSQL 可表示范围报 DB 错；
+  // items 为空也无需跑漂移体检（漂移是按主查询行回填的）。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination };
+  }
   params.push(safePageSize, (safePage - 1) * safePageSize);
   const limitParam = `$${params.length - 1}`;
   const offsetParam = `$${params.length}`;
@@ -430,7 +408,7 @@ export async function listUsers(pool, { q = null, page = 1, page_size = LIST_USE
       const reasons = drift.get(row.id) ?? [];
       return safeUser({ ...row, fde_name_drift: { ok: reasons.length === 0, reasons } });
     }),
-    pagination: paginationOf({ page: safePage, pageSize: safePageSize, total }),
+    pagination,
   };
 }
 

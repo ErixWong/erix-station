@@ -101,7 +101,10 @@ class AdminFlagPool extends FakePool {
       return { rows: [{ ...this.#returning(sql, user), totp_enabled: true, last_login_at: null }] };
     }
 
-    // listUsers
+    // listUsers（页码式， #1213）：COUNT 先于主查询；不认 COUNT 就会因 total=0 跳过主查询而假红。
+    if (/SELECT COUNT\(\*\)::int AS total/.test(sql) && sql.includes('FROM users') && !sql.includes('LEFT JOIN')) {
+      return { rows: [{ total: this.users.length }] };
+    }
     if (sql.includes('FROM users') && sql.includes('LEFT JOIN')) {
       return {
         rows: this.users.map((u) => ({

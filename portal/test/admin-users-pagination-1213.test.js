@@ -45,7 +45,11 @@ class UsersPool {
     const qm = text.match(/users\.login ILIKE \$(\d+)/);
     if (qm) {
       const like = String(params[Number(qm[1]) - 1]);
-      const kw = like.replace(/^%/, '').replace(/%$/, '').toLowerCase();
+      // 与 SQL 的 `ESCAPE '\'` 同义：先剥掉首尾的通配 `%`，再把 `\<c>` 还原成字面 `<c>`。
+      // （不还原的话，带 `%` / `_` 的搜索词永远匹配不到任何行，fake 就失去了区分能力。）
+      let kw = like.replace(/^%/, '').replace(/%$/, '');
+      if (/ESCAPE '\\'/.test(text)) kw = kw.replace(/\\([\\%_])/g, (_, c) => c);
+      kw = kw.toLowerCase();
       rows = rows.filter((r) => [r.login, r.display_name, r.fde_name]
         .some((v) => typeof v === 'string' && v.toLowerCase().includes(kw)));
     }
@@ -164,6 +168,29 @@ test('#1213 listUsers：越界页（page > total_pages）⇒ 空 items + 真实�
   assert.deepEqual(none.pagination, { page: 2, page_size: 10, total: 0, total_pages: 0 });
 });
 
+test('#1213 listUsers：超大 page（1e15）⇒ 空 items + 真实元数据，且不跑主查询（只发 COUNT）', async () => {
+  const pool = new UsersPool(makeUsers(11));
+  const res = await listUsers(pool, { page: 1000000000000000, page_size: 10 });
+  assert.deepEqual(res.items, []);
+  assert.deepEqual(res.pagination, { page: 1000000000000000, page_size: 10, total: 11, total_pages: 2 });
+  assert.deepEqual(
+    pool.statements.map((s) => (/SELECT COUNT\(\*\)::int AS total/.test(s.sql) ? 'count' : 'main')),
+    ['count'],
+    '极大 page 不得发主查询（OFFSET 会超出 PostgreSQL 可表示范围而报 DB 错）',
+  );
+
+  // total = 0 且 page = 1 ⇒ 同样不跑主查询（返回空 + total_pages: 0）。
+  const emptyPool = new UsersPool([]);
+  const empty = await listUsers(emptyPool, { page: 1, page_size: 10 });
+  assert.deepEqual(empty.items, []);
+  assert.deepEqual(empty.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
+  assert.deepEqual(
+    emptyPool.statements.map((s) => (/SELECT COUNT\(\*\)::int AS total/.test(s.sql) ? 'count' : 'main')),
+    ['count'],
+    'total=0 不得再跑主查询（白扫）',
+  );
+});
+
 test('#1213 listUsers：page_size 缺省 10、上限 100、非法回落 10；page 缺省 1、非法回落 1', async () => {
   const pool = new UsersPool(makeUsers(150));
 
@@ -228,9 +255,12 @@ test('#1213 listUsers：q 对 login/display_name/fde_name 做大小写无关子�
   assert.ok(withQ.length >= 4, 'q 必须进 SQL 的 ILIKE 谓词');
   assert.deepEqual(withQ[0].params[0], '%ALICE%');
   // 筛选后的翻页也必须带上 q（第 2 页不能丢掉搜索词）。
-  await listUsers(pool, { q: 'alice', page: 2, page_size: 1 });
+  // ⚠ q='a' 命中 3 条 ⇒ 第 2 页真实存在（主查询会跑；越界页现在不再发主查询）。
+  const flip = await listUsers(pool, { q: 'a', page: 2, page_size: 1 });
+  assert.equal(flip.pagination.total, 3);
   const last = pool.statements.filter((s) => /ORDER BY users\.created_at/.test(s.sql)).at(-1);
-  assert.equal(last.params[0], '%alice%', '翻页请求必须继续带 q 的谓词参数');
+  assert.equal(last.params[0], '%a%', '翻页请求必须继续带 q 的谓词参数');
+  assert.equal(last.params.at(-1), 1, 'OFFSET = (page - 1) * page_size = 1');
 });
 
 test('#1213 listUsers：SQL 形状钉死（全序 ORDER BY / LIMIT+OFFSET 参数值 / COUNT 与主查询同 WHERE）', async () => {
@@ -277,8 +307,16 @@ test('#1213 listUsers：SQL 形状钉死（全序 ORDER BY / LIMIT+OFFSET 参数
 });
 
 test('#1213 listUsers：q 的 LIKE 通配符按字面转义（ESCAPE）+ 超长 100 字符 ⇒ 400', async () => {
-  const pool = new UsersPool(makeUsers(3));
-  await listUsers(pool, { q: '50%_a\\b' });
+  const literal = '50%_a\\b';
+  const pool = new UsersPool([
+    { id: mkId(1), login: literal, display_name: 'pct', fde_name: 'seat-a', created_at: mkAt(1) },
+    { id: mkId(2), login: 'other', display_name: 'Other', fde_name: 'seat-b', created_at: mkAt(2) },
+    { id: mkId(3), login: '50xxa-b', display_name: 'nope', fde_name: 'seat-c', created_at: mkAt(3) },
+  ]);
+  const hit = await listUsers(pool, { q: literal });
+  assert.deepEqual(hit.items.map((x) => x.login), [literal],
+    '`%` / `_` / `\\` 必须按字面匹配（当通配就会多命中 50xxa-b）');
+  assert.equal(hit.pagination.total, 1, 'total 也必须按字面计数');
   const main = pool.statements.find((s) => /ORDER BY users\.created_at/.test(s.sql));
   assert.ok(main, '必须真跑过主查询');
   assert.match(main.sql, /ESCAPE '\\'/, 'ILIKE 必须带 ESCAPE 反斜杠（否则转义符不生效）');

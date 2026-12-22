@@ -131,8 +131,7 @@ class SeatPool extends FakePool {
       return { rows: row && (!activeOnly || row.status === 'active') ? [{ id: row.id }] : [] };
     }
 
-    if (/FROM\s+chat_sessions s\b/i.test(text) && /user_id = \$1/i.test(text)) { // listSessions
-      const limit = Number(params[params.length - 1]);
+    if (/FROM\s+chat_sessions s\b/i.test(text) && /user_id = \$1/i.test(text)) { // listSessions / listSessionsPaged
       let rows = this.chat.filter((c) => c.user_id === params[0]);
       if (/AND\s+status = 'active'/i.test(text)) rows = rows.filter((c) => c.status === 'active');
       const cwdM = / AND cwd = \$(\d+)/i.exec(text);
@@ -152,6 +151,13 @@ class SeatPool extends FakePool {
       rows.sort((a, b) => (String(b.updated_at) < String(a.updated_at) ? -1
         : String(b.updated_at) > String(a.updated_at) ? 1
           : String(b.id) < String(a.id) ? -1 : 1));
+      // 页码式（#1213）：同 WHERE 的 COUNT(*) 只回一行总数。
+      if (/SELECT COUNT\(\*\)::int AS total/i.test(text)) return { rows: [{ total: rows.length }] };
+      // OFFSET 先跳、再 LIMIT（页码式的 `LIMIT $n OFFSET $m`）；游标式只有 LIMIT。
+      const offM = /OFFSET \$(\d+)/i.exec(text);
+      if (offM) rows = rows.slice(Number(params[Number(offM[1]) - 1]));
+      const limitM = /LIMIT \$(\d+)/i.exec(text);
+      const limit = limitM ? Number(params[Number(limitM[1]) - 1]) : Number(params[params.length - 1]);
       return {
         rows: rows.slice(0, limit).map((c) => projectCols(text, c, {
           active_run_id: null, message_count: this.messageCount,

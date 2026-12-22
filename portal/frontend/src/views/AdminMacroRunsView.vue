@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 管理台 · 宏执行历史（issue #529，事件平台 W6；契约 `10` 篇 §3.3）。
 //
-// 后端形状（`portal/src/macro-routes.js`，已合并在 main，本单不改）：
-//   GET /api/admin/macro-runs?…&cursor&limit  → { items: [toAdminRunItem], nextCursor }
+// 后端形状（`portal/src/macro-routes.js`，issue #1213 已改为**页码式**）：
+//   GET /api/admin/macro-runs?…&page&page_size → { items: [toAdminRunItem], pagination }
 //   GET /api/admin/macro-runs/summary?…        → { triggered, done, skipped, failed, byVerdict, usage:null }
 // 三个最容易做错的口径，都在这里钉死：
 //   ① **「跳过」单独成列**，不并进「完成」——跳过率高说明参数配错，视觉上却像正常。
@@ -19,8 +19,11 @@ import { api } from '../api';
 import { VERDICT } from '@shared/macro-kinds';
 import { formatClock, statusMessageKey, verdictMessageKey } from '../lib/macroView';
 import MacroRunFilter, { type MacroRunFilters } from '../components/MacroRunFilter.vue';
+import Pagination from '../components/Pagination.vue';
+import type { PaginationMeta } from '../lib/pagination';
 
-const PAGE_LIMIT = 50;
+/** 每页条数缺省（#1213 §1.3：十进一页）。 */
+const PAGE_SIZE_DEFAULT = 10;
 
 /** 后端 `toAdminRunItem` 的行形状（⚠ 无 session 两列）。 */
 interface AdminRunItem {
@@ -59,10 +62,14 @@ const emptyFilters = (): MacroRunFilters => ({
 
 const filters = ref<MacroRunFilters>(emptyFilters());
 const items = ref<AdminRunItem[]>([]);
-const nextCursor = ref<string | null>(null);
 const summary = ref<AdminSummary | null>(null);
 const loading = ref(false);
 const error = ref<string | null>(null);
+/** 页码式分页状态（#1213）：1-based 当前页 / 每页条数 / 后端给的 total 与 total_pages。 */
+const page = ref(1);
+const pageSize = ref(PAGE_SIZE_DEFAULT);
+const total = ref(0);
+const totalPages = ref(0);
 
 /** 模板 id → { name, deleted }：来自 `includeDeleted` 的模板表，用于「（已删除）」标记与名字兜底。 */
 const templates = ref<Array<{ id: string; name: string }>>([]);
@@ -75,7 +82,7 @@ function toIso(local: string): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-function buildQuery(cursor: string | null): URLSearchParams {
+function buildQuery(withPage: boolean): URLSearchParams {
   const q = new URLSearchParams();
   const f = filters.value;
   if (f.templateId) q.set('templateId', f.templateId);
@@ -86,51 +93,94 @@ function buildQuery(cursor: string | null): URLSearchParams {
   if (from) q.set('from', from);
   const to = toIso(f.to);
   if (to) q.set('to', to);
-  if (cursor) q.set('cursor', cursor);
-  q.set('limit', String(PAGE_LIMIT));
+  if (withPage) {
+    q.set('page', String(page.value));
+    q.set('page_size', String(pageSize.value));
+  }
   return q;
 }
 
-async function loadList(cursor: string | null): Promise<void> {
-  const res = await api<{ items: AdminRunItem[]; nextCursor: string | null }>(
-    `/api/admin/macro-runs?${buildQuery(cursor).toString()}`,
+/** 请求序号：只有最新一次列表请求的响应能落地（翻页/改筛选交错时不串味）。 */
+let listSeq = 0;
+/** 汇总也有自己的代次：页码变化只重拉列表，不该把在飞的汇总结果作废。 */
+let summarySeq = 0;
+
+const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** 拉列表并落地：**代次已被取代就什么都不写**（items / 页码 / 错误都不写）。 */
+async function loadList(seq: number): Promise<void> {
+  const wantPage = page.value;
+  const wantSize = pageSize.value;
+  const res = await api<{ items: AdminRunItem[]; pagination?: Partial<PaginationMeta> }>(
+    `/api/admin/macro-runs?${buildQuery(true).toString()}`,
   );
-  items.value = cursor ? [...items.value, ...res.items] : res.items;
-  nextCursor.value = res.nextCursor;
+  if (seq !== listSeq) return;
+  items.value = res.items ?? [];
+  const p = res.pagination ?? {};
+  const safeTotal = Number.isFinite(Number(p.total)) && Number(p.total) >= 0
+    ? Number(p.total) : items.value.length;
+  page.value = Number.isFinite(Number(p.page)) && Number(p.page) >= 1 ? Number(p.page) : wantPage;
+  pageSize.value = Number.isFinite(Number(p.page_size)) && Number(p.page_size) >= 1
+    ? Number(p.page_size) : wantSize;
+  total.value = safeTotal;
+  totalPages.value = Number.isFinite(Number(p.total_pages))
+    ? Number(p.total_pages) : Math.ceil(safeTotal / pageSize.value);
 }
 
-async function loadSummary(): Promise<void> {
-  // summary 与 list 共用同一份筛选（后端 `adminRunsFilters` 就是同一谓词），但**不带游标**。
-  const q = buildQuery(null);
-  q.delete('limit');
-  summary.value = await api<AdminSummary>(`/api/admin/macro-runs/summary?${q.toString()}`);
+/** 只重拉列表（翻页 / 切条数走这里）：错误与 `loading` 收尾也按代次判定。
+ *  旧请求被新请求取代后**不得**写 `error`，也不得清 `loading`（否则新请求还在飞，页码条就被提前启用）。 */
+async function runList(): Promise<void> {
+  const seq = ++listSeq;
+  loading.value = true;
+  error.value = null;
+  try {
+    await loadList(seq);
+  } catch (e) {
+    if (seq === listSeq) error.value = errorText(e);
+  } finally {
+    if (seq === listSeq) loading.value = false;
+  }
 }
 
+async function loadSummary(seq: number): Promise<void> {
+  // summary 与 list 共用同一份筛选（后端 `adminRunsFilters` 就是同一谓词），但**不带分页参数**。
+  const q = buildQuery(false);
+  const res = await api<AdminSummary>(`/api/admin/macro-runs/summary?${q.toString()}`);
+  if (seq !== summarySeq) return;
+  summary.value = res;
+}
+
+/** 重拉当前页列表 + 汇总（数据变了就交，页码由调用方先归 1）。
+ *  两边的**错误**与 `loading` 收尾同样按代次判定（被取代的旧请求不得污染页面）。 */
 async function refresh(): Promise<void> {
+  const seq = ++listSeq;
+  const sumSeq = ++summarySeq;
   loading.value = true;
   error.value = null;
   try {
     // 顺序无关，但要**同时**刷新列表与汇总——判据③「筛选后汇总跟着变」的实现点就在这里：
     // 把 loadSummary 从这条链里摘掉，汇总就停在旧筛选上，与列表对不上（反向自证③ 打的就是这行）。
-    await Promise.all([loadList(null), loadSummary()]);
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    await Promise.all([
+      loadList(seq).catch((e) => { if (seq === listSeq) error.value = errorText(e); }),
+      loadSummary(sumSeq).catch((e) => { if (sumSeq === summarySeq) error.value = errorText(e); }),
+    ]);
   } finally {
-    loading.value = false;
+    if (seq === listSeq) loading.value = false;
   }
 }
 
-async function loadMore(): Promise<void> {
-  if (!nextCursor.value) return;
-  loading.value = true;
-  error.value = null;
-  try {
-    await loadList(nextCursor.value);
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
-  } finally {
-    loading.value = false;
-  }
+/** 翻页：只重拉列表（汇总跟着筛选变，与页码无关）。 */
+function onPageChange(next: number): void {
+  if (next === page.value) return; // 切条数时配对发来的 `update:page`(1) 并不需要再发一次请求
+  page.value = next;
+  void runList();
+}
+
+/** 切每页条数：页码归 1，重拉列表（汇总与页码无关，不动）。 */
+function onPageSizeChange(next: number): void {
+  pageSize.value = next;
+  page.value = 1;
+  void runList();
 }
 
 /** 模板名 + 「（已删除）」后缀（软删模板从 `deletedIds` 判定；名字优先用模板表现值）。 */
@@ -165,19 +215,45 @@ function ratioValue(verdict: string): string {
   });
 }
 
-onMounted(async () => {
-  try {
-    const list = await api<{ items: AdminTemplate[] }>('/api/admin/macro-templates?includeDeleted=true');
-    templates.value = list.items.map((x) => ({ id: x.id, name: x.name }));
-    deletedIds.value = new Set(list.items.filter((x) => x.deleted_at != null).map((x) => x.id));
-  } catch {
-    /* 模板表拿不到只影响「（已删除）」标记，不阻塞流水加载 */
+/** 模板每页条数（后端上限 100）与翻页上限（游标脱缰时的保护）。 */
+const TEMPLATE_PAGE_SIZE = 100;
+const TEMPLATE_MAX_PAGES = 50;
+
+/**
+ * 把模板表拉**全**（含已软删）：`/api/admin/macro-templates` 是页码式（#1213），
+ * 一页最多 100 条 ⇒ 必须按 `pagination.total_pages` 翻页拉齐，否则第 101 个之后的模板
+ * 既不进筛选下拉、也不进「（已删除）」标记集合。
+ * 某一页失败就收手（已拿到的页照用）——模板表拿不到只影响标记，不阻塞流水加载。
+ */
+async function loadTemplates(): Promise<void> {
+  const all: AdminTemplate[] = [];
+  let totalPages = 1;
+  for (let pageNo = 1; pageNo <= totalPages && pageNo <= TEMPLATE_MAX_PAGES; pageNo += 1) {
+    let res: { items: AdminTemplate[]; pagination?: Partial<PaginationMeta> };
+    try {
+      res = await api<{ items: AdminTemplate[]; pagination?: Partial<PaginationMeta> }>(
+        `/api/admin/macro-templates?${new URLSearchParams({
+          includeDeleted: 'true', page: String(pageNo), page_size: String(TEMPLATE_PAGE_SIZE),
+        }).toString()}`,
+      );
+    } catch {
+      break; // 只影响「（已删除）」标记，不阻塞流水
+    }
+    all.push(...(res.items ?? []));
+    const tp = Number(res.pagination?.total_pages);
+    totalPages = Number.isFinite(tp) && tp >= 0 ? tp : 1;
   }
+  templates.value = all.map((x) => ({ id: x.id, name: x.name }));
+  deletedIds.value = new Set(all.filter((x) => x.deleted_at != null).map((x) => x.id));
+}
+
+onMounted(async () => {
+  await loadTemplates();
   await refresh();
 });
 
-// 判据③：筛选一变就重取列表 + 汇总。deep watch 是因为 filters 是嵌套对象（此处为平铺但保持一致写法）。
-watch(filters, () => { void refresh(); }, { deep: true });
+// 判据③：筛选一变就**页码归 1** 并重取列表 + 汇总（deep watch 因为 filters 是嵌套对象）。
+watch(filters, () => { page.value = 1; void refresh(); }, { deep: true });
 </script>
 
 <template>
@@ -274,17 +350,17 @@ watch(filters, () => { void refresh(); }, { deep: true });
       </tbody>
     </table>
 
-    <div class="flex items-center gap-3">
-      <button
-        v-if="nextCursor"
-        type="button"
-        data-test="macro-runs-more"
-        class="rounded border border-black/15 px-2 py-1 text-xs hover:bg-black/5"
-        @click="loadMore"
-      >{{ t('admin.macroRuns.loadMore') }}</button>
-      <span v-else-if="items.length" data-test="macro-runs-no-more" class="text-xs text-black/50">
-        {{ t('admin.macroRuns.noMore') }}
-      </span>
-    </div>
+    <!-- 页码条（#1213）：`total > 0` 才显示；越界页（items 空而 total 真）也保留页码条。 -->
+    <Pagination
+      v-if="!error && total > 0"
+      :page="page"
+      :page_size="pageSize"
+      :total="total"
+      :total_pages="totalPages"
+      :loading="loading"
+      data-test="macro-runs-pagination"
+      @update:page="onPageChange"
+      @update:page-size="onPageSizeChange"
+    />
   </section>
 </template>

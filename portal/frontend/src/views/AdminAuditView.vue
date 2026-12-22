@@ -2,11 +2,12 @@
 // 审计日志 · 管理台 tab（issue #964 读取面 + #986 片 B 读面增强，后端 `GET /api/admin/audit`）。
 //
 // 这一页是**只读**的。口径（#986 片 B 收敛后）：
-//   ① 分页走后端 keyset：`加载更多` 带上一页 `next_before` 再发一次请求；不满页时后端给 `null` ⇒ 按钮隐藏。
-//   ② 筛选**全部服务端**（action 下拉 + actor/target 输入 + from/to）：改任一项 ⇒ 清游标、从第一页重拉。
+//   ① 分页走**页码式**（#1213 §1.3）：`?page=&page_size=` ⇒ `{ items, pagination }`；底部页码条走通用 `Pagination.vue`。
+//      旧 keyset「加载更多」（`next_before`/`before`）已退役。
+//   ② 筛选**全部服务端**（action 下拉 + actor/target 输入 + from/to）：改任一项 ⇒ **页码归 1** 重拉。
 //      输入类 300ms debounce；下拉/时间区间立即重拉。**不再有客户端前缀过滤**（一份真相）。
-//      debounce 窗口内**旧请求与旧游标立即作废**（序号 +1、`next_before` 清空、列表清空并置 loading）：
-//      否则旧响应晚到会覆盖新结果，且「加载更多」会把**新筛选 + 旧游标**拼在一起（评审 `cp-26120106` 必修 2）。
+//      debounce 窗口内**旧请求立即作废**（序号 +1、列表清空并置 loading）：
+//      否则旧响应晚到会覆盖新结果（评审 `cp-26120106` 必修 2）。
 //   ②' 动作/字段的展示元数据来自 `GET /api/admin/audit/actions`（registry 只读投影、零审计）：
 //      动作列主显示 `t(labelKey)`、次要小字保留原动作名（可 grep）；映射里没有的动作回落显示原动作名（不报错、不吞行）。
 //   ③ `details` 按 registry 的 `fields` 顺序渲染成 key-value 小表；`fields` 里没有的键仍原样列在末尾（不丢信息）。
@@ -15,7 +16,8 @@
 import { onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api, ApiError } from '../api';
-import LoadMore from '../components/LoadMore.vue';
+import Pagination from '../components/Pagination.vue';
+import type { PaginationMeta } from '../lib/pagination';
 
 const { t, te } = useI18n();
 
@@ -39,15 +41,19 @@ interface AuditActionMeta {
 
 const AUDIT_PATH = '/api/admin/audit';
 const AUDIT_ACTIONS_PATH = '/api/admin/audit/actions';
-/** 每页条数；与后端默认同量级，翻页体验与 50 一致。 */
-const PAGE_LIMIT = 50;
+/** 每页条数缺省；与后端 §1.3 口径一致（十进一页）。 */
+const PAGE_SIZE_DEFAULT = 10;
 /** 输入类筛选改动的 debounce（毫秒）：连打不逐字发请求。 */
 const FILTER_DEBOUNCE_MS = 300;
 
 const items = ref<AuditItem[]>([]);
-const nextBefore = ref<string | null>(null);
 const loading = ref(false);
 const loadError = ref<string | null>(null);
+/** 页码式分页状态（#1213）：当前页 1-based / 每页条数 / 后端给的 total 与 total_pages。 */
+const page = ref(1);
+const pageSize = ref(PAGE_SIZE_DEFAULT);
+const total = ref(0);
+const totalPages = ref(0);
 /** 已展开 `details` 的行 id 集合（点行切换）。 */
 const expanded = ref<Set<string>>(new Set());
 
@@ -109,23 +115,37 @@ function filterParams(): URLSearchParams {
   return qs;
 }
 
-function auditUrl(before: string | null): string {
+function auditUrl(toPage: number, size: number): string {
   const qs = filterParams();
-  qs.set('limit', String(PAGE_LIMIT));
-  if (before !== null) qs.set('before', before);
+  qs.set('page', String(toPage));
+  qs.set('page_size', String(size));
   return `${AUDIT_PATH}?${qs.toString()}`;
 }
 
-/** 导出 URL：当前筛选 + `format=csv`（不带 limit / before：导的是「当前筛选全量」，上限与截断由后端负责）。 */
+/** 响应里的 `pagination` 写回（缺键/旧后端 ⇒ 用本地兜底算，不留 0 页）。 */
+function applyPagination(raw: unknown, toPage: number, size: number, itemCount: number): void {
+  const p = (raw ?? {}) as Partial<PaginationMeta>;
+  const t = Number(p.total);
+  const safeTotal = Number.isFinite(t) && t >= 0 ? t : itemCount;
+  page.value = Number.isFinite(Number(p.page)) && Number(p.page) >= 1 ? Number(p.page) : toPage;
+  pageSize.value = Number.isFinite(Number(p.page_size)) && Number(p.page_size) >= 1 ? Number(p.page_size) : size;
+  total.value = safeTotal;
+  totalPages.value = Number.isFinite(Number(p.total_pages))
+    ? Number(p.total_pages)
+    : Math.ceil(safeTotal / pageSize.value);
+}
+
+/** 导出 URL：当前筛选 + `format=csv`（不带分页参数：导的是「当前筛选全量」，上限与截断由后端负责）。 */
 function exportUrl(): string {
   const qs = filterParams();
   qs.set('format', 'csv');
   return `${AUDIT_PATH}?${qs.toString()}`;
 }
 
-/** 时间/下拉变化 ⇒ 数据集变了：游标归零、从第一页重拉（立即，无需 debounce）。 */
+/** 时间/下拉变化 ⇒ 数据集变了：**页码归 1** 后立即重拉（无需 debounce）。 */
 function onRangeChange(): void {
-  void load(false);
+  page.value = 1;
+  void load();
 }
 
 /** 输入类筛选的 debounce 重拉：**请求**等 debounce，**作废**不等（见 `invalidateInFlight`）。 */
@@ -136,54 +156,50 @@ function scheduleReload(): void {
   invalidateInFlight();
   reloadTimer = setTimeout(() => {
     reloadTimer = null;
-    void load(false);
+    page.value = 1;
+    void load();
   }, FILTER_DEBOUNCE_MS);
 }
 
 /**
- * 请求序号：只有**最新一次**请求的响应能落地。连续改筛选时（选完起始再选结束）
- * 两个请求同时在飞，先发的那条可能后到——它的 `items`/`next_before` 属于旧筛选，
+ * 请求序号：只有**最新一次**请求的响应能落地。连续改筛选/翻页时两个请求同时在飞，
+ * 先发的那条可能后到——它的 `items`/`pagination` 属于旧筛选或旧页，
  * 一旦写进去，页面就会拿旧筛选的行配上新区间的筛选（评审 `cp-2611302045` major）。
  */
 let loadSeq = 0;
 
 /**
- * **立即**作废在飞请求与旧游标（debounce 窗口里也要生效）——评审 `cp-26120106` 必修 2。
- * 只设定时器不作废会有两条串味路径：
- *   ① 旧筛选的请求还在飞，它**后到**就会把旧行/旧 `next_before` 写进新数据集
- *      （靠递增 `loadSeq` 挡住：旧请求回来时 `seq !== loadSeq` ⇒ 直接丢弃）；
- *   ② 窗口里旧游标还在、「加载更多」还可点 ⇒ 用户一点就把**新筛选 + 旧游标**拼起来
- *      追加到旧结果尾部（筛选变了，旧游标是旧数据集的第 N 页，语义不成立）。
- * 所以输入变化这一刻就做三件事：递增序号、清游标（按钮 `v-if="nextBefore !== null"` 随之消失，
- * `loadMore()` 也因游标为空而空转）、清列表并置 loading；请求本身仍等 debounce 到点才发。
+ * **立即**作废在飞请求（debounce 窗口里也要生效）——评审 `cp-26120106` 必修 2。
+ * 只设定时器不作废会有串味路径：旧筛选的请求还在飞，它**后到**就会把旧行写进新数据集。
+ * 递增序号（旧请求回来时 `seq !== loadSeq` ⇒ 直接丢弃）、清列表并置 loading；
+ * 请求本身仍等 debounce 到点才发。
  */
 function invalidateInFlight(): void {
   loadSeq += 1;
-  nextBefore.value = null;
   items.value = [];
   loadError.value = null;
+  // 数据集已变：旧 total 不属新数据集 ⇒ 页码条一并消失（否则旧页数会残在页脚上）。
+  total.value = 0;
+  totalPages.value = 0;
   loading.value = true;
 }
 
-/** 拉一页。`append=true` 时接到已有列表尾部（加载更多）。 */
-async function load(append = false): Promise<void> {
+/** 拉当前页（`page` / `pageSize` 就是本次请求要带的值）。 */
+async function load(): Promise<void> {
   const seq = ++loadSeq;
+  const wantPage = page.value;
+  const wantSize = pageSize.value;
   loading.value = true;
   loadError.value = null;
-  // 换数据集（非追加）时先作废旧游标：否则请求失败后残留的旧 `next_before`
-  // 会让「加载更多」把**旧筛选**的游标带进新筛选。
-  if (!append) nextBefore.value = null;
   try {
-    const body = await api<{ items?: unknown; next_before?: unknown }>(
-      auditUrl(append ? nextBefore.value : null),
-    );
+    const body = await api<{ items?: unknown; pagination?: unknown }>(auditUrl(wantPage, wantSize));
     if (seq !== loadSeq) return;
-    const page = normalizeItems(body);
-    items.value = append ? [...items.value, ...page] : page;
-    nextBefore.value = typeof body?.next_before === 'string' ? body.next_before : null;
+    const pageItems = normalizeItems(body);
+    items.value = pageItems;
+    applyPagination(body?.pagination, wantPage, wantSize, pageItems.length);
   } catch (e) {
     if (seq !== loadSeq) return;
-    if (!append) items.value = [];
+    items.value = [];
     loadError.value = errorText(e);
   } finally {
     if (seq === loadSeq) loading.value = false;
@@ -277,9 +293,23 @@ function actorText(actor: string | null): string {
   return actor === null ? '—' : actor;
 }
 
-function loadMore(): void {
-  if (nextBefore.value === null) return;
-  void load(true);
+/** 翻页：页码变化后重拉（当前筛选不变）。 */
+function onPageChange(next: number): void {
+  // 切每页条数时组件会同发 `update:page`(1)：页码已经归 1 了，不能再发一次重复请求。
+  if (next === page.value) return;
+  page.value = next;
+  void load();
+}
+
+/** 切每页条数：页码归 1（配对的那个 `update:page`(1) 被上面吞掉）。 */
+function onPageSizeChange(next: number): void {
+  if (reloadTimer !== null) {
+    clearTimeout(reloadTimer);
+    reloadTimer = null;
+  }
+  pageSize.value = next;
+  page.value = 1;
+  void load();
 }
 
 /**
@@ -432,16 +462,18 @@ function exportCsv(): void {
       </tbody>
     </table>
 
-    <!-- issue #1213 第一片：抽出通用「加载更多」页脚组件（本页的 data-test 与行为不变）。
-         `hasMore` 由 next_before 非 null 且无错决定；按钮文案仍走本页自己的 i18n 键。 -->
-    <LoadMore
-      v-if="!loadError"
-      :has-more="nextBefore !== null"
+    <!-- 页码条（#1213）：`total > 0` 才显示；越界页（items 空而 total 真）也保留页码条，
+         否则管理员翻过头就无路可退。 -->
+    <Pagination
+      v-if="!loadError && total > 0"
+      :page="page"
+      :page_size="pageSize"
+      :total="total"
+      :total_pages="totalPages"
       :loading="loading"
-      :label="t('admin.audit.loadMore')"
-      data-test="audit-load-more"
-      class="rounded border px-3 py-1 text-sm"
-      @load-more="loadMore"
+      data-test="audit-pagination"
+      @update:page="onPageChange"
+      @update:page-size="onPageSizeChange"
     />
   </section>
 </template>

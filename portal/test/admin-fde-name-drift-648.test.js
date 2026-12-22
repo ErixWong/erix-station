@@ -62,6 +62,10 @@ class DriftPool {
     this.statements.push({ sql: text, params });
 
     // listUsers 主查询（带 ORDER BY users.created_at）——漂移体检的 join 查询没有这段 ORDER BY，不会误命中。
+    // 页码式 COUNT（#1213）：total=0 时产品不再跑主查询（越界页不 GET）；fake 不认 COUNT 就会假红。
+    if (/SELECT COUNT\(\*\)::int AS total/.test(text) && /FROM users/.test(text)) {
+      return { rows: [{ total: this.users.length }] };
+    }
     if (/FROM users/.test(text) && /ORDER BY users\.created_at/.test(text)) {
       return { rows: this.users.map(baseRow) };
     }

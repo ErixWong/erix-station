@@ -185,6 +185,10 @@ class AdminPolicyPool extends FakePool {
     }
 
     // ---- listUsers ----
+    // 页码式 COUNT（#1213）：total=0 时产品不跑主查询（越界页不拉），fake 不认 COUNT 就会假红。
+    if (/SELECT COUNT\(\*\)::int AS total/.test(sql) && sql.includes('FROM users') && !sql.includes('LEFT JOIN')) {
+      return { rows: [{ total: this.users.length }] };
+    }
     if (sql.includes('FROM users') && sql.includes('LEFT JOIN')) {
       return {
         rows: this.users.map((u) => ({

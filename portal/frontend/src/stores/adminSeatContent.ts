@@ -9,6 +9,7 @@
 import { defineStore } from 'pinia';
 import { api } from '../api';
 import type { FoldedInfo, ProjectedToolCall, QueuedSnapshot } from './workbench';
+import type { PaginationMeta } from '../lib/pagination';
 
 // ── DTO 类型（形状来源：portal/src/admin-seat-content.js + session-view.js）──
 
@@ -113,7 +114,8 @@ export interface SeatFoldedPayload {
 }
 
 interface DirsResponse { dirs: SeatDir[] }
-interface SessionsResponse { items: SeatSession[]; next_cursor: string | null }
+/** 会话列表响应：**页码式**（#1213，`GET /api/admin/fdes/:fdeName/sessions`） ⇒ `{items, pagination}`。 */
+interface SessionsResponse { items: SeatSession[]; pagination?: Partial<PaginationMeta> }
 interface UsersListResponse { items: Array<{ fde_name: string | null; login?: string }> }
 
 // ── URL 构造 ──
@@ -148,13 +150,13 @@ export function fileUrl(
   return `${base(fde)}/file${q}`;
 }
 
-/** 会话列表的一页请求参数（`limit` 由视图传 50；这里不复制后端默认值）。 */
+/** 会话列表的一页请求参数（#1213 页码式：`page` 从 1 开始，`pageSize` 缺省由调用方给）。 */
 export interface SessionQuery {
   cwd?: string;
   q?: string;
   includeArchived?: boolean;
-  cursor?: string | null;
-  limit?: number;
+  page?: number;
+  pageSize?: number;
 }
 
 export const useAdminSeatContentStore = defineStore('adminSeatContent', {
@@ -207,8 +209,8 @@ export const useAdminSeatContentStore = defineStore('adminSeatContent', {
       return await api<SessionsResponse>(`${base(fde)}/sessions${qs({
         cwd: query.cwd,
         q: query.q,
-        cursor: query.cursor,
-        limit: query.limit,
+        page: query.page,
+        page_size: query.pageSize,
         include_archived: archivedFlag(query.includeArchived),
       })}`);
     },

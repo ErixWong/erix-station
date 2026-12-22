@@ -152,14 +152,14 @@
 | 宏（会话面） | `DELETE /api/sessions/:id/macro-assignments/:assignmentId` | 取消会话订阅：有执行账 ⇒ 只停用，无账 ⇒ 物理删（§4.24.9，#526）|
 | 宏（执行账） | `GET /api/sessions/:id/macro-runs` | 会话视角的宏执行账：`?criterion=&verdict=&limit=&cursor=` ⇒ `{items, nextCursor}`（§4.24.10，#526）|
 | 宏（执行账） | `GET /api/macro-runs` | **用户级跨会话**执行账（顶栏 chip，#614）：同形同参数，但出口再剥 `snapshot_id`/`worktree_path`/`verdict_raw`（§4.24.10）|
-| 宏（管理台） | `GET /api/admin/macro-templates` | 模板全量（含 `audience='admin'`、含 `enabled`）+ 每条 `subscriberCount`（只数**启用**订阅）；`?includeDeleted=true` 才带软删行（§4.24.11，#613）|
+| 宏（管理台） | `GET /api/admin/macro-templates` | 模板列表（含 `audience='admin'`、含 `enabled`）+ 每条 `subscriberCount`（只数**启用**订阅）；`?includeDeleted=true` 才带软删行；**页码式分页（#1213，§1.3）**：`?includeDeleted=&page=&page_size=` ⇒ `{items, pagination: {page, page_size, total, total_pages}}`（§4.24.11，#613）|
 | 宏（管理台） | `POST /api/admin/macro-templates` | 建模板：`{kind, name≤40, params, audience?, scope, enabled?}`；`kind`↔`scope` 必须配对，否则 `400`（§4.24.11）|
 | 宏（管理台） | `PATCH /api/admin/macro-templates/:id` | 改模板：白名单 `{name,params,audience,enabled}`；body 里出现 `kind`/`scope` **当场 `400`**（不静默丢弃，§4.24.11）|
 | 宏（管理台） | `DELETE /api/admin/macro-templates/:id` | 删模板**三分支**：零引用物理删 / 只有订阅连删订阅 / 有执行账或通知 ⇒ 只能软删（§4.24.11）|
-| 宏（管理台） | `GET /api/admin/macro-runs` | 全局执行账（keyset 倒序）：`?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=`；行内**不含** `sessionId`/`childSessionId`（§4.24.12）|
+| 宏（管理台） | `GET /api/admin/macro-runs` | 全局执行账（**页码式分页，#1213 §1.3**）：`?templateId=&status=&verdict=&userId=&from=&to=&page=&page_size=` ⇒ `{items, pagination: {page, page_size, total, total_pages}}`；行内**不含** `sessionId`/`childSessionId`（§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/:id` | 单条执行账详情（与列表行同形，同一个白名单；查无 ⇒ `404`，§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/summary` | 判决汇总（**跟着同一组筛选变**）：`{triggered, done, skipped, failed, byVerdict, usage}`；`byVerdict` 的分母是 `done`，不是 `triggered`（§4.24.12）|
-| 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964 + #986 片 B，§4.25/§4.25a：keyset `?before=&action=&actor=&target=&from=&to=&limit=&format=csv`；`action`/`target` 前缀匹配、`limit` 缺省 50 上限 200、非法回落默认；`format=csv` 导出当前筛选（上限 10000、超限带 `X-Audit-Truncated: 1`、防公式注入、导出记 `admin.audit_exported`）；管理员） |
+| 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964 + #986 片 B + #1213，§4.25/§4.25a：**页码式分页** `?page=&page_size=&action=&actor=&target=&from=&to=&format=csv`；`action`/`target` 前缀匹配、`page` 从 1 开始（非法 ⇒ 1）、`page_size` 缺省 10 上限 100、非法回落默认；响应 `{items, pagination: {page, page_size, total, total_pages}}`；`format=csv` 不看分页参数，导出当前筛选（上限 10000、超限带 `X-Audit-Truncated: 1`、防公式注入、导出记 `admin.audit_exported`）；管理员） |
 | 审计 | `GET /api/admin/audit/actions` | **审计动作 registry 只读投影**（#986 片 B，§4.25a：返回 `AUDIT_ACTIONS` 全量 `[{action,labelKey,severity,fields}]`；只读、**零审计**；管理员） |
 
 > LLM 管理这条线**其余**端点（`GET/PUT /api/admin/fdes/:name/llm`、
@@ -273,7 +273,8 @@
 - 响应：`{ "items": [...], "next_cursor": "<opaque|null>" }`（`next_cursor` 为 `null` 表示到底）
 
 集合没有固定上界、客户端按流消费时用这一套：`GET /api/files/tree`（`after/limit`）、管理台工位文件树、
-事件历史（`before/limit`）、管理台审计（`before/limit`）、macro runs（`cursor/limit`）、管理台会话列表（`cursor/limit`）。
+事件历史（`before/limit`），以及用户面的会话/宏列表（`GET /api/sessions`、`GET /api/macro-templates`、
+会话级与用户级 macro runs、通知）。
 
 #### 页码式（后台表格类列表）
 
@@ -303,8 +304,9 @@
 - 后端复用同一个分页辅助（`paginationOf({ page, pageSize, total })`）；前端复用同一个 `PaginationMeta` 类型
   与通用组件 `Pagination.vue`。
 
-哪些端点用哪套：`GET /api/admin/users` 目前是页码式；管理台审计、macro runs、管理台会话列表仍是 cursor 式
-（后续切片再迁）。
+哪些端点用哪套：`GET /api/admin/users`、`GET /api/admin/audit`、`GET /api/admin/macro-runs`、
+`GET /api/admin/macro-templates`、`GET /api/admin/fdes/:fdeName/sessions` 目前都是页码式；其余列表
+（用户面 `/api/sessions` 与 `/api/macro-templates`、文件树、事件历史）仍是 cursor 式。
 
 ### 1.4 写操作幂等
 
@@ -4819,7 +4821,7 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 | 方法 | 路径 | 参数 | 返回 |
 |---|---|---|---|
 | GET | `/api/admin/fdes/:fdeName/dirs` | — | 同 `GET /api/dirs`：`{ dirs: [{name, cwd, running_count, queued_count}] }` |
-| GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `cursor` `limit` `include_archived` `q` | 同 §4.2 列表：`{ items, next_cursor }` |
+| GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `q` `include_archived` `page` `page_size` | **页码式分页（#1213，§1.3）**：`{ items, pagination: {page, page_size, total, total_pages} }`（items 形状同 §4.2 列表；用户面 `GET /api/sessions` 仍游标式） |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId` | `limit` `cursor` `include_archived` | 同 §4.2 详情：`{ session（含 `queued_messages`）, messages, last_seq, next_cursor }` |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/events/history` | `limit` `before` `include_archived` | 同 §4.4a：`{ events, next_cursor }`（含合成 `partial_output` / `run_termination`） |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/folded/:round` | `include_archived` | 同 §4.4b：`{ round, turns, source, truncated, dropped_messages }` |
@@ -4837,7 +4839,9 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 - `q`：非空白时按 `title` / `cwd` 做大小写不敏感的子串匹配（`%` `_` `\` 按字面量处理，
   不当通配符）；未传 / 全空白 ⇒ 等同不过滤；**超过 100 字符 ⇒ `400 validation_failed`**
   （`details.field='q'`，与 §4.2 列表共用同一个码）。
-- 分页：会话列表是 `(updated_at, id)` 游标（§1.3）；history 是 `limit` + `before`（§4.4a，
+- 分页：管理台会话列表是**页码式**（`page` / `page_size`，§1.3，#1213——`page_size` 缺省 10、上限 100，
+  `total` = 同 WHERE 的 `COUNT(*)`，稳定全序 `updated_at DESC, id DESC`，越界页 ⇒ 空 `items` + 真实元数据）；
+  用户面 `GET /api/sessions` 列表仍用 `(updated_at, id)` 游标（§4.2）。history 是 `limit` + `before`（§4.4a，
   `next_cursor` 口径与用户面一致）；文件树是**复合游标** `after` = `<rank>:<name>`，
   `rank` ∈ `d`（目录）| `f`（文件）——与「目录在前、各按 name 码点序」的展示序同序，
   所以逐页翻到底的并集等于全量（只带裸 name 会整组跳过文件名排在目录名之后的那批项）。
@@ -5145,12 +5149,14 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 `/api/admin/users/:login/tokens`），未登录 ⇒ `401`。边缘面另有一层：`/api/admin/*` 只能从**管理台入口**打，
 从用户入口得到的是 Traefik 的 `404`（§0.1 末段 #450 口径）。`created_by` 取会话里的管理员 id（`http.js:1945`）。
 
-- **`GET`**：query 只读 `includeDeleted`（字符串 `true`/`1` 才算真，`macro-routes.js:43-45`）⇒ 默认**排除软删**。
-  响应 `{ "items": [ … ] }`，每项是模板快照**十一键**（`id`、`kind`、`name`、`params`、`audience`、`scope`、
+- **`GET`**：query 读 `includeDeleted`（字符串 `true`/`1` 才算真，`macro-routes.js:43-45`）⇒ 默认**排除软删**，
+  以及共用的页码参数 `page` / `page_size`（§1.3，#1213）：`page` 从 1 开始（非法 ⇒ 1），`page_size` 缺省 10、上限 100。
+  响应 `{ "items": [ … ], "pagination": { "page": n, "page_size": n, "total": n, "total_pages": n } }`，每项是模板快照**十一键**（`id`、`kind`、`name`、`params`、`audience`、`scope`、
   `enabled`、`created_by`、`created_at`、`updated_at`、`deleted_at`，`macros.js:215-230`）**再加一格 `subscriberCount`**
   （`macro-routes.js:271-274`）。⚠ `subscriberCount` 的口径是**只数 `enabled = true` 的订阅**（`macros.js:540-548`）：
   「已经取消订阅的人」不计入——停用不影响他们。计数落 `0` 而非 `undefined`（区分「没人订」与「后端没下发」）。
-  `ORDER BY kind, name`，**内部上限 200 且无游标**（`macros.js:302`，`macro-routes.js` 不传 `limit`）⇒ 模板多于 200 会静默截断。
+  `total` 是与主查询**同 WHERE** 的 `COUNT(*)`；稳定全序 `ORDER BY kind, name, id`；越界页 ⇒ 空 `items` + 真实元数据。
+  （旧的**内部上限 200 且无游标**已退役；用户面 `GET /api/macro-templates`（§4.24.1）不变。）
 - **`POST`** 建模板：体 `{ kind, name, params?, audience?, scope, enabled? }`。
   **返回 `200`**（`http.js:1945`，**不是 `201`**），形状 `{ "template": { …十一键… } }`。校验顺序（`macros.js:323-347`）：
   ① `kind` ∈ {`run-notify`,`run-silence-alert`,`run-review`,`scheduled-task`}（`macro-kinds.js:17`），否则 `400`，`details.field='kind'`；
@@ -5185,8 +5191,11 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   `macro-kinds.js:90`）、`verdict`（五值，同上）、`userId`、`from` / `to`（ISO 时刻，非法 ⇒ `400`，
   `details.field='from'|'to'`，`macro-routes.js:48-55`）。非法枚举一律 `400 validation_failed` +
   `details.field` / `details.allowed` / `details.received`。
-- **`GET /api/admin/macro-runs`**：额外读 `cursor`（同 §4.24.10 的游标编解码）与 `limit`（缺省 `50`、上限 `100`）。
-  响应 `{ "items": [ … ], "nextCursor": "<opaque>" | null }`，`ORDER BY r.started_at DESC, r.id DESC` 的 keyset。
+- **`GET /api/admin/macro-runs`**：额外读 `page` / `page_size`（**页码式分页，#1213 §1.3**：`page` 从 1 开始、非法 ⇒ 1；
+  `page_size` 缺省 10、上限 100、非法 ⇒ 10）。
+  响应 `{ "items": [ … ], "pagination": { "page": n, "page_size": n, "total": n, "total_pages": n } }`
+  （`total` = 同 WHERE 的 `COUNT(*)`；越界页 ⇒ 空 `items` + 真实元数据），稳定全序 `ORDER BY r.started_at DESC, r.id DESC`，
+  `OFFSET = (page - 1) * page_size`。
   每一项是**十二键白名单**（`toAdminRunItem`，`macro-routes.js:339-356`）：`id`、`startedAt`、`templateId`、
   `templateName`、`userId`、`userName`、`anchor`、`criterion`、`status`、`verdict`、`durationMs`、`usage`。
   ⚠ 三条硬口径：① **不含 `sessionId` / `childSessionId`**（白名单映射，决策者 2026-11-15）；
@@ -5208,17 +5217,18 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 `audit_log` 一直在被写（admin / git-credential / mcp-credentials / mcp-hub），本面是它的**只读读面**：
 一条 `SELECT`，零写、零审计；鉴权同其余 `/api/admin/*`（非管理员 `403`，无会话 `401`）。
 
-- **游标 = keyset**：`audit_log.id` 是 bigint identity，数值降序即生成序逆序 ⇒ `WHERE id < $before ORDER BY id DESC`，
-  不用 `OFFSET`。`before` 非整数 ⇒ 忽略（从头）。
+- **页码式分页（#1213 §1.3）**：`page` 从 1 开始（非法 ⇒ 1）、`page_size` 缺省 10 上限 100（非法 ⇒ 10）；
+  稳定全序 `ORDER BY a.id DESC`，`OFFSET = (page - 1) * page_size`。`total` 是与主查询**同 WHERE** 的 `COUNT(*)`
+  （同一组筛选：`action`/`actor`/`target`/`from`/`to`）。旧的 keyset `before` 游标已退役。
 - **`action`**：**前缀**匹配；通配符 `%` 只作**参数值**递驱动（`LIKE $n`），绝不拼进 SQL 文本（防注入）。
 - **`actor`**：表里存的是 `actor_id`（uuid）——传 uuid ⇒ 直接比 `actor_id`；否则按 `users.login` 解析（`LEFT JOIN users`）。
 - **`from` / `to`**（issue #946 ④）：按 `ts` 的**闭区间**过滤（`ts >= from` ∧ `ts <= to`）。值可以是 ISO 8601
   或任何 `new Date()` 能解析的时刻；**非法值 ⇒ 静默忽略**（同本面其余参数，不报 400）；`from > to` ⇒ 空结果、不报错。
   `audit_log.ts` 上有 `audit_log_ts_idx`。⚠ 边界是**精确时刻**：前端按分钟粒度选 ⇒ 要含 `12:00` 这一整分钟，`to` 得选到 `12:01`。
-- **`limit`**：缺省 50、上限 200；非法/非正 ⇒ 静默回落默认（这是一条“看历史”的读面，不是写入口，不报 400）。
-- **响应**：`{ items: [{ id, at, actor, action, target, details }], next_before }`。
+- **`format=csv`**（§4.25a）不看分页参数，仍导出当前筛选的全量（上限 `AUDIT_EXPORT_MAX`，超限带 `X-Audit-Truncated: 1`）。
+- **响应**：`{ items: [{ id, at, actor, action, target, details }], pagination: { page, page_size, total, total_pages } }`。
   `at` 由 `ts` 格式化为 ISO；`actor` 优先给可解析的 `login`、否则回落 `actor_id`、否则 `null`；
-  `details` **原样透传**（不改形状）。`next_before` 满页时是末条 `id`，不满页时 `null`。
+  `details` **原样透传**（不改形状）。越界页 ⇒ 空 `items` + 真实元数据（不 404、不报错）。
 
 **写侧约定（前端展示时不得重新往 `details` 里添值）**：hub 调用那条只记形状（`fde`/`slug`/`tool`/`outcome`/`durationMs`，
 **不含** `args` 与结果正文）；MCP 凭据那条只有 `{ slot, set }`（**绝不**含明文的值）。本约束由
@@ -5235,7 +5245,7 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   **索引**：现网只有 `audit_log_ts_idx` 与 `audit_log_actor_idx`（`docs/data/schema.sql:481-482`）；
   `audit_log_target_ts_idx` 是**片 C** 才加的迁移（计划见 `docs/design/admin-audit.md` §7）——在那之前
   `target LIKE` 走**全表扫**，现量级 ~4 千行可接受（不是已落地的优化，别当成现有索引在承诺里）。
-- **`format=csv`**（新增）：导出**当前筛选**的结果（不带 `before`，不分页）。
+- **`format=csv`**（新增）：导出**当前筛选**的结果（不看分页：CSV 路径不读 `page` / `page_size`，上限仍为 `AUDIT_EXPORT_MAX`）。
   - 上限常量 `AUDIT_EXPORT_MAX = 10000` 行；**超限截断**并在响应头 **`X-Audit-Truncated: 1`** 告知（不静默）；
     未超限则不带该头。
   - `Content-Type: text/csv; charset=utf-8`；`Content-Disposition: attachment; filename="audit-<YYYYMMDD-HHmmss>.csv"`

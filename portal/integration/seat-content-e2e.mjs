@@ -201,43 +201,51 @@ function adminGet(p, { params = {}, timeoutMs = 20_000 } = {}) {
 }
 
 /**
- * 顺着 `next_cursor` 翻页找一个归档会话。
+ * 翻页找一个归档会话。
+ *
+ * 管理台会话列表是**页码式**分页（`page` / `page_size` ⇒ `{ items, pagination }`，issue #1213），
+ * 旧的 `limit` / `cursor` / `next_cursor` 已退役 ⇒ 按 `pagination.total_pages` 遍历（各最多 `maxPages` 页）。
  *
  * 为什么不直接看 `it.status`：会话列表 DTO **不带 `status`**（`sessions.js`
- * 的 `listSessions` SELECT 没选 `s.status`，产品行为，测试不改它），所以列表里
+ * 的 SELECT 没选 `s.status`，产品行为，测试不改它），所以列表里
  * 永远读不到 status（旧实现按 `it.status==='archived'` 找 ⇒ 永远命中不了 ⇒ 恒 skip）。
  * 于是「是不是归档」只能用开关本身判：**归档 = 在 `include_archived=1` 名单里、
- * 却不在 active 名单里**。两份名单都按 `next_cursor` 翻（各最多 `maxPages` 页），
- * 纯内存求差（不新增依赖）。active 名单若没翻完（到顶了还有游标）则差集可能
- * 假阳；dev 栈 active 量 < maxPages*limit ⇒ 能翻完。
+ * 却不在 active 名单里**。两份名单都按页码翻（各最多 `maxPages` 页），
+ * 纯内存求差（不新增依赖）。active 名单若没翻完（到 `maxPages` 还有页）则差集可能
+ * 假阳；dev 栈 active 量 < maxPages*page_size ⇒ 能翻完。
  * @returns {{id: string|null, archPages: number, scanned: number, activePages: number, activeCount: number, activeExhausted: boolean}}
  */
-async function findArchived(adminGet, path, { maxPages = 3, limit = 100 } = {}) {
-  const active = new Set();
-  let activePages = 0;
-  let cursor = null;
-  let activeExhausted = false;
-  for (let p = 0; p < maxPages; p++) {
-    const r = await adminGet(path, { params: { limit, ...(cursor ? { cursor } : {}) } });
-    activePages++;
-    for (const it of r.json?.items ?? []) active.add(it.id);
-    cursor = r.json?.next_cursor ?? null;
-    if (!cursor) { activeExhausted = true; break; }
+async function findArchived(adminGet, path, { maxPages = 3, pageSize = 100 } = {}) {
+  /** 页码式翻页：从第 1 页翻到 min(total_pages, maxPages)，返回 `{ pages, items, exhausted }`。 */
+  async function collect(extraParams) {
+    const items = [];
+    let pages = 0;
+    let totalPages = 1;
+    let exhausted = false;
+    for (let page = 1; page <= maxPages; page++) {
+      const r = await adminGet(path, { params: { ...extraParams, page, page_size: pageSize } });
+      pages++;
+      items.push(...(r.json?.items ?? []));
+      const tp = Number(r.json?.pagination?.total_pages);
+      totalPages = Number.isFinite(tp) && tp >= 0 ? tp : 1;
+      if (page >= totalPages) { exhausted = true; break; }
+    }
+    return { pages, items, exhausted };
   }
-  let archPages = 0;
-  let scanned = 0;
-  cursor = null;
-  for (let p = 0; p < maxPages; p++) {
-    const r = await adminGet(path, { params: { limit, include_archived: 1, ...(cursor ? { cursor } : {}) } });
-    archPages++;
-    const items = r.json?.items ?? [];
-    scanned += items.length;
-    const hit = items.find((it) => !active.has(it.id));
-    if (hit) return { id: hit.id, archPages, scanned, activePages, activeCount: active.size, activeExhausted };
-    cursor = r.json?.next_cursor ?? null;
-    if (!cursor) break;
-  }
-  return { id: null, archPages, scanned, activePages, activeCount: active.size, activeExhausted };
+
+  const active = await collect({});
+  const activeIds = new Set(active.items.map((it) => it.id));
+
+  const arch = await collect({ include_archived: 1 });
+  const hit = arch.items.find((it) => !activeIds.has(it.id));
+  return {
+    id: hit ? hit.id : null,
+    archPages: arch.pages,
+    scanned: arch.items.length,
+    activePages: active.pages,
+    activeCount: activeIds.size,
+    activeExhausted: active.exhausted,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -335,10 +343,10 @@ test('S2 `GET /api/admin/fdes/<eric>/dirs`：200 且 `dirs` 非空',
     assert.ok(r.json.dirs.length >= 1, `FDE ${FDE} 的 ~/projects 一级目录为空（dirs=${JSON.stringify(r.json.dirs)}）`);
   });
 
-test('S3 `GET .../sessions?limit=2`：200 且 `items` 非空',
+test('S3 `GET .../sessions?page_size=2`：200 且 `items` 非空',
   { skip: probe.reasons.http || false, timeout: 60_000 }, async (t) => {
     need(t, 'http', probe.cookies);
-    const r = await adminGet(`/api/admin/fdes/${FDE}/sessions`, { params: { limit: 2 } });
+    const r = await adminGet(`/api/admin/fdes/${FDE}/sessions`, { params: { page: 1, page_size: 2 } });
     assert.equal(r.status, 200, `sessions 期望 200，得到 ${r.status}：${r.text.slice(0, 160)}`);
     assert.ok(Array.isArray(r.json?.items), `响应里没有 items 数组（body=${r.text.slice(0, 200)}）`);
     assert.ok(r.json.items.length >= 1, `FDE ${FDE} 没有任何会话（items 为空）`);
@@ -347,7 +355,7 @@ test('S3 `GET .../sessions?limit=2`：200 且 `items` 非空',
 test('S4 `GET .../sessions/<第一条 id>`：200 且 `session.queued_messages` 存在',
   { skip: probe.reasons.http || false, timeout: 60_000 }, async (t) => {
     need(t, 'http', probe.cookies);
-    const list = await adminGet(`/api/admin/fdes/${FDE}/sessions`, { params: { limit: 2 } });
+    const list = await adminGet(`/api/admin/fdes/${FDE}/sessions`, { params: { page: 1, page_size: 2 } });
     const id = list.json?.items?.[0]?.id;
     if (!id) { t.diagnostic('SKIP (http)：没有会话可点开（S3 若也空那是同一件事）'); t.skip(); return; }
     const r = await adminGet(`/api/admin/fdes/${FDE}/sessions/${id}`);
@@ -359,7 +367,7 @@ test('S4 `GET .../sessions/<第一条 id>`：200 且 `session.queued_messages` �
 test('S5 `GET .../events/history?limit=3`：200 且 `events` 是数组',
   { skip: probe.reasons.http || false, timeout: 60_000 }, async (t) => {
     need(t, 'http', probe.cookies);
-    const list = await adminGet(`/api/admin/fdes/${FDE}/sessions`, { params: { limit: 2 } });
+    const list = await adminGet(`/api/admin/fdes/${FDE}/sessions`, { params: { page: 1, page_size: 2 } });
     const id = list.json?.items?.[0]?.id;
     if (!id) { t.diagnostic('SKIP (http)：没有会话可取历史'); t.skip(); return; }
     const r = await adminGet(`/api/admin/fdes/${FDE}/sessions/${id}/events/history`, { params: { limit: 3 } });
@@ -386,7 +394,7 @@ test('S7 404 同形：跨 FDE 的 sessionId 与不存在的 uuid ⇒ 两次响�
     const others = (ver.json?.fdes ?? []).map((r) => r.name).filter((n) => n && n !== FDE);
     let foreignId = null;
     for (const name of others) {
-      const s = await adminGet(`/api/admin/fdes/${encodeURIComponent(name)}/sessions`, { params: { limit: 1 } });
+      const s = await adminGet(`/api/admin/fdes/${encodeURIComponent(name)}/sessions`, { params: { page: 1, page_size: 1 } });
       const sid = s.json?.items?.[0]?.id;
       if (s.status === 200 && sid) { foreignId = sid; t.diagnostic(`外 FDE=${name} 的会话 ${sid}（在 ${FDE} 名下应 404）`); break; }
     }
@@ -415,10 +423,10 @@ test('S8 路径红线：`path=../alice` ⇒ 400；`path=<dir>/.git` ⇒ 400（�
     }
   });
 
-test('S9 归档开关：archived 会话不带开关 404、`?include_archived=1` 200（翻 next_cursor 找；三页都无 ⇒ skip）',
+test('S9 归档开关：archived 会话不带开关 404、`?include_archived=1` 200（按页码翻找；三页都无 ⇒ skip）',
   { skip: probe.reasons.http || false, timeout: 60_000 }, async (t) => {
     need(t, 'http', probe.cookies);
-    const found = await findArchived(adminGet, `/api/admin/fdes/${FDE}/sessions`, { maxPages: 3, limit: 100 });
+    const found = await findArchived(adminGet, `/api/admin/fdes/${FDE}/sessions`, { maxPages: 3, pageSize: 100 });
     t.diagnostic(`归档探测：active 名单翻 ${found.activePages} 页=${found.activeCount} 条（${found.activeExhausted ? '已翻完' : '未翻完'}）；`
       + `含归档名单翻 ${found.archPages} 页=${found.scanned} 条`);
     if (!found.id) {
