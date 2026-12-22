@@ -4,7 +4,7 @@
 // 已兼容（空体 → {}，调用方本就丢弃返回值），故 api.ts 无需改动（结论已核对 http.js）。
 import { defineStore } from 'pinia';
 import QRCode from 'qrcode';
-import { api, toDisplayText } from '../api';
+import { api, ApiError, toDisplayText } from '../api';
 import { normalizePagination, type PaginatedResponse, type PaginationMeta } from '../lib/pagination';
 import { i18n } from '../i18n';
 // issue #350：号池占用总览（GET /api/admin/preview-ports/usage）的请求面与归一化都在 lib 里（纯函数可单测）。
@@ -584,6 +584,22 @@ export const useAdminStore = defineStore('admin', {
     },
 
     /**
+     * 切片 4：角色写面的错误收口。已知 409 码给可读文案（`role_name_conflict` / `role_in_use` /
+     * `last_admin`），其余回落 `admin.errorPrefix` + 服务端 message（与其它 action 同口径）。
+     */
+    roleErrText(err: unknown): string {
+      if (err instanceof ApiError) {
+        if (err.code === 'role_name_conflict') return t('admin.roles.errors.nameConflict');
+        if (err.code === 'role_in_use') {
+          const n = Number((err.details as { user_count?: unknown } | undefined)?.user_count ?? 0);
+          return t('admin.roles.errors.roleInUse', { count: Number.isFinite(n) ? n : 0 });
+        }
+        if (err.code === 'last_admin') return t('admin.roles.errors.lastAdmin');
+      }
+      return t('admin.errorPrefix') + this.errText(err);
+    },
+
+    /**
      * issue #350：`GET /api/admin/preview-ports/usage`（号池占用总览，只读）。
      *
      * 懒加载的判据在**调用方**（`PreviewPoolUsageView` 的 `onMounted`）：进管理台不请求，
@@ -883,7 +899,7 @@ export const useAdminStore = defineStore('admin', {
         this.rolesLoaded = true;
         return null;
       } catch (e) {
-        this.rolesErr = t('admin.errorPrefix') + this.errText(e);
+        this.rolesErr = this.roleErrText(e);
         return this.rolesErr;
       } finally {
         this.rolesLoading = false;
@@ -899,7 +915,7 @@ export const useAdminStore = defineStore('admin', {
         });
         return await this.loadRoles();
       } catch (e) {
-        return t('admin.errorPrefix') + this.errText(e);
+        return this.roleErrText(e);
       }
     },
 
@@ -912,7 +928,7 @@ export const useAdminStore = defineStore('admin', {
         });
         return await this.loadRoles();
       } catch (e) {
-        return t('admin.errorPrefix') + this.errText(e);
+        return this.roleErrText(e);
       }
     },
 
@@ -922,7 +938,7 @@ export const useAdminStore = defineStore('admin', {
         await api(`/api/admin/roles/${encodeURIComponent(id)}`, { method: 'DELETE' });
         return await this.loadRoles();
       } catch (e) {
-        return t('admin.errorPrefix') + this.errText(e);
+        return this.roleErrText(e);
       }
     },
 

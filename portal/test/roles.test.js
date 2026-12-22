@@ -37,7 +37,7 @@ test('listRoles：返回角色行 + user_count / mcp_grant_count（按 users.rol
   assert.equal(byName.admin.user_count, 1);
   assert.equal(byName.fde.is_admin, false);
   assert.equal(byName.fde.user_count, 2);
-  assert.equal(byName.fde.mcp_grant_count, 0, '切片 1 只建表，授权数固定 0');
+  assert.equal(byName.fde.mcp_grant_count, 0, '切片 4 起按 mcp_role_grants 真算；FakePool 未造授权行 ⇒ 0');
   assert.ok(items.every((r) => typeof r.id === 'string' && typeof r.display_name === 'string'));
 });
 

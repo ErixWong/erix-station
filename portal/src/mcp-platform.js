@@ -364,7 +364,9 @@ export async function getServer(pool, id) {
   const row = (await pool.query(`SELECT ${SERVER_COLUMNS} FROM mcp_servers s WHERE s.id = $1`, [id])).rows[0];
   if (!row) throw notFound('MCP 服务器', 'the MCP server does not exist');
   const credentials = await listCredentials(pool, id, { skipServerCheck: true });
-  return { ...toServerDto(row), credentials };
+  // 切片 4（管理台前端需要工具清单）：详情额外下发缓存里的工具列表（name/description/inputSchema）。
+  // 列表接口仍只给 `tool_count`（不把每台的工具清单塞进列表）；这是纯读、不涉及凭据。
+  return { ...toServerDto(row), credentials, tools: toolsOf(row.tools_cache) };
 }
 
 /** `POST /api/admin/mcp/servers`：建服务器 + 凭据声明（value_plain 一律 NULL）。 */

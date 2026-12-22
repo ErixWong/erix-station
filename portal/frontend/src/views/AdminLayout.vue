@@ -72,6 +72,10 @@ const tabs = [
   // issue #529（事件平台 W6）：宏模板配置 + 宏执行历史。追加在末尾（模板 → 执行历史）。
   { name: 'admin-macros', label: 'admin.tabs.macros' },
   { name: 'admin-macro-runs', label: 'admin.tabs.macroRuns' },
+  // issue #1237 切片 4：MCP 平台（服务器 / 授权矩阵 / 调用历史，设计 §6）。
+  { name: 'admin-mcp', label: 'admin.tabs.mcp' },
+  // issue #1237 切片 4：角色管理（roles CRUD，设计 §6.4）。
+  { name: 'admin-roles', label: 'admin.tabs.roles' },
   // issue #586：「关于」（版本三格，只读）。排在所有能操作的 tab 之后：它不帮人做决定，
   // 只在「现在跑的到底是哪份构建」出问题时被点开（v0.1.69 那次分裂的那一小时）。
   { name: 'admin-about', label: 'admin.tabs.about' },
@@ -83,10 +87,10 @@ type TabName = (typeof tabs)[number]['name'];
 // `name`，**不重复 label**（组名另开 `admin.navGroup.*` 六个键，不复用项名 —— 工单红线）。
 // 「15 项恰好被覆盖一次」由 `groupedTabs` 兜住（漏项 ⇒ 下面 `unassignedTabs` 非空，用例钉住）。
 const navGroups = [
-  { id: 'usersSeats', icon: 'users', label: 'admin.navGroup.usersSeats', items: ['admin-users', 'admin-seat-content'] },
+  { id: 'usersSeats', icon: 'users', label: 'admin.navGroup.usersSeats', items: ['admin-users', 'admin-seat-content', 'admin-roles'] },
   { id: 'models', icon: 'cpu', label: 'admin.navGroup.models', items: ['admin-llm', 'admin-market'] },
   { id: 'platformAccess', icon: 'plug', label: 'admin.navGroup.platformAccess', items: ['admin-repos', 'admin-mail', 'admin-tls'] },
-  { id: 'platformConfig', icon: 'sliders', label: 'admin.navGroup.platformConfig', items: ['admin-upload', 'admin-prompts', 'admin-runtime'] },
+  { id: 'platformConfig', icon: 'sliders', label: 'admin.navGroup.platformConfig', items: ['admin-upload', 'admin-prompts', 'admin-runtime', 'admin-mcp'] },
   { id: 'observe', icon: 'activity', label: 'admin.navGroup.observe', items: ['admin-system', 'admin-preview-pool', 'admin-audit'] },
   { id: 'macros', icon: 'zap', label: 'admin.navGroup.macros', items: ['admin-macros', 'admin-macro-runs'] },
 ] as const satisfies readonly { id: string; icon: string; label: string; items: readonly TabName[] }[];

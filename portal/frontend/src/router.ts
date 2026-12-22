@@ -171,6 +171,20 @@ export const routes: RouteRecordRaw[] = [
         component: () => import('./views/AdminMacroRunsView.vue'),
         meta: { requiresRole: 'admin' },
       },
+      // issue #1237 切片 4：MCP 平台管理（服务器 / 授权矩阵 / 调用历史，设计 §6、契约 §4.26）。
+      {
+        path: 'mcp',
+        name: 'admin-mcp',
+        component: () => import('./views/AdminMcpView.vue'),
+        meta: { requiresRole: 'admin' },
+      },
+      // issue #1237 切片 4：角色管理（`roles` CRUD，设计 §6.4）。
+      {
+        path: 'roles',
+        name: 'admin-roles',
+        component: () => import('./views/AdminRolesView.vue'),
+        meta: { requiresRole: 'admin' },
+      },
     ],
   },
 ];

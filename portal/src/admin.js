@@ -1675,7 +1675,8 @@ export async function listRoles(pool) {
   const r = await pool.query(
     `SELECT r.id, r.name, r.display_name, r.description, r.is_admin, r.created_at, r.updated_at,
             (SELECT count(*)::int FROM users u WHERE u.role_id = r.id) AS user_count,
-            0::int AS mcp_grant_count
+            -- 切片 4（issue #1237）：授权数不再硬编 0，按 mcp_role_grants 真算（切片 2a-1 已落表）。
+            (SELECT count(*)::int FROM mcp_role_grants g WHERE g.role_id = r.id) AS mcp_grant_count
        FROM roles r
       ORDER BY r.created_at ASC, r.name ASC`,
   );
