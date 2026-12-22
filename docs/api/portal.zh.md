@@ -50,7 +50,7 @@
 | 项目 | `GET /api/projects/:id` | 项目详情（留档只读；`ports` 恒空，§3.4） |
 | 项目 | `PATCH /api/projects/:id` | **已退役 `410 project_api_retired`**（§3.5） |
 | 项目 | `DELETE /api/projects/:id` | **已退役 `410 project_api_retired`**（§3.6） |
-| 目录 | `GET /api/dirs` | 目录下拉：`~/projects/` 一级目录 + 非终态 run 徽标（P5「目录即项目」；**本表此前漏记，现补**） |
+| 目录 | `GET /api/dirs` | 目录下拉：`~/projects/` 一级目录 + 非终态 run 徽标（P5「目录即项目」；**本表此前漏记，现补**）。**页码式分页（#1213，§1.3）**：`?page=&page_size=` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }`（排序 `name ASC`） |
 | 目录 | `GET /api/files/tree?cwd=&path=&after=&limit=` | 目录树单层懒展开（只读、逐段拒 symlink；此前漏记，现补）。**keyset 分页（#1213）**：`limit` 默认 500、上限 2000；`after` 是不透明的复合游标 `<rank>:<name>`（`rank` ∈ `d`\|`f`，目录在前 + name 码点字典序，非法 `after` ⇒ 400 `validation_failed` + `details.field='after'`）；响应 `{entries, truncated, next_after}`（`truncated === false` ⇒ `next_after` 为 `null`） |
 | 目录 | `GET /api/file?cwd=&path=` | 单文件只读预览（≤ 2MB，超限报错不截断；此前漏记，现补） |
 | 目录 | `GET /api/git-light?cwd=` | **收工灯**（issue #359，决策 D9）：`{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`；只读零写，宿主直读 `.git`。**发现范围限项目目录 2 级以内**（root=深度 0，`root/x`=1，`root/x/y`=2；深度 3 及以下的仓库不参与，且不记 `partial`，#494）。**没扫完（预算/目录数耗尽或仓库数封顶）只作废绿/黄承诺，不作废已见红**（`partial:true` 但 `light:red` 保留，#494）。**运行前提：镜像内需 `git`**（`portal/Dockerfile` apt 层），缺它时全报 `grey / git_unavailable` |
@@ -306,9 +306,12 @@
 
 哪些端点用哪套：`GET /api/admin/users`、`GET /api/admin/audit`、`GET /api/admin/macro-runs`、
 `GET /api/admin/macro-templates`、`GET /api/admin/fdes/:fdeName/sessions`、`GET /api/admin/market/items`、
-`GET /api/market/items`、`GET /api/admin/version` 的 FDE 列表、`GET /api/admin/git-hosts` 目前都是页码式；其余列表
+`GET /api/market/items`、`GET /api/admin/version` 的 FDE 列表、`GET /api/admin/git-hosts`、
+`GET /api/dirs`、`GET /api/admin/fdes/:fdeName/dirs` 目前都是页码式；其余列表
 （用户面 `/api/sessions` 与 `/api/macro-templates`、文件树、事件历史，以及 `GET /api/admin/fdes` /
 `GET /api/admin/git-hosts/options` 这类全量下拉读面）仍是 cursor 式或保持全量。
+`GET /api/admin/preview-ports/usage` 的 `free_blocks` 空闲段列表是一份「有界但很长」的流：保留 `?limit=`，
+并用 `after` / `next_after` 游标续取（与 `GET /api/files/tree` 同形），见 §4.7a。
 
 ### 1.4 写操作幂等
 
@@ -2583,7 +2586,7 @@ run 终态产物 bundle 取回（runner §6.6）。鉴权：**admin 或 run 属�
     { "start": 22010, "end": 22019, "occupied_count": 3, "fde_names": ["bob", "alice"] },
     { "start": 22050, "end": 22059, "occupied_count": 1, "fde_names": ["dana"] }
   ],
-  "free_blocks": { "items": [22020, 22030, 22040], "has_more": true, "limit": 3 },
+  "free_blocks": { "items": [22020, 22030, 22040], "has_more": true, "limit": 3, "next_after": 22040 },
   "summary": { "total_blocks": 800, "free": 797, "partial": 2, "occupied": 1 }
 }
 ```
@@ -2600,12 +2603,19 @@ run 终态产物 bundle 取回（runner §6.6）。鉴权：**admin 或 run 属�
 | `occupied_count` | 该段活行数（`released` 不计） |
 | `fde_names` | **数组**（按名字升序、去重）。单端口覆盖可以造出「一段里多个 FDE」的 mixed 形状 ⇒ 只显示第一个会骗人 |
 | `free_blocks.items` | **整段无人占用**的对齐块起点，升序，默认前 `50` 段（`?limit=` 可改）。段内有 1 个活行就整段不进这里（与 `firstFreePreviewBlockStart` 的整块跳过一致，避免把外来行侵吞进自己的段里） |
-| `free_blocks.has_more` / `limit` | `has_more=true` ⇒ 还有更多空闲段没列出来（等价于 `summary.free > items.length`）；`limit` = 本次 `items` 的条数上限 |
+| `free_blocks.has_more` / `limit` / `next_after` | `has_more=true` ⇒ 当前游标（无 `after` 时即从头）之后还有未列出的空闲段；`summary.free` 是整号池空闲段总数（不随 `after` 变）；`limit` = 本次 `items` 的条数上限；`next_after` = 续页游标（本页最后一个空闲段起点，`has_more=false` 时为 `null`）——回传给 `?after=<next_after>` 取下一批 |
 | `summary` | `partial` = 该段被占 1–9 个；`occupied` = 占满整块。`free + partial + occupied == total_blocks`，且 `partial + occupied == occupied_blocks.length`（数的是**全部**段，不是列出来的那几条） |
 
 `?limit=` 口径：**缺省 / 空串（`?limit=`）= 不修改 ⇒ 用默认值 50**（与门户「留空 = 不修改」的既有语义一致）；
 给值则必须是 `1–800` 的整数，否则 `400 validation_failed` + `details.field='limit'`（复用既有码，**零新错误码**）。
 空白串（`?limit=%20`）**不是**空串 ⇒ 按非法值 400（口径边界不含糊）。
+
+`?after=` 续取口径（issue #1213）—— 取 `free_blocks` 的**下一批**（`occupied_blocks` 量小，始终全列）：
+`after` = 上一页最后一个空闲段的起点；只回 `start > after` 的空闲段（升序，仍受 `limit` 封顶）。
+缺省 / 空串（`?after=`）= 不修改 ⇒ 从头开始（同未传）；
+给值则必须是**非负整数**，否则 `400 validation_failed` + `details.field='after'`。
+`summary` 始终数**整个**号池，不随翻页变（`free` 是空闲段总数，不是本次返回的条数）。
+
 **审计口径**：读他人资源**必须显式写一行**（照 `admin.fde_ports_listed` 的先例）——
 `action='admin.preview_ports_usage_listed'`、`target='preview_port_pool'`、
 `details={total_blocks, free_count, occupied_block_count, limit}`。**恰好一行**，且 `details` **不放整份响应体**
@@ -4829,7 +4839,7 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 
 | 方法 | 路径 | 参数 | 返回 |
 |---|---|---|---|
-| GET | `/api/admin/fdes/:fdeName/dirs` | — | 同 `GET /api/dirs`：`{ dirs: [{name, cwd, running_count, queued_count}] }` |
+| GET | `/api/admin/fdes/:fdeName/dirs` | `page` `page_size` | **页码式分页（#1213，§1.3）**：同 `GET /api/dirs` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }`（排序 `name ASC`） |
 | GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `q` `include_archived` `page` `page_size` | **页码式分页（#1213，§1.3）**：`{ items, pagination: {page, page_size, total, total_pages} }`（items 形状同 §4.2 列表；用户面 `GET /api/sessions` 仍游标式） |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId` | `limit` `cursor` `include_archived` | 同 §4.2 详情：`{ session（含 `queued_messages`）, messages, last_seq, next_cursor }` |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/events/history` | `limit` `before` `include_archived` | 同 §4.4a：`{ events, next_cursor }`（含合成 `partial_output` / `run_termination`） |

@@ -1607,3 +1607,61 @@ describe('SidebarPanel 文件点击 → emit preview-file（#1041）', () => {
     expect(wrapper.get('[data-test="host-preview-file"]').text()).toBe('0::');
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1213 分页切片三：侧栏会话列表底部「加载更多会话」（store.sessionsNextCursor 驱动）
+// ---------------------------------------------------------------------------
+describe('SidebarPanel · issue #1213 会话列表加载更多', () => {
+  const DIRS: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const ROWS = [
+    { id: 's1', title: '一', cwd: '~/projects/a' },
+    { id: 's2', title: '二', cwd: '~/projects/a' },
+  ];
+
+  /** 刷新桩：/api/sessions 带 cursor 时回第二页（next_cursor=null），否则回首屏（带游标）。 */
+  function stubPagedFetch() {
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push(url);
+      const body = url.includes('cursor=')
+        ? { items: [{ id: 's3', title: '三', cwd: '~/projects/a' }], next_cursor: null }
+        : { items: [], next_cursor: null };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+    return calls;
+  }
+
+  it('sessionsNextCursor 为 null ⇒ 不渲染「加载更多会话」按钮', async () => {
+    const wrapper = await mountPanel({ dirs: DIRS, sessions: ROWS });
+    const store = useWorkbenchStore();
+    store.sessionsNextCursor = null;
+    await flushPromises();
+    expect(wrapper.find('[data-test="sidebar-load-more"]').exists()).toBe(false);
+  });
+
+  it('sessionsNextCursor 非空 ⇒ 底部出现按钮；点击调用 loadMoreSessions（带 cursor）并追加；到底后消失', async () => {
+    const calls = stubPagedFetch();
+    const wrapper = await mountPanel({ dirs: DIRS, sessions: ROWS });
+    const store = useWorkbenchStore();
+    store.sessionsNextCursor = 'cur-side-1';
+    await flushPromises();
+
+    const more = wrapper.get('[data-test="sidebar-load-more"]');
+    expect(more.text()).toBe('加载更多会话');
+    expect(paneEls(wrapper).list.querySelectorAll('[data-session-row]').length).toBe(2);
+
+    await more.trigger('click');
+    await flushPromises();
+    const sessionCalls = calls.filter((u) => u.startsWith('/api/sessions'));
+    expect(sessionCalls).toHaveLength(1);
+    const url = new URL(sessionCalls[0]!, 'http://x');
+    expect(url.searchParams.get('cursor')).toBe('cur-side-1');
+    expect(url.searchParams.get('cwd')).toBe('~/projects/a');
+    // 追加：原来两行还在，第三行接在后面。
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
+    expect(paneEls(wrapper).list.querySelectorAll('[data-session-row]').length).toBe(3);
+    // 到底（next_cursor=null）⇒ 按钮消失。
+    expect(wrapper.find('[data-test="sidebar-load-more"]').exists()).toBe(false);
+  });
+});

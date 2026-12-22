@@ -43,12 +43,12 @@ test('listDirs：枚举一级目录（字典序），cwd 相对形式 + 运行�
       },
     });
     const r = await listDirs(pool, { userId: 'u1', userSpaceRoot: root, fdeName: 'alice' });
-    assert.deepEqual(r.dirs.map((d) => d.name), ['demo_app', 'llm-smoke']);
-    const smoke = r.dirs[1];
+    assert.deepEqual(r.items.map((d) => d.name), ['demo_app', 'llm-smoke']);
+    const smoke = r.items[1];
     assert.equal(smoke.cwd, '~/projects/llm-smoke');
     assert.equal(smoke.running_count, 2);
     assert.equal(smoke.queued_count, 1);
-    assert.equal(r.dirs[0].running_count, 0, '无活跃 run 的目录徽标为 0');
+    assert.equal(r.items[0].running_count, 0, '无活跃 run 的目录徽标为 0');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -64,7 +64,7 @@ test('listDirs：隐藏目录（. 开头）不列——下拉只给真项目，�
 
     const pool = fakePool({ cwdCounts: { '~/projects/.pnpm-store': { running: 1, queued: 0 } } });
     const r = await listDirs(pool, { userId: 'u1', userSpaceRoot: root, fdeName: 'alice' });
-    assert.deepEqual(r.dirs.map((d) => d.name), ['demo-project']);
+    assert.deepEqual(r.items.map((d) => d.name), ['demo-project']);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -74,7 +74,8 @@ test('listDirs：projects 根不存在 → 空列表（不 500，尚无目录是
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-dirs-empty-'));
   try {
     const r = await listDirs(fakePool(), { userId: 'u1', userSpaceRoot: root, fdeName: 'alice' });
-    assert.deepEqual(r.dirs, []);
+    assert.deepEqual(r.items, []);
+    assert.deepEqual(r.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 }, '空态也回分页元数据');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -86,9 +87,101 @@ test('listDirs：运行态聚合失败 → 徽标退化 0，不阻断目录列�
     fs.mkdirSync(path.join(projects, 'proj1'), { recursive: true });
     const pool = { async query() { throw new Error('no cwd column'); } };
     const r = await listDirs(pool, { userId: 'u1', userSpaceRoot: root, fdeName: 'alice', log: { warn() {} } });
-    assert.equal(r.dirs.length, 1);
-    assert.equal(r.dirs[0].running_count, 0);
-    assert.equal(r.dirs[0].queued_count, 0);
+    assert.equal(r.items.length, 1);
+    assert.equal(r.items[0].running_count, 0);
+    assert.equal(r.items[0].queued_count, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---- issue #1213 分页切片 3：目录列表改页码式（§1.3）----
+/** 建 `count` 个目录（名字 d000… 保证字典序稳定）。 */
+function seedDirs(projects, count) {
+  for (let i = 0; i < count; i += 1) {
+    fs.mkdirSync(path.join(projects, `d${String(i).padStart(3, '0')}`), { recursive: true });
+  }
+}
+
+test('listDirs 分页：逐页取到的并集 = 全量，排序 name ASC，pagination 四字段正确', async () => {
+  const { root, projects } = tmpUserspace();
+  try {
+    seedDirs(projects, 23);
+    const pool = fakePool();
+    const all = await listDirs(pool, {
+      userId: 'u1', userSpaceRoot: root, fdeName: 'alice', page: 1, page_size: 100,
+    });
+    assert.equal(all.items.length, 23);
+    assert.deepEqual(all.pagination, { page: 1, page_size: 100, total: 23, total_pages: 1 });
+
+    const seen = [];
+    for (const page of [1, 2, 3]) {
+      const r = await listDirs(pool, {
+        userId: 'u1', userSpaceRoot: root, fdeName: 'alice', page, page_size: 10,
+      });
+      assert.deepEqual(r.pagination, { page, page_size: 10, total: 23, total_pages: 3 });
+      seen.push(...r.items.map((d) => d.name));
+    }
+    assert.equal(seen.length, 23, '三页并集恰好 23 条（不重不漏）');
+    assert.deepEqual(seen, all.items.map((d) => d.name), '逐页拼接 = 全量（排序稳定 name ASC）');
+    assert.deepEqual([...seen].sort(), seen, '跨页仍升序');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('listDirs 分页：page_size 默认 10 / 上限 100 / 非法回落；page 非法回落 1', async () => {
+  const { root, projects } = tmpUserspace();
+  try {
+    seedDirs(projects, 120);
+    const pool = fakePool();
+    const base = { userId: 'u1', userSpaceRoot: root, fdeName: 'alice' };
+
+    const dflt = await listDirs(pool, base);
+    assert.equal(dflt.pagination.page_size, 10, '缺省 page_size = 10');
+    assert.equal(dflt.pagination.page, 1, '缺省 page = 1');
+    assert.equal(dflt.items.length, 10);
+
+    const capped = await listDirs(pool, { ...base, page_size: 999 });
+    assert.equal(capped.pagination.page_size, 100, 'page_size 超上限 ⇒ 夹到 100');
+    assert.equal(capped.items.length, 100);
+    assert.equal(capped.pagination.total, 120);
+    assert.equal(capped.pagination.total_pages, 2);
+
+    for (const bad of ['abc', '0', '-5', '']) {
+      const r = await listDirs(pool, { ...base, page_size: bad });
+      assert.equal(r.pagination.page_size, 10, `page_size=${JSON.stringify(bad)} 回落 10`);
+    }
+    for (const bad of ['abc', '0', '-5']) {
+      const r = await listDirs(pool, { ...base, page: bad });
+      assert.equal(r.pagination.page, 1, `page=${JSON.stringify(bad)} 回落 1`);
+      assert.equal(r.items[0].name, 'd000');
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('listDirs 分页：越界 / 极大 page 短路（空 items + 真实元数据，不跑聚合查询）', async () => {
+  const { root, projects } = tmpUserspace();
+  try {
+    seedDirs(projects, 5);
+    let queried = 0;
+    const pool = {
+      async query(sql, params) {
+        queried += 1;
+        return fakePool().query(sql, params);
+      },
+    };
+    for (const page of [2, 999999999999999]) {
+      const r = await listDirs(pool, {
+        userId: 'u1', userSpaceRoot: root, fdeName: 'alice', page, page_size: 10,
+      });
+      assert.deepEqual(r.items, [], `page=${page} 越界 ⇒ 空 items`);
+      assert.deepEqual(r.pagination, { page, page_size: 10, total: 5, total_pages: 1 },
+        '越界页也回真实分页元数据（page 原样回显，不夹回来）');
+    }
+    assert.equal(queried, 0, '越界页在跑运行态聚合查询前就短路了');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

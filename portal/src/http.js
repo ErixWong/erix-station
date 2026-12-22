@@ -1660,7 +1660,7 @@ async function routeApi(req, res, ctx, url) {
 
   // ---- 目录视图（P5 directory-as-project §4：目录下拉 + 目录树，portal 直读 bind mount） ----
   if (pathname === '/api/dirs' && req.method === 'GET') {
-    return handleListDirs(req, res, ctx);
+    return handleListDirs(req, res, ctx, url);
   }
   if (pathname === '/api/files/tree' && req.method === 'GET') {
     return handleFileTree(req, res, ctx, url);
@@ -3350,7 +3350,8 @@ async function handleAdminApi(req, res, ctx, url) {
     const fdeName = decodeAdminFdeName(adminFdeDirsMatch[1]);
     requireAdminReadMethod(req);
     const data = await seatContent.listFdeDirs({
-      pool: ctx.pool, ctx, fdeName, actorId: session.user.id, log: ctx.log,
+      pool: ctx.pool, ctx, fdeName, actorId: session.user.id,
+      query: url.searchParams, log: ctx.log,
     });
     return sendJson(res, 200, data);
   }
@@ -4032,6 +4033,9 @@ async function handleAdminTlsRollback(req, res, ctx, session) {
  *   不写库、不入队 outbox/revision、不开事务；
  * - `?limit=`（可选）只控制 `free_blocks.items` 的条数（默认 50）；非法 ⇒ 400 `validation_failed`
  *   + `details.field='limit'`（复用既有错误码，不新造）；
+ * - `?after=`（可选，issue #1213 分页切片 3）：空闲段继页游标（上一页最后一个空闲段起点），
+ *   语义 = 只回 `start > after` 的空闲段；非法（非数字 / 负）⇒ 400 `validation_failed`
+ *   + `details.field='after'`；响应 `free_blocks.next_after` 给出下一页的 `after`（没更多了 ⇒ `null`）；
  * - 审计**恰好一行** `admin.preview_ports_usage_listed`（读他人资源要留痕，照 `admin.fde_ports_listed`
  *   的先例）；`details` 只放计数，**不放整份响应体**（那是一整张号池快照，会把审计表撑成数据副本）。
  */
@@ -4048,7 +4052,18 @@ async function handleAdminPreviewPortsUsage(req, res, ctx, session, url) {
     }
     freeLimit = parsed;
   }
-  const usage = await portalloc.previewPortPoolUsage(ctx.pool, { freeLimit });
+  const rawAfter = url.searchParams.get('after');
+  let freeAfter = null;
+  if (rawAfter !== null && rawAfter !== '') {
+    const parsedAfter = /^\d+$/.test(rawAfter) ? Number(rawAfter) : null;
+    if (parsedAfter === null || !Number.isInteger(parsedAfter)) {
+      throw new HttpError(400, 'validation_failed',
+        'after 必须是非负整数（空闲段继页游标：只回起点 > after 的空闲段）',
+        { en: 'after must be a non-negative integer (idle-segment continuation cursor: only segments with start > after are returned)', details: { field: 'after' } });
+    }
+    freeAfter = parsedAfter;
+  }
+  const usage = await portalloc.previewPortPoolUsage(ctx.pool, { freeLimit, freeAfter });
   await admin.recordPreviewPortsUsageListedAudit(ctx.pool, {
     actorId: session.user.id,
     totalBlocks: usage.summary.total_blocks,
@@ -7051,12 +7066,15 @@ async function handleChangeMyPassword(req, res, ctx) {
   return sendJson(res, 200, result);
 }
 
-async function handleListDirs(req, res, ctx) {
+async function handleListDirs(req, res, ctx, url) {
   const session = await requireSession(req, ctx);
+  // issue #1213 分页切片 3：页码式分页（`?page=&page_size=`），响应 `{ items, pagination }`。
   return sendJson(res, 200, await dirs.listDirs(ctx.pool, {
     userId: session.user.id,
     userSpaceRoot: ctx.config.userSpaceRoot,
     fdeName: session.user.fde_name,
+    page: url?.searchParams?.get('page') ?? undefined,
+    page_size: url?.searchParams?.get('page_size') ?? undefined,
     log: ctx.log,
   }));
 }

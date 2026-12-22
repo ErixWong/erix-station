@@ -50,7 +50,7 @@
 | Project | `GET /api/projects/:id` | Project details (archive read-only; `ports` is always empty, §3.4) |
 | Project | `PATCH /api/projects/:id` | **retired `410 project_api_retired`** (§3.5) |
 | Project | `DELETE /api/projects/:id` | **retired `410 project_api_retired`** (§3.6) |
-| Directory | `GET /api/dirs` | Directory dropdown: the first-level directories of `~/projects/` + a badge for non-terminal runs (P5 "directories are projects"; **this table had missed it before, now added**) |
+| Directory | `GET /api/dirs` | Directory dropdown: the first-level directories of `~/projects/` + a badge for non-terminal runs (P5 "directories are projects"; **this table had missed it before, now added**). **Page-number pagination (#1213, §1.3)**: `?page=&page_size=` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }` (ordering `name ASC`) |
 | Directory | `GET /api/files/tree?cwd=&path=&after=&limit=` | One-level lazy expansion of the directory tree (read-only, rejects symlinks segment by segment; missed before, now added). **keyset pagination (#1213)**: `limit` defaults to 500, capped at 2000; `after` is an opaque composite cursor `<rank>:<name>` (`rank` in `d`\|`f`, directories first + code-point order on the name; an invalid `after` gives 400 `validation_failed` with `details.field='after'`); the response is `{entries, truncated, next_after}` (`next_after` is `null` when `truncated === false`) |
 | Directory | `GET /api/file?cwd=&path=` | Read-only preview of a single file (≤ 2MB, over the limit errors out rather than truncating; missed before, now added) |
 | Directory | `GET /api/git-light?cwd=` | **the wrap-up light** (issue #359, decision D9): `{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`; read-only, zero writes, the host reads `.git` directly. **discovery is limited to within 2 levels of the project directory** (root = depth 0, `root/x` = 1, `root/x/y` = 2; repos at depth 3 and below do not participate, and `partial` is not recorded, #494). **if the scan did not finish (budget exhausted by directory count or repo count capped), only the green/yellow promise is voided, not the red already seen** (`partial:true` but `light:red` is kept, #494). **runtime prerequisite: the image needs `git`** (the `portal/Dockerfile` apt layer), and when it is missing everything reports `grey / git_unavailable` |
@@ -307,9 +307,12 @@ Response (one shared pagination DTO; the `items` shape is unchanged, the metadat
 
 Which endpoints use which: `GET /api/admin/users`, `GET /api/admin/audit`, `GET /api/admin/macro-runs`,
 `GET /api/admin/macro-templates`, `GET /api/admin/fdes/:fdeName/sessions`, `GET /api/admin/market/items`,
-`GET /api/market/items`, the FDE list of `GET /api/admin/version`, and `GET /api/admin/git-hosts` are page-numbered
+`GET /api/market/items`, the FDE list of `GET /api/admin/version`, `GET /api/admin/git-hosts`,
+`GET /api/dirs` and `GET /api/admin/fdes/:fdeName/dirs` are page-numbered
 today; every other list (the user-facing `/api/sessions` and `/api/macro-templates`, file trees, event history, and
 `GET /api/admin/fdes` / `GET /api/admin/git-hosts/options` full-list drop-down reads) keeps cursor pagination or stays full-list.
+The `free_blocks` idle-segment stream of `GET /api/admin/preview-ports/usage` is a bounded-but-long stream: it keeps `?limit=`
+and continues with an `after` / `next_after` cursor (the same shape as `GET /api/files/tree`), see §4.7a.
 
 ### 1.4 Idempotency of write operations
 
@@ -2583,7 +2586,7 @@ Below is the response of `GET /api/admin/preview-ports/usage?limit=3` (every num
     { "start": 22010, "end": 22019, "occupied_count": 3, "fde_names": ["bob", "alice"] },
     { "start": 22050, "end": 22059, "occupied_count": 1, "fde_names": ["dana"] }
   ],
-  "free_blocks": { "items": [22020, 22030, 22040], "has_more": true, "limit": 3 },
+  "free_blocks": { "items": [22020, 22030, 22040], "has_more": true, "limit": 3, "next_after": 22040 },
   "summary": { "total_blocks": 800, "free": 797, "partial": 2, "occupied": 1 }
 }
 ```
@@ -2600,12 +2603,19 @@ The example is self-consistent (derivable field by field): `occupied_blocks.leng
 | `occupied_count` | the live-row count inside that segment (`released` not counted) |
 | `fde_names` | **an array** (ascending by name, deduplicated). A single-port override can produce a mixed shape with several FDEs in one segment ⇒ showing only the first one would lie |
 | `free_blocks.items` | aligned block starts of segments **that nobody occupies**, ascending, by default the first `50` segments (changeable via `?limit=`). One live row inside a segment keeps the whole segment out of here (consistent with `firstFreePreviewBlockStart`'s whole-block skipping, so foreign rows are not swallowed into someone else's segment) |
-| `free_blocks.has_more` / `limit` | `has_more=true` ⇒ more free segments are not listed (equivalent to `summary.free > items.length`); `limit` = the row cap for this `items` response |
+| `free_blocks.has_more` / `limit` / `next_after` | `has_more=true` ⇒ free segments remain unlisted **after the current `after` cursor** (with no `after` given, that means from the very start); `summary.free` is the free-segment total of the **whole pool** and does not change with `after`; `limit` = the row cap for this `items` response; `next_after` = the continuation cursor (the start of this page's last free segment, `null` when `has_more=false`) —— pass it back as `?after=<next_after>` to fetch the next batch |
 | `summary` | `partial` = 1–9 ports taken in that segment; `occupied` = the whole block is filled. `free + partial + occupied == total_blocks`, and `partial + occupied == occupied_blocks.length` (counting **all** segments, not only the listed few) |
 
 `?limit=` rule: **omitted / empty string (`?limit=`) = do not modify ⇒ use the default 50** (consistent with the portal's existing "blank = do not modify" semantics);
 If a value is given it must be an integer in `1–800`, otherwise `400 validation_failed` + `details.field='limit'` (reuses existing codes, **zero new error codes**).
 A whitespace string (`?limit=%20`) is **not** an empty string ⇒ it counts as an illegal value, 400 (the rule boundary is not left vague).
+
+`?after=` continuation rule (issue #1213) — the way to ask for the **next batch** of `free_blocks` (the `occupied_blocks` are always listed in full, they are small):
+`after` is the start port of the previous page's last free segment; only free segments with `start > after` are returned (ascending, still capped by `limit`).
+Omitted / empty string (`?after=`) = do not modify ⇒ start from the beginning (same as not passing it);
+if a value is given it must be a **non-negative integer**, otherwise `400 validation_failed` + `details.field='after'`.
+`summary` is always counted over the **whole** number pool and does not change when paging (`free` is the total number of free segments, not how many were returned this time).
+
 **Audit rule**: reading someone else's resources **must explicitly write one row** (following the `admin.fde_ports_listed` precedent) ——
 `action='admin.preview_ports_usage_listed'`, `target='preview_port_pool'`,
 `details={total_blocks, free_count, occupied_block_count, limit}`. **Exactly one row**, and `details` **does not carry the whole response body**
@@ -4841,7 +4851,7 @@ write path at all (archive / rename / delete still live on the workbench side, �
 
 | Method | Path | Parameters | Returns |
 |---|---|---|---|
-| GET | `/api/admin/fdes/:fdeName/dirs` | — | Same as `GET /api/dirs`: `{ dirs: [{name, cwd, running_count, queued_count}] }` |
+| GET | `/api/admin/fdes/:fdeName/dirs` | `page` `page_size` | **Page-number pagination (#1213, §1.3)**: same as `GET /api/dirs` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }` (ordering `name ASC`) |
 | GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `q` `include_archived` `page` `page_size` | **Page-number pagination (#1213, §1.3)**: `{ items, pagination: {page, page_size, total, total_pages} }` (same items shape as the §4.2 list; the user-facing `GET /api/sessions` keeps its cursor) |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId` | `limit` `cursor` `include_archived` | Same as the §4.2 detail: `{ session (including `queued_messages`), messages, last_seq, next_cursor }` |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/events/history` | `limit` `before` `include_archived` | Same as §4.4a: `{ events, next_cursor }` (including the synthetic `partial_output` / `run_termination`) |

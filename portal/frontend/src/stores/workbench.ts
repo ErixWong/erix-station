@@ -24,6 +24,8 @@ import { renderMarkdown } from '../lib/markdown';
 import { DIR_NAME_RE, SESSION_TITLE_MAX_LEN } from '../lib/constants';
 // issue #85：工具卡片折叠记忆的会话级复位（挂在各 resetStreamState 宿主调用点）。
 import { clearExpandedToolCalls } from '../lib/toolCallExpansion';
+// issue #1213 分页切片 3：目录下拉改页码式（`GET /api/dirs?page=&page_size=` → `{items, pagination}`）。
+import { legacySinglePageMeta, normalizePagination, type PaginatedResponse } from '../lib/pagination';
 // #449：换账号复位要把登录第二步的待决凭证（pending_token/factor）一起清掉——它住在 auth store。
 // 方向只有这一个（workbench → auth）：反向 import 会把整个工作台面拖进登录页首屏 chunk，
 // 理由与 lib/userScope.ts 头注同源。
@@ -380,8 +382,18 @@ function positiveIntOrNull(v: unknown): number | null {
 export const useWorkbenchStore = defineStore('workbench', () => {
   // ---- S 状态平移 ----
   const dirs = ref<DirInfo[]>([]);
+  // issue #1213 分页切片 3：目录下拉的页码式分页状态（默认每页 10 条，与本仓其他页码式列表同口径）。
+  const DIRS_PAGE_SIZE_DEFAULT = 10;
+  const dirsPage = ref(1);
+  const dirsPageSize = ref(DIRS_PAGE_SIZE_DEFAULT);
+  const dirsTotal = ref(0);
+  const dirsTotalPages = ref(0);
+  const dirsLoading = ref(false);
   const dirCwd = ref<string | null>(null); // 选中目录（页面级状态）
   const sessions = ref<Session[]>([]);
+  // issue #1213 分页切片 3：侧栏会话列表的游标续页（`/api/sessions` 仍为 `{items, next_cursor}`）。
+  const sessionsNextCursor = ref<string | null>(null);
+  const sessionsLoadingMore = ref(false);
   const sessionId = ref<string | null>(null);
   // issue #197：当前会话的消息总数（getSession DTO 的 session.message_count，后端全量口径）。
   // null=旧后端/非详情入口无此字段 → sessionStats 回退已加载条数（messages 是分页窗口，长会话会少报）。
@@ -1203,30 +1215,74 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     await loadSessions();
   }
 
-  /** issue #84 P5：拉取目录下拉数据源（GET /api/dirs）。↻ 刷新与 initWorkspace 共用。 */
-  async function loadDirs() {
+  /**
+   * issue #84 P5：拉取目录下拉数据源（GET /api/dirs）。↻ 刷新与 initWorkspace 共用。
+   *
+   * issue #1213 分页切片 3：端点改**页码式**（§1.3）——`?page=&page_size=` → `{ items, pagination }`。
+   * 兼容回落：旧后端 / 旧桩只回 `{ dirs }` 时照旧读 `dirs`（契约差异期双保险）。
+   */
+  async function loadDirs(opts: { page?: number; pageSize?: number } = {}) {
     // issue #428：与 loadSessions 同口径的迟到响应守卫（复位会撞这个序号）。
     const reqSeq = ++dirsReqSeq.value;
-    const data = await api<{ dirs?: DirInfo[] }>('/api/dirs');
-    if (reqSeq !== dirsReqSeq.value) return; // 过期响应：这轮目录列表已被更新的请求（或换账号复位）接管
-    dirs.value = data.dirs ?? [];
+    const wantPage = opts.page ?? dirsPage.value;
+    const wantSize = opts.pageSize ?? dirsPageSize.value;
+    dirsLoading.value = true;
+    try {
+      const qs = new URLSearchParams({ page: String(wantPage), page_size: String(wantSize) });
+      const data = await api<PaginatedResponse<DirInfo> & { dirs?: DirInfo[] }>(`/api/dirs?${qs.toString()}`);
+      if (reqSeq !== dirsReqSeq.value) return; // 过期响应：这轮目录列表已被更新的请求（或换账号复位）接管
+      const items = Array.isArray(data.items) ? data.items : (data.dirs ?? []);
+      // issue #1213 评审返修：旧后端/旧桩只回 `{ dirs }`（没有 `items`）⇒ 那一份就是**全量**，
+      // 固定成单页（`page_size = items.length`）；再按请求的 page_size 推 total_pages 会凭空
+      // 生成多页页码条，翻页却还是拿回同一份全量列表。
+      const meta = Array.isArray(data.items)
+        ? normalizePagination(data.pagination, {
+          page: wantPage, pageSize: wantSize, itemCount: items.length,
+        })
+        : legacySinglePageMeta(items.length);
+      dirs.value = items;
+      dirsPage.value = meta.page;
+      dirsPageSize.value = meta.page_size;
+      dirsTotal.value = meta.total;
+      dirsTotalPages.value = meta.total_pages;
+    } finally {
+      if (reqSeq === dirsReqSeq.value) dirsLoading.value = false;
+    }
   }
 
   /**
    * ↻ 按钮语义：重拉 /api/dirs；选中目录已不在磁盘上时回退到第一个目录并重载会话。
    * 目录树刷新由 SidebarPanel 调 DirectoryTree.reload()（组件持有树状态）。
+   *
+   * 注意（#1213）：分页后「不在当前页」≠「已不存在」——多页时（total_pages > 1）只当选中目录确实
+   * 不在已加载的那一页时**不回退选中**（否则翻到第 2 页按 ↻ 就把用户选中的目录换掉了）；
+   * 单页（全部目录都在这一页）时保留原来的「已删就去第一个」语义。
    */
   async function refreshDirs() {
     await loadDirs();
-    if (dirs.value.length === 0) {
+    if (dirs.value.length === 0 && dirsTotal.value === 0) {
       dirCwd.value = null;
       updateAvailability();
       sessions.value = [];
       return;
     }
-    if (!dirs.value.some((d) => d.cwd === dirCwd.value)) {
+    const visibleAll = dirsTotalPages.value <= 1;
+    if (visibleAll && dirs.value.length > 0 && !dirs.value.some((d) => d.cwd === dirCwd.value)) {
       await selectDir(dirs.value[0].cwd);
     }
+  }
+
+  async function setDirsPage(page: number): Promise<void> {
+    if (page === dirsPage.value) return; // 点当前页 / 切条数配对发来的 page=1 不重发
+    await loadDirs({ page });
+  }
+
+  /** issue #1213 分页切片 3：切每页条数 ⇒ 页码归 1（与 Pagination 的双事件口径一致）。 */
+  async function setDirsPageSize(size: number): Promise<void> {
+    if (!Number.isFinite(size) || size < 1) return;
+    dirsPageSize.value = size;
+    dirsPage.value = 1;
+    await loadDirs({ page: 1, pageSize: size });
   }
 
   // issue #42 语义平移：无目录 → 禁用输入框/发送/「＋新会话」，placeholder 引导建目录或进入管理台。
@@ -1234,15 +1290,50 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     noDir.value = dirs.value.length === 0;
   }
 
-  // 侧栏列表：后端默认 limit=20（评审裁决瘦身：不显式传参，无「查看全部」入口）。
+  // 侧栏列表：后端默认 limit=20，无「查看全部」入口就到此为止。
+  // issue #1213 分页切片 3：接上 `next_cursor`（用户面 `/api/sessions` 仍是 cursor 式，不改后端形状）；
+  // 首次加载（含切目录 / ↻ / 新建目录后的重载）游标归零，`loadMoreSessions()` 带游标追加。
   async function loadSessions(): Promise<void> {
     // 评审 LOW-3：请求序号守卫——快速 A→B 切换时，A 的迟到响应不得覆盖 B 的会话列表。
     const reqSeq = ++projectReqSeq.value;
+    // #1213：重载（切目录 / ↻）时游标先归零——失败也不得把旧 cwd 的游标留给新 cwd。
+    sessionsNextCursor.value = null;
+    sessionsLoadingMore.value = false;
     const qs = new URLSearchParams({ cwd: dirCwd.value! });
-    const data = await api<{ items?: Session[] }>(`/api/sessions?${qs.toString()}`);
+    const data = await api<{ items?: Session[]; next_cursor?: string | null }>(`/api/sessions?${qs.toString()}`);
     if (reqSeq !== projectReqSeq.value) return; // 过期响应：dirCwd 已变，丢弃
     // 防御性客户端过滤：后端按 cwd 过滤为准；响应带 cwd 时二次对齐（契约差异期双保险）。
     sessions.value = (data.items ?? []).filter((s) => !s.cwd || s.cwd === dirCwd.value);
+    sessionsNextCursor.value = typeof data.next_cursor === 'string' && data.next_cursor !== ''
+      ? data.next_cursor : null;
+    sessionsLoadingMore.value = false;
+  }
+
+  /**
+   * issue #1213 分页切片 3：侧栏会话列表「加载更多」（带 `cursor=<next_cursor>` 追加）。
+   * 没有更多 / 正在加载 / 没有选中目录时是空操作；失败只保留旧列表（不抛、不清空）。
+   */
+  async function loadMoreSessions(): Promise<void> {
+    if (sessionsLoadingMore.value) return;
+    const cursor = sessionsNextCursor.value;
+    if (cursor === null || !dirCwd.value) return;
+    const reqSeq = projectReqSeq.value; // 与首屏同一代次：切目录后这个续页响应自动作废
+    const cwd = dirCwd.value;
+    sessionsLoadingMore.value = true;
+    try {
+      const qs = new URLSearchParams({ cwd, cursor });
+      const data = await api<{ items?: Session[]; next_cursor?: string | null }>(`/api/sessions?${qs.toString()}`);
+      if (reqSeq !== projectReqSeq.value) return;
+      const more = (data.items ?? []).filter((s) => !s.cwd || s.cwd === cwd);
+      const seen = new Set(sessions.value.map((s) => String(s.id)));
+      sessions.value = [...sessions.value, ...more.filter((s) => !seen.has(String(s.id)))];
+      sessionsNextCursor.value = typeof data.next_cursor === 'string' && data.next_cursor !== ''
+        ? data.next_cursor : null;
+    } catch {
+      // 失败保留已加载的列表，游标不变（再点「加载更多」就是同一个游标的重新尝试）。
+    } finally {
+      if (reqSeq === projectReqSeq.value) sessionsLoadingMore.value = false;
+    }
   }
 
   async function selectDir(cwd: string, opts: { loadSessions?: boolean } = {}) {
@@ -1510,6 +1601,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // 目录列表兜底补齐（服务端 mkdir 后该目录必然存在于磁盘，正常路径 loadDirs 也能看到）。
     if (!dirs.value.some((d) => d.cwd === cwd)) {
       dirs.value.push({ name, cwd, running_count: 0, queued_count: 0 });
+      dirsTotal.value += 1; // #1213 分页：新建的目录也计入目录总数
     }
     updateAvailability();
     sessions.value.unshift({ ...session, active_run_id: null });
@@ -1620,6 +1712,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     if (cwd && cwd !== dirCwd.value) {
       if (!dirs.value.some((d) => d.cwd === cwd)) {
         dirs.value.push({ name: cwd.split('/').pop() ?? cwd, cwd, running_count: 0, queued_count: 0 });
+        dirsTotal.value += 1; // #1213 分页：目录总数同步 +1
       }
       await selectDir(cwd);
     }
@@ -1699,8 +1792,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     foldedOriginals.value = {};
     // ④ 目录与会话列表
     dirs.value = [];
+    // issue #1213 分页切片 3：分页/游标状态一并复位（不得把上一账号的页码与游标带给新账号）
+    dirsPage.value = 1;
+    dirsPageSize.value = DIRS_PAGE_SIZE_DEFAULT;
+    dirsTotal.value = 0;
+    dirsTotalPages.value = 0;
+    dirsLoading.value = false;
     dirCwd.value = null;
     sessions.value = [];
+    sessionsNextCursor.value = null;
+    sessionsLoadingMore.value = false;
     sessionId.value = null;
     sessionMessageCount.value = null;
     sessionModel.value = null; // #1081：换账号复位——模型名同属会话级状态，不得把上一个账号的绑定名留给新账号（复位位置与 sessionCompaction 逐处对齐）
@@ -2108,6 +2209,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   return {
     // state
     dirs, dirCwd, sessions, sessionId, noDir,
+    // issue #1213 分页切片 3：目录页码式分页状态 + 侧栏会话游标续页状态
+    dirsPage, dirsPageSize, dirsTotal, dirsTotalPages, dirsLoading,
+    sessionsNextCursor, sessionsLoadingMore,
+    setDirsPage, setDirsPageSize,
+    loadMoreSessions,
     // issue #428：`sessionMessageCount` 原本只内部用（#197 消息数口径），导出只为给换账号复位钉用例
     sessionMessageCount,
     entries, renderedIds, inputValue, creatingSession,

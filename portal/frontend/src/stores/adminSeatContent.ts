@@ -9,7 +9,7 @@
 import { defineStore } from 'pinia';
 import { api } from '../api';
 import type { FoldedInfo, ProjectedToolCall, QueuedSnapshot } from './workbench';
-import type { PaginationMeta } from '../lib/pagination';
+import { legacySinglePageMeta, type PaginationMeta } from '../lib/pagination';
 
 // ── DTO 类型（形状来源：portal/src/admin-seat-content.js + session-view.js）──
 
@@ -113,7 +113,12 @@ export interface SeatFoldedPayload {
   dropped_messages?: number;
 }
 
-interface DirsResponse { dirs: SeatDir[] }
+/** `/dirs` 响应（issue #1213 分页切片 3：页码式 `{items, pagination}`；旧后端/旧桩的 `dirs` 兼容回落）。 */
+interface DirsResponse {
+  items?: SeatDir[];
+  dirs?: SeatDir[];
+  pagination?: Partial<PaginationMeta>;
+}
 /** 会话列表响应：**页码式**（#1213，`GET /api/admin/fdes/:fdeName/sessions`） ⇒ `{items, pagination}`。 */
 interface SessionsResponse { items: SeatSession[]; pagination?: Partial<PaginationMeta> }
 interface UsersListResponse { items: Array<{ fde_name: string | null; login?: string }> }
@@ -200,9 +205,19 @@ export const useAdminSeatContentStore = defineStore('adminSeatContent', {
       }
     },
 
-    async loadDirs(fde: string): Promise<SeatDir[]> {
-      const data = await api<DirsResponse>(`${base(fde)}/dirs`);
-      return data.dirs ?? [];
+    async loadDirs(
+      fde: string,
+      opts: { page?: number; pageSize?: number } = {},
+    ): Promise<DirsResponse> {
+      const data = await api<DirsResponse>(`${base(fde)}/dirs${qs({
+        page: opts.page,
+        page_size: opts.pageSize,
+      })}`);
+      // issue #1213 评审返修：旧后端/旧桩只回 `{ dirs }`（没有 `items`）⇒ 那份就是**全量**，
+      // 直接合成单页元数据（与 workbench.loadDirs / AdminSeatContentView.loadDirsInto 同口径）。
+      return Array.isArray(data.items)
+        ? { items: data.items, pagination: data.pagination }
+        : { items: data.dirs ?? [], pagination: legacySinglePageMeta((data.dirs ?? []).length) };
     },
 
     async loadSessions(fde: string, query: SessionQuery = {}): Promise<SessionsResponse> {

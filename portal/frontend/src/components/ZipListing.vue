@@ -2,10 +2,11 @@
 // zip 只列目录（issue #795）：jszip.loadAsync 读中央目录 ⇒ 名字/是否目录/未压缩大小/时间。
 // 刻意**不提供解压或单独下载某一项**：那需要第二个后端出口（单项流式解出），本阶段不做。
 // 空压缩包给一行 t('preview.zipEmpty')（空列表和「读不出来」必须能区分开）。
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import JSZip from 'jszip';
 import { useFileBytes } from '../composables/useFileBytes';
+import Pagination from './Pagination.vue';
 
 interface ZipEntryRow {
   name: string;
@@ -20,6 +21,28 @@ const { t } = useI18n();
 const { load } = useFileBytes();
 const entries = ref<ZipEntryRow[]>([]);
 const parsed = ref(false);
+
+// issue #1213 分页切片 3：zip 内容已全部在前端 ⇒ **纯客户端分页**（不发任何请求）。
+// 默认每页 10 条；条目少（≤ 10）时 `total_pages === 1`，Pagination 自己会处理（只一页）。
+const page = ref(1);
+const pageSize = ref(10);
+const totalPages = computed(() =>
+  (entries.value.length === 0 ? 0 : Math.ceil(entries.value.length / pageSize.value)));
+const pagedEntries = computed(() => {
+  const start = (page.value - 1) * pageSize.value;
+  return entries.value.slice(start, start + pageSize.value);
+});
+
+function onPageChange(next: number): void {
+  if (!Number.isFinite(next) || next < 1) return;
+  page.value = totalPages.value >= 1 ? Math.min(next, totalPages.value) : next;
+}
+
+function onPageSizeChange(next: number): void {
+  if (!Number.isFinite(next) || next < 1) return;
+  pageSize.value = next;
+  page.value = 1; // 切条数 ⇒ 页码归 1（与 Pagination 的双事件口径一致）
+}
 
 /** 未压缩大小：jszip 的 d.ts 没公开 _data（运行时 loadAsync 会填），拿不到就 null。 */
 function sizeOf(file: JSZip.JSZipObject): number | null {
@@ -54,6 +77,7 @@ onMounted(async () => {
     });
     rows.sort((a, b) => a.name.localeCompare(b.name));
     entries.value = rows;
+    page.value = 1;
     parsed.value = true;
   } catch {
     emit('failed', 'render_failed');
@@ -67,7 +91,8 @@ onMounted(async () => {
     <div v-else-if="entries.length === 0" class="p-4 text-sm text-slate-500">
       {{ t('preview.zipEmpty') }}
     </div>
-    <div v-else class="min-h-0 flex-1 overflow-auto">
+    <div v-else class="flex min-h-0 flex-1 flex-col">
+      <div class="min-h-0 flex-1 overflow-auto">
       <table class="w-full border-collapse text-xs">
         <thead>
           <tr class="bg-slate-100 text-left text-slate-600">
@@ -81,7 +106,7 @@ onMounted(async () => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="row in entries" :key="row.name" class="hover:bg-slate-50">
+          <tr v-for="row in pagedEntries" :key="row.name" class="hover:bg-slate-50" data-test="zip-entry-row">
             <td class="border-b border-slate-100 px-3 py-1 font-mono break-all">
               {{ row.name }}<span v-if="row.dir" class="text-slate-400">/</span>
             </td>
@@ -92,6 +117,17 @@ onMounted(async () => {
           </tr>
         </tbody>
       </table>
+      </div>
+      <Pagination
+        data-test="zip-pagination"
+        class="shrink-0 border-t border-slate-200"
+        :page="page"
+        :page_size="pageSize"
+        :total="entries.length"
+        :total_pages="totalPages"
+        @update:page="onPageChange"
+        @update:page-size="onPageSizeChange"
+      />
     </div>
   </div>
 </template>

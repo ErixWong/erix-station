@@ -18,12 +18,19 @@ export const PREVIEW_USAGE_PATH = '/api/admin/preview-ports/usage';
  * 端点 URL。`limit` = `free_blocks.items` 的条数上限（服务端缺省自有一份默认值，
  * 这里**不复制**那个默认值——缺省就是不带参数，让服务端说了算）。
  * 非正整数一律按「不指定」处理（脏值不拼进 URL，也不本地拦成 400——判据在服务端）。
+ *
+ * `after`（issue #1213 分页切片 3）= 空闲段**续页游标**（上一页最后一个空闲段起点，
+ * 即响应里的 `free_blocks.next_after`）；非负整数才拼，否则整键不出现。
  */
-export function previewUsagePath(limit?: number | null): string {
+export function previewUsagePath(limit?: number | null, after?: number | null): string {
+  const params: string[] = [];
   if (typeof limit === 'number' && Number.isInteger(limit) && limit > 0) {
-    return `${PREVIEW_USAGE_PATH}?limit=${limit}`;
+    params.push(`limit=${limit}`);
   }
-  return PREVIEW_USAGE_PATH;
+  if (typeof after === 'number' && Number.isInteger(after) && after >= 0) {
+    params.push(`after=${after}`);
+  }
+  return params.length ? `${PREVIEW_USAGE_PATH}?${params.join('&')}` : PREVIEW_USAGE_PATH;
 }
 
 /** `pool` 段（全部从响应读，页面不写死）。 */
@@ -42,11 +49,14 @@ export interface PreviewOccupiedBlock {
   fdeNames: string[];
 }
 
-/** `free_blocks` 段。`hasMore`/`limit` 缺失或脏值 ⇒ `null`（页面说「不知道」，不说「没有更多」）。 */
+/** `free_blocks` 段。`hasMore`/`limit` 缺失或脏值 ⇒ `null`（页面说「不知道」，不说「没有更多」）。
+ * `nextAfter`（#1213 切片 3）= 续页游标（服务端给的 `free_blocks.next_after`），缺失/脏值 ⇒ `null`。
+ */
 export interface PreviewFreeBlocks {
   items: number[];
   limit: number | null;
   hasMore: boolean | null;
+  nextAfter: number | null;
 }
 
 /** `summary` 段。**每个数都可能是 `null`**（缺失/脏值 ⇒ 页面显示「—」，绝不渲染成 0）。 */
@@ -153,13 +163,38 @@ export function normalizeUsage(raw: unknown): PreviewPoolUsage {
       .filter((item): item is number => item !== null)
     : [];
   const hasMoreRaw = freeRaw?.has_more;
+  const nextAfterRaw = numOrNull(freeRaw?.next_after);
   const freeBlocks: PreviewFreeBlocks = {
     items,
     limit: numOrNull(freeRaw?.limit),
     hasMore: typeof hasMoreRaw === 'boolean' ? hasMoreRaw : null,
+    // 只认整数游标（非整数 / 负 / 脏值 ⇒ null，不猜一个值出来）。
+    nextAfter: nextAfterRaw !== null && Number.isInteger(nextAfterRaw) && nextAfterRaw >= 0
+      ? nextAfterRaw : null,
   };
 
   return { pool, summary, occupiedBlocks, freeBlocks, occupiedPresent, freePresent };
+}
+
+/**
+ * 续页合并（issue #1213 分页切片 3）：把一页新的 `free_blocks` 接到已有快照后面。
+ *
+ * 口径：
+ *   - `items`：**去重后升序**拼接（服务端本来就是升序的，这里保序只是防重复/乱序脏值）；
+ *   - `hasMore` / `limit` / `nextAfter`：以**新页**为准（服务端每次都会回这三个）。
+ */
+export function appendFreePage(prev: PreviewFreeBlocks, next: PreviewFreeBlocks): PreviewFreeBlocks {
+  const merged = [...prev.items];
+  for (const start of next.items) {
+    if (!merged.includes(start)) merged.push(start);
+  }
+  merged.sort((a, b) => a - b);
+  return {
+    items: merged,
+    limit: next.limit ?? prev.limit,
+    hasMore: next.hasMore,
+    nextAfter: next.nextAfter,
+  };
 }
 
 /** 页面读数的三种可能（判据③：「不知道」不许伪装成「空」或「0」）。 */

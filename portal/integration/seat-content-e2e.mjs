@@ -334,13 +334,14 @@ test('S1 登录：口令直通拿到会话 cookie（缺口令 / 第二因素 / �
     assert.ok(probe.cookies.length >= 1, '登录没带回会话 cookie');
   });
 
-test('S2 `GET /api/admin/fdes/<eric>/dirs`：200 且 `dirs` 非空',
+test('S2 `GET /api/admin/fdes/<eric>/dirs`：200 且 `items` 非空（页码式形状）',
   { skip: probe.reasons.http || false, timeout: 60_000 }, async (t) => {
     need(t, 'http', probe.cookies);
     const r = await adminGet(`/api/admin/fdes/${FDE}/dirs`);
     assert.equal(r.status, 200, `dirs 期望 200，得到 ${r.status}：${r.text.slice(0, 160)}`);
-    assert.ok(Array.isArray(r.json?.dirs), `响应里没有 dirs 数组（body=${r.text.slice(0, 200)}）`);
-    assert.ok(r.json.dirs.length >= 1, `FDE ${FDE} 的 ~/projects 一级目录为空（dirs=${JSON.stringify(r.json.dirs)}）`);
+    assert.ok(Array.isArray(r.json?.items), `响应里没有 items 数组（body=${r.text.slice(0, 200)}）`);
+    assert.ok(r.json?.pagination && Number.isInteger(r.json.pagination.total), `缺少 pagination 元数据（body=${r.text.slice(0, 200)}）`);
+    assert.ok(r.json.items.length >= 1, `FDE ${FDE} 的 ~/projects 一级目录为空（items=${JSON.stringify(r.json.items)}）`);
   });
 
 test('S3 `GET .../sessions?page_size=2`：200 且 `items` 非空',
@@ -379,7 +380,7 @@ test('S6 `GET .../files/tree?path=<真实目录>`：200 且 `entries` 是数组�
   { skip: probe.reasons.http || false, timeout: 60_000 }, async (t) => {
     need(t, 'http', probe.cookies);
     const dirs = await adminGet(`/api/admin/fdes/${FDE}/dirs`);
-    const dir = dirs.json?.dirs?.[0]?.name;
+    const dir = dirs.json?.items?.[0]?.name;
     if (!dir) { t.diagnostic('SKIP (http)：dirs 里没有可展开的目录'); t.skip(); return; }
     const r = await adminGet(`/api/admin/fdes/${FDE}/files/tree`, { params: { path: dir } });
     assert.equal(r.status, 200, `files/tree 期望 200，得到 ${r.status}：${r.text.slice(0, 160)}`);
@@ -427,7 +428,7 @@ test('S8 路径红线：`path=../alice` ⇒ 400；`path=<dir>/.git` ⇒ 400（�
     const up = await adminGet(`/api/admin/fdes/${FDE}/files/tree`, { params: { path: '../alice' } });
     assert.equal(up.status, 400, `path=../alice 期望 400，得到 ${up.status}：${up.text.slice(0, 160)}`);
     const dirs = await adminGet(`/api/admin/fdes/${FDE}/dirs`);
-    const dir = dirs.json?.dirs?.[0]?.name;
+    const dir = dirs.json?.items?.[0]?.name;
     if (dir) {
       const g = await adminGet(`/api/admin/fdes/${FDE}/files/tree`, { params: { path: `${dir}/.git` } });
       // `.git` 只在它是目录时拦；若该目录下根本没有 .git 目录（裸仓库等）则 404，都可接受。

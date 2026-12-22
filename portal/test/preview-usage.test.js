@@ -417,6 +417,93 @@ test('#256⑤ has_more 与 limit：空闲段多于 limit ⇒ has_more=true 且 i
   await assert.rejects(() => previewPortPoolUsage(store.pool(), { freeLimit: 1.5 }), /freeLimit/);
 });
 
+test('#1213-3 空闲段继页：freeAfter 逐页拼接 = 全量，next_after 是下一页游标', async () => {
+  const store = new UsageStore();   // 全空号池：800 段全空闲
+  const first = await previewPortPoolUsage(store.pool(), { freeLimit: 300 });
+  assert.equal(first.free_blocks.items.length, 300);
+  assert.equal(first.free_blocks.has_more, true);
+  assert.equal(first.free_blocks.next_after, blockStart(299), 'next_after = 本页最后一个起点');
+
+  const second = await previewPortPoolUsage(store.pool(), { freeLimit: 300, freeAfter: first.free_blocks.next_after });
+  assert.equal(second.free_blocks.items[0], blockStart(300), '第二页从 300 段起（严格 > after）');
+  assert.equal(second.free_blocks.items.length, 300);
+  assert.equal(second.free_blocks.has_more, true);
+
+  const third = await previewPortPoolUsage(store.pool(), {
+    freeLimit: 300, freeAfter: second.free_blocks.next_after,
+  });
+  assert.equal(third.free_blocks.items.length, PREVIEW_PORT_BLOCK_COUNT - 600);
+  assert.equal(third.free_blocks.has_more, false, '取完了个 ⇒ has_more=false');
+  assert.equal(third.free_blocks.next_after, null, '没更多 ⇒ next_after=null');
+
+  const union = [
+    ...first.free_blocks.items, ...second.free_blocks.items, ...third.free_blocks.items,
+  ];
+  assert.equal(union.length, PREVIEW_PORT_BLOCK_COUNT, '三页并集恰好 800 段（不重不漏）');
+  assert.equal(new Set(union).size, PREVIEW_PORT_BLOCK_COUNT, '无重复段');
+
+  // after 超过最后一个空闲段 ⇒ 空 items + has_more=false（不是错误）。
+  const past = await previewPortPoolUsage(store.pool(), { freeLimit: 10, freeAfter: PREVIEW_PORT_POOL_END });
+  assert.deepEqual(past.free_blocks.items, []);
+  assert.equal(past.free_blocks.has_more, false);
+  assert.equal(past.free_blocks.next_after, null);
+
+  await assert.rejects(() => previewPortPoolUsage(store.pool(), { freeAfter: -1 }), /freeAfter/);
+  await assert.rejects(() => previewPortPoolUsage(store.pool(), { freeAfter: 1.5 }), /freeAfter/);
+});
+
+test('#1213-3b ?after= 续取：合法时生效；非法（非数字 / 负）⇒ 400 validation_failed + details.field=after', async () => {
+  const store = new UsageStore();
+  const { base, adminCookie, pool, close } = await startUsageServer({ store });
+  try {
+    const p1 = await fetch(`${base}/api/admin/preview-ports/usage?limit=2`, { headers: { cookie: adminCookie } });
+    const b1 = await p1.json();
+    assert.equal(b1.free_blocks.next_after, b1.free_blocks.items[1]);
+
+    const p2 = await fetch(
+      `${base}/api/admin/preview-ports/usage?limit=2&after=${b1.free_blocks.next_after}`,
+      { headers: { cookie: adminCookie } },
+    );
+    assert.equal(p2.status, 200);
+    const b2 = await p2.json();
+    assert.deepEqual(b2.free_blocks.items, [b1.free_blocks.items[1] + PREVIEW_PORT_COUNT, b1.free_blocks.items[1] + 2 * PREVIEW_PORT_COUNT],
+      '第二页接着第一页最后一个空闲段往后取');
+    assert.equal(b2.summary.free, b1.summary.free, 'summary 仍数全部空闲段（不因翻页变）');
+    assert.equal(b2.occupied_blocks.length, b1.occupied_blocks.length, 'occupied_blocks 仍全列');
+
+    // 空串 = 「留空 = 不修改」⇒ 同未传（默认首页）。
+    const blank = await fetch(`${base}/api/admin/preview-ports/usage?after=`, { headers: { cookie: adminCookie } });
+    assert.equal(blank.status, 200);
+    assert.equal((await blank.json()).free_blocks.items[0], blockStart(0));
+
+    assert.equal(pool.audit.length, 3, '三次 200 各写一行审计');
+    for (const raw of ['-1', '1.5', 'abc', ' ', '0x10']) {
+      const bad = await fetch(`${base}/api/admin/preview-ports/usage?after=${encodeURIComponent(raw)}`, {
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(bad.status, 400, `after=${JSON.stringify(raw)} 必须 400`);
+      const err = await bad.json();
+      assert.equal(err.error.code, 'validation_failed');
+      assert.equal(err.error.details.field, 'after');
+    }
+    assert.equal(pool.audit.length, 3, '400 不写审计');
+    assert.equal(store.writes.length, 0);
+  } finally {
+    await close();
+  }
+});
+
+// ⑥ `after` 不得被写成第二套池几何：handler 只透传参数、数字在 portalloc 层。
+test('#1213-3c handler 不自己算继页：只透传 freeAfter（不接块几何常量）', async () => {
+  const httpSource = fs.readFileSync(path.join(SRC_DIR, 'http.js'), 'utf8').replace(/\r\n/g, '\n');
+  const handler = functionBodyOf(httpSource, 'async function handleAdminPreviewPortsUsage(');
+  assert.ok(handler.includes('freeAfter'), 'handler 必须把 after 解成 freeAfter 传下去');
+  for (const name of ['PREVIEW_PORT_POOL_START', 'PREVIEW_PORT_POOL_END', 'PREVIEW_PORT_COUNT']) {
+    assert.equal(handler.includes(name), false, `handler 不得直接使用 ${name}（池算术属于 portalloc.previewPortPoolUsage）`);
+  }
+  assertNoPortLiterals(handler, 'handleAdminPreviewPortsUsage');
+});
+
 test('#256 pool 信封：边界 / 块大小 / 段总数全部来自 previewpool.js（不是端点自己算的）', async () => {
   const usage = await previewPortPoolUsage(new UsageStore().pool());
   assert.deepEqual(usage.pool, {

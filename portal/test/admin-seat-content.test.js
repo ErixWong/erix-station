@@ -410,7 +410,30 @@ test('#727-3 include_archived 缺席：列表不含归档、详情 404；带 =1 
     // 停用 FDE 的目录列表仍可读（目标用户解析不限 status）。
     const bobDirs = await s.get('/api/admin/fdes/bob/dirs');
     assert.equal(bobDirs.status, 200);
-    assert.deepEqual(bobDirs.body.dirs, []);
+    assert.deepEqual(bobDirs.body.items, []);
+    assert.deepEqual(bobDirs.body.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
+  } finally { await s.close(); }
+});
+
+test('#1213-3 `/api/admin/fdes/:fdeName/dirs` 页码式：page/page_size 透传 + 分页元数据', async () => {
+  const s = await startStack();
+  try {
+    const p1 = await s.get('/api/admin/fdes/alice/dirs?page=1&page_size=1');
+    assert.equal(p1.status, 200);
+    assert.deepEqual(p1.body.items.map((d) => d.name), ['proj-a']);
+    assert.deepEqual(p1.body.pagination, { page: 1, page_size: 1, total: 2, total_pages: 2 });
+
+    const p2 = await s.get('/api/admin/fdes/alice/dirs?page=2&page_size=1');
+    assert.deepEqual(p2.body.items.map((d) => d.name), ['proj-b'], '逐页并集 = 全量（name ASC）');
+
+    const over = await s.get('/api/admin/fdes/alice/dirs?page=99&page_size=1');
+    assert.equal(over.status, 200, '越界页不是错误');
+    assert.deepEqual(over.body.items, []);
+    assert.deepEqual(over.body.pagination, { page: 99, page_size: 1, total: 2, total_pages: 2 });
+
+    const dflt = await s.get('/api/admin/fdes/alice/dirs');
+    assert.deepEqual(dflt.body.pagination, { page: 1, page_size: 10, total: 2, total_pages: 1 });
+    assert.equal(dflt.body.dirs, undefined, '旧 `dirs` 形状已移除（唯一形状 = items + pagination）');
   } finally { await s.close(); }
 });
 

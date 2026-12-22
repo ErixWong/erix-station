@@ -14,6 +14,8 @@ import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js
 // 本模块把 `<userSpaceRoot>/<fde>` 的两段拼接全部交给 `userSpaceDir`，不再各处各写 `path.join(root, fdeName, …)`；
 // 目录名防护 `isSafeDirName` 也从这里**反向导入**（以前本模块自写一份，#1197 评审要求只留一份字面规则）。
 import { userSpaceDir, isSafeDirName } from '../shared/user-space-dir.js';
+// issue #1213 分页切片 3：目录列表改页码式（§1.3「页码式」）——复用共享 helpers，口径不另写一份。
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js';
 export { userSpaceDir } from '../shared/user-space-dir.js';
 
 export class DirError extends Error {
@@ -62,15 +64,22 @@ function isListedDirName(name) {
 }
 
 /**
- * GET /api/dirs → { dirs: [{ name, cwd, running_count, queued_count }] }。
+ * GET /api/dirs → `{ items: [{ name, cwd, running_count, queued_count }], pagination }`。
  * 枚举 ~/projects/ 一级目录（不存在则空列表，不 500——目录还没建过是正常态；
  * 隐藏目录不列，见 isListedDirName）；
  * 运行态聚合：runs JOIN chat_sessions 按 cwd 分组（queued = status 'queued'；
  * running = 'running' + 'cancelling'，与 sessions ACTIVE_RUN_STATES 同口径）。
+ *
+ * issue #1213 分页切片 3：形状从 `{ dirs }` 改成**页码式** `{ items, pagination }`（§1.3）：
+ * `page` 从 1 开始（非法 ⇒ 1）、`page_size` 默认 10 / 上限 100（非法 ⇒ 10）；排序 `name ASC`（
+ * 目录名字典序 = 稳定全序）；`total` = 枚举到的目录总数（同范围计数）；越界页 ⇒ 空 `items` + 真实元数据
+ *（并在跑聚合查询前短路）。运行态聚合仍按用户全量算、只给当前页取徽标（口径与「只算当前页」等价）。
  */
-export async function listDirs(pool, { userId, userSpaceRoot, fdeName, log = console } = {}) {
+export async function listDirs(pool, { userId, userSpaceRoot, fdeName, page, page_size, log = console } = {}) {
   if (!userSpaceRoot || !fdeName) throw new DirError('internal', 'userSpaceRoot/fde_name 缺失', { httpStatus: 500, en: 'userSpaceRoot/fde_name is missing' });
   const projectsRoot = path.join(userSpaceDir(userSpaceRoot, fdeName), 'projects');
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(page_size);
 
   let names = [];
   try {
@@ -80,10 +89,19 @@ export async function listDirs(pool, { userId, userSpaceRoot, fdeName, log = con
       .sort();
   } catch (err) {
     if (err?.code === 'ENOENT') {
-      return { dirs: [] }; // 目录未创建 = 尚无项目，正常空态
+      // 目录未创建 = 尚无项目，正常空态（分页元数据照出）。
+      return { items: [], pagination: paginationOf({ page: safePage, pageSize: safePageSize, total: 0 }) };
     }
     throw err;
   }
+
+  const total = names.length;
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0）：不跑聚合查询，直接给空 items + 真实元数据。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination };
+  }
+  const pageNames = names.slice((safePage - 1) * safePageSize, safePage * safePageSize);
 
   // 运行态徽标：该用户全部非终态 run 按会话 cwd 聚合（cwd 匹配的才是本目录的活跃）。
   const counts = new Map(); // cwd -> { running, queued }
@@ -108,11 +126,12 @@ export async function listDirs(pool, { userId, userSpaceRoot, fdeName, log = con
   }
 
   return {
-    dirs: names.map((name) => {
+    items: pageNames.map((name) => {
       const cwd = `~/projects/${name}`;
       const c = counts.get(cwd) ?? { running: 0, queued: 0 };
       return { name, cwd, running_count: c.running, queued_count: c.queued };
     }),
+    pagination,
   };
 }
 

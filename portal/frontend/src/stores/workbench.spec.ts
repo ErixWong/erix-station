@@ -3518,3 +3518,150 @@ describe('copilot 最终验收 ①：未知身份只有一个判据，`unknown` 
     expect(body.match(/splice\(/g) ?? [], '只许一次 splice，且删的必须是 `deltaEntry` 那一条').toHaveLength(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1213 分页切片三：侧栏会话列表 `next_cursor` 续页（loadMoreSessions）
+// ---------------------------------------------------------------------------
+describe('workbench store · issue #1213 会话列表游标续页', () => {
+  const S1 = { id: 's1', title: '一', cwd: '~/projects/demo' };
+  const S2 = { id: 's2', title: '二', cwd: '~/projects/demo' };
+  const S3 = { id: 's3', title: '三', cwd: '~/projects/demo' };
+
+  it('loadMoreSessions：带 cursor 请求并**追加**（不替换）；next_cursor=null 后返回 no-op', async () => {
+    const calls: string[] = [];
+    mockFetch((url) => {
+      calls.push(url);
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A, DIR_B], pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 } } };
+      }
+      if (url.includes('cursor=')) return { status: 200, body: { items: [S3], next_cursor: null } };
+      return { status: 200, body: { items: [S1, S2], next_cursor: 'cur-1' } };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2']);
+    expect(store.sessionsNextCursor).toBe('cur-1');
+
+    await store.loadMoreSessions();
+    const sessionCalls = calls.filter((u) => u.startsWith('/api/sessions'));
+    expect(sessionCalls).toHaveLength(2);
+    const more = new URL(sessionCalls[1]!, 'http://x');
+    expect(more.searchParams.get('cursor')).toBe('cur-1');
+    expect(more.searchParams.get('cwd')).toBe('~/projects/demo');
+    // 追加而不是替换（append 改 replace 就会在这里红）。
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
+    expect(store.sessionsNextCursor).toBeNull();
+    expect(store.sessionsLoadingMore).toBe(false);
+
+    // 到底后再点「加载更多」：不发请求（也不会去改列表）。
+    await store.loadMoreSessions();
+    expect(calls.filter((u) => u.startsWith('/api/sessions'))).toHaveLength(2);
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
+  });
+
+  it('续页按 id 去重：后端重复返回已有条目不会在列表里出现两遍', async () => {
+    mockFetch((url) => {
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 } } };
+      }
+      if (url.includes('cursor=')) return { status: 200, body: { items: [S2, S3], next_cursor: null } };
+      return { status: 200, body: { items: [S1, S2], next_cursor: 'cur-1' } };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+    await store.loadMoreSessions();
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
+  });
+
+  it('切目录 / 刷新（loadSessions 首屏路径）把游标归零', async () => {
+    const calls: string[] = [];
+    mockFetch((url) => {
+      calls.push(url);
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A, DIR_B], pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 } } };
+      }
+      const cwd = new URL(url, 'http://x').searchParams.get('cwd') ?? '';
+      if (cwd === '~/projects/other') return { status: 200, body: { items: [], next_cursor: null } };
+      return { status: 200, body: { items: [S1], next_cursor: 'cur-1' } };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+    expect(store.sessionsNextCursor).toBe('cur-1');
+
+    await store.selectDir('~/projects/other');
+    expect(store.sessionsNextCursor).toBeNull(); // 切目录 ⇒ 游标归零（旧 cwd 的游标不得留给新 cwd）
+    expect(store.sessions).toEqual([]);
+
+    // 刷新（首屏重拉）同样归零：把另一个 cwd 的游标带回来。
+    await store.selectDir('~/projects/demo');
+    expect(store.sessionsNextCursor).toBe('cur-1');
+    await store.loadSessions();
+    const last = calls.filter((u) => u.startsWith('/api/sessions')).pop()!;
+    expect(new URL(last, 'http://x').searchParams.get('cursor')).toBeNull(); // 首屏请求不带 cursor
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1']); // 列表被替换（不是追加）
+  });
+
+  it('续页失败：保留已加载列表 + 游标不变（再点一次就是同一个游标的重新尝试）', async () => {
+    let failMore = true;
+    mockFetch((url) => {
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 } } };
+      }
+      if (url.includes('cursor=')) {
+        if (failMore) return { status: 500, body: { error: { code: 'x', message: '续页炸了' } } };
+        return { status: 200, body: { items: [S3], next_cursor: null } };
+      }
+      return { status: 200, body: { items: [S1, S2], next_cursor: 'cur-1' } };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+
+    await store.loadMoreSessions();
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2']); // 旧列表保留
+    expect(store.sessionsNextCursor).toBe('cur-1'); // 游标不变
+    expect(store.sessionsLoadingMore).toBe(false); // loading 已收（可重试）
+
+    failMore = false;
+    await store.loadMoreSessions(); // 重试 = 同一个游标
+    const retryUrl = new URL(
+      vi.mocked(fetch).mock.calls.filter(([u]) => String(u).includes('cursor=')).pop()![0] as string,
+      'http://x',
+    );
+    expect(retryUrl.searchParams.get('cursor')).toBe('cur-1');
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
+    expect(store.sessionsNextCursor).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issue #1213 评审返修：旧后端只回 `{ dirs }`（无 `items`/`pagination`）时按**全量单页**处理
+// ---------------------------------------------------------------------------
+describe('workbench store · issue #1213 评审返修：旧 `{dirs}` 形状不造多页', () => {
+  const MANY_DIRS = Array.from({ length: 15 }, (_, i) => ({
+    name: `d${i + 1}`,
+    cwd: `~/projects/d${i + 1}`,
+    running_count: 0,
+    queued_count: 0,
+  }));
+
+  it('旧形状 15 个目录 ⇒ 分页元数据固定单页（page_size=15、total_pages=1），不按请求的 10 推多页', async () => {
+    mockFetch((url) => {
+      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: MANY_DIRS } };
+      return { status: 200, body: { items: [], next_cursor: null } };
+    });
+    const store = useWorkbenchStore();
+    await store.loadDirs();
+
+    expect(store.dirs).toHaveLength(15); // 全量渲染
+    expect(store.dirsPage).toBe(1);
+    expect(store.dirsTotal).toBe(15);
+    expect(store.dirsPageSize).toBe(15); // = items.length（而不是请求里的 10）
+    expect(store.dirsTotalPages).toBe(1); // 单页 ⇒ 页码条不出现
+
+    // 就算有人硬发第 2 页，旧后端仍回同一份全量 ⇒ 仍落回单页、不重复（不会 15+15）。
+    await store.setDirsPage(2);
+    expect(store.dirs).toHaveLength(15);
+    expect(store.dirsPage).toBe(1);
+    expect(store.dirsTotalPages).toBe(1);
+  });
+});

@@ -22,8 +22,11 @@ function mountBrowser(opts: { scope?: 'cwd' | 'all'; cwd?: string | null } = {})
   return { scope, cwd, browser, stop: () => s.stop() };
 }
 
-const resp = (items: PickerSession[]) =>
-  new Response(JSON.stringify({ items, next_cursor: null }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+const resp = (items: PickerSession[]) => page(items, null);
+
+/** 带 `next_cursor` 的一页（issue #1213 分页切片 3：`/api/sessions` 仍是 cursor 式）。 */
+const page = (items: PickerSession[], next_cursor: string | null) =>
+  new Response(JSON.stringify({ items, next_cursor }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 
 /** 受控 fetch：每次调用返回的 promise 由调用方决定 resolve 时机（竞态测试用）。 */
 function controlledFetch() {
@@ -161,5 +164,168 @@ describe('useSessionBrowser（issue #94 评审裁决瘦身版）', () => {
     calls[0].deferred.resolve(resp([{ id: 'late' }]));
     await settle();
     expect(browser.items.value).toEqual([]); // 卸载后迟到响应被丢弃
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issue #1213 分页切片三：`next_cursor` 续页（loadMore / hasMore / loadingMore / retry 分支）
+// ---------------------------------------------------------------------------
+describe('useSessionBrowser · issue #1213 游标续页', () => {
+  it('首屏带 next_cursor ⇒ hasMore 为真；loadMore() 带 cursor + limit=100 并**追加**（不是替换）', async () => {
+    const pages: Array<{ items: PickerSession[]; next: string | null }> = [
+      { items: [{ id: 's1' }, { id: 's2' }], next: 'cur-1' },
+      { items: [{ id: 's3' }], next: null },
+    ];
+    let i = 0;
+    const fetchMock = vi.fn(async () => {
+      const p = pages[Math.min(i, pages.length - 1)];
+      i += 1;
+      return page(p.items, p.next);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { browser, stop } = mountBrowser();
+    await settle();
+    expect(browser.items.value.map((s) => s.id)).toEqual(['s1', 's2']);
+    expect(browser.hasMore.value).toBe(true);
+    expect(urlOf(fetchMock, 0).searchParams.get('cursor')).toBeNull();
+
+    browser.loadMore();
+    expect(browser.loadingMore.value).toBe(true); // 续页专用 loading（不把整张列表变加载态）
+    expect(browser.loading.value).toBe(false);
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const more = urlOf(fetchMock, 1);
+    expect(more.searchParams.get('cursor')).toBe('cur-1');
+    expect(more.searchParams.get('limit')).toBe('100');
+    expect(more.searchParams.get('cwd')).toBe('~/projects/demo');
+    // 追加：旧两条还在，新的一条接在后面（append 改 replace 就会在这里红）。
+    expect(browser.items.value.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
+    expect(browser.hasMore.value).toBe(false); // next_cursor=null ⇒ 到底
+    stop();
+  });
+
+  it('到底（next_cursor: null）后 hasMore 为假，再调 loadMore() 不发请求', async () => {
+    const fetchMock = vi.fn(async () => page([{ id: 'only' }], null));
+    vi.stubGlobal('fetch', fetchMock);
+    const { browser, stop } = mountBrowser();
+    await settle();
+    expect(browser.hasMore.value).toBe(false);
+    browser.loadMore();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(browser.items.value.map((s) => s.id)).toEqual(['only']);
+    stop();
+  });
+
+  it('条件（scope/cwd）变更 ⇒ 游标归零、首屏替换（不带上一轮的 cursor）', async () => {
+    const pages: Array<{ items: PickerSession[]; next: string | null }> = [
+      { items: [{ id: 'p1' }], next: 'cur-old' },
+      { items: [{ id: 'q1' }], next: null },
+    ];
+    let i = 0;
+    const fetchMock = vi.fn(async () => {
+      const p = pages[Math.min(i, pages.length - 1)];
+      i += 1;
+      return page(p.items, p.next);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { scope, browser, stop } = mountBrowser();
+    await settle();
+    expect(browser.hasMore.value).toBe(true);
+
+    scope.value = 'all';
+    await settle();
+    const url = urlOf(fetchMock, 1);
+    expect(url.searchParams.get('cursor')).toBeNull(); // 游标已归零
+    expect(url.searchParams.get('limit')).toBe('100');
+    expect(browser.items.value.map((s) => s.id)).toEqual(['q1']); // 替换
+    expect(browser.hasMore.value).toBe(false);
+    stop();
+  });
+
+  it('条件变更时续页在飞 ⇒ 迟到续页响应被丢弃（请求序号）', async () => {
+    const calls = controlledFetch();
+    const { scope, browser, stop } = mountBrowser();
+    await settle();
+    calls[0].deferred.resolve(page([{ id: 's1' }], 'cur-1'));
+    await settle();
+    expect(browser.hasMore.value).toBe(true);
+
+    browser.loadMore(); // calls[1] = 续页，挂起
+    await settle();
+    expect(calls).toHaveLength(2);
+    expect(new URL(calls[1].url, 'http://x').searchParams.get('cursor')).toBe('cur-1');
+
+    scope.value = 'all'; // 条件变更：calls[2] 首屏
+    await settle();
+    expect(calls).toHaveLength(3);
+    calls[2].deferred.resolve(page([{ id: 'new' }], null));
+    await settle();
+    expect(browser.items.value.map((s) => s.id)).toEqual(['new']);
+
+    calls[1].deferred.resolve(page([{ id: 'stale-more' }], 'cur-2')); // 迟到的续页
+    await settle();
+    expect(browser.items.value.map((s) => s.id)).toEqual(['new']); // 未被追加
+    expect(browser.hasMore.value).toBe(false); // 游标也未被旧响应写回
+    stop();
+  });
+
+  it('续页失败 ⇒ 保留已有列表 + error 可见；retry() 重发**同一个游标**（不是重拉第一页）', async () => {
+    let failMore = true;
+    const fetchMock = vi.fn(async () => {
+      if (fetchMock.mock.calls.length === 1) return page([{ id: 's1' }, { id: 's2' }], 'cur-1');
+      if (failMore) {
+        return new Response(JSON.stringify({ error: { code: 'x', message: '续页炸了' } }), {
+          status: 500, headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return page([{ id: 's3' }], null);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { browser, stop } = mountBrowser();
+    await settle();
+    expect(browser.hasMore.value).toBe(true);
+
+    browser.loadMore();
+    await settle();
+    expect(browser.error.value).toBe('续页炸了'); // 错误可见
+    expect(browser.items.value.map((s) => s.id)).toEqual(['s1', 's2']); // 旧列表保留
+    expect(browser.hasMore.value).toBe(true); // 游标不变
+    expect(browser.loadingMore.value).toBe(false);
+
+    failMore = false;
+    browser.retry();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const retried = urlOf(fetchMock, 2);
+    expect(retried.searchParams.get('cursor')).toBe('cur-1'); // 同一个游标
+    expect(retried.searchParams.get('limit')).toBe('100');
+    expect(browser.error.value).toBeNull();
+    expect(browser.items.value.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
+    stop();
+  });
+
+  it('首屏失败 ⇒ retry() 重拉第一页（不带 cursor）', async () => {
+    let fail = true;
+    const fetchMock = vi.fn(async () => {
+      if (fail) return new Response(JSON.stringify({ error: { code: 'x', message: '首屏炸了' } }), {
+        status: 500, headers: { 'Content-Type': 'application/json' },
+      });
+      return page([{ id: 'a' }], null);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { browser, stop } = mountBrowser();
+    await settle();
+    expect(browser.error.value).toBe('首屏炸了');
+    expect(browser.items.value).toEqual([]);
+    fail = false;
+    browser.retry();
+    await settle();
+    const retried = urlOf(fetchMock, 1);
+    expect(retried.searchParams.get('cursor')).toBeNull();
+    expect(retried.searchParams.get('limit')).toBe('100');
+    expect(retried.searchParams.get('cwd')).toBe('~/projects/demo');
+    expect(browser.items.value.map((s) => s.id)).toEqual(['a']);
+    stop();
   });
 });

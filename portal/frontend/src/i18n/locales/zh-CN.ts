@@ -267,6 +267,8 @@ export const zhCN = {
     browse: '浏览会话',
     browseTitle: '浏览会话（Ctrl/⌘+K）',
     noSessions: '暂无会话',
+    // issue #1213 分页切片 3：侧栏会话列表接 `next_cursor` 续页（LoadMore 按钮文案）
+    loadMoreSessions: '加载更多会话',
     // issue #107：会话卡片内联重命名（铅笔图标按钮的 title/aria-label + 编辑框占位符；#112 改 SVG 图标）
     rename: '重命名',
     renamePlaceholder: '会话名称',
@@ -704,6 +706,8 @@ export const zhCN = {
     listLabel: '会话列表',
     empty: '该范围暂无会话',
     staleListKept: '（旧列表已保留）',
+    // issue #1213 分页切片 3：接 `next_cursor` 续页（LoadMore 按钮文案）
+    loadMore: '加载更多会话',
   },
   // 子 run（delegation）只读抽屉 + 工具卡（issue #delegate P3）。
   // 状态键集 = `lib/delegate.ts#DELEGATE_ROSTER_STATES` 的 7 值 + `unknown`（脏值/缺位的中性态），
@@ -1097,6 +1101,7 @@ export const zhCN = {
         untitled: '（无标题）',
         dirLabel: '应用',
         dirAll: '全部应用',
+        dirsLoadFailed: '应用列表加载失败（已保留上一页）：',
         refresh: '刷新',
         running: '运行中',
         runningCount: '{count} 运行',
@@ -1763,6 +1768,8 @@ export const zhCN = {
       freeMissing: '服务端没有给出空闲段列表（free_blocks 缺失）。',
       freeMore: '只显示前 {shown} 段，还有更多（服务端 limit={limit}）：别以为号池只剩这些。',
       freeMoreNoLimit: '只显示前 {shown} 段，还有更多：别以为号池只剩这些。',
+      // issue #1213 分页切片 3：空闲段续页（`?after=<next_after>`，LoadMore 按钮文案）
+      loadMore: '加载更多空闲段',
       partialTitle: '注意：{count} 个段被「部分占用」——选段时要避开',
       partialBody: '这些段里已经有 1 到「每段端口数 − 1」个活行，它们不是空闲段（也不在空闲列表里）。改块选段请绕开它们，否则服务端会 409。',
       inconsistent: '服务端返回的数自相矛盾（{issues}）：本页按原样显示，请勿据此选段。',
