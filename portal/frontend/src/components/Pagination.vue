@@ -98,9 +98,11 @@ const sizeOptions = computed<number[]>(() => {
 const prevDisabled = computed(() => props.loading || current.value <= 1);
 const nextDisabled = computed(() => props.loading || lastPage.value < 1 || current.value >= lastPage.value);
 
-function goTo(target: number) {
+function goTo(requested: number) {
   if (props.loading) return;
-  if (!Number.isFinite(target) || target < 1 || target > lastPage.value) return;
+  if (!Number.isFinite(requested) || requested < 1) return;
+  // 越界页（数据缩水后的 page > total_pages）：点「上一页」落回末页，而不是无反应。
+  const target = lastPage.value >= 1 ? Math.min(requested, lastPage.value) : requested;
   if (target === current.value) return;
   emit('update:page', target);
 }

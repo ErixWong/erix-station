@@ -203,6 +203,14 @@ describe('Pagination（通用页码分页）', () => {
     expect(sequence).toEqual(['1', '…', '6', '7', '8', '9', '10', '11', '12', '13', '14', '…', '20']);
   });
 
+  it('越界页（page > total_pages）点「上一页」落回末页，不是无反应', async () => {
+    const { wrapper, onPage } = mountPagination({ page: 9, total_pages: 3, total: 25 });
+    const prev = wrapper.get('[data-test="pagination-prev"]');
+    expect(prev.attributes('disabled')).toBeUndefined();
+    await prev.trigger('click');
+    expect(onPage).toHaveBeenLastCalledWith(3);
+  });
+
   it('调用方传的 data-test 覆盖根钩子（其余钩子不受影响）', () => {
     const wrapper = mount(Pagination, {
       props: { page: 1, page_size: 10, total: 10, total_pages: 1 },

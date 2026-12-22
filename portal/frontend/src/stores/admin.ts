@@ -5,6 +5,7 @@
 import { defineStore } from 'pinia';
 import QRCode from 'qrcode';
 import { api, toDisplayText } from '../api';
+import type { PaginatedResponse } from '../lib/pagination';
 import { i18n } from '../i18n';
 // issue #350：号池占用总览（GET /api/admin/preview-ports/usage）的请求面与归一化都在 lib 里（纯函数可单测）。
 import {
@@ -295,16 +296,8 @@ interface ProvidersResponse {
   items: LlmProvider[];
 }
 
-interface UsersResponse {
-  items: AdminUser[];
-  // issue #1213：页码式分页的元数据（`docs/api/portal.md` §1.3）。旧后端 / 部分桩缺该键 ⇒ 按 0 兜底。
-  pagination?: {
-    page?: number;
-    page_size?: number;
-    total?: number;
-    total_pages?: number;
-  };
-}
+// issue #1213：页码式分页响应（`{ items, pagination }`，类型在 `lib/pagination.ts` 共用）。
+type UsersResponse = PaginatedResponse<AdminUser>;
 
 /** 用户列表默认每页条数（与服务端 `admin.js#LIST_USERS_DEFAULT_PAGE_SIZE` / `docs/api/portal.md` §1.3 同口径）。 */
 const USERS_PAGE_SIZE = 10;

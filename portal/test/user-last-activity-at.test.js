@@ -559,6 +559,10 @@ class AdminActivityPool {
       this.users.push(row);
       return { rows: [this.#returning(sql, row)] };
     }
+    // listUsers 的 COUNT(*)（issue #1213 页码式分页）：与主查询同 WHERE 的总数。
+    if (/SELECT COUNT\(\*\)::int AS total/.test(sql)) {
+      return { rows: [{ total: this.users.length }] };
+    }
     // listUsers
     if (sql.includes('FROM users') && sql.includes('LEFT JOIN')) {
       return {
