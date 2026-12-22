@@ -194,11 +194,16 @@ audited, echoed in errors, or materialized into an FDE container.
 resets `last_check_ok = false`, `tools_cache = '[]'`, `tools_cache_at = NULL`; the server must be
 tested and refreshed again before it can be enabled. Those same writes also bump
 `mcp_servers.config_version` (migration `0066`). `testServer` / `refreshTools` read it before the
-network call and check it with a CAS on **both** the success and the failure branch (`WHERE id = $1
-AND config_version = $n` for writes; a read-only compare for a failed refresh, which writes no cache
-or gate); a mismatch means the config changed while the operation was running, so the stale result
-(old `last_check_ok` / `last_error_code` / `tools_cache`, or a stale error) is discarded and the call
-answers `mcp_config_changed`.
+network call and check it with an **atomic** CAS on **both** the success and the failure branch (the
+check, the `mcp_call_logs` write and the audit row all share one transaction): writes use a row-locking
+`UPDATE ... WHERE id = $1 AND config_version = $n`, while the failed-refresh branch locks the row
+with `SELECT config_version ... FOR UPDATE` inside the transaction and compares under that lock (it
+writes no cache and no gate). The row lock serialises "compare → write log → commit" against config
+updates (`updateServer` / `setCredentialValue` / `clearCredentialValue`), so no config change can slip
+in between the comparison and the log write. A mismatch means the config changed while the operation
+was running, so the stale result (old `last_check_ok` / `last_error_code` / `tools_cache`, or a stale
+error) is discarded — only an `mcp_config_changed` log row is recorded — and the call answers
+`mcp_config_changed`.
 
 ---
 

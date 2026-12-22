@@ -176,9 +176,13 @@ CREATE INDEX mcp_call_logs_created_idx   ON mcp_call_logs (created_at);
 **配置失效**：修改 `url`、`protocol`、`timeout_ms` 或任一凭据槽值，都会把 `last_check_ok` 置回
 false、`tools_cache` 清成 `'[]'`、`tools_cache_at` 清空；必须重新测试与刷新后才能启用。同一批写入还会把
 `mcp_servers.config_version` +1（迁移 `0066`）。`testServer` / `refreshTools` 在网络调用前读一次该值，
-成功与**失败**分支都校 CAS（写入用 `WHERE id = $1 AND config_version = $n`；刷新失败分支只读比对，不写
-缓存也不写闸）；对不上 ⇒ 运行期间配置变过 ⇒ 旧结果被丢弃（既不写 `last_check_ok` / 旧 `last_error_code` /
-`tools_cache`，也不把旧错误冒充当前配置的结果），调用回 `mcp_config_changed`。
+成功与**失败**分支都校**原子** CAS（都与 `mcp_call_logs` / 审计写入同一事务）：写入用带行锁的
+`UPDATE ... WHERE id = $1 AND config_version = $n`；刷新**失败**分支在事务里 `SELECT config_version ...
+FOR UPDATE` 锁行后比对（不写缓存也不写闸）——行锁把「比对 → 写日志 → 提交」与配置更新
+（`updateServer` / `setCredentialValue` / `clearCredentialValue`）串行化，所以比对通过后到日志落库之前
+不可能再插进一次配置变更；对不上 ⇒ 运行期间配置变过 ⇒ 旧结果被丢弃（既不写 `last_check_ok` / 旧
+`last_error_code` / `tools_cache`，也不把旧错误冒充当前配置的结果，只记一条 `mcp_config_changed` 日志），
+调用回 `mcp_config_changed`。
 
 ---
 

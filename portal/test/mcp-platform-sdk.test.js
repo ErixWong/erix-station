@@ -158,7 +158,9 @@ class FakeUpstreamPool {
       srv.tools_cache_at = params[2];
       return { rows: [], rowCount: 1 };
     }
-    if (s === 'SELECT config_version FROM mcp_servers WHERE id = $1') {
+    if (s === 'SELECT config_version FROM mcp_servers WHERE id = $1 FOR UPDATE') {
+      // 行锁读（refreshTools 失败分支的原子 CAS）：hook 供测试注入「读取前已并发改配置」的交错。
+      this.onSelectForUpdate?.(params[0]);
       const srv = this.servers.find((x) => x.id === params[0]);
       return { rows: srv ? [{ config_version: srv.config_version }] : [], rowCount: srv ? 1 : 0 };
     }
@@ -1282,4 +1284,80 @@ test('refreshTools（切片 7）：失败但配置未变 ⇒ 照常写错误日�
   assert.equal(out.errorCode, 'mcp_call_timeout');
   assert.equal(pool.logs.at(-1).error_code, 'mcp_call_timeout');
   assert.equal(auditsOf(pool, 'admin.mcp_tools_refreshed').length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 7b. 切片 8：refreshTools 失败分支的 config_version 校验必须是原子 CAS（行锁）
+// ---------------------------------------------------------------------------
+
+test('refreshTools（切片 8）：失败分支用事务 + SELECT ... FOR UPDATE 原子校 config_version', async () => {
+  const pool = basePool({ servers: [{ ...SERVER, last_check_ok: false, last_error_code: null, tools_cache: [] }] });
+  const failing = () => ({
+    async listTools() { throw new UpstreamError(UPSTREAM_ERRORS.TIMEOUT, '超时了'); },
+    async captured() { return { requestText: 'req', responseText: 'resp' }; },
+    async close() {},
+  });
+  const out = await refreshTools(pool, 'srv-1', { actorId: 'u-admin', now: NOW, clientFactory: failing });
+  assert.equal(out.ok, false);
+  assert.equal(out.errorCode, 'mcp_call_timeout');
+
+  const iBegin = pool.statements.indexOf('BEGIN');
+  const iLock = pool.statements.indexOf('SELECT config_version FROM mcp_servers WHERE id = $1 FOR UPDATE');
+  const iLog = pool.statements.findIndex((s) => s.startsWith('INSERT INTO mcp_call_logs'));
+  const iAudit = pool.statements.findIndex((s) => s.startsWith('INSERT INTO audit_log'));
+  const iCommit = pool.statements.lastIndexOf('COMMIT');
+  assert.ok(iBegin >= 0, '必须开事务');
+  assert.ok(iLock > iBegin, '版本比对必须在事务里用 FOR UPDATE 锁行（原子 CAS）');
+  assert.ok(iLog > iLock, '日志写入在锁行比对之后、同一事务内');
+  assert.ok(iAudit > iLog, '审计与日志同事务');
+  assert.ok(iCommit > iAudit, '最后 COMMIT');
+  assert.ok(
+    !pool.statements.some((s) => s === 'SELECT config_version FROM mcp_servers WHERE id = $1'),
+    '不得再用无锁的普通 SELECT 比对 config_version',
+  );
+});
+
+test('refreshTools（切片 8）：失败路径中版本读取之后配置变化 ⇒ 行锁读看到新代际，不写旧错误', async () => {
+  const pool = basePool({ servers: [{ ...SERVER, last_check_ok: false, last_error_code: null, tools_cache: [] }] });
+  // 交错：网络调用期间（版本已读过）配置被 updateServer / setCredentialValue 改掉，
+  // 行锁读拿到的是新代际 ⇒ 必须判为 mcp_config_changed，旧超时错误不得落库。
+  pool.onSelectForUpdate = () => { pool.servers[0].config_version += 1; };
+  const failing = () => ({
+    async listTools() { throw new UpstreamError(UPSTREAM_ERRORS.TIMEOUT, '超时了'); },
+    async captured() { return { requestText: 'req', responseText: 'resp' }; },
+    async close() {},
+  });
+  const out = await refreshTools(pool, 'srv-1', { actorId: 'u-admin', now: NOW, clientFactory: failing });
+  assert.equal(out.ok, false);
+  assert.equal(out.count, 0);
+  assert.equal(out.errorCode, 'mcp_config_changed');
+  const srv = pool.servers[0];
+  assert.deepEqual(srv.tools_cache, [], '不写缓存');
+  assert.equal(srv.last_error_code, null, '旧错误不得写上去');
+  const log = pool.logs.at(-1);
+  assert.equal(log.kind, 'tools_list');
+  assert.equal(log.error_code, 'mcp_config_changed', '落库的只能是配置变更标记，不是旧超时错误');
+  assert.equal(pool.logs.length, 1, '只记一条日志');
+  assert.equal(auditsOf(pool, 'admin.mcp_tools_refreshed').length, 0, 'CAS 失败不写审计');
+  assert.ok(
+    pool.statements.indexOf('SELECT config_version FROM mcp_servers WHERE id = $1 FOR UPDATE') >= 0,
+    '失败分支必须走 FOR UPDATE 原子比对',
+  );
+});
+
+test('testServer（切片 8）：CAS UPDATE 与日志写入在同一事务内（失败/成功皆然）', async () => {
+  const pool = basePool({ servers: [{ ...SERVER, last_check_ok: false, tools_cache: [] }] });
+  const failing = () => ({
+    async listTools() { throw new UpstreamError(UPSTREAM_ERRORS.UNREACHABLE, '连不上'); },
+    async captured() { return { requestText: 'req', responseText: 'resp' }; },
+    async close() {},
+  });
+  const out = await testServer(pool, 'srv-1', { actorId: 'u-admin', now: NOW, clientFactory: failing });
+  assert.equal(out.errorCode, 'mcp_unreachable');
+  const iBegin = pool.statements.indexOf('BEGIN');
+  const iCas = pool.statements.findIndex((s) => s.includes('WHERE id = $1 AND config_version = $5'));
+  const iLog = pool.statements.findIndex((s) => s.startsWith('INSERT INTO mcp_call_logs'));
+  const iCommit = pool.statements.lastIndexOf('COMMIT');
+  assert.ok(iBegin >= 0 && iCas > iBegin && iLog > iCas && iCommit > iLog,
+    'testServer 的 config_version CAS 与日志写入必须在同一事务、按序执行');
 });

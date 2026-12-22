@@ -1039,8 +1039,9 @@ export async function testServer(pool, id, {
  * 连接 + `tools/list`，归一化（`name` 非空、`description` 字符串≤1000、`inputSchema` 对象；
  * 上限 500 个），写 `tools_cache` + `tools_cache_at`，写 `mcp_call_logs`（`kind='tools_list'`）、
  * 同事务记审计 `admin.mcp_tools_refreshed`。失败同样不抛 500。
- * 并发闸同 `testServer`（成功/失败分支都校 CAS）：成功分支 CAS 写 `tools_cache`，失败分支只读比对
- * `config_version`（不写缓存/闸/错误码）；代际对不上 ⇒ 不写缓存、日志记旧结果作废，返回 `mcp_config_changed`。
+ * 并发闸同 `testServer`（成功/失败分支都校原子 CAS）：成功分支 CAS 写 `tools_cache`，失败分支在事务里
+ * `SELECT ... FOR UPDATE` 锁行后比对 `config_version`（不写缓存/闸/错误码，比对与日志写入被行锁串行化）；
+ * 代际对不上 ⇒ 不写缓存、日志记旧结果作废，返回 `mcp_config_changed`。
  * @returns {Promise<{ok: boolean, tools: Array, count: number, errorCode?: string}>}
  */
 export async function refreshTools(pool, id, {
@@ -1082,15 +1083,18 @@ export async function refreshTools(pool, id, {
 
   let configChanged = false;
   await withTransaction(pool, async (tx) => {
-    // 两个分支都校 `config_version`（CAS）：
-    //   · 成功：CAS 写 tools_cache；
-    //   · 失败：只读比对代际（不写缓存/闸/错误码），代际变了就不把旧错误冒充当前配置的结果。
+    // 两个分支都**原子**校 `config_version`（§3 Config invalidation）：
+    //   · 成功：`UPDATE ... WHERE id=$1 AND config_version=$4` 自带行锁的 CAS 写 tools_cache；
+    //   · 失败：`SELECT ... FOR UPDATE` 锁住该行后比对代际（不写缓存/闸/错误码）——
+    //     行锁把「比对 → 写日志 → 提交」与 `updateServer` / `setCredentialValue` 的配置更新串行化，
+    //     所以比对通过后到日志落库之前不可能再插进一次配置变更；代际对不上就只记一条
+    //     `mcp_config_changed` 日志（旧错误不得冒充当前配置的结果），返回 `mcp_config_changed`。
     const applied = ok
       ? await tx.query(
         `UPDATE mcp_servers
             SET tools_cache = $2::jsonb, tools_cache_at = $3, updated_at = now()
           WHERE id = $1 AND config_version = $4`, [id, JSON.stringify(tools), at, configVersion])
-      : await tx.query('SELECT config_version FROM mcp_servers WHERE id = $1', [id]);
+      : await tx.query('SELECT config_version FROM mcp_servers WHERE id = $1 FOR UPDATE', [id]);
     const matches = ok
       ? Number(applied?.rowCount ?? 0) > 0
       : (applied?.rows?.length ?? 0) > 0 && Number(applied.rows[0].config_version) === Number(configVersion);
