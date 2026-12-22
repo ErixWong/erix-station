@@ -5,6 +5,7 @@
 import { defineStore } from 'pinia';
 import QRCode from 'qrcode';
 import { api, toDisplayText } from '../api';
+import type { PaginatedResponse } from '../lib/pagination';
 import { i18n } from '../i18n';
 // issue #350：号池占用总览（GET /api/admin/preview-ports/usage）的请求面与归一化都在 lib 里（纯函数可单测）。
 import {
@@ -296,16 +297,11 @@ interface ProvidersResponse {
   items: LlmProvider[];
 }
 
-interface UsersResponse {
-  items: AdminUser[];
-  // issue #1213 第一片：服务端分页的游标（`null` = 到底）。旧后端缺该键 ⇒ 读作 `null`（不报错）。
-  next_cursor?: string | null;
-}
+// issue #1213：页码式分页响应（`{ items, pagination }`，类型在 `lib/pagination.ts` 共用）。
+type UsersResponse = PaginatedResponse<AdminUser>;
 
-/** 用户列表页长（与服务端 `admin.js#LIST_USERS_DEFAULT_LIMIT` / `docs/api/portal.md` §1.3 同口径）。 */
-const USERS_PAGE_SIZE = 20;
-/** 服务端上限（`LIST_USERS_MAX_LIMIT`）：轮询刷新一次要回「已加载条数」时不得越过它。 */
-const USERS_MAX_LIMIT = 100;
+/** 用户列表默认每页条数（与服务端 `admin.js#LIST_USERS_DEFAULT_PAGE_SIZE` / `docs/api/portal.md` §1.3 同口径）。 */
+const USERS_PAGE_SIZE = 10;
 
 interface GitHostsResponse {
   items: GitHost[];
@@ -390,11 +386,15 @@ export const useAdminStore = defineStore('admin', {
     // 否则一个慢的旧搜索/旧「加载更多」会晚到并覆盖掉新搜索的列表。
     // 放在 state 里（而非模块级）以便是单测能观察它，也避免多个 pinia 实例互相干扰。
     usersReqSeq: 0,
-    // issue #1213 第一片：用户列表的服务端分页状态。
-    //   `usersNextCursor`：下一页游标（`null` = 已到底，列表底部的「加载更多」就不显示）。
-    //   `usersQuery`：**当前已加载那份列表对应的搜索词**（轮询刷新与翻页必须用同一个口径，
+    // issue #1213：用户列表的**页码式**分页状态。
+    //   `usersQuery`：**当前已渲染那份列表对应的搜索词**（翻页/轮询刷新必须用同一个口径，
     //   否则刷新会把搜索结果覆盖成无搜索的第一页）。
-    usersNextCursor: null as string | null,
+    //   `usersPage` 1-based；`usersPageSize` 缺省 10；`usersTotal` / `usersTotalPages` 来自响应
+    //   的 `pagination` 元数据（缺键时兜底为 0，旧后端不会把页面弄崩）。
+    usersPage: 1,
+    usersPageSize: USERS_PAGE_SIZE,
+    usersTotal: 0,
+    usersTotalPages: 0,
     usersQuery: '',
     // issue #800：用户列表「周期 / 用量」列。与 users 的加载**分开**：网关挂了只让这一列空着。
     keyUsage: [] as KeyUsageRow[],
@@ -633,32 +633,42 @@ export const useAdminStore = defineStore('admin', {
     /**
      * 旧 loadUsers：`GET /api/admin/users`。
      *
-     * issue #1213 第一片：改为**服务端分页**。
-     *   - `{ q, cursor, append }`：`q` = 服务端搜索词（对 login/display_name/fde_name 子串匹配）；
-     *     `cursor` = 上一页的 `next_cursor`；`append` = 把本页追加到已加载列表（加载更多）。
+     * issue #1213：**页码式**服务端分页。
+     *   - `{ q, page, page_size }`：`q` = 服务端搜索词（对 login/display_name/fde_name 子串匹配）；
+     *     `page` = 1-based 页码；`page_size` = 每页条数。
      *   - 不传 `q` ⇒ **沿用当前搜索词**（`usersQuery`）—— 所以 `loadUsers()` 无参调用在编辑/删除后
-     *     重拉第一页时不会静静地把搜索中的列表换回全量。
-     *   - 不传 `cursor` / `append: false` ⇒ 重置为第一页（首次加载与搜索变化时走这条）。
-     *   - `usersNextCursor` 来自响应 `next_cursor`（`null` = 到底）。
+     *     重拉时不会静静地把搜索中的列表换回全量。
+     *   - 不传 `page` ⇒ **用 1**（搜索/筛选变化 / 刷新重启时回第一页）；不传 `page_size` ⇒ 用当前的 `usersPageSize`。
+     *   - 响应里的 `pagination` 写回 `usersPage` / `usersPageSize` / `usersTotal` / `usersTotalPages`
+     *     （缺键时按 0 兜底，旧后端 / 只回 `{items}` 的桩不会把页面弄崩）。
+     *   - 代次保护：旧请求的响应（或错）晚到时 `mySeq !== usersReqSeq` ⇒ 丢弃；`usersLoading` 只由当代请求收尾。
      */
-    async loadUsers(opts: { q?: string; cursor?: string | null; append?: boolean } = {}): Promise<string | null> {
-      const append = opts.append === true;
+    async loadUsers(opts: { q?: string; page?: number; page_size?: number } = {}): Promise<string | null> {
       const q = (typeof opts.q === 'string' ? opts.q : this.usersQuery).trim();
+      const page = typeof opts.page === 'number' && Number.isFinite(opts.page) && opts.page >= 1
+        ? Math.floor(opts.page) : 1;
+      const pageSize = typeof opts.page_size === 'number' && Number.isFinite(opts.page_size) && opts.page_size >= 1
+        ? Math.floor(opts.page_size) : this.usersPageSize;
       // 代次：本次请求一开始就自增。旧请求的响应晚到时 `mySeq !== this.usersReqSeq` ⇒ 丢弃。
+      // `page_size` 乐观更新：搜索防抖 / 翻页等后续请求会读 `usersPageSize`；若等到响应才写，
+      // 刚切完页长、响应未回时发出的搜索会拿到旧页长（并凭更新的代次把切页长请求顶掉）。
+      this.usersPageSize = pageSize;
       const mySeq = ++this.usersReqSeq;
       this.usersLoading = true;
       this.fdeErr = null;
       try {
         const params = new URLSearchParams();
         if (q !== '') params.set('q', q);
-        params.set('limit', String(USERS_PAGE_SIZE));
-        if (append && opts.cursor) params.set('cursor', opts.cursor);
+        params.set('page', String(page));
+        params.set('page_size', String(pageSize));
         const data = await api<UsersResponse>(`/api/admin/users?${params.toString()}`);
-        // 过期响应：已经被更新的请求（新搜索 / 更晚的加载）取代了，一个字也不写（也不报错）。
+        // 过期响应：已经被更新的请求（新搜索 / 翻页）取代了，一个字也不写（也不报错）。
         if (mySeq !== this.usersReqSeq) return null;
-        const items = data.items ?? [];
-        this.users = append ? [...this.users, ...items] : items;
-        this.usersNextCursor = data.next_cursor ?? null;
+        this.users = data.items ?? [];
+        this.usersPage = data.pagination?.page ?? page;
+        this.usersPageSize = data.pagination?.page_size ?? pageSize;
+        this.usersTotal = data.pagination?.total ?? 0;
+        this.usersTotalPages = data.pagination?.total_pages ?? 0;
         this.usersQuery = q;
         this.usersLoaded = true;
         return null;
@@ -674,54 +684,32 @@ export const useAdminStore = defineStore('admin', {
     },
 
     /**
-     * issue #1213 第一片：**只刷新已加载那份**（管理台每 3s 的生命周期轮询走这里）。
+     * issue #1213：**只刷新当前页**（管理台每 3s 的生命周期轮询走这里）。
      *
-     * 为什么不是再调一次 `loadUsers()`：那会把列表**重置回第一页 20 条** —— 管理员刚「加载更多」
-     * 刷了两页，三秒后就自己缩回去，而且 append 的页全丢。这里按「当前已加载的条数」把内容逐页
-     * 刷回来（`limit` 夹 1..100，所以超过 100 条时要**翻多页**才能把已加载的那些拿全——
-     * 一页截到 100 就把 120 条的列表静静削成 100，那也是一次「自己缩回去」）。
-     * `usersNextCursor` 用最后一页的响应重算（保持翻页能力）；
-     * **任一页失败 ⇒ 整体放弃、保留旧列表**（也不报错——轮询失败不应每 3s 往页面掸一次错）。
-     * 代次检查覆盖整个循环：期间若有更新的请求（新搜索等）起来，本刷新全部丢弃。
+     * 按当前 `usersQuery` / `usersPage` / `usersPageSize` 重拉同一页并**原地替换**：
+     *   - 不重置页码（刷新把管理员刚翻到的第 3 页退回第 1 页，等于白翻）；
+     *   - 已有请求在飞则跳过（那可能是一次刚发出的搜索/翻页）；
+     *   - 代次检查覆盖整个请求：期间若有更新的请求起来，本刷新结果全部丢弃；
+     *   - 失败保留旧列表、不报错（轮询失败不应每 3s 往页面掸一次错）；下一次轮询会再试。
      */
     async refreshUsers(): Promise<void> {
-      // 已有请求在飞：不抢——它可能是一次刚发出的搜索，拿旧 `usersQuery` 去刷只会白写一轮。
       if (this.usersLoading) return;
-      // `loaded` = 当前已加载的条数（刷新的目标）；`target` 只决定**第一页**的 limit：
-      // 一条都没有时至少按页长 20 要（首屏口径，现有判据钉着）。
-      const loaded = this.users.length;
-      const target = Math.max(loaded, USERS_PAGE_SIZE);
       const mySeq = ++this.usersReqSeq;
-      const collected: AdminUser[] = [];
-      let cursor: string | null = null;
-      let pages = 0;
       try {
-        for (;;) {
-          const want = Math.min(Math.max(pages === 0 ? target : loaded - collected.length, 0), USERS_MAX_LIMIT);
-          const params = new URLSearchParams();
-          if (this.usersQuery !== '') params.set('q', this.usersQuery);
-          params.set('limit', String(want));
-          if (cursor) params.set('cursor', cursor);
-          const data = await api<UsersResponse>(`/api/admin/users?${params.toString()}`);
-          // 过期：期间起了更新的请求 ⇒ 整个刷新放弃（旧列表也不动）。
-          if (mySeq !== this.usersReqSeq) return;
-          const page = data.items ?? [];
-          collected.push(...page);
-          const next = data.next_cursor ?? null;
-          pages += 1;
-          // 停下来：到底 / 游标没前进（防服务端异常时死循环）/ 这一页比要的短（列表已缩）/ 已刷够原本的条数。
-          if (!next || next === cursor || page.length < want || collected.length >= loaded || pages >= 50) {
-            cursor = next;
-            break;
-          }
-          cursor = next;
-        }
+        const params = new URLSearchParams();
+        const q = this.usersQuery.trim();
+        if (q !== '') params.set('q', q);
+        params.set('page', String(this.usersPage));
+        params.set('page_size', String(this.usersPageSize));
+        const data = await api<UsersResponse>(`/api/admin/users?${params.toString()}`);
+        // 过期：期间起了更新的请求 ⇒ 整个刷新放弃（旧列表也不动）。
         if (mySeq !== this.usersReqSeq) return;
-        this.users = collected;
-        this.usersNextCursor = cursor;
+        this.users = data.items ?? [];
+        this.usersTotal = data.pagination?.total ?? 0;
+        this.usersTotalPages = data.pagination?.total_pages ?? 0;
         this.usersLoaded = true;
       } catch {
-        // 任一页失败：保留已渲染的列表（不报错、不重置）。下一次轮询会再试。
+        // 失败：保留已渲染的列表（不报错、不重置）。下一次轮询会再试。
       }
     },
 

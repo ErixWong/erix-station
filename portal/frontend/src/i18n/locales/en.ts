@@ -21,6 +21,13 @@ export const en = {
     noDir: '(no application)',
     createFirstDir: 'Create an application first',
     logout: 'Sign out',
+    // issue #1213: copy for the shared page-number pagination component (components/Pagination.vue)
+    paginationLabel: 'Pagination',
+    paginationPrev: 'Previous',
+    paginationNext: 'Next',
+    paginationPageSize: 'Rows per page',
+    paginationPageSizeOption: '{size} per page',
+    paginationSummary: '{total} total · page {page} of {totalPages}',
     // issue #332：`platformAdminHint` / `goToAdmin` 与 zh-CN 同步删除（无工位平台管理员已被路由守卫
     // 送去管理台，这两句在工作台上不可达；键集对齐由 localeParity.spec + `satisfies MessageSchema` 钉）。
   },
@@ -2072,8 +2079,7 @@ export const en = {
       noFdeNameHint: 'This user has no fde_name configured; no LLM config needed.',
       searchPlaceholder: 'Search login, display name, or FDE name',
       searchEmpty: 'No users match your search.',
-      // issue #1213 slice 1: server-side pagination "load more" footer + key-usage truncation notice.
-      loadMore: 'Load more',
+      // issue #1213: key-usage truncation notice for the FDE user list (the page-number bar itself lives in common.pagination*).
       keyUsageTruncated: 'Usage data is incomplete: not every gateway key could be fetched, so some users show “—” for period / usage. Treat the numbers below as partial.',
       loadingUsers: 'Loading users',
       // issue #648: red marker + expandable reasons for FDE-name drift (users.fde_name renamed while

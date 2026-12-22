@@ -58,7 +58,7 @@
 | 管理 | `PUT /api/admin/fdes/:fdeName/git-credential` | 配置一个 Git 主机凭据 |
 | 管理 | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | 删除一个 Git 主机凭据 |
 | 管理 | `GET /api/admin/fdes` | FDE 下拉的最小读面（恒全量，不随用户表分页失效；#1213）：`{items: [{fde_name, login}]}`，只含 `fde_name` 非空用户，按 `fde_name` 升序；需 admin 权限 |
-| 管理 | `GET /api/admin/users?q=&limit=&cursor=` | 用户列表（不含密码哈希/TOTP 种子）。**服务端分页（#1213）**：`q` 对 `login`/`display_name`/`fde_name` 大小写无关子串匹配（空/纯空白视同未给；超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`）；`limit` 默认 20、上限 100（非数字或非正数回落默认 20）；`cursor` 为上页 `next_cursor`（按 `(created_at, login, id)` 的 keyset，**在排序键 `(created_at, login, id)` 翻页期间未变**的前提下不重不漏——重新激活会改写 `login`，所以跨改名不保证；非法 ⇒ 400 `validation_failed`，`details.field='cursor'`）；响应 `{items, next_cursor}`（`next_cursor` 为 `null` = 到底）；不传参数 = 第一页 20 条 |
+| 管理 | `GET /api/admin/users?q=&page=&page_size=` | 用户列表（不含密码哈希/TOTP 种子）。**页码式分页（#1213，§1.3）**：`q` 对 `login`/`display_name`/`fde_name` 大小写无关子串匹配（空/纯空白视同未给；超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`）；`page` 从 1 开始（非法 ⇒ 1），`page_size` 缺省 10、上限 100（非法 ⇒ 10，超上限 ⇒ 100）；响应 `{items, pagination: {page, page_size, total, total_pages}}`，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界页返回空 `items` + 真实元数据；排序为全序 `created_at ASC, login ASC, id ASC` |
 | 管理 | `POST /api/admin/users` | 创建本地 FDE 用户 |
 | 管理 | `PATCH /api/admin/users/:id` | 更新用户资料、角色、FDE 名称或状态 |
 | 管理 | `DELETE /api/admin/users/:id` | 停用用户；有 FDE 资源时异步下线（用户行永久保留） |
@@ -263,10 +263,48 @@
 
 ### 1.3 分页
 
-列表端点统一 cursor 分页：
+分页有**两套**约定，按场景二选一：**后台表格类列表用页码式**（见下），**无界流 / 文件树 / 事件历史继续 cursor 式**。
+
+#### cursor 式（流、文件树、事件历史）
+
+无界列表端点统一 cursor 分页：
 
 - 请求：`?cursor=<opaque>&limit=<1..100，默认 20>`
 - 响应：`{ "items": [...], "next_cursor": "<opaque|null>" }`（`next_cursor` 为 `null` 表示到底）
+
+集合没有固定上界、客户端按流消费时用这一套：`GET /api/files/tree`（`after/limit`）、管理台工位文件树、
+事件历史（`before/limit`）、管理台审计（`before/limit`）、macro runs（`cursor/limit`）、管理台会话列表（`cursor/limit`）。
+
+#### 页码式（后台表格类列表）
+
+请求（GET query 参数，与筛选参数并列）：
+
+```
+?page=1&page_size=10&q=ali
+```
+
+- `page`：从 **1** 开始；缺省 1；非法（非数字 / <1）⇒ 回落 1。
+- `page_size`：缺省 **10**，上限 **100**；非法（非数字 / <1）⇒ 回落 10；超上限 ⇒ 夹到 100。
+- 响应回显**服务端实际生效**的 `page` / `page_size`（被夹过时能看出来）。
+
+响应（通用分页 DTO；`items` 形状不动，分页元数据统一挂 `pagination`）：
+
+```json
+{
+  "items": [ ... ],
+  "pagination": { "page": 1, "page_size": 10, "total": 137, "total_pages": 14 }
+}
+```
+
+- `total`：与主查询**同 WHERE** 的 `COUNT(*)`。
+- `total_pages = ceil(total / page_size)`（`total = 0` 时为 0）。
+- 越界 `page`（> `total_pages`）⇒ 返回空 `items` + 真实 `pagination`（不 404、不报错）。
+- 排序必须稳定全序（用户表：`created_at ASC, login ASC, id ASC`），`OFFSET = (page - 1) * page_size`。
+- 后端复用同一个分页辅助（`paginationOf({ page, pageSize, total })`）；前端复用同一个 `PaginationMeta` 类型
+  与通用组件 `Pagination.vue`。
+
+哪些端点用哪套：`GET /api/admin/users` 目前是页码式；管理台审计、macro runs、管理台会话列表仍是 cursor 式
+（后续切片再迁）。
 
 ### 1.4 写操作幂等
 
@@ -6540,8 +6578,8 @@ All user-management routes require `requireAdmin`: no session returns `401 unaut
 
 ### `GET /api/admin/fdes`
 
-FDE 下拉用的**最小读面**（issue #1213 第一片）。`GET /api/admin/users` 现在是服务端分页的（默认一页 20 条），
-下拉若继续读它就会静静地少掉第 21 个以后的工位 —— 所以单开一个**恒全量**的端点：
+FDE 下拉用的**最小读面**（issue #1213 第一片）。`GET /api/admin/users` 是分页的（默认一页 10 条），
+下拉若继续读它就会静静地少掉第 11 个以后的工位 —— 所以单开一个**恒全量**的端点：
 
 ```json
 { "items": [ { "fde_name": "alpha", "login": "alice" } ] }
@@ -6551,9 +6589,9 @@ FDE 下拉用的**最小读面**（issue #1213 第一片）。`GET /api/admin/us
 
 ### `GET /api/admin/users`
 
-Returns `{ "items": [...], "next_cursor": <string|null> }` (#1213: `next_cursor` is the keyset cursor for the next page, `null` at the end). Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale`（#828 P1：账号级语言偏好，`'zh-CN'` | `'en'`）, and `offboarding` (`null` or `{ "state", "step", "error", "errorEn", "workspace_purge_after" }`; `errorEn` is an **additive optional** English leg — see the note below the onboarding retry endpoint). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
+Returns `{ "items": [...], "pagination": { "page", "page_size", "total", "total_pages" } }`（#1213：页码式分页，见 §1.3）。Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale`（#828 P1：账号级语言偏好，`'zh-CN'` | `'en'`）, and `offboarding` (`null` or `{ "state", "step", "error", "errorEn", "workspace_purge_after" }`; `errorEn` is an **additive optional** English leg — see the note below the onboarding retry endpoint). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
 
-分页参数（#1213）：`q` 对 `login`/`display_name`/`fde_name` 做大小写无关子串匹配（空/纯空白 = 未给）；**`q` 超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`**。`limit` 默认 20、上限 100（非数字或非正数回落默认 20）。`cursor` 为上页 `next_cursor`；解不开或形状非法——包括 `id` 不是合法 UUID——⇒ 400 `validation_failed`，`details.field='cursor'`。keyset 的「不重不漏」承诺**仅在排序键 `(created_at, login, id)` 翻页期间未变时成立**：重新激活会改写 `login`，所以翻页中改过名的行可能重复或被跳过。
+分页参数（#1213，§1.3 页码式约定）：`q` 对 `login`/`display_name`/`fde_name` 做大小写无关子串匹配（空/纯空白 = 未给）；**`q` 超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`**。`page` 从 1 开始，非法（非数字或 <1）回落 1；`page_size` 缺省 10、上限 100（非数字或 <1 回落 10，超上限夹到 100）。`total` 是与主查询同 WHERE 的 `COUNT(*)`；`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0）；越界页（`page > total_pages`）返回空 `items` + 真实分页元数据，而不是报错。排序为稳定全序 `created_at ASC, login ASC, id ASC`，`OFFSET = (page - 1) * page_size`。
 
 
 **管理台用户表的渲染口径（issue #817，纯前端，不动本契约）**：这些字段在表里只占**一列**（列名「工位 / Seat」），

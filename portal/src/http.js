@@ -2444,12 +2444,13 @@ async function handleAdminApi(req, res, ctx, url) {
   // admin 用户管理（issue #38 Phase B2 admin UI）
   if (pathname === '/api/admin/users') {
     if (req.method === 'GET') {
-      // issue #1213 第一片：服务端分页（keyset）。`q` / `limit` / `cursor` 校验与缺省回落全在
-      // `admin.listUsers`（非法 cursor ⇒ 400 `validation_failed` + `details.field='cursor'`）。
+      // issue #1213：页码式服务端分页。`q` / `page` / `page_size` 的解析与缺省回落全在
+      // `admin.listUsers`（`q` >100 字符 ⇒ 400 `validation_failed` + `details.field='q'`；
+      // `page` / `page_size` 非法回落、`page_size` 上限 100 也在那里）。
       return sendJson(res, 200, await admin.listUsers(ctx.pool, {
         q: url.searchParams.get('q'),
-        limit: url.searchParams.get('limit'),
-        cursor: url.searchParams.get('cursor'),
+        page: url.searchParams.get('page'),
+        page_size: url.searchParams.get('page_size'),
       }));
     }
     if (req.method === 'POST') {

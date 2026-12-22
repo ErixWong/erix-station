@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useI18n } from 'vue-i18n';
 import ModalShell from '../components/ModalShell.vue';
 import AppIcon from '../components/AppIcon.vue'; // #817 步 3：表格动作列的图标（几何在 `lib/icons.ts`）
-import LoadMore from '../components/LoadMore.vue'; // issue #1213 第一片：用户列表底部「加载更多」
+import Pagination from '../components/Pagination.vue'; // issue #1213：用户列表底部页码条
 import UserLlmPane from '../components/UserLlmPane.vue';
 import FdePreviewPortsPane from '../components/FdePreviewPortsPane.vue';
 import { useAdminStore, type LlmModel, type AdminUser, type LlmProvider, type KeyUsageRow } from '../stores/admin';
@@ -114,10 +114,10 @@ const deleteUser = computed(() =>
 const filteredUsers = computed(() => admin.users);
 // 注：`filteredUsers` 现在是 `admin.users` 的透传（服务端已过滤）。
 /**
- * issue #1213 第一片：列表不再做客户端过滤——搜索词现在走**服务端**（`?q=`），
+ * issue #1213：列表不再做客户端过滤——搜索词现在走**服务端**（`?q=`），
  * 所以渲染的就是 `admin.users` 本身。保留这个名字只为少改模板（口径已变：它是一个透传）。
- * 搜索输入防抖（同 AdminAuditView 的 300ms）：连打不逐字发请求；到点后**重置到第一页**
- *（`append: false`）—— 数据集变了，旧游标作废。
+ * 搜索输入防抖（同 AdminAuditView 的 300ms）：连打不逐字发请求；到点后**重置到第 1 页**
+ * 并带当前 `page_size`（`admin.usersPageSize` 在请求发出时就已乐观更新，见 `stores/admin.ts#loadUsers`）。
  */
 const SEARCH_DEBOUNCE_MS = 300;
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -125,13 +125,33 @@ function onSearchInput() {
   if (searchTimer !== null) clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     searchTimer = null;
-    void admin.loadUsers({ q: searchTerm.value, append: false });
+    // 数据集变了 ⇒ 页码回第 1 页（旧页码在新数据集下没有意义）；
+    // 显式带上 `page_size`：若刚切过页长且响应未回，也要拿新值。
+    void admin.loadUsers({ q: searchTerm.value, page: 1, page_size: admin.usersPageSize });
   }, SEARCH_DEBOUNCE_MS);
 }
-/** 加载更多：拿当前游标追加下一页（无游标那么没得可加载，按钮此时也不显示）。 */
-function loadMoreUsers() {
-  if (!admin.usersNextCursor) return;
-  void admin.loadUsers({ q: admin.usersQuery, cursor: admin.usersNextCursor, append: true });
+/**
+ * 切每页条数时组件会**同发** `update:pageSize` 与 `update:page`(1)（见 Pagination.vue 头第 4 条）。
+ * 两个事件在同一个同步 tick 里到达：这里由 `onPageSizeChange` 独占发一次请求（带新 page_size），
+ * 紧随其后的那个 `update:page`(1) 必须被吞掉——否则它拿的是 store 里**还没回写的旧 page_size**
+ * 再发一次请求，而 store 的代次保护会让后发的旧 size 请求胜出，条数就白切了。
+ */
+let skipPairedPageEvent = false;
+/** 翻页：带当前搜索词与当前每页条数（旧页码从不当作该页的附庸）。 */
+function onPageChange(page: number) {
+  if (skipPairedPageEvent) return;
+  void admin.loadUsers({ q: admin.usersQuery, page, page_size: admin.usersPageSize });
+}
+/** 切每页条数：页码归 1（`page_size` 以本次选中的值为准，同 tick 的配对 `update:page` 被上面吞掉）。
+ * 若搜索防抖还在排队，先取消它——否则它到点后再发一条，拿的搜索词是新的但会顶掉本次请求。 */
+function onPageSizeChange(pageSize: number) {
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  skipPairedPageEvent = true;
+  queueMicrotask(() => { skipPairedPageEvent = false; });
+  void admin.loadUsers({ q: searchTerm.value, page: 1, page_size: pageSize });
 }
 const deleteMatchesLogin = computed(() =>
   // 口径与后端一致（大小写无关）：UI 层是 JS 归一，仅用于确认框（真正唯一性以 SQL 侧 lower() 为准）。
@@ -260,16 +280,16 @@ async function onAddUser() {
         delete rowErrors[admin.lastReactivatedUserId];
         rowMessages[admin.lastReactivatedUserId] = t('admin.fde.userReactivated');
       }
-      // issue #1213 第一片（评审返修）：列表已服务端分页（按 `created_at ASC`，新建/刚重新激活的用户
-      // 排最后）⇒ 总数超过 20 条时新建完根本看不到。`addUser` 里那次 `loadUsers()` 拿到的仍是
-      // 搜索词下的第一页，所以这里**把搜索框换成新用户的 login 并重新按它掉一次**，
+      // issue #1213（评审返修）：列表已服务端分页（按 `created_at ASC`，新建/刚重新激活的用户
+      // 排最后）⇒ 默认每页 10 条时新建完根本看不到。`addUser` 里那次 `loadUsers()` 拿到的仍是
+      // 搜索词下的第一页，所以这里**把搜索框换成新用户的 login 并回第 1 页重新按它拉一次**，
       // 让刚建的那一行一定在列表里。login 必须在 `closeAddUser()` 清空表单前先存下来。
       const createdLogin = userForm.login.trim();
       closeAddUser();
       if (admin.totpOnce) showTotp.value = true;
       if (createdLogin !== '') {
         searchTerm.value = createdLogin;
-        await admin.loadUsers({ q: createdLogin, append: false });
+        await admin.loadUsers({ q: createdLogin, page: 1 });
       }
     }
   } finally {
@@ -931,9 +951,7 @@ watch(
   (active) => {
     if (active && lifecyclePoll === null) {
       lifecyclePoll = setInterval(() => {
-        // issue #1213 第一片：**不再每 3s 重拉全量第一页**（那会把刚「加载更多」出来的页全丢掉、
-        // 列表自己缩回 20 条）。`refreshUsers()` 只要回「当前已加载的条数」（同搜索词），
-        // 状态变化（onboarding/offboarding 进度）照样可见，已追加的页不会被重置。
+        // issue #1213：轮询**只刷当前页**（同搜索词、同页码、同每页条数），不重置页码也不丢状态。
         if (!admin.usersLoading) void admin.refreshUsers();
       }, 3000);
     } else if (!active && lifecyclePoll !== null) {
@@ -1275,15 +1293,18 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div><!-- /user-table-scroll（#817 步 4：整表横滚的容器） -->
-      <!-- issue #1213 第一片：服务端分页的「加载更多」页脚（详情同样走服务端，不再客户端过滤）。 -->
-      <LoadMore
-        v-if="admin.usersLoaded && admin.users.length > 0"
-        class="px-4 py-2"
-        :has-more="admin.usersNextCursor !== null"
+      <!-- issue #1213：页码条（取代旧「加载更多」）。`usersTotal > 0` 才显示——
+           越界页（items 空而 total 真）也保留页码条，否则管理员翻过头就无路可退。 -->
+      <Pagination
+        v-if="admin.usersLoaded && admin.usersTotal > 0"
+        :page="admin.usersPage"
+        :page_size="admin.usersPageSize"
+        :total="admin.usersTotal"
+        :total_pages="admin.usersTotalPages"
         :loading="admin.usersLoading"
-        :label="t('admin.fde.loadMore')"
-        data-test="users-load-more"
-        @load-more="loadMoreUsers"
+        data-test="users-pagination"
+        @update:page="onPageChange"
+        @update:page-size="onPageSizeChange"
       />
     </div>
   </section>

@@ -58,7 +58,7 @@
 | Admin | `PUT /api/admin/fdes/:fdeName/git-credential` | Configures a Git host credential |
 | Admin | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | Deletes a Git host credential |
 | Admin | `GET /api/admin/fdes` | Minimal read surface for the FDE dropdown (always complete, unaffected by user-list pagination; #1213): `{items: [{fde_name, login}]}`, only users with a non-empty `fde_name`, ascending by `fde_name`; admin-only |
-| Admin | `GET /api/admin/users?q=&limit=&cursor=` | User list (excludes password hash/TOTP seed). **Server-side pagination (#1213)**: `q` is a case-insensitive substring match over `login`/`display_name`/`fde_name` (empty/whitespace means absent; longer than 100 characters gives 400 `validation_failed` with `details.field='q'`); `limit` defaults to 20, capped at 100 (a non-numeric or non-positive `limit` falls back to 20); `cursor` is the previous page's `next_cursor` (keyset over `(created_at, login, id)`, no drops or repeats **as long as the sort key `(created_at, login, id)` does not change between pages** — reactivation rewrites `login`, so a rename during pagination is not covered; invalid gives 400 `validation_failed` with `details.field='cursor'`); the response is `{items, next_cursor}` (`next_cursor` is `null` at the end); no parameters = the first page of 20 |
+| Admin | `GET /api/admin/users?q=&page=&page_size=` | User list (excludes password hash/TOTP seed). **Page-number pagination (#1213, §1.3)**: `q` is a case-insensitive substring match over `login`/`display_name`/`fde_name` (empty/whitespace means absent; longer than 100 characters gives 400 `validation_failed` with `details.field='q'`); `page` starts at 1 (illegal ⇒ 1), `page_size` defaults to 10 and is capped at 100 (illegal ⇒ 10, above the cap ⇒ 100); the response is `{items, pagination: {page, page_size, total, total_pages}}` with `total_pages = ceil(total / page_size)` (0 when `total = 0`) and an out-of-range page returning empty `items` plus the real metadata; ordering is the stable total order `created_at ASC, login ASC, id ASC` |
 | Admin | `POST /api/admin/users` | Creates a local FDE user |
 | Admin | `PATCH /api/admin/users/:id` | Updates a user's profile, role, FDE name, or status |
 | Admin | `DELETE /api/admin/users/:id` | Deactivates a user; when it has FDE resources, offboards asynchronously (the user row is kept permanently) |
@@ -263,10 +263,50 @@ All non-2xx responses use a single shared envelope:
 
 ### 1.3 Pagination
 
-List endpoints use uniform cursor pagination:
+There are **two** pagination conventions — pick by scenario: **admin table-like lists use page numbers** (below),
+while **unbounded streams / file trees / event history keep cursor pagination**.
+
+#### Cursor pagination (streams, file trees, event history)
+
+Unbounded list endpoints use uniform cursor pagination:
 
 - Request: `?cursor=<opaque>&limit=<1..100, default 20>`
 - Response: `{ "items": [...], "next_cursor": "<opaque|null>" }` (`next_cursor` being `null` means there is nothing further)
+
+This is the right shape when the collection has no fixed bound and the client consumes it as a stream: `GET /api/files/tree`
+(`after/limit`), the admin seat file tree, event history (`before/limit`), admin audit (`before/limit`), macro runs
+(`cursor/limit`), and seat sessions (`cursor/limit`).
+
+#### Page-number pagination (admin table lists)
+
+Request (GET query parameters, alongside the filter parameters):
+
+```
+?page=1&page_size=10&q=ali
+```
+
+- `page`: starts at **1**; absent ⇒ 1; illegal (non-numeric / < 1) ⇒ falls back to 1.
+- `page_size`: default **10**, capped at **100**; illegal (non-numeric / < 1) ⇒ falls back to 10; above the cap ⇒ clamped to 100.
+- The response echoes the `page` / `page_size` the server **actually used** (so a clamped value is visible).
+
+Response (one shared pagination DTO; the `items` shape is unchanged, the metadata hangs off `pagination`):
+
+```json
+{
+  "items": [ ... ],
+  "pagination": { "page": 1, "page_size": 10, "total": 137, "total_pages": 14 }
+}
+```
+
+- `total`: the `COUNT(*)` taken with the **same WHERE** as the query.
+- `total_pages = ceil(total / page_size)` (`total = 0` ⇒ 0).
+- An out-of-range `page` (> `total_pages`) ⇒ empty `items` + the real `pagination` metadata (no 404, no error).
+- Ordering must be a **stable total order** (users: `created_at ASC, login ASC, id ASC`), `OFFSET = (page - 1) * page_size`.
+- The backend reuses one helper (`paginationOf({ page, pageSize, total })`); the frontend reuses one `PaginationMeta` type
+  and the shared `Pagination.vue` component.
+
+Which endpoints use which: `GET /api/admin/users` is page-numbered today; admin audit, macro runs and seat sessions are
+still cursor-paginated (to be migrated in a later slice).
 
 ### 1.4 Idempotency of write operations
 
@@ -6551,8 +6591,8 @@ All user-management routes require `requireAdmin`: no session returns `401 unaut
 
 ### `GET /api/admin/fdes`
 
-The **minimal read surface** behind the FDE dropdown (issue #1213 slice 1). `GET /api/admin/users` is now server-paginated
-(20 per page by default), so a dropdown reading it would silently lose FDE seats past the 20th — hence a separate, **always
+The **minimal read surface** behind the FDE dropdown (issue #1213 slice 1). `GET /api/admin/users` is paginated
+(10 per page by default), so a dropdown reading it would silently lose FDE seats past the 10th — hence a separate, **always
 complete** endpoint:
 
 ```json
@@ -6564,9 +6604,9 @@ admin-only (same guard as the neighbouring admin endpoints).
 
 ### `GET /api/admin/users`
 
-Returns `{ "items": [...], "next_cursor": <string|null> }` (#1213: `next_cursor` is the keyset cursor for the next page, `null` at the end). Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale` (#828 P1: per-account language preference, `'zh-CN'` | `'en'`), and `offboarding` (`null` or `{ "state", "step", "error", "errorEn", "workspace_purge_after" }`; `errorEn` is an **additive optional** English leg — see the note below the onboarding retry endpoint). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
+Returns `{ "items": [...], "pagination": { "page", "page_size", "total", "total_pages" } }` (#1213: page-number pagination, see §1.3). Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale` (#828 P1: per-account language preference, `'zh-CN'` | `'en'`), and `offboarding` (`null` or `{ "state", "step", "error", "errorEn", "workspace_purge_after" }`; `errorEn` is an **additive optional** English leg — see the note below the onboarding retry endpoint). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
 
-Pagination parameters (#1213): `q` is a case-insensitive substring match over `login`/`display_name`/`fde_name` (empty/whitespace = absent); **`q` longer than 100 characters gives 400 `validation_failed` with `details.field='q'`**. `limit` defaults to 20 and is capped at 100 (a non-numeric or non-positive value falls back to the default 20). `cursor` is the previous page's `next_cursor`; an unparsable or malformed cursor — including an `id` that is not a valid UUID — gives 400 `validation_failed` with `details.field='cursor'`. The keyset promise (no drops, no repeats) holds **only while the sort key `(created_at, login, id)` stays unchanged between pages**: reactivation rewrites `login`, so a row renamed mid-pagination may be repeated or skipped.
+Pagination parameters (#1213, §1.3 page-number convention): `q` is a case-insensitive substring match over `login`/`display_name`/`fde_name` (empty/whitespace = absent); **`q` longer than 100 characters gives 400 `validation_failed` with `details.field='q'`**. `page` starts at 1 and an illegal value (non-numeric or < 1) falls back to 1; `page_size` defaults to 10 and is capped at 100 (non-numeric or < 1 falls back to 10, above the cap is clamped to 100). `total` is the `COUNT(*)` taken with the same WHERE; `total_pages = ceil(total / page_size)` (0 when `total = 0`); a page past `total_pages` returns empty `items` plus the real pagination metadata rather than an error. Ordering is the stable total order `created_at ASC, login ASC, id ASC` with `OFFSET = (page - 1) * page_size`.
 
 
 **Rendering of the admin user table (issue #817, pure frontend, this contract is untouched)**: these fields occupy **one column** in the table, headed `工位` in the zh locale and Seat in the en locale; the header strings live in portal/frontend/src/i18n/locales/zh-CN.ts:2030 and en.ts:2049,

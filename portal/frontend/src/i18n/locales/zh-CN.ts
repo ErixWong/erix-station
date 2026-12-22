@@ -32,6 +32,13 @@ export const zhCN = {
     noDir: '（无应用）',
     createFirstDir: '先创建应用',
     logout: '登出',
+    // issue #1213：通用页码分页组件的文案（components/Pagination.vue）
+    paginationLabel: '分页',
+    paginationPrev: '上一页',
+    paginationNext: '下一页',
+    paginationPageSize: '每页条数',
+    paginationPageSizeOption: '每页 {size} 条',
+    paginationSummary: '共 {total} 条 · 第 {page} / {totalPages} 页',
     // issue #332：`platformAdminHint` / `goToAdmin` 两句已删——无工位的平台管理员被路由守卫
     // 直接送进管理台，上两句在工作台上永久不可达（不留「以防万一」的死文案）。en.ts 同步删。
   },
@@ -2057,8 +2064,7 @@ export const zhCN = {
       noFdeNameHint: '该用户未配置 fde_name，无需 LLM 配置。',
       searchPlaceholder: '搜索登录名、显示名或 FDE 名称',
       searchEmpty: '没有匹配的用户。',
-      // issue #1213 第一片：服务端分页的「加载更多」页脚 + key-usage 截断提示。
-      loadMore: '加载更多',
+      // issue #1213：服务端分页的 key-usage 截断提示（页码条本身在 common.pagination* 里）。
       keyUsageTruncated: '用量数据不完整：网关的密钥未全部取回，部分用户的「周期 / 用量」显示为「—」。以下数据仅供参照。',
       loadingUsers: '正在加载用户',
       // issue #648：FDE 名漂移（`users.fde_name` 被改名后 5 张表还钉旧名）的标红与展开原因文案。

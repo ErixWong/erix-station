@@ -1,13 +1,13 @@
-// issue #1213 第一片（后端）：`listUsers` 服务端分页（keyset）+ `listAdminFdes`（FDE 下拉最小读面）。
+// issue #1213（后端）：`listUsers` **页码式**服务端分页（`page/page_size` + `pagination` DTO）+ `listAdminFdes`。
 //
 // 隔离约定（docs/testing.md §2.1）：注入 fake pool，零真 DB。
-// fake 的红线：**按 SQL 说的做**——筛选/游标/排序/页长都从 SQL 里的 `$n` 位与字面谓词读出来，
-// 而不是让产品去调 fake 的私有方法。这样「把 ILIKE 谓词删掉」「把游标比较去掉」「把多取一行的探针
-// 去掉」这类变异会被本文件直接抓死（判据落在产品 SQL 上，不落在 fake 上）。
+// fake 的红线：**按 SQL 说的做**——筛选/排序/页长/偏移都从 SQL 里的 `$n` 位与字面谓词读出来，
+// 而不是让产品去调 fake 的私有方法。这样「删掉 ILIKE 谓词」「COUNT 与主查询 WHERE 不一致」
+// 「OFFSET 少减 1」「LIMIT 用成 page」这类变异会被本文件直接抓死。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { listUsers, listAdminFdes, decodeUserCursor, AdminError } from '../src/admin.js';
+import { listUsers, listAdminFdes, paginationOf, AdminError } from '../src/admin.js';
 
 const mkId = (n) => `1213f000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const mkAt = (n) => new Date(Date.UTC(2026, 0, 1, 0, 0, n));
@@ -34,6 +34,24 @@ class UsersPool {
     this.statements = [];
   }
 
+  /** 按 SQL 里的 ILIKE 谓词筛行（没有谓词就不筛）——fake 只照 SQL 做。 */
+  #filter(text, params) {
+    let rows = this.users.map((u) => ({
+      id: u.id, login: u.login, display_name: u.display_name ?? null,
+      email: null, role: 'fde', fde_name: u.fde_name ?? null,
+      auth_source: 'local', status: 'active',
+      created_at: u.created_at, last_activity_at: null, last_login_at: null,
+    }));
+    const qm = text.match(/users\.login ILIKE \$(\d+)/);
+    if (qm) {
+      const like = String(params[Number(qm[1]) - 1]);
+      const kw = like.replace(/^%/, '').replace(/%$/, '').toLowerCase();
+      rows = rows.filter((r) => [r.login, r.display_name, r.fde_name]
+        .some((v) => typeof v === 'string' && v.toLowerCase().includes(kw)));
+    }
+    return rows;
+  }
+
   async query(sql, params = []) {
     const text = String(sql);
     this.statements.push({ sql: text, params });
@@ -49,38 +67,14 @@ class UsersPool {
       return { rows };
     }
 
+    // `listUsers` 的 `COUNT(*)`：与主查询同一套 WHERE，只是没有 ORDER BY。
+    if (/SELECT COUNT\(\*\)::int AS total/.test(text)) {
+      return { rows: [{ total: this.#filter(text, params).length }] };
+    }
+
     // `listUsers` 主查询（带 ORDER BY users.created_at）；漂移体检的 join 查询没有这段，不会误命中。
     if (/FROM users/.test(text) && /ORDER BY users\.created_at/.test(text)) {
-      let rows = this.users.map((u) => ({
-        id: u.id, login: u.login, display_name: u.display_name ?? null,
-        email: null, role: 'fde', fde_name: u.fde_name ?? null,
-        auth_source: 'local', status: 'active',
-        created_at: u.created_at, last_activity_at: null, last_login_at: null,
-      }));
-
-      // q：SQL 里出现 `users.login ILIKE $n` 才筛（删掉谓词 ⇒ 这里也不筛 ⇒ 搜索用例红）。
-      const qm = text.match(/users\.login ILIKE \$(\d+)/);
-      if (qm) {
-        const like = String(params[Number(qm[1]) - 1]);
-        const kw = like.replace(/^%/, '').replace(/%$/, '').toLowerCase();
-        rows = rows.filter((r) => [r.login, r.display_name, r.fde_name]
-          .some((v) => typeof v === 'string' && v.toLowerCase().includes(kw)));
-      }
-
-      // keyset 游标：三个位从前到后是 (created_at, login, id)。
-      const cm = text.match(/users\.id\) > \(\$(\d+)::timestamptz, \$(\d+)::text, \$(\d+)::uuid\)/);
-      if (cm) {
-        const at = Date.parse(String(params[Number(cm[1]) - 1]));
-        const login = String(params[Number(cm[2]) - 1]);
-        const id = String(params[Number(cm[3]) - 1]);
-        rows = rows.filter((r) => {
-          const t = msOf(r.created_at);
-          if (t !== at) return t > at;
-          if (r.login !== login) return r.login > login;
-          return r.id > id;
-        });
-      }
-
+      let rows = this.#filter(text, params);
       rows.sort((a, b) => {
         const ta = msOf(a.created_at);
         const tb = msOf(b.created_at);
@@ -88,9 +82,11 @@ class UsersPool {
         if (a.login !== b.login) return a.login < b.login ? -1 : 1;
         return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
       });
-
       const lm = text.match(/LIMIT \$(\d+)/);
-      if (lm) rows = rows.slice(0, Number(params[Number(lm[1]) - 1]));
+      const om = text.match(/OFFSET \$(\d+)/);
+      const limit = lm ? Number(params[Number(lm[1]) - 1]) : rows.length;
+      const offset = om ? Number(params[Number(om[1]) - 1]) : 0;
+      rows = rows.slice(offset, offset + limit);
       return { rows };
     }
 
@@ -98,24 +94,26 @@ class UsersPool {
   }
 }
 
-test('#1213 listUsers：逐页翻到底的并集 = 全量、有序、不重不漏（每页 3 条）', async () => {
+test('#1213 listUsers：按 page/page_size 逐页翻到底的并集 = 全量、有序、不重不漏', async () => {
   const users = makeUsers(11);
   const pool = new UsersPool(users);
   const seen = [];
-  let cursor = null;
   let pages = 0;
-  for (;;) {
-    const page = await listUsers(pool, { limit: 3, cursor });
+  let lastMeta = null;
+  for (let page = 1; page <= 20; page += 1) {
+    const res = await listUsers(pool, { page, page_size: 3 });
     pages += 1;
-    seen.push(...page.items.map((x) => x.login));
-    if (page.next_cursor === null) break;
-    assert.equal(page.items.length, 3, '非末页必须满页');
-    cursor = page.next_cursor;
-    assert.ok(pages < 20, '翻页不收敛（游标没前进？）');
+    lastMeta = res.pagination;
+    // 元数据逐页回显（每页都是同一份真实 total/total_pages，只有 page 变）。
+    assert.deepEqual(res.pagination, { page, page_size: 3, total: 11, total_pages: 4 });
+    seen.push(...res.items.map((x) => x.login));
+    if (page >= res.pagination.total_pages) break;
+    assert.equal(res.items.length, 3, '非末页必须满页');
   }
   assert.equal(pages, 4);
-  assert.deepEqual(seen, users.map((u) => u.login), '并集必须等于全量且保持 created_at/login 升序');
+  assert.deepEqual(seen, users.map((u) => u.login), '并集必须等于全量且保持 created_at/login/id 升序');
   assert.equal(new Set(seen).size, seen.length, '不得重复');
+  assert.equal(lastMeta.total_pages, 4);
 });
 
 test('#1213 listUsers：created_at 撞车时靠 (login, id) 兜底，同一时刻的行也不重不漏', async () => {
@@ -126,44 +124,81 @@ test('#1213 listUsers：created_at 撞车时靠 (login, id) 兜底，同一时�
   }));
   const pool = new UsersPool(users);
   const seen = [];
-  let cursor = null;
-  for (;;) {
-    const page = await listUsers(pool, { limit: 2, cursor });
-    seen.push(...page.items.map((x) => x.login));
-    if (page.next_cursor === null) break;
-    cursor = page.next_cursor;
+  for (let page = 1; page <= 3; page += 1) {
+    const res = await listUsers(pool, { page, page_size: 2 });
+    assert.deepEqual(res.pagination, { page, page_size: 2, total: 5, total_pages: 3 });
+    seen.push(...res.items.map((x) => x.login));
   }
   assert.deepEqual(seen, ['u1', 'u2', 'u3', 'u4', 'u5']);
 });
 
-test('#1213 listUsers：不传参数 ⇒ 只回第一页（20 条）+ next_cursor（兼容面）', async () => {
-  const pool = new UsersPool(makeUsers(25));
-  const page = await listUsers(pool);
-  assert.equal(page.items.length, 20);
-  assert.ok(page.next_cursor, '长表第一页必须给 next_cursor');
-  // 恰好 20 个用户时必须给 null（多取一行的探针，否则客户端会白发一次请求）。
-  const exact = await listUsers(new UsersPool(makeUsers(20)));
-  assert.equal(exact.items.length, 20);
-  assert.equal(exact.next_cursor, null);
+test('#1213 listUsers：total_pages 逐边界（整除 / 非整除 / total=0 ⇒ 0 / 只有 1 页 ⇒ 1）', async () => {
+  // 整除：10 条 / 每页 5 ⇒ 2 页（用 floor 会得 2 也过，所以同时断非整除）。
+  const p10 = new UsersPool(makeUsers(10));
+  assert.deepEqual((await listUsers(p10, { page: 1, page_size: 5 })).pagination,
+    { page: 1, page_size: 5, total: 10, total_pages: 2 });
+  // 非整除：11 条 / 每页 5 ⇒ 3 页（用 floor 会得 2 ⇒ 本断言红）。
+  const p11 = new UsersPool(makeUsers(11));
+  assert.deepEqual((await listUsers(p11, { page: 1, page_size: 5 })).pagination,
+    { page: 1, page_size: 5, total: 11, total_pages: 3 });
+  // total = 0 ⇒ total_pages 必须是 0（不是 1）。
+  const p0 = new UsersPool([]);
+  const empty = await listUsers(p0, { page: 1, page_size: 10 });
+  assert.deepEqual(empty.items, []);
+  assert.deepEqual(empty.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
+  // 只有 1 页 ⇒ 1。
+  const p3 = new UsersPool(makeUsers(3));
+  assert.deepEqual((await listUsers(p3, { page: 1, page_size: 10 })).pagination,
+    { page: 1, page_size: 10, total: 3, total_pages: 1 });
 });
 
-test('#1213 listUsers：limit 上限 100（请求 500 ⇒ 只回 100 条）', async () => {
+test('#1213 listUsers：越界页（page > total_pages）⇒ 空 items + 真实分页元数据（不夹回、不报错）', async () => {
+  const pool = new UsersPool(makeUsers(11));
+  const res = await listUsers(pool, { page: 9, page_size: 5 });
+  assert.deepEqual(res.items, []);
+  assert.deepEqual(res.pagination, { page: 9, page_size: 5, total: 11, total_pages: 3 },
+    'page 必须原样回显请求的生效值，元数据必须是真实的 total/total_pages');
+  // total = 0 时的越界页同样不报错。
+  const none = await listUsers(new UsersPool([]), { page: 2, page_size: 10 });
+  assert.deepEqual(none.items, []);
+  assert.deepEqual(none.pagination, { page: 2, page_size: 10, total: 0, total_pages: 0 });
+});
+
+test('#1213 listUsers：page_size 缺省 10、上限 100、非法回落 10；page 缺省 1、非法回落 1', async () => {
   const pool = new UsersPool(makeUsers(150));
-  const page = await listUsers(pool, { limit: 500 });
-  assert.equal(page.items.length, 100);
-  assert.ok(page.next_cursor);
-  // 非法 limit（非数字 / 0）回落默认 20。
-  assert.equal((await listUsers(pool, { limit: 'abc' })).items.length, 20);
-  assert.equal((await listUsers(pool, { limit: 0 })).items.length, 20);
-  // 负数也是一类**非法** limit：旧实现 `Math.max(1, …)` 会把它夹成 1，与注释/§1.3 的
-  // 「非法/缺省回落默认」不符 ⇒ 现在必须回落 20。
-  assert.equal((await listUsers(pool, { limit: -1 })).items.length, 20);
-  assert.equal((await listUsers(pool, { limit: '-1' })).items.length, 20);
-  // 小数向下取整后是合法页长（2.7 ⇒ 2），而不是回落默认也不向上取整。
-  assert.equal((await listUsers(pool, { limit: 2.7 })).items.length, 2);
-  assert.equal((await listUsers(pool, { limit: '2.7' })).items.length, 2);
-  // 小于 1 的小数（0.5）取整后是 0 ⇒ 回落默认 20。
-  assert.equal((await listUsers(pool, { limit: 0.5 })).items.length, 20);
+
+  // 缺省：不传参数 ⇒ page=1 / page_size=10。
+  const def = await listUsers(pool);
+  assert.equal(def.items.length, 10);
+  assert.deepEqual(def.pagination, { page: 1, page_size: 10, total: 150, total_pages: 15 });
+
+  // 上限 100：请求 500 ⇒ 夹到 100（响应里能看出来）。
+  const capped = await listUsers(pool, { page_size: 500 });
+  assert.equal(capped.items.length, 100);
+  assert.equal(capped.pagination.page_size, 100);
+  assert.equal(capped.pagination.total_pages, 2);
+
+  // 非法 page_size（非数字 / 0 / 负数）⇒ 回落 10；负数不得被夹成 1。
+  for (const bad of ['abc', 0, -1, '-1', null, undefined, Number.NaN, 0.5]) {
+    const res = await listUsers(pool, { page_size: bad });
+    assert.equal(res.pagination.page_size, 10, `page_size=${String(bad)} 必须回落 10`);
+    assert.equal(res.items.length, 10);
+  }
+  // 小数向下取整后是合法页长（2.7 ⇒ 2）。
+  assert.equal((await listUsers(pool, { page_size: 2.7 })).pagination.page_size, 2);
+  assert.equal((await listUsers(pool, { page_size: '2.7' })).pagination.page_size, 2);
+
+  // 非法 page（非数字 / 0 / 负数）⇒ 回落 1。
+  for (const bad of ['abc', 0, -1, '-1', null, undefined, Number.NaN]) {
+    const res = await listUsers(pool, { page: bad, page_size: 5 });
+    assert.equal(res.pagination.page, 1, `page=${String(bad)} 必须回落 1`);
+    assert.deepEqual(res.items.map((x) => x.login), ['user001', 'user002', 'user003', 'user004', 'user005']);
+  }
+  // 字符串数字照常生效（query 参数就是字符串）。
+  const str = await listUsers(pool, { page: '2', page_size: '5' });
+  assert.equal(str.pagination.page, 2);
+  assert.equal(str.pagination.page_size, 5);
+  assert.deepEqual(str.items.map((x) => x.login), ['user006', 'user007', 'user008', 'user009', 'user010']);
 });
 
 test('#1213 listUsers：q 对 login/display_name/fde_name 做大小写无关子串匹配；空/纯空白视为未给', async () => {
@@ -174,80 +209,71 @@ test('#1213 listUsers：q 对 login/display_name/fde_name 做大小写无关子�
   ];
   const pool = new UsersPool(users);
 
-  assert.deepEqual((await listUsers(pool, { q: 'ALICE' })).items.map((x) => x.login), ['alice'], 'login 大小写无关');
+  const alice = await listUsers(pool, { q: 'ALICE' });
+  assert.deepEqual(alice.items.map((x) => x.login), ['alice'], 'login 大小写无关');
+  assert.deepEqual(alice.pagination, { page: 1, page_size: 10, total: 1, total_pages: 1 }, 'total 必须按筛选后计数');
   assert.deepEqual((await listUsers(pool, { q: 'bob li' })).items.map((x) => x.login), ['bob'], 'display_name 命中');
   assert.deepEqual((await listUsers(pool, { q: 'SEAT-B' })).items.map((x) => x.login), ['bob'], 'fde_name 命中');
-  assert.deepEqual((await listUsers(pool, { q: 'zzz' })).items, []);
+  const none = await listUsers(pool, { q: 'zzz' });
+  assert.deepEqual(none.items, []);
+  assert.deepEqual(none.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
   // 空 / 纯空白 = 未给筛选（不得拼出 `ILIKE '%%'` 之类的空壳谓词，也不能漏掉 fde_name 为 null 的行）
   for (const blank of [null, undefined, '', '   ']) {
     const page = await listUsers(pool, { q: blank });
     assert.deepEqual(page.items.map((x) => x.login), ['alice', 'bob', 'carol']);
+    assert.equal(page.pagination.total, 3, '空 q 的 total 是全量');
   }
   // 反向护栏：选了 q 时 SQL 里必须真有那个 ILIKE 谓词（不然上面几条永远绿）。
   const withQ = pool.statements.filter((s) => /ILIKE \$1/.test(s.sql));
   assert.ok(withQ.length >= 4, 'q 必须进 SQL 的 ILIKE 谓词');
   assert.deepEqual(withQ[0].params[0], '%ALICE%');
+  // 筛选后的翻页也必须带上 q（第 2 页不能丢掉搜索词）。
+  await listUsers(pool, { q: 'alice', page: 2, page_size: 1 });
+  const last = pool.statements.filter((s) => /ORDER BY users\.created_at/.test(s.sql)).at(-1);
+  assert.equal(last.params[0], '%alice%', '翻页请求必须继续带 q 的谓词参数');
 });
 
-test('#1213 listUsers：非法 cursor ⇒ AdminError(validation_failed, field=cursor)（400）', async () => {
-  const pool = new UsersPool(makeUsers(3));
-  for (const bad of ['not-base64-json', Buffer.from('{"x":1}', 'utf8').toString('base64url'),
-    Buffer.from('{"c":"nope","l":"a","i":"b"}', 'utf8').toString('base64url')]) {
-    await assert.rejects(
-      () => listUsers(pool, { cursor: bad }),
-      (err) => {
-        assert.ok(err instanceof AdminError, `${bad} ⇒ 必须是 AdminError`);
-        assert.equal(err.code, 'validation_failed');
-        assert.equal(err.httpStatus, 400);
-        assert.equal(err.details?.field, 'cursor');
-        assert.equal(typeof err.en, 'string');
-        return true;
-      },
-    );
-  }
-  // 合法游标解出来的形状可直接用（encode/decode 自身闭环）。
-  const page = await listUsers(pool, { limit: 1 });
-  const decoded = decodeUserCursor(page.next_cursor);
-  assert.match(decoded.createdAt, /^\d{4}-\d{2}-\d{2}T/);
-  assert.equal(decoded.login, 'user001');
-  assert.equal(decoded.id, mkId(1));
-});
-
-test('#1213 listUsers：cursor 的 i 不是合法 UUID ⇒ AdminError(validation_failed, field=cursor)', async () => {
-  const pool = new UsersPool(makeUsers(3));
-  const mkCursor = (i) => Buffer.from(
-    JSON.stringify({ c: mkAt(1).toISOString(), l: 'user001', i }), 'utf8',
-  ).toString('base64url');
-  // 这些都是「形状看着像但过不了 UUID 正则」的 id：不拦的话会被 cast 成 `::uuid`
-  // 丢给 Postgres ⇒ SQL 报错 ⇒ 500，而文档承诺的是 400。
-  for (const bad of ['b', 'not-a-uuid', '1213f000-0000-4000-8000-00000000000g',
-    '1213f000-0000-9000-8000-000000000001', '1213f000-0000-4000-7000-000000000001',
-    '1213f000-0000-4000-8000-00000000000', '']) {
-    await assert.rejects(
-      () => listUsers(pool, { cursor: mkCursor(bad) }),
-      (err) => {
-        assert.ok(err instanceof AdminError, `${bad} ⇒ 必须是 AdminError`);
-        assert.equal(err.code, 'validation_failed');
-        assert.equal(err.httpStatus, 400);
-        assert.equal(err.details?.field, 'cursor');
-        assert.equal(typeof err.en, 'string');
-        return true;
-      },
-    );
-  }
-  // 合法 UUID 的游标照旧可用（不把好路一并拦死）。
-  const ok = decodeUserCursor(mkCursor(mkId(1)));
-  assert.equal(ok.id, mkId(1));
-});
-
-test('#1213 listUsers：SQL 形状钉死（全序 ORDER BY / LIMIT 探针 / 三个 keyset 位）', async () => {
-  const pool = new UsersPool(makeUsers(2));
-  await listUsers(pool, { q: 'a', limit: 7, cursor: null });
+test('#1213 listUsers：SQL 形状钉死（全序 ORDER BY / LIMIT+OFFSET 参数值 / COUNT 与主查询同 WHERE）', async () => {
+  const pool = new UsersPool(makeUsers(30));
+  const res = await listUsers(pool, { q: 'user', page: 3, page_size: 7 });
   const main = pool.statements.find((s) => /ORDER BY users\.created_at/.test(s.sql));
+  const count = pool.statements.find((s) => /SELECT COUNT\(\*\)::int AS total/.test(s.sql));
   assert.ok(main, '必须真跑过主查询');
-  assert.match(main.sql, /ORDER BY users\.created_at ASC, users\.login ASC, users\.id ASC/, '全序兜底位必须在');
-  assert.match(main.sql, /LIMIT \$\d+/, '必须带 LIMIT');
-  assert.equal(main.params[main.params.length - 1], 8, '多取一行探针（limit + 1）');
+  assert.ok(count, '必须真跑过 COUNT 查询（total 不能靠拿 LIMIT 探针猜）');
+  assert.ok(pool.statements.indexOf(count) < pool.statements.indexOf(main), 'COUNT 必须先于主查询跑');
+
+  // 全序兜底位必须在。
+  assert.match(main.sql, /ORDER BY users\.created_at ASC, users\.login ASC, users\.id ASC/);
+  // LIMIT = page_size、OFFSET = (page - 1) * page_size（page=3, page_size=7 ⇒ 14）。
+  assert.match(main.sql, /LIMIT \$\d+ OFFSET \$\d+/);
+  const lm = main.sql.match(/LIMIT \$(\d+)/);
+  const om = main.sql.match(/OFFSET \$(\d+)/);
+  assert.equal(main.params[Number(lm[1]) - 1], 7, 'LIMIT 必须是 page_size');
+  assert.equal(main.params[Number(om[1]) - 1], 14, 'OFFSET 必须是 (page - 1) * page_size');
+  assert.equal(main.params.length, 3, 'q + page_size + offset：不得再塞 keyset/cursor 参数');
+
+  // COUNT 与主查询同一套 WHERE（含 q 的 ILIKE 谓词与参数）。
+  const whereOf = (sql) => {
+    // ⚠ 不能用 `indexOf('WHERE')`：主查询的标量子查询里还有 `FROM fde_git_accounts a WHERE a.fde_id = …`。
+    // 外层 WHERE 恒顶格缩进在行首（`\n      WHERE …`）。
+    const m = sql.match(/\n\s*WHERE /);
+    if (!m) return '';
+    const rest = sql.slice(m.index);
+    const j = rest.search(/ORDER BY/);
+    return (j < 0 ? rest : rest.slice(0, j)).trim();
+  };
+  assert.equal(whereOf(count.sql), whereOf(main.sql), 'COUNT 与主查询的 WHERE 必须逐字一致');
+  assert.equal(count.params.length, 1, 'COUNT 只拿 WHERE 的参数（不拿 LIMIT/OFFSET）');
+  assert.deepEqual(count.params, [main.params[0]]);
+  // 无 q 时两边都不该有 WHERE。
+  const pool2 = new UsersPool(makeUsers(3));
+  await listUsers(pool2, { page: 2, page_size: 2 });
+  const main2 = pool2.statements.find((s) => /ORDER BY users\.created_at/.test(s.sql));
+  const count2 = pool2.statements.find((s) => /SELECT COUNT\(\*\)::int AS total/.test(s.sql));
+  assert.equal(whereOf(main2.sql), '', '无 q 时主查询不得带外层 WHERE');
+  assert.equal(whereOf(count2.sql), '', '无 q 时 COUNT 不得带 WHERE');
+  assert.deepEqual(count2.params, []);
+  assert.equal(res.pagination.total, 30);
 });
 
 test('#1213 listUsers：q 的 LIKE 通配符按字面转义（ESCAPE）+ 超长 100 字符 ⇒ 400', async () => {
@@ -268,6 +294,21 @@ test('#1213 listUsers：q 的 LIKE 通配符按字面转义（ESCAPE）+ 超长 
       return true;
     },
   );
+  // 恰好 100 字符是合法的。
+  const ok = await listUsers(pool, { q: 'x'.repeat(100) });
+  assert.deepEqual(ok.items, []);
+  assert.equal(ok.pagination.total, 0);
+});
+
+test('#1213 paginationOf：通用 DTO 辅助的四个字段与 total_pages 口径', () => {
+  assert.deepEqual(paginationOf({ page: 1, pageSize: 10, total: 137 }),
+    { page: 1, page_size: 10, total: 137, total_pages: 14 });
+  assert.equal(paginationOf({ page: 1, pageSize: 5, total: 10 }).total_pages, 2, '整除');
+  assert.equal(paginationOf({ page: 1, pageSize: 5, total: 11 }).total_pages, 3, '非整除向上取整');
+  assert.equal(paginationOf({ page: 1, pageSize: 5, total: 0 }).total_pages, 0, 'total=0 ⇒ 0');
+  assert.equal(paginationOf({ page: 1, pageSize: 5, total: 1 }).total_pages, 1, '只有 1 页 ⇒ 1');
+  // page 原样回显（越界页不夹）。
+  assert.equal(paginationOf({ page: 9, pageSize: 5, total: 11 }).page, 9);
 });
 
 test('#1213 listAdminFdes：只回 fde_name 非空用户，字段只有 fde_name/login，按 fde_name 升序', async () => {

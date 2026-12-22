@@ -270,9 +270,9 @@ async function createFdeUser(loginName) {
     state: 'pending', step: 'provision', error: null, llm_binding: { state: 'pending', error: null },
   });
   const onboarding = await waitFor(async () => {
-    // 用户列表已服务端分页（#1213）：默认只回第一页 20 条且按 `created_at ASC` 排，
-    // 刚建的用户排在最后 ⇒ 必须用 `q` 收窄，否则永远查不到。
-    const list = await adminApi(`/api/admin/users?q=${encodeURIComponent(loginName)}`);
+    // 用户列表是页码式分页（#1213）：默认每页 10 条且按 `created_at ASC` 排，
+    // 刚建的用户排在最后 ⇒ 必须用 `q` 收窄（并把 page_size 抬到上限 100 防子串命中超一页）。
+    const list = await adminApi(`/api/admin/users?q=${encodeURIComponent(loginName)}&page_size=100`);
     return list.body.items?.find((user) => user.login === loginName)?.onboarding?.state === 'awaiting_credential'
       ? true
       : null;

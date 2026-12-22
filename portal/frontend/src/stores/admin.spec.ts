@@ -465,15 +465,22 @@ describe('loadKeyUsage（GET /api/admin/llm/key-usage，issue #800）', () => {
   });
 });
 
-// ── issue #1213 第一片：用户列表服务端分页 + key-usage 截断旗标 ───────────────────────────────
-describe('loadUsers / refreshUsers（GET /api/admin/users?q=&limit=[&cursor=]，issue #1213）', () => {
+// ── issue #1213：用户列表页码式服务端分页 + key-usage 截断旗标 ───────────────────────────────
+describe('loadUsers / refreshUsers（GET /api/admin/users?q=&page=&page_size=，issue #1213）', () => {
   const user = (login: string) => ({
     id: `u-${login}`, login, display_name: login, fde_name: `fde-${login}`,
     role: 'fde', status: 'active', totp_enabled: false,
   });
+  /** 标准分页 DTO（缺省与后端 §1.3 同口径：page 回显、page_size 回显、total、total_pages）。 */
+  const pageDto = (items: unknown[], p: { page?: number; page_size?: number; total?: number; total_pages?: number }) => ({
+    items,
+    pagination: { page: 1, page_size: 10, total: items.length, total_pages: 1, ...p },
+  });
 
-  it('不带参数：URL 只带 limit=20（不带 q / cursor），并把 next_cursor 存进 store', async () => {
-    const calls = stubFetch(() => jsonResponse(200, { items: [user('alice')], next_cursor: 'CUR-1' }));
+  it('不带参数：URL 带 page=1&page_size=10（不带 q / cursor），并把 pagination 四字段写进 store', async () => {
+    const calls = stubFetch(() => jsonResponse(200, pageDto([user('alice')], {
+      page: 1, page_size: 10, total: 137, total_pages: 14,
+    })));
     const admin = useAdminStore();
 
     const err = await admin.loadUsers();
@@ -482,16 +489,22 @@ describe('loadUsers / refreshUsers（GET /api/admin/users?q=&limit=[&cursor=]，
     expect(calls).toHaveLength(1);
     const u = new URL(calls[0]!.url, 'http://x');
     expect(u.pathname).toBe('/api/admin/users');
-    expect(u.searchParams.get('limit')).toBe('20');
+    expect(u.searchParams.get('page')).toBe('1');
+    expect(u.searchParams.get('page_size')).toBe('10');
     expect(u.searchParams.has('q')).toBe(false);
     expect(u.searchParams.has('cursor')).toBe(false);
+    expect(u.searchParams.has('limit')).toBe(false);
     expect(admin.users.map((x) => x.login)).toEqual(['alice']);
-    expect(admin.usersNextCursor).toBe('CUR-1');
+    expect(admin.usersPage).toBe(1);
+    expect(admin.usersPageSize).toBe(10);
+    expect(admin.usersTotal).toBe(137);
+    expect(admin.usersTotalPages).toBe(14);
     expect(admin.usersQuery).toBe('');
+    expect(admin.usersLoaded).toBe(true);
   });
 
   it('q 进 URL（trim 后非空才带），空搜索词不拼空壳 q=', async () => {
-    const calls = stubFetch(() => jsonResponse(200, { items: [], next_cursor: null }));
+    const calls = stubFetch(() => jsonResponse(200, pageDto([], { total: 0, total_pages: 0 })));
     const admin = useAdminStore();
 
     await admin.loadUsers({ q: '  Alice ' });
@@ -501,90 +514,176 @@ describe('loadUsers / refreshUsers（GET /api/admin/users?q=&limit=[&cursor=]，
     expect(new URL(calls[1]!.url, 'http://x').searchParams.has('q')).toBe(false);
   });
 
-  it('append：带 cursor 追加到已有列表尾部（而不是替换），游标随响应更新', async () => {
-    const calls = stubFetch(({ url }) => (url.includes('cursor=CUR-1')
-      ? jsonResponse(200, { items: [user('bob')], next_cursor: null })
-      : jsonResponse(200, { items: [user('alice')], next_cursor: 'CUR-1' })));
+  it('带 q 翻页：page / page_size 原样进 URL，响应回写的 page 覆盖请求页（服务端生效值）', async () => {
+    const calls = stubFetch(({ url }) => {
+      const u = new URL(url, 'http://x');
+      const page = Number(u.searchParams.get('page'));
+      return jsonResponse(200, pageDto([user(`p${page}`)], {
+        page, page_size: Number(u.searchParams.get('page_size')), total: 137, total_pages: 14,
+      }));
+    });
     const admin = useAdminStore();
 
-    await admin.loadUsers();
-    await admin.loadUsers({ cursor: 'CUR-1', append: true });
-
-    expect(calls).toHaveLength(2);
-    expect(new URL(calls[1]!.url, 'http://x').searchParams.get('cursor')).toBe('CUR-1');
-    expect(admin.users.map((x) => x.login)).toEqual(['alice', 'bob']);
-    expect(admin.usersNextCursor).toBeNull();
-  });
-
-  it('不传 q 的重拉沿用当前搜索词（编辑/删除后的 loadUsers() 不会把搜索列表换回全量）', async () => {
-    const calls = stubFetch(() => jsonResponse(200, { items: [], next_cursor: null }));
-    const admin = useAdminStore();
-
-    await admin.loadUsers({ q: 'ali' });
-    await admin.loadUsers();
-
-    expect(new URL(calls[1]!.url, 'http://x').searchParams.get('q')).toBe('ali');
-  });
-
-  it('refreshUsers：按已加载条数要一次（limit=已加载数，夹上限 100、下限 20），不带 cursor', async () => {
-    const calls = stubFetch(() => jsonResponse(200, { items: [], next_cursor: null }));
-    const admin = useAdminStore();
-    admin.users = Array.from({ length: 45 }, (_, i) => user(`u${i}`)) as never;
-    admin.usersQuery = 'x';
-
-    await admin.refreshUsers();
+    await admin.loadUsers({ q: 'ali', page: 3, page_size: 20 });
 
     const u = new URL(calls[0]!.url, 'http://x');
-    expect(u.searchParams.get('limit')).toBe('45');
+    expect(u.searchParams.get('q')).toBe('ali');
+    expect(u.searchParams.get('page')).toBe('3');
+    expect(u.searchParams.get('page_size')).toBe('20');
+    expect(admin.users.map((x) => x.login)).toEqual(['p3']);
+    expect(admin.usersPage).toBe(3);
+    expect(admin.usersPageSize).toBe(20);
+    expect(admin.usersTotal).toBe(137);
+    expect(admin.usersTotalPages).toBe(14);
+  });
+
+  it('不传 q 的重拉沿用当前搜索词；不传 page 就回第 1 页；不传 page_size 用当前 usersPageSize', async () => {
+    const calls = stubFetch(({ url }) => {
+      const u = new URL(url, 'http://x');
+      return jsonResponse(200, pageDto([], {
+        page: Number(u.searchParams.get('page')),
+        page_size: Number(u.searchParams.get('page_size')),
+        total: 0,
+        total_pages: 0,
+      }));
+    });
+    const admin = useAdminStore();
+
+    await admin.loadUsers({ q: 'ali', page: 4, page_size: 50 });
+    await admin.loadUsers();
+
+    const second = new URL(calls[1]!.url, 'http://x');
+    expect(second.searchParams.get('q')).toBe('ali');
+    expect(second.searchParams.get('page')).toBe('1');
+    expect(second.searchParams.get('page_size')).toBe('50');
+  });
+
+  it('切页长请求在飞时，后续不带 page_size 的请求也用新页长（乐观更新，不被旧值顶掉）', async () => {
+    let releaseFirst: (() => void) | null = null;
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push(url);
+      if (calls.length === 1) {
+        await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      }
+      const u = new URL(url, 'http://x');
+      return jsonResponse(200, pageDto([], {
+        page: Number(u.searchParams.get('page')),
+        page_size: Number(u.searchParams.get('page_size')),
+        total: 0,
+        total_pages: 0,
+      }));
+    }));
+    const admin = useAdminStore();
+    const first = admin.loadUsers({ page: 1, page_size: 20 });
+    // 首请求还没回：此刻的搜索请求（不显式传 page_size）必须已看到新页长
+    const second = admin.loadUsers({ q: 'ali', page: 1 });
+    expect(new URL(calls[1]!, 'http://x').searchParams.get('page_size')).toBe('20');
+    releaseFirst!();
+    await Promise.all([first, second]);
+    expect(admin.usersPageSize).toBe(20);
+  });
+
+  it('响应缺 pagination（旧后端 / 只回 {items} 的桩）⇒ 按 0 兜底、不崩，page/page_size 回显请求值', async () => {
+    stubFetch(() => jsonResponse(200, { items: [user('alice')] }));
+    const admin = useAdminStore();
+
+    const err = await admin.loadUsers({ page: 2, page_size: 20 });
+
+    expect(err).toBeNull();
+    expect(admin.users.map((x) => x.login)).toEqual(['alice']);
+    expect(admin.usersTotal).toBe(0);
+    expect(admin.usersTotalPages).toBe(0);
+    expect(admin.usersPage).toBe(2);
+    expect(admin.usersPageSize).toBe(20);
+  });
+
+  it('refreshUsers：按当前 query/page/page_size 重拉当前页并原地替换，不改页码', async () => {
+    const calls = stubFetch(({ url }) => {
+      const u = new URL(url, 'http://x');
+      return jsonResponse(200, pageDto([user(`fresh-${u.searchParams.get('page')}`)], {
+        page: Number(u.searchParams.get('page')),
+        page_size: Number(u.searchParams.get('page_size')), total: 137, total_pages: 14,
+      }));
+    });
+    const admin = useAdminStore();
+    admin.users = [user('old1'), user('old2')] as never;
+    admin.usersQuery = 'x';
+    admin.usersPage = 3;
+    admin.usersPageSize = 20;
+    admin.usersTotal = 137;
+    admin.usersTotalPages = 14;
+
+    await admin.refreshUsers();
+
+    expect(calls).toHaveLength(1);
+    const u = new URL(calls[0]!.url, 'http://x');
     expect(u.searchParams.get('q')).toBe('x');
+    expect(u.searchParams.get('page')).toBe('3');
+    expect(u.searchParams.get('page_size')).toBe('20');
     expect(u.searchParams.has('cursor')).toBe(false);
+    // 原地替换 + **页码不动**（轮询把管理员翻到的第 3 页退回第 1 页 = 白翻）。
+    expect(admin.users.map((x) => x.login)).toEqual(['fresh-3']);
+    expect(admin.usersPage).toBe(3);
+    expect(admin.usersPageSize).toBe(20);
+    expect(admin.usersTotal).toBe(137);
+    expect(admin.usersTotalPages).toBe(14);
+  });
 
-    // 上限夹 100
-    admin.users = Array.from({ length: 300 }, (_, i) => user(`v${i}`)) as never;
-    await admin.refreshUsers();
-    expect(new URL(calls[1]!.url, 'http://x').searchParams.get('limit')).toBe('100');
+  it('refreshUsers：usersLoading 在飞时跳过（不抢刚发出的搜索/翻页）', async () => {
+    const calls = stubFetch(() => jsonResponse(200, pageDto([], { total: 0, total_pages: 0 })));
+    const admin = useAdminStore();
+    admin.usersLoading = true;
 
-    // 一条都没有 ⇒ 至少按页长 20 要（首屏口径）
-    admin.users = [];
     await admin.refreshUsers();
-    expect(new URL(calls[2]!.url, 'http://x').searchParams.get('limit')).toBe('20');
+
+    expect(calls).toHaveLength(0);
   });
 
   it('refreshUsers 失败：保留已渲染列表、不写 fdeErr（轮询失败不该每 3s 往页面掸一次错）', async () => {
     stubFetch(() => errorResponse(500, 'internal', 'boom'));
     const admin = useAdminStore();
     admin.users = [user('alice')] as never;
+    admin.usersPage = 2;
     admin.fdeErr = null;
 
     await admin.refreshUsers();
 
     expect(admin.users.map((x) => x.login)).toEqual(['alice']);
+    expect(admin.usersPage).toBe(2);
     expect(admin.fdeErr).toBeNull();
   });
 
-  it('乱序响应：旧搜索/旧加载更多比新搜索晚回 ⇒ 丢弃旧响应（列表仍是新搜索的结果）', async () => {
+  it('乱序响应：旧搜索比新搜索晚回 ⇒ 丢弃旧响应（列表与分页元数据都是新搜索的）', async () => {
     let releaseOld!: (r: Response) => void;
     const oldResponse = new Promise<Response>((resolve) => { releaseOld = resolve; });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const q = new URL(url, 'http://x').searchParams.get('q');
       if (q === 'old') return oldResponse;
-      return jsonResponse(200, { items: [user('newbie')], next_cursor: null });
+      return jsonResponse(200, pageDto([user('newbie')], { total: 1, total_pages: 1 }));
     }));
     const admin = useAdminStore();
 
-    const oldReq = admin.loadUsers({ q: 'old' }); // 发起但挂住
+    const oldReq = admin.loadUsers({ q: 'old', page: 2 }); // 发起但挂住
     await admin.loadUsers({ q: 'new' }); // 新搜索后发、先回
     expect(admin.users.map((x) => x.login)).toEqual(['newbie']);
     expect(admin.usersQuery).toBe('new');
+    expect(admin.usersPage).toBe(1);
+    expect(admin.usersTotal).toBe(1);
 
-    // 旧请求现在才回（带自己的条目与游标）——已被代次淘汰，一个字也不许写。
-    releaseOld(jsonResponse(200, { items: [user('stale')], next_cursor: 'CUR-OLD' }));
+    // 旧请求现在才回（带自己的条目与分页元数据）——已被代次淘汰，一个字也不许写。
+    releaseOld(jsonResponse(200, pageDto([user('stale')], {
+      page: 2, page_size: 10, total: 999, total_pages: 100,
+    })));
     await oldReq;
 
     expect(admin.users.map((x) => x.login)).toEqual(['newbie']);
     expect(admin.usersQuery).toBe('new');
-    expect(admin.usersNextCursor).toBeNull();
+    expect(admin.usersPage).toBe(1);
+    expect(admin.usersTotal).toBe(1);
+    expect(admin.usersTotalPages).toBe(1);
     expect(admin.usersLoading).toBe(false);
     // 过期请求的错也不得拂页面：反向护栏——旧请求直接 500。
     admin.fdeErr = null;
@@ -594,7 +693,7 @@ describe('loadUsers / refreshUsers（GET /api/admin/users?q=&limit=[&cursor=]，
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const q = new URL(url, 'http://x').searchParams.get('q');
       if (q === 'boom') return badResponse;
-      return jsonResponse(200, { items: [user('latest')], next_cursor: null });
+      return jsonResponse(200, pageDto([user('latest')], { total: 1, total_pages: 1 }));
     }));
     const badReq = admin.loadUsers({ q: 'boom' });
     await admin.loadUsers({ q: 'latest' });
@@ -604,56 +703,33 @@ describe('loadUsers / refreshUsers（GET /api/admin/users?q=&limit=[&cursor=]，
     expect(admin.users.map((x) => x.login)).toEqual(['latest']);
   });
 
-  it('refreshUsers：已加载 120 条 ⇒ 按页循环刷新（limit=100 + 剩余 20），刷新后仍是 120 条', async () => {
-    const calls: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      calls.push(url);
-      const u = new URL(url, 'http://x');
-      const limit = Number(u.searchParams.get('limit'));
-      const start = u.searchParams.get('cursor') === 'CUR-100' ? 100 : 0;
-      const items = Array.from({ length: limit }, (_, i) => user(`u${start + i}`));
-      return jsonResponse(200, { items, next_cursor: start === 0 ? 'CUR-100' : null });
+  it('refreshUsers 的过期响应：期间起了新搜索 ⇒ 刷新结果丢弃、页码不动', async () => {
+    let releaseRefresh!: (r: Response) => void;
+    const refreshResponse = new Promise<Response>((resolve) => { releaseRefresh = resolve; });
+    let n = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      n += 1;
+      if (n === 1) return refreshResponse;
+      return jsonResponse(200, pageDto([user('searched')], { total: 1, total_pages: 1 }));
     }));
     const admin = useAdminStore();
-    admin.users = Array.from({ length: 120 }, (_, i) => user(`u${i}`)) as never;
+    admin.usersQuery = 'x';
+    admin.usersPage = 3;
+    admin.usersPageSize = 20;
 
-    await admin.refreshUsers();
+    const refreshReq = admin.refreshUsers(); // 轮询请求挂住
+    await admin.loadUsers({ q: 'searched', page: 1, page_size: 20 }); // 期间的新搜索先回
+    expect(admin.usersPage).toBe(1);
 
-    expect(calls).toHaveLength(2);
-    const first = new URL(calls[0]!, 'http://x');
-    expect(first.searchParams.get('limit')).toBe('100');
-    expect(first.searchParams.has('cursor')).toBe(false);
-    const second = new URL(calls[1]!, 'http://x');
-    expect(second.searchParams.get('limit')).toBe('20');
-    expect(second.searchParams.get('cursor')).toBe('CUR-100');
-    // 不得静静削成 100 条
-    expect(admin.users.map((x) => x.login)).toEqual(Array.from({ length: 120 }, (_, i) => `u${i}`));
-    expect(admin.usersNextCursor).toBeNull();
-  });
+    releaseRefresh(jsonResponse(200, pageDto([user('stale')], {
+      page: 3, page_size: 20, total: 137, total_pages: 7,
+    })));
+    await refreshReq;
 
-  it('refreshUsers：任一页失败 ⇒ 整体放弃、保留旧列表（不报错）', async () => {
-    let page = 0;
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      page += 1;
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (page === 1) {
-        const limit = Number(new URL(url, 'http://x').searchParams.get('limit'));
-        return jsonResponse(200, {
-          items: Array.from({ length: limit }, (_, i) => user(`n${i}`)), next_cursor: 'CUR-NEXT',
-        });
-      }
-      return errorResponse(500, 'internal', 'boom');
-    }));
-    const admin = useAdminStore();
-    admin.users = Array.from({ length: 120 }, (_, i) => user(`u${i}`)) as never;
-    admin.fdeErr = null;
-
-    await admin.refreshUsers();
-
-    expect(admin.users).toHaveLength(120);
-    expect(admin.users[0]!.login).toBe('u0');
-    expect(admin.fdeErr).toBeNull();
+    expect(admin.users.map((x) => x.login)).toEqual(['searched']);
+    expect(admin.usersPage).toBe(1);
+    expect(admin.usersTotal).toBe(1);
+    expect(admin.usersQuery).toBe('searched');
   });
 
   it('loadKeyUsage 把响应里的 truncated 存进 store（true/false/缺键三态都按 `=== true` 落地）', async () => {
