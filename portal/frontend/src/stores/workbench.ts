@@ -660,6 +660,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   }
   /** 名册分页（issue #1213 切片 4）：元数据只读，翻页 / 切条数走下面两个函数。 */
   const delegatePagination = computed(() => delegateActivity.pagination.value);
+  /** 一发名册请求在途（独立评审 MINOR③：页码条的 `loading`，避免连点 + 给翻页一个反馈）。 */
+  const delegateLoading = computed(() => delegateActivity.loading.value);
   function delegateSetPage(page: number): void {
     delegateActivity.setPage(page);
   }
@@ -2267,7 +2269,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // 数据只有一份（两份实例 = 两份轮询）；抽屉的挂载点仍在 StreamPanel，这里导出的是「谁能写它」：
     // 工具卡的按钮 + 面板行的「查看」。
     delegateRows, delegateLiveCount, delegateHasLive, delegateRowsUnavailable, delegateDegraded, delegateElapsedMs,
-    delegatePagination, delegateSetPage, delegateSetPageSize,
+    delegatePagination, delegateSetPage, delegateSetPageSize, delegateLoading,
     delegateViewer, delegatePanelOpen,
     openDelegateViewer, closeDelegateViewer, toggleDelegatePanel, collapseDelegatePanel, resetDelegateSurface,
     // issue #867：SSE 连接态与手动重连（中性状态条的读/写入口）

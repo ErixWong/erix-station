@@ -2185,13 +2185,13 @@ Auth is the same as `GET /api/sessions/:id` (the very same 404 from `fetchSessio
 
 ```
 GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1][&page=1&page_size=10]
-  → { "items": [ <DelegateItem> … ], "skipped": 0,
+  → { "items": [ <DelegateItem> … ], "skipped": 0, "live_count": 1,
       "pagination": { "page": 1, "page_size": 10, "total": 3, "total_pages": 1 } }   // ascending by createdAt, page-numbered (§1.3)
 GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
   → { "childRunId": "sub-…", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
 ```
 
-**Page-number pagination (#1213, §1.3)**: the roster is paginated server side (`page` starts at 1, `page_size` defaults to 10 and is capped at 100, illegal values fall back); `total` is the number of valid roster entries, `total_pages = ceil(total / page_size)` (0 when `total = 0`), and an out-of-range `page` returns empty `items` plus the real `pagination` metadata. `runId` / `activity` are unchanged and stack with the paging parameters. The `activity` ledgers are read **only for the items on the requested page**, and an out-of-range page reads none. `skipped` still counts the corrupt files of the whole roster directory (it is not a per-page number).
+**Page-number pagination (#1213, §1.3)**: the roster is paginated server side (`page` starts at 1, `page_size` defaults to 10 and is capped at 100, illegal values fall back); `total` is the number of valid roster entries, `total_pages = ceil(total / page_size)` (0 when `total = 0`), and an out-of-range `page` returns empty `items` plus the real `pagination` metadata. `runId` / `activity` are unchanged and stack with the paging parameters. The `activity` ledgers are read **only for the items on the requested page**, and an out-of-range page reads none. `skipped` still counts the corrupt files of the whole roster directory (it is not a per-page number). `live_count` is the roster-wide aggregate: the number of child runs in a live state (`queued` / `running`) **whose parent run is not terminal**; a parent run that is already terminal while the roster still says live means `stale`, so `live_count` is `0` (the same ruler as the badge and the polling stop condition); an out-of-range page still returns it.
 
 **`items[]` (`DelegateItem`) is a field-by-field whitelist**, not the roster record shipped verbatim (it also carries `resultText`, the child run's whole final draft, plus `pid`, `statusPath`, `verification`, `taskDigest`, `budgetSource`; shipping those would turn what the UI never asked for into a contract):
 
@@ -2206,7 +2206,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | `resultTruncated` | boolean | `resultText` was truncated at some point (the body itself is not shipped, only this flag) |
 | `hasTranscript` | boolean | whether the ledger exists —— **filled with `existsSync` only**, no file content is read for it |
 
-`skipped` = the number of corrupt roster files skipped (JSON parse failure / not an object / `runId` disagrees with the file name / `state` is not a string). **One bad file does not become a 500**: the roster is an ordinary JSON file, and the drawer polls every 2s. A missing roster directory ⇒ `{ "items": [], "skipped": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }` (**not 404**: "no child run dispatched yet" and "delegate just clicked, file not landed yet" are both normal states). The temporary file of an atomic write, `<id>.json.tmp-<pid>-<n>`, is not a candidate and is not counted into `skipped`.
+`skipped` = the number of corrupt roster files skipped (JSON parse failure / not an object / `runId` disagrees with the file name / `state` is not a string). **One bad file does not become a 500**: the roster is an ordinary JSON file, and the drawer polls every 2s. A missing roster directory ⇒ `{ "items": [], "skipped": 0, "live_count": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }` (**not 404**: "no child run dispatched yet" and "delegate just clicked, file not landed yet" are both normal states). The temporary file of an atomic write, `<id>.json.tmp-<pid>-<n>`, is not a candidate and is not counted into `skipped`.
 
 **`activity=1` (#593, optional)**: appends an `activity` object to every item, answering "what is this child run doing **right now**". **When it is absent (or sent as `0` / `true` / any other value) the response is field-for-field identical to the table above** —— the `activity` key does not appear at all, and no ledger is read (the criterion: the shape stays unchanged).
 

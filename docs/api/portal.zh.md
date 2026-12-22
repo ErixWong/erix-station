@@ -2185,13 +2185,13 @@ WHERE 仍是 `round BETWEEN from AND to`，范围外的结果行不会被搬进�
 
 ```
 GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1][&page=1&page_size=10]
-  → { "items": [ <DelegateItem> … ], "skipped": 0,
+  → { "items": [ <DelegateItem> … ], "skipped": 0, "live_count": 1,
       "pagination": { "page": 1, "page_size": 10, "total": 3, "total_pages": 1 } }   // createdAt 升序 + 页码式（§1.3）
 GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
   → { "childRunId": "sub-…", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
 ```
 
-**页码式分页（#1213，§1.3）**：名册在服务端分页（`page` 从 1 起、`page_size` 缺省 10 上限 100，非法值回落）；`total` = 有效名册条目数，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界 `page` 回空 `items` + 真实 `pagination` 元数据。`runId` / `activity` 不变，与分页参数叠用。`activity` 的账本**只为本页那几条读**，越界页一条不读；`skipped` 仍数整个名册目录里的坏件（不是每页的数）。
+**页码式分页（#1213，§1.3）**：名册在服务端分页（`page` 从 1 起、`page_size` 缺省 10 上限 100，非法值回落）；`total` = 有效名册条目数，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界 `page` 回空 `items` + 真实 `pagination` 元数据。`runId` / `activity` 不变，与分页参数叠用。`activity` 的账本**只为本页那几条读**，越界页一条不读；`skipped` 仍数整个名册目录里的坏件（不是每页的数）。`live_count` 是**全名册**聚合：处于活态（`queued` / `running`）**且父 run 非终态**的子 run 数；父 run 已终态而名册仍写着活态就是 `stale` 情形，那时 `live_count` 为 `0`（与徒标数字、停轮询判据同一条尺）；越界页也照样返回它。
 
 **`items[]`（`DelegateItem`）是逐字段白名单**，不是名册记录原样下发（里面还有 `resultText` 整段子 run 终稿、`pid`、`statusPath`、`verification`、`taskDigest`、`budgetSource`，下发它们等于把 UI 没要的东西变成契约）：
 
@@ -2206,7 +2206,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | `resultTruncated` | boolean | `resultText` 被截断过（不下发正文本身，只要它） |
 | `hasTranscript` | boolean | 账本在不在——**只用 `existsSync` 填**，不为此读文件内容 |
 
-`skipped` = 被跳过的坏名册件数（JSON 解析失败 / 非对象 / `runId` 与文件名不符 / `state` 非字符串）。**一个坏文件不打成 500**：名册是普通 JSON 文件，而抽屉每 2s 轮询一次。名册目录不存在 ⇒ `{ "items": [], "skipped": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }`（**不是 404**：「还没派过子 run」与「刚点下 delegate、文件还没落」都是正常态）。原子写的临时件 `<id>.json.tmp-<pid>-<n>` 不算候选，也不计进 `skipped`。
+`skipped` = 被跳过的坏名册件数（JSON 解析失败 / 非对象 / `runId` 与文件名不符 / `state` 非字符串）。**一个坏文件不打成 500**：名册是普通 JSON 文件，而抽屉每 2s 轮询一次。名册目录不存在 ⇒ `{ "items": [], "skipped": 0, "live_count": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }`（**不是 404**：「还没派过子 run」与「刚点下 delegate、文件还没落」都是正常态）。原子写的临时件 `<id>.json.tmp-<pid>-<n>` 不算候选，也不计进 `skipped`。
 
 **`activity=1`（#593，可选）**：给每条 item 追加一个 `activity` 对象，回答「这个子 run **现在**在干啥」。**不带（或带 `0` / `true` / 其它任何值）时响应与上表逐字段相同**——`activity` 键根本不出现，也不读任何账本（判据：形状不变）。
 

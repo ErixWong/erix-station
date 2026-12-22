@@ -638,4 +638,141 @@ describe('#1213 切片 4：名册页码式分页', () => {
     expect(delegateRosterUrl('s1', 'r1', { page: 0, pageSize: -5 }))
       .toBe('/api/sessions/s1/delegates?runId=r1&activity=1&page=1&page_size=10');
   });
+
+  it('live_count 是全名册聚合：第 1 页全终态但 live_count=2 ⇒ liveCount=2、徽标在、不停轮询（MAJOR ①）', async () => {
+    queueResponses(ok({
+      items: [rosterItem({ childRunId: 'sub-done-aaaa', state: 'completed' })],
+      skipped: 0,
+      pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 },
+      live_count: 2,
+    }));
+    // 卡已回结果但子还活着（背景子形态）⇒ 触发轮询、也不因 pending 卡而赖着不停。
+    const { handle } = setup({
+      cards: [delegateCard({
+        ok: true,
+        resultPreview: JSON.stringify({ ok: true, runId: 'sub-done-aaaa', state: 'running', action: 'dispatch' }),
+      })],
+    });
+    await tick(0);
+    expect(handle.items.value.every((i) => i.state === 'completed')).toBe(true);
+    expect(handle.liveCount.value, '只数当前页 ⇒ 0 ⇒ 这里红').toBe(2);
+    expect(handle.hasLive.value).toBe(true);
+    expect(handle.shouldPoll.value, '全名册还有活态 ⇒ 不停轮询').toBe(true);
+
+    await tick(DELEGATE_POLL_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('live_count=0 且本页全终态 ⇒ allChildrenTerminal ⇒ 停轮询（不再拿「页数≤1」兜底）', async () => {
+    queueResponses(ok({
+      items: [rosterItem({ childRunId: 'sub-done-aaaa', state: 'completed' })],
+      skipped: 0,
+      pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 },
+      live_count: 0,
+    }));
+    const { handle } = setup({
+      cards: [delegateCard({
+        ok: true,
+        resultPreview: JSON.stringify({ ok: true, runId: 'sub-done-aaaa', state: 'running', action: 'dispatch' }),
+      })],
+    });
+    await tick(0);
+    expect(handle.liveCount.value).toBe(0);
+    expect(handle.shouldPoll.value).toBe(false);
+    await tick(DELEGATE_POLL_MS * 3);
+    expect(fetchMock, '全名册无活态 ⇒ 一发都不再多').toHaveBeenCalledTimes(1);
+  });
+
+  it('响应缺 live_count（旧后端）⇒ 回退到当前页现算，多页时仍不敢停（与修前逐条相同）', async () => {
+    queueResponses(ok(paged(
+      [rosterItem({ childRunId: 'sub-live-aaaa' })],
+      { page: 1, page_size: 10, total: 12, total_pages: 2 },
+    )));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(handle.liveCount.value).toBe(1);
+    // `allChildrenTerminal` 在回退口径下仍是「多页不敢停」
+    expect(handle.shouldPoll.value).toBe(true);
+
+    // 单页 + 全终态 + 快键没有聚合值 ⇒ 仍按当前页现算（0）⇒ 停
+    queueResponses(ok(rosterBody(rosterItem({ state: 'completed' }))));
+    const done = setup({
+      cards: [delegateCard({
+        ok: true,
+        resultPreview: JSON.stringify({ ok: true, runId: 'sub-aaaa', state: 'running', action: 'dispatch' }),
+      })],
+    });
+    await tick(0);
+    expect(done.handle.liveCount.value).toBe(0);
+    expect(done.handle.shouldPoll.value).toBe(false);
+  });
+
+  it('在途期间 setPage：旧页响应晚到被丢弃，且落定后立刻补发新页（MINOR③）', async () => {
+    const resolvers: Array<(body: unknown) => void> = [];
+    fetchMock.mockImplementation(() => new Promise((resolve) => {
+      resolvers.push((body) => resolve(ok(body)));
+    }));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(handle.loading.value).toBe(true);
+
+    // 在途时切到第 2 页：单飞 ⇒ 旧请求落定前不发新请求，但记下「落定后补发」
+    handle.setPage(2);
+    await tick(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(handle.page.value).toBe(2);
+
+    // 旧页（page=1）的响应晚到：必须被丢弃（否则把用户刚翻到的页盖回去）
+    resolvers[0](paged([rosterItem({ childRunId: 'sub-page1-aaaa' })],
+      { page: 1, page_size: 10, total: 12, total_pages: 2 }));
+    await tick(0);
+    expect(handle.items.value, '旧页响应被丢弃，不覆盖 items').toEqual([]);
+    expect(fetchMock, '落定后立刻补发当前页').toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain('&page=2&page_size=10');
+
+    resolvers[1](paged([rosterItem({ childRunId: 'sub-page2-bbbb' })],
+      { page: 2, page_size: 10, total: 12, total_pages: 2 }));
+    await tick(0);
+    expect(handle.items.value.map((i) => i.childRunId)).toEqual(['sub-page2-bbbb']);
+    expect(handle.pagination.value.page).toBe(2);
+    expect(handle.loading.value).toBe(false);
+  });
+
+  it('在途期间 setPageSize：同样丢弃旧响应并补发（页码归 1）（MINOR③）', async () => {
+    const resolvers: Array<(body: unknown) => void> = [];
+    fetchMock.mockImplementation(() => new Promise((resolve) => {
+      resolvers.push((body) => resolve(ok(body)));
+    }));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    handle.setPageSize(20);
+    await tick(0);
+    expect(fetchMock, '单飞：旧请求落定前不发').toHaveBeenCalledTimes(1);
+
+    resolvers[0](paged([rosterItem({ childRunId: 'sub-page1-aaaa' })],
+      { page: 1, page_size: 10, total: 12, total_pages: 2 }));
+    await tick(0);
+    expect(handle.items.value, '旧条数的响应被丢弃').toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain('&page=1&page_size=20');
+
+    resolvers[1](paged([rosterItem({ childRunId: 'sub-page2-bbbb' })],
+      { page: 1, page_size: 20, total: 12, total_pages: 1 }));
+    await tick(0);
+    expect(handle.pagination.value.page_size).toBe(20);
+    expect(handle.loading.value).toBe(false);
+  });
+
+  it('loading：请求在途 true、落定（含失败）`false`（页码条的 `loading` 源）', async () => {
+    queueResponses(ok(paged([rosterItem()], { page: 1, page_size: 10, total: 12, total_pages: 2 })), fail(500));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(handle.loading.value, '首屏落定后回 false').toBe(false);
+
+    await tick(DELEGATE_POLL_MS);
+    expect(handle.loading.value, '失败也回 false（不许卡在转圈）').toBe(false);
+  });
 });
