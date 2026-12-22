@@ -36,6 +36,7 @@ import { foldLedgerRecords } from './transcript-fold.js';
 import { fetchSession } from './sessions.js';
 import { validateFdeName } from './projects.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 
 /** 与 `SessionError` / `DirError` 同形的错误载体（`http.js` 顶层统一映射到标准错误信封）。 */
 export class DelegationError extends Error {
@@ -501,8 +502,11 @@ async function buildActivity({ scope, childRunId, state, parentRunStatus, fsImpl
  */
 export async function listDelegates({
   pool, sessionId, userId, parentRunId, userSpaceRoot, fsImpl = nodeFs, activity = false,
+  page = 1, pageSize = 10,
 } = {}) {
   const wantActivity = activity === true;
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(pageSize);
   const scope = wantActivity
     // eslint-disable-next-line no-await-in-loop
     ? await resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId, userSpaceRoot })
@@ -513,11 +517,18 @@ export async function listDelegates({
   try {
     names = await fsImpl.readdir(dir);
   } catch (err) {
-    if (err?.code === 'ENOENT') return { items: [], skipped: 0 }; // 从未派生子 run：正常空态
+    if (err?.code === 'ENOENT') {
+      // 从未派生子 run：正常空态（分页元数据照出，page / page_size 回显生效值）。
+      return {
+        items: [], skipped: 0, pagination: paginationOf({ page: safePage, pageSize: safePageSize, total: 0 }),
+      };
+    }
     throw err;
   }
 
-  const items = [];
+  // 先把名册扫完、排好序（序列只看 createdAt，与 activity 无关）—— `total` 要的是**全部**子 run 数，
+  // 不拿本页条数当分母；`activity` 的账本读则只为本页那几条做（成本红线）。
+  const roster = [];
   let skipped = 0;
   for (const name of names) {
     const m = ROSTER_FILE_RE.exec(name);
@@ -555,19 +566,32 @@ export async function listDelegates({
     const file = transcriptPath({ ...scope, childRunId });
     // 成本红线：填这个字段只许 `existsSync`，**不许**为了它读文件内容（判据 10）。
     const item = rosterItem(record, childRunId, fsImpl.existsSync(file) === true);
-    if (wantActivity) {
+    roster.push({ item, state: record.state });
+  }
+
+  roster.sort((a, b) => (a.item.createdAt ?? Number.POSITIVE_INFINITY)
+    - (b.item.createdAt ?? Number.POSITIVE_INFINITY));
+
+  const total = roster.length;
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0，极大 `page` 也算）：不读任何账本、不调 activity，直接回空 items + 真实元数据。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], skipped, pagination };
+  }
+
+  const pageEntries = roster.slice((safePage - 1) * safePageSize, safePage * safePageSize);
+  const items = pageEntries.map((entry) => entry.item);
+  if (wantActivity) {
+    for (const [i, entry] of pageEntries.entries()) {
       // 串行而不是 `Promise.all`：子 run 个位数（并发缺省 2），而串行让「最多读几个账本」可人数
       // （判据 2/3 靠 spy 计数），并发会把读面搅成不可断言。
       // eslint-disable-next-line no-await-in-loop
-      item.activity = await buildActivity({
-        scope, childRunId, state: record.state, parentRunStatus: scope.parentRunStatus, fsImpl,
+      items[i].activity = await buildActivity({
+        scope, childRunId: items[i].childRunId, state: entry.state, parentRunStatus: scope.parentRunStatus, fsImpl,
       });
     }
-    items.push(item);
   }
-
-  items.sort((a, b) => (a.createdAt ?? Number.POSITIVE_INFINITY) - (b.createdAt ?? Number.POSITIVE_INFINITY));
-  return { items, skipped };
+  return { items, skipped, pagination };
 }
 
 /**

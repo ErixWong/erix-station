@@ -658,6 +658,14 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   function delegateElapsedMs(item: DelegateActivityItem): number | null {
     return delegateActivity.elapsedMs(item);
   }
+  /** 名册分页（issue #1213 切片 4）：元数据只读，翻页 / 切条数走下面两个函数。 */
+  const delegatePagination = computed(() => delegateActivity.pagination.value);
+  function delegateSetPage(page: number): void {
+    delegateActivity.setPage(page);
+  }
+  function delegateSetPageSize(size: number): void {
+    delegateActivity.setPageSize(size);
+  }
 
   /** 展开态（徽标点开的面板）。与抽屉同理：徽标在状态条、面板在它下方，两个组件读写同一份。 */
   const delegatePanelOpen = ref(false);
@@ -2259,6 +2267,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // 数据只有一份（两份实例 = 两份轮询）；抽屉的挂载点仍在 StreamPanel，这里导出的是「谁能写它」：
     // 工具卡的按钮 + 面板行的「查看」。
     delegateRows, delegateLiveCount, delegateHasLive, delegateRowsUnavailable, delegateDegraded, delegateElapsedMs,
+    delegatePagination, delegateSetPage, delegateSetPageSize,
     delegateViewer, delegatePanelOpen,
     openDelegateViewer, closeDelegateViewer, toggleDelegatePanel, collapseDelegatePanel, resetDelegateSurface,
     // issue #867：SSE 连接态与手动重连（中性状态条的读/写入口）

@@ -179,7 +179,8 @@ describe('触发判据（本轮存在 delegate 卡才轮询，设计 §4.2）', 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const url = String(fetchMock.mock.calls[0][0]);
     // `&activity=1`（#593）：面板要「最近动作」那一格 ⇒ 必须带这个可选参数（不带就永远拿不到）。
-    expect(url).toBe(`/api/sessions/${SESSION}/delegates?runId=${PARENT}&activity=1`);
+    // `&page=1&page_size=10`（#1213 切片 4）：名册改页码式分页，首屏拉第 1 页。
+    expect(url).toBe(`/api/sessions/${SESSION}/delegates?runId=${PARENT}&activity=1&page=1&page_size=10`);
     expect(handle.shouldPoll.value).toBe(true);
 
     await tick(DELEGATE_POLL_MS);
@@ -191,7 +192,7 @@ describe('触发判据（本轮存在 delegate 卡才轮询，设计 §4.2）', 
   it('两个 id 都被 encode，且 `activity=1` 仍在（会话 id 里有 `/` 也不越界）', async () => {
     const { handle } = setup({ sessionId: 'a/b', activeRunId: 'r 1' });
     await handle.poll();
-    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/sessions/a%2Fb/delegates?runId=r%201&activity=1');
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/sessions/a%2Fb/delegates?runId=r%201&activity=1&page=1&page_size=10');
   });
 
   it('后台子（结果已回但 state=running）⇒ 照样触发轮询', async () => {
@@ -530,5 +531,111 @@ describe('失败语义（判据 16：静默保留，不渲染红条）', () => {
 
   it('URL 构造器对两个 id 都编码，并总是带 `activity=1`（端点路径段不许裸拼）', () => {
     expect(delegateRosterUrl('s/1', 'r 2')).toBe('/api/sessions/s%2F1/delegates?runId=r%202&activity=1');
+  });
+});
+
+// issue #1213 切片 4：名册改页码式分页（§1.3）。判据：翻页带 page/page_size 且**轮询只刷当前页**、
+// 切条数页码归 1、越界页夹回末页并续取、分页元数据从响应归一化（缺键兜底）。
+describe('#1213 切片 4：名册页码式分页', () => {
+  function paged(items: unknown[], meta: Record<string, unknown>) {
+    return { items, skipped: 0, pagination: meta };
+  }
+
+  it('翻页：setPage(2) 立刻带 page=2 拉取，之后每拍轮询仍停在 page=2（不重置回 1）', async () => {
+    queueResponses(ok(paged([rosterItem()], { page: 1, page_size: 10, total: 12, total_pages: 2 })));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(handle.pagination.value).toEqual({ page: 1, page_size: 10, total: 12, total_pages: 2 });
+
+    queueResponses(ok(paged([rosterItem({ childRunId: 'sub-bbbb' })], {
+      page: 2, page_size: 10, total: 12, total_pages: 2,
+    })));
+    handle.setPage(2);
+    await tick(0);
+    expect(String(fetchMock.mock.calls[1][0])).toContain('&page=2&page_size=10');
+    expect(handle.items.value.map((i) => i.childRunId)).toEqual(['sub-bbbb']);
+    expect(handle.pagination.value.page).toBe(2);
+
+    // 轮询两拍：URL 里仍然是 page=2（「轮询刷新只刷当前页」的可证伪形式）。
+    await tick(DELEGATE_POLL_MS);
+    await tick(DELEGATE_POLL_MS);
+    const urls = fetchMock.mock.calls.slice(2).map(([u]) => String(u));
+    expect(urls.length).toBe(2);
+    for (const url of urls) expect(url).toContain('&page=2&page_size=10');
+  });
+
+  it('切每页条数：setPageSize(20) ⇒ 页码归 1 并立即重拉', async () => {
+    queueResponses(ok(paged([rosterItem()], { page: 1, page_size: 10, total: 25, total_pages: 3 })));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    queueResponses(ok(paged([rosterItem()], { page: 2, page_size: 10, total: 25, total_pages: 3 })));
+    handle.setPage(2);
+    await tick(0);
+    expect(String(fetchMock.mock.calls[1][0])).toContain('&page=2&page_size=10');
+
+    queueResponses(ok(paged([rosterItem()], { page: 1, page_size: 20, total: 25, total_pages: 2 })));
+    handle.setPageSize(20);
+    await tick(0);
+    expect(String(fetchMock.mock.calls[2][0])).toContain('&page=1&page_size=20');
+    expect(handle.pagination.value.page).toBe(1);
+    expect(handle.pagination.value.page_size).toBe(20);
+  });
+
+  it('越界页（数据缩水后 page > total_pages）⇒ 夹回末页并自动续取那一页', async () => {
+    queueResponses(ok(paged([rosterItem()], { page: 1, page_size: 10, total: 25, total_pages: 3 })));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    queueResponses(ok(paged([rosterItem()], { page: 3, page_size: 10, total: 25, total_pages: 3 })));
+    handle.setPage(3);
+    await tick(0);
+    expect(String(fetchMock.mock.calls[1][0])).toContain('&page=3');
+
+    // 第 3 页回来时名单缩水成 1 页：请求的是 page=3，服务端回 page=3 / total_pages=1 ⇒ 夹回 1 再拉一发。
+    queueResponses(
+      ok(paged([] as unknown[], { page: 3, page_size: 10, total: 4, total_pages: 1 })),
+      ok(paged([rosterItem()], { page: 1, page_size: 10, total: 4, total_pages: 1 })),
+    );
+    await tick(DELEGATE_POLL_MS);
+    await tick(0);
+    expect(handle.pagination.value.page).toBe(1);
+    const last = String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0]);
+    expect(last).toContain('&page=1&page_size=10');
+  });
+
+  it('响应缺 pagination 键（旧后端）⇒ 按本轮请求值与条数兜底，不把 total_pages 当 0', async () => {
+    queueResponses(ok(rosterBody(rosterItem(), rosterItem({ childRunId: 'sub-bbbb' }))));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(handle.pagination.value).toEqual({ page: 1, page_size: 10, total: 2, total_pages: 1 });
+  });
+
+  it('换 run ⇒ 页码归 1（上一个 run 的分页元数据不残留）', async () => {
+    queueResponses(ok(paged([rosterItem()], { page: 1, page_size: 10, total: 25, total_pages: 3 })));
+    const { handle, activeRunId, cards } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    queueResponses(ok(paged([rosterItem()], { page: 2, page_size: 10, total: 25, total_pages: 3 })));
+    handle.setPage(2);
+    await tick(0);
+    expect(handle.pagination.value.page).toBe(2);
+
+    // 新 run 自己有一张 delegate 卡（触发判据看卡上的 runId），换 run 后页码归 1。
+    queueResponses(ok(paged([rosterItem()], { page: 1, page_size: 10, total: 3, total_pages: 1 })));
+    cards.value = [delegateCard({ runId: 'run-2' })];
+    activeRunId.value = 'run-2';
+    await tick(0);
+    expect(handle.page.value).toBe(1);
+    // 触发判据在换 run 前后都是 true ⇒ 轮询开关不重开；下一拍（interval）发的就是新 run 的第 1 页。
+    await tick(DELEGATE_POLL_MS);
+    const lastUrl = String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0]);
+    expect(lastUrl).toContain('runId=run-2');
+    expect(lastUrl).toContain('&page=1&page_size=10');
+  });
+
+  it('delegateRosterUrl 带 paging 时追加 page / page_size（不给时与旧口径逐字相同）', () => {
+    expect(delegateRosterUrl('s/1', 'r 2')).toBe('/api/sessions/s%2F1/delegates?runId=r%202&activity=1');
+    expect(delegateRosterUrl('s/1', 'r 2', { page: 3, pageSize: 20 }))
+      .toBe('/api/sessions/s%2F1/delegates?runId=r%202&activity=1&page=3&page_size=20');
+    expect(delegateRosterUrl('s1', 'r1', { page: 0, pageSize: -5 }))
+      .toBe('/api/sessions/s1/delegates?runId=r1&activity=1&page=1&page_size=10');
   });
 });

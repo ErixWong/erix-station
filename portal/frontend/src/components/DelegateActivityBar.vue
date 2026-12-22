@@ -26,6 +26,7 @@ import {
   shortRunId,
 } from '../lib/delegate';
 import { formatDuration } from '../lib/toolSummary';
+import Pagination from './Pagination.vue';
 import type { DelegateActivityItem } from '../composables/useDelegateActivity';
 
 const store = useWorkbenchStore();
@@ -33,6 +34,9 @@ const { t } = useI18n();
 
 const rows = computed(() => store.delegateRows);
 const unavailable = computed(() => store.delegateRowsUnavailable);
+/** 名册分页（#1213 切片 4）：一页装得下时整条页码条不出（不占空白）。 */
+const pagination = computed(() => store.delegatePagination);
+const paged = computed(() => pagination.value.total_pages > 1);
 /** 挂不挂：徽标点开了且有内容，或者已经降级成「暂不可读」那一行（那时徽标可能已经没了）。 */
 const visible = computed(() => store.delegatePanelOpen && (rows.value.length > 0 || unavailable.value));
 
@@ -191,5 +195,16 @@ onUnmounted(() => {
         >{{ t('delegate.activity.view') }}</button>
       </li>
     </ul>
+    <!-- 页码条：只有多页时才渲染（一页装得下就不给一条无用的翻页条）。轮询只刷当前页。 -->
+    <Pagination
+      v-if="paged"
+      data-test="delegate-activity-pagination"
+      :page="pagination.page"
+      :page_size="pagination.page_size"
+      :total="pagination.total"
+      :total_pages="pagination.total_pages"
+      @update:page="store.delegateSetPage"
+      @update:pageSize="store.delegateSetPageSize"
+    />
   </section>
 </template>

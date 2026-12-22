@@ -474,3 +474,61 @@ describe('判据 15/16：pending 卡触发与失败静默', () => {
     expect(visibleHtml(panel)).not.toContain('⚠');
   });
 });
+
+// issue #1213 切片 4：面板里多页名册的页码条（服务端分页；面板只画当页行）。
+describe('#1213 切片 4：名册分页', () => {
+  const PAGE_META = (page: number, total: number, totalPages: number) => ({
+    page, page_size: 10, total, total_pages: totalPages,
+  });
+
+  it('一页装得下 ⇒ 不渲染页码条；多页 ⇒ 渲染，且点第 2 页带 page=2 重拉、行换成第 2 页的', async () => {
+    let page = 1;
+    fetchMock.mockImplementation(async (input: unknown) => {
+      const url = String(input);
+      const p = Number(new URL(url, 'http://x').searchParams.get('page') ?? 1);
+      page = p;
+      return jsonResponse(200, {
+        items: [rosterItem({ childRunId: p === 1 ? 'sub-page1-aaaa' : 'sub-page2-bbbb' })],
+        skipped: 0,
+        pagination: PAGE_META(p, 12, 2),
+      });
+    });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+
+    const bar = wrapper.get('[data-testid="delegate-activity-panel"]');
+    expect(bar.find('[data-test="delegate-activity-pagination"]').exists()).toBe(true);
+    expect(bar.get('[data-test="pagination-summary"]').text()).toContain('12');
+    expect(bar.findAll('li')).toHaveLength(1);
+    expect(bar.get('li').attributes('data-child-run-id')).toBe('sub-page1-aaaa');
+
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await tick(0);
+    expect(page).toBe(2);
+    expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain('&page=2&page_size=10');
+    expect(wrapper.get('[data-testid="delegate-activity-panel"] li').attributes('data-child-run-id'))
+      .toBe('sub-page2-bbbb');
+
+    // 轮询一拍：仍停在第 2 页（不把页码重置回 1）。
+    await tick(2_000);
+    expect(page).toBe(2);
+  });
+
+  it('只有一页（total_pages=1）⇒ 面板里没有页码条', async () => {
+    fetchMock.mockImplementation(async () => jsonResponse(200, {
+      items: [rosterItem()], skipped: 0, pagination: PAGE_META(1, 1, 1),
+    }));
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    expect(wrapper.get('[data-testid="delegate-activity-panel"]')
+      .find('[data-test="delegate-activity-pagination"]').exists()).toBe(false);
+  });
+});

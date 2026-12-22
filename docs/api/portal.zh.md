@@ -126,7 +126,7 @@
 | LLM 管理 | `POST /api/admin/llm/providers` | **新建 credential**（一个供应商 = 一条 LiteLLM credential）：`{(credential_name\|name), base_url?, api_key?, description?, credential_info?, credential_values?}` ⇒ **`201`** `{provider}`，响应里 `models` **恒为 `[]`**（§4.9-1）|
 | LLM 管理 | `PATCH /api/admin/llm/providers/:id` | **改 credential**：`{base_url?, api_key?, credential_info?, credential_values?}`；⚠ **带 `enabled` 就 `400`**——credential **没有启停**语义（§4.9-1）|
 | LLM 管理 | `DELETE /api/admin/llm/providers/:id` | 删 credential ⇒ **`204` 无体**；它名下的模型一并消失（§4.9-1）|
-| LLM 管理 | `GET /api/admin/llm/models` | **模型目录全量**（唯一真相源 = LiteLLM 的 DB，本站只转发 + 投影）⇒ `{items:[…]}`，**无分页、无筛选参数**（§4.9-1）|
+| LLM 管理 | `GET /api/admin/llm/models` | **模型目录全量**（唯一真相源 = LiteLLM 的 DB，本站只转发 + 投影）⇒ `{items:[…]}`，**无服务端分页、无筛选参数**（§4.9-1）；管理台对目录做**客户端**分页（按 provider，默认每页 10 行 + 本地搜索框）|
 | LLM 管理 | `POST /api/admin/llm/models/:id/block` | **停用模型**（本站唯一的启停入口）：无 body ⇒ `{model_id, enabled:false}`，转发上游 `POST /model/block`（§4.9-1）|
 | LLM 管理 | `POST /api/admin/llm/models/:id/unblock` | **启用模型**：无 body ⇒ `{model_id, enabled:true}`，转发上游 `POST /model/unblock`（§4.9-1）|
 | LLM 管理 | `POST /api/admin/llm/providers/:id/models` | 新增模型 |
@@ -307,7 +307,7 @@
 哪些端点用哪套：`GET /api/admin/users`、`GET /api/admin/audit`、`GET /api/admin/macro-runs`、
 `GET /api/admin/macro-templates`、`GET /api/admin/fdes/:fdeName/sessions`、`GET /api/admin/market/items`、
 `GET /api/market/items`、`GET /api/admin/version` 的 FDE 列表、`GET /api/admin/git-hosts`、
-`GET /api/dirs`、`GET /api/admin/fdes/:fdeName/dirs` 目前都是页码式；其余列表
+`GET /api/dirs`、`GET /api/admin/fdes/:fdeName/dirs`、`GET /api/sessions/:id/delegates`（子 run 名册，§4.4c）目前都是页码式；其余列表
 （用户面 `/api/sessions` 与 `/api/macro-templates`、文件树、事件历史，以及 `GET /api/admin/fdes` /
 `GET /api/admin/git-hosts/options` 这类全量下拉读面）仍是 cursor 式或保持全量。
 `GET /api/admin/preview-ports/usage` 的 `free_blocks` 空闲段列表是一份「有界但很长」的流：保留 `?limit=`，
@@ -2184,11 +2184,14 @@ WHERE 仍是 `round BETWEEN from AND to`，范围外的结果行不会被搬进�
 鉴权同 `GET /api/sessions/:id`（`fetchSession` 同一个 404，不泄露存在性），再叠两层：**`runId` 必须属于该会话**（查 `runs` 表）、**`childRunId` 必须出现在该 parent 的名册里**（形状合法不等于存在）。`runId` 是**必填** query 参数（名册按父 run 分片，没有父身份就不知道该读哪个目录）。
 
 ```
-GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1]
-  → { "items": [ <DelegateItem> … ], "skipped": 0 }          // createdAt 升序
+GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1][&page=1&page_size=10]
+  → { "items": [ <DelegateItem> … ], "skipped": 0,
+      "pagination": { "page": 1, "page_size": 10, "total": 3, "total_pages": 1 } }   // createdAt 升序 + 页码式（§1.3）
 GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
   → { "childRunId": "sub-…", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
 ```
+
+**页码式分页（#1213，§1.3）**：名册在服务端分页（`page` 从 1 起、`page_size` 缺省 10 上限 100，非法值回落）；`total` = 有效名册条目数，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界 `page` 回空 `items` + 真实 `pagination` 元数据。`runId` / `activity` 不变，与分页参数叠用。`activity` 的账本**只为本页那几条读**，越界页一条不读；`skipped` 仍数整个名册目录里的坏件（不是每页的数）。
 
 **`items[]`（`DelegateItem`）是逐字段白名单**，不是名册记录原样下发（里面还有 `resultText` 整段子 run 终稿、`pid`、`statusPath`、`verification`、`taskDigest`、`budgetSource`，下发它们等于把 UI 没要的东西变成契约）：
 
@@ -2203,7 +2206,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | `resultTruncated` | boolean | `resultText` 被截断过（不下发正文本身，只要它） |
 | `hasTranscript` | boolean | 账本在不在——**只用 `existsSync` 填**，不为此读文件内容 |
 
-`skipped` = 被跳过的坏名册件数（JSON 解析失败 / 非对象 / `runId` 与文件名不符 / `state` 非字符串）。**一个坏文件不打成 500**：名册是普通 JSON 文件，而抽屉每 2s 轮询一次。名册目录不存在 ⇒ `{ "items": [], "skipped": 0 }`（**不是 404**：「还没派过子 run」与「刚点下 delegate、文件还没落」都是正常态）。原子写的临时件 `<id>.json.tmp-<pid>-<n>` 不算候选，也不计进 `skipped`。
+`skipped` = 被跳过的坏名册件数（JSON 解析失败 / 非对象 / `runId` 与文件名不符 / `state` 非字符串）。**一个坏文件不打成 500**：名册是普通 JSON 文件，而抽屉每 2s 轮询一次。名册目录不存在 ⇒ `{ "items": [], "skipped": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }`（**不是 404**：「还没派过子 run」与「刚点下 delegate、文件还没落」都是正常态）。原子写的临时件 `<id>.json.tmp-<pid>-<n>` 不算候选，也不计进 `skipped`。
 
 **`activity=1`（#593，可选）**：给每条 item 追加一个 `activity` 对象，回答「这个子 run **现在**在干啥」。**不带（或带 `0` / `true` / 其它任何值）时响应与上表逐字段相同**——`activity` 键根本不出现，也不读任何账本（判据：形状不变）。
 
@@ -3023,7 +3026,7 @@ SELECT fde_id FROM fde_llm_bindings
 | `POST /api/admin/llm/providers` | `{ credential_name \| name（必填）, base_url?, api_key?, credential_info?, credential_values? }`（走 §1.5 的 `requireJson`）| **`201`** `{ provider }` | `POST /credentials`（body：`credential_name` / `credential_info` / `credential_values`）|
 | `PATCH /api/admin/llm/providers/:id` | `{ base_url?, api_key?, credential_info?, credential_values? }`（顶层 `base_url` / `api_key` 是本站**简写**，分别落到 `credential_values.api_base` / `credential_values.api_key`，#1179；⚠ 给了 `credential_values` 就**必须是对象**——`null`/数组/标量 ⇒ `400 validation_failed`，`details.field='credential_values'`）；⚠ **`enabled` 任何值 ⇒ `400`**；其余键被忽略 | `200` `{ provider }` | `GET /credentials`（仅「给了简写 `base_url`/`api_key` 但**没给** `credential_values`」时先取现状）+ `PATCH /credentials/{name}`（body 恒带 `credential_name`） |
 | `DELETE /api/admin/llm/providers/:id` | 无 body | **`204` 无响应体** | `DELETE /credentials/{name}` |
-| `GET /api/admin/llm/models` | **无参数**（给了也不读）、**无分页** | `200 { items: [模型对象] }` | `GET /model/info` |
+| `GET /api/admin/llm/models` | **无参数**（给了也不读）、**无服务端分页**（管理台客户端分页） | `200 { items: [模型对象] }` | `GET /model/info` |
 | `POST /api/admin/llm/models/:id/block` | **不读 body** | `200 { model_id, enabled: false }` | `POST /model/block`（body `{model_id}`）|
 | `POST /api/admin/llm/models/:id/unblock` | **不读 body** | `200 { model_id, enabled: true }` | `POST /model/unblock`（body `{model_id}`）|
 | `GET /api/admin/llm/providers/:id/upstream-models` | **无参数**（给了也不读） | `200 { items: [{ id, owned_by }] }`（id 去重 + 升序；上游给非字符串时 `owned_by` 为 `null`） | 本站自己的 `GET {api_base}/models`（OpenAI 兼容），用该 credential 的原始 `api_base` + `api_key` **直连**——**不是** LiteLLM 管理面 |

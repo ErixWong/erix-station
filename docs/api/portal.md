@@ -126,7 +126,7 @@
 | LLM admin | `POST /api/admin/llm/providers` | **create a credential** (one provider = one LiteLLM credential): `{(credential_name\|name), base_url?, api_key?, description?, credential_info?, credential_values?}` ⇒ **`201`** `{provider}`, `models` in the response is **always `[]`** (§4.9-1) |
 | LLM admin | `PATCH /api/admin/llm/providers/:id` | **change a credential**: `{base_url?, api_key?, credential_info?, credential_values?}`; ⚠ **any `enabled` yields `400`**——credentials have **no enable/disable** semantics (§4.9-1) |
 | LLM admin | `DELETE /api/admin/llm/providers/:id` | delete a credential ⇒ **`204` with no body**; the models under it disappear with it (§4.9-1) |
-| LLM admin | `GET /api/admin/llm/models` | **the full model catalogue** (the single source of truth = LiteLLM's DB, this site only forwards + projects) ⇒ `{items:[…]}`, **no pagination, no filter parameters** (§4.9-1) |
+| LLM admin | `GET /api/admin/llm/models` | **the full model catalogue** (the single source of truth = LiteLLM's DB, this site only forwards + projects) ⇒ `{items:[…]}`, **no server-side pagination, no filter parameters** (§4.9-1); the admin console paginates the catalogue **client side** (per provider, default 10 rows, plus a local search box) |
 | LLM admin | `POST /api/admin/llm/models/:id/block` | **disable a model** (this site's only enable/disable entry point): no body ⇒ `{model_id, enabled:false}`, forwards to the upstream `POST /model/block` (§4.9-1) |
 | LLM admin | `POST /api/admin/llm/models/:id/unblock` | **enable a model**: no body ⇒ `{model_id, enabled:true}`, forwards to the upstream `POST /model/unblock` (§4.9-1) |
 | LLM admin | `POST /api/admin/llm/providers/:id/models` | add a model |
@@ -308,7 +308,7 @@ Response (one shared pagination DTO; the `items` shape is unchanged, the metadat
 Which endpoints use which: `GET /api/admin/users`, `GET /api/admin/audit`, `GET /api/admin/macro-runs`,
 `GET /api/admin/macro-templates`, `GET /api/admin/fdes/:fdeName/sessions`, `GET /api/admin/market/items`,
 `GET /api/market/items`, the FDE list of `GET /api/admin/version`, `GET /api/admin/git-hosts`,
-`GET /api/dirs` and `GET /api/admin/fdes/:fdeName/dirs` are page-numbered
+`GET /api/dirs` and `GET /api/admin/fdes/:fdeName/dirs` and `GET /api/sessions/:id/delegates` (the sub-run roster, §4.4c) are page-numbered
 today; every other list (the user-facing `/api/sessions` and `/api/macro-templates`, file trees, event history, and
 `GET /api/admin/fdes` / `GET /api/admin/git-hosts/options` full-list drop-down reads) keeps cursor pagination or stays full-list.
 The `free_blocks` idle-segment stream of `GET /api/admin/preview-ports/usage` is a bounded-but-long stream: it keeps `?limit=`
@@ -2184,11 +2184,14 @@ The data source is two kinds of file the engine writes itself inside the FDE hom
 Auth is the same as `GET /api/sessions/:id` (the very same 404 from `fetchSession`, no existence leak), with two more layers stacked on top: **`runId` must belong to that session** (a lookup in the `runs` table) and **`childRunId` must appear in that parent's roster** (a legal shape is not the same as existing). `runId` is a **required** query parameter (the roster is sharded by parent run; without the parent identity nobody knows which directory to read).
 
 ```
-GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1]
-  → { "items": [ <DelegateItem> … ], "skipped": 0 }          // ascending by createdAt
+GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1][&page=1&page_size=10]
+  → { "items": [ <DelegateItem> … ], "skipped": 0,
+      "pagination": { "page": 1, "page_size": 10, "total": 3, "total_pages": 1 } }   // ascending by createdAt, page-numbered (§1.3)
 GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
   → { "childRunId": "sub-…", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
 ```
+
+**Page-number pagination (#1213, §1.3)**: the roster is paginated server side (`page` starts at 1, `page_size` defaults to 10 and is capped at 100, illegal values fall back); `total` is the number of valid roster entries, `total_pages = ceil(total / page_size)` (0 when `total = 0`), and an out-of-range `page` returns empty `items` plus the real `pagination` metadata. `runId` / `activity` are unchanged and stack with the paging parameters. The `activity` ledgers are read **only for the items on the requested page**, and an out-of-range page reads none. `skipped` still counts the corrupt files of the whole roster directory (it is not a per-page number).
 
 **`items[]` (`DelegateItem`) is a field-by-field whitelist**, not the roster record shipped verbatim (it also carries `resultText`, the child run's whole final draft, plus `pid`, `statusPath`, `verification`, `taskDigest`, `budgetSource`; shipping those would turn what the UI never asked for into a contract):
 
@@ -2203,7 +2206,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | `resultTruncated` | boolean | `resultText` was truncated at some point (the body itself is not shipped, only this flag) |
 | `hasTranscript` | boolean | whether the ledger exists —— **filled with `existsSync` only**, no file content is read for it |
 
-`skipped` = the number of corrupt roster files skipped (JSON parse failure / not an object / `runId` disagrees with the file name / `state` is not a string). **One bad file does not become a 500**: the roster is an ordinary JSON file, and the drawer polls every 2s. A missing roster directory ⇒ `{ "items": [], "skipped": 0 }` (**not 404**: "no child run dispatched yet" and "delegate just clicked, file not landed yet" are both normal states). The temporary file of an atomic write, `<id>.json.tmp-<pid>-<n>`, is not a candidate and is not counted into `skipped`.
+`skipped` = the number of corrupt roster files skipped (JSON parse failure / not an object / `runId` disagrees with the file name / `state` is not a string). **One bad file does not become a 500**: the roster is an ordinary JSON file, and the drawer polls every 2s. A missing roster directory ⇒ `{ "items": [], "skipped": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }` (**not 404**: "no child run dispatched yet" and "delegate just clicked, file not landed yet" are both normal states). The temporary file of an atomic write, `<id>.json.tmp-<pid>-<n>`, is not a candidate and is not counted into `skipped`.
 
 **`activity=1` (#593, optional)**: appends an `activity` object to every item, answering "what is this child run doing **right now**". **When it is absent (or sent as `0` / `true` / any other value) the response is field-for-field identical to the table above** —— the `activity` key does not appear at all, and no ledger is read (the criterion: the shape stays unchanged).
 
