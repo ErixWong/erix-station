@@ -558,6 +558,33 @@ describe('loadUsers / refreshUsers（GET /api/admin/users?q=&page=&page_size=，
     expect(second.searchParams.get('page_size')).toBe('50');
   });
 
+  it('切页长请求在飞时，后续不带 page_size 的请求也用新页长（乐观更新，不被旧值顶掉）', async () => {
+    let releaseFirst: (() => void) | null = null;
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push(url);
+      if (calls.length === 1) {
+        await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      }
+      const u = new URL(url, 'http://x');
+      return jsonResponse(200, pageDto([], {
+        page: Number(u.searchParams.get('page')),
+        page_size: Number(u.searchParams.get('page_size')),
+        total: 0,
+        total_pages: 0,
+      }));
+    }));
+    const admin = useAdminStore();
+    const first = admin.loadUsers({ page: 1, page_size: 20 });
+    // 首请求还没回：此刻的搜索请求（不显式传 page_size）必须已看到新页长
+    const second = admin.loadUsers({ q: 'ali', page: 1 });
+    expect(new URL(calls[1]!, 'http://x').searchParams.get('page_size')).toBe('20');
+    releaseFirst!();
+    await Promise.all([first, second]);
+    expect(admin.usersPageSize).toBe(20);
+  });
+
   it('响应缺 pagination（旧后端 / 只回 {items} 的桩）⇒ 按 0 兜底、不崩，page/page_size 回显请求值', async () => {
     stubFetch(() => jsonResponse(200, { items: [user('alice')] }));
     const admin = useAdminStore();

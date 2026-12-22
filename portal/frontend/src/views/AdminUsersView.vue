@@ -113,10 +113,10 @@ const deleteUser = computed(() =>
 const filteredUsers = computed(() => admin.users);
 // 注：`filteredUsers` 现在是 `admin.users` 的透传（服务端已过滤）。
 /**
- * issue #1213 第一片：列表不再做客户端过滤——搜索词现在走**服务端**（`?q=`），
+ * issue #1213：列表不再做客户端过滤——搜索词现在走**服务端**（`?q=`），
  * 所以渲染的就是 `admin.users` 本身。保留这个名字只为少改模板（口径已变：它是一个透传）。
- * 搜索输入防抖（同 AdminAuditView 的 300ms）：连打不逐字发请求；到点后**重置到第一页**
- *（`append: false`）—— 数据集变了，旧游标作废。
+ * 搜索输入防抖（同 AdminAuditView 的 300ms）：连打不逐字发请求；到点后**重置到第 1 页**
+ * 并带当前 `page_size`（`admin.usersPageSize` 在请求发出时就已乐观更新，见 `stores/admin.ts#loadUsers`）。
  */
 const SEARCH_DEBOUNCE_MS = 300;
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -124,8 +124,9 @@ function onSearchInput() {
   if (searchTimer !== null) clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     searchTimer = null;
-    // 数据集变了 ⇒ 页码回第 1 页（旧页码在新数据集下没有意义）。
-    void admin.loadUsers({ q: searchTerm.value, page: 1 });
+    // 数据集变了 ⇒ 页码回第 1 页（旧页码在新数据集下没有意义）；
+    // 显式带上 `page_size`：若刚切过页长且响应未回，也要拿新值。
+    void admin.loadUsers({ q: searchTerm.value, page: 1, page_size: admin.usersPageSize });
   }, SEARCH_DEBOUNCE_MS);
 }
 /**
@@ -140,11 +141,16 @@ function onPageChange(page: number) {
   if (skipPairedPageEvent) return;
   void admin.loadUsers({ q: admin.usersQuery, page, page_size: admin.usersPageSize });
 }
-/** 切每页条数：页码归 1（`page_size` 以本次选中的值为准，同 tick 的配对 `update:page` 被上面吞掉）。 */
+/** 切每页条数：页码归 1（`page_size` 以本次选中的值为准，同 tick 的配对 `update:page` 被上面吞掉）。
+ * 若搜索防抖还在排队，先取消它——否则它到点后再发一条，拿的搜索词是新的但会顶掉本次请求。 */
 function onPageSizeChange(pageSize: number) {
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
   skipPairedPageEvent = true;
   queueMicrotask(() => { skipPairedPageEvent = false; });
-  void admin.loadUsers({ q: admin.usersQuery, page: 1, page_size: pageSize });
+  void admin.loadUsers({ q: searchTerm.value, page: 1, page_size: pageSize });
 }
 const deleteMatchesLogin = computed(() =>
   // 口径与后端一致（大小写无关）：UI 层是 JS 归一，仅用于确认框（真正唯一性以 SQL 侧 lower() 为准）。

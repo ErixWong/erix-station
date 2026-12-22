@@ -49,7 +49,7 @@ const MAIL_CHECKBOX_TAG = MFA_FACTORS_BLOCK.match(/<input[^>]*data-test="mail-ot
 const TOTP_CHECKBOX_TAG = MFA_FACTORS_BLOCK.match(/<input[^>]*data-test="mfa-totp-checkbox"[^>]*>/)?.[0] ?? '';
 const PASSWORD_CHECKBOX_TAG = MFA_FACTORS_BLOCK.match(/<input[^>]*data-test="password-login-checkbox"[^>]*>/)?.[0] ?? '';
 
-/** issue #1213 第一片：用户列表是分页端点（`/api/admin/users?q=&limit=[&cursor=]`）——
+/** issue #1213 第一片：用户列表是分页端点（`/api/admin/users?q=&page=&page_size=`）——
  * 桩按「路径 + 可能带 query」匹配；User 单条的 PATCH 路径（`/u-alice`）不会误命中。 */
 function matchesUsersList(url: string): boolean {
   return url === '/api/admin/users' || url.startsWith('/api/admin/users?');
@@ -415,7 +415,7 @@ describe('AdminUsersView「周期 / 用量」列（mount + fetch 桩，issue #80
     void useAdminStore();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&limit=[&cursor=]）
+      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&page=&page_size=）
       // ⇒ 桩按「路径前缀」匹配（含 query），不再用逐字等于。
       if (matchesUsersList(url)) return json(200, { items: users });
       if (url === '/api/admin/llm/key-usage') {
@@ -548,7 +548,7 @@ describe('AdminUsersView「默认语言」三档（mount + fetch 桩，#828）',
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (init?.method === 'PATCH') { patchBodies.push(String(init.body)); return json(200, { user: {} }); }
-      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&limit=[&cursor=]）
+      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&page=&page_size=）
       // ⇒ 桩按「路径前缀」匹配（含 query），不再用逐字等于。
       if (matchesUsersList(url)) return json(200, { items: users });
       if (url === '/api/admin/llm/key-usage') return json(200, { rows: [] });
@@ -646,7 +646,7 @@ describe('issue #817：工位列四态一行 + 状态形状 + 动作图标 + 版
     void useAdminStore();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&limit=[&cursor=]）
+      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&page=&page_size=）
       // ⇒ 桩按「路径前缀」匹配（含 query），不再用逐字等于。
       if (matchesUsersList(url)) return json(200, { items: users });
       return json(200, { items: [] });
@@ -835,7 +835,7 @@ describe('AdminUsersView FDE 名漂移（标红 + `!` 展开，#648）', () => {
     void useAdminStore();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&limit=[&cursor=]）
+      // issue #1213 第一片：用户列表现在是服务端分页的（GET /api/admin/users?q=&page=&page_size=）
       // ⇒ 桩按「路径前缀」匹配（含 query），不再用逐字等于。
       if (matchesUsersList(url)) return json(200, { items: users });
       return json(200, { items: [] });
@@ -1284,6 +1284,28 @@ describe('AdminUsersView 页码式分页（mount + fetch 桩，issue #1213）', 
     const last = new URL(urls[urls.length - 1]!, 'http://x');
     expect(last.searchParams.get('page')).toBe('1');
     expect(last.searchParams.get('page_size')).toBe('20');
+  });
+
+  it('搜索防抖未到点时切页长 ⇒ 旧防抖被取消，只发一条带新页长与当前搜索词的请求', async () => {
+    vi.useFakeTimers();
+    const { w, urls } = await mountPaged({ users: [mkUser('alice')], total: 25, totalPages: 3 });
+    const before = urls.length;
+
+    await w.get('[data-test="user-search"]').setValue('ali');
+    await vi.advanceTimersByTimeAsync(100); // 防抖未到点
+    await w.get('[data-test="pagination-size"]').setValue('20');
+    await flushPromises();
+
+    expect(urls).toHaveLength(before + 1);
+    const u = new URL(urls[urls.length - 1]!, 'http://x');
+    expect(u.searchParams.get('q')).toBe('ali');
+    expect(u.searchParams.get('page')).toBe('1');
+    expect(u.searchParams.get('page_size')).toBe('20');
+
+    // 旧防抖已被取消：再等过一个完整窗口不得多发一条（否则会拿旧/新参数顶掉本次请求）
+    await vi.advanceTimersByTimeAsync(400);
+    await flushPromises();
+    expect(urls).toHaveLength(before + 1);
   });
 
   it('搜索走服务端：输入经防抖（300ms）后发 ?q=，且回第 1 页', async () => {

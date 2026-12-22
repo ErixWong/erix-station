@@ -649,6 +649,9 @@ export const useAdminStore = defineStore('admin', {
       const pageSize = typeof opts.page_size === 'number' && Number.isFinite(opts.page_size) && opts.page_size >= 1
         ? Math.floor(opts.page_size) : this.usersPageSize;
       // 代次：本次请求一开始就自增。旧请求的响应晚到时 `mySeq !== this.usersReqSeq` ⇒ 丢弃。
+      // `page_size` 乐观更新：搜索防抖 / 翻页等后续请求会读 `usersPageSize`；若等到响应才写，
+      // 刚切完页长、响应未回时发出的搜索会拿到旧页长（并凭更新的代次把切页长请求顶掉）。
+      this.usersPageSize = pageSize;
       const mySeq = ++this.usersReqSeq;
       this.usersLoading = true;
       this.fdeErr = null;
