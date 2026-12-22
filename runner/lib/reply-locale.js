@@ -7,9 +7,9 @@
 //   `worker.js` 只 import 它、把 `process.env.RUN_LOCALE` 喂进来。
 //
 // 白名单**严格收**（只认字面 'zh-CN' / 'en'，大小写敏感、不做归一）：脏值 / 缺失 / 空串 /
-//   'ZH-cn' / 'fr' 一律 ⇒ `''`，于是 `system` 的拼接结果与本次改动前**逐字节相同**
-//   （既有 #451「逐字节等于原 SYSTEM_PROMPT」断言不破）。脏值口径由上游 `normalizeLocale`
-//   已收过一次，这里是 worker 侧的第二道闸（宁可回落「跟用户消息语言」，也不把脏值当合法语言）。
+//   'ZH-cn' / 'fr' 一律 ⇒ `''`（不注入任何语言指令，于是 `system` 与不拼这一段时**逐字节相同**；
+//   既有 #451「逐字节等于原 SYSTEM_PROMPT」断言不破）。脏值口径由上游 `normalizeLocale`
+//   已收过一次，这里是 worker 侧的第二道闸（宁可什么语言指令都不给，也不把脏值当合法语言）。
 
 /**
  * 由账号语言偏好生成要追加到 `system` **末尾**的语言指令段。
@@ -20,10 +20,10 @@
  */
 export function replyLocaleSection(locale) {
   if (locale === 'zh-CN') {
-    return '\n\n## 回复语言（账号设定）\n本账号的语言设定是中文。回复与会话摘要一律用中文书写；如果用户消息的语言与这个设定不一致，以账号设定为准，除非用户明确要求用某种语言回复。引用代码、命令、日志时保留原文，不要翻译。';
+    return '\n\n## 回复语言（账号设定）\n本账号的语言设定是中文：回复与会话摘要一律用中文书写。如果用户消息的语言与这个设定不一致，以账号设定为准；只有当用户明确要求用某种语言回复时，才按用户要求的语言回复。引用代码、命令、日志时保留原文，不要翻译。';
   }
   if (locale === 'en') {
-    return '\n\n## Reply language (account setting)\nThis account is set to English. Write replies and conversation summaries in English; if the user\'s message uses a different language, the account setting wins, unless the user explicitly asks you to reply in a specific language. Keep code, commands and logs verbatim, do not translate them.';
+    return '\n\n## Reply language (account setting)\nThis account is set to English: write replies and conversation summaries in English. If the user\'s message uses a different language, the account setting wins; only when the user explicitly asks you to reply in a specific language do you follow that request. Keep code, commands and logs verbatim, do not translate them.';
   }
   return '';
 }
