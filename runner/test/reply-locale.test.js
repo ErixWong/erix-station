@@ -30,7 +30,7 @@ test('RUN_LOCALE=zh-CN ⇒ 注入中文指令段：回复语言以账号设定�
   assert.ok(s.startsWith('\n\n'), '必须以 \\n\\n 起头，才接得住「拼在最后」的语义');
   assert.ok(s.includes('## 回复语言'));
   assert.ok(s.includes('回复与会话摘要一律用中文书写'));
-  assert.ok(s.includes('以账号设定为准'));
+  assert.ok(s.includes('如果用户消息的语言与这个设定不一致，以账号设定为准'));
   assert.ok(s.includes('只有当用户明确要求用某种语言回复时，才按用户要求的语言回复'));
 });
 
@@ -39,6 +39,6 @@ test('RUN_LOCALE=en ⇒ 注入英文指令段：回复语言以账号设定为�
   assert.ok(s.startsWith('\n\n'), '必须以 \\n\\n 起头');
   assert.ok(s.includes('## Reply language'));
   assert.ok(s.includes('write replies and conversation summaries in English'));
-  assert.ok(s.includes('the account setting wins'));
+  assert.ok(s.includes("If the user's message uses a different language, the account setting wins"));
   assert.ok(s.includes('only when the user explicitly asks you to reply in a specific language do you follow that request'));
 });

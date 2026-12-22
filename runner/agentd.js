@@ -1294,7 +1294,7 @@ function buildWorkerEnv(runStart, baseEnv = process.env) {
   // issue #1031 评审返修：**先剔掉**再从本次 run 设。`{ ...baseEnv }` 会把 agentd 自己的
   // 环境原样带给子进程；若容器级 env 里有人写了 `RUN_LOCALE`（compose 全容器注入、或运维
   // 手工 `docker exec -e`），那么本次 run 的账号没设语言时会**继承**上一层的值，于是
-  // 「NULL ⇒ 保持跟消息语言」变成「NULL ⇒ 被别人的设定强制」。区分「没声明」与「声明了」：
+  // 「没声明 ⇒ 不注入账号语言指令」变成「没声明 ⇒ 被别人的设定强制」。区分「没声明」与「声明了」：
   // 不声明就一个字都不能留。
   delete childEnv.RUN_LOCALE;
   childEnv.HOME = CFG.home;
