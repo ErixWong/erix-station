@@ -510,11 +510,17 @@ export const PREVIEW_USAGE_FREE_LIMIT_DEFAULT = 50;
  *   - **只读**：一条 SELECT 取活行端口 + 所属 FDE 名，不写库、不入队 outbox/revision、不加事务。
  *
  * @param clientOrPool pg pool 或事务内 client（读端点用 pool 即可）
- * @param {{ freeLimit?: number }} [opts] freeLimit：`free_blocks.items` 的条数上限（默认 50）
+ * @param {{ freeLimit?: number, freeAfter?: number|null }} [opts] freeLimit：`free_blocks.items` 的条数上限（默认 50）；freeAfter：续页游标（只回起点 > freeAfter 的空闲段）
+ * 续页（issue #1213 分页切片 3）：`freeAfter` = 上一页最后一个空闲段起点（升序游标，
+ * 只回 `start > freeAfter` 的段）；响应 `free_blocks.next_after` 回显本页最后一个起点（有下一页时）
+ * 或 `null`（没更多）——客户端下次传 `?after=<next_after>` 即可继续取。
  */
-export async function previewPortPoolUsage(clientOrPool, { freeLimit = PREVIEW_USAGE_FREE_LIMIT_DEFAULT } = {}) {
+export async function previewPortPoolUsage(clientOrPool, { freeLimit = PREVIEW_USAGE_FREE_LIMIT_DEFAULT, freeAfter = null } = {}) {
   if (!Number.isInteger(freeLimit) || freeLimit < 1) {
     throw portsError('preview_ports_invalid_args', 'previewPortPoolUsage: freeLimit 必须是正整数');
+  }
+  if (freeAfter !== null && freeAfter !== undefined && (!Number.isInteger(freeAfter) || freeAfter < 0)) {
+    throw portsError('preview_ports_invalid_args', 'previewPortPoolUsage: freeAfter 必须是非负整数');
   }
   const r = await clientOrPool.query(
     `SELECT pa.port AS port, u.fde_name AS fde_name
@@ -561,7 +567,11 @@ export async function previewPortPoolUsage(clientOrPool, { freeLimit = PREVIEW_U
     });
   }
 
-  const items = freeStarts.slice(0, freeLimit);
+  const remaining = (freeAfter === null || freeAfter === undefined)
+    ? freeStarts
+    : freeStarts.filter((start) => start > freeAfter);
+  const items = remaining.slice(0, freeLimit);
+  const hasMore = remaining.length > items.length;
   return {
     pool: {
       start: PREVIEW_PORT_POOL_START,
@@ -570,7 +580,13 @@ export async function previewPortPoolUsage(clientOrPool, { freeLimit = PREVIEW_U
       total_blocks: PREVIEW_PORT_BLOCK_COUNT,
     },
     occupied_blocks: occupiedBlocks,
-    free_blocks: { items, has_more: freeStarts.length > items.length, limit: freeLimit },
+    free_blocks: {
+      items,
+      has_more: hasMore,
+      limit: freeLimit,
+      // 续页游标：本页最后一个空闲段起点（没更多了则为 null）。
+      next_after: hasMore ? items[items.length - 1] : null,
+    },
     summary: {
       total_blocks: PREVIEW_PORT_BLOCK_COUNT,
       free: freeStarts.length,
