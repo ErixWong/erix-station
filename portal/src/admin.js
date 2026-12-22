@@ -363,6 +363,12 @@ export async function listUsers(pool, { q = null, page = 1, page_size = LIST_USE
     [...params],
   );
   const total = Number(countResult.rows?.[0]?.total ?? 0);
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0）不跑主查询：极大 `page` 的 OFFSET 会超出 PostgreSQL 可表示范围报 DB 错；
+  // items 为空也无需跑漂移体检（漂移是按主查询行回填的）。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination };
+  }
   params.push(safePageSize, (safePage - 1) * safePageSize);
   const limitParam = `$${params.length - 1}`;
   const offsetParam = `$${params.length}`;
@@ -402,7 +408,7 @@ export async function listUsers(pool, { q = null, page = 1, page_size = LIST_USE
       const reasons = drift.get(row.id) ?? [];
       return safeUser({ ...row, fde_name_drift: { ok: reasons.length === 0, reasons } });
     }),
-    pagination: paginationOf({ page: safePage, pageSize: safePageSize, total }),
+    pagination,
   };
 }
 

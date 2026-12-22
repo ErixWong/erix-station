@@ -75,14 +75,14 @@ function slicePage(rows, sql, params) {
 
 // ── ② GET /api/admin/macro-runs ──────────────────────────────────────────────
 
-function runRow(id, { startedAt, status = 'done', verdict = null, templateId = 't1' } = {}) {
+function runRow(id, { startedAt, status = 'done', verdict = null, templateId = 't1', userId = 'u1' } = {}) {
   return {
     id,
     started_at: new Date(startedAt ?? `2026-01-0${id % 9}T00:00:00.000Z`),
     finished_at: new Date('2026-01-10T00:00:00.000Z'),
     template_id: templateId,
     template_name: 'rev',
-    user_id: 'u1',
+    user_id: userId,
     user_name: 'eric',
     anchor: `run:${id}`,
     criterion: 'terminal',
@@ -105,6 +105,18 @@ class MacroRunsPool {
     if (mStatus) rows = rows.filter((r) => r.status === arg(params, mStatus));
     const mVerdict = /r\.verdict = \$(\d+)/.exec(s);
     if (mVerdict) rows = rows.filter((r) => r.verdict === arg(params, mVerdict));
+    const mUser = /a\.user_id = \$(\d+)/.exec(s);
+    if (mUser) rows = rows.filter((r) => r.user_id === arg(params, mUser));
+    const mFrom = /r\.started_at >= \$(\d+)/.exec(s);
+    if (mFrom) {
+      const t = new Date(arg(params, mFrom)).getTime();
+      rows = rows.filter((r) => r.started_at.getTime() >= t);
+    }
+    const mTo = /r\.started_at <= \$(\d+)/.exec(s);
+    if (mTo) {
+      const t = new Date(arg(params, mTo)).getTime();
+      rows = rows.filter((r) => r.started_at.getTime() <= t);
+    }
     if (/SELECT COUNT\(\*\)::int AS total/.test(s)) return { rows: [{ total: rows.length }] };
     rows.sort((a, b) => (b.started_at - a.started_at) || (b.id - a.id));
     return { rows: slicePage(rows, s, params) };
@@ -158,6 +170,57 @@ test('#1213 macro-runs：page 非法 ⇒ 1；page_size 默认 10 / 上限 100；
   assert.ok(!/LIMIT|OFFSET/.test(countQuery.sql), 'COUNT 查询不得带 LIMIT/OFFSET');
 });
 
+test('#1213 macro-runs：templateId / userId / from / to 与分页组合（total 跟着筛、第二页 OFFSET 同 WHERE）', async () => {
+  const pool = new MacroRunsPool([
+    runRow(6, { templateId: 't1', userId: 'u1', startedAt: '2026-01-06T00:00:00.000Z' }),
+    runRow(5, { templateId: 't1', userId: 'u2', startedAt: '2026-01-05T00:00:00.000Z' }),
+    runRow(4, { templateId: 't2', userId: 'u1', startedAt: '2026-01-04T00:00:00.000Z' }),
+    runRow(3, { templateId: 't1', userId: 'u1', startedAt: '2026-01-03T00:00:00.000Z' }),
+    runRow(2, { templateId: 't1', userId: 'u1', startedAt: '2026-01-02T00:00:00.000Z' }),
+    runRow(1, { templateId: 't2', userId: 'u1', startedAt: '2026-01-01T00:00:00.000Z' }),
+  ]);
+  const qs = (page) => new URLSearchParams(
+    `templateId=t1&userId=u1&from=2026-01-02T00:00:00.000Z&to=2026-01-05T00:00:00.000Z&page=${page}&page_size=1`,
+  );
+  const p1 = await adminMacroRuns({ pool, query: qs(1) });
+  assert.deepEqual(p1.items.map((i) => i.id), [3],
+    '4 条筛选全生效（id 6 超 to、id 5 是 u2、id 4 是 t2、id 1 早于 from）');
+  assert.deepEqual(p1.pagination, { page: 1, page_size: 1, total: 2, total_pages: 2 }, 'total 是同 WHERE 的 COUNT');
+
+  const p2 = await adminMacroRuns({ pool, query: qs(2) });
+  assert.deepEqual(p2.items.map((i) => i.id), [2]);
+  assert.deepEqual(p2.pagination, { page: 2, page_size: 1, total: 2, total_pages: 2 });
+
+  // 第二页的 LIMIT/OFFSET 参数与筛选参数共存（OFFSET=1），且筛选条件一个不丢。
+  const listQuery = pool.queries.filter((q) => /OFFSET \$/.test(q.sql)).at(-1);
+  assert.equal(listQuery.params.at(-2), 1, 'LIMIT = page_size');
+  assert.equal(listQuery.params.at(-1), 1, 'OFFSET = (page - 1) * page_size = 1');
+  assert.match(listQuery.sql, /a\.template_id = \$1/);
+  assert.match(listQuery.sql, /a\.user_id = \$2/);
+  assert.match(listQuery.sql, /r\.started_at >= \$3/);
+  assert.match(listQuery.sql, /r\.started_at <= \$4/);
+
+  const p9 = await adminMacroRuns({ pool, query: qs(9) });
+  assert.deepEqual(p9.items, [], '筛选后的越界页也空 items');
+  assert.deepEqual(p9.pagination, { page: 9, page_size: 1, total: 2, total_pages: 2 });
+});
+
+test('#1213 macro-runs：超大 page（1e15）⇒ 空 items + 真实元数据，且不跑主查询（只发 COUNT）', async () => {
+  const pool = new MacroRunsPool([runRow(2), runRow(1)]);
+  const out = await adminMacroRuns({ pool, query: new URLSearchParams('page=1000000000000000&page_size=10') });
+  assert.deepEqual(out.items, []);
+  assert.deepEqual(out.pagination, { page: 1000000000000000, page_size: 10, total: 2, total_pages: 1 });
+  assert.equal(pool.queries.length, 1, '只应发 COUNT 一条查询（极大 OFFSET 不得发给 DB）');
+  assert.match(pool.queries[0].sql, /SELECT COUNT\(\*\)::int AS total/);
+
+  // total = 0 且 page = 1 ⇒ 同样不跑主查询（返回空 + total_pages: 0）。
+  const emptyPool = new MacroRunsPool([]);
+  const empty = await adminMacroRuns({ pool: emptyPool, query: new URLSearchParams('page=1&page_size=10') });
+  assert.deepEqual(empty.items, []);
+  assert.deepEqual(empty.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
+  assert.equal(emptyPool.queries.length, 1, 'total=0 不得再跑主查询');
+});
+
 // ── ③ GET /api/admin/macro-templates ─────────────────────────────────────────
 
 function tplRow(id, extra = {}) {
@@ -202,8 +265,33 @@ test('#1213 admin macro-templates：页码式分页 + 订阅数照旧补齐 + in
   assert.deepEqual(outOfRange.items, []);
   assert.deepEqual(outOfRange.pagination, { page: 5, page_size: 10, total: 2, total_pages: 1 });
 
-  const listQuery = pool.queries.filter((q) => /FROM macro_templates/.test(q.sql)).at(-1);
+  // ⚠ 越界页不再跑主查询 ⇒ 取列表 SQL 必须按 ORDER BY 挑，不能拿 `.at(-1)`（那是 COUNT）。
+  const listQuery = pool.queries.filter((q) => /ORDER BY kind, name, id/.test(q.sql)).at(-1);
+  assert.ok(listQuery, '必须发过一条带 ORDER BY 的列表查询');
   assert.match(listQuery.sql, /ORDER BY kind, name, id/, '稳定全序（id 兜底）');
+});
+
+test('#1213 admin macro-templates：第 2 页拿到真实第二页结果（不重不漏、total 不变）', async () => {
+  const pool = new TemplatesPool([tplRow('t1'), tplRow('t2'), tplRow('t3'), tplRow('t4'), tplRow('t5')]);
+  const p1 = await adminTemplates({ pool, query: new URLSearchParams('page=1&page_size=2') });
+  const p2 = await adminTemplates({ pool, query: new URLSearchParams('page=2&page_size=2') });
+  const p3 = await adminTemplates({ pool, query: new URLSearchParams('page=3&page_size=2') });
+  assert.deepEqual(p1.items.map((t) => t.id), ['t1', 't2']);
+  assert.deepEqual(p2.items.map((t) => t.id), ['t3', 't4'], '第 2 页必须是真实的后两条，不是重复的首页');
+  assert.deepEqual(p3.items.map((t) => t.id), ['t5']);
+  for (const [page, out] of [[1, p1], [2, p2], [3, p3]]) {
+    assert.deepEqual(out.pagination, { page, page_size: 2, total: 5, total_pages: 3 });
+  }
+  assert.equal(new Set([...p1.items, ...p2.items, ...p3.items].map((t) => t.id)).size, 5, '三页并集 = 全量、不重不漏');
+});
+
+test('#1213 admin macro-templates：超大 page（1e15）⇒ 空 items + 真实元数据，且不跑主查询', async () => {
+  const pool = new TemplatesPool([tplRow('t1'), tplRow('t2')]);
+  const out = await adminTemplates({ pool, query: new URLSearchParams('page=1000000000000000&page_size=10') });
+  assert.deepEqual(out.items, []);
+  assert.deepEqual(out.pagination, { page: 1000000000000000, page_size: 10, total: 2, total_pages: 1 });
+  assert.deepEqual(pool.queries.filter((q) => /ORDER BY kind, name, id/.test(q.sql)), [],
+    '越界页不得跑主查询（否则 OFFSET 超出 PG 可表示范围）');
 });
 
 // ── ④ 管理台会话列表（页码式）─────────────────────────────────────────────────
@@ -309,6 +397,22 @@ test('#1213 listSessionsPaged：page 非法 ⇒ 1；page_size 默认 10 / 上限
   assert.deepEqual(dflt.pagination, { page: 1, page_size: 10, total: 1, total_pages: 1 });
   const big = await listSessionsPaged(pool, { userId: 'u-alice', page_size: 999 });
   assert.equal(big.pagination.page_size, 100);
+});
+
+test('#1213 listSessionsPaged：超大 page（1e15）⇒ 空 items + 真实元数据，且不跑主查询', async () => {
+  const pool = new SessionsPool([chatRow('s2'), chatRow('s1')]);
+  const out = await listSessionsPaged(pool, { userId: 'u-alice', page: 1000000000000000, page_size: 10 });
+  assert.deepEqual(out.items, []);
+  assert.deepEqual(out.pagination, { page: 1000000000000000, page_size: 10, total: 2, total_pages: 1 });
+  assert.deepEqual(pool.queries.filter((q) => /OFFSET \$/.test(q.sql)), [],
+    '越界页不得跑主查询（否则 OFFSET 超出 PG 可表示范围）');
+
+  // total = 0 且 page = 1 ⇒ 同样不跑主查询。
+  const emptyPool = new SessionsPool([]);
+  const empty = await listSessionsPaged(emptyPool, { userId: 'u-alice', page: 1, page_size: 10 });
+  assert.deepEqual(empty.items, []);
+  assert.deepEqual(empty.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
+  assert.deepEqual(emptyPool.queries.filter((q) => /OFFSET \$/.test(q.sql)), [], 'total=0 不得白扫主查询');
 });
 
 test('#1213 用户面 listSessions 仍是游标式（GET /api/sessions 形状不改）', async () => {

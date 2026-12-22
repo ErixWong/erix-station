@@ -2164,7 +2164,8 @@ async function handleAdminApi(req, res, ctx, url) {
   }
 
   // ---- issue #964：审计日志**读取面**（`audit_log` 一直在写，却从没被读过）。----
-  // 只读、零副作用；鉴权继承上面的 requireAdmin（非 admin 已 403，不重复加）。keyset 分页见 `handleAdminAudit`。
+  // 只读、零副作用；鉴权继承上面的 requireAdmin（非 admin 已 403，不重复加）。
+  // 分页是**页码式**（`page` / `page_size` ⇒ `pagination`，issue #1213），见 `handleAdminAudit`。
   if (pathname === '/api/admin/audit' && req.method === 'GET') {
     return handleAdminAudit(req, res, ctx, url, session);
   }
@@ -3514,7 +3515,7 @@ ${whereSql}ORDER BY a.id DESC`;
     return sendAuditCsv(res, ctx, session, filterUsed, result.rows);
   }
 
-  // 页码式分页（issue #1213 / §1.3）：同 WHERE 的 COUNT(*) + LIMIT/OFFSET。
+  // 页码式分页（issue #1213 / §1.3，已不再用 keyset 游标）：同 WHERE 的 COUNT(*) + LIMIT/OFFSET。
   const safePage = parsePageNumber(q.get('page'));
   const safePageSize = parsePageSize(q.get('page_size'));
   const countResult = await ctx.pool.query(
@@ -3525,6 +3526,12 @@ ${whereSql}`,
     [...params],
   );
   const total = Number(countResult.rows?.[0]?.total ?? 0);
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0）不跑主查询：极大 `page` 会让 `(page-1)*page_size` 超出 PostgreSQL
+  // OFFSET 可表示范围而报 DB 错，文档承诺的却是「空 items + 真实元数据」；顺手也免了空页白扫。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return sendJson(res, 200, { items: [], pagination });
+  }
   const listParams = [...params, safePageSize, (safePage - 1) * safePageSize];
   const result = await ctx.pool.query(
     `${selectSql}\nLIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
@@ -3532,7 +3539,7 @@ ${whereSql}`,
   );
   return sendJson(res, 200, {
     items: result.rows.map(auditRowDto),
-    pagination: paginationOf({ page: safePage, pageSize: safePageSize, total }),
+    pagination,
   });
 }
 

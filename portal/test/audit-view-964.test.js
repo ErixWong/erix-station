@@ -358,6 +358,16 @@ test('#1213③ 越界页 ⇒ 空 items + 真实元数据（不 404、不报错�
     assert.deepEqual(body.items, [], '越界页 items 为空');
     assert.deepEqual(body.pagination, { page: 9, page_size: 10, total: 2, total_pages: 1 },
       '越界页仍回真实 total/total_pages（page 原样回显生效值，不夹回）');
+
+    // 超大 page（1e15）：不得把 (page-1)*page_size 当 OFFSET 发给 DB，只发一条 COUNT。
+    srv.pool.auditQueries.length = 0;
+    const huge = await get(srv, '?page=1000000000000000&page_size=10');
+    assert.equal(huge.status, 200);
+    assert.deepEqual(huge.body.items, []);
+    assert.deepEqual(huge.body.pagination,
+      { page: 1000000000000000, page_size: 10, total: 2, total_pages: 1 });
+    assert.equal(srv.pool.auditQueries.length, 1, '只应发 COUNT 一条查询');
+    assert.match(srv.pool.auditQueries[0].sql, /SELECT COUNT\(\*\)::int AS total/);
   } finally { await srv.close(); }
 });
 
@@ -381,6 +391,31 @@ test('#1213③ COUNT(*) 与主查询同 WHERE（筛选生效时 total 只数筛�
       'total 必须是同 WHERE 的 COUNT（3 条 admin.*，不是 4 条全量）');
     const { sql } = srv.pool.auditQueries.at(-1);
     assert.match(sql, /ORDER BY a\.id DESC/, '稳定全序 ORDER BY a.id DESC');
+  } finally { await srv.close(); }
+});
+
+test('#1213③ action 含字面 % + 分页：转义后 COUNT 与列表一致、第二页正确', async () => {
+  const srv = await startServer(new AuditPool([
+    row(5, 'admin.x%y'), row(4, 'admin.x%y'), row(3, 'admin.x%y'), row(2, 'admin.xyz1'), row(1, 'admin.x%y'),
+  ]));
+  try {
+    const act = encodeURIComponent('admin.x%y');
+    const p1 = await get(srv, `?action=${act}&page=1&page_size=2`);
+    assert.equal(p1.status, 200);
+    assert.deepEqual(p1.body.items.map((i) => i.id), ['5', '4']);
+    assert.deepEqual(p1.body.pagination, { page: 1, page_size: 2, total: 4, total_pages: 2 },
+      'total 是转义后同 WHERE 的 COUNT（4 条，不是把 % 当通配的 5 条）');
+
+    const p2 = await get(srv, `?action=${act}&page=2&page_size=2`);
+    assert.deepEqual(p2.body.items.map((i) => i.id), ['3', '1']);
+    assert.deepEqual(p2.body.pagination, { page: 2, page_size: 2, total: 4, total_pages: 2 });
+
+    // `%` 只能是参数值（转义成字面），绝不拼进 SQL 文本；第二页的 OFFSET 与筛选共存。
+    const listQuery = srv.pool.auditQueries.filter((q) => /OFFSET \$/.test(q.sql)).at(-1);
+    assert.equal(listQuery.params[0], 'admin.x\\%y%', '`%` 转义成字面 + 追加前缀通配 `%`');
+    assert.equal(listQuery.params.at(-2), 2, 'LIMIT = page_size');
+    assert.equal(listQuery.params.at(-1), 2, 'OFFSET = (page - 1) * page_size = 2');
+    assert.ok(!listQuery.sql.includes('%y'), 'action 的 `%` 不得拼进 SQL 字面');
   } finally { await srv.close(); }
 });
 
@@ -657,6 +692,28 @@ test('#986⑧ format=csv：Content-Type / 下载文件名 / 固定列头', async
     );
     assert.equal(csvLines(r.text)[0], 'id,ts,actor,action,target,details', '列固定六列');
     assert.equal(r.headers.get('x-audit-truncated'), null, '未超限不得带截断头');
+  } finally { await srv.close(); }
+});
+
+test('#1213⑧ format=csv：携带 page / page_size 仍忽略分页取全量（上限 10000 语义不变）', async () => {
+  const srv = await startServer(new AuditPool([
+    row(3, 'admin.csvp', { target: 'csvp' }),
+    row(2, 'admin.csvp', { target: 'csvp' }),
+    row(1, 'admin.csvp', { target: 'csvp' }),
+  ]));
+  try {
+    const r = await getRaw(srv, '?format=csv&target=csvp&page=2&page_size=1');
+    assert.equal(r.status, 200);
+    assert.equal(csvLines(r.text).length, 4, '表头 + 全部 3 行（分页参数对 CSV 导出无效）');
+    assert.equal(parseCsv(r.text).rows.length, 4);
+    const d = exportedRow(srv);
+    assert.equal(d.rows, 3, '记账 rows 也是全量 3 行');
+    assert.equal(d.truncated, false);
+
+    // 导出路径不得走页码式查询：没有 OFFSET，只有 10000+1 的截断探针。
+    const q = srv.pool.auditQueries.at(-1);
+    assert.ok(!/OFFSET \$/.test(q.sql), 'CSV 导出不得带 OFFSET（分页参数被忽略）');
+    assert.equal(q.params.at(-1), 10001, '上限 10000 + 1 探针语义不变');
   } finally { await srv.close(); }
 });
 

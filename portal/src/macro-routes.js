@@ -382,6 +382,11 @@ export async function adminMacroRuns({ pool, query = new URLSearchParams() }) {
     [...params],
   );
   const total = Number(countRes.rows?.[0]?.total ?? 0);
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0）不跑主查询：极大 `page` 的 OFFSET 会超出 PostgreSQL 可表示范围报 DB 错。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination };
+  }
   const listParams = [...params, safePageSize, (safePage - 1) * safePageSize];
   const res = await pool.query(
     `SELECT r.*, a.template_id, a.user_id, t.name AS template_name, u.login AS user_name
@@ -393,7 +398,7 @@ export async function adminMacroRuns({ pool, query = new URLSearchParams() }) {
   );
   return {
     items: res.rows.map(toAdminRunItem),
-    pagination: paginationOf({ page: safePage, pageSize: safePageSize, total }),
+    pagination,
   };
 }
 

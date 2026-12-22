@@ -488,6 +488,11 @@ class AdminPool extends FakePool {
         }],
       };
     }
+    // 用户列表的页码式 COUNT（#1213）：total 与主查询同 WHERE（本 fake 不筛 q ⇒ 全量条数）。
+    // 不认 COUNT 的话 total=0 ⇒ 产品会按「越界页」直接跳过主查询，列表干脆空（假红）。
+    if (/SELECT COUNT\(\*\)::int AS total/.test(sql) && sql.includes('FROM users') && !sql.includes('LEFT JOIN')) {
+      return { rows: [{ total: this.users.length }] };
+    }
     // 用户列表
     if (sql.includes('FROM users') && sql.includes('LEFT JOIN')) {
       const listHasEmail = /SELECT[^`]*users\.email/.test(sql);

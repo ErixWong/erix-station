@@ -344,6 +344,11 @@ export async function listTemplatesPaged(
     [...params],
   );
   const total = Number(countRes.rows?.[0]?.total ?? 0);
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  // 越界页（含 total === 0）不跑主查询：极大 `page` 的 OFFSET 会超出 PostgreSQL 可表示范围报 DB 错。
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination };
+  }
   const listParams = [...params, safePageSize, (safePage - 1) * safePageSize];
   const res = await runner(pool).query(
     `SELECT * FROM macro_templates${whereSql ? ` ${whereSql}` : ''}
@@ -353,7 +358,7 @@ export async function listTemplatesPaged(
   );
   return {
     items: res.rows.map(toTemplateSnapshot),
-    pagination: paginationOf({ page: safePage, pageSize: safePageSize, total }),
+    pagination,
   };
 }
 
