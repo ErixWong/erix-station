@@ -167,10 +167,10 @@ describe('② state 过滤（§7-3 的 `?state=`）', () => {
     const { wrapper, calls } = await mountWith(listHandler);
     await wrapper.get('[data-test="market-filter"]').setValue('published');
     await flushPromises();
-    expect(calls.some((c) => c.url === `${ADMIN_MARKET_ITEMS_PATH}?state=published`)).toBe(true);
+    expect(calls.some((c) => c.url === `${ADMIN_MARKET_ITEMS_PATH}?state=published&page=1&page_size=10`)).toBe(true);
     await wrapper.get('[data-test="market-filter"]').setValue('');
     await flushPromises();
-    expect(calls.at(-1)!.url).toBe(ADMIN_MARKET_ITEMS_PATH);
+    expect(calls.at(-1)!.url).toBe(`${ADMIN_MARKET_ITEMS_PATH}?page=1&page_size=10`);
   });
 });
 
@@ -880,5 +880,40 @@ describe('⑪ 平台凭据面板（#946 3b）', () => {
     const delUrl = String((del as Recorded).url);
     expect(delUrl.startsWith('/api/admin/mcp/credentials/')).toBe(true);
     expect(delUrl.endsWith('/OTHER')).toBe(true);
+  });
+});
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #1213 / §1.3：管理市场列表页码式分页
+// ─────────────────────────────────────────────────────────────────────────────
+describe('#1213 管理市场分页', () => {
+  it('带 page/page_size 请求、页码条可用、翻页带 page=2、换筛选页码归 1', async () => {
+    const { wrapper, calls } = await mountWith((call) => {
+      if (call.method !== 'GET') return undefined;
+      if (call.url.startsWith(`${ADMIN_MARKET_ITEMS_PATH}?`) || call.url === ADMIN_MARKET_ITEMS_PATH) {
+        const u = new URL(call.url, 'http://x');
+        const page = Number(u.searchParams.get('page') ?? 1);
+        const state = u.searchParams.get('state');
+        return json(200, {
+          items: [item(`row-${state ?? 'all'}-${page}`, { state: state ?? 'draft' })],
+          pagination: { page, page_size: 10, total: 25, total_pages: 3 },
+        });
+      }
+      return undefined;
+    });
+    expect(calls[0].url).toBe(`${ADMIN_MARKET_ITEMS_PATH}?page=1&page_size=10`);
+    expect(wrapper.find('[data-test="market-pagination"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="market-row-row-all-1"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(calls.at(-1)!.url).toBe(`${ADMIN_MARKET_ITEMS_PATH}?page=2&page_size=10`);
+    expect(wrapper.find('[data-test="market-row-row-all-2"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="market-filter"]').setValue('published');
+    await wrapper.get('[data-test="market-filter"]').trigger('change');
+    await flushPromises();
+    expect(calls.at(-1)!.url).toBe(`${ADMIN_MARKET_ITEMS_PATH}?state=published&page=1&page_size=10`);
   });
 });

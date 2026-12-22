@@ -49,7 +49,7 @@ const ABOUT = {
   platformEngine: { version: '0.900.1-platform-engine' },
   // 服务端实际读的那条路径（复验要求可见；这里给的是镜像内的默认位置）。
   buildInfoPath: '/app/build-info.json',
-  fdes: [
+  items: [
     {
       name: 'eric', agentVersion: '0.910.7-fde-side', image: 'ghcr.io/erixwong/erix-station-fde@sha256:aaa',
       provisionedAt: '2026-11-16T02:00:00.000Z', lastHeartbeatAt: null, revoked: false,
@@ -61,6 +61,7 @@ const ABOUT = {
       versionSource: 'containers.agent_version', snapshot: 'provision',
     },
   ],
+  pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 },
   fdesPresent: true,
   // #643 B：服务端顶层真布尔。夹具给 `false`（发布件形状）⇒ 既有断言不受影响；
   // 新用例自己造变体（true / 缺键），不去改既有预期值。
@@ -79,7 +80,7 @@ type Handler = (url: string, init?: RequestInit) => Response | undefined | Promi
 function defaultHandler(url: string): Response | undefined {
   if (url === '/api/me') return jsonResponse(200, { user: ADMIN_USER });
   if (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) return jsonResponse(200, { items: [] });
-  if (url === '/api/admin/git-hosts') return jsonResponse(200, { items: [] });
+  if (url.startsWith('/api/admin/git-hosts')) return jsonResponse(200, { items: [] });
   if (url === '/api/admin/llm/providers') return jsonResponse(200, { items: [] });
   return undefined;
 }
@@ -207,7 +208,7 @@ describe('判据 C-5：不猜数 —— `unknown` 是「未知」，不是空串
     const blank = {
       server: { station: 'unknown', revision: 'unknown', builtAt: 'unknown', source: 'package' },
       platformEngine: { version: 'unknown' },
-      fdes: [],
+      items: [],
       fdesPresent: true,
       provenance: {},
     };
@@ -223,7 +224,7 @@ describe('判据 C-5：不猜数 —— `unknown` 是「未知」，不是空串
   });
 
   it('判据 C-5：`fdesPresent:false` ⇒ 说「读不到」，不说「没有 FDE」', async () => {
-    const unreadable = { ...ABOUT, fdes: [], fdesPresent: false };
+    const unreadable = { ...ABOUT, items: [], fdesPresent: false };
     const { wrapper } = await openAbout((url) => (url.startsWith(VERSION_PATH) ? jsonResponse(200, unreadable) : undefined));
     expect(wrapper.find('[data-test="fdes-unreadable"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="fdes-empty"]').exists()).toBe(false);
@@ -233,7 +234,7 @@ describe('判据 C-5：不猜数 —— `unknown` 是「未知」，不是空串
   it('服务端没给快照标注（`snapshot` 缺失）⇒ 说「口径未给出」，不许默认当成快照', async () => {
     const noSnapshot = {
       ...ABOUT,
-      fdes: [{ name: 'zed', agentVersion: '1.2.3', image: null, provisionedAt: null, revoked: false }],
+      items: [{ name: 'zed', agentVersion: '1.2.3', image: null, provisionedAt: null, revoked: false }],
     };
     const { wrapper } = await openAbout((url) => (url.startsWith(VERSION_PATH) ? jsonResponse(200, noSnapshot) : undefined));
     const row = wrapper.get('[data-test="fde-item"]');
@@ -510,3 +511,47 @@ function localBuildClauses(source: string): string[] {
     return stop < 0 ? rest : rest.slice(0, stop);
   });
 }
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #1213 / §1.3：FDE 列表页码式分页
+// ─────────────────────────────────────────────────────────────────────────────
+describe('#1213 关于面板 FDE 列表页码式分页', () => {
+  it('按 items + pagination 渲染：每页 10 条、点下一页带 ?page=2&page_size=10、其余段不受影响', async () => {
+    const urls: string[] = [];
+    const all = Array.from({ length: 12 }, (_, i) => ({
+      name: `fde-${String(i).padStart(2, '0')}`, agentVersion: `0.910.${i}`,
+      image: 'unknown', provisionedAt: null, lastHeartbeatAt: null, revoked: false,
+      versionSource: 'containers.agent_version', snapshot: 'provision',
+    }));
+    const { wrapper } = await openAbout((url) => {
+      if (!url.startsWith(VERSION_PATH)) return undefined;
+      urls.push(url);
+      const u = new URL(url, 'http://x');
+      const page = Number(u.searchParams.get('page') ?? 1);
+      const pageSize = Number(u.searchParams.get('page_size') ?? 10);
+      return jsonResponse(200, {
+        ...ABOUT,
+        items: all.slice((page - 1) * pageSize, page * pageSize),
+        pagination: { page, page_size: pageSize, total: 12, total_pages: Math.ceil(12 / pageSize) },
+      });
+    });
+    expect(urls[0]).toBe(`${VERSION_PATH}?page=1&page_size=10`);
+    expect(wrapper.findAll('[data-test="fde-item"]')).toHaveLength(10);
+    expect(wrapper.get('[data-test="server-station"]').text()).toContain(ABOUT.server.station);
+    expect(wrapper.find('[data-test="about-pagination"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(urls.at(-1)).toBe(`${VERSION_PATH}?page=2&page_size=10`);
+    expect(wrapper.findAll('[data-test="fde-item"]')).toHaveLength(2);
+    expect(wrapper.text()).toContain('fde-11');
+  });
+
+  it('normalizeVersionInfo 认服务端新字段 items 与旧字段 fdes（换形不退化），并带出 pagination', () => {
+    const fresh = normalizeVersionInfo({ items: [{ name: 'a', agentVersion: '1.0.0' }], pagination: { page: 2, page_size: 5, total: 7, total_pages: 2 }, fdesPresent: true });
+    expect(fresh.fdes).toHaveLength(1);
+    expect(fresh.pagination).toEqual({ page: 2, page_size: 5, total: 7, total_pages: 2 });
+    expect(normalizeVersionInfo({ fdes: [{ name: 'b' }], fdesPresent: true }).fdes).toHaveLength(1);
+  });
+});

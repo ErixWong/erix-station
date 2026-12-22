@@ -132,12 +132,13 @@ export async function listGitHosts(pool, { page, page_size } = {}) {
  */
 export async function listGitHostOptions(pool) {
   const result = await pool.query(
-    'SELECT id, name, provider, mode, enabled FROM git_hosts ORDER BY name, id');
+    'SELECT id, name, provider, base_url, mode, enabled FROM git_hosts ORDER BY name, id');
   return {
     items: result.rows.map((row) => ({
       id: row.id,
       name: row.name,
       provider: row.provider,
+      base_url: row.base_url,
       mode: row.mode,
       enabled: row.enabled,
     })),

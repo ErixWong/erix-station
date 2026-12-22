@@ -10,6 +10,7 @@
 //   3. **快照口径不许丢**：FDE 段每一项都带 `snapshot`（来自服务端的 `provision` 标注），
 //      页面据此显示「provision 时快照」字样（判据 C）。
 import type { ApiError } from '../api';
+import type { PaginationMeta } from './pagination';
 
 /** 端点路径（唯一拼法）。 */
 export const VERSION_PATH = '/api/admin/version';
@@ -52,6 +53,8 @@ export interface VersionInfo {
   /** 平台侧引擎 = **portal 镜像里的 erix-agent**，与 FDE 段那个数**不是**一回事。 */
   platformEngineVersion: string | null;
   fdes: FdeCell[];
+  /** issue #1213：FDE 列表改页码式，服务端回显的分页元数据（缺键时为空对象，页面用本地兼底）。 */
+  pagination: Partial<PaginationMeta>;
   /** 服务端真的给了 FDE 列表（false ⇒ 页面说「读不到」，不说「没有 FDE」，#350 同口径）。 */
   fdesPresent: boolean;
   /**
@@ -116,7 +119,8 @@ export function normalizeVersionInfo(raw: unknown): VersionInfo {
   const engineRaw = recordOf(root.platformEngine);
   const provenanceRaw = recordOf(root.provenance);
 
-  const fdesRaw = root.fdes;
+  // issue #1213：FDE 列表改页码式，服务端字段从 `fdes` 改名为 `items`；旧桩/旧后端仍认 `fdes`。
+  const fdesRaw = root.items ?? root.fdes;
   // 「服务端给了列表」与「服务端说这一段读不到」是两件事（#350 同口径）：
   // 服务端用 `fdesPresent` 说这句话 ⇒ 它给了旗标就听它的，没给（老版 / 桩）才退到「是不是数组」。
   const fdesPresent = typeof root.fdesPresent === 'boolean' ? root.fdesPresent : Array.isArray(fdesRaw);
@@ -134,6 +138,7 @@ export function normalizeVersionInfo(raw: unknown): VersionInfo {
       versionSource: stringOrNull(item.versionSource ?? item.version_source),
     }));
 
+  const paginationRaw = recordOf(root.pagination);
   return {
     server: {
       station: versionOrNull(serverRaw?.station),
@@ -143,6 +148,7 @@ export function normalizeVersionInfo(raw: unknown): VersionInfo {
     },
     platformEngineVersion: versionOrNull(engineRaw?.version),
     fdes,
+    pagination: paginationRaw ? (paginationRaw as Partial<PaginationMeta>) : {},
     fdesPresent,
     // 两种键名都认（先例见上面 `buildInfoPath`）：契约换形不至于退化成「没说」。
     // **不在这里推**：推一次就是两份口径（红线 #643B-R）。

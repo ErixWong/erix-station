@@ -25,7 +25,7 @@ function jsonResponse(status: number, body: unknown): Response {
 function defaultHandler(url: string): Response | undefined {
   if (url === '/api/me') return jsonResponse(200, { user: ADMIN_USER });
   if (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) return jsonResponse(200, { items: [] });
-  if (url === '/api/admin/git-hosts') return jsonResponse(200, { items: [] });
+  if (url.startsWith('/api/admin/git-hosts')) return jsonResponse(200, { items: [] });
   if (url === '/api/admin/llm/providers') return jsonResponse(200, { items: [] });
   if (url === AUDIT_ACTIONS_PATH) return jsonResponse(200, []);
   return undefined;

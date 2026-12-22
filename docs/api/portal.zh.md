@@ -6579,7 +6579,7 @@ All routes require the existing `requireAdmin` authorization. `git_hosts.mode` i
 ### `GET /api/admin/git-hosts/options`
 
 下拉用的**最小字段全量**读面（issue #1213，同 `GET /api/admin/fdes` 口径）：恒回全部 host（不随列表分页缩水），
-形状 `{ "items": [{ "id", "name", "provider", "mode", "enabled" }, ...] }`；不带 `base_url` / `admin_key`。
+形状 `{ "items": [{ "id", "name", "provider", "base_url", "mode", "enabled" }, ...] }`；不带 `admin_key`。
 
 ### `POST /api/admin/git-hosts`
 

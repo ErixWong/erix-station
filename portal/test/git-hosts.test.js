@@ -473,7 +473,7 @@ test('#1213 git hosts 页码式分页：翻页并集不重不漏、pagination �
   // options：最小字段（不含 base_url / admin_key）+ 恒全量（不随分页缩水）
   const options = await listGitHostOptions(pool);
   assert.equal(options.items.length, 12, 'options 恒全量');
-  assert.deepEqual(Object.keys(options.items[0]).sort(), ['enabled', 'id', 'mode', 'name', 'provider']);
+  assert.deepEqual(Object.keys(options.items[0]).sort(), ['base_url', 'enabled', 'id', 'mode', 'name', 'provider']);
   assert.equal('admin_key' in options.items[0], false);
 });
 
@@ -489,7 +489,7 @@ test('#1213 GET /api/admin/git-hosts/options 路由不被 /:id 吃掉，且仍�
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.items.length, 1);
-    assert.deepEqual(Object.keys(body.items[0]).sort(), ['enabled', 'id', 'mode', 'name', 'provider']);
+    assert.deepEqual(Object.keys(body.items[0]).sort(), ['base_url', 'enabled', 'id', 'mode', 'name', 'provider']);
     const paged = await (await fetch(`${base}/api/admin/git-hosts?page=1&page_size=5`, { headers: { cookie: adminCookie } })).json();
     assert.equal(paged.pagination.page_size, 5);
     assert.equal(paged.pagination.total, 1);

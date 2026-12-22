@@ -10,7 +10,7 @@ import { useI18n } from 'vue-i18n';
 import { api, ApiError } from '../api';
 import { DEDICATED_SLOT_KEYS, slotAcceptsType } from '@shared/llm-slots';
 import { modelOptionLabel } from '../lib/modelLabel';
-import { useAdminStore, type AdminUser, type GitHost, type LlmModel, type LlmProvider } from '../stores/admin';
+import { useAdminStore, type AdminUser, type GitHostOption, type LlmModel, type LlmProvider } from '../stores/admin';
 
 // issue #101 P3：pane 文案走 i18n（admin.llm.*）；服务端透传的 error.message 不译，
 // 仅前缀（「错误：」/「已拒绝（409）：」）走 t()。
@@ -20,7 +20,7 @@ const admin = useAdminStore();
 const props = defineProps<{
   user: AdminUser;
   providers: LlmProvider[];
-  gitHosts: GitHost[];
+  gitHosts: GitHostOption[];
 }>();
 
 // config 回显结构（GET /api/admin/fdes/<fde>/llm → { config, active_run }；

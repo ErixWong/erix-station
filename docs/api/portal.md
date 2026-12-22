@@ -6591,7 +6591,7 @@ Ordered by `name ASC, id ASC`; `total` is `COUNT(*) FROM git_hosts`; an out-of-r
 ### `GET /api/admin/git-hosts/options`
 
 The **full, minimal-field** read for select drop-downs (issue #1213, same shape as `GET /api/admin/fdes`): always returns every host
-(never shrinks with list pagination) as `{ "items": [{ "id", "name", "provider", "mode", "enabled" }, ...] }`; no `base_url` / `admin_key`.
+(never shrinks with list pagination) as `{ "items": [{ "id", "name", "provider", "base_url", "mode", "enabled" }, ...] }`; no `admin_key`.
 
 ### `POST /api/admin/git-hosts`
 

@@ -11,6 +11,8 @@ import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { renderMarkdown } from '../lib/markdown';
+import Pagination from '../components/Pagination.vue';
+import { normalizePagination } from '../lib/pagination';
 import {
   MARKET_ITEMS_PATH,
   bytesText,
@@ -40,20 +42,54 @@ const actionError = ref<string | null>(null);
 const resultText = ref<string | null>(null);
 
 // ── 列表 ──────────────────────────────────────────────────────────────────────
+// issue #1213 / §1.3：页码式分页 + 请求代次。
+const page = ref(1);
+const pageSize = ref(10);
+const total = ref(0);
+const totalPages = ref(0);
+let loadSeq = 0;
+
 async function load(): Promise<void> {
+  const seq = ++loadSeq;
+  const wantPage = page.value;
+  const wantSize = pageSize.value;
   loading.value = true;
   loadError.value = null;
   try {
-    items.value = normalizeMarketItems(await api(MARKET_ITEMS_PATH));
+    const body = await api<{ items?: unknown; pagination?: unknown }>(
+      `${MARKET_ITEMS_PATH}?page=${wantPage}&page_size=${wantSize}`);
+    if (seq !== loadSeq) return;
+    const list = normalizeMarketItems(body);
+    items.value = list;
+    const p = normalizePagination(body?.pagination, { page: wantPage, pageSize: wantSize, itemCount: list.length });
+    page.value = p.page;
+    pageSize.value = p.page_size;
+    total.value = p.total;
+    totalPages.value = p.total_pages;
   } catch (e) {
+    if (seq !== loadSeq) return;
     items.value = [];
+    total.value = 0;
+    totalPages.value = 0;
     loadError.value = marketErrorText(e);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
 onMounted(() => { void load(); });
+
+function onPageChange(next: number): void {
+  if (next === page.value) return;
+  page.value = next;
+  void load();
+}
+
+function onPageSizeChange(next: number): void {
+  pageSize.value = next;
+  page.value = 1;
+  void load();
+}
 
 // ── 详情（§8：详情抽屉 = when_to_use + SKILL.md 正文 + 工具清单）───────────────
 const selectedSlug = ref<string | null>(null);
@@ -211,6 +247,18 @@ function toolsText(item: MarketListItem): string {
       data-test="market-empty"
       class="text-sm text-black/50"
     >{{ t('market.empty') }}</p>
+
+    <Pagination
+      v-if="!loadError && total > 0"
+      :page="page"
+      :page_size="pageSize"
+      :total="total"
+      :total_pages="totalPages"
+      :loading="loading"
+      data-test="market-pagination"
+      @update:page="onPageChange"
+      @update:page-size="onPageSizeChange"
+    />
 
     <div class="flex flex-col gap-4 lg:flex-row lg:items-start">
       <!-- 卡片列表 -->

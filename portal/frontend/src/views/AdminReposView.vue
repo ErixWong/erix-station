@@ -2,6 +2,7 @@
 import { onMounted, reactive, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import ModalShell from '../components/ModalShell.vue';
+import Pagination from '../components/Pagination.vue';
 import { useAdminStore, type GitHost } from '../stores/admin';
 
 const { t } = useI18n();
@@ -74,8 +75,23 @@ async function confirmDelete() {
 }
 
 onMounted(() => {
-  void admin.loadGitHosts();
+  void admin.loadGitHosts({ page: 1 });
 });
+
+// issue #1213 / §1.3：页码式分页（切每页条数时组件同发 update:page(1)，吞掉配对事件）。
+let skipPairedPageEvent = false;
+
+function onPageChange(next: number): void {
+  if (skipPairedPageEvent) return;
+  if (next === admin.gitHostsPage) return;
+  void admin.loadGitHosts({ page: next, page_size: admin.gitHostsPageSize });
+}
+
+function onPageSizeChange(next: number): void {
+  skipPairedPageEvent = true;
+  queueMicrotask(() => { skipPairedPageEvent = false; });
+  void admin.loadGitHosts({ page: 1, page_size: next });
+}
 </script>
 
 <template>
@@ -134,6 +150,18 @@ onMounted(() => {
           </p>
         </article>
       </div>
+
+      <Pagination
+        v-if="!admin.gitHostsErr && admin.gitHostsTotal > 0"
+        :page="admin.gitHostsPage"
+        :page_size="admin.gitHostsPageSize"
+        :total="admin.gitHostsTotal"
+        :total_pages="admin.gitHostsTotalPages"
+        :loading="false"
+        data-test="git-hosts-pagination"
+        @update:page="onPageChange"
+        @update:page-size="onPageSizeChange"
+      />
 
       <button
         type="button"

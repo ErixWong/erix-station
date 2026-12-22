@@ -31,6 +31,9 @@ import {
 interface Recorded { url: string; method: string; body: unknown }
 type Handler = (call: Recorded) => Response | undefined;
 
+/** #1213：列表请求现在带 ?page=&page_size=，桩按路径前缀匹配。 */
+const isListUrl = (url: string) => url === MARKET_ITEMS_PATH || url.startsWith(`${MARKET_ITEMS_PATH}?`);
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
@@ -107,7 +110,7 @@ function actionStub(
   onAction: (call: Recorded) => Response | undefined,
 ): Handler {
   return (call) => {
-    if (call.method === 'GET' && call.url === MARKET_ITEMS_PATH) return listResponse(items);
+    if (call.method === 'GET' && isListUrl(call.url)) return listResponse(items);
     return onAction(call);
   };
 }
@@ -129,8 +132,8 @@ afterEach(() => {
 describe('① 列表渲染', () => {
   it('打开恰好一次 GET；卡片渲染 name/summary/tags/工具数/安全分/已装态', async () => {
     const { wrapper, calls } = await mountWith((c) =>
-      (c.url === MARKET_ITEMS_PATH ? listResponse([disabledItem(), freshItem()]) : undefined));
-    expect(calls.filter((c) => c.url === MARKET_ITEMS_PATH && c.method === 'GET')).toHaveLength(1);
+      (isListUrl(c.url) ? listResponse([disabledItem(), freshItem()]) : undefined));
+    expect(calls.filter((c) => isListUrl(c.url) && c.method === 'GET')).toHaveLength(1);
 
     expect(text(wrapper, 'market-card-pdf-tools')).toContain('PDF 工具');
     expect(text(wrapper, 'market-card-pdf-tools')).toContain('抽取 PDF 文本与表格');
@@ -143,7 +146,7 @@ describe('① 列表渲染', () => {
 
   it('缺键 ⇒ 「—」，不是 0（工具数 / 安全分 / 安装数同一条纪律）', async () => {
     const bare = { slug: 'bare', name: '裸条目', summary: '服务端没给数字', version: '1' };
-    const { wrapper } = await mountWith((c) => (c.url === MARKET_ITEMS_PATH ? listResponse([bare]) : undefined));
+    const { wrapper } = await mountWith((c) => (isListUrl(c.url) ? listResponse([bare]) : undefined));
     expect(text(wrapper, 'market-tools-bare')).toBe('工具：—');
     expect(text(wrapper, 'market-score-bare')).toBe('安全分：—');
     // 没有数字也**没有**出现 "0"
@@ -151,13 +154,13 @@ describe('① 列表渲染', () => {
   });
 
   it('空目录给空态文案（不是空白页）', async () => {
-    const { wrapper } = await mountWith((c) => (c.url === MARKET_ITEMS_PATH ? listResponse([]) : undefined));
+    const { wrapper } = await mountWith((c) => (isListUrl(c.url) ? listResponse([]) : undefined));
     expect(exists(wrapper, 'market-empty')).toBe(true);
   });
 
   it('列表读失败 ⇒ 可见错误行（失败不伪装成空态）', async () => {
     const { wrapper } = await mountWith((c) =>
-      (c.url === MARKET_ITEMS_PATH ? fail(500, 'internal', 'db down') : undefined));
+      (isListUrl(c.url) ? fail(500, 'internal', 'db down') : undefined));
     expect(exists(wrapper, 'market-load-error')).toBe(true);
     expect(exists(wrapper, 'market-empty')).toBe(false);
   });
@@ -165,7 +168,7 @@ describe('① 列表渲染', () => {
 
 describe('② 中性口径（§8：已装未启用不用告警色）', () => {
   it('已装未启用 ⇒ 中性灰字 class，不含 red/amber/yellow/warn/danger', async () => {
-    const { wrapper } = await mountWith((c) => (c.url === MARKET_ITEMS_PATH
+    const { wrapper } = await mountWith((c) => (isListUrl(c.url)
       ? listResponse([disabledItem()])
       : undefined));
     const el = wrapper.get('[data-test="market-state-pdf-tools"]');
@@ -175,7 +178,7 @@ describe('② 中性口径（§8：已装未启用不用告警色）', () => {
   });
 
   it('整页不引入红黄绿灯语汇（错误行以外的可见状态）', async () => {
-    const { wrapper } = await mountWith((c) => (c.url === MARKET_ITEMS_PATH
+    const { wrapper } = await mountWith((c) => (isListUrl(c.url)
       ? listResponse([disabledItem(), freshItem()])
       : undefined));
     for (const state of ['pdf-tools', 'github']) {
@@ -201,17 +204,17 @@ describe('③ 安装', () => {
     expect(hit).toHaveLength(1);
     expect(hit[0].url).toBe(`${marketUserItemPath('github')}/install`);
     // 动作之后必然重读列表（屏上显示的是服务端事实）
-    expect(calls.filter((c) => c.url === MARKET_ITEMS_PATH && c.method === 'GET')).toHaveLength(2);
+    expect(calls.filter((c) => isListUrl(c.url) && c.method === 'GET')).toHaveLength(2);
     expect(text(wrapper, 'market-result')).toContain('已安装');
   });
 
   it('已装条目的按钮写「重新安装」（§4 漂移：手改过文件要能盖回去）', async () => {
-    const { wrapper } = await mountWith((c) => (c.url === MARKET_ITEMS_PATH
+    const { wrapper } = await mountWith((c) => (isListUrl(c.url)
       ? listResponse([disabledItem()])
       : undefined));
     expect(wrapper.get('[data-test="market-install-pdf-tools"]').text()).toBe('重新安装');
     // 漂移提示：已装版本 ≠ 市场版本时点名两个版本号
-    const drift = await mountWith((c) => (c.url === MARKET_ITEMS_PATH
+    const drift = await mountWith((c) => (isListUrl(c.url)
       ? listResponse([disabledItem({ installed_version: '1.1.0' })])
       : undefined));
     expect(drift.wrapper.get('[data-test="market-drift-pdf-tools"]').text()).toContain('1.1.0');
@@ -279,7 +282,7 @@ describe('⑤ 启停（不删文件）', () => {
   });
 
   it('已装的启用条目给「禁用」按钮；未装的不给启停/卸载', async () => {
-    const { wrapper } = await mountWith((c) => (c.url === MARKET_ITEMS_PATH
+    const { wrapper } = await mountWith((c) => (isListUrl(c.url)
       ? listResponse([disabledItem({ enabled: true }), freshItem()])
       : undefined));
     expect(wrapper.get('[data-test="market-toggle-pdf-tools"]').text()).toBe('禁用');
@@ -292,7 +295,7 @@ describe('⑥ 卸载', () => {
   it('点「卸载」⇒ POST `…/uninstall`，重读后卡片退回未安装', async () => {
     let listReads = 0;
     const { wrapper, calls } = await mountWith((call) => {
-      if (call.method === 'GET' && call.url === MARKET_ITEMS_PATH) {
+      if (call.method === 'GET' && isListUrl(call.url)) {
         listReads += 1;
         // 首读 = 已装；卸载后的重读 = 未装（屏上永远是服务端事实）。
         return listResponse(listReads === 1
@@ -322,7 +325,7 @@ describe('⑦ 详情', () => {
     };
     const { wrapper, calls } = await mountWith((call) => {
       if (call.method === 'GET' && call.url === marketUserItemPath('pdf-tools')) return json(200, detail);
-      if (call.method === 'GET' && call.url === MARKET_ITEMS_PATH) return listResponse([disabledItem()]);
+      if (call.method === 'GET' && isListUrl(call.url)) return listResponse([disabledItem()]);
       return undefined;
     });
     await wrapper.get('[data-test="market-detail-pdf-tools"]').trigger('click');
@@ -341,7 +344,7 @@ describe('⑦ 详情', () => {
       if (call.method === 'GET' && call.url === marketUserItemPath('pdf-tools')) {
         return json(200, { slug: 'pdf-tools', name: 'PDF 工具', description_md: '详情页正文' });
       }
-      if (call.method === 'GET' && call.url === MARKET_ITEMS_PATH) return listResponse([disabledItem()]);
+      if (call.method === 'GET' && isListUrl(call.url)) return listResponse([disabledItem()]);
       return undefined;
     });
     await wrapper.get('[data-test="market-detail-pdf-tools"]').trigger('click');
@@ -377,7 +380,7 @@ describe('⑧ MCP 条目（#608 §8.2）', () => {
   /** 列表 + 动作的复合桩：列表照回，动作交给 `onAction`。 */
   function withMcp(items: unknown[], onAction?: (call: Recorded) => Response | undefined): Handler {
     return (call) => {
-      if (call.method === 'GET' && call.url === MARKET_ITEMS_PATH) return listResponse(items);
+      if (call.method === 'GET' && isListUrl(call.url)) return listResponse(items);
       return onAction === undefined ? undefined : onAction(call);
     };
   }
@@ -470,7 +473,7 @@ describe('⑧ MCP 条目（#608 §8.2）', () => {
 
   it('用户面没有填值入口：列表与详情里 **一个 input/textarea 都没有**（DOM 断言）', async () => {
     const { wrapper } = await mountWith((call) => {
-      if (call.method === 'GET' && call.url === MARKET_ITEMS_PATH) return listResponse([mcpItem()]);
+      if (call.method === 'GET' && isListUrl(call.url)) return listResponse([mcpItem()]);
       if (call.method === 'GET' && call.url === marketUserItemPath('srch')) {
         return json(200, { slug: 'srch', name: '检索服务', when_to_use: '要查资料时', exposure: 'deferred' });
       }
@@ -486,7 +489,7 @@ describe('⑧ MCP 条目（#608 §8.2）', () => {
 
 describe('⑨ 返回工作台', () => {
   it('页面顶部有「← 返回工作台」，指向 #/', async () => {
-    const { wrapper } = await mountWith((c) => (c.url === MARKET_ITEMS_PATH ? listResponse([]) : undefined));
+    const { wrapper } = await mountWith((c) => (isListUrl(c.url) ? listResponse([]) : undefined));
     const back = wrapper.get('[data-test="market-back"]');
     expect(back.text()).toContain('返回工作台');
     expect(back.attributes('href')).toBe('#/');
@@ -529,10 +532,47 @@ describe('⑩ 双语成对（market.*）', () => {
 
   it('切到 English 后列表文案即时变英文', async () => {
     setLocale('en');
-    const { wrapper } = await mountWith((c) => (c.url === MARKET_ITEMS_PATH
+    const { wrapper } = await mountWith((c) => (isListUrl(c.url)
       ? listResponse([freshItem()])
       : undefined));
     expect(wrapper.get('[data-test="market-state-github"]').text()).toBe('Not installed');
     expect(wrapper.get('[data-test="market-install-github"]').text()).toBe('Install');
+  });
+});
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #1213 / §1.3：用户面市场页码式分页
+// ─────────────────────────────────────────────────────────────────────────────
+describe('#1213 市场用户面分页', () => {
+  it('带 page/page_size 请求、页码条可用、点下一页带 page=2 且只显示该页条目', async () => {
+    const calls = stubFetch((call) => {
+      if (call.method === 'GET' && isListUrl(call.url)) {
+        const u = new URL(call.url, 'http://x');
+        const page = Number(u.searchParams.get('page') ?? 1);
+        const pageSize = Number(u.searchParams.get('page_size') ?? 10);
+        const all = Array.from({ length: 12 }, (_, i) => ({
+          ...freshItem(), slug: `s-${String(i).padStart(2, '0')}`, name: `Item ${i}`,
+        }));
+        return json(200, {
+          items: all.slice((page - 1) * pageSize, page * pageSize),
+          pagination: { page, page_size: pageSize, total: 12, total_pages: Math.ceil(12 / pageSize) },
+          budget: { max_enabled: 12, enabled_now: 0 },
+        });
+      }
+      return undefined;
+    });
+    const wrapper = mount(MarketView, { global: { plugins: [i18n, makeRouter()] } });
+    await flushPromises();
+    expect(calls[0].url).toBe(`${MARKET_ITEMS_PATH}?page=1&page_size=10`);
+    expect(wrapper.find('[data-test="market-pagination"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="market-card-s-00"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="market-card-s-11"]').exists()).toBe(false);
+
+    await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(calls.at(-1)!.url).toBe(`${MARKET_ITEMS_PATH}?page=2&page_size=10`);
+    expect(wrapper.find('[data-test="market-card-s-11"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="market-card-s-00"]').exists()).toBe(false);
   });
 });

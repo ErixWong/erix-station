@@ -12,9 +12,11 @@
 //   * **第三格必须带口径**：`containers.agent_version` 是**派生副本**（provision 时写入），
 //     所以每一项都必须显示「provision 时快照」字样；服务端没给快照标注时也要显式说「口径未给出」。
 //   * **不请求就不显示**（懒挂载，与 #350 同口径）：`onMounted` 是唯一触发点。
-import { computed, onMounted } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAdminStore } from '../stores/admin';
+import Pagination from '../components/Pagination.vue';
+import { normalizePagination } from '../lib/pagination';
 import {
   formatInstant,
   shortRevision,
@@ -31,6 +33,40 @@ const error = computed(() => admin.versionInfoErr);
 const server = computed(() => info.value?.server ?? { station: null, revision: null, builtAt: null, source: 'other' as const });
 const fdes = computed<FdeCell[]>(() => info.value?.fdes ?? []);
 const fdesPresent = computed(() => info.value?.fdesPresent === true);
+
+// issue #1213 / §1.3：FDE 列表页码式分页（本页其余三段不受影响）。
+const page = ref(1);
+const pageSize = ref(10);
+const total = ref(0);
+const totalPages = ref(0);
+let loadSeq = 0;
+
+async function load(): Promise<void> {
+  const seq = ++loadSeq;
+  const wantPage = page.value;
+  const wantSize = pageSize.value;
+  await admin.loadVersionInfo({ page: wantPage, page_size: wantSize });
+  if (seq !== loadSeq) return;
+  const p = normalizePagination(info.value?.pagination, {
+    page: wantPage, pageSize: wantSize, itemCount: info.value?.fdes.length ?? 0,
+  });
+  page.value = p.page;
+  pageSize.value = p.page_size;
+  total.value = p.total;
+  totalPages.value = p.total_pages;
+}
+
+function onPageChange(next: number): void {
+  if (next === page.value) return;
+  page.value = next;
+  void load();
+}
+
+function onPageSizeChange(next: number): void {
+  pageSize.value = next;
+  page.value = 1;
+  void load();
+}
 
 /** `unknown` / 缺失一律走「未知」文案（判据：不许把缺失伪装成 0 或空）。 */
 function valueText(value: string | null): string {
@@ -83,7 +119,7 @@ function snapshotText(fde: FdeCell): string {
 
 onMounted(() => {
   // 唯一触发点（懒挂载）。action 自己 catch ⇒ 不产生未捕获拒绝（AGENTS.md §4 的 rc=1 坑）。
-  void admin.loadVersionInfo();
+  void load();
 });
 </script>
 
@@ -183,6 +219,17 @@ onMounted(() => {
             </span>
           </li>
         </ul>
+        <Pagination
+          v-if="fdesPresent && total > 0"
+          :page="page"
+          :page_size="pageSize"
+          :total="total"
+          :total_pages="totalPages"
+          :loading="loading"
+          data-test="about-pagination"
+          @update:page="onPageChange"
+          @update:page-size="onPageSizeChange"
+        />
       </section>
 
       <!-- 口径本身（不写进代码就不算说清楚）：谁不作准 -->

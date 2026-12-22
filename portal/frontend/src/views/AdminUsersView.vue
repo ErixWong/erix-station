@@ -161,7 +161,7 @@ const deleteMatchesLogin = computed(() =>
   ),
 );
 const onboardableGitHosts = computed(() =>
-  admin.gitHosts.filter((host) => host.enabled && host.provider !== 'azure'),
+  admin.gitHostOptions.filter((host) => host.enabled && host.provider !== 'azure'),
 );
 // 槽位允许的模型类型是**单源**（#1091）：判据一律取 `@shared/llm-slots`，不在此自己维护一份。
 // vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型。
@@ -192,7 +192,7 @@ const addUserLlmValid = computed(() =>
 );
 const canSubmitAddUser = computed(() =>
   !submitting.value
-  && admin.gitHostsLoaded
+  && admin.gitHostOptionsLoaded
   && onboardableGitHosts.value.some((host) => host.id === userForm.git_host_id)
   && addUserLlmValid.value
   && userForm.login.trim() !== ''
@@ -940,7 +940,7 @@ function seatCell(user: AdminUser): SeatCell {
 
 onMounted(() => {
   // issue #800：这一列与列表并行拉，且**各自吞错**（load* 返回 null/字符串）：网关挂了只影响那一列。
-  void Promise.all([admin.loadUsers(), admin.loadProviders(), admin.loadGitHosts(), admin.loadKeyUsage()]);
+  void Promise.all([admin.loadUsers(), admin.loadProviders(), admin.loadGitHostOptions(), admin.loadKeyUsage()]);
 });
 
 let lifecyclePoll: ReturnType<typeof setInterval> | null = null;
@@ -1362,7 +1362,7 @@ onBeforeUnmount(() => {
           <option disabled value="">{{ t('admin.fde.selectGitHost') }}</option>
           <option v-for="host in onboardableGitHosts" :key="host.id" :value="host.id">{{ host.name }} ({{ host.provider }})</option>
         </select>
-        <span v-if="admin.gitHostsLoaded && onboardableGitHosts.length === 0" class="text-amber-800">{{ t('admin.fde.noOnboardableGitHosts') }}</span>
+        <span v-if="admin.gitHostOptionsLoaded && onboardableGitHosts.length === 0" class="text-amber-800">{{ t('admin.fde.noOnboardableGitHosts') }}</span>
       </label>
       <section class="grid gap-2 rounded-md border border-black/10 p-2" data-test="new-user-llm">
         <h3 class="text-xs font-medium text-black/70">{{ t('admin.fde.llmModelSection') }}</h3>
@@ -2008,7 +2008,7 @@ onBeforeUnmount(() => {
             :key="`${editUser.id}:${editUser.fde_name}`"
             :user="editUser"
             :providers="admin.providers"
-            :git-hosts="admin.gitHosts"
+            :git-hosts="admin.gitHostOptions"
           />
         </div>
       </section>

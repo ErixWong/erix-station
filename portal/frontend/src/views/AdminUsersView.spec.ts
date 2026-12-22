@@ -1479,7 +1479,7 @@ describe('AdminUsersView 页码式分页（mount + fetch 桩，issue #1213）', 
           },
         });
       }
-      if (url === '/api/admin/git-hosts') {
+      if (url.startsWith('/api/admin/git-hosts')) {
         return json(200, {
           items: [{ id: 'gh1', name: 'gitea', provider: 'gitea', base_url: 'https://g.example.com', admin_key: null, admin_key_configured: true, mode: 'minted', enabled: true }],
         });

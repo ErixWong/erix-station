@@ -94,7 +94,7 @@ function defaultHandler(url: string): Response {
   if (url === '/api/me') return jsonResponse(200, { user: ADMIN_USER });
   if (url === '/api/admin/llm/providers') return jsonResponse(200, PROVIDERS);
   if (url === '/api/admin/users' || url.startsWith('/api/admin/users?')) return jsonResponse(200, USERS);
-  if (url === '/api/admin/git-hosts') return jsonResponse(200, GIT_HOSTS);
+  if (url.startsWith('/api/admin/git-hosts')) return jsonResponse(200, GIT_HOSTS);
   return jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
 }
 
@@ -187,8 +187,56 @@ describe('Admin console routing and layout', () => {
     expect(wrapper.text()).toContain('https://git.example.com');
     expect(wrapper.get('[data-test="mode-badge"]').text()).toBe('代铸');
     expect(wrapper.get('[data-test="admin-key-mask"]').text()).toContain('****4567');
-    expect(fetchFn.mock.calls.filter(([url]) => String(url) === '/api/admin/git-hosts')).toHaveLength(1);
+    expect(fetchFn.mock.calls.filter(([url]) => String(url).startsWith('/api/admin/git-hosts'))).toHaveLength(1);
     wrapper.unmount();
+  });
+});
+
+
+describe('#1213 git hosts 页码式分页与下拉 options', () => {
+  it('repository tab 带 page/page_size 请求、页码条可翻页；新建用户只读 options 全量最小读面', async () => {
+    const all = Array.from({ length: 12 }, (_, i) => ({
+      id: `gh-${String(i).padStart(2, '0')}`, name: `host-${String(i).padStart(2, '0')}`,
+      provider: 'gitea', base_url: `https://g${i}.example.com`, admin_key: null,
+      admin_key_configured: false, mode: 'minted', enabled: true,
+    }));
+    const { wrapper, fetchFn } = await mountAdmin('/admin/repos', (url) => {
+      if (url.startsWith('/api/admin/git-hosts?')) {
+        const u = new URL(url, 'http://x');
+        const page = Number(u.searchParams.get('page') ?? 1);
+        const pageSize = Number(u.searchParams.get('page_size') ?? 10);
+        return jsonResponse(200, {
+          items: all.slice((page - 1) * pageSize, page * pageSize),
+          pagination: { page, page_size: pageSize, total: 12, total_pages: Math.ceil(12 / pageSize) },
+        });
+      }
+      return undefined;
+    });
+    try {
+      const listCalls = () => fetchFn.mock.calls
+        .map(([u]) => String(u)).filter((u) => u.startsWith('/api/admin/git-hosts?'));
+      expect(listCalls()[0]).toBe('/api/admin/git-hosts?page=1&page_size=10');
+      expect(wrapper.find('[data-test="git-hosts-pagination"]').exists()).toBe(true);
+      expect(wrapper.text()).toContain('host-00');
+      expect(wrapper.text()).not.toContain('host-11');
+
+      await wrapper.get('[data-test="pagination-page-2"]').trigger('click');
+      await flushPromises();
+      expect(listCalls().at(-1)).toBe('/api/admin/git-hosts?page=2&page_size=10');
+      expect(wrapper.text()).toContain('host-11');
+      expect(wrapper.text()).not.toContain('host-00');
+    } finally {
+      wrapper.unmount();
+    }
+
+    const users = await mountAdmin('/admin/users');
+    try {
+      const urls = users.fetchFn.mock.calls.map(([u]) => String(u));
+      expect(urls).toContain('/api/admin/git-hosts/options');
+      expect(urls.some((u) => u.startsWith('/api/admin/git-hosts?'))).toBe(false);
+    } finally {
+      users.wrapper.unmount();
+    }
   });
 });
 
@@ -216,8 +264,8 @@ describe('AdminReposView · Git host registry', () => {
       ],
     };
     const { wrapper, fetchFn } = await mountAdmin('/admin/repos', (url, init) => {
-      if (url === '/api/admin/git-hosts' && init?.method === 'POST') return jsonResponse(201, { host: {} });
-      if (url === '/api/admin/git-hosts') return jsonResponse(200, githubHosts);
+      if (url.startsWith('/api/admin/git-hosts') && init?.method === 'POST') return jsonResponse(201, { host: {} });
+      if (url.startsWith('/api/admin/git-hosts')) return jsonResponse(200, githubHosts);
       return undefined;
     });
     try {
@@ -254,7 +302,7 @@ describe('AdminReposView · Git host registry', () => {
 
   it('adds, edits, toggles, and deletes hosts through modals without exposing admin key', async () => {
     const { wrapper, fetchFn } = await mountAdmin('/admin/repos', (url, init) => {
-      if (url === '/api/admin/git-hosts' && init?.method === 'POST') return jsonResponse(201, { host: {} });
+      if (url.startsWith('/api/admin/git-hosts') && init?.method === 'POST') return jsonResponse(201, { host: {} });
       if (url === '/api/admin/git-hosts/gh1' && init?.method === 'PATCH') return jsonResponse(200, { host: {} });
       if (url === '/api/admin/git-hosts/gh1' && init?.method === 'DELETE') return new Response(null, { status: 204 });
       return undefined;
@@ -1667,7 +1715,7 @@ describe('AdminView · FDE 用户', () => {
 
   it('开户必填字段有原生校验；没有可用 Git host 时提示并禁用提交', async () => {
     const { wrapper } = await mountAdmin('/admin/users', (url) =>
-      url === '/api/admin/git-hosts' ? jsonResponse(200, { items: [] }) : undefined);
+      url.startsWith('/api/admin/git-hosts') ? jsonResponse(200, { items: [] }) : undefined);
     await wrapper.get('[data-test="open-add-user"]').trigger('click');
     const form = wrapper.get('[data-test="add-user-form"]');
     expect(form.get('[data-test="user-email"]').attributes('type')).toBe('email');
