@@ -119,8 +119,8 @@ const safeUser = (row) => ({
   //（`Boolean('f') === true`，fake/旧驱动会给 `'f'` / `0` / `undefined` 这些形状）。
   // ⚠ 同一代价：「SELECT 漏列 ⇒ DTO 说 false」⇒ 所有 safeUser 生产点的列清单都必须带上这一列。
   internet_access_enabled: row.internet_access_enabled === true,
-  // #828 P1：账号级语言偏好（迁移 0048，可空）。`null` = 未设过 = 跟随浏览器；fake/旧驱动缺列也给 `null`。
-  // 与管理台用户表单的「默认语言」三档下拉对应（跟随浏览器/简体中文/English）。
+  // #828 P1：账号级语言偏好（迁移 0048 建列；迁移 0058 起 `NOT NULL DEFAULT 'zh-CN'`，不再有「跟随浏览器」那一档）。
+  // 取不到列时给 `null`（读侧防御兜底）；与管理台表单的「默认语言」下拉对应（简体中文 / English 两档）。
   locale: row.locale ?? null,
   role: row.role,
   fde_name: row.fde_name ?? null,
@@ -803,8 +803,9 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
   if (Object.hasOwn(updates, 'internet_access_enabled') && typeof updates.internet_access_enabled !== 'boolean') {
     throw new AdminError('validation_failed', 'internet_access_enabled 必须是布尔值', { en: 'internet_access_enabled must be a boolean', details: { field: 'internet_access_enabled' } });
   }
-  // #828 P1：语言偏好。`null` / 空串 = 清除（跟随浏览器），其余走白名单归一化（`en-US`→`en`、
-  // `zh_CN`→`zh-CN` …）；非法值（`fr`、数字）当场 400 并点名 field（与 `file_upload_enabled` 同形状）。
+  // #828 P1：语言偏好。走白名单归一化（`en-US`→`en`、`zh_CN`→`zh-CN` …）；`null` / 空串 / 其他非法值
+  // （`fr`、数字）当场 400 并点名 field（与 `file_upload_enabled` 同形状）。迁移 0058 取消「跟随浏览器」
+  // ⇒ `null` 不再是「清除」，它现在就是个非法值。
   let nextLocale;
   if (Object.hasOwn(updates, 'locale')) {
     const norm = normalizeUserLocale(updates.locale);
@@ -1161,8 +1162,8 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
         });
       }
     }
-    // #828 P1：语言偏好单独留一条台账。值写**人读**名称：`null` 记成「跟随浏览器」而不是字符串
-    // "null"——否则审计里「清除」与「设成字符串 null」分不清，运维考古会读错。
+    // #828 P1：语言偏好单独留一条台账。值写**人读**名称。迁移 0058 取消「跟随浏览器」后写侧 `null` 已
+    // 被 400 拒 ⇒ 下面的 `nextLocale === null` 分支不可达，留着只是别把值写成字符串 "null" 的兜底。
     if (Object.hasOwn(updates, 'locale')) {
       await writeAuditOrThrow(client, actorId, 'admin.user_locale_updated', current.login, {
         locale: nextLocale === null ? '跟随浏览器' : nextLocale,

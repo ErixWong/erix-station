@@ -1215,9 +1215,9 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   const localeSec = section('### 2.6b `PATCH /api/me/locale`', '### 2.6a `POST /api/me/password`');
   assert.match(localeSec, /`PATCH \/api\/me\/locale`/, '§2.6b 的 method 与 path 必须原样');
   assert.match(localeSec, /#828 P1/, '§2.6b 的 issue 号与 P1 标记必须原样');
-  assert.match(localeSec, /`'zh-CN'` \\\| `'en'` \\\| `null`/, '§2.6b 的三个取值必须逐字（含表内转义竖线）');
+  assert.match(localeSec, /only `'zh-CN'` \/ `'en'` are accepted/, '§2.6b 只收两个合法值（0058 取消「跟随浏览器」后不再有 null 一标）');
   assert.match(localeSec, /account-level language preference/, '§2.6b 要写「账号级语言偏好」的英文原语');
-  assert.match(localeSec, /clear the account-level memory = follow the browser/, 'null = 清掉账号级记忆 = 跟随浏览器，方向不许反');
+  assert.match(localeSec, /`null` is rejected and cannot clear the account-level memory/, 'null 已被拒（不能再用它清掉账号级记忆），方向不许反');
   assert.match(localeSec, /`en-US`\/`en-GB`→`en`, `zh`\/`zh-Hans`\/`zh_CN`→`zh-CN`/, '写侧归一化映射的两条箭头方向不许反');
   assert.match(localeSec, /No third "auto" sentinel/, '「不引入第三个自动哨兵」这条否定必须留在英文文档里');
   assert.match(localeSec, /cookie → `Accept-Language` → `zh-CN`/, '浏览器读侧优先级链的顺序不许改（§0.1 读侧不变）');
@@ -1227,7 +1227,7 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   {
     const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
     assert.ok(zhDoc.includes('### 2.6b `PATCH /api/me/locale`（#828 P1：本人改账号级语言偏好）'), 'portal.zh.md 的 §2.6b 标题必须仍是中文原语（M-12a）');
-    assert.ok(zhDoc.includes('清掉账号级记忆 = 跟随浏览器'), 'portal.zh.md 的 null 语义原语必须仍是中文（M-12a）');
+    assert.ok(zhDoc.includes('不能用它清除账号级记忆'), 'portal.zh.md 的「null 已被拒」原语必须仍是中文（M-12a）');
     assert.ok(zhDoc.includes('不引入第三个「自动」哨兵'), 'portal.zh.md 的「不引入第三个自动哨兵」必须仍是中文（M-12a）');
     assert.ok(zhDoc.includes('本端点**不在** §2.11a 受限会话放行清单内'), 'portal.zh.md 的「不在放行清单内」必须仍是中文（M-12a）');
     assert.ok(zhDoc.includes('库是「跨设备的真相」'), 'portal.zh.md 的库/cookie 分工原语必须仍是中文（M-12a）');

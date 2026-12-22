@@ -18,21 +18,21 @@ export function createPool(connectionString, options = {}) {
 
 /**
  * 语言偏好写侧归一化 + 白名单（DB 不锁值域、归一化全在这，理由见 0048 头注释：
- * 值域是**策略**不是结构事实，写进 DB CHECK 会让「DB 值非法 ⇒ 回落浏览器」那条判据真机进不去）。
+ * 值域是**策略**不是结构事实，写进 DB CHECK 会让「DB 值非法 ⇒ 读侧归一为 null」那条判据真机进不去）。
  *
- * 返回 `{ ok: true, value: 'zh-CN'|'en'|null }` 或 `{ ok: false }`（非法）。**不抛**：
+ * 返回 `{ ok: true, value: 'zh-CN'|'en' }` 或 `{ ok: false }`（非法）。**不抛**：
  * 抛不抛是调用方的 HTTP/AdminError 关注点（http.js 转 400、admin.js 转 AdminError），
  * 这里只把「怎么折」这一件事定死。
  *
- * 口径：
- *   * `null` ⇒ `{ok:true, value:null}`（清掉账号级记忆 = 跟随浏览器）。
+ * 口径（迁移 0058 起 `users.locale` 是 `NOT NULL DEFAULT 'zh-CN'`，「没设过 = 跟随浏览器」那一档已取消）：
+ *   * `null` ⇒ `{ok:false}`（工单 261214-21：账号必须选一个语言，`null` 不再能用来「清除」）。
  *   * 非字符串（数字/布尔/对象/数组）⇒ `{ok:false}`（不能拿 `String(3)` 当语言）。
- *   * 空串 / 纯空白 ⇒ `{ok:true, value:null}`（「清空」的另一种写法）。
+ *   * 空串 / 纯空白 ⇒ `{ok:false}`（同 `null`：不再表示「清空」）。
  *   * 大小写不敏感、`_` 等价 `-`：`en`/`en-US`/`en_GB` ⇒ `en`；`zh`/`zh-CN`/`zh-Hans`/`zh_CN` ⇒ `zh-CN`
  *     （本服务只有这一档中文，地区/书写体后缀一律折到它）。
  *   * 其余（`fr`、`es`、`de-DE` …）⇒ `{ok:false}`。
  * @param {unknown} value
- * @returns {{ok: true, value: 'zh-CN'|'en'|null} | {ok: false}}
+ * @returns {{ok: true, value: 'zh-CN'|'en'} | {ok: false}}
  */
 export function normalizeUserLocale(value) {
   // 工单 261214-21（用户 2026-12-14 拍板）：**取消「跟随浏览器」这一档**——账号必须选一个语言。
@@ -52,7 +52,7 @@ export function normalizeUserLocale(value) {
  * 与管理台 `updateUser` 分家：后者会销会话 + 记台账，改自己语言不应触发那两件事）。
  * @param {{query: Function}} pool
  * @param {string} userId
- * @param {'zh-CN'|'en'|null} value 已归一化的值
+ * @param {'zh-CN'|'en'} value 已归一化的值（迁移 0058 起列 `NOT NULL`，不再有 `null` 这一档）
  */
 export async function setUserLocale(pool, userId, value) {
   const res = await pool.query(
