@@ -1179,8 +1179,8 @@ describe('AdminUsersView · 外网访问开关（per-user，#1163）', () => {
   });
 });
 
-// ── issue #1213 第一片：服务端分页（搜索走服务端 / 加载更多追加 / 轮询不重置 / key-usage 截断提示）──
-describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第一片）', () => {
+// ── issue #1213：服务端**页码式**分页（页码条 / 搜索回第 1 页 / 切条数回第 1 页 / 轮询只刷当前页 / key-usage 截断提示）──
+describe('AdminUsersView 页码式分页（mount + fetch 桩，issue #1213）', () => {
   // `enableAutoUnmount` 本文件已在前面调过（同一文件里调两次直接报错），这里只补自己的副作用。
   afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
@@ -1197,8 +1197,25 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
 
   interface MountOpts {
     users?: AdminUser[];
-    nextCursor?: string | null;
+    total?: number;
+    totalPages?: number;
     keyUsage?: { rows: unknown[]; truncated?: boolean };
+  }
+
+  /** 服务端分页桩：响应带 `pagination`（page/page_size 回显请求值），未给 total 时按 items 条数算。 */
+  function pagedBody(url: string, items: AdminUser[], opts: MountOpts) {
+    const u = new URL(url, 'http://x');
+    const total = opts.total ?? items.length;
+    const pageSize = Number(u.searchParams.get('page_size') ?? 10);
+    return json(200, {
+      items,
+      pagination: {
+        page: Number(u.searchParams.get('page') ?? 1),
+        page_size: pageSize,
+        total,
+        total_pages: opts.totalPages ?? Math.ceil(total / pageSize),
+      },
+    });
   }
 
   async function mountPaged(opts: MountOpts = {}) {
@@ -1211,7 +1228,7 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (matchesUsersList(url)) {
         urls.push(url);
-        return json(200, { items: opts.users ?? [], next_cursor: opts.nextCursor ?? null });
+        return pagedBody(url, opts.users ?? [], opts);
       }
       if (url === '/api/admin/llm/key-usage') {
         return json(200, opts.keyUsage ?? { rows: [] });
@@ -1229,88 +1246,93 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
     return { w, urls };
   }
 
-  it('首次加载就带服务端分页参数（limit=20，不带 q / cursor）', async () => {
+  it('首次加载就带服务端分页参数（page=1&page_size=10，不带 q）', async () => {
     const { urls } = await mountPaged({ users: [mkUser('alice')] });
     expect(urls).toHaveLength(1);
     const u = new URL(urls[0]!, 'http://x');
-    expect(u.searchParams.get('limit')).toBe('20');
+    expect(u.searchParams.get('page')).toBe('1');
+    expect(u.searchParams.get('page_size')).toBe('10');
     expect(u.searchParams.has('q')).toBe(false);
+    expect(u.searchParams.has('limit')).toBe(false);
     expect(u.searchParams.has('cursor')).toBe(false);
   });
 
-  it('搜索走服务端：输入经防抖（300ms）后发 ?q=，且重置到第一页（不带 cursor）', async () => {
+  it('点页码 pagination-page-2 ⇒ 请求 page=2（带当前 page_size 与搜索词）', async () => {
+    const { w, urls } = await mountPaged({ users: [mkUser('alice')], total: 25, totalPages: 3 });
+    // 页码条的「上一页 / 下一页 / 页码」都在。
+    expect(w.find('[data-test="users-pagination"]').exists()).toBe(true);
+    await w.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+
+    expect(urls).toHaveLength(2);
+    const u = new URL(urls[1]!, 'http://x');
+    expect(u.searchParams.get('page')).toBe('2');
+    expect(u.searchParams.get('page_size')).toBe('10');
+    expect(u.searchParams.has('q')).toBe(false);
+  });
+
+  it('切每页条数到 20 ⇒ 请求 page=1&page_size=20（回第 1 页）', async () => {
+    const { w, urls } = await mountPaged({ users: [mkUser('alice')], total: 25, totalPages: 3 });
+    // 先翻到第 2 页，再切条数：必须回第 1 页（不能停在 page=2 配 page_size=20）。
+    await w.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    expect(new URL(urls[1]!, 'http://x').searchParams.get('page')).toBe('2');
+
+    await w.get('[data-test="pagination-size"]').setValue('20');
+    await flushPromises();
+
+    const last = new URL(urls[urls.length - 1]!, 'http://x');
+    expect(last.searchParams.get('page')).toBe('1');
+    expect(last.searchParams.get('page_size')).toBe('20');
+  });
+
+  it('搜索走服务端：输入经防抖（300ms）后发 ?q=，且回第 1 页', async () => {
     vi.useFakeTimers();
-    const { w, urls } = await mountPaged({ users: [mkUser('alice')], nextCursor: 'CUR-1' });
+    const { w, urls } = await mountPaged({ users: [mkUser('alice')], total: 25, totalPages: 3 });
     expect(urls).toHaveLength(1);
+    // 先翻到第 2 页，再搜索 ⇒ 必须回第 1 页。
+    await w.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    const before = urls.length;
 
     await w.get('[data-test="user-search"]').setValue('ali');
     // 防抖窗口内：一个请求都不多发
     await vi.advanceTimersByTimeAsync(200);
-    expect(urls).toHaveLength(1);
+    expect(urls).toHaveLength(before);
 
     await vi.advanceTimersByTimeAsync(150);
     await flushPromises();
-    expect(urls).toHaveLength(2);
-    const u = new URL(urls[1]!, 'http://x');
+    expect(urls).toHaveLength(before + 1);
+    const u = new URL(urls[before]!, 'http://x');
     expect(u.searchParams.get('q')).toBe('ali');
-    expect(u.searchParams.has('cursor')).toBe(false);
+    expect(u.searchParams.get('page')).toBe('1');
+    expect(u.searchParams.get('page_size')).toBe('10');
   });
 
-  it('加载更多：点 users-load-more ⇒ 带 cursor 追加；到底后按钮消失', async () => {
-    const first = [mkUser('alice')];
-    const second = [mkUser('bob')];
-    setLocale('zh-CN');
-    const pinia = createPinia();
-    setActivePinia(pinia);
-    void useAdminStore();
-    const urls: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (matchesUsersList(url)) {
-        urls.push(url);
-        const u = new URL(url, 'http://x');
-        return u.searchParams.get('cursor') === 'CUR-1'
-          ? json(200, { items: second, next_cursor: null })
-          : json(200, { items: first, next_cursor: 'CUR-1' });
-      }
-      return json(200, { items: [], rows: [] });
-    }));
-    const w = mount(AdminUsersView, {
-      global: {
-        plugins: [pinia, i18n],
-        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
-      },
-    });
-    await flushPromises();
-    expect(w.findAll('[data-test="user-row"]')).toHaveLength(1);
-
-    await w.get('[data-test="users-load-more"]').trigger('click');
-    await flushPromises();
-
-    expect(urls).toHaveLength(2);
-    expect(new URL(urls[1]!, 'http://x').searchParams.get('cursor')).toBe('CUR-1');
-    expect(w.findAll('[data-test="user-row"]')).toHaveLength(2); // 追加，不是替换
-    expect(w.find('[data-test="users-load-more"]').exists()).toBe(false); // 到底了
-  });
-
-  it('轮询（3s）只刷新已加载那份：limit=已加载条数、不带 cursor，已追加的页不丢', async () => {
+  it('轮询（3s）只刷当前页：带当前 page / page_size / q，不把页码重置回 1', async () => {
     vi.useFakeTimers();
     const { w, urls } = await mountPaged({
       // onboarding=running ⇒ 生命周期轮询被启动
       users: [mkUser('alice', { onboarding: { state: 'running', step: null, error: null } }), mkUser('bob')],
-      nextCursor: 'CUR-1',
+      total: 25,
+      totalPages: 3,
     });
-    expect(w.findAll('[data-test="user-row"]')).toHaveLength(2);
-    expect(urls).toHaveLength(1);
+    await w.get('[data-test="pagination-page-2"]').trigger('click');
+    await flushPromises();
+    const before = urls.length;
+    expect(new URL(urls[before - 1]!, 'http://x').searchParams.get('page')).toBe('2');
 
     await vi.advanceTimersByTimeAsync(3000);
     await flushPromises();
 
-    expect(urls).toHaveLength(2);
-    const u = new URL(urls[1]!, 'http://x');
-    expect(u.searchParams.get('limit')).toBe('20'); // max(已加载 2, 页长 20)
+    expect(urls).toHaveLength(before + 1);
+    const u = new URL(urls[before]!, 'http://x');
+    expect(u.searchParams.get('page')).toBe('2'); // 当前页，不重置
+    expect(u.searchParams.get('page_size')).toBe('10');
     expect(u.searchParams.has('cursor')).toBe(false);
-    expect(w.findAll('[data-test="user-row"]')).toHaveLength(2); // 没被重置成 0 / 1 条
+    // 列表没被清空 / 回到第 1 页
+    expect(w.findAll('[data-test="user-row"]')).toHaveLength(2);
+    expect(w.get('[data-test="pagination-page-2"]').attributes('aria-current')).toBe('page');
   });
 
   it('key-usage 响应 truncated=true ⇒ 用量列附近出现可见提示（文案是中文而不是键名）', async () => {
@@ -1334,7 +1356,12 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
       if (matchesUsersList(url)) {
         const u = new URL(url, 'http://x');
         const hit = u.searchParams.get('q') === 'alice';
-        return json(200, { items: hit ? [mkUser('alice')] : [], next_cursor: null });
+        const items = hit ? [mkUser('alice')] : [];
+        const total = items.length;
+        return json(200, {
+          items,
+          pagination: { page: 1, page_size: 10, total, total_pages: total === 0 ? 0 : 1 },
+        });
       }
       return json(200, { items: [], rows: [] });
     }));
@@ -1347,6 +1374,8 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
     await flushPromises();
     // 初始无搜索且列表为空 ⇒ 才是「还没有用户」（创建入口在）。
     expect(w.text()).toContain('暂无用户');
+    // total=0 ⇒ 不渲染页码条（空态下没有可翻的页）。
+    expect(w.find('[data-test="users-pagination"]').exists()).toBe(false);
 
     await w.get('[data-test="user-search"]').setValue('zzz');
     await vi.advanceTimersByTimeAsync(350);
@@ -1361,7 +1390,7 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
     expect(w.find('[data-test="key-usage-truncated"]').exists()).toBe(false);
   });
 
-  it('挂载时 store 已有 usersQuery ⇒ 输入框初值就是它，且首请求带同一个 q', async () => {
+  it('挂载时 store 已有 usersQuery ⇒ 输入框初值就是它，且首请求带同一个 q 与 page=1', async () => {
     setLocale('zh-CN');
     const pinia = createPinia();
     setActivePinia(pinia);
@@ -1374,7 +1403,10 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (matchesUsersList(url)) {
         urls.push(url);
-        return json(200, { items: [mkUser('alice')], next_cursor: null });
+        return json(200, {
+          items: [mkUser('alice')],
+          pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 },
+        });
       }
       return json(200, { items: [], rows: [] });
     }));
@@ -1388,17 +1420,19 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
 
     expect((w.get('[data-test="user-search"]').element as HTMLInputElement).value).toBe('ali');
     expect(urls).toHaveLength(1);
-    expect(new URL(urls[0]!, 'http://x').searchParams.get('q')).toBe('ali');
+    const u = new URL(urls[0]!, 'http://x');
+    expect(u.searchParams.get('q')).toBe('ali');
+    expect(u.searchParams.get('page')).toBe('1');
   });
 
-  it('新建用户成功（总数 >20 / 新用户排在最后）⇒ 按新 login 重新搜索，新用户在列表里可见', async () => {
+  it('新建用户成功（新用户排在最后、不在第一页）⇒ 按新 login 搜索并回第 1 页，新用户在列表里可见', async () => {
     setLocale('zh-CN');
     const pinia = createPinia();
     setActivePinia(pinia);
     void useAdminStore();
     const urls: string[] = [];
     const NEW_LOGIN = 'zoe-new';
-    const fullPage = Array.from({ length: 20 }, (_, i) => mkUser(`u${i}`, { email: 'ops@example.com', fde_name: 'alpha' }));
+    const fullPage = Array.from({ length: 10 }, (_, i) => mkUser(`u${i}`, { email: 'ops@example.com', fde_name: 'alpha' }));
     const created = mkUser(NEW_LOGIN, { email: 'zoe@example.com', fde_name: 'alpha' });
     const createdBody = { id: created.id, login: NEW_LOGIN, display_name: NEW_LOGIN, role: 'fde', fde_name: 'alpha', status: 'active' };
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1409,10 +1443,19 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
       }
       if (matchesUsersList(url)) {
         urls.push(url);
-        // 总数 >20：不带 q 只回第一页（新建用户按 created_at ASC 排最后 ⇒ 不在这一页里）；
+        // 总数 >10：不带 q 只回第一页（新建用户按 created_at ASC 排最后 ⇒ 不在这一页里）；
         // 带 q=新 login 才看得到它（服务端子串匹配）。
         const q = new URL(url, 'http://x').searchParams.get('q');
-        return json(200, { items: q === NEW_LOGIN ? [created] : fullPage, next_cursor: q === NEW_LOGIN ? null : 'CUR-1' });
+        const isHit = q === NEW_LOGIN;
+        return json(200, {
+          items: isHit ? [created] : fullPage,
+          pagination: {
+            page: Number(new URL(url, 'http://x').searchParams.get('page') ?? 1),
+            page_size: 10,
+            total: isHit ? 1 : 25,
+            total_pages: isHit ? 1 : 3,
+          },
+        });
       }
       if (url === '/api/admin/git-hosts') {
         return json(200, {
@@ -1440,7 +1483,7 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
       },
     });
     await flushPromises();
-    expect(w.findAll('[data-test="user-row"]')).toHaveLength(20);
+    expect(w.findAll('[data-test="user-row"]')).toHaveLength(10);
     expect(w.text()).not.toContain(NEW_LOGIN);
 
     await w.get('[data-test="open-add-user"]').trigger('click');
@@ -1460,9 +1503,10 @@ describe('AdminUsersView 服务端分页（mount + fetch 桩，issue #1213 第�
     await form.get('button[type="submit"]').trigger('submit');
     await flushPromises();
 
-    // 新建后必须按新 login 重新查一次（否则新用户在 20 条之后，根本看不见）。
+    // 新建后必须按新 login 重新查一次（否则新用户在 10 条之后，根本看不见），且回第 1 页。
     const qCalls = urls.filter((u) => new URL(u, 'http://x').searchParams.get('q') === NEW_LOGIN);
     expect(qCalls.length).toBeGreaterThanOrEqual(1);
+    expect(new URL(qCalls[qCalls.length - 1]!, 'http://x').searchParams.get('page')).toBe('1');
     // 搜索框也切成新 login（与列表口径一致）
     expect((w.get('[data-test="user-search"]').element as HTMLInputElement).value).toBe(NEW_LOGIN);
     // 新用户那一行真的渲染出来了
