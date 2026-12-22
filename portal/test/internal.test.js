@@ -151,6 +151,32 @@ test('assembleTicket：#1031 账号语言设定下行——locale 命在白名�
   assert.equal(Object.hasOwn(noGit.run, 'locale'), false);
 });
 
+test('assembleTicket：#1237 角色名/描述进 ticket——有值才写键，空串/缺失 ⇒ 键不出现', () => {
+  const base = {
+    queueId: 'q1', claimToken: 'ct1', leaseUntil: new Date(),
+    run: { id: 'run1', session_id: 's1', model: 'm' },
+    project: { name: 'p', root_path: '~/p' }, message: null, attempts: 1,
+    baseDomain: 'station.example',
+  };
+  const both = assembleTicket({
+    ...base, gitIdentity: { login: 'bob' }, roleName: 'fde', roleDescription: '全栈交付工程师',
+  });
+  assert.equal(both.run.role_name, 'fde');
+  assert.equal(both.run.role_description, '全栈交付工程师');
+  // 只有名字、没有描述（或描述是空串）⇒ role_description 键不出现（旧 ticket 形状兼容）。
+  const nameOnly = assembleTicket({ ...base, gitIdentity: { login: 'bob' }, roleName: 'fde' });
+  assert.equal(nameOnly.run.role_name, 'fde');
+  assert.equal(Object.hasOwn(nameOnly.run, 'role_description'), false);
+  const emptyDesc = assembleTicket({
+    ...base, gitIdentity: { login: 'bob' }, roleName: 'fde', roleDescription: '   ',
+  });
+  assert.equal(Object.hasOwn(emptyDesc.run, 'role_description'), false);
+  // 两个都没传（无角色 / 旧调用点）⇒ 两个键都不出现。
+  const none = assembleTicket({ ...base, gitIdentity: { login: 'bob' } });
+  assert.equal(Object.hasOwn(none.run, 'role_name'), false);
+  assert.equal(Object.hasOwn(none.run, 'role_description'), false);
+});
+
 test('P3 PR③：assembleTicket 不再携带 history（文本注入链路已退役），task/cwd/project 下行不变', () => {
   const t = assembleTicket({
     queueId: 'q1', claimToken: 'ct1', leaseUntil: new Date('2026-09-12T00:01:30Z'),

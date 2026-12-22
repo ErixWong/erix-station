@@ -456,8 +456,9 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `SYSTEM_METRICS_INTERVAL_SECONDS` | 采样拍频（秒），**写入成本与曲线粒度的唯一旋钮**：5s 是最小可用粒度（低于它写放大开始咬人），300s 以上曲线已经不够看。**合法区间 5–300**；越界/非整数 ⇒ `console.warn` + **回落默认 30**（而不是夹到边界：`3` 想写 `30` 时默默夹成 5 会让写入频率与运维意图差 6 倍而没人知道） | `30` |
 | `SYSTEM_METRICS_RETENTION_DAYS` | 历史保留天数：清理挂在 reaper 的**小时级**清理槽上（`internal.js`，一小时一个事务，不单开循环），且 `ENABLED=0` 时**照清**（采样停了旧行还得缩）。**合法区间 1–365**，越界同样回落默认 + warn。生效口径同时决两个读数：API 响应的 `retentionDays` 字段与 `series` 的 `30d` 档能拉到多远 | `30` |
 | `SYSTEM_METRICS_DISK_PATHS` | 要监控的**容器内**路径，逗号分隔（如 `/,/docker`）。解析：trim → 去空 → **去重**（同一路径写两遍会在配置面就重掉，否则面板「已监控 N 个文件系统」的 N 与 env 写的条数对不上）；全空 ⇒ 回落 `[/]`。⚠ 容器看不见宿主挂载表：这里写的必须是 **portal 容器内真实存在**的路径——**加盘 = `deploy/docker-compose.yml` 加一行 ro bind mount + 本变量加一条，同一次改动** | `/` |
+| `MCP_LOG_RETENTION_DAYS` | issue #1237 切片 2a-2：MCP 调用历史（`mcp_call_logs`）的保留天数。**非负整数**，`0` = 永久保留；未设或空串 ⇒ 默认；非法（负数/小数/非数）⇒ 回落 `30` + warn。清理由 `internal.js#startReaperLoop` 挂在与上表同一个小时级槽上、调 `mcp-platform.js#purgeOldLogs`（每批 1000 行），只在 reaper 拍上跑、不受请求流量影响 | `30` |
 
-> **下发链路现状**（本单未动 `deploy/`）：这四个名字目前**不在** `deploy/docker-compose.yml` 的 `station-portal` env 里，
+> **下发链路现状**（本单未动 `deploy/`）：这五个名字（上表四个 `SYSTEM_METRICS_*` 加 `MCP_LOG_RETENTION_DAYS`）目前**不在** `deploy/docker-compose.yml` 的 `station-portal` env 里，
 > 也不在 fde-proxy `ENV_KEY_ALLOW` / provisioner 的 Env 下行集里——它们只作用于 **portal 进程自身**，不需要下发 FDE。
 > 要改值：在 compose 里给 `station-portal` 加 env（或 `.env`）后重建 portal 容器；未设置时全部走上表的默认值。
 

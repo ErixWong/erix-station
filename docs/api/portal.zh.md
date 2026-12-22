@@ -4100,7 +4100,8 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
-| `/api/internal/mcp/servers` | `GET` | 本容器所属 FDE 的已解析 MCP 配置（**含明文槽值**，`no-store`） |
+| `/api/internal/mcp/servers` | `GET` | 本容器所属 FDE 的已解析 MCP 配置（**含明文槽值**，`no-store`）；⚠ issue #1237 切片 2a-2 起本路径改由 MCP 平台提供：只返回容器属主角色**被授权**、已启用且启用闸通过的服务器（`enabled` + 必需凭据齐 + `last_check_ok` + `tools_cache` 非空），形状 `{"servers":[{id,mark,name,description,tools:[{name,description,inputSchema}]}]}`，按 `mark` 升序——**不含 `url`、不含凭据值/槽名**（`no-store`） |
+| `/api/internal/mcp/call` | `POST` | issue #1237 切片 2a-2：MCP 平台代容器打一次远程 Streamable HTTP `tools/call`。请求体 `{"mark","tool","args"}`；授权判据 **fail-closed**（`not_found` / `disabled` / `not_ready` / `not_granted`）⇒ `403 {"ok":false,"error":{"code":"mcp_policy_denied","reason":"…"}}`，且**零上游请求** + 审计 `mcp_policy_denied` `{fde, mark, tool, reason}`（**绝不记 `args`**）；成功 ⇒ `200 {"ok":true,"result":{content,isError?,structuredContent?}}`；上游失败 ⇒ `502` / `504`（`mcp_call_timeout`）`{"ok":false,"error":{"code","message"}}`。放行后的每次调用（成功或上游失败）都写一条 `mcp_call_logs`（`kind='call'`，用户/角色快照，完整请求/响应原文，`no-store`） |
 | `/api/internal/mcp/tools-cache` | `POST` | 回填 `manifest.tools_cache`（`list` 之后由 runner 上报） |
 | `POST /api/internal/mcp/hub/call` | #946 形态③ hub | 平台代打一次 stdio MCP 工具调用（凭据**不下发**，见下） |
 
@@ -6811,6 +6812,8 @@ MCP 平台的管理台面（`docs/design/mcp-platform.md` §6 / §9）。下面�
 | `PUT /api/admin/mcp/servers/:id` | `{"mark","name","description","url","protocol","timeout_ms","credentials"}` 的任意子集 | `200` + 更新后的服务器详情。凭据声明按 `name` 对齐：已有槽更新 `target`/`required`/`description`，新槽插入（值 `NULL`），列表里消失的槽连同其值一起删除。**配置失效**：`url`/`protocol`/`timeout_ms` 或任一凭据声明变化 ⇒ `last_check_ok` 复位 `false`、`tools_cache` 置 `[]`、`tools_cache_at` 置 `NULL`（只改 `name`/`description`/`mark` **不**重置闸）。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_updated`，`changed` 是变化字段的**名字**列表 |
 | `DELETE /api/admin/mcp/servers/:id` | — | `200 {"id","mark","deleted":true}`。凭据与授权级联删；`mcp_call_logs` 行保留（无外键——历史靠快照仍可读）。审计 `admin.mcp_server_deleted` |
 | `POST /api/admin/mcp/servers/:id/enabled` | `{"enabled": true|false}` | `200` + 服务器详情。**启用闸**：启用要求所有 `required` 凭据槽都有值、`last_check_ok === true` **且** `tools_cache` 非空；任一不满足 ⇒ `409 mcp_not_ready`，`details.reasons` 是 `["missing_credentials","not_tested","tools_not_refreshed"]` 的子集。停用总是允许。审计 `admin.mcp_server_enabled` / `admin.mcp_server_disabled` |
+| `POST /api/admin/mcp/servers/:id/test` | — | `200 {"ok":true,"latencyMs":N,"toolCount":N}` 或 `200 {"ok":false,"latencyMs":N,"toolCount":0,"errorCode":"…"}`。**10 秒 deadline**（`CHECK_TIMEOUT_MS`）连接并跑一次 `tools/list`；写 `last_check_at`/`last_check_ok`/`last_error_code`、一条 `mcp_call_logs`（`kind='test'`，完整请求/响应原文，`bytes` = 两段 UTF-8 字节和）与审计 `admin.mcp_server_tested` `{server_id, mark, ok, error_code?}`。上游失败**不是** 500——只有服务器不存在才 `404 not_found` |
+| `POST /api/admin/mcp/servers/:id/refresh-tools` | — | `200 {"ok":true,"tools":[…],"count":N}` 或 `200 {"ok":false,"tools":[],"count":0,"errorCode":"…"}`。同样 10 秒 deadline 跑 `tools/list` 并归一化（`name` 非空、`description` 截到 1000 字符、`inputSchema` 保底为对象、上限 500 个）；成功写 `tools_cache` + `tools_cache_at`（**不动** `last_check_ok`），总是写一条 `mcp_call_logs`（`kind='tools_list'`）与审计 `admin.mcp_tools_refreshed` `{server_id, mark, tool_count}` |
 | `GET /api/admin/mcp/servers/:id/credentials` | — | `200 {"items":[{"name","target","required","description","has_value","updated_at"}]}`——**绝不含** `value_plain`。服务器不存在 ⇒ `404 not_found` |
 | `PUT /api/admin/mcp/servers/:id/credentials/:slot` | `{"value": "<1..4096 个字符>"}` | `200 {"slot","set":true}`（不含值）。`value` 为空或超长 ⇒ `400 validation_failed`（`details.field='value'`；清空用删除动词表达，不用空串）；槽不存在 ⇒ `404 not_found`。写值会重置闸。审计 `admin.mcp_credential_set`，details `{slot, set:true}` |
 | `DELETE /api/admin/mcp/servers/:id/credentials/:slot` | — | `200 {"slot","set":false}`；把 `value_plain` 置 `NULL` 并重置闸。审计 `admin.mcp_credential_cleared`，details `{slot, set:false}` |
@@ -6822,7 +6825,11 @@ MCP 平台的管理台面（`docs/design/mcp-platform.md` §6 / §9）。下面�
 | `POST /api/admin/mcp/logs/clear` | — | `200 {"deleted":N}`——清空全部调用历史。审计 `admin.mcp_logs_cleared`，details `{server_id: null, deleted}` |
 
 补充：
-- 连通性测试与刷新工具端点（`POST …/test`、`POST …/refresh-tools`）以及内部调用端点属于切片 2a-2，**不在**本契约内。
+- `POST …/test` / `POST …/refresh-tools`（切片 2a-2）：上游失败**不是** 500——返回
+  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response|mcp_credential_missing"}`；
+  只有服务器不存在才是 `404 not_found`。`tools/call` 与检查类请求**永不重试**。
+- 切片 2a-2 的内部端点是 `GET /api/internal/mcp/servers`（已换成平台的授权清单——见 §4.18-3）与
+  `POST /api/internal/mcp/call`（带授权判据的上游工具调用，§4.18-3）。
 - 旧 `/api/admin/mcp/credentials`（§4.18-2b，能力条目的平台凭据）仍然保留，路径不同，不受本节影响。
 - 保留期（设计契约 §8）是后台职责而非端点：`purgeOldLogs` 按配置的保留天数**分批**（`batchSize` 默认 1000）
   删除更早的 `created_at` 行，由小时级 reaper 槽位驱动。

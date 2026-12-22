@@ -1064,6 +1064,38 @@ test('#650 保留期清理挂在 reaper 已有的小时级槽（不单开循环�
   assert.equal(quiet.countOf('purge'), 0);
 });
 
+test('#1237 切片 2a-2：MCP 调用历史保留期挂在同一个小时级槽（传 null 则不挂）', async () => {
+  const fakes = makeReaperSleep();
+  const pool = new MetricsPool({ dbNames: [] });
+  let t = 1_700_000_000_000;
+  const loop = startReaperLoop(pool, {
+    log: SILENT_LOG, sleep: fakes.sleep, now: () => t, mcpLogRetentionDays: 30,
+  });
+  await fakes.tick();
+  const mcpPurges = () => pool.queries.filter((q) => /DELETE FROM mcp_call_logs\b/.test(q.sql));
+  assert.equal(mcpPurges().length, 1, '启动那一拍就挂上（与幂等键 / system_metrics 同一个槽）');
+  // 绑定变量：[cutoff ISO, batchSize 1000]（分批口径与 2a-1 的 purgeOldLogs 一致）
+  assert.equal(mcpPurges()[0].params[1], 1000);
+  assert.ok(/^\d{4}-\d{2}-\d{2}T/.test(mcpPurges()[0].params[0]), 'cutoff 是 now - N 天的 ISO 时间');
+  t += 30 * 60 * 1000;
+  await fakes.tick();
+  assert.equal(mcpPurges().length, 1, '没跨 1h 闸门不许再清');
+  t += 60 * 60 * 1000;
+  await fakes.tick();
+  assert.equal(mcpPurges().length, 2, '跨闸门必清');
+  loop.stop();
+  await loop.settled;
+
+  // 不传旋钮（旧调用点 / 默认）⇒ 一条 mcp_call_logs 语句都不发
+  const fakes2 = makeReaperSleep();
+  const quiet = new MetricsPool({ dbNames: [] });
+  const loop2 = startReaperLoop(quiet, { log: SILENT_LOG, sleep: fakes2.sleep, now: () => 1 });
+  await fakes2.tick();
+  loop2.stop();
+  await loop2.settled;
+  assert.equal(quiet.queries.filter((q) => /mcp_call_logs/.test(q.sql)).length, 0);
+});
+
 /**
  * reaper 的假 sleep（拄 `idle-backoff-520.test.js` 同一套打法，不吃墙钟）。
  * ⚠ **必须听 abort**：`stop()` 是在循环停在 sleep 上时发的，不听信号的假 sleep 会把

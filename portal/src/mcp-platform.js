@@ -1,8 +1,10 @@
-// MCP 平台后端核心（issue #1237 设计契约 §2/§3/§4/§6/§7/§9；切片 2a-1）。
+// MCP 平台后端核心（issue #1237 设计契约 §2/§3/§4/§6/§7/§9；切片 2a-1 + 2a-2）。
 //
 // 本模块只做**平台侧配置面**：校验 + 服务器 CRUD + 凭据写面（只写不读）+ 授权矩阵 +
-// 调用历史读/清理/保留期 helper + 记录调用日志的 helper。**不含** SDK 连通性测试、
-// tools 刷新与上游调用（切片 2a-2 交付 `test` / `refresh-tools` / internal 调用端点）。
+// 调用历史读/清理/保留期 helper + 记录调用日志的 helper，以及（切片 2a-2）三个业务动作：
+// `testServer`（连通性测试）/ `refreshTools`（工具刷新）/ `listServersForUser`（用户面清单）/
+// `callToolForUser`（带授权判据的上游调用）。SDK 传输、凭据头注入与完整报文捕获在
+// `mcp-platform-client.js`（本模块只注入 `clientFactory`，不直接碰 SDK）。
 //
 // 红线（docs/design/mcp-platform.md §11）：
 //   · 凭据值永不外泄：读面只给 `has_value`；审计只记 `{slot, set}`；错误体只带字段名。
@@ -13,6 +15,15 @@
 
 import { ACTIONS } from '../shared/audit-actions.js';
 import { writeAuditOrThrow } from './admin.js';
+import {
+  RESERVED_HEADERS as UPSTREAM_RESERVED_HEADERS,
+  UPSTREAM_ERRORS,
+  UpstreamError,
+  CHECK_TIMEOUT_MS,
+  createUpstreamClient as defaultCreateUpstreamClient,
+  normalizeToolList,
+  normalizeToolResult,
+} from './mcp-platform-client.js';
 
 // ---------------------------------------------------------------------------
 // 错误：一条 `McpPlatformError` 承载 `{code, httpStatus, details, en}`，由 http.js 直接映射
@@ -53,11 +64,9 @@ const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 /**
  * 传输层自己管、凭据头**不得占用**的头名（小写、冻结；§2「Header policy」）。
  * 大小写不敏感比较——写 `Host` / `HOST` / `host` 都拒。
+ * ⚠ 单一真源在 `mcp-platform-client.js`（运行时注入那一侧要查同一张表），这里只 re-export。
  */
-export const RESERVED_HEADERS = Object.freeze([
-  'host', 'content-length', 'content-type', 'accept', 'transfer-encoding', 'connection',
-  'mcp-session-id', 'mcp-protocol-version', 'mcp-method', 'mcp-name',
-]);
+export const RESERVED_HEADERS = UPSTREAM_RESERVED_HEADERS;
 
 export const PROTOCOLS = Object.freeze(['auto', '2025-11-25', '2026-07-28']);
 
@@ -849,4 +858,361 @@ export async function recordCallLog(pool, row = {}) {
       row.error_code ?? null, row.duration_ms ?? null, request, response, bytes,
     ]);
   return result.rows[0].id;
+}
+
+// ---------------------------------------------------------------------------
+// §5 上游动作（切片 2a-2）：连通性测试 / 工具刷新 / 用户面清单 / 带授权判据的调用
+// ---------------------------------------------------------------------------
+//
+// 共同纪律：
+//   · 上游失败**不抛 500**——映射成 §5 的四类码（`mcp_unreachable` / `mcp_call_timeout` /
+//     `mcp_bad_response` / `mcp_credential_missing`）并如实落 `mcp_call_logs`；
+//     只有「服务器不存在」这类调用方问题才抛 `McpPlatformError`（404）。
+//   · 凭据值只往下（`clientFactory`）走，**永不**进日志/审计/错误文案/返回值。
+//   · `tools/call` **永不重试**（副作用可能已经发生）；test/refresh 也不重试（简单版）。
+//   · 上游调用用可注入的 `clientFactory`（默认 `createUpstreamClient`），单测不连网。
+
+/** 读一台服务器用于上游动作（`url`/`protocol`/`timeout_ms` 只在这里进 client，永不外流）。 */
+async function readServerForUpstream(db, id) {
+  const row = (await db.query(
+    `SELECT s.id, s.mark, s.name, s.description, s.url, s.protocol, s.timeout_ms, s.enabled,
+            s.last_check_ok, s.last_error_code, s.tools_cache
+       FROM mcp_servers s WHERE s.id = $1`, [id])).rows[0];
+  if (!row) throw notFound('MCP 服务器', 'the MCP server does not exist');
+  return row;
+}
+
+/** 带上 `value_plain` 的凭据行——**只**喂给上游客户端建头，绝不回给读面。 */
+async function readCredentialRows(db, serverId) {
+  const result = await db.query(
+    `SELECT name, target, required, value_plain FROM mcp_server_credentials
+      WHERE server_id = $1 ORDER BY name ASC`, [serverId]);
+  return result.rows ?? [];
+}
+
+/** 操作者快照（admin 用户）：`login` + 其角色。查不到 ⇒ 各字段 null（日志不缺口，快照留空）。 */
+async function readActorSnapshot(db, actorId) {
+  if (actorId === null || actorId === undefined || actorId === '') {
+    return { user_id: null, user_login: null, role_id: null, role_name: null };
+  }
+  const row = (await db.query(
+    `SELECT u.id AS user_id, u.login, u.role_id, r.name AS role_name
+       FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [actorId])).rows[0];
+  return {
+    user_id: row?.user_id ?? null,
+    user_login: row?.login ?? null,
+    role_id: row?.role_id ?? null,
+    role_name: row?.role_name ?? null,
+  };
+}
+
+/** 上游异常归一：只认 `UpstreamError`（客户端已映射）；其它一律按协议/响应错兜底。 */
+function asUpstreamError(err) {
+  if (err instanceof UpstreamError) return err;
+  return new UpstreamError(UPSTREAM_ERRORS.BAD_RESPONSE, `上游客户端异常：${String(err?.message ?? err).slice(0, 300)}`, {
+    en: 'the upstream client failed unexpectedly',
+  });
+}
+
+/** 取已捕获的报文文本（失败路径也要拿到请求文本/错误文本）。 */
+async function safeCaptured(client) {
+  try {
+    if (typeof client?.captured === 'function') {
+      const out = await client.captured();
+      return { requestText: out?.requestText ?? '', responseText: out?.responseText ?? '' };
+    }
+  } catch { /* 捕获失败不影响主流程 */ }
+  return { requestText: '', responseText: '' };
+}
+
+const closeQuietly = async (client) => {
+  try { await client?.close?.(); } catch { /* 已经断了 */ }
+};
+
+/**
+ * `POST /api/admin/mcp/servers/:id/test`：连通性测试（§6.5）。
+ * 连接 + `tools/list`，10 秒 deadline，量 `latencyMs` 与 `toolCount`；
+ * 写 `last_check_at` / `last_check_ok` / `last_error_code`、写 `mcp_call_logs`（`kind='test'`）、
+ * 同事务记审计 `admin.mcp_server_tested`。
+ * @returns {Promise<{ok: boolean, latencyMs: number, toolCount: number, errorCode?: string}>}
+ */
+export async function testServer(pool, id, {
+  actorId = null, fetchImpl, now = new Date(), clientFactory = defaultCreateUpstreamClient,
+} = {}) {
+  const server = await readServerForUpstream(pool, id);
+  const credentials = await readCredentialRows(pool, id);
+  const actor = await readActorSnapshot(pool, actorId);
+  const startedAt = Date.now();
+  let ok = false;
+  let errorCode = null;
+  let toolCount = 0;
+  let requestText = '';
+  let responseText = '';
+  let client = null;
+  try {
+    client = clientFactory({ server, credentials, fetchImpl, timeoutMs: CHECK_TIMEOUT_MS });
+    const out = await client.listTools();
+    toolCount = normalizeToolList(out?.result).length;
+    requestText = out?.requestText ?? '';
+    responseText = out?.responseText ?? '';
+    ok = true;
+  } catch (err) {
+    const mapped = asUpstreamError(err);
+    errorCode = mapped.code;
+    const captured = await safeCaptured(client);
+    requestText = captured.requestText;
+    // 失败时响应文本至少要有错误文本（不然历史里只剩一段空响应）。
+    responseText = captured.responseText !== '' ? captured.responseText : mapped.message;
+  } finally {
+    await closeQuietly(client);
+  }
+  const latencyMs = Math.max(0, Date.now() - startedAt);
+  const at = now instanceof Date ? now : new Date(now);
+
+  await withTransaction(pool, async (tx) => {
+    await tx.query(
+      `UPDATE mcp_servers
+          SET last_check_at = $2, last_check_ok = $3, last_error_code = $4, updated_at = now()
+        WHERE id = $1`, [id, at, ok, errorCode]);
+    // 调用历史与审计同事务：一次测试就是一条账（`bytes` 由 recordCallLog 算，复用 2a-1 的口径）。
+    await recordCallLog(tx, {
+      server_id: id, server_mark: server.mark,
+      role_id: actor.role_id, role_name: actor.role_name, user_id: actor.user_id, user_login: actor.user_login,
+      kind: 'test', tool: null, outcome: ok ? 'ok' : 'error', error_code: errorCode,
+      duration_ms: latencyMs, request: requestText, response: responseText,
+    });
+    await writeAuditOrThrow(tx, actorId, ACTIONS.ADMIN_MCP_SERVER_TESTED, server.mark, {
+      server_id: id, mark: server.mark, ok, ...(errorCode ? { error_code: errorCode } : {}),
+    });
+  });
+
+  return { ok, latencyMs, toolCount, ...(errorCode ? { errorCode } : {}) };
+}
+
+/**
+ * `POST /api/admin/mcp/servers/:id/refresh-tools`：刷新工具缓存（§6.5）。
+ * 连接 + `tools/list`，归一化（`name` 非空、`description` 字符串≤1000、`inputSchema` 对象；
+ * 上限 500 个），写 `tools_cache` + `tools_cache_at`，写 `mcp_call_logs`（`kind='tools_list'`）、
+ * 同事务记审计 `admin.mcp_tools_refreshed`。失败同样不抛 500。
+ * @returns {Promise<{ok: boolean, tools: Array, count: number, errorCode?: string}>}
+ */
+export async function refreshTools(pool, id, {
+  actorId = null, fetchImpl, now = new Date(), clientFactory = defaultCreateUpstreamClient,
+} = {}) {
+  const server = await readServerForUpstream(pool, id);
+  const credentials = await readCredentialRows(pool, id);
+  const actor = await readActorSnapshot(pool, actorId);
+  const startedAt = Date.now();
+  let ok = false;
+  let errorCode = null;
+  let tools = [];
+  let requestText = '';
+  let responseText = '';
+  let client = null;
+  try {
+    client = clientFactory({ server, credentials, fetchImpl, timeoutMs: CHECK_TIMEOUT_MS });
+    const out = await client.listTools();
+    tools = normalizeToolList(out?.result);
+    requestText = out?.requestText ?? '';
+    responseText = out?.responseText ?? '';
+    ok = true;
+  } catch (err) {
+    const mapped = asUpstreamError(err);
+    errorCode = mapped.code;
+    const captured = await safeCaptured(client);
+    requestText = captured.requestText;
+    responseText = captured.responseText !== '' ? captured.responseText : mapped.message;
+  } finally {
+    await closeQuietly(client);
+  }
+  const latencyMs = Math.max(0, Date.now() - startedAt);
+  const at = now instanceof Date ? now : new Date(now);
+
+  await withTransaction(pool, async (tx) => {
+    if (ok) {
+      await tx.query(
+        `UPDATE mcp_servers
+            SET tools_cache = $2::jsonb, tools_cache_at = $3, updated_at = now()
+          WHERE id = $1`, [id, JSON.stringify(tools), at]);
+    }
+    await recordCallLog(tx, {
+      server_id: id, server_mark: server.mark,
+      role_id: actor.role_id, role_name: actor.role_name, user_id: actor.user_id, user_login: actor.user_login,
+      kind: 'tools_list', tool: null, outcome: ok ? 'ok' : 'error', error_code: errorCode,
+      duration_ms: latencyMs, request: requestText, response: responseText,
+    });
+    await writeAuditOrThrow(tx, actorId, ACTIONS.ADMIN_MCP_TOOLS_REFRESHED, server.mark, {
+      server_id: id, mark: server.mark, tool_count: tools.length,
+    });
+  });
+
+  return { ok, tools, count: tools.length, ...(errorCode ? { errorCode } : {}) };
+}
+
+/** 授权行 `tools`（NULL ⇒ 全部；数组 ⇒ 只放行这些名字）过滤工具清单。 */
+function grantedTools(tools, grantTools) {
+  if (!Array.isArray(grantTools)) return tools;
+  const allow = new Set(grantTools.filter((t) => typeof t === 'string'));
+  return tools.filter((t) => allow.has(t.name));
+}
+
+/**
+ * `GET /api/internal/mcp/servers`：某个用户**可用**的 MCP 服务器清单。
+ * 判据（全成立才出现）：该用户的角色有一条 `mcp_role_grants` 行、`enabled=true`、
+ * 启用闸通过（必需凭据齐 + `last_check_ok=true` + `tools_cache` 非空）。
+ * 返回 `{servers:[{id, mark, name, description, tools:[{name, description, inputSchema}]}]}`，
+ * 按 `mark` 升序——**不含 `url`、不含任何凭据值/槽名**（§4 / §11）。
+ */
+export async function listServersForUser(pool, userId) {
+  if (userId === null || userId === undefined || userId === '') return { servers: [] };
+  const role = (await pool.query('SELECT role_id FROM users WHERE id = $1', [userId])).rows[0];
+  if (!role?.role_id) return { servers: [] };
+  const rows = (await pool.query(
+    `SELECT s.id, s.mark, s.name, s.description, s.tools_cache, g.tools AS grant_tools
+       FROM mcp_servers s
+       JOIN mcp_role_grants g ON g.server_id = s.id AND g.role_id = $1
+      WHERE s.enabled = true
+        AND s.last_check_ok = true
+        AND jsonb_array_length(COALESCE(s.tools_cache, '[]'::jsonb)) > 0
+        AND NOT EXISTS (
+              SELECT 1 FROM mcp_server_credentials c
+               WHERE c.server_id = s.id AND c.required AND c.value_plain IS NULL)
+      ORDER BY s.mark ASC, s.id ASC`, [role.role_id])).rows ?? [];
+  return {
+    servers: rows.map((row) => ({
+      id: row.id,
+      mark: row.mark,
+      name: row.name,
+      description: row.description ?? '',
+      tools: grantedTools(normalizeToolList({ tools: toolsOf(row.tools_cache) }), row.grant_tools)
+        .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+    })),
+  };
+}
+
+/** 策略拒绝：记审计 `mcp_policy_denied`（**不记 args**）+ 返回统一拒绝对象。 */
+async function denyCall(pool, { fdeName, mark, tool, reason, userId }) {
+  const details = { fde: fdeName ?? null, mark, tool, reason };
+  try {
+    await writeAuditOrThrow(pool, null, ACTIONS.MCP_POLICY_DENIED, `fde:${fdeName ?? 'unknown'}`, details);
+  } catch { /* 拒绝的审计是 best-effort：写不进审计也不许把 403 变成 500 */ }
+  return { ok: false, denied: true, code: 'mcp_policy_denied', reason };
+}
+
+/**
+ * `POST /api/internal/mcp/call`：带**授权判据（fail-closed）**的上游工具调用（§4 / §5）。
+ *
+ * 判据（任一不过 ⇒ 零上游请求，写审计 `mcp_policy_denied` 并返回
+ * `{ok:false, denied:true, code:'mcp_policy_denied', reason}`）：
+ *   ① 按 `mark` 找到服务器（否则 `not_found`）；
+ *   ② `enabled=true`（否则 `disabled`）；
+ *   ③ 启用闸通过：必需凭据齐 + `last_check_ok=true` + `tools_cache` 非空（否则 `not_ready`）；
+ *   ④ 调用者角色有一条 `mcp_role_grants` 行，且（`tools` 为 NULL 或包含本次 `tool`）（否则 `not_granted`）。
+ *
+ * 通过后：读凭据 → 连接 → `callTool({name: tool, arguments: args})`（**不重试**）→
+ * 写 `mcp_call_logs`（`kind='call'`，带用户/角色快照与完整报文原文）→
+ * `{ok:true, result}`（归一化后的 `{content, isError?, structuredContent?}`）。
+ * 上游失败 `{ok:false, error:{code, message}}`（不抛 500；日志照写）。
+ */
+export async function callToolForUser(pool, {
+  userId = null, fdeName = null, mark, tool, args, fetchImpl, log = null,
+  clientFactory = defaultCreateUpstreamClient, now = new Date(),
+} = {}) {
+  if (typeof mark !== 'string' || mark.trim() === '') {
+    throw invalid('mark', 'mark 必须是非空字符串', 'mark must be a non-empty string');
+  }
+  if (typeof tool !== 'string' || tool.trim() === '') {
+    throw invalid('tool', 'tool 必须是非空字符串', 'tool must be a non-empty string');
+  }
+  const callArgs = args === undefined || args === null ? {} : args;
+  if (typeof callArgs !== 'object' || Array.isArray(callArgs)) {
+    throw invalid('args', 'args 必须是对象', 'args must be an object');
+  }
+  const markName = mark.trim();
+  const toolName = tool.trim();
+
+  const actor = (await pool.query(
+    `SELECT u.id AS user_id, u.login, u.role_id, r.name AS role_name
+       FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [userId])).rows[0] ?? null;
+  const server = (await pool.query(
+    `SELECT s.id, s.mark, s.name, s.description, s.url, s.protocol, s.timeout_ms, s.enabled,
+            s.last_check_ok, s.tools_cache
+       FROM mcp_servers s WHERE s.mark = $1`, [markName])).rows[0] ?? null;
+
+  // ① 服务器存在
+  if (!server) return denyCall(pool, { fdeName, mark: markName, tool: toolName, reason: 'not_found', userId });
+  // ② 已启用
+  if (server.enabled !== true) {
+    return denyCall(pool, { fdeName, mark: markName, tool: toolName, reason: 'disabled', userId });
+  }
+  // ③ 启用闸（必需凭据齐 / 测过 / 工具缓存非空）
+  const credentials = await readCredentialRows(pool, server.id);
+  const missingCredential = credentials.some((c) => c.required === true && (c.value_plain === null || c.value_plain === undefined));
+  if (missingCredential || server.last_check_ok !== true || toolsOf(server.tools_cache).length === 0) {
+    return denyCall(pool, { fdeName, mark: markName, tool: toolName, reason: 'not_ready', userId });
+  }
+  // ④ 角色授权（没有角色 / 没 grant 行 / grant 的 tools 不含本次工具 ⇒ 一律拒）
+  const grant = actor?.role_id
+    ? (await pool.query(
+      'SELECT tools FROM mcp_role_grants WHERE server_id = $1 AND role_id = $2',
+      [server.id, actor.role_id])).rows[0] ?? null
+    : null;
+  if (!grant) return denyCall(pool, { fdeName, mark: markName, tool: toolName, reason: 'not_granted', userId });
+  const allowedNames = Array.isArray(grant.tools) ? grant.tools.filter((t) => typeof t === 'string') : null;
+  if (allowedNames && !allowedNames.includes(toolName)) {
+    return denyCall(pool, { fdeName, mark: markName, tool: toolName, reason: 'not_granted', userId });
+  }
+
+  // 通过：读凭据 → 连接 → callTool（**不重试**）
+  const startedAt = Date.now();
+  let ok = false;
+  let errorCode = null;
+  let errorMessage = null;
+  let result = null;
+  let requestText = '';
+  let responseText = '';
+  let client = null;
+  try {
+    client = clientFactory({ server, credentials, fetchImpl, timeoutMs: server.timeout_ms });
+    const out = await client.callTool(toolName, callArgs);
+    result = normalizeToolResult(out?.result);
+    requestText = out?.requestText ?? '';
+    responseText = out?.responseText ?? '';
+    ok = true;
+  } catch (err) {
+    const mapped = asUpstreamError(err);
+    errorCode = mapped.code;
+    errorMessage = mapped.message;
+    const captured = await safeCaptured(client);
+    requestText = captured.requestText;
+    responseText = captured.responseText !== '' ? captured.responseText : mapped.message;
+    log?.warn?.(`[mcp-platform] upstream call failed: mark=${markName} tool=${toolName} code=${errorCode}`);
+  } finally {
+    await closeQuietly(client);
+  }
+  const durationMs = Math.max(0, Date.now() - startedAt);
+
+  try {
+    await recordCallLog(pool, {
+      server_id: server.id,
+      server_mark: server.mark,
+      role_id: actor?.role_id ?? null,
+      role_name: actor?.role_name ?? null,
+      user_id: actor?.user_id ?? userId ?? null,
+      user_login: actor?.login ?? null,
+      kind: 'call',
+      tool: toolName,
+      outcome: ok ? 'ok' : 'error',
+      error_code: errorCode,
+      duration_ms: durationMs,
+      request: requestText,
+      response: responseText,
+    });
+  } catch (logErr) {
+    // 日志写不进不许把已经发生的调用改成失败（上游的副作用已经在了）。
+    log?.warn?.(`[mcp-platform] call log write failed: ${String(logErr?.message ?? logErr)}`);
+  }
+
+  if (!ok) return { ok: false, error: { code: errorCode, message: errorMessage } };
+  return { ok: true, result };
 }

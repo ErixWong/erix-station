@@ -372,6 +372,18 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: 'MCP 调用历史清理写操作（只记删除计数，不含任何 payload）；写侧同事务记审计。', labelKey: 'audit.action.admin.mcp_logs_cleared',
     fields: Object.freeze(['server_id', 'deleted']),
   }),
+  // ── issue #1237 切片 2a-2：连通性测试 / 工具刷新（写服务器行 + 调用历史，同事务记审计）。
+  Object.freeze({
+    action: 'admin.mcp_server_tested', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器连通性测试写操作（写 last_check_* 与一条调用历史）；不记凭据值/报文。', labelKey: 'audit.action.admin.mcp_server_tested',
+    // `error_code` 仅失败时出现。
+    fields: Object.freeze(['server_id', 'mark', 'ok', 'error_code']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_tools_refreshed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 服务器工具缓存刷新写操作（写 tools_cache 与一条调用历史）；只记工具个数。', labelKey: 'audit.action.admin.mcp_tools_refreshed',
+    fields: Object.freeze(['server_id', 'mark', 'tool_count']),
+  }),
 
   // ── admin 平台配置写操作（本地单行配置，同事务记审计）。
   Object.freeze({
@@ -618,6 +630,13 @@ export const AUDIT_ACTIONS = Object.freeze([
     action: 'capability_policy_denied', namespace: 'internal', severity: 'normal',
     readAudit: 'not_required', why: '能力策略拒绝的 403 留痕；只记 fde/slug/tool/reason，不记 args。', labelKey: 'audit.action.capability_policy_denied',
     fields: Object.freeze(['fde', 'slug', 'tool', 'reason']),
+  }),
+  // issue #1237 切片 2a-2：MCP 平台策略拒绝（internal 调用面；裸名同 capability_policy_denied，归 internal）。
+  // ⚠ 只记 `{fde, mark, tool, reason}`——**绝不记 args**（参数体可能带用户数据，而审计是长期留存面）。
+  Object.freeze({
+    action: 'mcp_policy_denied', namespace: 'internal', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP 平台调用被策略拒绝的 403 留痕；只记 fde/mark/tool/reason，不记 args、不记凭据值。', labelKey: 'audit.action.mcp_policy_denied',
+    fields: Object.freeze(['fde', 'mark', 'tool', 'reason']),
   }),
 ]);
 

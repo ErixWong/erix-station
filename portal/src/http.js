@@ -2614,6 +2614,21 @@ async function handleAdminApi(req, res, ctx, url) {
     throw methodNotAllowed();
   }
 
+  const adminMcpTestsMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)\/(test|refresh-tools)$/);
+  if (adminMcpTestsMatch) {
+    const serverId = decodeMcpPlatformId(adminMcpTestsMatch[1]);
+    if (req.method === 'POST') {
+      if (adminMcpTestsMatch[2] === 'test') {
+        // audit: 委托 — mcpPlatform.testServer 同事务记 admin.mcp_server_tested。
+        // 上游失败不抛 500：结果体自带 `ok:false + errorCode`（服务器不存在才 404）。
+        return sendJson(res, 200, await mcpPlatform.testServer(ctx.pool, serverId, { actorId: session.user.id }));
+      }
+      // audit: 委托 — mcpPlatform.refreshTools 同事务记 admin.mcp_tools_refreshed。
+      return sendJson(res, 200, await mcpPlatform.refreshTools(ctx.pool, serverId, { actorId: session.user.id }));
+    }
+    throw methodNotAllowed();
+  }
+
   const adminMcpEnabledMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)\/enabled$/);
   if (adminMcpEnabledMatch) {
     if (req.method === 'POST') {
@@ -7572,42 +7587,49 @@ async function handleInternal(req, res, ctx, url) {
   }
 
   // U4 heartbeat（§9.5）
-  // #608 §7.2：MCP 配置下发（**只给 agentd**：per-container token 鉴权；worker 没有 token）。
-  // 返回的是**已解析的明文值**——这是「凭据平台注入」的唯一出口，所以：
-  //   ① 只对**自己这台容器所属的 FDE** 发（identity.user 由 token 推出，不接受 query 指定）；
-  //   ② 审计只记 server / 槽位名，绝不记值；
-  //   ③ 响应不缓存（no-store），避免中间层留存。
+  // issue #1237 切片 2a-2：MCP 平台清单（**替换**旧 `market.resolveMcpServersForFde` 实现）。
+  // 只列该容器属主角色**被授权**、已启用且启用闸通过的服务器（`id/mark/name/description/tools`）——
+  // **不含 `url`、不含任何凭据值/槽名**（§4 / §11），`no-store`。
   if (pathname === '/api/internal/mcp/servers') {
     if (req.method !== 'GET') throw methodNotAllowed();
-    // ⚠ `fde_name` 在 `identity.container` 上，**不在** `identity.user` 上（真机 e2e 抓到的）：
-    // 写成 `user.fde_name` ⇒ 恒 undefined ⇒ 早退空清单 ⇒ 症状是「装了 MCP 但 run 里 declared=1
-    // registered=0 missing=1」，而 portal 侧一切正常（没有任何报错）。
-    const fde = { id: user.id, name: container?.fde_name };
-    if (!fde.name) {
-      ctx.log?.warn?.('[internal/mcp] container identity 缺 fde_name，无法解析 MCP 配置');
-      return sendJson(res, 200, { servers: [], missing: [] });
-    }
-    let out;
-    try {
-      out = await market.resolveMcpServersForFde({ pool: ctx.pool, fde });
-    } catch (err) {
-      // 缺 key / 解密全失败 ⇒ 降级成「一台都没有」，让 run 正常继续（不把 run 打死）。
-      ctx.log?.warn?.(`[internal/mcp] resolve failed fde=${fde.name}: ${err.message}`);
-      out = { servers: [], missing: [] };
-    }
     res.setHeader('cache-control', 'no-store');
-    await auth.audit(ctx.pool, {
-      actorId: null,
-      action: 'internal.mcp_servers_resolved',
-      target: `fde:${fde.name}`,
-      details: {
-        servers: out.servers.map((s) => s.name),
-        slots: out.servers.flatMap((s) => Object.keys(s.values ?? {})),
-        missing: out.missing,
-      },
-    }).catch(() => {});
-    return sendJson(res, 200, out);
+    return sendJson(res, 200, await mcpPlatform.listServersForUser(ctx.pool, user.id));
   }
+  // issue #1237 切片 2a-2：MCP 平台工具调用（带授权判据，fail-closed）。
+  // 拒绝 ⇒ 403 `mcp_policy_denied`（`reason` 在 error 体里；审计已在 `callToolForUser` 里写，**不记 args**）；
+  // 上游失败 ⇒ 502 / 504（按错误码）；成功 ⇒ 200 `{ok:true, result}`。全部 `no-store`。
+  if (pathname === '/api/internal/mcp/call') {
+    if (req.method !== 'POST') throw methodNotAllowed();
+    requireJson(req);
+    const body = await readJsonBody(req);
+    const mark = typeof body?.mark === 'string' ? body.mark.trim() : '';
+    const tool = typeof body?.tool === 'string' ? body.tool.trim() : '';
+    const args = body?.args === undefined || body?.args === null ? {} : body.args;
+    if (mark === '') {
+      throw new HttpError(400, 'validation_failed', '缺少 mark', { en: 'mark is required', details: { field: 'mark' } });
+    }
+    if (tool === '') {
+      throw new HttpError(400, 'validation_failed', '缺少 tool', { en: 'tool is required', details: { field: 'tool' } });
+    }
+    if (typeof args !== 'object' || Array.isArray(args)) {
+      throw new HttpError(400, 'validation_failed', 'args 必须是对象', { en: 'args must be an object', details: { field: 'args' } });
+    }
+    // `fde_name` 在 `identity.container` 上（不在 user 上，同旧 `/servers` 的口径）。
+    const out = await mcpPlatform.callToolForUser(ctx.pool, {
+      userId: user.id, fdeName: container?.fde_name ?? null, mark, tool, args, log: ctx.log,
+    });
+    res.setHeader('cache-control', 'no-store');
+    if (out.denied) {
+      return sendJson(res, 403, { ok: false, error: { code: out.code, reason: out.reason } });
+    }
+    if (!out.ok) {
+      const code = out.error?.code ?? 'mcp_bad_response';
+      const status = code === 'mcp_call_timeout' ? 504 : 502;
+      return sendJson(res, status, { ok: false, error: { code, message: out.error?.message ?? '' } });
+    }
+    return sendJson(res, 200, { ok: true, result: out.result });
+  }
+
   // #946 阶段 2a、形态③ hub：FDE 容器把**一次** `tools/call` 交给平台代打。
   // 为什么要有这个东西：私网 MCP server 的凭据**不下发**（形态② 是把值注进容器 env），
   // 而拿到凭据就等于拿到“能直连那堆内网”的能力——而“不直连私网”正是要保的边界。

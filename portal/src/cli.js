@@ -124,8 +124,10 @@ async function serve() {
   const provisionerLoop = startProvisionerLoop(pool, effectiveConfig);
   // issue #650：宿主指标的保留期清理**不单开循环**，挂 reaper 已有的小时级清理槽（一小时一个事务）。
   // `ENABLED=0` 时也照清：采样停了但旧行还得按保留期缩，否则「关掉采样」反而让表永远堆在那儿。
+  // issue #1237 切片 2a-2（设计 §8）：`mcp_call_logs` 保留期挂**同一个小时级槽**（`MCP_LOG_RETENTION_DAYS`，0 = 永久保留）。
   const reaperLoop = startReaperLoop(pool, {
     systemMetricsRetentionDays: effectiveConfig.systemMetrics?.retentionDays ?? null,
+    mcpLogRetentionDays: effectiveConfig.mcpLogRetentionDays ?? 30,
   });
   // issue #650：宿主资源采样器（CPU/内存/磁盘/容器数）。与其余 reconciler 同形：只在 `serve` 里起、
   // 挂进 `loops` 走关停路径。`SYSTEM_METRICS_ENABLED=0` 时 `startMetricsSampler` **不建定时器**（它

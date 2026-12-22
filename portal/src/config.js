@@ -454,6 +454,10 @@ export function loadConfig(env = process.env) {
     firewallRulesFile: env.FIREWALL_RULES_FILE || 'rules.v4',
     firewallIntranetCidrs: resolveFirewallIntranetCidrs(env),
     ipamPools: resolveIpamPools(env),
+    // issue #1237 切片 2a-2（设计 §8）：MCP 调用历史保留天数。**非负整数**，0 = 永久保留；
+    // 未设/空串 ⇒ 默认 30；非法值（小数/负数/非数）⇒ 回落 30 + warn。
+    // 清理由 `internal.js#startReaperLoop` 的小时级槽调用 `mcp-platform.js#purgeOldLogs`。
+    mcpLogRetentionDays: nonNegativeDaysEnv(env, 'MCP_LOG_RETENTION_DAYS', 30),
   };
 }
 
@@ -490,6 +494,22 @@ function clampedIntEnv(env, key, fallback, min, max) {
   if (Number.isSafeInteger(v) && v >= min && v <= max) return v;
   // eslint-disable-next-line no-console
   console.warn(`[config] ⚠️ ${key}=${JSON.stringify(raw)} 不是 ${min}–${max} 的整数，回退默认 ${fallback}`);
+  return fallback;
+}
+
+/**
+ * 保留天数 env（issue #1237 §8）：**非负整数**，0 = 永久保留；未设/空串 ⇒ 默认；
+ * 非法（小数 / 负数 / 非数 / 溢出）⇒ 回落默认 + warn（同 `clampedIntEnv` 的「回落默认 + warn」口径）。
+ * 为什么不直接用 `nonNegativeIntEnv`：那个带 `Number()` 语义，把空串当 0（本项 0 = 永久保留），
+ * 而空串在 compose `env_file` 里极常见（写了 `MCP_LOG_RETENTION_DAYS=` 但没填）。
+ */
+function nonNegativeDaysEnv(env, key, fallback) {
+  const raw = env[key];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const v = Number(String(raw).trim());
+  if (Number.isSafeInteger(v) && v >= 0) return v;
+  // eslint-disable-next-line no-console
+  console.warn(`[config] ⚠️ ${key}=${JSON.stringify(raw)} 不是非负整数，回退默认 ${fallback}`);
   return fallback;
 }
 
