@@ -28,6 +28,7 @@ class FakeMcpPool {
     this.servers = servers.map((s) => ({
       last_check_at: null, last_check_ok: false, last_error_code: null,
       tools_cache: [], tools_cache_at: null, protocol: 'auto', timeout_ms: 60000,
+      config_version: 1,
       enabled: false, created_by: null, created_at: nowIso(), updated_at: nowIso(), ...s,
     }));
     this.credentials = credentials.map((c) => ({
@@ -144,7 +145,7 @@ class FakeMcpPool {
         id, mark: params[0], name: params[1], description: params[2], url: params[3],
         protocol: params[4], timeout_ms: params[5], enabled: false, created_by: params[6],
         last_check_at: null, last_check_ok: false, last_error_code: null,
-        tools_cache: [], tools_cache_at: null, created_at: nowIso(), updated_at: nowIso(),
+        tools_cache: [], tools_cache_at: null, config_version: 1, created_at: nowIso(), updated_at: nowIso(),
       });
       return { rows: [{ id }], rowCount: 1 };
     }
@@ -159,6 +160,7 @@ class FakeMcpPool {
         row.last_check_ok = false;
         row.tools_cache = [];
         row.tools_cache_at = null;
+        if (s.includes('config_version = config_version + 1')) row.config_version += 1;
       }
       return { rows: [], rowCount: 1 };
     }
@@ -168,6 +170,7 @@ class FakeMcpPool {
         row.last_check_ok = false;
         row.tools_cache = [];
         row.tools_cache_at = null;
+        if (s.includes('config_version = config_version + 1')) row.config_version += 1;
         row.updated_at = nowIso();
       }
       return { rows: [], rowCount: row ? 1 : 0 };
@@ -1020,4 +1023,36 @@ test('purgeOldLogs：null / 0 / 负数 ⇒ 0；否则分批循环删到 0', asyn
   assert.ok(batchSqls.every((s) => s.includes('ORDER BY created_at LIMIT $2')), '批次语句形状');
   // 已经是空集 ⇒ 0
   assert.equal(await purgeOldLogs(pool, { retentionDays: 30, batchSize: 2, now }), 0);
+});
+
+// ---------------------------------------------------------------------------
+// 切片 6：config_version（迁移 0066）—— 配置/凭据变更 +1，CAS 代际
+// ---------------------------------------------------------------------------
+
+test('config_version：updateServer 改连接参数 +1，只改 name/description 不变；凭据 set/clear 也 +1', async () => {
+  const pool = basePool({
+    credentials: [{ server_id: 'srv-1', name: 'token', target: 'Authorization', value_plain: 'v' }],
+  });
+  assert.equal(pool.servers[0].config_version, 1, '新服务器默认 config_version = 1');
+
+  // 改 mark/name/description 不动连接配置 ⇒ 闸不重置、代际不动
+  await updateServer(pool, 'srv-1', {
+    mark: 'docs', name: 'New name', description: 'New desc',
+    url: SERVER.url, protocol: 'auto', timeout_ms: 60000,
+  }, { actorId: 'u-admin' });
+  assert.equal(pool.servers[0].config_version, 1, '只改展示字段不动 config_version');
+
+  // 改 url ⇒ 闸重置 + 代际 +1
+  await updateServer(pool, 'srv-1', {
+    mark: 'docs', name: 'New name', description: 'New desc',
+    url: 'https://mcp2.example.com/mcp', protocol: 'auto', timeout_ms: 60000,
+  }, { actorId: 'u-admin' });
+  assert.equal(pool.servers[0].config_version, 2, '改 url ⇒ config_version +1');
+  assert.equal(pool.servers[0].last_check_ok, false);
+
+  // 凭据值 set / clear ⇒ +1
+  await setCredentialValue(pool, 'srv-1', 'token', 'v2', { actorId: 'u-admin' });
+  assert.equal(pool.servers[0].config_version, 3, 'setCredentialValue ⇒ config_version +1');
+  await clearCredentialValue(pool, 'srv-1', 'token', { actorId: 'u-admin' });
+  assert.equal(pool.servers[0].config_version, 4, 'clearCredentialValue ⇒ config_version +1');
 });

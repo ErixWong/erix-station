@@ -186,6 +186,15 @@ export class FakePool {
 
     // 切片 1（迁移 0064）：roles 表的最小建模（所有 FakePool 子类共享）。
     if (/\bFROM roles\b|\bINSERT INTO roles\b|\bUPDATE roles\b|\bDELETE FROM roles\b/.test(sql)) {
+      // 切片 6：默认角色解析带 is_admin 谓词（`name='fde' AND is_admin=false` / `name='admin' AND is_admin=true`）。
+      if (sql.includes("WHERE name = 'fde' AND is_admin = false")) {
+        const r = this.roles.find((x) => x.name === 'fde' && x.is_admin !== true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes("WHERE name = 'admin' AND is_admin = true")) {
+        const r = this.roles.find((x) => x.name === 'admin' && x.is_admin === true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
       if (sql.includes("WHERE name = 'fde'")) {
         const r = this.roles.find((x) => x.name === 'fde');
         return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };

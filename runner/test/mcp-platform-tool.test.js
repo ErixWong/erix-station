@@ -17,6 +17,11 @@ import {
   MCP_GATEWAY_TOOL,
   MCP_GATEWAY_SCHEMA,
   MCP_CATALOG_MAX_BYTES,
+  MCP_RESULT_MAX_BYTES,
+  MCP_RESULT_HEAD_BYTES,
+  MCP_RESULT_TAIL_BYTES,
+  MCP_STRUCTURED_MAX_BYTES,
+  clipResultText,
   createMcpPlatformTool,
   renderMcpCatalogSection,
 } from '../lib/mcp-platform-tool.js';
@@ -307,4 +312,73 @@ test('MPT-11 worker 接线锁：目录走 IPC 代理、只有 `mcp` 一个工具
     '旧 MCP 装配（pool / direct 展开 / per-server 场景）不得残留');
   assert.match(workerSource, /renderRoleSection\(\{/);
   assert.match(workerSource, /renderMcpCatalogSection\(mcpServers\)/);
+});
+
+// ---------------------------------------------------------------------------
+// E. 切片 6：call 结果裁剪（头 12 KiB + 尾 8 KiB + 标记；structuredContent 限 8 KiB）
+// ---------------------------------------------------------------------------
+
+test('切片 6：clipResultText 按字节裁（头 12 KiB + 尾 8 KiB + 标记），不切坏 UTF-8，未超限不动', () => {
+  const small = 'x'.repeat(100);
+  assert.deepEqual(clipResultText(small), { text: small, clipped: false, omittedBytes: 0 });
+  assert.equal(MCP_RESULT_MAX_BYTES, 20 * 1024);
+  assert.equal(MCP_RESULT_HEAD_BYTES + MCP_RESULT_TAIL_BYTES, MCP_RESULT_MAX_BYTES);
+
+  const big = `HEAD${'x'.repeat(30000)}TAIL`;
+  const out = clipResultText(big);
+  assert.equal(out.clipped, true);
+  assert.ok(out.text.startsWith('HEAD'), '保头');
+  assert.ok(out.text.endsWith('TAIL'), '保尾');
+  assert.match(out.text, /\[truncated: \d+ bytes omitted/);
+  assert.equal(out.omittedBytes, Buffer.byteLength(big, 'utf8') - (MCP_RESULT_HEAD_BYTES + MCP_RESULT_TAIL_BYTES));
+  assert.ok(Buffer.byteLength(out.text, 'utf8') < Buffer.byteLength(big, 'utf8'));
+
+  // 中文（3 字节/字）：不得切出半个字符（结果仍是合法 UTF-8 且不含 U+FFFD）
+  const cjk = '汉'.repeat(12000);
+  const outCjk = clipResultText(cjk);
+  assert.equal(outCjk.clipped, true);
+  assert.ok(!outCjk.text.includes('\uFFFD'), '不得切坏多字节字符');
+});
+
+test('切片 6：call 超过 20 KiB ⇒ 给模型的是裁剪后的文本（metadata 带 truncated / omitted_bytes），不丢 isError', async () => {
+  const tool = createMcpPlatformTool({
+    servers: SERVERS,
+    callPlatform: async () => ({
+      ok: true,
+      result: { content: [{ type: 'text', text: `HEAD${'y'.repeat(30000)}TAIL` }], isError: true },
+    }),
+  });
+  const out = await tool.executeTool(MCP_GATEWAY_TOOL, {
+    action: 'call', scenario: 'github', tool: 'github_list', args: {},
+  });
+  assert.equal(out.metadata.isError, true, 'isError 语义保留');
+  assert.equal(out.metadata.truncated, true);
+  assert.ok(Number(out.metadata.omitted_bytes) > 0);
+  assert.match(out.content, /\[truncated: \d+ bytes omitted/);
+  assert.ok(out.content.startsWith('HEAD'));
+  assert.ok(out.content.endsWith('TAIL'));
+});
+
+test('切片 6：structuredContent > 8 KiB ⇒ 不整段塞给模型（只给一行省略说明 + metadata 记账）', async () => {
+  const huge = { rows: Array.from({ length: 600 }, (_, i) => ({ i, v: 'z'.repeat(40) })) };
+  const tool = createMcpPlatformTool({
+    servers: SERVERS,
+    callPlatform: async () => ({ ok: true, result: { content: [{ type: 'text', text: 'small' }], structuredContent: huge } }),
+  });
+  const out = await tool.executeTool(MCP_GATEWAY_TOOL, {
+    action: 'call', scenario: 'github', tool: 'github_list', args: {},
+  });
+  assert.ok(!out.content.includes('z'.repeat(40)), '大 structuredContent 不得整段进上下文');
+  assert.match(out.content, /structuredContent: \[omitted \d+ bytes/);
+  assert.ok(Number(out.metadata.structured_omitted_bytes) > MCP_STRUCTURED_MAX_BYTES);
+  // 小 structuredContent 仍然原样跟着（行为不变）
+  const tool2 = createMcpPlatformTool({
+    servers: SERVERS,
+    callPlatform: async () => ({ ok: true, result: { content: [{ type: 'text', text: 'hi' }], structuredContent: { total: 3 } } }),
+  });
+  const out2 = await tool2.executeTool(MCP_GATEWAY_TOOL, {
+    action: 'call', scenario: 'github', tool: 'github_list', args: {},
+  });
+  assert.match(out2.content, /structuredContent: \{"total":3\}/);
+  assert.equal(out2.metadata.structured_omitted_bytes, undefined);
 });

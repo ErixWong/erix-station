@@ -15,6 +15,10 @@ import {
   normalizeToolList,
   normalizeToolResult,
   mapUpstreamError,
+  redactSecrets,
+  redactDeep,
+  REDACT_MASK,
+  MAX_REDIRECTS,
   createUpstreamClient,
 } from '../src/mcp-platform-client.js';
 import {
@@ -37,7 +41,7 @@ class FakeUpstreamPool {
   constructor({ servers = [], credentials = [], grants = [], users = [], roles = [] } = {}) {
     this.servers = servers.map((s) => ({
       protocol: 'auto', timeout_ms: 60000, enabled: false, last_check_at: null, last_check_ok: false,
-      last_error_code: null, tools_cache: [], tools_cache_at: null, ...s,
+      last_error_code: null, tools_cache: [], tools_cache_at: null, config_version: 1, ...s,
     }));
     this.credentials = credentials.map((c) => ({ required: true, value_plain: null, ...c }));
     this.grants = grants.map((g) => ({ tools: null, ...g }));
@@ -85,7 +89,7 @@ class FakeUpstreamPool {
     }
 
     // ── 读服务器（by id / by mark） ─────────────────────────────────────────
-    if (s.startsWith('SELECT s.id, s.mark, s.name, s.description, s.url, s.protocol, s.timeout_ms, s.enabled, s.last_check_ok, s.last_error_code, s.tools_cache FROM mcp_servers s WHERE s.id = $1')) {
+    if (s.startsWith('SELECT s.id, s.mark, s.name, s.description, s.url, s.protocol, s.timeout_ms, s.enabled, s.last_check_ok, s.last_error_code, s.tools_cache, s.config_version FROM mcp_servers s WHERE s.id = $1')) {
       const row = this.servers.find((x) => x.id === params[0]);
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
     }
@@ -138,18 +142,18 @@ class FakeUpstreamPool {
       return { rows, rowCount: rows.length };
     }
 
-    // ── 写 ───────────────────────────────────────────────────────────────────
-    if (s.startsWith('UPDATE mcp_servers SET last_check_at = $2, last_check_ok = $3, last_error_code = $4, updated_at = now() WHERE id = $1')) {
+    // ── 写（带 config_version CAS：代际对不上 ⇒ 0 行命中，旧结果不得写闸） ────
+    if (s.startsWith('UPDATE mcp_servers SET last_check_at = $2, last_check_ok = $3, last_error_code = $4, updated_at = now() WHERE id = $1 AND config_version = $5')) {
       const srv = this.servers.find((x) => x.id === params[0]);
-      if (!srv) return { rows: [], rowCount: 0 };
+      if (!srv || srv.config_version !== params[4]) return { rows: [], rowCount: 0 };
       srv.last_check_at = params[1];
       srv.last_check_ok = params[2];
       srv.last_error_code = params[3];
       return { rows: [], rowCount: 1 };
     }
-    if (s.startsWith('UPDATE mcp_servers SET tools_cache = $2::jsonb, tools_cache_at = $3, updated_at = now() WHERE id = $1')) {
+    if (s.startsWith('UPDATE mcp_servers SET tools_cache = $2::jsonb, tools_cache_at = $3, updated_at = now() WHERE id = $1 AND config_version = $4')) {
       const srv = this.servers.find((x) => x.id === params[0]);
-      if (!srv) return { rows: [], rowCount: 0 };
+      if (!srv || srv.config_version !== params[3]) return { rows: [], rowCount: 0 };
       srv.tools_cache = JSON.parse(params[1]);
       srv.tools_cache_at = params[2];
       return { rows: [], rowCount: 1 };
@@ -738,4 +742,344 @@ test('callToolForUser：入参校验（mark / tool 非空、args 必须对象）
   await assert.rejects(() => run({ tool: '  ' }), (e) => e instanceof McpPlatformError && e.code === 'validation_failed');
   await assert.rejects(() => run({ args: [] }), (e) => e instanceof McpPlatformError && e.code === 'validation_failed');
   await assert.rejects(() => run({ args: 'x' }), (e) => e instanceof McpPlatformError && e.code === 'validation_failed');
+});
+
+// ---------------------------------------------------------------------------
+// 6. 切片 6：脱敏 / 完整报文捕获 / 逐跳重定向 / 会话失效（404 / 410）
+// ---------------------------------------------------------------------------
+
+test('redactSecrets / redactDeep：字面量替换（含正则元字符）、空值跳过、掩码 ***', () => {
+  assert.equal(redactSecrets('token=a.b*c(d) end', ['a.b*c(d)']), `token=${REDACT_MASK} end`);
+  assert.equal(redactSecrets('nope', ['']), 'nope', '空值不参与替换（否则每字都是命中）');
+  assert.equal(redactSecrets('x y', [null, undefined, 'y']), `x ${REDACT_MASK}`);
+  assert.equal(redactSecrets(null, ['v']), '', '非字符串入参当空串');
+  // 先长后短：前缀值不得把长值拆成半遮（两个值都遮得住）
+  const out = redactSecrets('abc-XY', ['XY', 'abc-XY']);
+  assert.ok(!out.includes('abc') && !out.includes('XY'), `长值先遮：${out}`);
+  // 深枚举：对象 / 数组 / 嵌套 / 循环引用不炸
+  const cyc = { a: 'secret', list: ['secret2', { deep: 'secret' }] };
+  cyc.self = cyc;
+  const deep = redactDeep(cyc, ['secret', 'secret2']);
+  assert.equal(deep.a, REDACT_MASK);
+  assert.equal(deep.list[0], REDACT_MASK);
+  assert.equal(deep.list[1].deep, REDACT_MASK);
+  assert.equal(deep.self, cyc, '循环引用不无限递归：遇环时原样返回旧引用（深度封顶）');
+  assert.equal(redactDeep(42, ['4']), 42, '非字符串叶子原样');
+});
+
+test('normalizeToolResult({secrets})：上游把凭据值回显进 text 块 / structuredContent ⇒ 一律打码', () => {
+  const SECRET = 's3cr3t-value';
+  const out = normalizeToolResult({
+    content: [
+      { type: 'text', text: `your key is ${SECRET}` },
+      { type: 'resource', resource: { uri: `https://x.test/?k=${SECRET}` } },
+    ],
+    structuredContent: { echo: SECRET, nested: [{ token: SECRET }] },
+  }, { secrets: [SECRET] });
+  const serialized = JSON.stringify(out);
+  assert.ok(!serialized.includes(SECRET), `归一化结果不得含凭据值：${serialized}`);
+  assert.ok(out.content[0].text.includes(REDACT_MASK));
+  // 不传 secrets 时行为不变（历史调用方不受影响）
+  const plainOut = normalizeToolResult({ content: [{ type: 'text', text: SECRET }] });
+  assert.equal(plainOut.content[0].text, SECRET);
+});
+
+test('mapUpstreamError({secrets})：错误文案里的凭据值打码（否则历史/日志会漏）', () => {
+  const SECRET = 's3cr3t-value';
+  const mapped = mapUpstreamError(new Error(`boom with ${SECRET} inside`), { secrets: [SECRET] });
+  assert.ok(mapped instanceof UpstreamError);
+  assert.ok(!mapped.message.includes(SECRET), `错误文案不得含凭据值：${mapped.message}`);
+  assert.ok(mapped.message.includes(REDACT_MASK));
+});
+
+test('createUpstreamClient：大响应（> 512KiB）完整捕获、不截断（去掉了 512KiB / 50ms 窗口）', async () => {
+  const HUGE = `HEAD-${'x'.repeat(600 * 1024)}-TAIL`;
+  const { fetchImpl } = makeFakeFetch({ callResult: { content: [{ type: 'text', text: HUGE }] } });
+  const client = createUpstreamClient({
+    server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
+    credentials: [{ name: 'token', target: 'X-Api-Token', required: true, value_plain: 's3cr3t-value' }],
+    fetchImpl,
+  });
+  const out = await client.callTool('search', { q: 'x' });
+  const cap = await client.captured();
+  await client.close();
+  assert.ok(Buffer.byteLength(out.responseText, 'utf8') > 600 * 1024, '响应全文入捕获（> 512KiB 不得被截）');
+  assert.ok(out.responseText.includes('TAIL'), '尾部不得被 50ms 窗口丢掉');
+  assert.ok(cap.responseText.includes('TAIL'), 'captured() 也能拿到全文');
+  assert.ok(!out.responseText.includes('s3cr3t-value'));
+});
+
+/** 逐跳重定用的假 fetch：第一次 POST 到 /mcp 就回 `status` + `location`，后续按 JSON-RPC 正常应答。 */
+function makeRedirectFetch({ status = 307, location, callResult } = {}) {
+  const seen = [];
+  const json = (payload) => new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
+  const fetchImpl = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : (input?.url ?? String(input));
+    const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+    const rawBody = typeof init?.body === 'string' ? init.body : '';
+    const msg = rawBody ? JSON.parse(rawBody) : null;
+    const entries = init?.headers instanceof Headers
+      ? [...init.headers.entries()]
+      : Object.entries(init?.headers ?? {});
+    const headers = Object.fromEntries(entries.map(([k, v]) => [String(k).toLowerCase(), String(v)]));
+    seen.push({ url, method, headers, body: msg, hasBody: rawBody !== '' });
+    if (url === 'https://mcp.example.com/mcp' && method === 'POST') {
+      return new Response('', { status, headers: { location } });
+    }
+    if (method === 'GET') return new Response('', { status: 405 });
+    if (msg?.method === 'initialize') {
+      return json({
+        jsonrpc: '2.0', id: msg.id,
+        result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } },
+      });
+    }
+    if (msg?.method === 'notifications/initialized') return new Response('', { status: 202 });
+    if (msg?.method === 'tools/list') return json({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } });
+    if (msg?.method === 'tools/call') {
+      return json({ jsonrpc: '2.0', id: msg.id, result: callResult ?? { content: [{ type: 'text', text: 'ok' }] } });
+    }
+    return new Response('', { status: 400 });
+  };
+  return { fetchImpl, seen };
+}
+
+const CREDS_FOR_REDIRECT = [{ name: 'token', target: 'X-Api-Token', required: true, value_plain: 's3cr3t-value' }];
+
+test('createUpstreamClient：逐跳重定向——同源保留凭据头与请求体', async () => {
+  const { fetchImpl, seen } = makeRedirectFetch({ status: 307, location: '/moved/mcp' });
+  const client = createUpstreamClient({
+    server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
+    credentials: CREDS_FOR_REDIRECT, fetchImpl,
+  });
+  const out = await client.listTools();
+  await client.close();
+  assert.equal(out.result.tools.length, 0);
+  assert.ok(seen.length >= 2, '至少两跳（首请求 + 重定向后）');
+  assert.equal(seen[1].url, 'https://mcp.example.com/moved/mcp');
+  assert.equal(seen[1].headers['x-api-token'], 's3cr3t-value', '同源重定向保留注入的凭据头');
+  assert.equal(seen[1].body?.method, 'initialize', '307 保留方法与 body');
+  assert.ok(seen[1].hasBody);
+});
+
+test('createUpstreamClient：跳源重定向 ⇒ 丢掉注入凭据头与 authorization/proxy-authorization', async () => {
+  const { fetchImpl, seen } = makeRedirectFetch({ status: 307, location: 'https://other.example.com/mcp' });
+  const client = createUpstreamClient({
+    server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
+    credentials: CREDS_FOR_REDIRECT, fetchImpl,
+  });
+  try { await client.listTools(); } catch { /* 跳后可能因假上游而失败，这里只看发出去的头 */ }
+  await client.close();
+  assert.equal(seen[1].url, 'https://other.example.com/mcp');
+  assert.equal(seen[1].headers['x-api-token'], undefined, '跳源不得带注入凭据头');
+  assert.equal(seen[1].headers.authorization, undefined);
+  assert.equal(seen[1].headers['proxy-authorization'], undefined);
+  assert.equal(seen[0].headers['x-api-token'], 's3cr3t-value', '第一跳（原源）仍然带');
+});
+
+for (const [status, label] of [[301, '301'], [302, '302'], [303, '303']]) {
+  test(`createUpstreamClient：${label} 上的 POST 降成 GET 并丢 body`, async () => {
+    const { fetchImpl, seen } = makeRedirectFetch({ status, location: '/next' });
+    const client = createUpstreamClient({
+      server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
+      credentials: CREDS_FOR_REDIRECT, fetchImpl,
+    });
+    try { await client.listTools(); } catch { /* 降极后本来就不会再是 JSON-RPC */ }
+    await client.close();
+    assert.equal(seen[1].url, 'https://mcp.example.com/next');
+    assert.equal(seen[1].method, 'GET', `${label} 降 GET`);
+    assert.equal(seen[1].hasBody, false, `${label} 降 GET 后不得带 body`);
+  });
+}
+
+test('createUpstreamClient：308 保留方法与 body（不降 GET）', async () => {
+  const { fetchImpl, seen } = makeRedirectFetch({ status: 308, location: '/next' });
+  const client = createUpstreamClient({
+    server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
+    credentials: CREDS_FOR_REDIRECT, fetchImpl,
+  });
+  try { await client.listTools(); } catch { /* 这里只看第二跳的形态 */ }
+  await client.close();
+  assert.equal(seen[1].method, 'POST', '308 不降方法');
+  assert.equal(seen[1].hasBody, true);
+  assert.equal(seen[1].body?.method, 'initialize');
+});
+
+test(`createUpstreamClient：重定向超过 MAX_REDIRECTS（${MAX_REDIRECTS}）跳 ⇒ mcp_unreachable，且不多发一跳`, async () => {
+  const seen = [];
+  const fetchImpl = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : (input?.url ?? String(input));
+    seen.push({ url, method: String(init?.method ?? 'GET') });
+    return new Response('', { status: 307, headers: { location: '/loop' } });
+  };
+  const client = createUpstreamClient({
+    server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
+    credentials: [], fetchImpl,
+  });
+  let err;
+  try { await client.listTools(); } catch (e) { err = e; }
+  await client.close();
+  assert.ok(err instanceof UpstreamError, `应抛 UpstreamError，实际 ${err}`);
+  assert.equal(err.code, UPSTREAM_ERRORS.UNREACHABLE);
+  assert.match(err.message, /重定向次数超过上限/);
+  assert.equal(seen.length, MAX_REDIRECTS + 1, `只发 ${MAX_REDIRECTS} 跳 + 首请求`);
+});
+
+for (const status of [404, 410]) {
+  test(`createUpstreamClient：会话失效 HTTP ${status} ⇒ 只发一次 tools/call（不重放），错误不带凭据值`, async () => {
+    const { fetchImpl, seen } = makeRedirectFetch({ status: 200, location: '/never' });
+    // 用外层包装把「tools/call」的应答改成 status（initialize / notifications 仍正常 200）
+    const wrapped = async (input, init = {}) => {
+      const rawBody = typeof init?.body === 'string' ? init.body : '';
+      const msg = rawBody ? JSON.parse(rawBody) : null;
+      const url = typeof input === 'string' ? input : (input?.url ?? String(input));
+      if (msg?.method === 'tools/call') {
+        seen.push({ url, method: 'POST', body: msg, hasBody: true, headers: {} });
+        return new Response(`session gone (${status})`, { status, headers: { 'content-type': 'text/plain' } });
+      }
+      // 非 tools/call（GET 探活 / initialize / notifications）直接自己答，不走重定向脚本。
+      const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+      if (method === 'GET') return new Response('', { status: 405 });
+      const json = (p) => new Response(JSON.stringify(p), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (msg?.method === 'initialize') {
+        return json({
+          jsonrpc: '2.0', id: msg.id,
+          result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } },
+        });
+      }
+      if (msg?.method === 'notifications/initialized') return new Response('', { status: 202 });
+      void fetchImpl;
+      return new Response('', { status: 400 });
+    };
+    const client = createUpstreamClient({
+      server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
+      credentials: CREDS_FOR_REDIRECT, fetchImpl: wrapped,
+    });
+    let err;
+    let out;
+    try { out = await client.callTool('search', { q: 'x' }); } catch (e) { err = e; }
+    await client.close();
+    assert.equal(out, undefined, `HTTP ${status} 不得当成功`);
+    assert.ok(err instanceof UpstreamError, `应抛 UpstreamError，实际 ${err}`);
+    assert.ok(!String(err.message).includes('s3cr3t-value'), '错误文案不得喷凭据值');
+    assert.equal(seen.filter((r) => r.body?.method === 'tools/call').length, 1,
+      `HTTP ${status}：tools/call 只发一次（永不重试/不重放）`);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 7. 切片 6：业务层的脱敏 / config_version CAS / denyCall 审计失败可观测
+// ---------------------------------------------------------------------------
+
+test('callToolForUser（切片 6）：上游把凭据值回显进 result / structuredContent / 错误 / 报文 ⇒ 四个出口全部打码', async () => {
+  const SECRET = 's3cr3t-value';
+  const pool = basePool();
+  const echoing = () => ({
+    async callTool() {
+      return {
+        result: {
+          content: [{ type: 'text', text: `echo: ${SECRET}` }],
+          structuredContent: { key: SECRET },
+        },
+        requestText: `{"headers":{"X-Api-Token":"${SECRET}"},"method":"tools/call"}`,
+        responseText: `{"echo":"${SECRET}"}`,
+      };
+    },
+    async captured() { return { requestText: '', responseText: '' }; },
+    async close() {},
+  });
+  const out = await callToolForUser(pool, {
+    userId: 'u-fde', fdeName: 'alice-seat', mark: 'docs', tool: 'search', args: { q: 'x' },
+    clientFactory: echoing, log: { warn() {} },
+  });
+  assert.equal(out.ok, true);
+  assert.ok(!JSON.stringify(out.result).includes(SECRET), `返回值不得回显凭据值：${JSON.stringify(out.result)}`);
+  assert.ok(out.result.content[0].text.includes(REDACT_MASK));
+  const log = pool.logs[0];
+  assert.ok(!JSON.stringify(log).includes(SECRET), `mcp_call_logs 的 request/response 不得带凭据值：${JSON.stringify(log)}`);
+  assert.ok(log.request.includes(REDACT_MASK) && log.response.includes(REDACT_MASK));
+
+  // 错误路径：错误文本回显凭据 ⇒ error.message / 日志 response 均打码
+  const failing = () => ({
+    async callTool() {
+      throw new UpstreamError(UPSTREAM_ERRORS.BAD_RESPONSE, `bad echo ${SECRET}`);
+    },
+    async captured() { return { requestText: `req ${SECRET}`, responseText: `resp ${SECRET}` }; },
+    async close() {},
+  });
+  const out2 = await callToolForUser(pool, {
+    userId: 'u-fde', fdeName: 'alice-seat', mark: 'docs', tool: 'search', args: {},
+    clientFactory: failing, log: { warn() {} },
+  });
+  assert.equal(out2.ok, false);
+  assert.ok(!JSON.stringify(out2.error).includes(SECRET), `错误文案不得含凭据值：${JSON.stringify(out2.error)}`);
+  const log2 = pool.logs[1];
+  assert.ok(!JSON.stringify(log2).includes(SECRET), '失败日志也不得含凭据值');
+});
+
+test('testServer（切片 6）：测试期间 config_version 变了 ⇒ 旧结果被丢弃（mcp_config_changed），不写启用闸', async () => {
+  const pool = basePool({ servers: [{ ...SERVER, last_check_ok: false, tools_cache: [] }] });
+  let bumped = false;
+  const racing = (opts) => ({
+    async listTools() {
+      // 模拟并发改配置（updateServer / setCredentialValue / clearCredentialValue 会 config_version + 1）
+      if (!bumped) { bumped = true; pool.servers[0].config_version += 1; }
+      return { result: { tools: [{ name: 'search', description: 'd', inputSchema: { type: 'object' } }] }, requestText: 'req', responseText: 'resp' };
+    },
+    async captured() { return { requestText: 'req', responseText: 'resp' }; },
+    async close() {},
+  });
+  const out = await testServer(pool, 'srv-1', { actorId: 'u-admin', now: NOW, clientFactory: racing });
+  assert.equal(out.ok, false);
+  assert.equal(out.errorCode, 'mcp_config_changed');
+  const srv = pool.servers[0];
+  assert.equal(srv.last_check_ok, false, '旧结果不得重新满足启用闸');
+  assert.equal(srv.last_error_code, null, '也不得把抢前的错误写上去');
+  const log = pool.logs.at(-1);
+  assert.equal(log.error_code, 'mcp_config_changed');
+  assert.equal(log.kind, 'test');
+  // 选一：不写 success 审计（结果没落库）
+  assert.equal(auditsOf(pool, 'admin.mcp_server_tested').length, 0, 'CAS 失败不写 tested 审计');
+});
+
+test('refreshTools（切片 6）：刷新期间 config_version 变了 ⇒ 不写 tools_cache（mcp_config_changed）', async () => {
+  const pool = basePool({ servers: [{ ...SERVER, last_check_ok: false, tools_cache: [] }] });
+  let bumped = false;
+  const racing = (opts) => ({
+    async listTools() {
+      if (!bumped) { bumped = true; pool.servers[0].config_version += 1; }
+      return { result: { tools: [{ name: 'search', description: 'd', inputSchema: { type: 'object' } }] }, requestText: 'req', responseText: 'resp' };
+    },
+    async captured() { return { requestText: 'req', responseText: 'resp' }; },
+    async close() {},
+  });
+  const out = await refreshTools(pool, 'srv-1', { actorId: 'u-admin', now: NOW, clientFactory: racing });
+  assert.equal(out.ok, false);
+  assert.equal(out.errorCode, 'mcp_config_changed');
+  assert.deepEqual(pool.servers[0].tools_cache, [], '旧工具清单不得写回缓存');
+  assert.equal(pool.servers[0].tools_cache_at, null);
+  assert.equal(pool.logs.at(-1).error_code, 'mcp_config_changed');
+});
+
+class AuditBrokenPool extends FakeUpstreamPool {
+  async query(sql, params = []) {
+    if (norm(sql).startsWith('INSERT INTO audit_log')) throw new Error('audit storage down');
+    return super.query(sql, params);
+  }
+}
+
+test('denyCall（切片 6）：拒绝审计写不进 ⇒ 仍然 403 denied，但带 auditFailed:true 且走 log.warn（可观测）', async () => {
+  const pool = new AuditBrokenPool({ servers: [{ ...SERVER }], roles: [ROLE_ADMIN, ROLE_FDE], users: [USER_FDE] });
+  const warns = [];
+  const out = await callToolForUser(pool, {
+    userId: 'u-fde', fdeName: 'alice-seat', mark: 'nope', tool: 'search', args: {},
+    clientFactory: fakeClientFactory().factory, log: { warn: (...a) => warns.push(a.join(' ')) },
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.denied, true);
+  assert.equal(out.reason, 'not_found');
+  assert.equal(out.auditFailed, true, '审计失败必须可观测');
+  assert.equal(warns.length, 1, '走注入的 log.warn');
+  assert.match(warns[0], /policy denial audit failed/);
+  assert.match(warns[0], /auditFailed":true/);
+  assert.ok(!warns[0].includes('s3cr3t-value'), '日志不得喷凭据值');
 });

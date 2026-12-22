@@ -1161,15 +1161,17 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 `users.role_id` 引用 `roles (id)`（`NOT NULL`）；`mcp_role_grants.role_id` 引用它并 `ON DELETE CASCADE`。
 产生方：`admin.js` 的角色 CRUD（`createRole` / `updateRole` / `deleteRole`，审计 `admin.role_created` / `admin.role_updated` / `admin.role_deleted`）。消费方：全部 admin 闸门（`roles.is_admin`）与用户身上的单角色指派（`users.role_id`）。仍被用户引用的角色删不掉 ⇒ `409 role_in_use`；删掉最后一个 `is_admin` 角色 ⇒ `409 last_admin`。
 
-### 1.52 MCP 平台四张表（issue #1237 切片 1–5，迁移 `0064`）
+### 1.52 MCP 平台四张表（issue #1237 切片 1–6，迁移 `0064`；`0066` 加 `config_version`）
 
 > **落地状态**：切片 1（`0064`）建表；切片 2a-1 / 2a-2 / 4 落业务逻辑（`portal/src/mcp-platform.js`，portal.md §4.26 + §4.18-3）；
 > 切片 5 退役旧 MCP 通道（`0065-retire-legacy-mcp.sql` —— **纯数据**迁移：删 `kind='mcp'` 的 `capability_items` 行，
-> 不碰下面任何一张表）。`mcp_call_logs` 的保留期是后台职责（`purgeOldLogs`，由小时级 reaper 槽位驱动），不是 schema 变更。
+> 不碰下面任何一张表）；切片 6 追加 `0066-mcp-config-version.sql`（只加一列 `mcp_servers.config_version`，
+> `testServer` / `refreshTools` 写闸的 CAS 代际号）。`mcp_call_logs` 的保留期是后台职责
+> （`purgeOldLogs`，由小时级 reaper 槽位驱动），不是 schema 变更。
 
 | 表 | 语义 |
 |---|---|
-| `mcp_servers` | 远端 MCP 服务器定义：`mark`（唯一标记）、`name`、`description`、`url`、`protocol`（默认 `auto`）、`timeout_ms`、`enabled`（默认 `false`）、`last_check_at` / `last_check_ok` / `last_error_code`、`tools_cache`（jsonb，默认 `'[]'`）/ `tools_cache_at`、`created_by` → `users (id)` |
+| `mcp_servers` | 远端 MCP 服务器定义：`mark`（唯一标记）、`name`、`description`、`url`、`protocol`（默认 `auto`）、`timeout_ms`、`enabled`（默认 `false`）、`last_check_at` / `last_check_ok` / `last_error_code`、`tools_cache`（jsonb，默认 `'[]'`）/ `tools_cache_at`、`config_version`（bigint，默认 1 —— 迁移 `0066`：每次配置/凭据变更 +1，`testServer` / `refreshTools` 写闸时拿它做 CAS，旧结果不可能重新满足启用闸）、`created_by` → `users (id)` |
 | `mcp_server_credentials` | 每台服务器的凭据槽位：主键 `(server_id, name)`，`target`、`required`、`description`、`value_plain`（**`NULL` = 未设置**；值永不外泄——写侧 API 只回 `has_value`）、`updated_at` / `updated_by` |
 | `mcp_role_grants` | 角色 ↔ 服务器授权：主键 `(server_id, role_id)`，`tools text[]`（NULL = 全部工具）；两侧均 `ON DELETE CASCADE` |
 | `mcp_call_logs` | 调用历史（完整原始 request/response 文本，仅管理员可见）：`kind` CHECK `IN ('call', 'tools_list', 'test')`、`outcome` CHECK `IN ('ok', 'error')`、`tool`、`error_code`、`duration_ms`、`request` / `response`、`bytes`、`created_at`；`server_id` **无 FK**（历史快照）。索引：`mcp_call_logs_server_ts_idx (server_id, created_at DESC)` 与 `mcp_call_logs_created_idx (created_at)` |

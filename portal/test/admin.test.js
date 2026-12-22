@@ -114,6 +114,14 @@ class AdminPool extends FakePool {
     // 切片 1（迁移 0064）：roles 查询（缺省角色解析 / role_id 存在性 / 角色 CRUD 用）。
     if (sql.includes('FROM roles')) {
       const byId = /WHERE id = \$1/.test(sql) || /WHERE r\.id = \$1/.test(sql);
+      if (sql.includes("WHERE name = 'fde' AND is_admin = false")) {
+        const r = this.roles.find((x) => x.name === 'fde' && x.is_admin !== true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
+      if (sql.includes("WHERE name = 'admin' AND is_admin = true")) {
+        const r = this.roles.find((x) => x.name === 'admin' && x.is_admin === true);
+        return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };
+      }
       if (sql.includes("WHERE name = 'fde'")) {
         const r = this.roles.find((x) => x.name === 'fde');
         return { rows: r ? [{ id: r.id, name: r.name, is_admin: r.is_admin }] : [] };

@@ -104,19 +104,85 @@ async function resolveRoleByIdOrName(client, value, { field = 'role_id' } = {}) 
 }
 
 /**
- * 创建用户时的默认角色：优先 name='fde'；没有则取第一个非管理员角色；都没有则建一个 `fde` 非管理员角色。
+ * 创建用户时的默认角色：**必须是非管理员**（`is_admin=false`）——评审红线：
+ * 以前只按 `name='fde'` 找，管理员把 `fde` 改成 `is_admin=true` 后默认建用户 / 重新激活
+ * 就会悄悄造出管理员。现口径：
+ *   ① `name='fde' AND is_admin=false`；
+ *   ② 否则任一 `is_admin=false` 角色（按 `created_at, id` —— 新建的 `fde` 一定排在老角色之后）；
+ *   ③ 都没有 ⇒ 新建一个非管理员角色（name 用 `fde` 若空，否则 `member`，保证唯一且 `is_admin=false`）。
  * （roles 是普通数据行，允许管理员改名/删行；这里保证「总有非管理员角色可用」而不是写死）。
+ * 导出以供 `cli.js create-user` 共用（两处同一口径）。
  */
-async function resolveDefaultRole(client) {
-  let row = (await client.query(`SELECT id, name, is_admin FROM roles WHERE name = 'fde'`)).rows[0];
+export async function resolveDefaultRole(client) {
+  let row = (await client.query(
+    `SELECT id, name, is_admin FROM roles WHERE name = 'fde' AND is_admin = false`,
+  )).rows[0];
   if (row) return row;
   row = (await client.query(
     `SELECT id, name, is_admin FROM roles WHERE is_admin = false ORDER BY created_at ASC, id ASC LIMIT 1`,
   )).rows[0];
   if (row) return row;
+  // 一个非管理员角色都没有：新建一个（名字不得重名，且绝不复用 is_admin=true 的行）。
+  const fdeTaken = (await client.query(`SELECT 1 FROM roles WHERE name = 'fde'`)).rows.length > 0;
+  const base = fdeTaken ? 'member' : 'fde';
+  let name = base;
+  for (let i = 1; i < 100; i += 1) {
+    const taken = (await client.query(`SELECT 1 FROM roles WHERE name = $1`, [name])).rows.length > 0;
+    if (!taken) break;
+    name = `${base}-${i + 1}`;
+  }
   row = (await client.query(
-    `INSERT INTO roles (name, display_name, description, is_admin) VALUES ('fde', 'FDE', '', false)
-     ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id, name, is_admin`,
+    `INSERT INTO roles (name, display_name, description, is_admin) VALUES ($1, $2, '', false)
+     RETURNING id, name, is_admin`,
+    [name, name === 'fde' ? 'FDE' : 'Member'],
+  )).rows[0];
+  return row;
+}
+
+/**
+ * `bootstrap-admin` 的角色解析（与 `resolveDefaultRole` 相反：这里**只要管理员角色**）：
+ *   · 给了 `--role`（名字或 uuid）⇒ 必须解析到 `is_admin=true` 的角色，否则报`role_not_admin`/`role_not_found`；
+ *   · 未指定 ⇒ 先找 `name='admin' AND is_admin=true`；否则任一 `is_admin=true`（按 created_at, id）；
+ *     都没有 ⇒ 建默认 `admin` 角色（`is_admin=true`，重名时若已存在同名非管理员角色则改名避开）。
+ * 返回 `{ id, name, is_admin }`；失败抛 `AdminError`。
+ */
+export async function resolveBootstrapAdminRole(client, value = null) {
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  if (value !== null && value !== undefined && String(value) !== '') {
+    const role = uuidRe.test(String(value))
+      ? (await client.query(`SELECT id, name, is_admin FROM roles WHERE id = $1`, [String(value)])).rows[0]
+      : (await client.query(`SELECT id, name, is_admin FROM roles WHERE name = $1`, [String(value)])).rows[0];
+    if (!role) {
+      throw new AdminError('validation_failed', `--role: 角色 ${value} 不存在`, {
+        en: `--role: role ${value} does not exist`, details: { field: '--role' },
+      });
+    }
+    if (role.is_admin !== true) {
+      throw new AdminError('validation_failed', `--role: 角色 ${role.name} 不是管理员角色（is_admin=false）`, {
+        en: `--role: role ${role.name} is not an administrator role`, details: { field: '--role', role: role.name },
+      });
+    }
+    return role;
+  }
+  let row = (await client.query(
+    `SELECT id, name, is_admin FROM roles WHERE name = 'admin' AND is_admin = true`,
+  )).rows[0];
+  if (row) return row;
+  row = (await client.query(
+    `SELECT id, name, is_admin FROM roles WHERE is_admin = true ORDER BY created_at ASC, id ASC LIMIT 1`,
+  )).rows[0];
+  if (row) return row;
+  // 一个管理员角色都没有：建默认 `admin`（避开已存在的同名非管理员角色）。
+  let name = 'admin';
+  for (let i = 1; i < 100; i += 1) {
+    const taken = (await client.query(`SELECT 1 FROM roles WHERE name = $1`, [name])).rows.length > 0;
+    if (!taken) break;
+    name = i === 1 ? 'admin-1' : `admin-${i}`;
+  }
+  row = (await client.query(
+    `INSERT INTO roles (name, display_name, description, is_admin) VALUES ($1, '管理员', '', true)
+     RETURNING id, name, is_admin`,
+    [name],
   )).rows[0];
   return row;
 }
@@ -671,7 +737,8 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   // 理由与上面完全同构——权限不跨任期继承，重新开户 = 回到默认值；而这一位的默认值是 `true`，所以这里是
   // 「置回 true」而不是「清零」。新建分支不写这一列 ⇒ 吃 `DEFAULT true`，且 `createUser` 同样**不接受**
   // `internet_access_enabled` 入参：只有 `PATCH /api/admin/users/:id` 能改。
-  // 切片 1（迁移 0064）：新建用户的默认角色（name='fde'，否则第一个非管理员角色，否则建一个）。
+  // 切片 1（迁移 0064）：新建用户的默认角色（name='fde' 且 is_admin=false，否则第一个非管理员角色，
+  // 否则建一个；**绝不落到 is_admin=true 的角色**。口径与 cli.js create-user 共用 admin.resolveDefaultRole）。
   const defaultRole = await resolveDefaultRole(pool);
   let r;
   try {

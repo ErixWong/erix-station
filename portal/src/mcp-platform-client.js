@@ -4,11 +4,13 @@
 // 完整报文捕获、错误码映射。**授权判据、落库、审计都不在这里**（见 `mcp-platform.js`）。
 //
 // 安全口径（§2 URL/Header policy、§11 红线）：
-//   · 凭据值只进 HTTP 头，**绝不**进日志 / 审计 / 错误文案 / 返回值（错误里只出现槽名）。
-//   · 只有 http/https、无 userinfo；重定向交给 SDK 的 `redirectPolicy: 'same-origin'`
-//     —— 跨源（或换方法的）跳转直接让请求失败，注入的凭据头因此不可能被带到别的源。
-//     （比设计里的「跨源丢弃注入头」更严：这里是**拒绝**而不是降级重放。）
-//   · 捕获的完整报文只回给调用方（由它落 `mcp_call_logs`），本模块不打印任何报文。
+//   · 凭据值只进 HTTP 头；**上游可能把值回显进响应文本 / structuredContent / 错误文案**，
+//     所以本层持有本次注入的值列表（`secretValues`），对所有出口统一脱敏（值 → `***`）：
+//     归一化结果、错误文案、以及捕获的请求/响应原文（落 `mcp_call_logs` 的就是脱敏后原文）。
+//   · 只有 http/https、无 userinfo；重定向**逐跳**处理（最多 3 跳）：每跳重新校验 URL，
+//     跨源（scheme+host+port 变化）时丢掉注入的凭据头（同源保留）。
+//   · 捕获的完整报文只回给调用方（由它落 `mcp_call_logs`），本模块不打印任何报文；
+//     **不设截断上限**——历史存的是完整原文（截断只发生在模型侧，见 runner 的网关工具）。
 //
 // 单测纪律：`fetchImpl` 可注入（不连网）；业务层另可整体注入 `clientFactory`。
 
@@ -49,8 +51,10 @@ const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 
 /** test / refresh 的固定 deadline（§6.5：两个动作都是 10 秒）。 */
 export const CHECK_TIMEOUT_MS = 10000;
-/** 单次捕获的方向上限（每方向最多这么多字节，超出截断并留标记）。 */
-export const CAPTURE_LIMIT_BYTES = 512 * 1024;
+/** 逐跳重定向的最大跳数（§2：跨源时丢弃注入的凭据头）。 */
+export const MAX_REDIRECTS = 3;
+/** 脱敏掩码（§11：凭据值永不外泄）。 */
+export const REDACT_MASK = '***';
 
 const CLIENT_INFO = Object.freeze({ name: 'erix-station-mcp-platform', version: '1.0.0' });
 
@@ -169,16 +173,57 @@ export function normalizeToolList(result) {
 }
 
 /**
+ * 凭据值脱敏（§11 红线）：把文本里出现的每个凭据值按**字符串字面**替换成 `***`。
+ * 值可能含正则元字符 / 引号 / 反斜杠 ⇒ 绝不用正则，只 `split/join`（等价于不可变替换）；
+ * 空值（`''` / 非字符串）跳过；长值优先替换（避免短值是长值子串时先被切碎）。
+ * @param {unknown} text
+ * @param {Array<string>} values
+ * @returns {string}
+ */
+export function redactSecrets(text, values = []) {
+  if (typeof text !== 'string' || text === '') return typeof text === 'string' ? text : '';
+  const list = (Array.isArray(values) ? values : [values])
+    .filter((v) => typeof v === 'string' && v !== '')
+    .sort((a, b) => b.length - a.length);
+  let out = text;
+  for (const value of list) {
+    if (value === REDACT_MASK) continue;
+    out = out.split(value).join(REDACT_MASK);
+  }
+  return out;
+}
+
+/**
+ * 递归脱敏（对象/数组/字符串）：`structuredContent` 之类的结构化出口用它，
+ * 这样**字符串值逐个脱敏**（JSON 转义过的引号/换行也能正确匹配），且保留非字符串类型。
+ * 带深度上限与环保护（上游可能给自引用对象）。
+ */
+export function redactDeep(value, values = [], { depth = 0, seen = new WeakSet() } = {}) {
+  if (typeof value === 'string') return redactSecrets(value, values);
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 32) return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((item) => redactDeep(item, values, { depth: depth + 1, seen }));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = redactDeep(v, values, { depth: depth + 1, seen });
+  }
+  return out;
+}
+
+/**
  * 归一化上游 `tools/call` 结果（§2「Result shape」）：`content:[{type:'text',text}]`，
  * 保留 `isError` / `structuredContent`；非 text 块给一行摘要（`[image omitted]` 等）。
+ * `secrets` 非空时，`content[].text` 与 `structuredContent` 一律脱敏（上游可能回显注入的凭据值）。
  */
-export function normalizeToolResult(result) {
+export function normalizeToolResult(result, { secrets = [] } = {}) {
   const raw = result && typeof result === 'object' ? result : {};
   const blocks = Array.isArray(raw.content) ? raw.content : [];
   const content = [];
   for (const block of blocks) {
     if (block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
-      content.push({ type: 'text', text: block.text });
+      content.push({ type: 'text', text: redactSecrets(block.text, secrets) });
       continue;
     }
     const type = block && typeof block === 'object' && typeof block.type === 'string' ? block.type : 'unknown';
@@ -186,12 +231,14 @@ export function normalizeToolResult(result) {
   }
   const out = { content };
   if (raw.isError === true) out.isError = true;
-  if (raw.structuredContent !== undefined && raw.structuredContent !== null) out.structuredContent = raw.structuredContent;
+  if (raw.structuredContent !== undefined && raw.structuredContent !== null) {
+    out.structuredContent = secrets.length > 0 ? redactDeep(raw.structuredContent, secrets) : raw.structuredContent;
+  }
   return out;
 }
 
 // ---------------------------------------------------------------------------
-// 报文捕获用的 fetch 包装
+// 报文捕获用的 fetch 包装（完整捕获 + 逐跳重定向）
 // ---------------------------------------------------------------------------
 
 function bodyToText(body) {
@@ -224,26 +271,48 @@ function combineSignals(a, b) {
   return controller.signal;
 }
 
-/** 从克隆出来的 Response 上读文本（**流式安全**：读满上限就停，绝不阻塞调用方）。 */
-async function drainClone(clone, rec, limit) {
-  const reader = clone.body?.getReader?.();
-  if (!reader) {
-    rec.chunks.push(await clone.text());
-    return;
+/** 重定向状态码（301/302/303 会把 POST 降成 GET；307/308 保留方法与 body）。 */
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+/** 跟随重定向时一并丢弃的头（跨源）：注入的凭据头 + 标准鉴权头。 */
+const AUTH_HEADER_NAMES = new Set(['authorization', 'proxy-authorization']);
+
+const headerEntries = (headers) => {
+  if (!headers) return [];
+  if (typeof headers.entries === 'function') return [...headers.entries()];
+  if (Array.isArray(headers)) return headers;
+  return Object.entries(headers);
+};
+
+/** 重新构造头对象（丢掉 `drop` 里的头名 —— 小写比对）。 */
+function filterHeaders(headers, drop = new Set()) {
+  const out = new Headers();
+  for (const [k, v] of headerEntries(headers)) {
+    const lower = String(k).toLowerCase();
+    if (AUTH_HEADER_NAMES.has(lower) || drop.has(lower)) continue;
+    out.set(k, String(v));
   }
-  const decoder = new TextDecoder();
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      rec.chunks.push(decoder.decode(value, { stream: true }));
+  return out;
+}
+
+/**
+ * 从一个 Response 的克隆上把**完整**文本读完（不设字节上限、不设固定等待）。
+ * 流被中止（超时 / 连接断）时保留已到手的片段（`rec.chunks` 不完整但不会报错）。
+ */
+async function drainClone(clone, rec) {
+  try {
+    const reader = clone.body?.getReader?.();
+    if (!reader) {
+      rec.chunks.push(await clone.text());
+      return;
     }
-    if (total >= limit) { rec.truncated = true; break; }
-  }
-  if (!rec.truncated) rec.chunks.push(decoder.decode());
-  try { await reader.cancel(); } catch { /* 已结束/已取消 */ }
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) rec.chunks.push(decoder.decode(value, { stream: true }));
+    }
+    rec.chunks.push(decoder.decode());
+  } catch { /* 超时 / 已取消：保留已有片段 */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -253,14 +322,14 @@ async function drainClone(clone, rec, limit) {
 /**
  * 任意上游异常 → `UpstreamError`（§5 四类码）。
  * 口径：超时 `mcp_call_timeout`；网络 / HTTP / 连接期协商失败 `mcp_unreachable`；
- * 协议或响应形状错 `mcp_bad_response`。`message` 截断到 300 字符、**不含**凭据值
- * （值只在 HTTP 头里，从不进 Error）。
+ * 协议或响应形状错 `mcp_bad_response`。`message` 截断到 300 字符、`secrets` 非空时脱敏
+ * （上游可能把凭据值回显进错误文本）。
  */
-export function mapUpstreamError(err, { timedOut = false } = {}) {
+export function mapUpstreamError(err, { timedOut = false, secrets = [] } = {}) {
   if (err instanceof UpstreamError) return err;
   const code = typeof err?.code === 'string' ? err.code : '';
   const name = typeof err?.name === 'string' ? err.name : '';
-  const text = truncateText(String(err?.message ?? err ?? 'unknown error'), 300);
+  const text = truncateText(redactSecrets(String(err?.message ?? err ?? 'unknown error'), secrets), 300);
   const causeCode = String(err?.cause?.code ?? '');
   if (timedOut || name === 'AbortError' || name === 'TimeoutError' || code === 'REQUEST_TIMEOUT' || /timed? ?out/i.test(text)) {
     return new UpstreamError(UPSTREAM_ERRORS.TIMEOUT, `上游调用超时：${text}`, {
@@ -294,14 +363,16 @@ export function mapUpstreamError(err, { timedOut = false } = {}) {
  * @param {Array<{name: string, target: string, required?: boolean, value_plain?: string|null}>} [opts.credentials]
  * @param {Function} [opts.fetchImpl] 可注入的 fetch（单测不连网）
  * @param {number} [opts.timeoutMs] 本操作的总 deadline（覆盖 `server.timeout_ms`）
- * @param {number} [opts.captureLimitBytes] 每方向捕获上限
- * @returns {{listTools: Function, callTool: Function, close: Function, exchanges: Function}}
+ * @returns {{listTools: Function, callTool: Function, captured: Function, close: Function}}
  */
 export function createUpstreamClient({
-  server = {}, credentials = [], fetchImpl, timeoutMs, captureLimitBytes = CAPTURE_LIMIT_BYTES,
+  server = {}, credentials = [], fetchImpl, timeoutMs,
 } = {}) {
   const url = validateUpstreamUrl(server?.url);
   const headers = buildCredentialHeaders(credentials);
+  // 本次注入的凭据值列表（脱敏真源，所有出口都用它；值含特殊字符 ⇒ 只按字符串字面替换）。
+  const secretValues = Object.values(headers).filter((v) => typeof v === 'string' && v !== '');
+  const credentialHeaderNames = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
   const httpFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
   if (typeof httpFetch !== 'function') {
     throw new UpstreamError(UPSTREAM_ERRORS.UNREACHABLE, '当前运行时没有可用的 fetch 实现');
@@ -311,44 +382,85 @@ export function createUpstreamClient({
   const deadlineAt = Date.now() + budget;
   const remaining = () => Math.max(1, deadlineAt - Date.now());
 
-  /** @type {Array<{url: string, method: string, status: number|null, contentType: string, requestText: string, chunks: string[], truncated?: boolean, error?: string}>} */
+  /** @type {Array<{url: string, method: string, status: number|null, contentType: string, requestText: string, chunks: string[], error?: string}>} */
   const exchanges = [];
   const pending = [];
   const controller = new AbortController();
   let timedOut = false;
   let timer = null;
 
-  const capturedFetch = async (input, init = {}) => {
-    const rawUrl = typeof input === 'string' ? input : (input?.url ?? String(input));
-    // 每跳再校一次 URL（真正发出去的地址）：非 http/https、带 userinfo 的请求一律不发。
-    validateUpstreamUrl(rawUrl);
-    const rec = {
-      url: rawUrl,
-      method: String(init?.method ?? input?.method ?? 'GET'),
-      status: null,
-      contentType: '',
-      requestText: truncateText(bodyToText(init?.body ?? input?.body), captureLimitBytes),
-      chunks: [],
-    };
-    exchanges.push(rec);
-    const signal = combineSignals(init?.signal ?? input?.signal, controller.signal);
-    let res;
-    try {
-      res = await httpFetch(input, { ...init, signal });
-    } catch (err) {
-      rec.error = truncateText(String(err?.message ?? err), 300);
-      throw err;
-    }
-    rec.status = Number(res?.status ?? 0) || null;
-    rec.contentType = res?.headers?.get?.('content-type') ?? '';
-    // 捕获响应原文：克隆后流式读（SSE 也是一样读，读满上限即停，不阻塞原流）。
+  /** 把一个 Response 的副本丢给后台完整读取（不阻塞原流、不设上限）。 */
+  const captureResponse = (res, rec) => {
     try {
       const clone = res.clone();
-      pending.push(drainClone(clone, rec, captureLimitBytes).catch(() => {}));
+      pending.push(drainClone(clone, rec));
     } catch {
       rec.chunks.push('[response body not capturable]');
     }
-    return res;
+  };
+
+  /** 逐跳重定向：返回下一跳的 `{url, init}`；不应跟随时返回 null。 */
+  const nextHop = (res, currentUrl, currentInit) => {
+    if (!REDIRECT_STATUS.has(Number(res?.status ?? 0))) return null;
+    const location = res?.headers?.get?.('location');
+    if (!location) return null;
+    const target = validateUpstreamUrl(new URL(location, currentUrl).href);
+    const from = validateUpstreamUrl(currentUrl);
+    const crossOrigin = target.origin !== from.origin;
+    const status = Number(res.status);
+    const method = String(currentInit?.method ?? 'GET').toUpperCase();
+    // 303 一律降 GET；301/302 上的 POST 也降 GET（fetch 语义）；307/308 保留方法与 body。
+    const downgrades = status === 303 || ((status === 301 || status === 302) && method === 'POST');
+    const next = { ...currentInit, headers: currentInit?.headers };
+    if (crossOrigin) next.headers = filterHeaders(currentInit?.headers, credentialHeaderNames);
+    if (downgrades) {
+      next.method = method === 'HEAD' ? 'HEAD' : 'GET';
+      delete next.body;
+      next.headers = filterHeaders(next.headers ?? currentInit?.headers, new Set(['content-type', 'content-length']));
+    }
+    return { url: target.href, init: next, crossOrigin };
+  };
+
+  const capturedFetch = async (input, init = {}) => {
+    let currentUrl = typeof input === 'string' ? input : (input?.url ?? String(input));
+    let currentInit = { ...init };
+    for (let hop = 0; ; hop += 1) {
+      // 每跳再校一次 URL（真正发出去的地址）：非 http/https、带 userinfo 的请求一律不发。
+      validateUpstreamUrl(currentUrl);
+      const rec = {
+        url: currentUrl,
+        method: String(currentInit?.method ?? 'GET'),
+        status: null,
+        contentType: '',
+        requestText: redactSecrets(bodyToText(currentInit?.body), secretValues),
+        chunks: [],
+      };
+      exchanges.push(rec);
+      const signal = combineSignals(currentInit?.signal, controller.signal);
+      let res;
+      try {
+        // `redirect: 'manual'`：重定向由本层逐跳处理（才能跨源丢凭据头 + 每跳校 URL）。
+        res = await httpFetch(currentUrl, { ...currentInit, signal, redirect: 'manual' });
+      } catch (err) {
+        rec.error = truncateText(redactSecrets(String(err?.message ?? err), secretValues), 300);
+        throw err;
+      }
+      rec.status = Number(res?.status ?? 0) || null;
+      rec.contentType = res?.headers?.get?.('content-type') ?? '';
+      // 捕获响应原文：克隆后完整读完（不截断，不设固定等待）。
+      captureResponse(res, rec);
+      const hopNext = nextHop(res, currentUrl, currentInit);
+      if (!hopNext) return res;
+      if (hop + 1 > MAX_REDIRECTS) {
+        throw new UpstreamError(
+          UPSTREAM_ERRORS.UNREACHABLE,
+          `上游重定向次数超过上限（${MAX_REDIRECTS} 跳）`,
+          { en: `upstream redirects exceed the limit of ${MAX_REDIRECTS} hops`, details: { hops: MAX_REDIRECTS } },
+        );
+      }
+      currentUrl = hopNext.url;
+      currentInit = hopNext.init;
+    }
   };
 
   const sdkClient = new Client(
@@ -358,7 +470,8 @@ export function createUpstreamClient({
   const transport = new StreamableHTTPClientTransport(url, {
     requestInit: { headers },
     fetch: capturedFetch,
-    redirectPolicy: 'same-origin',
+    // `follow` ⇒ 重定向交给 `fetch`（即我们的 `capturedFetch`）逐跳处理，SDK 不再自己跟。
+    redirectPolicy: 'follow',
   });
 
   const armDeadline = () => {
@@ -371,16 +484,14 @@ export function createUpstreamClient({
   };
 
   const collected = async () => {
-    // 给克隆流的收尾一点点时间（不等太久：流没结束时用已到手的片段），再拼文本。
-    await Promise.race([
-      Promise.allSettled(pending),
-      new Promise((resolve) => { const t = setTimeout(resolve, 50); if (typeof t.unref === 'function') t.unref(); }),
-    ]);
-    const requestText = exchanges.map((e) => e.requestText).filter((t) => t !== '').join('\n');
-    const responseText = exchanges.map((e) => {
+    // 完整等待（不设 50ms 收集窗，否则大报文的捕获会被截掉）；流被中止时保留已到手片段。
+    await Promise.allSettled(pending);
+    const requestText = redactSecrets(
+      exchanges.map((e) => e.requestText).filter((t) => t !== '').join('\n'), secretValues);
+    const responseText = redactSecrets(exchanges.map((e) => {
       const body = e.chunks.join('');
       return e.error && body === '' ? `[request failed] ${e.error}` : body;
-    }).filter((t) => t !== '').join('\n');
+    }).filter((t) => t !== '').join('\n'), secretValues);
     return { requestText, responseText, exchanges: exchanges.map((e) => ({ ...e, chunks: undefined })) };
   };
 
@@ -392,7 +503,7 @@ export function createUpstreamClient({
       const texts = await collected();
       return { result, ...texts };
     } catch (err) {
-      throw mapUpstreamError(err, { timedOut });
+      throw mapUpstreamError(err, { timedOut, secrets: secretValues });
     }
   };
 
@@ -404,6 +515,10 @@ export function createUpstreamClient({
     /** 连接 + 单次 `tools/call`。**永不重试**（副作用可能已经发生）。 */
     async callTool(name, args = {}) {
       return run(() => sdkClient.callTool({ name, arguments: args ?? {} }, { timeout: remaining() }));
+    },
+    /** 失败路径也能取到已捕获的（脱敏后）报文文本。 */
+    async captured() {
+      return collected();
     },
     /** 释放连接与定时器（不抛）。 */
     async close() {

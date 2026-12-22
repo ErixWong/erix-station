@@ -496,7 +496,9 @@ test('#964⑤b MCP 平台调用审计 details 不含 args/结果（防把调用�
   // 切片 5：旧 MCP hub（`internal.mcp_hub_call` / `capability_policy_denied`）已退役；
   // 现行拒绝审计是 MCP 平台的 `mcp_policy_denied`（写侧 mcp-platform.js `denyCall`，动作经 ACTIONS 常量引用）。
   const src = readSrc('mcp-platform.js');
-  const m = src.match(/async function denyCall\([\s\S]*?return \{ ok: false, denied: true/);
+  // 切片 6：denyCall 先构造 `denied` 对象（含 ok/denied/code/reason，审计失败时再挂 auditFailed），
+  // 末尾 `return denied;`；因此函数体截取到 `return denied;`。
+  const m = src.match(/async function denyCall\([\s\S]*?return denied;/);
   assert.ok(m, 'mcp-platform.js 里没找到 denyCall 函数体（写侧被重构？测试需同步）');
   const body = m[0];
   assert.ok(!/\bargs\b/.test(body), `mcp_policy_denied 不得含 args：${body}`);

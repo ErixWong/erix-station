@@ -24,6 +24,14 @@ export const SEARCH_RESULT_LIMIT = 20;
 export const SEARCH_LINE_CLIP_CHARS = 120;
 /** 目录段单工具 schema 的紧凑 JSON 截断宽度（`tools` 动作）。 */
 export const TOOL_SCHEMA_CLIP_CHARS = 600;
+/** 一次 `call` 交给模型的文本总字节上限（§2 Result shape：超了裁成头 12 KiB + 尾 8 KiB + 标记）。 */
+export const MCP_RESULT_MAX_BYTES = 20 * 1024;
+/** 裁剪时保留的头部字节数。 */
+export const MCP_RESULT_HEAD_BYTES = 12 * 1024;
+/** 裁剪时保留的尾部字节数（8 KiB）。 */
+export const MCP_RESULT_TAIL_BYTES = 8 * 1024;
+/** `structuredContent` 序列化后的字节上限（超过就不整段塞给模型，只给一行省略说明）。 */
+export const MCP_STRUCTURED_MAX_BYTES = 8 * 1024;
 
 /** 网关工具 schema（§5：字段名、enum、required 固定）。 */
 export const MCP_GATEWAY_SCHEMA = Object.freeze({
@@ -103,6 +111,40 @@ function normalizeServers(servers) {
   return out.sort((a, b) => (a.mark < b.mark ? -1 : a.mark > b.mark ? 1 : 0));
 }
 
+/** 字节安全地取 utf8 字符串的前 N 字节（不切坏多字节字符）。 */
+function headOfBytes(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return text;
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8');
+}
+
+/** 字节安全地取 utf8 字符串的后 N 字节（不切坏多字节字符）。 */
+function tailOfBytes(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return text;
+  let start = Math.max(0, buf.length - maxBytes);
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString('utf8');
+}
+
+/**
+ * 模型侧结果裁剪（§2 Result shape）：拼接后的文本 > 20 KiB ⇒ 头 12 KiB + 尾 8 KiB + 截断标记
+ * （按字节安全裁剪，不切坏 UTF-8；标记里写省略的字节数）。历史里仍保留完整（脱敏后）原文。
+ */
+export function clipResultText(text) {
+  const raw = typeof text === 'string' ? text : '';
+  const total = Buffer.byteLength(raw, 'utf8');
+  if (total <= MCP_RESULT_MAX_BYTES) return { text: raw, clipped: false, omittedBytes: 0 };
+  const head = headOfBytes(raw, MCP_RESULT_HEAD_BYTES);
+  const tail = tailOfBytes(raw, MCP_RESULT_TAIL_BYTES);
+  const kept = Buffer.byteLength(head, 'utf8') + Buffer.byteLength(tail, 'utf8');
+  const omittedBytes = Math.max(0, total - kept);
+  const marker = `\n…[truncated: ${omittedBytes} bytes omitted；完整原文见调用历史]…\n`;
+  return { text: `${head}${marker}${tail}`, clipped: true, omittedBytes };
+}
+
 /** 把一次 `call` 的 `result.content` 块整形为文本（非 text 块给摘要，不把二进制灌进上下文）。 */
 function shapeCallResult(result) {
   const blocks = Array.isArray(result?.content) ? result.content : [];
@@ -129,6 +171,7 @@ function shapeCallResult(result) {
     parts.push(`[${type || 'content'} omitted]`);
   }
   let content = parts.join('\n');
+  let structuredOmitted = 0;
   if (result?.structuredContent !== undefined && result.structuredContent !== null) {
     let dump;
     try {
@@ -136,12 +179,27 @@ function shapeCallResult(result) {
     } catch {
       dump = String(result.structuredContent);
     }
-    content = content === ''
-      ? `structuredContent: ${dump}`
-      : `${content}\nstructuredContent: ${dump}`;
+    const dumpBytes = Buffer.byteLength(dump, 'utf8');
+    if (dumpBytes > MCP_STRUCTURED_MAX_BYTES) {
+      // 不整段塞给模型：只给一行省略说明（完整内容在调用历史里）。
+      structuredOmitted = dumpBytes;
+      const note = `structuredContent: [omitted ${dumpBytes} bytes；完整内容见调用历史]`;
+      content = content === '' ? note : `${content}\n${note}`;
+    } else {
+      content = content === ''
+        ? `structuredContent: ${dump}`
+        : `${content}\nstructuredContent: ${dump}`;
+    }
   }
   if (content === '' && blocks.length === 0) content = '（上游返回空内容）';
-  return { content, isError: result?.isError === true };
+  const clipped = clipResultText(content);
+  return {
+    content: clipped.text,
+    isError: result?.isError === true,
+    clipped: clipped.clipped,
+    omittedBytes: clipped.omittedBytes,
+    structuredOmitted,
+  };
 }
 
 /**
@@ -287,6 +345,8 @@ export function createMcpPlatformTool({ servers = [], callPlatform, log = null }
           scenario,
           tool,
           ...(shaped.isError ? { isError: true } : {}),
+          ...(shaped.clipped ? { truncated: true, omitted_bytes: shaped.omittedBytes } : {}),
+          ...(shaped.structuredOmitted > 0 ? { structured_omitted_bytes: shaped.structuredOmitted } : {}),
         },
       };
     }
