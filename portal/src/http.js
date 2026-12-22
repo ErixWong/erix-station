@@ -5769,7 +5769,7 @@ const EMAIL_CODE_TEMPLATES = {
  *
  * 单语（issue #1031 第 1 片**推翻** 2026-11-10 的「验证码邮件请使用双语」）：一封只写一种语言。
  * 取哪一种由调用方用 `resolveMailLocale({ userLocale: 账号.locale, req })` 决定——账号设过就以账号为准
- * （跨设备一致），没设过才谈判 `Accept-Language` / `locale` cookie，最终落回 `DEFAULT_LOCALE`。
+ * （跨设备一致）；读不到/空值时才谈判 `Accept-Language` / `locale` cookie，最终落回 `DEFAULT_LOCALE`（0058 起列 NOT NULL，库里不再有 NULL）。
  * 表里没有的 locale 一律落回 `DEFAULT_LOCALE`（不抛、不发双语）。
  * 有效期分钟数从 `ttlSeconds` 现算（`EMAIL_CODE_TTL_SECONDS` 可覆盖），**不写死 10**。
  * @param {string} code 明文验证码（只出现在返回的字符串里）

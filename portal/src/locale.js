@@ -148,7 +148,7 @@ export function resolveRequestLocale(req) {
  * 命令行、手机上登录都该收到同一种语言的信；而请求头只是「这一次的连接恰好说什么语言」，
  * 换台设备就变，拿它决定长期投递语言会造成同一人今天中文明天英文。因此：
  *   ① `userLocale` 是受支持的值（`normalizeLocale` 认得）⇒ 直接返回，**完全不看 req**；
- *   ② `userLocale` 是 `null`/`undefined`/空白串 = 「从没设过」⇒ 退化成一次请求谈判
+ *   ② `userLocale` 是 `null`/`undefined`/空白串（0058 起列 NOT NULL，正常不会有；读不到/脏值才走这里）⇒ 退化成一次请求谈判
  *     （`Cookie: locale` → `Accept-Language` → `DEFAULT_LOCALE`），即 `resolveRequestLocale(req)`；
  *     `req` 缺省（后台任务/脚本触发）时该函数自己落回 `zh-CN`；
  *   ③ **非空但不支持的值**（`fr` 这类脏值）⇒ `DEFAULT_LOCALE`，**不**拿请求顶替。
@@ -165,8 +165,8 @@ export function resolveRequestLocale(req) {
 export function resolveMailLocale({ userLocale = null, req = null } = {}) {
   const explicit = normalizeLocale(userLocale);
   if (explicit !== null) return explicit;
-  // 评审返修：**只有「从没设过」才谈判请求**。非空但不支持的值（`fr` 这类脏值）是「设错了」
-  // 而不是「没设过」——拿请求头顶替等于把数据损坏包装成用户偏好（见上方 ③）。
+  // 评审返修：**只有空值（读不到）才谈判请求**。非空但不支持的值（`fr` 这类脏值）是「设错了」
+  // 而不是「读不到」——拿请求头顶替等于把数据损坏包装成用户偏好（见上方 ③）。
   const raw = typeof userLocale === 'string' ? userLocale.trim() : userLocale;
   if (raw === null || raw === undefined || raw === '') return resolveRequestLocale(req);
   return DEFAULT_LOCALE;
