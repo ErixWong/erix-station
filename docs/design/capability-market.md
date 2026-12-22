@@ -6,9 +6,11 @@
 > and turns "how the model knows this thing exists" into a deterministic host-side injection**. The admin console owns publish/retire; the workbench owns browse/install/enable.
 > ⚠ **Since #946 the landing point has changed**: skills are no longer laid down in `~/.erix/skills/`, but in a platform-held content-hash snapshot (the old directory keeps read compatibility only,
 > and the loader no longer sees it) — for snapshots / pointers / rollback see `skill-snapshot.md`.
-> ⚠ **The MCP consumer has shipped** (#946 phases 2a–3d, `2026-11-30`): `kind='mcp'` is no longer 409; in-run stdio / remote
-> HTTP / **platform-side shared hub (form ③)** — all three can be installed and run; the protocol contract, the platform credential file, the authorization criteria, and the metric definitions are in
-> [`mcp-integration.md`](mcp-integration.md), in its opening "current status" (「现状」) section. This page covers only the "package" concept and the general market contract.
+> ⚠ **The legacy MCP consumer has been retired** (issue #1237 slice 5, migration `0065-retire-legacy-mcp.sql`): `kind='mcp'` entries,
+> the in-run stdio / remote HTTP transports and the platform-side shared hub (form ③) are gone, and `kind:'mcp'` is `409 capability_kind_unsupported`
+> again. The old contract [`mcp-integration.md`](mcp-integration.md) is kept as a superseded historical record only; MCP now lives in the
+> platform — [`mcp-platform.md`](mcp-platform.md) (admin surface portal.md §4.26, internal endpoints §4.18-3).
+> This page covers only the "package" concept and the general market contract.
 >
 > Look at the three mechanism layers separately (design discussion 2026-11-16):
 > - **L1 landing plane**: package directory + scripts + dependencies ⇒ written once by the platform, owner `erix`(1000):1000

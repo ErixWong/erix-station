@@ -2489,14 +2489,8 @@ export const zhCN = {
         mcp_tools_refreshed: '刷新 MCP 工具清单',
         mcp_credential_set: '设置 MCP 凭据',
         mcp_credential_cleared: '清除 MCP 凭据',
-        mcp_credential_rotated: '轮换 MCP 凭据',
-        mcp_credential_revoked: '吊销 MCP 凭据',
         mcp_grant_updated: '更新 MCP 授权',
         mcp_logs_cleared: '清理 MCP 调用历史',
-      },
-      internal: {
-        mcp_servers_resolved: '解析 MCP 服务器清单',
-        mcp_hub_call: 'MCP 工具调用',
       },
       mcp_policy_denied: 'MCP 策略拒绝调用',
       auth: {

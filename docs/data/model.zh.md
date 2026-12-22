@@ -901,9 +901,16 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 **标题的语言（#850）**：`title_key`/`title_params` 由**读侧按读者当前语言渲染**（`portal/frontend/src/components/MacroBell.vue`，
 键未登记则退回 `title`）；两列在 API 响应里**可选出现**（缺席就不带该键，不给 `null` 壳）⇒ 存量行为逐字不变。契约补记 ⇒ `docs/api/portal.md` §4.23。
 
-### 1.41 `capability_items` — 能力市场条目（skill / mcp）（issue #595，migration 0039）
+### 1.41 `capability_items` — 能力市场条目（skill / ~~mcp~~）（issue #595，migration 0039）
 
 **用途**：能力市场目录主表，一条 = 一个 skill / mcp 能力。
+
+> **`kind='mcp'` 的现状（issue #1237 切片 5，迁移 `0065-retire-legacy-mcp.sql`）：已退役。** 旧 MCP 通道整体没了——
+> `0065` 跑 `DELETE FROM capability_items WHERE kind = 'mcp'`，级联清掉 `capability_params` / `capability_param_values` /
+> `capability_files` / `fde_capability_installs`（不可逆，只能从备份恢复）。基线 DDL 里的 `CHECK (kind IN ('skill','mcp'))`
+> **一字未改**（冻结件），但 API 只会写 `skill`：`kind:'mcp'` 新建是 `409 capability_kind_unsupported`、更新是
+> `400 validation_failed`（portal.md §4.18）。**剩下的唯一消费者是技能市场（`kind='skill'`）。**
+> MCP 的定义现在住在平台表里（§1.52）。
 
 **列定义**：
 
@@ -928,7 +935,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 | `published_at` / `retired_at` | `timestamptz` | 可空 | 上架 / 退役时刻 |
 | `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建 / 更时刻 |
 
-**值域 / 状态机**：`kind ∈ {skill, mcp}`；`state` 三值 `draft → published → retired`（转换由应用层执行）。
+**值域 / 状态机**：冻结 DDL 里 `kind ∈ {skill, mcp}`——**实际上只剩 `skill`**（`mcp` 行已被 `0065` 删掉，portal.md §4.18）；`state` 三值 `draft → published → retired`（转换由应用层执行）。
 
 **谁写谁读**：写 = `portal/src/market.js`；读 = `portal/src/http.js`（市场列表 / 详情路由）。
 
@@ -974,9 +981,13 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 **谁写谁读**：写 = `portal/src/market.js`；读 = `market.js`（列已装 / 装填注入）。
 
-### 1.44 `capability_params` — 能力的参数槽声明（issue #608，migration 0040）
+### 1.44 `capability_params` — 能力的参数槽声明（issue #608，migration 0040；**切片 5 起只服务技能市场**）
 
 **用途**：一个能力声明它需要哪些注入参数（配置 / 密钥）及注入位置。
+
+> ⚠ **今天的范围（issue #1237 切片 5）**：只剩下 `kind='skill'` 条目，而 `validateSlots` 只允许它们 `inject='context'`——
+> `env` / `header` 目标与 `secret` 槽只属于旧的 `kind='mcp'` 条目（它们的行已被 `0065-retire-legacy-mcp.sql` 删除）。
+> 下面的 CHECK 约束是冻结 DDL，一字未改。
 
 **列定义**：
 
@@ -996,9 +1007,12 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 **谁写谁读**：写 = `portal/src/market.js`；读 = `portal/src/secrets.js`（注入装配）。
 
-### 1.45 `capability_param_values` — 参数槽的实际取值（issue #608，migration 0040/0042）
+### 1.45 `capability_param_values` — 参数槽的实际取值（issue #608，migration 0040/0042；**切片 5 起只服务技能市场**）
 
 **用途**：参数槽在某作用域（全局或某 FDE）的实际值。⚠ **最终列是 `value_plain` 明文**；`value_encrypted` 已由 `0042` 删除，**没有密文列**。
+
+> ⚠ **今天的范围（issue #1237 切片 5）**：MCP 平台的凭据是另一张表（`mcp_server_credentials`，§1.52）；
+> 旧 `kind='mcp'` 条目的行已由 `0065-retire-legacy-mcp.sql` 级联删除。留在这里的都是技能条目的值。
 
 **列定义**（0040 建、0042 改后的最终形态）：
 
@@ -1147,7 +1161,11 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 `users.role_id` 引用 `roles (id)`（`NOT NULL`）；`mcp_role_grants.role_id` 引用它并 `ON DELETE CASCADE`。
 产生方：`admin.js` 的角色 CRUD（`createRole` / `updateRole` / `deleteRole`，审计 `admin.role_created` / `admin.role_updated` / `admin.role_deleted`）。消费方：全部 admin 闸门（`roles.is_admin`）与用户身上的单角色指派（`users.role_id`）。仍被用户引用的角色删不掉 ⇒ `409 role_in_use`；删掉最后一个 `is_admin` 角色 ⇒ `409 last_admin`。
 
-### 1.52 MCP 平台四张表（issue #1237 切片 1，迁移 `0064`；**切片 1 只建表，尚无业务逻辑**）
+### 1.52 MCP 平台四张表（issue #1237 切片 1–5，迁移 `0064`）
+
+> **落地状态**：切片 1（`0064`）建表；切片 2a-1 / 2a-2 / 4 落业务逻辑（`portal/src/mcp-platform.js`，portal.md §4.26 + §4.18-3）；
+> 切片 5 退役旧 MCP 通道（`0065-retire-legacy-mcp.sql` —— **纯数据**迁移：删 `kind='mcp'` 的 `capability_items` 行，
+> 不碰下面任何一张表）。`mcp_call_logs` 的保留期是后台职责（`purgeOldLogs`，由小时级 reaper 槽位驱动），不是 schema 变更。
 
 | 表 | 语义 |
 |---|---|

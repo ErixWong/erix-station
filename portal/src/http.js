@@ -61,12 +61,8 @@ import * as macroRoutes from './macro-routes.js'; // #526：宏平台 HTTP 业�
 import { MacroError } from './macros.js'; // #526：宏域错误载体（httpStatus 自带在错误上，一处映射）
 import * as coachRoutes from './coach-routes.js'; // coach S3（工单 §5）：进度教练三端点的 HTTP 业务层（本文件只「匹配+鉴权+转发」，零 SQL）
 import * as market from './market.js'; // #595：能力市场（校验/安装面），本文件只做「匹配+鉴权+转发+审计」
-import * as mcpHubLib from './mcp-hub.js'; // #946 形态③ hub：平台侧 stdio MCP 进程池（本文件只做鉴权+审计+转发）
-import * as mcpCreds from './mcp-credentials.js'; // #946 阶段 3a：平台常驻条目的凭据管理面（只回是否已配、永不回读值）
 import * as mcpPlatform from './mcp-platform.js'; // #1237 切片 2a-1：MCP 平台后端核心（服务器/凭据/授权矩阵/调用历史）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
-// #946 3c：能力调用的进程内计数器（只计数，不往本文件加形状；读数经 `system-metrics.js` 的 `capabilities` 字段下发）
-import { incCapabilityCall, incPolicyDenied } from './capability-metrics.js';
 // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）。
 // #1031 第 1 片：`resolveMailLocale`（发信只发单语：账号 locale 优先，NULL 才谈判请求）+ `DEFAULT_LOCALE`（模板表落回键）。
 import { DEFAULT_LOCALE, resolveMailLocale, resolveRequestLocale } from './locale.js';
@@ -932,8 +928,6 @@ export function partialBufferHealth(buffer = partialOutputs) {
 export function createServer({
   pool, config, log = console, docker = null, llmGateway = null, mailerProvider = null,
   tlsConnect = null, tlsRoutePath = '/proc/net/route',
-  // #946 2a：MCP hub 的注入点（生产不传 ⇒ 首次调用时按 `ctx.pool` 懒造单例；单测传一个指到临时凭据目录的池）。
-  mcpHub = null,
 }) {
   const loginLimiter = createRateLimiter(config.loginRateLimit);
   // #1220 片 1：preflight（identifier-first 预检）限流。两把键共用同一把闸、阈值同 `loginRateLimit`：
@@ -1108,8 +1102,6 @@ export function createServer({
     // #456：最近一次**真机校验**结果（内存态，单实例）。GET 只回缓存，绝不主动连（那是 verify 端点的事）。
     // 上传/回滚成功后会被重置成 `unknown`——旧结果对应的是上一张证书，留着就是撒谎。
     tlsLive: { status: 'unknown', checkedAt: null },
-    // #946 2a：MCP hub 进程池（`null` ⇒ 首次 hub 调用时按本 ctx 的 pool 懒造）。
-    mcpHub,
     llmGateway: llmGateway ?? createLlmGatewayClient({
       adminUrl: config.llmGatewayAdminUrl ?? 'http://station-litellm:4000',
       masterKey: config.llmGatewayMasterKey ?? '',
@@ -1227,12 +1219,6 @@ export function createServer({
       if (err instanceof secrets.SecretError) {
         // #608：槽值面的错误（空串 / 超长 / 未声明）有自己的 code 集合，别混进 validation_failed。
         sendJson(res, err.httpStatus ?? 400, errorBody(err.code, pickMessage(err, locale), false, err.details));
-        return;
-      }
-      if (err instanceof mcpCreds.McpCredentialError) {
-        // #946 阶段 3a：平台凭据管理面的错误（slug/slot 防穿越、value 长度）⇒ httpStatus+code 自带，
-        // 一律映 `validation_failed`（零新错误码，口径同 platform-prompts）；details 只有字段名/长度，**不含值**。
-        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
       if (err instanceof market.MarketError) {
@@ -2150,24 +2136,6 @@ async function handleAdminApi(req, res, ctx, url) {
   const { pathname } = url;
   const session = await requireAdmin(req, ctx); // 所有 /api/admin/* 端点统一先鉴权
 
-  // issue #981 ②/⑦：凭据轮换/撤销、条目配置更新后**立即**失效该 slug 的常驻 MCP 进程。
-  // hub 解析口径与 `/api/internal/mcp/tools/call` 那处一致（`ctx.mcpHub` 注入优先，否则共享单例）。
-  // ⚠ 必须定义在**本函数最前面**：下面的 market 条目 PUT 在凭据面之前就会用到它，
-  // 而 `const` 有 TDZ ⇒ 放到后面会让那条路 ReferenceError（不是「未定义」，是「还没初始化」）。
-  const invalidateMcpSlug = async (slug, why) => {
-    try {
-      const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({
-        pool: ctx.pool,
-        log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`),
-      });
-      await hub.invalidate(slug, { why });
-    } catch (err) {
-      // 评审必修④：**凭据/条目已经写成功了**，失效失败不能把 200 变成 500（客户端会以为没写进去、
-      // 重试写一次）。这里只记 warn（不含凭据值），降级事实留给管理面 health 看。
-      ctx.log?.warn?.(`[mcp-hub] invalidate 失败 slug=${slug} why=${why}：${String(err?.message ?? err)}`);
-    }
-  };
-
   // ---- issue #586：「关于」面板（平台自述的版本三格）------------------------------------
   // **只读、零副作用、零新错误码**：读镜像里烘的 build-info.json（前两格）+ `containers.agent_version`
   // （第三格，派生副本）。存在的理由就是本单的事故：三个版本号此前**只在人脑里分开**，
@@ -2514,7 +2482,7 @@ async function handleAdminApi(req, res, ctx, url) {
   // 错误由 `McpPlatformError` 自带 `httpStatus` / `code` / `details`，本文件只做「匹配 + 转发」。
   // ⚠ 路由顺序：**长路径在前**（`/servers/:id/logs/clear` → `/servers/:id/credentials[/:slot]` →
   // `/servers/:id/enabled` → `/servers/:id`）。正则都锚定 `$` 不会真撞，但排长→短能让后来加路由的人
-  // 不用先证明「不会撞」。旧 `/api/admin/mcp/credentials`（能力条目平台凭据，§4.18-2b）**暂留**，路径不重叠。
+  // 不用先证明「不会撞」。旧的 `/api/admin/mcp/credentials`（能力条目平台凭据）已在切片 5 随旧通道一并退役。
   if (pathname === '/api/admin/mcp/servers') {
     if (req.method === 'GET') return sendJson(res, 200, await mcpPlatform.listServers(ctx.pool));
     if (req.method === 'POST') {
@@ -3297,10 +3265,6 @@ async function handleAdminApi(req, res, ctx, url) {
       requireJson(req);
       const body = await readJsonBody(req, market.BUNDLE_MAX_BODY_BYTES);
       const item = await market.updateItem({ pool: ctx.pool, actorId: session.user.id, itemId, fields: body });
-      // issue #981 ⑦：mcp 条目的 manifest/命令/参数变了 ⇒ 已启动的进程还按旧 spec 跑，必须失效。
-      // 评审必修③：失效是「安全方向」的收尾（不能让旧凭据/旧 spec 的进程继续跑），**必须排在写审计之前**：
-      // 审计抛错不能短路失效，否则账已成功、进程还是旧的。
-      if (item.kind === 'mcp') await invalidateMcpSlug(item.slug, '条目配置已更新');
       await auth.audit(ctx.pool, {
         actorId: session.user.id,
         action: 'admin.capability_updated',
@@ -3310,44 +3274,6 @@ async function handleAdminApi(req, res, ctx, url) {
         details: { id: item.id, version: item.version, has_bundle: body?.bundle != null },
       });
       return sendJson(res, 200, { item });
-    }
-    throw methodNotAllowed();
-  }
-
-  // ---- #946 阶段 3a：平台常驻 MCP 条目的凭据管理面（**只回是否已配、永不回读值**）。
-  // 鉴权：本层入口已统一过 `requireAdmin`。credsDir：`ctx.config.mcpCredsDir` > `resolveCredsDir`（env/默认）。
-  // 防路径穿越与写盘都在 `mcp-credentials.js`（判据必须与 CLI/脚本同一条路，不能只长在 HTTP 上）。
-  if (pathname === '/api/admin/mcp/credentials' && req.method === 'GET') {
-    return sendJson(res, 200, await mcpCreds.listPlatformCredentials({
-      pool: ctx.pool, credsDir: ctx.config?.mcpCredsDir ?? null,
-    }));
-  }
-  const adminMcpCredMatch = pathname.match(/^\/api\/admin\/mcp\/credentials\/([^/]+)\/([^/]+)$/);
-  if (adminMcpCredMatch) {
-    // audit: 委托 — mcp-credentials.js rotate/revoke 记 admin.mcp_credential_rotated/revoked。
-    let slug;
-    let slot;
-    try { slug = decodeURIComponent(adminMcpCredMatch[1]); slot = decodeURIComponent(adminMcpCredMatch[2]); }
-    catch { throw new HttpError(400, 'validation_failed', 'slug/slot 编码非法', { en: 'invalid slug/slot encoding' }); }
-    if (req.method === 'PUT') {
-      // audit: 委托 — mcpCreds.putPlatformCredential（mcp-credentials.js）事务内记 admin.mcp_credential_rotated。
-      requireJson(req);
-      const body = await readJsonBody(req);
-      const out = await mcpCreds.putPlatformCredential({
-        slug, slot, value: body?.value, pool: ctx.pool, actorId: session.user.id,
-        credsDir: ctx.config?.mcpCredsDir ?? null,
-      });
-      await invalidateMcpSlug(slug, '凭据已轮换');   // issue #981 ②：轮换立即失效旧进程
-      return sendJson(res, 200, out);   // {ok:true,set:true}，**不含值**
-    }
-    if (req.method === 'DELETE') {
-      // audit: 委托 — mcpCreds.deletePlatformCredential（mcp-credentials.js）事务内记 admin.mcp_credential_revoked。
-      const out = await mcpCreds.deletePlatformCredential({
-        slug, slot, pool: ctx.pool, actorId: session.user.id,
-        credsDir: ctx.config?.mcpCredsDir ?? null,
-      });
-      await invalidateMcpSlug(slug, '凭据已撤销');   // issue #981 ②：撤销立即失效旧进程
-      return sendJson(res, 200, out);   // {ok:true,set:false}
     }
     throw methodNotAllowed();
   }
@@ -7497,35 +7423,6 @@ function claimTokenHeader(req) {
   return (req.headers['x-claim-token'] || '').trim();
 }
 
-/**
- * #946 2b 必修①的 `tools_cache` 惰性补齐 + 复审必修B：**绝不占调用路径的超时预算**。
- *
- * 为何要单独成函数并且不 await：agentd 那条 `tools/call` 请求的超时（最长 300s）是和**真实调用**
- * 共享的——如果在端点里 `await listTools()`，慢启动/慢 `tools/list` 会先把预算耗光，真正的
- * `tools/call` 可能还没跑完就被断开。所以：
- *   ① 触发判据不变（授权通过 且 缓存为空，仍是 `toolsCacheIsEmpty` 那一条 SQL）；
- *   ② 端点里 `void backfillToolsCache(...)`，**不 await**，且放在 `callTool` 返回之后；
- *   ③ 失败只记 warn（不带凭据、不影响本次调用结果），本函数自己吃掉异常、永不 reject。
- */
-async function backfillToolsCache({ hub, pool, slug, log } = {}) {
-  try {
-    if (typeof hub?.listTools !== 'function') return;
-    // issue #981 ⑤：代号要在**慢操作之前**读——`listTools` 可能几秒，这期间别的副本/请求
-    // 可能已经写入了更新的结果；写的时候拿这个代号当 CAS 谓词，落空就放弃（先提交的赢）。
-    const st = await market.readToolsCacheState({ pool, slug });
-    if (!st.exists || !st.empty) return;
-    const { tools } = await hub.listTools({ slug });
-    if (Array.isArray(tools) && tools.length > 0) {
-      const out = await market.recordToolsCache({ pool, slug, tools, expectedGen: st.gen });
-      if (out.written === false) {
-        log?.debug?.(`[mcp-hub] tools_cache 回填落空（代号已变，放弃写）：${slug}`);
-      }
-    }
-  } catch (err) {
-    log?.warn?.(`[mcp-hub] tools_cache 惰性补齐失败（忽略，不影响本次调用）：${slug}: ${String(err?.code ?? '')} ${String(err?.message ?? err)}`);
-  }
-}
-
 async function handleInternal(req, res, ctx, url) {
   const { pathname } = url;
   const identity = await internal.authenticateContainer(ctx.pool, bearerToken(req));
@@ -7630,101 +7527,6 @@ async function handleInternal(req, res, ctx, url) {
     return sendJson(res, 200, { ok: true, result: out.result });
   }
 
-  // #946 阶段 2a、形态③ hub：FDE 容器把**一次** `tools/call` 交给平台代打。
-  // 为什么要有这个东西：私网 MCP server 的凭据**不下发**（形态② 是把值注进容器 env），
-  // 而拿到凭据就等于拿到“能直连那堆内网”的能力——而“不直连私网”正是要保的边界。
-  // 所以这里只给三样：入口（本端点）、卡尺（下面三条授权判据）、账（两条审计）。
-  if (pathname === '/api/internal/mcp/hub/call') {
-    if (req.method !== 'POST') throw methodNotAllowed();
-    requireJson(req);
-    const body = await readJsonBody(req);
-    const slug = typeof body?.slug === 'string' ? body.slug : '';
-    const tool = typeof body?.tool === 'string' ? body.tool : '';
-    if (!market.SKILL_SLUG_RE.test(slug)) {
-      throw new HttpError(400, 'validation_failed', 'slug 不合法', { en: 'invalid slug', details: { field: 'slug', slug } });
-    }
-    if (tool === '') {
-      throw new HttpError(400, 'validation_failed', '缺少 tool', { en: 'tool is required', details: { field: 'tool' } });
-    }
-    // 容器身份 ⇒ FDE（与 `/api/internal/mcp/servers` 同一口径：`fde_name` 在 `container` 上，**不在** `user` 上）。
-    const fde = { id: user.id, name: container?.fde_name };
-    const t0 = Date.now();
-    const duration = () => Date.now() - t0;
-    // 授权判据（三条全成立才放行）：该 FDE 对 item 有安装行且 `enabled = true`
-    // + `capability_items.state = 'published'` + `kind = 'mcp'`。
-    const verdict = fde.name
-      ? await mcpHubLib.authorizeMcpCall({ pool: ctx.pool, fdeId: fde.id, slug })
-      : { allowed: false, reason: mcpHubLib.DENY_REASONS.IDENTITY_MISSING, slug };
-    if (!verdict.allowed) {
-      // 拒绝 ⇒ **零上游请求**：直接 return，一行也没碰 hub（不 spawn、不发帧）。
-      // 审计只记 fde/slug/tool/reason——**不记 args**（参数体里可能带用户数据，而审计是长期留存面）。
-      // #946 3c 计数：只记「哪个面、哪一类拒绝」——⚠ **绝不**把 `fde` / `fde_id` / `slug` 放进计数器键：
-      // 新增一台 FDE 或多一个条目就会多出一条序列（基数爆炸），而这两个字段本身就是业务身份，
-      // 顺着读数面会漏给看数的人（身份泄露）；它们已经由上面的审计在记，指标不需要再记一遍。
-      incPolicyDenied({ surface: 'hub', kind: 'mcp', reason: verdict.reason });
-      await auth.audit(ctx.pool, {
-        actorId: null,
-        action: 'capability_policy_denied',
-        target: `fde:${fde.name ?? 'unknown'}`,
-        details: { fde: fde.name ?? null, slug, tool, reason: verdict.reason },
-      }).catch(() => {});
-      return sendJson(res, 403, { ok: false, error: { code: 'capability_policy_denied', reason: verdict.reason } });
-    }
-    const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({ pool: ctx.pool, log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`) });
-    try {
-      // 评审 `cp-2611300321-e7hq23` 记录在案那条：把 `callTool` 单独包起来，
-      // 这样**后续的补齐/审计/响应**抛错时不会再记一次 `error`（否则一次成功调用会同时
-      // 落进 `ok` 与 `error` 两个桶）。计数器只表示「hub 调用本身的结果」。
-      let result;
-      try {
-        result = await hub.callTool({ slug, tool, args: body?.args ?? {} });
-      } catch (hubErr) {
-        const code = String(hubErr?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
-        incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: code });
-        throw hubErr;
-      }
-      // #946 3c 计数：同样**只按 outcome 记一笔**，`slug` / `fde` 不进键（基数 + 身份泄露，理由见上面拒绝分支的注释）。
-      incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'ok' });
-      // #946 2b 必修① + 复审必修B：惰性补齐（仅授权通过且缓存为空时真正干活）**不 await**，
-      // 并且放在 `callTool` 返回之后才触发 ⇒ 慢 `tools/list` 只能自己进后台，绝不延长本次请求。
-      void backfillToolsCache({ hub, pool: ctx.pool, slug, log: ctx.log }).catch(() => {});
-      // 成功审计同样**不记 args、不记结果正文**（只记形状：谁、哪个 server、哪个工具、成不成、多久）。
-      await auth.audit(ctx.pool, {
-        actorId: null,
-        action: 'internal.mcp_hub_call',
-        target: `fde:${fde.name}`,
-        details: { fde: fde.name, slug, tool, outcome: 'ok', durationMs: duration() },
-      }).catch(() => {});
-      res.setHeader('cache-control', 'no-store');
-      return sendJson(res, 200, { ok: true, result });
-    } catch (err) {
-      const code = String(err?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
-      // `code` 来自 MCP hub 响应、可以是任意串：只认自有属性，不能让 `'constructor'` 这类名把
-      // HTTP 状态变成一个函数（见 `dict.js#ownValue`）；表外的错误码照旧落回 502。
-      const status = ownValue(mcpHubLib.HTTP_STATUS_FOR_HUB_ERROR, code, 502);
-      // （错误计数已在内层 `callTool` 的 try/catch 里记过 ⇒ 这里不再记，避免双计）
-      await auth.audit(ctx.pool, {
-        actorId: null,
-        action: 'internal.mcp_hub_call',
-        target: `fde:${fde.name}`,
-        details: { fde: fde.name, slug, tool, outcome: 'error', durationMs: duration(), code },
-      }).catch(() => {});
-      // 响应只给**错误码**：`err.message` 可能带 stderr 尾巴，不往外递（脱敏已兼一道，但不依赖它）。
-      res.setHeader('cache-control', 'no-store');
-      return sendJson(res, status, { ok: false, error: { code } });
-    }
-  }
-  if (pathname === '/api/internal/mcp/tools-cache') {
-    if (req.method !== 'POST') throw methodNotAllowed();
-    requireJson(req);
-    const body = await readJsonBody(req);
-    const slug = typeof body?.slug === 'string' ? body.slug : '';
-    if (!market.SKILL_SLUG_RE.test(slug)) {
-      throw new HttpError(400, 'validation_failed', 'slug 不合法', { en: 'invalid slug', details: { field: 'slug', slug } });
-    }
-    const out = await market.recordToolsCache({ pool: ctx.pool, slug, tools: body?.tools ?? [] });
-    return sendJson(res, 200, out);
-  }
   if (pathname === '/api/internal/heartbeat') {
     if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);

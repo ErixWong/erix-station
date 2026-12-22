@@ -313,16 +313,6 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '删 FDE git 凭据是安全信号（high）；只记 host + 是否真删。', labelKey: 'audit.action.admin.git_credential_deleted',
     fields: Object.freeze(['fde_name', 'host', 'deleted']),
   }),
-  Object.freeze({
-    action: 'admin.mcp_credential_rotated', namespace: 'admin', severity: 'high',
-    readAudit: 'not_required', why: '轮转 MCP 凭据是安全信号（high）；target=capability:slug，值不入账只记 slot。', labelKey: 'audit.action.admin.mcp_credential_rotated',
-    fields: Object.freeze(['slot', 'set']),
-  }),
-  Object.freeze({
-    action: 'admin.mcp_credential_revoked', namespace: 'admin', severity: 'high',
-    readAudit: 'not_required', why: '吊销 MCP 凭据是安全信号（high）；只记 slot + set=false。', labelKey: 'audit.action.admin.mcp_credential_revoked',
-    fields: Object.freeze(['slot', 'set']),
-  }),
   // ── MCP 平台配置面（issue #1237 切片 2a-1；`portal/src/mcp-platform.js` 写侧同事务记账）。
   // 值面红线（设计契约 §7）：凭据值/URL 全文/查询串永不入 details，只记字段名、槽名与主机名。
   Object.freeze({
@@ -613,25 +603,10 @@ export const AUDIT_ACTIONS = Object.freeze([
     fields: Object.freeze(['fde', 'network', 'subnet', 'status', 'docker_message']),
   }),
 
-  // ── internal 命名空间：MCP hub 解析 / 调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
-  Object.freeze({
-    action: 'internal.mcp_servers_resolved', namespace: 'internal', severity: 'normal',
-    readAudit: 'not_required', why: '解析 FDE 可用 MCP server 的运行面事件；只记 server/slot 名与缺失项。', labelKey: 'audit.action.internal.mcp_servers_resolved',
-    fields: Object.freeze(['servers', 'slots', 'missing']),
-  }),
-  Object.freeze({
-    action: 'internal.mcp_hub_call', namespace: 'internal', severity: 'normal',
-    readAudit: 'not_required', why: 'MCP hub 工具调用留痕；只记形状（谁/哪个 server/工具/成不成/多久），不记 args。', labelKey: 'audit.action.internal.mcp_hub_call',
-    // `code` 仅错误分支出现（成功形状无此键）。
-    fields: Object.freeze(['fde', 'slug', 'tool', 'outcome', 'durationMs', 'code']),
-  }),
-  // ⚠ 无点号前缀的动作名：历史遗留（`capability_policy_denied`），namespace 归 `internal`（hub 面的策略执行）。
-  Object.freeze({
-    action: 'capability_policy_denied', namespace: 'internal', severity: 'normal',
-    readAudit: 'not_required', why: '能力策略拒绝的 403 留痕；只记 fde/slug/tool/reason，不记 args。', labelKey: 'audit.action.capability_policy_denied',
-    fields: Object.freeze(['fde', 'slug', 'tool', 'reason']),
-  }),
-  // issue #1237 切片 2a-2：MCP 平台策略拒绝（internal 调用面；裸名同 capability_policy_denied，归 internal）。
+  // ── internal 命名空间：MCP 平台调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
+  // 旧 MCP hub 的 `internal.mcp_servers_resolved` / `internal.mcp_hub_call` 已随切片 5 退役删除。
+  // 旧 MCP hub 的 `capability_policy_denied`（无点号裸名）也已随切片 5 退役删除。
+  // issue #1237 切片 2a-2：MCP 平台策略拒绝（internal 调用面）。
   // ⚠ 只记 `{fde, mark, tool, reason}`——**绝不记 args**（参数体可能带用户数据，而审计是长期留存面）。
   Object.freeze({
     action: 'mcp_policy_denied', namespace: 'internal', severity: 'normal',

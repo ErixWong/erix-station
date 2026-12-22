@@ -901,9 +901,16 @@ Indexes: `(user_id, created_at DESC)` (the main pagination path) + a partial `(u
 **The language of the title (#850)**: `title_key`/`title_params` are **rendered on the read side in the reader's current language** (`portal/frontend/src/components/MacroBell.vue`,
 and if a key is not registered it falls back to `title`); the two columns **may appear optionally** in the API response (when absent the key is simply not carried, no `null` shell) ⇒ existing behavior stays verbatim unchanged. Contract addendum ⇒ `docs/api/portal.md` §4.23.
 
-### 1.41 `capability_items` — capability marketplace entries (skill / mcp) (issue #595, migration 0039)
+### 1.41 `capability_items` — capability marketplace entries (skill / ~~mcp~~) (issue #595, migration 0039)
 
 **Purpose**: the capability marketplace catalog's main table, one row = one skill / mcp capability.
+
+> **Status of `kind='mcp'` (issue #1237 slice 5, migration `0065-retire-legacy-mcp.sql`): retired.** The legacy MCP channel is gone —
+> `0065` runs `DELETE FROM capability_items WHERE kind = 'mcp'`, which cascades to `capability_params`, `capability_param_values`,
+> `capability_files` and `fde_capability_installs` (irreversible; roll back from backup only). The `CHECK (kind IN ('skill','mcp'))`
+> in the baseline DDL is **untouched** (frozen artifact), but the API only ever writes `skill`: `kind:'mcp'` is `409 capability_kind_unsupported`
+> on create and `400 validation_failed` on update (portal.md §4.18). **The skill market (`kind='skill'`) is the only consumer left.**
+> The MCP definition now lives in the platform tables (§1.52).
 
 **Column definitions**:
 
@@ -928,7 +935,7 @@ and if a key is not registered it falls back to `title`); the two columns **may 
 | `published_at` / `retired_at` | `timestamptz` | nullable | the publish / retire time |
 | `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | create / update time |
 
-**Value domain / state machine**: `kind ∈ {skill, mcp}`; `state` has three values `draft → published → retired` (the transitions are enforced by the application layer).
+**Value domain / state machine**: `kind ∈ {skill, mcp}` in the frozen DDL — **in practice only `skill`** (the `mcp` rows were deleted by `0065`, portal.md §4.18); `state` has three values `draft → published → retired` (the transitions are enforced by the application layer).
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = `portal/src/http.js` (the marketplace list / detail routes).
 
@@ -974,9 +981,13 @@ Primary key: `PRIMARY KEY (fde_id, item_id)` (one row per FDE per capability).
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = `market.js` (listing what is installed / load-time injection).
 
-### 1.44 `capability_params` — capability parameter-slot declarations (issue #608, migration 0040)
+### 1.44 `capability_params` — capability parameter-slot declarations (issue #608, migration 0040; **skill market only since slice 5**)
 
 **Purpose**: a capability declares which injected parameters (config / secret) it needs, and where they are injected.
+
+> ⚠ **Scope today (issue #1237 slice 5)**: only `kind='skill'` entries remain, and `validateSlots` allows them `inject='context'` only —
+> the `env` / `header` targets and the `secret` slots existed for the legacy `kind='mcp'` entries only (their rows were deleted by
+> `0065-retire-legacy-mcp.sql`). The CHECK constraints below are the frozen DDL, unchanged.
 
 **Column definitions**:
 
@@ -996,9 +1007,12 @@ Primary key: `PRIMARY KEY (item_id, name)`. Additional `CHECK (kind <> 'secret' 
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = `portal/src/secrets.js` (assembling the injection).
 
-### 1.45 `capability_param_values` — the actual values of parameter slots (issue #608, migration 0040/0042)
+### 1.45 `capability_param_values` — the actual values of parameter slots (issue #608, migration 0040/0042; **skill market only since slice 5**)
 
 **Purpose**: the actual value of a parameter slot in a given scope (global, or one FDE). ⚠ **the final column is `value_plain`, in plaintext**; `value_encrypted` was dropped by `0042`, there is **no ciphertext column**.
+
+> ⚠ **Scope today (issue #1237 slice 5)**: the MCP-platform credentials are a different table (`mcp_server_credentials`, §1.52); the rows
+> belonging to legacy `kind='mcp'` entries were deleted by `0065-retire-legacy-mcp.sql` (cascade). What is left here belongs to skill entries.
 
 **Column definitions** (the final shape, created by 0040 and altered by 0042):
 
@@ -1147,7 +1161,12 @@ Changing the password and revoking every session complete in the same batch as c
 `users.role_id` references `roles (id)` (`NOT NULL`); `mcp_role_grants.role_id` references it with `ON DELETE CASCADE`.
 Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, audit `admin.role_created` / `admin.role_updated` / `admin.role_deleted`). Consumers: every admin gate (`roles.is_admin`) and the single-role assignment on a user (`users.role_id`). Deleting a role still referenced by users ⇒ `409 role_in_use`; deleting the last `is_admin` role ⇒ `409 last_admin`.
 
-### 1.52 MCP platform tables (issue #1237 slice 1, migration `0064`; **slice 1 only creates the tables — no business logic yet**)
+### 1.52 MCP platform tables (issue #1237 slices 1–5, migration `0064`)
+
+> **Implementation status**: slice 1 (`0064`) created the tables; slices 2a-1 / 2a-2 / 4 then shipped the business logic
+> (`portal/src/mcp-platform.js`, portal.md §4.26 + §4.18-3), and slice 5 retired the legacy MCP channel
+> (`0065-retire-legacy-mcp.sql` — a **data-only** migration: it deletes `capability_items` rows with `kind='mcp'` and does not touch
+> any table below). Retention of `mcp_call_logs` is a background duty (`purgeOldLogs`, driven by the hourly reaper slot), not a schema change.
 
 | Table | Semantics |
 |---|---|

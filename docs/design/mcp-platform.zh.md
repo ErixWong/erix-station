@@ -349,6 +349,19 @@ POST /api/internal/mcp/call      # { mark, tool, args }
 
 `capability_*` 表留给技能市场；旧 `kind='mcp'` 行退役/惰性化。
 
+**实现注记（issue #1237 切片 5，已落地）**：
+
+- 退役本体是纯数据迁移 `deploy/migrations/0065-retire-legacy-mcp.sql`
+  （`DELETE FROM capability_items WHERE kind = 'mcp'`，不可逆；级联清掉 `capability_params` /
+  `capability_param_values` / `capability_files` / `fde_capability_installs`）。冻结的 `schema.sql` 基线不动；
+- `portal/src/mcp-hub.js`、`portal/src/mcp-credentials.js`、`portal/src/capability-metrics.js` 及其测试已删除；
+  `kind:'mcp'` 回到 `409 capability_kind_unsupported`（portal.md §4.18），审计动作
+  `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked` / `internal.mcp_servers_resolved` /
+  `internal.mcp_hub_call` / `capability_policy_denied` 一并删除；
+- 管理面另有 `GET /api/admin/mcp/logs/:id`（单行完整请求/响应原文），`GET /api/admin/mcp/servers/:id`
+  附带缓存的 `tools` 清单（portal.md §4.26）；
+- `mcp_call_logs` 的保留期是后台职责 `purgeOldLogs`（分批，由小时级 reaper 槽位驱动），不是端点。
+
 ---
 
 ## 11. 安全红线

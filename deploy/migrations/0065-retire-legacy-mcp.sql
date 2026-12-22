@@ -1,0 +1,21 @@
+-- 0065-retire-legacy-mcp.sql —— MCP 平台切片 5：退役旧 MCP 通道（issue #1237 设计契约 §10）
+--
+-- 语义：
+--   * 旧 MCP 通道（能力市场 `kind='mcp'` 条目 + capability_params/values + FDE 侧安装）整体退役；
+--     **技能市场（`kind='skill'`）一行不动**。
+--   * 新 MCP 平台（0064 建的 `roles` + `mcp_servers` / `mcp_server_credentials` /
+--     `mcp_role_grants` / `mcp_call_logs`）与 `users.role_id` 完全不受影响。
+--
+-- 数据处置：`DELETE FROM capability_items WHERE kind='mcp'` 会级联清掉它的全部附属行：
+--   * `capability_params` / `capability_param_values`（槽位声明与值，ON DELETE CASCADE）；
+--   * `capability_files`（旧 MCP 条目本无包内容，级联清表）；
+--   * `fde_capability_installs`（FDE 侧安装/启停行，ON DELETE CASCADE）。
+--   旧通道的运行面已全部删除（portal 路由/物化/runner 客户端），这些行此后没有任何消费者；
+--   留着只会让「库里有、代码不认」成为一份没人负责的幽灵账。
+--
+-- 回滚：**不可逆**（条目行与随行级联数据一并删除）；回滚 = 从备份恢复。
+--   旧通道的 MCP 定义请按 docs/design/mcp-platform.md 迁到新平台的 `mcp_servers` 再配置。
+--
+-- 幂等：`DELETE ... WHERE kind='mcp'` 第二遍是零变更；不改 schema.sql 基线（只动数据）。
+
+DELETE FROM capability_items WHERE kind = 'mcp';

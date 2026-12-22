@@ -292,7 +292,7 @@ test('#1213① 缺省 / page_size 非法值 ⇒ 回落默认 10（不报 400）'
 test('#964② action 前缀把 `%` 作为参数而非拼进 SQL（防注入）', async () => {
   const srv = await startServer(new AuditPool([
     row(3, 'admin.user_created', { details: { a: 1 } }),
-    row(2, 'internal.mcp_hub_call'),
+    row(2, 'mcp_policy_denied'),
     row(1, 'admin.user_deleted'),
   ]));
   try {
@@ -492,26 +492,32 @@ function detailsBodyAfterAction(src, action) {
   return m[1];
 }
 
-test('#964⑤b hub 调用审计 details 不含 args/结果（防把调用参数/返回值塞进长期留存面）', () => {
-  const src = readSrc('http.js');
-  const hub = detailsBodyAfterAction(src, 'internal\\.mcp_hub_call');
-  assert.ok(!/\bargs\b/.test(hub), `hub 调用 details 不得含 args：${hub}`);
-  assert.ok(!/\bresult/.test(hub), `hub 调用 details 不得含结果正文：${hub}`);
-  // 拒绝分支同样不含 args
-  const denied = detailsBodyAfterAction(src, 'capability_policy_denied');
-  assert.ok(!/\bargs\b/.test(denied), `capability_policy_denied details 不得含 args：${denied}`);
+test('#964⑤b MCP 平台调用审计 details 不含 args/结果（防把调用参数/返回值塞进长期留存面）', () => {
+  // 切片 5：旧 MCP hub（`internal.mcp_hub_call` / `capability_policy_denied`）已退役；
+  // 现行拒绝审计是 MCP 平台的 `mcp_policy_denied`（写侧 mcp-platform.js `denyCall`，动作经 ACTIONS 常量引用）。
+  const src = readSrc('mcp-platform.js');
+  const m = src.match(/async function denyCall\([\s\S]*?return \{ ok: false, denied: true/);
+  assert.ok(m, 'mcp-platform.js 里没找到 denyCall 函数体（写侧被重构？测试需同步）');
+  const body = m[0];
+  assert.ok(!/\bargs\b/.test(body), `mcp_policy_denied 不得含 args：${body}`);
+  assert.ok(!/\bresult/.test(body), `mcp_policy_denied 不得含结果正文：${body}`);
+  for (const k of ['fde', 'mark', 'tool', 'reason']) {
+    assert.ok(new RegExp(`\\b${k}\\b`).test(body), `mcp_policy_denied 仍要记 ${k}：${body}`);
+  }
 });
 
-test('#964⑤b MCP 凭据审计 details 只有 {slot,set}（绝不含值）', () => {
-  const src = readSrc('mcp-credentials.js');
-  for (const action of ['admin\\.mcp_credential_rotated', 'admin\\.mcp_credential_revoked']) {
-    const d = detailsBodyAfterAction(src, action);
-    const keys = [...d.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:/g)].map((x) => x[1]);
-    // `{ slot, set: true }` 里 slot 是简写属性（无冒号），故单独计入
-    const hasSlot = /\bslot\b/.test(d);
-    assert.ok(hasSlot && keys.length === 1 && keys[0] === 'set',
-      `${action} details 只能是 {slot, set}，实得：{${d.trim()}}`);
-    assert.ok(!/\bvalue\b|\btoken\b|\bsecret\b/.test(d), `${action} details 不得含值：${d}`);
+test('#964⑤b MCP 平台凭据审计 details 只有 {slot,set}（绝不含值）', () => {
+  // 切片 5：旧 capability 凭据动作（admin.mcp_credential_rotated/revoked）已退役；
+  // 现行是 MCP 平台的 admin.mcp_credential_set / admin.mcp_credential_cleared（ACTIONS 常量引用）。
+  const src = readSrc('mcp-platform.js');
+  for (const [name, expectSet] of [['ADMIN_MCP_CREDENTIAL_SET', 'true'], ['ADMIN_MCP_CREDENTIAL_CLEARED', 'false']]) {
+    const m = src.match(new RegExp(`${name},\\s*slotName,\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `${name} 的 details 字面量没找到（写侧被重构？测试需同步）`);
+    const d = m[1];
+    const keys = [...d.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:/g)].map((x) => x[1]).sort();
+    assert.ok(JSON.stringify(keys) === JSON.stringify(['set', 'slot']) && d.includes(`set: ${expectSet}`),
+      `${name} details 只能是 {slot, set}，实得：{${d.trim()}}`);
+    assert.ok(!/\bvalue\b|\btoken\b|\bsecret\b/.test(d), `${name} details 不得含值：${d}`);
   }
 });
 

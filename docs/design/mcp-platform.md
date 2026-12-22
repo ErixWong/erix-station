@@ -371,6 +371,19 @@ Retired together with this design:
 
 `capability_*` tables stay for the skill market; legacy `kind='mcp'` rows are retired/inert.
 
+**Implementation note (issue #1237 slice 5, landed)**:
+
+- the retirement itself is the data-only migration `deploy/migrations/0065-retire-legacy-mcp.sql`
+  (`DELETE FROM capability_items WHERE kind = 'mcp'`, irreversible; it cascades to `capability_params` /
+  `capability_param_values` / `capability_files` / `fde_capability_installs`). The frozen `schema.sql` baseline is untouched;
+- `portal/src/mcp-hub.js`, `portal/src/mcp-credentials.js`, `portal/src/capability-metrics.js` and their tests are deleted;
+  `kind:'mcp'` is `409 capability_kind_unsupported` again (portal.md §4.18), and so are the audit actions
+  `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked` / `internal.mcp_servers_resolved` /
+  `internal.mcp_hub_call` / `capability_policy_denied`;
+- the admin surface also carries `GET /api/admin/mcp/logs/:id` (full request/response text of one row) and
+  `GET /api/admin/mcp/servers/:id` returns the cached `tools` list (portal.md §4.26);
+- retention of `mcp_call_logs` is the background duty `purgeOldLogs` (batched, driven by the hourly reaper slot), not an endpoint.
+
 ---
 
 ## 11. Security red lines

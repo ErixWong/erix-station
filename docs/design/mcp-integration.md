@@ -3,8 +3,9 @@
 > **Language:** English · [简体中文](mcp-integration.zh.md)
 >
 > ⛔ **Superseded by [`mcp-platform.md`](mcp-platform.md) (issue #1237)**: the new MCP platform replaces this
-> channel entirely (remote HTTP only, no capability market, per-role authorization). This page is kept
-> as the historical contract of the retired channel until the code is removed.
+> channel entirely (remote HTTP only, no capability market, per-role authorization). The code of this channel was
+> **removed in issue #1237 slice 5** (migration `0065-retire-legacy-mcp.sql`); this page is kept as the historical
+> contract only, and nothing described below exists in the code today (see portal.md §4.18 for what the API does now).
 
 > Positioning: **MCP is the carrier of "stateful capabilities", a skill is the carrier of "a one-shot function call"**. This document covers only the MCP channel itself;
 > The general market contract is in [`capability-market.md`](capability-market.md), the skill-package spec is in

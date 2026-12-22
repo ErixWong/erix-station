@@ -2502,14 +2502,8 @@ export const en = {
         mcp_tools_refreshed: 'Refreshed MCP tool catalogue',
         mcp_credential_set: 'Set MCP credential',
         mcp_credential_cleared: 'Cleared MCP credential',
-        mcp_credential_rotated: 'Rotated MCP credential',
-        mcp_credential_revoked: 'Revoked MCP credential',
         mcp_grant_updated: 'Updated MCP grant',
         mcp_logs_cleared: 'Cleared MCP call history',
-      },
-      internal: {
-        mcp_servers_resolved: 'Resolved MCP server list',
-        mcp_hub_call: 'MCP tool call',
       },
       mcp_policy_denied: 'MCP policy denied the call',
       auth: {
