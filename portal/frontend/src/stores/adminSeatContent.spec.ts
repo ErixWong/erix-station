@@ -106,3 +106,33 @@ describe('adminSeatContent.loadDirs（issue #1213 评审返修：旧 `{dirs}` �
     expect(data.pagination).toEqual({ page: 1, page_size: 10, total: 12, total_pages: 2 });
   });
 });
+
+// issue #1213 切片 4：会话详情透传消息游标（`cursor` / `limit`）并原样回 `next_cursor`。
+describe('adminSeatContent.loadSession（#1213 切片 4：消息游标透传）', () => {
+  it('cursor / limit 进 query，响应里的 next_cursor 原样返回', async () => {
+    const urls = stubFetch(() => jsonResponse(200, {
+      session: { id: 's-1' }, messages: [], last_seq: 9, next_cursor: 3,
+    }));
+    const store = useAdminSeatContentStore();
+
+    const detail = await store.loadSession('alpha-fde', 's-1', { cursor: 8, limit: 5 });
+
+    expect(urls[0]).toContain('/api/admin/fdes/alpha-fde/sessions/s-1?');
+    const params = new URL(urls[0]!, 'http://x').searchParams;
+    expect(params.get('cursor')).toBe('8');
+    expect(params.get('limit')).toBe('5');
+    expect(detail.next_cursor).toBe(3);
+  });
+
+  it('未给游标 ⇒ 两个键都不出现在 URL（首屏不带 cursor）', async () => {
+    const urls = stubFetch(() => jsonResponse(200, {
+      session: { id: 's-1' }, messages: [], last_seq: 9, next_cursor: null,
+    }));
+    const store = useAdminSeatContentStore();
+
+    const detail = await store.loadSession('alpha-fde', 's-1');
+
+    expect(urls[0]).toBe('/api/admin/fdes/alpha-fde/sessions/s-1');
+    expect(detail.next_cursor).toBe(null);
+  });
+});

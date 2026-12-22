@@ -845,7 +845,7 @@ test('message cursor still filters anchor rows before transcript projection', as
   const anchorQuery = pool.queries.find((query) => query.sql.includes('FROM messages')
     && !query.sql.includes("role = 'user'")
     && !query.sql.includes('FROM chat_sessions s'));
-  assert.deepEqual(anchorQuery.params, [SESSION_ID, 2, 5]);
+  assert.deepEqual(anchorQuery.params, [SESSION_ID, 3, 5]); // n + 1：多取一条判 hasOlder（#1213 切片 4）
   assert.equal(result.last_seq, 8);
 });
 
@@ -1686,4 +1686,47 @@ test('#243 projectSessionMessages 直调：诊断参数缺省/非 Set ⇒ 不写
   const withSet = projectSessionMessages({ ...base, textualizedRunIds: new Set([RUN_1]) });
   assert.equal(findAssistant(withSet, 'a1').textualized_tool_call, true);
   assert.equal('textualized_tool_call' in findAssistant(withSet, 'a2'), false);
+});
+
+// issue #1213 切片 4：管理台会话详情的消息游标（`cursor` / `limit` → `next_cursor`）。
+// 旧实现 `LIMIT $2` 恰好取 n 条而 `hasOlder = rows.length > n` ⇒ next_cursor 恒 null，
+// 前端「加载更早消息」永远翻不到第二页。这里逐字钉：向右取多 1 条判 hasOlder、next_cursor
+// 指向本页最早一条的 seq，逐页并集 = 全部消息且无重复，末页 next_cursor=null。
+test('#1213 切片 4：getSession 消息游标逐页取并集（无重复、无遗漏、末页 next_cursor=null）', async () => {
+  const { anchors, transcriptRows } = fixture();
+  const pool = new SessionViewPool({ anchors, transcriptRows });
+
+  const first = await getSession(pool, { userId: USER_ID, sessionId: SESSION_ID, limit: 2 });
+  assert.equal(first.messages.length, 2, '满页仍只回 limit 条（多取的那条不返回）');
+  assert.equal(first.next_cursor, Number(first.messages[0].seq), 'next_cursor = 本页最早一条的 seq');
+  assert.notEqual(first.next_cursor, null, '还有更早消息 ⇒ 游标非空');
+
+  const collected = [...first.messages.map((m) => m.id)];
+  let cursor = first.next_cursor;
+  let guard = 0;
+  while (cursor != null) {
+    assert.ok(guard++ < 10, '翻页必须终止（cursor 严格变小）');
+    const page = await getSession(pool, {
+      userId: USER_ID, sessionId: SESSION_ID, limit: 2, messagesCursor: cursor,
+    });
+    assert.ok(page.messages.every((m) => Number(m.seq) < cursor), '本页必须严格早于游标');
+    collected.unshift(...page.messages.map((m) => m.id));
+    cursor = page.next_cursor;
+  }
+
+  assert.equal(collected.length, anchors.length, '逐页并集 = 全部消息（不多不少）');
+  assert.equal(new Set(collected).size, collected.length, '逐页之间无重复');
+  assert.deepEqual(
+    collected,
+    [...anchors].sort((a, b) => a.seq - b.seq).map((a) => a.id),
+    '翻出的顺序与升序 seq 一致',
+  );
+});
+
+test('#1213 切片 4：消息不足一页 ⇒ next_cursor=null（入口消失）', async () => {
+  const { anchors, transcriptRows } = fixture();
+  const pool = new SessionViewPool({ anchors, transcriptRows });
+  const result = await getSession(pool, { userId: USER_ID, sessionId: SESSION_ID, limit: anchors.length });
+  assert.equal(result.messages.length, anchors.length);
+  assert.equal(result.next_cursor, null, '恰好取满全部 ⇒ 没有更早消息');
 });

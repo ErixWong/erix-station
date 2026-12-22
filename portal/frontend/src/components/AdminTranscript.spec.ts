@@ -258,3 +258,116 @@ describe('#1031 终态条查表：`constructor` 这类原型名必须只显 reas
     wrapper.unmount();
   });
 });
+
+// issue #1213 切片 4：消息正文的游标分页（「加载更早消息」）。
+// 首屏来自 detail 的 `next_cursor`，续取走 `GET .../sessions/:id?cursor=<seq>` 并前插，
+// 与事件历史同一交互口径（按 seq 升序、不重复、到底入口消失、过期响应丢弃）。
+const SESSION_URL = '/api/admin/fdes/alpha-fde/sessions/s-1';
+
+function sessionDetail(messages: SeatMessage[], nextCursor: number | null): SeatSessionDetail {
+  return { ...detail(messages), next_cursor: nextCursor };
+}
+
+function mountPaged(
+  initial: SeatSessionDetail,
+  onSession?: (url: string) => Promise<Response> | Response,
+) {
+  const pinia = createPinia();
+  setActivePinia(pinia);
+  const fetchMock = vi.fn(async (input: RequestInfo | URL): Promise<Response> => {
+    const url = typeof input === 'string' ? input : String(input);
+    if (url.startsWith(HISTORY_URL)) return jsonResponse(200, { events: [], next_cursor: null });
+    if (url.startsWith(SESSION_URL)) {
+      return onSession ? await onSession(url) : jsonResponse(404, { error: { code: 'not_found', message: 'no' } });
+    }
+    return jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const wrapper = mount(AdminTranscript, {
+    props: { fde: 'alpha-fde', sessionId: 's-1', detail: initial, includeArchived: false },
+    global: { plugins: [pinia, i18n] },
+    attachTo: document.body,
+  });
+  return { wrapper, fetchMock };
+}
+
+describe('#1213 切片 4：消息正文「加载更早消息」', () => {
+  it('首屏带 next_cursor ⇒ 有入口；点击带 cursor 续取、更早消息前插并按 seq 排序', async () => {
+    const { wrapper, fetchMock } = mountPaged(
+      sessionDetail([msg({ id: 'm-2', seq: 10, role: 'user', content: '较新一条' })], 10),
+      () => jsonResponse(200, sessionDetail([
+        msg({ id: 'm-1', seq: 5, role: 'user', content: '更早一条' }),
+      ], null)),
+    );
+    await flushPromises();
+    expect(wrapper.find('[data-test="load-earlier-messages"]').exists()).toBe(true);
+    await wrapper.get('[data-test="load-earlier-messages"]').trigger('click');
+    await flushPromises();
+
+    const calls = fetchMock.mock.calls.filter(([url]) => {
+      const u = String(url);
+      return u.startsWith(SESSION_URL) && !u.includes('/events/history');
+    });
+    expect(calls).toHaveLength(1);
+    expect(new URL(String(calls[0]![0]), 'http://x').searchParams.get('cursor')).toBe('10');
+
+    const rows = wrapper.findAll('[data-test="msg-user"]').map((r) => r.text());
+    expect(rows).toEqual(['更早一条', '较新一条']);
+    wrapper.unmount();
+  });
+
+  it('到底（next_cursor=null）⇒ 入口消失；响应里已有的消息不重复渲染', async () => {
+    const { wrapper } = mountPaged(
+      sessionDetail([msg({ id: 'm-2', seq: 10, role: 'user', content: '较新一条' })], 10),
+      () => jsonResponse(200, sessionDetail([
+        msg({ id: 'm-1', seq: 5, role: 'user', content: '更早一条' }),
+        msg({ id: 'm-2', seq: 10, role: 'user', content: '较新一条' }),
+      ], null)),
+    );
+    await flushPromises();
+    await wrapper.get('[data-test="load-earlier-messages"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-test="load-earlier-messages"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="no-earlier-messages"]').exists()).toBe(true);
+    expect(wrapper.findAll('[data-test="msg-user"]').map((r) => r.text()))
+      .toEqual(['更早一条', '较新一条']);
+    wrapper.unmount();
+  });
+
+  it('首屏 next_cursor 为 null ⇒ 一开始就没有入口', async () => {
+    const { wrapper } = mountPaged(
+      sessionDetail([msg({ id: 'm-1', seq: 1, role: 'user', content: '唯一一条' })], null),
+    );
+    await flushPromises();
+    expect(wrapper.find('[data-test="load-earlier-messages"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="no-earlier-messages"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('乱序响应丢弃：detail 已刷新后才回来的旧响应不落地', async () => {
+    let resolveOld: (r: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => { resolveOld = resolve; });
+    const { wrapper } = mountPaged(
+      sessionDetail([msg({ id: 'm-2', seq: 10, role: 'user', content: '较新一条' })], 10),
+      () => pending,
+    );
+    await flushPromises();
+    await wrapper.get('[data-test="load-earlier-messages"]').trigger('click');
+    await flushPromises();
+
+    // detail 刷新（换了一份首屏）⇒ 令牌失效
+    await wrapper.setProps({
+      detail: sessionDetail([msg({ id: 'm-9', seq: 20, role: 'user', content: '刷新后的' })], null),
+    });
+    await flushPromises();
+    resolveOld(jsonResponse(200, sessionDetail([
+      msg({ id: 'm-old', seq: 1, role: 'user', content: '过期的更早一条' }),
+    ], null)));
+    await flushPromises();
+
+    const rows = wrapper.findAll('[data-test="msg-user"]').map((r) => r.text());
+    expect(rows).toEqual(['刷新后的']);
+    wrapper.unmount();
+  });
+});

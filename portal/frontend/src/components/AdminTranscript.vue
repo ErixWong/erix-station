@@ -47,6 +47,15 @@ const historyCursor = ref<number | null>(null);
 const historyLoading = ref(false);
 const historyError = ref('');
 
+// ── 消息正文游标（`GET .../sessions/:id` 的 `cursor` / `next_cursor`）：首屏来自 detail，
+//「加载更早消息」拿 next_cursor 续取并**前插**（与事件历史同一口径）。──
+const olderMessages = ref<SeatMessage[]>([]);
+const messagesCursor = ref<number | null>(null);
+const messagesLoading = ref(false);
+const messagesError = ref('');
+// 过期响应丢弃的令牌：每次重置/换会话 +1；回来时令牌对不上就不写状态。
+let messagesToken = 0;
+
 // ── 折叠原文：按消息 id 记账（loading / ready / missing / error 四态）──
 type FoldedState =
   | { status: 'loading' }
@@ -66,6 +75,49 @@ function reset(): void {
   foldedState.value = {};
   foldedOpen.value = {};
   expanded.value = {};
+}
+
+/** 对话正文的游标：首屏直接读 detail 的 `next_cursor`（缺字段 ⇒ null，不给入口）。 */
+watch(
+  () => props.detail,
+  (detail) => {
+    messagesToken += 1;
+    olderMessages.value = [];
+    messagesError.value = '';
+    messagesLoading.value = false;
+    messagesCursor.value = typeof detail?.next_cursor === 'number' ? detail.next_cursor : null;
+  },
+  { immediate: true },
+);
+
+/**
+ * 「加载更早消息」：把 detail 的 `next_cursor` 原样当 `cursor` 传回，把更早的一批**前插**。
+ * 乱序/过期响应（会话已换、detail 已刷新）按令牌丢弃——不往当前视图里拼别人的消息。
+ */
+async function loadEarlierMessages(): Promise<void> {
+  const cursor = messagesCursor.value;
+  if (cursor == null || messagesLoading.value) return;
+  if (!props.fde || !props.sessionId) return;
+  const token = messagesToken;
+  messagesLoading.value = true;
+  messagesError.value = '';
+  try {
+    const page = await store.loadSession(props.fde, props.sessionId, {
+      cursor,
+      includeArchived: props.includeArchived,
+    });
+    if (token !== messagesToken) return;
+    const known = new Set(messages.value.map((m) => m.id));
+    const fresh = (page.messages ?? []).filter((m) => !known.has(m.id));
+    olderMessages.value = [...fresh, ...olderMessages.value]
+      .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0));
+    messagesCursor.value = typeof page.next_cursor === 'number' ? page.next_cursor : null;
+  } catch (e) {
+    if (token !== messagesToken) return;
+    messagesError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    if (token === messagesToken) messagesLoading.value = false;
+  }
 }
 
 async function loadHistory(before?: number | null): Promise<void> {
@@ -108,9 +160,23 @@ type Entry =
   | { kind: 'msg'; seq: number; key: string; msg: SeatMessage }
   | { kind: 'event'; seq: number; key: string; ev: SeatHistoryEvent };
 
+/** 消息正文 = 已前插的更早页 + detail 里的首屏（按 id 去重、按 seq 升序）。 */
+const messages = computed<SeatMessage[]>(() => {
+  const current = props.detail?.messages ?? [];
+  if (!olderMessages.value.length) return current;
+  const seen = new Set<string>();
+  const out: SeatMessage[] = [];
+  for (const m of [...olderMessages.value, ...current]) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    out.push(m);
+  }
+  return out.sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0));
+});
+
 const entries = computed<Entry[]>(() => {
   const out: Entry[] = [];
-  for (const msg of props.detail?.messages ?? []) {
+  for (const msg of messages.value) {
     out.push({ kind: 'msg', seq: Number(msg.seq ?? 0), key: `m:${msg.id}`, msg });
   }
   for (const ev of events.value) {
@@ -122,6 +188,13 @@ const entries = computed<Entry[]>(() => {
 
 /** 这条会话是否还有可翻的历史（决定「加载更早」按钮的可见性）。 */
 const canLoadEarlier = computed(() => historyCursor.value != null);
+
+/** 是否还有更早的消息（`next_cursor` 为 null 即到底 ⇒ 入口消失）。 */
+const canLoadEarlierMessages = computed(() => messagesCursor.value != null);
+
+function loadEarlierMessagesClick(): void {
+  void loadEarlierMessages();
+}
 
 // ── 工具卡：事件流按 tool_call_id 配对，投影路径直接读 messages[].toolCalls ──
 interface ToolCard {
@@ -305,7 +378,20 @@ function reasoningOfEvent(ev: SeatHistoryEvent): string {
 <template>
   <div class="flex min-h-0 flex-1 flex-col">
     <!-- 分页：「加载更早」只认服务端给的 next_cursor（到底就整段不渲染） -->
-    <div class="shrink-0 border-b border-black/10 px-3 py-1.5 text-xs">
+    <div
+      class="flex shrink-0 flex-wrap items-center gap-2 border-b border-black/10 px-3 py-1.5 text-xs"
+    >
+      <button
+        v-if="canLoadEarlierMessages"
+        type="button"
+        data-test="load-earlier-messages"
+        class="rounded-md border border-black/15 px-2 py-1 hover:bg-black/5 disabled:opacity-50"
+        :disabled="messagesLoading"
+        @click="loadEarlierMessagesClick"
+      >{{ t('admin.seatContent.transcript.loadEarlierMessages') }}</button>
+      <span v-else data-test="no-earlier-messages" class="text-black/40">
+        {{ t('admin.seatContent.transcript.noEarlierMessages') }}
+      </span>
       <button
         v-if="canLoadEarlier"
         type="button"
@@ -318,9 +404,14 @@ function reasoningOfEvent(ev: SeatHistoryEvent): string {
         {{ t('admin.seatContent.transcript.noEarlier') }}
       </span>
       <span
+        v-if="messagesError"
+        data-test="messages-error"
+        class="syserr"
+      >{{ messagesError }}</span>
+      <span
         v-if="historyError"
         data-test="history-error"
-        class="syserr ml-2"
+        class="syserr"
       >{{ historyError }}</span>
     </div>
 

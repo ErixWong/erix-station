@@ -1125,6 +1125,8 @@ export const zhCN = {
       transcript: {
         loadEarlier: '加载更早',
         noEarlier: '已到最早一条',
+        loadEarlierMessages: '加载更早消息',
+        noEarlierMessages: '消息已到最早一条',
         empty: '这条会话还没有消息。',
         toolDetails: '展开/收起详情',
         toolDuration: '耗时 {duration}',

@@ -1123,6 +1123,8 @@ export const en = {
       transcript: {
         loadEarlier: 'Load earlier',
         noEarlier: 'Reached the oldest entry',
+        loadEarlierMessages: 'Load earlier messages',
+        noEarlierMessages: 'Reached the oldest message',
         empty: 'This session has no messages yet.',
         toolDetails: 'Expand / collapse details',
         toolDuration: 'took {duration}',
