@@ -46,6 +46,7 @@ const PAIR_WHITELIST = [
   'deploy/migrations/README.md',
   'docs/api/portal.md',
   'docs/design/mcp-integration.md',
+  'docs/design/mcp-platform.md',
   'docs/design/coach.md',
   'docs/design/admin-audit.md',
   'docs/design/conversation-state.md',

@@ -1,6 +1,9 @@
 # MCP 通道 P1 —— 设计契约（issue #608）
 
 > **语言：** [English](mcp-integration.md) · 简体中文
+>
+> ⛔ **已被 [`mcp-platform.md`](mcp-platform.md)（issue #1237）取代**：新 MCP 平台完全取代本通道
+> （只支持远端 HTTP、不做能力市场、按角色授权）。代码删除前，本文保留为旧通道的历史契约。
 
 > 定位：**MCP 是「有状态能力」的载体，skill 是「一次函数调用」的载体**。本文只写 MCP 通道本身；
 > 市场通用契约在 [`capability-market.md`](capability-market.md)，技能包规范在
