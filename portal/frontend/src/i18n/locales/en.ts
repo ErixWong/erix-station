@@ -1944,6 +1944,8 @@ export const en = {
       upstreamModelsLoading: 'Loading models from the upstream…',
       upstreamModelsEmpty: 'No matching models',
       emptyModels: 'No models under this provider yet',
+      modelSearchPlaceholder: 'Search models (call name / display name)',
+      modelSearchEmpty: 'No matching models',
       colCallName: 'Call name (what FDE requests actually send)',
       colDisplayName: 'Display name',
       editCallNameHint: 'The data-plane name: it is what FDE requests send, and what `fde_llm_bindings.*_model_name` and the virtual key allow-list store. Renaming propagates immediately to those FDE bindings and allow-lists (old and new names both stay, in-flight requests keep working).',
