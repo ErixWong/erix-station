@@ -81,6 +81,9 @@ class SurfacePool extends FakePool {
       return { rows: migrate.computeExpectedVersions(migrate.defaultMigrationsDir()).map((version) => ({ version })) };
     }
     if (text.includes('FROM containers')) {
+      if (/SELECT COUNT\(\*\)::int AS total/.test(text)) {
+        return { rows: [{ total: 1 }] };
+      }
       return {
         rows: [{
           fde_name: 'eric', agent_version: CONTAINER_AGENT_VERSION,
@@ -190,16 +193,16 @@ test('#586D-3：FDE 那格与平台侧引擎格**不同源也不同值**，面�
     const threeValues = [
       injected.server.station,
       injected.platformEngine.version,
-      injected.fdes[0].agentVersion,
+      injected.items[0].agentVersion,
     ];
     assert.deepEqual(threeValues, [INJECT.station_version, INJECT.engine_version, CONTAINER_AGENT_VERSION],
       '三格各自出自自己的来源，三个数互不相同');
     assert.equal(new Set(threeValues).size, 3, '三个值两两不同（有任何两格相等到夹具层面就该红）');
-    assert.equal(injected.fdes[0].versionSource, 'containers.agent_version');
-    assert.equal(injected.fdes[0].snapshot, 'provision', 'FDE 段必须带快照口径标注（前端据此渲染「provision 时快照」）');
+    assert.equal(injected.items[0].versionSource, 'containers.agent_version');
+    assert.equal(injected.items[0].snapshot, 'provision', 'FDE 段必须带快照口径标注（前端据此渲染「provision 时快照」）');
     assert.equal(injected.provenance.fdes, 'containers.agent_version');
-    assert.notEqual(injected.fdes[0].agentVersion, injected.platformEngine.version);
-    assert.notEqual(injected.fdes[0].agentVersion, injected.server.station);
+    assert.notEqual(injected.items[0].agentVersion, injected.platformEngine.version);
+    assert.notEqual(injected.items[0].agentVersion, injected.server.station);
   });
   assert.ok(body.server.station !== undefined, '未注入时（dev 退路）也要有 station，不许 undefined');
   fs.rmSync(dir, { recursive: true, force: true });

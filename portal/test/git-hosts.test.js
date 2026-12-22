@@ -5,6 +5,7 @@ import {
   deleteGitHost,
   GitHostError,
   listGitHosts,
+  listGitHostOptions,
   updateGitHost,
 } from '../src/git-hosts.js';
 import { createServer } from '../src/http.js';
@@ -27,7 +28,15 @@ class GitHostPool {
 
   async query(sql, params = []) {
     this.calls.push({ sql, params });
-    if (sql.includes('FROM git_hosts ORDER BY name')) return { rows: [...this.hosts] };
+    if (sql.includes('SELECT COUNT(*)::int AS total FROM git_hosts')) return { rows: [{ total: this.hosts.length }] };
+    if (sql.includes('FROM git_hosts ORDER BY name')) {
+      let rows = [...this.hosts].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const lim = /LIMIT \$(\d+)/.exec(sql);
+      const off = /OFFSET \$(\d+)/.exec(sql);
+      if (off) rows = rows.slice(Number(params[Number(off[1]) - 1]));
+      if (lim) rows = rows.slice(0, Number(params[Number(lim[1]) - 1]));
+      return { rows };
+    }
     if (sql.includes('INSERT INTO git_hosts')) {
       const [name, provider, base_url, admin_key, mode, enabled] = params;
       const row = {
@@ -73,7 +82,15 @@ class HttpGitHostPool extends FakePool {
   }
 
   async query(sql, params = []) {
-    if (sql.includes('FROM git_hosts ORDER BY name')) return { rows: [...this.hosts] };
+    if (sql.includes('SELECT COUNT(*)::int AS total FROM git_hosts')) return { rows: [{ total: this.hosts.length }] };
+    if (sql.includes('FROM git_hosts ORDER BY name')) {
+      let rows = [...this.hosts].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const lim = /LIMIT \$(\d+)/.exec(sql);
+      const off = /OFFSET \$(\d+)/.exec(sql);
+      if (off) rows = rows.slice(Number(params[Number(off[1]) - 1]));
+      if (lim) rows = rows.slice(0, Number(params[Number(lim[1]) - 1]));
+      return { rows };
+    }
     if (sql.includes('INSERT INTO git_hosts')) {
       const [name, provider, base_url, admin_key, mode, enabled] = params;
       const row = { id: ID, name, provider, base_url, admin_key, mode, enabled };
@@ -298,7 +315,10 @@ test('admin Git host HTTP routes enforce requireAdmin and bind GET/POST/PATCH/DE
     const collection = `${base}/api/admin/git-hosts`;
     assert.equal((await fetch(collection)).status, 401);
     assert.equal((await fetch(collection, { headers: { cookie: fdeCookie } })).status, 403);
-    assert.deepEqual(await (await fetch(collection, { headers: { cookie: adminCookie } })).json(), { items: [] });
+    assert.deepEqual(await (await fetch(collection, { headers: { cookie: adminCookie } })).json(), {
+      items: [],
+      pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 },
+    });
 
     let response = await fetch(collection, {
       method: 'POST',
@@ -405,6 +425,74 @@ test('admin Git host HTTP routes create GitHub hosts as per_fde_pat and reject a
     response = await fetch(`${collection}/${ID}`, { method: 'DELETE', headers: { cookie: adminCookie } });
     assert.equal(response.status, 204);
     assert.equal(pool.hosts.length, 0);
+  } finally {
+    await close();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #1213 / §1.3：页码式分页 + 下拉用的最小全量 options 读面
+// ─────────────────────────────────────────────────────────────────────────────
+test('#1213 git hosts 页码式分页：翻页并集不重不漏、pagination 四字段、越界短路、options 恒全量最小字段', async () => {
+  const pool = new GitHostPool();
+  for (let i = 0; i < 12; i += 1) {
+    pool.hosts.push({
+      id: `host-${String(i).padStart(2, '0')}`, name: `host-${String(i).padStart(2, '0')}`,
+      provider: 'gitea', base_url: `https://g${i}.example.test`,
+      admin_key: 'secret-key', mode: 'minted', enabled: i % 2 === 0,
+    });
+  }
+  const p1 = await listGitHosts(pool, { page: '1', page_size: '5' });
+  assert.deepEqual(p1.pagination, { page: 1, page_size: 5, total: 12, total_pages: 3 });
+  const p2 = await listGitHosts(pool, { page: '2', page_size: '5' });
+  const p3 = await listGitHosts(pool, { page: '3', page_size: '5' });
+  const all = [...p1.items, ...p2.items, ...p3.items];
+  assert.equal(all.length, 12);
+  assert.equal(new Set(all.map((h) => h.id)).size, 12, '并集不重不漏');
+  assert.deepEqual(all.map((h) => h.id), pool.hosts.map((h) => h.id).sort(), '稳定全序 name ASC');
+
+  // 非法值回落：page<=0 / 非数字 ⇒ 1；page_size 超上限 ⇒ 100；缺省 ⇒ 10
+  assert.deepEqual((await listGitHosts(pool, { page: '0', page_size: '1000' })).pagination,
+    { page: 1, page_size: 100, total: 12, total_pages: 1 });
+  assert.equal((await listGitHosts(pool)).pagination.page_size, 10);
+  assert.equal((await listGitHosts(pool, { page: 'abc' })).pagination.page, 1);
+
+  // 越界/极大 page：COUNT 后短路，不跑主查询
+  let mainQueries = 0;
+  const orig = pool.query.bind(pool);
+  pool.query = async (sql, params = []) => {
+    if (sql.includes('LIMIT $')) mainQueries += 1;
+    return orig(sql, params);
+  };
+  const oob = await listGitHosts(pool, { page: '999999' });
+  assert.deepEqual(oob.items, [], '越界页返空 items');
+  assert.deepEqual(oob.pagination, { page: 999999, page_size: 10, total: 12, total_pages: 2 });
+  assert.equal(mainQueries, 0, '越界页不得跑主查询');
+  pool.query = orig;
+
+  // options：最小字段（不含 base_url / admin_key）+ 恒全量（不随分页缩水）
+  const options = await listGitHostOptions(pool);
+  assert.equal(options.items.length, 12, 'options 恒全量');
+  assert.deepEqual(Object.keys(options.items[0]).sort(), ['base_url', 'enabled', 'id', 'mode', 'name', 'provider']);
+  assert.equal('admin_key' in options.items[0], false);
+});
+
+test('#1213 GET /api/admin/git-hosts/options 路由不被 /:id 吃掉，且仍要求管理员', async () => {
+  const { base, pool, adminCookie, close } = await startHttpServer();
+  try {
+    assert.equal((await fetch(`${base}/api/admin/git-hosts/options`)).status, 401);
+    pool.hosts.push({
+      id: ID, name: 'Gitea', provider: 'gitea', base_url: 'https://git.example.test',
+      admin_key: 'secret', mode: 'minted', enabled: true,
+    });
+    const res = await fetch(`${base}/api/admin/git-hosts/options`, { headers: { cookie: adminCookie } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.items.length, 1);
+    assert.deepEqual(Object.keys(body.items[0]).sort(), ['base_url', 'enabled', 'id', 'mode', 'name', 'provider']);
+    const paged = await (await fetch(`${base}/api/admin/git-hosts?page=1&page_size=5`, { headers: { cookie: adminCookie } })).json();
+    assert.equal(paged.pagination.page_size, 5);
+    assert.equal(paged.pagination.total, 1);
   } finally {
     await close();
   }

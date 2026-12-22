@@ -2,6 +2,8 @@
 import { onMounted, reactive, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import ModalShell from '../components/ModalShell.vue';
+import Pagination from '../components/Pagination.vue';
+import { clampPageOf, normalizePagination } from '../lib/pagination';
 import { useAdminStore, type GitHost } from '../stores/admin';
 
 const { t } = useI18n();
@@ -74,8 +76,44 @@ async function confirmDelete() {
 }
 
 onMounted(() => {
-  void admin.loadGitHosts();
+  void loadHosts({ page: 1 });
 });
+
+// issue #1213 评审返修：数据缩水后页码越界 ⇒ 夹到末页并重拉一次（只重拉一次，防循环）。
+async function loadHosts(
+  opts: { page?: number; page_size?: number },
+  allowClamp = true,
+): Promise<void> {
+  const err = await admin.loadGitHosts(opts);
+  if (err || !allowClamp) return;
+  const p = normalizePagination({
+    page: admin.gitHostsPage,
+    page_size: admin.gitHostsPageSize,
+    total: admin.gitHostsTotal,
+    total_pages: admin.gitHostsTotalPages,
+  }, {
+    page: admin.gitHostsPage,
+    pageSize: admin.gitHostsPageSize,
+    itemCount: admin.gitHosts.length,
+  });
+  const clampTo = clampPageOf(p);
+  if (clampTo !== null) await loadHosts({ page: clampTo, page_size: admin.gitHostsPageSize }, false);
+}
+
+// issue #1213 / §1.3：页码式分页（切每页条数时组件同发 update:page(1)，吞掉配对事件）。
+let skipPairedPageEvent = false;
+
+function onPageChange(next: number): void {
+  if (skipPairedPageEvent) return;
+  if (next === admin.gitHostsPage) return;
+  void loadHosts({ page: next, page_size: admin.gitHostsPageSize });
+}
+
+function onPageSizeChange(next: number): void {
+  skipPairedPageEvent = true;
+  queueMicrotask(() => { skipPairedPageEvent = false; });
+  void loadHosts({ page: 1, page_size: next });
+}
 </script>
 
 <template>
@@ -134,6 +172,18 @@ onMounted(() => {
           </p>
         </article>
       </div>
+
+      <Pagination
+        v-if="!admin.gitHostsErr && admin.gitHostsTotal > 0"
+        :page="admin.gitHostsPage"
+        :page_size="admin.gitHostsPageSize"
+        :total="admin.gitHostsTotal"
+        :total_pages="admin.gitHostsTotalPages"
+        :loading="admin.gitHostsLoading"
+        data-test="git-hosts-pagination"
+        @update:page="onPageChange"
+        @update:page-size="onPageSizeChange"
+      />
 
       <button
         type="button"

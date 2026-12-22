@@ -1882,7 +1882,11 @@ async function routeApi(req, res, ctx, url) {
     if (req.method !== 'GET') throw methodNotAllowed();
     const s = await requireSession(req, ctx);
     const fde = marketFdeOf(s);
-    return sendJson(res, 200, await market.listUserItems({ pool: ctx.pool, fdeId: fde.id }));
+    // issue #1213 / §1.3：页码式分页（只列 published，无额外筛选参数）。
+    return sendJson(res, 200, await market.listUserItems({
+      pool: ctx.pool, fdeId: fde.id,
+      page: url.searchParams.get('page'), page_size: url.searchParams.get('page_size'),
+    }));
   }
   const marketItemMatch = pathname.match(/^\/api\/market\/items\/([^/]+)$/);
   if (marketItemMatch) {
@@ -2146,7 +2150,11 @@ async function handleAdminApi(req, res, ctx, url) {
   // 界面上一个读面都没有 ⇒ 「FDE 报 0.1.69、portal 报 0.1.68」分裂一小时无人发现。
   // 为什么放管理台而不做用户侧工作台：两个引擎数并排给 FDE 看需要解释文案，那会变成第二个会漂的账（判据 C）。
   if (pathname === '/api/admin/version' && req.method === 'GET') {
-    return sendJson(res, 200, await aboutPanel({ pool: ctx.pool, log: ctx.log }));
+    // issue #1213 / §1.3：每台 FDE 列表改成页码式（`items` + `pagination`），其余段不变。
+    return sendJson(res, 200, await aboutPanel({
+      pool: ctx.pool, log: ctx.log,
+      page: url.searchParams.get('page'), page_size: url.searchParams.get('page_size'),
+    }));
   }
 
   // ---- issue #650：管理台「系统」tab 的后端面（宿主 CPU / 内存 / 磁盘 / 容器数）----------------
@@ -2669,7 +2677,10 @@ async function handleAdminApi(req, res, ctx, url) {
   if (pathname === '/api/admin/git-hosts') {
     // audit: 委托 — git-hosts.js createGitHost 在同一数据修改 CTE 语句内记 admin.git_host_created。
     if (req.method === 'GET') {
-      return sendJson(res, 200, await gitHosts.listGitHosts(ctx.pool));
+      // issue #1213 / §1.3：页码式分页（`?page=&page_size=` ⇒ `{ items, pagination }`）。
+      return sendJson(res, 200, await gitHosts.listGitHosts(ctx.pool, {
+        page: url.searchParams.get('page'), page_size: url.searchParams.get('page_size'),
+      }));
     }
     if (req.method === 'POST') {
       // audit: 委托 — gitHosts.createGitHost（git-hosts.js）在同一数据修改 CTE 语句内 INSERT audit_log 记 admin.git_host_created。
@@ -2679,6 +2690,11 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 201, { host });
     }
     throw methodNotAllowed();
+  }
+  // ---- issue #1213：git host 下拉的最小全量读面（同 `/api/admin/fdes` 口径）。----
+  // 不随列表分页失效：建号下拉要的是**全部** enabled host。必须在 `/:id` 正则之前匹配。
+  if (pathname === '/api/admin/git-hosts/options' && req.method === 'GET') {
+    return sendJson(res, 200, await gitHosts.listGitHostOptions(ctx.pool));
   }
   const adminGitHostMatch = pathname.match(/^\/api\/admin\/git-hosts\/([^/]+)$/);
   if (adminGitHostMatch) {
@@ -2980,7 +2996,10 @@ async function handleAdminApi(req, res, ctx, url) {
         throw new HttpError(400, 'validation_failed', 'state 只允许 draft/published/retired',
           { en: 'state only allows draft/published/retired', details: { field: 'state', state } });
       }
-      return sendJson(res, 200, await market.listAdminItems({ pool: ctx.pool, state: state || null }));
+      return sendJson(res, 200, await market.listAdminItems({
+        pool: ctx.pool, state: state || null,
+        page: url.searchParams.get('page'), page_size: url.searchParams.get('page_size'),
+      }));
     }
     if (req.method === 'POST') {
       requireJson(req);

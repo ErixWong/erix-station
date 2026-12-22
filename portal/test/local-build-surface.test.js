@@ -166,7 +166,7 @@ test('#643B-3a：`aboutPanel()` 顶层 `localBuild` 随 build-info 变，且 `se
       `#586 那条「server 每格都是字符串」的不变式不许被本单放宽：${JSON.stringify(panel.server)}`);
   }
   // 顶层键集合：本单只加 `localBuild` 一格，别的键一个不许少（面板的读面是契约 §4.16）。
-  for (const key of ['server', 'platformEngine', 'buildInfoPath', 'fdes', 'fdesPresent', 'provenance']) {
+  for (const key of ['server', 'platformEngine', 'buildInfoPath', 'items', 'pagination', 'fdesPresent', 'provenance']) {
     assert.ok(key in local, `既有键 ${key} 被本单弄丢了`);
   }
 });

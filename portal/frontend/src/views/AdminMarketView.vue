@@ -63,6 +63,8 @@ import {
   type McpSecretSlot,
 } from '../lib/market';
 import ModalShell from '../components/ModalShell.vue';
+import Pagination from '../components/Pagination.vue';
+import { clampPageOf, normalizePagination } from '../lib/pagination';
 
 const { t } = useI18n();
 
@@ -77,27 +79,69 @@ const stateFilter = ref('');
 const busyId = ref<string | null>(null);
 
 function listPath(): string {
-  return stateFilter.value === ''
-    ? ADMIN_MARKET_ITEMS_PATH
-    : `${ADMIN_MARKET_ITEMS_PATH}?state=${encodeURIComponent(stateFilter.value)}`;
+  const qs = new URLSearchParams();
+  if (stateFilter.value !== '') qs.set('state', stateFilter.value);
+  qs.set('page', String(page.value));
+  qs.set('page_size', String(pageSize.value));
+  return `${ADMIN_MARKET_ITEMS_PATH}?${qs.toString()}`;
 }
 
-async function load(): Promise<void> {
+// issue #1213 / §1.3：页码式分页状态 + 请求代次（并发筛选/翻页丢弃过期响应）。
+const page = ref(1);
+const pageSize = ref(10);
+const total = ref(0);
+const totalPages = ref(0);
+let loadSeq = 0;
+
+async function load(allowClamp = true): Promise<void> {
+  const seq = ++loadSeq;
+  const wantPage = page.value;
+  const wantSize = pageSize.value;
   loading.value = true;
   loadError.value = null;
   try {
-    rows.value = normalizeAdminItems(await api(listPath()));
+    const body = await api<{ items?: unknown; pagination?: unknown }>(listPath());
+    if (seq !== loadSeq) return;
+    const pageRows = normalizeAdminItems(body);
+    rows.value = pageRows;
+    const p = normalizePagination(body?.pagination, { page: wantPage, pageSize: wantSize, itemCount: pageRows.length });
+    page.value = p.page;
+    pageSize.value = p.page_size;
+    total.value = p.total;
+    totalPages.value = p.total_pages;
+    const clampTo = clampPageOf(p);
+    if (allowClamp && clampTo !== null) {
+      // 数据缩水后页码越界：夹到末页并重拉一次（只重拉一次，防循环），不显示全局空态。
+      page.value = clampTo;
+      return load(false);
+    }
   } catch (e) {
+    if (seq !== loadSeq) return;
     rows.value = [];
+    total.value = 0;
+    totalPages.value = 0;
     loadError.value = marketErrorText(e);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
 onMounted(() => { void load(); });
 
 function onFilterChange(): void {
+  page.value = 1;
+  void load();
+}
+
+function onPageChange(next: number): void {
+  if (next === page.value) return;
+  page.value = next;
+  void load();
+}
+
+function onPageSizeChange(next: number): void {
+  pageSize.value = next;
+  page.value = 1;
   void load();
 }
 
@@ -718,6 +762,18 @@ function invalid(key: AdminFieldKey): boolean {
       data-test="market-empty"
       class="text-sm text-black/50"
     >{{ t('admin.market.empty') }}</p>
+
+    <Pagination
+      v-if="!loadError && total > 0"
+      :page="page"
+      :page_size="pageSize"
+      :total="total"
+      :total_pages="totalPages"
+      :loading="loading"
+      data-test="market-pagination"
+      @update:page="onPageChange"
+      @update:page-size="onPageSizeChange"
+    />
 
     <!-- 详情：文件清单 + 扫描结果（§7-7，不回包内容）-->
     <section

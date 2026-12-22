@@ -67,6 +67,39 @@ const PASSWORD_FILE_CANDIDATES = (process.env.ADMIN_PASSWORD_FILE
   ? [process.env.ADMIN_PASSWORD_FILE]
   : credsFileCandidates('admin'))
   .map((p) => p.replace(/^~/, os.homedir()));
+/**
+/** 拉全 `/api/admin/version` 的 FDE 列表（#1213：页码式 `items` + `pagination`，默认一页 10 条）。
+ * 逐页（`page_size=100`）拼齐；超过页数硬上限时**抛错**（不能把截断的一半当全量）——
+ * 调用方把带 `hardFail` 标记的错记进 `probe.hardFailures`，由总是跑的哨兵用例判红。
+ * 返回的 json 同时带 `fdes`（全量行，旧字段名）与 `items`，下游对账断言不需要关心分页细节。 */
+const MAX_VERSION_PAGES = 50;
+async function fetchVersionAll(cookieHeader) {
+  const rows = [];
+  let base = null;
+  let totalPages = 1;
+  for (let page = 1; page <= totalPages && page <= MAX_VERSION_PAGES; page += 1) {
+    const v = await fetchJson(`${PORTAL}/api/admin/version?page=${page}&page_size=100`, {
+      headers: { Cookie: cookieHeader }, timeoutMs: 15_000,
+    });
+    if (v.status !== 200) return { status: v.status, json: v.json, text: v.text };
+    const j = v.json ?? {};
+    base = base ?? v;
+    rows.push(...(j.items ?? j.fdes ?? []));
+    totalPages = Number(j.pagination?.total_pages) || 1;
+  }
+  if (totalPages > MAX_VERSION_PAGES) {
+    const err = new Error(`/api/admin/version 的 total_pages=${totalPages} 超过拉全硬上限 ${MAX_VERSION_PAGES} 页`
+      + '（静默截断会把半份列表当全量 ⇒ 对账失去意义）；调大 page_size 或硬上限后再跑');
+    err.hardFail = true;
+    throw err;
+  }
+  return {
+    status: 200,
+    json: { ...(base?.json ?? {}), items: rows, fdes: rows },
+    text: base?.text,
+  };
+}
+
 /** 报错文案用：缺口令时列出试过的路径（新前旧后）。 */
 const PASSWORD_FILE = PASSWORD_FILE_CANDIDATES.join(' 或 ');
 /** portal 镜像内 build-info 的位置（`portal/src/version-info.js` 的 `BUILD_INFO_PATH`；产品不许改，测试这边跟着钉）。 */
@@ -185,6 +218,7 @@ const probe = {
   loginBody: null,
   buildInfo: null,       // 容器内 /app/build-info.json
   versionNoBaseline: null, // /api/admin/version 不是 200 时的那句话（C1/U1 靠它说「为什么没有基准」）
+  hardFailures: [],       // 不能降级成 skip 的硬错（例如分页拉全被硬上限截断）
 };
 
 async function gather() {
@@ -229,7 +263,9 @@ async function gather() {
     return;
   }
   try {
-    const v = await fetchJson(`${PORTAL}/api/admin/version`, { headers: { Cookie: login.cookies.join('; ') }, timeoutMs: 15_000 });
+    // #1213：`/api/admin/version` 的 FDE 列表是页码式（`items` + `pagination`）⇒ 按页拉齐全部行，
+    // 并把结果同时挂成 `items` / `fdes`（下游对账读的是全量行，不依赖某一页）。
+    const v = await fetchVersionAll(login.cookies.join('; '));
     probe.version = { status: v.status, json: v.json, text: v.text };
     if (v.status !== 200) {
       // 200 以外都**不断在探测里**：留给 A2 报「HTTP 期望 200 得到 xxx」，这里只是没有可用读数。
@@ -239,6 +275,7 @@ async function gather() {
     // #938 办③：这一跳抛错时 **A2/A3 的静态 skip 谓词与哨兵登记表都读 `apiAdmin`**（见 `:326`/`:365` 的
     // `{ skip: probe.reasons.apiAdmin }` 与 `NAMED_HTTP_LEGS`）。以前只设 container/ui ⇒ `apiAdmin` 为空
     // ⇒ 哨兵把 A2/A3 记成「跑过」，实际是被 `need()`（`:284`）在运行时 `t.skip()` 掉的 ⇒ 假绿。三者一起设。
+    if (err.hardFail) probe.hardFailures.push(err.message);
     probe.reasons.apiAdmin = `${err.message} ⇒ /api/admin/version 没拿到 ⇒ A2/A3 无基准`;
     probe.reasons.container = `${err.message} ⇒ 容器腿没有对账基准`;
     probe.reasons.ui = `${err.message} ⇒ UI 腿要用 API 读数当期望值`;
@@ -579,6 +616,11 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
     if (password === null) { t.diagnostic(`SKIP (ui)：缺口令文件 ${PASSWORD_FILE}`); t.skip(); return; }
 
     const api = version.json;
+    // #1213：UI 的「Engine per FDE」只渲染**当前页**（默认 page=1&page_size=10），不再要求一页装下全量 FDE。
+    // 逐页拉全的 `api.fdes` 仍是 API 腿的全量基准；UI 断言只对「第一页那几行」+ 总数负责。
+    const UI_PAGE_SIZE = 10; // 与 AdminAboutView 的默认 page_size 一致
+    const uiRows = (api.fdes ?? []).slice(0, UI_PAGE_SIZE);
+    const apiTotal = (api.fdes ?? []).length;
     const uid = `${process.pid}-${Date.now()}`;
     const scriptHost = path.join(os.tmpdir(), `version-surface-e2e-${uid}.mjs`);
     const cfgHost = path.join(os.tmpdir(), `version-surface-e2e-${uid}.json`);
@@ -594,7 +636,8 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
         revision: api.server.revision,
         engine: api.platformEngine?.version,
         buildInfoPath: api.buildInfoPath,
-        fdeNames: (api.fdes ?? []).map((row) => row.name),
+        fdeNames: uiRows.map((row) => row.name),
+        fdeTotal: apiTotal,
       },
     }), { mode: 0o600 });
 
@@ -631,7 +674,7 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
       for (const title of ['Server (portal image)', 'Platform engine', 'Engine per FDE']) {
         assert.ok(text.includes(title), `页面里没有区块标题「${title}」（语言没钉成 en？标题表 i18n/locales/en.ts 的 admin.about）`);
       }
-      assert.ok(!/Engine per FDE[\s\S]{0,80}(no FDE containers|could not be read)/.test(text), `FDE 段在说「没有 FDE」或「读不到」，而 API 给了 ${(api.fdes ?? []).length} 台：${JSON.stringify(text.slice(text.indexOf('Engine per FDE'), text.indexOf('Engine per FDE') + 200))}`);
+      assert.ok(!/Engine per FDE[\s\S]{0,80}(no FDE containers|could not be read)/.test(text), `FDE 段在说「没有 FDE」或「读不到」，而 API 给了 ${apiTotal} 台：${JSON.stringify(text.slice(text.indexOf('Engine per FDE'), text.indexOf('Engine per FDE') + 200))}`);
 
       // ② 页面显示的数字 == API 刚报的数字（逐格）。页面自己推算/取整就会漂 ⇒ 前端 spec 钉过形状，这里钉**真数据**。
       assert.equal(report.page.serverStation, api.server.station, `服务端版本格显示 ${JSON.stringify(report.page.serverStation)}，API 说 ${JSON.stringify(api.server.station)}`);
@@ -650,16 +693,18 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
       assert.ok(String(report.page.serverPath).includes(String(api.buildInfoPath)),
         `页面没透出实际读过的 build-info 路径（显示 ${JSON.stringify(report.page.serverPath)}，API 说 ${JSON.stringify(api.buildInfoPath)}）`);
 
-      // ③ 第三格是**快照**：每台 FDE 都必须带口径字样，且页面上的行必须就是 API 给的那几台。
-      assert.ok(report.page.fdeRows >= 1, `FDE 段一行都没有（API 报了 ${(api.fdes ?? []).length} 台）：${JSON.stringify(report.page.aboutUnreadable ?? report.page.sections)}`);
+      // ③ 第三格是**快照**：页面上的行必须就是 API 第一页的那几行（`page=1&page_size=10`），总数仍是全量。
+      assert.ok(report.page.fdeRows >= 1, `FDE 段一行都没有（API 共报了 ${apiTotal} 台、第一页期望 ${uiRows.length} 台）：${JSON.stringify(report.page.aboutUnreadable ?? report.page.sections)}`);
+      assert.equal(report.page.fdeRows, uiRows.length,
+        `FDE 段应当渲染第一页的 ${uiRows.length} 行（API 共 ${apiTotal} 台，默认 page_size=${UI_PAGE_SIZE}），实际 ${report.page.fdeRows} 行`);
       assert.ok(report.page.snapshotLabels >= report.page.fdeRows,
         `「provision-time snapshot」标注 ${report.page.snapshotLabels} 个 < FDE 行 ${report.page.fdeRows} 台 ⇒ 有一台没标口径，会被当成实时事实`);
-      for (const name of (api.fdes ?? []).map((row) => row.name)) {
-        assert.ok((report.page.fdeNames ?? []).includes(name), `API 里的 FDE ${JSON.stringify(name)} 在页面上找不到（页面自己过滤了？应渲染 fdes[] 全量，含 revoked）`);
+      for (const name of uiRows.map((row) => row.name)) {
+        assert.ok((report.page.fdeNames ?? []).includes(name), `API 第一页里的 FDE ${JSON.stringify(name)} 在页面上找不到（页面自己过滤了？应渲染当前页全量，含 revoked）`);
       }
-      // 每一行的**版本值**也得是 API 那个数（前端只搬运，不推算；顺序与 fdes[] 一致）。
+      // 每一行的**版本值**也得是 API 那个数（前端只搬运，不推算；顺序与第一页一致）。
       const shown = new Map((report.page.fdeNames ?? []).map((name, i) => [name, (report.page.fdeVersions ?? [])[i] ?? null]));
-      for (const row of api.fdes ?? []) {
+      for (const row of uiRows) {
         const want = UNKNOWNISH(row.agentVersion) ? 'unknown' : row.agentVersion;
         assert.equal(shown.get(row.name), want, `FDE ${JSON.stringify(row.name)} 的版本格显示 ${JSON.stringify(shown.get(row.name))}，API 的 agent_version=${JSON.stringify(row.agentVersion)}`);
       }
@@ -690,6 +735,13 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
       tryQuiet(() => fs.rmSync(scriptHost, { force: true }));
       tryQuiet(() => fs.rmSync(cfgHost, { force: true }));
     }
+  });
+
+test('哨兵：分页拉全不得静默截断（页数硬上限 exceeded ⇒ 判红）',
+  { timeout: 10_000 }, (t) => {
+    for (const msg of probe.hardFailures) t.diagnostic(msg);
+    assert.equal(probe.hardFailures.length, 0,
+      `硬错（不能降级成 skip）：${probe.hardFailures.join(' | ')}`);
   });
 
 // ---------------------------------------------------------------------------

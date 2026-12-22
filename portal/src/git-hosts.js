@@ -2,6 +2,7 @@
 
 // 动作名是跨端面契约（issue #986 片 A / `docs/design/admin-audit.md` §3）：写侧只 import 常量，不再抄字符串。
 import { ACTIONS, changes } from '../shared/audit-actions.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 
 const HOST_FIELDS = `id, name, provider, base_url, admin_key, mode, enabled, created_at, updated_at`;
 const PROVIDERS = new Set(['gitea', 'github', 'gitlab']);
@@ -108,9 +109,40 @@ function mapConflict(err) {
   }
 }
 
-export async function listGitHosts(pool) {
-  const result = await pool.query(`SELECT ${HOST_FIELDS} FROM git_hosts ORDER BY name`);
-  return { items: result.rows.map(toGitHost) };
+export async function listGitHosts(pool, { page, page_size } = {}) {
+  // issue #1213 / §1.3 页码式分页：同 WHERE（全表）的 COUNT(*) → 越界短路 → LIMIT/OFFSET。
+  // 稳定全序 `name ASC, id ASC`（name 已 UNIQUE，补 id 兜底）。
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(page_size);
+  const countRow = await pool.query('SELECT COUNT(*)::int AS total FROM git_hosts');
+  const total = Number(countRow.rows?.[0]?.total) || 0;
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination };
+  }
+  const result = await pool.query(
+    `SELECT ${HOST_FIELDS} FROM git_hosts ORDER BY name, id LIMIT $1 OFFSET $2`,
+    [safePageSize, (safePage - 1) * safePageSize]);
+  return { items: result.rows.map(toGitHost), pagination };
+}
+
+/**
+ * 下拉用的**最小全量**读面（同 `/api/admin/fdes` 的口径，issue #1213）：只回选项需要的字段，
+ * 不随列表分页失效（少一页就是静静地少选项）。零副作用、零新错误码。
+ */
+export async function listGitHostOptions(pool) {
+  const result = await pool.query(
+    'SELECT id, name, provider, base_url, mode, enabled FROM git_hosts ORDER BY name, id');
+  return {
+    items: result.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      provider: row.provider,
+      base_url: row.base_url,
+      mode: row.mode,
+      enabled: row.enabled,
+    })),
+  };
 }
 
 export async function createGitHost(pool, fields = {}, { actorId = null } = {}) {

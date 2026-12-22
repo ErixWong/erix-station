@@ -10,7 +10,7 @@ import { useI18n } from 'vue-i18n';
 import { api, ApiError } from '../api';
 import { DEDICATED_SLOT_KEYS, slotAcceptsType } from '@shared/llm-slots';
 import { modelOptionLabel } from '../lib/modelLabel';
-import { useAdminStore, type AdminUser, type GitHost, type LlmModel, type LlmProvider } from '../stores/admin';
+import { useAdminStore, type AdminUser, type GitHostOption, type LlmModel, type LlmProvider } from '../stores/admin';
 
 // issue #101 P3：pane 文案走 i18n（admin.llm.*）；服务端透传的 error.message 不译，
 // 仅前缀（「错误：」/「已拒绝（409）：」）走 t()。
@@ -20,7 +20,13 @@ const admin = useAdminStore();
 const props = defineProps<{
   user: AdminUser;
   providers: LlmProvider[];
-  gitHosts: GitHost[];
+  gitHosts: GitHostOption[];
+  /** issue #1213 评审返修：git host 选项未加载完 / 加载失败时凭据表单不得静默消失。 */
+  gitHostsLoading?: boolean;
+  gitHostsError?: string | null;
+}>();
+const emit = defineEmits<{
+  (e: 'retry-git-hosts'): void;
 }>();
 
 // config 回显结构（GET /api/admin/fdes/<fde>/llm → { config, active_run }；
@@ -545,8 +551,29 @@ async function onSaveBudget() {
       <p v-else-if="!usageDays.length" class="text-xs text-black/45">{{ t('admin.llm.usageEmpty') }}</p>
     </div>
 
+    <p
+      v-if="awaitingCredential && props.gitHostsLoading"
+      data-test="git-credential-git-hosts-loading"
+      class="mt-3 text-xs text-black/55"
+      role="status"
+    >{{ t('admin.repos.credentialGitHostsLoading') }}</p>
+    <div
+      v-else-if="awaitingCredential && (props.gitHostsError || !selectedGitHost)"
+      data-test="git-credential-git-hosts-error"
+      class="mt-3 grid gap-1 rounded-md border border-red-600/40 bg-red-50 p-3"
+    >
+      <p class="syserr text-sm" role="alert">
+        {{ props.gitHostsError ? t('admin.repos.credentialGitHostsError', { error: props.gitHostsError }) : t('admin.repos.credentialGitHostMissing') }}
+      </p>
+      <button
+        type="button"
+        data-test="retry-git-hosts"
+        class="justify-self-start rounded-md border border-black/20 bg-white px-2 py-0.5 text-xs hover:bg-black/5"
+        @click="emit('retry-git-hosts')"
+      >{{ t('admin.repos.retryGitHosts') }}</button>
+    </div>
     <form
-      v-if="awaitingCredential && selectedGitHost?.mode === 'per_fde_pat'"
+      v-else-if="awaitingCredential && selectedGitHost?.mode === 'per_fde_pat'"
       data-test="git-credential-form"
       class="mt-3 grid gap-2 rounded-md border border-amber-500 bg-amber-50 p-3"
       @submit.prevent="onSaveGitCredential"

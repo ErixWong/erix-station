@@ -335,7 +335,8 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
     // 列表已分页（#1213）⇒ 只有存量 `eric` 需要判存在，按 login 查（不再拉全量第一页）。
     const existingUsers = await fetchUsersByLogin('eric', adminCookies);
 
-    const gitHostsResponse = await requestJson('/api/admin/git-hosts', { cookies: adminCookies });
+    // #1213：`/api/admin/git-hosts` 已改页码式；建号下拉/脚本找启用 host 走最小全量读面 `/options`。
+    const gitHostsResponse = await requestJson('/api/admin/git-hosts/options', { cookies: adminCookies });
     assert.equal(gitHostsResponse.status, 200, `Git host 目录不可用：${statusMessage(gitHostsResponse)}`);
     const gitHost = gitHostsResponse.json?.items?.find((item) => item.enabled === true && item.provider !== 'azure');
     assert.ok(gitHost, '没有可用于开户的启用 Git host，无法构造合法的 POST /api/admin/users');

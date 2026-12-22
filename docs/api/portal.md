@@ -74,7 +74,7 @@
 | Admin | `PUT /api/admin/mail/settings` | **Mail channel configuration: write** (#449, §4.12). The password is **write-only**: a missing key = no change, `null`/`""` = clear; after persisting, the cache is invalidated **immediately** (does not wait for the 60s TTL) |
 | Admin | `POST /api/admin/mail/test` | **Sends one test email using the saved configuration** (#449, §4.12). When not enabled ⇒ `409 mail_not_configured`; 5 times per hour per admin |
 | Admin | `GET /api/admin/upload/settings` | **Single-file upload limit: read** (#485 slice A, §4.15). It returns the **currently effective value** + the **source** (`db`/`env`/`default`) + the allowed range; when the table does not exist / the read fails it still returns `200` (not 500)|
-| Admin | `GET /api/admin/version` | **the three version fields (the "About" panel)** (#586, §4.16). read-only: server side / platform-side engine / each FDE, the three sections each mark their source; no new error codes |
+| Admin | `GET /api/admin/version` | **the three version fields (the "About" panel)** (#586, §4.16; #1213 page-numbered FDE list). read-only: server side / platform-side engine / each FDE (`items` + `pagination`), the three sections each mark their source; no new error codes |
 | Admin | `PUT /api/admin/upload/settings` | **Single-file upload limit: write** (#485 slice A, §4.15). `{maxFileBytes}` must be a JSON integer between `1 MiB` and `1 GiB`, otherwise `400 validation_failed` and **nothing is persisted**; **the next upload takes effect** (no cache ⇒ no restart needed, and nothing needs to be invalidated)|
 | Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the three blocks (the `~/AGENTS.md` full-section override / conversation-title system / coach-judge system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
 | Admin | `PUT /api/admin/prompts/agents-md` | **Platform convention full-section override: write** (#596 slice A, §4.19). `{text}` (`""` = restore the built-in template) ≤ 16384 bytes + the same rendering gate; effective timing same as above |
@@ -306,8 +306,10 @@ Response (one shared pagination DTO; the `items` shape is unchanged, the metadat
   and the shared `Pagination.vue` component.
 
 Which endpoints use which: `GET /api/admin/users`, `GET /api/admin/audit`, `GET /api/admin/macro-runs`,
-`GET /api/admin/macro-templates`, and `GET /api/admin/fdes/:fdeName/sessions` are page-numbered today; every other list
-(the user-facing `/api/sessions` and `/api/macro-templates`, file trees, event history) keeps cursor pagination.
+`GET /api/admin/macro-templates`, `GET /api/admin/fdes/:fdeName/sessions`, `GET /api/admin/market/items`,
+`GET /api/market/items`, the FDE list of `GET /api/admin/version`, and `GET /api/admin/git-hosts` are page-numbered
+today; every other list (the user-facing `/api/sessions` and `/api/macro-templates`, file trees, event history, and
+`GET /api/admin/fdes` / `GET /api/admin/git-hosts/options` full-list drop-down reads) keeps cursor pagination or stays full-list.
 
 ### 1.4 Idempotency of write operations
 
@@ -3785,7 +3787,7 @@ The three cells **must never be copied from one another**; `package.json` is **b
 while a git tag / image tag / digest says "which build I wanted", not "what is running". The portal tripwire in `ci.yml` and
 `release.yml` ④ guarantee that those four cells really were baked into the image (the full rule text is in `docs/ops/ci-release.md` and `runner/Dockerfile:155`).
 
-**Request**: `GET /api/admin/version` (no parameters). Authentication is the same as for the rest of `/api/admin/*` (`requireAdmin`: no session ⇒ `401 unauthorized`,
+**Request**: `GET /api/admin/version` (optional page-numbered parameters `?page=&page_size=`, §1.3; default `page=1`, `page_size=10`, max `100`, illegal values fall back; out-of-range `page` ⇒ empty `items` + real `pagination`). Authentication is the same as for the rest of `/api/admin/*` (`requireAdmin`: no session ⇒ `401 unauthorized`,
 non-admin ⇒ `403 forbidden`); read-only ⇒ a non-GET never lands on this endpoint (`404 not_found`, **no new error code**).
 
 **Response** `200 application/json`:
@@ -3795,11 +3797,12 @@ non-admin ⇒ `403 forbidden`); read-only ⇒ a non-GET never lands on this endp
   "server": { "station": "0.1.69", "revision": "02fd33ec…", "builtAt": "2026-11-16T03:45:00Z", "source": "build-info" },
   "platformEngine": { "version": "0.33.0" },
   "buildInfoPath": "/app/build-info.json",
-  "fdes": [
+  "items": [
     { "name": "alice", "agentVersion": "0.33.0", "image": "ghcr.io/…@sha256:…",
       "provisionedAt": "2026-11-16T02:00:00.000Z", "lastHeartbeatAt": "2026-11-16T04:00:00.000Z",
       "revoked": false, "versionSource": "containers.agent_version", "snapshot": "provision" }
   ],
+  "pagination": { "page": 1, "page_size": 10, "total": 1, "total_pages": 1 },
   "fdesPresent": true,
   "localBuild": false,
   "provenance": { "server": "build-info.json", "platformEngine": "build-info.json",
@@ -3807,6 +3810,10 @@ non-admin ⇒ `403 forbidden`); read-only ⇒ a non-GET never lands on this endp
 }
 ```
 
+- The per-FDE list is page-numbered (§1.3, issue #1213): it is returned as `items` + `pagination` (`page` / `page_size` / `total` / `total_pages`),
+  ordered by `fde_name ASC, id ASC`; `total` is the `COUNT(*) FROM containers` taken before the page query, and an out-of-range `page`
+  short-circuits to empty `items` with the real `pagination` metadata without running the list query. All other sections (`server`,
+  `platformEngine`, `buildInfoPath`, `localBuild`, `fdesPresent`, `provenance`) keep their shape unchanged.
 - **Every version cell is a string, and missing means the literal `unknown`** (never `undefined` / an empty string / `0`): a plausible-looking
   fake value is more poisonous than an empty one (the `0.1.0` incident recorded at the top of `runner/lib/build-info.js`).
 - `server.source` ∈ `build-info` | `env` | `package` | `unknown`: where this cell was actually read from. Inside an image it should be
@@ -3916,7 +3923,9 @@ The user-facing surface only sees entries whose `state='published'`.
 
 #### 4.17-1 `GET /api/market/items`
 
-`200`: `{"items":[<user-facing list item>], "budget":{"max_enabled":12,"enabled_now":<int>}}`.
+`200`: `{"items":[<user-facing list item>], "pagination":{"page":1,"page_size":10,"total":<int>,"total_pages":<int>}, "budget":{"max_enabled":12,"enabled_now":<int>}}`.
+Page-numbered (§1.3, issue #1213): `?page=&page_size=` (`page_size` default 10, max 100, illegal values fall back; `total` = `COUNT(*)` of
+`state='published'`; ordered by `slug ASC, id ASC`; out-of-range `page` returns empty `items` with the real `pagination` after the `COUNT(*)`).
 List item: `slug, kind, name, summary, version, tags[], tool_count, security_score,
 installed, installed_version(null|string), enabled, when_to_use, author, license, updated_at`.
 `version` is the **published version**, while `installed_version` is the version actually installed on this FDE (unequal = the page should offer "upgrade").
@@ -3961,7 +3970,7 @@ so re-enabling needs no re-download; going from disabled back to enabled must pa
 
 | Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/admin/market/items` | `GET` | `?state=draft\|published\|retired` (default all; an illegal value is 400, never silently treated as "no filter"). Each entry of `{"items":[...]}` additionally carries `id, state, installs` (the install count). **Does not return content** |
+| `/api/admin/market/items` | `GET` | `?state=draft\|published\|retired` (default all; an illegal value is 400, never silently treated as "no filter") plus page-numbered `?page=&page_size=` (§1.3; default 10 / max 100; same-WHERE `COUNT(*)`; ordered by `slug ASC, id ASC`; out-of-range page short-circuits to empty `items`). Response is `{"items":[...], "pagination":{...}}`; each item additionally carries `id, state, installs` (the install count). **Does not return content** |
 | `/api/admin/market/items` | `POST` | publish a new entry (metadata + `bundle`) ⇒ `201 {"item":{...}}`. Lands in `draft` by default; with an explicit `state:"published"` it also writes `published_at` |
 | `/api/admin/market/items/:id` | `GET` | detail: `{"item":{...,"tools":[...],"manifest":{...},"security_warnings":[...],"files":[{"path","bytes"}]}}` |
 | `/api/admin/market/items/:id` | `PUT` | change metadata, or **ship a new version carrying a `bundle`** (with a bundle, `version` is required and must differ from the current one, otherwise 400) |
@@ -6574,7 +6583,15 @@ All routes require the existing `requireAdmin` authorization. `git_hosts.mode` i
 
 ### `GET /api/admin/git-hosts`
 
-Returns `{ "items": [host, ...] }`, where each host contains `id`, `name`, `provider`, `base_url`, masked `admin_key`, `admin_key_configured`, derived `mode` (`minted` or `per_fde_pat`), and `enabled`.
+Page-numbered (§1.3, issue #1213): accepts `?page=&page_size=` (default 10, max 100, illegal values fall back) and returns
+`{ "items": [host, ...], "pagination": { "page", "page_size", "total", "total_pages" } }`, where each host contains `id`, `name`,
+`provider`, `base_url`, masked `admin_key`, `admin_key_configured`, derived `mode` (`minted` or `per_fde_pat`), and `enabled`.
+Ordered by `name ASC, id ASC`; `total` is `COUNT(*) FROM git_hosts`; an out-of-range `page` short-circuits to empty `items` with the real `pagination`.
+
+### `GET /api/admin/git-hosts/options`
+
+The **full, minimal-field** read for select drop-downs (issue #1213, same shape as `GET /api/admin/fdes`): always returns every host
+(never shrinks with list pagination) as `{ "items": [{ "id", "name", "provider", "base_url", "mode", "enabled" }, ...] }`; no `admin_key`.
 
 ### `POST /api/admin/git-hosts`
 

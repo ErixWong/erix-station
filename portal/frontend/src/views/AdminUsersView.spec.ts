@@ -1479,7 +1479,7 @@ describe('AdminUsersView 页码式分页（mount + fetch 桩，issue #1213）', 
           },
         });
       }
-      if (url === '/api/admin/git-hosts') {
+      if (url.startsWith('/api/admin/git-hosts')) {
         return json(200, {
           items: [{ id: 'gh1', name: 'gitea', provider: 'gitea', base_url: 'https://g.example.com', admin_key: null, admin_key_configured: true, mode: 'minted', enabled: true }],
         });
@@ -1534,5 +1534,90 @@ describe('AdminUsersView 页码式分页（mount + fetch 桩，issue #1213）', 
     // 新用户那一行真的渲染出来了
     expect(w.findAll('[data-test="user-row"]')).toHaveLength(1);
     expect(w.text()).toContain(NEW_LOGIN);
+  });
+});
+
+// ── issue #1213 评审返修：建号表单的 git host 选项加载失败不得静默 ──
+describe('AdminUsersView git host 选项加载中 / 失败提示（评审返修）', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const json = (status: number, body: unknown): Response =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  it('options 失败 ⇒ 错误行可见 + 点重试再发请求并恢复下拉选项', async () => {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    let fail = true;
+    let optionCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === '/api/admin/git-hosts/options') {
+        optionCalls += 1;
+        if (fail) return json(500, { error: { code: 'internal', message: 'boom-options' } });
+        return json(200, {
+          items: [{ id: 'gh1', name: 'gitea-main', provider: 'gitea', enabled: true, mode: 'minted' }],
+        });
+      }
+      if (matchesUsersList(url)) {
+        return json(200, { items: [], pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 } });
+      }
+      return json(200, { items: [], rows: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    expect(optionCalls).toBe(1);
+
+    await w.get('[data-test="open-add-user"]').trigger('click');
+    await flushPromises();
+    const form = w.get('[data-test="add-user-form"]');
+    const errBox = form.get('[data-test="git-host-options-error"]');
+    expect(errBox.text()).toContain('boom-options');
+    expect(errBox.attributes('role')).toBe('alert');
+
+    fail = false;
+    await form.get('[data-test="retry-git-hosts"]').trigger('click');
+    await flushPromises();
+    expect(optionCalls).toBe(2);
+    expect(form.find('[data-test="git-host-options-error"]').exists()).toBe(false);
+    expect(form.get('[data-test="new-user-git-host"]').text()).toContain('gitea-main');
+  });
+
+  it('options 请求在途 ⇒ 建号表单显示 loading 状态而不是错误行', async () => {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    let release!: (r: Response) => void;
+    const pending = new Promise<Response>((resolve) => { release = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === '/api/admin/git-hosts/options') return pending;
+      if (matchesUsersList(url)) {
+        return json(200, { items: [], pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 } });
+      }
+      return json(200, { items: [], rows: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    await w.get('[data-test="open-add-user"]').trigger('click');
+    await flushPromises();
+    const form = w.get('[data-test="add-user-form"]');
+    expect(form.find('[data-test="git-host-options-loading"]').exists()).toBe(true);
+    expect(form.find('[data-test="git-host-options-error"]').exists()).toBe(false);
+    release(json(200, { items: [] }));
+    await flushPromises();
+    expect(form.find('[data-test="git-host-options-loading"]').exists()).toBe(false);
   });
 });

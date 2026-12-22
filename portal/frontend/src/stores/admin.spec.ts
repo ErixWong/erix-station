@@ -756,3 +756,117 @@ describe('loadUsers / refreshUsers（GET /api/admin/users?q=&page=&page_size=，
     expect(admin.keyUsageTruncated).toBe(false);
   });
 });
+
+describe('loadVersionInfo 请求代次（#1213 评审返修）', () => {
+  const versionBody = (name: string, page: number, totalPages: number) => ({
+    server: { station: '1.0.0', revision: 'a'.repeat(40), builtAt: null, source: 'build-info' },
+    platformEngine: { version: '2.0.0' },
+    items: [{ name, agentVersion: '1.0.0' }],
+    fdesPresent: true,
+    pagination: { page, page_size: 10, total: totalPages * 10, total_pages: totalPages },
+  });
+
+  it('乱序响应：旧页（第 1 页）晚到 ⇒ 只保留最新页（第 2 页）的数据与页码，loading 不被旧请求提前关', async () => {
+    let releaseOld!: (r: Response) => void;
+    const oldResponse = new Promise<Response>((resolve) => { releaseOld = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const page = Number(new URL(url, 'http://x').searchParams.get('page'));
+      if (page === 1) return oldResponse;
+      return jsonResponse(200, versionBody('second-page', 2, 3));
+    }));
+    const admin = useAdminStore();
+
+    const oldReq = admin.loadVersionInfo({ page: 1, page_size: 10 });
+    await admin.loadVersionInfo({ page: 2, page_size: 10 });
+    expect(admin.versionInfo?.fdes.map((x) => x.name)).toEqual(['second-page']);
+    expect(admin.versionInfo?.pagination.page).toBe(2);
+    expect(admin.versionInfoLoading).toBe(false);
+
+    // 旧请求现在才回（带自己的条目与页码）——已被代次淘汰，一个字也不许写。
+    releaseOld(jsonResponse(200, versionBody('first-page', 1, 3)));
+    await oldReq;
+
+    expect(admin.versionInfo?.fdes.map((x) => x.name)).toEqual(['second-page']);
+    expect(admin.versionInfo?.pagination.page).toBe(2);
+    expect(admin.versionInfoLoading).toBe(false);
+  });
+
+  it('过期请求 reject：不写 versionInfoErr、不提前清 versionInfoLoading', async () => {
+    let releaseStale!: (r: Response) => void;
+    let releaseLatest!: (r: Response) => void;
+    const staleResponse = new Promise<Response>((resolve) => { releaseStale = resolve; });
+    const latestResponse = new Promise<Response>((resolve) => { releaseLatest = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const page = Number(new URL(url, 'http://x').searchParams.get('page'));
+      return page === 1 ? staleResponse : latestResponse;
+    }));
+    const admin = useAdminStore();
+
+    const staleReq = admin.loadVersionInfo({ page: 1, page_size: 10 });
+    const latestReq = admin.loadVersionInfo({ page: 2, page_size: 10 });
+    expect(admin.versionInfoLoading).toBe(true);
+
+    // 过期请求先失败：错不得上岸，loading 也不得被它关掉（当代请求还在飞）。
+    releaseStale(errorResponse(500, 'internal', 'boom'));
+    await staleReq;
+    expect(admin.versionInfoErr).toBeNull();
+    expect(admin.versionInfoLoading).toBe(true);
+
+    releaseLatest(jsonResponse(200, versionBody('fresh', 2, 3)));
+    await latestReq;
+    expect(admin.versionInfo?.fdes.map((x) => x.name)).toEqual(['fresh']);
+    expect(admin.versionInfoErr).toBeNull();
+    expect(admin.versionInfoLoading).toBe(false);
+  });
+});
+
+describe('loadGitHostOptions / loadGitHosts 的 loading 与错误（#1213 评审返修）', () => {
+  it('loadGitHostOptions：请求期间 gitHostOptionsLoading 为 true，失败后置错并关 loading，重试成功后清错', async () => {
+    let release!: (r: Response) => void;
+    const pending = new Promise<Response>((resolve) => { release = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async () => pending));
+    const admin = useAdminStore();
+
+    const p = admin.loadGitHostOptions();
+    expect(admin.gitHostOptionsLoading).toBe(true);
+    release(errorResponse(500, 'internal', 'boom'));
+    const err = await p;
+    expect(err).toBeTruthy();
+    expect(admin.gitHostOptionsErr).toBe(err);
+    expect(admin.gitHostOptionsLoading).toBe(false);
+    expect(admin.gitHostOptionsLoaded).toBe(false);
+
+    stubFetch(() => jsonResponse(200, { items: [{ id: 'h1', name: 'gitea', provider: 'gitea', enabled: true, mode: 'minted' }] }));
+    expect(await admin.loadGitHostOptions()).toBeNull();
+    expect(admin.gitHostOptionsErr).toBeNull();
+    expect(admin.gitHostOptionsLoaded).toBe(true);
+    expect(admin.gitHostOptions.map((h) => h.id)).toEqual(['h1']);
+    expect(admin.gitHostOptionsLoading).toBe(false);
+  });
+
+  it('loadGitHosts：请求期间 gitHostsLoading 为 true，过期响应不得提前关 loading', async () => {
+    let releaseFirst!: (r: Response) => void;
+    let releaseSecond!: (r: Response) => void;
+    const first = new Promise<Response>((resolve) => { releaseFirst = resolve; });
+    const second = new Promise<Response>((resolve) => { releaseSecond = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async () => first));
+    const admin = useAdminStore();
+
+    const req1 = admin.loadGitHosts({ page: 1 });
+    expect(admin.gitHostsLoading).toBe(true);
+    vi.stubGlobal('fetch', vi.fn(async () => second));
+    const req2 = admin.loadGitHosts({ page: 2 });
+
+    releaseFirst(jsonResponse(200, { items: [], pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 } }));
+    await req1;
+    expect(admin.gitHostsLoading).toBe(true);
+
+    releaseSecond(jsonResponse(200, { items: [], pagination: { page: 2, page_size: 10, total: 20, total_pages: 2 } }));
+    await req2;
+    expect(admin.gitHostsLoading).toBe(false);
+    expect(admin.gitHostsPage).toBe(2);
+    expect(admin.gitHostsTotal).toBe(20);
+  });
+});

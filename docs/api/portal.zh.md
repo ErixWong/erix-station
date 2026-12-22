@@ -74,7 +74,7 @@
 | 管理 | `PUT /api/admin/mail/settings` | **邮件通道配置：写**（#449，§4.12）。口令**只写**：键缺席 = 不修改、`null`/`""` = 清除；落库后缓存**立刻**失效（不等 60s TTL） |
 | 管理 | `POST /api/admin/mail/test` | **用已保存的配置发一封测试信**（#449，§4.12）。未启用 ⇒ `409 mail_not_configured`；每管理员 5 次/小时 |
 | 管理 | `GET /api/admin/upload/settings` | **单文件上传上限：读**（#485 片 A，§4.15）。回的是**当前生效值** + **来源**（`db`/`env`/`default`）+ 允许区间；表不存在/读失败也回 `200`（不是 500）|
-| 管理 | `GET /api/admin/version` | **版本三格（「关于」面板）**（#586，§4.16）。只读：服务端 / 平台侧引擎 / 每台 FDE，三段各自标来源；不新增错误码 |
+| 管理 | `GET /api/admin/version` | **版本三格（「关于」面板）**（#586，§4.16；#1213 的 FDE 列表改页码式）。只读：服务端 / 平台侧引擎 / 每台 FDE（`items` + `pagination`），三段各自标来源；不新增错误码 |
 | 管理 | `PUT /api/admin/upload/settings` | **单文件上传上限：写**（#485 片 A，§4.15）。`{maxFileBytes}` 必须是 `1 MiB`–`1 GiB` 的 JSON 整数，否则 `400 validation_failed` 且**不落库**；**下一次上传就生效**（无缓存 ⇒ 不需重启，也不需失效任何东西）|
 | 管理 | `GET /api/admin/prompts` | **平台提示词：读**（#596 片 A，§4.19）。三块（`~/AGENTS.md` 整段覆写 / 会话标题 system / 教练判官 system）的当前值 + 生效全文 + 字节预算 + 只读清单；**表不存在 / 读失败也回 `200`**（回落内置提示词，不是 500）|
 | 管理 | `PUT /api/admin/prompts/agents-md` | **平台约定整段覆写：写**（#596 片 A，§4.19）。`{text}`（`""` = 恢复内置模板）≤ 16384 字节 + 同一条渲染闸；生效时机同上 |
@@ -305,8 +305,10 @@
   与通用组件 `Pagination.vue`。
 
 哪些端点用哪套：`GET /api/admin/users`、`GET /api/admin/audit`、`GET /api/admin/macro-runs`、
-`GET /api/admin/macro-templates`、`GET /api/admin/fdes/:fdeName/sessions` 目前都是页码式；其余列表
-（用户面 `/api/sessions` 与 `/api/macro-templates`、文件树、事件历史）仍是 cursor 式。
+`GET /api/admin/macro-templates`、`GET /api/admin/fdes/:fdeName/sessions`、`GET /api/admin/market/items`、
+`GET /api/market/items`、`GET /api/admin/version` 的 FDE 列表、`GET /api/admin/git-hosts` 目前都是页码式；其余列表
+（用户面 `/api/sessions` 与 `/api/macro-templates`、文件树、事件历史，以及 `GET /api/admin/fdes` /
+`GET /api/admin/git-hosts/options` 这类全量下拉读面）仍是 cursor 式或保持全量。
 
 ### 1.4 写操作幂等
 
@@ -3782,7 +3784,7 @@ Content-Type: application/json
 git tag / 镜像 tag / digest 是「我想要哪份」而不是「跑的是什么」。`ci.yml` 的 portal tripwire 与
 `release.yml` ④ 保证镜像里那四格真烘进去了（口径全文见 `docs/ops/ci-release.md` 与 `runner/Dockerfile:155`）。
 
-**请求**：`GET /api/admin/version`（无参数）。鉴权同其余 `/api/admin/*`（`requireAdmin`：无会话 `401 unauthorized`、
+**请求**：`GET /api/admin/version`（可选页码式参数 `?page=&page_size=`，§1.3；`page=1`、`page_size` 缺省 10 / 上限 100、非法值回落；越界 `page` ⇒ 空 `items` + 真实 `pagination`）。鉴权同其余 `/api/admin/*`（`requireAdmin`：无会话 `401 unauthorized`、
 非 admin `403 forbidden`）；只读 ⇒ 非 GET 不落在本端点（`404 not_found`，**不新增错误码**）。
 
 **响应** `200 application/json`：
@@ -3792,11 +3794,12 @@ git tag / 镜像 tag / digest 是「我想要哪份」而不是「跑的是什�
   "server": { "station": "0.1.69", "revision": "02fd33ec…", "builtAt": "2026-11-16T03:45:00Z", "source": "build-info" },
   "platformEngine": { "version": "0.33.0" },
   "buildInfoPath": "/app/build-info.json",
-  "fdes": [
+  "items": [
     { "name": "alice", "agentVersion": "0.33.0", "image": "ghcr.io/…@sha256:…",
       "provisionedAt": "2026-11-16T02:00:00.000Z", "lastHeartbeatAt": "2026-11-16T04:00:00.000Z",
       "revoked": false, "versionSource": "containers.agent_version", "snapshot": "provision" }
   ],
+  "pagination": { "page": 1, "page_size": 10, "total": 1, "total_pages": 1 },
   "fdesPresent": true,
   "localBuild": false,
   "provenance": { "server": "build-info.json", "platformEngine": "build-info.json",
@@ -3804,6 +3807,10 @@ git tag / 镜像 tag / digest 是「我想要哪份」而不是「跑的是什�
 }
 ```
 
+- 每台 FDE 列表走页码式（§1.3，issue #1213）：以 `items` + `pagination`（`page` / `page_size` / `total` / `total_pages`）返回，
+  按 `fde_name ASC, id ASC` 稳定排序；`total` 是主查询之前同 WHERE 的 `COUNT(*) FROM containers`，越界 `page` 在 `COUNT(*)`
+  后直接短路为空 `items` + 真实 `pagination`（不跑列表查询）。其余段（`server` / `platformEngine` / `buildInfoPath` /
+  `localBuild` / `fdesPresent` / `provenance`）形状原样不变。
 - **所有版本格都是字符串，缺就是字面量 `unknown`**（永不 `undefined` / 空串 / `0`）：一个看起来合法的
   假值比空值毒（`runner/lib/build-info.js` 顶部记的 `0.1.0` 事故）。
 - `server.source` ∈ `build-info` | `env` | `package` | `unknown`：这一格到底从哪儿读的。镜像里应当是
@@ -3913,7 +3920,9 @@ wp5/wp6 的「起一套隔离栈」相反：新栈必然自洽，拿它验版本
 
 #### 4.17-1 `GET /api/market/items`
 
-`200`：`{"items":[<用户面列表项>], "budget":{"max_enabled":12,"enabled_now":<int>}}`。
+`200`：`{"items":[<用户面列表项>], "pagination":{"page":1,"page_size":10,"total":<int>,"total_pages":<int>}, "budget":{"max_enabled":12,"enabled_now":<int>}}`。
+页码式（§1.3，issue #1213）：`?page=&page_size=`（`page_size` 缺省 10 / 上限 100，非法值回落；`total` 是与主查询同 WHERE 的
+`state='published'` `COUNT(*)`；按 `slug ASC, id ASC` 排序；越界 `page` 在 `COUNT(*)` 后返空 `items` + 真实 `pagination`）。
 列表项：`slug, kind, name, summary, version, tags[], tool_count, security_score,
 installed, installed_version(null|string), enabled, when_to_use, author, license, updated_at`。
 `version` 是**已发布版本**，`installed_version` 是这台 FDE 实装的版本（不相等 = 页面该给「升级」）。
@@ -3958,7 +3967,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
-| `/api/admin/market/items` | `GET` | `?state=draft\|published\|retired`（缺省全部；非法值 400，不静默当「没筛」）。`{"items":[...]}` 每项额外带 `id, state, installs`（装机数）。**不返回 content** |
+| `/api/admin/market/items` | `GET` | `?state=draft\|published\|retired`（缺省全部；非法值 400，不静默当「没筛」）并支持页码式 `?page=&page_size=`（§1.3；缺省 10 / 上限 100；同 WHERE `COUNT(*)`；按 `slug ASC, id ASC` 排序；越界页短路为空 `items`）。响应为 `{"items":[...], "pagination":{...}}`；每项额外带 `id, state, installs`（装机数）。**不返回 content** |
 | `/api/admin/market/items` | `POST` | 发布新条目（元数据 + `bundle`）⇒ `201 {"item":{...}}`。默认落 `draft`，显式 `state:"published"` 时一并写 `published_at` |
 | `/api/admin/market/items/:id` | `GET` | 详情：`{"item":{...,"tools":[...],"manifest":{...},"security_warnings":[...],"files":[{"path","bytes"}]}}` |
 | `/api/admin/market/items/:id` | `PUT` | 改元数据，或**带 `bundle` 出新版**（带 bundle 时 `version` 必填且必须与当前不同，否则 400） |
@@ -6562,7 +6571,15 @@ All routes require the existing `requireAdmin` authorization. `git_hosts.mode` i
 
 ### `GET /api/admin/git-hosts`
 
-Returns `{ "items": [host, ...] }`, where each host contains `id`, `name`, `provider`, `base_url`, masked `admin_key`, `admin_key_configured`, derived `mode` (`minted` or `per_fde_pat`), and `enabled`.
+页码式（§1.3，issue #1213）：接受 `?page=&page_size=`（缺省 10 / 上限 100 / 非法值回落），返回
+`{ "items": [host, ...], "pagination": { "page", "page_size", "total", "total_pages" } }`，每项含 `id`、`name`、
+`provider`、`base_url`、掩码后的 `admin_key`、`admin_key_configured`、推导的 `mode`（`minted` 或 `per_fde_pat`）与 `enabled`。
+按 `name ASC, id ASC` 稳定排序；`total` 为 `COUNT(*) FROM git_hosts`；越界 `page` 在 `COUNT(*)` 后短路为空 `items` + 真实 `pagination`。
+
+### `GET /api/admin/git-hosts/options`
+
+下拉用的**最小字段全量**读面（issue #1213，同 `GET /api/admin/fdes` 口径）：恒回全部 host（不随列表分页缩水），
+形状 `{ "items": [{ "id", "name", "provider", "base_url", "mode", "enabled" }, ...] }`；不带 `admin_key`。
 
 ### `POST /api/admin/git-hosts`
 

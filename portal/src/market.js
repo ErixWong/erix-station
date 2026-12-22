@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { assertSafePath, ensureDirSafe, randomHex } from './fsutil.js';
 import { validateFdeName } from './projects.js';
 import { enqueueMaterializeChange } from './outbox.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 import { normalizeValue, resolveSlots } from './secrets.js';
 import { listPlatformCredentials } from './mcp-credentials.js';
 // #946 阶段3：技能不再物化到 `~/.erix/skills`，而是物化成**平台只读快照**（按 FDE 授权）。
@@ -1180,13 +1181,27 @@ export async function setItemState({ pool, itemId, state }) {
   return toAdminItemDto(r.rows[0]);
 }
 
-export async function listAdminItems({ pool, state = null } = {}) {
+export async function listAdminItems({ pool, state = null, page, page_size } = {}) {
+  // issue #1213 / §1.3 页码式分页：同 WHERE 的 COUNT(*) → 越界短路 → LIMIT/OFFSET 主查询。
+  // `state` 筛选保留（非法值由 HTTP 层先挡成 400）；稳定全序 `slug ASC, id ASC`（slug 已 UNIQUE，补 id 兜底）。
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(page_size);
   const where = state ? 'WHERE i.state = $1' : '';
   const params = state ? [state] : [];
+  const countRow = await pool.query(
+    `SELECT COUNT(*)::int AS total FROM capability_items i ${where}`, params);
+  const total = Number(countRow.rows?.[0]?.total) || 0;
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination };
+  }
+  const limitIdx = params.length + 1;
   const r = await pool.query(
     `SELECT i.*, (SELECT count(*) FROM fde_capability_installs f WHERE f.item_id = i.id) AS installs
-       FROM capability_items i ${where} ORDER BY i.slug`, params);
-  return { items: r.rows.map((row) => toAdminItemDto(row)) };
+       FROM capability_items i ${where} ORDER BY i.slug, i.id
+      LIMIT $${limitIdx} OFFSET $${limitIdx + 1}`,
+    [...params, safePageSize, (safePage - 1) * safePageSize]);
+  return { items: r.rows.map((row) => toAdminItemDto(row)), pagination };
 }
 
 /** 管理端详情：不取 `content`（2 MiB 的包不该因为看一眼列表就进内存）。 */
@@ -1208,13 +1223,31 @@ export async function getAdminItem({ pool, itemId }) {
   });
 }
 
-export async function listUserItems({ pool, fdeId }) {
+export async function listUserItems({ pool, fdeId, page, page_size } = {}) {
+  // issue #1213 / §1.3 页码式分页：只列 published；同 WHERE 的 COUNT(*) → 越界短路 → LIMIT/OFFSET。
+  // 稳定全序 `slug ASC, id ASC`。预算摘要（budget）与列表同响应，保留。
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(page_size);
+  const countRow = await pool.query(
+    "SELECT COUNT(*)::int AS total FROM capability_items WHERE state = 'published'");
+  const total = Number(countRow.rows?.[0]?.total) || 0;
+  const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
+  const budget = {
+    max_enabled: LIMITS.maxEnabledSkills,
+    enabled_now: await countEnabled(pool, fdeId, 'skill'),
+    max_enabled_mcp: MCP_LIMITS.maxEnabledMcp,
+    enabled_now_mcp: await countEnabled(pool, fdeId, 'mcp'),
+  };
+  if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
+    return { items: [], pagination, budget };
+  }
   const r = await pool.query(
     `SELECT i.*, inst.version AS installed_version, inst.enabled
        FROM capability_items i
        LEFT JOIN fde_capability_installs inst ON inst.item_id = i.id AND inst.fde_id = $1
       WHERE i.state = 'published'
-      ORDER BY i.slug`, [fdeId]);
+      ORDER BY i.slug, i.id
+      LIMIT $2 OFFSET $3`, [fdeId, safePageSize, (safePage - 1) * safePageSize]);
   // §7.2：MCP 条目要带 `secrets_ready`（缺必填槽 ⇒ 前端禁用启用）。一次查完，别 N+1。
   const mcpIds = r.rows.filter((row) => row.kind === 'mcp').map((row) => row.id);
   const missingByItem = await mcpSecretsReadyMap(pool, fdeId, mcpIds);
@@ -1223,12 +1256,8 @@ export async function listUserItems({ pool, fdeId }) {
       ...row,
       secrets_ready: row.kind === 'mcp' ? !missingByItem.has(row.id) : null,
     })),
-    budget: {
-      max_enabled: LIMITS.maxEnabledSkills,
-      enabled_now: await countEnabled(pool, fdeId, 'skill'),
-      max_enabled_mcp: MCP_LIMITS.maxEnabledMcp,
-      enabled_now_mcp: await countEnabled(pool, fdeId, 'mcp'),
-    },
+    pagination,
+    budget,
   };
 }
 

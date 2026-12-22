@@ -13,6 +13,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { createServer } from '../src/http.js';
+import { cookieSettings } from '../src/config.js';
+import * as auth from '../src/auth.js';
+import { FakePool } from './fake-pool.js';
+
 import {
   LIMITS, ENTRYPOINT, README_FILE, SKILL_SLUG_RE, BUNDLE_MAX_BODY_BYTES,
   MarketError, validateFilePath, validateLayout, extractSkillMeta, scanSecurity, validateBundle,
@@ -266,22 +271,43 @@ class MarketFake {
       return { rows: [] };
     }
     // 用户面（params[0] 是 **fde_id**，不是 state）：与列表 SQL 的 LEFT JOIN 同形
+    if (s.includes('SELECT COUNT(*)::int AS total FROM capability_items WHERE state = \'published\'')) {
+      return { rows: [{ total: this.items.filter((i) => i.state === 'published').length }] };
+    }
     if (s.includes('LEFT JOIN fde_capability_installs inst')) {
       const fdeId = params[0];
       const slug = s.includes('i.slug = $2') ? params[1] : null;
-      const rows = this.items.filter((i) => i.state === 'published' && (!slug || i.slug === slug))
+      let rows = this.items.filter((i) => i.state === 'published' && (!slug || i.slug === slug))
         .map((i) => {
           const inst = this.installs.get(`${fdeId}|${i.id}`);
           return { ...i, installed_version: inst?.version ?? null, enabled: inst?.enabled ?? null };
         });
+      if (!slug) {
+        rows = rows.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : (a.id < b.id ? -1 : 1)));
+        const lim = /LIMIT \$(\d+)/.exec(s);
+        const off = /OFFSET \$(\d+)/.exec(s);
+        if (off) rows = rows.slice(Number(params[Number(off[1]) - 1]));
+        if (lim) rows = rows.slice(0, Number(params[Number(lim[1]) - 1]));
+      }
       return { rows };
     }
     if (s.includes('FROM capability_items i')) {
-      const state = params[0];
-      // 管理端列表的 `installs` 是子查询计数，fake 也必须算出来（否则 DTO 里那个数字无人验证）
-      return { rows: this.items.filter((i) => !state || i.state === state).map((i) => ({
-        ...i, installs: [...this.installs.values()].filter((x) => x.item_id === i.id).length,
-      })) };
+      // 管理端列表：COUNT 与主查询同 WHERE（`WHERE i.state = $1` 可选）。
+      const isCount = s.includes('SELECT COUNT(*)::int AS total');
+      const hasState = /WHERE i\.state = \$1/.test(s);
+      const state = hasState ? params[0] : null;
+      let rows = this.items.filter((i) => !state || i.state === state);
+      if (isCount) return { rows: [{ total: rows.length }] };
+      rows = rows
+        .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : (a.id < b.id ? -1 : 1)))
+        .map((i) => ({
+          ...i, installs: [...this.installs.values()].filter((x) => x.item_id === i.id).length,
+        }));
+      const lim = /LIMIT \$(\d+)/.exec(s);
+      const off = /OFFSET \$(\d+)/.exec(s);
+      if (off) rows = rows.slice(Number(params[Number(off[1]) - 1]));
+      if (lim) rows = rows.slice(0, Number(params[Number(lim[1]) - 1]));
+      return { rows };
     }
     throw new Error(`unhandled SQL: ${s.slice(0, 110)}`);
   }
@@ -1319,4 +1345,123 @@ test('键集一致性：STATE_VERBS 的动词 === ADMIN_CAPABILITY_STATE_ACTION_
   const marketVerbs = Object.keys(STATE_VERBS);
   assert.deepEqual([...httpVerbs].sort(), [...marketVerbs].sort(),
     `market 状态动词(${marketVerbs.join(',')}) 与 http 审计映射(${httpVerbs.join(',')}) 键集必须一致`);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #1213 / §1.3：市场管理面 / 用户面列表页码式分页
+// ─────────────────────────────────────────────────────────────────────────────
+test('#1213 MK-17 市场列表页码式分页：翻页不重不漏、pagination 四字段、筛选与 COUNT 一致、越界短路', async () => {
+  const h = await harness({ publish: false });
+  try {
+    const total = 12;
+    for (let i = 0; i < total; i += 1) {
+      const slug = `pg-${String(i).padStart(2, '0')}`;
+      await publishItem({ pool: h.pool, fields: { ...META(slug), bundle: minimalBundle(slug) } });
+      const it = h.pool.items.find((x) => x.slug === slug);
+      await setItemState({ pool: h.pool, itemId: it.id, state: i % 3 === 0 ? 'draft' : 'published' });
+    }
+    const publishedCount = h.pool.items.filter((i) => i.state === 'published').length;
+    assert.equal(publishedCount, 8);
+
+    // 管理面无筛选：page_size=5 ⇒ 3 页，并集 12 条不重不漏且按 slug 稳定升序
+    const a1 = await listAdminItems({ pool: h.pool, page: '1', page_size: '5' });
+    assert.deepEqual(a1.pagination, { page: 1, page_size: 5, total: 12, total_pages: 3 });
+    const a2 = await listAdminItems({ pool: h.pool, page: '2', page_size: '5' });
+    const a3 = await listAdminItems({ pool: h.pool, page: '3', page_size: '5' });
+    const adminAll = [...a1.items, ...a2.items, ...a3.items];
+    assert.equal(adminAll.length, 12);
+    assert.equal(new Set(adminAll.map((i) => i.slug)).size, 12, '翻页并集不重不漏');
+    assert.deepEqual(adminAll.map((i) => i.slug), [...adminAll.map((i) => i.slug)].sort(), 'slug 稳定升序');
+
+    // state 筛选：COUNT 与主查询同 WHERE
+    const pub1 = await listAdminItems({ pool: h.pool, state: 'published', page: '1', page_size: '5' });
+    const pub2 = await listAdminItems({ pool: h.pool, state: 'published', page: '2', page_size: '5' });
+    assert.deepEqual(pub1.pagination, { page: 1, page_size: 5, total: publishedCount, total_pages: 2 });
+    assert.equal(pub1.items.length, 5);
+    assert.equal(pub2.items.length, 3);
+    assert.equal(new Set([...pub1.items, ...pub2.items].map((i) => i.slug)).size, publishedCount);
+    assert.ok([...pub1.items, ...pub2.items].every((i) => i.state === 'published'));
+
+    // 非法值回落：page_size 缺省 10 / 超上限 100 / 非数字 page ⇒ 1
+    assert.equal((await listAdminItems({ pool: h.pool })).pagination.page_size, 10);
+    assert.equal((await listAdminItems({ pool: h.pool, page_size: '1000' })).pagination.page_size, 100);
+    assert.equal((await listAdminItems({ pool: h.pool, page: 'abc' })).pagination.page, 1);
+
+    // 越界/极大 page：COUNT 后短路，不跑主查询
+    let mainQueries = 0;
+    const orig = h.pool.query.bind(h.pool);
+    h.pool.query = async (sql, params = []) => {
+      if (sql.includes('LIMIT $')) mainQueries += 1;
+      return orig(sql, params);
+    };
+    const oob = await listAdminItems({ pool: h.pool, page: '999999' });
+    assert.deepEqual(oob.items, []);
+    assert.deepEqual(oob.pagination, { page: 999999, page_size: 10, total: 12, total_pages: 2 });
+    assert.equal(mainQueries, 0, '越界页不得跑主查询');
+    h.pool.query = orig;
+
+    // 用户面：只列 published，保留 budget，page_size=5 ⇒ 2 页并集 8 条
+    const u1 = await listUserItems({ pool: h.pool, fdeId: h.fde.id, page: '1', page_size: '5' });
+    const u2 = await listUserItems({ pool: h.pool, fdeId: h.fde.id, page: '2', page_size: '5' });
+    assert.deepEqual(u1.pagination, { page: 1, page_size: 5, total: publishedCount, total_pages: 2 });
+    assert.equal(new Set([...u1.items, ...u2.items].map((i) => i.slug)).size, publishedCount);
+    assert.deepEqual(u1.budget, { max_enabled: 12, enabled_now: 0, max_enabled_mcp: 12, enabled_now_mcp: 0 });
+    const uoob = await listUserItems({ pool: h.pool, fdeId: h.fde.id, page: '999' });
+    assert.deepEqual(uoob.items, []);
+    assert.equal(uoob.pagination.total, publishedCount);
+    assert.ok(uoob.budget, '越界响应仍带 budget 摘要');
+  } finally { h.after(); }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1213 评审返修：路由层参数组合——非法 `state` 不得被分页参数掩盖
+// ---------------------------------------------------------------------------
+test('MK-24 GET /api/admin/market/items?state=非法值&page=2 ⇒ 仍 400（分页参数不掩盖非法 state）', async () => {
+  const ADMIN = {
+    id: 'c0000000-0000-4000-8000-00000000000c', login: 'root', display_name: 'Root',
+    role: 'admin', fde_name: 'alice', auth_source: 'local', status: 'active',
+  };
+  const TOKEN = 'tok-mk24-admin';
+  const pool = new FakePool({ users: [ADMIN] });
+  pool.sessions.push({
+    id: 'ls-mk24', user_id: ADMIN.id, token_hash: auth.hashToken(TOKEN),
+    created_at: new Date(), expires_at: new Date(Date.now() + 86_400_000), last_seen_at: new Date(), revoked_at: null,
+  });
+  const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'market-mk24-'));
+  const config = {
+    cookie: cookieSettings('dev-mk24', 604800),
+    sessionTtlSeconds: 604800,
+    sessionRenewIntervalSeconds: 3600,
+    loginRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 100, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    totp: { issuer: 'erix-station-test', digits: 6, period: 30, window: 1 },
+    dockerHost: 'tcp://127.0.0.1:1',
+    staticDir: trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'market-mk24-static-'))),
+    userSpaceRoot: userspace,
+    fdeUid: process.getuid?.() ?? 1000,
+    fdeGid: process.getgid?.() ?? 1000,
+    fileUploadMaxBytes: 32 * 1024 * 1024,
+    traefikDynamicDir: trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'market-mk24-tls-'))),
+  };
+  const server = createServer({
+    pool, config, docker: null, llmGateway: null,
+    log: { error: () => {}, warn: () => {}, log: () => {}, debug: () => {} },
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await fetch(`${base}/api/admin/market/items?state=bogus&page=2`, {
+      headers: { Cookie: `${config.cookie.name}=${TOKEN}` },
+    });
+    const body = await res.json();
+    assert.equal(res.status, 400, `非法 state 必须 400，不受分页参数影响（实际 ${res.status}）`);
+    assert.equal(body?.error?.code, 'validation_failed');
+    assert.equal(body?.error?.details?.field, 'state');
+    assert.equal(body?.error?.details?.state, 'bogus');
+  } finally {
+    await new Promise((res) => server.close(res));
+    fs.rmSync(userspace, { recursive: true, force: true });
+  }
 });
