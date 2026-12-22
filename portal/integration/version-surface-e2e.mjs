@@ -67,6 +67,32 @@ const PASSWORD_FILE_CANDIDATES = (process.env.ADMIN_PASSWORD_FILE
   ? [process.env.ADMIN_PASSWORD_FILE]
   : credsFileCandidates('admin'))
   .map((p) => p.replace(/^~/, os.homedir()));
+/**
+ * 拉全 `/api/admin/version` 的 FDE 列表（#1213：页码式 `items` + `pagination`，默认一页 10 条）。
+ * 逐页（`page_size=100`，上限 50 页）拼齐，返回的 json 同时带 `fdes`（全量行，旧字段名）
+ * 与 `items`，下游对账断言不需要关心分页细节。
+ */
+async function fetchVersionAll(cookieHeader) {
+  const rows = [];
+  let base = null;
+  let totalPages = 1;
+  for (let page = 1; page <= totalPages && page <= 50; page += 1) {
+    const v = await fetchJson(`${PORTAL}/api/admin/version?page=${page}&page_size=100`, {
+      headers: { Cookie: cookieHeader }, timeoutMs: 15_000,
+    });
+    if (v.status !== 200) return { status: v.status, json: v.json, text: v.text };
+    const j = v.json ?? {};
+    base = base ?? v;
+    rows.push(...(j.items ?? j.fdes ?? []));
+    totalPages = Number(j.pagination?.total_pages) || 1;
+  }
+  return {
+    status: 200,
+    json: { ...(base?.json ?? {}), items: rows, fdes: rows },
+    text: base?.text,
+  };
+}
+
 /** 报错文案用：缺口令时列出试过的路径（新前旧后）。 */
 const PASSWORD_FILE = PASSWORD_FILE_CANDIDATES.join(' 或 ');
 /** portal 镜像内 build-info 的位置（`portal/src/version-info.js` 的 `BUILD_INFO_PATH`；产品不许改，测试这边跟着钉）。 */
@@ -229,7 +255,9 @@ async function gather() {
     return;
   }
   try {
-    const v = await fetchJson(`${PORTAL}/api/admin/version`, { headers: { Cookie: login.cookies.join('; ') }, timeoutMs: 15_000 });
+    // #1213：`/api/admin/version` 的 FDE 列表是页码式（`items` + `pagination`）⇒ 按页拉齐全部行，
+    // 并把结果同时挂成 `items` / `fdes`（下游对账读的是全量行，不依赖某一页）。
+    const v = await fetchVersionAll(login.cookies.join('; '));
     probe.version = { status: v.status, json: v.json, text: v.text };
     if (v.status !== 200) {
       // 200 以外都**不断在探测里**：留给 A2 报「HTTP 期望 200 得到 xxx」，这里只是没有可用读数。

@@ -390,8 +390,9 @@ test('S7 404 同形：跨 FDE 的 sessionId 与不存在的 uuid ⇒ 两次响�
   { skip: probe.reasons.http || false, timeout: 90_000 }, async (t) => {
     need(t, 'http', probe.cookies);
     // 取一个「存在但不属于 <fde_name>」的会话 id：从 /api/admin/version 找另一台有会话的 FDE。
-    const ver = await adminGet('/api/admin/version');
-    const others = (ver.json?.fdes ?? []).map((r) => r.name).filter((n) => n && n !== FDE);
+    // #1213：`/api/admin/version` 的 FDE 列表是页码式（`items` + `pagination`）⇒ 取一页大页并兼容旧字段名。
+    const ver = await adminGet('/api/admin/version', { params: { page: 1, page_size: 100 } });
+    const others = (ver.json?.items ?? ver.json?.fdes ?? []).map((r) => r.name).filter((n) => n && n !== FDE);
     let foreignId = null;
     for (const name of others) {
       const s = await adminGet(`/api/admin/fdes/${encodeURIComponent(name)}/sessions`, { params: { page: 1, page_size: 1 } });
