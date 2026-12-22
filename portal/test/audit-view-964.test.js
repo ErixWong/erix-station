@@ -65,14 +65,6 @@ class AuditPool extends FakePool {
       this.auditQueries.push({ sql: s, params });
       let rows = [...this.auditRows];
 
-      const mBefore = s.match(/a\.id < \$(\d+)::bigint/);
-      if (mBefore) {
-        // bigint 比较：按长度再字典序（等价于数值比较，但不经 JS 数字 ⇒ 2^53 以上也准）。
-        const b = String(params[Number(mBefore[1]) - 1]);
-        const lt = (x, y) => (x.length !== y.length ? x.length < y.length : x < y);
-        rows = rows.filter((r) => lt(String(r.id), b));
-      }
-
       const mLike = s.match(/a\.action LIKE \$(\d+)/);
       if (mLike) {
         const v = params[Number(mLike[1]) - 1];
@@ -127,6 +119,13 @@ class AuditPool extends FakePool {
         return y < x ? -1 : y > x ? 1 : 0;
       });
 
+      // 页码式（#1213）：同 WHERE 的 `COUNT(*)::int AS total` 只回一行统计。
+      if (/SELECT COUNT\(\*\)::int AS total/.test(s)) {
+        return { rows: [{ total: rows.length }], rowCount: 1 };
+      }
+      // `LIMIT n OFFSET m`：先跳 m 行再取 n 行（与 SQL 同义）。
+      const mOffset = s.match(/OFFSET \$(\d+)/);
+      if (mOffset) { rows = rows.slice(Number(params[Number(mOffset[1]) - 1])); }
       const mLimit = s.match(/LIMIT \$(\d+)/);
       if (mLimit) { const lim = params[Number(mLimit[1]) - 1]; rows = rows.slice(0, lim); }
 
@@ -248,34 +247,41 @@ function rowsById(text) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ① limit：上限夹到 200、非法回落默认 50
+// ① page_size：上限夹到 100、非法回落默认 10（#1213 页码式，盖过了旧的 `limit` 口径）
 // ─────────────────────────────────────────────────────────────────────────────
-test('#964① limit 上限被夹到 200', async () => {
+test('#1213① page_size 上限被夹到 100', async () => {
   const srv = await startServer(new AuditPool([row(1, 'admin.x')]));
   try {
-    await get(srv, '?limit=500');
+    await get(srv, '?page_size=500');
     const sql = lastSql(srv.pool);
-    assert.match(sql, /LIMIT \$\d+/, 'limit 必须是参数占位，不是拼进 SQL');
-    // 最后一个参数就是 LIMIT 的值 ⇒ 被 Math.min 夹到 200
-    assert.equal(paramOfQuery(srv.pool, -1), 200, 'limit=500 必须被夹到上限 200');
+    assert.match(sql, /LIMIT \$\d+ OFFSET \$\d+/, 'LIMIT/OFFSET 必须是参数占位，不是拼进 SQL');
+    // 倒数第二个参数就是 LIMIT 的值 ⇒ 被夹到上限 100
+    assert.equal(paramOfQuery(srv.pool, -2), 100, 'page_size=500 必须被夹到上限 100');
+    assert.equal(paramOfQuery(srv.pool, -1), 0, 'page 缺省 ⇒ OFFSET=0');
   } finally { await srv.close(); }
 });
 
-test('#964① limit 合法但小于上限时原样保留（不误伤小页）', async () => {
+test('#1213① page_size 合法但小于上限时原样保留（不误伤小页）', async () => {
   const srv = await startServer(new AuditPool([row(1, 'admin.x')]));
   try {
-    await get(srv, '?limit=20');
-    assert.equal(paramOfQuery(srv.pool, -1), 20);
+    const { body } = await get(srv, '?page_size=20');
+    assert.equal(paramOfQuery(srv.pool, -2), 20);
+    assert.equal(body.pagination.page_size, 20);
   } finally { await srv.close(); }
 });
 
-test('#964① limit 非法值回落默认 50（不报 400）', async () => {
+test('#1213① 缺省 / page_size 非法值 ⇒ 回落默认 10（不报 400）', async () => {
   const srv = await startServer(new AuditPool([row(1, 'admin.x')]));
   try {
+    const dflt = await get(srv, '');
+    assert.equal(dflt.status, 200);
+    assert.equal(paramOfQuery(srv.pool, -2), 10, '缺省 page_size ⇒ 10');
+    assert.equal(dflt.body.pagination.page_size, 10);
     for (const bad of ['abc', '0', '-5', '1.5']) {
-      const { status } = await get(srv, `?limit=${encodeURIComponent(bad)}`);
-      assert.equal(status, 200, `非法 limit=${bad} 必须 200（回落默认），不是 400`);
-      assert.equal(paramOfQuery(srv.pool, -1), 50, `非法 limit=${bad} 必须回落默认 50`);
+      const { status, body } = await get(srv, `?page_size=${encodeURIComponent(bad)}`);
+      assert.equal(status, 200, `非法 page_size=${bad} 必须 200（回落默认），不是 400`);
+      const expected = bad === '1.5' ? 1 : 10;
+      assert.equal(body.pagination.page_size, expected, `page_size=${bad} 的实际生效值`);
     }
   } finally { await srv.close(); }
 });
@@ -318,32 +324,63 @@ test('#964② 用户输入的 `%` 被当前缀字面量，不变成 SQL 通配�
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ③ next_before 语义
+// ③ 页码式分页（#1213）：翻页并集 = 全量、不重不漏；越界页空 items + 真实元数据
 // ─────────────────────────────────────────────────────────────────────────────
-test('#964③ 满页 ⇒ next_before = 最后一条 id；不满页 ⇒ null', async () => {
+test('#1213③ 按 page/page_size 翻页并集 = 全量、不重不漏，pagination 四字段', async () => {
   const srv = await startServer(new AuditPool([
-    row(5, 'admin.a'), row(4, 'admin.a'), row(3, 'admin.a'),
+    row(5, 'admin.a'), row(4, 'admin.a'), row(3, 'admin.a'), row(2, 'admin.a'), row(1, 'admin.a'),
   ]));
   try {
-    // 页大小 2、共 3 条 ⇒ 满页 ⇒ next_before 是第二页游标（末条 id=4）
-    const p1 = await get(srv, '?limit=2');
+    const p1 = await get(srv, '?page=1&page_size=2');
     assert.equal(p1.status, 200);
     assert.deepEqual(p1.body.items.map((i) => i.id), ['5', '4']);
-    assert.equal(p1.body.next_before, '4', '满页 next_before = 最后一条 id');
+    assert.deepEqual(p1.body.pagination, { page: 1, page_size: 2, total: 5, total_pages: 3 });
+    assert.ok(!('next_before' in p1.body), '旧 cursor 键必须已删除');
 
-    // 第二页：before=4 ⇒ 只剩 id=3 一条 ⇒ 不满页 ⇒ null
-    const p2 = await get(srv, `?limit=2&before=${p1.body.next_before}`);
-    assert.deepEqual(p2.body.items.map((i) => i.id), ['3']);
-    assert.equal(p2.body.next_before, null, '不满页 next_before 必须为 null');
+    const p2 = await get(srv, '?page=2&page_size=2');
+    assert.deepEqual(p2.body.items.map((i) => i.id), ['3', '2']);
+    assert.deepEqual(p2.body.pagination, { page: 2, page_size: 2, total: 5, total_pages: 3 });
+
+    const p3 = await get(srv, '?page=3&page_size=2');
+    assert.deepEqual(p3.body.items.map((i) => i.id), ['1']);
+    assert.deepEqual(p3.body.pagination, { page: 3, page_size: 2, total: 5, total_pages: 3 });
+
+    const union = [...p1.body.items, ...p2.body.items, ...p3.body.items].map((i) => i.id);
+    assert.deepEqual(union, ['5', '4', '3', '2', '1'], '三页并集 = 全量、不重不漏');
   } finally { await srv.close(); }
 });
 
-test('#964③ 总数 < limit ⇒ 首屏即 next_before=null', async () => {
-  const srv = await startServer(new AuditPool([row(9, 'admin.a'), row(8, 'admin.a')]));
+test('#1213③ 越界页 ⇒ 空 items + 真实元数据（不 404、不报错）', async () => {
+  const srv = await startServer(new AuditPool([row(2, 'admin.a'), row(1, 'admin.a')]));
   try {
-    const { body } = await get(srv, '?limit=50');
-    assert.equal(body.items.length, 2);
-    assert.equal(body.next_before, null);
+    const { status, body } = await get(srv, '?page=9&page_size=10');
+    assert.equal(status, 200);
+    assert.deepEqual(body.items, [], '越界页 items 为空');
+    assert.deepEqual(body.pagination, { page: 9, page_size: 10, total: 2, total_pages: 1 },
+      '越界页仍回真实 total/total_pages（page 原样回显生效值，不夹回）');
+  } finally { await srv.close(); }
+});
+
+test('#1213③ 空表 ⇒ total=0、total_pages=0、items=[]', async () => {
+  const srv = await startServer(new AuditPool([]));
+  try {
+    const { body } = await get(srv, '?page=1&page_size=10');
+    assert.deepEqual(body.items, []);
+    assert.deepEqual(body.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
+  } finally { await srv.close(); }
+});
+
+test('#1213③ COUNT(*) 与主查询同 WHERE（筛选生效时 total 只数筛中行）', async () => {
+  const srv = await startServer(new AuditPool([
+    row(4, 'admin.a'), row(3, 'admin.a'), row(2, 'internal.x'), row(1, 'admin.a'),
+  ]));
+  try {
+    const { body } = await get(srv, '?action=admin&page=2&page_size=2');
+    assert.deepEqual(body.items.map((i) => i.id), ['1']);
+    assert.deepEqual(body.pagination, { page: 2, page_size: 2, total: 3, total_pages: 2 },
+      'total 必须是同 WHERE 的 COUNT（3 条 admin.*，不是 4 条全量）');
+    const { sql } = srv.pool.auditQueries.at(-1);
+    assert.match(sql, /ORDER BY a\.id DESC/, '稳定全序 ORDER BY a.id DESC');
   } finally { await srv.close(); }
 });
 
@@ -444,65 +481,29 @@ test('#964⑤b MCP 凭据审计 details 只有 {slot,set}（绝不含值）', ()
 });
 
 // ──────────────────────────────────────
-// ⑥ 评审 `cp-2611300611-3p85k9` 必修：bigint 游标不能经 JS 数字
+// ⑥ page 参数：非数字 / <1 ⇒ 回落 1；小数向下取整（#1213 页码式；旧 bigint 游标已退役）
 // ──────────────────────────────────────
-test('#964⑥ `before` 超过 2^53 时按字符串比较（不经 Number，避免漏行）', async () => {
-  // 判别性用例：游标取 **2^53+1 = 9007199254740993**，夹具里放 **2^53 = 9007199254740992**。
-  // - bigint 语义：`9007199254740992 < 9007199254740993` ⇒ **命中**；
-  // - Number 语义：两者都被舍入成 `9007199254740992` ⇒ `x < x` 为假 ⇒ **漏掉那一行**。
-  // 所以这一格只认「按字符串绑定给 bigint 列比较」的实现。
-  const big = '9007199254740993';
+test('#1213⑥ page 非法（非数字 / 0 / 负数）⇒ 回落 1，不报 400', async () => {
+  const srv = await startServer(new AuditPool([row(2, 'admin.a'), row(1, 'admin.a')]));
+  try {
+    for (const bad of ['abc', '0', '-5', 'NaN', 'Infinity']) {
+      const { status, body } = await get(srv, `?page=${encodeURIComponent(bad)}`);
+      assert.equal(status, 200, `非法 page=${bad} 不得 400`);
+      assert.equal(body.pagination.page, 1, `非法 page=${bad} 回落 1`);
+      assert.deepEqual(body.items.map((i) => i.id), ['2', '1']);
+    }
+  } finally { await srv.close(); }
+});
+
+test('#1213⑥ page 小数向下取整（2.7 ⇒ 2），OFFSET = (page-1)*page_size', async () => {
   const srv = await startServer(new AuditPool([
-    // ⚠ id 用**字符串**字面量：写成数字字面量时，JS 在**构造夹具**这一步就已经失真了
-    // （`9007199254740993` 变成 …992），那样测的就不是被测代码。
-    row(big, 'admin.big'),
-    row('9007199254740992', 'admin.big'),
-    row('9007199254740991', 'admin.big'),
+    row(4, 'admin.a'), row(3, 'admin.a'), row(2, 'admin.a'), row(1, 'admin.a'),
   ]));
   try {
-    const { status, body } = await get(srv, `?before=${big}`);
-    assert.equal(status, 200);
-    assert.deepEqual(body.items.map((i) => i.id), ['9007199254740992', '9007199254740991'],
-      '严格小于 2^53+1 的两行都要在（游标自己排除）；漏掉 2^53 那行说明走了 Number');
-    const { sql, params } = srv.pool.auditQueries.at(-1);
-    assert.match(sql, /a\.id < \$\d+::bigint/, '游标必须显式按 bigint 比较');
-    assert.ok(params.includes(big), '游标必须以**字符串**原样绑定（不过 Number）');
-  } finally { await srv.close(); }
-});
-
-test('#964⑥ 非十进制/负数/超长游标 ⇒ 忽略（当作从头），不抛错', async () => {
-  const srv = await startServer(new AuditPool([row(2, 'admin.a'), row(1, 'admin.a')]));
-  try {
-    for (const bad of ['abc', '-5', '1e9', '0x10', '12345678901234567890']) {
-      const { status, body } = await get(srv, `?before=${encodeURIComponent(bad)}`);
-      assert.equal(status, 200, `非法游标 ${bad} 不得 400`);
-      assert.deepEqual(body.items.map((i) => i.id), ['2', '1'], `非法游标 ${bad} 应被忽略`);
-    }
-  } finally { await srv.close(); }
-});
-
-test('#964⑥ 超过 signed bigint 上限的游标 ⇒ 忽略（不得让 `::bigint` 在库侧抛 22003）', async () => {
-  // 评审 `cp-2611300622-stj8uj` 必修：`9223372036854775808` 是 19 位、过得了位数校验，
-  // 但它是 2^63 ⇒ `$n::bigint` 在**数据库侧**抛 `22003 numeric out of range`，读面变 500。
-  const srv = await startServer(new AuditPool([row(2, 'admin.a'), row(1, 'admin.a')]));
-  try {
-    for (const over of ['9223372036854775808', '9999999999999999999']) {
-      const { status, body } = await get(srv, `?before=${over}`);
-      assert.equal(status, 200, `越界游标 ${over} 不得 500`);
-      assert.deepEqual(body.items.map((i) => i.id), ['2', '1'], `越界游标 ${over} 应被忽略（当作从头）`);
-      assert.ok(!/a\.id < /.test(lastSql(srv.pool)), '越界游标不得进入 SQL');
-    }
-    // 边界内最大合法值仍然要**生效**（不能因为挡越界把边界一起挡掉）。
-    const boundary = '9223372036854775807';
-    const ok = await get(srv, `?before=${boundary}`);
-    assert.equal(ok.status, 200);
-    assert.match(lastSql(srv.pool), /a\.id < \$\d+::bigint/, '边界内最大游标必须照常进 SQL');
-    // 评审 `cp-2611300632-yvfn3d` 必修：只断言「SQL 里有条件」不够——还要钉住**绑定值本身**
-    // 就是边界值，否则实现可以把游标换成别的数而这条断言照样绿。
-    assert.ok(srv.pool.auditQueries.at(-1).params.includes(boundary),
-      `绑定参数必须恰为 ${boundary}，实际 ${JSON.stringify(srv.pool.auditQueries.at(-1).params)}`);
-    assert.deepEqual(ok.body.items.map((i) => i.id), ['2', '1'],
-      '边界游标（远大于夹具里的 id）⇒ 两行都返回');
+    const { body } = await get(srv, '?page=2.7&page_size=2');
+    assert.equal(body.pagination.page, 2, '2.7 ⇒ 2');
+    assert.deepEqual(body.items.map((i) => i.id), ['2', '1']);
+    assert.equal(paramOfQuery(srv.pool, -1), 2, 'OFFSET = (page-1)*page_size = 2');
   } finally { await srv.close(); }
 });
 
@@ -565,7 +566,7 @@ test('#946④ 只给 from ⇒ 只有下界；非法时刻 ⇒ 静默忽略（不
   } finally { await srv.close(); }
 });
 
-test('#946④ from > to ⇒ 空结果（不报错）；区间与 keyset 并存', async () => {
+test('#946④ from > to ⇒ 空结果（不报错）；区间与页码式分页并存', async () => {
   const srv = await startServer(new AuditPool([
     row(3, 'admin.a', { ts: new Date('2026-01-02T03:00:00.000Z') }),
     row(2, 'admin.a', { ts: new Date('2026-01-02T02:00:00.000Z') }),
@@ -575,12 +576,13 @@ test('#946④ from > to ⇒ 空结果（不报错）；区间与 keyset 并存',
     const empty = await get(srv, '?from=2026-01-03T00:00:00.000Z&to=2026-01-01T00:00:00.000Z');
     assert.equal(empty.status, 200);
     assert.deepEqual(empty.body.items, []);
-    assert.equal(empty.body.next_before, null);
+    assert.deepEqual(empty.body.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
 
-    const page = await get(srv, '?from=2026-01-02T00:00:00.000Z&to=2026-01-02T23:59:59.000Z&limit=2');
+    const page = await get(srv, '?from=2026-01-02T00:00:00.000Z&to=2026-01-02T23:59:59.000Z&page=1&page_size=2');
     assert.deepEqual(page.body.items.map((i) => i.id), ['3', '2']);
-    assert.equal(page.body.next_before, '2', '区间内满页 ⇒ 游标仍是末条 id');
-    const next = await get(srv, `?from=2026-01-02T00:00:00.000Z&to=2026-01-02T23:59:59.000Z&limit=2&before=${page.body.next_before}`);
+    assert.deepEqual(page.body.pagination, { page: 1, page_size: 2, total: 3, total_pages: 2 },
+      '区间内 total 也必须按同一 WHERE 计数');
+    const next = await get(srv, '?from=2026-01-02T00:00:00.000Z&to=2026-01-02T23:59:59.000Z&page=2&page_size=2');
     assert.deepEqual(next.body.items.map((i) => i.id), ['1'], '翻页后仍在区间内');
   } finally { await srv.close(); }
 });

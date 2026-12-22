@@ -71,6 +71,7 @@ import { incCapabilityCall, incPolicyDenied } from './capability-metrics.js';
 import { DEFAULT_LOCALE, resolveMailLocale, resolveRequestLocale } from './locale.js';
 import { normalizeUserLocale, setUserLocale } from './db.js'; // #828 P1：账号级语言偏好的写侧归一化 + 写库
 import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 
 /**
  * **全站 JSON 请求体默认上限（内存护栏 + scrypt 保护）。**
@@ -3423,38 +3424,21 @@ function requireAdminReadMethod(req) {
   }
 }
 
-// issue #964：审计读取面的分页常量（默认页大小 / 硬上限）。
-const AUDIT_LIMIT_DEFAULT = 50;
-const AUDIT_LIMIT_MAX = 200;
 // #986 片 B：CSV 导出的行数上限。超限**截断**并在响应头 `X-Audit-Truncated: 1` 告知（不静默）。
 const AUDIT_EXPORT_MAX = 10000;
-/**
- * 游标合法性：十进制字符串（1..19 位）**且不超过 signed bigint 上限**。
- *
- * ⚠ 只做位数校验不够（评审 `cp-2611300622-stj8uj` 必修）：`9223372036854775808` 正好 19 位，
- * 但它是 2^63，`$n::bigint` 转换会在**数据库侧**抛 `22003 numeric out of range` ⇒ 变成 500。
- * 读面不该因为一个手改的 URL 就报错，所以这里用**字符串比较**（位数不同比位数，同位数比字典序）
- * 把它挡在 SQL 之前；挡掉就当作「没传游标」。
- */
-const AUDIT_CURSOR_MAX = '9223372036854775807';
-function isValidAuditCursor(raw) {
-  if (typeof raw !== 'string' || !/^\d{1,19}$/.test(raw)) return false;
-  if (raw.length !== AUDIT_CURSOR_MAX.length) return raw.length < AUDIT_CURSOR_MAX.length;
-  return raw <= AUDIT_CURSOR_MAX;
-}
-
 /**
  * GET /api/admin/audit（issue #964：`audit_log` 的只读分页面）。鉴权已由 handleAdminApi 顶部的
  * requireAdmin 把过（非 admin 不会到这里）。只读：一条 SELECT，零写、零审计。
  *
- * 游标用 keyset：`audit_log.id` 是 bigint identity ⇒ 数值降序即生成序的逆序，
- * 故 `WHERE a.id < $before ORDER BY a.id DESC`（不用 OFFSET，大表不退化）。
+ * 分页（issue #1213）：**页码式**（`docs/api/portal.md` §1.3），与 `/api/admin/users` 同一口径 ——
+ * `page` 从 1 开始（非法 ⇒ 1）、`page_size` 默认 10 / 上限 100（非法 ⇒ 10）、`OFFSET = (page-1)*page_size`，
+ * 稳定全序 `ORDER BY a.id DESC`，响应 `{ items, pagination }`；`total` 是与主查询**同 WHERE** 的 `COUNT(*)`。
+ * 越界页（`page > total_pages`）⇒ 空 `items` + 真实元数据。
  *
  * 参数（全部可选，非法值一律**静默回落**，不报 400——这是一条“看历史”的读面，不是写入口）：
- * - `before`：上一页最后一条的 id（非整数 ⇒ 当作从头开始）；
+ * - `page` / `page_size`：页码式分页（`format=csv` 忽略它们，CSV 路径仍取全量、不分页）；
  * - `action`：**前缀**匹配；⚠ 通配符 `%` 只作为**参数值**递驱动，绝不拼进 SQL 文本（防注入）；
  * - `actor`：表里存的是 `actor_id`（uuid）——传 uuid ⇒ 直接比 `actor_id`；否则按 `users.login` 解析（走 LEFT JOIN）；
- * - `limit`：默认 50，**上限 200**；非法/非正 ⇒ 回落默认。
  * - `from` / `to`：按 `ts` 的**闭区间**过滤（`>=` / `<=`）；非法时刻 ⇒ 静默忽略（不报 400），`from > to` ⇒ 空结果。
  *
  * `details` **原样透传**（不改形状）；写侧已保证值面只存形状不存值（hub 调用那条不记 args/结果，
@@ -3471,17 +3455,7 @@ async function handleAdminAudit(req, res, ctx, url, session) {
   // 取证时会误以为「当时真的按这个时间筛过」。
   const filterUsed = { action: null, actor: null, target: null, from: null, to: null };
 
-  // before：id 游标（keyset）。⚠ `audit_log.id` 是 **bigint**，超过 2^53 的值经 `Number` 会失真
-  // （评审 `cp-2611300611-3p85k9` 必修）⇒ 这里**只做十进制字符串校验**，按字符串绑定给
-  // `bigint` 列比较，绝不经过 JS 数字。非十进制/负数/超长 ⇒ 忽略（当作从头）。
-  // CSV 导出是「当前筛选的全量（上限 AUDIT_EXPORT_MAX）」、不分页 ⇒ 忽略 before。
-  if (!isCsv) {
-    const rawBefore = q.get('before');
-    if (rawBefore !== null && rawBefore !== '' && isValidAuditCursor(rawBefore)) {
-      params.push(rawBefore);
-      where.push(`a.id < $${params.length}::bigint`);
-    }
-  }
+  // CSV 导出是「当前筛选的全量（上限 AUDIT_EXPORT_MAX）」、不分页 ⇒ 页码参数不影响它。
 
   // action 前缀：`%` 在**参数值**里（`${action}%`），SQL 文本只写 `LIKE $n ESCAPE '\\'`。
   // ⚠ `_` 也是 LIKE 通配符，而审计动作名里**全是下划线**（`admin.fde_sessions_listed`）⇒
@@ -3526,35 +3500,40 @@ async function handleAdminAudit(req, res, ctx, url, session) {
     filterUsed[name] = d.toISOString();
   }
 
-  // limit：CSV ⇒ 取上限 +1（多一条**只为判「是否被截断」**，写回前裁掉）；分页 JSON ⇒ 默认 50、非法回落、夹到 200。
-  let limit;
-  if (isCsv) {
-    limit = AUDIT_EXPORT_MAX + 1;
-  } else {
-    limit = AUDIT_LIMIT_DEFAULT;
-    const rawLimit = q.get('limit');
-    if (rawLimit !== null && rawLimit !== '') {
-      const n = Number(rawLimit);
-      if (Number.isInteger(n) && n >= 1) limit = Math.min(n, AUDIT_LIMIT_MAX);
-    }
-  }
-  params.push(limit);
   // 必修2：拆出 whereSql，避免「模板里再嵌模板」（本闸规范化器对模板套模板判红，宁可拆也不留歧义）。
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}\n` : '';
-  const sql = `SELECT a.id, a.ts, a.actor_id, u.login AS actor_login, a.action, a.target, a.details
+  const selectSql = `SELECT a.id, a.ts, a.actor_id, u.login AS actor_login, a.action, a.target, a.details
 FROM audit_log a
 LEFT JOIN users u ON u.id = a.actor_id
-${whereSql}ORDER BY a.id DESC
-LIMIT $${params.length}`;
+${whereSql}ORDER BY a.id DESC`;
 
-  const result = await ctx.pool.query(sql, params);
+  // CSV 导出（#986 片 B）：不分页，取 `AUDIT_EXPORT_MAX + 1` 行（多一条**只为判「是否被截断」**）。
+  if (isCsv) {
+    const exportParams = [...params, AUDIT_EXPORT_MAX + 1];
+    const result = await ctx.pool.query(`${selectSql}\nLIMIT $${exportParams.length}`, exportParams);
+    return sendAuditCsv(res, ctx, session, filterUsed, result.rows);
+  }
 
-  if (isCsv) return sendAuditCsv(res, ctx, session, filterUsed, result.rows);
-
-  const items = result.rows.map(auditRowDto);
-  // 满页 ⇒ 末条 id 作为下一页游标；不满页 ⇒ null（前端据此隐藏“加载更多”）。
-  const next_before = items.length === limit ? items[items.length - 1].id : null;
-  return sendJson(res, 200, { items, next_before });
+  // 页码式分页（issue #1213 / §1.3）：同 WHERE 的 COUNT(*) + LIMIT/OFFSET。
+  const safePage = parsePageNumber(q.get('page'));
+  const safePageSize = parsePageSize(q.get('page_size'));
+  const countResult = await ctx.pool.query(
+    `SELECT COUNT(*)::int AS total
+FROM audit_log a
+LEFT JOIN users u ON u.id = a.actor_id
+${whereSql}`,
+    [...params],
+  );
+  const total = Number(countResult.rows?.[0]?.total ?? 0);
+  const listParams = [...params, safePageSize, (safePage - 1) * safePageSize];
+  const result = await ctx.pool.query(
+    `${selectSql}\nLIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+    listParams,
+  );
+  return sendJson(res, 200, {
+    items: result.rows.map(auditRowDto),
+    pagination: paginationOf({ page: safePage, pageSize: safePageSize, total }),
+  });
 }
 
 /** action/target 前缀的 LIKE 转义：转义 `\ % _` 三个元字符后追加 `%`（action 与 target 共用这一条口径）。 */

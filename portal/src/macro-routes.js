@@ -19,7 +19,7 @@
  */
 import {
   MacroError, MACRO_VERDICTS, validateMacroEnum, validateMacroCriterion, validateMacroRunStatus,
-  listTemplates, createTemplate, updateTemplate, deleteTemplate,
+  listTemplates, listTemplatesPaged, createTemplate, updateTemplate, deleteTemplate,
   subscriberCountsByTemplate,
   listAssignments, assignTemplate, unassignTemplate,
   toMacroRunSnapshot, encodeMacroRunCursor, decodeMacroRunCursor,
@@ -28,6 +28,7 @@ import {
   listNotifications, markRead, unreadCount, normalizeNotificationsLimit,
 } from './notifications.js';
 import { fetchSession, validateSessionCwd } from './sessions.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100; // 契约 §3.1：limit ∈ 1..100
@@ -262,16 +263,26 @@ export async function notificationsUnreadCount({ pool, userId }) {
 
 // ── 管理台 ────────────────────────────────────────────────────────────────────
 
+/**
+ * GET /api/admin/macro-templates（issue #1213：**页码式**分页，§1.3；旧 `LIMIT 200` 静默截断已退役）。
+ * `includeDeleted` 等参数保留；`total` 与主查询同 WHERE；越界页 ⇒ 空 `items` + 真实元数据。
+ * ⚠ 用户面 `GET /api/macro-templates`（`templatesForUser`，`listTemplates`）**不改形状**。
+ */
 export async function adminTemplates({ pool, query = new URLSearchParams() }) {
   const includeDeleted = toBool(query.get('includeDeleted'));
-  const items = await listTemplates(pool, { isAdmin: true, includeDeleted });
+  const { items, pagination } = await listTemplatesPaged(pool, {
+    isAdmin: true,
+    includeDeleted,
+    page: query.get('page'),
+    page_size: query.get('page_size'),
+  });
   // issue #613：补「订阅数」列（`07` §2：停用前要知道影响谁）。口径见 `subscriberCountsByTemplate`：
   // **只算 `enabled = true`** 的订阅。一次全表 `GROUP BY`，不在循环里查 ⇒ 无 N+1。
   // `includeDeleted=true` 走的是同一份计数 ⇒ 软删模板也带这个数（软删不抹订阅行，见 `deleteTemplate` 分支一）。
   // 没任何启用订阅 ⇒ `0`（**不是** `null`/`undefined`：前端拿 `undefined` 显示 `—`，
   // 那是「后端没下发」的意思，不能拿它冒充「没人订」）。
   const counts = await subscriberCountsByTemplate(pool);
-  return { items: items.map((t) => ({ ...t, subscriberCount: counts.get(t.id) ?? 0 })) };
+  return { items: items.map((t) => ({ ...t, subscriberCount: counts.get(t.id) ?? 0 })), pagination };
 }
 
 export async function adminCreateTemplate({ pool, body = {}, adminUserId }) {
@@ -355,28 +366,35 @@ export function toAdminRunItem(row) {
   };
 }
 
-/** GET /api/admin/macro-runs（keyset 倒序）。 */
+/**
+ * GET /api/admin/macro-runs（issue #1213：**页码式**分页，§1.3；旧 keyset `cursor` + `limit` 已退役）。
+ * 筛选（templateId/status/verdict/userId/from/to）全部保留；`total` 是与主查询**同 WHERE** 的 `COUNT(*)`；
+ * 稳定全序 `ORDER BY r.started_at DESC, r.id DESC`（同时间戳时 `id` 兜底，页间不重不漏）；
+ * 越界页 ⇒ 空 `items` + 真实元数据。
+ */
 export async function adminMacroRuns({ pool, query = new URLSearchParams() }) {
   const { where, params } = adminRunsFilters(query);
-  const cursor = query.get('cursor');
-  if (cursor) {
-    const c = decodeMacroRunCursor(cursor);
-    params.push(c.startedAt, c.id);
-    where.push(`(r.started_at, r.id) < ($${params.length - 1}, $${params.length})`);
-  }
-  const limit = toLimit(query.get('limit'));
-  params.push(limit + 1);
+  const safePage = parsePageNumber(query.get('page'));
+  const safePageSize = parsePageSize(query.get('page_size'));
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const countRes = await pool.query(
+    `SELECT COUNT(*)::int AS total\n       ${ADMIN_RUNS_FROM}\n      ${whereSql}`,
+    [...params],
+  );
+  const total = Number(countRes.rows?.[0]?.total ?? 0);
+  const listParams = [...params, safePageSize, (safePage - 1) * safePageSize];
   const res = await pool.query(
     `SELECT r.*, a.template_id, a.user_id, t.name AS template_name, u.login AS user_name
        ${ADMIN_RUNS_FROM}
-      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-      ORDER BY r.started_at DESC, r.id DESC LIMIT $${params.length}`,
-    params,
+      ${whereSql}
+      ORDER BY r.started_at DESC, r.id DESC
+      LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+    listParams,
   );
-  const rows = res.rows.map(toAdminRunItem);
-  const hasMore = rows.length > limit;
-  const page = hasMore ? rows.slice(0, limit) : rows;
-  return { items: page, nextCursor: hasMore ? encodeMacroRunCursor(page[page.length - 1]) : null };
+  return {
+    items: res.rows.map(toAdminRunItem),
+    pagination: paginationOf({ page: safePage, pageSize: safePageSize, total }),
+  };
 }
 
 /** GET /api/admin/macro-runs/:id（点行展开的详情；同样不含 session 两列）。 */

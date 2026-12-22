@@ -152,14 +152,14 @@
 | Macro (session-scoped) | `DELETE /api/sessions/:id/macro-assignments/:assignmentId` | unsubscribe the session: with an execution ledger ⇒ only disabled, with no ledger ⇒ physically deleted (§4.24.9, #526) |
 | Macro (execution ledger) | `GET /api/sessions/:id/macro-runs` | the macro execution ledger from the session's perspective: `?criterion=&verdict=&limit=&cursor=` ⇒ `{items, nextCursor}` (§4.24.10, #526) |
 | Macro (execution ledger) | `GET /api/macro-runs` | the **user-level cross-session** execution ledger (the top-bar chip, #614): the same shape and the same parameters, but the egress additionally strips `snapshot_id`/`worktree_path`/`verdict_raw` (§4.24.10) |
-| Macro (admin console) | `GET /api/admin/macro-templates` | the full template list (including `audience='admin'`, including `enabled`) + a per-row `subscriberCount` (counts only **enabled** subscriptions); soft-deleted rows come only with `?includeDeleted=true` (§4.24.11, #613) |
+| Macro (admin console) | `GET /api/admin/macro-templates` | the template list (including `audience='admin'`, including `enabled`) + a per-row `subscriberCount` (counts only **enabled** subscriptions); soft-deleted rows come only with `?includeDeleted=true`; **page-number pagination (#1213, §1.3)**: `?includeDeleted=&page=&page_size=` ⇒ `{items, pagination: {page, page_size, total, total_pages}}` (§4.24.11, #613) |
 | Macro (admin console) | `POST /api/admin/macro-templates` | create a template: `{kind, name≤40, params, audience?, scope, enabled?}`; `kind`↔`scope` must be paired, otherwise `400` (§4.24.11) |
 | Macro (admin console) | `PATCH /api/admin/macro-templates/:id` | change a template: the whitelist is `{name,params,audience,enabled}`; `kind`/`scope` appearing in the body yields **`400` on the spot** (not silently dropped, §4.24.11) |
 | Macro (admin console) | `DELETE /api/admin/macro-templates/:id` | deleting a template has **three branches**: zero references physically deleted / only subscriptions, so the subscriptions are deleted along with it / an execution ledger or a notification ⇒ soft delete only (§4.24.11) |
-| Macro (admin console) | `GET /api/admin/macro-runs` | the global execution ledger (keyset, descending): `?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=`; rows **do not contain** `sessionId`/`childSessionId` (§4.24.12) |
+| Macro (admin console) | `GET /api/admin/macro-runs` | the global execution ledger (**page-number pagination, #1213 §1.3**): `?templateId=&status=&verdict=&userId=&from=&to=&page=&page_size=` ⇒ `{items, pagination: {page, page_size, total, total_pages}}`; rows **do not contain** `sessionId`/`childSessionId` (§4.24.12) |
 | Macro (admin console) | `GET /api/admin/macro-runs/:id` | a single execution ledger's detail (the same shape as the list rows, the same whitelist; not found ⇒ `404`, §4.24.12) |
 | Macro (admin console) | `GET /api/admin/macro-runs/summary` | the verdict summary (**moves with the same set of filters**): `{triggered, done, skipped, failed, byVerdict, usage}`; `byVerdict`'s denominator is `done`, not `triggered` (§4.24.12) |
-| Audit | `GET /api/admin/audit` | **read-only pagination of the audit log** (#964 + #986 slice B, §4.25/§4.25a: keyset `?before=&action=&actor=&target=&from=&to=&limit=&format=csv`; `action`/`target` are prefix matches, `limit` defaults to 50 with a cap of 200, invalid values fall back to the default; `format=csv` exports the current filter (cap 10000, over the cap carries `X-Audit-Truncated: 1`, formula injection guarded, the export records `admin.audit_exported`); admin) |
+| Audit | `GET /api/admin/audit` | **read-only pagination of the audit log** (#964 + #986 slice B + #1213, §4.25/§4.25a: **page-number pagination** `?page=&page_size=&action=&actor=&target=&from=&to=&format=csv`; `action`/`target` are prefix matches, `page` starts at 1 (illegal ⇒ 1), `page_size` defaults to 10 with a cap of 100, invalid values fall back to the default; the response is `{items, pagination: {page, page_size, total, total_pages}}`; `format=csv` ignores the page parameters and exports the current filter (cap 10000, over the cap carries `X-Audit-Truncated: 1`, formula injection guarded, the export records `admin.audit_exported`); admin) |
 | Audit | `GET /api/admin/audit/actions` | **read-only projection of the audit-action registry** (#986 slice B, §4.25a: returns the full `AUDIT_ACTIONS` as `[{action,labelKey,severity,fields}]`; read-only, **zero audit**; admin) |
 
 > The **remaining** endpoints on the LLM administration line (`GET/PUT /api/admin/fdes/:name/llm`,
@@ -274,8 +274,8 @@ Unbounded list endpoints use uniform cursor pagination:
 - Response: `{ "items": [...], "next_cursor": "<opaque|null>" }` (`next_cursor` being `null` means there is nothing further)
 
 This is the right shape when the collection has no fixed bound and the client consumes it as a stream: `GET /api/files/tree`
-(`after/limit`), the admin seat file tree, event history (`before/limit`), admin audit (`before/limit`), macro runs
-(`cursor/limit`), and seat sessions (`cursor/limit`).
+(`after/limit`), the admin seat file tree, event history (`before/limit`), and the user-facing session/macro lists
+(`GET /api/sessions`, `GET /api/macro-templates`, the session-level and user-level macro runs, notifications).
 
 #### Page-number pagination (admin table lists)
 
@@ -305,8 +305,9 @@ Response (one shared pagination DTO; the `items` shape is unchanged, the metadat
 - The backend reuses one helper (`paginationOf({ page, pageSize, total })`); the frontend reuses one `PaginationMeta` type
   and the shared `Pagination.vue` component.
 
-Which endpoints use which: `GET /api/admin/users` is page-numbered today; admin audit, macro runs and seat sessions are
-still cursor-paginated (to be migrated in a later slice).
+Which endpoints use which: `GET /api/admin/users`, `GET /api/admin/audit`, `GET /api/admin/macro-runs`,
+`GET /api/admin/macro-templates`, and `GET /api/admin/fdes/:fdeName/sessions` are page-numbered today; every other list
+(the user-facing `/api/sessions` and `/api/macro-templates`, file trees, event history) keeps cursor pagination.
 
 ### 1.4 Idempotency of write operations
 
@@ -4832,7 +4833,7 @@ write path at all (archive / rename / delete still live on the workbench side, �
 | Method | Path | Parameters | Returns |
 |---|---|---|---|
 | GET | `/api/admin/fdes/:fdeName/dirs` | — | Same as `GET /api/dirs`: `{ dirs: [{name, cwd, running_count, queued_count}] }` |
-| GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `cursor` `limit` `include_archived` `q` | Same as the §4.2 list: `{ items, next_cursor }` |
+| GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `q` `include_archived` `page` `page_size` | **Page-number pagination (#1213, §1.3)**: `{ items, pagination: {page, page_size, total, total_pages} }` (same items shape as the §4.2 list; the user-facing `GET /api/sessions` keeps its cursor) |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId` | `limit` `cursor` `include_archived` | Same as the §4.2 detail: `{ session (including `queued_messages`), messages, last_seq, next_cursor }` |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/events/history` | `limit` `before` `include_archived` | Same as §4.4a: `{ events, next_cursor }` (including the synthetic `partial_output` / `run_termination`) |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/folded/:round` | `include_archived` | Same as §4.4b: `{ round, turns, source, truncated, dropped_messages }` |
@@ -4850,7 +4851,9 @@ Parameter rules:
 - `q`: when non-blank, a case-insensitive substring match on `title` / `cwd` (`%` `_` `\` are treated as literals,
   not as wildcards); not sent / all blank ⇒ the same as no filter; **over 100 characters ⇒ `400 validation_failed`**
   (`details.field='q'`, the very same code the §4.2 list uses).
-- Pagination: the session list uses an `(updated_at, id)` cursor (§1.3); history uses `limit` + `before` (§4.4a,
+- Pagination: the admin session list is **page-numbered** (`page` / `page_size`, §1.3, #1213 — default `page_size` 10, cap 100,
+  `total` = the same-WHERE `COUNT(*)`, stable order `updated_at DESC, id DESC`, out-of-range page ⇒ empty `items` + the real metadata);
+  the user-facing `GET /api/sessions` list keeps its `(updated_at, id)` cursor (§4.2). History uses `limit` + `before` (§4.4a,
   its `next_cursor` rule matches the user side); the file tree uses a **compound cursor** `after` = `<rank>:<name>`,
   `rank` ∈ `d` (directory) | `f` (file) —— the same order as the display order "directories first, each by `name` code-point order",
   so paging to the end yields exactly the full set (carrying a bare `name` would skip, as a whole group, the files whose names sort after the directory names).
@@ -5158,12 +5161,14 @@ anyone who is not `role='admin'` ⇒ **`403 forbidden`** (`http.js:1807-1810`, �
 `/api/admin/users/:login/tokens`); not logged in ⇒ `401`. The edge face adds one more layer: `/api/admin/*` can only be hit from the **admin console entry**,
 and from the user entry what you get is Traefik's `404` (the #450 wording at the end of §0.1). `created_by` is taken from the administrator id in the session (`http.js:1945`).
 
-- **`GET`**: the query reads only `includeDeleted` (only the strings `true`/`1` count as true, `macro-routes.js:43-45`) ⇒ by default soft-deleted rows are **excluded**.
-  The response is `{ "items": [ … ] }`, each item being the template snapshot's **eleven keys** (`id`, `kind`, `name`, `params`, `audience`, `scope`,
+- **`GET`**: the query reads `includeDeleted` (only the strings `true`/`1` count as true, `macro-routes.js:43-45`) ⇒ by default soft-deleted rows are **excluded**,
+  plus the shared page-number parameters `page` / `page_size` (§1.3, #1213): `page` starts at 1 (illegal ⇒ 1), `page_size` defaults to 10 and is capped at 100.
+  The response is `{ "items": [ … ], "pagination": { "page": n, "page_size": n, "total": n, "total_pages": n } }`, each item being the template snapshot's **eleven keys** (`id`, `kind`, `name`, `params`, `audience`, `scope`,
   `enabled`, `created_by`, `created_at`, `updated_at`, `deleted_at`, `macros.js:215-230`) **plus one more field, `subscriberCount`**
   (`macro-routes.js:271-274`). ⚠ the wording of `subscriberCount` is **it counts only subscriptions with `enabled = true`** (`macros.js:540-548`):
   "people who already unsubscribed" are not counted —— disabling does not affect them. The count lands on `0`, never `undefined` (that distinguishes "nobody subscribed" from "the backend sent nothing").
-  `ORDER BY kind, name`, **an internal cap of 200 with no cursor** (`macros.js:302`, `macro-routes.js` passes no `limit`) ⇒ more than 200 templates are silently truncated.
+  `total` is the `COUNT(*)` with the **same WHERE** as the list query; the stable total order is `ORDER BY kind, name, id`; an out-of-range page ⇒ empty `items` + the real metadata.
+  (The old internal `LIMIT 200` cap with no cursor is retired; the user-facing `GET /api/macro-templates`, §4.24.1, is unchanged.)
 - **`POST`** creates a template: body `{ kind, name, params?, audience?, scope, enabled? }`.
   It **returns `200`** (`http.js:1945`, **not `201`**), shape `{ "template": { …eleven keys… } }`. Validation order (`macros.js:323-347`):
   ① `kind` ∈ {`run-notify`,`run-silence-alert`,`run-review`,`scheduled-task`} (`macro-kinds.js:17`), otherwise `400`, `details.field='kind'`;
@@ -5198,8 +5203,11 @@ is swallowed as a run id ⇒ it turns into a `404`.
   `macro-kinds.js:90`), `verdict` (five values, as above), `userId`, `from` / `to` (ISO moments, invalid ⇒ `400`,
   `details.field='from'|'to'`, `macro-routes.js:48-55`). An invalid enum always yields `400 validation_failed` +
   `details.field` / `details.allowed` / `details.received`.
-- **`GET /api/admin/macro-runs`**: additionally reads `cursor` (the same cursor codec as §4.24.10) and `limit` (default `50`, cap `100`).
-  The response is `{ "items": [ … ], "nextCursor": "<opaque>" | null }`, a keyset over `ORDER BY r.started_at DESC, r.id DESC`.
+- **`GET /api/admin/macro-runs`**: additionally reads `page` / `page_size` (**page-number pagination, #1213 §1.3**: `page` starts at 1, illegal ⇒ 1;
+  `page_size` defaults to 10, capped at 100, illegal ⇒ 10).
+  The response is `{ "items": [ … ], "pagination": { "page": n, "page_size": n, "total": n, "total_pages": n } }`
+  (`total` = the `COUNT(*)` with the same WHERE; an out-of-range page ⇒ empty `items` + the real metadata), over the stable total order
+  `ORDER BY r.started_at DESC, r.id DESC`, `OFFSET = (page - 1) * page_size`.
   Each item is the **twelve-key whitelist** (`toAdminRunItem`, `macro-routes.js:339-356`): `id`, `startedAt`, `templateId`,
   `templateName`, `userId`, `userName`, `anchor`, `criterion`, `status`, `verdict`, `durationMs`, `usage`.
   ⚠ three hard wordings: ① **no `sessionId` / `childSessionId`** (whitelist mapping, the decision-maker 2026-11-15);
@@ -5221,17 +5229,18 @@ is swallowed as a run id ⇒ it turns into a `404`.
 `audit_log` has always been written to (admin / git-credential / mcp-credentials / mcp-hub); this surface is its **read-only read surface**:
 one `SELECT`, zero writes, zero audit; authorization is the same as the rest of `/api/admin/*` (non-admin `403`, no session `401`).
 
-- **Cursor = keyset**: `audit_log.id` is a bigint identity, so descending numeric order is reverse creation order ⇒ `WHERE id < $before ORDER BY id DESC`;
-  `OFFSET` is not used. A non-integer `before` ⇒ ignored (start from the beginning).
+- **Page-number pagination (#1213 §1.3)**: `page` starts at 1 (illegal ⇒ 1) and `page_size` defaults to 10 with a cap of 100 (illegal ⇒ 10);
+  the stable total order is `ORDER BY a.id DESC`, `OFFSET = (page - 1) * page_size`. `total` is the `COUNT(*)` with **the same WHERE** as the list query
+  (the same filters: `action`/`actor`/`target`/`from`/`to`). The old keyset `before` cursor is retired.
 - **`action`**: **prefix** matching; the wildcard `%` is passed only as a **parameter value** (`LIKE $n`) and is never concatenated into the SQL text (injection prevention).
 - **`actor`**: the table stores `actor_id` (uuid) —— pass a uuid ⇒ compared against `actor_id` directly; otherwise resolved via `users.login` (`LEFT JOIN users`).
 - **`from` / `to`** (issue #946 ④): filtered over a **closed interval** on `ts` (`ts >= from` ∧ `ts <= to`). A value may be ISO 8601
   or any instant `new Date()` can parse; **an invalid value ⇒ silently ignored** (same as the other parameters on this surface, no 400); `from > to` ⇒ empty result, no error.
   `audit_log.ts` has `audit_log_ts_idx`. ⚠ The boundaries are **exact instants**: the frontend selects at minute granularity ⇒ to include the whole minute of `12:00`, `to` must be set to `12:01`.
-- **`limit`**: default 50, cap 200; invalid / non-positive ⇒ silently falls back to the default (this is a "view history" read surface, not a write entry point, no 400).
-- **Response**: `{ items: [{ id, at, actor, action, target, details }], next_before }`.
+- **`format=csv`** (§4.25a) ignores the page parameters and keeps exporting the whole current filter (cap `AUDIT_EXPORT_MAX`, over the cap carries `X-Audit-Truncated: 1`).
+- **Response**: `{ items: [{ id, at, actor, action, target, details }], pagination: { page, page_size, total, total_pages } }`.
   `at` is `ts` formatted as ISO; `actor` prefers a resolvable `login`, otherwise falls back to `actor_id`, otherwise `null`;
-  `details` is **passed through as-is** (the shape is not changed). `next_before` is the `id` of the last row on a full page, and `null` on a partial page.
+  `details` is **passed through as-is** (the shape is not changed). An out-of-range page ⇒ empty `items` + the real metadata (no 404, no error).
 
 **Write-side conventions (the frontend must not add values back into `details` when displaying)**: the hub-call entry records only shape (`fde`/`slug`/`tool`/`outcome`/`durationMs`,
 **not** `args` or the result body); the MCP-credential entry has only `{ slot, set }` (**never** a plaintext value). This constraint is
@@ -5248,7 +5257,7 @@ On §4.25's read surface this is **additions only, no changes** (existing parame
   **Indexes**: the live deployment only has `audit_log_ts_idx` and `audit_log_actor_idx` (`docs/data/schema.sql:481-482`);
   `audit_log_target_ts_idx` is a migration added only in **Slice C** (plan: `docs/design/admin-audit.md` §7) —— until then
   `target LIKE` does a **full table scan**, acceptable at the current scale of ~4 thousand rows (this is not an optimisation that has landed; do not promise the index as if it existed).
-- **`format=csv`** (new): exports the results of the **current filter** (no `before`, no pagination).
+- **`format=csv`** (new): exports the results of the **current filter** (no pagination: `page` / `page_size` are not read on the CSV path, cap `AUDIT_EXPORT_MAX` as before).
   - Cap constant `AUDIT_EXPORT_MAX = 10000` rows; **truncated when over the cap**, announced by the response header **`X-Audit-Truncated: 1`** (not silent);
     when the cap is not exceeded the header is absent.
   - `Content-Type: text/csv; charset=utf-8`; `Content-Disposition: attachment; filename="audit-<YYYYMMDD-HHmmss>.csv"`

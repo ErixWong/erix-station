@@ -40,6 +40,7 @@ import {
 } from '../shared/macro-kinds.js';
 // 管理台审计动作名单一真源（issue #986 片 A / `docs/design/admin-audit.md` §3）：写侧只 import 常量与差分口径。
 import { ACTIONS, changes } from '../shared/audit-actions.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 
 /** 模板 kinds（单一真源：`shared/macro-kinds.js` 的 `KINDS`）。 */
 export const MACRO_KINDS = KINDS;
@@ -288,10 +289,10 @@ const runner = (db) => ({ query: (sql, params) => db.query(sql, params) });
 // ── 模板 ──────────────────────────────────────────────────────────────────────
 
 /**
- * 模板列表。默认**排除软删**；`isAdmin` 才看得见 `audience='admin'` 的模板
- * （鉴权本身在 http/面板侧，这里只是别把管理员专属模板漏给普通用户的订阅页）。
+ * 模板列表过滤谓词（`listTemplates`/`listTemplatesPaged` **共用**——两处各写一遍会漂，
+ * 特别是 `includeDeleted=false ⇒ deleted_at IS NULL` 与 `!isAdmin ⇒ audience='all'` 这两条安全口径）。
  */
-export async function listTemplates(pool, { kinds, audience, isAdmin = false, includeDeleted = false, limit = 200 } = {}) {
+function templateFilters({ kinds, audience, isAdmin = false, includeDeleted = false }) {
   const where = [];
   const params = [];
   if (!includeDeleted) where.push('deleted_at IS NULL');
@@ -307,6 +308,15 @@ export async function listTemplates(pool, { kinds, audience, isAdmin = false, in
   } else if (!isAdmin) {
     where.push("audience = 'all'");
   }
+  return { where, params };
+}
+
+/**
+ * 模板列表。默认**排除软删**；`isAdmin` 才看得见 `audience='admin'` 的模板
+ * （鉴权本身在 http/面板侧，这里只是别把管理员专属模板漏给普通用户的订阅页）。
+ */
+export async function listTemplates(pool, { kinds, audience, isAdmin = false, includeDeleted = false, limit = 200 } = {}) {
+  const { where, params } = templateFilters({ kinds, audience, isAdmin, includeDeleted });
   params.push(Math.max(1, Math.min(Number(limit) || 200, 500)));
   const res = await runner(pool).query(
     `SELECT * FROM macro_templates${where.length ? ` WHERE ${where.join(' AND ')}` : ''}
@@ -314,6 +324,37 @@ export async function listTemplates(pool, { kinds, audience, isAdmin = false, in
     params,
   );
   return res.rows.map(toTemplateSnapshot);
+}
+
+/**
+ * 管理台模板列表的**页码式**分页（issue #1213 / §1.3 页码式）：旧实现是 `listTemplates` 的
+ * `LIMIT 200`（无游标、超 200 条静默截断）。`total` 是与主查询**同 WHERE** 的 `COUNT(*)`；
+ * 稳定全序 `ORDER BY kind, name, id`（`id` 兜底：同 kind+name 时仍不重复不漏）；
+ * 越界页 ⇒ 空 `items` + 真实元数据。
+ */
+export async function listTemplatesPaged(
+  pool, { kinds, audience, isAdmin = false, includeDeleted = false, page, page_size } = {},
+) {
+  const { where, params } = templateFilters({ kinds, audience, isAdmin, includeDeleted });
+  const safePage = parsePageNumber(page);
+  const safePageSize = parsePageSize(page_size);
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const countRes = await runner(pool).query(
+    `SELECT COUNT(*)::int AS total FROM macro_templates${whereSql ? ` ${whereSql}` : ''}`,
+    [...params],
+  );
+  const total = Number(countRes.rows?.[0]?.total ?? 0);
+  const listParams = [...params, safePageSize, (safePage - 1) * safePageSize];
+  const res = await runner(pool).query(
+    `SELECT * FROM macro_templates${whereSql ? ` ${whereSql}` : ''}
+      ORDER BY kind, name, id
+      LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+    listParams,
+  );
+  return {
+    items: res.rows.map(toTemplateSnapshot),
+    pagination: paginationOf({ page: safePage, pageSize: safePageSize, total }),
+  };
 }
 
 /** 取单个模板（软删的默认当作不存在：订阅页不该看见「已下架」的东西还能订）。 */

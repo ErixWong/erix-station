@@ -133,19 +133,27 @@ export async function listFdeDirs({ pool, ctx, fdeName, actorId, log = console }
   return result;
 }
 
-/** GET /api/admin/fdes/:fdeName/sessions → 同 `/api/sessions` 形状 + `include_archived` /
- * `q`。 */
+/**
+ * GET /api/admin/fdes/:fdeName/sessions（issue #1213：**页码式**分页，§1.3）。
+ *
+ * 旧形状是 `sessions.listSessions` 的 cursor/`next_cursor`；用户面 `GET /api/sessions` 仍走那份
+ * 游标式（SidebarPanel / SessionPickerModal），管理台这边改走同文件的页码式 `listSessionsPaged`。
+ * 筛选 `cwd` / `q` / `include_archived` 全部保留；响应改 `{ items, pagination }`。
+ */
 export async function listFdeSessions(
   { pool, ctx, fdeName, actorId, query, log = console } = {},
 ) {
   const fde = await resolveTargetFde(pool, fdeName);
   const cwd = query?.get('cwd') || null;
-  const cursor = query?.get('cursor') || null;
-  const limit = query?.get('limit') || undefined;
   const q = query?.get('q') || null;
   const includeArchived = isOn(query?.get('include_archived'));
-  const result = await sessions.listSessions(pool, {
-    userId: fde.id, cwd, cursor, limit, includeArchived, q,
+  const result = await sessions.listSessionsPaged(pool, {
+    userId: fde.id,
+    cwd,
+    q,
+    includeArchived,
+    page: query?.get('page') ?? undefined,
+    page_size: query?.get('page_size') ?? undefined,
   });
   await writeAudit({
     pool, actorId, log,
