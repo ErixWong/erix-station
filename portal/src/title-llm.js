@@ -63,7 +63,7 @@ export const TITLE_SYSTEM_PROMPT_EN =
 /**
  * 按属主语言选内置标题系统提示（纯函数，无 IO）。
  *
- * 口径：`'en'` 之外的**一切**都落中文——包括 `null`（属主没设过语言）、脏值、`undefined`（没传属主 id
+ * 口径：`'en'` 之外的**一切**都落中文——包括 `null`（读不到属主语言）、脏值、`undefined`（没传属主 id
  * 因而读不到语言）。这条不对称是**兼容判据**：判据 `M1` / 既有单测与全部既有调用点都在
  * 「不传 locale」这一格里，它们今天拿到的就是中文那份，一个字节都不许变。
  * @param {string|null|undefined} locale 已归一化的属主语言（`normalizeUserLocale` 的值域）
