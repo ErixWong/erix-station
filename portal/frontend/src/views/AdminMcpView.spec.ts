@@ -290,7 +290,7 @@ describe('③ 凭据只写不读', () => {
     expect(textOf(wrapper, 'cred-modal-error')).toContain('不能为空');
   });
 
-  it('清除凭据走 DELETE', async () => {
+  it('清除凭据：先弹确认弹窗（标题用 target不露 id），取消不发 DELETE', async () => {
     const { wrapper, calls } = await mountView(baseHandler({
       [`DELETE ${SERVERS}/srv-1/credentials/token`]: () => json(200, { slot: 'token', set: false }),
     }));
@@ -298,7 +298,34 @@ describe('③ 凭据只写不读', () => {
     await flushPromises();
     await wrapper.get('[data-test="cred-clear-token"]').trigger('click');
     await flushPromises();
+    // 出现确认弹窗；标题用注入头 target（Authorization），不露不透明 id（token）
+    expect(wrapper.find('[data-test="cred-clear-modal"]').exists()).toBe(true);
+    const title = wrapper.get('[data-test="cred-clear-modal-title"]').text();
+    expect(title).toContain('Authorization');
+    expect(title).not.toContain('token');
+    // 取消前还没发 DELETE
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+    // 取消 ⇒ 关窗且不发 DELETE
+    await wrapper.get('[data-test="cred-clear-cancel"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="cred-clear-modal"]').exists()).toBe(false);
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+  });
+
+  it('清除凭据：确认后才发 DELETE 并关闭弹窗', async () => {
+    const { wrapper, calls } = await mountView(baseHandler({
+      [`DELETE ${SERVERS}/srv-1/credentials/token`]: () => json(200, { slot: 'token', set: false }),
+    }));
+    await wrapper.get('[data-test="select-srv-1"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="cred-clear-token"]').trigger('click');
+    await flushPromises();
+    // 点清除只弹窗，尚未 DELETE
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+    await wrapper.get('[data-test="cred-clear-confirm"]').trigger('click');
+    await flushPromises();
     expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/credentials/token'))).toBe(true);
+    expect(wrapper.find('[data-test="cred-clear-modal"]').exists()).toBe(false);
   });
 });
 

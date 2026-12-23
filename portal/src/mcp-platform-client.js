@@ -104,7 +104,7 @@ export function validateUpstreamUrl(raw) {
 /**
  * 凭据行（`mcp_server_credentials` 的 `{id, target, required, value_plain}`；`id` 为后端生成的不透明 ID）→ 注入头。
  * - 只有 `value_plain` 非空的凭据才注入；
- * - `required` 但没值 ⇒ `mcp_credential_missing`（**不发起上游请求**），`details.slots` 只带凭据 id（兼容旧 fixture 的 `name`，再退到 target）；
+ * - `required` 但没值 ⇒ `mcp_credential_missing`（**不发起上游请求**），`details.slots` 只带凭据 id（无 id 才退到 target）；
  * - 头名非法 / 撞保留头 / 同目标重复大小写不敏感 ⇒ `mcp_bad_response`（配置坏了，不是网络错）。
  * ⚠ 任何错误文案都**不含**凭据值（`details.slots` 只有 id/target）。
  */
@@ -114,9 +114,8 @@ export function buildCredentialHeaders(credentials = []) {
   const missing = [];
   for (const raw of Array.isArray(credentials) ? credentials : []) {
     if (!raw || typeof raw !== 'object') continue;
-    // 标签优先用不可变 id（issue #1248）；兼容旧测试 fixture 的 `name`；再退到 target。绝不泄值。
-    const slot = (typeof raw.id === 'string' && raw.id !== '') ? raw.id
-      : (typeof raw.name === 'string' && raw.name !== '' ? raw.name : String(raw.target ?? ''));
+    // 标签只用不可变 id（issue #1248）；无 id 才退到 target。绝不泄值。
+    const slot = (typeof raw.id === 'string' && raw.id !== '') ? raw.id : String(raw.target ?? '');
     const target = typeof raw.target === 'string' ? raw.target.trim() : '';
     const value = typeof raw.value_plain === 'string' && raw.value_plain !== '' ? raw.value_plain : null;
     if (value === null) {

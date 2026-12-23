@@ -8,7 +8,7 @@ import {
   McpPlatformError,
   RESERVED_HEADERS,
   validateMark, validateUrl, validateTimeout, validateProtocol,
-  validateHeaderName, validateSlotName, validateName, validateDescription,
+  validateHeaderName, validateName, validateDescription,
   validateCredentialValue, validateCredentialId, generateCredentialId,
   listServers, getServer, createServer, updateServer, deleteServer, setServerEnabled,
   listCredentials, setCredentialValue, clearCredentialValue,
@@ -444,16 +444,6 @@ test('validateHeaderName：合法 token 过；保留头大小写不敏感拒；C
   assert.ok(Object.isFrozen(RESERVED_HEADERS));
   assert.equal(RESERVED_HEADERS.length, 10);
   assert.ok(RESERVED_HEADERS.every((h) => h === h.toLowerCase()));
-});
-
-test('validateSlotName：mark 字符集 或 标识符形状，1..64', () => {
-  for (const ok of ['token', 'API_KEY', '_x', 'a-b_c', 'a1', '9-', 'a'.repeat(64)]) {
-    assert.equal(validateSlotName(ok), ok);
-  }
-  for (const bad of ['', 'has space', 'a-b_c d', '-x', 'a'.repeat(65), 'a.b', 'a/b', null, 5]) {
-    assert.throws(() => validateSlotName(bad), (e) => e.code === 'validation_failed' && e.details.field === 'name',
-      `slot=${JSON.stringify(bad)} 应被拒`);
-  }
 });
 
 test('validateName / validateDescription：非空、长度上限、无控制字符', () => {
@@ -1141,10 +1131,12 @@ test('updateServer：value 省略=保持原值；提供=改值+记 CREDENTIAL_SE
   assert.equal(kept.last_check_ok, true, '没有实质变化 ⇒ 不重置闸');
   assert.equal(auditsOf(pool, 'admin.mcp_credential_set').length, 0, '没写值不得记 set 审计');
 
-  // 提供 value ⇒ 改值 + changed 含 credentials + 重置闸 + 记 set 审计（slot = id）。
+  // 提供 value ⇒ 改值 + changed 含 credentials + 重置闸 + config_version +1 + 记 set 审计（slot = id）。
+  assert.equal(pool.servers[0].config_version, 1, '省略 value 的那次不算配置改动 ⇒ config_version 仍为 1');
   const rotated = await updateServer(pool, 'srv-1', { credentials: [{ id: 'tok', target: 'Authorization', value: 'rotated' }] }, { actorId: 'actor-1' });
   assert.equal(pool.credentials[0].value_plain, 'rotated');
   assert.equal(rotated.last_check_ok, false, '只改值也算配置变化 ⇒ 重置闸');
+  assert.equal(pool.servers[0].config_version, 2, '只改内联 value ⇒ config_version 由 1 递增到 2（CAS 代际 + 重置闸）');
   const upd = JSON.parse(auditsOf(pool, 'admin.mcp_server_updated').at(-1).details);
   assert.deepEqual(upd.changed, ['credentials'], '仅改 value 也 push credentials');
   const sets = auditsOf(pool, 'admin.mcp_credential_set');

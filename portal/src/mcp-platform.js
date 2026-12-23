@@ -56,9 +56,6 @@ function notFound(what, en) {
 }
 
 export const MARK_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-/** 槽名：mark 同字符集，**或**编程语言标识符形状（`^[A-Za-z_][A-Za-z0-9_]*$`）；总长 1..64。 */
-const SLOT_RE_A = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const SLOT_RE_B = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** 合法 HTTP token（RFC 7230 tchar）——CR/LF/控制字符因此天然进不来。 */
 const HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
@@ -178,17 +175,6 @@ export function validateProtocol(value, { field = 'protocol' } = {}) {
     throw invalid(field, `${field} 必须是 ${PROTOCOLS.join(' / ')} 之一`, `${field} must be one of ${PROTOCOLS.join(' / ')}`, {
       allowed: [...PROTOCOLS],
     });
-  }
-  return value;
-}
-
-/** 凭据槽名：mark 字符集 **或** 标识符形状，1..64。 */
-export function validateSlotName(value, { field = 'name' } = {}) {
-  const ok = typeof value === 'string' && value.length >= 1 && value.length <= 64
-    && (SLOT_RE_A.test(value) || SLOT_RE_B.test(value));
-  if (!ok) {
-    throw invalid(field, `${field} 必须是 1..64 个字符的槽名（^[a-z0-9][a-z0-9_-]{0,31}$ 或标识符形状）`,
-      `${field} must be a slot name of 1..64 characters`);
   }
   return value;
 }

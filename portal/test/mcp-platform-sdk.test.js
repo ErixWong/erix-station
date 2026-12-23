@@ -184,7 +184,7 @@ const SERVER = {
   enabled: true, last_check_ok: true,
   tools_cache: [{ name: 'search', description: 'Search docs', inputSchema: { type: 'object' } }],
 };
-const CRED = { server_id: 'srv-1', name: 'token', target: 'X-Api-Token', required: true, value_plain: 's3cr3t-value' };
+const CRED = { server_id: 'srv-1', id: 'token', target: 'X-Api-Token', required: true, value_plain: 's3cr3t-value' };
 const ROLE_FDE = { id: 'role-fde', name: 'fde', description: '全栈交付工程师', display_name: 'FDE' };
 const ROLE_ADMIN = { id: 'role-admin', name: 'admin', description: '管理员', display_name: '管理员' };
 const USER_FDE = { id: 'u-fde', login: 'alice', role_id: 'role-fde' };
@@ -258,15 +258,15 @@ test('validateUpstreamUrl：仅 http/https、拒绝 userinfo / 控制字符 / �
 
 test('buildCredentialHeaders：只注入有值的槽；required 缺失 ⇒ mcp_credential_missing（只带槽名、不带值）', () => {
   assert.deepEqual(buildCredentialHeaders([
-    { name: 'token', target: 'X-Api-Token', required: true, value_plain: 'v1' },
-    { name: 'empty', target: 'X-Optional', required: false, value_plain: null },
+    { id: 'token', target: 'X-Api-Token', required: true, value_plain: 'v1' },
+    { id: 'empty', target: 'X-Optional', required: false, value_plain: null },
   ]), { 'X-Api-Token': 'v1' });
 
   let err;
   try {
     buildCredentialHeaders([
-      { name: 'token', target: 'X-Api-Token', required: true, value_plain: null },
-      { name: 'secret2', target: 'X-Other', required: true },
+      { id: 'token', target: 'X-Api-Token', required: true, value_plain: null },
+      { id: 'secret2', target: 'X-Other', required: true },
     ]);
   } catch (e) { err = e; }
   assert.ok(err instanceof UpstreamError);
@@ -275,13 +275,13 @@ test('buildCredentialHeaders：只注入有值的槽；required 缺失 ⇒ mcp_c
   assert.ok(!/s3cr3t|v1/.test(err.message), '错误文案不得含凭据值');
 
   // 保留头 / 非法头名 / 控制字符值 —— 运行时再过一道（写侧校验是第一道）
-  assert.throws(() => buildCredentialHeaders([{ name: 'a', target: 'Host', required: true, value_plain: 'x' }]),
+  assert.throws(() => buildCredentialHeaders([{ id: 'a', target: 'Host', required: true, value_plain: 'x' }]),
     (e) => e instanceof UpstreamError && e.code === UPSTREAM_ERRORS.BAD_RESPONSE);
-  assert.throws(() => buildCredentialHeaders([{ name: 'a', target: 'X-Y', required: true, value_plain: 'line1\r\nline2' }]),
+  assert.throws(() => buildCredentialHeaders([{ id: 'a', target: 'X-Y', required: true, value_plain: 'line1\r\nline2' }]),
     (e) => e instanceof UpstreamError && e.code === UPSTREAM_ERRORS.BAD_RESPONSE);
   assert.throws(() => buildCredentialHeaders([
-    { name: 'a', target: 'X-Y', required: true, value_plain: '1' },
-    { name: 'b', target: 'x-y', required: true, value_plain: '2' },
+    { id: 'a', target: 'X-Y', required: true, value_plain: '1' },
+    { id: 'b', target: 'x-y', required: true, value_plain: '2' },
   ]), (e) => e instanceof UpstreamError && e.code === UPSTREAM_ERRORS.BAD_RESPONSE);
 });
 
@@ -421,7 +421,7 @@ test('createUpstreamClient：必需凭据缺失 ⇒ mcp_credential_missing，且
   const { fetchImpl, requests } = makeFakeFetch();
   assert.throws(() => createUpstreamClient({
     server: { url: 'https://mcp.example.com/mcp', protocol: 'auto' },
-    credentials: [{ name: 'token', target: 'X-Api-Token', required: true, value_plain: null }],
+    credentials: [{ id: 'token', target: 'X-Api-Token', required: true, value_plain: null }],
     fetchImpl,
   }), (e) => e instanceof UpstreamError && e.code === UPSTREAM_ERRORS.CREDENTIAL_MISSING);
   assert.equal(requests.length, 0);

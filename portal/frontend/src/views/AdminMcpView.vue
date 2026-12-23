@@ -264,10 +264,30 @@ async function submitCredential(): Promise<void> {
   }
 }
 
-async function clearCredential(cred: McpCredential): Promise<void> {
+// 清除凭据值：不直接 DELETE，先开确认弹窗（标题用注入头 target，不露不透明 id/槽名）。
+const credClearTarget = ref<{ id: string; target: string } | null>(null);
+const credClearBusy = ref(false);
+
+function openCredClear(cred: McpCredential): void {
+  credClearTarget.value = { id: cred.id, target: cred.target ?? '' };
+}
+
+function closeCredClear(): void {
+  if (credClearBusy.value) return;
+  credClearTarget.value = null;
+}
+
+async function confirmClearCredential(): Promise<void> {
   const serverId = detail.value?.id ?? selectedId.value;
-  if (!serverId) return;
-  await store.clearCredential(serverId, cred.id);
+  const target = credClearTarget.value;
+  if (!serverId || !target) return;
+  credClearBusy.value = true;
+  try {
+    await store.clearCredential(serverId, target.id);
+    credClearTarget.value = null;
+  } finally {
+    credClearBusy.value = false;
+  }
 }
 
 // ── 授权矩阵 ────────────────────────────────────────────────────────────────────
@@ -585,7 +605,7 @@ onMounted(() => {
                         :data-test="'cred-clear-' + cred.id"
                         class="rounded border border-red-300 px-2 py-0.5 text-xs text-red-700 hover:bg-red-50"
                         :disabled="isBusy(`cred:${detail.id}:${cred.id}`)"
-                        @click="clearCredential(cred)"
+                        @click="openCredClear(cred)"
                       >{{ t('admin.mcp.credClearBtn') }}</button>
                     </div>
                   </td>
@@ -1022,6 +1042,35 @@ onMounted(() => {
             :disabled="credBusy"
             @click="submitCredential"
           >{{ t('admin.mcp.save') }}</button>
+        </div>
+      </div>
+    </ModalShell>
+
+    <!-- ──────────────────────── 清除凭据值确认 ──────────────────────── -->
+    <ModalShell
+      v-if="credClearTarget !== null"
+      :label="t('admin.mcp.credClearModalTitle', { target: credClearTarget.target })"
+      dialog-class="md:w-[26rem]"
+      @close="closeCredClear"
+    >
+      <div data-test="cred-clear-modal" class="grid gap-2 p-4 text-sm">
+        <h3 data-test="cred-clear-modal-title" class="text-base font-semibold">{{ t('admin.mcp.credClearModalTitle', { target: credClearTarget.target }) }}</h3>
+        <p class="text-xs text-black/60">{{ t('admin.mcp.credClearModalHint') }}</p>
+        <div class="flex justify-end gap-2">
+          <button
+            type="button"
+            data-test="cred-clear-cancel"
+            class="rounded border border-black/15 px-3 py-1 text-xs hover:bg-black/5 disabled:opacity-50"
+            :disabled="credClearBusy"
+            @click="closeCredClear"
+          >{{ t('admin.mcp.cancel') }}</button>
+          <button
+            type="button"
+            data-test="cred-clear-confirm"
+            class="rounded bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+            :disabled="credClearBusy"
+            @click="confirmClearCredential"
+          >{{ t('admin.mcp.credClearConfirm') }}</button>
         </div>
       </div>
     </ModalShell>
