@@ -83,7 +83,7 @@
 
 ### 3.4 端口表（摘要；细节见 §10）
 
-- `application_port_claims`：`id`、`fde_id`、`application_id`、`port`、`launch_command`、`bind_host`、`status`、审计时间；`UNIQUE(fde_id, port)`；端口必须落在该 FDE 的已分配号段内。
+- `application_port_claims`：`id`、`fde_id`、`application_id`、`port`、`launch_command`、`bind_host`、`status`、审计时间；活动 claim 用**部分唯一索引** `UNIQUE(fde_id, port) WHERE status = 'active'`，保留 revoked/released 历史且不阻止复用；端口必须落在该 FDE 的已分配号段内。
 - `port_observations`：现有观测字段 + 监听地址（`listen_addr` / `is_loopback`），用于区分 loopback 与外部可达监听。
 - `port_allocations`：不改（FDE 号段真相）。
 
@@ -91,9 +91,9 @@
 
 ### 4.1 可见性
 
-- `playground`：**不公开**；仅 owner 可见（平台管理员按运维需要可见）。
+- `playground`：**不公开**（不上全平台 dashboard）；仅 owner 可见。直接 supervisor 是否可查看汇报者的 playground 是未决问题（§14）。
 - `idea` 与 `project`：**公开**，所有已登录平台用户在业务 dashboard 可见。
-- supervisor 可只读查看其**直接汇报者**的书架/application 详情（含该汇报者的 application）。
+- supervisor 可只读查看其**直接汇报者**的书架/application 详情，但仅限其被授权查看的 application（受 playground 决定约束）。
 
 ### 4.2 业务面 vs 管理台
 
@@ -122,14 +122,15 @@
 
 ### 5.2 supervisor 只读实现
 
-- `mode=readonly` 指**目标 application 只读**，不是 supervisor 整个容器只读；supervisor 仍是 FDE 用户，可写自己的书架/application。
-- 容器创建时，把每个直接汇报者的 projects 根以只读挂进 supervisor 容器（例如 `/run/erix/team/<report>/projects` 只读 bind mount）。
-- 只读 session 的 `cwd` 指向该只读挂载；写目标在挂载层失败；supervisor 自己的目录仍可写。
+- `mode=readonly` 指**目标 application 目录在文件系统挂载层只读**，不是 supervisor 整个容器只读；supervisor 仍是 FDE 用户，可写自己的书架/application。
+- **挂载范围**：只把每个**被授权的 application 目录**只读挂进 supervisor 容器（例如 `/run/erix/team/<report>/<applicationId>`），**不挂整个 projects 根**；避免暴露未注册/隐藏目录，以及未授权查看的 playground。授权 application 集合在 application 或主管关系变化时对账；需要重建/重启容器（Docker 不能给运行中容器加 bind mount）。
+- 只读 session 的 `cwd` 指向该按 application 的只读挂载；写目标目录在挂载层失败；supervisor 自己的目录仍可写。
 - run 在 supervisor 自己的容器里跑，使用 supervisor 自己的 LLM binding/token。
 - 不另做只读 MCP 文件工具；普通文件工具即可读只读挂载；提示词告诉 LLM 目标不可写。
+- **保证边界**：只读挂载阻止对目标目录的文件系统写入；它**不**自动阻止写 supervisor 自己的工作区，也不阻止通过 shell/网络/MCP 工具产生副作用（包括使用可读文件里的凭据）。若要求目标 application 严格无副作用，必须进一步限制 readonly run 的能力集并用拒绝测试覆盖（未决，§14）。
 - 文件不脱敏、允许查看；**transcript 不给**（不挂载、不提供工具）。
-- supervisor 的直接汇报者集合变化时，需重建/重启 supervisor 容器（Docker 不能给运行中容器加 bind mount）。
-- 要改的组件：provisioner/fde-proxy 的 team 只读挂载 bind 白名单；runner 文件工具边界的 team 只读允许根；`validateRunCwd` 允许 team 只读路径。
+- **撤权 fail-closed**：移除/变更 `supervisor_id` 后立即拒绝新的只读 run，并取消/停止该被撤汇报者的活跃只读 run；必须重建 supervisor 容器丢弃过期挂载后才允许继续访问。
+- 要改的组件：provisioner/fde-proxy 的按 application team 只读挂载 bind 白名单；runner 文件工具边界的 team 只读允许根；`validateRunCwd` 允许 team 只读路径；session/run ticket 必须携带并在创建/入队/认领/执行各环节重新校验 `application_id`、owner、`mode` 与 supervisor 授权。
 
 ## 6. 书架 UI
 
@@ -148,13 +149,13 @@
 - 不设单一聚合的「团队 tab」。
 - 每个 tab 展示全部徽标；有待审的 tab/图标带角标/计数。
 - 成员 tab 只暴露书架/application 详情——不暴露成员的工作台 session、transcript 或文件。
-- supervisor 可对直接汇报者的 application 发起只读提问 session（统一 session 模型见 §5）；同一 supervisor+application 可多条 session，不另设限制。只读 session 仅 supervisor 可见。
+- supervisor 可对直接汇报者的**被授权 application** 发起只读提问 session（统一 session 模型见 §5）；同一 supervisor+application 可多条 session，不另设限制。只读 session 仅 supervisor 可见。
 
 ## 8. 流转、审批与验证
 
 ### 8.1 类型与流转
 
-- `playground → idea`：需 supervisor 审批 + 查重。
+- `playground → idea`：需 supervisor 审批 + 查重。提交前 owner 必须有主管（`supervisor_id` 非空）；否则提交被阻止并给出明确错误，直到管理员指派主管（替代审批路由为未决问题，§14）。
 - `idea → project`：需 IT 审批（+ 仓库验证）。
 - 只有 `project` 可进入发布生命周期（§9）。
 
@@ -177,6 +178,17 @@
 - `project` 需验证 Git 托管仓库绑定：从 application 本地仓库读 `remote.origin.url`，解析 host/org/repo/branch，确认 host 是已配置的 git host，并用 Git 托管 API 确认仓库存在且可访问；把绑定与 `repo_verified_at` 存为审批证据。
 - **Git 托管不可达：fail-closed + 大声告警。** 整个平台依赖 Git 托管；不可达时可用性大幅下降，必须显著告警、喊管理员来修，并拒绝依赖 Git 托管的操作，不静默降级。
 - 未定：Git 托管 API/token 具体机制与告警 UI 细节。
+
+### 8.5 从 cwd 驱动 session 迁移（P5 API 切换）
+
+- 注册表上线后，`POST /api/sessions` 必须停止自动建目录，停止接受任意 `~/projects/<name>` cwd；建 session 必须传 `application_id` + `mode`，并拒绝未注册目录。旧客户端/深链需要定义兼容窗口与切换顺序；旧端点不得成为绕过注册表的通道。
+- 书架取代左上角目录选择器；前端工作台状态从 cwd 驱动改为 application 绑定。
+- runner 的 cwd 白名单只扩展到派生出的 application 路径（owner 的可写 application 路径，或被授权的只读 team 路径）；任意绝对路径仍拒绝。
+
+### 8.6 run ticket 与撤权契约
+
+- session/run ticket 携带 `application_id`、owner 用户 id、`mode`、supervisor 授权（只读时）以及派生 cwd/挂载路径；创建、入队、认领、执行每个环节都重新校验授权与 mode。
+- 撤销 `supervisor_id` 或 application 可见性后，立即阻止新 run、取消/停止被撤目标的活跃只读 run，并触发容器对账；过期挂载不再被信任用于后续访问。
 
 ## 9. 生命周期与发布（仅 project）
 
@@ -207,19 +219,21 @@
 ### 10.1 模型
 
 - 端口分配真相仍是 `port_allocations`（FDE 已分配号段）。
-- `application_port_claims` 按 application 登记一个或多个端口及期望启动命令。**登记即预留**：即使进程没起来，别的 application/进程也不能占用。
+- `application_port_claims` 按 application 登记一个或多个端口及期望启动命令。**登记即预留**：即使进程没起来，别的 application/进程也不能占用。活动唯一性用部分索引（`WHERE status = 'active'`）；保留撤销历史，端口可在事务中回收复用。
 - `port_observations` 扩展监听地址，区分 loopback（`127.0.0.1` / `::1`）与外部可达监听。
 - 现有 `~/.erix/ports.json` 快照可继续由 claims + observations 派生；退役它需要替代查询通道（未决）。
 
 ### 10.2 定期巡检（sweep）
 
+- 本策略**明确取代**早先 #246/#361「平台只观测端口、不做容器侧端口管控/reconcile」的不变式；实现与文档必须记录这次取代。
 - 定期巡检（agentd 侧，例如每 30–60 秒）采样监听并对照登记表：
   - **排除 loopback**：`127.0.0.1` / `::1` 监听一律忽略、不杀（用户可能自己起本地服务自用）。
   - 非 loopback 监听在已登记端口：仅当进程 `cwd` 在该 application 目录内且 `cmdline` 匹配 `launch_command` 时合法；否则非法。
   - 非 loopback 监听在未登记端口：非法（野生监听）。
+- **kill 安全闸**：只有观测完整且可靠（监听地址、进程身份含 pid + 启动时刻、cwd、cmdline 都存在且无歧义）才允许 kill；观测缺失/不完整、采样失败或存在 PID 复用风险 ⇒ 只告警、绝不杀。
 - 非法监听定期清理（SIGTERM、宽限后 SIGKILL），跳过 PID 1/agentd/平台进程，只处理该 FDE 容器内进程。
 - 清理事件写审计（port、pid、cwd、cmd、原因、动作、时间），走 `audit_log` 或专用事件表（未定）。
-- 未定：巡检周期、SIGTERM 宽限、先告警还是直接杀、`launch_command` 匹配口径、事件表 vs `audit_log`、观测列命名。
+- 未定：巡检周期、SIGTERM 宽限、先告警还是直接杀、`launch_command` 匹配口径、事件表 vs `audit_log`、观测列命名，以及 `port_observations` 的唯一约束 `(container_id, port)` 是否需要纳入监听地址/进程身份。
 
 ## 11. MCP 范围
 
@@ -236,8 +250,9 @@
 ## 12. 旧目录迁移
 
 - 提供迁移脚本/工具 + HOWTO，交宿主机 agent 执行。
-- 步骤：前置检查（无活跃 run / 维护窗口）→ 扫 `~/projects/` 一级目录（跳过隐藏/工具目录）→ dry-run 列出将创建的 application 行 → 写 `applications` 行（`display_name` = 旧目录名，默认 kind `playground`）→ **把旧目录重命名为新短 ID**，同步 `chat_sessions.cwd` 与其他引用 → 校验/回滚。
-- 脚本必须支持 dry-run、幂等、校验、回滚。
+- 步骤：前置检查（无活跃 run / 维护窗口）→ 扫 `~/projects/` 一级目录（dry-run 报告隐藏/工具目录及绑定到它们的 session；确认无 session 且无需迁移才跳过）→ dry-run 列出将创建的 application 行 → 写 `applications` 行（`display_name` = 旧目录名，默认 kind `playground`）→ **把旧目录重命名为新短 ID**，同步 `chat_sessions.cwd` 与其他引用 → 校验/回滚。
+- dry-run 还必须报告：无 git 仓库的目录（归类/修复路径）、ID/名称冲突、除 `chat_sessions.cwd` 外需更新的引用（例如深链），以及不可映射/隐藏目录 session 的明确保留或回滚策略。
+- 由于文件系统重命名与 DB 更新无法在单事务内原子完成，需定义迁移日志与崩溃恢复步骤；脚本必须支持 dry-run、幂等、校验、回滚。
 - 未定：短 ID 具体格式与深链/其他引用更新细节。
 
 ## 13. 交付切片（建议）
@@ -252,9 +267,24 @@
 8. **端口**：claim 登记 UI/API、观测监听地址、巡检/清理执行、审计。
 9. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
 
+### 13.1 权限矩阵与验收判据
+
+- **权限矩阵**：owner — 自己的 application 读写、提交流转/发布；supervisor — 直接汇报者的被授权 application 只读、审批直接汇报者的 `playground → idea`、发起只读提问 session；IT approver — 全平台 idea/project 总览与审批（`idea → project`、发布），除非同时是 admin 否则无系统配置权；admin — admin console 系统配置，只有被显式授予业务权限时才有 IT 审批权。
+- **验收判据（最低）**：
+  - `playground` 与未注册目录永不出现在公共 dashboard 或 supervisor tabs；supervisor 看不到未授权 application（含隐藏/未注册目录）。
+  - 跨 supervisor 隔离；撤销 `supervisor_id` 后立即阻止新 run、取消/停止活跃只读 run，过期挂载不被信任。
+  - 只读 run：目标目录不可写、文件可读、transcript 不可读；shell/MCP/网络副作用行为符合选定策略。
+  - 迁移 dry-run 报告隐藏目录 session 与无 git 目录；不可映射项有明确策略；回滚/崩溃恢复已验证。
+  - 端口巡检忽略 loopback；未知/不完整观测绝不 kill；活动 claim 部分唯一索引允许撤销端口复用。
+  - P5 API 切换后，旧 session 端点不能创建/mkdir 未注册 cwd，不能绕过 application 注册表。
+  - Gitea 不可达：fail-closed + 显著管理员告警；依赖操作被拒绝。
+
 ## 14. 未决问题
 
 - application 短 ID 格式与生成方式（须满足全局 ID 约定或经批准的例外）。
+- 直接 supervisor 是否可查看汇报者的 playground。
+- `readonly` 是否需要在只读挂载之外进一步严格限制能力集（shell/MCP/网络写副作用）。
+- 没有主管的用户在 `playground → idea` 是否有替代审批路由（默认：提交被阻止，直到指派主管）。
 - 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
 - IT 审批权限命名与归属；IT 审批人是否必须是 FDE 用户账号；admin 是否默认获得（建议仅显式授予）。
 - 全平台 dashboard 细节（筛选、详情深度、是否展示当前版本）。

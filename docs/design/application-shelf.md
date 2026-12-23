@@ -83,7 +83,7 @@
 
 ### 3.4 Port tables (summary; details in §10)
 
-- `application_port_claims`: `id`, `fde_id`, `application_id`, `port`, `launch_command`, `bind_host`, `status`, audit timestamps; `UNIQUE(fde_id, port)`; port must fall inside the FDE's allocated port block.
+- `application_port_claims`: `id`, `fde_id`, `application_id`, `port`, `launch_command`, `bind_host`, `status`, audit timestamps; active uniqueness is a **partial unique index** `UNIQUE(fde_id, port) WHERE status = 'active'` so revoked/released history does not block reuse; port must fall inside the FDE's allocated port block.
 - `port_observations`: existing observation fields plus a listener address (`listen_addr` / `is_loopback`) to distinguish loopback from externally reachable listeners.
 - `port_allocations`: unchanged (the FDE port-block truth).
 
@@ -91,9 +91,9 @@
 
 ### 4.1 Visibility
 
-- `playground`: **not public**; visible only to the owner (and platform admins as needed for operations).
+- `playground`: **not public** (not on the platform-wide dashboard); visible to the owner. Whether a direct supervisor may view a report's playground is an open decision (§14).
 - `idea` and `project`: **public** to all authenticated platform users on the business dashboard.
-- A supervisor can view the shelf/application details of their **direct reports** (read-only), including that report's applications.
+- A supervisor can view the shelf/application details of their **direct reports** (read-only), limited to applications they are authorized to see (subject to the playground decision).
 
 ### 4.2 Business surface vs admin console
 
@@ -122,14 +122,15 @@
 
 ### 5.2 Supervisor read-only implementation
 
-- `mode=readonly` means **the target application is read-only**, not that the supervisor's whole container is read-only. The supervisor is still an FDE user and can write their own shelf/applications.
-- At container creation, mount each direct report's projects root into the supervisor's container read-only (for example `/run/erix/team/<report>/projects` as a read-only bind mount).
-- Read-only session `cwd` points into that read-only mount. Writes to the target fail at the mount; the supervisor's own directories remain writable.
+- `mode=readonly` means **the target application directory is read-only at the filesystem mount level**, not that the supervisor's whole container is read-only. The supervisor is still an FDE user and can write their own shelf/applications.
+- **Mount scope**: mount only each **authorized application directory** read-only (for example `/run/erix/team/<report>/<applicationId>`), never the report's entire `projects` root. This avoids exposing unregistered/hidden directories or a report's playground when it is not authorized. The authorized application set is reconciled when applications or supervisor relationships change; container recreation/restart is required (Docker cannot add bind mounts to a running container).
+- Read-only session `cwd` points into that per-application read-only mount. Writes to the target directory fail at the mount; the supervisor's own directories remain writable.
 - The run executes in the supervisor's own container using the supervisor's own LLM binding and token.
 - No separate read-only MCP file tool is built; normal file tools can read the read-only mount. The prompt tells the LLM the target is not writable.
+- **Guarantee boundary**: the read-only mount prevents filesystem writes to the target directory; it does **not** by itself prevent writes to the supervisor's own workspace or side effects through shell/network/MCP tools (including using credentials found in readable files). If a strict no-side-effect guarantee for the target application is required, the readonly run capability set must be restricted further and covered by refusal tests (open decision, §14).
 - Files are visible without redaction; **transcripts are not provided** (not mounted, no tool).
-- Changes to the supervisor's direct-report set require recreating/restarting the supervisor container (Docker cannot add bind mounts to a running container).
-- Components to extend: provisioner/fde-proxy bind allowlist for team read-only mounts; runner file-tool boundary read-only allowlist for the team mount; `validateRunCwd` allowance for the read-only team path.
+- **Revocation is fail-closed**: removing/changing `supervisor_id` immediately rejects new readonly runs and cancels/stops active readonly runs for the revoked report; the supervisor container must be recreated to drop stale mounts before further access is allowed.
+- Components to extend: provisioner/fde-proxy bind allowlist for per-application team read-only mounts; runner file-tool boundary read-only allowlist for the team mount; `validateRunCwd` allowance for the read-only team path; session/run ticket must carry and re-validate `application_id`, owner, `mode`, and supervisor authorization at create/enqueue/claim/execute.
 
 ## 6. Bookshelf UI
 
@@ -148,13 +149,13 @@
 - There is no single aggregate "team tab".
 - Every tab shows the full set of badges; tabs/icons with pending approvals carry a badge/count indicator.
 - A member's tab exposes only shelf/application details — not the member's workbench sessions, transcripts, or files.
-- A supervisor can open a read-only question session against a direct report's application (unified session model in §5); multiple sessions per supervisor+application are allowed without special limits. Read-only sessions are visible only to the supervisor.
+- A supervisor can open a read-only question session against a direct report's authorized application (unified session model in §5); multiple sessions per supervisor+application are allowed without special limits. Read-only sessions are visible only to the supervisor.
 
 ## 8. Transitions, approvals, and verification
 
 ### 8.1 Kinds and transitions
 
-- `playground → idea`: requires supervisor approval and duplicate checking.
+- `playground → idea`: requires supervisor approval and duplicate checking. The owner must have a supervisor assigned (`supervisor_id` non-null) before submitting; otherwise submission is blocked with a clear error until an admin assigns one (an alternative fallback route is an open decision, §14).
 - `idea → project`: requires IT approval (and repository verification).
 - Only `project` can enter the release lifecycle (§9).
 
@@ -177,6 +178,17 @@
 - For `project`, the platform verifies the Git host repository binding: read `remote.origin.url` from the application's local repository, parse host/org/repo/branch, confirm the host is a configured git host, and verify via the Git-host API that the repository exists and is accessible; store the binding and `repo_verified_at` as approval evidence.
 - **If the Git host is unreachable: fail closed and alert loudly.** The whole platform depends on the Git host; when it is unreachable, availability is severely degraded, so the platform must raise a prominent warning, call the administrator, and refuse Git-host-dependent operations rather than silently degrade.
 - Open: exact Git-host API/token mechanism and failure-alert UI details.
+
+### 8.5 Migration from cwd-driven sessions (P5 API switch)
+
+- After the registry lands, `POST /api/sessions` must stop auto-creating directories and stop accepting arbitrary `~/projects/<name>` cwd; session creation must take `application_id` + `mode` and reject unregistered directories. Old clients/deep links need a defined compatibility window and rollout order; the old endpoint must not provide a bypass around the registry.
+- The bookshelf replaces the top-left directory selector; frontend workbench state must move from cwd-driven selection to application binding.
+- The runner's cwd whitelist extends only to the derived application path (the owner's writable application path or the authorized read-only team path); arbitrary absolute paths remain rejected.
+
+### 8.6 Run ticket and revocation contract
+
+- Session/run ticket carries `application_id`, owner user id, `mode`, supervisor authorization (for readonly), and the derived cwd/mount path; create, enqueue, claim, and execute each re-validate authorization and mode.
+- Revoking `supervisor_id` or application visibility immediately blocks new runs, cancels/stops active readonly runs for revoked targets, and triggers container reconciliation; stale mounts are never trusted for further access.
 
 ## 9. Lifecycle and release (project only)
 
@@ -207,19 +219,21 @@
 ### 10.1 Model
 
 - Port allocation truth remains `port_allocations` (the FDE's allocated block).
-- `application_port_claims` registers one or more ports per application with the expected launch command. **Registration means reservation**: even if the process is not running, another application/process must not occupy the port.
+- `application_port_claims` registers one or more ports per application with the expected launch command. **Registration means reservation**: even if the process is not running, another application/process must not occupy the port. Active uniqueness is partial (`WHERE status = 'active'`); revoked history is retained and the port can be reclaimed transactionally.
 - `port_observations` is extended with the listener address to distinguish loopback (`127.0.0.1` / `::1`) from externally reachable listeners.
 - The existing `~/.erix/ports.json` snapshot may continue to be derived from claims + observations; retiring it requires an alternative query channel (open question).
 
 ### 10.2 Periodic sweep
 
+- This policy **deliberately supersedes** the earlier #246/#361 invariant that the platform only observes ports and performs no container-side port control/reconcile; the supersession must be recorded in the implementation and docs.
 - A periodic sweep (agentd-side, for example every 30–60 seconds) samples listeners and compares them against the claim registry:
   - **Loopback listeners are excluded**: `127.0.0.1` / `::1` listeners are ignored and never killed (the user may run local services for personal use).
   - Non-loopback listener on a claimed port: legitimate only if the process `cwd` is inside that application's directory and `cmdline` matches `launch_command`; otherwise illegal.
   - Non-loopback listener on an unclaimed port: illegal (wild listener).
+- **Kill safety gate**: kill is allowed only when the observation is complete and reliable (listener address, process identity including pid + start time, cwd, and cmdline all present and unambiguous). Missing/incomplete observations, sampling failures, or PID-reuse risk ⇒ warn only, never kill.
 - Illegal listeners are killed periodically (SIGTERM, grace period, then SIGKILL), skipping PID 1/agentd/platform processes and only handling processes inside that FDE container.
 - Enforcement events are audited (port, pid, cwd, cmd, reason, action, time) via `audit_log` or a dedicated event table (open).
-- Open: sweep cadence, SIGTERM grace, warn-first vs immediate kill, `launch_command` matching rule, event table vs `audit_log`, exact observation column naming.
+- Open: sweep cadence, SIGTERM grace, warn-first vs immediate kill, `launch_command` matching rule, event table vs `audit_log`, exact observation column naming, and whether `port_observations` uniqueness `(container_id, port)` needs to include listener address/process identity.
 
 ## 11. MCP scope
 
@@ -236,8 +250,9 @@
 ## 12. Legacy directory migration
 
 - Provide a migration script/tool plus a HOWTO for the host-machine agent to execute.
-- Steps: pre-check (no active runs / maintenance window) → scan `~/projects/` one-level directories (skip hidden/tool directories) → dry-run listing of application rows to create → create `applications` rows (`display_name` = old directory name, default kind `playground`) → **rename legacy directories to new short IDs** and update `chat_sessions.cwd` and other references → verify/rollback.
-- The script must support dry-run, idempotence, verification, and rollback.
+- Steps: pre-check (no active runs / maintenance window) → scan `~/projects/` one-level directories (report hidden/tool directories and any sessions bound to them in dry-run; skip a directory only after confirming it has no sessions and needs no migration) → dry-run listing of application rows to create → create `applications` rows (`display_name` = old directory name, default kind `playground`) → **rename legacy directories to new short IDs** and update `chat_sessions.cwd` and other references → verify/rollback.
+- The dry-run must also report: directories without a git repository (classification/repair path), ID/name collisions, references that need updating beyond `chat_sessions.cwd` (for example deep links), and unmappable/hidden-directory sessions with an explicit keep/rollback policy.
+- Because filesystem rename and DB updates cannot be atomic in one transaction, define a migration log and crash-recovery steps; the script must support dry-run, idempotence, verification, and rollback.
 - Open: exact short-ID format and any deep-link/reference update details.
 
 ## 13. Delivery slices (proposed)
@@ -252,9 +267,24 @@
 8. **Ports**: claim registry UI/API, observation listener address, sweep/kill enforcement, audit.
 9. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
 
+### 13.1 Permission matrix and acceptance cases
+
+- **Permission matrix**: owner — own applications read/write, submit transitions/releases; supervisor — direct reports' authorized applications read-only, approve `playground → idea` for direct reports, open readonly question sessions; IT approver — platform-wide idea/project overview and approvals (`idea → project`, releases), no system configuration unless also admin; admin — admin console system configuration, IT approval only when explicitly granted the business permission.
+- **Acceptance cases (minimum)**:
+  - `playground` and unregistered directories never appear on the public dashboard or in supervisor tabs; supervisor cannot see unauthorized applications (including hidden/unregistered directories).
+  - Cross-supervisor isolation; revoking `supervisor_id` immediately blocks new runs, cancels/stops active readonly runs, and stale mounts are not trusted.
+  - Readonly run: target directory unwritable, files readable, transcript inaccessible; shell/MCP/network side-effect behavior matches the chosen policy.
+  - Migration dry-run reports hidden-directory sessions and non-git directories; unmappable items have an explicit policy; rollback/crash recovery verified.
+  - Port sweep ignores loopback; unknown/incomplete observations never kill; active-claim partial uniqueness allows revoked-port reuse.
+  - After the P5 API switch, the old session endpoint cannot create/mkdir unregistered cwd and cannot bypass the application registry.
+  - Gitea unreachable: fail-closed and prominent administrator alert; dependent operations refused.
+
 ## 14. Open questions
 
 - Short application ID format and generation (must satisfy global ID conventions or an approved exception).
+- Whether a direct supervisor may view a report's playground.
+- Whether `readonly` requires a strict no-side-effect capability restriction beyond the read-only mount (shell/MCP/network writes).
+- Whether a user without a supervisor has an alternative approval route for `playground → idea` (default: submission blocked until a supervisor is assigned).
 - Metadata final field list; whether `application_docs` is sufficient for all long-form content.
 - IT-approver permission naming and assignment; whether IT approvers must be FDE user accounts; whether admins get it by default (recommendation: explicit grant only).
 - Full platform dashboard details (filters, detail depth, whether current versions are shown).
