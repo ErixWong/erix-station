@@ -506,7 +506,7 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
     wrapper.unmount();
   });
 
-  it('两档形态的类名都在（#1044 F1 抬到 lg 断点）：桌面 lg:w-[42rem] 可被压缩 满高左边框；移动 max-lg:fixed max-lg:inset-0 max-lg:z-50；md: 前缀彻底消失', async () => {
+  it('两档形态的类名都在（#1044 F1 抬到 lg 断点）：桌面 lg:w-[var(--preview-w,42rem)] 可被压缩 满高左边框；移动 max-lg:fixed max-lg:inset-0 max-lg:z-50；md: 前缀彻底消失', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
     const wrapper = mountPanel();
     await tick();
@@ -522,14 +522,14 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
       expect(shellCls).not.toContain(dead);
     }
     const panelCls = (wrapper.find('[role="region"]').element as HTMLElement).className;
-    for (const cls of ['lg:shrink', 'lg:w-[42rem]', 'lg:h-full', 'lg:border-l', 'lg:border-black/10']) {
+    for (const cls of ['lg:shrink', 'lg:w-[var(--preview-w,42rem)]', 'lg:h-full', 'lg:border-l', 'lg:border-black/10']) {
       expect(panelCls).toContain(cls);
     }
     for (const cls of ['max-lg:absolute', 'max-lg:inset-x-0', 'max-lg:bottom-0']) {
       expect(panelCls).toContain(cls);
     }
     // 面板上任何形态类都不再带 md: / max-md: 前缀（断点已整体抬到 lg）
-    for (const dead of ['md:shrink', 'md:w-[42rem]', 'md:h-full', 'md:border-l', 'max-md:absolute', 'max-md:inset-x-0', 'max-md:bottom-0']) {
+    for (const dead of ['md:shrink', 'md:w-[var(--preview-w,42rem)]', 'md:h-full', 'md:border-l', 'max-md:absolute', 'max-md:inset-x-0', 'max-md:bottom-0']) {
       expect(panelCls).not.toContain(dead);
     }
     // 旧的居中定位必须彻底消失（inline 面板不再居中浮层）

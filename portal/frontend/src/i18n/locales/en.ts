@@ -189,6 +189,7 @@ export const en = {
     modelBadgeTitle: '{name}',
     toLatest: '↓ Latest',
     resizeSidebar: 'Resize sidebar',
+    resizePreview: 'Resize preview panel',
     // issue #816 step 3+6: fold bar / expand panel / right rail. Chrome text lives here; the range
     // (「第 7–12 轮」) and the headline half are **data-derived** strings in lib/foldIndex — one spelling
     // shared by the bar, the panel rows and the rail tip, so they are not translated per surface.

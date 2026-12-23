@@ -14,6 +14,8 @@ import { AUTO_FOLLOW_GAP } from '../lib/constants';
 // issue #816 第③⑥步：折叠呈现的派生全部在纯函数里（模板只塞插值；竖串定位是纯数学，不量 DOM）。
 import { foldFootprint, foldHeadline, foldRange, foldRailNodes, type FoldEntry } from '../lib/foldIndex';
 import { useSidebarWidth, SIDEBAR_MAX, SIDEBAR_MIN } from '../composables/useSidebarWidth';
+// issue #1246：预览面板与对话区之间的拖拽分隔条（与侧栏同风格：pointer 拖拽 + 键盘 + 双击复位 + 持久化）。
+import { usePreviewWidth, PREVIEW_MAX, PREVIEW_MIN } from '../composables/usePreviewWidth';
 import SidebarPanel from '../components/SidebarPanel.vue';
 // issue #1041：文件预览从侧栏内部的居中 modal 改成挂在 <main> 里的右侧面板（消息流的兄弟）。
 import FilePreviewPanel from '../components/FilePreviewPanel.vue';
@@ -49,6 +51,8 @@ const store = useWorkbenchStore();
 
 // ---- issue #90：侧栏宽度拖拽调整（钳制/持久化/键盘微调在 composable 内）----
 const sidebar = useSidebarWidth();
+// issue #1246：预览面板宽度拖拽调整（钳制/持久化/键盘微调在 composable 内）。
+const previewPanel = usePreviewWidth();
 
 // 旧 who 文案：`login（role / fde_name）`，无 fde_name 时只显示 role。
 // issue #101 P2：括号形态随语言（zh 全角 / en 半角），两种形态各一个 key（模板插值）。
@@ -413,7 +417,7 @@ function onFoldNodeClick(index: number): void {
 
 <template>
   <!-- 拖拽期间 select-none 防选中文本 -->
-  <div class="h-screen flex flex-col bg-white" :class="sidebar.dragging.value && 'select-none'">
+  <div class="h-screen flex flex-col bg-white" :class="(sidebar.dragging.value || previewPanel.dragging.value) && 'select-none'">
     <!-- #1045：窄视口允许换行。顶栏有 9 项固定宽度内容（导航/标题/目录徽标/git 灯/账号/额度/教练/语言/登出），
          `flex` 不换行时真机实测溢出：480px 142px（真实账号数据）/ 178px（长名字压测）、600px 58px（长名字压测）。
          ⚠ 768px 已不溢出——#1043 撤掉 automation 入口后那 137px 就没了，issue 里的旧数字已过期。
@@ -499,7 +503,7 @@ function onFoldNodeClick(index: number): void {
       >{{ t('common.logout') }}</button>
     </header>
 
-    <main class="flex flex-1 min-h-0">
+    <main class="flex flex-1 min-h-0" :style="previewPanel.mainStyle.value">
       <!-- 移动端抽屉遮罩（旧 #backdrop） -->
       <div
         v-if="drawerOpen"
@@ -687,6 +691,25 @@ function onFoldNodeClick(index: number): void {
           @click="jumpToLatest"
         >{{ t('workbench.toLatest') }}</button>
       </section>
+      <!-- issue #1246：预览面板拖拽把手 = 消息 section 与 FilePreviewPanel 之间的 flex 兄弟（≥lg 才显示，
+           窄屏隐藏：那时面板是全屏 sheet 无需调宽）。宽度经 <main> 上的 --preview-w 变量传给面板
+           （面板 lg:w-[var(--preview-w,42rem)] 读取）；上限 PREVIEW_MAX 配合消息区 lg:min-w-[24rem]。 -->
+      <div
+        v-if="previewTarget"
+        data-test="preview-resize-handle"
+        class="hidden lg:block w-1 shrink-0 cursor-col-resize touch-none transition-colors"
+        :class="previewPanel.dragging.value ? 'bg-brand/60' : 'bg-black/10 hover:bg-brand/40'"
+        role="separator"
+        aria-orientation="vertical"
+        :aria-label="t('workbench.resizePreview')"
+        :aria-valuenow="previewPanel.width.value"
+        :aria-valuemin="PREVIEW_MIN"
+        :aria-valuemax="PREVIEW_MAX"
+        tabindex="0"
+        @pointerdown="previewPanel.onHandlePointerDown"
+        @dblclick="previewPanel.resetWidth"
+        @keydown="previewPanel.onHandleKeydown"
+      ></div>
       <!-- issue #1041：文件预览面板（v-if 挂载：打开才发 /api/file，关闭即卸载归还焦点）。
            它是消息 section 的**兄弟**而不是其子元素：桌面把消息流**压缩**（不遮住），
            组件自己按视口分两档（桌面 inline / <768px 全屏 sheet）。 -->
