@@ -99,9 +99,13 @@ class FakeUpstreamPool {
     }
 
     // ── 凭据行（**带 value_plain**，只喂上游客户端） ─────────────────────────
-    if (s.startsWith('SELECT name, target, required, value_plain FROM mcp_server_credentials WHERE server_id = $1')) {
+    if (s.startsWith('SELECT id, target, required, value_plain FROM mcp_server_credentials WHERE server_id = $1')) {
       const rows = this.credentials.filter((c) => c.server_id === params[0])
-        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        .sort((a, b) => {
+          const ka = a.id ?? a.name ?? '';
+          const kb = b.id ?? b.name ?? '';
+          return ka < kb ? -1 : ka > kb ? 1 : 0;
+        });
       return { rows, rowCount: rows.length };
     }
 
