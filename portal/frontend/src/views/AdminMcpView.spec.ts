@@ -59,7 +59,8 @@ function srv(over: Record<string, unknown> = {}): Record<string, unknown> {
   };
 }
 function cred(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return { name: 'token', target: 'Authorization', required: true, description: 'PAT', has_value: false, updated_at: null, ...over };
+  // issue #1248：主键改为后端生成的不透明 id（这里用 'token' 便于断言，形状合法）；DTO 不再有 name。
+  return { id: 'token', target: 'Authorization', required: true, description: 'PAT', has_value: false, updated_at: null, ...over };
 }
 function logRow(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -159,10 +160,12 @@ describe('② 新建服务器表单', () => {
     await wrapper.get('[data-test="form-protocol"]').setValue('2025-11-25');
     await wrapper.get('[data-test="form-timeout"]').setValue('30000');
     await wrapper.get('[data-test="form-add-slot"]').trigger('click');
-    await wrapper.get('[data-test="form-slot-name-0"]').setValue('token');
+    // issue #1248：新建表单不再有槽名输入；只填 注入头/必填/说明/凭据值。
+    expect(wrapper.find('[data-test="form-slot-name-0"]').exists()).toBe(false);
     await wrapper.get('[data-test="form-slot-target-0"]').setValue('Authorization');
     await wrapper.get('[data-test="form-slot-required-0"]').setValue(true);
     await wrapper.get('[data-test="form-slot-description-0"]').setValue('PAT');
+    await wrapper.get('[data-test="form-slot-value-0"]').setValue('inline-secret');
     await wrapper.get('[data-test="mcp-form-submit"]').trigger('click');
     await flushPromises();
 
@@ -174,7 +177,8 @@ describe('② 新建服务器表单', () => {
       url: 'https://kb.example.com/mcp',
       protocol: '2025-11-25',
       timeout_ms: 30000,
-      credentials: [{ name: 'token', target: 'Authorization', required: true, description: 'PAT' }],
+      // 新增槽：无 id（后端生成）、非空 value 直接带上。
+      credentials: [{ target: 'Authorization', required: true, description: 'PAT', value: 'inline-secret' }],
     });
     // 保存成功 ⇒ 表单关掉
     expect(wrapper.find('[data-test="mcp-form"]').exists()).toBe(false);
@@ -193,21 +197,21 @@ describe('② 新建服务器表单', () => {
     expect((wrapper.get('[data-test="form-mark"]').element as HTMLInputElement).value).toBe('docs');
   });
 
-  it('编辑表单预填详情，提交 PUT；已有槽名 readonly', async () => {
+  it('编辑表单预填详情、已有槽用 id、留空不提交 value；提交 PUT', async () => {
     const { wrapper, calls } = await mountView(baseHandler({
       [`PUT ${SERVERS}/srv-1`]: () => json(200, { ...srv({ name: '文档服务 2' }), credentials: [cred()], tools: [] }),
     }));
     await wrapper.get('[data-test="edit-srv-1"]').trigger('click');
     await flushPromises();
 
-    const markInput = wrapper.get('[data-test="form-mark"]').element as HTMLInputElement;
-    expect(markInput.value).toBe('docs');
-    const nameInput = wrapper.get('[data-test="form-name"]').element as HTMLInputElement;
-    expect(nameInput.value).toBe('文档服务');
-    // 已有槽（token）的槽名只读
-    const slotName = wrapper.get('[data-test="form-slot-name-0"]').element as HTMLInputElement;
-    expect(slotName.value).toBe('token');
-    expect(slotName.hasAttribute('readonly')).toBe(true);
+    expect((wrapper.get('[data-test="form-mark"]').element as HTMLInputElement).value).toBe('docs');
+    expect((wrapper.get('[data-test="form-name"]').element as HTMLInputElement).value).toBe('文档服务');
+    // issue #1248：编辑没有槽名输入；已有槽是卡片（data-existing=true），带 password 值输入且提示「留空表示不修改」。
+    expect(wrapper.find('[data-test="form-slot-name-0"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="form-slot-row"]').attributes('data-existing')).toBe('true');
+    const valueInput = wrapper.get('[data-test="form-slot-value-0"]');
+    expect(valueInput.attributes('type')).toBe('password');
+    expect(valueInput.attributes('placeholder')).toBe('留空表示不修改');
 
     await wrapper.get('[data-test="form-name"]').setValue('文档服务 2');
     await wrapper.get('[data-test="mcp-form-submit"]').trigger('click');
@@ -215,9 +219,24 @@ describe('② 新建服务器表单', () => {
 
     const put = calls.find((c) => c.method === 'PUT' && c.url === `${SERVERS}/srv-1`)!;
     expect((put.body as { name: string }).name).toBe('文档服务 2');
+    // 已有槽带 id、值留空 ⇒ 不提交 value（后端保持原值）。
     expect((put.body as { credentials: unknown[] }).credentials).toEqual([
-      { name: 'token', target: 'Authorization', required: true, description: 'PAT' },
+      { target: 'Authorization', required: true, description: 'PAT', id: 'token' },
     ]);
+  });
+
+  it('编辑/新建服务器 modal 加宽（md:w-[52rem] + max-w-[95vw]）；详情凭据表不再显示不透明 id', async () => {
+    const { wrapper } = await mountView(baseHandler());
+    // 详情表：去掉了槽名列（旧 cred-slot-name 不存在），行靠 data-cred-id 但不渲染 id 文本。
+    await wrapper.get('[data-test="select-srv-1"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="cred-slot-name"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="cred-row"]').attributes('data-cred-id')).toBe('token');
+    // 打开新建表单 ⇒ dialog 宽度类已加宽，并带小屏不溢出的 max-w-[95vw]。
+    await wrapper.get('[data-test="mcp-create-open"]').trigger('click');
+    const dialog = wrapper.get('[role="dialog"]');
+    expect(dialog.classes()).toContain('md:w-[52rem]');
+    expect(dialog.classes()).toContain('max-w-[95vw]');
   });
 });
 
@@ -242,6 +261,8 @@ describe('③ 凭据只写不读', () => {
     expect(textOf(wrapper, 'cred-state')).toBe('未设置');
 
     await wrapper.get('[data-test="cred-set-token"]').trigger('click');
+    // issue #1248：弹窗标题用注入头 target，不露不透明 id/槽名。
+    expect(textOf(wrapper, 'cred-modal-title')).toBe('设置凭据值：Authorization');
     const input = wrapper.get('[data-test="cred-value-input"]');
     expect(input.attributes('type')).toBe('password');
     await input.setValue('s3cret-value');
