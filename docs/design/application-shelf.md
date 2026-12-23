@@ -74,7 +74,7 @@
 - `application_transitions`: transition requests, decisions, evidence snapshots, timestamps, actors.
 - `transition_checklists`: `transition_kind`, `version`, `items`, `active`, `created_by`, `created_at` (admin-published, versioned).
 - `application_transition_checks`: `transition_id`, `checklist_version`, structured results and evidence.
-- `users.supervisor_id`: nullable self-reference to `users(id)`, indexed, no self-reference and no cycles. Only **direct reports** count (`WHERE supervisor_id = me`); no recursion.
+- `users.supervisor_id`: **required (NOT NULL)** self-reference to `users(id)`, indexed, no self-reference and no cycles; every user must have a supervisor. Only **direct reports** count (`WHERE supervisor_id = me`); no recursion. The admin console enforces selecting a supervisor on user creation/update; migration must backfill existing users (and handle the bootstrap admin's supervisor assignment).
 
 ### 3.3 Session binding
 
@@ -91,9 +91,9 @@
 
 ### 4.1 Visibility
 
-- `playground`: **not public** (not on the platform-wide dashboard); visible to the owner. Whether a direct supervisor may view a report's playground is an open decision (§14).
+- `playground`: **not public** (not on the platform-wide dashboard); visible to the owner and the owner's **direct supervisor** (read-only).
 - `idea` and `project`: **public** to all authenticated platform users on the business dashboard.
-- A supervisor can view the shelf/application details of their **direct reports** (read-only), limited to applications they are authorized to see (subject to the playground decision).
+- A supervisor can view the shelf/application details of their **direct reports** (read-only), including their `playground`, `idea`, and `project` applications.
 
 ### 4.2 Business surface vs admin console
 
@@ -123,11 +123,11 @@
 ### 5.2 Supervisor read-only implementation
 
 - `mode=readonly` means **the target application directory is read-only at the filesystem mount level**, not that the supervisor's whole container is read-only. The supervisor is still an FDE user and can write their own shelf/applications.
-- **Mount scope**: mount only each **authorized application directory** read-only (for example `/run/erix/team/<report>/<applicationId>`), never the report's entire `projects` root. This avoids exposing unregistered/hidden directories or a report's playground when it is not authorized. The authorized application set is reconciled when applications or supervisor relationships change; container recreation/restart is required (Docker cannot add bind mounts to a running container).
+- **Mount scope**: mount only each **authorized application directory** read-only (for example `/run/erix/team/<report>/<applicationId>`), never the report's entire `projects` root. A direct supervisor is authorized for each direct report's applications (including `playground`, `idea`, and `project`); unregistered/hidden directories are never mounted. The authorized application set is reconciled when applications or supervisor relationships change; container recreation/restart is required (Docker cannot add bind mounts to a running container).
 - Read-only session `cwd` points into that per-application read-only mount. Writes to the target directory fail at the mount; the supervisor's own directories remain writable.
 - The run executes in the supervisor's own container using the supervisor's own LLM binding and token.
 - No separate read-only MCP file tool is built; normal file tools can read the read-only mount. The prompt tells the LLM the target is not writable.
-- **Guarantee boundary**: the read-only mount prevents filesystem writes to the target directory; it does **not** by itself prevent writes to the supervisor's own workspace or side effects through shell/network/MCP tools (including using credentials found in readable files). If a strict no-side-effect guarantee for the target application is required, the readonly run capability set must be restricted further and covered by refusal tests (open decision, §14).
+- **Guarantee boundary**: the read-only mount prevents filesystem writes to the target directory; it does **not** restrict writes to the supervisor's own workspace or side effects through shell/network/MCP tools. No additional capability restriction is imposed for `readonly` runs: as long as the target application directory is read-only, other actions are allowed (decided). Files are visible without redaction.
 - Files are visible without redaction; **transcripts are not provided** (not mounted, no tool).
 - **Revocation is fail-closed**: removing/changing `supervisor_id` immediately rejects new readonly runs and cancels/stops active readonly runs for the revoked report; the supervisor container must be recreated to drop stale mounts before further access is allowed.
 - Components to extend: provisioner/fde-proxy bind allowlist for per-application team read-only mounts; runner file-tool boundary read-only allowlist for the team mount; `validateRunCwd` allowance for the read-only team path; session/run ticket must carry and re-validate `application_id`, owner, `mode`, and supervisor authorization at create/enqueue/claim/execute.
@@ -155,7 +155,7 @@
 
 ### 8.1 Kinds and transitions
 
-- `playground → idea`: requires supervisor approval and duplicate checking. The owner must have a supervisor assigned (`supervisor_id` non-null) before submitting; otherwise submission is blocked with a clear error until an admin assigns one (an alternative fallback route is an open decision, §14).
+- `playground → idea`: requires supervisor approval and duplicate checking. Every user has a supervisor (`supervisor_id` is required, NOT NULL), so there is no "no supervisor" case and no alternative fallback route; the request is approved by the owner's direct supervisor.
 - `idea → project`: requires IT approval (and repository verification).
 - Only `project` can enter the release lifecycle (§9).
 
@@ -271,9 +271,9 @@
 
 - **Permission matrix**: owner — own applications read/write, submit transitions/releases; supervisor — direct reports' authorized applications read-only, approve `playground → idea` for direct reports, open readonly question sessions; IT approver — platform-wide idea/project overview and approvals (`idea → project`, releases), no system configuration unless also admin; admin — admin console system configuration, IT approval only when explicitly granted the business permission.
 - **Acceptance cases (minimum)**:
-  - `playground` and unregistered directories never appear on the public dashboard or in supervisor tabs; supervisor cannot see unauthorized applications (including hidden/unregistered directories).
+  - `playground` and unregistered directories never appear on the public dashboard or in supervisor tabs; a supervisor can see direct reports' applications including `playground`; unregistered/hidden directories and other reports' applications are never exposed.
   - Cross-supervisor isolation; revoking `supervisor_id` immediately blocks new runs, cancels/stops active readonly runs, and stale mounts are not trusted.
-  - Readonly run: target directory unwritable, files readable, transcript inaccessible; shell/MCP/network side-effect behavior matches the chosen policy.
+  - Readonly run: target directory unwritable, files readable, transcript inaccessible; shell/MCP/network side effects and writes to the supervisor's own workspace are not restricted (documented boundary).
   - Migration dry-run reports hidden-directory sessions and non-git directories; unmappable items have an explicit policy; rollback/crash recovery verified.
   - Port sweep ignores loopback; unknown/incomplete observations never kill; active-claim partial uniqueness allows revoked-port reuse.
   - After the P5 API switch, the old session endpoint cannot create/mkdir unregistered cwd and cannot bypass the application registry.
@@ -282,9 +282,6 @@
 ## 14. Open questions
 
 - Short application ID format and generation (must satisfy global ID conventions or an approved exception).
-- Whether a direct supervisor may view a report's playground.
-- Whether `readonly` requires a strict no-side-effect capability restriction beyond the read-only mount (shell/MCP/network writes).
-- Whether a user without a supervisor has an alternative approval route for `playground → idea` (default: submission blocked until a supervisor is assigned).
 - Metadata final field list; whether `application_docs` is sufficient for all long-form content.
 - IT-approver permission naming and assignment; whether IT approvers must be FDE user accounts; whether admins get it by default (recommendation: explicit grant only).
 - Full platform dashboard details (filters, detail depth, whether current versions are shown).

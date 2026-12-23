@@ -74,7 +74,7 @@
 - `application_transitions`：流转请求、决定、证据快照、时间、操作人。
 - `transition_checklists`：`transition_kind`、`version`、`items`、`active`、`created_by`、`created_at`（管理员发布、带版本）。
 - `application_transition_checks`：`transition_id`、`checklist_version`、结构化结果与证据。
-- `users.supervisor_id`：可空自引用 `users(id)`、建索引、禁自指/成环。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。
+- `users.supervisor_id`：**必填（NOT NULL）**自引用 `users(id)`、建索引、禁自指/成环；每个用户都必须有主管。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。管理台在用户新建/编辑时强制选择主管；迁移需为现有用户回填（并处理 bootstrap admin 的主管指派）。
 
 ### 3.3 session 绑定
 
@@ -91,9 +91,9 @@
 
 ### 4.1 可见性
 
-- `playground`：**不公开**（不上全平台 dashboard）；仅 owner 可见。直接 supervisor 是否可查看汇报者的 playground 是未决问题（§14）。
+- `playground`：**不公开**（不上全平台 dashboard）；仅 owner 与其**直接 supervisor**（只读）可见。
 - `idea` 与 `project`：**公开**，所有已登录平台用户在业务 dashboard 可见。
-- supervisor 可只读查看其**直接汇报者**的书架/application 详情，但仅限其被授权查看的 application（受 playground 决定约束）。
+- supervisor 可只读查看其**直接汇报者**的书架/application 详情，包括其 `playground`、`idea`、`project`。
 
 ### 4.2 业务面 vs 管理台
 
@@ -123,11 +123,11 @@
 ### 5.2 supervisor 只读实现
 
 - `mode=readonly` 指**目标 application 目录在文件系统挂载层只读**，不是 supervisor 整个容器只读；supervisor 仍是 FDE 用户，可写自己的书架/application。
-- **挂载范围**：只把每个**被授权的 application 目录**只读挂进 supervisor 容器（例如 `/run/erix/team/<report>/<applicationId>`），**不挂整个 projects 根**；避免暴露未注册/隐藏目录，以及未授权查看的 playground。授权 application 集合在 application 或主管关系变化时对账；需要重建/重启容器（Docker 不能给运行中容器加 bind mount）。
+- **挂载范围**：只把每个**被授权的 application 目录**只读挂进 supervisor 容器（例如 `/run/erix/team/<report>/<applicationId>`），**不挂整个 projects 根**。直接 supervisor 被授权查看每个直接汇报者的 application（含 `playground`、`idea`、`project`）；未注册/隐藏目录绝不挂载。授权 application 集合在 application 或主管关系变化时对账；需要重建/重启容器（Docker 不能给运行中容器加 bind mount）。
 - 只读 session 的 `cwd` 指向该按 application 的只读挂载；写目标目录在挂载层失败；supervisor 自己的目录仍可写。
 - run 在 supervisor 自己的容器里跑，使用 supervisor 自己的 LLM binding/token。
 - 不另做只读 MCP 文件工具；普通文件工具即可读只读挂载；提示词告诉 LLM 目标不可写。
-- **保证边界**：只读挂载阻止对目标目录的文件系统写入；它**不**自动阻止写 supervisor 自己的工作区，也不阻止通过 shell/网络/MCP 工具产生副作用（包括使用可读文件里的凭据）。若要求目标 application 严格无副作用，必须进一步限制 readonly run 的能力集并用拒绝测试覆盖（未决，§14）。
+- **保证边界**：只读挂载阻止对目标目录的文件系统写入；它**不**限制写 supervisor 自己的工作区，也不限制通过 shell/网络/MCP 工具产生副作用。`readonly` run 不额外限制能力集：只要目标 application 目录只读，其它动作都可以（已拍板）。文件不脱敏、允许查看。
 - 文件不脱敏、允许查看；**transcript 不给**（不挂载、不提供工具）。
 - **撤权 fail-closed**：移除/变更 `supervisor_id` 后立即拒绝新的只读 run，并取消/停止该被撤汇报者的活跃只读 run；必须重建 supervisor 容器丢弃过期挂载后才允许继续访问。
 - 要改的组件：provisioner/fde-proxy 的按 application team 只读挂载 bind 白名单；runner 文件工具边界的 team 只读允许根；`validateRunCwd` 允许 team 只读路径；session/run ticket 必须携带并在创建/入队/认领/执行各环节重新校验 `application_id`、owner、`mode` 与 supervisor 授权。
@@ -155,7 +155,7 @@
 
 ### 8.1 类型与流转
 
-- `playground → idea`：需 supervisor 审批 + 查重。提交前 owner 必须有主管（`supervisor_id` 非空）；否则提交被阻止并给出明确错误，直到管理员指派主管（替代审批路由为未决问题，§14）。
+- `playground → idea`：需 supervisor 审批 + 查重。每个用户都有主管（`supervisor_id` 必填、NOT NULL），不存在「没有主管」的情况，也不需要替代审批路由；请求由 owner 的直接 supervisor 审批。
 - `idea → project`：需 IT 审批（+ 仓库验证）。
 - 只有 `project` 可进入发布生命周期（§9）。
 
@@ -271,9 +271,9 @@
 
 - **权限矩阵**：owner — 自己的 application 读写、提交流转/发布；supervisor — 直接汇报者的被授权 application 只读、审批直接汇报者的 `playground → idea`、发起只读提问 session；IT approver — 全平台 idea/project 总览与审批（`idea → project`、发布），除非同时是 admin 否则无系统配置权；admin — admin console 系统配置，只有被显式授予业务权限时才有 IT 审批权。
 - **验收判据（最低）**：
-  - `playground` 与未注册目录永不出现在公共 dashboard 或 supervisor tabs；supervisor 看不到未授权 application（含隐藏/未注册目录）。
+  - `playground` 与未注册目录永不出现在公共 dashboard；supervisor 可看直接汇报者的 application（含 `playground`）；未注册/隐藏目录与其他汇报者的 application 绝不暴露。
   - 跨 supervisor 隔离；撤销 `supervisor_id` 后立即阻止新 run、取消/停止活跃只读 run，过期挂载不被信任。
-  - 只读 run：目标目录不可写、文件可读、transcript 不可读；shell/MCP/网络副作用行为符合选定策略。
+  - 只读 run：目标目录不可写、文件可读、transcript 不可读；shell/MCP/网络副作用与写 supervisor 自己工作区不受限制（已记录边界）。
   - 迁移 dry-run 报告隐藏目录 session 与无 git 目录；不可映射项有明确策略；回滚/崩溃恢复已验证。
   - 端口巡检忽略 loopback；未知/不完整观测绝不 kill；活动 claim 部分唯一索引允许撤销端口复用。
   - P5 API 切换后，旧 session 端点不能创建/mkdir 未注册 cwd，不能绕过 application 注册表。
@@ -282,9 +282,6 @@
 ## 14. 未决问题
 
 - application 短 ID 格式与生成方式（须满足全局 ID 约定或经批准的例外）。
-- 直接 supervisor 是否可查看汇报者的 playground。
-- `readonly` 是否需要在只读挂载之外进一步严格限制能力集（shell/MCP/网络写副作用）。
-- 没有主管的用户在 `playground → idea` 是否有替代审批路由（默认：提交被阻止，直到指派主管）。
 - 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
 - IT 审批权限命名与归属；IT 审批人是否必须是 FDE 用户账号；admin 是否默认获得（建议仅显式授予）。
 - 全平台 dashboard 细节（筛选、详情深度、是否展示当前版本）。
