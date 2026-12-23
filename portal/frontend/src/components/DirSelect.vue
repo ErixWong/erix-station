@@ -5,7 +5,9 @@
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useWorkbenchStore, type DirInfo } from '../stores/workbench';
-import Pagination from './Pagination.vue';
+
+// issue #1240：目录下拉一次取全（页长 100 = 后端单页上限），不再挂目录分页条。
+const DIRS_LIMIT = 100;
 
 // issue #101 P2：用户可见文案走 i18n（sidebar.* / common.*）。
 const { t } = useI18n();
@@ -46,8 +48,8 @@ const options = computed<DirInfo[]>(() => {
   return store.dirs.some((d) => d.cwd === sel.cwd) ? store.dirs : [sel, ...store.dirs];
 });
 
-/** 多于一页时才显示页码条（单页时下拉不多占一行）。 */
-const showPagination = computed(() => store.dirsTotal > store.dirsPageSize || store.dirsTotalPages > 1);
+/** issue #1240：目录数 > 100 时下拉旁给一行提示（不做目录翻页）。 */
+const showOverflowHint = computed(() => store.dirsTotal > DIRS_LIMIT);
 
 function onChange(e: Event) {
   const el = e.target as HTMLSelectElement;
@@ -91,17 +93,11 @@ function onChange(e: Event) {
       @click="emit('refresh')"
     >↻</button>
   </div>
-  <!-- issue #1213 分页切片 3：目录下拉页码条（默认每页 10 条；只有多于一页才显示） -->
-  <Pagination
-    v-if="showPagination"
-    data-test="dirs-pagination"
-    :page="store.dirsPage"
-    :page_size="store.dirsPageSize"
-    :total="store.dirsTotal"
-    :total_pages="store.dirsTotalPages"
-    :loading="store.dirsLoading"
-    @update:page="store.setDirsPage"
-    @update:page-size="store.setDirsPageSize"
-  />
+  <!-- issue #1240：目录下拉不再挂分页条；目录数 > 100 时给一行提示（仅列前 100，靠原生 select 滚动） -->
+  <p
+    v-if="showOverflowHint"
+    data-test="dirs-overflow-hint"
+    class="text-[11px] leading-[1.4] text-black/50"
+  >{{ t('sidebar.dirsOverflowHint', { total: store.dirsTotal }) }}</p>
   </div>
 </template>
