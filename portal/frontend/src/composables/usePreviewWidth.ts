@@ -15,11 +15,12 @@ export function clampPreviewWidth(value: number | null | undefined): number {
   return Math.min(PREVIEW_MAX, Math.max(PREVIEW_MIN, Math.round(value)));
 }
 
-/** 从 localStorage 读回宽度；缺失 / 非法值 / 存储不可用时回退默认。 */
-export function loadPreviewWidth(storage: Pick<Storage, 'getItem'> = localStorage): number {
+/** 从 localStorage 读回宽度；缺失 / 纯空白 / 非法值 / 存储不可用（含属性 getter 抛异常）回退默认。 */
+export function loadPreviewWidth(storage?: Pick<Storage, 'getItem'>): number {
   try {
-    const raw = storage.getItem(PREVIEW_STORAGE_KEY);
-    if (raw === null || raw === '') return PREVIEW_DEFAULT;
+    const raw = (storage ?? localStorage).getItem(PREVIEW_STORAGE_KEY);
+    // 纯空白按缺失处理：否则 Number('   ')=0 会被钳到下限 320，而非默认 672。
+    if (raw === null || raw.trim() === '') return PREVIEW_DEFAULT;
     return clampPreviewWidth(Number(raw));
   } catch {
     return PREVIEW_DEFAULT; // 隐私模式等存储不可用：静默回退默认
@@ -27,9 +28,10 @@ export function loadPreviewWidth(storage: Pick<Storage, 'getItem'> = localStorag
 }
 
 /** 写入 localStorage（先钳制再落盘）；存储异常静默降级，不阻断交互。 */
-export function savePreviewWidth(width: number, storage: Pick<Storage, 'setItem'> = localStorage): void {
+export function savePreviewWidth(width: number, storage?: Pick<Storage, 'setItem'>): void {
   try {
-    storage.setItem(PREVIEW_STORAGE_KEY, String(clampPreviewWidth(width)));
+    // localStorage 放进 try 内求值：属性 getter 本身抛异常（隐私模式等）也走 catch。
+    (storage ?? localStorage).setItem(PREVIEW_STORAGE_KEY, String(clampPreviewWidth(width)));
   } catch { /* 存储不可用：本次会话内宽度仍生效，仅不持久化 */ }
 }
 
@@ -50,8 +52,11 @@ export function usePreviewWidth() {
     setWidth(PREVIEW_DEFAULT); // 双击把手恢复默认
   }
 
-  // pointerdown → setPointerCapture → pointermove 实时改宽（仅内存）→ pointerup 落盘并结束。
-  // 持久化节流：onMove 高频触发不写 localStorage，避免拖拽途中反复同步写；松手按最终宽度写一次。
+  // pointerdown → setPointerCapture → pointermove 实时改宽（仅内存）→ 收尾落盘并结束。
+  // 收尾有三条触发路径：pointerup（正常松手）/ pointercancel（系统中断，如手势/弹窗抢占指针）/
+  // lostpointercapture（捕获丢失）。releasePointerCapture 会再次触发 lostpointercapture，故用幂等
+  // finish 收尾（ended 守卫保证只执行一次：dragging 复位、按最终宽度落盘一次、release、移除全部监听）。
+  // 持久化节流：onMove 高频触发不写 localStorage，避免拖拽途中反复同步写；收尾按最终宽度写一次。
   // 把手是消息 section 与 FilePreviewPanel 之间的 flex 兄弟（≥lg），窄屏隐藏（面板为全屏 sheet）。
   // 方向与侧栏相反：面板在右、把手在面板左缘，鼠标向左拖（clientX 减小）⇒ 面板变宽，故用 startX - clientX。
   function onHandlePointerDown(e: PointerEvent) {
@@ -63,18 +68,27 @@ export function usePreviewWidth() {
     const startX = e.clientX;
     const startWidth = width.value;
     const onMove = (ev: PointerEvent) => {
-      // 节流落盘：拖拽中只改内存宽度，localStorage 写推迟到 pointerup（按最终宽度写一次）
+      // 节流落盘：拖拽中只改内存宽度，localStorage 写推迟到收尾（按最终宽度写一次）
       width.value = clampPreviewWidth(startWidth + (startX - ev.clientX));
     };
-    const onUp = (ev: PointerEvent) => {
+    // 幂等收尾：pointerup / pointercancel / lostpointercapture 任一路径只执行一次
+    // （releasePointerCapture 会再触发 lostpointercapture，ended 守卫避免重复落盘/移除监听）。
+    let ended = false;
+    const finish = (ev: PointerEvent) => {
+      if (ended) return;
+      ended = true;
       dragging.value = false;
-      savePreviewWidth(width.value); // 松手落盘：此时 width 已是钳制后的最终值
+      savePreviewWidth(width.value); // 收尾落盘：此时 width 已是钳制后的最终值
       if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId);
       el.removeEventListener('pointermove', onMove);
-      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointerup', finish);
+      el.removeEventListener('pointercancel', finish);
+      el.removeEventListener('lostpointercapture', finish);
     };
     el.addEventListener('pointermove', onMove);
-    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointerup', finish);
+    el.addEventListener('pointercancel', finish);
+    el.addEventListener('lostpointercapture', finish);
   }
 
   // 键盘 ←/→ ±PREVIEW_STEP 微调（无障碍：role=separator 的标准交互）。

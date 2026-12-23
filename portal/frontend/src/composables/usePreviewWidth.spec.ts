@@ -92,6 +92,11 @@ describe('loadPreviewWidth · 持久化读回退', () => {
     expect(loadPreviewWidth()).toBe(PREVIEW_DEFAULT);
   });
 
+  it('纯空白字符串按缺失处理，回退默认 672（而非被钳到下限 320）', () => {
+    localStorage.setItem(PREVIEW_STORAGE_KEY, '   ');
+    expect(loadPreviewWidth()).toBe(PREVIEW_DEFAULT);
+  });
+
   it('存储抛异常（隐私模式等）回退默认，不抛出', () => {
     const broken = { getItem: () => { throw new Error('denied'); } };
     expect(loadPreviewWidth(broken)).toBe(PREVIEW_DEFAULT);
@@ -111,6 +116,25 @@ describe('savePreviewWidth · 持久化写入', () => {
   it('存储抛异常时静默降级，不阻断交互', () => {
     const broken = { setItem: () => { throw new Error('denied'); } };
     expect(() => savePreviewWidth(500, broken)).not.toThrow();
+  });
+});
+
+describe('localStorage 属性 getter 本身抛异常（隐私模式/被禁用）', () => {
+  it('loadPreviewWidth() 回退默认、savePreviewWidth(500) 不抛', () => {
+    // 旧写法默认参数 `= localStorage` 在函数体 try 之前求值，getter 抛异常会漏出；
+    // 新写法将 localStorage 放进 try 内求值，因此两个调用都不应抛出。
+    const original = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() { throw new Error('denied'); },
+    });
+    try {
+      expect(loadPreviewWidth()).toBe(PREVIEW_DEFAULT);
+      expect(() => savePreviewWidth(500)).not.toThrow();
+    } finally {
+      if (original) Object.defineProperty(window, 'localStorage', original);
+      else delete (window as unknown as { localStorage?: unknown }).localStorage;
+    }
   });
 });
 
@@ -185,6 +209,33 @@ describe('usePreviewWidth · composable 交互', () => {
     expect(localStorage.getItem(PREVIEW_STORAGE_KEY)).toBe(String(PREVIEW_MAX)); // 松手按最终宽度写一次
     expect(releaseSpy).toHaveBeenCalledWith(7);
     expect(wrapper.find('.handle').classes()).toContain('bg-black/10'); // 结束恢复
+  });
+
+  it('pointercancel 收尾：拖拽中取消 ⇒ dragging 恢复、按当前最终宽度落盘、监听已移除（后续 move 不再改宽）', async () => {
+    const wrapper = mount(HandleStub);
+    await flushPromises();
+    const el = wrapper.find('.handle').element;
+
+    firePointer(el, 'pointerdown', { button: 0, clientX: 500, pointerId: 9 });
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find('.handle').classes()).toContain('bg-brand/60');
+
+    firePointer(el, 'pointermove', { clientX: 440 }); // 向左拖 60 ⇒ 672→732
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find('.handle').attributes('aria-valuenow')).toBe('732');
+    expect(localStorage.getItem(PREVIEW_STORAGE_KEY)).toBeNull(); // 拖拽中不落盘
+
+    firePointer(el, 'pointercancel', { pointerId: 9 });
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find('.handle').classes()).toContain('bg-black/10'); // dragging 恢复
+    expect(localStorage.getItem(PREVIEW_STORAGE_KEY)).toBe('732'); // 按当前最终宽度落盘一次
+    expect(releaseSpy).toHaveBeenCalledWith(9);
+
+    // 监听已移除：之后继续 pointermove 不再改宽
+    firePointer(el, 'pointermove', { clientX: 300 });
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find('.handle').attributes('aria-valuenow')).toBe('732');
+    expect(localStorage.getItem(PREVIEW_STORAGE_KEY)).toBe('732');
   });
 
   it('拖拽中途多次 pointermove 后 localStorage 未变，pointerup 后等于最终宽度', async () => {

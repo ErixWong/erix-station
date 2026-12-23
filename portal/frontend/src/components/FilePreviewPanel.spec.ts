@@ -503,6 +503,7 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
     expect(region.attributes('aria-modal')).toBeUndefined();
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
     expect(region.attributes('aria-label')).toBe('预览 sub/note.txt');
+    expect(region.attributes('id')).toBe('file-preview-panel');
     wrapper.unmount();
   });
 

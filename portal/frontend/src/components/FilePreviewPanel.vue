@@ -233,6 +233,7 @@ function onKeydown(e: KeyboardEvent) {
   <div class="max-lg:fixed max-lg:inset-0 max-lg:z-50 lg:contents" @keydown="onKeydown">
     <div class="max-lg:absolute max-lg:inset-0 max-lg:bg-black/40 lg:hidden" @click="emit('close')"></div>
     <div
+      id="file-preview-panel"
       ref="panelEl"
       :role="isWide ? 'region' : 'dialog'"
       :aria-modal="isWide ? undefined : 'true'"

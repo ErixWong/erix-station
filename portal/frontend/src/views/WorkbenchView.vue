@@ -701,6 +701,7 @@ function onFoldNodeClick(index: number): void {
         :class="previewPanel.dragging.value ? 'bg-brand/60' : 'bg-black/10 hover:bg-brand/40'"
         role="separator"
         aria-orientation="vertical"
+        aria-controls="file-preview-panel"
         :aria-label="t('workbench.resizePreview')"
         :aria-valuenow="previewPanel.width.value"
         :aria-valuemin="PREVIEW_MIN"

@@ -1134,6 +1134,18 @@ describe('WorkbenchView · 预览面板宽度拖拽（#1246）', () => {
     await tick();
   };
 
+  /** jsdom 无 PointerEvent：用 MouseEvent 改名派发 + defineProperty 补 pointerId（同 useSidebarWidth.spec.ts）。 */
+  function firePointer(el: Element, type: string, init: { button?: number; clientX?: number; pointerId?: number } = {}) {
+    const ev = new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      button: init.button ?? 0,
+      clientX: init.clientX ?? 0,
+    });
+    Object.defineProperty(ev, 'pointerId', { value: init.pointerId ?? 0 });
+    el.dispatchEvent(ev);
+  }
+
   it('未打开预览无把手；打开后出现', async () => {
     const wrapper = await mountWorkbench();
     expect(wrapper.find('[data-test="preview-resize-handle"]').exists()).toBe(false);
@@ -1197,6 +1209,52 @@ describe('WorkbenchView · 预览面板宽度拖拽（#1246）', () => {
     await handle.trigger('dblclick');
     expect(handle.attributes('aria-valuenow')).toBe('672');
     expect(localStorage.getItem('station.previewWidth')).toBe('672');
+  });
+
+  it('把手 aria-controls 关联面板，面板根元素 id=file-preview-panel', async () => {
+    const wrapper = await mountWorkbench();
+    await openPreview(wrapper);
+    const handle = wrapper.get('[data-test="preview-resize-handle"]');
+    expect(handle.attributes('aria-controls')).toBe('file-preview-panel');
+    expect(wrapper.find('#file-preview-panel').exists()).toBe(true);
+  });
+
+  it('真实把手指针拖拽：向左拖 150px ⇒ 672→822（aria/变量/落盘同步；指针接口用例内打桩、finally 还原）', async () => {
+    // 本文件其它用例也会跑：用例内打桩、finally 删回原型，不污染其它用例。
+    const setSpy = vi.fn();
+    const relSpy = vi.fn();
+    const proto = Element.prototype as unknown as Record<string, unknown>;
+    const origSet = proto.setPointerCapture;
+    const origRelease = proto.releasePointerCapture;
+    const origHas = proto.hasPointerCapture;
+    proto.setPointerCapture = setSpy;
+    proto.releasePointerCapture = relSpy;
+    proto.hasPointerCapture = () => true;
+    try {
+      const wrapper = await mountWorkbench();
+      await openPreview(wrapper);
+      const handle = wrapper.get('[data-test="preview-resize-handle"]').element as HTMLElement;
+
+      firePointer(handle, 'pointerdown', { button: 0, clientX: 800, pointerId: 11 });
+      await tick();
+      expect(handle.getAttribute('aria-valuenow')).toBe('672');
+      expect(setSpy).toHaveBeenCalledWith(11);
+
+      firePointer(handle, 'pointermove', { clientX: 650 }); // 向左 150 ⇒ 672 + 150 = 822
+      await tick();
+      expect(handle.getAttribute('aria-valuenow')).toBe('822');
+
+      firePointer(handle, 'pointerup', { pointerId: 11 });
+      await tick();
+      expect(handle.getAttribute('aria-valuenow')).toBe('822');
+      expect(wrapper.get('main').attributes('style')).toContain('--preview-w: 822px');
+      expect(localStorage.getItem('station.previewWidth')).toBe('822');
+      expect(relSpy).toHaveBeenCalledWith(11);
+    } finally {
+      if (origSet !== undefined) proto.setPointerCapture = origSet; else delete proto.setPointerCapture;
+      if (origRelease !== undefined) proto.releasePointerCapture = origRelease; else delete proto.releasePointerCapture;
+      if (origHas !== undefined) proto.hasPointerCapture = origHas; else delete proto.hasPointerCapture;
+    }
   });
 });
 
