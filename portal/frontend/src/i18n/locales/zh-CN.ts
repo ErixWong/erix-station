@@ -2355,7 +2355,7 @@ export const zhCN = {
       slotTarget: '注入头',
       slotRequired: '必填',
       slotDescription: '说明',
-      slotNameImmutable: '凭据值是只写的：新增槽可直接填值；编辑时留空表示不修改，要清空用行旁的「清除值」。凭据的内部 ID 由系统自动生成、界面不显示，也没有槽名。',
+      slotNameImmutable: '凭据值是只写的：新增凭据可直接填值；编辑时留空表示不修改，要清空请到详情页该行的「清除值」。凭据的内部 ID 由系统自动生成、界面不显示，也没有槽名。',
       slotValueLabel: '凭据值（只写）',
       slotValueKeep: '留空表示不修改',
       lastCheckOk: '{when} 通过',
