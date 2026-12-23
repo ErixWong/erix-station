@@ -280,9 +280,14 @@ function escapeLikePattern(value) {
  * 会话列表的筛选谓词（`listSessions` 游标式 / `listSessionsPaged` 页码式 **共用**）。
  * 返回 `{ where, params }`：`userId` 先占 `$1`，其余条件按序往后接。
  */
-function sessionListFilters({ userId, projectId, cwd, includeArchived = false, q = null }) {
+function sessionListFilters({ userId, projectId, cwd, includeArchived = false, q = null, excludeMacro = false }) {
   const params = [userId];
   let where = includeArchived === true ? `user_id = $1` : `user_id = $1 AND status = 'active'`;
+  if (excludeMacro === true) {
+    // issue #1240：用户面撤掉「自动化」分组（#1043）后宏会话在前端滤会让页码式每页不足 10、total 偏大
+    // ⇒ 过滤与 COUNT 同口径下沉到 SQL。NULL origin（旧行）视同非宏（`COALESCE` 缺失时 NOT LIKE 得 NULL 会误排）。
+    where += ` AND (s.origin IS NULL OR s.origin NOT LIKE 'macro:%')`;
+  }
   if (projectId) {
     params.push(projectId);
     where += ` AND project_id = $${params.length}`;
@@ -343,10 +348,10 @@ function mapSessionListRow(r) {
  *   管理台 `GET /api/admin/fdes/:fdeName/sessions` 走同文件下方的页码式 `listSessionsPaged`。
  */
 export async function listSessions(
-  pool, { userId, projectId, cwd, cursor, limit = 20, includeArchived = false, q = null },
+  pool, { userId, projectId, cwd, cursor, limit = 20, includeArchived = false, q = null, excludeMacro = false },
 ) {
   const n = Math.min(Math.max(Number(limit) || 20, 1), 100);
-  const { where: baseWhere, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q });
+  const { where: baseWhere, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q, excludeMacro });
   let where = baseWhere;
   if (cursor) {
     const boundary = decodeSessionCursor(cursor);
@@ -378,11 +383,11 @@ export async function listSessions(
  * `items` + 真实元数据。筛选 `cwd` / `q` / `include_archived` 全部保留。
  */
 export async function listSessionsPaged(
-  pool, { userId, projectId, cwd, includeArchived = false, q = null, page, page_size },
+  pool, { userId, projectId, cwd, includeArchived = false, q = null, excludeMacro = false, page, page_size },
 ) {
   const safePage = parsePageNumber(page);
   const safePageSize = parsePageSize(page_size);
-  const { where, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q });
+  const { where, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q, excludeMacro });
   const countRes = await pool.query(
     `SELECT COUNT(*)::int AS total\n       FROM chat_sessions s\n      WHERE ${where}`,
     [...params],

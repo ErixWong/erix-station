@@ -26,11 +26,11 @@ const HTTP_USER = {
 const TOKEN = 'tok-sessions-list-test';
 
 /** 造一行会话（updated_at 可传 ISO 字符串，fake pool 内转 Date 比较；message_count 为 #197 列表内嵌子查询列）。 */
-function row(id, { title = `会话 ${id}`, cwd = '~/projects/a', updated_at = T0, status = 'active', active_run_id = null, message_count = 0 } = {}) {
+function row(id, { title = `会话 ${id}`, cwd = '~/projects/a', updated_at = T0, status = 'active', active_run_id = null, message_count = 0, origin = 'human' } = {}) {
   return {
     id, user_id: UID, project_id: null, cwd, title, title_source: 'auto', model: null,
     status, last_seq: 0, created_at: updated_at, updated_at,
-    active_run_id, message_count,
+    active_run_id, message_count, origin,
   };
 }
 
@@ -55,6 +55,10 @@ class ListPool extends FakePool {
     let out = this.rows.filter((r) => r.user_id === params[0] && r.status === 'active');
     const cwdIdx = pick(/AND cwd = \$(\d+)/);
     if (cwdIdx) out = out.filter((r) => r.cwd === params[cwdIdx - 1]);
+    // issue #1240：exclude_macro=1 下的 SQL 谓词（NULL origin 视同非宏）
+    if (/s\.origin NOT LIKE 'macro:%'/.test(sql)) {
+      out = out.filter((r) => !String(r.origin ?? '').startsWith('macro:'));
+    }
     const cur = /\(\$(\d+), \$(\d+)\)/.exec(sql); // 复合游标行值比较（唯一成对占位处）
     if (cur) {
       const [u, i] = [params[Number(cur[1]) - 1], params[Number(cur[2]) - 1]];
@@ -70,13 +74,20 @@ class ListPool extends FakePool {
   async query(sql, params = []) {
     this.queries.push({ sql, params });
     if (sql.includes('FROM chat_sessions s')) {
+      const filtered = this.#filter(sql, params);
+      // issue #1240：页码式的同 WHERE COUNT(*)（listSessionsPaged）
+      if (/^\s*SELECT\s+COUNT\(\*\)/i.test(sql)) {
+        return { rows: [{ total: filtered.length }] };
+      }
       const limitIdx = /LIMIT \$(\d+)/.exec(sql);
-      const limit = limitIdx ? Number(params[limitIdx[1] - 1]) : 100;
-      const sorted = this.#filter(sql, params).sort((a, b) => {
+      const limit = limitIdx ? Number(params[Number(limitIdx[1]) - 1]) : 100;
+      const offsetIdx = /OFFSET \$(\d+)/.exec(sql);
+      const offset = offsetIdx ? Number(params[Number(offsetIdx[1]) - 1]) : 0;
+      const sorted = filtered.sort((a, b) => {
         const d = Date.parse(b.updated_at) - Date.parse(a.updated_at);
         return d !== 0 ? d : (String(a.id) > String(b.id) ? -1 : String(a.id) < String(b.id) ? 1 : 0);
       });
-      return { rows: sorted.slice(0, limit) };
+      return { rows: sorted.slice(offset, offset + limit) };
     }
     return super.query(sql, params);
   }
@@ -287,6 +298,99 @@ test('HTTP：GET /api/sessions?cursor=<旧格式纯 UUID> → 400 validation_fai
     const body = await res.json();
     assert.equal(body.error.code, 'validation_failed');
     assert.match(body.error.message, /cursor/);
+  } finally {
+    await s.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1240：GET /api/sessions 页码式（带 page）+ exclude_macro
+// ---------------------------------------------------------------------------
+
+/** 造 n 条会话：id 递增、updated_at 递增（第 0 条最新），cwd/origin 由回调决定。 */
+function manyRows(n, { cwdOf = () => '~/projects/a', originOf = () => 'human' } = {}) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    out.push(row(`11111111-1111-4111-8111-${String(i + 1).padStart(12, '0')}`, {
+      cwd: cwdOf(i),
+      origin: originOf(i),
+      updated_at: `2026-09-26T00:00:${String(59 - i).padStart(2, '0')}.000Z`,
+      title: `会话${i + 1}`,
+    }));
+  }
+  return out;
+}
+
+test('HTTP：GET /api/sessions?page=2&page_size=10 → 页码式 {items, pagination}（四字段 + total_pages=ceil）', async () => {
+  const s = await startHttp(manyRows(12));
+  try {
+    const res = await fetch(`${s.base}/api/sessions?page=2&page_size=10`, {
+      headers: { Cookie: s.cookieHeader },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.pagination, { page: 2, page_size: 10, total: 12, total_pages: 2 });
+    assert.equal(body.items.length, 2, '第二页只剩 2 条');
+    assert.ok(body.items.length <= 10);
+    assert.equal(body.next_cursor, undefined, '页码式无 next_cursor');
+    assert.deepEqual(body.items.map((i) => i.title), ['会话11', '会话12'], 'updated_at DESC, id DESC 全序第二页');
+  } finally {
+    await s.close();
+  }
+});
+
+test('HTTP：GET /api/sessions?page=99（越界）→ 200 + 空 items + 真实 pagination，不是 404', async () => {
+  const s = await startHttp(manyRows(12));
+  try {
+    const res = await fetch(`${s.base}/api/sessions?page=99&page_size=10`, {
+      headers: { Cookie: s.cookieHeader },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.items, []);
+    assert.deepEqual(body.pagination, { page: 99, page_size: 10, total: 12, total_pages: 2 });
+  } finally {
+    await s.close();
+  }
+});
+
+test('HTTP：GET /api/sessions?cwd=...&page=1 → total 只数该目录的会话', async () => {
+  const rows = manyRows(12, { cwdOf: (i) => (i < 8 ? '~/projects/a' : '~/projects/b') });
+  const s = await startHttp(rows);
+  try {
+    const res = await fetch(
+      `${s.base}/api/sessions?cwd=${encodeURIComponent('~/projects/a')}&page=1&page_size=10`,
+      { headers: { Cookie: s.cookieHeader } },
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.pagination, { page: 1, page_size: 10, total: 8, total_pages: 1 });
+    assert.equal(body.items.length, 8);
+    assert.equal(body.items.every((i) => i.cwd === '~/projects/a'), true);
+  } finally {
+    await s.close();
+  }
+});
+
+test('HTTP：GET /api/sessions?exclude_macro=1 → 宏会话既不在 items 也不计入 total；不带则仍在', async () => {
+  const rows = manyRows(12, { originOf: (i) => (i < 3 ? 'macro:auto' : 'human') });
+  const s = await startHttp(rows);
+  try {
+    const res = await fetch(`${s.base}/api/sessions?page=1&page_size=10&exclude_macro=1`, {
+      headers: { Cookie: s.cookieHeader },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.pagination, { page: 1, page_size: 10, total: 9, total_pages: 1 });
+    assert.equal(body.items.every((i) => !String(i.origin ?? '').startsWith('macro:')), true);
+
+    // 不带 exclude_macro ⇒ 宏会话仍在（管理台等旧调用方行为不变）
+    const res2 = await fetch(`${s.base}/api/sessions?page=1&page_size=10`, {
+      headers: { Cookie: s.cookieHeader },
+    });
+    const body2 = await res2.json();
+    assert.equal(body2.pagination.total, 12);
+    assert.equal(body2.items.some((i) => String(i.origin ?? '').startsWith('macro:')), true);
   } finally {
     await s.close();
   }
