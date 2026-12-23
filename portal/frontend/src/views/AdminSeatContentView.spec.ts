@@ -465,6 +465,9 @@ describe('issue #727 判据④：两条游标各自原样透传', () => {
       const ids = wrapper.findAll('[data-test="session-row"]').map((r) => r.attributes('data-session-id'));
       expect(ids).toEqual(['s-2']);
       expect(wrapper.get('[data-test="pagination-page-2"]').attributes('aria-current')).toBe('page');
+      // #1240 窄档：会话分页条不渲染「每页 N 条」下拉（`pagination-size` 在会话条内不出现），且 URL 固定 `page_size=10`。
+      expect(wrapper.find('[data-test="sessions-pagination"] [data-test="pagination-size"]').exists()).toBe(false);
+      expect(params.get('page_size')).toBe('10');
     } finally {
       wrapper.unmount();
     }
