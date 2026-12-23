@@ -1,0 +1,279 @@
+# Application 注册表、书架与生命周期（设计草案）
+
+> 简体中文 · [English](application-shelf.md)
+
+> 状态：设计草案，待评审。总设计 issue：#1244；平台能力 MCP 范围：#1245。
+> 本文汇总 issue 评论中已记录的决定；未决问题见 §14。
+
+## 1. 范围与非目标
+
+**范围内**
+
+- 一等公民 `application` 注册表，作为 FDE 用户可工作对象的唯一真相源。
+- 三种 application 类型（`playground`、`idea`、`project`）及其流转。
+- FDE 用户面的书架（总览）页；现有 IDE 工作台变为从 application 进入后的工作区。
+- 可见性规则、全平台业务 dashboard、supervisor 对直接汇报者的只读视图。
+- 统一 session 模型：所有 session 都存 `chat_sessions`，绑定 `(user_id, application_id, mode)`。
+- `project` 的发布管理，定义到已批准 release + 手动交接这一步。
+- 端口登记/预留与非法非 loopback 监听的定期清理。
+- 平台能力 MCP 支持边界（只做注册；不做平台内置 MCP server）。
+
+**非目标 / 当前明确不做**
+
+- 在本平台内管理测试环境或生产环境；自动部署由 Azure DevOps 实现。
+- 核心仓库与 Azure 深度绑定；Azure 交接放在核心之外（见 §9）。
+- 平台内置 MCP server 把平台能力暴露为 MCP 工具；不做 `prompt`/`preview`/`apps.*` 的 MCP 工具。
+- 每日分析日报 / FDE 评比（未来功能，单独开 issue；见 §14）。
+- 替换现有项目级 `AGENTS.md` 文件或平台提示词注入路径。
+
+## 2. 核心模型
+
+### 2.1 application 注册表是真相源
+
+- DB 里的 application 行是权威记录；磁盘目录不是项目注册表。
+- 这取代 [`directory-as-project.md`](directory-as-project.md) 中 P5 的「目录即项目 / 无注册实体」。
+- **注册表有行、磁盘目录不存在 ⇒ 报错，不允许进入该 application。**
+- **磁盘有目录、注册表没有行 ⇒ 不进书架、不可进入。**
+- 每个 application 目录都有本地 git 仓库；`project` 还要求平台 Git 托管上有已验证仓库（见 §8.4）。
+
+### 2.2 类型与目录命名
+
+| 类型 | 含义 | 本地 git | Git 托管仓库 |
+|---|---|---|---|
+| `playground` | 探索性工作；仅 owner 可见 | 必需 | 不要求 |
+| `idea` | 提议方向，全平台可见 | 必需 | 不要求 |
+| `project` | 正式项目，全平台可见，可进入发布生命周期 | 必需 | 必需且已验证 |
+
+- 目录名**就是 application 的短 ID**：`~/projects/<applicationId>`。
+- 显示名单独存，可为任意文本（中文/英文/混合大小写/空格）。
+- 短 ID 的具体生成/格式仍未定（§14），但必须足够短，避免给 LLM 上下文增负担。
+- 旧目录由迁移工具重命名为新短 ID（§12）。
+
+### 2.3 元数据存储建议
+
+- 核心/查询/门禁字段放 `applications` 的结构化列（见 §3）。
+- 长文（需求、设计说明）放 `application_docs`。
+- 流转/审批证据放流转/审批表；JSONB 只放证据快照，不用于要查询或门禁的字段。
+
+## 3. 数据模型
+
+### 3.1 `applications`
+
+- `id`（短字符串主键；见未决问题）
+- `display_name`
+- `owner_user_id`
+- `kind`（`playground` | `idea` | `project`）
+- `status`（`active` | `archived`）
+- `summary`（短摘要）
+- 仓库绑定字段（`project` 用）：`repo_host`、`repo_org`、`repo_name`、`repo_branch`、`repo_verified_at`
+- `created_at`、`updated_at`、`archived_at`
+
+### 3.2 支撑表
+
+- `application_docs`：`application_id`、`doc_type`、`title`、`content`、`updated_by`、`updated_at`。
+- `application_transitions`：流转请求、决定、证据快照、时间、操作人。
+- `transition_checklists`：`transition_kind`、`version`、`items`、`active`、`created_by`、`created_at`（管理员发布、带版本）。
+- `application_transition_checks`：`transition_id`、`checklist_version`、结构化结果与证据。
+- `users.supervisor_id`：可空自引用 `users(id)`、建索引、禁自指/成环。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。
+
+### 3.3 session 绑定
+
+- `chat_sessions` 增加 `application_id` 与 `mode`（`readonly` | `writable`）。
+- 先不泛化成 `subject_type` + `subject_id`；等有第二个 subject 类型再引入。
+
+### 3.4 端口表（摘要；细节见 §10）
+
+- `application_port_claims`：`id`、`fde_id`、`application_id`、`port`、`launch_command`、`bind_host`、`status`、审计时间；`UNIQUE(fde_id, port)`；端口必须落在该 FDE 的已分配号段内。
+- `port_observations`：现有观测字段 + 监听地址（`listen_addr` / `is_loopback`），用于区分 loopback 与外部可达监听。
+- `port_allocations`：不改（FDE 号段真相）。
+
+## 4. 可见性与界面
+
+### 4.1 可见性
+
+- `playground`：**不公开**；仅 owner 可见（平台管理员按运维需要可见）。
+- `idea` 与 `project`：**公开**，所有已登录平台用户在业务 dashboard 可见。
+- supervisor 可只读查看其**直接汇报者**的书架/application 详情（含该汇报者的 application）。
+
+### 4.2 业务面 vs 管理台
+
+- **admin console 只做系统配置**：用户/部门/角色（含 `supervisor_id` 与 IT 审批权限）、git hosts、LLM gateway、MCP server 注册/授权、系统设置/健康/审计。
+- **业务面是 FDE 用户界面**：书架、全平台 dashboard、supervisor tabs、application 详情、发布请求，以及给有权限者的**审批/总览工作台**。
+- 审批是业务逻辑，不是系统配置；应放业务面，不放 admin console。admin console 可放跳转链接到业务审批页，但不重复实现业务视图。
+- IT 审批权限是角色里的业务权限位（例如 `can_approve_projects`；命名未定），在 admin console 分配。审批 UI 与待审角标在业务面，由该权限守卫。
+- 未定：IT 审批人是否必须同时是 FDE 用户账号；admin 是否默认授予 IT 审批权限（建议默认不授予，显式给）。
+
+### 4.3 全平台 dashboard
+
+- 业务面 dashboard 展示所有 FDE 用户的 `idea` 与 `project`，让大家看到别人在干什么。
+- `playground` 不进公共 dashboard。
+- 未来的每日分析日报/评比可分析平台活动；单独立项，不在本设计草案内。
+
+## 5. Session 模型
+
+### 5.1 统一 session
+
+- 所有 session——包括 supervisor 的只读提问——都走现有 `chat_sessions` + messages/transcript/run 框架。
+- 不建单独的 `inquiry_turns` 表，不另起 session 框架。
+- session 绑定 `(user_id, application_id, mode)`；`mode` 是硬边界：
+  - `writable`：用户自己的 application；正常可写工作。
+  - `readonly`：supervisor 对直接汇报者 application 的提问 session；目标 application 只读。
+- 任务提示词决定目的（审计/提问 vs 开发）；`mode` 决定写能力。
+
+### 5.2 supervisor 只读实现
+
+- `mode=readonly` 指**目标 application 只读**，不是 supervisor 整个容器只读；supervisor 仍是 FDE 用户，可写自己的书架/application。
+- 容器创建时，把每个直接汇报者的 projects 根以只读挂进 supervisor 容器（例如 `/run/erix/team/<report>/projects` 只读 bind mount）。
+- 只读 session 的 `cwd` 指向该只读挂载；写目标在挂载层失败；supervisor 自己的目录仍可写。
+- run 在 supervisor 自己的容器里跑，使用 supervisor 自己的 LLM binding/token。
+- 不另做只读 MCP 文件工具；普通文件工具即可读只读挂载；提示词告诉 LLM 目标不可写。
+- 文件不脱敏、允许查看；**transcript 不给**（不挂载、不提供工具）。
+- supervisor 的直接汇报者集合变化时，需重建/重启 supervisor 容器（Docker 不能给运行中容器加 bind mount）。
+- 要改的组件：provisioner/fde-proxy 的 team 只读挂载 bind 白名单；runner 文件工具边界的 team 只读允许根；`validateRunCwd` 允许 team 只读路径。
+
+## 6. 书架 UI
+
+- FDE 用户面首页改为**书架总览**，不再直接进 IDE 工作台。
+- 布局：左 2/3 按类型分组（`playground`、`idea`、`project`）展示 application 图标；右 1/3 展示选中 application 的详情 panel。
+- 详情 panel 有**进入对话**按钮，进入现有工作台并创建绑定该 application 的 session（owner 可写）。
+- 上线后去掉 FDE 用户界面左上角的 application 下拉框；书架成为唯一入口。
+- 书架可见性遵循 §4.1：自己的 application；公开的 idea/project；supervisor 的直接汇报者 tabs。
+
+## 7. Supervisor 与 tabs
+
+- `users.supervisor_id` 只定义直接汇报者。
+- supervisor 业务面有**两类 tab**：
+  1. **自己的 tab**：supervisor 自己的书架/工作台，可写，与普通 FDE 用户一样。
+  2. **每个直接汇报者一个 tab**：只读查看该汇报者的书架/application 详情。
+- 不设单一聚合的「团队 tab」。
+- 每个 tab 展示全部徽标；有待审的 tab/图标带角标/计数。
+- 成员 tab 只暴露书架/application 详情——不暴露成员的工作台 session、transcript 或文件。
+- supervisor 可对直接汇报者的 application 发起只读提问 session（统一 session 模型见 §5）；同一 supervisor+application 可多条 session，不另设限制。只读 session 仅 supervisor 可见。
+
+## 8. 流转、审批与验证
+
+### 8.1 类型与流转
+
+- `playground → idea`：需 supervisor 审批 + 查重。
+- `idea → project`：需 IT 审批（+ 仓库验证）。
+- 只有 `project` 可进入发布生命周期（§9）。
+
+### 8.2 流转前置条件：可配置 checklist + agent 检查
+
+- 混合方案：平台确定性检查 + 管理员发布的可配置 checklist，不做死表单门槛。
+- **平台确定性检查**（服务端）：application 存在且 kind 合法、目录存在、本地 git 仓库/提交存在、必填列存在、仓库绑定/验证、无冲突的 pending 流转、权限、平台内查重。
+- **可配置 checklist**：管理员发布带版本的 checklist；每项声明类型：机械检查、agent 检查、人工确认。提交/审批时由平台检查器（或 agent）执行并记录结构化结果与证据；checklist 版本与结果随流转快照。新版本从后续提交生效。
+- 核心结构化字段仍可用表单编辑，但门槛由 checklist 驱动。
+- 防自证：机械检查由平台判；agent 检查只给证据/建议；审批人决定。审批人不能批自己的请求。
+
+### 8.3 查重口径
+
+- **平台内重复：硬阻止**，留 IT override 通道（理由 + 审计）。
+- **Git 托管/Azure 仓库命中：仅作参考**，永不硬阻止。
+- 任何命中都不能阻止想象力；硬阻止必须留 IT override 通道。
+
+### 8.4 仓库验证与 Git 托管不可达行为
+
+- `project` 需验证 Git 托管仓库绑定：从 application 本地仓库读 `remote.origin.url`，解析 host/org/repo/branch，确认 host 是已配置的 git host，并用 Git 托管 API 确认仓库存在且可访问；把绑定与 `repo_verified_at` 存为审批证据。
+- **Git 托管不可达：fail-closed + 大声告警。** 整个平台依赖 Git 托管；不可达时可用性大幅下降，必须显著告警、喊管理员来修，并拒绝依赖 Git 托管的操作，不静默降级。
+- 未定：Git 托管 API/token 具体机制与告警 UI 细节。
+
+## 9. 生命周期与发布（仅 project）
+
+### 9.1 范围边界
+
+- 只有 `project` 进入生命周期管理。
+- **测试环境和生产环境当前不纳入本方案管理**；环境部署、Azure pipeline 状态、回滚均不在范围内。
+- 这里定义的生命周期止于**发布审批 + 手动交接**。
+- **「更新发布」= 发新版**，与新发布走同一通道；发布记录不做原地修改。
+
+### 9.2 发布概念与流程
+
+- 发布是 `project` 的一个新版本：版本标识、git ref/commit、说明、证据。
+- 流程：project owner 提交发布请求 → IT 在业务面审批工作台审批 → **手动交接步骤**：把已批准版本推送到 Azure 对应仓库的某个分支。本设计止于该交接。
+- admin console 不放审批 UI；发布审批队列与其它审批一起放业务面。
+- 后续再议（记录）：版本号/tag 规则、release 状态字段、平台是否记录「已推送」标记或外部引用。
+
+### 9.3 保持核心项目纯净（不与 Azure 深度绑定）
+
+- 核心 portal/runner **不调 Azure API**，不加 Azure 专用字段/流程。
+- 方向：在 Gitea 上定义**特殊受保护分支**，只有管理员能推/合并；另写一个**外部桥接服务**（不在本仓库/核心范围内）从该特殊分支把代码推到 Azure 对应仓库分支。
+- 平台只做 release 登记、审批与状态记录；推送由管理员手动或外部桥接服务完成。
+- 未定：特殊分支命名/保护/内容（指向 commit 还是 manifest）、桥接触发（轮询 vs webhook）与目标分支映射、谁执行推送、平台是否记录交接状态。
+- 注意：D9 规定 portal 零 git 写操作。平台是否可通过 Git 托管 API 创建 tag/release 仍是未决问题；默认方向是用户/agent 用 CLI 打 tag，平台记录 release。
+
+## 10. 端口：登记、预留与非法监听清理
+
+### 10.1 模型
+
+- 端口分配真相仍是 `port_allocations`（FDE 已分配号段）。
+- `application_port_claims` 按 application 登记一个或多个端口及期望启动命令。**登记即预留**：即使进程没起来，别的 application/进程也不能占用。
+- `port_observations` 扩展监听地址，区分 loopback（`127.0.0.1` / `::1`）与外部可达监听。
+- 现有 `~/.erix/ports.json` 快照可继续由 claims + observations 派生；退役它需要替代查询通道（未决）。
+
+### 10.2 定期巡检（sweep）
+
+- 定期巡检（agentd 侧，例如每 30–60 秒）采样监听并对照登记表：
+  - **排除 loopback**：`127.0.0.1` / `::1` 监听一律忽略、不杀（用户可能自己起本地服务自用）。
+  - 非 loopback 监听在已登记端口：仅当进程 `cwd` 在该 application 目录内且 `cmdline` 匹配 `launch_command` 时合法；否则非法。
+  - 非 loopback 监听在未登记端口：非法（野生监听）。
+- 非法监听定期清理（SIGTERM、宽限后 SIGKILL），跳过 PID 1/agentd/平台进程，只处理该 FDE 容器内进程。
+- 清理事件写审计（port、pid、cwd、cmd、原因、动作、时间），走 `audit_log` 或专用事件表（未定）。
+- 未定：巡检周期、SIGTERM 宽限、先告警还是直接杀、`launch_command` 匹配口径、事件表 vs `audit_log`、观测列命名。
+
+## 11. MCP 范围
+
+- 本项目**不托管 MCP server，只做注册**。现有 MCP 平台注册/授权/管理台保留。
+- 不做平台内置 MCP server 暴露平台能力。
+- 不做 `prompt.*`、`preview.*`、`station.apps.*` 的 MCP 工具：
+  - supervisor 访问用 UI + 只读挂载；
+  - FDE agent 通过 claim ticket / run context 注入获得 application 上下文（id/kind/status/owner/repo）；
+  - 审批与详情走 UI / 普通 API。
+- 沿用现有 MCP 权限模型。
+- 若未来平台能力调用走 MCP，日志并入现有 `mcp_call_logs`；不另设平台能力日志表。
+- 经 MCP 列 Azure 仓库清单后续再议，不影响整体架构。
+
+## 12. 旧目录迁移
+
+- 提供迁移脚本/工具 + HOWTO，交宿主机 agent 执行。
+- 步骤：前置检查（无活跃 run / 维护窗口）→ 扫 `~/projects/` 一级目录（跳过隐藏/工具目录）→ dry-run 列出将创建的 application 行 → 写 `applications` 行（`display_name` = 旧目录名，默认 kind `playground`）→ **把旧目录重命名为新短 ID**，同步 `chat_sessions.cwd` 与其他引用 → 校验/回滚。
+- 脚本必须支持 dry-run、幂等、校验、回滚。
+- 未定：短 ID 具体格式与深链/其他引用更新细节。
+
+## 13. 交付切片（建议）
+
+1. **设计拍板 + schema 设计**：短 ID 格式与迁移、元数据字段清单、Git 托管验证、checklist 表、`users.supervisor_id`、只读挂载路径、端口策略细节。
+2. **DB + 迁移脚本/HOWTO**：`users.supervisor_id`、`applications`、`application_docs`、流转/checklist、`chat_sessions.application_id + mode`、端口 claim/观测改动；迁移脚本 + HOWTO；判据：空库重放、dry-run/回滚幂等、现有 session cwd 对齐。
+3. **注册表 API + session 创建**：application CRUD/查询、目录缺失报错、按 `(application_id, mode)` 建 session、`/api/dirs` 退为派生视图、权限（owner / supervisor 经 `supervisor_id`）、审计。
+4. **书架 UI（自留地）**：FDE 用户面按类型分组、详情 panel、进入对话（可写）、去掉左上角 application 下拉框。
+5. **流转/审批**：流转请求、版本化 checklist 执行/快照、平台内查重硬阻止 + IT override、supervisor 审批（`playground → idea`）、IT 审批（`idea → project`）、Git 托管绑定验证、待审角标、业务面审批工作台。
+6. **supervisor tabs + 只读挂载**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的只读 bind 挂载、supervisor 容器内用自己 LLM 跑只读 session、汇报者集合变化重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
+7. **发布流程**：release 请求 + IT 审批 + 手动交接定义；Gitea 特殊分支约定与外部桥接边界；不做环境管理。
+8. **端口**：claim 登记 UI/API、观测监听地址、巡检/清理执行、审计。
+9. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
+
+## 14. 未决问题
+
+- application 短 ID 格式与生成方式（须满足全局 ID 约定或经批准的例外）。
+- 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
+- IT 审批权限命名与归属；IT 审批人是否必须是 FDE 用户账号；admin 是否默认获得（建议仅显式授予）。
+- 全平台 dashboard 细节（筛选、详情深度、是否展示当前版本）。
+- checklist item schema 与执行/证据格式；谁跑 agent 检查。
+- 仓库验证 API/token 细节与告警呈现。
+- 发布版本号/tag 规则、release 状态字段、交接/已推送状态跟踪。
+- Gitea 特殊分支命名/保护/内容；外部桥接触发与目标映射；谁执行推送。
+- 端口巡检周期、SIGTERM 宽限、先告警还是直接杀、`launch_command` 匹配口径、事件表 vs `audit_log`、观测列命名、是否退役 `ports.json`。
+- `config.json` 保留 vs 把 endpoint/model 配置移到 run-start ticket/env；`agents_md` = 项目级 `AGENTS.md` 文件保留（与平台提示词无关）。
+- 每日日报/评比：数据范围、隐私、指标、UI 单独开 issue。
+- 旧目录迁移 HOWTO 执行时机。
+- supervisor 只读 session 可见性：仅 supervisor（已记录）；管理员是否可见仍待定。
+
+## 15. 明确否决或押后的选项
+
+- 在本平台内管理测试/生产环境、Azure pipeline 状态、自动回滚（押后）。
+- 核心仓库深度集成 Azure API（否决；外部桥接/特殊分支）。
+- 平台内置 MCP server 暴露平台能力（否决；只做注册）。
+- `prompt.*`、`preview.*`、`station.apps.*` 的 MCP 工具（否决）。
+- 单独的 `inquiry_sessions` / `inquiry_turns` 框架（否决；统一 session）。
+- 单一聚合「团队 tab」（否决；自己 tab + 每个直接汇报者一个 tab）。
+- 对 Azure/外部仓库命中做硬阻止（否决；仅参考）。

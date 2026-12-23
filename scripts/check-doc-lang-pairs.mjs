@@ -66,6 +66,7 @@ const PAIR_WHITELIST = [
   'docs/design/skill-authoring.md',
   'docs/design/llm-gateway/new-api-api-analysis.md',
   'docs/design/directory-as-project.md',
+  'docs/design/application-shelf.md',
   'docs/design/llm-gateway/llm-gateway-selection.md',
   'docs/design/skill-snapshot.md',
   'docs/design/toolcall-args-truncation.md',
