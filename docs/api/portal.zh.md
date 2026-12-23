@@ -96,7 +96,7 @@
 | 管理 | `POST /api/admin/tls/inspect` | **解析但不落盘**（#456 M2，§4.13-3a）：`{certPem,keyPem?}` → 证书元数据 + `keyMatches` 三态 + 覆盖判定 + `warnings`。**零副作用**（不写盘/DB/审计、不动 `tlsLive`、不烧上传配额）；每管理员 120 次/小时 |
 | 管理 | `POST /api/admin/tls/verify` | **真机校验**（#456，§4.13）：连默认网关的 `TRAEFIK_ADMIN_PORT` + `servername=adminHost`，比 `fingerprint256` ⇒ `live`/`mismatch`/`unreachable`。每管理员 30 次/小时 |
 | 管理 | `POST /api/admin/tls/rollback` | **回滚到上一代**（#456，§4.13）。从 `certs/prev/` 还原 + 重写 `tls.yml` + 台账（`kind='rollback'`）+ 审计；无 prev ⇒ `404 tls_no_previous` |
-| 会话 | `GET /api/sessions` | 会话列表 |
+| 会话 | `GET /api/sessions` | 会话列表（双形态分页，§1.3：带 `page` ⇒ `{items, pagination}`，不带 ⇒ 游标 `next_cursor`；`exclude_macro=1` 在服务端滤宏会话） |
 | 会话 | `POST /api/sessions` | 创建会话 |
 | 会话 | `GET /api/sessions/:id` | 会话详情（含消息历史 + `last_seq`） |
 | 会话 | `PATCH /api/sessions/:id` | 改标题 |
@@ -277,8 +277,9 @@
 - 响应：`{ "items": [...], "next_cursor": "<opaque|null>" }`（`next_cursor` 为 `null` 表示到底）
 
 集合没有固定上界、客户端按流消费时用这一套：`GET /api/files/tree`（`after/limit`）、管理台工位文件树、
-事件历史（`before/limit`），以及用户面的会话/宏列表（`GET /api/sessions`、`GET /api/macro-templates`、
-会话级与用户级 macro runs、通知）。
+事件历史（`before/limit`），以及用户面的宏列表（`GET /api/macro-templates`、会话级与用户级 macro runs、通知）。
+**`GET /api/sessions` 是双形态**：不带 `page` 时正是这里的游标形状 `{ "items": [...], "next_cursor": ... }`，
+带 `page` 时走下面「页码式」那套。
 
 #### 页码式（后台表格类列表）
 
@@ -308,11 +309,20 @@
 - 后端复用同一个分页辅助（`paginationOf({ page, pageSize, total })`）；前端复用同一个 `PaginationMeta` 类型
   与通用组件 `Pagination.vue`。
 
+**`GET /api/sessions` 两种都支持、按是否带 `page` 切换**（issue #1240）：
+
+- **带 `page`** ⇒ 页码式，响应 `{ "items": [...], "pagination": { page, page_size, total, total_pages } }`；上面几条口径逐条适用
+  （`page` 从 1 起、非法⇒1；`page_size` 缺省 10、上限 100；越界页⇒空 `items` + 真实元数据；`total` 是与主查询**同 WHERE** 的
+  `COUNT(*)`；排序是服务端既有稳定全序 `updated_at DESC, id DESC`）。
+- **不带 `page`** ⇒ 游标形状 `{ "items": [...], "next_cursor": ... }`，逐字节不变。
+- `exclude_macro=1` 在**服务端**滤掉宏会话（`origin LIKE 'macro:%'`）；`total` 背后的 `COUNT(*)` 同步滤，故 `total` 与该页一致。
+  该参数缺省不带 ⇒ 不过滤——这正是管理台仍能看到宏会话、而用户面列表把宏会话滤掉的机制。
+
 哪些端点用哪套：`GET /api/admin/users`、`GET /api/admin/audit`、`GET /api/admin/macro-runs`、
 `GET /api/admin/macro-templates`、`GET /api/admin/fdes/:fdeName/sessions`、`GET /api/admin/market/items`、
 `GET /api/market/items`、`GET /api/admin/version` 的 FDE 列表、`GET /api/admin/git-hosts`、
-`GET /api/dirs`、`GET /api/admin/fdes/:fdeName/dirs`、`GET /api/sessions/:id/delegates`（子 run 名册，§4.4c）目前都是页码式；其余列表
-（用户面 `/api/sessions` 与 `/api/macro-templates`、文件树、事件历史，以及 `GET /api/admin/fdes` /
+`GET /api/dirs`、`GET /api/admin/fdes/:fdeName/dirs`、`GET /api/sessions/:id/delegates`（子 run 名册，§4.4c）目前都是页码式；**`GET /api/sessions` 是双形态**——带 `page` 时页码式（回 `pagination`）、不带 `page` 时游标式（`next_cursor`，见上）；其余列表
+（用户面 `/api/macro-templates`、文件树、事件历史，以及 `GET /api/admin/fdes` /
 `GET /api/admin/git-hosts/options` 这类全量下拉读面）仍是 cursor 式或保持全量。
 `GET /api/admin/preview-ports/usage` 的 `free_blocks` 空闲段列表是一份「有界但很长」的流：保留 `?limit=`，
 并用 `after` / `next_after` 游标续取（与 `GET /api/files/tree` 同形），见 §4.7a。
@@ -1596,7 +1606,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 | 端点 | 请求 | 响应 |
 |---|---|---|
-| `GET /api/sessions?project_id=<id>` | 可选按项目过滤，分页 | `200 {items, next_cursor}` |
+| `GET /api/sessions?project_id=<id> [&page=&page_size=&exclude_macro=1]` | 可选按项目过滤，分页（双形态：**带 `page`** ⇒ 页码式，`page_size` 缺省 10 / 上限 100；`exclude_macro=1` 在服务端滤宏会话；**不带 `page`** ⇒ 游标式） | 带 `page` 时 `200 {items, pagination}`，否则 `200 {items, next_cursor}` |
 | `POST /api/sessions` | `{ "cwd": "~/projects/<目录名>", "title": "可选" }`（`project_id` 为 P5 过渡别名，语义就是 cwd；**`model` 入参已删**（issue #1081）——会话模型改为读时派生自 FDE 绑定，写了也没人读） | `201 { "session": ChatSession }` |
 | `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...]（按 seq 升序、分页参数同 §1.3）, "last_seq": 128 }` |
 | `PATCH /api/sessions/:id` | `{ "title": "新标题" }` | `200 ChatSession` |
@@ -4764,7 +4774,7 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 | 方法 | 路径 | 参数 | 返回 |
 |---|---|---|---|
 | GET | `/api/admin/fdes/:fdeName/dirs` | `page` `page_size` | **页码式分页（#1213，§1.3）**：同 `GET /api/dirs` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }`（排序 `name ASC`） |
-| GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `q` `include_archived` `page` `page_size` | **页码式分页（#1213，§1.3）**：`{ items, pagination: {page, page_size, total, total_pages} }`（items 形状同 §4.2 列表；用户面 `GET /api/sessions` 仍游标式） |
+| GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `q` `include_archived` `page` `page_size` | **页码式分页（#1213，§1.3）**：`{ items, pagination: {page, page_size, total, total_pages} }`（items 形状同 §4.2 列表；用户面 `GET /api/sessions` 是双形态——不带 `page` 游标式、带 `page` 页码式） |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId` | `limit` `cursor` `include_archived` | 同 §4.2 详情：`{ session（含 `queued_messages`）, messages, last_seq, next_cursor }` |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/events/history` | `limit` `before` `include_archived` | 同 §4.4a：`{ events, next_cursor }`（含合成 `partial_output` / `run_termination`） |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/folded/:round` | `include_archived` | 同 §4.4b：`{ round, turns, source, truncated, dropped_messages }` |
@@ -4784,7 +4794,7 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   （`details.field='q'`，与 §4.2 列表共用同一个码）。
 - 分页：管理台会话列表是**页码式**（`page` / `page_size`，§1.3，#1213——`page_size` 缺省 10、上限 100，
   `total` = 同 WHERE 的 `COUNT(*)`，稳定全序 `updated_at DESC, id DESC`，越界页 ⇒ 空 `items` + 真实元数据）；
-  用户面 `GET /api/sessions` 列表仍用 `(updated_at, id)` 游标（§4.2）。history 是 `limit` + `before`（§4.4a，
+  用户面 `GET /api/sessions` 列表是双形态——不带 `page` 用 `(updated_at, id)` 游标、带 `page` 走页码式（§4.2）。history 是 `limit` + `before`（§4.4a，
   `next_cursor` 口径与用户面一致）；文件树是**复合游标** `after` = `<rank>:<name>`，
   `rank` ∈ `d`（目录）| `f`（文件）——与「目录在前、各按 name 码点序」的展示序同序，
   所以逐页翻到底的并集等于全量（只带裸 name 会整组跳过文件名排在目录名之后的那批项）。
