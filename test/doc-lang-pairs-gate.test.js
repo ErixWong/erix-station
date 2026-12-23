@@ -64,6 +64,7 @@ const WHITELIST = [
   'docs/design/skill-snapshot.md',
   'docs/design/toolcall-args-truncation.md',
   'docs/guides/fde-user-environment.md',
+  'docs/design/application-shelf.md',
 
 ];
 
@@ -293,6 +294,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](directory-as-project.zh.md)\n\nBody.\n',
   'docs/design/directory-as-project.zh.md':
     '# 中文\n\n> **语言：** [English](directory-as-project.md) · 简体中文\n\n正文。\n',
+  // docs(261223-06)：docs/design/application-shelf.md 语言对——夹具跟着白名单走（补上此前漏同步的第 50 对）。
+  'docs/design/application-shelf.md':
+    '# English\n\n> **Language:** English · [简体中文](application-shelf.zh.md)\n\nBody.\n',
+  'docs/design/application-shelf.zh.md':
+    '# 中文\n\n> **语言：** [English](application-shelf.md) · 简体中文\n\n正文。\n',
   // docs(261214-08)：docs/design/llm-gateway/llm-gateway-selection.md 语言对——夹具跟着白名单走。
   'docs/design/llm-gateway/llm-gateway-selection.md':
     '# English\n\n> **Language:** English · [简体中文](llm-gateway-selection.zh.md)\n\nBody.\n',

@@ -1161,7 +1161,7 @@ Changing the password and revoking every session complete in the same batch as c
 `users.role_id` references `roles (id)` (`NOT NULL`); `mcp_role_grants.role_id` references it with `ON DELETE CASCADE`.
 Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, audit `admin.role_created` / `admin.role_updated` / `admin.role_deleted`). Consumers: every admin gate (`roles.is_admin`) and the single-role assignment on a user (`users.role_id`). Deleting a role still referenced by users ⇒ `409 role_in_use`; deleting the last `is_admin` role ⇒ `409 last_admin`.
 
-### 1.52 MCP platform tables (issue #1237 slices 1–6, migration `0064`; `0066` adds `config_version`)
+### 1.52 MCP platform tables (issue #1237 slices 1–6, migration `0064`; `0066` adds `config_version`; `0067` renames credential `name` → generated `id`)
 
 > **Implementation status**: slice 1 (`0064`) created the tables; slices 2a-1 / 2a-2 / 4 then shipped the business logic
 > (`portal/src/mcp-platform.js`, portal.md §4.26 + §4.18-3), slice 5 retired the legacy MCP channel
@@ -1169,11 +1169,16 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 > any table below), and slice 6 added `0066-mcp-config-version.sql` (one column: `mcp_servers.config_version`, the CAS
 > generation used by `testServer` / `refreshTools`). Retention of `mcp_call_logs` is a background duty (`purgeOldLogs`,
 > driven by the hourly reaper slot), not a schema change.
+> Issue #1248 added `0067-mcp-credential-id.sql`: the credential slot **name** disappears as an admin-entered concept —
+> the column is renamed `name` → `id` and every existing row is backfilled with a backend-generated opaque id
+> `mcpc_<16 hex>` (the migration rewrites only rows that do not already match `^mcpc_[0-9a-f]{16}$`, keeps
+> `value_plain` / `target` / `required` / `description` / `updated_at` / `updated_by`, and is idempotent). The frozen
+> baseline `schema.sql` still says `name`; `0067` is the only place that renames it. **The next migration is `0068`.**
 
 | Table | Semantics |
 |---|---|
 | `mcp_servers` | Remote MCP server definitions: `mark` (unique mark), `name`, `description`, `url`, `protocol` (default `auto`), `timeout_ms`, `enabled` (default `false`), `last_check_at` / `last_check_ok` / `last_error_code`, `tools_cache` (jsonb, default `'[]'`) / `tools_cache_at`, `config_version` (bigint, default 1 — migration `0066`: incremented on every config/credential change and used as the CAS token when `testServer` / `refreshTools` write the gate, so a stale result can never re-satisfy the enable gate), `created_by` → `users (id)` |
-| `mcp_server_credentials` | Credential slots per server: primary key `(server_id, name)`, `target`, `required`, `description`, `value_plain` (**`NULL` = not set**; the value is never returned by the API — the write side only answers `has_value`), `updated_at` / `updated_by` |
+| `mcp_server_credentials` | Credentials per server: primary key `(server_id, id)` where **`id` is a backend-generated opaque id `mcpc_<16 hex>`** (issue #1248; replaces the old admin-entered slot `name`, renamed by migration `0067`), `target`, `required`, `description`, `value_plain` (**`NULL` = not set**; the value is **write-only** — the API never returns it, the read side only answers `has_value`, and `create` / `update` may set it inline while omitting it means “keep the current value”), `updated_at` / `updated_by` |
 | `mcp_role_grants` | role ↔ server grants: primary key `(server_id, role_id)`, `tools text[]` (NULL = all tools); both sides `ON DELETE CASCADE` |
 | `mcp_call_logs` | Call history (raw request/response text, admin-visible only): `kind` CHECK `IN ('call', 'tools_list', 'test')`, `outcome` CHECK `IN ('ok', 'error')`, `tool`, `error_code`, `duration_ms`, `request` / `response`, `bytes`, `created_at`; `server_id` has **no FK** (historical snapshot). Indexes: `mcp_call_logs_server_ts_idx (server_id, created_at DESC)` and `mcp_call_logs_created_idx (created_at)` |
 

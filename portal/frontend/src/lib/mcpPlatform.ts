@@ -17,12 +17,15 @@ export const MCP_ERROR_CODES = [
 export const MCP_PROTOCOLS = ['auto', '2025-11-25', '2026-07-28'] as const;
 export type McpProtocol = (typeof MCP_PROTOCOLS)[number];
 
-/** 表单里的凭据槽声明（保存时的 `credentials[]`）。 */
+/** 表单里的凭据槽声明（保存时的 `credentials[]`，issue #1248：不再有手填槽名）。 */
 export interface McpCredentialDecl {
-  name: string;
+  /** 已有槽的不可变 id（编辑时带上以保留值）；新增槽无 id，由后端生成。 */
+  id?: string;
   target: string;
   required: boolean;
   description: string;
+  /** 凭据值（只写）：空串表示不提交（不修改）。保存前会剔掉空串。 */
+  value?: string;
 }
 
 /** `GET /api/admin/mcp/servers` 的行 DTO（无凭据值）。 */
@@ -46,9 +49,9 @@ export interface McpServer {
   created_at?: string | null;
 }
 
-/** 凭据槽（**只有 `has_value`，永远没有值**）。 */
+/** 凭据（**只有 `has_value`，永远没有值**；issue #1248：主键是后端生成的不透明 `id`，不再是槽名）。 */
 export interface McpCredential {
-  name: string;
+  id: string;
   target: string;
   required: boolean;
   description: string;
@@ -252,8 +255,9 @@ export function isLargeText(text: string | null | undefined): boolean {
 
 /** 表单合法性（空 → 可提交；前端不做服务端语义校验，只挡「连形状都没有」的输入）。 */
 export function credentialDeclsOf(server: McpServerDetail | null): McpCredentialDecl[] {
+  // 只映射声明形状（id/target/required/description）；**不映射 value**（只写不读，值不回显）。
   return (server?.credentials ?? []).map((c) => ({
-    name: c.name,
+    id: c.id,
     target: c.target,
     required: c.required === true,
     description: c.description ?? '',

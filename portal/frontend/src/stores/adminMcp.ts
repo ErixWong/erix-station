@@ -259,13 +259,13 @@ export const useAdminMcpStore = defineStore('adminMcp', {
       }
     },
 
-    // ── 凭据（只写不读）────────────────────────────────────────────────────────
-    async setCredential(serverId: string, slot: string, value: string): Promise<string | null> {
-      this.busy = `cred:${serverId}:${slot}`;
+    // ── 凭据（只写不读；issue #1248：路径 :slot 现为后端生成的不透明 id）─────
+    async setCredential(serverId: string, id: string, value: string): Promise<string | null> {
+      this.busy = `cred:${serverId}:${id}`;
       this.detailErr = null;
       try {
         // ⚠ 值只走这一次请求体，**不进 state、不进日志**；调用方提交后清空输入框。
-        await api(mcpServerCredentialPath(serverId, slot), {
+        await api(mcpServerCredentialPath(serverId, id), {
           method: 'PUT',
           body: JSON.stringify({ value }),
         });
@@ -280,11 +280,11 @@ export const useAdminMcpStore = defineStore('adminMcp', {
       }
     },
 
-    async clearCredential(serverId: string, slot: string): Promise<string | null> {
-      this.busy = `cred:${serverId}:${slot}`;
+    async clearCredential(serverId: string, id: string): Promise<string | null> {
+      this.busy = `cred:${serverId}:${id}`;
       this.detailErr = null;
       try {
-        await api(mcpServerCredentialPath(serverId, slot), { method: 'DELETE' });
+        await api(mcpServerCredentialPath(serverId, id), { method: 'DELETE' });
         await this.loadServerDetail(serverId);
         await this.loadServers();
         return null;
