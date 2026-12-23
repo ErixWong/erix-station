@@ -1123,6 +1123,141 @@ describe('WorkbenchView · 文件预览面板挂载位（#1041）', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// issue #1246：预览面板与对话区之间的可鼠标拖拽分隔条（与侧栏 useSidebarWidth 同风格）。
+// 钉的是**契约**：把手存在条件 + aria 属性 + DOM 顺序 + 宽度经 --preview-w 上链 + 键盘/双击落盘。
+// 选择器用 [data-test="preview-resize-handle"]，不用 [role="separator"]（侧栏把手也是这个 role）。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · 预览面板宽度拖拽（#1246）', () => {
+  const openPreview = async (wrapper: Awaited<ReturnType<typeof mountWorkbench>>) => {
+    wrapper.findComponent(SidebarPanel).vm.$emit('preview-file', { cwd: '~/projects/demo', path: 'sub/note.txt' });
+    await tick();
+  };
+
+  /** jsdom 无 PointerEvent：用 MouseEvent 改名派发 + defineProperty 补 pointerId（同 useSidebarWidth.spec.ts）。 */
+  function firePointer(el: Element, type: string, init: { button?: number; clientX?: number; pointerId?: number } = {}) {
+    const ev = new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      button: init.button ?? 0,
+      clientX: init.clientX ?? 0,
+    });
+    Object.defineProperty(ev, 'pointerId', { value: init.pointerId ?? 0 });
+    el.dispatchEvent(ev);
+  }
+
+  it('未打开预览无把手；打开后出现', async () => {
+    const wrapper = await mountWorkbench();
+    expect(wrapper.find('[data-test="preview-resize-handle"]').exists()).toBe(false);
+    await openPreview(wrapper);
+    expect(wrapper.find('[data-test="preview-resize-handle"]').exists()).toBe(true);
+  });
+
+  it('把手带 role=separator / aria-orientation / aria-label / valuenow(672) / valuemin(320) / valuemax(960) / tabindex=0', async () => {
+    const wrapper = await mountWorkbench();
+    await openPreview(wrapper);
+    const handle = wrapper.get('[data-test="preview-resize-handle"]');
+    expect(handle.attributes('role')).toBe('separator');
+    expect(handle.attributes('aria-orientation')).toBe('vertical');
+    expect(handle.attributes('aria-label')).toBe('调整预览面板宽度');
+    expect(handle.attributes('aria-valuenow')).toBe('672');
+    expect(handle.attributes('aria-valuemin')).toBe('320');
+    expect(handle.attributes('aria-valuemax')).toBe('960');
+    expect(handle.attributes('tabindex')).toBe('0');
+  });
+
+  it('DOM 顺序：<main> 直接子元素中 消息 section 在把手前、把手在面板容器前', async () => {
+    const wrapper = await mountWorkbench();
+    await openPreview(wrapper);
+    const main = wrapper.get('main').element as HTMLElement;
+    const handle = main.querySelector('[data-test="preview-resize-handle"]') as HTMLElement;
+    const messageSection = main.querySelector(':scope > section') as HTMLElement;
+    const panelRoot = (wrapper.find('[role="region"]').element as HTMLElement).parentElement as HTMLElement;
+    expect(messageSection).toBeTruthy();
+    expect(handle).toBeTruthy();
+    const idx = (el: HTMLElement) => Array.from(main.children).indexOf(el);
+    expect(idx(messageSection)).toBeLessThan(idx(handle)); // 消息流在把手左侧
+    expect(idx(handle)).toBeLessThan(idx(panelRoot)); // 把手在面板左侧
+  });
+
+  it('<main> style 含 --preview-w: 672px（默认宽），面板经该变量取宽', async () => {
+    const wrapper = await mountWorkbench();
+    await openPreview(wrapper);
+    expect(wrapper.get('main').attributes('style')).toContain('--preview-w: 672px');
+  });
+
+  it('键盘 ArrowLeft 变宽 +16（aria/变量/落盘同步）；ArrowRight 两次变窄到 656', async () => {
+    const wrapper = await mountWorkbench();
+    await openPreview(wrapper);
+    const handle = wrapper.get('[data-test="preview-resize-handle"]');
+    await handle.trigger('keydown', { key: 'ArrowLeft' });
+    expect(handle.attributes('aria-valuenow')).toBe('688');
+    expect(wrapper.get('main').attributes('style')).toContain('--preview-w: 688px');
+    expect(localStorage.getItem('station.previewWidth')).toBe('688');
+    await handle.trigger('keydown', { key: 'ArrowRight' });
+    await handle.trigger('keydown', { key: 'ArrowRight' });
+    expect(handle.attributes('aria-valuenow')).toBe('656');
+    expect(localStorage.getItem('station.previewWidth')).toBe('656');
+  });
+
+  it('双击把手复位 672 并落盘', async () => {
+    const wrapper = await mountWorkbench();
+    await openPreview(wrapper);
+    const handle = wrapper.get('[data-test="preview-resize-handle"]');
+    await handle.trigger('keydown', { key: 'ArrowLeft' }); // 先变宽到 688
+    expect(localStorage.getItem('station.previewWidth')).toBe('688');
+    await handle.trigger('dblclick');
+    expect(handle.attributes('aria-valuenow')).toBe('672');
+    expect(localStorage.getItem('station.previewWidth')).toBe('672');
+  });
+
+  it('把手 aria-controls 关联面板，面板根元素 id=file-preview-panel', async () => {
+    const wrapper = await mountWorkbench();
+    await openPreview(wrapper);
+    const handle = wrapper.get('[data-test="preview-resize-handle"]');
+    expect(handle.attributes('aria-controls')).toBe('file-preview-panel');
+    expect(wrapper.find('#file-preview-panel').exists()).toBe(true);
+  });
+
+  it('真实把手指针拖拽：向左拖 150px ⇒ 672→822（aria/变量/落盘同步；指针接口用例内打桩、finally 还原）', async () => {
+    // 本文件其它用例也会跑：用例内打桩、finally 删回原型，不污染其它用例。
+    const setSpy = vi.fn();
+    const relSpy = vi.fn();
+    const proto = Element.prototype as unknown as Record<string, unknown>;
+    const origSet = proto.setPointerCapture;
+    const origRelease = proto.releasePointerCapture;
+    const origHas = proto.hasPointerCapture;
+    proto.setPointerCapture = setSpy;
+    proto.releasePointerCapture = relSpy;
+    proto.hasPointerCapture = () => true;
+    try {
+      const wrapper = await mountWorkbench();
+      await openPreview(wrapper);
+      const handle = wrapper.get('[data-test="preview-resize-handle"]').element as HTMLElement;
+
+      firePointer(handle, 'pointerdown', { button: 0, clientX: 800, pointerId: 11 });
+      await tick();
+      expect(handle.getAttribute('aria-valuenow')).toBe('672');
+      expect(setSpy).toHaveBeenCalledWith(11);
+
+      firePointer(handle, 'pointermove', { clientX: 650 }); // 向左 150 ⇒ 672 + 150 = 822
+      await tick();
+      expect(handle.getAttribute('aria-valuenow')).toBe('822');
+
+      firePointer(handle, 'pointerup', { pointerId: 11 });
+      await tick();
+      expect(handle.getAttribute('aria-valuenow')).toBe('822');
+      expect(wrapper.get('main').attributes('style')).toContain('--preview-w: 822px');
+      expect(localStorage.getItem('station.previewWidth')).toBe('822');
+      expect(relSpy).toHaveBeenCalledWith(11);
+    } finally {
+      if (origSet !== undefined) proto.setPointerCapture = origSet; else delete proto.setPointerCapture;
+      if (origRelease !== undefined) proto.releasePointerCapture = origRelease; else delete proto.releasePointerCapture;
+      if (origHas !== undefined) proto.hasPointerCapture = origHas; else delete proto.hasPointerCapture;
+    }
+  });
+});
+
 // issue #1043：automation（宏）用户面入口已整体撤下——既不能渲染任何入口 DOM，
 // 也不能在挂载时发出宏相关请求（入口的数据拉取也应随之消失）。
 // ---------------------------------------------------------------------------
