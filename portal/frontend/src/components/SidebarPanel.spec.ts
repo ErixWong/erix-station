@@ -1632,6 +1632,20 @@ describe('SidebarPanel · issue #1240 会话分页条', () => {
       .toBe('会话 共 44 条 · 第 1 / 5 页');
   });
 
+  it('会话分页条只在多页时渲染：sessionsTotalPages=1 不渲染、=2 渲染', async () => {
+    const wrapper = await mountPanel({ dirs: DIRS, sessions: ROWS });
+    const store = useWorkbenchStore();
+    store.sessionsTotal = 1;
+    store.sessionsTotalPages = 1;
+    store.sessionsPage = 1;
+    await flushPromises();
+    expect(wrapper.find('[data-test="sessions-pagination"]').exists()).toBe(false);
+    store.sessionsTotal = 11;
+    store.sessionsTotalPages = 2;
+    await flushPromises();
+    expect(wrapper.find('[data-test="sessions-pagination"]').exists()).toBe(true);
+  });
+
   it('点第 2 页 ⇒ 发出 page=2 的请求（page_size=10&exclude_macro=1）并替换列表', async () => {
     const calls: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {

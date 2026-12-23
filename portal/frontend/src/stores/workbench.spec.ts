@@ -3635,11 +3635,5 @@ describe('workbench store · issue #1213 评审返修：旧 `{dirs}` 形状不�
     expect(store.dirsTotal).toBe(15);
     expect(store.dirsPageSize).toBe(15); // = items.length（而不是请求里的 10）
     expect(store.dirsTotalPages).toBe(1); // 单页 ⇒ 页码条不出现
-
-    // 就算有人硬发第 2 页，旧后端仍回同一份全量 ⇒ 仍落回单页、不重复（不会 15+15）。
-    await store.setDirsPage(2);
-    expect(store.dirs).toHaveLength(15);
-    expect(store.dirsPage).toBe(1);
-    expect(store.dirsTotalPages).toBe(1);
   });
 });

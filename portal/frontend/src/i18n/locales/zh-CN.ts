@@ -271,8 +271,6 @@ export const zhCN = {
     browse: '浏览会话',
     browseTitle: '浏览会话（Ctrl/⌘+K）',
     noSessions: '暂无会话',
-    // issue #1213 分页切片 3：侧栏会话列表接 `next_cursor` 续页（LoadMore 按钮文案）
-    loadMoreSessions: '加载更多会话',
     // issue #1240：目录数 > 100 时下拉旁的一行提示（不做目录翻页）
     dirsOverflowHint: '共 {total} 个目录，仅列前 100',
     // issue #107：会话卡片内联重命名（铅笔图标按钮的 title/aria-label + 编辑框占位符；#112 改 SVG 图标）

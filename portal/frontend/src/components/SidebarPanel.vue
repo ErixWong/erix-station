@@ -502,12 +502,12 @@ function messageCountSuffix(s: Session): string {
         <!-- issue #1240：侧栏会话列表下方唯一的页码条（窄档：无页长下拉、摘要带「会话」；
              固定每页 10 条；切目录/新建会话/刷新时 store 页码归 1）。原「加载更多会话」已撤。 -->
         <Pagination
-          v-if="store.dirCwd"
+          v-if="store.dirCwd && store.sessionsTotalPages > 1"
           data-test="sessions-pagination"
           class="shrink-0"
           compact
           :page="store.sessionsPage"
-          :page_size="10"
+          :page_size="store.SESSIONS_PAGE_SIZE"
           :total="store.sessionsTotal"
           :total_pages="store.sessionsTotalPages"
           :object-label="t('common.paginationObjectSessions')"

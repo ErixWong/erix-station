@@ -6,8 +6,7 @@ import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useWorkbenchStore, type DirInfo } from '../stores/workbench';
 
-// issue #1240：目录下拉一次取全（页长 100 = 后端单页上限），不再挂目录分页条。
-const DIRS_LIMIT = 100;
+// issue #1240：目录下拉一次取全（页长真值在 store，见 DIRS_PAGE_SIZE_DEFAULT / 服务端回显），不再挂目录分页条。
 
 // issue #101 P2：用户可见文案走 i18n（sidebar.* / common.*）。
 const { t } = useI18n();
@@ -48,8 +47,8 @@ const options = computed<DirInfo[]>(() => {
   return store.dirs.some((d) => d.cwd === sel.cwd) ? store.dirs : [sel, ...store.dirs];
 });
 
-/** issue #1240：目录数 > 100 时下拉旁给一行提示（不做目录翻页）。 */
-const showOverflowHint = computed(() => store.dirsTotal > DIRS_LIMIT);
+/** issue #1240：目录总数超过服务端实际生效的页长时下拉旁给一行提示（不做目录翻页；阈值真值 = store.dirsPageSize）。 */
+const showOverflowHint = computed(() => store.dirsTotal > store.dirsPageSize);
 
 function onChange(e: Event) {
   const el = e.target as HTMLSelectElement;

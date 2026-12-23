@@ -265,8 +265,6 @@ export const en = {
     browse: 'Browse sessions',
     browseTitle: 'Browse sessions (Ctrl/⌘+K)',
     noSessions: 'No sessions',
-    // issue #1213 pagination slice 3: sidebar session list continues with `next_cursor` (LoadMore label)
-    loadMoreSessions: 'Load more sessions',
     // issue #1240：目录数 > 100 时下拉旁的一行提示
     dirsOverflowHint: '{total} directories · showing first 100',
     // issue #107：inline rename entry（pencil button title/aria-label + edit input placeholder；#112 SVG icon）

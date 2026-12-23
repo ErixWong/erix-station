@@ -1285,19 +1285,6 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     }
   }
 
-  async function setDirsPage(page: number): Promise<void> {
-    if (page === dirsPage.value) return; // 点当前页 / 切条数配对发来的 page=1 不重发
-    await loadDirs({ page });
-  }
-
-  /** issue #1213 分页切片 3：切每页条数 ⇒ 页码归 1（与 Pagination 的双事件口径一致）。 */
-  async function setDirsPageSize(size: number): Promise<void> {
-    if (!Number.isFinite(size) || size < 1) return;
-    dirsPageSize.value = size;
-    dirsPage.value = 1;
-    await loadDirs({ page: 1, pageSize: size });
-  }
-
   // issue #42 语义平移：无目录 → 禁用输入框/发送/「＋新会话」，placeholder 引导建目录或进入管理台。
   function updateAvailability() {
     noDir.value = dirs.value.length === 0;
@@ -2210,8 +2197,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     dirs, dirCwd, sessions, sessionId, noDir,
     // issue #1213 分页切片 3：目录分页 + 事件 #1240：侧栏会话页码式分页状态
     dirsPage, dirsPageSize, dirsTotal, dirsTotalPages, dirsLoading,
-    sessionsPage, sessionsTotal, sessionsTotalPages,
-    setDirsPage, setDirsPageSize,
+    sessionsPage, sessionsTotal, sessionsTotalPages, SESSIONS_PAGE_SIZE,
     setSessionsPage,
     // issue #428：`sessionMessageCount` 原本只内部用（#197 消息数口径），导出只为给换账号复位钉用例
     sessionMessageCount,
