@@ -25,7 +25,7 @@ import { DIR_NAME_RE, SESSION_TITLE_MAX_LEN } from '../lib/constants';
 // issue #85：工具卡片折叠记忆的会话级复位（挂在各 resetStreamState 宿主调用点）。
 import { clearExpandedToolCalls } from '../lib/toolCallExpansion';
 // issue #1213 分页切片 3：目录下拉改页码式（`GET /api/dirs?page=&page_size=` → `{items, pagination}`）。
-import { legacySinglePageMeta, normalizePagination, type PaginatedResponse } from '../lib/pagination';
+import { clampPageOf, legacySinglePageMeta, normalizePagination, type PaginatedResponse } from '../lib/pagination';
 // #449：换账号复位要把登录第二步的待决凭证（pending_token/factor）一起清掉——它住在 auth store。
 // 方向只有这一个（workbench → auth）：反向 import 会把整个工作台面拖进登录页首屏 chunk，
 // 理由与 lib/userScope.ts 头注同源。
@@ -1295,22 +1295,37 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   async function loadSessions(page = 1): Promise<void> {
     // 评审 LOW-3：请求序号守卫——快速 A→B 切换时，A 的迟到响应不得覆盖 B 的会话列表。
     const reqSeq = ++projectReqSeq.value;
-    sessionsPage.value = page;
+    const prevPage = sessionsPage.value;
+    sessionsPage.value = page; // 乐观更新：点页码立刻有反馈；失败在 catch 里回滚
     const qs = new URLSearchParams({
       cwd: dirCwd.value!,
       page: String(page),
       page_size: String(SESSIONS_PAGE_SIZE),
       exclude_macro: '1',
     });
-    const data = await api<PaginatedResponse<Session> & { items?: Session[] }>(`/api/sessions?${qs.toString()}`);
+    let data: PaginatedResponse<Session> & { items?: Session[] };
+    try {
+      data = await api<PaginatedResponse<Session> & { items?: Session[] }>(`/api/sessions?${qs.toString()}`);
+    } catch (e) {
+      // 翻页失败：页码回滚到请求前的值（列表与 total/total_pages 本就没动，仍是旧页内容）；错误照旧上抛。
+      if (reqSeq === projectReqSeq.value) sessionsPage.value = prevPage;
+      throw e;
+    }
     if (reqSeq !== projectReqSeq.value) return; // 过期响应：dirCwd 已变，丢弃
     // 防御性客户端过滤：后端按 cwd 过滤为准；响应带 cwd 时二次对齐（契约差异期双保险）。
     const items = (data.items ?? []).filter((s) => !s.cwd || s.cwd === dirCwd.value);
     const meta = normalizePagination(data.pagination, { page, pageSize: SESSIONS_PAGE_SIZE, itemCount: items.length });
+    // 越界页夹回（口径同四视图 clampPageOf）：数据缩水后服务端回空 items + 更小 total_pages 但原样回显请求页。
+    const clampTarget = clampPageOf(meta);
+    if (clampTarget !== null && clampTarget !== page) {
+      await loadSessions(clampTarget); // 重取夹回后的那一页一次；守卫 target!==本次请求页 ⇒ 不递归翻页
+      return;
+    }
     sessions.value = items;
-    sessionsPage.value = meta.page;
     sessionsTotal.value = meta.total;
     sessionsTotalPages.value = meta.total_pages;
+    // total_pages=0（空列表）⇒ 页码归 1（此时列表本就是空）；否则用服务端实际生效的页码。
+    sessionsPage.value = meta.total_pages === 0 ? 1 : meta.page;
   }
 
   /** issue #1240：翻页（同页不重发；非法页码空操作）。 */
@@ -1505,7 +1520,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     }
   }
 
-  /** 旧 newSess.onclick：建会话 → 列表置顶 → 打开（路由 push 由视图做）。 */
+  /** 旧 newSess.onclick：建会话 → 重取第 1 页 → 打开（路由 push 由视图做）。 */
   async function createSession(): Promise<Session | null> {
     const ctx = ctxSeq.value;
     creatingSession.value = true;
@@ -1516,8 +1531,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
         body: JSON.stringify({ cwd: dirCwd.value }),
       });
       if (ctx !== ctxSeq.value) return null;
-      sessionsPage.value = 1; // issue #1240：新建会话 ⇒ 页码归 1
-      sessions.value.unshift({ ...session, active_run_id: null });
+      // issue #1240：新建会话 ⇒ 一律重取第 1 页（取消 unshift 这个「第二份真相」）：
+      // 列表 / sessionsPage / sessionsTotal / sessionsTotalPages 全走 loadSessions 同一个来源。
+      await loadSessions(1);
+      if (ctx !== ctxSeq.value) return null; // loadSessions 在途期间可能换人/换目录 ⇒ 作废
       return session;
     } catch (e) {
       if (ctx !== ctxSeq.value) return null;
@@ -1589,7 +1606,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       dirsTotal.value += 1; // #1213 分页：新建的目录也计入目录总数
     }
     updateAvailability();
-    sessions.value.unshift({ ...session, active_run_id: null });
+    // issue #1240：取消 unshift（第二份真相）——新目录的会话列表/页码/分页元数据一律重取第 1 页，
+    // 不残留上一个目录的 sessionsTotal/sessionsTotalPages。
+    await loadSessions(1);
+    if (scope !== scopeSeq.value) return { error: null }; // loadSessions 在途期间换人 ⇒ 不把新会话递回调用方
     return { error: null, session };
   }
 

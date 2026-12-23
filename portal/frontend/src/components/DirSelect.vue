@@ -21,9 +21,9 @@ function badge(d: DirInfo): number {
   return (d.running_count ?? 0) + (d.queued_count ?? 0);
 }
 
-// issue #1213 分页切片 3：目录下拉接页码式分页（默认每页 10 条）。
-// 「当前选中的目录即使不在当前页也要保持选中/可见」：见过的目录项按 cwd 缓存，
-// 选中项不在本页时也把它并到选项最前面（否则 select 的 value 会变成一个不存在的 option）。
+// issue #1240：目录下拉一次取全（页长真值在 store，见 DIRS_PAGE_SIZE_DEFAULT / 服务端回显），不再翻页。
+// 「选中的目录即使不在这一批里也要保持选中/可见」：见过的目录项按 cwd 缓存，选中项不在返回的这批里时
+// 也把它并到选项最前面（否则 select 的 value 会变成一个不存在的 option）；单页取全后只有目录数超过页长时才可能触发。
 const known = ref(new Map<string, DirInfo>());
 watch(() => store.dirs, (list) => {
   if (!list || list.length === 0) return;
@@ -40,7 +40,7 @@ const selectedDir = computed<DirInfo | null>(() => {
   };
 });
 
-/** 选项列表 = 当前页目录；选中项不在当前页时把它并到最前（保持选中/可见）。 */
+/** 选项列表 = store 取回的一批目录；选中项不在这批里时把它并到最前（保持选中/可见）。 */
 const options = computed<DirInfo[]>(() => {
   const sel = selectedDir.value;
   if (!sel) return store.dirs;

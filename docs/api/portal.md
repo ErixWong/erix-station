@@ -318,6 +318,7 @@ Response (one shared pagination DTO; the `items` shape is unchanged, the metadat
   empty `items` + real metadata; `total` is a `COUNT(*)` under the **same WHERE** as the query; ordering is the server's
   existing stable total order `updated_at DESC, id DESC`).
 - **without `page`** → the cursor shape `{ "items": [...], "next_cursor": ... }`, byte-for-byte unchanged.
+- **mixed parameters**: when `page` is present it wins — `cursor` and `limit` are ignored (the request is served as page-number pagination; the two shapes are never combined in one response).
 - `exclude_macro=1` drops macro sessions (`origin LIKE 'macro:%'`) **server-side**; the `COUNT(*)` behind `total` applies the
   same filter, so `total` matches the page. The parameter is absent by default ⇒ nothing is filtered — which is how the
   admin console keeps seeing macro sessions while the user-facing list hides them.

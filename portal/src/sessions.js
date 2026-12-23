@@ -344,8 +344,9 @@ function mapSessionListRow(r) {
  *      title/cwd 做 ILIKE 子串匹配（转义 \ % _ 并 ESCAPE 反斜杠）；
  *      **超长（>100 字符）⇒ 400 `validation_failed`（`details.field='q'`）**；
  *      未传 / 全空白 ⇒ 不加条件。
- * ⚠ 本函数仍是**游标式** `{ items, next_cursor }`（用户面 `GET /api/sessions` 走它）；
- *   管理台 `GET /api/admin/fdes/:fdeName/sessions` 走同文件下方的页码式 `listSessionsPaged`。
+ * ⚠ 本函数只出**游标式** `{ items, next_cursor }`。用户面 `GET /api/sessions` 是**双形态**：
+ *   `http.js` 的列表处理器按 `page` 是否存在切换——不带 `page` 走本函数，带 `page` 走同文件下方的页码式
+ *   `listSessionsPaged`；管理台 `GET /api/admin/fdes/:fdeName/sessions` 恒页码式（走 `listSessionsPaged`）。
  */
 export async function listSessions(
   pool, { userId, projectId, cwd, cursor, limit = 20, includeArchived = false, q = null, excludeMacro = false },
@@ -374,9 +375,10 @@ export async function listSessions(
 /**
  * 管理台会话列表的**页码式**分页（issue #1213 / §1.3 页码式；`GET /api/admin/fdes/:fdeName/sessions`）。
  *
- * 为什么另开一个函数而不是把 `listSessions` 改成页码式：`listSessions` 还被**用户面**
- * `GET /api/sessions`（SidebarPanel / SessionPickerModal → `useSessionBrowser`）共用，它仍是游标式
- * `{ items, next_cursor }`（本次不改用户面契约）。两边共用 `sessionListFilters` 与列清单，口径不漂。
+ * 为什么另开一个函数而不是把 `listSessions` 改成页码式：两种形状各有调用方——管理台
+ * `GET /api/admin/fdes/:fdeName/sessions` 恒页码式；用户面 `GET /api/sessions` 双形态（`http.js` 列表处理器按
+ * `page` 是否存在切换：不带 `page` 走游标式 `listSessions`、带 `page` 走本函数）。保持两函数各自单一形状，
+ * 两边共用 `sessionListFilters` 与列清单，口径不漂。
  *
  * `page` 从 1 开始（非法 ⇒ 1）、`page_size` 默认 10 / 上限 100（非法 ⇒ 10）；`total` 是与主查询
  * **同 WHERE** 的 `COUNT(*)`；稳定全序 `ORDER BY s.updated_at DESC, s.id DESC`；越界页 ⇒ 空

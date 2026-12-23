@@ -395,3 +395,37 @@ test('HTTP：GET /api/sessions?exclude_macro=1 → 宏会话既不在 items 也�
     await s.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// issue #1240 补格：exclude_macro 在游标式（不带 page）下同样下沉 SQL；origin IS NULL 的旧行不被误滤
+// ---------------------------------------------------------------------------
+
+test('listSessions（游标式，无 page）：excludeMacro=true ⇒ SQL 带 origin 谓词且宏会话被滤掉', async () => {
+  const rows = [
+    row('11111111-1111-4111-8111-000000000001', { origin: 'macro:auto', updated_at: '2026-09-26T05:00:00.000Z' }),
+    row('22222222-2222-4222-8222-000000000002', { origin: 'human', updated_at: '2026-09-26T04:00:00.000Z' }),
+  ];
+  const pool = new ListPool(rows);
+  const { items, next_cursor } = await listSessions(pool, { userId: UID, excludeMacro: true });
+  assert.match(pool.queries[0].sql, /s\.origin NOT LIKE 'macro:%'/, '游标式也把宏过滤下沉 SQL（非前端滤）');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].id, '22222222-2222-4222-8222-000000000002', '宏会话被滤掉，只剩 human');
+  assert.equal(next_cursor, null);
+});
+
+test('listSessions（游标式）：origin IS NULL 的旧行在 excludeMacro=true 下不被误滤（钉 origin IS NULL OR 谓词）', async () => {
+  const rows = [
+    row('11111111-1111-4111-8111-000000000001', { origin: null, updated_at: '2026-09-26T05:00:00.000Z' }),
+    row('22222222-2222-4222-8222-000000000002', { origin: 'macro:auto', updated_at: '2026-09-26T04:00:00.000Z' }),
+    row('33333333-3333-4333-8333-000000000003', { origin: 'human', updated_at: '2026-09-26T03:00:00.000Z' }),
+  ];
+  const pool = new ListPool(rows);
+  const { items } = await listSessions(pool, { userId: UID, excludeMacro: true });
+  // 谓词必须以 `s.origin IS NULL OR ...` 开头：COALESCE 缺失时 `NOT LIKE` 得 NULL，会误把旧行排掉。
+  assert.match(pool.queries[0].sql, /s\.origin IS NULL OR s\.origin NOT LIKE 'macro:%'/,
+    '谓词显式放行 origin IS NULL 的旧行（存在理由）');
+  const ids = items.map((i) => i.id);
+  assert.ok(ids.includes('11111111-1111-4111-8111-000000000001'), 'origin=null 的旧行保留');
+  assert.ok(ids.includes('33333333-3333-4333-8333-000000000003'), 'human 保留');
+  assert.equal(ids.includes('22222222-2222-4222-8222-000000000002'), false, '宏会话滤掉');
+});

@@ -315,6 +315,7 @@
   （`page` 从 1 起、非法⇒1；`page_size` 缺省 10、上限 100；越界页⇒空 `items` + 真实元数据；`total` 是与主查询**同 WHERE** 的
   `COUNT(*)`；排序是服务端既有稳定全序 `updated_at DESC, id DESC`）。
 - **不带 `page`** ⇒ 游标形状 `{ "items": [...], "next_cursor": ... }`，逐字节不变。
+- **参数混带**：带 `page` 时以 `page` 为准 —— `cursor` 与 `limit` 被忽略（按页码式响应；两种形状不会在同一次响应里组合）。
 - `exclude_macro=1` 在**服务端**滤掉宏会话（`origin LIKE 'macro:%'`）；`total` 背后的 `COUNT(*)` 同步滤，故 `total` 与该页一致。
   该参数缺省不带 ⇒ 不过滤——这正是管理台仍能看到宏会话、而用户面列表把宏会话滤掉的机制。
 
