@@ -124,17 +124,18 @@ CREATE TABLE mcp_servers (
   updated_at      timestamptz NOT NULL DEFAULT now()
 );
 
--- 凭据槽：声明 + 明文值（NULL = 未设置）
+-- 凭据：声明 + 明文值（NULL = 未设置）。issue #1248：管理员手填的槽名 `name` 已由迁移 `0067`
+-- 改名为 `id`——后端生成的不透明 id `mcpc_<16 hex>`。
 CREATE TABLE mcp_server_credentials (
   server_id   uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE,
-  name        text NOT NULL,
+  id          text NOT NULL,                    -- 不透明 id mcpc_<16 hex>，后端生成
   target      text NOT NULL,                   -- HTTP 头名
   required    boolean NOT NULL DEFAULT true,
   description text NOT NULL DEFAULT '',
   value_plain text,
   updated_at  timestamptz NOT NULL DEFAULT now(),
   updated_by  uuid REFERENCES users (id),
-  PRIMARY KEY (server_id, name)
+  PRIMARY KEY (server_id, id)
 );
 
 -- 角色 ↔ 服务器 授权
@@ -260,8 +261,10 @@ MCP 平台运行时（portal）
   占用空间（`SUM(bytes)`）。
 - **详情**：
   - 基础配置：mark（可改、唯一）、名称、描述、URL、协议、超时、启用。
-  - 凭据：槽名（创建后不可改）、目标头名、必填、说明、值（只写弹窗，只显示已设置/未设置）。保留
-    头名与 CRLF 拒绝。
+  - 凭据：注入头（target）、必填、说明、值（只写；可在新建/编辑表单里就地填，或走「设置值」弹窗）。**没有
+    管理员手填的槽名**——主键是后端生成的不透明 id `mcpc_<16 hex>`（issue #1248），界面从不显示它。编辑已有
+    凭据时，值留空表示保持原值；清空走专门的**清除值**动作。「设置值」弹窗标题用注入头（`设置凭据值：<target>`），
+    从不出现 id。保留头名与 CRLF 拒绝。
   - 工具：缓存清单（名称、描述、schema 大小、缓存时间）+ **刷新工具**按钮。
   - 连通性：上次结果 + **测试连通性**按钮。
   - 历史：该服务器的调用历史 + **清理历史**按钮。
@@ -341,7 +344,7 @@ POST   /api/admin/mcp/servers/:id/enabled
 POST   /api/admin/mcp/servers/:id/test
 POST   /api/admin/mcp/servers/:id/refresh-tools
 GET    /api/admin/mcp/servers/:id/credentials        # 只回 has_value
-PUT    /api/admin/mcp/servers/:id/credentials/:slot
+PUT    /api/admin/mcp/servers/:id/credentials/:slot   # :slot 现为不透明凭据 id（mcpc_...），issue #1248
 DELETE /api/admin/mcp/servers/:id/credentials/:slot
 GET    /api/admin/mcp/grants                         # 矩阵数据
 PUT    /api/admin/mcp/grants                         # { role_id, server_id, allowed }

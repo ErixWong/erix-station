@@ -4085,7 +4085,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 | Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/internal/mcp/servers` | `GET` | issue #1237 切片 2a-2：MCP 平台的**授权清单**。只返回容器所有者所属角色**被授权**且过启用闸（`enabled` + 每个 `required` 凭据都有值 + `last_check_ok` + `tools_cache` 非空）的服务器，形状 `{"servers":[{id,mark,name,description,tools:[{name,description,inputSchema}]}]}`，按 `mark` 排序；`tools` 按授权的 `tools` 过滤（`null` = 全部工具）。**没有 `url`、没有凭据值或槽名、没有 `missing` 列表**（`no-store`）。没有 `role_id` 的用户拿到 `{"servers":[]}` |
+| `/api/internal/mcp/servers` | `GET` | issue #1237 切片 2a-2：MCP 平台的**授权清单**。只返回容器所有者所属角色**被授权**且过启用闸（`enabled` + 每个 `required` 凭据都有值 + `last_check_ok` + `tools_cache` 非空）的服务器，形状 `{"servers":[{id,mark,name,description,tools:[{name,description,inputSchema}]}]}`，按 `mark` 排序；`tools` 按授权的 `tools` 过滤（`null` = 全部工具）。**没有 `url`、没有凭据值或凭据 id、没有 `missing` 列表**（`no-store`）。没有 `role_id` 的用户拿到 `{"servers":[]}` |
 | `/api/internal/mcp/call` | `POST` | issue #1237 切片 2a-2：MCP 平台代容器打一次远端 Streamable HTTP `tools/call`。请求体 `{"mark","tool","args"}`；授权**fail-closed**（`not_found` / `disabled` / `not_ready` / `not_granted`）⇒ `403 {"ok":false,"error":{"code":"mcp_policy_denied","reason":"…"}}`，**零上游请求**，审计 `mcp_policy_denied` `{fde, mark, tool, reason}`（**绝不记 `args`**）；成功 ⇒ `200 {"ok":true,"result":{content,isError?,structuredContent?}}`；上游失败 ⇒ `502`（`error.code` 为 `mcp_call_timeout` 时 `504`）`{"ok":false,"error":{"code","message"}}`。每次放行调用或上游失败都写一行 `mcp_call_logs`（`kind='call'`、user/role 快照、完整请求/响应文本、`no-store`） |
 
 ```jsonc
@@ -6712,8 +6712,8 @@ MCP 平台的管理台面（`docs/design/mcp-platform.md` §6 / §9）。下面�
 入口的 `requireAdmin`：非管理员会话在任何 handler 跑起来之前就得到 `403 forbidden`。错误走统一信封，由
 `McpPlatformError` 承载（`httpStatus` / `code` / `details`）：
 
-- 输入非法（mark/url/timeout/protocol/头名/槽名/凭据值、`:id` 形状不对）⇒ `400 validation_failed` + `details.field`；
-- 服务器 / 凭据槽 / 调用历史行不存在 ⇒ `404 not_found`（授权矩阵上是 `role_not_found` / `server_not_found`）；
+- 输入非法（mark/url/timeout/protocol/头名/凭据 id/凭据值、`:id` 形状不对）⇒ `400 validation_failed` + `details.field`；
+- 服务器 / 凭据 id / 调用历史行不存在 ⇒ `404 not_found`（授权矩阵上是 `role_not_found` / `server_not_found`）；
 - `mark` 已被占用 ⇒ `409 mark_taken`；启用闸不满足 ⇒ `409 mcp_not_ready`（见下）。
 
 `:id` 路径参数必须是 UUID（`decodeMcpPlatformId`）：形状不对就是 `400 validation_failed`
@@ -6724,26 +6724,29 @@ MCP 平台的管理台面（`docs/design/mcp-platform.md` §6 / §9）。下面�
 `protocol` 取 `auto` / `2025-11-25` / `2026-07-28`；凭据 `target` 必须是合法 HTTP token（不得含 CR/LF 或控制字符），
 且不得与传输层自管头（`Host`、`Content-Length`、`Content-Type`、`Accept`、`Transfer-Encoding`、`Connection`、
 `Mcp-Session-Id`、`Mcp-Protocol-Version`、`Mcp-Method`、`Mcp-Name`）大小写不敏感地撞名；同一台服务器上同一个
-`target` 也不得声明两次（大小写不敏感）。槽名 1..64 字符，**或**匹配 mark 字符集**或**匹配
-`^[A-Za-z_][A-Za-z0-9_]*$`。`name` 非空（≤200），`description` 非空（≤500）。
+`target` 也不得声明两次（大小写不敏感）。凭据标识由**后端生成**（`mcpc_<16 位小写 hex>`，总长 21）且**不透明**——
+管理员不再手填槽名，面向用户的地方也没有槽名（issue #1248）。凭据 `id`（请求体或 `:slot` 路径参数）必须匹配
+`^[A-Za-z0-9_-]{1,64}$`，形状不对 ⇒ `400 validation_failed`（路径侧报 `details.field='slot'`）。凭据 `value`
+是不含 CR/LF 的非空字符串、上限 4096 字符（空串同样被拒——清空走删除动词）。服务器 `name` 非空（≤200），
+`description` 非空（≤500）。
 
 **凭据只写不读红线（设计契约 §11.3）**：本面的任何响应都不回凭据值——凭据列表只给 `has_value`，
-而且 `SELECT` 里**根本不读** `value_plain` 列。凭据写入的审计 `details` 就 `{slot, set}` 两个键——不含值、不含长度、
-不含哈希。
+而且 `SELECT` 里**根本不读** `value_plain` 列。凭据写入的审计 `details` 就 `{slot, set}` 两个键，`slot` 是凭据 **id**——
+不含值、不含长度、不含哈希、也不含槽名。
 
 | Method + path | 请求 | 响应 |
 |---|---|---|
 | `GET /api/admin/mcp/servers` | — | `200 {"items":[...]}`；每行含 `id/mark/name/description/url/protocol/timeout_ms/enabled/last_check_at/last_check_ok/last_error_code/tools_cache_at/updated_at/created_at`，外加 `tool_count`（`tools_cache` 数组长度）、`granted_role_count` 与 `history_bytes`（按 `server_id` 聚合的 `COALESCE(SUM(mcp_call_logs.bytes),0)`）。不含凭据值 |
-| `POST /api/admin/mcp/servers` | `{"mark","name","description","url","protocol?","timeout_ms?","credentials?":[{"name","target","required?","description?"}]}` | `201` + 新建服务器详情。`enabled` 恒为 `false`。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_created`（details 只记 `mark`、`name`、`url_host`（只到主机名，绝不记 userinfo/查询串）与 `credential_slots`（只有槽名）） |
-| `GET /api/admin/mcp/servers/:id` | — | `200` 服务器详情：列表字段 + `credentials:[{name,target,required,description,has_value,updated_at}]`（**只有声明与 `has_value`**）+ `tools`（缓存的 `tools_cache` 清单：`name`/`description`/`inputSchema`，issue #1237 切片 4 为管理台展示工具清单而下发；未缓存时为 `[]`）。不存在 ⇒ `404 not_found` |
-| `PUT /api/admin/mcp/servers/:id` | `{"mark","name","description","url","protocol","timeout_ms","credentials"}` 的任意子集 | `200` + 更新后的服务器详情。凭据声明按 `name` 对齐：已有槽更新 `target`/`required`/`description`，新槽插入（值 `NULL`），列表里消失的槽连同其值一起删除。**配置失效**：`url`/`protocol`/`timeout_ms` 或任一凭据声明变化 ⇒ `last_check_ok` 复位 `false`、`tools_cache` 置 `[]`、`tools_cache_at` 置 `NULL`（只改 `name`/`description`/`mark` **不**重置闸）。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_updated`，`changed` 是变化字段的**名字**列表 |
+| `POST /api/admin/mcp/servers` | `{"mark","name","description","url","protocol?","timeout_ms?","credentials?":[{"target","required?","description?","value?"}]}` | `201` + 新建服务器详情。`enabled` 恒为 `false`。凭据 id 由**后端生成**（`mcpc_<16hex>`）——请求里没有 `id`（带了也忽略）。`value` 只写且可选：非空字符串就写入，`null` ⇒ `400 validation_failed`（`details.field='credentials.value'`）。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_created`（details 只记 `mark`、`name`、`url_host`（只到主机名，绝不记 userinfo/查询串）与 `credential_slots`（生成的 **id**）），并为每个写了 `value` 的凭据额外记一条 `admin.mcp_credential_set` `{slot, set:true}` |
+| `GET /api/admin/mcp/servers/:id` | — | `200` 服务器详情：列表字段 + `credentials:[{id,target,required,description,has_value,updated_at}]`（**只有声明与 `has_value`**——`id` 是不透明的生成凭据 id；没有槽名，也绝不有值）+ `tools`（缓存的 `tools_cache` 清单：`name`/`description`/`inputSchema`，issue #1237 切片 4 为管理台展示工具清单而下发；未缓存时为 `[]`）。不存在 ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id` | `{"mark","name","description","url","protocol","timeout_ms","credentials"}` 的任意子集；`credentials` 每项是 `{"id?","target","required?","description?","value?"}` | `200` + 更新后的服务器详情。凭据声明按 `id` 对齐：已有凭据**必须**带上属于本服务器的某个凭据 `id`（不存在或不属于本服务器的 `id` ⇒ `400 validation_failed`，`details.field='credentials.id'`），**无** `id` 的项当作新增凭据插入（id 由后端生成），列表里没出现的现有凭据连同其值一起删除。`value` **只写**：省略 = 保持原值，`null` ⇒ `400 validation_failed`（`details.field='credentials.value'`），非空字符串则写入（空串同样被拒——清空走 `DELETE …/credentials/:slot`）。**配置失效**：`url`/`protocol`/`timeout_ms` 或任一凭据变化——声明变化**或**写了 `value`——⇒ `last_check_ok` 复位 `false`、`tools_cache` 置 `[]`、`tools_cache_at` 置 `NULL`，并 `config_version + 1`（只改 `name`/`description`/`mark` **不**重置闸）。这里每写一个值也额外记一条 `admin.mcp_credential_set` `{slot, set:true}`。`mark` 撞名 ⇒ `409 mark_taken`。审计 `admin.mcp_server_updated`，`changed` 是变化字段的**名字**列表 |
 | `DELETE /api/admin/mcp/servers/:id` | — | `200 {"id","mark","deleted":true}`。凭据与授权级联删；`mcp_call_logs` 行保留（无外键——历史靠快照仍可读）。审计 `admin.mcp_server_deleted` |
 | `POST /api/admin/mcp/servers/:id/enabled` | `{"enabled": true|false}` | `200` + 服务器详情。**启用闸**：启用要求所有 `required` 凭据槽都有值、`last_check_ok === true` **且** `tools_cache` 非空；任一不满足 ⇒ `409 mcp_not_ready`，`details.reasons` 是 `["missing_credentials","not_tested","tools_not_refreshed"]` 的子集。停用总是允许。审计 `admin.mcp_server_enabled` / `admin.mcp_server_disabled` |
 | `POST /api/admin/mcp/servers/:id/test` | — | `200 {"ok":true,"latencyMs":N,"toolCount":N}` 或 `200 {"ok":false,"latencyMs":N,"toolCount":0,"errorCode":"…"}`。**10 秒 deadline**（`CHECK_TIMEOUT_MS`）连接并跑一次 `tools/list`；写 `last_check_at`/`last_check_ok`/`last_error_code`、一条 `mcp_call_logs`（`kind='test'`，完整请求/响应原文，`bytes` = 两段 UTF-8 字节和）与审计 `admin.mcp_server_tested` `{server_id, mark, ok, error_code?}`。上游失败**不是** 500——只有服务器不存在才 `404 not_found` |
 | `POST /api/admin/mcp/servers/:id/refresh-tools` | — | `200 {"ok":true,"tools":[…],"count":N}` 或 `200 {"ok":false,"tools":[],"count":0,"errorCode":"…"}`。同样 10 秒 deadline 跑 `tools/list` 并归一化（`name` 非空、`description` 截到 1000 字符、`inputSchema` 保底为对象、上限 500 个）；成功写 `tools_cache` + `tools_cache_at`（**不动** `last_check_ok`），总是写一条 `mcp_call_logs`（`kind='tools_list'`）与审计 `admin.mcp_tools_refreshed` `{server_id, mark, tool_count}` |
-| `GET /api/admin/mcp/servers/:id/credentials` | — | `200 {"items":[{"name","target","required","description","has_value","updated_at"}]}`——**绝不含** `value_plain`。服务器不存在 ⇒ `404 not_found` |
-| `PUT /api/admin/mcp/servers/:id/credentials/:slot` | `{"value": "<1..4096 个字符>"}` | `200 {"slot","set":true}`（不含值）。`value` 为空或超长 ⇒ `400 validation_failed`（`details.field='value'`；清空用删除动词表达，不用空串）；槽不存在 ⇒ `404 not_found`。写值会重置闸。审计 `admin.mcp_credential_set`，details `{slot, set:true}` |
-| `DELETE /api/admin/mcp/servers/:id/credentials/:slot` | — | `200 {"slot","set":false}`；把 `value_plain` 置 `NULL` 并重置闸。审计 `admin.mcp_credential_cleared`，details `{slot, set:false}` |
+| `GET /api/admin/mcp/servers/:id/credentials` | — | `200 {"items":[{"id","target","required","description","has_value","updated_at"}]}`（`id` = 不透明的生成凭据 id）——**绝不含** `value_plain`。服务器不存在 ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id/credentials/:slot` | `{"value": "<1..4096 个字符>"}` | `200 {"slot","set":true}`（不含值）。`:slot` 现在是**不透明的凭据 id**（`^[A-Za-z0-9_-]{1,64}$`；形状不对 ⇒ `400 validation_failed`，`details.field='slot'`），响应把同一 id 作为 `slot` 返给调用方。`value` 为空或超长 ⇒ `400 validation_failed`（`details.field='value'`；清空用删除动词表达，不用空串）；凭据 id 不存在 ⇒ `404 not_found`。写值会重置闸并 `config_version + 1`。审计 `admin.mcp_credential_set`，details `{slot, set:true}`（`slot` = 凭据 id） |
+| `DELETE /api/admin/mcp/servers/:id/credentials/:slot` | — | `200 {"slot","set":false}`（`slot` = 凭据 id）；把 `value_plain` 置 `NULL`，重置闸并 `config_version + 1`。审计 `admin.mcp_credential_cleared`，details `{slot, set:false}` |
 | `GET /api/admin/mcp/grants` | — | `200 {"roles":[{id,name,display_name,is_admin}],"servers":[{id,mark,name,enabled}],"grants":[{role_id,server_id,tools}]}`——授权矩阵数据。`tools: null` 表示「该服务器当前与未来的全部工具」（设计契约 §4） |
 | `PUT /api/admin/mcp/grants` | `{"role_id","server_id","allowed"}` | `200 {"role_id","server_id","allowed"}`。`allowed: true` ⇒ 插入（`tools = NULL`，`ON CONFLICT DO NOTHING`）；`false` ⇒ 删行。`allowed` 非布尔 ⇒ `400 validation_failed`；角色不存在 ⇒ `404 role_not_found`；服务器不存在 ⇒ `404 server_not_found`。审计 `admin.mcp_grant_updated`，details `{role_id, server_id, allowed}` |
 | `GET /api/admin/mcp/logs` | 查询串 `server`、`role`、`user`、`kind`、`outcome`、`before`、`limit` | `200 {"items":[...],"limit":N}`。`limit` 默认 50、上限 200。行含 `id/server_id/server_mark/role_id/role_name/user_id/user_login/kind/tool/outcome/error_code/duration_ms/bytes/created_at`，**不含 `request`/`response` 全文**。按 `created_at DESC, id DESC` 排序；`before` 是 `created_at` 游标（ISO 或任何可解析时间串）。`kind`/`outcome` 不在枚举内或 `before` 不可解析 ⇒ `400 validation_failed` |
