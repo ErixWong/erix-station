@@ -28,6 +28,10 @@ export const en = {
     paginationPageSize: 'Rows per page',
     paginationPageSizeOption: '{size} per page',
     paginationSummary: '{total} total · page {page} of {totalPages}',
+    // issue #1240：窄档分页摘要（带对象名）
+    paginationSummaryCompact: '{object}: {total} total · page {page} of {totalPages}',
+    // 会话对象名（窄档分页摘要用）
+    paginationObjectSessions: 'Sessions',
     // issue #332：`platformAdminHint` / `goToAdmin` 与 zh-CN 同步删除（无工位平台管理员已被路由守卫
     // 送去管理台，这两句在工作台上不可达；键集对齐由 localeParity.spec + `satisfies MessageSchema` 钉）。
   },

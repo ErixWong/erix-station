@@ -39,6 +39,10 @@ export const zhCN = {
     paginationPageSize: '每页条数',
     paginationPageSizeOption: '每页 {size} 条',
     paginationSummary: '共 {total} 条 · 第 {page} / {totalPages} 页',
+    // issue #1240：窄档分页摘要（带对象名，如「会话 共 N 条 · 第 X / Y 页」）
+    paginationSummaryCompact: '{object} 共 {total} 条 · 第 {page} / {totalPages} 页',
+    // 会话对象名（窄档分页摘要用；侧栏会话条 / 管理台会话条共用）
+    paginationObjectSessions: '会话',
     // issue #332：`platformAdminHint` / `goToAdmin` 两句已删——无工位的平台管理员被路由守卫
     // 直接送进管理台，上两句在工作台上永久不可达（不留「以防万一」的死文案）。en.ts 同步删。
   },

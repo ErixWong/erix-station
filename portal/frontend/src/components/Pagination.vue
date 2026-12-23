@@ -27,9 +27,14 @@ const props = withDefaults(defineProps<{
   total_pages: number;
   pageSizeOptions?: number[];
   loading?: boolean;
+  // issue #1240 窄档：不渲染「每页 N 条」下拉，摘要文案写对象名（如「会话」）；缺省宽档（管理台表格行为逐字不变）。
+  compact?: boolean;
+  objectLabel?: string;
 }>(), {
   pageSizeOptions: () => [10, 20, 50, 100],
   loading: false,
+  compact: false,
+  objectLabel: '',
 });
 
 const emit = defineEmits<{
@@ -98,6 +103,15 @@ const sizeOptions = computed<number[]>(() => {
 const prevDisabled = computed(() => props.loading || current.value <= 1);
 const nextDisabled = computed(() => props.loading || lastPage.value < 1 || current.value >= lastPage.value);
 
+/** 摘要文本：宽档用通用文案；窄档带对象名（issue #1240：`会话 共 N 条 · 第 X / Y 页`）。 */
+const summaryText = computed(() => {
+  const params = { total: props.total, page: current.value, totalPages: lastPage.value };
+  if (props.compact) {
+    return t('common.paginationSummaryCompact', { ...params, object: props.objectLabel });
+  }
+  return t('common.paginationSummary', params);
+});
+
 function goTo(requested: number) {
   if (props.loading) return;
   if (!Number.isFinite(requested) || requested < 1) return;
@@ -124,10 +138,10 @@ function onSizeChange(event: Event) {
     class="flex flex-wrap items-center gap-3 px-2 py-2 text-xs"
   >
     <span data-test="pagination-summary" class="muted">
-      {{ t('common.paginationSummary', { total: props.total, page: current, totalPages: lastPage }) }}
+      {{ summaryText }}
     </span>
 
-    <label class="flex items-center gap-1">
+    <label v-if="!props.compact" class="flex items-center gap-1">
       <span class="sr-only">{{ t('common.paginationPageSize') }}</span>
       <select
         data-test="pagination-size"
