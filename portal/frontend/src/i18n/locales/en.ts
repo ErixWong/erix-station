@@ -28,6 +28,10 @@ export const en = {
     paginationPageSize: 'Rows per page',
     paginationPageSizeOption: '{size} per page',
     paginationSummary: '{total} total · page {page} of {totalPages}',
+    // issue #1240：窄档分页摘要（带对象名）
+    paginationSummaryCompact: '{object}: {total} total · page {page} of {totalPages}',
+    // 会话对象名（窄档分页摘要用）
+    paginationObjectSessions: 'Sessions',
     // issue #332：`platformAdminHint` / `goToAdmin` 与 zh-CN 同步删除（无工位平台管理员已被路由守卫
     // 送去管理台，这两句在工作台上不可达；键集对齐由 localeParity.spec + `satisfies MessageSchema` 钉）。
   },
@@ -261,8 +265,8 @@ export const en = {
     browse: 'Browse sessions',
     browseTitle: 'Browse sessions (Ctrl/⌘+K)',
     noSessions: 'No sessions',
-    // issue #1213 pagination slice 3: sidebar session list continues with `next_cursor` (LoadMore label)
-    loadMoreSessions: 'Load more sessions',
+    // issue #1240：目录数 > 100 时下拉旁的一行提示
+    dirsOverflowHint: '{total} directories · showing first 100',
     // issue #107：inline rename entry（pencil button title/aria-label + edit input placeholder；#112 SVG icon）
     rename: 'Rename session',
     renamePlaceholder: 'Session name',

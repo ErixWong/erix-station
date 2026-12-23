@@ -49,9 +49,8 @@ const usersLoading = ref(false);
 // ── 左栏上：会话清单 ──
 const sessions = ref<SeatSession[]>([]);
 const sessionsLoading = ref(false);
-/** 页码式分页状态（#1213）：1-based 当前页 / 每页条数 / 后端给的 total 与 total_pages。 */
+/** 页码式分页状态（#1213；#1240 改窄档后每页条数固定为 SESSION_PAGE_SIZE_DEFAULT，不再从 UI 改）：1-based 当前页 + 后端给的 total / total_pages。 */
 const sessionsPage = ref(1);
-const sessionsPageSize = ref(SESSION_PAGE_SIZE_DEFAULT);
 const sessionsTotal = ref(0);
 const sessionsTotalPages = ref(0);
 /** 会话列表请求代次：过期响应（翻页/改筛选交错）直接丢弃。 */
@@ -162,7 +161,7 @@ async function reloadSessions(): Promise<void> {
   if (!selectedFde.value) return;
   const seq = ++sessionsSeq;
   const wantPage = sessionsPage.value;
-  const wantSize = sessionsPageSize.value;
+  const wantSize = SESSION_PAGE_SIZE_DEFAULT; // #1240 窄档：每页条数固定，不再从 UI 改
   sessionsLoading.value = true;
   sessionsError.value = '';
   try {
@@ -181,11 +180,9 @@ async function reloadSessions(): Promise<void> {
       ? Number(p.total) : items.length;
     sessionsPage.value = Number.isFinite(Number(p.page)) && Number(p.page) >= 1
       ? Number(p.page) : wantPage;
-    sessionsPageSize.value = Number.isFinite(Number(p.page_size)) && Number(p.page_size) >= 1
-      ? Number(p.page_size) : wantSize;
     sessionsTotal.value = safeTotal;
     sessionsTotalPages.value = Number.isFinite(Number(p.total_pages))
-      ? Number(p.total_pages) : Math.ceil(safeTotal / sessionsPageSize.value);
+      ? Number(p.total_pages) : Math.ceil(safeTotal / SESSION_PAGE_SIZE_DEFAULT);
   } catch (e) {
     if (seq !== sessionsSeq) return;
     sessionsError.value = e instanceof Error ? e.message : String(e);
@@ -200,17 +197,10 @@ function resetSessionsAndReload(): void {
   void reloadSessions();
 }
 
-/** 翻页：带当前筛选重取该页。 */
+/** 翻页：带当前筛选重取该页（#1240 窄档后无「切每页条数」入口，`update:page` 是唯一翻页来源）。 */
 function onSessionsPageChange(next: number): void {
-  if (next === sessionsPage.value) return; // 吞掉切条数配对的 `update:page`(1)
+  if (next === sessionsPage.value) return; // 点当前页不重复发请求
   sessionsPage.value = next;
-  void reloadSessions();
-}
-
-/** 切每页条数：页码归 1。 */
-function onSessionsPageSizeChange(next: number): void {
-  sessionsPageSize.value = next;
-  sessionsPage.value = 1;
   void reloadSessions();
 }
 
@@ -717,17 +707,20 @@ watch(includeArchived, () => {
             </button>
             <!-- 页码条（#1213）：`total > 0` 才显示；越界页（items 空而 total 真）也保留页码条。 -->
           </div>
+          <!-- 页码条（#1213；#1240 改窄档）：`total > 0` 才显示；不渲染「每页 N 条」下拉
+               （`pagination-size` 不出现）、固定每页 SESSION_PAGE_SIZE_DEFAULT(=10)、摘要带「会话」。 -->
           <Pagination
             v-if="selectedFde && sessionsTotal > 0"
             :page="sessionsPage"
-            :page_size="sessionsPageSize"
+            :page_size="SESSION_PAGE_SIZE_DEFAULT"
             :total="sessionsTotal"
             :total_pages="sessionsTotalPages"
             :loading="sessionsLoading"
+            compact
+            :object-label="t('common.paginationObjectSessions')"
             data-test="sessions-pagination"
             class="shrink-0 border-t border-black/10"
             @update:page="onSessionsPageChange"
-            @update:page-size="onSessionsPageSizeChange"
           />
         </section>
 

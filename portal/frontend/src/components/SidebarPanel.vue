@@ -29,7 +29,7 @@ import NewDirectoryModal from './NewDirectoryModal.vue';
 import { listenerItemsForProject } from '../lib/previewPorts';
 import PreviewPortsPanel from './PreviewPortsPanel.vue';
 import SessionPickerModal from './SessionPickerModal.vue';
-import LoadMore from './LoadMore.vue';
+import Pagination from './Pagination.vue';
 import { usePreviewPorts } from '../composables/usePreviewPorts';
 
 // issue #101 P2：用户可见文案走 i18n（sidebar.* / common.*；代码注释保持中文原文）。
@@ -499,15 +499,19 @@ function messageCountSuffix(s: Session): string {
             </template>
           </template>
         </div>
-        <!-- issue #1213 分页切片 3：侧栏会话列表游标续页（`/api/sessions` 仍是 cursor 式，
-             带 `next_cursor` 追加；切目录/刷新时游标重置）。 -->
-        <LoadMore
-          data-test="sidebar-load-more"
-          class="w-full px-2.5"
-          :has-more="store.sessionsNextCursor !== null"
-          :loading="store.sessionsLoadingMore"
-          :label="t('sidebar.loadMoreSessions')"
-          @load-more="store.loadMoreSessions()"
+        <!-- issue #1240：侧栏会话列表下方唯一的页码条（窄档：无页长下拉、摘要带「会话」；
+             固定每页 10 条；切目录/新建会话/刷新时 store 页码归 1）。原「加载更多会话」已撤。 -->
+        <Pagination
+          v-if="store.dirCwd && store.sessionsTotalPages > 1"
+          data-test="sessions-pagination"
+          class="shrink-0"
+          compact
+          :page="store.sessionsPage"
+          :page_size="store.SESSIONS_PAGE_SIZE"
+          :total="store.sessionsTotal"
+          :total_pages="store.sessionsTotalPages"
+          :object-label="t('common.paginationObjectSessions')"
+          @update:page="store.setSessionsPage"
         />
       </div>
     </div>

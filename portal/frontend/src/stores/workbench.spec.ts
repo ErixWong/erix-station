@@ -135,17 +135,20 @@ describe('workbench store（P5 目录即项目）', () => {
   // 新行为的守门人在 lib/workbenchGate.spec.ts（判据）+ views/SeatlessAdminGate.spec.ts（不挂载/不发请求）。
 
   it('createSession：POST /api/sessions 请求体为 {cwd}（project_id 已退役）', async () => {
-    mockFetch(dirsAwareHandler({}));
+    // issue #1240：建会话改为「POST 成功后重取第 1 页」，列表由服务端返回（新会话是最新一条，天然在首位），
+    // 不再前端 unshift。故桩把新会话放进 page=1 响应里，验证的是「新会话经响应进入列表」。
+    mockFetch(dirsAwareHandler({ '~/projects/demo': [{ id: 's-new', title: '新会话', cwd: '~/projects/demo' }] }));
     const store = useWorkbenchStore();
     await store.initWorkspace();
     const s = await store.createSession();
     expect(s?.id).toBe('s-new');
     expect(lastSessionPostBody).toEqual({ cwd: '~/projects/demo' });
-    expect(store.sessions[0]?.id).toBe('s-new'); // 列表置顶
+    expect(store.sessions[0]?.id).toBe('s-new'); // 重取第 1 页后新会话在列表首位（来自响应，非 unshift）
   });
 
   it('createDir：非法名本地校验不发请求；合法名以该 cwd 建会话（服务端 mkdir），切目录并置顶', async () => {
-    mockFetch(dirsAwareHandler({}));
+    // issue #1240：createDir 也改为「POST 成功后切到新目录并重取第 1 页」，新会话由服务端返回进入列表（不再 unshift）。
+    mockFetch(dirsAwareHandler({ '~/projects/my-app': [{ id: 's-new', cwd: '~/projects/my-app' }] }));
     const store = useWorkbenchStore();
     await store.initWorkspace();
 
@@ -158,7 +161,7 @@ describe('workbench store（P5 目录即项目）', () => {
     expect(lastSessionPostBody).toEqual({ cwd: '~/projects/my-app' });
     expect(store.dirCwd).toBe('~/projects/my-app');
     expect(store.dirs.some((d) => d.cwd === '~/projects/my-app')).toBe(true);
-    expect(store.sessions[0]?.id).toBe('s-new'); // 新会话置顶，视图可打开
+    expect(store.sessions[0]?.id).toBe('s-new'); // 重取新目录第 1 页后新会话在列表首位（来自响应，非 unshift）
     expect(store.noDir).toBe(false);
   });
 
@@ -3520,116 +3523,216 @@ describe('copilot 最终验收 ①：未知身份只有一个判据，`unknown` 
 });
 
 // ---------------------------------------------------------------------------
-// issue #1213 分页切片三：侧栏会话列表 `next_cursor` 续页（loadMoreSessions）
+// issue #1240：侧栏会话列表改页码式（固定 10 条 + exclude_macro=1 + 服务端分页）
 // ---------------------------------------------------------------------------
-describe('workbench store · issue #1213 会话列表游标续页', () => {
+describe('workbench store · issue #1240 会话列表页码式分页', () => {
   const S1 = { id: 's1', title: '一', cwd: '~/projects/demo' };
   const S2 = { id: 's2', title: '二', cwd: '~/projects/demo' };
   const S3 = { id: 's3', title: '三', cwd: '~/projects/demo' };
 
-  it('loadMoreSessions：带 cursor 请求并**追加**（不替换）；next_cursor=null 后返回 no-op', async () => {
+  it('loadSessions 发的 URL 含 page=1&page_size=10&exclude_macro=1；pagination 落到 store 状态', async () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
       if (url.startsWith('/api/dirs')) {
-        return { status: 200, body: { items: [DIR_A, DIR_B], pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 } } };
+        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
-      if (url.includes('cursor=')) return { status: 200, body: { items: [S3], next_cursor: null } };
-      return { status: 200, body: { items: [S1, S2], next_cursor: 'cur-1' } };
+      return {
+        status: 200,
+        body: { items: [S1, S2], pagination: { page: 1, page_size: 10, total: 23, total_pages: 3 } },
+      };
     });
     const store = useWorkbenchStore();
     await store.initWorkspace();
-    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2']);
-    expect(store.sessionsNextCursor).toBe('cur-1');
-
-    await store.loadMoreSessions();
     const sessionCalls = calls.filter((u) => u.startsWith('/api/sessions'));
-    expect(sessionCalls).toHaveLength(2);
-    const more = new URL(sessionCalls[1]!, 'http://x');
-    expect(more.searchParams.get('cursor')).toBe('cur-1');
-    expect(more.searchParams.get('cwd')).toBe('~/projects/demo');
-    // 追加而不是替换（append 改 replace 就会在这里红）。
-    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
-    expect(store.sessionsNextCursor).toBeNull();
-    expect(store.sessionsLoadingMore).toBe(false);
-
-    // 到底后再点「加载更多」：不发请求（也不会去改列表）。
-    await store.loadMoreSessions();
-    expect(calls.filter((u) => u.startsWith('/api/sessions'))).toHaveLength(2);
-    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
+    expect(sessionCalls).toHaveLength(1);
+    const url = new URL(sessionCalls[0]!, 'http://x');
+    expect(url.searchParams.get('cwd')).toBe('~/projects/demo');
+    expect(url.searchParams.get('page')).toBe('1');
+    expect(url.searchParams.get('page_size')).toBe('10');
+    expect(url.searchParams.get('exclude_macro')).toBe('1');
+    expect(store.sessionsPage).toBe(1);
+    expect(store.sessionsTotal).toBe(23);
+    expect(store.sessionsTotalPages).toBe(3);
   });
 
-  it('续页按 id 去重：后端重复返回已有条目不会在列表里出现两遍', async () => {
-    mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) {
-        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 } } };
-      }
-      if (url.includes('cursor=')) return { status: 200, body: { items: [S2, S3], next_cursor: null } };
-      return { status: 200, body: { items: [S1, S2], next_cursor: 'cur-1' } };
-    });
-    const store = useWorkbenchStore();
-    await store.initWorkspace();
-    await store.loadMoreSessions();
-    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
-  });
-
-  it('切目录 / 刷新（loadSessions 首屏路径）把游标归零', async () => {
+  it('setSessionsPage(2) ⇒ 发 page=2 并替换列表；同页不重发', async () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
       if (url.startsWith('/api/dirs')) {
-        return { status: 200, body: { items: [DIR_A, DIR_B], pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 } } };
+        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
-      const cwd = new URL(url, 'http://x').searchParams.get('cwd') ?? '';
-      if (cwd === '~/projects/other') return { status: 200, body: { items: [], next_cursor: null } };
-      return { status: 200, body: { items: [S1], next_cursor: 'cur-1' } };
+      const page = new URL(url, 'http://x').searchParams.get('page');
+      if (page === '2') return { status: 200, body: { items: [S3], pagination: { page: 2, page_size: 10, total: 12, total_pages: 2 } } };
+      return { status: 200, body: { items: [S1, S2], pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 } } };
     });
     const store = useWorkbenchStore();
     await store.initWorkspace();
-    expect(store.sessionsNextCursor).toBe('cur-1');
-
-    await store.selectDir('~/projects/other');
-    expect(store.sessionsNextCursor).toBeNull(); // 切目录 ⇒ 游标归零（旧 cwd 的游标不得留给新 cwd）
-    expect(store.sessions).toEqual([]);
-
-    // 刷新（首屏重拉）同样归零：把另一个 cwd 的游标带回来。
-    await store.selectDir('~/projects/demo');
-    expect(store.sessionsNextCursor).toBe('cur-1');
-    await store.loadSessions();
-    const last = calls.filter((u) => u.startsWith('/api/sessions')).pop()!;
-    expect(new URL(last, 'http://x').searchParams.get('cursor')).toBeNull(); // 首屏请求不带 cursor
-    expect(store.sessions.map((s) => s.id)).toEqual(['s1']); // 列表被替换（不是追加）
+    await store.setSessionsPage(2);
+    expect(store.sessionsPage).toBe(2);
+    expect(store.sessions.map((s) => s.id)).toEqual(['s3']);
+    const count = calls.filter((u) => u.startsWith('/api/sessions')).length;
+    await store.setSessionsPage(2); // 同页不重发
+    expect(calls.filter((u) => u.startsWith('/api/sessions')).length).toBe(count);
   });
 
-  it('续页失败：保留已加载列表 + 游标不变（再点一次就是同一个游标的重新尝试）', async () => {
-    let failMore = true;
-    mockFetch((url) => {
+  it('切目录 / 新建会话 ⇒ 页码归 1 再取', async () => {
+    const calls: string[] = [];
+    mockFetch((url, init) => {
+      calls.push(url);
       if (url.startsWith('/api/dirs')) {
-        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 } } };
+        return { status: 200, body: { items: [DIR_A, DIR_B], pagination: { page: 1, page_size: 100, total: 2, total_pages: 1 } } };
       }
-      if (url.includes('cursor=')) {
-        if (failMore) return { status: 500, body: { error: { code: 'x', message: '续页炸了' } } };
-        return { status: 200, body: { items: [S3], next_cursor: null } };
+      if (url.startsWith('/api/sessions') && init?.method === 'POST') {
+        return { status: 200, body: { session: { id: 's-new', cwd: '~/projects/other' } } };
       }
-      return { status: 200, body: { items: [S1, S2], next_cursor: 'cur-1' } };
+      const page = new URL(url, 'http://x').searchParams.get('page');
+      return {
+        status: 200,
+        body: page === '2'
+          ? { items: [S3], pagination: { page: 2, page_size: 10, total: 12, total_pages: 2 } }
+          : { items: [S1], pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 } },
+      };
     });
     const store = useWorkbenchStore();
     await store.initWorkspace();
+    await store.setSessionsPage(2);
+    expect(store.sessionsPage).toBe(2);
 
-    await store.loadMoreSessions();
-    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2']); // 旧列表保留
-    expect(store.sessionsNextCursor).toBe('cur-1'); // 游标不变
-    expect(store.sessionsLoadingMore).toBe(false); // loading 已收（可重试）
+    // 切目录 ⇒ page 归 1
+    await store.selectDir('~/projects/other');
+    expect(store.sessionsPage).toBe(1);
+    const afterSelect = new URL(calls.filter((u) => u.startsWith('/api/sessions')).pop()!, 'http://x');
+    expect(afterSelect.searchParams.get('page')).toBe('1');
 
-    failMore = false;
-    await store.loadMoreSessions(); // 重试 = 同一个游标
-    const retryUrl = new URL(
-      vi.mocked(fetch).mock.calls.filter(([u]) => String(u).includes('cursor=')).pop()![0] as string,
-      'http://x',
-    );
-    expect(retryUrl.searchParams.get('cursor')).toBe('cur-1');
+    // 新建会话 ⇒ page 归 1
+    await store.setSessionsPage(2);
+    expect(store.sessionsPage).toBe(2);
+    await store.createSession();
+    expect(store.sessionsPage).toBe(1);
+  });
+
+  it('翻页失败 ⇒ 页码回滚到请求前的页、列表不变、错误照旧上抛', async () => {
+    const calls: string[] = [];
+    mockFetch((url) => {
+      calls.push(url);
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
+      }
+      const page = new URL(url, 'http://x').searchParams.get('page');
+      if (page === '2') return { status: 500, body: { error: { code: 'internal', message: 'boom' } } };
+      return { status: 200, body: { items: [S1, S2], pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 } } };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+    expect(store.sessionsPage).toBe(1);
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2']);
+    await expect(store.setSessionsPage(2)).rejects.toBeDefined(); // 错误照旧上抛
+    expect(store.sessionsPage).toBe(1); // 失败回滚：页码不停在第 2 页
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2']); // 列表仍是第 1 页内容
+    expect(calls.filter((u) => new URL(u, 'http://x').searchParams.get('page') === '2')).toHaveLength(1);
+  });
+
+  it('越界页夹回 ⇒ 重取夹回后的第 1 页一次、sessionsPage 落回 1', async () => {
+    const calls: string[] = [];
+    mockFetch((url) => {
+      calls.push(url);
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
+      }
+      const page = new URL(url, 'http://x').searchParams.get('page');
+      // 数据已缩到 1 页：服务端回 total=3/total_pages=1 并原样回显请求页（page=2 越界）
+      return {
+        status: 200,
+        body: {
+          items: page === '1' ? [S1, S2, S3] : [],
+          pagination: { page: Number(page), page_size: 10, total: 3, total_pages: 1 },
+        },
+      };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+    await store.setSessionsPage(2); // page=2 越界（2>1）⇒ 夹回重取 page=1
+    expect(store.sessionsPage).toBe(1);
     expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2', 's3']);
-    expect(store.sessionsNextCursor).toBeNull();
+    const sessionPages = calls.filter((u) => u.startsWith('/api/sessions')).map((u) => new URL(u, 'http://x').searchParams.get('page'));
+    expect(sessionPages).toEqual(['1', '2', '1']); // 越界后只重取一发 page=1，不递归
+  });
+
+  it('数据全删空（total_pages=0）⇒ sessionsPage 归 1（分页条会隐藏）且不重复发', async () => {
+    const calls: string[] = [];
+    mockFetch((url) => {
+      calls.push(url);
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
+      }
+      const page = new URL(url, 'http://x').searchParams.get('page');
+      if (page === '1') return { status: 200, body: { items: [S1, S2], pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 } } };
+      // 请求第 2 页时数据已被删空：total=0/total_pages=0
+      return { status: 200, body: { items: [], pagination: { page: 2, page_size: 10, total: 0, total_pages: 0 } } };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+    await store.setSessionsPage(2);
+    expect(store.sessionsPage).toBe(1); // 而非停在 2
+    expect(store.sessions).toEqual([]);
+    const sessionPages = calls.filter((u) => u.startsWith('/api/sessions')).map((u) => new URL(u, 'http://x').searchParams.get('page'));
+    expect(sessionPages).toEqual(['1', '2']); // total_pages=0 不触发重取
+  });
+
+  it('createSession 在第 2 页 ⇒ 建完重取 page=1、sessionsPage 归 1、列表来自响应（不 unshift）', async () => {
+    const calls: string[] = [];
+    mockFetch((url, init) => {
+      calls.push(url);
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A, DIR_B], pagination: { page: 1, page_size: 100, total: 2, total_pages: 1 } } };
+      }
+      if (url.startsWith('/api/sessions') && init?.method === 'POST') {
+        return { status: 200, body: { session: { id: 's-new', cwd: '~/projects/demo' } } };
+      }
+      const page = new URL(url, 'http://x').searchParams.get('page');
+      // 第 2 页给 S3；第 1 页（建会话后重取）给 S1,S2 —— 列表必须换成这一批，而非把 s-new unshift 到 S3 前
+      if (page === '2') return { status: 200, body: { items: [S3], pagination: { page: 2, page_size: 10, total: 12, total_pages: 2 } } };
+      return { status: 200, body: { items: [S1, S2], pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 } } };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+    await store.setSessionsPage(2);
+    expect(store.sessions.map((s) => s.id)).toEqual(['s3']);
+    const created = await store.createSession();
+    expect(created?.id).toBe('s-new');
+    expect(store.sessionsPage).toBe(1);
+    expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2']); // 来自 page=1 响应，不是 unshift 到当前页
+    const sessionGetPages = calls.filter((u) => u.startsWith('/api/sessions') && u.includes('page=')).map((u) => new URL(u, 'http://x').searchParams.get('page'));
+    expect(sessionGetPages).toEqual(['1', '2', '1']); // 建会话后确实重取了 page=1
+  });
+
+  it('createDir ⇒ 新目录的 sessionsTotal/sessionsTotalPages 来自响应（不残留上一个目录）', async () => {
+    mockFetch((url, init) => {
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { items: [DIR_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
+      }
+      if (url.startsWith('/api/sessions') && init?.method === 'POST') {
+        return { status: 200, body: { session: { id: 's-new', cwd: '~/projects/new-app' } } };
+      }
+      const m = url.match(/[?&]cwd=([^&]*)/);
+      const cwd = m ? decodeURIComponent(m[1]) : '';
+      // demo：total 12；新目录 new-app：total 5 —— 建目录后必须换成 5/1，不残留 12/2
+      if (cwd === '~/projects/new-app') return { status: 200, body: { items: [S1], pagination: { page: 1, page_size: 10, total: 5, total_pages: 1 } } };
+      return { status: 200, body: { items: [S1, S2], pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 } } };
+    });
+    const store = useWorkbenchStore();
+    await store.initWorkspace();
+    expect(store.dirCwd).toBe('~/projects/demo');
+    expect(store.sessionsTotal).toBe(12);
+    expect(store.sessionsTotalPages).toBe(2);
+    const r = await store.createDir('new-app');
+    expect(r.error).toBeNull();
+    expect(store.dirCwd).toBe('~/projects/new-app');
+    expect(store.sessionsPage).toBe(1);
+    expect(store.sessionsTotal).toBe(5); // 新目录响应值
+    expect(store.sessionsTotalPages).toBe(1); // 不残留 2
   });
 });
 
@@ -3657,11 +3760,5 @@ describe('workbench store · issue #1213 评审返修：旧 `{dirs}` 形状不�
     expect(store.dirsTotal).toBe(15);
     expect(store.dirsPageSize).toBe(15); // = items.length（而不是请求里的 10）
     expect(store.dirsTotalPages).toBe(1); // 单页 ⇒ 页码条不出现
-
-    // 就算有人硬发第 2 页，旧后端仍回同一份全量 ⇒ 仍落回单页、不重复（不会 15+15）。
-    await store.setDirsPage(2);
-    expect(store.dirs).toHaveLength(15);
-    expect(store.dirsPage).toBe(1);
-    expect(store.dirsTotalPages).toBe(1);
   });
 });

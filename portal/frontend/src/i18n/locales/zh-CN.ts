@@ -39,6 +39,10 @@ export const zhCN = {
     paginationPageSize: '每页条数',
     paginationPageSizeOption: '每页 {size} 条',
     paginationSummary: '共 {total} 条 · 第 {page} / {totalPages} 页',
+    // issue #1240：窄档分页摘要（带对象名，如「会话 共 N 条 · 第 X / Y 页」）
+    paginationSummaryCompact: '{object} 共 {total} 条 · 第 {page} / {totalPages} 页',
+    // 会话对象名（窄档分页摘要用；侧栏会话条 / 管理台会话条共用）
+    paginationObjectSessions: '会话',
     // issue #332：`platformAdminHint` / `goToAdmin` 两句已删——无工位的平台管理员被路由守卫
     // 直接送进管理台，上两句在工作台上永久不可达（不留「以防万一」的死文案）。en.ts 同步删。
   },
@@ -267,8 +271,8 @@ export const zhCN = {
     browse: '浏览会话',
     browseTitle: '浏览会话（Ctrl/⌘+K）',
     noSessions: '暂无会话',
-    // issue #1213 分页切片 3：侧栏会话列表接 `next_cursor` 续页（LoadMore 按钮文案）
-    loadMoreSessions: '加载更多会话',
+    // issue #1240：目录数 > 100 时下拉旁的一行提示（不做目录翻页）
+    dirsOverflowHint: '共 {total} 个目录，仅列前 100',
     // issue #107：会话卡片内联重命名（铅笔图标按钮的 title/aria-label + 编辑框占位符；#112 改 SVG 图标）
     rename: '重命名',
     renamePlaceholder: '会话名称',

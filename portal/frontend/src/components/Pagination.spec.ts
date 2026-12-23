@@ -19,6 +19,8 @@ type Props = {
   total_pages: number;
   pageSizeOptions?: number[];
   loading?: boolean;
+  compact?: boolean;
+  objectLabel?: string;
   'onUpdate:page'?: (n: number) => void;
   'onUpdate:pageSize'?: (n: number) => void;
 };
@@ -219,5 +221,24 @@ describe('Pagination（通用页码分页）', () => {
     });
     expect(wrapper.attributes('data-test')).toBe('users-pagination');
     expect(wrapper.find('[data-test="pagination-prev"]').exists()).toBe(true);
+  });
+
+  // issue #1240：窄档（compact）——不渲染页长下拉，摘要写对象名，页长取调用方给定值。
+  it('窄档：不渲染 pagination-size；摘要「会话 共 N 条 · 第 X / Y 页」；页长取调用方给定值', () => {
+    const { wrapper } = mountPagination({
+      page: 2, total_pages: 5, total: 44, page_size: 10, compact: true, objectLabel: '会话',
+    });
+    expect(wrapper.find('[data-test="pagination-size"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="pagination-summary"]').text()).toBe('会话 共 44 条 · 第 2 / 5 页');
+    expect(pageNumbers(wrapper)).toEqual([1, 2, 3, 4, 5]);
+    // 其余稳定钩子仍在
+    expect(wrapper.find('[data-test="pagination-prev"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="pagination-next"]').exists()).toBe(true);
+  });
+
+  it('宽档（缺省 compact）：仍渲染 pagination-size 且摘要不带对象名', () => {
+    const { wrapper } = mountPagination({ page: 1, total_pages: 2, total: 12 });
+    expect(wrapper.find('[data-test="pagination-size"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="pagination-summary"]').text()).toBe('共 12 条 · 第 1 / 2 页');
   });
 });

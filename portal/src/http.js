@@ -4319,10 +4319,25 @@ async function handleAdminMoveFdePortsBlock(req, res, ctx, session, fdeName) {
 async function handleListSessions(req, res, ctx) {
   const session = await requireSession(req, ctx);
   const url = new URL(req.url, 'http://x');
-  const result = await sessions.listSessions(ctx.pool, {
+  const filters = {
     userId: session.user.id,
     projectId: url.searchParams.get('project_id') || undefined,
     cwd: url.searchParams.get('cwd') || undefined,
+    // issue #1240：#1043 撤掉「自动化」分组后的宏会话过滤下沉到服务端（COUNT 同步滤）；不带 ⇒ 行为不变。
+    excludeMacro: url.searchParams.get('exclude_macro') === '1',
+  };
+  // issue #1240（§1.3 页码式）：带 `page` ⇒ 页码式（复用 listSessionsPaged）；不带 ⇒ 旧游标形状
+  // `{ items, next_cursor }` 逐字节不变（不打断现有调用方）。
+  if (url.searchParams.has('page')) {
+    const result = await sessions.listSessionsPaged(ctx.pool, {
+      ...filters,
+      page: url.searchParams.get('page'),
+      page_size: url.searchParams.get('page_size') || undefined,
+    });
+    return sendJson(res, 200, result);
+  }
+  const result = await sessions.listSessions(ctx.pool, {
+    ...filters,
     cursor: url.searchParams.get('cursor') || undefined,
     limit: url.searchParams.get('limit') || undefined,
   });

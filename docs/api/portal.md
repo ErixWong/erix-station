@@ -96,7 +96,7 @@
 | Admin | `POST /api/admin/tls/inspect` | **Parse but do not persist** (#456 M2, §4.13-3a): `{certPem,keyPem?}` → certificate metadata + a `keyMatches` tri-state + the coverage determination + `warnings`. **zero side effects** (no disk/DB/audit writes, does not touch `tlsLive`, does not burn the upload quota); 120 times per hour per admin |
 | Admin | `POST /api/admin/tls/verify` | **verified against a real deployment** (#456, §4.13): connects to the default gateway's `TRAEFIK_ADMIN_PORT` + `servername=adminHost`, compares `fingerprint256` ⇒ `live`/`mismatch`/`unreachable`. 30 times per hour per admin |
 | Admin | `POST /api/admin/tls/rollback` | **roll back to the previous generation** (#456, §4.13). Restore from `certs/prev/` + rewrite `tls.yml` + the ledger (`kind='rollback'`) + the audit log; no prev ⇒ `404 tls_no_previous` |
-| Session | `GET /api/sessions` | the session list |
+| Session | `GET /api/sessions` | the session list (dual pagination, §1.3: with `page` → `{items, pagination}`, else cursor `next_cursor`; `exclude_macro=1` filters macro sessions server-side) |
 | Session | `POST /api/sessions` | create a session |
 | Session | `GET /api/sessions/:id` | session detail (includes the message history + `last_seq`) |
 | Session | `PATCH /api/sessions/:id` | rename the title |
@@ -278,8 +278,10 @@ Unbounded list endpoints use uniform cursor pagination:
 - Response: `{ "items": [...], "next_cursor": "<opaque|null>" }` (`next_cursor` being `null` means there is nothing further)
 
 This is the right shape when the collection has no fixed bound and the client consumes it as a stream: `GET /api/files/tree`
-(`after/limit`), the admin seat file tree, event history (`before/limit`), and the user-facing session/macro lists
-(`GET /api/sessions`, `GET /api/macro-templates`, the session-level and user-level macro runs, notifications).
+(`after/limit`), the admin seat file tree, event history (`before/limit`), and the user-facing macro lists
+(`GET /api/macro-templates`, the session-level and user-level macro runs, notifications). **`GET /api/sessions` is dual**:
+without `page` it returns exactly this cursor shape `{ "items": [...], "next_cursor": ... }`, and with `page` it serves the
+page-number shape described in the next subsection.
 
 #### Page-number pagination (admin table lists)
 
@@ -309,11 +311,24 @@ Response (one shared pagination DTO; the `items` shape is unchanged, the metadat
 - The backend reuses one helper (`paginationOf({ page, pageSize, total })`); the frontend reuses one `PaginationMeta` type
   and the shared `Pagination.vue` component.
 
+**`GET /api/sessions` serves both shapes and switches on whether `page` is present** (issue #1240):
+
+- **with `page`** → page-number pagination, response `{ "items": [...], "pagination": { page, page_size, total, total_pages } }`;
+  the rules above apply verbatim (`page` starts at 1 with illegal ⇒ 1; `page_size` default 10 / cap 100; an out-of-range page ⇒
+  empty `items` + real metadata; `total` is a `COUNT(*)` under the **same WHERE** as the query; ordering is the server's
+  existing stable total order `updated_at DESC, id DESC`).
+- **without `page`** → the cursor shape `{ "items": [...], "next_cursor": ... }`, byte-for-byte unchanged.
+- **mixed parameters**: when `page` is present it wins — `cursor` and `limit` are ignored (the request is served as page-number pagination; the two shapes are never combined in one response).
+- `exclude_macro=1` drops macro sessions (`origin LIKE 'macro:%'`) **server-side**; the `COUNT(*)` behind `total` applies the
+  same filter, so `total` matches the page. The parameter is absent by default ⇒ nothing is filtered — which is how the
+  admin console keeps seeing macro sessions while the user-facing list hides them.
+
 Which endpoints use which: `GET /api/admin/users`, `GET /api/admin/audit`, `GET /api/admin/macro-runs`,
 `GET /api/admin/macro-templates`, `GET /api/admin/fdes/:fdeName/sessions`, `GET /api/admin/market/items`,
 `GET /api/market/items`, the FDE list of `GET /api/admin/version`, `GET /api/admin/git-hosts`,
 `GET /api/dirs` and `GET /api/admin/fdes/:fdeName/dirs` and `GET /api/sessions/:id/delegates` (the sub-run roster, §4.4c) are page-numbered
-today; every other list (the user-facing `/api/sessions` and `/api/macro-templates`, file trees, event history, and
+today; **`GET /api/sessions` is dual** — page-numbered (with `pagination`) when `page` is present, cursor (`next_cursor`) when it is
+absent (see above); every other list (the user-facing `/api/macro-templates`, file trees, event history, and
 `GET /api/admin/fdes` / `GET /api/admin/git-hosts/options` full-list drop-down reads) keeps cursor pagination or stays full-list.
 The `free_blocks` idle-segment stream of `GET /api/admin/preview-ports/usage` is a bounded-but-long stream: it keeps `?limit=`
 and continues with an `after` / `next_after` cursor (the same shape as `GET /api/files/tree`), see §4.7a.
@@ -1596,7 +1611,7 @@ Errors: `409 active_runs` —— there is a run in progress under the project, w
 
 | Endpoint | Request | Response |
 |---|---|---|
-| `GET /api/sessions?project_id=<id>` | optional filter by project, paginated | `200 {items, next_cursor}` |
+| `GET /api/sessions?project_id=<id> [&page=&page_size=&exclude_macro=1]` | optional filter by project, paginated (dual: **with `page`** → page-number pagination, `page_size` default 10 / cap 100; `exclude_macro=1` drops macro sessions server-side; **without `page`** → cursor) | `200 {items, pagination}` when `page` is present, else `200 {items, next_cursor}` |
 | `POST /api/sessions` | `{ "cwd": "~/projects/<dir-name>", "title": "optional" }` (`project_id` is a P5 transitional alias, semantically just the cwd; **the `model` parameter is removed** (issue #1081) —— the session model is now derived on read from the FDE binding, so writing it would be read by nobody) | `201 { "session": ChatSession }` |
 | `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...] (ascending by seq, pagination params same as §1.3), "last_seq": 128 }` |
 | `PATCH /api/sessions/:id` | `{ "title": "new title" }` | `200 ChatSession` |
@@ -4783,7 +4798,7 @@ write path at all (archive / rename / delete still live on the workbench side, �
 | Method | Path | Parameters | Returns |
 |---|---|---|---|
 | GET | `/api/admin/fdes/:fdeName/dirs` | `page` `page_size` | **Page-number pagination (#1213, §1.3)**: same as `GET /api/dirs` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }` (ordering `name ASC`) |
-| GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `q` `include_archived` `page` `page_size` | **Page-number pagination (#1213, §1.3)**: `{ items, pagination: {page, page_size, total, total_pages} }` (same items shape as the §4.2 list; the user-facing `GET /api/sessions` keeps its cursor) |
+| GET | `/api/admin/fdes/:fdeName/sessions` | `cwd` `q` `include_archived` `page` `page_size` | **Page-number pagination (#1213, §1.3)**: `{ items, pagination: {page, page_size, total, total_pages} }` (same items shape as the §4.2 list; the user-facing `GET /api/sessions` is dual — cursor without `page`, page-numbered with it) |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId` | `limit` `cursor` `include_archived` | Same as the §4.2 detail: `{ session (including `queued_messages`), messages, last_seq, next_cursor }` |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/events/history` | `limit` `before` `include_archived` | Same as §4.4a: `{ events, next_cursor }` (including the synthetic `partial_output` / `run_termination`) |
 | GET | `/api/admin/fdes/:fdeName/sessions/:sessionId/folded/:round` | `include_archived` | Same as §4.4b: `{ round, turns, source, truncated, dropped_messages }` |
@@ -4803,7 +4818,7 @@ Parameter rules:
   (`details.field='q'`, the very same code the §4.2 list uses).
 - Pagination: the admin session list is **page-numbered** (`page` / `page_size`, §1.3, #1213 — default `page_size` 10, cap 100,
   `total` = the same-WHERE `COUNT(*)`, stable order `updated_at DESC, id DESC`, out-of-range page ⇒ empty `items` + the real metadata);
-  the user-facing `GET /api/sessions` list keeps its `(updated_at, id)` cursor (§4.2). History uses `limit` + `before` (§4.4a,
+  the user-facing `GET /api/sessions` list is dual — its `(updated_at, id)` cursor when `page` is absent, page-numbered when present (§4.2). History uses `limit` + `before` (§4.4a,
   its `next_cursor` rule matches the user side); the file tree uses a **compound cursor** `after` = `<rank>:<name>`,
   `rank` ∈ `d` (directory) | `f` (file) —— the same order as the display order "directories first, each by `name` code-point order",
   so paging to the end yields exactly the full set (carrying a bare `name` would skip, as a whole group, the files whose names sort after the directory names).

@@ -5,7 +5,8 @@
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useWorkbenchStore, type DirInfo } from '../stores/workbench';
-import Pagination from './Pagination.vue';
+
+// issue #1240：目录下拉一次取全（页长真值在 store，见 DIRS_PAGE_SIZE_DEFAULT / 服务端回显），不再挂目录分页条。
 
 // issue #101 P2：用户可见文案走 i18n（sidebar.* / common.*）。
 const { t } = useI18n();
@@ -20,9 +21,9 @@ function badge(d: DirInfo): number {
   return (d.running_count ?? 0) + (d.queued_count ?? 0);
 }
 
-// issue #1213 分页切片 3：目录下拉接页码式分页（默认每页 10 条）。
-// 「当前选中的目录即使不在当前页也要保持选中/可见」：见过的目录项按 cwd 缓存，
-// 选中项不在本页时也把它并到选项最前面（否则 select 的 value 会变成一个不存在的 option）。
+// issue #1240：目录下拉一次取全（页长真值在 store，见 DIRS_PAGE_SIZE_DEFAULT / 服务端回显），不再翻页。
+// 「选中的目录即使不在这一批里也要保持选中/可见」：见过的目录项按 cwd 缓存，选中项不在返回的这批里时
+// 也把它并到选项最前面（否则 select 的 value 会变成一个不存在的 option）；单页取全后只有目录数超过页长时才可能触发。
 const known = ref(new Map<string, DirInfo>());
 watch(() => store.dirs, (list) => {
   if (!list || list.length === 0) return;
@@ -39,15 +40,15 @@ const selectedDir = computed<DirInfo | null>(() => {
   };
 });
 
-/** 选项列表 = 当前页目录；选中项不在当前页时把它并到最前（保持选中/可见）。 */
+/** 选项列表 = store 取回的一批目录；选中项不在这批里时把它并到最前（保持选中/可见）。 */
 const options = computed<DirInfo[]>(() => {
   const sel = selectedDir.value;
   if (!sel) return store.dirs;
   return store.dirs.some((d) => d.cwd === sel.cwd) ? store.dirs : [sel, ...store.dirs];
 });
 
-/** 多于一页时才显示页码条（单页时下拉不多占一行）。 */
-const showPagination = computed(() => store.dirsTotal > store.dirsPageSize || store.dirsTotalPages > 1);
+/** issue #1240：目录总数超过服务端实际生效的页长时下拉旁给一行提示（不做目录翻页；阈值真值 = store.dirsPageSize）。 */
+const showOverflowHint = computed(() => store.dirsTotal > store.dirsPageSize);
 
 function onChange(e: Event) {
   const el = e.target as HTMLSelectElement;
@@ -91,17 +92,11 @@ function onChange(e: Event) {
       @click="emit('refresh')"
     >↻</button>
   </div>
-  <!-- issue #1213 分页切片 3：目录下拉页码条（默认每页 10 条；只有多于一页才显示） -->
-  <Pagination
-    v-if="showPagination"
-    data-test="dirs-pagination"
-    :page="store.dirsPage"
-    :page_size="store.dirsPageSize"
-    :total="store.dirsTotal"
-    :total_pages="store.dirsTotalPages"
-    :loading="store.dirsLoading"
-    @update:page="store.setDirsPage"
-    @update:page-size="store.setDirsPageSize"
-  />
+  <!-- issue #1240：目录下拉不再挂分页条；目录数 > 100 时给一行提示（仅列前 100，靠原生 select 滚动） -->
+  <p
+    v-if="showOverflowHint"
+    data-test="dirs-overflow-hint"
+    class="text-[11px] leading-[1.4] text-black/50"
+  >{{ t('sidebar.dirsOverflowHint', { total: store.dirsTotal }) }}</p>
   </div>
 </template>
