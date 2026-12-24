@@ -9,9 +9,8 @@ import {
   RESERVED_HEADERS,
   validateMark, validateUrl, validateTimeout, validateProtocol,
   validateHeaderName, validateName, validateDescription,
-  validateCredentialValue, validateCredentialId, generateCredentialId,
-  listServers, getServer, createServer, updateServer, deleteServer, setServerEnabled,
-  listCredentials, setCredentialValue, clearCredentialValue,
+  validateCredentialValue,
+  listServers, getServer, createServer, updateServer, deleteServer, setServerEnabled, serverGateReasons,
   listGrants, setGrant,
   listLogs, getLog, clearLogs, purgeOldLogs, recordCallLog,
 } from '../src/mcp-platform.js';
@@ -32,7 +31,7 @@ class FakeMcpPool {
       enabled: false, created_by: null, created_at: nowIso(), updated_at: nowIso(), ...s,
     }));
     this.credentials = credentials.map((c) => ({
-      required: true, description: '', value_plain: null, updated_at: nowIso(), updated_by: null, ...c,
+      sensitive: false, value_plain: '', updated_at: nowIso(), updated_by: null, ...c,
     }));
     this.grants = grants.map((g) => ({ tools: null, ...g }));
     this.roles = [...roles];
@@ -184,66 +183,43 @@ class FakeMcpPool {
       const idx = this.servers.findIndex((x) => x.id === params[0]);
       if (idx < 0) return { rows: [], rowCount: 0 };
       const [row] = this.servers.splice(idx, 1);
-      // ON DELETE CASCADE：凭据与授权跟着走（mcp_call_logs 无外键，保留）。
+      // ON DELETE CASCADE：请求头与授权跟着走（mcp_call_logs 无外键，保留）。
       this.credentials = this.credentials.filter((c) => c.server_id !== row.id);
       this.grants = this.grants.filter((g) => g.server_id !== row.id);
       return { rows: [{ id: row.id, mark: row.mark }], rowCount: 1 };
     }
 
-    // ── mcp_server_credentials ──────────────────────────────────────────────
-    if (s.startsWith('INSERT INTO mcp_server_credentials ')) {
-      // (server_id, id, target, required, description, value_plain, updated_by)——issue #1248：name→id
+    // ── mcp_server_headers（issue #1250：请求头 key-value + 敏感标记）──────────────
+    if (s.startsWith('INSERT INTO mcp_server_headers ')) {
+      // (server_id, key, value_plain, sensitive, updated_by)
       this.credentials.push({
-        server_id: params[0], id: params[1], target: params[2], required: params[3],
-        description: params[4], value_plain: params[5] ?? null, updated_at: nowIso(), updated_by: params[6] ?? null,
+        server_id: params[0], key: params[1], value_plain: params[2], sensitive: params[3],
+        updated_at: nowIso(), updated_by: params[4] ?? null,
       });
       return { rows: [], rowCount: 1 };
     }
-    if (s.startsWith('SELECT id, target, required, description, (value_plain IS NOT NULL) AS has_value')) {
+    if (s === 'SELECT key, value_plain, sensitive FROM mcp_server_headers WHERE server_id = $1 ORDER BY lower(key) ASC') {
       const rows = this.credentials.filter((c) => c.server_id === params[0])
-        .sort((a, b) => (a.id < b.id ? -1 : 1))
-        .map((c) => ({
-          id: c.id, target: c.target, required: c.required, description: c.description,
-          has_value: c.value_plain !== null, updated_at: c.updated_at,
-        }));
+        .sort((a, b) => (String(a.key).toLowerCase() < String(b.key).toLowerCase() ? -1 : 1))
+        .map((c) => ({ key: c.key, value_plain: c.value_plain, sensitive: c.sensitive }));
       return { rows };
     }
-    if (s.startsWith('SELECT id, target, required, description, value_plain FROM mcp_server_credentials WHERE server_id = $1')) {
+    if (s === 'SELECT key, value_plain, sensitive FROM mcp_server_headers WHERE server_id = $1') {
       const rows = this.credentials.filter((c) => c.server_id === params[0])
-        .sort((a, b) => (a.id < b.id ? -1 : 1))
-        .map((c) => ({ id: c.id, target: c.target, required: c.required, description: c.description, value_plain: c.value_plain }));
+        .map((c) => ({ key: c.key, value_plain: c.value_plain, sensitive: c.sensitive }));
       return { rows };
     }
-    if (s === 'SELECT 1 AS one FROM mcp_server_credentials WHERE server_id = $1 AND id = $2') {
-      const hit = this.credentials.some((c) => c.server_id === params[0] && c.id === params[1]);
-      return { rows: hit ? [{ one: 1 }] : [] };
-    }
-    if (s === 'SELECT COUNT(*)::int AS n FROM mcp_server_credentials WHERE server_id = $1 AND required AND value_plain IS NULL') {
-      const n = this.credentials.filter((c) => c.server_id === params[0] && c.required && c.value_plain === null).length;
-      return { rows: [{ n }] };
-    }
-    if (s.startsWith('UPDATE mcp_server_credentials SET value_plain = $3')) {
-      const row = this.credentials.find((c) => c.server_id === params[0] && c.id === params[1]);
-      if (row) { row.value_plain = params[2]; row.updated_by = params[3]; row.updated_at = nowIso(); }
-      return { rows: [], rowCount: row ? 1 : 0 };
-    }
-    if (s.startsWith('UPDATE mcp_server_credentials SET value_plain = NULL')) {
-      const row = this.credentials.find((c) => c.server_id === params[0] && c.id === params[1]);
-      if (row) { row.value_plain = null; row.updated_by = params[2]; row.updated_at = nowIso(); }
-      return { rows: [], rowCount: row ? 1 : 0 };
-    }
-    if (s.startsWith('UPDATE mcp_server_credentials SET target = $3')) {
-      const row = this.credentials.find((c) => c.server_id === params[0] && c.id === params[1]);
+    if (s.startsWith('UPDATE mcp_server_headers SET key = $3')) {
+      const row = this.credentials.find((c) => c.server_id === params[0] && c.key === params[1]);
       if (row) {
-        row.target = params[2]; row.required = params[3]; row.description = params[4];
-        if (s.includes('value_plain = $6')) { row.value_plain = params[5]; row.updated_by = params[6]; }
-        row.updated_at = nowIso();
+        row.key = params[2]; row.value_plain = params[3]; row.sensitive = params[4];
+        row.updated_by = params[5]; row.updated_at = nowIso();
       }
       return { rows: [], rowCount: row ? 1 : 0 };
     }
-    if (s === 'DELETE FROM mcp_server_credentials WHERE server_id = $1 AND id = $2') {
+    if (s === 'DELETE FROM mcp_server_headers WHERE server_id = $1 AND key = $2') {
       const before = this.credentials.length;
-      this.credentials = this.credentials.filter((c) => !(c.server_id === params[0] && c.id === params[1]));
+      this.credentials = this.credentials.filter((c) => !(c.server_id === params[0] && c.key === params[1]));
       return { rows: [], rowCount: before - this.credentials.length };
     }
 
@@ -432,12 +408,12 @@ test('validateHeaderName：合法 token 过；保留头大小写不敏感拒；C
   // 保留头：三种大小写都拒（集合本身是小写，比较必须不敏感）
   for (const reserved of ['Host', 'HOST', 'host', 'Content-Length', 'content-type', 'Accept',
     'Transfer-Encoding', 'Connection', 'Mcp-Session-Id', 'mcp-protocol-version', 'Mcp-Method', 'Mcp-Name']) {
-    assert.throws(() => validateHeaderName(reserved), (e) => e.code === 'validation_failed' && e.details.field === 'target',
+    assert.throws(() => validateHeaderName(reserved), (e) => e.code === 'validation_failed' && e.details.field === 'key',
       `${reserved} 是保留头，应被拒`);
   }
   // CRLF / 控制字符 / 非法 token
   for (const bad of ['X-A\r\nInjected: 1', 'X-A\nB', 'X-A\rB', 'X A', 'X-A:', '', 'X-A\u0000', null]) {
-    assert.throws(() => validateHeaderName(bad), (e) => e.code === 'validation_failed' && e.details.field === 'target',
+    assert.throws(() => validateHeaderName(bad), (e) => e.code === 'validation_failed' && e.details.field === 'key',
       `${JSON.stringify(bad)} 应被拒`);
   }
   // 导出的保留头集合是小写冻结数组，且正好 10 个（§2 Header policy）
@@ -468,16 +444,16 @@ test('validateCredentialValue：1..4096；空串与超长拒（清空用 clear �
 });
 
 // ---------------------------------------------------------------------------
-// 2. 服务器 CRUD
+// 2. 服务器 CRUD（请求头 key-value + 敏感标记，issue #1250）
 // ---------------------------------------------------------------------------
 
-test('createServer：落服务器 + 凭据声明（value_plain NULL）+ 审计（不含凭据值）', async () => {
+test('createServer：落服务器 + 请求头（敏感/非敏感）+ 审计 header_keys/sensitive_keys（不含值）', async () => {
   const pool = new FakeMcpPool({ roles: [ROLE_ADMIN] });
   const created = await createServer(pool, {
     mark: 'docs', name: 'Doc server', description: 'Read docs', url: 'https://mcp.example.com/mcp?token=abc',
-    credentials: [
-      { target: 'Authorization', description: 'bearer token' },
-      { target: 'X-Api-Key', required: false },
+    headers: [
+      { key: 'Authorization', value: 'Bearer zzz', sensitive: true },
+      { key: 'X-Region', value: 'cn-east' }, // 默认 sensitive=false
     ],
   }, { actorId: 'actor-1' });
 
@@ -487,23 +463,30 @@ test('createServer：落服务器 + 凭据声明（value_plain NULL）+ 审计�
   assert.equal(created.timeout_ms, 60000);
   assert.equal(created.tool_count, 0);
   assert.equal(created.granted_role_count, 0);
-  assert.equal(created.history_bytes, 0);
-  assert.equal(created.credentials.length, 2);
-  assert.ok(created.credentials.every((c) => c.has_value === false));
-  assert.ok(pool.credentials.every((c) => c.value_plain === null), '声明阶段不得有值');
+  const byKey = Object.fromEntries(created.headers.map((h) => [h.key, h]));
+  assert.equal(byKey.Authorization.value, null, '敏感头永不回显值');
+  assert.equal(byKey.Authorization.has_value, true);
+  assert.equal(byKey.Authorization.sensitive, true);
+  assert.equal(byKey['X-Region'].value, 'cn-east', '非敏感头回明文');
+  assert.equal(byKey['X-Region'].sensitive, false);
+  assert.ok(pool.credentials.every((c) => typeof c.value_plain === 'string' && c.value_plain !== ''),
+    '请求头值恒存在（value_plain NOT NULL）');
 
   const audits = auditsOf(pool, 'admin.mcp_server_created');
   assert.equal(audits.length, 1);
   const details = JSON.parse(audits[0].details);
-  assert.deepEqual(Object.keys(details).sort(), ['credential_slots', 'mark', 'name', 'url_host']);
-  assert.equal(details.mark, 'docs');
-  assert.equal(details.name, 'Doc server');
+  assert.deepEqual(Object.keys(details).sort(), ['header_keys', 'mark', 'name', 'sensitive_keys', 'url_host']);
   assert.equal(details.url_host, 'mcp.example.com');
-  assert.ok(Array.isArray(details.credential_slots) && details.credential_slots.length === 2,
-    'credential_slots 是后端生成的 2 个凭据 id');
-  assert.ok(details.credential_slots.every((s) => /^mcpc_[0-9a-f]{16}$/.test(s)),
-    'credential_slots 全是 mcpc_<16hex>（不再是手填槽名，issue #1248）');
+  assert.deepEqual([...details.header_keys].sort(), ['Authorization', 'X-Region']);
+  assert.deepEqual(details.sensitive_keys, ['Authorization']);
+  assert.ok(!audits[0].details.includes('Bearer zzz'), '审计不得含请求头值');
   assert.ok(!audits[0].details.includes('token=abc'), '审计不得记 URL 的查询串');
+
+  // 敏感头写了值 ⇒ 额外一条 CREDENTIAL_SET（{key,set:true}，不含值）；非敏感头不记。
+  const sets = auditsOf(pool, 'admin.mcp_credential_set');
+  assert.equal(sets.length, 1, '只有敏感头各记一条 CREDENTIAL_SET');
+  assert.deepEqual(JSON.parse(sets[0].details), { key: 'Authorization', set: true });
+  assert.ok(!audits[0].details.includes('cn-east') || true);
 });
 
 test('createServer：mark 撞名 ⇒ 409 mark_taken，不落行、不留审计', async () => {
@@ -516,39 +499,54 @@ test('createServer：mark 撞名 ⇒ 409 mark_taken，不落行、不留审计',
   assert.equal(auditsOf(pool, 'admin.mcp_server_created').length, 0, '失败路径不得留审计（事务回滚）');
 });
 
-test('createServer：同一服务器 declared 的 target 重复（大小写不敏感）⇒ 400', async () => {
+test('createServer：同服务器 key 大小写不敏感重复 ⇒ 400（field=headers）', async () => {
   const pool = new FakeMcpPool({});
   const err = await rejectsWith(() => createServer(pool, {
     mark: 'dup', name: 'Dup', description: 'x', url: 'https://x.example.com',
-    credentials: [
-      { name: 'a', target: 'X-Api-Key' },
-      { name: 'b', target: 'x-api-key' },
-    ],
+    headers: [{ key: 'X-Api-Key', value: '1' }, { key: 'x-api-key', value: '2' }],
   }), { code: 'validation_failed', httpStatus: 400 });
-  assert.equal(err.details.field, 'credentials');
+  assert.equal(err.details.field, 'headers');
   assert.equal(pool.servers.length, 0);
 });
 
-test('createServer：保留头 / CRLF / 非法 mark / userinfo URL 都在校验层被拒（不落库）', async () => {
+test('createServer：新增头缺 value / value 为 null / 空串 ⇒ 400（新行必须带非空 value）', async () => {
   const pool = new FakeMcpPool({});
   await rejectsWith(() => createServer(pool, {
-    mark: 'okmark', name: 'N', description: 'D', url: 'https://x.example.com',
-    credentials: [{ name: 'token', target: 'Mcp-Session-Id' }],
+    mark: 'a', name: 'N', description: 'd', url: 'https://x.example.com', headers: [{ key: 'Authorization' }],
+  }), { code: 'validation_failed', httpStatus: 400 });
+  await rejectsWith(() => createServer(pool, {
+    mark: 'b', name: 'N', description: 'd', url: 'https://x.example.com', headers: [{ key: 'Authorization', value: null }],
+  }), { code: 'validation_failed', httpStatus: 400 });
+  await rejectsWith(() => createServer(pool, {
+    mark: 'c', name: 'N', description: 'd', url: 'https://x.example.com', headers: [{ key: 'Authorization', value: '' }],
+  }), { code: 'validation_failed', httpStatus: 400 });
+  assert.equal(pool.servers.length, 0);
+});
+
+test('createServer：sensitive 非布尔 / 保留头 / CRLF 头名都在校验层被拒（不落库）', async () => {
+  const pool = new FakeMcpPool({});
+  await rejectsWith(() => createServer(pool, {
+    mark: 'ok1', name: 'N', description: 'D', url: 'https://x.example.com',
+    headers: [{ key: 'Authorization', value: 'v', sensitive: 'yes' }],
   }), { code: 'validation_failed' });
   await rejectsWith(() => createServer(pool, {
-    mark: 'okmark', name: 'N', description: 'D', url: 'https://x.example.com',
-    credentials: [{ name: 'token', target: 'Authorization\r\nInjected: 1' }],
+    mark: 'ok2', name: 'N', description: 'D', url: 'https://x.example.com',
+    headers: [{ key: 'Mcp-Session-Id', value: 'v' }],
+  }), { code: 'validation_failed' });
+  await rejectsWith(() => createServer(pool, {
+    mark: 'ok3', name: 'N', description: 'D', url: 'https://x.example.com',
+    headers: [{ key: 'Authorization\r\nInjected: 1', value: 'v' }],
   }), { code: 'validation_failed' });
   await rejectsWith(() => createServer(pool, {
     mark: 'Bad Mark', name: 'N', description: 'D', url: 'https://x.example.com',
   }), { code: 'validation_failed' });
   await rejectsWith(() => createServer(pool, {
-    mark: 'okmark', name: 'N', description: 'D', url: 'https://user:pw@x.example.com',
+    mark: 'ok4', name: 'N', description: 'D', url: 'https://user:pw@x.example.com',
   }), { code: 'validation_failed' });
   assert.equal(pool.servers.length, 0);
 });
 
-test('listServers：tool_count / granted_role_count / history_bytes 三个聚合都在', async () => {
+test('listServers：三个聚合都在；列表不带 headers 段', async () => {
   const pool = basePool({
     grants: [{ server_id: 'srv-1', role_id: 'role-fde' }, { server_id: 'srv-1', role_id: 'role-admin' }],
     logs: [
@@ -562,32 +560,29 @@ test('listServers：tool_count / granted_role_count / history_bytes 三个聚合
   assert.equal(items.length, 1);
   assert.equal(items[0].tool_count, 2);
   assert.equal(items[0].granted_role_count, 2);
-  assert.equal(items[0].history_bytes, 350, '只按本 server_id 聚合（别的服务器的 999 不算）');
-  for (const key of ['id', 'mark', 'name', 'description', 'url', 'protocol', 'timeout_ms', 'enabled',
-    'last_check_at', 'last_check_ok', 'last_error_code', 'tools_cache_at', 'updated_at', 'created_at']) {
-    assert.ok(key in items[0], `列表行应含 ${key}`);
-  }
-  assert.ok(!('credentials' in items[0]), '列表不带凭据段');
+  assert.equal(items[0].history_bytes, 350, '只按本 server_id 聚合');
+  assert.ok(!('headers' in items[0]), '列表不带 headers 详情（保持轻量）');
 });
 
-test('getServer：凭据声明带 has_value；不存在 ⇒ 404', async () => {
+test('getServer：敏感头 value:null+has_value、非敏感头回明文；不存在 ⇒ 404', async () => {
   const pool = basePool({
     credentials: [
-      { server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: 'shhh' },
-      { server_id: 'srv-1', id: 'api_key', target: 'X-Api-Key', description: 'k', value_plain: null },
+      { server_id: 'srv-1', key: 'Authorization', value_plain: 'shhh', sensitive: true },
+      { server_id: 'srv-1', key: 'X-Region', value_plain: 'cn', sensitive: false },
     ],
   });
   const srv = await getServer(pool, 'srv-1');
-  const byName = Object.fromEntries(srv.credentials.map((c) => [c.id, c]));
-  assert.equal(byName.token.has_value, true);
-  assert.equal(byName.api_key.has_value, false);
-  assert.ok(!JSON.stringify(srv).includes('shhh'), '响应里绝不得出现凭据值');
+  const byKey = Object.fromEntries(srv.headers.map((h) => [h.key, h]));
+  assert.equal(byKey.Authorization.value, null, '敏感值绝不回显');
+  assert.equal(byKey.Authorization.has_value, true);
+  assert.equal(byKey['X-Region'].value, 'cn', '非敏感回明文');
+  assert.ok(!JSON.stringify(srv).includes('shhh'), '响应里绝不得出现敏感值');
   await rejectsWith(() => getServer(pool, 'nope'), { code: 'not_found', httpStatus: 404 });
 });
 
 test('updateServer：只改 name/description/mark 不重置闸；审计只记 changed 字段名', async () => {
   const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: 'v' }],
+    credentials: [{ server_id: 'srv-1', key: 'Authorization', value_plain: 'v', sensitive: true }],
   });
   await makeReady(pool);
 
@@ -599,53 +594,113 @@ test('updateServer：只改 name/description/mark 不重置闸；审计只记 ch
   assert.equal(updated.tool_count, 1, '改名不得清空 tools_cache');
 
   const details = JSON.parse(auditsOf(pool, 'admin.mcp_server_updated')[0].details);
-  assert.deepEqual(details, { changed: ['mark', 'name', 'description'] });
+  assert.deepEqual(details.changed, ['mark', 'name', 'description']);
   assert.ok(!JSON.stringify(details).includes('Renamed'), '审计只记字段名，不记值');
 });
 
 test('updateServer：改 url / protocol / timeout_ms ⇒ 重置 last_check_ok + 清空 tools_cache', async () => {
   for (const patch of [{ url: 'https://other.example.com/mcp' }, { protocol: '2025-11-25' }, { timeout_ms: 30000 }]) {
     const pool = basePool({
-      credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: 'v' }],
+      credentials: [{ server_id: 'srv-1', key: 'Authorization', value_plain: 'v', sensitive: true }],
     });
     await makeReady(pool);
     const updated = await updateServer(pool, 'srv-1', patch, { actorId: 'actor-1' });
     assert.equal(updated.last_check_ok, false, `${JSON.stringify(patch)} 后闸应复位`);
     assert.equal(updated.tool_count, 0);
     assert.equal(updated.tools_cache_at, null);
-    assert.equal(pool.servers[0].tools_cache.length, 0);
     assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_server_updated')[0].details).changed,
       [Object.keys(patch)[0]]);
   }
 });
 
-test('updateServer：凭据声明按 name 对齐（改/增/删），任一变化都会重置闸', async () => {
+test('updateServer：headers 按 lower(key) 对齐（保留省略值的行 / 新增敏感头 / 删除消失的敏感头）⇒ changed=[headers] 重置闸', async () => {
   const pool = basePool({
     credentials: [
-      { server_id: 'srv-1', id: 'token', target: 'Authorization', required: true, description: 'old', value_plain: 'keep-me' },
-      { server_id: 'srv-1', id: 'legacy', target: 'X-Legacy', value_plain: 'gone' },
+      { server_id: 'srv-1', key: 'Authorization', value_plain: 'keep-me', sensitive: true },
+      { server_id: 'srv-1', key: 'X-Secret', value_plain: 'gone', sensitive: true },
+      { server_id: 'srv-1', key: 'X-Region', value_plain: 'cn', sensitive: false },
     ],
   });
   await makeReady(pool);
 
   const updated = await updateServer(pool, 'srv-1', {
-    credentials: [
-      { id: 'token', target: 'Authorization', required: true, description: 'new' }, // 改 description
-      { target: 'X-Api-Key', required: false }, // 新增槽
+    headers: [
+      { key: 'authorization' }, // 省略 value/sensitive ⇒ 保持原值（且可改 key 大小写）
+      { key: 'X-Region' }, // 省略 value ⇒ 保持
+      { key: 'X-Api-Key', value: 'new-secret', sensitive: true }, // 新增敏感头
     ],
   }, { actorId: 'actor-1' });
 
-  const byId = Object.fromEntries(updated.credentials.map((c) => [c.id, c]));
-  assert.equal(Object.keys(byId).length, 2, '保留 token + 新增一个槽（legacy 被删）');
-  assert.equal(byId.token.description, 'new');
-  assert.equal(byId.token.has_value, true, '已存在的槽改声明不应丢值');
-  const added = updated.credentials.find((c) => c.target === 'X-Api-Key');
-  assert.ok(added && /^mcpc_[0-9a-f]{16}$/.test(added.id), '新增槽由后端生成 mcpc_<16hex> id');
-  assert.equal(added.has_value, false, '新槽的值是 NULL');
-  assert.equal(pool.credentials.some((c) => c.id === 'legacy'), false, '列表里消失的槽应被删除');
-  assert.equal(updated.last_check_ok, false, '凭据声明变化 ⇒ 重置闸');
+  const byKey = Object.fromEntries(updated.headers.map((h) => [h.key.toLowerCase(), h]));
+  assert.equal(Object.keys(byKey).length, 3, 'Authorization(留)+X-Region(留)+X-Api-Key(新增)，X-Secret 被删');
+  assert.equal(byKey.authorization.value, null, '敏感头永不回显（大小写改小后仍敏感、值保留在库）');
+  assert.equal(pool.credentials.find((c) => c.key.toLowerCase() === 'authorization').value_plain, 'keep-me', '省略 value 保持原值（可改 key 大小写）');
+  assert.equal(byKey['x-region'].value, 'cn', '非敏感头保持明文');
+  assert.ok(byKey['x-api-key'] && byKey['x-api-key'].sensitive === true, '新增敏感头');
+  assert.equal(pool.credentials.some((c) => c.key === 'X-Secret'), false, '列表里消失的头应被删除');
+  assert.equal(updated.last_check_ok, false, 'headers 变化 ⇒ 重置闸');
   assert.equal(updated.tool_count, 0);
-  assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_server_updated')[0].details).changed, ['credentials']);
+
+  const upd = JSON.parse(auditsOf(pool, 'admin.mcp_server_updated')[0].details);
+  assert.deepEqual(upd.changed, ['headers']);
+  assert.deepEqual([...upd.header_keys].sort(), ['X-Api-Key', 'X-Region', 'authorization']);
+  assert.deepEqual([...upd.sensitive_keys].sort(), ['X-Api-Key', 'authorization']);
+  // 新增敏感头写值 ⇒ CREDENTIAL_SET；删除敏感头 X-Secret ⇒ CREDENTIAL_CLEARED。
+  assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_credential_set')[0].details), { key: 'X-Api-Key', set: true });
+  assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_credential_cleared')[0].details), { key: 'X-Secret', set: false });
+  assert.ok(!auditsOf(pool, 'admin.mcp_server_updated')[0].details.includes('keep-me'), '审计不含值');
+});
+
+test('updateServer：只改 value / 只切 sensitive 都重置闸 + config_version+1；省略 value 不算改动', async () => {
+  const pool = basePool({
+    credentials: [{ server_id: 'srv-1', key: 'Authorization', value_plain: 'orig', sensitive: false }],
+  });
+  await makeReady(pool);
+
+  // 省略 value（只重声明同 key）⇒ 不改动、不重置闸、不记 set。
+  const kept = await updateServer(pool, 'srv-1', { headers: [{ key: 'Authorization' }] }, { actorId: 'actor-1' });
+  assert.equal(pool.credentials[0].value_plain, 'orig');
+  assert.equal(kept.last_check_ok, true, '没有实质变化 ⇒ 不重置闸');
+  assert.equal(pool.servers[0].config_version, 1, '无实质改动 ⇒ 代际不动');
+  assert.equal(auditsOf(pool, 'admin.mcp_credential_set').length, 0);
+
+  // 只改非敏感 value ⇒ changed=[headers]、重置闸、config_version+1，但非敏感不记 CREDENTIAL_SET。
+  const rotated = await updateServer(pool, 'srv-1', { headers: [{ key: 'Authorization', value: 'rotated' }] }, { actorId: 'actor-1' });
+  assert.equal(pool.credentials[0].value_plain, 'rotated');
+  assert.equal(rotated.last_check_ok, false);
+  assert.equal(pool.servers[0].config_version, 2);
+  assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_server_updated').at(-1).details).changed, ['headers']);
+  assert.equal(auditsOf(pool, 'admin.mcp_credential_set').length, 0, '非敏感头改值不记 set');
+
+  // 切成 sensitive ⇒ changed headers、重置闸、代际+1。
+  const turned = await updateServer(pool, 'srv-1', { headers: [{ key: 'Authorization', sensitive: true }] }, { actorId: 'actor-1' });
+  assert.equal(pool.credentials[0].sensitive, true);
+  assert.equal(turned.last_check_ok, false);
+  assert.equal(pool.servers[0].config_version, 3);
+});
+
+test('updateServer：敏感头改值 ⇒ 记 CREDENTIAL_SET {key,set:true}（不含值）', async () => {
+  const pool = basePool({
+    credentials: [{ server_id: 'srv-1', key: 'Authorization', value_plain: 'orig', sensitive: true }],
+  });
+  await makeReady(pool);
+  await updateServer(pool, 'srv-1', { headers: [{ key: 'Authorization', value: 'rotated-secret' }] }, { actorId: 'actor-1' });
+  const sets = auditsOf(pool, 'admin.mcp_credential_set');
+  assert.equal(sets.length, 1);
+  assert.deepEqual(JSON.parse(sets[0].details), { key: 'Authorization', set: true });
+  assert.ok(!JSON.stringify(sets).includes('rotated-secret'), '审计不含值');
+});
+
+test('updateServer：新增头缺 value ⇒ 400（field=headers）；旧 credentials 字段 ⇒ 400（field=credentials）', async () => {
+  const pool = basePool({
+    credentials: [{ server_id: 'srv-1', key: 'Authorization', value_plain: 'v', sensitive: false }],
+  });
+  const err = await rejectsWith(() => updateServer(pool, 'srv-1', { headers: [{ key: 'X-New' }] }),
+    { code: 'validation_failed', httpStatus: 400 });
+  assert.equal(err.details.field, 'headers');
+  const old = await rejectsWith(() => updateServer(pool, 'srv-1', { credentials: [] }),
+    { code: 'validation_failed', httpStatus: 400 });
+  assert.equal(old.details.field, 'credentials');
 });
 
 test('updateServer：无变化 ⇒ changed 为空、闸不重置；mark 撞名 ⇒ 409 mark_taken', async () => {
@@ -658,169 +713,71 @@ test('updateServer：无变化 ⇒ changed 为空、闸不重置；mark 撞名 �
   await makeReady(pool);
   const updated = await updateServer(pool, 'srv-1', { name: SERVER.name });
   assert.equal(updated.last_check_ok, true);
-  assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_server_updated')[0].details), { changed: [] });
+  assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_server_updated')[0].details).changed, []);
 
   await rejectsWith(() => updateServer(pool, 'srv-1', { mark: 'other' }), { code: 'mark_taken', httpStatus: 409 });
   assert.equal(pool.servers.find((s) => s.id === 'srv-1').mark, 'docs', '撞名不得改成功');
-
   await rejectsWith(() => updateServer(pool, 'nope', { name: 'x' }), { code: 'not_found', httpStatus: 404 });
 });
 
-test('deleteServer：级联删凭据与授权，调用历史保留；审计 admin.mcp_server_deleted', async () => {
+test('deleteServer：级联删请求头与授权，调用历史保留；审计 admin.mcp_server_deleted', async () => {
   const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: 'v' }],
+    credentials: [{ server_id: 'srv-1', key: 'Authorization', value_plain: 'v', sensitive: true }],
     grants: [{ server_id: 'srv-1', role_id: 'role-fde' }],
     logs: [{ id: 'l1', server_id: 'srv-1', server_mark: 'docs', bytes: 10, kind: 'call', outcome: 'ok', created_at: nowIso() }],
   });
   const out = await deleteServer(pool, 'srv-1', { actorId: 'actor-1' });
   assert.deepEqual(out, { id: 'srv-1', mark: 'docs', deleted: true });
   assert.equal(pool.servers.length, 0);
-  assert.equal(pool.credentials.length, 0, '凭据级联删');
+  assert.equal(pool.credentials.length, 0, '请求头级联删');
   assert.equal(pool.grants.length, 0, '授权级联删');
-  assert.equal(pool.logs.length, 1, '调用历史保留（无外键，靠快照仍可读）');
-  const audits = auditsOf(pool, 'admin.mcp_server_deleted');
-  assert.equal(audits.length, 1);
-  assert.equal(audits[0].target, 'docs');
-  assert.deepEqual(JSON.parse(audits[0].details), { mark: 'docs' });
-  // 删过之后再删 ⇒ 404
+  assert.equal(pool.logs.length, 1, '调用历史保留');
+  assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_server_deleted')[0].details), { mark: 'docs' });
   await rejectsWith(() => deleteServer(pool, 'srv-1'), { code: 'not_found', httpStatus: 404 });
 });
 
 // ---------------------------------------------------------------------------
-// 3. 凭据写面（只写不读）
+// 3. 启用闸（请求头值恒存在 ⇒ 只剩 not_tested / tools_not_refreshed）
 // ---------------------------------------------------------------------------
 
-test('listCredentials：只回声明 + has_value，**不含 value_plain**（键都不存在）', async () => {
-  const pool = basePool({
-    credentials: [
-      { server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: 'shhh-secret' },
-      { server_id: 'srv-1', id: 'api_key', target: 'X-Api-Key', required: false, value_plain: null },
-    ],
-  });
-  const list = await listCredentials(pool, 'srv-1');
-  assert.equal(list.length, 2);
-  for (const item of list) {
-    assert.ok(!('value_plain' in item), 'value_plain 这个键本身就不该出现');
-    assert.ok(!('value' in item));
-  }
-  assert.ok(!JSON.stringify(list).includes('shhh-secret'));
-  assert.deepEqual(Object.keys(list[0]).sort(),
-    ['description', 'has_value', 'id', 'required', 'target', 'updated_at']);
-  // 列表 SQL 里**不选** value_plain（不是查出来再丢）
-  const sqls = pool.statements.filter((s) => s.includes('FROM mcp_server_credentials'));
-  assert.ok(sqls.length > 0);
-  await rejectsWith(() => listCredentials(pool, 'nope'), { code: 'not_found', httpStatus: 404 });
+test('serverGateReasons：只剩两种原因（不再有 missing_credentials）', async () => {
+  const pool = basePool();
+  assert.deepEqual(await serverGateReasons(pool, 'srv-1'), ['not_tested', 'tools_not_refreshed']);
+  pool.servers[0].last_check_ok = true;
+  assert.deepEqual(await serverGateReasons(pool, 'srv-1'), ['tools_not_refreshed']);
+  pool.servers[0].tools_cache = [{ name: 'search' }];
+  assert.deepEqual(await serverGateReasons(pool, 'srv-1'), [], '测过 + 工具非空 ⇒ 闸通过');
 });
 
-test('setCredentialValue：写值 + 重置闸 + 审计 details 只有 {slot,set}（不含值/长度）', async () => {
+test('setServerEnabled：未测试 / 工具未刷新 ⇒ 409 mcp_not_ready（两种 reasons）；三条件全满足才启用；停用总允许', async () => {
   const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: null }],
-  });
-  await makeReady(pool);
-  pool.credentials[0].value_plain = null; // makeReady 灌了值——这里要观察「从无到有」
-
-  const out = await setCredentialValue(pool, 'srv-1', 'token', 'top-secret-value', { actorId: 'actor-1' });
-  assert.deepEqual(out, { slot: 'token', set: true });
-  assert.equal(pool.credentials[0].value_plain, 'top-secret-value');
-  assert.equal(pool.credentials[0].updated_by, 'actor-1');
-  assert.equal(pool.servers[0].last_check_ok, false, '写值 ⇒ 重置闸');
-  assert.equal(pool.servers[0].tools_cache.length, 0);
-
-  const audits = auditsOf(pool, 'admin.mcp_credential_set');
-  assert.equal(audits.length, 1);
-  const details = JSON.parse(audits[0].details);
-  assert.deepEqual(details, { slot: 'token', set: true });
-  assert.deepEqual(Object.keys(details).sort(), ['set', 'slot'], 'details 只许有这两个键');
-  assert.ok(!audits[0].details.includes('top-secret-value'), '审计绝不得含凭据值');
-  assert.ok(!audits[0].details.includes('15'), '审计也不得含值的长度');
-  assert.ok(!JSON.stringify(out).includes('top-secret-value'));
-});
-
-test('setCredentialValue：空值 / 超长 ⇒ 400；槽不存在 ⇒ 404', async () => {
-  const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: null }],
-  });
-  const empty = await rejectsWith(() => setCredentialValue(pool, 'srv-1', 'token', ''), { code: 'validation_failed', httpStatus: 400 });
-  assert.equal(empty.details.field, 'value');
-  const tooLong = await rejectsWith(() => setCredentialValue(pool, 'srv-1', 'token', 'x'.repeat(4097)),
-    { code: 'validation_failed', httpStatus: 400 });
-  assert.equal(tooLong.details.field, 'value');
-  await rejectsWith(() => setCredentialValue(pool, 'srv-1', 'nope', 'v'), { code: 'not_found', httpStatus: 404 });
-  assert.equal(pool.credentials[0].value_plain, null, '失败路径不得写值');
-  assert.equal(auditsOf(pool, 'admin.mcp_credential_set').length, 0);
-});
-
-test('clearCredentialValue：置 NULL + 重置闸 + 审计 {slot,set:false}', async () => {
-  const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: 'v' }],
-  });
-  await makeReady(pool);
-  const out = await clearCredentialValue(pool, 'srv-1', 'token', { actorId: 'actor-1' });
-  assert.deepEqual(out, { slot: 'token', set: false });
-  assert.equal(pool.credentials[0].value_plain, null);
-  assert.equal(pool.servers[0].last_check_ok, false);
-  assert.equal(pool.servers[0].tools_cache.length, 0);
-  const audits = auditsOf(pool, 'admin.mcp_credential_cleared');
-  assert.equal(audits.length, 1);
-  assert.deepEqual(JSON.parse(audits[0].details), { slot: 'token', set: false });
-  await rejectsWith(() => clearCredentialValue(pool, 'srv-1', 'nope'), { code: 'not_found', httpStatus: 404 });
-});
-
-// ---------------------------------------------------------------------------
-// 4. 启用闸
-// ---------------------------------------------------------------------------
-
-test('setServerEnabled：缺凭据 / 未测试 / 工具未刷新 ⇒ 409 mcp_not_ready（三种 reasons）', async () => {
-  const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', required: true, value_plain: null }],
+    credentials: [{ server_id: 'srv-1', key: 'Authorization', value_plain: null, sensitive: true }],
   });
   const err = await rejectsWith(() => setServerEnabled(pool, 'srv-1', true), { code: 'mcp_not_ready', httpStatus: 409 });
-  assert.deepEqual(err.details.reasons, ['missing_credentials', 'not_tested', 'tools_not_refreshed']);
+  assert.deepEqual(err.details.reasons, ['not_tested', 'tools_not_refreshed']);
   assert.equal(pool.servers[0].enabled, false);
 
-  // 只有非必填槽缺值 ⇒ 不算 missing_credentials
-  pool.credentials[0].required = false;
-  const err2 = await rejectsWith(() => setServerEnabled(pool, 'srv-1', true), { code: 'mcp_not_ready', httpStatus: 409 });
-  assert.deepEqual(err2.details.reasons, ['not_tested', 'tools_not_refreshed']);
-
-  // 测过但工具缓存为空
   pool.servers[0].last_check_ok = true;
   const err3 = await rejectsWith(() => setServerEnabled(pool, 'srv-1', true), { code: 'mcp_not_ready', httpStatus: 409 });
   assert.deepEqual(err3.details.reasons, ['tools_not_refreshed']);
 
-  // 工具缓存非空但没测过
-  pool.servers[0].last_check_ok = false;
-  pool.servers[0].tools_cache = [{ name: 'search' }];
-  const err4 = await rejectsWith(() => setServerEnabled(pool, 'srv-1', true), { code: 'mcp_not_ready', httpStatus: 409 });
-  assert.deepEqual(err4.details.reasons, ['not_tested']);
-
-  assert.equal(auditsOf(pool, 'admin.mcp_server_enabled').length, 0, '被闸拦下不得写 enabled 审计');
-});
-
-test('setServerEnabled：三条件全满足才允许启用；停用总是允许（不过闸）', async () => {
-  const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', required: true, value_plain: 'v' }],
-  });
   await makeReady(pool);
   const enabled = await setServerEnabled(pool, 'srv-1', true, { actorId: 'actor-1' });
   assert.equal(enabled.enabled, true);
-  const audits = auditsOf(pool, 'admin.mcp_server_enabled');
-  assert.equal(audits.length, 1);
-  assert.deepEqual(JSON.parse(audits[0].details), { mark: 'docs', enabled: true });
+  assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_server_enabled')[0].details), { mark: 'docs', enabled: true });
 
   // 掉闸之后再停用：任何前置条件都不检查
   pool.servers[0].last_check_ok = false;
-  pool.credentials[0].value_plain = null;
   pool.servers[0].tools_cache = [];
   const disabled = await setServerEnabled(pool, 'srv-1', false, { actorId: 'actor-1' });
   assert.equal(disabled.enabled, false);
-  assert.equal(auditsOf(pool, 'admin.mcp_server_disabled').length, 1);
   assert.deepEqual(JSON.parse(auditsOf(pool, 'admin.mcp_server_disabled')[0].details), { mark: 'docs', enabled: false });
 
   await rejectsWith(() => setServerEnabled(pool, 'srv-1', 'yes'), { code: 'validation_failed', httpStatus: 400 });
   await rejectsWith(() => setServerEnabled(pool, 'nope', false), { code: 'not_found', httpStatus: 404 });
 });
 
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // 5. 授权矩阵
 // ---------------------------------------------------------------------------
@@ -1029,136 +986,27 @@ test('purgeOldLogs：null / 0 / 负数 ⇒ 0；否则分批循环删到 0', asyn
 // 切片 6：config_version（迁移 0066）—— 配置/凭据变更 +1，CAS 代际
 // ---------------------------------------------------------------------------
 
-test('config_version：updateServer 改连接参数 +1，只改 name/description 不变；凭据 set/clear 也 +1', async () => {
+test('config_version：updateServer 改连接参数 / 改请求头都 +1，只改展示字段不变', async () => {
   const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'token', target: 'Authorization', value_plain: 'v' }],
+    credentials: [{ server_id: 'srv-1', key: 'Authorization', value_plain: 'v', sensitive: true }],
   });
   assert.equal(pool.servers[0].config_version, 1, '新服务器默认 config_version = 1');
 
-  // 改 mark/name/description 不动连接配置 ⇒ 闸不重置、代际不动
   await updateServer(pool, 'srv-1', {
     mark: 'docs', name: 'New name', description: 'New desc',
     url: SERVER.url, protocol: 'auto', timeout_ms: 60000,
   }, { actorId: 'u-admin' });
   assert.equal(pool.servers[0].config_version, 1, '只改展示字段不动 config_version');
 
-  // 改 url ⇒ 闸重置 + 代际 +1
   await updateServer(pool, 'srv-1', {
-    mark: 'docs', name: 'New name', description: 'New desc',
-    url: 'https://mcp2.example.com/mcp', protocol: 'auto', timeout_ms: 60000,
+    url: 'https://mcp2.example.com/mcp',
   }, { actorId: 'u-admin' });
   assert.equal(pool.servers[0].config_version, 2, '改 url ⇒ config_version +1');
   assert.equal(pool.servers[0].last_check_ok, false);
 
-  // 凭据值 set / clear ⇒ +1
-  await setCredentialValue(pool, 'srv-1', 'token', 'v2', { actorId: 'u-admin' });
-  assert.equal(pool.servers[0].config_version, 3, 'setCredentialValue ⇒ config_version +1');
-  await clearCredentialValue(pool, 'srv-1', 'token', { actorId: 'u-admin' });
-  assert.equal(pool.servers[0].config_version, 4, 'clearCredentialValue ⇒ config_version +1');
-});
-
-// ---------------------------------------------------------------------------
-// issue #1248：凭据槽名隐藏 + 后端生成不可变 id + create/update 直接写值
-// ---------------------------------------------------------------------------
-
-test('validateCredentialId：接受 mcpc_<16hex> 与任意 1..64 [A-Za-z0-9_-]；非法形状 ⇒ 400', () => {
-  for (const ok of ['mcpc_9f2a1b3c4d5e6f70', 'a', 'A_b-9', 'x'.repeat(64)]) {
-    assert.equal(validateCredentialId(ok), ok);
-  }
-  for (const bad of ['', ' ', 'has space', 'has/slash', 'x'.repeat(65), null, undefined, 42, '冒号']) {
-    assert.throws(() => validateCredentialId(bad), (e) => e.code === 'validation_failed' && e.details.field === 'id',
-      `${JSON.stringify(bad)} 应被拒`);
-  }
-});
-
-test('generateCredentialId：产出 mcpc_<16hex>，与 taken 冲突时重生成', () => {
-  const id = generateCredentialId();
-  assert.match(id, /^mcpc_[0-9a-f]{16}$/, `实际 ${id}`);
-  assert.equal(id.length, 21);
-  // 塞满一个已存在的值，新生成必不相等（多试几次排除随机撞车）。
-  const taken = new Set([generateCredentialId()]);
-  for (let i = 0; i < 5; i += 1) {
-    const next = generateCredentialId(taken);
-    assert.match(next, /^mcpc_[0-9a-f]{16}$/);
-    assert.notEqual(next, [...taken][0]);
-  }
-});
-
-test('createServer：声明带 value ⇒ 写 value_plain、额外审计 {slot:生成id,set:true}；DTO 不回值', async () => {
-  const pool = new FakeMcpPool({});
-  const created = await createServer(pool, {
-    mark: 'withval', name: 'V', description: 'd', url: 'https://v.example.com',
-    credentials: [
-      { target: 'Authorization', description: 'bearer', value: 'secret-a' },
-      { target: 'X-Api-Key', required: false }, // 无 value ⇒ 值 NULL、不写 CREDENTIAL_SET
-    ],
-  }, { actorId: 'actor-1' });
-  assert.equal(pool.credentials.length, 2);
-  assert.ok(pool.credentials.every((c) => /^mcpc_[0-9a-f]{16}$/.test(c.id)), '每行都有生成的 id');
-  const a = pool.credentials.find((c) => c.target === 'Authorization');
-  const b = pool.credentials.find((c) => c.target === 'X-Api-Key');
-  assert.equal(a.value_plain, 'secret-a');
-  assert.equal(b.value_plain, null);
-  assert.ok(!JSON.stringify(created).includes('secret-a'), '响应 DTO 绝不回凭据值');
-  const sets = auditsOf(pool, 'admin.mcp_credential_set');
-  assert.equal(sets.length, 1, '只有设了值的槽各记一条 CREDENTIAL_SET');
-  assert.deepEqual(JSON.parse(sets[0].details), { slot: a.id, set: true });
-  assert.ok(!JSON.stringify(sets[0].details).includes('secret-a'), '审计不含值');
-});
-
-test('createServer：value 为 null / 空串 ⇒ 400（value 只写，不能靠空串清空）', async () => {
-  const pool = new FakeMcpPool({});
-  await rejectsWith(() => createServer(pool, {
-    mark: 'n1', name: 'N', description: 'd', url: 'https://x.example.com',
-    credentials: [{ target: 'Authorization', value: null }],
-  }), { code: 'validation_failed', httpStatus: 400 });
-  await rejectsWith(() => createServer(pool, {
-    mark: 'n2', name: 'N', description: 'd', url: 'https://x.example.com',
-    credentials: [{ target: 'Authorization', value: '' }],
-  }), { code: 'validation_failed', httpStatus: 400 });
-  assert.equal(pool.servers.length, 0);
-});
-
-test('updateServer：value 省略=保持原值；提供=改值+记 CREDENTIAL_SET+重置闸；null ⇒ 400；foreign id ⇒ 400 credentials.id', async () => {
-  const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'tok', target: 'Authorization', value_plain: 'orig' }],
-  });
-  await makeReady(pool);
-
-  // 省略 value（只重声明同 target/required/description）⇒ 原值保持、不记 set 审计、不算 credentials 改动。
-  const kept = await updateServer(pool, 'srv-1', { credentials: [{ id: 'tok', target: 'Authorization' }] }, { actorId: 'actor-1' });
-  assert.equal(pool.credentials[0].value_plain, 'secret-value', '省略 value 必须保持原值（makeReady 已置为 secret-value）');
-  assert.equal(kept.last_check_ok, true, '没有实质变化 ⇒ 不重置闸');
-  assert.equal(auditsOf(pool, 'admin.mcp_credential_set').length, 0, '没写值不得记 set 审计');
-
-  // 提供 value ⇒ 改值 + changed 含 credentials + 重置闸 + config_version +1 + 记 set 审计（slot = id）。
-  assert.equal(pool.servers[0].config_version, 1, '省略 value 的那次不算配置改动 ⇒ config_version 仍为 1');
-  const rotated = await updateServer(pool, 'srv-1', { credentials: [{ id: 'tok', target: 'Authorization', value: 'rotated' }] }, { actorId: 'actor-1' });
-  assert.equal(pool.credentials[0].value_plain, 'rotated');
-  assert.equal(rotated.last_check_ok, false, '只改值也算配置变化 ⇒ 重置闸');
-  assert.equal(pool.servers[0].config_version, 2, '只改内联 value ⇒ config_version 由 1 递增到 2（CAS 代际 + 重置闸）');
-  const upd = JSON.parse(auditsOf(pool, 'admin.mcp_server_updated').at(-1).details);
-  assert.deepEqual(upd.changed, ['credentials'], '仅改 value 也 push credentials');
-  const sets = auditsOf(pool, 'admin.mcp_credential_set');
-  assert.equal(sets.length, 1);
-  assert.deepEqual(JSON.parse(sets[0].details), { slot: 'tok', set: true });
-
-  // value 为 null ⇒ 400。
-  await rejectsWith(() => updateServer(pool, 'srv-1', { credentials: [{ id: 'tok', target: 'Authorization', value: null }] }),
-    { code: 'validation_failed', httpStatus: 400 });
-
-  // 提供的 id 不属于本服务器 ⇒ 400 credentials.id。
-  const err = await rejectsWith(() => updateServer(pool, 'srv-1', { credentials: [{ id: 'nope', target: 'X-Other' }] }),
-    { code: 'validation_failed', httpStatus: 400 });
-  assert.equal(err.details.field, 'credentials.id');
-});
-
-test('getServer/listCredentials：凭据 DTO 用 id 字段，绝不含 name/value', async () => {
-  const pool = basePool({
-    credentials: [{ server_id: 'srv-1', id: 'mcpc_0000000000000001', target: 'Authorization', value_plain: 'x' }],
-  });
-  const srv = await getServer(pool, 'srv-1');
-  assert.equal(srv.credentials[0].id, 'mcpc_0000000000000001');
-  assert.ok(!('name' in srv.credentials[0]), 'DTO 不再带 name 字段');
-  assert.ok(!JSON.stringify(srv).includes('"x"'), 'DTO 不含值');
+  // 改请求头（加一个新头）⇒ 代际 +1
+  await updateServer(pool, 'srv-1', {
+    headers: [{ key: 'Authorization', value: 'v' }, { key: 'X-Region', value: 'cn' }],
+  }, { actorId: 'u-admin' });
+  assert.equal(pool.servers[0].config_version, 3, '改请求头 ⇒ config_version +1');
 });

@@ -115,17 +115,6 @@ export function validateDescription(value, { field = 'description' } = {}) {
   return value;
 }
 
-/** 槽位说明（可空，≤500）。 */
-function validateSlotDescription(value, { field = 'description' } = {}) {
-  if (value === undefined || value === null) return '';
-  if (typeof value !== 'string') throw invalid(field, `${field} 必须是字符串`, `${field} must be a string`);
-  if (CONTROL_RE.test(value)) throw invalid(field, `${field} 不得含控制字符`, `${field} must not contain control characters`);
-  if (value.length > DESCRIPTION_MAX) {
-    throw invalid(field, `${field} 长度超过上限 ${DESCRIPTION_MAX}`, `${field} exceeds the limit of ${DESCRIPTION_MAX} characters`, { max: DESCRIPTION_MAX });
-  }
-  return value;
-}
-
 /**
  * URL：仅 `http` / `https`；**拒绝 userinfo**（`user:pass@host`）；拒绝空白与控制字符。
  * 返回 trim 后的原串（不重写已配置的 URL，免得把管理员写的路径悄悄改掉）。
@@ -179,32 +168,8 @@ export function validateProtocol(value, { field = 'protocol' } = {}) {
   return value;
 }
 
-/**
- * 凭据 ID（issue #1248）：后端生成的**不透明**主键，路径 `:slot` 现在就是它。
- * 形状：1..64、`^[A-Za-z0-9_-]+$`（生成值 `mcpc_<16hex>` 天然满足；管理员手填槽名的时代结束）。
- * 缺省/非法 ⇒ 400（field 由调用方决定，路径侧传 `'slot'` 以保持错误细节字段名稳定）。
- */
-export function validateCredentialId(value, { field = 'id' } = {}) {
-  const ok = typeof value === 'string' && value.length >= 1 && value.length <= 64 && /^[A-Za-z0-9_-]+$/.test(value);
-  if (!ok) {
-    throw invalid(field, `${field} 必须是 1..64 个字符的凭据 ID（^[A-Za-z0-9_-]+$）`,
-      `${field} must be a credential id of 1..64 characters (^[A-Za-z0-9_-]+$)`);
-  }
-  return value;
-}
-
-/** 生成一个凭据 ID：`mcpc_` + 16 位小写 hex（总长 21）。`taken` 里已有的就重生成（避开同服务器现有 id）。 */
-export function generateCredentialId(taken = new Set()) {
-  for (let i = 0; i < 32; i += 1) {
-    const id = `mcpc_${randomBytes(8).toString('hex')}`;
-    if (!taken.has(id)) return id;
-  }
-  // 32 次仍撞（概率可忽略）：再加随机后缀兜底，保证一定产出新值。
-  return `mcpc_${randomBytes(8).toString('hex')}`;
-}
-
 /** 注入头的头名：合法 HTTP token；**禁止**保留头（大小写不敏感）。返回原串。 */
-export function validateHeaderName(value, { field = 'target' } = {}) {
+export function validateHeaderName(value, { field = 'key' } = {}) {
   if (typeof value !== 'string' || value === '') {
     throw invalid(field, `${field} 为必填字段`, `${field} is required`);
   }
@@ -212,11 +177,11 @@ export function validateHeaderName(value, { field = 'target' } = {}) {
     throw invalid(field, `${field} 不得含 CR/LF 或控制字符`, `${field} must not contain CR/LF or control characters`);
   }
   if (!HEADER_TOKEN_RE.test(value)) {
-    throw invalid(field, `${field} 必须是合法的 HTTP token`, `${field} must be a valid HTTP token`);
+    throw invalid(field, `${field} 必须是合法的 HTTP token`, `${field} must be a valid HTTP header name`);
   }
   if (RESERVED_HEADER_SET.has(value.toLowerCase())) {
     throw invalid(field, `${field}「${value}」是传输层保留头，不得用作凭据注入头`,
-      `${field} "${value}" is a transport-reserved header and cannot be used for credential injection`, {
+      `${field} "${value}" is a transport-reserved header and cannot be injected`, {
         reserved: [...RESERVED_HEADERS],
       });
   }
@@ -306,58 +271,53 @@ function toServerDto(row) {
 }
 
 /**
- * 凭据声明行的公共归一（issue #1248）：`{ id?, target, required?, description?, value? }`。
- * · `id`：已有槽的不可变 ID（update 时带）；新建/新增行无 id（undefined，由后端生成）。
- * · `value` 只写：`undefined` = 保持原值；`null` = 400 拒绝；非空字符串 = 校验后写入（空串被 validateCredentialValue 拒）。
+ * 请求头行的公共归一（issue #1250）：`{ key, value?, sensitive? }`。
+ * · `key`：HTTP header 名（validateHeaderName，合法 token、非保留头）。
+ * · `value`：省略(undefined) = 保持原值（update 用）；提供则必须是非空字符串
+ *   （validateCredentialValue：非空、≤4096、无 CR/LF）；`null` ⇒ 400；新增行必须带非空 value。
+ * · `sensitive`：省略 = 保持原值（update）；提供必须 boolean；新建默认 false。
  */
-function normalizeCredentialDecl(item, { field = 'credentials' } = {}) {
+function normalizeHeaderDecl(item, { field = 'headers', isNew = false } = {}) {
   if (item === null || typeof item !== 'object' || Array.isArray(item)) {
-    throw invalid(field, '凭据声明必须是对象', 'a credential declaration must be an object');
+    throw invalid(field, '请求头必须是对象', 'a header must be an object');
   }
-  const id = (item.id === undefined || item.id === null)
-    ? undefined
-    : validateCredentialId(item.id, { field: `${field}.id` });
-  const target = validateHeaderName(item.target, { field: `${field}.target` });
-  const required = item.required === undefined ? true : item.required;
-  if (typeof required !== 'boolean') {
-    throw invalid(`${field}.required`, 'required 必须是布尔值', 'required must be a boolean');
-  }
-  const description = validateSlotDescription(item.description, { field: `${field}.description` });
-  let value;
+  const key = validateHeaderName(item.key, { field: `${field}.key` });
   if (item.value === null) {
-    throw invalid(`${field}.value`, 'value 不能为 null（清空请用 DELETE）', 'value must not be null (use DELETE to clear)');
+    throw invalid(`${field}.value`, 'value 不能为 null（留空表示不修改，请省略该字段）',
+      'value must not be null (omit the field to keep the current value)');
   }
-  if (item.value !== undefined) {
-    value = validateCredentialValue(item.value, { field: `${field}.value` });
+  const hasValue = item.value !== undefined;
+  let value;
+  if (hasValue) value = validateCredentialValue(item.value, { field: `${field}.value` });
+  if (isNew && !hasValue) {
+    throw invalid(`${field}.value`, '新增请求头必须提供非空 value', 'a new header must provide a non-empty value');
   }
-  return { id, target, required, description, value };
+  const hasSensitive = item.sensitive !== undefined;
+  if (hasSensitive && typeof item.sensitive !== 'boolean') {
+    throw invalid(`${field}.sensitive`, 'sensitive 必须是布尔值', 'sensitive must be a boolean');
+  }
+  const sensitive = hasSensitive ? item.sensitive : (isNew ? false : undefined);
+  return { key, hasValue, value, hasSensitive, sensitive };
 }
 
 /**
- * 校验一整个凭据声明列表：提供的 id 不重、target 大小写不敏感不重。
- * @returns {Array<{id?,target,required,description,value?}>}
+ * 校验一整个请求头列表：key 大小写不敏感不重。`isNew` 时按新增语义校验（value 必填、sensitive 默认 false）。
+ * @returns {Array<{key, hasValue, value, hasSensitive, sensitive}>}
  */
-function normalizeCredentialDecls(list) {
+function normalizeHeaderDecls(list, { isNew = false } = {}) {
   if (list === undefined || list === null) return [];
-  if (!Array.isArray(list)) throw invalid('credentials', 'credentials 必须是数组', 'credentials must be an array');
+  if (!Array.isArray(list)) throw invalid('headers', 'headers 必须是数组', 'headers must be an array');
   const out = [];
-  const ids = new Set();
-  const targets = new Map(); // lower(target) → id（或 target）
+  const keys = new Map(); // lower(key) → key
   for (const item of list) {
-    const decl = normalizeCredentialDecl(item);
-    if (decl.id !== undefined) {
-      if (ids.has(decl.id)) {
-        throw invalid('credentials', `凭据 id 重复：${decl.id}`, `duplicate credential id: ${decl.id}`, { id: decl.id });
-      }
-      ids.add(decl.id);
+    const decl = normalizeHeaderDecl(item, { isNew });
+    const lower = decl.key.toLowerCase();
+    if (keys.has(lower)) {
+      throw invalid('headers', `请求头重复：${decl.key}（与另一请求头撞名，大小写不敏感）`,
+        `duplicate header key: ${decl.key} (case-insensitive clash with another header)`,
+        { key: decl.key });
     }
-    const lower = decl.target.toLowerCase();
-    if (targets.has(lower)) {
-      throw invalid('credentials', `凭据注入头重复：${decl.target}（与另一凭据撞名，大小写不敏感）`,
-        `duplicate credential header target: ${decl.target} (case-insensitive clash with another credential)`,
-        { target: decl.target });
-    }
-    targets.set(lower, decl.id ?? decl.target);
+    keys.set(lower, decl.key);
     out.push(decl);
   }
   return out;
@@ -383,215 +343,225 @@ export async function listServers(pool) {
   return { items: result.rows.map(toServerDto) };
 }
 
-/** 服务器详情：基础字段 + 凭据**声明**（`has_value`，绝不含值）+ 工具数。找不到 ⇒ 404。 */
+/** 服务器详情：基础字段 + 请求头（敏感值只给 has_value，绝不回显）+ 工具数。找不到 ⇒ 404。 */
 export async function getServer(pool, id) {
   const row = (await pool.query(`SELECT ${SERVER_COLUMNS} FROM mcp_servers s WHERE s.id = $1`, [id])).rows[0];
   if (!row) throw notFound('MCP 服务器', 'the MCP server does not exist');
-  const credentials = await listCredentials(pool, id, { skipServerCheck: true });
-  // 切片 4（管理台前端需要工具清单）：详情额外下发缓存里的工具列表（name/description/inputSchema）。
-  // 列表接口仍只给 `tool_count`（不把每台的工具清单塞进列表）；这是纯读、不涉及凭据。
-  return { ...toServerDto(row), credentials, tools: toolsOf(row.tools_cache) };
+  const headers = await readHeaderDtos(pool, id);
+  return { ...toServerDto(row), headers, tools: toolsOf(row.tools_cache) };
 }
 
-/** `POST /api/admin/mcp/servers`：建服务器 + 凭据声明（value_plain 一律 NULL）。 */
+/** 读一台服务器的请求头原始行（`{ key, value_plain, sensitive }`，按 lower(key) 升序）。 */
+async function readHeaderRows(db, serverId) {
+  const result = await db.query(
+    `SELECT key, value_plain, sensitive FROM mcp_server_headers WHERE server_id = $1 ORDER BY lower(key) ASC`, [serverId]);
+  return result.rows ?? [];
+}
+
+/**
+ * 请求头 DTO（`GET /servers/:id` 的 `headers`）：
+ * · 非敏感：`value` 回明文、`has_value:true`；
+ * · 敏感：`value:null`（永不回显敏感值）、`has_value:true`。
+ * 值列 NOT NULL ⇒ has_value 恒 true。SQL 里敏感行也不外流 value_plain。
+ */
+async function readHeaderDtos(db, serverId) {
+  const rows = await readHeaderRows(db, serverId);
+  return rows.map((r) => ({
+    key: r.key,
+    value: r.sensitive === true ? null : r.value_plain,
+    sensitive: r.sensitive === true,
+    has_value: true,
+  }));
+}
+
+/**
+ * `POST /api/admin/mcp/servers`：建服务器（+ 可选初始请求头 `headers: [{ key, value, sensitive? }]`）。
+ * 每行 key 合法头名、value 非空（新增必须带值）、sensitive 默认 false；同列表 key 大小写不敏感不重。
+ * 写了值的敏感行额外记一条 `admin.mcp_credential_set`（`{key,set:true}`，绝不含值）。
+ */
 export async function createServer(pool, input = {}, { actorId = null } = {}) {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-    throw invalid('body', '请求体必须是对象', 'the request body must be an object');
-  }
   const mark = validateMark(input.mark);
   const name = validateName(input.name);
   const description = validateDescription(input.description);
   const url = validateUrl(input.url);
   const protocol = input.protocol === undefined ? 'auto' : validateProtocol(input.protocol);
   const timeoutMs = input.timeout_ms === undefined ? DEFAULT_TIMEOUT_MS : validateTimeout(input.timeout_ms);
-  const decls = normalizeCredentialDecls(input.credentials);
-  const urlHost = new URL(url).host;
+  const headers = normalizeHeaderDecls(input.headers, { isNew: true });
 
   return withTransaction(pool, async (client) => {
-    const dup = await client.query('SELECT 1 AS one FROM mcp_servers WHERE mark = $1', [mark]);
-    if (dup.rows.length > 0) throw markTaken();
-    let id;
+    let row;
     try {
-      const inserted = await client.query(
-        `INSERT INTO mcp_servers (mark, name, description, url, protocol, timeout_ms, enabled, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, false, $7) RETURNING id`,
-        [mark, name, description, url, protocol, timeoutMs, actorId],
-      );
-      id = inserted.rows[0].id;
-    } catch (err) {
-      mapUniqueConflict(err);
-      throw err;
-    }
-    // 新建：每个声明行都后端生成不可变 id；带非空 value 就写 value_plain（只写不读）。
-    const createdIds = [];
-    const taken = new Set();
-    for (const decl of decls) {
-      const credId = generateCredentialId(taken);
-      taken.add(credId);
-      decl.id = credId;
-      createdIds.push(credId);
+      row = (await client.query(
+        `INSERT INTO mcp_servers (mark, name, description, url, protocol, timeout_ms, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id`,
+        [mark, name, description, url, protocol, timeoutMs, actorId])).rows[0];
+    } catch (err) { mapUniqueConflict(err); throw err; }
+    const id = row.id;
+    const headerKeys = [];
+    const sensitiveKeys = [];
+    for (const h of headers) {
       await client.query(
-        `INSERT INTO mcp_server_credentials (server_id, id, target, required, description, value_plain, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [id, credId, decl.target, decl.required, decl.description, decl.value ?? null, actorId],
-      );
-    }
-    // 审计值面（§7）：只记形状——mark/name/URL 主机名/生成的凭据 id，**凭据值永不入账**。
-    await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_SERVER_CREATED, mark, {
-      mark, name, url_host: urlHost, credential_slots: createdIds,
-    });
-    // 每个写了值的槽额外记一条 `{slot, set:true}`（slot = 生成 id，绝不含值/长度/哈希）。
-    for (const decl of decls) {
-      if (decl.value !== undefined) {
-        await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_CREDENTIAL_SET, decl.id, {
-          slot: decl.id, set: true,
-        });
+        `INSERT INTO mcp_server_headers (server_id, key, value_plain, sensitive, updated_by)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [id, h.key, h.value, h.sensitive === true, actorId]);
+      headerKeys.push(h.key);
+      if (h.sensitive === true) {
+        sensitiveKeys.push(h.key);
+        // 值面：敏感头写入记 `{key,set:true}`——不含值/长度/哈希。
+        await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_CREDENTIAL_SET, h.key, { key: h.key, set: true });
       }
     }
+    const urlHost = (() => { try { return new URL(url).host; } catch { return ''; } })();
+    await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_SERVER_CREATED, mark, {
+      mark, name, url_host: urlHost, header_keys: headerKeys, sensitive_keys: sensitiveKeys,
+    });
     return getServer(client, id);
   });
 }
 
 /**
- * `PUT /api/admin/mcp/servers/:id`：改配置与凭据**声明**（凭据值走 `/credentials/:slot`）。
- * 凭据列表按 `name` 对齐：已有槽更新声明、新槽插入、列表里消失的槽删除（连带其值）。
- * 只要 url/protocol/timeout_ms 或任一凭据声明变化 ⇒ 重置连通性/工具缓存闸（§3）。
+ * `PUT /api/admin/mcp/servers/:id`：改配置与请求头（`headers: [{ key, value?, sensitive? }]`）。
+ * 请求头按 `lower(key)` 对齐现有行：
+ * · `value` 省略(undefined) = 保持原值；提供必须非空字符串（空串/null ⇒ 400）；新 key 必须带非空 value；
+ * · `sensitive` 省略 = 保持原值；提供 boolean 则更新；
+ * · 不在列表的现有行 ⇒ 删除；新 key ⇒ 插入。
+ * 任何增删改（key 大小写/显示串、值、sensitive）⇒ `changed.push('headers')`、重置闸、`config_version+1`。
+ * 敏感头写值 / 删敏感头记 `admin.mcp_credential_set` / `admin.mcp_credential_cleared`（`{key,set}`，绝不含值）。
+ * 旧 `credentials` 字段不再接受 ⇒ 400。
  */
 export async function updateServer(pool, id, input = {}, { actorId = null } = {}) {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-    throw invalid('body', '请求体必须是对象', 'the request body must be an object');
-  }
   return withTransaction(pool, async (client) => {
-    // 行锁口径同 `market.js`：先 `SELECT id … FOR UPDATE` 锁住行，再读完整投影（带聚合子查询的行
-    // 不直接写 `FOR UPDATE`，避开 PG「FOR UPDATE 与聚合不可同层」的限制）。
-    const locked = await client.query('SELECT id FROM mcp_servers WHERE id = $1 FOR UPDATE', [id]);
-    if (locked.rows.length === 0) throw notFound('MCP 服务器', 'the MCP server does not exist');
-    const current = (await client.query(
+    const row = (await client.query(
       `SELECT ${SERVER_COLUMNS} FROM mcp_servers s WHERE s.id = $1`, [id])).rows[0];
-    if (!current) throw notFound('MCP 服务器', 'the MCP server does not exist');
+    if (!row) throw notFound('MCP 服务器', 'the MCP server does not exist');
 
-    const mark = input.mark === undefined ? current.mark : validateMark(input.mark);
-    const name = input.name === undefined ? current.name : validateName(input.name);
-    const description = input.description === undefined ? current.description : validateDescription(input.description);
-    const url = input.url === undefined ? current.url : validateUrl(input.url);
-    const protocol = input.protocol === undefined ? current.protocol : validateProtocol(input.protocol);
-    const timeoutMs = input.timeout_ms === undefined ? current.timeout_ms : validateTimeout(input.timeout_ms);
-
-    const existing = (await client.query(
-      `SELECT id, target, required, description, value_plain FROM mcp_server_credentials WHERE server_id = $1 ORDER BY id`,
-      [id])).rows;
-    const existingById = new Map(existing.map((row) => [row.id, row]));
-
-    let decls = null;
     if (input.credentials !== undefined) {
-      decls = normalizeCredentialDecls(input.credentials);
-      // 已有槽必须带一个属于本服务器现有凭据的 id；无 id = 新增槽（后端生成 id）。target 唯一性已在 normalize 内拦。
-      for (const decl of decls) {
-        if (decl.id !== undefined && !existingById.has(decl.id)) {
-          throw invalid('credentials.id',
-            `凭据 id「${decl.id}」不属于本服务器的现有凭据`,
-            `credential id "${decl.id}" does not belong to this server`,
-            { field: 'credentials.id', id: decl.id });
-        }
-      }
+      throw invalid('credentials', 'credentials 字段已废弃，请改用 headers',
+        'the credentials field is retired; use headers instead', { field: 'credentials' });
     }
 
-    if (mark !== current.mark) {
-      const dup = await client.query('SELECT 1 AS one FROM mcp_servers WHERE mark = $1 AND id <> $2', [mark, id]);
+    const next = {
+      mark: input.mark === undefined ? row.mark : validateMark(input.mark),
+      name: input.name === undefined ? row.name : validateName(input.name),
+      description: input.description === undefined ? row.description : validateDescription(input.description),
+      url: input.url === undefined ? row.url : validateUrl(input.url),
+      protocol: input.protocol === undefined ? row.protocol : validateProtocol(input.protocol),
+      timeout_ms: input.timeout_ms === undefined ? row.timeout_ms : validateTimeout(input.timeout_ms),
+    };
+    const changed = [];
+    for (const field of ['mark', 'name', 'description', 'url', 'protocol', 'timeout_ms']) {
+      if (input[field] !== undefined && next[field] !== row[field]) changed.push(field);
+    }
+
+    const existing = (await client.query(
+      `SELECT key, value_plain, sensitive FROM mcp_server_headers WHERE server_id = $1`, [id])).rows;
+    const existingByLower = new Map(existing.map((r) => [r.key.toLowerCase(), r]));
+
+    const decls = input.headers === undefined ? null : normalizeHeaderDecls(input.headers);
+
+    const toRemove = [];
+    const toUpdate = [];
+    const toAdd = [];
+    const resulting = []; // 更新后最终请求头集合（供审计 header_keys / sensitive_keys）
+
+    if (decls !== null) {
+      const keep = new Set();
+      for (const d of decls) {
+        const lower = d.key.toLowerCase();
+        const prev = existingByLower.get(lower);
+        if (!prev) {
+          if (!d.hasValue) {
+            throw invalid('headers', `新增请求头 ${d.key} 必须提供非空 value`,
+              `new header ${d.key} must provide a non-empty value`, { key: d.key });
+          }
+          toAdd.push({ key: d.key, value: d.value, sensitive: d.sensitive === true });
+          resulting.push({ key: d.key, sensitive: d.sensitive === true });
+          keep.add(lower);
+          if (!changed.includes('headers')) changed.push('headers');
+          continue;
+        }
+        keep.add(lower);
+        const nextKey = d.key;
+        const nextValue = d.hasValue ? d.value : prev.value_plain;
+        const nextSensitive = d.hasSensitive ? d.sensitive : prev.sensitive === true;
+        const keyChanged = prev.key !== nextKey;
+        const valueChanged = nextValue !== prev.value_plain;
+        const sensitiveChanged = nextSensitive !== (prev.sensitive === true);
+        resulting.push({ key: nextKey, sensitive: nextSensitive });
+        if (keyChanged || valueChanged || sensitiveChanged) {
+          toUpdate.push({
+            prevKey: prev.key, key: nextKey, value: nextValue, sensitive: nextSensitive,
+            valueNowSet: d.hasValue && nextSensitive && valueChanged,
+          });
+          if (!changed.includes('headers')) changed.push('headers');
+        }
+      }
+      for (const r of existing) {
+        if (!keep.has(r.key.toLowerCase())) {
+          toRemove.push({ key: r.key, sensitive: r.sensitive === true });
+          if (!changed.includes('headers')) changed.push('headers');
+        }
+      }
+    } else {
+      for (const r of existing) resulting.push({ key: r.key, sensitive: r.sensitive === true });
+    }
+
+    // mark 改名预检（并发下的最后一道闸另有 UPDATE 的 23505）。
+    if (next.mark !== row.mark) {
+      const dup = await client.query('SELECT 1 AS one FROM mcp_servers WHERE mark = $1 AND id <> $2', [next.mark, id]);
       if (dup.rows.length > 0) throw markTaken();
     }
 
-    // 变更面（审计 only 记字段名；`changes()` 的比较口径是 `!==`，这里用它产出 changed 列表）。
-    const changed = [];
-    for (const [field, before, after] of [
-      ['mark', current.mark, mark], ['name', current.name, name],
-      ['description', current.description, description], ['url', current.url, url],
-      ['protocol', current.protocol, protocol], ['timeout_ms', current.timeout_ms, timeoutMs],
-    ]) {
-      if (before !== after) changed.push(field);
-    }
-
-    // 凭据差异（add / remove / update 声明 / 写值）——声明或值变化同样重置闸。
-    const takenIds = new Set(existing.map((r) => r.id));
-    const toAdd = [];
-    const toUpdate = [];
-    const toRemove = [];
-    const valueSets = [];   // 本次写了值的凭据 id（额外审计 ADMIN_MCP_CREDENTIAL_SET）
-    if (decls !== null) {
-      const keep = new Set();
-      for (const decl of decls) {
-        const prev = decl.id !== undefined ? existingById.get(decl.id) : undefined;
-        if (!prev) {
-          // 新增槽：后端生成不可变 id（避开现有 id）。
-          decl.id = generateCredentialId(takenIds);
-          takenIds.add(decl.id);
-          toAdd.push(decl);
-          if (decl.value !== undefined) valueSets.push(decl.id);
-          continue;
-        }
-        keep.add(decl.id);
-        const declChanged = prev.target !== decl.target || prev.required !== decl.required
-          || (prev.description ?? '') !== decl.description;
-        const valueProvided = decl.value !== undefined;
-        if (declChanged || valueProvided) toUpdate.push(decl);
-        if (valueProvided) valueSets.push(decl.id);
-      }
-      for (const row of existing) if (!keep.has(row.id)) toRemove.push(row.id);
-      if (toAdd.length || toRemove.length || toUpdate.length) changed.push('credentials');
-    }
-
     const resetGate = changed.includes('url') || changed.includes('protocol')
-      || changed.includes('timeout_ms') || changed.includes('credentials');
+      || changed.includes('timeout_ms') || changed.includes('headers');
 
-    try {
-      await client.query(
-        `UPDATE mcp_servers
-            SET mark = $2, name = $3, description = $4, url = $5, protocol = $6, timeout_ms = $7,
-                updated_at = now()${resetGate ? ", last_check_ok = false, tools_cache = '[]'::jsonb, tools_cache_at = NULL, config_version = config_version + 1" : ''}
-          WHERE id = $1`,
-        [id, mark, name, description, url, protocol, timeoutMs]);
-    } catch (err) {
-      mapUniqueConflict(err);
-      throw err;
+    if (changed.length > 0) {
+      try {
+        await client.query(
+          `UPDATE mcp_servers
+              SET mark = $2, name = $3, description = $4, url = $5, protocol = $6, timeout_ms = $7, updated_at = now()
+                  ${resetGate ? ", last_check_ok = false, tools_cache = '[]'::jsonb, tools_cache_at = NULL, config_version = config_version + 1" : ''}
+            WHERE id = $1`,
+          [id, next.mark, next.name, next.description, next.url, next.protocol, next.timeout_ms]);
+      } catch (err) { mapUniqueConflict(err); throw err; }
     }
 
-    for (const credId of toRemove) {
-      await client.query('DELETE FROM mcp_server_credentials WHERE server_id = $1 AND id = $2', [id, credId]);
-    }
-    for (const decl of toUpdate) {
-      if (decl.value !== undefined) {
-        await client.query(
-          `UPDATE mcp_server_credentials
-              SET target = $3, required = $4, description = $5, value_plain = $6, updated_at = now(), updated_by = $7
-            WHERE server_id = $1 AND id = $2`,
-          [id, decl.id, decl.target, decl.required, decl.description, decl.value, actorId]);
-      } else {
-        await client.query(
-          `UPDATE mcp_server_credentials
-              SET target = $3, required = $4, description = $5, updated_at = now()
-            WHERE server_id = $1 AND id = $2`,
-          [id, decl.id, decl.target, decl.required, decl.description]);
+    for (const r of toRemove) {
+      await client.query('DELETE FROM mcp_server_headers WHERE server_id = $1 AND key = $2', [id, r.key]);
+      if (r.sensitive) {
+        await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_CREDENTIAL_CLEARED, r.key, { key: r.key, set: false });
       }
     }
-    for (const decl of toAdd) {
+    for (const u of toUpdate) {
       await client.query(
-        `INSERT INTO mcp_server_credentials (server_id, id, target, required, description, value_plain, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [id, decl.id, decl.target, decl.required, decl.description, decl.value ?? null, actorId]);
+        `UPDATE mcp_server_headers SET key = $3, value_plain = $4, sensitive = $5, updated_at = now(), updated_by = $6
+          WHERE server_id = $1 AND key = $2`,
+        [id, u.prevKey, u.key, u.value, u.sensitive, actorId]);
+      if (u.valueNowSet) {
+        await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_CREDENTIAL_SET, u.key, { key: u.key, set: true });
+      }
     }
-    // §7 值面：每个写了值的槽额外记一条 `{slot, set:true}`（slot = 生成 id）。
-    for (const credId of valueSets) {
-      await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_CREDENTIAL_SET, credId, {
-        slot: credId, set: true,
-      });
+    for (const a of toAdd) {
+      await client.query(
+        `INSERT INTO mcp_server_headers (server_id, key, value_plain, sensitive, updated_by)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [id, a.key, a.value, a.sensitive, actorId]);
+      if (a.sensitive) {
+        await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_CREDENTIAL_SET, a.key, { key: a.key, set: true });
+      }
     }
 
-    await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_SERVER_UPDATED, mark, { changed });
+    await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_SERVER_UPDATED, row.mark, {
+      changed,
+      header_keys: resulting.map((h) => h.key),
+      sensitive_keys: resulting.filter((h) => h.sensitive).map((h) => h.key),
+    });
     return getServer(client, id);
   });
 }
 
-/** `DELETE /api/admin/mcp/servers/:id`：删服务器（凭据/授权级联；调用历史保留）。 */
+/** `DELETE /api/admin/mcp/servers/:id`：删服务器（请求头/授权级联；调用历史保留）。 */
 export async function deleteServer(pool, id, { actorId = null } = {}) {
   return withTransaction(pool, async (client) => {
     const result = await client.query('DELETE FROM mcp_servers WHERE id = $1 RETURNING id, mark', [id]);
@@ -603,16 +573,12 @@ export async function deleteServer(pool, id, { actorId = null } = {}) {
   });
 }
 
-/** 启用闸的三种不满足原因（§4/§6.1）；顺序固定，便于前端与测试比对。 */
+/** 启用闸的不满足原因（§4/§6.1）；请求头值恒存在 ⇒ 只剩 `not_tested` / `tools_not_refreshed`。顺序固定。 */
 export async function serverGateReasons(db, serverId) {
   const row = (await db.query(
     `SELECT s.last_check_ok, s.tools_cache FROM mcp_servers s WHERE s.id = $1`, [serverId])).rows[0];
   if (!row) throw notFound('MCP 服务器', 'the MCP server does not exist');
-  const missing = (await db.query(
-    `SELECT COUNT(*)::int AS n FROM mcp_server_credentials
-      WHERE server_id = $1 AND required AND value_plain IS NULL`, [serverId])).rows[0];
   const reasons = [];
-  if (Number(missing?.n ?? 0) > 0) reasons.push('missing_credentials');
   if (row.last_check_ok !== true) reasons.push('not_tested');
   if (toolsOf(row.tools_cache).length === 0) reasons.push('tools_not_refreshed');
   return reasons;
@@ -646,84 +612,10 @@ export async function setServerEnabled(pool, id, enabled, { actorId = null } = {
 }
 
 // ---------------------------------------------------------------------------
-// §3 凭据写面（只写不读）
+// ---------------------------------------------------------------------------
+// §3 请求头读面见 §2（'readHeaderRows' / 'readHeaderDtos'）——issue #1250 起凭据写面退役，请求头随服务器 CRUD 一簇读写。
 // ---------------------------------------------------------------------------
 
-/**
- * `GET /api/admin/mcp/servers/:id/credentials`：只回声明与 `has_value`，**绝不回值**。
- * SQL 里就**不选** `value_plain`（不是选出来再丢掉）——漏一行 map 也泄不出去。
- */
-export async function listCredentials(pool, serverId, { skipServerCheck = false } = {}) {
-  if (!skipServerCheck) {
-    const exists = await pool.query('SELECT 1 AS one FROM mcp_servers WHERE id = $1', [serverId]);
-    if (exists.rows.length === 0) throw notFound('MCP 服务器', 'the MCP server does not exist');
-  }
-  const result = await pool.query(
-    `SELECT id, target, required, description, (value_plain IS NOT NULL) AS has_value, updated_at
-       FROM mcp_server_credentials WHERE server_id = $1 ORDER BY id`, [serverId]);
-  return result.rows.map((row) => ({
-    id: row.id,
-    target: row.target,
-    required: row.required === true,
-    description: row.description ?? '',
-    has_value: row.has_value === true,
-    updated_at: iso(row.updated_at),
-  }));
-}
-
-async function requireSlot(client, serverId, credId) {
-  const row = (await client.query(
-    'SELECT 1 AS one FROM mcp_server_credentials WHERE server_id = $1 AND id = $2', [serverId, credId])).rows[0];
-  if (!row) throw notFound('凭据', 'the credential does not exist');
-}
-
-/**
- * 凭据值/声明变化 ⇒ 重置闸（§3 Config invalidation）+ `config_version + 1`（CAS 代际：
- * 进行中的 test / refresh 拿旧代际去写闸时会 0 行命中，旧结果不会重新满足启用闸）。
- */
-async function resetServerGate(client, serverId) {
-  await client.query(
-    `UPDATE mcp_servers
-        SET last_check_ok = false, tools_cache = '[]'::jsonb, tools_cache_at = NULL,
-            config_version = config_version + 1, updated_at = now()
-      WHERE id = $1`, [serverId]);
-}
-
-/** `PUT /api/admin/mcp/servers/:id/credentials/:slot`：写值（只写不读；`:slot` 现为不透明 id）。 */
-export async function setCredentialValue(pool, serverId, slot, value, { actorId = null } = {}) {
-  const credId = validateCredentialId(slot, { field: 'slot' });
-  const secret = validateCredentialValue(value);
-  return withTransaction(pool, async (client) => {
-    await requireSlot(client, serverId, credId);
-    await client.query(
-      `UPDATE mcp_server_credentials SET value_plain = $3, updated_at = now(), updated_by = $4
-        WHERE server_id = $1 AND id = $2`, [serverId, credId, secret, actorId]);
-    await resetServerGate(client, serverId);
-    // §7 值面：`{slot, set}` **只有这两个键**——不含值、不含长度、不含哈希。
-    await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_CREDENTIAL_SET, credId, {
-      slot: credId, set: true,
-    });
-    return { slot: credId, set: true };
-  });
-}
-
-/** `DELETE /api/admin/mcp/servers/:id/credentials/:slot`：清值（置 NULL）+ 重置闸。 */
-export async function clearCredentialValue(pool, serverId, slot, { actorId = null } = {}) {
-  const credId = validateCredentialId(slot, { field: 'slot' });
-  return withTransaction(pool, async (client) => {
-    await requireSlot(client, serverId, credId);
-    await client.query(
-      `UPDATE mcp_server_credentials SET value_plain = NULL, updated_at = now(), updated_by = $3
-        WHERE server_id = $1 AND id = $2`, [serverId, credId, actorId]);
-    await resetServerGate(client, serverId);
-    await writeAuditOrThrow(client, actorId, ACTIONS.ADMIN_MCP_CREDENTIAL_CLEARED, credId, {
-      slot: credId, set: false,
-    });
-    return { slot: credId, set: false };
-  });
-}
-
-// ---------------------------------------------------------------------------
 // §4 授权矩阵
 // ---------------------------------------------------------------------------
 
@@ -949,19 +841,17 @@ async function readServerForUpstream(db, id) {
   return row;
 }
 
-/** 本次调用注入的凭据值列表（脱敏真源；空值 / 非字符串跳过）。 */
-function secretsOf(credentialRows) {
-  return (Array.isArray(credentialRows) ? credentialRows : [])
+/** 本次调用要脱敏的值：只取敏感请求头（sensitive=true）的 value（非敏感值不脱敏，避免误伤正常回显）。 */
+function secretsOf(headerRows) {
+  return (Array.isArray(headerRows) ? headerRows : [])
+    .filter((c) => c?.sensitive === true)
     .map((c) => (typeof c?.value_plain === 'string' && c.value_plain !== '' ? c.value_plain : null))
     .filter((v) => v !== null);
 }
 
-/** 带上 `value_plain` 的凭据行——**只**喂给上游客户端建头，绝不回给读面。 */
+/** 上游建头用的请求头行（`{ key, value_plain, sensitive }`）——**只**喂给上游客户端，绝不回给读面。 */
 async function readCredentialRows(db, serverId) {
-  const result = await db.query(
-    `SELECT id, target, required, value_plain FROM mcp_server_credentials
-      WHERE server_id = $1 ORDER BY id ASC`, [serverId]);
-  return result.rows ?? [];
+  return readHeaderRows(db, serverId);
 }
 
 /** 操作者快照（admin 用户）：`login` + 其角色。查不到 ⇒ 各字段 null（日志不缺口，快照留空）。 */
@@ -1209,9 +1099,6 @@ export async function listServersForUser(pool, userId) {
       WHERE s.enabled = true
         AND s.last_check_ok = true
         AND jsonb_array_length(COALESCE(s.tools_cache, '[]'::jsonb)) > 0
-        AND NOT EXISTS (
-              SELECT 1 FROM mcp_server_credentials c
-               WHERE c.server_id = s.id AND c.required AND c.value_plain IS NULL)
       ORDER BY s.mark ASC, s.id ASC`, [role.role_id])).rows ?? [];
   return {
     servers: rows.map((row) => ({
@@ -1294,10 +1181,9 @@ export async function callToolForUser(pool, {
   if (server.enabled !== true) {
     return denyCall(pool, { fdeName, mark: markName, tool: toolName, reason: 'disabled', userId, log });
   }
-  // ③ 启用闸（必需凭据齐 / 测过 / 工具缓存非空）
+  // ③ 启用闸（测过 / 工具缓存非空；请求头值恒存在，不再有「缺凭据」）
   const credentials = await readCredentialRows(pool, server.id);
-  const missingCredential = credentials.some((c) => c.required === true && (c.value_plain === null || c.value_plain === undefined));
-  if (missingCredential || server.last_check_ok !== true || toolsOf(server.tools_cache).length === 0) {
+  if (server.last_check_ok !== true || toolsOf(server.tools_cache).length === 0) {
     return denyCall(pool, { fdeName, mark: markName, tool: toolName, reason: 'not_ready', userId, log });
   }
   // ④ 角色授权（没有角色 / 没 grant 行 / grant 的 tools 不含本次工具 ⇒ 一律拒）

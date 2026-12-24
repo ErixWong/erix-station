@@ -513,13 +513,13 @@ test('#964⑤b MCP 平台凭据审计 details 只有 {slot,set}（绝不含值�
   // 现行是 MCP 平台的 admin.mcp_credential_set / admin.mcp_credential_cleared（ACTIONS 常量引用）。
   const src = readSrc('mcp-platform.js');
   for (const [name, expectSet] of [['ADMIN_MCP_CREDENTIAL_SET', 'true'], ['ADMIN_MCP_CREDENTIAL_CLEARED', 'false']]) {
-    // issue #1248：写侧局部变量由 slotName 改名 credId（slot 现为不透明 id）；正则只钉「action 常量后紧跟标识符 + {…}」，不绑死变量名。
-    const m = src.match(new RegExp(`${name},\\s*\\w+,\\s*\\{([^}]*)\\}`));
+    // issue #1250：写侧 details 改为 {key, set}（key = 请求头名）；正则只钉「action 常量后紧跟一个标识符/属性访问 + {…}」，不绑死变量名。
+    const m = src.match(new RegExp(`${name},\\s*(?:[\\w.]+),\\s*\\{([^}]*)\\}`));
     assert.ok(m, `${name} 的 details 字面量没找到（写侧被重构？测试需同步）`);
     const d = m[1];
     const keys = [...d.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:/g)].map((x) => x[1]).sort();
-    assert.ok(JSON.stringify(keys) === JSON.stringify(['set', 'slot']) && d.includes(`set: ${expectSet}`),
-      `${name} details 只能是 {slot, set}，实得：{${d.trim()}}`);
+    assert.ok(JSON.stringify(keys) === JSON.stringify(['key', 'set']) && d.includes(`set: ${expectSet}`),
+      `${name} details 只能是 {key, set}，实得：{${d.trim()}}`);
     assert.ok(!/\bvalue\b|\btoken\b|\bsecret\b/.test(d), `${name} details 不得含值：${d}`);
   }
 });

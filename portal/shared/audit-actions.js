@@ -344,13 +344,13 @@ export const AUDIT_ACTIONS = Object.freeze([
   }),
   Object.freeze({
     action: 'admin.mcp_credential_set', namespace: 'admin', severity: 'high',
-    readAudit: 'not_required', why: '写 MCP 平台凭据值是安全信号（high）；只记 {slot, set}，值/长度/哈希绝不入账。', labelKey: 'audit.action.admin.mcp_credential_set',
-    fields: Object.freeze(['slot', 'set']),
+    readAudit: 'not_required', why: '写 MCP 平台敏感请求头值是安全信号（high）；只记 {key, set}，值/长度/哈希绝不入账。', labelKey: 'audit.action.admin.mcp_credential_set',
+    fields: Object.freeze(['key', 'set']),
   }),
   Object.freeze({
     action: 'admin.mcp_credential_cleared', namespace: 'admin', severity: 'high',
-    readAudit: 'not_required', why: '清 MCP 平台凭据值是安全信号（high）；只记 {slot, set:false}。', labelKey: 'audit.action.admin.mcp_credential_cleared',
-    fields: Object.freeze(['slot', 'set']),
+    readAudit: 'not_required', why: '删 MCP 平台敏感请求头是安全信号（high）；只记 {key, set:false}。', labelKey: 'audit.action.admin.mcp_credential_cleared',
+    fields: Object.freeze(['key', 'set']),
   }),
   Object.freeze({
     action: 'admin.mcp_grant_updated', namespace: 'admin', severity: 'normal',

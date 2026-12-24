@@ -102,53 +102,40 @@ export function validateUpstreamUrl(raw) {
 }
 
 /**
- * 凭据行（`mcp_server_credentials` 的 `{id, target, required, value_plain}`；`id` 为后端生成的不透明 ID）→ 注入头。
- * - 只有 `value_plain` 非空的凭据才注入；
- * - `required` 但没值 ⇒ `mcp_credential_missing`（**不发起上游请求**），`details.slots` 只带凭据 id（无 id 才退到 target）；
- * - 头名非法 / 撞保留头 / 同目标重复大小写不敏感 ⇒ `mcp_bad_response`（配置坏了，不是网络错）。
- * ⚠ 任何错误文案都**不含**凭据值（`details.slots` 只有 id/target）。
+ * 请求头行（`mcp_server_headers` 的 `{ key, value_plain, sensitive }`，issue #1250）→ 注入头。
+ * - 值恒存在（`value_plain` NOT NULL）；空值（防御）跳过注入；不再有「必需凭据缺失」态；
+ * - 头名非法 / 撞保留头 / 同头名大小写不敏感重复 ⇒ `mcp_bad_response`（配置坏了，不是网络错）。
+ * ⚠ 任何错误文案都**不含**值（`details` 只有 `key`）。
  */
-export function buildCredentialHeaders(credentials = []) {
+export function buildHeaders(headerRows = []) {
   const headers = {};
-  const seen = new Map(); // 小写头名 → 凭据 id
-  const missing = [];
-  for (const raw of Array.isArray(credentials) ? credentials : []) {
+  const seen = new Map(); // 小写头名 → key
+  for (const raw of Array.isArray(headerRows) ? headerRows : []) {
     if (!raw || typeof raw !== 'object') continue;
-    // 标签只用不可变 id（issue #1248）；无 id 才退到 target。绝不泄值。
-    const slot = (typeof raw.id === 'string' && raw.id !== '') ? raw.id : String(raw.target ?? '');
-    const target = typeof raw.target === 'string' ? raw.target.trim() : '';
+    const key = typeof raw.key === 'string' ? raw.key.trim() : '';
     const value = typeof raw.value_plain === 'string' && raw.value_plain !== '' ? raw.value_plain : null;
-    if (value === null) {
-      if (raw.required === true) missing.push(slot);
-      continue;
-    }
-    if (!HEADER_TOKEN_RE.test(target) || RESERVED_HEADER_SET.has(target.toLowerCase())) {
-      throw new UpstreamError(UPSTREAM_ERRORS.BAD_RESPONSE, `凭据槽 ${slot} 的头部名不合法（非法 token 或撞传输层保留头）`, {
-        en: `the header name of credential slot ${slot} is not usable`,
-        details: { slot },
+    if (value === null) continue; // 空值（防御）：不注入
+    if (!HEADER_TOKEN_RE.test(key) || RESERVED_HEADER_SET.has(key.toLowerCase())) {
+      throw new UpstreamError(UPSTREAM_ERRORS.BAD_RESPONSE, `请求头 ${key} 的头名不合法（非法 token 或撞传输层保留头）`, {
+        en: `the header name ${key} is not usable`,
+        details: { key },
       });
     }
     if (CONTROL_RE.test(value)) {
-      throw new UpstreamError(UPSTREAM_ERRORS.BAD_RESPONSE, `凭据槽 ${slot} 的值含控制字符，拒绝注入`, {
-        en: `the value of credential slot ${slot} contains control characters`,
-        details: { slot },
+      throw new UpstreamError(UPSTREAM_ERRORS.BAD_RESPONSE, `请求头 ${key} 的值含控制字符，拒绝注入`, {
+        en: `the value of header ${key} contains control characters`,
+        details: { key },
       });
     }
-    const key = target.toLowerCase();
-    if (seen.has(key)) {
-      throw new UpstreamError(UPSTREAM_ERRORS.BAD_RESPONSE, `凭据槽 ${slot} 与 ${seen.get(key)} 注入到同一个头部`, {
-        en: `credential slots ${slot} and ${seen.get(key)} inject the same header`,
-        details: { slot },
+    const lower = key.toLowerCase();
+    if (seen.has(lower)) {
+      throw new UpstreamError(UPSTREAM_ERRORS.BAD_RESPONSE, `请求头 ${key} 与 ${seen.get(lower)} 注入到同一个头部`, {
+        en: `headers ${key} and ${seen.get(lower)} inject the same header`,
+        details: { key },
       });
     }
-    seen.set(key, slot);
-    headers[target] = value;
-  }
-  if (missing.length > 0) {
-    throw new UpstreamError(UPSTREAM_ERRORS.CREDENTIAL_MISSING, `缺少必需凭据：${missing.join('、')}`, {
-      en: `required credentials are missing: ${missing.join(', ')}`,
-      details: { slots: missing },
-    });
+    seen.set(lower, key);
+    headers[key] = value;
   }
   return headers;
 }
@@ -392,9 +379,11 @@ export function createUpstreamClient({
   server = {}, credentials = [], fetchImpl, timeoutMs,
 } = {}) {
   const url = validateUpstreamUrl(server?.url);
-  const headers = buildCredentialHeaders(credentials);
-  // 本次注入的凭据值列表（脱敏真源，所有出口都用它；值含特殊字符 ⇒ 只按字符串字面替换）。
-  const secretValues = Object.values(headers).filter((v) => typeof v === 'string' && v !== '');
+  const headers = buildHeaders(credentials);
+  // 脱敏真源：只取敏感请求头（sensitive=true）的 value；非敏感值不脱敏，避免误伤正常回显。
+  const secretValues = (Array.isArray(credentials) ? credentials : [])
+    .filter((c) => c?.sensitive === true && typeof c.value_plain === 'string' && c.value_plain !== '')
+    .map((c) => c.value_plain);
   const credentialHeaderNames = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
   const httpFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
   if (typeof httpFetch !== 'function') {
