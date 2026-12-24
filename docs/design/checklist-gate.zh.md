@@ -59,9 +59,29 @@
 - 缺点：多一个 FDE/席位；评估之间必须强制隔离（每次评估独立工作目录/容器、清理）；扩展/排队；它的凭据/权限要收窄。
 - 未定：数字员工是给完整 FDE 工位还是轻量 checker worker；在 users/roles 里怎么表示（不可登录账号？）；如何审计。
 
+**admin 容器变体**：把 checker 跑在 admin 的 FDE 容器里，技术上只有在 admin 账号有工位（`fde_name` + 容器）时才成立。内置 bootstrap admin 没有 `fde_name`/容器，而且 admin 账号可能是人的个人工作区。建议用**admin 拥有的专用评审账号/容器**（数字员工式），而不是个人 admin 容器；如果确实用 admin 容器，应专用于评审任务，不混入人的工作/密钥。
+
 ### 方案 D —— portal 侧无容器 worker
 
 - 只适合确定性/机械检查；无法忠实跑项目构建/测试或使用项目运行时；单独不足以做 agent checklist 评估。
+
+### 3.1 接单钩子（无需入站通道）
+
+- FDE 容器不 publish 端口、没有入站控制通道；所有平台交互都是出站。现成钩子是 **run 队列 + agentd 长轮询 claim**：agentd 通过 `/api/internal/claim` 领任务（长轮询 hold + DB NOTIFY 唤醒），portal 在事务里写 `run_queue` 行。
+- 建议流程：转换/发版提交时，portal 创建 `checklist_evaluation`（`pending`），并为评审用户入队一条评审 run（run ticket 扩展 `evaluation_id`、checklist 版本快照、application/commit 上下文）；评审 agentd 通过现有 claim 循环领走，跑 worker，提交结果；portal 更新评估并做打分/自动审批。
+- 不需要新的入站 webhook/钩子。复用现有 lease/attempts/重试/超时语义；评审容器停机或忙时任务留在队列；评审容器像 FDE 工位一样对账/供给。
+- 替代方案：portal 侧事件/通知只负责唤醒评审；真正任务仍必须是一行持久化队列记录（DB 是真相），不能只靠内存推送。
+
+### 3.2 评审需要的 MCP / 工具集
+
+- runner 内置工具：文件读写、shell、git（从 Git 托管 clone 精确 commit 到干净工作区；跑项目检查/测试）。
+- 结构化平台能力（MCP 或注入/run ticket 工具；最小权限）：
+  - `checklist.get` / 评估上下文（问题、版本、schema）——可注入 run ticket，免一次 MCP 往返；
+  - `application.get`（application 元数据、repo 绑定、commit SHA）——也可注入；
+  - `repo.verify` / Git 托管读检查（仓库/commit 在 main 上验证）；
+  - `evaluation.submit`（写逐项结果/评分/证据）——唯一需要的写能力；也可以用 portal internal 端点/tool；
+  - 不允许 admin console API、不接触 host 密钥、不访问申请人 FDE 文件系统/密钥。
+- 授权按评审角色走现有 MCP 平台；调用进 `mcp_call_logs`。若用平台内置 MCP server 暴露这些工具，会与 application-shelf 草案 §11 的「只做注册」边界冲突，需要明确拍板；否则注册一个外部 MCP server 或用 runner 内部工具。
 
 ### 环境要求（任一方案）
 
@@ -83,6 +103,9 @@
 ## 5. 未决问题
 
 - 环境选择：临时 checker 容器 vs 专门数字员工 FDE/工位 vs 混合（机械检查平台侧 + agent 临时容器）。
+- 用 admin 拥有的专用评审/数字员工账号/容器，还是个人 admin 容器；在 users/roles 里怎么表示、怎么供给（LLM binding、MCP 角色、工作区）。
+- 评审工具的 MCP 形态（平台内置 tool/server vs 外部注册 MCP server vs 注入 runner 工具）；最小权限授权与 `mcp_call_logs` 集成。
+- 评审任务 schema：扩展现有 `run_queue`/run ticket 还是单独 job 表；`evaluation_id`/checklist 版本/commit 上下文怎么传；重试/超时如何与评估状态交互。
 - 如果做数字员工：它是带工位的真实 FDE 用户/容器、不可登录服务账号，还是 worker 池？它的 LLM/MCP 凭据和配额归谁？
 - 任意项目的工具链/依赖 setup（通用镜像 vs 项目提供 setup/check 命令；构建/测试隔离）。
 - 自动审批范围/阈值：哪些转换可自动审批（`idea_to_project`？发版到 test？绝不上 prod？）；评分怎么算；不确定/错误怎么处理。
