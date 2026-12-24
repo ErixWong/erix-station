@@ -238,20 +238,34 @@ describe('② 新建服务器表单', () => {
   });
 });
 
-describe('③ 详情请求头只读（敏感值永不回显）', () => {
-  it('详情表只渲染 key + sensitive + 已设置/未设置，不再有设置/清除按钮或弹窗', async () => {
+describe('③ 详情请求头（敏感值掩码、非敏感值明文）', () => {
+  it('敏感行掩码（不渲染明文/State 列），非敏感行渲染明文；无槽名列、无设置/清除按钮', async () => {
     const { wrapper } = await mountView(baseHandler({
       [`GET ${SERVERS}/srv-1`]: () => json(200, {
         ...srv(),
-        headers: [cred({ has_value: true })],
+        headers: [
+          cred({ key: 'Authorization', value: null, sensitive: true, has_value: true }),
+          cred({ key: 'X-Trace', value: 'plain-value', sensitive: false, has_value: true }),
+        ],
         tools: [],
       }),
     }));
     await wrapper.get('[data-test="select-srv-1"]').trigger('click');
     await flushPromises();
-    expect(wrapper.get('[data-test="cred-row"]').attributes('data-cred-key')).toBe('Authorization');
-    expect(textOf(wrapper, 'cred-state')).toBe('已设置');
-    // 没有设置/清除按钮，也没有值输入弹窗
+    const rows = wrapper.findAll('[data-test="cred-row"]');
+    expect(rows).toHaveLength(2);
+    // 敏感行：值以掩码显示，没有明文节点，也没有旧的 State 列。
+    const secretRow = rows[0];
+    expect(secretRow.attributes('data-cred-key')).toBe('Authorization');
+    expect(secretRow.get('[data-test="cred-value-masked"]').text()).toBe('••••••');
+    expect(secretRow.find('[data-test="cred-value"]').exists()).toBe(false);
+    // 非敏感行：明文渲染在 cred-value。
+    const plainRow = rows[1];
+    expect(plainRow.attributes('data-cred-key')).toBe('X-Trace');
+    expect(plainRow.get('[data-test="cred-value"]').text()).toBe('plain-value');
+    // 无槽名列 / State 列，也没有设置/清除按钮或值弹窗。
+    expect(wrapper.find('[data-test="cred-slot-name"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="cred-state"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="cred-set-token"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="cred-clear-token"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="cred-modal"]').exists()).toBe(false);

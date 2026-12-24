@@ -500,17 +500,18 @@ onMounted(() => {
               <thead>
                 <tr class="text-xs text-black/55">
                   <th class="py-1 pr-2">{{ t('admin.mcp.headerKey') }}</th>
+                  <th class="py-1 pr-2">{{ t('admin.mcp.headerValue') }}</th>
                   <th class="py-1 pr-2">{{ t('admin.mcp.headerSensitive') }}</th>
-                  <th class="py-1 pr-2">{{ t('admin.mcp.credState') }}</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="h in detail.headers ?? []" :key="h.key" data-test="cred-row" :data-cred-key="h.key">
                   <td class="py-1 pr-2 font-mono text-xs" data-test="cred-target">{{ h.key }}</td>
-                  <td class="py-1 pr-2 text-xs">{{ h.sensitive ? t('admin.mcp.yes') : t('admin.mcp.no') }}</td>
-                  <td class="py-1 pr-2 text-xs" data-test="cred-state">
-                    {{ h.has_value ? t('admin.mcp.credSet') : t('admin.mcp.credUnset') }}
+                  <td class="py-1 pr-2 font-mono text-xs">
+                    <span v-if="h.sensitive" data-test="cred-value-masked">••••••</span>
+                    <span v-else data-test="cred-value">{{ h.value }}</span>
                   </td>
+                  <td class="py-1 pr-2 text-xs">{{ h.sensitive ? t('admin.mcp.yes') : t('admin.mcp.no') }}</td>
                 </tr>
               </tbody>
             </table>
@@ -844,40 +845,34 @@ onMounted(() => {
             v-for="(h, index) in form.headers"
             :key="index"
             data-test="form-slot-row"
-            class="grid grid-cols-1 gap-2 rounded border border-black/10 p-2 sm:grid-cols-2"
+            class="grid grid-cols-2 items-center gap-2 rounded border border-black/10 p-2 sm:grid-cols-[1fr_1fr_auto_auto]"
           >
-            <label class="grid gap-0.5 text-xs">
-              <span class="text-black/55">{{ t('admin.mcp.headerKey') }}</span>
-              <input
-                v-model="h.key"
-                :data-test="'form-header-key-' + index"
-                :placeholder="t('admin.mcp.headerKey')"
-                class="rounded border border-black/15 px-1 py-0.5 font-mono text-xs"
-              >
+            <input
+              v-model="h.key"
+              :data-test="'form-header-key-' + index"
+              :aria-label="t('admin.mcp.headerKey')"
+              :placeholder="t('admin.mcp.headerKey')"
+              class="rounded border border-black/15 px-1 py-0.5 font-mono text-xs"
+            >
+            <input
+              v-model="h.value"
+              :type="h.sensitive ? 'password' : 'text'"
+              autocomplete="new-password"
+              :data-test="'form-header-value-' + index"
+              :aria-label="t('admin.mcp.headerValue')"
+              :placeholder="h.sensitive ? t('admin.mcp.headerValueKeep') : ''"
+              class="rounded border border-black/15 px-1 py-0.5 font-mono text-xs"
+            >
+            <label class="flex items-center gap-1 text-xs">
+              <input v-model="h.sensitive" :data-test="'form-header-sensitive-' + index" type="checkbox">
+              {{ t('admin.mcp.headerSensitive') }}
             </label>
-            <label class="grid gap-0.5 text-xs">
-              <span class="text-black/55">{{ t('admin.mcp.headerValue') }}</span>
-              <input
-                v-model="h.value"
-                :type="h.sensitive ? 'password' : 'text'"
-                autocomplete="new-password"
-                :data-test="'form-header-value-' + index"
-                :placeholder="h.sensitive ? t('admin.mcp.headerValueKeep') : ''"
-                class="rounded border border-black/15 px-1 py-0.5 font-mono text-xs"
-              >
-            </label>
-            <div class="flex items-center justify-between sm:col-span-2">
-              <label class="flex items-center gap-1 text-xs">
-                <input v-model="h.sensitive" :data-test="'form-header-sensitive-' + index" type="checkbox">
-                {{ t('admin.mcp.headerSensitive') }}
-              </label>
-              <button
-                type="button"
-                :data-test="'form-header-remove-' + index"
-                class="rounded border border-red-300 px-1 py-0.5 text-xs text-red-700 hover:bg-red-50"
-                @click="removeHeaderRow(index)"
-              >{{ t('admin.mcp.removeSlot') }}</button>
-            </div>
+            <button
+              type="button"
+              :data-test="'form-header-remove-' + index"
+              class="rounded border border-red-300 px-1 py-0.5 text-xs text-red-700 hover:bg-red-50"
+              @click="removeHeaderRow(index)"
+            >{{ t('admin.mcp.removeSlot') }}</button>
           </div>
         </div>
 
