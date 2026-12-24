@@ -83,6 +83,15 @@
   - 不允许 admin console API、不接触 host 密钥、不访问申请人 FDE 文件系统/密钥。
 - 授权按评审角色走现有 MCP 平台；调用进 `mcp_call_logs`。若用平台内置 MCP server 暴露这些工具，会与 application-shelf 草案 §11 的「只做注册」边界冲突，需要明确拍板；否则注册一个外部 MCP server 或用 runner 内部工具。
 
+### 3.3 快照准备与 `other_projects` 只读挂载
+
+- **平台准备快照，不是评审 agent 自己拉**：提交评估时，portal 把指定分支/tag/ref 解析成**精确 commit SHA**（钉死，之后不再重新拉移动的分支），并在宿主机评审账号空间准备快照目录，例如 `<userSpaceRoot>/<reviewerFde>/other_projects/<evaluationId>/`。Git 托管仓库用平台凭据 clone/checkout 该精确 commit（Git 托管不可达则 fail-closed）；本地未推送的 application 在无活跃 run 前提下从 owner 的 application 目录复制到 staging 目录。
+- **稳定只读挂载**：给 reviewer/admin 容器一个稳定的 bind mount `other_projects` → `/run/erix/other_projects`（或其它固定路径），**只读**，像现有 `platform/git`/`platform/skills` 一样在容器创建时挂好。portal 在宿主机侧往里面创建每次评估的子目录即可，不需要重建容器；容器只能只读看到它。需要扩展 `JAIL_MOUNTS` 单一真值、provisioner、fde-proxy 白名单；proxy 镜像先升级。
+- **可写工作区**：容器自己的 `/tmp` 可写；评审 agent 把只读快照复制到每次评估独立的可写目录（例如 `/tmp/erix-review/<evaluationId>/`）再跑脚本/测试/构建。不要把 `other_projects` 挂成可写。证据/结果必须提交到平台（DB/artifacts），不能只留在 `/tmp`。
+- **run cwd**：runner 现在只接受 `~/projects/<name>` 作为 run cwd；需要为专用 review workspace 根扩展 session/run-ticket cwd 白名单（例如 `~/review/<evaluationId>` 或 review workspace 挂载），避免为评审注册假 application。文件 jail 的 root 就是该可写工作区；shell 在其中运行。
+- **清理**：评估进入终态（已提交或失败）后，平台删除宿主机 staging 目录 `<other_projects>/<evaluationId>` 和容器工作区（或销毁临时容器）；崩溃遗留目录由 sweeper 清理；提交的结果/证据按保留策略留在平台存储。
+- **隔离**：reviewer 容器不得挂载申请人整个 projects 根或密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。
+
 ### 环境要求（任一方案）
 
 - 精确 commit SHA/ref 快照；只读源码 clone。
@@ -103,6 +112,9 @@
 ## 5. 未决问题
 
 - 环境选择：临时 checker 容器 vs 专门数字员工 FDE/工位 vs 混合（机械检查平台侧 + agent 临时容器）。
+- `other_projects` 只读挂载只给 reviewer/admin 角色容器还是所有 FDE 容器；角色变化如何触发容器重建。
+- 快照准备细节：分支/tag → commit SHA 钉死、本地未推送 application 的复制语义、权限/symlink 检查、保留/清理。
+- reviewer 工作区 cwd 路径与 runner/session 白名单扩展（review workspace 根，不是假 application）。
 - 用 admin 拥有的专用评审/数字员工账号/容器，还是个人 admin 容器；在 users/roles 里怎么表示、怎么供给（LLM binding、MCP 角色、工作区）。
 - 评审工具的 MCP 形态（平台内置 tool/server vs 外部注册 MCP server vs 注入 runner 工具）；最小权限授权与 `mcp_call_logs` 集成。
 - 评审任务 schema：扩展现有 `run_queue`/run ticket 还是单独 job 表；`evaluation_id`/checklist 版本/commit 上下文怎么传；重试/超时如何与评估状态交互。

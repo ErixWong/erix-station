@@ -83,6 +83,15 @@ When a transition/release needs "answering the checklist", it needs an execution
   - no admin-console APIs, no host secrets, no access to the applicant's FDE filesystem/secrets.
 - Grants are per reviewer role via the existing MCP platform; calls log to `mcp_call_logs`. If an in-platform MCP server is used to expose these tools, it conflicts with the earlier "registration only" boundary (§11 of the application-shelf draft) and needs an explicit decision; otherwise register an external MCP server or use runner-internal tools.
 
+### 3.3 Snapshot staging and the `other_projects` read-only mount
+
+- **Platform prepares the snapshot, not the reviewer agent**: at evaluation submission the portal resolves the requested branch/tag/ref to an **exact commit SHA** (pin it; do not re-pull a moving branch later) and stages a snapshot on the host under the reviewer account's space, for example `<userSpaceRoot>/<reviewerFde>/other_projects/<evaluationId>/`. For Git-host-backed applications it clones/checks out that exact commit using the platform credential (fail-closed if the Git host is unreachable); for local-only applications it copies the owner's application directory (under a no-active-run precondition) into the staging directory.
+- **Stable read-only mount**: give the reviewer/admin container a stable bind mount `other_projects` → `/run/erix/other_projects` (or another fixed path) **read-only**, created at container creation like the existing `platform/git`/`platform/skills` mounts. The portal (host side) can create a per-evaluation subdirectory inside it without recreating the container; the container only sees it read-only. This requires extending the JAIL_MOUNTS single source, provisioner, and fde-proxy allowlist; deploy the proxy image first.
+- **Writable workspace**: the container has its own writable `/tmp`; the reviewer copies the read-only snapshot into a per-evaluation writable directory (for example `/tmp/erix-review/<evaluationId>/`) before running scripts/tests/builds. Do not mount `other_projects` writable. Evidence/results must be submitted to the platform (DB/artifacts), not left only in `/tmp`.
+- **Run cwd**: the runner currently accepts only `~/projects/<name>` as run cwd; extend the session/run-ticket cwd whitelist for a dedicated review workspace root (for example `~/review/<evaluationId>` or a review-workspace mount) so the reviewer does not need a fake application registration. The file jail root is that writable workspace; shell runs inside it.
+- **Cleanup**: after the evaluation reaches a terminal state (submitted or failed), the platform removes the host staging directory `<other_projects>/<evaluationId>` and the container workspace (or destroys the ephemeral container); a sweeper cleans orphaned directories after crashes. Keep the submitted results/evidence in the platform store according to retention policy.
+- **Isolation**: the reviewer container must not mount the applicant's whole projects root or secrets; only the per-evaluation snapshot is exposed read-only. The snapshot directory must be created with safe ownership/permissions and reject symlink/path escapes.
+
 ### Environment requirements (any option)
 
 - Exact commit SHA/ref snapshot; read-only source clone.
@@ -103,6 +112,9 @@ When a transition/release needs "answering the checklist", it needs an execution
 ## 5. Open questions
 
 - Environment choice: ephemeral checker container vs dedicated digital-employee FDE/workstation vs hybrid (mechanical platform-side + agent in ephemeral container).
+- Whether the `other_projects` read-only mount should exist only for reviewer/admin-role containers or all FDE containers; how role changes trigger container recreation.
+- Snapshot staging details: branch/tag → commit SHA pinning, local-only application copy semantics, permissions/symlink checks, retention/cleanup.
+- Reviewer workspace cwd path and runner/session whitelist extension (review workspace root, not a fake application).
 - Whether to use a dedicated reviewer/digital-employee account/container owned by admin vs a personal admin container; how it is represented in users/roles and provisioned (LLM binding, MCP role, workspace).
 - MCP shape for reviewer tools (in-platform tool/server vs external registered MCP server vs injected runner tools); least-privilege grants and `mcp_call_logs` integration.
 - Review job schema: extend existing `run_queue`/run ticket vs a separate job table; how `evaluation_id`/checklist version/commit context flows and how retries/timeouts interact with evaluation state.
