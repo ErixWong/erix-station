@@ -113,11 +113,26 @@ Creation/archival/delete rules:
 - **Approval page access does not depend on having a container**: admins can open the approval workbench with or without an FDE container. Container provisioning is an independent/asynchronous flow (create if needed) and must not block or fail the approval page; reviewer/checker containers are separate from human admin containers.
 - **Approval authority (simplified v1)**: `playground → idea` is approved by the owner's direct supervisor (never self-approval; users with `supervisor_id NULL` have no route to submit). `idea → project` and release approvals are allowed for **any user whose role has `roles.is_admin = true`**; no separate permission bit is added in v1 (a `can_approve_projects` bit can be introduced later if system-admin vs business-approver separation is needed).
 
-### 4.3 Platform-wide dashboard
+### 4.3 Platform-wide dashboard (business view)
 
-- A business-surface dashboard shows all `idea` and `project` applications across FDE users so everyone can see what others are working on; it is read-only for non-owners.
+- A business-surface dashboard shows all `idea` and `project` applications across FDE users so everyone can see what others are working on; it is **read-only** (no edit/approval/enter-session actions for non-owners).
+- **v1 contents**:
+  - top summary counts: total public applications, `idea` count, `project` count (optional: released project count);
+  - application cards grouped by kind: icon, display_name, owner, summary, updated_at, repository link for `project`, latest approved `release_no` if any;
+  - search/filter by kind/owner/keyword, sort by updated_at/name, pagination;
+  - read-only application detail: public docs (`overview`, `requirements`, `design`, `operations`, `decisions`, `links`), repository link, latest approved release info; no sessions/transcripts/private files;
+  - optional v1: recent approved releases list (application name, `release_no`, approved time, short commit SHA); no pending/rejected items.
 - `playground` is excluded from the public dashboard.
-- A future daily report / ranking feature may analyze platform activity; it is tracked separately and is not part of this design draft.
+- **No rankings in v1**: no access ranking, update-activity ranking, database-size ranking, or release-count ranking. These are either misleading with current data (`last_accessed_at` only covers Traefik preview HTTP traffic) or turn into KPI gaming; they are not part of this dashboard. A future analytics/daily-report feature is tracked separately.
+
+### 4.4 Operations view (admin-only)
+
+- The **operations view** is an admin-only system/health surface in the admin console (not the public business dashboard; not a ranking). It is read-only for v1; actions link to existing audited admin operations.
+- **v1 contents**:
+  - platform health: Gitea reachability/health status, portal DB status and platform DB size, container counts (running/unhealthy/stopped), agentd heartbeat freshness, reviewer/checker queue and pending precheck/doc-refresh status, port sweep status/recent enforcement events;
+  - per-FDE/owner resource view (admin only): user-space disk usage (projects/repos, `projects_ro` copies, caches/artifacts), repository sizes per application, active/pending port claims, container CPU/memory/status; platform-wide DB size is shown as a platform metric, not attributed as a per-application DB-size ranking;
+  - operational warnings: stale `projects_ro` copies/orphaned review workspaces, offboarding cleanup exclusions, Gitea fail-closed banner, sweep warnings, failed/timed-out precheck/doc-refresh jobs.
+- No public rankings or access/activity leaderboards in the ops view; raw resource usage is admin-only for capacity/cleanup decisions.
 
 ## 5. Session model
 
@@ -321,7 +336,8 @@ Creation/archival/delete rules:
 6. **Supervisor tabs + `projects_ro`**: `users.supervisor_id` maintenance, own tab + one tab per direct report with badges, stable per-FDE `projects_ro` read-only bind mount across provisioner/fde-proxy/runner boundaries, host-side copy/update/remove of authorized application copies, readonly sessions in supervisor container with supervisor's own LLM; revocation removes copy and cancels active readonly runs; no per-relationship container recreation; criteria: real-machine verification that target is unwritable, files readable, transcript inaccessible, cross-report isolation.
 7. **Release flow**: release request + platform precheck agent (clean worktree, branch pushed, remote commit matches, Gitea reachable) + background documentation refresh for release commit + precheck/doc rejection reason + admin approval + auto `release_no` assignment; Gitea special branch convention and external bridge boundary; no environment management.
 8. **Ports**: independent per-FDE port space (drop global unique index), release all old allocations, claim registry UI/API + agent runner tools, route regeneration from active claims, observation listener address, sweep/kill enforcement, audit.
-9. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
+9. **Business dashboard + operations view**: business dashboard (summary counts, grouped cards, search/filter/sort, read-only detail, optional recent approved releases; no rankings) and admin-only operations view (platform health, Gitea/DB/container/agentd/sweep status, per-FDE/owner disk/repo/port/container usage, operational warnings).
+10. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
 
 ### 13.1 Permission matrix and acceptance cases
 
@@ -338,13 +354,14 @@ Creation/archival/delete rules:
   - Release precheck rejects uncommitted/unpushed branch with a stored reason; only after precheck passes can admin approve; release_no assigned on approval; rejected releases do not consume numbers.
   - After the P5 API switch, the old session endpoint cannot create/mkdir unregistered cwd and cannot bypass the application registry.
   - Gitea unreachable: platform-wide fail-closed, prominent administrator alert, platform work refused until healthy.
+  - Business dashboard shows only public idea/project with summary counts, cards, search/filter/sort, read-only detail and optional recent approved releases; no rankings; ops view is admin-only and shows platform health plus per-FDE/owner disk/repo/port/container usage without public rankings.
 
 ## 14. Open questions
 
 - Migration backfill for existing users' `supervisor_id`: built-in admin is top-level by convention; other existing users need an assigned supervisor or explicit no-supervisor designation.
 - Metadata final field list; custom icon upload storage/validation details; documentation agent trigger/retry/conflict-review UI details.
 - Shape/contract of the agent-facing port runner tools (`port.list` / `port.claim` / `port.revoke`) and how they authenticate through the agentd per-container token; this is runner-tool scope, not MCP.
-- Full platform dashboard details (filters, detail depth, whether current versions are shown).
+- Business dashboard and operations view layout/metrics details (contents fixed in §4.3/§4.4; no rankings).
 - Repository verification API/token details and alert presentation.
 - Gitea special branch naming/protection/content; external bridge trigger and target mapping; who pushes.
 - Port sweep cadence, SIGTERM grace, warn-first vs immediate kill, `launch_command` matching rule, event table vs `audit_log`, observation column naming, whether `port_observations` unique index includes listener address/process identity, whether to retire `ports.json`.

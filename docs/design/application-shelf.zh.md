@@ -113,11 +113,26 @@
 - **审批页访问不依赖有没有容器**：admin 无论有没有 FDE 容器都能进审批工作台。容器供给是独立/异步流程（需要时创建），不能阻塞或导致审批页失败；reviewer/checker 容器与人类 admin 容器分开。
 - **审批权限（v1 精简）**：`playground → idea` 由 owner 的直接 supervisor 审批（禁止自批；`supervisor_id NULL` 的用户没有提交路由）；`idea → project` 和 release 审批允许**任何 `roles.is_admin = true` 的用户**；v1 不新增权限位（以后若需区分系统管理员与业务审批人，再加 `can_approve_projects`）。
 
-### 4.3 全平台 dashboard
+### 4.3 全平台 dashboard（业务视图）
 
-- 业务面 dashboard 展示所有 FDE 用户的 `idea` 与 `project`，让大家看到别人在干什么；对非 owner 只读。
+- 业务面 dashboard 展示所有 FDE 用户的 `idea` 与 `project`，让大家看到别人在干什么；对非 owner **只读**（无编辑/审批/进会话入口）。
+- **v1 内容**：
+  - 顶部总览计数：公开 application 总数、`idea` 数、`project` 数（可选：已发版 project 数）；
+  - 按类型分组的 application 卡片：icon、display_name、owner、summary、updated_at、`project` 的仓库链接、最新已批准 `release_no`（如有）；
+  - 搜索/按 kind/owner/关键词过滤，按 updated_at/名称排序，分页；
+  - 只读 application 详情：公开文档（`overview`、`requirements`、`design`、`operations`、`decisions`、`links`）、仓库链接、最新已批准发布信息；不展示 session/transcript/私有文件；
+  - 可选 v1：最近已批准发布列表（application 名、`release_no`、批准时间、commit 短 SHA）；不显示 pending/被拒。
 - `playground` 不进公共 dashboard。
-- 未来的每日分析日报/评比可分析平台活动；单独立项，不在本设计草案内。
+- **v1 不做排行榜**：不做访问排名、更新活跃度排名、数据库大小排名、发版次数排名。现有数据做这些会误导（`last_accessed_at` 只覆盖 Traefik 预览 HTTP 流量），或诱导 KPI 游戏；未来 analytics/日报单独开 issue。
+
+### 4.4 运维视图（仅 admin）
+
+- **运维视图**是管理台里的 admin-only 系统/健康界面（不是公共业务 dashboard，也不是排行榜）；v1 只读；操作链接到现有带审计的管理操作。
+- **v1 内容**：
+  - 平台健康：Gitea 可达性/健康状态、portal DB 状态与平台 DB 体积、容器数（running/unhealthy/stopped）、agentd 心跳新鲜度、reviewer/checker 队列与 pending 预检/文档刷新状态、端口巡检状态/最近清理事件；
+  - 按 FDE/owner 的资源视图（仅 admin）：用户空间磁盘占用（projects/repos、`projects_ro` 副本、cache/artifacts）、按 application 的仓库大小、active/pending 端口 claim、容器 CPU/内存/状态；平台 DB 体积作为平台指标展示，不做成按 application 的数据库大小排名；
+  - 运维告警：过期 `projects_ro` 副本/孤儿评审工作区、离职清理排除项、Gitea fail-closed 横幅、巡检告警、失败/超时的预检/文档刷新任务。
+- 运维视图不做公共排名或访问/活跃度榜单；原始资源占用仅 admin 用于容量/清理决策。
 
 ## 5. Session 模型
 
@@ -321,7 +336,8 @@
 6. **supervisor tabs + `projects_ro`**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的稳定每 FDE `projects_ro` 只读挂载、宿主机侧 copy/更新/删除授权 application 副本、supervisor 容器内用自己 LLM 跑只读 session；撤权删除副本并取消活跃只读 run；不需要按关系重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
 7. **发布流程**：发布请求 + 平台预检 agent（工作区干净、分支已推、远端 commit 一致、Gitea 可达）+ 针对 release commit 的后台文档刷新 + 预检/文档打回理由 + admin 审批 + 自动分配 `release_no`；Gitea 特殊分支约定与外部桥接边界；不做环境管理。
 8. **端口**：每 FDE 独立端口空间（移除全局唯一索引）、释放全部旧分配、claim 登记 UI/API + agent runner tools、按 active claims 重生成路由、观测监听地址、巡检/清理执行、审计。
-9. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
+9. **业务 dashboard + 运维视图**：业务 dashboard（总览计数、分组卡片、搜索/过滤/排序、只读详情、可选最近已批准发布；无排行榜）和 admin-only 运维视图（平台健康、Gitea/DB/容器/agentd/巡检状态、按 FDE/owner 的磁盘/仓库/端口/容器占用、运维告警）。
+10. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
 
 ### 13.1 权限矩阵与验收判据
 
@@ -338,13 +354,14 @@
   - 发布预检对未提交/未推送分支打回并保存理由；只有预检通过才能 admin 审批；通过时分配 `release_no`；被拒发布不占号。
   - P5 API 切换后，旧 session 端点不能创建/mkdir 未注册 cwd，不能绕过 application 注册表。
   - Gitea 不可达：平台级 fail-closed、显著管理员告警、恢复健康前拒绝平台工作。
+  - 业务 dashboard 只展示公开 idea/project，含总览计数、卡片、搜索/过滤/排序、只读详情和可选最近已批准发布；无排行榜；运维视图仅 admin 可见，展示平台健康和按 FDE/owner 的磁盘/仓库/端口/容器占用，不做公共排名。
 
 ## 14. 未决问题
 
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 按约定处于顶层；其他现有用户需指定主管或显式无主管。
 - 元数据最终字段清单；自定义 icon 上传存储/校验细节；文档 agent 触发/重试/冲突审阅 UI 细节。
 - agent 侧端口 runner tools（`port.list` / `port.claim` / `port.revoke`）的形态/契约，以及如何用 agentd per-container token 鉴权；这是 runner tool 范围，不是 MCP。
-- 全平台 dashboard 细节（筛选、详情深度、是否展示当前版本）。
+- 业务 dashboard 与运维视图的布局/指标细节（内容已在 §4.3/§4.4 定，无排行榜）。
 - 仓库验证 API/token 细节与告警呈现。
 - Gitea 特殊分支命名/保护/内容；外部桥接触发与目标映射；谁执行推送。
 - 端口巡检周期、SIGTERM 宽限、先告警还是直接杀、`launch_command` 匹配口径、事件表 vs `audit_log`、观测列命名、`port_observations` 唯一索引是否纳入监听地址/进程身份、是否退役 `ports.json`。
