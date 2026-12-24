@@ -70,10 +70,9 @@
 
 ### 3.2 支撑表
 
-- `application_docs`：`application_id`、`doc_type`、`title`、`content`、`updated_by`、`updated_at`。
-- `application_transitions`：流转请求、决定、证据快照、时间、操作人。
-- `transition_checklists`：`transition_kind`、`version`、`items`、`active`、`created_by`、`created_at`（管理员发布、带版本）。
-- `application_transition_checks`：`transition_id`、`checklist_version`、结构化结果与证据。
+- `application_docs`（v1 可选，长文）：`application_id`、`doc_type`、`title`、`content`、`updated_by`、`updated_at`。
+- `application_transitions`（application 类型流转）：`id`、`application_id`、`kind`（`playground_to_idea` | `idea_to_project`）、`status`（`pending` | `approved` | `rejected`）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不存 `from_kind`/`to_kind`（kind 已描述流程）；v1 不存 checklist_version/evidence（检查写死在代码里，动作进 `audit_log`）。部分唯一索引：同一 `(application_id, kind)` 同时只能一个 pending。
+- `application_releases`（project 发版 + 审批）：`id`、`application_id`、`release_no`（整数，审批通过时原子分配；pending 时为空；`UNIQUE(application_id, release_no)`）、`commit_sha`（提交时快照的 `main` HEAD）、`notes`、`status`（`pending` | `approved` | `rejected`）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。owner 不填 `git_ref`/tag；不建独立 release 审批表。
 - `users.supervisor_id`：可空自引用 `users(id)`、建索引、禁自指/成环。**`NULL` = 组织根节点；允许多个 root**（支持多个区域/工厂）。内置 `admin` 账号是 root。每个非 root 用户必须有主管（管理台新建/编辑时必须选主管或显式标记为 root，并审计）。root 身份**不带额外权限**——平台管理权限来自角色（`roles.is_admin`）。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。主管删除/调岗用 `ON DELETE RESTRICT`/显式重指派处理。平台不管理完整组织架构/部门，只管这棵 supervisor 森林。
 
 ### 3.3 session 绑定
@@ -83,9 +82,9 @@
 
 ### 3.4 端口表（摘要；细节见 §10）
 
-- `application_port_claims`：`id`、`fde_id`、`application_id`、`port`、`launch_command`、`bind_host`、`status`、审计时间；活动 claim 用**部分唯一索引** `UNIQUE(fde_id, port) WHERE status = 'active'`，保留 revoked/released 历史且不阻止复用；端口必须落在该 FDE 的已分配号段内。
+- `application_port_claims`：`id`、`fde_id`、`application_id`、`port_allocation_id`、`port`、`launch_command`、`status`、审计时间；活动 claim 用部分唯一索引 `UNIQUE(fde_id, port) WHERE status = 'active'`，保留撤销历史且不阻止复用；每个 FDE 有独立端口空间（跨 FDE 端口号可重复）。
 - `port_observations`：现有观测字段 + 监听地址（`listen_addr` / `is_loopback`），用于区分 loopback 与外部可达监听。
-- `port_allocations`：不改（FDE 号段真相）。
+- `port_allocations`：按 FDE 的端口行；保留 `UNIQUE(fde_id, port) WHERE state <> 'released'`；旧全局唯一索引移除（见 §10）。
 
 ## 4. 可见性与界面
 
@@ -97,11 +96,10 @@
 
 ### 4.2 业务面 vs 管理台
 
-- **admin console 只做系统配置**：用户/部门/角色（含 `supervisor_id` 与 IT 审批权限）、git hosts、LLM gateway、MCP server 注册/授权、系统设置/健康/审计。
-- **业务面是 FDE 用户界面**：书架、全平台 dashboard、supervisor tabs、application 详情、发布请求，以及给有权限者的**审批/总览工作台**。
+- **admin console 只做系统配置**：用户/部门/角色（含 `supervisor_id`）、git hosts、LLM gateway、MCP server 注册/授权、系统设置/健康/审计。
+- **业务面是 FDE 用户界面**：书架、全平台 dashboard、supervisor tabs、application 详情、发布请求，以及给 admin 的**审批/总览工作台**。
 - 审批是业务逻辑，不是系统配置；应放业务面，不放 admin console。admin console 可放跳转链接到业务审批页，但不重复实现业务视图。
-- IT 审批权限是角色里的业务权限位（例如 `can_approve_projects`；命名未定），在 admin console 分配。审批 UI 与待审角标在业务面，由该权限守卫。
-- 未定：IT 审批人是否必须同时是 FDE 用户账号；admin 是否默认授予 IT 审批权限（建议默认不授予，显式给）。
+- **审批权限（v1 精简）**：`playground → idea` 由 owner 的直接 supervisor 审批（禁止自批）；`idea → project` 和 release 审批允许**任何 `roles.is_admin = true` 的用户**；v1 不新增权限位（以后若需区分系统管理员与业务审批人，再加 `can_approve_projects`）。
 
 ### 4.3 全平台 dashboard
 
@@ -159,13 +157,12 @@
 - `idea → project`：需 IT 审批（+ 仓库验证）。
 - 只有 `project` 可进入发布生命周期（§9）。
 
-### 8.2 流转前置条件：可配置 checklist + agent 检查
+### 8.2 流转前置条件：检查写死在代码里（v1）
 
-- 混合方案：平台确定性检查 + 管理员发布的可配置 checklist，不做死表单门槛。
-- **平台确定性检查**（服务端）：application 存在且 kind 合法、目录存在、本地 git 仓库/提交存在、必填列存在、仓库绑定/验证、无冲突的 pending 流转、权限、平台内查重。
-- **可配置 checklist**：管理员发布带版本的 checklist；每项声明类型：机械检查、agent 检查、人工确认。提交/审批时由平台检查器（或 agent）执行并记录结构化结果与证据；checklist 版本与结果随流转快照。新版本从后续提交生效。
-- 核心结构化字段仍可用表单编辑，但门槛由 checklist 驱动。
-- 防自证：机械检查由平台判；agent 检查只给证据/建议；审批人决定。审批人不能批自己的请求。
+- v1 流程和检查**写死在代码里**（不建管理员发布的 checklist 表，不在 transition 上存 checklist_version/evidence）。
+- 平台确定性检查（服务端）：application 存在且 kind 合法、目录存在、本地 git 仓库/提交存在、必填列存在、仓库绑定/验证、无冲突 pending 流转、权限、平台内查重。
+- 动作/决定写 `audit_log`；以后需要可配置 checklist 或逐项证据再单独建表。
+- 防自证：机械检查由平台判；审批人决定；审批人不能批自己的请求。
 
 ### 8.3 查重口径
 
@@ -201,10 +198,11 @@
 
 ### 9.2 发布概念与流程
 
-- 发布是 `project` 的一个新版本：版本标识、git ref/commit、说明、证据。
-- 流程：project owner 提交发布请求 → IT 在业务面审批工作台审批 → **手动交接步骤**：把已批准版本推送到 Azure 对应仓库的某个分支。本设计止于该交接。
+- 发布是 `project` 的一个新版本。**版本号由平台自动生成**（按 application 单调递增的 `release_no`，展示为 `v1`、`v2`…；审批通过时原子分配；`UNIQUE(application_id, release_no)`）；owner 不填版本号、不打 tag。
+- 提交时平台快照项目仓库 `main` HEAD 的 `commit_sha`；owner 只填发布说明（可空）；admin 审批的就是这个 commit。不记 `git_ref`/tag。
+- 流程：project owner 提交发布请求（`status=pending`，快照 `commit_sha`）→ admin 在业务面审批工作台审批 → 通过时平台分配 `release_no` 并回填（`status=approved`）→ **手动交接步骤**：把已批准 commit/main 推送到 Azure 对应仓库分支。本设计止于该交接。
+- 被拒绝的发布不占用版本号。v1 不跟踪 handoff/已推送状态。
 - admin console 不放审批 UI；发布审批队列与其它审批一起放业务面。
-- 后续再议（记录）：版本号/tag 规则、release 状态字段、平台是否记录「已推送」标记或外部引用。
 
 ### 9.3 保持核心项目纯净（不与 Azure 深度绑定）
 
@@ -218,10 +216,12 @@
 
 ### 10.1 模型
 
-- 端口分配真相仍是 `port_allocations`（FDE 已分配号段）。
-- `application_port_claims` 按 application 登记一个或多个端口及期望启动命令。**登记即预留**：即使进程没起来，别的 application/进程也不能占用。活动唯一性用部分索引（`WHERE status = 'active'`）；保留撤销历史，端口可在事务中回收复用。
+- **端口在各自 FDE 容器的独立 network namespace 内，不 publish 到宿主机**（不变式 1 / D4）。Traefik 直接路由到 FDE 容器的 `/29` IP + 端口；两个不同 FDE 容器监听同一个端口号不会在宿主机冲突。因此端口唯一性是**按 FDE**：`UNIQUE(fde_id, port) WHERE state <> 'released'`；#246 的旧全局唯一端口索引与全局连续块池被**取代并移除**（已有分配保留；允许跨 FDE 复用端口号）。
+- 每个 FDE 有独立端口空间（保留一个安全高位范围，例如 `22000–29999`，避免撞容器系统端口；不要求连续块）。application 在 application 层面申请**一个或多个端口**。**每个 FDE 总活动端口 ≤ 10 自动批准**；超过 10 的申请需要管理员审批或拒绝（未定）。
+- `application_port_claims` 按 application 登记端口、期望启动命令，并引用对应的 `port_allocations` 行（`port_allocation_id`）。**登记即预留**：即使进程没起来，同一 FDE 内别的 application/进程也不能占用。活动唯一性用部分索引（`WHERE status = 'active'`）；保留撤销历史，端口可在事务中回收复用。
+- **登记通道**：(1) owner 在 FDE application 界面显式注册（端口 + `launch_command`）；(2) 计划中的 agent 通过 MCP 申请端口通道（形态/决策未定；若采用需要重新审视 §11「只做注册」的范围，见 §11/§14）。
 - `port_observations` 扩展监听地址，区分 loopback（`127.0.0.1` / `::1`）与外部可达监听。
-- 现有 `~/.erix/ports.json` 快照可继续由 claims + observations 派生；退役它需要替代查询通道（未决）。
+- `~/.erix/ports.json` 与 materializer 提示词由 claims/allocations 派生；旧的「整段 10 条是唯一真相」口径改为按 application 的 claim/端口清单。
 
 ### 10.2 定期巡检（sweep）
 
@@ -243,6 +243,7 @@
   - supervisor 访问用 UI + 只读挂载；
   - FDE agent 通过 claim ticket / run context 注入获得 application 上下文（id/kind/status/owner/repo）；
   - 审批与详情走 UI / 普通 API。
+- **讨论中的开放例外**：agent 通过 MCP 申请端口（§10.1）。若采用，需要平台内置 MCP server/tool 或单独注册的 MCP server 暴露端口申请能力；这会取代该能力的「只做注册」边界，需单独契约。
 - 沿用现有 MCP 权限模型。
 - 若未来平台能力调用走 MCP，日志并入现有 `mcp_call_logs`；不另设平台能力日志表。
 - 经 MCP 列 Azure 仓库清单后续再议，不影响整体架构。
@@ -257,19 +258,19 @@
 
 ## 13. 交付切片（建议）
 
-1. **设计拍板 + schema 设计**：短 ID 格式与迁移、元数据字段清单、Git 托管验证、checklist 表、`users.supervisor_id`、只读挂载路径、端口策略细节。
-2. **DB + 迁移脚本/HOWTO**：`users.supervisor_id`、`applications`、`application_docs`、流转/checklist、`chat_sessions.application_id + mode`、端口 claim/观测改动；迁移脚本 + HOWTO；判据：空库重放、dry-run/回滚幂等、现有 session cwd 对齐。
+1. **设计拍板 + schema 设计**：ID 方案与迁移、元数据字段清单、Git 托管验证、`users.supervisor_id`、只读挂载路径、端口策略细节。
+2. **DB + 迁移脚本/HOWTO**：`users.supervisor_id`、`applications`、可选 `application_docs`、`application_transitions`、`application_releases`、`chat_sessions.application_id + mode`、端口 claim/观测改动；迁移脚本 + HOWTO；判据：空库重放、dry-run/回滚幂等、现有 session cwd 对齐。
 3. **注册表 API + session 创建**：application CRUD/查询、目录缺失报错、按 `(application_id, mode)` 建 session、`/api/dirs` 退为派生视图、权限（owner / supervisor 经 `supervisor_id`）、审计。
 4. **书架 UI（自留地）**：FDE 用户面按类型分组、详情 panel、进入对话（可写）、去掉左上角 application 下拉框。
-5. **流转/审批**：流转请求、版本化 checklist 执行/快照、平台内查重硬阻止 + IT override、supervisor 审批（`playground → idea`）、IT 审批（`idea → project`）、Git 托管绑定验证、待审角标、业务面审批工作台。
+5. **流转/审批**：流转请求、写死在代码里的检查、平台内查重硬阻止 + admin override、supervisor 审批（`playground → idea`）、admin 审批（`idea → project`）、Git 托管绑定验证、待审角标、业务面审批工作台。
 6. **supervisor tabs + 只读挂载**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的只读 bind 挂载、supervisor 容器内用自己 LLM 跑只读 session、汇报者集合变化重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
-7. **发布流程**：release 请求 + IT 审批 + 手动交接定义；Gitea 特殊分支约定与外部桥接边界；不做环境管理。
-8. **端口**：claim 登记 UI/API、观测监听地址、巡检/清理执行、审计。
+7. **发布流程**：发布请求（main HEAD 快照）+ admin 审批 + 自动分配 `release_no`；Gitea 特殊分支约定与外部桥接边界；不做环境管理。
+8. **端口**：每 FDE 独立端口空间（移除全局唯一索引）、claim 登记 UI/API、观测监听地址、巡检/清理执行、审计；agent MCP 申请通道若采用再单独做。
 9. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
 
 ### 13.1 权限矩阵与验收判据
 
-- **权限矩阵**：owner — 自己的 application 读写、提交流转/发布；supervisor — 直接汇报者的被授权 application 只读、审批直接汇报者的 `playground → idea`、发起只读提问 session；IT approver — 全平台 idea/project 总览与审批（`idea → project`、发布），除非同时是 admin 否则无系统配置权；admin — admin console 系统配置，只有被显式授予业务权限时才有 IT 审批权；组织 root — 除用户自身角色外无额外权限（内置 admin root 因是内置账号而为 root）。
+- **权限矩阵**：owner — 自己的 application 读写、提交流转/发布；supervisor — 直接汇报者的被授权 application 只读、审批直接汇报者的 `playground → idea`、发起只读提问 session；admin — 全平台 idea/project 总览与审批（`idea → project`、发布）、admin console 系统配置；组织 root — 除用户自身角色外无额外权限（内置 admin root 因是内置账号而为 root）。
 - **验收判据（最低）**：
   - `playground` 与未注册目录永不出现在公共 dashboard；supervisor 可看直接汇报者的 application（含 `playground`）；未注册/隐藏目录与其他汇报者的 application 绝不暴露。
   - 跨 supervisor 隔离；撤销 `supervisor_id` 后立即阻止新 run、取消/停止活跃只读 run，过期挂载不被信任。
@@ -284,11 +285,10 @@
 - root 标记是直接用 `supervisor_id NULL` 还是管理台显式 flag/勾选（建议：`NULL` + 显式 UI 确认 + 审计）。
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 为 root；其他现有用户需指定主管或显式标 root。
 - 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
-- IT 审批权限命名与归属；IT 审批人是否必须是 FDE 用户账号；admin 是否默认获得（建议仅显式授予）。
+- 超过 10 端口自动批准配额后，申请需要管理员审批还是直接拒绝。
+- agent 通过 MCP 申请端口通道的形态（平台内置 tool/server vs 单独注册的 MCP server）与契约；这会重新审视 §11 该能力的「只做注册」边界。
 - 全平台 dashboard 细节（筛选、详情深度、是否展示当前版本）。
-- checklist item schema 与执行/证据格式；谁跑 agent 检查。
 - 仓库验证 API/token 细节与告警呈现。
-- 发布版本号/tag 规则、release 状态字段、交接/已推送状态跟踪。
 - Gitea 特殊分支命名/保护/内容；外部桥接触发与目标映射；谁执行推送。
 - 端口巡检周期、SIGTERM 宽限、先告警还是直接杀、`launch_command` 匹配口径、事件表 vs `audit_log`、观测列命名、是否退役 `ports.json`。
 - `config.json` 保留 vs 把 endpoint/model 配置移到 run-start ticket/env；`agents_md` = 项目级 `AGENTS.md` 文件保留（与平台提示词无关）。

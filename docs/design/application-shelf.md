@@ -70,10 +70,9 @@
 
 ### 3.2 Supporting tables
 
-- `application_docs`: `application_id`, `doc_type`, `title`, `content`, `updated_by`, `updated_at`.
-- `application_transitions`: transition requests, decisions, evidence snapshots, timestamps, actors.
-- `transition_checklists`: `transition_kind`, `version`, `items`, `active`, `created_by`, `created_at` (admin-published, versioned).
-- `application_transition_checks`: `transition_id`, `checklist_version`, structured results and evidence.
+- `application_docs` (optional in v1; long-form docs): `application_id`, `doc_type`, `title`, `content`, `updated_by`, `updated_at`.
+- `application_transitions` (application kind transitions): `id`, `application_id`, `kind` (`playground_to_idea` | `idea_to_project`), `status` (`pending` | `approved` | `rejected`), `requested_by`, `decided_by`, `decided_at`, `decision_note`, `created_at`. No `from_kind`/`to_kind` (the kind already describes the workflow); no checklist_version/evidence columns in v1 (checks are hardcoded in code; actions go to `audit_log`). Partial unique index: one pending transition per `(application_id, kind)`.
+- `application_releases` (project releases + approval): `id`, `application_id`, `release_no` (integer, assigned atomically on approval; nullable while pending; `UNIQUE(application_id, release_no)`), `commit_sha` (snapshot of `main` HEAD at request time), `notes`, `status` (`pending` | `approved` | `rejected`), `requested_by`, `decided_by`, `decided_at`, `decision_note`, `created_at`. No `git_ref`/tag input by the owner; no separate release-approval table.
 - `users.supervisor_id`: nullable self-reference to `users(id)`, indexed, no self-reference and no cycles. **`NULL` = organization root; multiple roots are allowed** (for multiple regions/factories). The built-in `admin` account is a root. Every non-root user must have a supervisor (admin console requires choosing a supervisor or explicitly marking the user as a root; audited). Root status grants **no extra permissions** — platform admin permissions come from the role (`roles.is_admin`). Only **direct reports** count (`WHERE supervisor_id = me`); no recursion. Supervisor deletion/reassignment must be handled with `ON DELETE RESTRICT`/explicit reassignment. The platform does not manage a full org chart/departments; only this supervisor forest.
 
 ### 3.3 Session binding
@@ -83,9 +82,9 @@
 
 ### 3.4 Port tables (summary; details in §10)
 
-- `application_port_claims`: `id`, `fde_id`, `application_id`, `port`, `launch_command`, `bind_host`, `status`, audit timestamps; active uniqueness is a **partial unique index** `UNIQUE(fde_id, port) WHERE status = 'active'` so revoked/released history does not block reuse; port must fall inside the FDE's allocated port block.
+- `application_port_claims`: `id`, `fde_id`, `application_id`, `port_allocation_id`, `port`, `launch_command`, `status`, audit timestamps; active uniqueness is a **partial unique index** `UNIQUE(fde_id, port) WHERE status = 'active'` so revoked/released history does not block reuse; each FDE has its own independent port namespace (cross-FDE port numbers may repeat).
 - `port_observations`: existing observation fields plus a listener address (`listen_addr` / `is_loopback`) to distinguish loopback from externally reachable listeners.
-- `port_allocations`: unchanged (the FDE port-block truth).
+- `port_allocations`: per-FDE port rows; keep `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique index is removed (see §10).
 
 ## 4. Visibility and surfaces
 
@@ -97,11 +96,10 @@
 
 ### 4.2 Business surface vs admin console
 
-- **Admin console is system configuration only**: users/departments/roles (including `supervisor_id` and IT-approver permission), git hosts, LLM gateway, MCP server registration/grants, system settings/health/audit.
-- **Business surface is the FDE user surface**: bookshelf, platform-wide dashboard, supervisor tabs, application details, release requests, and the **approval/overview workbench** for permission holders.
+- **Admin console is system configuration only**: users/departments/roles (including `supervisor_id`), git hosts, LLM gateway, MCP server registration/grants, system settings/health/audit.
+- **Business surface is the FDE user surface**: bookshelf, platform-wide dashboard, supervisor tabs, application details, release requests, and the **approval/overview workbench** for admins.
 - Approval is business logic, not system configuration. It belongs in the business surface, not the admin console. The admin console may link to the business approval page but must not duplicate business views.
-- IT-approver permission is a business permission bit stored in roles (for example `can_approve_projects`; exact naming open) and assigned in the admin console. The approval UI and pending badges live in the business surface and are gated by that permission.
-- Open: whether an IT approver must also be an FDE user account, and whether admins get the IT-approver permission by default (recommendation: no, grant explicitly).
+- **Approval authority (simplified v1)**: `playground → idea` is approved by the owner's direct supervisor (never self-approval). `idea → project` and release approvals are allowed for **any user whose role has `roles.is_admin = true`**; no separate permission bit is added in v1 (a `can_approve_projects` bit can be introduced later if system-admin vs business-approver separation is needed).
 
 ### 4.3 Platform-wide dashboard
 
@@ -159,13 +157,12 @@
 - `idea → project`: requires IT approval (and repository verification).
 - Only `project` can enter the release lifecycle (§9).
 
-### 8.2 Transition preconditions: configurable checklist + agent checks
+### 8.2 Transition preconditions: checks hardcoded in code (v1)
 
-- Use a hybrid of deterministic platform checks and admin-published checklists, not a static form-only gate.
-- **Deterministic platform checks** (server-side): application exists and kind is valid, directory exists, local git repository/commit present, required columns present, repository binding/verification, no conflicting pending transition, permissions, platform-internal duplicate check.
-- **Configurable checklist**: admins publish versioned checklists. Each item declares a type: mechanical check, agent check, or human confirmation. On submission/approval, the platform checker (or an agent) executes the items and records structured results and evidence. The checklist version and results are snapshotted with the transition. New checklist versions apply to subsequent submissions.
-- Core structured fields can still be edited through a form, but the gate is driven by the checklist.
-- Guard against self-attestation: mechanical checks are judged by the platform; agent checks provide evidence/recommendation only; the approver decides. Approvers cannot approve their own request.
+- Workflow and checks are **hardcoded in code** for v1 (no admin-published checklist tables, no checklist_version/evidence columns on transitions).
+- Deterministic checks (server-side): application exists and kind is valid, directory exists, local git repository/commit present, required columns present, repository binding/verification, no conflicting pending transition, permissions, platform-internal duplicate check.
+- Actions/decisions are recorded in `audit_log`; if configurable checklists or per-item evidence are needed later, add separate tables then.
+- Guard against self-attestation: the platform performs mechanical checks; approvers decide; approvers cannot approve their own request.
 
 ### 8.3 Duplicate-check policy
 
@@ -201,10 +198,11 @@
 
 ### 9.2 Release concept and flow
 
-- A release is a new version of a `project`: version identifier, git ref/commit, notes, and evidence.
-- Flow: project owner submits a release request → IT approves in the business-surface approval workbench → **manual handoff step**: push the approved version to a branch of the corresponding Azure repository. This design stops at that handoff.
+- A release is a new version of a `project`. The **platform generates the version number automatically** (per-application monotonic `release_no`, displayed as `v1`, `v2`, ...; assigned atomically on approval; `UNIQUE(application_id, release_no)`); the owner does not enter a version or create tags.
+- On submission, the platform snapshots the project repository's `main` HEAD `commit_sha`; the owner fills release notes (optional); IT/admin approves that commit. No `git_ref`/tag is recorded.
+- Flow: project owner submits a release request (`status=pending`, `commit_sha` snapshot) → admin approves in the business-surface approval workbench → on approval, the platform allocates `release_no` and fills it into the record (`status=approved`) → **manual handoff step**: push the approved commit/main to a branch of the corresponding Azure repository. This design stops at that handoff.
+- Rejected releases do not consume a release number. No handoff/pushed status is tracked in v1.
 - Admin console does not host approval UI; the release approval queue is in the business surface with other approvals.
-- Open (recorded for later): release version/tag rules, release state fields, whether the platform records a "pushed" marker or external reference.
 
 ### 9.3 Keeping the core project clean (no deep Azure binding)
 
@@ -218,10 +216,12 @@
 
 ### 10.1 Model
 
-- Port allocation truth remains `port_allocations` (the FDE's allocated block).
-- `application_port_claims` registers one or more ports per application with the expected launch command. **Registration means reservation**: even if the process is not running, another application/process must not occupy the port. Active uniqueness is partial (`WHERE status = 'active'`); revoked history is retained and the port can be reclaimed transactionally.
+- **Ports are inside each FDE container's own network namespace and are not published to the host** (invariant 1 / D4). Traefik routes directly to the FDE container's `/29` IP + port; the same port number in two different FDE containers does not conflict on the host. Port uniqueness is therefore **per FDE**: `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique port index and global contiguous-block pool from #246 are **superseded and removed** (existing allocations are kept; cross-FDE reuse is allowed).
+- Each FDE has its own independent port space (keep a safe high range, for example `22000–29999`, to avoid container system ports; no contiguous block requirement). Applications request **one or more ports** at the application level. **Total active ports per FDE ≤ 10 are auto-approved**; requests exceeding 10 require admin approval or are rejected (open decision).
+- `application_port_claims` registers ports per application with the expected launch command and a reference to the corresponding `port_allocations` row (`port_allocation_id`). **Registration means reservation**: even if the process is not running, another application/process in the same FDE must not occupy the port. Active uniqueness is partial (`WHERE status = 'active'`); revoked history is retained and the port can be reclaimed transactionally.
+- **Registration channels**: (1) explicit registration by the owner in the FDE application UI (port + `launch_command`); (2) a planned agent channel via MCP to apply for ports (shape/open decision; this would require revisiting §11's "registration only" scope — see §11 and §14).
 - `port_observations` is extended with the listener address to distinguish loopback (`127.0.0.1` / `::1`) from externally reachable listeners.
-- The existing `~/.erix/ports.json` snapshot may continue to be derived from claims + observations; retiring it requires an alternative query channel (open question).
+- `~/.erix/ports.json` and materializer prompts are derived from claims/allocations; the old wording that a whole 10-port block is the only truth is replaced by the per-application claim/port list.
 
 ### 10.2 Periodic sweep
 
@@ -243,6 +243,7 @@
   - Supervisor access uses UI + read-only mounts.
   - FDE agents receive application context (id/kind/status/owner/repo) through claim ticket / run context injection.
   - Approvals and details use UI / normal API.
+- **Open exception under discussion**: an agent-facing MCP channel to apply for ports (§10.1). If adopted, it requires either an in-platform MCP server/tool or a separately registered MCP server exposing the port-claim capability; this would supersede the "registration only" boundary for that capability and must be specified in a separate contract.
 - Existing MCP permission model is kept unchanged.
 - If platform-capability calls ever go through MCP, their logs merge into existing `mcp_call_logs`; no separate platform-capability log table.
 - Azure repository listing via MCP is deferred and does not affect the overall architecture.
@@ -257,19 +258,19 @@
 
 ## 13. Delivery slices (proposed)
 
-1. **Design decisions + schema design**: short-ID format and migration, metadata field list, Git-host verification, checklist tables, `users.supervisor_id`, read-only mount paths, port policy details.
-2. **DB + migration script/HOWTO**: `users.supervisor_id`, `applications`, `application_docs`, transitions/checklists, `chat_sessions.application_id + mode`, port claim/observation changes; migration script + HOWTO; criteria: clean replay, idempotent dry-run/rollback, existing session cwd alignment.
+1. **Design decisions + schema design**: ID scheme and migration, metadata field list, Git-host verification, `users.supervisor_id`, read-only mount paths, port policy details.
+2. **DB + migration script/HOWTO**: `users.supervisor_id`, `applications`, optional `application_docs`, `application_transitions`, `application_releases`, `chat_sessions.application_id + mode`, port claims/observations changes; migration script + HOWTO; criteria: clean replay, idempotent dry-run/rollback, existing session cwd alignment.
 3. **Registry API + session creation**: application CRUD/query, missing-directory error, create session by `(application_id, mode)`, `/api/dirs` becomes a derived view, permissions (owner / supervisor via `supervisor_id`), audit.
 4. **Bookshelf UI (own shelf)**: FDE user surface grouping by kind, detail panel, enter conversation (writable), remove top-left application dropdown.
-5. **Transitions/approvals**: transition requests, versioned checklist execution/snapshot, platform-internal duplicate hard block + IT override, supervisor approval (`playground → idea`), IT approval (`idea → project`), Git-host binding verification, pending badges, business-surface approval workbench.
+5. **Transitions/approvals**: transition requests, hardcoded checks, platform-internal duplicate hard block + admin override, supervisor approval (`playground → idea`), admin approval (`idea → project`), Git-host binding verification, pending badges, business-surface approval workbench.
 6. **Supervisor tabs + read-only mounts**: `users.supervisor_id` maintenance, own tab + one tab per direct report with badges, read-only bind mounts across provisioner/fde-proxy/runner boundaries, read-only sessions in the supervisor container with the supervisor's own LLM, container recreation on report-set changes; criteria: real-machine verification that target is unwritable, files readable, transcript inaccessible, cross-report isolation.
-7. **Release flow**: release request + IT approval + manual handoff definition; Gitea special branch convention and external bridge boundary; no environment management.
-8. **Ports**: claim registry UI/API, observation listener address, sweep/kill enforcement, audit.
+7. **Release flow**: release request (main HEAD snapshot) + admin approval + auto `release_no` assignment; Gitea special branch convention and external bridge boundary; no environment management.
+8. **Ports**: independent per-FDE port space (drop global unique index), claim registry UI/API, observation listener address, sweep/kill enforcement, audit; agent MCP claim channel separately if adopted.
 9. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
 
 ### 13.1 Permission matrix and acceptance cases
 
-- **Permission matrix**: owner — own applications read/write, submit transitions/releases; supervisor — direct reports' authorized applications read-only, approve `playground → idea` for direct reports, open readonly question sessions; IT approver — platform-wide idea/project overview and approvals (`idea → project`, releases), no system configuration unless also admin; admin — admin console system configuration, IT approval only when explicitly granted the business permission; organization root — no extra permissions beyond the user's role (the built-in admin root is root because it is built-in).
+- **Permission matrix**: owner — own applications read/write, submit transitions/releases; supervisor — direct reports' authorized applications read-only, approve `playground → idea` for direct reports, open readonly question sessions; admin — platform-wide idea/project overview and approvals (`idea → project`, releases), admin console system configuration; organization root — no extra permissions beyond the user's role (the built-in admin root is root because it is built-in).
 - **Acceptance cases (minimum)**:
   - `playground` and unregistered directories never appear on the public dashboard or in supervisor tabs; a supervisor can see direct reports' applications including `playground`; unregistered/hidden directories and other reports' applications are never exposed.
   - Cross-supervisor isolation; revoking `supervisor_id` immediately blocks new runs, cancels/stops active readonly runs, and stale mounts are not trusted.
@@ -284,11 +285,10 @@
 - Whether root designation is simply `supervisor_id NULL` or an explicit flag/checkbox in the admin console (recommendation: `NULL` + explicit UI confirmation + audit).
 - Migration backfill for existing users' `supervisor_id`: built-in admin is root; other existing users need an assigned supervisor or explicit root designation.
 - Metadata final field list; whether `application_docs` is sufficient for all long-form content.
-- IT-approver permission naming and assignment; whether IT approvers must be FDE user accounts; whether admins get it by default (recommendation: explicit grant only).
+- Whether applications exceeding the 10-port auto-approval quota require admin approval or are rejected.
+- Shape of the agent-facing MCP port-claim channel (in-platform tool/server vs separately registered MCP server) and its contract; this revisits §11's registration-only scope for that capability.
 - Full platform dashboard details (filters, detail depth, whether current versions are shown).
-- Checklist item schema and execution/evidence format; who runs agent checks.
 - Repository verification API/token details and alert presentation.
-- Release version/tag rules, release state fields, handoff/pushed status tracking.
 - Gitea special branch naming/protection/content; external bridge trigger and target mapping; who pushes.
 - Port sweep cadence, SIGTERM grace, warn-first vs immediate kill, `launch_command` matching rule, event table vs `audit_log`, observation column naming, whether to retire `ports.json`.
 - `config.json` retention vs moving endpoint/model config to run-start ticket/env; `agents_md` = project-level `AGENTS.md` files remain (unrelated to platform prompts).
