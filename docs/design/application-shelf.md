@@ -155,7 +155,7 @@
 
 ### 8.1 Kinds and transitions
 
-- `playground → idea`: requires supervisor approval and duplicate checking. Non-root users are approved by their direct supervisor. Root users (`supervisor_id IS NULL`) have no supervisor; their approval route is an open decision (for example admin/IT approver, never self-approval; §14).
+- `playground → idea`: requires supervisor approval and duplicate checking. Non-root users are approved by their direct supervisor. Root users (`supervisor_id IS NULL`) are organization/admin accounts and are not used as FDE application-work accounts; they do not submit `playground → idea`, so no approval route is defined for them.
 - `idea → project`: requires IT approval (and repository verification).
 - Only `project` can enter the release lifecycle (§9).
 
@@ -282,7 +282,6 @@
 ## 14. Open questions
 
 - Short application ID format and generation (must satisfy global ID conventions or an approved exception).
-- Approval route for a root user's `playground → idea` transition (no direct supervisor); proposal: admin/IT approver, never self-approval.
 - Whether root designation is simply `supervisor_id NULL` or an explicit flag/checkbox in the admin console (recommendation: `NULL` + explicit UI confirmation + audit).
 - Migration backfill for existing users' `supervisor_id`: built-in admin is root; other existing users need an assigned supervisor or explicit root designation.
 - Metadata final field list; whether `application_docs` is sufficient for all long-form content.

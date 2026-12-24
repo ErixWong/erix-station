@@ -155,7 +155,7 @@
 
 ### 8.1 类型与流转
 
-- `playground → idea`：需 supervisor 审批 + 查重。非 root 用户由直接 supervisor 审批；root 用户（`supervisor_id IS NULL`）没有主管，其审批路由为未决问题（例如 admin/IT 审批人，禁止自批；§14）。
+- `playground → idea`：需 supervisor 审批 + 查重。非 root 用户由直接 supervisor 审批。root 用户（`supervisor_id IS NULL`）是组织/管理账号，不用来做 FDE application 工作账号；他们不提交 `playground → idea`，因此不为其定义审批路由。
 - `idea → project`：需 IT 审批（+ 仓库验证）。
 - 只有 `project` 可进入发布生命周期（§9）。
 
@@ -282,7 +282,6 @@
 ## 14. 未决问题
 
 - application 短 ID 格式与生成方式（须满足全局 ID 约定或经批准的例外）。
-- root 用户的 `playground → idea` 审批路由（没有直接 supervisor）；建议 admin/IT 审批人，禁止自批。
 - root 标记是直接用 `supervisor_id NULL` 还是管理台显式 flag/勾选（建议：`NULL` + 显式 UI 确认 + 审计）。
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 为 root；其他现有用户需指定主管或显式标 root。
 - 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
