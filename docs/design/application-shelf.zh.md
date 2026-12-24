@@ -64,16 +64,16 @@
 - `icon`（可空 text；预置 key/emoji 或平台托管的图片上传引用）
 - `owner_user_id`
 - `kind`（`playground` | `idea` | `project`）
-- `status`（`active` | `archived`）
+- `status`（`initializing` | `active` | `archived`）
 - `summary`（短摘要）
 - 仓库绑定字段（`project` 用）：`repo_host`、`repo_org`、`repo_name`、`repo_branch`、`repo_verified_at`
 - `created_at`、`updated_at`、`archived_at`、`archived_by`
 
 创建/归档/删除规则：
 
-- **创建**：FDE 用户从书架/API 创建自己的 application；目前不限制每用户数量。创建时原子地建注册表行、`~/projects/<applicationId>` 目录、本地 git 仓库（`git init` + 初始 commit）和初始 `playground` 记录；失败则回滚已建产物。
-- **归档（软隐藏）**：`archived` 表示保留但隐藏——从 owner 书架、公共 dashboard、supervisor tabs 和 application 入口隐藏；行、文件、session、端口 claim、流转/发版记录、审计记录都保留。UI 的「删除」动作就是这个软归档（可恢复），没有单独的用户可见硬删状态。管理员可经审计/确认后**彻底删除（hard delete）**；硬删移除注册表行和所属目录，并须显式处理 session/claim/pending 记录。
-- **owner 离职**：账号停用即可；不自动转移或删除 application。代码仍在 Gitea；停用 owner 不能登录，管理员必要时可彻底删除。
+- **创建**：FDE 用户从书架/API 创建自己的 application；目前不限制每用户数量。portal 创建注册表行和目录；**portal 不做 git init/commit**（D9）：owner 容器里的初始化 run 执行 `git init` + 初始 commit，runner 确认本地 git 仓库后 application 才变为 `active`；失败保持 `initializing`，带可重试错误/清理路径。初始记录为 `playground`。
+- **归档（软隐藏）**：`archived` 表示保留但隐藏——从 owner 书架、公共 dashboard、supervisor tabs 和 application 入口隐藏；行、文件、session、端口 claim、流转/发版记录、审计记录都保留。UI 的「删除」动作就是这个软归档（可经归档筛选恢复），没有单独的用户可见硬删状态。归档会阻止新 session/run，并取消/停止该 application 的活跃 run；已有 transcript 保留。管理员可经审计/确认后**彻底删除（hard delete）**；硬删移除注册表行和所属目录，并须显式处理 session/claim/pending 记录。
+- **owner 离职**：账号停用即可；不自动转移或删除 application。**离职/用户空间清理必须保留已注册 application 的目录**（清理保留期不得删除它们）；只有管理员显式硬删才移除 application 目录。Gitea 仍是已推送项目的代码源；本地 playground 代码也不会因停用丢失。
 - **没有 root 标记**：`users.supervisor_id NULL` 表示「无主管」（内置 admin 按约定处于顶层），不是存储的 root 标记或特殊角色。`supervisor_id NULL` 的用户可以拥有 application，但**不能提交 `playground → idea`**（没有审批路由）；admin 权限只来自 `roles.is_admin`。
 
 ### 3.2 支撑表
@@ -81,14 +81,14 @@
 - 所有新表的 ID 都用有序 ID 生成器（`newId(prefix)`），不用 UUID；既有 UUID 表（`users`、`chat_sessions`、`port_allocations` 等）保留 UUID 主键。
 - `application_docs`（v1 可选，长文）：`id`（`doc_` 有序 ID）、`application_id`、`doc_type`、`title`、`content`、`updated_by`、`updated_at`。
 - `application_transitions`（application 类型流转）：`id`（`atr_` 有序 ID）、`application_id`、`kind`（`playground_to_idea` | `idea_to_project`）、`status`（`pending` | `approved` | `rejected`）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不存 `from_kind`/`to_kind`；v1 不存 checklist_version/evidence（检查写死在代码里，动作进 `audit_log`）。部分唯一索引：同一 `(application_id, kind)` 同时只能一个 pending。
-- `application_releases`（project 发版 + 审批）：`id`（`rel_` 有序 ID）、`application_id`、`release_no`（整数，审批通过时原子分配；pending 时为空；`UNIQUE(application_id, release_no)`）、`source_branch`（默认 `main`；预检记录用；owner 不填 tag/git_ref）、`commit_sha`（提交时快照的 `main` HEAD）、`notes`、`status`（`pending_precheck` | `precheck_failed` | `pending_approval` | `approved` | `rejected`）、`precheck_note`（预检打回理由）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不建独立 release 审批表。
+- `application_releases`（project 发版 + 审批）：`id`（`rel_` 有序 ID）、`application_id`、`release_no`（整数，审批通过时原子分配；pending 时为空；`UNIQUE(application_id, release_no)`）、`source_branch`（默认 `main`；预检记录用；owner 不填 tag/git_ref）、`commit_sha`（提交时快照的 `main` HEAD）、`notes`、`status`（`pending_precheck` | `precheck_failed` | `pending_approval` | `approved` | `rejected`）、`precheck_run_id`（可空，引用预检 run 的 UUID）、`precheck_attempts`、`precheck_note`（预检打回/失败理由）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不建独立 release 审批表。
 - `users.supervisor_id`：可空自引用 `users(id)`、建索引、禁自指/成环。**`NULL` = 无主管**（内置 admin 按约定处于顶层；这不是存储的 root 标记/角色）。允许多个用户 `supervisor_id NULL`。有主管的用户必须引用存在的用户；管理台新建/编辑时必须选主管或显式不设主管（并审计）。无主管的用户**不能提交 `playground → idea`**（没有审批路由）；admin 权限来自 `roles.is_admin`，不来自主管状态。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。主管删除/调岗用 `ON DELETE RESTRICT`/显式重指派处理。平台不管理完整组织架构/部门，只管这棵 supervisor 森林。
 
 ### 3.3 session 绑定
 
 - `chat_sessions` 泛化到**任意 subject 对象**，不只 application：增加 `subject_type`、`subject_id` 与 `mode`（`readonly` | `writable`）。application subject 的 `subject_id` 是 application ID。`cwd` 保留作 runner 兼容，由 subject resolver 派生（见 §5.3）。
-- subject 类型是代码侧注册表（`application`、`evaluation`、`macro`、`coach`、`system`，未来 `transition`/`release`）；每种类型有 resolver 决定授权、派生 workspace/cwd、只读根、可见性、生命周期。新 session 创建经 resolver 校验；不接受任意 `cwd`。v1 一个 session 一个 subject（未来需要多 subject 再加 join 表）。
-- 既有 UUID 表不改写；`chat_sessions` 自身保留 UUID `id`。迁移时回填既有 session（`cwd` 映射到已注册 application 的归为 application subject，否则 legacy/system subject）——见 §12。
+- subject 类型是代码侧注册表（`application`、`evaluation`、`macro`、`system`、`legacy`，未来 `transition`/`release`）；每种类型有 resolver 决定授权、派生 workspace/cwd、只读根、可见性、生命周期。`coach` **不是** subject：`session_coach` 是挂在既有 session 上的状态（按 `session_id`）。新 session 创建经 resolver 校验；不接受任意 `cwd`。v1 一个 session 一个 subject（未来需要多 subject 再加 join 表）。
+- 既有 UUID 表不改写；`chat_sessions` 自身保留 UUID `id`。迁移时按显式优先级回填既有 session（见 §5.3/§12）；不可映射的归为 `legacy`（只读/审计 resolver，不能开可写 run）。
 
 ### 3.4 端口表（摘要；细节见 §10）
 
@@ -109,7 +109,7 @@
 - **admin console 只做系统配置**：用户/部门/角色（含 `supervisor_id`）、git hosts、LLM gateway、MCP server 注册/授权、系统设置/健康/审计。
 - **业务面是 FDE 用户界面**：书架、全平台 dashboard、supervisor tabs、application 详情、发布请求，以及给 admin 的**审批/总览工作台**。
 - 审批是业务逻辑，不是系统配置；应放业务面，不放 admin console。admin console 可放跳转链接到业务审批页，但不重复实现业务视图。
-- **审批页访问不依赖有没有容器**：admin 无论有没有 FDE 容器都能进审批工作台；需要工作区/容器时单独创建。缺容器不能阻塞审批页。
+- **审批页访问不依赖有没有容器**：admin 无论有没有 FDE 容器都能进审批工作台。容器供给是独立/异步流程（需要时创建），不能阻塞或导致审批页失败；reviewer/checker 容器与人类 admin 容器分开。
 - **审批权限（v1 精简）**：`playground → idea` 由 owner 的直接 supervisor 审批（禁止自批；`supervisor_id NULL` 的用户没有提交路由）；`idea → project` 和 release 审批允许**任何 `roles.is_admin = true` 的用户**；v1 不新增权限位（以后若需区分系统管理员与业务审批人，再加 `can_approve_projects`）。
 
 ### 4.3 全平台 dashboard
@@ -132,10 +132,10 @@
 ### 5.2 supervisor 只读实现
 
 - `mode=readonly` 指**目标 application 副本在文件系统挂载层只读**，不是 supervisor 整个容器只读；supervisor 仍是 FDE 用户，可写自己的书架/application。
-- **稳定的 `projects_ro` 挂载**：每个 FDE 容器都挂一个稳定只读 bind mount：宿主机 `<userSpaceRoot>/<fdeName>/projects_ro` → 容器 `/run/erix/projects_ro`（`:ro`），在容器创建时像现有平台挂载一样挂好。**不需要因授权/关系变化重建容器**：平台在宿主机侧把授权内容 copy 进 `projects_ro` 作为子目录，容器里立即可见且只读。
-- **supervisor 访问**：对每个直接汇报者的被授权 application，平台把 application 目录 copy 到 supervisor 宿主机侧 `projects_ro/<reportUserId>/<applicationId>`（是 copy，不是 bind mount）。只读 session 的 `cwd` 指向 `/run/erix/projects_ro/<reportUserId>/<applicationId>`。未注册/隐藏目录和未授权汇报者绝不 copy；授权或源内容变化时在宿主机侧刷新/删除副本。
+- **稳定的 `projects_ro` 挂载**：每个 FDE 容器都挂一个稳定只读 bind mount：宿主机 `<userSpaceRoot>/<fdeName>/projects_ro` → 容器 `/run/erix/projects_ro`（`:ro`），在容器创建时像现有平台挂载一样挂好。宿主机目录由平台管理（root/平台属主权限，容器不可写）；平台在宿主机侧把授权内容 copy 进 `projects_ro` 作为子目录，容器里立即可见且只读。**不需要因授权/关系变化重建容器**。
+- **supervisor 访问**：对每个直接汇报者的被授权 application，平台把 application 目录 copy 到 supervisor 宿主机侧 `projects_ro/<reportUserId>/<applicationId>`（是 copy，不是 bind mount；做 realpath 校验拒绝 symlink/路径逃逸；先写临时目录再原子 rename 发布）。只读 session 的 `cwd` 指向 `/run/erix/projects_ro/<reportUserId>/<applicationId>`。未注册/隐藏目录和未授权汇报者绝不 copy；授权或源内容变化时在宿主机侧刷新/删除副本。
 - 只读挂载阻止写目标副本；写 supervisor 自己的工作区及通过 shell/网络/MCP 的副作用不限制（已记录边界）。文件不脱敏、允许查看；**transcript 不给**。
-- **撤权 fail-closed**：移除/变更 `supervisor_id` 后立即拒绝新的只读 run，取消/停止该被撤汇报者的活跃只读 run，并从 `projects_ro` 删除宿主机侧副本；过期副本不再可信。撤权/新授权都不需要重建容器。
+- **撤权 fail-closed**按顺序执行：(1) 拒绝新只读 run；(2) 取消/停止该被撤汇报者的活跃只读 run；(3) 从 `projects_ro` 删除宿主机侧副本；(4) 写审计。过期副本不再可信。撤权/新授权都不需要重建容器。
 - 要改的组件：provisioner/`shared/jail-mounts.js` 与 fde-proxy bind 白名单支持稳定 `projects_ro` 挂载；runner 文件工具边界对 `/run/erix/projects_ro` 的只读允许根；`validateRunCwd` 允许该只读路径；session/run ticket 必须携带并在创建/入队/认领/执行各环节重新校验 `subject_type`/`subject_id`、owner、`mode` 与 supervisor 授权。
 - 既有容器需要**一次性**升级/重建以加稳定 `projects_ro` 挂载；之后授权/内容变化只做宿主机文件操作。
 
@@ -145,11 +145,14 @@
 - v1/规划的 subject 类型：
   - `application`：`subject_id` = application ID。owner 得 `writable`；直接 supervisor 得 `readonly`；公共查看者无 session。派生 cwd 是 owner 的 `~/projects/<applicationId>` 或 supervisor 的 `/run/erix/projects_ro/<report>/<applicationId>` 副本。
   - `evaluation`：`subject_id` = evaluation ID（checklist/评审任务，含 release 预检）。reviewer/checker agent 使用；resolver 给评审工作区（可写副本）与评审上下文；reviewer/admin 可见；不走 application owner 语义。见 checklist-gate 草案。
-  - `macro` / `coach` / `system`：平台生成的 session（macro dispatcher/scheduler、session coach/judge、内部系统工作）。`subject_id` 标识 macro/coach/system 对象；resolver 派生现有 cwd/工作区（或为空）并限制可见性；永不出现在书架。
+  - `macro`：平台 macro session（`origin` 类似 `macro:<template>` 或 macro run 关联）；`subject_id` 标识 macro run/template。macro 审查 session（`origin` 类似 `review:<macroRunId>`）也归为 macro 相关 session，不被静默重分类成 owner application session；resolver 给现有 cwd/工作区并限制可见性。
+  - `system`：不属于 macro/evaluation/application 的平台/系统工作 session；`subject_id` 标识内部系统对象。`chat_sessions.user_id` 仍为 NOT NULL（用真实 owner/服务账号 id；不存在可空 system user）；resolver 限制可见性，永不出现在书架。
+  - `legacy`：不可映射的旧 session（隐藏/未知 cwd、origin 模糊）。`subject_id` = 旧 cwd 或 session id；resolver 只读/审计，拒绝新可写 run；迁移逐条报告。不可映射行不能没有 resolver 或获得可写能力。
   - 未来 `transition` / `release`：挂在流转/发版对象上的审批讨论 session；resolver 指向 application 快照/仓库；v1 不要求，但泛化绑定留了空间。
+- `session_coach` **不是** subject；它是挂在既有 chat session 上的状态（按 `session_id`），跟随该 session 的 subject/resolver。
 - 为什么一个 session 一个 subject：授权与 cwd 派生保持无歧义；以后需要多 subject 对话再加 join 表，不重载 `subject_id`。
 - `cwd` 仍存在 `chat_sessions` 上作为 runner 兼容的物化路径，但始终由 subject resolver 派生/校验；新 session 不接受 legacy/未知 cwd。
-- subject 生命周期：subject 归档/删除后，已有 session 保留用于审计/transcript 留存，但新 session 被拒；已有 session 是否可读由 resolver 决定。
+- subject 生命周期：subject 归档/删除后，已有 session 保留用于审计/transcript 留存，但新 session 被拒；已有 session 是否可读由 resolver 决定。归档 application 阻止新 run 并取消/停止活跃 run。
 
 ## 6. 书架 UI
 
@@ -198,7 +201,7 @@
 
 - `project` 需验证 Git 托管仓库绑定：从 application 本地仓库读 `remote.origin.url`，解析 host/org/repo/branch，确认 host 是已配置的 git host，并用 Git 托管 API 确认仓库存在且可访问；把绑定与 `repo_verified_at` 存为审批证据。
 - 验证必须覆盖 `git_hosts.mode` 两种配置：`minted`（平台 admin key）与 `per_fde_pat`（每 FDE PAT）；不能假设一定有 admin key。
-- **Git 托管不可达：平台级 fail-closed + 大声告警。** Gitea 是整个项目的硬依赖：不可达时平台必须显著告警管理员，并拒绝平台工作（新的 application/session/run/release 操作以及依赖 Git 托管的操作）直到恢复健康；不静默降级。
+- **Git 托管不可达：平台级 fail-closed + 大声告警。** Gitea 是整个项目的硬依赖：平台做健康探针；不可达时显著告警管理员，并拒绝平台工作（新的 application/session/run/release 操作以及依赖 Git 托管的操作）直到恢复健康；不静默降级。阻塞期间只允许健康/状态/告警和管理员恢复端点。
 - 未定：两种模式的具体 API 调用细节与告警 UI 细节。
 
 ### 8.5 从 cwd 驱动 session 迁移（P5 API 切换）
@@ -225,7 +228,8 @@
 ### 9.2 发布概念与流程
 
 - 发布是 `project` 的一个新版本。**版本号由平台自动生成**（按 application 单调递增的 `release_no`，展示为 `v1`、`v2`…；审批通过时原子分配；`UNIQUE(application_id, release_no)`）；owner 不填版本号、不打 tag。
-- **流程**：project owner 从业务面提交发布请求（`status=pending_precheck`；`source_branch` 默认 `main`；`commit_sha` 快照本地 `main` HEAD；发布说明可空）→ **平台侧预检 agent** 验证发布的是什么版本：工作区干净/无未提交改动、分支存在、本地 commit 已推到 Git 托管远端分支且远端 commit 与快照一致、仓库可访问（Git 托管 fail-closed）→ 失败则 `status=precheck_failed`，用 `precheck_note` 写清打回理由；owner 修复后重新提交，也可以把理由贴给自己的 agent → 通过则 `status=pending_approval` → admin 在业务面审批工作台批准/拒绝 → 通过时分配 `release_no` 并回填（`status=approved`）→ **手动交接步骤**：把已批准 commit/main 推送到 Azure 对应仓库分支。本设计止于该交接。
+- **流程**：project owner 从业务面提交发布请求（`status=pending_precheck`；`source_branch` 默认 `main`；`commit_sha` 快照本地 `main` HEAD；发布说明可空）→ portal 在专用平台侧 reviewer/checker 账号/容器（不是 owner 容器；reviewer 容器缺失/忙时 release 保持 `pending_precheck`，平台供给/对账）上入队一条**预检 run**（`precheck_run_id`、`precheck_attempts`）→ **平台侧预检 agent** 验证发布的是什么版本：工作区干净/无未提交改动、分支存在、本地 commit 已推到 Git 托管远端分支且远端 commit 与快照一致、仓库可访问（Git 托管 fail-closed）→ 失败则 `status=precheck_failed`，用 `precheck_note` 写清打回理由；owner 修复后重新提交，也可以把理由贴给自己的 agent → 通过则 `status=pending_approval` → admin 在业务面审批工作台批准/拒绝 → 通过时分配 `release_no` 并回填（`status=approved`）→ **手动交接步骤**：把已批准 commit/main 推送到 Azure 对应仓库分支。本设计止于该交接。
+- **预检执行/状态契约**：预检 run ticket 携带 `release_id`、`commit_sha`、`source_branch`、application/repo 上下文；复用现有 run_queue lease/attempts/reaper 和 review-workspace cwd 白名单。预检通过只读探针读取 owner 工作区/分支状态（`git status --porcelain`、`git rev-parse`，远端检查走 Git 托管 API/ls-remote；不做 init/commit/push/checkout/clone），并检查钉死快照内容。`precheck_run_id` 把 release 关联到 run；成功进入 `pending_approval`，失败/拒绝或超时/agent 死且有限重试耗尽进入 `precheck_failed` 并保存理由。预检未通过前 admin 不能批准；admin 可重新入队/重触发预检（审计），基础设施失败不绕过预检门槛。
 - 被拒绝的发布（预检或 admin）不占用版本号；拒绝理由存 `precheck_note`/`decision_note` 并展示给 owner。v1 不跟踪 handoff/已推送状态。
 - admin console 不放审批 UI；发布审批队列与其它审批一起放业务面。审批页对 admin 开放，不依赖其是否有容器。
 - 预检 agent 在平台侧运行（与 checklist-gate 同方向的 reviewer/checker 基础设施，不是 owner 容器）；完整可配置 checklist 门禁仍押后。
@@ -246,6 +250,7 @@
 - **旧端口迁移：全部关掉，让 agent 重新申请。** 所有既有 `port_allocations` 置为 `released`，旧 preview grants 吊销，旧 Traefik 路由移除；不把旧分配映射给任何 application，旧端口也不计入 ≤10 配额。历史行保留用于审计；agent（或 owner 经 UI）通过新 claim 模型重新申请。迁移后 Traefik 定义按当前注册表/claim 状态（仅 active claims）重新生成，不再来自旧的每 FDE 固定 10 端口池。
 - 每个 FDE 有独立端口空间（安全高位范围，例如 `22000–29999`，不要求连续块）。application 在 application 层面申请**一个或多个端口**。**每个 FDE 总活动端口 ≤ 10 自动批准**（`status=active`）；超配额请求进入 `status=pending`，需要 **admin 审批或拒绝**（批准后变 `active`，即使超过 10 也允许）。配额检查与状态变更在同一事务里加 FDE 锁；active+pending claim 预留端口（部分唯一索引），rejected/revoked 释放端口。
 - `application_port_claims` 按 application 登记端口、期望启动命令，并引用对应的 `port_allocations` 行（`port_allocation_id`）。**登记即预留**：即使进程没起来，同一 FDE 内别的 application/进程也不能占用。预留唯一性用 pending+active 的部分索引（`WHERE status IN ('pending','active')`）；保留撤销/拒绝历史，端口可在事务中回收复用。
+- **跨表一致性**：`port_allocations` 是 FDE/port/hostname/state 的权威；claim 的 `(fde_id, port)` 必须匹配引用的 allocation（`port_allocation_id`），且 `fde_id` 必须匹配 application owner。用复合 FK/唯一约束强制（例如 `port_allocations` 上 unique `(id, fde_id, port)`，claim FK `(port_allocation_id, fde_id, port)`，加 `(application_id, fde_id)` ownership 校验），和/或在同一事务里更新 claim 状态、allocation 状态、route outbox；claim/route/allocation 不得分叉。
 - **登记通道**：(1) owner 在 FDE application 界面显式注册（端口 + `launch_command`）；(2) agent 通过 **runner tools**（`port.list` / `port.claim` / `port.revoke`）申请，走 agentd per-container token 调 portal internal API——**不走 MCP**（见 §11）。
 - `port_observations` 扩展监听地址，区分 loopback（`127.0.0.1` / `::1`）与外部可达监听。
 - `~/.erix/ports.json` 与 materializer 提示词由 claims/allocations 派生；旧的「整段 10 条是唯一真相」口径改为按 application 的 claim/端口清单。
@@ -287,10 +292,11 @@
 ## 12. 旧目录迁移与兼容窗口
 
 - 提供迁移脚本/工具 + HOWTO，交宿主机 agent 执行，按显式 **expand → backfill → contract** 三阶段上线：
-  - **Expand**：新增可空列/表（`applications`、`application_transitions`、`application_releases`、`application_port_claims`、`chat_sessions.subject_type/subject_id/mode`、`users.supervisor_id`、端口观测/访问列），部署能理解新旧两种形状的代码；暂不做破坏性变更。
-  - **Backfill / 维护窗口**：停活跃 run（或等无活跃 run）；扫 `~/projects/` 一级目录（dry-run 报告隐藏/工具目录、绑定到它们的 session、无 git 目录、冲突）；创建 `applications` 行（`display_name` = 旧目录名，默认 `playground`）；**把旧目录重命名为新短 ID**；更新 `chat_sessions.cwd` 与其他引用（`macro_assignments.cwd`、经 alias log 的深链）；回填 `chat_sessions.subject_type='application'`、`subject_id=<app id>`、`mode='writable'`（cwd 能映射到 app 的），否则在迁移报告里标为 legacy/system subject；**把所有既有 port allocations 置 released**、吊销旧 preview grants、移除旧路由，并按当前注册表/claim 重新生成 Traefik 定义；校验/回滚。
-  - **Contract**：加新的 NOT NULL/CHECK/FK/unique 约束，兼容窗口后退役旧 cwd-only session 端点，移除过渡兼容代码。
-- **兼容窗口**：既有 session ID 保持有效；按 session ID 的旧链接继续可用。旧 cwd 深链/目录在窗口内经迁移 alias log 映射；旧 `POST /api/sessions` cwd 路径不得绕过注册表，窗口后被拒/退役。既有容器需要一次性升级/重建以获得稳定 `projects_ro` 挂载；之后授权变化不再需要重建。
+  - **Expand**：新增可空列/表（`applications`、`application_transitions`、`application_releases`、`application_port_claims`、`chat_sessions.subject_type/subject_id/mode`、`users.supervisor_id`、端口观测/访问列），部署能理解新旧两种形状的代码；暂不做破坏性变更；旧 cwd session 路径已限制为映射/授权路径（不自动 mkdir、不接受任意 cwd）。
+  - **Backfill / 维护窗口**：停活跃 run（或等无活跃 run）；扫 `~/projects/` 一级目录（dry-run 报告隐藏/工具目录、绑定到它们的 session、无 git 目录、冲突）；创建 `applications` 行（`display_name` = 旧目录名，默认 `playground`）；**把旧目录重命名为新短 ID**；更新 `chat_sessions.cwd` 与其他引用（`macro_assignments.cwd`、经 alias log 的深链）；按显式优先级回填 session subject：(1) 按 `origin`/macro-run 关联的 macro/review session -> `macro`；(2) 按 origin 的 evaluation/review session -> `evaluation`；(3) 其余 cwd 映射到已注册 application 的 -> `application` + `mode='writable'`；(4) 不可映射/隐藏/未知 -> `legacy`（只读/审计，无 writable run）；`session_coach` 仍是附着状态，不是 subject；**把所有既有 port allocations 置 released**、吊销旧 preview grants、移除旧路由，并按当前注册表/claim 重新生成 Traefik 定义；校验/回滚。
+  - **Contract**：加新的 NOT NULL/CHECK/FK/unique 约束，退役旧 cwd-only session 端点，移除过渡兼容代码。**门槛**：dry-run + backfill 校验 + alias log 覆盖 + 书架 UI 上线后才跑 contract；contract 后旧端点禁用/410。窗口期内旧 cwd 请求只在能映射到已注册 application/alias 且通过当前授权时接受；不自动 mkdir、不接受任意 cwd。
+- **兼容窗口**：既有 session ID 保持有效；按 session ID 的旧链接继续可用。旧 cwd 深链/目录在窗口内经迁移 alias log 映射；旧 `POST /api/sessions` cwd 路径不得绕过注册表，contract 门槛后被拒/退役。既有容器需要一次性升级/重建以获得稳定 `projects_ro` 挂载；之后授权变化不再需要重建。
+- **离职清理**：用户停用/用户空间清理必须保留已注册 application 的目录；只有管理员显式硬删才移除 application 目录（见 §3.1）。
 - 由于文件系统重命名与 DB 更新无法在单事务内原子完成，需定义迁移日志与崩溃恢复步骤；脚本必须支持 dry-run、幂等、校验、回滚。dry-run 还必须报告无 git 目录、ID/名称冲突、除 `chat_sessions.cwd` 外需更新的引用，以及不可映射/隐藏目录 session 的明确保留或回滚策略。
 - 未定：深链 alias 映射细节与维护窗口时机。
 

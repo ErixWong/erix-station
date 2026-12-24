@@ -49,12 +49,12 @@
 
 - 每次评估一个全新容器（或一小池可复用 worker），与申请人的 FDE 隔离。
 - 从 Git 托管只读 clone 精确 commit/ref 到干净工作目录；在里面跑机械检查与评审 agent。
-- 使用自己的 LLM binding/token 与 MCP 授权；资源/时间限制；不接触申请人密钥；日志/证据/产物留存；评估后销毁容器。
+- 使用自己的 LLM binding/token 与评审所需 runner-tool/MCP 授权；资源/时间限制；不接触申请人密钥；日志/证据/产物留存；评估后销毁容器。
 - 缺点：需要通用 checker 镜像/工具链或项目声明的 setup 步骤；启动/成本；依赖可复现性；到 Git 托管/LLM/MCP 的网络路径。
 
 ### 方案 C —— 专门的「数字员工」工位（评审 FDE）
 
-- 一个持久的非人类账号，有自己的 FDE 容器/工作区、LLM binding、MCP 授权；为团队/区域跑评估任务。
+- 一个持久的非人类账号，有自己的 FDE 容器/工作区、LLM binding、runner-tool/MCP 授权；为团队/区域跑评估任务。
 - 优点：工具链/缓存持久、身份稳定，可以像 FDE 用户一样给它一个「工位」；能处理很多评估。
 - 缺点：多一个 FDE/席位；评估之间必须强制隔离（每次评估独立工作目录/容器、清理）；扩展/排队；它的凭据/权限要收窄。
 - 未定：数字员工是给完整 FDE 工位还是轻量 checker worker；在 users/roles 里怎么表示（不可登录账号？）；如何审计。
@@ -80,17 +80,17 @@
   - `application.get`（application 元数据、repo 绑定、commit SHA）——注入 run ticket；
   - `repo.verify` / Git 托管读检查（仓库/commit 在 main 上验证）；
   - `evaluation.submit`（写逐项结果/评分/证据）——唯一需要的写能力；
-  - 不允许 admin console API、不接触 host 密钥、不访问申请人 FDE 文件系统/密钥。
+  - 不允许 admin console API、不接触 host 密钥、不访问申请人 FDE 文件系统或注入的密钥（快照只含钉死 commit 树/过滤副本；已提交的仓库密钥按不可信证据处理）。
 - 不使用平台内置 MCP server；`/MCP` 只留给外部客户端（见 application-shelf §11）。
 
 ### 3.3 快照准备与 `projects_ro` 只读挂载
 
-- **平台准备快照，不是评审 agent 自己拉**：提交评估时，portal 把指定分支/tag/ref 解析成**精确 commit SHA**（钉死，之后不再重新拉移动的分支），并在宿主机评审账号的 `projects_ro` 下准备快照目录，例如 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`。Git 托管仓库用平台凭据 clone/checkout 该精确 commit（Git 托管不可达则 fail-closed）；本地未推送的 application 在无活跃 run 前提下从 owner 的 application 目录复制到 staging 目录。
-- **稳定 `projects_ro` 挂载**：每个 FDE 容器（含 reviewer/admin 容器）都有同一个稳定只读 bind mount：宿主机 `<userSpaceRoot>/<fdeName>/projects_ro` → 容器 `/run/erix/projects_ro`（`:ro`），像现有 `platform/git`/`platform/skills` 一样在容器创建时挂好。portal 在宿主机侧往里面创建/删除每次评估的子目录即可，不需要重建容器；容器只能只读看到它。这取代之前的 `other_projects` 命名，需要扩展 `JAIL_MOUNTS` 单一真值、provisioner、fde-proxy 白名单；proxy 镜像先升级。既有容器需要一次性重建以加挂载。
+- **平台准备快照，不是评审 agent 自己拉，且 portal 不做 git 操作**（D9：portal 零 git 写操作，包括 clone/checkout-on-behalf）：提交评估时，portal 把指定分支/tag/ref 解析成**精确 commit SHA**（钉死，之后不再重新拉移动的分支），并在宿主机评审账号的 `projects_ro` 下准备快照目录，例如 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`。Git 托管仓库用 Git 托管的只读 archive/tarball API 拉取该精确 commit（或由 portal 之外的专用 staging run 处理；Git 托管不可达则 fail-closed），不是在 portal 里 `git clone/checkout`。本地未推送的 application 在无活跃 run 前提下由平台按显式排除策略复制文件（不执行 git 命令；跳过未跟踪/被忽略文件及 `.env*`、`*.pem`、`*.key`、凭据目录等敏感文件）。
+- **稳定 `projects_ro` 挂载**：每个 FDE 容器（含 reviewer/admin 容器）都有同一个稳定只读 bind mount：宿主机 `<userSpaceRoot>/<fdeName>/projects_ro` → 容器 `/run/erix/projects_ro`（`:ro`），像现有 `platform/git`/`platform/skills` 一样在容器创建时挂好。宿主机目录由平台管理（root/平台属主权限）；portal 在宿主机侧往里面创建/删除每次评估的子目录即可，不需要重建容器；容器只能只读看到它。这取代之前的 `other_projects` 命名，需要扩展 `JAIL_MOUNTS` 单一真值、provisioner、fde-proxy 白名单；proxy 镜像先升级。既有容器需要一次性重建以加挂载。
 - **可写工作区**：容器自己的 `/tmp` 可写；评审 agent 把只读快照复制到每次评估独立的可写目录（例如 `/tmp/erix-review/<evaluationId>/`）再跑脚本/测试/构建。不要把 `projects_ro` 挂成可写。证据/结果必须提交到平台（DB/artifacts），不能只留在 `/tmp`。
 - **run cwd**：runner 现在只接受 `~/projects/<name>` 作为 run cwd；需要为 review workspace 根扩展 session/run-ticket cwd 白名单（例如 `~/review/<evaluationId>` 或 review workspace 挂载）及 `projects_ro` 只读路径，避免为评审注册假 application。文件 jail 的 root 就是该可写工作区；shell 在其中运行。
 - **清理**：评估进入终态（已提交或失败）后，平台删除宿主机 staging 目录 `<projects_ro>/<evaluationId>` 和容器工作区（或销毁临时容器）；崩溃遗留目录由 sweeper 清理；提交的结果/证据按保留策略留在平台存储。
-- **隔离**：reviewer 容器不得挂载申请人整个 projects 根或密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。本地未推送 application 的快照需定义是否过滤 `.env`/密钥，或明确接受该边界。
+- **隔离与密钥边界**：reviewer 容器不得挂载申请人 FDE 文件系统或平台/owner 密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。快照只包含钉死 commit 的树（或过滤后的本地副本）；仓库里已提交的密钥属于评审对象，按不可信证据处理，不注入 reviewer 环境。不注入申请人 `.env`/密钥；如果快照不能完全无密钥，这个边界是明确的，不静默假设。
 
 ### 3.4 超时、存活检查与评审主 agent
 
@@ -106,14 +106,15 @@
 
 ### 环境要求（任一方案）
 
-- 精确 commit SHA/ref 快照；只读源码 clone。
+- 精确 commit SHA/ref 快照；只读源码快照（portal 不做 git clone/checkout）。
 - 跑项目检查/测试的工具链（通用镜像 vs 项目声明 setup）。
-- Git 托管访问（不可达 fail-closed）、LLM binding、checklist 所需 MCP 授权。
-- 不访问申请人 FDE 文件系统/密钥（除非明确要求）；资源/时间限制；超时/重试；产物/证据保留；清理。
+- Git 托管访问（不可达 fail-closed）、LLM binding、checklist 所需 reviewer runner tool 权限（不用 MCP server）。
+- 不注入申请人 FDE 文件系统/密钥（快照只含钉死 commit 树或过滤副本；已提交的仓库密钥按不可信评审证据处理）；资源/时间限制；超时/重试；产物/证据保留；清理。
 - 每个 commit/checklist 版本可复现结果；审计环境 id/容器/run。
 
 ## 4. 数据模型草案（未来）
 
+- 所有新表用有序 ID 生成器 `newId(prefix)`（不用 UUID；不要复用 `notifications.newId()` 那个随机 32 位 hex）；登记前缀：`chk` checklists、`ckv` checklist_versions、`cki` checklist_items、`ckb` checklist_bindings、`evl` checklist_evaluations、`evr` checklist_item_results；每个新 ID 列用导出的 DDL pattern/CHECK，新 DDL 走编号迁移（baseline `schema.sql` 保持冻结）。
 - `checklists`（`id`、`key`、`name`、`description`、时间戳）
 - `checklist_versions`（`id`、`checklist_id`、`version`、`status`、`published_by/at`；`UNIQUE(checklist_id, version)`）
 - `checklist_items`（`id`、`version_id`、`item_key`、`title`、`kind`、`check_key`、`prompt`、`blocking`、`params`、`order`）
@@ -127,7 +128,7 @@
 - 评审超时值、重试次数、存活阈值，以及 review run 是否需要专门的 watchdog/timeout override；迟到提交/重试如何与评估状态交互。
 - 可选评审主 agent 怎么供给（专用容器/run、只读 session 工具、成本上限）以及它能请求哪些动作 vs 直接执行。
 - `projects_ro` 只读挂载（application-shelf 已定：每个 FDE 一个稳定挂载）的宿主机侧 copy 刷新/清理调度。
-- 快照准备细节：分支/tag → commit SHA 钉死、本地未推送 application 的复制语义、权限/symlink 检查、保留/清理。
+- 快照准备细节：分支/tag → commit SHA 钉死、本地未推送 application 的复制排除策略、权限/symlink 检查、保留/清理。
 - reviewer 工作区 cwd 路径与 runner/session 白名单扩展（review workspace 根，不是假 application）。
 - 用 admin 拥有的专用评审/数字员工账号/容器，还是个人 admin 容器；在 users/roles 里怎么表示、怎么供给（LLM binding、runner tool 授权、工作区）。
 - 评审 runner tools（`evaluation.submit`、`repo.verify` 等）的契约与鉴权（agentd per-container token）；不走 MCP server。

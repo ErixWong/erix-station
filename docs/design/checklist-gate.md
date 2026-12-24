@@ -49,12 +49,12 @@ When a transition/release needs "answering the checklist", it needs an execution
 
 - Fresh container per evaluation (or a small pool of reusable workers), separate from the applicant's FDE.
 - Clone the exact commit/ref from the Git host (read-only) into a clean workdir; run mechanical checks and the checker agent there.
-- Own LLM binding/token and MCP grants; resource/time limits; no applicant secrets; logs/evidence/artifacts stored; container removed after evaluation.
+- Own LLM binding/token and runner-tool/MCP grants needed by the review; resource/time limits; no applicant secrets; logs/evidence/artifacts stored; container removed after evaluation.
 - Cons: needs a generic checker image/toolchain or project-declared setup steps; startup/cost; dependency reproducibility; network path to Git host/LLM/MCP.
 
 ### Option C — dedicated "digital employee" workstation (reviewer FDE)
 
-- A persistent non-human account with its own FDE container/workspace, LLM binding, and MCP grants; runs evaluation jobs for a team/region.
+- A persistent non-human account with its own FDE container/workspace, LLM binding, and runner-tool/MCP grants; runs evaluation jobs for a team/region.
 - Pros: persistent toolchain/cache, stable identity, can be given a "workstation" like an FDE user; handles many evaluations.
 - Cons: one more FDE/seat; isolation between evaluations must be enforced (per-evaluation workdir/container, cleanup); scaling/queueing; its credentials/privileges must be scoped.
 - Open: whether a digital employee gets a full FDE workstation or only a lightweight checker worker; how it is represented in users/roles (non-login account?), and how it is audited.
@@ -80,17 +80,17 @@ When a transition/release needs "answering the checklist", it needs an execution
   - `application.get` (application metadata, repo binding, commit SHA) — injected into the run ticket;
   - `repo.verify` / Git-host read checks (repository/commit-on-main verification);
   - `evaluation.submit` (write item results/score/evidence) — the only write capability needed;
-  - no admin-console APIs, no host secrets, no access to the applicant's FDE filesystem/secrets.
+  - no admin-console APIs, no host secrets, no access to the applicant's FDE filesystem or injected secrets (snapshot only contains the pinned commit tree/filtered copy; committed repo secrets are untrusted evidence).
 - No in-platform MCP server is used; `/MCP` remains for external clients only (see application-shelf §11).
 
 ### 3.3 Snapshot staging and the `projects_ro` read-only mount
 
-- **Platform prepares the snapshot, not the reviewer agent**: at evaluation submission the portal resolves the requested branch/tag/ref to an **exact commit SHA** (pin it; do not re-pull a moving branch later) and stages a snapshot on the host under the reviewer account's `projects_ro`, for example `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`. For Git-host-backed applications it clones/checks out that exact commit using the platform credential (fail-closed if the Git host is unreachable); for local-only applications it copies the owner's application directory (under a no-active-run precondition) into the staging directory.
-- **Stable `projects_ro` mount**: every FDE container (including reviewer/admin containers) has the same stable read-only bind mount: host `<userSpaceRoot>/<fdeName>/projects_ro` → container `/run/erix/projects_ro` (`:ro`), created at container creation like the existing `platform/git`/`platform/skills` mounts. The portal (host side) creates/removes per-evaluation subdirectories inside it without recreating the container; the container only sees them read-only. This replaces the earlier `other_projects` name and requires extending the JAIL_MOUNTS single source, provisioner, and fde-proxy allowlist; deploy the proxy image first. Existing containers need a one-time recreate to add the mount.
+- **Platform prepares the snapshot, not the reviewer agent**, **without portal git operations** (D9: portal performs zero git writes, including clone/checkout-on-behalf): at evaluation submission the portal resolves the requested branch/tag/ref to an **exact commit SHA** (pin it; do not re-pull a moving branch later) and stages a snapshot on the host under the reviewer account's `projects_ro`, for example `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`. For Git-host-backed applications, staging uses the Git host's read-only archive/tarball API at that exact commit (or a dedicated staging run outside the portal; fail-closed if the Git host is unreachable), not `git clone/checkout` in the portal. For local-only applications, the platform copies files with an explicit exclusion policy (no git command; skip untracked/ignored files and sensitive files such as `.env*`, `*.pem`, `*.key`, credential directories) under a no-active-run precondition.
+- **Stable `projects_ro` mount**: every FDE container (including reviewer/admin containers) has the same stable read-only bind mount: host `<userSpaceRoot>/<fdeName>/projects_ro` → container `/run/erix/projects_ro` (`:ro`), created at container creation like the existing `platform/git`/`platform/skills` mounts. The host directory is platform-managed (root/platform-owned permissions); the portal (host side) creates/removes per-evaluation subdirectories inside it without recreating the container; the container only sees them read-only. This replaces the earlier `other_projects` name and requires extending the JAIL_MOUNTS single source, provisioner, and fde-proxy allowlist; deploy the proxy image first. Existing containers need a one-time recreate to add the mount.
 - **Writable workspace**: the container has its own writable `/tmp`; the reviewer copies the read-only snapshot into a per-evaluation writable directory (for example `/tmp/erix-review/<evaluationId>/`) before running scripts/tests/builds. Do not mount `projects_ro` writable. Evidence/results must be submitted to the platform (DB/artifacts), not left only in `/tmp`.
 - **Run cwd**: the runner currently accepts only `~/projects/<name>` as run cwd; extend the session/run-ticket cwd whitelist for the review workspace root (for example `~/review/<evaluationId>` or a review-workspace mount) and the `projects_ro` read-only path so the reviewer does not need a fake application registration. The file jail root is that writable workspace; shell runs inside it.
 - **Cleanup**: after the evaluation reaches a terminal state (submitted or failed), the platform removes the host staging directory `<projects_ro>/<evaluationId>` and the container workspace (or destroys the ephemeral container); a sweeper cleans orphaned directories after crashes. Keep the submitted results/evidence in the platform store according to retention policy.
-- **Isolation**: the reviewer container must not mount the applicant's whole projects root or secrets; only the per-evaluation snapshot is exposed read-only. The snapshot directory must be created with safe ownership/permissions and reject symlink/path escapes. For local-only applications, define whether secrets (`.env`, keys) are filtered from the snapshot or explicitly accepted.
+- **Isolation and secrets boundary**: the reviewer container must not mount the applicant's FDE filesystem or platform/owner secrets; only the per-evaluation snapshot is exposed read-only. The snapshot directory must be created with safe ownership/permissions and reject symlink/path escapes. The snapshot contains only the pinned commit tree (or filtered local copy); committed secrets in the repository are part of the review target and must be treated as untrusted evidence, not injected into the reviewer environment. No applicant `.env`/keys are injected; if the snapshot cannot be made secret-free, this boundary is explicit rather than silently assumed.
 
 ### 3.4 Timeout, liveness, and the review supervisor
 
@@ -106,14 +106,15 @@ When a transition/release needs "answering the checklist", it needs an execution
 
 ### Environment requirements (any option)
 
-- Exact commit SHA/ref snapshot; read-only source clone.
+- Exact commit SHA/ref snapshot; read-only source snapshot (no portal git clone/checkout).
 - Toolchain to run the project's checks/tests (generic image vs project-declared setup).
-- Git-host access (fail-closed when unreachable), LLM binding, MCP grants needed by the checklist.
-- No access to applicant FDE filesystem/secrets (unless explicitly intended); resource/time limits; timeout/retry; artifact/evidence retention; cleanup.
+- Git-host access (fail-closed when unreachable), LLM binding, reviewer runner-tool permissions needed by the checklist (no MCP server).
+- No applicant FDE filesystem/secrets injected (snapshot only contains pinned commit tree or filtered copy; committed repo secrets are untrusted review evidence); resource/time limits; timeout/retry; artifact/evidence retention; cleanup.
 - Reproducible result per commit/checklist version; audit of environment id/container/run.
 
 ## 4. Data model sketch (future)
 
+- All new tables use the ordered-ID generator `newId(prefix)` (not UUID; do not reuse the random-hex `notifications.newId()`); register prefixes: `chk` checklists, `ckv` checklist_versions, `cki` checklist_items, `ckb` checklist_bindings, `evl` checklist_evaluations, `evr` checklist_item_results; use the exported DDL pattern/CHECK on every new ID column and add numbered migrations (baseline `schema.sql` stays frozen).
 - `checklists` (`id`, `key`, `name`, `description`, timestamps)
 - `checklist_versions` (`id`, `checklist_id`, `version`, `status`, `published_by/at`; `UNIQUE(checklist_id, version)`)
 - `checklist_items` (`id`, `version_id`, `item_key`, `title`, `kind`, `check_key`, `prompt`, `blocking`, `params`, `order`)
@@ -127,7 +128,7 @@ When a transition/release needs "answering the checklist", it needs an execution
 - Review timeout values, retry count, liveness thresholds, and whether a review run needs a dedicated watchdog/timeout override; how late submits/retries interact with evaluation state.
 - Whether/how the optional review-supervisor agent is provisioned (dedicated container/run, read-only session tools, bounded cost) and which actions it may request vs execute.
 - Whether the `projects_ro` read-only mount exists for all FDE containers (application-shelf decision: yes, one stable mount per FDE) and how host-side copy refresh/cleanup is scheduled.
-- Snapshot staging details: branch/tag → commit SHA pinning, local-only application copy semantics, permissions/symlink checks, retention/cleanup.
+- Snapshot staging details: branch/tag → commit SHA pinning, local-only application copy exclusion policy, permissions/symlink checks, retention/cleanup.
 - Reviewer workspace cwd path and runner/session whitelist extension (review workspace root, not a fake application).
 - Whether to use a dedicated reviewer/digital-employee account/container owned by admin vs a personal admin container; how it is represented in users/roles and provisioned (LLM binding, runner-tool grants, workspace).
 - Contract/authentication of the reviewer runner tools (`evaluation.submit`, `repo.verify`, etc.) via the agentd per-container token; no MCP server.
