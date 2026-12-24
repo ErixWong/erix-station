@@ -46,7 +46,7 @@
 | `PUT /api/admin/mail/settings` | ✅ | `http.js:2380` |
 | `POST /api/admin/mail/test` | ✅ | `admin.mail_test_sent` |
 | 市场：`POST/PUT items`、`publish/retire`、`secrets` | ✅ | `http.js:2618/2637/2669/2691` |
-| ~~`PUT/DELETE /api/admin/mcp/credentials/:s/:k`~~ | ⛔ 已退役（issue #1237 切片 5） | 旧的 `mcp-credentials.js` 已删除；平台面是 `PUT/DELETE /api/admin/mcp/servers/:id/credentials/:slot` ⇒ `admin.mcp_credential_set` / `admin.mcp_credential_cleared`（闸：`scripts/check-audit-coverage.mjs`，登记在 `portal/shared/audit-actions.js`） |
+| ~~`PUT/DELETE /api/admin/mcp/credentials/:s/:k`~~ | ⛔ 已退役（issue #1237 切片 5） | 旧的 `mcp-credentials.js` 已删除；平台面是随服务器写请求头（`POST/PUT /api/admin/mcp/servers/:id`，issue #1250 已废除 `…/servers/:id/credentials/:slot`），敏感行的写/删记 `admin.mcp_credential_set` / `admin.mcp_credential_cleared`，details 为 `{key, set}`（闸：`scripts/check-audit-coverage.mjs`，登记在 `portal/shared/audit-actions.js`） |
 | `PUT/DELETE /api/admin/fdes/:n/git-credential` | ✅ | `git-credential.js:269` |
 | `PUT /api/admin/tls`、`tls/rollback` | ✅ | 现网 `admin.tls_updated` 4 / `admin.tls_rolled_back` 3 |
 | `POST /api/admin/fdes/:n/provision` | ✅ | `provisioner.js:523/1008/1056` |

@@ -14,8 +14,6 @@ import {
   mcpLogPath,
   mcpLogsClearPath,
   mcpLogsQuery,
-  mcpServerCredentialPath,
-  mcpServerCredentialsPath,
   mcpServerEnabledPath,
   mcpServerLogsClearPath,
   mcpServerPath,
@@ -28,8 +26,8 @@ import {
   normalizeCallLogDetail,
   type McpCallLog,
   type McpCallLogDetail,
-  type McpCredentialDecl,
   type McpGrantMatrix,
+  type McpHeaderDecl,
   type McpLogFilter,
   type McpRefreshResult,
   type McpServer,
@@ -39,7 +37,7 @@ import {
 
 const t = i18n.global.t;
 
-/** `POST/PUT /api/admin/mcp/servers` 的请求体（`credentials` 只在带了声明时出现）。 */
+/** `POST/PUT /api/admin/mcp/servers` 的请求体（`headers` 只在带了请求头时出现）。 */
 export interface McpServerInput {
   mark?: string;
   name?: string;
@@ -47,7 +45,7 @@ export interface McpServerInput {
   url?: string;
   protocol?: string;
   timeout_ms?: number;
-  credentials?: McpCredentialDecl[];
+  headers?: McpHeaderDecl[];
 }
 
 const emptyMatrix = (): McpGrantMatrix => ({ roles: [], servers: [], grants: [] });
@@ -256,57 +254,6 @@ export const useAdminMcpStore = defineStore('adminMcp', {
         return this.serversErr;
       } finally {
         this.busy = null;
-      }
-    },
-
-    // ── 凭据（只写不读；issue #1248：路径 :slot 现为后端生成的不透明 id）─────
-    async setCredential(serverId: string, id: string, value: string): Promise<string | null> {
-      this.busy = `cred:${serverId}:${id}`;
-      this.detailErr = null;
-      try {
-        // ⚠ 值只走这一次请求体，**不进 state、不进日志**；调用方提交后清空输入框。
-        await api(mcpServerCredentialPath(serverId, id), {
-          method: 'PUT',
-          body: JSON.stringify({ value }),
-        });
-        await this.loadServerDetail(serverId);
-        await this.loadServers();
-        return null;
-      } catch (e) {
-        this.detailErr = this.mcpError(e);
-        return this.detailErr;
-      } finally {
-        this.busy = null;
-      }
-    },
-
-    async clearCredential(serverId: string, id: string): Promise<string | null> {
-      this.busy = `cred:${serverId}:${id}`;
-      this.detailErr = null;
-      try {
-        await api(mcpServerCredentialPath(serverId, id), { method: 'DELETE' });
-        await this.loadServerDetail(serverId);
-        await this.loadServers();
-        return null;
-      } catch (e) {
-        this.detailErr = this.mcpError(e);
-        return this.detailErr;
-      } finally {
-        this.busy = null;
-      }
-    },
-
-    /** 只拉凭据面（详情接口已带 credentials；这个走 `GET .../credentials`，供独立刷新用）。 */
-    async loadCredentials(serverId: string): Promise<string | null> {
-      try {
-        const data = await api<{ items?: McpServerDetail['credentials'] }>(mcpServerCredentialsPath(serverId));
-        if (this.detail?.id === serverId) {
-          this.detail = { ...this.detail, credentials: Array.isArray(data.items) ? data.items : [] };
-        }
-        return null;
-      } catch (e) {
-        this.detailErr = this.mcpError(e);
-        return this.detailErr;
       }
     },
 

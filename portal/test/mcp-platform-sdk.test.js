@@ -11,7 +11,7 @@ import {
   RESERVED_HEADERS,
   versionNegotiationFor,
   validateUpstreamUrl,
-  buildCredentialHeaders,
+  buildHeaders,
   normalizeToolList,
   normalizeToolResult,
   mapUpstreamError,
@@ -43,7 +43,7 @@ class FakeUpstreamPool {
       protocol: 'auto', timeout_ms: 60000, enabled: false, last_check_at: null, last_check_ok: false,
       last_error_code: null, tools_cache: [], tools_cache_at: null, config_version: 1, ...s,
     }));
-    this.credentials = credentials.map((c) => ({ required: true, value_plain: null, ...c }));
+    this.credentials = credentials.map((c) => ({ sensitive: false, value_plain: '', ...c }));
     this.grants = grants.map((g) => ({ tools: null, ...g }));
     this.users = users.map((u) => ({ role_id: null, login: u.id, ...u }));
     this.roles = roles.map((r) => ({ name: r.id, ...r }));
@@ -99,13 +99,9 @@ class FakeUpstreamPool {
     }
 
     // ── 凭据行（**带 value_plain**，只喂上游客户端） ─────────────────────────
-    if (s.startsWith('SELECT id, target, required, value_plain FROM mcp_server_credentials WHERE server_id = $1')) {
+    if (s.startsWith('SELECT key, value_plain, sensitive FROM mcp_server_headers WHERE server_id = $1')) {
       const rows = this.credentials.filter((c) => c.server_id === params[0])
-        .sort((a, b) => {
-          const ka = a.id ?? a.name ?? '';
-          const kb = b.id ?? b.name ?? '';
-          return ka < kb ? -1 : ka > kb ? 1 : 0;
-        });
+        .sort((a, b) => (String(a.key).toLowerCase() < String(b.key).toLowerCase() ? -1 : 1));
       return { rows, rowCount: rows.length };
     }
 
@@ -134,7 +130,6 @@ class FakeUpstreamPool {
         .filter((srv) => srv.enabled === true)
         .filter((srv) => srv.last_check_ok === true)
         .filter((srv) => (Array.isArray(srv.tools_cache) ? srv.tools_cache.length : 0) > 0)
-        .filter((srv) => !this.credentials.some((c) => c.server_id === srv.id && c.required && c.value_plain === null))
         .sort((a, b) => (a.mark < b.mark ? -1 : a.mark > b.mark ? 1 : 0))
         .map((srv) => {
           const g = this.grants.find((x) => x.server_id === srv.id && x.role_id === roleId);
@@ -184,7 +179,7 @@ const SERVER = {
   enabled: true, last_check_ok: true,
   tools_cache: [{ name: 'search', description: 'Search docs', inputSchema: { type: 'object' } }],
 };
-const CRED = { server_id: 'srv-1', id: 'token', target: 'X-Api-Token', required: true, value_plain: 's3cr3t-value' };
+const CRED = { server_id: 'srv-1', key: 'X-Api-Token', value_plain: 's3cr3t-value', sensitive: true };
 const ROLE_FDE = { id: 'role-fde', name: 'fde', description: '全栈交付工程师', display_name: 'FDE' };
 const ROLE_ADMIN = { id: 'role-admin', name: 'admin', description: '管理员', display_name: '管理员' };
 const USER_FDE = { id: 'u-fde', login: 'alice', role_id: 'role-fde' };
@@ -256,33 +251,24 @@ test('validateUpstreamUrl：仅 http/https、拒绝 userinfo / 控制字符 / �
   }
 });
 
-test('buildCredentialHeaders：只注入有值的槽；required 缺失 ⇒ mcp_credential_missing（只带槽名、不带值）', () => {
-  assert.deepEqual(buildCredentialHeaders([
-    { id: 'token', target: 'X-Api-Token', required: true, value_plain: 'v1' },
-    { id: 'empty', target: 'X-Optional', required: false, value_plain: null },
+test('buildHeaders：注入全部有值头；空值跳过；非法/保留头/控制字符/大小写重复 ⇒ mcp_bad_response（只带 key）', () => {
+  assert.deepEqual(buildHeaders([
+    { key: 'X-Api-Token', value_plain: 'v1', sensitive: true },
+    { key: 'X-Optional', value_plain: '', sensitive: false }, // 空值跳过（防御）
   ]), { 'X-Api-Token': 'v1' });
 
-  let err;
-  try {
-    buildCredentialHeaders([
-      { id: 'token', target: 'X-Api-Token', required: true, value_plain: null },
-      { id: 'secret2', target: 'X-Other', required: true },
-    ]);
-  } catch (e) { err = e; }
-  assert.ok(err instanceof UpstreamError);
-  assert.equal(err.code, UPSTREAM_ERRORS.CREDENTIAL_MISSING);
-  assert.deepEqual(err.details.slots, ['token', 'secret2']);
-  assert.ok(!/s3cr3t|v1/.test(err.message), '错误文案不得含凭据值');
-
-  // 保留头 / 非法头名 / 控制字符值 —— 运行时再过一道（写侧校验是第一道）
-  assert.throws(() => buildCredentialHeaders([{ id: 'a', target: 'Host', required: true, value_plain: 'x' }]),
-    (e) => e instanceof UpstreamError && e.code === UPSTREAM_ERRORS.BAD_RESPONSE);
-  assert.throws(() => buildCredentialHeaders([{ id: 'a', target: 'X-Y', required: true, value_plain: 'line1\r\nline2' }]),
-    (e) => e instanceof UpstreamError && e.code === UPSTREAM_ERRORS.BAD_RESPONSE);
-  assert.throws(() => buildCredentialHeaders([
-    { id: 'a', target: 'X-Y', required: true, value_plain: '1' },
-    { id: 'b', target: 'x-y', required: true, value_plain: '2' },
-  ]), (e) => e instanceof UpstreamError && e.code === UPSTREAM_ERRORS.BAD_RESPONSE);
+  // 保留头 / 非法头名 / 控制字符值 / 大小写不敏感重复 —— 运行时再过一道（写侧校验是第一道）
+  for (const rows of [
+    [{ key: 'Host', value_plain: 'x' }],
+    [{ key: 'X-Y', value_plain: 'line1\r\nline2' }],
+    [{ key: 'X-Y', value_plain: '1' }, { key: 'x-y', value_plain: '2' }],
+  ]) {
+    let err;
+    try { buildHeaders(rows); } catch (e) { err = e; }
+    assert.ok(err instanceof UpstreamError && err.code === UPSTREAM_ERRORS.BAD_RESPONSE, '应 BAD_RESPONSE，实得 ' + err);
+    assert.ok(!/line1|s3cr3t|\bv1\b/.test(err.message), '错误文案不得含凭据值');
+    assert.ok(err.details && 'key' in err.details, 'details 带 key');
+  }
 });
 
 test('RESERVED_HEADERS：写侧与客户端侧共用同一张表（单一真源）', () => {
@@ -340,7 +326,7 @@ test('mapUpstreamError：超时→mcp_call_timeout；网络/HTTP→mcp_unreachab
   assert.equal(mapUpstreamError(new Error('ECONNREFUSED 127.0.0.1')).code, UPSTREAM_ERRORS.UNREACHABLE);
   assert.equal(mapUpstreamError(Object.assign(new Error('Invalid result'), { code: 'INVALID_RESULT' })).code, UPSTREAM_ERRORS.BAD_RESPONSE);
   // 已是 UpstreamError 的原样返回（不重复包装）
-  const own = new UpstreamError(UPSTREAM_ERRORS.CREDENTIAL_MISSING, 'x');
+  const own = new UpstreamError(UPSTREAM_ERRORS.UNREACHABLE, 'x');
   assert.equal(mapUpstreamError(own), own);
 });
 
@@ -386,7 +372,7 @@ test('createUpstreamClient：listTools 走真实 SDK、捕获请求/响应原文
   const { fetchImpl, requests } = makeFakeFetch();
   const client = createUpstreamClient({
     server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 5000 },
-    credentials: [{ name: 'token', target: 'X-Api-Token', required: true, value_plain: 's3cr3t-value' }],
+    credentials: [{ key: 'X-Api-Token', value_plain: 's3cr3t-value', sensitive: true }],
     fetchImpl,
   });
   const out = await client.listTools();
@@ -407,7 +393,7 @@ test('createUpstreamClient：callTool 只发一次（不重试）', async () => 
   const { fetchImpl, requests } = makeFakeFetch({ callResult: { content: [{ type: 'text', text: 'Hi' }, { type: 'image', data: 'aGk=', mimeType: 'image/png' }] } });
   const client = createUpstreamClient({
     server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 5000 },
-    credentials: [{ name: 'token', target: 'X-Api-Token', required: true, value_plain: 'v' }],
+    credentials: [{ key: 'X-Api-Token', value_plain: 'v', sensitive: true }],
     fetchImpl,
   });
   const out = await client.callTool('search', { q: 'x' });
@@ -417,14 +403,20 @@ test('createUpstreamClient：callTool 只发一次（不重试）', async () => 
   assert.match(out.requestText, /tools\/call/);
 });
 
-test('createUpstreamClient：必需凭据缺失 ⇒ mcp_credential_missing，且**一个请求都不发**', async () => {
+test('createUpstreamClient：value_plain 为空的头跳过注入、不报错（值恒存在契约）', async () => {
   const { fetchImpl, requests } = makeFakeFetch();
-  assert.throws(() => createUpstreamClient({
-    server: { url: 'https://mcp.example.com/mcp', protocol: 'auto' },
-    credentials: [{ id: 'token', target: 'X-Api-Token', required: true, value_plain: null }],
+  const client = createUpstreamClient({
+    server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 5000 },
+    credentials: [{ key: 'X-Api-Token', value_plain: '', sensitive: false }],
     fetchImpl,
-  }), (e) => e instanceof UpstreamError && e.code === UPSTREAM_ERRORS.CREDENTIAL_MISSING);
-  assert.equal(requests.length, 0);
+  });
+  await client.listTools();
+  await client.close();
+  assert.ok(requests.length >= 1, '空值头不阻断请求');
+  for (const r of requests) {
+    const h = r.headers instanceof Headers ? Object.fromEntries(r.headers.entries()) : (r.headers ?? {});
+    assert.ok(!('x-api-token' in h) && !('X-Api-Token' in h), '空值头不注入');
+  }
 });
 
 test('createUpstreamClient：超时 ⇒ mcp_call_timeout；连接失败 ⇒ mcp_unreachable', async () => {
@@ -568,31 +560,31 @@ test('listServersForUser：只列 granted + enabled + 过闸的服务器，按 m
       { ...SERVER, id: 'srv-disabled', mark: 'disabled', enabled: false },
       { ...SERVER, id: 'srv-not-tested', mark: 'not_tested', last_check_ok: false },
       { ...SERVER, id: 'srv-no-tools', mark: 'no_tools', tools_cache: [] },
-      { ...SERVER, id: 'srv-no-cred', mark: 'no_cred', description: '缺凭据' },
+      { ...SERVER, id: 'srv-no-cred', mark: 'no_cred', description: '有请求头但未授权排除' },
       { ...SERVER, id: 'srv-ungranted', mark: 'ungranted' },
     ],
     credentials: [
       { ...CRED },
-      { server_id: 'srv-a', name: 'token', target: 'X-A', required: true, value_plain: 'v' },
-      { server_id: 'srv-b', name: 'token', target: 'X-B', required: true, value_plain: 'v' },
-      { server_id: 'srv-disabled', name: 'token', target: 'X-C', required: true, value_plain: 'v' },
-      { server_id: 'srv-not-tested', name: 'token', target: 'X-D', required: true, value_plain: 'v' },
-      { server_id: 'srv-no-tools', name: 'token', target: 'X-E', required: true, value_plain: 'v' },
-      { server_id: 'srv-no-cred', name: 'token', target: 'X-F', required: true, value_plain: null },
-      { server_id: 'srv-ungranted', name: 'token', target: 'X-G', required: true, value_plain: 'v' },
+      { server_id: 'srv-a', key: 'X-A', value_plain: 'v', sensitive: true },
+      { server_id: 'srv-b', key: 'X-B', value_plain: 'v', sensitive: true },
+      { server_id: 'srv-disabled', key: 'X-C', value_plain: 'v', sensitive: true },
+      { server_id: 'srv-not-tested', key: 'X-D', value_plain: 'v', sensitive: true },
+      { server_id: 'srv-no-tools', key: 'X-E', value_plain: 'v', sensitive: true },
+      { server_id: 'srv-no-cred', key: 'X-F', value_plain: 'v', sensitive: true },
+      { server_id: 'srv-ungranted', key: 'X-G', value_plain: 'v', sensitive: true },
     ],
     grants: ['srv-a', 'srv-b', 'srv-disabled', 'srv-not-tested', 'srv-no-tools', 'srv-no-cred']
       .map((server_id) => ({ server_id, role_id: 'role-fde' })),
   });
   const out = await listServersForUser(pool, 'u-fde');
-  assert.deepEqual(out.servers.map((s) => s.mark), ['alpha', 'zeta'], '按 mark 升序，只有过闸且被授权的两台');
+  assert.deepEqual(out.servers.map((s) => s.mark), ['alpha', 'no_cred', 'zeta'], '请求头恒存在 ⇒ no_cred 也在闸内；只有过闸且被授权的三台');
   const s = out.servers[0];
   assert.deepEqual(Object.keys(s).sort(), ['description', 'id', 'mark', 'name', 'tools']);
   assert.deepEqual(Object.keys(s.tools[0]).sort(), ['description', 'inputSchema', 'name']);
   const serialized = JSON.stringify(out);
   assert.ok(!serialized.includes('mcp.example.com'), '不得含 url');
   assert.ok(!serialized.includes('X-Api-Token') && !serialized.includes('X-A') && !serialized.includes('s3cr3t-value'),
-    '不得含凭据头名/值');
+    '不得含请求头名/值');
 
   // 无角色 / 无 grant 的用户 ⇒ 空清单（fail-closed）
   assert.deepEqual(await listServersForUser(pool, 'u-admin'), { servers: [] });
@@ -631,12 +623,6 @@ test('callToolForUser 拒绝（fail-closed）：四种 reason、零上游请求�
       pool: basePool({ servers: [{ ...SERVER, enabled: false }] }),
       mark: 'docs',
       reason: 'disabled',
-    },
-    {
-      name: 'not_ready（缺必需凭据）',
-      pool: basePool({ credentials: [{ ...CRED, value_plain: null }] }),
-      mark: 'docs',
-      reason: 'not_ready',
     },
     {
       name: 'not_ready（未测试）',
@@ -807,7 +793,7 @@ test('createUpstreamClient：大响应（> 512KiB）完整捕获、不截断（�
   const { fetchImpl } = makeFakeFetch({ callResult: { content: [{ type: 'text', text: HUGE }] } });
   const client = createUpstreamClient({
     server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
-    credentials: [{ name: 'token', target: 'X-Api-Token', required: true, value_plain: 's3cr3t-value' }],
+    credentials: [{ key: 'X-Api-Token', value_plain: 's3cr3t-value', sensitive: true }],
     fetchImpl,
   });
   const out = await client.callTool('search', { q: 'x' });
@@ -853,7 +839,7 @@ function makeRedirectFetch({ status = 307, location, callResult } = {}) {
   return { fetchImpl, seen };
 }
 
-const CREDS_FOR_REDIRECT = [{ name: 'token', target: 'X-Api-Token', required: true, value_plain: 's3cr3t-value' }];
+const CREDS_FOR_REDIRECT = [{ key: 'X-Api-Token', value_plain: 's3cr3t-value', sensitive: true }];
 
 test('createUpstreamClient：逐跳重定向——同源保留凭据头与请求体', async () => {
   const { fetchImpl, seen } = makeRedirectFetch({ status: 307, location: '/moved/mcp' });
@@ -1135,7 +1121,7 @@ test('createUpstreamClient / callToolForUser（切片 7）：凭据含 " 与 \\�
   // ① 客户端层：请求 / 响应原文（转义形态）都不得漏
   const client = createUpstreamClient({
     server: { url: 'https://mcp.example.com/mcp', protocol: '2025-11-25', timeout_ms: 10000 },
-    credentials: [{ name: 'token', target: 'X-Api-Token', required: true, value_plain: SECRET }],
+    credentials: [{ key: 'X-Api-Token', value_plain: SECRET, sensitive: true }],
     fetchImpl,
   });
   const out = await client.callTool('search', { q: SECRET });

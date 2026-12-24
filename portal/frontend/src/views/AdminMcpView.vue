@@ -15,15 +15,14 @@ import ModalShell from '../components/ModalShell.vue';
 import { useAdminMcpStore } from '../stores/adminMcp';
 import {
   MCP_PROTOCOLS,
-  credentialDeclsOf,
+  headersOf,
   formatStamp,
   gateReasonsOf,
   grantKeySet,
   grantKey,
   humanBytes,
   isLargeText,
-  type McpCredentialDecl,
-  type McpCredential,
+  type McpHeaderDecl,
   type McpCallLog,
   type McpLogFilter,
   type McpServer,
@@ -71,11 +70,11 @@ interface ServerForm {
   url: string;
   protocol: string;
   timeout_ms: number;
-  credentials: McpCredentialDecl[];
+  headers: McpHeaderDecl[];
 }
 
 const emptyForm = (): ServerForm => ({
-  mark: '', name: '', description: '', url: '', protocol: 'auto', timeout_ms: 60000, credentials: [],
+  mark: '', name: '', description: '', url: '', protocol: 'auto', timeout_ms: 60000, headers: [],
 });
 
 const formOpen = ref(false);
@@ -110,7 +109,7 @@ async function openEdit(row: McpServer): Promise<void> {
     url: d.url,
     protocol: d.protocol,
     timeout_ms: d.timeout_ms,
-    credentials: credentialDeclsOf(d),
+    headers: headersOf(d),
   };
   formErr.value = null;
   formOpen.value = true;
@@ -121,12 +120,11 @@ function closeForm(): void {
   formErr.value = null;
 }
 
-function addSlot(): void {
-  // 新增槽：无 id（后端生成），value 可填（只写）。
-  form.value.credentials.push({ target: '', required: false, description: '', value: '' });
+function addHeaderRow(): void {
+  form.value.headers.push({ key: '', value: '', sensitive: false });
 }
-function removeSlot(index: number): void {
-  form.value.credentials.splice(index, 1);
+function removeHeaderRow(index: number): void {
+  form.value.headers.splice(index, 1);
 }
 
 async function submitForm(): Promise<void> {
@@ -138,18 +136,14 @@ async function submitForm(): Promise<void> {
     url: form.value.url.trim(),
     protocol: form.value.protocol,
     timeout_ms: Number(form.value.timeout_ms),
-    credentials: form.value.credentials.map((c) => {
-      const decl: McpCredentialDecl = {
-        target: c.target.trim(),
-        required: c.required === true,
-        description: (c.description ?? '').trim(),
-      };
-      // 已有槽带 id（后端据此对齐、保留值）；新增槽无 id。
-      if (c.id) decl.id = c.id;
-      // value 只写：只有用户输了非空串才提交（不提交空串/null，空代“不修改”）。
-      if ((c.value ?? '') !== '') decl.value = c.value;
-      return decl;
-    }),
+    headers: form.value.headers
+      .filter((h) => h.key.trim() !== '')
+      .map((h) => {
+        const decl: McpHeaderDecl = { key: h.key.trim(), sensitive: h.sensitive === true };
+        // value：非空才提交（留空 = 不修改原值；新建行必填由后端校验）。
+        if ((h.value ?? '') !== '') decl.value = h.value;
+        return decl;
+      }),
   };
   const err = formMode.value === 'create'
     ? await store.createServer(payload)
@@ -217,80 +211,8 @@ function lastCheckText(row: McpServer): string {
   return t('admin.mcp.lastCheckFail', { when, code: row.last_error_code ?? 'unknown' });
 }
 
-// ── 凭据只写弹窗 ────────────────────────────────────────────────────────────────
-const credId = ref<string | null>(null);
-const credTarget = ref('');
-const credValue = ref('');
-const credErr = ref<string | null>(null);
-const credBusy = ref(false);
-
-function openCredential(cred: McpCredential): void {
-  // 弹窗标题用注入头 target（不露不透明 id）；值从空开始（只写不读，不回显）。
-  credId.value = cred.id;
-  credTarget.value = cred.target ?? '';
-  credValue.value = '';
-  credErr.value = null;
-}
-
-function closeCredential(): void {
-  credId.value = null;
-  credTarget.value = '';
-  credValue.value = ''; // 关窗也清空：值绝不留在内存里过夜
-  credErr.value = null;
-}
-
-async function submitCredential(): Promise<void> {
-  const serverId = detail.value?.id ?? selectedId.value;
-  const id = credId.value;
-  if (!serverId || !id) return;
-  const value = credValue.value;
-  credValue.value = ''; // 提交后立刻清空（无论成败，输入框里都不再留值）
-  if (value === '') {
-    credErr.value = t('admin.mcp.credValueRequired');
-    return;
-  }
-  credErr.value = null;
-  credBusy.value = true;
-  try {
-    const err = await store.setCredential(serverId, id, value);
-    if (err) {
-      credErr.value = err;
-      return;
-    }
-    credId.value = null;
-    credTarget.value = '';
-  } finally {
-    credBusy.value = false;
-  }
-}
-
-// 清除凭据值：不直接 DELETE，先开确认弹窗（标题用注入头 target，不露不透明 id/槽名）。
-const credClearTarget = ref<{ id: string; target: string } | null>(null);
-const credClearBusy = ref(false);
-
-function openCredClear(cred: McpCredential): void {
-  credClearTarget.value = { id: cred.id, target: cred.target ?? '' };
-}
-
-function closeCredClear(): void {
-  if (credClearBusy.value) return;
-  credClearTarget.value = null;
-}
-
-async function confirmClearCredential(): Promise<void> {
-  const serverId = detail.value?.id ?? selectedId.value;
-  const target = credClearTarget.value;
-  if (!serverId || !target) return;
-  credClearBusy.value = true;
-  try {
-    await store.clearCredential(serverId, target.id);
-    credClearTarget.value = null;
-  } finally {
-    credClearBusy.value = false;
-  }
-}
-
 // ── 授权矩阵 ────────────────────────────────────────────────────────────────────
+
 const matrix = computed(() => store.matrix);
 const grantedKeys = computed(() => grantKeySet(matrix.value.grants));
 
@@ -568,47 +490,28 @@ onMounted(() => {
             </template>
           </div>
 
-          <!-- 凭据槽（只写不读） -->
+          <!-- 请求头（敏感值永不回显，issue #1250） -->
           <div class="grid gap-1">
-            <h4 class="text-sm font-semibold">{{ t('admin.mcp.credTitle') }}</h4>
-            <p v-if="(detail.credentials ?? []).length === 0" data-test="cred-empty" class="text-xs text-black/60">
-              {{ t('admin.mcp.credEmpty') }}
+            <h4 class="text-sm font-semibold">{{ t('admin.mcp.headersTitle') }}</h4>
+            <p v-if="(detail.headers ?? []).length === 0" data-test="cred-empty" class="text-xs text-black/60">
+              {{ t('admin.mcp.headersEmpty') }}
             </p>
             <table v-else data-test="cred-table" class="w-full border-collapse text-left text-sm">
               <thead>
                 <tr class="text-xs text-black/55">
-                  <th class="py-1 pr-2">{{ t('admin.mcp.slotTarget') }}</th>
-                  <th class="py-1 pr-2">{{ t('admin.mcp.slotRequired') }}</th>
-                  <th class="py-1 pr-2">{{ t('admin.mcp.slotDescription') }}</th>
-                  <th class="py-1 pr-2">{{ t('admin.mcp.credState') }}</th>
-                  <th class="py-1 pr-2">{{ t('admin.mcp.colActions') }}</th>
+                  <th class="py-1 pr-2">{{ t('admin.mcp.headerKey') }}</th>
+                  <th class="py-1 pr-2">{{ t('admin.mcp.headerValue') }}</th>
+                  <th class="py-1 pr-2">{{ t('admin.mcp.headerSensitive') }}</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="cred in detail.credentials ?? []" :key="cred.id" data-test="cred-row" :data-cred-id="cred.id">
-                  <td class="py-1 pr-2 font-mono text-xs" data-test="cred-target">{{ cred.target }}</td>
-                  <td class="py-1 pr-2 text-xs">{{ cred.required ? t('admin.mcp.yes') : t('admin.mcp.no') }}</td>
-                  <td class="py-1 pr-2 text-xs">{{ cred.description }}</td>
-                  <td class="py-1 pr-2 text-xs" data-test="cred-state">
-                    {{ cred.has_value ? t('admin.mcp.credSet') : t('admin.mcp.credUnset') }}
+                <tr v-for="h in detail.headers ?? []" :key="h.key" data-test="cred-row" :data-cred-key="h.key">
+                  <td class="py-1 pr-2 font-mono text-xs" data-test="cred-target">{{ h.key }}</td>
+                  <td class="py-1 pr-2 font-mono text-xs">
+                    <span v-if="h.sensitive" data-test="cred-value-masked">••••••</span>
+                    <span v-else data-test="cred-value">{{ h.value }}</span>
                   </td>
-                  <td class="py-1 pr-2">
-                    <div class="flex items-center gap-1">
-                      <button
-                        type="button"
-                        :data-test="'cred-set-' + cred.id"
-                        class="rounded border border-black/15 px-2 py-0.5 text-xs hover:bg-black/5"
-                        @click="openCredential(cred)"
-                      >{{ t('admin.mcp.credSetBtn') }}</button>
-                      <button
-                        type="button"
-                        :data-test="'cred-clear-' + cred.id"
-                        class="rounded border border-red-300 px-2 py-0.5 text-xs text-red-700 hover:bg-red-50"
-                        :disabled="isBusy(`cred:${detail.id}:${cred.id}`)"
-                        @click="openCredClear(cred)"
-                      >{{ t('admin.mcp.credClearBtn') }}</button>
-                    </div>
-                  </td>
+                  <td class="py-1 pr-2 text-xs">{{ h.sensitive ? t('admin.mcp.yes') : t('admin.mcp.no') }}</td>
                 </tr>
               </tbody>
             </table>
@@ -929,63 +832,47 @@ onMounted(() => {
 
         <div class="grid gap-1">
           <div class="flex items-center gap-2">
-            <span class="text-xs text-black/55">{{ t('admin.mcp.formCredentials') }}</span>
+            <span class="text-xs text-black/55">{{ t('admin.mcp.formHeaders') }}</span>
             <button
               type="button"
               data-test="form-add-slot"
               class="rounded border border-black/15 px-2 py-0.5 text-xs hover:bg-black/5"
-              @click="addSlot"
-            >{{ t('admin.mcp.addSlot') }}</button>
+              @click="addHeaderRow"
+            >{{ t('admin.mcp.addHeader') }}</button>
           </div>
-          <p class="text-xs text-black/50">{{ t('admin.mcp.slotNameImmutable') }}</p>
+          <p class="text-xs text-black/50">{{ t('admin.mcp.headerHint') }}</p>
           <div
-            v-for="(cred, index) in form.credentials"
+            v-for="(h, index) in form.headers"
             :key="index"
             data-test="form-slot-row"
-            :data-existing="cred.id ? 'true' : 'false'"
-            class="grid grid-cols-1 gap-2 rounded border border-black/10 p-2 sm:grid-cols-2"
+            class="grid grid-cols-2 items-center gap-2 rounded border border-black/10 p-2 sm:grid-cols-[1fr_1fr_auto_auto]"
           >
-            <label class="grid gap-0.5 text-xs">
-              <span class="text-black/55">{{ t('admin.mcp.slotTarget') }}</span>
-              <input
-                v-model="cred.target"
-                :data-test="'form-slot-target-' + index"
-                :placeholder="t('admin.mcp.slotTarget')"
-                class="rounded border border-black/15 px-1 py-0.5 font-mono text-xs"
-              >
+            <input
+              v-model="h.key"
+              :data-test="'form-header-key-' + index"
+              :aria-label="t('admin.mcp.headerKey')"
+              :placeholder="t('admin.mcp.headerKey')"
+              class="rounded border border-black/15 px-1 py-0.5 font-mono text-xs"
+            >
+            <input
+              v-model="h.value"
+              :type="h.sensitive ? 'password' : 'text'"
+              autocomplete="new-password"
+              :data-test="'form-header-value-' + index"
+              :aria-label="t('admin.mcp.headerValue')"
+              :placeholder="h.sensitive ? t('admin.mcp.headerValueKeep') : ''"
+              class="rounded border border-black/15 px-1 py-0.5 font-mono text-xs"
+            >
+            <label class="flex items-center gap-1 text-xs">
+              <input v-model="h.sensitive" :data-test="'form-header-sensitive-' + index" type="checkbox">
+              {{ t('admin.mcp.headerSensitive') }}
             </label>
-            <label class="grid gap-0.5 text-xs">
-              <span class="text-black/55">{{ t('admin.mcp.slotValueLabel') }}</span>
-              <input
-                v-model="cred.value"
-                type="password"
-                autocomplete="new-password"
-                :data-test="'form-slot-value-' + index"
-                :placeholder="cred.id ? t('admin.mcp.slotValueKeep') : ''"
-                class="rounded border border-black/15 px-1 py-0.5 font-mono text-xs"
-              >
-            </label>
-            <label class="grid gap-0.5 text-xs sm:col-span-2">
-              <span class="text-black/55">{{ t('admin.mcp.slotDescription') }}</span>
-              <input
-                v-model="cred.description"
-                :data-test="'form-slot-description-' + index"
-                :placeholder="t('admin.mcp.slotDescription')"
-                class="rounded border border-black/15 px-1 py-0.5 text-xs"
-              >
-            </label>
-            <div class="flex items-center justify-between sm:col-span-2">
-              <label class="flex items-center gap-1 text-xs">
-                <input v-model="cred.required" :data-test="'form-slot-required-' + index" type="checkbox">
-                {{ t('admin.mcp.slotRequired') }}
-              </label>
-              <button
-                type="button"
-                :data-test="'form-slot-remove-' + index"
-                class="rounded border border-red-300 px-1 py-0.5 text-xs text-red-700 hover:bg-red-50"
-                @click="removeSlot(index)"
-              >{{ t('admin.mcp.removeSlot') }}</button>
-            </div>
+            <button
+              type="button"
+              :data-test="'form-header-remove-' + index"
+              class="rounded border border-red-300 px-1 py-0.5 text-xs text-red-700 hover:bg-red-50"
+              @click="removeHeaderRow(index)"
+            >{{ t('admin.mcp.removeSlot') }}</button>
           </div>
         </div>
 
@@ -1003,74 +890,6 @@ onMounted(() => {
             :disabled="store.busy !== null"
             @click="submitForm"
           >{{ t('admin.mcp.save') }}</button>
-        </div>
-      </div>
-    </ModalShell>
-
-    <!-- ──────────────────────────── 凭据值（只写）──────────────────────────── -->
-    <ModalShell
-      v-if="credId !== null"
-      :label="t('admin.mcp.credModalTitle', { target: credTarget })"
-      dialog-class="md:w-[26rem]"
-      @close="closeCredential"
-    >
-      <div data-test="cred-modal" class="grid gap-2 p-4 text-sm">
-        <h3 data-test="cred-modal-title" class="text-base font-semibold">{{ t('admin.mcp.credModalTitle', { target: credTarget }) }}</h3>
-        <p class="text-xs text-black/60">{{ t('admin.mcp.credModalHint') }}</p>
-        <p v-if="credErr" data-test="cred-modal-error" class="syserr text-sm" role="alert">{{ credErr }}</p>
-        <label class="grid gap-0.5 text-xs">
-          <span class="text-black/55">{{ t('admin.mcp.credValueLabel') }}</span>
-          <input
-            v-model="credValue"
-            data-test="cred-value-input"
-            type="password"
-            autocomplete="new-password"
-            class="rounded border border-black/15 px-2 py-1 font-mono"
-          >
-        </label>
-        <div class="flex justify-end gap-2">
-          <button
-            type="button"
-            data-test="cred-modal-cancel"
-            class="rounded border border-black/15 px-3 py-1 text-xs hover:bg-black/5"
-            @click="closeCredential"
-          >{{ t('admin.mcp.cancel') }}</button>
-          <button
-            type="button"
-            data-test="cred-value-submit"
-            class="rounded bg-brand px-3 py-1 text-xs font-semibold text-white hover:bg-brand/90 disabled:opacity-50"
-            :disabled="credBusy"
-            @click="submitCredential"
-          >{{ t('admin.mcp.save') }}</button>
-        </div>
-      </div>
-    </ModalShell>
-
-    <!-- ──────────────────────── 清除凭据值确认 ──────────────────────── -->
-    <ModalShell
-      v-if="credClearTarget !== null"
-      :label="t('admin.mcp.credClearModalTitle', { target: credClearTarget.target })"
-      dialog-class="md:w-[26rem]"
-      @close="closeCredClear"
-    >
-      <div data-test="cred-clear-modal" class="grid gap-2 p-4 text-sm">
-        <h3 data-test="cred-clear-modal-title" class="text-base font-semibold">{{ t('admin.mcp.credClearModalTitle', { target: credClearTarget.target }) }}</h3>
-        <p class="text-xs text-black/60">{{ t('admin.mcp.credClearModalHint') }}</p>
-        <div class="flex justify-end gap-2">
-          <button
-            type="button"
-            data-test="cred-clear-cancel"
-            class="rounded border border-black/15 px-3 py-1 text-xs hover:bg-black/5 disabled:opacity-50"
-            :disabled="credClearBusy"
-            @click="closeCredClear"
-          >{{ t('admin.mcp.cancel') }}</button>
-          <button
-            type="button"
-            data-test="cred-clear-confirm"
-            class="rounded bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
-            :disabled="credClearBusy"
-            @click="confirmClearCredential"
-          >{{ t('admin.mcp.credClearConfirm') }}</button>
         </div>
       </div>
     </ModalShell>

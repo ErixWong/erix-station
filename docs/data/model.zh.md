@@ -1011,7 +1011,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 **用途**：参数槽在某作用域（全局或某 FDE）的实际值。⚠ **最终列是 `value_plain` 明文**；`value_encrypted` 已由 `0042` 删除，**没有密文列**。
 
-> ⚠ **今天的范围（issue #1237 切片 5）**：MCP 平台的凭据是另一张表（`mcp_server_credentials`，§1.52）；
+> ⚠ **今天的范围（issue #1237 切片 5）**：MCP 平台的请求头是另一张表（`mcp_server_headers`，§1.52）；
 > 旧 `kind='mcp'` 条目的行已由 `0065-retire-legacy-mcp.sql` 级联删除。留在这里的都是技能条目的值。
 
 **列定义**（0040 建、0042 改后的最终形态）：
@@ -1161,7 +1161,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 `users.role_id` 引用 `roles (id)`（`NOT NULL`）；`mcp_role_grants.role_id` 引用它并 `ON DELETE CASCADE`。
 产生方：`admin.js` 的角色 CRUD（`createRole` / `updateRole` / `deleteRole`，审计 `admin.role_created` / `admin.role_updated` / `admin.role_deleted`）。消费方：全部 admin 闸门（`roles.is_admin`）与用户身上的单角色指派（`users.role_id`）。仍被用户引用的角色删不掉 ⇒ `409 role_in_use`；删掉最后一个 `is_admin` 角色 ⇒ `409 last_admin`。
 
-### 1.52 MCP 平台四张表（issue #1237 切片 1–6，迁移 `0064`；`0066` 加 `config_version`；`0067` 把凭据 `name` 改名为生成的 `id`）
+### 1.52 MCP 平台四张表（issue #1237 切片 1–6，迁移 `0064`；`0066` 加 `config_version`；`0067` 把凭据 `name` 改名为生成的 `id`；`0068` 用 `mcp_server_headers` 取代 `mcp_server_credentials`）
 
 > **落地状态**：切片 1（`0064`）建表；切片 2a-1 / 2a-2 / 4 落业务逻辑（`portal/src/mcp-platform.js`，portal.md §4.26 + §4.18-3）；
 > 切片 5 退役旧 MCP 通道（`0065-retire-legacy-mcp.sql` —— **纯数据**迁移：删 `kind='mcp'` 的 `capability_items` 行，
@@ -1169,14 +1169,20 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 > `testServer` / `refreshTools` 写闸的 CAS 代际号）。`mcp_call_logs` 的保留期是后台职责
 > （`purgeOldLogs`，由小时级 reaper 槽位驱动），不是 schema 变更。
 > issue #1248 追加 `0067-mcp-credential-id.sql`：凭据槽**名**不再是管理员手填的概念——列由 `name` 改名为 `id`，
-> 每条既有行回填一个后端生成的不透明 id `mcpc_<16 hex>`（迁移只重写不匹配 `^mcpc_[0-9a-f]{16}$` 的行，保留
-> `value_plain` / `target` / `required` / `description` / `updated_at` / `updated_by`，且可重放幂等）。冻结基线 `schema.sql`
-> 仍写 `name`；只有 `0067` 做这次改名。**下一个迁移是 `0068`。**
+> 每条既有行回填一个后端生成的不透明 id `mcpc_<16 hex>`（只重写不匹配 `^mcpc_[0-9a-f]{16}$` 的行，且可重放幂等）。
+> 这条迁移现在是**历史，不是现势**：下面的 `0068` 把整张表连同槽 `id` / `required` / `description` 语义一起没了。
+> 冻结基线 `schema.sql` 两次都没回写。
+> issue #1250 追加 `0068-mcp-server-headers.sql`：凭据槽模型换成朴素的 **HTTP 请求头 key-value + 敏感标记**。它建
+> `mcp_server_headers`，把 `mcp_server_credentials` 里 `value_plain` **非 NULL** 的行搬过去（`key = target`、`value_plain`
+> 原样、`sensitive = true`——旧凭据值本就是秘密——并保留 `updated_at` / `updated_by`；`value_plain` 为 NULL 的行是「声明了但
+> 未设置」，在「请求头恒有值」的新模型里没有对应物，直接丢弃），写入用 `ON CONFLICT (server_id, lower(key)) DO NOTHING`，
+> 随后 `DROP TABLE mcp_server_credentials`。可重放 / 半状态安全（存在性靠 `information_schema` 探，`CREATE … IF NOT EXISTS`），
+> 且**不可逆**（槽 `id` / `required` / `description` 语义建不回来）。**下一个迁移是 `0069`。**
 
 | 表 | 语义 |
 |---|---|
-| `mcp_servers` | 远端 MCP 服务器定义：`mark`（唯一标记）、`name`、`description`、`url`、`protocol`（默认 `auto`）、`timeout_ms`、`enabled`（默认 `false`）、`last_check_at` / `last_check_ok` / `last_error_code`、`tools_cache`（jsonb，默认 `'[]'`）/ `tools_cache_at`、`config_version`（bigint，默认 1 —— 迁移 `0066`：每次配置/凭据变更 +1，`testServer` / `refreshTools` 写闸时拿它做 CAS，旧结果不可能重新满足启用闸）、`created_by` → `users (id)` |
-| `mcp_server_credentials` | 每台服务器的凭据：主键 `(server_id, id)`，其中 **`id` 是后端生成的不透明 id `mcpc_<16 hex>`**（issue #1248；取代旧的管理员手填槽 `name`，由迁移 `0067` 改名），`target`、`required`、`description`、`value_plain`（**`NULL` = 未设置**；值是**只写**的——API 永不回读它，读侧只回 `has_value`，`create` / `update` 可就地写值，而省略即表示「保持原值」）、`updated_at` / `updated_by` |
+| `mcp_servers` | 远端 MCP 服务器定义：`mark`（唯一标记）、`name`、`description`、`url`、`protocol`（默认 `auto`）、`timeout_ms`、`enabled`（默认 `false`）、`last_check_at` / `last_check_ok` / `last_error_code`、`tools_cache`（jsonb，默认 `'[]'`）/ `tools_cache_at`、`config_version`（bigint，默认 1 —— 迁移 `0066`：每次配置/请求头变更 +1，`testServer` / `refreshTools` 写闸时拿它做 CAS，旧结果不可能重新满足启用闸）、`created_by` → `users (id)` |
+| `mcp_server_headers` | 每次上游交互注入的 HTTP 请求头（取代 `mcp_server_credentials`：issue #1250，迁移 `0068`）：主键 `(server_id, key)` 按**原样大小写**的 `key`（HTTP 头名——人可读、可编辑，没有不透明槽 id），另有唯一索引 `mcp_server_headers_server_lower_key (server_id, lower(key))`，故 `Authorization` 与 `authorization` 不能并存、同一个头也不可能被注入两次；`value_plain` **`NOT NULL`**（请求头恒有值——旧的「声明了但未设置」态没了）；`sensitive` `boolean NOT NULL DEFAULT false`（勾选 = 值是秘密：API 永不回显、只写，上游回显时脱敏；未勾 = 值明文回显、不脱敏）；`updated_at` / `updated_by`；`server_id` `ON DELETE CASCADE` |
 | `mcp_role_grants` | 角色 ↔ 服务器授权：主键 `(server_id, role_id)`，`tools text[]`（NULL = 全部工具）；两侧均 `ON DELETE CASCADE` |
 | `mcp_call_logs` | 调用历史（完整原始 request/response 文本，仅管理员可见）：`kind` CHECK `IN ('call', 'tools_list', 'test')`、`outcome` CHECK `IN ('ok', 'error')`、`tool`、`error_code`、`duration_ms`、`request` / `response`、`bytes`、`created_at`；`server_id` **无 FK**（历史快照）。索引：`mcp_call_logs_server_ts_idx (server_id, created_at DESC)` 与 `mcp_call_logs_created_idx (created_at)` |
 

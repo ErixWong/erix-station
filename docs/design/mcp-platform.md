@@ -1,4 +1,4 @@
-# MCP platform — design contract (issue #1237)
+# MCP platform — design contract (issue #1237; server parameters are HTTP request header key/value pairs with a sensitive flag — issue #1250)
 
 > **Language:** English · [简体中文](mcp-platform.zh.md)
 
@@ -39,10 +39,10 @@
 | # | Decision |
 |---|---|
 | 1 | Protocol client: official `@modelcontextprotocol/client` v2 (v2.6.0 or newer), protocol negotiation `auto` (supports both 2025-11-25 handshake/session and 2026-07-28 stateless) |
-| 2 | Credentials are stored **in the database, plaintext** (`value_plain`); write-only API returns only `has_value`; values never appear in logs, audit, errors or responses |
+| 2 | Server parameters are **HTTP request headers**: rows of `key` (header name) / `value` / `sensitive`, stored **in the database, plaintext** (`value_plain`). A `sensitive` row is **write-only through the API** (`value` comes back as `null`, only `has_value` is echoed) and its value never appears in logs, audit, errors or responses; a non-sensitive row is **not a secret** — its value is returned in plaintext and is not redacted |
 | 3 | Call history stores **full original request/response text**, plus a precomputed byte size; admin UI shows per-server history size and offers a cleanup button |
 | 4 | Connectivity test and tool refresh are **two separate buttons**: test performs handshake + `tools/list` and reports connectivity/latency/tool count without writing `tools_cache`; refresh writes the cache |
-| 5 | Enable gate: **both** a successful connectivity test **and** a successful tool refresh on the current configuration are required; changing URL or credentials resets both states |
+| 5 | Enable gate: **both** a successful connectivity test **and** a successful tool refresh on the current configuration are required; changing URL, protocol, timeout or **any** request header (key, value or sensitive flag) resets both states |
 | 6 | `is_admin` only grants admin-console access; it does **not** grant MCP consumption. The grants matrix defaults to off for every role, including `admin` |
 | 7 | LLM tool surface is **gateway mode only**: the `tools` array carries a single fixed `mcp` tool (`list` / `tools` / `search` / `call`). Scene-based loading / direct expansion is deferred |
 | 8 | Roles: a new `roles` table with `is_admin` and `description`; **one user has one role** (`users.role_id`), the old `users.role` column is dropped in the same migration; code never matches role names — only `is_admin` and stable ids |
@@ -50,6 +50,7 @@
 | 10 | `roles.description` is injected into the system prompt (so the model understands the current user) |
 | 11 | Audit and call history are separate concerns: `audit_log` records configuration changes and policy denials (metadata only); `mcp_call_logs` stores full call messages (admin-only) |
 | 12 | The legacy MCP channel is fully retired; the new platform reuses the `mcp` tool name and the hub IPC path with new internal endpoints |
+| 13 | **There is no credential-slot concept** (issue #1250, migration `0068`): no slot name, no opaque id, no `required`, no per-slot description, no separate "set value" dialog and no standalone credential endpoints. A parameter is either a request-header row edited together with the server (`headers: [{key, value, sensitive}]`) or part of the URL — query-string parameters are written straight into the URL |
 
 ---
 
@@ -59,7 +60,7 @@
   protocol client.
 - **Negotiation**: `versionNegotiation.mode = 'auto'`. The SDK probes the server (`server/discover`)
   before falling back to the 2025-11-25 handshake; the probe request must carry the injected
-  credential headers, and the probe counts against the call deadline.
+  request headers, and the probe counts against the call deadline.
 - **Transports**: Streamable HTTP `POST` only. Responses may be a JSON object or an SSE stream scoped
   to the request. Session headers (`Mcp-Session-Id`) are managed by the SDK; a 404/410 on a session
   causes one fresh negotiation, never a retry of `tools/call`.
@@ -74,25 +75,30 @@
   `structuredContent` whose serialized form exceeds 8 KiB is omitted and replaced by a one-line
   omission note. `mcp_call_logs` keeps the **full original** request/response text (never silently
   truncated), and `bytes` is the UTF-8 byte length of request + response.
-- **Credential redaction**: a credential value that the upstream echoes back is replaced with `***`
-  before it leaves the platform runtime — in the normalized result (`content[].text` and
-  `structuredContent`), in mapped error messages, and in the `request` / `response` text written to
-  `mcp_call_logs`. Redaction happens platform-side (longest value first) and covers both the literal
+- **Sensitive-header redaction**: the value of a header flagged `sensitive` that the upstream echoes
+  back is replaced with `***` before it leaves the platform runtime — in the normalized result
+  (`content[].text` and `structuredContent`), in mapped error messages, and in the `request` /
+  `response` text written to `mcp_call_logs`. Values of **non-sensitive** headers are **not** redacted
+  (redacting them would corrupt ordinary echoed text). Redaction happens platform-side (longest value
+  first) and covers both the literal
   value and its JSON-escaped form (a value holding `"` / `\` / newline shows up escaped in the upstream
   JSON body); the structured deep-redaction also rewrites object **keys** and has no depth cut-off
   (cycles are guarded by a `WeakSet`), so the value reaches neither the model nor the admin UI nor
   the history row.
 - **URL policy**: only `http` / `https`; URLs with `userinfo` are rejected. No host allowlist: the URL
   is configured by an administrator and trusted as configured. Redirects are re-validated per hop and
-  injected credential headers, `authorization` / `proxy-authorization` and the session header
+  injected request headers, `authorization` / `proxy-authorization` and the session header
   `mcp-session-id` are dropped when the origin changes. (Implementation: the client fetches
   with `redirect: 'manual'` and follows hops itself — checking the target URL on every hop, refusing
-  past the hop limit, and stripping the injected credential header names from the next request when
+  past the hop limit, and stripping the injected header names from the next request when
   the origin changes.)
-- **Header policy**: credential header names must be valid HTTP tokens and must not collide
+- **Header policy**: header keys must be valid HTTP tokens and must not collide
   (case-insensitively) with transport-managed headers (`Host`, `Content-Length`, `Content-Type`,
   `Accept`, `Transfer-Encoding`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Mcp-Method`,
-  `Mcp-Name`). CR/LF and control characters are rejected in names and values.
+  `Mcp-Name`). Keys are unique per server **case-insensitively** (the primary key is `(server_id, key)`
+  and migration `0068` adds a unique index on `(server_id, lower(key))`, so `Authorization` and
+  `authorization` can never both be stored and one header is never injected twice). CR/LF and control
+  characters are rejected in names and values.
 
 ---
 
@@ -140,19 +146,24 @@ CREATE TABLE mcp_servers (
   updated_at      timestamptz NOT NULL DEFAULT now()
 );
 
--- Credentials: declaration + plaintext value (NULL = unset). Issue #1248: `name` (admin-entered
--- slot name) was renamed by migration `0067` to `id`, a backend-generated opaque id `mcpc_<16 hex>`.
-CREATE TABLE mcp_server_credentials (
+-- Request headers injected on every upstream interaction (issue #1250, migration `0068`): the
+-- credential-slot model (slot name / opaque id / required / description / standalone value dialog) is
+-- gone, a parameter is simply a header row — name + value + sensitive flag.
+CREATE TABLE mcp_server_headers (
   server_id   uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE,
-  id          text NOT NULL,                    -- opaque id mcpc_<16 hex>, generated by the backend
-  target      text NOT NULL,                   -- HTTP header name
-  required    boolean NOT NULL DEFAULT true,
-  description text NOT NULL DEFAULT '',
-  value_plain text,
+  key         text NOT NULL,                    -- HTTP header name (human-readable, editable)
+  value_plain text NOT NULL,                    -- a header always carries a value: no "unset" state
+  sensitive   boolean NOT NULL DEFAULT false,   -- true = secret: write-only API, value redacted
   updated_at  timestamptz NOT NULL DEFAULT now(),
   updated_by  uuid REFERENCES users (id),
-  PRIMARY KEY (server_id, id)
+  PRIMARY KEY (server_id, key)
 );
+CREATE UNIQUE INDEX mcp_server_headers_server_lower_key
+  ON mcp_server_headers (server_id, lower(key));  -- case-insensitive uniqueness within one server
+-- History: migration `0067` (issue #1248) had renamed the old `mcp_server_credentials.name` slot name
+-- to a generated opaque id `mcpc_<16 hex>`; `0068` drops that table for good (irreversible), carrying
+-- `target` over as `key`, keeping the plaintext value and marking every migrated value `sensitive = true`
+-- (only rows that actually had a value are carried over — an unset declaration has no header to inject).
 
 -- Role ↔ server grants
 CREATE TABLE mcp_role_grants (
@@ -186,12 +197,16 @@ CREATE INDEX mcp_call_logs_server_ts_idx ON mcp_call_logs (server_id, created_at
 CREATE INDEX mcp_call_logs_created_idx   ON mcp_call_logs (created_at);
 ```
 
-**Credential storage boundary (explicit).** The DB is the single store for MCP credentials. The
-database, its backups and restore access are the trust boundary; write-only APIs (returning only
-`has_value`) protect UI/API surfaces but do not protect a database dump. No value is ever logged,
-audited, echoed in errors, or materialized into an FDE container.
+**Header storage boundary (explicit).** The DB is the single store for MCP server request headers. The
+database, its backups and restore access are the trust boundary. A row flagged `sensitive` is
+**write-only through the API** (`value` is returned as `null`, only `has_value` is echoed): UI/API
+surfaces never see it, which protects the surfaces but not a database dump, and its value is never
+logged, audited, echoed in errors, or materialized into an FDE container. A **non-sensitive** row is
+not a secret: `GET /servers/:id` returns its value in plaintext so an administrator can read and
+correct it.
 
-**Config invalidation.** Changing `url`, `protocol`, `timeout_ms` or any credential slot value
+**Config invalidation.** Changing `url`, `protocol`, `timeout_ms`, or **any** request header — added,
+deleted, key renamed (even a case-only change), value rewritten, or the `sensitive` flag toggled —
 resets `last_check_ok = false`, `tools_cache = '[]'`, `tools_cache_at = NULL`; the server must be
 tested and refreshed again before it can be enabled. Those same writes also bump
 `mcp_servers.config_version` (migration `0066`). `testServer` / `refreshTools` read it before the
@@ -200,7 +215,7 @@ check, the `mcp_call_logs` write and the audit row all share one transaction): w
 `UPDATE ... WHERE id = $1 AND config_version = $n`, while the failed-refresh branch locks the row
 with `SELECT config_version ... FOR UPDATE` inside the transaction and compares under that lock (it
 writes no cache and no gate). The row lock serialises "compare → write log → commit" against config
-updates (`updateServer` / `setCredentialValue` / `clearCredentialValue`), so no config change can slip
+updates (`updateServer`, the sole writer of the base config **and** of the request headers), so no config change can slip
 in between the comparison and the log write. A mismatch means the config changed while the operation
 was running, so the stale result (old `last_check_ok` / `last_error_code` / `tools_cache`, or a stale
 error) is discarded — only an `mcp_config_changed` log row is recorded — and the call answers
@@ -248,20 +263,20 @@ LLM (runner inside the FDE container)
 agentd (per-container token, IPC proxy)
    ▼
 portal internal API
-   ├─ GET  /api/internal/mcp/servers   → assigned servers (no URL, no credentials)
+   ├─ GET  /api/internal/mcp/servers   → assigned servers (no URL, no request headers)
    └─ POST /api/internal/mcp/call      → { mark, tool, args } → platform calls upstream
    ▼
 MCP platform runtime (portal)
    ├─ identity: container token → FDE → user → role
    ├─ authorize: enabled + grant (+ enable gate)
-   ├─ credentials: read from DB, inject as HTTP headers
+   ├─ headers: read from mcp_server_headers, inject as HTTP headers
    └─ client: @modelcontextprotocol/client v2 over Streamable HTTP
    ▼
 remote MCP server (anywhere)
 ```
 
 - The worker receives the assigned server catalog at run start through agentd (same IPC pattern the
-  old MCP config fetch used); it never receives URLs or credential values.
+  old MCP config fetch used); it never receives URLs or header values.
 - The gateway tool is the only MCP entry in the `tools` array; it is fixed-size and does not grow
   with the number of servers.
 - `list` returns assigned servers (mark, name, description, tool count). `tools` returns the cached
@@ -269,12 +284,12 @@ remote MCP server (anywhere)
   `call` requires `scenario` (= `mark`) and `tool` (upstream name), and passes `args` verbatim.
 - Every call re-checks authorization in the platform; disabling a server or revoking a grant takes
   effect on the next call (an already-running run may still show the old catalog).
-- Errors: `mcp_unreachable`, `mcp_call_timeout`, `mcp_bad_response`, `mcp_credential_missing`,
+- Errors: `mcp_unreachable`, `mcp_call_timeout`, `mcp_bad_response`,
   `mcp_policy_denied`, `mcp_disabled`, `mcp_not_ready`, `mcp_tool_unknown`; `test` / `refresh-tools`
   additionally answer `mcp_config_changed` when the config was edited mid-flight (§3).
 - A policy denial stays fail-closed even when the audit write itself fails: the call is still denied
   with zero upstream requests and the same response shape, but the body carries `auditFailed: true`
-  and a `warn` line (no args, no credential values) is logged. Nothing turns a 403 into a 500.
+  and a `warn` line (no args, no header values) is logged. Nothing turns a 403 into a 500.
 
 ---
 
@@ -288,18 +303,25 @@ All pages require `is_admin`; every write is audited.
   state, last call time, history size (`SUM(bytes)`).
 - **Detail**:
   - Base config: mark (editable, unique), name, description, URL, protocol, timeout, enabled.
-  - Credentials: injected header (target), required, description, value (write-only; set inline in the
-    create/edit form or via the set-value modal). There is **no admin-entered slot name** — the primary
-    key is the backend-generated opaque id `mcpc_<16 hex>` (issue #1248), which the UI never shows. When
-    editing an existing credential, leaving the value blank keeps the current value; clearing goes
-    through a dedicated **Clear value** action. The set-value modal is titled by the injected header
-    (`Set credential value: <target>`), never by the id. Reserved headers and CRLF rejected.
+  - **Request headers** (`headers`): a list of rows, each `key` (the HTTP header name) + `value` + a
+    `sensitive` checkbox. There is **no slot name, no opaque id, no `required`, no per-slot description
+    and no separate set-value dialog** — headers are added, edited and removed inline in the create/edit
+    form together with the base config (issue #1250). A **sensitive** row is write-only: the form shows a
+    placeholder instead of the value and an empty submission keeps the stored value (changing or clearing
+    it means sending a new non-empty value; deleting the row deletes the value). A **non-sensitive** row
+    echoes its value in plaintext and is edited like any other text field. Key collisions
+    (case-insensitive), reserved headers and CRLF are rejected.
+  - **URL parameters are not a separate concept**: anything that belongs in the query string is written
+    directly into the URL field (the URL is edited as one field, and its validity is checked by
+    `validateUrl`: `http`/`https` only, no `userinfo`).
   - Tools: cached list (name, description, schema size, cached time) + **Refresh tools** button.
   - Connectivity: last result + **Test connectivity** button.
   - History: per-server call history + **Clean history** button.
-- **Enable gate**: enabled only when required credentials are present, `last_check_ok = true`, and
-  `tools_cache` is non-empty. Changing URL/protocol/timeout/credentials resets the gate.
-- **Delete**: cascades credentials and grants; history rows remain readable through their snapshots.
+- **Enable gate**: enabled only when `last_check_ok = true` **and** `tools_cache` is non-empty (a header
+  always carries a value, so there is no "missing credential" reason left). Changing
+  URL/protocol/timeout or any request header (add / delete / rename / value / sensitive flag) resets the
+  gate.
+- **Delete**: cascades request headers and grants; history rows remain readable through their snapshots.
 
 ### 6.2 MCP → Grants matrix
 
@@ -325,7 +347,7 @@ All pages require `is_admin`; every write is audited.
 
 ### 6.5 Connectivity test vs refresh tools
 
-- **Test connectivity**: platform connects with stored credentials, runs handshake + `tools/list`,
+- **Test connectivity**: platform connects with the stored request headers, runs handshake + `tools/list`,
   measures latency, records `last_check_at` / `last_check_ok` / `last_error_code`, and writes a
   `kind='test'` history row. It does **not** write `tools_cache`.
 - **Refresh tools**: calls `tools/list`, saves `tools_cache` + `tools_cache_at`, writes a
@@ -339,8 +361,8 @@ All pages require `is_admin`; every write is audited.
 
 | | `audit_log` | `mcp_call_logs` |
 |---|---|---|
-| Records | admin config changes (server create/update/delete, credential set/delete with `{slot,set}`, grant toggles, history cleanup counts) + policy denials | every upstream interaction: `call`, `tools_list`, `test` |
-| Content | metadata only; **no args, no results, no credential values** | full original request/response text (admin-only), credential values echoed by the upstream replaced with `***` |
+| Records | admin config changes (server create/update/delete, request-header writes; a sensitive write/delete audits `{key,set}`, a non-sensitive one is covered by the server row's `{changed, header_keys, sensitive_keys}` — grant toggles, history cleanup counts) + policy denials | every upstream interaction: `call`, `tools_list`, `test` |
+| Content | metadata only; **no args, no results, no sensitive header values** | full original request/response text (admin-only), values of sensitive headers echoed by the upstream replaced with `***` |
 | Lifecycle | long-lived | manual cleanup + automatic retention |
 
 Notes: the history text is stored as-is — no silent truncation; `bytes` is the UTF-8 byte length of
@@ -370,14 +392,14 @@ Admin (all require `is_admin`):
 GET    /api/admin/mcp/servers
 POST   /api/admin/mcp/servers
 GET    /api/admin/mcp/servers/:id
-PUT    /api/admin/mcp/servers/:id
+PUT    /api/admin/mcp/servers/:id                      # + headers: [{key, value?, sensitive?}]
 DELETE /api/admin/mcp/servers/:id
 POST   /api/admin/mcp/servers/:id/enabled
 POST   /api/admin/mcp/servers/:id/test
 POST   /api/admin/mcp/servers/:id/refresh-tools
-GET    /api/admin/mcp/servers/:id/credentials        # has_value only
-PUT    /api/admin/mcp/servers/:id/credentials/:slot   # :slot is the opaque credential id (mcpc_...), issue #1248
-DELETE /api/admin/mcp/servers/:id/credentials/:slot
+# No credential endpoints: request headers are read and written with the server itself
+# (`GET` returns `headers[]`, sensitive values as `null`) — issue #1250 retired
+# `GET/PUT/DELETE /api/admin/mcp/servers/:id/credentials(/:slot)` and `mcp_server_credentials`.
 GET    /api/admin/mcp/grants                         # matrix data
 PUT    /api/admin/mcp/grants                         # { role_id, server_id, allowed }
 GET    /api/admin/mcp/logs?server=&role=&user=&kind=&outcome=&before=
@@ -422,6 +444,11 @@ Retired together with this design:
 - the admin surface also carries `GET /api/admin/mcp/logs/:id` (full request/response text of one row) and
   `GET /api/admin/mcp/servers/:id` returns the cached `tools` list (portal.md §4.26);
 - retention of `mcp_call_logs` is the background duty `purgeOldLogs` (batched, driven by the hourly reaper slot), not an endpoint.
+- **issue #1250 (headers key-value)**: the credential-slot model is retired — the
+  `GET/PUT/DELETE …/servers/:id/credentials(/:slot)` endpoints and the `mcp_server_credentials` table are
+  gone (migration `0068` replaced it with `mcp_server_headers`); request headers are edited together with
+  the server as `headers: [{key, value, sensitive}]`, sensitive values are write-only while non-sensitive
+  ones echo in plaintext, and the enable gate keeps only `not_tested` / `tools_not_refreshed`.
 
 ---
 
@@ -429,9 +456,11 @@ Retired together with this design:
 
 1. Container token → FDE → user → role; the body never supplies identity.
 2. Deny ⇒ 403 + audit + zero upstream requests.
-3. Credentials never leave the platform DB/runtime: no values in materialized files, logs, audit,
-   error messages or responses; write-only API returns only `has_value`; a value echoed back by the
-   upstream is redacted to `***` in results, errors and call-history text.
+3. Values of **sensitive** headers never leave the platform DB/runtime: no values in materialized
+   files, logs, audit, error messages or responses; the read API returns `value: null` and only
+   `has_value`; a sensitive value echoed back by the upstream is redacted to `***` in results, errors
+   and call-history text. A **non-sensitive** header value is ordinary configuration text: the admin
+   detail returns it in plaintext and it is not redacted.
 4. Only `http`/`https` URLs; no userinfo; redirects re-validated per hop with injected headers and
    `mcp-session-id` dropped across origins (`redirect: 'manual'`, hops followed by the client);
    reserved headers and CRLF rejected.
@@ -446,7 +475,9 @@ Unit tests (all must be green):
 
 - Migration and auth: `users.role` → `role_id` backfill; last-admin invariant under concurrent role
   `is_admin`/user role/status changes; bootstrap role fallback; role CRUD guards.
-- MCP platform: server CRUD + mark uniqueness; credential write-only (no value in responses/audit);
+- MCP platform: server CRUD + mark uniqueness; request headers — sensitive values never appear in
+  responses or audit while non-sensitive ones echo in plaintext, keys unique case-insensitively,
+  reserved/CRLF keys rejected, every header change resets the gate and bumps `config_version`;
   URL/header validation; config invalidation resets test/refresh state; enable gate requires both;
   grants matrix; authorization denies with zero upstream; history full text + `bytes`; cleanup and
   retention; `roles.description` prompt injection.
@@ -454,7 +485,8 @@ Unit tests (all must be green):
 
 Real-machine e2e (main agent runs it personally):
 
-1. Admin configures the local searxng remote MCP server (URL + credential) in the admin console.
+1. Admin configures the local searxng remote MCP server (URL + request headers, the secret one marked
+   `sensitive`) in the admin console.
 2. Test connectivity passes; refresh tools saves and displays the tool list; enable succeeds.
 3. Role matrix grants the server to a role; a user with that role runs a session and calls
    `mcp list/tools/call` successfully; an ungranted role is denied with zero upstream calls.

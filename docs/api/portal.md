@@ -4089,14 +4089,15 @@ The historical field set (`transport`/`command`/`args`/`url`/`reason`/`exposure`
 
 The old `/api/admin/mcp/credentials` and `/api/admin/mcp/credentials/:slug/:slot` endpoints (the platform credential files
 `<credsDir>/<slug>.<slot>`, `MCP_CREDS_DIR`, audits `admin.mcp_credential_rotated` / `admin.mcp_credential_revoked`) are gone
-with the legacy channel. Credentials now belong to a platform MCP server and are managed through §4.26
-`/api/admin/mcp/servers/:id/credentials` (write-only red line unchanged: no response ever returns a value).
+with the legacy channel. A platform MCP server's parameters are now **request headers** managed through §4.26
+`POST` / `PUT /api/admin/mcp/servers/:id` (issue #1250: there is no per-credential endpoint any more; a row marked
+`sensitive` keeps the write-only red line — its value is never returned).
 
 #### 4.18-3 The internal channel (agentd only, the worker cannot reach it)
 
 | Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/internal/mcp/servers` | `GET` | issue #1237 slice 2a-2: the MCP platform's **authorized list** for the container owner. Returns only the servers the owner's role is **granted** and that pass the enable gate (`enabled` + every `required` credential has a value + `last_check_ok` + non-empty `tools_cache`), shaped `{"servers":[{id,mark,name,description,tools:[{name,description,inputSchema}]}]}` sorted by `mark`; `tools` is filtered down to the grant's `tools` (`null` = every tool). **No `url`, no credential values or credential ids, no `missing` list** (`no-store`). A user with no `role_id` gets `{"servers":[]}` |
+| `/api/internal/mcp/servers` | `GET` | issue #1237 slice 2a-2: the MCP platform's **authorized list** for the container owner. Returns only the servers the owner's role is **granted** and that pass the enable gate (`enabled` + `last_check_ok` + non-empty `tools_cache`; issue #1250 removed the "every required credential has a value" condition — a request header always has a value), shaped `{"servers":[{id,mark,name,description,tools:[{name,description,inputSchema}]}]}` sorted by `mark`; `tools` is filtered down to the grant's `tools` (`null` = every tool). **No `url`, no request headers, no `missing` list** (`no-store`). A user with no `role_id` gets `{"servers":[]}` |
 | `/api/internal/mcp/call` | `POST` | issue #1237 slice 2a-2: the MCP platform makes one remote Streamable HTTP `tools/call` on the container's behalf. Body `{"mark","tool","args"}`; authorization is **fail-closed** (`not_found` / `disabled` / `not_ready` / `not_granted`) ⇒ `403 {"ok":false,"error":{"code":"mcp_policy_denied","reason":"…"}}` with **zero upstream requests** and audit `mcp_policy_denied` `{fde, mark, tool, reason}` (**never `args`**); success ⇒ `200 {"ok":true,"result":{content,isError?,structuredContent?}}`; upstream failure ⇒ `502` (or `504` when `error.code` is `mcp_call_timeout`) `{"ok":false,"error":{"code","message"}}`. Every allowed call or failed upstream call writes one `mcp_call_logs` row (`kind='call'`, snapshot of user/role, full request/response text, `no-store`) |
 
 ```jsonc
@@ -6737,8 +6738,8 @@ The management face of the MCP platform (`docs/design/mcp-platform.md` §6 / §9
 `handleAdminApi` and therefore passes the entry `requireAdmin` gate: a non-admin session gets `403 forbidden` before
 any handler runs. Errors use the usual envelope, carried by `McpPlatformError` (`httpStatus` / `code` / `details`):
 
-- `400 validation_failed` + `details.field` for bad input (mark/url/timeout/protocol/header/slot/value, malformed `:id`);
-- `404 not_found` when the server / credential id / call-log row does not exist (`role_not_found` /
+- `400 validation_failed` + `details.field` for bad input (mark/url/timeout/protocol/header key/value, malformed `:id`);
+- `404 not_found` when the server / call-log row does not exist (`role_not_found` /
   `server_not_found` on the grants matrix);
 - `409 mark_taken` when the `mark` is already used; `409 mcp_not_ready` from the enable gate (see below).
 
@@ -6748,35 +6749,33 @@ any handler runs. Errors use the usual envelope, carried by `McpPlatformError` (
 **Validation rules (pure functions in `portal/src/mcp-platform.js`, unit-testable on their own)**:
 `mark` matches `^[a-z0-9][a-z0-9_-]{0,31}$`; `url` must be `http`/`https` and must not carry userinfo
 (`user:pass@host`); `timeout_ms` is an integer in `1000..300000`; `protocol` is one of `auto` / `2025-11-25` /
-`2026-07-28`; a credential `target` must be a valid HTTP token (no CR/LF, no control characters) and must not
+`2026-07-28`; a header `key` must be a valid HTTP token (no CR/LF, no control characters) and must not
 collide case-insensitively with the transport-managed headers (`Host`, `Content-Length`, `Content-Type`, `Accept`,
-`Transfer-Encoding`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Mcp-Method`, `Mcp-Name`); the same
-`target` may not be declared twice on one server (case-insensitive). Credential identities are **generated by the
-backend** (`mcpc_<16 lowercase hex>`, 21 characters long) and are opaque — nobody types a slot name any more and
-nothing user-facing displays one (issue #1248). A credential `id` (request body or `:slot` path parameter) must match
-`^[A-Za-z0-9_-]{1,64}$`; a wrong shape is `400 validation_failed` (the path side reports `details.field='slot'`).
-A credential `value` is a non-empty string of at most 4096 characters and must not contain CR/LF (an empty string is
-rejected — clearing goes through the delete verb). The server `name` is non-empty (≤200), `description` is
+`Transfer-Encoding`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Mcp-Method`, `Mcp-Name`); one key may
+not appear twice on one server (case-insensitive) — neither inside a request list nor in the stored set (primary key
+`(server_id, key)` plus a unique index on `(server_id, lower(key))`, migration `0068`). There is **no credential id
+and no slot any more** (issue #1250): the header name *is* the identity, nothing is generated, nothing opaque is
+handed to the console. A header `value` is a non-empty string of at most 4096 characters and must not contain CR/LF
+(an empty string is rejected — dropping a header means dropping its row). `sensitive` must be a boolean when present.
+The server `name` is non-empty (≤200), `description` is
 non-empty (≤500).
 
-**Credential write-only red line (design §11.3)**: no response on this surface ever returns a credential value —
-the credential list returns only `has_value`, and the `SELECT` does not even read the `value_plain` column.
-Audit details for credential writes are exactly `{slot, set}` where `slot` is the credential **id** — no value, no
-length, no hash, no slot name.
+**Sensitive write-only red line (design §11.3)**: a header row flagged `sensitive` never has its value returned by
+any response on this surface — the detail answers `value: null` with `has_value: true`, and the value never reaches
+the audit either. Audit details for sensitive writes/deletes are exactly `{key, set}` (`key` = the header name) — no
+value, no length, no hash. A **non-sensitive** row is ordinary configuration text: the detail returns its value in
+plaintext and the runtime does not redact it.
 
 | Method + path | Request | Response |
 |---|---|---|
-| `GET /api/admin/mcp/servers` | — | `200 {"items":[...]}`; each row carries `id/mark/name/description/url/protocol/timeout_ms/enabled/last_check_at/last_check_ok/last_error_code/tools_cache_at/updated_at/created_at` plus `tool_count` (length of `tools_cache`), `granted_role_count` and `history_bytes` (`COALESCE(SUM(mcp_call_logs.bytes),0)` grouped by `server_id`). No credential values |
-| `POST /api/admin/mcp/servers` | `{"mark","name","description","url","protocol?","timeout_ms?","credentials?":[{"target","required?","description?","value?"}]}` | `201` with the created server detail. `enabled` is always `false`. Credential ids are **generated by the backend** (`mcpc_<16hex>`) — the request carries no `id` (one that is sent is ignored). `value` is write-only and optional: a non-empty string is stored, `null` ⇒ `400 validation_failed` (`details.field='credentials.value'`). `mark` clash ⇒ `409 mark_taken`. Audit `admin.mcp_server_created` (details: `mark`, `name`, `url_host` only — never the URL's userinfo/query — and `credential_slots`, the generated **ids**), plus one `admin.mcp_credential_set` `{slot, set:true}` per credential whose `value` was written |
-| `GET /api/admin/mcp/servers/:id` | — | `200` server detail: the list fields plus `credentials:[{id,target,required,description,has_value,updated_at}]` (**declaration + `has_value` only** — `id` is the opaque generated credential id; there is no slot name and never a value) and `tools` (the cached `tools_cache` list: `name`/`description`/`inputSchema`, added in issue #1237 slice 4 so the console can show the catalogue; `[]` when nothing is cached). Missing ⇒ `404 not_found` |
-| `PUT /api/admin/mcp/servers/:id` | any subset of `{"mark","name","description","url","protocol","timeout_ms","credentials"}`; each `credentials` item is `{"id?","target","required?","description?","value?"}` | `200` updated server detail. Credential declarations are aligned by `id`: an existing credential **must** be listed with the `id` of one of this server's credentials (an unknown or foreign `id` ⇒ `400 validation_failed`, `details.field='credentials.id'`), an item **without** `id` is inserted as a new credential (the backend generates the id), and an existing credential missing from the list is deleted together with its value. `value` is **write-only**: omitted keeps the stored value, `null` ⇒ `400 validation_failed` (`details.field='credentials.value'`), a non-empty string overwrites it (an empty string is rejected too — clearing is `DELETE …/credentials/:slot`). **Config invalidation**: when `url`/`protocol`/`timeout_ms` or any credential changes — a declaration **or** a written `value` — `last_check_ok` resets to `false`, `tools_cache` to `[]`, `tools_cache_at` to `NULL` and `config_version` increments by 1 (a `name`/`description`/`mark`-only edit does **not** reset the gate). Every value written here also audits `admin.mcp_credential_set` `{slot, set:true}`. `mark` clash ⇒ `409 mark_taken`. Audit `admin.mcp_server_updated` with `changed` = the list of field **names** |
-| `DELETE /api/admin/mcp/servers/:id` | — | `200 {"id","mark","deleted":true}`. Credentials and grants cascade; `mcp_call_logs` rows are kept (no foreign key — history stays readable through its snapshots). Audit `admin.mcp_server_deleted` |
-| `POST /api/admin/mcp/servers/:id/enabled` | `{"enabled": true|false}` | `200` server detail. **Enable gate**: enabling requires every `required` credential slot to have a value, `last_check_ok === true` **and** a non-empty `tools_cache`; otherwise `409 mcp_not_ready` with `details.reasons` a subset of `["missing_credentials","not_tested","tools_not_refreshed"]`. Disabling is always allowed. Audit `admin.mcp_server_enabled` / `admin.mcp_server_disabled` |
+| `GET /api/admin/mcp/servers` | — | `200 {"items":[...]}`; each row carries `id/mark/name/description/url/protocol/timeout_ms/enabled/last_check_at/last_check_ok/last_error_code/tools_cache_at/updated_at/created_at` plus `tool_count` (length of `tools_cache`), `granted_role_count` and `history_bytes` (`COALESCE(SUM(mcp_call_logs.bytes),0)` grouped by `server_id`). No header rows here — they are read on the detail |
+| `POST /api/admin/mcp/servers` | `{"mark","name","description","url","protocol?","timeout_ms?","headers?":[{"key","value","sensitive?"}]}` | `201` with the created server detail. `enabled` is always `false`. Every header row needs a valid `key` (see the validation rules) and a **non-empty** `value` — a new header cannot be created without one (omitted or `null` ⇒ `400 validation_failed`, `details.field='headers.value'`); `sensitive` is an optional boolean and defaults to `false`; keys are unique case-insensitively inside the list (a clash ⇒ `400 validation_failed`, `details.field='headers'`). `mark` clash ⇒ `409 mark_taken`. Audit `admin.mcp_server_created` (details: `mark`, `name`, `url_host` only — never the URL's userinfo/query — plus `header_keys` and `sensitive_keys`, header **names** only), plus one `admin.mcp_credential_set` `{key, set:true}` per row written with `sensitive: true` |
+| `GET /api/admin/mcp/servers/:id` | — | `200` server detail: the list fields plus `headers:[{key,value,sensitive,has_value}]` (ordered by `lower(key)`; `key` = the HTTP header name, `sensitive` = the flag, `has_value` is always `true` because the value column is `NOT NULL` — **a sensitive row returns `value: null`, a non-sensitive row returns the plaintext value**, design §3) and `tools` (the cached `tools_cache` list: `name`/`description`/`inputSchema`, added in issue #1237 slice 4 so the console can show the catalogue; `[]` when nothing is cached). Missing ⇒ `404 not_found` |
+| `PUT /api/admin/mcp/servers/:id` | any subset of `{"mark","name","description","url","protocol","timeout_ms","headers"}`; each `headers` item is `{"key","value?","sensitive?"}` | `200` updated server detail. Headers are aligned by `key` (case-insensitively) and the list is the **complete desired state**: an item whose key matches an existing header updates it (`value` **omitted** keeps the stored value, a **non-empty string** overwrites it, `null` or an empty string ⇒ `400 validation_failed` with `details.field='headers.value'`; `sensitive` omitted keeps the stored flag), an item with a new key inserts a header and therefore **must** carry a non-empty `value`, and an existing header missing from the list is deleted together with its value. A key rename — even a case-only one — counts as a change. Sending the retired `credentials` field ⇒ `400 validation_failed` (`details.field='credentials'`). **Config invalidation**: when `url`/`protocol`/`timeout_ms` or any header changes — add, delete, key rename, value write, or `sensitive` toggle — `last_check_ok` resets to `false`, `tools_cache` to `[]`, `tools_cache_at` to `NULL` and `config_version` increments by 1 (a `name`/`description`/`mark`-only edit does **not** reset the gate). Every sensitive value written audits `admin.mcp_credential_set` `{key, set:true}`; every sensitive header deleted audits `admin.mcp_credential_cleared` `{key, set:false}`. `mark` clash ⇒ `409 mark_taken`. Audit `admin.mcp_server_updated` with `changed` (field names, `headers` as one entry) plus the resulting `header_keys` / `sensitive_keys` |
+| `DELETE /api/admin/mcp/servers/:id` | — | `200 {"id","mark","deleted":true}`. Request headers and grants cascade; `mcp_call_logs` rows are kept (no foreign key — history stays readable through its snapshots). Audit `admin.mcp_server_deleted` |
+| `POST /api/admin/mcp/servers/:id/enabled` | `{"enabled": true|false}` | `200` server detail. **Enable gate**: enabling requires `last_check_ok === true` **and** a non-empty `tools_cache`; otherwise `409 mcp_not_ready` with `details.reasons` a subset of `["not_tested","tools_not_refreshed"]` (that fixed order; a header always carries a value, so `missing_credentials` no longer exists). Disabling is always allowed. Audit `admin.mcp_server_enabled` / `admin.mcp_server_disabled` |
 | `POST /api/admin/mcp/servers/:id/test` | — | `200 {"ok":true,"latencyMs":N,"toolCount":N}` or `200 {"ok":false,"latencyMs":N,"toolCount":0,"errorCode":"…"}`. Connects with a **10 s deadline** (`CHECK_TIMEOUT_MS`) and runs `tools/list`; writes `last_check_at`/`last_check_ok`/`last_error_code`, one `mcp_call_logs` row (`kind='test'`, full request/response text, `bytes` = both texts' UTF-8 sum) and audit `admin.mcp_server_tested` `{server_id, mark, ok, error_code?}`. The upstream failing is **not** a 500 — only a missing server is `404 not_found` |
 | `POST /api/admin/mcp/servers/:id/refresh-tools` | — | `200 {"ok":true,"tools":[…],"count":N}` or `200 {"ok":false,"tools":[],"count":0,"errorCode":"…"}`. Runs `tools/list` with the same 10 s deadline and normalizes the list (non-empty `name`, `description` ≤1000 chars, `inputSchema` object fallback, at most 500 entries); on success writes `tools_cache` + `tools_cache_at` (it does **not** touch `last_check_ok`), always writes one `mcp_call_logs` row (`kind='tools_list'`) and audit `admin.mcp_tools_refreshed` `{server_id, mark, tool_count}` |
-| `GET /api/admin/mcp/servers/:id/credentials` | — | `200 {"items":[{"id","target","required","description","has_value","updated_at"}]}` (`id` = the opaque generated credential id) — **never** `value_plain`. Missing server ⇒ `404 not_found` |
-| `PUT /api/admin/mcp/servers/:id/credentials/:slot` | `{"value": "<1..4096 characters>"}` | `200 {"slot","set":true}` (no value). `:slot` is the **opaque credential id** (`^[A-Za-z0-9_-]{1,64}$`; a wrong shape is `400 validation_failed` with `details.field='slot'`) and the response echoes it back as `slot`. Empty or oversized `value` ⇒ `400 validation_failed` (`details.field='value'`; clearing is expressed with the delete verb, not an empty string); unknown credential id ⇒ `404 not_found`. Writing a value resets the gate and bumps `config_version`. Audit `admin.mcp_credential_set` with `{slot, set:true}` (`slot` = the credential id) |
-| `DELETE /api/admin/mcp/servers/:id/credentials/:slot` | — | `200 {"slot","set":false}` (`slot` = the credential id); sets `value_plain` to `NULL`, resets the gate and bumps `config_version`. Audit `admin.mcp_credential_cleared` with `{slot, set:false}` |
 | `GET /api/admin/mcp/grants` | — | `200 {"roles":[{id,name,display_name,is_admin}],"servers":[{id,mark,name,enabled}],"grants":[{role_id,server_id,tools}]}` — the matrix data. `tools: null` means "all current and future tools of that server" (design §4) |
 | `PUT /api/admin/mcp/grants` | `{"role_id","server_id","allowed"}` | `200 {"role_id","server_id","allowed"}`. `allowed: true` inserts with `tools = NULL` (`ON CONFLICT DO NOTHING`); `false` deletes the row. Non-boolean `allowed` ⇒ `400 validation_failed`; unknown role ⇒ `404 role_not_found`; unknown server ⇒ `404 server_not_found`. Audit `admin.mcp_grant_updated` with `{role_id, server_id, allowed}` |
 | `GET /api/admin/mcp/logs` | query `server`, `role`, `user`, `kind`, `outcome`, `before`, `limit` | `200 {"items":[...],"limit":N}`. Default `limit` 50, capped at 200. Rows carry `id/server_id/server_mark/role_id/role_name/user_id/user_login/kind/tool/outcome/error_code/duration_ms/bytes/created_at` — **no `request`/`response` text**. Ordered `created_at DESC, id DESC`; `before` is a `created_at` cursor (ISO or any parseable date-time). Unknown `kind`/`outcome` or an unparseable `before` ⇒ `400 validation_failed` |
@@ -6786,12 +6785,15 @@ length, no hash, no slot name.
 
 Notes:
 - `POST …/test` / `POST …/refresh-tools` (slice 2a-2): an upstream failure is **not** a 500 — it returns
-  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response|mcp_credential_missing"}`;
+  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response"}`;
   only an unknown server is `404 not_found`. `tools/call` and the check requests are **never retried**.
 - The slice 2a-2 internal endpoints are `GET /api/internal/mcp/servers` (now the platform's authorized list — see
   §4.18-3) and `POST /api/internal/mcp/call` (authorization-gated upstream tool call, §4.18-3).
+- **Request headers have no endpoints of their own** (issue #1250): they are read on `GET …/servers/:id` and written
+  by `POST` / `PUT …/servers/:id`. `GET/PUT/DELETE /api/admin/mcp/servers/:id/credentials(/:slot)` are **gone** —
+  the console no longer patches one credential at a time, it saves the whole `headers` list with the server.
 - The legacy `/api/admin/mcp/credentials` surface (§4.18-2b, platform-resident capability credentials) was **retired in
-  slice 5** and is no longer live — platform MCP credentials belong to a server and go through
-  `…/servers/:id/credentials` above, which is a different path and a different model.
+  slice 5** and is no longer live — the parameters of a platform MCP server are request headers carried by
+  `POST` / `PUT …/servers/:id` above, a different path and a different model.
 - Retention (design §8) is a background duty, not an endpoint: `purgeOldLogs` deletes `created_at` older than the
   configured retention window in batches (`batchSize`, default 1000) and is driven by the hourly reaper slot.

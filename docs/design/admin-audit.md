@@ -46,7 +46,7 @@ That last line is the central evidence of this document: **these families are si
 | `PUT /api/admin/mail/settings` | ✅ | `http.js:2380` |
 | `POST /api/admin/mail/test` | ✅ | `admin.mail_test_sent` |
 | Market: `POST/PUT items`, `publish/retire`, `secrets` | ✅ | `http.js:2618/2637/2669/2691` |
-| ~~`PUT/DELETE /api/admin/mcp/credentials/:s/:k`~~ | ⛔ retired (issue #1237 slice 5) | the legacy `mcp-credentials.js` is gone; the platform surface is `PUT/DELETE /api/admin/mcp/servers/:id/credentials/:slot` ⇒ `admin.mcp_credential_set` / `admin.mcp_credential_cleared` (gate: `scripts/check-audit-coverage.mjs`, registered in `portal/shared/audit-actions.js`) |
+| ~~`PUT/DELETE /api/admin/mcp/credentials/:s/:k`~~ | ⛔ retired (issue #1237 slice 5) | the legacy `mcp-credentials.js` is gone; the platform writes request headers with the server itself (`POST/PUT /api/admin/mcp/servers/:id`, issue #1250 retired `…/servers/:id/credentials/:slot`) and records a sensitive write/clear as `admin.mcp_credential_set` / `admin.mcp_credential_cleared` with `{key, set}` details (gate: `scripts/check-audit-coverage.mjs`, registered in `portal/shared/audit-actions.js`) |
 | `PUT/DELETE /api/admin/fdes/:n/git-credential` | ✅ | `git-credential.js:269` |
 | `PUT /api/admin/tls`, `tls/rollback` | ✅ | production `admin.tls_updated` 4 / `admin.tls_rolled_back` 3 |
 | `POST /api/admin/fdes/:n/provision` | ✅ | `provisioner.js:523/1008/1056` |

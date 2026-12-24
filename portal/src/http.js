@@ -1231,7 +1231,7 @@ export function createServer({
       }
       if (err instanceof mcpPlatform.McpPlatformError) {
         // #1237 切片 2a-1：MCP 平台的错误载体（httpStatus/code/details 自带）。
-        // `details` 只有字段名/槽名/原因列/计数，**无凭据值、无 URL 全文**。
+        // `details` 只有字段名/请求头 key/原因列/计数，**无敏感头值、无 URL 全文**。
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
@@ -2480,9 +2480,10 @@ async function handleAdminApi(req, res, ctx, url) {
   // ---- issue #1237（MCP 平台切片 2a-1）：管理台 MCP 平台配置面 ----
   // 服务器 CRUD + 凭据写面（只写不读）+ 授权矩阵 + 调用历史。全部已在入口过 `requireAdmin`；
   // 错误由 `McpPlatformError` 自带 `httpStatus` / `code` / `details`，本文件只做「匹配 + 转发」。
-  // ⚠ 路由顺序：**长路径在前**（`/servers/:id/logs/clear` → `/servers/:id/credentials[/:slot]` →
-  // `/servers/:id/enabled` → `/servers/:id`）。正则都锚定 `$` 不会真撞，但排长→短能让后来加路由的人
-  // 不用先证明「不会撞」。旧的 `/api/admin/mcp/credentials`（能力条目平台凭据）已在切片 5 随旧通道一并退役。
+  // ⚠ 路由顺序：**长路径在前**（`/servers/:id/logs/clear` → `/servers/:id/enabled` → `/servers/:id`）。
+  // 正则都锚定 `$` 不会真撞，但排长→短能让后来加路由的人不用先证明「不会撞」。请求头随服务器 CRUD
+  // 一簇读写（issue #1250 起独立的凭据路由已退役）。旧的 `/api/admin/mcp/credentials`（能力条目平台凭据）
+  // 已在切片 5 随旧通道一并退役。
   if (pathname === '/api/admin/mcp/servers') {
     if (req.method === 'GET') return sendJson(res, 200, await mcpPlatform.listServers(ctx.pool));
     if (req.method === 'POST') {
@@ -2545,39 +2546,6 @@ async function handleAdminApi(req, res, ctx, url) {
       // audit: 委托 — mcpPlatform.clearLogs 同事务记 admin.mcp_logs_cleared。
       const serverId = decodeMcpPlatformId(adminMcpServerLogsClearMatch[1]);
       return sendJson(res, 200, await mcpPlatform.clearLogs(ctx.pool, { serverId }, { actorId: session.user.id }));
-    }
-    throw methodNotAllowed();
-  }
-
-  const adminMcpCredSlotMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)\/credentials\/([^/]+)$/);
-  if (adminMcpCredSlotMatch) {
-    // audit: 委托 — mcp-platform.setCredentialValue / clearCredentialValue 同事务记
-    // admin.mcp_credential_set / admin.mcp_credential_cleared（details 只有 {slot,set}，绝不含值）。
-    const serverId = decodeMcpPlatformId(adminMcpCredSlotMatch[1]);
-    let slot;
-    try {
-      slot = decodeURIComponent(adminMcpCredSlotMatch[2]);
-    } catch {
-      throw new HttpError(400, 'validation_failed', 'slot 编码非法', { en: 'invalid slot encoding', details: { field: 'slot' } });
-    }
-    if (req.method === 'PUT') {
-      // audit: 委托 — mcpPlatform.setCredentialValue 同事务记 admin.mcp_credential_set。
-      requireJson(req);
-      const body = await readJsonBody(req);
-      return sendJson(res, 200, await mcpPlatform.setCredentialValue(ctx.pool, serverId, slot, body?.value, { actorId: session.user.id }));
-    }
-    if (req.method === 'DELETE') {
-      // audit: 委托 — mcpPlatform.clearCredentialValue 同事务记 admin.mcp_credential_cleared。
-      return sendJson(res, 200, await mcpPlatform.clearCredentialValue(ctx.pool, serverId, slot, { actorId: session.user.id }));
-    }
-    throw methodNotAllowed();
-  }
-
-  const adminMcpCredListMatch = pathname.match(/^\/api\/admin\/mcp\/servers\/([^/]+)\/credentials$/);
-  if (adminMcpCredListMatch) {
-    if (req.method === 'GET') {
-      const serverId = decodeMcpPlatformId(adminMcpCredListMatch[1]);
-      return sendJson(res, 200, { items: await mcpPlatform.listCredentials(ctx.pool, serverId) });
     }
     throw methodNotAllowed();
   }
@@ -7501,7 +7469,7 @@ async function handleInternal(req, res, ctx, url) {
   // U4 heartbeat（§9.5）
   // issue #1237 切片 2a-2：MCP 平台清单（**替换**旧 `market.resolveMcpServersForFde` 实现）。
   // 只列该容器属主角色**被授权**、已启用且启用闸通过的服务器（`id/mark/name/description/tools`）——
-  // **不含 `url`、不含任何凭据值/槽名**（§4 / §11），`no-store`。
+  // **不含 `url`、不含任何请求头**（§4 / §11），`no-store`。
   if (pathname === '/api/internal/mcp/servers') {
     if (req.method !== 'GET') throw methodNotAllowed();
     res.setHeader('cache-control', 'no-store');
