@@ -523,6 +523,15 @@ test('createServer：新增头缺 value / value 为 null / 空串 ⇒ 400（新�
   assert.equal(pool.servers.length, 0);
 });
 
+test('createServer：旧 credentials 字段不再接受 ⇒ 400 validation_failed（field=credentials）', async () => {
+  const pool = new FakeMcpPool({});
+  const err = await rejectsWith(() => createServer(pool, {
+    mark: 'legacy', name: 'N', description: 'D', url: 'https://x.example.com', credentials: [],
+  }), { code: 'validation_failed', httpStatus: 400 });
+  assert.equal(err.details.field, 'credentials');
+  assert.equal(pool.servers.length, 0, '拒绝时不落服务器行');
+});
+
 test('createServer：sensitive 非布尔 / 保留头 / CRLF 头名都在校验层被拒（不落库）', async () => {
   const pool = new FakeMcpPool({});
   await rejectsWith(() => createServer(pool, {

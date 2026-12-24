@@ -6785,7 +6785,7 @@ plaintext and the runtime does not redact it.
 
 Notes:
 - `POST …/test` / `POST …/refresh-tools` (slice 2a-2): an upstream failure is **not** a 500 — it returns
-  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response|mcp_credential_missing"}`;
+  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response"}`;
   only an unknown server is `404 not_found`. `tools/call` and the check requests are **never retried**.
 - The slice 2a-2 internal endpoints are `GET /api/internal/mcp/servers` (now the platform's authorized list — see
   §4.18-3) and `POST /api/internal/mcp/call` (authorization-gated upstream tool call, §4.18-3).

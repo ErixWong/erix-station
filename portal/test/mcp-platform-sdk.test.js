@@ -326,7 +326,7 @@ test('mapUpstreamError：超时→mcp_call_timeout；网络/HTTP→mcp_unreachab
   assert.equal(mapUpstreamError(new Error('ECONNREFUSED 127.0.0.1')).code, UPSTREAM_ERRORS.UNREACHABLE);
   assert.equal(mapUpstreamError(Object.assign(new Error('Invalid result'), { code: 'INVALID_RESULT' })).code, UPSTREAM_ERRORS.BAD_RESPONSE);
   // 已是 UpstreamError 的原样返回（不重复包装）
-  const own = new UpstreamError(UPSTREAM_ERRORS.CREDENTIAL_MISSING, 'x');
+  const own = new UpstreamError(UPSTREAM_ERRORS.UNREACHABLE, 'x');
   assert.equal(mapUpstreamError(own), own);
 });
 

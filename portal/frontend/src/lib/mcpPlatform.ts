@@ -10,7 +10,7 @@ export type McpGateReason = (typeof MCP_GATE_REASONS)[number];
 
 /** `POST /api/admin/mcp/servers/:id/{test,refresh-tools}` 的失败码（上游失败不是 500，是 200 + ok:false）。 */
 export const MCP_ERROR_CODES = [
-  'mcp_unreachable', 'mcp_call_timeout', 'mcp_bad_response', 'mcp_credential_missing',
+  'mcp_unreachable', 'mcp_call_timeout', 'mcp_bad_response',
 ] as const;
 
 /** 协议版本下拉的取值（后端 `PROTOCOLS` 同表）。 */

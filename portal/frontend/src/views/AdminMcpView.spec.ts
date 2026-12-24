@@ -276,14 +276,13 @@ describe('④ 启用闸 409 不吞', () => {
   it('mcp_not_ready ⇒ 错误条里逐条列出 reasons 的人话，且服务器仍是停用', async () => {
     const { wrapper } = await mountView(baseHandler({
       [`POST ${SERVERS}/srv-1/enabled`]: () => apiError(409, 'mcp_not_ready', '服务器尚未满足启用条件', {
-        reasons: ['missing_credentials', 'not_tested', 'tools_not_refreshed'],
+        reasons: ['not_tested', 'tools_not_refreshed'],
       }),
     }));
     await wrapper.get('[data-test="toggle-srv-1"]').trigger('click');
     await flushPromises();
     const err = textOf(wrapper, 'mcp-error');
     expect(err).toContain('还不能启用');
-    expect(err).toContain('必填凭据槽还没有值');
     expect(err).toContain('还没做过连通性测试');
     expect(err).toContain('工具清单还是空的');
     expect(textOf(wrapper, 'row-enabled')).toBe('已停用');
@@ -355,8 +354,7 @@ describe('⑥ 详情区', () => {
     await wrapper.get('[data-test="select-srv-1"]').trigger('click');
     await flushPromises();
 
-    // 凭据齐了，但没测过、没工具 ⇒ 不列 missing_credentials
-    expect(wrapper.find('[data-test="gate-reason-missing_credentials"]').exists()).toBe(false);
+    // 请求头齐了，但没测过、没工具 ⇒ 只列真实两原因（issue #1250 起 header 值恒存在，不再有 missing_credentials）
     expect(wrapper.find('[data-test="gate-reason-not_tested"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="gate-reason-tools_not_refreshed"]').exists()).toBe(true);
 

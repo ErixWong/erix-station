@@ -2381,7 +2381,7 @@ export const en = {
       refreshResultOk: 'Tools refreshed: {count}',
       refreshResultFail: 'Refresh failed: {errorCode}',
       detailTitle: 'Server details',
-      credEmpty: 'This server declares no credential.',
+      headersEmpty: 'This server has no headers configured.',
       toolsTitle: 'Tool catalogue',
       toolsEmpty: 'No cached tools yet: press “Refresh tools” to run tools/list once.',
       toolsCacheAt: 'Tool cache time',
@@ -2389,7 +2389,6 @@ export const en = {
       gateTitle: 'Not ready to enable yet — do these first:',
       gateActionHint: 'Once these are done, press “Enable” again; disabling always works.',
       gateReason: {
-        missing_credentials: 'A required credential slot has no value (set each one under “Credential slots” below)',
         not_tested: 'No connectivity test has run yet (press “Test connectivity”)',
         tools_not_refreshed: 'The tool catalogue is still empty (press “Refresh tools”)',
       },

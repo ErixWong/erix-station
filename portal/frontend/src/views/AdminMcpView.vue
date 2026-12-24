@@ -494,7 +494,7 @@ onMounted(() => {
           <div class="grid gap-1">
             <h4 class="text-sm font-semibold">{{ t('admin.mcp.headersTitle') }}</h4>
             <p v-if="(detail.headers ?? []).length === 0" data-test="cred-empty" class="text-xs text-black/60">
-              {{ t('admin.mcp.credEmpty') }}
+              {{ t('admin.mcp.headersEmpty') }}
             </p>
             <table v-else data-test="cred-table" class="w-full border-collapse text-left text-sm">
               <thead>

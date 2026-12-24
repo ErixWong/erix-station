@@ -6754,7 +6754,7 @@ key 不得出现两次（大小写不敏感）——一次请求的列表里如�
 
 补充：
 - `POST …/test` / `POST …/refresh-tools`（切片 2a-2）：上游失败**不是** 500——返回
-  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response|mcp_credential_missing"}`；
+  `200 {"ok":false,…,"errorCode":"mcp_unreachable|mcp_call_timeout|mcp_bad_response"}`；
   只有服务器不存在才是 `404 not_found`。`tools/call` 与检查类请求**永不重试**。
 - 切片 2a-2 的内部端点是 `GET /api/internal/mcp/servers`（已换成平台的授权清单——见 §4.18-3）与
   `POST /api/internal/mcp/call`（带授权判据的上游工具调用，§4.18-3）。

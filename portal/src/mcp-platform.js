@@ -378,8 +378,13 @@ async function readHeaderDtos(db, serverId) {
  * `POST /api/admin/mcp/servers`：建服务器（+ 可选初始请求头 `headers: [{ key, value, sensitive? }]`）。
  * 每行 key 合法头名、value 非空（新增必须带值）、sensitive 默认 false；同列表 key 大小写不敏感不重。
  * 写了值的敏感行额外记一条 `admin.mcp_credential_set`（`{key,set:true}`，绝不含值）。
+ * 旧 `credentials` 字段不再接受 ⇒ 400。
  */
 export async function createServer(pool, input = {}, { actorId = null } = {}) {
+  if (input.credentials !== undefined) {
+    throw invalid('credentials', 'credentials 字段已废弃，请改用 headers',
+      'the credentials field is retired; use headers instead', { field: 'credentials' });
+  }
   const mark = validateMark(input.mark);
   const name = validateName(input.name);
   const description = validateDescription(input.description);
@@ -824,8 +829,8 @@ export async function recordCallLog(pool, row = {}) {
 // ---------------------------------------------------------------------------
 //
 // 共同纪律：
-//   · 上游失败**不抛 500**——映射成 §5 的四类码（`mcp_unreachable` / `mcp_call_timeout` /
-//     `mcp_bad_response` / `mcp_credential_missing`）并如实落 `mcp_call_logs`；
+//   · 上游失败**不抛 500**——映射成 §5 的三类码（`mcp_unreachable` / `mcp_call_timeout` /
+//     `mcp_bad_response`）并如实落 `mcp_call_logs`；
 //     只有「服务器不存在」这类调用方问题才抛 `McpPlatformError`（404）。
 //   · 凭据值只往下（`clientFactory`）走，**永不**进日志/审计/错误文案/返回值。
 //   · `tools/call` **永不重试**（副作用可能已经发生）；test/refresh 也不重试（简单版）。

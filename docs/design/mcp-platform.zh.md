@@ -252,7 +252,7 @@ MCP 平台运行时（portal）
   与 `tool`（上游原名），`args` 原样透传。
 - 每次调用平台侧都重新查授权；停用服务器或撤销 grant 在下一次调用生效（正在跑的 run 可能仍显示
   旧目录）。
-- 错误码：`mcp_unreachable`、`mcp_call_timeout`、`mcp_bad_response`、`mcp_credential_missing`、
+- 错误码：`mcp_unreachable`、`mcp_call_timeout`、`mcp_bad_response`、
   `mcp_policy_denied`、`mcp_disabled`、`mcp_not_ready`、`mcp_tool_unknown`；`test` / `refresh-tools`
   在配置中途被改时额外回 `mcp_config_changed`（§3）。
 - 策略拒绝即使审计写入本身失败也是 fail-closed：依旧拒绝、零上游请求、响应形状不变，只是 body 附带

@@ -284,7 +284,7 @@ remote MCP server (anywhere)
   `call` requires `scenario` (= `mark`) and `tool` (upstream name), and passes `args` verbatim.
 - Every call re-checks authorization in the platform; disabling a server or revoking a grant takes
   effect on the next call (an already-running run may still show the old catalog).
-- Errors: `mcp_unreachable`, `mcp_call_timeout`, `mcp_bad_response`, `mcp_credential_missing`,
+- Errors: `mcp_unreachable`, `mcp_call_timeout`, `mcp_bad_response`,
   `mcp_policy_denied`, `mcp_disabled`, `mcp_not_ready`, `mcp_tool_unknown`; `test` / `refresh-tools`
   additionally answer `mcp_config_changed` when the config was edited mid-flight (§3).
 - A policy denial stays fail-closed even when the audit write itself fails: the call is still denied

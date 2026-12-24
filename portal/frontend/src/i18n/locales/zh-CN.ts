@@ -2369,7 +2369,7 @@ export const zhCN = {
       refreshResultOk: '工具已刷新：{count} 个',
       refreshResultFail: '刷新失败：{errorCode}',
       detailTitle: '服务器详情',
-      credEmpty: '这台服务器还没有声明凭据。',
+      headersEmpty: '这台服务器还没有配置请求头。',
       toolsTitle: '工具清单',
       toolsEmpty: '还没有缓存到工具：点「刷新工具」拉一次 tools/list。',
       toolsCacheAt: '工具缓存时间',
@@ -2377,7 +2377,6 @@ export const zhCN = {
       gateTitle: '还不能启用，先做这些：',
       gateActionHint: '补齐之后可以再点一次「启用」；停用随时可用。',
       gateReason: {
-        missing_credentials: '必填凭据槽还没有值（到下面「凭据槽」逐个设置）',
         not_tested: '还没做过连通性测试（点「测试连通性」）',
         tools_not_refreshed: '工具清单还是空的（点「刷新工具」）',
       },

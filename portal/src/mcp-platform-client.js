@@ -16,12 +16,11 @@
 
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 
-/** 上游失败的四类错误码（§5「Errors」；都是本层映射出来的，不带上游原文以外的值）。 */
+/** 上游失败的三类错误码（§5「Errors」；都是本层映射出来的，不带上游原文以外的值）。 */
 export const UPSTREAM_ERRORS = Object.freeze({
   UNREACHABLE: 'mcp_unreachable',
   TIMEOUT: 'mcp_call_timeout',
   BAD_RESPONSE: 'mcp_bad_response',
-  CREDENTIAL_MISSING: 'mcp_credential_missing',
 });
 
 /** 上游层的错误（code 取 `UPSTREAM_ERRORS`）。`message` 是中文原文，`en` 是可选英文对。 */
