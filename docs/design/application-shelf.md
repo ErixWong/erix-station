@@ -173,8 +173,9 @@
 ### 8.4 Repository verification and Git-host failure behavior
 
 - For `project`, the platform verifies the Git host repository binding: read `remote.origin.url` from the application's local repository, parse host/org/repo/branch, confirm the host is a configured git host, and verify via the Git-host API that the repository exists and is accessible; store the binding and `repo_verified_at` as approval evidence.
+- Verification must cover both configured `git_hosts.mode` variants: `minted` (platform admin key) and `per_fde_pat` (per-FDE PAT); do not assume an admin key exists.
 - **If the Git host is unreachable: fail closed and alert loudly.** The whole platform depends on the Git host; when it is unreachable, availability is severely degraded, so the platform must raise a prominent warning, call the administrator, and refuse Git-host-dependent operations rather than silently degrade.
-- Open: exact Git-host API/token mechanism and failure-alert UI details.
+- Open: exact Git-host API call details for the two modes and failure-alert UI details.
 
 ### 8.5 Migration from cwd-driven sessions (P5 API switch)
 
@@ -218,8 +219,8 @@
 
 - **Ports are inside each FDE container's own network namespace and are not published to the host** (invariant 1 / D4). Traefik routes directly to the FDE container's `/29` IP + port; the same port number in two different FDE containers does not conflict on the host. Port uniqueness is therefore **per FDE**: `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique port index and global contiguous-block pool from #246 are **superseded and removed** (existing allocations are kept; cross-FDE reuse is allowed).
 - Each FDE has its own independent port space (keep a safe high range, for example `22000–29999`, to avoid container system ports; no contiguous block requirement). Applications request **one or more ports** at the application level. **Total active ports per FDE ≤ 10 are auto-approved** (`status=active`); requests above the quota enter `status=pending` and require **admin approval or rejection** (approved claims become `active` even if this exceeds 10). Quota check and status transition run in a transaction with a per-FDE lock; active+pending claims reserve the port (partial unique index), rejected/revoked claims release it.
-- `application_port_claims` registers ports per application with the expected launch command and a reference to the corresponding `port_allocations` row (`port_allocation_id`). **Registration means reservation**: even if the process is not running, another application/process in the same FDE must not occupy the port. Active uniqueness is partial (`WHERE status = 'active'`); revoked history is retained and the port can be reclaimed transactionally.
-- **Registration channels**: (1) explicit registration by the owner in the FDE application UI (port + `launch_command`); (2) a planned agent channel via MCP to apply for ports (shape/open decision; this would require revisiting §11's "registration only" scope — see §11 and §14).
+- `application_port_claims` registers ports per application with the expected launch command and a reference to the corresponding `port_allocations` row (`port_allocation_id`). **Registration means reservation**: even if the process is not running, another application/process in the same FDE must not occupy the port. Reservation uniqueness is partial on pending+active claims (`WHERE status IN ('pending','active')`); revoked/rejected history is retained and the port can be reclaimed transactionally.
+- **Registration channels**: (1) explicit registration by the owner in the FDE application UI (port + `launch_command`); (2) an agent channel via **runner tools** (`port.list` / `port.claim` / `port.revoke`), which call the portal internal API with the per-container run/claim token — **not MCP** (see §11).
 - `port_observations` is extended with the listener address to distinguish loopback (`127.0.0.1` / `::1`) from externally reachable listeners.
 - `~/.erix/ports.json` and materializer prompts are derived from claims/allocations; the old wording that a whole 10-port block is the only truth is replaced by the per-application claim/port list.
 
@@ -250,9 +251,10 @@
   - Supervisor access uses UI + read-only mounts.
   - FDE agents receive application context (id/kind/status/owner/repo) through claim ticket / run context injection.
   - Approvals and details use UI / normal API.
-- **Open exception under discussion**: an agent-facing MCP channel to apply for ports (§10.1). If adopted, it requires either an in-platform MCP server/tool or a separately registered MCP server exposing the port-claim capability; this would supersede the "registration only" boundary for that capability and must be specified in a separate contract.
+- **Platform capabilities for agents are runner tools, not MCP**: the agent-facing port tools (`port.list` / `port.claim` / `port.revoke`) and any future platform capability used by an internal agent run through runner tools calling the portal internal API with the agentd per-container token. No in-platform MCP server and no internal API token are needed.
+- The `/MCP` endpoint remains for future external clients (for example existing `api_tokens` `st_` Bearer); it is not the transport for platform-internal agent capabilities.
 - Existing MCP permission model is kept unchanged.
-- If platform-capability calls ever go through MCP, their logs merge into existing `mcp_call_logs`; no separate platform-capability log table.
+- If external platform-capability calls ever go through `/MCP`, their logs merge into existing `mcp_call_logs`; no separate platform-capability log table.
 - Azure repository listing via MCP is deferred and does not affect the overall architecture.
 
 ## 12. Legacy directory migration
@@ -261,7 +263,7 @@
 - Steps: pre-check (no active runs / maintenance window) → scan `~/projects/` one-level directories (report hidden/tool directories and any sessions bound to them in dry-run; skip a directory only after confirming it has no sessions and needs no migration) → dry-run listing of application rows to create → create `applications` rows (`display_name` = old directory name, default kind `playground`) → **rename legacy directories to new short IDs** and update `chat_sessions.cwd` and other references → verify/rollback.
 - The dry-run must also report: directories without a git repository (classification/repair path), ID/name collisions, references that need updating beyond `chat_sessions.cwd` (for example deep links), and unmappable/hidden-directory sessions with an explicit keep/rollback policy.
 - Because filesystem rename and DB updates cannot be atomic in one transaction, define a migration log and crash-recovery steps; the script must support dry-run, idempotence, verification, and rollback.
-- Open: exact short-ID format and any deep-link/reference update details.
+- Open: deep-link/reference update details.
 
 ## 13. Delivery slices (proposed)
 
@@ -272,7 +274,7 @@
 5. **Transitions/approvals**: transition requests, hardcoded checks, platform-internal duplicate hard block + admin override, supervisor approval (`playground → idea`), admin approval (`idea → project`), Git-host binding verification, pending badges, business-surface approval workbench.
 6. **Supervisor tabs + read-only mounts**: `users.supervisor_id` maintenance, own tab + one tab per direct report with badges, read-only bind mounts across provisioner/fde-proxy/runner boundaries, read-only sessions in the supervisor container with the supervisor's own LLM, container recreation on report-set changes; criteria: real-machine verification that target is unwritable, files readable, transcript inaccessible, cross-report isolation.
 7. **Release flow**: release request (main HEAD snapshot) + admin approval + auto `release_no` assignment; Gitea special branch convention and external bridge boundary; no environment management.
-8. **Ports**: independent per-FDE port space (drop global unique index), claim registry UI/API, observation listener address, sweep/kill enforcement, audit; agent MCP claim channel separately if adopted.
+8. **Ports**: independent per-FDE port space (drop global unique index), claim registry UI/API, observation listener address, sweep/kill enforcement, audit; agent claim channel via runner tools (`port.list` / `port.claim` / `port.revoke`).
 9. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
 
 ### 13.1 Permission matrix and acceptance cases
@@ -293,7 +295,7 @@
 - Whether root designation is simply `supervisor_id NULL` or an explicit flag/checkbox in the admin console (recommendation: `NULL` + explicit UI confirmation + audit).
 - Migration backfill for existing users' `supervisor_id`: built-in admin is root; other existing users need an assigned supervisor or explicit root designation.
 - Metadata final field list; whether `application_docs` is sufficient for all long-form content.
-- Shape of the agent-facing MCP port-claim channel (in-platform tool/server vs separately registered MCP server) and its contract; this revisits §11's registration-only scope for that capability.
+- Shape/contract of the agent-facing port runner tools (`port.list` / `port.claim` / `port.revoke`) and how they authenticate through the agentd per-container token; this is runner-tool scope, not MCP.
 - Full platform dashboard details (filters, detail depth, whether current versions are shown).
 - Repository verification API/token details and alert presentation.
 - Gitea special branch naming/protection/content; external bridge trigger and target mapping; who pushes.

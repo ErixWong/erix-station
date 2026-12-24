@@ -72,16 +72,16 @@ When a transition/release needs "answering the checklist", it needs an execution
 - No new inbound webhook/hook is required. Reuse lease/attempts/retry/timeout semantics; if the reviewer container is stopped or busy, jobs stay queued; reconcile/provision the reviewer container like an FDE workstation.
 - Alternative: a portal-side event/notification only wakes the reviewer; the actual task must still be a durable queued row (DB is the source of truth), not an in-memory push.
 
-### 3.2 MCP / tool set for the reviewer
+### 3.2 Tool set for the reviewer
 
-- Built-in runner tools: file read/write, shell, git (clone the exact commit from the Git host into a clean workspace; run project checks/tests).
-- Structured platform capabilities (MCP or injected/run-ticket tools; least privilege):
-  - `checklist.get` / evaluation context (questions, version, schema) — can be injected into the run ticket to avoid an MCP round trip;
-  - `application.get` (application metadata, repo binding, commit SHA) — can also be injected;
+- Built-in runner tools: file read/write, shell, git (operate on the writable copy of the platform-staged snapshot; the snapshot is prepared by the portal per §3.3, not cloned from the Git host by the reviewer).
+- Platform capabilities are **runner tools calling the portal internal API with the agentd per-container token**, not MCP:
+  - `checklist.get` / evaluation context (questions, version, schema) — injected into the run ticket to avoid a round trip;
+  - `application.get` (application metadata, repo binding, commit SHA) — injected into the run ticket;
   - `repo.verify` / Git-host read checks (repository/commit-on-main verification);
-  - `evaluation.submit` (write item results/score/evidence) — the only write capability needed; alternatively an internal portal endpoint/tool;
+  - `evaluation.submit` (write item results/score/evidence) — the only write capability needed;
   - no admin-console APIs, no host secrets, no access to the applicant's FDE filesystem/secrets.
-- Grants are per reviewer role via the existing MCP platform; calls log to `mcp_call_logs`. If an in-platform MCP server is used to expose these tools, it conflicts with the earlier "registration only" boundary (§11 of the application-shelf draft) and needs an explicit decision; otherwise register an external MCP server or use runner-internal tools.
+- No in-platform MCP server is used; `/MCP` remains for external clients only (see application-shelf §11).
 
 ### 3.3 Snapshot staging and the `other_projects` read-only mount
 
@@ -129,8 +129,8 @@ When a transition/release needs "answering the checklist", it needs an execution
 - Whether the `other_projects` read-only mount should exist only for reviewer/admin-role containers or all FDE containers; how role changes trigger container recreation.
 - Snapshot staging details: branch/tag → commit SHA pinning, local-only application copy semantics, permissions/symlink checks, retention/cleanup.
 - Reviewer workspace cwd path and runner/session whitelist extension (review workspace root, not a fake application).
-- Whether to use a dedicated reviewer/digital-employee account/container owned by admin vs a personal admin container; how it is represented in users/roles and provisioned (LLM binding, MCP role, workspace).
-- MCP shape for reviewer tools (in-platform tool/server vs external registered MCP server vs injected runner tools); least-privilege grants and `mcp_call_logs` integration.
+- Whether to use a dedicated reviewer/digital-employee account/container owned by admin vs a personal admin container; how it is represented in users/roles and provisioned (LLM binding, runner-tool grants, workspace).
+- Contract/authentication of the reviewer runner tools (`evaluation.submit`, `repo.verify`, etc.) via the agentd per-container token; no MCP server.
 - Review job schema: extend existing `run_queue`/run ticket vs a separate job table; how `evaluation_id`/checklist version/commit context flows and how retries/timeouts interact with evaluation state.
 - If a digital employee: is it a real FDE user/container with a workstation, a non-login service account, or a pool of workers? Who owns its LLM/MCP credentials and quota?
 - Toolchain/dependency setup for arbitrary projects (generic image vs project-provided setup/check commands; build/test isolation).

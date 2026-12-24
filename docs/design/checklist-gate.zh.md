@@ -72,16 +72,16 @@
 - 不需要新的入站 webhook/钩子。复用现有 lease/attempts/重试/超时语义；评审容器停机或忙时任务留在队列；评审容器像 FDE 工位一样对账/供给。
 - 替代方案：portal 侧事件/通知只负责唤醒评审；真正任务仍必须是一行持久化队列记录（DB 是真相），不能只靠内存推送。
 
-### 3.2 评审需要的 MCP / 工具集
+### 3.2 评审需要的工具集
 
-- runner 内置工具：文件读写、shell、git（从 Git 托管 clone 精确 commit 到干净工作区；跑项目检查/测试）。
-- 结构化平台能力（MCP 或注入/run ticket 工具；最小权限）：
-  - `checklist.get` / 评估上下文（问题、版本、schema）——可注入 run ticket，免一次 MCP 往返；
-  - `application.get`（application 元数据、repo 绑定、commit SHA）——也可注入；
+- runner 内置工具：文件读写、shell、git（对平台准备的快照可写副本操作；快照由 portal 按 §3.3 准备，不是评审自己从 Git 托管 clone）。
+- 平台能力走 **runner tools，用 agentd per-container token 调 portal internal API**，不走 MCP：
+  - `checklist.get` / 评估上下文（问题、版本、schema）——注入 run ticket，免往返；
+  - `application.get`（application 元数据、repo 绑定、commit SHA）——注入 run ticket；
   - `repo.verify` / Git 托管读检查（仓库/commit 在 main 上验证）；
-  - `evaluation.submit`（写逐项结果/评分/证据）——唯一需要的写能力；也可以用 portal internal 端点/tool；
+  - `evaluation.submit`（写逐项结果/评分/证据）——唯一需要的写能力；
   - 不允许 admin console API、不接触 host 密钥、不访问申请人 FDE 文件系统/密钥。
-- 授权按评审角色走现有 MCP 平台；调用进 `mcp_call_logs`。若用平台内置 MCP server 暴露这些工具，会与 application-shelf 草案 §11 的「只做注册」边界冲突，需要明确拍板；否则注册一个外部 MCP server 或用 runner 内部工具。
+- 不使用平台内置 MCP server；`/MCP` 只留给外部客户端（见 application-shelf §11）。
 
 ### 3.3 快照准备与 `other_projects` 只读挂载
 
@@ -129,8 +129,8 @@
 - `other_projects` 只读挂载只给 reviewer/admin 角色容器还是所有 FDE 容器；角色变化如何触发容器重建。
 - 快照准备细节：分支/tag → commit SHA 钉死、本地未推送 application 的复制语义、权限/symlink 检查、保留/清理。
 - reviewer 工作区 cwd 路径与 runner/session 白名单扩展（review workspace 根，不是假 application）。
-- 用 admin 拥有的专用评审/数字员工账号/容器，还是个人 admin 容器；在 users/roles 里怎么表示、怎么供给（LLM binding、MCP 角色、工作区）。
-- 评审工具的 MCP 形态（平台内置 tool/server vs 外部注册 MCP server vs 注入 runner 工具）；最小权限授权与 `mcp_call_logs` 集成。
+- 用 admin 拥有的专用评审/数字员工账号/容器，还是个人 admin 容器；在 users/roles 里怎么表示、怎么供给（LLM binding、runner tool 授权、工作区）。
+- 评审 runner tools（`evaluation.submit`、`repo.verify` 等）的契约与鉴权（agentd per-container token）；不走 MCP server。
 - 评审任务 schema：扩展现有 `run_queue`/run ticket 还是单独 job 表；`evaluation_id`/checklist 版本/commit 上下文怎么传；重试/超时如何与评估状态交互。
 - 如果做数字员工：它是带工位的真实 FDE 用户/容器、不可登录服务账号，还是 worker 池？它的 LLM/MCP 凭据和配额归谁？
 - 任意项目的工具链/依赖 setup（通用镜像 vs 项目提供 setup/check 命令；构建/测试隔离）。

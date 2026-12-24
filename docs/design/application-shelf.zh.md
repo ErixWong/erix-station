@@ -173,8 +173,9 @@
 ### 8.4 仓库验证与 Git 托管不可达行为
 
 - `project` 需验证 Git 托管仓库绑定：从 application 本地仓库读 `remote.origin.url`，解析 host/org/repo/branch，确认 host 是已配置的 git host，并用 Git 托管 API 确认仓库存在且可访问；把绑定与 `repo_verified_at` 存为审批证据。
+- 验证必须覆盖 `git_hosts.mode` 两种配置：`minted`（平台 admin key）与 `per_fde_pat`（每 FDE PAT）；不能假设一定有 admin key。
 - **Git 托管不可达：fail-closed + 大声告警。** 整个平台依赖 Git 托管；不可达时可用性大幅下降，必须显著告警、喊管理员来修，并拒绝依赖 Git 托管的操作，不静默降级。
-- 未定：Git 托管 API/token 具体机制与告警 UI 细节。
+- 未定：两种模式的具体 API 调用细节与告警 UI 细节。
 
 ### 8.5 从 cwd 驱动 session 迁移（P5 API 切换）
 
@@ -218,8 +219,8 @@
 
 - **端口在各自 FDE 容器的独立 network namespace 内，不 publish 到宿主机**（不变式 1 / D4）。Traefik 直接路由到 FDE 容器的 `/29` IP + 端口；两个不同 FDE 容器监听同一个端口号不会在宿主机冲突。因此端口唯一性是**按 FDE**：`UNIQUE(fde_id, port) WHERE state <> 'released'`；#246 的旧全局唯一端口索引与全局连续块池被**取代并移除**（已有分配保留；允许跨 FDE 复用端口号）。
 - 每个 FDE 有独立端口空间（保留一个安全高位范围，例如 `22000–29999`，避免撞容器系统端口；不要求连续块）。application 在 application 层面申请**一个或多个端口**。**每个 FDE 总活动端口 ≤ 10 自动批准**（`status=active`）；超配额请求进入 `status=pending`，需要 **admin 审批或拒绝**（批准后变 `active`，即使超过 10 也允许）。配额检查与状态变更在同一事务里加 FDE 锁；active+pending claim 预留端口（部分唯一索引），rejected/revoked 释放端口。
-- `application_port_claims` 按 application 登记端口、期望启动命令，并引用对应的 `port_allocations` 行（`port_allocation_id`）。**登记即预留**：即使进程没起来，同一 FDE 内别的 application/进程也不能占用。活动唯一性用部分索引（`WHERE status = 'active'`）；保留撤销历史，端口可在事务中回收复用。
-- **登记通道**：(1) owner 在 FDE application 界面显式注册（端口 + `launch_command`）；(2) 计划中的 agent 通过 MCP 申请端口通道（形态/决策未定；若采用需要重新审视 §11「只做注册」的范围，见 §11/§14）。
+- `application_port_claims` 按 application 登记端口、期望启动命令，并引用对应的 `port_allocations` 行（`port_allocation_id`）。**登记即预留**：即使进程没起来，同一 FDE 内别的 application/进程也不能占用。预留唯一性用 pending+active 的部分索引（`WHERE status IN ('pending','active')`）；保留撤销/拒绝历史，端口可在事务中回收复用。
+- **登记通道**：(1) owner 在 FDE application 界面显式注册（端口 + `launch_command`）；(2) agent 通过 **runner tools**（`port.list` / `port.claim` / `port.revoke`）申请，走 agentd per-container token 调 portal internal API——**不走 MCP**（见 §11）。
 - `port_observations` 扩展监听地址，区分 loopback（`127.0.0.1` / `::1`）与外部可达监听。
 - `~/.erix/ports.json` 与 materializer 提示词由 claims/allocations 派生；旧的「整段 10 条是唯一真相」口径改为按 application 的 claim/端口清单。
 
@@ -250,9 +251,10 @@
   - supervisor 访问用 UI + 只读挂载；
   - FDE agent 通过 claim ticket / run context 注入获得 application 上下文（id/kind/status/owner/repo）；
   - 审批与详情走 UI / 普通 API。
-- **讨论中的开放例外**：agent 通过 MCP 申请端口（§10.1）。若采用，需要平台内置 MCP server/tool 或单独注册的 MCP server 暴露端口申请能力；这会取代该能力的「只做注册」边界，需单独契约。
+- **给 agent 的平台能力走 runner tools，不走 MCP**：agent 侧端口工具（`port.list` / `port.claim` / `port.revoke`）以及未来内部 agent 使用的平台能力，都走 runner tools，用 agentd per-container token 调 portal internal API；不需要平台内置 MCP server，也不需要内部 API token。
+- `/MCP` 端点留给未来外部客户端（例如现有 `api_tokens` `st_` Bearer）；它不是平台内部 agent 能力的传输通道。
 - 沿用现有 MCP 权限模型。
-- 若未来平台能力调用走 MCP，日志并入现有 `mcp_call_logs`；不另设平台能力日志表。
+- 若未来外部平台能力调用走 `/MCP`，日志并入现有 `mcp_call_logs`；不另设平台能力日志表。
 - 经 MCP 列 Azure 仓库清单后续再议，不影响整体架构。
 
 ## 12. 旧目录迁移
@@ -261,7 +263,7 @@
 - 步骤：前置检查（无活跃 run / 维护窗口）→ 扫 `~/projects/` 一级目录（dry-run 报告隐藏/工具目录及绑定到它们的 session；确认无 session 且无需迁移才跳过）→ dry-run 列出将创建的 application 行 → 写 `applications` 行（`display_name` = 旧目录名，默认 kind `playground`）→ **把旧目录重命名为新短 ID**，同步 `chat_sessions.cwd` 与其他引用 → 校验/回滚。
 - dry-run 还必须报告：无 git 仓库的目录（归类/修复路径）、ID/名称冲突、除 `chat_sessions.cwd` 外需更新的引用（例如深链），以及不可映射/隐藏目录 session 的明确保留或回滚策略。
 - 由于文件系统重命名与 DB 更新无法在单事务内原子完成，需定义迁移日志与崩溃恢复步骤；脚本必须支持 dry-run、幂等、校验、回滚。
-- 未定：短 ID 具体格式与深链/其他引用更新细节。
+- 未定：深链/其他引用更新细节。
 
 ## 13. 交付切片（建议）
 
@@ -272,7 +274,7 @@
 5. **流转/审批**：流转请求、写死在代码里的检查、平台内查重硬阻止 + admin override、supervisor 审批（`playground → idea`）、admin 审批（`idea → project`）、Git 托管绑定验证、待审角标、业务面审批工作台。
 6. **supervisor tabs + 只读挂载**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的只读 bind 挂载、supervisor 容器内用自己 LLM 跑只读 session、汇报者集合变化重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
 7. **发布流程**：发布请求（main HEAD 快照）+ admin 审批 + 自动分配 `release_no`；Gitea 特殊分支约定与外部桥接边界；不做环境管理。
-8. **端口**：每 FDE 独立端口空间（移除全局唯一索引）、claim 登记 UI/API、观测监听地址、巡检/清理执行、审计；agent MCP 申请通道若采用再单独做。
+8. **端口**：每 FDE 独立端口空间（移除全局唯一索引）、claim 登记 UI/API、观测监听地址、巡检/清理执行、审计；agent 申请通道走 runner tools（`port.list` / `port.claim` / `port.revoke`）。
 9. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
 
 ### 13.1 权限矩阵与验收判据
@@ -293,7 +295,7 @@
 - root 标记是直接用 `supervisor_id NULL` 还是管理台显式 flag/勾选（建议：`NULL` + 显式 UI 确认 + 审计）。
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 为 root；其他现有用户需指定主管或显式标 root。
 - 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
-- agent 通过 MCP 申请端口通道的形态（平台内置 tool/server vs 单独注册的 MCP server）与契约；这会重新审视 §11 该能力的「只做注册」边界。
+- agent 侧端口 runner tools（`port.list` / `port.claim` / `port.revoke`）的形态/契约，以及如何用 agentd per-container token 鉴权；这是 runner tool 范围，不是 MCP。
 - 全平台 dashboard 细节（筛选、详情深度、是否展示当前版本）。
 - 仓库验证 API/token 细节与告警呈现。
 - Gitea 特殊分支命名/保护/内容；外部桥接触发与目标映射；谁执行推送。
