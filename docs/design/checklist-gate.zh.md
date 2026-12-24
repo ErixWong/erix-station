@@ -45,7 +45,7 @@
 - 优点：项目环境/依赖本来就在，不需要新容器类型。
 - 缺点：申请人控制容器、仓库和环境；提示注入/篡改风险；评审会共享申请人的密钥/工作区；不是独立评审；不适合作为自动审批的依据。
 
-### 方案 B —— 每次评估起一个隔离的临时 checker 容器（推荐方向）
+### 方案 B —— 每次评估起一个隔离的临时 checker 容器（未来 checklist 扩展候选）
 
 - 每次评估一个全新容器（或一小池可复用 worker），与申请人的 FDE 隔离。
 - 从 Git 托管只读 clone 精确 commit/ref 到干净工作目录；在里面跑机械检查与评审 agent。
@@ -57,7 +57,7 @@
 - 一个持久的非人类账号，有自己的 FDE 容器/工作区、LLM binding、runner-tool/MCP 授权；为团队/区域跑评估任务。
 - 优点：工具链/缓存持久、身份稳定，可以像 FDE 用户一样给它一个「工位」；能处理很多评估。
 - 缺点：多一个 FDE/席位；评估之间必须强制隔离（每次评估独立工作目录/容器、清理）；扩展/排队；它的凭据/权限要收窄。
-- 未定：数字员工是给完整 FDE 工位还是轻量 checker worker；在 users/roles 里怎么表示（不可登录账号？）；如何审计。
+- v1 决定（application-shelf §3.5）：专用不可登录 reviewer 服务账号 + `reviewer` 角色 + 专用 FDE 容器；未来 checklist-gate 可加池/更多角色。未定：未来扩展/池形态，以及是否需要完整 FDE 工位或轻量 checker worker。
 
 **admin 容器变体**：把 checker 跑在 admin 的 FDE 容器里，技术上只有在 admin 账号有工位（`fde_name` + 容器）时才成立。内置 bootstrap admin 没有 `fde_name`/容器，而且 admin 账号可能是人的个人工作区。建议用**admin 拥有的专用评审账号/容器**（数字员工式），而不是个人 admin 容器；如果确实用 admin 容器，应专用于评审任务，不混入人的工作/密钥。
 
@@ -68,7 +68,8 @@
 ### 3.1 接单钩子（无需入站通道）
 
 - FDE 容器不 publish 端口、没有入站控制通道；所有平台交互都是出站。现成钩子是 **run 队列 + agentd 长轮询 claim**：agentd 通过 `/api/internal/claim` 领任务（长轮询 hold + DB NOTIFY 唤醒），portal 在事务里写 `run_queue` 行。
-- 建议流程：转换/发版提交时，portal 创建 `checklist_evaluation`（`pending`），并为评审用户入队一条评审 run（run ticket 扩展 `evaluation_id`、checklist 版本快照、application/commit 上下文）；评审 agentd 通过现有 claim 循环领走，跑 worker，提交结果；portal 更新评估并做打分/自动审批。评审 run 的 session 使用 `chat_sessions.subject_type='evaluation'`、`subject_id=<evaluationId>`（见 application-shelf §5.3），不注册假 application。
+- **评审身份**：v1 用不可登录的**服务账号** + 专用 `reviewer` 角色 + 专用 FDE 容器（application-shelf §3.5），不是人类 admin 容器。调用方是平台本身：portal 派持久任务；reviewer 容器的 agentd 认领并运行平台 reviewer agent（system prompt + runner tools）。没有人类聊天 UI；人类只看任务/评估状态/审计。
+- 建议流程：转换/发版提交时，portal 创建 `checklist_evaluation`（`pending`），并为 reviewer 服务账号入队一条评审 run（run ticket 扩展 `evaluation_id`、checklist 版本快照、application/commit 上下文）；评审 agentd 通过现有 claim 循环领走，跑 worker，提交结果；portal 更新评估并做打分/自动审批。评审 run 的 session 使用 `chat_sessions.subject_type='evaluation'`、`subject_id=<evaluationId>`（见 application-shelf §5.3），不注册假 application。
 - 不需要新的入站 webhook/钩子。复用现有 lease/attempts/重试/超时语义；评审容器停机或忙时任务留在队列；评审容器像 FDE 工位一样对账/供给。
 - 替代方案：portal 侧事件/通知只负责唤醒评审；真正任务仍必须是一行持久化队列记录（DB 是真相），不能只靠内存推送。
 
@@ -124,16 +125,16 @@
 
 ## 5. 未决问题
 
-- 环境选择：临时 checker 容器 vs 专门数字员工 FDE/工位 vs 混合（机械检查平台侧 + agent 临时容器）。
+- 环境选择：v1 已定专用 reviewer 服务账号/容器（application-shelf §3.5）；未来 checklist-gate 可考虑临时 checker 容器/池扩展。
 - 评审超时值、重试次数、存活阈值，以及 review run 是否需要专门的 watchdog/timeout override；迟到提交/重试如何与评估状态交互。
 - 可选评审主 agent 怎么供给（专用容器/run、只读 session 工具、成本上限）以及它能请求哪些动作 vs 直接执行。
 - `projects_ro` 只读挂载（application-shelf 已定：每个 FDE 一个稳定挂载）的宿主机侧 copy 刷新/清理调度。
 - 快照准备细节：分支/tag → commit SHA 钉死、本地未推送 application 的复制排除策略、权限/symlink 检查、保留/清理。
 - reviewer 工作区 cwd 路径与 runner/session 白名单扩展（review workspace 根，不是假 application）。
-- 用 admin 拥有的专用评审/数字员工账号/容器，还是个人 admin 容器；在 users/roles 里怎么表示、怎么供给（LLM binding、runner tool 授权、工作区）。
+- reviewer 服务账号细节（容器供给/容量、LLM binding、runner tool 授权、工作区）；由 admin 管理，无人类登录/聊天。
 - 评审 runner tools（`evaluation.submit`、`repo.verify` 等）的契约与鉴权（agentd per-container token）；不走 MCP server。
 - 评审任务 schema：扩展现有 `run_queue`/run ticket 还是单独 job 表；`evaluation_id`/checklist 版本/commit 上下文怎么传；重试/超时如何与评估状态交互。
-- 如果做数字员工：它是带工位的真实 FDE 用户/容器、不可登录服务账号，还是 worker 池？它的 LLM/MCP 凭据和配额归谁？
+- 若 checklist-gate 未来扩成池：worker 池形态、凭据/配额归属、审计。
 - 任意项目的工具链/依赖 setup（通用镜像 vs 项目提供 setup/check 命令；构建/测试隔离）。
 - 自动审批范围/阈值：哪些转换可自动审批（`idea_to_project`？发版到 test？绝不上 prod？）；评分怎么算；不确定/错误怎么处理。
 - 提示注入/篡改防护；如何区分可信机械检查与不可信仓库内容。

@@ -45,7 +45,7 @@ When a transition/release needs "answering the checklist", it needs an execution
 - Pros: the exact project environment/dependencies are already there; no new container type.
 - Cons: the applicant controls the container, repo, and environment; prompt injection/tampering risk; the checker would share the applicant's secrets/workspace; not an independent reviewer; weak basis for auto-approval.
 
-### Option B — ephemeral isolated checker container per evaluation (recommended direction)
+### Option B — ephemeral isolated checker container per evaluation (candidate for future checklist scaling)
 
 - Fresh container per evaluation (or a small pool of reusable workers), separate from the applicant's FDE.
 - Clone the exact commit/ref from the Git host (read-only) into a clean workdir; run mechanical checks and the checker agent there.
@@ -57,7 +57,7 @@ When a transition/release needs "answering the checklist", it needs an execution
 - A persistent non-human account with its own FDE container/workspace, LLM binding, and runner-tool/MCP grants; runs evaluation jobs for a team/region.
 - Pros: persistent toolchain/cache, stable identity, can be given a "workstation" like an FDE user; handles many evaluations.
 - Cons: one more FDE/seat; isolation between evaluations must be enforced (per-evaluation workdir/container, cleanup); scaling/queueing; its credentials/privileges must be scoped.
-- Open: whether a digital employee gets a full FDE workstation or only a lightweight checker worker; how it is represented in users/roles (non-login account?), and how it is audited.
+- v1 decision (application-shelf §3.5): dedicated non-login reviewer service account + `reviewer` role + dedicated FDE container; future checklist-gate may add a pool/more roles. Open: future scaling/pool shape and whether a full FDE workstation or lightweight checker worker is needed.
 
 **Admin-container variant**: running the checker inside an admin's FDE container is technically possible only when that admin account has a workspace (`fde_name` + container). The built-in bootstrap admin has no `fde_name`/container, and an admin account may be a human's personal workspace. Recommendation: use a **dedicated reviewer account/container owned by admin** (digital-employee style) rather than a personal admin container; if an admin container is used, dedicate it to review jobs and do not mix human work/secrets.
 
@@ -68,7 +68,8 @@ When a transition/release needs "answering the checklist", it needs an execution
 ### 3.1 Job intake hook (no inbound channel)
 
 - FDE containers publish no ports and have no inbound control channel; all platform interaction is outbound. The existing hook is **the run queue + agentd long-poll claim**: `agentd` claims work via `/api/internal/claim` (long-poll hold + DB NOTIFY wake-up), and the portal writes `run_queue` rows in a transaction.
-- Proposed flow: on transition/release submission, portal creates a `checklist_evaluation` (`pending`) and enqueues a review run for the reviewer user (extend the run ticket with `evaluation_id`, checklist version snapshot, application/commit context); reviewer `agentd` claims it through the existing claim loop, runs the worker, and submits results; portal updates the evaluation and performs scoring/auto-approval.
+- **Reviewer identity**: v1 uses a non-login **service account** with a dedicated `reviewer` role + dedicated FDE container (application-shelf §3.5), not a human admin container. The platform itself is the caller: the portal dispatches durable jobs; the reviewer container's agentd claims them and runs the platform reviewer agent (system prompt + runner tools). There is no human chat UI; humans only see job/evaluation status/audit.
+- Proposed flow: on transition/release submission, portal creates a `checklist_evaluation` (`pending`) and enqueues a review run for the reviewer service account (extend the run ticket with `evaluation_id`, checklist version snapshot, application/commit context); reviewer `agentd` claims it through the existing claim loop, runs the worker, and submits results; portal updates the evaluation and performs scoring/auto-approval.
 - No new inbound webhook/hook is required. Reuse lease/attempts/retry/timeout semantics; if the reviewer container is stopped or busy, jobs stay queued; reconcile/provision the reviewer container like an FDE workstation.
 - Alternative: a portal-side event/notification only wakes the reviewer; the actual task must still be a durable queued row (DB is the source of truth), not an in-memory push.
 
@@ -124,16 +125,16 @@ When a transition/release needs "answering the checklist", it needs an execution
 
 ## 5. Open questions
 
-- Environment choice: ephemeral checker container vs dedicated digital-employee FDE/workstation vs hybrid (mechanical platform-side + agent in ephemeral container).
+- Environment choice: v1 decided dedicated reviewer service account/container (application-shelf §3.5); future checklist-gate may consider an ephemeral checker container/pool for scaling.
 - Review timeout values, retry count, liveness thresholds, and whether a review run needs a dedicated watchdog/timeout override; how late submits/retries interact with evaluation state.
 - Whether/how the optional review-supervisor agent is provisioned (dedicated container/run, read-only session tools, bounded cost) and which actions it may request vs execute.
-- Whether the `projects_ro` read-only mount exists for all FDE containers (application-shelf decision: yes, one stable mount per FDE) and how host-side copy refresh/cleanup is scheduled.
+- `projects_ro` read-only mount (application-shelf decision: yes, one stable mount per FDE) host-side copy refresh/cleanup schedule.
 - Snapshot staging details: branch/tag → commit SHA pinning, local-only application copy exclusion policy, permissions/symlink checks, retention/cleanup.
 - Reviewer workspace cwd path and runner/session whitelist extension (review workspace root, not a fake application).
-- Whether to use a dedicated reviewer/digital-employee account/container owned by admin vs a personal admin container; how it is represented in users/roles and provisioned (LLM binding, runner-tool grants, workspace).
+- Reviewer service account details (container provisioning/capacity, LLM binding, runner-tool grants, workspace); admin manages it; no human login/chat.
 - Contract/authentication of the reviewer runner tools (`evaluation.submit`, `repo.verify`, etc.) via the agentd per-container token; no MCP server.
 - Review job schema: extend existing `run_queue`/run ticket vs a separate job table; how `evaluation_id`/checklist version/commit context flows and how retries/timeouts interact with evaluation state.
-- If a digital employee: is it a real FDE user/container with a workstation, a non-login service account, or a pool of workers? Who owns its LLM/MCP credentials and quota?
+- If checklist-gate later scales to a pool: worker pool shape, credentials/quota ownership, and audit.
 - Toolchain/dependency setup for arbitrary projects (generic image vs project-provided setup/check commands; build/test isolation).
 - Auto-approval scope/thresholds: which transitions may auto-approve (`idea_to_project`? release to test? never prod?); how scoring works; how uncertainty/errors are handled.
 - Agent prompt-injection/tampering defenses; how to separate trusted mechanical checks from untrusted repo content.
