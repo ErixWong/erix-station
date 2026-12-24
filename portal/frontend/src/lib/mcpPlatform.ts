@@ -4,8 +4,8 @@
 // 这里只放**可单测的纯东西**（路径拼接、人类可读字节、DTO 收窄）；请求与状态在 `stores/adminMcp.ts`，
 // 界面在 `views/AdminMcpView.vue` / `views/AdminRolesView.vue`。
 
-/** `docs/api/portal.md` §4.26：`POST /api/admin/mcp/servers/:id/enabled` 的闸门理由（固定三值）。 */
-export const MCP_GATE_REASONS = ['missing_credentials', 'not_tested', 'tools_not_refreshed'] as const;
+/** `docs/api/portal.md` §4.26：`POST /api/admin/mcp/servers/:id/enabled` 的闸门理由（固定两值；issue #1250 起 header 值恒存在，不再有 missing_credentials）。 */
+export const MCP_GATE_REASONS = ['not_tested', 'tools_not_refreshed'] as const;
 export type McpGateReason = (typeof MCP_GATE_REASONS)[number];
 
 /** `POST /api/admin/mcp/servers/:id/{test,refresh-tools}` 的失败码（上游失败不是 500，是 200 + ok:false）。 */
@@ -17,15 +17,12 @@ export const MCP_ERROR_CODES = [
 export const MCP_PROTOCOLS = ['auto', '2025-11-25', '2026-07-28'] as const;
 export type McpProtocol = (typeof MCP_PROTOCOLS)[number];
 
-/** 表单里的凭据槽声明（保存时的 `credentials[]`，issue #1248：不再有手填槽名）。 */
-export interface McpCredentialDecl {
-  /** 已有槽的不可变 id（编辑时带上以保留值）；新增槽无 id，由后端生成。 */
-  id?: string;
-  target: string;
-  required: boolean;
-  description: string;
-  /** 凭据值（只写）：空串表示不提交（不修改）。保存前会剔掉空串。 */
+/** 表单里的请求头行（保存时的 `headers[]`，issue #1250：只有 key / value / sensitive）。 */
+export interface McpHeaderDecl {
+  key: string;
+  /** 值：`undefined` = 不提交（保持原值）；新建行必填。 */
   value?: string;
+  sensitive: boolean;
 }
 
 /** `GET /api/admin/mcp/servers` 的行 DTO（无凭据值）。 */
@@ -49,14 +46,12 @@ export interface McpServer {
   created_at?: string | null;
 }
 
-/** 凭据（**只有 `has_value`，永远没有值**；issue #1248：主键是后端生成的不透明 `id`，不再是槽名）。 */
-export interface McpCredential {
-  id: string;
-  target: string;
-  required: boolean;
-  description: string;
+/** 请求头（issue #1250）：`{ key, value, sensitive, has_value }`。敏感行 `value:null`（永不回显），非敏感行回明文。 */
+export interface McpHeader {
+  key: string;
+  value: string | null;
+  sensitive: boolean;
   has_value: boolean;
-  updated_at?: string | null;
 }
 
 /** 缓存的工具项（`refresh-tools` 归一化后的形状）。 */
@@ -68,7 +63,7 @@ export interface McpTool {
 
 /** `GET /api/admin/mcp/servers/:id` 的详情 DTO。 */
 export interface McpServerDetail extends McpServer {
-  credentials: McpCredential[];
+  headers: McpHeader[];
   /** 缓存的工具清单（`tools_cache`）；后端未下发时前端按「未知」处理（不拿 0 冒充）。 */
   tools?: McpTool[];
 }
@@ -130,9 +125,6 @@ export const mcpServerPath = (id: string): string => `${MCP_SERVERS_PATH}/${enc(
 export const mcpServerEnabledPath = (id: string): string => `${mcpServerPath(id)}/enabled`;
 export const mcpServerTestPath = (id: string): string => `${mcpServerPath(id)}/test`;
 export const mcpServerRefreshPath = (id: string): string => `${mcpServerPath(id)}/refresh-tools`;
-export const mcpServerCredentialsPath = (id: string): string => `${mcpServerPath(id)}/credentials`;
-export const mcpServerCredentialPath = (id: string, slot: string): string =>
-  `${mcpServerCredentialsPath(id)}/${enc(slot)}`;
 export const mcpServerLogsClearPath = (id: string): string => `${mcpServerPath(id)}/logs/clear`;
 export const mcpLogsClearPath = (): string => `${MCP_LOGS_PATH}/clear`;
 export const mcpLogPath = (id: string): string => `${MCP_LOGS_PATH}/${enc(id)}`;
@@ -192,11 +184,8 @@ export function formatStamp(value: string | null | undefined): string {
 }
 
 /** 启用闸还缺什么（纯函数：详情/列表都能用；后端 409 的 `details.reasons` 也按同一张表解释）。 */
-export function gateReasonsOf(server: Pick<McpServer, 'last_check_ok' | 'tool_count'> & {
-  credentials?: McpCredential[];
-}): McpGateReason[] {
+export function gateReasonsOf(server: Pick<McpServer, 'last_check_ok' | 'tool_count'>): McpGateReason[] {
   const reasons: McpGateReason[] = [];
-  if ((server.credentials ?? []).some((c) => c.required && !c.has_value)) reasons.push('missing_credentials');
   if (server.last_check_ok !== true) reasons.push('not_tested');
   if (!(server.tool_count > 0)) reasons.push('tools_not_refreshed');
   return reasons;
@@ -253,13 +242,12 @@ export function isLargeText(text: string | null | undefined): boolean {
   return new Blob([text]).size > LARGE_TEXT_BYTES;
 }
 
-/** 表单合法性（空 → 可提交；前端不做服务端语义校验，只挡「连形状都没有」的输入）。 */
-export function credentialDeclsOf(server: McpServerDetail | null): McpCredentialDecl[] {
-  // 只映射声明形状（id/target/required/description）；**不映射 value**（只写不读，值不回显）。
-  return (server?.credentials ?? []).map((c) => ({
-    id: c.id,
-    target: c.target,
-    required: c.required === true,
-    description: c.description ?? '',
+/** 详情行 → 表单行（key / 非敏感预填明文 / 敏感留空 placeholder）。 */
+export function headersOf(server: McpServerDetail | null): McpHeaderDecl[] {
+  // 非敏感：预填明文；敏感：value 留空（已设置，留空不修改）。
+  return (server?.headers ?? []).map((h) => ({
+    key: h.key,
+    value: h.sensitive === true ? '' : (h.value ?? ''),
+    sensitive: h.sensitive === true,
   }));
 }

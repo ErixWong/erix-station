@@ -1231,7 +1231,7 @@ export function createServer({
       }
       if (err instanceof mcpPlatform.McpPlatformError) {
         // #1237 切片 2a-1：MCP 平台的错误载体（httpStatus/code/details 自带）。
-        // `details` 只有字段名/槽名/原因列/计数，**无凭据值、无 URL 全文**。
+        // `details` 只有字段名/请求头 key/原因列/计数，**无敏感头值、无 URL 全文**。
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
@@ -7469,7 +7469,7 @@ async function handleInternal(req, res, ctx, url) {
   // U4 heartbeat（§9.5）
   // issue #1237 切片 2a-2：MCP 平台清单（**替换**旧 `market.resolveMcpServersForFde` 实现）。
   // 只列该容器属主角色**被授权**、已启用且启用闸通过的服务器（`id/mark/name/description/tools`）——
-  // **不含 `url`、不含任何凭据值/槽名**（§4 / §11），`no-store`。
+  // **不含 `url`、不含任何请求头**（§4 / §11），`no-store`。
   if (pathname === '/api/internal/mcp/servers') {
     if (req.method !== 'GET') throw methodNotAllowed();
     res.setHeader('cache-control', 'no-store');

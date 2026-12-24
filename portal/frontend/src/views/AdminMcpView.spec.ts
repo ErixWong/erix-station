@@ -60,7 +60,7 @@ function srv(over: Record<string, unknown> = {}): Record<string, unknown> {
 }
 function cred(over: Record<string, unknown> = {}): Record<string, unknown> {
   // issue #1248：主键改为后端生成的不透明 id（这里用 'token' 便于断言，形状合法）；DTO 不再有 name。
-  return { id: 'token', target: 'Authorization', required: true, description: 'PAT', has_value: false, updated_at: null, ...over };
+  return { key: 'Authorization', value: null, sensitive: true, has_value: false, ...over };
 }
 function logRow(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -80,7 +80,7 @@ function baseHandler(over: Partial<Record<string, (c: Recorded) => Response>> = 
     if (c.url === `${SERVERS}/srv-1` && c.method === 'GET') {
       return json(200, {
         ...srv(),
-        credentials: [cred()],
+        headers: [cred()],
         tools: [{ name: 'search', description: '检索', inputSchema: { type: 'object' } }],
       });
     }
@@ -148,7 +148,7 @@ describe('② 新建服务器表单', () => {
   it('提交体与表单逐字一致（含 protocol / timeout_ms 数字 / credentials 声明数组）', async () => {
     const { wrapper, calls } = await mountView(baseHandler({
       [`POST ${SERVERS}`]: () => json(201, {
-        ...srv({ id: 'srv-new', mark: 'kb', name: '知识库' }), credentials: [], tools: [],
+        ...srv({ id: 'srv-new', mark: 'kb', name: '知识库' }), headers: [], tools: [],
       }),
     }));
 
@@ -160,12 +160,10 @@ describe('② 新建服务器表单', () => {
     await wrapper.get('[data-test="form-protocol"]').setValue('2025-11-25');
     await wrapper.get('[data-test="form-timeout"]').setValue('30000');
     await wrapper.get('[data-test="form-add-slot"]').trigger('click');
-    // issue #1248：新建表单不再有槽名输入；只填 注入头/必填/说明/凭据值。
-    expect(wrapper.find('[data-test="form-slot-name-0"]').exists()).toBe(false);
-    await wrapper.get('[data-test="form-slot-target-0"]').setValue('Authorization');
-    await wrapper.get('[data-test="form-slot-required-0"]').setValue(true);
-    await wrapper.get('[data-test="form-slot-description-0"]').setValue('PAT');
-    await wrapper.get('[data-test="form-slot-value-0"]').setValue('inline-secret');
+    // issue #1250：请求头行 = key / value / sensitive。
+    await wrapper.get('[data-test="form-header-key-0"]').setValue('Authorization');
+    await wrapper.get('[data-test="form-header-sensitive-0"]').setValue(true);
+    await wrapper.get('[data-test="form-header-value-0"]').setValue('inline-secret');
     await wrapper.get('[data-test="mcp-form-submit"]').trigger('click');
     await flushPromises();
 
@@ -177,8 +175,8 @@ describe('② 新建服务器表单', () => {
       url: 'https://kb.example.com/mcp',
       protocol: '2025-11-25',
       timeout_ms: 30000,
-      // 新增槽：无 id（后端生成）、非空 value 直接带上。
-      credentials: [{ target: 'Authorization', required: true, description: 'PAT', value: 'inline-secret' }],
+      // 请求头：key / sensitive / 非空 value。
+      headers: [{ key: 'Authorization', sensitive: true, value: 'inline-secret' }],
     });
     // 保存成功 ⇒ 表单关掉
     expect(wrapper.find('[data-test="mcp-form"]').exists()).toBe(false);
@@ -199,19 +197,19 @@ describe('② 新建服务器表单', () => {
 
   it('编辑表单预填详情、已有槽用 id、留空不提交 value；提交 PUT', async () => {
     const { wrapper, calls } = await mountView(baseHandler({
-      [`PUT ${SERVERS}/srv-1`]: () => json(200, { ...srv({ name: '文档服务 2' }), credentials: [cred()], tools: [] }),
+      [`PUT ${SERVERS}/srv-1`]: () => json(200, { ...srv({ name: '文档服务 2' }), headers: [cred()], tools: [] }),
     }));
     await wrapper.get('[data-test="edit-srv-1"]').trigger('click');
     await flushPromises();
 
     expect((wrapper.get('[data-test="form-mark"]').element as HTMLInputElement).value).toBe('docs');
     expect((wrapper.get('[data-test="form-name"]').element as HTMLInputElement).value).toBe('文档服务');
-    // issue #1248：编辑没有槽名输入；已有槽是卡片（data-existing=true），带 password 值输入且提示「留空表示不修改」。
-    expect(wrapper.find('[data-test="form-slot-name-0"]').exists()).toBe(false);
-    expect(wrapper.get('[data-test="form-slot-row"]').attributes('data-existing')).toBe('true');
-    const valueInput = wrapper.get('[data-test="form-slot-value-0"]');
+    // issue #1250：敏感行的值输入是 password 且提示「留空不修改」（非敏感才是 text + 预填明文）。
+    const keyInput = wrapper.get('[data-test="form-header-key-0"]');
+    expect((keyInput.element as HTMLInputElement).value).toBe('Authorization');
+    const valueInput = wrapper.get('[data-test="form-header-value-0"]');
     expect(valueInput.attributes('type')).toBe('password');
-    expect(valueInput.attributes('placeholder')).toBe('留空表示不修改');
+    expect(valueInput.attributes('placeholder')).toBe('留空不修改');
 
     await wrapper.get('[data-test="form-name"]').setValue('文档服务 2');
     await wrapper.get('[data-test="mcp-form-submit"]').trigger('click');
@@ -219,9 +217,9 @@ describe('② 新建服务器表单', () => {
 
     const put = calls.find((c) => c.method === 'PUT' && c.url === `${SERVERS}/srv-1`)!;
     expect((put.body as { name: string }).name).toBe('文档服务 2');
-    // 已有槽带 id、值留空 ⇒ 不提交 value（后端保持原值）。
-    expect((put.body as { credentials: unknown[] }).credentials).toEqual([
-      { target: 'Authorization', required: true, description: 'PAT', id: 'token' },
+    // 敏感行值留空 ⇒ 不提交 value（后端保持原值）。
+    expect((put.body as { headers: unknown[] }).headers).toEqual([
+      { key: 'Authorization', sensitive: true },
     ]);
   });
 
@@ -230,8 +228,8 @@ describe('② 新建服务器表单', () => {
     // 详情表：去掉了槽名列（旧 cred-slot-name 不存在），行靠 data-cred-id 但不渲染 id 文本。
     await wrapper.get('[data-test="select-srv-1"]').trigger('click');
     await flushPromises();
-    expect(wrapper.find('[data-test="cred-slot-name"]').exists()).toBe(false);
-    expect(wrapper.get('[data-test="cred-row"]').attributes('data-cred-id')).toBe('token');
+    expect(wrapper.find('[data-test="cred-set-token"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="cred-row"]').attributes('data-cred-key')).toBe('Authorization');
     // 打开新建表单 ⇒ dialog 宽度类已加宽，并带小屏不溢出的 max-w-[95vw]。
     await wrapper.get('[data-test="mcp-create-open"]').trigger('click');
     const dialog = wrapper.get('[role="dialog"]');
@@ -240,92 +238,23 @@ describe('② 新建服务器表单', () => {
   });
 });
 
-describe('③ 凭据只写不读', () => {
-  it('值只出现在 PUT 的 {value} 里；提交后输入框清空、页面任何地方都不显示它；列表只显示 已设置/未设置', async () => {
-    let hasValue = false;
-    const { wrapper, calls } = await mountView(baseHandler({
+describe('③ 详情请求头只读（敏感值永不回显）', () => {
+  it('详情表只渲染 key + sensitive + 已设置/未设置，不再有设置/清除按钮或弹窗', async () => {
+    const { wrapper } = await mountView(baseHandler({
       [`GET ${SERVERS}/srv-1`]: () => json(200, {
         ...srv(),
-        credentials: [cred({ has_value: hasValue })],
+        headers: [cred({ has_value: true })],
         tools: [],
       }),
-      [`PUT ${SERVERS}/srv-1/credentials/token`]: (c) => {
-        expect(c.body).toEqual({ value: 's3cret-value' });
-        hasValue = true;
-        return json(200, { slot: 'token', set: true });
-      },
     }));
-
     await wrapper.get('[data-test="select-srv-1"]').trigger('click');
     await flushPromises();
-    expect(textOf(wrapper, 'cred-state')).toBe('未设置');
-
-    await wrapper.get('[data-test="cred-set-token"]').trigger('click');
-    // issue #1248：弹窗标题用注入头 target，不露不透明 id/槽名。
-    expect(textOf(wrapper, 'cred-modal-title')).toBe('设置凭据值：Authorization');
-    const input = wrapper.get('[data-test="cred-value-input"]');
-    expect(input.attributes('type')).toBe('password');
-    await input.setValue('s3cret-value');
-    await wrapper.get('[data-test="cred-value-submit"]').trigger('click');
-    await flushPromises();
-
-    const put = calls.find((c) => c.method === 'PUT' && c.url.endsWith('/credentials/token'))!;
-    expect(put.body).toEqual({ value: 's3cret-value' });
-    // 提交后：弹窗关闭、值没留在任何地方
-    expect(wrapper.find('[data-test="cred-modal"]').exists()).toBe(false);
-    expect(wrapper.html()).not.toContain('s3cret-value');
-    // 重读详情 ⇒ 只显示「已设置」，没有值
+    expect(wrapper.get('[data-test="cred-row"]').attributes('data-cred-key')).toBe('Authorization');
     expect(textOf(wrapper, 'cred-state')).toBe('已设置');
-    expect(wrapper.html()).not.toContain('s3cret-value');
-  });
-
-  it('空值不发请求（零 PUT），给提示', async () => {
-    const { wrapper, calls } = await mountView(baseHandler());
-    await wrapper.get('[data-test="select-srv-1"]').trigger('click');
-    await flushPromises();
-    await wrapper.get('[data-test="cred-set-token"]').trigger('click');
-    await wrapper.get('[data-test="cred-value-submit"]').trigger('click');
-    await flushPromises();
-    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
-    expect(textOf(wrapper, 'cred-modal-error')).toContain('不能为空');
-  });
-
-  it('清除凭据：先弹确认弹窗（标题用 target不露 id），取消不发 DELETE', async () => {
-    const { wrapper, calls } = await mountView(baseHandler({
-      [`DELETE ${SERVERS}/srv-1/credentials/token`]: () => json(200, { slot: 'token', set: false }),
-    }));
-    await wrapper.get('[data-test="select-srv-1"]').trigger('click');
-    await flushPromises();
-    await wrapper.get('[data-test="cred-clear-token"]').trigger('click');
-    await flushPromises();
-    // 出现确认弹窗；标题用注入头 target（Authorization），不露不透明 id（token）
-    expect(wrapper.find('[data-test="cred-clear-modal"]').exists()).toBe(true);
-    const title = wrapper.get('[data-test="cred-clear-modal-title"]').text();
-    expect(title).toContain('Authorization');
-    expect(title).not.toContain('token');
-    // 取消前还没发 DELETE
-    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
-    // 取消 ⇒ 关窗且不发 DELETE
-    await wrapper.get('[data-test="cred-clear-cancel"]').trigger('click');
-    await flushPromises();
-    expect(wrapper.find('[data-test="cred-clear-modal"]').exists()).toBe(false);
-    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
-  });
-
-  it('清除凭据：确认后才发 DELETE 并关闭弹窗', async () => {
-    const { wrapper, calls } = await mountView(baseHandler({
-      [`DELETE ${SERVERS}/srv-1/credentials/token`]: () => json(200, { slot: 'token', set: false }),
-    }));
-    await wrapper.get('[data-test="select-srv-1"]').trigger('click');
-    await flushPromises();
-    await wrapper.get('[data-test="cred-clear-token"]').trigger('click');
-    await flushPromises();
-    // 点清除只弹窗，尚未 DELETE
-    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
-    await wrapper.get('[data-test="cred-clear-confirm"]').trigger('click');
-    await flushPromises();
-    expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/credentials/token'))).toBe(true);
-    expect(wrapper.find('[data-test="cred-clear-modal"]').exists()).toBe(false);
+    // 没有设置/清除按钮，也没有值输入弹窗
+    expect(wrapper.find('[data-test="cred-set-token"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="cred-clear-token"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="cred-modal"]').exists()).toBe(false);
   });
 });
 
@@ -404,7 +333,7 @@ describe('⑥ 详情区', () => {
     const { wrapper } = await mountView(baseHandler({
       [`GET ${SERVERS}/srv-1`]: () => json(200, {
         ...srv(),
-        credentials: [cred({ has_value: true })],
+        headers: [cred({ has_value: true })],
         tools: [{ name: 'search', description: '检索', inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }],
       }),
       [`GET ${LOGS}`]: () => json(200, { items: [], limit: 10 }),

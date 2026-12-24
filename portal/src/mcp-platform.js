@@ -1084,9 +1084,9 @@ function grantedTools(tools, grantTools) {
 /**
  * `GET /api/internal/mcp/servers`：某个用户**可用**的 MCP 服务器清单。
  * 判据（全成立才出现）：该用户的角色有一条 `mcp_role_grants` 行、`enabled=true`、
- * 启用闸通过（必需凭据齐 + `last_check_ok=true` + `tools_cache` 非空）。
+ * 启用闸通过（`last_check_ok=true` + `tools_cache` 非空；issue #1250 起请求头恒有值，不再校「必需凭据齐」）。
  * 返回 `{servers:[{id, mark, name, description, tools:[{name, description, inputSchema}]}]}`，
- * 按 `mark` 升序——**不含 `url`、不含任何凭据值/槽名**（§4 / §11）。
+ * 按 `mark` 升序——**不含 `url`、不含任何请求头**（§4 / §11）。
  */
 export async function listServersForUser(pool, userId) {
   if (userId === null || userId === undefined || userId === '') return { servers: [] };
