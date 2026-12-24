@@ -92,6 +92,18 @@ When a transition/release needs "answering the checklist", it needs an execution
 - **Cleanup**: after the evaluation reaches a terminal state (submitted or failed), the platform removes the host staging directory `<other_projects>/<evaluationId>` and the container workspace (or destroys the ephemeral container); a sweeper cleans orphaned directories after crashes. Keep the submitted results/evidence in the platform store according to retention policy.
 - **Isolation**: the reviewer container must not mount the applicant's whole projects root or secrets; only the per-evaluation snapshot is exposed read-only. The snapshot directory must be created with safe ownership/permissions and reject symlink/path escapes.
 
+### 3.4 Timeout, liveness, and the review supervisor
+
+- **Authoritative watchdog is deterministic, not an LLM**: a portal sweeper loop (same pattern as existing reconcilers/reapers, e.g. every 15–30s) owns evaluation deadlines and liveness. It does not depend on a master agent being available.
+- Evaluation state fields: `status` (`pending` | `queued` | `running` | `submitted` | `failed` | `timeout` | `cancelled`), `run_id`, `attempts`, `deadline_at`, `started_at`, `submitted_at`, `last_progress_at` (optional). Submission (`evaluation.submit`) and the sweeper race safely through row locks/CAS: a late submit after timeout is rejected and audited; a successful submit is idempotent.
+- Sweeper checks:
+  - no submit and `deadline_at` passed → cancel the active run if any, mark `timeout`; retry up to max attempts, otherwise fall back to human review;
+  - run reached a terminal state without `evaluation.submit` → `failed`/`incomplete` (never auto-pass);
+  - container/agent liveness: `containers.last_heartbeat` freshness (agentd heartbeat, default 15s; existing rule of missed heartbeats) and `run_queue.lease_until`/lease reaper (existing expired-lease handling) → agent dead ⇒ mark run failed, release/requeue, cleanup workspace;
+  - review deadlines are separate from the existing agentd worker watchdog (default 300s without IPC) and run-queue lease; long review runs need periodic IPC/shell liveness and a configured review timeout.
+- **Review supervisor (master agent) is an optional diagnostic layer**: when the deterministic watchdog flags a timeout/stall/dead agent, a platform-side supervisor agent can read the evaluation, run status, session transcript/events, container heartbeat, and partial artifacts, produce a diagnosis/escalation, and request retry/cancel/human fallback through audited platform tools. It must not replace the watchdog, must not directly approve, and must be bounded (timeout/cost).
+- **Reading agent sessions**: reviewer session/transcript/run events are persisted in the portal DB via the existing internal API (`chat_sessions` / `messages` / `run_events` / transcript store), not only inside the container. The platform/supervisor can read them through DB or read-only internal tools (`evaluation.get`, `run.get`, `session.transcript.read`, `run_events.list`); no exec into the container is required. If the container is dead, persisted partial transcript/events remain; unflushed in-flight output may be lost, and the host-side `other_projects` snapshot remains available for inspection.
+
 ### Environment requirements (any option)
 
 - Exact commit SHA/ref snapshot; read-only source clone.
@@ -112,6 +124,8 @@ When a transition/release needs "answering the checklist", it needs an execution
 ## 5. Open questions
 
 - Environment choice: ephemeral checker container vs dedicated digital-employee FDE/workstation vs hybrid (mechanical platform-side + agent in ephemeral container).
+- Review timeout values, retry count, liveness thresholds, and whether a review run needs a dedicated watchdog/timeout override; how late submits/retries interact with evaluation state.
+- Whether/how the optional review-supervisor agent is provisioned (dedicated container/run, read-only session tools, bounded cost) and which actions it may request vs execute.
 - Whether the `other_projects` read-only mount should exist only for reviewer/admin-role containers or all FDE containers; how role changes trigger container recreation.
 - Snapshot staging details: branch/tag → commit SHA pinning, local-only application copy semantics, permissions/symlink checks, retention/cleanup.
 - Reviewer workspace cwd path and runner/session whitelist extension (review workspace root, not a fake application).

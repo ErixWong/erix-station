@@ -92,6 +92,18 @@
 - **清理**：评估进入终态（已提交或失败）后，平台删除宿主机 staging 目录 `<other_projects>/<evaluationId>` 和容器工作区（或销毁临时容器）；崩溃遗留目录由 sweeper 清理；提交的结果/证据按保留策略留在平台存储。
 - **隔离**：reviewer 容器不得挂载申请人整个 projects 根或密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。
 
+### 3.4 超时、存活检查与评审主 agent
+
+- **权威看门狗是确定性平台服务，不是 LLM**：portal 的 sweeper 循环（与现有 reconciler/reaper 同形，例如每 15–30s 一拍）负责评估 deadline 与存活检查；它不依赖主 agent 是否在线。
+- 评估状态字段：`status`（`pending` | `queued` | `running` | `submitted` | `failed` | `timeout` | `cancelled`）、`run_id`、`attempts`、`deadline_at`、`started_at`、`submitted_at`、`last_progress_at`（可选）。`evaluation.submit` 与 sweeper 用行锁/CAS 安全竞争：超时后的迟到提交被拒并审计；成功提交幂等。
+- sweeper 检查：
+  - 未提交且 `deadline_at` 已过 → 取消活跃 run（如有），置 `timeout`；按最大尝试次数重试，耗尽后回落人工审批；
+  - run 已终态但没有 `evaluation.submit` → `failed`/`incomplete`（绝不自动通过）；
+  - 容器/agent 存活：`containers.last_heartbeat` 新鲜度（agentd 心跳，默认 15s；沿用现有漏心跳规则）与 `run_queue.lease_until`/租约 reaper（现有过期租约处理）→ agent 死 ⇒ 标 run failed、释放/重排、清理工作区；
+  - 评审 deadline 与现有 agentd worker watchdog（默认 300s 无 IPC）和 run 队列租约分开；长评审需要周期 IPC/shell liveness 和单独的 review timeout 配置。
+- **评审主 agent 是可选的诊断层**：确定性 watchdog 标出 timeout/stall/agent dead 后，平台侧 supervisor agent 可读取评估、run 状态、session transcript/events、容器心跳、部分产物，产出诊断/升级建议，并通过审计过的平台工具请求重试/取消/回落人工。它不能替代 watchdog、不能直接批准、自身也要有超时/成本上限。
+- **读取 agent session**：reviewer 的 session/transcript/run events 已经由 runner 通过现有 internal API 落 portal DB（`chat_sessions` / `messages` / `run_events` / transcript store），不是只在容器里。平台/主 agent 可通过 DB 或只读内部工具（`evaluation.get`、`run.get`、`session.transcript.read`、`run_events.list`）读取，不需要 exec 进容器。容器死了仍保留已落盘的部分 transcript/events；未 flush 的在途输出可能丢失；宿主机 `other_projects` 快照仍可用于排查。
+
 ### 环境要求（任一方案）
 
 - 精确 commit SHA/ref 快照；只读源码 clone。
@@ -112,6 +124,8 @@
 ## 5. 未决问题
 
 - 环境选择：临时 checker 容器 vs 专门数字员工 FDE/工位 vs 混合（机械检查平台侧 + agent 临时容器）。
+- 评审超时值、重试次数、存活阈值，以及 review run 是否需要专门的 watchdog/timeout override；迟到提交/重试如何与评估状态交互。
+- 可选评审主 agent 怎么供给（专用容器/run、只读 session 工具、成本上限）以及它能请求哪些动作 vs 直接执行。
 - `other_projects` 只读挂载只给 reviewer/admin 角色容器还是所有 FDE 容器；角色变化如何触发容器重建。
 - 快照准备细节：分支/tag → commit SHA 钉死、本地未推送 application 的复制语义、权限/symlink 检查、保留/清理。
 - reviewer 工作区 cwd 路径与 runner/session 白名单扩展（review workspace 根，不是假 application）。
