@@ -93,17 +93,17 @@
 - **清理**：评估进入终态（已提交或失败）后，平台删除宿主机 staging 目录 `<projects_ro>/<evaluationId>` 和容器工作区（或销毁临时容器）；崩溃遗留目录由 sweeper 清理；提交的结果/证据按保留策略留在平台存储。
 - **隔离与密钥边界**：reviewer 容器不得挂载申请人 FDE 文件系统或平台/owner 密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。快照只包含钉死 commit 的树（或过滤后的本地副本）；仓库里已提交的密钥属于评审对象，按不可信证据处理，不注入 reviewer 环境。不注入申请人 `.env`/密钥；如果快照不能完全无密钥，这个边界是明确的，不静默假设。
 
-### 3.4 超时、存活检查与评审主 agent
+### 3.4 超时、存活检查与平台大总管 agent
 
-- **权威看门狗是确定性平台服务，不是 LLM**：portal 的 sweeper 循环（与现有 reconciler/reaper 同形，例如每 15–30s 一拍）负责评估 deadline 与存活检查；它不依赖主 agent 是否在线。
+- **权威看门狗是确定性平台服务，不是 LLM**：portal 的 sweeper 循环（与现有 reconciler/reaper 同形，例如每 15–30s 一拍）负责评估 deadline 与存活检查；它不依赖大总管 agent 是否在线。
 - 评估状态字段：`status`（`pending` | `queued` | `running` | `submitted` | `failed` | `timeout` | `cancelled`）、`run_id`、`attempts`、`deadline_at`、`started_at`、`submitted_at`、`last_progress_at`（可选）。`evaluation.submit` 与 sweeper 用行锁/CAS 安全竞争：超时后的迟到提交被拒并审计；成功提交幂等。
 - sweeper 检查：
   - 未提交且 `deadline_at` 已过 → 取消活跃 run（如有），置 `timeout`；按最大尝试次数重试，耗尽后回落人工审批；
   - run 已终态但没有 `evaluation.submit` → `failed`/`incomplete`（绝不自动通过）；
   - 容器/agent 存活：`containers.last_heartbeat` 新鲜度（agentd 心跳，默认 15s；沿用现有漏心跳规则）与 `run_queue.lease_until`/租约 reaper（现有过期租约处理）→ agent 死 ⇒ 标 run failed、释放/重排、清理工作区；
   - 评审 deadline 与现有 agentd worker watchdog（默认 300s 无 IPC）和 run 队列租约分开；长评审需要周期 IPC/shell liveness 和单独的 review timeout 配置。
-- **评审主 agent 是可选的诊断层**：确定性 watchdog 标出 timeout/stall/agent dead 后，平台侧 supervisor agent 可读取评估、run 状态、session transcript/events、容器心跳、部分产物，产出诊断/升级建议，并通过审计过的平台工具请求重试/取消/回落人工。它不能替代 watchdog、不能直接批准、自身也要有超时/成本上限。
-- **读取 agent session**：reviewer 的 session/transcript/run events 已经由 runner 通过现有 internal API 落 portal DB（`chat_sessions` / `messages` / `run_events` / transcript store），不是只在容器里。reviewer run 使用 `chat_sessions.subject_type='evaluation'`、`subject_id=<evaluationId>`（见 application-shelf §5.3）。平台/主 agent 可通过 DB 或只读内部工具（`evaluation.get`、`run.get`、`session.transcript.read`、`run_events.list`）读取，不需要 exec 进容器。容器死了仍保留已落盘的部分 transcript/events；未 flush 的在途输出可能丢失；宿主机 `projects_ro` 快照仍可用于排查。
+- **平台大总管 agent**：平台侧服务身份、无 FDE 容器（application-shelf §3.5/§3.6），消费任务/事件状态，读取评估、run 状态、session transcript/events、容器心跳和部分产物，督促容器 agent（append user turn/追加 run），验收提交/交付物是否存在且完整，要求修复，并通过创建/更新高级别 `platform_events` 升级未解决/停滞/不交作业的情况到管理员 inbox。它不替代确定性 watchdog、不能直接批准、不能绕过门禁、不能改仓库文件，且必须有上限（频率/超时/成本）。大总管不可用时，确定性 watchdog 仍会产生事件并升级给管理员。
+- **读取 agent session**：reviewer 的 session/transcript/run events 已经由 runner 通过现有 internal API 落 portal DB（`chat_sessions` / `messages` / `run_events` / transcript store），不是只在容器里。reviewer run 使用 `chat_sessions.subject_type='evaluation'`、`subject_id=<evaluationId>`（见 application-shelf §5.3）。平台/大总管可通过 DB 或只读内部工具（`evaluation.get`、`run.get`、`session.transcript.read`、`run_events.list`）读取，不需要 exec 进容器。容器死了仍保留已落盘的部分 transcript/events；未 flush 的在途输出可能丢失；宿主机 `projects_ro` 快照仍可用于排查。
 
 ### 环境要求（任一方案）
 
@@ -127,7 +127,7 @@
 
 - 环境选择：v1 已定专用 reviewer 服务账号/容器（application-shelf §3.5）；未来 checklist-gate 可考虑临时 checker 容器/池扩展。
 - 评审超时值、重试次数、存活阈值，以及 review run 是否需要专门的 watchdog/timeout override；迟到提交/重试如何与评估状态交互。
-- 可选评审主 agent 怎么供给（专用容器/run、只读 session 工具、成本上限）以及它能请求哪些动作 vs 直接执行。
+- 平台大总管 agent 策略细节（督促频率上限、重试/验收阈值、LLM binding/成本上限、具体工具面）与管理员事件邮件/SSE 投递。
 - `projects_ro` 只读挂载（application-shelf 已定：每个 FDE 一个稳定挂载）的宿主机侧 copy 刷新/清理调度。
 - 快照准备细节：分支/tag → commit SHA 钉死、本地未推送 application 的复制排除策略、权限/symlink 检查、保留/清理。
 - reviewer 工作区 cwd 路径与 runner/session 白名单扩展（review workspace 根，不是假 application）。

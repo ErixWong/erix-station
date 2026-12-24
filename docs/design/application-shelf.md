@@ -104,6 +104,14 @@ Creation/archival/delete rules:
 - **Platform agent**: the "platform reviewer agent" is this service account + its dedicated FDE container + platform-provided system prompt/tools. It is not a human chat surface: the portal enqueues durable jobs in `run_queue` with release/evaluation/documentation context; the reviewer container's agentd long-polls `/api/internal/claim`, runs the worker with the service account's LLM binding, and submits results via runner tools. Sessions are stored with `user_id` = service account and subject `evaluation`/`documentation`; no login/chat UI for humans.
 - **Provisioning**: admin creates/manages service accounts and their containers (like FDE workstations) with `projects_ro` mounted; if the reviewer container is absent/stopped/busy, jobs stay queued and the platform reconciles/provisions it. v1 uses one dedicated reviewer service account/container for release precheck + documentation refresh; more workers/roles can be added later for checklist-gate.
 - **Human admin separation**: human admin accounts do not need containers for approval pages; reviewer service accounts are separate from human admins and do not get admin console access.
+- **Platform manager agent ("chief steward")**: a platform-side service identity with no FDE container (`fde_name NULL`, `account_type=service`, platform LLM binding, dedicated `platform_manager` role/tools). It is not a human login/chat surface; the portal runs it as a platform worker. It consumes job/event state, reads run/session/transcript/events, nudges the agent in the relevant container by appending a user turn or enqueueing a follow-up run (via portal internal APIs, rate-limited/audited), checks whether a deliverable/submission/doc revision exists and is complete, asks the container agent to fix it, and escalates unresolved/stalled/no-submission cases by creating/updating platform events. It cannot approve transitions/releases, bypass precheck/gates, modify repo files, or delete data; deterministic watchdog remains authoritative for timeout/cancel/retry state transitions. If the manager agent is unavailable or fails, the deterministic watchdog still emits events and escalates to admins.
+
+### 3.6 Platform events and admin inbox
+
+- High-level platform events are durable rows in `platform_events` (not chat messages/notifications): `id` (`evt_` ordered ID), `event_key` (dedupe key), `type` (for example `job_timeout`, `agent_dead`, `no_submission`, `gitea_unreachable`, `reviewer_queue_stalled`, `doc_refresh_failed`, `precheck_failed`, `manager_escalation`, `sweep_warning`), `severity` (`critical` | `warning` | `info`), `status` (`open` | `acknowledged` | `resolved` | `dismissed`), `title`, `body`, `detail` JSONB, `source` (`watchdog` | `manager_agent` | `service`), `subject_type`, `subject_id`, `first_seen_at`, `last_seen_at`, `occurrence_count`, `acknowledged_by/at`, `resolved_by/at`, `resolution_note`, `created_at`, `updated_at`. Repeated occurrences of the same open event update `last_seen_at`/`occurrence_count` instead of duplicating rows (partial unique on open/acknowledged `event_key`).
+- **Lifecycle**: high-level events remain open until an admin acknowledges/resolves/dismisses them with a note; they are not auto-deleted. Resolution/dismissal is audited. Events are separate from existing user `notifications`.
+- **Sources**: deterministic watchdog (timeout, dead agent, missing submission, Gitea down, sweep warnings, failed/timed-out precheck/doc-refresh), platform manager agent (after failed nudges/verification, escalation), and system health probes.
+- **Admin surface**: the admin-only operations view (§4.4) has an event stack/list (open/acknowledged/resolved/dismissed, severity/source/subject links, first/last seen, occurrence count) with acknowledge/resolve/dismiss actions and a nav badge. Admin page reads DB rows on load/refresh; SSE is optional. Email delivery for `critical` events is an optional notification worker/channel, not the source of truth.
 
 ## 4. Visibility and surfaces
 
@@ -139,8 +147,8 @@ Creation/archival/delete rules:
 - **v1 contents**:
   - platform health: Gitea reachability/health status, portal DB status and platform DB size, container counts (running/unhealthy/stopped), agentd heartbeat freshness, reviewer/checker queue and pending precheck/doc-refresh status, port sweep status/recent enforcement events;
   - per-FDE/owner resource view (admin only): user-space disk usage (projects/repos, `projects_ro` copies, caches/artifacts), repository sizes per application, active/pending port claims, container CPU/memory/status; platform-wide DB size is shown as a platform metric, not attributed as a per-application DB-size ranking;
-  - operational warnings: stale `projects_ro` copies/orphaned review workspaces, offboarding cleanup exclusions, Gitea fail-closed banner, sweep warnings, failed/timed-out precheck/doc-refresh jobs.
-- No public rankings or access/activity leaderboards in the ops view; raw resource usage is admin-only for capacity/cleanup decisions.
+  - operational warnings: stale `projects_ro` copies/orphaned review workspaces, offboarding cleanup exclusions, Gitea fail-closed banner, sweep warnings, failed/timed-out precheck/doc-refresh jobs;
+  - high-level platform events inbox (§3.6): open/acknowledged/resolved/dismissed list with severity/source/subject links and admin acknowledge/resolve/dismiss actions; no public rankings or access/activity leaderboards.
 
 ## 5. Session model
 
@@ -340,8 +348,9 @@ Creation/archival/delete rules:
 6. **Supervisor tabs + `projects_ro`**: `users.supervisor_id` maintenance, own tab + one tab per direct report with badges, stable per-FDE `projects_ro` read-only bind mount across provisioner/fde-proxy/runner boundaries, host-side copy/update/remove of authorized application copies, readonly sessions in supervisor container with supervisor's own LLM; revocation removes copy and cancels active readonly runs; no per-relationship container recreation; criteria: real-machine verification that target is unwritable, files readable, transcript inaccessible, cross-report isolation.
 7. **Release flow**: release request + reviewer service account/container (§3.5) + platform precheck agent (clean worktree, branch pushed, remote commit matches, Gitea reachable) + background documentation refresh for release commit + precheck/doc rejection reason + admin approval + auto `release_no` assignment; manual handoff only; no environment management.
 8. **Ports**: independent per-FDE port space (drop global unique index), release all old allocations, claim registry UI/API + agent runner tools, route regeneration from active claims, observation listener address, sweep/kill enforcement, audit.
-9. **Business dashboard + operations view**: business dashboard (summary counts, grouped cards, search/filter/sort, read-only detail, optional recent approved releases; no rankings) and admin-only operations view (platform health, Gitea/DB/container/agentd/sweep status, per-FDE/owner disk/repo/port/container usage, operational warnings).
-10. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
+9. **Business dashboard + operations view**: business dashboard (summary counts, grouped cards, search/filter/sort, read-only detail, optional recent approved releases; no rankings) and admin-only operations view (platform health, Gitea/DB/container/agentd/sweep status, per-FDE/owner disk/repo/port/container usage, operational warnings, platform events inbox).
+10. **Platform manager agent + events**: platform-side manager service identity (no container) consuming job/event state, reading transcripts/events, nudging container agents, verifying submissions/deliverables, escalating to `platform_events`; admin event inbox with acknowledge/resolve/dismiss; optional email/SSE.
+11. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
 
 ### 13.1 Permission matrix and acceptance cases
 
@@ -358,7 +367,7 @@ Creation/archival/delete rules:
   - Release precheck rejects uncommitted/unpushed branch with a stored reason; only after precheck passes can admin approve; release_no assigned on approval; rejected releases do not consume numbers.
   - After the P5 API switch, the old session endpoint cannot create/mkdir unregistered cwd and cannot bypass the application registry.
   - Gitea unreachable: platform-wide fail-closed, prominent administrator alert, platform work refused until healthy.
-  - Business dashboard shows only public idea/project with summary counts, cards, search/filter/sort, read-only detail and optional recent approved releases; no rankings; ops view is admin-only and shows platform health plus per-FDE/owner disk/repo/port/container usage without public rankings.
+  - Business dashboard shows only public idea/project with summary counts, cards, search/filter/sort, read-only detail and optional recent approved releases; no rankings; ops view is admin-only and shows platform health plus per-FDE/owner disk/repo/port/container usage without public rankings; high-level events appear in the admin inbox and stay open until admin acknowledges/resolves/dismisses with audit.
 
 ## 14. Open questions
 
@@ -373,6 +382,7 @@ Creation/archival/delete rules:
 - Migration guide execution timing.
 - Visibility of supervisor read-only sessions: supervisor-only for v1; admin visibility of others' sessions requires further design and is not expanded in v1.
 - Approval notifications: badges refresh on page load is sufficient for v1; SSE/event push and notification delivery are optional/later.
+- Platform manager agent policy details (nudge rate limits, retry/verification thresholds, LLM binding/cost cap, exact tool surface) and admin event email/SSE delivery.
 - Precheck/reviewer service account details (container provisioning/capacity) and full configurable checklist-gate integration (checklist-gate draft remains deferred).
 
 ## 15. Explicitly rejected or deferred options

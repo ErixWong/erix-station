@@ -104,6 +104,14 @@
 - **平台 agent**：「平台 reviewer agent」就是这个服务账号 + 专用 FDE 容器 + 平台提供的 system prompt/tools。它不是人类聊天界面：portal 把持久任务写入 `run_queue`（带 release/evaluation/documentation 上下文）；reviewer 容器的 agentd 长轮询 `/api/internal/claim`，用服务账号的 LLM binding 跑 worker，并通过 runner tools 提交结果。session 以 `user_id` = 服务账号、subject 为 `evaluation`/`documentation` 存储；人类没有登录/聊天 UI。
 - **供给**：admin 创建/管理服务账号及其容器（类似 FDE 工位），挂 `projects_ro`；reviewer 容器缺失/停止/忙时任务留在队列，平台对账/供给。v1 用一个专用 reviewer 服务账号/容器做发版预检 + 文档刷新；后续 checklist-gate 可再加 worker/角色。
 - **与人类 admin 分离**：人类 admin 进审批页不需要容器；reviewer 服务账号与人类 admin 分开，没有 admin console 权限。
+- **平台大总管 agent**：平台侧服务身份，无 FDE 容器（`fde_name NULL`、`account_type=service`、平台 LLM binding、专用 `platform_manager` 角色/工具）。不是人类登录/聊天界面；portal 作为平台 worker 运行它。它消费任务/事件状态，读取 run/session/transcript/events，通过 portal internal API 给相关容器里的 agent 追加 user turn 或入队后续 run（限频、审计）来督促干活，检查交付物/提交/文档修订是否存在且完整，要求容器 agent 修复，并通过创建/更新 platform events 升级未解决/停滞/不交作业的情况。它不能批准流转/发版、不能绕过预检/门禁、不能改仓库文件或删除数据；确定性 watchdog 仍是超时/取消/重试状态转换的权威。大总管不可用/失败时，确定性 watchdog 仍会产生事件并升级给管理员。
+
+### 3.6 平台事件与管理员 inbox
+
+- 高级别平台事件存 `platform_events`（不是聊天消息/notifications）：`id`（`evt_` 有序 ID）、`event_key`（去重键）、`type`（如 `job_timeout`、`agent_dead`、`no_submission`、`gitea_unreachable`、`reviewer_queue_stalled`、`doc_refresh_failed`、`precheck_failed`、`manager_escalation`、`sweep_warning`）、`severity`（`critical` | `warning` | `info`）、`status`（`open` | `acknowledged` | `resolved` | `dismissed`）、`title`、`body`、`detail` JSONB、`source`（`watchdog` | `manager_agent` | `service`）、`subject_type`、`subject_id`、`first_seen_at`、`last_seen_at`、`occurrence_count`、`acknowledged_by/at`、`resolved_by/at`、`resolution_note`、`created_at`、`updated_at`。同一 open 事件重复发生只更新 `last_seen_at`/`occurrence_count`，不重复插行（open/acknowledged `event_key` 部分唯一）。
+- **生命周期**：高级别事件保持 open 直到管理员 acknowledge/resolve/dismiss 并写 note；不自动删除；处理动作审计。事件与现有用户 `notifications` 分开。
+- **来源**：确定性 watchdog（timeout、agent 死、不交作业、Gitea 不可达、巡检告警、预检/文档刷新失败/超时）、平台大总管 agent（督促/验收失败后升级）、系统健康探针。
+- **管理面**：admin-only 运维视图（§4.4）有事件栈/列表（open/acknowledged/resolved/dismissed、severity/source/subject 链接、first/last seen、occurrence count），带 acknowledge/resolve/dismiss 动作和导航角标。管理员页面加载/刷新时从 DB 读；SSE 可选。`critical` 事件发邮件是可选通知 worker/渠道，不是真相源。
 
 ## 4. 可见性与界面
 
@@ -139,7 +147,8 @@
 - **v1 内容**：
   - 平台健康：Gitea 可达性/健康状态、portal DB 状态与平台 DB 体积、容器数（running/unhealthy/stopped）、agentd 心跳新鲜度、reviewer/checker 队列与 pending 预检/文档刷新状态、端口巡检状态/最近清理事件；
   - 按 FDE/owner 的资源视图（仅 admin）：用户空间磁盘占用（projects/repos、`projects_ro` 副本、cache/artifacts）、按 application 的仓库大小、active/pending 端口 claim、容器 CPU/内存/状态；平台 DB 体积作为平台指标展示，不做成按 application 的数据库大小排名；
-  - 运维告警：过期 `projects_ro` 副本/孤儿评审工作区、离职清理排除项、Gitea fail-closed 横幅、巡检告警、失败/超时的预检/文档刷新任务。
+  - 运维告警：过期 `projects_ro` 副本/孤儿评审工作区、离职清理排除项、Gitea fail-closed 横幅、巡检告警、失败/超时的预检/文档刷新任务；
+  - 高级别平台事件 inbox（§3.6）：open/acknowledged/resolved/dismissed 列表，带 severity/source/subject 链接和 admin acknowledge/resolve/dismiss 动作；不做公共排名或访问/活跃度榜单。
 - 运维视图不做公共排名或访问/活跃度榜单；原始资源占用仅 admin 用于容量/清理决策。
 
 ## 5. Session 模型
@@ -340,8 +349,9 @@
 6. **supervisor tabs + `projects_ro`**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的稳定每 FDE `projects_ro` 只读挂载、宿主机侧 copy/更新/删除授权 application 副本、supervisor 容器内用自己 LLM 跑只读 session；撤权删除副本并取消活跃只读 run；不需要按关系重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
 7. **发布流程**：发布请求 + reviewer 服务账号/容器（§3.5）+ 平台预检 agent（工作区干净、分支已推、远端 commit 一致、Gitea 可达）+ 针对 release commit 的后台文档刷新 + 预检/文档打回理由 + admin 审批 + 自动分配 `release_no`；仅手动交接；不做环境管理。
 8. **端口**：每 FDE 独立端口空间（移除全局唯一索引）、释放全部旧分配、claim 登记 UI/API + agent runner tools、按 active claims 重生成路由、观测监听地址、巡检/清理执行、审计。
-9. **业务 dashboard + 运维视图**：业务 dashboard（总览计数、分组卡片、搜索/过滤/排序、只读详情、可选最近已批准发布；无排行榜）和 admin-only 运维视图（平台健康、Gitea/DB/容器/agentd/巡检状态、按 FDE/owner 的磁盘/仓库/端口/容器占用、运维告警）。
-10. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
+9. **业务 dashboard + 运维视图**：业务 dashboard（总览计数、分组卡片、搜索/过滤/排序、只读详情、可选最近已批准发布；无排行榜）和 admin-only 运维视图（平台健康、Gitea/DB/容器/agentd/巡检状态、按 FDE/owner 的磁盘/仓库/端口/容器占用、运维告警、平台事件 inbox）。
+10. **平台大总管 agent + 事件**：平台侧大总管服务身份（无容器）消费任务/事件状态、读取 transcript/events、督促容器 agent、验收提交/交付物、升级到 `platform_events`；管理员事件 inbox 带 acknowledge/resolve/dismiss；可选邮件/SSE。
+11. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
 
 ### 13.1 权限矩阵与验收判据
 
@@ -358,7 +368,7 @@
   - 发布预检对未提交/未推送分支打回并保存理由；只有预检通过才能 admin 审批；通过时分配 `release_no`；被拒发布不占号。
   - P5 API 切换后，旧 session 端点不能创建/mkdir 未注册 cwd，不能绕过 application 注册表。
   - Gitea 不可达：平台级 fail-closed、显著管理员告警、恢复健康前拒绝平台工作。
-  - 业务 dashboard 只展示公开 idea/project，含总览计数、卡片、搜索/过滤/排序、只读详情和可选最近已批准发布；无排行榜；运维视图仅 admin 可见，展示平台健康和按 FDE/owner 的磁盘/仓库/端口/容器占用，不做公共排名。
+  - 业务 dashboard 只展示公开 idea/project，含总览计数、卡片、搜索/过滤/排序、只读详情和可选最近已批准发布；无排行榜；运维视图仅 admin 可见，展示平台健康和按 FDE/owner 的磁盘/仓库/端口/容器占用，不做公共排名；高级别事件出现在管理员 inbox，保持 open 直到管理员 acknowledge/resolve/dismiss 并审计。
 
 ## 14. 未决问题
 
@@ -373,6 +383,7 @@
 - 迁移指导执行时机。
 - supervisor 只读 session 可见性：v1 仅 supervisor；管理员查看他人 session 需要再设计，v1 不展开。
 - 审批通知：v1 页面刷新计算角标足够；SSE/事件推送和通知投递可选/后置。
+- 平台大总管 agent 策略细节（督促频率上限、重试/验收阈值、LLM binding/成本上限、具体工具面）与管理员事件邮件/SSE 投递。
 - 预检/reviewer 服务账号细节（容器供给/容量）与完整可配置 checklist-gate 集成（checklist-gate 草案仍押后）。
 
 ## 15. 明确否决或押后的选项
