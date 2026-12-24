@@ -74,7 +74,7 @@
 - `application_transitions`: transition requests, decisions, evidence snapshots, timestamps, actors.
 - `transition_checklists`: `transition_kind`, `version`, `items`, `active`, `created_by`, `created_at` (admin-published, versioned).
 - `application_transition_checks`: `transition_id`, `checklist_version`, structured results and evidence.
-- `users.supervisor_id`: **required (NOT NULL)** self-reference to `users(id)`, indexed, no self-reference and no cycles; every user must have a supervisor. Only **direct reports** count (`WHERE supervisor_id = me`); no recursion. The admin console enforces selecting a supervisor on user creation/update; migration must backfill existing users (and handle the bootstrap admin's supervisor assignment).
+- `users.supervisor_id`: nullable self-reference to `users(id)`, indexed, no self-reference and no cycles. **`NULL` = organization root; multiple roots are allowed** (for multiple regions/factories). The built-in `admin` account is a root. Every non-root user must have a supervisor (admin console requires choosing a supervisor or explicitly marking the user as a root; audited). Root status grants **no extra permissions** — platform admin permissions come from the role (`roles.is_admin`). Only **direct reports** count (`WHERE supervisor_id = me`); no recursion. Supervisor deletion/reassignment must be handled with `ON DELETE RESTRICT`/explicit reassignment. The platform does not manage a full org chart/departments; only this supervisor forest.
 
 ### 3.3 Session binding
 
@@ -155,7 +155,7 @@
 
 ### 8.1 Kinds and transitions
 
-- `playground → idea`: requires supervisor approval and duplicate checking. Every user has a supervisor (`supervisor_id` is required, NOT NULL), so there is no "no supervisor" case and no alternative fallback route; the request is approved by the owner's direct supervisor.
+- `playground → idea`: requires supervisor approval and duplicate checking. Non-root users are approved by their direct supervisor. Root users (`supervisor_id IS NULL`) have no supervisor; their approval route is an open decision (for example admin/IT approver, never self-approval; §14).
 - `idea → project`: requires IT approval (and repository verification).
 - Only `project` can enter the release lifecycle (§9).
 
@@ -269,7 +269,7 @@
 
 ### 13.1 Permission matrix and acceptance cases
 
-- **Permission matrix**: owner — own applications read/write, submit transitions/releases; supervisor — direct reports' authorized applications read-only, approve `playground → idea` for direct reports, open readonly question sessions; IT approver — platform-wide idea/project overview and approvals (`idea → project`, releases), no system configuration unless also admin; admin — admin console system configuration, IT approval only when explicitly granted the business permission.
+- **Permission matrix**: owner — own applications read/write, submit transitions/releases; supervisor — direct reports' authorized applications read-only, approve `playground → idea` for direct reports, open readonly question sessions; IT approver — platform-wide idea/project overview and approvals (`idea → project`, releases), no system configuration unless also admin; admin — admin console system configuration, IT approval only when explicitly granted the business permission; organization root — no extra permissions beyond the user's role (the built-in admin root is root because it is built-in).
 - **Acceptance cases (minimum)**:
   - `playground` and unregistered directories never appear on the public dashboard or in supervisor tabs; a supervisor can see direct reports' applications including `playground`; unregistered/hidden directories and other reports' applications are never exposed.
   - Cross-supervisor isolation; revoking `supervisor_id` immediately blocks new runs, cancels/stops active readonly runs, and stale mounts are not trusted.
@@ -282,6 +282,9 @@
 ## 14. Open questions
 
 - Short application ID format and generation (must satisfy global ID conventions or an approved exception).
+- Approval route for a root user's `playground → idea` transition (no direct supervisor); proposal: admin/IT approver, never self-approval.
+- Whether root designation is simply `supervisor_id NULL` or an explicit flag/checkbox in the admin console (recommendation: `NULL` + explicit UI confirmation + audit).
+- Migration backfill for existing users' `supervisor_id`: built-in admin is root; other existing users need an assigned supervisor or explicit root designation.
 - Metadata final field list; whether `application_docs` is sufficient for all long-form content.
 - IT-approver permission naming and assignment; whether IT approvers must be FDE user accounts; whether admins get it by default (recommendation: explicit grant only).
 - Full platform dashboard details (filters, detail depth, whether current versions are shown).

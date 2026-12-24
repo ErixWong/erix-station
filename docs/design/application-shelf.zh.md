@@ -74,7 +74,7 @@
 - `application_transitions`：流转请求、决定、证据快照、时间、操作人。
 - `transition_checklists`：`transition_kind`、`version`、`items`、`active`、`created_by`、`created_at`（管理员发布、带版本）。
 - `application_transition_checks`：`transition_id`、`checklist_version`、结构化结果与证据。
-- `users.supervisor_id`：**必填（NOT NULL）**自引用 `users(id)`、建索引、禁自指/成环；每个用户都必须有主管。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。管理台在用户新建/编辑时强制选择主管；迁移需为现有用户回填（并处理 bootstrap admin 的主管指派）。
+- `users.supervisor_id`：可空自引用 `users(id)`、建索引、禁自指/成环。**`NULL` = 组织根节点；允许多个 root**（支持多个区域/工厂）。内置 `admin` 账号是 root。每个非 root 用户必须有主管（管理台新建/编辑时必须选主管或显式标记为 root，并审计）。root 身份**不带额外权限**——平台管理权限来自角色（`roles.is_admin`）。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。主管删除/调岗用 `ON DELETE RESTRICT`/显式重指派处理。平台不管理完整组织架构/部门，只管这棵 supervisor 森林。
 
 ### 3.3 session 绑定
 
@@ -155,7 +155,7 @@
 
 ### 8.1 类型与流转
 
-- `playground → idea`：需 supervisor 审批 + 查重。每个用户都有主管（`supervisor_id` 必填、NOT NULL），不存在「没有主管」的情况，也不需要替代审批路由；请求由 owner 的直接 supervisor 审批。
+- `playground → idea`：需 supervisor 审批 + 查重。非 root 用户由直接 supervisor 审批；root 用户（`supervisor_id IS NULL`）没有主管，其审批路由为未决问题（例如 admin/IT 审批人，禁止自批；§14）。
 - `idea → project`：需 IT 审批（+ 仓库验证）。
 - 只有 `project` 可进入发布生命周期（§9）。
 
@@ -269,7 +269,7 @@
 
 ### 13.1 权限矩阵与验收判据
 
-- **权限矩阵**：owner — 自己的 application 读写、提交流转/发布；supervisor — 直接汇报者的被授权 application 只读、审批直接汇报者的 `playground → idea`、发起只读提问 session；IT approver — 全平台 idea/project 总览与审批（`idea → project`、发布），除非同时是 admin 否则无系统配置权；admin — admin console 系统配置，只有被显式授予业务权限时才有 IT 审批权。
+- **权限矩阵**：owner — 自己的 application 读写、提交流转/发布；supervisor — 直接汇报者的被授权 application 只读、审批直接汇报者的 `playground → idea`、发起只读提问 session；IT approver — 全平台 idea/project 总览与审批（`idea → project`、发布），除非同时是 admin 否则无系统配置权；admin — admin console 系统配置，只有被显式授予业务权限时才有 IT 审批权；组织 root — 除用户自身角色外无额外权限（内置 admin root 因是内置账号而为 root）。
 - **验收判据（最低）**：
   - `playground` 与未注册目录永不出现在公共 dashboard；supervisor 可看直接汇报者的 application（含 `playground`）；未注册/隐藏目录与其他汇报者的 application 绝不暴露。
   - 跨 supervisor 隔离；撤销 `supervisor_id` 后立即阻止新 run、取消/停止活跃只读 run，过期挂载不被信任。
@@ -282,6 +282,9 @@
 ## 14. 未决问题
 
 - application 短 ID 格式与生成方式（须满足全局 ID 约定或经批准的例外）。
+- root 用户的 `playground → idea` 审批路由（没有直接 supervisor）；建议 admin/IT 审批人，禁止自批。
+- root 标记是直接用 `supervisor_id NULL` 还是管理台显式 flag/勾选（建议：`NULL` + 显式 UI 确认 + 审计）。
+- 现有用户 `supervisor_id` 迁移回填：内置 admin 为 root；其他现有用户需指定主管或显式标 root。
 - 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
 - IT 审批权限命名与归属；IT 审批人是否必须是 FDE 用户账号；admin 是否默认获得（建议仅显式授予）。
 - 全平台 dashboard 细节（筛选、详情深度、是否展示当前版本）。
