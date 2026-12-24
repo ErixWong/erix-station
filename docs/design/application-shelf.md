@@ -45,8 +45,8 @@
 | `project` | a committed project, visible platform-wide, may enter release lifecycle | required | required and verified |
 
 - The directory name **is the application's short ID**: `~/projects/<applicationId>`.
+- Application IDs use the ordered-ID scheme ported from `fde-workshop` (`packages/database/src/ids.js`): prefix registry (`application: 'app'`), safe 31-character alphabet (`23456789abcdefghjkmnpqrstuvwxyz`), fixed body = 9-char timestamp + 1-char slot + 6-char same-millisecond counter, total **`app_` + 16 = 20 characters** (matches the global ~20-character convention). Same-process same-millisecond strict monotonicity, clock rollback never decreases, rejection sampling (no modulo bias), cross-process slot via `ERIX_ID_SLOT`, unregistered prefix throws, and an exported `ID_BODY_PATTERN_SOURCE` for DDL CHECK. Existing UUID-based tables are not rewritten; only new application IDs use this scheme.
 - A display name is stored separately and may contain arbitrary text (Chinese/English/mixed case/spaces).
-- The exact short-ID generation/format remains open (§14) but must stay short enough not to burden LLM context.
 - Legacy directories are renamed to new short IDs by the migration tool (§12).
 
 ### 2.3 Metadata storage recommendation
@@ -59,7 +59,7 @@
 
 ### 3.1 `applications`
 
-- `id` (short string primary key; see open questions)
+- `id` (20-character ordered ID `app_` + 16-char body; see §2.2)
 - `display_name`
 - `owner_user_id`
 - `kind` (`playground` | `idea` | `project`)
@@ -281,7 +281,6 @@
 
 ## 14. Open questions
 
-- Short application ID format and generation (must satisfy global ID conventions or an approved exception).
 - Whether root designation is simply `supervisor_id NULL` or an explicit flag/checkbox in the admin console (recommendation: `NULL` + explicit UI confirmation + audit).
 - Migration backfill for existing users' `supervisor_id`: built-in admin is root; other existing users need an assigned supervisor or explicit root designation.
 - Metadata final field list; whether `application_docs` is sufficient for all long-form content.

@@ -45,8 +45,8 @@
 | `project` | 正式项目，全平台可见，可进入发布生命周期 | 必需 | 必需且已验证 |
 
 - 目录名**就是 application 的短 ID**：`~/projects/<applicationId>`。
+- Application ID 采用从 `fde-workshop`（`packages/database/src/ids.js`）移植的有序 ID 方案：前缀登记表（`application: 'app'`）、31 字符安全集（`23456789abcdefghjkmnpqrstuvwxyz`）、定长主体 = 9 位时间戳 + 1 位工位 + 6 位同毫秒计数，总长 **`app_` + 16 = 20 字符**（贴全局约 20 字符约定）。同进程同毫秒严格递增、时钟回拨不倒退、拒绝采样去偏置、跨进程工位用 `ERIX_ID_SLOT`、未登记前缀直接抛、导出 `ID_BODY_PATTERN_SOURCE` 给 DDL CHECK。既有 UUID 表不改写；只有新 application ID 用这套。
 - 显示名单独存，可为任意文本（中文/英文/混合大小写/空格）。
-- 短 ID 的具体生成/格式仍未定（§14），但必须足够短，避免给 LLM 上下文增负担。
 - 旧目录由迁移工具重命名为新短 ID（§12）。
 
 ### 2.3 元数据存储建议
@@ -59,7 +59,7 @@
 
 ### 3.1 `applications`
 
-- `id`（短字符串主键；见未决问题）
+- `id`（20 字符有序 ID：`app_` + 16 位主体；见 §2.2）
 - `display_name`
 - `owner_user_id`
 - `kind`（`playground` | `idea` | `project`）
@@ -281,7 +281,6 @@
 
 ## 14. 未决问题
 
-- application 短 ID 格式与生成方式（须满足全局 ID 约定或经批准的例外）。
 - root 标记是直接用 `supervisor_id NULL` 还是管理台显式 flag/勾选（建议：`NULL` + 显式 UI 确认 + 审计）。
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 为 root；其他现有用户需指定主管或显式标 root。
 - 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
