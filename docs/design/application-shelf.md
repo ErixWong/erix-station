@@ -82,9 +82,9 @@
 
 ### 3.4 Port tables (summary; details in §10)
 
-- `application_port_claims`: `id`, `fde_id`, `application_id`, `port_allocation_id`, `port`, `launch_command`, `status`, audit timestamps; active uniqueness is a **partial unique index** `UNIQUE(fde_id, port) WHERE status = 'active'` so revoked/released history does not block reuse; each FDE has its own independent port namespace (cross-FDE port numbers may repeat).
-- `port_observations`: existing observation fields plus a listener address (`listen_addr` / `is_loopback`) to distinguish loopback from externally reachable listeners.
-- `port_allocations`: per-FDE port rows; keep `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique index is removed (see §10).
+- `application_port_claims`: `id`, `fde_id`, `application_id`, `port_allocation_id`, `port`, `launch_command`, `status` (`pending` | `active` | `rejected` | `revoked`), audit timestamps; active+pending reservation uniqueness is a **partial unique index** `UNIQUE(fde_id, port) WHERE status IN ('pending','active')` so revoked/rejected history does not block reuse; each FDE has its own independent port namespace (cross-FDE port numbers may repeat). **≤10 active ports per FDE auto-approve to `active`; over-quota requests enter `pending` for admin approval/rejection.**
+- `port_observations`: existing observation fields plus a listener address (`listen_addr` / `is_loopback`) to distinguish loopback from externally reachable listeners; `observed_at` remains the last listener-observation time (heartbeat refresh).
+- `port_allocations`: per-FDE port rows; keep `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique index is removed (see §10); add `last_accessed_at timestamptz` (last allowed preview HTTP access via forwardAuth, throttled; see §10.3).
 
 ## 4. Visibility and surfaces
 
@@ -217,7 +217,7 @@
 ### 10.1 Model
 
 - **Ports are inside each FDE container's own network namespace and are not published to the host** (invariant 1 / D4). Traefik routes directly to the FDE container's `/29` IP + port; the same port number in two different FDE containers does not conflict on the host. Port uniqueness is therefore **per FDE**: `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique port index and global contiguous-block pool from #246 are **superseded and removed** (existing allocations are kept; cross-FDE reuse is allowed).
-- Each FDE has its own independent port space (keep a safe high range, for example `22000–29999`, to avoid container system ports; no contiguous block requirement). Applications request **one or more ports** at the application level. **Total active ports per FDE ≤ 10 are auto-approved**; requests exceeding 10 require admin approval or are rejected (open decision).
+- Each FDE has its own independent port space (keep a safe high range, for example `22000–29999`, to avoid container system ports; no contiguous block requirement). Applications request **one or more ports** at the application level. **Total active ports per FDE ≤ 10 are auto-approved** (`status=active`); requests above the quota enter `status=pending` and require **admin approval or rejection** (approved claims become `active` even if this exceeds 10). Quota check and status transition run in a transaction with a per-FDE lock; active+pending claims reserve the port (partial unique index), rejected/revoked claims release it.
 - `application_port_claims` registers ports per application with the expected launch command and a reference to the corresponding `port_allocations` row (`port_allocation_id`). **Registration means reservation**: even if the process is not running, another application/process in the same FDE must not occupy the port. Active uniqueness is partial (`WHERE status = 'active'`); revoked history is retained and the port can be reclaimed transactionally.
 - **Registration channels**: (1) explicit registration by the owner in the FDE application UI (port + `launch_command`); (2) a planned agent channel via MCP to apply for ports (shape/open decision; this would require revisiting §11's "registration only" scope — see §11 and §14).
 - `port_observations` is extended with the listener address to distinguish loopback (`127.0.0.1` / `::1`) from externally reachable listeners.
@@ -234,6 +234,13 @@
 - Illegal listeners are killed periodically (SIGTERM, grace period, then SIGKILL), skipping PID 1/agentd/platform processes and only handling processes inside that FDE container.
 - Enforcement events are audited (port, pid, cwd, cmd, reason, action, time) via `audit_log` or a dedicated event table (open).
 - Open: sweep cadence, SIGTERM grace, warn-first vs immediate kill, `launch_command` matching rule, event table vs `audit_log`, exact observation column naming, and whether `port_observations` uniqueness `(container_id, port)` needs to include listener address/process identity.
+
+### 10.3 Observation and access timestamps
+
+- **Last listener observation**: `port_observations.observed_at` (already exists) is refreshed on every agentd heartbeat (default 15s; `/proc` sampling; per-container batch replace). It answers "when was this port last seen listening", not "was it accessed". Caveats: short-lived listeners between heartbeats may be missed; other-UID process details may be missing under Yama/ptrace; stale if heartbeat stops (read-side freshness window).
+- **Last preview access**: `port_allocations.last_accessed_at` is updated when Traefik forwardAuth allows a preview HTTP request (the request has already resolved the allocation by hostname; `preview.js` already updates `preview_grants.last_seen_at` on allowed session requests). To avoid a DB write per request, update is **throttled/conditional** (for example only when `last_accessed_at IS NULL OR last_accessed_at < now() - interval '60 seconds'`, or an in-memory throttle flushed periodically). Ticket bootstrap redirects and allowed session requests count; deny and credential-less CORS preflight do not.
+- **Coverage boundary**: `last_accessed_at` only captures preview HTTP traffic through Traefik (the platform ingress). Direct container-internal access (`127.0.0.1:<port>` or container IP inside the `/29`) and non-preview traffic are not captured; `preview_grants.last_seen_at` is per grant/session and cleaned by the reaper, so it is not a substitute for the port-level column.
+- **Usage**: listener audit (is this a claimed self-developed program?) uses `observed_at` + claim evidence; idle-port/usage audit may use `last_accessed_at`. Neither is a full packet/network audit.
 
 ## 11. MCP scope
 
@@ -276,7 +283,8 @@
   - Cross-supervisor isolation; revoking `supervisor_id` immediately blocks new runs, cancels/stops active readonly runs, and stale mounts are not trusted.
   - Readonly run: target directory unwritable, files readable, transcript inaccessible; shell/MCP/network side effects and writes to the supervisor's own workspace are not restricted (documented boundary).
   - Migration dry-run reports hidden-directory sessions and non-git directories; unmappable items have an explicit policy; rollback/crash recovery verified.
-  - Port sweep ignores loopback; unknown/incomplete observations never kill; active-claim partial uniqueness allows revoked-port reuse.
+  - Port sweep ignores loopback; unknown/incomplete observations never kill; active+pending claim reservation uniqueness allows revoked-port reuse; ≤10 active ports auto-approve and over-quota claims require admin approval/rejection.
+  - `observed_at` answers last listener observation; `last_accessed_at` updates only on allowed preview HTTP traffic through forwardAuth (throttled), not internal/direct container traffic.
   - After the P5 API switch, the old session endpoint cannot create/mkdir unregistered cwd and cannot bypass the application registry.
   - Gitea unreachable: fail-closed and prominent administrator alert; dependent operations refused.
 
@@ -285,7 +293,6 @@
 - Whether root designation is simply `supervisor_id NULL` or an explicit flag/checkbox in the admin console (recommendation: `NULL` + explicit UI confirmation + audit).
 - Migration backfill for existing users' `supervisor_id`: built-in admin is root; other existing users need an assigned supervisor or explicit root designation.
 - Metadata final field list; whether `application_docs` is sufficient for all long-form content.
-- Whether applications exceeding the 10-port auto-approval quota require admin approval or are rejected.
 - Shape of the agent-facing MCP port-claim channel (in-platform tool/server vs separately registered MCP server) and its contract; this revisits §11's registration-only scope for that capability.
 - Full platform dashboard details (filters, detail depth, whether current versions are shown).
 - Repository verification API/token details and alert presentation.

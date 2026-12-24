@@ -82,9 +82,9 @@
 
 ### 3.4 端口表（摘要；细节见 §10）
 
-- `application_port_claims`：`id`、`fde_id`、`application_id`、`port_allocation_id`、`port`、`launch_command`、`status`、审计时间；活动 claim 用部分唯一索引 `UNIQUE(fde_id, port) WHERE status = 'active'`，保留撤销历史且不阻止复用；每个 FDE 有独立端口空间（跨 FDE 端口号可重复）。
-- `port_observations`：现有观测字段 + 监听地址（`listen_addr` / `is_loopback`），用于区分 loopback 与外部可达监听。
-- `port_allocations`：按 FDE 的端口行；保留 `UNIQUE(fde_id, port) WHERE state <> 'released'`；旧全局唯一索引移除（见 §10）。
+- `application_port_claims`：`id`、`fde_id`、`application_id`、`port_allocation_id`、`port`、`launch_command`、`status`（`pending` | `active` | `rejected` | `revoked`）、审计时间；active+pending 预留唯一性用部分唯一索引 `UNIQUE(fde_id, port) WHERE status IN ('pending','active')`，保留撤销/拒绝历史且不阻止复用；每个 FDE 有独立端口空间（跨 FDE 端口号可重复）。**每 FDE 活动端口 ≤10 自动批准为 `active`；超配额请求进入 `pending` 由 admin 审批/拒绝。**
+- `port_observations`：现有观测字段 + 监听地址（`listen_addr` / `is_loopback`），用于区分 loopback 与外部可达监听；`observed_at` 仍是最后监听观测时间（心跳刷新）。
+- `port_allocations`：按 FDE 的端口行；保留 `UNIQUE(fde_id, port) WHERE state <> 'released'`；旧全局唯一索引移除（见 §10）；新增 `last_accessed_at timestamptz`（最后一次经 forwardAuth 放行的预览 HTTP 访问，节流更新；见 §10.3）。
 
 ## 4. 可见性与界面
 
@@ -217,7 +217,7 @@
 ### 10.1 模型
 
 - **端口在各自 FDE 容器的独立 network namespace 内，不 publish 到宿主机**（不变式 1 / D4）。Traefik 直接路由到 FDE 容器的 `/29` IP + 端口；两个不同 FDE 容器监听同一个端口号不会在宿主机冲突。因此端口唯一性是**按 FDE**：`UNIQUE(fde_id, port) WHERE state <> 'released'`；#246 的旧全局唯一端口索引与全局连续块池被**取代并移除**（已有分配保留；允许跨 FDE 复用端口号）。
-- 每个 FDE 有独立端口空间（保留一个安全高位范围，例如 `22000–29999`，避免撞容器系统端口；不要求连续块）。application 在 application 层面申请**一个或多个端口**。**每个 FDE 总活动端口 ≤ 10 自动批准**；超过 10 的申请需要管理员审批或拒绝（未定）。
+- 每个 FDE 有独立端口空间（保留一个安全高位范围，例如 `22000–29999`，避免撞容器系统端口；不要求连续块）。application 在 application 层面申请**一个或多个端口**。**每个 FDE 总活动端口 ≤ 10 自动批准**（`status=active`）；超配额请求进入 `status=pending`，需要 **admin 审批或拒绝**（批准后变 `active`，即使超过 10 也允许）。配额检查与状态变更在同一事务里加 FDE 锁；active+pending claim 预留端口（部分唯一索引），rejected/revoked 释放端口。
 - `application_port_claims` 按 application 登记端口、期望启动命令，并引用对应的 `port_allocations` 行（`port_allocation_id`）。**登记即预留**：即使进程没起来，同一 FDE 内别的 application/进程也不能占用。活动唯一性用部分索引（`WHERE status = 'active'`）；保留撤销历史，端口可在事务中回收复用。
 - **登记通道**：(1) owner 在 FDE application 界面显式注册（端口 + `launch_command`）；(2) 计划中的 agent 通过 MCP 申请端口通道（形态/决策未定；若采用需要重新审视 §11「只做注册」的范围，见 §11/§14）。
 - `port_observations` 扩展监听地址，区分 loopback（`127.0.0.1` / `::1`）与外部可达监听。
@@ -234,6 +234,13 @@
 - 非法监听定期清理（SIGTERM、宽限后 SIGKILL），跳过 PID 1/agentd/平台进程，只处理该 FDE 容器内进程。
 - 清理事件写审计（port、pid、cwd、cmd、原因、动作、时间），走 `audit_log` 或专用事件表（未定）。
 - 未定：巡检周期、SIGTERM 宽限、先告警还是直接杀、`launch_command` 匹配口径、事件表 vs `audit_log`、观测列命名，以及 `port_observations` 的唯一约束 `(container_id, port)` 是否需要纳入监听地址/进程身份。
+
+### 10.3 观测时间与访问时间
+
+- **最后监听观测时间**：`port_observations.observed_at`（已有字段）由 agentd 心跳（默认 15s，`/proc` 采样，按容器整批替换）刷新。回答「最后一次看到该端口在监听是什么时候」，不是「有没有人访问」。边界：心跳间隔内短命监听可能漏采；其他 UID 进程在 Yama/ptrace 下可能缺 cwd/cmd；心跳停了则读侧按新鲜度窗口过期。
+- **最后预览访问时间**：`port_allocations.last_accessed_at` 在 Traefik forwardAuth 放行预览 HTTP 请求时更新（此时已按 hostname 查到 allocation；`preview.js` 已在放行 session 请求时更新 `preview_grants.last_seen_at`）。为避免每个请求写 DB，更新做**节流/条件更新**（例如 `last_accessed_at IS NULL OR last_accessed_at < now() - interval '60 seconds'`，或内存节流后批量 flush）。ticket 首次 302 和放行的 session 请求算访问；deny 和无凭证 CORS 预检不算。
+- **覆盖边界**：`last_accessed_at` 只覆盖经过 Traefik 的预览 HTTP 流量（平台入口）。容器内直接访问（`127.0.0.1:<port>` 或 `/29` 内容器 IP）和非预览流量抓不到；`preview_grants.last_seen_at` 是每 grant/session 的，且会被 reaper 清理，不能替代端口级字段。
+- **用途**：监听审计（是不是已登记的 self-developed 程序）用 `observed_at` + claim 证据；闲置端口/使用率审计可用 `last_accessed_at`。两者都不是全量网络/抓包审计。
 
 ## 11. MCP 范围
 
@@ -276,7 +283,8 @@
   - 跨 supervisor 隔离；撤销 `supervisor_id` 后立即阻止新 run、取消/停止活跃只读 run，过期挂载不被信任。
   - 只读 run：目标目录不可写、文件可读、transcript 不可读；shell/MCP/网络副作用与写 supervisor 自己工作区不受限制（已记录边界）。
   - 迁移 dry-run 报告隐藏目录 session 与无 git 目录；不可映射项有明确策略；回滚/崩溃恢复已验证。
-  - 端口巡检忽略 loopback；未知/不完整观测绝不 kill；活动 claim 部分唯一索引允许撤销端口复用。
+  - 端口巡检忽略 loopback；未知/不完整观测绝不 kill；active+pending claim 预留唯一性允许撤销端口复用；≤10 活动端口自动批准，超配额需 admin 审批/拒绝。
+  - `observed_at` 回答最后监听观测；`last_accessed_at` 只在经 forwardAuth 放行的预览 HTTP 流量更新（节流），不覆盖容器内直接访问。
   - P5 API 切换后，旧 session 端点不能创建/mkdir 未注册 cwd，不能绕过 application 注册表。
   - Gitea 不可达：fail-closed + 显著管理员告警；依赖操作被拒绝。
 
@@ -285,7 +293,6 @@
 - root 标记是直接用 `supervisor_id NULL` 还是管理台显式 flag/勾选（建议：`NULL` + 显式 UI 确认 + 审计）。
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 为 root；其他现有用户需指定主管或显式标 root。
 - 元数据最终字段清单；`application_docs` 是否足以承载全部长文。
-- 超过 10 端口自动批准配额后，申请需要管理员审批还是直接拒绝。
 - agent 通过 MCP 申请端口通道的形态（平台内置 tool/server vs 单独注册的 MCP server）与契约；这会重新审视 §11 该能力的「只做注册」边界。
 - 全平台 dashboard 细节（筛选、详情深度、是否展示当前版本）。
 - 仓库验证 API/token 细节与告警呈现。
