@@ -68,7 +68,7 @@
 ### 3.1 接单钩子（无需入站通道）
 
 - FDE 容器不 publish 端口、没有入站控制通道；所有平台交互都是出站。现成钩子是 **run 队列 + agentd 长轮询 claim**：agentd 通过 `/api/internal/claim` 领任务（长轮询 hold + DB NOTIFY 唤醒），portal 在事务里写 `run_queue` 行。
-- 建议流程：转换/发版提交时，portal 创建 `checklist_evaluation`（`pending`），并为评审用户入队一条评审 run（run ticket 扩展 `evaluation_id`、checklist 版本快照、application/commit 上下文）；评审 agentd 通过现有 claim 循环领走，跑 worker，提交结果；portal 更新评估并做打分/自动审批。
+- 建议流程：转换/发版提交时，portal 创建 `checklist_evaluation`（`pending`），并为评审用户入队一条评审 run（run ticket 扩展 `evaluation_id`、checklist 版本快照、application/commit 上下文）；评审 agentd 通过现有 claim 循环领走，跑 worker，提交结果；portal 更新评估并做打分/自动审批。评审 run 的 session 使用 `chat_sessions.subject_type='evaluation'`、`subject_id=<evaluationId>`（见 application-shelf §5.3），不注册假 application。
 - 不需要新的入站 webhook/钩子。复用现有 lease/attempts/重试/超时语义；评审容器停机或忙时任务留在队列；评审容器像 FDE 工位一样对账/供给。
 - 替代方案：portal 侧事件/通知只负责唤醒评审；真正任务仍必须是一行持久化队列记录（DB 是真相），不能只靠内存推送。
 
@@ -83,14 +83,14 @@
   - 不允许 admin console API、不接触 host 密钥、不访问申请人 FDE 文件系统/密钥。
 - 不使用平台内置 MCP server；`/MCP` 只留给外部客户端（见 application-shelf §11）。
 
-### 3.3 快照准备与 `other_projects` 只读挂载
+### 3.3 快照准备与 `projects_ro` 只读挂载
 
-- **平台准备快照，不是评审 agent 自己拉**：提交评估时，portal 把指定分支/tag/ref 解析成**精确 commit SHA**（钉死，之后不再重新拉移动的分支），并在宿主机评审账号空间准备快照目录，例如 `<userSpaceRoot>/<reviewerFde>/other_projects/<evaluationId>/`。Git 托管仓库用平台凭据 clone/checkout 该精确 commit（Git 托管不可达则 fail-closed）；本地未推送的 application 在无活跃 run 前提下从 owner 的 application 目录复制到 staging 目录。
-- **稳定只读挂载**：给 reviewer/admin 容器一个稳定的 bind mount `other_projects` → `/run/erix/other_projects`（或其它固定路径），**只读**，像现有 `platform/git`/`platform/skills` 一样在容器创建时挂好。portal 在宿主机侧往里面创建每次评估的子目录即可，不需要重建容器；容器只能只读看到它。需要扩展 `JAIL_MOUNTS` 单一真值、provisioner、fde-proxy 白名单；proxy 镜像先升级。
-- **可写工作区**：容器自己的 `/tmp` 可写；评审 agent 把只读快照复制到每次评估独立的可写目录（例如 `/tmp/erix-review/<evaluationId>/`）再跑脚本/测试/构建。不要把 `other_projects` 挂成可写。证据/结果必须提交到平台（DB/artifacts），不能只留在 `/tmp`。
-- **run cwd**：runner 现在只接受 `~/projects/<name>` 作为 run cwd；需要为专用 review workspace 根扩展 session/run-ticket cwd 白名单（例如 `~/review/<evaluationId>` 或 review workspace 挂载），避免为评审注册假 application。文件 jail 的 root 就是该可写工作区；shell 在其中运行。
-- **清理**：评估进入终态（已提交或失败）后，平台删除宿主机 staging 目录 `<other_projects>/<evaluationId>` 和容器工作区（或销毁临时容器）；崩溃遗留目录由 sweeper 清理；提交的结果/证据按保留策略留在平台存储。
-- **隔离**：reviewer 容器不得挂载申请人整个 projects 根或密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。
+- **平台准备快照，不是评审 agent 自己拉**：提交评估时，portal 把指定分支/tag/ref 解析成**精确 commit SHA**（钉死，之后不再重新拉移动的分支），并在宿主机评审账号的 `projects_ro` 下准备快照目录，例如 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`。Git 托管仓库用平台凭据 clone/checkout 该精确 commit（Git 托管不可达则 fail-closed）；本地未推送的 application 在无活跃 run 前提下从 owner 的 application 目录复制到 staging 目录。
+- **稳定 `projects_ro` 挂载**：每个 FDE 容器（含 reviewer/admin 容器）都有同一个稳定只读 bind mount：宿主机 `<userSpaceRoot>/<fdeName>/projects_ro` → 容器 `/run/erix/projects_ro`（`:ro`），像现有 `platform/git`/`platform/skills` 一样在容器创建时挂好。portal 在宿主机侧往里面创建/删除每次评估的子目录即可，不需要重建容器；容器只能只读看到它。这取代之前的 `other_projects` 命名，需要扩展 `JAIL_MOUNTS` 单一真值、provisioner、fde-proxy 白名单；proxy 镜像先升级。既有容器需要一次性重建以加挂载。
+- **可写工作区**：容器自己的 `/tmp` 可写；评审 agent 把只读快照复制到每次评估独立的可写目录（例如 `/tmp/erix-review/<evaluationId>/`）再跑脚本/测试/构建。不要把 `projects_ro` 挂成可写。证据/结果必须提交到平台（DB/artifacts），不能只留在 `/tmp`。
+- **run cwd**：runner 现在只接受 `~/projects/<name>` 作为 run cwd；需要为 review workspace 根扩展 session/run-ticket cwd 白名单（例如 `~/review/<evaluationId>` 或 review workspace 挂载）及 `projects_ro` 只读路径，避免为评审注册假 application。文件 jail 的 root 就是该可写工作区；shell 在其中运行。
+- **清理**：评估进入终态（已提交或失败）后，平台删除宿主机 staging 目录 `<projects_ro>/<evaluationId>` 和容器工作区（或销毁临时容器）；崩溃遗留目录由 sweeper 清理；提交的结果/证据按保留策略留在平台存储。
+- **隔离**：reviewer 容器不得挂载申请人整个 projects 根或密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。本地未推送 application 的快照需定义是否过滤 `.env`/密钥，或明确接受该边界。
 
 ### 3.4 超时、存活检查与评审主 agent
 
@@ -102,7 +102,7 @@
   - 容器/agent 存活：`containers.last_heartbeat` 新鲜度（agentd 心跳，默认 15s；沿用现有漏心跳规则）与 `run_queue.lease_until`/租约 reaper（现有过期租约处理）→ agent 死 ⇒ 标 run failed、释放/重排、清理工作区；
   - 评审 deadline 与现有 agentd worker watchdog（默认 300s 无 IPC）和 run 队列租约分开；长评审需要周期 IPC/shell liveness 和单独的 review timeout 配置。
 - **评审主 agent 是可选的诊断层**：确定性 watchdog 标出 timeout/stall/agent dead 后，平台侧 supervisor agent 可读取评估、run 状态、session transcript/events、容器心跳、部分产物，产出诊断/升级建议，并通过审计过的平台工具请求重试/取消/回落人工。它不能替代 watchdog、不能直接批准、自身也要有超时/成本上限。
-- **读取 agent session**：reviewer 的 session/transcript/run events 已经由 runner 通过现有 internal API 落 portal DB（`chat_sessions` / `messages` / `run_events` / transcript store），不是只在容器里。平台/主 agent 可通过 DB 或只读内部工具（`evaluation.get`、`run.get`、`session.transcript.read`、`run_events.list`）读取，不需要 exec 进容器。容器死了仍保留已落盘的部分 transcript/events；未 flush 的在途输出可能丢失；宿主机 `other_projects` 快照仍可用于排查。
+- **读取 agent session**：reviewer 的 session/transcript/run events 已经由 runner 通过现有 internal API 落 portal DB（`chat_sessions` / `messages` / `run_events` / transcript store），不是只在容器里。reviewer run 使用 `chat_sessions.subject_type='evaluation'`、`subject_id=<evaluationId>`（见 application-shelf §5.3）。平台/主 agent 可通过 DB 或只读内部工具（`evaluation.get`、`run.get`、`session.transcript.read`、`run_events.list`）读取，不需要 exec 进容器。容器死了仍保留已落盘的部分 transcript/events；未 flush 的在途输出可能丢失；宿主机 `projects_ro` 快照仍可用于排查。
 
 ### 环境要求（任一方案）
 
@@ -126,7 +126,7 @@
 - 环境选择：临时 checker 容器 vs 专门数字员工 FDE/工位 vs 混合（机械检查平台侧 + agent 临时容器）。
 - 评审超时值、重试次数、存活阈值，以及 review run 是否需要专门的 watchdog/timeout override；迟到提交/重试如何与评估状态交互。
 - 可选评审主 agent 怎么供给（专用容器/run、只读 session 工具、成本上限）以及它能请求哪些动作 vs 直接执行。
-- `other_projects` 只读挂载只给 reviewer/admin 角色容器还是所有 FDE 容器；角色变化如何触发容器重建。
+- `projects_ro` 只读挂载（application-shelf 已定：每个 FDE 一个稳定挂载）的宿主机侧 copy 刷新/清理调度。
 - 快照准备细节：分支/tag → commit SHA 钉死、本地未推送 application 的复制语义、权限/symlink 检查、保留/清理。
 - reviewer 工作区 cwd 路径与 runner/session 白名单扩展（review workspace 根，不是假 application）。
 - 用 admin 拥有的专用评审/数字员工账号/容器，还是个人 admin 容器；在 users/roles 里怎么表示、怎么供给（LLM binding、runner tool 授权、工作区）。

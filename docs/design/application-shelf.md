@@ -13,7 +13,7 @@
 - Three application kinds (`playground`, `idea`, `project`) and the transitions between them.
 - A bookshelf (overview) page in the FDE user surface; the existing IDE workbench becomes the place entered from an application.
 - Visibility rules, a platform-wide business dashboard, and supervisor read-only views over direct reports.
-- A unified session model: every session lives in `chat_sessions` and is bound to `(user_id, application_id, mode)`.
+- A unified session model: every session lives in `chat_sessions` and is bound to `(user_id, subject_type, subject_id, mode)`; `subject_type`/`subject_id` identify an application or another subject object (see §5.3).
 - Release management for `project` applications, ending at an approved release plus a manual handoff step.
 - Port registration/reservation and periodic cleanup of illegal non-loopback listeners.
 - The boundary of platform-capability MCP support (registration only; no in-platform MCP server).
@@ -45,8 +45,8 @@
 | `project` | a committed project, visible platform-wide, may enter release lifecycle | required | required and verified |
 
 - The directory name **is the application's short ID**: `~/projects/<applicationId>`.
-- Application IDs use the ordered-ID scheme ported from `fde-workshop` (`packages/database/src/ids.js`): prefix registry (`application: 'app'`), safe 31-character alphabet (`23456789abcdefghjkmnpqrstuvwxyz`), fixed body = 9-char timestamp + 1-char slot + 6-char same-millisecond counter, total **`app_` + 16 = 20 characters** (matches the global ~20-character convention). Same-process same-millisecond strict monotonicity, clock rollback never decreases, rejection sampling (no modulo bias), cross-process slot via `ERIX_ID_SLOT`, unregistered prefix throws, and an exported `ID_BODY_PATTERN_SOURCE` for DDL CHECK. Existing UUID-based tables are not rewritten; only new application IDs use this scheme.
-- A display name is stored separately and may contain arbitrary text (Chinese/English/mixed case/spaces).
+- Application IDs use the ordered-ID scheme ported from `fde-workshop` (`packages/database/src/ids.js`): prefix registry (`application: 'app'`), safe 31-character alphabet (`23456789abcdefghjkmnpqrstuvwxyz`), fixed body = 9-char timestamp + 1-char slot + 6-char same-millisecond counter, total **`app_` + 16 = 20 characters** (matches the global ~20-character convention). Same-process same-millisecond strict monotonicity, clock rollback never decreases, rejection sampling (no modulo bias), cross-process slot via `ERIX_ID_SLOT`, unregistered prefix throws, and an exported `ID_BODY_PATTERN_SOURCE` for DDL CHECK. Existing UUID-based tables are not rewritten; **all new registry/workflow/claim/evaluation tables use the same ordered-ID generator (`newId(prefix)`), not UUID**; register their prefixes (for example `app` applications, `atr` transitions, `rel` releases, `apc` port claims, `doc` application docs, `evl` checklist evaluations) and use the exported DDL pattern for every new ID column.
+- A display name is stored separately and may contain arbitrary text (Chinese/English/mixed case/spaces). Each application may also have a **custom icon** (nullable `icon` field: preset key/emoji or platform-hosted uploaded image reference); the bookshelf renders the icon with the display name as a small caption below it.
 - Legacy directories are renamed to new short IDs by the migration tool (§12).
 
 ### 2.3 Metadata storage recommendation
@@ -61,49 +61,60 @@
 
 - `id` (20-character ordered ID `app_` + 16-char body; see §2.2)
 - `display_name`
+- `icon` (nullable text; preset key/emoji or platform-hosted uploaded image reference)
 - `owner_user_id`
 - `kind` (`playground` | `idea` | `project`)
 - `status` (`active` | `archived`)
 - `summary` (short description)
 - Repository binding fields (for `project`): `repo_host`, `repo_org`, `repo_name`, `repo_branch`, `repo_verified_at`
-- `created_at`, `updated_at`, `archived_at`
+- `created_at`, `updated_at`, `archived_at`, `archived_by`
+
+Creation/archival/delete rules:
+
+- **Creation**: an FDE user creates their own application from the bookshelf/API; there is no per-user quantity limit for now. Creating an application creates the registry row, `~/projects/<applicationId>` directory, local git repository (`git init` + initial commit), and an initial `playground` record; failures roll back the created artifacts.
+- **Archival (soft hide)**: `archived` means retained but hidden from the owner's bookshelf, public dashboard, supervisor tabs, and application entry; rows, files, sessions, ports claims, transitions/releases, and audit records are retained. The UI's "delete" action is this soft archive (restorable); there is no separate user-facing hard-delete state. Admin may permanently delete (hard delete) after audit/confirmation; hard delete removes the registry row and owned directory and must reconcile sessions/claims/pending records explicitly.
+- **Owner offboarding**: account deactivation is enough; applications are not transferred or deleted automatically. Gitea remains the code source; deactivated owners cannot log in, and admins may hard-delete if needed.
+- **No root flag**: `users.supervisor_id NULL` means "no supervisor" (the built-in admin is top-level by convention); it is not a stored root flag or a special role. Users with `supervisor_id NULL` may own applications but cannot submit `playground → idea` (no approval route); admin permissions come only from `roles.is_admin`.
 
 ### 3.2 Supporting tables
 
-- `application_docs` (optional in v1; long-form docs): `application_id`, `doc_type`, `title`, `content`, `updated_by`, `updated_at`.
-- `application_transitions` (application kind transitions): `id`, `application_id`, `kind` (`playground_to_idea` | `idea_to_project`), `status` (`pending` | `approved` | `rejected`), `requested_by`, `decided_by`, `decided_at`, `decision_note`, `created_at`. No `from_kind`/`to_kind` (the kind already describes the workflow); no checklist_version/evidence columns in v1 (checks are hardcoded in code; actions go to `audit_log`). Partial unique index: one pending transition per `(application_id, kind)`.
-- `application_releases` (project releases + approval): `id`, `application_id`, `release_no` (integer, assigned atomically on approval; nullable while pending; `UNIQUE(application_id, release_no)`), `commit_sha` (snapshot of `main` HEAD at request time), `notes`, `status` (`pending` | `approved` | `rejected`), `requested_by`, `decided_by`, `decided_at`, `decision_note`, `created_at`. No `git_ref`/tag input by the owner; no separate release-approval table.
-- `users.supervisor_id`: nullable self-reference to `users(id)`, indexed, no self-reference and no cycles. **`NULL` = organization root; multiple roots are allowed** (for multiple regions/factories). The built-in `admin` account is a root. Every non-root user must have a supervisor (admin console requires choosing a supervisor or explicitly marking the user as a root; audited). Root status grants **no extra permissions** — platform admin permissions come from the role (`roles.is_admin`). Only **direct reports** count (`WHERE supervisor_id = me`); no recursion. Supervisor deletion/reassignment must be handled with `ON DELETE RESTRICT`/explicit reassignment. The platform does not manage a full org chart/departments; only this supervisor forest.
+- All new table IDs use the ordered-ID generator (`newId(prefix)`), not UUID; existing UUID tables (`users`, `chat_sessions`, `port_allocations`, etc.) keep their UUID keys.
+- `application_docs` (optional in v1; long-form docs): `id` (`doc_` ordered ID), `application_id`, `doc_type`, `title`, `content`, `updated_by`, `updated_at`.
+- `application_transitions` (application kind transitions): `id` (`atr_` ordered ID), `application_id`, `kind` (`playground_to_idea` | `idea_to_project`), `status` (`pending` | `approved` | `rejected`), `requested_by`, `decided_by`, `decided_at`, `decision_note`, `created_at`. No `from_kind`/`to_kind`; no checklist_version/evidence columns in v1 (checks are hardcoded in code; actions go to `audit_log`). Partial unique index: one pending transition per `(application_id, kind)`.
+- `application_releases` (project releases + approval): `id` (`rel_` ordered ID), `application_id`, `release_no` (integer, assigned atomically on approval; nullable while pending; `UNIQUE(application_id, release_no)`), `source_branch` (default `main`; recorded for precheck; no tag/git_ref input), `commit_sha` (snapshot of `main` HEAD at request time), `notes`, `status` (`pending_precheck` | `precheck_failed` | `pending_approval` | `approved` | `rejected`), `precheck_note` (precheck rejection reason), `requested_by`, `decided_by`, `decided_at`, `decision_note`, `created_at`. No separate release-approval table.
+- `users.supervisor_id`: nullable self-reference to `users(id)`, indexed, no self-reference and no cycles. **`NULL` = no supervisor** (the built-in admin is top-level by convention; this is not a stored root flag/role). Multiple users may have `supervisor_id NULL`. Every user with a supervisor must reference an existing user; admin console requires choosing a supervisor or explicitly leaving the user without one (audited). Users without a supervisor **cannot submit `playground → idea`** (no approval route); admin permissions come from `roles.is_admin`, not from supervisor status. Only **direct reports** count (`WHERE supervisor_id = me`); no recursion. Supervisor deletion/reassignment must be handled with `ON DELETE RESTRICT`/explicit reassignment. The platform does not manage a full org chart/departments; only this supervisor forest.
 
 ### 3.3 Session binding
 
-- `chat_sessions` gains `application_id` and `mode` (`readonly` | `writable`).
-- Do not generalize to `subject_type` + `subject_id` yet; introduce that only when a second subject type exists.
+- `chat_sessions` is generalized to **any subject object**, not only applications: add `subject_type`, `subject_id`, and `mode` (`readonly` | `writable`). For an application subject, `subject_id` is the application ID. `cwd` remains materialized for runner compatibility, derived by the subject resolver (see §5.3).
+- Subject types are a code-side registry (`application`, `evaluation`, `macro`, `coach`, `system`, future `transition`/`release`); each type has a resolver for authorization, derived workspace/cwd, read-only roots, visibility, and lifecycle. New session creation validates through the resolver; arbitrary `cwd` is not accepted. One subject per session in v1 (a multi-subject join table can be added later if needed).
+- Existing UUID-based tables are not rewritten; `chat_sessions` itself keeps its UUID `id`. Existing sessions are backfilled during migration (application subject when `cwd` maps to a registered application, otherwise a legacy/system subject) — see §12.
 
 ### 3.4 Port tables (summary; details in §10)
 
-- `application_port_claims`: `id`, `fde_id`, `application_id`, `port_allocation_id`, `port`, `launch_command`, `status` (`pending` | `active` | `rejected` | `revoked`), audit timestamps; active+pending reservation uniqueness is a **partial unique index** `UNIQUE(fde_id, port) WHERE status IN ('pending','active')` so revoked/rejected history does not block reuse; each FDE has its own independent port namespace (cross-FDE port numbers may repeat). **≤10 active ports per FDE auto-approve to `active`; over-quota requests enter `pending` for admin approval/rejection.**
+- `application_port_claims`: `id` (`apc_` ordered ID), `fde_id`, `application_id`, `port_allocation_id` (UUID reference to `port_allocations`), `port`, `launch_command`, `status` (`pending` | `active` | `rejected` | `revoked`), audit timestamps; active+pending reservation uniqueness is a **partial unique index** `UNIQUE(fde_id, port) WHERE status IN ('pending','active')` so revoked/rejected history does not block reuse; each FDE has its own independent port namespace (cross-FDE port numbers may repeat). **≤10 active ports per FDE auto-approve to `active`; over-quota requests enter `pending` for admin approval/rejection.**
 - `port_observations`: existing observation fields plus a listener address (`listen_addr` / `is_loopback`) to distinguish loopback from externally reachable listeners; `observed_at` remains the last listener-observation time (heartbeat refresh).
-- `port_allocations`: per-FDE port rows; keep `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique index is removed (see §10); add `last_accessed_at timestamptz` (last allowed preview HTTP access via forwardAuth, throttled; see §10.3).
+- `port_allocations`: per-FDE port rows; keep `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique index is removed (see §10); add `last_accessed_at timestamptz` (last allowed preview HTTP access via forwardAuth, throttled; see §10.3). On migration, **all existing allocations are released**; agents re-claim ports and Traefik routes are regenerated from the current registry/claims (see §10/§12).
 
 ## 4. Visibility and surfaces
 
 ### 4.1 Visibility
 
+- **Every application has an owner; only the owner can modify it.** `idea` and `project` are **publicly visible (read-only)** to all authenticated platform users; non-owners can view shelf/application details and repository metadata, but cannot edit files, open writable sessions, or change metadata. There is no shared-editing or co-owner model in v1.
 - `playground`: **not public** (not on the platform-wide dashboard); visible to the owner and the owner's **direct supervisor** (read-only).
-- `idea` and `project`: **public** to all authenticated platform users on the business dashboard.
-- A supervisor can view the shelf/application details of their **direct reports** (read-only), including their `playground`, `idea`, and `project` applications.
+- A supervisor can view the shelf/application details of their **direct reports** (read-only), including their `playground`, `idea`, and `project` applications, and may open a readonly question session (the only non-owner session exception in v1; see §5).
 
 ### 4.2 Business surface vs admin console
 
 - **Admin console is system configuration only**: users/departments/roles (including `supervisor_id`), git hosts, LLM gateway, MCP server registration/grants, system settings/health/audit.
 - **Business surface is the FDE user surface**: bookshelf, platform-wide dashboard, supervisor tabs, application details, release requests, and the **approval/overview workbench** for admins.
 - Approval is business logic, not system configuration. It belongs in the business surface, not the admin console. The admin console may link to the business approval page but must not duplicate business views.
-- **Approval authority (simplified v1)**: `playground → idea` is approved by the owner's direct supervisor (never self-approval). `idea → project` and release approvals are allowed for **any user whose role has `roles.is_admin = true`**; no separate permission bit is added in v1 (a `can_approve_projects` bit can be introduced later if system-admin vs business-approver separation is needed).
+- **Approval page access does not depend on having a container**: admins can open the approval workbench with or without an FDE container; if an admin needs a workspace/container, provision one separately. Missing container must not block approval pages.
+- **Approval authority (simplified v1)**: `playground → idea` is approved by the owner's direct supervisor (never self-approval; users with `supervisor_id NULL` have no route to submit). `idea → project` and release approvals are allowed for **any user whose role has `roles.is_admin = true`**; no separate permission bit is added in v1 (a `can_approve_projects` bit can be introduced later if system-admin vs business-approver separation is needed).
 
 ### 4.3 Platform-wide dashboard
 
-- A business-surface dashboard shows all `idea` and `project` applications across FDE users so everyone can see what others are working on.
+- A business-surface dashboard shows all `idea` and `project` applications across FDE users so everyone can see what others are working on; it is read-only for non-owners.
 - `playground` is excluded from the public dashboard.
 - A future daily report / ranking feature may analyze platform activity; it is tracked separately and is not part of this design draft.
 
@@ -111,62 +122,75 @@
 
 ### 5.1 Unified sessions
 
-- All sessions — including supervisor read-only questions — use the existing `chat_sessions` + messages/transcript/run framework.
+- All sessions — including supervisor read-only questions, review/evaluation runs, and platform/macro/coach sessions — use the existing `chat_sessions` + messages/transcript/run framework.
 - No separate `inquiry_turns` table and no separate session framework.
-- A session is bound to `(user_id, application_id, mode)`; `mode` is the hard boundary:
-  - `writable`: the user's own application; normal write-capable work.
-  - `readonly`: a supervisor's question session against a direct report's application; the target application is read-only.
-- The task prompt determines the purpose (audit/question vs development); `mode` determines write capability.
+- A session is bound to `(user_id, subject_type, subject_id, mode)`; `subject_type`/`subject_id` identify the target object (application or another object; see §5.3), and `mode` is the hard boundary for the primary workspace:
+  - `writable`: the user's own application (normal write-capable work) or another subject whose resolver grants a writable workspace (for example a review workspace);
+  - `readonly`: a supervisor's question session against a direct report's application; the target application copy is read-only.
+- The task prompt determines the purpose (audit/question vs development); `mode` + subject resolver determine write capability. Public `idea`/`project` viewers do not get a session in v1 (metadata/details only).
 
 ### 5.2 Supervisor read-only implementation
 
-- `mode=readonly` means **the target application directory is read-only at the filesystem mount level**, not that the supervisor's whole container is read-only. The supervisor is still an FDE user and can write their own shelf/applications.
-- **Mount scope**: mount only each **authorized application directory** read-only (for example `/run/erix/team/<report>/<applicationId>`), never the report's entire `projects` root. A direct supervisor is authorized for each direct report's applications (including `playground`, `idea`, and `project`); unregistered/hidden directories are never mounted. The authorized application set is reconciled when applications or supervisor relationships change; container recreation/restart is required (Docker cannot add bind mounts to a running container).
-- Read-only session `cwd` points into that per-application read-only mount. Writes to the target directory fail at the mount; the supervisor's own directories remain writable.
-- The run executes in the supervisor's own container using the supervisor's own LLM binding and token.
-- No separate read-only MCP file tool is built; normal file tools can read the read-only mount. The prompt tells the LLM the target is not writable.
-- **Guarantee boundary**: the read-only mount prevents filesystem writes to the target directory; it does **not** restrict writes to the supervisor's own workspace or side effects through shell/network/MCP tools. No additional capability restriction is imposed for `readonly` runs: as long as the target application directory is read-only, other actions are allowed (decided). Files are visible without redaction.
-- Files are visible without redaction; **transcripts are not provided** (not mounted, no tool).
-- **Revocation is fail-closed**: removing/changing `supervisor_id` immediately rejects new readonly runs and cancels/stops active readonly runs for the revoked report; the supervisor container must be recreated to drop stale mounts before further access is allowed.
-- Components to extend: provisioner/fde-proxy bind allowlist for per-application team read-only mounts; runner file-tool boundary read-only allowlist for the team mount; `validateRunCwd` allowance for the read-only team path; session/run ticket must carry and re-validate `application_id`, owner, `mode`, and supervisor authorization at create/enqueue/claim/execute.
+- `mode=readonly` means **the target application copy is read-only at the filesystem mount level**, not that the supervisor's whole container is read-only. The supervisor is still an FDE user and can write their own shelf/applications.
+- **Stable `projects_ro` mount**: every FDE container gets one stable read-only bind mount, host `<userSpaceRoot>/<fdeName>/projects_ro` → container `/run/erix/projects_ro` (`:ro`), created at container creation like existing platform mounts. **No per-relationship container recreation is needed**: the platform writes/copies authorized content on the host side into `projects_ro` as subdirectories; the container sees them read-only immediately.
+- **Supervisor access**: for each direct report's authorized application, the platform copies the application directory into the supervisor's host-side `projects_ro/<reportUserId>/<applicationId>` (a copy, not a bind mount). The readonly session `cwd` points into `/run/erix/projects_ro/<reportUserId>/<applicationId>`. Unregistered/hidden directories and unauthorized reports are never copied; copies are refreshed/removed host-side when authorization or source content changes.
+- The read-only mount prevents writes to the copied target; writes to the supervisor's own workspace and side effects through shell/network/MCP are not restricted (documented boundary). Files are visible without redaction; **transcripts are not provided**.
+- **Revocation is fail-closed**: removing/changing `supervisor_id` immediately rejects new readonly runs, cancels/stops active readonly runs for the revoked report, and removes the host-side copy from `projects_ro`; stale copies are never trusted for further access. No container recreation is required for revocation or new authorization.
+- Components to extend: provisioner/`shared/jail-mounts.js` and fde-proxy bind allowlist for the stable `projects_ro` mount; runner file-tool boundary read-only allowlist for `/run/erix/projects_ro`; `validateRunCwd` allowance for the read-only path; session/run ticket must carry and re-validate `subject_type`/`subject_id`, owner, `mode`, and supervisor authorization at create/enqueue/claim/execute.
+- Existing containers need a **one-time** recreation/upgrade to add the stable `projects_ro` mount; after that, authorization/content changes are host-side file operations only.
+
+### 5.3 Session subjects beyond applications
+
+- `chat_sessions` uses `subject_type` + `subject_id` rather than an application-only foreign key. A code-side **subject resolver** per type owns: authorization (who may create/read/write), derived `cwd` and allowed roots, visibility, and lifecycle hooks.
+- Subject types in v1/planned:
+  - `application`: `subject_id` = application ID. Owner gets `writable`; direct supervisor gets `readonly`; public viewers get no session. Derived cwd is the owner's `~/projects/<applicationId>` or the supervisor's `/run/erix/projects_ro/<report>/<applicationId>` copy.
+  - `evaluation`: `subject_id` = evaluation ID (checklist/review jobs, including release precheck). Used by the reviewer/checker agent; resolver gives the review workspace (writable copy) and review context; visible to the reviewer/admin; no application-owner session semantics. See checklist-gate draft.
+  - `macro` / `coach` / `system`: platform-generated sessions (macro dispatcher/scheduler, session coach/judge, internal system work). `subject_id` identifies the macro/coach/system object; resolver derives the existing cwd/workspace (or none) and restricts visibility to the owning user/service; these never appear on the bookshelf.
+  - Future `transition` / `release`: approval discussion sessions attached to a transition/release object; resolver points to the application snapshot/repo; not required for v1 but the generic binding leaves room.
+- Why one subject per session: it keeps authorization and cwd derivation unambiguous; if multi-subject conversations are needed later, add a join table rather than overloading `subject_id`.
+- `cwd` remains stored on `chat_sessions` as the materialized runner path for compatibility, but it is always derived/validated from the subject resolver; legacy/unknown cwds are not accepted for new sessions.
+- Subject lifecycle: when a subject is archived/deleted, existing sessions remain for audit/transcript retention but new sessions are rejected; the resolver decides whether existing sessions are readable.
 
 ## 6. Bookshelf UI
 
 - The FDE user surface landing page becomes a **bookshelf overview** instead of directly entering the IDE workbench.
-- Layout: left two-thirds shows application icons grouped by kind (`playground`, `idea`, `project`); right one-third shows a details panel for the selected application.
-- The details panel has an **Enter conversation** action that enters the existing workbench with a session bound to that application (writable for the owner).
+- Layout: left two-thirds shows application **icons grouped by kind** (`playground`, `idea`, `project`), each icon with a **small display-name caption below it**; right one-third shows a details panel for the selected application.
+- Users can create their own applications (no quantity limit for now) and choose a custom icon.
+- The details panel has an **Enter conversation** action for the owner (writable session bound to that application); public non-owners see read-only details without a writable entry action; supervisors get the readonly entry on direct-report applications.
 - After this lands, the application dropdown in the top-left of the FDE user UI is removed; the bookshelf is the single entry point.
-- Visibility on the bookshelf follows §4.1: own applications; plus public idea/project; plus supervisor direct-report tabs.
+- Visibility on the bookshelf follows §4.1: own applications; public idea/project (read-only details); supervisor direct-report tabs. Archived applications are hidden and restorable; admin hard delete is separate.
 
 ## 7. Supervisor and tabs
 
-- `users.supervisor_id` defines direct reports only.
+- `users.supervisor_id` defines direct reports only; no root flag exists.
 - The supervisor's business surface has **two kinds of tabs**:
   1. **Own tab**: the supervisor's own shelf/workbench, writable, like any FDE user.
   2. **One tab per direct report**: read-only view of that report's shelf/application details.
 - There is no single aggregate "team tab".
 - Every tab shows the full set of badges; tabs/icons with pending approvals carry a badge/count indicator.
-- A member's tab exposes only shelf/application details — not the member's workbench sessions, transcripts, or files.
-- A supervisor can open a read-only question session against a direct report's authorized application (unified session model in §5); multiple sessions per supervisor+application are allowed without special limits. Read-only sessions are visible only to the supervisor.
+- A member's tab exposes shelf/application details only — not the member's workbench sessions or transcripts; the supervisor may open a readonly question session against a direct report's authorized application (unified session model in §5; files copied into `projects_ro`), and those readonly sessions are visible only to the supervisor.
+- Supervisor access does not require container recreation when reports/applications change: host-side `projects_ro` copies are updated/removed; only the one-time initial mount needs provisioning.
 
 ## 8. Transitions, approvals, and verification
 
 ### 8.1 Kinds and transitions
 
-- `playground → idea`: requires supervisor approval and duplicate checking. Non-root users are approved by their direct supervisor. Root users (`supervisor_id IS NULL`) are organization/admin accounts and are not used as FDE application-work accounts; they do not submit `playground → idea`, so no approval route is defined for them.
-- `idea → project`: requires IT approval (and repository verification).
+- `playground → idea`: requires supervisor approval and duplicate checking. Approved by the owner's direct supervisor. Users with `supervisor_id NULL` (including admin by convention) have no approval route and cannot submit `playground → idea`; admin may still own applications, but cannot submit this transition.
+- `idea → project`: requires IT approval (any user with `roles.is_admin = true`) and repository verification.
 - Only `project` can enter the release lifecycle (§9).
 
 ### 8.2 Transition preconditions: checks hardcoded in code (v1)
 
-- Workflow and checks are **hardcoded in code** for v1 (no admin-published checklist tables, no checklist_version/evidence columns on transitions).
-- Deterministic checks (server-side): application exists and kind is valid, directory exists, local git repository/commit present, required columns present, repository binding/verification, no conflicting pending transition, permissions, platform-internal duplicate check.
-- Actions/decisions are recorded in `audit_log`; if configurable checklists or per-item evidence are needed later, add separate tables then.
+- Workflow and deterministic checks are **hardcoded in code** for v1 (no admin-published checklist tables, no checklist_version/evidence columns on transitions).
+- Deterministic checks (server-side): application exists and kind is valid, directory exists, local git repository/commit present, required columns present, repository binding/verification, no conflicting pending transition, permissions.
+- **Agent checks in v1**: semantic duplicate checking (§8.3) and release precheck (§9.2) are performed by a platform-side agent, not by the applicant's own container agent; results/reasons are persisted and audited.
+- Actions/decisions are recorded in `audit_log`; if configurable checklists or per-item evidence are needed later, add separate tables then (checklist-gate draft).
 - Guard against self-attestation: the platform performs mechanical checks; approvers decide; approvers cannot approve their own request.
 
 ### 8.3 Duplicate-check policy
 
-- **Platform-internal duplicate: hard block**, with an IT override path (reason + audit).
+- **Platform-internal duplicate check is an agent semantic assessment**, not keyword/string matching: a platform-side agent compares the candidate application's module/scenario/problem solved against existing applications (metadata/docs/summary; optionally repository content via snapshot) and returns matched applications, reasons, and confidence. The assessment and any override are recorded/audited.
+- **Platform-internal duplicate: hard block** when the agent concludes duplicate; with an IT override path (reason + audit). Uncertain results are surfaced to the approver rather than silently ignored.
 - **Git-host/Azure repository matches: advisory only**, never a hard block.
 - Any match must never prevent people from exercising imagination; hard blocks always leave an IT override channel.
 
@@ -174,19 +198,20 @@
 
 - For `project`, the platform verifies the Git host repository binding: read `remote.origin.url` from the application's local repository, parse host/org/repo/branch, confirm the host is a configured git host, and verify via the Git-host API that the repository exists and is accessible; store the binding and `repo_verified_at` as approval evidence.
 - Verification must cover both configured `git_hosts.mode` variants: `minted` (platform admin key) and `per_fde_pat` (per-FDE PAT); do not assume an admin key exists.
-- **If the Git host is unreachable: fail closed and alert loudly.** The whole platform depends on the Git host; when it is unreachable, availability is severely degraded, so the platform must raise a prominent warning, call the administrator, and refuse Git-host-dependent operations rather than silently degrade.
+- **If the Git host is unreachable: platform-wide fail-closed and loud alert.** Gitea is a hard dependency of the whole project: when it is unreachable, the platform must raise a prominent administrator alert and refuse platform work (new application/session/run/release operations and Git-host-dependent operations) until health is restored; no silent degradation.
 - Open: exact Git-host API call details for the two modes and failure-alert UI details.
 
 ### 8.5 Migration from cwd-driven sessions (P5 API switch)
 
-- After the registry lands, `POST /api/sessions` must stop auto-creating directories and stop accepting arbitrary `~/projects/<name>` cwd; session creation must take `application_id` + `mode` and reject unregistered directories. Old clients/deep links need a defined compatibility window and rollout order; the old endpoint must not provide a bypass around the registry.
-- The bookshelf replaces the top-left directory selector; frontend workbench state must move from cwd-driven selection to application binding.
-- The runner's cwd whitelist extends only to the derived application path (the owner's writable application path or the authorized read-only team path); arbitrary absolute paths remain rejected.
+- After the registry lands, `POST /api/sessions` must stop auto-creating directories and stop accepting arbitrary `~/projects/<name>` cwd; session creation must take `(subject_type, subject_id, mode)` (application subject for shelf entry) and reject unregistered/unauthorized subjects. Old clients/deep links need a defined compatibility window and rollout order; the old endpoint must not provide a bypass around the registry.
+- The bookshelf replaces the top-left directory selector; frontend workbench state must move from cwd-driven selection to subject binding.
+- The runner's cwd whitelist extends only to derived subject paths (owner writable application path, supervisor `/run/erix/projects_ro/...` path, or review workspace); arbitrary absolute paths remain rejected.
+- Existing sessions keep their IDs; migration maps old `cwd` values to application subjects where possible and reports unmappable/hidden-directory sessions. Old cwd-based deep links are mapped through the migration alias log or redirected to the session/application by ID; the old cwd-only entry path is retired after the compatibility window.
 
 ### 8.6 Run ticket and revocation contract
 
-- Session/run ticket carries `application_id`, owner user id, `mode`, supervisor authorization (for readonly), and the derived cwd/mount path; create, enqueue, claim, and execute each re-validate authorization and mode.
-- Revoking `supervisor_id` or application visibility immediately blocks new runs, cancels/stops active readonly runs for revoked targets, and triggers container reconciliation; stale mounts are never trusted for further access.
+- Session/run ticket carries `subject_type`, `subject_id`, owner user id, `mode`, supervisor authorization (for readonly), and the derived cwd/mount path; create, enqueue, claim, and execute each re-validate authorization and mode.
+- Revoking `supervisor_id` or application visibility immediately blocks new runs, cancels/stops active readonly runs for revoked targets, removes the host-side `projects_ro` copy, and triggers reconciliation; stale copies are never trusted for further access.
 
 ## 9. Lifecycle and release (project only)
 
@@ -200,10 +225,10 @@
 ### 9.2 Release concept and flow
 
 - A release is a new version of a `project`. The **platform generates the version number automatically** (per-application monotonic `release_no`, displayed as `v1`, `v2`, ...; assigned atomically on approval; `UNIQUE(application_id, release_no)`); the owner does not enter a version or create tags.
-- On submission, the platform snapshots the project repository's `main` HEAD `commit_sha`; the owner fills release notes (optional); IT/admin approves that commit. No `git_ref`/tag is recorded.
-- Flow: project owner submits a release request (`status=pending`, `commit_sha` snapshot) → admin approves in the business-surface approval workbench → on approval, the platform allocates `release_no` and fills it into the record (`status=approved`) → **manual handoff step**: push the approved commit/main to a branch of the corresponding Azure repository. This design stops at that handoff.
-- Rejected releases do not consume a release number. No handoff/pushed status is tracked in v1.
-- Admin console does not host approval UI; the release approval queue is in the business surface with other approvals.
+- **Flow**: project owner submits a release request from the business surface (`status=pending_precheck`; `source_branch` defaults to `main`; `commit_sha` snapshots local `main` HEAD; release notes optional) → **platform-side precheck agent** verifies what is being released: working tree clean/no uncommitted changes, branch exists, local commit is pushed to the Git host remote branch and remote commit matches the snapshot, repository accessible (Git-host fail-closed) → if failed, `status=precheck_failed` with `precheck_note` explaining the reason; the owner fixes and resubmits, and can paste the reason to their own agent → if passed, `status=pending_approval` → admin approves/rejects in the business-surface approval workbench → on approval, allocate `release_no`, fill it (`status=approved`) → **manual handoff step**: push the approved commit/main to a branch of the corresponding Azure repository. This design stops at that handoff.
+- Rejected releases (precheck or admin) do not consume a release number; rejection reasons are stored (`precheck_note`/`decision_note`) and shown to the owner. No handoff/pushed status is tracked in v1.
+- Admin console does not host approval UI; the release approval queue is in the business surface with other approvals. Approval pages are accessible to admins regardless of whether they have a container.
+- The precheck agent runs platform-side (same reviewer/checker infrastructure direction as checklist-gate, not the owner's container); full configurable checklist gates remain deferred.
 
 ### 9.3 Keeping the core project clean (no deep Azure binding)
 
@@ -217,12 +242,14 @@
 
 ### 10.1 Model
 
-- **Ports are inside each FDE container's own network namespace and are not published to the host** (invariant 1 / D4). Traefik routes directly to the FDE container's `/29` IP + port; the same port number in two different FDE containers does not conflict on the host. Port uniqueness is therefore **per FDE**: `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique port index and global contiguous-block pool from #246 are **superseded and removed** (existing allocations are kept; cross-FDE reuse is allowed).
-- Each FDE has its own independent port space (keep a safe high range, for example `22000–29999`, to avoid container system ports; no contiguous block requirement). Applications request **one or more ports** at the application level. **Total active ports per FDE ≤ 10 are auto-approved** (`status=active`); requests above the quota enter `status=pending` and require **admin approval or rejection** (approved claims become `active` even if this exceeds 10). Quota check and status transition run in a transaction with a per-FDE lock; active+pending claims reserve the port (partial unique index), rejected/revoked claims release it.
+- **Ports are inside each FDE container's own network namespace and are not published to the host** (invariant 1 / D4). Traefik routes directly to the FDE container's `/29` IP + port; the same port number in two different FDE containers does not conflict on the host. Port uniqueness is therefore **per FDE**: `UNIQUE(fde_id, port) WHERE state <> 'released'`; the old global unique port index and global contiguous-block pool from #246 are **superseded and removed**.
+- **Migration of old ports: close everything, let agents re-claim.** All existing `port_allocations` are marked `released`, old preview grants revoked, and old Traefik routes removed; no old allocation is mapped to an application and old ports do not count toward the ≤10 quota. Historical rows are retained for audit; agents (or owners via UI) re-apply for ports through the new claim model. After migration, Traefik definitions are regenerated from the current registry/claims state (active claims only), not from the old fixed per-FDE 10-port pool.
+- Each FDE has its own independent port space (safe high range, for example `22000–29999`, no contiguous block requirement). Applications request **one or more ports** at the application level. **Total active ports per FDE ≤ 10 are auto-approved** (`status=active`); requests above the quota enter `status=pending` and require **admin approval or rejection** (approved claims become `active` even if this exceeds 10). Quota check and status transition run in a transaction with a per-FDE lock; active+pending claims reserve the port (partial unique index), rejected/revoked claims release it.
 - `application_port_claims` registers ports per application with the expected launch command and a reference to the corresponding `port_allocations` row (`port_allocation_id`). **Registration means reservation**: even if the process is not running, another application/process in the same FDE must not occupy the port. Reservation uniqueness is partial on pending+active claims (`WHERE status IN ('pending','active')`); revoked/rejected history is retained and the port can be reclaimed transactionally.
 - **Registration channels**: (1) explicit registration by the owner in the FDE application UI (port + `launch_command`); (2) an agent channel via **runner tools** (`port.list` / `port.claim` / `port.revoke`), which call the portal internal API with the per-container run/claim token — **not MCP** (see §11).
 - `port_observations` is extended with the listener address to distinguish loopback (`127.0.0.1` / `::1`) from externally reachable listeners.
 - `~/.erix/ports.json` and materializer prompts are derived from claims/allocations; the old wording that a whole 10-port block is the only truth is replaced by the per-application claim/port list.
+- **Route/URL generation**: each active claim's allocation gets a unique hostname/URL and Traefik route from the platform's per-FDE preview domain scheme; route generation is derived from DB active claims and regenerated after migration/changes. The old fixed 10-preview-port block pool is retired.
 
 ### 10.2 Periodic sweep
 
@@ -230,7 +257,7 @@
 - A periodic sweep (agentd-side, for example every 30–60 seconds) samples listeners and compares them against the claim registry:
   - **Loopback listeners are excluded**: `127.0.0.1` / `::1` listeners are ignored and never killed (the user may run local services for personal use).
   - Non-loopback listener on a claimed port: legitimate only if the process `cwd` is inside that application's directory and `cmdline` matches `launch_command`; otherwise illegal.
-  - Non-loopback listener on an unclaimed port: illegal (wild listener).
+  - Non-loopback listener on an unclaimed port: illegal (wild listener). After migration all old ports are unclaimed/released, so old listeners become illegal until re-claimed (rollout may start warn-only, then enforce).
 - **Kill safety gate**: kill is allowed only when the observation is complete and reliable (listener address, process identity including pid + start time, cwd, and cmdline all present and unambiguous). Missing/incomplete observations, sampling failures, or PID-reuse risk ⇒ warn only, never kill.
 - Illegal listeners are killed periodically (SIGTERM, grace period, then SIGKILL), skipping PID 1/agentd/platform processes and only handling processes inside that FDE container.
 - Enforcement events are audited (port, pid, cwd, cmd, reason, action, time) via `audit_log` or a dedicated event table (open).
@@ -257,53 +284,59 @@
 - If external platform-capability calls ever go through `/MCP`, their logs merge into existing `mcp_call_logs`; no separate platform-capability log table.
 - Azure repository listing via MCP is deferred and does not affect the overall architecture.
 
-## 12. Legacy directory migration
+## 12. Legacy directory migration and compatibility window
 
-- Provide a migration script/tool plus a HOWTO for the host-machine agent to execute.
-- Steps: pre-check (no active runs / maintenance window) → scan `~/projects/` one-level directories (report hidden/tool directories and any sessions bound to them in dry-run; skip a directory only after confirming it has no sessions and needs no migration) → dry-run listing of application rows to create → create `applications` rows (`display_name` = old directory name, default kind `playground`) → **rename legacy directories to new short IDs** and update `chat_sessions.cwd` and other references → verify/rollback.
-- The dry-run must also report: directories without a git repository (classification/repair path), ID/name collisions, references that need updating beyond `chat_sessions.cwd` (for example deep links), and unmappable/hidden-directory sessions with an explicit keep/rollback policy.
-- Because filesystem rename and DB updates cannot be atomic in one transaction, define a migration log and crash-recovery steps; the script must support dry-run, idempotence, verification, and rollback.
-- Open: deep-link/reference update details.
+- Provide a migration script/tool plus a HOWTO for the host-machine agent to execute, using an explicit **expand → backfill → contract** rollout:
+  - **Expand**: add nullable new columns/tables (`applications`, `application_transitions`, `application_releases`, `application_port_claims`, `chat_sessions.subject_type/subject_id/mode`, `users.supervisor_id`, port observation/access columns) and deploy code that can understand both old and new shapes; no destructive changes yet.
+  - **Backfill / maintenance window**: stop active runs (or wait for zero active runs); scan `~/projects/` one-level directories (dry-run reports hidden/tool directories, sessions bound to them, non-git directories, collisions); create `applications` rows (`display_name` = old directory name, default `playground`); **rename legacy directories to new short IDs**; update `chat_sessions.cwd` and other references (`macro_assignments.cwd`, deep links via an alias log); backfill `chat_sessions.subject_type='application'`, `subject_id=<app id>`, `mode='writable'` where cwd maps to an app, otherwise mark as legacy/system subject in the migration report; **release all existing port allocations**, revoke old preview grants, remove old routes, and regenerate Traefik definitions from the current registry/claims state; verify/rollback.
+  - **Contract**: enforce new NOT NULL/CHECK/FK/unique constraints, retire the old cwd-only session endpoint after the compatibility window, and remove transitional compatibility code.
+- **Compatibility window**: existing session IDs remain valid; old session URLs that reference a session ID keep working. Old cwd-based links/directories are mapped through the migration alias log during the window; the old `POST /api/sessions` cwd path must not bypass the registry and is rejected/retired after the window. Existing containers need a one-time upgrade/recreate to receive the stable `projects_ro` mount; after that, no per-authorization recreation is required.
+- Because filesystem rename and DB updates cannot be atomic in one transaction, define a migration log and crash-recovery steps; the script must support dry-run, idempotence, verification, and rollback. The dry-run must report directories without git, ID/name collisions, references beyond `chat_sessions.cwd`, and unmappable/hidden-directory sessions with an explicit keep/rollback policy.
+- Open: exact deep-link alias mapping details and maintenance-window timing.
 
 ## 13. Delivery slices (proposed)
 
-1. **Design decisions + schema design**: ID scheme and migration, metadata field list, Git-host verification, `users.supervisor_id`, read-only mount paths, port policy details.
-2. **DB + migration script/HOWTO**: `users.supervisor_id`, `applications`, optional `application_docs`, `application_transitions`, `application_releases`, `chat_sessions.application_id + mode`, port claims/observations changes; migration script + HOWTO; criteria: clean replay, idempotent dry-run/rollback, existing session cwd alignment.
-3. **Registry API + session creation**: application CRUD/query, missing-directory error, create session by `(application_id, mode)`, `/api/dirs` becomes a derived view, permissions (owner / supervisor via `supervisor_id`), audit.
-4. **Bookshelf UI (own shelf)**: FDE user surface grouping by kind, detail panel, enter conversation (writable), remove top-left application dropdown.
-5. **Transitions/approvals**: transition requests, hardcoded checks, platform-internal duplicate hard block + admin override, supervisor approval (`playground → idea`), admin approval (`idea → project`), Git-host binding verification, pending badges, business-surface approval workbench.
-6. **Supervisor tabs + read-only mounts**: `users.supervisor_id` maintenance, own tab + one tab per direct report with badges, read-only bind mounts across provisioner/fde-proxy/runner boundaries, read-only sessions in the supervisor container with the supervisor's own LLM, container recreation on report-set changes; criteria: real-machine verification that target is unwritable, files readable, transcript inaccessible, cross-report isolation.
-7. **Release flow**: release request (main HEAD snapshot) + admin approval + auto `release_no` assignment; Gitea special branch convention and external bridge boundary; no environment management.
-8. **Ports**: independent per-FDE port space (drop global unique index), claim registry UI/API, observation listener address, sweep/kill enforcement, audit; agent claim channel via runner tools (`port.list` / `port.claim` / `port.revoke`).
+1. **Design decisions + schema design**: ordered-ID scheme and migration, metadata/icon fields, Git-host verification (both modes), `users.supervisor_id`, `projects_ro` mount, port policy, session subject resolver.
+2. **DB + migration script/HOWTO**: new ordered-ID tables (`applications`, optional `application_docs`, `application_transitions`, `application_releases`, `application_port_claims`), `users.supervisor_id`, `chat_sessions.subject_type + subject_id + mode`, port observations/access columns; expand/backfill/contract migration script + HOWTO; release all old port allocations and regenerate routes; criteria: clean replay, idempotent dry-run/rollback, existing session alignment.
+3. **Registry API + session creation**: application create (owner, custom icon, no quota), soft archive/restore, admin hard delete, missing-directory error; session creation by `(subject_type, subject_id, mode)` via resolver; `/api/dirs` becomes derived view; permissions (owner / supervisor via `supervisor_id`); audit.
+4. **Bookshelf UI (own shelf)**: FDE user surface grouping by kind, icon with small title caption, detail panel, enter conversation (writable owner), remove top-left application dropdown; archived hidden.
+5. **Transitions/approvals**: transition requests, hardcoded deterministic checks, agent semantic duplicate check hard block + admin override, supervisor approval (`playground → idea`), admin approval (`idea → project`), Git-host binding verification, pending badges, business-surface approval workbench (accessible without container).
+6. **Supervisor tabs + `projects_ro`**: `users.supervisor_id` maintenance, own tab + one tab per direct report with badges, stable per-FDE `projects_ro` read-only bind mount across provisioner/fde-proxy/runner boundaries, host-side copy/update/remove of authorized application copies, readonly sessions in supervisor container with supervisor's own LLM; revocation removes copy and cancels active readonly runs; no per-relationship container recreation; criteria: real-machine verification that target is unwritable, files readable, transcript inaccessible, cross-report isolation.
+7. **Release flow**: release request + platform precheck agent (clean worktree, branch pushed, remote commit matches, Gitea reachable) + precheck rejection reason + admin approval + auto `release_no` assignment; Gitea special branch convention and external bridge boundary; no environment management.
+8. **Ports**: independent per-FDE port space (drop global unique index), release all old allocations, claim registry UI/API + agent runner tools, route regeneration from active claims, observation listener address, sweep/kill enforcement, audit.
 9. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
 
 ### 13.1 Permission matrix and acceptance cases
 
-- **Permission matrix**: owner — own applications read/write, submit transitions/releases; supervisor — direct reports' authorized applications read-only, approve `playground → idea` for direct reports, open readonly question sessions; admin — platform-wide idea/project overview and approvals (`idea → project`, releases), admin console system configuration; organization root — no extra permissions beyond the user's role (the built-in admin root is root because it is built-in).
+- **Permission matrix**: owner — own applications read/write, create/archive, submit transitions/releases; supervisor — direct reports' authorized applications read-only, approve `playground → idea` for direct reports, open readonly question sessions; admin — platform-wide idea/project overview and approvals (`idea → project`, releases), hard delete, admin console system configuration; public authenticated users — read-only visibility of `idea`/`project`, no write/session; users with no supervisor (including admin by convention) may own applications but cannot submit `playground → idea`; there is no stored root role/flag.
 - **Acceptance cases (minimum)**:
+  - Owner creates an application with custom icon; icon with small display-name caption renders on the bookshelf; no quantity limit; archive hides it from shelf/public/supervisor/entry while retaining records; admin hard delete removes it with audit.
+  - Public `idea`/`project`: non-owner can view details only, cannot modify files or open a writable session; supervisor readonly exception works only for direct reports.
   - `playground` and unregistered directories never appear on the public dashboard or in supervisor tabs; a supervisor can see direct reports' applications including `playground`; unregistered/hidden directories and other reports' applications are never exposed.
-  - Cross-supervisor isolation; revoking `supervisor_id` immediately blocks new runs, cancels/stops active readonly runs, and stale mounts are not trusted.
-  - Readonly run: target directory unwritable, files readable, transcript inaccessible; shell/MCP/network side effects and writes to the supervisor's own workspace are not restricted (documented boundary).
-  - Migration dry-run reports hidden-directory sessions and non-git directories; unmappable items have an explicit policy; rollback/crash recovery verified.
-  - Port sweep ignores loopback; unknown/incomplete observations never kill; active+pending claim reservation uniqueness allows revoked-port reuse; ≤10 active ports auto-approve and over-quota claims require admin approval/rejection.
+  - Cross-supervisor isolation; revoking `supervisor_id` immediately blocks new runs, cancels/stops active readonly runs, and removes the host-side `projects_ro` copy; no container recreation needed.
+  - Readonly run: target copy unwritable, files readable, transcript inaccessible; shell/MCP/network side effects and writes to the supervisor's own workspace are not restricted (documented boundary).
+  - Migration dry-run reports hidden-directory sessions and non-git directories; unmappable items have an explicit policy; rollback/crash recovery verified; old sessions keep IDs and subject backfill is reported.
+  - Old port allocations are all released, old preview grants revoked, old routes removed, Traefik regenerated from current claims; agents re-claim via runner tools; sweep ignores loopback; unknown/incomplete observations never kill; active+pending claim reservation uniqueness allows revoked-port reuse; ≤10 active ports auto-approve and over-quota claims require admin approval/rejection.
   - `observed_at` answers last listener observation; `last_accessed_at` updates only on allowed preview HTTP traffic through forwardAuth (throttled), not internal/direct container traffic.
+  - Release precheck rejects uncommitted/unpushed branch with a stored reason; only after precheck passes can admin approve; release_no assigned on approval; rejected releases do not consume numbers.
   - After the P5 API switch, the old session endpoint cannot create/mkdir unregistered cwd and cannot bypass the application registry.
-  - Gitea unreachable: fail-closed and prominent administrator alert; dependent operations refused.
+  - Gitea unreachable: platform-wide fail-closed, prominent administrator alert, platform work refused until healthy.
 
 ## 14. Open questions
 
-- Whether root designation is simply `supervisor_id NULL` or an explicit flag/checkbox in the admin console (recommendation: `NULL` + explicit UI confirmation + audit).
-- Migration backfill for existing users' `supervisor_id`: built-in admin is root; other existing users need an assigned supervisor or explicit root designation.
-- Metadata final field list; whether `application_docs` is sufficient for all long-form content.
+- Migration backfill for existing users' `supervisor_id`: built-in admin is top-level by convention; other existing users need an assigned supervisor or explicit no-supervisor designation.
+- Metadata final field list; whether `application_docs` is sufficient for all long-form content; custom icon upload storage/validation details.
 - Shape/contract of the agent-facing port runner tools (`port.list` / `port.claim` / `port.revoke`) and how they authenticate through the agentd per-container token; this is runner-tool scope, not MCP.
 - Full platform dashboard details (filters, detail depth, whether current versions are shown).
 - Repository verification API/token details and alert presentation.
 - Gitea special branch naming/protection/content; external bridge trigger and target mapping; who pushes.
-- Port sweep cadence, SIGTERM grace, warn-first vs immediate kill, `launch_command` matching rule, event table vs `audit_log`, observation column naming, whether to retire `ports.json`.
+- Port sweep cadence, SIGTERM grace, warn-first vs immediate kill, `launch_command` matching rule, event table vs `audit_log`, observation column naming, whether `port_observations` unique index includes listener address/process identity, whether to retire `ports.json`.
 - `config.json` retention vs moving endpoint/model config to run-start ticket/env; `agents_md` = project-level `AGENTS.md` files remain (unrelated to platform prompts).
 - Daily report / ranking feature: separate issues for data scope, privacy, metrics, UI.
-- Legacy migration HOWTO execution timing.
+- Legacy migration HOWTO execution timing; exact deep-link alias mapping; maintenance window.
 - Visibility of supervisor read-only sessions: supervisor-only (recorded); any admin visibility remains open.
+- Notification delivery for approvals (badges are defined; notification channels/admin-only recipient behavior still to be specified).
+- Precheck/reviewer agent environment details and full configurable checklist-gate integration (checklist-gate draft remains deferred).
 
 ## 15. Explicitly rejected or deferred options
 
