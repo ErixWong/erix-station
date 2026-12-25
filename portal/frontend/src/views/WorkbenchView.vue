@@ -184,7 +184,7 @@ onMounted(async () => {
 const drawerOpen = ref(false);
 // 切目录/切会话（离开会话）时收起抽屉——旧 switchProject/openSession 的 classList.remove('drawer-open')。
 // #1044 F3：同时清预览目标——否则面板继续显示旧目录的文件（v-if 仍真、cwd 已陈旧）。
-watch([() => store.dirCwd, () => store.sessionId], () => { drawerOpen.value = false; previewTarget.value = null; });
+watch([() => store.applicationCwd, () => store.sessionId], () => { drawerOpen.value = false; previewTarget.value = null; });
 
 // ---- issue #1041：文件预览面板的目标（由 SidebarPanel emit preview-file 递上来）----
 // 状态为何在视图：面板要是 <main> 内消息 <section> 的**兄弟**（>=1024px inline、更窄走全屏 sheet），
@@ -195,13 +195,13 @@ function onPreviewFile(payload: { cwd: string; path: string }) {
 }
 
 // ---- issue #84 P5.4：顶栏 cwd 徽标（📁 短名；hover 全路径；点击复制）----
-const dirShortName = computed(() => store.currentDir?.name ?? store.dirCwd?.split('/').pop() ?? '');
+const applicationShortName = computed(() => store.currentApplication?.name ?? store.applicationCwd?.split('/').pop() ?? '');
 const copied = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 async function copyCwd() {
-  if (!store.dirCwd) return;
+  if (!store.applicationCwd) return;
   try {
-    await navigator.clipboard.writeText(store.dirCwd);
+    await navigator.clipboard.writeText(store.applicationCwd);
     copied.value = true;
     clearTimeout(copiedTimer);
     copiedTimer = setTimeout(() => { copied.value = false; }, 1500);
@@ -213,10 +213,10 @@ async function copyCwd() {
 //   ① 切目录 ⇒ 先 reset 再拉（旧目录的绿不得顶到新目录头上）；
 //   ② **一个 run 结束的那一刻**（running 从 true 落 false）⇒ 重判——这是灯最需要新鲜的时刻，
 //      用户刚让 AI 干完活，30s 轮询的拖尾在这里不可接受；
-//   ③ onMounted 拉一次（initWorkspace 之后才有 dirCwd，所以给 watch 加 immediate）。
-const gitLight = useGitLight({ cwd: () => store.dirCwd });
+//   ③ onMounted 拉一次（initWorkspace 之后才有 applicationCwd，所以给 watch 加 immediate）。
+const gitLight = useGitLight({ cwd: () => store.applicationCwd });
 watch(
-  () => store.dirCwd,
+  () => store.applicationCwd,
   (cwd) => {
     gitLight.reset();
     if (cwd) void gitLight.load();
@@ -235,7 +235,7 @@ watch(
 );
 
 // ---- issue #808：顶栏「账周期/用量」徽标（数据层 useMyUsage，判断 lib/usageLabel）----
-// 额度是**人**的维度（不随目录变）⇒ dirCwd 变化不重拉；登录后拉一次 + 60s 轮询（composable 自带）。
+// 额度是**人**的维度（不随目录变）⇒ applicationCwd 变化不重拉；登录后拉一次 + 60s 轮询（composable 自带）。
 const myUsage = useMyUsage();
 // #1092：顶栏「当前模型」徽标的数据源。**两个来源，会话值优先**：
 //   ① `store.sessionModel`——会话详情 DTO 的 model（随 openSession / refreshSession(run 终态) 刷新，更即时）；
@@ -433,19 +433,19 @@ function onFoldNodeClick(index: number): void {
       <h1 class="text-xl font-medium">FDE Station</h1>
       <!-- issue #84 P5.4：cwd 徽标（📁 短名；hover 显示全路径；点击复制） -->
       <button
-        v-if="store.dirCwd"
+        v-if="store.applicationCwd"
         type="button"
         class="rounded-md border border-black/10 px-2 py-0.5 text-sm hover:bg-black/5"
-        :title="t('workbench.cwdCopyTitle', { cwd: store.dirCwd })"
+        :title="t('workbench.cwdCopyTitle', { cwd: store.applicationCwd })"
         @click="copyCwd"
-      >📁 {{ dirShortName }}<span v-if="copied" class="text-black/40"> {{ t('common.copied') }}</span></button>
+      >📁 {{ applicationShortName }}<span v-if="copied" class="text-black/40"> {{ t('common.copied') }}</span></button>
       <!-- issue #359 P0b：收工灯（颜色不承重：旁边就有文字；完整口径在 title/aria-label） -->
       <GitLightBadge
-        v-if="store.dirCwd"
+        v-if="store.applicationCwd"
         :payload="gitLight.payload.value"
         :loading="gitLight.loading.value"
         :error="gitLight.error.value"
-        :cwd="store.dirCwd"
+        :cwd="store.applicationCwd"
         @refresh="gitLight.load()"
         @prefill="onGitLightPrefill"
       />
@@ -679,7 +679,7 @@ function onFoldNodeClick(index: number): void {
         <SessionPickerModal
           v-if="pickerOpen"
           scope="all"
-          :cwd="store.dirCwd ?? undefined"
+          :cwd="store.applicationCwd ?? undefined"
           @select="onPickerSelect"
           @close="pickerOpen = false"
         />

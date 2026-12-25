@@ -183,7 +183,7 @@ describe('store 接线（useEventStream 的 onEvent 旁路）', () => {
   it('send 链路登记起跑时刻（POST 返回 run id 即为最早已知起跑点）', async () => {
     const store = useWorkbenchStore();
     store.sessionId = 's1';
-    store.dirCwd = '~/projects/demo';
+    store.applicationCwd = '~/projects/demo';
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
       message: { id: 'm1', role: 'user', content: 'hi', created_at: '2026-10-23T13:42:07.000Z' },
       run: { id: 'run-1' },

@@ -73,7 +73,7 @@ function onKeydown(e: KeyboardEvent) {
       class="flex-1 rounded-md border border-black/20 px-3 py-1.5 min-h-[3.2rem] resize-none overflow-x-hidden focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
       ref="taEl"
       :placeholder="store.inputPlaceholder"
-      :disabled="store.noDir"
+      :disabled="store.noApplication"
       @keydown="onKeydown"
     ></textarea>
     <!-- issue #261B：一键「重试上一条」（R-2 演练 8 次 provider 超时杀 run，用户全部手打重发长消息）。

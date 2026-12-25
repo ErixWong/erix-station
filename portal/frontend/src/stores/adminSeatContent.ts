@@ -14,7 +14,7 @@ import { legacySinglePageMeta, type PaginationMeta } from '../lib/pagination';
 // ── DTO 类型（形状来源：portal/src/admin-seat-content.js + session-view.js）──
 
 /** GET .../dirs 的一项：该 FDE `~/projects` 的一级目录 + 该目录的会话计数。 */
-export interface SeatDir {
+export interface SeatApplication {
   name: string;
   cwd: string;
   running_count: number;
@@ -114,9 +114,9 @@ export interface SeatFoldedPayload {
 }
 
 /** `/dirs` 响应（issue #1213 分页切片 3：页码式 `{items, pagination}`；旧后端/旧桩的 `dirs` 兼容回落）。 */
-interface DirsResponse {
-  items?: SeatDir[];
-  dirs?: SeatDir[];
+interface ApplicationsResponse {
+  items?: SeatApplication[];
+  dirs?: SeatApplication[];
   pagination?: Partial<PaginationMeta>;
 }
 /** 会话列表响应：**页码式**（#1213，`GET /api/admin/fdes/:fdeName/sessions`） ⇒ `{items, pagination}`。 */
@@ -205,16 +205,16 @@ export const useAdminSeatContentStore = defineStore('adminSeatContent', {
       }
     },
 
-    async loadDirs(
+    async loadApplications(
       fde: string,
       opts: { page?: number; pageSize?: number } = {},
-    ): Promise<DirsResponse> {
-      const data = await api<DirsResponse>(`${base(fde)}/dirs${qs({
+    ): Promise<ApplicationsResponse> {
+      const data = await api<ApplicationsResponse>(`${base(fde)}/dirs${qs({
         page: opts.page,
         page_size: opts.pageSize,
       })}`);
       // issue #1213 评审返修：旧后端/旧桩只回 `{ dirs }`（没有 `items`）⇒ 那份就是**全量**，
-      // 直接合成单页元数据（与 workbench.loadDirs / AdminSeatContentView.loadDirsInto 同口径）。
+      // 直接合成单页元数据（与 workbench.loadApplications / AdminSeatContentView.loadApplicationsInto 同口径）。
       return Array.isArray(data.items)
         ? { items: data.items, pagination: data.pagination }
         : { items: data.dirs ?? [], pagination: legacySinglePageMeta((data.dirs ?? []).length) };

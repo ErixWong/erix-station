@@ -49,12 +49,12 @@ const emit = defineEmits<{
   (e: 'preview-file', payload: { cwd: string; path: string }): void;
 }>();
 
-// ---- ↻ 单按钮双刷：/api/dirs（store.refreshDirs）+ 目录树（组件 reload → 全折叠重载根层）----
+// ---- ↻ 单按钮双刷：/api/dirs（store.refreshApplications）+ 目录树（组件 reload → 全折叠重载根层）----
 // issue #308 §四：↻ 语义**不动**——它继续只刷「目录列表 + 目录树」，**不**扩到刷新预览端口
 // （端口段有自己的「重试」按钮；且 usePreviewPorts.load() 没有 in-flight 守卫，扩功能要先自己加并发闸门，本单不做）。
 const treeRef = ref<InstanceType<typeof DirectoryTree> | null>(null);
 function onRefresh() {
-  void store.refreshDirs().catch(() => { /* loadDirs 失败静默：下拉保留旧数据，下次刷新重试 */ });
+  void store.refreshApplications().catch(() => { /* loadApplications 失败静默：下拉保留旧数据，下次刷新重试 */ });
   treeRef.value?.reload();
 }
 
@@ -80,9 +80,9 @@ const observationsAvailable = computed(() => ports.items.value.some((item) => 'o
 /**
  * 进程监听面板的行（#468 **D1**）：只显示**当前项目的进程 + 未知项目的进程**，
  * 其它项目不显示（旧实现把 `groupByProject` 拍平当列表用 ⇒ 当前项目是 shop 时也能看到 probe-451 的口）。
- * 判据在 `lib/previewPorts.listenerItemsForProject`（含 D6：`store.dirCwd` 反推不出项目时不过滤）。
+ * 判据在 `lib/previewPorts.listenerItemsForProject`（含 D6：`store.applicationCwd` 反推不出项目时不过滤）。
  */
-const procItems = computed(() => listenerItemsForProject(ports.items.value, store.dirCwd));
+const procItems = computed(() => listenerItemsForProject(ports.items.value, store.applicationCwd));
 
 const procToggleLabel = computed(() =>
   procItems.value.length > 0
@@ -109,11 +109,11 @@ const poolUsageTitle = computed(() => (poolUsage.value === null ? '' : t('previe
 // load() 自带 try/catch/finally（失败落 listError），不会产生未捕获拒绝（AGENTS §4 / #281）。
 onMounted(() => { void ports.load(); });
 
-// ---- issue #84 P6：目录树文件点击 → 文件预览（cwd 上下文 = store.dirCwd）----
+// ---- issue #84 P6：目录树文件点击 → 文件预览（cwd 上下文 = store.applicationCwd）----
 // #1041：本组件不再持有 previewTarget、也不挂预览面板（已上提到 WorkbenchView），只 emit。
 function onPreviewFile(path: string) {
-  if (!store.dirCwd) return; // 无目录时树面板本不可交互，防御性兜底：cwd 为空不 emit
-  emit('preview-file', { cwd: store.dirCwd, path });
+  if (!store.applicationCwd) return; // 无目录时树面板本不可交互，防御性兜底：cwd 为空不 emit
+  emit('preview-file', { cwd: store.applicationCwd, path });
 }
 
 // ---- issue #94：会话选择 modal（固定头 🔍 入口；Ctrl/⌘+K 由 WorkbenchView 提供）----
@@ -129,9 +129,9 @@ function onPickerSelect(id: string) {
 }
 
 // ---- 「＋ 新建目录」modal（原内联表单迁出至 NewDirectoryModal，创建成功后打开新会话）----
-const newDirOpen = ref(false);
-function onNewDirCreated(sessionId: string) {
-  newDirOpen.value = false;
+const newApplicationOpen = ref(false);
+function onNewApplicationCreated(sessionId: string) {
+  newApplicationOpen.value = false;
   emit('select-session', sessionId); // 新目录 + 首个会话：路由 push 由视图做
 }
 
@@ -275,7 +275,7 @@ function messageCountSuffix(s: Session): string {
     <!-- ① 固定头：不随会话列表滚动 -->
     <div class="shrink-0">
       <!-- 目录下拉 + ↻ 双刷（issue #84 P5：替换原项目 select + 新项目表单） -->
-      <DirSelect @refresh="onRefresh" @new-dir="newDirOpen = true" />
+      <DirSelect @refresh="onRefresh" @new-application="newApplicationOpen = true" />
 
       <!-- 「＋ 新建目录」选 → 弹 NewDirectoryModal（表单不再内联挤在头部） -->
 
@@ -292,7 +292,7 @@ function messageCountSuffix(s: Session): string {
           :title="t('sidebar.browseTitle')"
           :aria-label="t('sidebar.browse')"
           class="h-8 w-8 shrink-0 rounded-[7px] border border-black/20 bg-black/[.03] text-[12px] hover:bg-black/10"
-          @click="openPicker(store.dirCwd ? 'cwd' : 'all')"
+          @click="openPicker(store.applicationCwd ? 'cwd' : 'all')"
         >🔍</button>
       </div>
     </div>
@@ -303,7 +303,7 @@ function messageCountSuffix(s: Session): string {
       <!-- issue #112：空态文案 11px / text-dim / padding 8px 10px（对齐 pi-web 空态规格） -->
       <!-- issue #332：这里原有 `v-if="store.isPlatformAdmin"` 分支（「平台管理员：请到管理台…」+「进入管理台」
            链接）已删——无工位的平台管理员被路由守卫挡在管理台，该分支在工作台上不可达。 -->
-      <div v-if="store.noDir">
+      <div v-if="store.noApplication">
         <p class="px-2.5 py-2 text-[11px] leading-[1.5] text-black/50">{{ t('common.createFirstDir') }}</p>
       </div>
       <div v-else>
@@ -502,7 +502,7 @@ function messageCountSuffix(s: Session): string {
         <!-- issue #1240：侧栏会话列表下方唯一的页码条（窄档：无页长下拉、摘要带「会话」；
              固定每页 10 条；切目录/新建会话/刷新时 store 页码归 1）。原「加载更多会话」已撤。 -->
         <Pagination
-          v-if="store.dirCwd && store.sessionsTotalPages > 1"
+          v-if="store.applicationCwd && store.sessionsTotalPages > 1"
           data-test="sessions-pagination"
           class="shrink-0"
           compact
@@ -555,7 +555,7 @@ function messageCountSuffix(s: Session): string {
             variant="list"
             group-by-project
             :items="procItems"
-            :current-cwd="store.dirCwd"
+            :current-cwd="store.applicationCwd"
             :loading="ports.loading.value"
             :loaded="ports.loaded.value"
             :error="ports.listError.value"
@@ -574,23 +574,23 @@ function messageCountSuffix(s: Session): string {
       <DirectoryTree
         ref="treeRef"
         class="shrink-0"
-        :cwd="store.dirCwd"
+        :cwd="store.applicationCwd"
         @file-click="onPreviewFile"
         @files-changed="emit('files-changed')"
       />
     </div>
 
     <NewDirectoryModal
-      v-if="newDirOpen"
-      @created="onNewDirCreated"
-      @close="newDirOpen = false"
+      v-if="newApplicationOpen"
+      @created="onNewApplicationCreated"
+      @close="newApplicationOpen = false"
     />
 
     <!-- issue #94：会话选择 modal（teleport 无必要——侧栏抽屉/桌面布局下 fixed 遮罩均覆盖全屏） -->
     <SessionPickerModal
       v-if="pickerOpen"
       :scope="pickerScope"
-      :cwd="store.dirCwd ?? undefined"
+      :cwd="store.applicationCwd ?? undefined"
       @select="onPickerSelect"
       @close="pickerOpen = false"
     />

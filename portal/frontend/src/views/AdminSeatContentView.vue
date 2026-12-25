@@ -23,7 +23,7 @@ import { isMarkdownName, previewChannel, streamMediaKind } from '../lib/previewR
 import {
   fileUrl,
   useAdminSeatContentStore,
-  type SeatDir,
+  type SeatApplication,
   type SeatFileJson,
   type SeatSession,
   type SeatSessionDetail,
@@ -39,7 +39,7 @@ const router = useRouter();
 const SESSION_PAGE_SIZE_DEFAULT = 10;
 /** 文件树根：相对该工位 `~/projects` 的 `'.'`（与后端缺省一致，前端不拼绝对路径）。 */
 const TREE_ROOT = '.';
-/** 会话 `cwd` 与一级目录互转用的公共前缀（`~/projects`，与 `dirNameOfCwd` 同口径）。 */
+/** 会话 `cwd` 与一级目录互转用的公共前缀（`~/projects`，与 `applicationNameOfCwd` 同口径）。 */
 const PROJECTS_DIR = '~/projects';
 
 // ── 顶部：FDE 选择 ──
@@ -60,35 +60,35 @@ const searchQ = ref('');
 const includeArchived = ref(false);
 // ── 会话二级菜单：目录（folder / project）下拉 ──
 /** 该 FDE `~/projects` 的一级目录（下拉的数据源，复用页面已加载的 `dirs` 端点）。 */
-const dirs = ref<SeatDir[]>([]);
+const applications = ref<SeatApplication[]>([]);
 /** issue #1213 分页切片 3：目录下拉改页码式（默认每页 10 条；选中项不在当前页也保持可见）。 */
-const DIRS_PAGE_SIZE_DEFAULT = 10;
-const dirsPage = ref(1);
-const dirsPageSize = ref(DIRS_PAGE_SIZE_DEFAULT);
-const dirsTotal = ref(0);
-const dirsTotalPages = ref(0);
-const dirsLoading = ref(false);
+const APPLICATIONS_PAGE_SIZE_DEFAULT = 10;
+const applicationsPage = ref(1);
+const applicationsPageSize = ref(APPLICATIONS_PAGE_SIZE_DEFAULT);
+const applicationsTotal = ref(0);
+const applicationsTotalPages = ref(0);
+const applicationsLoading = ref(false);
 /** 目录下拉的加载错误（issue #1213 评审返修）：失败时保留上一页数据，错误行 + 重试按钮在旁边。 */
-const dirsError = ref('');
+const applicationsError = ref('');
 /** 失败时记住用户请求的那一页，重试直接重发它（不是回到已展示的那一页）。 */
-const dirsRetryTarget = ref<{ page: number; pageSize: number } | null>(null);
+const applicationsRetryTarget = ref<{ page: number; pageSize: number } | null>(null);
 /** 见过的目录项（按 cwd 缓存）：选中项不在当前页时仍能把它显示出来。 */
-const dirsKnown = ref(new Map<string, SeatDir>());
+const applicationsKnown = ref(new Map<string, SeatApplication>());
 /** 会话目录过滤：`''` = 全部目录；否则是某个目录的 `cwd`（形如 `~/projects/<name>`）。 */
-const dirFilter = ref('');
+const applicationFilter = ref('');
 
 /** 下拉选项 = 当前页目录；当前选中的目录不在当前页时把它并到最前（保持选中/可见）。 */
-const dirOptions = computed<SeatDir[]>(() => {
-  const cwd = dirFilter.value;
-  if (!cwd) return dirs.value;
-  if (dirs.value.some((d) => d.cwd === cwd)) return dirs.value;
-  const known = dirsKnown.value.get(cwd) ?? {
+const dirOptions = computed<SeatApplication[]>(() => {
+  const cwd = applicationFilter.value;
+  if (!cwd) return applications.value;
+  if (applications.value.some((d) => d.cwd === cwd)) return applications.value;
+  const known = applicationsKnown.value.get(cwd) ?? {
     name: cwd.split('/').pop() ?? cwd, cwd, running_count: 0, queued_count: 0,
   };
-  return [known, ...dirs.value];
+  return [known, ...applications.value];
 });
 /** 多于一页时才显示页码条。 */
-const showDirsPagination = computed(() => dirsTotal.value > dirsPageSize.value || dirsTotalPages.value > 1);
+const showApplicationsPagination = computed(() => applicationsTotal.value > applicationsPageSize.value || applicationsTotalPages.value > 1);
 
 // ── 左栏下：文件树（状态按路径记账，全树共享一份）──
 // 键是**路径**——由服务端返回的目录名拼出来的任意字符串（`constructor` / `toString` / `__proto__`
@@ -123,7 +123,7 @@ const hasSelection = computed(
  * 目录下拉的一项标签：目录名 + 该目录的活体计数。
  * `running_count` / `queued_count` 为 0 时不显示；两者都为 0 ⇒ 只有目录名。
  */
-function dirOptionLabel(dir: SeatDir): string {
+function dirOptionLabel(dir: SeatApplication): string {
   const parts: string[] = [];
   if (dir.running_count > 0) {
     parts.push(t('admin.seatContent.sessions.runningCount', { count: dir.running_count }));
@@ -166,7 +166,7 @@ async function reloadSessions(): Promise<void> {
   sessionsError.value = '';
   try {
     const page = await store.loadSessions(selectedFde.value, {
-      cwd: dirFilter.value || undefined,
+      cwd: applicationFilter.value || undefined,
       q: searchQ.value.trim() || undefined,
       includeArchived: includeArchived.value,
       page: wantPage,
@@ -229,7 +229,7 @@ async function loadDir(path: string, append = false): Promise<void> {
 function toggleDir(path: string): void {
   // 一级目录（节点名不含 `/`）：无论展开还是收起，都把它当「选目录」——
   // 会话面板的目录下拉随之切到该目录并重取列表（folder → session 二级联动）。
-  if (!path.includes('/')) applyDirFilter(`${PROJECTS_DIR}/${path}`);
+  if (!path.includes('/')) applyApplicationFilter(`${PROJECTS_DIR}/${path}`);
   if (expanded.value.get(path)) {
     expanded.value.set(path, false);
     return;
@@ -242,63 +242,63 @@ function toggleDir(path: string): void {
  * 把会话目录过滤切到某个 `cwd`（`''` = 全部）并重取列表。
  * 已经是该值就不重发（避免点同一目录/同一会话时多一次无谓请求）。
  */
-function applyDirFilter(cwd: string): void {
-  if (dirFilter.value === cwd) return;
-  dirFilter.value = cwd;
+function applyApplicationFilter(cwd: string): void {
+  if (applicationFilter.value === cwd) return;
+  applicationFilter.value = cwd;
   resetSessionsAndReload();
 }
 
 /**
  * 读目录下拉的数据源（`dirs` 端点，页码式）；失败不阻断会话/树。
  * issue #1213 分页切片 3：`page`/`page_size` 透传；分页元数据用 `normalizePagination` 兼容
- *（旧形状的全量单页元数据由 store.loadDirs 合成，见 `legacySinglePageMeta`）。
+ *（旧形状的全量单页元数据由 store.loadApplications 合成，见 `legacySinglePageMeta`）。
  * 评审返修：失败时**保留上一页数据与分页元数据**（清掉会把页码条一起抹掉、也没法重试当前页），
- * 只置 `dirsError`，错误行 + 重试按钮重发当前页。
+ * 只置 `applicationsError`，错误行 + 重试按钮重发当前页。
  */
-async function loadDirsInto(page = dirsPage.value, pageSize = dirsPageSize.value): Promise<void> {
+async function loadApplicationsInto(page = applicationsPage.value, pageSize = applicationsPageSize.value): Promise<void> {
   if (!selectedFde.value) return;
-  dirsLoading.value = true;
+  applicationsLoading.value = true;
   try {
-    const data = await store.loadDirs(selectedFde.value, { page, pageSize });
+    const data = await store.loadApplications(selectedFde.value, { page, pageSize });
     const items = data.items ?? [];
     const meta = normalizePagination(data.pagination, { page, pageSize, itemCount: items.length });
-    dirs.value = items;
-    const next = new Map(dirsKnown.value);
+    applications.value = items;
+    const next = new Map(applicationsKnown.value);
     for (const d of items) next.set(d.cwd, d);
-    dirsKnown.value = next;
-    dirsPage.value = meta.page;
-    dirsPageSize.value = meta.page_size;
-    dirsTotal.value = meta.total;
-    dirsTotalPages.value = meta.total_pages;
-    dirsError.value = '';
-    dirsRetryTarget.value = null;
+    applicationsKnown.value = next;
+    applicationsPage.value = meta.page;
+    applicationsPageSize.value = meta.page_size;
+    applicationsTotal.value = meta.total;
+    applicationsTotalPages.value = meta.total_pages;
+    applicationsError.value = '';
+    applicationsRetryTarget.value = null;
   } catch (e) {
-    dirsError.value = e instanceof Error ? e.message : String(e);
-    dirsRetryTarget.value = { page, pageSize };
+    applicationsError.value = e instanceof Error ? e.message : String(e);
+    applicationsRetryTarget.value = { page, pageSize };
   } finally {
-    dirsLoading.value = false;
+    applicationsLoading.value = false;
   }
 }
 
 /** 点错误行的「重试」：重发上一次失败的那一页（没记录就重发当前页）。 */
-function retryDirs(): void {
-  const target = dirsRetryTarget.value;
-  void loadDirsInto(target?.page ?? dirsPage.value, target?.pageSize ?? dirsPageSize.value);
+function retryApplications(): void {
+  const target = applicationsRetryTarget.value;
+  void loadApplicationsInto(target?.page ?? applicationsPage.value, target?.pageSize ?? applicationsPageSize.value);
 }
 
-function onDirsPageChange(next: number): void {
-  if (next === dirsPage.value) return;
-  void loadDirsInto(next, dirsPageSize.value);
+function onApplicationsPageChange(next: number): void {
+  if (next === applicationsPage.value) return;
+  void loadApplicationsInto(next, applicationsPageSize.value);
 }
 
-function onDirsPageSizeChange(next: number): void {
-  dirsPageSize.value = next;
-  dirsPage.value = 1;
-  void loadDirsInto(1, next);
+function onApplicationsPageSizeChange(next: number): void {
+  applicationsPageSize.value = next;
+  applicationsPage.value = 1;
+  void loadApplicationsInto(1, next);
 }
 
 /** 会话的 `cwd`（`~/projects/<name>`）→ 树里的一级目录名；形状不符就不高亮（不猜）。 */
-function dirNameOfCwd(cwd: string | null | undefined): string | null {
+function applicationNameOfCwd(cwd: string | null | undefined): string | null {
   if (typeof cwd !== 'string') return null;
   const matched = /^~\/projects\/([^/]+)$/.exec(cwd);
   return matched ? matched[1] : null;
@@ -309,7 +309,7 @@ function dirNameOfCwd(cwd: string | null | undefined): string | null {
  * 展开 = 确保根层已加载 + 把该目录标记为展开（它的子层仍按懒加载，点进去才请求）。
  */
 async function revealSessionDir(cwd: string | null | undefined): Promise<void> {
-  const name = dirNameOfCwd(cwd);
+  const name = applicationNameOfCwd(cwd);
   highlightName.value = name;
   if (name == null) return;
   if (!childMap.value.has(TREE_ROOT)) await loadDir(TREE_ROOT);
@@ -341,7 +341,7 @@ async function selectSession(id: string): Promise<void> {
   // 「选中的会话不在当前过滤中」这种自相矛盾。若它的 `cwd` 与当前过滤不一致，
   // 就把过滤切到它（「全部」也算不一致 ⇒ 收窄到该目录，深链同样靠这条落位）。
   const sessionCwd = selectedSession.value?.cwd;
-  if (typeof sessionCwd === 'string' && sessionCwd !== '') applyDirFilter(sessionCwd);
+  if (typeof sessionCwd === 'string' && sessionCwd !== '') applyApplicationFilter(sessionCwd);
   syncQuery();
 }
 
@@ -372,15 +372,15 @@ function onFdeChange(): void {
   sessionsTotal.value = 0;
   sessionsTotalPages.value = 0;
   sessionsError.value = '';
-  dirs.value = [];
-  dirsPage.value = 1;
-  dirsPageSize.value = DIRS_PAGE_SIZE_DEFAULT;
-  dirsTotal.value = 0;
-  dirsTotalPages.value = 0;
-  dirsError.value = '';
-  dirsRetryTarget.value = null;
-  dirsKnown.value = new Map();
-  dirFilter.value = '';
+  applications.value = [];
+  applicationsPage.value = 1;
+  applicationsPageSize.value = APPLICATIONS_PAGE_SIZE_DEFAULT;
+  applicationsTotal.value = 0;
+  applicationsTotalPages.value = 0;
+  applicationsError.value = '';
+  applicationsRetryTarget.value = null;
+  applicationsKnown.value = new Map();
+  applicationFilter.value = '';
   childMap.value = new Map();
   expanded.value = new Map();
   dirLoading.value = new Map();
@@ -398,12 +398,12 @@ function onFdeChange(): void {
     return;
   }
   // 选中 FDE 才发这个工位的请求（未选时一个端点请求都不发）。
-  void Promise.all([reloadSessions(), loadDir(TREE_ROOT), loadDirsInto()]);
+  void Promise.all([reloadSessions(), loadDir(TREE_ROOT), loadApplicationsInto()]);
   syncQuery();
 }
 
-/** 目录下拉直接改动（`@change`）：`v-model` 已先写好 `dirFilter`，这里只重置游标重取。 */
-function onDirSelect(): void {
+/** 目录下拉直接改动（`@change`）：`v-model` 已先写好 `applicationFilter`，这里只重置游标重取。 */
+function onApplicationSelect(): void {
   resetSessionsAndReload();
 }
 
@@ -604,10 +604,10 @@ watch(includeArchived, () => {
               >{{ t('admin.seatContent.sessions.dirLabel') }}</label>
               <select
                 id="seat-content-session-dir"
-                v-model="dirFilter"
+                v-model="applicationFilter"
                 data-test="session-dir-select"
                 class="min-w-0 flex-1 rounded border border-black/15 px-1.5 py-1 text-xs"
-                @change="onDirSelect"
+                @change="onApplicationSelect"
               >
                 <option value="">{{ t('admin.seatContent.sessions.dirAll') }}</option>
                 <option v-for="dir in dirOptions" :key="dir.cwd" :value="dir.cwd">
@@ -623,30 +623,30 @@ watch(includeArchived, () => {
             </div>
             <!-- issue #1213 分页切片 3：目录下拉页码条（默认每页 10 条；只有多于一页才显示） -->
             <Pagination
-              v-if="showDirsPagination"
+              v-if="showApplicationsPagination"
               data-test="dirs-pagination"
-              :page="dirsPage"
-              :page_size="dirsPageSize"
-              :total="dirsTotal"
-              :total_pages="dirsTotalPages"
-              :loading="dirsLoading"
-              @update:page="onDirsPageChange"
-              @update:page-size="onDirsPageSizeChange"
+              :page="applicationsPage"
+              :page_size="applicationsPageSize"
+              :total="applicationsTotal"
+              :total_pages="applicationsTotalPages"
+              :loading="applicationsLoading"
+              @update:page="onApplicationsPageChange"
+              @update:page-size="onApplicationsPageSizeChange"
             />
             <!-- issue #1213 评审返修：目录加载失败时保留上一页数据，错误行 + 重试重发当前页 -->
             <div
-              v-if="dirsError"
+              v-if="applicationsError"
               data-test="dirs-error"
               class="flex items-center gap-2 text-xs"
             >
               <p class="syserr min-w-0 flex-1">
-                {{ t('admin.seatContent.sessions.dirsLoadFailed') }}{{ dirsError }}
+                {{ t('admin.seatContent.sessions.dirsLoadFailed') }}{{ applicationsError }}
               </p>
               <button
                 type="button"
                 data-test="dirs-retry"
                 class="shrink-0 rounded border border-black/15 px-2 py-0.5 text-xs hover:bg-black/5"
-                @click="retryDirs"
+                @click="retryApplications"
               >{{ t('common.retry') }}</button>
             </div>
             <input

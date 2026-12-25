@@ -22,7 +22,7 @@ const FDE_USER = {
 const ADMIN_WITH_SEAT = {
   id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: 'root', auth_source: 'local',
 } as AuthUser;
-const DIRS = [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }];
+const APPLICATIONS = [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }];
 
 const UUID_22000 = 'aaaaaaaa-0000-4000-8000-000000002200';
 const UUID_22001 = 'aaaaaaaa-0000-4000-8000-000000002201';
@@ -39,7 +39,7 @@ function portRow(id: string, port: number, state: string, cwd: string | null = n
     role: 'spare',
     exposure: 'private',
     // ⚠ 新后端恒带 `observed` 键（值可为 null）。#468 追加 A 后侧栏只剩进程监听面板，行得**带观测**才画得出来；
-    // cwd 取工作台当前项目（DIRS[0].cwd = ~/projects/demo），否则会被 #468 D1 的「只看当前项目」筛掉。
+    // cwd 取工作台当前项目（APPLICATIONS[0].cwd = ~/projects/demo），否则会被 #468 D1 的「只看当前项目」筛掉。
     observed: cwd === null ? null : {
       pid: 412, cwd, cmd: 'node vite', branch: null, started_at: null, observed_at: new Date().toISOString(),
     },
@@ -67,7 +67,7 @@ async function mountWorkbench(user: AuthUser, portsHandler: Handler) {
     const handled = portsHandler(url, init);
     if (handled) return handled;
     if (url.startsWith('/api/me')) return jsonResponse(200, { user });
-    if (url.startsWith('/api/dirs')) return jsonResponse(200, { dirs: DIRS });
+    if (url.startsWith('/api/dirs')) return jsonResponse(200, { dirs: APPLICATIONS });
     if (url.startsWith('/api/sessions')) return jsonResponse(200, { items: [] });
     return jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
   });

@@ -45,7 +45,7 @@ const props = withDefaults(defineProps<{
    */
   variant?: 'table' | 'list';
   /**
-   * 观测层 MVP：当前目录（工作台 store.dirCwd，`~/projects/<name>` 形，与观测 cwd 同口径）。
+   * 观测层 MVP：当前目录（工作台 store.applicationCwd，`~/projects/<name>` 形，与观测 cwd 同口径）。
    * 传了 ⇒ 本目录在用的端口排最前；不传（管理台代看）⇒ 只做「有观测优先」，组内维持后端 port ASC。
    */
   currentCwd?: string | null;

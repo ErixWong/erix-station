@@ -24,7 +24,7 @@ const emit = defineEmits<{
 // 范围 segmented：入口只给默认值，modal 内恒可改（扩大/缩小到当前目录）。
 const scope = ref(props.scope);
 const cwdRef = computed(() => props.cwd ?? null);
-const dirShortName = computed(() => props.cwd?.split('/').pop() ?? '');
+const applicationShortName = computed(() => props.cwd?.split('/').pop() ?? '');
 const { items, loading, loadingMore, error, empty, hasMore, loadMore, retry } = useSessionBrowser({ scope, cwd: cwdRef });
 
 // ---- 键盘高亮（↑↓ 移动、Enter 进入；列表刷新后回第一条）----
@@ -104,7 +104,7 @@ const abs = (iso?: string) => new Date(iso ?? 0).toLocaleString(locale.value);
             :disabled="!cwd"
             :title="cwd ? t('picker.currentDirTitle', { cwd }) : t('picker.noDirSelected')"
             @click="scope = 'cwd'"
-          >{{ t('picker.currentDir', { name: dirShortName || '—' }) }}</button>
+          >{{ t('picker.currentDir', { name: applicationShortName || '—' }) }}</button>
           <button
             type="button"
             class="rounded-r-md border-l border-black/20 px-2 py-1"

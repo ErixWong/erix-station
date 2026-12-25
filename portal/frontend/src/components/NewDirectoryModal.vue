@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 「＋ 新建目录」modal（自 SidebarPanel 内联表单迁出）：遮罩 + 居中 dialog，不再挤在侧栏头部。
-// 逻辑不变：DIR_NAME_RE 客户端校验 + store.createDir（服务端校验 + mkdir + 建首个会话）。
+// 逻辑不变：APP_NAME_RE 客户端校验 + store.createApplication（服务端校验 + mkdir + 建首个会话）。
 // 契约：emits created(sessionId) / close；错误展示在 modal 内，失败不关窗（可改名字重试）。
 // 交互对齐 SessionPickerModal：Esc/点遮罩关闭、焦点进 dialog 归还触发按钮、锁背景滚动。
 import { ref } from 'vue';
@@ -17,17 +17,17 @@ const emit = defineEmits<{
 }>();
 
 // ---- 表单状态（原 SidebarPanel 内联表单逐字平移）----
-const newDirName = ref('');
-const newDirError = ref('');
+const newApplicationName = ref('');
+const newApplicationError = ref('');
 const submitting = ref(false);
 async function onSubmit() {
   if (submitting.value) return;
-  newDirError.value = '';
+  newApplicationError.value = '';
   submitting.value = true;
   try {
-    const { error, session } = await store.createDir(newDirName.value.trim());
+    const { error, session } = await store.createApplication(newApplicationName.value.trim());
     if (error) {
-      newDirError.value = error;
+      newApplicationError.value = error;
       return;
     }
     if (session) emit('created', String(session.id)); // 路由 push 由视图统一处理
@@ -54,7 +54,7 @@ async function onSubmit() {
     <form class="px-3 py-3" novalidate @submit.prevent="onSubmit">
       <label class="muted" for="newDirName">{{ t('sidebar.newDirLabel') }}</label>
       <input
-        id="newDirName" v-model="newDirName" required maxlength="63" :placeholder="t('sidebar.newDirPlaceholder')"
+        id="newDirName" v-model="newApplicationName" required maxlength="63" :placeholder="t('sidebar.newDirPlaceholder')"
         class="w-full mt-1 rounded-md border border-black/20 px-2 py-1 text-sm"
       >
       <div class="flex gap-2 mt-3">
@@ -65,7 +65,7 @@ async function onSubmit() {
         >{{ t('common.create') }}</button>
         <button type="button" class="flex-1 rounded-md border border-black/20 text-sm px-2.5 py-1 hover:bg-black/5" @click="emit('close')">{{ t('common.cancel') }}</button>
       </div>
-      <p class="syserr mt-2" role="alert">{{ newDirError }}</p>
+      <p class="syserr mt-2" role="alert">{{ newApplicationError }}</p>
     </form>
   </ModalShell>
 </template>

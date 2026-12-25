@@ -15,7 +15,7 @@ import {
 } from '../lib/gitLight';
 
 export interface UseGitLightOptions {
-  /** 当前目录（`~/projects/<name>` 形，与 store.dirCwd 同口径）。返回空 ⇒ 不发请求（没选目录）。 */
+  /** 当前目录（`~/projects/<name>` 形，与 store.applicationCwd 同口径）。返回空 ⇒ 不发请求（没选目录）。 */
   cwd: () => string | null | undefined;
 }
 

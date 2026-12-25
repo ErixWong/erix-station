@@ -1040,7 +1040,7 @@ describe('PR #1113 应修A：路径是任意目录名，记账表只能是 Map�
 // issue #1213 分页切片三：管理台目录下拉页码式分页（`/api/admin/fdes/:fde/dirs?page=&page_size=`）
 // ---------------------------------------------------------------------------
 describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
-  const SEAT_DIRS = Array.from({ length: 12 }, (_, i) => ({
+  const SEAT_APPLICATIONS = Array.from({ length: 12 }, (_, i) => ({
     name: `d${i + 1}`,
     cwd: `~/projects/d${i + 1}`,
     running_count: 0,
@@ -1048,15 +1048,15 @@ describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
   }));
 
   /** 分页桩：目录按 `page`/`page_size` 真切片；会话与树给最小应答。 */
-  function pagedDirsHandler(url: string): Response | undefined {
+  function pagedApplicationsHandler(url: string): Response | undefined {
     if (url.startsWith('/api/admin/fdes/alpha-fde/dirs')) {
       const p = new URL(url, 'http://x').searchParams;
       const page = Number(p.get('page') ?? '1');
       const size = Number(p.get('page_size') ?? '10');
-      const items = SEAT_DIRS.slice((page - 1) * size, page * size);
+      const items = SEAT_APPLICATIONS.slice((page - 1) * size, page * size);
       return jsonResponse(200, {
         items,
-        pagination: { page, page_size: size, total: SEAT_DIRS.length, total_pages: Math.ceil(SEAT_DIRS.length / size) },
+        pagination: { page, page_size: size, total: SEAT_APPLICATIONS.length, total_pages: Math.ceil(SEAT_APPLICATIONS.length / size) },
       });
     }
     if (url.startsWith('/api/admin/fdes/alpha-fde/sessions?')) return jsonResponse(200, SESSIONS_PAGE_1);
@@ -1072,7 +1072,7 @@ describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
   const dirOptions = (wrapper: VueWrapper) => wrapper.get('[data-test="session-dir-select"]').findAll('option');
 
   it('首请求 page=1&page_size=10；点第 2 页带 page=2；切 page_size 回第 1 页（单页后页码条隐去）', async () => {
-    const { wrapper, fetchMock } = await mountSeat(pagedDirsHandler, '/admin/seat-content');
+    const { wrapper, fetchMock } = await mountSeat(pagedApplicationsHandler, '/admin/seat-content');
     try {
       await selectFde(wrapper);
       expect(dirParams(fetchMock, 0).get('page')).toBe('1');
@@ -1103,7 +1103,7 @@ describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
   });
 
   it('选中目录不在当前页时仍出现在选项里且保持选中（翻到第 2 页不丢选中）', async () => {
-    const { wrapper } = await mountSeat(pagedDirsHandler, '/admin/seat-content');
+    const { wrapper } = await mountSeat(pagedApplicationsHandler, '/admin/seat-content');
     try {
       await selectFde(wrapper);
       const select = wrapper.get('[data-test="session-dir-select"]');
@@ -1125,14 +1125,14 @@ describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
   });
 
   it('评审返修：旧形状（只回 `{dirs}`，15 个）⇒ 全量单页（不出现多页页码条、不重复）', async () => {
-    const LEGACY_DIRS = Array.from({ length: 15 }, (_, i) => ({
+    const LEGACY_APPLICATIONS = Array.from({ length: 15 }, (_, i) => ({
       name: `d${i + 1}`, cwd: `~/projects/d${i + 1}`, running_count: 0, queued_count: 0,
     }));
     const handler = (url: string): Response | undefined => {
       if (url.startsWith('/api/admin/fdes/alpha-fde/dirs')) {
-        return jsonResponse(200, { dirs: LEGACY_DIRS }); // 旧后端：没有 items/pagination
+        return jsonResponse(200, { dirs: LEGACY_APPLICATIONS }); // 旧后端：没有 items/pagination
       }
-      return pagedDirsHandler(url);
+      return pagedApplicationsHandler(url);
     };
     const { wrapper } = await mountSeat(handler, '/admin/seat-content');
     try {
@@ -1153,9 +1153,9 @@ describe('issue #1213 分页切片三：管理台目录下拉分页', () => {
         if (p.get('page') === '2' && failPage2) {
           return jsonResponse(500, { error: { code: 'boom', message: '目录炸了' } });
         }
-        return pagedDirsHandler(url);
+        return pagedApplicationsHandler(url);
       }
-      return pagedDirsHandler(url);
+      return pagedApplicationsHandler(url);
     };
     const { wrapper, fetchMock } = await mountSeat(handler, '/admin/seat-content');
     try {

@@ -38,7 +38,7 @@ const ADMIN_WITH_SEAT = {
 const FDE_NO_SEAT = {
   id: 'u2', login: 'bob', display_name: 'Bob', role: 'fde', fde_name: null, auth_source: 'local',
 } as AuthUser;
-const DIRS = [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }];
+const APPLICATIONS = [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }];
 // issue #359 P0b：收工灯的默认夹具（已收工）。脏载荷由个别用例自己传进 mountWorkbench 第三参。
 const GIT_LIGHT_GREEN = {
   light: 'green', reason: 'synced', primary: null, cwd: '~/projects/demo',
@@ -66,7 +66,7 @@ beforeEach(() => {
 /** 挂载工作台（目录列表经 fetch 桩注入；会话列表恒为空）。 */
 async function mountWorkbench(
   user: AuthUser = FDE_USER,
-  dirs = DIRS,
+  applications = APPLICATIONS,
   gitLightBody: unknown = GIT_LIGHT_GREEN,
   quotaBody: unknown = { quota: null, reason: 'no_binding' },
   usageBody: unknown = { days: [], totals: { spend: 0, total_tokens: 0 } },
@@ -81,7 +81,7 @@ async function mountWorkbench(
     if (url.startsWith('/api/me/llm-quota')) return jsonResponse(quotaBody);
     if (url.startsWith('/api/me/llm-usage')) return jsonResponse(usageBody);
     if (url.startsWith('/api/me')) return jsonResponse({ user });
-    if (url.startsWith('/api/dirs')) return jsonResponse({ dirs });
+    if (url.startsWith('/api/dirs')) return jsonResponse({ dirs: applications });
     if (url.startsWith('/api/sessions')) return jsonResponse({ items: [] });
     // issue #359 P0b：收工灯（默认给"已收工"，个别用例自己换成脏载荷）
     if (url.startsWith('/api/git-light')) return jsonResponse(gitLightBody);
@@ -190,7 +190,7 @@ describe('WorkbenchView 顶栏 · i18n（issue #101 P2）', () => {
 // ===========================================================================
 // issue #281：`WorkbenchView.onMounted` 是 `async` 钩子，而 **Vue 不等它返回的 Promise** ⇒
 // 里面任何没人 catch 的 `await` 都直接演成 Unhandled Rejection。这条真金白银咬过两次：
-//   ① v0.1.7 打 tag 时 CI 步骤④ 红（`ApiError: nope` 从 `loadDirs` 飘出来，AGENTS §4/§8.20）；
+//   ① v0.1.7 打 tag 时 CI 步骤④ 红（`ApiError: nope` 从 `loadApplications` 飘出来，AGENTS §4/§8.20）；
 //   ② `resolveRouteSession` 读 `session.cwd` 在回包缺 `session` 时抛 TypeError（§8.20 记的同一处）。
 // 本组用例做两件事：把「**零未捕获拒绝**」钉成断言（自检钩子照 views/ForcePasswordErrors.spec.ts 的
 // 先例），以及钉住「失败必须在**界面上**看得见」（不是白屏、不是只有控制台）。
@@ -223,7 +223,7 @@ describe('issue #281：onMounted 的 await 失败 ⇒ 零未捕获拒绝 + 界�
   /** 成功基线：只有 special 点名的端点允许非 2xx / 缺形状（「所有请求一律失败」那种夹具正是 CI 红灯的来源）。 */
   function defaultReply(url: string): Reply {
     if (url.startsWith('/api/me')) return { status: 200, body: { user: FDE_USER } };
-    if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: DIRS } };
+    if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: APPLICATIONS } };
     if (url.startsWith('/api/me/ports')) return { status: 200, body: { items: [] } };
     if (/^\/api\/sessions\?/.test(url)) return { status: 200, body: { items: [] } };
     if (/\/events\/history$/.test(url)) return { status: 200, body: { events: [], next_cursor: null } };
@@ -314,7 +314,7 @@ describe('issue #281：onMounted 的 await 失败 ⇒ 零未捕获拒绝 + 界�
     vi.stubGlobal('EventSource', vi.fn(() => { throw new TypeError('EventSource is not a constructor'); }));
     const { store } = await mountFailing(
       (url) => (/\/api\/sessions\/s1$/.test(url)
-        ? { status: 200, body: { session: { id: 's1', title: '深链会话', cwd: DIRS[0].cwd }, messages: [], last_seq: 0 } }
+        ? { status: 200, body: { session: { id: 's1', title: '深链会话', cwd: APPLICATIONS[0].cwd }, messages: [], last_seq: 0 } }
         : undefined),
       '/session/s1',
     );
@@ -325,7 +325,7 @@ describe('issue #281：onMounted 的 await 失败 ⇒ 零未捕获拒绝 + 界�
   it('成功路径不受影响：有目录就不推错误行（修复没把正常态改成报错）', async () => {
     const { store } = await mountFailing(() => undefined);
     expect(syserrTexts(store)).toEqual([]);
-    expect(store.dirCwd).toBe(DIRS[0].cwd);
+    expect(store.applicationCwd).toBe(APPLICATIONS[0].cwd);
     expect(leaked.map(describeRejection)).toEqual([]);
   });
 
@@ -358,7 +358,7 @@ describe('issue #281：onMounted 的 await 失败 ⇒ 零未捕获拒绝 + 界�
     const okSessionDetail = (id: string): Reply => ({
       status: 200,
       body: {
-        session: { id, title: `会话 ${id}`, cwd: DIRS[0].cwd, active_run_id: null, message_count: 0 },
+        session: { id, title: `会话 ${id}`, cwd: APPLICATIONS[0].cwd, active_run_id: null, message_count: 0 },
         messages: [], last_seq: 0,
       },
     });
@@ -469,7 +469,7 @@ describe('顶栏收工灯接线（#359 P0b）', () => {
       if (url.startsWith('/api/git-light')) return new Promise<Response>(() => {});
       return jsonResponse({});
     }));
-    store.dirCwd = '~/projects/other';
+    store.applicationCwd = '~/projects/other';
     await tick();
     expect(wrapper.get('[data-test="git-light-label"]').text()).not.toContain('已收工');
     const urls = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
@@ -479,7 +479,7 @@ describe('顶栏收工灯接线（#359 P0b）', () => {
   });
 
   it('「让 AI 收尾」只把话填进输入框，**不发送**（发送 = 一次 run）', async () => {
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, {
+    const wrapper = await mountWorkbench(FDE_USER, APPLICATIONS, {
       ...GIT_LIGHT_GREEN,
       light: 'red', reason: 'untracked',
       repos: [{ rel: 'svc', repo: 'svc', light: 'red', reason: 'untracked', shell: false, branch: 'main',
@@ -592,7 +592,7 @@ describe('#428 换账号时的视图接线', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url.startsWith('/api/me')) return jsonResponse({ user });
-      if (url.startsWith('/api/dirs')) return jsonResponse({ dirs: DIRS });
+      if (url.startsWith('/api/dirs')) return jsonResponse({ dirs: APPLICATIONS });
       if (url.includes('/events/history')) return jsonResponse({ events: [], next_cursor: null });
       if (url.includes('/api/sessions/s1')) {
         return jsonResponse({
@@ -646,7 +646,7 @@ describe('#428 换账号时的视图接线', () => {
     expect(store.entries, 'B 不得看见 A 的消息流').toEqual([]);
     expect(store.sessionId).toBeNull();
     expect(store.inputValue, 'A 的草稿不得出现在 B 的输入框').toBe('');
-    expect(store.dirCwd, 'B 自己的目录照常加载（复位不是把工作台弄坏）').toBe(DIRS[0].cwd);
+    expect(store.applicationCwd, 'B 自己的目录照常加载（复位不是把工作台弄坏）').toBe(APPLICATIONS[0].cwd);
     wrapper.unmount();
   });
   it('#431 工作台挂载过之后在**别处**登出（管理台顶栏 / 强制改密屏）同样断流并清空', async () => {
@@ -723,7 +723,7 @@ describe('issue #808：顶栏账周期/用量徽标', () => {
   });
 
   it('有额度：徽标文案正确（月 + $2.05）、且在登出之前；点开弹窗有进度/剩余/清零与 30 天 chart 区', async () => {
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA_PERIOD, USAGE_30);
+    const wrapper = await mountWorkbench(FDE_USER, APPLICATIONS, GIT_LIGHT_GREEN, QUOTA_PERIOD, USAGE_30);
     const badge = wrapper.find('[data-test="usage-badge"]');
     expect(badge.exists()).toBe(true);
     expect(badge.text()).toContain('月');
@@ -1109,13 +1109,13 @@ describe('WorkbenchView · 文件预览面板挂载位（#1041）', () => {
     expect(msgSection().className).toContain('lg:min-w-[24rem]');
   });
 
-  it('#1044 F3：面板开着时改 dirCwd ⇒ previewTarget 清空、面板卸载（不留旧目录文件）', async () => {
+  it('#1044 F3：面板开着时改 applicationCwd ⇒ previewTarget 清空、面板卸载（不留旧目录文件）', async () => {
     const wrapper = await mountWorkbench();
     wrapper.findComponent(SidebarPanel).vm.$emit('preview-file', { cwd: '~/projects/demo', path: 'sub/note.txt' });
     await tick();
     expect(wrapper.find('[role="region"]').exists()).toBe(true);
     const store = useWorkbenchStore();
-    store.dirCwd = '~/projects/other';
+    store.applicationCwd = '~/projects/other';
     await tick();
     // 切目录 ⇒ 面板整个卸载（region / dialog 都不在），不继续显示旧 cwd 的文件
     expect(wrapper.find('[role="region"]').exists()).toBe(false);
@@ -1337,7 +1337,7 @@ describe('WorkbenchView · 顶栏模型徽标的无会话回落（issue #1092）
   });
 
   it('核心：无会话（sessionModel 空）+ quota 带 model ⇒ 徽标渲染该名字（不靠会话）', async () => {
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('gpt-main'));
+    const wrapper = await mountWorkbench(FDE_USER, APPLICATIONS, GIT_LIGHT_GREEN, QUOTA('gpt-main'));
     const store = useWorkbenchStore();
     expect(store.sessionModel).toBeFalsy(); // 前提：真的无会话
 
@@ -1352,7 +1352,7 @@ describe('WorkbenchView · 顶栏模型徽标的无会话回落（issue #1092）
   });
 
   it('会话值优先：sessionModel 有值 ⇒ 用 sessionModel（即使 quota.model 是另一个值）', async () => {
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('quota-side-model'));
+    const wrapper = await mountWorkbench(FDE_USER, APPLICATIONS, GIT_LIGHT_GREEN, QUOTA('quota-side-model'));
     const store = useWorkbenchStore();
     store.sessionModel = 'session-model';
     await flushPromises();
@@ -1369,7 +1369,7 @@ describe('WorkbenchView · 顶栏模型徽标的无会话回落（issue #1092）
     expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(false);
 
     // 再证“真的随值变”：把 quota 换成带 model 的形状 ⇒ 徽标应出现（不是一直不存在）
-    const wrapper2 = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('gpt-main'));
+    const wrapper2 = await mountWorkbench(FDE_USER, APPLICATIONS, GIT_LIGHT_GREEN, QUOTA('gpt-main'));
     expect(wrapper2.find('[data-test="model-badge"]').exists()).toBe(true);
   });
 });

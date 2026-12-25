@@ -115,10 +115,10 @@ async function writeAudit({
 }
 
 /** GET /api/admin/fdes/:fdeName/dirs → 同 `/api/dirs` 的页码式形状（目标 FDE 的 `~/projects`
- * 一级目录）：筛选/分页参数 `?page=&page_size=` 透传到 `dirs.listDirs`（issue #1213 分页切片 3）。 */
-export async function listFdeDirs({ pool, ctx, fdeName, actorId, query, log = console } = {}) {
+ * 一级目录）：筛选/分页参数 `?page=&page_size=` 透传到 `dirs.listApplications`（issue #1213 分页切片 3）。 */
+export async function listFdeApplications({ pool, ctx, fdeName, actorId, query, log = console } = {}) {
   const fde = await resolveTargetFde(pool, fdeName);
-  const result = await dirs.listDirs(pool, {
+  const result = await dirs.listApplications(pool, {
     userId: fde.id,
     userSpaceRoot: ctx.config.userSpaceRoot,
     fdeName,
