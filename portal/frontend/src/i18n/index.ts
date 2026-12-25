@@ -15,7 +15,9 @@
 import { createI18n } from 'vue-i18n';
 import { readLocaleCookie, writeLocaleCookie, readLocaleChosenCookie, writeLocaleChosenCookie } from '../lib/localeCookie';
 import { zhCN, type MessageSchema } from './locales/zh-CN';
-import { en } from './locales/en';
+// #1270：`en` 不再静态 import——改由 `ensureLocale` 里的动态 `import('./locales/en')` 按需加载，
+// 让它退出首屏静态闭包。`zh-CN` 是 `fallbackLocale` + 默认语言，`detectLocale`/`seedLocaleCookie`
+// 等同步链路必须能同步渲染出当前语言文案，故继续静态、永远打进首屏。
 
 /** 支持的 locale 列表（新增语言时同步补 locales/<locale>.ts 与 messages）。 */
 export const LOCALES = ['zh-CN', 'en'] as const;
@@ -137,13 +139,64 @@ export function seedLocaleCookie(): void {
   writeLocaleCookie(i18n.global.locale.value);
 }
 
+/**
+ * #1270：非当前语言的语言表**按需加载**。
+ *
+ * 只有 `zh-CN` 静态打进首屏（它是 `fallbackLocale` + 默认语言，启动/切换等同步链路要能同步出文案）。
+ * 其余语言（现在只有 `en`）从首屏静态闭包里摘出去、放进一个动态 chunk，切到该语言时才 `import()`。
+ * 模块图静态扫描只认 `import(...)` 这个**动态**调用点，故 `en` 不进 `WorkbenchView` 的静态 imports
+ * （口径见 `scripts/frontend-firstload-budget.mjs`：只沿 `imports` 递归、排除 `dynamicImports`）。
+ */
+const localeLoaders: Partial<Record<AppLocale, () => Promise<MessageSchema>>> = {
+  // 动态 import 出来的 `en` 仍受 `satisfies MessageSchema` 约束，取值天然满足 `MessageSchema`。
+  en: () => import('./locales/en').then((m) => m.en),
+};
+
+/** 正在加载 / 已加载的 promise 缓存：同一语言并发调用只 `import()` 一次。 */
+const localeLoading = new Map<AppLocale, Promise<boolean>>();
+
+/**
+ * 确保某语言的语言表已就绪：已在实例里则同步 resolve(true)；否则动态 `import()` 并 `setLocaleMessage`。
+ * 返回的 promise **永不 reject**，但**不会把失败伪装成成功**：加载失败返回 `false`、清缓存（下次可重试）、
+ * 打一条 `console.error`；若失败的语言正是当前 `locale`（启动时 `detectLocale()` 选中了它），把它回退到
+ * 静态的 `DEFAULT_LOCALE` 并同步 `<html lang>`——保证「活动 locale 永远有一份真表」，不会长期挂着 `lang=en`
+ * 却只渲染中文回退。
+ */
+export function ensureLocale(locale: AppLocale): Promise<boolean> {
+  if (i18n.global.availableLocales.includes(locale)) return Promise.resolve(true);
+  const inflight = localeLoading.get(locale);
+  if (inflight) return inflight;
+  const loader = localeLoaders[locale];
+  // 既无静态表又无 loader：不能算就绪（否则调用方会当成成功切过去）。
+  if (!loader) return Promise.resolve(locale === DEFAULT_LOCALE);
+  const pending = loader()
+    .then((table) => {
+      i18n.global.setLocaleMessage(locale, table);
+      return true;
+    })
+    .catch((err) => {
+      localeLoading.delete(locale); // 加载失败：清缓存允许重试
+      console.error(`[i18n] 语言表加载失败：${locale}`, err);
+      if (i18n.global.locale.value === locale) {
+        // 活动 locale 没有表 ⇒ 回退到静态那一份，保持 locale / <html lang> / 实际文案三者一致。
+        i18n.global.locale.value = DEFAULT_LOCALE;
+        document.documentElement.lang = DEFAULT_LOCALE;
+      }
+      return false;
+    });
+  localeLoading.set(locale, pending);
+  return pending;
+}
+
 /** 构造 i18n 实例（单测用它模拟「刷新后按持久化偏好初始化」）。 */
 export function createAppI18n() {
   return createI18n<[MessageSchema], AppLocale, false>({
     legacy: false,
     locale: detectLocale(),
     fallbackLocale: DEFAULT_LOCALE,
-    messages: { 'zh-CN': zhCN, en },
+    // #1270：只静态带 `zh-CN`（`fallbackLocale` + 默认语言）；`en` 由 `ensureLocale` 动态加载后注入。
+    // 只给一份 messages 是有意为之（`en` 不进首屏），故对 `messages` 做一次窄化断言绕过「缺 en 键」。
+    messages: { 'zh-CN': zhCN } as unknown as Record<AppLocale, MessageSchema>,
   });
 }
 
@@ -158,7 +211,25 @@ export const i18n = createAppI18n();
  * 账号语言种子（`applyAccountLocale`）调用时**不传** `fromUser` ⇒ 不立标记，这样「跟随账号默认语言」
  * 的判据（`hasUserChosenLocale`）不会被种子自己污染。
  */
-export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): void {
+export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): Promise<boolean> {
+  // #1270：语言表已就绪（静态的 zh-CN，或之前已加载/已预热的语言）⇒ 同步路径逐字不变，立即生效。
+  if (i18n.global.availableLocales.includes(locale)) {
+    applyLocale(locale, opts);
+    return Promise.resolve(true);
+  }
+  // 表还没加载：先把它 import 进来，**成功了才**改 locale / <html lang> / 持久化。
+  // 加载失败 ⇒ 什么都不改（保持旧语言、旧 cookie、旧 <html lang>），返回 false 给调用方看；
+  // 这样就不会出现「locale=en + lang=en 但一直渲染中文回退」的静默失配，也不会在切换窗口里
+  // 出现语言属性与文案不一致。
+  return ensureLocale(locale).then((ok) => {
+    if (!ok) return false;
+    applyLocale(locale, opts);
+    return true;
+  });
+}
+
+/** `setLocale` 的同步主体：改 locale / `<html lang>` / 双写偏好 / `fromUser` 标记（逐字同 #1270 之前）。 */
+function applyLocale(locale: AppLocale, opts?: { fromUser?: boolean }): void {
   i18n.global.locale.value = locale;
   document.documentElement.lang = locale;
   try {
@@ -191,6 +262,7 @@ export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): voi
       /* 禁用 cookie：退化成只有 localStorage 那份标记（同一 origin 内仍生效） */
     }
   }
+  // #1270：切到「尚未加载」的语言时先 `ensureLocale` 再 `applyLocale`（见函数头）；这里同步部分不变。
 }
 
 // 初始加载同步 <html lang>（index.html 静态值为 zh-CN，需按检测结果纠正）。

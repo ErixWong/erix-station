@@ -32,5 +32,9 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     include: ['src/**/*.spec.ts'],
+    // #1270：语言表改成按需加载后，`en` 不再随首屏静态进内存。既有大量单测沿用「切到 en 后
+    // 同步断言英文」的写法（隐含依赖两份表同步可用）——用一个测试夹具把 `en` 预灌进全局 i18n（改夹具
+    // 不改断言）。懒加载本身另有 `src/i18n/lazyLocale.spec.ts` 走 `vi.resetModules` 的全新实例专测。
+    setupFiles: ['src/test/i18n-preload.setup.ts'],
   },
 });
