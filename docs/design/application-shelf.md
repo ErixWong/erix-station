@@ -393,7 +393,7 @@ Creation/archival/delete rules:
 - Approval notifications: badges refresh on page load is sufficient for v1; SSE/event push and notification delivery are optional/later.
 - Platform manager agent policy details (nudge rate limits, retry/verification thresholds, LLM binding/cost cap, exact tool surface) and admin event email/SSE delivery.
 - Precheck/reviewer service account details (container provisioning/capacity) and full configurable checklist-gate integration (checklist-gate draft remains deferred).
-- Whether legacy user-visible wording “project / 项目” (for example the preview ports panel's current/unknown project labels) is also renamed to “application”.
+- Whether legacy user-visible wording “project / 项目” (for example the preview ports panel's current/unknown project labels) is also renamed to “application” (#1146).
 
 ## 15. Explicitly rejected or deferred options
 
