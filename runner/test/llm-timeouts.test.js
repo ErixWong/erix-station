@@ -193,7 +193,21 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   （`loop/recall-runner.js`、`tools/file-tools.{js,d.ts}`、`tools/notes.js`、`tools/recall-ask.js`、
 //   `tools/recall.js`）全在工具提示词复审与 MCP 宿主化（上游 #1210/#1211，MCP 在 `bin/`）上 ⇒
 //   超时相语义零变化，下面断言一字未改，只追版本号。
-const ENGINE_VERSION_PINNED = '0.39.2';
+// 期望版本**不在这里写第二份**（用户 261226 裁决）：唯一真相源是 `runner/package.json` 的
+// `dependencies['erix-agent']`。升版本只改 package.json + `npm ci`，这里自动跟着走；
+// 保留的断言是「**装着的包** vs **声明的 pin**」对账 —— 本 worktree 没重装依赖（装着旧版）
+// 时照样红（261226 那 4 条红就是这么来的：runner/node_modules 停在 0.39.0）。
+// 上面 0.18.0 → 0.39.2 的逐版复核记录保留作历史；「升版本逼人工复核」由升级工单承担，
+// 不再靠一个手改常量卡住整个 test。
+function declaredEngineVersion() {
+  const pkgPath = path.join(RUNNER_DIR, 'package.json');
+  const declared = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))?.dependencies?.['erix-agent'];
+  assert.ok(
+    typeof declared === 'string' && declared !== '',
+    `runner/package.json 没有声明 dependencies['erix-agent']（${pkgPath}）`,
+  );
+  return declared;
+}
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。
@@ -216,10 +230,12 @@ async function loadEngineTimeoutModules() {
   }
   const pkgDir = path.resolve(path.dirname(fileURLToPath(entryUrl)), '..');
   const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+  const declared = declaredEngineVersion();
   assert.equal(
     pkg.version,
-    ENGINE_VERSION_PINNED,
-    `引擎已从 ${ENGINE_VERSION_PINNED} 升到 ${pkg.version}：本文件的超时相语义断言需人工复核后再更新此常量`,
+    declared,
+    `装着的 erix-agent 是 ${pkg.version}，而 runner/package.json 声明的是 ${declared}`
+      + '（本 worktree 的依赖没重装？在 runner/ 下跑 npm ci --offline）',
   );
   const deep = async (rel) => {
     const file = path.join(pkgDir, rel);
