@@ -2983,10 +2983,13 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
   try {
     await client.query('BEGIN');
     // 父租约校验（带 `FOR SHARE`，见上面那段注释）：与子的插入同事务、同提交点。
-    // ⚠ 锁顺序必须与 `finishRun` 一致（先 `runs` 后 `run_queue`）：下面插 `chat_sessions` 时
-    // `parent_run_id` 外键会去锁父 `runs` 行；若这里先锁 `run_queue` 再让外键去锁 `runs`，
-    // 与 `finishRun`（`runs FOR UPDATE` → `run_queue FOR UPDATE`）就构成等待环
-    // （评审 261226-05 ⑤）。先 `runs FOR SHARE` 把顺序钉成同向。
+    // ⚠ 锁顺序必须与另外两条既有路径同向：**父 `chat_sessions` 行 → 父 `runs` 行 → 父 `run_queue` 行**。
+    //   * `stopSession`（`sessions.js:1403` 起）先 `fetchSession(... FOR UPDATE)` 持住父会话行，
+    //     再 `UPDATE runs` ⇒ 若这里先锁 `runs` 再让插入的 `parent_session_id` 外键去锁父会话行，
+    //     就是 `runs → chat_sessions` 对 `chat_sessions → runs` 的等待环（评审 261226-06）；
+    //   * `finishRun` 是 `runs FOR UPDATE` → `run_queue FOR UPDATE`；
+    //   * 所以这里把三把锁按 `chat_sessions → runs → run_queue` 依次拿。
+    await client.query('SELECT id FROM chat_sessions WHERE id = $1 FOR SHARE', [parentSessionId]);
     await client.query('SELECT id FROM runs WHERE id = $1 FOR SHARE', [parentRunId]);
     await assertClaimToken(client, parentRunId, token, { forShare: true });
 

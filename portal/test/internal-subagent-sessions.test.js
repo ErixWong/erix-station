@@ -58,6 +58,12 @@ class Pool {
       const s = this.sessions.find((x) => x.id === run.session_id);
       return { rows: [{ ...run, user_id: s?.user_id, project_id: s?.project_id ?? null }] };
     }
+    // ①a 父 chat_sessions 行的锁（评审 261226-06）：锁顺序 = chat_sessions → runs → run_queue
+    // （与 `stopSession` 的 `fetchSession FOR UPDATE` → `UPDATE runs` 同向）
+    if (sql.includes('SELECT id FROM chat_sessions WHERE id = $1 FOR SHARE')) {
+      const s = this.sessions.find((x) => x.id === params[0]);
+      return { rows: s ? [{ id: s.id }] : [] };
+    }
     // ①b 父 runs 行的锁（评审 261226-05 ⑤）：与 `finishRun` 同向的锁顺序（runs → run_queue）
     if (sql.includes('SELECT id FROM runs WHERE id = $1 FOR SHARE')) {
       const run = this.runs.find((r) => r.id === params[0]);
@@ -326,6 +332,14 @@ test('T9 父租约就是派生资格：缺 X-Claim-Token ⇒ 400；token 不符�
   assert.ok(lockRunsSql, '父 `runs` 行必须先被锁（锁顺序与 finishRun 同向，避开死锁）');
   assert.ok(expired.sqlLog.indexOf(lockRunsSql) < expired.sqlLog.indexOf(claimSql),
     '`runs` 的锁要在 `run_queue` 的锁**之前**（与 finishRun 的 runs FOR UPDATE → run_queue FOR UPDATE 同向）');
+  // 评审 261226-06：还差第一把锁——父 `chat_sessions` 行。`stopSession` 是「先父会话 FOR UPDATE，
+  // 再 UPDATE runs」；这里若先锁 `runs` 再让插入的 `parent_session_id` 外键去锁父会话行，
+  // 就构成 `runs → chat_sessions` 对 `chat_sessions → runs` 的等待环。三把锁必须同向：
+  // chat_sessions → runs → run_queue。
+  const lockSessionSql = expired.sqlLog.find((q) => q.includes('SELECT id FROM chat_sessions WHERE id = $1 FOR SHARE'));
+  assert.ok(lockSessionSql, '父 `chat_sessions` 行也必须先被锁（与 stopSession 的 fetchSession FOR UPDATE 同向）');
+  assert.ok(expired.sqlLog.indexOf(lockSessionSql) < expired.sqlLog.indexOf(lockRunsSql),
+    '`chat_sessions` 的锁要在 `runs` 的锁**之前**（与 stopSession 的 chat_sessions → runs 同向）');
 });
 
 test('T9b 重放的归属核对：uuid 撞别人的行 ⇒ 409，且**不**回读 run/queue（不把别人 run 的 token 交出去）', async () => {
