@@ -109,7 +109,12 @@ function paneEls(wrapper: Awaited<ReturnType<typeof mountPanel>>) {
   return { root, kids, head: kids[0], list, stack, tree: stack.lastElementChild as HTMLElement };
 }
 
-describe('SidebarPanel · 三段布局（issue #92）', () => {
+// ⚠ 超时口径（#830 既有裁定，见 `router.spec.ts:5-15`）：本文件首条用例付 SidebarPanel 整棵子树的
+// 冷启动（实测单跑 2.4s、全量串行 3.3s），机器被抢 CPU 时翻到 5.2s 撞 vitest 默认 **5s** ⇒
+// `Test timed out in 5000ms` 假红（#1242 取证：36 忙等满载下实测 5221ms，断言当时并未失败）。
+// ⇒ 只给这一处显式 `{ timeout: 20_000 }`；**不许**搬到轻用例上，也**不许**改 `vite.config.ts`
+// 的全局 `testTimeout` 绕过（#830 明确否掉：那会把真卡死的诊断时间一并拉长）。
+describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () => {
   it('根元素为 flex-col 容器：h-full + min-h-0，三段按 固定头→列表→底部栈 顺序排列', async () => {
     const wrapper = await mountPanel({
       dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],

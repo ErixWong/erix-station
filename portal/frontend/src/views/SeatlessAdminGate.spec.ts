@@ -106,7 +106,17 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-describe('#332 用户面无工位账号：就地登出、工作台整棵子树不挂载（§二.2 零空请求）', () => {
+// #1242：本 describe 下用例经 `mountAppAt` 挂**整个 App**；有工位的那两条会渲染侧栏整棵子树
+// （真路由 + 真守卫 + 真组件树，实测冷启动 ~3.4s），吃 vitest 默认 5000ms 墙钟预算；机器满载抢 CPU
+// 时这套跑不完 5 秒 ⇒ 判 `Test timed out`，但真判据（数三趟各 ≥1 条）当时并未失败 ⇒ 假红。
+// 故在此**单独**抬这一处的墙钟预算。
+// 边界（#830 既有裁定，见 `router.spec.ts:5-15`）：① 不在 vite.config.ts 动全局 testTimeout（会遮掉别的文件真挂死）；② 不改回 vi.waitFor
+// 墙钟轮询（#473 family B 已裁定订阅式取代轮询，本单只动"给多少预算"不动"等到什么算成"）；
+// ③ 不动 isolate/pool/environment 全局池化；④ 不预防性改别的 mount(App) spec（只抬实测撞过线的）。
+describe(
+  '#332 用户面无工位账号：就地登出、工作台整棵子树不挂载（§二.2 零空请求）',
+  { timeout: 20_000 },
+  () => {
   it('用户面访问 / ⇒ 登出到 /login，工作台标记不存在，三趟各 0 条', async () => {
     const { wrapper, urls, landed } = await mountAppAt('/', SEATLESS_ADMIN);
     expect(await landed).toBe('/login');
