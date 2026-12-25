@@ -21,7 +21,7 @@ import { provisionFdePreviewPorts } from './portalloc.js';
 import { allocSeq } from './seq.js';
 import { broadcastRevoke, drainQueueAfterRun, runEndPartialKeys, retirePartialBuffer } from './internal.js';
 // issue #676：bind mount 表（含宿主子目录 / 容器目标）的单一真值——不再在本文件拄一遍。
-import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE } from '../shared/jail-mounts.js';
+import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE, HOST_CA_DEST } from '../shared/jail-mounts.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
 import { revokeFdeLlmConfigTx, syncFdeLlmBindingOnOnboard } from './llm.js';
 import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential, assertNotLastActiveAdminOnDeactivate } from './git-credential.js';
@@ -693,6 +693,10 @@ function parseReasonDest(reason) {
   // `ro`/`rw`（`bind mode must be "rw" or empty` 这条 reason 自己就说明了），所以这里也照闭集收窄。
   const m2 = /^bind mode must be "[^"]*" or empty: \/[^:]+:(\/[^:]+)(?::(?:ro|rw))?$/.exec(reason);
   if (m2) return m2[1];
+  // #1253：旧 proxy 不认识全局宿主源（宿主 CA 库不在用户空间下）⇒ 走的是源越界那条 reason，
+  // 里面没有 dest。**只有源恰为宿主 CA 库时才认成 `/run/station/ca`**（其它越界源是真问题，不是镜像旧了）。
+  const m3 = /^bind source not under this FDE's user space: (\S+)$/.exec(reason);
+  if (m3) return path.resolve(m3[1]) === HOST_CA_SOURCE ? HOST_CA_DEST : null;
   return null;
 }
 

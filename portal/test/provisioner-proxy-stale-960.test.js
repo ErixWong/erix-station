@@ -135,6 +135,20 @@ test('#960b-A2: 只认 `JAIL_MOUNTS` 里的固定容器目标（用户写错的�
   assert.equal(detectStaleProxyMount({ error: 'create_policy_denied', reasons: [42, null] }), null);
 });
 
+test('#960b-A4: 旧 proxy 不认宿主 CA 全局源（#1253）⇒ 认出 mount=/run/station/ca，其它越界源不认', () => {
+  // 旧 proxy 的原文：`bind source not under this FDE's user space: <src>`（没有 dest 字段）。
+  const out = detectStaleProxyMount({
+    error: 'create_policy_denied',
+    reasons: ['bind source not under this FDE\'s user space: /etc/ssl/certs'],
+  });
+  assert.deepEqual(out, { dest: '/run/station/ca' }, '宿主 CA 源被旧 proxy 拒 ⇒ 应认成 proxy 镜像旧了');
+  // 别的越界源不是版本问题 ⇒ 不得冒充镜像旧了
+  assert.equal(detectStaleProxyMount({
+    error: 'create_policy_denied',
+    reasons: ['bind source not under this FDE\'s user space: /etc/ssl/private'],
+  }), null);
+});
+
 test('#960b-A3: 前缀碰撞不算（`/run/erix/skills-extra` 不是 `/run/erix/skills`）', () => {
   // 评审 `cp-2611300653-xz8wnu` 必修：子串匹配会把带后缀的目的地误认成固定目标。
   // 这与 #951 端口主机名的前缀碰撞是同一类错误（`alice-p` vs `alice`），判据必须**精确相等**。
