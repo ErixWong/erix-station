@@ -230,7 +230,7 @@ export async function fetchSession(
     ? `,\n            (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count`
     : '';
   const res = await pool.query(
-    `SELECT s.id, s.user_id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.status, s.last_seq, s.origin${countCol}
+    `SELECT s.id, s.user_id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.status, s.last_seq, s.origin, s.kind, s.parent_session_id, s.parent_run_id${countCol}
        FROM chat_sessions s
       WHERE s.id = $1${lock}`,
     [sessionId],
@@ -280,13 +280,30 @@ function escapeLikePattern(value) {
  * 会话列表的筛选谓词（`listSessions` 游标式 / `listSessionsPaged` 页码式 **共用**）。
  * 返回 `{ where, params }`：`userId` 先占 `$1`，其余条件按序往后接。
  */
-function sessionListFilters({ userId, projectId, cwd, includeArchived = false, q = null, excludeMacro = false }) {
+function sessionListFilters({ userId, projectId, cwd, includeArchived = false, q = null, excludeMacro = false, kind = null }) {
   const params = [userId];
   let where = includeArchived === true ? `user_id = $1` : `user_id = $1 AND status = 'active'`;
   if (excludeMacro === true) {
     // issue #1240：用户面撤掉「自动化」分组（#1043）后宏会话在前端滤会让页码式每页不足 10、total 偏大
     // ⇒ 过滤与 COUNT 同口径下沉到 SQL。NULL origin（旧行）视同非宏（`COALESCE` 缺失时 NOT LIKE 得 NULL 会误排）。
     where += ` AND (s.origin IS NULL OR s.origin NOT LIKE 'macro:%')`;
+  }
+  // issue #1288：会话判别式。默认（未传）**不列子 agent 会话**——侧栏列的是人机对话，而子会话是
+  // 一次工具调用的产物（默认列出来会把侧栏变成子 run 列表）。**等值 `kind = 'main'`** 而不是
+  // `kind <> 'subagent'`：值域封闭在迁移 0070 的 CHECK 里，将来再加第三种 kind 时，默认面
+  // 不会静默把它放进来（那种漂移在列表上看不见）。
+  // ⚠ NULL 不会漏：`kind` 是 `NOT NULL DEFAULT 'main'`（迁移 0070）⇒ 存量行已被 DEFAULT 覆盖，无 NULL 形态。
+  if (kind === null || kind === undefined || kind === '') {
+    where += ` AND s.kind = 'main'`;
+  } else if (kind === 'main' || kind === 'subagent') {
+    params.push(kind);
+    where += ` AND s.kind = $${params.length}`;
+  } else {
+    // 非法值是「拼错了」而不是「不加过滤」：静默丢掉会让调用方以为自己要到了那一类。
+    throw new SessionError('validation_failed', `kind 必须是 'main' 或 'subagent'`, {
+      en: 'kind must be `main` or `subagent`',
+      details: { field: 'kind' },
+    });
   }
   if (projectId) {
     params.push(projectId);
@@ -313,7 +330,7 @@ function sessionListFilters({ userId, projectId, cwd, includeArchived = false, q
 }
 
 /** 会话列表 SELECT 的列与 FROM（游标式与页码式共用一份，避免两处列清单漂）。 */
-const SESSION_LIST_SELECT = `SELECT s.id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.last_seq, s.origin, s.created_at, s.updated_at,
+const SESSION_LIST_SELECT = `SELECT s.id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.last_seq, s.origin, s.kind, s.parent_session_id, s.parent_run_id, s.created_at, s.updated_at,
             (SELECT r.id FROM runs r WHERE r.session_id = s.id AND r.status IN ${ACTIVE_RUN_STATES} ORDER BY r.queued_at DESC LIMIT 1) AS active_run_id,
             -- issue #197：每会话消息数（侧栏列表展示）。口径与头部状态行同源（StreamPanel sessionStats ←
             -- getSession DTO 的 messages 长度）：= 该会话在 messages 表的全部行数，含 synthetic、
@@ -327,6 +344,12 @@ const SESSION_LIST_SELECT = `SELECT s.id, s.project_id, s.cwd, s.title, s.title_
 function mapSessionListRow(r) {
   return {
     ...rowToSession(r),
+    // issue #1288：判别式与父指针。列表默认只出 `main`（过滤在 `sessionListFilters`），所以
+    // `kind='subagent'` 只会在调用方显式 `?kind=subagent` 时出现。
+    // fake pool / 旧查询缺列 ⇒ `null`（不是 'main'：把「没查到」坐实成「主会话」就是谎）。
+    kind: r.kind ?? null,
+    parent_session_id: r.parent_session_id ?? null,
+    parent_run_id: r.parent_run_id ?? null,
     active_run_id: r.active_run_id ?? null,
     message_count: Number(r.message_count), // 与头部状态行同源口径（见上方 SQL 注释）
   };
@@ -349,10 +372,10 @@ function mapSessionListRow(r) {
  *   `listSessionsPaged`；管理台 `GET /api/admin/fdes/:fdeName/sessions` 恒页码式（走 `listSessionsPaged`）。
  */
 export async function listSessions(
-  pool, { userId, projectId, cwd, cursor, limit = 20, includeArchived = false, q = null, excludeMacro = false },
+  pool, { userId, projectId, cwd, cursor, limit = 20, includeArchived = false, q = null, excludeMacro = false, kind = null },
 ) {
   const n = Math.min(Math.max(Number(limit) || 20, 1), 100);
-  const { where: baseWhere, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q, excludeMacro });
+  const { where: baseWhere, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q, excludeMacro, kind });
   let where = baseWhere;
   if (cursor) {
     const boundary = decodeSessionCursor(cursor);
@@ -385,11 +408,11 @@ export async function listSessions(
  * `items` + 真实元数据。筛选 `cwd` / `q` / `include_archived` 全部保留。
  */
 export async function listSessionsPaged(
-  pool, { userId, projectId, cwd, includeArchived = false, q = null, excludeMacro = false, page, page_size },
+  pool, { userId, projectId, cwd, includeArchived = false, q = null, excludeMacro = false, kind = null, page, page_size },
 ) {
   const safePage = parsePageNumber(page);
   const safePageSize = parsePageSize(page_size);
-  const { where, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q, excludeMacro });
+  const { where, params } = sessionListFilters({ userId, projectId, cwd, includeArchived, q, excludeMacro, kind });
   const countRes = await pool.query(
     `SELECT COUNT(*)::int AS total\n       FROM chat_sessions s\n      WHERE ${where}`,
     [...params],
@@ -660,6 +683,11 @@ export async function getSession(
   return {
     session: {
       ...rowToSession(s),
+      // issue #1288：子 agent 会话走同一个视图，零特判——但读侧要能看出它是子（UI 下一单要用）。
+      // 列由 `fetchSession` 的 SELECT 带出；缺列 ⇒ null（不是 'main'）。
+      kind: s.kind ?? null,
+      parent_session_id: s.parent_session_id ?? null,
+      parent_run_id: s.parent_run_id ?? null,
       active_run_id: active.rows[0]?.id ?? null,
       // issue #197：会话消息总数（前端头部状态行的权威源）。口径与列表 API 的 message_count 同源
       // （fetchSession 内嵌相关子查询：messages 全量行数、含 synthetic、不受下方 limit 分页窗口影响）。

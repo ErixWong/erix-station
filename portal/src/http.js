@@ -4293,6 +4293,10 @@ async function handleListSessions(req, res, ctx) {
     cwd: url.searchParams.get('cwd') || undefined,
     // issue #1240：#1043 撤掉「自动化」分组后的宏会话过滤下沉到服务端（COUNT 同步滤）；不带 ⇒ 行为不变。
     excludeMacro: url.searchParams.get('exclude_macro') === '1',
+    // issue #1288：子 agent 会话默认不列（`kind` 未传 ⇒ `sessionListFilters` 锁 `kind = 'main'`）。
+    // 形状不在这里判：判据只有一份（`sessions.js`，那里才带得出 `details.field='kind'`），
+    // 重一遍就是两把尺（同本文件 `requireDelegateRunId` 的口径）。
+    kind: url.searchParams.get('kind') || undefined,
   };
   // issue #1240（§1.3 页码式）：带 `page` ⇒ 页码式（复用 listSessionsPaged）；不带 ⇒ 旧游标形状
   // `{ items, next_cursor }` 逐字节不变（不打断现有调用方）。
@@ -7560,6 +7564,22 @@ async function handleInternal(req, res, ctx, url) {
     // issue #289：把 serve 进程的 llmGateway 单例透传给心跳对账；必须传 ctx.llmGateway 本身，
     // 不可在此现造 client——llm.js 的映射 TTL 缓存按 client 对象身份分槽，现造 ⇒ 每次心跳多打一次 GET /model/info。
     const result = await internal.heartbeat(ctx.pool, { container, user, body, llmGateway: ctx.llmGateway, log: ctx.log });
+    return sendJson(res, 200, result);
+  }
+
+  // 子 agent 会话（issue #1288，docs/design/subagent-sessions.md §5）：worker 经 agentd 为 `delegate` 的
+  // 一个子 run 领本站身份（子会话 + 子 run + **已认领**的队列行，三条 INSERT 同事务）。
+  // 容器 token 已在 `handleInternal` 开头统一验过；**父 run 的 `X-Claim-Token` 才是派生资格**（fence：
+  // 终态的父会释放 claim_token ⇒ 自动 409 `lease_lost`），而这两个凭证都在 agentd 手里
+  // （worker 只有 run_id/session_id，见 runner-integration.md §9）。返回体里的 `claim_token` 是**子**的，
+  // worker 拿它去 `makeStore(子会话 id, { runId: 子 runId, … })` 做后续写的 fencing。
+  if (pathname === '/api/internal/subagent-sessions') {
+    if (req.method !== 'POST') throw methodNotAllowed();
+    requireJson(req);
+    const body = await readJsonBody(req);
+    const result = await internal.createSubagentSession(ctx.pool, {
+      container, user, body, claimToken: claimTokenHeader(req), log: ctx.log,
+    });
     return sendJson(res, 200, result);
   }
 

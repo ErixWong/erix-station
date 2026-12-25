@@ -2884,3 +2884,165 @@ export function startReaperLoop(pool, {
     failure,
   };
 }
+
+// ---------------------------------------------------------------------------
+// 子 agent 会话（issue #1288，docs/design/subagent-sessions.md §5）
+//   `POST /api/internal/subagent-sessions`：把 `delegate` 的一个子 run 落成本站的真身份——
+//   一行 `chat_sessions`（kind='subagent'）+ 一行 `runs`（trigger_kind='subagent', status='running'）
+//   + 一行**已经 claimed** 的 `run_queue`（子自己的 claim_token / lease_until）。
+//   三条 INSERT 必须同事务：中途失败留下「有会话没有 run」或「有 run 没有租约」，两者都不是
+//   能被收敛的形状（前者子写不进 transcript，后者子过不了自己的 fencing）。
+// ---------------------------------------------------------------------------
+
+/** 子 run id 的形状（上游 `delegate` 库生成 `sub-<uuid>`）。正本是 `delegation.js` 的 `CHILD_RUN_ID_RE`（读侧），
+ *  这里多一个**捕获组**是因为要把中间那段取出去当 `chat_sessions` 主键用（共享常量会要么多一个捕获组、
+ *  要么少一个，两者都是一颗等待被踩的雷）。这条串要被剥掉前缀当作 `chat_sessions` **主键**用，
+ *  所以形状必须在这里判死：形状错 ⇒ Postgres 报 22P02（`invalid_text_representation`）⇒ 症状是一条 500，
+ *  而契约要的是 400 `validation_failed` + `details.field`。 */
+const SUBAGENT_CHILD_RUN_ID_RE = /^sub-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+const UUID_TEXT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function requireUuid(value, field) {
+  const v = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!UUID_TEXT_RE.test(v)) {
+    throw new InternalError(400, 'validation_failed', `${field} 必须是 uuid`, { details: { field }, en: `${field} must be a uuid` });
+  }
+  return v;
+}
+
+/**
+ * 建子会话 + 子 run + 已认领的队列行，并回三元组（worker 拿它去 `makeStore(子会话 id, …)`）。
+ *
+ * 幂等判据是 `child_run_id`，而保证来自**身份模型**不是「先查再插」的竞态：子会话主键就是
+ * `sub-<uuid>` 剥掉前缀的那个 uuid，所以重入必然撞主键 ⇒ `ON CONFLICT DO NOTHING` + 回读既有那一套。
+ * ⚠ 重入**必须回同一个 `claim_token`**：另发一个会把还在跑的那个写者的租约从脚下抽掉
+ * （它的下一次 `appendRound` 直接 409 `lease_lost`，而那个子 run 明明活着）。
+ *
+ * 父身份三道门：`fetchRun`（404 `run_not_found` / 403 `run_ownership_mismatch`）+ 父 run 必须属于
+ * 那个父会话 + 父租约必须有效（`assertClaimToken`，409 `lease_lost`）。第三道就是 fence：
+ * 终态的父会释放 claim_token（`claim_token` 被清 ⇒ 比对必失败），所以「已经跑完的父又生了个子」
+ * 这一类不需要额外判据，父的租约本身就是资格凭证。⚠ 调用方是 agentd，容器 token 与父的
+ * `X-Claim-Token` 都在它手里（worker 只有 run_id/session_id，见 runner-integration.md §9）。
+ *
+ * `max_attempts = 1`（设计 §5）：子的认领由本端点发出，本站没有任何路径会把这个子当普通 run 再跑一遍
+ * （它的输入在引擎名册里，不是一条本站消息）。所以「回队列」等于把一个搁浅的子当成没有用户输入的
+ * 普通 run 塞回容器；`attempts = 1 = max_attempts` 让租约过期走 reaper 的耗尽分支，收敛成
+ * `failed` + `error.code='max_attempts_exceeded'`——一个说真话的终态，而不是僵尸 run。
+ *
+ * @returns {Promise<{session_id: string, run_id: string, claim_token: string, lease_until: any, replayed: boolean}>}
+ */
+export async function createSubagentSession(pool, { container, user, body = {}, claimToken, log = console } = {}) {
+  const parentSessionId = requireUuid(body.parent_session_id, 'parent_session_id');
+  const parentRunId = requireUuid(body.parent_run_id, 'parent_run_id');
+  const childRunId = typeof body.child_run_id === 'string' ? body.child_run_id.trim().toLowerCase() : '';
+  const childMatch = SUBAGENT_CHILD_RUN_ID_RE.exec(childRunId);
+  if (!childMatch) {
+    throw new InternalError(400, 'validation_failed', 'child_run_id 必须是 `sub-<uuid>`（引擎生成的子 run 身份）', {
+      details: { field: 'child_run_id' },
+      en: 'child_run_id must be `sub-<uuid>` (the engine-generated child run identity)',
+    });
+  }
+  const childSessionId = childMatch[1];
+
+  const parentRun = await fetchRun(pool, parentRunId, user.id);
+  if (parentRun.session_id !== parentSessionId) {
+    throw new InternalError(400, 'validation_failed', 'parent_run_id 不属于 parent_session_id', {
+      details: { field: 'parent_run_id', parent_run_id: parentRunId, parent_session_id: parentSessionId },
+      en: 'parent_run_id does not belong to parent_session_id',
+    });
+  }
+  const token = typeof claimToken === 'string' ? claimToken.trim() : '';
+  if (token === '') {
+    throw new InternalError(400, 'validation_failed', 'X-Claim-Token 必填（父 run 的租约凭证 = 派生子的资格）', {
+      details: { field: 'claim_token' },
+      en: 'X-Claim-Token is required (the parent run lease credential is what authorizes spawning)',
+    });
+  }
+  await assertClaimToken(pool, parentRunId, token);
+
+  // 继承源：子的 user_id / project_id / cwd 逐字取自父会话（子的文件、笔记作用域、工作目录本来就是父那套，
+  // `cwdFor` 一直这么解析 ⇒ 继承 cwd 是对现实的描述，也让会话视图自己的 cwd 校验在子会话上仍有意义）。
+  const parentSession = await pool.query(
+    `SELECT id, user_id, project_id, cwd FROM chat_sessions WHERE id = $1`,
+    [parentSessionId],
+  );
+  const ps = parentSession.rows?.[0];
+  if (!ps) throw new InternalError(404, 'session_not_found', 'session not found');
+
+  const client = await pool.connect();
+  // `committed` 不是装饰：已提交的连接上再 ROLLBACK，Postgres 会回一条「there is no transaction in
+  // progress」的警告，而事务日志会被记成 BEGIN/COMMIT/ROLLBACK 的假乱序。有了它，
+  // 「COMMIT 之后才判定失败」的那一支（重放但 run 行不在）可以就地抛错，不必把状态绕到函数末尾。
+  let committed = false;
+  try {
+    await client.query('BEGIN');
+
+    const inserted = await client.query(
+      `INSERT INTO chat_sessions (id, user_id, project_id, cwd, title, kind, parent_session_id, parent_run_id)
+       VALUES ($1, $2, $3, $4, '', 'subagent', $5, $6)
+       ON CONFLICT (id) DO NOTHING
+       RETURNING id`,
+      [childSessionId, ps.user_id, ps.project_id ?? null, ps.cwd ?? null, parentSessionId, parentRunId],
+    );
+    if (!inserted.rows?.[0]) {
+      // 重入（同一个 child_run_id 再要一次身份）：回读既有那一套，**含同一个 claim_token**。
+      const existing = await client.query(
+        `SELECT r.id AS run_id, q.claim_token, q.lease_until
+           FROM runs r JOIN run_queue q ON q.run_id = r.id
+          WHERE r.session_id = $1
+          ORDER BY q.created_at
+          LIMIT 1`,
+        [childSessionId],
+      );
+      const row = existing.rows?.[0];
+      await client.query('COMMIT');
+      committed = true;
+      if (!row) {
+        // 会话行在而 run/queue 不在：只有「有人手工删过 run 行」能走到这里。不猜、不补建
+        // （补建会让两个 run 共用一个会话，而 `runs_one_active_per_session` 只允许一个活跃 run）。
+        throw new InternalError(409, 'subagent_session_conflict',
+          '子会话已存在但没有 run 行（历史数据被手工改动过），无法幂等重放', {
+          details: { session_id: childSessionId },
+          en: 'subagent session exists without a run row; cannot replay idempotently',
+        });
+      }
+      log?.log?.(`[internal] subagent session replayed: session=${childSessionId} run=${row.run_id} parent_run=${parentRunId}`);
+      return { session_id: childSessionId, run_id: row.run_id, claim_token: row.claim_token, lease_until: row.lease_until, replayed: true };
+    }
+
+    const runId = crypto.randomUUID();
+    const childClaimToken = crypto.randomBytes(24).toString('base64url');
+    await client.query(
+      `INSERT INTO runs (id, session_id, status, trigger_kind, started_at)
+       VALUES ($1, $2, 'running', 'subagent', now())`,
+      [runId, childSessionId],
+    );
+    const queued = await client.query(
+      `INSERT INTO run_queue (run_id, container_id, owner_container_id, claim_token, status,
+                              attempts, max_attempts, claimed_at, lease_until)
+       VALUES ($1, $2, $2, $3, 'claimed', 1, 1, now(), now() + interval '${LEASE_SECONDS} seconds')
+       RETURNING claim_token, lease_until`,
+      [runId, container.id, childClaimToken],
+    );
+    await client.query('COMMIT');
+    committed = true;
+    const issued = queued.rows?.[0];
+    log?.log?.(`[internal] subagent session created: session=${childSessionId} run=${runId} parent_run=${parentRunId} container=${container.id}`);
+    return {
+      session_id: childSessionId,
+      run_id: runId,
+      claim_token: issued?.claim_token ?? childClaimToken,
+      lease_until: issued?.lease_until ?? null,
+      replayed: false,
+    };
+  } catch (err) {
+    if (!committed) {
+      try {
+        await client.query('ROLLBACK');
+      } catch { /* 连接已断：回滚由 Postgres 兜，这里不得盖掉原始错误 */ }
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}

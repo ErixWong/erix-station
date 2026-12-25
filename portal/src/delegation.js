@@ -57,7 +57,10 @@ export class DelegationError extends Error {
  * `decodeUuid` 归一化（UUID 大小写等价，而名册目录名是引擎写的小写值，用大写串去拼目录会恒 miss）。
  */
 export const PARENT_RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** 子 run id：引擎 `createDelegateTool` 用 `randomUUID` 生成并加 `sub-` 前缀（`tool.js`），故形状封闭。 */
+/** 子 run id：引擎 `createDelegateTool` 用 `randomUUID` 生成并加 `sub-` 前缀（`tool.js`），故形状封闭。
+ *  这一条是**正本**；写侧 `internal.js` 的 `SUBAGENT_CHILD_RUN_ID_RE` 是它的副本加一个**捕获组**
+ *  （要从中间取出去前缀的 uuid，而捕获组会改变 `exec` 的结果形状），两边形状漂移由
+ *  `internal-subagent-sessions.test.js` T4/T5 与 `delegation.test.js` A2 一起钉住。 */
 export const CHILD_RUN_ID_RE = /^sub-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** 账本大小上限（设计 §5.1「超过 8MB 直接 413 并提示」，与 `session-partial-output` 的成本口径同族）。 */
@@ -518,6 +521,31 @@ function countLiveChildren(roster, parentRunStatus) {
 }
 
 /**
+ * 子 run id → 子会话 id 的映射（issue #1288，设计 §9）。
+ *
+ * **一次查询按父 run 取全部**，不是每条一次——这条与 #593 的「`activity` 只为本页读账本」是同一类
+ * 成本红线：名册面板一页最多 100 条，按条查会把一个只读面板打成 101 条 SQL。
+ * 靠的是迁移 0070 的 `chat_sessions.parent_run_id`（就是为这一跳建的）。
+ *
+ * 为什么在库里把映射搭好而不是现算：`sub-` 剥前缀只是**候选主键**；真正说「这个子有会话」的是
+ * `chat_sessions` 那一行。本单之前出生的子没有那一行 ⇒ 映射里没有它（呷 `null`，而不是编一个 uuid）。
+ */
+async function childSessionIdByChildRunId(pool, parentRunId) {
+  const map = new Map();
+  if (!pool) return map;
+  const res = await pool.query(
+    `SELECT id FROM chat_sessions WHERE kind = 'subagent' AND parent_run_id = $1`,
+    [parentRunId],
+  );
+  for (const row of res.rows ?? []) {
+    const id = typeof row.id === 'string' ? row.id.toLowerCase() : row.id;
+    if (typeof id !== 'string' || id === '') continue;
+    map.set(`sub-${id}`, id); // 名册身份带 `sub-`，会话主键不带（设计 §3）
+  }
+  return map;
+}
+
+/**
  * `GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1]` —— 某个父 run 的子 run 名册。
  *
  * 名册目录不存在 ⇒ `{ items: [], skipped: 0 }`（**不是 404**：还没派过子 run 是正常态，
@@ -562,6 +590,8 @@ export async function listDelegates({
 
   // 先把名册扫完、排好序（序列只看 createdAt，与 activity 无关）—— `total` 要的是**全部**子 run 数，
   // 不拿本页条数当分母；`activity` 的账本读则只为本页那几条做（成本红线）。
+  // issue #1288：子会话映射整页**一次**查询（不是每条一次）；零子 run 的会话在上面 ENOENT 分支已返回，走不到这里。
+  const sessionIds = await childSessionIdByChildRunId(pool, scope.parentRunId);
   const roster = [];
   let skipped = 0;
   for (const name of names) {
@@ -600,6 +630,9 @@ export async function listDelegates({
     const file = transcriptPath({ ...scope, childRunId });
     // 成本红线：填这个字段只许 `existsSync`，**不许**为了它读文件内容（判据 10）。
     const item = rosterItem(record, childRunId, fsImpl.existsSync(file) === true);
+    // issue #1288：子会话 id（这个子有 `chat_sessions` 行时）；旧子为 `null`——不是错误，也不是过滤条件：
+    // 这些条目照旧出现在名册里，只是还没有可跳过去的会话。
+    item.sessionId = sessionIds.get(childRunId) ?? null;
     roster.push({ item, state: record.state });
   }
 
@@ -717,5 +750,21 @@ export async function getDelegateTranscript({
     };
   });
 
-  return { childRunId, state, messages, truncated: totalTurns > tail, totalTurns };
+  // issue #1288：子会话 id——`child_run_id` 剥 `sub-` 只是候选主键，**必须现查 DB 坐实**，而且按
+  // `parent_run_id` 验归届（拿另一个父 run 的子 id 过来，不能报成这个父的子）。
+  // 查不到 ⇒ `null` = 本单之前出生的子（它的账本仍是文件，本端点照旧读得到）。
+  const derivedSessionId = childRunId.slice('sub-'.length).toLowerCase();
+  const sessionRow = await pool.query(
+    `SELECT id FROM chat_sessions WHERE id = $1 AND kind = 'subagent' AND parent_run_id = $2`,
+    [derivedSessionId, scope.parentRunId],
+  );
+
+  return {
+    childRunId,
+    sessionId: sessionRow.rows?.[0]?.id ?? null,
+    state,
+    messages,
+    truncated: totalTurns > tail,
+    totalTurns,
+  };
 }

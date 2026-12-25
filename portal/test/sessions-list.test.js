@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  listSessions, encodeSessionCursor, decodeSessionCursor,
+  listSessions, listSessionsPaged, encodeSessionCursor, decodeSessionCursor,
   SessionError,
 } from '../src/sessions.js';
 import { createServer } from '../src/http.js';
@@ -26,11 +26,11 @@ const HTTP_USER = {
 const TOKEN = 'tok-sessions-list-test';
 
 /** 造一行会话（updated_at 可传 ISO 字符串，fake pool 内转 Date 比较；message_count 为 #197 列表内嵌子查询列）。 */
-function row(id, { title = `会话 ${id}`, cwd = '~/projects/a', updated_at = T0, status = 'active', active_run_id = null, message_count = 0, origin = 'human' } = {}) {
+function row(id, { title = `会话 ${id}`, cwd = '~/projects/a', updated_at = T0, status = 'active', active_run_id = null, message_count = 0, origin = 'human', kind = 'main', parent_session_id = null, parent_run_id = null } = {}) {
   return {
     id, user_id: UID, project_id: null, cwd, title, title_source: 'auto', model: null,
     status, last_seq: 0, created_at: updated_at, updated_at,
-    active_run_id, message_count, origin,
+    active_run_id, message_count, origin, kind, parent_session_id, parent_run_id,
   };
 }
 
@@ -59,6 +59,13 @@ class ListPool extends FakePool {
     if (/s\.origin NOT LIKE 'macro:%'/.test(sql)) {
       out = out.filter((r) => !String(r.origin ?? '').startsWith('macro:'));
     }
+    // issue #1288：kind 谓词两种形态都要认——默认是写死的字面量 `'main'`，显式传值走占位符。
+    // 只认 SQL 不认参数：否则「默认不列子会话」那条判据会因为假池默许而假绿。
+    if (/AND s\.kind = 'main'/.test(sql)) {
+      out = out.filter((r) => (r.kind ?? 'main') === 'main');
+    }
+    const kindIdx = pick(/AND s\.kind = \$(\d+)/);
+    if (kindIdx) out = out.filter((r) => (r.kind ?? 'main') === params[kindIdx - 1]);
     const cur = /\(\$(\d+), \$(\d+)\)/.exec(sql); // 复合游标行值比较（唯一成对占位处）
     if (cur) {
       const [u, i] = [params[Number(cur[1]) - 1], params[Number(cur[2]) - 1]];
@@ -428,4 +435,117 @@ test('listSessions（游标式）：origin IS NULL 的旧行在 excludeMacro=tru
   assert.ok(ids.includes('11111111-1111-4111-8111-000000000001'), 'origin=null 的旧行保留');
   assert.ok(ids.includes('33333333-3333-4333-8333-000000000003'), 'human 保留');
   assert.equal(ids.includes('22222222-2222-4222-8222-000000000002'), false, '宏会话滤掉');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1288：会话判别式 `kind`（主会话 / 子 agent 会话）
+//   判据三格：① 默认面**不列**子会话（谓词写死 `= 'main'`，不是 `<> 'subagent'`）；
+//   ② 显式 `kind` 走占位符且页码式的 `total` 与主查询同口径；③ 非法值是 400，不是「没过滤」。
+// ---------------------------------------------------------------------------
+
+const MAIN_A = '11111111-1111-4111-8111-0000000000a1';
+const MAIN_B = '11111111-1111-4111-8111-0000000000a2';
+const CHILD_S1 = '22222222-2222-4222-8222-0000000000c1';
+const CHILD_S2 = '22222222-2222-4222-8222-0000000000c2';
+
+function kindRows() {
+  return [
+    row(MAIN_A, { updated_at: '2026-09-26T06:00:00.000Z' }),
+    row(CHILD_S1, {
+      kind: 'subagent', parent_session_id: MAIN_A, parent_run_id: '99999999-9999-4999-8999-999999999999',
+      updated_at: '2026-09-26T05:30:00.000Z',
+    }),
+    row(MAIN_B, { updated_at: '2026-09-26T05:00:00.000Z' }),
+    row(CHILD_S2, { kind: 'subagent', parent_session_id: MAIN_B, updated_at: '2026-09-26T04:00:00.000Z' }),
+  ];
+}
+
+test('listSessions 默认：SQL 锁 `s.kind = \'main\'`（不是 <> subagent），子会话不进侧栏', async () => {
+  const pool = new ListPool(kindRows());
+  const { items } = await listSessions(pool, { userId: UID });
+  assert.match(pool.queries[0].sql, /AND s\.kind = 'main'/,
+    "等值 'main'：将来加第三种 kind 时默认面不会静默把它放进来");
+  assert.deepEqual(items.map((i) => i.id), [MAIN_A, MAIN_B], '子会话默认不列');
+});
+
+test('listSessions?kind=subagent：走占位符、只出子会话，DTO 带 kind 与父指针', async () => {
+  const pool = new ListPool(kindRows());
+  const { items } = await listSessions(pool, { userId: UID, kind: 'subagent' });
+  assert.match(pool.queries[0].sql, /AND s\.kind = \$\d+/, '显式值必须参数化（不拼进 SQL）');
+  assert.deepEqual(items.map((i) => i.id), [CHILD_S1, CHILD_S2]);
+  assert.equal(items[0].kind, 'subagent');
+  assert.equal(items[0].parent_session_id, MAIN_A, '父会话 id 是「跳回父」那一跳的数据源');
+  assert.equal(items[0].parent_run_id, '99999999-9999-4999-8999-999999999999');
+  assert.equal(items[1].parent_run_id, null, '缺列/缺值出 null，不是编造');
+});
+
+test('listSessions kind=main 显式传 == 默认（同一谓词，不给「两个 main」留缝）', async () => {
+  const a = new ListPool(kindRows());
+  const b = new ListPool(kindRows());
+  const d1 = await listSessions(a, { userId: UID });
+  const d2 = await listSessions(b, { userId: UID, kind: 'main' });
+  assert.deepEqual(d2.items.map((i) => i.id), d1.items.map((i) => i.id));
+});
+
+test('listSessionsPaged：默认 total 同口径滤子会话；kind=subagent 时 total 只数子会话', async () => {
+  const p1 = new ListPool(kindRows());
+  const r1 = await listSessionsPaged(p1, { userId: UID, page: 1, page_size: 10 });
+  assert.match(p1.queries[0].sql, /^\s*SELECT COUNT\(\*\).*AND s\.kind = 'main'/s,
+    'COUNT 与主查询同 WHERE（否则 total 把子会话算进来 ⇒ 页码错位）');
+  assert.equal(r1.pagination.total, 2);
+  assert.deepEqual(r1.items.map((i) => i.id), [MAIN_A, MAIN_B]);
+
+  const p2 = new ListPool(kindRows());
+  const r2 = await listSessionsPaged(p2, { userId: UID, kind: 'subagent', page: 1, page_size: 10 });
+  assert.equal(r2.pagination.total, 2);
+  assert.deepEqual(r2.items.map((i) => i.kind), ['subagent', 'subagent']);
+});
+
+test('kind 非法 ⇒ 400 validation_failed（field=kind），不是「当作没传」——游标式与页码式同一把尺', async () => {
+  for (const bad of ['Subagent', 'MAIN', 'both', 'main ', 'x']) {
+    // 两个入口都是 **async 函数**：kind 谓词在函数体内 `throw` 会被包成 rejection ⇒ 必须 `rejects`。
+    // 拿 `assert.throws` 断异步是**假绿**（它当场返回成功，抛错还在后面排队）。
+    await assert.rejects(
+      () => listSessions(new ListPool(kindRows()), { userId: UID, kind: bad }),
+      (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'kind',
+      `游标式应拒绝：${JSON.stringify(bad)}`,
+    );
+    await assert.rejects(
+      () => listSessionsPaged(new ListPool(kindRows()), { userId: UID, kind: bad, page: 1 }),
+      (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'kind',
+      `页码式应拒绝：${JSON.stringify(bad)}`,
+    );
+  }
+  // 空串/未传 = 默认（地址栏留个空不该报错）——同理，`await` 才能拿到真实结局。
+  await listSessions(new ListPool(kindRows()), { userId: UID, kind: '' });
+  await listSessions(new ListPool(kindRows()), { userId: UID, kind: null });
+  await listSessionsPaged(new ListPool(kindRows()), { userId: UID, kind: '', page: 1 });
+});
+
+test('HTTP GET /api/sessions?kind=subagent：透传过滤；非法 kind ⇒ 400 且 details.field=kind', async () => {
+  const s = await startHttp(kindRows());
+  try {
+    const ok = await fetch(`${s.base}/api/sessions?kind=subagent`, { headers: { Cookie: s.cookieHeader } });
+    assert.equal(ok.status, 200);
+    const body = await ok.json();
+    assert.deepEqual(body.items.map((i) => i.id), [CHILD_S1, CHILD_S2]);
+    assert.equal(body.items[0].kind, 'subagent');
+
+    const def = await fetch(`${s.base}/api/sessions`, { headers: { Cookie: s.cookieHeader } });
+    const defBody = await def.json();
+    assert.deepEqual(defBody.items.map((i) => i.id), [MAIN_A, MAIN_B], '不带 kind ⇒ 侧栏只列主会话');
+
+    const paged = await fetch(`${s.base}/api/sessions?page=1&page_size=10&kind=subagent`, {
+      headers: { Cookie: s.cookieHeader },
+    });
+    assert.equal((await paged.json()).pagination.total, 2, '页码式同样透传');
+
+    for (const bad of ['bogus', 'Main']) {
+      const badRes = await fetch(`${s.base}/api/sessions?kind=${bad}`, { headers: { Cookie: s.cookieHeader } });
+      assert.equal(badRes.status, 400, `非法 kind 必须 400：${bad}`);
+      assert.deepEqual((await badRes.json()).error.details, { field: 'kind' });
+    }
+  } finally {
+    await s.close();
+  }
 });
