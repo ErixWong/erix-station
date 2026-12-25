@@ -266,11 +266,12 @@ export const AGENTS_MD_TEMPLATE_BODY = [
     '## git',
     '',
     '- clone 与 git 凭据：平台托管的主机由镜像级 credential helper 自动代答（`~/.git-credentials` 里看不到它，也别去改）；SSH key / 自配 token（如 GitHub PAT）由你自己配置，写 `~/.git-credentials` 即可（追加，别整文件重写）',
-    '- 平台不 clone、不下发 git 凭据，**也不替你提交**：首次运行时平台只会对还不是仓库的目录执行一次 `git init -b main`',
+    '- 平台不 clone、凭据由平台自动配置，**也不替你提交**：首次运行时平台只会对还不是仓库的目录执行一次 `git init -b main`',
     '- **收工即提交**：任务完成（含你新建/修改的文件，未跟踪的与改过的同样算没兜底）就 `git commit`，有远端就 `git push`。',
     '  别把改动留在工作区——工作台的状态灯靠这个判断，一直亮着就说明没收工',
     '- **一个应用里有多个仓库就逐个仓库分别提交**：父目录的仓库**不包含**子目录里的仓库，在父目录提交是白干的',
     '- 应用还没有远端 ⇒ 提醒用户自行配置（平台不代配）',
+    '- **只允许连接平台托管的 git host 与 GitHub**（GitHub 仅用于从外网下载代码）；其他 git 主机一律不允许',
     '',
     // GitHub 连通性（2026-10-24 真机：某工位 clone 六连败后靠 tarball 快照才拿到代码）。
     // 只写「症状 + 怎么自己找可用 IP + 兑底手段」，不把可用 IP 当清单拄进来（同上面不写端口号池的理由）。
@@ -352,11 +353,12 @@ export const AGENTS_MD_TEMPLATE_BODY_EN = [
   "## git",
   "",
   "- Cloning and git credentials: platform hosts are answered by the image-level credential helper (not in `~/.git-credentials`, don't change it); SSH keys / your own tokens (e.g. a GitHub PAT) are yours — append to `~/.git-credentials` (never rewrite it)",
-  "- The platform doesn't clone or hand out git credentials, **and doesn't commit for you**: the first run runs `git init -b main` once, only for an application that isn't a repo yet",
+  "- The platform doesn't clone; git credentials are configured automatically, **and it won't commit for you**: the first run runs `git init -b main` once, only for an application that isn't a repo yet",
   "- **Commit as soon as you are done**: when the task ends (created/modified files stay undelivered while untracked or dirty) run `git commit`, `git push` if there is a remote",
   "  Don't leave changes in the working tree — the workbench status light reads this; if it stays on you didn't wrap up",
   "- **Several repositories in one application: commit each separately** — the parent's repository does **not** contain subdirectory ones; committing there does nothing",
   "- No remote yet ⇒ remind the user to bind a remote repo first (the platform won't do it for you)",
+  "- **Only the platform-managed git host and GitHub are allowed** (GitHub only for downloading code from the internet); other git hosts are not allowed",
   "",
   "## GitHub fetching: check resolution before blaming the network",
   "",
@@ -374,18 +376,56 @@ export function agentsMdIdentityLine(fdeName, locale = 'zh-CN') {
 }
 
 /**
+ * issue #1254：`## git` 节标题后那一行**动态行**——平台托管 git host 的地址。
+ *
+ * 只在调用方解析到「该工位绑了启用中的 git host」时才拼（`gitHostUrl` 非空；地址形状
+ * `https://<host>`，无尾斜杠、无路径，解析在 `platform-prompts.js`）。措辞**不提凭据这个事儿**
+ * （不提凭据、不提凭据文件、也不说凭据怎么配：用户 2026-12-25 硬要求）。
+ */
+function gitHostLine(gitHostUrl, locale) {
+  if (typeof gitHostUrl !== 'string' || gitHostUrl === '') return null;
+  const url = gitHostUrl.replace(/\/+$/, '');
+  return locale === 'en'
+    ? `- Platform-managed git host: \`${url}\` (use \`${url}/<owner>/<repo>.git\` directly)`
+    : `- 平台托管 git host：\`${url}\`（直接用 \`${url}/<owner>/<repo>.git\` 即可）`;
+}
+
+/**
+ * 内置模板正文（issue #1254）：`override` 为空时真正会被注入的那一段。
+ *
+ * `gitHostUrl` 非空 ⇒ 在 `## git` 标题行后紧跟的空行之后插一行地址；未绑定 ⇒ 不插，
+ * 逐字节等于今天。模板本身仍是静态常量（字节 / token 闸都按它算，见下面两个 budget 函数），
+ * 动态行是**注入时附加**的，不进静态闸。
+ */
+export function renderAgentsMdBody({ locale = 'zh-CN', gitHostUrl = null } = {}) {
+  const base = locale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY;
+  const line = gitHostLine(gitHostUrl, locale);
+  if (line === null) return base;
+  const lines = base.split('\n');
+  const header = lines.indexOf('## git');
+  if (header === -1) return base;                  // 模板形状意外 ⇒ 不猜位置，宁可不插
+  const at = header + 1 + (lines[header + 1] === '' ? 1 : 0);
+  lines.splice(at, 0, line);
+  return lines.join('\n');
+}
+
+/**
  * 渲染整份 `~/AGENTS.md`。
  *
- * @param {object} [opts] `{ fdeName, override = '' }`
+ * @param {object} [opts] `{ fdeName, override = '', locale, gitHostUrl }`
  *   `override` 来自 `platform_prompts`（`portal/src/platform-prompts.js` 的读侧）；
  *   **缺省 `''` ⇒ 逐字节等于本单之前的输出**（判据 `M1`）。
  * 261214-31：追加段（addendum）退役 —— 它早已不进注入正文，这里一并删掉。
+ * issue #1254：`gitHostUrl` 只在内置正文里附一行平台托管 git host 地址；`override` 非空时不插。
  */
-export function renderHomeAgentsMd({ fdeName, override = '', locale = 'zh-CN' } = {}) {
-  const en = locale === 'en';
+export function renderHomeAgentsMd({
+  fdeName, override = '', locale = 'zh-CN', gitHostUrl = null,
+} = {}) {
+  // `override` 非空 ⇒ 逐字节照搬（#1008 判据「不看 locale」），**也不插动态行**：管理员写的
+  // 正文就是他要的那份，平台不再往里添行（#1254）。
   const body = override !== ''
     ? String(override)
-    : (en ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY);
+    : renderAgentsMdBody({ locale, gitHostUrl });
   return `${body}${AGENTS_MD_SECTION_SEPARATOR}${agentsMdIdentityLine(fdeName, locale)}\n`;
 }
 
@@ -444,7 +484,7 @@ export function agentsMdGateRenderBudget() {
   return agentsMdRenderBudget({ fdeName: agentsMdGateFdeName() });
 }
 
-/** 按预算常量算「渲染后的整份文件字节数」（与 `renderHomeAgentsMd` 同口径，P6b 钉等价性）。 */
+/** 按预算常量算「渲染后的整份文件字节数」（与 `renderHomeAgentsMd` 同口径，P6b 钉等价性）。⚠ issue #1254：`## git` 那行 git host 动态行在**注入时**附加（见 `renderAgentsMdBody`），不进这份静态预算。 */
 export function agentsMdRenderedBytes(
   budget, { override = '' } = {},
 ) {
@@ -457,7 +497,7 @@ export function agentsMdRenderedBytes(
  * 哪种语言的工位 ⇒ 中 / 英两份模板各估一次 token、取更大的那份（实测 zh ≈ 4180、en ≈ 3019）。
  *
  * 与上面字节预算 `templateBytes` 的取大口径**同形**，只是单位换成 token、估算器换成引擎那一份。
- * 这是 token 闸与 DTO 展示共用的**唯一一份**真相（不许在别处再估一遍）。
+ * 这是 token 闸与 DTO 展示共用的**唯一一份**真相（不许在别处再估一遍）。⚠ issue #1254：动态 git host 行在注入时附加（`renderAgentsMdBody`），不在这份静态最坏值里。
  */
 export function agentsMdTemplateWorstTokens() {
   return Math.max(

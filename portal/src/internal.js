@@ -43,7 +43,7 @@ import { normalizeLocale } from './locale.js';
 // issue #261214-21：平台提示词（`platform_prompts` 一行 → 渲染正文）随 claim ticket 下行。
 // 必须复用 portal 那**一份**渲染入口（它内部才是 `materializer.js#renderHomeAgentsMd`），
 // 在 runner 侧另抄一份模板就是长出第二个会过期的真相源。
-import { resolveEffectiveAgentsMd, resolveEnginePrompts, loadResolved } from './platform-prompts.js';
+import { resolveEffectiveAgentsMd, resolveEnginePrompts, loadResolved, readTimeoutMs } from './platform-prompts.js';
 // `{{language}}` 占位符（issue #1177 片 A）：claim 时把平台约定正文里的占位符按容器属主语言替换。
 import { renderLanguageToken } from './language-token.js';
 // issue #1237 切片 2a-2：MCP 调用历史保留期清理挂同一个小时级槽（§8）。
@@ -445,8 +445,12 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   //   `loadResolved`→`readRow` 永不抛（读失败 / 超时 / 无行都折成 fallback resolved），故这条读不阻断 claim；
   //   两处 resolver 拿到 fallback（各列空串）后天然回落内置 / `{}`，纪律不变。
   let sharedResolved = null;
+  // 读超时旋钮每次 claim 只读**一次**：非法形状时 `readTimeoutMs` 要留一条 warn，而下面三处读取
+  // （`loadResolved` / `resolveEffectiveAgentsMd` 里的语言与 git host）各自默认值都调它一次
+  // ⇒ 不传就是一条非法 env 刷好几条一样的 warn（#1254 评审必修 2）。
+  const promptsReadTimeoutMs = readTimeoutMs({ log });
   try {
-    sharedResolved = (await loadResolved({ pool, log })).resolved;
+    sharedResolved = (await loadResolved({ pool, log, timeoutMs: promptsReadTimeoutMs })).resolved;
   } catch (err) {
     // loadResolved 本不抛，这是纵深：真抛了也不能把 claim 打死。
     log?.warn?.(`[internal] platform prompts read failed, claim ticket ships without overrides: ${String(err?.message ?? err)}`);
@@ -463,6 +467,7 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     } else {
       const eff = await resolveEffectiveAgentsMd({
         pool, fdeName: seatName, locale: normalizeLocale(user?.locale) ?? undefined, log, resolved: sharedResolved,
+        timeoutMs: promptsReadTimeoutMs,
       });
       // 注入的是**正文**（`body`），不是整份「文件」（`text` 含标识行，那是文件时代的口径）。
       if (typeof eff?.body === 'string' && eff.body.trim() !== '') {

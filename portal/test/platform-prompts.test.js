@@ -27,6 +27,7 @@ import { generateAutoTitle } from '../src/session-title.js';
 import { TITLE_SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT_EN, titleSystemPromptFor } from '../src/title-llm.js';
 import {
   renderHomeAgentsMd,
+  renderAgentsMdBody,
   agentsMdRenderBudget,
   agentsMdRenderedBytes,
   agentsMdGateRenderBudget,
@@ -81,11 +82,14 @@ function captureLog() {
  * （审计写失败 ⇒ 整条语句失败而设置**一格没变** = 语句级原子）、`failEnqueue`（入队抛错）、
  * `concurrent: N`（判据 `P12` 用：把「N 条保存同时在飞」建模进来，口径见 `query()` 里那段注释）、
  * `users: [{ id, fde_name, locale }]` + `failUsers` / `hangUsers`（判据 `P16` 用：#1008 的属主语言读取）。
+ * `gitHosts: [{ fde_name, base_url, enabled }]` + `failGitHost` / `hangGitHost`（判据 #1254 用：
+ * 平台托管 git host 地址的读取，口径同 `users` 那一对——读不到只是少一行文案，不是故障）。
  */
 class PromptsFakePool {
   constructor({
     row = null, fdes = [], failSelect = null, hangSelect = false, failAudit = false, failEnqueue = false,
     concurrent = 0, failSaveWith = null, users = [], failUsers = null, hangUsers = false,
+    gitHosts = [], failGitHost = null, hangGitHost = false,
   } = {}) {
     this.row = row;          // 单行表的当前行（null = 无行 = 三块全跟随内置）
     this.fdes = fdes;        // 启用中的 FDE id 列表（`enqueueMaterializeForAllFdes` 要列的就是这个集合）
@@ -94,6 +98,9 @@ class PromptsFakePool {
     this.hangSelect = hangSelect;
     this.failUsers = failUsers;
     this.hangUsers = hangUsers;
+    this.gitHosts = gitHosts;      // #1254 平台托管 git host 读取的靶子（`git_hosts` × `fde_git_accounts` 最小切片）
+    this.failGitHost = failGitHost;
+    this.hangGitHost = hangGitHost;
     this.failAudit = failAudit;
     this.failEnqueue = failEnqueue;
     this.failSaveWith = failSaveWith;   // 判据 `P15`：保存那条语句炸在**驱动**手里（约束/表名）
@@ -251,6 +258,23 @@ class PromptsFakePool {
         throw new Error('fake：按用户 id 取属主语言必须是 `WHERE id = $1`');
       }
       const rows = this.users.filter((u) => u.id === params[0]).map((u) => ({ locale: u.locale }));
+      return { rows };
+    }
+
+    // —— 平台托管 git host（#1254 `resolveFdeGitHostUrl`：工位绑了哪台启用中的主机）——
+    if (s.includes('JOIN fde_git_accounts')) {
+      if (this.failGitHost) throw this.failGitHost;
+      if (this.hangGitHost) return new Promise(() => {});       // 发出去而不返回 ⇒ 按读不到处理
+      if (!/u\.fde_name = \$1/.test(s)) {
+        throw new Error('fake：取 git host 必须按工位名取（`u.fde_name = $1`）');
+      }
+      if (!/h\.enabled = true/.test(s)) {
+        throw new Error('fake：取 git host 必须只取启用中的（`h.enabled = true`），否则会把停用的主机写进提示词');
+      }
+      const rows = this.gitHosts
+        .filter((g) => g.fde_name === params[0] && g.enabled === true)
+        .slice(0, 1)
+        .map((g) => ({ base_url: g.base_url }));
       return { rows };
     }
 
@@ -540,6 +564,104 @@ test('#1008P16e 查 users 抛错 / 不返回 ⇒ 不抛、落中文（与读侧�
 
   assert.equal(warns.length, 0, '语言读不到是文案开关降级，不该刷 warn（口径同读超时）');
   assert.ok(debugs.some((m) => m.includes('读属主语言')), '但要在 debug 里留得出一条线索');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1254：注入正文里要告知「平台托管 git host 的地址」（动态行，按该工位的绑定出现）。
+// 只写地址与范围，不提凭据文件、不让人读/写凭据（用户 2026-12-25 拍板）。
+// ---------------------------------------------------------------------------
+
+const GIT_HOST_BOUND = [{ fde_name: 'alice', base_url: 'https://git.example.test:8443/gitea', enabled: true }];
+
+const dynamicHostLine = (url, locale = 'zh-CN') => {
+  const body = renderAgentsMdBody({ locale, gitHostUrl: url });
+  const lines = body.split('\n');
+  return lines[lines.indexOf('## git') + 2];
+};
+
+test('#1254P18a 绑定了启用中 git host 的工位：body 与 text 都含地址，且动态行紧跟 `## git` 标题', async () => {
+  const pool = new PromptsFakePool({ gitHosts: GIT_HOST_BOUND });
+  const eff = await resolveEffectiveAgentsMd({ pool, fdeName: 'alice' });
+  // `base_url` 带路径尾巴 ⇒ 进提示词的只是 `protocol + '//' + host`（不把库里的路径当仓库路径）。
+  assert.equal(eff.gitHostUrl, 'https://git.example.test:8443');
+  assert.ok(eff.body.includes('https://git.example.test:8443'), '正文必须给出地址');
+  assert.ok(eff.text.includes('https://git.example.test:8443'), 'text 是同一份渲染，也要含');
+  assert.equal(
+    dynamicHostLine('https://git.example.test:8443'),
+    '- 平台托管 git host：`https://git.example.test:8443`（直接用 `https://git.example.test:8443/<owner>/<repo>.git` 即可）',
+    '动态行的字面与位置（`## git` 标题行 + 空行之后第一行）都是契约',
+  );
+  assert.ok(!/凭据|credential|token|~\/\.git-credentials|~\/\.config/i.test(dynamicHostLine('https://git.example.test:8443')),
+    '这一行不提凭据这个事儿（不提凭据 / 不提凭据文件 / 不提 token：用户硬要求）');
+  // 平台自己的凭据挂载与 CLI 配置目录不得出现在注入正文里（提示词只讲去哪连，不讲凭据在哪）。
+  for (const forbidden of ['/run/erix/git', '.config/tea', '.config/gh', '.config/glab']) {
+    assert.ok(!eff.body.includes(forbidden), `注入正文不得出现平台凭据路径 ${forbidden}`);
+  }
+});
+
+test('#1254P18b 没绑定 / host 停用 / 地址不是 http(s) ⇒ 正文逐字节等于无动态行版', async () => {
+  const cases = [
+    ['库里一台都没绑', new PromptsFakePool({})],
+    ['绑了但 host 停用了', new PromptsFakePool({ gitHosts: [{ fde_name: 'alice', base_url: 'https://git.example.test', enabled: false }] })],
+    ['地址形状不是 http(s)', new PromptsFakePool({ gitHosts: [{ fde_name: 'alice', base_url: 'ssh://git.example.test', enabled: true }] })],
+    ['地址是脏值解析不了', new PromptsFakePool({ gitHosts: [{ fde_name: 'alice', base_url: 'not a url', enabled: true }] })],
+  ];
+  for (const [what, pool] of cases) {
+    const eff = await resolveEffectiveAgentsMd({ pool, fdeName: 'alice' });
+    assert.equal(eff.gitHostUrl, null, `${what} ⇒ 地址当 null 处理`);
+    assert.equal(eff.body, AGENTS_MD_TEMPLATE_BODY, `${what} ⇒ 正文不许出现动态行`);
+    assert.equal(eff.text, renderHomeAgentsMd({ fdeName: 'alice' }), `${what} ⇒ text 逐字节等于今天`);
+  }
+});
+
+test('#1254P18c git host 那条查询抛错 / 不返回 ⇒ 不抛、回落无动态行、不多出 warn', async () => {
+  const { warns, debugs, log } = captureLog();
+  const boom = await resolveEffectiveAgentsMd({
+    pool: new PromptsFakePool({ gitHosts: GIT_HOST_BOUND, failGitHost: new Error('fde_git_accounts 不可达（注入）') }),
+    fdeName: 'alice', log,
+  });
+  assert.equal(boom.body, AGENTS_MD_TEMPLATE_BODY, '查失败不能拖挂 claim，也不能写一个没验过的地址');
+  const hang = await resolveEffectiveAgentsMd({
+    pool: new PromptsFakePool({ gitHosts: GIT_HOST_BOUND, hangGitHost: true }),
+    fdeName: 'alice', log, timeoutMs: 20,
+  });
+  assert.equal(hang.body, AGENTS_MD_TEMPLATE_BODY, '到点不返回 ⇒ 按读不到处理（不挂死）');
+  assert.equal(warns.length, 0, '少一行文案不是运维故障 ⇒ 不刷 warn（`P2` 的 warn 计数口径不允）');
+  assert.ok(debugs.some((m) => m.includes('git host')), '但两种降级都要在 debug 里留得出一条线索');
+});
+
+test('#1254P18d 覆写正文非空时不插动态行（管理员写的那份就是注入的那份）', async () => {
+  const pool = new PromptsFakePool({
+    row: { agents_md_override: '# 管理员正文', agents_md_addendum: '', title_prompt: '' },
+    gitHosts: GIT_HOST_BOUND,
+  });
+  const eff = await resolveEffectiveAgentsMd({ pool, fdeName: 'alice' });
+  assert.equal(eff.body, '# 管理员正文');
+  assert.ok(eff.gitHostUrl, '地址仍然解析了，但不往覆写正文里添行');
+});
+
+test('#1254P18e 非法读超时旋钮：一次 resolveEffectiveAgentsMd 只留一条 warn（不随读取条数翻倍）', async () => {
+  // `readTimeoutMs` 在 env 形状非法时要 warn；一次解析里有三处读取（提示词行 / 属主语言 / git host），
+  // 各自现读旋钮 ⇒ 非法 env 就是一次物化刷三条一模一样的 warn ⇒ 入口只读一次、往下传。
+  const previous = process.env[READ_TIMEOUT_ENV_VAR];
+  try {
+    for (const withLocale of [false, true]) {
+      const { log, warns } = captureLog();
+      process.env[READ_TIMEOUT_ENV_VAR] = 'abc';        // 非法形状：不是严格十进制正整数
+      const eff = await resolveEffectiveAgentsMd({
+        pool: new PromptsFakePool({ gitHosts: GIT_HOST_BOUND }),
+        fdeName: 'alice', log,
+        ...(withLocale ? { locale: 'zh-CN' } : {}),      // 传 / 不传两档：两条读取路径都只允许一条 warn
+      });
+      assert.ok(eff.gitHostUrl, '跑的是读得到的池子 ⇒ warn 只可能来自旋钮形状');
+      assert.equal(warns.length, 1,
+        `locale=${withLocale ? '显式传入' : '自己查'} ⇒ 非法旋钮只能 warn 一次，实际 ${warns.length}：${warns.join(' | ')}`);
+      assert.match(warns[0], new RegExp(READ_TIMEOUT_ENV_VAR), 'warn 必须点名那根旋钮');
+    }
+  } finally {
+    if (previous === undefined) delete process.env[READ_TIMEOUT_ENV_VAR];
+    else process.env[READ_TIMEOUT_ENV_VAR] = previous;
+  }
 });
 
 test('#1008P16f 英文内置的逐字形状：与中文那份同要求、不含 CJK、不超 title_prompt 上限', () => {
