@@ -68,8 +68,8 @@ test('①前缀清单是从源码现取的：闸里不许出现任何字面前�
   const scan = collectPrefixes({ repoRoot: REPO });
   assert.ok(scan.prefixes.length > 0, '扫描面扫不出任何前缀 = 调用形状变了，闸已瞎');
   assert.ok(
-    [...scan.occurrences.values()].flat().some((h) => h.file === 'portal/test/gitlight.test.js'),
-    'gitlight 夹具的 mkdtemp 前缀必须被现取到（它就是本单钉的对象）',
+    [...scan.occurrences.values()].flat().some((h) => h.file === 'portal/test/gitlight-fail-closed.test.js'),
+    '收工灯 fail-closed 夹具的 mkdtemp 前缀必须被现取到（它是 #1272 新写的夹具，证明现取不靠某个旧文件）',
   );
 
   // 换一份源码就换一份清单 —— 证明它不是把某张表背下来了。

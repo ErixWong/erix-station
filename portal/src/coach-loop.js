@@ -12,7 +12,6 @@
 // 全部外部效应都过**可注入的 deps**（默认实现打库 / 打模型），故 `node --test` 下不碰 DB / 网络。
 import { postMessage as sessionsPostMessage } from './sessions.js';
 import { createNotification } from './notifications.js';
-import { getGitLight } from './gitlight.js';
 import { fetchUserTextTurns, fetchRunAssistantText, loadTextContext } from './session-text.js';
 import { resolveTitleLlmProvider } from './title-llm.js';
 
@@ -178,20 +177,11 @@ export function makeDefaultDeps(pool, cfg, log, now) {
         // 返回 `{messageId,seq,text,source}`；证据包要的是**正文串**，不是对象（否则会渲染成 `[object Object]`）。
         try { const got = await fetchRunAssistantText(pool, { sessionId, runId, context }); assistantText = typeof got?.text === 'string' ? got.text : null; } catch (e) { log?.warn?.(`[coach] 取助手正文失败 session=${sessionId}：${e?.message}`); }
       }
-      // ⚠ getGitLight 会抛错（cwd 非法 / 目录缺失 / 缺 userSpaceRoot / 无 git），四种取不到一律 ⇒ null（设计稿 §5.1）。
-      let gitLight = null;
-      if (candidate.cwd && cfg.userSpaceRoot) {
-        try {
-          const fde = await q(
-            `SELECT fde_name FROM containers
-              WHERE user_id = $1 AND status <> 'removed' AND revoked_at IS NULL
-              ORDER BY created_at DESC LIMIT 1`,
-            [candidate.user_id],
-          );
-          const fdeName = fde.rows?.[0]?.fde_name ?? null;
-          if (fdeName) gitLight = await getGitLight({ userSpaceRoot: cfg.userSpaceRoot, fdeName, cwd: candidate.cwd });
-        } catch (e) { log?.warn?.(`[coach] git 证据取不到（按「无 git 证据」处理）session=${sessionId}：${e?.message}`); gitLight = null; }
-      }
+      // issue #1272 P0 止血：宿主侧的 git 执行路径已被摘掉（原因与口径见 `http.js#handleGitLight` 的
+      // JSDoc：portal 曾以 uid=0 跑 `git status`，会被用户仓库的 `core.fsmonitor` 反向执行代码）。
+      // 故 git 证据一律 `null`；既有口径不变：**null = 「无 git 证据」**（设计稿 §5.1），不是「干净」。
+      // 恢复注入走 #1274（runner 侧判定）；旧实现与它的 try/catch 一起删。
+      const gitLight = null;
       const lastRun = { termination: candidate.termination ?? null, ended_at: candidate.ended_at ?? null };
       return { userTurns, assistantText, lastRun, gitLight };
     },

@@ -28,7 +28,7 @@ import * as admin from './admin.js';
 import * as seatContent from './admin-seat-content.js'; // #727：管理台按 FDE 只读浏览会话/文件
 import * as dirs from './dirs.js';
 import * as previewmiss from './previewmiss.js';
-import { getGitLight } from './gitlight.js';
+import { userSpaceDir } from '../shared/user-space-dir.js'; // #1272：收工灯 fail-closed 后，本文件只做「只读文件系统」的 cwd 落点校验（不再 spawn git）
 import * as gitCredential from './git-credential.js';
 import * as gitHosts from './git-hosts.js';
 import { createDockerClient, onboardFde } from './provisioner.js';
@@ -7342,21 +7342,64 @@ async function handleFilePreview(req, res, ctx, url) {
 }
 
 /**
- * issue #359 P0a：`GET /api/git-light?cwd=~/projects/<name>` → 一颗「收工灯」的完整判定。
- * 只读零写；作用域 = 当前会话用户的工位（不会扫全平台）；实现与口径见 `portal/src/gitlight.js`。
- * 错误沿用 `dirs.DirError` 同一条映射（cwd 非法 ⇒ 400，目录不存在 ⇒ 404）。
+ * issue #359 P0a：`GET /api/git-light?cwd=~/projects/<name>` → 一颗「收工灯」。
+ *
+ * **issue #1272 P0 止血（决策 D9 → fail-closed）**：旧实现（`getGitLight` 模块，本单已整文件删除）在
+ * portal 宿主以 **uid=0** spawn `git status`，而 git 会执行**用户仓库**`.git/config` 里的
+ * `core.fsmonitor` ⇒ 用户可控代码在宿主以 root 执行（实测 marker 属主 uid=0）。止血 = **摘掉宿主
+ * git 执行路径**：本端点**不再 spawn 任何子进程**，一律返 ⚪ 灰（`reason=snapshot_unavailable`）。
+ * ⚪ 而非 ⚪→绿是 D9 硬口径（绿是承诺，没判就不能承诺）。
+ *
+ * 保留的部分（**只读文件系统**，零子进程）：`fde_name` 缺失 ⇒ 400、cwd 形态非法 ⇒ 400、
+ * 目录不存在 / 是 symlink / 不是目录 ⇒ 404。错误沿用 `dirs.DirError` 同一条映射。
+ * 恢复亮灯 = 后续单 #1274（runner 侧判定）/ #1275（36 条判据随实现搬走）/ #1276（文档同步）。
  */
 async function handleGitLight(req, res, ctx, url) {
   const session = await requireSession(req, ctx);
   if (!session.user.fde_name) {
     throw new dirs.DirError('fde_name_required', '当前用户未分配工位', { httpStatus: 400, en: 'the current user has no seat assigned' });
   }
-  const result = await getGitLight({
-    userSpaceRoot: ctx.config.userSpaceRoot,
-    fdeName: session.user.fde_name,
-    cwd: url.searchParams.get('cwd'),
+  // 下面三段是旧 `getGitLight` 入口校验的**逐字搬迁**（`lstatSync` 只读，不碰 git）：
+  // 目的只是让 400/404 语义与止血前一致，别让前端把一个不存在的目录看成「灰灯 = 有仓库没查」。
+  const userSpaceRoot = ctx.config.userSpaceRoot;
+  if (!userSpaceRoot) throw new dirs.DirError('internal', 'userSpaceRoot 缺失', { httpStatus: 500, en: 'userSpaceRoot is missing' });
+  let safeCwd;
+  try {
+    safeCwd = sessions.validateSessionCwd(url.searchParams.get('cwd'));
+  } catch (err) {
+    // 统一错误类型（`SessionError` 与 `DirError` 在 http.js 同口径映射，此处保证本函数只抛一种）。
+    if (err instanceof dirs.DirError) throw err;
+    throw new dirs.DirError(err?.code ?? 'validation_failed', err?.message ?? 'cwd 非法', {
+      httpStatus: err?.httpStatus ?? 400, details: err?.details,
+      en: err?.en ?? 'the cwd is invalid',
+    });
+  }
+  const name = sessions.CWD_RE.exec(safeCwd)[1];
+  const root = path.join(userSpaceDir(userSpaceRoot, session.user.fde_name), 'projects', name);
+  let rootSt;
+  try {
+    rootSt = fs.lstatSync(root);
+  } catch (err) {
+    if (err?.code === 'ENOENT') throw new dirs.DirError('not_found', '目录不存在', { httpStatus: 404, en: 'directory not found' });
+    throw err;
+  }
+  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+    throw new dirs.DirError('not_found', '目录不存在', { httpStatus: 404, en: 'directory not found' });
+  }
+  // fail-closed：判定与判据都在 #1274/#1275 重做，这里只对外承诺「没判」这件事。
+  return sendJson(res, 200, {
+    light: 'grey',
+    reason: 'snapshot_unavailable',
+    primary: null,
+    cwd: safeCwd,
+    outer_repo: false,
+    repos: [],
+    counts: { red: 0, yellow: 0, grey: 0, green: 0 },
+    partial: false,
+    git_available: false,
+    truncated_repos: 0,
+    checked_at: new Date().toISOString(),
   });
-  return sendJson(res, 200, result);
 }
 
 async function handleListProjects(req, res, ctx) {
