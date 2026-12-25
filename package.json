@@ -32,6 +32,7 @@
     "db:migrate": "node portal/src/cli.js migrate",
     "healthcheck": "node portal/src/cli.js healthcheck",
     "check:agents-hotlayer": "node scripts/agents-hotlayer-budget.mjs",
+    "check:frontend-budget": "node scripts/frontend-firstload-budget.mjs",
     "check:doc-portable": "node scripts/check-doc-portable.mjs",
     "check:ci-legs": "node scripts/check-required-legs.mjs",
     "check:doc-impl": "node scripts/check-doc-impl.mjs",
