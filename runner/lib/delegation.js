@@ -273,6 +273,12 @@ export function createStationDelegation(o = {}) {
   const transcriptsDir = path.join(delegationDir, 'transcripts');
   const childStore = createFileTranscriptStore({ dir: transcriptsDir });
   /**
+   * issue #1288（评审 #4）：**每个子自己的** AbortController（childRunId → controller）。
+   * 为什么要有这张表：中止面原本只有两条——`request.signal`（库给的前台取消）与 `parentSignal`（父 run
+   * 停止），两条都会「连坐」。而「子的租约被 portal 裁决没了」只该死这一个子 ⇒ 需要第三个入口。
+   */
+  const childAborts = new Map();
+  /**
    * issue #1288：DB 是子的**唯一真相**，家目录那份文件降级成宿主维护的镜像（设计 §7）——
    * 它只为引擎的 `delegate tail` 与 #1128 读侧的旧形状存在，可以随时删（丢了只少一个 `tail` 视图）。
    * 与 `childStore` 同一目录 ⇒ 旧子（文件即账本）与新子（镜像）在同一个路径命名空间里。
@@ -367,7 +373,10 @@ export function createStationDelegation(o = {}) {
     // ≤ childDeadlineMs ≤ 240000）。超时会以 `TimeoutError` 作为 abort reason 传下去；引擎 abort 是
     // **抛错**（`fail()` → `termination.reason = 'aborted'`），由本函数 catch 归一。
     const timeoutSignal = AbortSignal.timeout(budgetMs);
-    const signal = combineSignals([request.signal, parentSignal, timeoutSignal]);
+    // 子级 abort 也串进来：`abortChild(childRunId)` 只让**这一个**子进入 aborted（评审 #4）。
+    const childAbort = new AbortController();
+    childAborts.set(childRunId, childAbort);
+    const signal = combineSignals([request.signal, parentSignal, timeoutSignal, childAbort.signal]);
     const parentAborted = () => request.signal?.aborted === true || parentSignal?.aborted === true;
     const startedAt = clock();
 
@@ -488,7 +497,9 @@ export function createStationDelegation(o = {}) {
         budgetMs,
       });
       accumulateUsage(result?.usage);
-      await notifyFinish({ ok: true, termination: reason, usage: result?.usage, rounds: result?.rounds });
+      // ⚠ `termination` 必须是**对象** `{ reason }`：U2 的 `finishRun` 按 `termination.reason` 读，
+      // 给字符串会被 400 拒（而这里的失败只落一行 warn ⇒ 子 run 停在 running、usage 不入 ledger）。
+      await notifyFinish({ ok: true, termination: { reason }, usage: result?.usage, rounds: result?.rounds });
       return {
         text: typeof result?.finalText === 'string' ? result.finalText : '',
         termination: reason,
@@ -514,7 +525,14 @@ export function createStationDelegation(o = {}) {
       const rawReason = terminationReasonOf(err?.termination);
       const reason = normalizeChildTermination(err?.termination) ?? 'failed';
       accumulateUsage(err?.usage);
-      await notifyFinish({ ok: false, termination: reason, usage: err?.usage, error: String(err?.message ?? err) });
+      // 同上：`termination` 是对象；`error` 也是对象（`runs.error` 的口径是 `{code,message,retryable}`，
+      // 传字符串会被 portal 拒掉，子的终态就永远收不进去）。原始文本留在 `message` 里，不丢信息。
+      await notifyFinish({
+        ok: false,
+        termination: { reason },
+        usage: err?.usage,
+        error: { code: 'failed', message: String(err?.message ?? err), retryable: false },
+      });
       logger('warn', 'delegate child finished', {
         childRunId,
         reason: rawReason ?? 'threw',
@@ -529,6 +547,9 @@ export function createStationDelegation(o = {}) {
         termination: reason,
         error: String(err?.message ?? err),
       };
+    } finally {
+      // 收尾必销账：留在表里的条目会让 `abortChild` 对一个已经结束的子谎称「已中止」。
+      childAborts.delete(childRunId);
     }
   }
 
@@ -561,11 +582,24 @@ export function createStationDelegation(o = {}) {
       return taken;
     },
     /**
+     * 中止**某一个**子 run（issue #1288 评审 #4）。`true` = 确实有个在跑的子被中止了。
+     * 触发方是 agentd（它才知道 portal 把谁的租约判没了）：worker 收到 `subagent_abort` 后调这里。
+     * 与 `parentSignal` 的分工：那条是「父 run 停了 ⇒ 全部子停」，这条是「只有这个子的租约没了」。
+     */
+    abortChild(childRunId, reason = 'lease_lost') {
+      const controller = childAborts.get(childRunId);
+      if (!controller) return false;
+      controller.abort(new Error(`subagent aborted: ${reason}`));
+      logger('warn', 'delegate child aborted by host', { childRunId, reason });
+      return true;
+    },
+    /**
      * 库没有 `release`/`dispose` 口（`capacity.release` 在每次终态写里自己还槽，工具实例本身
      * 只有 `definition` / `execute`）⇒ 本方法是空实现，只清保活水位，给将来留一个接点。
      */
     dispose() {
       childUsage = { input_tokens: 0, output_tokens: 0 };
+      childAborts.clear();
     },
   };
 }

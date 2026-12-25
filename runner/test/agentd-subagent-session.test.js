@@ -10,7 +10,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { MSG } from '../lib/ipc.js';
-import { subagentSessionRequest, subagentRunFinish, makeRunCtx, onWorkerExit } from '../agentd.js';
+import {
+  subagentSessionRequest, subagentRunFinish, makeRunCtx, onWorkerExit, onWorkerMessage, handleStoreRequest,
+  InternalError,
+} from '../agentd.js';
 
 const PARENT_RUN = '11111111-1111-4111-8111-111111111111';
 const PARENT_SESSION = '22222222-2222-4222-8222-222222222222';
@@ -148,4 +151,107 @@ test('S5 心跳账本：每个 run ctx 自带 subagents；worker 一死就清空
   assert.equal(MSG.SUBAGENT_SESSION_REQUEST, 'subagent_session_request');
   assert.equal(MSG.SUBAGENT_RUN_FINISH, 'subagent_run_finish');
   assert.ok(fs.existsSync(AGENTD_SRC));
+});
+
+// ---------------------------------------------------------------------------
+// 评审 #1–#4 那四条洞的判据（都是「换个人写也会踩」的形状）：
+//   S6 writer 三元组真的进了 store 转发（字段名错配时覆盖会**静默失效**，所以必须走真 handler）；
+//   S7 子的 lease_lost 只死子（把父 ctx.dropped 置真是「无辜 run 被丢弃」）；
+//   S8 终态载荷必须是 portal 要的对象形状（字符串 ⇒ U2 400 ⇒ 子 usage 永远进不了 ledger）。
+// ---------------------------------------------------------------------------
+
+test('S6 store 转发真的按 writer 三元组签名（appendRound + load），旧名 sessionKey 也认，缺省仍是父身份', async () => {
+  const ctx = parentCtx();
+  const http = fakeHttp(() => ({ records: [] }));
+  const childWriter = { sessionId: CHILD_SESSION, runId: CHILD_DB_RUN, claimToken: CHILD_TOKEN };
+
+  await handleStoreRequest(ctx, 'appendRound', { runId: CHILD_SESSION, record: { round: 1 } },
+    { request: http.request }, childWriter);
+  assert.equal(http.calls[0].path, `/transcript/${CHILD_SESSION}/rounds/1?run_id=${CHILD_DB_RUN}`,
+    '路径里的会话键与 ?run_id= 都必须来自 writer；只要有一个是父的，portal 就答 400 transcript_key_mismatch');
+  assert.equal(http.calls[0].claimToken, CHILD_TOKEN, '写者凭证必须是子的（父的 token 写不进子的行）');
+
+  await handleStoreRequest(ctx, 'load', { runId: CHILD_SESSION }, { request: http.request }, childWriter);
+  assert.equal(http.calls[1].path, `/transcript/${CHILD_SESSION}?limit=10000&run_id=${CHILD_DB_RUN}`,
+    'load 也必须带子身份：漏了就是**子读父的账本**（静默读错，不报错）');
+  assert.equal(http.calls[1].claimToken, CHILD_TOKEN);
+
+  await handleStoreRequest(ctx, 'appendRound', { runId: CHILD_SESSION, record: { round: 2 } },
+    { request: http.request }, { sessionKey: CHILD_SESSION, runId: CHILD_DB_RUN, claimToken: CHILD_TOKEN });
+  assert.equal(http.calls[2].path, `/transcript/${CHILD_SESSION}/rounds/2?run_id=${CHILD_DB_RUN}`,
+    '旧 worker 下行的 `sessionKey` 继续认（认不出等于没有 ⇒ 覆盖静默失效）');
+
+  await handleStoreRequest(ctx, 'appendRound', { runId: PARENT_SESSION, record: { round: 1 } },
+    { request: http.request });
+  assert.equal(http.calls[3].path, `/transcript/${PARENT_SESSION}/rounds/1?run_id=${PARENT_RUN}`,
+    '没有 writer 时逐字等于旧行为（父自己的 store 调用）');
+});
+
+test('S7 子的写者请求拿到 lease_lost ⇒ 只中止那个子；父自己的请求照旧置 dropped', async () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  const childCase = parentCtx();
+  const childSent = [];
+  childCase.worker = { connected: true, send: (m) => childSent.push(m) };
+  childCase.subagents.set(CHILD_RUN, { runId: CHILD_DB_RUN, sessionId: CHILD_SESSION, claimToken: CHILD_TOKEN });
+  // ⚠ 必须是**真** `InternalError`：agentd 的判据是 `err instanceof InternalError && err.code === 'lease_lost'`，
+  // 造一个只长得像的错误对象会被判成「不是 lease_lost」⇒ 这条判据假绿（`agentd-store-route.test.js` 同口径）。
+  const leaseLost = () => Promise.reject(
+    new InternalError(409, 'lease_lost', 'claim token mismatch or lease expired (run reclaimed)', false),
+  );
+  onWorkerMessage(childCase, {}, {
+    type: MSG.STORE_REQUEST, req_id: 1, method: 'appendRound',
+    args: { runId: CHILD_SESSION, record: { round: 1 } },
+    writer: { sessionId: CHILD_SESSION, runId: CHILD_DB_RUN, claimToken: CHILD_TOKEN },
+  }, { handleStore: leaseLost });
+  await settle(); await settle();
+  assert.equal(childCase.dropped, false,
+    '子的租约没了不等于父的租约没了：置父 dropped 会连带丢父的事件缓冲、把一个还在跑的 run 裁决出局');
+  const aborted = childSent.find((m) => m.type === MSG.SUBAGENT_ABORT);
+  assert.ok(aborted, '必须让 worker 中止**这一个**子（它还在跑、还在写一个没有租约的键）');
+  assert.equal(aborted.child_run_id, CHILD_RUN);
+  assert.equal(aborted.run_id, PARENT_RUN, '中止消息挂的是父的 IPC 通道（子没有自己的通道）');
+  const resp = childSent.find((m) => m.type === MSG.STORE_RESPONSE);
+  assert.equal(resp.ok, false, '错误照原样回给 worker（子的 store 自己会把它归成持久化失败）');
+  assert.equal(resp.error.code, 'lease_lost');
+
+  const parentCase = parentCtx();
+  const parentSent = [];
+  parentCase.worker = { connected: true, send: (m) => parentSent.push(m) };
+  onWorkerMessage(parentCase, {}, {
+    type: MSG.STORE_REQUEST, req_id: 2, method: 'appendRound',
+    args: { runId: PARENT_SESSION, record: { round: 1 } },
+  }, { handleStore: leaseLost });
+  await settle(); await settle();
+  assert.equal(parentCase.dropped, true, '父自己的 lease_lost 仍按 §6.4 丢弃（这条旧口径不许松）');
+  assert.ok(!parentSent.some((m) => m.type === MSG.SUBAGENT_ABORT), '父的请求不许发子中止');
+});
+
+test('S8 终态载荷穿过 subagentRunFinish：termination 归一成 {reason}，error 归一成 {code,message,retryable}', async () => {
+  const ctx = parentCtx();
+  ctx.subagents.set(CHILD_RUN, { runId: CHILD_DB_RUN, sessionId: CHILD_SESSION, claimToken: CHILD_TOKEN });
+  const http = fakeHttp(() => ({}));
+  // 故意喂**字符串**（旧 worker / 手滑的写法）：这里必须救回来，否则 U2 400 而现场只有一行 warn
+  await subagentRunFinish(ctx, {
+    child_run_id: CHILD_RUN, ok: false, termination: 'stall', error: 'engine blew up',
+    usage: { input_tokens: 1, output_tokens: 1 }, rounds: 2,
+  }, { request: http.request });
+  const body = http.calls[0].body;
+  assert.deepEqual(body.termination, { reason: 'stall' }, 'portal 的 finishRun 读 termination.reason');
+  assert.deepEqual(body.error, { code: 'failed', message: 'engine blew up', retryable: false },
+    'runs.error 的口径是对象（`docs/data/schema.sql:216`）');
+  assert.equal(body.state, 'failed');
+  assert.deepEqual(body.usage, { input_tokens: 1, output_tokens: 1 }, '子的 token 记在子自己那条 ledger');
+
+  // 已是对象则逐字透传（不许在这里二次加工）
+  const ctx2 = parentCtx();
+  ctx2.subagents.set(CHILD_RUN, { runId: CHILD_DB_RUN, sessionId: CHILD_SESSION, claimToken: CHILD_TOKEN });
+  const http2 = fakeHttp(() => ({}));
+  await subagentRunFinish(ctx2, {
+    child_run_id: CHILD_RUN, ok: false, termination: { reason: 'timeout' },
+    error: { code: 'timeout', message: 'deadline', retryable: true },
+  }, { request: http2.request });
+  assert.deepEqual(http2.calls[0].body.termination, { reason: 'timeout' });
+  assert.deepEqual(http2.calls[0].body.error, { code: 'timeout', message: 'deadline', retryable: true });
+  assert.equal(http2.calls[0].body.state, 'failed');
 });

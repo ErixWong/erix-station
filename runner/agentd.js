@@ -552,6 +552,34 @@ async function subagentSessionRequest(ctx, msg, deps = {}) {
   return d;
 }
 
+/** `termination` 可以是 `{reason}`（引擎/U2 口径）也可以是裸词（lib/delegation 的归一值）⇒ 两种都吃。 */
+function terminationReasonOfMessage(termination) {
+  if (typeof termination === 'string') return termination === '' ? undefined : termination;
+  const reason = termination?.reason;
+  return typeof reason === 'string' && reason !== '' ? reason : undefined;
+}
+
+/** 按写者的 run id 反查这是**哪一个**子（agentd 手里只有 childRunId → 身份这张表）。 */
+function findChildKeyByRunId(ctx, runId) {
+  for (const [childRunId, child] of (ctx.subagents ?? new Map()).entries()) {
+    if (child.runId === runId) return childRunId;
+  }
+  return null;
+}
+
+/**
+ * 让 worker 中止**某一个**子 run（issue #1288 评审 #4）。单向 IPC，无回包：子的结局由它自己的
+ * `subagent_run_finish` 收敛（那时 U2 多半拿 409 lease_lost，正是要的形状）。
+ * 子不在账本里（已收尾）⇒ 什么都不发，返回 false。
+ */
+function abortSubagent(ctx, childRunId, reason = 'lease_lost') {
+  if (!childRunId || !ctx.subagents?.has(childRunId)) return false;
+  if (ctx.worker && ctx.worker.connected) {
+    sendIpc(ctx.worker, { type: MSG.SUBAGENT_ABORT, run_id: ctx.runId, child_run_id: childRunId, reason });
+  }
+  return true;
+}
+
 /**
  * `subagent_run_finish` → `PUT /api/internal/runs/<childRunId>/state`，带**子自己的** claim_token（设计 §8）。
  * 这里**不用**无限退避：终态收敛是 best-effort，让父 worker 卡在收尾里不值得——portal 不可达时
@@ -568,14 +596,25 @@ async function subagentRunFinish(ctx, msg, deps = {}) {
       { code: 'subagent_child_unknown' });
   }
   try {
+    // ⚠ **载荷形状**（评审 #3，这条是计费是否成立的开关）：portal 的 `finishRun` 认的是
+    // `termination = { reason }` 与 `error = { code, message, retryable }`（`docs/data/schema.sql:216`
+    // 的 `runs.error` jsonb 口径）。字符串会被 400 拒掉，而本函数的失败在 worker 那边只是**一行 warn**
+    // ⇒ 症状是「子 run 永远停在 running、usage_ledger 少一行、最后被 reaper 标 failed」。
+    // 所以下面这两处都做**归一**：worker 给对象（新口径），给字符串也救得回来（部署序）。
+    const reason = terminationReasonOfMessage(msg.termination)
+      ?? (msg.ok ? 'end_turn' : 'failed');
     const body = {
       // 状态机口径与 onWorkerFinished 同源（aborted 与 end_turn 同为 finished，issue #25 方案②）。
-      state: msg.ok || msg.termination?.reason === 'aborted' ? 'finished' : 'failed',
-      termination: msg.termination ?? (msg.ok ? { reason: 'end_turn' } : { reason: 'failed' }),
+      state: msg.ok || reason === 'aborted' ? 'finished' : 'failed',
+      termination: { reason },
       usage: msg.usage ?? { input_tokens: 0, output_tokens: 0 },
       rounds: msg.rounds ?? 0,
-      ...(!msg.ok && msg.termination?.reason !== 'aborted'
-        ? { error: msg.error ?? { code: 'failed', message: 'child run failed', retryable: false } }
+      ...(!msg.ok && reason !== 'aborted'
+        ? {
+          error: typeof msg.error === 'object' && msg.error !== null
+            ? msg.error
+            : { code: 'failed', message: String(msg.error ?? 'child run failed'), retryable: false },
+        }
         : {}),
     };
     const r = await request('PUT', `/runs/${encodeURIComponent(child.runId)}/state`, {
@@ -677,11 +716,20 @@ async function fetchAllTranscriptRecords(ctx, args, {
 
 async function handleStoreRequest(ctx, method, args, deps = {}, writer = null) {
   const request = deps.request ?? internalRequest;
-  // issue #1288（设计 §6）：**每请求的写者身份**。子的 transcript 走同一条转发，但它的 sessionKey /
-  // runId / claim_token 全是子自己的。不覆盖就会被拒两次：`assertSessionKey` 拿**父**会话比对 worker
-  // 传来的 key（不等 ⇒ 抛），而 `?run_id=` 带父 run ⇒ portal 答 400 transcript_key_mismatch。
-  // 缺省（父自己的 store 调用）逐字等于旧行为：三个字段全取 ctx。
-  const w = { runId: ctx.runId, sessionId: ctx.sessionId, claimToken: ctx.claimToken, ...(writer ?? {}) };
+  // issue #1288（设计 §6）：**每请求的写者身份**（wire 字段名：`sessionId` / `runId` / `claimToken`）。
+  // 子的 transcript 走同一条转发，但它的 sessionId / runId / claim_token 全是子自己的。不覆盖就被拒两次：
+  // `assertSessionKey` 拿**父**会话比对 worker 传来的 key（不等 ⇒ 抛），而 `?run_id=` 带父 run
+  // ⇒ portal 答 400 transcript_key_mismatch。缺省（父自己的 store 调用）逐字等于旧行为。
+  // ⚠ 早期版本 worker 下行的是 `sessionKey`，而这里读 `sessionId` ⇒ 覆盖**静默失效**（症状是子写入
+  //   必抛键不一致）。现在只用 `sessionId`，但**继续认 `sessionKey`**：旧 worker + 新 agentd 的部署序
+  //   里，认不出就等于没有。
+  const w = { runId: ctx.runId, sessionId: ctx.sessionId, claimToken: ctx.claimToken };
+  if (writer) {
+    const { sessionId, sessionKey, ...rest } = writer;
+    Object.assign(w, rest);
+    const writerKey = sessionId ?? sessionKey;
+    if (writerKey !== undefined) w.sessionId = writerKey;
+  }
   const runId = w.runId;
   const sessionKey = w.sessionId;
   // session 端点公共 query：writer run（租约 fencing）。
@@ -710,7 +758,10 @@ async function handleStoreRequest(ctx, method, args, deps = {}, writer = null) {
       // 分页循环拉全量已抽给 `fetchAllTranscriptRecords`（issue #501：与 `loadRawRows` 共用同一条读
       // 路径，两边不许各留一份翻页实现）。本层只管把全量行拉齐，**不折叠**（#351：折叠是
       // `runner/lib/store.js#load` 的职责）。
-      return fetchAllTranscriptRecords(ctx, args, { request });
+      // ⚠ 第一参传的是**写者身份** `w`，不是 `ctx`：`fetchAllTranscriptRecords` 用它算 session key、
+      // `run_id` query 与 `claimToken`，还把 `args.runId` 拿去 `assertSessionKey` 比对（传 ctx ⇒ 子读到
+      // 父的账本，且自检还会先抛）。
+      return fetchAllTranscriptRecords(w, args, { request });
     }
     // ── issue #501：`loadRawRows` 这一支**必须存在**，不是可选装饰 ──
     // 走到本 switch 的调用者是 **runner 侧的引擎**（`runner/worker.js` 把这份 IPC store 交给 `runToolLoop`），
@@ -728,7 +779,8 @@ async function handleStoreRequest(ctx, method, args, deps = {}, writer = null) {
     // 所以这一支不需要新端点，也不许复制第二份翻页实现（判据 3 条见
     // `runner/test/agentd-store-route.test.js` 的 `#501` 用例族）。
     case 'loadRawRows': {
-      return fetchAllTranscriptRecords(ctx, args, { request });
+      // 同 `load`：写者身份必须是 `w`（子读自己的账本）。
+      return fetchAllTranscriptRecords(w, args, { request });
     }
     case 'recall': {
       const qs = new URLSearchParams();
@@ -1382,7 +1434,9 @@ function spawnWorker(ctx, runStart) {
   child.on('exit', (code, signal) => onWorkerExit(ctx, code, signal));
 }
 
-function onWorkerMessage(ctx, runStart, msg) {
+function onWorkerMessage(ctx, runStart, msg, deps = {}) {
+  // `deps.handleStore` 只是**单测接缝**（要能造一次 409 lease_lost 而不打真 HTTP）；生产不传。
+  const handleStore = deps.handleStore ?? handleStoreRequest;
   if (!msg || typeof msg !== 'object') return;
   ctx.lastIpcAt = Date.now(); // F6：任意 IPC 消息都算 worker 活着
   switch (msg.type) {
@@ -1393,11 +1447,18 @@ function onWorkerMessage(ctx, runStart, msg) {
       if (msg.run_id === ctx.runId) enqueueEvent(ctx, msg.event);
       break;
     case MSG.STORE_REQUEST: {
-      handleStoreRequest(ctx, msg.method, msg.args, {}, msg.writer ?? null)
+      handleStore(ctx, msg.method, msg.args, {}, msg.writer ?? null)
         .then((result) => sendIpc(ctx.worker, { type: MSG.STORE_RESPONSE, req_id: msg.req_id, ok: true, result }))
         .catch((err) => {
           const isLeaseLost = err instanceof InternalError && err.code === 'lease_lost';
-          if (isLeaseLost) ctx.dropped = true;
+          // issue #1288（评审 #4）：**子的**写者请求拿到 lease_lost 只说明**子**的租约没了。
+          // 把父的 `ctx.dropped` 置真会连带丢父的事件缓冲、让父 run 被裁决出局——父的租约明明还在。
+          // 所以这里分岔：带 writer 的请求走子面（中止那个子），只有父自己的请求才置 dropped。
+          if (isLeaseLost && !msg.writer) {
+            ctx.dropped = true;
+          } else if (isLeaseLost) {
+            abortSubagent(ctx, findChildKeyByRunId(ctx, msg.writer?.runId), 'lease_lost');
+          }
           sendIpc(ctx.worker, {
             type: MSG.STORE_RESPONSE,
             req_id: msg.req_id,
@@ -1872,6 +1933,18 @@ async function heartbeatLoop() {
       for (const item of data?.runs ?? []) {
         if (item?.lease === 'lease_lost') {
           const ctx = state.runs.get(item.run_id);
+          if (!ctx) {
+            // 子 run 不在 `state.runs`（它是父 worker 进程里的第二个 run），但它的心跳条目是真的
+            // ⇒ 按子账本找回**父** ctx，只中止那一个子。找不到就是无关条目（新 portal 也不会发）。
+            const owner = [...state.runs.values()].find((c) => c.subagents?.has(item.run_id));
+            if (owner) {
+              log('warn', 'subagent lease_lost from heartbeat', {
+                run_id: owner.runId, child_run_id: item.run_id, reason: item.reason,
+              });
+              abortSubagent(owner, item.run_id, 'lease_lost');
+            }
+            continue;
+          }
           if (ctx) {
             log('warn', 'lease_lost from heartbeat', { run_id: item.run_id, reason: item.reason });
             abortRun(ctx, 'lease_lost');
@@ -2003,6 +2076,8 @@ export {
   onWorkerFinished, onWorkerExit, initialHeartbeatGate, state, handleStoreRequest,
   // issue #1288：子会话身份与终态收敛（`deps.request` 可注入假 HTTP，同 handleStoreRequest 的口径）。
   subagentSessionRequest, subagentRunFinish, makeRunCtx as testMakeRunCtx,
+  // 子租约裁决的两条入口都在这个消息处理器里（评审 #4 的判据要驱动真消息）。
+  onWorkerMessage,
   resolveRunCwd, buildWorkerEnv, CFG as testConfig,
   // issue #288：watchdog 巡检 / shell 子进程组账本 / 启动不变式，均为**单测可见面**（非对外契约）。
   sweepWatchdog, killShellChildGroups, applyShellLiveness, warnIfWatchdogBelowShellMax, makeRunCtx,

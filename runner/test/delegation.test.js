@@ -289,7 +289,9 @@ test('D5 中止级联：父 abort ⇒ 子 runToolLoop 的 signal aborted ⇒ 名
 
   // 反向：库给的 request.signal 也照样串（前台 cancel 用不到，但别把它丢了）
   assert.match(fs.readFileSync(path.join(RUNNER_DIR, 'lib', 'delegation.js'), 'utf8'),
-    /combineSignals\(\[request\.signal,\s*parentSignal,\s*timeoutSignal\]\)/);
+    // issue #1288（评审 #4）多串了一路 `childAbort.signal`（单点中止某一个子）：父 abort 级联这条
+    // 不变量一个字没松，四路全在才算串对。
+    /combineSignals\(\[request\.signal,\s*parentSignal,\s*timeoutSignal,\s*childAbort\.signal\]\)/);
 });
 
 // ---------------------------------------------------------------------------
@@ -337,8 +339,9 @@ test('D6b 反向：worker 不为子另发 usage/ledger，也不自己发 U2（�
     '子的身份只能经 agentd 要（worker 连 base URL 都不该知道）');
   assert.match(src, /finishSession: \(payload\) => ipcRequest\(MSG\.SUBAGENT_RUN_FINISH, payload\)/,
     '子的终态收敛只有一条路：worker 转 IPC，U2 由 agentd 用子的租约发');
-  assert.match(src, /writer: \{ sessionKey: childSessionId, runId: childRunId, claimToken \}/,
-    '子的 store 请求必须带 writer 三元组（否则 agentd 按**父**身份签名 ⇒ assertSessionKey + 400 双拒）');
+  assert.match(src, /writer: \{ sessionId: childSessionId, runId: childRunId, claimToken \}/,
+    '子的 store 请求必须带 writer 三元组，且字段名是 **`sessionId`**（agentd 读的就是这个名；'
+    + '写成 `sessionKey` 会静默失效 ⇒ 子写入仍按父会话签名，assertSessionKey 必抛）');
 });
 
 // ---------------------------------------------------------------------------
@@ -938,7 +941,11 @@ test('N5 终态收敛走 finishSession（成功与抛错两条路都发；它自
   assert.equal(finished[0].sessionId, CHILD_SESSION_ID);
   assert.equal(finished[0].runId, CHILD_DB_RUN_ID, 'U2 打的是**子 run 的行**，不是父 run、也不是会话 id');
   assert.deepEqual(finished[0].usage, ENGINE_OK.usage, '子的 token 记在子自己那条 ledger 上');
-  assert.equal(typeof finished[0].termination, 'string');
+  // ⚠ 载荷形状是计费能否成立的开关（评审 #3）：portal 的 `finishRun` 读 `termination.reason`，
+  // 字符串会被 400 拒，而本层的失败只是一行 warn ⇒ 症状是「子 run 停在 running、usage 不入 ledger」。
+  assert.equal(typeof finished[0].termination, 'object', 'termination 必须是对象');
+  assert.equal(typeof finished[0].termination?.reason, 'string',
+    '对象里必须带 reason（`{ reason }` 是 U2 的口径，不是本站的自由发挥）');
 
   const threw = [];
   const bad = harness({
@@ -952,7 +959,10 @@ test('N5 终态收敛走 finishSession（成功与抛错两条路都发；它自
   await bad.delegation.execute({ action: 'run', task: 't' }, parentContext());
   assert.equal(threw.length, 1, '抛错那一条路同样要收敛，否则子 run 行永远留在 running');
   assert.equal(threw[0].ok, false);
-  assert.match(String(threw[0].error), /engine blew up/);
+  assert.equal(typeof threw[0].error, 'object', '`runs.error` 的口径是对象 {code,message,retryable}');
+  assert.equal(threw[0].error.code, 'failed');
+  assert.match(String(threw[0].error.message), /engine blew up/, '原始文本留在 message 里，不丢信息');
+  assert.equal(threw[0].error.retryable, false);
 
   const noisy = harness({
     engineResult: ENGINE_OK,

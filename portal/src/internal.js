@@ -314,9 +314,9 @@ async function fetchRun(pool, runId, userId, { forUpdate = false } = {}) {
 
 /** 校验 X-Claim-Token 与当前有效租约一致（防 re-claim 后旧 agentd 双写，runner §6.4）。
  *  F1：同时要求 lease_until > now()（DB 时钟），过期租约一律 409 lease_lost，不得继续写。 */
-async function assertClaimToken(pool, runId, claimToken) {
+async function assertClaimToken(pool, runId, claimToken, { forShare = false } = {}) {
   const res = await pool.query(
-    `SELECT claim_token, status FROM run_queue WHERE run_id = $1 AND lease_until > now()`,
+    `SELECT claim_token, status FROM run_queue WHERE run_id = $1 AND lease_until > now()${forShare ? ' FOR SHARE' : ''}`,
     [runId],
   );
   const row = res.rows?.[0];
@@ -2932,9 +2932,12 @@ function requireUuid(value, field) {
  * @returns {Promise<{session_id: string, run_id: string, claim_token: string, lease_until: any, replayed: boolean}>}
  */
 export async function createSubagentSession(pool, { container, user, body = {}, claimToken, log = console } = {}) {
-  const parentSessionId = requireUuid(body.parent_session_id, 'parent_session_id');
-  const parentRunId = requireUuid(body.parent_run_id, 'parent_run_id');
-  const childRunId = typeof body.child_run_id === 'string' ? body.child_run_id.trim().toLowerCase() : '';
+  // `body = {}` 只兜 `undefined`：客户端发 JSON 字面量 `null` 是合法体，`readJsonBody` 原样解析出
+  // `null` ⇒ 直接取属性会 TypeError ⇒ 500。空体与「字段缺失」同义，一律走 400 `validation_failed`。
+  const src = body ?? {};
+  const parentSessionId = requireUuid(src.parent_session_id, 'parent_session_id');
+  const parentRunId = requireUuid(src.parent_run_id, 'parent_run_id');
+  const childRunId = typeof src.child_run_id === 'string' ? src.child_run_id.trim().toLowerCase() : '';
   const childMatch = SUBAGENT_CHILD_RUN_ID_RE.exec(childRunId);
   if (!childMatch) {
     throw new InternalError(400, 'validation_failed', 'child_run_id 必须是 `sub-<uuid>`（引擎生成的子 run 身份）', {
@@ -2958,7 +2961,10 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
       en: 'X-Claim-Token is required (the parent run lease credential is what authorizes spawning)',
     });
   }
-  await assertClaimToken(pool, parentRunId, token);
+  // ⚠ 父租约的**判定**放在事务里（下面 `BEGIN` 之后），不在这里。放在 `BEGIN` 之前是
+  // check-then-insert：校验通过后父租约仍可能被 reaper 收回/易主，我们就给一个「已经没有主人的
+  // run」生了子。事务内那条带 `FOR SHARE` 的校验会挡住 reaper 对 `run_queue` 行的 UPDATE，
+  // 直到本事务提交 ⇒ 「父还持有租约」与「子已落库」是同一个提交点上的两件事。
 
   // 继承源：子的 user_id / project_id / cwd 逐字取自父会话（子的文件、笔记作用域、工作目录本来就是父那套，
   // `cwdFor` 一直这么解析 ⇒ 继承 cwd 是对现实的描述，也让会话视图自己的 cwd 校验在子会话上仍有意义）。
@@ -2976,6 +2982,8 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
   let committed = false;
   try {
     await client.query('BEGIN');
+    // 父租约校验（带 `FOR SHARE`，见上面那段注释）：与子的插入同事务、同提交点。
+    await assertClaimToken(client, parentRunId, token, { forShare: true });
 
     const inserted = await client.query(
       `INSERT INTO chat_sessions (id, user_id, project_id, cwd, title, kind, parent_session_id, parent_run_id)
@@ -2986,6 +2994,30 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
     );
     if (!inserted.rows?.[0]) {
       // 重入（同一个 child_run_id 再要一次身份）：回读既有那一套，**含同一个 claim_token**。
+      // ⚠ 撞的是**主键**，主键只证明「这个 uuid 已存在」，不证明它是**这个父**生的那个子。
+      // 不核对就把既有 run 的 `claim_token` 回给调用方，等于把不相干 run 的写者凭证交出去——
+      // 拿到它的人随后能对那条 run 做写者动作（fence 通过与否只看 token 对不对）。
+      const owner = await client.query(
+        `SELECT kind, user_id, parent_session_id, parent_run_id FROM chat_sessions WHERE id = $1`,
+        [childSessionId],
+      );
+      const os = owner.rows?.[0];
+      const mismatch = [];
+      if (!os) mismatch.push('session_row_missing');
+      else {
+        if (os.kind !== 'subagent') mismatch.push(`kind=${os.kind}`);
+        if (os.parent_session_id !== parentSessionId) mismatch.push(`parent_session_id=${os.parent_session_id}`);
+        if (os.parent_run_id !== parentRunId) mismatch.push(`parent_run_id=${os.parent_run_id}`);
+        if (os.user_id !== ps.user_id) mismatch.push(`user_id=${os.user_id}`);
+      }
+      if (mismatch.length > 0) {
+        // 回滚而不是一起提交：这一发请求的语义是「我要我的子」，而 uuid 撞上了别人的行。
+        throw new InternalError(409, 'subagent_session_conflict',
+          'child_run_id 派生的子会话已存在，但不属于这个父（重放不能把别人 run 的 token 当结果返回）', {
+          details: { session_id: childSessionId, mismatch, parent_run_id: parentRunId },
+          en: 'the child session id already exists but was not spawned by this parent run',
+        });
+      }
       const existing = await client.query(
         `SELECT r.id AS run_id, q.claim_token, q.lease_until
            FROM runs r JOIN run_queue q ON q.run_id = r.id

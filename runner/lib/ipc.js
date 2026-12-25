@@ -19,6 +19,12 @@ export const MSG = {
    * 并把该子从 agentd 的心跳 `runs[]` 里摘掉。best-effort：写不进去由 reaper 收敛，绝不得把父 run 拖下水。
    */
   SUBAGENT_RUN_FINISH: 'subagent_run_finish',
+  /**
+   * 子 run 的**单点中止**（agentd→worker，issue #1288 评审 #4）：子的租约没了（心跳回包
+   * `lease_lost`，或子的写者请求拿到 409）**不等于父的租约没了**，所以中止面必须能只落在这一个子上。
+   * `{ run_id（父）, child_run_id, reason }`，单向、无回包（与 `ABORT` 同形）。
+   */
+  SUBAGENT_ABORT: 'subagent_abort',
   APPROVAL_REQUEST: 'approval_request',
   RUN_FINISHED: 'run_finished',
   LOG: 'log',

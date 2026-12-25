@@ -198,6 +198,13 @@ process.on('message', (msg) => {
     case MSG.ABORT:
       if (abortController) abortController.abort();
       break;
+    case MSG.SUBAGENT_ABORT:
+      // 只中止**这一个**子 run（`runChild` 自己那把 AbortController），父 run 继续（评审 #4）。
+      // 登记表里没有这个子（已收尾/本来就没有）⇒ `abortChild` 返回 false，这里不动作。
+      if (typeof activeDelegation?.abortChild === 'function') {
+        activeDelegation.abortChild(msg.child_run_id, msg.reason ?? 'lease_lost');
+      }
+      break;
     // 切片 3（MCP 平台）：目录回包与调用回包都是「整条消息」resolve（归一化在调用方，
     // 它需要 ok / servers / result / error 四个字段，只递 result 会丢掉降级信息）。
     case MSG.MCP_CATALOG_RESPONSE:
@@ -261,6 +268,11 @@ function ipcRequest(type, payload) {
 // ---------------------------------------------------------------------------
 let eventCounter = 0;
 let runId = null;
+/**
+ * issue #1288（评审 #4）：`delegation` 是 run 函数里的局部量，而 IPC 消息处理器在**模块作用域**
+ * ⇒ `subagent_abort` 进来时够不着它。这里镜像一份引用（装配段赋值），只用于「中止某一个子」。
+ */
+let activeDelegation = null;
 let attempt = 1;
 let abortController = null;
 /**
@@ -1289,7 +1301,10 @@ async function startRun(msg) {
         makeChildStore: (childSessionId, { runId: childRunId, claimToken }) => makeStore(childSessionId, {
           runId: childRunId,
           request: (method, args) => ipcRequest(MSG.STORE_REQUEST, {
-            method, args, writer: { sessionKey: childSessionId, runId: childRunId, claimToken },
+            // ⚠ 字段名是 **`sessionId`**（agentd 的 `handleStoreRequest` 读的就是这个名）。早期版本这里
+            // 写过 `sessionKey`，而 agentd 读 `sessionId` ⇒ 覆盖**静默失效**，子的写入仍按父会话签名，
+            // `assertSessionKey` 必抛。两边都认（agentd 兼容旧名）但**下行只用一个名**，别再加第三种。
+            method, args, writer: { sessionId: childSessionId, runId: childRunId, claimToken },
           }),
         }),
         // 保活：子 run 执行期父 worker 零 IPC（引擎侧没有 round/tool 回调），agentd 的 F6 watchdog
@@ -1315,6 +1330,8 @@ async function startRun(msg) {
       });
     }
   }
+  // issue #1288（评审 #4）：把引用镜像给模块作用域的 `subagent_abort` 处理器（见 `activeDelegation` 的注释）。
+  activeDelegation = delegation;
   // 工具面（工单 §3-2）：**关掉时逐字等于 `baseToolSchemas`**（判据 7），开了才多一个 `delegate`。
   const tools = [...baseToolSchemas, ...(delegation !== null ? [delegation.definition] : [])];
   // 工单 261214-17：`runToolLoop` 的 `tools` 改成**每轮现算**的 `() => sceneSurface.tools()` 后，

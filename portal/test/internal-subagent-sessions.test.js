@@ -8,7 +8,8 @@
 // 事务语句序列与按语句分流，硬套反而看不清）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSubagentSession, InternalError } from '../src/internal.js';
+import { createSubagentSession, heartbeat, InternalError } from '../src/internal.js';
+import { seedClaimable } from './fake-internal-pool.js';
 
 const USER = '11111111-1111-4111-8111-111111111111';
 const OTHER_USER = '22222222-2222-4222-8222-222222222222';
@@ -21,12 +22,26 @@ const PARENT_CLAIM = 'parent-claim-token';
 
 /** 最小可用假池：按语句文本分流 + 记录事务语句序列（顺序断言是这里的重点，不是装饰）。 */
 class Pool {
-  constructor({ sessions = [], runs = [], leases = [], childSessions = [], parentSessionMissing = false } = {}) {
+  constructor({ sessions = [], runs = [], leases = [], childSessions = [], childRows = [], parentSessionMissing = false } = {}) {
     this.parentSessionMissing = parentSessionMissing;
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
     this.leases = leases;       // run_queue 行（父租约）
-    this.childSessions = new Set(childSessions); // 已存在的子会话主键（幂等重放用）
+    this.childSessions = new Set(childSessions.map((x) => (typeof x === 'string' ? x : x.id)));
+    // 重放归属核对（评审 #7）用的既有子会话行：默认给「**确实是这个父生的**」那一套，
+    // 需要测「uuid 撞上别人的行」时由 `childRows` 覆盖（传对象即可整行替换）。
+    this.childRows = new Map();
+    for (const entry of [...childSessions, ...childRows]) {
+      if (entry && typeof entry === 'object' && entry.missing === true) {
+        // `missing: true` = 「主键撞得上，但归属行读不到」（并发删行的那一格）：先登记的合成行被抹掉。
+        this.childRows.delete(entry.id);
+        continue;
+      }
+      const row = typeof entry === 'string'
+        ? { kind: 'subagent', user_id: USER, parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN }
+        : entry;
+      this.childRows.set(typeof entry === 'string' ? entry : entry.id, row);
+    }
     this.insertedRuns = [];
     this.insertedQueue = [];
     this.txLog = [];
@@ -54,10 +69,20 @@ class Pool {
       const s = this.sessions.find((x) => x.id === params[0]);
       return { rows: s ? [s] : [] };
     }
+    // ③b 重放的归属核对：撞的是主键，主键只证明 uuid 存在，不证明它是这个父生的 ⇒ 必须回读这一行
+    if (sql.includes('SELECT kind, user_id, parent_session_id, parent_run_id FROM chat_sessions WHERE id = $1')) {
+      const row = this.childRows.get(params[0]);
+      return { rows: row ? [{ id: params[0], ...row }] : [] };
+    }
     // ④ 子会话插入（`ON CONFLICT (id) DO NOTHING RETURNING id` ⇒ 撞主键就 0 行）
     if (sql.includes('INSERT INTO chat_sessions')) {
       if (this.childSessions.has(params[0])) return { rows: [] };
       this.childSessions.add(params[0]);
+      // 插入成功 ⇒ 按**这条 INSERT 自己写的值**记下归属（参数序：id, user_id, project_id, cwd,
+      // parent_session_id, parent_run_id）。不记的就是「同一个池里第二次调用被当成别人的行」那种假红。
+      this.childRows.set(params[0], {
+        kind: 'subagent', user_id: params[1], parent_session_id: params[4], parent_run_id: params[5],
+      });
       return { rows: [{ id: params[0] }] };
     }
     // ⑤ 重入回读：子会话已有 run/queue ⇒ 回同一个 claim_token
@@ -97,6 +122,9 @@ class Pool {
         const head = sql.trim().toUpperCase();
         if (head === 'BEGIN' || head === 'COMMIT' || head === 'ROLLBACK') {
           self.txLog.push(head);
+          // 同时进 sqlLog：`txLog` 只答「发生过哪些事务语句」，而「校验发生在 BEGIN 之前还是之后」
+          // 需要**同一条时间轴**上的顺序（评审 #8 的判据就是这条顺序）。
+          self.sqlLog.push(head);
           return { rows: [] };
         }
         return self.query(sql, params);
@@ -276,7 +304,44 @@ test('T9 父租约就是派生资格：缺 X-Claim-Token ⇒ 400；token 不符�
   // 终态的父会释放租约（`lease_until` 过期或 token 清空）⇒ 这里用过期的行代表那一站
   const expired = basePool({ leases: [{ run_id: PARENT_RUN, claim_token: PARENT_CLAIM, status: 'done', unexpired: false }] });
   await expectError(call(expired), { status: 409, code: 'lease_lost' });
-  assert.deepEqual(expired.txLog, [], 'fence 不过时不写任何东西');
+  // 评审 #8：父租约的**判定**必须在事务里（`BEGIN` 之前判 = check-then-insert，判完租约还能易主）。
+  // 所以这里的正确形状是「开了事务、校验没过、干净回滚」，一条写也没有。
+  assert.deepEqual(expired.txLog, ['BEGIN', 'ROLLBACK'], 'fence 在事务内：不过就 ROLLBACK，一条写都不发');
+  const claimSql = expired.sqlLog.find((q) => q.includes('FROM run_queue WHERE run_id = $1'));
+  assert.ok(claimSql, '父租约校验必须发生');
+  assert.match(claimSql, /FOR SHARE/,
+    '带 FOR SHARE：要挡住 reaper 对本父 run_queue 行的 UPDATE，直到本事务提交（否则又是竞态）');
+  const beginAt = expired.sqlLog.indexOf('BEGIN');
+  assert.ok(beginAt >= 0 && expired.sqlLog.indexOf(claimSql) > beginAt,
+    '父租约校验必须发生在 BEGIN **之后**（在 BEGIN 之前判就是 check-then-insert）');
+});
+
+test('T9b 重放的归属核对：uuid 撞别人的行 ⇒ 409，且**不**回读 run/queue（不把别人 run 的 token 交出去）', async () => {
+  for (const [label, row] of [
+    ['kind 不是 subagent', { kind: 'main', user_id: USER, parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN }],
+    ['父会话不是它', { kind: 'subagent', user_id: USER, parent_session_id: OTHER_USER, parent_run_id: PARENT_RUN }],
+    ['父 run 不是它', { kind: 'subagent', user_id: USER, parent_session_id: PARENT_SESSION, parent_run_id: OTHER_USER }],
+    ['属主不是它', { kind: 'subagent', user_id: OTHER_USER, parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN }],
+    ['会话行读不到（并发删行）', null],
+  ]) {
+    // `row === null` 那一格：主键在（撞 ON CONFLICT），但归属行读不到（并发删行）
+    const pool = row === null
+      ? basePool({ childSessions: [CHILD_UUID], childRows: [{ id: CHILD_UUID, missing: true }] })
+      // 主键必须先存在（否则 INSERT 直接成功，走不到重放分支），再由 `childRows` 决定它是谁生的
+      : basePool({ childSessions: [CHILD_UUID], childRows: [{ id: CHILD_UUID, ...row }] });
+    const err = await expectError(call(pool), { status: 409, code: 'subagent_session_conflict' });
+    assert.match(String(err.message), /不属于这个父|别人/, label);
+    assert.ok(!pool.sqlLog.some((q) => q.includes('SELECT r.id AS run_id, q.claim_token')),
+      `${label}：归属没核对过就不许去回读 run/queue（那一步会把 token 交出去）`);
+    assert.ok(!pool.sqlLog.some((q) => q.includes('INSERT INTO run_queue')), `${label}：不许插队列`);
+    assert.deepEqual(pool.txLog, ['BEGIN', 'ROLLBACK'], `${label}：判定不过要回滚，不许 COMMIT`);
+  }
+});
+
+test('T9c body 是 JSON 字面量 null ⇒ 400 validation_failed（不是 TypeError 的 500）', async () => {
+  const pool = basePool();
+  await expectError(call(pool, { body: null }), { status: 400, code: 'validation_failed', field: 'parent_session_id' });
+  assert.deepEqual(pool.txLog, [], '校验都没过 ⇒ 一条 SQL 都不许发');
 });
 
 test('T10 写中途失败 ⇒ ROLLBACK 且错误原样抛出（不留「有会话没有 run」的半状态）', async () => {
@@ -295,4 +360,47 @@ test('T11 父会话行不在（run 成孤儿）⇒ 404 session_not_found，且�
   const pool = basePool({ parentSessionMissing: true });
   await expectError(call(pool), { status: 404, code: 'session_not_found' });
   assert.deepEqual(pool.txLog, [], '继承源都没有 ⇒ 一条写都不许发');
+});
+
+const CHILD_CLAIM = 'child-claim-token';
+
+test('T12 子的租约由父的心跳续期（`runs[]` 带子的条目 + 子自己的 token）；token 不符就续不上，也不牵连父', async () => {
+  // 设计 §5 靠的就是这一条：子的租约 90s、子的默认死线 240s，不续租必然半途失租。
+  // 这里不新建机制——`heartbeat` 只认 `claim_token` + `lease_until`，所以「子能不能续」取决于
+  // agentd 有没有把子追加进 `runs[]`、带的是不是**子自己的** token（runner 侧的形状另有 S5/S6 钉）。
+  const { pool, userId, containerId, runId } = seedClaimable();
+  const user = { id: userId, login: 'alice' };
+  const container = { id: containerId, user_id: userId };
+  // 租约「快到期但还没过期」才是续租的现场：已经过期的租约按 F1 口径**不许**续（那是另一格，T9 管）。
+  pool.queue[0] = { ...pool.queue[0], status: 'claimed', claim_token: PARENT_CLAIM, lease_until: Date.now() + 5000 };
+  const childRunId = 'child-run-1';
+  pool.runs.push({ id: childRunId, session_id: CHILD_UUID, status: 'running', trigger_kind: 'subagent' });
+  pool.queue.push({
+    id: 'q-child', run_id: childRunId, container_id: containerId, owner_container_id: containerId,
+    status: 'claimed', attempts: 1, max_attempts: 1, claim_token: CHILD_CLAIM,
+    lease_until: Date.now() + 5000, created_at: 2,
+  });
+
+  const body = {
+    agent_version: '0.1',
+    runs: [
+      { run_id: runId, status: 'running', worker_pid: 1, claim_token: PARENT_CLAIM },
+      { run_id: childRunId, status: 'running', worker_pid: 1, claim_token: CHILD_CLAIM },
+    ],
+  };
+  const hb = await heartbeat(pool, { container, user, body, log: { warn() {} } });
+  assert.deepEqual(hb.runs.map((r) => r.lease), ['renewed', 'renewed'],
+    '子的条目必须和父的一样被续租（否则 90s 后子写什么都拿 lease_lost）');
+  // 续租的真实形状：推到 90s 后（`LEASE_SECONDS`），不是「稍微往后挪一点」。
+  assert.ok(pool.queue[1].lease_until > Date.now() + 60000,
+    `子的 90s 租约被续上了（实际 lease_until = ${new Date(pool.queue[1].lease_until).toISOString()}）`);
+
+  // token 换了（别人 re-claim 过这个子）⇒ 续不上，而且**只**死子这一条：父那条仍是刚续满的
+  pool.queue[1].claim_token = 'rotated-by-someone-else';
+  const again = await heartbeat(pool, { container, user, body, log: { warn() {} } });
+  assert.equal(again.runs[0].lease, 'renewed', '子的租约问题不许牵连父的续租');
+  assert.equal(again.runs[1].lease, 'lease_lost');
+  assert.equal(again.runs[1].reason, 'reclaimed', '答案要说清是「被别人认领走了」，不是「过期」——agentd 按这个分岔');
+  assert.ok(pool.queue[1].lease_until > Date.now(),
+    'token 不符时**一条续租 SQL 都不该发**：租约原样留给新持有者（没被我们续到 +90s 才是对的）');
 });

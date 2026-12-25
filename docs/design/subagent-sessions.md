@@ -82,12 +82,16 @@ parent_run_id     uuid REFERENCES runs (id),
 CHECK (kind = 'main' OR parent_session_id IS NOT NULL)
 ```
 
-plus `CREATE INDEX IF NOT EXISTS chat_sessions_parent_session_idx ON chat_sessions (parent_session_id)` (partial-free: the
-column is NULL for every main session and NULLs are not indexed in a b-tree scan of consequence, so a plain index on the
-column serves "list the children of this session" and costs nothing on main rows).
+plus `CREATE INDEX IF NOT EXISTS chat_sessions_parent_session_idx ON chat_sessions (parent_session_id)`. It is a **plain**
+index, and not for a cost argument: a b-tree **does** store entries for NULL keys, so every main session leaves one index
+entry behind — the cost is one entry per session, not zero. Plain was chosen so the write path never has to reason about
+predicate coverage and so a reverse query (`parent_session_id IS NULL`) can use the same index; when the main-session count
+makes those entries expensive, switch to a partial index (`WHERE parent_session_id IS NOT NULL`).
 
 `runs.trigger_kind` gains a fifth value `'subagent'`. The column's CHECK arrived in migration 0024 as an inline table
-constraint, so 0070 drops `runs_trigger_kind_check` and re-adds it with the widened list — the existing four values are
+constraint, so 0070 does **not** drop it by a guessed fixed name: it queries `pg_constraint` for `contype='c'` definitions
+whose `pg_get_constraintdef` mentions `trigger_kind`, drops whatever it finds (Postgres may have added a disambiguation
+suffix), and only then re-adds the widened list **under** the fixed name `runs_trigger_kind_check` — the existing four values are
 restated verbatim, and the `DEFAULT 'user_send'` guard from 0024 is re-checked after the swap so a botched rebuild cannot
 silently change what an ordinary send means.
 
@@ -146,7 +150,8 @@ Two new IPC methods (`runner/lib/ipc.js`), both answered by agentd because **onl
 
 The store for a child is `makeStore(childSessionId, { runId: childRunId, request })`, where that `request` stamps every
 store call with the child's writer identity. agentd's store route therefore needs a per-request writer override
-(`sessionKey` / `runId` / `claimToken`) instead of reading `ctx.sessionId` / `ctx.runId` / `ctx.claimToken` unconditionally —
+(wire fields `sessionId` / `runId` / `claimToken`; `sessionKey` is still accepted for an older worker, but it is not the
+name new workers send) instead of reading `ctx.sessionId` / `ctx.runId` / `ctx.claimToken` unconditionally —
 without it the child's `appendRound` is rejected twice over: `assertSessionKey` compares the key against the **parent's**
 session, and `?run_id=` would carry the parent's run, which portal answers with `400 transcript_key_mismatch`.
 
@@ -212,7 +217,7 @@ and is written verbatim into `runs.termination` — the same `{reason, detail?}`
   transcript projection, its events from `run_events`. This is the whole point of the ticket — the child is now readable by
   the machinery that already exists (the UI that consumes it is the next ticket).
 - `GET /api/sessions/:id/delegates[/:childRunId]` are **kept** (roster files are still the roster's home, and the transcript
-  mirror is still written). Their responses gain `session_id`: the child session id, read from `chat_sessions` by
+  mirror is still written). Their responses gain `sessionId`: the child session id, read from `chat_sessions` by
   `parent_run_id` (one query per page, not one per item). `null` means "this child predates the ticket, it has no session" —
   not an error, and not a filter: such items keep appearing.
 - `kind='subagent'` rows do not appear in the sidebar's macro group either (`origin` stays `human`): the discriminator for
@@ -236,7 +241,7 @@ and is written verbatim into `runs.termination` — the same `{reason, detail?}`
 | Migration head 70, no holes, no baseline rewrite, `kind` / `parent_*` / widened `trigger_kind` present with guards | `portal/test/migrations.test.js` |
 | The create endpoint is one transaction, idempotent (same triple, same token), rejects a foreign parent session, a parent run of another session, and a parent whose lease is gone | `portal/test/internal-subagent-sessions.test.js` |
 | The child's lease renews through the heartbeat and a stale token does not | `portal/test/internal-subagent-sessions.test.js` |
-| Session lists exclude `kind='subagent'` by default in **both** forms, `kind=subagent` lists only children, an invalid `kind` is a 400 | `portal/test/sessions-list-kind.test.js` |
-| Delegate responses carry `session_id`, legacy children carry `null`, no per-item query | `portal/test/delegation.test.js` |
+| Session lists exclude `kind='subagent'` by default in **both** forms, `kind=subagent` lists only children, an invalid `kind` is a 400 | `portal/test/sessions-list.test.js` |
+| Delegate responses carry `sessionId`, legacy children carry `null`, no per-item query | `portal/test/delegation.test.js` |
 | A child run writes its transcript to its own session key with its own token, mirrors to the file, and a mirror failure does not fail the child | `runner/test/delegation.test.js` |
 | The parent's `RUN_FINISHED.usage` is the parent's own usage; child usage no longer merges | `runner/test/delegation.test.js` |

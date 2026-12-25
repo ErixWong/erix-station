@@ -77,11 +77,16 @@ parent_run_id     uuid REFERENCES runs (id),
 CHECK (kind = 'main' OR parent_session_id IS NOT NULL)
 ```
 
-外加 `CREATE INDEX IF NOT EXISTS chat_sessions_parent_session_idx ON chat_sessions (parent_session_id)`（不必做部分索引：
-主会话该行恒为 NULL，NULL 不进 b-tree 有效条目，普通索引即可服务「列这个会话的子」，在主会话行上零成本）。
+外加 `CREATE INDEX IF NOT EXISTS chat_sessions_parent_session_idx ON chat_sessions (parent_session_id)`，是一条**普通**索引，
+而选它**不是**因为「NULL 不进索引所以零成本」——那话是错的：b-tree **会**为 NULL 键存条目，每个主会话都留下一条索引项
+（成本 = 会话数，不是零）。选普通索引的真实理由只有两条：写入路径不必区分「谓词覆不覆盖」，以及反向查询
+（`parent_session_id IS NULL`）也用得上同一根索引。等主会话体量让那些条目变贵的那天，再换部分索引
+（`WHERE parent_session_id IS NOT NULL`）。
 
 `runs.trigger_kind` 新增第五个值 `'subagent'`。该列的 CHECK 在迁移 0024 里是随 `ADD COLUMN` 内联建的表约束，所以 0070
-DROP 掉 `runs_trigger_kind_check` 再按扩了值域的清单重建——原有四个值逐字重申，并且照 0024 的后置守卫**重建之后再验一次**
+**不按固定名去猜着删**：先在 `pg_constraint` 里按 `contype='c'` 且 `pg_get_constraintdef` 提到 `trigger_kind` 现查现删
+（Postgres 可能给内联约束加了消歧后缀），删完才按固定名 `runs_trigger_kind_check` 用扩了值域的清单重建——原有四个值逐字重申，
+并且照 0024 的后置守卫**重建之后再验一次**
 `DEFAULT 'user_send'`：重建约束时把默认值漂掉，症状是「每一次普通发送都被记成别的触发口径」，必须让它当场红。
 
 `DEFAULT 'main'` 就是兼容层：所有存量行、所有现存插入点（`createSession`、宏会话）零改动继续跑，这也是迁移里没有回填的
@@ -133,7 +138,8 @@ agentd 把某个 worker 名下每个活着的子 run 连同它自己的 `claim_t
 | `subagent_run_finish` | worker → agentd（请求/响应） | 用**子的** claim token 调 `PUT /api/internal/runs/<childRunId>/state`，随后把子从心跳清单里摘掉 |
 
 子的 store 是 `makeStore(childSessionId, { runId: childRunId, request })`，这个 `request` 给每一次 store 调用盖上子的写者
-身份。agentd 的 store 路由因此需要一个**按请求**的写者覆盖（`sessionKey` / `runId` / `claimToken`），不能再无条件读
+身份。agentd 的 store 路由因此需要一个**按请求**的写者覆盖（wire 字段名 `sessionId` / `runId` / `claimToken`；旧 worker
+下行的 `sessionKey` 继续认，但它不是新代码用的名字），不能再无条件读
 `ctx.sessionId` / `ctx.runId` / `ctx.claimToken`——不覆盖的话子的 `appendRound` 会被连拒两次：`assertSessionKey` 拿键去比
 **父**的会话，而 `?run_id=` 带的是父 run，portal 回 `400 transcript_key_mismatch`。
 
@@ -191,7 +197,7 @@ runChild 返回 → worker 发 subagent_run_finish → agentd PUT /api/internal/
 - `GET /api/sessions/:id` 对子会话**不需要任何特判**就能用：它就是一行会话，消息来自 transcript 投影，事件来自
   `run_events`。这正是本单的全部意义——子从此可被那套已经存在的机器读到（消费它的 UI 是下一单）。
 - `GET /api/sessions/:id/delegates[/:childRunId]` **保留**（名册文件仍是名册的家，transcript 镜像也仍在写）。它们的响应
-  新增 `session_id`：子的会话 id，按 `parent_run_id` 从 `chat_sessions` 读（**每页一次查询**，不是每条一次）。`null` 的含义
+  新增 `sessionId`：子的会话 id，按 `parent_run_id` 从 `chat_sessions` 读（**每页一次查询**，不是每条一次）。`null` 的含义
   是「这个子出生在本单之前，它没有会话」——不是错误，也不是过滤条件：这些条目照旧出现。
 - `kind='subagent'` 的行也不进侧栏的「自动化」分组（`origin` 保持 `human`）：子的判别式是 `kind`，`origin` 继续只回答它
   本来在回答的那个问题。
@@ -212,7 +218,7 @@ runChild 返回 → worker 发 subagent_run_finish → agentd PUT /api/internal/
 | 迁移 head 70、连续无空洞、基线未回写、`kind` / `parent_*` / 扩值域的 `trigger_kind` 齐备且带守卫 | `portal/test/migrations.test.js` |
 | 建子端点是单事务、幂等（同一套三元组、同一个 token），拒绝异主父会话、跨会话父 run、以及租约已失效的父 | `portal/test/internal-subagent-sessions.test.js` |
 | 子的租约经心跳续期，过期 token 续不上 | `portal/test/internal-subagent-sessions.test.js` |
-| 会话列表两种形态都默认排除 `kind='subagent'`，`kind=subagent` 只列子，非法 `kind` 是 400 | `portal/test/sessions-list-kind.test.js` |
-| delegates 响应带 `session_id`，legacy 子为 `null`，且不产生按条查询 | `portal/test/delegation.test.js` |
+| 会话列表两种形态都默认排除 `kind='subagent'`，`kind=subagent` 只列子，非法 `kind` 是 400 | `portal/test/sessions-list.test.js` |
+| delegates 响应带 `sessionId`，legacy 子为 `null`，且不产生按条查询 | `portal/test/delegation.test.js` |
 | 子 run 把 transcript 写进自己会话的键、用自己的 token，并镜像到文件；镜像失败不拖垮子 | `runner/test/delegation.test.js` |
 | 父的 `RUN_FINISHED.usage` 就是父自己的 usage，子的不再并入 | `runner/test/delegation.test.js` |

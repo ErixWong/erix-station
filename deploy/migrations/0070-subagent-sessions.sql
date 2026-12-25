@@ -14,16 +14,34 @@
 --      反向不约束（`kind='main'` 带父会话是无害的冗余），因为没有任何读侧按那个方向取数。
 --   ④ `runs.trigger_kind` 新增第五个值 `'subagent'`：与 `'synthetic'`（宏/审查/教练）的分工同 0051 的理由——
 --      混在一起就数不出归属。值的语义 = 「这个 run 是被 `delegate` 派生的子 run」。
---   ⑤ 部分场景的索引：`chat_sessions (parent_session_id)`。主会话这一列恒 NULL，NULL 不产生有效 b-tree 条目
---      ⇒ 普通索引即可服务「列某个会话/父 run 的子」，在主会话行上零成本。
+--   ⑤ 读侧「按父查子」的索引：`chat_sessions (parent_session_id)`，**普通**索引（不是 partial）。
+--      ⚠ 别把「NULL 不进索引」当常识套到它身上：普通 b-tree **是**为 NULL 键存条目的，所以主会话行
+--      每行都留下一条索引项（成本 = 会话数，不是零）。选普通索引的理由只有两条：写入路径不用区分
+--      「带谓词/不带谓词」的索引选择、以及将来 `parent_session_id IS NULL` 这类反向查询也用得上它。
+--      真到了主会话体量让这条索引变贵的那天，再换 partial 索引（`WHERE parent_session_id IS NOT NULL`）。
 --
 -- 数据处置：**零数据变更**。不回填、不删行、不改既有列。
 --
 -- 回滚：**加列可回滚**（`ALTER TABLE chat_sessions DROP COLUMN kind, DROP COLUMN parent_session_id,
---   DROP COLUMN parent_run_id` + 恢复 0024 那条四值 CHECK），但**已建出来的子会话行会失去解释**——
---   `runs.trigger_kind='subagent'` 在旧约束下直接违反 CHECK ⇒ 回滚前必须先
---   `DELETE FROM runs WHERE trigger_kind='subagent'`（连带其会话行），否则回滚本身会失败。
---   这是「先上新代码、后回滚」的正常代价，不是数据损坏。
+--   DROP COLUMN parent_run_id` + 恢复 0024 那条四值 CHECK），但**必须先清掉子数据**，而清数据的顺序
+--   由真实外键决定，不是想当然：
+--
+--   ⚠ 这里**没有**任何 `ON DELETE CASCADE`（`schema.sql` 里引用 `runs (id)` 的 12 张表全是默认 NO ACTION：
+--   `run_queue`、`usage_ledger`、`run_events`、`transcript_rounds`、`messages.run_id`、`tool_calls`、
+--   `tool_outputs`、`judge_decisions`、`approvals`、`artifacts`、`run_checkpoints`、`port_allocations`）。
+--   所以 `DELETE FROM runs WHERE trigger_kind='subagent'` **不会**「连带其会话行」——它连 run 自己都删不掉，
+--   会被上面那些 FK 当场挡住。真实顺序（自上而下）：
+--     1) 删子 run 的依赖行：`DELETE FROM <上表> WHERE run_id IN (SELECT id FROM runs WHERE trigger_kind='subagent')`
+--        （`usage_ledger` 的 `day` 是分区键，按子分区删即可）；
+--     2) 删子会话自己的 `chat_sessions` 行：`DELETE FROM chat_sessions WHERE kind='subagent'`——注意它们被
+--        `runs.session_id REFERENCES chat_sessions (id)` 挡着，所以必须在第 3 步**之前**删不了，实际做法是
+--        先删 `runs`（第 3 步）再删会话；而反过来子会话的 `parent_run_id` 又**指向父 run**（0070 新加的外键），
+--        留着子会话行就删不掉父 run ⇒ 两步之间只能按「先子 run 行、后子会话行、父 run 不受影响」走；
+--     3) `DELETE FROM runs WHERE trigger_kind='subagent'`；
+--     4) `DELETE FROM chat_sessions WHERE kind='subagent'`；
+--     5) `ALTER TABLE chat_sessions DROP COLUMN ...` + 恢复四值 CHECK（先 `DROP CONSTRAINT` 再 `ADD`）。
+--   这是「先上新代码、后回滚」的正常代价，不是数据损坏；而 `runs.trigger_kind='subagent'` 在旧四值 CHECK 下
+--   直接违反约束，所以第 3 步**不是可选**——跳过的话回滚的 DDL 会当场失败。
 --
 -- 幂等可重放（deploy/migrations/README.md 单文件约定）：
 --   * 两条 `ADD COLUMN IF NOT EXISTS`、`CREATE INDEX IF NOT EXISTS` 第二遍是零 DDL 空操作；
@@ -31,13 +49,15 @@
 --     命名，重放时「列已在 ⇒ 整条 ADD 被跳过」让约束的存在性无法从语句本身推出来）；
 --   * `runs.trigger_kind` 的约束替换是**按 pg_constraint 现查 + 现删**（不只认名字：0024 那条是内联建的，
 --     在个别库里 Postgres 可能给它加了消歧后缀），删完再按新值域建固定名字；已经含 `'subagent'` ⇒ 整段跳过；
---   * 事务边界归 `portal/src/migrate.js`，故本文件**不写** BEGIN/COMMIT；`SET lock_timeout` 让「被长事务
---     挡住」变成可重试错误；末尾 DO 块只读，打印重放证据。
+--   * 事务边界归 `portal/src/migrate.js`（每个迁移文件跑在一个 `BEGIN` … `COMMIT` 里），故本文件**不写**
+--     BEGIN/COMMIT；超时用 **`SET LOCAL`**：`portal/src/migrate.js` 跑在**池化连接**上，裸 `SET` 是会话级，
+--     连接带着它回池后会继续影响后续请求（别人的 DDL 莫名被 5s 掐断）。`SET LOCAL` 随本事务结束失效。
+--     末尾 DO 块只读，打印重放证据。
 --
 -- 为什么不动 baseline `docs/data/schema.sql`：`portal/src/migrate.js` 对整份 schema.sql 文本算 sha256 做
 --   `0000_baseline` 校验，改一个字节 = 现存库全部 `refusing to start`（AGENTS §8.7/§8.8；先例 0003/0041/0057/0069）。
 
-SET lock_timeout = '5s';
+SET LOCAL lock_timeout = '5s';
 
 -- ①②③ 会话判别式与两条父指针。列用 IF NOT EXISTS，约束按名字 + `pg_constraint` 现查后补。
 ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'main';
