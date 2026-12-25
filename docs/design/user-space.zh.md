@@ -79,11 +79,7 @@
 │   └── .cache/station/spool/   # 事件 spool（agentd/worker 写，平台不碰）
 ├── platform/git/               # 平台托管 Git 凭据（#399；portal 独占写，ro bind 进容器 /run/erix/git）
 │   └── credentials             # credential-store 行格式；镜像 /etc/gitconfig 的 fill-only helper 读它
-├── projects/<project>/         # 仓库目录（agent clone 目标）
-│   ├── .gitignore              # 平台文件（忽略 .erix/ 等，§11）
-│   └── .erix/
-│       ├── ports.json          # 平台文件（该项目的端口派生视图）
-│       └── AGENTS.md           # 平台文件（该项目级约定，含 clone 指引，§11）
+├── projects/<project>/         # 仓库目录（agent clone 目标）——平台不往这里写任何文件（项目级物化已随 P5 退役）
 ├── worktrees/<project>-<runId>/# 历史遗留：D8 修订后 agentd 不再建 worktree（老用户空间里可能仍存在；平台不创建也不回收）
 └── cache/                      # 依赖缓存（pnpm store / npm / pip；FDE 自管）
 ```
@@ -121,7 +117,7 @@
 
 **落地**：
 1. `station-agentd` 在**容器启动时**读一次 `~/.erix/manifest.json` + `~/.erix/config.json`，校验完整性（§5.4）。
-2. 每次 claim 到 run、fork worker **之前**，agentd 重读 `~/projects/<project>/.erix/ports.json`（经 manifest 校验，§5.4），把**本次 run 的快照**通过 `run_start` 传给 worker（runner §5）。
+2. 每次 claim 到 run、fork worker **之前**，agentd 重读 `~/.erix/ports.json`（经 manifest 校验，§5.4），把**本次 run 的快照**通过 `run_start` 传给 worker（runner §5）。
 3. worker 组装 `runToolLoop` 时读 `~/.erix/config.json`（provider 源）——这是**每次 run 前读**的另一半。
 4. run 进行中端口变更**不回刷**正在跑的 run：该 run 继续用自己启动时的快照，新 run 才会看到新值。这是可接受的短暂偏斜（§10）。
 
@@ -141,7 +137,7 @@
 | `/home/<user>/.erix/mcp.json` | JSON（`{"mcpServers":{}}` 空骨架） | **不再物化**——MCP 现走 portal catalog（见 `docs/design/mcp-platform.md`） | 不适用（旧通道；对账把盘上残留当 stale 删除） | 不适用 | 否 |
 | `/home/<user>/.erix/manifest.json` | JSON（§4.3.3） | materializer | agentd / worker（多文件一致性校验） | `0444` | 是（generation 随任一批次递增） |
 | `/home/<user>/AGENTS.md` | Markdown（**工位约定 + 平台约束的单一真相**：目录/环境事实/clone 约定 + 预览访问要求链，§4.1.2） | **不再物化**——portal 在 claim 时随 ticket 把约定正文注入 system prompt（#451，§4.1.2；`buildFilePlan` 已移除它，对账把盘上残留当 stale 删除） | FDE / agent（只经注入的 system prompt 读到） | 不适用（不再是盘上文件） | 否 |
-| `/home/<user>/projects/<project>/.erix/ports.json` | JSON（§4.3.1） | materializer | agentd / worker（取端口，永不写，规格 §8.4） | `0644` | **是**（本文件就是 allocation 的派生视图） |
+| `/home/<user>/projects/<project>/.erix/ports.json` | —（已退役：P5 去项目化后 FDE 级 `~/.erix/ports.json` 是唯一端口视图） | **不再物化** | 不适用 | 无 | 否 |
 | `/home/<user>/projects/<project>/.erix/AGENTS.md` | Markdown（项目级约定 + clone 指引） | **不再物化**（P5 已退役项目级物化） | FDE / agent | 无 | 否 |
 | `/home/<user>/projects/<project>/.gitignore` | 纯文本（含 `.erix/`） | **不再物化**（P5 已退役） | git（clone/checkout 时忽略平台文件） | 无 | 否 |
 
@@ -512,8 +508,8 @@ materializer 所有写入路径**只能由 DB 白名单值派生**，并做符�
 | 触发 | 触发方 | 范围 |
 |---|---|---|
 | onboarding（建 FDE） | materializer（portal） | 该 FDE 全量：`home/` 骨架 + `~/.erix/{config,ports,capabilities}.json` + `bin/github-pinproxy.py` + 空 `projects/ cache/`（v0.1.x 还含空 `worktrees/`，已随 D8 修订 + #81 P2.5 拆除；平台约定**不**物化——随 claim ticket 注入） |
-| 建项目 / 删项目 | materializer | 该项目目录 + 该 FDE `manifest.json` |
-| 端口分配 / 释放 | materializer | 该项目 `ports.json` + `manifest.json` |
+| 建项目 / 删项目 | portal（`projects.js` / `sessions.js`） | 宿主上的该项目目录 + 该 FDE `manifest.json`——**项目目录里没有任何平台文件**（项目级物化已随 P5 退役） |
+| 端口分配 / 释放 | materializer | 该 FDE 的 `~/.erix/ports.json` + `manifest.json` |
 | **portal / 容器重建后** | materializer 的**启动对账**（topology §8「portal/Traefik 启动时从 DB 全量重建缺失状态」） | 全 FDE 全量：逐 FDE 比对 manifest `sha256`，缺失/不一致即重物化 |
 | **FDE 容器重建** | reconciler 检测容器 recreate → materializer 重物化该 FDE | 该 FDE 全量（保证新容器拿到完整、自洽文件；bind mount 数据本就在，重物化是幂等确认） |
 | 定时对账 | materializer（周期，如每 5min ⚠️） | 漂移检测：manifest 记录 vs DB 派生 vs 磁盘实际，三向比对，漂移即修 + 告警 |
@@ -542,16 +538,15 @@ materializer 所有写入路径**只能由 DB 白名单值派生**，并做符�
 
 ### 9.2 用户 clone 覆盖平台文件怎么办
 
-平台把**会与 clone 冲突的文件全部收进 `.erix/`（gitignored）**，使 clone/checkout 天然不碰它们：
+平台已**不再往项目目录写任何文件**（项目级物化随 P5 整体退役：无 `.gitignore`、无 `.erix/ports.json`、无 `.erix/AGENTS.md`）。所有平台文件都在 `~/.erix/` 与 `~/bin/`——在任何项目仓库之外——所以在 `~/projects/<project>` 里 clone/checkout 碰不到它们：
 
 | 平台文件 | 是否会与 clone 冲突 | 处置 |
 |---|---|---|
-| `.erix/ports.json`、`.erix/AGENTS.md` | **否**——在 `.gitignore` 里，git 永不 track/checkout 它们 | 无需处置 |
-| `.gitignore`（项目根） | 会：仓库自带 `.gitignore` 时冲突 | 见下 |
-| 项目根 `AGENTS.md` | **会**：仓库通常自带 `AGENTS.md` | **平台不写项目根 `AGENTS.md`**——项目级约定放 `.erix/AGENTS.md`（§2.3） |
+| 所有平台文件（`~/.erix/*`、`~/bin/github-pinproxy.py`） | **否**——在 FDE 家目录下，不在任何仓库内 | 无需处置 |
+| 项目根 `AGENTS.md` | 已不是平台文件（平台约定随 claim ticket 注入）；仓库自带的 `AGENTS.md` 归仓库自己 | 无需处置 |
 
-- **`.gitignore` 冲突策略**：平台写的是**最小** `.gitignore`（只含 `.erix/`）。若仓库自带 `.gitignore` 在 clone/checkout 时覆盖平台版 → 平台在**下次对账**检测到 `.erix/` 未 ignore，则**把 `.erix/` 行追加/合并**回去（读仓库 `.gitignore` 现有行 + 确保 `.erix/` 在其中，原子重写）。这是唯一一处「平台会合并回写仓库文件」的例外，因为它直接关系到平台文件不被 git 干扰。
-- **clone 方式指引**（随平台约定注入 system prompt；平台不再物化项目级 `.erix/AGENTS.md` 与 `.gitignore`）：目录非空时（如已含 `.erix/`），FDE 用 `git init + remote add + fetch + checkout` 或 `clone 到临时目录再搬移`。
+- **旧的 `.gitignore` 冲突策略已退役**：平台不再写项目级 `.gitignore`，也不再往仓库 `.gitignore` 里合并回写 `.erix/`。
+- **clone 方式指引**（随平台约定注入 system prompt）：项目目录可能已有 FDE 自己的文件（如 `.git/`），FDE 用 `git init + remote add + fetch + checkout` 或 `clone 到临时目录再搬移`。
 
 ### 9.3 用户手改平台文件会怎样
 
