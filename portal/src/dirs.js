@@ -217,6 +217,8 @@ function resolveJailedRoot({
       // issue #726 附带：工作台侧同 `resolveJailedUnderProjects` 收紧——路径段是
       // `.git` 且该段是目录 ⇒ 拒绝（git 元数据不泄给预览/树）。
       // `.gitignore` 这类同名前缀文件不受影响。
+      // 列表侧与这条守卫是一对：`fileTree` 与 `fileTreeUnderProjects` 都不把 `.git` 目录列出来，
+      // 否则树里就是一个**必然 400 的死节点**。守卫本身不许撤——它防的是直接传 `path` 的请求。
       if (seg === '.git' && st.isDirectory()) {
         throw new DirError('validation_failed', 'path 不得进入 .git 目录', {
           en: 'path must not enter the .git directory',
@@ -240,8 +242,11 @@ const FILE_TREE_MAX_LIMIT = 2000;
  * 本函数只保留自己的语义：目标必须是目录，否则 400（文件点击是 P6 预览，不在树里）。
  * issue #1213 第一片：加上 keyset 分页（与 `fileTreeUnderProjects` 同一复合游标口径
  * `<rank>:<name>`，`rank` ∈ `d`|`f`），`limit` 默认 500、上限 2000，非法 `after` ⇒ 400
- * `validation_failed` + `details.field='after'`。**过滤/牢笼语义一字未动**（这里仍按
- * `isSafeDirName` 过滤，不额外排除 `.git`——那是管理台入口的口径）。
+ * `validation_failed` + `details.field='after'`。
+ * 过滤口径（#726 配套）：`isSafeDirName` + **不列 `.git` 目录**——与 `fileTreeUnderProjects` 同一口径：
+ * 守卫 `resolveJailedRoot` 拒绝进入它，列出来就是一个必然 400 的死节点。`.git` 作为**文件**
+ * （worktree / submodule 的 gitfile）仍列出。keyset 分页跑在过滤**之后**，故游标比较的集合就是
+ * 可见集合：不漏项也不重发（包括旧客户端拿着 `after=d:.git` 回来的情形）。
  */
 export async function fileTree({
   userSpaceRoot, fdeName, cwd, relPath = '.', after = null, limit = FILE_TREE_DEFAULT_LIMIT,
@@ -259,8 +264,13 @@ export async function fileTree({
   const entries = [];
   for (const d of fs.readdirSync(target, { withFileTypes: true })) {
     if (!isSafeDirName(d.name)) continue;
-    if (d.isDirectory()) entries.push({ name: d.name, type: 'dir' });
-    else if (d.isFile()) entries.push({ name: d.name, type: 'file' });
+    if (d.isDirectory()) {
+      // 只排除 `.git` 目录（#726 的守卫对它是「拒绝进入」，列出来等于给面板一个必然 400 的死节点）。
+      // 口径与 `fileTreeUnderProjects` 一致：其余点开头目录（`.github` / `.erix` / `.vscode`）照列。
+      // `.git` 作为**文件**（worktree / submodule 的 gitfile）不受影响：守卫只拦目录。
+      if (d.name === '.git') continue;
+      entries.push({ name: d.name, type: 'dir' });
+    } else if (d.isFile()) entries.push({ name: d.name, type: 'file' });
     // 其余类型（symlink/socket 等）不列出：树面板只认 dir/file，symlink 既不显示也不跟随。
   }
   // 确定性输出：目录在前、各按名称码点字典序（与 locale 无关，同快照字节级相同）。

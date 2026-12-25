@@ -51,7 +51,7 @@
 | Project | `PATCH /api/projects/:id` | **retired `410 project_api_retired`** (§3.5) |
 | Project | `DELETE /api/projects/:id` | **retired `410 project_api_retired`** (§3.6) |
 | Directory | `GET /api/dirs` | Directory dropdown: the first-level directories of `~/projects/` + a badge for non-terminal runs (P5 "directories are projects"; **this table had missed it before, now added**). **Page-number pagination (#1213, §1.3)**: `?page=&page_size=` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }` (ordering `name ASC`) |
-| Directory | `GET /api/files/tree?cwd=&path=&after=&limit=` | One-level lazy expansion of the directory tree (read-only, rejects symlinks segment by segment; missed before, now added). **keyset pagination (#1213)**: `limit` defaults to 500, capped at 2000; `after` is an opaque composite cursor `<rank>:<name>` (`rank` in `d`\|`f`, directories first + code-point order on the name; an invalid `after` gives 400 `validation_failed` with `details.field='after'`); the response is `{entries, truncated, next_after}` (`next_after` is `null` when `truncated === false`) |
+| Directory | `GET /api/files/tree?cwd=&path=&after=&limit=` | One-level lazy expansion of the directory tree (read-only, rejects symlinks segment by segment; missed before, now added). **keyset pagination (#1213)**: `limit` defaults to 500, capped at 2000; `after` is an opaque composite cursor `<rank>:<name>` (`rank` in `d`\|`f`, directories first + code-point order on the name; an invalid `after` gives 400 `validation_failed` with `details.field='after'`); the response is `{entries, truncated, next_after}` (`next_after` is `null` when `truncated === false`). **A `.git` directory is not listed** (the jail refuses to enter it, #726 —— a listed node that cannot be opened is a guaranteed 400) |
 | Directory | `GET /api/file?cwd=&path=` | Read-only preview of a single file (≤ 2MB, over the limit errors out rather than truncating; missed before, now added) |
 | Directory | `GET /api/git-light?cwd=` | **the wrap-up light** (issue #359, decision D9): `{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`; read-only, zero writes, the host reads `.git` directly. **discovery is limited to within 2 levels of the project directory** (root = depth 0, `root/x` = 1, `root/x/y` = 2; repos at depth 3 and below do not participate, and `partial` is not recorded, #494). **if the scan did not finish (budget exhausted by directory count or repo count capped), only the green/yellow promise is voided, not the red already seen** (`partial:true` but `light:red` is kept, #494). **runtime prerequisite: the image needs `git`** (the `portal/Dockerfile` apt layer), and when it is missing everything reports `grey / git_unavailable` |
 | Admin | `GET /api/admin/fdes/:fdeName/git-credential` | Queries a Git credential's host, username and mask |
@@ -4825,9 +4825,10 @@ Parameter rules:
   so paging to the end yields exactly the full set (carrying a bare `name` would skip, as a whole group, the files whose names sort after the directory names).
   When `truncated=true`, `next_after` = the same-format cursor of this page's last item; **when `truncated=false`,
   `next_after=null`**; a malformed `after` (missing `:` or a `rank` that is not `d`/`f`) ⇒
-  `400 validation_failed` with the message `after 非法` —— in English: invalid after (zh/en pair, see portal/src/dirs.js:380; `details.field='after'`).
+  `400 validation_failed` with the message `after 非法` —— in English: invalid after (zh/en pair, see portal/src/dirs.js#parseTreeCursor; `details.field='after'`).
 - The file tree lists only the two types `dir` / `file`: symlinks are neither listed nor followed; **the only exclusion is the
-  `.git` directory** (its metadata must not leak, same rule as #726); every other dot-directory (`.github/`, `.erix/`,
+  `.git` directory** (its metadata must not leak, same rule as #726; **the workbench `GET /api/files/tree` applies the same exclusion** —— a listed node that the jail refuses to open would be a guaranteed 400);
+  every other dot-directory (`.github/`, `.erix/`,
   `.vscode/`) and every dot-file (`.gitignore` / `.gitattributes` / `.env`) is listed as usual and
   previewed as usual —— they are what people come to investigate.
 
@@ -4837,10 +4838,11 @@ Error rules:
   (`{"error":{"code":"not_found","message":"session not found","retryable":false}}`),
   so existence is not leaked (§1.2 convention).
 - All four file-path cases are `400 validation_failed` carrying `details.field='path'`: some segment is `..`
-  or an absolute path escapes ⇒ `path 不得逃逸目录根` —— in English: path must not escape the directory root, anchor portal/src/dirs.js:178; some segment is a symlink ⇒ `path 含符号链接，拒绝读取` —— in English: path contains a symlink; refusing to read, anchor portal/src/dirs.js:343;
-  some segment is the `.git` **directory** ⇒ `path 不得进入 .git 目录` —— in English: path must not enter the .git directory, anchor portal/src/dirs.js:350 (this line applies only to this section's two file endpoints,
-  the workbench-side tightening of the same rule belongs to issue #726); a `files/tree` path that points at a file ⇒ `path 必须是目录` —— in English: path must be a directory, anchor portal/src/dirs.js:404,
-  a `file` path that points at a directory ⇒ `path 必须是文件` —— in English: path must be a file, anchor portal/src/dirs.js:685. A path that does not exist ⇒ `404 not_found`
+  or an absolute path escapes ⇒ `path 不得逃逸目录根` —— in English: path must not escape the directory root, anchor portal/src/dirs.js#resolveJailedUnderProjects; some segment is a symlink ⇒ `path 含符号链接，拒绝读取` —— in English: path contains a symlink; refusing to read, anchor portal/src/dirs.js#resolveJailedUnderProjects;
+  some segment is the `.git` **directory** ⇒ `path 不得进入 .git 目录` —— in English: path must not enter the .git directory, anchor portal/src/dirs.js#resolveJailedUnderProjects (the workbench side of the same rule is portal/src/dirs.js#resolveJailedRoot, issue #726).
+  **Neither tree lists a `.git` directory** (`fileTree` and `fileTreeUnderProjects` both skip it), so this 400 can only come from a request that **passes such a `path` directly** (any client — a program counts, not only a human typing one) —— it cannot be produced by clicking a node in the file panel;
+  a `files/tree` path that points at a file ⇒ `path 必须是目录` —— in English: path must be a directory, anchor portal/src/dirs.js#fileTreeUnderProjects,
+  a `file` path that points at a directory ⇒ `path 必须是文件` —— in English: path must be a file, anchor portal/src/dirs.js#resolvePreviewFile. A path that does not exist ⇒ `404 not_found`
   `path not found` (also carrying `details.field='path'`); the seat never created `~/projects` ⇒
   `404 not_found` `directory not found` (`files/tree` and `file`; the `dirs` endpoint still returns an empty list).
 
