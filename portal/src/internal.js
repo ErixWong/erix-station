@@ -2963,18 +2963,21 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
   }
   // ⚠ 父租约的**判定**不是一条独立的「先查再插」，而是**子会话 INSERT 语句自己的谓词**
   // （下面 `INSERT ... SELECT ... WHERE EXISTS (SELECT 1 FROM run_queue ...)`）：判定与落库在
-  // 同一条语句、同一个快照里，中间没有窗口。
-  // 这里**不取任何行锁**（不 `FOR SHARE`/`FOR UPDATE`）——不是省事，是必须：本事务会碰到
+  // 同一条语句、同一个快照里。**它保证的是「这条语句的快照里父租约有效」**，不是「提交时仍
+  // 有效」——reaper 仍可能在该快照之后、本事务提交之前提交撤销；那一路由既有收敛兜底（子 run 的
+  // 90s 租约到期后由 reaper 按 `max_attempts=1` 判 failed）。
+  // 这里**不取任何显式行锁**（不 `FOR SHARE`/`FOR UPDATE`）——不是省事，是必须：本事务会碰到
   // `chat_sessions`（`parent_session_id` 外键）、`runs`（`parent_run_id` 外键）、`run_queue`
   // （租约判定）三张表，而既有三条路径的锁序互相矛盾（`provisioner.js:1459` 那条结论：
   // 「任何单事务全序都会与某一方成环」）：
   //   * reaper：`runs FOR UPDATE` → `run_queue FOR UPDATE` → `chat_sessions`（allocSeq）
   //   * `stopSession`：`chat_sessions FOR UPDATE` → `runs`（UPDATE）
   //   * `finishRun` / `releaseRun`：`runs FOR UPDATE` → `run_queue FOR UPDATE`
-  // 显式持锁就把自己塞进它们的环里（评审 261226-05/06/07 三轮各撞出一个环）。不持锁 ⇒ 本事务
-  // 只等别人（外键的 `FOR KEY SHARE` 只与 `FOR UPDATE` 冲突），没有别人等本事务 ⇒ 不成环。
-  // 代价：提交后父租约仍可能被 reaper 收回（任何 fence 都拦不住那一刻之后的事）——那一路由既有
-  // 收敛兜底：子 run 的 90s 租约到期后由 reaper 按 `max_attempts=1` 判 failed。
+  // 显式持锁就把自己塞进它们的环里（评审 261226-05/06/07 三轮各撞出一个环）。不取显式锁后，
+  // 本事务仍会因两个外键而取父 `chat_sessions` / 父 `runs` 的 `FOR KEY SHARE`（**别人会等它**：
+  // 父 `runs FOR UPDATE` 与父会话 `FOR UPDATE` 都与它冲突），但本事务不锁父 `run_queue`、也
+  // 不反向等它们持有的锁 ⇒ 不构成闭环（`UPDATE runs` / `allocSeq` 取的是 `FOR NO KEY UPDATE`，
+  // 与 `FOR KEY SHARE` 兼容）。
 
   // 继承源：子的 user_id / project_id / cwd 逐字取自父会话（子的文件、笔记作用域、工作目录本来就是父那套，
   // `cwdFor` 一直这么解析 ⇒ 继承 cwd 是对现实的描述，也让会话视图自己的 cwd 校验在子会话上仍有意义）。
@@ -3006,6 +3009,8 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
     if (!inserted.rows?.[0]) {
       // 0 行有两个原因：① 父租约不成立（EXISTS 为假）② 撞主键（ON CONFLICT）。
       // 先判租约（只读、无锁）：不成立就 409 lease_lost；成立才走重放/冲突分支。
+      // （极窄的并发情形：INSERT 的快照看到过期行 ⇒ 0 行，随后续租提交且 token 不变 ⇒ 这里却通过、
+      //  而又读不到子会话行 ⇒ 落到 409 subagent_session_conflict。是可重试的误分类，不是越权。）
       await assertClaimToken(client, parentRunId, token);
       // 重入（同一个 child_run_id 再要一次身份）：回读既有那一套，**含同一个 claim_token**。
       // ⚠ 撞的是**主键**，主键只证明「这个 uuid 已存在」，不证明它是**这个父**生的那个子。

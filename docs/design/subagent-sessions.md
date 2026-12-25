@@ -116,12 +116,17 @@ In one transaction (`pool.connect()` + `BEGIN` … `COMMIT`, the house pattern o
    present and `lease_until > now()`). The last clause is the fence that stops an orphaned worker — a process whose own lease
    is gone but which is still executing — from spawning children nobody can converge. **That clause is the `WHERE EXISTS
    (SELECT 1 FROM run_queue …)` predicate of the child-session `INSERT` itself**, not a separate query before it (one
-   statement, one snapshot, no check-then-insert window). This transaction takes **no explicit row lock** (no `FOR SHARE` /
-   `FOR UPDATE`): it touches `chat_sessions`, `runs` and `run_queue`, and the existing paths lock those three in mutually
-   contradictory orders (reaper `runs → run_queue → chat_sessions`; `stopSession` `chat_sessions → runs`; `finishRun` /
-   `releaseRun` `runs → run_queue`) — any explicit lock here completes a deadlock cycle with one of them (the ruling at
-   `provisioner.js` "lock order" comment). A parent lease reclaimed after commit is left to the existing convergence: the
-   child run's 90s lease expires and the reaper fails it under `max_attempts = 1`.
+   statement, one snapshot). What it guarantees is **"the lease was live in that statement's snapshot"**, not "still live
+   at commit": the reaper may still commit a reclaim between that snapshot and this transaction's commit — that path is left
+   to the existing convergence (the child run's 90s lease expires and the reaper fails it under `max_attempts = 1`). This
+   transaction takes **no explicit row lock** (no `FOR SHARE` / `FOR UPDATE`): it touches `chat_sessions`, `runs` and
+   `run_queue`, and the existing paths lock those three in mutually contradictory orders (reaper `runs → run_queue →
+   chat_sessions`; `stopSession` `chat_sessions → runs`; `finishRun` / `releaseRun` `runs → run_queue`) — any explicit lock
+   here completes a deadlock cycle with one of them (the ruling at `provisioner.js` "lock order" comment). The two foreign
+   keys still take `FOR KEY SHARE` on the parent `chat_sessions` / parent `runs` rows, so **other transactions can wait on
+   this one** (a parent `runs FOR UPDATE` or parent session `FOR UPDATE` conflicts with it), but this transaction never locks
+   the parent `run_queue` row and never waits on anything those paths hold ⇒ no closed cycle (`UPDATE runs` / `allocSeq`
+   take `FOR NO KEY UPDATE`, which is compatible with `FOR KEY SHARE`).
 2. **Insert the child session** with `id = stripSub(child_run_id)`, `kind='subagent'`, `parent_session_id`, `parent_run_id`,
    inherited `user_id` / `project_id` / `cwd`, `title=''`, `origin` left at its default.
 3. **Insert the child run**: `status='running'`, `trigger_kind='subagent'`, `started_at=now()`, fresh uuid.
