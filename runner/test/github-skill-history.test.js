@@ -83,3 +83,71 @@ test('#1260-F4 update 对全仓跳过 --unshallow（避免对全仓报错）但�
     assert.equal(git(['-C', 'workfull', 'rev-list', '--count', 'HEAD'], base).trim(), '3');
   });
 });
+
+// #1260 F4（评审补充）：reset 的破坏性必须收敛——脏工作区不覆盖；feature 分支没上游不乱 reset；
+// 远端前进时 reset 真把 HEAD 带到新提交；非 git 仓库（tarball 快照）给可执行指引而不是含糊 git 错误。
+test('#1260-F4 远端前进后 update 真把 HEAD 带到新提交（reset 生效）', () => {
+  return inTemp(async (base) => {
+    const src = makeSourceRepo(base, 2);
+    git(['clone', `file://${src}`, 'work'], base);
+    // 远端前进一格
+    fs.writeFileSync(path.join(src, 'f3.txt'), 'content 3\n');
+    git(['add', '.'], src);
+    git(['commit', '-m', 'c3'], src);
+    const srcHead = git(['rev-parse', 'HEAD'], src).trim();
+
+    const res = await github_fetch({ url: 'https://github.com/acme/src.git', action: 'update', dir: 'work' });
+    assert.match(res, /reset→/u, 'update 应报告 reset 成功');
+    assert.equal(git(['-C', 'work', 'rev-parse', 'HEAD'], base).trim(), srcHead,
+      'update 后 HEAD 必须等于远端最新提交');
+  });
+});
+
+test('#1260-F4 脏工作区跳过 reset（不覆盖本地未提交改动）', () => {
+  return inTemp(async (base) => {
+    const src = makeSourceRepo(base, 2);
+    git(['clone', `file://${src}`, 'work'], base);
+    // 远端前进 + 本地有未提交改动（已跟踪文件被改）
+    fs.writeFileSync(path.join(src, 'f3.txt'), 'content 3\n');
+    git(['add', '.'], src);
+    git(['commit', '-m', 'c3'], src);
+    fs.writeFileSync(path.join(base, 'work', 'f1.txt'), 'LOCAL EDIT\n');
+    const localHead = git(['-C', 'work', 'rev-parse', 'HEAD'], base).trim();
+
+    const res = await github_fetch({ url: 'https://github.com/acme/src.git', action: 'update', dir: 'work' });
+    assert.match(res, /reset 跳过（工作区有未提交改动/u, '脏工作区必须跳过 reset 并说明原因');
+    assert.equal(git(['-C', 'work', 'rev-parse', 'HEAD'], base).trim(), localHead, 'HEAD 不得被移动');
+    assert.equal(fs.readFileSync(path.join(base, 'work', 'f1.txt'), 'utf8'), 'LOCAL EDIT\n',
+      '本地未提交改动必须原样保留');
+  });
+});
+
+test('#1260-F4 feature 分支无上游时跳过 reset（不被 origin/HEAD 拖回默认分支）', () => {
+  return inTemp(async (base) => {
+    const src = makeSourceRepo(base, 2);
+    git(['clone', `file://${src}`, 'work'], base);
+    // 切一个本地 feature 分支并提交（无 upstream 跟踪）
+    git(['-C', 'work', 'checkout', '-b', 'feature/x'], base);
+    fs.writeFileSync(path.join(base, 'work', 'feat.txt'), 'feature work\n');
+    git(['-C', 'work', 'add', '.'], base);
+    git(['-C', 'work', 'commit', '-m', 'feature commit'], base);
+    const featHead = git(['-C', 'work', 'rev-parse', 'HEAD'], base).trim();
+
+    const res = await github_fetch({ url: 'https://github.com/acme/src.git', action: 'update', dir: 'work' });
+    assert.match(res, /reset 跳过（当前分支没有上游跟踪/u, 'feature 分支无上游必须跳过 reset');
+    assert.equal(git(['-C', 'work', 'rev-parse', '--abbrev-ref', 'HEAD'], base).trim(), 'feature/x',
+      '不得切回默认分支');
+    assert.equal(git(['-C', 'work', 'rev-parse', 'HEAD'], base).trim(), featHead, '分支指针不得被移动');
+  });
+});
+
+test('#1260-F4 非 git 目录（tarball 快照）update 给可执行指引，不崩', () => {
+  return inTemp(async (base) => {
+    fs.mkdirSync(path.join(base, 'snap'));
+    fs.writeFileSync(path.join(base, 'snap', 'README.md'), 'snapshot\n');
+    const res = await github_fetch({ url: 'https://github.com/acme/snap.git', action: 'update', dir: 'snap' });
+    assert.match(res, /不是 git 仓库/u, '必须点明目录不是 git 仓库');
+    assert.match(res, /重新 clone/u, '必须给出可执行的下一步');
+    assert.equal(fs.existsSync(path.join(base, 'snap', '.git')), false, '不得偷偷 git init 改用户目录');
+  });
+});

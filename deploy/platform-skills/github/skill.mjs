@@ -162,7 +162,7 @@ export async function github_fetch({ url, action = 'clone', dir }) {
   const dest = dir ?? parseRepoName(url);
   if (path.isAbsolute(dest)) return 'dir 必须是相对当前工作目录的路径（jail 边界）。';
   if (action === 'clone' && fs.existsSync(dest) && fs.readdirSync(dest).length > 0) {
-    return `目录 ${dest} 已存在且非空：若它是同一仓库（含 tarball 快照解压出的无历史版本），用 action=update 补历史；否则换 dir。`;
+    return `目录 ${dest} 已存在且非空：若它是同一仓库的浅仓，用 action=update 补历史；否则换 dir（tarball 快照解压的目录没有 .git，update 不适用，需重新 clone）。`;
   }
 
   const steps = [];
@@ -204,6 +204,11 @@ export async function github_fetch({ url, action = 'clone', dir }) {
 // 全仓则普通 fetch 更新远端 ref；随后 reset 到跟踪的上游（尽力而为，失败只记原因、不把成功变失败）。
 // 所有 git 子命令都 `-C dest`（对目标仓库操作，不依赖 cwd，与 summarize 口径一致）。
 async function updateRepo(dest, steps) {
+  // 不是 git 仓库（例如 tarball 快照解压的目录）⇒ update 不适用：没有 .git 就无法 fetch/reset，
+  // 直接给可执行的指引（不要跑到 rev-parse 报一句 git 的含糊错误）。
+  if (!fs.existsSync(path.join(dest, '.git'))) {
+    return `github_fetch update 失败：${dest} 不是 git 仓库（无 .git；tarball 快照解压的目录不适用 update）⇒ 换 dir 重新 clone。`;
+  }
   const shallowProbe = await runGit(['-C', dest, 'rev-parse', '--is-shallow-repository'], { proxyUrl: null, timeoutMs: 10_000 });
   const isShallow = shallowProbe.out.trim() === 'true';
   const fetchArgs = isShallow
@@ -235,13 +240,30 @@ async function updateRepo(dest, steps) {
   return summarize('fetch', dest, steps, attempt);
 }
 
-// best-effort reset：成功返回 `reset→<ref>`，取不到可 reset 的上游引用只记原因、绝不抛。
+// best-effort reset：不破坏本地工作（脏工作区直接跳过），只跟当前分支自己的上游；
+// 当前分支没有上游时，仅当它就是远端默认分支（origin/HEAD 指向它）才 reset 到 origin/HEAD
+// （否则在 feature 分支上把指针拖回默认分支会弄丢工作）。取不到可 reset 的上游只记原因、绝不抛。
 async function resetToUpstream(dest) {
-  for (const ref of ['origin/HEAD', '@{u}']) {
-    const r = await runGit(['-C', dest, 'reset', '--hard', ref], { proxyUrl: null, timeoutMs: 30_000 });
-    if (r.code === 0) return `reset→${ref}`;
+  const dirty = await runGit(['-C', dest, 'status', '--porcelain'], { proxyUrl: null, timeoutMs: 15_000 });
+  if (dirty.code === 0 && dirty.out.trim() !== '') {
+    return 'reset 跳过（工作区有未提交改动，保留本地工作）';
   }
-  return 'reset 跳过（无 origin/HEAD，也无上游跟踪）';
+  let ref = null;
+  const up = await runGit(['-C', dest, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { proxyUrl: null, timeoutMs: 10_000 });
+  if (up.code === 0 && up.out.trim() !== '') {
+    ref = '@{u}';
+  } else {
+    const cur = await runGit(['-C', dest, 'rev-parse', '--abbrev-ref', 'HEAD'], { proxyUrl: null, timeoutMs: 10_000 });
+    const oh = await runGit(['-C', dest, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { proxyUrl: null, timeoutMs: 10_000 });
+    const curBranch = cur.code === 0 ? cur.out.trim() : '';
+    const originHead = oh.code === 0 ? oh.out.trim() : '';
+    if (curBranch !== '' && originHead === `origin/${curBranch}`) ref = 'origin/HEAD';
+  }
+  if (!ref) return 'reset 跳过（当前分支没有上游跟踪，也不在远端默认分支上）';
+  const r = await runGit(['-C', dest, 'reset', '--hard', ref], { proxyUrl: null, timeoutMs: 30_000 });
+  if (r.code === 0) return `reset→${ref}`;
+  const tail = r.out.trim().split('\n').slice(-1)[0] ?? '';
+  return `reset 失败（${ref}）：${tail}`;
 }
 
 async function summarize(label, dest, steps, attempt) {

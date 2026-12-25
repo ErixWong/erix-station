@@ -4147,9 +4147,9 @@ configuration called "override with an empty document" (the identity line is app
 | Conversation-title prompt | `title_prompt` | the system used when `title-llm.js` sends the request | save ⇒ **the next rename** (manual "AI rename" and automatic rename share one parsing path)|
 | Coach judge prompt | `coach_judge_prompt` | the `system` message `coach-judge.js#judgeOnce` sends to the judge | save ⇒ **the next judgement** (read fresh every tick, falls back to the built-in when unreadable) |
 
-Same wording as §4.15: **no cache** —— materialisation and renaming read that row fresh every time ⇒ saving takes effect at once, and the write side needs no `invalidate()` either
+Same wording as §4.15: **no cache** —— claim-time injection (the platform conventions) and renaming read that row fresh every time ⇒ saving takes effect at once, and the write side needs no `invalidate()` either
 (there is nothing to invalidate). A missing table / a failed read / a read timeout ⇒ **fall back to the built-in** (`reason` below), **never a 500**:
-a broken configuration surface must not take materialisation and renaming down with it.
+a broken configuration surface must not take claim-time injection and renaming down with it.
 
 #### 4.19-1 `GET /api/admin/prompts`
 
