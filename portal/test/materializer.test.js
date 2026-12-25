@@ -384,8 +384,10 @@ test('renderHomeAgentsMd：预览访问节不出现端口数字与区间，全�
   const md = renderHomeAgentsMd({ fdeName: 'alice' });
   const section = previewAccessSection(md);
   // 端口号是生成值（#246 号池）：新节里连一个 4-5 位数字都不许出现（0.0.0.0 / 127.0.0.1 / 403 / 502 不在其中）。
-  assert.deepEqual(md.match(/\b\d{4,5}\b/g) || [], ['0644'],
-    '全文四位数只允许出现文件权限 `0644`；端口号（4xxx / 22xxx / 号池边界）一律不得出现');
+  // `~/AGENTS.md` 不再物化（约定只注入、不落盘，#1260 F1）⇒ 原先唯一合法四位数 `0644`（文件权限）已退役，
+  //   全文四位数（端口号 / 号池边界 / 任何 4-5 位数字）一律不得出现。
+  assert.deepEqual(md.match(/\b\d{4,5}\b/g) || [], [],
+    '全文四位数一律不得出现（端口号 / 号池边界 / 任何 4-5 位数字）；`0644` 文件权限已随「约定不再物化、只注入」退役');
   assert.doesNotMatch(section, /\b\d{4,5}\b/, `预览访问节不得出现任何 4-5 位数字：${section}`);
   assert.doesNotMatch(section, /\b\d{4,5}\s*[–—-]\s*\d{4,5}\b/, '不得出现端口区间字面量');
   // 伞域也是部署变量（docs/env.md §1：BASE_DOMAIN = 伞域）——抄进下发的家目录文件就是第二份会过期的真相。
