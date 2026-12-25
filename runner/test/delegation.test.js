@@ -682,6 +682,28 @@ test('#1280 父取消优先：父 abort 时即便超时闸也在计时，仍归 
   assert.equal(record.termination, 'aborted');
 });
 
+test('#1280 父取消优先（两个都已触发）：超时闸已响且父也 abort ⇒ 仍归 aborted', async () => {
+  // 评审 261226-01：上一条测试里 timeout 信号根本没触发 ⇒ 删掉 `!parentAborted()` 也会绿。
+  // 这一条把两个信号都推到 aborted 再收尾：父取消优先必须压过超时归因。
+  let parentRef = null;
+  const h = harness({
+    childDeadlineMs: 30, // 30ms 后超时闸自己响
+    runToolLoopImpl: async (options) => {
+      await new Promise((resolve) => {
+        if (options.signal?.aborted) return resolve();
+        options.signal?.addEventListener('abort', resolve, { once: true });
+      });
+      parentRef.parentController.abort(); // 收尾前父也取消
+      throw Object.assign(new Error('aborted'), { termination: { reason: 'aborted' } });
+    },
+  });
+  parentRef = h;
+  const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  const record = readRoster(h.delegation.rosterDir, run.runId);
+  assert.equal(record.state, 'aborted', `两个信号都 aborted 时父取消优先：${JSON.stringify(record)}`);
+  assert.equal(record.termination, 'aborted');
+});
+
 test('#1280 预算钳位：request.deadlineMs 只能缩短不能延长、且取整；小数/0/NaN 走配置值', async () => {
   const FIXED = 1_700_000_000_000;
   const mk = (budget) => harness({
@@ -706,6 +728,13 @@ test('#1280 预算钳位：request.deadlineMs 只能缩短不能延长、且取�
     const h = mk(240_000);
     await h.delegation.execute({ action: 'run', task: 't', deadlineMs: 4_000.7 }, parentContext());
     assert.equal(h.engine.calls[0].config.timing.deadlineMs, FIXED + 4_000, '预算取整');
+  }
+  // 正数但 <1ms（0.5）⇒ 下取整后夹到 1ms，**不许**回退到完整配置预算（评审 261226-01）
+  {
+    const h = mk(240_000);
+    await h.delegation.execute({ action: 'run', task: 't', deadlineMs: 0.5 }, parentContext());
+    assert.equal(h.engine.calls[0].config.timing.deadlineMs, FIXED + 1, '0.5ms 必须夹到 1ms');
+    assert.equal(budgetLog(h), 1, '不能把 0.5ms 的请求放大成 240000ms');
   }
   // 0 / NaN ⇒ 走配置值 childDeadlineMs
   for (const bad of [0, NaN]) {

@@ -282,9 +282,11 @@ export function createStationDelegation(o = {}) {
    */
   async function runChild(request) {
     const childRunId = request.runId;    const childCwd = cwdFor(request.cwd);
-    // issue #1280：预算**只能缩短、不能延长**配置上限，且取整（小数/0/NaN/非有限 ⇒ 走配置值）。
-    const requestedBudget = Number.isFinite(request.deadlineMs) && request.deadlineMs >= 1
-      ? Math.floor(request.deadlineMs)
+    // issue #1280：预算**只能缩短、不能延长**配置上限，且取整。正数（包括 <1ms 的小数）下取整后
+    // **至少夹到 1ms**（不回退到完整配置预算——那会让 0.5ms 的请求反而拿到 240000ms）；
+    // 0 / 负数 / NaN / 非有限 ⇒ 走配置值。
+    const requestedBudget = Number.isFinite(request.deadlineMs) && request.deadlineMs > 0
+      ? Math.max(1, Math.floor(request.deadlineMs))
       : null;
     const budgetMs = requestedBudget === null
       ? childDeadlineMs
