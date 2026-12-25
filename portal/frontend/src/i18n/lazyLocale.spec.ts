@@ -17,7 +17,7 @@ async function freshI18nModule() {
   localStorage.clear();
   // 清掉上残留的语言 cookie（key 见 src/lib/localeCookie.ts），让 detectLocale 回到默认 zh-CN。
   document.cookie = 'locale=; Max-Age=0; path=/';
-  document.cookie = 'locale.chosen=; Max-Age=0; path=/';
+  document.cookie = 'locale_chosen=; Max-Age=0; path=/';
   return import('./index');
 }
 
@@ -72,5 +72,38 @@ describe('#1270 语言表按需加载', () => {
     // 切回 zh-CN：静态那份一直在，setLocale 返回的 promise 立刻 resolve，且仍是中文。
     await mod.setLocale('zh-CN');
     expect(g.t('common.copy')).toBe(zhCN.common.copy);
+  });
+
+  it('d：语言表加载失败 ⇒ setLocale 返回 false 且保持旧语言（不静默失配、不写偏好）', async () => {
+    vi.resetModules();
+    localStorage.clear();
+    document.cookie = 'locale=; Max-Age=0; path=/';
+    document.cookie = 'locale_chosen=; Max-Age=0; path=/';
+    // jsdom 的 navigator.language 是 en-US ⇒ 不钉一下 `detectLocale()` 会选 en（而 en 表此时还没加载）。
+    document.cookie = 'locale=zh-CN; path=/';
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // 让动态 import('./locales/en') 直接失败（模拟 chunk 下载失败）。
+    vi.doMock('./locales/en', () => {
+      throw new Error('chunk load failed');
+    });
+    try {
+      const mod = await import('./index');
+      const g = mod.i18n.global;
+      expect(g.locale.value).toBe('zh-CN');
+      const ok = await mod.setLocale('en', { fromUser: true });
+      expect(ok).toBe(false); // 失败可被调用方识别，不伪装成成功
+      // 保持旧语言：locale / <html lang> / 实际文案三者一致，不出现「lang=en 但只渲染中文」。
+      expect(g.locale.value).toBe('zh-CN');
+      expect(document.documentElement.lang).toBe('zh-CN');
+      expect(g.t('common.copy')).toBe(zhCN.common.copy);
+      // 失败不得写入偏好（cookie / localStorage / userChosen 标记都不动）。
+      expect(localStorage.getItem('locale')).toBeNull();
+      expect(localStorage.getItem('locale.userChosen')).toBeNull();
+      expect(errSpy).toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('./locales/en');
+      errSpy.mockRestore();
+      vi.resetModules();
+    }
   });
 });

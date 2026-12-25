@@ -153,25 +153,36 @@ const localeLoaders: Partial<Record<AppLocale, () => Promise<MessageSchema>>> = 
 };
 
 /** 正在加载 / 已加载的 promise 缓存：同一语言并发调用只 `import()` 一次。 */
-const localeLoading = new Map<AppLocale, Promise<void>>();
+const localeLoading = new Map<AppLocale, Promise<boolean>>();
 
 /**
- * 确保某语言的语言表已就绪：已在实例里则同步 resolve；否则动态 `import()` 并 `setLocaleMessage`。
- * 返回的 promise **永不 reject**——加载失败时吞掉异常并清缓存（下次可重试），期间保持旧语言：
- * `fallbackLocale` 的 `zh-CN` 始终静态在内存里，新语言的每个键都会先回落到它，绝不渲染裸键名。
+ * 确保某语言的语言表已就绪：已在实例里则同步 resolve(true)；否则动态 `import()` 并 `setLocaleMessage`。
+ * 返回的 promise **永不 reject**，但**不会把失败伪装成成功**：加载失败返回 `false`、清缓存（下次可重试）、
+ * 打一条 `console.error`；若失败的语言正是当前 `locale`（启动时 `detectLocale()` 选中了它），把它回退到
+ * 静态的 `DEFAULT_LOCALE` 并同步 `<html lang>`——保证「活动 locale 永远有一份真表」，不会长期挂着 `lang=en`
+ * 却只渲染中文回退。
  */
-export function ensureLocale(locale: AppLocale): Promise<void> {
-  if (i18n.global.availableLocales.includes(locale)) return Promise.resolve();
+export function ensureLocale(locale: AppLocale): Promise<boolean> {
+  if (i18n.global.availableLocales.includes(locale)) return Promise.resolve(true);
   const inflight = localeLoading.get(locale);
   if (inflight) return inflight;
   const loader = localeLoaders[locale];
-  if (!loader) return Promise.resolve(); // 既无静态表又无 loader：交给 fallback，别吊死调用方
+  // 既无静态表又无 loader：不能算就绪（否则调用方会当成成功切过去）。
+  if (!loader) return Promise.resolve(locale === DEFAULT_LOCALE);
   const pending = loader()
     .then((table) => {
       i18n.global.setLocaleMessage(locale, table);
+      return true;
     })
-    .catch(() => {
-      localeLoading.delete(locale); // 加载失败：清缓存允许重试；本次保持旧语言（不裸键名）
+    .catch((err) => {
+      localeLoading.delete(locale); // 加载失败：清缓存允许重试
+      console.error(`[i18n] 语言表加载失败：${locale}`, err);
+      if (i18n.global.locale.value === locale) {
+        // 活动 locale 没有表 ⇒ 回退到静态那一份，保持 locale / <html lang> / 实际文案三者一致。
+        i18n.global.locale.value = DEFAULT_LOCALE;
+        document.documentElement.lang = DEFAULT_LOCALE;
+      }
+      return false;
     });
   localeLoading.set(locale, pending);
   return pending;
@@ -200,7 +211,25 @@ export const i18n = createAppI18n();
  * 账号语言种子（`applyAccountLocale`）调用时**不传** `fromUser` ⇒ 不立标记，这样「跟随账号默认语言」
  * 的判据（`hasUserChosenLocale`）不会被种子自己污染。
  */
-export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): Promise<void> {
+export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): Promise<boolean> {
+  // #1270：语言表已就绪（静态的 zh-CN，或之前已加载/已预热的语言）⇒ 同步路径逐字不变，立即生效。
+  if (i18n.global.availableLocales.includes(locale)) {
+    applyLocale(locale, opts);
+    return Promise.resolve(true);
+  }
+  // 表还没加载：先把它 import 进来，**成功了才**改 locale / <html lang> / 持久化。
+  // 加载失败 ⇒ 什么都不改（保持旧语言、旧 cookie、旧 <html lang>），返回 false 给调用方看；
+  // 这样就不会出现「locale=en + lang=en 但一直渲染中文回退」的静默失配，也不会在切换窗口里
+  // 出现语言属性与文案不一致。
+  return ensureLocale(locale).then((ok) => {
+    if (!ok) return false;
+    applyLocale(locale, opts);
+    return true;
+  });
+}
+
+/** `setLocale` 的同步主体：改 locale / `<html lang>` / 双写偏好 / `fromUser` 标记（逐字同 #1270 之前）。 */
+function applyLocale(locale: AppLocale, opts?: { fromUser?: boolean }): void {
   i18n.global.locale.value = locale;
   document.documentElement.lang = locale;
   try {
@@ -233,13 +262,7 @@ export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): Pro
       /* 禁用 cookie：退化成只有 localStorage 那份标记（同一 origin 内仍生效） */
     }
   }
-  // #1270：切到「尚未加载」的语言时把它的语言表动态 import 进来。语义=「保留旧语言直到新语言就绪」：
-  // 上面已同步把 `locale.value` 指到新语言，但新语言的表此刻可能还没加载；因 `zh-CN` 是 `fallbackLocale`
-  // 且始终静态在内存里，新语言的每个键都会先回落到 `zh-CN`（旧语言）而**不会渲染裸键名**，`ensureLocale`
-  // 完成后 `setLocaleMessage` 触发响应式、界面自动重渲染成新语言。返回该 promise 供调用方（尤其单测）
-  // 等待加载完成；cookie / localStorage / userChosen / fromUser 各写仍**逐字不变**、同步先落，故忽略
-  // 返回值的老调用方（`applyAccountLocale`、语言开关等）行为不破坏。切到 `zh-CN`（静态那份）时立即 resolve。
-  return ensureLocale(locale);
+  // #1270：切到「尚未加载」的语言时先 `ensureLocale` 再 `applyLocale`（见函数头）；这里同步部分不变。
 }
 
 // 初始加载同步 <html lang>（index.html 静态值为 zh-CN，需按检测结果纠正）。
