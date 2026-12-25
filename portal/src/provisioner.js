@@ -21,7 +21,7 @@ import { provisionFdePreviewPorts } from './portalloc.js';
 import { allocSeq } from './seq.js';
 import { broadcastRevoke, drainQueueAfterRun, runEndPartialKeys, retirePartialBuffer } from './internal.js';
 // issue #676：bind mount 表（含宿主子目录 / 容器目标）的单一真值——不再在本文件拄一遍。
-import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
+import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE, HOST_CA_DEST } from '../shared/jail-mounts.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
 import { revokeFdeLlmConfigTx, syncFdeLlmBindingOnOnboard } from './llm.js';
 import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential, assertNotLastActiveAdminOnDeactivate } from './git-credential.js';
@@ -149,6 +149,9 @@ export function parseMemoryLimit(value) {
 
 /** 断言 bind source realpath 仍在 userSpaceRoot 内（防 symlink 逃逸；不存在则交给 docker 报错）。 */
 function assertBindSourceInsideRoot(userSpaceRoot, bindSource) {
+  // #1253：全局宿主源（宿主 CA 库 `/etc/ssl/certs`）本就不在用户空间下——按白名单放行这一条，
+  // 不进越界判定；其它越界源（symlink 逃逸等）仍拒。
+  if (bindSource && path.resolve(bindSource) === HOST_CA_SOURCE) return;
   let resolved;
   try {
     resolved = fs.realpathSync(bindSource);
@@ -386,6 +389,16 @@ export function buildContainerConfig({
         ? [] : [`ERIX_AGENTD_WATCHDOG_MS=${passthroughRunnerEnvValue('ERIX_AGENTD_WATCHDOG_MS')}`]),
       ...(passthroughRunnerEnvValue('ERIX_SHELL_LIVENESS_MS') === undefined
         ? [] : [`ERIX_SHELL_LIVENESS_MS=${passthroughRunnerEnvValue('ERIX_SHELL_LIVENESS_MS')}`]),
+      // issue #1253：CA 环境变量注入——覆盖那些**不读系统默认库、只认 env** 的运行时（node/python/pip/curl/git/openssl）。
+      // 值一律指向**镜像内的标准路径**（不是挂载点 /run/station/ca）：entrypoint 已在 drop 之前把宿主 CA 合并进这些库，
+      // 所以 env 指标准路径即可。常量注入、不设宿主旋钮 ⇒ 不进三腿下发面（只需注入方⊆放行方，判据见 deploy-env-delegate）。
+      `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt`,
+      `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`,
+      `SSL_CERT_DIR=/etc/ssl/certs`,
+      `REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt`,
+      `PIP_CERT=/etc/ssl/certs/ca-certificates.crt`,
+      `CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt`,
+      `GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt`,
     ],
     Labels: { 'station.managed': 'true', 'fde.name': fdeName, 'station.stack': stackId, ...labels },
     HostConfig: {
@@ -680,6 +693,10 @@ function parseReasonDest(reason) {
   // `ro`/`rw`（`bind mode must be "rw" or empty` 这条 reason 自己就说明了），所以这里也照闭集收窄。
   const m2 = /^bind mode must be "[^"]*" or empty: \/[^:]+:(\/[^:]+)(?::(?:ro|rw))?$/.exec(reason);
   if (m2) return m2[1];
+  // #1253：旧 proxy 不认识全局宿主源（宿主 CA 库不在用户空间下）⇒ 走的是源越界那条 reason，
+  // 里面没有 dest。**只有源恰为宿主 CA 库时才认成 `/run/station/ca`**（其它越界源是真问题，不是镜像旧了）。
+  const m3 = /^bind source not under this FDE's user space: (\S+)$/.exec(reason);
+  if (m3) return path.resolve(m3[1]) === HOST_CA_SOURCE ? HOST_CA_DEST : null;
   return null;
 }
 

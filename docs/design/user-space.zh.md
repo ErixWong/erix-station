@@ -97,6 +97,7 @@
 | `/docker/fde-station/users/<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5：cwd 直达项目目录，agentd 不再建 worktree；实现 = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES` = home/projects/cache）。老用户空间里可能仍有残留目录，但已不是挂载项也不是 run 工作区 | — |
 | `/docker/fde-station/users/<fde>/cache` | `/home/<user>/cache` | 依赖缓存 | `erix`(1000) |
 | `/docker/fde-station/users/<fde>/platform/git`（**ro**） | `/run/erix/git` | 平台托管 Git 凭据（#399）：portal 独占写，容器内连 root 都写不动；镜像 `/etc/gitconfig` 的 fill-only helper 读 `/run/erix/git/credentials`（排在 `store` 前，先答先赢） | portal(root)，`0755`/文件 `0644`（ro bind 不改权限、只拦写；容器内按 UID 可读） |
+| `/etc/ssl/certs`（**ro**，宿主全局） | `/run/station/ca` | 宿主证书库只读挂载，让容器内命令信任企业根 CA（#1253）：挂宿主 CA **目录**（不挂文件）的只读 bind，**不**覆盖镜像自带的 `/etc/ssl/certs`；`runner/entrypoint.sh` 在 drop 权限前把它合并进镜像系统库 `/etc/ssl/certs/ca-certificates.crt`。宿主路径**写死**（不设 env 旋钮）。这条挂载与 CA env 都是建容器属性 ⇒ **已有容器需重建**才拿到；宿主更新 CA 库后，容器**重启**即重新合并 | 宿主系统，`ro` bind（只读；内容由 entrypoint 合并进 `/etc/ssl/certs/ca-certificates.crt`） |
 
 > **为什么容器内路径是 `/home/<user>` 而不是「宿主路径与容器内一致」**：原规格 §12.1 写「bind mount 到容器内同路径（路径一致性约定）」，那是**未定稿的临时表述**（issue #7 指出的缺口之一）。把容器内 HOME 定为 `/home/<user>`（标准 Linux 家目录）有三个好处：
 > 1. **避免把宿主路径泄漏进容器**：容器内进程、`$HOME`、shell 提示符、`~` 展开、各类工具写 `~/.config` / `~/.cache` 都落到 `/home/<user>`，而不是 `/docker/...`——镜像与工具对「家目录」的假设全部成立。

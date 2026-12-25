@@ -22,6 +22,14 @@ import { userSpaceDir } from './user-space-dir.js';
 export const DEFAULT_HOME_USER = 'erix';
 
 /**
+ * issue #1253：宿主 CA 库的全局只读挂载源/目标（**写死**、不设 env 旋钮）。
+ * 宿主源 `/etc/ssl/certs` 不在用户空间下 ⇒ 它不是 `hostSuffix`（相对 `<fde>/`）而是 `hostAbsolute`；
+ * 容器目标 `/run/station/ca`（挂**目录**，不覆盖镜像自带的 `/etc/ssl/certs`）。这是第三条平台固定 ro 挂载。
+ */
+export const HOST_CA_SOURCE = '/etc/ssl/certs';
+export const HOST_CA_DEST = '/run/station/ca';
+
+/**
  * 挂载点清单。
  * - `hostSuffix`：相对 `<userSpaceRoot>/<fde>/` 的宿主子目录（jail 校验用它判「在不在 jail 内」）。
  * - `containerFromHome`：相对容器内家目录 `/home/<homeUser>` 的目标路径（`''` = 家目录本身）；
@@ -39,6 +47,9 @@ export const JAIL_MOUNTS = Object.freeze([
   // 语义与 git 一样独立于用户空间：portal 独占写、ro bind 进容器；worker 把 loader 的 skillsDir
   // 指到这里（关掉 ~/.erix/skills 与项目 .erix/skills 两条用户可写通道）。
   { key: 'skills', hostSuffix: 'platform/skills', containerFixed: '/run/erix/skills', runCwdAllowed: false, readOnly: true },
+  // #1253：宿主证书库只读挂载进容器（容器内命令信任企业根 CA）。宿主源是**全局绝对路径**（不在用户空间下），
+  // 故走 `hostAbsolute` 而非 `hostSuffix`；挂目录不挂文件，容器目标 `/run/station/ca`（不覆盖镜像自带 /etc/ssl/certs）。
+  { key: 'ca', hostAbsolute: HOST_CA_SOURCE, containerFixed: HOST_CA_DEST, runCwdAllowed: false, readOnly: true },
 ]);
 
 /** 允许当 run cwd 的 jail 子目录名（`home` / `projects` / `cache`）。 */
@@ -63,6 +74,8 @@ export function jailMountByKey(key) {
 export function jailHostDir(userSpaceRoot, fdeName, key) {
   const mount = jailMountByKey(key);
   if (!mount) return null;
+  // #1253：全局宿主源（如宿主 CA 库 `/etc/ssl/certs`）不在用户空间下，直接返回绝对源。
+  if (typeof mount.hostAbsolute === 'string') return mount.hostAbsolute;
   return path.join(userSpaceDir(userSpaceRoot, fdeName), mount.hostSuffix);
 }
 
@@ -81,6 +94,8 @@ export function buildJailBinds({ hostRoot, homeUser = DEFAULT_HOME_USER } = {}) 
   const home = `/home/${homeUser}`;
   return JAIL_MOUNTS.map((m) => {
     const ro = m.readOnly ? ':ro' : '';
-    return `${hostRoot}/${m.hostSuffix}:${containerTarget(m, home)}${ro}`;
+    // #1253：全局宿主源用 `hostAbsolute` 原样（不拼 hostRoot）；其余仍相对 `<fde>/` 的 `hostSuffix`。
+    const host = typeof m.hostAbsolute === 'string' ? m.hostAbsolute : `${hostRoot}/${m.hostSuffix}`;
+    return `${host}:${containerTarget(m, home)}${ro}`;
   });
 }
