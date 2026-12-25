@@ -1,0 +1,218 @@
+# 子 agent 会话：子 run 拥有自己的 `chat_sessions` 一行（issue #1288）
+
+> **语言：** [English](subagent-sessions.md) · 简体中文
+
+> 状态：**本单已完成后端**（迁移 + portal 数据面 + runner 接线 + 判据）。
+> 本单**刻意不做**：前端 UI、子 run 的 `resume` / `steer`、`background`、上游 `delegate` 库的名册与租约语义——见 §10。
+> 推翻：[`runner-integration.md`](runner-integration.zh.md) §18.1（「为什么子 run 不是本站的真 run」）。
+> 配合阅读：`runner-integration.md` §18（引擎交给宿主的契约事实，那部分仍然成立）、`api/portal.md` §4.4c（delegates 读端点）、
+> `data/model.md`（三层状态模型，`conversation-state.md` 那条线）。
+
+## 1. 2026-11-08 那个形状是什么，代价付在哪
+
+P1 把子 run 刻意做到最小：父 worker 进程**内嵌套的第二个 `runToolLoop`**、本站 DB 里一行都不留、FDE 家目录两份文件
+（`delegation/roster/<parentRunId>/<childRunId>.json` 与 `delegation/transcripts/<childRunId>.jsonl`）、portal 只对那两份文件
+做只读投影。它换来的是写侧的零负担：不用迁移、不用 fencing、不用收敛终态。
+
+代价一直在累积，而全都溯到同一句话——**子在本站自己的状态模型里没有身份**：
+
+| 代价 | 咬在哪里 |
+| --- | --- |
+| 子的 transcript 对所有会话读路径不可见（`GET /api/sessions/:id`、SSE 流、搜索、折叠），只能另写一份基于文件的投影（`portal/src/delegation.js`） | portal 读侧 |
+| 子的 usage 被**并进父的** `RUN_FINISHED.usage`，子的 token 记在父 run 名下，`usage_ledger` 没有子这一条 | `runner/worker.js`、`internal.js#finishRun` |
+| 子不持租约：没有 `claim_token`、没有 fencing、答不出「当时是谁在写」，进程死了也无从续跑 | runner |
+| 子不属于任何会话概念（侧栏没有、详情页没有、不能停、没有标题），前端只能画名册面板 | UI |
+| 父崩了把子搁在原地无任何对账路径——唯一活下来的痕迹是名册的 `interrupted` | 运维 |
+
+## 2. 推翻的是哪条，为什么现在可以
+
+`runner-integration.md` §18.1 当时给的是两条 DDL 硬约束[当时实测]：
+
+1. `runs.session_id` 是 `NOT NULL REFERENCES chat_sessions (id)`；
+2. `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` —— 父 run 活跃期间，
+   **同一会话**塞不进第二个活跃 run。
+
+两条读法都没错，错的是推出「⇒ 子不能是本站的真 run」。这两条约束管的是「**父那个会话里的**第二个 run」，对「子在**它自己
+那个会话里**的 run」一个字都没说：
+
+- `runs.session_id NOT NULL`：子一旦拥有 `chat_sessions` 一行，它当场被满足；这条约束从来不是墙，它要的是一个会话，本单给了。
+- `runs_one_active_per_session` 的作用域是**按会话**：子会话里只有一个活跃 run（就是子），父会话里只有一个（就是父）——
+  那条索引根本不会被触碰。
+
+§18.1 提到的那条真实连带关系依然成立、也依然被守住：`notes` 的单写者不变量**恰恰依赖那条索引**（`runner/worker.js`）。
+本单没有放松它——子的工具面照旧**没有 `note_*`**（工具面显式给出，`runner/lib/delegation.js`），而子会话的 transcript
+自始至终只有一个写者，就是它自己。
+
+为什么是现在：缺的从来不是一个 DDL 变更，缺的是「把子的身份放到哪儿，而不再另造一套状态模型」。session-scoped
+transcript（`conversation-state.md`，迁移 0006）已经让每个会话都有一份存在 DB 里、以 `sessionId` 为键、由 `?run_id=` +
+`X-Claim-Token` 做写者 fencing 的账本。那套东西一旦存在，「子 = 它自己的会话」就是把整台机器复用一遍——写侧 fencing、
+读侧投影、usage 记账、租约续期——只多一列判别式。
+
+## 3. 身份模型
+
+三个身份，没有一个被造两次：
+
+| 身份 | 取值 | 谁生成 |
+| --- | --- | --- |
+| 子 run id（引擎 + 名册） | `sub-<uuid>` | 上游 `delegate` 工具（不变——本单不碰 `node_modules/erix-agent`） |
+| **子会话 id** | `<uuid>` = 子 run id 去掉 `sub-` 前缀 | 由规则派生，再由 **portal 插入**为 `chat_sessions.id` |
+| **子 run 行 id** | 一个新 uuid | portal（禁止 cwd 派生，见 `runner-integration.md` §9.3-3；与任何本站 run 同一条规则） |
+
+为什么是剥前缀而不是哈希：`sub-` 里面本来就是一个 uuid，所以派生值天然是合法的 `chat_sessions.id`、零碰撞风险，而且
+**确定性**（同一个子 run id 永远指向同一个会话——这正是建会话端点幂等的来源），还保持跨名册文件、会话行、日志行可人眼
+串起来。`runs.id` **不能**由子 run id 派生：本站的规矩是「run id 由 portal 生成」，保持独立还意味着将来某个调用方自己传
+`runId` 时，没法顺手把会话身份夹带进来。
+
+子会话从父会话继承：`user_id`、`project_id`、`cwd`。子的文件、笔记作用域、工作目录本来就是父的那一套（`cwdFor` 一直是这么
+解析的），所以继承 `cwd` 是对现实的老实描述——也让会话视图自己的 cwd 校验在子会话上仍然有意义。
+
+## 4. 表结构（迁移 `deploy/migrations/0070-subagent-sessions.sql`）
+
+`chat_sessions` 全部是增量新增：
+
+```sql
+kind              text NOT NULL DEFAULT 'main' CHECK (kind IN ('main','subagent')),
+parent_session_id uuid REFERENCES chat_sessions (id),
+parent_run_id     uuid REFERENCES runs (id),
+CHECK (kind = 'main' OR parent_session_id IS NOT NULL)
+```
+
+外加 `CREATE INDEX IF NOT EXISTS chat_sessions_parent_session_idx ON chat_sessions (parent_session_id)`（不必做部分索引：
+主会话该行恒为 NULL，NULL 不进 b-tree 有效条目，普通索引即可服务「列这个会话的子」，在主会话行上零成本）。
+
+`runs.trigger_kind` 新增第五个值 `'subagent'`。该列的 CHECK 在迁移 0024 里是随 `ADD COLUMN` 内联建的表约束，所以 0070
+DROP 掉 `runs_trigger_kind_check` 再按扩了值域的清单重建——原有四个值逐字重申，并且照 0024 的后置守卫**重建之后再验一次**
+`DEFAULT 'user_send'`：重建约束时把默认值漂掉，症状是「每一次普通发送都被记成别的触发口径」，必须让它当场红。
+
+`DEFAULT 'main'` 就是兼容层：所有存量行、所有现存插入点（`createSession`、宏会话）零改动继续跑，这也是迁移里没有回填的
+原因。基线 `docs/data/schema.sql` **不动一个字节**——`migrate.js` 对那整份文本算 sha256 做 `0000_baseline` 校验，漂一个
+字节 = 现存所有库 `refusing to start`（AGENTS §8.7/§8.8；同 0003 / 0041 / 0057 / 0069 的理由）。
+
+## 5. 写侧：一次调用，一个事务
+
+`POST /api/internal/subagent-sessions`（容器 token；worker 经一条新的 agentd IPC 方法到达，见 §6）：
+
+```
+body: { parent_session_id, parent_run_id, child_run_id }
+→     { session_id, run_id, claim_token, lease_until }
+```
+
+同一个事务内（`pool.connect()` + `BEGIN` … `COMMIT`，即 `finishRun` 的房内写法）：
+
+1. **验父**：父会话存在、属于该容器属主、`parent_run_id` 是该会话下且同属主的 run——再加一条：父 run 的队列行**当前持有效
+   租约**（`claim_token` 在且 `lease_until > now()`）。最后这半句就是那道 fence，挡住「自己租约已经没了、但代码还在执行」的
+   孤儿 worker 继续派生出一堆没人能收敛的子。
+2. **插子会话**：`id = stripSub(child_run_id)`、`kind='subagent'`、`parent_session_id`、`parent_run_id`、继承
+   `user_id` / `project_id` / `cwd`、`title=''`、`origin` 保持默认。
+3. **插子 run**：`status='running'`、`trigger_kind='subagent'`、`started_at=now()`、uuid 新生。
+4. **插一条已 claimed 的队列行**：`status='claimed'`、`attempts=1`、`max_attempts=1`、`claim_token`、`claimed_at=now()`、
+   `lease_until=now()+LEASE_SECONDS`、`owner_container_id` 与 `container_id` 都取调用方容器。
+
+**幂等**按 `child_run_id` 判，而且它的保证来自身份模型而不是「先查再插」的竞态：子会话主键就是那个派生 uuid，重入必然撞
+唯一约束，端点于是回读既有那一套原样返回——**包括同一个 `claim_token`**，因为重入另发一个 token 会把还在跑的那个写者的
+租约从脚下抽走。`ON CONFLICT … DO NOTHING` + 回读，绝不做「插入或更新」。
+
+**为什么 `max_attempts = 1`。** 子的认领是 portal 在建会话那一刻发的，不走正常 `claim` 循环，而且本站没有任何路径会把这
+个子再当普通 run 跑一遍（子的输入活在引擎名册里，不是一条本站消息）。所以「回队列」等于把一个搁浅的子当成没有用户输入的
+普通 run 塞回容器。令 `attempts = 1 = max_attempts`，租约过期就走既有 reaper 的耗尽分支收敛为
+`runs.status='failed'` + `error.code='max_attempts_exceeded'`（`internal.js` reaper 的 A1 分支）——一个说真话的终态，
+而不是一具僵尸 run。
+
+**租约续期。** 子的租约与普通 run 一样是 90 秒，而子活过 90 秒是常态（子的默认时限 240 秒）。续期直接复用既有心跳：
+agentd 把某个 worker 名下每个活着的子 run 连同它自己的 `claim_token` 追加进心跳体的 `runs[]`，而
+`internal.js#heartbeat` 续期只认 `claim_token` + `lease_until > now()`。零新端点、心跳契约零新字段；子丢了租约就和其他
+写者一样从 store 自己的错误通道拿回 `lease_lost`。
+
+## 6. runner 接线
+
+两条新 IPC 方法（`runner/lib/ipc.js`），都必须由 agentd 应答——**容器 token 只在 agentd 手里**：
+
+| 方法 | 方向 | agentd 做什么 |
+| --- | --- | --- |
+| `subagent_session_request` | worker → agentd（请求/响应） | `POST /api/internal/subagent-sessions`，随后把子登记进 worker 上下文，让心跳带上它 |
+| `subagent_run_finish` | worker → agentd（请求/响应） | 用**子的** claim token 调 `PUT /api/internal/runs/<childRunId>/state`，随后把子从心跳清单里摘掉 |
+
+子的 store 是 `makeStore(childSessionId, { runId: childRunId, request })`，这个 `request` 给每一次 store 调用盖上子的写者
+身份。agentd 的 store 路由因此需要一个**按请求**的写者覆盖（`sessionKey` / `runId` / `claimToken`），不能再无条件读
+`ctx.sessionId` / `ctx.runId` / `ctx.claimToken`——不覆盖的话子的 `appendRound` 会被连拒两次：`assertSessionKey` 拿键去比
+**父**的会话，而 `?run_id=` 带的是父 run，portal 回 `400 transcript_key_mismatch`。
+
+子 run 的引擎配置与父保持身份自洽：`config.run.runId = childSessionId`（session 维度的 store 键，与普通 run 同一条规矩）、
+`parentRunId = 父 run id`（名册里的父身份，不变）。
+
+## 7. transcript 落在哪儿，以及 `transcriptPathFor` 现在是什么意思
+
+**裁决：DB 是唯一真相；FDE 家目录那份文件保留为宿主维护的镜像。**
+
+`runChild` 经 `makeStore(childSessionId, …)` 写——和普通 run 走的是同一条
+`PUT /api/internal/transcript/:key/rounds/:round`，由子自己的租约做 fencing。宿主那层 store 仍然把每一轮追加到
+`delegation/transcripts/<childRunId>.jsonl`，顺序是：**先 DB**（DB 写失败就是引擎自己的持久化失败语义，不变），
+**再文件**，文件失败只留一行 `warn`——它永远没有资格让一个账本已经 durable 在 DB 里的 run 失败。
+
+既然文件已经是派生数据，为什么还留着：
+
+- 引擎的 `delegate tail` 动作读的是 `record.transcriptPath`，而且**当文件读**（`erix-agent`
+  `src/tools/delegation/tail.js`），宿主只负责给路径。上游确实支持「不传 `transcriptPathFor`」，但它唯一的回答是
+  `no_transcript_path`——那等于因为存储搬了家，就把一个在用的能力（父问「子现在在干什么」）删掉，而本单不改上游；
+- `GET /api/sessions/:id/delegates/:childRunId` 读的也是这份文件，于是既有读侧**行为逐字不变**地继续可用，包括本单之前
+  出生的子（它们的账本就是文件，没有任何东西会去改写它们）。
+
+为什么不再指一条已经不存在的路径：这个字段不是装饰——引擎和 portal 都会真的去 open 它。指向一个永不到来的文件，报出来
+是「这个子什么都没产出」，而那对一个轮次就在 DB 里的子来说是谎。要么字节真在那儿，要么这个字段不存在；**悬空路径是唯一
+一个两头都错的形状**。所以 `transcriptPathFor` 签名不变、继续解析到一个真实存在的文件（那份镜像），而文档不再称那份文件
+为账本。它是可丢弃的：删掉它只丢这个子的 `tail` 视图，别的一个都不丢。
+
+## 8. 终态与记账
+
+子的收敛走既有的终态路径——没有为它另造任何东西：
+
+```
+runChild 返回 → worker 发 subagent_run_finish → agentd PUT /api/internal/runs/<childRunId>/state
+              → finishRun：runs 终态行、释放 run_queue、写 usage_ledger 一条、
+                assistant 锚点消息、合成 run_end 事件
+```
+
+于是 `usage` 记在**子 run** 上，`usage_ledger` 每个子一条（那条 INSERT 本来就是按 run、以 `run_id` 为键、按天分区）。
+父的 `RUN_FINISHED.usage` 不再 merge：`mergeUsage(result.usage, delegation.takeChildUsage())` 退回 `result.usage`，
+否则子的 token 会被数两遍——一次在它自己的台账行，一次裹在父的那条里。
+
+收敛是**尽力而为**：终态那一次就是普通的 internal 请求。portal 不可达时，子 run 行留在 `running` 且租约到期，由 reaper
+收敛成 `failed(max_attempts_exceeded)`（§5）。父 run 不会因为子的账没写成而失败——父手里已经有子的答案，把一个跑完了的
+子折算成一次失败的父，是错误的耦合方向。
+
+子的 `termination` 词汇仍是本站自己归一化后的集合（`lib/delegation.js#normalizeChildTermination`），逐字写进
+`runs.termination`——与其他 run 同一个 `{reason, detail?}` 形状。
+
+## 9. 读侧
+
+- `GET /api/sessions` **默认不列 subagent 会话**。DTO 新增 `kind`；过滤面新增 `kind`（`main` / `subagent`，非法值 ⇒
+  `400 validation_failed` 且 `details.field='kind'`，与既有过滤器同形状）。两种会话列表共用 `sessionListFilters`，
+  游标式与页码式不可能漂开，`total` / `page_count` 数的也是同一个过滤集。
+- `GET /api/sessions/:id` 对子会话**不需要任何特判**就能用：它就是一行会话，消息来自 transcript 投影，事件来自
+  `run_events`。这正是本单的全部意义——子从此可被那套已经存在的机器读到（消费它的 UI 是下一单）。
+- `GET /api/sessions/:id/delegates[/:childRunId]` **保留**（名册文件仍是名册的家，transcript 镜像也仍在写）。它们的响应
+  新增 `session_id`：子的会话 id，按 `parent_run_id` 从 `chat_sessions` 读（**每页一次查询**，不是每条一次）。`null` 的含义
+  是「这个子出生在本单之前，它没有会话」——不是错误，也不是过滤条件：这些条目照旧出现。
+- `kind='subagent'` 的行也不进侧栏的「自动化」分组（`origin` 保持 `human`）：子的判别式是 `kind`，`origin` 继续只回答它
+  本来在回答的那个问题。
+
+## 10. 本单不做
+
+1. **前端 UI**：会话列表不改子、没有子详情页、名册面板不给跳转。在那之前，一个子 agent 会话只能靠直接给 id 到达。
+2. **子的 `resume` / `steer`**：没有任何东西会从队列里领一个子 run（§5 保证搁浅的子是被判失败而不是回队列），而且子的输入
+   是引擎的 task 文本，不是一条本站消息行。
+3. **`background`**：上游挡住（`ErixWong/erix-agent#1221`），所以子仍然被父的工具调用等待。
+4. **`delegate` 库的名册 / 租约语义**：状态集、reconcile、`interrupted`、并发额度——一概不动。名册仍是父 run 作用域、由库
+   拥有的那份文件；`runs` 是本站对同一个子的另一份视图。崩溃窗口里两者可以不一致，而那份不一致是实情，不是要抹平的 bug。
+
+## 11. 本单不许破的不变式（每条都有判据钉住）
+
+| 不变式 | 判据 |
+| --- | --- |
+| 迁移 head 70、连续无空洞、基线未回写、`kind` / `parent_*` / 扩值域的 `trigger_kind` 齐备且带守卫 | `portal/test/migrations.test.js` |
+| 建子端点是单事务、幂等（同一套三元组、同一个 token），拒绝异主父会话、跨会话父 run、以及租约已失效的父 | `portal/test/internal-subagent-sessions.test.js` |
+| 子的租约经心跳续期，过期 token 续不上 | `portal/test/internal-subagent-sessions.test.js` |
+| 会话列表两种形态都默认排除 `kind='subagent'`，`kind=subagent` 只列子，非法 `kind` 是 400 | `portal/test/sessions-list-kind.test.js` |
+| delegates 响应带 `session_id`，legacy 子为 `null`，且不产生按条查询 | `portal/test/delegation.test.js` |
+| 子 run 把 transcript 写进自己会话的键、用自己的 token，并镜像到文件；镜像失败不拖垮子 | `runner/test/delegation.test.js` |
+| 父的 `RUN_FINISHED.usage` 就是父自己的 usage，子的不再并入 | `runner/test/delegation.test.js` |

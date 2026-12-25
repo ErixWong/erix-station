@@ -1041,15 +1041,26 @@ into deny-by-default"); ③ `cat .env` inside `shell` **still reads the whole fi
 
 > Source: the dated design note of 2026-11-08 (shipped in v0.1.57 on 2026-11-09, accepted on real hardware), digested into this section and deleted (2026-12-13). Where the rest of that ticket's content lives: the **read side** (the two endpoints, the `activity` projection, the cost lines, the front-end consumption disciplines) is **portal.md §4.4c**; the four env knobs are **env.md**; what lives **here** is the host side — why a child is shaped like this, what the engine forces on the host, where the bytes land, and which boundaries must not be "fixed as bugs".
 
-### 18.1 Why a child run is not a station run
+### 18.1 The child run is a station run now (was: why it was not)
 
-Two DDL constraints block it outright [measured]:
+> **Superseded by issue #1288** — the design lives in [`subagent-sessions.md`](subagent-sessions.md) ([中文](subagent-sessions.zh.md)).
+> The heading number is kept because `api/portal.md` §4.4c, `env.md` and code comments cite "§18.1".
 
-- `docs/data/schema.sql:206` — `runs.session_id` is `NOT NULL REFERENCES chat_sessions (id)`;
-- `docs/data/schema.sql:223-224` — `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` ⇒ while the parent is running, a second active run in the same session cannot be inserted: the child hits that unique index immediately.
+A child run is now a row of `chat_sessions` (`kind='subagent'`) + a row of `runs` (`trigger_kind='subagent'`) + a row of
+`run_queue` carrying **its own** lease, and its transcript is the session-scoped one (`transcript_rounds`, key = the child
+session id). What this section used to call "two DDL constraints block it outright [measured]" turns out to have constrained
+only *"a second active run **in the parent's session**"*:
 
-And the tie-in: the `notes` single-writer invariant **depends on that very index** (`runner/worker.js:779`), so "child = a real run" is not free either.
-⇒ A child run is a child run in the **engine's** sense (a roster record + a lease + a ledger file), not a row in the station's `runs` table. That is the reason behind every "a child owns no session" in portal.md.
+- `docs/data/schema.sql:206` — `runs.session_id NOT NULL REFERENCES chat_sessions (id)` demanded a session; the child now owns one (its id is the child run id with the `sub-` prefix stripped);
+- `docs/data/schema.sql:223-224` — `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` is scoped **per session**: the child session holds one active run (the child), the parent session holds one (the parent) ⇒ the unique index is never hit.
+
+What survives of this section, deliberately: the `notes` single-writer invariant still **depends on that index**
+(`runner/worker.js`), so a child's tool face still carries no `note_*` tool and a child session still has exactly one writer.
+Everything below also stands as written — §18.2 (what the engine hands the host), §18.4 (assembly rules), §18.5 (boundaries
+not to "fix"), §18.6 (not done) — with one re-label from #1288: the roster is still the library's file, while §18.3's
+`transcripts/<childRunId>.jsonl` is now a **mirror** the host maintains (the ledger itself lives in `transcript_rounds`;
+`transcriptPathFor` keeps resolving to that real file because the engine's `tail` opens it — see
+[`subagent-sessions.md`](subagent-sessions.md) §7).
 
 ### 18.2 What the engine hands the host (contract facts, re-verified against the installed erix-agent)
 

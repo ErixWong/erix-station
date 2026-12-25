@@ -1041,15 +1041,23 @@ jail 根 ≠ cwd」的调用方兜底的附加闸，不是安全边界；见 §6
 
 > 来源：2026-11-08 那份带日期设计稿（v0.1.57 于 2026-11-09 落地并真机验收），已消化进本节并删除（2026-12-13）。那张单剩下的内容住在哪：**读侧**（两个端点、`activity` 投影、成本红线、前端消费口径）在 **portal.md §4.4c**；四个 env 开关在 **env.md**；住在**这里**的是宿主侧——子为什么长成这样、引擎强制宿主做什么、字节落在哪、哪几条边界不许当 bug 修。
 
-### 18.1 为什么子 run 不是本站的真 run
+### 18.1 子 run 现在就是本站的真 run（原：为什么它不是）
 
-两条 DDL 硬约束直接挡死 [measured]：
+> **被 issue #1288 推翻** — 设计在 [`subagent-sessions.md`](subagent-sessions.zh.md)（English: subagent-sessions.md）。
+> 本节编号保留，因为 `api/portal.md` §4.4c、`env.md` 与代码注释都引用「§18.1」。
 
-- `docs/data/schema.sql:206` —— `runs.session_id` 是 `NOT NULL REFERENCES chat_sessions (id)`；
-- `docs/data/schema.sql:223-224` —— `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` ⇒ 父在跑时，同会话塞不进第二个活跃 run：子当场撞那条唯一索引。
+子 run 现在是 `chat_sessions` 的一行（`kind='subagent'`）+ `runs` 的一行（`trigger_kind='subagent'`）+ `run_queue` 的一行，
+而且带着**它自己的**租约；它的 transcript 就是 session 维度的那一份（`transcript_rounds`，键 = 子会话 id）。本节当初写的
+「两条 DDL 硬约束直接挡死 [measured]」，实际管的只是「**父那个会话里的**第二个活跃 run」：
 
-附带一条：`notes` 的单写者不变量**恰恰依赖那条索引**（`runner/worker.js:779`），所以「子 = 真 run」也不是白捿。
-⇒ 子 run 是**引擎语义**的子 run（一条名册记录 + 一个租约 + 一份账本文件），不是本站 `runs` 表的一行。portal.md 里每一句「子不拥有会话」的理由就在这里。
+- `docs/data/schema.sql:206` —— `runs.session_id` 是 `NOT NULL REFERENCES chat_sessions (id)`：它要的是一个会话，子现在自己有一个（子会话 id = 子 run id 去掉 `sub-` 前缀）；
+- `docs/data/schema.sql:223-224` —— `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` 的作用域是**按会话**：子会话只有一个活跃 run（就是子），父会话只有一个（就是父）⇒ 那条唯一索引根本不会被撞。
+
+本节被刻意留下的部分：`notes` 的单写者不变量**仍然依赖那条索引**（`runner/worker.js`），所以子的工具面照旧不带 `note_*`，
+子会话的 transcript 照旧只有一个写者。下面的内容也原样成立——§18.2（引擎交给宿主的契约事实）、§18.4（装配规则）、
+§18.5（不许当 bug 修的边界）、§18.6（明确不做）——只有 #1288 带来一处改口径：名册仍是库那份文件，而 §18.3 的
+`transcripts/<childRunId>.jsonl` 现在是宿主维护的**镜像**（账本本体住在 `transcript_rounds`；`transcriptPathFor` 继续解析到
+那个真实存在的文件，因为引擎的 `tail` 会去 open 它——见 [`subagent-sessions.md`](subagent-sessions.zh.md) §7）。
 
 ### 18.2 引擎交给宿主的契约事实（对着现装 erix-agent 重验）
 
