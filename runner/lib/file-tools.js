@@ -626,9 +626,20 @@ export function createStationFileTools({ jail, cwd, maskedPaths = [], allowRead,
     return `${TREE_ROOT_LABEL}${cut === -1 ? '' : treeText.slice(cut)}`;
   };
 
+  // F8（#1260）：上游 `writeFile` 描述写「any path」——那是库默认 `allowWrite:()=>true`（无 containment）
+  //   时的口径。station 侧 jail 把可写面收到**项目目录（cwd）之内**（`jail.resolveForWrite`，越界/只读拒），
+  //   这句在站点就成了假话。库保持逐字不改（provenance sha256），描述在装配层的克隆件上收口——
+  //   jail 本就由本层提供，「可写范围」天然是站点口径。钉测试：runner/test/file-tools.test.js #1260-F8。
+  const WRITE_FILE_DESCRIPTION =
+    'Write UTF-8 text to a path inside the project directory (the current working directory). Paths that escape it or land on a read-only route are rejected.';
+  const schemas = STATION_FILE_TOOL_NAMES.map((name) => {
+    const schema = structuredClone(upstreamByName.get(name));
+    if (schema.name === 'writeFile') schema.description = WRITE_FILE_DESCRIPTION;
+    return schema;
+  });
   return {
     definitions: upstream.definitions,
-    schemas: STATION_FILE_TOOL_NAMES.map((name) => structuredClone(upstreamByName.get(name))),
+    schemas,
     executors: Object.fromEntries(STATION_FILE_TOOL_NAMES.map((name) => [
       name,
       async (toolInput, context) => executeTool(name, toolInput, context),

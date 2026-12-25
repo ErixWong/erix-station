@@ -971,7 +971,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   locale = 'zh-CN',
 } = {}) {
   const spec = PROMPT_FIELDS[field];
-  if (!spec) fail('field', `未知字段：${String(field)}（只支持 agentsMd / titlePrompt / coachJudgePrompt）`, undefined, `unknown field: ${String(field)} (only agentsMd / titlePrompt / coachJudgePrompt are supported)`);
+  if (!spec) fail('field', `未知字段：${String(field)}（只支持 ${Object.keys(PROMPT_FIELDS).join(' / ')}）`, undefined, `unknown field: ${String(field)} (only ${Object.keys(PROMPT_FIELDS).join(' / ')} are supported)`);
   const value = cleanTextField(field, { text });
   // ★ 写侧 token 闸按**最坏情况**算：注入正文 = `override || 内置模板`，模板取中 / 英 token 更大的一份
   //   （见 `agentsMdGateWorstTokens`：按 `{{language}}` 渲染后最坏情况，#1182）；标识行不进 prompt ⇒ 不进这道闸（261214-26）。

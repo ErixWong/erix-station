@@ -2209,6 +2209,26 @@ test('#1162 CJ7 未知字段报错文案含四格（coachJudgePrompt 已开放�
   assert.match(String(err.message), /coachJudgePrompt/);
 });
 
+// #1260 F9：未知字段报错文案必须从 `PROMPT_FIELDS` 派生（列全），不能只写旧的 3 格。
+test('#1260-F9 未知字段报错文案从 PROMPT_FIELDS 派生（列全每一格，不止旧 3 格）', async () => {
+  const pool = new PromptsFakePool();
+  let err = null;
+  try {
+    await updatePlatformPrompts({ pool, field: 'nope', text: '', actorId: ACTOR });
+  } catch (e) { err = e; }
+  assert.ok(err && err.code === 'validation_failed');
+  const msg = String(err.message);
+  // 旧硬编码只列 agentsMd / titlePrompt / coachJudgePrompt，漏了 7 个引擎 judge / 摘要器格 ⇒ 误导。
+  // 现从 PROMPT_FIELDS 键全集派生：每一格的名字都必须出现在文案里。
+  for (const key of Object.keys(PROMPT_FIELDS)) {
+    assert.ok(msg.includes(key), `未知字段文案必须列出已登记字段 ${key}`);
+  }
+  // 钉住“靠派生”而非碰巧硬编码：旧 3 格外新增的两格必须靠派生补上。
+  for (const key of ['engineJudgePromptSystem', 'summarizerPromptGuide']) {
+    assert.ok(msg.includes(key), `${key} 不在旧硬编码 3 格里，只能靠从 PROMPT_FIELDS 派生补上`);
+  }
+});
+
 // ===========================================================================
 // 工单 261215-01（issue #1177 片 A）：引擎 judge 5 段 + 摘要器 2 段进管理台（迁移 0061）
 //   + 7 个单字段写端点 + `{{language}}` 在标题/教练渲染点的替换。DTO 每格形状与 titlePrompt 一致，
