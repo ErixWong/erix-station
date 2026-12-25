@@ -193,11 +193,13 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   （`loop/recall-runner.js`、`tools/file-tools.{js,d.ts}`、`tools/notes.js`、`tools/recall-ask.js`、
 //   `tools/recall.js`）全在工具提示词复审与 MCP 宿主化（上游 #1210/#1211，MCP 在 `bin/`）上 ⇒
 //   超时相语义零变化，下面断言一字未改，只追版本号。
-// 期望版本**不在这里写第二份**（用户 261226 裁决）：唯一真相源是 `runner/package.json` 的
-// `dependencies['erix-agent']`。升版本只改 package.json + `npm ci`，这里自动跟着走；
-// 保留的断言是「**装着的包** vs **声明的 pin**」对账 —— 本 worktree 没重装依赖（装着旧版）
+// 期望版本**不在这里写第二份**（用户 261226 裁决）：本测试的期望值从 `runner/package.json` 的
+// `dependencies['erix-agent']` 现读，自动跟着 runner 的 pin 走。
+// 注意别读成「全仓升版本只改这一个文件」：根 `package.json` 也 pin 同一版本，
+// `portal/test/termination-contract.test.js` 还有它自己的版本常量与两处 pin 对账 —— 那些照旧要改。
+// 保留的断言是「**装着的包** vs **runner 声明的 pin**」对账 —— 本 worktree 没重装依赖（装着旧版）
 // 时照样红（261226 那 4 条红就是这么来的：runner/node_modules 停在 0.39.0）。
-// 上面 0.18.0 → 0.39.2 的逐版复核记录保留作历史；「升版本逼人工复核」由升级工单承担，
+// 上面 0.18.0 → 0.39.2 的历次升级复核记录保留作历史；「升版本逼人工复核」由升级工单承担，
 // 不再靠一个手改常量卡住整个 test。
 function declaredEngineVersion() {
   const pkgPath = path.join(RUNNER_DIR, 'package.json');
