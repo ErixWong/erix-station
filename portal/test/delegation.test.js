@@ -143,7 +143,7 @@ function engineLedgerLines(runId, { round = 1 } = {}) {
   ].map((row) => JSON.stringify(row));
 }
 
-async function makeHarness({ roster = [], transcripts = {}, parentRunId = PARENT_RUN, sessionId = SESSION_A } = {}) {
+async function makeHarness({ roster = [], transcripts = {}, parentRunId = PARENT_RUN, sessionId = SESSION_A, subagentSessions = [] } = {}) {
   const userSpaceRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'station-delegation-'));
   const root = path.join(userSpaceRoot, 'alice', 'home', 'delegation');
   await fsp.mkdir(path.join(root, 'roster', parentRunId), { recursive: true });
@@ -155,6 +155,8 @@ async function makeHarness({ roster = [], transcripts = {}, parentRunId = PARENT
     await fsp.writeFile(path.join(root, 'transcripts', `${childRunId}.jsonl`), `${lines.join('\n')}\n`);
   }
   const pool = new DelegationPool();
+  // issue #1288：读侧 `sessionId` 的数据源（`chat_sessions` 里 kind='subagent' 的行）；默认空 ⇒ 旧用例里的子都是 legacy。
+  pool.subagentSessions.push(...subagentSessions);
   const fsSpy = spyFs();
   // activity 缓存是**进程级**模块状态（真实形态就应如此：2s 一轮的抽屉不会每个请求重建缓存）。
   // 测试这边必须逐格清一遗：同一个 childRunId 在另一个临时目录里 size+mtime 碰巧相同就会跨用例命中。
@@ -184,6 +186,8 @@ class DelegationPool extends FakePool {
       { id: PARENT_RUN_B, session_id: SESSION_B, status: 'running' },
     ];
     this.sqlLog = [];
+    // issue #1288：子会话行（读侧 `sessionId` 的数据源）。
+    this.subagentSessions = [];
   }
 
   async query(sql, params = []) {
@@ -207,6 +211,15 @@ class DelegationPool extends FakePool {
           run_status: run ? run.status : null,
         }],
       };
+    }
+    // issue #1288：读侧的两条子会话查询共用一条分支（整页映射 = 1 参；单条坐实 = 2 参且验 id）。
+    if (sql.includes("kind = 'subagent' AND parent_run_id")) {
+      const wantParent = params.length === 1 ? params[0] : params[1];
+      const rows = this.subagentSessions
+        .filter((s) => s.parent_run_id === wantParent)
+        .filter((s) => params.length === 1 || String(s.id).toLowerCase() === String(params[0]).toLowerCase())
+        .map((s) => ({ id: s.id }));
+      return { rows };
     }
     if (sql.includes('FROM chat_sessions s')) {
       const row = this.chatSessions.find((s) => s.id === params[0]);
@@ -425,7 +438,7 @@ test('B11 DTO 白名单：roster record 不被原样下发；字段类型与 cre
     assert.equal(res.items[0].termination, 'no_tool', '归一前的引擎 reason 照字符串下发（P1 已在写侧归一）');
     assert.deepEqual(Object.keys(res.items[0]).sort(), [
       'childRunId', 'createdAt', 'cwd', 'endedAt', 'errorMessage', 'hasTranscript', 'model',
-      'resultTruncated', 'state', 'termination', 'updatedAt',
+      'resultTruncated', 'sessionId', 'state', 'termination', 'updatedAt',
     ].sort());
     const running = res.items[1];
     assert.equal(running.state, 'running');
@@ -756,7 +769,9 @@ test('H1 HTTP：两个端点 200 的形状 + 未登录 401 + runId 缺失/非法
     assert.equal(one.status, 200);
     const oneBody = await one.json();
     assert.deepEqual(Object.keys(oneBody).sort(),
-      ['childRunId', 'messages', 'state', 'totalTurns', 'truncated'].sort());
+      ['childRunId', 'messages', 'sessionId', 'state', 'totalTurns', 'truncated'].sort());
+    // issue #1288：这个夹具里没有子会话行 ⇒ 必须是 null（不是编出来的 uuid）
+    assert.equal(oneBody.sessionId, null);
     assert.equal(oneBody.messages.length, 1);
     assert.equal(oneBody.messages[0].run_id, CHILD_1);
 
@@ -940,7 +955,8 @@ test('I1 判据1 不带 activity ⇒ items 逐字段与今天相同、`activity`
   try {
     const WHITE_LIST = [
       'childRunId', 'createdAt', 'cwd', 'endedAt', 'errorMessage', 'hasTranscript', 'model',
-      'resultTruncated', 'state', 'termination', 'updatedAt',
+      // issue #1288：DTO 新增的一格（有子会话时是那个 uuid，旧子为 null）——白名单仍是显式清单，不是摊开 record
+      'resultTruncated', 'sessionId', 'state', 'termination', 'updatedAt',
     ].sort();
     // ① 不带：形状与今天逐字段相同，`activity` 一格都不许多（变异「无条件给每条加 activity」⇒ 这里红）
     const plain = await callList(h);
@@ -1059,22 +1075,40 @@ test('I5 判据5 越权先于形状：非属主 + 非法 runId ⇒ 404 session n
  * 不属本单口径也不该被算进来）⇒ 后来人别拿这条断言去推「一次 `GET .../delegates?activity=1`
  * 全链路只查库一次」。
  */
-test('I6 判据6 listDelegates 内部只发一条 SQL（整请求另含既有 requireSession 认证查询）', async () => {
+test('I6 判据6 listDelegates 的 SQL 条数是**每请求常量**（#1288 后：join + 整页一次子会话映射 = 2 条）', async () => {
   const h = await makeHarness({ roster: [[CHILD_1, rosterRecord({ childRunId: CHILD_1, state: 'running' })]] });
+  let baselineCount;
   try {
     await callList(h, { activity: true });
-    assert.equal(h.pool.sqlLog.length, 1, `一条 join 必须够拿齐 属主+fde_name+父run状态：${JSON.stringify(h.pool.sqlLog)}`);
+    // #593 的那一条 join + issue #1288 的**整页一次**子会话映射（不是每条一次）⇒ 两条。
+    assert.equal(h.pool.sqlLog.length, 2, `join + 子会话映射共两条：${JSON.stringify(h.pool.sqlLog)}`);
+    baselineCount = h.pool.sqlLog.length;
+    assert.match(h.pool.sqlLog[1], /kind = 'subagent' AND parent_run_id = \$1/, '第二条是子会话映射（按父 run 一次拿全）');
     const sql = h.pool.sqlLog[0];
     for (const table of ['chat_sessions', 'users', 'runs']) {
       assert.ok(sql.includes(table), `那条 join 少了 ${table}：${sql}`);
     }
   } finally { h.cleanup(); }
 
-  // 对照：不带 activity 走原路（3 条）——这条断言只为「我没顺手改基端点」作证
+  // 三条子 ⇒ 条数**不变**。这才是成本红线本身：红在「按条查」，不是红在「比昨天多一条」。
+  const many = await makeHarness({
+    roster: [
+      [CHILD_1, rosterRecord({ childRunId: CHILD_1, state: 'running' })],
+      [CHILD_2, rosterRecord({ childRunId: CHILD_2, state: 'running' })],
+      [CHILD_NOT_ROSTERED, rosterRecord({ childRunId: CHILD_NOT_ROSTERED, state: 'running' })],
+    ],
+  });
+  try {
+    await callList(many, { activity: true });
+    assert.equal(many.pool.sqlLog.length, baselineCount,
+      `三条子的 SQL 条数必须与一条相同：${JSON.stringify(many.pool.sqlLog)}`);
+  } finally { many.cleanup(); }
+
+  // 对照：不带 activity 走原路（3 + 1 = 4 条）——这条断言只为「我没顺手改基端点」作证
   const base = await makeHarness({ roster: [[CHILD_1, rosterRecord({ childRunId: CHILD_1 })]] });
   try {
     await callList(base);
-    assert.equal(base.pool.sqlLog.length, 3);
+    assert.equal(base.pool.sqlLog.length, 4);
   } finally { base.cleanup(); }
 });
 
@@ -1657,4 +1691,58 @@ test('N9 活态集合单源：后端与 portal/shared/delegate-states.js 是同�
   const src = await fsp.readFile(new URL('../frontend/src/lib/delegate.ts', import.meta.url), 'utf8');
   assert.ok(src.includes("from '@shared/delegate-states'"), '前端必须从共享模块导入');
   assert.ok(!src.includes("'queued'"), '前端不许再自己列一份 7 值字面量（枚举里的首项都不许出现）');
+});
+
+// ---------------------------------------------------------------------------
+// K 组（issue #1288）：名册与账本读出**子会话 id**（数据源 = 迁移 0070 的 `chat_sessions.parent_run_id`）
+//   三条判据：① 有会话行给 uuid、legacy 子给 null；② 映射按父 run 收（别的父不算）；
+//   ③ 账本端点必须现查 DB 坐实——「剥 `sub-` 前缀就回 uuid」会把别人家的会话报成自己的。
+// ---------------------------------------------------------------------------
+const CHILD_1_SESSION = CHILD_1.slice('sub-'.length); // 会话主键 = 子 run id 去前缀（设计 §3）
+
+test('K1 名册条目带 sessionId：有会话行的给 uuid，legacy 子给 null（不是缺键、不是编造）', async () => {
+  const h = await makeHarness({
+    roster: [
+      [CHILD_1, rosterRecord({ childRunId: CHILD_1, createdAt: 1_000 })],
+      [CHILD_2, rosterRecord({ childRunId: CHILD_2, createdAt: 2_000 })],
+    ],
+    subagentSessions: [{ id: CHILD_1_SESSION, parent_run_id: PARENT_RUN }],
+  });
+  try {
+    const res = await callList(h);
+    assert.equal(res.items[0].sessionId, CHILD_1_SESSION, '有会话行 ⇒ 给会话 uuid');
+    assert.equal(res.items[1].sessionId, null, '本单之前出生的子 ⇒ null（账本仍是文件，条目照旧在）');
+  } finally { h.cleanup(); }
+});
+
+test('K2 子会话映射按父 run 收：挂在另一个父 run 上的同 id 会话不得冒充本父的子', async () => {
+  const h = await makeHarness({
+    roster: [[CHILD_1, rosterRecord({ childRunId: CHILD_1 })]],
+    subagentSessions: [{ id: CHILD_1_SESSION, parent_run_id: PARENT_RUN_B }],
+  });
+  try {
+    const res = await callList(h);
+    assert.equal(res.items[0].sessionId, null, '谓词漏掉 parent_run_id 就假绿成「有会话」');
+  } finally { h.cleanup(); }
+});
+
+test('K3 账本端点带 sessionId：现查 DB 坐实（有 ⇒ uuid；挂别的父 ⇒ null）', async () => {
+  const mine = await makeHarness({
+    roster: [[CHILD_1, rosterRecord({ childRunId: CHILD_1 })]],
+    transcripts: { [CHILD_1]: engineLedgerLines(CHILD_1) },
+    subagentSessions: [{ id: CHILD_1_SESSION, parent_run_id: PARENT_RUN }],
+  });
+  try {
+    assert.equal((await callTranscript(mine, CHILD_1)).sessionId, CHILD_1_SESSION);
+  } finally { mine.cleanup(); }
+
+  const other = await makeHarness({
+    roster: [[CHILD_1, rosterRecord({ childRunId: CHILD_1 })]],
+    transcripts: { [CHILD_1]: engineLedgerLines(CHILD_1) },
+    subagentSessions: [{ id: CHILD_1_SESSION, parent_run_id: PARENT_RUN_B }],
+  });
+  try {
+    const res = await callTranscript(other, CHILD_1);
+    assert.equal(res.sessionId, null, '只剥前缀不查归属 ⇒ 会把别人家的会话报成这个父的子');
+  } finally { other.cleanup(); }
 });

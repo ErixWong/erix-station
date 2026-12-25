@@ -200,6 +200,34 @@ function combineSignals(signals) {
  * @param {() => number} [o.clock]      可注入时钟（判据 9 要注入定值）
  * @param {number} [o.livenessIntervalMs]
  */
+/**
+ * issue #1288（设计 §7）：给子的 session store 包一层**文件镜像**。
+ *
+ * 口径只有一条：**DB 先、文件后，文件失败只能降为 warn**。账本已在 DB 里 durable，
+ * 镜像写坏不应该把一个子 run 说成失败（那会让「磁盘满」变成「子的结局」）。
+ * 镜像的键是 `childRunId`（引擎调进来的是 `childSessionId`），因为名册里的 `transcriptPath`
+ * 指的就是 `<childRunId>.jsonl`——键对不上就是一份永远不被读的字节。
+ * 除 `appendRound` 外其余方法**不**镜像：镜像只是 `tail` 的读物，不是恢复数据源。
+ */
+export function withLedgerMirror(store, mirror, mirrorKey, onMirrorError = () => {}) {
+  const out = {};
+  for (const [name, value] of Object.entries(store)) {
+    if (typeof value !== 'function') { out[name] = value; continue; }
+    out[name] = async (...args) => {
+      const r = await value.apply(store, args);
+      if (name === 'appendRound') {
+        try {
+          await mirror.appendRound(mirrorKey, args[1]);
+        } catch (err) {
+          onMirrorError(err);
+        }
+      }
+      return r;
+    };
+  }
+  return out;
+}
+
 export function createStationDelegation(o = {}) {
   const {
     parentRunId, parentCwd, delegationDir,
@@ -208,6 +236,9 @@ export function createStationDelegation(o = {}) {
     childDeadlineMs = DEFAULT_CHILD_DEADLINE_MS,
     maxConcurrent = DEFAULT_MAX_CONCURRENT,
     parentSignal, onChildLiveness, logger = () => {},
+    // issue #1288（设计 §6）：子的**独立会话身份**由宿主注入（worker 经 agentd 要三元组）。
+    // 三者缺一（单测 / 未接线的装配）⇒ 子沿 P1 原路（纯文件账本 + 引擎 runId 当 store key）。
+    spawnSession = null, finishSession = null, makeChildStore = null,
     clock = () => Date.now(),
     livenessIntervalMs = LIVENESS_MIN_INTERVAL_MS,
   } = o;
@@ -241,6 +272,18 @@ export function createStationDelegation(o = {}) {
   const leaseDir = path.join(delegationDir, 'leases');
   const transcriptsDir = path.join(delegationDir, 'transcripts');
   const childStore = createFileTranscriptStore({ dir: transcriptsDir });
+  /**
+   * issue #1288（评审 #4）：**每个子自己的** AbortController（childRunId → controller）。
+   * 为什么要有这张表：中止面原本只有两条——`request.signal`（库给的前台取消）与 `parentSignal`（父 run
+   * 停止），两条都会「连坐」。而「子的租约被 portal 裁决没了」只该死这一个子 ⇒ 需要第三个入口。
+   */
+  const childAborts = new Map();
+  /**
+   * issue #1288：DB 是子的**唯一真相**，家目录那份文件降级成宿主维护的镜像（设计 §7）——
+   * 它只为引擎的 `delegate tail` 与 #1128 读侧的旧形状存在，可以随时删（丢了只少一个 `tail` 视图）。
+   * 与 `childStore` 同一目录 ⇒ 旧子（文件即账本）与新子（镜像）在同一个路径命名空间里。
+   */
+  const ledgerMirror = createFileTranscriptStore({ dir: transcriptsDir });
   /** 引擎入口可注入（判据 8/9/10 要看子 run 真正拿到什么入参）；缺省就是引擎本体。 */
   const runLoop = typeof o.runToolLoopImpl === 'function' ? o.runToolLoopImpl : runToolLoop;
 
@@ -266,6 +309,38 @@ export function createStationDelegation(o = {}) {
   /** 子的实际工作目录：没给就用父的（P1 不做子独立 cwd 校验，越界由 jail 在工具层拒）。 */
   const cwdFor = (requested) => path.resolve(requested ?? parentCwd ?? process.cwd());
 
+  /**
+   * issue #1288：子 run 的**身份从哪来**（设计 §5）。
+   *   · `spawnSession`/`makeChildStore` 缺席 ⇒ `null`：沿 P1 原路（单测与未接线的装配走这里）。
+   *   · 旧 portal 没这个端点（404 `not_found`）⇒ 也返 `null` 并 warn：那是**部署序**问题（旧 agentd/旧 portal），
+   *     不是子的失败——把子打死等于把「两边没同步升级」说成「这个子的任务做错了」。
+   *   · 其余错误（典型是 409 `lease_lost`）原样上抛，由 `runChild` 归一成子的结局。
+   */
+  async function resolveChildIdentity(childRunId) {
+    if (typeof spawnSession !== 'function' || typeof makeChildStore !== 'function') return null;
+    let r;
+    try {
+      r = await spawnSession({ childRunId });
+    } catch (err) {
+      if (err?.code === 'not_found') {
+        logger('warn', 'delegate subagent session endpoint missing, child falls back to file ledger', {
+          childRunId, err: String(err?.message ?? err),
+        });
+        return null;
+      }
+      throw err;
+    }
+    const sessionId = typeof r?.session_id === 'string' ? r.session_id : null;
+    const runId = typeof r?.run_id === 'string' ? r.run_id : null;
+    const claimToken = typeof r?.claim_token === 'string' ? r.claim_token : null;
+    if (!sessionId || !runId || !claimToken) {
+      // 缺任何一格都写不了 DB：没 key 写不进账本，没 token 过不了 fencing。这里故意不许「部分可用」。
+      throw Object.assign(new Error(`subagent session response incomplete: keys=${JSON.stringify(Object.keys(r ?? {}))}`),
+        { code: 'subagent_session_malformed' });
+    }
+    return { sessionId, runId, claimToken, leaseUntil: r?.lease_until ?? null, replayed: r?.replayed === true };
+  }
+
   function accumulateUsage(usage) {
     for (const key of USAGE_FIELDS) {
       const value = Number(usage?.[key]);
@@ -281,7 +356,8 @@ export function createStationDelegation(o = {}) {
    * 不该因为子怎么结束而失败。
    */
   async function runChild(request) {
-    const childRunId = request.runId;    const childCwd = cwdFor(request.cwd);
+    const childRunId = request.runId;
+    const childCwd = cwdFor(request.cwd);
     // issue #1280：预算**只能缩短、不能延长**配置上限，且取整。正数（包括 <1ms 的小数）下取整后
     // **至少夹到 1ms**（不回退到完整配置预算——那会让 0.5ms 的请求反而拿到 240000ms）；
     // 0 / 负数 / NaN / 非有限 ⇒ 走配置值。
@@ -297,16 +373,63 @@ export function createStationDelegation(o = {}) {
     // ≤ childDeadlineMs ≤ 240000）。超时会以 `TimeoutError` 作为 abort reason 传下去；引擎 abort 是
     // **抛错**（`fail()` → `termination.reason = 'aborted'`），由本函数 catch 归一。
     const timeoutSignal = AbortSignal.timeout(budgetMs);
-    const signal = combineSignals([request.signal, parentSignal, timeoutSignal]);
+    // 子级 abort 也串进来：`abortChild(childRunId)` 只让**这一个**子进入 aborted（评审 #4）。
+    const childAbort = new AbortController();
+    childAborts.set(childRunId, childAbort);
+    const signal = combineSignals([request.signal, parentSignal, timeoutSignal, childAbort.signal]);
     const parentAborted = () => request.signal?.aborted === true || parentSignal?.aborted === true;
     const startedAt = clock();
+
+    // issue #1288（设计 §5/§6）：先给子拿身份，再决定它往哪儿写账本。顺序是硬的：
+    // **先写文件再建身份**会留下一份「有账本没有 run」的镜像，而它在读侧的形状与
+    // 「这个子什么都没干」逐字相同。身份拿不到则本子归一成失败，**绝不上抛**（上抛会把父 run 拖下水）。
+    let ident = null;
+    try {
+      ident = await resolveChildIdentity(childRunId);
+    } catch (err) {
+      // 身份拿不到就提前返回 —— 这里也要销账：否则 `childAborts` 留一条 stale controller，
+      // 而那个 `finally`（它在下面的 try/finally 里）根本没进过（评审 261226-05）。
+      childAborts.delete(childRunId);
+      if (parentAborted()) {
+        return { text: '', termination: 'aborted', error: String(err?.message ?? err) };
+      }
+      logger('warn', 'delegate child session unavailable', { childRunId, err: String(err?.message ?? err) });
+      return { text: '', termination: 'failed', error: `subagent session unavailable: ${String(err?.message ?? err)}` };
+    }
+    /**
+     * 子的 store key：有身份 ⇒ 子会话 id（与主 run 同一条规则：store key = sessionId）；
+     * 无身份（旧 portal / 未接线）⇒ 引擎给的 `childRunId`（P1 原路，文件账本）。
+     */
+    const childStoreKey = ident === null ? childRunId : ident.sessionId;
+    const store = ident === null
+      ? childStore
+      : withLedgerMirror(
+        makeChildStore(ident.sessionId, { runId: ident.runId, claimToken: ident.claimToken }),
+        ledgerMirror,
+        childRunId,
+        (err) => logger('warn', 'delegate ledger mirror failed', { childRunId, err: String(err?.message ?? err) }),
+      );
+
+    /**
+     * 子的终态收敛（设计 §8）：`PUT /runs/<childRunId>/state` 走**子自己的**租约，best-effort——
+     * portal 不可达时子 run 行留在 `running`，租约过期由 reaper 收敛成 failed（§5）。
+     * 父不能因为子的记账写不下去而失败：父手里已经有子的答案。
+     */
+    async function notifyFinish(payload) {
+      if (ident === null || typeof finishSession !== 'function') return;
+      try {
+        await finishSession({ childRunId, sessionId: ident.sessionId, runId: ident.runId, ...payload });
+      } catch (err) {
+        logger('warn', 'delegate child finish failed', { childRunId, err: String(err?.message ?? err) });
+      }
+    }
 
     try {
       const result = await runLoop({
         provider,
         tools: childTools,
         executeTool,
-        store: childStore,
+        store,
         ...(signal ? { signal } : {}),
         config: {
           input: {
@@ -315,7 +438,9 @@ export function createStationDelegation(o = {}) {
             wrapup: false,
           },
           run: {
-            runId: childRunId,
+            // issue #1288：有身份 ⇒ store key 是**子会话 id**（与主 run 同规则）；没身份 ⇒ 仍是 `sub-…`。
+            // `parentRunId` **不变**：它仍是名册里的父身份（判据 D1 钉这点）。
+            runId: childStoreKey,
             parentRunId,
             cwd: childCwd,
             maxRounds: CHILD_ROUNDS_UNBOUNDED,
@@ -375,6 +500,9 @@ export function createStationDelegation(o = {}) {
         budgetMs,
       });
       accumulateUsage(result?.usage);
+      // ⚠ `termination` 必须是**对象** `{ reason }`：U2 的 `finishRun` 按 `termination.reason` 读，
+      // 给字符串会被 400 拒（而这里的失败只落一行 warn ⇒ 子 run 停在 running、usage 不入 ledger）。
+      await notifyFinish({ ok: true, termination: { reason }, usage: result?.usage, rounds: result?.rounds });
       return {
         text: typeof result?.finalText === 'string' ? result.finalText : '',
         termination: reason,
@@ -400,6 +528,14 @@ export function createStationDelegation(o = {}) {
       const rawReason = terminationReasonOf(err?.termination);
       const reason = normalizeChildTermination(err?.termination) ?? 'failed';
       accumulateUsage(err?.usage);
+      // 同上：`termination` 是对象；`error` 也是对象（`runs.error` 的口径是 `{code,message,retryable}`，
+      // 传字符串会被 portal 拒掉，子的终态就永远收不进去）。原始文本留在 `message` 里，不丢信息。
+      await notifyFinish({
+        ok: false,
+        termination: { reason },
+        usage: err?.usage,
+        error: { code: 'failed', message: String(err?.message ?? err), retryable: false },
+      });
       logger('warn', 'delegate child finished', {
         childRunId,
         reason: rawReason ?? 'threw',
@@ -414,6 +550,9 @@ export function createStationDelegation(o = {}) {
         termination: reason,
         error: String(err?.message ?? err),
       };
+    } finally {
+      // 收尾必销账：留在表里的条目会让 `abortChild` 对一个已经结束的子谎称「已中止」。
+      childAborts.delete(childRunId);
     }
   }
 
@@ -446,11 +585,24 @@ export function createStationDelegation(o = {}) {
       return taken;
     },
     /**
+     * 中止**某一个**子 run（issue #1288 评审 #4）。`true` = 确实有个在跑的子被中止了。
+     * 触发方是 agentd（它才知道 portal 把谁的租约判没了）：worker 收到 `subagent_abort` 后调这里。
+     * 与 `parentSignal` 的分工：那条是「父 run 停了 ⇒ 全部子停」，这条是「只有这个子的租约没了」。
+     */
+    abortChild(childRunId, reason = 'lease_lost') {
+      const controller = childAborts.get(childRunId);
+      if (!controller) return false;
+      controller.abort(new Error(`subagent aborted: ${reason}`));
+      logger('warn', 'delegate child aborted by host', { childRunId, reason });
+      return true;
+    },
+    /**
      * 库没有 `release`/`dispose` 口（`capacity.release` 在每次终态写里自己还槽，工具实例本身
      * 只有 `definition` / `execute`）⇒ 本方法是空实现，只清保活水位，给将来留一个接点。
      */
     dispose() {
       childUsage = { input_tokens: 0, output_tokens: 0 };
+      childAborts.clear();
     },
   };
 }

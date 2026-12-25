@@ -93,7 +93,10 @@ test('#338 ③：`agentd.js` 的 load 回传 encodeURIComponent，且分页循�
     assert.ok(at >= 0, `agentd.js 应仍有 case '${method}'`);
     const next = src.indexOf("case '", at + `case '${method}': {`.length);
     const branch = src.slice(at, next > at ? next : at + 2400);
-    assert.match(branch, /return fetchAllTranscriptRecords\(ctx, args, \{ request \}\);/,
-      `case '${method}' 必须委派 fetchAllTranscriptRecords（同源 = 同一段代码，不是两份抄写）`);
+    // issue #1288 评审 #2：第一参是**写者身份** `w` 而不是 `ctx`。传 ctx 时子读到的是父的账本
+    // （`fetchAllTranscriptRecords` 用它算 session key、`?run_id=` 与 claimToken）。
+    // 「委派同一个 helper」这条原意一个字没松，只是把「带谁的身份」也钉住了。
+    assert.match(branch, /return fetchAllTranscriptRecords\(w, args, \{ request \}\);/,
+      `case '${method}' 必须委派 fetchAllTranscriptRecords，且第一参是写者身份 w（同源 = 同一段代码，不是两份抄写）`);
   }
 });

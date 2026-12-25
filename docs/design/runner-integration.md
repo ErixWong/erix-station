@@ -324,6 +324,8 @@ Transport: the IPC channel built into Node `child_process.fork` (JSON serializat
 | `event` | worker→agentd | `{run_id, client_event_id, type, ts, payload}` | engine callbacks passed through (`onEvent` 8 kinds / `onDelta` / `onReasoningDelta` / `onToolCall` / `onJudge`), **sent immediately one by one**, batching happens in agentd (§7.2); `onUsage` **does not emit an IPC `event`** (it only feeds the U2 terminal payload, §6.3-6); `client_event_id` = `run_id:attempt:counter` (§7.3, no collision across restart / re-claim) |
 | `store_request` | worker→agentd | `{req_id, method, args}` | `method ∈ appendRound/load/loadRawRows/recall/markRunState/saveRunState/loadRunState/loadRunStateStatus`(`saveRunSnapshot` / `loadLatestRunSnapshot` were deleted in #640; ⚠ **#500's recovery-row trio `appendRecoveryRow` / `listRecoveryRows` / `clearRecoveryRows` (names looked up live in `runner/lib/ipc.js`) also travels over `store_request`, but neither this list nor the §9.1 table has ever registered them** — on the code side this is now pinned by `runner/test/agentd-store-route.test.js` #501 criterion ② "every whitelist entry must have an agentd case", on the documentation side it is still to be added); agentd maps them to U2/U5-U9/runstate (§9.1) and adds token forwarding; `recall` is for legacy compatibility, `loadRunStateStatus` is a host extension |
 | `store_response` | agentd→worker | `{req_id, ok, result?, error?: {code, message, retryable}}` | the counterpart of `store_request`; when `ok:false` the worker-side adapter handles it per the §9.2 retry policy |
+| `subagent_session_request` | worker→agentd | `{req_id, child_run_id}` | issue #1288: give one `delegate` child run **its own session** (`POST /api/internal/subagent-sessions`). Only agentd holds the container token and the parent's `X-Claim-Token`, so only it can answer; the response (`subagent_session_response`) carries `{session_id, run_id, claim_token, lease_until, replayed}` and agentd registers the child so the heartbeat renews **its** lease (`subagent-sessions.md` §5–§6) |
+| `subagent_run_finish` | worker→agentd | `{req_id, child_run_id, ok, termination, usage, rounds}` | converge the child run's terminal state (`PUT /api/internal/runs/<childRunId>/state`) with the **child's own** claim token, then drop it from the heartbeat ledger. Best-effort: a failure leaves that row to the reaper, and a child whose bookkeeping could not be written must never fail its parent (§8) |
 | `approval_request` | worker→agentd | `{req_id, run_id, tool_call_id, round, name, input_digest}` | initiated by the `executeTool` wrapper layer; the worker suspends and waits |
 | `approval_decision` | agentd→worker | `{req_id, approval_id, decision: "approved"\|"denied", note?}` | resolves the worker's await; for timeout / denial semantics see §10 |
 | `abort` | agentd→worker | `{run_id, reason}` | stop command (triggered by SSE `stop_request` or the heartbeat fallback); the worker calls `AbortController.abort()` |
@@ -1041,15 +1043,26 @@ into deny-by-default"); ③ `cat .env` inside `shell` **still reads the whole fi
 
 > Source: the dated design note of 2026-11-08 (shipped in v0.1.57 on 2026-11-09, accepted on real hardware), digested into this section and deleted (2026-12-13). Where the rest of that ticket's content lives: the **read side** (the two endpoints, the `activity` projection, the cost lines, the front-end consumption disciplines) is **portal.md §4.4c**; the four env knobs are **env.md**; what lives **here** is the host side — why a child is shaped like this, what the engine forces on the host, where the bytes land, and which boundaries must not be "fixed as bugs".
 
-### 18.1 Why a child run is not a station run
+### 18.1 The child run is a station run now (was: why it was not)
 
-Two DDL constraints block it outright [measured]:
+> **Superseded by issue #1288** — the design lives in [`subagent-sessions.md`](subagent-sessions.md) ([中文](subagent-sessions.zh.md)).
+> The heading number is kept because `api/portal.md` §4.4c, `env.md` and code comments cite "§18.1".
 
-- `docs/data/schema.sql:206` — `runs.session_id` is `NOT NULL REFERENCES chat_sessions (id)`;
-- `docs/data/schema.sql:223-224` — `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` ⇒ while the parent is running, a second active run in the same session cannot be inserted: the child hits that unique index immediately.
+A child run is now a row of `chat_sessions` (`kind='subagent'`) + a row of `runs` (`trigger_kind='subagent'`) + a row of
+`run_queue` carrying **its own** lease, and its transcript is the session-scoped one (`transcript_rounds`, key = the child
+session id). What this section used to call "two DDL constraints block it outright [measured]" turns out to have constrained
+only *"a second active run **in the parent's session**"*:
 
-And the tie-in: the `notes` single-writer invariant **depends on that very index** (`runner/worker.js:779`), so "child = a real run" is not free either.
-⇒ A child run is a child run in the **engine's** sense (a roster record + a lease + a ledger file), not a row in the station's `runs` table. That is the reason behind every "a child owns no session" in portal.md.
+- `docs/data/schema.sql:206` — `runs.session_id NOT NULL REFERENCES chat_sessions (id)` demanded a session; the child now owns one (its id is the child run id with the `sub-` prefix stripped);
+- `docs/data/schema.sql:223-224` — `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` is scoped **per session**: the child session holds one active run (the child), the parent session holds one (the parent) ⇒ the unique index is never hit.
+
+What survives of this section, deliberately: the `notes` single-writer invariant still **depends on that index**
+(`runner/worker.js`), so a child's tool face still carries no `note_*` tool and a child session still has exactly one writer.
+Everything below also stands as written — §18.2 (what the engine hands the host), §18.4 (assembly rules), §18.5 (boundaries
+not to "fix"), §18.6 (not done) — with one re-label from #1288: the roster is still the library's file, while §18.3's
+`transcripts/<childRunId>.jsonl` is now a **mirror** the host maintains (the ledger itself lives in `transcript_rounds`;
+`transcriptPathFor` keeps resolving to that real file because the engine's `tail` opens it — see
+[`subagent-sessions.md`](subagent-sessions.md) §7).
 
 ### 18.2 What the engine hands the host (contract facts, re-verified against the installed erix-agent)
 

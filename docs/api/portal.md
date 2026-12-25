@@ -96,7 +96,7 @@
 | Admin | `POST /api/admin/tls/inspect` | **Parse but do not persist** (#456 M2, §4.13-3a): `{certPem,keyPem?}` → certificate metadata + a `keyMatches` tri-state + the coverage determination + `warnings`. **zero side effects** (no disk/DB/audit writes, does not touch `tlsLive`, does not burn the upload quota); 120 times per hour per admin |
 | Admin | `POST /api/admin/tls/verify` | **verified against a real deployment** (#456, §4.13): connects to the default gateway's `TRAEFIK_ADMIN_PORT` + `servername=adminHost`, compares `fingerprint256` ⇒ `live`/`mismatch`/`unreachable`. 30 times per hour per admin |
 | Admin | `POST /api/admin/tls/rollback` | **roll back to the previous generation** (#456, §4.13). Restore from `certs/prev/` + rewrite `tls.yml` + the ledger (`kind='rollback'`) + the audit log; no prev ⇒ `404 tls_no_previous` |
-| Session | `GET /api/sessions` | the session list (dual pagination, §1.3: with `page` → `{items, pagination}`, else cursor `next_cursor`; `exclude_macro=1` filters macro sessions server-side) |
+| Session | `GET /api/sessions` | the session list (dual pagination, §1.3: with `page` → `{items, pagination}`, else cursor `next_cursor`; `exclude_macro=1` filters macro sessions server-side; `kind=main|subagent` picks the session kind — **subagent sessions are hidden by default**) |
 | Session | `POST /api/sessions` | create a session |
 | Session | `GET /api/sessions/:id` | session detail (includes the message history + `last_seq`) |
 | Session | `PATCH /api/sessions/:id` | rename the title |
@@ -322,6 +322,15 @@ Response (one shared pagination DTO; the `items` shape is unchanged, the metadat
 - `exclude_macro=1` drops macro sessions (`origin LIKE 'macro:%'`) **server-side**; the `COUNT(*)` behind `total` applies the
   same filter, so `total` matches the page. The parameter is absent by default ⇒ nothing is filtered — which is how the
   admin console keeps seeing macro sessions while the user-facing list hides them.
+- `kind=main|subagent` (§4.1/§4.4c, issue #1288) picks which **kind** of session the list returns. **Absent ⇒ `kind = 'main'`**: the
+  subagent sessions a `delegate` call spawns stay out of the sidebar, because the list is the index of human conversations
+  while a subagent session is the product of one tool call. An invalid value is `400 validation_failed`
+  (`details.field='kind'`), **not** a silently dropped filter — a typo that quietly returns the unfiltered list makes the caller
+  believe they asked for something. The equality (`kind = 'main'`, not `kind <> 'subagent'`) is deliberate: when a third kind is
+  added later, the default surface must not absorb it silently. Applies identically to both pagination shapes, and the `COUNT(*)`
+  behind `total` uses the same predicate.
+- Session objects in the list and in `GET /api/sessions/:id` carry `kind`, `parent_session_id`, `parent_run_id` (`null` when the
+  column is absent — the DTO never invents a value).
 
 Which endpoints use which: `GET /api/admin/users`, `GET /api/admin/audit`, `GET /api/admin/macro-runs`,
 `GET /api/admin/macro-templates`, `GET /api/admin/fdes/:fdeName/sessions`, `GET /api/admin/market/items`,
@@ -1611,7 +1620,7 @@ Errors: `409 active_runs` —— there is a run in progress under the project, w
 
 | Endpoint | Request | Response |
 |---|---|---|
-| `GET /api/sessions?project_id=<id> [&page=&page_size=&exclude_macro=1]` | optional filter by project, paginated (dual: **with `page`** → page-number pagination, `page_size` default 10 / cap 100; `exclude_macro=1` drops macro sessions server-side; **without `page`** → cursor) | `200 {items, pagination}` when `page` is present, else `200 {items, next_cursor}` |
+| `GET /api/sessions?project_id=<id> [&page=&page_size=&exclude_macro=1&kind=main|subagent]` | optional filter by project, paginated (dual: **with `page`** → page-number pagination, `page_size` default 10 / cap 100; `exclude_macro=1` drops macro sessions server-side; **without `page`** → cursor) | `200 {items, pagination}` when `page` is present, else `200 {items, next_cursor}` |
 | `POST /api/sessions` | `{ "cwd": "~/projects/<dir-name>", "title": "optional" }` (`project_id` is a P5 transitional alias, semantically just the cwd; **the `model` parameter is removed** (issue #1081) —— the session model is now derived on read from the FDE binding, so writing it would be read by nobody) | `201 { "session": ChatSession }` |
 | `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...] (ascending by seq, pagination params same as §1.3), "last_seq": 128 }` |
 | `PATCH /api/sessions/:id` | `{ "title": "new title" }` | `200 ChatSession` |
@@ -2204,13 +2213,13 @@ Auth is the same as `GET /api/sessions/:id` (the very same 404 from `fetchSessio
 
 ```
 GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1][&page=1&page_size=10]
-  → { "items": [ <DelegateItem> … ], "skipped": 0, "live_count": 1,
+  → { "items": [ <DelegateItem> … ], "skipped": 0, "live_count": 1,   // each item carries "sessionId": <child session uuid> | null (#1288)
       "pagination": { "page": 1, "page_size": 10, "total": 3, "total_pages": 1 } }   // ascending by createdAt, page-numbered (§1.3)
 GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
-  → { "childRunId": "sub-…", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
+  → { "childRunId": "sub-…", "sessionId": "<uuid> | null", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
 ```
 
-**Page-number pagination (#1213, §1.3)**: the roster is paginated server side (`page` starts at 1, `page_size` defaults to 10 and is capped at 100, illegal values fall back); `total` is the number of valid roster entries, `total_pages = ceil(total / page_size)` (0 when `total = 0`), and an out-of-range `page` returns empty `items` plus the real `pagination` metadata. `runId` / `activity` are unchanged and stack with the paging parameters. The `activity` ledgers are read **only for the items on the requested page**, and an out-of-range page reads none. `skipped` still counts the corrupt files of the whole roster directory (it is not a per-page number). `live_count` is the roster-wide aggregate: the number of child runs in a live state (`queued` / `running`) **whose parent run is not terminal**; a parent run that is already terminal while the roster still says live means `stale`, so `live_count` is `0` (the same ruler as the badge and the polling stop condition); an out-of-range page still returns it.
+**`sessionId` (issue #1288)**: children spawned after migration `0070` have a `chat_sessions` row, so both responses name it — that is the one hop from a roster entry to the child's own conversation view (`GET /api/sessions/:id`). Legacy children report `null`, and the roster keeps listing them: the endpoint stays the only reader of the engine's ledger files. The mapping is resolved by **one query per page** (`chat_sessions.parent_run_id`), never one per entry, and the ledger endpoint re-checks `parent_run_id` before returning a session id — stripping `sub-` alone would let another parent's child be reported as this one's. (`page` starts at 1, `page_size` defaults to 10 and is capped at 100, illegal values fall back); `total` is the number of valid roster entries, `total_pages = ceil(total / page_size)` (0 when `total = 0`), and an out-of-range `page` returns empty `items` plus the real `pagination` metadata. `runId` / `activity` are unchanged and stack with the paging parameters. The `activity` ledgers are read **only for the items on the requested page**, and an out-of-range page reads none. `skipped` still counts the corrupt files of the whole roster directory (it is not a per-page number). `live_count` is the roster-wide aggregate: the number of child runs in a live state (`queued` / `running`) **whose parent run is not terminal**; a parent run that is already terminal while the roster still says live means `stale`, so `live_count` is `0` (the same ruler as the badge and the polling stop condition); an out-of-range page still returns it.
 
 **`items[]` (`DelegateItem`) is a field-by-field whitelist**, not the roster record shipped verbatim (it also carries `resultText`, the child run's whole final draft, plus `pid`, `statusPath`, `verification`, `taskDigest`, `budgetSource`; shipping those would turn what the UI never asked for into a contract):
 
@@ -5695,6 +5704,7 @@ Three key points:
 | U10 | `POST /api/internal/runs/:id/approvals` | create the approval ticket (§9.10) | at most one ticket per tool call |
 | U11 | `GET /api/internal/approvals/:id` | the fallback poll of the approval decision (§9.10) | read-only |
 | U12 | `POST /api/internal/runs/:id/release` | give up a claimed task deliberately (§9.11) | a repeated release returns the first result |
+| U13 | `POST /api/internal/subagent-sessions` | give a `delegate` child run its own session (§9.12a; issue #1288) | idempotent by `child_run_id` — a replay returns the **same** `run_id` and `claim_token` |
 | U13 | `PUT /api/internal/runs/:id/artifact` | **run terminal-state artifact bundle upload** (issue #64 R1, runner §6.6) | `UNIQUE(run_id, kind)`; a repeated upload gets 409 `artifact_exists` (no overwrite) |
 | S1 | `GET /api/internal/transcript/:key` | store: `load` (session scope, §9.8b, issue #81 P2) | read-only |
 | S2 | `PUT /api/internal/transcript/:key/rounds/:round` | store: `appendRound` (§9.8b) | the `(transcript_key, dedup_key)` partial unique index |
@@ -6478,6 +6488,29 @@ Kept connected permanently; on a drop it reconnects with exponential backoff (1s
 | `steer_request` | `{run_id}` | **the user asks to steer** (issue #370, §4.3a): portal has already written that utterance into `queued_inputs` and stamped this run with `cancel_requested_at` (**`status` is still `running`**) | IPC `steer_arm` → the worker **installs the marker** (**not abort!**). Inside erix-agent's `onRound` (this round's transcript already persisted, before the next provider call), the worker calls `abort()` itself ⇒ the tool call in flight **runs to completion**. If the run is not found (already ended / not in this container), ignore it: the queue is not lost because of this, and terminal-state dequeue will deliver it as a new run |
 | `revoke` | `{reason}` | token revoked / container decommissioned | stop claiming new tasks; runs in flight continue to their terminal state, then exit |
 | `ping` | `{ts}` | 15s keep-alive | update the "downlink health" marker; consecutive misses trigger a reconnect |
+
+### 9.12a `POST /api/internal/subagent-sessions` (U13: give a `delegate` child run its own session)
+
+Issue #1288, design `docs/design/subagent-sessions.md`. Called by the **worker through agentd**: the worker holds only `run_id`/`session_id`, while both the container token and the parent's `X-Claim-Token` live in agentd (runner-integration.md §9).
+
+```
+POST /api/internal/subagent-sessions
+X-Claim-Token: <parent run claim_token>
+{ "parent_session_id": "<uuid>", "parent_run_id": "<uuid>", "child_run_id": "sub-<uuid>" }
+  → 200 { "session_id": "<uuid>", "run_id": "<uuid>", "claim_token": "<the child's>", "lease_until": "<iso>", "replayed": false }
+```
+
+**What it writes, in one transaction**: one `chat_sessions` row (`kind='subagent'`; `user_id`/`project_id`/`cwd` inherited from the parent session; `parent_session_id`, `parent_run_id`), one `runs` row (`status='running'`, `trigger_kind='subagent'`), and one `run_queue` row that is already `claimed` (`attempts=1, max_attempts=1`). Three separate writes would leave shapes nothing can converge: a session without a run cannot be written to, a run without a lease cannot pass its own fencing.
+
+`max_attempts=1` is not a typo. The child is claimed **by this endpoint**, and no path in the station will ever run it as an ordinary run — its input lives in the engine's roster, not in this station's messages. Re-queueing it would hand a container a run with no user input. With `attempts = max_attempts`, an expired lease goes through the reaper's exhausted branch and converges to `failed` + `error.code='max_attempts_exceeded'`: an honest terminal state rather than a zombie run.
+
+**Idempotency key = `child_run_id`**, and the guarantee comes from the identity model rather than from a check-then-insert race: the child session's primary key **is** the uuid with `sub-` stripped, so a replay necessarily collides with the primary key (`ON CONFLICT (id) DO NOTHING`) and the endpoint reads the existing set back — including, critically, **the same `claim_token`**. Handing out a fresh token on replay would pull the lease out from under the writer that is still running: its next `PUT /api/internal/transcript/rounds/:round` would answer `409 lease_lost` while that child run is alive. `replayed: true` distinguishes the second and later calls.
+
+**Auth is three doors, all reused from the existing internal surface**: the container token (§9.1), `fetchRun` ownership (`404 run_not_found` / `403 run_ownership_mismatch`), and **the parent's lease as the credential to spawn** — a missing `X-Claim-Token` is `400 validation_failed` (`details.field='claim_token'`), a mismatched or expired one is `409 lease_lost`. That third door is the fence, and it needs no extra predicate for the terminal case: finishing a run releases its claim token, so a finished parent automatically fails the door.
+
+**Other errors**: `400 validation_failed` on malformed input (`child_run_id` must be `sub-<uuid>`; a bad shape would otherwise reach Postgres as `22P02` and show up as a 500), and `409 subagent_session_conflict` for the shape only manual data surgery produces — session row present, run row gone. The endpoint refuses to invent a second run there, because `runs_one_active_per_session` allows exactly one active run per session.
+
+**After this call the child is an ordinary session** for every read path: `GET /api/sessions/:id` (messages + events), the session transcript endpoints (the worker writes with `makeStore(session_id, { runId, claim_token })`), and `GET /api/sessions/:id/delegates[/:childRunId]` keeps working for legacy children (its `sessionId` field is `null` for them).
 
 ### 9.13 Error codes and retry policy (the internal channel)
 

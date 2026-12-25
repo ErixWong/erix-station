@@ -753,7 +753,10 @@ test('#727-7 数据层默认行为不变：缺省 SQL 仍带 status 条件与转
   assert.doesNotMatch(seen[0].sql, /ILIKE/);
 
   await listSessions(spyPool, { userId: 'u1', includeArchived: true });
-  assert.match(seen[1].sql, /WHERE user_id = \$1\n/);
+  // issue #1288 之后，`includeArchived` 只拆 `status` 那一格，**kind 谓词仍在**（默认面不列子会话），
+  // 所以 `WHERE` 后面不再直接换行。这里把断言从「换行」改成「下一个条件就是 kind」：
+  // 原意图（归档开关不得把 status 条件留在缺省 SQL 里）一格未少，反而多钉了一格。
+  assert.match(seen[1].sql, /WHERE user_id = \$1 AND s\.kind = 'main'/);
   assert.doesNotMatch(seen[1].sql, /AND status = 'active'/);
 
   await listSessions(spyPool, { userId: 'u1', q: 'a\\b%c_d' });

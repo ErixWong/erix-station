@@ -8,6 +8,23 @@ export const MSG = {
   WORKER_READY: 'worker_ready',
   EVENT: 'event',
   STORE_REQUEST: 'store_request',
+  /**
+   * issue #1288（docs/design/subagent-sessions.md §6）：为一个 `delegate` 子 run 建**它自己的会话**。
+   * 必须由 agentd 应答：容器 token 与父的 `X-Claim-Token` 都在 agentd 手里，worker 只有 run_id/session_id。
+   * `{ child_run_id }` → `{ session_id, run_id, claim_token, lease_until, replayed }`（幂等键 = child_run_id）。
+   */
+  SUBAGENT_SESSION_REQUEST: 'subagent_session_request',
+  /**
+   * 子 run 的终态收敛（设计 §8）：`PUT /runs/<childRunId>/state`，带**子自己的** claim_token，
+   * 并把该子从 agentd 的心跳 `runs[]` 里摘掉。best-effort：写不进去由 reaper 收敛，绝不得把父 run 拖下水。
+   */
+  SUBAGENT_RUN_FINISH: 'subagent_run_finish',
+  /**
+   * 子 run 的**单点中止**（agentd→worker，issue #1288 评审 #4）：子的租约没了（心跳回包
+   * `lease_lost`，或子的写者请求拿到 409）**不等于父的租约没了**，所以中止面必须能只落在这一个子上。
+   * `{ run_id（父）, child_run_id, reason }`，单向、无回包（与 `ABORT` 同形）。
+   */
+  SUBAGENT_ABORT: 'subagent_abort',
   APPROVAL_REQUEST: 'approval_request',
   RUN_FINISHED: 'run_finished',
   LOG: 'log',
@@ -36,6 +53,8 @@ export const MSG = {
   // agentd → worker
   RUN_START: 'run_start',
   STORE_RESPONSE: 'store_response',
+  SUBAGENT_SESSION_RESPONSE: 'subagent_session_response',
+  SUBAGENT_RUN_FINISH_RESPONSE: 'subagent_run_finish_response',
   APPROVAL_DECISION: 'approval_decision',
   ABORT: 'abort',
   /**

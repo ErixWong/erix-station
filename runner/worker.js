@@ -39,7 +39,7 @@ import {
   parseMaxRounds, isDelegateEnabled, parseDelegateMax,
   parseDelegateChildTimeoutMs,
 } from './lib/config.js';
-import { createStationDelegation, mergeUsage } from './lib/delegation.js';
+import { createStationDelegation } from './lib/delegation.js';
 import { resolveRunModel, resolveModelMetadata } from './lib/llm-models.js';
 import { resolveLlmTimeouts } from './lib/llm-timeouts.js';
 import { createJail, createStationFileTools, STATION_MASKED_PATHS, platformReadExceptions } from './lib/file-tools.js';
@@ -198,6 +198,13 @@ process.on('message', (msg) => {
     case MSG.ABORT:
       if (abortController) abortController.abort();
       break;
+    case MSG.SUBAGENT_ABORT:
+      // 只中止**这一个**子 run（`runChild` 自己那把 AbortController），父 run 继续（评审 #4）。
+      // 登记表里没有这个子（已收尾/本来就没有）⇒ `abortChild` 返回 false，这里不动作。
+      if (typeof activeDelegation?.abortChild === 'function') {
+        activeDelegation.abortChild(msg.child_run_id, msg.reason ?? 'lease_lost');
+      }
+      break;
     // 切片 3（MCP 平台）：目录回包与调用回包都是「整条消息」resolve（归一化在调用方，
     // 它需要 ok / servers / result / error 四个字段，只递 result 会丢掉降级信息）。
     case MSG.MCP_CATALOG_RESPONSE:
@@ -206,6 +213,24 @@ process.on('message', (msg) => {
       if (p) {
         pendingStore.delete(msg.req_id);
         p.resolve(msg);
+      }
+      break;
+    }
+    // issue #1288（设计 §6）：子 agent 会话的两条回包。形状与 `STORE_RESPONSE` **逐字同构**
+    // （ok ⇒ resolve result；否则 reject 带 `code`），因为 `lib/delegation.js` 就是靠 `err.code`
+    // 分岔的：`not_found` ⇒ 旧 portal ⇒ 退回文件账本；其余（典型是 `lease_lost`）⇒ 子的失败。
+    case MSG.SUBAGENT_SESSION_RESPONSE:
+    case MSG.SUBAGENT_RUN_FINISH_RESPONSE: {
+      const p = pendingStore.get(msg.req_id);
+      if (p) {
+        pendingStore.delete(msg.req_id);
+        if (msg.ok) p.resolve(msg.result);
+        else {
+          const err = new Error(msg.error?.message ?? 'subagent ipc error');
+          err.code = msg.error?.code ?? 'subagent_error';
+          err.retryable = msg.error?.retryable === true;
+          p.reject(err);
+        }
       }
       break;
     }
@@ -243,6 +268,11 @@ function ipcRequest(type, payload) {
 // ---------------------------------------------------------------------------
 let eventCounter = 0;
 let runId = null;
+/**
+ * issue #1288（评审 #4）：`delegation` 是 run 函数里的局部量，而 IPC 消息处理器在**模块作用域**
+ * ⇒ `subagent_abort` 进来时够不着它。这里镜像一份引用（装配段赋值），只用于「中止某一个子」。
+ */
+let activeDelegation = null;
 let attempt = 1;
 let abortController = null;
 /**
@@ -1257,6 +1287,26 @@ async function startRun(msg) {
         maxConcurrent: delegateMax.value,
         // 中止级联的唯一入口（父 abort ⇒ 子 signal aborted）。
         parentSignal: abortController.signal,
+        // issue #1288（docs/design/subagent-sessions.md §6）：子的**独立会话身份**经 agentd 要三元组，
+        // 子的 transcript 因此走 session 维度的既有端点（DB 是真相，家目录那份降级成镜像）。
+        // 三元组只能由 agentd 补（容器 token 在它那一侧），worker 只把请求转成一条 IPC。
+        spawnSession: ({ childRunId }) => ipcRequest(MSG.SUBAGENT_SESSION_REQUEST, { child_run_id: childRunId }),
+        // 子的终态收敛（best-effort：`lib/delegation.js` 把这里的失败只记成一行 warn，绝不打死父 run）。
+        finishSession: (payload) => ipcRequest(MSG.SUBAGENT_RUN_FINISH, payload),
+        /**
+         * 子的 store：key = 子会话 id（与主 run 同一条规则），而 writer 三元组随每条请求下行给 agentd。
+         * ⚠ 必须下行：`handleStoreRequest` 默认拿**父**的 sessionId/runId/claimToken 签名，不覆盖就会被
+         * portal 拒两次（`assertSessionKey` 不等 + `?run_id=` 带父 run ⇒ 400 transcript_key_mismatch）。
+         */
+        makeChildStore: (childSessionId, { runId: childRunId, claimToken }) => makeStore(childSessionId, {
+          runId: childRunId,
+          request: (method, args) => ipcRequest(MSG.STORE_REQUEST, {
+            // ⚠ 字段名是 **`sessionId`**（agentd 的 `handleStoreRequest` 读的就是这个名）。早期版本这里
+            // 写过 `sessionKey`，而 agentd 读 `sessionId` ⇒ 覆盖**静默失效**，子的写入仍按父会话签名，
+            // `assertSessionKey` 必抛。两边都认（agentd 兼容旧名）但**下行只用一个名**，别再加第三种。
+            method, args, writer: { sessionId: childSessionId, runId: childRunId, claimToken },
+          }),
+        }),
         // 保活：子 run 执行期父 worker 零 IPC（引擎侧没有 round/tool 回调），agentd 的 F6 watchdog
         // 会把真在跑的子当死循环误杀（issue #288 同型）。走 `SHELL_LIVENESS.heartbeat` 只刷
         // `lastIpcAt`，不需要 pgid、agentd 零改动；**绝不得走 emitEvent**（会多一条用户可见事件）。
@@ -1280,6 +1330,8 @@ async function startRun(msg) {
       });
     }
   }
+  // issue #1288（评审 #4）：把引用镜像给模块作用域的 `subagent_abort` 处理器（见 `activeDelegation` 的注释）。
+  activeDelegation = delegation;
   // 工具面（工单 §3-2）：**关掉时逐字等于 `baseToolSchemas`**（判据 7），开了才多一个 `delegate`。
   const tools = [...baseToolSchemas, ...(delegation !== null ? [delegation.definition] : [])];
   // 工单 261214-17：`runToolLoop` 的 `tools` 改成**每轮现算**的 `() => sceneSurface.tools()` 后，
@@ -1786,20 +1838,29 @@ async function startRun(msg) {
     if (capNotice) {
       sendIpc(process, { type: MSG.LOG, run_id: runId, level: capNotice.level, msg: capNotice.msg });
     }
+    // issue #1288（设计 §8）：子的 token **不再并进父**。子从本单起在 `runs`/`usage_ledger` 里
+    // 有自己的行（U2 由 agentd 用子自己的租约收敛），再并进父就是双计——同一笔 token 既在子那条
+    // ledger 上，又躲在父的数里。旧口径是「子没有 run 行」时代的产物，那个前提已经没了。
+    // ⚠ 子的累加器仍然要取走（`takeChildUsage`）：清零 + 把总数记成一行运维日志，
+    // 否则它变成只进不出的桶（而本文件 D6b 钉的就是“全仓只许有一处取用”）。
+    if (delegation !== null) {
+      const childUsage = delegation.takeChildUsage();
+      sendIpc(process, {
+        type: MSG.LOG, run_id: runId, level: 'info',
+        msg: `delegate child usage lives on its own runs (not merged into parent): ${JSON.stringify(childUsage)}`,
+      });
+    }
     sendIpc(process, {
       type: MSG.RUN_FINISHED,
       run_id: runId,
       ok: true,
       termination: result.termination ?? { reason: 'end_turn' },
       /* #delegate-p1:usage:start */
-      // 子的 token 是**真花了的钱**，不并进父的终态就是漏账（工单 §5 判据 6）。⚠ **只改写发给
-      // portal 的那一份**（`mergeUsage` 返回新对象，不动 `result.usage` 本体——引擎那个对象的
-      // **身份**是契约，见 `orchestrator.js:1247` 的注释），且**不另发一条 ledger**：
-      // `usage_ledger_run_source_key UNIQUE (run_id, source)` + `ON CONFLICT DO NOTHING` 会把第二行
-      // **静默吞掉**（docs/data/schema.sql:464-465），那正是「以为记了」的形状。
-      usage: delegation !== null
-        ? mergeUsage(result.usage, delegation.takeChildUsage())
-        : (result.usage ?? { input_tokens: 0, output_tokens: 0 }),
+      // issue #1288（设计 §8）：**父只报父自己的 usage**。子的记在子那条 ledger（一 run 一条，
+      // `usage_ledger_run_source_key UNIQUE (run_id, source)` 本来就是 per-run 口径），所以这里不再
+      // `mergeUsage`——并了就双计。旧注释里「不另发一条 ledger」的理由（第二行会被 `ON CONFLICT DO NOTHING`
+      // 静默吞掉）仍然成立，只是现在**由子自己的 U2 去发那一行**，不再是“发不出去只能并进父”。
+      usage: result.usage ?? { input_tokens: 0, output_tokens: 0 },
       /* #delegate-p1:usage:end */
       rounds: result.rounds ?? 0,
       final_text: result.finalText ?? '',

@@ -324,6 +324,8 @@ internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 cod
 | `event` | worker→agentd | `{run_id, client_event_id, type, ts, payload}` | 引擎回调透传（`onEvent` 8 类 / `onDelta` / `onReasoningDelta` / `onToolCall` / `onJudge`），**逐条即发**，批量在 agentd（§7.2）；`onUsage` **不产 IPC `event`**（仅喂 U2 终态载荷，§6.3-6）；`client_event_id` = `run_id:attempt:计数`（§7.3，重启/重领不碰撞） |
 | `store_request` | worker→agentd | `{req_id, method, args}` | `method ∈ appendRound/load/loadRawRows/recall/markRunState/saveRunState/loadRunState/loadRunStateStatus`（`saveRunSnapshot` / `loadLatestRunSnapshot` 已于 #640 删除；⚠ **#500 的恢复行三件套 `appendRecoveryRow` / `listRecoveryRows` / `clearRecoveryRows`（名字现查 `runner/lib/ipc.js`）同走 `store_request`，但本清单与 §9.1 表至今未登记**——代码面现由 `runner/test/agentd-store-route.test.js` #501 判据② 钉住「白名单每项必须有 agentd case」，文档面待补）；agentd 映射到 U2/U5-U9/runstate（§9.1），加 token 转发；`recall` 为 legacy 兼容，`loadRunStateStatus` 为宿主扩展 |
 | `store_response` | agentd→worker | `{req_id, ok, result?, error?: {code, message, retryable}}` | 对应 `store_request`；`ok:false` 时 worker 侧 adapter 按 §9.2 重试策略处理 |
+| `subagent_session_request` | worker→agentd | `{req_id, child_run_id}` | issue #1288：为**一次 `delegate` 子 run 建它自己的会话**（`POST /api/internal/subagent-sessions`）。容器 token 与父的 `X-Claim-Token` 都只在 agentd 手里，所以只有它能答；回包（`subagent_session_response`）带 `{session_id, run_id, claim_token, lease_until, replayed}`，且 agentd 就此登记该子，让心跳替**它**续租（`subagent-sessions.md` §5–§6） |
+| `subagent_run_finish` | worker→agentd | `{req_id, child_run_id, ok, termination, usage, rounds}` | 用**子自己的** claim token 收敛子 run 终态（`PUT /api/internal/runs/<childRunId>/state`），随后把它从心跳账本摘掉。best-effort：写不进去留给 reaper 收敛，而「子的记账没写成」绝不该把父 run 打死（§8） |
 | `approval_request` | worker→agentd | `{req_id, run_id, tool_call_id, round, name, input_digest}` | `executeTool` 包装层发起；worker 挂起等待 |
 | `approval_decision` | agentd→worker | `{req_id, approval_id, decision: "approved"\|"denied", note?}` | resolve worker 的 await；超时/拒绝语义见 §10 |
 | `abort` | agentd→worker | `{run_id, reason}` | 停止指令（SSE `stop_request` 或心跳兜底触发）；worker 调 `AbortController.abort()` |
@@ -1041,15 +1043,23 @@ jail 根 ≠ cwd」的调用方兜底的附加闸，不是安全边界；见 §6
 
 > 来源：2026-11-08 那份带日期设计稿（v0.1.57 于 2026-11-09 落地并真机验收），已消化进本节并删除（2026-12-13）。那张单剩下的内容住在哪：**读侧**（两个端点、`activity` 投影、成本红线、前端消费口径）在 **portal.md §4.4c**；四个 env 开关在 **env.md**；住在**这里**的是宿主侧——子为什么长成这样、引擎强制宿主做什么、字节落在哪、哪几条边界不许当 bug 修。
 
-### 18.1 为什么子 run 不是本站的真 run
+### 18.1 子 run 现在就是本站的真 run（原：为什么它不是）
 
-两条 DDL 硬约束直接挡死 [measured]：
+> **被 issue #1288 推翻** — 设计在 [`subagent-sessions.md`](subagent-sessions.zh.md)（English: subagent-sessions.md）。
+> 本节编号保留，因为 `api/portal.md` §4.4c、`env.md` 与代码注释都引用「§18.1」。
 
-- `docs/data/schema.sql:206` —— `runs.session_id` 是 `NOT NULL REFERENCES chat_sessions (id)`；
-- `docs/data/schema.sql:223-224` —— `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` ⇒ 父在跑时，同会话塞不进第二个活跃 run：子当场撞那条唯一索引。
+子 run 现在是 `chat_sessions` 的一行（`kind='subagent'`）+ `runs` 的一行（`trigger_kind='subagent'`）+ `run_queue` 的一行，
+而且带着**它自己的**租约；它的 transcript 就是 session 维度的那一份（`transcript_rounds`，键 = 子会话 id）。本节当初写的
+「两条 DDL 硬约束直接挡死 [measured]」，实际管的只是「**父那个会话里的**第二个活跃 run」：
 
-附带一条：`notes` 的单写者不变量**恰恰依赖那条索引**（`runner/worker.js:779`），所以「子 = 真 run」也不是白捿。
-⇒ 子 run 是**引擎语义**的子 run（一条名册记录 + 一个租约 + 一份账本文件），不是本站 `runs` 表的一行。portal.md 里每一句「子不拥有会话」的理由就在这里。
+- `docs/data/schema.sql:206` —— `runs.session_id` 是 `NOT NULL REFERENCES chat_sessions (id)`：它要的是一个会话，子现在自己有一个（子会话 id = 子 run id 去掉 `sub-` 前缀）；
+- `docs/data/schema.sql:223-224` —— `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` 的作用域是**按会话**：子会话只有一个活跃 run（就是子），父会话只有一个（就是父）⇒ 那条唯一索引根本不会被撞。
+
+本节被刻意留下的部分：`notes` 的单写者不变量**仍然依赖那条索引**（`runner/worker.js`），所以子的工具面照旧不带 `note_*`，
+子会话的 transcript 照旧只有一个写者。下面的内容也原样成立——§18.2（引擎交给宿主的契约事实）、§18.4（装配规则）、
+§18.5（不许当 bug 修的边界）、§18.6（明确不做）——只有 #1288 带来一处改口径：名册仍是库那份文件，而 §18.3 的
+`transcripts/<childRunId>.jsonl` 现在是宿主维护的**镜像**（账本本体住在 `transcript_rounds`；`transcriptPathFor` 继续解析到
+那个真实存在的文件，因为引擎的 `tail` 会去 open 它——见 [`subagent-sessions.md`](subagent-sessions.zh.md) §7）。
 
 ### 18.2 引擎交给宿主的契约事实（对着现装 erix-agent 重验）
 

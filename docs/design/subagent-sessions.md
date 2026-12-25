@@ -1,0 +1,259 @@
+# Subagent sessions: a child run gets its own `chat_sessions` row (issue #1288)
+
+> **Language:** English · [简体中文](subagent-sessions.zh.md)
+
+> Status: **backend implemented by this ticket** (migration + portal data plane + runner wiring + tests).
+> Deliberately **not** in this ticket: the front-end UI, `resume` / `steer` for a child, `background`, and any change to the
+> upstream `delegate` library's roster / lease semantics — see §10.
+> Supersedes: [`runner-integration.md`](runner-integration.md) §18.1 ("why a child run is not a station run").
+> Read alongside: `runner-integration.md` §18 (what the engine hands the host — those contract facts still stand),
+> `api/portal.md` §4.4c (the delegate read endpoints), `data/model.md` (three-layer state model, `conversation-state.md` lineage).
+
+## 1. What the 2026-11-08 shape was, and what it cost
+
+P1 shaped a child run as little as possible on purpose: a second `runToolLoop` nested **inside the parent worker process**,
+no row anywhere in the station's DB, two files under the FDE home (`delegation/roster/<parentRunId>/<childRunId>.json` and
+`delegation/transcripts/<childRunId>.jsonl`), and a read-only portal projection over those files.
+That bought isolation from the write side for free: nothing to migrate, nothing to fence, nothing to converge.
+
+The costs accumulated, and they all trace back to one fact — **the child has no identity in the station's own model**:
+
+| Cost | Where it bites |
+| --- | --- |
+| The child's transcript is invisible to every session read path (`GET /api/sessions/:id`, the SSE stream, search, folding) — a second projection had to be written over files (`portal/src/delegation.js`) | portal read side |
+| The child's usage is **merged into the parent's** `RUN_FINISHED.usage`, so a child's tokens are attributed to the parent run and `usage_ledger` has no line for the child | `runner/worker.js`, `internal.js#finishRun` |
+| The child holds no lease: no `claim_token`, no fencing, no "who was writing this" answer, and no way to resume it after the process dies | runner |
+| A child is not addressable by any session concept (no sidebar entry, no detail page, no stop, no title), so the front-end can only render a roster panel | UI |
+| A crashed parent strands children with no reconciliation path — the roster's `interrupted` state is the only thing that survives | ops |
+
+## 2. What is being overturned, and why it is now possible
+
+`runner-integration.md` §18.1 gave two DDL clauses as an absolute blocker [measured at the time]:
+
+1. `runs.session_id` is `NOT NULL REFERENCES chat_sessions (id)`;
+2. `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` — while the parent run
+   is active, a second active run **in that session** cannot be inserted.
+
+Both readings were correct; the inference "⇒ a child cannot be a station run" was not. Both clauses constrain
+*"a second run in the parent's session"*. They say nothing about a run in **its own** session:
+
+- `runs.session_id NOT NULL` is satisfied the moment the child owns a `chat_sessions` row;
+- `runs_one_active_per_session` is scoped **per session**: the child session holds exactly one active run (the child), the
+  parent session holds exactly one (the parent) — the index is not touched at all.
+  `runs.session_id NOT NULL` was never a wall either: it demanded a session, and this ticket supplies one.
+
+The one genuine tie-in §18.1 names is still true and still respected: the `notes` single-writer invariant **depends on that
+index** (`runner/worker.js`). Nothing here relaxes it — a child still gets **no `note_*` tool** (its tool face is handed
+explicitly, `runner/lib/delegation.js`), and a child session's transcript has exactly one writer, itself.
+
+Why now: the missing piece was never a DDL change, it was a place to put the child's identity without inventing a second
+state model. Session-scoped transcripts (`conversation-state.md`, migration 0006) gave every session a DB-backed ledger keyed
+by `sessionId`, writer-fenced by `?run_id=` + `X-Claim-Token`. Once that exists, "child = its own session" reuses the whole
+machine — write fencing, read projection, usage accounting, lease renewal — and adds one discriminator column.
+
+## 3. Identity model
+
+Three identities, none invented twice:
+
+| Identity | Value | Who generates |
+| --- | --- | --- |
+| Child run id (engine + roster) | `sub-<uuid>` | upstream `delegate` tool (unchanged — this ticket does not touch `node_modules/erix-agent`) |
+| **Child session id** | `<uuid>` — the child run id with the `sub-` prefix stripped | derived, then **inserted by portal** as `chat_sessions.id` |
+| **Child run row id** | a fresh uuid | portal (never derived from cwd, per `runner-integration.md` §9.3-3; the same rule as any station run) |
+
+Why strip a prefix instead of hashing: `sub-` + uuid is already a uuid inside, so the derived value is a legal
+`chat_sessions.id` with zero collision risk, it is **deterministic** (the same child run id always names the same session,
+which is what makes the create endpoint idempotent), and it stays human-greppable across the roster file, the session row and
+the log lines. `runs.id` cannot be derived from the child run id — the station's rule is "portal generates the run id", and
+keeping it independent means a future caller that passes its own `runId` cannot smuggle a session identity in.
+
+The child session inherits from the parent session: `user_id`, `project_id`, `cwd`. The child's files, note scope and
+workspace are the parent's (`cwdFor` already resolves that way), so inheriting `cwd` is the honest description of reality —
+and it keeps the session view's own cwd checks meaningful on a subagent session.
+
+## 4. Schema (migration `deploy/migrations/0070-subagent-sessions.sql`)
+
+`chat_sessions` gains, all additive:
+
+```sql
+kind              text NOT NULL DEFAULT 'main' CHECK (kind IN ('main','subagent')),
+parent_session_id uuid REFERENCES chat_sessions (id),
+parent_run_id     uuid REFERENCES runs (id),
+CHECK (kind = 'main' OR parent_session_id IS NOT NULL)
+```
+
+plus `CREATE INDEX IF NOT EXISTS chat_sessions_parent_session_idx ON chat_sessions (parent_session_id)`. It is a **plain**
+index, and not for a cost argument: a b-tree **does** store entries for NULL keys, so every main session leaves one index
+entry behind — the cost is one entry per session, not zero. Plain was chosen so the write path never has to reason about
+predicate coverage and so a reverse query (`parent_session_id IS NULL`) can use the same index; when the main-session count
+makes those entries expensive, switch to a partial index (`WHERE parent_session_id IS NOT NULL`).
+
+`runs.trigger_kind` gains a fifth value `'subagent'`. The column's CHECK arrived in migration 0024 as an inline table
+constraint, so 0070 does **not** drop it by a guessed fixed name: it queries `pg_constraint` for `contype='c'` definitions
+whose `pg_get_constraintdef` mentions `trigger_kind`, drops whatever it finds (Postgres may have added a disambiguation
+suffix), and only then re-adds the widened list **under** the fixed name `runs_trigger_kind_check` — the existing four values are
+restated verbatim, and the `DEFAULT 'user_send'` guard from 0024 is re-checked after the swap so a botched rebuild cannot
+silently change what an ordinary send means.
+
+`DEFAULT 'main'` is the compatibility layer: every existing row and every existing insert path (`createSession`, macro
+sessions) keeps working with no code change, which is why no backfill appears in the migration.
+The baseline `docs/data/schema.sql` is **not** touched — `migrate.js` hashes that whole text into `0000_baseline`, so a single
+byte of drift stops every existing database (AGENTS §8.7/§8.8; the same reasoning as migrations 0003 / 0041 / 0057 / 0069).
+
+## 5. Write side: one call, one transaction
+
+`POST /api/internal/subagent-sessions` (container token; the worker reaches it through one new agentd IPC method, §6):
+
+```
+body: { parent_session_id, parent_run_id, child_run_id }
+→     { session_id, run_id, claim_token, lease_until }
+```
+
+In one transaction (`pool.connect()` + `BEGIN` … `COMMIT`, the house pattern of `finishRun`):
+
+1. **Validate the parent**: the parent session exists, belongs to this container's user, and `parent_run_id` is a run of that
+   session owned by the same user — plus that parent run's queue row **currently holds a live lease** (`claim_token` is
+   present and `lease_until > now()`). The last clause is the fence that stops an orphaned worker — a process whose own lease
+   is gone but which is still executing — from spawning children nobody can converge. **That clause is the `WHERE EXISTS
+   (SELECT 1 FROM run_queue …)` predicate of the child-session `INSERT` itself**, not a separate query before it (one
+   statement, one snapshot). What it guarantees is **"the lease was live in that statement's snapshot"**, not "still live
+   at commit": the reaper may still commit a reclaim between that snapshot and this transaction's commit — that path is left
+   to the existing convergence (the child run's 90s lease expires and the reaper fails it under `max_attempts = 1`). This
+   transaction takes **no explicit row lock** (no `FOR SHARE` / `FOR UPDATE`): it touches `chat_sessions`, `runs` and
+   `run_queue`, and the existing paths lock those three in mutually contradictory orders (reaper `runs → run_queue →
+   chat_sessions`; `stopSession` `chat_sessions → runs`; `finishRun` / `releaseRun` `runs → run_queue`) — any explicit lock
+   here completes a deadlock cycle with one of them (the ruling at `provisioner.js` "lock order" comment). The two foreign
+   keys still take `FOR KEY SHARE` on the parent `chat_sessions` / parent `runs` rows, so **other transactions can wait on
+   this one** (a parent `runs FOR UPDATE` or parent session `FOR UPDATE` conflicts with it), but this transaction never locks
+   the parent `run_queue` row and never waits on anything those paths hold ⇒ no closed cycle (`UPDATE runs` / `allocSeq`
+   take `FOR NO KEY UPDATE`, which is compatible with `FOR KEY SHARE`).
+2. **Insert the child session** with `id = stripSub(child_run_id)`, `kind='subagent'`, `parent_session_id`, `parent_run_id`,
+   inherited `user_id` / `project_id` / `cwd`, `title=''`, `origin` left at its default.
+3. **Insert the child run**: `status='running'`, `trigger_kind='subagent'`, `started_at=now()`, fresh uuid.
+4. **Insert the queue row already claimed**: `status='claimed'`, `attempts=1`, `max_attempts=1`, `claim_token`,
+   `claimed_at=now()`, `lease_until=now()+LEASE_SECONDS`, `owner_container_id` and `container_id` = the calling container.
+
+**Idempotency** is by `child_run_id`, and it comes from the identity model rather than from a lookup-then-insert race: the
+child session's primary key is the derived uuid, so a retry hits the unique violation and the endpoint re-reads the existing
+triple and returns it — including the **same `claim_token`**, because a replay that minted a new token would cut the lease
+out from under the writer that is still running. `ON CONFLICT … DO NOTHING` + re-read, never "insert or update".
+
+**Why `max_attempts = 1`.** The child's claim is issued by portal at creation time, not by the normal `claim` loop, and there
+is no path that would ever run that child again as a station run (its input lives in the engine's roster, not in a station
+message). So a requeue would hand a stranded child back to the container as an ordinary run with no user input. With
+`attempts = 1 = max_attempts`, an expired lease converges through the existing reaper branch to
+`runs.status='failed'` + `error.code='max_attempts_exceeded'` (`internal.js#reaperLoopSql`, the A1 exhaustion branch) —
+a truthful terminal state instead of a zombie run.
+
+**Lease renewal.** The child's lease is 90 s like any run's, and the child outlives it routinely (the default child deadline is
+240 s). Renewal reuses the existing heartbeat: agentd appends each live child run of a worker to the heartbeat body's `runs[]`
+with its own `claim_token`, and `internal.js#heartbeat` renews purely on `claim_token` + `lease_until > now()`. No new
+endpoint, no new field in the heartbeat contract, and a child whose lease is lost reports `lease_lost` back through the
+store's own error channel like any other writer.
+
+## 6. Runner wiring
+
+Two new IPC methods (`runner/lib/ipc.js`), both answered by agentd because **only agentd holds the container token**:
+
+| Method | Direction | What agentd does |
+| --- | --- | --- |
+| `subagent_session_request` | worker → agentd (request/response) | `POST /api/internal/subagent-sessions`, then registers the child in the worker context so the heartbeat carries it |
+| `subagent_run_finish` | worker → agentd (request/response) | `PUT /api/internal/runs/<childRunId>/state` with the **child's** claim token, then drops the child from the heartbeat list |
+
+The store for a child is `makeStore(childSessionId, { runId: childRunId, request })`, where that `request` stamps every
+store call with the child's writer identity. agentd's store route therefore needs a per-request writer override
+(wire fields `sessionId` / `runId` / `claimToken`; `sessionKey` is still accepted for an older worker, but it is not the
+name new workers send) instead of reading `ctx.sessionId` / `ctx.runId` / `ctx.claimToken` unconditionally —
+without it the child's `appendRound` is rejected twice over: `assertSessionKey` compares the key against the **parent's**
+session, and `?run_id=` would carry the parent's run, which portal answers with `400 transcript_key_mismatch`.
+
+The engine config for the child run keeps its identity coherent with the parent's: `config.run.runId = childSessionId`
+(the session-scoped store key, the same rule as a main run) and `parentRunId = the parent's run id` (the roster's parent
+identity, unchanged).
+
+## 7. Where the transcript lands, and what `transcriptPathFor` now means
+
+**Decision: the DB is the only source of truth; the FDE-home file stays as a host-maintained mirror.**
+
+`runChild` writes through `makeStore(childSessionId, …)` — the same `PUT /api/internal/transcript/:key/rounds/:round` path a
+main run uses, fenced by the child's own lease. The host store wrapper still appends each round to
+`delegation/transcripts/<childRunId>.jsonl`, in this order: **DB first** (a DB failure is the engine's own persistence failure
+semantics, unchanged), **file second**, and a file failure is a `warn` line only — it can never fail a run whose ledger is
+durable in the DB.
+
+Why keep the file at all, since it is now derived data:
+
+- the engine's `delegate tail` action reads `record.transcriptPath` and reads it **as a file** (`erix-agent`
+  `src/tools/delegation/tail.js`); the host only supplies a path. Not passing `transcriptPathFor` is supported upstream, but
+  its only answer is `no_transcript_path` — that would delete a live capability (the parent asking "what is the child doing
+  right now") because the storage moved, and this ticket does not touch upstream;
+- `GET /api/sessions/:id/delegates/:childRunId` reads that same file, so the existing read side keeps working **with no
+  behaviour change**, including for children created before this ticket (their ledgers are files and nothing rewrites them).
+
+Why not keep pointing at a path that no longer exists: the field is not decorative — the engine and portal both open it.
+A path to a file that never appears would report "the child produced nothing", which is a lie about a child whose rounds are
+in the DB. Either the bytes are there or the field is absent; a dangling path is the one shape that is wrong in both
+directions. So `transcriptPathFor` keeps its signature and keeps resolving to a real file — the mirror — and the docs stop
+calling that file the ledger. It is disposable: deleting it loses the `tail` view for that child and nothing else.
+
+## 8. Terminal state and accounting
+
+The child converges through the existing terminal path — nothing new is invented for it:
+
+```
+runChild returns → worker sends subagent_run_finish → agentd PUT /api/internal/runs/<childRunId>/state
+                 → finishRun: runs terminal row, run_queue released, usage_ledger line,
+                   assistant anchor message, synthesized run_end event
+```
+
+`usage` therefore lands on the **child run**, and `usage_ledger` gets one line per child (the insert is per-run, keyed by
+`run_id`, day-partitioned as before). The parent's `RUN_FINISHED.usage` stops merging: `mergeUsage(result.usage,
+delegation.takeChildUsage())` becomes `result.usage`, otherwise a child's tokens would be counted twice — once on its own
+ledger line, once inside the parent's.
+
+Convergence is **best-effort**: the terminal call is a plain internal request. If portal is unreachable, the child run row
+stays `running` with an expiring lease and the reaper converges it to `failed(max_attempts_exceeded)` (§5). The parent run
+does not fail because a child's bookkeeping could not be written — the parent already has the child's answer in hand, and
+turning a completed child into a failed parent would be the wrong coupling.
+
+A child's `termination` vocabulary stays the station's own normalized set (`lib/delegation.js#normalizeChildTermination`)
+and is written verbatim into `runs.termination` — the same `{reason, detail?}` shape as any run.
+
+## 9. Read side
+
+- `GET /api/sessions` **does not list subagent sessions by default**. The DTO gains `kind`; the filter surface gains
+  `kind` (`main` / `subagent`, invalid value ⇒ `400 validation_failed` with `details.field='kind'`, the same shape as the
+  existing filters). Both session list forms share `sessionListFilters`, so the cursor form and the page form cannot drift,
+  and `total` / `page_count` count the same filtered set.
+- `GET /api/sessions/:id` works for a subagent session with no special case: it is a session row, its messages come from the
+  transcript projection, its events from `run_events`. This is the whole point of the ticket — the child is now readable by
+  the machinery that already exists (the UI that consumes it is the next ticket).
+- `GET /api/sessions/:id/delegates[/:childRunId]` are **kept** (roster files are still the roster's home, and the transcript
+  mirror is still written). Their responses gain `sessionId`: the child session id, read from `chat_sessions` by
+  `parent_run_id` (one query per page, not one per item). `null` means "this child predates the ticket, it has no session" —
+  not an error, and not a filter: such items keep appearing.
+- `kind='subagent'` rows do not appear in the sidebar's macro group either (`origin` stays `human`): the discriminator for
+  children is `kind`, and `origin` keeps answering the question it already answered.
+
+## 10. Out of scope for this ticket
+
+1. **Front-end UI**: no session-list change for subagents, no child detail page, no navigation from the roster panel.
+   Until that lands, a subagent session is reachable only by direct id.
+2. **`resume` / `steer` for a child**: nothing claims a child run from the queue (§5 makes sure a stranded child is failed,
+   not requeued), and a child's input is the engine's task text, not a station message row.
+3. **`background`**: blocked upstream (`ErixWong/erix-agent#1221`), so a child is still awaited by the parent's tool call.
+4. **Roster / lease semantics of the `delegate` library**: states, reconcile, `interrupted`, capacity — untouched.
+   The roster remains the parent-run-scoped file the library owns; `runs` is the station's view of the same child.
+   They can disagree during a crash window and that disagreement is the honest state, not a bug to paper over.
+
+## 11. Invariants this ticket must not break (each is pinned by a test)
+
+| Invariant | Test |
+| --- | --- |
+| Migration head 70, no holes, no baseline rewrite, `kind` / `parent_*` / widened `trigger_kind` present with guards | `portal/test/migrations.test.js` |
+| The create endpoint is one transaction, idempotent (same triple, same token), rejects a foreign parent session, a parent run of another session, and a parent whose lease is gone | `portal/test/internal-subagent-sessions.test.js` |
+| The child's lease renews through the heartbeat and a stale token does not | `portal/test/internal-subagent-sessions.test.js` |
+| Session lists exclude `kind='subagent'` by default in **both** forms, `kind=subagent` lists only children, an invalid `kind` is a 400 | `portal/test/sessions-list.test.js` |
+| Delegate responses carry `sessionId`, legacy children carry `null`, no per-item query | `portal/test/delegation.test.js` |
+| A child run writes its transcript to its own session key with its own token, mirrors to the file, and a mirror failure does not fail the child | `runner/test/delegation.test.js` |
+| The parent's `RUN_FINISHED.usage` is the parent's own usage; child usage no longer merges | `runner/test/delegation.test.js` |

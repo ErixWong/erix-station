@@ -96,7 +96,7 @@
 | 管理 | `POST /api/admin/tls/inspect` | **解析但不落盘**（#456 M2，§4.13-3a）：`{certPem,keyPem?}` → 证书元数据 + `keyMatches` 三态 + 覆盖判定 + `warnings`。**零副作用**（不写盘/DB/审计、不动 `tlsLive`、不烧上传配额）；每管理员 120 次/小时 |
 | 管理 | `POST /api/admin/tls/verify` | **真机校验**（#456，§4.13）：连默认网关的 `TRAEFIK_ADMIN_PORT` + `servername=adminHost`，比 `fingerprint256` ⇒ `live`/`mismatch`/`unreachable`。每管理员 30 次/小时 |
 | 管理 | `POST /api/admin/tls/rollback` | **回滚到上一代**（#456，§4.13）。从 `certs/prev/` 还原 + 重写 `tls.yml` + 台账（`kind='rollback'`）+ 审计；无 prev ⇒ `404 tls_no_previous` |
-| 会话 | `GET /api/sessions` | 会话列表（双形态分页，§1.3：带 `page` ⇒ `{items, pagination}`，不带 ⇒ 游标 `next_cursor`；`exclude_macro=1` 在服务端滤宏会话） |
+| 会话 | `GET /api/sessions` | 会话列表（双形态分页，§1.3：带 `page` ⇒ `{items, pagination}`，不带 ⇒ 游标 `next_cursor`；`exclude_macro=1` 在服务端滤宏会话；`kind=main|subagent` 选会话种类——**子 agent 会话默认不列**） |
 | 会话 | `POST /api/sessions` | 创建会话 |
 | 会话 | `GET /api/sessions/:id` | 会话详情（含消息历史 + `last_seq`） |
 | 会话 | `PATCH /api/sessions/:id` | 改标题 |
@@ -317,6 +317,12 @@
 - **不带 `page`** ⇒ 游标形状 `{ "items": [...], "next_cursor": ... }`，逐字节不变。
 - **参数混带**：带 `page` 时以 `page` 为准 —— `cursor` 与 `limit` 被忽略（按页码式响应；两种形状不会在同一次响应里组合）。
 - `exclude_macro=1` 在**服务端**滤掉宏会话（`origin LIKE 'macro:%'`）；`total` 背后的 `COUNT(*)` 同步滤，故 `total` 与该页一致。
+- `kind=main|subagent`（§4.1/§4.4c，issue #1288）选列表返回哪一类会话。**未传 ⇒ `kind = 'main'`**：`delegate` 生出的子 agent 会话
+  默认不进侧栏——列表是「人机对话」的索引，而子会话是一次工具调用的产物。非法值 ⇒ `400 validation_failed`
+  （`details.field='kind'`），**不是**「静默丢掉过滤」：拼错却拿到未过滤的清单，会让调用方以为自己真的请求到了。用等值
+  （`kind = 'main'` 而非 `kind <> 'subagent'`）是刻意的：将来加第三种 kind 时，默认面不得静默把它收进来。两种分页形状
+  逐字同口径，`total` 背后的 `COUNT(*)` 也用同一谓词。
+- 列表与 `GET /api/sessions/:id` 的会话对象带 `kind`、`parent_session_id`、`parent_run_id`（缺列 ⇒ `null`，DTO 从不编造值）。
   该参数缺省不带 ⇒ 不过滤——这正是管理台仍能看到宏会话、而用户面列表把宏会话滤掉的机制。
 
 哪些端点用哪套：`GET /api/admin/users`、`GET /api/admin/audit`、`GET /api/admin/macro-runs`、
@@ -1607,7 +1613,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 | 端点 | 请求 | 响应 |
 |---|---|---|
-| `GET /api/sessions?project_id=<id> [&page=&page_size=&exclude_macro=1]` | 可选按项目过滤，分页（双形态：**带 `page`** ⇒ 页码式，`page_size` 缺省 10 / 上限 100；`exclude_macro=1` 在服务端滤宏会话；**不带 `page`** ⇒ 游标式） | 带 `page` 时 `200 {items, pagination}`，否则 `200 {items, next_cursor}` |
+| `GET /api/sessions?project_id=<id> [&page=&page_size=&exclude_macro=1&kind=main|subagent]` | 可选按项目过滤，分页（双形态：**带 `page`** ⇒ 页码式，`page_size` 缺省 10 / 上限 100；`exclude_macro=1` 在服务端滤宏会话；**不带 `page`** ⇒ 游标式） | 带 `page` 时 `200 {items, pagination}`，否则 `200 {items, next_cursor}` |
 | `POST /api/sessions` | `{ "cwd": "~/projects/<目录名>", "title": "可选" }`（`project_id` 为 P5 过渡别名，语义就是 cwd；**`model` 入参已删**（issue #1081）——会话模型改为读时派生自 FDE 绑定，写了也没人读） | `201 { "session": ChatSession }` |
 | `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...]（按 seq 升序、分页参数同 §1.3）, "last_seq": 128 }` |
 | `PATCH /api/sessions/:id` | `{ "title": "新标题" }` | `200 ChatSession` |
@@ -2200,13 +2206,15 @@ WHERE 仍是 `round BETWEEN from AND to`，范围外的结果行不会被搬进�
 
 ```
 GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1][&page=1&page_size=10]
-  → { "items": [ <DelegateItem> … ], "skipped": 0, "live_count": 1,
+  → { "items": [ <DelegateItem> … ], "skipped": 0, "live_count": 1,   // 每条带 "sessionId": <子会话 uuid> | null（#1288）
       "pagination": { "page": 1, "page_size": 10, "total": 3, "total_pages": 1 } }   // createdAt 升序 + 页码式（§1.3）
 GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
-  → { "childRunId": "sub-…", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
+  → { "childRunId": "sub-…", "sessionId": "<uuid> | null", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
 ```
 
 **页码式分页（#1213，§1.3）**：名册在服务端分页（`page` 从 1 起、`page_size` 缺省 10 上限 100，非法值回落）；`total` = 有效名册条目数，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界 `page` 回空 `items` + 真实 `pagination` 元数据。`runId` / `activity` 不变，与分页参数叠用。`activity` 的账本**只为本页那几条读**，越界页一条不读；`skipped` 仍数整个名册目录里的坏件（不是每页的数）。`live_count` 是**全名册**聚合：处于活态（`queued` / `running`）**且父 run 非终态**的子 run 数；父 run 已终态而名册仍写着活态就是 `stale` 情形，那时 `live_count` 为 `0`（与徒标数字、停轮询判据同一条尺）；越界页也照样返回它。
+**`sessionId`（issue #1288）**：迁移 `0070` 之后出生的子在 `chat_sessions` 有一行，两个响应都会给出它——这就是从名册条目跳到子会话自己的对话视图（`GET /api/sessions/:id`）的那一跳。旧子报 `null`，名册照旧列它：本端点仍是引擎账本文件的唯一读者。映射按**整页一次**查询解析（`chat_sessions.parent_run_id`），绝不按条查；账本端点在回会话 id 前会再验一次 `parent_run_id`——只剥 `sub-` 前缀会把别人家的子报成这个父的。
+
 
 **`items[]`（`DelegateItem`）是逐字段白名单**，不是名册记录原样下发（里面还有 `resultText` 整段子 run 终稿、`pid`、`statusPath`、`verification`、`taskDigest`、`budgetSource`，下发它们等于把 UI 没要的东西变成契约）：
 
@@ -5672,6 +5680,7 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | U10 | `POST /api/internal/runs/:id/approvals` | 创建审批单（§9.10） | 一个工具调用至多一单 |
 | U11 | `GET /api/internal/approvals/:id` | 审批决定轮询兜底（§9.10） | 只读 |
 | U12 | `POST /api/internal/runs/:id/release` | 主动放弃已领任务（§9.11） | 重复 release 返回首次结果 |
+| U13 | `POST /api/internal/subagent-sessions` | 为 `delegate` 的一个子 run 建它自己的会话（§9.12a；issue #1288） | 以 `child_run_id` 幂等——重放回**同一个** `run_id` 与 `claim_token` |
 | U13 | `PUT /api/internal/runs/:id/artifact` | **run 终态产物 bundle 上传**（issue #64 R1，runner §6.6） | `UNIQUE(run_id, kind)`；重复上传 409 `artifact_exists`（不覆盖） |
 | S1 | `GET /api/internal/transcript/:key` | store：`load`（session 维度，§9.8b，issue #81 P2） | 只读 |
 | S2 | `PUT /api/internal/transcript/:key/rounds/:round` | store：`appendRound`（§9.8b） | `(transcript_key, dedup_key)` 部分唯一索引 |
@@ -6455,6 +6464,29 @@ worker 被杀后重排的上报形态（**issue #288 additive**；没有 kill �
 | `steer_request` | `{run_id}` | **用户要求转向**（issue #370，§4.3a）：portal 已把那句话写进 `queued_inputs` 并给该 run 打了 `cancel_requested_at`（**`status` 仍是 `running`**） | IPC `steer_arm` → worker **装标记**（**不是 abort！**）。worker 在 erix-agent 的 `onRound`（本轮 transcript 已落库、下一次 provider 调用之前）里自己 `abort()` ⇒ 正在执行的工具调用**会跑完**。找不到该 run（已结束/不在本容器）就忽略：队列不因此丢失，终态出队会把它投成新 run |
 | `revoke` | `{reason}` | token 吊销 / 容器停用 | 停领新任务；在跑 run 继续到终态后退出 |
 | `ping` | `{ts}` | 15s 保活 | 更新「下行健康」标记；连续丢失触发重连 |
+
+### 9.12a `POST /api/internal/subagent-sessions`（U13：为 `delegate` 的子 run 建独立会话）
+
+issue #1288，设计见 `docs/design/subagent-sessions.md`。由 **worker 经 agentd** 调用：worker 手里只有 `run_id`/`session_id`，而容器 token 与父的 `X-Claim-Token` 都在 agentd（runner-integration.md §9）。
+
+```
+POST /api/internal/subagent-sessions
+X-Claim-Token: <父 run 的 claim_token>
+{ "parent_session_id": "<uuid>", "parent_run_id": "<uuid>", "child_run_id": "sub-<uuid>" }
+  → 200 { "session_id": "<uuid>", "run_id": "<uuid>", "claim_token": "<子自己的>", "lease_until": "<iso>", "replayed": false }
+```
+
+**同事务写三行**：一行 `chat_sessions`（`kind='subagent'`；`user_id`/`project_id`/`cwd` 继承父会话；`parent_session_id`、`parent_run_id`）、一行 `runs`（`status='running'`、`trigger_kind='subagent'`）、一行**已经 claimed** 的 `run_queue`（`attempts=1, max_attempts=1`）。拆成三次写会留下谁都收敛不了的形状：有会话没有 run 就写不进东西，有 run 没有租约就过不了它自己的 fencing。
+
+`max_attempts=1` 不是笔误。子的认领**由本端点发出**，本站没有任何路径会把它当普通 run 再跑一遍——它的输入在引擎名册里，不在本站的消息里。回队列等于把一个没有用户输入的 run 塞给容器。令 `attempts = max_attempts`，租约过期就走 reaper 的耗尽分支，收敛成 `failed` + `error.code='max_attempts_exceeded'`：一个说真话的终态，而不是僵尸 run。
+
+**幂等键 = `child_run_id`**，保证来自身份模型而不是「先查再插」的竞态：子会话的主键就是去掉 `sub-` 前缀的那个 uuid，所以重入必然撞主键（`ON CONFLICT (id) DO NOTHING`），端点回读既有那一套——关键是**同一个 `claim_token`**。重放另发一个 token，等于把还在跑的那个写者的租约从它脚下抽走：它下一次 `PUT /api/internal/transcript/rounds/:round` 会答 `409 lease_lost`，而那个子 run 明明活着。`replayed: true` 标出第二次及其后的调用。
+
+**鉴权三道门，全部复用既有 internal 面**：容器 token（§9.1）、`fetchRun` 归属校验（`404 run_not_found` / `403 run_ownership_mismatch`）、以及**把父租约当派生资格**——缺 `X-Claim-Token` ⇒ `400 validation_failed`（`details.field='claim_token'`），token 不符或租约过期 ⇒ `409 lease_lost`。第三道就是 fence，且终态那一格不需要额外判据：run 终态会释放 claim_token，所以已跑完的父天然过不了这道门。
+
+**其余错误**：入参非法 ⇒ `400 validation_failed`（`child_run_id` 必须是 `sub-<uuid>`；形状错若不拦就会以 `22P02` 落到 Postgres，症状是一条 500），以及 `409 subagent_session_conflict`——只有手工改过数据才能产出的形状（会话行在、run 行没）。这里拒绝凭空补建第二个 run，因为 `runs_one_active_per_session` 每会话只允许一个活跃 run。
+
+**调用之后，子在每一条读路径上就是一个普通会话**：`GET /api/sessions/:id`（消息 + 事件）、transcript 系列端点（worker 用 `makeStore(session_id, { runId, claim_token })` 写），而 `GET /api/sessions/:id/delegates[/:childRunId]` 对旧子照旧可用（它们的 `sessionId` 是 `null`）。
 
 ### 9.13 错误码与重试策略（internal 通道）
 
