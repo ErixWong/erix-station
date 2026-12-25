@@ -4817,8 +4817,8 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   或绝对路径逃逸 ⇒「path 不得逃逸目录根」；任一段是符号链接 ⇒「path 含符号链接，拒绝读取」；
   某段是 `.git` **目录** ⇒「path 不得进入 .git 目录」（同一守卫在工作台侧是
   `portal/src/dirs.js#resolveJailedRoot`，归 issue #726）。**两棵树都不把 `.git` 目录列出来**
-  （`fileTree` 与 `fileTreeUnderProjects` 都跳过它），所以这条 400 只能由手写 `path` 的调用打到，
-  从文件面板里点不出来；`files/tree` 的 path 指向文件 ⇒「path 必须是目录」，
+  （`fileTree` 与 `fileTreeUnderProjects` 都跳过它），所以这条 400 只会来自**直接把该 `path` 传进来的请求**（任何客户端都算，不限人手输入），
+  从文件面板里点节点点不出来；`files/tree` 的 path 指向文件 ⇒「path 必须是目录」，
   `file` 的 path 指向目录 ⇒「path 必须是文件」。路径不存在 ⇒ `404 not_found`
   「path not found」（同样带 `details.field='path'`）；该工位从未建过 `~/projects` ⇒
   `404 not_found`「directory not found」（`files/tree` 与 `file`；`dirs` 端点仍是空列表）。

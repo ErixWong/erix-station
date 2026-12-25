@@ -4840,7 +4840,7 @@ Error rules:
 - All four file-path cases are `400 validation_failed` carrying `details.field='path'`: some segment is `..`
   or an absolute path escapes ⇒ `path 不得逃逸目录根` —— in English: path must not escape the directory root, anchor portal/src/dirs.js#resolveJailedUnderProjects; some segment is a symlink ⇒ `path 含符号链接，拒绝读取` —— in English: path contains a symlink; refusing to read, anchor portal/src/dirs.js#resolveJailedUnderProjects;
   some segment is the `.git` **directory** ⇒ `path 不得进入 .git 目录` —— in English: path must not enter the .git directory, anchor portal/src/dirs.js#resolveJailedUnderProjects (the workbench side of the same rule is portal/src/dirs.js#resolveJailedRoot, issue #726).
-  **Neither tree lists a `.git` directory** (`fileTree` and `fileTreeUnderProjects` both skip it), so this 400 is reachable only from a hand-written `path` —— it cannot be clicked out of the file panel;
+  **Neither tree lists a `.git` directory** (`fileTree` and `fileTreeUnderProjects` both skip it), so this 400 can only come from a request that **passes such a `path` directly** (any client — a program counts, not only a human typing one) —— it cannot be produced by clicking a node in the file panel;
   a `files/tree` path that points at a file ⇒ `path 必须是目录` —— in English: path must be a directory, anchor portal/src/dirs.js#fileTreeUnderProjects,
   a `file` path that points at a directory ⇒ `path 必须是文件` —— in English: path must be a file, anchor portal/src/dirs.js#resolvePreviewFile. A path that does not exist ⇒ `404 not_found`
   `path not found` (also carrying `details.field='path'`); the seat never created `~/projects` ⇒

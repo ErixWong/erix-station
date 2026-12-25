@@ -242,8 +242,11 @@ const FILE_TREE_MAX_LIMIT = 2000;
  * 本函数只保留自己的语义：目标必须是目录，否则 400（文件点击是 P6 预览，不在树里）。
  * issue #1213 第一片：加上 keyset 分页（与 `fileTreeUnderProjects` 同一复合游标口径
  * `<rank>:<name>`，`rank` ∈ `d`|`f`），`limit` 默认 500、上限 2000，非法 `after` ⇒ 400
- * `validation_failed` + `details.field='after'`。**过滤/牢笼语义一字未动**（这里仍按
- * `isSafeDirName` 过滤，不额外排除 `.git`——那是管理台入口的口径）。
+ * `validation_failed` + `details.field='after'`。
+ * 过滤口径（#726 配套）：`isSafeDirName` + **不列 `.git` 目录**——与 `fileTreeUnderProjects` 同一口径：
+ * 守卫 `resolveJailedRoot` 拒绝进入它，列出来就是一个必然 400 的死节点。`.git` 作为**文件**
+ * （worktree / submodule 的 gitfile）仍列出。keyset 分页跑在过滤**之后**，故游标比较的集合就是
+ * 可见集合：不漏项也不重发（包括旧客户端拿着 `after=d:.git` 回来的情形）。
  */
 export async function fileTree({
   userSpaceRoot, fdeName, cwd, relPath = '.', after = null, limit = FILE_TREE_DEFAULT_LIMIT,
