@@ -180,7 +180,20 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   （`loop/orchestrator.js`、`loop/provider-runner.js`、`loop/recall-runner.{js,d.ts}`、
 //   `loop/tool-result-ttl.{js,d.ts}`、`loop/tool-surface.{js,d.ts}`、`tools/recall-ask.js`）全在回忆工具
 //   提示词与工具面证据（上游 #1205）上 ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
-const ENGINE_VERSION_PINNED = '0.39.1';
+// · **0.39.1 → 0.39.2**（工单 chore-261225-04 / issue #1259）：本 worktree 现跑——对照面 = 已解包的两版发布包
+//   `/tmp/ea-diff-0.39.2/ea391`（0.39.1）与 `/tmp/ea-diff-0.39.2/ea392`（0.39.2），并先验本文件深路径加载的
+//   那一份就是它（`diff -rq <装着的>/src /tmp/ea-diff-0.39.2/ea392/src` **无输出**；0.39.2 tarball 的
+//   `shasum` = `c1a2b517b814bad30d516303671bf6cfb1ecb39e`）。
+//   逐文件 `diff -q`：`providers/payload.js` / `providers/timeout.js` / `providers/errors.js` 两版
+//   **均 rc=0（逐字节相同）** ⇒ 本文件深路径加载的三个模块与 0.39.1 一字不差，四相超时语义（`firstByte` /
+//   `streamIdle` / `streamTotal` / `request`）、legacy 120s 总闸与 `RETRYABLE_CODES` 四码一字未动
+//   （下面 ② 那两条断言在装着的 0.39.2 上实跑仍绿：helper 四相 ⇒ `explicitPhase=true` 且
+//   `legacyTimeoutMs=undefined`；空参 ⇒ `explicitPhase=false` / `legacyTimeoutMs=120_000` /
+//   `streamTotal=300_000`）；`diff -rq` 两版整个 `src/` 点到的 **6 个文件 differ + 0 个新增 + 0 个删除**
+//   （`loop/recall-runner.js`、`tools/file-tools.{js,d.ts}`、`tools/notes.js`、`tools/recall-ask.js`、
+//   `tools/recall.js`）全在工具提示词复审与 MCP 宿主化（上游 #1210/#1211，MCP 在 `bin/`）上 ⇒
+//   超时相语义零变化，下面断言一字未改，只追版本号。
+const ENGINE_VERSION_PINNED = '0.39.2';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。

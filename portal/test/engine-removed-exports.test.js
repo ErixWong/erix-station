@@ -12,7 +12,7 @@
 //      「写进注释里提醒自己」是文档，不是依赖——本文件自己的注释里就写着 `createAnthropicProvider`。
 //      ⚠ **上游删了也不许撤这一条**：将来上游把某个名字加回来时，Z1 是第一道（也是唯一一道）防线。
 //   ② **导出面硬判据**（0.31.0 起）：这 16 个名字在 `.` 与 `./tools` 两个入口上**必须一个都不在**。
-//      快照常量 `SURFACE_SNAPSHOT_0_39_1` 两个入口都是 `[]`（0.31.0 实测，0.32.0 / 0.33.0 / 0.34.0 / 0.35.0 / 0.36.0 / 0.38.0 / 0.38.1 / 0.38.2 / 0.38.3 / 0.38.4 / 0.39.0 / 0.39.1 各重量一次，**十三次都是两个 `[]`**），
+//      快照常量 `SURFACE_SNAPSHOT_0_39_2` 两个入口都是 `[]`（0.31.0 实测，0.32.0 / 0.33.0 / 0.34.0 / 0.35.0 / 0.36.0 / 0.38.0 / 0.38.1 / 0.38.2 / 0.38.3 / 0.38.4 / 0.39.0 / 0.39.1 / 0.39.2 各重量一次，**十四次都是两个 `[]`**），
 //      现算结果与它逐名相等；
 //      `ENGINE_VERSION_MEASURED` 给快照盖版本章，升 pin 时强制重新量一遍。
 //
@@ -219,7 +219,24 @@
 //     · **16 个已删名字逐条重新决定（0.39.1 现算）**：97 个与 60 个导出名里**没有一个**在 16 名单上
 //       （源码解析与运行时两口径的现算在场集合两个入口都是 `[]`）⇒ 十六行全部**继续钉不在场**，
 //       没有任何一个被加回来 ⇒ Z1 的「本站零消费者」结论不变。
-//   故 `SURFACE_SNAPSHOT_0_39_1` 仍 = 两个 `[]`（**第十三次同形**）；常量名按命名口径改成本次依据的版本号。
+//   故 `SURFACE_SNAPSHOT_0_39_2` 仍 = 两个 `[]`（**第十三次同形**）；常量名按命名口径改成本次依据的版本号。
+//   ⇒ **只追版本号 + 重新量一遍，不放宽/不删除任何断言**（§8.27 / §8.65 先例）。
+//
+// **0.39.2 重量（工单 chore-261225-04 / issue #1259；重量日期 2026-12-25，依据版本 erix-agent 0.39.2）**
+//   0.39.1 → 0.39.2 的整目录 diff（`diff -rq /tmp/ea-diff-0.39.2/ea391/src /tmp/ea-diff-0.39.2/ea392/src`
+//   = **6 个文件 differ + 0 个新增 + 0 个删除**）：`loop/recall-runner.js`、`tools/file-tools.{js,d.ts}`、
+//   `tools/notes.js`、`tools/recall-ask.js`、`tools/recall.js`；改动全在工具提示词复审（上游 #1210）
+//   与 MCP 只做宿主工具源（上游 #1211，全在 `bin/`），都不在导出面上。
+//   **无导出被删除 / 改名 / 改默认值**（两个入口 `src/index.js` / `src/tools/index.js` 对 0.39.1 发布包
+//   `diff -q` 各自 rc=0 逐字节相同，`package.json` 的 `exports` 字段与 0.39.1 **逐字相同**）。
+//   本 worktree 在**装着的 0.39.2** 上以同一个 `exportedNames()` 现量（并与真运行时 import 互证）：
+//     · `.`（包根）**97 → 97**（增 0 / **删 0**）；`./tools` **60 → 60**（增 0 / **删 0**）
+//       —— 源码解析与 `Object.keys(await import('erix-agent'))` = **97** /
+//       `…('erix-agent/tools')` = **60** 两口径**逐数相同** ⇒ 本版导出面**零增零删**；
+//     · **16 个已删名字逐条重新决定（0.39.2 现算）**：97 个与 60 个导出名里**没有一个**在 16 名单上
+//       （源码解析与运行时两口径的现算在场集合两个入口都是 `[]`）⇒ 十六行全部**继续钉不在场**，
+//       没有任何一个被加回来 ⇒ Z1 的「本站零消费者」结论不变。
+//   故 `SURFACE_SNAPSHOT_0_39_2` 仍 = 两个 `[]`（**第十四次同形**）；常量名按命名口径改成本次依据的版本号。
 //   ⇒ **只追版本号 + 重新量一遍，不放宽/不删除任何断言**（§8.27 / §8.65 先例）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -307,10 +324,15 @@ const ZERO_CONSUMER_EXPORTS = [
 // `src/tools/index.js` 对 0.39.0 发布包 `diff -q` 均 rc=0，`exports` 字段逐字相同），导出面**零增零删**：
 // `.` **97** / `./tools` **60**（源码解析与真运行时 import 两口径同数），16 个零消费者名两口径仍全部不在场
 // ⇒ 快照仍两个空数组（第十三次同形）。见文件头 0.39.1 重量那节。
-const ENGINE_VERSION_MEASURED = '0.39.1';
+// 工单 chore-261225-04 / issue #1259：0.39.2 追号重量（2026-12-25）—— 0.39.2 的改动全在工具提示词复审
+// 与 MCP 只做宿主工具源（`src/` 整目录 diff = 6 differ + 0 新增 + 0 删除，上游 #1210/#1211，MCP 在
+// `bin/`；入口文件 `src/index.js` / `src/tools/index.js` 对 0.39.1 发布包 `diff -q` 均 rc=0，`exports`
+// 字段逐字相同），导出面**零增零删**：`.` **97** / `./tools` **60**（源码解析与真运行时 import 两口径同数），
+// 16 个零消费者名两口径仍全部不在场 ⇒ 快照仍两个空数组（第十四次同形）。见文件头 0.39.2 重量那节。
+const ENGINE_VERSION_MEASURED = '0.39.2';
 
 /**
- * **0.39.1 实测快照**：这 16 个名字里，哪些真的出现在导出面上（按入口分组）。
+ * **0.39.2 实测快照**：这 16 个名字里，哪些真的出现在导出面上（按入口分组）。
  * 0.31.0 起**两个入口都是空数组**（删除真落地），0.32.0（#499）、0.33.0（#530）、0.34.0（#895）与
  * 0.35.0（工单 261204-05）、0.36.0（261204-07）各在本 worktree 重新量过，**六次都是两个空数组**。
  * 0.38.0 重量（日期 2026-12-14，工单 feat-261214-16）：`.` **97** / `./tools` **60** 个导出名里
@@ -344,13 +366,19 @@ const ENGINE_VERSION_MEASURED = '0.39.1';
  * `loop/tool-result-ttl.{js,d.ts}`、`loop/tool-surface.{js,d.ts}`、`tools/recall-ask.js`、
  * `loop/orchestrator.js`、`loop/provider-runner.js`）上），
  * 16 个名字仍**一个都不在** ⇒ 结论与 Z1 一字不变（第十三次同形）。
+ * 0.39.2 重量（日期 2026-12-25，工单 chore-261225-04 / issue #1259）：同一手法在**装着的 0.39.2** 上再量一次，
+ * `.` **97 → 97** / `./tools` **60 → 60**（零增零删，源码解析与运行时 `Object.keys` 两口径同数，且
+ * 两个入口文件对 0.39.1 发布包 `diff -q` rc=0、`exports` 字段逐字相同；本版整目录 diff 是 6 个文件
+ * differ + 0 个新增 + 0 个删除，全在工具提示词复审（`loop/recall-runner.js`、`tools/file-tools.{js,d.ts}`、
+ * `tools/notes.js`、`tools/recall-ask.js`、`tools/recall.js`）上），
+ * 16 个名字仍**一个都不在** ⇒ 结论与 Z1 一字不变（第十四次同形）。
  * 本版（0.37/0.38）新增的名字（`projectCancelledRows` 与场景化的八个）**不属**本快照的观察面：
  * 它们是新增功能名，不是「16 个已删名字被加回来」——本快照只钉后者这一件事。
  * 现算结果与它不等 ⇒ 红：少了不可能（已经空了），所以红的只有一种情况——
  * **上游把名字加回来了**，那时本站在这些名字上的「零消费者」结论要重新评估（Z1 是闸门）。
  * 改这一格 = 重新评估，不是「修测试」（常量名里的版本号 = 重量依据的版本，下次升 pin 重量时同步改名）。
  */
-const SURFACE_SNAPSHOT_0_39_1 = {
+const SURFACE_SNAPSHOT_0_39_2 = {
   '.': [],
   './tools': [],
 };
@@ -518,7 +546,7 @@ test('Z1 这 16 个零消费者导出：本站源码里一个都不 import / 不
 test('Z2 导出面快照盖的是**当前装着的**引擎版本（升 pin 后必须重新量一遍）', () => {
   assert.equal(engineVersion, ENGINE_VERSION_MEASURED,
     `引擎已从 ${ENGINE_VERSION_MEASURED} 升到 ${engineVersion}：`
-    + '`SURFACE_SNAPSHOT_0_39_1` 与 `ENGINE_VERSION_MEASURED` 必须在新版本上**重新量**，'
+    + '`SURFACE_SNAPSHOT_0_39_2` 与 `ENGINE_VERSION_MEASURED` 必须在新版本上**重新量**，'
     + '并重新决定这 16 个名字是「仍然已删（继续钉不在场）」还是「被加回来了（重评 Z1）」。');
 });
 
@@ -534,10 +562,10 @@ test('Z3 这 16 个名字必须**一个都不在**导出面上（0.31.0 起是�
       .filter((item) => item.entries.includes(entry))
       .map((item) => item.name);
     const measured = names.filter((name) => surface[entry].has(name)).sort();
-    assert.deepEqual(measured, SURFACE_SNAPSHOT_0_39_1[entry],
-      `${entry} 入口上这 16 个名字的**在场情况**与 0.39.1 实测快照（应为空）不一致：\n`
+    assert.deepEqual(measured, SURFACE_SNAPSHOT_0_39_2[entry],
+      `${entry} 入口上这 16 个名字的**在场情况**与 0.39.2 实测快照（应为空）不一致：\n`
       + `  现算 = ${JSON.stringify(measured)}\n`
-      + `  快照 = ${JSON.stringify(SURFACE_SNAPSHOT_0_39_1[entry])}\n`
+      + `  快照 = ${JSON.stringify(SURFACE_SNAPSHOT_0_39_2[entry])}\n`
       + '上游把名字加回来了 ⇒ 本站在这些名字上的「零消费者」结论要重新评估（Z1 是闸门）：\n'
       + '要么把新用途登记进 AGENTS.md 并重开一张工单，要么把调用点改掉；\n'
       + '⚠ 不许为了让它变绿把 Z3 改回去/删掉——它是「这 16 个名字不许出现在导出面」的唯一可执行断言。');
@@ -562,7 +590,7 @@ test('Z4 名单自身自洽：16 个名字、无重复、入口只有 `.` / `./t
   assert.deepEqual(twoEntry.map((item) => item.name), ['NOTE_VALUE_MAX_CHARS'],
     '两入口名字有且只有 NOTE_VALUE_MAX_CHARS 一个');
   assert.deepEqual(twoEntry[0].entries, ['.', './tools']);
-  assert.deepEqual(Object.keys(SURFACE_SNAPSHOT_0_39_1).sort(), ['.', './tools']);
-  assert.deepEqual(SURFACE_SNAPSHOT_0_39_1['.'], []);
-  assert.deepEqual(SURFACE_SNAPSHOT_0_39_1['./tools'], []);
+  assert.deepEqual(Object.keys(SURFACE_SNAPSHOT_0_39_2).sort(), ['.', './tools']);
+  assert.deepEqual(SURFACE_SNAPSHOT_0_39_2['.'], []);
+  assert.deepEqual(SURFACE_SNAPSHOT_0_39_2['./tools'], []);
 });

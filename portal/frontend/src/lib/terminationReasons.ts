@@ -279,9 +279,30 @@
 //        的 `nextStep` 只在 `recall_read` 真在工具面上时才提到它；工具上下文新增 additive 键
 //        `recallTools`），都不在 reason 值域 / 可重试码面上。
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
+//   · 0.39.1 → **0.39.2**（工单 chore-261225-04 / issue #1259）抬号时的复核现场（本 worktree 现跑；
+//     对照面 = 已解包的两版发布包 `/tmp/ea-diff-0.39.2/ea391`（0.39.1）与 `/tmp/ea-diff-0.39.2/ea392`
+//     （0.39.2），并先验装着的 `node_modules/erix-agent/src` 对 ea392 的 `diff -rq` **无输出**
+//     （runner 那份同样）；0.39.2 tarball 的 `shasum` = `c1a2b517b814bad30d516303671bf6cfb1ecb39e`）：
+//     ① `src/loop/termination.js` 与 `src/providers/errors.js` 两版 `diff -q` **均 rc=0（逐字节相同）**
+//        ⇒ reason 字面值集合（同②那条 grep）两版**逐字相同**（`persistence_failed` 之外的九值全在）；
+//        `src/providers/payload.js` / `timeout.js` 同样 rc=0；
+//     ② `persistence_failed` 这第十个值仍由 `orchestrator.js:1589-1593` 的定值三元产出（本版该文件
+//        `diff -q` rc=0，行号与 0.39.1 记录逐行相同）；`makePersistenceFailure` 仍在
+//        `src/loop/run-error-helpers.js:47`（定值字面量 `"persistence_failed"` 在 `:49`，该文件 `diff -q`
+//        rc=0）——**值、形状、文件住址一字未变**；
+//     ③ `src/loop/orchestrator.d.ts` 本版 **rc=0（无 differ）**，`reason:` 联合仍在 JSDoc `:342` 与
+//        TS typedef `:597`，**同九值同序**；`src/providers/errors.js` 首行 `RETRYABLE_CODES` **仍四码**
+//        `timeout` / `rate_limited` / `server` / `disconnect`；
+//     ④ `diff -rq /tmp/ea-diff-0.39.2/ea391/src /tmp/ea-diff-0.39.2/ea392/src` = **6 differ + 0 新增 +
+//        0 删除**（`loop/recall-runner.js`、`tools/file-tools.{js,d.ts}`、`tools/notes.js`、
+//        `tools/recall-ask.js`、`tools/recall.js`）—— 0.39.2 的改动全在**工具提示词复审**（上游 #1210：
+//        `readFile` 描述压缩 2188→760 字符、`edit` 文案与实现对齐、notes/recall 描述按工具面重写、
+//        `recall_read` 的 `evidenceRef` schema 补 `required`）与 **MCP 只做宿主工具源**（上游 #1211，
+//        全在 `bin/`，`src/` 不知道 MCP），都不在 reason 值域 / 可重试码面上。
+//     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.39.1';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.39.2';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。
