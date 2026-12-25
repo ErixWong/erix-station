@@ -151,3 +151,37 @@ test('#1260-F4 非 git 目录（tarball 快照）update 给可执行指引，不
     assert.equal(fs.existsSync(path.join(base, 'snap', '.git')), false, '不得偷偷 git init 改用户目录');
   });
 });
+
+// #1260 复查补修（评审阻塞 2）：分支跟踪非 origin 的 remote 时，fetch 必须拉那个 remote（否则
+// reset 会回到陈旧提交）；仓库子目录必须被拒（不能借 update 误动父仓）。
+test('#1260-F4 分支上游是非 origin remote 时，update 拉那个 remote 并 reset 到它', () => {
+  return inTemp(async (base) => {
+    const src = makeSourceRepo(base, 2);
+    git(['clone', `file://${src}`, 'work'], base);
+    // 把 remote 改名成 upstream 并把 main 的上游改指它（模拟跟踪非 origin remote 的仓）
+    git(['-C', 'work', 'remote', 'rename', 'origin', 'upstream'], base);
+    git(['-C', 'work', 'branch', '--set-upstream-to=upstream/main'], base);
+    // 远端前进一格
+    fs.writeFileSync(path.join(src, 'f3.txt'), 'content 3\n');
+    git(['add', '.'], src);
+    git(['commit', '-m', 'c3'], src);
+    const srcHead = git(['rev-parse', 'HEAD'], src).trim();
+
+    const res = await github_fetch({ url: 'https://github.com/acme/src.git', action: 'update', dir: 'work' });
+    assert.match(res, /reset→@\{u\}/u, '应 reset 到当前分支的上游');
+    assert.equal(git(['-C', 'work', 'rev-parse', 'HEAD'], base).trim(), srcHead,
+      'fetch 必须拉 upstream 这个 remote（写死 origin 会拉不到、reset 回陈旧提交）');
+  });
+});
+
+test('#1260-F4 仓库子目录调用 update 被拒（不误动父仓）', () => {
+  return inTemp(async (base) => {
+    const src = makeSourceRepo(base, 2);
+    git(['clone', `file://${src}`, 'work'], base);
+    fs.mkdirSync(path.join(base, 'work', 'sub'));
+    const before = git(['-C', 'work', 'rev-parse', 'HEAD'], base).trim();
+    const res = await github_fetch({ url: 'https://github.com/acme/src.git', action: 'update', dir: 'work/sub' });
+    assert.match(res, /不是 git 仓库根/u, '仓库子目录必须被拒（update 只作用于仓库根）');
+    assert.equal(git(['-C', 'work', 'rev-parse', 'HEAD'], base).trim(), before, '父仓 HEAD 不得被动');
+  });
+});

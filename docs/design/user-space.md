@@ -78,11 +78,7 @@ The earlier draft put the user space at `/srv/erix/users/<fde>/`, deliberately k
 │   └── .cache/station/spool/   # event spool (written by agentd/worker, the platform does not touch it)
 ├── platform/git/               # platform-managed Git credentials (#399; portal has exclusive write, ro bind into the container /run/erix/git)
 │   └── credentials             # credential-store line format; the fill-only helper mirroring /etc/gitconfig reads it
-├── projects/<project>/         # repository directory (agent clone target)
-│   ├── .gitignore              # platform file (ignore .erix/ etc., §11)
-│   └── .erix/
-│       ├── ports.json          # platform file (the port-derived view for this project)
-│       └── AGENTS.md           # platform file (project-level conventions for this project, includes clone guidance, §11)
+├── projects/<project>/         # repository directory (agent clone target) — the platform writes NO files here (project-level materialisation retired in P5)
 ├── worktrees/<project>-<runId>/# legacy: after the D8 revision agentd no longer creates worktrees (may still exist in old user spaces; the platform does not create or reclaim them)
 └── cache/                      # dependency cache (pnpm store / npm / pip; FDE self-managed)
 ```
@@ -120,7 +116,7 @@ The earlier draft put the user space at `/srv/erix/users/<fde>/`, deliberately k
 
 **Implementation**:
 1. `station-agentd` reads `~/.erix/manifest.json` + `~/.erix/config.json` once **at container startup**, validating integrity (§5.4).
-2. Every time it claims a run, **before** forking the worker, agentd re-reads `~/projects/<project>/.erix/ports.json` (validated via manifest, §5.4) and passes **this run's snapshot** to the worker via `run_start` (runner §5).
+2. Every time it claims a run, **before** forking the worker, agentd re-reads `~/.erix/ports.json` (validated via manifest, §5.4) and passes **this run's snapshot** to the worker via `run_start` (runner §5).
 3. When the worker assembles `runToolLoop`, it reads `~/.erix/config.json` (the provider source) — this is the other half of **read before every run**.
 4. Port changes during a run are **not flushed back** to the running run: that run keeps using its startup snapshot, and only a new run sees the new value. This is acceptable brief skew (§10).
 
@@ -140,7 +136,7 @@ The earlier draft put the user space at `/srv/erix/users/<fde>/`, deliberately k
 | `/home/<user>/.erix/mcp.json` | JSON (`{"mcpServers":{}}` empty skeleton) | **no longer materialized** — MCP now goes through the portal catalog (see `docs/design/mcp-platform.md`) | n/a (legacy path; reconcile treats a leftover on-disk copy as stale) | n/a | No |
 | `/home/<user>/.erix/manifest.json` | JSON (§4.3.3) | materializer | agentd / worker (multi-file consistency validation) | `0444` | Yes (generation increments with any batch) |
 | `/home/<user>/AGENTS.md` | Markdown (**workstation conventions + the source of truth for platform constraints**: directory/environment facts/clone conventions + preview access requirements chain, §4.1.2) | **no longer materialized** — portal injects the conventions block into the system prompt with the ticket at claim (#451, §4.1.2; `buildFilePlan` dropped it, reconcile treats a leftover on-disk copy as stale) | FDE / agent (reads it only through the injected system prompt) | n/a (not a file on disk) | No |
-| `/home/<user>/projects/<project>/.erix/ports.json` | JSON (§4.3.1) | materializer | agentd / worker (read ports, never write, spec §8.4) | `0644` | **Yes** (this file is itself the derived view of allocation) |
+| `/home/<user>/projects/<project>/.erix/ports.json` | — (retired: the FDE-level `~/.erix/ports.json` above is the single ports view after P5 de-projectisation) | **no longer materialized** | n/a | n/a | No |
 | `/home/<user>/projects/<project>/.erix/AGENTS.md` | Markdown (project-level conventions + clone guidance) | **no longer materialized** (P5 retired — project-level materialisation is gone) | FDE / agent | n/a | No |
 | `/home/<user>/projects/<project>/.gitignore` | Plain text (contains `.erix/`) | **no longer materialized** (P5 retired) | git (ignores platform files during clone/checkout) | n/a | No |
 
@@ -511,8 +507,8 @@ This is **a persistence gap that necessarily exists in a derived view** (the DB 
 | Trigger | Triggered by | Scope |
 |---|---|---|
 | onboarding (creating an FDE) | materializer (portal) | That FDE in full: the `home/` skeleton + `~/.erix/{config,ports,capabilities}.json` + `bin/github-pinproxy.py` + empty `projects/ cache/` (v0.1.x also included an empty `worktrees/`, removed with the D8 revision + #81 P2.5; the platform conventions are **not** materialized — they are injected with the claim ticket)
-| Creating a project / deleting a project | materializer | That project directory + that FDE's `manifest.json` |
-| Port allocation / release | materializer | That project's `ports.json` + `manifest.json` |
+| Creating a project / deleting a project | portal (`projects.js` / `sessions.js`) | That project directory on the host + the FDE's `manifest.json` — **no platform files inside the project directory** (project-level materialisation retired in P5) |
+| Port allocation / release | materializer | That FDE's `~/.erix/ports.json` + `manifest.json` |
 | **After the portal / container is rebuilt** | the materializer's **startup reconciliation** (topology §8 "on portal/Traefik startup, rebuild the missing state in full from the DB") | All FDEs in full: compare each FDE's manifest `sha256`, rematerialize when missing / inconsistent |
 | **FDE container rebuilt** | the reconciler detects a container recreate → the materializer rematerializes that FDE | That FDE in full (guarantees the new container gets complete, self-consistent files; the bind mount data is already there, rematerialization is an idempotent confirmation) |
 | Periodic reconciliation | materializer (periodic, e.g. every 5min ⚠️) | Drift detection: manifest records vs DB-derived vs actual on-disk state, three-way comparison, drift is repaired on the spot + alert |
@@ -541,16 +537,15 @@ This is **a persistence gap that necessarily exists in a derived view** (the DB 
 
 ### 9.2 What to do when a user clone overwrites platform files
 
-The platform **gathers all files that would conflict with a clone into `.erix/` (gitignored)**, so that clone/checkout naturally do not touch them:
+The platform no longer writes **any** file into a project directory (project-level materialisation retired in P5: no `.gitignore`, no `.erix/ports.json`, no `.erix/AGENTS.md`). All platform files live in `~/.erix/` and `~/bin/` — outside every project repository — so a clone/checkout inside `~/projects/<project>` cannot collide with them:
 
 | Platform file | Can it conflict with a clone | Handling |
 |---|---|---|
-| `.erix/ports.json`, `.erix/AGENTS.md` | **No**  —  they are inside `.gitignore`, git never tracks/checks them out | No handling needed |
-| `.gitignore` (project root) | Yes: it conflicts when the repository ships its own `.gitignore` | See below |
-| The project root `AGENTS.md` | **Yes**: a repository usually ships its own `AGENTS.md` | **The platform does not write the project root `AGENTS.md`**  —  project-level conventions go in `.erix/AGENTS.md` (§2.3) |
+| all platform files (`~/.erix/*`, `~/bin/github-pinproxy.py`) | **No** — they live under the FDE home, not inside any repository | No handling needed |
+| The project root `AGENTS.md` | not a platform file any more (the platform conventions are injected with the claim ticket) — a repository's own `AGENTS.md` is the repository's | No handling needed |
 
-- **`.gitignore` conflict strategy**: what the platform writes is a **minimal** `.gitignore` (containing only `.erix/`). If the repository's own `.gitignore` overwrites the platform version during clone/checkout → the platform detects at the **next reconciliation** that `.erix/` is not ignored, and then **appends/merges the `.erix/` line** back (reads the repository `.gitignore`'s existing lines + makes sure `.erix/` is among them, atomic rewrite). This is the one and only place where "the platform merges its way back into a repository file", because it directly determines whether the platform files are disturbed by git.
-- **Clone-method guidance** (injected with the platform conventions in the system prompt; the platform no longer materializes project-level `.erix/AGENTS.md` or `.gitignore`): if the directory is non-empty (e.g. it already has `.erix/`), the FDE uses `git init + remote add + fetch + checkout` or `clone into a temporary directory and then move it`.
+- **The old `.gitignore` conflict strategy is retired**: the platform no longer writes a project-level `.gitignore` and no longer merges `.erix/` back into a repository's `.gitignore`.
+- **Clone-method guidance** (injected with the platform conventions in the system prompt): a project directory may already contain the FDE's own files (e.g. `.git/`), so the FDE uses `git init + remote add + fetch + checkout` or `clone into a temporary directory and then move it`.
 
 ### 9.3 What happens if the user hand-edits a platform file
 
