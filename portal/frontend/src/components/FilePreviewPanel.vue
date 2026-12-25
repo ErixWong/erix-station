@@ -24,7 +24,7 @@
 // 失败态（413/415/502/网络）：错误 message 直显 + 「下载」按钮（P0：死路页的出口）。
 // 交互：Esc 关闭、打开焦点移入面板容器、关闭归还触发按钮（对齐 SessionPickerModal 的**焦点**部分；
 // 它的居中 dialog 布局与背景滚动锁定都不是本面板的语义——inline 面板不锁整页滚动）。
-import { computed, defineAsyncComponent, defineComponent, h, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
+import { computed, defineAsyncComponent, defineComponent, h, nextTick, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch, type Component } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { renderMarkdown } from '../lib/markdown';
@@ -39,10 +39,77 @@ import {
 } from '../lib/previewRoute';
 // #795：前端渲染通道（docx/xlsx/xls/pptx/zip）。四个组件各自经 useFileBytes 取字节，
 // 失败/超限只 emit failed，提示与下载出口统一在本面板出（组件自己不做下载按钮）。
-import OfficeDocxPreview from './OfficeDocxPreview.vue';
-import OfficeSheetPreview from './OfficeSheetPreview.vue';
-import OfficePptxPreview from './OfficePptxPreview.vue';
-import ZipListing from './ZipListing.vue';
+// #1269：这四个组件改**异步挂载**。它们只在点开对应文件时才需要，静态 import 会把
+// pptx-preview / xlsx / jszip / docx-preview 全并进 WorkbenchView 首屏静态闭包（实测 gzip ≈555kB），
+// 于是「从不预览 Office/ZIP」的用户也要在登录后先付这笔钱。口径同 #1030 A1 的 SourceCodeView：
+// 落独立 chunk、只在真打开时拉。但异步挂载带出一个静态版没有的洞：chunk 下载失败时子组件
+// **永不挂载**，父层监听的 @failed 根本不触发（父层降级只接子组件事件）⇒ 用户看到空白或永远等。
+// 故不用裸 defineAsyncComponent，而包一层可观测三态的 loader：
+//   loading → 复用 AsyncLoading（chunk 未到不留白，语义等价 delay:0：没到就立刻显示占位）；
+//   error   → 可见失败出口（提示 + 重新加载 + 下载）：浏览器会按模块表缓存失败的 dynamic import，
+//              同一 URL 原地再 import() 是假重试 ⇒ 出口用 location.reload()（真恢复：拿新 index.html + 新 chunk 名）；
+//   ready   → 真组件，继续透传 cwd/path 与 @failed，父层降级口径逐字不变。
+// 注意：jszip 是 docx/pptx/zip 的共享依赖，不是重复库，异步化只是把它从首屏闭包里挪出去。
+function asyncOfficePreview(importer: () => Promise<unknown>) {
+  return defineComponent({
+    props: { cwd: { type: String, required: true }, path: { type: String, required: true } },
+    emits: ['failed'],
+    setup(props, { emit }) {
+      const Inner = shallowRef<Component | null>(null);
+      const state = ref<0 | 1 | 2>(0); // 0 loading / 1 ready / 2 error：三态都不留白
+      let token = 0;
+      function load() {
+        const my = ++token;
+        state.value = 0;
+        importer()
+          .then((mod) => {
+            if (my !== token) return; // 换目标/卸载后旧请求作废（与 loadSeq 同口径）
+            Inner.value = (mod as { default?: Component }).default ?? (mod as Component);
+            state.value = 1;
+          })
+          .catch(() => { if (my === token) state.value = 2; });
+      }
+      onMounted(load);
+      // 卸载后让在飞请求作废：token 递增 ⇒ 未决 import 回来时 my !== token，不再往已卸载实例的
+      // ref 写（组件已消失，续一条状态变更既无意义、也可能触发对已销毁渲染效应的写入）。
+      onUnmounted(() => { token += 1; });
+      return () => {
+        if (state.value === 1 && Inner.value) {
+          return h(Inner.value, {
+            cwd: props.cwd,
+            path: props.path,
+            // 子组件 failed 原样透传给父层（父层 officeFail 降级口径逐字不变）。
+            onFailed: (reason: 'too_large' | 'render_failed') => emit('failed', reason),
+          });
+        }
+        if (state.value === 2) {
+          return h('div', { role: 'alert', 'data-testid': 'preview-chunk-error', class: 'py-6 text-center' }, [
+            h('p', { class: 'syserr text-sm' }, t('preview.chunkLoadFailed')),
+            h('button', {
+              type: 'button',
+              'data-testid': 'preview-chunk-reload',
+              class: 'mt-3 mr-2 inline-block rounded-md border border-black/15 px-3 py-1.5 text-sm hover:bg-black/5',
+              // 浏览器会按模块表缓存**失败的** dynamic import：同一 URL 再 import() 立刻返回同一个
+              // rejected promise ⇒ 原地重试永远失败。真实成因多是「部署把旧 chunk 删了」⇒ reload
+              // 拿到新 index.html + 新 chunk 名才是真恢复。
+              onClick: () => location.reload(),
+            }, t('preview.chunkLoadReload')),
+            h('a', {
+              href: downloadUrl(props.cwd, props.path),
+              class: 'inline-block rounded-md border border-black/15 px-3 py-1.5 text-sm hover:bg-black/5',
+              download: props.path.split('/').pop(),
+            }, t('preview.downloadInstead')),
+          ]);
+        }
+        return h('div', { 'data-testid': 'preview-async-loading' }, h(AsyncLoading));
+      };
+    },
+  });
+}
+const OfficeDocxPreview = asyncOfficePreview(() => import('./OfficeDocxPreview.vue'));
+const OfficeSheetPreview = asyncOfficePreview(() => import('./OfficeSheetPreview.vue'));
+const OfficePptxPreview = asyncOfficePreview(() => import('./OfficePptxPreview.vue'));
+const ZipListing = asyncOfficePreview(() => import('./ZipListing.vue'));
 // #1030 A2：CSV/TSV 表格视图（无重依赖，静态 import 即可）。
 import DelimitedTable from './DelimitedTable.vue';
 

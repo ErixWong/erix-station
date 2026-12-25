@@ -63,7 +63,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # if the tests use await using (Node
 
 Verdict criteria: `node --test` all green. Unit tests test **pure logic** only, and are forbidden from touching real docker/DB/host paths (the §2.1 isolation rules).
 
-> **The frontend gate is also just one command** (the #862 rework): `npm run check:frontend` (root = `typecheck` + `vitest`; the script already does `env -u NODE_ENV`).
+> **The frontend gate is also just one command** (the #862 rework): `npm run check:frontend` (root = `typecheck` → `vitest` → a `vite build --manifest` → the first-load gzip budget gate `check:frontend-budget`; the npm steps already do `env -u NODE_ENV`). Since #1269 it also builds once (with a manifest) and sums the `WorkbenchView` static-import closure's gzip against a fixed budget — **over budget exits non-zero, near budget prints a WARN** (verdict is the exit code, same rule as below).
 > **The verdict is the exit code only, do not grep the summary line**: [measured] when "all cases green + one **uncaught exception**" occurs, vitest still prints `Test Files 101 passed / Tests 2154 passed`,
 > but **rc=1** — this is exactly how #862 slipped through (`scrollIntoView` does not exist in jsdom, thrown in an event callback outside any test ⇒ not a single case fails, only the exit code knows).
 > Another false cause: **`NODE_ENV=production` makes `emitted()` always empty** ⇒ false red, so downstream scripts strip it themselves (when a human runs it by hand, also use `env -u NODE_ENV`).

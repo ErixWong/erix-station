@@ -63,7 +63,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 
 判定标准：`node --test` 全绿。单元测试只测**纯逻辑**，禁止触碰真实 docker/DB/宿主路径（§2.1 隔离约定）。
 
-> **前端门禁也只有一条命令**（#862 返工）：`npm run check:frontend`（根 = `typecheck` + `vitest`；脚本内部已经做了 `env -u NODE_ENV`）。
+> **前端门禁也只有一条命令**（#862 返工）：`npm run check:frontend`（根 = `typecheck` → `vitest` → 一次 `vite build --manifest` → 首屏 gzip 预算闸 `check:frontend-budget`；npm 那几步内部已做 `env -u NODE_ENV`）。#1269 起这条门禁还会先带 manifest 构建一次，再把 `WorkbenchView` 静态 import 闭包的 gzip 合计与一个固定预算比对——**超预算非 0 退出、接近预算打 WARN**（判定同样只看退出码，与下一条同规）。
 > **判定只看退出码，不要去 grep 汇总行**：[measured] 当「所有用例全绿 + 一个**未捕获异常**」同时发生时，vitest 仍然打印 `Test Files 101 passed / Tests 2154 passed`，
 > 但 **rc=1** —— #862 正是这样漏掉的（jsdom 里没有 `scrollIntoView`，在任何测试之外的事件回调里抛出 ⇒ 一个用例都没失败，只有退出码知道）。
 > 另一个假因：**`NODE_ENV=production` 会让 `emitted()` 永远为空** ⇒ 假红，所以下游脚本自己把它剥掉（人手工跑时也用 `env -u NODE_ENV`）。
