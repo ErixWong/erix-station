@@ -264,7 +264,6 @@ services:
       # ⚠ `ERIX_DELEGATE_CHILD_TIMEOUT_MS` 的上限必须 < agentd 的 300s watchdog（worker 侧钳位）。
       ERIX_DELEGATE_ENABLED: ${ERIX_DELEGATE_ENABLED:-1}
       ERIX_DELEGATE_MAX: ${ERIX_DELEGATE_MAX:-2}
-      ERIX_DELEGATE_CHILD_ROUNDS: ${ERIX_DELEGATE_CHILD_ROUNDS:-8}
       # #608：worker 等 agentd 代取 MCP 配置的超时（agentd 侧同步调用 portal 内部通道）。
       # 缺省 10s：够一次内部 HTTP 往返，又不至于让「portal 挂了」把 run 拖死。
       ERIX_MCP_CONFIG_TIMEOUT_MS: ${ERIX_MCP_CONFIG_TIMEOUT_MS:-10000}

@@ -35,8 +35,13 @@ import { createFileTranscriptStore, runToolLoop } from 'erix-agent';
 import { foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS } from './fold-knobs.js';
 import { createDelegateTool } from 'erix-agent/tools';
 
-/** 缺省子 run 轮数预算（env `ERIX_DELEGATE_CHILD_ROUNDS` 覆盖）。 */
-export const DEFAULT_CHILD_MAX_ROUNDS = 8;
+/**
+ * 子 run 传给引擎的轮数上限（issue #1280：轮数限制退役，子 run 唯一硬闸是时间）。
+ * 引擎要求**正的安全整数**、没有「无限」语义 ⇒ 给一个足够大的哨兵值。显式
+ * `reflection: false` 会压住「`maxRounds >= 16` 自动开 judge」那条（已核
+ * `orchestrator.js:2097-2109`），所以大轮数不会误开 judge。
+ */
+export const CHILD_ROUNDS_UNBOUNDED = 100_000;
 /** 缺省子 run 时间预算（env `ERIX_DELEGATE_CHILD_TIMEOUT_MS`；必须 < 300s 的 agentd watchdog）。 */
 export const DEFAULT_CHILD_DEADLINE_MS = 240_000;
 /** 缺省每 FDE 子 run 并发上限（env `ERIX_DELEGATE_MAX`；租约目录每 FDE 共享 ⇒ 跨进程生效）。 */
@@ -186,8 +191,7 @@ function combineSignals(signals) {
  *                                      与父同源；camelCase 映射在本文件（worker.js 的 #309 锁只允许一处）
  * @param {Object} [o.modelMetadata]      直接覆盖 camelCase 元数据（测试/其它调用方）
  * @param {number} [o.maxTokens]        与父同源（`config.tuning.maxTokens`）
- * @param {number} [o.childMaxRounds]   子轮数预算
- * @param {number} [o.childDeadlineMs]  子时间预算（**时长**）
+ * @param {number} [o.childDeadlineMs]  子时间预算（**时长**）；issue #1280 后是子 run 唯一硬闸（轮数不再设限）
  * @param {number} [o.maxConcurrent]    并发上限（跨进程共享 `leaseDir`）
  * @param {AbortSignal} [o.parentSignal] 父 run 的 abort signal（中止级联的唯一通路）
  * @param {(childRunId: string) => void} [o.onChildLiveness] 保活出口（内部节流 ≥ `livenessIntervalMs`）
@@ -201,7 +205,6 @@ export function createStationDelegation(o = {}) {
     parentRunId, parentCwd, delegationDir,
     provider, childTools, executeTool, childSystemPrompt = CHILD_SYSTEM_PROMPT,
     modelMetadata, maxTokens, engineModelMetadata,
-    childMaxRounds = DEFAULT_CHILD_MAX_ROUNDS,
     childDeadlineMs = DEFAULT_CHILD_DEADLINE_MS,
     maxConcurrent = DEFAULT_MAX_CONCURRENT,
     parentSignal, onChildLiveness, logger = () => {},
@@ -279,10 +282,23 @@ export function createStationDelegation(o = {}) {
    */
   async function runChild(request) {
     const childRunId = request.runId;    const childCwd = cwdFor(request.cwd);
-    const budgetMs = Number.isFinite(request.deadlineMs) && request.deadlineMs > 0
-      ? request.deadlineMs
-      : childDeadlineMs;
-    const signal = combineSignals([request.signal, parentSignal]);
+    // issue #1280：预算**只能缩短、不能延长**配置上限，且取整。正数（包括 <1ms 的小数）下取整后
+    // **至少夹到 1ms**（不回退到完整配置预算——那会让 0.5ms 的请求反而拿到 240000ms）；
+    // 0 / 负数 / NaN / 非有限 ⇒ 走配置值。
+    const requestedBudget = Number.isFinite(request.deadlineMs) && request.deadlineMs > 0
+      ? Math.max(1, Math.floor(request.deadlineMs))
+      : null;
+    const budgetMs = requestedBudget === null
+      ? childDeadlineMs
+      : Math.min(requestedBudget, childDeadlineMs);
+    // issue #1280：引擎侧 `config.timing.deadlineMs` 是已退役的 run 死线（唯一读点是 judge 的
+    // `roundFacts.remainingMs`，子 run 不跑 judge ⇒ 恒不被读）⇒ 硬停机只能由宿主自己用 AbortSignal 做。
+    // `AbortSignal.timeout` 在 Node ≥22 可用、定时器 unref、delay 须为 uint32（budgetMs 已钳到
+    // ≤ childDeadlineMs ≤ 240000）。超时会以 `TimeoutError` 作为 abort reason 传下去；引擎 abort 是
+    // **抛错**（`fail()` → `termination.reason = 'aborted'`），由本函数 catch 归一。
+    const timeoutSignal = AbortSignal.timeout(budgetMs);
+    const signal = combineSignals([request.signal, parentSignal, timeoutSignal]);
+    const parentAborted = () => request.signal?.aborted === true || parentSignal?.aborted === true;
     const startedAt = clock();
 
     try {
@@ -302,7 +318,7 @@ export function createStationDelegation(o = {}) {
             runId: childRunId,
             parentRunId,
             cwd: childCwd,
-            maxRounds: childMaxRounds,
+            maxRounds: CHILD_ROUNDS_UNBOUNDED,
             stream: true,
             // 与父同口径（issue #288 缺陷 C）：崩溃恢复时不盲目重放挂起工具。
             replayPolicy: 'per-tool-declaration',
@@ -322,12 +338,12 @@ export function createStationDelegation(o = {}) {
           folding: {
             context: { keepRounds: 6 },
             // 261214-28/29：子 run 以前**没传**这两个旋钮 ⇒ 落到引擎默认（ttl=2 / minTokens=4000，
-            // cacheCapable=false 那支）⇒ 8 轮的子 run 第 2 轮读的文件第 4 轮就只剩占位符。
-            // 与主 run 同源（lib/fold-knobs.js）：ttl 12 > 子 run 8 轮预算（生命周期内不折），
-            // 尺寸阈值按本模型的上下文窗口比例算。
-            // 评审（copilot 261214-19，MINOR①）：`ERIX_DELEGATE_CHILD_ROUNDS` 上限是 32 ⇒ 12 轮只够
-            // 默认 8 轮的子 run；按子 run 自己的轮数预算取大，才真是「子 run 生命周期内不折」。
-            toolResultTtl: Math.max(TOOL_RESULT_TTL_ROUNDS, childMaxRounds),
+            // cacheCapable=false 那支）⇒ 子 run 早期轮读的文件很快就只剩占位符。
+            // 与主 run 同源（lib/fold-knobs.js）：ttl 12、尺寸阈值按本模型的上下文窗口比例算。
+            // issue #1280 解耦：轮数限制退役后子 run 不再有轮数预算，**绝不能**把轮数常数混进
+            // TTL（否则 CHILD_ROUNDS_UNBOUNDED=100000 会把 ttl 拉到 100000 ⇒ 子 run 生命周期内
+            // 工具结果几乎不折叠 ⇒ 上下文/token 暴涨）。故固定与主 run 同源的 TOOL_RESULT_TTL_ROUNDS。
+            toolResultTtl: TOOL_RESULT_TTL_ROUNDS,
             toolResultFoldMinTokens: foldMinTokensFor(childModelMetadata?.contextWindowTokens),
           },
           // ⚠ **绝对时刻**：库里那个 `deadlineMs` 是时长（名册的 `deadlineAt = now + deadlineMs`），
@@ -339,19 +355,24 @@ export function createStationDelegation(o = {}) {
       });
 
       const rawReason = terminationReasonOf(result?.termination);
-      const reason = normalizeChildTermination(result?.termination);
+      let reason = normalizeChildTermination(result?.termination);
+      // issue #1280 归因（父取消优先）：正常返回里若带 abort 类终态而父没取消、timeoutSignal 已
+      // abort ⇒ 是宿主超时，归 'timeout'（不会误改 completed / max_rounds_cap）。
+      if (reason === 'aborted' && !parentAborted() && timeoutSignal.aborted === true) {
+        reason = 'timeout';
+      }
       // issue #1128：子 run **不进 `runs` 表、不产生 `tool_calls`** ⇒ 它撞轮数上限在数据面上完全
       // 不可见；而旧写法只在「原始 reason ≠ 归一 reason」时才记一行，`max_rounds_cap` 原样透传
       // ⇒ 连那一行都没有。所以这里**每次收尾都记**，并带上「撞在第几轮 / 预算多少 / 花了多久」：
-      // 这是回答「子 run 是不是撞墙」的唯一证据来源。撞墙升 warn（运维面要一眼看见）。
-      const capHit = reason === 'max_rounds_cap';
-      logger(capHit ? 'warn' : 'info', 'delegate child finished', {
+      // 这是回答「子 run 是不是撞墙 / 撞时闸」的唯一证据来源。撞墙或宿主超时升 warn（运维面要一眼看见）。
+      const noisy = reason === 'max_rounds_cap' || reason === 'timeout';
+      logger(noisy ? 'warn' : 'info', 'delegate child finished', {
         childRunId,
         reason: rawReason ?? reason,
         normalized: reason,
         rounds: Number.isSafeInteger(result?.rounds) ? result.rounds : null,
-        maxRounds: childMaxRounds,
         elapsedMs: clock() - startedAt,
+        budgetMs,
       });
       accumulateUsage(result?.usage);
       return {
@@ -362,11 +383,30 @@ export function createStationDelegation(o = {}) {
         rounds: result?.rounds,
       };
     } catch (err) {
+      // issue #1280 归因（父取消优先）：引擎对 abort 一律抛错且 `termination.reason='aborted'`，
+      // 光看错分不清「父取消」还是「宿主超时闸到点」。父 signal 优先 ⇒ 归 'aborted'（delegation.test.js
+      // 的父取消判据钉死这点）；父没取消而 timeoutSignal 已 abort ⇒ 这是宿主超时，在归一**之前**把
+      // err.termination.reason 改写成 'timeout'（库的 TERMINATION_TO_STATE 把 timeout 映射到名册
+      // state='timeout'，前端渲染为失败态；不改 normalizeChildTermination 本身）。
+      const abortedByParent = parentAborted();
+      if (!abortedByParent && timeoutSignal.aborted === true
+        && terminationReasonOf(err?.termination) === 'aborted') {
+        try {
+          if (err && typeof err === 'object') {
+            (err.termination ??= {}).reason = 'timeout';
+          }
+        } catch { /* err 不可写时忽略，退回默认归一 */ }
+      }
       const rawReason = terminationReasonOf(err?.termination);
       const reason = normalizeChildTermination(err?.termination) ?? 'failed';
       accumulateUsage(err?.usage);
       logger('warn', 'delegate child finished', {
-        childRunId, reason: rawReason ?? 'threw', normalized: reason,
+        childRunId,
+        reason: rawReason ?? 'threw',
+        normalized: reason,
+        rounds: Number.isSafeInteger(err?.rounds) ? err.rounds : null,
+        elapsedMs: clock() - startedAt,
+        budgetMs,
         err: String(err?.message ?? err),
       });
       return {

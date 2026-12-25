@@ -1076,7 +1076,7 @@ jail 根 ≠ cwd」的调用方兜底的附加闸，不是安全边界；见 §6
 - 子有**自己那段短的 system prompt**（`CHILD_SYSTEM_PROMPT`，`runner/lib/delegation.js:63`，用在 `:295`），不复用父的：父那段讲 `delegate` 用法、说 AGENTS.md 已注入、讲预览端口规则，对子全是噪音，还会诱导它去调自己并没有的工具。
 - 交给子的文件工具与父是**同一个对象引用** ⇒ jail 边界不为每个子重建一遍。
 
-usage 与保活：子的 usage 逐字段加进父的 `RUN_FINISHED.usage`（累加器在 `runner/lib/delegation.js:244`/`:269`，由 `takeChildUsage()` 在 `:384` 取走并清零），且**不为子另发一行 ledger**——多一行会被 `usage_ledger` 的 `UNIQUE(run_id, source)` + `ON CONFLICT DO NOTHING` 静默吞掉（model.md §1.14），那正是「以为记了」的形状。子的 `onEvent` 只刷保活（`SHELL_LIVENESS` 且 `phase:'heartbeat'`，不需要 pgid、agentd 零改动），**不转发**子的事件；子的默认预算 240 000 ms（`runner/lib/delegation.js:40`），刻意低于 300 s 的 agentd 看门狗，子的轮数预算默认 8。
+usage 与保活：子的 usage 逐字段加进父的 `RUN_FINISHED.usage`（累加器在 `runner/lib/delegation.js:244`/`:269`，由 `takeChildUsage()` 在 `:384` 取走并清零），且**不为子另发一行 ledger**——多一行会被 `usage_ledger` 的 `UNIQUE(run_id, source)` + `ON CONFLICT DO NOTHING` 静默吞掉（model.md §1.14），那正是「以为记了」的形状。子的 `onEvent` 只刷保活（`SHELL_LIVENESS` 且 `phase:'heartbeat'`，不需要 pgid、agentd 零改动），**不转发**子的事件；子的默认预算 240 000 ms（`runner/lib/delegation.js:40`），刻意低于 300 s 的 agentd 看门狗；自 #1280 起这道时间闸就是子 run 唯一的硬上限（轮数预算已退役）。
 
 ### 18.3 字节落在哪，以及为什么这样切
 

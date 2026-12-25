@@ -291,7 +291,7 @@ test('#440-B4 worker 显式传两个折叠旋钮，且值与 lib/fold-knobs.js �
   const { TOOL_RESULT_TTL_ROUNDS, foldMinTokensFor } = await import('../lib/fold-knobs.js');
   // 261214-29：尺寸阈值不再是写死的 30000，改成**按上下文窗口比例**算（决策者：写死一个数对
   // 262k / 512k 两种模型不是同一件事）⇒ 判据钉的是「值来自 foldMinTokensFor + 传的是本 run 的窗口」。
-  assert.equal(TOOL_RESULT_TTL_ROUNDS, 12, 'TTL 轮数常数被改了（12 轮 = 子 run 8 轮预算内不折）');
+  assert.equal(TOOL_RESULT_TTL_ROUNDS, 12, 'TTL 轮数常数被改了（12 = 与主 run 同源）');
   assert.equal(foldMinTokensFor(262144), 16384, '262144 窗口 ⇒ 16384（1/16）');
   assert.equal(foldMinTokensFor(512000), 32000, '512000 窗口 ⇒ 32000（1/16）');
   assert.equal(foldMinTokensFor(undefined), 30000, '拿不到窗口 ⇒ 回退 30000');
