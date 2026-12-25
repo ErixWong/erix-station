@@ -150,12 +150,21 @@ export function moveDir(src, dest, fsImpl = fs) {
   fsImpl.rmSync(src, { recursive: true, force: true });
 }
 
+// issue #1273 P0：worker helper 必须以最小环境起，绝不继承 agentd 的 process.env——
+// agentd 持 ERIX_STATION_TOKEN（以及 NODE_OPTIONS/LD_* 等可被 node/ld 解释的变量），
+// spawnSync 不显式传 env 会整体继承，等于把 station token 泄进 worker-uid helper 子进程。
+// 只给一个 PATH（helper 是 `node -e`，进程本身由 execPath 绝对路径起，PATH 仅兜底 helper 内可能的外部查找）。
+export const WORKER_HELPER_ENV = Object.freeze({
+  PATH: process.env.PATH ?? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+});
+
 // worker-uid helper：file store 写入时会把 notes 目录树 chmod 0700/文件 0600（属主 = worker UID 1002），
 // agentd（1001）直删/直读会 EACCES——改用 fork worker 同款 uid/gid 起一次性 helper
 // （agentd 持 SETUID/SETGID ambient caps，entrypoint §M5）；本地同 UID 开发环境直删即可成功。
 function runAsWorker(script, args, { workerUid, workerGid }) {
   const r = spawnSync(process.execPath, ['-e', script, ...args], {
     uid: workerUid, gid: workerGid, stdio: 'ignore', timeout: 20000,
+    env: WORKER_HELPER_ENV,
   });
   if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(`worker-uid helper exit code ${r.status}`);
