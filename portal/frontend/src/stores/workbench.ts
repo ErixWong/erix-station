@@ -2,8 +2,8 @@
 // initWorkspace/loadSessions/openSession/send/stop/refreshSession/resetSessionView/
 // saveDraft/notifyRunEnd 逐行平移（issue #61 P2）。
 // issue #84 P5（目录即项目，feat-260924-02）：项目注册实体退役——projects/projectId 改为
-// dirs/dirCwd（GET /api/dirs 枚举 ~/projects/ 一级目录 + 运行态计数）；
-// switchProject → selectDir；createProject → createDir（POST /api/sessions {cwd}，服务端 mkdir）；
+// applications/applicationCwd（GET /api/dirs 枚举 ~/projects/ 一级目录 + 运行态计数）；
+// switchProject → selectApplication；createProject → createApplication（POST /api/sessions {cwd}，服务端 mkdir）；
 // 会话列表按 cwd 过滤（?cwd= 参数 + 响应 cwd 防御性客户端过滤）。
 //
 // 路由不在本 store 内：深链/回退由 WorkbenchView 监听路由参数驱动（#/session/<id> 迁入
@@ -21,7 +21,7 @@ import { createRunMomentumFeed } from '../composables/useRunMomentum';
 // `RunStatusBar` 尾部、面板在 `WorkbenchView` 的状态条下方——两边必须读同一份账（两份实例 = 两份轮询）。
 import { useDelegateActivity, type DelegateActivityItem } from '../composables/useDelegateActivity';
 import { renderMarkdown } from '../lib/markdown';
-import { DIR_NAME_RE, SESSION_TITLE_MAX_LEN } from '../lib/constants';
+import { APP_NAME_RE, SESSION_TITLE_MAX_LEN } from '../lib/constants';
 // issue #85：工具卡片折叠记忆的会话级复位（挂在各 resetStreamState 宿主调用点）。
 import { clearExpandedToolCalls } from '../lib/toolCallExpansion';
 // issue #1213 分页切片 3：目录下拉改页码式（`GET /api/dirs?page=&page_size=` → `{items, pagination}`）。
@@ -68,7 +68,7 @@ export interface DelegateViewerState {
 export const RUN_TERMINATION_TYPE = 'run_termination';
 
 /** 目录项（GET /api/dirs）：~/projects/ 一级目录 + 跨目录运行态计数。 */
-export interface DirInfo {
+export interface ApplicationInfo {
   name: string;
   cwd: string; // 相对形式 ~/projects/<name>
   running_count: number;
@@ -381,16 +381,16 @@ function positiveIntOrNull(v: unknown): number | null {
 
 export const useWorkbenchStore = defineStore('workbench', () => {
   // ---- S 状态平移 ----
-  const dirs = ref<DirInfo[]>([]);
+  const applications = ref<ApplicationInfo[]>([]);
   // issue #1213 分页切片 3：目录下拉的页码式分页状态。
   // issue #1240：目录下拉改为**一次取全**（页长 100 = 后端单页上限，靠原生 select 滚动），不再做目录翻页。
-  const DIRS_PAGE_SIZE_DEFAULT = 100;
-  const dirsPage = ref(1);
-  const dirsPageSize = ref(DIRS_PAGE_SIZE_DEFAULT);
-  const dirsTotal = ref(0);
-  const dirsTotalPages = ref(0);
-  const dirsLoading = ref(false);
-  const dirCwd = ref<string | null>(null); // 选中目录（页面级状态）
+  const APPLICATIONS_PAGE_SIZE_DEFAULT = 100;
+  const applicationsPage = ref(1);
+  const applicationsPageSize = ref(APPLICATIONS_PAGE_SIZE_DEFAULT);
+  const applicationsTotal = ref(0);
+  const applicationsTotalPages = ref(0);
+  const applicationsLoading = ref(false);
+  const applicationCwd = ref<string | null>(null); // 选中目录（页面级状态）
   const sessions = ref<Session[]>([]);
   // issue #1240：侧栏会话列表改页码式（固定每页 10 条、无页长下拉、服务端 exclude_macro=1）。
   const SESSIONS_PAGE_SIZE = 10;
@@ -510,16 +510,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   // 窗口尺寸取后端各端点上限（getSession ≤100、events/history ≤2000），减少翻页往返。
   const MESSAGES_PAGE_LIMIT = 100;
   const OLD_EVENTS_PAGE_LIMIT = 2000;
-  const noDir = ref(false);
+  const noApplication = ref(false);
   const projectReqSeq = ref(0); // 迟到响应丢弃（快速 A→B 切换）
   const sessionReqSeq = ref(0);
-  // issue #428：/api/dirs 同族序号——复位之后上一账号那次在途 loadDirs 的迟到响应必须被丢弃，
+  // issue #428：/api/dirs 同族序号——复位之后上一账号那次在途 loadApplications 的迟到响应必须被丢弃，
   // 否则它会在 B 已经把目录拉回来之后覆盖界面（网络完成顺序不保证）。
-  const dirsReqSeq = ref(0);
+  const applicationsReqSeq = ref(0);
   const ctxSeq = ref(0); // 项目上下文代次
   /**
    * issue #431：**用户代次**——只在 `resetForUserSwitch()` 里撞开（不同于 `ctxSeq`：后者同一个人
-   * 切目录 / ↻ 回退也会撞）。`createDir` 这类「服务端已经干了活」的写只该在**换人**时作废，
+   * 切目录 / ↻ 回退也会撞）。`createApplication` 这类「服务端已经干了活」的写只该在**换人**时作废，
    * 不该被同一个人的并发操作误判（误判的代价是「目录建成功了却静无声息」）。
    */
   const scopeSeq = ref(0);
@@ -705,22 +705,22 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   // ---- 计算属性（旧 updateProjectMeta / updateWorkspaceAvailability / setRunning 的响应式等价）----
   /** 当前选中目录（顶栏 cwd 徽标 / 下拉高亮用）。 */
-  const currentDir = computed(() => dirs.value.find((d) => d.cwd === dirCwd.value) ?? null);
+  const currentApplication = computed(() => applications.value.find((d) => d.cwd === applicationCwd.value) ?? null);
   const running = computed(() => es.activeRunId.value != null);
   // issue #370：**运行中不再禁用发送**——那句话改走队列，而不是「等一等再说」。
   // 唯一保留的禁用条件是「没有目录」（无从建会话）与「会话/入队 POST 在途」（防双击双发）。
-  const sendDisabled = computed(() => noDir.value || queueSubmitting.value);
+  const sendDisabled = computed(() => noApplication.value || queueSubmitting.value);
   const inputPlaceholder = computed(() =>
     // #332：原先第三态「平台管理员：请到管理台…」已随入口拦截拆掉（不可达）。
     // #370 加运行中一态：文案直接告诉用户 Enter 是转向、Alt+Enter 是排队（agegr/pi-web 的
     // `chat.steerPlaceholder` 同思路：把行为写进 placeholder，而不是让人猜按钮）。
-    noDir.value ? t('common.createFirstDir')
+    noApplication.value ? t('common.createFirstDir')
       : running.value ? t('composer.placeholderRunning')
         : t('workbench.inputPlaceholder'),
   );
   /** 队列总条数（队列条的「N 条待发送」与徽标用）。 */
   const queuedCount = computed(() => queuedInputs.value.steering.length + queuedInputs.value.follow_up.length);
-  const newSessDisabled = computed(() => noDir.value || creatingSession.value);
+  const newSessDisabled = computed(() => noApplication.value || creatingSession.value);
   // 会话列表项 meta 行（● 运行中 / 本地化时间）
   // issue #105 ③：时间戳按当前 locale 格式化（原硬编码 'zh-CN'，英文界面下仍是中文格式）。
   // 'zh-CN' / 'en' 均为合法 BCP-47；locale 是响应式 ref，模板函数读取它 → 切语言即时重渲染。
@@ -730,7 +730,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       : new Date(s.updated_at ?? 0).toLocaleString(i18n.global.locale.value);
   }
 
-  // ---- 草稿（saveDraft 三路径共用：openSession / selectDir / resetSessionView）----
+  // ---- 草稿（saveDraft 三路径共用：openSession / selectApplication / resetSessionView）----
   // 评审修复：统一的草稿暂存——有值 set、空值 delete（恢复后手动清空须能真正清掉）；无选中会话不动。
   function saveDraft() {
     if (!sessionId.value) return;
@@ -1218,10 +1218,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   // issue #332：不再接 `user` 参数（原参数只为算 isPlatformAdmin，而它已不可达）——
   // 「谁能走到这里」归路由守卫管，不再归 store 管。
   async function initWorkspace() {
-    await loadDirs();
-    dirCwd.value = dirs.value[0]?.cwd ?? null;
+    await loadApplications();
+    applicationCwd.value = applications.value[0]?.cwd ?? null;
     updateAvailability();
-    if (dirs.value.length === 0) {
+    if (applications.value.length === 0) {
       // issue #42 语义平移：无目录空态（「先创建目录」）
       return;
     }
@@ -1234,16 +1234,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
    * issue #1213 分页切片 3：端点改**页码式**（§1.3）——`?page=&page_size=` → `{ items, pagination }`。
    * 兼容回落：旧后端 / 旧桩只回 `{ dirs }` 时照旧读 `dirs`（契约差异期双保险）。
    */
-  async function loadDirs(opts: { page?: number; pageSize?: number } = {}) {
+  async function loadApplications(opts: { page?: number; pageSize?: number } = {}) {
     // issue #428：与 loadSessions 同口径的迟到响应守卫（复位会撞这个序号）。
-    const reqSeq = ++dirsReqSeq.value;
-    const wantPage = opts.page ?? dirsPage.value;
-    const wantSize = opts.pageSize ?? dirsPageSize.value;
-    dirsLoading.value = true;
+    const reqSeq = ++applicationsReqSeq.value;
+    const wantPage = opts.page ?? applicationsPage.value;
+    const wantSize = opts.pageSize ?? applicationsPageSize.value;
+    applicationsLoading.value = true;
     try {
       const qs = new URLSearchParams({ page: String(wantPage), page_size: String(wantSize) });
-      const data = await api<PaginatedResponse<DirInfo> & { dirs?: DirInfo[] }>(`/api/dirs?${qs.toString()}`);
-      if (reqSeq !== dirsReqSeq.value) return; // 过期响应：这轮目录列表已被更新的请求（或换账号复位）接管
+      const data = await api<PaginatedResponse<ApplicationInfo> & { dirs?: ApplicationInfo[] }>(`/api/dirs?${qs.toString()}`);
+      if (reqSeq !== applicationsReqSeq.value) return; // 过期响应：这轮目录列表已被更新的请求（或换账号复位）接管
       const items = Array.isArray(data.items) ? data.items : (data.dirs ?? []);
       // issue #1213 评审返修：旧后端/旧桩只回 `{ dirs }`（没有 `items`）⇒ 那一份就是**全量**，
       // 固定成单页（`page_size = items.length`）；再按请求的 page_size 推 total_pages 会凭空
@@ -1253,13 +1253,13 @@ export const useWorkbenchStore = defineStore('workbench', () => {
           page: wantPage, pageSize: wantSize, itemCount: items.length,
         })
         : legacySinglePageMeta(items.length);
-      dirs.value = items;
-      dirsPage.value = meta.page;
-      dirsPageSize.value = meta.page_size;
-      dirsTotal.value = meta.total;
-      dirsTotalPages.value = meta.total_pages;
+      applications.value = items;
+      applicationsPage.value = meta.page;
+      applicationsPageSize.value = meta.page_size;
+      applicationsTotal.value = meta.total;
+      applicationsTotalPages.value = meta.total_pages;
     } finally {
-      if (reqSeq === dirsReqSeq.value) dirsLoading.value = false;
+      if (reqSeq === applicationsReqSeq.value) applicationsLoading.value = false;
     }
   }
 
@@ -1271,23 +1271,23 @@ export const useWorkbenchStore = defineStore('workbench', () => {
    * 不在已加载的那一页时**不回退选中**（否则翻到第 2 页按 ↻ 就把用户选中的目录换掉了）；
    * 单页（全部目录都在这一页）时保留原来的「已删就去第一个」语义。
    */
-  async function refreshDirs() {
-    await loadDirs();
-    if (dirs.value.length === 0 && dirsTotal.value === 0) {
-      dirCwd.value = null;
+  async function refreshApplications() {
+    await loadApplications();
+    if (applications.value.length === 0 && applicationsTotal.value === 0) {
+      applicationCwd.value = null;
       updateAvailability();
       sessions.value = [];
       return;
     }
-    const visibleAll = dirsTotalPages.value <= 1;
-    if (visibleAll && dirs.value.length > 0 && !dirs.value.some((d) => d.cwd === dirCwd.value)) {
-      await selectDir(dirs.value[0].cwd);
+    const visibleAll = applicationsTotalPages.value <= 1;
+    if (visibleAll && applications.value.length > 0 && !applications.value.some((d) => d.cwd === applicationCwd.value)) {
+      await selectApplication(applications.value[0].cwd);
     }
   }
 
   // issue #42 语义平移：无目录 → 禁用输入框/发送/「＋新会话」，placeholder 引导建目录或进入管理台。
   function updateAvailability() {
-    noDir.value = dirs.value.length === 0;
+    noApplication.value = applications.value.length === 0;
   }
 
   // 侧栏列表（issue #1240）：页码式（固定 page_size=10 + exclude_macro=1）。
@@ -1298,7 +1298,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     const prevPage = sessionsPage.value;
     sessionsPage.value = page; // 乐观更新：点页码立刻有反馈；失败在 catch 里回滚
     const qs = new URLSearchParams({
-      cwd: dirCwd.value!,
+      cwd: applicationCwd.value!,
       page: String(page),
       page_size: String(SESSIONS_PAGE_SIZE),
       exclude_macro: '1',
@@ -1311,9 +1311,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       if (reqSeq === projectReqSeq.value) sessionsPage.value = prevPage;
       throw e;
     }
-    if (reqSeq !== projectReqSeq.value) return; // 过期响应：dirCwd 已变，丢弃
+    if (reqSeq !== projectReqSeq.value) return; // 过期响应：applicationCwd 已变，丢弃
     // 防御性客户端过滤：后端按 cwd 过滤为准；响应带 cwd 时二次对齐（契约差异期双保险）。
-    const items = (data.items ?? []).filter((s) => !s.cwd || s.cwd === dirCwd.value);
+    const items = (data.items ?? []).filter((s) => !s.cwd || s.cwd === applicationCwd.value);
     const meta = normalizePagination(data.pagination, { page, pageSize: SESSIONS_PAGE_SIZE, itemCount: items.length });
     // 越界页夹回（口径同四视图 clampPageOf）：数据缩水后服务端回空 items + 更小 total_pages 但原样回显请求页。
     const clampTarget = clampPageOf(meta);
@@ -1335,7 +1335,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     await loadSessions(page);
   }
 
-  async function selectDir(cwd: string, opts: { loadSessions?: boolean } = {}) {
+  async function selectApplication(cwd: string, opts: { loadSessions?: boolean } = {}) {
     const shouldLoadSessions = opts.loadSessions ?? true;
     es.closeEs();
     // issue #55 A1：离开旧会话前保存输入草稿（空值则清除）；B1：切目录即无选中会话，清深链。
@@ -1344,7 +1344,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     workbenchHooks.onClearRoute?.();
     ctxSeq.value++;
     projectReqSeq.value++;
-    dirCwd.value = cwd;
+    applicationCwd.value = cwd;
     sessionId.value = null;
     sessionMessageCount.value = null; // #197：同 resetSessionView——离开会话不得残留旧计数
     sessionModel.value = null; // #1081：模型名同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
@@ -1354,17 +1354,17 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     stopCoachPoll(); // coach：关会话 / 切走 / 换账号 ⇒ 60s 轮询当场停（§8「关掉会话即停」，不许泄漏）
     es.resetStreamState();
     momentum.reset(); // issue #282：离开/切换会话不复用上一个会话的动量数字
-    clearRetryFace(); // issue #261B：离开/换开会话（selectDir / openSession / createDir / resetSessionView）⇒ 重试面重置
+    clearRetryFace(); // issue #261B：离开/换开会话（selectApplication / openSession / createApplication / resetSessionView）⇒ 重试面重置
     // issue #85：离开会话/目录切换时清空工具卡片展开记忆（toolCallExpansion）。
     clearExpandedToolCalls();
     resetDelegateSurface(); // issue #592：离开会话/换账号同样不得把上一个 run 的子 run 抽屉与面板留给下一个（会话级视图态）
     renderedIds.value = null;
     sessions.value = [];
     // 评审修复：与 resetSessionView 对齐的状态复位（旧版同时复位自动跟随/「↓ 最新」/抽屉——
-    // 这三项属视图层，由 WorkbenchView 监听 dirCwd/sessionId 变化处理）。
+    // 这三项属视图层，由 WorkbenchView 监听 applicationCwd/sessionId 变化处理）。
     streamDefaultText();
     updateAvailability();
-    if (shouldLoadSessions && dirCwd.value) await loadSessions();
+    if (shouldLoadSessions && applicationCwd.value) await loadSessions();
   }
 
   // 旧 $('stream').innerHTML = '<p class="muted">选择或新建会话</p>' 的等价：
@@ -1384,7 +1384,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionId.value = id;
     es.resetStreamState();
     momentum.reset(); // issue #282：离开/切换会话不复用上一个会话的动量数字
-    clearRetryFace(); // issue #261B：离开/换开会话（selectDir / openSession / createDir / resetSessionView）⇒ 重试面重置
+    clearRetryFace(); // issue #261B：离开/换开会话（selectApplication / openSession / createApplication / resetSessionView）⇒ 重试面重置
     // issue #85：离开会话/目录切换时清空工具卡片展开记忆（toolCallExpansion）。
     clearExpandedToolCalls();
     resetDelegateSurface(); // issue #592：离开会话/换账号同样不得把上一个 run 的子 run 抽屉与面板留给下一个（会话级视图态）
@@ -1528,7 +1528,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       // issue #84 P5：project_id 退役，改传 cwd（相对形式 ~/projects/<name>，服务端校验 + mkdir）。
       const { session } = await api<{ session: Session }>('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ cwd: dirCwd.value }),
+        body: JSON.stringify({ cwd: applicationCwd.value }),
       });
       if (ctx !== ctxSeq.value) return null;
       // issue #1240：新建会话 ⇒ 一律重取第 1 页（取消 unshift 这个「第二份真相」）：
@@ -1549,15 +1549,15 @@ export const useWorkbenchStore = defineStore('workbench', () => {
    * issue #84 P5「＋ 新建目录」：取简实现——直接以该 cwd 建会话，服务端校验 + mkdir 顺带确保目录；
    * 成功后切到该目录上下文并把新会话置顶（视图 emit select-session 打开）。返回错误文案；error=null 成功。
    */
-  async function createDir(name: string): Promise<{ error: string | null; session?: Session }> {
-    if (!DIR_NAME_RE.test(name)) {
+  async function createApplication(name: string): Promise<{ error: string | null; session?: Session }> {
+    if (!APP_NAME_RE.test(name)) {
       return { error: t('errors.dirNameInvalid') };
     }
     const cwd = `~/projects/${name}`;
     // issue #431：与 createSession 同族的守卫，但**比的是用户代次而不是 `ctxSeq`**：
-    // 本函数是当时唯一一处在 `await` 之后直接整块写目录上下文而无守卫的（`dirCwd` / `sessions` /
-    // `dirs.push` / `updateAvailability`），「A 建目录在途 → 登出 → B 秒登录 → A 的回包最后落地」
-    // 会把 B 刚加载好的上下文整块盖掉。⚠ **不能用 `ctxSeq` 做判据**：`selectDir` 与 `refreshDirs`
+    // 本函数是当时唯一一处在 `await` 之后直接整块写目录上下文而无守卫的（`applicationCwd` / `sessions` /
+    // `applications.push` / `updateAvailability`），「A 建目录在途 → 登出 → B 秒登录 → A 的回包最后落地」
+    // 会把 B 刚加载好的上下文整块盖掉。⚠ **不能用 `ctxSeq` 做判据**：`selectApplication` 与 `refreshApplications`
     // 的回退在**同一个人**身上也撞它，那样会把「新建成功」误判成作废 ⇒ 目录建了、modal 既不报错
     // 也不跳转、界面无声消失（评审实测指出）。
     const scope = scopeSeq.value;
@@ -1576,34 +1576,34 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       // ⇒ NewDirectoryModal 不会 `emit('created')` ⇒ 视图不会跳到一个已经不属于当前登录者的会话。
       return { error: null };
     }
-    // 目录上下文切换（等价 selectDir 的复位语义）：关流/存草稿/清深链/复位协议状态。
+    // 目录上下文切换（等价 selectApplication 的复位语义）：关流/存草稿/清深链/复位协议状态。
     es.closeEs();
     saveDraft();
     inputValue.value = '';
     workbenchHooks.onClearRoute?.();
     ctxSeq.value++;
     projectReqSeq.value++;
-    dirCwd.value = cwd;
+    applicationCwd.value = cwd;
     sessionId.value = null;
     sessionMessageCount.value = null; // #197：同 resetSessionView——离开会话不得残留旧计数
-    sessionModel.value = null; // #1081：模型名同属会话级状态——createDir 的目录切换复位块同口径（不得串会话残留）
+    sessionModel.value = null; // #1081：模型名同属会话级状态——createApplication 的目录切换复位块同口径（不得串会话残留）
     sessionCompaction.value = null; // #451：压缩累计同属会话级状态
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     stopCoachPoll(); // coach：关会话 / 切走 / 换账号 ⇒ 60s 轮询当场停（§8「关掉会话即停」，不许泄漏）
     es.resetStreamState();
     momentum.reset(); // issue #282：离开/切换会话不复用上一个会话的动量数字
-    clearRetryFace(); // issue #261B：离开/换开会话（selectDir / openSession / createDir / resetSessionView）⇒ 重试面重置
+    clearRetryFace(); // issue #261B：离开/换开会话（selectApplication / openSession / createApplication / resetSessionView）⇒ 重试面重置
     // issue #85：离开会话/目录切换时清空工具卡片展开记忆（toolCallExpansion）。
     clearExpandedToolCalls();
     resetDelegateSurface(); // issue #592：离开会话/换账号同样不得把上一个 run 的子 run 抽屉与面板留给下一个（会话级视图态）
     renderedIds.value = null;
     sessions.value = [];
     streamDefaultText();
-    // 目录列表兜底补齐（服务端 mkdir 后该目录必然存在于磁盘，正常路径 loadDirs 也能看到）。
-    if (!dirs.value.some((d) => d.cwd === cwd)) {
-      dirs.value.push({ name, cwd, running_count: 0, queued_count: 0 });
-      dirsTotal.value += 1; // #1213 分页：新建的目录也计入目录总数
+    // 目录列表兜底补齐（服务端 mkdir 后该目录必然存在于磁盘，正常路径 loadApplications 也能看到）。
+    if (!applications.value.some((d) => d.cwd === cwd)) {
+      applications.value.push({ name, cwd, running_count: 0, queued_count: 0 });
+      applicationsTotal.value += 1; // #1213 分页：新建的目录也计入目录总数
     }
     updateAvailability();
     // issue #1240：取消 unshift（第二份真相）——新目录的会话列表/页码/分页元数据一律重取第 1 页，
@@ -1714,15 +1714,15 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // issue #84 P5：跨目录深链——会话详情带 cwd，切到其目录（磁盘推导视图必有该目录；
     // 防御性兜底：列表缺项时合成一个，避免下拉空白）。
     const cwd = session.cwd;
-    if (cwd && cwd !== dirCwd.value) {
-      if (!dirs.value.some((d) => d.cwd === cwd)) {
-        dirs.value.push({ name: cwd.split('/').pop() ?? cwd, cwd, running_count: 0, queued_count: 0 });
-        dirsTotal.value += 1; // #1213 分页：目录总数同步 +1
+    if (cwd && cwd !== applicationCwd.value) {
+      if (!applications.value.some((d) => d.cwd === cwd)) {
+        applications.value.push({ name: cwd.split('/').pop() ?? cwd, cwd, running_count: 0, queued_count: 0 });
+        applicationsTotal.value += 1; // #1213 分页：目录总数同步 +1
       }
-      await selectDir(cwd);
+      await selectApplication(cwd);
     }
     await openSession(sid);
-    // 评审修复：selectDir 会清路由（旧版抹 hash），这里把深链写回（replace 无害 no-op）。
+    // 评审修复：selectApplication 会清路由（旧版抹 hash），这里把深链写回（replace 无害 no-op）。
     workbenchHooks.onDeepLinkRestored?.(sid);
   }
 
@@ -1752,7 +1752,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     olderEventsCursor.value = null;
     es.resetStreamState();
     momentum.reset(); // issue #282：离开/切换会话不复用上一个会话的动量数字
-    clearRetryFace(); // issue #261B：离开/换开会话（selectDir / openSession / createDir / resetSessionView）⇒ 重试面重置
+    clearRetryFace(); // issue #261B：离开/换开会话（selectApplication / openSession / createApplication / resetSessionView）⇒ 重试面重置
     // issue #85：离开会话/目录切换时清空工具卡片展开记忆（toolCallExpansion）。
     clearExpandedToolCalls();
     resetDelegateSurface(); // issue #592：离开会话/换账号同样不得把上一个 run 的子 run 抽屉与面板留给下一个（会话级视图态）
@@ -1782,8 +1782,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     ctxSeq.value++;
     projectReqSeq.value++;
     sessionReqSeq.value++;
-    dirsReqSeq.value++;
-    scopeSeq.value++; // issue #431：换人的信号（createDir 的迟到守卫只认这一个）
+    applicationsReqSeq.value++;
+    scopeSeq.value++; // issue #431：换人的信号（createApplication 的迟到守卫只认这一个）
     runStateCheckSeq++;
     // ② SSE 与协议态（`resetStreamState` 内含 `closeEs()`：连接本身必须断，否则带着上一账号的
     //    会话继续收帧、继续往已清空的消息流里推条目）。
@@ -1796,14 +1796,14 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     olderLoading.value = false;
     foldedOriginals.value = {};
     // ④ 目录与会话列表
-    dirs.value = [];
+    applications.value = [];
     // issue #1213 分页切片 3：分页/游标状态一并复位（不得把上一账号的页码与游标带给新账号）
-    dirsPage.value = 1;
-    dirsPageSize.value = DIRS_PAGE_SIZE_DEFAULT;
-    dirsTotal.value = 0;
-    dirsTotalPages.value = 0;
-    dirsLoading.value = false;
-    dirCwd.value = null;
+    applicationsPage.value = 1;
+    applicationsPageSize.value = APPLICATIONS_PAGE_SIZE_DEFAULT;
+    applicationsTotal.value = 0;
+    applicationsTotalPages.value = 0;
+    applicationsLoading.value = false;
+    applicationCwd.value = null;
     sessions.value = [];
     sessionsPage.value = 1;
     sessionsTotal.value = 0;
@@ -1815,7 +1815,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     stopCoachPoll(); // coach：关会话 / 切走 / 换账号 ⇒ 60s 轮询当场停（§8「关掉会话即停」，不许泄漏）
-    updateAvailability(); // 目录已清 ⇒ noDir=true；新账号挂载后由 initWorkspace 重算
+    updateAvailability(); // 目录已清 ⇒ noApplication=true；新账号挂载后由 initWorkspace 重算
     // ⑤ 输入面：草稿是「上一个账号打了一半的话」，绝不能出现在新账号的输入框里
     //    （`drafts` 按 sessionId 键，同 id 理论上不会撞，但整个 Map 必须跟着人走）。
     drafts.clear();
@@ -1880,7 +1880,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // issue #84 P5 真机验收修正：选了目录但未打开会话时，首条发送自动建会话（原实现 !sid 静默返回，
     // 用户「选目录→打字→发送」没有任何反馈）。目录未选中（空 projects）才保持 no-op。
     if (!sessionId.value) {
-      if (!dirCwd.value) return;
+      if (!applicationCwd.value) return;
       const created = await createSession();
       if (!created) return; // 建会话失败已 alert，输入内容保留
       // createSession 只建不开（开=视图层路由职责）；发送链路里必须显式打开，
@@ -2046,8 +2046,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     const content = inputValue.value.trim();
     if (!content) return;
     // 目录守卫与 send() 逐字同口径：**只有「还没有会话」时才要求先选目录**（已有会话就带着它发）。
-    // 写成 `!dirCwd` 一律拦，会让「刷新后 dirCwd 还没恢复但会话已知」这种正常状态下的队列按键变哑。
-    if (!sessionId.value && (!dirCwd.value || noDir.value)) return;
+    // 写成 `!applicationCwd` 一律拦，会让「刷新后 applicationCwd 还没恢复但会话已知」这种正常状态下的队列按键变哑。
+    if (!sessionId.value && (!applicationCwd.value || noApplication.value)) return;
     const ctx = ctxSeq.value;
     // 没有会话时先建再发（与 send() 同一条前置语义，不能只在新会话首条上支持队列）
     let targetSid = sessionId.value;
@@ -2214,9 +2214,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   return {
     // state
-    dirs, dirCwd, sessions, sessionId, noDir,
+    applications, applicationCwd, sessions, sessionId, noApplication,
     // issue #1213 分页切片 3：目录分页 + 事件 #1240：侧栏会话页码式分页状态
-    dirsPage, dirsPageSize, dirsTotal, dirsTotalPages, dirsLoading,
+    applicationsPage, applicationsPageSize, applicationsTotal, applicationsTotalPages, applicationsLoading,
     sessionsPage, sessionsTotal, sessionsTotalPages, SESSIONS_PAGE_SIZE,
     setSessionsPage,
     // issue #428：`sessionMessageCount` 原本只内部用（#197 消息数口径），导出只为给换账号复位钉用例
@@ -2227,14 +2227,14 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // issue #428：换账号复位的两个入口（`ownedBy` 不外露：它是实现细节，不是界面状态）
     claimOwnership, resetForUserSwitch,
     // computed
-    currentDir, running, sendDisabled, inputPlaceholder, newSessDisabled,
+    currentApplication, running, sendDisabled, inputPlaceholder, newSessDisabled,
     // issue #370：输入队列（状态 + 计数 + 暂停原因）
     queuedInputs, queuedCount, queueBlocked, queueSubmitting,
     // helpers
     sessMeta,
     // actions
-    initWorkspace, updateAvailability, loadDirs, refreshDirs, loadSessions, selectDir, openSession,
-    createSession, createDir, resolveRouteSession, resetSessionView, renameSession, aiRenameSession,
+    initWorkspace, updateAvailability, loadApplications, refreshApplications, loadSessions, selectApplication, openSession,
+    createSession, createApplication, resolveRouteSession, resetSessionView, renameSession, aiRenameSession,
     // issue #488：隐藏会话（DELETE /api/sessions/:id ⇒ 归档；成功原地摘项，当前会话则复位详情区）
     hideSession,
     saveDraft, addMessage, addPartialOutput, addRunTermination, send, stop, refreshSession,

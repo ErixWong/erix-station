@@ -9,7 +9,7 @@ export const AUTO_FOLLOW_GAP = 80;
 // 自建目录的自由命名权；前端表单此前比后端更严、把 `_` 误拒。
 // ⚠ 该正则**只服务「＋ 新建目录」表单**，与预览 hostname 无关（P5 起 hostname = <工位名>-p-<端口>.<伞域>，
 // 项目/目录名不进域名，见迁移 0008 与 docs/design/directory-as-project.md §3）。
-export const DIR_NAME_RE = /^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$/;
+export const APP_NAME_RE = /^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$/;
 
 // issue #107：会话标题长度上限——与后端 sessions.updateSession 的校验口径一致（>200 → 400）。
 // 前端超长时先截断再提交（不把 400 抛给用户）；`maxlength` 输入框同样按此值限长。

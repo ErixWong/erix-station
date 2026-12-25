@@ -4,61 +4,61 @@
 // 末项「＋ 新建目录」选中即弹 NewDirectoryModal；↻ 一次双刷（/api/dirs + 目录树）。
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useWorkbenchStore, type DirInfo } from '../stores/workbench';
+import { useWorkbenchStore, type ApplicationInfo } from '../stores/workbench';
 
-// issue #1240：目录下拉一次取全（页长真值在 store，见 DIRS_PAGE_SIZE_DEFAULT / 服务端回显），不再挂目录分页条。
+// issue #1240：目录下拉一次取全（页长真值在 store，见 APPLICATIONS_PAGE_SIZE_DEFAULT / 服务端回显），不再挂目录分页条。
 
 // issue #101 P2：用户可见文案走 i18n（sidebar.* / common.*）。
 const { t } = useI18n();
 const store = useWorkbenchStore();
 const emit = defineEmits<{
   (e: 'refresh'): void;
-  (e: 'new-dir'): void;
+  (e: 'new-application'): void;
 }>();
 
 /** 运行态徽标数：跨目录活跃感知的唯一入口（设计文档 §4）。 */
-function badge(d: DirInfo): number {
+function badge(d: ApplicationInfo): number {
   return (d.running_count ?? 0) + (d.queued_count ?? 0);
 }
 
-// issue #1240：目录下拉一次取全（页长真值在 store，见 DIRS_PAGE_SIZE_DEFAULT / 服务端回显），不再翻页。
+// issue #1240：目录下拉一次取全（页长真值在 store，见 APPLICATIONS_PAGE_SIZE_DEFAULT / 服务端回显），不再翻页。
 // 「选中的目录即使不在这一批里也要保持选中/可见」：见过的目录项按 cwd 缓存，选中项不在返回的这批里时
 // 也把它并到选项最前面（否则 select 的 value 会变成一个不存在的 option）；单页取全后只有目录数超过页长时才可能触发。
-const known = ref(new Map<string, DirInfo>());
-watch(() => store.dirs, (list) => {
+const known = ref(new Map<string, ApplicationInfo>());
+watch(() => store.applications, (list) => {
   if (!list || list.length === 0) return;
   const next = new Map(known.value);
   for (const d of list) next.set(d.cwd, d);
   known.value = next;
 }, { immediate: true });
 
-const selectedDir = computed<DirInfo | null>(() => {
-  const cwd = store.dirCwd;
+const selectedApplication = computed<ApplicationInfo | null>(() => {
+  const cwd = store.applicationCwd;
   if (!cwd) return null;
-  return store.dirs.find((d) => d.cwd === cwd) ?? known.value.get(cwd) ?? {
+  return store.applications.find((d) => d.cwd === cwd) ?? known.value.get(cwd) ?? {
     name: cwd.split('/').pop() ?? cwd, cwd, running_count: 0, queued_count: 0,
   };
 });
 
 /** 选项列表 = store 取回的一批目录；选中项不在这批里时把它并到最前（保持选中/可见）。 */
-const options = computed<DirInfo[]>(() => {
-  const sel = selectedDir.value;
-  if (!sel) return store.dirs;
-  return store.dirs.some((d) => d.cwd === sel.cwd) ? store.dirs : [sel, ...store.dirs];
+const options = computed<ApplicationInfo[]>(() => {
+  const sel = selectedApplication.value;
+  if (!sel) return store.applications;
+  return store.applications.some((d) => d.cwd === sel.cwd) ? store.applications : [sel, ...store.applications];
 });
 
-/** issue #1240：目录总数超过服务端实际生效的页长时下拉旁给一行提示（不做目录翻页；阈值真值 = store.dirsPageSize）。 */
-const showOverflowHint = computed(() => store.dirsTotal > store.dirsPageSize);
+/** issue #1240：目录总数超过服务端实际生效的页长时下拉旁给一行提示（不做目录翻页；阈值真值 = store.applicationsPageSize）。 */
+const showOverflowHint = computed(() => store.applicationsTotal > store.applicationsPageSize);
 
 function onChange(e: Event) {
   const el = e.target as HTMLSelectElement;
   const v = el.value;
   if (v === '__new__') {
-    el.value = store.dirCwd ?? ''; // 下拉弹回当前选中，modal 由 SidebarPanel 挂载
-    emit('new-dir');
+    el.value = store.applicationCwd ?? ''; // 下拉弹回当前选中，modal 由 SidebarPanel 挂载
+    emit('new-application');
     return;
   }
-  if (v && v !== store.dirCwd) store.selectDir(v);
+  if (v && v !== store.applicationCwd) store.selectApplication(v);
 }
 </script>
 
@@ -70,10 +70,10 @@ function onChange(e: Event) {
     <select
       id="dirSel"
       class="h-8 min-w-0 flex-1 rounded-[7px] border border-black/20 bg-white px-2 text-[12px]"
-      :value="store.dirCwd ?? ''"
+      :value="store.applicationCwd ?? ''"
       @change="onChange"
     >
-      <option v-if="store.dirs.length === 0" value="">{{ t('common.noDir') }}</option>
+      <option v-if="store.applications.length === 0" value="">{{ t('common.noDir') }}</option>
       <option v-for="d in options" :key="d.cwd" :value="d.cwd">
         {{ d.name }}<template v-if="badge(d) > 0"> ●{{ badge(d) }}</template>
       </option>
@@ -84,7 +84,7 @@ function onChange(e: Event) {
            （portal/src/sessions.js:214-222，portal/test/sessions-cwd.test.js:99 钉着）。 -->
       <option value="__new__">{{ t('sidebar.newDirOption') }}</option>
     </select>
-    <!-- ↻ 单按钮双刷：store.refreshDirs()（/api/dirs）+ DirectoryTree.reload()（目录树），SidebarPanel 组装 -->
+    <!-- ↻ 单按钮双刷：store.refreshApplications()（/api/dirs）+ DirectoryTree.reload()（目录树），SidebarPanel 组装 -->
     <button
       type="button"
       :title="t('sidebar.refreshTitle')"
@@ -97,6 +97,6 @@ function onChange(e: Event) {
     v-if="showOverflowHint"
     data-test="dirs-overflow-hint"
     class="text-[11px] leading-[1.4] text-black/50"
-  >{{ t('sidebar.dirsOverflowHint', { total: store.dirsTotal }) }}</p>
+  >{{ t('sidebar.dirsOverflowHint', { total: store.applicationsTotal }) }}</p>
   </div>
 </template>

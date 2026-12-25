@@ -476,7 +476,7 @@ function entryKey(en: StreamEntry, i: number): string {
          不进 .syserr；后端没有这个键时整段不渲染（v-if 已在 computed 里收口）。 -->
     <span v-if="compactionText !== ''" class="session-compaction-stats block" :title="compactionTitle">{{ compactionText }}</span>
   </p>
-  <!-- 空态：旧版「选择或新建会话」默认文案（issue #332：曾按 `noDir && isPlatformAdmin` 分叉去
+  <!-- 空态：旧版「选择或新建会话」默认文案（issue #332：曾按 `noApplication && isPlatformAdmin` 分叉去
        引导「进管理台」，入口拦截后该形状不可达 ⇒ 分支已删，只剩这一条） -->
   <div v-if="store.entries.length === 0">
     <p class="muted">{{ t('stream.chooseOrNewSession') }}</p>

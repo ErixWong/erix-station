@@ -3454,7 +3454,7 @@ async function handleAdminApi(req, res, ctx, url) {
   if (adminFdeDirsMatch) {
     const fdeName = decodeAdminFdeName(adminFdeDirsMatch[1]);
     requireAdminReadMethod(req);
-    const data = await seatContent.listFdeDirs({
+    const data = await seatContent.listFdeApplications({
       pool: ctx.pool, ctx, fdeName, actorId: session.user.id,
       query: url.searchParams, log: ctx.log,
     });
@@ -7192,7 +7192,7 @@ async function handleChangeMyPassword(req, res, ctx) {
 async function handleListDirs(req, res, ctx, url) {
   const session = await requireSession(req, ctx);
   // issue #1213 分页切片 3：页码式分页（`?page=&page_size=`），响应 `{ items, pagination }`。
-  return sendJson(res, 200, await dirs.listDirs(ctx.pool, {
+  return sendJson(res, 200, await dirs.listApplications(ctx.pool, {
     userId: session.user.id,
     userSpaceRoot: ctx.config.userSpaceRoot,
     fdeName: session.user.fde_name,

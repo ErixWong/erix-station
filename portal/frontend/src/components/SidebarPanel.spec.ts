@@ -18,7 +18,7 @@ import DirectoryTree from './DirectoryTree.vue';
 import { createAppRouter } from '../router';
 import { useAuthStore } from '../stores/auth';
 import { useWorkbenchStore } from '../stores/workbench';
-import type { DirInfo, Session } from '../stores/workbench';
+import type { ApplicationInfo, Session } from '../stores/workbench';
 import { i18n, setLocale } from '../i18n';
 
 // issue #488：本文件新增的「隐藏」用例统一自动卸载（AGENTS §4 / #473：不留残留 wrapper）。
@@ -34,7 +34,7 @@ beforeEach(() => {
 });
 
 async function mountPanel(
-  opts: { dirs?: DirInfo[]; sessions?: Session[]; noDir?: boolean; adminUser?: boolean; attachTo?: boolean } = {},
+  opts: { applications?: ApplicationInfo[]; sessions?: Session[]; noApplication?: boolean; adminUser?: boolean; attachTo?: boolean } = {},
   attrs: Record<string, unknown> = {},
 ) {
   const router = await setupPanel(opts);
@@ -51,13 +51,13 @@ async function mountPanel(
 
 /** 侧栏用例的 fixtures（目录/会话直填 store + auth 探测定死 + memory 路由）；挂载方式由调用方决定。 */
 async function setupPanel(
-  opts: { dirs?: DirInfo[]; sessions?: Session[]; noDir?: boolean; adminUser?: boolean } = {},
+  opts: { applications?: ApplicationInfo[]; sessions?: Session[]; noApplication?: boolean; adminUser?: boolean } = {},
 ) {
   const store = useWorkbenchStore();
-  store.dirs = opts.dirs ?? [];
-  store.dirCwd = opts.dirs?.[0]?.cwd ?? null;
+  store.applications = opts.applications ?? [];
+  store.applicationCwd = opts.applications?.[0]?.cwd ?? null;
   store.sessions = opts.sessions ?? [];
-  store.noDir = opts.noDir ?? false;
+  store.noApplication = opts.noApplication ?? false;
   // 管理员身份在本组件已不再改变渲染（用户面「管理台」入口已拆除，fix-261126-03），夹具仍留第 ② 类人以免形状漂移。
   const auth = useAuthStore();
   auth.user = opts.adminUser
@@ -79,7 +79,7 @@ async function setupPanel(
  * 侧栏的事件契约（`SidebarPanel.vue:49` / `:578`）未动。
  */
 async function mountPanelInHost(
-  opts: { dirs?: DirInfo[]; sessions?: Session[]; noDir?: boolean; adminUser?: boolean } = {},
+  opts: { applications?: ApplicationInfo[]; sessions?: Session[]; noApplication?: boolean; adminUser?: boolean } = {},
 ) {
   const router = await setupPanel(opts);
   const seen = reactive({ filesChanged: 0 });
@@ -117,7 +117,7 @@ function paneEls(wrapper: Awaited<ReturnType<typeof mountPanel>>) {
 describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () => {
   it('根元素为 flex-col 容器：h-full + min-h-0，三段按 固定头→列表→底部栈 顺序排列', async () => {
     const wrapper = await mountPanel({
-      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
     });
     const { root, kids, list, stack, tree } = paneEls(wrapper);
     expect(root.classList).toContain('flex');
@@ -136,7 +136,7 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
 
   it('固定头 shrink-0：含目录下拉（DirSelect）与「＋ 新会话」按钮', async () => {
     const wrapper = await mountPanel({
-      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
     });
     const { head } = paneEls(wrapper);
     expect(head.classList).toContain('shrink-0');
@@ -147,7 +147,7 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
 
   it('会话列表段：flex-1 + min-h-0 + overflow-y-auto，独立内部滚动', async () => {
     const wrapper = await mountPanel({
-      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
       sessions: [{ id: '1', title: 's1' }, { id: '2', title: 's2' }],
     });
     const { list } = paneEls(wrapper);
@@ -160,14 +160,14 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
 
   it('空态文案随列表段：「先创建应用」/「暂无会话」都在滚动段内', async () => {
     // 无目录普通用户：「先创建应用」
-    const w1 = await mountPanel({ noDir: true });
+    const w1 = await mountPanel({ noApplication: true });
     const { list: l1, head: h1 } = paneEls(w1);
     expect(l1.textContent).toContain('先创建应用');
     expect(h1.textContent).not.toContain('先创建应用');
 
     // issue #332：原本这里还钉「无目录的平台管理员 ⇒ 管理台提示 + 进入管理台链接」。
     // 入口拦截后他到不了工作台 ⇒ 分支与文案一起删；这里改钉「有工位的人（含第 ② 类人 admin）只看到建目录引导」。
-    const w2 = await mountPanel({ noDir: true, adminUser: true });
+    const w2 = await mountPanel({ noApplication: true, adminUser: true });
     const { list: l2 } = paneEls(w2);
     expect(l2.textContent).toContain('先创建应用');
     expect(l2.textContent).not.toContain('请到管理台');
@@ -175,7 +175,7 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
 
     // 有目录无会话：「暂无会话」
     const w3 = await mountPanel({
-      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
     });
     expect(paneEls(w3).list.textContent).toContain('暂无会话');
   });
@@ -184,7 +184,7 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
     // 回归：宏会话已从用户面撤下，但 store.sessions 仍含它们。
     // 空态判定与列表必须共用同一份过滤后的集合，否则「全是宏会话」时空态与行会双双缺席。
     const wrapper = await mountPanel({
-      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
       sessions: [
         { id: 'm1', title: '宏会话1', origin: 'macro:t1' },
         { id: 'm2', title: '宏会话2', origin: 'macro:t2' },
@@ -196,7 +196,7 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
 
   it('文件树面板在底部栈末位：末子元素 + shrink-0（透传合并到 DirectoryTree 根元素）', async () => {
     const wrapper = await mountPanel({
-      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
       sessions: Array.from({ length: 15 }, (_, i) => ({ id: String(i), title: `s${i}` })), // 15 条也不改变结构
     });
     const { stack, tree } = paneEls(wrapper);
@@ -210,7 +210,7 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
   // 树与端口面板都不再自带 max-h/overflow（否则三层嵌套滚动会抢滚轮）。
   it('底部栈是唯一的底部滚动容器：max-h-[50vh] + overflow-y-auto；树自己那层 max-h-[40vh] 已撤', async () => {
     const wrapper = await mountPanel({
-      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
     });
     const { stack, tree } = paneEls(wrapper);
     expect(stack.classList).toContain('max-h-[50vh]'); // 高度预算（50vh）
@@ -227,7 +227,7 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
   it('会话点击语义保持：emit select-session（session id）', async () => {
     const onSelectSession = vi.fn();
     const wrapper = await mountPanel({
-      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
       sessions: [{ id: '42', title: '目标会话' }],
     }, { onSelectSession });
     const { list } = paneEls(wrapper);
@@ -245,13 +245,13 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
 //   标题 12px（选中 500）/ 副行 11px、空态 11px、侧栏头控件 32px/7px/12px。
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
-  const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
   /** 列表段内的会话行（扁平行；data-session-row 为呈现层测试钩子）。 */
   const rows = (wrapper: Awaited<ReturnType<typeof mountPanel>>) =>
     Array.from(paneEls(wrapper).list.querySelectorAll<HTMLElement>('[data-session-row]'));
 
   it('会话行为扁平行：无卡片边框/圆角/行间距，54px 最小行高 + 左 14 右 8 内边距', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '1', title: 's1' }, { id: '2', title: 's2' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '1', title: 's1' }, { id: '2', title: 's2' }] });
     const [r1, r2] = rows(wrapper);
     expect(rows(wrapper)).toHaveLength(2);
     for (const r of [r1, r2]) {
@@ -266,7 +266,7 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
   });
 
   it('选中态 = 左 2px brand 竖条 + 浅绿底；非选中 = 透明竖条 + hover 浅灰底', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '1', title: 's1' }, { id: '2', title: 's2' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '1', title: 's1' }, { id: '2', title: 's2' }] });
     useWorkbenchStore().sessionId = '2';
     await flushPromises();
     const [r1, r2] = rows(wrapper);
@@ -279,7 +279,7 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
   });
 
   it('字号体系：标题 12px（选中 font-medium）/ 副行 11px text-dim marginTop 2', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '1', title: 's1' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '1', title: 's1' }] });
     const store = useWorkbenchStore();
     store.sessionId = '1';
     await flushPromises();
@@ -295,25 +295,25 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
   });
 
   it('空态文案 11px（「暂无会话」/「先创建应用」/平台管理员提示）', async () => {
-    const w1 = await mountPanel({ dirs: DIR });
+    const w1 = await mountPanel({ applications: APPLICATION });
     const p = paneEls(w1).list.querySelector('p')!;
     expect(p.textContent).toBe('暂无会话');
     expect(p.classList).toContain('text-[11px]');
 
-    const w2 = await mountPanel({ noDir: true });
+    const w2 = await mountPanel({ noApplication: true });
     const p2 = paneEls(w2).list.querySelector('p')!;
     expect(p2.textContent).toBe('先创建应用');
     expect(p2.classList).toContain('text-[11px]');
 
     // issue #332：第 ② 类人（admin 且有工位）的空态与普通 FDE 同一条文案，字号同 11px。
-    const w3 = await mountPanel({ noDir: true, adminUser: true });
+    const w3 = await mountPanel({ noApplication: true, adminUser: true });
     const p3 = paneEls(w3).list.querySelector('p')!;
     expect(p3.textContent).toBe('先创建应用');
     expect(p3.classList).toContain('text-[11px]');
   });
 
   it('重命名输入收敛：12px / 30px 高 / 5px 圆角 / brand 边框（铅笔按钮仍 hover 浮现）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const btn = wrapper.get('button[aria-label="重命名"]');
     expect(btn.classes()).toContain('opacity-0'); // 默认隐藏
     expect(btn.classes()).toContain('group-hover:opacity-100'); // hover 浮现（交互不变）
@@ -329,7 +329,7 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
   });
 
   it('侧栏头控件统一 32px 高 / 7px 圆角 / 12px 字号（新会话、🔍、目录下拉、↻）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, adminUser: true });
+    const wrapper = await mountPanel({ applications: APPLICATION, adminUser: true });
     const { head } = paneEls(wrapper);
     const ctrl = (sel: string) => head.querySelector<HTMLElement>(sel)!;
     const newSess = Array.from(head.querySelectorAll('button')).find((b) => b.textContent?.includes('＋ 新会话'))!;
@@ -349,17 +349,17 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
 // issue #94（评审裁决瘦身版）：会话浏览入口——固定头 🔍（title「浏览会话（Ctrl/⌘+K）」）
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · issue #94 会话浏览入口', () => {
-  const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
   it('固定头 🔍 恒可见，title 为「浏览会话（Ctrl/⌘+K）」；有目录时 scope=cwd、无目录时 scope=all', async () => {
-    const w1 = await mountPanel({ dirs: DIR });
+    const w1 = await mountPanel({ applications: APPLICATION });
     const btn1 = w1.find('button[aria-label="浏览会话"]');
     expect(btn1.exists()).toBe(true);
     expect(btn1.attributes('title')).toBe('浏览会话（Ctrl/⌘+K）');
     await btn1.trigger('click');
     expect(w1.findComponent(SessionPickerModal).props('scope')).toBe('cwd');
 
-    const w2 = await mountPanel({ noDir: true });
+    const w2 = await mountPanel({ noApplication: true });
     const btn2 = w2.find('button[aria-label="浏览会话"]');
     expect(btn2.exists()).toBe(true); // 无目录也恒可见
     await btn2.trigger('click');
@@ -367,7 +367,7 @@ describe('SidebarPanel · issue #94 会话浏览入口', () => {
   });
 
   it('无「查看全部会话」入口与「当前会话」置顶卡（评审裁决：已拆除）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '1', title: 's1' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '1', title: 's1' }] });
     expect(wrapper.text()).not.toContain('查看全部会话');
     expect(wrapper.text()).not.toContain('显示最近 20 个');
     expect(wrapper.find('[data-testid="pinned-current"]').exists()).toBe(false);
@@ -383,10 +383,10 @@ describe('SidebarPanel · issue #94 会话浏览入口', () => {
 // issue #101 P2：侧栏用户可见文案走 i18n（zh-CN 基线逐字不变，切 en 即时生效）
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · i18n（issue #101 P2）', () => {
-  const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
   it('zh-CN 基线：＋ 新会话 / 暂无会话 / 浏览会话入口 / 新建应用 modal 文案', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [] });
     expect(wrapper.text()).toContain('＋ 新会话');
     expect(wrapper.text()).toContain('暂无会话');
     expect(wrapper.get('button[aria-label="浏览会话"]').attributes('title')).toBe('浏览会话（Ctrl/⌘+K）');
@@ -405,14 +405,14 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
   it('zh-CN 基线：管理员（第 ② 类人：有工位）空态只剩建目录引导', async () => {
     // issue #332：「平台管理员：请到管理台…」+「进入管理台」两句随入口拦截删除（不可达）；
     // 用户面的「管理台」入口已整体拆除（fix-261126-03）。
-    const wrapper = await mountPanel({ noDir: true, adminUser: true });
+    const wrapper = await mountPanel({ noApplication: true, adminUser: true });
     const { list } = paneEls(wrapper);
     expect(list.textContent).not.toContain('请到管理台');
     expect(wrapper.find('[data-test="admin-console-link"]').exists()).toBe(false);
   });
 
   it('切 English：侧栏（含 DirSelect 子组件）文案即时变英文', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [] });
     setLocale('en');
     await flushPromises();
     expect(wrapper.text()).toContain('＋ New session');
@@ -434,7 +434,7 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
   it('切 English：被删掉的两句指路文案与管理台入口不会以任何形态回潮', async () => {
     // issue #332：zh / en 两侧的 `common.platformAdminHint`、`common.goToAdmin` 必须**成对消失**
     // （键集对齐另有 localeParity.spec 兜底，这里钉渲染结果）。
-    const wrapper = await mountPanel({ noDir: true, adminUser: true });
+    const wrapper = await mountPanel({ noApplication: true, adminUser: true });
     setLocale('en');
     await flushPromises();
     expect(wrapper.text()).toContain('Create an application first');
@@ -450,7 +450,7 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
 // 后端 PATCH /api/sessions/:id 已就绪（本 issue 零接口改动，只补一条 SSE）；本套件桩掉 fetch。
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · 会话重命名（issue #107）', () => {
-  const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
   /** 替换 fetch 桩：记录全部请求（url/method/body），统一返回给定结果。 */
   function stubRenameFetch(result: { status: number; body: unknown }) {
@@ -472,7 +472,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
   it('hover 出现铅笔按钮（title/aria-label「重命名」）；点击原地开 input（autofocus + 全选），不误触选中会话', async () => {
     const onSelectSession = vi.fn();
     const wrapper = await mountPanel(
-      { dirs: DIR, sessions: [{ id: '7', title: '旧名' }], attachTo: true },
+      { applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }], attachTo: true },
       { onSelectSession },
     );
     try {
@@ -513,7 +513,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
   });
 
   it('Enter 提交：PATCH /api/sessions/<id> {title}（trim），成功后 store 原地更新 title/title_source 并退出编辑态', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名', title_source: 'auto' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名', title_source: 'auto' }] });
     const store = useWorkbenchStore();
     const calls = stubRenameFetch({ status: 200, body: { session: { id: '7', title: '新名', title_source: 'manual' } } });
     try {
@@ -534,7 +534,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
   });
 
   it('blur 提交：失焦即提交（与 Enter 同语义）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const store = useWorkbenchStore();
     const calls = stubRenameFetch({ status: 200, body: { session: { id: '7', title: '失焦改名', title_source: 'manual' } } });
     try {
@@ -553,7 +553,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
   });
 
   it('Esc 取消：不发请求、标题不变、退出编辑态', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const store = useWorkbenchStore();
     const calls = stubRenameFetch({ status: 200, body: { session: { id: '7', title: '新名' } } });
     try {
@@ -574,7 +574,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
 
   it('空串/纯空白：前端拦截不提交（空串落 manual 会永久关掉自动命名），静默回退旧标题', async () => {
     for (const blank of ['', '   ', '\t\n ']) {
-      const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+      const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
       const store = useWorkbenchStore();
       const calls = stubRenameFetch({ status: 200, body: { session: { id: '7', title: '新名', title_source: 'manual' } } });
       try {
@@ -596,7 +596,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
   });
 
   it('超 200 字符：前端截断到 200 再提交（与后端校验口径一致，不把 400 抛给用户）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const store = useWorkbenchStore();
     const calls = stubRenameFetch({ status: 200, body: { session: { id: '7', title: '长'.repeat(200), title_source: 'manual' } } });
     try {
@@ -614,7 +614,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
   });
 
   it('PATCH 失败（401）：原地回退旧标题 + 卡片内轻提示（.syserr role=alert）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const store = useWorkbenchStore();
     stubRenameFetch({ status: 401, body: { error: { code: 'unauthorized', message: '未登录' } } });
     try {
@@ -641,7 +641,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
   });
 
   it('i18n：切 English 后铅笔按钮的 title/aria-label 与输入占位符变英文', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: 'old name' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: 'old name' }] });
     try {
       setLocale('en');
       await flushPromises();
@@ -661,7 +661,7 @@ describe('SidebarPanel · 会话重命名（issue #107）', () => {
 //   失败 .syserr 行内提示（沿用 #107 模式）；编辑态下两按钮都隐藏；@click.stop 不误触选中。
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · AI 改名（issue #114）', () => {
-  const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
   /** 替换 fetch 桩：记录请求（url/method/body）；传函数则用其返回值（做挂起/延迟用）。 */
   function stubAiFetch(result: { status: number; body: unknown } | (() => Promise<Response>)) {
@@ -682,7 +682,7 @@ describe('SidebarPanel · AI 改名（issue #114）', () => {
   }
 
   it('铅笔旁同款浮现方块按钮：24px / 5px 圆角 / 细边框 / stroke 魔棒 SVG，默认隐藏 hover 浮现', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const btn = wrapper.get('button[aria-label="AI 改名"]');
     expect(btn.attributes('title')).toBe('AI 改名');
     // issue #488：三颗浮现按钮的几何必须同规格（宽度是硬约束，工单 §五.1）
@@ -705,7 +705,7 @@ describe('SidebarPanel · AI 改名（issue #114）', () => {
   });
 
   it('点击 → 行内 loading（禁用 + 转圈 + title 换「AI 命名中…」）→ 成功后原地更新 store 标题', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名', title_source: 'auto' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名', title_source: 'auto' }] });
     const store = useWorkbenchStore();
     let release!: (r: Response) => void;
     const calls = stubAiFetch(() => new Promise<Response>((res) => { release = res; }));
@@ -737,7 +737,7 @@ describe('SidebarPanel · AI 改名（issue #114）', () => {
   });
 
   it('失败（409 未配置 LLM）→ 标题不变 + 卡片内 .syserr 行内提示；再次点击清掉旧提示', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const store = useWorkbenchStore();
     stubAiFetch({ status: 409, body: { error: { code: 'llm_not_configured', message: '未配置可用的 LLM 上游' } } });
     try {
@@ -758,7 +758,7 @@ describe('SidebarPanel · AI 改名（issue #114）', () => {
   it('失败（502 上游失败）→ 同样行内提示，且不误触「选中会话」', async () => {
     const onSelectSession = vi.fn();
     const wrapper = await mountPanel(
-      { dirs: DIR, sessions: [{ id: '7', title: '旧名' }] },
+      { applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] },
       { onSelectSession },
     );
     stubAiFetch({ status: 502, body: { error: { code: 'llm_upstream_failed', message: 'LLM 调用失败：上游返回 HTTP 401' } } });
@@ -773,7 +773,7 @@ describe('SidebarPanel · AI 改名（issue #114）', () => {
   });
 
   it('编辑态下三个按钮都隐藏（铅笔 + AI 改名 + 隐藏 互斥）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     try {
       expect(wrapper.find('button[aria-label="AI 改名"]').exists()).toBe(true);
       expect(wrapper.find('button[aria-label="隐藏"]').exists()).toBe(true);
@@ -788,7 +788,7 @@ describe('SidebarPanel · AI 改名（issue #114）', () => {
   });
 
   it('i18n：切 English 后按钮 title/aria-label 与 loading 文案变英文', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: 'old name' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: 'old name' }] });
     let release!: (r: Response) => void;
     stubAiFetch(() => new Promise<Response>((res) => { release = res; }));
     try {
@@ -816,14 +816,14 @@ describe('SidebarPanel · AI 改名（issue #114）', () => {
 // message_count 缺失或 0 → 不显示（无「0 条」、无占位，副行恒等于 sessMeta）。
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · 会话消息数（issue #197）', () => {
-  const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
   /** 第 i 个会话行的副行元素（11px 灰字 meta 行）。 */
   const metaOf = (wrapper: Awaited<ReturnType<typeof mountPanel>>, i = 0) =>
     Array.from(paneEls(wrapper).list.querySelectorAll<HTMLElement>('[data-session-row]'))[i]
       .querySelector('div[class~="mt-0.5"]')!;
 
   it('message_count > 0 → 副行追加「 · N 条消息」（i18n 中文，复用副行灰字样式）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '1', title: 's1', message_count: 42 }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '1', title: 's1', message_count: 42 }] });
     const store = useWorkbenchStore();
     const meta = metaOf(wrapper);
     expect(meta.textContent).toBe(`${store.sessMeta(store.sessions[0])} · 42 条消息`);
@@ -833,7 +833,7 @@ describe('SidebarPanel · 会话消息数（issue #197）', () => {
 
   it('message_count 缺失 / 0 → 不显示（无「0 条」无占位；副行逐字等于 sessMeta）', async () => {
     const wrapper = await mountPanel({
-      dirs: DIR,
+      applications: APPLICATION,
       sessions: [{ id: '1', title: 'a' }, { id: '2', title: 'b', message_count: 0 }],
     });
     const store = useWorkbenchStore();
@@ -843,7 +843,7 @@ describe('SidebarPanel · 会话消息数（issue #197）', () => {
   });
 
   it('i18n：切 English 后消息数文案对译（禁止硬编码中文）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '1', title: 's1', message_count: 3 }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '1', title: 's1', message_count: 3 }] });
     setLocale('en');
     await flushPromises();
     expect(metaOf(wrapper).textContent).toContain('· 3 messages');
@@ -863,8 +863,8 @@ describe('SidebarPanel · 会话消息数（issue #197）', () => {
 //   「端口池折叠条」换成「进程监听折叠条」，并新增 S4（池面板段的两条钩子必须已消失）。
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追加 A）', () => {
-  const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
-  const DIR_B: DirInfo[] = [{ name: 'b', cwd: '~/projects/b', running_count: 0, queued_count: 0 }];
+  const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION_B: ApplicationInfo[] = [{ name: 'b', cwd: '~/projects/b', running_count: 0, queued_count: 0 }];
   const UUID = (n: number) => `aaaaaaaa-0000-4000-8000-00000000220${n}`;
 
   /** 观测注解夹具（DTO 形）：`cwd` 传 null 表示跨 uid 读不到。 */
@@ -925,7 +925,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 
   it('三个几何钩子存在且位置正确：根 = sidebar-aside，底部栈是根的末子，树在栈内末位', async () => {
     stubRoutes();
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     const { root, kids, list, stack, tree } = paneEls(wrapper);
     expect(root.getAttribute('data-test')).toBe('sidebar-aside');
     expect(list.getAttribute('data-test')).toBe('sidebar-session-list');
@@ -939,7 +939,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 
   it('#468 S4（追加 A）：端口池面板整块退役 ⇒ preview-ports-toggle 与 preview-ports-disclosure 都不存在', async () => {
     stubRoutes();
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     expect(wrapper.find('[data-test="preview-ports-toggle"]').exists()).toBe(false);
     expect(wrapper.find('#preview-ports-disclosure').exists()).toBe(false);
@@ -951,7 +951,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 
   it('默认折叠：进程监听段与文件树都收起；面板不占位；但端口列表照样拉一次（折叠也拉）', async () => {
     const calls = stubRoutes();
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
 
     // 进程监听段：aria-expanded=false + v-show 收起（display:none ⇒ 不占垂直空间）
@@ -981,7 +981,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
         scope: 'fde', role: 'unrouted', exposure: 'private',
         observed: obs('~/projects/a') },
     ]);
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     // total 只数 url 非空的行（合成行不算池成员），idle 只数其中无观测的
     expect(wrapper.get('[data-test="pool-usage"]').text()).toBe('端口池 3/2');
@@ -994,14 +994,14 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 
   it('#468 S5（追加 A）：夹具 10 行、其中 2 行有 observed ⇒ pool-usage 文本逐字 = 「端口池 10/8」', async () => {
     stubRoutes(Array.from({ length: 10 }, (_, n) => portRow(n, 'allocated', n < 2 ? obs('~/projects/a') : null)));
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     expect(wrapper.get('[data-test="pool-usage"]').text()).toBe('端口池 10/8');
   });
 
   it('#468 S7（追加 A）：pool-usage 的 title 与 aria-label 逐字相同，且给完整口径（含「空闲」与两个数字）', async () => {
     stubRoutes(Array.from({ length: 10 }, (_, n) => portRow(n, 'allocated', n < 2 ? obs('~/projects/a') : null)));
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     const usage = wrapper.get('[data-test="pool-usage"]');
     expect(usage.attributes('title')).toBe('端口池共 10 个，其中 8 个空闲（没有进程在监听）');
@@ -1022,14 +1022,14 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
       if (url.startsWith('/api/me/ports')) return new Promise<Response>(() => {}); // 永不落地
       return new Response(JSON.stringify({ items: [] }), { status: 200 });
     }));
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     expect(wrapper.find('[data-test="pool-usage"]').exists()).toBe(false);
     wrapper.unmount();
 
     // ② 加载失败：折叠条要在（错误必须有个地方说），但**不带**用量数字
     stubRoutes(THREE_PORTS, 503);
-    const failed = await mountPanel({ dirs: DIR });
+    const failed = await mountPanel({ applications: APPLICATION });
     await tick();
     expect(failed.find('[data-test="pool-usage"]').exists()).toBe(false);
     expect(failed.find('[data-test="process-watch-toggle"]').exists()).toBe(true);
@@ -1042,7 +1042,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
   it('#468 S6b（追加 A，主 agent 补）：先成功再刷新失败 ⇒ 池用量立刻退场（此时 loaded 仍是 true，只有 listError 挡得住陈旧数字）', async () => {
     // 前置：第一次加载成功 ⇒ loaded=true、数字是「端口池 10/8」
     stubRoutes(Array.from({ length: 10 }, (_, n) => portRow(n, 'allocated', n < 2 ? obs('~/projects/a') : null)));
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     expect(wrapper.get('[data-test="pool-usage"]').text()).toBe('端口池 10/8');
 
@@ -1060,7 +1060,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 
   it('进程监听折叠条与文件树互不影响（不共用总开关）：展开端口不动树，收起端口不影响已展开的树', async () => {
     const calls = stubRoutes();
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     const { tree } = paneEls(wrapper);
     const treeToggle = Array.from(tree.querySelectorAll('button'))
@@ -1088,7 +1088,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 
   it('只有一个滚动容器负责滚：底部栈是栈内唯一 overflow-y-auto，面板/树/端口行都不带滚动', async () => {
     stubRoutes([portRow(0, 'allocated', obs('~/projects/a'))]);
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '1', title: 's1' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '1', title: 's1' }] });
     await tick();
     await toggleOf(wrapper).trigger('click');
     await tick();
@@ -1121,7 +1121,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
       portRow(1, 'active', obs('~/projects/a')),
       portRow(2, 'active', obs('~/projects/a')),
     ]);
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     await toggleOf(wrapper).trigger('click');
     await tick();
@@ -1158,15 +1158,15 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
       portRow(1, 'active', obs('~/projects/b')),
       portRow(2, 'active'),
     ]);
-    const wrapper = await mountPanel({ dirs: DIR });
+    const wrapper = await mountPanel({ applications: APPLICATION });
     await tick();
     await toggleOf(wrapper).trigger('click');
     await tick();
     expect(wrapper.findAll('[data-test="preview-port-row"]')).toHaveLength(1); // 当前项目 a 那一行
 
     const store = useWorkbenchStore();
-    store.dirs = [DIR[0], DIR_B[0]];
-    store.dirCwd = DIR_B[0].cwd; // 切到另一个目录（树会 reload，端口列表数据不该动）
+    store.applications = [APPLICATION[0], APPLICATION_B[0]];
+    store.applicationCwd = APPLICATION_B[0].cwd; // 切到另一个目录（树会 reload，端口列表数据不该动）
     await tick();
 
     expect(portsCalls(calls)).toHaveLength(1); // 仍然是进视图那一次
@@ -1208,9 +1208,9 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
       return wrapper.findAll('#process-watch-disclosure [data-test="preview-port-value"]').map((v) => v.text());
     }
 
-    it('#468 S1：dirCwd=~/projects/a ⇒ 只有 a（含子目录）与未知项目，b 不出现', async () => {
+    it('#468 S1：applicationCwd=~/projects/a ⇒ 只有 a（含子目录）与未知项目，b 不出现', async () => {
       stubRoutes(ROWS);
-      const wrapper = await mountPanel({ dirs: DIR });
+      const wrapper = await mountPanel({ applications: APPLICATION });
       await tick();
       // 组内 port ASC ⇒ 池外合成口 5173 排在 22000 前；未知组排最后（但仍在已知项目组之后、无空闲组）
       expect(await visiblePorts(wrapper)).toEqual(['5173', '22000', '8098', '8099', '34107']);
@@ -1222,13 +1222,13 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 
     it('#468 S2：切到 ~/projects/b ⇒ 行集随之变化（不是只换个徽章位置）', async () => {
       stubRoutes(ROWS);
-      const wrapper = await mountPanel({ dirs: DIR });
+      const wrapper = await mountPanel({ applications: APPLICATION });
       await tick();
       const store = useWorkbenchStore();
-      store.dirs = [DIR[0], DIR_B[0]];
+      store.applications = [APPLICATION[0], APPLICATION_B[0]];
 
       const before = await visiblePorts(wrapper);
-      store.dirCwd = DIR_B[0].cwd;
+      store.applicationCwd = APPLICATION_B[0].cwd;
       await tick();
       const after = await visiblePorts(wrapper);
 
@@ -1247,22 +1247,22 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
     it('#468 S3：未知项目行在任何当前项目下都始终可见（一条都不许丢）', async () => {
       stubRoutes(ROWS);
       const store = useWorkbenchStore();
-      store.dirs = [DIR[0], DIR_B[0]];
+      store.applications = [APPLICATION[0], APPLICATION_B[0]];
       for (const cwd of ['~/projects/a', '~/projects/b', '~', null]) {
-        const wrapper = await mountPanel({ dirs: DIR });
+        const wrapper = await mountPanel({ applications: APPLICATION });
         await tick();
-        store.dirCwd = cwd;
+        store.applicationCwd = cwd;
         await tick();
         const ports = await visiblePorts(wrapper);
-        expect(ports.filter((p) => ['8098', '8099', '34107'].includes(p)), `dirCwd=${cwd}`)
+        expect(ports.filter((p) => ['8098', '8099', '34107'].includes(p)), `applicationCwd=${cwd}`)
           .toEqual(['8098', '8099', '34107']);
         wrapper.unmount();
       }
     });
 
-    it('#468 D6：未选项目（dirCwd=null）⇒ 不过滤（当前项目判不出来），未知组照旧单列', async () => {
+    it('#468 D6：未选项目（applicationCwd=null）⇒ 不过滤（当前项目判不出来），未知组照旧单列', async () => {
       stubRoutes(ROWS);
-      const wrapper = await mountPanel({ dirs: [], noDir: true });
+      const wrapper = await mountPanel({ applications: [], noApplication: true });
       await tick();
       expect(await visiblePorts(wrapper)).toEqual(['5173', '22000', '22001', '8098', '8099', '34107']);
     });
@@ -1277,10 +1277,10 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 //   issue #496：这一环现在读宿主 DOM 复述（`mountPanelInHost`），不再读 emitted()。
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · files-changed 透传（issue #472）', () => {
-  const DIR_A: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION_A: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
   it('文件树 emit files-changed ⇒ 侧栏原样向上 emit，且自己不发 /api/git-light', async () => {
-    const wrapper = await mountPanelInHost({ dirs: DIR_A });
+    const wrapper = await mountPanelInHost({ applications: APPLICATION_A });
     await flushPromises();
     expect(wrapper.get('[data-test="host-files-changed-count"]').text()).toBe('0');
 
@@ -1306,7 +1306,7 @@ describe('SidebarPanel · files-changed 透传（issue #472）', () => {
 // 后端本片零改动 ⇒ fetch 桩就是契约（成功 204 空体，**204 不能带 body**）。
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · 会话隐藏（issue #488）', () => {
-  const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
   /**
    * fetch 桩：DELETE 按给定结果回（204 走空体，否则 Response 构造函数直接报错），其余请求回空列表。
@@ -1335,7 +1335,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   const deleteCalls = (calls: Array<{ url: string; method: string }>) => calls.filter((c) => c.method === 'DELETE');
 
   it('第三颗浮现图标：与既有两颗同规格（24px / 5px 圆角 / 细边框 / hover 浮现），图标是 eye-off 而不是垃圾桶', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const btn = wrapper.get('[data-test="sidebar-hide"]');
     // 界面上只有「隐藏」：title / aria-label 逐字就是那两个字（D1）
     expect(btn.attributes('title')).toBe('隐藏');
@@ -1360,7 +1360,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
 
   it('点隐藏**只进确认态**：确认前 DELETE 请求数 = 0（D3），确认文案必须写明「找不回来」的后果（D2）', async () => {
     const onSelectSession = vi.fn();
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] }, { onSelectSession });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] }, { onSelectSession });
     const calls = stubFetch({ status: 204 });
 
     await wrapper.get('[data-test="sidebar-hide"]').trigger('click');
@@ -1384,7 +1384,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   });
 
   it('确认后只发一发 DELETE（那一行）⇒ 行从列表消失，且**不发** GET /api/sessions 整表刷新', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '被隐藏的' }, { id: '8', title: '另一条' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '被隐藏的' }, { id: '8', title: '另一条' }] });
     const store = useWorkbenchStore();
     const calls = stubFetch({ status: 204 });
 
@@ -1402,7 +1402,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   });
 
   it('确认按钮重复点击不重发请求（在飞期间禁用 + 守卫）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     let release!: (r: Response) => void;
     stubFetch(() => new Promise<Response>((res) => { release = res; }));
 
@@ -1422,7 +1422,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   });
 
   it('取消：不发任何 DELETE、退出确认态、行仍在（可重新来一遍）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const store = useWorkbenchStore();
     const calls = stubFetch({ status: 204 });
 
@@ -1439,7 +1439,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   });
 
   it('确认态**按行分槽**：A 行确认中，B 行不许显示确认（也不许被禁用）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '甲会话' }, { id: '8', title: '乙会话' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '甲会话' }, { id: '8', title: '乙会话' }] });
     stubFetch({ status: 204 });
 
     const rowA = () => rowByText(wrapper, '甲会话')!;
@@ -1468,7 +1468,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   });
 
   it('409 run_in_progress ⇒ 行不消失 + 母语提示点名出路（文案里带「停止」）（D5）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '还在跑的会话' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '还在跑的会话' }] });
     const store = useWorkbenchStore();
     const calls = stubFetch({ status: 409, body: { error: { code: 'run_in_progress', message: 'session has an active run' } } });
 
@@ -1486,7 +1486,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   });
 
   it('其它失败（500）⇒ 行不消失 + 错误可见（本地化前缀 + 服务端 message 原样，不静默）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     const store = useWorkbenchStore();
     stubFetch({ status: 500, body: { error: { code: 'internal', message: 'db down' } } });
 
@@ -1504,7 +1504,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   });
 
   it('隐藏**当前会话**的接线：确认后 store.sessionId 归空（D4 在侧栏这一环真的接上了）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '正看着的' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '正看着的' }] });
     const store = useWorkbenchStore();
     store.sessionId = '7';
     stubFetch({ status: 204 });
@@ -1527,7 +1527,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
       expect(labels.filter((s) => NO_DELETE.test(s)), where).toEqual([]);
     };
 
-    const zhWrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: '旧名' }] });
+    const zhWrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: '旧名' }] });
     probe(zhWrapper, 'zh 常态');
     await zhWrapper.get('[data-test="sidebar-hide"]').trigger('click');
     await flushPromises();
@@ -1540,7 +1540,7 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
   });
 
   it('i18n：切 English 后隐藏入口的 title/aria-label 与确认文案对译（无硬编码中文）', async () => {
-    const wrapper = await mountPanel({ dirs: DIR, sessions: [{ id: '7', title: 'old name' }] });
+    const wrapper = await mountPanel({ applications: APPLICATION, sessions: [{ id: '7', title: 'old name' }] });
     stubFetch({ status: 409, body: { error: { code: 'run_in_progress', message: 'session has an active run' } } });
     setLocale('en');
     await flushPromises();
@@ -1561,14 +1561,14 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
 
 // ---------------------------------------------------------------------------
 // issue #1041：预览面板从侧栏内部的居中 modal 改成 WorkbenchView 里 <main> 的右侧面板。
-//   侧栏这一环的新契约只有一句：树的 file-click ⇒ 向上 emit preview-file（载荷 cwd 取 store.dirCwd），
+//   侧栏这一环的新契约只有一句：树的 file-click ⇒ 向上 emit preview-file（载荷 cwd 取 store.applicationCwd），
 //   自己**不再**持有 previewTarget、**不再**挂面板、**不再**为预览发请求。照 #496 的先例读宿主 DOM
 //   复述（不读 emitted()）。
 // ---------------------------------------------------------------------------
 describe('SidebarPanel 文件点击 → emit preview-file（#1041）', () => {
-  const DIR_A: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATION_A: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
-  async function mountHostWithPreview(opts: { dirs?: DirInfo[] } = {}) {
+  async function mountHostWithPreview(opts: { applications?: ApplicationInfo[] } = {}) {
     const router = await setupPanel(opts);
     const seen = reactive({ count: 0, cwd: '', path: '' });
     const Host = defineComponent({
@@ -1591,8 +1591,8 @@ describe('SidebarPanel 文件点击 → emit preview-file（#1041）', () => {
     return wrapper;
   }
 
-  it('树 emit file-click ⇒ 侧栏 emit preview-file（cwd=store.dirCwd），侧栏内不再有预览面板', async () => {
-    const wrapper = await mountHostWithPreview({ dirs: DIR_A });
+  it('树 emit file-click ⇒ 侧栏 emit preview-file（cwd=store.applicationCwd），侧栏内不再有预览面板', async () => {
+    const wrapper = await mountHostWithPreview({ applications: APPLICATION_A });
     expect(wrapper.get('[data-test="host-preview-file"]').text()).toBe('0::');
 
     wrapper.findComponent(DirectoryTree).vm.$emit('file-click', 'sub/note.txt');
@@ -1605,8 +1605,8 @@ describe('SidebarPanel 文件点击 → emit preview-file（#1041）', () => {
     expect(urls.some((u) => u.startsWith('/api/file')), '侧栏不该越过视图去拉预览').toBe(false);
   });
 
-  it('store.dirCwd 为空 ⇒ 不 emit（无目录时树本不可交互，防御性兜底）', async () => {
-    const wrapper = await mountHostWithPreview({ dirs: [] });
+  it('store.applicationCwd 为空 ⇒ 不 emit（无目录时树本不可交互，防御性兜底）', async () => {
+    const wrapper = await mountHostWithPreview({ applications: [] });
     wrapper.findComponent(DirectoryTree).vm.$emit('file-click', 'sub/note.txt');
     await flushPromises();
     expect(wrapper.get('[data-test="host-preview-file"]').text()).toBe('0::');
@@ -1617,14 +1617,14 @@ describe('SidebarPanel 文件点击 → emit preview-file（#1041）', () => {
 // issue #1240：侧栏会话列表底部页码条（窄档 Pagination；原「加载更多会话」已撤）
 // ---------------------------------------------------------------------------
 describe('SidebarPanel · issue #1240 会话分页条', () => {
-  const DIRS: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+  const APPLICATIONS: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
   const ROWS = [
     { id: 's1', title: '一', cwd: '~/projects/a' },
     { id: 's2', title: '二', cwd: '~/projects/a' },
   ];
 
   it('渲染 sessions-pagination、不再渲染 sidebar-load-more；窄档无页长下拉，摘要含「会话」', async () => {
-    const wrapper = await mountPanel({ dirs: DIRS, sessions: ROWS });
+    const wrapper = await mountPanel({ applications: APPLICATIONS, sessions: ROWS });
     const store = useWorkbenchStore();
     store.sessionsTotal = 44;
     store.sessionsTotalPages = 5;
@@ -1638,7 +1638,7 @@ describe('SidebarPanel · issue #1240 会话分页条', () => {
   });
 
   it('会话分页条只在多页时渲染：sessionsTotalPages=1 不渲染、=2 渲染', async () => {
-    const wrapper = await mountPanel({ dirs: DIRS, sessions: ROWS });
+    const wrapper = await mountPanel({ applications: APPLICATIONS, sessions: ROWS });
     const store = useWorkbenchStore();
     store.sessionsTotal = 1;
     store.sessionsTotalPages = 1;
@@ -1662,7 +1662,7 @@ describe('SidebarPanel · issue #1240 会话分页条', () => {
         : { items: ROWS, pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 } };
       return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }));
-    const wrapper = await mountPanel({ dirs: DIRS, sessions: ROWS });
+    const wrapper = await mountPanel({ applications: APPLICATIONS, sessions: ROWS });
     const store = useWorkbenchStore();
     store.sessionsTotal = 12;
     store.sessionsTotalPages = 2;

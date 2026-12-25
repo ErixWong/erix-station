@@ -50,7 +50,7 @@ describe('NewDirectoryModal · ModalShell integration', () => {
 
   it('backdrop click requests close; a failed create keeps the dialog open and shows the error', async () => {
     const { wrapper, store, onClose } = mountModal();
-    vi.spyOn(store, 'createDir').mockResolvedValue({ error: 'directory already exists' });
+    vi.spyOn(store, 'createApplication').mockResolvedValue({ error: 'directory already exists' });
     await flushPromises();
 
     await wrapper.get('[data-test="modal-backdrop"]').trigger('click');

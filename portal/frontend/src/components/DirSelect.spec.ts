@@ -1,6 +1,6 @@
-// DirSelect 单测（issue #84 P5.4）：目录下拉数据源（store.dirs）、●N 运行态徽标
-//（N=running+queued，0 不显）、末项「＋ 新建应用」、切换 selectDir。
-// store 状态直填、fetch 桩掉（不碰真实后端）。事件消费侧（new-dir/refresh）在 SidebarPanel.spec 覆盖。
+// DirSelect 单测（issue #84 P5.4）：目录下拉数据源（store.applications）、●N 运行态徽标
+//（N=running+queued，0 不显）、末项「＋ 新建应用」、切换 selectApplication。
+// store 状态直填、fetch 桩掉（不碰真实后端）。事件消费侧（new-application/refresh）在 SidebarPanel.spec 覆盖。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
@@ -8,7 +8,7 @@ import DirSelect from './DirSelect.vue';
 import { useWorkbenchStore } from '../stores/workbench';
 import { i18n, setLocale } from '../i18n';
 
-// selectDir 会触发 loadSessions：桩掉 fetch（不碰真实后端）。
+// selectApplication 会触发 loadSessions：桩掉 fetch（不碰真实后端）。
 beforeEach(() => {
   // issue #101 P2：装配真实 i18n 单例，每例重置为 zh-CN。
   localStorage.clear();
@@ -17,10 +17,10 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response('{"items":[]}', { status: 200 })));
 });
 
-function setup(dirs: { name: string; cwd: string; running_count: number; queued_count: number }[]) {
+function setup(applications: { name: string; cwd: string; running_count: number; queued_count: number }[]) {
   const store = useWorkbenchStore();
-  store.dirs = dirs;
-  store.dirCwd = dirs[0]?.cwd ?? null;
+  store.applications = applications;
+  store.applicationCwd = applications[0]?.cwd ?? null;
   const wrapper = mount(DirSelect, { props: {}, global: { plugins: [i18n] } });
   return { store, wrapper };
 }
@@ -36,13 +36,13 @@ describe('DirSelect（目录下拉）', () => {
     expect(options[0].attributes('value')).toBe('~/projects/llm-smoke');
   });
 
-  it('切换选项 → store.selectDir（cwd 切换，会话列表按新 cwd 重载）', async () => {
+  it('切换选项 → store.selectApplication（cwd 切换，会话列表按新 cwd 重载）', async () => {
     const { store, wrapper } = setup([
       { name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 },
       { name: 'b', cwd: '~/projects/b', running_count: 0, queued_count: 0 },
     ]);
     await wrapper.get('select').setValue('~/projects/b');
-    expect(store.dirCwd).toBe('~/projects/b');
+    expect(store.applicationCwd).toBe('~/projects/b');
     const called = vi.mocked(fetch).mock.calls.some(([u]) => String(u).startsWith('/api/sessions?cwd='));
     expect(called).toBe(true);
   });
@@ -53,7 +53,7 @@ describe('DirSelect（目录下拉）', () => {
     ]);
     const select = wrapper.get('select');
     await select.setValue('__new__');
-    expect(store.dirCwd).toBe('~/projects/a'); // 未切目录（表单流程由 SidebarPanel 承接）
+    expect(store.applicationCwd).toBe('~/projects/a'); // 未切目录（表单流程由 SidebarPanel 承接）
     expect(select.element.value).toBe('~/projects/a'); // 弹回
   });
 
@@ -86,7 +86,7 @@ describe('DirSelect（目录下拉）', () => {
 // issue #1240：目录下拉一次取全（page_size=100，不挂分页条；>100 才提示）
 // ---------------------------------------------------------------------------
 describe('DirSelect · issue #1240 目录一次取全', () => {
-  const mkDirs = (n: number) => Array.from({ length: n }, (_, i) => ({
+  const mkApplications = (n: number) => Array.from({ length: n }, (_, i) => ({
     name: `d${i + 1}`,
     cwd: `~/projects/d${i + 1}`,
     running_count: 0,
@@ -94,7 +94,7 @@ describe('DirSelect · issue #1240 目录一次取全', () => {
   }));
 
   /** 目录桩：按 page/page_size 切片并记下 /api/dirs URL。 */
-  function stubDirs(list: ReturnType<typeof mkDirs>) {
+  function stubApplications(list: ReturnType<typeof mkApplications>) {
     const urls: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -115,7 +115,7 @@ describe('DirSelect · issue #1240 目录一次取全', () => {
   }
 
   it('首请求 page=1&page_size=100；不渲染 dirs-pagination；≤100 无提示行', async () => {
-    const urls = stubDirs(mkDirs(12));
+    const urls = stubApplications(mkApplications(12));
     const store = useWorkbenchStore();
     const wrapper = mount(DirSelect, { props: {}, global: { plugins: [i18n] } });
     await store.initWorkspace();
@@ -125,17 +125,17 @@ describe('DirSelect · issue #1240 目录一次取全', () => {
     expect(first.get('page_size')).toBe('100');
     expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="dirs-overflow-hint"]').exists()).toBe(false);
-    expect(store.dirs).toHaveLength(12);
+    expect(store.applications).toHaveLength(12);
     expect(wrapper.get('#dirSel').findAll('option')).toHaveLength(13); // 12 目录 + ＋新建应用
   });
 
   it('目录数 > 100：只列前 100 并出现提示行「共 120 个目录，仅列前 100」', async () => {
-    stubDirs(mkDirs(120));
+    stubApplications(mkApplications(120));
     const store = useWorkbenchStore();
     const wrapper = mount(DirSelect, { props: {}, global: { plugins: [i18n] } });
     await store.initWorkspace();
     await flushPromises();
-    expect(store.dirs).toHaveLength(100);
+    expect(store.applications).toHaveLength(100);
     expect(wrapper.get('[data-test="dirs-overflow-hint"]').text()).toBe('共 120 个目录，仅列前 100');
     expect(wrapper.find('[data-test="dirs-pagination"]').exists()).toBe(false);
     expect(wrapper.get('#dirSel').findAll('option')).toHaveLength(101); // 前 100 + ＋新建应用

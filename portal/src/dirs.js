@@ -75,7 +75,7 @@ function isListedDirName(name) {
  * 目录名字典序 = 稳定全序）；`total` = 枚举到的目录总数（同范围计数）；越界页 ⇒ 空 `items` + 真实元数据
  *（并在跑聚合查询前短路）。运行态聚合仍按用户全量算、只给当前页取徽标（口径与「只算当前页」等价）。
  */
-export async function listDirs(pool, { userId, userSpaceRoot, fdeName, page, page_size, log = console } = {}) {
+export async function listApplications(pool, { userId, userSpaceRoot, fdeName, page, page_size, log = console } = {}) {
   if (!userSpaceRoot || !fdeName) throw new DirError('internal', 'userSpaceRoot/fde_name 缺失', { httpStatus: 500, en: 'userSpaceRoot/fde_name is missing' });
   const projectsRoot = path.join(userSpaceDir(userSpaceRoot, fdeName), 'projects');
   const safePage = parsePageNumber(page);

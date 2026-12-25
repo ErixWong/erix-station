@@ -44,7 +44,7 @@ describe('ComposerBar · i18n（issue #101 P2）', () => {
 
   it('无目录：占位符引导建目录 + 输入框禁用', async () => {
     const { store, wrapper } = setup();
-    store.noDir = true;
+    store.noApplication = true;
     await flushPromises();
     expect(wrapper.get('textarea').attributes('placeholder')).toBe('先创建应用');
     expect(wrapper.get('textarea').attributes('disabled')).toBeDefined();
@@ -116,7 +116,7 @@ describe('ComposerBar · i18n（issue #101 P2）', () => {
 
   it('切 English 后无目录占位符同样变英文（store 计算属性响应式）', async () => {
     const { store, wrapper } = setup();
-    store.noDir = true;
+    store.noApplication = true;
     await flushPromises();
     setLocale('en');
     await flushPromises();

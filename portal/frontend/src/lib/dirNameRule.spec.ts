@@ -1,5 +1,5 @@
 // @vitest-environment node
-// 「＋ 新建应用」目录名规则（issue #284）：前端 DIR_NAME_RE 与后端 validateSessionCwd 的口径对齐。
+// 「＋ 新建应用」目录名规则（issue #284）：前端 APP_NAME_RE 与后端 validateSessionCwd 的口径对齐。
 //
 // 环境选 node（不是默认 jsdom）：本文件只用纯数据（正则 / 文案 / 源码文本），需要 node:fs 读后端源码；
 // jsdom 环境下 vite 会把 node 内建模块 externalize 成浏览器桩（实测报 `No such built-in module: node:`）。
@@ -13,7 +13,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { DIR_NAME_RE } from './constants';
+import { APP_NAME_RE } from './constants';
 import { en } from '../i18n/locales/en';
 import { zhCN } from '../i18n/locales/zh-CN';
 
@@ -22,14 +22,14 @@ const CJK = /[\u4e00-\u9fff]/;
 /** 后端会话 cwd 校验的源码路径（只读文本，不 import：sessions.js 会连带加载 llm-chat 等模块）。 */
 const SESSIONS_JS = fileURLToPath(new URL('../../../src/sessions.js', import.meta.url));
 
-describe('DIR_NAME_RE（issue #284：与后端对齐，允许下划线）', () => {
+describe('APP_NAME_RE（issue #284：与后端对齐，允许下划线）', () => {
   it('通过：下划线在中间的名字（真库/真实用法）+ 连字符名 + 单字符 + 63 字符', () => {
     // 下划线形态是真实用过的写法；另外几个是用户实际想建的名字形态。
     for (const name of ['demo_app', 'demo_test', 'agent_lab', 'my-app', 'a', 'a1', 'a_b-c9']) {
-      expect(DIR_NAME_RE.test(name), `应通过：${name}`).toBe(true);
+      expect(APP_NAME_RE.test(name), `应通过：${name}`).toBe(true);
     }
     // 长度上限不变：1 + 61 + 1 = 63（首尾各一个字母数字，中间 ≤61）
-    expect(DIR_NAME_RE.test(`a${'b'.repeat(61)}a`), '63 字符应通过').toBe(true);
+    expect(APP_NAME_RE.test(`a${'b'.repeat(61)}a`), '63 字符应通过').toBe(true);
   });
 
   it('拒绝：首尾下划线/连字符、大写、中文、空格、超长（与放开 `_` 之前的对称性一致）', () => {
@@ -39,12 +39,12 @@ describe('DIR_NAME_RE（issue #284：与后端对齐，允许下划线）', () =
       '', 'a_b ', ' a_b', 'a.b', 'a/b', 'a__b-',
     ];
     for (const name of rejected) {
-      expect(DIR_NAME_RE.test(name), `应拒绝：${JSON.stringify(name)}`).toBe(false);
+      expect(APP_NAME_RE.test(name), `应拒绝：${JSON.stringify(name)}`).toBe(false);
     }
     expect(`a${'b'.repeat(62)}a`.length, '64 字符样本自证').toBe(64);
   });
 
-  it('issue #284：跨文件防漂移锁——后端已允许的 `_`，前端 DIR_NAME_RE 也必须允许', () => {
+  it('issue #284：跨文件防漂移锁——后端已允许的 `_`，前端 APP_NAME_RE 也必须允许', () => {
     const src = readFileSync(SESSIONS_JS, 'utf8');
 
     // ① 后端 cwd 形态：`~/projects/<一级目录>`，字符类必须是「非 /」而不是字符集白名单——
@@ -66,9 +66,9 @@ describe('DIR_NAME_RE（issue #284：与后端对齐，允许下划线）', () =
     expect(body, '后端对目录名新增了长度校验').not.toMatch(/\.length/);
     expect(body, '控制字符那条校验不见了').toMatch(/\[\\x00-\\x1f\\x7f\]/);
 
-    // ④ 同一个名字，前端表单必须与后端一致地放行——**删掉 DIR_NAME_RE 里的 `_` 就会在这里红**。
+    // ④ 同一个名字，前端表单必须与后端一致地放行——**删掉 APP_NAME_RE 里的 `_` 就会在这里红**。
     for (const n of [name, 'cmms_test', 'ai_agent_lab']) {
-      expect(DIR_NAME_RE.test(n), `前端表单误拒了后端允许的目录名：${n}`).toBe(true);
+      expect(APP_NAME_RE.test(n), `前端表单误拒了后端允许的目录名：${n}`).toBe(true);
     }
   });
 });

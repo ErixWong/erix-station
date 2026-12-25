@@ -53,7 +53,7 @@ const tick = async (ms = 30) => {
 
 // ==================== 「零未捕获拒绝」自检（CI 步骤④ 时序敏感红灯的收口）====================
 // 症状（tag v0.1.7 / CI job 115468434538：本地 33 文件 488 用例全绿、CI 红）：
-//   ApiError: nope              ❯ api src/api.ts:94  ❯ loadDirs src/stores/workbench.ts:428  ❯ WorkbenchView.vue:112
+//   ApiError: nope              ❯ api src/api.ts:94  ❯ loadApplications src/stores/workbench.ts:428  ❯ WorkbenchView.vue:112
 //   TypeError: … reading 'cwd'  ❯ resolveRouteSession src/stores/workbench.ts:691  ❯ WorkbenchView.vue:114
 //   This error originated in "src/views/ForcePasswordErrors.spec.ts" test file
 // 机制（那两个 await 缺 catch 是产品侧问题，已另单，**本单不碰产品代码**）：
@@ -131,9 +131,9 @@ async function closeApps(): Promise<void> {
 // 工作台挂载会打的每一个端点都给形状正确的最小成功回包：/api/me、/api/me/ports（顶栏预览端口）、
 // /api/dirs、/api/files/tree、/api/sessions[?cwd=…]、/api/sessions/:id、/api/sessions/:id/events/history。
 // 「所有请求一律 403」那种夹具正是 CI 红灯的来源（机制见本节开头注记），本文件不再使用它。
-const WORKBENCH_DIR = { name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 };
+const WORKBENCH_APPLICATION = { name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 };
 /** 完整会话数据：深链 /session/s1 由此走 resolveRouteSession 的正路（不撞 session 为 undefined 时读 .cwd 的那条产品侧路径）。 */
-const SESSION_S1 = { id: 's1', title: '会话一', title_source: 'manual', cwd: WORKBENCH_DIR.cwd, message_count: 0, active_run_id: null };
+const SESSION_S1 = { id: 's1', title: '会话一', title_source: 'manual', cwd: WORKBENCH_APPLICATION.cwd, message_count: 0, active_run_id: null };
 
 /** 强制回包：本次要测的那一个端点专用。 */
 interface Forced {
@@ -508,7 +508,7 @@ describe('#255 前端② 全局 403 password_change_required 兜底（不在视�
     vi.stubGlobal('fetch', makeApiFetchStub({
       user: RESTRICTED_USER,
       meFlag,
-      dirs: [WORKBENCH_DIR],
+      dirs: [WORKBENCH_APPLICATION],
       sessions: [SESSION_S1],
       special: (url) => {
         if (!gated || url === '/api/me') return undefined;
@@ -594,7 +594,7 @@ describe('#255 前端② 全局 403 password_change_required 兜底（不在视�
     vi.stubGlobal('fetch', makeApiFetchStub({
       user: RESTRICTED_USER_OK,
       meFlag: { value: false },
-      dirs: [WORKBENCH_DIR], // 有目录 ⇒ initWorkspace 真的打 /api/sessions?cwd=…，本例才有东西可判
+      dirs: [WORKBENCH_APPLICATION], // 有目录 ⇒ initWorkspace 真的打 /api/sessions?cwd=…，本例才有东西可判
       special: (url) => (url.startsWith('/api/sessions')
         ? { status: 200, body: { code: 'password_change_required', items: [] } }
         : undefined),
