@@ -27,7 +27,7 @@ import { createFileTranscriptStore, runToolLoop } from 'erix-agent';
 import {
   createStationDelegation, mergeUsage, normalizeChildTermination, terminationReasonOf,
   createLivenessThrottle, isProcessAlive, CHILD_SYSTEM_PROMPT, DELEGATE_REASON_NORMALIZATIONS,
-  CHILD_ROUNDS_UNBOUNDED,
+  CHILD_ROUNDS_UNBOUNDED, withLedgerMirror,
 } from '../lib/delegation.js';
 import {
   isDelegateEnabled, parseDelegateMax, parseDelegateChildTimeoutMs,
@@ -295,7 +295,7 @@ test('D5 中止级联：父 abort ⇒ 子 runToolLoop 的 signal aborted ⇒ 名
 // ---------------------------------------------------------------------------
 // 判据 6 —— usage 不漏账
 // ---------------------------------------------------------------------------
-test('D6 usage：子的 usage 逐字段累加，并与父的终态 usage 合并（含 cache 字段）', async () => {
+test('D6 usage：子的 usage 逐字段累加（含 cache 字段）；**父的终态不再并子**（issue #1288 设计 §8）', async () => {
   const h = harness({
     engineResult: { finalText: 'ok', termination: { reason: 'end_turn' }, usage: { input_tokens: 100, output_tokens: 5, cacheRead: 40 } },
   });
@@ -311,13 +311,20 @@ test('D6 usage：子的 usage 逐字段累加，并与父的终态 usage 合并�
   assert.deepEqual(mergeUsage({ input_tokens: 1, output_tokens: 2 }, { input_tokens: 3, output_tokens: 4 }),
     { input_tokens: 4, output_tokens: 6 }, '两边都没报 cache ⇒ 不许写出一个假的 0');
 
-  // worker 侧接线：**只改写发给 portal 的那一份**，且必须真调 takeChildUsage
+  // worker 侧接线（issue #1288 反转的那一条）：子从本单起在 runs/usage_ledger 里**有自己的行**
+  // （agentd 用子自己的租约发 U2），父再并一次就是**双计**——同一笔 token 既在子那条 ledger 上、
+  // 又躲在父的数里。所以这里钉的是「父只报父自己的」，并且旧的合并写法**不许回来**。
   const src = readWorkerSource();
-  assert.match(src, /usage:\s*delegation !== null\s*\?\s*mergeUsage\(result\.usage,\s*delegation\.takeChildUsage\(\)\)/,
-    'RUN_FINISHED.usage 必须并上子的 usage（不累加 ⇒ 漏账）');
+  assert.match(src, /usage: result\.usage \?\? \{ input_tokens: 0, output_tokens: 0 \},/,
+    'RUN_FINISHED.usage 必须就是 result.usage（父自己的账）');
+  assert.doesNotMatch(src, /mergeUsage\(result\.usage/,
+    '并回父 run = 双计（子的 token 已经在它自己的 usage_ledger 行上）');
+  // 累加器不许变成「只进不出」：worker 仍必须把它取走并记成一行运维日志。
+  assert.match(src, /delegate child usage lives on its own runs \(not merged into parent\)/,
+    '不并账不等于看不见：必须留一行运维口径');
 });
 
-test('D6b 反向：子的 usage 只进父的 RUN_FINISHED，不另发一条 ledger（第二行会被 UNIQUE 静默吞掉）', () => {
+test('D6b 反向：worker 不为子另发 usage/ledger，也不自己发 U2（终态收敛只有一条路：finishSession → agentd）', () => {
   const src = readWorkerSource();
   assert.equal((src.match(/takeChildUsage\(\)/g) ?? []).length, 1,
     `takeChildUsage 只许在 RUN_FINISHED 那一处用（实际 ${(src.match(/takeChildUsage\(\)/g) ?? []).length} 处）`);
@@ -325,6 +332,13 @@ test('D6b 反向：子的 usage 只进父的 RUN_FINISHED，不另发一条 ledg
     '不许为子另发一条 usage/ledger（usage_ledger_run_source_key UNIQUE (run_id, source) + ON CONFLICT DO NOTHING ⇒ 静默吞）');
   assert.doesNotMatch(src, /emitEvent\(\s*['"]delegate/,
     'P1 不给子发任何事件类型（新事件类型属 P2 之后的活）');
+  // issue #1288：子的三条接线都必须经 agentd（容器 token 与子的 claim_token 都不在 worker 手里）。
+  assert.match(src, /spawnSession: \(\{ childRunId \}\) => ipcRequest\(MSG\.SUBAGENT_SESSION_REQUEST/,
+    '子的身份只能经 agentd 要（worker 连 base URL 都不该知道）');
+  assert.match(src, /finishSession: \(payload\) => ipcRequest\(MSG\.SUBAGENT_RUN_FINISH, payload\)/,
+    '子的终态收敛只有一条路：worker 转 IPC，U2 由 agentd 用子的租约发');
+  assert.match(src, /writer: \{ sessionKey: childSessionId, runId: childRunId, claimToken \}/,
+    '子的 store 请求必须带 writer 三元组（否则 agentd 按**父**身份签名 ⇒ assertSessionKey + 400 双拒）');
 });
 
 // ---------------------------------------------------------------------------
@@ -743,4 +757,212 @@ test('#1280 预算钳位：request.deadlineMs 只能缩短不能延长、且取�
     assert.equal(h.engine.calls[0].config.timing.deadlineMs, FIXED + 7_777, `${String(bad)} 走配置值`);
     assert.equal(budgetLog(h), 7_777);
   }
+});
+
+// ---------------------------------------------------------------------------
+// N 组（issue #1288，docs/design/subagent-sessions.md §5–§8）：子 run 有**自己的会话**
+//   五格：① 身份换成 session 维度的 store key（父身份不变）；② DB 先、镜像后，且镜像落在
+//   名册 `transcriptPath` 指的那个文件名上；③ 旧 portal（404）⇒ 退回文件账本，不是把子打死；
+//   ④ 拿不到身份（典型是 409 lease_lost）⇒ 子的失败，**绝不上抛**；⑤ 终态收敛走 finishSession，
+//   且它失败也不改子的结局（父手里已经有子的答案）。
+// ---------------------------------------------------------------------------
+
+const CHILD_SESSION_ID = 'aaaaaaaa-1111-4111-8111-111111111111';
+const CHILD_DB_RUN_ID = 'bbbbbbbb-2222-4222-8222-222222222222';
+const CHILD_CLAIM_TOKEN = 'child-lease-token';
+
+/** 假 DB store：记下游标调用（引擎面全是 `(key, …)` 位置参数，与 `lib/store.js` 同形）。 */
+function fakeDbStore({ failAppendRound = false } = {}) {
+  const calls = [];
+  const names = [
+    'appendRound', 'load', 'loadRawRows', 'markRunState', 'saveRunState', 'loadRunState',
+    'loadRunStateStatus', 'appendRecoveryRow', 'listRecoveryRows', 'clearRecoveryRows',
+    'appendFold', 'loadFolds', 'recall',
+  ];
+  const store = {};
+  for (const name of names) {
+    store[name] = async (...args) => {
+      calls.push({ method: name, args });
+      if (name === 'appendRound' && failAppendRound) throw new Error('db write failed');
+      return name.startsWith('load') || name === 'listRecoveryRows' ? [] : undefined;
+    };
+  }
+  store.calls = calls;
+  return store;
+}
+
+const childIdentity = () => ({
+  session_id: CHILD_SESSION_ID, run_id: CHILD_DB_RUN_ID,
+  claim_token: CHILD_CLAIM_TOKEN, lease_until: '2026-01-01T00:01:30Z', replayed: false,
+});
+
+const ENGINE_OK = { finalText: 'ok', termination: { reason: 'end_turn' }, usage: { input_tokens: 3, output_tokens: 1 } };
+
+test('N1 有身份 ⇒ engine 的 store key = 子会话 id、parentRunId 仍是父 run，writer 三元组递给 makeChildStore', async () => {
+  const spawned = [];
+  const built = [];
+  const h = harness({
+    engineResult: ENGINE_OK,
+    rest: {
+      spawnSession: async ({ childRunId }) => { spawned.push(childRunId); return childIdentity(); },
+      makeChildStore: (sessionId, ident) => {
+        const store = fakeDbStore();
+        built.push({ sessionId, ident, store });
+        return store;
+      },
+      finishSession: async () => {},
+    },
+  });
+  const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  assert.equal(run.ok, true, JSON.stringify(run));
+
+  assert.deepEqual(spawned, [run.runId], 'spawn 只发一次，且带的是引擎给的 child_run_id');
+  assert.equal(built.length, 1);
+  assert.equal(built[0].sessionId, CHILD_SESSION_ID, '子会话 id 就是 store key');
+  assert.deepEqual(built[0].ident, { runId: CHILD_DB_RUN_ID, claimToken: CHILD_CLAIM_TOKEN },
+    '三元组缺一格都写不进 DB（没 key 落不了账，没 token 过不了 fencing）');
+
+  const opts = h.engine.calls[0];
+  assert.equal(opts.config.run.runId, CHILD_SESSION_ID, '子与主 run 同规则：transcript key = sessionId');
+  assert.notEqual(opts.config.run.runId, run.runId);
+  assert.equal(opts.config.run.parentRunId, STATION_RUN_ID, '父身份不许跟着改（判据 D1 的同一条不变量）');
+  assert.notEqual(opts.store, built[0].store, '传给引擎的是包了镜像的那一层');
+  assert.equal(typeof opts.store.appendRound, 'function', 'store 的方法面必须齐（引擎契约按方法名调）');
+});
+
+test('N2 账本落点：DB 先、镜像后；镜像文件名 = 名册 transcriptPath 指的那一个（不留悬空路径）', async () => {
+  const h = harness({
+    engineResult: ENGINE_OK,
+    rest: {
+      spawnSession: async () => childIdentity(),
+      makeChildStore: () => fakeDbStore(),
+      finishSession: async () => {},
+    },
+  });
+  const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  const record = JSON.parse(fs.readFileSync(path.join(h.delegation.rosterDir, `${run.runId}.json`), 'utf8'));
+  const key = { round: 1, messages: [{ role: 'user', content: 't' }] };
+  await h.engine.calls[0].store.appendRound(CHILD_SESSION_ID, key);
+
+  assert.equal(fs.existsSync(record.transcriptPath), true,
+    '名册给的 transcriptPath 必须真的存在——悬空路径在读侧的形状就是「这个子什么都没干」');
+  assert.equal(record.transcriptPath, path.join(h.delegation.transcriptsDir, `${run.runId}.jsonl`),
+    '镜像按 childRunId 命名（引擎调进来的是 childSessionId，键不换成子 run id 就是一份没人读的字节）');
+  assert.match(fs.readFileSync(record.transcriptPath, 'utf8'), /"round":1/, '镜像里确实是那条账本行');
+});
+
+test('N2b DB 写失败 ⇒ 镜像**不**留下（顺序是 DB 先）；镜像写坏只 warn，绝不打死账本已 durable 的子', async () => {
+  const h = harness({
+    engineResult: ENGINE_OK,
+    rest: {
+      spawnSession: async () => childIdentity(),
+      makeChildStore: () => fakeDbStore({ failAppendRound: true }),
+      finishSession: async () => {},
+    },
+  });
+  const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  await assert.rejects(
+    () => h.engine.calls[0].store.appendRound(CHILD_SESSION_ID, { round: 1, messages: [] }),
+    /db write failed/, 'DB 的错误必须原样抛（那是引擎自己的持久化失败语义，本层不吞）',
+  );
+  assert.equal(fs.existsSync(path.join(h.delegation.transcriptsDir, `${run.runId}.jsonl`)), false,
+    'DB 没落成就不许先有一份文件——那份文件在读侧等于「账本在这里」');
+
+  // 镜像坏掉的那一支用单元面钉（不靠 chmod：权限位在不同宿主上的行为不是本判据的口径）
+  const seen = [];
+  const db = { appendRound: async () => 'db-ok', load: async () => ['from-db'] };
+  const mirror = { appendRound: async () => { throw new Error('disk full'); } };
+  const wrapped = withLedgerMirror(db, mirror, 'sub-x', (err) => seen.push(String(err.message)));
+  assert.equal(await wrapped.appendRound('sess-x', { round: 2 }), 'db-ok', 'DB 的返回值原样透出');
+  assert.deepEqual(seen, ['disk full'], '镜像失败降成一行回调（warn），不是抛错');
+  assert.deepEqual(await wrapped.load('sess-x'), ['from-db'], '读走 DB（镜像只是 tail 的读物，不是恢复源）');
+});
+
+test('N3 旧 portal（404 not_found）⇒ 子退回文件账本并 warn，makeChildStore 一次都不调', async () => {
+  let built = 0;
+  const h = harness({
+    engineResult: ENGINE_OK,
+    rest: {
+      spawnSession: async () => { throw Object.assign(new Error('404 not_found'), { code: 'not_found' }); },
+      makeChildStore: () => { built += 1; return fakeDbStore(); },
+      finishSession: async () => {},
+    },
+  });
+  const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  assert.equal(run.ok, true, '部署序没对齐不是子的错：把子打死等于说「这个任务做错了」');
+  assert.equal(built, 0, '没有身份就不该建 session store');
+  assert.equal(h.engine.calls[0].config.run.runId, run.runId, '退回 P1 原路：store key 还是 sub-…');
+  assert.match(JSON.stringify(h.logs), /falls back to file ledger/, '必须留一行可 grep 的降级记录');
+});
+
+test('N4 身份拿不到（409 lease_lost）⇒ 归一成子的失败：不上抛、不进引擎、不发终态收敛', async () => {
+  let finished = 0;
+  const h = harness({
+    engineResult: ENGINE_OK,
+    rest: {
+      spawnSession: async () => { throw Object.assign(new Error('lease lost'), { code: 'lease_lost' }); },
+      makeChildStore: () => fakeDbStore(),
+      finishSession: async () => { finished += 1; },
+    },
+  });
+  const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  // ⚠ `execute` 的 `ok` 说的是「工具动作本身跑完了」，**不是子的结局**（子的结局在名册 state 上）。
+  // 这里两个方向都要钉：上抛 ⇒ 父 run 被拖下水；只改 `ok` 不改名册 ⇒ 读侧永远看不见这个子失败了。
+  assert.notEqual(run.ok, undefined, 'execute 仍是正常返回（上抛会把父 run 一起拖下水）');
+  const record = readRoster(h.delegation.rosterDir, run.runId);
+  assert.equal(record.state, 'failed', '拿不到身份 = 子失败，必须落在名册 state 上');
+  assert.equal(record.termination, 'failed',
+    '名册的 termination 与 state 同源（库的 TERMINATION_TO_STATE：未列出的词一律 failed）');
+  // 成因就在日志里（名册不带 error 字段：库里「不给的字段不写」，而失败原因归因到运维面更直接）。
+  assert.match(JSON.stringify(h.logs), /delegate child session unavailable/, '失败原因必须留一行可 grep 的 warn');
+  assert.equal(h.engine.calls.length, 0, '连身份都没有就跑了引擎 ⇒ 账本会写到一个没有 run 行的 key 上');
+  assert.equal(finished, 0, '没有身份就没有可收敛的 run：不发一条指向未知 run 的 U2');
+  const mirrorFiles = fs.existsSync(h.delegation.transcriptsDir) ? fs.readdirSync(h.delegation.transcriptsDir) : [];
+  assert.deepEqual(mirrorFiles, [], '也不许留下一份「有账本没有 run」的镜像');
+});
+
+test('N5 终态收敛走 finishSession（成功与抛错两条路都发；它自己失败不改子的结局）', async () => {
+  const finished = [];
+  const ok = harness({
+    engineResult: ENGINE_OK,
+    rest: {
+      spawnSession: async () => childIdentity(),
+      makeChildStore: () => fakeDbStore(),
+      finishSession: async (p) => { finished.push(p); },
+    },
+  });
+  const run = await ok.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  assert.equal(run.ok, true);
+  assert.equal(finished.length, 1, '正常收尾必须收敛一次');
+  assert.equal(finished[0].ok, true);
+  assert.equal(finished[0].sessionId, CHILD_SESSION_ID);
+  assert.equal(finished[0].runId, CHILD_DB_RUN_ID, 'U2 打的是**子 run 的行**，不是父 run、也不是会话 id');
+  assert.deepEqual(finished[0].usage, ENGINE_OK.usage, '子的 token 记在子自己那条 ledger 上');
+  assert.equal(typeof finished[0].termination, 'string');
+
+  const threw = [];
+  const bad = harness({
+    runToolLoopImpl: async () => { throw Object.assign(new Error('engine blew up'), { termination: { reason: 'failed' } }); },
+    rest: {
+      spawnSession: async () => childIdentity(),
+      makeChildStore: () => fakeDbStore(),
+      finishSession: async (p) => { threw.push(p); },
+    },
+  });
+  await bad.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  assert.equal(threw.length, 1, '抛错那一条路同样要收敛，否则子 run 行永远留在 running');
+  assert.equal(threw[0].ok, false);
+  assert.match(String(threw[0].error), /engine blew up/);
+
+  const noisy = harness({
+    engineResult: ENGINE_OK,
+    rest: {
+      spawnSession: async () => childIdentity(),
+      makeChildStore: () => fakeDbStore(),
+      finishSession: async () => { throw new Error('portal unreachable'); },
+    },
+  });
+  const r3 = await noisy.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  assert.equal(r3.ok, true, '收敛写不进去由 reaper 收敛（§5/§8），不该把已经跑完的子说成失败');
+  assert.match(JSON.stringify(noisy.logs), /portal unreachable/);
 });

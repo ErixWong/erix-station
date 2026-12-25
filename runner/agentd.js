@@ -135,6 +135,14 @@ function makeRunCtx(runId) {
     finishing: false,
     // 已被租约/停止裁决，丢弃后续写
     dropped: false,
+    /**
+     * issue #1288（设计 §5）：本 worker 进程内**活着的子 run**（childRunId → {runId, sessionId, claimToken, leaseUntil}）。
+     * 心跳把每一条追加进 `runs[]`（带的却是**子自己的** claim_token）——portal 的 heartbeat 只按
+     * claim_token + lease_until 续租，于是子的 90s 租约由父的心跳顺带续下去（子默认死线 240s > 90s，
+     * 不续租必然半途失租）。worker 一死这些子必死（它们就在该进程里），故退出路径上整体清空：
+     * 继续替一个死子续租 = reaper 永远收不走它 = 僵尸 run。
+     */
+    subagents: new Map(),
     // F6：最后一次 IPC 活动（watchdog 用）。D8 修订（2026-09-24）：cwd = 项目目录，无 worktree 清理路径。
     lastIpcAt: Date.now(),
     projectDir: null,
@@ -439,6 +447,12 @@ async function heartbeatOnce() {
   for (const ctx of state.runs.values()) {
     if (!ctx.worker) continue;
     runs.push({ run_id: ctx.runId, status: 'running', worker_pid: ctx.workerPid, claim_token: ctx.claimToken });
+    // issue #1288（设计 §5）：本 worker 进程里的子 run 也进心跳，但带**子自己的** claim_token——
+    // portal 的 heartbeat 只按 token + lease_until 续租，于是父的心跳顺带把子的 90s 租约续下去。
+    // `worker_pid` 给父的 pid：子就在该进程内，没有自己的 pid（portal 只把它当运维线索）。
+    for (const child of ctx.subagents?.values?.() ?? []) {
+      runs.push({ run_id: child.runId, status: 'running', worker_pid: ctx.workerPid, claim_token: child.claimToken });
+    }
   }
   // 观测层 MVP：真实监听快照（绝不 throw，双保险再包一层；旧 portal 不认识该字段会直接忽略，additive）。
   let listeners = [];
@@ -504,6 +518,73 @@ function assertSessionKey(ctx, args) {
     throw new Error(`transcript key mismatch: worker sent ${String(args?.runId)}, expect session ${ctx.sessionId}`);
   }
   return ctx.sessionId;
+}
+
+/**
+ * `subagent_session_request` → `POST /api/internal/subagent-sessions`（设计 §5）。
+ * 这里**允许**用无限退避重试：幂等键是 child_run_id，重放回到同一套三元组与**同一个** claim_token，
+ * 不会多生一个 run（`5xx/网络` 才重试，4xx 由 `withRetry` 直接放行出去）。成功后把子记进
+ * `ctx.subagents`——心跳靠它续子的租约。
+ */
+async function subagentSessionRequest(ctx, msg, deps = {}) {
+  const request = deps.request ?? internalRequest;
+  const childRunId = typeof msg?.child_run_id === 'string' ? msg.child_run_id : '';
+  void request;
+  if (childRunId === '') {
+    throw Object.assign(new Error('subagent_session_request requires child_run_id'), { code: 'invalid_message' });
+  }
+  const r = await withRetry(
+    () => request('POST', '/subagent-sessions', {
+      body: { parent_session_id: ctx.sessionId, parent_run_id: ctx.runId, child_run_id: childRunId },
+      claimToken: ctx.claimToken,
+    }),
+    { what: `subagentSession child=${childRunId}` },
+  );
+  const d = r.data ?? {};
+  if (typeof d.session_id !== 'string' || typeof d.run_id !== 'string' || typeof d.claim_token !== 'string') {
+    // 形状不对就**不登记**：登记一个没有 token 的子等于往心跳里塞一条永远续不上租的记录。
+    throw Object.assign(new Error(`subagent-sessions response incomplete: keys=${JSON.stringify(Object.keys(d))}`),
+      { code: 'subagent_session_malformed' });
+  }
+  ctx.subagents.set(childRunId, {
+    runId: d.run_id, sessionId: d.session_id, claimToken: d.claim_token, leaseUntil: d.lease_until ?? null,
+  });
+  return d;
+}
+
+/**
+ * `subagent_run_finish` → `PUT /api/internal/runs/<childRunId>/state`，带**子自己的** claim_token（设计 §8）。
+ * 这里**不用**无限退避：终态收敛是 best-effort，让父 worker 卡在收尾里不值得——portal 不可达时
+ * 子 run 行留在 running，租约过期由 reaper 收敛成 failed(max_attempts_exceeded)。
+ * 无论成败都把子从心跳账本里摘掉：继续替一个已收尾的子续租，等于让 reaper 永远收不走它。
+ */
+async function subagentRunFinish(ctx, msg, deps = {}) {
+  const request = deps.request ?? internalRequest;
+  const childRunId = typeof msg?.child_run_id === 'string' ? msg.child_run_id : '';
+  void request;
+  const child = ctx.subagents.get(childRunId);
+  if (!child) {
+    throw Object.assign(new Error(`unknown subagent child run: ${childRunId || '(missing)'}`),
+      { code: 'subagent_child_unknown' });
+  }
+  try {
+    const body = {
+      // 状态机口径与 onWorkerFinished 同源（aborted 与 end_turn 同为 finished，issue #25 方案②）。
+      state: msg.ok || msg.termination?.reason === 'aborted' ? 'finished' : 'failed',
+      termination: msg.termination ?? (msg.ok ? { reason: 'end_turn' } : { reason: 'failed' }),
+      usage: msg.usage ?? { input_tokens: 0, output_tokens: 0 },
+      rounds: msg.rounds ?? 0,
+      ...(!msg.ok && msg.termination?.reason !== 'aborted'
+        ? { error: msg.error ?? { code: 'failed', message: 'child run failed', retryable: false } }
+        : {}),
+    };
+    const r = await request('PUT', `/runs/${encodeURIComponent(child.runId)}/state`, {
+      body, claimToken: child.claimToken,
+    });
+    return r.data;
+  } finally {
+    ctx.subagents.delete(childRunId);
+  }
 }
 
 /**
@@ -594,20 +675,25 @@ async function fetchAllTranscriptRecords(ctx, args, {
   return { records };
 }
 
-async function handleStoreRequest(ctx, method, args, deps = {}) {
+async function handleStoreRequest(ctx, method, args, deps = {}, writer = null) {
   const request = deps.request ?? internalRequest;
-  const runId = ctx.runId;
-  const sessionKey = ctx.sessionId;
+  // issue #1288（设计 §6）：**每请求的写者身份**。子的 transcript 走同一条转发，但它的 sessionKey /
+  // runId / claim_token 全是子自己的。不覆盖就会被拒两次：`assertSessionKey` 拿**父**会话比对 worker
+  // 传来的 key（不等 ⇒ 抛），而 `?run_id=` 带父 run ⇒ portal 答 400 transcript_key_mismatch。
+  // 缺省（父自己的 store 调用）逐字等于旧行为：三个字段全取 ctx。
+  const w = { runId: ctx.runId, sessionId: ctx.sessionId, claimToken: ctx.claimToken, ...(writer ?? {}) };
+  const runId = w.runId;
+  const sessionKey = w.sessionId;
   // session 端点公共 query：writer run（租约 fencing）。
   const writerQs = `?run_id=${encodeURIComponent(runId)}`;
   switch (method) {
     case 'appendRound': {
       if (sessionKey) {
-        const key = assertSessionKey(ctx, args);
+        const key = assertSessionKey(w, args);
         const record = normalizeRoundRecord(key, args?.record);
         const round = record.round;
         const r = await withRetry(
-          () => request('PUT', `/transcript/${encodeURIComponent(key)}/rounds/${round}${writerQs}`, { body: record, claimToken: ctx.claimToken }),
+          () => request('PUT', `/transcript/${encodeURIComponent(key)}/rounds/${round}${writerQs}`, { body: record, claimToken: w.claimToken }),
           { what: `appendRound key=${key} round=${round}` },
         );
         return r.data;
@@ -615,7 +701,7 @@ async function handleStoreRequest(ctx, method, args, deps = {}) {
       const record = normalizeRoundRecord(runId, args?.record);
       const round = record.round;
       const r = await withRetry(
-        () => request('PUT', `/runs/${runId}/transcript/rounds/${round}`, { body: record, claimToken: ctx.claimToken }),
+        () => request('PUT', `/runs/${runId}/transcript/rounds/${round}`, { body: record, claimToken: w.claimToken }),
         { what: `appendRound run=${runId} round=${round}` },
       );
       return r.data;
@@ -650,7 +736,7 @@ async function handleStoreRequest(ctx, method, args, deps = {}) {
       if (args?.toRound != null) qs.set('to_round', String(args.toRound));
       qs.set('pattern', String(args?.pattern ?? ''));
       const r = await withRetry(
-        () => request('GET', `/runs/${runId}/transcript/recall?${qs.toString()}`, { claimToken: ctx.claimToken }),
+        () => request('GET', `/runs/${runId}/transcript/recall?${qs.toString()}`, { claimToken: w.claimToken }),
         { what: `recall run=${runId}` },
       );
       return r.data;
@@ -663,14 +749,14 @@ async function handleStoreRequest(ctx, method, args, deps = {}) {
       if (state === 'running' || !sessionKey) {
         const endpoint = state === 'running' ? 'state' : 'runstate';
         const r = await withRetry(
-          () => request('PUT', `/runs/${runId}/${endpoint}`, { body: { state }, claimToken: ctx.claimToken }),
+          () => request('PUT', `/runs/${runId}/${endpoint}`, { body: { state }, claimToken: w.claimToken }),
           { what: `markRunState run=${runId} state=${state}` },
         );
         return r.data;
       }
-      const key = assertSessionKey(ctx, args);
+      const key = assertSessionKey(w, args);
       const r = await withRetry(
-        () => request('PUT', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { body: { state }, claimToken: ctx.claimToken }),
+        () => request('PUT', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { body: { state }, claimToken: w.claimToken }),
         { what: `markRunState key=${key} state=${state}` },
       );
       return r.data;
@@ -679,31 +765,31 @@ async function handleStoreRequest(ctx, method, args, deps = {}) {
       // run-state 快照与终态 status 分通道；快照方法属于可选的 TranscriptStore 分层能力。
       const runState = args?.runState ?? {};
       if (sessionKey) {
-        const key = assertSessionKey(ctx, args);
+        const key = assertSessionKey(w, args);
         const r = await withRetry(
-          () => request('PUT', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { body: { run_state: runState }, claimToken: ctx.claimToken }),
+          () => request('PUT', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { body: { run_state: runState }, claimToken: w.claimToken }),
           { what: `saveRunState key=${key}` },
         );
         return r.data;
       }
       const r = await withRetry(
-        () => request('PUT', `/runs/${runId}/runstate`, { body: { run_state: runState }, claimToken: ctx.claimToken }),
+        () => request('PUT', `/runs/${runId}/runstate`, { body: { run_state: runState }, claimToken: w.claimToken }),
         { what: `saveRunState run=${runId}` },
       );
       return r.data;
     }
     case 'loadRunState': {
       if (sessionKey) {
-        const key = assertSessionKey(ctx, args);
+        const key = assertSessionKey(w, args);
         const r = await withRetry(
-          () => request('GET', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { claimToken: ctx.claimToken }),
+          () => request('GET', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { claimToken: w.claimToken }),
           { what: `loadRunState key=${key}` },
         );
         log('info', 'store loadRunState', { session_key: key, restored: r?.data?.run_state != null });
         return r.data; // {run_state} 或 204 → null
       }
       const r = await withRetry(
-        () => request('GET', `/runs/${runId}/runstate`, { claimToken: ctx.claimToken }),
+        () => request('GET', `/runs/${runId}/runstate`, { claimToken: w.claimToken }),
         { what: `loadRunState run=${runId}` },
       );
       // F3（issue #43 评审）：loadRunState 仅引擎 resume 路径调用（attempt ≥ 2 的 re-claim）。
@@ -714,15 +800,15 @@ async function handleStoreRequest(ctx, method, args, deps = {}) {
     }
     case 'loadRunStateStatus': {
       if (sessionKey) {
-        const key = assertSessionKey(ctx, args);
+        const key = assertSessionKey(w, args);
         const r = await withRetry(
-          () => request('GET', `/transcript/${encodeURIComponent(key)}/runstate/status${writerQs}`, { claimToken: ctx.claimToken }),
+          () => request('GET', `/transcript/${encodeURIComponent(key)}/runstate/status${writerQs}`, { claimToken: w.claimToken }),
           { what: `loadRunStateStatus key=${key}` },
         );
         return r.data; // {status:{status,...}}；无状态时 204 → null
       }
       const r = await withRetry(
-        () => request('GET', `/runs/${runId}/runstate/status`, { claimToken: ctx.claimToken }),
+        () => request('GET', `/runs/${runId}/runstate/status`, { claimToken: w.claimToken }),
         { what: `loadRunStateStatus run=${runId}` },
       );
       return r.data;
@@ -736,20 +822,20 @@ async function handleStoreRequest(ctx, method, args, deps = {}) {
     // 返回体**原样透传**（`{added}` / `{rows}` / `{cleared}`）：判据与「非数组 ⇒ 抛」都在
     // `runner/lib/store.js` 那一层，本层不拆包也不兜底（这里改形状 = 两层对形状各有理解）。
     case 'appendRecoveryRow': {
-      const key = assertRecoverySessionKey(ctx, args);
+      const key = assertRecoverySessionKey(w, args);
       // 线上传输名与 `appendRound` 一致（`args.record`）：只有一个名字，不写 `?? args.row` 这种
       // 「两个都试试」的兼容——那会让两层对形状的理解各走各的（真出问题时报错指不到人）。
       const row = args?.record ?? null;
       const r = await withRetry(
-        () => request('PUT', `/transcript/${encodeURIComponent(key)}/recovery-rows${writerQs}`, { body: row, claimToken: ctx.claimToken }),
+        () => request('PUT', `/transcript/${encodeURIComponent(key)}/recovery-rows${writerQs}`, { body: row, claimToken: w.claimToken }),
         { what: `appendRecoveryRow key=${key} dedup=${String(row?.dedupKey)}`, maxRetries: RECOVERY_ROWS_MAX_RETRIES },
       );
       return r.data; // {added:true|false}
     }
     case 'listRecoveryRows': {
-      const key = assertRecoverySessionKey(ctx, args);
+      const key = assertRecoverySessionKey(w, args);
       const r = await withRetry(
-        () => request('GET', `/transcript/${encodeURIComponent(key)}/recovery-rows${writerQs}`, { claimToken: ctx.claimToken }),
+        () => request('GET', `/transcript/${encodeURIComponent(key)}/recovery-rows${writerQs}`, { claimToken: w.claimToken }),
         { what: `listRecoveryRows key=${key}`, maxRetries: RECOVERY_ROWS_MAX_RETRIES },
       );
       // 只留一条观测：resume 读是「引擎到底拿到没拿到证据」的唯一现场，与 loadRunState 那条同口径。
@@ -759,9 +845,9 @@ async function handleStoreRequest(ctx, method, args, deps = {}) {
       return r.data; // {rows:[…]}；空 = {rows:[]}（**不是** 204/null，本站端点永不返 204）
     }
     case 'clearRecoveryRows': {
-      const key = assertRecoverySessionKey(ctx, args);
+      const key = assertRecoverySessionKey(w, args);
       const r = await withRetry(
-        () => request('DELETE', `/transcript/${encodeURIComponent(key)}/recovery-rows${writerQs}`, { claimToken: ctx.claimToken }),
+        () => request('DELETE', `/transcript/${encodeURIComponent(key)}/recovery-rows${writerQs}`, { claimToken: w.claimToken }),
         { what: `clearRecoveryRows key=${key}`, maxRetries: RECOVERY_ROWS_MAX_RETRIES },
       );
       log('info', 'store clearRecoveryRows', { session_key: key, cleared: r?.data?.cleared === true });
@@ -1307,7 +1393,7 @@ function onWorkerMessage(ctx, runStart, msg) {
       if (msg.run_id === ctx.runId) enqueueEvent(ctx, msg.event);
       break;
     case MSG.STORE_REQUEST: {
-      handleStoreRequest(ctx, msg.method, msg.args)
+      handleStoreRequest(ctx, msg.method, msg.args, {}, msg.writer ?? null)
         .then((result) => sendIpc(ctx.worker, { type: MSG.STORE_RESPONSE, req_id: msg.req_id, ok: true, result }))
         .catch((err) => {
           const isLeaseLost = err instanceof InternalError && err.code === 'lease_lost';
@@ -1325,6 +1411,36 @@ function onWorkerMessage(ctx, runStart, msg) {
         });
       break;
     }
+    // issue #1288（设计 §6）：子 agent 会话的身份与终态。**只有 agentd 能答**——容器 token 与父的
+    // claim_token 都在它手里，worker 只有 run_id/session_id（它连 base URL 都不该知道）。
+    case MSG.SUBAGENT_SESSION_REQUEST:
+      subagentSessionRequest(ctx, msg)
+        .then((result) => sendIpc(ctx.worker, { type: MSG.SUBAGENT_SESSION_RESPONSE, req_id: msg.req_id, ok: true, result }))
+        .catch((err) => sendIpc(ctx.worker, {
+          type: MSG.SUBAGENT_SESSION_RESPONSE,
+          req_id: msg.req_id,
+          ok: false,
+          error: {
+            code: err?.code ?? 'internal',
+            message: String(err?.message ?? err),
+            retryable: err instanceof InternalError ? err.retryable : false,
+          },
+        }));
+      break;
+    case MSG.SUBAGENT_RUN_FINISH:
+      subagentRunFinish(ctx, msg)
+        .then((result) => sendIpc(ctx.worker, { type: MSG.SUBAGENT_RUN_FINISH_RESPONSE, req_id: msg.req_id, ok: true, result }))
+        .catch((err) => sendIpc(ctx.worker, {
+          type: MSG.SUBAGENT_RUN_FINISH_RESPONSE,
+          req_id: msg.req_id,
+          ok: false,
+          error: {
+            code: err?.code ?? 'internal',
+            message: String(err?.message ?? err),
+            retryable: err instanceof InternalError ? err.retryable : false,
+          },
+        }));
+      break;
     case MSG.APPROVAL_REQUEST:
       // P1：approvals 路径留空（runner §10 端点 P2 接入）。
       sendIpc(ctx.worker, { type: MSG.APPROVAL_DECISION, req_id: msg.req_id, decision: 'denied', note: 'approvals not implemented (P1)' });
@@ -1363,6 +1479,10 @@ function onWorkerMessage(ctx, runStart, msg) {
 
 function onWorkerExit(ctx, code, signal) {
   log('info', 'worker exit', { run_id: ctx.runId, code, signal });
+  // issue #1288（设计 §5）：子 run 就活在这个 worker 进程里 ⇒ 进程一死它们必死。清空本地账本就等于
+  // 「心跳不再替死子续租」，它们的 run 行会被 reaper 收敛。反过来，继续替一个死子续租就是造一个
+  // **永不收敛的僵尸 run**（reaper 只收租约过期的行）。
+  ctx.subagents?.clear?.();
   if (ctx.worker) { ctx.worker = null; ctx.workerPid = null; }
   // F4：dropped（stop/lease_lost 裁决）也必须清理 ctx——否则 state.runs 永不移除，
   // capacity=1 下 claim 循环永久停摆（评审实测路径）。dropped 不写 U2（租约已易主，写必 409），
@@ -1881,6 +2001,8 @@ if (isDirectRun) {
 // P5：resolveRunCwd 供 cwd 解析/回退语义单测；testConfig 仅暴露 capacity 默认值断言（非对外契约）。
 export {
   onWorkerFinished, onWorkerExit, initialHeartbeatGate, state, handleStoreRequest,
+  // issue #1288：子会话身份与终态收敛（`deps.request` 可注入假 HTTP，同 handleStoreRequest 的口径）。
+  subagentSessionRequest, subagentRunFinish, makeRunCtx as testMakeRunCtx,
   resolveRunCwd, buildWorkerEnv, CFG as testConfig,
   // issue #288：watchdog 巡检 / shell 子进程组账本 / 启动不变式，均为**单测可见面**（非对外契约）。
   sweepWatchdog, killShellChildGroups, applyShellLiveness, warnIfWatchdogBelowShellMax, makeRunCtx,
