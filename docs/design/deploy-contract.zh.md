@@ -328,7 +328,7 @@
 >
 > - **镜像**：只允许**预拉取/本地 build 的 `FDE_IMAGE` 不可变引用**（issue #27 双轨两形态：① `image@sha256:…`；② `sha256:<imageId>`，env §10）；拒绝任何 tag-only / 其它镜像 / `image` 为空。
 > - **网络**：只允许 `fde-<name>`（本 FDE 的网络名，与 `fde_networks.network_name` 一致）；拒绝 `backend` / `host` / `bridge` / 其它网络名。
-> - **bind mount**：**deny-by-default 前缀白名单**（#1197 2B；旧文写「尤其拒绝 `/docker/**`」，而 FDE 空间自己就在 `/docker/fde-station/users` 下，新形态下自相矛盾）。唯一被接受的源：三条 rw `USER_SPACE_ROOT/<fde>/{home,projects,cache}`（后缀集合 = 单一真值 `portal/shared/jail-mounts.js#JAIL_RUN_CWD_HOST_SUFFIXES`；目录根由 `portal/shared/user-space-dir.js#userSpaceDir` 拼出 = `<root>/<fde>`），加只读源 `USER_SPACE_ROOT/<fde>/platform/{git,skills}`（dest 固定 `/run/erix/git` / `/run/erix/skills`、mode 必须 `ro`、源必须以 `platform/git` / `platform/skills` 结尾，任一不满足即 403）（user-space §2.4 / §6.4）。**其余一律拒**——本 FDE 目录本身、其它 FDE 的目录（跨 FDE）、**`/docker` 本身、`/docker/fde-station` 与遗留的 `/docker/station-*`**、`/var/run/docker.sock`、`/`、任何含 `..` 的穿越。v0.1.x 白名单里还有第四条 `worktrees`，已随 **D8 修订 + #81 P2.5** 拆除（⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）。
+> - **bind mount**：**deny-by-default 前缀白名单**（#1197 2B；旧文写「尤其拒绝 `/docker/**`」，而 FDE 空间自己就在 `/docker/fde-station/users` 下，新形态下自相矛盾）。唯一被接受的源：三条 rw `USER_SPACE_ROOT/<fde>/{home,projects,cache}`（后缀集合 = 单一真值 `portal/shared/jail-mounts.js#JAIL_RUN_CWD_HOST_SUFFIXES`；目录根由 `portal/shared/user-space-dir.js#userSpaceDir` 拼出 = `<root>/<fde>`），加只读源 `USER_SPACE_ROOT/<fde>/platform/{git,skills}`（dest 固定 `/run/erix/git` / `/run/erix/skills`、mode 必须 `ro`、源必须以 `platform/git` / `platform/skills` 结尾，任一不满足即 403）；**再加一条宿主全局只读源** `/etc/ssl/certs` → `/run/station/ca`（#1253——第三条平台固定 ro 挂载：dest 必须全等 `/run/station/ca`、mode 必须 `ro`、源 `path.resolve` 后必须与 `/etc/ssl/certs` **逐字相等**（不是「以…结尾」）；与 git/skills 不同，这个源**不在** `USER_SPACE_ROOT` 下、不走 `<fde>/platform/...` 后缀拼接分支）（user-space §2.4 / §6.4）。**其余一律拒**——本 FDE 目录本身、其它 FDE 的目录（跨 FDE）、**`/docker` 本身、`/docker/fde-station` 与遗留的 `/docker/station-*`**、`/var/run/docker.sock`、`/`、任何含 `..` 的穿越。v0.1.x 白名单里还有第四条 `worktrees`，已随 **D8 修订 + #81 P2.5** 拆除（⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）。
 > - **禁止项（硬拒绝）**：`--privileged`、`--pid=host`、`--network=host`、`--device`、`--cap-add` 超出 §6.2 白名单、`--security-opt` 以外的任意 security 选项、`--publish`（`-p`）。
 > - **`--ip`**：只允许该 FDE `/29`（或 `/28`）内的固定位（`.2`）；其它 IP 拒绝。
 >
@@ -394,6 +394,7 @@
 | `/docker/fde-station/users/<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5，原 `erix`(1000)）：agentd 不再建 worktree，老工位里可能仍有残留目录 |
 | `/docker/fde-station/users/<fde>/cache` | `/home/<user>/cache` | `erix`(1000) |
 | `/docker/fde-station/users/<fde>/platform/git`（**`:ro`**，#399） | `/run/erix/git` | portal(root)，目录 `0755`/文件 `0644` |
+| `/etc/ssl/certs`（**`:ro`**，宿主全局，#1253） | `/run/station/ca` | 宿主系统，ro bind（宿主 CA 目录、只读；不在 `USER_SPACE_ROOT` 下、不覆盖镜像自带的 `/etc/ssl/certs`） |
 
 > 平台文件（`config.json`/`ports.json`/`AGENTS.md`/`manifest.json`）由 portal（materializer）以 root 直写宿主 bind mount（tmp+fsync+rename 原子替换），属主 root:root、模式 `0644`/`0444`，容器只读（防误改，非安全边界）——完整契约见 user-space §4/§5/§6。
 
