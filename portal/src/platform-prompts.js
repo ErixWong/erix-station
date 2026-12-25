@@ -611,9 +611,14 @@ export async function readCoachJudgePrompt({ pool, log = console, timeoutMs = re
 export async function resolveEffectiveAgentsMd({
   pool, fdeName = AGENTS_MD_EXAMPLE_FDE_NAME, locale, log, timeoutMs, resolved: preResolved = null,
 } = {}) {
+  // 旋钮只读**一次**：`timeoutMs` 没显式传时，下面每一处默认值都会各自调 `readTimeoutMs({ log })`，
+  // 而它在 `PLATFORM_PROMPTS_READ_TIMEOUT_MS` 形状非法时是要 warn 的 ⇒ 各自调 = 每次物化刷好几条
+  // 一模一样的 warn（#1254 评审必修 2：一次解析 = 至多一条 warn）。
+  const effectiveTimeoutMs = timeoutMs ?? readTimeoutMs({ log });
   // issue #1182 优化 5：调用方（claim）已经读过一次 platform_prompts ⇒ 传 `resolved` 进来共用，不再发第二条
   //   `FROM platform_prompts`；没传才自己读（旧签名向后兼容）。
-  const resolved = preResolved ?? (await loadResolved({ pool, log, timeoutMs })).resolved;
+  const resolved = preResolved
+    ?? (await loadResolved({ pool, log, timeoutMs: effectiveTimeoutMs })).resolved;
   // #1008：没显式传 locale ⇒ 按工位属主的 `users.locale` 选内置文本（读不到 / 脏值 ⇒ 中文 = 今天行为）。
   // 这个 locale 必须**随返回值一起出去**：`buildFilePlan` 才是真写盘那一层，它只能从 `platformPrompts`
   // 拿到语言（否则盘上那份永远是中文模板，而 `text` 只是预览/排障用的那一份）。
@@ -624,8 +629,10 @@ export async function resolveEffectiveAgentsMd({
   // 误报成旋钮没接上。并行 ⇒ 挂死路径回到两段（行 + max(语言, git host)）。显式传了 locale
   // 则照旧一条语言查询都不发（口径同 #1182 优化 6）。
   const [localeFromDb, gitHostUrl] = await Promise.all([
-    locale == null ? ownerLocaleOfFde(pool, fdeName, { log, timeoutMs }) : Promise.resolve(locale),
-    resolveFdeGitHostUrl({ pool, fdeName, log, timeoutMs }),
+    locale == null
+      ? ownerLocaleOfFde(pool, fdeName, { log, timeoutMs: effectiveTimeoutMs })
+      : Promise.resolve(locale),
+    resolveFdeGitHostUrl({ pool, fdeName, log, timeoutMs: effectiveTimeoutMs }),
   ]);
   const effectiveLocale = localeFromDb ?? 'zh-CN';
   return {

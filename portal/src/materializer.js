@@ -379,15 +379,15 @@ export function agentsMdIdentityLine(fdeName, locale = 'zh-CN') {
  * issue #1254：`## git` 节标题后那一行**动态行**——平台托管 git host 的地址。
  *
  * 只在调用方解析到「该工位绑了启用中的 git host」时才拼（`gitHostUrl` 非空；地址形状
- * `https://<host>`，无尾斜杠、无路径，解析在 `platform-prompts.js`）。措辞不提凭据文件、
- * 不让人读/写任何凭据（用户 2026-12-25 拍板）。
+ * `https://<host>`，无尾斜杠、无路径，解析在 `platform-prompts.js`）。措辞**不提凭据这个事儿**
+ * （不提凭据、不提凭据文件、也不说凭据怎么配：用户 2026-12-25 硬要求）。
  */
 function gitHostLine(gitHostUrl, locale) {
   if (typeof gitHostUrl !== 'string' || gitHostUrl === '') return null;
   const url = gitHostUrl.replace(/\/+$/, '');
   return locale === 'en'
-    ? `- Platform-managed git host: \`${url}\` (use \`${url}/<owner>/<repo>.git\` directly; credentials are configured automatically)`
-    : `- 平台托管 git host：\`${url}\`（直接用 \`${url}/<owner>/<repo>.git\` 即可，凭据已自动配置）`;
+    ? `- Platform-managed git host: \`${url}\` (use \`${url}/<owner>/<repo>.git\` directly)`
+    : `- 平台托管 git host：\`${url}\`（直接用 \`${url}/<owner>/<repo>.git\` 即可）`;
 }
 
 /**

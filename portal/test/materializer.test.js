@@ -1150,14 +1150,15 @@ test('#1254-M1 中英模板都含 git 主机访问范围规则（字面与位置
 test('#1254-M2 renderAgentsMdBody：给了 gitHostUrl 才附动态行（中英各一），没给逐字节不变', () => {
   const url = 'https://git.example.test';
   for (const [locale, line] of [
-    ['zh-CN', `- 平台托管 git host：\`${url}\`（直接用 \`${url}/<owner>/<repo>.git\` 即可，凭据已自动配置）`],
-    ['en', `- Platform-managed git host: \`${url}\` (use \`${url}/<owner>/<repo>.git\` directly; credentials are configured automatically)`],
+    ['zh-CN', `- 平台托管 git host：\`${url}\`（直接用 \`${url}/<owner>/<repo>.git\` 即可）`],
+    ['en', `- Platform-managed git host: \`${url}\` (use \`${url}/<owner>/<repo>.git\` directly)`],
   ]) {
     const withHost = M1008.renderAgentsMdBody({ locale, gitHostUrl: url });
     const lines = withHost.split('\n');
     assert.equal(lines[lines.indexOf('## git') + 2], line, `${locale}：动态行的字面与位置都是契约`);
-    // 措辞纪律：不提凭据文件路径、不提 token（用户决策 2026-12-25）。
-    assert.ok(!/~\/\.config|~\/\.git-credentials|token/i.test(line), `${locale}：动态行不得出现凭据文件路径 / token`);
+    // 措辞纪律（用户硬要求「别提凭据这个事儿」）：这一行不提凭据 / 不提凭据文件 / 不提 token。
+    assert.ok(!/凭据|credential|token|~\/\.git-credentials|~\/\.config/i.test(line),
+      `${locale}：动态行不得出现凭据措辞（也不提凭据文件路径 / token）`);
     // 只多这一行：把动态行抽掉后必须逐字节等于无 host 版（静态正文一字没动）。
     const stripped = withHost.split('\n');
     stripped.splice(stripped.indexOf('## git') + 2, 1);
@@ -1179,5 +1180,21 @@ test('#1254-M3 override 非空时即使传 gitHostUrl 也逐字节照搬 overrid
       `${o}${M1008.AGENTS_MD_SECTION_SEPARATOR}${M1008.agentsMdIdentityLine('x', locale)}\n`,
       `${locale}：除了标识行尾部，与今天逐字节同形`,
     );
+  }
+});
+
+test('#1254-M4 注入正文不得出现平台凭据挂载/配置路径（防把凭据面写给模型）', () => {
+  // 用户硬要求「别提凭据这个事儿」：静态正文与动态行都不许出现平台侧的凭据挂载点与 CLI 配置目录。
+  // ⚠ 既有那行 `~/.git-credentials`（教 FDE 自己追加 GitHub PAT，#1254 之前就在 main 上）**不在**这张表里：
+  //   它讲的是允许的 GitHub 下载路径上的自配写法，不是平台凭据的位置，动它就是替用户改既有文案。
+  const forbidden = ['/run/erix/git', '.config/tea', '.config/gh', '.config/glab'];
+  for (const locale of ['zh-CN', 'en']) {
+    for (const gitHostUrl of [null, 'https://git.example.test']) {
+      const body = M1008.renderAgentsMdBody({ locale, gitHostUrl });
+      for (const path of forbidden) {
+        assert.ok(!body.includes(path), `${locale}/${gitHostUrl ? '带 git host' : '无 git host'}：正文不该出现 ${path}`);
+      }
+      assert.ok(body.includes('~/.git-credentials'), `${locale}：main 上既有的自配 PAT 写法必须留着（别顺手删）`);
+    }
   }
 });

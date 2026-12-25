@@ -588,11 +588,15 @@ test('#1254P18a 绑定了启用中 git host 的工位：body 与 text 都含地�
   assert.ok(eff.text.includes('https://git.example.test:8443'), 'text 是同一份渲染，也要含');
   assert.equal(
     dynamicHostLine('https://git.example.test:8443'),
-    '- 平台托管 git host：`https://git.example.test:8443`（直接用 `https://git.example.test:8443/<owner>/<repo>.git` 即可，凭据已自动配置）',
+    '- 平台托管 git host：`https://git.example.test:8443`（直接用 `https://git.example.test:8443/<owner>/<repo>.git` 即可）',
     '动态行的字面与位置（`## git` 标题行 + 空行之后第一行）都是契约',
   );
-  assert.ok(!/~\/\.config|~\/\.git-credentials|token/.test(dynamicHostLine('https://git.example.test:8443')),
-    '这一行不得出现凭据文件路径 / token 措辞（不提凭据文件是用户决策）');
+  assert.ok(!/凭据|credential|token|~\/\.git-credentials|~\/\.config/i.test(dynamicHostLine('https://git.example.test:8443')),
+    '这一行不提凭据这个事儿（不提凭据 / 不提凭据文件 / 不提 token：用户硬要求）');
+  // 平台自己的凭据挂载与 CLI 配置目录不得出现在注入正文里（提示词只讲去哪连，不讲凭据在哪）。
+  for (const forbidden of ['/run/erix/git', '.config/tea', '.config/gh', '.config/glab']) {
+    assert.ok(!eff.body.includes(forbidden), `注入正文不得出现平台凭据路径 ${forbidden}`);
+  }
 });
 
 test('#1254P18b 没绑定 / host 停用 / 地址不是 http(s) ⇒ 正文逐字节等于无动态行版', async () => {
@@ -634,6 +638,30 @@ test('#1254P18d 覆写正文非空时不插动态行（管理员写的那份就�
   const eff = await resolveEffectiveAgentsMd({ pool, fdeName: 'alice' });
   assert.equal(eff.body, '# 管理员正文');
   assert.ok(eff.gitHostUrl, '地址仍然解析了，但不往覆写正文里添行');
+});
+
+test('#1254P18e 非法读超时旋钮：一次 resolveEffectiveAgentsMd 只留一条 warn（不随读取条数翻倍）', async () => {
+  // `readTimeoutMs` 在 env 形状非法时要 warn；一次解析里有三处读取（提示词行 / 属主语言 / git host），
+  // 各自现读旋钮 ⇒ 非法 env 就是一次物化刷三条一模一样的 warn ⇒ 入口只读一次、往下传。
+  const previous = process.env[READ_TIMEOUT_ENV_VAR];
+  try {
+    for (const withLocale of [false, true]) {
+      const { log, warns } = captureLog();
+      process.env[READ_TIMEOUT_ENV_VAR] = 'abc';        // 非法形状：不是严格十进制正整数
+      const eff = await resolveEffectiveAgentsMd({
+        pool: new PromptsFakePool({ gitHosts: GIT_HOST_BOUND }),
+        fdeName: 'alice', log,
+        ...(withLocale ? { locale: 'zh-CN' } : {}),      // 传 / 不传两档：两条读取路径都只允许一条 warn
+      });
+      assert.ok(eff.gitHostUrl, '跑的是读得到的池子 ⇒ warn 只可能来自旋钮形状');
+      assert.equal(warns.length, 1,
+        `locale=${withLocale ? '显式传入' : '自己查'} ⇒ 非法旋钮只能 warn 一次，实际 ${warns.length}：${warns.join(' | ')}`);
+      assert.match(warns[0], new RegExp(READ_TIMEOUT_ENV_VAR), 'warn 必须点名那根旋钮');
+    }
+  } finally {
+    if (previous === undefined) delete process.env[READ_TIMEOUT_ENV_VAR];
+    else process.env[READ_TIMEOUT_ENV_VAR] = previous;
+  }
 });
 
 test('#1008P16f 英文内置的逐字形状：与中文那份同要求、不含 CJK、不超 title_prompt 上限', () => {
