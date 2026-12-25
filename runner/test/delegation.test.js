@@ -27,9 +27,10 @@ import { createFileTranscriptStore, runToolLoop } from 'erix-agent';
 import {
   createStationDelegation, mergeUsage, normalizeChildTermination, terminationReasonOf,
   createLivenessThrottle, isProcessAlive, CHILD_SYSTEM_PROMPT, DELEGATE_REASON_NORMALIZATIONS,
+  CHILD_ROUNDS_UNBOUNDED,
 } from '../lib/delegation.js';
 import {
-  isDelegateEnabled, parseDelegateMax, parseDelegateChildRounds, parseDelegateChildTimeoutMs,
+  isDelegateEnabled, parseDelegateMax, parseDelegateChildTimeoutMs,
 } from '../lib/config.js';
 import { createStationFileTools, createJail } from '../lib/file-tools.js';
 import { createShellTools } from '../lib/shell-tools.js';
@@ -135,7 +136,6 @@ function harness(overrides = {}) {
     clock: overrides.clock,
     livenessIntervalMs: overrides.livenessIntervalMs,
     maxConcurrent: overrides.maxConcurrent,
-    childMaxRounds: overrides.childMaxRounds,
     childDeadlineMs: overrides.childDeadlineMs,
     ...overrides.rest,
   });
@@ -289,7 +289,7 @@ test('D5 中止级联：父 abort ⇒ 子 runToolLoop 的 signal aborted ⇒ 名
 
   // 反向：库给的 request.signal 也照样串（前台 cancel 用不到，但别把它丢了）
   assert.match(fs.readFileSync(path.join(RUNNER_DIR, 'lib', 'delegation.js'), 'utf8'),
-    /combineSignals\(\[request\.signal,\s*parentSignal\]\)/);
+    /combineSignals\(\[request\.signal,\s*parentSignal,\s*timeoutSignal\]\)/);
 });
 
 // ---------------------------------------------------------------------------
@@ -365,9 +365,6 @@ test('D7b env 边界：越界钳到边界并给出 clamped 标记（不静默回
   assert.deepEqual(parseDelegateMax('99'), { value: 8, clamped: true });
   assert.deepEqual(parseDelegateMax('垃圾'), { value: 2, clamped: false });
 
-  assert.deepEqual(parseDelegateChildRounds(undefined), { value: 8, clamped: false });
-  assert.deepEqual(parseDelegateChildRounds('99'), { value: 32, clamped: true });
-
   assert.deepEqual(parseDelegateChildTimeoutMs(undefined), { value: 240_000, clamped: false });
   assert.deepEqual(parseDelegateChildTimeoutMs('300000'), { value: 240_000, clamped: true },
     '上限必须 < 300000 的 agentd watchdog');
@@ -430,24 +427,24 @@ test('D9 deadline：config.timing.deadlineMs = clock() + 预算（不是把时�
 });
 
 test('D9b 子的 run 配置：真 runId / parentRunId / 轮数 / 折叠策略与不重放', async () => {
-  const h = harness({ childMaxRounds: 3, engineResult: { finalText: 'x' } });
+  const h = harness({ engineResult: { finalText: 'x' } });
   const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
   const cfg = h.engine.calls[0].config;
   assert.equal(cfg.run.runId, run.runId);
   assert.ok(run.runId.startsWith('sub-'), `子 runId 由库生成（sub-<uuid>）：${run.runId}`);
   assert.equal(cfg.run.parentRunId, STATION_RUN_ID);
-  assert.equal(cfg.run.maxRounds, 3);
+  // issue #1280：轮数限制退役 ⇒ 子 run 传一个足够大的哨兵（引擎要求正的安全整数、没有无限语义）。
+  assert.equal(cfg.run.maxRounds, CHILD_ROUNDS_UNBOUNDED,
+    '子 run 轮数不再设业务上限，唯一硬闸是宿主侧 AbortSignal.timeout');
   assert.equal(cfg.run.stream, true);
   assert.equal(cfg.run.replayPolicy, 'per-tool-declaration');
   // 0.35.0（S1）起不再传 strategy：名字形态已删（上游 #898），缺省策略就是引擎内置 fold-llm，
   // 且自己造策略对象反而拿不到 foldLlmOptions（summarizer 在里面）。行为不变的等价性见 worker.js 同段注记。
   assert.deepEqual(cfg.folding.context, { keepRounds: 6 });
-  // 261214-28/29：子 run 以前**没传**这两个旋钮 ⇒ 落到引擎默认（ttl=2 / minTokens=4000）
-  // ⇒ 8 轮的子 run 第 2 轮读的文件第 4 轮就只剩占位符。现在与主 run 同源（lib/fold-knobs.js）。
+  // 261214-28/29 + issue #1280：子 run 的折叠 TTL 与主 run 同源（lib/fold-knobs.js = 12），
+  // **且不随任何轮数变化**（轮数限制退役，TTL 不再从轮数取 max，否则会被拉到 100000 ⇒ 不折叠）。
   assert.equal(cfg.folding.toolResultTtl, 12,
-    '子 run 必须显式传 toolResultTtl（缺了就是引擎默认 2 轮，8 轮预算下等于读一次就忘）');
-  // 评审 MINOR①：子 run 轮数预算可调（上限 32）⇒ ttl 取 max(12, childMaxRounds)
-  assert.ok(cfg.folding.toolResultTtl >= 3, 'ttl 不得小于子 run 自己的轮数预算（3 = 本用例的 childMaxRounds）');
+    '子 run 的 toolResultTtl 固定与主 run 同源 = 12，不随轮数变化（issue #1280 解耦）');
   // 没给 modelMetadata ⇒ 拿不到 context_window ⇒ 回退值（30000），不猜
   assert.equal(cfg.folding.toolResultFoldMinTokens, 30000,
     '没有 context_window 时按回退值 30000（见 lib/fold-knobs.js）');
@@ -599,7 +596,7 @@ test('D15 worker 心跳接线：走 SHELL_LIVENESS.heartbeat（不走 emitEvent�
 // 本测钉两面：① 库的映射表（`TERMINATION_TO_STATE.max_rounds_cap === 'failed'`）**不许被改动影响**；
 // ② 那一行日志必须存在、必须是 warn、必须逐字带上「第几轮 / 预算多少 / 花了多久」。
 // ---------------------------------------------------------------------------
-test('#1128 D16 子 run 撞 max_rounds_cap：名册仍落 failed，日志出 warn 并带 rounds/maxRounds/elapsedMs', async () => {
+test('#1128 D16 子 run 撞 max_rounds_cap：名册仍落 failed，日志出 warn 并带 rounds/budgetMs/elapsedMs', async () => {
   // 时钟**必须递进**：定值时钟下 `elapsedMs` 恒为 0，那条断言就是空转（评审指出的空转面）。
   let ticks = 0;
   const h = harness({
@@ -619,11 +616,102 @@ test('#1128 D16 子 run 撞 max_rounds_cap：名册仍落 failed，日志出 war
   assert.equal(logged[0].level, 'warn', '撞墙在运维面要一眼看见（非撞墙仍是 info，见 D3）');
   const f = logged[0].fields;
   assert.equal(f.rounds, 8, '「撞在第几轮」必须逐字进日志');
-  assert.equal(f.maxRounds, 8, '「轮预算是多少」必须逐字进日志（harness 未覆盖 ⇒ = DEFAULT_CHILD_MAX_ROUNDS）');
+  // issue #1280：轮数上限退役 ⇒ 日志不再有 maxRounds，改带钳后的时间预算 budgetMs。
+  assert.equal(Object.hasOwn(f, 'maxRounds'), false, '轮数上限已退役，日志不得再带 maxRounds');
+  assert.equal(f.budgetMs, 240_000,
+    '「时间预算是多少」必须逐字进日志（harness 未覆盖 childDeadlineMs ⇒ = 默认 240000）');
   assert.equal(f.reason, 'max_rounds_cap');
   assert.equal(f.normalized, 'max_rounds_cap');
   assert.ok(Number.isSafeInteger(f.elapsedMs) && f.elapsedMs > 0,
     `elapsedMs 必须是递进时钟算出的正数：${f.elapsedMs}（定值 0 就说明 startedAt 没在引擎那一发之前取）`);
   assert.equal(Object.hasOwn(f, 'state'), false,
     '日志里不许硬写 state=completed（对撞墙是错的；终态归库的映射表判）');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1280 —— 子 run 的宿主侧时间闸：真停机（timeout）、归因（父取消优先）、预算钳位
+// ---------------------------------------------------------------------------
+
+/** 一个「等到 signal abort 才抛」的假引擎，复刻真引擎对 abort 的行为（fail() → throw，termination.reason='aborted'）。 */
+function engineHangsUntilAbort({ onSignal, rounds }) {
+  return (options) => new Promise((resolve, reject) => {
+    onSignal?.(options.signal);
+    options.signal.addEventListener('abort', () => {
+      reject(Object.assign(new Error('run aborted'), {
+        termination: { reason: 'aborted' },
+        ...(rounds !== undefined ? { rounds } : {}),
+      }));
+    });
+    setTimeout(() => reject(new Error('TEST_TIMEOUT: 子的 signal 从未 abort')), 3_000);
+  });
+}
+
+test('#1280 超时：宿主时间闸到点 abort ⇒ 名册 state/termination=timeout，日志 warn 带钳后 budgetMs 与 err.rounds', async () => {
+  let ticks = 0;
+  const h = harness({
+    childDeadlineMs: 40, // 小预算，别真等 240s
+    clock: () => (ticks += 25),
+    runToolLoopImpl: engineHangsUntilAbort({ rounds: 7 }),
+  });
+  const run = await h.delegation.execute({ action: 'run', task: 'never ends' }, parentContext());
+  const record = readRoster(h.delegation.rosterDir, run.runId);
+  assert.equal(record.state, 'timeout', `宿主超时经库映射落名册 timeout：${JSON.stringify(record)}`);
+  assert.equal(record.termination, 'timeout');
+  const logged = h.logs.filter((l) => l.msg === 'delegate child finished');
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0].level, 'warn', '超时升 warn');
+  const f = logged[0].fields;
+  assert.equal(f.reason, 'timeout');
+  assert.equal(f.normalized, 'timeout');
+  assert.equal(f.budgetMs, 40, '日志 budgetMs 是钳后的宿主预算（未传 deadlineMs ⇒ = childDeadlineMs）');
+  assert.equal(f.rounds, 7, '超时日志要读 err.rounds');
+  assert.ok(Number.isSafeInteger(f.elapsedMs) && f.elapsedMs > 0, `elapsedMs 必须是正数：${f.elapsedMs}`);
+});
+
+test('#1280 父取消优先：父 abort 时即便超时闸也在计时，仍归 aborted（不被误判 timeout）', async () => {
+  const h = harness({
+    childDeadlineMs: 60_000, // 远大于测试时长：超时闸到不了，父先 abort
+    runToolLoopImpl: engineHangsUntilAbort({}),
+  });
+  const p = h.delegation.execute({ action: 'run', task: 'long' }, parentContext());
+  await tick();
+  h.parentController.abort();
+  const run = await p;
+  const record = readRoster(h.delegation.rosterDir, run.runId);
+  assert.equal(record.state, 'aborted', `父取消优先 ⇒ aborted，不因超时逻辑变 timeout：${JSON.stringify(record)}`);
+  assert.equal(record.termination, 'aborted');
+});
+
+test('#1280 预算钳位：request.deadlineMs 只能缩短不能延长、且取整；小数/0/NaN 走配置值', async () => {
+  const FIXED = 1_700_000_000_000;
+  const mk = (budget) => harness({
+    clock: () => FIXED, childDeadlineMs: budget, engineResult: { finalText: 'x' },
+  });
+  const budgetLog = (h) => h.logs.find((l) => l.msg === 'delegate child finished').fields.budgetMs;
+  // 大于 childDeadlineMs ⇒ 钳到 childDeadlineMs（日志 budgetMs 是配置值不是模型填的）
+  {
+    const h = mk(3_000);
+    await h.delegation.execute({ action: 'run', task: 't', deadlineMs: 999_999 }, parentContext());
+    assert.equal(h.engine.calls[0].config.timing.deadlineMs, FIXED + 3_000);
+    assert.equal(budgetLog(h), 3_000, '模型给的 999999 必须被钳到 childDeadlineMs=3000');
+  }
+  // 小于 childDeadlineMs ⇒ 用模型给的（缩短）
+  {
+    const h = mk(240_000);
+    await h.delegation.execute({ action: 'run', task: 't', deadlineMs: 5_000 }, parentContext());
+    assert.equal(budgetLog(h), 5_000);
+  }
+  // 小数 ⇒ 取整
+  {
+    const h = mk(240_000);
+    await h.delegation.execute({ action: 'run', task: 't', deadlineMs: 4_000.7 }, parentContext());
+    assert.equal(h.engine.calls[0].config.timing.deadlineMs, FIXED + 4_000, '预算取整');
+  }
+  // 0 / NaN ⇒ 走配置值 childDeadlineMs
+  for (const bad of [0, NaN]) {
+    const h = mk(7_777);
+    await h.delegation.execute({ action: 'run', task: 't', deadlineMs: bad }, parentContext());
+    assert.equal(h.engine.calls[0].config.timing.deadlineMs, FIXED + 7_777, `${String(bad)} 走配置值`);
+    assert.equal(budgetLog(h), 7_777);
+  }
 });

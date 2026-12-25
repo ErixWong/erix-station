@@ -58,13 +58,10 @@ export function parseDelegateMax(raw) {
   return clampIntEnv(raw, { defaultValue: 2, min: 1, max: 8 });
 }
 
-/** 子 run 轮数预算（`ERIX_DELEGATE_CHILD_ROUNDS`，默认 8，钳 1..32）。 */
-export function parseDelegateChildRounds(raw) {
-  return clampIntEnv(raw, { defaultValue: 8, min: 1, max: 32 });
-}
-
 /**
  * 子 run 时间预算（`ERIX_DELEGATE_CHILD_TIMEOUT_MS`，默认 240000，钳 1000..240000）。
+ * issue #1280：轮数限制退役后这是子 run 的**唯一硬闸**——宿主侧用 `AbortSignal.timeout` 到点 abort，
+ * 子 run 归 `termination='timeout'`、名册 `state='timeout'`（引擎侧 `config.timing.deadlineMs` 已退役）。
  * ⚠ **上限必须 < 300000**：agentd 的 F6 watchdog 默认 300s，子 run 执行期父 worker 靠子的心跳
  * 刷 `lastIpcAt`；一旦子的预算超过 watchdog 且心跳没来（例如子卡在单个长 shell 里），
  * 父 worker 会被 SIGKILL 并**重放整条命令**（issue #288 的真机形状）。改这个上限要连 watchdog 一起想。

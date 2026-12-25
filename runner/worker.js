@@ -37,7 +37,7 @@ import { MSG, createReqIdGenerator, sendIpc, lastSendError } from './lib/ipc.js'
 import { createModelConfigProvider } from './lib/model-config.js';
 import {
   parseMaxRounds, isDelegateEnabled, parseDelegateMax,
-  parseDelegateChildRounds, parseDelegateChildTimeoutMs,
+  parseDelegateChildTimeoutMs,
 } from './lib/config.js';
 import { createStationDelegation, mergeUsage } from './lib/delegation.js';
 import { resolveRunModel, resolveModelMetadata } from './lib/llm-models.js';
@@ -1217,11 +1217,9 @@ async function startRun(msg) {
   // 关掉后 `delegation` 保持 null ⇒ executeTool 里 `delegation !== null` 那条 delegate 路由自然不通。
   if (delegateEnabled && !reviewOnly) {
     const delegateMax = parseDelegateMax(process.env.ERIX_DELEGATE_MAX);
-    const delegateRounds = parseDelegateChildRounds(process.env.ERIX_DELEGATE_CHILD_ROUNDS);
     const delegateTimeout = parseDelegateChildTimeoutMs(process.env.ERIX_DELEGATE_CHILD_TIMEOUT_MS);
     for (const [name, parsed] of [
       ['ERIX_DELEGATE_MAX', delegateMax],
-      ['ERIX_DELEGATE_CHILD_ROUNDS', delegateRounds],
       ['ERIX_DELEGATE_CHILD_TIMEOUT_MS', delegateTimeout],
     ]) {
       if (parsed.clamped) {
@@ -1255,7 +1253,6 @@ async function startRun(msg) {
         // `maxTokens` 三键在 worker.js 里只允许出现一次（#309 的防漂移锁，`model-metadata.test.js`
         // 「各只出现 1 次且全在 #309 装配段内」）⇒ 映射交给 `lib/delegation.js`，本行只递 snake_case 快照。
         engineModelMetadata,
-        childMaxRounds: delegateRounds.value,
         childDeadlineMs: delegateTimeout.value,
         maxConcurrent: delegateMax.value,
         // 中止级联的唯一入口（父 abort ⇒ 子 signal aborted）。
