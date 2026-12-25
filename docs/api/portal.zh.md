@@ -81,10 +81,10 @@
 | 管理 | `GET /api/admin/version` | **版本三格（「关于」面板）**（#586，§4.16；#1213 的 FDE 列表改页码式）。只读：服务端 / 平台侧引擎 / 每台 FDE（`items` + `pagination`），三段各自标来源；不新增错误码 |
 | 管理 | `PUT /api/admin/upload/settings` | **单文件上传上限：写**（#485 片 A，§4.15）。`{maxFileBytes}` 必须是 `1 MiB`–`1 GiB` 的 JSON 整数，否则 `400 validation_failed` 且**不落库**；**下一次上传就生效**（无缓存 ⇒ 不需重启，也不需失效任何东西）|
 | 管理 | `GET /api/admin/prompts` | **平台提示词：读**（#596 片 A，§4.19）。三块（`~/AGENTS.md` 整段覆写 / 会话标题 system / 教练判官 system）的当前值 + 生效全文 + 字节预算 + 只读清单；**表不存在 / 读失败也回 `200`**（回落内置提示词，不是 500）|
-| 管理 | `PUT /api/admin/prompts/agents-md` | **平台约定整段覆写：写**（#596 片 A，§4.19）。`{text}`（`""` = 恢复内置模板）≤ 16384 字节 + 同一条渲染闸；生效时机同上 |
+| 管理 | `PUT /api/admin/prompts/agents-md` | **平台约定整段覆写：写**（#596 片 A，§4.19）。`{text}`（`""` = 恢复内置模板）闸：注入正文 ≤ 16384 **tokens** + 同一条渲染闸；生效时机同上 |
 | 管理 | `PUT /api/admin/prompts/title-prompt` | **会话标题提示词：写**（#596 片 A，§4.19）。`{text}`（`""` = 用内置默认）≤ 2000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ **下一次改名就生效** |
 | 管理 | `PUT /api/admin/prompts/coach-judge-prompt` | **教练判官提示词：写**（#1162，§4.19）。`{text}`（`""` = 用内置 `JUDGE_SYSTEM_PROMPT`）≤ 4000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ **下一次判定就生效**；只开放判官的 system 文本，末行输出契约（`COACH_VERDICT`）不开放 |
-| 管理 | `PUT /api/admin/prompts/engine-judge-system` | **引擎判官 `system`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随 erix-agent 内置 `engine_judge_prompt_system`）≤ 2000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ 下发进引擎在第三片 B |
+| 管理 | `PUT /api/admin/prompts/engine-judge-system` | **引擎判官 `system`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随 erix-agent 内置 `engine_judge_prompt_system`）≤ 2000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ 以 ticket 里的 `engine_prompts` 下发进引擎（§4.19） |
 | 管理 | `PUT /api/admin/prompts/engine-judge-intro` | **引擎判官 `intro`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `engine_judge_prompt_intro`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
 | 管理 | `PUT /api/admin/prompts/engine-judge-instruction` | **引擎判官 `instruction`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `engine_judge_prompt_instruction`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
 | 管理 | `PUT /api/admin/prompts/engine-judge-direction` | **引擎判官 `direction`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `engine_judge_prompt_direction`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
@@ -4134,9 +4134,9 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | 会话标题提示词 | `title_prompt` | `title-llm.js` 发请求时的 system | 保存 ⇒ **下一次改名**（手工「AI 改名」与自动改名同一条解析路径）|
 | 教练判官提示词 | `coach_judge_prompt` | `coach-judge.js#judgeOnce` 发给判官的 system | 保存 ⇒ **下一次判定**（每拍现读，读不到回落内置）|
 
-与 §4.15 同口径**不缓存**：物化与改名每次现读那一行 ⇒ 保存即生效，写侧也不需要 `invalidate()`
+与 §4.15 同口径**不缓存**：claim 注入（工位约定）与改名每次现读那一行 ⇒ 保存即生效，写侧也不需要 `invalidate()`
 （没东西可失效）。表不存在 / 读失败 / 读超时 ⇒ **回落内置**（`reason` 见下），**永不 500**：
-配置面坏了不能让物化与改名挂掉。
+配置面坏了不能让 claim 注入与改名挂掉。
 
 #### 4.19-1 `GET /api/admin/prompts`
 
@@ -4146,7 +4146,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 {
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",
-                   "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
+                   "maxBytes": null, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<内置 TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
 "coachJudgePrompt": { "text": "", "isDefault": true, "defaultText": "<内置 JUDGE_SYSTEM_PROMPT>",
@@ -4205,7 +4205,7 @@ GET DTO 在 `titlePrompt` / `coachJudgePrompt` 旁边带两个**分组对象**�
 - `engineJudgePrompt`——含五格的对象：`system`、`intro`、`instruction`、`direction`、`appendix`（列 `engine_judge_prompt_system` / `_intro` / `_instruction` / `_direction` / `_appendix`）。
 - `summarizerPrompt`——含两格的对象：`system`、`promptGuide`（列 `summarizer_prompt_system` / `summarizer_prompt_guide`）。
 
-每一格由自己的 `PUT` 端点写（上面标题里的七个 slug），请求体 `{text}` 与 `title-prompt` 逐字一样；`""` = 跟随内置，超 `ENGINE_PROMPT_FIELD_MAX_BYTES`（2000）字节 ⇒ `400 validation_failed` 且 `details={field:'text', max_bytes:2000}`、**一格不落库**——与 `title` / `coach-judge` 超限同形。七格共用**同一条**写路径（那条 `FOR UPDATE → 写 → 审计` 的单条语句，见 §4.19-2/P8）；都不物化，故 `materializeEnqueued` 恒 `0`。把这些值下发进引擎（ticket / agentd / worker）在**第三片 B**；本片只建格子与读写侧。
+每一格由自己的 `PUT` 端点写（上面标题里的七个 slug），请求体 `{text}` 与 `title-prompt` 逐字一样；`""` = 跟随内置，超 `ENGINE_PROMPT_FIELD_MAX_BYTES`（2000）字节 ⇒ `400 validation_failed` 且 `details={field:'text', max_bytes:2000}`、**一格不落库**——与 `title` / `coach-judge` 超限同形。七格共用**同一条**写路径（那条 `FOR UPDATE → 写 → 审计` 的单条语句，见 §4.19-2/P8）；都不物化，故 `materializeEnqueued` 恒 `0`。下发在读侧完成：`resolveEnginePrompts` 渲染每个非空值（顺带做下面那条 `{{language}}` 替换），`assembleTicket`（`internal.js`）把它们作为 `engine_prompts` 放进 claim ticket，runner worker 消费。
 
 **管理台本身（#1177 片 D，就是这一页）**：面板渲染**十格**可编辑——上面那三条 portal 自己的，加上这七格——并按各自标题分组（引擎判官 5 段 / 摘要器 2 段）。因为 `defaultText` 是 `null`，这七格**不给「填入默认值」按钮**（给了就是谎称 portal 知道引擎内置长什么样）；取而代之的是一句「跟随引擎内置」，而空串仍是唯一确定的「跟随」信号——`null` 与 `""` 是两件事，界面把它们分开说。每格都保留实时字节计数与超限提示，且服务端仍是那道闸：`400` 只把那一格的输入框标红，草稿仍可改。保存往那一格自己的 slug 发 `{"text": …}`，并用响应 DTO 回填草稿；七格都不物化 ⇒ 面板对它们**不显示** `materializeEnqueued` 那一行（在那里说「已保存，但物化未通知」就是谎话）。面板只提「正文里可以写 `{{language}}`」，自己不展开它——替换发生在认领那一刻（见下面 `{{language}}` 那一小节：`zh-CN` ⇒ 中文、`en` ⇒ English、没设语言 ⇒ 跟随用户消息的语言）。
 
@@ -4223,7 +4223,7 @@ GET DTO 在 `titlePrompt` / `coachJudgePrompt` 旁边带两个**分组对象**�
 2. **会话标题提示词**——`platform-prompts.js` 的 `resolveEffectiveTitlePrompt`；覆写分支现在也读 locale（故管理员自己的覆写也能写 `{{language}}`）。
 3. **教练判官**——`coach-loop.js` 默认 judge：先渲染 `systemPrompt`，再追加 `coachJudgeLocaleSection`（这个顺序是承重的）。
 
-引擎判官的 5 格与摘要器的 2 格**不由 portal 在此渲染**——它们的 `{{language}}` 替换在第三片 B 的下发点做。
+引擎判官的 5 格与摘要器的 2 格由 portal 在读侧渲染（第四个渲染点）：`resolveEnginePrompts` 对每个非空值跑 `renderLanguageToken`，`engine_prompts` 随后进 claim ticket。
 
 ```
 PUT /api/admin/prompts/agents-md

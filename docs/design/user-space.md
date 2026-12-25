@@ -71,7 +71,7 @@ The earlier draft put the user space at `/srv/erix/users/<fde>/`, deliberately k
 │   │   └── glab-cli/config.yml # GitLab CLI credentials (same as above)
 │   ├── .erix/
 │   │   ├── config.json         # platform file (LLM placeholder key + endpoint + model slots)
-│   │   ├── mcp.json            # platform file (empty skeleton this iteration; MCP is not done this iteration)
+│   │   ├── mcp.json            # legacy path — no longer materialized (MCP now comes from the portal catalog, see mcp-platform.md)
 │   │   ├── manifest.json       # platform file (multi-file consistency commit point, §5.3)
 │   │   ├── skills/             # FDE/agent self-managed (the platform does not materialize its content)
 │   │   └── todos/              # FDE/agent self-managed (the platform does not materialize its content)
@@ -137,12 +137,12 @@ The earlier draft put the user space at `/srv/erix/users/<fde>/`, deliberately k
 | File (container path) | Format / schema | Writer | Reader | Permissions | Changes with allocation |
 |---|---|---|---|---|---|
 | `/home/<user>/.erix/config.json` | JSON (§4.3.2) | materializer | worker (`createJsonFileModelConfigProvider`); agentd startup validation | `0644` (root:root) | No (only endpoint/placeholder key/model slots; unrelated to ports) |
-| `/home/<user>/.erix/mcp.json` | JSON (`{"mcpServers":{}}` empty skeleton) | materializer | None this iteration (MCP not done this iteration) | `0644` | No |
+| `/home/<user>/.erix/mcp.json` | JSON (`{"mcpServers":{}}` empty skeleton) | **no longer materialized** — MCP now goes through the portal catalog (see `docs/design/mcp-platform.md`) | n/a (legacy path; reconcile treats a leftover on-disk copy as stale) | n/a | No |
 | `/home/<user>/.erix/manifest.json` | JSON (§4.3.3) | materializer | agentd / worker (multi-file consistency validation) | `0444` | Yes (generation increments with any batch) |
-| `/home/<user>/AGENTS.md` | Markdown (**workstation conventions + the source of truth for platform constraints**: directory/environment facts/clone conventions + preview access requirements chain, §4.1.2) | materializer | FDE / agent (human reading + pi hierarchical loading); runner **injects this file (and its parent/project `AGENTS.md`) into the system prompt** at run startup (#451, §4.1.2), `SYSTEM_PROMPT` only holds an "injected" notice pointer | `0644` | No |
+| `/home/<user>/AGENTS.md` | Markdown (**workstation conventions + the source of truth for platform constraints**: directory/environment facts/clone conventions + preview access requirements chain, §4.1.2) | **no longer materialized** — portal injects the conventions block into the system prompt with the ticket at claim (#451, §4.1.2; `buildFilePlan` dropped it, reconcile treats a leftover on-disk copy as stale) | FDE / agent (reads it only through the injected system prompt) | n/a (not a file on disk) | No |
 | `/home/<user>/projects/<project>/.erix/ports.json` | JSON (§4.3.1) | materializer | agentd / worker (read ports, never write, spec §8.4) | `0644` | **Yes** (this file is itself the derived view of allocation) |
-| `/home/<user>/projects/<project>/.erix/AGENTS.md` | Markdown (project-level conventions + clone guidance) | materializer | FDE / agent | `0644` | No |
-| `/home/<user>/projects/<project>/.gitignore` | Plain text (contains `.erix/`) | materializer | git (ignores platform files during clone/checkout) | `0644` | No |
+| `/home/<user>/projects/<project>/.erix/AGENTS.md` | Markdown (project-level conventions + clone guidance) | **no longer materialized** (P5 retired — project-level materialisation is gone) | FDE / agent | n/a | No |
+| `/home/<user>/projects/<project>/.gitignore` | Plain text (contains `.erix/`) | **no longer materialized** (P5 retired) | git (ignores platform files during clone/checkout) | n/a | No |
 
 > **"Platform-owned, FDE read-only" is best-effort**: realized by "file owner = root, mode `0644`/`0444`" — non-root processes inside the container (1000/1001/1002) have read permission only, no write permission. But the FDE has root/equivalent permission in its own container (runner §11.3), and can `chmod`/`chown`/delete and recreate to bypass. This is consistent with principles §1 Principle Four: **file permissions can only prevent accidental edits, not serve as a security boundary** (the real boundary is the network). Therefore these files **carry no security-sensitive content** — `config.json` holds only placeholder keys (§4.3.2), and real LLM keys never enter the container.
 
@@ -510,7 +510,7 @@ This is **a persistence gap that necessarily exists in a derived view** (the DB 
 
 | Trigger | Triggered by | Scope |
 |---|---|---|
-| onboarding (creating an FDE) | materializer (portal) | That FDE in full: the `home/` skeleton + `~/.erix/*` + `~/AGENTS.md` + empty `projects/ cache/` (v0.1.x also included an empty `worktrees/`, removed with the D8 revision + #81 P2.5) |
+| onboarding (creating an FDE) | materializer (portal) | That FDE in full: the `home/` skeleton + `~/.erix/{config,ports,capabilities}.json` + `bin/github-pinproxy.py` + empty `projects/ cache/` (v0.1.x also included an empty `worktrees/`, removed with the D8 revision + #81 P2.5; the platform conventions are **not** materialized — they are injected with the claim ticket)
 | Creating a project / deleting a project | materializer | That project directory + that FDE's `manifest.json` |
 | Port allocation / release | materializer | That project's `ports.json` + `manifest.json` |
 | **After the portal / container is rebuilt** | the materializer's **startup reconciliation** (topology §8 "on portal/Traefik startup, rebuild the missing state in full from the DB") | All FDEs in full: compare each FDE's manifest `sha256`, rematerialize when missing / inconsistent |
@@ -536,7 +536,7 @@ This is **a persistence gap that necessarily exists in a derived view** (the DB 
 - **the portal (materializer) creates the empty directory + the platform files**, **the agent does the clone of the repository content on its behalf**; the FDE first delivers its Git HTTPS credentials through the portal (#110, §4.1.1), and the two divisions of work do not overlap.
 - Sequence (creating a project, `POST /api/projects`):
   1. The DB transaction writes `projects` + `port_allocations` + route outbox (portal.md §3.3).
-  2. `sessions.js` `createSession` creates `projects/<project>/` on the host (`chown 1000:1000`, `chmod 0o2770`; **a single call ⇒ measured to land as `2770`**, and only when a second session is created for the same project does it get cleared to `0770`, see the "mixed" row of the §6.2 table). ⚠ What was written here earlier was "the materializer creates it and writes `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`"  —  **P5 has been retired as a whole** (the comment on `buildFilePlan` in `materializer.js` states it plainly), the materializer only produces `home/AGENTS.md` and `home/.erix/{config,mcp,ports}.json`, and does not create the project directory.
+  2. `sessions.js` `createSession` creates `projects/<project>/` on the host (`chown 1000:1000`, `chmod 0o2770`; **a single call ⇒ measured to land as `2770`**, and only when a second session is created for the same project does it get cleared to `0770`, see the "mixed" row of the §6.2 table). ⚠ What was written here earlier was "the materializer creates it and writes `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`"  —  **P5 has been retired as a whole** (the comment on `buildFilePlan` in `materializer.js` states it plainly), the materializer only produces `home/.erix/{config,ports,capabilities}.json` and `home/bin/github-pinproxy.py` (the platform conventions `~/AGENTS.md` are no longer materialized — injected with the claim ticket; `mcp.json` is gone — MCP comes from the portal catalog), and does not create the project directory.
   3. The FDE delivers its Git HTTPS credentials through the portal (#110; since #399 they are written into the platform-exclusive `platform/git/credentials`, bound ro into the container at `/run/erix/git`; credentials the FDE configures itself still go to `home/.git-credentials`), and the agent does the clone in the project directory on its behalf. The platform does not hand out SSH keys (an SSH private key is forced to `0600`, which conflicts with group-readable `0640`).
 
 ### 9.2 What to do when a user clone overwrites platform files
@@ -550,7 +550,7 @@ The platform **gathers all files that would conflict with a clone into `.erix/` 
 | The project root `AGENTS.md` | **Yes**: a repository usually ships its own `AGENTS.md` | **The platform does not write the project root `AGENTS.md`**  —  project-level conventions go in `.erix/AGENTS.md` (§2.3) |
 
 - **`.gitignore` conflict strategy**: what the platform writes is a **minimal** `.gitignore` (containing only `.erix/`). If the repository's own `.gitignore` overwrites the platform version during clone/checkout → the platform detects at the **next reconciliation** that `.erix/` is not ignored, and then **appends/merges the `.erix/` line** back (reads the repository `.gitignore`'s existing lines + makes sure `.erix/` is among them, atomic rewrite). This is the one and only place where "the platform merges its way back into a repository file", because it directly determines whether the platform files are disturbed by git.
-- **Clone-method guidance** (written into `.erix/AGENTS.md` and `~/AGENTS.md`): because the directory is not empty (it contains `.erix/` and `.gitignore`), the FDE uses `git init + remote add + fetch + checkout` or `clone into a temporary directory and then move it`; neither method touches `.erix/`.
+- **Clone-method guidance** (injected with the platform conventions in the system prompt; the platform no longer materializes project-level `.erix/AGENTS.md` or `.gitignore`): if the directory is non-empty (e.g. it already has `.erix/`), the FDE uses `git init + remote add + fetch + checkout` or `clone into a temporary directory and then move it`.
 
 ### 9.3 What happens if the user hand-edits a platform file
 
@@ -559,7 +559,7 @@ The platform **gathers all files that would conflict with a clone into `.erix/` 
 | `ports.json` | the agent reads the modified port view | **reconciliation rematerialization overwrites it** (the DB is the truth); it also writes `audit_log` (`materialize.drift`) + an alert (P2 notification channel, the state is queryable in P1) |
 | `config.json` | hand-editing endpoint/model/key | **reconciliation rematerialization overwrites it** with the platform value; but what actually prevents "changing the endpoint" is the network (`llm.<base>` is the only reachable target, Traefik injects the real key), so the file being modified is **harmless** (the placeholder key has no value) |
 | `manifest.json` (0444) | changing the hash / deleting the file can break the consistency check | the reader's check fails → re-read → if it still fails, alert + pause taking new runs (§5.4); reconciliation rematerialization restores it |
-| `.erix/AGENTS.md`, `~/AGENTS.md`, `.gitignore` | changing conventions (`~/AGENTS.md` also carries the single source of truth of platform constraints, §4.1.2) | reconciliation rematerialization overwrites it with the platform template value |
+| `.erix/AGENTS.md`, `~/AGENTS.md`, `.gitignore` (all **no longer materialized** — P5 retired the project-level files; the conventions live in the claim ticket injection, §4.1.2) | — (no file on disk to hand-edit; the admin console's prompt override is the one writable surface) | n/a — the injected body is read fresh from the DB at claim time |
 | `skills/`, `todos/`, `cache/`, `projects/<p>` repository content, `worktrees/` (**legacy directory**: after the D8 revision the platform no longer creates it, it may still exist in old workstations) | **legitimately FDE self-managed content, the platform does not touch it** | never overwritten, never alerted |
 
 > Unified rule: **once a platform file (the §4.1 table) drifts, the handling is uniformly "overwrite with the DB-derived value + audit + alert", never compromising to the FDE's change**; for FDE self-managed content (the §4.2 table) the platform never intervenes. This is exactly "the DB is the truth, the files are a derived view" as expressed on the write boundary (principles §1 principle three).

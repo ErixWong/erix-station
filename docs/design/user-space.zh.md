@@ -72,7 +72,7 @@
 │   │   └── glab-cli/config.yml # GitLab CLI 凭据（同上）
 │   ├── .erix/
 │   │   ├── config.json         # 平台文件（LLM 占位 key + endpoint + model slots）
-│   │   ├── mcp.json            # 平台文件（本期空骨架；MCP 本期不做）
+│   │   ├── mcp.json            # 旧通道——已不再物化（MCP 现走 portal catalog，见 mcp-platform.md）
 │   │   ├── manifest.json       # 平台文件（多文件一致性提交点，§5.3）
 │   │   ├── skills/             # FDE/agent 自管（平台不物化内容）
 │   │   └── todos/              # FDE/agent 自管（平台不物化内容）
@@ -138,12 +138,12 @@
 | 文件（容器路径） | 格式 / schema | 写方 | 读方 | 权限 | 随 allocation 变化 |
 |---|---|---|---|---|---|
 | `/home/<user>/.erix/config.json` | JSON（§4.3.2） | materializer | worker（`createJsonFileModelConfigProvider`）；agentd 启动校验 | `0644`（root:root） | 否（仅 endpoint/占位 key/model slots；与端口无关） |
-| `/home/<user>/.erix/mcp.json` | JSON（`{"mcpServers":{}}` 空骨架） | materializer | 本期无（MCP 本期不做） | `0644` | 否 |
+| `/home/<user>/.erix/mcp.json` | JSON（`{"mcpServers":{}}` 空骨架） | **不再物化**——MCP 现走 portal catalog（见 `docs/design/mcp-platform.md`） | 不适用（旧通道；对账把盘上残留当 stale 删除） | 不适用 | 否 |
 | `/home/<user>/.erix/manifest.json` | JSON（§4.3.3） | materializer | agentd / worker（多文件一致性校验） | `0444` | 是（generation 随任一批次递增） |
-| `/home/<user>/AGENTS.md` | Markdown（**工位约定 + 平台约束的单一真相**：目录/环境事实/clone 约定 + 预览访问要求链，§4.1.2） | materializer | FDE / agent（人读 + pi 逐级加载）；runner 在 run 启动时把本文件（及其上级/项目 `AGENTS.md`）**注入 system prompt**（#451，§4.1.2），`SYSTEM_PROMPT` 只放「已注入」的告知指针 | `0644` | 否 |
+| `/home/<user>/AGENTS.md` | Markdown（**工位约定 + 平台约束的单一真相**：目录/环境事实/clone 约定 + 预览访问要求链，§4.1.2） | **不再物化**——portal 在 claim 时随 ticket 把约定正文注入 system prompt（#451，§4.1.2；`buildFilePlan` 已移除它，对账把盘上残留当 stale 删除） | FDE / agent（只经注入的 system prompt 读到） | 不适用（不再是盘上文件） | 否 |
 | `/home/<user>/projects/<project>/.erix/ports.json` | JSON（§4.3.1） | materializer | agentd / worker（取端口，永不写，规格 §8.4） | `0644` | **是**（本文件就是 allocation 的派生视图） |
-| `/home/<user>/projects/<project>/.erix/AGENTS.md` | Markdown（项目级约定 + clone 指引） | materializer | FDE / agent | `0644` | 否 |
-| `/home/<user>/projects/<project>/.gitignore` | 纯文本（含 `.erix/`） | materializer | git（clone/checkout 时忽略平台文件） | `0644` | 否 |
+| `/home/<user>/projects/<project>/.erix/AGENTS.md` | Markdown（项目级约定 + clone 指引） | **不再物化**（P5 已退役项目级物化） | FDE / agent | 无 | 否 |
+| `/home/<user>/projects/<project>/.gitignore` | 纯文本（含 `.erix/`） | **不再物化**（P5 已退役） | git（clone/checkout 时忽略平台文件） | 无 | 否 |
 
 > **「平台所有、FDE 只读」是 best-effort**：由「文件属主 = root、模式 `0644`/`0444`」实现——容器内非 root 进程（1000/1001/1002）只有读权限、无写权限。但 FDE 拥有自己容器的 root/等价权限（runner §11.3），可 `chmod`/`chown`/删除重建绕过。这与 principles §1 原理四一致：**文件权限只能防误改，不能作为安全边界**（真正的边界是网络）。因此这些文件**不承载任何安全敏感内容**——`config.json` 里只有占位 key（§4.3.2），真实 LLM key 永远不进容器。
 
@@ -511,7 +511,7 @@ materializer 所有写入路径**只能由 DB 白名单值派生**，并做符�
 
 | 触发 | 触发方 | 范围 |
 |---|---|---|
-| onboarding（建 FDE） | materializer（portal） | 该 FDE 全量：`home/` 骨架 + `~/.erix/*` + `~/AGENTS.md` + 空 `projects/ cache/`（v0.1.x 还含空 `worktrees/`，已随 D8 修订 + #81 P2.5 拆除） |
+| onboarding（建 FDE） | materializer（portal） | 该 FDE 全量：`home/` 骨架 + `~/.erix/{config,ports,capabilities}.json` + `bin/github-pinproxy.py` + 空 `projects/ cache/`（v0.1.x 还含空 `worktrees/`，已随 D8 修订 + #81 P2.5 拆除；平台约定**不**物化——随 claim ticket 注入） |
 | 建项目 / 删项目 | materializer | 该项目目录 + 该 FDE `manifest.json` |
 | 端口分配 / 释放 | materializer | 该项目 `ports.json` + `manifest.json` |
 | **portal / 容器重建后** | materializer 的**启动对账**（topology §8「portal/Traefik 启动时从 DB 全量重建缺失状态」） | 全 FDE 全量：逐 FDE 比对 manifest `sha256`，缺失/不一致即重物化 |
@@ -537,7 +537,7 @@ materializer 所有写入路径**只能由 DB 白名单值派生**，并做符�
 - **portal（materializer）创建空目录 + 平台文件**，**agent 代劳 clone 仓库内容**；FDE 先经 portal 投放 Git HTTPS 凭据（#110，§4.1.1），两者分工不重叠。
 - 时序（建项目，`POST /api/projects`）：
   1. DB 事务写 `projects` + `port_allocations` + route outbox（portal.md §3.3）。
-  2. `sessions.js` `createSession` 在宿主创建 `projects/<project>/`（`chown 1000:1000`、`chmod 0o2770`；**单次调用 ⇒ 实测落 `2770`**，同项目再建一个 session 才会被清成 `0770`，见 §6.2 表「混的」那行）。⚠ 早先这里写的是「materializer 创建并写 `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`」——**P5 已整体退役**（`materializer.js` `buildFilePlan` 注释明写），materializer 只产 `home/AGENTS.md` 与 `home/.erix/{config,mcp,ports}.json`，不建项目目录。
+  2. `sessions.js` `createSession` 在宿主创建 `projects/<project>/`（`chown 1000:1000`、`chmod 0o2770`；**单次调用 ⇒ 实测落 `2770`**，同项目再建一个 session 才会被清成 `0770`，见 §6.2 表「混的」那行）。⚠ 早先这里写的是「materializer 创建并写 `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`」——**P5 已整体退役**（`materializer.js` `buildFilePlan` 注释明写），materializer 只产 `home/.erix/{config,ports,capabilities}.json` 与 `home/bin/github-pinproxy.py`（平台约定 `~/AGENTS.md` 不再物化——随 claim ticket 注入；`mcp.json` 已不再物化——MCP 走 portal catalog），不建项目目录。
   3. FDE 经 portal 投放 Git HTTPS 凭据（#110；#399 后写入平台独占的 `platform/git/credentials`，ro bind 进容器 `/run/erix/git`；FDE 自配凭据仍写 `home/.git-credentials`），由 agent 在项目目录代劳 clone。平台不下发 SSH key（SSH 私钥强制 `0600` 与组可读 `0640` 冲突）。
 
 ### 9.2 用户 clone 覆盖平台文件怎么办
@@ -551,7 +551,7 @@ materializer 所有写入路径**只能由 DB 白名单值派生**，并做符�
 | 项目根 `AGENTS.md` | **会**：仓库通常自带 `AGENTS.md` | **平台不写项目根 `AGENTS.md`**——项目级约定放 `.erix/AGENTS.md`（§2.3） |
 
 - **`.gitignore` 冲突策略**：平台写的是**最小** `.gitignore`（只含 `.erix/`）。若仓库自带 `.gitignore` 在 clone/checkout 时覆盖平台版 → 平台在**下次对账**检测到 `.erix/` 未 ignore，则**把 `.erix/` 行追加/合并**回去（读仓库 `.gitignore` 现有行 + 确保 `.erix/` 在其中，原子重写）。这是唯一一处「平台会合并回写仓库文件」的例外，因为它直接关系到平台文件不被 git 干扰。
-- **clone 方式指引**（写进 `.erix/AGENTS.md` 与 `~/AGENTS.md`）：因目录非空（含 `.erix/`、`.gitignore`），FDE 用 `git init + remote add + fetch + checkout` 或 `clone 到临时目录再搬移`；两种方式都不会触碰 `.erix/`。
+- **clone 方式指引**（随平台约定注入 system prompt；平台不再物化项目级 `.erix/AGENTS.md` 与 `.gitignore`）：目录非空时（如已含 `.erix/`），FDE 用 `git init + remote add + fetch + checkout` 或 `clone 到临时目录再搬移`。
 
 ### 9.3 用户手改平台文件会怎样
 
@@ -560,7 +560,7 @@ materializer 所有写入路径**只能由 DB 白名单值派生**，并做符�
 | `ports.json` | agent 读到被改的端口视图 | **对账重物化覆盖**（DB 是真相）；同时写 `audit_log`（`materialize.drift`）+ 告警（P2 通知通道，状态 P1 可查） |
 | `config.json` | 手改 endpoint/model/key | **对账重物化覆盖**为平台值；但真正防「改 endpoint」靠网络（`llm.<base>` 唯一可达，Traefik 注入真 key），文件被改**无害**（占位 key 无价值） |
 | `manifest.json`（0444） | 改哈希/删文件可破坏一致性校验 | 读方校验失败 → 重读 → 仍失败则告警 + 暂停领新 run（§5.4）；对账重物化恢复 |
-| `.erix/AGENTS.md`、`~/AGENTS.md`、`.gitignore` | 改约定（`~/AGENTS.md` 还携带平台约束的单一真相，§4.1.2） | 对账重物化覆盖为平台模板值 |
+| `.erix/AGENTS.md`、`~/AGENTS.md`、`.gitignore`（均**不再物化**——P5 已退役项目级文件；约定走 claim ticket 注入，§4.1.2） | —（盘上没有文件可手改；管理台提示词覆写是唯一可写面） | 无——注入正文在 claim 时从 DB 现读 |
 | `skills/`、`todos/`、`cache/`、`projects/<p>` 仓库内容、`worktrees/`（**遗留目录**：D8 修订后平台不再创建，老工位里可能还在） | **FDE 合法自管内容，平台不碰** | 永不覆盖、永不告警 |
 
 > 统一口径：**平台文件（§4.1 表）一旦漂移，一律「DB 派生值覆盖 + 审计 + 告警」，绝不向 FDE 的改动妥协**；FDE 自管内容（§4.2 表）平台永不干预。这正是「DB 是真相、文件是派生视图」在写边界上的体现（principles §1 原理三）。

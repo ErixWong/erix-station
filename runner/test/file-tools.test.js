@@ -933,3 +933,19 @@ test('#259 真机形状：readFile 传 `~/AGENTS.md` 不再撞宿主边界（上
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// #1260 F8：`writeFile` 工具描述在装配层收口为 jail 口径（库件逐字不改，只改站点克隆的 schema）。
+test('#1260-F8 writeFile 描述点明项目目录内可写、越界/只读会被拒（库件不动）', () => {
+  return withTools(async (tools) => {
+    const schema = tools.schemas.find((s) => s.name === 'writeFile');
+    assert.ok(schema, 'writeFile 必须暴露');
+    assert.match(schema.description, /inside the project directory/i, '必须点明只在项目目录（cwd）内可写');
+    assert.match(schema.description, /rejected/i, '必须点明越界/只读路径会被拒');
+    assert.doesNotMatch(schema.description, /\bany path\b/i, '不得再写「any path」这种站点假话');
+    // 其余工具描述不受影响（只动 writeFile）。
+    assert.match(tools.schemas.find((s) => s.name === 'readFile').description, /Read a text file/i, 'readFile 描述保持上游原样');
+    // vendored 库件保持逐字未改：`definitions` 仍指上游原件（jail 是站点口径，不回写库）。
+    assert.match(tools.definitions.find((d) => d.name === 'writeFile').description, /\bany path\b/,
+      'vendored 库件描述必须逐字未改（只改 station schema 克隆件）');
+  });
+});

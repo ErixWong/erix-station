@@ -162,28 +162,26 @@ export async function github_fetch({ url, action = 'clone', dir }) {
   const dest = dir ?? parseRepoName(url);
   if (path.isAbsolute(dest)) return 'dir 必须是相对当前工作目录的路径（jail 边界）。';
   if (action === 'clone' && fs.existsSync(dest) && fs.readdirSync(dest).length > 0) {
-    return `目录 ${dest} 已存在且非空：若它是同一仓库（含 tarball 快照解压出的无历史版本），用 action=update 补历史；否则换 dir。`;
+    return `目录 ${dest} 已存在且非空：若它是同一仓库的浅仓，用 action=update 补历史；否则换 dir（tarball 快照解压的目录没有 .git，update 不适用，需重新 clone）。`;
   }
 
   const steps = [];
-  const plan = action === 'update'
-    ? ['fetch', ['fetch', '--unshallow', 'origin'], ['fetch', 'origin', '+refs/heads/*:refs/remotes/origin/*']]
-    : ['clone', ['clone', url, dest], ['clone', url, dest]];
-  const [label, directArgs, proxiedArgs] = plan;
+  // update 与 clone 的 git 序列已分叉（update 要先判浅、要 reset），各走各的分支，共享同一「直连→代理」兜底。
+  if (action === 'update') return await updateRepo(dest, steps);
+
+  const label = 'clone';
+  const directArgs = ['clone', url, dest];
+  const proxiedArgs = ['clone', url, dest];
 
   // 1) 直连快试（DNS 健康时零额外开销）。
-  let attempt = action === 'update'
-    ? await runGit(directArgs[1] ? ['fetch', '--unshallow', 'origin'] : directArgs, { proxyUrl: null, timeoutMs: DIRECT_TIMEOUT_MS })
-    : await runGit(directArgs, { proxyUrl: null, timeoutMs: DIRECT_TIMEOUT_MS });
+  let attempt = await runGit(directArgs, { proxyUrl: null, timeoutMs: DIRECT_TIMEOUT_MS });
   if (attempt.code === 0 && !attempt.out.includes('[killed: timeout]')) {
     steps.push('direct-ok');
     return summarize(label, dest, steps, attempt);
   }
   steps.push('direct-failed → 判据: DNS 钉到不可达边缘（非断网），转进程内代理');
-  if (action === 'clone') {
-    // 直连尝试被杀会留下半成品 clone 目录，不清则重试必碰 already exists。
-    fs.rmSync(dest, { recursive: true, force: true });
-  }
+  // 直连尝试被杀会留下半成品 clone 目录，不清则重试必碰 already exists。
+  fs.rmSync(dest, { recursive: true, force: true });
 
   // 2) 代理重试。
   let proxy;
@@ -191,8 +189,7 @@ export async function github_fetch({ url, action = 'clone', dir }) {
     proxy = await startProxy();
     const proxyUrl = `http://127.0.0.1:${proxy.port}`;
     steps.push(`proxy@127.0.0.1:${proxy.port}`);
-    const args2 = action === 'update' ? ['fetch', 'origin', '+refs/heads/*:refs/remotes/origin/*'] : proxiedArgs;
-    attempt = await runGit(args2, { proxyUrl, timeoutMs: 120_000 });
+    attempt = await runGit(proxiedArgs, { proxyUrl, timeoutMs: 120_000 });
     if (attempt.code !== 0) {
       return `github_fetch ${label} 失败（直连与代理均败）：\n${steps.join('\n')}\n--- git 输出尾部 ---\n${attempt.out.slice(-1200)}`;
     }
@@ -202,8 +199,75 @@ export async function github_fetch({ url, action = 'clone', dir }) {
   return summarize(label, dest, steps, attempt);
 }
 
+// update：把已有仓库补全到远端的完整历史并同步工作区。描述承诺「浅/全仓 fetch+reset 补全历史」——
+// 这里兜现：浅仓先本地判浅（不触网），浅则 `fetch --unshallow`（`--unshallow` 对全仓会报错，故必须先判），
+// 全仓则普通 fetch 更新远端 ref；随后 reset 到跟踪的上游（尽力而为，失败只记原因、不把成功变失败）。
+// 所有 git 子命令都 `-C dest`（对目标仓库操作，不依赖 cwd，与 summarize 口径一致）。
+async function updateRepo(dest, steps) {
+  // 不是 git 仓库（例如 tarball 快照解压的目录）⇒ update 不适用：没有 .git 就无法 fetch/reset，
+  // 直接给可执行的指引（不要跑到 rev-parse 报一句 git 的含糊错误）。
+  if (!fs.existsSync(path.join(dest, '.git'))) {
+    return `github_fetch update 失败：${dest} 不是 git 仓库（无 .git；tarball 快照解压的目录不适用 update）⇒ 换 dir 重新 clone。`;
+  }
+  const shallowProbe = await runGit(['-C', dest, 'rev-parse', '--is-shallow-repository'], { proxyUrl: null, timeoutMs: 10_000 });
+  const isShallow = shallowProbe.out.trim() === 'true';
+  const fetchArgs = isShallow
+    ? ['-C', dest, 'fetch', '--unshallow', 'origin']
+    : ['-C', dest, 'fetch', 'origin', '+refs/heads/*:refs/remotes/origin/*'];
+
+  // 1) 直连快试（fetch 才触网，判浅 / reset 是本地操作）。
+  let attempt = await runGit(fetchArgs, { proxyUrl: null, timeoutMs: DIRECT_TIMEOUT_MS });
+  if (attempt.code === 0 && !attempt.out.includes('[killed: timeout]')) {
+    steps.push(isShallow ? 'direct-ok（--unshallow 补全浅仓）' : 'direct-ok');
+  } else {
+    steps.push('direct-failed → 判据: DNS 钉到不可达边缘（非断网），转进程内代理');
+    let proxy;
+    try {
+      proxy = await startProxy();
+      const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+      steps.push(`proxy@127.0.0.1:${proxy.port}`);
+      attempt = await runGit(fetchArgs, { proxyUrl, timeoutMs: 120_000 });
+      if (attempt.code !== 0) {
+        return `github_fetch fetch 失败（直连与代理均败）：\n${steps.join('\n')}\n--- git 输出尾部 ---\n${attempt.out.slice(-1200)}`;
+      }
+    } finally {
+      if (proxy) proxy.server.close();
+    }
+  }
+
+  // reset 到跟踪的上游（尽力而为，不阻断）：优先 origin/HEAD（clone 建立的符号引用），回退 @{u}。
+  steps.push(await resetToUpstream(dest));
+  return summarize('fetch', dest, steps, attempt);
+}
+
+// best-effort reset：不破坏本地工作（脏工作区直接跳过），只跟当前分支自己的上游；
+// 当前分支没有上游时，仅当它就是远端默认分支（origin/HEAD 指向它）才 reset 到 origin/HEAD
+// （否则在 feature 分支上把指针拖回默认分支会弄丢工作）。取不到可 reset 的上游只记原因、绝不抛。
+async function resetToUpstream(dest) {
+  const dirty = await runGit(['-C', dest, 'status', '--porcelain'], { proxyUrl: null, timeoutMs: 15_000 });
+  if (dirty.code === 0 && dirty.out.trim() !== '') {
+    return 'reset 跳过（工作区有未提交改动，保留本地工作）';
+  }
+  let ref = null;
+  const up = await runGit(['-C', dest, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { proxyUrl: null, timeoutMs: 10_000 });
+  if (up.code === 0 && up.out.trim() !== '') {
+    ref = '@{u}';
+  } else {
+    const cur = await runGit(['-C', dest, 'rev-parse', '--abbrev-ref', 'HEAD'], { proxyUrl: null, timeoutMs: 10_000 });
+    const oh = await runGit(['-C', dest, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { proxyUrl: null, timeoutMs: 10_000 });
+    const curBranch = cur.code === 0 ? cur.out.trim() : '';
+    const originHead = oh.code === 0 ? oh.out.trim() : '';
+    if (curBranch !== '' && originHead === `origin/${curBranch}`) ref = 'origin/HEAD';
+  }
+  if (!ref) return 'reset 跳过（当前分支没有上游跟踪，也不在远端默认分支上）';
+  const r = await runGit(['-C', dest, 'reset', '--hard', ref], { proxyUrl: null, timeoutMs: 30_000 });
+  if (r.code === 0) return `reset→${ref}`;
+  const tail = r.out.trim().split('\n').slice(-1)[0] ?? '';
+  return `reset 失败（${ref}）：${tail}`;
+}
+
 async function summarize(label, dest, steps, attempt) {
-  // update 语义下再 reset 到 origin/HEAD（尽力而为，不阻断）。
+  // 只读汇总：最近三条 + 提交总数（update 的补历史 / reset 已在 updateRepo 里做完，这里只呈现结果）。
   const info = await runGit(['-C', dest, 'log', '--oneline', '-3'], { proxyUrl: null, timeoutMs: 10_000 });
   const count = await runGit(['-C', dest, 'rev-list', '--count', 'HEAD'], { proxyUrl: null, timeoutMs: 10_000 });
   const depth = Number(count.out.trim()) || 0;

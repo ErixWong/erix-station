@@ -81,10 +81,10 @@
 | Admin | `GET /api/admin/version` | **the three version fields (the "About" panel)** (#586, §4.16; #1213 page-numbered FDE list). read-only: server side / platform-side engine / each FDE (`items` + `pagination`), the three sections each mark their source; no new error codes |
 | Admin | `PUT /api/admin/upload/settings` | **Single-file upload limit: write** (#485 slice A, §4.15). `{maxFileBytes}` must be a JSON integer between `1 MiB` and `1 GiB`, otherwise `400 validation_failed` and **nothing is persisted**; **the next upload takes effect** (no cache ⇒ no restart needed, and nothing needs to be invalidated)|
 | Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the three blocks (the `~/AGENTS.md` full-section override / conversation-title system / coach-judge system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
-| Admin | `PUT /api/admin/prompts/agents-md` | **Platform convention full-section override: write** (#596 slice A, §4.19). `{text}` (`""` = restore the built-in template) ≤ 16384 bytes + the same rendering gate; effective timing same as above |
+| Admin | `PUT /api/admin/prompts/agents-md` | **Platform convention full-section override: write** (#596 slice A, §4.19). `{text}` (`""` = restore the built-in template) gate: injected body ≤ 16384 **tokens** + the same rendering gate; effective timing same as above |
 | Admin | `PUT /api/admin/prompts/title-prompt` | **Conversation title prompt: write** (#596 slice A, §4.19). `{text}` (`""` = use the built-in default) ≤ 2000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next rename** |
 | Admin | `PUT /api/admin/prompts/coach-judge-prompt` | **Coach judge prompt: write** (#1162, §4.19). `{text}` (`""` = use the built-in `JUDGE_SYSTEM_PROMPT`) ≤ 4000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next judgement**; only the judge's system text is opened, the trailing output contract (`COACH_VERDICT`) is not |
-| Admin | `PUT /api/admin/prompts/engine-judge-system` | **Engine judge `system`: write** (#1177 slice A, §4.19). `{text}` (`""` = follow the built-in `engine_judge_prompt_system` in erix-agent) ≤ 2000 bytes; **no materialization** (`materializeEnqueued` always `0`) ⇒ delivery into the engine happens in slice B |
+| Admin | `PUT /api/admin/prompts/engine-judge-system` | **Engine judge `system`: write** (#1177 slice A, §4.19). `{text}` (`""` = follow the built-in `engine_judge_prompt_system` in erix-agent) ≤ 2000 bytes; **no materialization** (`materializeEnqueued` always `0`) ⇒ delivered into the engine as `engine_prompts` in the claim ticket (§4.19) |
 | Admin | `PUT /api/admin/prompts/engine-judge-intro` | **Engine judge `intro`: write** (#1177 slice A, §4.19). `{text}` (`""` = follow built-in `engine_judge_prompt_intro`) ≤ 2000 bytes; no materialization ⇒ `materializeEnqueued` `0` |
 | Admin | `PUT /api/admin/prompts/engine-judge-instruction` | **Engine judge `instruction`: write** (#1177 slice A, §4.19). `{text}` (`""` = follow built-in `engine_judge_prompt_instruction`) ≤ 2000 bytes; no materialization ⇒ `materializeEnqueued` `0` |
 | Admin | `PUT /api/admin/prompts/engine-judge-direction` | **Engine judge `direction`: write** (#1177 slice A, §4.19). `{text}` (`""` = follow built-in `engine_judge_prompt_direction`) ≤ 2000 bytes; no materialization ⇒ `materializeEnqueued` `0` |
@@ -4147,9 +4147,9 @@ configuration called "override with an empty document" (the identity line is app
 | Conversation-title prompt | `title_prompt` | the system used when `title-llm.js` sends the request | save ⇒ **the next rename** (manual "AI rename" and automatic rename share one parsing path)|
 | Coach judge prompt | `coach_judge_prompt` | the `system` message `coach-judge.js#judgeOnce` sends to the judge | save ⇒ **the next judgement** (read fresh every tick, falls back to the built-in when unreadable) |
 
-Same wording as §4.15: **no cache** —— materialisation and renaming read that row fresh every time ⇒ saving takes effect at once, and the write side needs no `invalidate()` either
+Same wording as §4.15: **no cache** —— claim-time injection (the platform conventions) and renaming read that row fresh every time ⇒ saving takes effect at once, and the write side needs no `invalidate()` either
 (there is nothing to invalidate). A missing table / a failed read / a read timeout ⇒ **fall back to the built-in** (`reason` below), **never a 500**:
-a broken configuration surface must not take materialisation and renaming down with it.
+a broken configuration surface must not take claim-time injection and renaming down with it.
 
 #### 4.19-1 `GET /api/admin/prompts`
 
@@ -4164,7 +4164,7 @@ a broken configuration surface must not take materialisation and renaming down w
                    // the body alone — no identity line.
                    "body": "# FDE 工位约定\n…", "defaultBody": "# FDE 工位约定\n…",
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant "# FDE Seat Conventions" is at :367
-                   "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
+                   "maxBytes": null, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
   "coachJudgePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in JUDGE_SYSTEM_PROMPT>",
@@ -4223,7 +4223,7 @@ The GET DTO carries two **grouped** objects next to `titlePrompt` / `coachJudgeP
 - `engineJudgePrompt` — an object with five cells: `system`, `intro`, `instruction`, `direction`, `appendix` (columns `engine_judge_prompt_system` / `_intro` / `_instruction` / `_direction` / `_appendix`).
 - `summarizerPrompt` — an object with two cells: `system`, `promptGuide` (columns `summarizer_prompt_system` / `summarizer_prompt_guide`).
 
-Each cell is written by its own `PUT` endpoint (the seven slugs in the heading above), request body `{text}` exactly like `title-prompt`; `""` = follow the built-in, over `ENGINE_PROMPT_FIELD_MAX_BYTES` (2000) bytes ⇒ `400 validation_failed` with `details={field:'text', max_bytes:2000}` and **nothing persisted** — the same shape as `title` / `coach-judge` over-limit. All seven share **one** write path (the single `FOR UPDATE → write → audit` statement, see §4.19-2/P8); none is materialized, so `materializeEnqueued` is always `0`. Delivery of these values into the engine (ticket / agentd / worker) is **slice B**; this slice only builds the cells and the read/write side.
+Each cell is written by its own `PUT` endpoint (the seven slugs in the heading above), request body `{text}` exactly like `title-prompt`; `""` = follow the built-in, over `ENGINE_PROMPT_FIELD_MAX_BYTES` (2000) bytes ⇒ `400 validation_failed` with `details={field:'text', max_bytes:2000}` and **nothing persisted** — the same shape as `title` / `coach-judge` over-limit. All seven share **one** write path (the single `FOR UPDATE → write → audit` statement, see §4.19-2/P8); none is materialized, so `materializeEnqueued` is always `0`. Delivery is done on the read side: `resolveEnginePrompts` renders each non-empty value (applying the `{{language}}` substitution below) and `assembleTicket` (`internal.js`) puts them into the claim ticket as `engine_prompts`, which the runner worker consumes.
 
 **The console itself (#1177 slice D, the panel)**: the panel renders **ten** editable cells — the three portal-owned blocks above plus these seven — grouped under their own headings (engine judge 5 / summarizer 2). Because `defaultText` is `null`, those seven cells offer **no "fill in the default" button** (that button would claim portal knows what the engine's built-in looks like); in its place the cell states that it follows the engine built-in, and an empty string stays the one unambiguous follow signal — a `null` and a `""` are two different facts and the console keeps them apart. Every cell keeps the live byte counter and the over-limit hint, and the server stays the gate: a `400` marks that one textarea red and leaves the draft editable. Saving sends `{"text": …}` to that cell's own slug and refills the drafts from the response DTO; since none of the seven is materialized, the panel shows **no** `materializeEnqueued` line for them (saying "saved but not notified" there would be a lie). The panel only mentions `{{language}}` as a token the text may contain and never expands it — the replacement happens at claim time (see the `{{language}}` subsection below: `zh-CN` ⇒ 中文, `en` ⇒ English, no language set ⇒ follow the language of the user message).
 
@@ -4241,7 +4241,7 @@ Any configurable prompt body may contain the literal token `{{language}}`; at re
 2. **Session title prompt** — `resolveEffectiveTitlePrompt` in `platform-prompts.js`; the override branch now reads locale too (so the admin's own override can contain `{{language}`).
 3. **Coach judge** — `coach-loop.js` default judge: `systemPrompt` is rendered first, then `coachJudgeLocaleSection` is appended (the order is load-bearing).
 
-The engine judge's 5 cells and the summarizer's 2 cells are **not** rendered by portal here — their `{{language}}` substitution is done at the delivery point in slice B.
+The engine judge's 5 cells and the summarizer's 2 cells are rendered by portal on the read side (a fourth render point): `resolveEnginePrompts` runs `renderLanguageToken` over each non-empty value before `engine_prompts` goes into the claim ticket.
 
 ```
 PUT /api/admin/prompts/agents-md
