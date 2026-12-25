@@ -188,7 +188,12 @@ describe('#1220 三种 required 组合渲染不同表单（无勾选框）', () 
   });
 });
 
-describe('#1220 一次点击串联与免口令', () => {
+// ⚠ 超时口径（#830 既有裁定，见 `router.spec.ts:5-15`）：本 describe 下用例会真导航落到工作台 `/`
+// （懒加载路由块 + 整棵子树首次渲染，实测冷启动 ~3.1s），吃 vitest 默认 **5s** ⇒ 机器被抢 CPU 时
+// `Test timed out in 5000ms` 假红（#1242 取证：36 忙等满载下这条实测 5981ms，断言当时并未失败）。
+// ⇒ 只给这一类用例显式 `{ timeout: 20_000 }`；**不许**搬到轻用例上，也**不许**改 `vite.config.ts`
+// 的全局 `testTimeout` 绕过（#830 明确否掉：那会把真卡死的诊断时间一并拉长）。
+describe('#1220 一次点击串联与免口令', { timeout: 20_000 }, () => {
   it('口令 → TOTP：两发都过才落地', async () => {
     const seen: string[] = [];
     vi.stubGlobal('fetch', loginFetch((url, init) => {
