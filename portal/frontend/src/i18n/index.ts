@@ -15,7 +15,9 @@
 import { createI18n } from 'vue-i18n';
 import { readLocaleCookie, writeLocaleCookie, readLocaleChosenCookie, writeLocaleChosenCookie } from '../lib/localeCookie';
 import { zhCN, type MessageSchema } from './locales/zh-CN';
-import { en } from './locales/en';
+// #1270：`en` 不再静态 import——改由 `ensureLocale` 里的动态 `import('./locales/en')` 按需加载，
+// 让它退出首屏静态闭包。`zh-CN` 是 `fallbackLocale` + 默认语言，`detectLocale`/`seedLocaleCookie`
+// 等同步链路必须能同步渲染出当前语言文案，故继续静态、永远打进首屏。
 
 /** 支持的 locale 列表（新增语言时同步补 locales/<locale>.ts 与 messages）。 */
 export const LOCALES = ['zh-CN', 'en'] as const;
@@ -137,13 +139,53 @@ export function seedLocaleCookie(): void {
   writeLocaleCookie(i18n.global.locale.value);
 }
 
+/**
+ * #1270：非当前语言的语言表**按需加载**。
+ *
+ * 只有 `zh-CN` 静态打进首屏（它是 `fallbackLocale` + 默认语言，启动/切换等同步链路要能同步出文案）。
+ * 其余语言（现在只有 `en`）从首屏静态闭包里摘出去、放进一个动态 chunk，切到该语言时才 `import()`。
+ * 模块图静态扫描只认 `import(...)` 这个**动态**调用点，故 `en` 不进 `WorkbenchView` 的静态 imports
+ * （口径见 `scripts/frontend-firstload-budget.mjs`：只沿 `imports` 递归、排除 `dynamicImports`）。
+ */
+const localeLoaders: Partial<Record<AppLocale, () => Promise<MessageSchema>>> = {
+  // 动态 import 出来的 `en` 仍受 `satisfies MessageSchema` 约束，取值天然满足 `MessageSchema`。
+  en: () => import('./locales/en').then((m) => m.en),
+};
+
+/** 正在加载 / 已加载的 promise 缓存：同一语言并发调用只 `import()` 一次。 */
+const localeLoading = new Map<AppLocale, Promise<void>>();
+
+/**
+ * 确保某语言的语言表已就绪：已在实例里则同步 resolve；否则动态 `import()` 并 `setLocaleMessage`。
+ * 返回的 promise **永不 reject**——加载失败时吞掉异常并清缓存（下次可重试），期间保持旧语言：
+ * `fallbackLocale` 的 `zh-CN` 始终静态在内存里，新语言的每个键都会先回落到它，绝不渲染裸键名。
+ */
+export function ensureLocale(locale: AppLocale): Promise<void> {
+  if (i18n.global.availableLocales.includes(locale)) return Promise.resolve();
+  const inflight = localeLoading.get(locale);
+  if (inflight) return inflight;
+  const loader = localeLoaders[locale];
+  if (!loader) return Promise.resolve(); // 既无静态表又无 loader：交给 fallback，别吊死调用方
+  const pending = loader()
+    .then((table) => {
+      i18n.global.setLocaleMessage(locale, table);
+    })
+    .catch(() => {
+      localeLoading.delete(locale); // 加载失败：清缓存允许重试；本次保持旧语言（不裸键名）
+    });
+  localeLoading.set(locale, pending);
+  return pending;
+}
+
 /** 构造 i18n 实例（单测用它模拟「刷新后按持久化偏好初始化」）。 */
 export function createAppI18n() {
   return createI18n<[MessageSchema], AppLocale, false>({
     legacy: false,
     locale: detectLocale(),
     fallbackLocale: DEFAULT_LOCALE,
-    messages: { 'zh-CN': zhCN, en },
+    // #1270：只静态带 `zh-CN`（`fallbackLocale` + 默认语言）；`en` 由 `ensureLocale` 动态加载后注入。
+    // 只给一份 messages 是有意为之（`en` 不进首屏），故对 `messages` 做一次窄化断言绕过「缺 en 键」。
+    messages: { 'zh-CN': zhCN } as unknown as Record<AppLocale, MessageSchema>,
   });
 }
 
@@ -158,7 +200,7 @@ export const i18n = createAppI18n();
  * 账号语言种子（`applyAccountLocale`）调用时**不传** `fromUser` ⇒ 不立标记，这样「跟随账号默认语言」
  * 的判据（`hasUserChosenLocale`）不会被种子自己污染。
  */
-export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): void {
+export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): Promise<void> {
   i18n.global.locale.value = locale;
   document.documentElement.lang = locale;
   try {
@@ -191,6 +233,13 @@ export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): voi
       /* 禁用 cookie：退化成只有 localStorage 那份标记（同一 origin 内仍生效） */
     }
   }
+  // #1270：切到「尚未加载」的语言时把它的语言表动态 import 进来。语义=「保留旧语言直到新语言就绪」：
+  // 上面已同步把 `locale.value` 指到新语言，但新语言的表此刻可能还没加载；因 `zh-CN` 是 `fallbackLocale`
+  // 且始终静态在内存里，新语言的每个键都会先回落到 `zh-CN`（旧语言）而**不会渲染裸键名**，`ensureLocale`
+  // 完成后 `setLocaleMessage` 触发响应式、界面自动重渲染成新语言。返回该 promise 供调用方（尤其单测）
+  // 等待加载完成；cookie / localStorage / userChosen / fromUser 各写仍**逐字不变**、同步先落，故忽略
+  // 返回值的老调用方（`applyAccountLocale`、语言开关等）行为不破坏。切到 `zh-CN`（静态那份）时立即 resolve。
+  return ensureLocale(locale);
 }
 
 // 初始加载同步 <html lang>（index.html 静态值为 zh-CN，需按检测结果纠正）。
