@@ -106,7 +106,7 @@ describe('termination reason 单一常量（issue #212）', () => {
     // ⚠ 为什么必须**重核**而不是只改字面量：这个常量唯一的用途就是逼人重读一遍 reason 全集——
     // 只改字面量等于把 tripwire 拆了：它会一直绿，哪怕上游哪天多产一个 reason，前端就会拿**没有
     // 文案的 reason** 上屏（#236 那条「任何 reason 都不许裸英文上屏」的红线随之破）。
-    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.39.0'); // 工单 chore-261221-01 / issue #1202：0.39.0 追号（已重核 reason 全集与 RETRYABLE_CODES；0.39.0 的改动全在折叠/摘要/历史块渲染与事件面（src/ diff 49 differ + 6 新增 + 3 删除，新增事实档事件 max_tokens_tool_use_dropped、选项白名单下沉 option-names.js），不在本族上：现验两版发布包上 termination.js 与 providers/errors.js、payload.js、timeout.js diff -q 均 rc=0（逐字节相同 ⇒ reason 字面值集合一字未动）、orchestrator.d.ts 的 reason 联合 JSDoc :342 / TS :597 仍是同九值同序、persistence_failed 定值三元现读在 orchestrator.js:1589-1593（比 0.38.4 下移 61 行）、makePersistenceFailure 仍在 run-error-helpers.js:47（字面量 :49）、RETRYABLE_CODES 仍四码）
+    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.39.1'); // 工单 chore-261225-03 / issue #1255：0.39.1 追号（已重核 reason 全集与 RETRYABLE_CODES；0.39.1 的改动全在回忆工具提示词与工具面证据（src/ diff 9 differ + 0 新增 + 0 删除，上游 #1205：TTL 折叠占位符与 recall_ask 的 nextStep 只在 recall_read 真在工具面上时才提到它、工具上下文新增 additive 键 recallTools），不在本族上：现验两版发布包上 termination.js 与 providers/errors.js、payload.js、timeout.js diff -q 均 rc=0（逐字节相同 ⇒ reason 字面值集合一字未动）、orchestrator.d.ts 本版 rc=0 无 differ（reason 联合 JSDoc :342 / TS :597 仍是同九值同序）、persistence_failed 定值三元现读在 orchestrator.js:1589-1593（行号与 0.39.0 相同）、makePersistenceFailure 仍在 run-error-helpers.js:47（字面量 :49）、RETRYABLE_CODES 仍四码）
     for (const legacy of LEGACY_TERMINATION_REASONS) expect(TERMINATION_REASON_SET.has(legacy)).toBe(false);
   });
 
