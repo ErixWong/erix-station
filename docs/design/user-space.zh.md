@@ -72,7 +72,7 @@
 │   │   └── glab-cli/config.yml # GitLab CLI 凭据（同上）
 │   ├── .erix/
 │   │   ├── config.json         # 平台文件（LLM 占位 key + endpoint + model slots）
-│   │   ├── mcp.json            # 平台文件（本期空骨架；MCP 本期不做）
+│   │   ├── mcp.json            # 旧通道——已不再物化（MCP 现走 portal catalog，见 mcp-platform.md）
 │   │   ├── manifest.json       # 平台文件（多文件一致性提交点，§5.3）
 │   │   ├── skills/             # FDE/agent 自管（平台不物化内容）
 │   │   └── todos/              # FDE/agent 自管（平台不物化内容）
@@ -138,7 +138,7 @@
 | 文件（容器路径） | 格式 / schema | 写方 | 读方 | 权限 | 随 allocation 变化 |
 |---|---|---|---|---|---|
 | `/home/<user>/.erix/config.json` | JSON（§4.3.2） | materializer | worker（`createJsonFileModelConfigProvider`）；agentd 启动校验 | `0644`（root:root） | 否（仅 endpoint/占位 key/model slots；与端口无关） |
-| `/home/<user>/.erix/mcp.json` | JSON（`{"mcpServers":{}}` 空骨架） | materializer | 本期无（MCP 本期不做） | `0644` | 否 |
+| `/home/<user>/.erix/mcp.json` | JSON（`{"mcpServers":{}}` 空骨架） | **不再物化**——MCP 现走 portal catalog（见 `docs/design/mcp-platform.md`） | 不适用（旧通道；对账把盘上残留当 stale 删除） | 不适用 | 否 |
 | `/home/<user>/.erix/manifest.json` | JSON（§4.3.3） | materializer | agentd / worker（多文件一致性校验） | `0444` | 是（generation 随任一批次递增） |
 | `/home/<user>/AGENTS.md` | Markdown（**工位约定 + 平台约束的单一真相**：目录/环境事实/clone 约定 + 预览访问要求链，§4.1.2） | **不再物化**——portal 在 claim 时随 ticket 把约定正文注入 system prompt（#451，§4.1.2；`buildFilePlan` 已移除它，对账把盘上残留当 stale 删除） | FDE / agent（只经注入的 system prompt 读到） | 不适用（不再是盘上文件） | 否 |
 | `/home/<user>/projects/<project>/.erix/ports.json` | JSON（§4.3.1） | materializer | agentd / worker（取端口，永不写，规格 §8.4） | `0644` | **是**（本文件就是 allocation 的派生视图） |

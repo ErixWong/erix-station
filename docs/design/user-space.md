@@ -71,7 +71,7 @@ The earlier draft put the user space at `/srv/erix/users/<fde>/`, deliberately k
 │   │   └── glab-cli/config.yml # GitLab CLI credentials (same as above)
 │   ├── .erix/
 │   │   ├── config.json         # platform file (LLM placeholder key + endpoint + model slots)
-│   │   ├── mcp.json            # platform file (empty skeleton this iteration; MCP is not done this iteration)
+│   │   ├── mcp.json            # legacy path — no longer materialized (MCP now comes from the portal catalog, see mcp-platform.md)
 │   │   ├── manifest.json       # platform file (multi-file consistency commit point, §5.3)
 │   │   ├── skills/             # FDE/agent self-managed (the platform does not materialize its content)
 │   │   └── todos/              # FDE/agent self-managed (the platform does not materialize its content)
@@ -137,7 +137,7 @@ The earlier draft put the user space at `/srv/erix/users/<fde>/`, deliberately k
 | File (container path) | Format / schema | Writer | Reader | Permissions | Changes with allocation |
 |---|---|---|---|---|---|
 | `/home/<user>/.erix/config.json` | JSON (§4.3.2) | materializer | worker (`createJsonFileModelConfigProvider`); agentd startup validation | `0644` (root:root) | No (only endpoint/placeholder key/model slots; unrelated to ports) |
-| `/home/<user>/.erix/mcp.json` | JSON (`{"mcpServers":{}}` empty skeleton) | materializer | None this iteration (MCP not done this iteration) | `0644` | No |
+| `/home/<user>/.erix/mcp.json` | JSON (`{"mcpServers":{}}` empty skeleton) | **no longer materialized** — MCP now goes through the portal catalog (see `docs/design/mcp-platform.md`) | n/a (legacy path; reconcile treats a leftover on-disk copy as stale) | n/a | No |
 | `/home/<user>/.erix/manifest.json` | JSON (§4.3.3) | materializer | agentd / worker (multi-file consistency validation) | `0444` | Yes (generation increments with any batch) |
 | `/home/<user>/AGENTS.md` | Markdown (**workstation conventions + the source of truth for platform constraints**: directory/environment facts/clone conventions + preview access requirements chain, §4.1.2) | **no longer materialized** — portal injects the conventions block into the system prompt with the ticket at claim (#451, §4.1.2; `buildFilePlan` dropped it, reconcile treats a leftover on-disk copy as stale) | FDE / agent (reads it only through the injected system prompt) | n/a (not a file on disk) | No |
 | `/home/<user>/projects/<project>/.erix/ports.json` | JSON (§4.3.1) | materializer | agentd / worker (read ports, never write, spec §8.4) | `0644` | **Yes** (this file is itself the derived view of allocation) |

@@ -2,7 +2,7 @@
 
 > **Language:** English · [简体中文](coach.zh.md)
 
-> **Status**: design draft v2 (went through one independent review, the 10 required fixes applied). Implementation not started yet. The acceptance criteria are in §13, the delivery slices in §14.
+> **Status**: design draft v2 (went through one independent review, the 10 required fixes applied). Implementation is underway: the coach loop (`portal/src/coach-loop.js` — `runCoachForSession` / `startCoachLoop`) and the judge (`portal/src/coach-judge.js`) are in place; the remaining slices are in §14, acceptance criteria in §13.
 > **Positioning**: **a built-in feature**. Not a macro (the 5th kind of `macro-kinds`), and not an "extension / script" either (this repo has none and will not introduce a third kind of mechanism).
 > Why it is built-in ⇒ §1; its mapping onto pi's `coach` extension ⇒ §2.
 
