@@ -200,7 +200,7 @@ test('#946 runner/lib/skill-snapshot.js 的只读区与 canonical 逐字相等',
 });
 
 // ---- jail 挂载：platform/skills 单一真值 ----
-test('#946 JAIL_MOUNTS 有 platform/skills（ro、非 cwd）；buildJailBinds 出第 5 条 bind', () => {
+test('#946 JAIL_MOUNTS 有 platform/skills（ro、非 cwd）；buildJailBinds 出第 5 条 bind（#1253 后共 6 条）', () => {
   const m = jailMountByKey('skills');
   assert.ok(m, '缺 skills 挂载条目');
   assert.equal(m.hostSuffix, 'platform/skills');
@@ -215,6 +215,8 @@ test('#946 JAIL_MOUNTS 有 platform/skills（ro、非 cwd）；buildJailBinds �
     '/srv/erix/users/alice/cache:/home/erix/cache',
     '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
     '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
+    // #1253：第三条平台固定 ro 挂载——宿主 CA 库（全局绝对源）。
+    '/etc/ssl/certs:/run/station/ca:ro',
   ]);
-  assert.equal(JAIL_MOUNTS.length, 5);
+  assert.equal(JAIL_MOUNTS.length, 6);
 });

@@ -130,6 +130,8 @@ test('buildContainerConfig：不 publish 端口 / bind mount 只允许本 FDE / 
     '/srv/erix/users/alice/cache:/home/erix/cache',
     '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
     '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
+    // #1253：第三条平台固定 ro 挂载——宿主 CA 库（全局绝对源，不在用户空间下）。
+    '/etc/ssl/certs:/run/station/ca:ro',
   ]);
   // 只接自己的 /29
   assert.equal(body.HostConfig.NetworkMode, 'fde-alice');

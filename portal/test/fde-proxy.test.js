@@ -604,6 +604,39 @@ test('#1197-2B bind 前缀白名单：收本 FDE 的 home/projects/cache(rw) 与
   assert.match(validateBindAllowlist('/docker/alice/platform/git', '/home/erix/git', 'ro', A), /destination must be/);
 });
 
+// issue #1253：宿主 CA 库→/run/station/ca 是「全局宿主源」（不在用户空间下）。
+// 验三件：① 合法形态（源全等 /etc/ssl/certs + dest 全等 + ro）放行；② rw / 错 dest /
+// 其它宿主源全拒；③ 经 create body（带 fdeName）也能零拒因过闸。
+test('#1253 validateBindAllowlist 对全局宿主 CA 库放行、其余形态全拒', () => {
+  const A = { fdeName: 'alice', userSpaceRootHost: '/docker', userSpaceRoot: '/docker' };
+  // 收：源/dest/mode 三条全对
+  assert.equal(validateBindAllowlist('/etc/ssl/certs', '/run/station/ca', 'ro', A), null);
+  // 拒：rw 模式
+  assert.match(validateBindAllowlist('/etc/ssl/certs', '/run/station/ca', 'rw', A), /global host CA bind/);
+  // 拒：缺省模式（未写 :ro）
+  assert.match(validateBindAllowlist('/etc/ssl/certs', '/run/station/ca', undefined, A), /global host CA bind/);
+  // 拒：错 dest（把宿主 CA 库挂到别处）
+  assert.match(validateBindAllowlist('/etc/ssl/certs', '/home/erix/ca', 'ro', A), /global host CA bind destination/);
+  // 拒：其它宿主源挂到 /run/station/ca（只看 dest 不够，源必须逐字相等）
+  assert.match(validateBindAllowlist('/etc/ssl/private', '/run/station/ca', 'ro', A), /global host CA bind source/);
+  // 拒：后缀拼接的伪源（endsWith 会被骗，这里必须不被骗）
+  assert.match(validateBindAllowlist('/etc/ssl/certs-extra', '/run/station/ca', 'ro', A), /global host CA bind source/);
+});
+
+test('#1253 宿主 CA 库 bind 经 create body（带 fdeName）零拒因，错形态被拒', () => {
+  const withBinds = (binds) => okBody({ HostConfig: { ...okBody().HostConfig, Binds: binds } });
+  // 正例：合法形态过闸（不报任何因）
+  assert.deepEqual(
+    validateCreateBody(withBinds(['/etc/ssl/certs:/run/station/ca:ro']), CFG), [],
+    '宿主 CA 库合法 bind 应零拒因（否则真开户 create_policy_denied）');
+  // 反例：rw
+  assert.ok(validateCreateBody(withBinds(['/etc/ssl/certs:/run/station/ca:rw']), CFG)
+    .some((r) => r.includes('global host CA bind')), 'rw 应被拒');
+  // 反例：其它宿主源
+  assert.ok(validateCreateBody(withBinds(['/etc/ssl/private:/run/station/ca:ro']), CFG)
+    .some((r) => r.includes('global host CA bind')), '/etc/ssl/private 应被拒');
+});
+
 test('#1197-2B docker.sock 与非名单路径经 create body 被拒', () => {
   const withBinds = (binds) => okBody({ HostConfig: { ...okBody().HostConfig, Binds: binds } });
   // docker.sock 仍一律拒（字符串级黑名单，先于白名单）

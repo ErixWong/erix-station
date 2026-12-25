@@ -21,7 +21,7 @@ import { provisionFdePreviewPorts } from './portalloc.js';
 import { allocSeq } from './seq.js';
 import { broadcastRevoke, drainQueueAfterRun, runEndPartialKeys, retirePartialBuffer } from './internal.js';
 // issue #676：bind mount 表（含宿主子目录 / 容器目标）的单一真值——不再在本文件拄一遍。
-import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
+import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE } from '../shared/jail-mounts.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
 import { revokeFdeLlmConfigTx, syncFdeLlmBindingOnOnboard } from './llm.js';
 import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential, assertNotLastActiveAdminOnDeactivate } from './git-credential.js';
@@ -149,6 +149,9 @@ export function parseMemoryLimit(value) {
 
 /** 断言 bind source realpath 仍在 userSpaceRoot 内（防 symlink 逃逸；不存在则交给 docker 报错）。 */
 function assertBindSourceInsideRoot(userSpaceRoot, bindSource) {
+  // #1253：全局宿主源（宿主 CA 库 `/etc/ssl/certs`）本就不在用户空间下——按白名单放行这一条，
+  // 不进越界判定；其它越界源（symlink 逃逸等）仍拒。
+  if (bindSource && path.resolve(bindSource) === HOST_CA_SOURCE) return;
   let resolved;
   try {
     resolved = fs.realpathSync(bindSource);

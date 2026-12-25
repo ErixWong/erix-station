@@ -24,7 +24,7 @@ import { pathToFileURL } from 'node:url';
 // #1197 里程碑 2B：FDE 目录名与 jail 子目录集合的**单一真值**都来自 portal/shared。
 // 不在 proxy 里再写一份 `'fde-'` 字面量 / 再写一份段名校验（见 deploy/fde-proxy/Dockerfile 已 COPY portal/shared）。
 import { userSpaceDir, CONTAINER_NAME_PREFIX } from '../../portal/shared/user-space-dir.js';
-import { JAIL_RUN_CWD_HOST_SUFFIXES } from '../../portal/shared/jail-mounts.js';
+import { JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE, HOST_CA_DEST } from '../../portal/shared/jail-mounts.js';
 
 const NAME_SEG = '[^/]+';
 
@@ -77,6 +77,9 @@ const PLATFORM_GIT_DEST = '/run/erix/git';
 // #946：平台技能只读快照的固定容器内挂载点（源必须 <fde>/platform/skills）——与 git 同构的
 // 第二条「平台固定 ro 挂载」；deny-by-default 下不列它就会被字段级 allowlist 拒（真机 create 失败）。
 const PLATFORM_SKILLS_DEST = '/run/erix/skills';
+// #1253：第三条平台固定 ro 挂载——宿主 CA 库（`/etc/ssl/certs`）→ 容器 `/run/station/ca`（只读）。
+// 它作为 `globalSource` 条目进了下面的 PLATFORM_RO_MOUNTS（单一真值）：宿主源是**全局绝对路径**
+// （不在用户空间下），不参与 `<fde>/platform/...` 拼接；dest / mode / 源三条均**全等**判定。
 // 平台固定 ro 挂载点白名单：dest → { hostSuffix, label, matchSrc }。新增一条平台 ro 挂载 = 这里加一行。
 // issue #960：**导出**是为了让「proxy 白名单 vs portal 的 `jail-mounts.js`」有一道
 // 集合相等的闸（两份手抄常量，改一处不改另一处就红）。别把它变回私有——那样闸只能
@@ -84,6 +87,8 @@ const PLATFORM_SKILLS_DEST = '/run/erix/skills';
 export const PLATFORM_RO_MOUNTS = Object.freeze({
   [PLATFORM_GIT_DEST]: { hostSuffix: 'platform/git', label: 'git', suffix: `platform${path.sep}git` },
   [PLATFORM_SKILLS_DEST]: { hostSuffix: 'platform/skills', label: 'skills', suffix: `platform${path.sep}skills` },
+  // #1253：宿主 CA 库——**全局宿主源**（带 `globalSource`，不走 `<fde>/platform/...` 拼接），源固定 /etc/ssl/certs。
+  [HOST_CA_DEST]: { globalSource: true, hostAbsolute: HOST_CA_SOURCE, label: 'ca' },
 });
 const NETWORK_NAME_RE = /^fde-[a-z0-9-]+$/;
 const CONTAINER_NAME_RE = /^\/fde-[a-z0-9-]+$/;
@@ -343,9 +348,33 @@ export function validateContainerDest(dest, { allowPlatformGit = false } = {}) {
 /** 由平台 ro 挂载的源后缀（如 `platform/git`）反查其 dest 与 spec；无则 null。 */
 function platformMountBySrcSuffix(relNorm) {
   for (const [dest, spec] of Object.entries(PLATFORM_RO_MOUNTS)) {
+    if (spec.globalSource) continue; // #1253：全局宿主源没有 hostSuffix，不参与后缀反查。
     if (spec.hostSuffix === relNorm) return { dest, spec };
   }
   return null;
+}
+
+/**
+ * #1253：全局宿主源（宿主 CA 库 → /run/station/ca、只读）的**全等**特判。不在用户空间下，
+ * 不能用 `<fde>/platform/...` 后缀拼接判。三条全等（dest 全等 / mode=ro / 源 path.resolve 后全等，
+ * 不看 endsWith）。返回理由串（非空即拒）；null = 合法。
+ */
+export function validateGlobalHostSource(src, dest, mode) {
+  if (dest !== HOST_CA_DEST) {
+    return `global host CA bind destination must be ${HOST_CA_DEST}: ${src}:${dest}`;
+  }
+  if (path.resolve(String(src ?? '')) !== HOST_CA_SOURCE) {
+    return `global host CA bind source must be exactly ${HOST_CA_SOURCE}: ${src}`;
+  }
+  if (mode !== 'ro') {
+    return `global host CA bind must be "${HOST_CA_SOURCE}:${HOST_CA_DEST}:ro": ${src}:${dest}:${mode ?? ''}`;
+  }
+  return null;
+}
+
+/** 是否是「指向全局宿主 CA 库」的 bind（源或 dest 命中即进特判，防把 /etc/ssl/certs 偷偷挂到别的 dest）。 */
+function isGlobalHostSourceBind(src, dest) {
+  return dest === HOST_CA_DEST || path.resolve(String(src ?? '')) === HOST_CA_SOURCE;
 }
 
 /**
@@ -367,6 +396,9 @@ export function validateBindAllowlist(src, dest, mode, { fdeName, userSpaceRootH
   if (typeof fdeName !== 'string' || fdeName === '') return 'bind create missing fde name';
   // 拒绝含 `..` 段的穿越：`fde-alice/home/../home` 被 resolve 会塌成合法名 `fde-alice/home`，故必须按**原始段**判。
   if (String(src).split('/').includes('..')) return `bind source contains ".." (traversal): ${src}`;
+
+  // #1253：全局宿主源（宿主 CA 库 → /run/station/ca:ro）不在本 FDE 用户空间下，先于 rel 判定特判。
+  if (isGlobalHostSourceBind(src, dest)) return validateGlobalHostSource(src, dest, mode);
 
   const fdeRoot = userSpaceDir(userSpaceRootHost || userSpaceRoot, fdeName);
   const rel = path.relative(fdeRoot, path.resolve(src));
@@ -628,6 +660,12 @@ export function validateCreateBody(body, opts = {}) {
           continue;
         }
         const [src, dest, mode] = parts;
+        // #1253：全局宿主源（宿主 CA 库 → /run/station/ca:ro）不在用户空间下，先于 fdeName 分支特判（create 与非 create 路径同口径）。
+        if (isGlobalHostSourceBind(src, dest)) {
+          const globalReason = validateGlobalHostSource(src, dest, mode);
+          if (globalReason) reasons.push(globalReason);
+          continue;
+        }
         // #1197 2B：有 fdeName（真实 create，proxy 从 `?name=fde-<fde>` 推得）⇒ 走**显式前缀白名单**。
         // 白名单已含源后缀/dest/mode/ro 全部判据；拒就记因并跳过，过再跑 realpath 防 symlink 逃逸（P3）。
         if (fdeName) {
