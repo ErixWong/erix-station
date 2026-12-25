@@ -89,9 +89,45 @@ export function buildTar(entries) {
 // 捕获
 // ---------------------------------------------------------------------------
 
+// issue #1273 B：git 不能以 agentd（持 ERIX_STATION_TOKEN）的身份跑——用户仓库是外部输入，
+// git 子进程默认继承 agentd 环境（含 token），且仓库本地配置可能执行程序。
+// 降权到 worker UID + 清 capabilities 后经最小 env 跑，token / NODE_OPTIONS / LD_* 一概不进 git 进程。
+// UID/GID 取值与 agentd.js:58-59 同源。命令拼装抽成纯函数便于单测（不依赖能否真降权）。
+// 不设 GIT_CONFIG_NOSYSTEM：runner 镜像 /etc/gitconfig 有 safe.directory=*，降权后读 1000 属主仓库需要它。
+export function buildArtifactGitCommand(args, { workerUid, workerGid, pathEnv } = {}) {
+  return {
+    file: 'setpriv',
+    argv: [
+      `--reuid=${workerUid}`,
+      `--regid=${workerGid}`,
+      '--init-groups',
+      '--bounding-set=-all',
+      '--inh-caps=-all',
+      '--ambient-caps=-all',
+      '--no-new-privs',
+      'git',
+      // 四个 -c 一律防「仓库本地配置执行程序」（fsmonitor / hooksPath 是会 fork 外部程序的入口）。
+      '-c', 'core.fsmonitor=false',
+      '-c', 'core.hooksPath=/dev/null',
+      '-c', 'core.pager=cat',
+      '-c', 'credential.helper=',
+      ...args,
+    ],
+    env: { PATH: pathEnv, HOME: '/nonexistent' },
+  };
+}
+
 function defaultGitExec(args) {
+  const workerUid = Number(process.env.FDE_WORKER_UID || process.env.ERIX_WORKER_UID || 1002);
+  const workerGid = Number(process.env.FDE_WORKER_GID || process.env.ERIX_WORKER_GID || 1000);
+  const { file, argv, env } = buildArtifactGitCommand(args, {
+    workerUid, workerGid, pathEnv: process.env.PATH,
+  });
   return new Promise((resolve) => {
-    execFile('git', args, { timeout: 30000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
+    // fail-closed：只认「setpriv 降权 + 四 -c + 最小 env」这一条路。setpriv 起不来（本机非 root 无
+    // initgroups 特权 / 生产缺 setpriv）就直接不采（resolve(null)）——绝不回退到「agentd 身份 + 无 -c 的裸 git」：
+    // 那会让恶意仓库的 core.fsmonitor 以 uid 1001（持 token）执行并读 agentd 的 /proc/<pid>/environ。
+    execFile(file, argv, { timeout: 30000, maxBuffer: 64 * 1024 * 1024, env }, (err, stdout) => {
       resolve(err ? null : stdout);
     });
   });
@@ -164,14 +200,24 @@ export async function captureArtifact({ runId, cwd, maxBytes = ARTIFACT_MAX_BYTE
     entries.push({ name: 'diff.patch', data: Buffer.from(diff, 'utf8') });
   }
 
+  // 仓库边界基准（realpath）：realCwd 解析失败（目录不存在等）时 snapshot 一律不采。
+  const realCwd = (() => { try { return fs.realpathSync(cwd); } catch { return null; } })();
   const snapshot = (rel) => {
     if (truncated || Date.now() > captureDeadline) { truncated = true; return; }
+    if (realCwd === null) return;
     const abs = path.join(cwd, rel);
     let buf;
     try {
-      const st = fs.statSync(abs);
-      if (!st.isFile()) return;
-      buf = fs.readFileSync(abs);
+      // issue #1273 C：lstat 不跟随 symlink——未跟踪 symlink 若指向仓库外（如 /proc/self/environ），
+      // 旧的 statSync/readFileSync 会把 agentd 的环境变量打进 artifact。
+      // realpath 边界校验：`../` 或中间目录是 symlink 的绕法也挡掉，real 必须落在 realCwd 内。
+      const st = fs.lstatSync(abs);
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      const real = fs.realpathSync(abs);
+      if (real !== realCwd && !real.startsWith(realCwd + path.sep)) return;
+      // O_NOFOLLOW：Linux 上对 symlink 直接 ELOOP，封死 lstat→open 之间的竞态替换。
+      const fd = fs.openSync(abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try { buf = fs.readFileSync(fd); } finally { fs.closeSync(fd); }
     } catch { return; }
     if (used + buf.length > maxBytes) { truncated = true; return; }
     const name = `files/${String(files.length).padStart(6, '0')}`;
@@ -184,7 +230,9 @@ export async function captureArtifact({ runId, cwd, maxBytes = ARTIFACT_MAX_BYTE
     if (truncated) break;
     const abs = path.join(cwd, rel);
     let st;
-    try { st = fs.statSync(abs); } catch { continue; }
+    // lstat：symlink 不当作目录展开（否则未跟踪 symlink 指向仓库外目录会被递归读取）；
+    // symlink 落入下方 snapshot 分支，由其中的 lstat/realpath/O_NOFOLLOW 拦住。
+    try { st = fs.lstatSync(abs); } catch { continue; }
     if (st.isDirectory()) {
       // porcelain 对全新未跟踪目录整体折叠（`?? src/`）→ 递归展开成文件清单。
       for (const sub of walkFiles(abs)) {

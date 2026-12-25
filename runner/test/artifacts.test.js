@@ -7,9 +7,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import zlib from 'node:zlib';
 import {
+  buildArtifactGitCommand,
   buildTar,
   parseUntrackedPaths,
   walkFiles,
@@ -52,6 +53,17 @@ function makeGitProject({ dirty = true } = {}) {
     fs.writeFileSync(path.join(root, 'src', 'app.js'), 'export const x = 1;\n');
   }
   return { root };
+}
+
+/** 真实 git 执行器（测试注入用）。fail-closed 后 defaultGitExec 只走 setpriv 降权，
+ *  本机非 root 无法降权 ⇒ 直跑 git 会返回 null。故给需要真 git 的用例显式注入直跑 git 的执行器，
+ *  让「tar/快照」逻辑与「降权机制」解耦（降权由 buildArtifactGitCommand 单测单独覆盖）。 */
+function realGitExec(args) {
+  return new Promise((resolve) => {
+    execFile('git', args, { timeout: 30000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
+      resolve(err ? null : stdout);
+    });
+  });
 }
 
 test('buildTar：ustar 结构可被系统 tar 解出（校验和/对齐正确）', () => {
@@ -103,7 +115,7 @@ test('walkFiles：排除 .git/node_modules/.notes，符号链接跳过', () => {
 test('captureArtifact（git）：tar 含 diff.patch（修改）+ 新文件快照 + manifest', async () => {
   const { root } = makeGitProject();
   try {
-    const res = await captureArtifact({ runId: 'run1', cwd: root });
+    const res = await captureArtifact({ runId: 'run1', cwd: root, gitExec: realGitExec });
     assert.ok(res);
     const entries = untar(zlib.gunzipSync(res.buffer));
     // diff.patch 含已跟踪文件的修改
@@ -168,7 +180,7 @@ test('captureArtifact：空项目目录 / 无变更 → null（不上传，表�
   const { root } = makeGitProject({ dirty: false });
   try {
     // 无 diff、无 untracked（干净仓库）
-    assert.equal(await captureArtifact({ runId: 'run4', cwd: root }), null);
+    assert.equal(await captureArtifact({ runId: 'run4', cwd: root, gitExec: realGitExec }), null);
     assert.equal(await captureArtifact({ runId: 'run5', cwd: path.join(root, 'nope') }), null);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -229,5 +241,81 @@ test('captureAndUploadArtifact：正常路径上传 bundle（sha/size/manifest �
     assert.equal(got.manifest.run_id, 'run8');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1273 B：git 经 setpriv 降权 + 四 -c + 最小 env（不泄漏 token）。命令拼装是纯函数，
+// 与本机能否真降权无关，故单测直接验它返回的 {file, argv, env}。
+// ---------------------------------------------------------------------------
+test('buildArtifactGitCommand：file=setpriv，argv 含降权 flags 与 git 与四 -c，env 无 token（issue #1273 B）', () => {
+  const savedToken = process.env.ERIX_STATION_TOKEN;
+  process.env.ERIX_STATION_TOKEN = 'should-never-appear-in-git-env';
+  try {
+    const { file, argv, env } = buildArtifactGitCommand(
+      ['-C', '/repo', 'status', '--porcelain'],
+      { workerUid: 1002, workerGid: 1000, pathEnv: '/usr/bin:/bin' },
+    );
+    assert.equal(file, 'setpriv');
+    assert.ok(argv.includes('--reuid=1002'), 'reuid=workerUid');
+    assert.ok(argv.includes('--regid=1000'), 'regid=workerGid');
+    assert.ok(argv.includes('--init-groups'));
+    assert.ok(argv.includes('--bounding-set=-all'));
+    assert.ok(argv.includes('--inh-caps=-all'));
+    assert.ok(argv.includes('--ambient-caps=-all'));
+    assert.ok(argv.includes('--no-new-privs'));
+    assert.ok(argv.includes('git'), 'argv 含 git');
+    assert.ok(argv.includes('core.fsmonitor=false'), '含 -c core.fsmonitor=false');
+    assert.ok(argv.includes('core.hooksPath=/dev/null'));
+    assert.ok(argv.includes('core.pager=cat'));
+    assert.ok(argv.includes('credential.helper='));
+    // 顺序：git 在降权 flags 之后；四个 -c 在 git 之后、用户 args 之前。
+    const gi = argv.indexOf('git');
+    assert.ok(gi >= 0 && argv.indexOf('--no-new-privs') < gi, 'setpriv flags 在 git 之前');
+    assert.ok(argv.indexOf('core.fsmonitor=false') > gi, '-c 在 git 之后');
+    assert.ok(argv.indexOf('-C') > argv.indexOf('credential.helper='), '用户 args 排在 -c 之后');
+    // env：最小（仅 PATH + HOME），绝不带 token / NODE_OPTIONS。
+    assert.equal(env.PATH, '/usr/bin:/bin');
+    assert.equal(env.HOME, '/nonexistent');
+    assert.ok(!('ERIX_STATION_TOKEN' in env), 'env 里没有 ERIX_STATION_TOKEN');
+    assert.ok(!('NODE_OPTIONS' in env), 'env 里没有 NODE_OPTIONS');
+    assert.deepEqual(Object.keys(env).sort(), ['HOME', 'PATH'], 'env 只有 PATH + HOME');
+  } finally {
+    if (savedToken === undefined) delete process.env.ERIX_STATION_TOKEN; else process.env.ERIX_STATION_TOKEN = savedToken;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1273 C：未跟踪 symlink 把仓库外内容（agentd 的 /proc/self/environ 同型）打进 artifact。
+// 真仓库里放一个未跟踪 symlink 指向仓库外含秘密字符串的文件 ⇒ artifact 搜不到该字符串；
+// 再放一个普通未跟踪文件 ⇒ 仍被快照进去（证明没把功能砍掉）。用真实 git 注入执行器枚举未跟踪。
+// ---------------------------------------------------------------------------
+test('captureArtifact（git）：未跟踪 symlink 指向仓库外秘密文件不被收，普通未跟踪文件仍快照（issue #1273 C）', async () => {
+  const { root } = makeGitProject(); // 含 README 修改 + server.js/src/app.js 未跟踪
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-art-outside-'));
+  try {
+    const secretFile = path.join(outside, 'secret.txt');
+    fs.writeFileSync(secretFile, 'TOP-SECRET-SYMLINK');
+    fs.symlinkSync(secretFile, path.join(root, 'leak-link')); // 未跟踪 symlink → 仓库外秘密
+    fs.writeFileSync(path.join(root, 'normal-untracked.txt'), 'plain-content-ok'); // 普通未跟踪文件
+
+    const res = await captureArtifact({ runId: 'sym', cwd: root, gitExec: realGitExec });
+    assert.ok(res, '有产物');
+    const entries = untar(zlib.gunzipSync(res.buffer));
+    const manifest = JSON.parse(entries.get(ARTIFACT_MANIFEST_NAME).toString('utf8'));
+    const paths = manifest.files.map((f) => f.path);
+
+    assert.ok(!paths.includes('leak-link'), '未跟踪 symlink 不进快照');
+    // 整包（diff.patch + 所有文件条目 + manifest）里都搜不到秘密字符串。
+    const blob = Buffer.concat([...entries.values()]).toString('latin1');
+    assert.ok(!blob.includes('TOP-SECRET-SYMLINK'), '秘密字符串没进 artifact');
+
+    // 普通未跟踪文件仍被快照进去（功能没被砍）。
+    assert.ok(paths.includes('normal-untracked.txt'), '普通未跟踪文件仍被快照');
+    const normal = manifest.files.find((f) => f.path === 'normal-untracked.txt');
+    assert.equal(entries.get(normal.tar).toString('utf8'), 'plain-content-ok');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });
