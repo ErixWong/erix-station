@@ -115,7 +115,20 @@ const IDENTITY_PATTERN = /TOKEN|SECRET|PASSWORD|(^|_)KEY($|_)|VERSION|(^|_)NAME$
 // 明确**不是旋钮**的白名单条目：proxy 必须放行容器进程的基线环境，否则任何
 // `docker create` 都会被拒；runner 侧不显式读它（node/子进程继承）。登记它才不会
 // 被「白名单里但没人读」的判据误报成死光纤。
-const PASS_THROUGH_KEYS = new Set(['PATH']);
+// #1253：七个 CA env 与 PATH 同族——它们不是本站可调旋钮，值是常量（指镜像内标准路径），
+// 消费方是容器内的**运行时**（node TLS 读 NODE_EXTRA_CA_CERTS、curl/git/openssl/python 读各自那一个），
+// 不是 runner JS 的 `process.env`——所以「runner 不读」是设计如此、不是死光纤。值由 provisioner 注入、
+// 由 entrypoint 把宿主 CA 合并进这些路径后才有意义。
+const PASS_THROUGH_KEYS = new Set([
+  'PATH',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'REQUESTS_CA_BUNDLE',
+  'PIP_CERT',
+  'CURL_CA_BUNDLE',
+  'GIT_SSL_CAINFO',
+]);
 
 const NAME_RE = /^[A-Z][A-Z0-9_]{2,}$/;
 
