@@ -36,8 +36,8 @@ import { attachLoopWatch, envInt, idleDelayMs, MAX_BACKOFF_MS_SAFE, sleepCancell
 // `applyMode` 是 `restart`：新值只落在**之后新建的容器**上，已在跑的容器要重建才生效。
 import {
   readProvisionerIdleBackoffMaxMs,
-  readDelegateMax, readDelegateChildRounds, readDelegateChildTimeoutMs,
-  DELEGATE_MAX_DEFAULT, DELEGATE_CHILD_ROUNDS_DEFAULT, DELEGATE_CHILD_TIMEOUT_MS_DEFAULT,
+  readDelegateMax, readDelegateChildTimeoutMs,
+  DELEGATE_MAX_DEFAULT, DELEGATE_CHILD_TIMEOUT_MS_DEFAULT,
   // #677 P3 第八批：FDE env 旋钮 7 根同样从「启动期 env 快照」改成建容器时现读（DB > env（过闸）> 默认）。
   readFdeMaxRounds, readFdeShellTimeoutMs, readFdeShellMaxTimeoutMs, readFdeShellOutputMaxBytes,
   readFdeArtifactCaptureBudgetMs, readFdeMcpConfigTimeoutMs, readFdeAgentdCapacity,
@@ -238,21 +238,19 @@ function passthroughRunnerEnvValue(key) {
  * 三个读各自一份缓存与在飞槽（不共用），所以这一层是 `Promise.all` 三趟而不是共用一个结果。
  * `pool` 缺失（旧调用方 / 单测）⇒ 热读自己会落到 env/默认那一档，不抛（口径 1）。
  *
- * @param {object} opts `{ pool?, config?, env?, log?, now?, readMax?, readRounds?, readChildTimeoutMs? }`
- *   三个 `read*` 是单测注入缝（钉「注入的值就是现读的值」不靠真库）。
- * @returns {Promise<{max:number, childRounds:number, childTimeoutMs:number}>}
+ * @param {object} opts `{ pool?, config?, env?, log?, now?, readMax?, readChildTimeoutMs? }`
+ *   两个 `read*` 是单测注入缝（钉「注入的值就是现读的值」不靠真库）。
+ * @returns {Promise<{max:number, childTimeoutMs:number}>}
  */
 export async function resolveDelegateEnv({
   pool = null, config = null, env = process.env, log = console, now = Date.now,
-  readMax = readDelegateMax, readRounds = readDelegateChildRounds,
-  readChildTimeoutMs = readDelegateChildTimeoutMs,
+  readMax = readDelegateMax, readChildTimeoutMs = readDelegateChildTimeoutMs,
 } = {}) {
-  const [max, childRounds, childTimeoutMs] = await Promise.all([
+  const [max, childTimeoutMs] = await Promise.all([
     readMax({ pool, config, env, log, now }),
-    readRounds({ pool, config, env, log, now }),
     readChildTimeoutMs({ pool, config, env, log, now }),
   ]);
-  return { max, childRounds, childTimeoutMs };
+  return { max, childTimeoutMs };
 }
 
 /**
@@ -350,7 +348,6 @@ export function buildContainerConfig({
       // 那种启动期快照。⚠ 新值只落在**之后新建的容器**（已在跑的容器自带那份 env ⇒ `applyMode: restart`，
       // 要重建才生效）。runner 侧 `runner/lib/config.js` 的钳位作为最后一道防线**保留不动**。
       `ERIX_DELEGATE_MAX=${delegateEnv?.max ?? DELEGATE_MAX_DEFAULT}`,
-      `ERIX_DELEGATE_CHILD_ROUNDS=${delegateEnv?.childRounds ?? DELEGATE_CHILD_ROUNDS_DEFAULT}`,
       `ERIX_MCP_CONFIG_TIMEOUT_MS=${fdeEnv?.mcpConfigTimeoutMs ?? FDE_MCP_CONFIG_TIMEOUT_MS_DEFAULT}`,
       `ERIX_DELEGATE_CHILD_TIMEOUT_MS=${delegateEnv?.childTimeoutMs ?? DELEGATE_CHILD_TIMEOUT_MS_DEFAULT}`,
       // issue #557：终局正文「文本化工具调用」特征集（runner 读 `ERIX_FINAL_TEXT_TOOLCALL_MARKERS`）。

@@ -46,7 +46,8 @@ const ENV_LEGS_EXCEPTIONS = new URL('../../deploy/env-legs-exceptions.json', imp
 const DELEGATE_KEYS = [
   'ERIX_DELEGATE_ENABLED',
   'ERIX_DELEGATE_MAX',
-  'ERIX_DELEGATE_CHILD_ROUNDS',
+  // #1280 退役 `ERIX_DELEGATE_CHILD_ROUNDS`：子 run 的唯一硬闸是 `ERIX_DELEGATE_CHILD_TIMEOUT_MS`
+  //（宿主侧 AbortSignal.timeout），轮数预算不再是可配旋钮 ⇒ 三腿齐的键集合从 4 降为 3。
   'ERIX_DELEGATE_CHILD_TIMEOUT_MS',
 ];
 
@@ -81,7 +82,7 @@ function runnerDefaults() {
   return {
     ERIX_DELEGATE_ENABLED: isDelegateEnabled(undefined) ? '1' : '0', // 从真函数取（2026-11-09 翻向：未设 ⇒ 开）
     ERIX_DELEGATE_MAX: String(parseDelegateMaxRef(undefined).value),
-    ERIX_DELEGATE_CHILD_ROUNDS: String(parseDelegateChildRoundsRef(undefined).value),
+    // `ERIX_DELEGATE_CHILD_ROUNDS` 已随 #1280 退役（runner 侧 `parseDelegateChildRounds` 也没了）
     ERIX_DELEGATE_CHILD_TIMEOUT_MS: String(parseDelegateChildTimeoutMsRef(undefined).value),
   };
 }
@@ -98,10 +99,9 @@ function lineOf(rel, needle) {
 }
 
 // 动态 import（runner 侧的解析器是本站 env 默认值的唯一真相）
-const { isDelegateEnabled, parseDelegateMax, parseDelegateChildRounds, parseDelegateChildTimeoutMs }
+const { isDelegateEnabled, parseDelegateMax, parseDelegateChildTimeoutMs }
   = await import(RUNNER_CONFIG.href);
 const parseDelegateMaxRef = parseDelegateMax;
-const parseDelegateChildRoundsRef = parseDelegateChildRounds;
 const parseDelegateChildTimeoutMsRef = parseDelegateChildTimeoutMs;
 // issue #557：那个旋钮的**名字与缺省值都从真模块现读**（本文件不抄 `deploy` 里那份字面量）
 const { TOOLCALL_MARKERS_ENV, DEFAULT_TOOLCALL_MARKERS, parseToolCallMarkers }
@@ -1326,7 +1326,7 @@ function exceptionProblems(entries, keys, legs) {
 
 const LEGS = legSets();
 
-test('腿①：compose 的 station-portal 必须显式下发这四个键（portal 读不到 env ⇒ 永远下发 0）', () => {
+test('腿①：compose 的 station-portal 必须显式下发这三个键（portal 读不到 env ⇒ 永远下发 0；#1280 退役了 child_rounds）', () => {
   const env = composePortalEnv();
   for (const key of DELEGATE_KEYS) {
     assert.ok(Object.hasOwn(env, key), `compose 里 station-portal 缺 ${key} ⇒ provisioner 读到 undefined`);
@@ -3319,7 +3319,9 @@ test('活二㉝ B-② 返工：`unsupported` 的理由必须指到**这条动态
   assert.doesNotMatch(withReason(`读站点见 \`runner/worker.js:${dynLine}\``), /没有一个引用指到这条动态读/,
     '覆盖读站点那一行必须算「相关」，不许被相关性判据拒');
   // ③ 指到数据表声明行（含动态 key 的标识符 `name`）⇒ 绿（盘上那条真登记就是这形）
-  assert.deepEqual(validateUnsupported([{ ...real, reason: `名字来自 \`runner/worker.js:${tableLine}-${tableLine + 2}\` 的字面量对数组` }], REPO_ROOT, null), [],
+  // #1280：那个字面量对数组从 3 行降为 2 行（`ERIX_DELEGATE_MAX` / `ERIX_DELEGATE_CHILD_TIMEOUT_MS`），
+  // ⇒ 坐标跟着收短一行：`:1222-1223` 逐行验都有 env 名的结构化证据（第三行 `]) {` 没有）。
+  assert.deepEqual(validateUnsupported([{ ...real, reason: `名字来自 \`runner/worker.js:${tableLine}-${tableLine + 1}\` 的字面量对数组` }], REPO_ROOT, null), [],
     '数据表声明行必须放行（否则真登记被杀）');
   // ④ 盘上那条真登记必须仍绿
   const doc = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'deploy/env-legs-exceptions.json'), 'utf8'));
@@ -4714,7 +4716,7 @@ export { scanEnvReads, scanEnvKeys, analyzeEnvReads, scanTargets };
 // DB > env（过闸）> registry 默认），于是本段把判据补成「**注入容器的值 == registry 现读值**」：
 //   活三① 三档取值的等式（DB / env / 默认，默认仍 == runner 代码默认 ⇒ 腿③ 的等式没被搬坏）
 //   活三② 非法 DB 值 ⇒ 回落 env；env 也非法 ⇒ 回落默认 + 点名 warn（回落链在 provisioner 侧也成立）
-//   活三③ buildContainerConfig 注的就是那个现读值，且**不再**自己读 process.env 那三格
+//   活三③ buildContainerConfig 注的就是那个现读值，且**不再**自己读 process.env 那两格
 //   活三④ ensureFdeContainer 在建容器前现读（真 reader + 假库），且生产调用点把 pool/config 递下去
 //
 // 红法（每条都是把产品改坏就能红，不靠改判据）：
@@ -4750,12 +4752,14 @@ function collectLog() {
 /** 三格的热读槽是模块级的 ⇒ 每档之间必须自己抹掉，否则测的是缓存不是回落链。 */
 function invalidateDelegateCaches() {
   RS7.invalidateDelegateMaxCache();
-  RS7.invalidateDelegateChildRoundsCache();
+  // #1280：退役那一格的读钩子已删（不存在 ⇒ 不必也不能再 invalidate）
   RS7.invalidateDelegateChildTimeoutMsCache();
 }
 
 const DELEGATE_TRIPLE = {
   keyMax: 'delegate.max', keyRounds: 'delegate.child_rounds', keyTimeout: 'delegate.child_timeout_ms',
+  // ❗ `keyRounds` 保留不是因为它还存在：本段拿它当「库里残留的退役行」夹具，
+  // 钉退役之后 provisioner 仍不许把它读出来 / 注进容器。
 };
 
 test('活三① resolveDelegateEnv == registry 现读值：DB > env（过闸）> registry 默认（默认仍 == runner）',
@@ -4769,8 +4773,11 @@ test('活三① resolveDelegateEnv == registry 现读值：DB > env（过闸）>
       ]),
       config: {}, env: { ERIX_DELEGATE_MAX: '3' }, log: collectLog(),
     });
-    assert.deepEqual(fromDb, { max: 7, childRounds: 20, childTimeoutMs: 120_000 },
-      '库里有有效值 ⇒ 注进容器的必须是它（管理台改了必须看得见生效，这是本批的全部意义）');
+    // 注：池里故意多一行退役的 `delegate.child_rounds`——`deepEqual` 是精确比较 ⇒
+    // 只要 provisioner 还把它读出来（多一个 `childRounds` 键）就红，钉住「库里有、代码不认」不反向漏出。
+    assert.deepEqual(fromDb, { max: 7, childTimeoutMs: 120_000 },
+      '库里有有效值 ⇒ 注进容器的必须是它（管理台改了必须看得见生效，这是本批的全部意义）；'
+      + '退役的 child_rounds 那一行不许再变成一个注入字段');
     invalidateDelegateCaches();
 
     const fromEnv = await PROV7.resolveDelegateEnv({
@@ -4778,8 +4785,9 @@ test('活三① resolveDelegateEnv == registry 现读值：DB > env（过闸）>
       env: { ERIX_DELEGATE_MAX: '5', ERIX_DELEGATE_CHILD_ROUNDS: '16', ERIX_DELEGATE_CHILD_TIMEOUT_MS: '90000' },
       log: collectLog(),
     });
-    assert.deepEqual(fromEnv, { max: 5, childRounds: 16, childTimeoutMs: 90_000 },
-      '库里没这一行 ⇒ env 兜底位仍要生效（compose 那行保留就是为了这一档，双读不许断）');
+    assert.deepEqual(fromEnv, { max: 5, childTimeoutMs: 90_000 },
+      '库里没这一行 ⇒ env 兜底位仍要生效（compose 那行保留就是为了这一档，双读不许断）；'
+      + 'env 里残留的 ERIX_DELEGATE_CHILD_ROUNDS 已退役 ⇒ 不许再变成一个注入字段');
     invalidateDelegateCaches();
 
     const fromDefault = await PROV7.resolveDelegateEnv({
@@ -4788,7 +4796,6 @@ test('活三① resolveDelegateEnv == registry 现读值：DB > env（过闸）>
     const code = runnerDefaults();
     assert.deepEqual(fromDefault, {
       max: Number(code.ERIX_DELEGATE_MAX),
-      childRounds: Number(code.ERIX_DELEGATE_CHILD_ROUNDS),
       childTimeoutMs: Number(code.ERIX_DELEGATE_CHILD_TIMEOUT_MS),
     }, '三档都没有 ⇒ registry 默认，且它必须仍等于 runner 的代码默认（腿③ 那条等式的现读版）');
     invalidateDelegateCaches();
@@ -4826,16 +4833,18 @@ const CONTAINER_ARGS = {
 };
 const DELEGATE_ENV_LINES = [
   ['ERIX_DELEGATE_MAX', 'max'],
-  ['ERIX_DELEGATE_CHILD_ROUNDS', 'childRounds'],
+  // ['ERIX_DELEGATE_CHILD_ROUNDS', 'childRounds'] —— #1280 退役，不再注入（下面改钉「不许出现」）
   ['ERIX_DELEGATE_CHILD_TIMEOUT_MS', 'childTimeoutMs'],
 ];
 
-test('活三③ buildContainerConfig 注的就是现读值；那三格不再自己读 process.env（快照已搬走）', () => {
+test('活三③ buildContainerConfig 注的就是现读值；那两格不再自己读 process.env（快照已搬走）', () => {
   const body = PROV7.buildContainerConfig({
+    // delegateEnv 里故意多一个已退役的 `childRounds` ⇒ 必须被忽略，不许变成 Env 项
     ...CONTAINER_ARGS, delegateEnv: { max: 6, childRounds: 14, childTimeoutMs: 90_000 },
   });
   assert.ok(body.Env.includes('ERIX_DELEGATE_MAX=6'), 'max 必须是现读值原样下发');
-  assert.ok(body.Env.includes('ERIX_DELEGATE_CHILD_ROUNDS=14'), 'child_rounds 必须是现读值原样下发');
+  assert.equal(body.Env.some((e) => e.startsWith('ERIX_DELEGATE_CHILD_ROUNDS=')), false,
+    '#1280 退役 delegate.child_rounds ⇒ 这一键不许再出现在注进容器的 Env 里');
   assert.ok(body.Env.includes('ERIX_DELEGATE_CHILD_TIMEOUT_MS=90000'),
     'child_timeout_ms 必须是现读值原样下发（不许被二次加工）');
 
@@ -4860,9 +4869,11 @@ test('活三③ buildContainerConfig 注的就是现读值；那三格不再自�
   for (const [, field] of DELEGATE_ENV_LINES) {
     assert.ok(section.includes(`delegateEnv?.${field}`), `Env 段里那一行必须取 delegateEnv?.${field}`);
   }
+  assert.equal(section.includes('delegateEnv?.childRounds'), false,
+    '#1280 退役 ⇒ 注入段里不许再取那个字段（源码级，不留没人读的死代码）');
   assert.equal(
     /process\.env\.ERIX_DELEGATE_(MAX|CHILD_ROUNDS|CHILD_TIMEOUT_MS)\b/.test(section), false,
-    '那三格的 process.env 快照必须已经搬走（留着就是第二份真相：改了库、这一行还会赢）');
+    '那两格（含退役那一格）的 process.env 快照必须已经搬走（留着就是第二份真相：改了库、这一行还会赢）');
 });
 
 test('活三④ ensureFdeContainer 建容器前现读（真 reader + 假库）；生产调用点必须把 pool/config 递下去',
@@ -4876,11 +4887,17 @@ test('活三④ ensureFdeContainer 建容器前现读（真 reader + 假库）�
     };
     await PROV7.ensureFdeContainer(docker, CONTAINER_ARGS, {
       log: collectLog(),
-      pool: settingPool([{ key: DELEGATE_TRIPLE.keyRounds, value: 24 }]),
+      pool: settingPool([
+        { key: DELEGATE_TRIPLE.keyTimeout, value: 120_000 },
+        // 迁移 0069 之前库里可能还残留着退役那一格的历史行 ⇒ 必须被忽略
+        { key: DELEGATE_TRIPLE.keyRounds, value: 24 },
+      ]),
       config: {}, env: {},
     });
-    assert.ok(captured?.Env?.includes('ERIX_DELEGATE_CHILD_ROUNDS=24'),
+    assert.ok(captured?.Env?.includes('ERIX_DELEGATE_CHILD_TIMEOUT_MS=120000'),
       '建容器那一刻现读的 DB 值必须出现在 create body 的 Env 里（这条链断在何处，注入值就会变回默认）');
+    assert.equal(captured?.Env?.some((e) => e.startsWith('ERIX_DELEGATE_CHILD_ROUNDS=')), false,
+      '#1280 退役 delegate.child_rounds ⇒ 库里就算还留着那一行，也不许再注进容器');
     invalidateDelegateCaches();
 
     // 生产调用点：`reconcileOnce` 与 `onboardFde` 都得把 pool/config 递下去，否则 DB 那一档读不到

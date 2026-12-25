@@ -2,7 +2,7 @@
 //
 // 这一格只钉三件事，不与 `runtime-settings.test.js`（RS-1..RS-75 机件与既有格）重复：
 //   ① 三档读取顺序（每根各钉 DB / env / 默认三档 + 坏 env 回落默认）——这是本单的**核心判据**；
-//   ② scoped 管理台端点 `/api/admin/fde-env-settings`：GET 只回 10 根白名单；
+//   ② scoped 管理台端点 `/api/admin/fde-env-settings`：GET 只回 9 根白名单；
 //   ③ 该端点 PUT：白名单外的键 400（field=key）、白名单内但越界的值 400（field=value），且零写库。
 // 机件（parse/validate/缓存/失效/事务原子性）由 `runtime-settings.test.js` 通用不变式（RS-64/65/52）
 // 覆盖，这里不重抄。区间/默认与 runner 解析同源（见每格注释）。
@@ -27,7 +27,7 @@ import {
   FDE_MAX_ROUNDS_KEY, FDE_SHELL_TIMEOUT_MS_KEY, FDE_SHELL_MAX_TIMEOUT_MS_KEY,
   FDE_SHELL_OUTPUT_MAX_BYTES_KEY, FDE_ARTIFACT_CAPTURE_BUDGET_MS_KEY,
   FDE_MCP_CONFIG_TIMEOUT_MS_KEY, FDE_AGENTD_CAPACITY_KEY,
-  DELEGATE_MAX_KEY, DELEGATE_CHILD_ROUNDS_KEY, DELEGATE_CHILD_TIMEOUT_MS_KEY,
+  DELEGATE_MAX_KEY, DELEGATE_CHILD_TIMEOUT_MS_KEY,
 } from '../src/runtime-settings.js';
 
 const silentLog = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
@@ -119,7 +119,7 @@ test('FDE-env 三档补充：DB 值越界 ⇒ 回落 env/默认（不许「存�
 });
 
 // ---------------------------------------------------------------------------
-// ② + ③ scoped 管理台端点：GET 只回白名单 10 根；PUT 白名单闸 + 越界闸 + 零写库。
+// ② + ③ scoped 管理台端点：GET 只回白名单 9 根；PUT 白名单闸 + 越界闸 + 零写库。
 // ---------------------------------------------------------------------------
 const ADMIN = {
   id: 'e0000000-0000-4000-8000-0000000000b1', login: 'root', display_name: 'Root',
@@ -218,14 +218,14 @@ const readJson = async (res) => {
   try { return text ? JSON.parse(text) : null; } catch { return { raw: text }; }
 };
 
-test('FDE-env GET：只回白名单 10 根（其余 registry 旋钮不在这条端点里）', async () => {
+test('FDE-env GET：只回白名单 9 根（其余 registry 旋钮不在这条端点里）', async () => {
   const s = await startStack({ runtimeRows: { [FDE_MAX_ROUNDS_KEY]: 33 } });
   try {
     const res = await callFde(s);
     assert.equal(res.status, 200);
     const body = await readJson(res);
     assert.deepEqual([...body.items.map((i) => i.key)].sort(), [...FDE_ENV_SETTING_KEYS].sort(),
-      'GET 的键集合必须逐格等于 10 根白名单');
+      'GET 的键集合必须逐格等于 9 根白名单（#1280 退役 delegate.child_rounds ⇒ 白名单从 10 降到 9）');
     // 白名单外的通用旋钮（session.ttl_seconds）不许出现在这条端点里。
     assert.ok(!body.items.some((i) => i.key === 'session.ttl_seconds'),
       '通用端点专属的旋钮不许混进 scoped 端点');
@@ -241,7 +241,7 @@ test('FDE-env GET：只回白名单 10 根（其余 registry 旋钮不在这条�
 test('FDE-env PUT 白名单闸：白名单外的键（哪怕在 registry 里）⇒ 400 field=key + 零写库', async () => {
   const s = await startStack();
   try {
-    // session.ttl_seconds 在 registry 里，但不在 10 根白名单 ⇒ 这条 scoped 端点必须拒。
+    // session.ttl_seconds 在 registry 里，但不在 9 根白名单 ⇒ 这条 scoped 端点必须拒。
     const res = await callFde(s, { method: 'PUT', key: 'session.ttl_seconds', body: { value: 600 } });
     assert.equal(res.status, 400);
     const body = await readJson(res);
@@ -275,9 +275,13 @@ test('FDE-env PUT 越界闸：白名单内但值越界 ⇒ 400 field=value + 零
   }
 });
 
-test('FDE-env 白名单常量形状：10 根、含 delegate.* 3 格、全部在 registry 且 applyMode=restart', () => {
-  assert.equal(FDE_ENV_SETTING_KEYS.length, 10, '白名单正好 10 根（本批 7 + delegate.* 3）');
-  for (const k of [DELEGATE_MAX_KEY, DELEGATE_CHILD_ROUNDS_KEY, DELEGATE_CHILD_TIMEOUT_MS_KEY]) {
-    assert.ok(FDE_ENV_SETTING_KEYS.includes(k), `${k} 必须在白名单里（工单点名的 10 根）`);
+test('FDE-env 白名单常量形状：9 根、含 delegate.* 2 格、全部在 registry 且 applyMode=restart', () => {
+  // #1280 退役 `delegate.child_rounds`：子 run 的唯一硬闸是 `delegate.child_timeout_ms`（宿主侧时间闸），
+  // 轮数预算不再是可配旋钮 ⇒ 白名单从「7 + 3」降为「7 + 2」（不删判据，只把退役那一格从集合里去掉）。
+  assert.equal(FDE_ENV_SETTING_KEYS.length, 9, '白名单正好 9 根（本批 7 + delegate.* 2）');
+  for (const k of [DELEGATE_MAX_KEY, DELEGATE_CHILD_TIMEOUT_MS_KEY]) {
+    assert.ok(FDE_ENV_SETTING_KEYS.includes(k), `${k} 必须在白名单里（工单点名的 9 根）`);
   }
+  assert.equal(FDE_ENV_SETTING_KEYS.includes('delegate.child_rounds'), false,
+    '退役那一格不许留在白名单里（否则管理台还能改一个已经没人读的旋钮）');
 });

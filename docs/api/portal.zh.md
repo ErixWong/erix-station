@@ -4518,7 +4518,6 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 | `auth.max_password_length` | `MAX_PASSWORD_LENGTH` | 整数 `1..4096` 字符（默认 `256`；下界 1 = 代码只校非空+≤上限、无最小长度常量；上界护 scrypt 代价） | `hot` | 登录 / 建用户 / 改密时现读（喂 `admin.validatePassword`） |
 | `auth.max_login_length` | `MAX_LOGIN_LENGTH` | 整数 `1..512` 字符（默认 `128`；login 进限流键与 `otpauth` label ⇒ 封顶防哈希内存面；预览主机名首段取 `fde_name`（`admin.js` 的开户逻辑 + 路由），**不由 login 决定**） | `hot` | 登录侧 `http.js` 现读（登录第一步的长度校验）、建用户侧 `admin.js#createUser` 内联长度校验（**没有**独立的 `validateLogin` 函数） |
 | `delegate.max` | `ERIX_DELEGATE_MAX` | 整数 `1..8` 路（默认 `2`；`0` 非法：关掉 delegate 是 `ERIX_DELEGATE_ENABLED` 的活） | `restart` | **每建一个 FDE 容器**时现读（`provisioner.js#buildContainerConfig` 把它写进容器 env，容器内的 runner 读它）⇒ 只影响之后新建的容器，**已在跑的容器要重建才生效** |
-| `delegate.child_rounds` | `ERIX_DELEGATE_CHILD_ROUNDS` | 整数 `1..32` 轮（默认 `8`；`0` 非法：子 run 派出去就是立刻结束） | `restart` | 同上：建容器时现读并注入容器 env ⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
 | `delegate.child_timeout_ms` | `ERIX_DELEGATE_CHILD_TIMEOUT_MS` | 整数 `1000..240000` 毫秒（默认 `240000`；**上界必须 < agentd 的 300s watchdog**：子 run 执行期父 worker 靠子的心跳刷 `lastIpcAt`，预算超过 watchdog 而心跳没来 ⇒ 父 worker 被 SIGKILL 并**重放整条命令**，#288） | `restart` | 同上：建容器时现读并注入容器 env ⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
 | `run.max_rounds` | `ERIX_MAX_ROUNDS` | 整数 `1..200` 轮（默认 `16`；上界 200 与 `runner/lib/config.js#parseMaxRounds` 同源） | `restart` | 同上：建容器时现读并注入容器 env（`provisioner.js#buildContainerConfig`）⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
 | `shell.timeout_ms` | `ERIX_SHELL_TIMEOUT_MS` | 整数 `1000..3600000` 毫秒（默认 `60000`；与 `runner/lib/shell-tools.js` 的 `parseIntEnv` 同源） | `restart` | 同上：建容器时现读并注入容器 env ⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
@@ -4534,13 +4533,13 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 缓存与在飞槽）：共用一份就是「保存开户那格的上限，把对账那一格的缓存一起抹掉」。现读位置是
 **每一拍决定 sleep 之前**，不是循环启动时算一次（后者就是快照：改完要重启才生效）。
 
-最后三格（#677 P3 第七批：delegate 子 run 的 `delegate.max` / `delegate.child_rounds` /
-`delegate.child_timeout_ms`）是**第一批 `applyMode: restart` 的**，也是本表里「保存不等于已跑的容器变了」那一类的头三行（第八批又加了 7 行同形，见下）：值不是 portal 进程读的，而是 **FDE 容器内的 worker** 读的，portal 只在 provision 容器
+最后两格（#677 P3 第七批原本发的是三格；#1280 退役了 `delegate.child_rounds`，剩下的
+`delegate.max` / `delegate.child_timeout_ms`）是**第一批 `applyMode: restart` 的**，也是本表里「保存不等于已跑的容器变了」那一类的头两行（第八批又加了 7 行同形，见下）：值不是 portal 进程读的，而是 **FDE 容器内的 worker** 读的，portal 只在 provision 容器
 那一刻把生效值写进容器 env（`provisioner.js#buildContainerConfig`）。所以：portal 侧**仍现读**
 （保存后下一个新容器就拿新值，不等 portal 重启），但已在跑的容器带着自己那份 env 继续跑，
-**要重建才生效**——管理台那三个格子的 hint 已明写这句（判据 RS-67/RS-68）。
+**要重建才生效**——管理台那两个格子的 hint 已明写这句（判据 RS-67/RS-68）。
 它们的值域同样**不是发明的**：逐条抄自 `runner/lib/config.js` 已有的钳位（`parseDelegateMax` /
-`parseDelegateChildRounds` / `parseDelegateChildTimeoutMs`，判据 RS-64 钉住同源）。两层不冲突：
+`parseDelegateChildTimeoutMs`，判据 RS-64 钉住同源；`parseDelegateChildRounds` 本体已随 #1280 从 runner 删掉）。两层不冲突：
 registry 这一层拒越界（写进去就是“管理台存了个容器不会用的数”），runner 那一层钳位**保留不动**
 （“容器 env 被人手改过 / 镜像比 portal 老”时的最后一道防线）。`ERIX_DELEGATE_ENABLED` 本批**故意
 不迁**：它的 env 语义是「未设/空 = 开、显式只认字符串 `1`」，与这套「严格正整数 + 区间」不同形（另片处理）。
