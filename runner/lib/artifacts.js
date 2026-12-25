@@ -117,6 +117,8 @@ export function buildArtifactGitCommand(args, { workerUid, workerGid, pathEnv } 
   };
 }
 
+export const GIT_EXEC_FAILED = Symbol('git-exec-failed');
+
 function defaultGitExec(args) {
   const workerUid = Number(process.env.FDE_WORKER_UID || process.env.ERIX_WORKER_UID || 1002);
   const workerGid = Number(process.env.FDE_WORKER_GID || process.env.ERIX_WORKER_GID || 1000);
@@ -128,7 +130,12 @@ function defaultGitExec(args) {
     // initgroups 特权 / 生产缺 setpriv）就直接不采（resolve(null)）——绝不回退到「agentd 身份 + 无 -c 的裸 git」：
     // 那会让恶意仓库的 core.fsmonitor 以 uid 1001（持 token）执行并读 agentd 的 /proc/<pid>/environ。
     execFile(file, argv, { timeout: 30000, maxBuffer: 64 * 1024 * 1024, env }, (err, stdout) => {
-      resolve(err ? null : stdout);
+      if (!err) { resolve(stdout); return; }
+      // issue #1273 复 audit（独立评审 2026-12-26，HIGH）：区分「命令**起不来**」（spawn 失败：err.code 是字符串
+      // ENOENT/EACCES/EPERM）与「命令跑了但非 0 退出」（非 git 目录是 128）。前者是**执行失败**，调用方必须
+      // fail-closed（不采、也不回退 walkFiles 全量清单）；后者才是「确认不是仓库」。
+      if (typeof err.code === 'string') { resolve(GIT_EXEC_FAILED); return; }
+      resolve(null);
     });
   });
 }
@@ -178,8 +185,22 @@ export function walkFiles(root) {
 export async function captureArtifact({ runId, cwd, maxBytes = ARTIFACT_MAX_BYTES, gitExec, budgetMs = ARTIFACT_CAPTURE_BUDGET_MS }) {
   const captureDeadline = Date.now() + budgetMs;
   if (!cwd || !fs.existsSync(cwd)) return null;
+  // issue #1273 复 audit（独立评审 2026-12-26，HIGH）：项目根**自身**是 symlink（例如指向 /proc/self）时，
+  // 旧代码的 `realpathSync(cwd)` 会把它「规范化成可信根」⇒ walkFiles / snapshot 便在 proc 里遍历并读到
+  // agentd 的 environ（O_NOFOLLOW 只管文件末端，拦不住根）。⇒ 根是 symlink、不是目录、或任一路径分量
+  // 是 symlink（realpath ≠ 字面路径）一律不采（fail-closed）。
+  try {
+    const rootSt = fs.lstatSync(cwd);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return null;
+    if (fs.realpathSync(cwd) !== path.resolve(cwd)) return null;
+  } catch { return null; }
   const git = gitExec ?? defaultGitExec;
-  const isGit = (await git(['-C', cwd, 'rev-parse', '--is-inside-work-tree']))?.trim() === 'true';
+  // issue #1273 复 audit（同一次评审，HIGH）：`rev-parse` 返回 null 是「git **执行失败**」（例如降权命令起不来），
+  // 与「确认不是 git 仓库」（返回 'false'）是两件事。旧代码把两者都当 isGit=false ⇒ 回退 `walkFiles` 全量清单，
+  // 等于在 git 判不了的时候**放宽**成「把目录里所有文件（含 .gitignore 掉的）都上传」。⇒ 执行失败必须 fail-closed。
+  const revParse = await git(['-C', cwd, 'rev-parse', '--is-inside-work-tree']);
+  if (revParse === GIT_EXEC_FAILED) return null;
+  const isGit = typeof revParse === 'string' && revParse.trim() === 'true';
 
   let diff = '';
   let untracked = [];
