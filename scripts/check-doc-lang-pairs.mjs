@@ -110,16 +110,21 @@ function fail(msg) {
 function resolveWhitelist() {
   const argv = process.argv.slice(2);
   let wlPath = null;
+  let seen = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--whitelist') {
+      if (seen) fail('--whitelist 只能给一次（重复给不静默取最后一个）');
       const v = argv[i + 1];
       if (v === undefined || v.startsWith('-')) fail('--whitelist 需要一个路径参数');
       wlPath = v;
+      seen = true;
       i++;
     } else if (a.startsWith('--whitelist=')) {
+      if (seen) fail('--whitelist 只能给一次（重复给不静默取最后一个）');
       wlPath = a.slice('--whitelist='.length);
       if (wlPath === '') fail('--whitelist 需要一个路径参数');
+      seen = true;
     } else {
       fail(`未知参数：${a}`);
     }
@@ -127,14 +132,23 @@ function resolveWhitelist() {
   if (wlPath === null) return PAIR_WHITELIST;
   const abs = path.resolve(wlPath);
   if (!existsSync(abs)) fail(`--whitelist 文件不存在：${abs}`);
+  let raw;
+  try {
+    raw = readFileSync(abs, 'utf8');
+  } catch (e) {
+    fail(`--whitelist 读取文件失败：${(e && e.message) || String(e)}`);
+  }
   let data;
   try {
-    data = JSON.parse(readFileSync(abs, 'utf8'));
+    data = JSON.parse(raw);
   } catch (e) {
     fail(`--whitelist JSON 解析失败：${(e && e.message) || String(e)}`);
   }
   if (!Array.isArray(data) || data.some((x) => typeof x !== 'string')) {
     fail('--whitelist 文件必须是一个 JSON 字符串数组');
+  }
+  if (data.length === 0) {
+    fail('--whitelist 不能是空白名单（空数组会 0/0 假绿）');
   }
   return data;
 }
