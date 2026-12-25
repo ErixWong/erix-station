@@ -456,6 +456,74 @@ describe('FilePreviewPanel 四通道分流（#366 P0/P1/P2）', () => {
     wrapper.unmount();
   });
 
+  // #1269：四个 Office/ZIP 组件改异步挂载后新增的两条（不动上面任何既有断言）。
+  // 用 vi.resetModules + vi.doMock 造一个可控的 chunk（pending / reject-then-resolve），
+  // 再动态 import 一份全新的 panel——不依赖顶部那份对四个组件的永久桩，也**不改**上面的断言。
+  it('异步挂载（#1269）：chunk 未决时显示加载态（不留白），落定后出内容', async () => {
+    vi.resetModules();
+    let release: (m: unknown) => void = () => {};
+    vi.doMock('./OfficePptxPreview.vue', () =>
+      new Promise((resolve) => { release = (m) => resolve(m); }));
+    try {
+      vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'x')));
+      const { default: AsyncPanel } = await import('./FilePreviewPanel.vue');
+      const wrapper = mount(AsyncPanel, {
+        props: { cwd: '~/projects/demo', path: 'docs/deck.pptx' },
+        global: { plugins: [i18n] },
+        attachTo: document.body,
+      });
+      // 面板自身 loading 收掉（office 分支挂载）后、chunk 仍悬着的窗口：显示加载态，不留白。
+      await tick();
+      expect(wrapper.find('[data-testid="preview-async-loading"]').exists()).toBe(true);
+      expect(wrapper.text()).toContain('加载中…');
+      expect(wrapper.find('[data-stub="OfficePptxPreview"]').exists()).toBe(false);
+      // 放行 chunk ⇒ 内容出现，加载占位让位。
+      release({ default: stubComponent('OfficePptxPreview') });
+      await waitFor(() => wrapper.find('[data-stub="OfficePptxPreview"]').exists());
+      expect(wrapper.find('[data-testid="preview-async-loading"]').exists()).toBe(false);
+      wrapper.unmount();
+    } finally {
+      vi.doUnmock('./OfficePptxPreview.vue');
+      vi.resetModules();
+    }
+  });
+
+  it('异步挂载（#1269）：chunk 加载失败出可见出口（提示+重试+下载），点重试真的再 import 一次', async () => {
+    vi.resetModules();
+    let attempt = 0;
+    vi.doMock('./OfficePptxPreview.vue', () => {
+      attempt += 1;
+      return attempt === 1
+        ? Promise.reject(new Error('chunk load failed'))
+        : { default: stubComponent('OfficePptxPreview') };
+    });
+    try {
+      vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'x')));
+      const { default: AsyncPanel } = await import('./FilePreviewPanel.vue');
+      const wrapper = mount(AsyncPanel, {
+        props: { cwd: '~/projects/demo', path: 'docs/deck.pptx' },
+        global: { plugins: [i18n] },
+        attachTo: document.body,
+      });
+      await tick();
+      // 失败出口：提示文案 + 重试按钮 + 下载链接同时在场，渲染组件不在场（不留白）。
+      const err = wrapper.find('[data-testid="preview-chunk-error"]');
+      expect(err.exists()).toBe(true);
+      expect(err.text()).toContain('预览组件加载失败，请重试或下载后查看');
+      expect(wrapper.find('[data-testid="preview-chunk-retry"]').exists()).toBe(true);
+      expect(err.find('a[href*="mode=download"]').exists()).toBe(true);
+      expect(wrapper.find('[data-stub="OfficePptxPreview"]').exists()).toBe(false);
+      // 点重试 ⇒ 真的再走一次 import()（第二次 factory 返回 stub ⇒ 内容出现，attempt ≥ 2）。
+      await wrapper.get('[data-testid="preview-chunk-retry"]').trigger('click');
+      await waitFor(() => wrapper.find('[data-stub="OfficePptxPreview"]').exists());
+      expect(attempt).toBeGreaterThanOrEqual(2);
+      wrapper.unmount();
+    } finally {
+      vi.doUnmock('./OfficePptxPreview.vue');
+      vi.resetModules();
+    }
+  });
+
   it('other：清单外零请求，直接给「不支持预览 + 下载」', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'x')));
     const wrapper = mountAt('data/blob.parquet');

@@ -777,6 +777,11 @@ export const en = {
     // #1030 A3: Markdown preview/source two-state toggle labels.
     // Stable toggle name + aria-pressed for state (#1033 review).
     modeSource: 'Source',
+    // #1269: failure exit for the async-mounted Office/ZIP viewers (a hole async mounting opens:
+    // when the chunk download fails the child never mounts and the parent @failed never fires,
+    // so the parent must surface a visible retry + download here).
+    chunkLoadFailed: 'The viewer failed to load. Retry, or download it to view.',
+    chunkLoadRetry: 'Retry',
   },
   // Preview port panels (issue #246 delivery ②, ticket B: workbench section + admin FDE pane).
   // Contract red line (portal.md §4.7a): `active` only means “the first credential was admitted” ⇒
