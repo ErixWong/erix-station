@@ -1462,6 +1462,36 @@ test('#404 FDE_AGENT_VERSION 只是 override：默认不注入、dev 占位不�
   assert.ok(pinned.Env.includes('ERIX_AGENT_VERSION=0.27.0-rc1'), '显式钉值必须真的落到容器 env');
 });
 
+// issue #1253：CA env 注入（覆盖不读系统库的运行时）。钉两件事：
+//   ① 7 个键以字面量形式真的进了容器 Env（值指镜像内标准路径，不是挂载点）；
+//   ② 这 7 键都在 fde-proxy 的 ENV_KEY_ALLOW 里（否则现网 create_policy_denied）。
+test('#1253 buildContainerConfig 注入 7 个 CA env 键，且全部在 fde-proxy 白名单里', async () => {
+  const body = buildContainerConfig({
+    fdeName: 'alice', containerName: 'fde-alice', image: 'traefik/whoami', cmd: ['-port', '4000'],
+    networkName: 'fde-alice', ip: '10.200.1.2', gateway: '10.200.1.1', baseDomain: 'localhost',
+    llmHost: 'llm.localhost', userSpaceRoot: '/srv/erix/users',
+  });
+  const expect = [
+    'NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt',
+    'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt',
+    'SSL_CERT_DIR=/etc/ssl/certs',
+    'REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt',
+    'PIP_CERT=/etc/ssl/certs/ca-certificates.crt',
+    'CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt',
+    'GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt',
+  ];
+  for (const e of expect) assert.ok(body.Env.includes(e), `CA env 未注入：${e}`);
+  // 注入方 ⊆ 放行方（与上面交叉核对同口径，但这里点名 CA 那 7 键）。
+  const fs = await import('node:fs');
+  const proxy = await fs.promises.readFile(new URL('../../deploy/fde-proxy/server.js', import.meta.url), 'utf8');
+  const m = /const ENV_KEY_ALLOW = new Set\(\[(.*?)\]\)/s.exec(proxy);
+  const allowed = new Set([...m[1].matchAll(/'([A-Z][A-Z0-9_]*)'/g)].map((x) => x[1]));
+  for (const e of expect) {
+    const key = e.split('=')[0];
+    assert.ok(allowed.has(key), `${key} 未进 ENV_KEY_ALLOW ⇒ 现网 create_policy_denied`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 交叉核对（issue #404 结案的补漏）：**注入方（provisioner）与放行方（fde-proxy 白名单）是两个模块**。
 // #416 加了 `ERIX_AGENT_VERSION` 注入却没同步白名单，现网 `provision-fde` 直接
