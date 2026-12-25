@@ -343,7 +343,7 @@
 
 1. **设计拍板 + schema 设计**：有序 ID 方案与迁移、元数据/icon 字段、Git 托管验证（两种模式）、`users.supervisor_id`、服务账号/reviewer 角色、`projects_ro` 挂载、端口策略、session subject resolver。
 2. **DB + 迁移脚本/HOWTO**：新的有序 ID 表（`applications`、`application_docs`、`application_doc_revisions`、`application_transitions`、`application_releases`、`application_port_claims`）、`users.supervisor_id`、服务账号字段/角色、`chat_sessions.subject_type + subject_id + mode`、端口观测/访问列；**一步到位迁移指导/脚本**；释放全部旧 port allocations 并重生成路由；判据：空库重放、dry-run/校验/回滚、现有 session 对齐。
-3. **注册表 API + session 创建**：application 创建（owner、自定义 icon、不限数量）、软归档/恢复、admin 彻底删除、目录缺失报错；经 resolver 按 `(subject_type, subject_id, mode)` 建 session；`/api/dirs` 退为派生视图；权限（owner / supervisor 经 `supervisor_id`）、审计。
+3. **注册表 API + session 创建**：application 创建（owner、自定义 icon、不限数量）、软归档/恢复、admin 彻底删除、目录缺失报错；经 resolver 按 `(subject_type, subject_id, mode)` 建 session；`/api/dirs` 退为派生视图并改名 `/api/applications`（admin 列表 `/api/admin/fdes/:fdeName/applications`），旧 cwd-only session 端点在同一次切换里退役、不留别名（§8.5）；权限（owner / supervisor 经 `supervisor_id`）、审计。
 4. **书架 UI（自留地）**：FDE 用户面按类型分组、icon + 小字标题、详情 panel、进入对话（owner 可写）、去掉左上角 application 下拉框；归档隐藏。
 5. **流转/审批**：流转请求、写死在代码里的确定性检查、agent 语义查重硬阻止 + admin override、文档门禁（`idea → project`）+ 后台文档 agent、supervisor 审批（`playground → idea`）、admin 审批（`idea → project`）、Git 托管绑定验证、待审角标（刷新计算；SSE 可选）、业务面审批工作台（无容器也可访问）。
 6. **supervisor tabs + `projects_ro`**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的稳定每 FDE `projects_ro` 只读挂载、宿主机侧 copy/更新/删除授权 application 副本、supervisor 容器内用自己 LLM 跑只读 session；撤权删除副本并取消活跃只读 run；不需要按关系重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
@@ -351,7 +351,7 @@
 8. **端口**：每 FDE 独立端口空间（移除全局唯一索引）、释放全部旧分配、claim 登记 UI/API + agent runner tools、按 active claims 重生成路由、观测监听地址、巡检/清理执行、审计。
 9. **业务 dashboard + 运维视图**：业务 dashboard（总览计数、分组卡片、搜索/过滤/排序、只读详情、可选最近已批准发布；无排行榜）和 admin-only 运维视图（平台健康、Gitea/DB/容器/agentd/巡检状态、按 FDE/owner 的磁盘/仓库/端口/容器占用、运维告警、平台事件 inbox）。
 10. **平台大总管 agent + 事件**：平台侧大总管服务身份（无容器）消费任务/事件状态、读取 transcript/events、督促容器 agent、验收提交/交付物、升级到 `platform_events`；管理员事件 inbox 带 acknowledge/resolve/dismiss；可选邮件/SSE。
-11. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`）、e2e 与回归。
+11. **收口**：`ports.json` / `config.json` / `AGENTS.md` 去留决定、文档更新（含修订 P5 `directory-as-project`，以及 §13.2 的文档术语/文件名清理）、e2e 与回归。
 
 ### 13.1 权限矩阵与验收判据
 
@@ -370,6 +370,15 @@
   - Gitea 不可达：平台级 fail-closed、显著管理员告警、恢复健康前拒绝平台工作。
   - 业务 dashboard 只展示公开 idea/project，含总览计数、卡片、搜索/过滤/排序、只读详情和可选最近已批准发布；无排行榜；运维视图仅 admin 可见，展示平台健康和按 FDE/owner 的磁盘/仓库/端口/容器占用，不做公共排名；高级别事件出现在管理员 inbox，保持 open 直到管理员 acknowledge/resolve/dismiss 并审计。
 
+### 13.2 术语迁移：directory → application（#1146）
+
+- `~/projects/<name>` 这个单位统一叫 **application**（应用），与本草案词汇一致。字面文件系统意义的「目录」保持不变（树节点、路径报错、空目录等）。
+- 已完成：阶段 A（用户可见文案与平台提示词模板，PR #1147）与阶段 B1（代码里指代应用实体的标识符，PR #1279）。
+- 剩余工作归入上面的切片，不另开轨道：
+  - API 路由：`/api/dirs` → `/api/applications`、`/api/admin/fdes/:fdeName/dirs` → `/api/admin/fdes/:fdeName/applications`，连同旧 cwd-only session 端点退役 —— 第 3 片。
+  - 文档：术语与文件名（含 P5 `directory-as-project` 的表述）—— 第 11 片。
+- 用户面文案里的旧名「项目 / project」（例如预览端口面板）见 §14 未决问题。
+
 ## 14. 未决问题
 
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 按约定处于顶层；其他现有用户需指定主管或显式无主管。
@@ -385,6 +394,7 @@
 - 审批通知：v1 页面刷新计算角标足够；SSE/事件推送和通知投递可选/后置。
 - 平台大总管 agent 策略细节（督促频率上限、重试/验收阈值、LLM binding/成本上限、具体工具面）与管理员事件邮件/SSE 投递。
 - 预检/reviewer 服务账号细节（容器供给/容量）与完整可配置 checklist-gate 集成（checklist-gate 草案仍押后）。
+- 用户面文案里的旧名「项目 / project」（如预览端口面板的「当前项目 / 未知项目」）是否也改成「应用」。
 
 ## 15. 明确否决或押后的选项
 

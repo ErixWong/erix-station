@@ -342,7 +342,7 @@ Creation/archival/delete rules:
 
 1. **Design decisions + schema design**: ordered-ID scheme and migration, metadata/icon fields, Git-host verification (both modes), `users.supervisor_id`, service accounts/reviewer role, `projects_ro` mount, port policy, session subject resolver.
 2. **DB + migration script/HOWTO**: new ordered-ID tables (`applications`, `application_docs`, `application_doc_revisions`, `application_transitions`, `application_releases`, `application_port_claims`), `users.supervisor_id`, service-account fields/role, `chat_sessions.subject_type + subject_id + mode`, port observations/access columns; **one-shot migration guide/script**; release all old port allocations and regenerate routes; criteria: clean replay, dry-run/verification/rollback, existing session alignment.
-3. **Registry API + session creation**: application create (owner, custom icon, no quota), soft archive/restore, admin hard delete, missing-directory error; session creation by `(subject_type, subject_id, mode)` via resolver; `/api/dirs` becomes derived view; permissions (owner / supervisor via `supervisor_id`); audit.
+3. **Registry API + session creation**: application create (owner, custom icon, no quota), soft archive/restore, admin hard delete, missing-directory error; session creation by `(subject_type, subject_id, mode)` via resolver; `/api/dirs` becomes a derived view renamed `/api/applications` (admin list `/api/admin/fdes/:fdeName/applications`), and the old cwd-only session endpoint is retired in the same one-shot switch with no alias (§8.5); permissions (owner / supervisor via `supervisor_id`); audit.
 4. **Bookshelf UI (own shelf)**: FDE user surface grouping by kind, icon with small title caption, detail panel, enter conversation (writable owner), remove top-left application dropdown; archived hidden.
 5. **Transitions/approvals**: transition requests, hardcoded deterministic checks, agent semantic duplicate check hard block + admin override, documentation gate (`idea → project`) + background documentation agent, supervisor approval (`playground → idea`), admin approval (`idea → project`), Git-host binding verification, pending badges (refresh-based; SSE optional), business-surface approval workbench (accessible without container).
 6. **Supervisor tabs + `projects_ro`**: `users.supervisor_id` maintenance, own tab + one tab per direct report with badges, stable per-FDE `projects_ro` read-only bind mount across provisioner/fde-proxy/runner boundaries, host-side copy/update/remove of authorized application copies, readonly sessions in supervisor container with supervisor's own LLM; revocation removes copy and cancels active readonly runs; no per-relationship container recreation; criteria: real-machine verification that target is unwritable, files readable, transcript inaccessible, cross-report isolation.
@@ -350,7 +350,7 @@ Creation/archival/delete rules:
 8. **Ports**: independent per-FDE port space (drop global unique index), release all old allocations, claim registry UI/API + agent runner tools, route regeneration from active claims, observation listener address, sweep/kill enforcement, audit.
 9. **Business dashboard + operations view**: business dashboard (summary counts, grouped cards, search/filter/sort, read-only detail, optional recent approved releases; no rankings) and admin-only operations view (platform health, Gitea/DB/container/agentd/sweep status, per-FDE/owner disk/repo/port/container usage, operational warnings, platform events inbox).
 10. **Platform manager agent + events**: platform-side manager service identity (no container) consuming job/event state, reading transcripts/events, nudging container agents, verifying submissions/deliverables, escalating to `platform_events`; admin event inbox with acknowledge/resolve/dismiss; optional email/SSE.
-11. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`), e2e and regression.
+11. **Wrap-up**: `ports.json` / `config.json` / `AGENTS.md` decisions, docs updates (including revising P5 `directory-as-project`, and the doc terminology/filename cleanup of §13.2), e2e and regression.
 
 ### 13.1 Permission matrix and acceptance cases
 
@@ -369,6 +369,15 @@ Creation/archival/delete rules:
   - Gitea unreachable: platform-wide fail-closed, prominent administrator alert, platform work refused until healthy.
   - Business dashboard shows only public idea/project with summary counts, cards, search/filter/sort, read-only detail and optional recent approved releases; no rankings; ops view is admin-only and shows platform health plus per-FDE/owner disk/repo/port/container usage without public rankings; high-level events appear in the admin inbox and stay open until admin acknowledges/resolves/dismisses with audit.
 
+### 13.2 Terminology: directory → application (#1146)
+
+- The unit `~/projects/<name>` is named **application** (Chinese 应用), matching this draft's vocabulary. Literal filesystem "directory" wording stays as-is (tree nodes, path errors, empty directories).
+- Landed: phase A (user-visible copy and platform prompt templates, PR #1147) and phase B1 (code identifiers naming the application entity, PR #1279).
+- Remaining work lives inside the slices above, not as a separate track:
+  - API routes: `/api/dirs` → `/api/applications` and `/api/admin/fdes/:fdeName/dirs` → `/api/admin/fdes/:fdeName/applications`, together with retiring the old cwd-only session endpoint — slice 3.
+  - Docs: terminology and filenames (including the P5 `directory-as-project` wording) — slice 11.
+- Legacy user-visible wording "project / 项目" (for example the preview ports panel) is an open question in §14.
+
 ## 14. Open questions
 
 - Migration backfill for existing users' `supervisor_id`: built-in admin is top-level by convention; other existing users need an assigned supervisor or explicit no-supervisor designation.
@@ -384,6 +393,7 @@ Creation/archival/delete rules:
 - Approval notifications: badges refresh on page load is sufficient for v1; SSE/event push and notification delivery are optional/later.
 - Platform manager agent policy details (nudge rate limits, retry/verification thresholds, LLM binding/cost cap, exact tool surface) and admin event email/SSE delivery.
 - Precheck/reviewer service account details (container provisioning/capacity) and full configurable checklist-gate integration (checklist-gate draft remains deferred).
+- Whether legacy user-visible wording “project / 项目” (for example the preview ports panel's current/unknown project labels) is also renamed to “application”.
 
 ## 15. Explicitly rejected or deferred options
 
