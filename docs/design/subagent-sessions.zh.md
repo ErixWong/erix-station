@@ -106,7 +106,12 @@ body: { parent_session_id, parent_run_id, child_run_id }
 
 1. **验父**：父会话存在、属于该容器属主、`parent_run_id` 是该会话下且同属主的 run——再加一条：父 run 的队列行**当前持有效
    租约**（`claim_token` 在且 `lease_until > now()`）。最后这半句就是那道 fence，挡住「自己租约已经没了、但代码还在执行」的
-   孤儿 worker 继续派生出一堆没人能收敛的子。
+   孤儿 worker 继续派生出一堆没人能收敛的子。**这半句就是子会话 `INSERT` 自己的
+   `WHERE EXISTS (SELECT 1 FROM run_queue …)` 谓词**，不是它前面另发的一条查询（同一语句、同一快照，没有「先查再插」的窗口）。
+   本事务**不取任何显式行锁**（不 `FOR SHARE` / `FOR UPDATE`）：它会碰到 `chat_sessions`、`runs`、`run_queue` 三张表，而既有
+   路径对这三张表的锁序互相矛盾（reaper `runs → run_queue → chat_sessions`；`stopSession` `chat_sessions → runs`；
+   `finishRun` / `releaseRun` `runs → run_queue`）——显式持锁必然与其中一方成环（`provisioner.js` 那条「锁序」结论）。
+   提交后父租约被收回的那一路交给既有收敛：子 run 的 90s 租约到期后由 reaper 按 `max_attempts = 1` 判 failed。
 2. **插子会话**：`id = stripSub(child_run_id)`、`kind='subagent'`、`parent_session_id`、`parent_run_id`、继承
    `user_id` / `project_id` / `cwd`、`title=''`、`origin` 保持默认。
 3. **插子 run**：`status='running'`、`trigger_kind='subagent'`、`started_at=now()`、uuid 新生。

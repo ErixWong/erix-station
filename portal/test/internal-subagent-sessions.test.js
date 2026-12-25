@@ -58,17 +58,6 @@ class Pool {
       const s = this.sessions.find((x) => x.id === run.session_id);
       return { rows: [{ ...run, user_id: s?.user_id, project_id: s?.project_id ?? null }] };
     }
-    // ①a 父 chat_sessions 行的锁（评审 261226-06）：锁顺序 = chat_sessions → runs → run_queue
-    // （与 `stopSession` 的 `fetchSession FOR UPDATE` → `UPDATE runs` 同向）
-    if (sql.includes('SELECT id FROM chat_sessions WHERE id = $1 FOR SHARE')) {
-      const s = this.sessions.find((x) => x.id === params[0]);
-      return { rows: s ? [{ id: s.id }] : [] };
-    }
-    // ①b 父 runs 行的锁（评审 261226-05 ⑤）：与 `finishRun` 同向的锁顺序（runs → run_queue）
-    if (sql.includes('SELECT id FROM runs WHERE id = $1 FOR SHARE')) {
-      const run = this.runs.find((r) => r.id === params[0]);
-      return { rows: run ? [{ id: run.id }] : [] };
-    }
     // ② `assertClaimToken`：父租约（`lease_until > now()` 由夹具的行决定）
     if (sql.includes('FROM run_queue WHERE run_id = $1 AND lease_until > now()')) {
       const q = this.leases.find((x) => x.run_id === params[0] && x.unexpired !== false);
@@ -85,8 +74,15 @@ class Pool {
       const row = this.childRows.get(params[0]);
       return { rows: row ? [{ id: params[0], ...row }] : [] };
     }
-    // ④ 子会话插入（`ON CONFLICT (id) DO NOTHING RETURNING id` ⇒ 撞主键就 0 行）
+    // ④ 子会话插入（`INSERT ... SELECT ... WHERE EXISTS (父租约) ON CONFLICT (id) DO NOTHING`）
+    // 评审 261226-07：父租约是**本语句自己的谓词**（不是另发一条锁查询），所以这里要先判 EXISTS；
+    // 不成立就是 0 行（随后 assertClaimToken 抛 409 lease_lost）。
     if (sql.includes('INSERT INTO chat_sessions')) {
+      if (sql.includes('WHERE EXISTS (SELECT 1 FROM run_queue')) {
+        const leaseOk = this.leases.some((x) => x.run_id === params[6] && x.unexpired !== false
+          && x.claim_token === params[7]);
+        if (!leaseOk) return { rows: [] };
+      }
       if (this.childSessions.has(params[0])) return { rows: [] };
       this.childSessions.add(params[0]);
       // 插入成功 ⇒ 按**这条 INSERT 自己写的值**记下归属（参数序：id, user_id, project_id, cwd,
@@ -318,28 +314,23 @@ test('T9 父租约就是派生资格：缺 X-Claim-Token ⇒ 400；token 不符�
   // 评审 #8：父租约的**判定**必须在事务里（`BEGIN` 之前判 = check-then-insert，判完租约还能易主）。
   // 所以这里的正确形状是「开了事务、校验没过、干净回滚」，一条写也没有。
   assert.deepEqual(expired.txLog, ['BEGIN', 'ROLLBACK'], 'fence 在事务内：不过就 ROLLBACK，一条写都不发');
-  const claimSql = expired.sqlLog.find((q) => q.includes('FROM run_queue WHERE run_id = $1'));
-  assert.ok(claimSql, '父租约校验必须发生');
-  assert.match(claimSql, /FOR SHARE/,
-    '带 FOR SHARE：要挡住 reaper 对本父 run_queue 行的 UPDATE，直到本事务提交（否则又是竞态）');
+  const insertSql = expired.sqlLog.find((q) => q.includes('INSERT INTO chat_sessions'));
+  assert.ok(insertSql, '子会话 INSERT 必须发出去（父租约的判定就在它自己的谓词里）');
+  // 评审 261226-07：判定不是另发一条「先查再插」，而是 INSERT 语句自己的 `WHERE EXISTS (...)`
+  // ⇒ 判定与落库在同一个快照里，中间没有窗口。
+  assert.match(insertSql, /WHERE EXISTS \(SELECT 1 FROM run_queue/, '父租约是 INSERT 自己的谓词');
+  assert.match(insertSql, /lease_until > now\(\)/, '谓词里要带租约未过期这一半');
+  assert.match(insertSql, /claim_token = \$8/, '谓词里要带 token 相符这一半');
   const beginAt = expired.sqlLog.indexOf('BEGIN');
-  assert.ok(beginAt >= 0 && expired.sqlLog.indexOf(claimSql) > beginAt,
-    '父租约校验必须发生在 BEGIN **之后**（在 BEGIN 之前判就是 check-then-insert）');
-  // 评审 261226-05 ⑤：锁顺序必须与 `finishRun` 同向（runs → run_queue）。这里先锁 `runs` 行，
-  // 再锁 `run_queue`；反过来（先 run_queue 再让 chat_sessions.parent_run_id 外键去锁 runs）
-  // 就与 `finishRun` 构成等待环。
-  const lockRunsSql = expired.sqlLog.find((q) => q.includes('SELECT id FROM runs WHERE id = $1 FOR SHARE'));
-  assert.ok(lockRunsSql, '父 `runs` 行必须先被锁（锁顺序与 finishRun 同向，避开死锁）');
-  assert.ok(expired.sqlLog.indexOf(lockRunsSql) < expired.sqlLog.indexOf(claimSql),
-    '`runs` 的锁要在 `run_queue` 的锁**之前**（与 finishRun 的 runs FOR UPDATE → run_queue FOR UPDATE 同向）');
-  // 评审 261226-06：还差第一把锁——父 `chat_sessions` 行。`stopSession` 是「先父会话 FOR UPDATE，
-  // 再 UPDATE runs」；这里若先锁 `runs` 再让插入的 `parent_session_id` 外键去锁父会话行，
-  // 就构成 `runs → chat_sessions` 对 `chat_sessions → runs` 的等待环。三把锁必须同向：
-  // chat_sessions → runs → run_queue。
-  const lockSessionSql = expired.sqlLog.find((q) => q.includes('SELECT id FROM chat_sessions WHERE id = $1 FOR SHARE'));
-  assert.ok(lockSessionSql, '父 `chat_sessions` 行也必须先被锁（与 stopSession 的 fetchSession FOR UPDATE 同向）');
-  assert.ok(expired.sqlLog.indexOf(lockSessionSql) < expired.sqlLog.indexOf(lockRunsSql),
-    '`chat_sessions` 的锁要在 `runs` 的锁**之前**（与 stopSession 的 chat_sessions → runs 同向）');
+  assert.ok(beginAt >= 0 && expired.sqlLog.indexOf(insertSql) > beginAt, '整件事必须在 BEGIN 之后');
+  // 评审 261226-07：**不取任何行锁**。本事务会碰到 chat_sessions / runs / run_queue 三张表，而
+  // 既有三条路径的锁序互相矛盾（`provisioner.js:1459`：「任何单事务全序都会与某一方成环」）：
+  //   reaper: runs → run_queue → chat_sessions(allocSeq)；stopSession: chat_sessions → runs；
+  //   finishRun/releaseRun: runs → run_queue。
+  // 只要这里持一把显式行锁，就总有一方与它成环（评审 261226-05/06/07 三轮各撞出一个环）。
+  const lockingSql = expired.sqlLog.filter((q) => /FOR SHARE|FOR UPDATE/i.test(q));
+  assert.deepEqual(lockingSql, [],
+    `这条路径不得取任何显式行锁（否则与 reaper / stopSession / finishRun 三者之一成环）；实际：${JSON.stringify(lockingSql)}`);
 });
 
 test('T9b 重放的归属核对：uuid 撞别人的行 ⇒ 409，且**不**回读 run/queue（不把别人 run 的 token 交出去）', async () => {

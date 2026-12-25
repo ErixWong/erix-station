@@ -314,9 +314,9 @@ async function fetchRun(pool, runId, userId, { forUpdate = false } = {}) {
 
 /** 校验 X-Claim-Token 与当前有效租约一致（防 re-claim 后旧 agentd 双写，runner §6.4）。
  *  F1：同时要求 lease_until > now()（DB 时钟），过期租约一律 409 lease_lost，不得继续写。 */
-async function assertClaimToken(pool, runId, claimToken, { forShare = false } = {}) {
+async function assertClaimToken(pool, runId, claimToken) {
   const res = await pool.query(
-    `SELECT claim_token, status FROM run_queue WHERE run_id = $1 AND lease_until > now()${forShare ? ' FOR SHARE' : ''}`,
+    `SELECT claim_token, status FROM run_queue WHERE run_id = $1 AND lease_until > now()`,
     [runId],
   );
   const row = res.rows?.[0];
@@ -2961,10 +2961,20 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
       en: 'X-Claim-Token is required (the parent run lease credential is what authorizes spawning)',
     });
   }
-  // ⚠ 父租约的**判定**放在事务里（下面 `BEGIN` 之后），不在这里。放在 `BEGIN` 之前是
-  // check-then-insert：校验通过后父租约仍可能被 reaper 收回/易主，我们就给一个「已经没有主人的
-  // run」生了子。事务内那条带 `FOR SHARE` 的校验会挡住 reaper 对 `run_queue` 行的 UPDATE，
-  // 直到本事务提交 ⇒ 「父还持有租约」与「子已落库」是同一个提交点上的两件事。
+  // ⚠ 父租约的**判定**不是一条独立的「先查再插」，而是**子会话 INSERT 语句自己的谓词**
+  // （下面 `INSERT ... SELECT ... WHERE EXISTS (SELECT 1 FROM run_queue ...)`）：判定与落库在
+  // 同一条语句、同一个快照里，中间没有窗口。
+  // 这里**不取任何行锁**（不 `FOR SHARE`/`FOR UPDATE`）——不是省事，是必须：本事务会碰到
+  // `chat_sessions`（`parent_session_id` 外键）、`runs`（`parent_run_id` 外键）、`run_queue`
+  // （租约判定）三张表，而既有三条路径的锁序互相矛盾（`provisioner.js:1459` 那条结论：
+  // 「任何单事务全序都会与某一方成环」）：
+  //   * reaper：`runs FOR UPDATE` → `run_queue FOR UPDATE` → `chat_sessions`（allocSeq）
+  //   * `stopSession`：`chat_sessions FOR UPDATE` → `runs`（UPDATE）
+  //   * `finishRun` / `releaseRun`：`runs FOR UPDATE` → `run_queue FOR UPDATE`
+  // 显式持锁就把自己塞进它们的环里（评审 261226-05/06/07 三轮各撞出一个环）。不持锁 ⇒ 本事务
+  // 只等别人（外键的 `FOR KEY SHARE` 只与 `FOR UPDATE` 冲突），没有别人等本事务 ⇒ 不成环。
+  // 代价：提交后父租约仍可能被 reaper 收回（任何 fence 都拦不住那一刻之后的事）——那一路由既有
+  // 收敛兜底：子 run 的 90s 租约到期后由 reaper 按 `max_attempts=1` 判 failed。
 
   // 继承源：子的 user_id / project_id / cwd 逐字取自父会话（子的文件、笔记作用域、工作目录本来就是父那套，
   // `cwdFor` 一直这么解析 ⇒ 继承 cwd 是对现实的描述，也让会话视图自己的 cwd 校验在子会话上仍有意义）。
@@ -2982,25 +2992,21 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
   let committed = false;
   try {
     await client.query('BEGIN');
-    // 父租约校验（带 `FOR SHARE`，见上面那段注释）：与子的插入同事务、同提交点。
-    // ⚠ 锁顺序必须与另外两条既有路径同向：**父 `chat_sessions` 行 → 父 `runs` 行 → 父 `run_queue` 行**。
-    //   * `stopSession`（`sessions.js:1403` 起）先 `fetchSession(... FOR UPDATE)` 持住父会话行，
-    //     再 `UPDATE runs` ⇒ 若这里先锁 `runs` 再让插入的 `parent_session_id` 外键去锁父会话行，
-    //     就是 `runs → chat_sessions` 对 `chat_sessions → runs` 的等待环（评审 261226-06）；
-    //   * `finishRun` 是 `runs FOR UPDATE` → `run_queue FOR UPDATE`；
-    //   * 所以这里把三把锁按 `chat_sessions → runs → run_queue` 依次拿。
-    await client.query('SELECT id FROM chat_sessions WHERE id = $1 FOR SHARE', [parentSessionId]);
-    await client.query('SELECT id FROM runs WHERE id = $1 FOR SHARE', [parentRunId]);
-    await assertClaimToken(client, parentRunId, token, { forShare: true });
-
+    // 父租约 = 子会话 INSERT 的谓词（见上面那段注释）：一条语句、同一个快照，无锁。
     const inserted = await client.query(
       `INSERT INTO chat_sessions (id, user_id, project_id, cwd, title, kind, parent_session_id, parent_run_id)
-       VALUES ($1, $2, $3, $4, '', 'subagent', $5, $6)
+       SELECT $1, $2, $3, $4, '', 'subagent', $5, $6
+        WHERE EXISTS (SELECT 1 FROM run_queue
+                       WHERE run_id = $7 AND claim_token = $8 AND lease_until > now())
        ON CONFLICT (id) DO NOTHING
        RETURNING id`,
-      [childSessionId, ps.user_id, ps.project_id ?? null, ps.cwd ?? null, parentSessionId, parentRunId],
+      [childSessionId, ps.user_id, ps.project_id ?? null, ps.cwd ?? null, parentSessionId, parentRunId,
+        parentRunId, token],
     );
     if (!inserted.rows?.[0]) {
+      // 0 行有两个原因：① 父租约不成立（EXISTS 为假）② 撞主键（ON CONFLICT）。
+      // 先判租约（只读、无锁）：不成立就 409 lease_lost；成立才走重放/冲突分支。
+      await assertClaimToken(client, parentRunId, token);
       // 重入（同一个 child_run_id 再要一次身份）：回读既有那一套，**含同一个 claim_token**。
       // ⚠ 撞的是**主键**，主键只证明「这个 uuid 已存在」，不证明它是**这个父**生的那个子。
       // 不核对就把既有 run 的 `claim_token` 回给调用方，等于把不相干 run 的写者凭证交出去——

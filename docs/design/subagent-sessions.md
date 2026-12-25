@@ -114,7 +114,14 @@ In one transaction (`pool.connect()` + `BEGIN` … `COMMIT`, the house pattern o
 1. **Validate the parent**: the parent session exists, belongs to this container's user, and `parent_run_id` is a run of that
    session owned by the same user — plus that parent run's queue row **currently holds a live lease** (`claim_token` is
    present and `lease_until > now()`). The last clause is the fence that stops an orphaned worker — a process whose own lease
-   is gone but which is still executing — from spawning children nobody can converge.
+   is gone but which is still executing — from spawning children nobody can converge. **That clause is the `WHERE EXISTS
+   (SELECT 1 FROM run_queue …)` predicate of the child-session `INSERT` itself**, not a separate query before it (one
+   statement, one snapshot, no check-then-insert window). This transaction takes **no explicit row lock** (no `FOR SHARE` /
+   `FOR UPDATE`): it touches `chat_sessions`, `runs` and `run_queue`, and the existing paths lock those three in mutually
+   contradictory orders (reaper `runs → run_queue → chat_sessions`; `stopSession` `chat_sessions → runs`; `finishRun` /
+   `releaseRun` `runs → run_queue`) — any explicit lock here completes a deadlock cycle with one of them (the ruling at
+   `provisioner.js` "lock order" comment). A parent lease reclaimed after commit is left to the existing convergence: the
+   child run's 90s lease expires and the reaper fails it under `max_attempts = 1`.
 2. **Insert the child session** with `id = stripSub(child_run_id)`, `kind='subagent'`, `parent_session_id`, `parent_run_id`,
    inherited `user_id` / `project_id` / `cwd`, `title=''`, `origin` left at its default.
 3. **Insert the child run**: `status='running'`, `trigger_kind='subagent'`, `started_at=now()`, fresh uuid.
