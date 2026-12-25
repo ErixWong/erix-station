@@ -43,6 +43,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
   renderHomeAgentsMd,
+  renderAgentsMdBody,
   agentsMdGateRenderTokens,
   agentsMdGateWorstTokens,
   agentsMdTemplateWorstTokens,
@@ -516,6 +517,55 @@ async function ownerLocaleOfFde(pool, fdeName, { log, timeoutMs } = {}) {
   return readOwnerLocale(pool, USER_LOCALE_BY_FDE_SQL, fdeName, { log, timeoutMs });
 }
 
+// ---------------------------------------------------------------------------
+// 平台托管 git host 地址（issue #1254）：只给注入正文附一行「去哪拉 / 推代码」。
+//
+// 与上面两个「先查库再渲染」的入口同一口径：**永不抛**、只记 debug（这条在每次 claim 的路径上，
+//   没绑定 git host 的库不该把日志刷满，更不该多出 warn——`P2` 钉的就是「只有真故障才一条 warn」）。
+//   读不到 ⇒ `null` ⇒ 正文不出现动态行（逐字节等于今天）。
+// 只取 `protocol + '//' + host`：`base_url` 可能带端口外的路径尾巴，进提示词的应当是主机地址本身。
+// ---------------------------------------------------------------------------
+
+const FDE_GIT_HOST_SQL = `SELECT h.base_url
+    FROM users u
+    JOIN fde_git_accounts a ON a.fde_id = u.id
+    JOIN git_hosts h ON h.id = a.git_host_id
+   WHERE u.fde_name = $1 AND h.enabled = true
+   LIMIT 1`;
+
+/** `base_url` → `https://<host>`；非 http/https 或解析失败 ⇒ null。 */
+function originOfBaseUrl(raw) {
+  if (typeof raw !== 'string' || raw === '') return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  return `${url.protocol}//${url.host}`;
+}
+
+/**
+ * 该工位绑定的**启用中** git host 的地址（`https://<host>`）：没绑定 / host 停用 / 读失败 / 超时 ⇒ null。
+ * **永不抛**：它只是提示词里的一行地址，读不到就不写那一行（同 `readOwnerLocale` 的降级口径）。
+ */
+async function resolveFdeGitHostUrl({ pool, fdeName, log = console, timeoutMs = readTimeoutMs({ log }) } = {}) {
+  if (typeof fdeName !== 'string' || fdeName === '') return null;
+  let result;
+  try {
+    result = await withReadTimeout(pool.query(FDE_GIT_HOST_SQL, [fdeName]), timeoutMs);
+  } catch (err) {
+    log?.debug?.(`[platform-prompts] 读工位 git host（fde_name=${fdeName}）失败 ⇒ 正文不写那一行（${err?.code ?? err?.message ?? err}）`);
+    return null;
+  }
+  if (result === READ_TIMEOUT) {
+    log?.debug?.(`[platform-prompts] 读工位 git host 超过 ${timeoutMs}ms 未返回 ⇒ 正文不写那一行`);
+    return null;
+  }
+  return originOfBaseUrl(result?.rows?.[0]?.base_url);
+}
+
 /**
  * 教练 loop 用：读**生效的**判官 system 提示词。永不抛，优先级 DB > 内置。
  *
@@ -568,10 +618,15 @@ export async function resolveEffectiveAgentsMd({
   // 这个 locale 必须**随返回值一起出去**：`buildFilePlan` 才是真写盘那一层，它只能从 `platformPrompts`
   // 拿到语言（否则盘上那份永远是中文模板，而 `text` 只是预览/排障用的那一份）。
   const effectiveLocale = locale ?? (await ownerLocaleOfFde(pool, fdeName, { log, timeoutMs })) ?? 'zh-CN';
+  // issue #1254：平台托管 git host 的地址——绑了启用中的 host 才多这一行，没绑定 ⇒ 正文逐字节等于今天。
+  // 这条读取**永不抛**（失败只记 debug）⇒ 不会打死 claim；代价是至多一条 SELECT。
+  const gitHostUrl = await resolveFdeGitHostUrl({ pool, fdeName, log, timeoutMs });
   return {
     ...resolved,
     fdeName,
     locale: effectiveLocale,
+    // issue #1254：命中的平台托管 git host 地址（`https://<host>`；没绑定 / 读不到 ⇒ null）。
+    gitHostUrl,
     // 工单 261214-21（用户 2026-12-14 拍板）：**注入的就是正文本身**——不加标识行。
     // 理由：管理台那个框要「所见即所注入」（用户原话：把当前 system prompt 丢进 textarea 让人编辑），
     // 而标识行是「文件时代」的产物：它说「本文件由平台生成、改动会被对账覆盖」——
@@ -579,11 +634,12 @@ export async function resolveEffectiveAgentsMd({
     // `text` 保留（老字段，若干单测/排障还在读），但它**不再进 prompt**。
     body: resolved.override !== ''
       ? String(resolved.override)
-      : (effectiveLocale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY),
+      : renderAgentsMdBody({ locale: effectiveLocale, gitHostUrl }),
     text: renderHomeAgentsMd({
       fdeName,
       override: resolved.override,
       locale: effectiveLocale,
+      gitHostUrl,
     }),
   };
 }

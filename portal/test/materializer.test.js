@@ -1128,3 +1128,56 @@ test('目录约定节含「不读其他 folder」规则（中英各一条），�
   assert.ok(!/folder|别的项目/.test(runnerSrc.replace(/\/\/.*$/gm, '')),
     'runner 的位置段（代码行）不得出现规则措辞——规则住平台约定');
 });
+
+// ---------------------------------------------------------------------------
+// issue #1254：注入正文要写清「只连平台托管的 git host 与 GitHub」（静态范围规则），
+// 并在工位绑了 host 时附一行地址（动态行）。措辞不提凭据文件、不提 token。
+// ---------------------------------------------------------------------------
+
+test('#1254-M1 中英模板都含 git 主机访问范围规则（字面与位置一一对应）', () => {
+  const zh = M1008.AGENTS_MD_TEMPLATE_BODY.split('\n');
+  const en = M1008.AGENTS_MD_TEMPLATE_BODY_EN.split('\n');
+  const zhLine = '- **只允许连接平台托管的 git host 与 GitHub**（GitHub 仅用于从外网下载代码）；其他 git 主机一律不允许';
+  const enLine = '- **Only the platform-managed git host and GitHub are allowed** (GitHub only for downloading code from the internet); other git hosts are not allowed';
+  const zi = zh.indexOf(zhLine);
+  const ei = en.indexOf(enLine);
+  assert.ok(zi > 0, '中文 `## git` 节必须含这条范围规则（字面被改就要同步改这条判据）');
+  assert.ok(ei > 0, '英文 `## git` 节必须含同一条规则（与中文一一对应）');
+  assert.equal(ei, zi, '两份模板里这一条的位置必须一一对应');
+  assert.ok(zh.slice(0, zi).includes('## git') && !zh.slice(0, zi).includes('## GitHub'), '必须在 `## git` 节内');
+});
+
+test('#1254-M2 renderAgentsMdBody：给了 gitHostUrl 才附动态行（中英各一），没给逐字节不变', () => {
+  const url = 'https://git.example.test';
+  for (const [locale, line] of [
+    ['zh-CN', `- 平台托管 git host：\`${url}\`（直接用 \`${url}/<owner>/<repo>.git\` 即可，凭据已自动配置）`],
+    ['en', `- Platform-managed git host: \`${url}\` (use \`${url}/<owner>/<repo>.git\` directly; credentials are configured automatically)`],
+  ]) {
+    const withHost = M1008.renderAgentsMdBody({ locale, gitHostUrl: url });
+    const lines = withHost.split('\n');
+    assert.equal(lines[lines.indexOf('## git') + 2], line, `${locale}：动态行的字面与位置都是契约`);
+    // 措辞纪律：不提凭据文件路径、不提 token（用户决策 2026-12-25）。
+    assert.ok(!/~\/\.config|~\/\.git-credentials|token/i.test(line), `${locale}：动态行不得出现凭据文件路径 / token`);
+    // 只多这一行：把动态行抽掉后必须逐字节等于无 host 版（静态正文一字没动）。
+    const stripped = withHost.split('\n');
+    stripped.splice(stripped.indexOf('## git') + 2, 1);
+    assert.equal(stripped.join('\n'), M1008.renderAgentsMdBody({ locale }), `${locale}：只插那一行，静态正文逐字节不变`);
+  }
+  assert.equal(M1008.renderAgentsMdBody({ gitHostUrl: null }), M1008.AGENTS_MD_TEMPLATE_BODY, '没绑定 ⇒ 逐字节等于今天');
+  assert.equal(M1008.renderAgentsMdBody({ locale: 'en', gitHostUrl: null }), M1008.AGENTS_MD_TEMPLATE_BODY_EN);
+  assert.ok(!M1008.renderAgentsMdBody({ gitHostUrl: '' }).includes('平台托管 git host：'), "空串按「没绑定」处理");
+});
+
+test('#1254-M3 override 非空时即使传 gitHostUrl 也逐字节照搬 override（平台不往里添行）', () => {
+  const o = '# 管理员正文\n内容';
+  for (const locale of ['zh-CN', 'en']) {
+    const rendered = M1008.renderHomeAgentsMd({ fdeName: 'x', override: o, locale, gitHostUrl: 'https://git.example.test' });
+    assert.ok(rendered.startsWith(o), `${locale}：正文照搬 override`);
+    assert.ok(!rendered.includes('git.example.test'), `${locale}：override 分支不插动态行`);
+    assert.equal(
+      rendered,
+      `${o}${M1008.AGENTS_MD_SECTION_SEPARATOR}${M1008.agentsMdIdentityLine('x', locale)}\n`,
+      `${locale}：除了标识行尾部，与今天逐字节同形`,
+    );
+  }
+});
