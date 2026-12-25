@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   archiveRunData,
   moveDir,
@@ -16,6 +17,7 @@ import {
   runDataDir,
   sweepRunDataDir,
   touchRunDataDir,
+  WORKER_HELPER_ENV,
 } from '../lib/run-data.js';
 
 function makeEnv() {
@@ -289,6 +291,77 @@ test('sweep：archiveTtlHours=0 禁用归档清扫（超期归档也保留），
     assert.ok(fs.existsSync(archived), '归档清扫禁用时超期归档保留');
     assert.ok(!fs.existsSync(runDataDir(home, 'run-stale')), 'runs/ 扫描不受归档开关影响');
   } finally {
+    cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1273 A：worker helper 不得继承 agentd 环境（含 ERIX_STATION_TOKEN）。
+// 不只读源码：既验导出的 env 白名单，又实测真起子进程把 process.env 落盘取证。
+// ---------------------------------------------------------------------------
+
+test('runAsWorker env：导出的 WORKER_HELPER_ENV 只含 PATH，不含 token/NODE_OPTIONS/LD_*', () => {
+  assert.ok(WORKER_HELPER_ENV, 'WORKER_HELPER_ENV 已导出');
+  assert.deepEqual(Object.keys(WORKER_HELPER_ENV), ['PATH'], '白名单只给 PATH');
+  assert.equal(WORKER_HELPER_ENV.ERIX_STATION_TOKEN, undefined, 'env 里没有 station token');
+  assert.equal(WORKER_HELPER_ENV.NODE_OPTIONS, undefined);
+  assert.equal(WORKER_HELPER_ENV.LD_PRELOAD, undefined);
+  assert.equal(WORKER_HELPER_ENV.LD_LIBRARY_PATH, undefined);
+  assert.ok(typeof WORKER_HELPER_ENV.PATH === 'string' && WORKER_HELPER_ENV.PATH.length > 0, 'PATH 有值');
+});
+
+test('runAsWorker env（实测）：以 WORKER_HELPER_ENV 真起 node 子进程，落盘 env 里搜不到 token', () => {
+  // 父进程环境里明放一个 token，证明“只要传了 env=WORKER_HELPER_ENV，子进程就拿不到它”。
+  const token = `leak-test-${process.pid}`;
+  const saved = {
+    token: process.env.ERIX_STATION_TOKEN,
+    nodeOptions: process.env.NODE_OPTIONS,
+    ldPreload: process.env.LD_PRELOAD,
+  };
+  process.env.ERIX_STATION_TOKEN = token;
+  process.env.NODE_OPTIONS = '--preserve-symlinks-main'; // 非默认，便于确认未泄漏
+  process.env.LD_PRELOAD = '/nonexistent/evil.so';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-rundata-env-'));
+  try {
+    const out = path.join(dir, 'env.json');
+    const script = "require('node:fs').writeFileSync(process.argv[1], JSON.stringify(process.env));";
+    // 与 runAsWorker 同款起法：uid/gid 同当前用户（同 uid 开发环境才能直起），env 用白名单。
+    const r = spawnSync(process.execPath, ['-e', script, out], {
+      uid: process.getuid?.(), gid: process.getgid?.(), stdio: 'ignore', timeout: 20000,
+      env: WORKER_HELPER_ENV,
+    });
+    assert.equal(r.status, 0, `helper 退出码 0（实际 ${r.status}，error=${r.error}）`);
+    const childEnv = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(childEnv.ERIX_STATION_TOKEN, undefined, '子进程环境里没有 token');
+    assert.equal(childEnv.NODE_OPTIONS, undefined, '子进程环境里没有 NODE_OPTIONS');
+    assert.equal(childEnv.LD_PRELOAD, undefined, '子进程环境里没有 LD_PRELOAD');
+    assert.ok(!fs.readFileSync(out, 'utf8').includes(token), '序列化后也搜不到 token 值');
+    assert.ok(childEnv.PATH, 'PATH 仍在');
+  } finally {
+    for (const [k, v] of [['ERIX_STATION_TOKEN', saved.token], ['NODE_OPTIONS', saved.nodeOptions], ['LD_PRELOAD', saved.ldPreload]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runAsWorker env（端到端）：非法 NODE_OPTIONS 不被 helper 继承，prepareRunDataDir 仍成功', () => {
+  // 真正的端到端探针：NODE_OPTIONS=非法值 时，若 runAsWorker 仍继承 process.env，
+  // 则 helper 的 `node -e` 会因 NODE_OPTIONS 报错退出码 9（实测），runAsWorker 抛、prepareRunDataDir 抛。
+  // 修复后 helper 用白名单 env（不含 NODE_OPTIONS）→ helper 正常启动 → 成功。
+  const { home, env, cleanup } = makeEnv();
+  const saved = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = '--this-node-flag-does-not-exist-xyz=1';
+  try {
+    const originalUmask = process.umask(0o002);
+    try {
+      prepareRunDataDir(home, 'run-env-e2e', env); // 不抛 = helper 未继承非法 NODE_OPTIONS
+    } finally {
+      process.umask(originalUmask);
+    }
+    assert.ok(fs.existsSync(path.join(runDataDir(home, 'run-env-e2e'), 'notes')), 'notes 目录就位（helper 成功执行）');
+  } finally {
+    if (saved === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = saved;
     cleanup();
   }
 });
