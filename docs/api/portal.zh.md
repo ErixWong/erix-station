@@ -51,7 +51,7 @@
 | 项目 | `PATCH /api/projects/:id` | **已退役 `410 project_api_retired`**（§3.5） |
 | 项目 | `DELETE /api/projects/:id` | **已退役 `410 project_api_retired`**（§3.6） |
 | 目录 | `GET /api/dirs` | 目录下拉：`~/projects/` 一级目录 + 非终态 run 徽标（P5「目录即项目」；**本表此前漏记，现补**）。**页码式分页（#1213，§1.3）**：`?page=&page_size=` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }`（排序 `name ASC`） |
-| 目录 | `GET /api/files/tree?cwd=&path=&after=&limit=` | 目录树单层懒展开（只读、逐段拒 symlink；此前漏记，现补）。**keyset 分页（#1213）**：`limit` 默认 500、上限 2000；`after` 是不透明的复合游标 `<rank>:<name>`（`rank` ∈ `d`\|`f`，目录在前 + name 码点字典序，非法 `after` ⇒ 400 `validation_failed` + `details.field='after'`）；响应 `{entries, truncated, next_after}`（`truncated === false` ⇒ `next_after` 为 `null`） |
+| 目录 | `GET /api/files/tree?cwd=&path=&after=&limit=` | 目录树单层懒展开（只读、逐段拒 symlink；此前漏记，现补）。**keyset 分页（#1213）**：`limit` 默认 500、上限 2000；`after` 是不透明的复合游标 `<rank>:<name>`（`rank` ∈ `d`\|`f`，目录在前 + name 码点字典序，非法 `after` ⇒ 400 `validation_failed` + `details.field='after'`）；响应 `{entries, truncated, next_after}`（`truncated === false` ⇒ `next_after` 为 `null`）。**`.git` 目录不列出**（牢笼拒绝进入它，#726 —— 列出来就是一个必然 400 的死节点） |
 | 目录 | `GET /api/file?cwd=&path=` | 单文件只读预览（≤ 2MB，超限报错不截断；此前漏记，现补） |
 | 目录 | `GET /api/git-light?cwd=` | **收工灯**（issue #359，决策 D9）：`{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`；只读零写，宿主直读 `.git`。**发现范围限项目目录 2 级以内**（root=深度 0，`root/x`=1，`root/x/y`=2；深度 3 及以下的仓库不参与，且不记 `partial`，#494）。**没扫完（预算/目录数耗尽或仓库数封顶）只作废绿/黄承诺，不作废已见红**（`partial:true` 但 `light:red` 保留，#494）。**运行前提：镜像内需 `git`**（`portal/Dockerfile` apt 层），缺它时全报 `grey / git_unavailable` |
 | 管理 | `GET /api/admin/fdes/:fdeName/git-credential` | 查询 Git 凭据主机、用户名与掩码 |
@@ -4804,7 +4804,7 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   `next_after=null`**；`after` 格式非法（缺 `:` 或 rank 不是 `d`/`f`）⇒
   `400 validation_failed`「after 非法」（`details.field='after'`）。
 - 文件树只列 `dir` / `file` 两种类型：符号链接不列也不跟随；**唯一的排除项是 `.git`
-  目录**（元数据不外泄，口径同 #726），其余点开头的目录（`.github/`、`.erix/`、
+  目录**（元数据不外泄，口径同 #726；**工作台 `GET /api/files/tree` 走同一排除口径** —— 列出来又打不开的节点就是一个必然 400），其余点开头的目录（`.github/`、`.erix/`、
   `.vscode/`）与点开头的文件（`.gitignore` / `.gitattributes` / `.env`）照常列出、
   照常预览——它们是排查对象。
 
@@ -4815,8 +4815,10 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   不泄露存在性（§1.2 惯例）。
 - 文件路径四条都是 `400 validation_failed` 且带 `details.field='path'`：任一段是 `..`
   或绝对路径逃逸 ⇒「path 不得逃逸目录根」；任一段是符号链接 ⇒「path 含符号链接，拒绝读取」；
-  某段是 `.git` **目录** ⇒「path 不得进入 .git 目录」（本条只作用于本节的两个文件端点，
-  工作台侧的同样收紧归 issue #726）；`files/tree` 的 path 指向文件 ⇒「path 必须是目录」，
+  某段是 `.git` **目录** ⇒「path 不得进入 .git 目录」（同一守卫在工作台侧是
+  `portal/src/dirs.js#resolveJailedRoot`，归 issue #726）。**两棵树都不把 `.git` 目录列出来**
+  （`fileTree` 与 `fileTreeUnderProjects` 都跳过它），所以这条 400 只能由手写 `path` 的调用打到，
+  从文件面板里点不出来；`files/tree` 的 path 指向文件 ⇒「path 必须是目录」，
   `file` 的 path 指向目录 ⇒「path 必须是文件」。路径不存在 ⇒ `404 not_found`
   「path not found」（同样带 `details.field='path'`）；该工位从未建过 `~/projects` ⇒
   `404 not_found`「directory not found」（`files/tree` 与 `file`；`dirs` 端点仍是空列表）。
