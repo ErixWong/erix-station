@@ -255,3 +255,36 @@ test('S8 终态载荷穿过 subagentRunFinish：termination 归一成 {reason}�
   assert.deepEqual(http2.calls[0].body.error, { code: 'timeout', message: 'deadline', retryable: true });
   assert.equal(http2.calls[0].body.state, 'failed');
 });
+
+test('S9 心跳回包的 lease_lost 按**数据库 run id** 反查到引擎 child_run_id：只中止那个子，父不受牵连', async () => {
+  // 评审 261226-05 #4/#10：心跳 `runs[]` 里写的是 `child.runId`（数据库 UUID，portal 靠它续租），
+  // 而 `ctx.subagents` 的 key 是引擎的 `childRunId`（`sub-<uuid>`）。此前直接拿 `item.run_id` 去
+  // `subagents.has(...)` ⇒ 永远找不到，子丢租后既不发中止、也没有任何判据能发现（整段埋在 heartbeatLoop 里）。
+  const { state, applyHeartbeatLeaseLost } = await import('../agentd.js');
+  const ctx = parentCtx();
+  const sent = [];
+  ctx.worker = { connected: true, send: (m) => sent.push(m) };
+  ctx.subagents.set(CHILD_RUN, { runId: CHILD_DB_RUN, sessionId: CHILD_SESSION, claimToken: CHILD_TOKEN });
+  state.runs.set(PARENT_RUN, ctx);
+  try {
+    applyHeartbeatLeaseLost({ runs: [{ run_id: CHILD_DB_RUN, lease: 'lease_lost', reason: 'reclaimed' }] });
+  } finally {
+    state.runs.delete(PARENT_RUN);
+  }
+  const aborted = sent.find((m) => m.type === MSG.SUBAGENT_ABORT);
+  assert.ok(aborted, '心跳报子丢租必须真的让 worker 中止那个子（反查不到 = 子还在跑、还在写一个没有租约的键）');
+  assert.equal(aborted.child_run_id, CHILD_RUN, '发出去的是引擎的 child_run_id（worker 的 childAborts 就按它索引）');
+  assert.equal(aborted.run_id, PARENT_RUN, '中止消息走父的 IPC 通道');
+  assert.equal(ctx.dropped, false, '子丢租不许把父 ctx 置 dropped');
+  assert.ok(!sent.some((m) => m.type === MSG.ABORT), '不许对父发 ABORT');
+
+  // 对照：父自己丢租仍走旧口径（中止父 + 置 dropped）
+  const pctx = parentCtx();
+  state.runs.set(PARENT_RUN, pctx);
+  try {
+    applyHeartbeatLeaseLost({ runs: [{ run_id: PARENT_RUN, lease: 'lease_lost', reason: 'reclaimed' }] });
+  } finally {
+    state.runs.delete(PARENT_RUN);
+  }
+  assert.equal(pctx.dropped, true, '父自己的 lease_lost 仍按 §6.4 丢弃（这条旧口径不许松）');
+});

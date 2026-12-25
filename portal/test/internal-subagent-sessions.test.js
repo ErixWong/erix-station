@@ -58,6 +58,11 @@ class Pool {
       const s = this.sessions.find((x) => x.id === run.session_id);
       return { rows: [{ ...run, user_id: s?.user_id, project_id: s?.project_id ?? null }] };
     }
+    // ①b 父 runs 行的锁（评审 261226-05 ⑤）：与 `finishRun` 同向的锁顺序（runs → run_queue）
+    if (sql.includes('SELECT id FROM runs WHERE id = $1 FOR SHARE')) {
+      const run = this.runs.find((r) => r.id === params[0]);
+      return { rows: run ? [{ id: run.id }] : [] };
+    }
     // ② `assertClaimToken`：父租约（`lease_until > now()` 由夹具的行决定）
     if (sql.includes('FROM run_queue WHERE run_id = $1 AND lease_until > now()')) {
       const q = this.leases.find((x) => x.run_id === params[0] && x.unexpired !== false);
@@ -314,6 +319,13 @@ test('T9 父租约就是派生资格：缺 X-Claim-Token ⇒ 400；token 不符�
   const beginAt = expired.sqlLog.indexOf('BEGIN');
   assert.ok(beginAt >= 0 && expired.sqlLog.indexOf(claimSql) > beginAt,
     '父租约校验必须发生在 BEGIN **之后**（在 BEGIN 之前判就是 check-then-insert）');
+  // 评审 261226-05 ⑤：锁顺序必须与 `finishRun` 同向（runs → run_queue）。这里先锁 `runs` 行，
+  // 再锁 `run_queue`；反过来（先 run_queue 再让 chat_sessions.parent_run_id 外键去锁 runs）
+  // 就与 `finishRun` 构成等待环。
+  const lockRunsSql = expired.sqlLog.find((q) => q.includes('SELECT id FROM runs WHERE id = $1 FOR SHARE'));
+  assert.ok(lockRunsSql, '父 `runs` 行必须先被锁（锁顺序与 finishRun 同向，避开死锁）');
+  assert.ok(expired.sqlLog.indexOf(lockRunsSql) < expired.sqlLog.indexOf(claimSql),
+    '`runs` 的锁要在 `run_queue` 的锁**之前**（与 finishRun 的 runs FOR UPDATE → run_queue FOR UPDATE 同向）');
 });
 
 test('T9b 重放的归属核对：uuid 撞别人的行 ⇒ 409，且**不**回读 run/queue（不把别人 run 的 token 交出去）', async () => {
@@ -397,10 +409,13 @@ test('T12 子的租约由父的心跳续期（`runs[]` 带子的条目 + 子自�
 
   // token 换了（别人 re-claim 过这个子）⇒ 续不上，而且**只**死子这一条：父那条仍是刚续满的
   pool.queue[1].claim_token = 'rotated-by-someone-else';
+  // 评审 261226-05：原先这里只写 `lease_until > Date.now()` —— 租约本来就没到期，哪怕错误续了也恒真。
+  // 把「续之前的值」存下来逐字比，才能真证明「一条续租 SQL 都没发」。
+  const childLeaseBefore = pool.queue[1].lease_until;
   const again = await heartbeat(pool, { container, user, body, log: { warn() {} } });
   assert.equal(again.runs[0].lease, 'renewed', '子的租约问题不许牵连父的续租');
   assert.equal(again.runs[1].lease, 'lease_lost');
   assert.equal(again.runs[1].reason, 'reclaimed', '答案要说清是「被别人认领走了」，不是「过期」——agentd 按这个分岔');
-  assert.ok(pool.queue[1].lease_until > Date.now(),
-    'token 不符时**一条续租 SQL 都不该发**：租约原样留给新持有者（没被我们续到 +90s 才是对的）');
+  assert.equal(pool.queue[1].lease_until, childLeaseBefore,
+    'token 不符时**一条续租 SQL 都不该发**：租约逐字不变（没被我们续到 +90s 才是对的）');
 });

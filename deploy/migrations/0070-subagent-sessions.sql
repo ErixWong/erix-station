@@ -30,18 +30,16 @@
 --   `run_queue`、`usage_ledger`、`run_events`、`transcript_rounds`、`messages.run_id`、`tool_calls`、
 --   `tool_outputs`、`judge_decisions`、`approvals`、`artifacts`、`run_checkpoints`、`port_allocations`）。
 --   所以 `DELETE FROM runs WHERE trigger_kind='subagent'` **不会**「连带其会话行」——它连 run 自己都删不掉，
---   会被上面那些 FK 当场挡住。真实顺序（自上而下）：
+--   会被上面那些 FK 当场挡住。真实顺序（自上而下，每一步只依赖**上一步已做**）：
 --     1) 删子 run 的依赖行：`DELETE FROM <上表> WHERE run_id IN (SELECT id FROM runs WHERE trigger_kind='subagent')`
 --        （`usage_ledger` 的 `day` 是分区键，按子分区删即可）；
---     2) 删子会话自己的 `chat_sessions` 行：`DELETE FROM chat_sessions WHERE kind='subagent'`——注意它们被
---        `runs.session_id REFERENCES chat_sessions (id)` 挡着，所以必须在第 3 步**之前**删不了，实际做法是
---        先删 `runs`（第 3 步）再删会话；而反过来子会话的 `parent_run_id` 又**指向父 run**（0070 新加的外键），
---        留着子会话行就删不掉父 run ⇒ 两步之间只能按「先子 run 行、后子会话行、父 run 不受影响」走；
---     3) `DELETE FROM runs WHERE trigger_kind='subagent'`；
---     4) `DELETE FROM chat_sessions WHERE kind='subagent'`；
---     5) `ALTER TABLE chat_sessions DROP COLUMN ...` + 恢复四值 CHECK（先 `DROP CONSTRAINT` 再 `ADD`）。
+--     2) `DELETE FROM runs WHERE trigger_kind='subagent'`——第 1 步清完，这步才删得动；它同时解掉
+--        `runs.session_id REFERENCES chat_sessions (id)` 对子会话行的引用（第 3 步的前置）；
+--     3) `DELETE FROM chat_sessions WHERE kind='subagent'`——此时已无 `runs` 行引用它们；它同时解掉
+--        子会话 `parent_run_id REFERENCES runs (id)` 对父 run 的引用（删父 run 前的唯一障碍）；
+--     4) DDL：`ALTER TABLE chat_sessions DROP COLUMN ...` + 恢复四值 CHECK（先 `DROP CONSTRAINT` 再 `ADD`）。
 --   这是「先上新代码、后回滚」的正常代价，不是数据损坏；而 `runs.trigger_kind='subagent'` 在旧四值 CHECK 下
---   直接违反约束，所以第 3 步**不是可选**——跳过的话回滚的 DDL 会当场失败。
+--   直接违反约束，所以第 2 步**不是可选**——跳过的话第 4 步的 DDL 会当场失败。
 --
 -- 幂等可重放（deploy/migrations/README.md 单文件约定）：
 --   * 两条 `ADD COLUMN IF NOT EXISTS`、`CREATE INDEX IF NOT EXISTS` 第二遍是零 DDL 空操作；

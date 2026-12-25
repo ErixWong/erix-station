@@ -2983,6 +2983,11 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
   try {
     await client.query('BEGIN');
     // 父租约校验（带 `FOR SHARE`，见上面那段注释）：与子的插入同事务、同提交点。
+    // ⚠ 锁顺序必须与 `finishRun` 一致（先 `runs` 后 `run_queue`）：下面插 `chat_sessions` 时
+    // `parent_run_id` 外键会去锁父 `runs` 行；若这里先锁 `run_queue` 再让外键去锁 `runs`，
+    // 与 `finishRun`（`runs FOR UPDATE` → `run_queue FOR UPDATE`）就构成等待环
+    // （评审 261226-05 ⑤）。先 `runs FOR SHARE` 把顺序钉成同向。
+    await client.query('SELECT id FROM runs WHERE id = $1 FOR SHARE', [parentRunId]);
     await assertClaimToken(client, parentRunId, token, { forShare: true });
 
     const inserted = await client.query(

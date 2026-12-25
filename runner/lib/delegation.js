@@ -387,6 +387,9 @@ export function createStationDelegation(o = {}) {
     try {
       ident = await resolveChildIdentity(childRunId);
     } catch (err) {
+      // 身份拿不到就提前返回 —— 这里也要销账：否则 `childAborts` 留一条 stale controller，
+      // 而那个 `finally`（它在下面的 try/finally 里）根本没进过（评审 261226-05）。
+      childAborts.delete(childRunId);
       if (parentAborted()) {
         return { text: '', termination: 'aborted', error: String(err?.message ?? err) };
       }

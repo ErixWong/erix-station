@@ -442,6 +442,38 @@ function touchHbOk() {
 // ---------------------------------------------------------------------------
 // 心跳（§4.2 U4）
 // ---------------------------------------------------------------------------
+/**
+ * 心跳回包里的租约裁决（§4.2 U4 / §6.4 + issue #1288 评审 #4）。
+ * 从 `heartbeatLoop` 里抽出来是为了**可判据**：原先整段埋在循环里、单测进不去，
+ * 于是心跳那条「子丢租 ⇒ 只中止那个子」的生产路径一条判据都没有（评审 261226-05 #4/#10）。
+ */
+export function applyHeartbeatLeaseLost(data) {
+  for (const item of data?.runs ?? []) {
+    if (item?.lease !== 'lease_lost') continue;
+    const ctx = state.runs.get(item.run_id);
+    if (!ctx) {
+      // 子 run 不在 `state.runs`（它是父 worker 进程里的第二个 run），但它的心跳条目是真的
+      // ⇒ 按子账本找回**父** ctx，只中止那一个子。找不到就是无关条目（新 portal 也不会发）。
+      // ⚠ 心跳发的是**数据库 run id**（`child.runId`，portal 要按它续租），而 `ctx.subagents`
+      // 的 key 是引擎的 `childRunId`（`sub-<uuid>`）⇒ 必须用 `findChildKeyByRunId` 反查，
+      // 拿 `item.run_id` 直接 `has()`/`abortSubagent()` 永远找不到（评审 261226-05 #4）。
+      const owner = [...state.runs.values()].find((c) => findChildKeyByRunId(c, item.run_id) !== null);
+      if (owner) {
+        const childKey = findChildKeyByRunId(owner, item.run_id);
+        log('warn', 'subagent lease_lost from heartbeat', {
+          run_id: owner.runId, child_run_id: childKey, db_run_id: item.run_id, reason: item.reason,
+        });
+        abortSubagent(owner, childKey, 'lease_lost');
+      }
+      continue;
+    }
+    log('warn', 'lease_lost from heartbeat', { run_id: item.run_id, reason: item.reason });
+    abortRun(ctx, 'lease_lost');
+    // 丢弃缓冲与 spool（§6.4）；run 由新租约持有者/portal 收敛。
+    ctx.dropped = true;
+  }
+}
+
 async function heartbeatOnce() {
   const runs = [];
   for (const ctx of state.runs.values()) {
@@ -1930,29 +1962,7 @@ async function heartbeatLoop() {
         const ctx = state.runs.get(runId);
         if (ctx) abortRun(ctx, 'stop_heartbeat');
       }
-      for (const item of data?.runs ?? []) {
-        if (item?.lease === 'lease_lost') {
-          const ctx = state.runs.get(item.run_id);
-          if (!ctx) {
-            // 子 run 不在 `state.runs`（它是父 worker 进程里的第二个 run），但它的心跳条目是真的
-            // ⇒ 按子账本找回**父** ctx，只中止那一个子。找不到就是无关条目（新 portal 也不会发）。
-            const owner = [...state.runs.values()].find((c) => c.subagents?.has(item.run_id));
-            if (owner) {
-              log('warn', 'subagent lease_lost from heartbeat', {
-                run_id: owner.runId, child_run_id: item.run_id, reason: item.reason,
-              });
-              abortSubagent(owner, item.run_id, 'lease_lost');
-            }
-            continue;
-          }
-          if (ctx) {
-            log('warn', 'lease_lost from heartbeat', { run_id: item.run_id, reason: item.reason });
-            abortRun(ctx, 'lease_lost');
-            // 丢弃缓冲与 spool（§6.4）；run 由新租约持有者/portal 收敛。
-            ctx.dropped = true;
-          }
-        }
-      }
+      applyHeartbeatLeaseLost(data);
     } catch (err) {
       if (err instanceof InternalError && err.code === 'token_revoked') {
         // issue #22 方案②：token_revoked 即显式 revoke 信号——心跳路径不能像 claim 那样吞成
