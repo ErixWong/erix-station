@@ -6,7 +6,7 @@
 //
 // 为什么单独一个模块（纪律同 `coach.js` S1）：**零 import**、纯函数，不碰 DB/网络/fs，
 //   这样「值 → 要拼的那段文本」能在 `node --test` 下逐格钉死，而 `coach-loop.js` 一 import 就带出
-//   sessions/notifications/gitlight 一整串依赖，测不动。
+//   sessions/notifications 一整串依赖，测不动。
 //
 // 白名单**严格收**（只认字面 'zh-CN' / 'en'）：`null` / `undefined` / `''` / 脏值 'fr' 一律 ⇒ `''`
 //   ⇒ 拼接结果与本次改动前**逐字节相同**（未设 locale 的账号行为不变，这是这片的地基）。

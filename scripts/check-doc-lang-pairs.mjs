@@ -98,12 +98,68 @@ function headRegion(text) {
   return head.join('\n');
 }
 
+function fail(msg) {
+  console.error(`check:doc-lang-pairs 参数错误：${msg}`);
+  process.exit(2);
+}
+
+/**
+ * 解析 `--whitelist <path>`（也接受 `--whitelist=<path>`）：读一个 JSON 字符串数组作为白名单覆盖。
+ * 只供夹具/自检注入用；缺省（无参数）仍走脚本里写死的 PAIR_WHITELIST。非法参数一律 exit 2。
+ */
+function resolveWhitelist() {
+  const argv = process.argv.slice(2);
+  let wlPath = null;
+  let seen = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--whitelist') {
+      if (seen) fail('--whitelist 只能给一次（重复给不静默取最后一个）');
+      const v = argv[i + 1];
+      if (v === undefined || v.startsWith('-')) fail('--whitelist 需要一个路径参数');
+      wlPath = v;
+      seen = true;
+      i++;
+    } else if (a.startsWith('--whitelist=')) {
+      if (seen) fail('--whitelist 只能给一次（重复给不静默取最后一个）');
+      wlPath = a.slice('--whitelist='.length);
+      if (wlPath === '') fail('--whitelist 需要一个路径参数');
+      seen = true;
+    } else {
+      fail(`未知参数：${a}`);
+    }
+  }
+  if (wlPath === null) return PAIR_WHITELIST;
+  const abs = path.resolve(wlPath);
+  if (!existsSync(abs)) fail(`--whitelist 文件不存在：${abs}`);
+  let raw;
+  try {
+    raw = readFileSync(abs, 'utf8');
+  } catch (e) {
+    fail(`--whitelist 读取文件失败：${(e && e.message) || String(e)}`);
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    fail(`--whitelist JSON 解析失败：${(e && e.message) || String(e)}`);
+  }
+  if (!Array.isArray(data) || data.some((x) => typeof x !== 'string')) {
+    fail('--whitelist 文件必须是一个 JSON 字符串数组');
+  }
+  if (data.length === 0) {
+    fail('--whitelist 不能是空白名单（空数组会 0/0 假绿）');
+  }
+  return data;
+}
+
 function main() {
+  const whitelist = resolveWhitelist();
   /** @type {string[]} */
   const reds = [];
   let pairs = 0;
 
-  for (const enRel of PAIR_WHITELIST) {
+  for (const enRel of whitelist) {
     const zhRel = zhCounterpart(enRel);
     const enText = read(enRel);
     const zhText = read(zhRel);
@@ -130,7 +186,7 @@ function main() {
     if (enText !== null && zhText !== null && enHead.includes(zhBase) && zhHead.includes(enBase)) pairs++;
   }
 
-  const summary = `白名单 ${PAIR_WHITELIST.length} 对 / 成对且互相点名 ${pairs} 对`;
+  const summary = `白名单 ${whitelist.length} 对 / 成对且互相点名 ${pairs} 对`;
   if (reds.length > 0) {
     for (const r of reds) console.log(r);
     console.log(`check:doc-lang-pairs RED：${reds.length} 条（${summary}）`);

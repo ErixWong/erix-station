@@ -3,7 +3,8 @@
 // 为什么是副本而不是 `import '../../runner/lib/build-info.js'`：portal 镜像的构建上下文把整个 `runner/`
 // 排除在镜像外（`.dockerignore` 的 `runner` 那行）⇒ 跨边界 import 在**本地绿、容器里 ENOENT**，而版本读取
 // 恰好是唯一一个「崩了就没人知道跑的到底是谁」的路径。仓内同一先例：`portal/src/transcript-fold.js`
-// （镜像 `runner/lib/transcript-fold.js`）与 `gitlight.js` 的排除名单哨兵——口径都是「跳包不 import，测试钉同步」。
+// （镜像 `runner/lib/transcript-fold.js`）——口径都是「跳包不 import，测试钉同步」（旧第三例「扫描排除名单
+// 哨兵」已随 #1272 摘除宿主 git 执行路径时一并删，名单同步随 #1275 落 runner 侧）。
 // 副本只有一个合法差异：下面的默认路径（portal 镜像里 build-info 烘在 `/app/build-info.json`，
 // runner 烘在 `/opt/erix/build-info.json`）——但**不靠默认值**：`version-info.js` 永远显式传路径与 packageDir。
 // ⚠ 除本段抬头顶下逐字等于 `runner/lib/build-info.js`，由 `portal/test/version-surface.test.js` 钉住；
