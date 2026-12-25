@@ -488,16 +488,16 @@ describe('FilePreviewPanel 四通道分流（#366 P0/P1/P2）', () => {
     }
   });
 
-  it('异步挂载（#1269）：chunk 加载失败出可见出口（提示+重试+下载），点重试真的再 import 一次', async () => {
+  it('异步挂载（#1269）：chunk 加载失败出可见出口（提示+重新加载+下载），点按钮真的 location.reload()', async () => {
     vi.resetModules();
-    let attempt = 0;
-    vi.doMock('./OfficePptxPreview.vue', () => {
-      attempt += 1;
-      return attempt === 1
-        ? Promise.reject(new Error('chunk load failed'))
-        : { default: stubComponent('OfficePptxPreview') };
-    });
+    vi.doMock('./OfficePptxPreview.vue', () => Promise.reject(new Error('chunk load failed')));
+    const origLocation = window.location;
     try {
+      // jsdom 的 location.reload 会抛 Not-implemented(navigation)；换成可断言的 spy，且点击不能被吞成恒真。
+      const reload = vi.fn();
+      Object.defineProperty(window, 'location', {
+        configurable: true, writable: true, value: { ...window.location, reload },
+      });
       vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'x')));
       const { default: AsyncPanel } = await import('./FilePreviewPanel.vue');
       const wrapper = mount(AsyncPanel, {
@@ -506,21 +506,25 @@ describe('FilePreviewPanel 四通道分流（#366 P0/P1/P2）', () => {
         attachTo: document.body,
       });
       await tick();
-      // 失败出口：提示文案 + 重试按钮 + 下载链接同时在场，渲染组件不在场（不留白）。
+      // 失败出口：提示文案 + 重新加载按钮 + 下载链接同时在场，渲染组件不在场（不留白）。
       const err = wrapper.find('[data-testid="preview-chunk-error"]');
       expect(err.exists()).toBe(true);
-      expect(err.text()).toContain('预览组件加载失败，请重试或下载后查看');
-      expect(wrapper.find('[data-testid="preview-chunk-retry"]').exists()).toBe(true);
+      expect(err.text()).toContain('预览组件加载失败，请重新加载页面或下载后查看');
       expect(err.find('a[href*="mode=download"]').exists()).toBe(true);
       expect(wrapper.find('[data-stub="OfficePptxPreview"]').exists()).toBe(false);
-      // 点重试 ⇒ 真的再走一次 import()（第二次 factory 返回 stub ⇒ 内容出现，attempt ≥ 2）。
-      await wrapper.get('[data-testid="preview-chunk-retry"]').trigger('click');
-      await waitFor(() => wrapper.find('[data-stub="OfficePptxPreview"]').exists());
-      expect(attempt).toBeGreaterThanOrEqual(2);
+      // 点「重新加载页面」⇒ 真的触发 location.reload()（浏览器缓存失败模块，原地 import 是假重试）。
+      const reloadBtn = wrapper.get('[data-testid="preview-chunk-reload"]');
+      expect(reloadBtn.text()).toContain('重新加载页面');
+      expect(reload).not.toHaveBeenCalled();
+      await reloadBtn.trigger('click');
+      expect(reload).toHaveBeenCalledTimes(1);
       wrapper.unmount();
     } finally {
       vi.doUnmock('./OfficePptxPreview.vue');
       vi.resetModules();
+      Object.defineProperty(window, 'location', {
+        configurable: true, writable: true, value: origLocation,
+      });
     }
   });
 

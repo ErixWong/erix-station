@@ -40,7 +40,7 @@
     "check:doc-map": "node scripts/check-doc-map.mjs",
     "check:doc-lang-pairs": "node scripts/check-doc-lang-pairs.mjs",
     "check:doc-dates": "node scripts/check-doc-dates.mjs",
-    "check:frontend": "env -u NODE_ENV npm --prefix portal/frontend run typecheck && env -u NODE_ENV npm --prefix portal/frontend test",
+    "check:frontend": "env -u NODE_ENV npm --prefix portal/frontend run typecheck && env -u NODE_ENV npm --prefix portal/frontend test && env -u NODE_ENV npm --prefix portal/frontend run build:manifest && node scripts/frontend-firstload-budget.mjs",
     "check:integration-syntax": "node scripts/check-integration-syntax.mjs",
     "check:tmp-hygiene": "node scripts/check-tmp-hygiene.mjs",
     "inventory:env-knobs": "node scripts/env-knob-inventory.mjs"

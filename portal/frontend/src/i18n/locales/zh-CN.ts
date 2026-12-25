@@ -788,9 +788,10 @@ export const zhCN = {
     // 屏幕阅读器读出「预览，已按下」而实际处于源码态）。故只有 modeSource 一个键。
     modeSource: '源码',
     // #1269：Office/ZIP 预览组件改异步挂载后的 chunk 加载失败出口（异步挂载新洞：
-    // chunk 下载失败时子组件永不挂载、父层 @failed 不触发 ⇒ 必须在这里给可见的重试 + 下载）。
-    chunkLoadFailed: '预览组件加载失败，请重试或下载后查看',
-    chunkLoadRetry: '重试',
+    // chunk 下载失败时子组件永不挂载、父层 @failed 不触发 ⇒ 必须在这里给可见的重新加载 + 下载）。
+    // 浏览器会缓存失败的模块，原地 import 是假重试，故出口是「重新加载页面」而非「重试」。
+    chunkLoadFailed: '预览组件加载失败，请重新加载页面或下载后查看',
+    chunkLoadReload: '重新加载页面',
   },
   // 预览端口面板（issue #246 交付② 单 B：工作台「预览端口」区块 + 管理台 FDE 详情面板）。
   // 口径红线（portal.md §4.7a）：`active` 只代表「首次凭证放行过」⇒ 状态文案一律不写「健康 / 运行中」；

@@ -46,7 +46,8 @@ import {
 // **永不挂载**，父层监听的 @failed 根本不触发（父层降级只接子组件事件）⇒ 用户看到空白或永远等。
 // 故不用裸 defineAsyncComponent，而包一层可观测三态的 loader：
 //   loading → 复用 AsyncLoading（chunk 未到不留白，语义等价 delay:0：没到就立刻显示占位）；
-//   error   → 可见失败出口（提示 + 重试 + 下载），重试真的重新 import() 一次，不许假重试；
+//   error   → 可见失败出口（提示 + 重新加载 + 下载）：浏览器会按模块表缓存失败的 dynamic import，
+//              同一 URL 原地再 import() 是假重试 ⇒ 出口用 location.reload()（真恢复：拿新 index.html + 新 chunk 名）；
 //   ready   → 真组件，继续透传 cwd/path 与 @failed，父层降级口径逐字不变。
 // 注意：jszip 是 docx/pptx/zip 的共享依赖，不是重复库，异步化只是把它从首屏闭包里挪出去。
 function asyncOfficePreview(importer: () => Promise<unknown>) {
@@ -62,13 +63,16 @@ function asyncOfficePreview(importer: () => Promise<unknown>) {
         state.value = 0;
         importer()
           .then((mod) => {
-            if (my !== token) return; // 换目标/重试后旧请求作废（与 loadSeq 同口径）
+            if (my !== token) return; // 换目标/卸载后旧请求作废（与 loadSeq 同口径）
             Inner.value = (mod as { default?: Component }).default ?? (mod as Component);
             state.value = 1;
           })
           .catch(() => { if (my === token) state.value = 2; });
       }
       onMounted(load);
+      // 卸载后让在飞请求作废：token 递增 ⇒ 未决 import 回来时 my !== token，不再往已卸载实例的
+      // ref 写（组件已消失，续一条状态变更既无意义、也可能触发对已销毁渲染效应的写入）。
+      onUnmounted(() => { token += 1; });
       return () => {
         if (state.value === 1 && Inner.value) {
           return h(Inner.value, {
@@ -83,11 +87,13 @@ function asyncOfficePreview(importer: () => Promise<unknown>) {
             h('p', { class: 'syserr text-sm' }, t('preview.chunkLoadFailed')),
             h('button', {
               type: 'button',
-              'data-testid': 'preview-chunk-retry',
+              'data-testid': 'preview-chunk-reload',
               class: 'mt-3 mr-2 inline-block rounded-md border border-black/15 px-3 py-1.5 text-sm hover:bg-black/5',
-              // 真重试：重新走一次 importer()（即一次全新 import()），不是把已有错误态刷绿。
-              onClick: () => load(),
-            }, t('preview.chunkLoadRetry')),
+              // 浏览器会按模块表缓存**失败的** dynamic import：同一 URL 再 import() 立刻返回同一个
+              // rejected promise ⇒ 原地重试永远失败。真实成因多是「部署把旧 chunk 删了」⇒ reload
+              // 拿到新 index.html + 新 chunk 名才是真恢复。
+              onClick: () => location.reload(),
+            }, t('preview.chunkLoadReload')),
             h('a', {
               href: downloadUrl(props.cwd, props.path),
               class: 'inline-block rounded-md border border-black/15 px-3 py-1.5 text-sm hover:bg-black/5',
