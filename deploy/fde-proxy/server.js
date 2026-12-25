@@ -360,6 +360,12 @@ function platformMountBySrcSuffix(relNorm) {
  * 不看 endsWith）。返回理由串（非空即拒）；null = 合法。
  */
 export function validateGlobalHostSource(src, dest, mode) {
+  // 与 validateBindAllowlist 同口径：原始段里出现 `..` 一律拒（`/etc/ssl/../ssl/certs` 会被
+  // path.resolve 塌成合法源，不能只靠 resolve 后的全等判）。create body 的全局源分支先于
+  // validateBindAllowlist 走，所以这道判必须在这里也有。
+  if (String(src ?? '').split('/').includes('..')) {
+    return `global host CA bind source contains ".." (traversal): ${src}`;
+  }
   if (dest !== HOST_CA_DEST) {
     return `global host CA bind destination must be ${HOST_CA_DEST}: ${src}:${dest}`;
   }

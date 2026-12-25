@@ -621,6 +621,8 @@ test('#1253 validateBindAllowlist 对全局宿主 CA 库放行、其余形态全
   assert.match(validateBindAllowlist('/etc/ssl/private', '/run/station/ca', 'ro', A), /global host CA bind source/);
   // 拒：后缀拼接的伪源（endsWith 会被骗，这里必须不被骗）
   assert.match(validateBindAllowlist('/etc/ssl/certs-extra', '/run/station/ca', 'ro', A), /global host CA bind source/);
+  // 拒：带 `..` 的穿越源（path.resolve 后会塌成合法源，必须在 resolve 前就拒）
+  assert.match(validateBindAllowlist('/etc/ssl/../ssl/certs', '/run/station/ca', 'ro', A), /traversal/);
 });
 
 test('#1253 宿主 CA 库 bind 经 create body（带 fdeName）零拒因，错形态被拒', () => {
@@ -635,6 +637,9 @@ test('#1253 宿主 CA 库 bind 经 create body（带 fdeName）零拒因，错�
   // 反例：其它宿主源
   assert.ok(validateCreateBody(withBinds(['/etc/ssl/private:/run/station/ca:ro']), CFG)
     .some((r) => r.includes('global host CA bind')), '/etc/ssl/private 应被拒');
+  // 反例：带 `..` 的穿越源（create body 的全局源分支先于 validateBindAllowlist，这道判不能漏）
+  assert.ok(validateCreateBody(withBinds(['/etc/ssl/../ssl/certs:/run/station/ca:ro']), CFG)
+    .some((r) => r.includes('traversal')), '带 .. 的源应被拒');
 });
 
 test('#1197-2B docker.sock 与非名单路径经 create body 被拒', () => {
