@@ -302,3 +302,83 @@ M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保�
 | 强杀 timeout ⇒ portal `termination.reason` 与 roster 同归引擎合法值 `failed`（不误显为用户停止；事实留 `error.code=timeout`） | 同上 `T9-CONSIST-TIMEOUT-EXIT` / `T9-ROSTERTERM-UNIT` / `L3` |
 | `replyToParent`(detached) 真实通知时序：首次写失败后零通知、重试成功后恰一条 `SUBAGENT_CHILD_TERMINAL`；真实 `startRun` 播种消费 | 同上 `T9-RETRY-VIA-REPLYTO-IPC`；`runner/test/delegation.test.js` `T9-SEED-STARTRUN-CONSUME`（真运行时） |
 | `replyToParent`(detached) 集成：首次写失败不发通知、重试成功才发；`shutdown()` 真清重试 timer+待报终态集 | 同上 `T9-RETRY-VIA-REPLYTO` / `T9-SHUTDOWN-CLEARS` |
+
+## 14. 后台子做完了，怎么告诉父（issue #1303，T10）
+
+后台子的结果以前只落在父的 `delegate` 工具结果里。而父的 run 往往早就结束了（脱离式子本就如此）⇒ 没人读过它。
+支点是 outbox：`subagent_run_notifications`（迁移 `0073`），它唯一的职责是活过「子已进终态」与「父正空闲」之间那段窗口。
+
+**14.1 写侧：七个调用点（internal.js 六处 + sessions.js 一处），一个入口。** `portal/src/subagent-notify.js` 是那张表在 JS 侧的唯一出入口，
+`recordSubagentTerminalNotification(client, runId)` **在写终态的同一事务里**被调，覆盖子能死掉的每一个位置：
+`finishRun`、`releaseRun` 两支、`reapExpiredRuns` 两支、`compensateAbandonedChildRun`（这**六处都在
+`portal/src/internal.js`**），加上 `portal/src/sessions.js` 里的 `stopSession` 级联——**调用点是七处，不是六处**。
+判据（`trigger_kind='subagent'`、状态 `('finished','failed')`、以及「调用方给的父必须与子会话行上的父一致」）
+只有一条 SQL 里有，任何一个调用点自己另造一套的可能性被消掉。幂等就是主键：`ON CONFLICT (child_run_id) DO NOTHING`
+——reaper 与迟到的 U2 撞车是常态，第二条落不下去正是正确答案。状态集里**故意没有** `aborted`：它是展示态
+（`finished` + `termination.reason`），不是 `runs.status` 的一个值。
+
+**14.2 投递：一个投递器，闸门有序。** `deliverPendingNotifications` 把一个父的**全部** pending 行合成**一个**
+synthetic run（`trigger_kind='synthetic'`、`synthetic=true`）：一条通知起一个 run 会把父的空闲窗口用来排队而不是回答用户。
+闸门顺序，每道都回一个具名 `blocked` 原因（投不出去时「为什么」本身就是交付物的一部分）：会话不存在 / 非 `active`
+⇒ 父有活跃 run ⇒ 存在**当前可投递**的用户输入 ⇒ 容器没了 ⇒ CAS 抢空 ⇒ `postMessage` 被拒。
+「有用户输入」这条不是「队列非空」：父 run 失败后 `follow_up` 会**永远** pending，一条永远投不出去的行不该把通知永久挡死
+——那把尺从 `queued-inputs.js` 引进（`NORMAL_END_REASONS`），不复制一份。认领与建 run 之间隔一次提交
+（`postMessage` 自开事务并锁 `chat_sessions`），所以撞 `409 run_in_progress` 时整批退回 `pending`，撞 `404` 则钉成
+`discarded`（别每轮再来撞）；永久拒还包括下面那道闸给的 `409 session_notify_blocked`。投递永不抛：投递失败不得
+把终态响应变成 5xx（与 `drainQueueAfterRun` 同一个理由）。两处形状是承重的：
+* **每次投递最多 `SUBAGENT_NOTIFY_BATCH_MAX`（20）条，按 `created_at` 最旧优先。** 没有上限，一个积压的父会一次
+  算出无界的 prompt（并撞上消息长度闸）；剩下的下一拍再走，所以批次必须有序。
+* **投递批次落库，而不是每次重装**（`delivery_batch_id` / `delivery_key` / `delivery_prompt` / `delivery_nonce`）。
+  幂等键由本批成员派生，而台账的回放条件是「同键**且**同体」⇒ 只把 nonce 落库（二轮的那个修法）不够：A 的
+  `postMessage` 已提交、进程死在写 `delivered` 之前，此时子 B 又落一条 pending，重试的键就从 key(A) 变成
+  key(A,B)——回放失效 ⇒ A 被通知第二遍；而 `title` 是 `chat_sessions` 上可改的列，同键下重读它就把正文改成了
+  另一份（`idempotency_key_reuse`）。所以首次认领前用**一条语句定批**：批次 id、成员（带上这个 id 的行）、幂等键、
+  组装好的 prompt 一起写死；重试只认库里那一份，不再重读任何可变的源；这之后新落进来的行另起下一批。认领之后只翻
+  `status`，`delivered` / `discarded` 会清空批次列。
+
+**14.3 子的输出是不可信数据。** 每一份报告是一个自成一体的块 `BEGIN → 事实行 → 正文 → END`，边界带着本次投递的
+nonce 与块序号。事实行（`child_session` / `child_run` / `title` / `outcome`）**故意在边界之内**：`title` 是模型
+起的会话名、可以含换行，`outcome.reason` / `error_code` 来自子自己写的 `termination` / `error`——把它们放在边界
+之外，标题里一个换行就能凭空造出一行「平台口气」的话。这些值先被压成一行（`sanitizeInline`：控制字符含零宽、
+折叠空白、限长），再与正文一样过 `escapeUntrusted`，于是 `UNTRUSTED SUBAGENT REPORT` 这个字符串在每个块里恰好
+出现两次、别处一次都没有。正文在投递时现读
+（`session-text.fetchRunAssistantText`），逐条按 `SUBAGENT_NOTIFY_TEXT_MAX_CHARS` 截断且把截掉的字符数写进正文；
+所有截断都走 `cutUnits`：切在代理对中间时退一格（孤立高代理项会被省略号盖住、进而弄坏 JSON），事实行也用同一个
+函数而不是各写一份 `slice`。
+整份 prompt 再由 `NOTIFY_PROMPT_MAX_CHARS` 兜总长——待在 `MAX_MESSAGE_CONTENT_LENGTH` 之下是**承重**的：
+超了是 `400`，而 `400` **不在**永久拒名单里 ⇒ 这一批退回 `pending` 且库里正文不变 ⇒ 每一拍都算出同样超长的
+prompt，永远投不出去。所以这条上限是按**拼完实测**来保证的：上面那个每条额度只是起点，拼好后（含事实行、边界
+标记与 `escapeUntrusted` 的去势膨胀）若还超限，就缩额度重拼——先按比例缩正文，因为整份一刀切会把末尾几条的
+`END` 边界削掉；整份 `cutUnits` 硬截只作病态情形（光边界就超限）的兜底。
+
+**14.4 触发点。** 每处 `drainQueueAfterRun` **之后**（用户输入优先级高于通知，真正的优先级由调用顺序保证），
+以及 reaper 环里的周期扫——事件触发盖不住的两种形状：`compensateAbandonedChildRun` 收掉子时父的终态早已发生，
+以及整批被退回 `pending` 的那些。周期扫的候选查询按每个父**最旧**的待投行排序（`ORDER BY MIN(created_at)`；
+部分索引 `subagent_run_notifications_open_created_idx` 只把扫描范围锁在开放态里，并不交出这个序——带
+`GROUP BY parent_session_id` 时 `MIN(created_at)` 是「先聚合再排序」，所以那条索引服务的是谓词而不是排序），
+并跳过「此刻容器接不了 run」的会话：`LIMIT 20` 而没有排序时，
+投不出去的那些会话可以每一拍都占满候选集，把别人饿死。容器口径**故意**用投递闸那一条（`status = 'running' AND
+runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`status <> 'removed' AND revoked_at IS NULL`）：
+还在启动中的容器之后会领走用户亲手发的消息，但对通知来说它意味着「这一拍投不出去」，就不该占 `LIMIT` 的名额。
+两处拼的是同一个谓词（`containerReadySql`），不会再各写一份漂开——漂开正是本轮报上来的形状。
+
+**14.5 「停了」就是「别再告诉我」。** `stopSession`（父**加上**被级联的子）、`archiveSession`、下线，
+都在同一事务里把未送出的行置 `discarded`。理由与 coach 的 `user_stop` 同一句话：只有用户面动作算「你按了停止」，
+所以子自己写出的 `aborted` 不指向用户意图。`delivering` 也在范围内是刻意的——那一行还没变成 run。
+**解挡**那一侧是一个集合而不是一个值：`USER_INITIATED_TRIGGER_KINDS` = `user_send` 加上队列投出来的两种
+（`queued_steer`、`queued_follow_up`）。用户在父还 `cancelling` 时说的话只能进队列，之后以 `queued_*` 的身份
+投出来——只认 `user_send` 就等于让一次陈年的「停止」永久挡住这个会话之后的每一条通知。`synthetic` 与教练催办
+**故意**不解挡：否则平台自己起个 run 就把「用户按了停止」抹掉了。
+
+**14.6 后台链长天生为一跳。** `POST /api/internal/subagent-sessions` 拒绝 `trigger_kind='synthetic'` 的父 run，
+报 `409 subagent_notify_run_no_children`（`details.retryable:false`）——通知 run 不得再派子，所以通知不会生出通知。
+`createSubagentSession` 一侧同时给教练补了忙信号：两份候选 SQL 都带 `has_active_child_run`，
+`shouldTick` 把活跃子算作忙（后台子还在跑时催一把只会得到重复劳动）。
+
+| 行为 | 测试 |
+| --- | --- |
+| 闸门（父忙 / 用户输入优先 / 容器不在 / 抢空）、成功路径带 `trigger_kind='synthetic'`、409→`pending`、404→`discarded`、任何意外都不抛 | `portal/test/subagent-notify.test.js` |
+| 一批一个 prompt、不可信数据标记、逐条截断带字符数、总长低于 `MAX_MESSAGE_CONTENT_LENGTH`、截断按码点 | `portal/test/subagent-notify.test.js` |
+| 七个调用点（internal.js 六处 + sessions.js 级联一处）在事务内调入口；三处投递跟随 `drainQueueAfterRun`；reaper 周期扫积压 | `portal/test/subagent-notify.test.js` |
+| 停父 / 归档 / 下线在 `COMMIT` 前置 discarded | `portal/test/subagent-notify.test.js`、`portal/test/session-stop-cascade.test.js`、`portal/test/coach-side-effects.test.js` |
+| 活跃子 run 挡住教练催办；两份候选 SQL 都带该列 | `portal/test/coach-logic.test.js`、`portal/test/coach-loop.test.js` |

@@ -317,6 +317,8 @@ function postMessageClient({
       // issue #497：发送路的用户活动位（共用仿真件；不接管未知语句）
       const activityHit = activity.query(sql, params);
       if (activityHit) return activityHit;
+      // issue #1303 T10 评审 P1-3：用户发消息时清「父已被停住」的阻塞标记（同事务，不断言它）
+      if (s.includes('notify_blocked_at')) return { rows: [], rowCount: 0 };
       throw new Error(`unexpected SQL: ${sql}`);
     },
     release() {},

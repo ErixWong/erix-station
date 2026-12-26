@@ -217,9 +217,11 @@ class Pool {
       return { rows };
     }
     // ⑥ 子 run
-    if (q.includes('INSERT INTO runs (id, session_id, status, trigger_kind, started_at, model)')) {
+    if (q.includes('INSERT INTO runs (id, session_id, status, trigger_kind,')) {
       const row = {
         id: params[0], session_id: params[1], status: 'running', trigger_kind: 'subagent',
+        // issue #1303 T10 评审 P1-1：body 的 background 必须落到**子 run 行**（outbox 写侧就看这一列）
+        background: params[3] ?? false,
         // 假池不跑 `fde_active_binding_model_name_sql` 那个子查询，按测试给的值回（RETURNING 那列）。
         model: this.childModel ?? null,
       };
@@ -993,8 +995,8 @@ test('N10 新模式也把 runs.model 写进 INSERT（与 claim 同源的那段�
   const pool = basePool();
   await callTask(pool);
   const runSql = pool.sqlLog.find((s) => s.includes('INSERT INTO runs'));
-  assert.match(runSql, /INSERT INTO runs \(id, session_id, status, trigger_kind, started_at, model\)/,
-    'model 在 INSERT 的列里（子不走 tryClaim，没有别的写入点）');
+  assert.match(runSql, /INSERT INTO runs \(id, session_id, status, trigger_kind, background, started_at, model\)/,
+    'model 在 INSERT 的列里（子不走 tryClaim，没有别的写入点）；background 也在（#1303 T10 评审 P1-1）');
   assert.match(runSql, /FROM fde_llm_bindings b/, '取法与 claim 同源（fdeActiveBindingModelNameSql，不另写一份）');
   assert.equal(pool.insertedRuns[0].model, pool.childModel);
 });
@@ -1361,4 +1363,34 @@ test('N22 对照前提（防恒真）：同夹具但不触发补偿 ⇒ 同一 t
   const leaseAfter = new Date(pool.insertedQueue[0].lease_until).getTime();
   assert.ok(leaseAfter > leaseBefore, `续租真的把租约往后推了（before=${leaseBefore} after=${leaseAfter}）`);
   assert.ok(leaseAfter > Date.now() + 60_000, '续到 90s 后（LEASE_SECONDS 口径）');
+});
+
+// ── issue #1303 T10（评审 P1-1）：`background` 是跨 PR 契约（#1322 的 runner 会透传它）──────────
+// 为什么这三条要落在**本文件**：它是唯一真跑 `createSubagentSession` 的夹具，能回答「这一列到底
+// 有没有写进 runs 行」。前台/后台在 `trigger_kind` 上同值，只看 trigger_kind 会让每个前台子都被
+// 通知第二遍（评审 P1-1 的原始症状），所以钉的是**落库的列值**，不是请求体形状。
+test('#1303 T10 background:true ⇒ 写进子 run 行（后台子才进通知 outbox）', async () => {
+  const pool = basePool();
+  await call(pool, { body: {
+    parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN, child_run_id: CHILD_RUN, background: true,
+  } });
+  assert.equal(pool.insertedRuns.length, 1);
+  assert.equal(pool.insertedRuns[0].background, true, 'background 必须落 runs 列');
+});
+
+test('#1303 T10 background 缺省 ⇒ false（旧 agentd 不发这个键，行为逐字等于今天：不通知）', async () => {
+  const pool = basePool();
+  await call(pool);
+  assert.equal(pool.insertedRuns[0].background, false);
+});
+
+test('#1303 T10 background 非布尔 ⇒ 400 validation_failed(field=background)，且零写入', async () => {
+  for (const bad of ['true', 1, null, {}]) {
+    const pool = basePool();
+    await expectError(call(pool, { body: {
+      parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN, child_run_id: CHILD_RUN, background: bad,
+    } }), { status: 400, code: 'validation_failed', field: 'background' });
+    assert.equal(pool.insertedRuns.length, 0, `${JSON.stringify(bad)} 必须在任何写入之前被拒`);
+    assert.equal(pool.sessionsWritten ?? 0, 0);
+  }
 });

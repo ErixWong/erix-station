@@ -386,3 +386,109 @@ Background completion **wake-up** in M2 is the portal outbox's job (#1303 T10); 
 | Strong-kill timeout ⇒ portal `termination.reason` and roster both normalize to the engine-legal `failed` (not misread as a user stop; fact kept in `error.code=timeout`) | same file `T9-CONSIST-TIMEOUT-EXIT` / `T9-ROSTERTERM-UNIT` / `L3` |
 | `replyToParent`(detached) real notify ordering: zero notify after the first failure, exactly one `SUBAGENT_CHILD_TERMINAL` after retry success; real `startRun` seed consumption | same file `T9-RETRY-VIA-REPLYTO-IPC`; `runner/test/delegation.test.js` `T9-SEED-STARTRUN-CONSUME` (real runtime) |
 | `replyToParent`(detached) integration: first write failure sends no notify, retry success sends it; `shutdown()` really clears retry timers + pending-terminal set | same file `T9-RETRY-VIA-REPLYTO` / `T9-SHUTDOWN-CLEARS` |
+
+## 14. Telling the parent that a background child finished (issue #1303, T10)
+
+A background child's result used to land only inside the parent's `delegate` tool result. If the parent's run
+had already ended — the normal case for a detached child — nobody ever read it. The lever is an outbox:
+`subagent_run_notifications` (migration `0073`), whose only job is to survive the window between
+"the child reached a terminal state" and "the parent is idle".
+
+**14.1 Writing side: seven call sites (six in `internal.js`, one in `sessions.js`), one gateway.** `portal/src/subagent-notify.js` is the only JS gateway
+for that table, and `recordSubagentTerminalNotification(client, runId)` is called **inside the same transaction**
+that writes the terminal state, at every place a child can die: `finishRun`, both `releaseRun` branches,
+both `reapExpiredRuns` branches and `compensateAbandonedChildRun` (those six are all in `portal/src/internal.js`),
+plus the `stopSession` cascade in `portal/src/sessions.js` — seven call sites, not six. The predicate
+(`trigger_kind='subagent'`, status `('finished','failed')`, and "the parent named by the caller is the parent on
+the child's session row") lives in one SQL statement, so no call site can invent its own rule.
+Idempotency is the primary key: `ON CONFLICT (child_run_id) DO NOTHING` — the reaper and a late U2 report collide
+by design, and the second one losing is the correct answer. `aborted` is deliberately absent from the state list:
+it is a display state (`finished` + `termination.reason`), not a value of `runs.status`.
+
+**14.2 Delivery: one deliverer, ordered gates.** `deliverPendingNotifications` merges **all** pending rows of one
+parent into **one** synthetic run (`trigger_kind='synthetic'`, `synthetic=true`), because a per-notification run
+would spend the parent's idle window queueing instead of answering the user. Gates in order, each returning a
+named `blocked` reason (when a notification does not go out, "why" is part of the deliverable): session missing /
+not `active` → parent has an active run → a **deliverable** user input exists → container gone → CAS claim lost
+→ `postMessage` refused. The user-input test is not "the queue is non-empty": after a failed parent run a
+`follow_up` stays `pending` forever, so a never-deliverable row must not block notifications permanently — the
+ruler is imported from `queued-inputs.js` (`NORMAL_END_REASONS`) rather than copied. Claiming and posting are
+separated by a commit (`postMessage` opens its own transaction and locks `chat_sessions`), so a `409 run_in_progress`
+releases the whole batch back to `pending`, and a permanent refusal — `404`, or `409 session_notify_blocked`
+from the gate below — pins it to `discarded` instead of hitting it every round. Delivery never throws: a failed
+delivery must not turn a terminal response into 5xx (same reasoning as `drainQueueAfterRun`).
+Two shapes are load-bearing here:
+* **Batch cap `SUBAGENT_NOTIFY_BATCH_MAX` (20) per delivery**, oldest rows first. Without it, one parent with a
+  backlog builds an unbounded prompt in a single shot (and overshoots the message-length gate); the rest go in
+  the next round, which is why the batch is ordered by `created_at`.
+* **The delivery batch is persisted, not recomputed per attempt** (`delivery_batch_id` / `delivery_key` /
+  `delivery_prompt` / `delivery_nonce`). The idempotency key is a hash of the batch's members and the ledger
+  replays only on "same key *and* same body", so persisting the nonce alone (round two's fix) is not enough:
+  if A's `postMessage` committed and the process died before `delivered` was written, a notification for child
+  B landing before the retry moves the key from key(A) to key(A,B) — the replay stops working and A is
+  announced twice; and `title` is an editable `chat_sessions` column, so re-reading it under an unchanged key
+  changes the body (`idempotency_key_reuse`). The first claim therefore **defines** the batch in one statement
+  — batch id, members (the rows carrying that id), key, assembled prompt — and a retry uses exactly that
+  version, never re-reading mutable sources; rows that arrived later form the next batch. Claiming afterwards
+  only flips `status`, and `delivered` / `discarded` clear the batch columns.
+
+**14.3 The child's output is untrusted data.** Each report is one self-contained block
+`BEGIN → fact line → body → END`, the boundary carrying this delivery's nonce and the block index. The fact
+line (`child_session` / `child_run` / `title` / `outcome`) is **inside** the boundary on purpose: `title` is a
+model-written session name that may contain newlines, and `outcome.reason` / `error_code` come from the child's
+own `termination` / `error` — left outside, one newline in a title fabricates a line in the platform's own
+voice. Those values are collapsed to a single line (`sanitizeInline`: control characters including zero-width
+ones, whitespace collapse, a length cap) and, like the body, pass `escapeUntrusted`, so the string
+`UNTRUSTED SUBAGENT REPORT` appears exactly twice per block and nowhere else. Text is read at delivery time (`session-text.fetchRunAssistantText`), truncated per item at
+`SUBAGENT_NOTIFY_TEXT_MAX_CHARS` with the dropped character count written into the text; every cut is made by
+`cutUnits`, which steps back off a split surrogate pair (a lone high surrogate would otherwise be hidden by the
+ellipsis and then break JSON), and the fact line uses the same helper rather than its own `slice`; the whole prompt is
+bounded by `NOTIFY_PROMPT_MAX_CHARS` — staying under `MAX_MESSAGE_CONTENT_LENGTH` is load-bearing, because
+oversize is a `400`, `400` is **not** on the permanent-reject list, so the batch goes back to `pending` with its
+stored prompt and would recompute the same oversize text forever. The cap is therefore enforced by **measuring the
+assembled prompt**: the per-item allowance above is only a starting point, and if the assembled text (fact lines,
+boundary markers and `escapeUntrusted`'s neutralization included) is over the cap, the allowance shrinks and the
+prompt is re-assembled — proportional shrink first, because a single hard cut of the whole prompt would lop off the
+last blocks' `END` markers; the whole-prompt `cutUnits` clamp is only the backstop for the pathological case where
+the boundaries alone exceed the cap.
+
+**14.4 Trigger points.** Immediately after each `drainQueueAfterRun` (user input outranks a notification, and the
+call order is what guarantees it), and a periodic sweep in the reaper loop for the shapes an event trigger cannot
+cover: a child ended by `compensateAbandonedChildRun` whose parent's terminal moment already passed, and batches
+that were released back to `pending`. The sweep's candidate query is ordered by the **oldest** pending row per
+parent (`ORDER BY MIN(created_at)`; the partial index `subagent_run_notifications_open_created_idx` keeps the scan
+inside the open states, but it does **not** hand over that order — with `GROUP BY parent_session_id` the
+`MIN(created_at)` sort is an aggregate-then-sort step, so the index serves the predicate, not the ordering) and
+skips parents
+whose container cannot take a run **right now**: under `LIMIT 20` with no order, parents that cannot be
+delivered to occupy the whole candidate set every round and starve everyone else. The container test is
+deliberately the *delivery gate's own* (`status = 'running' AND runner_token_hash IS NOT NULL`), not the
+queue's looser user-facing one (`status <> 'removed' AND revoked_at IS NULL`): a container that is still
+starting will pick up the user's own message later, but for a notification it means "this candidate cannot be
+delivered this round", so it must not spend a `LIMIT` slot. Both places interpolate one shared predicate
+(`containerReadySql`), so they cannot drift apart — drifting apart is exactly what round three reported.
+
+**14.5 A stop means "do not tell me".** `stopSession` (parent **and** cascaded children), `archiveSession`, and
+offboarding mark open rows `discarded` in the same transaction. This is the same reasoning as coach's `user_stop`:
+only the user-facing action means "you pressed stop", so a child terminal that writes `aborted` itself does not.
+`delivering` is covered on purpose — that row has not become a run yet.
+The **unblock** side is a set, not a single value: `USER_INITIATED_TRIGGER_KINDS` = `user_send` plus the two
+kinds the queue delivers (`queued_steer`, `queued_follow_up`). A user who speaks while the parent is still
+`cancelling` can only get their words into the queue, and those arrive later under a `queued_*` kind — treating
+only `user_send` as "the user is back" lets one old stop block every later notification for that session.
+`synthetic` and coach prompts deliberately do not unblock: otherwise the platform's own run would erase "the
+user pressed stop".
+
+**14.6 The chain is one hop long by construction.** `POST /api/internal/subagent-sessions` refuses a parent run
+whose `trigger_kind='synthetic'` with `409 subagent_notify_run_no_children` (`details.retryable:false`) — a
+notification run may not delegate, so a notification cannot breed a notification. `createSubagentSession` also
+gains the busy signal for the coach: both candidate SQLs carry `has_active_child_run`, and `shouldTick` treats an
+active child as busy (an active child plus a nudge produces duplicate work).
+
+| Behaviour | Test |
+| --- | --- |
+| Gates (parent busy / user input first / container gone / claim lost), success path with `trigger_kind='synthetic'`, 409→`pending`, 404→`discarded`, never throws | `portal/test/subagent-notify.test.js` |
+| One prompt per batch, untrusted-data markers, per-item truncation with counts, total budget below `MAX_MESSAGE_CONTENT_LENGTH`, codepoint-safe truncation | `portal/test/subagent-notify.test.js` |
+| Seven call sites (six in `internal.js`, the cascade in `sessions.js`) call the gateway inside the transaction; three delivery sites follow `drainQueueAfterRun`; reaper sweeps the backlog | `portal/test/subagent-notify.test.js` |
+| Stop / archive / offboarding discard open rows before `COMMIT` | `portal/test/subagent-notify.test.js`, `portal/test/session-stop-cascade.test.js`, `portal/test/coach-side-effects.test.js` |
+| Active child run blocks a coach tick; both candidate SQLs carry the column | `portal/test/coach-logic.test.js`, `portal/test/coach-loop.test.js` |

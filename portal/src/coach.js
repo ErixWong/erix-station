@@ -41,7 +41,10 @@ export function tz8Date(nowMs) {
 }
 
 // 11 道闸全过才 true（§4.2）；任一项不满足 ⇒ false。`now`/各时间戳为毫秒 epoch。
-export function shouldTick({ now, coach, lastRunEndedAt, hasActiveRun, hasQueuedInput, hasContainer,
+// issue #1303 T10：`hasActiveRun` 之外另读 `hasActiveChildRun`（**活跃子 run 也算忙**）：
+// 后台子还在跑时催一把，用户会得到第二条「你还有什么没做」而子刚巧同时交回来——重复劳动。
+// 分开两个信号而不是在 SQL 里合成一列：409 `coach_busy` 的文案要说得出是“本会话在跑”还是“子还在跑”。
+export function shouldTick({ now, coach, lastRunEndedAt, hasActiveRun, hasActiveChildRun, hasQueuedInput, hasContainer,
                              sessionActive, userActive, isHumanSession, judgingAt, userNudgesToday }) {
   if (!coach || coach.enabled !== true) return false;          // ① 关着（无行按关处理）
   if (!sessionActive) return false;                            // 会话已归档
@@ -49,6 +52,7 @@ export function shouldTick({ now, coach, lastRunEndedAt, hasActiveRun, hasQueued
   if (!isHumanSession) return false;                           // 非人类会话
   if (!hasContainer) return false;                             // 容器不可用
   if (hasActiveRun) return false;                              // 有活跃 run
+  if (hasActiveChildRun) return false;                         // 有活跃**子** run（#1303 T10）
   if (hasQueuedInput) return false;                            // 有排队消息
   if (judgingAt != null && (now - Number(judgingAt)) < COACH_JUDGE_LEASE_MS) return false; // 判定在飞（租约内）
   if (lastRunEndedAt == null) return false;                    // 没跑过：没有可判的证据

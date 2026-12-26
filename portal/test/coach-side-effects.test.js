@@ -68,6 +68,9 @@ async function runPostMessage({ synthetic }) {
       if (s.startsWith('UPDATE messages SET run_id')) return { rows: [] };
       const activityHit = userActivity.query(sql, params);
       if (activityHit) return activityHit;
+      // issue #1303 T10 评审 P1-3：`notify_blocked_at` 的落挡/解挡 UPDATE（本文件不断言它，
+      // 但它出现在 postMessage/stopSession 的事务里 ⇒ 严格分派的假池必须认得）。
+      if (s.includes("notify_blocked_at")) return { rows: [], rowCount: 0 };
       throw new Error(`unexpected SQL: ${sql}`);
     },
     release() {},
@@ -205,10 +208,16 @@ function recordingSessionPool() {
       if (s.startsWith('INSERT INTO run_events')) return { rows: [] };
       if (s.startsWith('UPDATE chat_sessions SET status')) return { rows: [] }; // archived
       if (s.startsWith('UPDATE session_coach')) return { rows: [] };
+      // issue #1303 T10：本文件同样不测通知 outbox（判据还是「关教练那条 SQL 在哪个事务里」）：
+      // 读写都空返回 ⇒ 新增的两条 SQL 对本文件是 no-op（但**必须出现在 sqls 里**，见下面那条断言）。
+      if (s.includes("subagent_run_notifications")) return { rows: [], rowCount: 0 };
+      if (s.includes("FROM runs r JOIN chat_sessions s ON s.id = r.session_id")) return { rows: [], rowCount: 0 };
       // issue #1302：本文件的会话没有子会话（判据是「关教练那条 SQL 在哪个事务里」）：
       // 级联停子读与归档子守卫都返回空 ⇒ 两段新逻辑对本文件是 no-op。
       if (s.includes('#1302 cascade')) return { rows: [], rowCount: 0 };
       if (s.includes('#1302 archive child guard')) return { rows: [{ active_children: 0 }], rowCount: 1 };
+      // issue #1303 T10 评审 P1-3：停父/归档落的 `notify_blocked_at`（本不断言它，但它在同一事务里）。
+      if (s.includes("notify_blocked_at")) return { rows: [], rowCount: 0 };
       throw new Error(`unexpected SQL: ${sql}`);
     },
     release() {},

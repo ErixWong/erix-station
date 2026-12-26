@@ -44,6 +44,11 @@ export const COACH_CANDIDATE_SQL = `SELECT c.session_id, c.enabled, c.interval_m
        r.id AS last_run_id, r.termination, r.ended_at,
        EXISTS (SELECT 1 FROM runs ar
                 WHERE ar.session_id = c.session_id AND ar.status IN ('queued','running','cancelling')) AS has_active_run,
+       -- issue #1303 T10：**活跃子 run 也算忙**（后台子还在跑时催一把只会得到重复劳动）。
+       -- 父子关系不在 runs 上而在子会话的 parent_session_id（0070），所以要 JOIN 一层 chat_sessions。
+       EXISTS (SELECT 1 FROM chat_sessions cs JOIN runs cr ON cr.session_id = cs.id
+                WHERE cs.parent_session_id = c.session_id
+                  AND cr.status IN ('queued','running','cancelling')) AS has_active_child_run,
        EXISTS (SELECT 1 FROM queued_inputs q
                 WHERE q.session_id = c.session_id AND q.status IN ('pending','delivering')) AS has_queued_input,
        EXISTS (SELECT 1 FROM containers ct
@@ -82,6 +87,11 @@ export const COACH_SINGLE_SESSION_SQL = `SELECT c.session_id, c.enabled, c.inter
        r.id AS last_run_id, r.termination, r.ended_at,
        EXISTS (SELECT 1 FROM runs ar
                 WHERE ar.session_id = c.session_id AND ar.status IN ('queued','running','cancelling')) AS has_active_run,
+       -- issue #1303 T10：**活跃子 run 也算忙**（后台子还在跑时催一把只会得到重复劳动）。
+       -- 父子关系不在 runs 上而在子会话的 parent_session_id（0070），所以要 JOIN 一层 chat_sessions。
+       EXISTS (SELECT 1 FROM chat_sessions cs JOIN runs cr ON cr.session_id = cs.id
+                WHERE cs.parent_session_id = c.session_id
+                  AND cr.status IN ('queued','running','cancelling')) AS has_active_child_run,
        EXISTS (SELECT 1 FROM queued_inputs q
                 WHERE q.session_id = c.session_id AND q.status IN ('pending','delivering')) AS has_queued_input,
        EXISTS (SELECT 1 FROM containers ct
@@ -290,6 +300,8 @@ async function processCandidate(ctx, candidate, userNudgesToday, { ignoreTimeGat
       coach: { ...candidate, enabled: true },
       lastRunEndedAt: endedAtMs,
       hasActiveRun: candidate.has_active_run === true,
+      // issue #1303 T10：活跃子 run 算忙（假库缺这一列按不忙算 ⇒ 既有断言不受影响）。
+      hasActiveChildRun: candidate.has_active_child_run === true,
       hasQueuedInput: candidate.has_queued_input === true,
       hasContainer: candidate.has_container !== false,
       sessionActive: candidate.session_active !== false,

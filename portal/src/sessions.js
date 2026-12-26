@@ -18,6 +18,10 @@ import {
 import { collectTranscriptFacts, projectSessionMessages } from './session-view.js';
 import { projectTranscriptForDisplay } from './display-projection.js';
 import { fetchUserTextTurns } from './session-text.js';
+// issue #1303 T10：后台子 run 终态通知 outbox（迁移 0073）。`subagent-notify.js` 是**叶子**（不 import
+// 本文件），所以本文件可以直接用它而不构成环；本文件只需用到**同事务写入**的两件（落通知 / 丢弃），
+// **投递**（要 `postMessage`）由调用方（`internal.js` 的终态点）触发，不从这里发。
+import { discardPendingNotifications, recordSubagentTerminalNotification, markParentNotifyBlocked, clearParentNotifyBlocked } from './subagent-notify.js';
 // coach S3：会话 DTO 的 `coach` 键由 coach.js 的纯逻辑派生（deriveCoachState / effectiveIntervalMs）。
 // ⚠ coach.js 是**零 import 叶子**，本文件引它不构成任何环（coach-routes.js 反过来引本文件，方向单向）。
 import { deriveCoachState, effectiveIntervalMs, COACH_DEFAULT_INTERVAL_MS } from './coach.js';
@@ -1073,6 +1077,13 @@ export async function archiveSession(pool, { userId, sessionId }) {
         WHERE session_id = $1 AND enabled`,
       [s.id],
     );
+    // issue #1303 T10：归档 ⇒ 这个会话作为父的待投通知全部作废（**同一事务**，COMMIT 前）。
+    // 为什么不能“留着等下次”：归档后 `postMessage` 会 404，那一行会每终态撞一次 404 而永久脏在库里；
+    // 而用户的动作已经是「这个会话不再往下走」，再给它起一个 synthetic run 是违反用户意图。
+    await discardPendingNotifications(client, [s.id]);
+    // 评审 P1-3：同时落下「这个会话不再听通知」的**持久事实**（`notify_blocked_at`）。
+    // 丢弃只能清掉已有的行，挡不住归档后才发生的子终态（级联/补偿/reaper 都可能在那时插新行）。
+    await markParentNotifyBlocked(client, [s.id]);
     await client.query('COMMIT');
     return { archived: true };
   } catch (err) {
@@ -1100,6 +1111,23 @@ export async function archiveSession(pool, { userId, sessionId }) {
  * 回调一次（入参为新标题），由调用方推 SSE session_updated——让侧栏标题立即到位；不入事务，
  * 失败不影响 202。
  */
+/**
+ * 「这条消息是**用户自己发起**的」的判据（评审二轮 HIGH-4）：只有这个集合解除 `notify_blocked_at`。
+ *
+ * 为什么不能只认 `user_send`：用户按下停止后、父 run 还 `cancelling` 时说的话走的是**队列**
+ * （`queued_inputs`），它后来由 `queued-inputs.js#drainQueuedInputs` 以 `queued_steer` /
+ * `queued_follow_up` 投出来——那一投同样是用户说的话，却会因为 trigger_kind 不在 `user_send` 上
+ * 而**永不解挡**，于是这位用户之后所有的后台子通知都被几周前的一次「停止」永久挡住。
+ * `synthetic`（通知自己起的 run）与教练催办**不在**集合里：否则平台自己起个 run 就把用户的
+ * 「我按了停止」抹掉了，停父后又会冒出第二个新 run。
+ */
+export const USER_INITIATED_TRIGGER_KINDS = new Set(['user_send', 'queued_steer', 'queued_follow_up']);
+
+/** 这条 trigger_kind 是不是用户发起的输入（决定要不要解 `notify_blocked_at`）。 */
+export function unblocksNotifications(triggerKind) {
+  return USER_INITIATED_TRIGGER_KINDS.has(triggerKind);
+}
+
 export async function postMessage(pool, {
   userId, sessionId, content, attachments, notify, record, onSessionTitle,
   triggerKind = 'user_send',
@@ -1128,6 +1156,10 @@ export async function postMessage(pool, {
   // （合成行在 transcript 无对应轮次，读侧取锚点自身）、不回写 users.last_activity_at（见下方守卫）、
   // 响应体回显 synthetic: true。
   synthetic = false,
+  //  issue #1303 T10 评审二轮 HIGH-3：只有**平台自己投通知**这一条路会传 true —— 要求「会话 active、
+  //  没被 notify_blocked_at 挡住、属主用户 active」在**本事务**里复核（会话行已 FOR UPDATE）。
+  //  默认 false ⇒ 用户面发消息与教练/宏的既有行为逐字不变（不多问一句、不多一条 409）。
+  requireAcceptingNotifications = false,
 }) {
   // 体校验（与 handlePostMessage 的前置校验同一函数；此处兜底，保证直接调用者也拿不到非法数据）
   const valid = validateMessageBody({ content, attachments });
@@ -1162,6 +1194,34 @@ export async function postMessage(pool, {
     );
     if (active.rows.length > 0) {
       throw new SessionError('run_in_progress', '会话正在运行，无法执行该操作', { httpStatus: 409, en: 'session has an active run' });
+    }
+
+    // issue #1303 T10（评审 P1-3 的反方向 + 二轮 HIGH-4）：用户**又说话了** ⇒ 这个会话重新活着，
+    // 之后的后台子终态又该通知它。判据是 `unblocksNotifications`（user_send + 队列投出来的
+    // queued_steer/queued_follow_up）：停后说的那句话常常只能进队列，等父空了才投出来，如果只认
+    // `user_send`，那次「停止」就会永久挡住之后的通知。synthetic 与教练催办仍不解挡。
+    // 位置：会话行已 FOR UPDATE、业务事务内 ⇒ 与并发停父串行（不会与 stopSession 互相踩）。本会话行
+    // 本来就要写 `last_activity_at`，不新增锁面。列缺失/未设时 UPDATE 命中 0 行（additive 列默认 NULL）。
+    if (unblocksNotifications(triggerKind)) await clearParentNotifyBlocked(client, sessionId);
+
+    // issue #1303 T10 评审二轮 HIGH-3：**通知投递的建 run 必须与「这个会话还肯收吗」同一个事务**。
+    // 为什么不能只靠投递器预先查一遍：那是两次 pool.query 之外的检查——检查通过后，用户可以在这条
+    // 缝里停掉会话（stopSessionOnce 置 notify_blocked_at 并丢弃 pending），紧接着我们的 postMessage
+    // 照样把 synthetic run 建了出来（它原本只看 status/kind，不看 notify_blocked_at）。
+    // 现在这一眼落在 postMessage 已经 FOR UPDATE 锁住的那一行 chat_sessions 上，与 stopSessionOnce
+    // 抢同一把行锁 ⇒ 谁先提交谁说话：stop 先到 ⇒ 这里 409、通知被投递器钉成 discarded、零新 run；
+    // 投递先到 ⇒ run 已存在，stop 停的就是它（这也是「停父后零新 run」能成立的形式）。
+    if (requireAcceptingNotifications) {
+      const gate = await client.query(
+        `SELECT (s.status = 'active' AND s.notify_blocked_at IS NULL AND u.status = 'active') AS accepting
+           FROM chat_sessions s LEFT JOIN users u ON u.id = s.user_id
+          WHERE s.id = $1`,
+        [s.id],
+      );
+      if (gate.rows?.[0]?.accepting !== true) {
+        throw new SessionError('session_notify_blocked', '会话已被用户停止或归档，通知不再投递',
+          { httpStatus: 409, en: 'session stopped/archived: background-child notifications are no longer delivered' });
+      }
     }
 
     // 同 setFdeLlmConfig 使用 per-FDE advisory lock，使新 run 与 key/model binding 变更全序。
@@ -1758,6 +1818,11 @@ async function stopSessionOnce(pool, { userId, sessionId, notify }) {
         );
         if (!runEndsBySession.has(row.session_id)) runEndsBySession.set(row.session_id, []);
         runEndsBySession.get(row.session_id).push({ run_id: runId, seq, payload });
+        // issue #1303 T10：级联也是一处**子 run 终态产出点** ⇒ 同一事务落一条通知（口径与其他六处一致，
+        // 由 `recordSubagentTerminalNotification` 自己判「是不是子、有没有父、是不是终态」）。
+        // 下面收口处会把这些通知连同父的一起置 `discarded`（用户叫停了）⇒ 净效果是零新 run，
+        // 但「子进终态就写一行」这条不变式在七处都是真的（不靠「这一处忘了写」维持）。
+        await recordSubagentTerminalNotification(client, runId);
         cascaded.push({ id: runId, session_id: row.session_id, status: 'finished' });
       }
 
@@ -1808,6 +1873,18 @@ async function stopSessionOnce(pool, { userId, sessionId, notify }) {
         WHERE session_id = $1 AND enabled`,
       [s.id],
     );
+
+    // issue #1303 T10：停父 ⇒ 待投的后台子通知全部作废（**同一事务**，COMMIT 前）。
+    // 口径与 coach ④ 同一句话：只有这个**用户面动作**算「你按了停止」——子终态自己写的 aborted
+    // 不指向用户意图。范围是**父 + 被级联的子**：子的通知也是递给这个被停住的会话的。
+    // 验收判据「停父后零新 run」就钉在这一行：没有它，reaper 下一拍会把停掉的子收敛成终态，
+    // 然后给一个用户刚刚停住的会话起一个 synthetic run。
+    await discardPendingNotifications(client, [s.id, ...childIds]);
+    // 评审 P1-3：上面那句只作废**已存在**的行；真正挡住「子后被收敛成终态又插一条 pending」的是
+    // 这一句：父会话上落下持久的 `notify_blocked_at`，`recordSubagentTerminalNotification` 的谓词会
+    // 看它——没有这一列，停父与子的终态之间无论谁先谁后，总有一个窗口会再起一个 run。
+    // 子会话一并挡上：级联中的子自己的通知本来也是递给这个被停住的会话的。
+    await markParentNotifyBlocked(client, [s.id, ...childIds]);
 
     await client.query('COMMIT');
     // SSE 推送必须在 COMMIT **之后**（同 finishRun / postMessage 的 `onSessionTitle`）：
