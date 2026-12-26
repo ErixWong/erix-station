@@ -828,6 +828,8 @@ FDE browser        portal                agentd               worker (inside exe
 
 > Invariant mapping: invariant 1 (the container holds no platform key -- minimized to a single token that never leaves agentd), invariant 2 (single entry point -- there is no entry point on the container side), invariant 3 (the DB is the truth -- zero DB credentials and zero local truth in the container). Principle four "first ask whether there is a second path": in this design there is **no second inbound path** on the container side.
 
+**Self-reported snapshots (the git light, U14).** The wrap-up light's facts travel back over the same **outbound** L3 channel as everything else (`PUT /api/internal/git-light`), so the snapshot adds **no inbound listener and no new spoofing entry point**. What it does introduce is a **self-report trust** question, and it is answered in §11.3: the light is a **UX hint, not a security judgement and not a billing basis**.
+
 ### 11.3 Process boundaries and residual risks (hardening beyond the token)
 
 **UID / privilege policy**:
@@ -840,7 +842,7 @@ FDE browser        portal                agentd               worker (inside exe
 
 **ptrace forbidden + minimal capabilities**: the container is not granted `CAP_SYS_PTRACE` (no ptrace reads of another process's memory/env); capabilities are granted only as the minimal set required to run (`NET_ADMIN` / `SYS_ADMIN` are not granted); the default seccomp/AppArmor profile is kept. The worker is granted no privileged capability at all.
 
-**Residual-risk statement (accepted)**: the FDE owns root of its own container (or equivalent privilege) → **it is accepted that "an FDE can corrupt its own platform state"** -- it can forge its own events / usage / terminal state (for example, bypass agentd, connect directly to portal, present its own token and invent data). **Across FDEs, ownership checks block it**: portal resolves `container_id` / `user_id` from the token, and every `:run_id` / approval resource is checked for belonging to that container (§4.4) → an FDE cannot affect others and cannot read DB / LLM credentials. **The platform only promises that "others'/the platform's state is not corrupted by a single FDE"; it does not promise that "a single FDE's own data is not forged by itself."**
+**Residual-risk statement (accepted)**: the FDE owns root of its own container (or equivalent privilege) → **it is accepted that "an FDE can corrupt its own platform state"** -- it can forge its own events / usage / terminal state (for example, bypass agentd, connect directly to portal, present its own token and invent data). **Across FDEs, ownership checks block it**: portal resolves `container_id` / `user_id` from the token, and every `:run_id` / approval resource is checked for belonging to that container (§4.4) → an FDE cannot affect others and cannot read DB / LLM credentials. **The platform only promises that "others'/the platform's state is not corrupted by a single FDE"; it does not promise that "a single FDE's own data is not forged by itself."** The git-light snapshot (U14, §4.2) belongs to the same class: its facts are **self-reported by the container**, and the light is a **UX hint, not a security judgement and not a billing basis** — an FDE that forges its own snapshot misleads only its own light, which sits inside the accepted residual risk above.
 
 **bind mount write boundary** (`/docker/fde-station/users/<fde>/`):
 

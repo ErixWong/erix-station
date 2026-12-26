@@ -226,12 +226,13 @@ A lease left behind by a process crash expires naturally via the 5-minute TTL. *
 | the last 3 **user** turns | `fetchUserTextTurns` (`portal/src/session-text.js:124`) | 500 chars each (synthetic turns already excluded after the §7.2 fix) |
 | the last assistant body | `fetchRunAssistantText` (`:156`) | 4000 chars |
 | the last run's `termination.reason` / `ended_at` | `runs` | as-is |
-| git status | `getGitLight` (`portal/src/gitlight.js:377`) | light + per-repo dirty/untracked counts + the `partial` flag |
+| git status | `readGitLightSnapshot` (`portal/src/gitlight-snapshot.js`) → `projectGitLightFacts` (`portal/src/gitlight.js`) | light + per-repo dirty/untracked counts + the `partial` flag, or **`null`** when there is no usable snapshot |
 | the coach's own history | `session_coach` | posted N times today + the last verdict and advice (so the judge does not give the same line every tick) |
 
-⚠ **`getGitLight` throws; it does not "downgrade itself into evidence"**: it validates `cwd` (invalid ⇒ `validation_failed`), missing directory ⇒ `not_found`,
-missing `userSpaceRoot`/`fdeName` ⇒ `internal`. **It must be wrapped in try/catch**; the four cases (`cwd` is null / the directory is not there / no repo / no git executable)
-all write "no git evidence" into the evidence bundle, and pass `gitlight`'s `no_repo` / `covered_by_outer_repo` / `grey` / `partial` through to the judge as-is.
+⚠ **`readGitLightSnapshot` does not throw and does not "downgrade itself into evidence"**: when there is **no row**, when the snapshot is **stale** (older than
+`GIT_LIGHT_FRESH_MS` or a future timestamp), or when the **container is gone**, it returns **`null`** — and `null` means "no git evidence", never "clean". The coach writes
+"no git evidence" into the evidence bundle in that case; when a snapshot does exist, the DTO's `grey` / `partial` and the per-repo `no_repo` / `covered_by_outer_repo` are
+passed through to the judge as-is, and a grey `stale` / `no_snapshot` / `container_unavailable` reads as "insufficient evidence", not as wrapped up.
 **Do not treat "not found" as "clean"**.
 
 The model the judge uses = that FDE's **live binding** (`resolveTitleLlmProvider`, `portal/src/title-llm.js:89`; returns `null` when there is no binding); no separate model is configured.

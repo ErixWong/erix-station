@@ -1209,9 +1209,9 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 | `facts` | `jsonb` | `NOT NULL CHECK (jsonb_typeof(facts) = 'object')` | **只装事实，不装颜色**——颜色是读侧从事实 + 用户旋钮推导的结果，存进库就是第二份真相。值域（`repos` ≤ 20、`check_state ∈ ok\|busy\|unreadable\|unchecked_partial\|git_unavailable`、`push_state ∈ synced\|unpushed_or_diverged\|unknown` 等）在**写侧**白名单，分层故意跟 0036/0046/0048 一致：枚举一旦写进 DB CHECK，「库里脏值 ⇒ 读侧回落」这条判据在真机上永远走不到。用 `jsonb` 而不是拆子表：**CAS 必须是单语句**才没有中间态 |
 | `received_at` | `timestamptz` | `NOT NULL` | 由**服务端**写（`statement_timestamp()`），不接受客户端值：「这盏灯多久没更新了」必须可信，而扫描端时钟整体偏一天就永远不会显得过期 |
 
-**值域 / 状态机**：没有状态机——这一行没有生命周期，只有同一个 `(fde_id, cwd)` 被更的一份覆盖。删掉它就是「灯灭 / 没判」态（`GET /api/git-light` 返 ⚪ `snapshot_unavailable`），所以**回滚零数据损失**：`DROP TABLE IF EXISTS git_light_snapshots;` 只是把灯退回「没判」，而这正是 D9 硬口径唯一允许的状态（证据不足时不得做出承诺）。
+**值域 / 状态机**：没有状态机——这一行没有生命周期，只有同一个 `(fde_id, cwd)` 被更的一份覆盖。删掉它就是「灯灭 / 没判」态（读侧返 ⚪ 灰，reason 为 `no_snapshot`），所以**回滚零数据损失**：`DROP TABLE IF EXISTS git_light_snapshots;` 只是把灯退回「没判」，而这正是 D9 硬口径唯一允许的状态（证据不足时不得做出承诺）。
 
-**谁写谁读**：写 = `PUT /api/internal/git-light`（`portal/src/internal.js#putGitLightSnapshot`，portal.md §9.12b / runner-integration.md §4.2 U14）——单语句、不拿租约（**不要求 `X-Claim-Token`**：快照属于「这个 FDE + 这个目录」而不是某个 run）。读 = D9 的读侧（issue #1276，`GET /api/git-light`）；在它接上本表之前照旧恒返 ⚪ `snapshot_unavailable`。
+**谁写谁读**：写 = `PUT /api/internal/git-light`（`portal/src/internal.js#putGitLightSnapshot`，portal.md §9.12b / runner-integration.md §4.2 U14）——单语句、不拿租约（**不要求 `X-Claim-Token`**：快照属于「这个 FDE + 这个目录」而不是某个 run）。读 = D9 的读侧（issue #1276：`readGitLightSnapshot` + `projectGitLightFacts`，`GET /api/git-light`）；它每次请求都读这张表——**无行⇒⚪ 灰 `no_snapshot`、快照超 60s（或未来时间戳）⇒`stale`、容器不在⇒`container_unavailable`**，全灰、全都不是绿（`snapshot_available:false`）。
 
 ---
 

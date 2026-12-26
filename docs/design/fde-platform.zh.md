@@ -926,8 +926,7 @@ runner 那道上游闸（#309 切片 2b）——**带外配置根本不经过门
 - **告知面先行**：产品闭环要求容器里的 agent 真会「收工即提交」，而它看不见灯 ⇒ 要求必须先写进它读的
   `~/AGENTS.md`，灯（P0a/P0b）后上。顺序反了就是「灯长期红/黄、
   而没人负责让它变绿」。
-- **实现坐标**（261110 现验，`git ls-files`）：判定与聚合 `portal/src/gitlight.js`（判据测试
-  `portal/test/gitlight.test.js`）；前端 `portal/frontend/src/lib/gitLight.ts`、
+- **实现坐标**：采集**在 FDE 容器内**以低权限扫描器跑（`runner/lib/git-light.js`；扫描测试 `runner/test/gitlight-scan.test.js` 与 `runner/test/agentd-gitlight.test.js`）；agentd 经 L3 把事实上报到 `PUT /api/internal/git-light`；聚合与颜色投影在 `portal/src/gitlight.js`（`projectGitLightFacts`；判据测试 `portal/test/gitlight-projection.test.js` 与 `portal/test/gitlight-fail-closed.test.js`）。前端 `portal/frontend/src/lib/gitLight.ts`、
   `composables/useGitLight.ts`、`components/GitLightBadge.vue`（各带同名 `.spec.ts`）；
   API `GET /api/git-light?cwd=`（`docs/api/portal.md`）。
 - **不做什么**（防范围蔓延）：分支列表/分支数、detached、worktree/子模块结构、最后提交时刻、↑N/↓N、
@@ -940,11 +939,11 @@ runner 那道上游闸（#309 切片 2b）——**带外配置根本不经过门
   一句话给用户的判据：「每天忙完之后要保证它是绿的」。
 - **portal 零 git 写**：不 init / 不 commit / 不 push / 不 checkout / 不代 clone（与「平台不 clone」
   同口径）。写一律走 run = 界面上的「让 AI 收尾」，而且**只预填输入框不自动发**（发 run 占 capacity
-  且花 token）。搞不清就「问 AI」——**每个态都留这条兜底**。唯一保留的 git 细节是**仓库名**，
-  因为预填给 AI 的话必须指名目标仓库（一个目录多个仓库是真实现状）。
-- **数据源与成本上界**：宿主 portal 直读 `<userSpaceRoot>/<fde>/projects/<dir>/.git`（与 `/api/dirs`、
-  `/api/files/tree` 同一条 bind mount 通道）；一个仓库 = 一条 `git status --porcelain -uall` +
-  三次纯文本读 sha。**不得用 `-uno`**（实测它让 0 提交的根仓库对三个脏子仓库报空输出且 rc=0，
+  且花 token）。搞不清就「问 AI」——**每个态都留这条兜底**。保留的 git 细节是**仓库名与分支名**：
+  逐仓库行既指名目标仓库（一个目录多个仓库是真实现状），又显示当前分支以便收尾对得准。
+  **不**保留的是**文件级**细节（diff 内容、逐条 status、提交历史）。
+- **数据源与成本上界**：扫描**在 FDE 容器内**（`runner/lib/git-light.js`）以低权限读 `<userSpaceRoot>/<fde>/projects/<dir>/.git`；agentd 每 30s 把事实上报到 `PUT /api/internal/git-light`，portal 只读 `git_light_snapshots` 并投影颜色（`projectGitLightFacts`）——**宿主零子进程、不碰 `.git`**。一个仓库 = 一条 `git status --porcelain -uall` +
+  三次纯文本读 sha（在容器内）。**不得用 `-uno`**（实测它让 0 提交的根仓库对三个脏子仓库报空输出且 rc=0，
   自认干净 ⇒ 直接撒谎）。上界靠 `.gitignore` 剪枝 + stdout 流式数到 50 即 kill + 2s 超时（超时落 ⚪）。
 
 ### A.3 编号说明：本表的 `D9` 与 `AGENTS.md` 的 `D9` 不是同一件事

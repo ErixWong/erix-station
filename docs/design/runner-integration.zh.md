@@ -828,6 +828,8 @@ FDE 浏览器        portal                agentd               worker（execute
 
 > 不变式对应：不变式一（容器不持平台密钥——最小化为单 token 且不出 agentd）、不变式二（唯一入口——容器侧无入口）、不变式三（DB 是真相——容器零 DB 凭据、零本地真相）。原理四「先问有没有第二条路」：本设计在容器侧**没有第二条入站路**。
 
+**自报快照（收工灯，U14）。** 收工灯的事实与其他一切走同一条**出站** L3 通道回供（`PUT /api/internal/git-light`），所以快照**不新增入站监听、不新增伪造入口**。它带来的是一个**自报可信度**问题，答案在 §11.3：灯是 **UX 提示，不是安全判定、也不是计费依据**。
+
 ### 11.3 进程边界与残余风险（token 之外的加固）
 
 **UID / 权限策略**：
@@ -840,7 +842,7 @@ FDE 浏览器        portal                agentd               worker（execute
 
 **禁止 ptrace + 最小 capability**：容器不授 `CAP_SYS_PTRACE`（禁 ptrace 读他进程内存/env）；capability 只授运行所需最小集（不授 `NET_ADMIN` / `SYS_ADMIN`）；seccomp/AppArmor 默认 profile 保持。worker 不授任何特权能力。
 
-**残余风险声明（接受）**：FDE 拥有自己容器的 root（或等价权限）→ **接受「FDE 可破坏自己的平台状态」**——可伪造自己的事件 / usage / 终态（例如绕过 agentd 直连 portal 出示自己 token 编数据）。**跨 FDE 由归属校验挡住**：portal 用 token 解出 `container_id` / `user_id`，所有 `:run_id` / 审批资源校验归属该容器（§4.4）→ FDE 不能影响他人、不能读 DB / LLM 凭据。**平台只承诺「他人/平台状态不被单个 FDE 破坏」，不承诺「单个 FDE 自己的数据不被自己伪造」。**
+**残余风险声明（接受）**：FDE 拥有自己容器的 root（或等价权限）→ **接受「FDE 可破坏自己的平台状态」**——可伪造自己的事件 / usage / 终态（例如绕过 agentd 直连 portal 出示自己 token 编数据）。**跨 FDE 由归属校验挡住**：portal 用 token 解出 `container_id` / `user_id`，所有 `:run_id` / 审批资源校验归属该容器（§4.4）→ FDE 不能影响他人、不能读 DB / LLM 凭据。**平台只承诺「他人/平台状态不被单个 FDE 破坏」，不承诺「单个 FDE 自己的数据不被自己伪造」。** 收工灯快照（U14、§4.2）属于同一类：它的事实由**容器自报**，而灯是 **UX 提示，不是安全判定、也不是计费依据**——FDE 伪造自己的快照只会误导它自己那一页灯，落在上面已接受的残余风险之内。
 
 **bind mount 写边界**（`/docker/fde-station/users/<fde>/`）：
 

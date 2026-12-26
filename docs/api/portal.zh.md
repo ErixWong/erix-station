@@ -53,7 +53,7 @@
 | 目录 | `GET /api/dirs` | 目录下拉：`~/projects/` 一级目录 + 非终态 run 徽标（P5「目录即项目」；**本表此前漏记，现补**）。**页码式分页（#1213，§1.3）**：`?page=&page_size=` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }`（排序 `name ASC`） |
 | 目录 | `GET /api/files/tree?cwd=&path=&after=&limit=` | 目录树单层懒展开（只读、逐段拒 symlink；此前漏记，现补）。**keyset 分页（#1213）**：`limit` 默认 500、上限 2000；`after` 是不透明的复合游标 `<rank>:<name>`（`rank` ∈ `d`\|`f`，目录在前 + name 码点字典序，非法 `after` ⇒ 400 `validation_failed` + `details.field='after'`）；响应 `{entries, truncated, next_after}`（`truncated === false` ⇒ `next_after` 为 `null`）。**`.git` 目录不列出**（牢笼拒绝进入它，#726 —— 列出来就是一个必然 400 的死节点） |
 | 目录 | `GET /api/file?cwd=&path=` | 单文件只读预览（≤ 2MB，超限报错不截断；此前漏记，现补） |
-| 目录 | `GET /api/git-light?cwd=` | **收工灯**（issue #359，决策 D9）：`{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`；只读零写，宿主直读 `.git`。**发现范围限项目目录 2 级以内**（root=深度 0，`root/x`=1，`root/x/y`=2；深度 3 及以下的仓库不参与，且不记 `partial`，#494）。**没扫完（预算/目录数耗尽或仓库数封顶）只作废绿/黄承诺，不作废已见红**（`partial:true` 但 `light:red` 保留，#494）。**运行前提：镜像内需 `git`**（`portal/Dockerfile` apt 层），缺它时全报 `grey / git_unavailable` |
+| 目录 | `GET /api/git-light?cwd=` | **收工灯**（issue #359，决策 D9）：`{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`；只读零写；颜色是对 `git_light_snapshots` 里快照的**纯投影**（`portal/src/gitlight.js#projectGitLightFacts`）——**portal 宿主零子进程、不碰 `.git`**（采集在 FDE 容器内 `runner/lib/git-light.js`）。DTO 另带 `snapshot_available`（bool）。**发现范围限项目目录 2 级以内**（root=深度 0，`root/x`=1，`root/x/y`=2；深度 3 及以下的仓库不参与，且不记 `partial`，#494）。**没扫完（预算/目录数耗尽或仓库数封顶）只作废绿/黄承诺，不作废已见红**（`partial:true` 但 `light:red` 保留，#494）。**读侧在快照不可信时返灰**：`container_unavailable`（容器不在）→ `no_snapshot`（无行）→ `stale`（缺失 / 超 60s / 未来时间戳），每个都带 `partial:true` 与 `snapshot_available:false`。逐仓库灰 reason 保留原名（`unchecked_partial` / `unchecked_failed` / `git_unavailable` / `busy` / `unreadable`）；仓库判定为 `uncommitted`/`untracked`/`no_commits`（红）、`shell`/`empty`/`no_repo`/`covered_by_outer_repo`（灰）、`synced`（绿）、`unpushed_or_diverged`/`unknown`（黄——`unknown` 收编旧 `no_remote`/`no_upstream`/`never_fetched`/`detached`）。⚪ 绝不显绿。 |
 | 管理 | `GET /api/admin/fdes/:fdeName/git-credential` | 查询 Git 凭据主机、用户名与掩码 |
 | 管理 | `PUT /api/admin/fdes/:fdeName/git-credential` | 配置一个 Git 主机凭据 |
 | 管理 | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | 删除一个 Git 主机凭据 |
@@ -6491,7 +6491,7 @@ X-Claim-Token: <父 run 的 claim_token>
 
 ### 9.12b `PUT /api/internal/git-light`（U14：存一颗收工灯的**事实**快照）
 
-issue #1274——**只做存储与入口**（读侧 #1276、采集 #1275、前端 #1277）。背景（决策 D9 → 方案 B）：旧实现在 portal **宿主**以 **uid 0** spawn `git status`，而 git 会执行**用户自己仓库** `.git/config` 里的 `core.fsmonitor` ⇒ 用户可控代码在宿主以 root 执行。#1272 把那条路径整条摘掉，于是 `GET /api/git-light` 现在恒返 ⚪ `snapshot_unavailable`。方案 B 把「量仓库」搬进容器：FDE 容器内低权限扫描 → agentd 经 L3 上报 → 本端点把事实落进 `git_light_snapshots`（迁移 `0071`）→ 读侧从库里的事实推导颜色。**本端点不 spawn 任何子进程、不碰文件系统。**
+issue #1274——**只做存储与入口**（读侧 #1276、采集 #1275、前端 #1277）。背景（决策 D9 → 方案 B）：旧实现在 portal **宿主**以 **uid 0** spawn `git status`，而 git 会执行**用户自己仓库** `.git/config` 里的 `core.fsmonitor` ⇒ 用户可控代码在宿主以 root 执行。#1272 把那条路径整条摘掉（留了一个临时的 ⚪ `snapshot_unavailable` 占位）；读侧现已接上这张表（#1276），于是 `GET /api/git-light` 不再恒返 `snapshot_unavailable`——它从库里存的事实做投影（无行⇒⚪ `no_snapshot`、过旧或时间戳无效⇒`stale`、容器不在⇒`container_unavailable`）。方案 B 把「量仓库」搬进容器：FDE 容器内低权限扫描 → agentd 经 L3 上报 → 本端点把事实落进 `git_light_snapshots`（迁移 `0071`）→ 读侧从库里的事实推导颜色。**本端点不 spawn 任何子进程、不碰文件系统。**
 
 ```
 PUT /api/internal/git-light
