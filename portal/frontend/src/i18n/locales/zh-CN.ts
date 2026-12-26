@@ -2229,6 +2229,7 @@ export const zhCN = {
       copiedFeedback: '已复制到剪贴板。',
       addUserTitle: '新增 FDE 用户',
       loginLabel: '登录名',
+      loginCharsetHint: "只能包含英文字母、数字与 . _ - {'@'} +，且以字母或数字开头（登录名可以是邮箱）",
       displayNameLabel: '显示名',
       passwordLabel: '口令',
       fdeNameLabel: 'fde_name',

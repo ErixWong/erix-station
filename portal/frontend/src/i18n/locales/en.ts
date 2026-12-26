@@ -2242,6 +2242,7 @@ export const en = {
       copiedFeedback: 'Copied to clipboard.',
       addUserTitle: 'Add FDE user',
       loginLabel: 'Login name',
+      loginCharsetHint: "Only ASCII letters, digits and . _ - {'@'} + are allowed, starting with a letter or digit (a login may be an email address)",
       displayNameLabel: 'Display name',
       passwordLabel: 'Password',
       fdeNameLabel: 'fde_name',

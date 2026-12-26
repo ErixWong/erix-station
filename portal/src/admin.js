@@ -631,6 +631,20 @@ export async function recordFdePortsBlockMovedAudit(pool, {
 }
 
 /**
+ * `login` 字符集（issue #1295）：**ASCII 字母 / 数字 + `.` `_` `-` `@` `+`**，且必须以字母或
+ * 数字开头（login 可以是邮箱地址 ⇒ `@` `+` 要放行）。
+ *
+ * 为什么只收 ASCII：PG 的 `lower()`（Unicode 简单映射）与 JS 的 `toLowerCase()`（完整映射）
+ * 实测在 1166 个大写字母里有 4 个结果不同（`İ`：PG → `i`（1 码点），JS → `i` + 组合点
+ * （2 码点））。限制成 ASCII 后两侧在合法 login 上完全一致，#1011 那套 SQL 侧 `lower(col)` 归一
+ * 与登录限流键的 JS 近似归一不再有分歧面。
+ * 约束名与迁移 `0072-login-charset.sql` 的 `users_login_charset_ck` 同一口径（DB 是兵）。
+ */
+export const LOGIN_CHARSET_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]*$/;
+export const LOGIN_CHARSET_MESSAGE_ZH = 'login 只能包含 ASCII 字母、数字与 . _ - @ +，且必须以字母或数字开头';
+export const LOGIN_CHARSET_MESSAGE_EN = 'login may only contain ASCII letters, digits and . _ - @ +, and must start with a letter or digit';
+
+/**
  * 建 FDE 用户，或复用同名 disabled 用户行重新激活；默认不启用 TOTP，见 issue #139。
  * @returns { { user, reactivated } | { user, reactivated, totp_secret, totp_uri } }
  * —— 启用时种子仅此一次下发（调用方不得再读/再显）。
@@ -644,6 +658,9 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   const trimmedLogin = login.trim();
   if (trimmedLogin.length > maxLogin) {
     throw new AdminError('validation_failed', `login 长度超过上限 ${maxLogin}`, { en: `login exceeds the limit of ${maxLogin} characters`, details: { field: 'login' } });
+  }
+  if (!LOGIN_CHARSET_RE.test(trimmedLogin)) {
+    throw new AdminError('validation_failed', LOGIN_CHARSET_MESSAGE_ZH, { en: LOGIN_CHARSET_MESSAGE_EN, details: { field: 'login' } });
   }
   validatePassword(password, { maxPasswordLength: maxPassword });
   if (typeof email !== 'string' || email.trim() === '' || email.trim().length > 320

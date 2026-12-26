@@ -1344,7 +1344,14 @@ onBeforeUnmount(() => {
     <form data-test="add-user-form" class="grid gap-3 px-3 py-3" @submit.prevent="onAddUser">
       <label class="flex flex-col gap-1 text-xs text-black/55">
         {{ t('admin.fde.loginLabel') }}
-        <input v-model="userForm.login" required autocomplete="off" class="rounded-md border border-black/20 px-2 py-1 text-sm">
+        <input
+          v-model="userForm.login"
+          required
+          autocomplete="off"
+          pattern="[A-Za-z0-9][A-Za-z0-9._@+-]*"
+          :title="t('admin.fde.loginCharsetHint')"
+          class="rounded-md border border-black/20 px-2 py-1 text-sm"
+        >
       </label>
       <label class="flex flex-col gap-1 text-xs text-black/55">
         {{ t('admin.fde.displayNameLabel') }}

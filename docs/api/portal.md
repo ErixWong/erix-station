@@ -6694,6 +6694,8 @@ green is itself a legitimate value here, so darkening it further cannot carry ex
 
 Creates a local FDE user. Request fields: `login`, `password`, `email`, `fde_name`, and `git_host_id` are required; `display_name` is optional.
 
+**`login` charset (issue #1295, migration `0072`)**: `login` may only contain **ASCII letters/digits plus `.` `_` `-` `@` `+`**, and must start with a letter or digit (a `login` may be an email address). Violations ⇒ `400 validation_failed` with `details.field='login'` (same rule as `admin.LOGIN_CHARSET_RE`; the CLI `bootstrap-admin` / `create-user` reject with `login_invalid` / exit 2). The DB CHECK `users_login_charset_ck` is the backstop, compared with `COLLATE "C"` so the range is locale-independent. The login request endpoints (§2.2 / §2.2a) do **not** re-check the charset — they only require a non-empty `login` within the length cap (so an account created before 0072 with an unusual name can still sign in).
+
 **The `email` requirement applies only to new rows; existing rows are not chased (user decision 2026-12-12)**: creating an account (including reactivating a `disabled` row with the same name) **must** carry a well-formed `email`
 (`admin.createUser` rejects the empty string and rejects malformed values, `400 validation_failed` + `details.field = "email"`, same stance as the required-field list of §`POST /api/admin/users`).
 **Accounts that already have `email IS NULL` are neither backfilled nor forced**——a backfill needs a value the admin may not have on hand, and forcing it would tie "can they still log in after the upgrade" to one data-cleanup pass.
