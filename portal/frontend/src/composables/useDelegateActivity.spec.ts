@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 
 import { effectScope, nextTick, ref } from 'vue';
 import {
   DELEGATE_ACTIVITY_FAIL_THRESHOLD,
+  IDLE_RETRY_MAX_MS,
+  IDLE_RETRY_MIN_MS,
   delegateRosterUrl,
   normalizeDelegateItems,
   useDelegateActivity,
@@ -900,9 +902,12 @@ describe('#1302 G1/G2：空闲补拉的待办不被提前消耗', () => {
     expect(handle.items.value, '那一发被 abort 丢弃 ⇒ 什么都没采纳').toHaveLength(0);
     expect(handle.staleCount.value, '补发还没落地 ⇒ 聚合仍是旧的那发').toBe(0);
 
-    release();                  // 旧请求落定（被 abort 丢弃）⇒ `finally` 应把待办补上
+    release();                  // 旧请求落定（被 abort 丢弃）⇒ `finally` 挂上退避重试（H1）
     await tick(0);
-    expect(fetchMock.mock.calls.length, '单飞释放后自动补发那一发').toBe(2);
+    expect(fetchMock.mock.calls.length, 'H1：补发改成退避定时器 ⇒ 不再同步抢发').toBe(1);
+    expect(vi.getTimerCount(), '但重试定时器必须挂着（待办没被消耗）').toBeGreaterThanOrEqual(1);
+    await tick(IDLE_RETRY_MIN_MS);
+    expect(fetchMock.mock.calls.length, '退避到点自动补发那一发').toBe(2);
     expect(handle.staleCount.value, 'F1 的聚合口径真的生效了').toBe(1);
     expect(handle.items.value[0].activity.stale).toBe(true);
     expect(handle.shouldPoll.value).toBe(false);
@@ -944,12 +949,66 @@ describe('#1302 G1/G2：空闲补拉的待办不被提前消耗', () => {
     const { activeRunId, handle } = setup({ cards: [delegateCard()] });
     await tick(0);
     activeRunId.value = null;
-    await tick(0);
+    await tick(IDLE_RETRY_MIN_MS);   // 失败 ⇒ 退避到点自动重试（H1）
     expect(calls, '失败不能把机会吃掉 ⇒ 自动补第二发').toBeGreaterThanOrEqual(3);
     expect(handle.staleCount.value, '重试成功后才记成已拉').toBe(1);
     const at = calls;
     await tick(DELEGATE_POLL_MS * 3);
     expect(calls, '已采纳 ⇒ 不再多发（空闲态不留隐形轮询）').toBe(at);
+  });
+
+  it('H1①：连续失败远超旧预算 8 后服务恢复 ⇒ 仍自动补发并采纳（不设永久放弃）', async () => {
+    // 第 1 发（父活跃期间的轮询）成功；之后连续 10 发 5xx（> 旧版的 8 次预算）；第 12 发起服务恢复。
+    let calls = 0;
+    fetchMock.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return ok(rosterBody(rosterItem()));
+      return calls <= 11 ? fail(500) : ok(staleBody());
+    });
+    const { activeRunId, handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    activeRunId.value = null;
+    // 父空闲 ⇒ 没有轮询 timer，重试是入口的唯一驱动：推进到退避爬到 30s 一级并跑够多级
+    //（1+2+4+8+16+30×n：要爬到第 11 次重试累计约 211s，所以这里给 300s 的时间预算）
+    for (let i = 0; i < 10; i += 1) await tick(IDLE_RETRY_MAX_MS);
+    expect(calls, '预算耗尽后还在试（撤掉「无永久放弃」这条就红）').toBeGreaterThanOrEqual(12);
+    expect(handle.staleCount.value, '服务恢复后 stale 入口自己回来了').toBe(1);
+    expect(handle.items.value).toHaveLength(1);
+    expect(vi.getTimerCount(), '采纳到之后不再留任何定时器').toBe(0);
+  });
+
+  it('H1②：空闲重试按 1s→2s→4s→…封顶 30s 退避（不是同频轰炸）', async () => {
+    const stamps: number[] = [];
+    fetchMock.mockImplementation(async () => { stamps.push(Date.now()); return fail(500); });
+    setup({ activeRunId: null, cards: [delegateCard()] });   // 一开始就空闲（刷新页面那条路径）
+    await tick(IDLE_RETRY_MAX_MS * 3);
+    const deltas = stamps.slice(1).map((t, i) => t - (stamps as number[])[i]);
+    expect(deltas.slice(0, 5), '逐级翻倍').toEqual([1000, 2000, 4000, 8000, 16000]);
+    expect(deltas[5], '翻倍到封顶后就停在 30s').toBe(IDLE_RETRY_MAX_MS);
+    expect(stamps.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('H1③：空闲重试定时器不泄漏——`reset()`（换会话）与作用域销毁都会拆掉它', async () => {
+    fetchMock.mockImplementation(async () => fail(500));
+    const { sessionId, activeRunId, cards, scope } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    activeRunId.value = null;
+    await tick(0);
+    expect(vi.getTimerCount(), '失败后挂着退避重试').toBeGreaterThanOrEqual(1);
+
+    sessionId.value = 'sess-2';
+    cards.value = [];        // `openSession` 会重建流水（同上面那条换会话用例）
+    await tick(0);
+    expect(vi.getTimerCount(), 'reset() 必须拆掉旧会话的退避重试').toBe(0);
+
+    sessionId.value = SESSION;
+    cards.value = [delegateCard()];
+    await tick(0);
+    expect(vi.getTimerCount(), '切回来重新挂上重试').toBeGreaterThanOrEqual(1);
+
+    scope.stop();            // 作用域销毁（`onScopeDispose` → `stop()`）
+    await tick(0);
+    expect(vi.getTimerCount(), '卸载不留定时器').toBe(0);
   });
 
   it('G2：空闲 run 拉过 ⇒ 切到别的会话 ⇒ 切回来必须重发一次并恢复 stale 入口', async () => {

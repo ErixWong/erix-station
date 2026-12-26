@@ -82,13 +82,18 @@ let db;
  */
 async function dropTestDb() {
   let endErr = null;
+  // H2（评审 cp-2612270024）：池级 `'error'` 事件**不吞**——收进数组，确认库已删掉后作为注解
+  // 打印（并区分「`DROP … WITH (FORCE)` 断连的预期错」与其它）。
+  const poolErrors = [];
   // G3：先把池的引用接住（`db` 下面会置 null）——被 `WITH (FORCE)` 踢掉的连接就是在**这个池**
   // 上报错的，`pg` 的 Pool 上没人接 `'error'` 就是 unhandled error ⇒ 整个进程崩在收尾阶段
   //（真 PG 实测到：库已删但进程非 0 退出）。所以接盘要排在 `end()` 之前。
   const testPool = db;
   db = null;
   if (testPool) {
-    testPool.on('error', () => {});
+    testPool.on('error', (e) => {
+      poolErrors.push(e instanceof Error ? e : new Error(String(e)));
+    });
     try {
       await testPool.end();
     } catch (e) {
@@ -104,16 +109,25 @@ async function dropTestDb() {
   } catch (e) {
     dropErr = e instanceof Error ? e : new Error(String(e));
   }
+  // 预期内的断连错：`DROP … WITH (FORCE)` 终止连接时服务端就是这么说的。
+  const expected = poolErrors.filter((e) => /terminating connection due to administrator command/.test(e.message));
+  const unexpected = poolErrors.filter((e) => !expected.includes(e));
+  const poolNote = poolErrors.length
+    ? `连接池 error 事件 ${poolErrors.length} 个（预期内＝FORCE 断连 ${expected.length} 个，其它 ${unexpected.length} 个${
+      unexpected.length ? `，首条：${unexpected[0].message}` : ''}）`
+    : null;
   if (dropErr || stillThere) {
     const parts = [
       dropErr ? `DROP DATABASE 失败：${dropErr.message}` : null,
       stillThere ? `${TEST_DB} 仍留在集群里` : null,
       endErr ? `另：测试库连接池关闭也报错（${endErr.message}）` : null,
+      poolNote ? `另：${poolNote}` : null,
     ].filter(Boolean);
     throw new Error(`清理未生效：${parts.join('；')}`);
   }
-  if (endErr) {
-    console.log(`  （注：测试库连接池关闭时报错，但库已删掉：${endErr.message}）`);
+  if (endErr || poolNote) {
+    console.log(`  （注：库已删掉${endErr ? `，但连接池关闭时报错：${endErr.message}` : ''}${
+      poolNote ? `${endErr ? '；' : ''}${poolNote}` : ''}）`);
   }
 }
 

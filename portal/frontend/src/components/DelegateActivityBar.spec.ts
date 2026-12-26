@@ -896,14 +896,16 @@ describe('#1302 F1：真实 stale 形状（live_count=0 + stale_count=1）下入
   }
 
   it('徽标可见、面板可见、标题说「1 个状态未知」、那一行有可用的「停止」，点击打子会话 stop', async () => {
-    // ⚠ G4（评审 cp-2612270002）：`stale_count` 故意写成 **2** 而当前页只有 1 行 stale ——
-    // 两者相等时「拿服务端聚合」与「拿本页现算」得到同一个数，测不出接线到底走的哪条。
+    // ⚠ G4（评审 cp-2612270002）+ H3（评审 cp-2612270024）：这是**切片后的真实形状**——
+    // `page_size: 1 / total: 2 / total_pages: 2`，当前页只有 1 行 stale，而全名册 `stale_count: 2`。
+    // 上一版写成 `page_size:10 / total:2 / total_pages:1` 却只回 1 条（自相矛盾的分页元数据），
+    // 而且「聚合值」与「本页现算」恰好同值时根本测不出接线走的是哪条。
     stubRoster({
       items: [staleItem()],
       skipped: 0,
       live_count: 0,
       stale_count: 2,
-      pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 },
+      pagination: { page: 1, page_size: 1, total: 2, total_pages: 2 },
     });
     const store = useWorkbenchStore();
     driveDelegateCard(store);
@@ -915,6 +917,13 @@ describe('#1302 F1：真实 stale 形状（live_count=0 + stale_count=1）下入
     expect(badge.exists(), 'F1：stale_count>0 ⇒ 徽标不得被 live_count=0 收掉').toBe(true);
     expect(store.delegateStaleCount, 'G4：走的是**服务端聚合**（本页现算只会得到 1）').toBe(2);
     expect(badge.attributes('aria-label'), '徽标说的是聚合数').toContain('2 个状态未知');
+    // ⚠ 徽标上的**可见数字**仍是「子任务 ?」——这是设计选择，不是漏改：stale 是「状态未知」不是
+    //   「在跑」，把聚合的 2 直接印成「2 个子任务」会把孤儿谎报成在跑（拿 ⚪ 冒充 ●）。数字走
+    //   aria-label / title / 面板标题（读屏与悬停拿得到精确数），可见文案只说「不知道」。
+    expect(visibleHtml(badge)).toContain(COPY.titleUnknown);
+    expect(visibleHtml(badge)).not.toContain('子任务 2');
+    expect(store.delegatePagination, 'H3：分页元数据按服务端回显（当前页 1/2，没被误夹页）')
+      .toMatchObject({ page: 1, page_size: 1, total: 2, total_pages: 2 });
 
     store.toggleDelegatePanel();
     await nextTick();

@@ -41,6 +41,16 @@ export const DELEGATE_ACTIVITY_FAIL_THRESHOLD = 3;
 export const DELEGATE_ACTIVITY_TICK_MS = 1000;
 
 /**
+ * H1（评审 cp-2612270024）：父空闲时那一发「补拉」的**退避重试**参数（1s 起，翻倍，封顶 30s）。
+ *
+ * 为什么不能是固定预算：父空闲时 `shouldPoll` 为假 ⇒ 没有轮询 timer、没有任何周期性唤醒源，
+ * 重试就成了入口的唯一驱动。预算用完后服务恢复也不会自己好（面板只有「暂不可读」那行灰字，
+ * 没有重试按钮）⇒ 入口永久停摆。导出是为了让单测能钉退避序列本身。
+ */
+export const IDLE_RETRY_MIN_MS = 1000;
+export const IDLE_RETRY_MAX_MS = 30_000;
+
+/**
  * 名册端点（**两个 id 都要编码**，路径段不许裸拼）。
  * 与抽屉那条 `delegateTranscriptUrl`（`lib/delegate.ts`）是**两个不同端点**：这条列名册，那条读账本。
  *
@@ -292,10 +302,16 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
    */
   let idleFetchPending = '';
   let idleFetchedFor = '';
-  /** 重试闸门：同一时刻最多排一次补发，且有个预算上限（防「一直隐藏」变成微任务风暴）。 */
-  let idleRetryQueued = false;
-  const idleRetryBudgetMax = 8;
-  let idleRetryBudget = idleRetryBudgetMax;
+  /**
+   * H1（评审 cp-2612270024）：空闲补拉的重试是**带退避的定时器**，不是固定预算的微任务补发。
+   *
+   * 上一版只给 8 次预算：服务下线一会儿就用完，而父空闲时既没有轮询 timer、也没有别的唤醒源
+   * ⇒ 服务恢复了也不会自己好，面板那句「暂不可读」旁边又没有重试按钮 ⇒ 入口永久停摆。
+   * 现在：1s → 2s → 4s → … 封顶 30s，**不设永久放弃**：只要待办还在、store 还活着就继续试，
+   * 直到采纳到响应，或被 `reset()` / `stop()` / 作用域销毁拆掉定时器（定时器形态天然不会微任务风暴）。
+   */
+  let idleRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleRetryDelayMs = IDLE_RETRY_MIN_MS;
   /** 本发落定后需要再补一发（越界页夹回后自动续取）。 */
   let repoll = false;
 
@@ -457,6 +473,31 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     }
   }
 
+  /** H1：拆掉空闲补拉的退避定时器（`reset()` / `stop()` / 作用域销毁 / 采纳响应都要走到）。 */
+  function clearIdleRetry(): void {
+    if (idleRetryTimer !== null) {
+      clearTimeout(idleRetryTimer);
+      idleRetryTimer = null;
+    }
+  }
+
+  /**
+   * H1：把空闲那一发排成**退避重试**（不是一次性补发，也不设永久放弃）。
+   * 只在「待办非空 + 父仍空闲 + 页面可见」时排；隐藏时不排（交回 `visibilitychange`，
+   * 那里会把退避重置）。隐藏期间 interval 也不该白烧，这是同一条口径。
+   */
+  function armIdleRetry(): void {
+    if (idleFetchPending === '' || activeRunKey.value !== '' || idleRetryTimer !== null) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    const delay = idleRetryDelayMs;
+    idleRetryDelayMs = Math.min(delay * 2, IDLE_RETRY_MAX_MS);
+    idleRetryTimer = setTimeout(() => {
+      idleRetryTimer = null;
+      if (idleFetchPending === '' || activeRunKey.value !== '') return;
+      void poll();
+    }, delay);
+  }
+
   function abortInFlight(): void {
     if (controller !== null) {
       controller.abort();
@@ -522,7 +563,9 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
       if (idleFetchPending !== '' && runId === idleFetchPending) {
         idleFetchedFor = runId;
         idleFetchPending = '';
-        idleRetryBudget = idleRetryBudgetMax;
+        // H1：采纳到了 ⇒ 退避回到起点、待定的重试定时器拆掉（不再多发）。
+        clearIdleRetry();
+        idleRetryDelayMs = IDLE_RETRY_MIN_MS;
       }
     } catch (e) {
       if (own.signal.aborted || isAbortError(e)) return; // 主动打断不是故障（纪律 4）
@@ -537,18 +580,9 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
         repoll = false;
         void poll();
       }
-      // G1：单飞释放之后是补发空闲那一发的**第一个正当时机**（上面那发若因 `inFlight`/abort/旧页/故障
-      // 被吃掉，待办仍在）。隐藏时不排（交回可见性事件，否则一直隐藏就是微任务风暴）；预算兜住极端情况。
-      if (idleFetchPending !== '' && !idleRetryQueued && idleRetryBudget > 0
-        && activeRunKey.value === ''
-        && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
-        idleRetryQueued = true;
-        idleRetryBudget -= 1;
-        void Promise.resolve().then(() => {
-          idleRetryQueued = false;
-          if (idleFetchPending !== '' && activeRunKey.value === '') void poll();
-        });
-      }
+      // H1：上面那一发若因 `inFlight` / abort / 旧页 / 故障被吃掉，待办仍在 ⇒ 排一次退避重试。
+      // 这就是「服务恢复后自己就好」的唯一驱动源（父空闲时没有轮询 timer 可拦）。
+      armIdleRetry();
     }
   }
 
@@ -574,6 +608,10 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   /** 拆掉一切（纪律 3 的落点；也是纪律 4 的共用收尾）。 */
   function stop(): void {
     clearTimers();
+    // H1：空闲补拉的退避定时器也一起拆（不泄漏）。这不破坏空闲重试：`stop()` 只由 `shouldPoll`
+    // 落假与作用域销毁触发，而那时待办要么刚挂上（首发走 `pumpIdleFetch` 的微任务，在途请求的
+    // `finally` 在 watch 之后才跑 ⇒ 重试在那之后才排），要么已由 `reset()` 清空。
+    clearIdleRetry();
     abortInFlight();
   }
 
@@ -592,8 +630,9 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     // 切回来」这一路上 `shouldPoll` 为假、标记又说「拉过了」⇒ 一发都不发，徽标与停子入口就此消失。
     idleFetchPending = '';
     idleFetchedFor = '';
-    idleRetryQueued = false;
-    idleRetryBudget = idleRetryBudgetMax;
+    // H1：重试的定时器与退避也一起清（否则换会话后旧退避还挂在表上）。
+    clearIdleRetry();
+    idleRetryDelayMs = IDLE_RETRY_MIN_MS;
     abortInFlight();
   }
 
@@ -682,7 +721,12 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     }
     // G1：空闲态不轮询，但隐藏期间被挡掉的那一发仍挂着**待办** ⇒ 恢复可见就是它的正当补发时机
     //（上一版这里只看 `shouldPoll` ⇒ 空闲态永远不补，那一发的机会就被隐藏吞掉了）。
-    if (idleFetchPending !== '' && activeRunKey.value === '') void poll();
+    if (idleFetchPending !== '' && activeRunKey.value === '') {
+      // H1：恢复可见 ⇒ 退避重置并**立刻**试一次（隐藏期间的等待不该继续累加到退避里）。
+      clearIdleRetry();
+      idleRetryDelayMs = IDLE_RETRY_MIN_MS;
+      void poll();
+    }
   };
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
 
