@@ -1460,6 +1460,12 @@ function buildWorkerEnv(runStart, baseEnv = process.env) {
  * argv 形状由 `child_process.fork` 决定：`file = options.execPath`、`args = [...options.execArgv, modulePath]`
  * ⇒ `execArgv` 末尾必须是 node 可执行路径，setpriv 最终 exec 的是 `node <workerPath>`。
  * IPC 通道靠 env 里的 `NODE_CHANNEL_FD` 加继承的 fd 传递（setpriv 不关 fd）⇒ 通道仍通。
+ * 本机实测（dev 分支形状，`node` 直接跑一份读 `/proc/self/status` 并 `process.send` 的子脚本）：
+ * 子侧 `CapInh/CapPrm/CapEff/CapAmb` 全为 `0000000000000000`、IPC 消息正常收到。副作用一个：
+ * fork 还会在 `execArgv` 之后再追加一次 `modulePath` ⇒ 子的 `process.argv` 是
+ * `[node, workerPath, workerPath]`（多一个重复参数）。本站无害——`worker.js` 不读 `process.argv`
+ * （全仓只有 `agentd.js` 的 direct-run 守卫与 `lib/run-data.js` 自己的 helper 子进程读），
+ * 但改这里时别只拆一半：拆掉 `execArgv` 末尾的 `workerPath` 就得同时改单测的 argv 判据。
  *
  * 本机开发（`currentUid === workerUid`：开发机上直跑 agentd，既没 root 也没 erix-worker 用户）：
  * 省掉 `--reuid/--regid/--init-groups`（非 root 下 setpriv 换身份会失败，且那本来就是无操作），
