@@ -32,7 +32,7 @@ import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20 M1
 import { CANCELLED_INPUT_ENGINE_EXCLUSION } from './transcript-store.js';
 // issue #500：恢复行三个端点复用 store 层的同一套 SQL + 幂等判据（**不在这里重写一份**）：
 // 写路径 / 读路径 / 清盘各只有一处实现，否则会出现「store 适配器幂等、端点不幂等」这种单侧可观测的行为。
-import { createRecoveryRowStore } from './transcript-store.js';
+import { createRecoveryRowStore, appendUserInputTurn } from './transcript-store.js';
 import { partialOutputs } from './run-partial-buffer.js'; // issue #502 D-4：stream 档正文的进程内缓冲
 import { enqueueMaterializeChange } from './outbox.js';
 import { attachLoopWatch, sleepCancellable } from './loop-timing.js'; // issue #520
@@ -2906,6 +2906,15 @@ export function startReaperLoop(pool, {
 const SUBAGENT_CHILD_RUN_ID_RE = /^sub-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const UUID_TEXT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/**
+ * ticket 的 `run.project` 快照（与 claim 同源：cwd 是权威，`project` 只是旧 agentd 的过渡字段）。
+ * 子会话的 cwd 逐字继承父，所以上面那套取法在这里直接复用（不另写一份，否则两边会漂）。
+ */
+function subagentProjectOf(cwd) {
+  const text = typeof cwd === 'string' ? cwd : '';
+  return { name: text !== '' ? text.replace(/^~\/projects\//, '') : '', root_path: text };
+}
+
 function requireUuid(value, field) {
   const v = typeof value === 'string' ? value.trim().toLowerCase() : '';
   if (!UUID_TEXT_RE.test(v)) {
@@ -2915,7 +2924,66 @@ function requireUuid(value, field) {
 }
 
 /**
+ * issue #1300：**每父 run 的累计子数上限**（容量兜底闸）。
+ *
+ * 为什么是 32：worker 侧 `delegate` 的并发闸（`maxConcurrent`）今天是个位数，而引擎在一次 run 里
+ * 可以反复派生；32 是「一次 run 里合理用 delegate」的量级再留一段余量。超过它意味着有人在写
+ * 「循环无脑 delegate」，此时让父 run 当场收到一条 409，比让库里长出几百个孤儿子会话、再靠
+ * reaper 一个个把租约收敛成 `failed` 便宜得多。
+ *
+ * ⚠ **准入的主战场在 agentd**（M1 T5：只有它知道本机还剩几个 worker 槽位），portal 这一道只是
+ * 策略兜底——防「agentd 没闸」或「有人手搓 HTTP」。所以它是 409 `child_capacity_full`
+ * 且 `retryable:false`：**不是 429**——`runner/agentd.js` 的 `internalRequest` 把 429 与 5xx 一样
+ * 判可重试，而 `subagentSessionRequest` 用的 `withRetry` 默认 `maxRetries: Infinity`，
+ * 一个 429 会让 agentd 无限退避地缠着一个「今天就再也不给额度」的判定。
+ */
+export const SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32;
+
+/**
+ * 子 ticket 组装（issue #1300）：**复用** `assembleTicket`，只在它产物上补两个键。
+ *
+ * 为什么要 portal 现拼而不是让 agentd 复制父的 ticket：子的 `message_id`/`resume`/`attempt`/
+ * `attachments`/`max_rounds`/`model`/`lease_until` 每一样都得是**子自己的**——复制父的那份会全错
+ * （例如 `resume=true` 会让子的引擎去 resume 父的账本）。本函数不重新发明形状：
+ * `attempts: 1` 让 `assembleTicket` 自己算出 `resume:false`；`message` 用子那一条 user 消息行
+ * （`attachments: []` ⇒ ticket 的 `attachments` 恒 `[]`）；`run.max_rounds` 恒 `null`
+ * （子的轮数上限走容器默认，`host_max_rounds` 是父那次发送的预算，不该传给子）；
+ * `review_only` 继承父（子的读写边界必须和父一致，否则只读审查 run 的子会拿到写权限）。
+ * 补的两个键：`session_kind:'subagent'`（agentd 由此知道这是子，别再走主 run 那套续租/收敛）
+ * 与 `lease_until`（与响应顶层同值，方便 agentd 只看 ticket 一处）。
+ */
+function assembleSubagentTicket({
+  queueId, claimToken, leaseUntil, run, project, message, reviewOnly, user, baseDomain,
+}) {
+  const ticket = assembleTicket({
+    queueId,
+    claimToken,
+    leaseUntil,
+    run: { ...run, max_rounds: null, review_only: reviewOnly === true ? true : null },
+    project,
+    message,
+    attempts: 1, // 子不经 `tryClaim` ⇒ 没有 re-claim：attempt 恒 1 ⇒ `resume` 恒 false
+    gitIdentity: user,
+    baseDomain,
+  });
+  return { ...ticket, session_kind: 'subagent', lease_until: ticket.lease_expires_at };
+}
+
+/**
  * 建子会话 + 子 run + 已认领的队列行，并回三元组（worker 拿它去 `makeStore(子会话 id, …)`）。
+ *
+ * issue #1300（M1 子 run 改由 agentd 另起 worker 执行）：带 `task` 的请求为「新模式」——
+ * portal 额外做四件事（**不带 `task` 的旧 agentd 请求，响应形状逐字不变**）：
+ *   ① 把 `task` 写成子会话的**首条用户消息 + transcript 输入行**（照 `sessions.js#postMessage` 那套：
+ *      `messages` 行 `role='user'` 只当锚点、正文真相由 `appendUserInputTurn` 落在 `transcript_rounds`，
+ *      dedupKey `<子会话 id>:input:<messageId>`）——否则 `GET /api/sessions/:id` 读出来是空的，
+ *      而 claim 同源的那条取文路也永远命不中；
+ *   ② 回**完整子 ticket**（`assembleSubagentTicket`，子自己的 message_id/attempt/租约/model）；
+ *   ③ `runs.model` 在 INSERT 里写定（子不走 `tryClaim`，否则 model 永远是 NULL）；
+ *   ④ 容量兜底（每父 run 累计子数 + 按父 run 的 advisory lock，防「先数再插」超发）。
+ * 幂等补三条：同 `child_run_id` 异 `task` ⇒ 409 `idempotency_conflict`；重放不重写消息也不重算容量；
+ * 子已终态的重放 ⇒ 409 `subagent_session_finished`（**不回空 `claim_token`**：runner 会因空 token 判
+ * `subagent_session_malformed`，而它的真实语义是「这个子已经跑完了」）。
  *
  * 幂等判据是 `child_run_id`，而保证来自**身份模型**不是「先查再插」的竞态：子会话主键就是
  * `sub-<uuid>` 剥掉前缀的那个 uuid，所以重入必然撞主键 ⇒ `ON CONFLICT DO NOTHING` + 回读既有那一套。
@@ -2935,7 +3003,9 @@ function requireUuid(value, field) {
  *
  * @returns {Promise<{session_id: string, run_id: string, claim_token: string, lease_until: any, replayed: boolean}>}
  */
-export async function createSubagentSession(pool, { container, user, body = {}, claimToken, log = console } = {}) {
+export async function createSubagentSession(pool, {
+  container, user, body = {}, claimToken, log = console, baseDomain,
+} = {}) {
   // `body = {}` 只兜 `undefined`：客户端发 JSON 字面量 `null` 是合法体，`readJsonBody` 原样解析出
   // `null` ⇒ 直接取属性会 TypeError ⇒ 500。空体与「字段缺失」同义，一律走 400 `validation_failed`。
   const src = body ?? {};
@@ -2950,6 +3020,25 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
     });
   }
   const childSessionId = childMatch[1];
+
+  // issue #1300：`task` 的**键在不在**就是新旧模式的开关——不是「缺失 ⇒ 400」，因为旧 agentd
+  // （#1288 那版）只会发旧三件套，而它的响应形状必须逐字不变（部署序：portal 先上、FDE 镜像后上）。
+  // 所以：**键缺失 ⇒ 旧模式**（不要求 task、不写消息、不回 ticket）；**键在 ⇒ 新模式**，
+  // 此时 `task` 必得是一句非空话（空串/纯空白/非字符串 ⇒ 400 `validation_failed`，`details.field='task'`，
+  // 与 `sessions.js#postMessage` 对 `content` 的口径一致：「一句都没说」不是「说了一句空话」）。
+  // ⚠ 不取 `attachments` / `cwd`：附件是本平台给「人发的那句话」的元数据，子没有附件；
+  //   子的 cwd 逐字继承父（见下面的继承源）。
+  const ticketMode = Object.prototype.hasOwnProperty.call(src, 'task');
+  let taskText = null;
+  if (ticketMode) {
+    taskText = typeof src.task === 'string' ? src.task : '';
+    if (taskText.trim() === '') {
+      throw new InternalError(400, 'validation_failed', 'task 必填且不得为空白（子会话的首条用户消息就是它）', {
+        details: { field: 'task' },
+        en: 'task is required and must not be blank (it becomes the child session\'s first user message)',
+      });
+    }
+  }
 
   const parentRun = await fetchRun(pool, parentRunId, user.id);
   if (parentRun.session_id !== parentSessionId) {
@@ -3008,6 +3097,47 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
   let committed = false;
   try {
     await client.query('BEGIN');
+    // issue #1300 容量兜底的一半：**按父 run 的 advisory lock**。本事务里「数子」与「插子」之间
+    // 需要一把串行锁，否则两个并发请求都数到 31、都插 ⇒ 上限被穿透。键取父 run id：
+    // 额度本来就是「每父 run」的，锁与额度同维度才不多造争用（不同父的子互不阻塞）。
+    // 手法照仓里既有用法（`llm.js:1658` / `admin.js`：`pg_advisory_xact_lock(hashtext($1))`，
+    // 事务级，COMMIT/ROLLBACK 自释）。它与上面那段「不取显式行锁」不矛盾：advisory lock
+    // 不在 `runs`/`run_queue`/`chat_sessions` 的行锁偏序里，与 reaper/stopSession/finishRun 互不认识。
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`subagent-capacity:${parentRunId}`]);
+    // issue #1300：事务内复核父 run——① 租约持有者必须是**本容器**（之前只按 user 查：
+    // 同一 FDE 的旧容器实例重建后拿旧 token 来派子，会把子挂到一个已经不存在的 owner 上）；
+    // ② 父 run 必须还在 `queued`/`running`（`cancelling` 意味着用户已按了停止，此时生的子没人收敛；
+    // 终态则由下面的 INSERT 谓词与 `assertClaimToken` 挡，这里不靠它们、直接给一个说得出原因的 409）。
+    // 只读、不加行锁（与上面同一口径）。
+    const parentGate = await client.query(
+      `SELECT r.status, q.owner_container_id,
+              (r.run_state->>'host_review_only')::boolean AS review_only
+         FROM runs r JOIN run_queue q ON q.run_id = r.id
+        WHERE r.id = $1`,
+      [parentRunId],
+    );
+    const gate = parentGate.rows?.[0];
+    if (!gate) {
+      // 父 run 没有队列行（手工改过数据）：没有租约行就没有「本容器的租约」可验，拒。
+      throw new InternalError(409, 'lease_lost', '父 run 没有队列行（无租约可验），不能派生子 run', {
+        details: { parent_run_id: parentRunId },
+        en: 'the parent run has no queue row to validate the lease against',
+      });
+    }
+    if (gate.owner_container_id !== container?.id) {
+      throw new InternalError(409, 'parent_container_mismatch', '父 run 的租约不在本容器上', {
+        details: { parent_run_id: parentRunId, owner_container_id: gate.owner_container_id ?? null },
+        en: 'the parent run lease is held by a different container',
+      });
+    }
+    if (gate.status !== 'queued' && gate.status !== 'running') {
+      throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${gate.status}）`, {
+        details: { parent_run_id: parentRunId, status: gate.status },
+        en: `the parent run is no longer spawnable (status=${gate.status})`,
+      });
+    }
+    // 子的 `review_only` 继承父（父 ticket 的同一语义：只读审查 run 的子也不得拿到写权限）。
+    const parentReviewOnly = gate.review_only === true;
     // 父租约 = 子会话 INSERT 的谓词（见上面那段注释）：一条语句、同一个快照，无锁。
     const inserted = await client.query(
       `INSERT INTO chat_sessions (id, user_id, project_id, cwd, title, kind, parent_session_id, parent_run_id)
@@ -3051,14 +3181,28 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
         });
       }
       const existing = await client.query(
-        `SELECT r.id AS run_id, q.claim_token, q.lease_until
+        `SELECT r.id AS run_id, r.status AS run_status, r.model, q.id AS queue_id,
+                q.claim_token, q.lease_until,
+                (SELECT split_part(t.dedup_key, ':input:', 2)
+                   FROM transcript_rounds t
+                  WHERE t.transcript_key = r.session_id AND t.dedup_key LIKE $2
+                  ORDER BY t.round, t.append_seq
+                  LIMIT 1) AS task_message_id
            FROM runs r JOIN run_queue q ON q.run_id = r.id
           WHERE r.session_id = $1
           ORDER BY q.created_at
           LIMIT 1`,
-        [childSessionId],
+        [childSessionId, `${childSessionId}:input:%`],
       );
       const row = existing.rows?.[0];
+      // 幂等判据①（**事务内**读，与上面同一个快照）：取子会话已存的那句 task，走的是 claim 取
+      // ticket.task 的同一条取文路（`fetchInputTextByMessageId` ⇒ `<子会话>:input:<messageId>` 点查）。
+      let storedTask = null;
+      if (ticketMode && row?.task_message_id) {
+        storedTask = await fetchInputTextByMessageId(client, {
+          sessionId: childSessionId, messageId: row.task_message_id,
+        });
+      }
       await client.query('COMMIT');
       committed = true;
       if (!row) {
@@ -3070,34 +3214,176 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
           en: 'subagent session exists without a run row; cannot replay idempotently',
         });
       }
+      if (ticketMode) {
+        // 幂等判据①：同一个 `child_run_id` 换了句 `task` ⇒ 调用方记错了自己说过什么。
+        // 不能默默返回旧的那句：引擎拿到的是旧 task，而调用方以为新 task 在跑。
+        if (storedTask !== taskText) {
+          throw new InternalError(409, 'idempotency_conflict',
+            '同 child_run_id 的 task 与首次不一致（重放不改写已落的任务）', {
+            details: {
+              session_id: childSessionId,
+              run_id: row.run_id,
+              reason: row.task_message_id == null ? 'task_anchor_missing'
+                : storedTask == null ? 'task_unreadable' : 'task_mismatch',
+              stored_length: storedTask?.length ?? 0,
+              requested_length: taskText.length,
+            },
+            en: 'the task sent for this child_run_id differs from the one already stored (a replay never rewrites the task)',
+          });
+        }
+        // 幂等判据③：子已终态 ⇒ **不回空 `claim_token`**。终态会释放租约（`claim_token` 被清），
+        // 而 `runner/agentd.js` 对 `claim_token` 不是非空字符串的响应直接判
+        // `subagent_session_malformed`——拿一个错误码当答案。它的真实语义是「这个子已经跑完了」，
+        // 所以这里给一条说得出原因的 409（`retryable:false`，4xx 在 agentd 那侧不重试），
+        // 终态正文由 T5 的子终态上行路径带（本单不负责）。
+        if (row.run_status === 'finished' || row.run_status === 'failed') {
+          throw new InternalError(409, 'subagent_session_finished',
+            `子 run 已终态（${row.run_status}），不能重发身份`, {
+            retryable: false,
+            details: { session_id: childSessionId, run_id: row.run_id, status: row.run_status },
+            en: `the child run already reached a terminal state (${row.run_status})`,
+          });
+        }
+      }
       log?.log?.(`[internal] subagent session replayed: session=${childSessionId} run=${row.run_id} parent_run=${parentRunId}`);
-      return { session_id: childSessionId, run_id: row.run_id, claim_token: row.claim_token, lease_until: row.lease_until, replayed: true };
+      // 幂等判据②：重放分支到此为止——**不重写消息、不重算容量**（上面已在撞主键后直接进本分支，
+      // 不跑数子那一条 SQL），只把既有那一套原样回出去。
+      const replayedResponse = {
+        session_id: childSessionId,
+        run_id: row.run_id,
+        claim_token: row.claim_token,
+        lease_until: row.lease_until,
+        replayed: true,
+      };
+      if (!ticketMode) return replayedResponse;
+      return {
+        ...replayedResponse,
+        ticket: assembleSubagentTicket({
+          queueId: row.queue_id ?? null,
+          claimToken: row.claim_token,
+          leaseUntil: row.lease_until,
+          run: {
+            id: row.run_id, session_id: childSessionId,
+            model: row.model ?? null, cwd: ps.cwd ?? null,
+          },
+          project: subagentProjectOf(ps.cwd),
+          message: { id: row.task_message_id ?? null, content: taskText, attachments: [] },
+          reviewOnly: parentReviewOnly,
+          user,
+          baseDomain,
+        }),
+      };
+    }
+
+    // issue #1300 容量兜底另一半：**新**子才占额度（重放已在上面 return，不重算容量）。
+    // 本事务已持上面那把 advisory lock ⇒ 「先数再插」不会被并发穿透。
+    // 口径：数的是**已提交的子会话行**（含刚插进去的这条 ⇒ 判「> 上限」而不是「>=」）。
+    const counted = await client.query(
+      `SELECT COUNT(*)::int AS children FROM chat_sessions WHERE parent_run_id = $1`,
+      [parentRunId],
+    );
+    const children = Number(counted.rows?.[0]?.children ?? 0);
+    if (children > SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN) {
+      // 抛出 ⇒ 外层 ROLLBACK ⇒ 刚才那条子会话行也不会落库（不留下一个永远不会被跑的壳）。
+      throw new InternalError(409, 'child_capacity_full',
+        `父 run 的累计子数已达上限 ${SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN}`,
+        {
+          // ⚠ 不得是 429：agentd 把 429 与 5xx 同列判可重试，而 `withRetry` 默认无限次。
+          retryable: false,
+          details: {
+            parent_run_id: parentRunId,
+            limit: SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN,
+            children,
+          },
+          en: `this parent run has reached its subagent limit (${SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN})`,
+        });
     }
 
     const runId = crypto.randomUUID();
     const childClaimToken = crypto.randomBytes(24).toString('base64url');
-    await client.query(
-      `INSERT INTO runs (id, session_id, status, trigger_kind, started_at)
-       VALUES ($1, $2, 'running', 'subagent', now())`,
-      [runId, childSessionId],
+    // 新模式：先把 task 落成子会话的首条用户消息（顺序照 `sessions.js#postMessage`：
+    // seq 分配 → 锚点行 → transcript 输入行 → run → 把消息行挂到 run 上）。
+    // seq 走 `allocSeq`（与 run_events 共用 `chat_sessions.last_seq` 分配器，不自己 +1）。
+    // `content` 与 postMessage 同口径：`messages` 只是锚点，正文真相在 transcript
+    // （`getSession` 的投影把 `<子会话>:input:<messageId>` 行精确映射到这个锚点）。
+    let childMessageId = null;
+    if (ticketMode) {
+      const seq = await allocSeq(client, childSessionId);
+      const messageRow = await client.query(
+        `INSERT INTO messages (session_id, seq, role, content, attachments)
+         VALUES ($1, $2, 'user', '', $3)
+         RETURNING id, seq, role, content, attachments, created_at`,
+        [childSessionId, seq, JSON.stringify([])],
+      );
+      childMessageId = messageRow.rows?.[0]?.id ?? null;
+      // dedupKey 的生成（`<key>:input:<messageId>`）、round 推导与幂等判据全部交给引擎
+      // （`appendUserInputTurn` 是全站唯一入口，与 postMessage 同一个）。
+      // 错误口径与 postMessage 一致：**不得把 400 升格成 500**。
+      try {
+        await appendUserInputTurn(client, { key: childSessionId, text: taskText, messageId: childMessageId });
+      } catch (err) {
+        if (err instanceof TypeError || err?.code === 'transcript_record_too_large') {
+          throw new InternalError(400, 'validation_failed', `task 无法写入子会话账本：${String(err?.message ?? err)}`, {
+            details: { field: 'task' },
+            en: `the task cannot be written into the child session ledger: ${String(err?.message ?? err)}`,
+          });
+        }
+        throw err;
+      }
+    }
+    // `runs.model` 在 INSERT 里写定：子**不走 `tryClaim`**（队列行生下来就是 claimed），
+    // 而 claim 那条 `UPDATE runs SET model = …` 对子永远不会发生 ⇒ 不写就是永久 NULL。
+    // 取法与 claim 同源（`fdeActiveBindingModelNameSql` = 会话属主 active FDE 绑定的主模型名）。
+    const runRow = await client.query(
+      `INSERT INTO runs (id, session_id, status, trigger_kind, started_at, model)
+       SELECT $1, $2, 'running', 'subagent', now(), ${fdeActiveBindingModelNameSql('$3')}
+       RETURNING id, model`,
+      [runId, childSessionId, ps.user_id],
     );
+    if (ticketMode && childMessageId !== null) {
+      // 消息行挂到子 run 上（与 postMessage 同一手法）：读侧要拿它做助手气泡的 run 归属。
+      await client.query(`UPDATE messages SET run_id = $2 WHERE id = $1`, [childMessageId, runId]);
+    }
     const queued = await client.query(
       `INSERT INTO run_queue (run_id, container_id, owner_container_id, claim_token, status,
                               attempts, max_attempts, claimed_at, lease_until)
        VALUES ($1, $2, $2, $3, 'claimed', 1, 1, now(), now() + interval '${LEASE_SECONDS} seconds')
-       RETURNING claim_token, lease_until`,
+       RETURNING id, claim_token, lease_until`,
       [runId, container.id, childClaimToken],
     );
     await client.query('COMMIT');
     committed = true;
     const issued = queued.rows?.[0];
     log?.log?.(`[internal] subagent session created: session=${childSessionId} run=${runId} parent_run=${parentRunId} container=${container.id}`);
-    return {
+    const issuedToken = issued?.claim_token ?? childClaimToken;
+    const issuedLease = issued?.lease_until ?? null;
+    const createdResponse = {
       session_id: childSessionId,
       run_id: runId,
-      claim_token: issued?.claim_token ?? childClaimToken,
-      lease_until: issued?.lease_until ?? null,
+      claim_token: issuedToken,
+      lease_until: issuedLease,
       replayed: false,
+    };
+    if (!ticketMode) return createdResponse; // 旧 agentd：响应形状逐字不变
+    return {
+      ...createdResponse,
+      ticket: assembleSubagentTicket({
+        queueId: issued?.id ?? null,
+        claimToken: issuedToken,
+        leaseUntil: issuedLease,
+        run: {
+          id: runId,
+          session_id: childSessionId,
+          // 以库里的值为准（RETURNING 那列）：绑定在事务中途被人换了也不骗调用方。
+          model: runRow.rows?.[0]?.model ?? null,
+          cwd: ps.cwd ?? null,
+        },
+        project: subagentProjectOf(ps.cwd),
+        message: { id: childMessageId, content: taskText, attachments: [] },
+        reviewOnly: parentReviewOnly,
+        user,
+        baseDomain,
+      }),
     };
   } catch (err) {
     if (!committed) {

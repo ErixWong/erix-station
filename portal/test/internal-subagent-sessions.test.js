@@ -8,7 +8,7 @@
 // 事务语句序列与按语句分流，硬套反而看不清）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSubagentSession, heartbeat, InternalError } from '../src/internal.js';
+import { createSubagentSession, heartbeat, InternalError, SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN } from '../src/internal.js';
 import { seedClaimable } from './fake-internal-pool.js';
 
 const USER = '11111111-1111-4111-8111-111111111111';
@@ -44,12 +44,20 @@ class Pool {
     }
     this.insertedRuns = [];
     this.insertedQueue = [];
+    // issue #1300：子的消息锚点行 / transcript 行 / seq 起点 / 子 model（= 假池给的「会话属主绑定出的模型名」）
+    this.insertedMessages = [];
+    this.transcript = [];
+    this.lastSeq = 0;
+    this.childModel = 'claude-sonnet-4';
     this.txLog = [];
     this.sqlLog = [];
   }
 
   async query(sql, params = []) {
     this.sqlLog.push(sql.replace(/\s+/g, ' ').trim());
+    // issue #1300 起新加的处理器用**空白归一后**的文本分流（多行 SQL 拆断了字面量，
+    // 拿原文 `includes` 会隔行失效）；既有处理器仍按原文匹配（不动它们）。
+    const q = sql.replace(/\s+/g, ' ').trim();
     // ① `fetchRun`：父 run + 属主（internal.js 的既有辅助，判据在它自己的测试里）
     if (sql.includes('FROM runs r') && sql.includes('JOIN chat_sessions s ON s.id = r.session_id')
       && sql.includes('WHERE r.id = $1')) {
@@ -92,32 +100,116 @@ class Pool {
       });
       return { rows: [{ id: params[0] }] };
     }
-    // ⑤ 重入回读：子会话已有 run/queue ⇒ 回同一个 claim_token
-    if (sql.includes('SELECT r.id AS run_id, q.claim_token, q.lease_until')) {
+    // ⑤ 重入回读：子会话已有 run/queue ⇒ 回同一个 claim_token。
+    // issue #1300：这一条现在还要带 run 状态（幂等判据③）、model（进 ticket）与 task 锚点
+    // （幂等判据①），故不能再用「逐字拼在一行」的旧特征串——改成按表名 + 谓词分流。
+    if (q.includes('FROM runs r JOIN run_queue q ON q.run_id = r.id') && q.includes('WHERE r.session_id = $1')) {
       const rows = this.insertedRuns
         .filter((r) => r.session_id === params[0])
         .map((r) => {
-          const q = this.insertedQueue.find((x) => x.run_id === r.id);
-          return q ? { run_id: r.id, claim_token: q.claim_token, lease_until: q.lease_until } : null;
+          const queue = this.insertedQueue.find((x) => x.run_id === r.id);
+          if (!queue) return null;
+          const input = this.transcript.find((t) => t.transcript_key === params[0]
+            && String(t.dedup_key).includes(':input:'));
+          return {
+            run_id: r.id,
+            run_status: r.status ?? 'running',
+            model: r.model ?? null,
+            queue_id: queue.id ?? 'queue-row-1',
+            claim_token: queue.claim_token,
+            lease_until: queue.lease_until,
+            task_message_id: input ? String(input.dedup_key).split(':input:')[1] : null,
+          };
         })
         .filter(Boolean);
       return { rows };
     }
     // ⑥ 子 run
-    if (sql.includes('INSERT INTO runs (id, session_id, status, trigger_kind, started_at)')) {
-      const row = { id: params[0], session_id: params[1], status: 'running', trigger_kind: 'subagent' };
+    if (q.includes('INSERT INTO runs (id, session_id, status, trigger_kind, started_at, model)')) {
+      const row = {
+        id: params[0], session_id: params[1], status: 'running', trigger_kind: 'subagent',
+        // 假池不跑 `fde_active_binding_model_name_sql` 那个子查询，按测试给的值回（RETURNING 那列）。
+        model: this.childModel ?? null,
+      };
       this.insertedRuns.push(row);
-      return { rows: [], rowCount: 1 };
+      return { rows: [{ id: row.id, model: row.model }], rowCount: 1 };
     }
     // ⑦ 已认领的子队列行（SQL 里是 `$1, $2, $2, $3` ⇒ 只有 3 个参：run_id / container_id / claim_token）
-    if (sql.includes('INSERT INTO run_queue (run_id, container_id, owner_container_id')) {
+    if (q.includes('INSERT INTO run_queue (run_id, container_id, owner_container_id')) {
       const row = {
         run_id: params[0], container_id: params[1], owner_container_id: params[1],
         claim_token: params[2], status: 'claimed', attempts: 1, max_attempts: 1,
         lease_until: new Date(Date.parse('2026-01-01T00:01:30Z')),
       };
       this.insertedQueue.push(row);
-      return { rows: [{ claim_token: params[2], lease_until: row.lease_until }] };
+      return { rows: [{ id: `queue-of-${params[0]}`, claim_token: params[2], lease_until: row.lease_until }] };
+    }
+    // ⑧ issue #1300：容量兜底的 advisory lock（按父 run）
+    if (q.includes('pg_advisory_xact_lock(hashtext($1))')) return { rows: [{ pg_advisory_xact_lock: null }] };
+    // ⑨ issue #1300：事务内的父 run 复核（父 run JOIN 父队列行：owner_container_id / status / review_only）
+    if (q.includes('FROM runs r JOIN run_queue q ON q.run_id = r.id') && q.includes('WHERE r.id = $1')) {
+      const run = this.runs.find((x) => x.id === params[0]);
+      const lease = this.leases.find((x) => x.run_id === params[0]);
+      if (!run || !lease) return { rows: [] };
+      return {
+        rows: [{
+          status: run.status,
+          owner_container_id: lease.owner_container_id ?? CONTAINER,
+          review_only: run.review_only ?? null,
+        }],
+      };
+    }
+    // ⑩ issue #1300：数子（口径 = 已提交的子会话行；本假池按登记的归属行算，含刚插的那条）
+    if (q.includes('COUNT(*)::int AS children FROM chat_sessions WHERE parent_run_id = $1')) {
+      const children = [...this.childRows.values()].filter((r) => r.parent_run_id === params[0]).length;
+      return { rows: [{ children }] };
+    }
+    // ⑪ issue #1300：seq 分配器（`seq.js#allocSeq`）
+    if (q.includes('UPDATE chat_sessions SET last_seq = last_seq + 1')) {
+      this.lastSeq = Number(this.lastSeq ?? 0) + 1;
+      return { rows: [{ last_seq: this.lastSeq }] };
+    }
+    // ⑫ issue #1300：子的首条用户消息锚点行（`content` 恒空串，正文真相在 transcript）
+    if (q.includes('INSERT INTO messages (session_id, seq, role, content, attachments)')) {
+      const row = {
+        id: `msg-of-${params[0]}`, session_id: params[0], seq: params[1], role: 'user',
+        content: '', attachments: JSON.parse(params[2]), run_id: null, created_at: new Date(),
+      };
+      this.insertedMessages.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (q.includes('UPDATE messages SET run_id = $2 WHERE id = $1')) {
+      const row = this.insertedMessages.find((m) => m.id === params[0]);
+      if (row) row.run_id = params[1];
+      return { rows: [], rowCount: row ? 1 : 0 };
+    }
+    // ⑬ issue #1300：`appendUserInputTurn` 的三根探针 + 落盘（与 `transcript-store.js` 同一套 SQL）
+    if (q.includes('SELECT record FROM transcript_rounds WHERE transcript_key = $1 AND dedup_key = $2')) {
+      const row = this.transcript.find((t) => t.transcript_key === params[0] && t.dedup_key === params[1]);
+      return { rows: row ? [{ record: row.record }] : [] };
+    }
+    if (q.includes('SELECT MAX(round) AS max_round FROM transcript_rounds')) {
+      const rounds = this.transcript.filter((t) => t.transcript_key === params[0]).map((t) => t.round);
+      return { rows: [{ max_round: rounds.length > 0 ? Math.max(...rounds) : null }] };
+    }
+    if (q.includes('SELECT round, dedup_key, record FROM transcript_rounds')) {
+      return {
+        rows: this.transcript.filter((t) => t.transcript_key === params[0])
+          .map((t) => ({ round: t.round, dedup_key: t.dedup_key, record: t.record })),
+      };
+    }
+    // `fetchInputTextByMessageId` 的点查（带 `folded` 列，与上面那根幂等探针分得开）
+    if (q.includes('SELECT round, dedup_key, record, folded, created_at FROM transcript_rounds')) {
+      const row = this.transcript.find((t) => t.transcript_key === params[0] && t.dedup_key === params[1]);
+      return { rows: row ? [{ round: row.round, dedup_key: row.dedup_key, record: row.record, folded: false, created_at: new Date() }] : [] };
+    }
+    if (q.includes('INSERT INTO transcript_rounds')) {
+      const record = JSON.parse(params[3]);
+      const row = {
+        transcript_key: params[0], dedup_key: params[1], round: params[2], record,
+      };
+      this.transcript.push(row);
+      return { rows: [{ id: this.transcript.length }], rowCount: 1 };
     }
     throw new Error(`假池未登记的语句：${sql.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
   }
@@ -437,4 +529,218 @@ test('T7 #1299 父会话 kind≠main ⇒ 409 subagent_session_conflict，不开�
   assert.ok(err.en, '英文面齐（#803 E 片口径）');
   assert.deepEqual(pool.txLog, [], '继承源读到时当场拒 ⇒ 不得开事务（开事务在继承源之后）');
   assert.equal(pool.insertedRuns.length, 0, '不得插子 run');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1300（M1 portal 侧）：`task` 落库 + 完整子 ticket + 容量兜底 + 幂等补三条
+//
+// 模式开关是「`task` 这个键在不在」：旧 agentd（#1288 那版）只发旧三件套，它的响应形状必须逐字
+// 不变；新 agentd 带上 `task`，portal 才写消息、才回 ticket。下面每个判据都能被撤掉对应修复翻红。
+// ---------------------------------------------------------------------------
+
+const TASK = '把 portal/src/internal.js 里的租约逻辑读一遍，列出可复用的辅助函数';
+
+/** 新模式调用：与 `call` 同一套夹具，只是带上 `task`。 */
+const callTask = (pool, over = {}) => call(pool, {
+  body: { parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN, child_run_id: CHILD_RUN, task: TASK },
+  ...over,
+});
+
+test('N1 新模式：task 落成子的首条用户消息（锚点行 + transcript 输入行，同事务）', async () => {
+  const pool = basePool();
+  const res = await callTask(pool);
+
+  assert.equal(res.replayed, false);
+  assert.equal(pool.insertedMessages.length, 1, '子的会话有一条 user 锚点行（否则 GET /api/sessions/:id 读出来是空的）');
+  const anchor = pool.insertedMessages[0];
+  assert.equal(anchor.session_id, CHILD_UUID, '锚点行落在子会话上，不是父会话');
+  assert.equal(anchor.role, 'user');
+  assert.equal(anchor.content, '', '锚点行只当锚点：正文真相在 transcript（与 postMessage 同口径，不双写）');
+  assert.deepEqual(anchor.attachments, [], '子没有附件');
+  assert.equal(anchor.seq, 1, 'seq 走 allocSeq（last_seq +1），从 1 起');
+  assert.equal(anchor.run_id, res.run_id, '锚点行挂到子 run 上（读侧要拿它做 run 归属）');
+
+  assert.equal(pool.transcript.length, 1, 'transcript 输入行写了（claim 取 task 文本读的就是它）');
+  const input = pool.transcript[0];
+  assert.equal(input.transcript_key, CHILD_UUID, 'transcript key = 子会话 id');
+  assert.equal(input.dedup_key, `${CHILD_UUID}:input:${anchor.id}`,
+    'dedupKey 形如 <子会话 id>:input:<messageId>（fetchInputTextByMessageId / getSession 投影都按这个键映射）');
+  assert.equal(input.record.messages[0].role, 'user');
+  assert.equal(input.record.messages[0].content[0].text, TASK, 'task 正文逐字进了输入行');
+
+  // 顺序：task 的写发生在同一个事务里（不是「先提交会话再补消息」那种半途形状）
+  assert.deepEqual(pool.txLog, ['BEGIN', 'COMMIT']);
+  const sqlOf = (needle) => pool.sqlLog.findIndex((s) => s.includes(needle));
+  assert.ok(sqlOf('INSERT INTO messages') > sqlOf('BEGIN'), '消息行在事务内');
+  assert.ok(sqlOf('INSERT INTO transcript_rounds') > sqlOf('INSERT INTO messages'), '先锚点再输入行（postMessage 的顺序）');
+  assert.ok(sqlOf('INSERT INTO transcript_rounds') < sqlOf('INSERT INTO run_queue'), '输入行在入队之前（同一父类红线）');
+});
+
+test('N2 新模式：回完整子 ticket（子自己的 message_id / resume=false / attachments=[] / model 非空 / session_kind）', async () => {
+  const pool = basePool();
+  const res = await callTask(pool);
+  const t = res.ticket;
+
+  assert.ok(t && typeof t === 'object', 'ticket 在场（M1 的子 worker 靠它起 worker，不能让 agentd 复制父的）');
+  assert.equal(t.session_kind, 'subagent', 'agentd 由此区分子，不再走主 run 那套续租/收敛');
+  assert.ok(t.lease_until, 'ticket 里带租约（与顶层同值，agentd 只看一处）');
+  assert.equal(t.claim_token, res.claim_token, 'ticket 的 token = 子自己的，不是父的');
+  assert.notEqual(t.claim_token, PARENT_CLAIM);
+  assert.equal(t.run.id, res.run_id, 'run.id 是子的');
+  assert.equal(t.run.session_id, CHILD_UUID, 'run.session_id 是子的');
+  assert.equal(t.run.message_id, pool.insertedMessages[0].id, 'message_id 是子那条消息（不是父的）');
+  assert.equal(t.run.attempt, 1, '子不经 tryClaim ⇒ attempt 恒 1');
+  assert.equal(t.run.resume, false, 'resume=false：子的引擎不许去 resume 父的账本');
+  assert.deepEqual(t.run.attachments, [], 'attachments 恒空数组（子没有附件，也不能继承父那句的附件）');
+  assert.equal(t.run.max_rounds, null, 'max_rounds 不继承（host_max_rounds 是父那次发送的预算）');
+  assert.equal(t.run.model, pool.childModel, 'runs.model 非空：子不走 claim，不写就是永久 NULL');
+  assert.equal(t.run.task, TASK, 'ticket.task = 请求里的 task（与落库的输入行同源）');
+  assert.equal(t.run.cwd, '~/projects/demo', 'cwd 继承父会话（子不接 cwd 入参）');
+  assert.deepEqual(t.run.project, { name: 'demo', root_path: '~/projects/demo' }, 'project 快照与 claim 同源');
+  assert.ok(t.queue_id, 'queue_id = 子那条队列行的 id');
+
+  // ticket 与 claim 给主 run 的形状同形（键集合一致，只多 session_kind/lease_until）
+  for (const key of ['queue_id', 'claim_token', 'lease_expires_at', 'run']) {
+    assert.ok(key in t, `ticket 顶层键 ${key} 必须在场（与 claim 同形）`);
+  }
+  for (const key of ['id', 'session_id', 'attempt', 'cwd', 'project', 'task', 'message_id', 'model',
+    'max_rounds', 'review_only', 'resume', 'attachments']) {
+    assert.ok(key in t.run, `ticket.run.${key} 必须在场`);
+  }
+});
+
+test('N2b 新模式：review_only 继承父（父是只读审查 run ⇒ 子也是；否则恒 null）', async () => {
+  const reviewing = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running', review_only: true }],
+  });
+  assert.equal((await callTask(reviewing)).ticket.run.review_only, true,
+    '只读审查 run 的子不得拿到写权限');
+
+  const normal = basePool();
+  assert.equal((await callTask(normal)).ticket.run.review_only, null,
+    '父没声明 ⇒ null（与 assembleTicket 的 `=== true ? true : null` 口径一致）');
+});
+
+test('N3 向后兼容：只带旧三件套 ⇒ 响应形状逐字不变、不写消息、不回 ticket', async () => {
+  const pool = basePool();
+  const res = await call(pool);
+  assert.deepEqual(Object.keys(res), ['session_id', 'run_id', 'claim_token', 'lease_until', 'replayed'],
+    '旧 agentd 的响应键集合一字不加（部署序：portal 先上，旧镜像还在跑）');
+  assert.equal('ticket' in res, false);
+  assert.equal(pool.insertedMessages.length, 0, '旧模式不写消息（子的输入还在引擎名册里）');
+  assert.equal(pool.transcript.length, 0);
+
+  const again = await call(pool);
+  assert.equal(again.replayed, true);
+  assert.deepEqual(Object.keys(again), ['session_id', 'run_id', 'claim_token', 'lease_until', 'replayed'],
+    '旧模式的重放同样不带 ticket');
+});
+
+test('N4 task 形状：空串 / 纯空白 / 非字符串 ⇒ 400 validation_failed（field=task），且不开事务', async () => {
+  for (const bad of ['', '   ', '\n\t', null, 42, {}, []]) {
+    const pool = basePool();
+    await expectError(callTask(pool, {
+      body: { parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN, child_run_id: CHILD_RUN, task: bad },
+    }), { status: 400, code: 'validation_failed', field: 'task' });
+    assert.deepEqual(pool.txLog, [], '400 发生在开事务之前（不留下一个没有消息的子会话壳）');
+    assert.equal(pool.insertedRuns.length, 0);
+  }
+});
+
+test('N5 事务内的父复核：父在 cancelling ⇒ 409；父租约不在本容器 ⇒ 409（都发生在 BEGIN 之后）', async () => {
+  const cancelling = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'cancelling' }],
+  });
+  const e1 = await expectError(callTask(cancelling), { status: 409, code: 'parent_run_not_active' });
+  assert.deepEqual(e1.details, { parent_run_id: PARENT_RUN, status: 'cancelling' });
+  assert.deepEqual(cancelling.txLog, ['BEGIN', 'ROLLBACK'], '复核在事务内（快照与建行一致），失败即回滚');
+  assert.equal(cancelling.insertedRuns.length, 0);
+  assert.equal(cancelling.childSessions.has(CHILD_UUID), false,
+    '父状态复核在写任何行之前（不靠子会话 INSERT 的 EXISTS，它只看租约）');
+
+  const otherContainer = basePool({
+    leases: [{ run_id: PARENT_RUN, claim_token: PARENT_CLAIM, status: 'claimed', owner_container_id: '99999999-9999-4999-8999-999999999999' }],
+  });
+  const e2 = await expectError(callTask(otherContainer), { status: 409, code: 'parent_container_mismatch' });
+  assert.equal(e2.details.owner_container_id, '99999999-9999-4999-8999-999999999999',
+    '答案要指名是谁持着租约：这是容器重建后旧实例拿旧 token 来派生的那一格');
+  assert.equal(otherContainer.insertedRuns.length, 0);
+
+  const noQueue = basePool({ leases: [] });
+  await expectError(callTask(noQueue), { status: 409, code: 'lease_lost' });
+});
+
+test('N6 幂等①：同 child_run_id 异 task ⇒ 409 idempotency_conflict，且不重写消息', async () => {
+  const pool = basePool();
+  const first = await callTask(pool);
+  const messagesAfterFirst = pool.insertedMessages.length;
+  const transcriptAfterFirst = pool.transcript.length;
+
+  const err = await expectError(callTask(pool, {
+    body: { parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN, child_run_id: CHILD_RUN, task: '换个任务：只读 README' },
+  }), { status: 409, code: 'idempotency_conflict' });
+  assert.equal(err.details.reason, 'task_mismatch');
+  assert.equal(err.details.session_id, CHILD_UUID);
+
+  assert.equal(pool.insertedMessages.length, messagesAfterFirst, '重放不改写已落的任务（不新增锚点行）');
+  assert.equal(pool.transcript.length, transcriptAfterFirst, '也不新增 transcript 行');
+  assert.equal(pool.insertedMessages[0].id, first.ticket.run.message_id, '首句仍是第一次那句的锚点');
+
+  // 同 task 的重放仍走成功路径，并带上 ticket
+  const again = await callTask(pool);
+  assert.equal(again.replayed, true);
+  assert.equal(again.ticket.run.message_id, first.ticket.run.message_id, '重放的 ticket 指向同一条消息');
+});
+
+test('N7 容量兜底：累计子数越界 ⇒ 409 child_capacity_full（retryable:false，不是 429），且整笔回滚', async () => {
+  const existing = Array.from({ length: SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN }, (_, i) => ({
+    id: `${i.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`,
+    kind: 'subagent', user_id: USER, parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN,
+  }));
+  assert.equal(existing.length, 32, '上限常量就是 32（改它要同时改这条判据）');
+  const pool = basePool({ childRows: existing });
+  const err = await expectError(callTask(pool), { status: 409, code: 'child_capacity_full' });
+  assert.equal(err.retryable, false, '409 且不可重试：429 会被 agentd 判可重试而无限退避');
+  assert.deepEqual(err.details, { parent_run_id: PARENT_RUN, limit: 32, children: 33 });
+  assert.deepEqual(pool.txLog, ['BEGIN', 'ROLLBACK'], '额度不够 ⇒ 刚插的子会话行也回滚（不留永不运行的壳）');
+  assert.equal(pool.insertedRuns.length, 0);
+  assert.equal(pool.insertedMessages.length, 0);
+});
+
+test('N8 幂等③：子已终态的重放 ⇒ 409 subagent_session_finished（不回空 claim_token）', async () => {
+  const pool = basePool();
+  await callTask(pool);
+  // 模拟终态：run 进 finished，队列行的 claim_token 被释放（这正是旧代码回空 token 的那一格）
+  pool.insertedRuns[0].status = 'finished';
+  pool.insertedQueue[0].claim_token = null;
+
+  const err = await expectError(callTask(pool), { status: 409, code: 'subagent_session_finished' });
+  assert.equal(err.retryable, false);
+  assert.deepEqual(err.details, { session_id: CHILD_UUID, run_id: pool.insertedRuns[0].id, status: 'finished' });
+  assert.equal(pool.insertedRuns.length, 1, '不另发一个 run');
+
+  // 旧模式（无 task）仍照旧回那一套（形状逐字不变，即使 token 已被释放）
+  const legacy = await call(pool);
+  assert.deepEqual(Object.keys(legacy), ['session_id', 'run_id', 'claim_token', 'lease_until', 'replayed']);
+  assert.equal(legacy.claim_token, null, '旧模式的既有行为不在本单改（旧 agentd 不消费 ticket）');
+});
+
+test('N9 幂等②：重放不重算容量、不重写消息（数子那条 SQL 只跑一次）', async () => {
+  const pool = basePool();
+  await callTask(pool);
+  const countSql = (p) => p.sqlLog.filter((s) => s.includes('COUNT(*)::int AS children')).length;
+  assert.equal(countSql(pool), 1, '新建时数一次子');
+  await callTask(pool);
+  assert.equal(countSql(pool), 1, '重放不再数（撞主键后直接进重放分支）');
+  assert.equal(pool.insertedMessages.length, 1, '重放不再写消息');
+});
+
+test('N10 新模式也把 runs.model 写进 INSERT（与 claim 同源的那段派生 SQL）', async () => {
+  const pool = basePool();
+  await callTask(pool);
+  const runSql = pool.sqlLog.find((s) => s.includes('INSERT INTO runs'));
+  assert.match(runSql, /INSERT INTO runs \(id, session_id, status, trigger_kind, started_at, model\)/,
+    'model 在 INSERT 的列里（子不走 tryClaim，没有别的写入点）');
+  assert.match(runSql, /FROM fde_llm_bindings b/, '取法与 claim 同源（fdeActiveBindingModelNameSql，不另写一份）');
+  assert.equal(pool.insertedRuns[0].model, pool.childModel);
 });

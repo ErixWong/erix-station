@@ -7571,7 +7571,8 @@ async function handleInternal(req, res, ctx, url) {
     requireJson(req);
     const body = await readJsonBody(req);
     const result = await internal.createSubagentSession(ctx.pool, {
-      container, user, body, claimToken: claimTokenHeader(req), log: ctx.log,
+      // issue #1300：`baseDomain` 与 claim 同源（子 ticket 的 `git_identity.email` 靠它拼）。
+      container, user, body, claimToken: claimTokenHeader(req), log: ctx.log, baseDomain: ctx.config.baseDomain,
     });
     return sendJson(res, 200, result);
   }
