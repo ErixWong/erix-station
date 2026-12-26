@@ -748,6 +748,87 @@ test('Z1：requestSubagentTicket 回 409 lease_lost ⇒ 父走租约丢失收敛
   } finally { state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
 });
 
+// #1314 W1：abortRun 的 abortSignaled/dropped 拆分——预先只置了 dropped（未走 abortRun）的父，
+// 后续 ticket 的 lease_lost 不能再被 `if (ctx.dropped) return` 吞成 no-op。
+test('W1：父预 dropped（dropReason 未设）后 ticket 回 409 lease_lost ⇒ abort 仍执行（发 ABORT、补 dropReason、级联停子）', async () => {
+  const parent = parentCtx();
+  const pw = captureWorker();
+  parent.worker = pw.worker; parent.workerPid = null; parent.projectDir = os.tmpdir();
+  parent.dropped = true; // 模拟 MCP / STORE_REQUEST lease-lost 先置 dropped（但未走 abortRun）
+  state.runs.set(PARENT_RUN, parent);
+  const child = childInFlight(parent); // 前台子入 state.runs + foregroundChildren
+  const cw = captureWorker(); child.worker = cw.worker; child.workerPid = null;
+  try {
+    await subagentRunRequest(parent, { req_id: 42, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => { throw new InternalError(409, 'lease_lost', 'stolen', false); } });
+    assert.ok(pw.sent.find((m) => m.type === MSG.ABORT && m.run_id === PARENT_RUN), 'W1：父 worker 收到 ABORT（撤 abortSignaled 拆分→abortRun 被 dropped 短路→无 ABORT⇒红）');
+    assert.equal(parent.dropReason, 'lease_lost', 'W1：pre-dropped 但 dropReason 未设 ⇒ abortRun 补 lease_lost');
+    assert.equal(child.dropped, true, 'W1：前台子被级联停');
+    assert.ok(cw.sent.find((m) => m.type === MSG.ABORT && m.run_id === CHILD_DB_RUN), 'W1：子 worker 收到 ABORT');
+    assert.equal(state.reservedSubagents, 0, 'W1：预留归零');
+  } finally { state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
+});
+
+// #1314 W2：父状态类 409 的停止策略——不能把 409 一概当租约丢失。
+test('W2：ticket 回 parent_container_mismatch ⇒ 回包 code 正确 + ABORT 到父 + dropReason=lease_lost', async () => {
+  const parent = parentCtx();
+  const pw = captureWorker();
+  parent.worker = pw.worker; parent.workerPid = null; parent.projectDir = os.tmpdir();
+  state.runs.set(PARENT_RUN, parent);
+  try {
+    await subagentRunRequest(parent, { req_id: 43, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => { throw new InternalError(409, 'parent_container_mismatch', 'not my container', false); } });
+    const resp = pw.sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE && m.req_id === 43);
+    assert.ok(resp && resp.ok === false && resp.error.code === 'parent_container_mismatch', 'W2：回包 code=parent_container_mismatch');
+    assert.ok(pw.sent.find((m) => m.type === MSG.ABORT && m.run_id === PARENT_RUN), 'W2：父被中止（发 ABORT）');
+    assert.equal(parent.dropReason, 'lease_lost', 'W2：container_mismatch 同归 lease_lost');
+    assert.equal(state.reservedSubagents, 0);
+  } finally { state.runs.delete(PARENT_RUN); }
+});
+
+test('W2：ticket 回 parent_run_not_active ⇒ 回包 code 正确 + ABORT + dropReason=parent_run_not_active，且 onWorkerExit 走 reportTerminalAfterDrop（PUT 一次 aborted）', async () => {
+  const parent = parentCtx();
+  const pw = captureWorker();
+  parent.worker = pw.worker; parent.workerPid = null; parent.projectDir = os.tmpdir();
+  state.runs.set(PARENT_RUN, parent);
+  try {
+    await subagentRunRequest(parent, { req_id: 44, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => { throw new InternalError(409, 'parent_run_not_active', 'cancelling', false); } });
+    const resp = pw.sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE && m.req_id === 44);
+    assert.ok(resp && resp.ok === false && resp.error.code === 'parent_run_not_active', 'W2：回包 code=parent_run_not_active');
+    assert.ok(pw.sent.find((m) => m.type === MSG.ABORT && m.run_id === PARENT_RUN), 'W2：父被中止');
+    assert.equal(parent.dropReason, 'parent_run_not_active', 'W2：dropReason=parent_run_not_active');
+    assert.equal(state.reservedSubagents, 0, 'W2：预留归零');
+    // 现在 worker 消失 ⇒ onWorkerExit 走 dropped 分支；parent_run_not_active 已被纳入 reportTerminalAfterDrop 触发条件。
+    parent.worker = null; parent.workerPid = null; parent.finishing = false;
+    const http = stubFetch((r) => ({ status: 200, data: {} }));
+    try {
+      onWorkerExit(parent, 1, null);
+      await new Promise((r) => setTimeout(r, 30)); // 等 track 的 reportTerminalAfterDrop 完成
+      const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
+      assert.ok(put, 'W2：onWorkerExit 对 parent_run_not_active 补报终态（PUT /state）');
+      assert.equal(put.body.state, 'finished', 'W2：补报为 finished/aborted');
+      assert.equal(put.body.termination.reason, 'aborted');
+    } finally { http.restore(); }
+  } finally { state.runs.delete(PARENT_RUN); }
+});
+
+test('W2：ticket 回 child_capacity_full ⇒ 只回包、父仍不 dropped、无 ABORT', async () => {
+  const parent = parentCtx();
+  const pw = captureWorker();
+  parent.worker = pw.worker; parent.workerPid = null; parent.projectDir = os.tmpdir();
+  state.runs.set(PARENT_RUN, parent);
+  try {
+    await subagentRunRequest(parent, { req_id: 45, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => { throw new InternalError(409, 'child_capacity_full', 'full', false); } });
+    const resp = pw.sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE && m.req_id === 45);
+    assert.ok(resp && resp.ok === false && resp.error.code === 'child_capacity_full', 'W2：回包 code=child_capacity_full');
+    assert.notEqual(parent.dropped, true, 'W2：其它 409 不动父 ctx（不 dropped）');
+    assert.ok(!pw.sent.find((m) => m.type === MSG.ABORT), 'W2：无 ABORT（不中止父）');
+    assert.equal(state.reservedSubagents, 0);
+  } finally { state.runs.delete(PARENT_RUN); }
+});
+
 // 兜底：确保测试没把子/父留在 state.runs 里影响其它文件（同文件内各自 finally 已清）。
 test('L99 收尾：state.runs 不含本文件用过的 run', () => {
   assert.equal(state.runs.has(CHILD_DB_RUN), false);

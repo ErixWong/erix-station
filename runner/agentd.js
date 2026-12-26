@@ -145,6 +145,7 @@ function makeRunCtx(runId) {
     finishing: false,
     // 已被租约/停止裁决，丢弃后续写
     dropped: false,
+    abortSignaled: false, // #1314 W1：中止副作用是否已执行（与 dropped 拆开，防 lease-lost 先置 dropped 把后续 abortRun 吞成 no-op）
     // issue #1301（M1）：子 run 是**独立 worker 进程**。以下字段仅在子 ctx 上有值：
     // sessionKind（'subagent' 或 null）、parentRunId（父 DB runId）、parentWorker（回包目标）、
     // parentReqId（父 SUBAGENT_RUN_REQUEST 的 req_id）、childKey（引擎 sub-<uuid>，账本镜像文件名）、
@@ -830,18 +831,24 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
     try {
       ticket = await requestSubagentTicket(parentCtx, { child_run_id: childKey, task, deadlineMs }, deps);
     } catch (err) {
-      // #1314 Z1：requestSubagentTicket 用的是**父**的 claim token ⇒ portal 对 token 不符/租约过期回
-      //   409 lease_lost（见 internal-subagent-sessions）。这是父自己的租约已失，必须走既有租约丢失收敛
-      //   （同 applyHeartbeatLeaseLost：abortRun(ctx,'lease_lost') + dropped）——否则只回一个错误、父继续跑、白占容量。
-      //   顺序：先在 worker 仍 connected 时回父（abortRun 会发 ABORT + 宽限后 SIGKILL，回包要赶在它之前），
-      //   再置 dropped/dropReason 并 abortRun（级联停前台子）。reservedSubagents 由外层 finally 归零。
-      if (err instanceof InternalError && err.code === 'lease_lost') {
-        replyFail('lease_lost', String(err?.message ?? err), false);
-        // ⚠ 必须让 `abortRun` 自己置 `dropped`/`dropReason`：它开头就是 `if (ctx.dropped) return`——
-        //   先手写 `parentCtx.dropped = true` 再调它会让整段 abort 变成 no-op（不发 ABORT、不杀 worker、
-        //   不级联停前台子），父 worker 照样继续跑。
+      // #1314 Z1/W2：requestSubagentTicket 用**父**的 claim token ⇒ portal 对父侧状态回 409。不能把
+      //   所有 409 一律当租约丢失，也不该一律只回包：
+      //   ① lease_lost / parent_container_mismatch（父租约不在本容器）⇒ 同租约丢失：回父 + abortRun（父不再跑）。
+      //   ② parent_run_not_active（父已不在可派生态 = cancelling/terminal）⇒ 父不该继续跑：回父 + abortRun
+      //      （reason=parent_run_not_active，onWorkerExit 据此走 reportTerminalAfterDrop 立即收敛）。
+      //   ③ 其它 409（child_capacity_full / idempotency_conflict / validation_failed / subagent_session_finished
+      //      / network_error 等）⇒ 只回包，不动父 ctx（不 dropped、不 abort）。
+      const pcode = err instanceof InternalError ? err.code : undefined;
+      if (pcode === 'lease_lost' || pcode === 'parent_container_mismatch') {
+        replyFail(pcode, String(err?.message ?? err), false);
+        // abortRun 自己会置 dropped/dropReason（W1 后不再被预先 dropped 短路）；container_mismatch 同归 lease_lost。
         abortRun(parentCtx, 'lease_lost');
         parentCtx.dropReason ??= 'lease_lost';
+        return;
+      }
+      if (pcode === 'parent_run_not_active') {
+        replyFail('parent_run_not_active', String(err?.message ?? err), false);
+        abortRun(parentCtx, 'parent_run_not_active');
         return;
       }
       return replyFail(err?.code ?? 'internal', String(err?.message ?? err), err instanceof InternalError ? err.retryable : false);
@@ -1675,9 +1682,14 @@ function cascadeAbortForegroundChildren(ctx, reason) {
 }
 
 function abortRun(ctx, reason) {
-  if (ctx.dropped) return;
-  ctx.dropped = true;
-  ctx.dropReason = reason; // 方案②（issue #25）：onWorkerExit 按原因决定是否补报终态
+  // #1314 W1：「已裁决丢弃（dropped）」与「中止副作用已执行」拆成两个幂等位——MCP/STORE_REQUEST/events 409
+  //   等 lease-lost 路径只置 dropped=true 不调 abortRun；若它们先于 ticket 的 lease_lost，旧版
+  //   `if (ctx.dropped) return` 会把本次 abortRun 吞成 no-op（不发 ABORT、不杀 worker、不级联停子）。
+  //   改用 abortSignaled 幂等：重复调仍只执行一次副作用；先 dropped 后 abortRun 现在也会真中止 worker。
+  if (ctx.abortSignaled) return;
+  ctx.abortSignaled = true;
+  if (!ctx.dropped) { ctx.dropped = true; ctx.dropReason = reason; } // 方案②（issue #25）：onWorkerExit 按原因决定是否补报终态
+  else if (ctx.dropReason == null) { ctx.dropReason = reason; } // 已被别处置 dropped 但未写原因：补上
   if (ctx.worker && ctx.worker.connected) {
     sendIpc(ctx.worker, { type: MSG.ABORT, run_id: ctx.runId, reason });
     // 5s 宽限后 SIGKILL（§2.4）；M2：按进程组杀，防孑遗子进程
@@ -2033,7 +2045,7 @@ function onWorkerExit(ctx, code, signal) {
     // 方案②（issue #25 第 4 项）：stop 场景租约仍在我方 → 显式上报终态，省掉 90s 租约 reaper
     // 兑底等待（「停止」体验立竿见影）。lease_lost 场景租约已易主，写必 409 → 仅清理；
     // revoked 场景 token 已吊销，U2 必 401 → 也不补报（issue #22 评审 F3，终态由 portal 收敛）。
-    if (ctx.dropReason === 'stop_request' || ctx.dropReason === 'stop_heartbeat') {
+    if (ctx.dropReason === 'stop_request' || ctx.dropReason === 'stop_heartbeat' || ctx.dropReason === 'parent_run_not_active') {
       // #1314 B4：若 onWorkerFinished 已在途中（finishing=true，正 drainEvents/U2，带真实 usage）⇒
       // 零 usage 的补报会抢先锁终态、把真实 usage 挤成 run_terminal 丢弃。这里什么都不做，
       // 产物捕获/终态/清场全交给 onWorkerFinished（它自己会 cleanupRun）。
