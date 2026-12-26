@@ -1713,6 +1713,11 @@ async function startRun(msg) {
           // grep `replay:` 零命中），而 `:1781` 的判据是 `=== "safe"` ⇒ **未标注也算非 safe**，
           // 5 个文件工具挂起时同样不重放（写文件是幂等的，少跑一次比多跑一次安全，模型可自行重试）。
           // 口径钉在 runner/test/replay-policy.test.js。
+          // ⇒ **不重放不补文**：引擎合成的那条 interrupted 正文是上游硬编码的（`orchestrator.js:5707-5745`），
+          //   本站改不到；而子可能在另一个 worker 里已经改了半个仓库。所以「先 `git status` 核对」这句
+          //   仍在本仓一侧：`runner/lib/delegation.js#INTERRUPTED_CHILD_HINT`（工具定义描述 + 子被
+          //   abort/timeout 的结局文本两处注入同一个常量）。改口径只改那一个常量，判据：
+          //   `runner/test/delegate-interrupted-hint.test.js`。
           replayPolicy: 'per-tool-declaration',
           // issue #1177 ②：引擎控制文案的语言（`config.run.controlTextLanguage`，值域 `"auto"|"zh"|"en"`，
           //   非法值构造函数直接 `TypeError`：`orchestrator.js:2349-2350`）。三元展开 ⇒ 没设 locale 时

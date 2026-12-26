@@ -16,7 +16,7 @@ import {
   createStationDelegation, mergeUsage, normalizeChildTermination, terminationReasonOf,
   createLivenessThrottle, isProcessAlive, CHILD_SYSTEM_PROMPT, DELEGATE_REASON_NORMALIZATIONS,
   CHILD_ROUNDS_UNBOUNDED, STATION_OK_BUT_ENGINE_FAILED, withLedgerMirror,
-  DEFAULT_CHILD_DEADLINE_MS,
+  DEFAULT_CHILD_DEADLINE_MS, INTERRUPTED_CHILD_HINT, withInterruptedChildHint,
 } from '../lib/delegation.js';
 import {
   isDelegateEnabled, parseDelegateMax, parseDelegateChildTimeoutMs,
@@ -137,13 +137,55 @@ test('R5 父取消优先：父 signal 已 abort ⇒ aborted（即便 submitRunRe
   });
   const out = await del.runChild({ runId: 'sub-1', task: 'x' });
   assert.equal(out.termination, 'aborted');
-  assert.equal(out.text, '');
+  // issue #1302 T7.2：这里以前是 `''`。父被停时子可能在另一个 worker 里已经改了半个仓库，
+  // 空串 = 什口不说；现在给的是与工具描述同一份的核对提示（收紧，不是放松）。
+  assert.equal(out.text, INTERRUPTED_CHILD_HINT, 'aborted 的结局文本必须带「先 `git status` 核对」提示');
+  assert.match(out.text, /git status/);
 });
 
 test('R5b request.signal abort 也算父取消 ⇒ aborted', async () => {
   const { del } = mk({ handler: async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); } });
   const out = await del.runChild({ runId: 'sub-1', task: 'x', signal: AbortSignal.abort() });
   assert.equal(out.termination, 'aborted');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1302 T7.2：中断后的「先 `git status` 核对」提示（两处注入同一个常量）
+// ---------------------------------------------------------------------------
+
+test('#1302 T7.2 子被 abort/timeout ⇒ 结局文本带核对提示；子自己报错（failed）不追加', async () => {
+  const timeout = await mk({ handler: async () => { throw Object.assign(new Error('ipc timeout'), { code: 'ipc_timeout' }); } })
+    .del.runChild({ runId: 'sub-t', task: 'x' });
+  assert.equal(timeout.termination, 'timeout');
+  assert.equal(timeout.text, INTERRUPTED_CHILD_HINT, 'timeout 同样「现场不明」⇒ 同样要提醒');
+
+  const failed = await mk({ handler: async () => { throw new Error('child exploded'); } })
+    .del.runChild({ runId: 'sub-f', task: 'x' });
+  assert.equal(failed.termination, 'failed');
+  assert.equal(failed.text, '', 'failed 不是「现场不明」：拿错误信息就能判，不得插一句无关提醒');
+});
+
+test('#1302 T7.2 工具描述也带同一份提示（resume 时「要不要重发」就发生在模型读到它的那一刻）', () => {
+  const { del } = mk();
+  assert.ok(del.definition.description.includes(INTERRUPTED_CHILD_HINT),
+    '描述里必须有提示：引擎合成的 interrupted 正文是上游硬编码的，本站只能在这里补');
+  assert.match(del.definition.description, /git status/);
+  // 不得因为追加提示而破掉 #1299 的两项收口（background 参数与旧描述里那句）
+  assert.ok(!('background' in (del.definition.inputSchema.properties ?? {})));
+  assert.ok(!del.definition.description.includes('run (optionally in background)'));
+});
+
+test('#1302 T7.2 提示幂等：重建定义不得在模型上下文里累第二遍', () => {
+  const once = withInterruptedChildHint('Run a subtask.');
+  assert.equal(withInterruptedChildHint(once), once);
+  assert.equal(withInterruptedChildHint(''), INTERRUPTED_CHILD_HINT);
+  assert.equal(withInterruptedChildHint(undefined), INTERRUPTED_CHILD_HINT);
+  assert.ok(once.startsWith('Run a subtask.'), '已有描述不得被改写，只能追加');
+});
+
+test('#1302 T7.2 两处口径同源：worker.js 的 replayPolicy 注释段指名同一个常量（防漂）', () => {
+  assert.match(WORKER_SRC, /INTERRUPTED_CHILD_HINT/,
+    'worker.js 里那段「不重放」的口径注释必须指向 `delegation.js#INTERRUPTED_CHILD_HINT`，否则将来改文案只改一处');
 });
 
 test('R6 有界超时：ipc_timeout（无父取消）⇒ timeout', async () => {
