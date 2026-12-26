@@ -253,7 +253,10 @@ export function createStationDelegation(o = {}) {
     const budgetMs = requestedBudget === null ? childDeadlineMs : Math.min(requestedBudget, childDeadlineMs);
     // issue #1301 item 4/5/8：signal 串父 abort + 库给的 signal + 宿主超时（worker 侧的兜底超时；
     // 权威 deadline 在 agentd 侧计时，这里的 timeout 只是 agentd 本身卡死时的兵）。可中止 ⇒ 停父不杀错。
-    const timeoutSignal = AbortSignal.timeout(budgetMs);
+    // #1314 B3：本地兵超时取 budget + 30s（与 worker submitRunRequest 的 timeoutMs 同口径），
+    // 让 **agentd 侧权威 deadline**（从 spawn 后起算，更晚）的回包先到；本信号只是 agentd 卡死时的兵。
+    // 父取消（request.signal / parentSignal）仍立即 abort，不受这 30s 影响。
+    const timeoutSignal = AbortSignal.timeout(budgetMs + 30_000);
     const signal = combineSignals([request.signal, parentSignal, timeoutSignal]);
     const parentAborted = () => request.signal?.aborted === true || parentSignal?.aborted === true;
     const startedAt = clock();

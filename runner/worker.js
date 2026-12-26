@@ -175,7 +175,7 @@ let runStart = null;
 // ---------------------------------------------------------------------------
 // IPC 基础
 // ---------------------------------------------------------------------------
-const pendingStore = new Map(); // req_id -> {resolve, reject}
+export const pendingStore = new Map(); // req_id -> {resolve, reject}（#1314 B1：导出供单测断言无残留）
 
 process.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
@@ -251,8 +251,13 @@ export function ipcRequest(type, payload, opts) {
     const reqId = nextReqId();
     // issue #1301 item 4/8：远程子 run 的 IPC 请求必须**可中止、有界超时**（signal 来自库：
     // 停父 / 子取消 / 宿主超时要能打断这条等待）。不传 signal/timeoutMs 时行为与旧版一致。
+    let settled = false;
     const settle = (fn) => {
-      if (!pendingStore.has(reqId)) return;
+      // #1314 B1：幂等且**不再依赖 pendingStore 里 key 是否还在**。message handler 会先 `delete(req_id)`
+      // 再调 `p.resolve/reject`（见 `process.on('message')`）；若这里用 `!pendingStore.has(reqId)` 当守卫，
+      // 正常回包路径会被提前 `return` ⇒ promise 永不 settle（store 调用、子回包全挂）。改用一次性布尔。
+      if (settled) return;
+      settled = true;
       pendingStore.delete(reqId);
       if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -1372,7 +1377,7 @@ async function startRun(msg) {
   // 口径：新增任何 `executors(...)` 直调点时都要问一句「review run 会走到吗」。
   // 修法与 note 路由同口径：reviewOnly 时**不构建 sink**（onFoldSummary 不接线 ⇒ 折叠仍产出
   // 替代物、仍进上下文，只是不往会话 notes 写行——审查 run 本来也没有 note 可翻）。
-  const foldNoteSink = !reviewOnly && typeof noteTools.executors === 'function'
+  const foldNoteSink = !reviewOnly && !isSubagent && typeof noteTools.executors === 'function'
     ? createFoldNoteSink({
       noteTools,
       runId,
@@ -1821,7 +1826,7 @@ async function startRun(msg) {
       // context 折叠重建 run state 时回调（宿主契约 §Run state），返回 {text, version, status}
       // 注入 run-state 的 semantic 段；undefined/非函数时引擎按「未提供」跳过（工厂加载失败的
       // 降级路径同样安全：noteTools 回退对象无此字段）。
-      semanticStateProvider: noteTools.semanticStateProvider,
+      semanticStateProvider: isSubagent ? undefined : noteTools.semanticStateProvider,
       /* #392:C-onFoldSummary:start */
       // 折一次 → 写一条注（`lib/fold-notes.js`）。⚠ **这是顶层选项，不是 `config.folding.context` 的
       // 子键**：引擎从 options 里解构它（`orchestrator.js` 的 `onFoldSummary` 形参 +

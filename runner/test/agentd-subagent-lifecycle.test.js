@@ -20,6 +20,7 @@ import { MSG } from '../lib/ipc.js';
 import {
   subagentRunRequest, requestSubagentTicket, replyToParent, makeRunCtx,
   onWorkerMessage, onWorkerExit, onWorkerFinished, failWorkerSpawn, abortRun,
+  startSubagentWorker, failChildRowBestEffort,
   state, InternalError,
 } from '../agentd.js';
 import { ipcRequest } from '../worker.js';
@@ -283,8 +284,11 @@ test('L8 onWorkerFinished（子）：回包与 U2 解耦——即使 U2 失败�
 test('L8b finishRun 对子 ctx 用有界 maxRetries（撤掉修复→无界 ⇒ 本锁红）', () => {
   const src = fs.readFileSync(AGENTD_SRC, 'utf8');
   assert.match(src, /const SUBAGENT_U2_MAX_RETRIES\s*=\s*5;/, '子 U2 上限常量在');
-  assert.match(src, /maxRetries\s*=\s*ctx\.sessionKind === 'subagent'\s*\?\s*SUBAGENT_U2_MAX_RETRIES\s*:\s*Infinity;/,
-    'finishRun 按 sessionKind 分派有界/无限（父口径不变）');
+  assert.match(src, /maxRetries\s*=\s*isSub\s*\?\s*SUBAGENT_U2_MAX_RETRIES\s*:\s*Infinity;/,
+    'finishRun 按 isSub(sessionKind) 分派有界/无限（父口径不变）');
+  // #1314 S1：子的重试判据按 dropReason（不再用 !ctx.dropped，否则 stop/timeout/parent_gone 都先 dropped ⇒ 5xx 只试一次）。
+  assert.match(src, /retryable\s*=\s*isSub\s*\?\s*\(\)\s*=>\s*ctx\.dropReason !== 'lease_lost' && ctx\.dropReason !== 'revoked'/,
+    '子 U2 按 dropReason 判重试（撤掉修复→退回 !ctx.dropped ⇒ 本锁红）');
 });
 
 // ---------------------------------------------------------------------------
@@ -327,6 +331,183 @@ test('L9b worker ipcRequest：timeoutMs 到点 ⇒ reject code=ipc_timeout，且
     process.send = prevSend;
     process.connected = prevConnected;
   }
+});
+
+// ---------------------------------------------------------------------------
+// #1314 复核阻断/应修项行为测（B2–B5 / S1 / S3 / S5）
+// ---------------------------------------------------------------------------
+test('B2 子 cwd fail-closed：父 projectDir 不可解析 ⇒ invalid_cwd（不再拿请求目录当根放行）', async () => {
+  const parent = parentCtx();
+  parent.projectDir = '/nonexistent-erix-1314-parent-dir'; // realpathSync 必抛
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  let reachedTicket = false;
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    await subagentRunRequest(parent, { req_id: 7, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => { reachedTicket = true; return { data: { run: { id: CHILD_DB_RUN }, claim_token: CHILD_TOKEN } }; } });
+    const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error.code, 'invalid_cwd', '父目录解析失败要 fail closed');
+    assert.equal(reachedTicket, false, '越界校验失败不该去申请 ticket');
+    assert.equal(http.calls.length, 0, '越界校验失败不发任何 HTTP');
+  } finally { http.restore(); }
+});
+
+test('B2 父无 projectDir ⇒ invalid_cwd（fail closed）', async () => {
+  const parent = parentCtx();
+  parent.projectDir = null;
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    await subagentRunRequest(parent, { req_id: 7, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() }, { request: async () => ({ data: {} }) });
+    assert.equal(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).error.code, 'invalid_cwd');
+  } finally { http.restore(); }
+});
+
+test('B3 权威 deadline：ticket 晚到、预算起子前已耗尽 ⇒ 不 spawn、终结子行、回 timeout', async () => {
+  const parent = parentCtx();
+  parent.projectDir = os.tmpdir();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  state.runs.set(PARENT_RUN, parent); // 父存活 ⇒ 过 parent_gone，靠 deadline 拦
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    await subagentRunRequest(parent, { req_id: 9, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir(), deadlineMs: 1 }, {
+      request: async () => { await new Promise((r) => setTimeout(r, 25)); return { data: { run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION }, claim_token: CHILD_TOKEN } }; },
+    });
+    assert.equal(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).error.code, 'timeout', 'ticket 晚到、预算耗尽 ⇒ 回 timeout');
+    assert.equal(state.runs.has(CHILD_DB_RUN), false, '不为已放弃的父 spawn 子');
+    const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
+    assert.ok(put, '用子 token 终结 portal 子行');
+    assert.equal(put.body.state, 'failed');
+    assert.equal(put.body.error.code, 'timeout');
+  } finally { http.restore(); state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('B4 停父竞态：finishing 中 dropped ⇒ 不补报零 usage（交 onWorkerFinished 收敛）', async () => {
+  const ctx = makeRunCtx(PARENT_RUN);
+  ctx.claimToken = PARENT_TOKEN; ctx.dropped = true; ctx.dropReason = 'stop_request'; ctx.finishing = true; ctx.worker = null; ctx.workerPid = null;
+  state.runs.set(PARENT_RUN, ctx);
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    onWorkerExit(ctx, 143, null);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path)), undefined, 'finishing=true ⇒ 不发零 usage 补报');
+  } finally { http.restore(); state.runs.delete(PARENT_RUN); }
+});
+
+test('B4 非 finishing 的 stop ⇒ 仍补报，且复用 lastRunFinishedMsg 的真实 usage（不写死 0）', async () => {
+  const ctx = makeRunCtx(PARENT_RUN);
+  ctx.claimToken = PARENT_TOKEN; ctx.dropped = true; ctx.dropReason = 'stop_request'; ctx.finishing = false; ctx.worker = null; ctx.workerPid = null;
+  ctx.lastRunFinishedMsg = { ok: true, termination: { reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 9 }, rounds: 3, final_text: 'hi' };
+  state.runs.set(PARENT_RUN, ctx);
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    onWorkerExit(ctx, 0, null);
+    await new Promise((r) => setTimeout(r, 30));
+    const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
+    assert.ok(put, '非 finishing ⇒ 仍补报终态');
+    assert.equal(put.body.usage.input_tokens, 5, '复用真实 usage，不被零覆盖');
+    assert.equal(put.body.rounds, 3);
+  } finally { http.restore(); state.runs.delete(PARENT_RUN); }
+});
+
+test('B5 failChildRowBestEffort：有 runId+claimToken ⇒ PUT /runs/<id>/state failed；缺 token 不发；lease_lost 不抛', async () => {
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    await failChildRowBestEffort({ runId: CHILD_DB_RUN, claimToken: CHILD_TOKEN }, 'fork_failed', 'boom');
+    const put = http.calls.find((c) => c.method === 'PUT' && new RegExp(CHILD_DB_RUN).test(c.path));
+    assert.ok(put, 'PUT 到子 run 的 /state');
+    assert.equal(put.body.state, 'failed');
+    assert.equal(put.body.error.code, 'fork_failed');
+    assert.equal(put.body.usage.input_tokens, 0);
+    const before = http.calls.length;
+    await failChildRowBestEffort({ runId: CHILD_DB_RUN }, 'x', 'y'); // 缺 claim_token
+    assert.equal(http.calls.length, before, '缺 claim_token 不发 PUT');
+  } finally { http.restore(); }
+});
+
+test('B5 failChildRowBestEffort：lease_lost 409 幂等跳过不抛', async () => {
+  const http = stubFetch(() => ({ status: 409, data: { error: { code: 'lease_lost', message: 'x' } } }));
+  try {
+    await failChildRowBestEffort({ runId: CHILD_DB_RUN, claimToken: CHILD_TOKEN }, 'timeout', 't'); // 不抛即通过
+  } finally { http.restore(); }
+});
+
+test('B5 旧 portal（平铺 run_id/claim_token、无 run.id）⇒ 用子 token 终结子行 + 回 unsupported', async () => {
+  const parent = parentCtx();
+  parent.projectDir = os.tmpdir();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker; state.runs.set(PARENT_RUN, parent);
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    await subagentRunRequest(parent, { req_id: 11, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => ({ data: { run_id: CHILD_DB_RUN, claim_token: CHILD_TOKEN } }) }); // 旧 portal 平铺，无 run
+    assert.equal(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).error.code, 'subagent_session_unsupported');
+    const put = http.calls.find((c) => c.method === 'PUT' && new RegExp(CHILD_DB_RUN).test(c.path));
+    assert.ok(put, '旧 portal 也要用平铺子 token 终结 portal 子行');
+    assert.equal(put.body.state, 'failed');
+    assert.equal(put.body.error.code, 'subagent_session_unsupported');
+  } finally { http.restore(); state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('B5 parent_gone：子行已建 ⇒ 用子 token 终结（PUT failed）+ 回 parent_gone', async () => {
+  const parent = parentCtx();
+  parent.projectDir = os.tmpdir();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker; // 不放进 state.runs ⇒ parentCanReceiveChild false
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    await subagentRunRequest(parent, { req_id: 13, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => ({ data: { run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION }, claim_token: CHILD_TOKEN } }) });
+    assert.equal(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).error.code, 'parent_gone');
+    assert.equal(state.runs.has(CHILD_DB_RUN), false, '不 spawn');
+    assert.ok(http.calls.find((c) => c.method === 'PUT' && new RegExp(CHILD_DB_RUN).test(c.path)), 'parent_gone 终结子行');
+  } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('S1 子 U2 在 5xx（dropReason 非 lease/revoked）会重试（撤 S1→!dropped=false ⇒ 只 1 次）', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  const child = childInFlight(parent);
+  child.worker = { connected: true, send: () => {} }; child.workerPid = 2;
+  child.dropped = true; child.dropReason = 'child_timeout'; // dropped=true：撤 S1 的 `!ctx.dropped` 会使 retryable 恒 false
+  let putCount = 0;
+  const http = stubFetch(({ path }) => {
+    if (/\/state$/.test(path)) { putCount += 1; if (putCount >= 2) child.dropReason = 'lease_lost'; return { status: 503, data: { error: { code: 'http_503', message: 'down' } } }; }
+    return { status: 200, data: {} };
+  });
+  try {
+    await onWorkerFinished(child, { ok: true, termination: { reason: 'end_turn' }, final_text: 'x', usage: { input_tokens: 1, output_tokens: 1 }, rounds: 1 });
+    assert.ok(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE), '仍回父');
+    assert.ok(putCount >= 2, `子 U2 5xx 应重试（实际 ${putCount} 次；撤 S1 ⇒ 只 1 次）`);
+    assert.equal(state.runs.has(CHILD_DB_RUN), false, '最终清场');
+  } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
+});
+
+test('S3 同 child key 不同 req_id ⇒ child_already_running；同 req_id 幂等不回包（均不 spawn）', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  const existing = childInFlight(parent);
+  existing.parentReqId = 5;
+  try {
+    const gotSame = await startSubagentWorker({ run: { id: CHILD_DB_RUN }, claim_token: CHILD_TOKEN }, { parentCtx: parent, childKey: CHILD_KEY, task: 't', cwd: os.tmpdir(), deadlineMs: 1000, reqId: 5 });
+    assert.equal(gotSame, existing, '同 req_id 幂等返回已存在 ctx');
+    assert.equal(sent.filter((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).length, 0, '同 req_id 不回包');
+    const gotDiff = await startSubagentWorker({ run: { id: CHILD_DB_RUN }, claim_token: CHILD_TOKEN }, { parentCtx: parent, childKey: CHILD_KEY, task: 't', cwd: os.tmpdir(), deadlineMs: 1000, reqId: 99 });
+    assert.equal(gotDiff, existing);
+    assert.equal(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).error.code, 'child_already_running', '不同 req_id ⇒ child_already_running');
+  } finally { state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
+});
+
+test('S5 childCapacity 非法值回落 2（源码锁：Number.isSafeInteger 校验）', () => {
+  const src = fs.readFileSync(AGENTD_SRC, 'utf8');
+  assert.match(src, /childCapacity:[\s\S]{0,160}Number\.isSafeInteger\(n\)\s*&&\s*n\s*>=\s*0\s*\?\s*n\s*:\s*2/,
+    'childCapacity 必须校验非负安全整数、非法回落 2（否则 NaN 让容量闸恒放行）');
 });
 
 // 兜底：确保测试没把子/父留在 state.runs 里影响其它文件（同文件内各自 finally 已清）。
