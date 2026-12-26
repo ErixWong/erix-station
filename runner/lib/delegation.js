@@ -583,9 +583,12 @@ export function createStationDelegation(o = {}) {
   });
 
   // issue #1299：给模型的工具定义去掉 `background`（前台是站内唯一路径，后台投递链路未接）；
-  // 克隆后删属性，绝不改引擎对象。
+  // 克隆后删属性，绝不改引擎对象。评审 261226-02：描述里的 "run (optionally in background)" 也要去掉
+  // ——否则模型仍会被诱导去试一个已被拒的参数（每次试都白烧一轮工具调用）。
   const modelFacingDefinition = {
     ...tool.definitions[0],
+    description: String(tool.definitions[0].description ?? '')
+      .replace('run (optionally in background)', 'run'),
     inputSchema: {
       ...tool.definitions[0].inputSchema,
       properties: (() => {

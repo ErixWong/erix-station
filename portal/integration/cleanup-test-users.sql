@@ -89,7 +89,12 @@ DELETE FROM port_allocations WHERE id IN (SELECT id FROM tgt_alloc);
 -- ⇒ 删 runs 之前先把子的 parent_run_id 置空。parent_session_id 不用动：父会话与子会话同属一个
 -- 用户、同在 tgt_sess，会在下面那一条 `DELETE FROM chat_sessions` 里一起删除（自引用外键允许同语句
 -- 一起删）；且子会话有 CHECK `kind='main' OR parent_session_id IS NOT NULL`，置 NULL 反而违反它。
-UPDATE chat_sessions SET parent_run_id = NULL WHERE parent_run_id IN (SELECT id FROM tgt_run);
+-- 评审 261226-02：UPDATE 限在**测试用户**的会话上（`user_id IN tgt`）——无同用户约束、schema 也允许
+-- main 行带父指针 ⇒ 不限定就可能改到保留用户的行；正常 API 不会造出跳用户的父指针，若真有，这里
+-- 宁可直接报错也不静默改保留用户的数据。
+UPDATE chat_sessions SET parent_run_id = NULL
+ WHERE parent_run_id IN (SELECT id FROM tgt_run)
+   AND user_id IN (SELECT id FROM tgt);
 DELETE FROM runs         WHERE id IN (SELECT id FROM tgt_run);
 DELETE FROM chat_sessions WHERE id IN (SELECT id FROM tgt_sess);
 DELETE FROM containers   WHERE id IN (SELECT id FROM tgt_container);

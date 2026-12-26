@@ -290,6 +290,8 @@ test('D4b #1299 background:true / model 非空 ⇒ 工具错误且不产生子�
   const props = h.delegation.definition.inputSchema.properties;
   assert.ok(!('background' in props), '#1299：definition 必须删掉 background 属性');
   assert.ok('action' in props && 'task' in props && 'model' in props, '核心属性（action/task/model）仍在');
+  assert.ok(!/background/i.test(String(h.delegation.definition.description ?? '')),
+    '#1299 评审：描述里也不能再提 background（否则诱导模型试一个被拒的参数）');
 
   // 没改引擎对象：引擎自己的 delegate 定义仍带 background（克隆后删，不污染 engine）。
   const engineTool = createDelegateTool({
