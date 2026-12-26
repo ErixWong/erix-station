@@ -516,20 +516,36 @@ export async function scanGitLight({
   };
 }
 
-/** CLI 参数解析：`--cwd <abs>`（必填，绝对路径）+ `--name <name>`（可选，仅用于校验/日志）。 */
+/**
+ * CLI 参数解析：`--cwd <abs>`（必填）+ `--name <name>`（可选，仅用于校验）
+ * + `--worker-uid <n>` / `--worker-gid <n>`（可选：agentd 把**子进程自己会跑在的那个 uid** 传进来）。
+ *
+ * 为什么要传：子进程已经是 agentd 经 setpriv 降过权的产物（容器里它就是 UID 1002），
+ * 里面的 git **再切一次 uid 既不可能（1002 没有 setuid 特权）也没必要**——
+ * 不传就会在 `--reuid` 上 EPERM ⇒ 所有仓库都变 `unchecked_partial`（假“没判完”）。
+ * 不传时回退 env/默认 1002（与 `CFG` 同源），保持“手动跑也不得假装干净”的 fail-closed 默认。
+ */
 export function parseCliArgs(argv = []) {
-  const out = { cwd: null, name: null };
+  const out = { cwd: null, name: null, workerUid: null, workerGid: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--cwd') { out.cwd = argv[++i] ?? null; continue; }
     if (a === '--name') { out.name = argv[++i] ?? null; continue; }
+    if (a === '--worker-uid') { out.workerUid = parseUidArg(argv[++i]); continue; }
+    if (a === '--worker-gid') { out.workerGid = parseUidArg(argv[++i]); continue; }
   }
   return out;
 }
 
-/** 子进程入口：`node runner/lib/git-light.js --cwd <abs> [--name <name>]` → stdout 打 facts JSON。 */
+/** uid/gid 参数：只认非负整数，其它一律 null（回退默认，不拿垃圾当目标 uid）。 */
+function parseUidArg(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+/** 子进程入口：`node runner/lib/git-light.js --cwd <abs> [--name <n>] [--worker-uid <n>] [--worker-gid <n>]`。 */
 async function main(argv) {
-  const { cwd, name } = parseCliArgs(argv);
+  const { cwd, name, workerUid, workerGid } = parseCliArgs(argv);
   if (!cwd || !path.isAbsolute(cwd) || !isSafeName(path.basename(cwd))) {
     process.stderr.write(`git-light: --cwd 必须是绝对路径且末段是安全目录名（拿到 ${JSON.stringify(cwd)}）\n`);
     return 2;
@@ -538,7 +554,11 @@ async function main(argv) {
     process.stderr.write('git-light: --name 与 --cwd 末段不一致\n');
     return 2;
   }
-  const facts = await scanGitLight({ root: cwd });
+  const facts = await scanGitLight({
+    root: cwd,
+    ...(workerUid !== null ? { workerUid } : {}),
+    ...(workerGid !== null ? { workerGid } : {}),
+  });
   process.stdout.write(JSON.stringify(facts));
   return 0;
 }
