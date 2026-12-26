@@ -325,8 +325,8 @@ internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 cod
 | `event` | worker→agentd | `{run_id, client_event_id, type, ts, payload}` | 引擎回调透传（`onEvent` 8 类 / `onDelta` / `onReasoningDelta` / `onToolCall` / `onJudge`），**逐条即发**，批量在 agentd（§7.2）；`onUsage` **不产 IPC `event`**（仅喂 U2 终态载荷，§6.3-6）；`client_event_id` = `run_id:attempt:计数`（§7.3，重启/重领不碰撞） |
 | `store_request` | worker→agentd | `{req_id, method, args}` | `method ∈ appendRound/load/loadRawRows/recall/markRunState/saveRunState/loadRunState/loadRunStateStatus`（`saveRunSnapshot` / `loadLatestRunSnapshot` 已于 #640 删除；⚠ **#500 的恢复行三件套 `appendRecoveryRow` / `listRecoveryRows` / `clearRecoveryRows`（名字现查 `runner/lib/ipc.js`）同走 `store_request`，但本清单与 §9.1 表至今未登记**——代码面现由 `runner/test/agentd-store-route.test.js` #501 判据② 钉住「白名单每项必须有 agentd case」，文档面待补）；agentd 映射到 U2/U5-U9/runstate（§9.1），加 token 转发；`recall` 为 legacy 兼容，`loadRunStateStatus` 为宿主扩展 |
 | `store_response` | agentd→worker | `{req_id, ok, result?, error?: {code, message, retryable}}` | 对应 `store_request`；`ok:false` 时 worker 侧 adapter 按 §9.2 重试策略处理 |
-| `subagent_run_request` | worker→agentd | `{req_id, child_run_id, task, deadline_ms, cwd?}` | issue #1301（M1）：把**一次 `delegate` 子 run 起成一个独立 worker 进程**（远程 `runChild` 发这条）。agentd 用容器 token + 父的 `X-Claim-Token` + `task` 调 `POST /api/internal/subagent-sessions`，拿回**完整子 ticket**，建子 ctx 并 `spawnWorker` 它——它自己的 pid / claim token / 心跳条目 / `session_kind='subagent'`，cwd 继承父（做 realpath 包含校验）。子容量在 agentd 准入（`ERIX_AGENTD_CHILD_CAPACITY`；满了 ⇒ 立即工具错误 `child_capacity_full`，不排队、不重试，portal 的 409 `child_capacity_full` 是 `retryable:false`）。深度闸：子 ctx 自己发来的请求被拒 `subagent_depth_exceeded`（子不能再派生子） |
-| `subagent_run_response` | agentd→worker | `{req_id, child_run_id, ok, termination, usage, rounds, text?, error?}` | issue #1301（M1）：agentd 一收到子的终态 `RUN_FINISHED` 就回父——**立刻回、不等子的 U2 记账**（U2 无限重试，portal 故障不能拖住父）。回包带子的最终 `text`，让 `runChild` 能把回答递回模型。兜底回包挂在 `cleanupRun`（子 ctx 的唯一离场口：没结果 ⇒ `failed`）；deadline **在 agentd 侧计时**（先 ABORT、宽限后 SIGKILL）并回 `timeout`。**退役**：`subagent_session_request`/`subagent_session_response`、`subagent_run_finish`、`subagent_abort`（父停止 / 丢租时改由 agentd 自己级联停前台子） |
+| `subagent_run_request` | worker→agentd | `{req_id, child_run_id, task, deadlineMs, cwd?}` | issue #1301（M1）：把**一次 `delegate` 子 run 起成一个独立 worker 进程**（远程 `runChild` 发这条）。agentd 用容器 token + 父的 `X-Claim-Token` + `task` 调 `POST /api/internal/subagent-sessions`，拿回**完整子 ticket**，建子 ctx 并 `spawnWorker` 它——它自己的 pid / claim token / 心跳条目 / `session_kind='subagent'`，cwd 继承父（做 realpath 包含校验）。子容量在 agentd 准入（`ERIX_AGENTD_CHILD_CAPACITY`；满了 ⇒ 立即工具错误 `child_capacity_full`，不排队、不重试，portal 的 409 `child_capacity_full` 是 `retryable:false`）。深度闸：子 ctx 自己发来的请求被拒 `subagent_depth_exceeded`（子不能再派生子） |
+| `subagent_run_response` | agentd→worker | ok 时 `{req_id, ok, result: {text, termination, usage, rounds}}`，否则 `{req_id, ok: false, error: {code, message, retryable}}` | issue #1301（M1）：agentd 一收到子的终态 `RUN_FINISHED` 就回父——**立刻回、不等子的 U2 记账**（子 U2 已有界重试，但 portal 故障仍不能拖住父，故回包与它解耦）。回包带子的最终 `text`，让 `runChild` 能把回答递回模型。兜底回包挂在 `cleanupRun`（子 ctx 的唯一离场口：没结果 ⇒ `failed`）；deadline **在 agentd 侧计时**（先 ABORT、宽限后 SIGKILL）并回 `timeout`。**退役**：`subagent_session_request`/`subagent_session_response`、`subagent_run_finish`、`subagent_abort`（父停止 / 丢租时改由 agentd 自己级联停前台子） |
 | `approval_request` | worker→agentd | `{req_id, run_id, tool_call_id, round, name, input_digest}` | `executeTool` 包装层发起；worker 挂起等待 |
 | `approval_decision` | agentd→worker | `{req_id, approval_id, decision: "approved"\|"denied", note?}` | resolve worker 的 await；超时/拒绝语义见 §10 |
 | `abort` | agentd→worker | `{run_id, reason}` | 停止指令（SSE `stop_request` 或心跳兜底触发）；worker 调 `AbortController.abort()` |
@@ -1093,10 +1093,10 @@ jail 根 ≠ cwd」的调用方兜底的附加闸，不是安全边界；见 §6
 最后那一条的三个后果值得写明：
 
 - **子不给 `note_*`，是刻意的**：父与子共用同一个笔记作用域（`sessionId`），而「单写者」那条不变量（`runs_one_active_per_session`）**管不到同一进程里嵌套的两个 loop** ⇒ 给子 notes 工具就是并发写同一批文件。子只做「读 + 分析 + 返回文本」。
-- 子有**自己那段短的 system prompt**（`CHILD_SYSTEM_PROMPT`，`runner/lib/delegation.js:63`，用在 `:295`），不复用父的：父那段讲 `delegate` 用法、说 AGENTS.md 已注入、讲预览端口规则，对子全是噪音，还会诱导它去调自己并没有的工具。
-- 交给子的文件工具与父是**同一个对象引用** ⇒ jail 边界不为每个子重建一遍。
+- 子有**自己那段短的 system prompt**（`CHILD_SYSTEM_PROMPT`，定义在 `runner/lib/delegation.js:53`，于 `runner/worker.js:1504` 对 `session_kind==='subagent'` 的 run 应用），不复用父的：父那段讲 `delegate` 用法、说 AGENTS.md 已注入、讲预览端口规则，对子全是噪音，还会诱导它去调自己并没有的工具。
+- M1 之后子是**独立 worker 进程**，其文件工具来自 worker 的**子 profile**（不是父的对象引用），并在**自己的 cwd 上自建 jail**——不再与父共享同一个沙箱（§18.5、第 6 项）。
 
-usage 与保活：子的 usage 逐字段加进父的 `RUN_FINISHED.usage`（累加器在 `runner/lib/delegation.js:244`/`:269`，由 `takeChildUsage()` 在 `:384` 取走并清零），且**不为子另发一行 ledger**——多一行会被 `usage_ledger` 的 `UNIQUE(run_id, source)` + `ON CONFLICT DO NOTHING` 静默吞掉（model.md §1.14），那正是「以为记了」的形状。子的 `onEvent` 只刷保活（`SHELL_LIVENESS` 且 `phase:'heartbeat'`，不需要 pgid、agentd 零改动），**不转发**子的事件；子的默认预算 240 000 ms（`runner/lib/delegation.js:40`），刻意低于 300 s 的 agentd 看门狗；自 #1280 起这道时间闸就是子 run 唯一的硬上限（轮数预算已退役）。
+usage 与保活（M1 后）：子是**自己的一条 run**，其 usage 落在**自己**的 `usage_ledger` 行（自己的 `run_id`、`trigger_kind='subagent'`）——不再逐字段加进父的 `RUN_FINISHED.usage`；同进程累加器（`takeChildUsage`，`runner/lib/delegation.js:366`）只剩一个清零的运维计数。子保留**自己**的 worker 心跳条目（`lastIpcAt`），父在有活着的前台子时被豁免于 F6 看门狗（所以父侧 `onChildLiveness` / 子 `SHELL_LIVENESS` 保活冒泡已**删除**）。子的默认预算 `DEFAULT_CHILD_DEADLINE_MS = 240_000` ms（`runner/lib/delegation.js:31`，env `ERIX_DELEGATE_CHILD_TIMEOUT_MS`），刻意低于 300 s 的 agentd 看门狗；**deadline 在 agentd 侧计时**（§18.7 第 6 项），子 U2 有界重试（5 次，`SUBAGENT_U2_MAX_RETRIES`）。
 
 ### 18.3 字节落在哪，以及为什么这样切
 
@@ -1124,7 +1124,7 @@ usage 与保活：子的 usage 逐字段加进父的 `RUN_FINISHED.usage`（累�
 - 子 run 在界面上**不是会话**：刷新后要从工具卡上的 `runId` 重新拉，没有「最近会话」那个入口。
 - `cancel` 对前台子无效（引擎事实）⇒ 中止只走 signal，界面不提供「停下某个子」的按钮。
 - 名册与账本**无 TTL**，会累积；清理器未写（§18.3）。
-- 子**默认**共用父 cwd，但给了就用给的：`cwdFor = (requested) => path.resolve(requested ?? parentCwd ?? process.cwd())`，其结果成为子的 `cwd`（`runner/lib/delegation.js:263, 280, 302`）——P1 不做子独立 cwd 校验。**可写边界仍是父的**：子的 file/shell 执行走**父的 executeTool** ⇒ 同一个 `registry` ⇒ **同一个沙箱**（`runner/worker.js:1086-1088`，jail 建在 `runner/worker.js:751`），所以子给了越界 cwd 会在工具层被 jail 拒——属预期，不是缺陷。后果：同在父 cwd 里的子 ⇒ **写并行会互踩**；对外只说「上下文隔离 + 读密集并行」，不多说一分。
+- 子**默认**共用父 cwd，但给了也要先经 agentd 对**父项目目录**做 realpath 包含校验（第 6 项 / #1314 B2）才作数：越界 ⇒ 工具错误 `cwd_out_of_project` / `invalid_cwd`，从不静默回退，且该校验 **fail closed**（父项目目录解析不出时拒绝子 cwd，而不是拿请求目录当根）。M1 之后子**在自己的 cwd 上自建 jail**（`runner/worker.js:966`），不再骑父的单一沙箱。后果：同在父 cwd 里的子 ⇒ **写并行会互踩**；对外只说「上下文隔离 + 读密集并行」，不多说一分。
 - 子的 notes 作用域 = 父的 `sessionId`，且子刻意不给 notes 工具（§18.2）——这是**刻意**，不是疏忽。
 - 子沿用父的折叠策略，因此一个被折叠的子会多付一发摘要调用。
 
@@ -1151,7 +1151,7 @@ usage 与保活：子的 usage 逐字段加进父的 `RUN_FINISHED.usage`（累�
 5. **停父不杀错、不丢用量。** `ipcRequest` 现接 `signal`（IPC 请求可中止）；对父 `abortRun` 会级联停前台子，
    故被杀的父仍上报非零用量、子也走到终态。
 6. **deadline 在 agentd 计时**（先 ABORT、宽限后 SIGKILL）——worker 内定时器在事件循环卡死时不触发。
-   ticket 里没有 deadline 字段，故 `runChild` 带 `deadline_ms`（源自 `ERIX_DELEGATE_CHILD_TIMEOUT_MS`）、由 agentd 计时。
+   ticket 里没有 deadline 字段，故 `runChild` 带 `deadlineMs`（源自 `ERIX_DELEGATE_CHILD_TIMEOUT_MS`）、由 agentd 计时。
 7. **子 cwd 继承**（portal body 不收 cwd）；agentd 做 realpath 包含校验，越界返回工具错误（不静默回退）。
    子以自己的 cwd 建 jail。
 8. **终态 U2 带 `final_text`**（只有子自己的会话读得出回答），有界重试，且绝不拖住父的 IPC 回包（回包在 `RUN_FINISHED` 就发）。

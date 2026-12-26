@@ -649,6 +649,25 @@ test('evaluateAutoTitle：生成的标题超 30 字符 → 清洗截断后落库
   assert.equal(title, '长'.repeat(AUTO_TITLE_MAX_LEN), '30 字上限（#322 前后一字未变，只是清洗动作只剩一处）');
 });
 
+// #1301 item 9 / #1314 S2：子会话（kind='subagent'）不生成自动标题；'main' 照旧。
+test('evaluateAutoTitle：kind=\'subagent\' 子会话 ⇒ 直接不生成（不查 transcript、不落库）', async () => {
+  const pool = titlePool({ session: { kind: 'subagent' }, messages: [{ role: 'user', content: '数一下文件', seq: 1 }] });
+  const title = await evaluateAutoTitle(pool, {
+    sessionId: 's1', runId: 'r1', config: CFG, log: { warn() {}, info() {} },
+  });
+  assert.equal(title, null, '子会话不自动起标题');
+  assert.equal(pool.updates.length, 0, '子会话不写 chat_sessions.title');
+  assert.ok(!pool.queries.some((q) => q.sql.includes('UPDATE chat_sessions')), '根本不进 UPDATE');
+});
+
+test('evaluateAutoTitle：kind=\'main\' 主会话 ⇒ 照常生成（不被 kind 门控误拦）', async () => {
+  const pool = titlePool({ session: { kind: 'main' }, messages: [{ role: 'user', content: '帮我修复登录页白屏问题', seq: 1 }] });
+  const title = await evaluateAutoTitle(pool, {
+    sessionId: 's1', runId: 'r1', config: CFG, log: { warn() {}, info() {} },
+  });
+  assert.notEqual(title, null, '主会话 kind=main 不被拦，照旧走到生成/降级链');
+});
+
 test('evaluateAutoTitle：生成不合规（仅空引号）且首条消息为空 → 末级降级 cwd basename', async () => {
   const pool = withBinding(titlePool({
     session: { cwd: '~/projects/demo_app' },

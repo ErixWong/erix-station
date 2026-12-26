@@ -196,12 +196,16 @@ export async function evaluateAutoTitle(pool, {
   const minNew = await readAutoTitleMinNew({ pool, config: cfg, log });
   try {
     const sres = await pool.query(
-      `SELECT id, user_id, title, title_source, cwd, auto_title_seq, last_seq, status
+      `SELECT id, user_id, title, title_source, cwd, auto_title_seq, last_seq, status, kind
          FROM chat_sessions WHERE id = $1`,
       [sessionId],
     );
     const s = sres.rows?.[0];
     if (!s || s.status !== 'active') return null;
+    // #1301 item 9 / #1314 S2：子会话（kind='subagent'，迁移 0070）**不生成自动标题**——子会话不对用户
+    // 直接呈现，标题也无意义；只有人机主会话（kind='main'）才起标题。列缺失（旧库/测试未过 0070）
+    // 时 kind 为 undefined ⇒ 保守不跳过（向后兼容：kind 只在确实不是 main 时才拦）。
+    if (s.kind !== undefined && s.kind !== 'main') return null;
     if (s.title_source !== 'auto') return null; // 手工优先：manual 行绝不自动覆盖
 
     // P3 PR②b B1 ②③：首条 / 最新 user 正文**改从 transcript 投影取**（`fetchUserTextTurns`，
