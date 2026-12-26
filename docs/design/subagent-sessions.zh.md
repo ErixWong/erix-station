@@ -276,8 +276,8 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 **二轮收紧（评审 #1322）**：
 - **终态通知只在成功后发**：`subagent_child_terminal`（agentd→worker，令 worker 从 `detachedLive` 删除）由 `reportDetachedChildTerminal` **仅在 `recordChildTerminal` 成功（`ok:true`，含 `alreadyTerminal`）后**发；`ok:false`（如 `not_found`）与抛错一样纳入有限退避重试（`setTimeout` 非阻塞），耗尽仍失败则**不发**通知（`isRunAlive` 保持 true，交 reaper/reconcile 兜底），避免名册未落盘就误置 `isRunAlive=false` 让 reconcile 把在跑记录判 `interrupted`。
 - **关停不写 detached 终态**：`agent_shutdown` 路径对 detached 子**不写名册、不发终态通知、不排重试**（容器是牲口，交给 portal reaper / re-claim）；重试 timer 登记进 `state.detachedRetryTimers`，关停时 `clearDetachedRetryTimers` 统一取消，防 `process.exit` 前抢跑写终态/还槽。
-- **启动播种存活集**：父 worker（崩溃重排后）启动时，agentd 在 `RUN_START` 之前用 `subagent_live_children` 下发该 `parentRunId` 下**仍在跑的 detached 子**列表；worker 在 message handler 里同步 `detachedLive.add`（早到先缓存、`delegation` 就绪即 flush），确保新 worker 首个 reconcile 前就在集里，不会把被保留、仍在跑的子误判 `interrupted`。
-- **终止码同源**：`onWorkerFinished`、`onWorkerExit`、`cleanupRun` 的回父/名册/portal 三处共用 `hostAuthoritativeChildReason`/`subagentExitCode` 一张表（`child_timeout→timeout`、`child_cancel/stop*/revoked/parent_run_not_active→aborted`、`lease_lost→lease_lost`、纯崩溃→`failed`），portal 终态与 roster 恒一致、不谎报。
+- **启动播种存活集**：父 worker（崩溃重排后）启动时，agentd 在 `RUN_START` 之前用 `subagent_live_children` 下发该 `parentRunId` 下**仍在跑或待报终态的 detached 子**列表；worker 在 message handler 里同步 `detachedLive.add`（早到先缓存、`delegation` 就绪即 flush），确保新 worker 首个 reconcile 前就在集里。播种集 = 在跑的子 ∪ **待报终态的子**（评审 #1322 三轮 P1-1）：终态写失败/重试耗尽时子登记进 `state.detachedPendingTerminal`，即使已从 `state.runs` 移除也会被重排播种（名册仍 `running`，不能被误判 `interrupted`），直到写成功或关停（`clearDetachedRetryTimers` 同时清空该表）。
+- **终止码同源**：`onWorkerFinished`、`onWorkerExit`、`cleanupRun` 的回父/名册/portal 共用 `hostAuthoritativeChildReason`/`subagentExitCode`/`rosterTerminationForCode` 三张同源表（`child_timeout→timeout`、`child_cancel/stop*/revoked/parent_run_not_active→aborted`、`lease_lost→lease_lost`、纯崩溃→`failed`）。评审 #1322 三轮 P1-2：`onWorkerExit` 强杀路径的 portal `termination.reason` 与 detached roster 都走 `rosterTerminationForCode` 同一个值 ⇒ 两者逐字同值（旧路强杀 `timeout` 会把 portal 写 `failed`、roster 写 `timeout` 分叉）。站内约定：`timeout` 是合法的 `termination.reason`（`onWorkerFinished` 对 deadline 子早已写 `timeout`），`state` 随其为 `failed`。portal 终态与 roster 恒一致、不谎报。
 
 M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保证名册/租约正确、终态不谎报。
 
@@ -296,3 +296,6 @@ M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保�
 | 关停（`agent_shutdown`）对 detached 子不写名册/不发通知/清重试 timer | 同上 `T9-SHUTDOWN-DETACHED` / `T9-SHUTDOWN-DETACHED-RETRY` |
 | 启动播种：agentd `RUN_START` 前发 `subagent_live_children`；worker handler 同步播种 | 同上 `T9-SEED-AGENTD` / `T9-SEED-HANDLER`、`runner/test/delegation.test.js` `T9-SEED-DELEGATION` |
 | 终止码同源：`parent_run_not_active` 在 `onWorkerExit` 也归 `aborted` | 同上 `T9-CONSIST-PARENTGONE-EXIT` / `T9-EXITCODE-UNIT` |
+| 名册写失败/耗尽排重试期间，子进 `detachedPendingTerminal`；重排父 worker 播种包含它、重试成功才出表 | 同上 `T9-PENDING-RESEED` / `T9-PENDING-EXHAUST-KEPT` |
+| 强杀 `child_timeout` ⇒ portal `termination.reason` 与 roster 同值 `timeout`（不分叉） | 同上 `T9-CONSIST-TIMEOUT-EXIT` / `L3` |
+| `replyToParent`(detached) 集成：首次写失败不发通知、重试成功才发；`shutdown()` 真清重试 timer+待报终态集 | 同上 `T9-RETRY-VIA-REPLYTO` / `T9-SHUTDOWN-CLEARS`；真实 `startRun` 播种消费见 `runner/test/delegation.test.js` `T9-SEED-STARTRUN-WIRING` |

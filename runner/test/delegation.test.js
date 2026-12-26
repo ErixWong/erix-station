@@ -462,3 +462,15 @@ test('T9-SEED-DELEGATION markChildLive 播种使 isRunAlive 为 true（父崩溃
   del.markChildLive(''); del.markChildLive(null); // 空/非法 id 不入集
   assert.equal(del.isRunAlive({ runId: '' }), false, '空 id 不播种');
 });
+
+test('T9-SEED-STARTRUN-WIRING 真实 startRun 接线消费播种：sink 接 markChildLive + 就绪即 flush 缓存 + handler 未就绪先缓存（三轮缺口3，源码锁）', () => {
+  // handler：SUBAGENT_LIVE_CHILDREN 分支，sink 就绪直达、未就绪缓存。
+  assert.match(WORKER_SRC, /case MSG\.SUBAGENT_LIVE_CHILDREN:/, 'worker 有 SUBAGENT_LIVE_CHILDREN 分支');
+  assert.match(WORKER_SRC, /detachedSeedSink\(seedIds\)/, 'sink 就绪时把 id 列表交给 sink');
+  assert.match(WORKER_SRC, /else \{\s*for \(const id of seedIds\) detachedSeedBuffer\.add\(id\);/, 'sink 未就绪先缓存到 detachedSeedBuffer');
+  // startRun：delegation 建好后接 sink（接 markChildLive）并 flush 缓存（真实消费，非仅测试接缝）。
+  assert.match(WORKER_SRC, /detachedSeedSink = \(ids\) => \{ for \(const id of ids\) delegation\?\.markChildLive\(id\); \};/,
+    'startRun 把 detachedSeedSink 接到 delegation.markChildLive');
+  assert.match(WORKER_SRC, /if \(detachedSeedBuffer\.size > 0\) \{[\s\S]{0,200}delegation\?\.markChildLive\(id\)[\s\S]{0,120}detachedSeedBuffer\.clear\(\);/,
+    'startRun 在 delegation 就绪时 flush 早到缓存并清空（首个 reconcile 前已入集）');
+});

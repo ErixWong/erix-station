@@ -117,6 +117,9 @@ const state = {
   // issue #1303（评审 #1322 P1-2）：detached 子终态写失败后的退避重试 timer——登记在此，关停时统一取消（
   // 防 process.exit 前 timer 抢跑把已关停的 detached 子写终态/还槽）。
   detachedRetryTimers: new Set(),
+  // issue #1303（评审 #1322 三轮 P1-1）：待完成终态的 detached 子（runId→ctx）。终态写成功才出表；写失败/耗尽
+  // 留在表里 ⇒ 父 worker（崩溃重排后）在 WORKER_READY 可从本表播种这些子进 detachedLive（即使已从 state.runs 移除）。
+  detachedPendingTerminal: new Map(),
   sseOk: false,
   sawPing: false,
   revokeReason: null, // 非空 → 停领新任务、收敛后退出
@@ -634,7 +637,7 @@ function countSubagentRuns() {
  * 向**父** worker 回一条 `SUBAGENT_RUN_RESPONSE`（幂等：`childResultSent` 去重；顺手销死线计时器、
  * 从父的活着子集合里摘掉本行）。父可能已先退场（worker 断开）⇒ 发不出去就默默丢弃，不报错。
  */
-function replyToParent(childCtx, { ok, result, error }) {
+function replyToParent(childCtx, { ok, result, error }, deps = {}) {
   if (!childCtx || childCtx.sessionKind !== 'subagent') return;
   if (childCtx.childResultSent) return;
   childCtx.childResultSent = true;
@@ -664,8 +667,8 @@ function replyToParent(childCtx, { ok, result, error }) {
       }
     }
     // 评审 #1322 P1-1：`SUBAGENT_CHILD_TERMINAL` 通知**只在 recordChildTerminal 成功后**发（成功可能发生在退避
-    // 重试里），故交给 `reportDetachedChildTerminal` 内部发；这里不再无条件发。
-    reportDetachedChildTerminal(childCtx, { ok, result, error });
+    // 重试里），故交给 `reportDetachedChildTerminal` 内部发；这里不再无条件发。deps 透传仅供单测注入 record/调度。
+    reportDetachedChildTerminal(childCtx, { ok, result, error }, deps);
     return;
   }
   const target = childCtx.parentWorker;
@@ -732,6 +735,18 @@ function subagentExitCode(ctx) {
 }
 
 /**
+ * issue #1303（评审 #1322 三轮 P1-2）：错误码 → 名册 `termination` 的**唯一**归一表。portal 终态
+ * （`onWorkerExit` 的 `failBody.termination.reason`）与 detached 名册回报（`reportDetachedChildTerminal`
+ * 的 `outcome.termination`）都走它 ⇒ 强杀路径两边逐字同值（旧路写 `failed`、roster 写 `timeout` 会分叉）。
+ * 站内约定：`timeout` 是合法的 `termination.reason`（`onWorkerFinished` 对 deadline 子早已写 `timeout`）。
+ */
+function rosterTerminationForCode(code) {
+  if (code === 'aborted' || code === 'parent_gone' || code === 'lease_lost' || code === 'revoked' || code === 'stop_request' || code === 'child_cancel') return 'aborted';
+  if (code === 'timeout' || code === 'child_timeout' || code === 'ipc_timeout') return 'timeout';
+  return 'failed';
+}
+
+/**
  * issue #1303（评审 #1322 P1-1）：向还连着的父 worker 发一条 detached 子终态通知（`{ child_run_id }`），
  * worker 收到后从 `detachedLive` 删除。**只能在 `recordChildTerminal` 成功后调**——否则名册未落盘就置 isRunAlive=false，
  * 若父在重试前 reconcile 会把运行中记录误判 interrupted。best-effort：父已退出/断连就忽略。
@@ -749,6 +764,8 @@ function notifyDetachedChildTerminal(childCtx) {
 function clearDetachedRetryTimers() {
   for (const t of state.detachedRetryTimers) { try { clearTimeout(t); } catch { /* ignore */ } }
   state.detachedRetryTimers.clear();
+  // 评审 #1322 三轮 P1-1：关停同时清待报终态集（detached 子终态交给 portal re-claim，不再靠重排播种）。
+  state.detachedPendingTerminal.clear();
 }
 
 function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {}) {
@@ -771,14 +788,11 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
       ...(result?.usage !== undefined ? { usage: result.usage } : {}),
     };
   } else {
-    const code = error?.code;
-    if (code === 'aborted' || code === 'parent_gone' || code === 'lease_lost' || code === 'revoked' || code === 'stop_request' || code === 'child_cancel') {
-      outcome = { ok: true, text: '', termination: 'aborted' };
-    } else if (code === 'timeout' || code === 'child_timeout' || code === 'ipc_timeout') {
-      outcome = { ok: true, text: '', termination: 'timeout' };
-    } else {
-      outcome = { ok: false, error };
-    }
+    // 评审 #1322 三轮 P1-2：aborted/timeout/failed 的归一走 `rosterTerminationForCode`（与 onWorkerExit portal 同源）。
+    const term = rosterTerminationForCode(error?.code);
+    if (term === 'aborted') outcome = { ok: true, text: '', termination: 'aborted' };
+    else if (term === 'timeout') outcome = { ok: true, text: '', termination: 'timeout' };
+    else outcome = { ok: false, error };
   }
   // 终态写只走 recordChildTerminal（幂等：已终态⇒alreadyTerminal、不重写）。**成功 = ok:true（含 alreadyTerminal）**；
   // `ok:false`（not_found 等）与抛错都视作**未完成** ⇒ 纳入重试。`SUBAGENT_CHILD_TERMINAL` 通知**只在成功后发**。
@@ -795,6 +809,11 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
   });
   // 通知回调：只在成功后调（默认发 SUBAGENT_CHILD_TERMINAL）；可注入供测驱动“成功后才发”时序。
   const onRecorded = deps.onRecorded ?? (() => notifyDetachedChildTerminal(childCtx));
+  // issue #1303（评审 #1322 三轮 P1-1）：待完成终态登记表（runId→ctx）。终态**写成功**才出表；写失败/耗尽**留在表里**，
+  // 供重排后的父 worker 在 WORKER_READY 播种进 detachedLive（名册仍 running，不能被 reconcile 判 interrupted），直到成功或关停。
+  const pending = deps.pendingRegistry ?? state.detachedPendingTerminal;
+  const markPending = () => { if (pending) pending.set(runId, childCtx); };
+  const succeed = (res) => { if (pending) pending.delete(runId); onRecorded(); return res; };
   const callOnce = () => recordFn({
     rosterDir,
     leaseDir,
@@ -822,12 +841,14 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
   };
   // 首次同步执行（成功时保持原有同步语义，不拖测）。
   const first = attempt(0);
-  if (first.done) { onRecorded(); return first.res; }
-  // 首次未完成（抛错或 ok:false）：若关停 ⇒ 不排重试、不通知（保持 isRunAlive true，交 portal 兜底）。
+  if (first.done) return succeed(first.res);
+  // 首次未完成（抛错或 ok:false）：若关停 ⇒ 不排重试、不通知（detachedPendingTerminal 由 shutdown() 统一清）。
   if (isShutdown()) {
     log('warn', 'detached child terminal report aborted by shutdown', { run_id: runId });
     return undefined;
   }
+  // 进入待报终态集：重排播种源；成功才出表，耗尽仍留在（不谎报已终态）。
+  markPending();
   // 有限退避重试（setTimeout 不阻事件循环）；**成功才通知**；耗尽仍失败不通知（isRunAlive 保持 true）。
   let i = 0;
   const retry = () => {
@@ -835,9 +856,10 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
     i += 1;
     scheduleRetry(() => {
       const r = attempt(i);
-      if (r.done) { onRecorded(); return; }
+      if (r.done) { succeed(r.res); return; }
       if (i >= delays.length) {
-        log('warn', 'detached child terminal report exhausted retries', { run_id: runId, attempts: delays.length + 1 });
+        // 耗尽：仍留在 detachedPendingTerminal（名册可能仍未写），由重排播种 / portal reaper 兜底；不通知。
+        log('warn', 'detached child terminal report exhausted retries (kept pending for reseed)', { run_id: runId, attempts: delays.length + 1 });
         return;
       }
       if (isShutdown()) {
@@ -2201,11 +2223,17 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
       ctx.workerReady = true;
       // issue #1303（评审 #1322 P1-3）：启动父 worker 时先播种它名下仍在跑的 detached 子（RUN_START 之前），
       // 新 worker 首个 reconcile 前 `detachedLive` 就已含它们（否则父崩溃重排后被保留、仍在跑的子会被误判 interrupted）。
-      const liveDetached = [...state.runs.values()]
-        .filter((c) => c.sessionKind === 'subagent' && c.detachedBackground === true && c.parentRunId === ctx.runId
-          && c.dropped !== true && c.finishing !== true && c.childResultSent !== true)
-        .map((c) => c.runId);
-      if (liveDetached.length > 0) sendIpc(ctx.worker, { type: MSG.SUBAGENT_LIVE_CHILDREN, child_run_ids: liveDetached });
+      // 评审 #1322 三轮 P1-1：播种条件 = 在跑 OR 待报终态（重试中/耗尽）——后者名册仍 running，且 ctx 可能已从 state.runs 移除。
+      const liveDetached = new Set();
+      for (const c of state.runs.values()) {
+        if (c.sessionKind === 'subagent' && c.detachedBackground === true && c.parentRunId === ctx.runId
+          && c.dropped !== true && c.finishing !== true && c.childResultSent !== true) liveDetached.add(c.runId);
+      }
+      for (const c of state.detachedPendingTerminal.values()) {
+        if (c.sessionKind === 'subagent' && c.parentRunId === ctx.runId) liveDetached.add(c.runId);
+      }
+      const liveIds = [...liveDetached];
+      if (liveIds.length > 0) sendIpc(ctx.worker, { type: MSG.SUBAGENT_LIVE_CHILDREN, child_run_ids: liveIds });
       sendIpc(ctx.worker, { type: MSG.RUN_START, ...runStart });
       break;
     case MSG.EVENT:
@@ -2302,21 +2330,24 @@ function onWorkerExit(ctx, code, signal) {
     if (ctx.deadlineTimer) { clearTimeout(ctx.deadlineTimer); ctx.deadlineTimer = null; }
     if (ctx.worker) { ctx.worker = null; ctx.workerPid = null; }
     const code = subagentExitCode(ctx); // 评审 #1322 P2-4：与 hostAuthoritativeChildReason 同源（parent_run_not_active→aborted）
+    // 评审 #1322 三轮 P1-2：portal 终态的 termination.reason 用与 detached roster **同一个** 归一值
+    //（`rosterTerminationForCode(code)`），否则强杀 timeout 会 portal=failed / roster=timeout 分叉。
+    const term = rosterTerminationForCode(code);
     if (ctx.claimToken && ctx.dropReason !== 'lease_lost' && ctx.dropReason !== 'revoked') {
       // item P1a（issue #1301 复核）：state/error 与 onWorkerFinished 的 body 口径一致——
-      // aborted（用户停止）同 finished，其余（timeout/failed）是 failed 且带 error。
-      const aborted = code === 'aborted';
+      // aborted（用户停止）同 finished，其余（timeout/failed）是 failed 且带 error；termination 与 roster 同值。
+      const aborted = term === 'aborted';
       const failBody = {
         state: aborted ? 'finished' : 'failed',
-        termination: { reason: aborted ? 'aborted' : 'failed' },
+        termination: { reason: term },
         usage: { input_tokens: 0, output_tokens: 0 }, rounds: 0, final_text: '',
       };
-      if (!aborted) failBody.error = { code, message: `子 run 未正常收尾（${code}）`, retryable: false };
+      if (!aborted) failBody.error = { code, message: `子 run 未正常收尾（${term}）`, retryable: false };
       const p = finishRun(ctx, failBody).catch(() => {});
       state.pendingReports.add(p);
-      p.finally(() => state.pendingReports.delete(p));
+      p.finally(() => { state.pendingReports.delete(p); });
     }
-    replyToParent(ctx, { ok: false, error: { code, message: `子 run 未正常收尾（${code}）`, retryable: false } });
+    replyToParent(ctx, { ok: false, error: { code, message: `子 run 未正常收尾（${term}）`, retryable: false } });
     cleanupRun(ctx, { archiveRunData: false });
     return;
   }
@@ -3137,6 +3168,8 @@ export {
   hostAuthoritativeChildReason, subagentExitCode,
   // issue #1303（评审 #1322 P1-2）：关停清重试 timer 的入口（供单测直接驱动，免跑真 shutdown()/process.exit）。
   clearDetachedRetryTimers,
+  // issue #1303（评审 #1322 三轮）：关停入口本身（供单测驱动验证 shutdown() 真调用清理）。
+  shutdown,
   // issue #1301 复核：级联停前台子的入口（abortRun）是单测可见面（非对外契约）。
   abortRun,
   // #1314 B5：子行终结入口（旧 portal/parent_gone/各种早退都走它）。
