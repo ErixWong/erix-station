@@ -640,3 +640,14 @@ test('#1303 T10 其它 postMessage 错误一律原样上抛（只让 run_in_prog
   );
   assert.equal(w.queued.length, 0, '真错不得被静默改成「已入队」');
 });
+
+test('#1303 T10 二轮 HIGH-4：队列投出来的 queued_* 必须算「用户发起的输入」（否则那次停止永久挡死之后的通知）', async () => {
+  // 上面两条既有测试钉住 drain 以 queued_steer / queued_follow_up 投递；这里补上另一半：
+  // 这两种 kind 会解除 chat_sessions.notify_blocked_at。缺了它，用户在父还 cancelling 时说的话
+  // 走队列、之后以 queued_* 投出来，于是「停父」这件事再也没有解开的机会。
+  const { unblocksNotifications } = await import('../src/sessions.js');
+  assert.equal(unblocksNotifications('queued_steer'), true);
+  assert.equal(unblocksNotifications('queued_follow_up'), true);
+  assert.equal(unblocksNotifications('user_send'), true);
+  assert.equal(unblocksNotifications('synthetic'), false, '通知自己起的 run 不许解挡');
+});

@@ -709,7 +709,7 @@ async function retryUserQueueForNoticeSession(pool, sessionId, log = console) {
     const res = await pool.query(
       `SELECT id FROM runs
         WHERE session_id = $1 AND status IN ('finished','failed')
-        ORDER BY COALESCE(finished_at, started_at, queued_at) DESC
+        ORDER BY COALESCE(ended_at, started_at, queued_at) DESC   -- runs 只有 ended_at（无 finished_at）
         LIMIT 1`,
       [sessionId],
     );

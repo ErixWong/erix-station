@@ -17,7 +17,7 @@ import crypto from 'node:crypto';
 import { executeWithIdempotency, requestHash } from './idempotency.js';
 // 评审口径：**不在模块顶层静态 import ./sessions.js**（sessions.js 反过来 import 本文件 ⇒ 直接成环）。
 // 需要它时走 resolvePostMessage 的动态 import；测试用 deps.postMessage 覆盖。
-import { NORMAL_END_REASONS } from './queued-inputs.js';
+import { NORMAL_END_REASONS, CLAIM_STALE_MS } from './queued-inputs.js';
 
 /** 惰性取 postMessage（只在建 run 那一刻取，模块求值期不碰 sessions.js）。 */
 async function resolvePostMessage(deps = {}) {
@@ -298,10 +298,17 @@ export async function discardPendingNotificationsForUserSessions(client, userId)
  * 落的 pending，父的终态早已发生，drain 也早已跑完，没有下一次事件会再来敲门。
  * 谓词与 `deliverPendingNotifications` 的取行谓词**逐字同源**（含过期 `delivering`）：两处不一致的话，
  * 「扫得到这个会话、进去又选不到行」会白烧一次投递，而「选得到行、扫不到会话」会让积压永远不动。
+ * 例外只有一处、且是有意的：这里额外要求「此刻有可用容器」——它只会让候选**变少**（少扫一个会话），
+ * 不会造成「扫到了却投不出去」之外的错位，而它的收益是不让无容器的会话把 LIMIT 占满（二轮 MEDIUM-6）。
  */
 export async function listPendingParentSessions(pool, limit = 20) {
+  // 评审二轮 MEDIUM-6：原先 `SELECT DISTINCT … LIMIT` 有两个饿死源——① 没有 ORDER BY，PG 给的顺序
+  // 不保证稳定，一批「容器不在」的会话可以每拍都占满 LIMIT，后面的会话永远轮不到；② 候选集不看容器。
+  // 所以：按**最旧的待投**优先（积压最久的先走），并把「此刻根本没有可用容器」的会话排除在候选之外
+  // （容器闸的口径与 `queued-inputs.js#drainQueuedInputs` 一致：`status <> 'removed' AND revoked_at IS NULL`，
+  // 不是 `status='running'`——创建中/刚心跳断的容器仍会被 claim）。
   const res = await pool.query(
-    `SELECT DISTINCT n.parent_session_id
+    `SELECT n.parent_session_id
        FROM ${NOTIFY_TABLE} n
        JOIN chat_sessions s ON s.id = n.parent_session_id
       WHERE n.status IN ${NOTIFY_OPEN_STATES_SQL}
@@ -312,31 +319,60 @@ export async function listPendingParentSessions(pool, limit = 20) {
         AND NOT EXISTS (SELECT 1 FROM runs r
                          WHERE r.session_id = n.parent_session_id
                            AND r.status IN ('queued','running','cancelling'))
+        AND EXISTS (SELECT 1 FROM containers c
+                     WHERE c.user_id = s.user_id
+                       AND c.status <> 'removed' AND c.revoked_at IS NULL)
+      GROUP BY n.parent_session_id
+      ORDER BY MIN(n.created_at)
       LIMIT $1`,
     [limit, DELIVERING_STALE_SECONDS],
   );
   return (res.rows ?? []).map((r) => r.parent_session_id);
 }
+/** 控制字符（含换行、制表、零宽、BOM）：单行化时**一并**处理掉。 */
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f\u200b\u200c\u200d\ufeff]+/g;
 
 /**
- * 一条待投通知 → prompt 里的一段。**逐条**用各自的边界包住（评审 P1-5）。
+ * 把「要写进事实行的值」压成一行安全文本：控制字符 ⇒ 空格、折叠空白、限长、最后过去势。
+ *
+ * 为什么不直接信任这些值：`title` 是模型给子会话起的名字，`outcome.reason` / `error_code` 是子侧
+ * 写进来的 `termination` / `error` 字符串——都不是平台说的话。零宽去势只挡 `UNTRUSTED` 字面量，
+ * 而一个**换行**就能在数据块外面凭空造出一行看起来像平台说的话；零宽字符还能被用来拼出可见的假边界。
+ */
+export function sanitizeInline(value, maxChars = 200) {
+  const oneLine = String(value ?? '').replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
+  const cut = measureUnits(oneLine) > maxChars ? oneLine.slice(0, maxChars) + '…' : oneLine;
+  return escapeUntrusted(cut);
+}
+
+/**
+ * 一条待投通知 → prompt 里的一个**完整块**（评审二轮 MEDIUM-5：事实行也在边界内）。
  *
  * 为什么逐条而不整批共用一对：共用一对时，第一条正文里的伪造边界会把后面 19 条一起放出来。
- * 身份行用 `child_session_id`/`child_run_id`/`outcome`——这些是账本上已有的事实，读的人能自己去核，
- * 而「子说它做完了」不是事实，只是数据。
+ * 为什么事实行也要进边界：`title` 可以含换行、`outcome.reason` / `error_code` 是子侧字符串——它们
+ * 原先在 BEGIN **之外**，等于让不可信的值占用「平台说话的语法位」。现在每条块是
+ * `BEGIN → 事实行（单行化+去势）→ 正文 → END`，边界之外只剩边界本身。
  */
 function renderNoticeItem(item, { nonce, index, total, allowance }) {
   const raw = typeof item.text === 'string' ? item.text : '';
   const { text, truncatedChars } = truncateNoticeText(raw, allowance);
   const outcome = item.outcome ?? {};
-  const bits = [`outcome=${outcome.status ?? 'unknown'}`];
-  if (outcome.reason) bits.push(`reason=${outcome.reason}`);
-  if (outcome.error_code) bits.push(`error=${outcome.error_code}`);
-  const title = typeof item.title === 'string' && item.title.trim() !== '' ? ` title=${escapeUntrusted(item.title.trim())}` : '';
-  const head = `[${index}/${total}] child_session=${item.child_session_id} child_run=${item.child_run_id}${title} ${bits.join(' ')}`;
-  const body = text.trim() === '' ? '(no assistant output recorded)' : text;
+  const facts = [`[${index}/${total}]`, `child_session=${item.child_session_id}`, `child_run=${item.child_run_id}`];
+  const title = sanitizeInline(item.title ?? '', 200);
+  if (title !== '') facts.push(`title=${title}`);
+  facts.push(`outcome=${sanitizeInline(outcome.status ?? 'unknown', 40)}`);
+  if (outcome.reason != null) facts.push(`reason=${sanitizeInline(outcome.reason, 80)}`);
+  if (outcome.error_code != null) facts.push(`error=${sanitizeInline(outcome.error_code, 80)}`);
+  // 正文同样过去势：子完全可以自己打印一条「--- END UNTRUSTED SUBAGENT REPORT ---」。
+  // 它猜不到本次 nonce，但「把整批当成一条通用边界关掉」用的是不带 nonce 的老写法——不逃就正好中。
+  const body = text.trim() === '' ? '(no assistant output recorded)' : escapeUntrusted(text);
   const tail = truncatedChars > 0 ? `\n…[truncated ${truncatedChars} more characters]` : '';
-  return `${head}\n${notifyBeginMarker(nonce, index, total)}\n${body}${tail}\n${notifyEndMarker(nonce, index, total)}`;
+  return [
+    notifyBeginMarker(nonce, index, total),
+    facts.join(' '),
+    body + tail,
+    notifyEndMarker(nonce, index, total),
+  ].join('\n');
 }
 
 /**
@@ -460,7 +496,7 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
 
     // ④ 取待投（含过期认领）
     const pend = await pool.query(
-      `SELECT child_run_id, child_session_id, parent_run_id, outcome, status AS notice_status
+      `SELECT child_run_id, child_session_id, parent_run_id, outcome, delivery_nonce, status AS notice_status
          FROM ${NOTIFY_TABLE}
         WHERE parent_session_id = $1
           AND (status = 'pending'
@@ -484,19 +520,37 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
     // ⑥ CAS 认领：pending 或过期 delivering → delivering。`WHERE` 里的谓词与上面的取行**逐字相同**，
     //    否则「读到的行被别人的 CAS 改了态」会在这里静默丢失。
     const ids = notices.map((n) => n.child_run_id);
+    // 评审二轮 HIGH-2：**nonce 必须在认领时落库**（`delivery_nonce`）。幂等键是按本批 child_run_ids
+    // 确定性派生的，而 prompt 里带着 nonce——每次现生成就会让「同键不同内容」，站内幂等台账因此报
+    // `idempotency_key_reuse`（键已 done 而哈希不同），于是永远投不出去，正是本条要修的崩溃窗口。
+    // `COALESCE` 让重领保留**首次**那个 nonce ⇒ 同批重投算出逐字相同的 prompt ⇒ 相同 requestHash
+    // ⇒ 命中回放拿回同一个 run。nonce 仍不可伪造：它是库里生成的随机 32 hex，子输出猜不到。
     const claim = await pool.query(
-      `UPDATE ${NOTIFY_TABLE} SET status = 'delivering', claimed_at = now()
+      `UPDATE ${NOTIFY_TABLE}
+          SET status = 'delivering', claimed_at = now(),
+              delivery_nonce = COALESCE(delivery_nonce, $4)
         WHERE child_run_id = ANY($1::uuid[])
           AND (status = 'pending'
                OR (status = 'delivering' AND claimed_at < now() - make_interval(secs => $3::int)))
-        RETURNING child_run_id`,
-      [ids, null, DELIVERING_STALE_SECONDS],
+        RETURNING child_run_id, delivery_nonce`,
+      [ids, null, DELIVERING_STALE_SECONDS, newNoticeNonce()],
     );
-    const claimed = (claim.rows ?? []).map((r) => r.child_run_id);
+    const claimedRows = claim.rows ?? [];
+    const claimed = claimedRows.map((r) => r.child_run_id);
     if (claimed.length === 0) return { blocked: 'claimed_by_other' };
+    // 整批共用一个 nonce：取本次认领到的**第一行**的（同批同一次 UPDATE ⇒ 同值；混批时以第一条为准）
+    const batchNonce = claimedRows[0]?.delivery_nonce ?? null;
+    if (!batchNonce) {
+      // 库里没拿到 nonce（列缺失或旧行）⇒ 退回「本次现生成」，但这条路径不该常态发生：响亮记一条
+      if (log?.warn) log.warn(`subagent-notify: 认领行缺 delivery_nonce（退化为本次现生成，重投可能撞键）session=${sessionId}`);
+    }
 
-    // ⑦ 认领后再核（评审 P1-3）：这一秒内可能有人停父 / 归档 / 下线。
-    //    不重核的后果不是脏数据，而是**用户刚按了停止，会话又自己起了一个 run**。
+    // ⑦ 认领后的**预筛**（评审二轮 HIGH-3：真正的裁决在 postMessage 的事务里，见那里）。
+    //    这里只是省掉一次注定失败的 postMessage 事务；通过不代表能建 run（TOCTOU 窗口仍在），
+    //    所以 postMessage 必须带 requireAcceptingNotifications——它在**已 FOR UPDATE 锁住的 chat_sessions
+    //    行**上重看这三个条件，与 stopSessionOnce（同一把行锁）互斥：stop 先到 ⇒ 这里建不成 run；
+    //    投递先到 ⇒ run 已在库里，stop 停的就是它。少了这道闸，「用户刚按停止、会话又自己起一个 run」
+    //    在两个连接并发时照样发生（原实现的 parentStillAccepting 只是把窗口从 1ms 放宽到 1ms）。
     const stillOk = await parentStillAccepting(pool, sessionId, claimed);
     if (!stillOk) {
       await pool.query(
@@ -528,7 +582,7 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
       });
     }
     if (items.length === 0) return null;
-    const content = buildNotificationPrompt(items);
+    const content = buildNotificationPrompt(items, { nonce: batchNonce ?? undefined });
 
     // ⑧ 建 run：走**站内幂等台账**（键由本批 child_run_ids 派生，见 `noticeDeliveryKey`）。
     //    `record` 由 postMessage 在它自己的业务事务里调 ⇒ 「消息/run 写入」与「台账转 done」同一次
@@ -542,6 +596,8 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
       }, (record) => post(pool, {
         userId: session.user_id, sessionId, content, attachments: [],
         triggerKind: 'synthetic', synthetic: true, notify: deps.notifyRunEnqueued, record,
+        // 评审二轮 HIGH-3：与会话状态/阻塞标记的核验**同一个事务、同一把行锁**（postMessage 里实现）
+        requireAcceptingNotifications: true,
       }));
     } catch (err) {
       return await releaseAfterFailedDelivery(pool, { sessionId, claimed, err, log });
@@ -594,8 +650,11 @@ async function releaseAfterFailedDelivery(pool, { sessionId, claimed, err, log }
     if (log?.info) log.info(`subagent-notify: 同批已有投递器在建 run（留 delivering）session=${sessionId}`);
     return { blocked: 'deliver_in_flight' };
   }
+  // 会话级永久拒 ⇒ 钉 discarded。`session_notify_blocked` 是 postMessage 在**同一事务同一把行锁**下
+  // 给出的裁决（评审二轮 HIGH-3）：用户已经叫停/归档/下线，这条通知到此为止，不再重投。
   const permanent = status === 404
-    || ['session_not_found', 'session_archived', 'session_read_only', 'parent_session_gone'].includes(code);
+    || ['session_not_found', 'session_archived', 'session_read_only', 'parent_session_gone',
+      'session_notify_blocked', 'user_not_active'].includes(code);
   if (permanent) {
     await pool.query(
       `UPDATE ${NOTIFY_TABLE} SET status = 'discarded', claimed_at = NULL
@@ -629,38 +688,53 @@ async function parentStillAccepting(pool, sessionId, claimed) {
 }
 
 /**
- * 「这个会话此刻有没有**当前就能投递**的用户输入」——没有就返回 null。
+ * 「这个会话此刻有没有**当前就能投递**的用户输入」——没有就返回 null（判定表逐条同尺）。
  *
- * 为什么不用 `queued_inputs` 现成的投递器判断：它只认「正常终态」这个时机，而这里要问的是
- * 「此刻投得出去吗」。判定与 `queued-inputs.js` 的投递资格**共用一把尺**（`NORMAL_END_REASONS`
- * 从那里 import，见文件头），不复制一份。
+ * ⚠ 列名与判定表的出处（评审二轮 HIGH-1）：曾经写成 `queued_inputs.delivered_run_id`，而那一列**不存在**
+ * （`delivered_run_id` 是**推送帧**里的字段名，库里叫 `queued_inputs.run_id`）——真库报「列不存在」被外层
+ * catch 成 `deliver_error`，通知从此永远投不出去且界面毫无线索。同类的还有 `runs.finished_at`（库里是
+ * `ended_at`）与 `runs.attempts/max_attempts`（在 `run_queue` 上）。所以这里只列真正存在的列，判定表
+ * 逐条对齐 `queued-inputs.js#drainQueuedInputs`：steer 无条件投；follow_up 看最近一次终态的 reason
+ * （`NORMAL_END_REASONS` 从那里 import）。`portal/test/subagent-notify-schema-columns.test.js` 会拿
+ * schema.sql + 全部迁移建出的列集合来钉这件事，不再靠人眼。
  */
 async function hasDeliverableUserInput(pool, sessionId) {
-  const res = await pool.query(
-    `SELECT q.id, q.kind
+  // ① 队头（认领口径与 queued-inputs 的 CLAIMABLE 同形：pending 或认领过期）
+  const head = await pool.query(
+    `SELECT q.kind, q.position
        FROM queued_inputs q
-      WHERE q.session_id = $1 AND q.status = 'pending'
-        AND EXISTS (SELECT 1 FROM runs r
-                     WHERE r.session_id = q.session_id
-                       AND r.status IN ('finished','failed')
-                       AND jsonb_typeof(r.termination) = 'object'
-                       AND (
-                             (q.kind = 'steer'
-                              AND r.termination->>'reason' IN ${sqlStringList([...NORMAL_END_REASONS])})
-                          OR (q.kind = 'follow_up'
-                              AND r.termination->>'reason' <> 'lost'
-                              AND r.termination->>'reason' <> 'aborted'
-                              AND COALESCE(r.attempts, 1) < COALESCE(r.max_attempts, 3))
-                           )
-                       AND NOT EXISTS (SELECT 1 FROM queued_inputs d
-                                        WHERE d.delivered_run_id = r.id))
-      ORDER BY q.created_at
+      WHERE q.session_id = $1
+        AND (q.status = 'pending'
+             OR (q.status = 'delivering' AND q.claimed_at < now() - make_interval(secs => $2::int)))
+      ORDER BY CASE q.kind WHEN 'steer' THEN 0 ELSE 1 END, q.position
+      LIMIT 1`,
+    [sessionId, Math.round(CLAIM_STALE_MS / 1000)],
+  );
+  const row = head.rows?.[0];
+  if (!row) return null;
+  if (row.kind === 'steer') return row;   // 队头是 steer ⇒ 无条件投（它就是造成这次终态的原因）
+
+  // ② 队头是 follow_up ⇒ 要看「最近一次终态」够不够投（判定表与 drainQueuedInputs 逐条同尺）
+  const last = await pool.query(
+    `SELECT r.id, r.termination
+       FROM runs r
+      WHERE r.session_id = $1 AND r.status IN ('finished', 'failed')
+      ORDER BY r.queued_at DESC
       LIMIT 1`,
     [sessionId],
   );
-  return res.rows?.[0] ?? null;
+  const run = last.rows?.[0];
+  if (!run) return null;
+  const reason = typeof run.termination?.reason === 'string' ? run.termination.reason : '';
+  if (NORMAL_END_REASONS.has(reason)) return row;
+  if (reason !== 'aborted') return null;
+  const steered = await pool.query(
+    `SELECT 1 FROM queued_inputs q
+      WHERE q.kind = 'steer' AND q.interrupted_run_id = $1 LIMIT 1`,
+    [run.id],
+  );
+  return (steered.rows?.length ?? 0) > 0 ? row : null;
 }
-
 /** 子会话标题（身份行用；读不到就用 null，标题只是「让模型知道是哪个子」的提示，不影响正确性）。 */
 async function loadChildTitles(pool, sessionIds) {
   const ids = (Array.isArray(sessionIds) ? sessionIds : []).filter(Boolean);

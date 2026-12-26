@@ -3665,3 +3665,68 @@ test('HTTP：GET /api/admin/llm/providers/:id/upstream-models —— 200/401/404
     await new Promise((resolve) => stub.close(resolve));
   }
 });
+
+test('postMessage 的 requireAcceptingNotifications：闸门跑在事务内、任何写之前；不传则一句都不问（#1303 T10 二轮 HIGH-3）', async () => {
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  const seen = [];
+  let gateAccepting = false;
+  const client = {
+    async query(sql) {
+      const s = String(sql).replace(/\s+/g, ' ').trim();
+      seen.push(s);
+      if (s === 'BEGIN' || s === 'COMMIT' || s === 'ROLLBACK') return { rows: [] };
+      if (s.includes('pg_advisory_xact_lock')) return { rows: [] };
+      if (s.includes('FROM chat_sessions s') && s.includes('FOR UPDATE')) {
+        return { rows: [{ id: sessionId, user_id: 'u1', project_id: null, cwd: '~/projects/p', title: 't', model: null, status: 'active', last_seq: 0 }] };
+      }
+      if (s.includes('FROM runs WHERE session_id')) return { rows: [] };
+      if (s.includes('AS accepting')) return { rows: [{ accepting: gateAccepting }] };
+      if (s.includes('SELECT fde_name FROM users WHERE id')) return { rows: [{ fde_name: 'alice' }] };
+      if (s.includes('FROM containers')) return { rows: [{ id: 'c1' }] };
+      if (s.includes('notify_blocked_at')) return { rows: [], rowCount: 0 };
+      throw new Error('harness-stop');   // 断言只关心「闸在哪、有没有问」，后面的写入链不必走完
+    },
+    release() {},
+  };
+  const pool = {
+    async query(sql) {
+      const s = String(sql).replace(/\s+/g, ' ').trim();
+      if (!/^SELECT 1 FROM fde_llm_bindings b\b/.test(s)) throw new Error(`unexpected pool SQL: ${sql}`);
+      return { rows: [{ '?column?': 1 }] };
+    },
+    connect: async () => client,
+  };
+
+  // A：会话被用户停住（notify_blocked_at 已写）⇒ 409，且**一条写语句都没发**（消息与 run 都不落）
+  gateAccepting = false;
+  await assert.rejects(
+    () => postMessage(pool, { userId: 'u1', sessionId, content: 'hi', attachments: [], requireAcceptingNotifications: true }),
+    (err) => {
+      assert.equal(err.code, 'session_notify_blocked');
+      assert.equal(err.httpStatus, 409);
+      return true;
+    },
+  );
+  const gateAt = seen.findIndex((s) => s.includes('AS accepting'));
+  assert.ok(gateAt > 0, '闸门必须真的问过一次（在会话行 FOR UPDATE 之后）');
+  assert.ok(seen.slice(0, gateAt).some((s) => s.includes('FROM chat_sessions s') && s.includes('FOR UPDATE')),
+    '闸要跑在会话行锁之内——与 stopSessionOnce 抢同一把锁才互斥');
+  assert.ok(!seen.some((s) => s.startsWith('INSERT INTO messages') || s.startsWith('INSERT INTO runs')),
+    '被闸拦住就不许留下任何一行（零新 run 的判据）');
+
+  // B：不传这个开关 ⇒ 压根不问那道闸（用户面发消息与教练/宏的既有行为一字不变）
+  seen.length = 0;
+  await assert.rejects(() => postMessage(pool, { userId: 'u1', sessionId, content: 'hi', attachments: [] }), () => true);
+  assert.ok(!seen.some((s) => s.includes('AS accepting')), seen.join('\n'));
+
+  // C：闸门放行 ⇒ 继续往下走（证明它不是无条件拒）
+  gateAccepting = true;
+  seen.length = 0;
+  await postMessage(pool, { userId: 'u1', sessionId, content: 'hi', attachments: [], requireAcceptingNotifications: true })
+    .catch((e) => { if (e.message !== 'harness-stop') throw e; });
+  assert.ok(seen.some((s) => s.includes('AS accepting')), seen.join('\n'));
+  // 放行之后流程照常往下走（夹具只演到容器闸那一步，后面的写入链由同文件既有测试覆盖）
+  const gateIdx = seen.findIndex((s) => s.includes('AS accepting'));
+  const contIdx = seen.findIndex((s) => s.includes('FROM containers'));
+  assert.ok(gateIdx >= 0 && contIdx > gateIdx, '闸门放行后必须继续（不是无条件拒）：\n' + seen.join('\n'));
+});

@@ -101,7 +101,8 @@ const RESERVED_MIGRATION_NUMS = new Set([]);
 // 现势（issue #1303 T10）：本单追加 `0073-subagent-notify-outbox.sql`（`subagent_run_notifications`
 //   后台子 run 终态通知 outbox：主键 = `child_run_id`（同事务写入天然幂等）+ `status` 四值 CHECK
 //   ('pending','delivering','delivered','discarded') + `outcome jsonb CHECK (jsonb_typeof(outcome)='object')`
-//   + 部分索引 WHERE status='pending'；零存量数据、baseline 不回写）⇒ head 72 → 73。
+//   + 部分索引 WHERE status IN ('pending','delivering')（谓词要装下过期认领，见 0073 注释）
+//   + runs.background / chat_sessions.notify_blocked_at 两处 additive 加列；零存量数据、baseline 不回写）⇒ head 72 → 73。
 const MIGRATION_HEAD = 73;
 const MIGRATION_NUMS = Array.from({ length: MIGRATION_HEAD }, (_, i) => i + 1)
   .filter((n) => !RESERVED_MIGRATION_NUMS.has(n));
@@ -3134,6 +3135,15 @@ test('迁移 0073-subagent-notify-outbox：subagent_run_notifications（主键 =
 
   // 认领过期重投与投递记账
   assert.match(sql, /claimed_at\s+timestamptz/, 'claimed_at：delivering 的过期重认领判据');
+  // 评审二轮 HIGH-2：边界 nonce 必须是**列**——幂等键按本批 child_run_ids 派生，prompt 里带 nonce，
+  // 每次现生成就会「同键不同体」⇒ idempotency_key_reuse 死循环（长注写在迁移里，这里钉形状）。
+  assert.match(sql, /delivery_nonce\s+text CHECK \(delivery_nonce IS NULL OR char_length\(delivery_nonce\) BETWEEN 8 AND 64\)/,
+    'delivery_nonce：长度上下界让空串/伪造值响亮失败，而不是等到投递时才炸');
+  // 评审小项 7：两处加列的 DO 校验要连**类型**一起看（只查存在性会放过被手改类型的漂移）
+  assert.match(sql, /WHERE table_name = 'runs' AND column_name = 'background'\s+AND data_type = 'boolean'/,
+    'runs.background 的形状校验含 boolean 类型（应用按布尔读写，text 列会在真库报 operator does not exist）');
+  assert.match(sql, /WHERE table_name = 'chat_sessions' AND column_name = 'notify_blocked_at'\s+AND data_type = 'timestamp with time zone'\s+AND is_nullable = 'YES'/,
+    'notify_blocked_at：timestamptz 且可空（NULL = 未阻塞，旧数据零改写）');
   assert.match(sql, /delivered_run_id uuid REFERENCES runs \(id\) ON DELETE SET NULL/, 'delivered_run_id：这条通知变成了哪个 run');
   assert.match(sql, /delivered_at\s+timestamptz/, 'delivered_at：投递时刻');
   // ⑤ 事务边界归 runner；本迁移零存量数据

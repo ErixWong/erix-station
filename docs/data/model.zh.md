@@ -1239,20 +1239,23 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 | 列 | 类型 | 约束 | 说明 |
 |---|---|---|---|
-| `child_run_id` | `uuid` | **`PRIMARY KEY`**，`REFERENCES runs (id) ON DELETE CASCADE` | **主键就是子 run**。终态产出点有六处（报终态 U2、reaper 两分支、release 两分支、`stopSession` 级联、`compensateAbandonedChildRun`），同一次终态被其中两条各走一遍是**常态**（reaper 与迟到的 U2 会撞）。用 run id 当主键 ⇒「同事务写一条」天然幂等（`ON CONFLICT DO NOTHING`）：不需要另设幂等台账，而「同一个子的终态被投两次」在形状上就写不出来。`ON DELETE CASCADE`：子 run 被删，它没送出去的通知随之消失 |
+| `child_run_id` | `uuid` | **`PRIMARY KEY`**，`REFERENCES runs (id) ON DELETE CASCADE` | **主键就是子 run**。终态调用点有七处（U2 报终态、reaper 两分支、release 两分支、`compensateAbandonedChildRun`——这六处都在 `internal.js`——外加 `sessions.js` 的 `stopSession` 级联），同一次终态被其中两条各走一遍是**常态**（reaper 与迟到的 U2 会撞）。用 run id 当主键 ⇒「同事务写一条」天然幂等（`ON CONFLICT DO NOTHING`）：不需要另设幂等台账，而「同一个子的终态被投两次」在形状上就写不出来。`ON DELETE CASCADE`：子 run 被删，它没送出去的通知随之消失 |
 | `child_session_id` | `uuid` | `NOT NULL REFERENCES chat_sessions (id) ON DELETE CASCADE` | 通知要说清楚是哪个子会话产出的 |
 | `parent_session_id` | `uuid` | `NOT NULL REFERENCES chat_sessions (id) ON DELETE CASCADE` | 要通知谁。投递闸门问的是「**这个**会话空不空」，所以「某个父会话的待投通知」是本表的主查询，下面那个部分索引就建在同一条谓词上。⚠ **不在投递时从 `chat_sessions.parent_session_id` 现推**：子会话可能已被删/被归档，而通知还得投得出去——落库那一刻的父会话 id 是**事实**，事后推导是**猜测** |
 | `parent_run_id` | `uuid` | `REFERENCES runs (id) ON DELETE SET NULL` | 派生这个子的那次父 run（旧数据/异常路径可空）。审计锚点：「这条通知是哪次派生活儿的」；**不参与闸门判定** |
 | `status` | `text` | `NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivering', 'delivered', 'discarded'))` | `pending` → `delivering`（已 CAS 认领，正在建 synthetic run）→ `delivered`。`discarded` 是**用户意图**的终态（停父 / 归档 / 下线），不是失败。认领用 CAS 是因为认领与建 run 跨**两次提交**（`postMessage` 自开事务并锁 `chat_sessions`，同事务内调它会自锁）：中间崩一次那行就停在 `delivering`，靠 `claimed_at` 过期重认领捞回（与 `queued_inputs#CLAIM_STALE_MS` 同一形状，本站第三处同型租约） |
 | `outcome` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(outcome) = 'object')` | **终态摘要，不是子的全部输出**：`{status, reason?, error_code?, error_message?}`，全是终态那一刻已在手的值。把可能几百 KB 的正文抄进 outbox 是把事件日志当数据存——正文由投递侧现读现截（`subagent-notify.js#SUBAGENT_NOTIFY_TEXT_MAX_CHARS`）。分层同 0036/0046/0071：枚举在应用侧，DB 只保证形状 |
 | `claimed_at` | `timestamptz` | 可空 | 置 `delivering` 时写；过期重认领的判据读它 |
+| `delivery_nonce` | `text` | `CHECK (delivery_nonce IS NULL OR char_length(delivery_nonce) BETWEEN 8 AND 64)` | 本次投递的**边界 nonce**：认领时写一次（`COALESCE` 让重领复用首值），投递器据此算出逐字相同的 prompt ⇒ 同一把幂等键 ⇒ 崩溃重投命中回放而不是 `idempotency_key_reuse`。随机值存在库里 ⇒ 子伪造不出边界（评审二轮 HIGH-2） |
+| `delivery_nonce` | `text` | `CHECK (delivery_nonce IS NULL OR char_length(delivery_nonce) BETWEEN 8 AND 64)` | 本次投递的**边界 nonce**：认领时写一次（`COALESCE` 让重领复用首值），投递器据此算出逐字相同的 prompt ⇒ 同一把幂等键 ⇒ 崩溃重投命中回放而不是 `idempotency_key_reuse`。随机值存在库里 ⇒ 子伪造不出边界（评审二轮 HIGH-2） |
+| `delivery_nonce` | `text` | `CHECK (delivery_nonce IS NULL OR char_length(delivery_nonce) BETWEEN 8 AND 64)` | 本次投递的**边界 nonce**：认领时写一次（`COALESCE` 让重领复用首值），投递器据此算出逐字相同的 prompt ⇒ 同一把幂等键 ⇒ 崩溃重投命中回放而不是 `idempotency_key_reuse`。随机值存在库里 ⇒ 子伪造不出边界（评审二轮 HIGH-2） |
 | `delivered_run_id` | `uuid` | `REFERENCES runs (id) ON DELETE SET NULL` | 这条通知变成了哪个 synthetic run——「这条通知去哪了」必须可回答，否则界面上一切都无从解释 |
 | `delivered_at` | `timestamptz` | 可空 | 投递时刻（服务端时钟） |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 落库先后即投递先后（合并成一个 run 时叙事顺序靠它） |
 
 **值域 / 状态机**：`pending → delivering → delivered`；`pending`/`delivering → discarded`；认领失败或撞 `run_in_progress` 会把 `delivering` **退回 `pending`**（这一行没被消费，下一个触发点再来）。每一态的生产者与消费者逐条见 §2.10。
 
-**谁写谁读**：写 = 六处子终态产出点（`internal.js#finishRun`、`reapExpiredRuns` 两分支、`releaseRun` 两分支、`compensateAbandonedChildRun`、`sessions.js#stopSessionOnce` 的子级联），每一处都与 `UPDATE runs … 终态` 落在**同一事务**；丢弃 = `sessions.js#stopSessionOnce` / `archiveSession` / `offboarding.js`。读与投递 = `subagent-notify.js#deliverPendingNotifications`，触发点在子终态提交之后与 `drainQueueAfterRun` 之后；它把同一个父会话的全部 pending 行**合并成一个** synthetic run，并按队列投递的形状推浏览器帧（`delivered_run_id`）。回滚：`DROP TABLE IF EXISTS subagent_run_notifications;`——里面装的是没送出的消息，删掉只是让后台子的终态不再自动通知父（用户仍自己看子会话）。
+**谁写谁读**：写 = 七处子终态调用点（`internal.js#finishRun`、`reapExpiredRuns` 两分支、`releaseRun` 两分支、`compensateAbandonedChildRun` ⇒ internal.js 六处；`sessions.js#stopSessionOnce` 的子级联 ⇒ sessions.js 一处），每一处都与 `UPDATE runs … 终态` 落在**同一事务**；丢弃 = `sessions.js#stopSessionOnce` / `archiveSession` / `offboarding.js`。读与投递 = `subagent-notify.js#deliverPendingNotifications`，触发点在子终态提交之后与 `drainQueueAfterRun` 之后；它把同一个父会话的全部 pending 行**合并成一个** synthetic run，并按队列投递的形状推浏览器帧（`delivered_run_id`）。回滚：`DROP TABLE IF EXISTS subagent_run_notifications;`——里面装的是没送出的消息，删掉只是让后台子的终态不再自动通知父（用户仍自己看子会话）。
 
 ---
 
@@ -1468,7 +1471,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 | 状态 | 含义 | 谁写（生产者） | 谁读（消费者） |
 |---|---|---|---|
-| `pending` | 子的终态还没告诉父 | 六处子终态产出点，**同一事务**内与 `UPDATE runs … 终态` 一起写（`internal.js#finishRun`、`reapExpiredRuns` ①②、`releaseRun` cancelled / `failed_max_attempts`、`compensateAbandonedChildRun`、`sessions.js#stopSessionOnce` 子级联）——`ON CONFLICT (child_run_id) DO NOTHING` ⇒ 同一终态走两遍只落一行 | `subagent-notify.js#deliverPendingNotifications`（按父会话一次取全部 pending），以及下面的丢弃路径 |
+| `pending` | 子的终态还没告诉父 | 七处子终态调用点（internal.js 六处 + sessions.js 级联一处），**同一事务**内与 `UPDATE runs … 终态` 一起写（`internal.js#finishRun`、`reapExpiredRuns` ①②、`releaseRun` cancelled / `failed_max_attempts`、`compensateAbandonedChildRun`、`sessions.js#stopSessionOnce` 子级联）——`ON CONFLICT (child_run_id) DO NOTHING` ⇒ 同一终态走两遍只落一行 | `subagent-notify.js#deliverPendingNotifications`（按父会话一次取全部 pending），以及下面的丢弃路径 |
 | `delivering` | 已 CAS 认领，正在建 synthetic run | `deliverPendingNotifications`（`UPDATE … SET status='delivering', claimed_at=now() WHERE status='pending'` 或 `claimed_at` 过期 ⇒ 0 行就是被人抢先，本轮放弃） | 同一函数写后续态；中间崩一次由下一个触发点按 `claimed_at` 过期捞回 |
 | `delivered` | 已起 synthetic run（`runs.trigger_kind='synthetic'`） | `deliverPendingNotifications` 在 `sessions.js#postMessage` 返回后写 `delivered_run_id` / `delivered_at` | 读侧（哪条通知变成了哪个 run）；浏览器帧 `queue_update.delivered_run_id` |
 | `discarded` | **用户叫了停** —— 这条通知永远不会投 | `sessions.js#stopSessionOnce`（停父，含级联）、`sessions.js#archiveSession`、`offboarding.js`（用户下线）—— 全部与停/归档写库同事务 | 没有人会再投它；验收判据「停父后零新 run」就钉在这个状态上 |

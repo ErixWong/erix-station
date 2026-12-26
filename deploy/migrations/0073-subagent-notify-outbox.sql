@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS subagent_run_notifications (
                   CHECK (status IN ('pending', 'delivering', 'delivered', 'discarded')),
   outcome         jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(outcome) = 'object'),
   claimed_at      timestamptz,
+  -- 本次投递的边界 nonce（评审二轮 HIGH-2）。为什么必须是**列**而不是每次现生成：幂等键由本批
+  --   child_run_ids 确定性派生，而 prompt 里带着 nonce——每次现生成就是「同键不同内容」，站内幂等
+  --   台账会报 idempotency_key_reuse，崩溃后重投永远投不出去（正是本表要解决的窗口）。认领时写一次、
+  --   重领复用（COALESCE），于是同一批重投算出逐字相同的 prompt 与哈希 ⇒ 命中回放、拿回同一个 run。
+  --   长度上下界是让「伪造/空串」响亮失败；随机性来自 gen_random_uuid()，子输出猜不到 ⇒ 边界不可伪造。
+  delivery_nonce  text CHECK (delivery_nonce IS NULL OR char_length(delivery_nonce) BETWEEN 8 AND 64),
   delivered_run_id uuid REFERENCES runs (id) ON DELETE SET NULL,
   delivered_at    timestamptz,
   created_at      timestamptz NOT NULL DEFAULT now()
@@ -94,12 +100,15 @@ CREATE INDEX IF NOT EXISTS subagent_run_notifications_pending_idx
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS background boolean NOT NULL DEFAULT false;
 DO $$
 BEGIN
+  -- 形状校验要连**类型**一起看（评审小项 7）：只查存在性会放过「被手改成 text」这种漂移——
+  --   应用侧按布尔读写（`r.background = true`），text 列会在真库里报 operator does not exist。
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns
                   WHERE table_name = 'runs' AND column_name = 'background'
+                    AND data_type = 'boolean'
                     AND is_nullable = 'NO' AND column_default = 'false') THEN
-    RAISE EXCEPTION '0073: runs.background 漂移（应为 NOT NULL DEFAULT false）';
+    RAISE EXCEPTION '0073: runs.background 漂移（应为 boolean NOT NULL DEFAULT false）';
   END IF;
-END $$;
+END $;
 
 -- `chat_sessions.notify_blocked_at`：**用户已经叫停/归档/下线这个会话**的持久事实（评审 P1-3）。
 --   为什么不能只看 `chat_sessions.status`：停父不改变会话状态（会话还 `active`，用户随时能再发），
@@ -109,6 +118,17 @@ END $$;
 --   消息（`postMessage`）⇒ 这个会话重新活着，之后的后台子终态又该通知它。
 --   `NULL` = 未阻塞（默认，旧数据全部如此）⇒ 旧代码不读它，additive。
 ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS notify_blocked_at timestamptz;
+-- 同上：连类型与可空性一起校验。可空是刻意的（`NULL` = 未阻塞，旧数据零改写）；类型必须是
+--   timestamptz——写侧用 `now()` 写、投递器用 `IS NULL` 判，漂成 text 就永远判不出「已阻塞」。
+DO $
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_name = 'chat_sessions' AND column_name = 'notify_blocked_at'
+                    AND data_type = 'timestamp with time zone'
+                    AND is_nullable = 'YES') THEN
+    RAISE EXCEPTION '0073: chat_sessions.notify_blocked_at 漂移（应为 timestamptz 可空）';
+  END IF;
+END $;
 
 -- 重放证据（纯读）：第二遍应与第一遍一致（本迁移不动数据）。
 DO $$
@@ -126,9 +146,11 @@ BEGIN
   SELECT COUNT(*) INTO n FROM subagent_run_notifications;
   RAISE NOTICE '0073: subagent_run_notifications 存在 = % / 主键(=child_run_id) = % / FK = % / pending 索引 = % / 通知 % 行',
     has_tbl, has_pk, has_fk, has_idx, n;
-  RAISE NOTICE '0073: runs.background = % / chat_sessions.notify_blocked_at = %',
+  RAISE NOTICE '0073: runs.background = % / chat_sessions.notify_blocked_at = % / delivery_nonce = %',
     EXISTS (SELECT 1 FROM information_schema.columns
              WHERE table_name = 'runs' AND column_name = 'background'),
     EXISTS (SELECT 1 FROM information_schema.columns
-             WHERE table_name = 'chat_sessions' AND column_name = 'notify_blocked_at');
+             WHERE table_name = 'chat_sessions' AND column_name = 'notify_blocked_at'),
+    EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'subagent_run_notifications' AND column_name = 'delivery_nonce');
 END $$;
