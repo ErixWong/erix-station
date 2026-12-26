@@ -339,6 +339,8 @@ export function createStationDelegation(o = {}) {
 
   return {
     definition: modelFacingDefinition,
+    // issue #1301：暴露 runChild 供单测直接驱动「请求形状 + 归一」（非对外契约，与 testMakeRunCtx 同例）。
+    runChild,
     rosterDir,
     leaseDir,
     transcriptsDir,

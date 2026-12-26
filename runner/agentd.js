@@ -668,7 +668,7 @@ async function startSubagentWorker(ticket, opts) {
   }
   // 子 runStart 与父同形状（子 ticket 由 portal 渲染好 git_identity/role 等），额外带 session_kind + 子账本镜像名，
   // 并**覆盖** delegation_dir 为继承的共享目录。子 profile 的具体剪裁在 worker 侧（据 session_kind）。
-  const runStart = {
+  const childRunStart = {
     run_id: childRunId,
     session_id: ctx.sessionId,
     message_id: ticket.run.message_id ?? null,
@@ -707,7 +707,7 @@ async function startSubagentWorker(ticket, opts) {
     ctx.deadlineTimer.unref?.();
   }
   try {
-    spawnWorker(ctx, runStart);
+    spawnWorker(ctx, childRunStart);
     log('info', 'subagent worker spawned', { run_id: childRunId, parent_run_id: parentCtx.runId, child_key: childKey, pid: ctx.workerPid, cwd });
   } catch (err) {
     log('warn', 'subagent fork failed', { run_id: childRunId, err: String(err?.message ?? err) });

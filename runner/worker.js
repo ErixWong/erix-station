@@ -1145,14 +1145,18 @@ async function startRun(msg) {
   //   也不挂（工具与依赖同生共死）。审查 run 三样一起不给。
   /* #261204-10:fold-slot:start */
   let foldSlot;
-  if (!reviewOnly && !isSubagent) {
+  if (!reviewOnly) {
     try { foldSlot = await modelProvider.resolve('fold'); } catch { foldSlot = undefined; }
   }
-  // 子 run（isSubagent）与审查 run 一样不给 recall（子 profile 只留 file + shell）。
-  const recallAssembly = buildRecallAssembly({ reviewOnly: reviewOnly || isSubagent, foldSlot, readLedgerRows: () => store.load(transcriptKey) });
+  // 装配点（可测面：本块只用注入形参 reviewOnly/store/transcriptKey，**不得**引用模块级 isSubagent）。
+  // 子 run 不给 recall 的收控在块外按 isSubagent 覆盖（见下方 `recallUse`），以免本可测块 ReferenceError。
+  const recallAssembly = buildRecallAssembly({ reviewOnly, foldSlot, readLedgerRows: () => store.load(transcriptKey) });
   /* #261204-10:fold-slot:end */
+  // #1301：子 run（isSubagent）与审查 run 一样不给 recall（子 profile 只留 file + shell）。
+  // 块内只能用注入的 reviewOnly，故在块外按 isSubagent 覆盖成「审查同构」的空装配（schemas 空、无端口）。
+  const recallUse = isSubagent ? buildRecallAssembly({ reviewOnly: true, foldSlot: undefined, readLedgerRows: () => [] }) : recallAssembly;
   // 路由集与工具面同源：`recall_ask` 未挂（端口缺席）时不在集里 ⇒ 即使被叫到也不走 recall 分支。
-  const recallToolNames = new Set(recallAssembly.schemas.map((s) => s.name));
+  const recallToolNames = new Set(recallUse.schemas.map((s) => s.name));
   // issue #537 装配点②（baseToolSchemas，送给模型的面）：**必须与装配点①同口径**——只改一处等于没改。
   // 工单 261214-17：只有技能进场景（MCP 侧只留 `mcp` 网关一个直接声明工具，
   // 不再有 `mcp__*` 的 direct 展开与 deferred 场景）。
@@ -1168,7 +1172,7 @@ async function startRun(msg) {
           ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas,
           ...(mcpPlatformTool ? mcpPlatformTool.schemas : []),
           // 工单 261204-09 / 261204-10：两个 recall 工具；审查 run 已在上面的 `filterReviewSchemas` 分支隔掉。
-          ...recallAssembly.schemas,
+          ...recallUse.schemas,
         ],
     scenes: (reviewOnly || isSubagent) ? [] : [...skillScenes],
   });
@@ -1235,11 +1239,11 @@ async function startRun(msg) {
     //   `recallProvider` 仍经 `capabilities.ports.recallProvider` 由引擎注入进 `options.context`（本处只转发）。
     if (!reviewOnly && recallToolNames.has(options.name)) {
       if (options.name === 'recall_ask') {
-        return recallAssembly.askTools.executeTool(
+        return recallUse.askTools.executeTool(
           options.name, options.input, { ...options.context, signal: options.signal },
         );
       }
-      return recallAssembly.readTools.executeTool(options);
+      return recallUse.readTools.executeTool(options);
     }
     // 工单 261214-17：**第五条路由分支**（与 delegate / notes / skills / mcp / recall 并列）。
     // `scene_tools` 不送进 `createToolRegistry`：registry 会先按它自己的 schema 校验，形状不对。
@@ -1487,9 +1491,10 @@ async function startRun(msg) {
           // 决策者 2026-12-14：`runContextSection` 紧跟 SYSTEM_PROMPT——它讲的是「你在哪个目录」，
           // 排在其余按工位变化的内容之前；同目录下逐字节相同（cwd 改绑那一次会重算前缀，见上）。
           // 防漂移锁：runner/test/system-prompt.test.js 数本行的拼装形状（裸常量 = 注入整条死掉且不报错）。
-          system: isSubagent
-            ? CHILD_SYSTEM_PROMPT + runContextSection
-            : SYSTEM_PROMPT + runContextSection + agentsMdSection + roleSection + mcpCatalogSection + capabilitySection + localeSection,
+          system: SYSTEM_PROMPT + runContextSection + agentsMdSection + roleSection + mcpCatalogSection + capabilitySection + localeSection,
+          // issue #1301：子 run 用**子 profile 的 system**（放在父字面量之后，用 spread 覆盖；object
+          // 后键胜出 ⇒ 子拿到 CHILD_SYSTEM_PROMPT，父不变）。父拼装字面量逐字保留（system-prompt 锁钉它）。
+          ...(isSubagent ? { system: CHILD_SYSTEM_PROMPT + runContextSection } : {}),
           wrapup: false,
           ...buildEngineSeedOptions({ resume: transcriptPlan.resume === true, task }),
         },
@@ -1807,8 +1812,8 @@ async function startRun(msg) {
       // `context.recallProvider` ⇒ 工具本身返 `status:"unavailable"`、不拿主模型顶（决策 #7）；
       // 而工具面已经同批收掉 `recall_ask`，模型根本看不见它（工单 261204-10）。端口形状由引擎校验：
       // `createOpenAIProvider` 返回带 `chat` 的对象，落在它认的 `{chat}`/函数两形态之一。
-      ...(recallAssembly.recallProviderPort
-        ? { capabilities: { ports: { recallProvider: recallAssembly.recallProviderPort } } }
+      ...(recallUse.recallProviderPort
+        ? { capabilities: { ports: { recallProvider: recallUse.recallProviderPort } } }
         : {}),
       // ADR-015：notes 工厂 semanticStateProvider 透传——引擎在
       // context 折叠重建 run state 时回调（宿主契约 §Run state），返回 {text, version, status}
