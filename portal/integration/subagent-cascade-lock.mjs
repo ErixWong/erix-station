@@ -11,6 +11,8 @@
 //
 // 建库/清库自带：一次性库 `ci_1302_cascade`（`docs/data/schema.sql` + `deploy/migrations/*.sql` 全量），
 // 结束 `DROP DATABASE`。⚠ 只在一次性库里跑，**不动 dev 库**。可重复跑。
+// ⚠ 库名 `ci_1302_cascade` **专供本脚本**：开局就无条件 `DROP … WITH (FORCE)` 同名库（可重复跑的
+//   代价就是「这个名字归我」）——别在同一个集群里拿它放别的数据。
 //
 // 跑法：
 //   node portal/integration/subagent-cascade-lock.mjs
@@ -65,6 +67,23 @@ const CHILD_RUN_RUNNING = 'ffffffff-6666-4666-8666-ffffffffffff';
 
 let admin;
 let db;
+
+/**
+ * 收尾清库（F5，评审 cp-2612262331）。**顺序不能反**：PG 不许删「当前正连着」的库，而 `db`
+ * 那个池就挂在 `TEST_DB` 上 ⇒ 必须先 `db.end()` 再由 `admin` 执行 `DROP DATABASE`
+ *（上一版失败路径拿 `db` 去删自己的库、还把错误吞掉 ⇒ 遗留库 + 进程挂在没关的池上）。
+ *
+ * 删不掉**不吞**：打出来并抛给调用方 ⇒ 成功路径不会照印 `VERDICT ok`，失败路径也带上清理真相。
+ */
+async function dropTestDb() {
+  if (db) {
+    await db.end();
+    db = null;
+  }
+  await admin.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
+  const left = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [TEST_DB]);
+  if (left.rowCount > 0) throw new Error(`清理未生效：${TEST_DB} 仍留在集群里`);
+}
 
 async function createCleanDb() {
   await admin.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
@@ -325,8 +344,8 @@ async function main() {
   await caseB();
   console.log('  … case C（真死锁 + 重试）');
   await caseC();
-  await db.end().catch(() => {});
-  await admin.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`).catch(() => {});
+  // 清理算判定的一部分：删不掉库就不许报 ok（否则脏集群会被一句 ok 盖过去）。
+  await dropTestDb();
   console.log('VERDICT ok');
   return 0;
 }
@@ -337,7 +356,12 @@ main().then(async (code) => {
   process.exitCode = code;
 }).catch(async (e) => {
   console.error('VERDICT FAIL：', e?.message || e);
-  await db?.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`).catch(() => {});
+  // 失败路径也要真清（用 admin，别用连着测试库的 `db`），清不干净就再打一行真相。
+  try {
+    await dropTestDb();
+  } catch (cleanupErr) {
+    console.error('清理也没收干净：', cleanupErr?.message || cleanupErr);
+  }
   await admin?.end().catch(() => {});
   process.exitCode = 1;
 });
