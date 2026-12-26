@@ -827,9 +827,9 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
     const deadlineMs = Number.isFinite(msg.deadlineMs) && msg.deadlineMs > 0 ? msg.deadlineMs : null;
     // #1314 B3：权威 deadline 从**收到请求**起算（portal 响应也要时间，不能等拿到 ticket 再计时）。
     const deadlineAt = deadlineMs != null ? Date.now() + deadlineMs : null;
-    let ticket;
+    let resp;
     try {
-      ticket = await requestSubagentTicket(parentCtx, { child_run_id: childKey, task, deadlineMs }, deps);
+      resp = await requestSubagentTicket(parentCtx, { child_run_id: childKey, task, deadlineMs }, deps);
     } catch (err) {
       // #1314 Z1/W2：requestSubagentTicket 用**父**的 claim token ⇒ portal 对父侧状态回 409。不能把
       //   所有 409 一律当租约丢失，也不该一律只回包：
@@ -853,11 +853,18 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
       }
       return replyFail(err?.code ?? 'internal', String(err?.message ?? err), err instanceof InternalError ? err.retryable : false);
     }
-    // item 12：新 agentd + 旧 portal（回包无完整 run.id）⇒ **不用父 ticket 兜底**。若旧 portal 平铺回了
+    // portal §9.12a 的真实响应形状：**平铺五键 + 一个嵌套的 `ticket` 对象**
+    //（`{session_id, run_id, claim_token, lease_until, replayed, ticket: {run, claim_token, …}}`；
+    //  ticket 由 `assembleSubagentTicket` 产出，与 claim 给主 run 的 ticket 同形 + `session_kind`/`lease_until`）。
+    // ⚠ 真机 e2e 抓出的缺陷：这里曾把**顶层响应**当 ticket 用（`resp.run`）⇒ `!resp.run` 恒真 ⇒ 每个子 run
+    //   都被判 `subagent_session_unsupported` 秒死；两边单测各自 mock 对方的形状（runner 测 mock 成平铺
+    //   `{run, claim_token}`、portal 测断言嵌套 `ticket`），所以谁都没红。契约以 portal.md §9.12a 为准。
+    const ticket = resp && resp.ticket && resp.ticket.run ? resp.ticket : null;
+    // item 12：新 agentd + 旧 portal（回包无 `ticket`）⇒ **不用父 ticket 兜底**。若旧 portal 平铺回了
     // run_id/claim_token（子行已在 portal 建好）⇒ 用子 token 把它标 failed（#1314 B5），否则回 unsupported。
-    if (!ticket || !ticket.run || !ticket.run.id || typeof ticket.claim_token !== 'string') {
-      const legacyRunId = ticket && (ticket.run_id ?? ticket.run?.id);
-      const legacyToken = ticket && ticket.claim_token;
+    if (!ticket || !ticket.run.id || typeof ticket.claim_token !== 'string') {
+      const legacyRunId = resp && (resp.run_id ?? resp.ticket?.run?.id);
+      const legacyToken = resp && resp.claim_token;
       if (legacyRunId && typeof legacyToken === 'string' && legacyToken !== '') {
         trackTerminal(failChildRowBestEffort({ runId: legacyRunId, claimToken: legacyToken }, 'subagent_session_unsupported', '旧 portal 未回完整子 ticket，子 run 无法启动'));
       }
