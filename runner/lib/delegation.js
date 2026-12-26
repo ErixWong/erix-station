@@ -284,6 +284,13 @@ export function createStationDelegation(o = {}) {
   const markChildTerminal = (runId) => { detachedLive.delete(runId); };
 
   /**
+   * issue #1303（评审 #1322 P1-3）：启动时播种一个仍在跑的 detached 子到存活集（父崩溃重排后新 worker 的
+   * `detachedLive` 为空 ⇒ 首个 reconcile 会误判子 `interrupted`）。worker 顶层 IPC 处理器收到
+   * `SUBAGENT_LIVE_CHILDREN`（经 `detachedSeedSink` 桥接）后逐个调。同步入集，确保首个 reconcile 前已在集。
+   */
+  const markChildLive = (runId) => { if (typeof runId === 'string' && runId !== '') detachedLive.add(runId); };
+
+  /**
    * 透传给 `createDelegateTool` 的取消口子（0.40.1）：不在本进程 owned 的 runId 的 cancel 转交这里。
    * 没接 `submitCancelRequest` ⇒ 不接线（保持旧的 `not_owned`）。抛错 ⇒ 库归一成 `cancel_failed`。
    */
@@ -430,6 +437,8 @@ export function createStationDelegation(o = {}) {
     isRunAlive,
     // issue #1303（评审 #1322）：worker 收到 detached 终态通知后调，从存活集删除（isRunAlive 随之变 false）。
     markChildTerminal,
+    // issue #1303（评审 #1322 P1-3）：启动播种仍在跑的 detached 子（isRunAlive 随之变 true）。
+    markChildLive,
     /**
      * 站内 `delegate` 的收口包装（#1299）。
      * · `model` 非空：`runChild` 请求里没有 model 字段，传了会被静默忽略 ⇒ 响亮拒绝。

@@ -453,3 +453,12 @@ test('T9-TERMINAL-WIRING worker 处理 SUBAGENT_CHILD_TERMINAL→detachedTermina
   const agentdSrc = fs.readFileSync(path.join(RUNNER_DIR, 'agentd.js'), 'utf8');
   assert.match(agentdSrc, /type: MSG\.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx\.runId/, 'agentd 在 detached 终态尽力发通知');
 });
+
+test('T9-SEED-DELEGATION markChildLive 播种使 isRunAlive 为 true（父崩溃重排后新 worker 不再误判 interrupted）', () => {
+  const { del } = mk({ handler: async (req) => ({ __childRunId: req.childRunId }) });
+  assert.equal(del.isRunAlive({ runId: 'seeded-child-1' }), false, '未播种 ⇒ false（旧行为：新 worker detachedLive 空）');
+  del.markChildLive('seeded-child-1');
+  assert.equal(del.isRunAlive({ runId: 'seeded-child-1' }), true, '播种后 ⇒ true');
+  del.markChildLive(''); del.markChildLive(null); // 空/非法 id 不入集
+  assert.equal(del.isRunAlive({ runId: '' }), false, '空 id 不播种');
+});

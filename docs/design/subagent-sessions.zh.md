@@ -273,6 +273,12 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 - **cancelChild（跨进程取消）**：脱离式后台子不在父的 `owned` 表里，`cancel` 经新增的 `subagent_cancel_request`/`subagent_cancel_response` IPC 转交 agentd；agentd 在 `state.runs` 找到在跑的子就 `abortRun(child,'child_cancel')` 后回 `{ok:true,aborted:true}`，找不到回 `{ok:false,reason:'not_found'}`（父侧 `cancelChild` 抛错 ⇒ 库归一成 `cancel_failed`，不谎称取消成功）。
 - **不被父退出级联杀**：`cascadeAbortForegroundChildren` **跳过** `detachedBackground` 的子——父自然退出或被 stop 都不动它；取消只能由父显式发起。前台（`background` 非 true）路径逐字不变。
 
+**二轮收紧（评审 #1322）**：
+- **终态通知只在成功后发**：`subagent_child_terminal`（agentd→worker，令 worker 从 `detachedLive` 删除）由 `reportDetachedChildTerminal` **仅在 `recordChildTerminal` 成功（`ok:true`，含 `alreadyTerminal`）后**发；`ok:false`（如 `not_found`）与抛错一样纳入有限退避重试（`setTimeout` 非阻塞），耗尽仍失败则**不发**通知（`isRunAlive` 保持 true，交 reaper/reconcile 兜底），避免名册未落盘就误置 `isRunAlive=false` 让 reconcile 把在跑记录判 `interrupted`。
+- **关停不写 detached 终态**：`agent_shutdown` 路径对 detached 子**不写名册、不发终态通知、不排重试**（容器是牲口，交给 portal reaper / re-claim）；重试 timer 登记进 `state.detachedRetryTimers`，关停时 `clearDetachedRetryTimers` 统一取消，防 `process.exit` 前抢跑写终态/还槽。
+- **启动播种存活集**：父 worker（崩溃重排后）启动时，agentd 在 `RUN_START` 之前用 `subagent_live_children` 下发该 `parentRunId` 下**仍在跑的 detached 子**列表；worker 在 message handler 里同步 `detachedLive.add`（早到先缓存、`delegation` 就绪即 flush），确保新 worker 首个 reconcile 前就在集里，不会把被保留、仍在跑的子误判 `interrupted`。
+- **终止码同源**：`onWorkerFinished`、`onWorkerExit`、`cleanupRun` 的回父/名册/portal 三处共用 `hostAuthoritativeChildReason`/`subagentExitCode` 一张表（`child_timeout→timeout`、`child_cancel/stop*/revoked/parent_run_not_active→aborted`、`lease_lost→lease_lost`、纯崩溃→`failed`），portal 终态与 roster 恒一致、不谎报。
+
 M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保证名册/租约正确、终态不谎报。
 
 **跨 PR 契约（T10）**：agentd → portal 的 `POST /api/internal/subagent-sessions` 请求体对后台子透传 `background:true`（前台不带）；portal 把它存到子 run 上，outbox **只对后台子**写终态通知（避免前台子终态重复通知父）。runner 侧只负责透传 + 判据。
@@ -286,3 +292,7 @@ M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保�
 | `replyToParent`(detached) ⇒ `recordChildTerminal` 写名册终态 + 还槽、不再发 IPC；`aborted` 不谎报 `failed`；无记录 ⇒ `not_found` | 同上 `T9-RECORD-OK` / `T9-RECORD-ABORT` / `T9-RECORD-NOTFOUND` |
 | `subagentCancelRequest`：在跑 ⇒ `abortRun` + `{ok:true,aborted:true}`；不在 ⇒ `not_found` | 同上 `T9-CANCEL-FOUND` / `T9-CANCEL-NOTFOUND` |
 | detached 后台子不随父 `onWorkerExit` 级联停（父退出后子仍跑） | 同上 `T9-CASCADE` |
+| 终态通知只在成功后发（重试成功才通知）；`not_found` 纳入重试、耗尽不通知 | `runner/test/agentd-subagent-lifecycle.test.js` `T9-RETRY-THEN-NOTIFY` / `T9-RECORD-NOTFOUND` |
+| 关停（`agent_shutdown`）对 detached 子不写名册/不发通知/清重试 timer | 同上 `T9-SHUTDOWN-DETACHED` / `T9-SHUTDOWN-DETACHED-RETRY` |
+| 启动播种：agentd `RUN_START` 前发 `subagent_live_children`；worker handler 同步播种 | 同上 `T9-SEED-AGENTD` / `T9-SEED-HANDLER`、`runner/test/delegation.test.js` `T9-SEED-DELEGATION` |
+| 终止码同源：`parent_run_not_active` 在 `onWorkerExit` 也归 `aborted` | 同上 `T9-CONSIST-PARENTGONE-EXIT` / `T9-EXITCODE-UNIT` |

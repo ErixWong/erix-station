@@ -184,6 +184,27 @@ export const pendingStore = new Map(); // req_id -> {resolve, reject}（#1314 B1
  */
 let detachedTerminalSink = null;
 
+/**
+ * issue #1303（评审 #1322 P1-3）：启动播种的仍在跑 detached 子。`SUBAGENT_LIVE_CHILDREN` 可能在 `startRun`
+ * 建好 `delegation`（局部）之前就到（同一 tick 里先于 RUN_START 处理），此时 sink 未就绪 ⇒ 先缓存在
+ * `detachedSeedBuffer`，待 `startRun` 里 `delegation` 建好时同步 flush（仍在首个 reconcile 之前）。
+ */
+let detachedSeedSink = null;
+const detachedSeedBuffer = new Set();
+
+/**
+ * 单测接缝（非对外契约）：装一个 detached 播种 sink并 flush 早到缓存（镜像 `startRun` 里的行为）。
+ * 传 `null` ⇒ 回到未就绪（后续播种重新缓存）。传函数 ⇒ 立即把已缓存的 id flush 给它。
+ */
+export function testSetDetachedSeedSink(fn) {
+  detachedSeedSink = fn;
+  if (fn !== null && detachedSeedBuffer.size > 0) {
+    const ids = [...detachedSeedBuffer];
+    detachedSeedBuffer.clear();
+    fn(ids);
+  }
+}
+
 process.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
@@ -244,6 +265,18 @@ process.on('message', (msg) => {
       }
       break;
     }
+    case MSG.SUBAGENT_LIVE_CHILDREN:
+      // issue #1303（评审 #1322 P1-3）：启动播种该父名下仍在跑的 detached 子 ⇒ 同步入 isRunAlive 存活集，
+      // 确保新 worker 首个 reconcile 前已在集（否则被保留、仍在跑的子会被误判 interrupted）。sink 未就绪先缓存。
+      {
+        const seedIds = Array.isArray(msg.child_run_ids) ? msg.child_run_ids.filter((id) => typeof id === 'string' && id !== '') : [];
+        if (detachedSeedSink !== null) {
+          try { detachedSeedSink(seedIds); } catch { /* best-effort */ }
+        } else {
+          for (const id of seedIds) detachedSeedBuffer.add(id);
+        }
+      }
+      break;
     case MSG.SUBAGENT_CHILD_TERMINAL:
       // issue #1303（评审 #1322）：agentd 报某个 detached 子已终态 ⇒ 从 isRunAlive 存活集删除（best-effort
       // 通知，无 req_id、不需回包）。父已退出/断连时收不到，不影响终态（roster/租约已由 agentd 落盘）。
@@ -1395,10 +1428,17 @@ async function startRun(msg) {
       });
       // issue #1303（评审 #1322）：接上 detached 子终态通知的去活钩子（agentd 发 SUBAGENT_CHILD_TERMINAL 时调）。
       detachedTerminalSink = (rid) => { delegation?.markChildTerminal(rid); };
+      // issue #1303（评审 #1322 P1-3）：接上启动播种钩子并 flush 早到缓存（仍在首个 reconcile 之前）。
+      detachedSeedSink = (ids) => { for (const id of ids) delegation?.markChildLive(id); };
+      if (detachedSeedBuffer.size > 0) {
+        for (const id of detachedSeedBuffer) { try { delegation?.markChildLive(id); } catch { /* best-effort */ } }
+        detachedSeedBuffer.clear();
+      }
     } catch (err) {
       // delegation 是加分项：装配失败只 warn，**不把 run 打死**（同 notes/skills 的降级口径）。
       delegation = null;
       detachedTerminalSink = null;
+      detachedSeedSink = null;
       sendIpc(process, {
         type: MSG.LOG, run_id: runId, level: 'warn',
         msg: `delegate unavailable, run continues without it: ${String(err?.message ?? err)}`,

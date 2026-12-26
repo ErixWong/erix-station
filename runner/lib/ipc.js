@@ -65,6 +65,13 @@ export const MSG = {
    * fire-and-forget（无 req_id、不需回包），形状 `{ child_run_id }`；父已退出/断连则收不到，best-effort。
    */
   SUBAGENT_CHILD_TERMINAL: 'subagent_child_terminal',
+  /**
+   * issue #1303（评审 #1322 P1-3）：agentd → worker，**启动父 worker 时**播种它名下仍在跑的 detached 子 runId 列表。
+   * `detachedLive` 只在旧父 worker 内存里；父崩溃重排后新 worker 首次 reconcile 会把被保留、仍在跑的子误判
+   * `interrupted` ⇒ agentd 在 RUN_START 前下发本列表，worker 收到即同步 `detachedLive.add`（确保首个 reconcile 前已在集）。
+   * fire-and-forget（无 req_id），形状 `{ child_run_ids: string[] }`；旧 worker（未实现）收不到则按旧行为。
+   */
+  SUBAGENT_LIVE_CHILDREN: 'subagent_live_children',
   APPROVAL_DECISION: 'approval_decision',
   ABORT: 'abort',
   /**
