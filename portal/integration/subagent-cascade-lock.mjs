@@ -74,15 +74,47 @@ let db;
  *（上一版失败路径拿 `db` 去删自己的库、还把错误吞掉 ⇒ 遗留库 + 进程挂在没关的池上）。
  *
  * 删不掉**不吞**：打出来并抛给调用方 ⇒ 成功路径不会照印 `VERDICT ok`，失败路径也带上清理真相。
+ *
+ * G3（评审 cp-2612270002）：`db.end()` 报错**不能拦住删库**——上一版 `await db.end()` 一抛就直接
+ * 退出 helper，后面的 `DROP DATABASE` 根本不执行，外层失败路径再调同一个 helper 仍卡在同一处
+ * ⇒ 库可能根本没被尝试删。现在：`db.end()` 包 try/catch（记下错误但继续），无论它成不成都执行
+ * admin 的 `DROP … WITH (FORCE)` + 回查；两类错误都保留（都失败就一起报）。
  */
 async function dropTestDb() {
-  if (db) {
-    await db.end();
-    db = null;
+  let endErr = null;
+  // G3：先把池的引用接住（`db` 下面会置 null）——被 `WITH (FORCE)` 踢掉的连接就是在**这个池**
+  // 上报错的，`pg` 的 Pool 上没人接 `'error'` 就是 unhandled error ⇒ 整个进程崩在收尾阶段
+  //（真 PG 实测到：库已删但进程非 0 退出）。所以接盘要排在 `end()` 之前。
+  const testPool = db;
+  db = null;
+  if (testPool) {
+    testPool.on('error', () => {});
+    try {
+      await testPool.end();
+    } catch (e) {
+      endErr = e instanceof Error ? e : new Error(String(e));
+    }
   }
-  await admin.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
-  const left = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [TEST_DB]);
-  if (left.rowCount > 0) throw new Error(`清理未生效：${TEST_DB} 仍留在集群里`);
+  let dropErr = null;
+  let stillThere = false;
+  try {
+    await admin.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
+    const left = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [TEST_DB]);
+    stillThere = left.rowCount > 0;
+  } catch (e) {
+    dropErr = e instanceof Error ? e : new Error(String(e));
+  }
+  if (dropErr || stillThere) {
+    const parts = [
+      dropErr ? `DROP DATABASE 失败：${dropErr.message}` : null,
+      stillThere ? `${TEST_DB} 仍留在集群里` : null,
+      endErr ? `另：测试库连接池关闭也报错（${endErr.message}）` : null,
+    ].filter(Boolean);
+    throw new Error(`清理未生效：${parts.join('；')}`);
+  }
+  if (endErr) {
+    console.log(`  （注：测试库连接池关闭时报错，但库已删掉：${endErr.message}）`);
+  }
 }
 
 async function createCleanDb() {

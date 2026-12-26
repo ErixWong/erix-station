@@ -896,12 +896,14 @@ describe('#1302 F1：真实 stale 形状（live_count=0 + stale_count=1）下入
   }
 
   it('徽标可见、面板可见、标题说「1 个状态未知」、那一行有可用的「停止」，点击打子会话 stop', async () => {
+    // ⚠ G4（评审 cp-2612270002）：`stale_count` 故意写成 **2** 而当前页只有 1 行 stale ——
+    // 两者相等时「拿服务端聚合」与「拿本页现算」得到同一个数，测不出接线到底走的哪条。
     stubRoster({
       items: [staleItem()],
       skipped: 0,
       live_count: 0,
-      stale_count: 1,
-      pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 },
+      stale_count: 2,
+      pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 },
     });
     const store = useWorkbenchStore();
     driveDelegateCard(store);
@@ -911,13 +913,14 @@ describe('#1302 F1：真实 stale 形状（live_count=0 + stale_count=1）下入
     // 徽标：`live_count` 为 0 也必须在（它是面板唯一的入口）
     const badge = wrapper.find('[data-testid="delegate-activity-badge"]');
     expect(badge.exists(), 'F1：stale_count>0 ⇒ 徽标不得被 live_count=0 收掉').toBe(true);
-    expect(badge.attributes('aria-label')).toContain('1');
+    expect(store.delegateStaleCount, 'G4：走的是**服务端聚合**（本页现算只会得到 1）').toBe(2);
+    expect(badge.attributes('aria-label'), '徽标说的是聚合数').toContain('2 个状态未知');
 
     store.toggleDelegatePanel();
     await nextTick();
     const panel = wrapper.find('[data-testid="delegate-activity-panel"]');
     expect(panel.exists(), 'F1：stale 行就是要点的那一行 ⇒ 面板必须挂得住').toBe(true);
-    expect(visibleHtml(panel)).toContain(COPY.panelTitleStale.replace('{count}', '1'));
+    expect(visibleHtml(panel)).toContain(COPY.panelTitleStale.replace('{count}', '2'));
 
     // 父空闲（`run_end` 已把 activeRunId 置空）——评审点名的那个状态
     store.es.activeRunId = '';

@@ -530,7 +530,12 @@ function countLiveChildren(roster, parentRunStatus) {
  * 它不改 `live_count` 的既有语义（旧客户端与既有测试照旧），只多一个键。
  *
  * 口径与 `buildActivity` 的 `stale` 逐字同一判据（`LIVE_ROSTER_STATES` × `TERMINAL_RUN_STATUSES`），
- * 不另造一个「什么算孤儿」。父状态未知（非 `activity` 路径不取 run 状态）⇒ 0（不猜）。
+ * 不另造一个「什么算孤儿」。
+ *
+ * G5（评审 cp-2612270002）修正上一版注释的事实错误：**两条入口都会取父 run 的 `status`**——
+ * `resolveScope`（本文件 `SELECT status FROM runs …`，见其上方的 #593 说明）与
+ * `resolveScopeWithRunStatus` 逐字段同形，不是「只有 `activity` 路径才查状态」。因此正常路径
+ * 总有值；`parentRunStatus` 真的缺席（旧调用方 / 测试桩没给）时返 0——宁可不报，不猜父已终态。
  */
 function countStaleChildren(roster, parentRunStatus) {
   if (TERMINAL_RUN_STATUSES.has(parentRunStatus) !== true) return 0;
