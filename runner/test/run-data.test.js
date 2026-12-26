@@ -13,6 +13,7 @@ import {
   archiveRunData,
   moveDir,
   prepareRunDataDir,
+  prepareDelegationDirs,
   runArchiveDir,
   runDataDir,
   sweepRunDataDir,
@@ -362,6 +363,28 @@ test('runAsWorker env（端到端）：非法 NODE_OPTIONS 不被 helper 继承�
     assert.ok(fs.existsSync(path.join(runDataDir(home, 'run-env-e2e'), 'notes')), 'notes 目录就位（helper 成功执行）');
   } finally {
     if (saved === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = saved;
+    cleanup();
+  }
+});
+
+
+test('prepareDelegationDirs：根目录保持 agentd 的 0775（helper 不得 chmod 根），三个子目录由 worker 建为 0700', () => {
+  // 真机 e2e 实测缺陷：DELEGATION_DIR_HELPER 曾对**根目录**也 `chmod 0700`，而根属主是 agentd(1001)、
+  // helper 跑在 worker(1002) ⇒ EPERM ⇒ `delegation dirs prep failed` ⇒ agentd 的 `ctx.delegationDir`
+  // 保持 null ⇒ 子 run 拿不到 `delegation_dir` ⇒ 子 worker 的账本镜像不接线 ⇒ `delegate tail` 404。
+  // 同 UID 的宿主单测里不会 EPERM，但能钉住「根目录模式不被 helper 改」：旧 helper 会把根变 0700。
+  const { home, env, cleanup } = makeEnv();
+  const originalUmask = process.umask(0o002);
+  try {
+    const dir = prepareDelegationDirs(home, { workerUid: env.workerUid, workerGid: env.workerGid });
+    const rootMode = fs.statSync(dir).mode & 0o777;
+    assert.equal(rootMode, 0o775, `根目录必须保持 agentd 的 0775（被 helper chmod 成 0700 就是旧缺陷），实际 ${rootMode.toString(8)}`);
+    for (const sub of ['roster', 'leases', 'transcripts']) {
+      const mode = fs.statSync(path.join(dir, sub)).mode & 0o777;
+      assert.equal(mode, 0o700, `${sub} 必须由 worker 建为 0700，实际 ${mode.toString(8)}`);
+    }
+  } finally {
+    process.umask(originalUmask);
     cleanup();
   }
 });

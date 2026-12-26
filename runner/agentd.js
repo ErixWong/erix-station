@@ -30,7 +30,7 @@ import { isDelegateEnabled } from './lib/config.js';
 // 这里**必须**用它：agentd 是 worker → U2 的最后一道宿主关口，超长 marker 若在 portal 侧被 400，
 // 被打回的是**整条终态**（终态不写、不重试），一个显示片段不该有那种权力。
 import { TEXTUALIZED_MARKER_MAX_CHARS } from './lib/final-text-toolcall.js';
-import { archiveRunData, prepareRunDataDir, prepareSessionNotesDir, prepareDelegationDirs, sweepRunDataDir, touchRunDataDir } from './lib/run-data.js';
+import { archiveRunData, prepareRunDataDir, prepareSessionNotesDir, prepareDelegationDirs, delegationDir as delegationRootDir, sweepRunDataDir, touchRunDataDir } from './lib/run-data.js';
 import { captureAndUploadArtifact } from './lib/artifacts.js';
 // 端口呈现优化·观测层 MVP（迁移 0022）：/proc 采样当前真实监听，随 U4 heartbeat 捐带 `listeners`。
 // 只读展示用途，不做管控（#246 不变式）；采样失败只报空数组，绝不拖死心跳。
@@ -688,7 +688,9 @@ async function startSubagentWorker(ticket, opts) {
   }
   ctx.notesDir = null;
   // item 9：子**不自建** delegation 目录（子不递归 delegate）；直接继承父的共享镜像目录（worker 写 mirror 用）。
-  ctx.delegationDir = parentCtx.delegationDir ?? null;
+  // 父的 delegation_dir 缺席（`prepareDelegationDirs` 降级/旧 agentd）⇒ 退回 worker 自己的缺省路径
+  // （`$HOME/delegation`，与 worker.js 的 fallback 同一句），别让子 worker 的账本镜像因空值静默不接线。
+  ctx.delegationDir = parentCtx.delegationDir ?? delegationRootDir(CFG.home);
   // 先 PUT running（子自己的行、子自己的 token）；lease_lost ⇒ 直接判失、回父。
   try {
     await internalRequest('PUT', `/runs/${childRunId}/state`, { body: { state: 'running' }, claimToken: ctx.claimToken });

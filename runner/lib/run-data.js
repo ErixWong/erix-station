@@ -105,18 +105,30 @@ export const DELEGATION_SUBDIRS = Object.freeze(['roster', 'leases', 'transcript
 
 // 以 worker UID/GID 建三个子目录（存在则只 chmod，幂等）。属主不对的遗留目录走「复制 → 换名」
 // 而非 `chown`：容器里 worker 没 CAP_CHOWN 把自己建的目录转过来，notes 先例同口径。
+// ⚠ 根目录 `root` 由 **agentd** 建（1001 所有、0775），helper 跑在 **worker uid**（1002）下：
+//   `chmod(root, 0700)` 属主不是自己 ⇒ **EPERM**（真机 e2e 实测：每次 run 都
+//   `delegation dirs prep failed … worker-uid helper exit code 1` ⇒ agentd 的 `ctx.delegationDir`
+//   保持 null ⇒ 子 run 拿不到 `delegation_dir` ⇒ 子 worker 的账本镜像不接线 ⇒ `delegate tail` 404）。
+//   所以 helper 只**确认** root 是目录（不 chmod，不换属主），只对三个**子**目录 mkdir + chmod 0700。
 const DELEGATION_DIR_HELPER = `
 const fs = require('node:fs');
 const path = require('node:path');
 const [root, subs] = process.argv.slice(1);
-const ensure = (directory) => {
+const assertDirectory = (directory, { allowMissing = false } = {}) => {
   let stat = null;
-  try { stat = fs.lstatSync(directory); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  if (stat !== null && (stat.isSymbolicLink() || !stat.isDirectory())) throw new Error('delegation path is not a directory');
+  try { stat = fs.lstatSync(directory); } catch (error) {
+    if (error.code !== 'ENOENT' || !allowMissing) throw error;
+  }
+  if (stat === null) return null;
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('delegation path is not a directory');
+  return stat;
+};
+if (assertDirectory(root) === null) throw new Error('delegation root missing');
+const ensure = (directory) => {
+  assertDirectory(directory, { allowMissing: true });
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   fs.chmodSync(directory, 0o700);
 };
-ensure(root);
 for (const sub of JSON.parse(subs)) ensure(path.join(root, sub));
 `;
 
