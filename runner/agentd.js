@@ -837,9 +837,11 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
       //   再置 dropped/dropReason 并 abortRun（级联停前台子）。reservedSubagents 由外层 finally 归零。
       if (err instanceof InternalError && err.code === 'lease_lost') {
         replyFail('lease_lost', String(err?.message ?? err), false);
-        parentCtx.dropped = true;
-        parentCtx.dropReason ??= 'lease_lost';
+        // ⚠ 必须让 `abortRun` 自己置 `dropped`/`dropReason`：它开头就是 `if (ctx.dropped) return`——
+        //   先手写 `parentCtx.dropped = true` 再调它会让整段 abort 变成 no-op（不发 ABORT、不杀 worker、
+        //   不级联停前台子），父 worker 照样继续跑。
         abortRun(parentCtx, 'lease_lost');
+        parentCtx.dropReason ??= 'lease_lost';
         return;
       }
       return replyFail(err?.code ?? 'internal', String(err?.message ?? err), err instanceof InternalError ? err.retryable : false);

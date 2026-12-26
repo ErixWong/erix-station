@@ -741,6 +741,9 @@ test('Z1：requestSubagentTicket 回 409 lease_lost ⇒ 父走租约丢失收敛
     assert.equal(parent.dropReason, 'lease_lost', 'Z1：dropReason=lease_lost（与 abortRun 一致）');
     const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
     assert.ok(resp && resp.ok === false && resp.error.code === 'lease_lost', 'Z1：父收到 lease_lost 错误回包');
+    // ⚠ 这条才是「真的收敛了」的判据：`abortRun` 若被 `if (ctx.dropped) return` 短路（先手写 dropped 再调它），
+    //   dropped/dropReason 照样对，但 ABORT 发不出去、worker 不被杀 ⇒ 父继续跑。必须断言 ABORT 到了 worker。
+    assert.ok(sent.some((m) => m.type === MSG.ABORT && m.run_id === PARENT_RUN), 'Z1：父 worker 收到 ABORT（abortRun 没被 dropped 短路）');
     assert.equal(state.reservedSubagents, 0, 'Z1：预留归零（finally）');
   } finally { state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
 });
