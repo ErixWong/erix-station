@@ -227,7 +227,7 @@ process.on('message', (msg) => {
       }
       break;
     }
-    // issue #1314 T9：取消后台子的回包——**整条消息** resolve（调用方 `submitCancelRequest` 需要 ok / aborted / reason
+    // issue #1303 T9：取消后台子的回包——**整条消息** resolve（调用方 `submitCancelRequest` 需要 ok / aborted / reason
     // 才能判「真取消了」还是「没找到」，只递 result 会把降级信息丢掉）。与 MCP 回包同口径。
     case MSG.SUBAGENT_CANCEL_RESPONSE: {
       const p = pendingStore.get(msg.req_id);
@@ -1355,7 +1355,7 @@ async function startRun(msg) {
         // worker 侧的 `timeoutMs` 只是“agentd 本身卡死”时的兵（取 deadline + 宽限缓冲，让 agentd 的回包先到）。
         submitRunRequest: ({ childRunId, task, cwd: childCwd, deadlineMs, signal, background }) => ipcRequest(
           MSG.SUBAGENT_RUN_REQUEST,
-          // issue #1303 T9：`background` 透传给 agentd——真的后台 ⇒ agentd **立即**回 detached  ack（子已起、
+          // issue #1303 T9：`background` 透传给 agentd——真的后台 ⇒ agentd **立即**回 detached ack（子已起、
           // 在跑），不等子终态；`max_concurrent` 是父侧 delegate 的并发上限，agentd 报终态时用它 `release`
           // （`release` 只扫 `[0,maxConcurrent)` 的槽，不一致就漏还 ⇒ 必须与 acquire 同值）。
           { run_id: runId, child_run_id: childRunId, task, cwd: childCwd, deadlineMs,
