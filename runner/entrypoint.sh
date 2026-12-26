@@ -67,7 +67,12 @@ merge_host_ca || true
 # root → drop 到 erix-agentd(1001)，并以 ambient caps 保留 SETUID/SETGID/KILL：
 #   - SETUID/SETGID：agentd fork worker 时切 UID 1002（runner §3/§11.3）；
 #   - KILL：agentd 在 lease_lost / stop 时对 worker（不同 UID）发 SIGTERM/SIGKILL（§6.4/§6.5）。
-# bounding-set 收敛到仅这三个能力；其余（CHOWN/DAC_OVERRIDE/FOWNER）在 drop 后不再需要。
+# ⚠ 下面那行 `--bounding-set=-all,+setuid,+setgid,+kill` **未生效**（issue #1290 实测）：收窄 bounding set
+#   需要 CAP_SETPCAP，而容器没授它 ⇒ CapBnd 仍是 docker 交进来的 0xe0（所以文档别再写「已收敛」）。
+#   真正清能力的动作在**下一跳**：agentd 起 worker 时经 setpriv `--inh-caps=-all --ambient-caps=-all
+#   --no-new-privs` 把能力清空（runner/agentd.js 的 buildWorkerSpawn）——ambient 能力会跟过 setuid(2)
+#   与 execve，不在那里清，worker（1002）就会拿着这三件去 setuid(0)。
+#   保留的三个能力本身仍然必要；其余（CHOWN/DAC_OVERRIDE/FOWNER）在 drop 后不再需要。
 exec setpriv \
   --reuid=1001 --regid=1000 --init-groups \
   --bounding-set=-all,+setuid,+setgid,+kill \

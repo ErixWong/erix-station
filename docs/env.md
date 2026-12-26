@@ -545,7 +545,7 @@ Note for the ops session: if the ops/agent session on the target environment is 
 **To really change one B-family constant you must finish all five of these sites in the same batch (and rebuild every FDE container)**:
 
 1. the three users of `/etc/passwd` in `runner/Dockerfile` (erix 1000 / erix-agentd 1001 / erix-worker 1002, the same GID 1000);
-2. the `setpriv --reuid/--regid` **literals** and the bounding set in `runner/entrypoint.sh` (after the drop there is **no CAP_CHOWN**);
+2. the `setpriv --reuid/--regid` **literals** and the ambient/inh capability list in `runner/entrypoint.sh` (after the drop there is **no CAP_CHOWN**). ⚠ The `--bounding-set=-all,+setuid,+setgid,+kill` flag on that same line does **not** take effect (#1290 measured): narrowing the bounding set requires `CAP_SETPCAP`, which the container does not grant, so `CapBnd` stays at whatever Docker handed in (`0xe0`). The capability reduction that actually protects the boundary is the one at the next hop: `spawnWorker` execs the worker through `setpriv --inh-caps=-all --ambient-caps=-all --no-new-privs` (runner §11.3 / deploy §6.2 note);
 3. the bind targets in `portal/shared/jail-mounts.js` (`/home/<homeUser>`, `platform/skills` → `/run/erix/skills`);
 4. `homeUser`, the volume chown (`fdeUid/fdeGid`) and the Env injection in `portal/src/provisioner.js`;
 5. the tests that hard-code the shape (the bind shape in `portal/test/fde-proxy.test.js`, `portal/test/provisioner.test.js`, `portal/test/deploy-env-delegate.test.js`).

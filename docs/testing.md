@@ -826,13 +826,14 @@ Pass criteria: `seq` is **monotonically increasing with `UNIQUE(session_id, seq)
 
 ### 3.8 Container process-model smoke test (guards invariant 1; contract = deploy §6.2 + runner §2.4/§11.3)
 
-> Corresponds to B7 (agentd killing a worker across UID requires `CAP_KILL`) and B12 (a single init, not double init). Run after the real-machine stack (bring up one FDE container); locally a fake FDE image (containing the `station-agentd` binary) can pre-verify.
+> Corresponds to B7 (agentd killing a worker across UID requires `CAP_KILL`), B12 (a single init, not double init) and #1290 (the worker must run with an **empty capability set**). Run after the real-machine stack (bring up one FDE container); locally a fake FDE image (containing the `station-agentd` binary) can pre-verify.
 
 | Case | Command (real-machine FDE container `fde-alice`) | Expected | Pass criteria |
 |---|---|---|---|
 | S1 single init | `docker inspect fde-alice --format '{{.HostConfig.Init}} {{.Path}}'` | `Init=true` and `Path` is `station-agentd` (**not** `tini`) | no double init (deploy §6.2/§1) |
 | S2 zombie reaping | after starting a background process inside the container and letting it exit: `docker exec fde-alice ps -ef` | no `<defunct>` / `Z` state residue | tini reap (deploy §6.2 note) |
-| S3 cross-UID kill (B7) | claim a run; agentd (UID 1001) sends `SIGTERM`→`SIGKILL` to the worker (UID 1002) on stop/lease_lost; `docker exec fde-alice ps -o uid,pid,cmd` confirms the worker has exited | the worker process is terminated, exit code reasonable, no `EPERM` log | agentd holds `CAP_KILL` + `PR_SET_KEEPCAPS` in effect (deploy §6.2 note; failure means `EPERM`, needing a switch to same-UID/supervisor model) |
+| S3 cross-UID kill (B7) | claim a run; agentd (UID 1001) sends `SIGTERM`→`SIGKILL` to the worker (UID 1002) on stop/lease_lost; `docker exec fde-alice ps -o uid,pid,cmd` confirms the worker has exited | the worker process is terminated, exit code reasonable, no `EPERM` log | agentd holds `CAP_KILL` as an **ambient** capability (deploy §6.2 note: `entrypoint.sh` execs `setpriv --ambient-caps=+setuid,+setgid,+kill` -- there is no `prctl(PR_SET_KEEPCAPS)`/`capset()` step in the implementation; failure means `EPERM`, needing a switch to same-UID/supervisor model) |
+| S4 worker capability set is empty (#1290) | while a run is in flight: `docker exec fde-alice sh -c 'p=$(pgrep -f -n "erix/worker.js"); grep -E "^Uid\|^Cap" /proc/$p/status'` | the `Uid` line shows 1002 and `CapPrm`/`CapEff`/`CapAmb` are all-zero; `CapBnd` stays at whatever Docker handed in (`0xe0` in practice) | `spawnWorker` execs through `setpriv --inh-caps=-all --ambient-caps=-all --no-new-privs` (deploy §6.2 note / runner §11.3). A non-zero `CapEff`/`CapAmb` means the worker can `setpriv --reuid=0 id` back to container root -- that was the measured symptom #1290 fixes, and shell children inherit it. Do **not** require `CapBnd=0`: narrowing the bounding set needs `CAP_SETPCAP`, which the container does not grant |
 
 ### 3.9 LLM mock gateway for P1 conversation acceptance (deploy §7.3)
 

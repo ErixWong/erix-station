@@ -545,7 +545,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 **真要改一条 B 族常量，必须同批改完这五处（并重建全部 FDE 容器）**：
 
 1. `runner/Dockerfile` 的 `/etc/passwd` 三用户（erix 1000 / erix-agentd 1001 / erix-worker 1002，同 GID 1000）；
-2. `runner/entrypoint.sh` 的 `setpriv --reuid/--regid` **字面量**与 bounding set（drop 之后**没有 CAP_CHOWN**）；
+2. `runner/entrypoint.sh` 的 `setpriv --reuid/--regid` **字面量**与 ambient/inh 能力清单（drop 之后**没有 CAP_CHOWN**）。⚠ 同一行的 `--bounding-set=-all,+setuid,+setgid,+kill` **未生效**（#1290 实测）：收窄 bounding set 需要 `CAP_SETPCAP`，容器没授它，故 `CapBnd` 仍是 Docker 交进来的值（`0xe0`）。真正守住边界的那一次收敛在下一跳：`spawnWorker` 经 `setpriv --inh-caps=-all --ambient-caps=-all --no-new-privs` 起 worker（runner §11.3 / deploy §6.2 注）；
 3. `portal/shared/jail-mounts.js` 的 bind 目标（`/home/<homeUser>`、`platform/skills` → `/run/erix/skills`）；
 4. `portal/src/provisioner.js` 的 `homeUser`、卷 chown（`fdeUid/fdeGid`）与 Env 注入；
 5. 把形状写死的测试（`portal/test/fde-proxy.test.js` 的 bind 形状、`portal/test/provisioner.test.js`、`portal/test/deploy-env-delegate.test.js`）。
