@@ -62,8 +62,6 @@ const CFG = {
   capacity: Number(process.env.ERIX_AGENTD_CAPACITY || 2),
   hbOkPath: process.env.ERIX_HB_OK_PATH || '/run/station/hb-ok',
   heartbeatMs: Number(process.env.ERIX_HEARTBEAT_MS || 15000),
-  // issue #1275：git-light 周期扫描间隔（默认 30s，env 可调；单飞 ⇒ 间隔只是“最早下一次”）。
-  gitLightMs: Number(process.env.ERIX_GIT_LIGHT_MS || 30000),
   // /proc 采样根目录（测试可注入 fixture；非 Linux / /proc 不可读 ⇒ listeners 恒空，不影响其余心跳语义）。
   procPath: process.env.ERIX_PROC_PATH || '/proc',
   // issue #79：冷启动 gate 的最长等待——最多 2 个心跳周期（默认 30s）。超时后放行 claim
@@ -2083,6 +2081,12 @@ async function heartbeatLoop() {
 /** 扫描子进程的硬闸：超时与 stdout 上限（超限即杀，不喂无限内存）。 */
 const GIT_LIGHT_SCAN_TIMEOUT_MS = 15_000;
 const GIT_LIGHT_SCAN_MAX_STDOUT_BYTES = 1024 * 1024;
+/**
+ * 周期间隔（issue #1275 定为 30s）。**故意不做成 env**：本站有个闸要求「runner 读的每个 env 名
+ * 三腿齐（compose / provisioner / fde-proxy 放行）」（`portal/test/deploy-env-delegate.test.js` 活二①），
+ * 而本单只许改 `runner/`；一个不要求现场可调的间隔，不值得拉三腿。真要改就改这一行。
+ */
+const GIT_LIGHT_INTERVAL_MS = 30_000;
 
 /** 单飞与版本账本（版本按 cwd 各记一份；首次 0）。单测直接读写本对象。 */
 export const gitLightState = {
@@ -2280,7 +2284,7 @@ function triggerGitLightAfterRun() {
 async function gitLightLoop() {
   for (;;) {
     if (state.shutdown || state.revokeReason) return;
-    await sleep(CFG.gitLightMs);
+    await sleep(GIT_LIGHT_INTERVAL_MS);
     if (state.shutdown || state.revokeReason) return;
     try {
       await gitLightScanOnce();
@@ -2416,7 +2420,7 @@ export {
   internalRequest as testInternalRequest,
   // issue #1275：git-light 采集侧的单测可见面（非对外契约）。函数本身就地 `export function`，
   // 这里只补三个模块内常量（不上对外契约，只是让单测能钉“超时/上限不是随手写的数”）。
-  GIT_LIGHT_PATH, GIT_LIGHT_SCAN_TIMEOUT_MS, GIT_LIGHT_SCAN_MAX_STDOUT_BYTES,
+  GIT_LIGHT_PATH, GIT_LIGHT_SCAN_TIMEOUT_MS, GIT_LIGHT_SCAN_MAX_STDOUT_BYTES, GIT_LIGHT_INTERVAL_MS,
   // issue #500：`withRetry` 的重试判据是 `err instanceof InternalError && err.retryable`，
   // 所以「有限重试」那条用例必须能造**真**实例（造一个只长得像的错误对象会被判成不可重试 ⇒ 假绿）。
   InternalError,

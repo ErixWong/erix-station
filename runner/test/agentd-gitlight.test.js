@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 
 // ⚠ 以下 env 必须在 import agentd **之前**设上（CFG 是 import 时读一次）：
@@ -23,7 +24,7 @@ const agentd = await import('../agentd.js');
 
 const {
   buildGitLightScanSpawnSpec, listGitLightProjects, runGitLightScan, gitLightScanOnce,
-  GIT_LIGHT_PATH, GIT_LIGHT_SCAN_TIMEOUT_MS, GIT_LIGHT_SCAN_MAX_STDOUT_BYTES,
+  GIT_LIGHT_PATH, GIT_LIGHT_SCAN_TIMEOUT_MS, GIT_LIGHT_SCAN_MAX_STDOUT_BYTES, GIT_LIGHT_INTERVAL_MS,
 } = agentd;
 
 const FACTS = Object.freeze({
@@ -146,9 +147,17 @@ test('扫描子进程 dev 分支：同 uid 时省身份三项，清 caps 三项�
   assert.ok(full.execArgv.some((a) => String(a).startsWith('--reuid=')));
 });
 
-test('扫描子进程的硬闸是具名常量（超时 15s、stdout 1MB——不是随手写的数）', () => {
+test('扫描子进程的硬闸与周期间隔是具名常量（超时 15s、stdout 1MB、间隔 30s——不是随手写的数）', () => {
   assert.equal(GIT_LIGHT_SCAN_TIMEOUT_MS, 15_000);
   assert.equal(GIT_LIGHT_SCAN_MAX_STDOUT_BYTES, 1024 * 1024);
+  assert.equal(GIT_LIGHT_INTERVAL_MS, 30_000, 'issue #1275 定的就是 30s');
+});
+
+test('哨兵：git-light 不新增 env 旋钮（新增就要同时拉齐三腿，本单只许改 runner/）', () => {
+  const src = fs.readFileSync(fileURLToPath(new URL('../agentd.js', import.meta.url)), 'utf8');
+  assert.ok(!/ERIX_GIT_LIGHT_MS|FDE_GIT_LIGHT/.test(src),
+    'runner 新读一个 env 名 ⇒ `portal/test/deploy-env-delegate.test.js` 活二① 要求 compose/provisioner/fde-proxy 三腿齐；'
+    + '要么把三腿一并拉齐（要改 deploy/ 与 portal/），要么像现在这样写常量');
 });
 
 // ---------------------------------------------------------------------------
