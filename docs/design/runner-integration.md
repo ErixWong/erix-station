@@ -1136,7 +1136,9 @@ Usage and liveness (post-M1): the child is a **run of its own**, so its usage la
 
 ### 18.6 Explicitly not done
 
-`notifyParent` delivery (it only logs a line), a child with its own cwd, recursive `delegate`, cross-process cancel, handing `tail` to the model, roster and ledger TTL archiving, per-FDE in-flight accounting across the fleet (that needs a migration), a roster DB table (once `removeRecord` is gone the roster is the host's archive responsibility anyway), a stop button for a child, and child runs appearing as history sessions.
+`notifyParent` delivery (it only logs a line), a child with its own cwd, recursive `delegate`, cross-process cancel, handing `tail` to the model, roster and ledger TTL archiving, per-FDE in-flight accounting across the fleet (that needs a migration), a roster DB table (once `removeRecord` is gone the roster is the host's archive responsibility anyway), and child runs appearing as history sessions.
+
+One item on that list has since been done: **a stop control for a child** (#1302 T6.3/D1). `DelegateActivityBar` renders a 停止 button on every live row (`queued` / `running` / `cancelling`, the last one disabled with a "stop already requested" label) and posts to **the child session's own** `POST /api/sessions/:id/stop` — which is the only way to stop a child while the parent session is idle, because the workbench's own stop action returns early when `activeRunId` is empty. Everything else above is still not done.
 
 ### 18.7 M1: the child run is forked by agentd as its own worker (issue #1301)
 

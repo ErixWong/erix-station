@@ -249,7 +249,7 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 
 **12.2 父有活跃子时归档答 409 `child_run_in_progress`**（`retryable:false`，`details.active_children`），而不是级联归档：归档不 abort 任何东西——子的 worker 继续烧 token，并把终态写进一个界面上已经看不见的会话。先停，再归档。
 
-**12.3 子的终态要说清「这次是怎么死的」。` 子的 `max_attempts` 恒为 1，所以「attempts exhausted」对它是误导。reaper 保留 `error.code='max_attempts_exceeded'`（对外契约，§6.4），但对 `trigger_kind='subagent'` 的 run，message 点名真实死因，并 additive 挂 `error.last_reason='lease_expired'`（写法照 #288/#292）；`run_end.payload.last_reason` 自 #292 起就在，保持不动。`compensateAbandonedChildRun` 过去只把行改成 `failed` 而不写任何终态事件——M1 之后那就是「子页面永远转圈」，现在它在补偿事务内合成 `run_end`，`last_reason='parent_run_not_active'`；若那一行已被别人收掉则什么都不写。父一字未动：两条 SQL 与载荷逐字节相同。
+**12.3 子的终态要说清「这次是怎么死的」。** 子的 `max_attempts` 恒为 1，所以「attempts exhausted」对它是误导。reaper 保留 `error.code='max_attempts_exceeded'`（对外契约，§6.4），但对 `trigger_kind='subagent'` 的 run，message 点名真实死因，并 additive 挂 `error.last_reason='lease_expired'`（写法照 #288/#292）；`run_end.payload.last_reason` 自 #292 起就在，保持不动。`compensateAbandonedChildRun` 过去只把行改成 `failed` 而不写任何终态事件——M1 之后那就是「子页面永远转圈」，现在它在补偿事务内合成 `run_end`，`last_reason='parent_run_not_active'`；若那一行已被别人收掉则什么都不写。父一字未动：两条 SQL 与载荷逐字节相同。
 
 **12.4 被中断的 `delegate` 结果要提醒模型去看工作区。** resume 时那条 interrupted 的 tool_result 由引擎自己合成（`erix-agent` `src/loop/orchestrator.js`，正文硬编码在上游），而子在另一个 worker 进程里跑过，可能已经改了半个仓库。宿主这一侧的杠杆是 `runner/lib/delegation.js#INTERRUPTED_CHILD_HINT`：同一个常量注入两个模型可见面——`delegate` 的工具描述（resume 会重新下发）与子被归一成 `aborted` / `timeout` 时的 `text`。
 

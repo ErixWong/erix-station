@@ -165,6 +165,33 @@ test('#1302 T7.2 子被 abort/timeout ⇒ 结局文本带核对提示；子自�
   assert.equal(failed.text, '', 'failed 不是「现场不明」：拿错误信息就能判，不得插一句无关提醒');
 });
 
+test('#1302 S2 resolved 的 aborted/timeout（agentd 把中止当 ok:true 回包）也必须带核对提示', async () => {
+  // 旧实现只在 catch 分支加了提示，而**真正常见的那一条**是子正常回包、termination=aborted
+  //（`runner/agentd.js:2087-2092`）⇒ 成功分支直接 `text: res.text`，模型拿到一句「我被打断了」
+  // 却不知道现场可能脏了。`end_turn` 不追加（R4 钉住）。
+  const aborted = await mk({ handler: async () => ({ text: '我已经改了两个文件', termination: { reason: 'aborted' } }) })
+    .del.runChild({ runId: 'sub-a', task: 'x' });
+  assert.equal(aborted.termination, 'aborted');
+  assert.ok(aborted.text.startsWith('我已经改了两个文件'), '子自己的正文不得被覆盖');
+  assert.match(aborted.text, /git status/);
+  assert.equal(aborted.text.split(INTERRUPTED_CHILD_HINT).length - 1, 1, '提示只贴一遍');
+
+  const timeout = await mk({ handler: async () => ({ text: '', termination: { reason: 'timeout' } }) })
+    .del.runChild({ runId: 'sub-b', task: 'x' });
+  assert.equal(timeout.termination, 'timeout');
+  assert.equal(timeout.text, INTERRUPTED_CHILD_HINT, '空正文 ⇒ 提示就是正文');
+
+  // 幂等：子自己回包已经带了这句（上一轮提示被当作正文带回）⇒ 不得累第二遍
+  const twice = await mk({ handler: async () => ({ text: `前置说明\n\n${INTERRUPTED_CHILD_HINT}`, termination: { reason: 'aborted' } }) })
+    .del.runChild({ runId: 'sub-c', task: 'x' });
+  assert.equal(twice.text.split(INTERRUPTED_CHILD_HINT).length - 1, 1, '已有提示时不重复追加');
+
+  // 被拒分支（旧路径）仍带——两条路径共用同一个常量
+  const rejected = await mk({ handler: async () => { throw Object.assign(new Error('ipc timeout'), { code: 'ipc_timeout' }); } })
+    .del.runChild({ runId: 'sub-d', task: 'x' });
+  assert.equal(rejected.text, INTERRUPTED_CHILD_HINT);
+});
+
 test('#1302 T7.2 工具描述也带同一份提示（resume 时「要不要重发」就发生在模型读到它的那一刻）', () => {
   const { del } = mk();
   assert.ok(del.definition.description.includes(INTERRUPTED_CHILD_HINT),

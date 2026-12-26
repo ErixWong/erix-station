@@ -310,8 +310,13 @@ export function createStationDelegation(o = {}) {
         elapsedMs: clock() - startedAt,
         budgetMs,
       });
+      // S2（评审 cp-2612262214）：子**自己报回来的** `aborted` / `timeout`（agentd 把中止当 `ok:true`
+      // 回包，`runner/agentd.js:2087-2092`）以前什么提醒都不带——它只走了成功分支。这类子同样
+      // 「不知道被停在哪一步」⇒ 与 reject 分支共用同一份常量，用 `withInterruptedChildHint` **追加**
+      // （不覆盖子自己的正文，也不重复贴）。`end_turn` / `failed` 等不追加。
+      const baseText = typeof res?.text === 'string' ? res.text : '';
       return {
-        text: typeof res?.text === 'string' ? res.text : '',
+        text: reason === 'aborted' || reason === 'timeout' ? withInterruptedChildHint(baseText) : baseText,
         termination: reason,
         verification: res?.verification,
         usage: res?.usage,

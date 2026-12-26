@@ -1130,7 +1130,9 @@ usage 与保活（M1 后）：子是**自己的一条 run**，其 usage 落在**
 
 ### 18.6 明确不做
 
-`notifyParent` 投递（只打一行日志）、子自己的 cwd、递归 `delegate`、跨进程 cancel、把 `tail` 接给模型、名册与账本的 TTL 归档、跨 FDE 的全局在飞统计（那要迁移）、名册进 DB 建表（`removeRecord` 一走，归档本就是宿主的责任）、子的停止按钮、子 run 作为历史会话出现。
+`notifyParent` 投递（只打一行日志）、子自己的 cwd、递归 `delegate`、跨进程 cancel、把 `tail` 接给模型、名册与账本的 TTL 归档、跨 FDE 的全局在飞统计（那要迁移）、名册进 DB 建表（`removeRecord` 一走，归档本就是宿主的责任）、子 run 作为历史会话出现。
+
+这份清单上只有一项后来做了：**子的停止按钮**（#1302 T6.3/D1）。`DelegateActivityBar` 给每一行活态子（`queued` / `running` / `cancelling`，最后这一种禁用并写「已请求停止」）渲染一颗「停止」，POST 到**子会话自己的** `POST /api/sessions/:id/stop`——这也是父会话空闲时唯一能停子的路（workbench 自己的停止动作在 `activeRunId` 为空时直接 return）。其余各项仍未做。
 
 ### 18.7 M1：子 run 由 agentd 另起 worker 进程执行（issue #1301）
 
