@@ -122,6 +122,12 @@ export interface DelegateActivitySummary {
 /** 面板一行（名册 DTO 的 UI 白名单视图；字段缺席一律兜底成「没有」，不 throw）。 */
 export interface DelegateActivityItem {
   childRunId: string;
+  /**
+   * issue #1302 D1：这个子的**子会话 id**（名册 DTO 的 `sessionId`，#1300/#1301 后子就是真会话）。
+   * 缺席（旧子、无 `chat_sessions` 行）⇒ `''` ⇒「停它」不可用（不能拿空 id 去 POST）。
+   * 它是「能不能停 / 停哪一个」的唯一依据——拿父会话 id 停子会话会停错对象（父早已终态）。
+   */
+  childSessionId: string;
   /** 名册 state 原值（脏值 ⇒ `''` ⇒ 分级走 `unknown` 中性灰，**不猜**成 running）。 */
   state: string;
   /** 引擎 termination 的字符串（对象形态 ⇒ `''`，同 `lib/delegate.ts` 的 #212 口径）。 */
@@ -196,6 +202,9 @@ export function normalizeDelegateItems(raw: unknown): DelegateActivityItem[] {
     if (childRunId === '') continue;
     rows.push({
       childRunId,
+      // issue #1302 D1：名册里的子会话 id（`null`/缺席 ⇒ `''` = 没有，不猜）。有它才能对**子会话**
+      // 本身发起停止（父空闲时「停父」这条路在界面上根本不存在）。
+      childSessionId: asString(record.sessionId),
       state: asString(record.state),
       // 上游把对象形态的 termination 归一成 null（P2 读侧裁决），这里只可能收到字符串。
       termination: asString(record.termination),

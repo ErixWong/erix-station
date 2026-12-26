@@ -761,6 +761,12 @@ export const zhCN = {
       // 名册还写着活态、但父 run 已终态（后台子随父进程消失 ⇒ `finishRun` 永远不会跑）。
       // 它是「状态未知」，不是失败也不是在跑（D9 的 ⚪ 口径）。
       staleParentEnded: '父 run 已结束，状态未知',
+      // issue #1302 D1：父空闲时也能从面板里停某一个子（旧子无会话 id ⇒ 只能说「停不了」）。
+      stop: '停止',
+      stopping: '停止中…',
+      stopAria: '停止子任务 {id}',
+      stopPending: '已请求停止，等待收尾',
+      stopNoSession: '这个子任务没有对应的子会话（旧数据），停不了。',
     },
   },
   // 文件预览 modal（components/FilePreviewPanel.vue）

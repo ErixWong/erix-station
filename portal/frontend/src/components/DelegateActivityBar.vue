@@ -21,6 +21,7 @@ import { useI18n } from 'vue-i18n';
 import { useWorkbenchStore } from '../stores/workbench';
 import {
   DELEGATE_BADGE_CLASS,
+  DELEGATE_LIVE_STATES,
   delegateBadgeKind,
   delegateStateKey,
   shortRunId,
@@ -117,6 +118,49 @@ function collapse(): void {
   store.collapseDelegatePanel();
 }
 
+// ---------------------------------------------------------------------------
+// issue #1302 D1：「父空闲时停子」——本面板是它在界面上的**唯一入口**。
+// 为什么不是父页顶上那个停止按钮：那个按钮在 `activeRunId` 为空时直接 return，而「父已终态、
+// 子还在跑」恰好就是 `activeRunId` 为空的情形。活态尺规用 `lib/delegate.ts#DELEGATE_LIVE_STATES`
+//（= `portal/shared/delegate-states.js`）单一真源，不在本文件另造一份。
+// ---------------------------------------------------------------------------
+
+/**
+ * 可以看见「停止」那一颗的状态：活态（`queued` / `running`，尺规仍是 `DELEGATE_LIVE_STATES`）
+ * 再加上**已在收尾**的 `cancelling`——它按共享词汇表不属活态（轮询要停），但界面上仍要让
+ * 用户看见「停止已经在了」，而不是把按钮抽掉（抽掉就成了「停不了」）。
+ */
+const STOP_VISIBLE_STATES: ReadonlySet<string> = new Set([...DELEGATE_LIVE_STATES, 'cancelling']);
+
+/** 这一行是不是活态子（queued / running）。终态子不给「停止」（它已经结束了）。 */
+function isLive(item: DelegateActivityItem): boolean {
+  return STOP_VISIBLE_STATES.has(item.state);
+}
+
+/** 本行自己的那一发停止请求在途（store 顶层导出的 ref ⇒ pinia 已 unwrap，直接比字面值）。 */
+function isStopping(item: DelegateActivityItem): boolean {
+  return store.stoppingDelegateChild === item.childRunId;
+}
+
+/** 按钮文案：在途 ⇒「停止中…」；已在 `cancelling` ⇒「已请求停止，等待收尾」；否则「停止」。 */
+function stopText(item: DelegateActivityItem): string {
+  if (isStopping(item)) return t('delegate.activity.stopping');
+  if (item.state === 'cancelling') return t('delegate.activity.stopPending');
+  return t('delegate.activity.stop');
+}
+
+/**
+ * 禁用条件：在途、已在 `cancelling`（再点只是重复请求），或这个子**没有子会话 id**（旧数据）。
+ * 后者仍**渲染**按钮而不是静默不给：活态子就该看得见「停不了」，而不是「根本没有这个按钮」。
+ */
+function stopDisabled(item: DelegateActivityItem): boolean {
+  return isStopping(item) || item.state === 'cancelling' || item.childSessionId === '';
+}
+
+function stopItem(item: DelegateActivityItem): void {
+  void store.stopDelegateChild(item);
+}
+
 // Esc 收起（照站内弹层的键盘出口口径，#1043 前还有宏 chip/抽屉同一约定）。⚠ 子 run 抽屉也听 Esc ⇒ 它开着时**让位**给它，
 // 一次 Esc 只该关掉最上层那一样。
 function onKeydown(e: KeyboardEvent): void {
@@ -192,6 +236,17 @@ onUnmounted(() => {
           data-testid="delegate-activity-stale"
           class="delegate-activity-stale shrink-0 text-black/50 dark:text-white/50"
         >{{ t('delegate.activity.staleParentEnded') }}</span>
+        <!-- issue #1302 D1：「停子」入口。只对**活态**子渲染（终态子没什么可停）；
+             `cancelling` / 在途 / 旧子无会话 id ⇒ 禁用并在文案里说清为什么（不默默灰色）。 -->
+        <button
+          v-if="isLive(item)"
+          type="button"
+          data-testid="delegate-activity-stop"
+          class="delegate-activity-stop shrink-0 rounded px-1.5 py-0.5 text-black/60 hover:bg-black/5 dark:text-white/60 dark:hover:bg-white/10 disabled:text-black/35 dark:disabled:text-white/35"
+          :disabled="stopDisabled(item)"
+          :aria-label="t('delegate.activity.stopAria', { id: shortRunId(item.childRunId) || item.childRunId })"
+          @click="stopItem(item)"
+        >{{ stopText(item) }}</button>
         <button
           type="button"
           class="delegate-activity-view shrink-0 rounded px-1.5 py-0.5 text-brand hover:bg-black/5 dark:hover:bg-white/10"

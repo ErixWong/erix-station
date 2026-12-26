@@ -2133,19 +2133,58 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     }
   }
 
-  async function stop() {
-    if (!sessionId.value || !es.activeRunId.value) return;
+  /**
+   * 停止。**issue #1302 D1**：加了可选的「目标会话 id」。
+   *   · 不传 = 既有语义（停当前会话的活跃 run，`activeRunId` 为空直接 return）；
+   *   · 传了（典型：父会话已空闲、要停还在跑的**子会话**）⇒ **不得**要求当前会话有 `activeRunId`
+   *     ——那正是「父空闲」的定义；也不得往父的流水里插「已请求停止」（那条事件属于子会话的流）。
+   * ⚠ 模板里 `@click="stop"` 会把 `MouseEvent` 当首参递进来 ⇒ 非字符串一律退回「当前会话」。
+   * @returns 是否真的发了出去（没会话 id / 没活跃 run / 报错 ⇒ false；失败仍弹 toast，既有行为不变）
+   */
+  async function stop(targetSessionId?: string): Promise<boolean> {
+    const target = typeof targetSessionId === 'string' && targetSessionId !== '' ? targetSessionId : sessionId.value;
+    if (!target) return false;
+    const isCurrent = target === sessionId.value;
+    if (isCurrent && !es.activeRunId.value) return false;
     // issue #431：stop 在服务端是一定会生效的，但提示行属于**当时那条流**——在途期间换账号/换会话
     // （`resetSessionView` 与 `resetForUserSwitch` 都会把 `entries` 清空）⇒ 追不回来，也不能往新账号
     // 的消息流末尾插一条「已请求停止」（那件事与新账号无关）。
     const sid = sessionId.value;
     const ctx = ctxSeq.value;
     try {
-      await api(`/api/sessions/${encodeURIComponent(sid)}/stop`, { method: 'POST', body: '{}' });
-      if (ctx !== ctxSeq.value || sessionId.value !== sid) return;
+      await api(`/api/sessions/${encodeURIComponent(target)}/stop`, { method: 'POST', body: '{}' });
+      if (!isCurrent) return true; // 停的是另一个会话（子）：不动本会话的流
+      if (ctx !== ctxSeq.value || sessionId.value !== sid) return true;
       entries.value.push({ kind: 'sep', text: t('workbench.stopRequested') });
+      return true;
     } catch (e) {
       alert(t('errors.stopFailed', { message: e instanceof Error ? e.message : String(e) }));
+      return false;
+    }
+  }
+
+  /**
+   * issue #1302 D1：**父会话空闲时停掉某一个子**。入口在 `DelegateActivityBar` 的每一行上。
+   * 为什么不能走「停父」：`stop()` 旧语义先要求 `activeRunId`，而「父空闲、子还在跑」这个恰好要停的
+   * 场景里父早已终态 ⇒ 直接 return，界面上根本没有任何一条路能停子（issue 验收的那一条）。
+   * 后端已支持对子会话 id 调 `POST /api/sessions/:id/stop`（#1302 T6.3：写闸不挡控制面）。
+   */
+  const stoppingDelegateChild = ref<string | null>(null);
+  async function stopDelegateChild(item: DelegateActivityItem): Promise<boolean> {
+    if (item.childSessionId === '') {
+      // 旧子（名册里没有 `chat_sessions` 行）：没有可停的会话。说一句真话，不默默失败。
+      alert(t('delegate.activity.stopNoSession'));
+      return false;
+    }
+    if (stoppingDelegateChild.value !== null) return false; // 一次只发一发（按钮也已禁用，这是兼顶）
+    stoppingDelegateChild.value = item.childRunId;
+    try {
+      const ok = await stop(item.childSessionId);
+      // 名册本来就在轮询，但用户刚按了按钮 ⇒ 立刻补一发，别等下一个 2s 周期才看到变化。
+      if (ok) delegateActivity.refresh();
+      return ok;
+    } finally {
+      stoppingDelegateChild.value = null;
     }
   }
 
@@ -2237,7 +2276,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     createSession, createApplication, resolveRouteSession, resetSessionView, renameSession, aiRenameSession,
     // issue #488：隐藏会话（DELETE /api/sessions/:id ⇒ 归档；成功原地摘项，当前会话则复位详情区）
     hideSession,
-    saveDraft, addMessage, addPartialOutput, addRunTermination, send, stop, refreshSession,
+    saveDraft, addMessage, addPartialOutput, addRunTermination, send, stop, stopDelegateChild, stoppingDelegateChild, refreshSession,
     // issue #370：运行中说话（steer / follow_up 入队）与整队取回
     sendQueued, recallQueue, applyQueueSnapshot, adoptDeliveredRun, adoptDeliveredMessage,
     loadOlderMessages,

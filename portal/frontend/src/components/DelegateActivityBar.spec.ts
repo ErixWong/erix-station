@@ -630,3 +630,101 @@ describe('#1213 切片 4：名册分页', () => {
     wrapper.unmount();
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1302 D1（评审 cp-2612262214）：父会话空闲时，界面上必须有一条停子的路。
+// 旧形状里 `workbench.stop()` 在 `activeRunId` 为空时直接 return，而面板只有「查看」按钮
+// ⇒「父已终态、子还在跑」这个恰好要停的场景，用户根本没有入口。
+// ---------------------------------------------------------------------------
+describe('#1302 D1：从委派活动栏停掉某一个子', () => {
+  const CHILD_SESSION = 'child-sess-0001';
+
+  it('活态子渲染「停止」按钮；终态子不渲染（没什么可停）', async () => {
+    stubRoster({ items: [
+      rosterItem({ childRunId: 'sub-live-aaaa', state: 'running', sessionId: CHILD_SESSION }),
+      rosterItem({ childRunId: 'sub-done-cccc', state: 'completed', sessionId: 'child-sess-0002' }),
+    ] });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+
+    const stops = wrapper.findAll('[data-testid="delegate-activity-stop"]');
+    expect(stops).toHaveLength(1);
+    expect(stops[0].text()).toContain(COPY.stop);
+    expect(stops[0].attributes('disabled')).toBeUndefined();
+    expect(visibleHtml(wrapper)).toContain('sub-done'); // 终态那一行仍在列表里，只是没有停止按钮
+  });
+
+  it('点「停止」⇒ POST 的是**子会话**的 stop 端点，不是父会话的', async () => {
+    stubRoster({ items: [rosterItem({ childRunId: 'sub-live-aaaa', state: 'running', sessionId: CHILD_SESSION })] });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+
+    await wrapper.get('[data-testid="delegate-activity-stop"]').trigger('click');
+    await flushPromises();
+    await tick(0);
+
+    const stopCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('/stop'));
+    expect(stopCalls).toHaveLength(1);
+    expect(String(stopCalls[0][0])).toBe(`/api/sessions/${CHILD_SESSION}/stop`);
+    expect(String(stopCalls[0][0])).not.toContain(`/api/sessions/${SESSION}/stop`);
+    expect((stopCalls[0][1] as RequestInit).method).toBe('POST');
+  });
+
+  it('cancelling 的子：按钮禁用并说「已请求停止」（再点只是重复请求）', async () => {
+    stubRoster({ items: [rosterItem({ childRunId: 'sub-live-aaaa', state: 'cancelling', sessionId: CHILD_SESSION })] });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+
+    const btn = wrapper.get('[data-testid="delegate-activity-stop"]');
+    expect(btn.attributes('disabled')).toBeDefined();
+    expect(btn.text()).toContain(COPY.stopPending);
+  });
+
+  it('旧子（名册没有 sessionId）⇒ 按钮渲染但禁用（看得见「停不了」，而不是没有这个按钮）', async () => {
+    stubRoster({ items: [rosterItem({ childRunId: 'sub-legacy-aaa', state: 'running' })] });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    const btn = wrapper.get('[data-testid="delegate-activity-stop"]');
+    expect(btn.attributes('disabled')).toBeDefined();
+  });
+
+  it('父会话 activeRunId 为空（父已终态）⇒ store.stop(子会话) 仍然发请求，不提前 return', async () => {
+    // 这一条钉的是 D1 的核心：旧实现 `if (!es.activeRunId.value) return;` 让「父空闲」直接不可停。
+    const store = useWorkbenchStore();
+    store.es.activeRunId = '';
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async () => jsonResponse(200, { ok: true }));
+    const ok = await store.stop(CHILD_SESSION);
+    expect(ok).toBe(true);
+    const call = fetchMock.mock.calls.find((c) => String(c[0]).includes('/stop'));
+    expect(call).toBeDefined();
+    expect(String(call![0])).toBe(`/api/sessions/${CHILD_SESSION}/stop`);
+    // 停别人的会话不许往本会话的流水里插「已请求停止」（那条事件属于子会话的流）
+    expect(store.entries.some((e) => e.kind === 'sep' && (e as { text?: string }).text === zhCN.workbench.stopRequested)).toBe(false);
+  });
+
+  it('停当前会话仍保留旧语义：activeRunId 为空 ⇒ 不发请求（新参数没把旧口子撑大）', async () => {
+    const store = useWorkbenchStore();
+    store.es.activeRunId = '';
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async () => jsonResponse(200, { ok: true }));
+    expect(await store.stop()).toBe(false);
+    expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes('/stop'))).toHaveLength(0);
+  });
+});
