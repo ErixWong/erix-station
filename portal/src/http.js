@@ -7583,6 +7583,20 @@ async function handleInternal(req, res, ctx, url) {
     return sendJson(res, 200, result);
   }
 
+  // issue #1274（方案 B 第 1 张）：`PUT /api/internal/git-light`——容器内低权限 git 扫描上报的
+  // **事实**落库（表 = 迁移 0071 的 `git_light_snapshots`；颜色由读侧 #1276 从事实推导，这里不算）。
+  // 门只有一道：上面的 `authenticateContainer`（Bearer；无效/已吊销由它自己拒）。**不要求 `X-Claim-Token`**：
+  // 快照不是 run 资源（它属于「这个 FDE 的这个目录」），拿租约当闸门会让人都在跑的时候没人在报灯。
+  // 身份一律从 token 推导（`user.id` 即 `fde_id`）；body 里自称的身份字段与时间字段都是 400，
+  // 白名单/CAS/409 的全部口径在 `internal.putGitLightSnapshot`。
+  if (pathname === '/api/internal/git-light') {
+    if (req.method !== 'PUT') throw methodNotAllowed();
+    requireJson(req);
+    const body = await readJsonBody(req); // 默认 64 KiB 上限够用：仓库数 ≤ 20 × 每仓库 ~200 B
+    const result = await internal.putGitLightSnapshot(ctx.pool, { user, body });
+    return sendJson(res, 200, result); // {version, received_at}
+  }
+
   // U11 approval 结果轮询兜底（§9.10）
   const approvalMatch = pathname.match(/^\/api\/internal\/approvals\/([^/]+)$/);
   if (approvalMatch) {

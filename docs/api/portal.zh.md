@@ -5681,6 +5681,7 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | U11 | `GET /api/internal/approvals/:id` | 审批决定轮询兜底（§9.10） | 只读 |
 | U12 | `POST /api/internal/runs/:id/release` | 主动放弃已领任务（§9.11） | 重复 release 返回首次结果 |
 | U13 | `POST /api/internal/subagent-sessions` | 为 `delegate` 的一个子 run 建它自己的会话（§9.12a；issue #1288） | 以 `child_run_id` 幂等——重放回**同一个** `run_id` 与 `claim_token` |
+| U14 | `PUT /api/internal/git-light` | 存下容器内低权限扫描量出来的收工灯**事实**（§9.12b；issue #1274；表 = 迁移 `0071`） | **按契约不幂等**（易失状态）：以 `base_version` 做 CAS——旧的那一份吃 `409 version_conflict` + `details.current_version`，下一轮自然覆盖；**没有** `report_id`、没有重试队列 |
 | U13 | `PUT /api/internal/runs/:id/artifact` | **run 终态产物 bundle 上传**（issue #64 R1，runner §6.6） | `UNIQUE(run_id, kind)`；重复上传 409 `artifact_exists`（不覆盖） |
 | S1 | `GET /api/internal/transcript/:key` | store：`load`（session 维度，§9.8b，issue #81 P2） | 只读 |
 | S2 | `PUT /api/internal/transcript/:key/rounds/:round` | store：`appendRound`（§9.8b） | `(transcript_key, dedup_key)` 部分唯一索引 |
@@ -6487,6 +6488,50 @@ X-Claim-Token: <父 run 的 claim_token>
 **其余错误**：入参非法 ⇒ `400 validation_failed`（`child_run_id` 必须是 `sub-<uuid>`；形状错若不拦就会以 `22P02` 落到 Postgres，症状是一条 500），以及 `409 subagent_session_conflict`——只有手工改过数据才能产出的形状（会话行在、run 行没）。这里拒绝凭空补建第二个 run，因为 `runs_one_active_per_session` 每会话只允许一个活跃 run。
 
 **调用之后，子在每一条读路径上就是一个普通会话**：`GET /api/sessions/:id`（消息 + 事件）、transcript 系列端点（worker 用 `makeStore(session_id, { runId, claim_token })` 写），而 `GET /api/sessions/:id/delegates[/:childRunId]` 对旧子照旧可用（它们的 `sessionId` 是 `null`）。
+
+### 9.12b `PUT /api/internal/git-light`（U14：存一颗收工灯的**事实**快照）
+
+issue #1274——**只做存储与入口**（读侧 #1276、采集 #1275、前端 #1277）。背景（决策 D9 → 方案 B）：旧实现在 portal **宿主**以 **uid 0** spawn `git status`，而 git 会执行**用户自己仓库** `.git/config` 里的 `core.fsmonitor` ⇒ 用户可控代码在宿主以 root 执行。#1272 把那条路径整条摘掉，于是 `GET /api/git-light` 现在恒返 ⚪ `snapshot_unavailable`。方案 B 把「量仓库」搬进容器：FDE 容器内低权限扫描 → agentd 经 L3 上报 → 本端点把事实落进 `git_light_snapshots`（迁移 `0071`）→ 读侧从库里的事实推导颜色。**本端点不 spawn 任何子进程、不碰文件系统。**
+
+```
+PUT /api/internal/git-light
+Authorization: Bearer <容器 token>               # 没有 X-Claim-Token：快照不是 run 资源
+{
+  "cwd": "~/projects/demo",
+  "base_version": 0,
+  "facts": {
+    "partial": false, "git_available": true, "outer_repo_covered": false, "truncated_repos": 0,
+    "repos": [{ "rel": "", "branch": "main", "no_commits": false, "has_content": true,
+                "nested_count": 0, "tracked_count": 0, "untracked_count": 0,
+                "status_truncated": false, "check_state": "ok", "push_state": "synced" }]
+  }
+}
+  → 200 { "version": 1, "received_at": "<iso，服务端时钟>" }
+```
+
+**身份只能来自 token，不能来自 body。** `fde_id` 就是容器属主的 `users.id`（§9.1——与 `port_allocations.fde_id` 同一约定）；body 里出现 `fde_id`/`user_id`/`container_id`/`received_at`/`checked_at` 任一格 ⇒ `400 validation_failed`，且 `details.field` 点名是哪一格（显式传 `null` 也算「客户端想说的话」）。两半都拒而不听，理由不是洁癖：身份让报 = 一个容器能把自己的快照写进别人家的灯；时间让报 = 读侧「这盏灯多久没更新」的判据永久成立（时钟整体偏一天的扫描端永远不会显得过期）。`received_at` 由 `statement_timestamp()` 写，参数表里没有第五个位置留给客户端。
+
+**`cwd`** 必须是 `~/projects/<name>`——与 `chat_sessions.cwd` **同一把尺**（`portal/src/sessions.js#validateSessionCwd`），错误点名 `details.field='cwd'`（不是 `project_id`：让人拿着 `project_id` 去改 body 里的 `cwd` 是白跑一趟）。宿主绝对路径**故意不收**：#890 的三层不一致（库、界面、runner 各存一份 cwd）正是那个形状。
+
+**`facts` 按封闭白名单校验**，三层都校（body / `facts` / 每个 `repos[]` 条目），未知键**拒绝**而不是丢弃：丢弃 + warn 的路线上，把 `tracked_count` 误拼成 `tracked` 会永远拿 200，而读侧永远看到 `undefined`——全世界唯一的症状是「颜色不对」，那条 warn 待在没人读的日志里；拒绝的代价是一份上报（下一轮只是一个节拍之后，而这行本来就是易失状态）。白名单：`partial` / `git_available` / `outer_repo_covered` 布尔，`truncated_repos` 非负整数，`repos` 最多 **20** 条——与旧 `GIT_LIGHT_MAX_REPOS` 同值；超出必须由**扫描端**截断并计入 `truncated_repos`，因为在这里静默截断抹掉的正是「让灯该黄」的那条事实。每个条目必须**逐键给全**：`rel`（相对 `cwd`；`""` = 外层仓库本身；不得以 `/` 开头、不得含 `..` 段、不得含控制字符）、`branch` 字符串或 `null`、`no_commits` / `has_content` / `status_truncated` 布尔、`nested_count` / `tracked_count` / `untracked_count` 非负整数、`check_state ∈ ok|busy|unreadable|unchecked_partial|git_unavailable`、`push_state ∈ synced|unpushed_or_diverged|unknown`——**`unknown` 在枚举里**：读不到 upstream 时，灯既不能承诺「已同步」也不能指控「有未推送」。载荷里**没有颜色**（颜色 = 事实 + 用户旋钮的推导，存进库就是第二份真相），也没有文件名列表 / diff / remote URL / stderr 的位置。请求体上限是标准的 64 KiB（§1.1），20 条装得下且富余；超过 ⇒ `413 payload_too_large`。
+
+**CAS 是一条语句**，原子性就全在这儿（读-判-写会开出的正是这条通道需要的窗口：两个扫描端、或一次乱序到达的重试）：
+
+```sql
+INSERT INTO git_light_snapshots (fde_id, cwd, version, facts, received_at)
+     SELECT $1::uuid, $2, $3::bigint, $4::jsonb, statement_timestamp()
+       WHERE $3::bigint = 1 OR EXISTS (SELECT 1 FROM git_light_snapshots g WHERE g.fde_id = $1::uuid AND g.cwd = $2)
+ON CONFLICT (fde_id, cwd) DO UPDATE
+       SET version = git_light_snapshots.version + 1, facts = EXCLUDED.facts, received_at = EXCLUDED.received_at
+     WHERE git_light_snapshots.version = EXCLUDED.version - 1
+RETURNING version, received_at
+```
+
+`$3 = base_version + 1`，所以有行时那条 `WHERE` **就是** CAS。无行时 `DO UPDATE` 的谓词根本不参与，于是「无行时 `base_version` 必须为 `null`/`0`」这一条改由 `WHERE $3 = 1 OR EXISTS (…)` 守卫承担——刻意写成子查询守卫而不是先读一次：先读的那条语句看不见「读之后才提交的第一行」，会把一次合法的首报错杀成 `409`。`base_version` 可省略或为 `null`（= `0`，「我以为还没有快照」）；其它值必须是非负整数。
+
+**响应**：`200 {version, received_at}`（新版本号 + 服务端收到的时刻）。CAS 不成立 ⇒ `409 version_conflict`，带 `details.current_version`（另给 `details.base_version`），让采集侧下一轮直接以真相为 base——「库里没有行却报了非 0 的 `base_version`」也走这一条，报 `current_version: 0`。按评审口径**没有 `report_id`、没有重试队列**：这个计数器是为**时序**存在的，不是为幂等；一份被丢掉快照的正确归宿就是被下一份取代。
+
+**其它错误**：非 PUT 方法 ⇒ `405`；`401 token_invalid` / `401 token_revoked` 来自共用的容器 token 那道门（§9.1）——本端点不另建门，也**不要求 `X-Claim-Token`**（快照属于「这个 FDE 的这个目录」而不是某个 run；拿租约当闸门，等于让人都在跑的时候没人在报灯）。
 
 ### 9.13 错误码与重试策略（internal 通道）
 
