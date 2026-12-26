@@ -160,7 +160,10 @@ field and a `ticket` field — contract in `docs/api/portal.md` §9.12a, the fou
 
 1. **`task` presence is the mode switch, not a required field.** Deployment order is portal-first (the FDE image rolls
    later), and the old agentd sends only the three identity fields. A body without the `task` key must therefore keep the
-   pre-#1300 response **byte for byte** — hence `hasOwnProperty('task')` decides, and 「task 缺失」 is legacy, not a 400.
+   pre-#1300 **response shape** byte for byte (five keys, no `ticket`, no message written, no prompt read) — hence
+   `hasOwnProperty('task')` decides, and 「task 缺失」 is legacy, not a 400. **Only the response is mode-gated**: the parent
+   re-check, the capacity advisory lock/count and the `runs.model` write run for both modes — the holes they close do not
+   care who is asking.
    In ticket mode `task` is validated **before** `BEGIN`: a rejected request must not leave a child session that has no
    input row (that shape is readable-but-empty forever, and nothing converges it).
 2. **The task becomes the child's first user message, written the way `postMessage` writes one.** `allocSeq` → `messages`
@@ -191,6 +194,15 @@ field and a `ticket` field — contract in `docs/api/portal.md` §9.12a, the fou
    so they must not pay a `platform_prompts` read), and it happens **before `BEGIN`** — a slow or failing prompt read must
    not hold the spawn transaction open, and must never roll back a child that was already created. Failure discipline is
    claim's verbatim: one locatable warning, key omitted, ticket still shipped.
+6. **父 run 的可派生状态要进 INSERT 谓词，而不是只在事务里查一眼（评审 P1）。** An in-transaction read and the
+   insert are two statements, and `stopSession` can commit `cancelling` **between them while keeping the parent's lease**
+   (the lease survives so the worker can still report the terminal state — `sessions.js`). A status read that ran earlier
+   therefore cannot be the fence: 「lease valid」 stays true, so the request would still create a child under a parent the
+   user just stopped. The fix is the one already used for the lease — **fold the predicate into the statement that writes**
+   (`WHERE EXISTS (… run_queue q JOIN runs r …)` with `r.status IN ('queued','running')`), atomic in the statement
+   snapshot and **no row lock**, so the lock-order ruling above still holds. The 0-row branch then needs a final
+   read-only status read after `assertClaimToken`: 「0 rows」 now also means 「predicate false」, and answering a replay
+   (`200` with a live `claim_token`) about a cancelling parent would be a claim the database contradicts one read later.
 
 The three idempotency additions (different `task` → `409 idempotency_conflict`; replay writes and counts nothing;
 terminal child replay → `409 subagent_session_finished` instead of 「200 with an empty `claim_token`」) exist because the

@@ -24,7 +24,7 @@ const PARENT_CLAIM = 'parent-claim-token';
 /** 最小可用假池：按语句文本分流 + 记录事务语句序列（顺序断言是这里的重点，不是装饰）。 */
 class Pool {
   constructor({ sessions = [], runs = [], leases = [], childSessions = [], childRows = [], parentSessionMissing = false,
-    platformPromptRow, platformPromptThrows, fdeGitHost } = {}) {
+    platformPromptRow, platformPromptThrows, fdeGitHost, parentRunStatus, inputTextReadFails } = {}) {
     this.parentSessionMissing = parentSessionMissing;
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
@@ -62,6 +62,13 @@ class Pool {
       : platformPromptRow;
     this.platformPromptThrows = platformPromptThrows === true;
     this.fdeGitHost = fdeGitHost ?? null;
+    // 评审 cp-2612261654 P1：父 run 状态在**不同语句的快照里可以不同**（`stopSession` 在 gate 之后、
+    // 子会话 INSERT 之前提交 `cancelling` 但仍留租约）。给个按阶段求值的钩子才能演这条交错：
+    // `'gate'`（事务内复核）/ `'insert'`（INSERT 谓词）/ `'recheck'`（0 行分支的补复核）。
+    // 缺省从 `runs` 夹具取（既有用例因此一字不改）。
+    this.parentRunStatus = parentRunStatus;
+    // 小项①：让「锚点在但取文读不到」可造（`fetchInputTextByMessageId` 返回 null）。
+    this.inputTextReadFails = inputTextReadFails === true;
     this.txLog = [];
     this.sqlLog = [];
   }
@@ -103,6 +110,13 @@ class Pool {
         const leaseOk = this.leases.some((x) => x.run_id === params[6] && x.unexpired !== false
           && x.claim_token === params[7]);
         if (!leaseOk) return { rows: [] };
+        // ④b 评审 cp-2612261654 P1：谓词里现在多了父 run 状态（与租约同一快照）。
+        if (q.includes('JOIN runs r ON r.id = q.run_id')) {
+          const st = typeof this.parentRunStatus === 'function'
+            ? this.parentRunStatus('insert')
+            : this.parentRunStatus ?? this.runs.find((r) => r.id === params[6])?.status ?? 'running';
+          if (st !== 'queued' && st !== 'running') return { rows: [] };
+        }
       }
       if (this.childSessions.has(params[0])) return { rows: [] };
       this.childSessions.add(params[0]);
@@ -112,6 +126,16 @@ class Pool {
         kind: 'subagent', user_id: params[1], parent_session_id: params[4], parent_run_id: params[5],
       });
       return { rows: [{ id: params[0] }] };
+    }
+    // ④c 0 行分支的父 run 状态复核（评审 cp-2612261654 P1）：与 gate 同一钩子，但阶段不同，
+    // 所以「gate 时 running、谓词/recheck 时 cancelling」这条交错能在假池里真演一遍。
+    if (q.includes('SELECT r.status FROM runs r WHERE r.id = $1')) {
+      const run = this.runs.find((r) => r.id === params[0]);
+      if (!run) return { rows: [] };
+      const st = typeof this.parentRunStatus === 'function'
+        ? this.parentRunStatus('recheck')
+        : this.parentRunStatus ?? run.status ?? 'running';
+      return { rows: [{ status: st }] };
     }
     // ⑤ 重入回读：子会话已有 run/queue ⇒ 回同一个 claim_token。
     // issue #1300：这一条现在还要带 run 状态（幂等判据③）、model（进 ticket）与 task 锚点
@@ -213,6 +237,7 @@ class Pool {
     }
     // `fetchInputTextByMessageId` 的点查（带 `folded` 列，与上面那根幂等探针分得开）
     if (q.includes('SELECT round, dedup_key, record, folded, created_at FROM transcript_rounds')) {
+      if (this.inputTextReadFails === true) return { rows: [] }; // 小项①：锚点在、取文读不到
       const row = this.transcript.find((t) => t.transcript_key === params[0] && t.dedup_key === params[1]);
       return { rows: row ? [{ round: row.round, dedup_key: row.dedup_key, record: row.record, folded: false, created_at: new Date() }] : [] };
     }
@@ -751,7 +776,7 @@ test('N5 事务内的父复核：父在 cancelling ⇒ 409；父租约不在本�
   assert.deepEqual(cancelling.txLog, ['BEGIN', 'ROLLBACK'], '复核在事务内（快照与建行一致），失败即回滚');
   assert.equal(cancelling.insertedRuns.length, 0);
   assert.equal(cancelling.childSessions.has(CHILD_UUID), false,
-    '父状态复核在写任何行之前（不靠子会话 INSERT 的 EXISTS，它只看租约）');
+    '父状态复核在写任何行之前（谓词里也带状态，但这里在 gate 那一步就拦住了）');
 
   const otherContainer = basePool({
     leases: [{ run_id: PARENT_RUN, claim_token: PARENT_CLAIM, status: 'claimed', owner_container_id: '99999999-9999-4999-8999-999999999999' }],
@@ -905,4 +930,61 @@ test('N13 旧模式（不带 task）根本不渲染：一条 platform_prompts �
   assert.ok(!pool.sqlLog.some((s) => /FROM platform_prompts/i.test(s)),
     '旧 agentd 不吃 ticket ⇒ 不渲染、不读库（派生路径的成本不得因补口上涨）');
   assert.ok(!pool.sqlLog.some((s) => /fde_git_accounts/i.test(s)));
+});
+
+test('N14 P1 交错：gate 时还 running、INSERT 谓词求值时已 cancelling ⇒ 409 且不落任何子行', async () => {
+  // `stopSession` 把父 run 改成 `cancelling` 时**保留租约**（sessions.js:1494-1511，留给 worker 上报
+  // 终态）⇒ 「租约仍在」为真而「可派生」为假。这条交错不能靠事务前/事务内的独立查询拦，
+  // 必须并进子会话 INSERT 自己的谓词（与租约同一语句快照、无行锁）。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'gate' ? 'running' : 'cancelling'),
+  });
+  const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  assert.deepEqual(err.details, { parent_run_id: PARENT_RUN, status: 'cancelling' },
+    '与前面那道 gate 复核同一错误码与形状（调用方只需要认一个码）');
+  assert.equal(pool.childSessions.has(CHILD_UUID), false, '子会话行没建出来');
+  assert.equal(pool.childRows.has(CHILD_UUID), false, '假池也没记下归属行（不是「记了但回滚」的假绿）');
+  assert.equal(pool.insertedRuns.length, 0, '不落子 run 行');
+  assert.equal(pool.insertedQueue.length, 0, '不落队列行（不落没人收敛的孤儿租约）');
+  assert.equal(pool.insertedMessages.length, 0, '不落 task 消息');
+  assert.deepEqual(pool.txLog, ['BEGIN', 'ROLLBACK'], '整笔回滚');
+  const insertSql = pool.sqlLog.find((s) => s.includes('INSERT INTO chat_sessions'));
+  assert.match(insertSql, /WHERE EXISTS \(SELECT 1 FROM run_queue q JOIN runs r ON r\.id = q\.run_id/,
+    '状态与租约在**同一条** EXISTS 里（不是又一条先查后插）');
+  assert.match(insertSql, /r\.status IN \('queued','running'\)/, '可派生态只有 queued/running');
+});
+
+test('N14b P1 第二道防线：谓词挡下后（撞主键之外的 0 行），0 行分支必须复核父状态而不是回 200', async () => {
+  // 子已存在（撞主键 ⇒ 0 行）而父在两次读之间转入 cancelling：撤掉这道补复核时，这里会
+  // 一路走进重放分支回 **200 replayed**，等于告诉调用方「你的父还能派生」。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    childSessions: [CHILD_UUID],
+    parentRunStatus: (phase) => (phase === 'recheck' ? 'cancelling' : 'running'),
+  });
+  const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.status, 'cancelling');
+  assert.equal(pool.txLog.includes('COMMIT'), false, '判失败即回滚，不把重放读当成提交');
+});
+
+test('N15 幂等①的第二支：既有子会话没有 transcript 输入行 ⇒ reason=task_anchor_missing', async () => {
+  const pool = basePool();
+  await callTask(pool);
+  pool.transcript.length = 0; // 锚点行在、transcript 输入行不在（历史数据/手工删过）
+  const err = await expectError(callTask(pool), { status: 409, code: 'idempotency_conflict' });
+  assert.equal(err.details.reason, 'task_anchor_missing',
+    '取不到 message id 就说「锚点缺」，不要谎报成「内容不一致」');
+  assert.equal(err.details.stored_length, 0);
+});
+
+test('N16 幂等①的第三支：有锚点但取文读不到 ⇒ reason=task_unreadable（不静默放行）', async () => {
+  const pool = basePool({ inputTextReadFails: true });
+  const first = await callTask(pool); // 写入路径不读投影 ⇒ 首次派生不受影响
+  assert.equal(first.replayed, false, '夹具前提：首次派生成功');
+  const err = await expectError(callTask(pool), { status: 409, code: 'idempotency_conflict' });
+  assert.equal(err.details.reason, 'task_unreadable',
+    '投影读不到已存的 task ⇒ 无法证明一致，宁可 409 也不回一个可能错的任务');
+  assert.equal(err.details.stored_length, 0);
+  assert.equal(err.details.requested_length, TASK.length);
 });

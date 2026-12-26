@@ -3173,23 +3173,40 @@ export async function createSubagentSession(pool, {
     }
     // 子的 `review_only` 继承父（父 ticket 的同一语义：只读审查 run 的子也不得拿到写权限）。
     const parentReviewOnly = gate.review_only === true;
-    // 父租约 = 子会话 INSERT 的谓词（见上面那段注释）：一条语句、同一个快照，无锁。
+    // 父租约 + 父 run 状态 = 子会话 INSERT 的谓词（见上面那段注释）：一条语句、同一个快照，无锁。
+    // ⚠ 状态必须与租约**同一条谓词**（评审 cp-2612261654 P1）：上面那道 `parentGate` 复核是独立
+    //   查询，它与本语句之间 `stopSession` 可以把父 run 改成 `cancelling` 而**保留租约**（留给 worker
+    //   上报终态，`sessions.js:1494-1511`）⇒ 「租约仍在」在谓词快照里为真，子照样会被建出来。
+    //   取消中的父不该再生子（用户已按了停，新增的子没人收敛），所以状态进入谓词。
     const inserted = await client.query(
       `INSERT INTO chat_sessions (id, user_id, project_id, cwd, title, kind, parent_session_id, parent_run_id)
        SELECT $1, $2, $3, $4, '', 'subagent', $5, $6
-        WHERE EXISTS (SELECT 1 FROM run_queue
-                       WHERE run_id = $7 AND claim_token = $8 AND lease_until > now())
+        WHERE EXISTS (SELECT 1 FROM run_queue q JOIN runs r ON r.id = q.run_id
+                       WHERE q.run_id = $7 AND q.claim_token = $8 AND q.lease_until > now()
+                         AND r.status IN ('queued','running'))
        ON CONFLICT (id) DO NOTHING
        RETURNING id`,
       [childSessionId, ps.user_id, ps.project_id ?? null, ps.cwd ?? null, parentSessionId, parentRunId,
         parentRunId, token],
     );
     if (!inserted.rows?.[0]) {
-      // 0 行有两个原因：① 父租约不成立（EXISTS 为假）② 撞主键（ON CONFLICT）。
+      // 0 行有两个原因：① 父谓词不成立（租约过期**或父 run 已不在 queued/running**）② 撞主键（ON CONFLICT）。
       // 先判租约（只读、无锁）：不成立就 409 lease_lost；成立才走重放/冲突分支。
       // （极窄的并发情形：INSERT 的快照看到过期行 ⇒ 0 行，随后续租提交且 token 不变 ⇒ 这里却通过、
       //  而又读不到子会话行 ⇒ 落到 409 subagent_session_conflict。是可重试的误分类，不是越权。）
       await assertClaimToken(client, parentRunId, token);
+      // P1（评审 cp-2612261654）：谓词为假但租约复核成立 ⇒ 剩下的可能就是**父 run 状态**：
+      // `stopSession` 改 `cancelling` 时保留租约（`sessions.js:1494-1511`），所以租约还在不等于还能派生。
+      // 不补这一刀，取消中的父会一路走进重放/冲突分支（对已存在的子回 200），而调用方拿到的答案
+      // 与父的实际状态矛盾。只读、无锁（与上面 `parentGate` 同一口径），错误码与形状也与它一致。
+      const parentNow = await client.query(`SELECT r.status FROM runs r WHERE r.id = $1`, [parentRunId]);
+      const parentNowStatus = parentNow.rows?.[0]?.status;
+      if (parentNowStatus != null && parentNowStatus !== 'queued' && parentNowStatus !== 'running') {
+        throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${parentNowStatus}）`, {
+          details: { parent_run_id: parentRunId, status: parentNowStatus },
+          en: `the parent run is no longer spawnable (status=${parentNowStatus})`,
+        });
+      }
       // 重入（同一个 child_run_id 再要一次身份）：回读既有那一套，**含同一个 claim_token**。
       // ⚠ 撞的是**主键**，主键只证明「这个 uuid 已存在」，不证明它是**这个父**生的那个子。
       // 不核对就把既有 run 的 `claim_token` 回给调用方，等于把不相干 run 的写者凭证交出去——
