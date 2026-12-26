@@ -151,6 +151,45 @@ with its own `claim_token`, and `internal.js#heartbeat` renews purely on `claim_
 endpoint, no new field in the heartbeat contract, and a child whose lease is lost reports `lease_lost` back through the
 store's own error channel like any other writer.
 
+### 5a. Addendum (issue #1300 / M1): the same call also hands the child its own ticket
+
+M1 moves the child run into a worker that agentd starts on its own. That worker needs a ticket, and it cannot reuse the
+parent's: `message_id`, `attempt`, `resume`, `attachments`, `max_rounds`, `model` and `lease_until` all have to be the
+child's own values (`resume=true` alone would make the child resume the **parent's** ledger). So the call grew a `task`
+field and a `ticket` field — contract in `docs/api/portal.md` §9.12a, the four decisions behind it here:
+
+1. **`task` presence is the mode switch, not a required field.** Deployment order is portal-first (the FDE image rolls
+   later), and the old agentd sends only the three identity fields. A body without the `task` key must therefore keep the
+   pre-#1300 response **byte for byte** — hence `hasOwnProperty('task')` decides, and 「task 缺失」 is legacy, not a 400.
+   In ticket mode `task` is validated **before** `BEGIN`: a rejected request must not leave a child session that has no
+   input row (that shape is readable-but-empty forever, and nothing converges it).
+2. **The task becomes the child's first user message, written the way `postMessage` writes one.** `allocSeq` → `messages`
+   anchor row (`content=''`) → `appendUserInputTurn` (engine-owned dedupKey `<child session id>:input:<messageId>`).
+   Writing `content=task` directly would create a second source of truth: the session projection maps that input row onto
+   the anchor, and `claim` reads ticket text through `fetchInputTextByMessageId` — both only agree with the transcript
+   version. Doing it by hand in one column instead would make the child invisible to `getSession` while it runs.
+3. **`runs.model` is written in the child's INSERT.** Main runs get it from the `UPDATE runs SET model = …` inside
+   `tryClaim`; a child is born `claimed` and never passes through that code, so without this the column is NULL forever.
+   Same fragment (`fdeActiveBindingModelNameSql`), so `runs.model`, `ticket.run.model` and the session's bound-model column
+   stay one derivation.
+4. **Capacity is a policy backstop with its own lock dimension.** The admission decision belongs to agentd (T5). Portal
+   caps children per parent run at `SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32` and serialises count-then-insert with
+   `pg_advisory_xact_lock(hashtext('subagent-capacity:' || parent_run_id))`. That advisory lock does **not** violate the
+   「take no explicit row lock」 ruling above: advisory locks live outside the `runs`/`run_queue`/`chat_sessions` row-lock
+   partial order, so they cannot close a cycle with the reaper / `stopSession` / `finishRun`. Keying it per parent run —
+   rather than globally — matches the limit's own dimension, so children of different parents never contend. The verdict is
+   `409 child_capacity_full` + `retryable:false`: `runner/agentd.js` maps 429 to retryable and `withRetry` there defaults
+   to infinite retries, so a 429 is a livelock around a verdict that will never change.
+
+The three idempotency additions (different `task` → `409 idempotency_conflict`; replay writes and counts nothing;
+terminal child replay → `409 subagent_session_finished` instead of 「200 with an empty `claim_token`」) exist because the
+release of a claim token at terminal state made the old replay answer a shape the runner classifies as
+`subagent_session_malformed` — an error code standing in for an answer. Full list: §9.12a.
+
+One trap worth recording: `transcript_rounds.transcript_key` is **text** while `runs.session_id` is **uuid**, so the
+idempotency read must compare `t.transcript_key = r.session_id::text`. Postgres refuses the plain form
+(`42883 operator does not exist: text = uuid`), and no fake-pool test can see it — the real-database run is what caught it.
+
 ## 6. Runner wiring
 
 Two new IPC methods (`runner/lib/ipc.js`), both answered by agentd because **only agentd holds the container token**:
