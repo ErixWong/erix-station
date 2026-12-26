@@ -37,6 +37,24 @@ const NOTIFY_TABLE = 'subagent_run_notifications';
 const NOTIFY_OPEN_STATES_SQL = `('pending', 'delivering')`;
 
 /**
+ * 「这个用户的容器现在能领走 run」的判据（评审三轮 MEDIUM-6：两处必须是**同一条**）。
+ *
+ * 为什么不是 `queued-inputs.js` 那条 `status <> 'removed' AND revoked_at IS NULL`：那条是**用户面**的
+ * 宽口径——容器还在启动、心跳刚断，用户亲手发的消息也该先落库、等容器起来再被 claim。通知这边不一样：
+ * 周期扫是在**挑候选会话**，`LIMIT` 就那么多，选一个投不出去的会话等于让它每拍占一个名额 ⇒
+ * `stopped` / `exited` / 还在 `creating` / 没有 runner token 的容器都会把最久没投的会话饿死。
+ * 所以候选集与投递的容器闸共用下面这一条「现在真能被领走」的谓词，两处从同一个常量拼出来（不是抄两遍，
+ * 抄两遍就会在下一轮改动里漂开——这正是本轮报上来的形状）。
+ */
+const CONTAINER_READY_CONDITIONS = ["status = 'running'", 'runner_token_hash IS NOT NULL'];
+
+/** 同一判据的带别名写法：两处 SQL 用的必须是同一串条件（抄两遍迟早漂开，本轮报上来的正是漂开后的形状）。 */
+function containerReadySql(alias) {
+  const p = alias ? `${alias}.` : '';
+  return CONTAINER_READY_CONDITIONS.map((c) => p + c).join(' AND ');
+}
+
+/**
  * 一条子终态正文进 prompt 的字符预算（**UTF-16 单元**，评审 P1-4：与发送侧同尺）。
  * 常量的形状（是一个具名常量而不是散落的数字）就是判据要求的「上限有常量」。
  */
@@ -76,6 +94,18 @@ export function newNoticeNonce() {
   return crypto.randomBytes(8).toString('hex');
 }
 
+/**
+ * 一次投递一个**批次 id**（评审三轮 HIGH-2）。
+ *
+ * 批次是「这一投包含哪些成员」的身份：定批那条 UPDATE 把 `delivery_batch_id / delivery_key /
+ * delivery_prompt / delivery_nonce` 与成员一起写死，**成员就是带上这个 id 的行**。之后任何重试都只认
+ * 库里那一份：新入队的通知不在这批里，它另起下一批。没有它，幂等键会随成员集合与可改的会话标题漂移
+ * （键变了回放失效 ⇒ 重复通知；键没变而正文变了 ⇒ `idempotency_key_reuse`）。
+ */
+export function newNoticeBatchId() {
+  return crypto.randomUUID();
+}
+
 export function notifyBeginMarker(nonce, index = null, total = null) {
   return `--- BEGIN ${UNTRUSTED_MARKER_WORD}${nonce ? ` ${nonce}` : ''}${index ? ` [${index}/${total}]` : ''} ---`;
 }
@@ -104,6 +134,22 @@ export function escapeUntrusted(text) {
  */
 export function measureUnits(text) {
   return String(text ?? '').length;
+}
+
+/**
+ * 按 UTF-16 单元数截断，且**绝不留下半个代理对**（评审三轮 MEDIUM-5）。
+ *
+ * 为什么单独一个函数：`slice(0, max)` 落在 emoji（代理对）中间时，切出来的是一个孤立高代理项，
+ * 而 JSON 序列化会把它变成 \\ufffd 或直接抛错——更要命的是它被后面的省略号**盖住**了，测试看不出来。
+ * 全模块的截断（正文与内联事实行）共用这一把尺，两处不许各写一份。
+ */
+export function cutUnits(text, max) {
+  const s = String(text ?? '');
+  if (measureUnits(s) <= max) return s;
+  let cut = Math.max(0, Math.trunc(max));
+  const prev = s.charCodeAt(cut - 1);
+  if (cut > 0 && prev >= 0xD800 && prev <= 0xDBFF) cut -= 1;   // 切在高代理后面 ⇒ 退一格
+  return s.slice(0, cut);
 }
 
 /**
@@ -144,7 +190,8 @@ export async function recordSubagentTerminalNotification(client, childRunId, log
   const hit = row.rows?.[0];
   if (!hit || !hit.parent_session_id) return false;
   if (hit.parent_accepting !== true) {
-    // 父已被用户停住 / 已归档 / 用户已下线 ⇒ 这件事不再需要告诉任何人（评审 P1-3）。
+    // 父已被用户停住 / 已归档 / 用户已下线 ⇒ 这件事不再需要告诉任何人（评审 P1-3）。这是**预筛**：
+    // 它省一次注定白写的 INSERT；通过不代表能插（并发的停止在下面那条语句里由行锁裁决）。
     if (log?.info) log.info(`subagent-notify: 父会话已停，不落通知 child_run=${childRunId} parent=${hit.parent_session_id}`);
     return false;
   }
@@ -191,12 +238,28 @@ export async function insertTerminalNotification(client, {
   childRunId, childSessionId, parentSessionId, parentRunId = null, outcome = {},
 }) {
   if (!childRunId || !childSessionId || !parentSessionId) return false;
+  // 这条语句是**裁决**，上面那次读只是预筛（评审三轮 HIGH-3）。为什么必须写在 INSERT 里：
+  //   终态事务与停止事务是并发的，只读不锁就能出现「停止事务已经把 pending 全丢弃并提交，
+  //   这边才把这条本应丢弃的旧通知插成 pending」——用户之后发一条消息解挡，它就被投出去了，
+  //   直接违反「停父后零新 run」。把「判父还肯收 + 插行」压进同一条语句并 `FOR UPDATE OF p`，
+  //   PG 会让我们排在停止事务之后拿锁，再按**最新**行版本重判（EPQ）⇒ 已停就 0 行插入。
+  //   锁序与本仓现有代码一致：这些终态事务本来就按 `runs → chat_sessions` 取锁
+  //   （`internal.js:3400` 记着 reaper 的 allocSeq 也在这个位置碰 chat_sessions），
+  //   `stopSession` 那条 `chat_sessions FOR UPDATE → runs` 有 40P01 重试包住。
+  //   `OF p` 只锁父会话行，不锁左连出来的 users 行（左连可空表本来也不许锁）。
   const res = await client.query(
     `INSERT INTO ${NOTIFY_TABLE}
            (child_run_id, child_session_id, parent_session_id, parent_run_id, outcome)
      SELECT $1, $2, $3, $4, $5::jsonb
-      WHERE EXISTS (SELECT 1 FROM chat_sessions c
+       FROM chat_sessions p
+       LEFT JOIN users pu ON pu.id = p.user_id
+      WHERE p.id = $3
+        AND p.status = 'active'
+        AND p.notify_blocked_at IS NULL
+        AND pu.status = 'active'
+        AND EXISTS (SELECT 1 FROM chat_sessions c
                      WHERE c.id = $2 AND c.parent_session_id = $3)
+      FOR UPDATE OF p
      ON CONFLICT (child_run_id) DO NOTHING
      RETURNING child_run_id`,
     [childRunId, childSessionId, parentSessionId, parentRunId, JSON.stringify(outcome ?? {})],
@@ -304,9 +367,10 @@ export async function discardPendingNotificationsForUserSessions(client, userId)
 export async function listPendingParentSessions(pool, limit = 20) {
   // 评审二轮 MEDIUM-6：原先 `SELECT DISTINCT … LIMIT` 有两个饿死源——① 没有 ORDER BY，PG 给的顺序
   // 不保证稳定，一批「容器不在」的会话可以每拍都占满 LIMIT，后面的会话永远轮不到；② 候选集不看容器。
-  // 所以：按**最旧的待投**优先（积压最久的先走），并把「此刻根本没有可用容器」的会话排除在候选之外
-  // （容器闸的口径与 `queued-inputs.js#drainQueuedInputs` 一致：`status <> 'removed' AND revoked_at IS NULL`，
-  // 不是 `status='running'`——创建中/刚心跳断的容器仍会被 claim）。
+  // 所以：按**最旧的待投**优先（积压最久的先走，走 `subagent_run_notifications_open_created_idx`），
+  // 并把「此刻没有可用容器」的会话排除在候选之外——容器判据用 `CONTAINER_READY_PREDICATE`（与投递侧
+  // 同一条常量），**不是**队列那条宽口径：`stopped` / `exited` / 还在 `creating` / 无 runner token 的容器
+  // 会被选进候选却每次都投不出去，于是每拍占满 `LIMIT` 的名额，把真正能投的会话饿死。
   const res = await pool.query(
     `SELECT n.parent_session_id
        FROM ${NOTIFY_TABLE} n
@@ -321,7 +385,7 @@ export async function listPendingParentSessions(pool, limit = 20) {
                            AND r.status IN ('queued','running','cancelling'))
         AND EXISTS (SELECT 1 FROM containers c
                      WHERE c.user_id = s.user_id
-                       AND c.status <> 'removed' AND c.revoked_at IS NULL)
+                       AND ${containerReadySql('c')})
       GROUP BY n.parent_session_id
       ORDER BY MIN(n.created_at)
       LIMIT $1`,
@@ -341,7 +405,8 @@ const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f\u200b\u200c\u200d\ufeff]+/g;
  */
 export function sanitizeInline(value, maxChars = 200) {
   const oneLine = String(value ?? '').replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
-  const cut = measureUnits(oneLine) > maxChars ? oneLine.slice(0, maxChars) + '…' : oneLine;
+  // 截断走 `cutUnits`：标题/原因里出现 emoji 时，`slice` 会留下孤立高代理项，而它被省略号盖住、测不出来
+  const cut = measureUnits(oneLine) > maxChars ? cutUnits(oneLine, maxChars) + '…' : oneLine;
   return escapeUntrusted(cut);
 }
 
@@ -416,11 +481,9 @@ export function buildNotificationPrompt(items, { nonce = newNoticeNonce(), total
  */
 export function truncateNoticeText(text, max = SUBAGENT_NOTIFY_TEXT_MAX_CHARS) {
   const s = String(text ?? '');
-  if (s.length <= max) return { text: s, truncatedChars: 0 };
-  let cut = max;
-  const prev = s.charCodeAt(cut - 1);
-  if (prev >= 0xD800 && prev <= 0xDBFF) cut -= 1;   // 切在高代理后面 ⇒ 丢掉这半个
-  return { text: s.slice(0, cut), truncatedChars: s.length - cut };
+  if (measureUnits(s) <= max) return { text: s, truncatedChars: 0 };
+  const head = cutUnits(s, max);   // 与内联事实行同一把尺：都不留半个代理对
+  return { text: head, truncatedChars: measureUnits(s) - measureUnits(head) };
 }
 
 /**
@@ -496,7 +559,8 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
 
     // ④ 取待投（含过期认领）
     const pend = await pool.query(
-      `SELECT child_run_id, child_session_id, parent_run_id, outcome, delivery_nonce, status AS notice_status
+      `SELECT child_run_id, child_session_id, parent_run_id, outcome, delivery_nonce, created_at,
+              delivery_batch_id, delivery_key, delivery_prompt, status AS notice_status
          FROM ${NOTIFY_TABLE}
         WHERE parent_session_id = $1
           AND (status = 'pending'
@@ -508,42 +572,119 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
     const notices = pend.rows ?? [];
     if (notices.length === 0) return null;
 
-    // ⑤ 容器闸
+    // ④.5 批次归属（评审三轮 HIGH-2）：**只要有一个批次定过，本拍就只送那一批**，这之后新落进来的行
+    //     留在库里另起一批。为什么成员集合必须跨崩溃恒定：幂等键由成员派生，而台账回放的条件是
+    //     「同键 + 同体」——A 的 postMessage 已提交、进程崩在标 delivered 之前，重试前子 B 又落了一条
+    //     pending，若这一拍把 {A,B} 当一批，键就从 key(A) 变成 key(A,B) ⇒ 回放失效 ⇒ A 被通知第二遍。
+    //     「多批同时在飞」正常不该出现（定批与认领之间不放开、投递成功或丢弃都会清空批次），
+    //     真出现了（例如实现换过）就先把成员最旧的那批送走，顺序仍是确定性最旧优先。
+    const groups = new Map();
+    for (const nf of notices) {
+      if (!nf.delivery_batch_id) continue;
+      const g = groups.get(nf.delivery_batch_id);
+      if (g) g.push(nf); else groups.set(nf.delivery_batch_id, [nf]);
+    }
+    let batch = null;
+    if (groups.size > 0) {
+      const rows = [...groups.values()]
+        .sort((a, b) => String(a[0].created_at ?? '').localeCompare(String(b[0].created_at ?? '')))[0];
+      batch = {
+        id: rows[0].delivery_batch_id,
+        ids: rows.map((r) => r.child_run_id),
+        key: rows[0].delivery_key ?? null,
+        prompt: rows[0].delivery_prompt ?? null,
+      };
+    }
+
+    // ⑤ 容器闸：投之前先确认「这个 run 会被领走」（判据与周期扫的候选筛同一条常量，见文件头）
     const cont = await pool.query(
       `SELECT 1 FROM containers
-        WHERE user_id = $1 AND status = 'running' AND runner_token_hash IS NOT NULL
+        WHERE user_id = $1 AND ${containerReadySql()}
         ORDER BY created_at DESC LIMIT 1`,
       [session.user_id],
     );
     if ((cont.rows?.length ?? 0) === 0) return { blocked: 'container_not_running' };
 
-    // ⑥ CAS 认领：pending 或过期 delivering → delivering。`WHERE` 里的谓词与上面的取行**逐字相同**，
+    // ⑥ 定批与认领（评审二轮 HIGH-2 在三轮被补完：光把 nonce 落库不够，成员集合与正文也必须写死，
+    //    见 `newNoticeBatchId` 与下面的定批语句）。`WHERE` 里的状态判据与取行**逐字相同**，
     //    否则「读到的行被别人的 CAS 改了态」会在这里静默丢失。
-    const ids = notices.map((n) => n.child_run_id);
-    // 评审二轮 HIGH-2：**nonce 必须在认领时落库**（`delivery_nonce`）。幂等键是按本批 child_run_ids
-    // 确定性派生的，而 prompt 里带着 nonce——每次现生成就会让「同键不同内容」，站内幂等台账因此报
-    // `idempotency_key_reuse`（键已 done 而哈希不同），于是永远投不出去，正是本条要修的崩溃窗口。
-    // `COALESCE` 让重领保留**首次**那个 nonce ⇒ 同批重投算出逐字相同的 prompt ⇒ 相同 requestHash
-    // ⇒ 命中回放拿回同一个 run。nonce 仍不可伪造：它是库里生成的随机 32 hex，子输出猜不到。
+    // ⑥ 定批 ⇒ 认领（评审三轮 HIGH-2）。顺序是刻意的：**正文先组装好、和批次身份同一条 UPDATE 写死**，
+    //    然后才认领——成员就是这条 UPDATE 真正改到的行（`RETURNING`）。于是「崩在定批之后」不再留下
+    //    无法复现的半成品：库里那一版键与正文就是本批的定义，重试拿回的正是它。
+    //    守卫 `delivery_key IS NULL` 让并发的第二个投递器只能拿到 0 行（它只能给还没定批的行定批），
+    //    所以一批不会被两个人拆成两半；`status` 那段与取行同判据（过期认领也能被重新定批补写）。
+    //    **已定批的在飞批次直接复用库里那份正文与键**：不重读子正文、也不重读会话标题——标题是会话表
+    //    里可改的字段，重读就会「同键不同体」⇒ `idempotency_key_reuse`（上一轮拿这句话解释 nonce，
+    //    这一轮把它应用到标题上）。
+    let content;
+    let key;
+    let claimed;
+    if (batch?.key && batch?.prompt) {
+      content = batch.prompt;
+      key = batch.key;
+      claimed = batch.ids;
+      if (log?.info) {
+        log.info(`subagent-notify: 复用已定批次（不重组正文）session=${sessionId} batch=${batch.id} 成员=${claimed.length}`);
+      }
+    } else {
+      const ids = batch ? batch.ids : notices.map((nf) => nf.child_run_id);
+      const mine = notices.filter((nf) => ids.includes(nf.child_run_id));
+      const nonce = newNoticeNonce();
+      const fetchText = deps.fetchRunAssistantText ?? (await import('./session-text.js')).fetchRunAssistantText;
+      const titles = await loadChildTitles(pool, mine.map((nf) => nf.child_session_id));
+      const items = [];
+      for (const nf of mine) {
+        let text = '';
+        try {
+          const t = await fetchText(pool, { runId: nf.child_run_id, sessionId: nf.child_session_id });
+          text = t?.text ?? '';
+        } catch (err) {
+          // 读失败不影响投递：「子做完了」这件事本身仍值得通知，缺正文只是信息少一点
+          if (log?.warn) log.warn(`subagent-notify: 子正文读取失败（按空正文继续）run=${nf.child_run_id}: ${err?.message}`);
+        }
+        items.push({
+          child_run_id: nf.child_run_id, child_session_id: nf.child_session_id,
+          outcome: nf.outcome ?? {}, text, title: titles.get(nf.child_session_id) ?? null,
+        });
+      }
+      if (items.length === 0) return null;
+      content = buildNotificationPrompt(items, { nonce });
+      key = noticeDeliveryKey(items.map((i) => i.child_run_id));
+      const defined = await pool.query(
+        `UPDATE ${NOTIFY_TABLE}
+            SET delivery_batch_id = COALESCE(delivery_batch_id, $2::uuid),
+                delivery_key = $3, delivery_prompt = $4, delivery_nonce = $5
+          WHERE child_run_id = ANY($1::uuid[])
+            AND delivery_key IS NULL
+            AND (status = 'pending'
+                 OR (status = 'delivering' AND claimed_at < now() - make_interval(secs => $3::int)))
+          RETURNING child_run_id, delivery_nonce`,
+        [ids, newNoticeBatchId(), key, content, nonce, DELIVERING_STALE_SECONDS],
+      );
+      const rows = defined.rows ?? [];
+      if (rows.length === 0) return { blocked: 'claimed_by_other' };
+      claimed = rows.map((r) => r.child_run_id);
+      if (rows.length !== ids.length && log?.warn) {
+        // 少了几行 = 中间被停父丢弃。正文与键按已定批的那份投（不重组）：键与体必须同源，
+        // 为几行被丢弃的内容重算 prompt 就会再造出「同键不同体」。
+        log.warn(`subagent-notify: 定批行数少于预取行数（${rows.length}/${ids.length}）session=${sessionId}`
+          + '——多半是中途被停父丢弃；按已定批的键与正文投，不重组');
+      }
+    }
+
+    // 认领 CAS：只碰本批成员，且状态仍是开放态（定批之后被 discard 的行不会被投出去）
     const claim = await pool.query(
       `UPDATE ${NOTIFY_TABLE}
-          SET status = 'delivering', claimed_at = now(),
-              delivery_nonce = COALESCE(delivery_nonce, $4)
+          SET status = 'delivering', claimed_at = now()
         WHERE child_run_id = ANY($1::uuid[])
           AND (status = 'pending'
                OR (status = 'delivering' AND claimed_at < now() - make_interval(secs => $3::int)))
-        RETURNING child_run_id, delivery_nonce`,
-      [ids, null, DELIVERING_STALE_SECONDS, newNoticeNonce()],
+        RETURNING child_run_id`,   // 只回成员：nonce / 正文 / 键都在定批时定稿了，认领侧不再碰
+      [claimed, null, DELIVERING_STALE_SECONDS],
     );
     const claimedRows = claim.rows ?? [];
-    const claimed = claimedRows.map((r) => r.child_run_id);
-    if (claimed.length === 0) return { blocked: 'claimed_by_other' };
-    // 整批共用一个 nonce：取本次认领到的**第一行**的（同批同一次 UPDATE ⇒ 同值；混批时以第一条为准）
-    const batchNonce = claimedRows[0]?.delivery_nonce ?? null;
-    if (!batchNonce) {
-      // 库里没拿到 nonce（列缺失或旧行）⇒ 退回「本次现生成」，但这条路径不该常态发生：响亮记一条
-      if (log?.warn) log.warn(`subagent-notify: 认领行缺 delivery_nonce（退化为本次现生成，重投可能撞键）session=${sessionId}`);
-    }
+    if (claimedRows.length === 0) return { blocked: 'claimed_by_other' };
+    claimed = claimedRows.map((r) => r.child_run_id);
 
     // ⑦ 认领后的**预筛**（评审二轮 HIGH-3：真正的裁决在 postMessage 的事务里，见那里）。
     //    这里只是省掉一次注定失败的 postMessage 事务；通过不代表能建 run（TOCTOU 窗口仍在），
@@ -554,40 +695,20 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
     const stillOk = await parentStillAccepting(pool, sessionId, claimed);
     if (!stillOk) {
       await pool.query(
-        `UPDATE ${NOTIFY_TABLE} SET status = 'discarded', claimed_at = NULL
+        `UPDATE ${NOTIFY_TABLE}
+            SET status = 'discarded', claimed_at = NULL,
+                delivery_batch_id = NULL, delivery_key = NULL, delivery_prompt = NULL
           WHERE child_run_id = ANY($1::uuid[]) AND status = 'delivering'`,
         [claimed],
       ).catch(() => {});
       return { blocked: 'parent_blocked_after_claim' };
     }
 
-    // 正文现在才读：一条通知一行只读一次，且只读**本次要投的**那些子（取行时读会把 20 条的正文
-    // 全抄进内存，而它们里可能有一半被上面的闸退回）。读失败不影响投递——「子做完了」这件事本身
-    // 仍然值得通知，缺正文只是信息少一点，所以这里 catch 而不是往上抛。
-    const fetchText = deps.fetchRunAssistantText ?? (await import('./session-text.js')).fetchRunAssistantText;
-    const titles = await loadChildTitles(pool, notices.map((n) => n.child_session_id));
-    const items = [];
-    for (const n of notices) {
-      if (!claimed.includes(n.child_run_id)) continue;
-      let text = '';
-      try {
-        const t = await fetchText(pool, { runId: n.child_run_id, sessionId: n.child_session_id });
-        text = t?.text ?? '';
-      } catch (err) {
-        if (log?.warn) log.warn(`subagent-notify: 子正文读取失败（按空正文继续）run=${n.child_run_id}: ${err?.message}`);
-      }
-      items.push({
-        child_run_id: n.child_run_id, child_session_id: n.child_session_id,
-        outcome: n.outcome ?? {}, text, title: titles.get(n.child_session_id) ?? null,
-      });
-    }
-    if (items.length === 0) return null;
-    const content = buildNotificationPrompt(items, { nonce: batchNonce ?? undefined });
+    // 正文与幂等键都已在 ⑥ 定稿（新批次现组装并写库，重投用库里那份）——这里不再读任何可变的源。
 
-    // ⑧ 建 run：走**站内幂等台账**（键由本批 child_run_ids 派生，见 `noticeDeliveryKey`）。
+    // ⑧ 建 run：走**站内幂等台账**（键由本批成员派生并随批次写库，见 `noticeDeliveryKey`）。
     //    `record` 由 postMessage 在它自己的业务事务里调 ⇒ 「消息/run 写入」与「台账转 done」同一次
     //    COMMIT（G2 口径）⇒ 崩溃后重投同一批会命中回放，拿到同一个 run，而不是第二个 run。
-    const key = noticeDeliveryKey(items.map((i) => i.child_run_id));
     let posted;
     try {
       posted = await withIdem(pool, {
@@ -609,7 +730,8 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
     //    行数对不上只 warn 不抛：run 已经真起了，把它当成失败反而更假。
     const done = await pool.query(
       `UPDATE ${NOTIFY_TABLE}
-          SET status = 'delivered', delivered_run_id = $2, delivered_at = now(), claimed_at = NULL
+          SET status = 'delivered', delivered_run_id = $2, delivered_at = now(), claimed_at = NULL,
+              delivery_batch_id = NULL, delivery_key = NULL, delivery_prompt = NULL
         WHERE child_run_id = ANY($1::uuid[]) AND status = 'delivering'
         RETURNING child_run_id`,
       [claimed, runId],
@@ -624,7 +746,7 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
     //     为什么照它而不新造一种帧：那条帧的语义正是「有个你没亲手发出的 run 起了，且这里有一条
     //     要就地显示的用户消息」——synthetic run 对浏览器完全同构。
     await safeNotify(() => deps.notifyQueueUpdate?.(sessionId, null, runId, posted?.message ?? null), log);
-    return { delivered: items.length, runId, items: claimed };
+    return { delivered: claimed.length, runId, items: claimed };
   } catch (err) {
     // best-effort 的兜底：连「读不到 pending」这种意外都不该把调用方弄成 5xx。
     if (log?.warn) log.warn(`subagent-notify: 投递意外（按未投出处理）session=${sessionId}: ${err?.message}`);
@@ -657,7 +779,9 @@ async function releaseAfterFailedDelivery(pool, { sessionId, claimed, err, log }
       'session_notify_blocked', 'user_not_active'].includes(code);
   if (permanent) {
     await pool.query(
-      `UPDATE ${NOTIFY_TABLE} SET status = 'discarded', claimed_at = NULL
+      `UPDATE ${NOTIFY_TABLE}
+          SET status = 'discarded', claimed_at = NULL,
+              delivery_batch_id = NULL, delivery_key = NULL, delivery_prompt = NULL
         WHERE child_run_id = ANY($1::uuid[]) AND status = 'delivering'`,
       [claimed],
     ).catch(() => {});

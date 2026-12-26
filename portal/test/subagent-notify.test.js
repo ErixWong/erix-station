@@ -132,23 +132,77 @@ function fakePool(state = {}) {
     async query(sql, params) {
       calls.push({ sql, params });
       const q = sql.replace(/\s+/g, ' ');
-      if (q.includes("SET status = 'delivering'")) {
-        // `delivery_nonce = COALESCE(delivery_nonce, $4)`：库里已有就**保留**，没有才写本次带来的值。
-        // 假池必须演这一条，否则「重投复用同一个 nonce」只存在于注释里。
-        const nonceAware = /delivery_nonce = COALESCE\(delivery_nonce, \$4\)/.test(q);
-        const rows = s.claimRows ?? s.pending.map((r) => {
-          if (nonceAware && r.delivery_nonce == null) r.delivery_nonce = s.claimNonce ?? params[3] ?? null;
-          return { child_run_id: r.child_run_id, delivery_nonce: r.delivery_nonce ?? null };
-        });
-        s.lastClaimNonceParam = params[3] ?? null;
+        // 定批（评审三轮 HIGH-2）：批次身份 + 幂等键 + 正文 + nonce **一条语句**写死，成员 = 真改到的行。
+        // `delivery_key IS NULL` 是守卫：已定批的行不许被重新定批（否则「同键不同体」又会回来）。
+      if (q.includes('SET delivery_batch_id = COALESCE(delivery_batch_id, $2::uuid)')) {
+        const open = (r) => (r.status ?? 'pending') === 'pending'
+          || (r.status === 'delivering' && r.stale === true);
+        const rows = [];
+        for (const r of s.pending) {
+          if (!params[0].includes(r.child_run_id)) continue;
+          if (r.delivery_key != null) continue;
+          if (!open(r)) continue;
+          r.delivery_batch_id = r.delivery_batch_id ?? params[1];
+          r.delivery_key = params[2];
+          r.delivery_prompt = params[3];
+          r.delivery_nonce = params[4];
+          rows.push({ child_run_id: r.child_run_id, delivery_nonce: r.delivery_nonce });
+        }
+        s.defined = rows.map((r) => r.child_run_id);
         return { rows };
       }
-      if (q.includes('SET status = \'delivered\'')) { s.delivered = params; return { rows: params[0].map((id) => ({ child_run_id: id })) }; }
-      if (q.includes('UPDATE subagent_run_notifications') && q.includes('SET status = \'discarded\'')) return { rows: params[0].map((id) => ({ child_run_id: id })) };
-      if (q.includes('UPDATE subagent_run_notifications') && q.includes('parent_session_id = ANY')) return { rows: s.pending.map((r) => ({ child_run_id: r.child_run_id })) };
-      if (q.includes('FROM subagent_run_notifications') && q.includes('ORDER BY created_at')) return { rows: s.pending };
+      // 认领 CAS：只改状态，**不碰 nonce/批次**（那些在定批时已经写死，重领必须拿回同一份）
+      if (q.includes("SET status = 'delivering'")) {
+        const rows = s.claimRows ?? s.pending
+          .filter((r) => params[0].includes(r.child_run_id))
+          .filter((r) => (r.status ?? 'pending') === 'pending' || r.stale === true)
+          .map((r) => {
+            r.status = 'delivering';
+            return { child_run_id: r.child_run_id, delivery_nonce: r.delivery_nonce ?? null };
+          });
+        return { rows };
+      }
+      // 投递成功：清批次（不留陈旧定义，下一批从干净状态起）
+      if (q.includes('SET status = \'delivered\'')) {
+        s.delivered = params;
+        for (const r of s.pending) if (params[0].includes(r.child_run_id)) {
+          r.status = 'delivered'; r.delivery_batch_id = null; r.delivery_key = null; r.delivery_prompt = null;
+        }
+        return { rows: params[0].map((id) => ({ child_run_id: id })) };
+      }
+      // 退回 pending：**批次保留**（这正是重投能复现同一批的机制）；置 discarded：清批次
+      if (q.includes('UPDATE subagent_run_notifications') && q.includes('SET status = \'pending\'')) {
+        for (const r of s.pending) if ((params[0] ?? []).includes(r.child_run_id)) {
+          r.status = 'pending'; r.stale = false;
+        }
+        s.released = params;
+        return { rows: params[0].map((id) => ({ child_run_id: id })) };
+      }
+      if (q.includes('UPDATE subagent_run_notifications') && q.includes('SET status = \'discarded\'')) {
+        for (const r of s.pending) if ((params[0] ?? []).includes(r.child_run_id)) {
+          r.status = 'discarded'; r.delivery_batch_id = null; r.delivery_key = null; r.delivery_prompt = null;
+        }
+        return { rows: params[0].map((id) => ({ child_run_id: id })) };
+      }
+      if (q.includes('UPDATE subagent_run_notifications') && q.includes('parent_session_id = ANY')) {
+        for (const r of s.pending) { r.status = 'discarded'; r.delivery_batch_id = null; r.delivery_key = null; r.delivery_prompt = null; }
+        return { rows: s.pending.map((r) => ({ child_run_id: r.child_run_id })) };
+      }
+      // 取行只回开放态（真库 SQL 就按 pending / 过期 delivering 筛；`stale: true` 演「认领过期了」）
+      if (q.includes('FROM subagent_run_notifications') && q.includes('ORDER BY created_at')) {
+        return { rows: s.pending.filter((r) => (r.status ?? 'pending') === 'pending' || r.stale === true) };
+      }
       if (q.includes('FROM subagent_run_notifications') && q.includes('GROUP BY')) return { rows: s.pending.map((r) => ({ parent_session_id: P })) };
-      if (q.includes('subagent_run_notifications') && q.includes('INSERT')) return { rows: [{ child_run_id: params[0] }] };
+      if (q.includes('subagent_run_notifications') && q.includes('INSERT')) {
+        if (typeof s.beforeInsert === 'function') s.beforeInsert();   // 演「就在读与插之间，停止事务提交了」
+        // 带 `FOR UPDATE OF p` 的语句会排在停止事务之后拿到父会话行锁，再按**最新**行版本重判（EPQ）
+        // ⇒ 已停就 0 行插入。不带锁（变异体）就按预筛时的旧快照照插 ⇒ 这条本该丢弃的旧通知落了
+        // pending，用户之后发一条消息解挡就把它投出去（违反「停父后零新 run」）。
+        const locked = /FOR UPDATE OF p/.test(q);
+        if (s.blockedAt != null && locked) return { rows: [] };
+        if (s.recordRow === null) return { rows: [] };
+        return { rows: [{ child_run_id: params[0] }] };
+      }
       if (q.includes('FROM runs r JOIN chat_sessions s ON s.id = r.session_id')) {
         return { rows: s.recordRow === null ? [] : [s.recordRow ?? {
           child_run_id: params[0], child_session_id: C1, parent_session_id: P, parent_run_id: 'pr-1',
@@ -490,10 +544,18 @@ test('取待投与周期扫都能选到过期认领（评审 P1-2：否则崩在
   await listPendingParentSessions(pool, 5);
   const sweepSql = calls.find((c) => c.sql.includes('GROUP BY')).sql.replace(/\s+/g, ' ');
   assert.ok(/OR \(n\.status = 'delivering' AND n\.claimed_at < now\(\) - make_interval\(secs => \$2::int\)\)/.test(sweepSql), sweepSql);
-  // 二轮 MEDIUM-6：候选集要有确定性顺序（最旧优先），且不能把 LIMIT 让给「根本没有容器」的会话
+  // 二轮 MEDIUM-6 + 三轮：候选集要有确定性顺序（最旧优先），且不能把 LIMIT 让给「投不出去」的会话
   assert.match(sweepSql, /ORDER BY MIN\(n\.created_at\)/, sweepSql);
-  assert.match(sweepSql, /EXISTS \(SELECT 1 FROM containers c WHERE c\.user_id = s\.user_id AND c\.status <> 'removed' AND c\.revoked_at IS NULL\)/, sweepSql);
-  assert.ok(!/c\.status = 'running'/.test(sweepSql), '容器口径要与队列投递一致（创建中的容器也会被 claim）');
+  // 三轮 MEDIUM-6：候选筛必须用**投递侧那一条**「现在真能被领走」的判据；用队列那条宽口径会把
+  // stopped/exited/creating/无 token 的容器选进候选，每拍占满 LIMIT 把能投的会话饿死。
+  assert.match(sweepSql, /EXISTS \(SELECT 1 FROM containers c WHERE c\.user_id = s\.user_id AND c\.status = 'running' AND c\.runner_token_hash IS NOT NULL\)/, sweepSql);
+  assert.ok(!/c\.status <> 'removed'/.test(sweepSql), '周期扫不得用队列的宽口径：' + sweepSql);
+  // 两处必须是**同一个谓词**（抄两遍迟早漂开；这条把「同一条、只差表别名」钉成判据）
+  const gate = calls.find((c) => /SELECT 1 FROM containers/.test(c.sql) && !/EXISTS/.test(c.sql)).sql.replace(/\s+/g, ' ');
+  const pred = (sql) => (sql.match(/(?:\w+\.)?status = 'running' AND (?:\w+\.)?runner_token_hash IS NOT NULL/g) ?? []).length;
+  assert.equal(pred(sweepSql), 1, sweepSql);
+  assert.equal(pred(gate), 1, gate);
+  assert.equal(sweepSql.match(/(\w+)\.status = 'running'/)[1], 'c', '候选侧要带容器表别名：' + sweepSql);
 });
 
 test('认领后被停父 ⇒ 再核失败就整批 discarded，不建 run（评审 P1-3 的投递侧半边）', async () => {
@@ -514,7 +576,7 @@ test('幂等键由本批 child_run_ids 确定性派生（崩溃重投不重复�
 });
 
 test('投递走幂等台账：重投同一批拿回同一个 run 并标 delivered（评审 P1-2 的崩溃窗口）', async () => {
-  const { pool, calls } = fakePool({ pending: [{ child_run_id: R1, child_session_id: C1, outcome: {} }] });
+  const { pool, calls, state } = fakePool({ pending: [{ child_run_id: R1, child_session_id: C1, outcome: {} }] });
   let stored = null;
   let runs = 0;
   const posted = [];
@@ -534,6 +596,9 @@ test('投递走幂等台账：重投同一批拿回同一个 run 并标 delivere
   };
   const first = await deliverPendingNotifications(pool, { sessionId: P, deps });
   assert.equal(first.runId, 'run-1');
+  // 演「崩在标 delivered 之前」：run 已在库里，行却仍是「已认领但没记账」——周期扫靠过期重认领搭它
+  state.pending[0].status = 'delivering';
+  state.pending[0].stale = true;
   const second = await deliverPendingNotifications(pool, { sessionId: P, deps });
   assert.equal(second.runId, 'run-1', '重投同一批必须拿回同一个 run（否则同一个通知被讲两遍）');
   assert.equal(posted.length, 1, 'fn 只该执行一次');
@@ -662,11 +727,25 @@ test('崩溃重投同一批：复用库里的 delivery_nonce ⇒ 幂等哈希逐
     'prompt 用的就是库里那一个 nonce');
 });
 
-test('认领 SQL 用 COALESCE 保住首次 nonce（重领不许换边界）', async () => {
-  const { pool, calls } = fakePool({ pending: [{ child_run_id: R1, child_session_id: C1, outcome: {} }] });
+test('定批语句把「批次身份 + 幂等键 + 正文 + nonce」一次写死，认领 CAS 不碰它们（评审三轮 HIGH-2）', async () => {
+  const { pool, calls, state } = fakePool({ pending: [{ child_run_id: R1, child_session_id: C1, outcome: {} }] });
   await deliverPendingNotifications(pool, { sessionId: P, deps: okDeps().deps });
+  const define = calls.find((c) => /SET delivery_batch_id = COALESCE\(delivery_batch_id, \$2::uuid\)/.test(c.sql));
+  assert.ok(define, '必须先有一条定批语句（成员 = 它改到的行）');
+  const d = define.sql.replace(/\s+/g, ' ');
+  assert.match(d, /delivery_key = \$3, delivery_prompt = \$4, delivery_nonce = \$5/, d);
+  assert.match(d, /AND delivery_key IS NULL/, d);   // 守卫：已定批的行不许被重新定批
   const claim = calls.find((c) => /SET status = 'delivering'/.test(c.sql)).sql.replace(/\s+/g, ' ');
-  assert.match(claim, /delivery_nonce = COALESCE\(delivery_nonce, \$4\)/, claim);
+  assert.ok(!/delivery_nonce/.test(claim), '认领 CAS 不许再写 nonce（写了就可能换边界）：' + claim);
+  assert.ok(!/delivery_prompt/.test(claim), claim);
+  // 定批那一次真的把四样东西写进去了（投递成功后库里会清批次，所以看语句参数而不是行）
+  assert.equal(define.params.length, 6, JSON.stringify(define.params));
+  const [idsArg, batchArg, keyArg, promptArg, nonceArg] = define.params;
+  assert.equal(idsArg.length, 1);
+  assert.match(String(batchArg), /^[0-9a-f-]{36}$/, '批次 id 要是 uuid');
+  assert.ok(String(keyArg).startsWith('subagent-notify:'), String(keyArg));
+  assert.ok(String(promptArg).includes('UNTRUSTED SUBAGENT REPORT ' + nonceArg),
+    '正文里带的 nonce 就是写进库里的那一个');
 });
 
 // ── 二轮 HIGH-3：postMessage 在同一事务里给出的裁决 ⇒ 永久拒 ──────────────────────────
@@ -786,4 +865,117 @@ test('TOCTOU：预筛过了、建 run 前那一刻才被停父 ⇒ postMessage �
   assert.equal(posted.length, 0, '被闸拦住就不该建 run');
   assert.equal(calls.filter((c) => /SET status = 'discarded'/.test(c.sql)).length, 1);
   assert.ok(!calls.some((c) => /SET status = 'delivered'/.test(c.sql)), '没有 run 就没有 delivered');
+});
+
+// ── 评审三轮 HIGH-2：幂等要跨崩溃稳定，成员集合与正文都得写死（光锁 nonce 不够）───────────────
+function crashyPost(deps, contents, boomTimes = 1) {
+  const real = deps.postMessage;
+  let left = boomTimes;
+  deps.postMessage = async (pool, args) => {
+    contents.push(args.content);
+    if (left > 0) {
+      left -= 1;
+      // run 已在库里提交，进程却死在标 delivered 之前 ⇒ 可观察形状就是「可重试的那一支」
+      throw Object.assign(new Error('connection reset'), { code: 'connection_reset' });
+    }
+    return real(pool, args);
+  };
+}
+
+test('崩溃后又有新通知入队：重试只重放原批次，新行留到下一批（成员集合跨崩溃恒定）', async () => {
+  const A = { child_run_id: R1, child_session_id: C1, outcome: {} };
+  const { pool, state } = fakePool({ pending: [A] });
+  const { deps, idem } = okDeps();
+  const contents = [];
+  crashyPost(deps, contents, 1);
+
+  const first = await deliverPendingNotifications(pool, { sessionId: P, deps });
+  assert.equal(first.blocked, 'connection_reset', JSON.stringify(first));
+  assert.ok(A.delivery_batch_id && A.delivery_key && A.delivery_prompt, '定批必须把批次身份/键/正文写进行里');
+
+  // 崩溃窗口里另一个后台子也终态了：它**不属于**刚才那一批
+  const B = { child_run_id: R2, child_session_id: C2, outcome: {} };
+  state.pending.push(B);
+
+  const second = await deliverPendingNotifications(pool, { sessionId: P, deps });
+  assert.equal(second.delivered, 1, '只该重放 A 那一批：' + JSON.stringify(second));
+  assert.equal(contents.length, 2);
+  assert.equal(contents[1], contents[0], '重投的正文必须逐字是库里那份');
+  assert.ok(!contents[1].includes(String(R2)), 'B 不许被卷进这一批：' + contents[1].slice(-200));
+  assert.equal(idem[0].key, idem[1].key);
+  assert.equal(idem[0].requestHash, idem[1].requestHash, '键与体同时不变 ⇒ 真库命中回放而不是 idempotency_key_reuse');
+  assert.equal(B.delivery_batch_id ?? null, null, 'B 这一拍没被定批');
+
+  // 下一拍：B 自己成一批，正常投出去（批次不是「一次性把库里全清空」）
+  const third = await deliverPendingNotifications(pool, { sessionId: P, deps });
+  assert.equal(third.delivered, 1, JSON.stringify(third));
+  assert.ok(contents[2].includes(String(R2)), 'B 批里要有 B：' + contents[2].slice(-200));
+  assert.notEqual(idem[2].key, idem[0].key, '不同成员集合 ⇒ 不同幂等键');
+});
+
+test('重试之间会话标题被改：prompt 用库里定稿的那份 ⇒ 同键同体（标题不再被重读）', async () => {
+  const { pool, state } = fakePool({
+    pending: [{ child_run_id: R1, child_session_id: C1, outcome: {} }],
+    titleRows: [{ id: C1, title: '修登录 bug' }],
+  });
+  const { deps, idem } = okDeps();
+  const contents = [];
+  crashyPost(deps, contents, 1);
+  await deliverPendingNotifications(pool, { sessionId: P, deps });
+  assert.ok(contents[0].includes('修登录 bug'), contents[0]);
+
+  // 用户在子的会话里改了标题（模型自己改题也会动这一列）：重投若重读标题，就变成「同键不同体」
+  state.titleRows = [{ id: C1, title: '已被改名成别的标题' }];
+  const out = await deliverPendingNotifications(pool, { sessionId: P, deps });
+  assert.equal(out.delivered, 1, JSON.stringify(out));
+  assert.equal(contents[1], contents[0], '重投不得重读可变的标题');
+  assert.equal(idem[0].key, idem[1].key);
+  assert.equal(idem[0].requestHash, idem[1].requestHash);
+});
+
+test('退回 pending 保住批次定义，投递成功/丢弃才清批次', async () => {
+  const row = { child_run_id: R1, child_session_id: C1, outcome: {} };
+  const { pool, state, calls } = fakePool({ pending: [row] });
+  const { deps } = okDeps();
+  const contents = [];
+  crashyPost(deps, contents, 1);
+  await deliverPendingNotifications(pool, { sessionId: P, deps });
+  assert.ok(row.delivery_batch_id && row.delivery_key, '可重试的失败必须留住批次（否则下一拍又重组装）');
+  const release = calls.find((c) => /SET status = 'pending'/.test(c.sql)).sql.replace(/\s+/g, ' ');
+  assert.ok(!/delivery_key = NULL/.test(release), '退回 pending 的语句不许清批次：' + release);
+
+  await deliverPendingNotifications(pool, { sessionId: P, deps });
+  assert.ok(row.delivery_batch_id == null && row.delivery_key == null && row.delivery_prompt == null,
+    '投递成功后批次要清干净（不留陈旧定义）');
+  const done = calls.find((c) => /SET status = 'delivered'/.test(c.sql)).sql.replace(/\s+/g, ' ');
+  assert.match(done, /delivery_batch_id = NULL, delivery_key = NULL, delivery_prompt = NULL/, done);
+});
+
+// ── 评审三轮 HIGH-3：写侧不锁父会话行 ⇒ 可能晚于停止事务的「丢弃」才插 pending ────────────────
+test('写侧在父会话行上加锁：预筛过了、插之前父被停住 ⇒ 不插 pending', async () => {
+  const { pool, state, calls } = fakePool({ pending: [], blockedAt: null });
+  // 预筛时父还肯收；就在读与插之间，停止事务把 pending 全丢弃并写下 notify_blocked_at 提交了
+  state.beforeInsert = () => { state.blockedAt = new Date().toISOString(); };
+  assert.equal(await recordSubagentTerminalNotification(pool, R1), false,
+    '带锁的 INSERT 会排在停止事务之后重判 ⇒ 这条本该丢弃的旧通知不落库');
+  const ins = calls.find((c) => /INSERT INTO subagent_run_notifications/.test(c.sql)).sql.replace(/\s+/g, ' ');
+  assert.match(ins, /FOR UPDATE OF p/, ins);
+  assert.match(ins, /AND p\.notify_blocked_at IS NULL/, ins);   // 裁决写在语句里，不是写在前一次读里
+  assert.match(ins, /LEFT JOIN users pu ON pu\.id = p\.user_id/, ins);
+  assert.ok(ins.indexOf('WHERE') < ins.indexOf('FOR UPDATE OF p') && ins.indexOf('FOR UPDATE OF p') < ins.indexOf('ON CONFLICT'),
+    '锁必须在同一条语句里、ON CONFLICT 之前：' + ins);
+});
+
+test('sanitizeInline 的截断不拆代理对（不靠省略号盖住孤立高代理项）', () => {
+  const noLone = (s) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(s)
+    && !/(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+  // 高代理项正好落在截断点上：必须退一格，而不是留下半个再补省略号
+  const cut = sanitizeInline('a'.repeat(99) + '🐣', 100);
+  assert.ok(noLone(cut), JSON.stringify(cut.slice(-6)));
+  assert.ok(cut.endsWith('…'), '仍要标明被截断：' + JSON.stringify(cut.slice(-6)));
+  const mid = sanitizeInline('a' + '🐣'.repeat(50), 100);
+  assert.ok(noLone(mid), JSON.stringify(mid.slice(-6)));
+  // 正文那条尺同样不许拆（两处共用 cutUnits）
+  const body = buildNotificationPrompt([{ child_run_id: R1, child_session_id: C1, text: '🐣'.repeat(4_000) }]);
+  assert.ok(noLone(body), body.slice(-40));
 });

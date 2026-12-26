@@ -1230,7 +1230,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
   写侧看不出父已被停住 ⇒ 又会插一条 pending ⇒ 用户刚按停止会话就自己起了 run。`stopSession` / `archiveSession` /
   下线各自与那两个动作**同事务**写入；`postMessage` 在用户又发消息时清空（只认 `trigger_kind = 'user_send'`，
   ⇒ synthetic run 与教练催办不得解挡）。
-- 部分索引 `subagent_run_notifications_pending_idx` 的谓词是 `status IN ('pending','delivering')`：投递器还要能
+- 两条部分索引，谓词都是 `status IN ('pending','delivering')`：`subagent_run_notifications_pending_idx` 以 `parent_session_id` 开头（投递器取某个父的开放行、最旧优先），`subagent_run_notifications_open_created_idx` 以 `created_at` 开头（周期扫问「哪些父等得最久」，要跨父——只有以父开头那条索引时，这个问题只能逐父扫）。因为
   重新选中**过期认领**（`delivering` 且 `claimed_at` 超过 60s）——否则崩在那一态的行谁也选不到。
 
 **为什么是独立表而不是复用 `queued_inputs`**（三条理由各自都致命）：① `queued_inputs.kind` 白名单只有 `steer` / `follow_up`，两者语义都是「**用户说的话**」，而本表装的是**平台产出的事件**；② 队列只在*正常*终态投递（`queued-inputs.js#NORMAL_END_REASONS`），而子的 `failed` / `lease_expired` 正是父最该听见的；③ 队列会原样出现在界面的「等待发送」区，把子输出画成用户气泡是假话。
@@ -1246,9 +1246,10 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 | `status` | `text` | `NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivering', 'delivered', 'discarded'))` | `pending` → `delivering`（已 CAS 认领，正在建 synthetic run）→ `delivered`。`discarded` 是**用户意图**的终态（停父 / 归档 / 下线），不是失败。认领用 CAS 是因为认领与建 run 跨**两次提交**（`postMessage` 自开事务并锁 `chat_sessions`，同事务内调它会自锁）：中间崩一次那行就停在 `delivering`，靠 `claimed_at` 过期重认领捞回（与 `queued_inputs#CLAIM_STALE_MS` 同一形状，本站第三处同型租约） |
 | `outcome` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(outcome) = 'object')` | **终态摘要，不是子的全部输出**：`{status, reason?, error_code?, error_message?}`，全是终态那一刻已在手的值。把可能几百 KB 的正文抄进 outbox 是把事件日志当数据存——正文由投递侧现读现截（`subagent-notify.js#SUBAGENT_NOTIFY_TEXT_MAX_CHARS`）。分层同 0036/0046/0071：枚举在应用侧，DB 只保证形状 |
 | `claimed_at` | `timestamptz` | 可空 | 置 `delivering` 时写；过期重认领的判据读它 |
-| `delivery_nonce` | `text` | `CHECK (delivery_nonce IS NULL OR char_length(delivery_nonce) BETWEEN 8 AND 64)` | 本次投递的**边界 nonce**：认领时写一次（`COALESCE` 让重领复用首值），投递器据此算出逐字相同的 prompt ⇒ 同一把幂等键 ⇒ 崩溃重投命中回放而不是 `idempotency_key_reuse`。随机值存在库里 ⇒ 子伪造不出边界（评审二轮 HIGH-2） |
-| `delivery_nonce` | `text` | `CHECK (delivery_nonce IS NULL OR char_length(delivery_nonce) BETWEEN 8 AND 64)` | 本次投递的**边界 nonce**：认领时写一次（`COALESCE` 让重领复用首值），投递器据此算出逐字相同的 prompt ⇒ 同一把幂等键 ⇒ 崩溃重投命中回放而不是 `idempotency_key_reuse`。随机值存在库里 ⇒ 子伪造不出边界（评审二轮 HIGH-2） |
-| `delivery_nonce` | `text` | `CHECK (delivery_nonce IS NULL OR char_length(delivery_nonce) BETWEEN 8 AND 64)` | 本次投递的**边界 nonce**：认领时写一次（`COALESCE` 让重领复用首值），投递器据此算出逐字相同的 prompt ⇒ 同一把幂等键 ⇒ 崩溃重投命中回放而不是 `idempotency_key_reuse`。随机值存在库里 ⇒ 子伪造不出边界（评审二轮 HIGH-2） |
+| `delivery_nonce` | `text` | `CHECK (delivery_nonce IS NULL OR char_length(delivery_nonce) BETWEEN 8 AND 64)` | 本次投递的**边界 nonce**：随批次定义一起写、重投绝不重新生成；随机值存在库里 ⇒ 子伪造不出边界（二轮 HIGH-2，三轮把这套用到整批上） |
+| `delivery_batch_id` | `uuid` | 可空 | **本次投递批次**的身份：与成员、幂等键、组装好的 prompt 在**同一条语句**里写入（守卫是 `delivery_key IS NULL`，所以一批不会被两个投递器重复定义或拆成两半）。成员 = 带上这个 id 的行；重试只认这一批，之后新落进来的行另起一批；`delivered` / `discarded` 时清空（评审三轮 HIGH-2） |
+| `delivery_key` | `text` | 可空 | 本批的幂等键（由成员 id 排序派生）。落库的意义是「键与体由同一条语句写出」⇒ 重试不可能拿同一个键投另一份正文 |
+| `delivery_prompt` | `text` | 可空 | 本批组装好的 prompt。重投逐字用库里这份，而不是重读子正文与**可改的会话标题**——那个重读正是「同键不同体」的来源 |
 | `delivered_run_id` | `uuid` | `REFERENCES runs (id) ON DELETE SET NULL` | 这条通知变成了哪个 synthetic run——「这条通知去哪了」必须可回答，否则界面上一切都无从解释 |
 | `delivered_at` | `timestamptz` | 可空 | 投递时刻（服务端时钟） |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 落库先后即投递先后（合并成一个 run 时叙事顺序靠它） |

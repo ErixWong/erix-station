@@ -3156,3 +3156,42 @@ test('迁移 0073-subagent-notify-outbox：subagent_run_notifications（主键 =
   const baseline = fs.readFileSync(path.join(HERE, '../../docs/data/schema.sql'), 'utf8');
   assert.ok(!/subagent_run_notifications/.test(baseline), 'baseline 不得回写 subagent_run_notifications（只走增量）');
 });
+
+// 评审三轮 HIGH（0073 的 `DO $$` 配 `END $;`）：迁移**执行**必失败，而按正则查列定义的写法一概抓不到
+// ——它只看得见 `ADD COLUMN` 那几行，看不见语句边界的 dollar-quote。上一轮就是这么坏的：
+// 补丁脚本用 `String.replace` 写替换文本，而 `$$` 在替换文本里会被折叠成 `$`（`$&`/`$1` 同理），
+// 于是 `DO $$` 变 `DO $`、`END $$;` 变 `END $;`。这条闸把「配对」变成机器判据，覆盖**全部**迁移。
+test('全部迁移的 dollar-quote 与 DO 块必须配对（能抓 dollar-quote 语法错，不只是查列定义）', () => {
+  const dir = path.join(HERE, '../../deploy/migrations');
+  const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
+  const bad = [];
+  for (const f of files) {
+    // 注释里的 `$$` 不算语法位（先剥掉，理由同 subagent-notify-schema-columns.test.js）
+    const sql = fs.readFileSync(path.join(dir, f), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*--.*$/gm, ' ');
+    const quotes = sql.match(/\$[A-Za-z_0-9]*\$/g) ?? [];
+    if (quotes.length % 2 !== 0) bad.push(`${f}: dollar-quote 标记出现奇数次（${quotes.length}），必有一处没闭合`);
+    for (const m of sql.matchAll(/\bDO\s+(\$[A-Za-z_0-9]*\$)/g)) {
+      const open = m[1];
+      const close = new RegExp(`END\\s+${open.replace(/\$/g, '\\$')}\\s*;`, 'i');
+      if (!close.test(sql.slice(m.index))) bad.push(`${f}: \`DO ${open}\` 没有配对的 \`END ${open};\``);
+    }
+  }
+  assert.deepEqual(bad, [], bad.join('\n'));
+});
+
+// 评审三轮 HIGH：幂等要跨崩溃稳定，光把 nonce 落库不够——「这一批有谁」与「组装好的正文」也必须写死。
+// 这三列是那条判据的载体，形状漂了就会静默退化成「每次重组装」（同键不同体 ⇒ idempotency_key_reuse）。
+test('迁移 0073 追加：投递批次三列 + 最旧优先的 created_at 部分索引', () => {
+  const dir = path.join(HERE, '../../deploy/migrations');
+  const sql = fs.readFileSync(path.join(dir, '0073-subagent-notify-outbox.sql'), 'utf8');
+  for (const col of ['delivery_batch_id uuid', 'delivery_key text', 'delivery_prompt text']) {
+    assert.ok(new RegExp(`ADD COLUMN IF NOT EXISTS ${col.replace(/\s/g, '\\s')}`).test(sql), `${col} 必须是 additive 且可空（旧行 = 未定批）`);
+  }
+  // 批次定义必须「完整」：有键却没正文 = 重投无法逐字复原（这条在迁移里就响亮失败）
+  assert.match(sql, /delivery_key IS NOT NULL AND delivery_prompt IS NULL/);
+  // 评审三轮 MEDIUM-6：跨父会话的「谁最久没投」要有走得了索引的形状
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS subagent_run_notifications_open_created_idx\s+ON subagent_run_notifications \(created_at\)\s+WHERE status IN \('pending', 'delivering'\)/s);
+  // 旧的那条以父开头的索引要留着（投递器取本会话待投行靠它，两条索引服务两种查询）
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS subagent_run_notifications_pending_idx\s+ON subagent_run_notifications \(parent_session_id, created_at\)/s);
+});

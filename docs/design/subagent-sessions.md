@@ -381,12 +381,16 @@ Two shapes are load-bearing here:
 * **Batch cap `SUBAGENT_NOTIFY_BATCH_MAX` (20) per delivery**, oldest rows first. Without it, one parent with a
   backlog builds an unbounded prompt in a single shot (and overshoots the message-length gate); the rest go in
   the next round, which is why the batch is ordered by `created_at`.
-* **The boundary nonce is persisted (`delivery_nonce`), not regenerated per attempt.** The idempotency key is a
-  hash of the batch's sorted `child_run_id`s, so a retry after a crash arrives under the *same* key; if the
-  prompt differed each attempt (a fresh nonce), the ledger would answer `idempotency_key_reuse` — same key,
-  different request body — and the batch would never go out, which is precisely the window this table exists
-  for. Claiming therefore writes `delivery_nonce = COALESCE(delivery_nonce, <new random>)`: the first claim's
-  boundary is reused, and a child still cannot forge one because it cannot guess a stored random value.
+* **The delivery batch is persisted, not recomputed per attempt** (`delivery_batch_id` / `delivery_key` /
+  `delivery_prompt` / `delivery_nonce`). The idempotency key is a hash of the batch's members and the ledger
+  replays only on "same key *and* same body", so persisting the nonce alone (round two's fix) is not enough:
+  if A's `postMessage` committed and the process died before `delivered` was written, a notification for child
+  B landing before the retry moves the key from key(A) to key(A,B) — the replay stops working and A is
+  announced twice; and `title` is an editable `chat_sessions` column, so re-reading it under an unchanged key
+  changes the body (`idempotency_key_reuse`). The first claim therefore **defines** the batch in one statement
+  — batch id, members (the rows carrying that id), key, assembled prompt — and a retry uses exactly that
+  version, never re-reading mutable sources; rows that arrived later form the next batch. Claiming afterwards
+  only flips `status`, and `delivered` / `discarded` clear the batch columns.
 
 **14.3 The child's output is untrusted data.** Each report is one self-contained block
 `BEGIN → fact line → body → END`, the boundary carrying this delivery's nonce and the block index. The fact
@@ -396,7 +400,9 @@ own `termination` / `error` — left outside, one newline in a title fabricates 
 voice. Those values are collapsed to a single line (`sanitizeInline`: control characters including zero-width
 ones, whitespace collapse, a length cap) and, like the body, pass `escapeUntrusted`, so the string
 `UNTRUSTED SUBAGENT REPORT` appears exactly twice per block and nowhere else. Text is read at delivery time (`session-text.fetchRunAssistantText`), truncated per item at
-`SUBAGENT_NOTIFY_TEXT_MAX_CHARS` with the dropped character count written into the text, and the whole prompt is
+`SUBAGENT_NOTIFY_TEXT_MAX_CHARS` with the dropped character count written into the text; every cut is made by
+`cutUnits`, which steps back off a split surrogate pair (a lone high surrogate would otherwise be hidden by the
+ellipsis and then break JSON), and the fact line uses the same helper rather than its own `slice`; the whole prompt is
 bounded by `NOTIFY_PROMPT_MAX_CHARS` — staying under `MAX_MESSAGE_CONTENT_LENGTH` is load-bearing, because
 oversize is a `400` and the retry path would recompute the same oversize prompt forever.
 
@@ -404,35 +410,19 @@ oversize is a `400` and the retry path would recompute the same oversize prompt 
 call order is what guarantees it), and a periodic sweep in the reaper loop for the shapes an event trigger cannot
 cover: a child ended by `compensateAbandonedChildRun` whose parent's terminal moment already passed, and batches
 that were released back to `pending`. The sweep's candidate query is ordered by the **oldest** pending row per
-parent (`ORDER BY MIN(created_at)`) and skips parents with no usable container: under `LIMIT 20` with no order,
-sessions whose container is gone can occupy the whole candidate set every round and starve everyone else. The
-container test is the queue's own (`status <> 'removed' AND revoked_at IS NULL`), not `status = 'running'`
-— a container that is still starting will get a claim. The sweep's candidate query is ordered by the **oldest** pending row per
-parent (`ORDER BY MIN(created_at)`) and skips parents with no usable container: under `LIMIT 20` with no order,
-sessions whose container is gone can occupy the whole candidate set every round and starve everyone else. The
-container test is the queue's own (`status <> 'removed' AND revoked_at IS NULL`), not `status = 'running'`
-— a container that is still starting will get a claim. The sweep's candidate query is ordered by the **oldest** pending row per
-parent (`ORDER BY MIN(created_at)`) and skips parents with no usable container: under `LIMIT 20` with no order,
-sessions whose container is gone can occupy the whole candidate set every round and starve everyone else. The
-container test is the queue's own (`status <> 'removed' AND revoked_at IS NULL`), not `status = 'running'`
-— a container that is still starting will get a claim.
+parent (`ORDER BY MIN(created_at)`, served by `subagent_run_notifications_open_created_idx`) and skips parents
+whose container cannot take a run **right now**: under `LIMIT 20` with no order, parents that cannot be
+delivered to occupy the whole candidate set every round and starve everyone else. The container test is
+deliberately the *delivery gate's own* (`status = 'running' AND runner_token_hash IS NOT NULL`), not the
+queue's looser user-facing one (`status <> 'removed' AND revoked_at IS NULL`): a container that is still
+starting will pick up the user's own message later, but for a notification it means "this candidate cannot be
+delivered this round", so it must not spend a `LIMIT` slot. Both places interpolate one shared predicate
+(`containerReadySql`), so they cannot drift apart — drifting apart is exactly what round three reported.
 
 **14.5 A stop means "do not tell me".** `stopSession` (parent **and** cascaded children), `archiveSession`, and
 offboarding mark open rows `discarded` in the same transaction. This is the same reasoning as coach's `user_stop`:
 only the user-facing action means "you pressed stop", so a child terminal that writes `aborted` itself does not.
 `delivering` is covered on purpose — that row has not become a run yet.
-The **unblock** side is a set, not a single value: `USER_INITIATED_TRIGGER_KINDS` = `user_send` plus the two
-kinds the queue delivers (`queued_steer`, `queued_follow_up`). A user who speaks while the parent is still
-`cancelling` can only get their words into the queue, and those arrive later under a `queued_*` kind — treating
-only `user_send` as "the user is back" lets one old stop block every later notification for that session.
-`synthetic` and coach prompts deliberately do not unblock: otherwise the platform's own run would erase "the
-user pressed stop".
-The **unblock** side is a set, not a single value: `USER_INITIATED_TRIGGER_KINDS` = `user_send` plus the two
-kinds the queue delivers (`queued_steer`, `queued_follow_up`). A user who speaks while the parent is still
-`cancelling` can only get their words into the queue, and those arrive later under a `queued_*` kind — treating
-only `user_send` as "the user is back" lets one old stop block every later notification for that session.
-`synthetic` and coach prompts deliberately do not unblock: otherwise the platform's own run would erase "the
-user pressed stop".
 The **unblock** side is a set, not a single value: `USER_INITIATED_TRIGGER_KINDS` = `user_send` plus the two
 kinds the queue delivers (`queued_steer`, `queued_follow_up`). A user who speaks while the parent is still
 `cancelling` can only get their words into the queue, and those arrive later under a `queued_*` kind — treating

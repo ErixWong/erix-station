@@ -85,6 +85,41 @@ CREATE INDEX IF NOT EXISTS subagent_run_notifications_pending_idx
   ON subagent_run_notifications (parent_session_id, created_at)
   WHERE status IN ('pending', 'delivering');
 
+-- 周期扫的「最旧优先」要跨父会话按 created_at 取前 N（评审三轮 MEDIUM-6）：上面那条索引以父开头，
+--   跨父聚合只能逐父扫；这一条以 created_at 开头，让「哪些父最久没投」这类查询走索引拿有序行。
+--   谓词与投递侧同一条（pending + 过期 delivering 都要装得下，理由同上）。
+CREATE INDEX IF NOT EXISTS subagent_run_notifications_open_created_idx
+  ON subagent_run_notifications (created_at)
+  WHERE status IN ('pending', 'delivering');
+
+-- ── 投递批次（评审三轮 HIGH-2）：幂等要跨崩溃稳定，光锁 nonce 不够 ────────────────────────
+--   上一轮只把 nonce 落库，但「这一批包含哪些成员」与「组装好的 prompt」仍每次现算，于是：
+--     ① 成员集合会变：A 已 postMessage 提交、进程在标 delivered 之前崩，重试前子 B 又落一条 pending
+--        ⇒ 键从 key(A) 变成 key(A,B) ⇒ 台账回放失效 ⇒ A 被通知第二遍；
+--     ② prompt 会变：`title` 是会话表里可改的字段（用户在子会话里改名、模型自己改题都会动它），
+--        同键不同体 ⇒ `idempotency_key_reuse`（这条恰恰是上一轮用来解释 nonce 的那句话）；
+--     ③ 认领批次可能混着不同期的 nonce（`UPDATE ... RETURNING` 不保证顺序）。
+--   所以首次认领时把「批次身份 + 成员（成员就是带上这个 batch id 的行）+ 幂等键 + 组装好的正文」**一次写死**，
+--   重试只认库里那一份：新入队的 B 不在这批里，它另起下一批。投递成功/丢弃后清空（不留陈旧定义）。
+--   三列都 nullable ⇒ 旧行不写就是「未定批」，投递器会当新批次处理（additive）。
+ALTER TABLE subagent_run_notifications ADD COLUMN IF NOT EXISTS delivery_batch_id uuid;
+ALTER TABLE subagent_run_notifications ADD COLUMN IF NOT EXISTS delivery_key text;
+ALTER TABLE subagent_run_notifications ADD COLUMN IF NOT EXISTS delivery_prompt text;
+COMMENT ON COLUMN subagent_run_notifications.delivery_batch_id IS
+  '本次投递批次的身份：认领前一步的「定批」语句与成员、幂等键、正文同一条 UPDATE 写入（成员 = 带上此 id 的行）；重投按它取回同一批，投递结束清空';
+COMMENT ON COLUMN subagent_run_notifications.delivery_key IS
+  '本批的幂等键（由成员集合派生）：与 delivery_prompt 同一条语句写死 ⇒ 键与正文跨崩溃一致，重投命中回放而不是 idempotency_key_reuse';
+COMMENT ON COLUMN subagent_run_notifications.delivery_prompt IS
+  '本批组装好的 prompt 正文：重投用库里这一份，不再重读子正文与可改的会话标题';
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM subagent_run_notifications
+              WHERE delivery_key IS NOT NULL AND delivery_prompt IS NULL) THEN
+    RAISE EXCEPTION '0073: 投递批次定义不完整（有 delivery_key 却没 delivery_prompt），重投无法逐字复原';
+  END IF;
+END $$;
+
 -- 反向核对（写侧的丢弃路径按父会话整体置 discarded，父会话删除也要连带）：
 -- 上面 `parent_session_id REFERENCES chat_sessions (id) ON DELETE CASCADE` 已覆盖删除；
 -- 丢弃是 UPDATE，走 `..._pending_idx`（同一谓词）。
@@ -108,7 +143,7 @@ BEGIN
                     AND is_nullable = 'NO' AND column_default = 'false') THEN
     RAISE EXCEPTION '0073: runs.background 漂移（应为 boolean NOT NULL DEFAULT false）';
   END IF;
-END $;
+END $$;
 
 -- `chat_sessions.notify_blocked_at`：**用户已经叫停/归档/下线这个会话**的持久事实（评审 P1-3）。
 --   为什么不能只看 `chat_sessions.status`：停父不改变会话状态（会话还 `active`，用户随时能再发），
@@ -120,7 +155,7 @@ END $;
 ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS notify_blocked_at timestamptz;
 -- 同上：连类型与可空性一起校验。可空是刻意的（`NULL` = 未阻塞，旧数据零改写）；类型必须是
 --   timestamptz——写侧用 `now()` 写、投递器用 `IS NULL` 判，漂成 text 就永远判不出「已阻塞」。
-DO $
+DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns
                   WHERE table_name = 'chat_sessions' AND column_name = 'notify_blocked_at'
@@ -128,7 +163,7 @@ BEGIN
                     AND is_nullable = 'YES') THEN
     RAISE EXCEPTION '0073: chat_sessions.notify_blocked_at 漂移（应为 timestamptz 可空）';
   END IF;
-END $;
+END $$;
 
 -- 重放证据（纯读）：第二遍应与第一遍一致（本迁移不动数据）。
 DO $$
