@@ -46,6 +46,33 @@ const CHILD_DB_RUN = '44444444-4444-4444-8444-444444444444';
 const CHILD_SESSION = '33333333-3333-4333-8333-333333333333';
 const CHILD_TOKEN = 'child-lease-token';
 
+/**
+ * portal `POST /api/internal/subagent-sessions`（`task` 模式）的**真实响应形状**（portal.md §9.12a）：
+ * 平铺五键（session_id / run_id / claim_token / lease_until / replayed）**外加**嵌套的 `ticket` 对象
+ * （`assembleSubagentTicket` 产物：`{queue_id, claim_token, lease_expires_at, run: {...}, session_kind, lease_until}`）。
+ *
+ * ⚠ 为什么单测必须用它而不是平铺 `{run, claim_token}`（真机 e2e 抓出的缺陷）：agentd 曾把**顶层响应**
+ * 当 ticket 读（`resp.run`）⇒ 恒 falsy ⇒ 每个子 run 都被判 `subagent_session_unsupported` 秒死；
+ * 而 runner 单测自己 mock 了平铺形状、portal 单测断言嵌套 `ticket` ⇒ 两边都不红。契约以 portal.md §9.12a 为准。
+ */
+function ticketResponse(runExtra = {}) {
+  return {
+    session_id: CHILD_SESSION,
+    run_id: CHILD_DB_RUN,
+    claim_token: CHILD_TOKEN,
+    lease_until: new Date(Date.now() + 90_000).toISOString(),
+    replayed: false,
+    ticket: {
+      queue_id: 'q-e2e',
+      claim_token: CHILD_TOKEN,
+      lease_expires_at: new Date(Date.now() + 90_000).toISOString(),
+      session_kind: 'subagent',
+      lease_until: new Date(Date.now() + 90_000).toISOString(),
+      run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION, attempt: 1, ...runExtra },
+    },
+  };
+}
+
 function parentCtx() {
   const ctx = makeRunCtx(PARENT_RUN);
   ctx.claimToken = PARENT_TOKEN;
@@ -244,7 +271,7 @@ test('L7 subagentRunRequest：拿到 ticket 时父已走 ⇒ parent_gone，不�
   // 父有连着的 worker，但**不在 state.runs** ⇒ 起子前的 parentCanReceiveChild 复核为 false
   let http = stubFetch(() => ({
     status: 200,
-    data: { claim_token: CHILD_TOKEN, run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION, attempt: 1 } },
+    data: ticketResponse(),
   }));
   try {
     await subagentRunRequest(parent, { req_id: 11, child_run_id: CHILD_KEY, task: 'x', cwd: dir }, {});
@@ -364,7 +391,7 @@ test('B2 子 cwd fail-closed：父 projectDir 不可解析 ⇒ invalid_cwd（不
   const http = stubFetch(() => ({ status: 200, data: {} }));
   try {
     await subagentRunRequest(parent, { req_id: 7, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
-      { request: async () => { reachedTicket = true; return { data: { run: { id: CHILD_DB_RUN }, claim_token: CHILD_TOKEN } }; } });
+      { request: async () => { reachedTicket = true; return { data: ticketResponse() }; } });
     const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
     assert.equal(resp.ok, false);
     assert.equal(resp.error.code, 'invalid_cwd', '父目录解析失败要 fail closed');
@@ -394,7 +421,7 @@ test('B3 权威 deadline：ticket 晚到、预算起子前已耗尽 ⇒ 不 spaw
   const http = stubFetch(() => ({ status: 200, data: {} }));
   try {
     await subagentRunRequest(parent, { req_id: 9, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir(), deadlineMs: 1 }, {
-      request: async () => { await new Promise((r) => setTimeout(r, 25)); return { data: { run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION }, claim_token: CHILD_TOKEN } }; },
+      request: async () => { await new Promise((r) => setTimeout(r, 25)); return { data: ticketResponse() }; },
     });
     assert.equal(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).error.code, 'timeout', 'ticket 晚到、预算耗尽 ⇒ 回 timeout');
     assert.equal(state.runs.has(CHILD_DB_RUN), false, '不为已放弃的父 spawn 子');
@@ -515,6 +542,24 @@ test('B5 旧 portal（平铺 run_id/claim_token、无 run.id）⇒ 用子 token 
   } finally { http.restore(); state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
 });
 
+test('E2E 回归：portal 真实响应形状（平铺五键 + 嵌套 ticket）必须被认成完整子 ticket，不得判 unsupported', async () => {
+  // 真机 e2e（#1301 合后首次真栈验收）抓到的缺陷：agentd 曾把顶层响应当 ticket 读（`resp.run` 恒 undefined）
+  // ⇒ 每个 delegate 子 run 都秒死在 `subagent_session_unsupported`。这里用**真实 portal 响应形状**走一遍：
+  // 拿到 ticket 后应当进入起子前复核（本用例把父置为不在 state.runs ⇒ 应回 parent_gone，而不是 unsupported）。
+  const parent = parentCtx();
+  parent.projectDir = os.tmpdir();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker; // 不在 state.runs ⇒ parentCanReceiveChild false
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    await subagentRunRequest(parent, { req_id: 17, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => ({ data: ticketResponse() }) });
+    const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
+    assert.equal(resp.error.code, 'parent_gone',
+      `嵌套 ticket 必须被识别（撤掉 unwrap ⇒ 这里会是 subagent_session_unsupported）；实际：${JSON.stringify(resp.error)}`);
+  } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); }
+});
+
 test('B5 parent_gone：子行已建 ⇒ 用子 token 终结（PUT failed）+ 回 parent_gone', async () => {
   const parent = parentCtx();
   parent.projectDir = os.tmpdir();
@@ -523,7 +568,7 @@ test('B5 parent_gone：子行已建 ⇒ 用子 token 终结（PUT failed）+ 回
   const http = stubFetch(() => ({ status: 200, data: {} }));
   try {
     await subagentRunRequest(parent, { req_id: 13, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
-      { request: async () => ({ data: { run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION }, claim_token: CHILD_TOKEN } }) });
+      { request: async () => ({ data: ticketResponse() }) });
     assert.equal(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).error.code, 'parent_gone');
     assert.equal(state.runs.has(CHILD_DB_RUN), false, '不 spawn');
     assert.ok(http.calls.find((c) => c.method === 'PUT' && new RegExp(CHILD_DB_RUN).test(c.path)), 'parent_gone 终结子行');
@@ -721,7 +766,7 @@ test('Y2：portal 子行终结 PUT 挂起 ⇒ 父立刻拿到回包、reservedSu
   });
   try {
     await subagentRunRequest(parent, { req_id: 31, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
-      { request: async () => ({ data: { run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION }, claim_token: CHILD_TOKEN } }) });
+      { request: async () => ({ data: ticketResponse() }) });
     const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
     assert.ok(resp && resp.error.code === 'parent_gone', '父立即拿到 parent_gone 回包（PUT 挂起不拖住回包）');
     assert.equal(state.reservedSubagents, 0, 'Y2：预留立即释放（撤 Y2→await hang⇒ 这行到不了/超时）');
