@@ -2998,7 +2998,7 @@ function isParentSpawnable(status) {
  *     → 单独的 `INSERT transcript_rounds`，见 `internal.js:1789-1805`）⇒ 「检查已过、补偿随后
  *     提交、INSERT 才执行」的那一笔**仍可能落库**。这是既有写路径「检查与写不在同一原子语句」的
  *     通性，不是本端点新引入的，本端点也不假装能修它。
- *   - **补偿事务报错 / 回滚（含取连接失败）时什么都还没撤销**：`claim_token` 与租约**尚未撤销**
+ *   - **补偿事务已知未提交或已回滚时（取连接失败、语句报错并 ROLLBACK）什么都还没撤销**：`claim_token` 与租约**尚未撤销**
  *     （重放拿到的 token 甚至还能用），兜底只有 reaper（`max_attempts=1` + 90s 租约到期后收敛为
  *     `failed`）⇒ 别把「补偿失败」说成即时撤销。⚠ 但 `compensated:false` **不**等于没撤销：补偿里
  *     `UPDATE runs ... RETURNING` 0 行（子已被别人收掉）时函数仍会继续清 `run_queue` 并提交
