@@ -5705,6 +5705,7 @@ Three key points:
 | U11 | `GET /api/internal/approvals/:id` | the fallback poll of the approval decision (§9.10) | read-only |
 | U12 | `POST /api/internal/runs/:id/release` | give up a claimed task deliberately (§9.11) | a repeated release returns the first result |
 | U13 | `POST /api/internal/subagent-sessions` | give a `delegate` child run its own session (§9.12a; issue #1288) | idempotent by `child_run_id` — a replay returns the **same** `run_id` and `claim_token` |
+| U14 | `PUT /api/internal/git-light` | store the git "end-of-day light" **facts** a low-privilege in-container scanner measured (§9.12b; issue #1274; table = migration `0071`) | **not idempotent by design** (volatile state): CAS on `base_version` — a stale report gets `409 version_conflict` + `details.current_version` and is simply overwritten next round; no `report_id`, no retry queue |
 | U13 | `PUT /api/internal/runs/:id/artifact` | **run terminal-state artifact bundle upload** (issue #64 R1, runner §6.6) | `UNIQUE(run_id, kind)`; a repeated upload gets 409 `artifact_exists` (no overwrite) |
 | S1 | `GET /api/internal/transcript/:key` | store: `load` (session scope, §9.8b, issue #81 P2) | read-only |
 | S2 | `PUT /api/internal/transcript/:key/rounds/:round` | store: `appendRound` (§9.8b) | the `(transcript_key, dedup_key)` partial unique index |
@@ -6511,6 +6512,50 @@ X-Claim-Token: <parent run claim_token>
 **Other errors**: `400 validation_failed` on malformed input (`child_run_id` must be `sub-<uuid>`; a bad shape would otherwise reach Postgres as `22P02` and show up as a 500), and `409 subagent_session_conflict` for the shape only manual data surgery produces — session row present, run row gone. The endpoint refuses to invent a second run there, because `runs_one_active_per_session` allows exactly one active run per session.
 
 **After this call the child is an ordinary session** for every read path: `GET /api/sessions/:id` (messages + events), the session transcript endpoints (the worker writes with `makeStore(session_id, { runId, claim_token })`), and `GET /api/sessions/:id/delegates[/:childRunId]` keeps working for legacy children (its `sessionId` field is `null` for them).
+
+### 9.12b `PUT /api/internal/git-light` (U14: store an end-of-day-light **facts** snapshot)
+
+Issue #1274 — **storage and entry point only** (the read side is #1276, the collector #1275, the UI #1277). Background (decision D9 → plan B): the old implementation spawned `git status` **on the portal host as uid 0**, and git executes `core.fsmonitor` from the **user's own repository** `.git/config`, so user-controlled code ran as root. #1272 removed that path, which is why `GET /api/git-light` currently always answers ⚪ `snapshot_unavailable`. Plan B moves the measurement into the container: a low-privilege scanner inside the FDE container → agentd reports over L3 → this endpoint stores the facts in `git_light_snapshots` (migration `0071`) → the read side derives the colour from what is stored. **This endpoint never spawns a process and never touches the file system.**
+
+```
+PUT /api/internal/git-light
+Authorization: Bearer <container token>          # NO X-Claim-Token: a snapshot is not a run resource
+{
+  "cwd": "~/projects/demo",
+  "base_version": 0,
+  "facts": {
+    "partial": false, "git_available": true, "outer_repo_covered": false, "truncated_repos": 0,
+    "repos": [{ "rel": "", "branch": "main", "no_commits": false, "has_content": true,
+                "nested_count": 0, "tracked_count": 0, "untracked_count": 0,
+                "status_truncated": false, "check_state": "ok", "push_state": "synced" }]
+  }
+}
+  → 200 { "version": 1, "received_at": "<iso, server clock>" }
+```
+
+**Identity comes from the token, never from the body.** `fde_id` is the container owner's `users.id` (§9.1 — the same convention as `port_allocations.fde_id`), and a body carrying `fde_id`, `user_id`, `container_id`, `received_at` or `checked_at` is `400 validation_failed` with `details.field` naming the offender (an explicit `null` counts as "the client tried to say it"). Why both halves are refused rather than ignored: letting the client name the owner lets one container write its snapshot into another FDE's light, and letting it report the time makes the reader's "how long since this light was refreshed" predicate permanently satisfiable — a scanner whose clock is off by a day never looks stale. `received_at` is written by `statement_timestamp()`; there is no fifth parameter slot for a client value.
+
+**`cwd`** must be `~/projects/<name>` — the same validator as `chat_sessions.cwd` (`portal/src/sessions.js#validateSessionCwd`), and the error names `details.field='cwd'` (not `project_id`: making the caller fix `cwd` after being told about `project_id` is a wasted round trip). A host absolute path is rejected on purpose — that is the shape that produced #890's three-way disagreement (database, UI and runner each holding a different cwd).
+
+**`facts` is validated against a closed whitelist** on all three levels (body / `facts` / each `repos[]` entry), and unknown keys are **rejected, not dropped**: on the drop-and-warn route a `tracked_count` misspelled as `tracked` answers `200` forever while the reader keeps seeing `undefined`, so the only symptom in the world is "the colour is wrong" and the warning sits in a log nobody reads; a rejection costs one report (the next round is one beat away and the row is volatile state). The whitelist: `partial` / `git_available` / `outer_repo_covered` booleans, `truncated_repos` a non-negative integer, `repos` an array of at most **20** entries — the old `GIT_LIGHT_MAX_REPOS`; more than that must be truncated **by the scanner** and counted in `truncated_repos`, because truncating silently here would erase exactly the fact that makes the light yellow. Each entry requires every one of: `rel` (relative to `cwd`; `""` = the outer repository itself; no leading `/`, no `..` segment, no control characters), `branch` string or `null`, `no_commits` / `has_content` / `status_truncated` booleans, `nested_count` / `tracked_count` / `untracked_count` non-negative integers, `check_state ∈ ok|busy|unreadable|unchecked_partial|git_unavailable`, `push_state ∈ synced|unpushed_or_diverged|unknown` — **`unknown` is in the enum**, because when upstream cannot be read the light may neither promise "synced" nor accuse "unpushed". There is **no colour** in the payload (colour = facts + the user's knob, and a stored colour would be a second source of truth) and no room for file lists, diffs, remote URLs or stderr. The body limit is the standard 64 KiB (§1.1), which fits 20 entries with room to spare; above it → `413 payload_too_large`.
+
+**The CAS is one statement**, and that is where the atomicity comes from (read-check-write would open exactly the window this channel needs: two scanners, or a retry that arrives out of order):
+
+```sql
+INSERT INTO git_light_snapshots (fde_id, cwd, version, facts, received_at)
+     SELECT $1::uuid, $2, $3::bigint, $4::jsonb, statement_timestamp()
+       WHERE $3::bigint = 1 OR EXISTS (SELECT 1 FROM git_light_snapshots g WHERE g.fde_id = $1::uuid AND g.cwd = $2)
+ON CONFLICT (fde_id, cwd) DO UPDATE
+       SET version = git_light_snapshots.version + 1, facts = EXCLUDED.facts, received_at = EXCLUDED.received_at
+     WHERE git_light_snapshots.version = EXCLUDED.version - 1
+RETURNING version, received_at
+```
+
+`$3 = base_version + 1`, so with a row present the `WHERE` **is** the CAS. With no row the `DO UPDATE` clause never runs, so the rule "when there is no row, `base_version` must be `null`/`0`" is carried by the `WHERE $3 = 1 OR EXISTS (…)` guard instead — deliberately a subquery guard rather than a pre-read, because a pre-read cannot see a first row that commits after it and would turn a legitimate first report into a `409`. `base_version` may be omitted or `null` (= `0`, "I believe there is no snapshot yet"); any other value must be a non-negative integer.
+
+**Responses**: `200 {version, received_at}` (the new `version`, the server-side receive time). A CAS miss answers `409 version_conflict` with `details.current_version` (plus `details.base_version`) so the reporter's next round uses the truth as its base — including the "no row exists but `base_version` was not 0" case, which reports `current_version: 0`. There is **no `report_id` and no retry queue** by review decision: the counter exists for **ordering**, not for idempotency, and the correct disposition of a dropped snapshot is to be replaced by the next one.
+
+**Other errors**: `405` for any method other than PUT; `401 token_invalid` / `401 token_revoked` from the shared container-token door (§9.1) — this endpoint adds no door of its own and does not require `X-Claim-Token` (a snapshot belongs to "this FDE and this directory", not to a run; gating it on a lease would mean nobody reports the light while everyone is busy running).
 
 ### 9.13 Error codes and retry policy (the internal channel)
 
