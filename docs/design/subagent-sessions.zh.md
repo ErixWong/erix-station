@@ -14,6 +14,8 @@ P1 把子 run 刻意做到最小：父 worker 进程**内嵌套的第二个 `run
 （`delegation/roster/<parentRunId>/<childRunId>.json` 与 `delegation/transcripts/<childRunId>.jsonl`）、portal 只对那两份文件
 做只读投影。它换来的是写侧的零负担：不用迁移、不用 fencing、不用收敛终态。
 
+> **由 issue #1301（M1）更新。** 下面的**宿主执行模型**（P1/P2）已被取代：自 #1301 起，子 run **不再跑在父 worker 进程内**——agentd 为它另起一个 worker（一个真 run，`session_kind='subagent'`）。于是「父进程内的第二个 `runToolLoop`」、按请求的写者覆盖、`subagent_session_request`/`subagent_run_finish`、以及父内 deadline / `onChildLiveness` 保活均没了；子 worker 用它**自己的** ctx 写 transcript 镜像，并经 `subagent_run_response` 回父。权威宿主机制见 `runner-integration.md` §18.7。本文的 portal 侧契约（ticket 形状、reaper、读侧）不变。
+
 代价一直在累积，而全都溯到同一句话——**子在本站自己的状态模型里没有身份**：
 
 | 代价 | 咬在哪里 |
@@ -143,10 +145,10 @@ agentd 把某个 worker 名下每个活着的子 run 连同它自己的 `claim_t
 
 | 方法 | 方向 | agentd 做什么 |
 | --- | --- | --- |
-| `subagent_session_request` | worker → agentd（请求/响应） | `POST /api/internal/subagent-sessions`，随后把子登记进 worker 上下文，让心跳带上它 |
-| `subagent_run_finish` | worker → agentd（请求/响应） | 用**子的** claim token 调 `PUT /api/internal/runs/<childRunId>/state`，随后把子从心跳清单里摘掉 |
+| `subagent_run_request` | worker → agentd（请求/响应） | issue #1301（M1）：带 `task` 调 `POST /api/internal/subagent-sessions`，随后 agentd 为子 `spawnWorker` 一个**独立 worker 进程**——它自己的 pid / claim token / 心跳条目。取代旧的 `subagent_session_request`（那个只把子登记进父 worker 上下文） |
+| `subagent_run_response` | agentd → worker（响应） | issue #1301（M1）：agentd 一看到子的终态 `RUN_FINISHED`（带子的 `text`/`usage`/`rounds`）就回，让父的 `runChild` 能 resolve。取代旧的 worker→agentd `subagent_run_finish`（子现在走*普通 run* 的终态路径收敛，因为它就是普通 run） |
 
-子的 store 是 `makeStore(childSessionId, { runId: childRunId, request })`，这个 `request` 给每一次 store 调用盖上子的写者
+**（已被 #1301 取代：不再有按请求的写者覆盖——子在自己的 worker 进程里跑、签自己的 `ctx.sessionId`/`ctx.runId`/`ctx.claimToken`，所以 agentd 的 store 路由又重新无条件读 ctx。）** 历史上，子的 store 是 `makeStore(childSessionId, { runId: childRunId, request })`，这个 `request` 给每一次 store 调用盖上子的写者
 身份。agentd 的 store 路由因此需要一个**按请求**的写者覆盖（wire 字段名 `sessionId` / `runId` / `claimToken`；旧 worker
 下行的 `sessionKey` 继续认，但它不是新代码用的名字），不能再无条件读
 `ctx.sessionId` / `ctx.runId` / `ctx.claimToken`——不覆盖的话子的 `appendRound` 会被连拒两次：`assertSessionKey` 拿键去比
@@ -182,9 +184,10 @@ agentd 把某个 worker 名下每个活着的子 run 连同它自己的 `claim_t
 子的收敛走既有的终态路径——没有为它另造任何东西：
 
 ```
-runChild 返回 → worker 发 subagent_run_finish → agentd PUT /api/internal/runs/<childRunId>/state
-              → finishRun：runs 终态行、释放 run_queue、写 usage_ledger 一条、
-                assistant 锚点消息、合成 run_end 事件
+子 worker RUN_FINISHED → agentd 回 subagent_run_response 给父（立刻回、不等 U2）
+                     → 子走普通 run 的终态路径收敛（它就是普通 run）：
+                       finishRun：runs 终态行、释放 run_queue、写 usage_ledger 一条、
+                         assistant 锚点消息（带 final_text）、合成 run_end 事件
 ```
 
 于是 `usage` 记在**子 run** 上，`usage_ledger` 每个子一条（那条 INSERT 本来就是按 run、以 `run_id` 为键、按天分区）。

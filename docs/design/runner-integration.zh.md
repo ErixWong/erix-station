@@ -325,8 +325,8 @@ internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 cod
 | `event` | worker→agentd | `{run_id, client_event_id, type, ts, payload}` | 引擎回调透传（`onEvent` 8 类 / `onDelta` / `onReasoningDelta` / `onToolCall` / `onJudge`），**逐条即发**，批量在 agentd（§7.2）；`onUsage` **不产 IPC `event`**（仅喂 U2 终态载荷，§6.3-6）；`client_event_id` = `run_id:attempt:计数`（§7.3，重启/重领不碰撞） |
 | `store_request` | worker→agentd | `{req_id, method, args}` | `method ∈ appendRound/load/loadRawRows/recall/markRunState/saveRunState/loadRunState/loadRunStateStatus`（`saveRunSnapshot` / `loadLatestRunSnapshot` 已于 #640 删除；⚠ **#500 的恢复行三件套 `appendRecoveryRow` / `listRecoveryRows` / `clearRecoveryRows`（名字现查 `runner/lib/ipc.js`）同走 `store_request`，但本清单与 §9.1 表至今未登记**——代码面现由 `runner/test/agentd-store-route.test.js` #501 判据② 钉住「白名单每项必须有 agentd case」，文档面待补）；agentd 映射到 U2/U5-U9/runstate（§9.1），加 token 转发；`recall` 为 legacy 兼容，`loadRunStateStatus` 为宿主扩展 |
 | `store_response` | agentd→worker | `{req_id, ok, result?, error?: {code, message, retryable}}` | 对应 `store_request`；`ok:false` 时 worker 侧 adapter 按 §9.2 重试策略处理 |
-| `subagent_session_request` | worker→agentd | `{req_id, child_run_id}` | issue #1288：为**一次 `delegate` 子 run 建它自己的会话**（`POST /api/internal/subagent-sessions`）。容器 token 与父的 `X-Claim-Token` 都只在 agentd 手里，所以只有它能答；回包（`subagent_session_response`）带 `{session_id, run_id, claim_token, lease_until, replayed}`，且 agentd 就此登记该子，让心跳替**它**续租（`subagent-sessions.md` §5–§6） |
-| `subagent_run_finish` | worker→agentd | `{req_id, child_run_id, ok, termination, usage, rounds}` | 用**子自己的** claim token 收敛子 run 终态（`PUT /api/internal/runs/<childRunId>/state`），随后把它从心跳账本摘掉。best-effort：写不进去留给 reaper 收敛，而「子的记账没写成」绝不该把父 run 打死（§8） |
+| `subagent_run_request` | worker→agentd | `{req_id, child_run_id, task, deadline_ms, cwd?}` | issue #1301（M1）：把**一次 `delegate` 子 run 起成一个独立 worker 进程**（远程 `runChild` 发这条）。agentd 用容器 token + 父的 `X-Claim-Token` + `task` 调 `POST /api/internal/subagent-sessions`，拿回**完整子 ticket**，建子 ctx 并 `spawnWorker` 它——它自己的 pid / claim token / 心跳条目 / `session_kind='subagent'`，cwd 继承父（做 realpath 包含校验）。子容量在 agentd 准入（`ERIX_AGENTD_CHILD_CAPACITY`；满了 ⇒ 立即工具错误 `child_capacity_full`，不排队、不重试，portal 的 409 `child_capacity_full` 是 `retryable:false`）。深度闸：子 ctx 自己发来的请求被拒 `subagent_depth_exceeded`（子不能再派生子） |
+| `subagent_run_response` | agentd→worker | `{req_id, child_run_id, ok, termination, usage, rounds, text?, error?}` | issue #1301（M1）：agentd 一收到子的终态 `RUN_FINISHED` 就回父——**立刻回、不等子的 U2 记账**（U2 无限重试，portal 故障不能拖住父）。回包带子的最终 `text`，让 `runChild` 能把回答递回模型。兜底回包挂在 `cleanupRun`（子 ctx 的唯一离场口：没结果 ⇒ `failed`）；deadline **在 agentd 侧计时**（先 ABORT、宽限后 SIGKILL）并回 `timeout`。**退役**：`subagent_session_request`/`subagent_session_response`、`subagent_run_finish`、`subagent_abort`（父停止 / 丢租时改由 agentd 自己级联停前台子） |
 | `approval_request` | worker→agentd | `{req_id, run_id, tool_call_id, round, name, input_digest}` | `executeTool` 包装层发起；worker 挂起等待 |
 | `approval_decision` | agentd→worker | `{req_id, approval_id, decision: "approved"\|"denied", note?}` | resolve worker 的 await；超时/拒绝语义见 §10 |
 | `abort` | agentd→worker | `{run_id, reason}` | 停止指令（SSE `stop_request` 或心跳兜底触发）；worker 调 `AbortController.abort()` |
@@ -1045,6 +1045,12 @@ jail 根 ≠ cwd」的调用方兜底的附加闸，不是安全边界；见 §6
 
 ## 18. delegation（子 run，`delegate` 工具）
 
+> **由 issue #1301（M1）更新。** 自本片起，子 run **不再跑在父 worker 进程内**。它是一个由 agentd 另起
+> worker 的真 run：父 worker 的 `runChild` 现在是**远程薄壳**——经 IPC 发 `subagent_run_request`、等
+> `subagent_run_response`（§5、§18.7）。下面凡描述「同进程 `runToolLoop` 重入、父侧 `CHILD_SYSTEM_PROMPT`/`childTools`
+> 装配、父内 deadline 定时器、`onChildLiveness` 保活、每子 `writer` 覆盖、`SUBAGENT_ABORT`」的陈述，均**被 §18.7 取代**。
+> 引擎契约（§18.2）与字节布局（§18.3）仍成立：子 worker 写的是**同一份**账本镜像，`withLedgerMirror` 保留到 #1304/T11 改读 DB。
+
 > 来源：2026-11-08 那份带日期设计稿（v0.1.57 于 2026-11-09 落地并真机验收），已消化进本节并删除（2026-12-13）。那张单剩下的内容住在哪：**读侧**（两个端点、`activity` 投影、成本红线、前端消费口径）在 **portal.md §4.4c**；四个 env 开关在 **env.md**；住在**这里**的是宿主侧——子为什么长成这样、引擎强制宿主做什么、字节落在哪、哪几条边界不许当 bug 修。
 
 ### 18.1 子 run 现在就是本站的真 run（原：为什么它不是）
@@ -1125,6 +1131,38 @@ usage 与保活：子的 usage 逐字段加进父的 `RUN_FINISHED.usage`（累�
 ### 18.6 明确不做
 
 `notifyParent` 投递（只打一行日志）、子自己的 cwd、递归 `delegate`、跨进程 cancel、把 `tail` 接给模型、名册与账本的 TTL 归档、跨 FDE 的全局在飞统计（那要迁移）、名册进 DB 建表（`removeRecord` 一走，归档本就是宿主的责任）、子的停止按钮、子 run 作为历史会话出现。
+
+### 18.7 M1：子 run 由 agentd 另起 worker 进程执行（issue #1301）
+
+同进程模型（§18.1–§18.4）被**远程**模型取代。现在成立的事实：
+
+1. **子就是 `trigger_kind='subagent'` 的普通 run。** 父 worker 的 `runChild`（`delegation.js`）是薄壳：
+   组一条**可中止、有界超时**的 `submitRunRequest` IPC（`subagent_run_request`），把回包/抛错**归一成子的结局**——
+   绝不让子的失败上抛到父。它不再同进程调 `runToolLoop`。
+2. **agentd 掌管子生命周期。** 收到 `subagent_run_request` 就 POST `/subagent-sessions`（容器 token + 父
+   `X-Claim-Token` + `task`），拿回**完整子 ticket**（带 `session_kind` + `lease_until`），建子 ctx 放进
+   `state.runs`（附 `parentRunId` / `childRunId` / `foreground` / `parentReqId` / `deadlineTimer`），再 `spawnWorker`。
+   子**不走 portal 队列认领**（重启子就死，`max_attempts=1`）。
+3. **子 profile（三层）。** 声明层：`worker.js` 按 `ticket.session_kind==='subagent'` 门控 ⇒ 只给 file + shell
+   （无 `delegate`/`note_*`/skills/MCP/recall）、系统提示用子 profile、关 reflection/judge、轮数无界。
+   执行层：`executeTool` 按本 run 声明集做白名单。服务端：agentd 拒来自子 ctx 的 `subagent_*`（深度 1）。
+4. **watchdog 豁免。** `sweepWatchdog` 只看 `lastIpcAt`；一个「因等活着的前台子而零 IPC」的父被豁免
+   （否则它自己的 `lastIpcAt` 会误杀）。子由它自己的 watchdog 与 deadline 管。`onChildLiveness`（父侧保活）**已删**。
+5. **停父不杀错、不丢用量。** `ipcRequest` 现接 `signal`（IPC 请求可中止）；对父 `abortRun` 会级联停前台子，
+   故被杀的父仍上报非零用量、子也走到终态。
+6. **deadline 在 agentd 计时**（先 ABORT、宽限后 SIGKILL）——worker 内定时器在事件循环卡死时不触发。
+   ticket 里没有 deadline 字段，故 `runChild` 带 `deadline_ms`（源自 `ERIX_DELEGATE_CHILD_TIMEOUT_MS`）、由 agentd 计时。
+7. **子 cwd 继承**（portal body 不收 cwd）；agentd 做 realpath 包含校验，越界返回工具错误（不静默回退）。
+   子以自己的 cwd 建 jail。
+8. **终态 U2 带 `final_text`**（只有子自己的会话读得出回答），有界重试，且绝不拖住父的 IPC 回包（回包在 `RUN_FINISHED` 就发）。
+9. **容量准入在 agentd。** 主槽保持 2；新增 `ERIX_AGENTD_CHILD_CAPACITY`（M1 = 2）。agentd 在 await portal **之前**
+   同步预留子槽、失败释放；满了 ⇒ 立即工具错误、不重试、不排队。`claimLoop` 的空位算式（`capacity − state.runs.size`）
+   **排除子**。
+10. **删掉的代码：** 同进程子 `runLoop`；每子 `writer` 覆盖（子 worker 用自己的 ctx 签名）；`SUBAGENT_ABORT` / `abortSubagent`
+    （父停止 / 丢租时 agentd 级联停前台子）；`ctx.subagents`、`subagent_session_request`/`subagent_run_finish`、心跳子循环、
+    以及 `applyHeartbeatLeaseLost` 的子分支（通用分支置 `dropped` 且不上报；现由 `cleanupRun` 保证给父回包）。
+11. **新旧混跑。** worker 与 agentd 同镜像 ⇒ IPC 无兼容问题。新 agentd + 旧 portal（响应**无 `ticket`**）⇒
+    用子 token 把行标 failed + 回工具错误（`subagent_session_unsupported`）——**不是**退回复制父 ticket。
 
 ---
 
