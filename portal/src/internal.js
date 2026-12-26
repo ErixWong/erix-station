@@ -24,7 +24,14 @@ import { fetchInputTextByMessageId, fetchRunAssistantText } from './session-text
 // issue #1274：`PUT /api/internal/git-light` 的 `cwd` 与**会话面同一把尺**（`validateSessionCwd`）——
 // 自己重写一份 `~/projects/<name>` 正则就会有两份漂移的尺，而 #890 的教训正是「三层各存一份 cwd 形态」。
 // 不成环：`sessions.js` 不 import 本模块（本模块只被 `http.js`/`cli.js`/`provisioner.js`/`artifacts.js` 引入）。
-import { validateSessionCwd } from './sessions.js';
+import { validateSessionCwd, postMessage } from './sessions.js';
+// issue #1303 T10：后台子 run 终态通知 outbox。写侧入口（终态同事务落一条）与投递器都在
+// `subagent-notify.js`（那张表在 JS 侧的唯一出入口）；本文件是它的**调用方**与依赖提供方
+// （`postMessage` / `fetchRunAssistantText` / `notifyQueueUpdateForSession` 全部经 `deps` 注入，
+// 那个模块自己不 import `sessions.js`/`internal.js`，否则成环）。
+import {
+  recordSubagentTerminalNotification, deliverPendingNotifications, listPendingParentSessions,
+} from './subagent-notify.js';
 import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transcript-payload.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20 M1：常量下沉叶子模块（§9.7 算术契约注释就在那边）
 // issue #346：引擎侧隐藏「起跑前就被取消」的用户输入——谓词与 `transcript-store.js#readRoundRows` **共用同一份文本**，
@@ -625,6 +632,64 @@ export async function drainQueueAfterRun(pool, runId, log = console) {
     });
   } catch (err) {
     log.warn?.(`queued_inputs: 终态出队失败 run=${runId}：${err?.message ?? err}`);
+    return null;
+  }
+}
+
+/**
+ * #1303 T10：**某个会话刚空下来 ⇒ 把它的后台子通知投出去**（合成一个 synthetic run）。
+ *
+ * 为什么包一层而不直接调 `deliverPendingNotifications`：投递要三件本模块才有的能力
+ * （`postMessage` 发消息、`fetchRunAssistantText` 读子的正文、`notifyQueueUpdateForSession` 推帧），
+ * 全部在这里注入；且**非阻塞 best-effort** 与 `drainQueueAfterRun` 同口径——投递失败绝不能把
+ * U2/reaper 的终态响应弄成 5xx（那会让 worker 以为终态没记上而重试上报，把一次投递失败放大成 run 卡死）。
+ */
+export async function deliverSubagentNotificationsForSession(pool, sessionId, log = console) {
+  if (!sessionId) return null;
+  try {
+    return await deliverPendingNotifications(pool, {
+      sessionId,
+      log,
+      deps: {
+        postMessage,
+        fetchRunAssistantText,
+        notifyRunEnqueued: ({ runId: newRunId, userId }) => notifyRunEnqueued(userId, { run_id: newRunId }),
+        notifyQueueUpdate: (sid, blocked = null, deliveredRunId = null, delivered = null) =>
+          notifyQueueUpdateForSession(pool, sid, blocked, deliveredRunId, delivered),
+      },
+    });
+  } catch (err) {
+    log.warn?.(`subagent-notify: 投递失败 session=${sessionId}：${err?.message ?? err}`);
+    return null;
+  }
+}
+
+/**
+ * #1303 T10：**run 终态后试投两侧**（紧接在 `drainQueueAfterRun` 之后调，顺序就是优先级）：
+ *   ① 本会话：它的 run 刚走 ⇒ 会话可能因此空闲，库里积压的给它的通知现在能投了；
+ *   ② 父会话：本 run 是后台子 ⇒ 它的终态要告诉派它的人（父此刻正空闲就立刻起 synthetic run）。
+ *
+ * ⚠ 为什么在 `drainQueueAfterRun` **之后**：用户的输入优先级高于通知（闸门里也会再兑现一次，
+ * 但真正的优先级要靠调用顺序保证——先给用户让路，再让通知用那个窗口）。
+ * 这里不报错：投递是尽力而为，错误已在 `deliverSubagentNotificationsForSession` 里降级成 `blocked`。
+ */
+export async function deliverSubagentNotificationsAfterRun(pool, runId, log = console) {
+  try {
+    const res = await pool.query(
+      `SELECT r.session_id, r.trigger_kind, s.parent_session_id
+         FROM runs r JOIN chat_sessions s ON s.id = r.session_id
+        WHERE r.id = $1`,
+      [runId],
+    );
+    const row = res.rows?.[0];
+    if (!row) return null;
+    const here = await deliverSubagentNotificationsForSession(pool, row.session_id, log);
+    if (row.trigger_kind === 'subagent' && row.parent_session_id) {
+      return await deliverSubagentNotificationsForSession(pool, row.parent_session_id, log) ?? here;
+    }
+    return here;
+  } catch (err) {
+    log.warn?.(`subagent-notify: 终态后投递扫描失败 run=${runId}：${err?.message ?? err}`);
     return null;
   }
 }
@@ -1285,6 +1350,11 @@ async function finishRun(pool, { user, runId, claimToken, state, body, config, l
         WHERE run_id = $1`,
       [runId, queueStatus],
     );
+    // issue #1303 T10：**子 run 终态 ⇒ 同一事务**落一条待投通知（后台子的终态产出点之一）。
+    // 为什么必须在事务内且不 `try/catch`：终态提交了而通知没写 = 父会话永远不知道子做完了（无声丢），
+    // 而“投退出错 ⇒ 整个终态 500”比无声丢好：worker 会重报 U2，重放走 `ON CONFLICT DO NOTHING`。
+    // 幂等：主键就是 `child_run_id` ⇒ reaper 与迟到的 U2 撞车时第二条落不下去（正确答案）。
+    await recordSubagentTerminalNotification(client, runId);
 
     // 回写 assistant 消息（人看的对话层，§9.6）。
     // P3 PR②b B2（docs/design/conversation-state.md §6）：**停止正文双写**——`messages` 降级为纯锚点行。
@@ -1376,6 +1446,9 @@ async function finishRun(pool, { user, runId, claimToken, state, body, config, l
     // #370：run 终态 ⇒ 试着投一条输入队列。放在 COMMIT 之后（`drainQueuedInputs` 会另开事务并
     // 锁 chat_sessions，同事务内调它就是自锁）；判定表在 queued-inputs.js 一处，五处终态共用。
     await drainQueueAfterRun(pool, runId, log);
+    // issue #1303 T10：用户输入之后才轮到通知（顺序就是优先级）；本会话刚空、或本 run 是后台子
+    // 而父会话正空闲 ⇒ 合一个 synthetic run 出去。失败不阻断终态响应（内部已降级）。
+    await deliverSubagentNotificationsAfterRun(pool, runId, log);
     await audit(pool, { actorId: user.id, action: 'run.finish', target: runId, details: { state, queue_status: queueStatus } }).catch(() => {});
     // issue #646：M1 终态通知 / M9 完成审查——**提交终态之后**（不在事务里）尽力产生宏意图。
     // ⚠ **绝不阻塞终态收敛**：fire-and-forget（不 await）+ 全量 try/catch，通知/审查失败只 warn，
@@ -2522,6 +2595,7 @@ export async function releaseRun(pool, { container, user, runId, claimToken, bod
     if (qrow.status === 'cancelled' || r.status === 'cancelling') {
       await client.query(`UPDATE run_queue SET status='cancelled', owner_container_id=NULL, lease_until=NULL, claimed_at=NULL WHERE run_id=$1`, [runId]);
       await client.query(`UPDATE runs SET status='finished', termination='{"reason":"aborted"}'::jsonb, ended_at=now() WHERE id=$1`, [runId]);
+      await recordSubagentTerminalNotification(client, runId); // #1303 T10：同一事务落通知（release 取消支）
       outcome = 'cancelled';
       runStatus = 'finished';
       queueStatus = 'cancelled';
@@ -2584,6 +2658,7 @@ export async function releaseRun(pool, { container, user, runId, claimToken, bod
         `UPDATE runs SET status='failed', error='{"code":"max_attempts_exceeded","message":"attempts exhausted","retryable":false}'::jsonb, ended_at=now() WHERE id=$1`,
         [runId],
       );
+      await recordSubagentTerminalNotification(client, runId); // #1303 T10：同一事务落通知（release 额度耗尽支）
       outcome = 'failed_max_attempts';
       runStatus = 'failed';
       queueStatus = 'done';
@@ -2620,6 +2695,7 @@ export async function releaseRun(pool, { container, user, runId, claimToken, bod
       // （只有 `finishRun` 新加了），传了就是 ReferenceError——而它被 best-effort 的 try 包着，
       // 表现会是「出队静默不发生」，比崩更难查。用默认 console。
       if (committedRunEnd) await drainQueueAfterRun(pool, runId);
+      if (committedRunEnd) await deliverSubagentNotificationsAfterRun(pool, runId); // #1303 T10：用户输入之后才轮到通知
       // issue #288：`attempt_killed` 与合成 `run_end` 同级：落库后实时推一把，与刷新后的历史回放同形状。
       if (committedAttemptKilled) notifySessionEvents(committedAttemptKilled.session_id, [{ seq: committedAttemptKilled.seq, ts: new Date().toISOString(), run_id: runId, type: 'attempt_killed', payload: committedAttemptKilled.payload }]);
     } catch { /* 尽力推送 */ }
@@ -2723,6 +2799,7 @@ export async function reapExpiredRuns(pool) {
       if (r.status === 'cancelling') {
         await client.query(`UPDATE run_queue SET status='cancelled', claim_token=NULL, owner_container_id=NULL, lease_until=NULL, claimed_at=NULL WHERE run_id=$1`, [runId]);
         await client.query(`UPDATE runs SET status='finished', termination='{"reason":"aborted"}'::jsonb, ended_at=now() WHERE id=$1`, [runId]);
+        await recordSubagentTerminalNotification(client, runId); // #1303 T10：reaper 分支 ①（cancelling + 租约过期）同事务落通知
         const runEndSeq = await allocSeq(client, r.session_id);
         // issue #502 D-3（形态 M）：回收路径同样无锚点 ⇒ 半截正文并进既有的 `run_end` 行。
         const runEndPayload = withPartialRunEnd(runId, { termination: { reason: 'aborted' }, usage: { input_tokens: 0, output_tokens: 0 }, rounds: 0, attempt: Number(qrow.attempts) });
@@ -2759,6 +2836,7 @@ export async function reapExpiredRuns(pool) {
           `UPDATE runs SET status='failed', error=$2::jsonb, ended_at=now() WHERE id=$1`,
           [runId, JSON.stringify(terminalError)],
         );
+        await recordSubagentTerminalNotification(client, runId); // #1303 T10：reaper 分支 ②（lease_expired 子收敛）同事务落通知
         const runEndSeq = await allocSeq(client, r.session_id);
         let runEndPayload = { termination: null, usage: { input_tokens: 0, output_tokens: 0 }, rounds: 0, attempt: Number(qrow.attempts),
           error: terminalError };
@@ -2820,6 +2898,7 @@ export async function reapExpiredRuns(pool) {
       // （只有 `finishRun` 新加了），传了就是 ReferenceError——而它被 best-effort 的 try 包着，
       // 表现会是「出队静默不发生」，比崩更难查。用默认 console。
       if (committedRunEnd) await drainQueueAfterRun(pool, runId);
+      if (committedRunEnd) await deliverSubagentNotificationsAfterRun(pool, runId); // #1303 T10：reaper 收完一个 run 就试投一次（用户输入之后）
         // issue #292：`attempt_killed` 与合成 `run_end` 同级——落库后实时推一把，与刷新后的历史回放同形状
         // （该类型已在 §4.4a 回放白名单与前端 HISTORY_REPLAY_TYPES 里，两面可见性必须一致）。
         if (committedAttemptKilled) notifySessionEvents(committedAttemptKilled.session_id, [{ seq: committedAttemptKilled.seq, ts: new Date().toISOString(), run_id: runId, type: 'attempt_killed', payload: committedAttemptKilled.payload }]);
@@ -2868,6 +2947,18 @@ export function startReaperLoop(pool, {
     while (!abort.signal.aborted) {
       try {
         await reapExpiredRuns(pool);
+        // issue #1303 T10：**后台通知的周期扫**。即时触发点（子终态 / 父终态 drain 后）只能盖住
+        // 「有人刚写终态」那一刻；两种形状它们盖不住：`compensateAbandonedChildRun` 收掉子时父的终态
+        // 早已发生，以及上一轮因 `run_in_progress`/容器不在而退回 pending 的那批。挂在同一个 15s 循环里
+        // （不是小时槽：这条链路是「用户等得到」的）。失败只 warn：reaper 的主职是租约回收，不得被它拖住。
+        try {
+          const due = await listPendingParentSessions(pool, 20);
+          for (const sessionId of due) {
+            await deliverSubagentNotificationsForSession(pool, sessionId, log);
+          }
+        } catch (err) {
+          log.warn?.(`[reaper] subagent 通知扫失败：${err?.message ?? err}`);
+        }
       } catch (err) {
         log.warn?.(`[reaper] loop error: ${err.message}`);
       }
@@ -3069,6 +3160,10 @@ async function compensateAbandonedChildRun(pool, { runId, status, log }) {
         RETURNING id, session_id, status AS status_after /* #1302 compensation terminal */`,
       [runId, JSON.stringify(terminalError)],
     );
+    // issue #1303 T10：**第六处子终态产出点**（补偿把子直接收进终态）⇒ 同一事务落一条通知。
+    // 不靠即时投递：这一刻父的终态早已发生（父会话不会再产生终态事件），所以这条靠 reaper 环的
+    // 周期扫（`listPendingParentSessions`）把出去——那也是这个扫存在的理由。
+    await recordSubagentTerminalNotification(client, runId);
     const q = await client.query(
       `UPDATE run_queue
           SET status = 'cancelled', claim_token = NULL, owner_container_id = NULL,
@@ -3310,7 +3405,7 @@ export async function createSubagentSession(pool, {
     // 终态则由下面的 INSERT 谓词与 `assertClaimToken` 挡，这里不靠它们、直接给一个说得出原因的 409）。
     // 只读、不加行锁（与上面同一口径）。
     const parentGate = await client.query(
-      `SELECT r.status, q.owner_container_id,
+      `SELECT r.status, r.trigger_kind, q.owner_container_id,
               (r.run_state->>'host_review_only')::boolean AS review_only
          FROM runs r JOIN run_queue q ON q.run_id = r.id
         WHERE r.id = $1`,
@@ -3334,6 +3429,18 @@ export async function createSubagentSession(pool, {
       throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${gate.status}）`, {
         details: { parent_run_id: parentRunId, status: gate.status },
         en: `the parent run is no longer spawnable (status=${gate.status})`,
+      });
+    }
+    // issue #1303 T10：**通知 run（`trigger_kind='synthetic'`）不能再派子** ⇒ 后台链长天然为 1。
+    // 为什么按 `trigger_kind` 而不是等 runner 传一个 background 标记：那一列已经在库里（0024 就允许
+    // `synthetic`），而“这次 run 是被通知起来的”在 portal 侧可验；靠调用方自称就变成「客户端说不是
+    // 通知 run 就放行」，链长上限又没人守。整条 synthetic 都拒（不只 background）：synthetic 作为父
+    // 目前只有宏/审查/教练督促三类，它们都不该衍子，而子衍子会绕过 T7 的容量闸（它按父 run 数）。
+    // 409 + `retryable:false`：agentd 不重试 4xx，而重试也不会变成可派生。
+    if (gate.trigger_kind === 'synthetic') {
+      throw new InternalError(409, 'subagent_notify_run_no_children', '通知 run（synthetic）不能再派生子 run', {
+        details: { parent_run_id: parentRunId, trigger_kind: 'synthetic', retryable: false },
+        en: 'a synthetic notification run cannot spawn a subagent session',
       });
     }
     // 子的 `review_only` 继承父（父 ticket 的同一语义：只读审查 run 的子也不得拿到写权限）。

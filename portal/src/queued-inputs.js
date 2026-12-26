@@ -31,8 +31,10 @@ export const MAX_QUEUED_INPUTS_PER_SESSION = 20;
 export const CLAIM_STALE_MS = 60_000;
 
 /** 什么算「正常终态」——只有它才投递 follow_up。口径同 `RUN_TERMINATION_SYSERR_REASONS` 的反面：
- *  用户停止（aborted）与故障（failed / persistence_failed / max_rounds_cap / …）都**不**投。 */
-const NORMAL_END_REASONS = new Set(['end_turn', 'no_tool', 'judge_done']);
+ *  用户停止（aborted）与故障（failed / persistence_failed / max_rounds_cap / …）都**不**投。
+ *  #1303 T10：导出给 `subagent-notify.js` 的闸门用（「这条用户输入现在投得出去吗」只能有一份尺：
+ *  否则通知投递与队列投递会各判一套，出现「队列不投、通知也不投」的死区）。 */
+export const NORMAL_END_REASONS = new Set(['end_turn', 'no_tool', 'judge_done']);
 
 /** kind 白名单（纯函数，端点在校验体之前调它，免得非法 kind 白占幂等占位行）。 */
 export function validateQueuedKind(kind) {

@@ -18,6 +18,10 @@ import {
 import { collectTranscriptFacts, projectSessionMessages } from './session-view.js';
 import { projectTranscriptForDisplay } from './display-projection.js';
 import { fetchUserTextTurns } from './session-text.js';
+// issue #1303 T10：后台子 run 终态通知 outbox（迁移 0073）。`subagent-notify.js` 是**叶子**（不 import
+// 本文件），所以本文件可以直接用它而不构成环；本文件只需用到**同事务写入**的两件（落通知 / 丢弃），
+// **投递**（要 `postMessage`）由调用方（`internal.js` 的终态点）触发，不从这里发。
+import { discardPendingNotifications, recordSubagentTerminalNotification } from './subagent-notify.js';
 // coach S3：会话 DTO 的 `coach` 键由 coach.js 的纯逻辑派生（deriveCoachState / effectiveIntervalMs）。
 // ⚠ coach.js 是**零 import 叶子**，本文件引它不构成任何环（coach-routes.js 反过来引本文件，方向单向）。
 import { deriveCoachState, effectiveIntervalMs, COACH_DEFAULT_INTERVAL_MS } from './coach.js';
@@ -1073,6 +1077,10 @@ export async function archiveSession(pool, { userId, sessionId }) {
         WHERE session_id = $1 AND enabled`,
       [s.id],
     );
+    // issue #1303 T10：归档 ⇒ 这个会话作为父的待投通知全部作废（**同一事务**，COMMIT 前）。
+    // 为什么不能“留着等下次”：归档后 `postMessage` 会 404，那一行会每终态撞一次 404 而永久脏在库里；
+    // 而用户的动作已经是「这个会话不再往下走」，再给它起一个 synthetic run 是违反用户意图。
+    await discardPendingNotifications(client, [s.id]);
     await client.query('COMMIT');
     return { archived: true };
   } catch (err) {
@@ -1758,6 +1766,11 @@ async function stopSessionOnce(pool, { userId, sessionId, notify }) {
         );
         if (!runEndsBySession.has(row.session_id)) runEndsBySession.set(row.session_id, []);
         runEndsBySession.get(row.session_id).push({ run_id: runId, seq, payload });
+        // issue #1303 T10：级联也是一处**子 run 终态产出点** ⇒ 同一事务落一条通知（口径与其他五处一致，
+        // 由 `recordSubagentTerminalNotification` 自己判「是不是子、有没有父、是不是终态」）。
+        // 下面收口处会把这些通知连同父的一起置 `discarded`（用户叫停了）⇒ 净效果是零新 run，
+        // 但「子进终态就写一行」这条不变式在六处都是真的（不靠「这一处忘了写」维持）。
+        await recordSubagentTerminalNotification(client, runId);
         cascaded.push({ id: runId, session_id: row.session_id, status: 'finished' });
       }
 
@@ -1808,6 +1821,13 @@ async function stopSessionOnce(pool, { userId, sessionId, notify }) {
         WHERE session_id = $1 AND enabled`,
       [s.id],
     );
+
+    // issue #1303 T10：停父 ⇒ 待投的后台子通知全部作废（**同一事务**，COMMIT 前）。
+    // 口径与 coach ④ 同一句话：只有这个**用户面动作**算「你按了停止」——子终态自己写的 aborted
+    // 不指向用户意图。范围是**父 + 被级联的子**：子的通知也是递给这个被停住的会话的。
+    // 验收判据「停父后零新 run」就钉在这一行：没有它，reaper 下一拍会把停掉的子收敛成终态，
+    // 然后给一个用户刚刚停住的会话起一个 synthetic run。
+    await discardPendingNotifications(client, [s.id, ...childIds]);
 
     await client.query('COMMIT');
     // SSE 推送必须在 COMMIT **之后**（同 finishRun / postMessage 的 `onSessionTitle`）：

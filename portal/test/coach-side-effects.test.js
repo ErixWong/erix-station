@@ -205,6 +205,10 @@ function recordingSessionPool() {
       if (s.startsWith('INSERT INTO run_events')) return { rows: [] };
       if (s.startsWith('UPDATE chat_sessions SET status')) return { rows: [] }; // archived
       if (s.startsWith('UPDATE session_coach')) return { rows: [] };
+      // issue #1303 T10：本文件同样不测通知 outbox（判据还是「关教练那条 SQL 在哪个事务里」）：
+      // 读写都空返回 ⇒ 新增的两条 SQL 对本文件是 no-op（但**必须出现在 sqls 里**，见下面那条断言）。
+      if (s.includes("subagent_run_notifications")) return { rows: [], rowCount: 0 };
+      if (s.includes("FROM runs r JOIN chat_sessions s ON s.id = r.session_id")) return { rows: [], rowCount: 0 };
       // issue #1302：本文件的会话没有子会话（判据是「关教练那条 SQL 在哪个事务里」）：
       // 级联停子读与归档子守卫都返回空 ⇒ 两段新逻辑对本文件是 no-op。
       if (s.includes('#1302 cascade')) return { rows: [], rowCount: 0 };

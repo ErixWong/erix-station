@@ -256,6 +256,9 @@ class StopPool {
     // 只「无子」这一件事是真的：不仿真子的 SQL = 不在本文件里顺手把级联判据假通过。
     if (s.includes('#1302 cascade')) return { rows: [], rowCount: 0 };
 
+    // issue #1303 T10：本文件的会话不是后台子（判据是停止路径本身）⇒ 通知 outbox 的读写都空返回。
+    if (s.includes("subagent_run_notifications")) return { rows: [], rowCount: 0 };
+    if (s.includes("FROM runs r JOIN chat_sessions s ON s.id = r.session_id")) return { rows: [], rowCount: 0 };
     throw new Error(`StopPool：未预期的 SQL\n${sql}`);
   }
 
