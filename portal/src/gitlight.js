@@ -30,9 +30,6 @@ export const UNCHECKED_REASONS = Object.freeze(
  */
 export const GIT_LIGHT_FRESH_MS = 60_000;
 
-/** 「不再吃心跳」的口径常量，给读侧判容器存活用。见 `gitlight-snapshot.js`。 */
-export const GIT_LIGHT_CONTAINER_DEAD_MS = 45_000;
-
 /**
  * 三个「读侧灰」的 reason（**不是** facts 里的判定，而是「这一份快照没资格当结论」）。
  * 前端 `KNOWN_GIT_LIGHT_REASONS` 目前不认识它们 ⇒ 落 `gitLight.reason.unknown` 文案（不猜颜色，
