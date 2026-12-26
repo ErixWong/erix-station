@@ -21,7 +21,8 @@ export function parseMaxRounds(raw, { defaultValue = 16, min = 1, max = 200 } = 
 }
 
 /**
- * 对话型主 run 的轮数硬顶（哨兵值）——**主 run 不设轮数硬顶**（issue #1306）。
+ * 对话型主 run 的轮数硬顶哨兵值——**把硬顶抬到 100000 轮**（等同不设；引擎没有「无限」语义，
+ * 它仍是一个有限的上限，只是高到现实中碰不到）（issue #1306）。
  *
  * 与 `runner/lib/delegation.js:44` 的 `CHILD_ROUNDS_UNBOUNDED = 100_000` **同口径**：
  * 引擎要求正的安全整数、没有「无限」语义（`orchestrator.js:2265-2267`：非
@@ -31,7 +32,7 @@ export function parseMaxRounds(raw, { defaultValue = 16, min = 1, max = 200 } = 
  * `maxExtensions = max(1, ceil((maxRoundsCap - maxRounds) / extensionStep))`（`orchestrator.js:2273-2279`），
  * 而 `maxRoundsCap` 不传时缺省是 `max(maxRounds, 256)` ⇒ 不传就等于把主 run 钉死在 **256 轮**硬顶。
  * 传本值后派生额度足够大，judge 想扩轮就能一直扩，不再有 256 轮的硬顶；
- * 停止条件回到对话本身（模型 `end_turn` / 用户随时 abort）。
+ * 停止条件回到对话本身（模型 `end_turn` / 用户随时 abort），100000 轮只是那道没人碰得到的兜底。
  *
  * ⚠ 只影响主 run：子 run 的口径在 delegation（时间闸是唯一硬闸，issue #1280），不动。
  */

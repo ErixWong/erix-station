@@ -1699,7 +1699,8 @@ async function startRun(msg) {
           //   所以给可读语言名（`English` / `中文`），同上一条：没设 locale ⇒ 键不存在，反射层行为逐字节不变。
           reflection: {
             enabled: true, roundJudge: true, judgeDoneAdvisory: true,
-            // issue #1306：**对话型主 run 不设轮数硬顶**。erix-agent 0.40.0 起扩轮额度是**派生值**：
+            // issue #1306：**对话型主 run 把轮数硬顶抬到哨兵值**（100000 轮，等同不设，仍是有限上限）。
+            // erix-agent 0.40.0 起扩轮额度是**派生值**：
             //   `maxExtensions = max(1, ceil((maxRoundsCap - maxRounds) / extensionStep))`，
             //   而 `maxRoundsCap` 不传时引擎缺省是 `max(maxRounds, 256)` ⇒ 不传下面这一行就等于把主 run
             //   钉死在 256 轮硬顶。传哨兵值 `MAIN_ROUNDS_CAP_UNBOUNDED` 后：`config.run.maxRounds`
