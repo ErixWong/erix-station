@@ -9,6 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSubagentSession, heartbeat, InternalError, SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN } from '../src/internal.js';
+import { getSession } from '../src/sessions.js';
 import { seedClaimable } from './fake-internal-pool.js';
 
 const USER = '11111111-1111-4111-8111-111111111111';
@@ -210,6 +211,52 @@ class Pool {
       };
       this.transcript.push(row);
       return { rows: [{ id: this.transcript.length }], rowCount: 1 };
+    }
+    // ⑭ issue #1300 N11：只跑「子会话可读」那一条读链（`sessions.js#getSession`）时需要的读面。
+    // 只为这一条用例开（`sessionReadMode`），其余用例仍走「未登记即抛」——那个抛错是本事，不能改成兵底。
+    if (this.sessionReadMode === true) {
+      if (q.includes('FROM chat_sessions s') && q.includes('WHERE s.id = $1')) {
+        // fetchSession：子会话行（kind/父指针/状态）
+        const child = this.childRows.get(params[0]);
+        if (!child) return { rows: [] };
+        return {
+          rows: [{
+            id: params[0], user_id: child.user_id ?? USER, project_id: 'p1', cwd: '~/projects/demo',
+            title: '', title_source: 'auto', bound_model_name: this.childModel ?? null,
+            status: 'active', last_seq: this.lastSeq, origin: 'human',
+            kind: child.kind ?? 'subagent', parent_session_id: child.parent_session_id ?? PARENT_SESSION,
+            parent_run_id: child.parent_run_id ?? PARENT_RUN, message_count: this.insertedMessages.length,
+          }],
+        };
+      }
+      if (q.includes('FROM messages WHERE')) {
+        // 锚点两条（带分页的那条 + userAnchors）：把手上的锚点行整形状回出去
+        const limit = q.includes('ORDER BY seq DESC') ? Number(params[1]) : Infinity;
+        const rows = this.insertedMessages
+          .filter((m) => m.session_id === params[0])
+          .sort((a, b) => (q.includes('ORDER BY seq DESC') ? b.seq - a.seq : a.seq - b.seq))
+          .slice(0, limit === Infinity ? undefined : limit)
+          .map((m) => ({
+            id: m.id, run_id: m.run_id, seq: m.seq, role: m.role, content: null, synthetic: false,
+            attachments: m.attachments, cancelled_at: null, created_at: m.created_at,
+            anchor_text: m.content,
+          }));
+        return { rows };
+      }
+      if (q.includes('FROM transcript_rounds WHERE transcript_key = $1')) {
+        const rows = this.transcript
+          .filter((t) => t.transcript_key === params[0])
+          .map((t) => ({ run_id: null, round: t.round, dedup_key: t.dedup_key, record: t.record, created_at: new Date() }));
+        return { rows };
+      }
+      if (q.includes('FROM runs WHERE session_id = $1 AND status IN')) {
+        const rows = this.insertedRuns
+          .filter((r) => r.session_id === params[0] && (r.status ?? 'running') === 'running')
+          .map((r) => ({ id: r.id, status: r.status ?? 'running' }));
+        return { rows };
+      }
+      // 其余都是诊断/事件类的旁路读（run_events 等）：空集就是它们的合法答案。
+      return { rows: [] };
     }
     throw new Error(`假池未登记的语句：${sql.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
   }
@@ -743,4 +790,26 @@ test('N10 新模式也把 runs.model 写进 INSERT（与 claim 同源的那段�
     'model 在 INSERT 的列里（子不走 tryClaim，没有别的写入点）');
   assert.match(runSql, /FROM fde_llm_bindings b/, '取法与 claim 同源（fdeActiveBindingModelNameSql，不另写一份）');
   assert.equal(pool.insertedRuns[0].model, pool.childModel);
+});
+
+test('N11 新模式：子在 running 时，getSession 读得到 task 那条用户消息（public 面）', async () => {
+  const pool = basePool();
+  pool.sessionReadMode = true; // 只放开这一条读链需要的语句（其余用例仍「未登记即抛」）
+  const res = await callTask(pool);
+
+  const view = await getSession(pool, { userId: USER, sessionId: CHILD_UUID });
+  assert.equal(view.session.id, CHILD_UUID, '夹具前提：读到的是子会话');
+  assert.equal(view.session.kind, 'subagent', '判别式仍在（列表默认 kind=main 不受影响）');
+  assert.equal(view.session.parent_run_id, PARENT_RUN);
+  assert.equal(view.messages.length, 1, '派生后子会话不再是一张空会话');
+  assert.equal(view.messages[0].role, 'user');
+  assert.equal(view.messages[0].content, TASK,
+    '正文来自 transcript 输入行的投影（契约④：锚点行 content 恒空，不读 messages.content 兜底）');
+  assert.equal(view.messages[0].run_id, res.run_id, '消息挂到子 run 上');
+  // 旧模式对照：不写 task ⇒ 读出来仍是空的（这正是 #1300 要修的那一格）
+  const legacyPool = basePool();
+  legacyPool.sessionReadMode = true;
+  await call(legacyPool);
+  const legacyView = await getSession(legacyPool, { userId: USER, sessionId: CHILD_UUID });
+  assert.equal(legacyView.messages.length, 0, '旧模式（无 task）不写消息：读侧形状不变');
 });
