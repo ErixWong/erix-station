@@ -300,9 +300,31 @@
 //        `recall_read` 的 `evidenceRef` schema 补 `required`）与 **MCP 只做宿主工具源**（上游 #1211，
 //        全在 `bin/`，`src/` 不知道 MCP），都不在 reason 值域 / 可重试码面上。
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
+//   · 0.39.2 → **0.40.0**（工单 feat-261226-10 / issue #1306）抬号时的复核现场（本 worktree 现跑；
+//     对照面 = `npm pack` 解包的 0.39.2 发布包 `/tmp/ea040chk/package`，并先验装着的
+//     `node_modules/erix-agent/src` 对 0.40.0 发布包（tarball `shasum` =
+//     `4d7fded7d67543c3181c3d4a809bf9a7d5087c95`）的 `diff -rq` **无输出**）：
+//     ① `src/loop/termination.js` 的 diff **只有一处纯加法**（`buildRunResult` 里
+//        `...(ctx.extensionState === undefined ? {} : { extensionCount, maxExtensions })`，上游 #1219，
+//        只在 reflection 生效时出现，`termination` / `rounds` / `usage` / `verification` 一字未动）
+//        ⇒ 两版 reason 字面值集合（`grep -oE … | sort -u`）**逐字相同**；
+//     ② `src/loop/orchestrator.js` 本版 differ（扩轮额度派生 + 终局两个新键的装配），但 typedef 现取仍是
+//        **同九值同序**（`end_turn,no_tool,stall,max_rounds_cap,judge_done,continuation_exhausted,
+//        final_guard_unverified,aborted,failed`），`? "failed" : "persistence_failed"` 定值三元、
+//        `const reason = signal?.aborted` 与 `operation: persistenceFailure.operation` 三句现读仍在；
+//        `src/loop/orchestrator.d.ts` 本版 `diff -q` **rc=0**（reason 联合仍是同九值）；
+//     ③ `src/providers/` 三件（`errors.js` / `payload.js` / `timeout.js`）对 0.39.2 `diff -q` **均 rc=0**
+//        ⇒ `RETRYABLE_CODES` 仍四码 `timeout` / `rate_limited` / `server` / `disconnect`；
+//     ④ `diff -rq <0.39.2 发布包>/src <装着的 0.40.0>/src` = **6 differ + 0 新增 + 0 删除**
+//        （`loop/orchestrator.js`、`loop/termination.js`、`reflection/governor.{js,d.ts}`、
+//        `tools/delegation/tool.{js,d.ts}`）—— 改动全在**扩轮额度由 cap 派生**（上游 #1219：缺省
+//        `maxExtensions = max(1, ceil((maxRoundsCap - maxRounds) / extensionStep))`，缺省 cap
+//        `max(maxRounds, 256)`；nearLimit 不再提前终局）与**子 run 预算提示词**（上游 #1230）上，
+//        不在 reason 值域 / 可重试码面上。
+//     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.39.2';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.40.0';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。

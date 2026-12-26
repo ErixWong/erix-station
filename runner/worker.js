@@ -37,7 +37,7 @@ import { MSG, createReqIdGenerator, sendIpc, lastSendError } from './lib/ipc.js'
 import { createModelConfigProvider } from './lib/model-config.js';
 import {
   parseMaxRounds, isDelegateEnabled, parseDelegateMax,
-  parseDelegateChildTimeoutMs,
+  parseDelegateChildTimeoutMs, MAIN_ROUNDS_CAP_UNBOUNDED,
 } from './lib/config.js';
 import { createStationDelegation } from './lib/delegation.js';
 import { resolveRunModel, resolveModelMetadata } from './lib/llm-models.js';
@@ -1699,6 +1699,14 @@ async function startRun(msg) {
           //   所以给可读语言名（`English` / `中文`），同上一条：没设 locale ⇒ 键不存在，反射层行为逐字节不变。
           reflection: {
             enabled: true, roundJudge: true, judgeDoneAdvisory: true,
+            // issue #1306：**对话型主 run 不设轮数硬顶**。erix-agent 0.40.0 起扩轮额度是**派生值**：
+            //   `maxExtensions = max(1, ceil((maxRoundsCap - maxRounds) / extensionStep))`，
+            //   而 `maxRoundsCap` 不传时引擎缺省是 `max(maxRounds, 256)` ⇒ 不传下面这一行就等于把主 run
+            //   钉死在 256 轮硬顶。传哨兵值 `MAIN_ROUNDS_CAP_UNBOUNDED` 后：`config.run.maxRounds`
+            //   （env `ERIX_MAX_ROUNDS`）只是**起始预算**，**扩不扩轮、扩到哪由 round judge 自主决定**，
+            //   真正的收尾条件是「模型自己 end_turn」与「用户随时 abort」——对话型主 run 本就该由这两者收尾。
+            // ⚠ 只改主 run：子 run 的硬闸仍是 delegation 的时间预算（issue #1280），不跟着动。
+            maxRoundsCap: MAIN_ROUNDS_CAP_UNBOUNDED,
             ...(LOCALE_KNOBS.judgeOutputLanguage !== undefined ? { judgeOutputLanguage: LOCALE_KNOBS.judgeOutputLanguage } : {}),
             // issue #1177 片 B：引擎 judge 提示词 5 段（`{system?,intro?,instruction?,direction?,appendix?}`）。
             //   只有非空对象（engineJudgePrompt 来自 runStart.engine_prompts.judge）才写这个键；无值 ⇒ 键不出现

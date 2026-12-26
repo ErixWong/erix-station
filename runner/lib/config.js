@@ -20,6 +20,23 @@ export function parseMaxRounds(raw, { defaultValue = 16, min = 1, max = 200 } = 
   return parseIntEnv(raw, defaultValue, { min, max });
 }
 
+/**
+ * 对话型主 run 的轮数硬顶（哨兵值）——**主 run 不设轮数硬顶**（issue #1306）。
+ *
+ * 与 `runner/lib/delegation.js:44` 的 `CHILD_ROUNDS_UNBOUNDED = 100_000` **同口径**：
+ * 引擎要求正的安全整数、没有「无限」语义（`orchestrator.js:2265-2267`：非
+ * `Number.isSafeInteger && > 0` 即回落缺省），故给一个足够大的哨兵值。
+ *
+ * 为什么必须显式传：erix-agent **0.40.0** 起扩轮额度是**派生值**
+ * `maxExtensions = max(1, ceil((maxRoundsCap - maxRounds) / extensionStep))`（`orchestrator.js:2273-2279`），
+ * 而 `maxRoundsCap` 不传时缺省是 `max(maxRounds, 256)` ⇒ 不传就等于把主 run 钉死在 **256 轮**硬顶。
+ * 传本值后派生额度足够大，judge 想扩轮就能一直扩，不再有 256 轮的硬顶；
+ * 停止条件回到对话本身（模型 `end_turn` / 用户随时 abort）。
+ *
+ * ⚠ 只影响主 run：子 run 的口径在 delegation（时间闸是唯一硬闸，issue #1280），不动。
+ */
+export const MAIN_ROUNDS_CAP_UNBOUNDED = 100_000;
+
 // ---------------------------------------------------------------------------
 // delegation（子 run）的四个 env（issue delegation P1，2026-11-08）
 //
