@@ -1,0 +1,415 @@
+// issue #1302 T6：停父会话必须**级联停子**（portal 侧），agentd 离线时也要收敛。
+//
+// M1 之后的事实（判据的前提）：子 run 是子会话（`chat_sessions.kind='subagent'` +
+// `parent_session_id`）上的一行普通 `runs`，执行体在 **agentd 另起的另一个 worker 进程**里。
+// agentd 活着时它会级联 abort 前台子（`cascadeAbortForegroundChildren`）；**agentd 离线**
+// （容器死 / 断链）时没人管子行，而旧 `stopSession` 只按 `session_id = 父会话` 查活跃 run ⇒
+//   ① 父 run 已结束、子还在跑（父空闲）⇒ 停父 409 `no_active_run`，子永远挂 `running`；
+//   ② 父 run 还在跑 ⇒ 只停父自己那一条，子留 `running` 等一个不会来的 worker。
+//
+// 隔离口径（docs/testing.md §2.1）：内存 fake pool 按 SQL 谓词真仿真（租约事实、状态集合、
+// 会话 status='active' 过滤、run_events 三条唯一性都照 DDL 行为）。判据的支点是**谓词**：
+// 产品把守卫删掉 ⇒ 仿真跟着变 ⇒ 断言红，而不是红在「fake 不认这条 SQL」。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { stopSession, archiveSession, SessionError } from '../src/sessions.js';
+
+const UID = '00000000-0000-4000-8000-0000000000a1';
+const PARENT = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+const CHILD = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
+const CHILD2 = 'cccccccc-3333-4333-8333-cccccccccccc';
+const CID = 'c0000000-0000-4000-8000-0000000000c1';
+
+class CascadePool {
+  /**
+   * @param {object} o
+   *   - parentRun: 父会话上的 run（可空 = 父空闲）
+   *   - children: [{sessionId, runId, status, lease:'live'|'expired'|'none', queueStatus, sessionStatus, kind}]
+   */
+  constructor({ parentRun = null, children = [] } = {}) {
+    const now = new Date('2026-12-26T00:00:00Z');
+    this.sessions = new Map([[PARENT, {
+      id: PARENT, user_id: UID, project_id: null, cwd: '~/projects/a', title: '父', title_source: 'manual',
+      model: null, status: 'active', kind: 'main', parent_session_id: null, last_seq: 10,
+      created_at: now, updated_at: now,
+    }]]);
+    this.runs = [];
+    this.queue = [];
+    this.messages = [];
+    this.events = [];
+    this.commits = 0;
+    this.sqlJournal = [];
+    if (parentRun) this.#addRun(PARENT, parentRun);
+    for (const c of children) {
+      this.sessions.set(c.sessionId, {
+        id: c.sessionId, user_id: UID, project_id: null, cwd: '~/projects/a', title: '子', title_source: 'auto',
+        model: null, status: c.sessionStatus ?? 'active', kind: c.kind ?? 'subagent',
+        parent_session_id: c.parentSessionId ?? PARENT, last_seq: 3, created_at: now, updated_at: now,
+      });
+      if (c.runId) this.#addRun(c.sessionId, { ...c, id: c.runId });
+    }
+  }
+
+  #addRun(sessionId, r) {
+    this.runs.push({
+      id: r.id, session_id: sessionId, status: r.status, termination: r.termination ?? null, error: null,
+      usage: null, rounds: 0, cancel_requested_at: null, queued_at: new Date('2026-12-26T00:00:00Z'),
+      started_at: r.status === 'queued' ? null : new Date(), ended_at: r.status === 'finished' ? new Date() : null,
+    });
+    const lease = r.lease ?? 'none';
+    this.queue.push({
+      run_id: r.id, container_id: CID, owner_container_id: lease === 'none' ? null : CID,
+      claim_token: lease === 'none' ? null : 'tok', status: r.queueStatus ?? (lease === 'none' ? 'pending' : 'claimed'),
+      attempts: r.attempts ?? (lease === 'none' ? 0 : 1), max_attempts: r.maxAttempts ?? 1,
+      lease_until: lease === 'live' ? new Date(Date.now() + 60_000)
+        : lease === 'expired' ? new Date(Date.now() - 60_000) : null,
+      created_at: new Date(), claimed_at: lease === 'none' ? null : new Date(),
+    });
+    this.messages.push({ id: `m-${r.id}`, run_id: r.id, session_id: sessionId, role: 'user', content: '', cancelled_at: null });
+  }
+
+  run(id) { return this.runs.find((r) => r.id === id); }
+  queueFor(id) { return this.queue.find((q) => q.run_id === id); }
+  session(id) { return this.sessions.get(id); }
+  eventsOf(runId, type = 'run_end') { return this.events.filter((e) => e.run_id === runId && e.type === type); }
+
+  /** `q.status='claimed'` 且租约有效 = 「有活着的执行体会来报终态」（与产品 SQL 同一句话）。 */
+  claimedLive(runId) {
+    return this.queue.some((q) => q.run_id === runId && q.status === 'claimed'
+      && q.lease_until != null && new Date(q.lease_until).getTime() > Date.now());
+  }
+
+  async query(sql, params = []) {
+    const s = sql.replace(/\s+/g, ' ');
+    this.sqlJournal.push(s);
+    if (/^\s*BEGIN/i.test(s)) return { rows: [] };
+    if (/^\s*COMMIT/i.test(s)) { this.commits += 1; return { rows: [] }; }
+    if (/^\s*ROLLBACK/i.test(s)) return { rows: [] };
+
+    // ---- #1302 级联：子会话读（只认 status='active' 的子；深度 1，按谓词真过滤）----
+    if (s.includes('#1302 cascade children')) {
+      const kids = [...this.sessions.values()]
+        .filter((x) => x.parent_session_id === params[0] && x.status === 'active')
+        .map((x) => ({ id: x.id }));
+      return { rows: kids, rowCount: kids.length };
+    }
+
+    // ---- #1302 级联第 1 步：无活租约的活跃子 run ⇒ 直接终态（detail 按先态分两种真话）----
+    if (s.includes('#1302 cascade terminal')) {
+      const ids = params[0];
+      const hit = this.runs.filter((r) => ids.includes(r.session_id)
+        && ['queued', 'running'].includes(r.status) && !this.claimedLive(r.id));
+      return { rows: hit.map((r) => {
+        const previous_status = r.status;
+        r.status = 'finished';
+        r.termination = { reason: 'aborted', detail: previous_status === 'queued' ? 'cancelled_before_start' : 'cancelled_no_live_worker' };
+        r.cancel_requested_at = r.cancel_requested_at ?? new Date();
+        r.ended_at = new Date();
+        return { id: r.id, session_id: r.session_id, previous_status };
+      }), rowCount: hit.length };
+    }
+
+    // ---- #1302 级联第 2 步：有活租约（含「已领走但仍 queued」）⇒ cancelling ----
+    if (s.includes('#1302 cascade cancelling')) {
+      const ids = params[0];
+      const hit = this.runs.filter((r) => ids.includes(r.session_id)
+        && (r.status === 'running' || (r.status === 'queued' && this.claimedLive(r.id))));
+      return { rows: hit.map((r) => {
+        r.status = 'cancelling';
+        r.cancel_requested_at = r.cancel_requested_at ?? new Date();
+        return { id: r.id, session_id: r.session_id };
+      }), rowCount: hit.length };
+    }
+
+    // ---- #1302 级联幂等重放读：已在 cancelling 的子（只报不改）----
+    if (s.includes('#1302 cascade replay')) {
+      const ids = params[0];
+      return { rows: this.runs.filter((r) => ids.includes(r.session_id) && r.status === 'cancelling')
+        .map((r) => ({ id: r.id, session_id: r.session_id })), rowCount: 0 };
+    }
+
+    // ---- #1302 归档子守卫 ----
+    if (s.includes('#1302 archive child guard')) {
+      const kids = [...this.sessions.values()]
+        .filter((x) => x.parent_session_id === params[0] && x.status === 'active').map((x) => x.id);
+      const n = this.runs.filter((r) => kids.includes(r.session_id)
+        && ['queued', 'running', 'cancelling'].includes(r.status)).length;
+      return { rows: [{ active_children: n }], rowCount: 1 };
+    }
+
+    // ---- 父会话自己的两步（SQL 与 #277 时代一字未动，本文件照旧谓词仿真）----
+    if (s.includes('UPDATE runs') && s.includes("SET status = 'finished'") && s.includes("AND status = 'queued'")) {
+      const hit = this.runs.filter((r) => r.session_id === params[0] && r.status === 'queued'
+        && !this.claimedLive(r.id));
+      return { rows: hit.map((r) => {
+        r.status = 'finished';
+        r.termination = { reason: 'aborted', detail: 'cancelled_before_start' };
+        r.cancel_requested_at = r.cancel_requested_at ?? new Date();
+        r.ended_at = new Date();
+        return { id: r.id };
+      }), rowCount: hit.length };
+    }
+    if (s.includes('UPDATE runs') && s.includes("SET status = 'cancelling'") && s.includes('session_id = $1')) {
+      const hit = this.runs.filter((r) => r.session_id === params[0]
+        && (r.status === 'running' || (r.status === 'queued' && this.claimedLive(r.id))));
+      return { rows: hit.map((r) => {
+        r.status = 'cancelling';
+        r.cancel_requested_at = r.cancel_requested_at ?? new Date();
+        return { id: r.id };
+      }), rowCount: hit.length };
+    }
+    if (s.includes('FROM runs') && s.includes("status = 'cancelling'") && s.includes('cancelled_before_start')) {
+      const hit = this.runs.filter((r) => r.session_id === params[0]
+        && (r.status === 'cancelling' || (r.status === 'finished' && r.termination?.detail === 'cancelled_before_start')))
+        .slice(0, 1);
+      return { rows: hit.map((r) => ({ id: r.id, status: r.status })), rowCount: hit.length };
+    }
+
+    // ---- 归档：本会话活跃 run 检查 ----
+    if (s.includes('SELECT 1 FROM runs WHERE session_id = $1 AND status IN')) {
+      const hit = this.runs.filter((r) => r.session_id === params[0]
+        && ['queued', 'running', 'cancelling'].includes(r.status)).slice(0, 1);
+      return { rows: hit.length ? [{ '?column?': 1 }] : [], rowCount: hit.length };
+    }
+
+    // ---- 出队 ----
+    if (s.includes('UPDATE run_queue') && s.includes("SET status = 'cancelled'")) {
+      const q = this.queueFor(params[0]);
+      if (!q) return { rows: [], rowCount: 0 };
+      Object.assign(q, { status: 'cancelled', claim_token: null, owner_container_id: null, lease_until: null, claimed_at: null });
+      return { rows: [{ attempts: q.attempts }], rowCount: 1 };
+    }
+
+    // ---- #346 未开始就停止 ⇒ 用户消息打删除标记（谓词逐项从 SQL 里读）----
+    if (s.includes('UPDATE messages SET cancelled_at')) {
+      const onlyUser = s.includes("role = 'user'");
+      const onceOnly = s.includes('cancelled_at IS NULL');
+      let n = 0;
+      for (const m of this.messages) {
+        if (m.run_id !== params[0]) continue;
+        if (onlyUser && m.role !== 'user') continue;
+        if (onceOnly && m.cancelled_at != null) continue;
+        m.cancelled_at = new Date();
+        n += 1;
+      }
+      return { rows: [], rowCount: n };
+    }
+
+    // ---- 合成 run_end：照 DDL 三条唯一性真仿真（幂等键 / 一 run 一条 run_end / (session,seq) 唯一）----
+    if (s.includes('INSERT INTO run_events')) {
+      const [run_id, session_id, seq, client_event_id, payloadJson] = params;
+      if (this.events.some((e) => e.run_id === run_id && e.client_event_id === client_event_id)) {
+        if (!/ON CONFLICT \(run_id, client_event_id\) DO NOTHING/i.test(s)) throw new Error('duplicate run_events client_event_id');
+        return { rows: [], rowCount: 0 };
+      }
+      if (this.events.some((e) => e.run_id === run_id && e.type === 'run_end')) {
+        throw new Error('duplicate key "run_events_run_end_key"（同一 run 第二条 run_end）');
+      }
+      if (this.events.some((e) => e.session_id === session_id && e.seq === seq)) {
+        throw new Error('duplicate key "run_events_session_id_seq_key"（seq 分配串了会话？）');
+      }
+      this.events.push({ run_id, session_id, seq, client_event_id, type: 'run_end', payload: JSON.parse(payloadJson) });
+      return { rows: [{}], rowCount: 1 };
+    }
+
+    // ---- allocSeq：`UPDATE chat_sessions SET last_seq = last_seq + 1 … WHERE id = $1` ----
+    if (s.includes('UPDATE chat_sessions SET last_seq')) {
+      const sess = this.sessions.get(params[0]);
+      if (!sess) throw new Error(`allocSeq 给不存在的会话分配 seq: ${params[0]}`);
+      sess.last_seq += 1;
+      return { rows: [{ last_seq: sess.last_seq }], rowCount: 1 };
+    }
+
+    if (s.includes('UPDATE chat_sessions SET status')) {
+      const sess = this.sessions.get(params[0]);
+      if (sess) sess.status = 'archived';
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes('FROM chat_sessions s')) {
+      const sess = this.sessions.get(params[0]);
+      const ok = sess && sess.user_id === UID && sess.status === 'active';
+      return { rows: ok ? [{ ...sess }] : [], rowCount: ok ? 1 : 0 };
+    }
+    if (s.includes('UPDATE session_coach')) return { rows: [], rowCount: 0 };
+
+    throw new Error(`CascadePool：未预期的 SQL\n${sql}`);
+  }
+
+  async connect() { return { query: (sql, params) => this.query(sql, params), release() {} }; }
+}
+
+const stop = (pool, sessionId = PARENT) => stopSession(pool, { userId: UID, sessionId, notify: (sid, events) => (pool.notified ??= []).push([sid, events]) });
+
+test('T6.1/T6.2 主判据：父空闲（父 run 已结束）+ 子 running 且租约已过期（agentd 离线）⇒ 停父收敛子行为终态', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-running', status: 'running', lease: 'expired' }],
+  });
+
+  const out = await stop(pool);
+
+  // ① 不再是 409：响应 200 形状，父会话自己那一条是 `null`（父确实没有活跃 run）
+  assert.equal(out.run, null, '父会话自己无可停的 run ⇒ run=null（旧实现在这里抛 409 no_active_run）');
+  assert.deepEqual(out.cascaded, [{ id: 'child-running', session_id: CHILD, status: 'finished' }]);
+
+  // ② 子行进入终态，且 termination 说的是真话（已开始执行 ⇒ 不说 cancelled_before_start）
+  const child = pool.run('child-running');
+  assert.equal(child.status, 'finished', 'agentd 离线时子行不得留在 running');
+  assert.equal(child.termination.reason, 'aborted');
+  assert.equal(child.termination.detail, 'cancelled_no_live_worker');
+  assert.ok(child.cancel_requested_at && child.ended_at, 'cancel_requested_at / ended_at 都要写（终态与停止标记）');
+
+  // ③ 出队 + 队列租约字段清干净（同 release/reaper 的 cancelled 口径）
+  assert.equal(pool.queueFor('child-running').status, 'cancelled');
+  assert.equal(pool.queueFor('child-running').lease_until, null);
+
+  // ④ 合成 run_end 落在**子会话**的事件流里，seq 由子会话分配（不是拿父会话 id 分配）
+  const end = pool.eventsOf('child-running');
+  assert.equal(end.length, 1, 'portal 是这条终态的唯一产出者 ⇒ 必须同事务合成 run_end');
+  assert.equal(end[0].session_id, CHILD, '事件必须挂在子会话上');
+  assert.equal(end[0].client_event_id, 'child-running:final:run_end');
+  assert.equal(end[0].payload.termination.detail, 'cancelled_no_live_worker');
+  assert.equal(pool.session(CHILD).last_seq, Number(end[0].seq), 'seq 来自子会话的 last_seq 轴');
+
+  // ⑤ SSE：通知推给**子会话**（T6.5 的第一半；http 层的 run_end 分组同源）
+  assert.deepEqual((pool.notified ?? []).map(([sid]) => sid), [CHILD], '级联终态必须推给被终态化的那个会话');
+  assert.equal(pool.notified[0][1][0].run_id, 'child-running');
+
+  // ⑥ 同一事务：终态/事件都在 BEGIN…COMMIT 之间
+  assert.equal(pool.commits, 1, '一次停止一个事务');
+});
+
+test('T6.2 有活租约（agentd 在线）⇒ 子进 cancelling，终态留给 worker，不在 portal 合成 run_end', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-running', status: 'running', lease: 'live' },
+    children: [{ sessionId: CHILD, runId: 'child-live', status: 'running', lease: 'live' }],
+  });
+
+  const out = await stop(pool);
+
+  assert.equal(out.run.id, 'parent-running');
+  assert.equal(out.run.status, 'cancelling', '父仍走既有两步（本单不动父口径）');
+  assert.deepEqual(out.cascaded, [{ id: 'child-live', session_id: CHILD, status: 'cancelling' }]);
+  assert.equal(pool.run('child-live').status, 'cancelling');
+  assert.equal(pool.eventsOf('child-live').length, 0, 'cancelling 不是终态 ⇒ 不许抢 worker 的 run_end');
+  assert.equal(pool.queueFor('child-live').status, 'claimed', 'cancelling 分支不清租约（否则 worker 写终态被 fencing 拒）');
+});
+
+test('T6.1 子 queued 且未被领走 ⇒ 直接终态 cancelled_before_start + 输入打删除标记（#346 同口径）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-running', status: 'running', lease: 'live' },
+    children: [{ sessionId: CHILD, runId: 'child-queued', status: 'queued', lease: 'none', queueStatus: 'pending' }],
+  });
+
+  const out = await stop(pool);
+  assert.deepEqual(out.cascaded, [{ id: 'child-queued', session_id: CHILD, status: 'finished' }]);
+  assert.equal(pool.run('child-queued').termination.detail, 'cancelled_before_start', '从未开始要说「未开始」');
+  assert.ok(pool.messages.find((m) => m.run_id === 'child-queued').cancelled_at, '从未执行的输入打删除标记');
+  assert.equal(pool.eventsOf('child-queued')[0].payload.attempt, 0, 'attempt 取队列行的 attempts（未领走 = 0）');
+});
+
+test('T6.1 已领走但还 queued（租约有效）⇒ 落 cancelling，不得直接终态（与父的 #277-A2 同一守卫）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-idle', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-claimed', status: 'queued', lease: 'live' }],
+  });
+
+  const out = await stop(pool);
+  assert.deepEqual(out.cascaded, [{ id: 'child-claimed', session_id: CHILD, status: 'cancelling' }]);
+  assert.equal(pool.run('child-claimed').status, 'cancelling');
+  assert.equal(pool.run('child-claimed').termination, null, '直接终态会写下说谎的 detail 并丢 usage（A2 三条理由）');
+});
+
+test('T6.2 幂等：第二次停父 ⇒ 200、子仍在 cascaded 里、零新副作用（不再 409、不重复终态）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-running', status: 'running', lease: 'live' },
+    children: [{ sessionId: CHILD, runId: 'child-live', status: 'running', lease: 'live' }],
+  });
+  await stop(pool);
+  const seqBefore = pool.session(CHILD).last_seq;
+
+  const second = await stop(pool);
+  assert.equal(second.run.status, 'cancelling', '父侧幂等（重放读）不变');
+  assert.deepEqual(second.cascaded, [{ id: 'child-live', session_id: CHILD, status: 'cancelling' }],
+    '子已在 cancelling 也要报出来：否则「父已终态 + 子无可写」会被当成 409 no_active_run');
+  assert.equal(pool.eventsOf('child-live').length, 0);
+  assert.equal(pool.session(CHILD).last_seq, seqBefore, '重放不消费 seq');
+});
+
+test('T6.1 什么都没停到（父空闲且无活跃子）⇒ 409 no_active_run 语义不变', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } }],
+  });
+  await assert.rejects(stop(pool), (e) => e instanceof SessionError && e.httpStatus === 409 && e.code === 'no_active_run');
+});
+
+test('T6.1 多子同时活跃 ⇒ 每一个都被处置，run_end 各自落在自己的会话流里', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-idle', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [
+      { sessionId: CHILD, runId: 'child-a', status: 'running', lease: 'expired' },
+      { sessionId: CHILD2, runId: 'child-b', status: 'running', lease: 'live' },
+    ],
+  });
+
+  const out = await stop(pool);
+  assert.deepEqual(out.cascaded.map((c) => [c.id, c.status]).sort(), [['child-a', 'finished'], ['child-b', 'cancelling']]);
+  assert.equal(pool.eventsOf('child-a').length, 1);
+  assert.equal(pool.eventsOf('child-b').length, 0);
+  const notified = (pool.notified ?? []).map(([sid, ev]) => [sid, ev.map((e) => e.run_id)]);
+  assert.deepEqual(notified, [[CHILD, ['child-a']]], '每个被终态化的会话各推一条，且不得把别会话的 run 混进去');
+});
+
+test('T6.1 边界：已归档的子会话不被这次停止改写（只认 status=active 的子）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-idle', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-archived', status: 'running', lease: 'expired', sessionStatus: 'archived' }],
+  });
+  await assert.rejects(stop(pool), (e) => e.code === 'no_active_run',
+    '归档子会话的 run 归 reaper 管，级联不越界');
+  assert.equal(pool.run('child-archived').status, 'running');
+});
+
+test('T6.3 直接对子会话调停止：能停子会话自己的 run（读侧只读闸不挡控制面）', async () => {
+  const pool = new CascadePool({
+    children: [{ sessionId: CHILD, runId: 'child-live', status: 'running', lease: 'live' }],
+  });
+  // 父会话在本次调用里根本不出现：调用方拿的是子会话 id
+  pool.sessions.delete(PARENT);
+
+  const out = await stop(pool, CHILD);
+  assert.equal(out.run.id, 'child-live');
+  assert.equal(out.run.status, 'cancelling');
+  assert.deepEqual(out.cascaded, [], '子会话没有子会话 ⇒ 级联为空数组（不是 undefined）');
+  assert.equal(pool.run('child-live').status, 'cancelling');
+});
+
+test('T6.4 归档：父空闲但子活跃 ⇒ 409 child_run_in_progress（retryable:false），停完才归得动', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-live', status: 'running', lease: 'expired' }],
+  });
+
+  await assert.rejects(
+    archiveSession(pool, { userId: UID, sessionId: PARENT }),
+    (e) => e instanceof SessionError && e.httpStatus === 409 && e.code === 'child_run_in_progress'
+      && e.details.active_children === 1 && e.details.retryable === false,
+  );
+  assert.equal(pool.session(PARENT).status, 'active', '被挡住时不得留下半归档状态');
+
+  // 先停后归档：级联把子收敛成终态 ⇒ 守卫放行
+  await stop(pool);
+  assert.deepEqual(await archiveSession(pool, { userId: UID, sessionId: PARENT }), { archived: true });
+  assert.equal(pool.session(PARENT).status, 'archived');
+});
+
+test('T6.4 反例：本会话自己的活跃 run 仍是 run_in_progress（新守卫不得抢它的位）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-running', status: 'running', lease: 'live' },
+    children: [{ sessionId: CHILD, runId: 'child-live', status: 'running', lease: 'expired' }],
+  });
+  await assert.rejects(
+    archiveSession(pool, { userId: UID, sessionId: PARENT }),
+    (e) => e.code === 'run_in_progress', '父自己的 run 优先报既有码（前端已有文案）');
+});

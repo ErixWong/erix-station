@@ -193,6 +193,11 @@ class ActivityPool {
     // 与「归档不许动活动位」判据无关，零行更新即可（真库无 coach 行时同样 0 行），不影响活动位断言。
     if (s.includes('UPDATE session_coach')) return { rows: [], rowCount: 0 };
 
+    // issue #1302 T6.4：归档前的「活跃子」守卫读。本文件只有一个无子的会话 ⇒ 返回 0，
+    // 归档照旧发生（不拿它当「反例面」的新判据）。
+    if (s.includes('#1302 archive child guard')) return { rows: [{ active_children: 0 }], rowCount: 1 };
+    if (s.includes('#1302 cascade')) return { rows: [], rowCount: 0 };
+
     throw new Error(`ActivityPool：未预期的 SQL\n${s}`);
   }
 }

@@ -205,6 +205,10 @@ function recordingSessionPool() {
       if (s.startsWith('INSERT INTO run_events')) return { rows: [] };
       if (s.startsWith('UPDATE chat_sessions SET status')) return { rows: [] }; // archived
       if (s.startsWith('UPDATE session_coach')) return { rows: [] };
+      // issue #1302：本文件的会话没有子会话（判据是「关教练那条 SQL 在哪个事务里」）：
+      // 级联停子读与归档子守卫都返回空 ⇒ 两段新逻辑对本文件是 no-op。
+      if (s.includes('#1302 cascade')) return { rows: [], rowCount: 0 };
+      if (s.includes('#1302 archive child guard')) return { rows: [{ active_children: 0 }], rowCount: 1 };
       throw new Error(`unexpected SQL: ${sql}`);
     },
     release() {},
