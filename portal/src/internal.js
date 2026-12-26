@@ -2701,7 +2701,9 @@ export async function reapExpiredRuns(pool) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const runRow = await client.query(`SELECT id, session_id, status FROM runs WHERE id = $1 FOR UPDATE`, [runId]);
+      // issue #1302 T7：多取一个 `trigger_kind`（**同一行、同一锁、不 JOIN**）：子的终态要能说真话
+      // （见下面分支 ② 的子口径）。不加 JOIN 是为了不动 reaper 的锁序（runs → run_queue → sessions）。
+      const runRow = await client.query(`SELECT id, session_id, status, trigger_kind FROM runs WHERE id = $1 FOR UPDATE`, [runId]);
       const r = runRow.rows?.[0];
       if (!r) {
         await client.query('ROLLBACK');
@@ -2733,14 +2735,33 @@ export async function reapExpiredRuns(pool) {
         committedRunEnd = { session_id: r.session_id, seq: runEndSeq, payload: runEndPayload };
         results.push({ run_id: runId, outcome: 'cancelled', run_status: 'finished' });
       } else if (Number(qrow.attempts) >= Number(qrow.max_attempts)) {
+        // issue #1302 T7.1（子 run 可读性）：子的 `max_attempts` 恒为 1（`createSubagentSession`
+        // 不领 `tryClaim` ⇒ 没有第二次 attempt），所以这里对子永远不是「重试耗尽」，而是
+        // 「唯一那一次 attempt 死了」。两个口径分开：
+        //   · `error.code` **仍是 `max_attempts_exceeded`**——它是对外契约（§6.4 / 前端
+        //     `RUN_RETRYABLE_ERROR_CODES` / 历史数据都读它），不改；
+        //   · `error.message` 对子**补上真实死因**（前缀 `attempts exhausted` 保留，旧子串断言不
+        //     受影响），且 additive 挂 `error.last_reason`；`run_end.payload.last_reason` 自 #292
+        //     起两支都有（父口径一字未动）。子额外有 `error.last_reason` 是因为：界面上的终态
+        //     行读的是 `runs.error`（列表/重试图腾），不拉到 run_events 就能看到「为什么失败」。
+        //   · 父（`trigger_kind <> 'subagent'`）两条 SQL 与载荷**逐字不变**（单测钉住）。
+        const isChildRun = r.trigger_kind === 'subagent';
+        const terminalError = isChildRun
+          ? {
+            code: 'max_attempts_exceeded',
+            message: `attempts exhausted (subagent child run: max_attempts=1, the only attempt died; last_reason=${REAPER_KILL_REASON})`,
+            retryable: false,
+            last_reason: REAPER_KILL_REASON,
+          }
+          : { code: 'max_attempts_exceeded', message: 'attempts exhausted', retryable: false };
         await client.query(`UPDATE run_queue SET status='done', claim_token=NULL, owner_container_id=NULL, lease_until=NULL, claimed_at=NULL WHERE run_id=$1`, [runId]);
         await client.query(
-          `UPDATE runs SET status='failed', error='{"code":"max_attempts_exceeded","message":"attempts exhausted","retryable":false}'::jsonb, ended_at=now() WHERE id=$1`,
-          [runId],
+          `UPDATE runs SET status='failed', error=$2::jsonb, ended_at=now() WHERE id=$1`,
+          [runId, JSON.stringify(terminalError)],
         );
         const runEndSeq = await allocSeq(client, r.session_id);
         let runEndPayload = { termination: null, usage: { input_tokens: 0, output_tokens: 0 }, rounds: 0, attempt: Number(qrow.attempts),
-          error: { code: 'max_attempts_exceeded', message: 'attempts exhausted', retryable: false } };
+          error: terminalError };
         // issue #292：**additive**——`error.code` 仍是 `max_attempts_exceeded`（既有契约不得改，§6.4），
         // 旁边说明「最后这一次是怎么没的」。与 release 路径（§9.11）对齐，但 reaper **不带 `last_silent_ms`**：
         // 没有 IPC 上报就没有那个数（同 attempt_killed 的 `silent_ms` 口径，绝不拿估算冒充）。
@@ -3012,31 +3033,80 @@ async function compensateAbandonedChildRun(pool, { runId, status, log }) {
   // ⚠ 取连接必须在 try 里（评审 cp-2612261730 P2）：池耗尽 / 连接报错都发生在 `connect()` 上，
   //   把它放在 try 外会让承诺的「补偿失败只 warn、409 照回」退化成 500。
   let client = null;
+  // issue #1302 T7.1：提交后才推的 SSE（与 `reapExpiredRuns` 的 `committedRunEnd` 同一机制）。
+  let committedRunEnd = null;
   try {
     client = await pool.connect();
     await client.query('BEGIN');
+    // issue #1302 T7.1：补偿把子直接收进终态，但**不写终态事件** ⇒ 子会话的界面永远挂在
+    // 「运行中」（读侧的 `active_run_id` 看 runs.status，历史回放看 run_events）：行已经死了，
+    // 事件流里却从来没有它的死法。现在同事务合成一条 `run_end`（F3 口径：`allocSeq` +
+    // `client_event_id` 幂等键 + `ON CONFLICT DO NOTHING`，照 reaper / stopSession 的先例），
+    // 并 additive 挂 `last_reason`（开放值，§9.11 无枚举；`error.code='parent_run_not_active'`
+    // 是既有契约，一字不改）。`RETURNING` 多取 session_id：子的 seq 轴在子会话上。
+    const terminalError = {
+      code: 'parent_run_not_active',
+      message: `父 run 在子会话提交后转入 ${status}，子从未被跑起（已补偿为终态）`,
+      retryable: false,
+      last_reason: 'parent_run_not_active',
+    };
+    // D2（评审 cp-2612262214）：**补偿必须能收掉已被级联标成 `cancelling` 的子**。
+    // 交错现场：`createSubagentSession` 建的队列行**生下来就是 `claimed` + 90s 租约**（下面 :3576 那段），
+    // 所以级联停止会把它归到「有活租约」⇒ `cancelling`；随后创建流程的提交后复核才发现父不可派生。
+    // 旧写法只捞 `status='running'` ⇒ 命中 0 行，但它**仍会把队列行改成 `cancelled`**，而：
+    //   · 没有 worker 会启动它（队列行已 `cancelled`，永不再被领）；
+    //   · reaper 的候选只扫 `q.status='claimed' AND q.lease_until < now()`（见 :2691）⇒ 也扫不到；
+    //   · 于是子永远挂在 `cancelling`。这就是「行没人收、事件没人写」的真孤儿。
+    // `cancelling → failed` 在本站状态机里是合法边（`validateTransition`：`internal.js:159-160`），
+    // 而 `termination` 仍是 `aborted/parent_run_not_active_after_child_commit` ⇒ 写法不变，只放宽 WHERE。
     const run = await client.query(
       `UPDATE runs
           SET status = 'failed',
               error = $2::jsonb,
               termination = '{"reason":"aborted","detail":"parent_run_not_active_after_child_commit"}'::jsonb,
               ended_at = now()
-        WHERE id = $1 AND status = 'running'
-        RETURNING id`,
-      [runId, JSON.stringify({
-        code: 'parent_run_not_active',
-        message: `父 run 在子会话提交后转入 ${status}，子从未被跑起（已补偿为终态）`,
-        retryable: false,
-      })],
+        WHERE id = $1 AND status IN ('running', 'cancelling') /* #1302 compensation terminal */
+        RETURNING id, session_id, status AS status_after /* #1302 compensation terminal */`,
+      [runId, JSON.stringify(terminalError)],
     );
-    await client.query(
+    const q = await client.query(
       `UPDATE run_queue
           SET status = 'cancelled', claim_token = NULL, owner_container_id = NULL,
               lease_until = NULL, claimed_at = NULL
-        WHERE run_id = $1`,
+        WHERE run_id = $1 RETURNING attempts /* #1302 compensation dequeue */`,
       [runId],
     );
+    const row = run.rows?.[0];
+    if (row?.session_id) {
+      // `attempt`：子从未被 worker 跑起，但 `createSubagentSession` 的队列行是**已认领**建的
+      // （attempts=1）⇒ 取队列行的真值，不拿 0 冒充「一次都没尝试」。
+      const payload = {
+        termination: { reason: 'aborted', detail: 'parent_run_not_active_after_child_commit' },
+        usage: { input_tokens: 0, output_tokens: 0 },
+        rounds: 0,
+        attempt: Number(q.rows?.[0]?.attempts ?? 1),
+        error: terminalError,
+        last_reason: 'parent_run_not_active',
+      };
+      const seq = await allocSeq(client, row.session_id);
+      await client.query(
+        `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
+         VALUES ($1, $2, $3, $4, 'run_end', $5, now())
+         ON CONFLICT (run_id, client_event_id) DO NOTHING`,
+        [runId, row.session_id, seq, `${runId}:final:run_end`, JSON.stringify(payload)],
+      );
+      committedRunEnd = { sessionId: row.session_id, seq, runId, payload };
+    }
     await client.query('COMMIT');
+    // SSE 在 COMMIT **之后**（同 reaper / stopSession）：先于落库到达会让客户端重取到旧状态。
+    if (committedRunEnd) {
+      try {
+        notifySessionEvents(committedRunEnd.sessionId, [{
+          seq: committedRunEnd.seq, ts: new Date().toISOString(), run_id: committedRunEnd.runId,
+          type: 'run_end', payload: committedRunEnd.payload,
+        }]);
+      } catch { /* 推送失败不影响已落库的终态与事件 */ }
+    }
     return run.rows?.length === 1;
   } catch (err) {
     try {

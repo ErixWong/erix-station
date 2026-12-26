@@ -751,6 +751,20 @@ export const en = {
       // The roster still says live while the parent run already ended (a background child dies with the
       // parent process, so `finishRun` never runs). It means "status unknown" — not failed, not running.
       staleParentEnded: 'Parent run has ended; status unknown',
+      // issue #1302 D1: stop a child from the panel while the parent session is idle
+      // (a legacy child has no child session row ⇒ the button can only say "cannot stop").
+      stop: 'Stop',
+      stopping: 'Stopping…',
+      stopAria: 'Stop sub-task {id}',
+      stopPending: 'Stop requested; waiting for it to settle',
+      stopUnavailable: 'Cannot stop (no child session)',
+      stopNoSession: 'This sub-task has no child session (legacy data), so it cannot be stopped.',
+      // issue #1302 F4: other rows are disabled by the single-flight guard ⇒ the reason must be visible too.
+      stopBusyOther: 'Another sub-task is already being stopped, please wait',
+      stopAriaBlocked: 'Cannot stop sub-task {id}: {reason}',
+      // issue #1302 F1: parent ended but the roster still shows children ⇒ don't report "0 running".
+      toggleStale: 'Toggle sub-task panel ({count} with unknown status)',
+      panelTitleStale: 'Sub-tasks: {count} with unknown status',
     },
   },
   preview: {

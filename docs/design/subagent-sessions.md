@@ -318,3 +318,31 @@ and is written verbatim into `runs.termination` — the same `{reason, detail?}`
 | Delegate responses carry `sessionId`, legacy children carry `null`, no per-item query | `portal/test/delegation.test.js` |
 | A child run writes its transcript to its own session key with its own token, mirrors to the file, and a mirror failure does not fail the child | `runner/test/delegation.test.js` |
 | The parent's `RUN_FINISHED.usage` is the parent's own usage; child usage no longer merges | `runner/test/delegation.test.js` |
+
+## 12. Cascade stop, archive guard, and a truthful reason (issue #1302, 2026-12-26)
+
+M1 made the child a real session. That turned three statements that used to concern "a row nobody looks at" into user-visible defects, so they are now specified here.
+
+**12.1 Stopping the parent stops the children — in one transaction.** `portal/src/sessions.js#stopSession` used to select active runs by `session_id = <that session>`, which cannot see a child: a child run lives on the **child session**, and the parent's own run has often already finished (parent idle, child still running). It now walks `chat_sessions.parent_session_id` (recursive CTE, `status='active'` only) in the same transaction and applies the same two-step logic per child:
+
+- **live lease** (`run_queue.status='claimed' AND lease_until > now()` — the same predicate as the parent's #277-A2 guard) ⇒ `cancelling`. The live worker reports the terminal state over U2; if the container dies right after, reaper branch ① collects it, so this is not a dead end.
+- **no live lease** (agentd offline: container dead, link gone) ⇒ terminal on the spot: `finished` + `termination.reason='aborted'`, `detail` split by prior state — `cancelled_before_start` (never started) / `cancelled_no_live_worker` (started, execution body already gone). The queue row goes to `cancelled` with the lease fields cleared, the never-started user input gets `cancelled_at` (#346), and a `run_end` is synthesized **on the child session's own seq axis**.
+- already `cancelling` ⇒ written nothing, but **reported** (idempotent replay; otherwise a second stop would answer 409 `no_active_run` while the child is still converging).
+
+Leaving the offline case to the reaper was the other allowed choice; the portal was picked because it already holds the deciding fact, because the user just pressed stop, and because the reaper would converge it as `failed` rather than as an aborted-by-user stop. The response keeps its contract (`run` is still this session's row, `null` when the parent has nothing of its own) and adds `cascaded: [{id, session_id, status}]`; SSE is emitted **per session** (broadcasting only the parent leaves an open child page spinning). `handleStopSession` pushes `stop_request` for every stopped run and drains the input queue for every run this call terminalized.
+
+**12.2 Archiving a parent with a live child answers 409 `child_run_in_progress`** (`retryable:false`, `details.active_children`) rather than cascading the archive: archiving does not abort anything — the child's worker keeps burning tokens and writes its terminal state into a session the interface no longer shows. Stop first, then archive.
+
+**12.3 A child's terminal state says how it died.** A child's `max_attempts` is always 1, so "attempts exhausted" is misleading for it. The reaper keeps `error.code='max_attempts_exceeded'` (external contract, §6.4) but for `trigger_kind='subagent'` the message names the real cause and `error.last_reason='lease_expired'` is added (additive, same style as #288/#292); `run_end.payload.last_reason` has been there since #292 and stays. `compensateAbandonedChildRun` used to move the row to `failed` without any terminal event — after M1 that means "the child page spins forever", so it now synthesizes its `run_end` in the same compensation transaction with `last_reason='parent_run_not_active'`, and writes nothing when the row was already taken by someone else. Parents are untouched: both SQL statements and payloads are byte-identical.
+
+**12.4 An interrupted `delegate` result tells the model to look at the worktree.** On resume the engine synthesizes the interrupted tool result itself (`erix-agent` `src/loop/orchestrator.js`, text hardcoded upstream), and a child that ran in another worker process may have modified half the repository. The host-side lever is `runner/lib/delegation.js#INTERRUPTED_CHILD_HINT` — one constant injected into both model-facing surfaces: the `delegate` tool description (resume re-sends it) and the `text` of a child normalized to `aborted` / `timeout`.
+
+| Behaviour | Test |
+| --- | --- |
+| Idle parent + running child with an expired lease ⇒ stop converges the child to a terminal state, synthesizes its `run_end` on its own session, notifies that session | `portal/test/session-stop-cascade.test.js` |
+| Live lease ⇒ child goes to `cancelling`, no `run_end` stolen from the worker; already-`cancelling` child is reported on replay without consuming a seq | `portal/test/session-stop-cascade.test.js` |
+| Stop endpoint works on a child session id (write gate does not block the control plane); archived children are not cascaded | `portal/test/session-stop-cascade.test.js` |
+| Archive with a live child ⇒ 409 `child_run_in_progress`; own active run still reports `run_in_progress` | `portal/test/session-stop-cascade.test.js` |
+| Reaper: child carries `last_reason` / truthful message, `error.code` unchanged; parent byte-identical | `portal/test/internal-subagent-reaper-last-reason.test.js` |
+| Compensation writes its `run_end` inside the compensation transaction, and nothing when it changed no row | `portal/test/internal-subagent-sessions.test.js` |
+| Interrupted hint present in the tool description and in the aborted/timeout child result, absent for `failed`; idempotent append | `runner/test/delegation.test.js` |

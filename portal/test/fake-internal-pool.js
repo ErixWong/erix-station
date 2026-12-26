@@ -217,11 +217,20 @@ export class FakeInternalPool {
       };
     }
 
-    // ---- finishRun：锁 run 行（SELECT id, session_id, status FROM runs WHERE id FOR UPDATE）----
-    if (sql.includes('SELECT id, session_id, status FROM runs') && sql.includes('WHERE id')) {
+    // ---- finishRun / reaper：锁 run 行（SELECT id, session_id, status[, trigger_kind] FROM runs … FOR UPDATE）----
+    // issue #1302 T7：reaper 的锁定读多取一个 `trigger_kind`（子的终态要说真话）；fake 跟着透传，
+    // 没种子该列的旧夹具得到 `null` ⇒ 走父口径（与真库上非子 run 的行为一致）。
+    if (sql.includes('SELECT id, session_id, status') && sql.includes('FROM runs') && sql.includes('WHERE id')) {
       const runId = params[0];
       const r = this._run(runId);
-      return { rows: r ? [{ id: r.id, session_id: r.session_id, status: r.status }] : [] };
+      if (!r) return { rows: [] };
+      // A1（评审 cp-2612262214）：**按 SELECT 列清单投影**。以前无论调用方选没选 `trigger_kind` 都回它
+      // ⇒ 把产品里那个投影删掉、fake 照样给值 ⇒ 「投影还在不在」测不出来。现在 SQL 里没点名
+      // `trigger_kind` 就不回这一列（其余列不动：多个列只会让调用方多拿到一个 undefined，不会默默编造事实）。
+      const selectPart = sql.slice(0, sql.search(/\bFROM\b/i) < 0 ? sql.length : sql.search(/\bFROM\b/i));
+      const row = { id: r.id, session_id: r.session_id, status: r.status };
+      if (/\btrigger_kind\b/.test(selectPart)) row.trigger_kind = r.trigger_kind ?? null;
+      return { rows: [row] };
     }
 
     // ---- assertClaimToken / heartbeat / release / events 读 run_queue 单行 ----
@@ -495,19 +504,23 @@ export class FakeInternalPool {
       return { rows: [] };
     }
 
-    // ---- release：runs 收敛（字面量 status）----
+    // ---- release / reaper：runs 收敛（字面量 status）----
     if (sql.includes('UPDATE runs SET status=')) {
       const [runId] = params;
       const r = this._run(runId);
       if (r) {
-        const before = { status: r.status, hadEndedAt: 'ended_at' in r, ended_at: r.ended_at };
+        const before = { status: r.status, hadEndedAt: 'ended_at' in r, ended_at: r.ended_at, hadError: 'error' in r, error: r.error };
         if (sql.includes("'finished'")) r.status = 'finished';
         else if (sql.includes("'queued'")) r.status = 'queued';
         else if (sql.includes("'failed'")) r.status = 'failed';
         if (sql.includes('ended_at')) r.ended_at = Date.now();
+        // issue #1302 T7.1：reaper 分支 ② 现在把终态 `error` 当**参数**传（父/子两套文案），
+        // 旧写法是 SQL 里的字面量。fake 跟着记下来，判据才能读到 `runs.error`。
+        if (sql.includes('error=$2::jsonb') && params[1] != null) r.error = JSON.parse(params[1]);
         if (this._txn) this._txn.undo.push(() => {
           r.status = before.status;
           if (before.hadEndedAt) r.ended_at = before.ended_at; else delete r.ended_at;
+          if (before.hadError) r.error = before.error; else delete r.error;
         });
       }
       return { rows: [] };

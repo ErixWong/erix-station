@@ -56,6 +56,13 @@ export class SessionError extends Error {
 
 /** 活跃 run 状态集合（#370 起被 `queued-inputs.js` 复用——入队判定与它必须同源）。 */
 export const ACTIVE_RUN_STATES = `('queued', 'running', 'cancelling')`;
+/**
+ * issue #1302（T6 级联停止）：活跃集合里**已经在收敛**的那一半不要——`cancelling` 已经是
+ * 「停止已落库」的中间态，再给它写一次终态/cancelling 会重写 `cancel_requested_at` 以外的字段，
+ * 而 `cancelling → finished` 的终态只能由报终态的那一方（worker 的 U2、或 reaper 分支 ①）写。
+ * 所以级联只碰 `('queued','running')`，`cancelling` 只**报**不**改**（幂等重放面）。
+ */
+const ACTIVE_RUN_STATES_UNFINISHED = `('queued', 'running')`;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** 会话 cwd 形态：~/projects/<name>（name 为一级目录名，不得含 /，不得为 . / ..；P5 边界）。 */
 export const CWD_RE = /^~\/projects\/([^/]+)$/;
@@ -1006,7 +1013,21 @@ export async function updateSession(pool, { userId, sessionId, title }) {
   return rowToSession(res.rows[0]);
 }
 
-/** DELETE /api/sessions/:id —— 归档（有进行中 run → 409 run_in_progress，portal.md §4.2）。 */
+/**
+ * DELETE /api/sessions/:id —— 归档（有进行中 run → 409 run_in_progress，portal.md §4.2）。
+ *
+ * issue #1302 T6.4：**有活跃子会话 run ⇒ 409 `child_run_in_progress`（不是级联归档）**。理由：
+ *   ① 归档不abort：`archiveSession` 只改 `chat_sessions.status`，子的 worker 仍在另一个进程里跑。
+ *      级联归档会把一个**还在执行**的执行体藏进已归档会话：token 照烧、终态照写进一个界面上
+ *      已经看不见的会话（比卡住更难查）。
+ *   ② 「停」是控制面、「归档」是所有权动作：捆一次会让 DELETE 变成隐式停止，而用户刚刚按的
+ *      是删除（不是「顺便中断那个子」）；#1299 已定的「子会话可读不可写、但 stop 可用」也是同一
+ *      方向：控制面与写面分开。
+ *   ③ 可动作且不拖：`retryable:false`（`http.js` 对 SessionError 默认就是 false）——不是「稍后
+ *      再试」，是「先去停」。错误体与 `run_in_progress` 同族（同 409、同 `{code,message,retryable}`
+ *      形状），前端的 409 处理路径直接可用，details 里报子会话数量供文案。
+ * 级联那一半由停止负责（本文件 `stopSession`）：先 stop 后 archive 就能归档。
+ */
 export async function archiveSession(pool, { userId, sessionId }) {
   const client = await pool.connect();
   try {
@@ -1018,6 +1039,30 @@ export async function archiveSession(pool, { userId, sessionId }) {
     );
     if (active.rows.length > 0) {
       throw new SessionError('run_in_progress', '会话正在运行，无法执行该操作', { httpStatus: 409, en: 'session has an active run' });
+    }
+    // issue #1302 T6.4：本会话已空闲，但**子会话**可能还有活跃 run（父 worker 死了、子还被
+    // 丢在 `running`）。谓词与上面同源（`ACTIVE_RUN_STATES`，含 `cancelling`——它仍在收敛，
+    // 不能归档），沿 `parent_session_id` 递归（与 `stopSession` 的级联同一拓扑）。
+    const activeChildren = await client.query(
+      `WITH RECURSIVE kids AS (
+         SELECT id FROM chat_sessions
+          WHERE parent_session_id = $1 AND status = 'active'
+         UNION ALL
+         SELECT c.id FROM chat_sessions c JOIN kids k ON c.parent_session_id = k.id
+          WHERE c.status = 'active'
+       )
+       SELECT count(*)::int AS active_children /* #1302 archive child guard */
+         FROM runs r JOIN kids k ON k.id = r.session_id
+        WHERE r.status IN ${ACTIVE_RUN_STATES}`,
+      [s.id],
+    );
+    const childCount = Number(activeChildren.rows?.[0]?.active_children ?? 0);
+    if (childCount > 0) {
+      throw new SessionError('child_run_in_progress', '子会话仍有进行中的 run，请先停止会话再归档', {
+        httpStatus: 409,
+        en: 'a subagent child session still has an active run; stop the session before archiving',
+        details: { active_children: childCount, retryable: false },
+      });
     }
     await client.query(`UPDATE chat_sessions SET status = 'archived', updated_at = now() WHERE id = $1`, [s.id]);
     // coach S2b ⑤（§6.1/§7.5）：会话归档 ⇒ 关教练（同 ④ 的理由：run 终态反推不出用户意图）。
@@ -1383,6 +1428,17 @@ export async function postMessage(pool, {
  *  3. 两步都 0 行 ⇒ 幂等重放：`cancelling` 中的 run、或本端点已直接终态化的 run（按
  *     `termination.detail='cancelled_before_start'` 识别）→ 仍 `200` 且零写入；否则 409 `no_active_run`。
  *
+ * **issue #1302 T6：级联停子（同一事务）**——上面两步只看「本会话的活跃 run」，而子 run 长在
+ *  **子会话**上（M1：`chat_sessions.kind='subagent'` + `parent_session_id`），所以「父 run 早已结束、
+ *  子还在跑」时上面两步都 0 行——旧实现在那里会 409 `no_active_run`，界面上却仍挂着一个永远
+ *  不会停的子 run。现在多一段子会话的处置（见下面 `#1302 cascade` 那段注释）：
+ *   · 无活租约（agentd 离线）⇒ **直接终态** `finished/aborted`，detail 按先态分
+ *     `cancelled_before_start`（从未开始）/ `cancelled_no_live_worker`（已开始、执行体已死）；
+ *   · 有活租约 ⇒ `cancelling`（活 worker 经 U2 报终态；随后容器死 ⇒ reaper 分支 ① 收）；
+ *   · 子已在 `cancelling` ⇒ 不写，但**计进响应**（幂等重放）。
+ *  响应 additive 新增 `cascaded: [{id, session_id, status}]`；`run` 仍是本会话那一条（父空闲且
+ *  无可重放 run 时为 `null`）。SSE 按会话分组推（每个被子终态化的会话都推自己那条）。
+ *
  * ⚠ 竞态（不得吞）：run 在第 1 步之前刚被领走并写了 `running` ⇒ queued 分支 0 行，第 2 步接住它。
  *
  * ⚠ 已领走但尚未写 `running`（#277-A2 的守卫，见第 1 步 SQL）：**不能**直接终态，理由三条——
@@ -1403,7 +1459,38 @@ export async function postMessage(pool, {
  * 只在「直接终态」那一步真的写了 `run_end` 后、在 **COMMIT 之后**调一次（失败不影响 200，同 postMessage
  * 的 `onSessionTitle` 口径）。`running → cancelling` 分支**不**推：它的 `run_end` 由 worker 的 U2 终态事务产出。
  */
-export async function stopSession(pool, { userId, sessionId, notify }) {
+/**
+ * E3（评审 cp-2612262243）：`stopSessionOnce` 的外层死锁重试。
+ *
+ * 为什么要重试而不只靠预锁：本文件级联段与 **finishRun（`internal.js:1246→1345`）/ reaper
+ * （`:2706→:2726`）/ 创建补偿（`:3068→:3091`）** 那三条既有的 `runs → sessions` 反向序仍可成环
+ *（那三条的锁序本单不改，取舍与收敛策略写在 `sessions.js` 级联段的 D3/E3 注释里）。
+ * Postgres 断一方时报 SQLSTATE `40P01`，而停止是**用户手按的控制面动作** ⇒ 静默重试一轮比弹
+ * 「操作失败」好；退避 50/100/200ms 与仓内其它重试同量级，**最多重试 3 次**。
+ *
+ * 三条边界：
+ *   · **COMMIT 后不重试**天然成立：`40P01` 只可能由事务内语句抛出，COMMIT 之后的 SSE 推送/`notify`
+ *     抛的不是这个码 ⇒ 不会把已生效的停止重跑一遍，也不会双推。
+ *   · 重试是**整段事务重来**（`stopSessionOnce` 里那些局部量：`runEnds`/`cascaded`/`runEndsBySession`
+ *     等全部随重新调用重新分配），不拿上一轮的部分结果；本轮未提交就全回滚，所以不会丢写也不会重写。
+ *   · 其它错误（包括 `no_active_run` 这类业务 409）照旧直接抛出，**不**被重试掩盖。
+ */
+const STOP_DEADLOCK_RETRY_LIMIT = 3;
+const STOP_DEADLOCK_BACKOFF_MS = [50, 100, 200];
+
+export async function stopSession(pool, opts) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await stopSessionOnce(pool, opts);
+    } catch (err) {
+      if (err?.code !== '40P01' || attempt >= STOP_DEADLOCK_RETRY_LIMIT) throw err;
+      const backoff = STOP_DEADLOCK_BACKOFF_MS[Math.min(attempt, STOP_DEADLOCK_BACKOFF_MS.length - 1)];
+      await new Promise((resolve) => { setTimeout(resolve, backoff); });
+    }
+  }
+}
+
+async function stopSessionOnce(pool, { userId, sessionId, notify }) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -1511,8 +1598,190 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
       res = cancelling.rows.map((r) => ({ id: r.id, status: 'cancelling' }));
     }
 
+    // ---------------------------------------------------------------------------
+    // issue #1302 T6.1/T6.2：沿 `chat_sessions.parent_session_id` 级联停子（同一事务）
+    //
+    // 为什么不把上面两条 SQL 改成 `session_id = ANY(...)`（看着更省）：
+    //   ① 父 run 常常**早已结束**（父会话空闲、子还在跑：父 worker 被 stop 时如果 agentd 离线，
+    //      没人通知子的 worker ⇒ 子行留在 `running`）。此时「本会话的活跃 run」这条谓词根本
+    //      捞不到子，必须**按子会话**查——这是本单的主缺陷，不是优化。
+    //   ② 子的终态要落进**子会话**的事件流：`seq` 按会话分配（`allocSeq(client, 子会话 id)`）、
+    //      SSE 按会话推（`notify(子会话 id, …)`）。拿父会话 id 去分配 seq 会把事件写进错的流。
+    //   ③ 响应契约里的 `run` 仍是**本会话**那一条（`portal/test/session-stop-queued.test.js` 与
+    //      前端 `stores/workbench.ts` 都读它），子的处置放在 **additive** 的 `cascaded` 里：
+    //      一条都没停到 ⇒ `[]`（不是 `null`，前端不必分形状）。
+    //
+    // 递归 CTE：M1 的深度恒为 1（子会话不能再派生子会话，`internal.js` 的 `ps.kind !== 'main'`
+    // 已拦死），写成递归是给「将来放开嵌套」留路，不是给 M1 兜底。只收 `status='active'` 的
+    // 子会话：已归档的子会话不在这次停止的处置范围内（它的活跃 run 归 reaper 管）。
+    //
+    // 锁序（本段是新锁面，逐条核过）：本事务已持 `chat_sessions(父)` 的 FOR UPDATE；本段只读
+    // 子会话 id、再 UPDATE **已提交**的子 run 行（READ COMMITTED 看不见并发事务刚 INSERT 的子
+    // run ⇒ 不会等它的锁）。`createSubagentSession` 的方向是 `runs(父) FOR UPDATE → INSERT
+    // chat_sessions(子) → INSERT run_queue`，与本段没有共同的行 ⇒ 不构成环。父 run 那一侧的
+    // 既有锁序（sessions → runs）一字未动。
+    const childSessions = await client.query(
+      `WITH RECURSIVE kids AS (
+         SELECT id FROM chat_sessions
+          WHERE parent_session_id = $1 AND status = 'active'
+         UNION ALL
+         SELECT c.id FROM chat_sessions c JOIN kids k ON c.parent_session_id = k.id
+          WHERE c.status = 'active'
+       )
+       SELECT id FROM kids /* #1302 cascade children */`,
+      [s.id],
+    );
+    const childIds = childSessions.rows.map((r) => r.id);
+    /** 级联处置结果：`[{id, session_id, status}]`，`status` 是本段写完后的状态。 */
+    const cascaded = [];
+    // COMMIT 后按**会话**分组推 run_end（子的终态属于子的事件流）。
+    const runEndsBySession = new Map();
+    if (runEnds.length > 0) runEndsBySession.set(s.id, runEnds);
+
+    if (childIds.length > 0) {
+      // D3 + E3（评审 cp-2612262243）：本段的锁序是 **父 chat_sessions → 子 chat_sessions（按 id）→ runs → run_queue**。
+      // 为什么要预锁子会话：级联段下面会先 UPDATE 子 `runs`、再 `allocSeq` 去 UPDATE 子 `chat_sessions`，
+      // 而下面四个对手里至少一个拿的是**反向序**，不预锁就与它们各自成环：
+      //   1. **直接停那个子会话**（`stopSession(子会话)`）：`fetchSession(… FOR UPDATE)` → UPDATE 同一条 `runs`（正向）；
+      //   2. **`finishRun`**（worker 报终态）：`internal.js:1246` 锁 `runs` → `:1345` `allocSeq` 锁 `chat_sessions`（**反向**）；
+      //   3. **reaper**：`internal.js:2706` 锁 `runs`/`run_queue` → `:2726` `allocSeq` 锁 `chat_sessions`（**反向**）；
+      //   4. **创建补偿** `compensateAbandonedChildRun`：`:3068` 锁 `runs` → `:3091` `allocSeq` 锁 `chat_sessions`（**反向**）。
+      // ⚠ 不拿 `createSubagentSession` 当对手：它**不取任何显式行锁**（`internal.js:3253-3264` 写明了
+      // 这一点，#1291 复审的结论就是「不加行锁」；上一版注释说它 `FOR UPDATE` 锁父 run 是错的），
+      // 它只会因两个外键拿父 `chat_sessions`/父 `runs` 的 `FOR KEY SHARE`，与上面的序不闭环。
+      // **取舍（已定口径，不再假装无环）**：2/3/4 那三条反向序是既有形状，本单不改它们的锁序
+      // （改了会同时动 finishRun/reaper/补偿三条收敛路径，风险大于收益）。收敛策略是：
+      //   · 事务短（本段一共五条写语句，没有外部 IO）；
+      //   · 真撞上由 Postgres 断一方（40P01 deadlock_detected）；
+      //   · `stopSession` 外层带 **40P01 重试**（见本文件 `stopSession` 的 wrapper）⇒ 用户那一按多半自愎；
+      //   · reaper / worker 重报下一轮会重入，补偿只在创建那一次跑（失败已有 `compensated:false` 口径）。
+      await client.query(
+        `SELECT id FROM chat_sessions WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE /* #1302 cascade lock children */`,
+        [childIds],
+      );
+      // 幂等重放（重复点停止）：子**在本次调用之前**就已经在 `cancelling` ⇒ 不写任何东西，但必须
+      // **报出来**——否则第二次停止会因为「父已终态 + 子无可写」掉进 409 `no_active_run`，而界面上
+      // 那次停止明明还没收敛完。
+      // ⚠ 这条读必须排在下面两步写**之前**：Postgres 在同事务里能看见自己刚写的行，写完再读会把
+      // 「本次刚标成 cancelling 的」再当一次重放 ⇒ `cascaded` 里同一 run 出两条（前端会重复渲染）。
+      const childReplay = await client.query(
+        `SELECT id, session_id FROM runs
+          WHERE session_id = ANY($1::uuid[]) AND status = 'cancelling'
+          ORDER BY queued_at DESC /* #1302 cascade replay */`,
+        [childIds],
+      );
+      for (const row of childReplay.rows) {
+        cascaded.push({ id: row.id, session_id: row.session_id, status: 'cancelling' });
+      }
+
+      // 子·第 1 步：没有活租约 ⇒ **直接终态**。依据（issue #1302 T6.2 选的那一种）：
+      //   ① 判定用的租约事实与上面父的 #277-A2 守卫**同一句话**（`q.status='claimed'` 且
+      //      `lease_until > now()`）——「有活着的执行体会来报终态」这件事只有一种写法；
+      //   ② 没有活租约时确实没人来报：agentd 离线 ⇒ 既没有心跳 `stop_run_ids`（谓词要求 run 在
+      //      worker 上报的 runs 列表里）也没有 U2；
+      //   ③ 留在 `cancelling` 不是死路（reaper 分支 ① 专收「已 stop 但容器死」⇒ finished），但
+      //      那要等一个租约周期，而用户刚刚按了停止；portal 手里就有判据，就地收敛，UI 不必空等。
+      //   ⇒ 结论：**有活租约 → `cancelling`（活 worker 报终态），无活租约 → 直接终态**。
+      // `detail` 按先态分两种真话：`queued`（从未开始）⇒ `cancelled_before_start`，与父那条同值
+      // （也让下面的幂等重放读认得它）；`running`（已开始、执行体已死）⇒ `cancelled_no_live_worker`，
+      // 不说谎成「没开始」。
+      // S1（评审 cp-2612262214）：旧写法 `UPDATE runs … RETURNING status AS previous_status` 在真 PG 里
+      // 拿到的是**更新后**的值（恒 `finished`）⇒ `queued` 子永远不会被写 `messages.cancelled_at`，
+      // 合成事件的 detail 也恒是 `cancelled_no_live_worker`（说「执行体已死」而它从未开始）。
+      // 假池当时自己存了旧值 ⇒ 两边都不红。现在先 CTE 取出（并锁定）目标行与**先态**，再 UPDATE，
+      // `previous_status` 取自 CTE 投影——真库上这个值就是先态，与 `SET` 里那个 `CASE` 同源。
+      // E2（评审 cp-2612262243）：**`target` 必须锁行**。旧写法它只是个普通 SELECT：并发事务（worker
+      // 刚把这条子 run 收敛成终态）提交后，外层 `UPDATE … FROM target` 等锁重评时只重判它自己的
+      // `runs.id = target.id`，**不**重判 target 里的 `status IN (…)` ⇒ 可能把已 `finished` 的行覆盖成
+      // 取消终态，或把「已开始」错判成 `cancelled_before_start`。现在 target 里 `FOR UPDATE`：
+      // READ COMMITTED 下锁读遇到被并发改过的行会**等锁 → 取最新版本 → 重评它自己的 WHERE**
+      //（PG 文档：SELECT FOR UPDATE 等锁后用新数据重评条件，不再满足就不返回该行）⇒ 外层 UPDATE
+      // 拿不到它：既不覆盖已跑完的子，也不会给它写一句「被取消」。（注释写在 SQL 外：这条 SQL 会被
+      // 测试假池把空白归一成一行的日志，SQL 内的 `--` 注释在那种形态下会吞掉后半句。）
+      const childTerminal = await client.query(
+        `WITH target AS (
+            SELECT id, session_id, status
+              FROM (SELECT r.id, r.session_id, r.status
+                      FROM runs r
+                     WHERE r.session_id = ANY($1::uuid[]) AND r.status IN ${ACTIVE_RUN_STATES_UNFINISHED}
+                       AND NOT EXISTS (SELECT 1 FROM run_queue q
+                                        WHERE q.run_id = r.id AND q.status = 'claimed' AND q.lease_until > now())
+                     FOR UPDATE) AS locked_targets
+           ),
+           locked AS (
+             UPDATE runs
+                SET status = 'finished',
+                    termination = CASE WHEN target.status = 'queued'
+                          THEN '{"reason":"aborted","detail":"cancelled_before_start"}'::jsonb
+                          ELSE '{"reason":"aborted","detail":"cancelled_no_live_worker"}'::jsonb END,
+                    cancel_requested_at = COALESCE(runs.cancel_requested_at, now()),
+                    ended_at = now()
+               FROM target
+              WHERE runs.id = target.id
+              RETURNING runs.id AS run_id, target.session_id AS session_id,
+                        target.status AS previous_status
+           )
+         SELECT run_id, session_id, previous_status FROM locked /* #1302 cascade terminal */`,
+        [childIds],
+      );
+      for (const row of childTerminal.rows) {
+        const runId = row.run_id ?? row.id; // CTE 投影叫 `run_id`；假库可能按旧名回 ⇒ 两个名字都接
+        // 出队 + 消息标记 + 合成 run_end：三条都与父的两条路径同口径（#277-A2 / #346 / F3）。
+        // 与父的唯一差别：`cancelled_at` 只给**从未开始**（`queued`）的那批——`running` 过的子
+        // 已经执行到一半，把它的输入判成「未执行」是撒谎（#346 的原口径）。
+        if (row.previous_status === 'queued') {
+          await client.query(
+            `UPDATE messages SET cancelled_at = now()
+              WHERE run_id = $1 AND role = 'user' AND cancelled_at IS NULL`,
+            [runId],
+          );
+        }
+        const q = await client.query(
+          `UPDATE run_queue
+              SET status = 'cancelled', claim_token = NULL, owner_container_id = NULL,
+                  lease_until = NULL, claimed_at = NULL
+            WHERE run_id = $1 RETURNING attempts`,
+          [runId],
+        );
+        const payload = {
+          termination: { reason: 'aborted', detail: row.previous_status === 'queued' ? 'cancelled_before_start' : 'cancelled_no_live_worker' },
+          usage: { input_tokens: 0, output_tokens: 0 },
+          rounds: 0,
+          attempt: Number(q.rows?.[0]?.attempts ?? 1),
+        };
+        const seq = await allocSeq(client, row.session_id);
+        await client.query(
+          `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
+           VALUES ($1, $2, $3, $4, 'run_end', $5, now())
+           ON CONFLICT (run_id, client_event_id) DO NOTHING`,
+          [runId, row.session_id, seq, `${runId}:final:run_end`, JSON.stringify(payload)],
+        );
+        if (!runEndsBySession.has(row.session_id)) runEndsBySession.set(row.session_id, []);
+        runEndsBySession.get(row.session_id).push({ run_id: runId, seq, payload });
+        cascaded.push({ id: runId, session_id: row.session_id, status: 'finished' });
+      }
+
+      // 子·第 2 步：有活租约（含「已领走但还 queued」）⇒ `cancelling`，等 worker 经 U2 报终态；
+      // 容器在这一步之后死掉 ⇒ reaper 分支 ①（`cancelling` + 租约过期）收，不是孤儿。
+      const childCancelling = await client.query(
+        `UPDATE runs
+            SET status = 'cancelling', cancel_requested_at = COALESCE(cancel_requested_at, now())
+          WHERE session_id = ANY($1::uuid[])
+            AND (status = 'running'
+                 OR (status = 'queued' AND EXISTS (SELECT 1 FROM run_queue q
+                        WHERE q.run_id = runs.id AND q.status = 'claimed' AND q.lease_until > now())))
+          RETURNING id, session_id /* #1302 cascade cancelling */`,
+        [childIds],
+      );
+      for (const row of childCancelling.rows) {
+        cascaded.push({ id: row.id, session_id: row.session_id, status: 'cancelling' });
+      }
+    }
+
     if (res.length === 0) {
       // 幂等重放：已在 cancelling（重复点击），或本端点已把未开始的 run 直接终态（同因重放）。
+      // issue #1302：这条读**照旧无条件跑**（不得因为「级联停到了子」就跳过）——否则父自己那一条
+      // 仍在 `cancelling` 的 run 会从响应里消失（`run` 变成 `null`），而旧客户端只读 `run`。
       const replay = await client.query(
         `SELECT id, status FROM runs
           WHERE session_id = $1
@@ -1521,7 +1790,9 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
           ORDER BY queued_at DESC LIMIT 1`,
         [s.id],
       );
-      if (replay.rows.length === 0) {
+      // issue #1302：父会话自己没有任何可停/可重放的 run，但**级联停到了子**（父 run 早已结束、
+      // 子还在跑的形状）⇒ 这不是「没东西可停」，必须 200，不能 409（此时 `run` 为 `null`）。
+      if (replay.rows.length === 0 && cascaded.length === 0) {
         throw new SessionError('no_active_run', '会话没有正在运行的 run', { httpStatus: 409, en: 'no active run on session' });
       }
       res = replay.rows;
@@ -1542,14 +1813,23 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
     // SSE 推送必须在 COMMIT **之后**（同 finishRun / postMessage 的 `onSessionTitle`）：
     // 先于落库到达客户端会让前端重取到未提交的旧状态。事件不推也不影响已落库的终态（尽力而为）。
     // 形状与 finishRun 合成的那条一致（{ seq, ts, run_id, type, payload }），前端无需分路径处理。
-    if (runEnds.length > 0) {
+    // issue #1302 T6.5：**按会话分组逐个推**——`notify(sessionId, events)` 的第一个参数是会话 id
+    // （`http.js` 注入的是 `internal.notifySessionEvents`，它按会话查 hub）。级联停到 N 个子会话
+    // 时只推父会话那一个，子会话的活页面就永远摘不掉「运行中」。
+    for (const [sid, events] of runEndsBySession) {
+      if (events.length === 0) continue;
       try {
-        notify?.(s.id, runEnds.map((e) => ({
+        notify?.(sid, events.map((e) => ({
           seq: e.seq, ts: new Date().toISOString(), run_id: e.run_id, type: 'run_end', payload: e.payload,
         })));
       } catch { /* 推送失败不影响已落库的终态与事件 */ }
     }
-    return { run: { id: res[0].id, status: res[0].status } };
+    // `run` 保持既有契约（本会话那一条）；父会话自己无可停的 run 时为 `null`（新增形状，
+    // 只出现在「父空闲、只有子在跑」这一种以前会 409 的形状上）。
+    return {
+      run: res.length > 0 ? { id: res[0].id, status: res[0].status } : null,
+      cascaded,
+    };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;

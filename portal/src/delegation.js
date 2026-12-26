@@ -521,6 +521,32 @@ function countLiveChildren(roster, parentRunStatus) {
 }
 
 /**
+ * issue #1302 F1（评审 cp-2612262331）：**全名册的 `stale_count`**（additive）——父 run 已终态时，
+ * 名册里仍写着活态（`LIVE_ROSTER_STATES`）的子数；父非终态恒为 0。
+ *
+ * 为什么需要它（`live_count` 不够）：`countLiveChildren` 把 stale 排掉是**对的**（它不是「在跑」而是
+ * 「状态未知」），但前台因此得到 `live_count: 0` ⇒ 徽标隐藏 + 面板自动收起 ⇒「父空闲、子还卡在
+ * running」这个**唯一需要停子**的状态下入口不可达。`stale_count` 就是专门给入口用的那个数：
+ * 它不改 `live_count` 的既有语义（旧客户端与既有测试照旧），只多一个键。
+ *
+ * 口径与 `buildActivity` 的 `stale` 逐字同一判据（`LIVE_ROSTER_STATES` × `TERMINAL_RUN_STATUSES`），
+ * 不另造一个「什么算孤儿」。
+ *
+ * G5（评审 cp-2612270002）修正上一版注释的事实错误：**两条入口都会取父 run 的 `status`**——
+ * `resolveScope`（本文件 `SELECT status FROM runs …`，见其上方的 #593 说明）与
+ * `resolveScopeWithRunStatus` 逐字段同形，不是「只有 `activity` 路径才查状态」。因此正常路径
+ * 总有值；`parentRunStatus` 真的缺席（旧调用方 / 测试桩没给）时返 0——宁可不报，不猜父已终态。
+ */
+function countStaleChildren(roster, parentRunStatus) {
+  if (TERMINAL_RUN_STATUSES.has(parentRunStatus) !== true) return 0;
+  let n = 0;
+  for (const entry of roster) {
+    if (LIVE_ROSTER_STATES.has(entry.state)) n += 1;
+  }
+  return n;
+}
+
+/**
  * 子 run id → 子会话 id 的映射（issue #1288，设计 §9）。
  *
  * **一次查询按父 run 取全部**，不是每条一次——这条与 #593 的「`activity` 只为本页读账本」是同一类
@@ -560,6 +586,9 @@ async function childSessionIdByChildRunId(pool, parentRunId) {
  * `#1213` 切片 4 独立评审 MAJOR ①：响应除了当前页的 `items`，还回**全名册**的 `live_count`（整数）——
  * 名册里处于活态且父 run 非终态（即排除 stale）的子 run 数。口径与前端徒标/停轮询同尺，活态集合
  * 取共享的 `portal/shared/delegate-states.js#DELEGATE_LIVE_STATES`。**越界页/空名册也照回**（它不是本页的聚合）。
+ *
+ * issue #1302 F1（评审 cp-2612262331）：另回一个 additive 的 `stale_count`（全名册里「父已结束但名册还写着
+ * 活态」的子数；父非终态为 0）。前端徒标/面板靠它在该状态下仍然可见，才能停那些孤儿。
  */
 export async function listDelegates({
   pool, sessionId, userId, parentRunId, userSpaceRoot, fsImpl = nodeFs, activity = false,
@@ -583,6 +612,7 @@ export async function listDelegates({
       return {
         items: [], skipped: 0, pagination: paginationOf({ page: safePage, pageSize: safePageSize, total: 0 }),
         live_count: 0,
+        stale_count: 0,
       };
     }
     throw err;
@@ -651,13 +681,15 @@ export async function listDelegates({
   // 全名册的「在跑」数（独立评审 MAJOR ①）：徽标/停轮询判据不能只数当前页——
   // 第 1 页全终态、活态子在第 2 页时，面板入口和“再翻一页”的路就都没了。
   const liveCount = countLiveChildren(roster, scope.parentRunStatus);
+  // issue #1302 F1：同一个名册、同一轮循环里多算一个「停在那里的孤儿」数（不改 `live_count`）。
+  const staleCount = countStaleChildren(roster, scope.parentRunStatus);
 
   const total = roster.length;
   const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
   // 越界页（含 total === 0，极大 `page` 也算）：不读任何账本、不调 activity，直接回空 items + 真实元数据。
   // ⚠ `live_count` 照回（它不是本页的聚合，越界页上也得真话）。
   if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
-    return { items: [], skipped, pagination, live_count: liveCount };
+    return { items: [], skipped, pagination, live_count: liveCount, stale_count: staleCount };
   }
 
   const pageEntries = roster.slice((safePage - 1) * safePageSize, safePage * safePageSize);
@@ -672,7 +704,7 @@ export async function listDelegates({
       });
     }
   }
-  return { items, skipped, pagination, live_count: liveCount };
+  return { items, skipped, pagination, live_count: liveCount, stale_count: staleCount };
 }
 
 /**

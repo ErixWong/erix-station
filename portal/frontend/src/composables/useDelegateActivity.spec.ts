@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 
 import { effectScope, nextTick, ref } from 'vue';
 import {
   DELEGATE_ACTIVITY_FAIL_THRESHOLD,
+  IDLE_RETRY_MAX_MS,
+  IDLE_RETRY_MIN_MS,
   delegateRosterUrl,
   normalizeDelegateItems,
   useDelegateActivity,
@@ -137,13 +139,26 @@ describe('触发判据（本轮存在 delegate 卡才轮询，设计 §4.2）', 
     expect(handle.shouldPoll.value).toBe(false);
   });
 
-  it('判据 1 反证面：没有会话或没有活跃 run ⇒ 也不发（没有名册可读）', async () => {
+  it('判据 1 反证面：没有会话 ⇒ 一次都不发；父空闲 ⇒ 不轮询但**恰好拉一次**（#1302 F1/F2）', async () => {
     const noSession = setup({ sessionId: null, cards: [delegateCard()] });
     await tick(6_000);
     expect(fetchMock).not.toHaveBeenCalled();
     noSession.scope.stop();
 
-    setup({ activeRunId: null, cards: [delegateCard()] }); // 没有活跃 run ⇒ 连一次都不该发
+    // F2：父空闲 ⇒ 定时器一个都不挖。旧契约是「一次都不发」，但那让「刷新页面时父已终态」这条
+    // 到达路径上的徽标/面板永远拿不到事实 ⇒ F1 的入口又不可达。改成**一次性**拉取。
+    const idle = setup({ activeRunId: null, cards: [delegateCard()] });
+    await tick(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(idle.handle.shouldPoll.value, '空闲不是轮询的理由').toBe(false);
+    expect(vi.getTimerCount(), '一次性拉取不留 timer').toBe(0);
+    await tick(6_000);
+    expect(fetchMock.mock.calls.length, '只拉一次，不许变成隐形轮询').toBe(1);
+    idle.scope.stop();
+
+    // 父空闲且**没有** delegate 卡 ⇒ 没理由读名册，一次都不发（旧契约在这一支照旧成立）
+    fetchMock.mockClear();
+    setup({ activeRunId: null, cards: [] });
     await tick(6_000);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -273,24 +288,89 @@ describe('轮询四条纪律', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('`activeRunId` 变 null（run 结束）⇒ 当场停，且上一个 run 的行不残留', async () => {
+  it('E1 + F2：父 run 结束 ⇒ 名册**保留**，但轮询当场停（`shouldPoll=false`、timer 归零）', async () => {
+    // 评审给的形状：名册里那条子还是 running，工具卡也未决（`run_end` 不会把它变成已决）。
+    // 旧契约「run 结束 ⇒ 清空名册」被 E1 推翻；上一轮 E1 的「继续轮询」又被 F2 推翻
+    //（父结束后 stale 行永不判终态 + pending 卡 ⇒ `shouldPoll` 恒真 ⇒ interval 永不停）。
     queueResponses(ok(rosterBody(rosterItem())));
     const { activeRunId, handle } = setup({ cards: [delegateCard()] });
     await tick(0);
     expect(handle.items.value).toHaveLength(1);
-    // 轮询期间确实挂着两个 interval（名册 2s + 时长 1s）——没有这个前置，下面的 0 可以假绿。
     expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2);
 
-    activeRunId.value = null;
+    activeRunId.value = null; // `useEventStream` 在 `run_end` 里做的就是这件事
     await nextTick();
-    // 判据本体：**timer 真的被清了**。只断言「没有新请求」证不了这件事——`poll()` 自己在 runId
-    // 为空时就早退，interval 泄漏也照样绿（验收复核指出的假绿）。
-    expect(vi.getTimerCount()).toBe(0);
+
+    expect(handle.items.value, '父结束了但儿子还挂在名册里 ⇒ 一项都不许清').toHaveLength(1);
+    expect(handle.rosterParentRunId.value, '保留的父 run id 还在（查看/停子/刷新都要用）').toBe(PARENT);
+    expect(handle.shouldPoll.value, '父已经不在了 ⇒ 轮询必须当场判停').toBe(false);
+    expect(vi.getTimerCount(), '轮询 timer 与 1s 时钟都被真的拆掉（不是只在 poll 里早退）').toBe(0);
     const at = fetchMock.mock.calls.length;
     await tick(DELEGATE_POLL_MS * 4);
+    expect(fetchMock.mock.calls.length, '空闲后不留隐形轮询（F1 的一次性补拉最多一发）')
+      .toBeLessThanOrEqual(at + 1);
+    expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain(`runId=${PARENT}`);
+
+    // 手动刷新（停子/翻页走的同一条路）照样用**保留的** runId 拉
+    handle.refresh();
+    await tick(0);
+    expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain(`runId=${PARENT}`);
+    expect(handle.items.value).toHaveLength(1);
+  });
+
+  it('F1：`stale_count` 进聚合（父终态时 `live_count=0` 也数得到孤儿）；缺字段回退当前页现算', async () => {
+    const staleRow = rosterItem({ activity: { kind: 'none', turns: null, stale: true } });
+    queueResponses(ok({ ...rosterBody(staleRow), live_count: 0, stale_count: 2 }));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(handle.liveCount.value, '既有语义：stale 不算活').toBe(0);
+    expect(handle.staleCount.value, 'F1 新键：两条孤儿要数得到').toBe(2);
+    expect(handle.hasStale.value).toBe(true);
+    expect(handle.items.value[0].activity.stale, '逐条 stale 也照原样进模型').toBe(true);
+
+    // 旧后端没有这个键 ⇒ 回退到「当前页里标了 stale 的活态行」现算（不是 0 冒充没有）
+    queueResponses(ok(rosterBody(staleRow)));
+    const fallback = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(fallback.handle.staleCount.value).toBe(1);
+  });
+
+  it('父 run 已结束且名册已无活态子 ⇒ 轮询照旧停（timer 清零，不拿保留的 runId 白轮）', async () => {
+    queueResponses(ok({ ...rosterBody(rosterItem({ state: 'completed', endedAt: 1_700_000_001_000 })), live_count: 0 }));
+    const { activeRunId, handle } = setup({
+      cards: [delegateCard({ ok: true, resultPreview: JSON.stringify({ childRunId: 'sub-aaaa', state: 'completed' }) })],
+    });
+    await tick(0);
+    activeRunId.value = null;
+    await nextTick();
+
+    expect(handle.hasLive.value, 'live_count=0 ⇒ 徽标该说没活态').toBe(false);
+    expect(handle.shouldPoll.value, '没有卡上的活态子也没有 pending 卡 ⇒ 终态即停仍成立').toBe(false);
+    expect(vi.getTimerCount(), '轮询 timer 真的被拆了（不是只在 poll 里早退）').toBe(0);
+    const at = fetchMock.mock.calls.length;
+    await tick(DELEGATE_POLL_MS * 3);
     expect(fetchMock.mock.calls.length).toBe(at);
-    expect(handle.items.value).toEqual([]);
-    expect(handle.hasLive.value).toBe(false);
+  });
+
+  it('换会话 ⇒ 清空名册且作废保留的 runId（上一个会话的儿子不是这个会话的儿子）', async () => {
+    queueResponses(ok(rosterBody(rosterItem())));
+    const { sessionId, activeRunId, cards, handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    activeRunId.value = null; // 先让保留生效（E1）
+    await nextTick();
+    expect(handle.items.value).toHaveLength(1);
+
+    // ⚠ 换会话时把卡也一起换掉：`openSession` 会重建流水（旧会话的 delegate 卡不再在这条流里），
+    // 而空闲补拉的父 run id 有一条「从还在触发的卡上认」的退路（#1302 F1）——留着旧卡就等于
+    // 假装新会话还有那张卡。断言本身（一发都不多发）没动。
+    sessionId.value = 'sess-2';
+    cards.value = [];
+    await nextTick();
+    expect(handle.items.value, '换会话必须清账').toEqual([]);
+    expect(handle.shouldPoll.value, '新会话没有活跃 run ⇒ 不拿上一个会话的 runId 继续拉').toBe(false);
+    const at = fetchMock.mock.calls.length;
+    await tick(DELEGATE_POLL_MS * 2);
+    expect(fetchMock.mock.calls.length).toBe(at);
   });
 
   it('纪律 4：作用域销毁 ⇒ 清 timer + **abort 在途**，abort 之后的 reject 不当故障', async () => {
@@ -774,5 +854,185 @@ describe('#1213 切片 4：名册页码式分页', () => {
 
     await tick(DELEGATE_POLL_MS);
     expect(handle.loading.value, '失败也回 false（不许卡在转圈）').toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issue #1302 G1 / G2（评审 cp-2612270002）：父空闲时的「一次性拉取」曾被**提前消耗**。
+// `poll()` 有若干提前 return（单飞 `inFlight` / 标签页隐藏 / 无会话）与故障路径，而上一版是
+// 「先标记已拉，再 fire-and-forget」⇒ 那一发可能根本没发出去，机会却已被吃掉 ⇒ 徽标/停子入口
+// 又不可达。这两组用例专门钉：**只有真的采纳了响应才算拉过**，以及换会话回来要能重挂待办。
+// ---------------------------------------------------------------------------
+describe('#1302 G1/G2：空闲补拉的待办不被提前消耗', () => {
+  /** 一条 stale 行 + 真实聚合（`live_count:0` / `stale_count:1`）。 */
+  function staleBody() {
+    return {
+      ...rosterBody(rosterItem({ childRunId: 'sub-orphan-aaaa', activity: { kind: 'none', turns: null, stale: true } })),
+      live_count: 0,
+      stale_count: 1,
+    };
+  }
+
+  function setVisibility(state: string): void {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
+  }
+
+  afterEach(() => {
+    // 摘掉本用例挂在实例上的影子 getter，别污染下一个用例
+    delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+  });
+
+  it('G1①：父结束时旧请求仍在途 ⇒ 那一发不被吞，单飞释放后自动补发并采纳（stale 进模型）', async () => {
+    // 第一发（父活跃期间的轮询）握在手上不 resolve；`activeRunId` 变空时 `stop()` 会 abort 它，
+    // 但 `inFlight` 要等异步 `finally` 才清 ⇒ 空闲补拉撞上单飞守卫，正是上一版丢请求的地方。
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    fetchMock.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) { await gate; return ok(rosterBody(rosterItem())); }
+      return ok(staleBody());
+    });
+    const { activeRunId, handle } = setup({ cards: [delegateCard()] });
+    await nextTick();
+    expect(fetchMock.mock.calls.length, '第一发在途').toBe(1);
+
+    activeRunId.value = null;   // `run_end`：shouldPoll 落假 ⇒ stop() abort 在途
+    await nextTick();
+    expect(handle.items.value, '那一发被 abort 丢弃 ⇒ 什么都没采纳').toHaveLength(0);
+    expect(handle.staleCount.value, '补发还没落地 ⇒ 聚合仍是旧的那发').toBe(0);
+
+    release();                  // 旧请求落定（被 abort 丢弃）⇒ `finally` 挂上退避重试（H1）
+    await tick(0);
+    expect(fetchMock.mock.calls.length, 'H1：补发改成退避定时器 ⇒ 不再同步抢发').toBe(1);
+    expect(vi.getTimerCount(), '但重试定时器必须挂着（待办没被消耗）').toBeGreaterThanOrEqual(1);
+    await tick(IDLE_RETRY_MIN_MS);
+    expect(fetchMock.mock.calls.length, '退避到点自动补发那一发').toBe(2);
+    expect(handle.staleCount.value, 'F1 的聚合口径真的生效了').toBe(1);
+    expect(handle.items.value[0].activity.stale).toBe(true);
+    expect(handle.shouldPoll.value).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('G1②④：隐藏时父结束 ⇒ 一发都不补；恢复可见补**且只补**一次', async () => {
+    setVisibility('hidden');
+    let calls = 0;
+    fetchMock.mockImplementation(async () => { calls += 1; return ok(staleBody()); });
+    const { activeRunId, handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(calls, '隐藏 ⇒ 纪律 2 拦住所有请求（连空闲那一发也不发）').toBe(0);
+
+    activeRunId.value = null;
+    await tick(0);
+    expect(calls, '隐藏期间不排重试（否则就是微任务风暴）').toBe(0);
+
+    setVisibility('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await tick(0);
+    expect(calls, '恢复可见是空闲那一发的正当补发时机').toBe(1);
+    expect(handle.staleCount.value).toBe(1);
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    await tick(DELEGATE_POLL_MS * 2);
+    expect(calls, '已经采纳过 ⇒ 之后的可见性变化不再发（也不轮询）').toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('G1③：空闲那一发 5xx ⇒ 不记成已拉，随后自动重试并采纳', async () => {
+    let calls = 0;
+    fetchMock.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return ok(rosterBody(rosterItem())); // 父活跃期间的轮询：成功
+      if (calls === 2) return fail(500);                     // 空闲补拉的第一次：故障
+      return ok(staleBody());                                // 重试：成功
+    });
+    const { activeRunId, handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    activeRunId.value = null;
+    await tick(IDLE_RETRY_MIN_MS);   // 失败 ⇒ 退避到点自动重试（H1）
+    expect(calls, '失败不能把机会吃掉 ⇒ 自动补第二发').toBeGreaterThanOrEqual(3);
+    expect(handle.staleCount.value, '重试成功后才记成已拉').toBe(1);
+    const at = calls;
+    await tick(DELEGATE_POLL_MS * 3);
+    expect(calls, '已采纳 ⇒ 不再多发（空闲态不留隐形轮询）').toBe(at);
+  });
+
+  it('H1①：连续失败远超旧预算 8 后服务恢复 ⇒ 仍自动补发并采纳（不设永久放弃）', async () => {
+    // 第 1 发（父活跃期间的轮询）成功；之后连续 10 发 5xx（> 旧版的 8 次预算）；第 12 发起服务恢复。
+    let calls = 0;
+    fetchMock.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return ok(rosterBody(rosterItem()));
+      return calls <= 11 ? fail(500) : ok(staleBody());
+    });
+    const { activeRunId, handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    activeRunId.value = null;
+    // 父空闲 ⇒ 没有轮询 timer，重试是入口的唯一驱动：推进到退避爬到 30s 一级并跑够多级
+    //（1+2+4+8+16+30×n：要爬到第 11 次重试累计约 211s，所以这里给 300s 的时间预算）
+    for (let i = 0; i < 10; i += 1) await tick(IDLE_RETRY_MAX_MS);
+    expect(calls, '预算耗尽后还在试（撤掉「无永久放弃」这条就红）').toBeGreaterThanOrEqual(12);
+    expect(handle.staleCount.value, '服务恢复后 stale 入口自己回来了').toBe(1);
+    expect(handle.items.value).toHaveLength(1);
+    expect(vi.getTimerCount(), '采纳到之后不再留任何定时器').toBe(0);
+  });
+
+  it('H1②：空闲重试按 1s→2s→4s→…封顶 30s 退避（不是同频轰炸）', async () => {
+    const stamps: number[] = [];
+    fetchMock.mockImplementation(async () => { stamps.push(Date.now()); return fail(500); });
+    setup({ activeRunId: null, cards: [delegateCard()] });   // 一开始就空闲（刷新页面那条路径）
+    await tick(IDLE_RETRY_MAX_MS * 3);
+    const deltas = stamps.slice(1).map((t, i) => t - (stamps as number[])[i]);
+    expect(deltas.slice(0, 5), '逐级翻倍').toEqual([1000, 2000, 4000, 8000, 16000]);
+    expect(deltas[5], '翻倍到封顶后就停在 30s').toBe(IDLE_RETRY_MAX_MS);
+    expect(stamps.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('H1③：空闲重试定时器不泄漏——`reset()`（换会话）与作用域销毁都会拆掉它', async () => {
+    fetchMock.mockImplementation(async () => fail(500));
+    const { sessionId, activeRunId, cards, scope } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    activeRunId.value = null;
+    await tick(0);
+    expect(vi.getTimerCount(), '失败后挂着退避重试').toBeGreaterThanOrEqual(1);
+
+    sessionId.value = 'sess-2';
+    cards.value = [];        // `openSession` 会重建流水（同上面那条换会话用例）
+    await tick(0);
+    expect(vi.getTimerCount(), 'reset() 必须拆掉旧会话的退避重试').toBe(0);
+
+    sessionId.value = SESSION;
+    cards.value = [delegateCard()];
+    await tick(0);
+    expect(vi.getTimerCount(), '切回来重新挂上重试').toBeGreaterThanOrEqual(1);
+
+    scope.stop();            // 作用域销毁（`onScopeDispose` → `stop()`）
+    await tick(0);
+    expect(vi.getTimerCount(), '卸载不留定时器').toBe(0);
+  });
+
+  it('G2：空闲 run 拉过 ⇒ 切到别的会话 ⇒ 切回来必须重发一次并恢复 stale 入口', async () => {
+    let calls = 0;
+    fetchMock.mockImplementation(async () => { calls += 1; return ok(staleBody()); });
+    const { sessionId, cards, handle } = setup({
+      activeRunId: null,          // 一开始就是「父已终态」这条到达路径（刷新页面）
+      cards: [delegateCard()],
+    });
+    await tick(0);
+    expect(calls, '空闲但有名册可读 ⇒ 恰好一发').toBe(1);
+    expect(handle.staleCount.value).toBe(1);
+
+    sessionId.value = 'sess-2';
+    cards.value = [];             // `openSession` 会重建流水（见上面那条换会话用例的说明）
+    await tick(0);
+    expect(handle.items.value, '换会话必须清账').toEqual([]);
+
+    // 切回来：同一个空闲 run（历史回放重建出那张未决卡），名册空着 ⇒ 必须重新挂待办
+    sessionId.value = SESSION;
+    cards.value = [delegateCard()];
+    await tick(0);
+    expect(calls, 'G2：reset 也要清空闲补拉的记账，否则这一路永不重拉').toBe(2);
+    expect(handle.items.value).toHaveLength(1);
+    expect(handle.staleCount.value, '徽标/停子入口恢复了').toBe(1);
   });
 });

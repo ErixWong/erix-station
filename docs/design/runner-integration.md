@@ -1127,8 +1127,8 @@ Usage and liveness (post-M1): the child is a **run of its own**, so its usage la
 
 ### 18.5 Known boundaries — do not "fix" these as bugs
 
-- A child run is **not a session** in the interface: after a refresh it must be re-fetched from the `runId` on the tool card, there is no "recent sessions" entry for it.
-- `cancel` does not reach a foreground child (engine fact) ⇒ abort travels only over the signal, and the interface offers no "stop this child" button.
+- After #1300 / #1301 a child run **is a session** (`chat_sessions.kind='subagent'`, with `parent_session_id` / `parent_run_id`): it has its own transcript, its own terminal state, its own stop button, and it is reachable from the parent's tool card as well as from `GET /api/sessions?kind=subagent`. What survives of the 2026-11-08 claim is narrower and deliberate: the child never shows up in the **default** session list (`portal/test/sessions-list.test.js`), and a child session is gated against **write** endpoints (`postMessage` / queued input / coach, #1299) — reading and stopping are control-plane, not writes, and stay open (#1302 T6.3).
+- `cancel` still does not reach a foreground child **through the engine** (engine fact): while agentd lives, abort travels over the signal (`cascadeAbortForegroundChildren`); when it does not, the portal cascade is what stops the child (#1302 T6.2, `portal/src/sessions.js#stopSession`). Both paths converge; neither depends on the other being present.
 - The roster and the ledgers have **no TTL** and accumulate; the cleaner is unwritten (§18.3).
 - Children **default to** the parent's cwd, but a requested one is honoured only after agentd realpath-containment-checks it against the **parent's project directory** (item 6 / #1314 B2): out-of-bounds ⇒ a tool error `cwd_out_of_project` / `invalid_cwd`, never a silent fallback, and the check **fails closed** (an unresolvable parent project dir rejects the child cwd rather than trusting the request dir). After M1 the child **builds its own jail at its own cwd** (`runner/worker.js:966`), so it no longer rides the parent's single jail. Consequence: children sitting in the parent's cwd ⇒ **parallel writes trample each other**; describe the capability as "context isolation + read-heavy parallelism" and nothing stronger.
 - A child's notes scope is the parent's `sessionId` and children deliberately get no note tools (§18.2) — that is deliberate, not an oversight.
@@ -1136,7 +1136,9 @@ Usage and liveness (post-M1): the child is a **run of its own**, so its usage la
 
 ### 18.6 Explicitly not done
 
-`notifyParent` delivery (it only logs a line), a child with its own cwd, recursive `delegate`, cross-process cancel, handing `tail` to the model, roster and ledger TTL archiving, per-FDE in-flight accounting across the fleet (that needs a migration), a roster DB table (once `removeRecord` is gone the roster is the host's archive responsibility anyway), a stop button for a child, and child runs appearing as history sessions.
+`notifyParent` delivery (it only logs a line), a child with its own cwd, recursive `delegate`, cross-process cancel, handing `tail` to the model, roster and ledger TTL archiving, per-FDE in-flight accounting across the fleet (that needs a migration), a roster DB table (once `removeRecord` is gone the roster is the host's archive responsibility anyway), and child runs appearing as history sessions.
+
+One item on that list has since been done: **a stop control for a child** (#1302 T6.3/D1). `DelegateActivityBar` renders a 停止 button on every live row (`queued` / `running` / `cancelling`, the last one disabled with a "stop already requested" label) and posts to **the child session's own** `POST /api/sessions/:id/stop` — which is the only way to stop a child while the parent session is idle, because the workbench's own stop action returns early when `activeRunId` is empty. Everything else above is still not done.
 
 ### 18.7 M1: the child run is forked by agentd as its own worker (issue #1301)
 

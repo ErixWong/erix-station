@@ -41,6 +41,16 @@ export const DELEGATE_ACTIVITY_FAIL_THRESHOLD = 3;
 export const DELEGATE_ACTIVITY_TICK_MS = 1000;
 
 /**
+ * H1（评审 cp-2612270024）：父空闲时那一发「补拉」的**退避重试**参数（1s 起，翻倍，封顶 30s）。
+ *
+ * 为什么不能是固定预算：父空闲时 `shouldPoll` 为假 ⇒ 没有轮询 timer、没有任何周期性唤醒源，
+ * 重试就成了入口的唯一驱动。预算用完后服务恢复也不会自己好（面板只有「暂不可读」那行灰字，
+ * 没有重试按钮）⇒ 入口永久停摆。导出是为了让单测能钉退避序列本身。
+ */
+export const IDLE_RETRY_MIN_MS = 1000;
+export const IDLE_RETRY_MAX_MS = 30_000;
+
+/**
  * 名册端点（**两个 id 都要编码**，路径段不许裸拼）。
  * 与抽屉那条 `delegateTranscriptUrl`（`lib/delegate.ts`）是**两个不同端点**：这条列名册，那条读账本。
  *
@@ -79,7 +89,9 @@ export interface DelegateActivityCardLike {
 export interface UseDelegateActivityOptions {
   /** 当前会话 id（`store.sessionId`）。空 ⇒ 不发请求（没有会话就没有名册）。 */
   sessionId: () => string | null | undefined;
-  /** 当前活跃 run（`store.es.activeRunId`）= 名册的 `parentRunId`。变 null ⇒ 立刻停（run 结束了）。 */
+  /** 当前活跃 run（`store.es.activeRunId`）= 名册的 `parentRunId`。变 null（run 结束）**不再清账**：
+   * issue #1302 E1 后退回「保留的最后那个父 run」继续拉名册（父空闲时子可能还在跑），
+   * 只有**换会话**或换成另一个 run 才清。 */
   activeRunId: () => string | null | undefined;
   /** 工具卡片集合（`store.es.toolCards` 的 values）。用 getter 注入 ⇒ 组件侧保持响应式追踪。 */
   cards: () => Iterable<DelegateActivityCardLike>;
@@ -122,6 +134,12 @@ export interface DelegateActivitySummary {
 /** 面板一行（名册 DTO 的 UI 白名单视图；字段缺席一律兜底成「没有」，不 throw）。 */
 export interface DelegateActivityItem {
   childRunId: string;
+  /**
+   * issue #1302 D1：这个子的**子会话 id**（名册 DTO 的 `sessionId`，#1300/#1301 后子就是真会话）。
+   * 缺席（旧子、无 `chat_sessions` 行）⇒ `''` ⇒「停它」不可用（不能拿空 id 去 POST）。
+   * 它是「能不能停 / 停哪一个」的唯一依据——拿父会话 id 停子会话会停错对象（父早已终态）。
+   */
+  childSessionId: string;
   /** 名册 state 原值（脏值 ⇒ `''` ⇒ 分级走 `unknown` 中性灰，**不猜**成 running）。 */
   state: string;
   /** 引擎 termination 的字符串（对象形态 ⇒ `''`，同 `lib/delegate.ts` 的 #212 口径）。 */
@@ -196,6 +214,9 @@ export function normalizeDelegateItems(raw: unknown): DelegateActivityItem[] {
     if (childRunId === '') continue;
     rows.push({
       childRunId,
+      // issue #1302 D1：名册里的子会话 id（`null`/缺席 ⇒ `''` = 没有，不猜）。有它才能对**子会话**
+      // 本身发起停止（父空闲时「停父」这条路在界面上根本不存在）。
+      childSessionId: asString(record.sessionId),
       state: asString(record.state),
       // 上游把对象形态的 termination 归一成 null（P2 读侧裁决），这里只可能收到字符串。
       termination: asString(record.termination),
@@ -255,6 +276,13 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
    * `null` = 响应里没这个字段（旧后端）⇒ `liveCount` 回退到「当前页现算」，行为与修前一致。
    */
   const aggregateLiveCount = ref<number | null>(null);
+  /**
+   * issue #1302 F1（评审 cp-2612262331）：服务端聚合的 `stale_count`（父 run 已终态时名册里仍写着
+   * 活态的条数）。为什么不能拿 `live_count` 代替：父终态时它**故意**是 0（stale 不是「在跑」），
+   * 而前端徒标/面板一见 0 就收 ⇒「父空闲、子卡在 running」这个唯一需要停子的状态下入口不可达。
+   * `null` = 旧后端没这个键 ⇒ 回退到「当前页里标了 stale 的活态行」现算。
+   */
+  const aggregateStaleCount = ref<number | null>(null);
   /** 1s 时钟（已跑时长的基准；只在轮询期间走表，面板收起/终态后不白跑）。 */
   const nowMs = ref(nowFn());
 
@@ -263,17 +291,76 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let clockTimer: ReturnType<typeof setInterval> | null = null;
   let failures = 0;
+  /**
+   * G1（评审 cp-2612270002）：空闲态补拉做成**待办状态**，不是一次性标记。
+   *
+   * 上一版先 `idleFetchedFor = rid` 再 `void poll()`，而 `poll()` 有好几条提前 return（单飞
+   * `inFlight`——父结束时旧请求正被 `stop()` abort、`inFlight` 要等异步 `finally` 才清；标签页隐藏；
+   * 无会话/无 run）与故障路径 ⇒ 那一发可能根本没发出去，标记却已被消耗 ⇒ 父空闲时永远拿不到
+   * stale 名册（入口又不可达）。现在：**只有真的采纳了响应才记成已拉**，其余一律保持待办，
+   * 并在「本轮单飞释放 / 可见性恢复 / 手动 refresh」这几个时机重试。
+   */
+  let idleFetchPending = '';
+  let idleFetchedFor = '';
+  /**
+   * H1（评审 cp-2612270024）：空闲补拉的重试是**带退避的定时器**，不是固定预算的微任务补发。
+   *
+   * 上一版只给 8 次预算：服务下线一会儿就用完，而父空闲时既没有轮询 timer、也没有别的唤醒源
+   * ⇒ 服务恢复了也不会自己好，面板那句「暂不可读」旁边又没有重试按钮 ⇒ 入口永久停摆。
+   * 现在：1s → 2s → 4s → … 封顶 30s，**不设永久放弃**：只要待办还在、store 还活着就继续试，
+   * 直到采纳到响应，或被 `reset()` / `stop()` / 作用域销毁拆掉定时器（定时器形态天然不会微任务风暴）。
+   */
+  let idleRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleRetryDelayMs = IDLE_RETRY_MIN_MS;
   /** 本发落定后需要再补一发（越界页夹回后自动续取）。 */
   let repoll = false;
 
-  /** 有会话且有活跃 run 时的 parentRunId；否则 `''`（空串 = 不轮询，且能当 watch 的「换 run」信号）。 */
-  const parentRunId = computed(() => {
+  /** 会话键（`''` = 没有会话）。**换会话是唯一必须清账的时机**（上一个会话的儿子不是这个会话的儿子）。 */
+  const sessionKey = computed(() => {
     const sid = options.sessionId();
-    const rid = options.activeRunId();
-    if (typeof sid !== 'string' || sid === '') return '';
-    if (typeof rid !== 'string' || rid === '') return '';
-    return rid;
+    return typeof sid === 'string' ? sid : '';
   });
+  /** 当前**活跃** run（`''` = 没有）；只作 watch 的「换 run / run 结束」信号，不直接驱动拉取。 */
+  const activeRunKey = computed(() => {
+    if (sessionKey.value === '') return '';
+    const rid = options.activeRunId();
+    return typeof rid === 'string' && rid !== '' ? rid : '';
+  });
+  /**
+   * issue #1302 E1：保留的父 run id（上一个非空 `activeRunId`）。
+   *
+   * 为什么必须有它：`useEventStream.ts` 在 `run_end` 里把 `activeRunId` 置空，而「父会话空闲、子还在跑」
+   * 恰好**就是那一刻**。旧实现在此刻 `reset()` 清空名册并停轮询 ⇒「停子」那颗按钮在唯一需要它的状态
+   * 下不可达（评审 E1）。这里只保留一个字符串（不是数据），清它的时机只有两个：换会话、换成另一个 run。
+   */
+  const retainedRunId = ref('');
+  /**
+   * 名册实际按哪个父 run 拉。**issue #1302 E1 后它不再等于「当前活跃 run」**：活跃 run 优先，
+   * 父空闲时退回保留的那个；两者都没有（**刷新页面时父已终态**——F1 最常见的到达路径）时，
+   * 只能从**还在触发的 delegate 工具卡**认（`triggerCardRunId`），否则 `parentRunId` 是空串
+   * ⇒ 一发都不发 ⇒ 徽标/面板连一个可说的事实都没有。
+   */
+  const parentRunId = computed(() => {
+    if (activeRunKey.value !== '') return activeRunKey.value;
+    if (retainedRunId.value !== '') return retainedRunId.value;
+    return triggerCardRunId.value;
+  });
+
+  /**
+   * F1 补口：最后一条「还在触发」的 delegate 卡的 `runId`（判据复用 `cardTriggers`，不另造）：
+   * 未决卡，或卡上那个子还写着活态。它就是「儿子挂在哪个父 run 上」的唯一证据。
+   * 取**后出现**的那条（卡片数组按流顺序）⇒ 多个历史卡时认最近的一个。
+   */
+  function triggerCardRunIdOf(): string {
+    let hit = '';
+    for (const card of options.cards()) {
+      const rid = typeof card.runId === 'string' ? card.runId : '';
+      if (rid === '') continue;
+      if (cardTriggers(card, rid).hit) hit = rid;
+    }
+    return hit;
+  }
+  const triggerCardRunId = computed(() => triggerCardRunIdOf());
 
   /** 本轮是否存在「值得为它轮询」的 delegate 卡（判据 1/2/7 的正身）。 */
   const hasTriggerCard = computed(() => {
@@ -308,9 +395,18 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     return items.value.every((item) => isDelegateTerminal(item.state));
   });
 
-  /** 纪律 3：终态即停（还留着 pending 卡就不停——那个卡可能还要再生子）。 */
+  /**
+   * 轮询开关（纪律 3）+ **F2（评审 cp-2612262331）：只对「父 run 还活着」的轮询负责**。
+   *
+   * 为什么要把判据换回 `activeRunKey` 而不是 `parentRunId`（含保留的那个）：`run_end` 不会把一张
+   * 未决的 delegate 工具卡变成已决，而名册里的 stale 行又永远不判「终态」⇒ 以保留 id 为判据时
+   * `shouldPoll` 在父结束后恒为 true，那个 2s 的 interval 会**永不停**（定时器挖在那儿一直打端点）。
+   * 父结束后名册不再自动拉：保留的数据照旧画（F1 的 `stale_count` 就是为这个状态服务的），
+   * 用户按「停止」/翻页/重开会话都会走一次性 `refresh()`（那里用的是 `parentRunId`，含保留值）。
+   */
   const shouldPoll = computed(
-    () => parentRunId.value !== ''
+    () => activeRunKey.value !== ''
+      && parentRunId.value !== ''
       && hasTriggerCard.value
       && !(allChildrenTerminal.value && !hasPendingCard.value),
   );
@@ -336,6 +432,18 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     () => aggregateLiveCount.value ?? pageLiveCount.value,
   );
   const hasLive = computed(() => liveCount.value > 0);
+  /**
+   * F1：当前页的 stale 现算回退（旧后端没 `stale_count` 时）。尺规与 `pageLiveCount` 同一条，
+   * 只是取**反**那一半：活态且 `activity.stale === true`（只认 `=== true`，缺字段不当真）。
+   */
+  const pageStaleCount = computed(
+    () => items.value.filter((item) => isDelegateLive(item.state) && item.activity.stale === true).length,
+  );
+  /** 「停在那里的孤儿」数：优先服务端全名册聚合，缺字段才回退到本页现算（与 `liveCount` 同构）。 */
+  const staleCount = computed(
+    () => aggregateStaleCount.value ?? pageStaleCount.value,
+  );
+  const hasStale = computed(() => staleCount.value > 0);
   /**
    * **降级态**：连续失败到阈值且**一条都没拉到过** ⇒ 「读不到」不等于「没有」。
    *
@@ -363,6 +471,31 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
       clearInterval(clockTimer);
       clockTimer = null;
     }
+  }
+
+  /** H1：拆掉空闲补拉的退避定时器（`reset()` / `stop()` / 作用域销毁 / 采纳响应都要走到）。 */
+  function clearIdleRetry(): void {
+    if (idleRetryTimer !== null) {
+      clearTimeout(idleRetryTimer);
+      idleRetryTimer = null;
+    }
+  }
+
+  /**
+   * H1：把空闲那一发排成**退避重试**（不是一次性补发，也不设永久放弃）。
+   * 只在「待办非空 + 父仍空闲 + 页面可见」时排；隐藏时不排（交回 `visibilitychange`，
+   * 那里会把退避重置）。隐藏期间 interval 也不该白烧，这是同一条口径。
+   */
+  function armIdleRetry(): void {
+    if (idleFetchPending === '' || activeRunKey.value !== '' || idleRetryTimer !== null) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    const delay = idleRetryDelayMs;
+    idleRetryDelayMs = Math.min(delay * 2, IDLE_RETRY_MAX_MS);
+    idleRetryTimer = setTimeout(() => {
+      idleRetryTimer = null;
+      if (idleFetchPending === '' || activeRunKey.value !== '') return;
+      void poll();
+    }, delay);
   }
 
   function abortInFlight(): void {
@@ -412,6 +545,7 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
       items.value = rows;
       const root = asRecord(dto);
       aggregateLiveCount.value = normalizeLiveCount(root?.live_count);
+      aggregateStaleCount.value = normalizeLiveCount(root?.stale_count);
       pagination.value = normalizePagination(root?.pagination, {
         page: page.value, pageSize: pageSize.value, itemCount: rows.length,
       });
@@ -424,6 +558,15 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
       loaded.value = true;
       failures = 0;
       error.value = false;
+      // G1：**只有真的采纳了这一发响应**才算「空闲态那一发已经拉到」（abort / 旧页 / 迟到的响应
+      // 都不算，它们上面已经 return 掉了）。
+      if (idleFetchPending !== '' && runId === idleFetchPending) {
+        idleFetchedFor = runId;
+        idleFetchPending = '';
+        // H1：采纳到了 ⇒ 退避回到起点、待定的重试定时器拆掉（不再多发）。
+        clearIdleRetry();
+        idleRetryDelayMs = IDLE_RETRY_MIN_MS;
+      }
     } catch (e) {
       if (own.signal.aborted || isAbortError(e)) return; // 主动打断不是故障（纪律 4）
       // 失败**静默**：保留上次数据（面板不闪、不红条），只有连续到阈值才置中性标记。
@@ -437,6 +580,9 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
         repoll = false;
         void poll();
       }
+      // H1：上面那一发若因 `inFlight` / abort / 旧页 / 故障被吃掉，待办仍在 ⇒ 排一次退避重试。
+      // 这就是「服务恢复后自己就好」的唯一驱动源（父空闲时没有轮询 timer 可拦）。
+      armIdleRetry();
     }
   }
 
@@ -462,6 +608,10 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   /** 拆掉一切（纪律 3 的落点；也是纪律 4 的共用收尾）。 */
   function stop(): void {
     clearTimers();
+    // H1：空闲补拉的退避定时器也一起拆（不泄漏）。这不破坏空闲重试：`stop()` 只由 `shouldPoll`
+    // 落假与作用域销毁触发，而那时待办要么刚挂上（首发走 `pumpIdleFetch` 的微任务，在途请求的
+    // `finally` 在 watch 之后才跑 ⇒ 重试在那之后才排），要么已由 `reset()` 清空。
+    clearIdleRetry();
     abortInFlight();
   }
 
@@ -473,8 +623,16 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     loaded.value = false;
     error.value = false;
     aggregateLiveCount.value = null;
+    aggregateStaleCount.value = null;
     repoll = false;
     failures = 0;
+    // G2（评审 cp-2612270002）：空闲补拉的状态也必须跟着清——否则「拉过空闲 run A ⇒ 切会话 ⇒
+    // 切回来」这一路上 `shouldPoll` 为假、标记又说「拉过了」⇒ 一发都不发，徽标与停子入口就此消失。
+    idleFetchPending = '';
+    idleFetchedFor = '';
+    // H1：重试的定时器与退避也一起清（否则换会话后旧退避还挂在表上）。
+    clearIdleRetry();
+    idleRetryDelayMs = IDLE_RETRY_MIN_MS;
     abortInFlight();
   }
 
@@ -500,17 +658,73 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     else void poll();
   }
 
-  // 换 run / 换会话（含 `activeRunId` 变 null）⇒ 先清账，再让下面的 watch 决定停不停。
-  watch(parentRunId, (next, prev) => {
-    if (next !== prev) reset();
+  // ⚠ **issue #1302 E1**：只有**换会话**与**换成另一个 run**才清账；父 run 结束（`activeRunId` 变空）
+  // **不清**，而是把那个 run id 交给 `retainedRunId` 继续用——面板是父空闲时停子的唯一入口。
+  // 「什么时候可以收起来」不靠这里：轮询由 `shouldPoll`（父不在了就停）收，面板由 `DelegateActivityBar`
+  // 对「活态 + 孤儿」计数的 watch 收（⇒ 两者都归 0 才会真的收起）。
+  watch([sessionKey, activeRunKey], ([sid, next], [prevSid, prev]) => {
+    if (sid !== prevSid) {
+      retainedRunId.value = '';
+      reset();
+      return;
+    }
+    if (next === prev) return;
+    if (next === '') {
+      retainedRunId.value = prev; // 父 run 结束：名册保留、轮询继续（E1）
+      return;
+    }
+    retainedRunId.value = '';      // 换成另一个 run：上一个 run 的儿子一项不剩
+    reset();
   });
+
+  /**
+   * F1/F2 + **G1（评审 cp-2612270002）**：父空闲时**不轮询，但要确保拉到一次**。
+   *
+   * 为什么需要：`shouldPoll` 改成「父还活着」后，「刷新页面时父已终态」这条最常见的到达路径上
+   * 一发请求都不会发 ⇒ `stale_count` 永远不知道 ⇒ 徽标不出、面板开不了（又是一个「入口不可达」）。
+   * 也不拿它当轮询：定时器一个不挖，只留一条**待办**；`idleFetchedFor` 只记「真的采纳过响应」的
+   * 那个 run（G1），所以单飞冲突 / abort / 隐藏 / 5xx 都不会把机会偷走。
+   * 父刚结束的那一刻也会走到这里 ⇒ 那一发把服务端的新口径（`live_count` 归 0、`stale_count` 归真）
+   * 拉回来，前端才能从「N 个在跑」改成「N 个状态未知」（不拿旧的活态数继续谎报）。
+   */
+  function pumpIdleFetch(): void {
+    const rid = idleFetchPending;
+    if (rid === '' || activeRunKey.value !== '') return;
+    // ⚠ 排到微任务：`activeRunId` 变空这一批效应里，`shouldPoll` 的 watch 会紧跟着 `stop()`
+    // ⇒ `abortInFlight()`，同步发的那发会被打断（G1 之后即便被打断也仍保留待办，这里只是让
+    // 第一次就尽量发出去）。微任务之间再判一次：用户可能已经开了新 run、或待办已被别的路径消费。
+    void Promise.resolve().then(() => {
+      if (idleFetchPending !== rid || activeRunKey.value !== '') return;
+      void poll();
+    });
+  }
+
+  // G2（评审 cp-2612270002）：`sessionKey` 也是这条待办的依赖——名册是**会话内**的事实，而
+  // 「切会话 ⇒ 切回来」这一路上 `parentRunId` / `activeRunKey` 可以一个都没变（空闲时父 run id
+  // 从工具卡认），不把会话列入依赖就没人重新挂待办 ⇒ 切回来一发都不发。
+  watch([sessionKey, parentRunId, hasTriggerCard, activeRunKey], ([, rid, trigger]) => {
+    if (rid === '' || trigger !== true || activeRunKey.value !== '') return;
+    if (idleFetchedFor === rid || idleFetchPending === rid) return;
+    idleFetchPending = rid;
+    pumpIdleFetch();
+  }, { immediate: true });
 
   // 轮询开关（纪律 3）：判据假 ⇒ 当场拆 timer + abort，不等下一拍。
   watch(shouldPoll, (on) => (on ? start() : stop()), { immediate: true });
 
   // 纪律 2 的后半句：重新可见 ⇒ 立刻补一发（隐藏期间 interval 照常走，只是 poll 自己 return）。
   const onVisibilityChange = (): void => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && shouldPoll.value) {
+    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+    if (shouldPoll.value) {
+      void poll();
+      return;
+    }
+    // G1：空闲态不轮询，但隐藏期间被挡掉的那一发仍挂着**待办** ⇒ 恢复可见就是它的正当补发时机
+    //（上一版这里只看 `shouldPoll` ⇒ 空闲态永远不补，那一发的机会就被隐藏吞掉了）。
+    if (idleFetchPending !== '' && activeRunKey.value === '') {
+      // H1：恢复可见 ⇒ 退避重置并**立刻**试一次（隐藏期间的等待不该继续累加到退避里）。
+      clearIdleRetry();
+      idleRetryDelayMs = IDLE_RETRY_MIN_MS;
       void poll();
     }
   };
@@ -557,6 +771,10 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     degraded,
     liveCount,
     hasLive,
+    staleCount,
+    hasStale,
+    /** F3：名册**当前在用的**父 run id（含父空闲时保留的那个）——「查看」拼 transcript URL 要用它。 */
+    rosterParentRunId: parentRunId,
     hasRows,
     nowMs,
     shouldPoll,

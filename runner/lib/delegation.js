@@ -198,6 +198,35 @@ export function withLedgerMirror(store, mirror, mirrorKey, onMirrorError = () =>
  * @param {(level:string,msg:string,fields?:Object)=>void} [o.logger]
  * @param {() => number} [o.clock]      可注入时钟
  */
+/**
+ * issue #1302 T7.2：**中断后唯一一份核对提示**（工具描述与子结局文本共用，不得两处各写一套）。
+ *
+ * 现场（M1 后）：父被 stop/崩溃后 resume，引擎按 `replayPolicy: 'per-tool-declaration'` **不重放**
+ * 挂起的 `delegate`，自己合成一条 `is_error:true` + `executionStatus:"interrupted"` 的结果
+ *（`erix-agent` `src/loop/orchestrator.js:5707-5745`，正文是上游硬编码的「It was not replayed;
+ * re-issue it yourself」）。但子 run 是在**另一个 worker 进程**里跑的：父被 stop 时若 agentd 离线，
+ * 子根本没人 abort，它可能已经改了半个仓库。上游那句只说「没重放」，不说「现场可能脏了」
+ * ⇒ 模型直接重发 delegate，在脏工作上再跑一轮。
+ *
+ * 宿主能动的两个模面（都在本站，**不改 node_modules/erix-agent**）：
+ *   ① `modelFacingDefinition.description`：resume 时工具定义仍会下发，「要不要重发」这个决定就
+ *      发生在模型读到它的那一刻；
+ *   ② `runChild` 把 abort/timeout 归一成子结局时的 `text`（父被停时真会读到）。
+ * 两处注入同一个常量 ⇒ 口径只有一份（上游文案改了也不会漂）。worker.js 的 `replayPolicy` 注释段
+ *（`runner/worker.js` 「per-tool-declaration」那一大块）指名仍在本仓的一侧。
+ */
+export const INTERRUPTED_CHILD_HINT = '⚠ 上一次子任务可能已经改了工作区的一半（未提交）：先跑 `git status`（必要时 `git diff`）核对现场，再决定是否重发 delegate。';
+
+/**
+ * 把核对提示追加到工具描述末尾（已有描述则空行分隔）。**幂等**：重复调用不会贴两遍——
+ * resume 可能重建定义，不幂等就会每轮在模型上下文里累一行噪声。
+ */
+export function withInterruptedChildHint(description) {
+  const base = typeof description === 'string' ? description : '';
+  if (base.includes(INTERRUPTED_CHILD_HINT)) return base;
+  return base ? `${base}\n\n${INTERRUPTED_CHILD_HINT}` : INTERRUPTED_CHILD_HINT;
+}
+
 export function createStationDelegation(o = {}) {
   const {
     parentRunId, parentCwd = process.cwd(), delegationDir,
@@ -281,8 +310,13 @@ export function createStationDelegation(o = {}) {
         elapsedMs: clock() - startedAt,
         budgetMs,
       });
+      // S2（评审 cp-2612262214）：子**自己报回来的** `aborted` / `timeout`（agentd 把中止当 `ok:true`
+      // 回包，`runner/agentd.js:2087-2092`）以前什么提醒都不带——它只走了成功分支。这类子同样
+      // 「不知道被停在哪一步」⇒ 与 reject 分支共用同一份常量，用 `withInterruptedChildHint` **追加**
+      // （不覆盖子自己的正文，也不重复贴）。`end_turn` / `failed` 等不追加。
+      const baseText = typeof res?.text === 'string' ? res.text : '';
       return {
-        text: typeof res?.text === 'string' ? res.text : '',
+        text: reason === 'aborted' || reason === 'timeout' ? withInterruptedChildHint(baseText) : baseText,
         termination: reason,
         verification: res?.verification,
         usage: res?.usage,
@@ -305,10 +339,13 @@ export function createStationDelegation(o = {}) {
         budgetMs,
         err: String(err?.message ?? err),
       });
-      return { text: '', termination: reason, error: String(err?.message ?? err) };
+      // issue #1302 T7.2：`aborted` / `timeout` 这两支子**可能已经动过工作区**（被停在哪一步只有
+      // 子自己知道，而它已经没了）⇒ 给模型的 `text` 不再是空串，而是与工具描述**同一份**核对提示；
+      // `failed`（子自己报错）不追加——它不是「现场不明」那种形状，拿错误信息就能判。
+      const hintText = (reason === 'aborted' || reason === 'timeout') ? INTERRUPTED_CHILD_HINT : '';
+      return { text: hintText, termination: reason, error: String(err?.message ?? err) };
     }
   }
-
   const tool = createDelegateTool({
     runChild,
     rosterDir,
@@ -326,8 +363,8 @@ export function createStationDelegation(o = {}) {
   // 克隆后删属性，绝不改引擎对象。评审 261226-02：描述里的 "run (optionally in background)" 也要去掉。
   const modelFacingDefinition = {
     ...tool.definitions[0],
-    description: String(tool.definitions[0].description ?? '')
-      .replace('run (optionally in background)', 'run'),
+    description: withInterruptedChildHint(String(tool.definitions[0].description ?? '')
+      .replace('run (optionally in background)', 'run')),
     inputSchema: {
       ...tool.definitions[0].inputSchema,
       properties: (() => {

@@ -251,6 +251,11 @@ class StopPool {
     // 与本文件「停止」判据无关，零行更新即可（真库无 coach 行时同样 0 行）；不把它当未知语句抛错。
     if (s.includes('UPDATE session_coach')) return { rows: [], rowCount: 0 };
 
+    // issue #1302 级联停止：本文件的会话**没有子会话**（判据是父会话自己的停止），级联读返回空集
+    // ⇒ `stopSession` 的级联段整体跳过（子谓词的仿真在 `session-stop-cascade.test.js`）。
+    // 只「无子」这一件事是真的：不仿真子的 SQL = 不在本文件里顺手把级联判据假通过。
+    if (s.includes('#1302 cascade')) return { rows: [], rowCount: 0 };
+
     throw new Error(`StopPool：未预期的 SQL\n${sql}`);
   }
 

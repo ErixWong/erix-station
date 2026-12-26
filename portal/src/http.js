@@ -4595,16 +4595,35 @@ async function handleStopSession(req, res, ctx, sessionId) {
   // 即时停止通道：SSE 下行 stop_request 只服务**已领起该 run 且还活着的** worker（#220）。
   // ⚠ 不是「断线兜底」：心跳 `stop_run_ids` 的谓词是 `status='cancelling'` 且 run 在该 worker 上报的
   //   runs 列表里（internal.js heartbeat），而认领 SQL 又排除 `cancelling`、reaper 的候选集也不含它——
-  //   ⇒ 容器离线 / worker 已死时，没有任何机制会把 `running → cancelling` 的 run 收敛成终态。
-  //   queued 分支已在本片直接终态（sessions.js stopSession，#277-A）；**运行中 run 的停止对账兜底属下一片**。
-  try {
-    internal.broadcastStopRequest(session.user.id, { run_id: result.run.id, session_id: sessionId });
-  } catch { /* 尽力推送：无 worker 在线不影响停止已落库 */ }
+  //   ⇒ 容器离线 / worker 已死时，没有任何机制会把 `running → cancelling` 的 run 收敛成终态
+  //   （子的这一半已由 sessions.js stopSession 的 `#1302 cascade terminal` 分支就地收敛，不再靠这里）。
+  // issue #1302 T6.5：**每一个被停的 run 都要推**（旧实现只推 `result.run.id` 一个）。
+  //   agentd 侧的 `cascadeAbortForegroundChildren` 只能停它自己领起的子；这里推的是「portal 已把
+  //   这些 run 标成 cancelling」的即时信号，活着的 worker 靠心跳 `stop_run_ids` 接住（谓词按 run id）。
+  //   已直接终态的那些（父 queued / 子无活租约）也照推：推一个已死的执行体是无害的噪声，
+  //   漏推一个活着的才是缺陷（与下面 `drain` 的判定互补）。
+  const stoppedRuns = [
+    ...(result.run ? [{ run_id: result.run.id, session_id: sessionId }] : []),
+    ...(Array.isArray(result.cascaded) ? result.cascaded.map((r) => ({ run_id: r.id, session_id: r.session_id })) : []),
+  ];
+  for (const r of stoppedRuns) {
+    try {
+      internal.broadcastStopRequest(session.user.id, r);
+    } catch { /* 尽力推送：无 worker 在线不影响停止已落库 */ }
+  }
   // #370：停止也可能是**终态产出点**——「queued 且未被领走」那条路 portal 直接把 run 写成 finished
   // （sessions.js stopSession，#277-A2）。那条 run 永远不会再有 U2 ⇒ 不在这里出队，它排的队就死了。
   // `running → cancelling` 不在这里投：它的终态出队由 worker 上报后的 finishRun 负责（同 run_end 归属）。
   if (result.run?.status === 'finished' || result.run?.status === 'failed') {
     await internal.drainQueueAfterRun(ctx.pool, result.run.id);
+  }
+  // issue #1302：级联终态化的**子 run** 同属「portal 是终态唯一产出者」那一类（agentd 离线 ⇒ 永不再
+  // 有 U2）⇒ 逐个出队。子会话排在自己会话的输入队列上，漏投就是子会话永久卡「有未完成输入」。
+  // `cancelling` 不投（与上面同口径：终态还没写，留给 worker/reaper 那侧的出队点）。
+  for (const c of result.cascaded ?? []) {
+    if (c.status === 'finished' || c.status === 'failed') {
+      await internal.drainQueueAfterRun(ctx.pool, c.id);
+    }
   }
   return sendJson(res, 200, result);
 }
