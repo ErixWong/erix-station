@@ -128,6 +128,28 @@ describe('⚪ 不得显绿（含旧后端漏过来的绿）', () => {
     expect(w.get('[data-test="git-light-label"]').text()).toBe('未检查');
     expect(w.get('[data-test="git-light-badge"]').attributes('title')).toContain('没有 git');
   });
+
+  it('读侧灰门（no_snapshot/stale/container_unavailable）**不许**说"服务端没有 git"（#1277 e2e 实测的假话）', () => {
+    for (const reason of ['no_snapshot', 'stale', 'container_unavailable']) {
+      const w = mountBadge({
+        payload: payloadOf({ light: 'grey', reason, partial: true, snapshot_available: false, git_available: false }),
+      });
+      const title = w.get('[data-test="git-light-badge"]').attributes('title') ?? '';
+      expect(title, reason).not.toContain('没有 git');
+      expect(w.get('[data-test="git-light-label"]').text()).toBe('未检查');
+    }
+  });
+
+  it('后端 reason=unknown（推送判不了）说"还没推送/没有上游"，表外 reason 才说"说不清"', () => {
+    const pushUnknown = mountBadge({ payload: payloadOf({ light: 'yellow', reason: 'unknown' }) });
+    const t1 = pushUnknown.get('[data-test="git-light-badge"]').attributes('title') ?? '';
+    expect(t1).toContain('还没推送');
+    expect(t1).not.toContain('不认识的状态');
+
+    const strange = mountBadge({ payload: payloadOf({ light: 'yellow', reason: 'made_up_reason' }) });
+    const t2 = strange.get('[data-test="git-light-badge"]').attributes('title') ?? '';
+    expect(t2).toContain('不认识的状态');
+  });
 });
 
 describe('动作：只预填，不发送（平台零 git 写）', () => {

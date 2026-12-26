@@ -2582,7 +2582,9 @@ export const en = {
       container_unavailable: 'The container that collects git status is not available right now.',
       no_snapshot: 'No git snapshot has been collected for this application yet.',
       stale: 'The snapshot is too old or its timestamp is invalid, so this is not a current answer.',
-      unknown: 'Unknown (the server reported a state this UI does not know)',
+      unknown: 'Not pushed yet, or there is no upstream to compare with (we cannot tell whether it matches the remote)',
+      unrecognized: 'The server reported a state this UI does not know',
+      noData: 'No current result (the check has not succeeded)',
     },
     tip: {
       partial: 'This result is incomplete: anything unchecked counts as unknown, not as wrapped up.',

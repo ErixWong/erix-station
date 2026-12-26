@@ -15,6 +15,7 @@ import {
   checkedAgo,
   dirtyRepoNames,
   gitLightDisplay,
+  gitLightReasonKey,
   type GitLightApiError,
   type GitLightPayload,
 } from '../lib/gitLight';
@@ -58,7 +59,11 @@ const tip = computed(() => {
   if (props.payload && props.payload.truncated_repos > 0) {
     parts.push(t('gitLight.tip.truncatedRepos', { count: props.payload.truncated_repos }));
   }
-  if (props.payload && !props.payload.git_available) parts.push(t('gitLight.tip.gitUnavailable'));
+  // ⚠ 只有**真的**是「没 git」才说这句话：读侧灰门（no_snapshot / stale / container_unavailable）也会
+  // 把 `git_available` 置 false（那是「没结论」，不是「宿主没 git」）——#1277 e2e 实测 tip 因此说过假话。
+  const gitMissing = !!props.payload
+    && (props.payload.reason === 'git_unavailable' || props.payload.repos.some((r) => r.reason === 'git_unavailable'));
+  if (gitMissing) parts.push(t('gitLight.tip.gitUnavailable'));
   if (display.value.state === 'green') parts.push(t('gitLight.tip.greenHonest'));
   if (props.error) parts.push(t('gitLight.tip.error', { status: props.error.status, code: props.error.code }));
   if (ago.value) parts.push(t('gitLight.tip.checkedAgo', { ago: ago.value }));
@@ -76,24 +81,13 @@ const dotClass = computed(() => ({
 const rows = computed(() => props.payload?.repos ?? []);
 
 function rowTip(row: { reason: string; light: string; branch: string | null; tracked_count: number; untracked_count: number; truncated: boolean; shell: boolean }): string {
-  const parts = [t(`gitLight.reason.${rowReasonKey(row.reason)}`)];
+  const parts = [t(gitLightReasonKey(row.reason))];
   if (row.shell) parts.push(t('gitLight.row.shellNote'));
   if (row.tracked_count > 0 || row.untracked_count > 0) {
     parts.push(t('gitLight.row.counts', { tracked: row.tracked_count, untracked: row.untracked_count }));
   }
   if (row.truncated) parts.push(t('gitLight.row.truncated'));
   return parts.join(' ');
-}
-
-/** 与 lib 同一张 reason→key 表（不自己拼，避免两边漂移）。 */
-function rowReasonKey(reason: string): string {
-  const known = [
-    'uncommitted', 'untracked', 'no_commits', 'unpushed_or_diverged', 'no_remote', 'no_upstream',
-    'never_fetched', 'detached', 'synced', 'no_repo', 'covered_by_outer_repo', 'empty',
-    'unchecked_partial', 'unchecked_failed', 'busy', 'unreadable', 'git_unavailable', 'shell', 'unknown',
-    'container_unavailable', 'no_snapshot', 'stale',
-  ];
-  return known.includes(reason) ? reason : 'unknown';
 }
 
 function prefillFinish(): void {

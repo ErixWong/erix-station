@@ -32,8 +32,7 @@ export const GIT_LIGHT_FRESH_MS = 60_000;
 
 /**
  * 三个「读侧灰」的 reason（**不是** facts 里的判定，而是「这一份快照没资格当结论」）。
- * 前端 `KNOWN_GIT_LIGHT_REASONS` 目前不认识它们 ⇒ 落 `gitLight.reason.unknown` 文案（不猜颜色，
- * 仍是灰）；文案补全在 #1277。
+ * 前端 `KNOWN_GIT_LIGHT_REASONS` 认识它们（各有专门文案，见 #1277）；颜色由 `unavailable()` 定为灰。
  */
 export const GIT_LIGHT_UNAVAILABLE_REASONS = Object.freeze(['container_unavailable', 'no_snapshot', 'stale']);
 

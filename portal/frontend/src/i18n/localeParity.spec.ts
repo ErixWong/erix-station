@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { en } from './locales/en';
 import { zhCN } from './locales/zh-CN';
 import { PREVIEW_PORT_STATES } from '../lib/previewPorts';
-import { KNOWN_GIT_LIGHT_REASONS } from '../lib/gitLight';
+import { GIT_LIGHT_REASON_FALLBACK_KEYS, KNOWN_GIT_LIGHT_REASONS } from '../lib/gitLight';
 
 const CJK = /[\u4e00-\u9fff]/;
 
@@ -236,8 +236,11 @@ describe('收工灯 gitLight.* 的语义红线（#359 / D9）', () => {
   const enLight = en.gitLight as unknown as Record<string, Record<string, string>>;
 
   it('reason 键集合与 lib 的已知表**逐字一致**（加 reason 不补文案、或文案漏进 unknown，都会红）', () => {
-    expect(Object.keys(zhLight.reason).sort()).toEqual([...KNOWN_GIT_LIGHT_REASONS].sort());
-    expect(Object.keys(enLight.reason).sort()).toEqual([...KNOWN_GIT_LIGHT_REASONS].sort());
+    // 集合 = 服务端 reason 枚举（`KNOWN_GIT_LIGHT_REASONS`）+ 前端自己的两个兜底键
+    // （`unrecognized` 表外 reason / `noData` 没有 payload）；两边各多一个都会红。
+    const expected = [...KNOWN_GIT_LIGHT_REASONS, ...GIT_LIGHT_REASON_FALLBACK_KEYS].sort();
+    expect(Object.keys(zhLight.reason).sort()).toEqual(expected);
+    expect(Object.keys(enLight.reason).sort()).toEqual(expected);
   });
 
   it('绿不许承诺"远端是最新的"：必须说"与你已知的远端一致"（同事推的你没 fetch 就看不见）', () => {
