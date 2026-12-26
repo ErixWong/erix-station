@@ -386,6 +386,44 @@ function countAgentdPings() {
   return (agentdFullLogs().match(/sse ping received/g) || []).length;
 }
 
+// issue #1290：worker 必须以**空 capability 集**运行。
+// 实测过的事实：agentd 由 `runner/entrypoint.sh` 保留了 ambient caps（SETUID|SETGID|KILL），而
+// `spawnWorker` 原先只 `fork({uid,gid})` —— 那一步只 setuid(2)、**不清能力** ⇒ worker（UID 1002）的
+// CapEff/CapAmb 仍是 0xe0，在它进程里 `setpriv --reuid=0 id` 直接得到 `uid=0(root)`，agent 跑的 shell
+// 子进程再整体继承 ⇒ 「worker 是低权限 UID」这条边界（runner §11.3）形同不存在。
+// 判据只卡 **CapPrm/CapEff/CapAmb 全零**，**不卡 CapBnd**：收窄 bounding set 需要 CAP_SETPCAP，容器
+// 没授它（deploy §6.2 注），实测 CapBnd 仍是 docker 交进来的 0xe0 —— 拿「CapBnd=0」当断言就是把一条
+// 不成立的期望写进验收（那条会永远红，且不说明任何事）。
+// worker 只在 run 在飞时存在 ⇒ 观察器必须**先于** sendMessage 起来。脚本经 stdin 落进容器再后台跑
+// （避开 host → sg → docker → sh 的三层引号转义），在容器内自轮询，抓到第一个 worker 就落盘退出。
+const WORKER_CAPS_SCRIPT = [
+  '#!/bin/sh',
+  '# written by wp3b e2e (issue #1290): 抓第一个出现的 worker 进程的身份行与能力行',
+  'OUT=/tmp/erix-worker-caps.txt',
+  'i=0',
+  'while [ $i -lt 300 ]; do',
+  '  p=$(ps -eo pid=,args= | grep -F "erix/worker.js" | grep -v grep | head -1 | cut -d" " -f1)',
+  '  if [ -n "$p" ]; then',
+  '    { ps -o uid=,pid=,args= -p "$p"; grep -E "^(Uid|Gid|Cap)" "/proc/$p/status"; } > "$OUT" 2>&1',
+  '    exit 0',
+  '  fi',
+  '  i=$((i + 1))',
+  '  sleep 0.2',
+  'done',
+  'echo "no worker process seen within ~60s" > "$OUT"',
+  '',
+].join('\n');
+
+function startWorkerCapsWatch() {
+  dockerStdin(`exec -i ${FDE_CONTAINER} sh -c "cat > /tmp/watch-worker-caps.sh"`, WORKER_CAPS_SCRIPT);
+  docker(`exec -d ${FDE_CONTAINER} sh /tmp/watch-worker-caps.sh`);
+}
+
+/** 读回观察器的落盘结果（没落盘返回空串，由断言报「没抓到 worker」而不是报错）。 */
+function readWorkerCaps() {
+  return safe(() => docker(`exec ${FDE_CONTAINER} cat /tmp/erix-worker-caps.txt`)) ?? '';
+}
+
 test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃恢复', { timeout: 15 * 60 * 1000 }, async (t) => {
   // #227.1：隔离跑法起栈前必过硬护栏（此前 wp3b 无护栏：端口/容器名/子网与共享栈同值不会挡，
   // 漏 BACKEND_SUBNET 只得到 Pool overlaps 崩溃）。共享跑法（无任何隔离信号）保持旧语义、跳护栏。
@@ -582,6 +620,7 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
 
     // 7) run 1：真实发消息（POST /api/sessions/:id/messages → 同事务落 transcript 用户轮次 + run 入队）
     //    → agentd claim → worker runToolLoop（mock LLM）→ 事件 seq → 终态 + run_end + usage
+    startWorkerCapsWatch(); // issue #1290：worker 只在 run 在飞时存在 ⇒ 观察器必须先起
     const run1 = await sendMessage(S.sessionId, '把登录按钮改成品牌色');
     await waitFor(() => {
       const st = psql(`SELECT status FROM runs WHERE id='${run1}'`);
@@ -590,6 +629,15 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
 
     assert.equal(psql(`SELECT status FROM runs WHERE id='${run1}'`), 'finished',
       `run 1 finished: ${psql(`SELECT termination::text FROM runs WHERE id='${run1}'`)}`);
+
+    // 7.1) issue #1290：worker 的能力集必须为空（判据与「为何不卡 CapBnd」见 WORKER_CAPS_SCRIPT 注释）。
+    const workerCaps = readWorkerCaps();
+    assert.ok(workerCaps.includes('erix/worker.js'),
+      `观察器必须真的抓到过 worker 进程（没抓到 = 采样窗口没盖住 run，不是通过）：${workerCaps}`);
+    for (const field of ['CapPrm', 'CapEff', 'CapAmb']) {
+      assert.ok(new RegExp(`${field}:\\s*0{16}`).test(workerCaps),
+        `worker 的 ${field} 必须全零（拿到 SETUID 就能 setuid(0) 变容器内 root）：${workerCaps}`);
+    }
     assert.equal(psql(`SELECT attempts FROM run_queue WHERE run_id='${run1}'`), '1', 'run 1 attempts=1');
 
     // 事件 seq 无空洞（session 内 messages 锚点行 + run_events 共享 last_seq 原子分配器；

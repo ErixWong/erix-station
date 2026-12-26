@@ -826,13 +826,14 @@ curl -s -o /dev/null -w '%{http_code}' -H 'Last-Event-ID: 999999999' .../events
 
 ### 3.8 容器进程模型冒烟（守住不变式 1；契约 = deploy §6.2 + runner §2.4/§11.3）
 
-> 对应 B7（agentd 跨 UID 杀 worker 需要 `CAP_KILL`）与 B12（单一 init，不是双 init）。在真机栈起来后跑（起一个 FDE 容器）；本地可用伪造 FDE 镜像（含 `station-agentd` 二进制）预验。
+> 对应 B7（agentd 跨 UID 杀 worker 需要 `CAP_KILL`）、B12（单一 init，不是双 init）与 #1290（worker 必须以**空能力集**运行）。在真机栈起来后跑（起一个 FDE 容器）；本地可用伪造 FDE 镜像（含 `station-agentd` 二进制）预验。
 
 | 用例 | 命令（真机 FDE 容器 `fde-alice`） | 预期 | 通过判据 |
 |---|---|---|---|
 | S1 单一 init | `docker inspect fde-alice --format '{{.HostConfig.Init}} {{.Path}}'` | `Init=true` 且 `Path` 是 `station-agentd`（**不是** `tini`） | 没有双 init（deploy §6.2/§1） |
 | S2 僵尸回收 | 在容器里起一个后台进程并让它退出后：`docker exec fde-alice ps -ef` | 没有 `<defunct>` / `Z` 状态残留 | tini 回收（deploy §6.2 注） |
-| S3 跨 UID kill（B7） | 认领一个 run；agentd（UID 1001）在 stop/lease_lost 时向 worker（UID 1002）发 `SIGTERM`→`SIGKILL`；用 `docker exec fde-alice ps -o uid,pid,cmd` 确认 worker 已退出 | worker 进程被终止，退出码合理，没有 `EPERM` 日志 | agentd 持有 `CAP_KILL` 且 `PR_SET_KEEPCAPS` 生效（deploy §6.2 注；失败就是 `EPERM`，需要切到同 UID/监督进程模型） |
+| S3 跨 UID kill（B7） | 认领一个 run；agentd（UID 1001）在 stop/lease_lost 时向 worker（UID 1002）发 `SIGTERM`→`SIGKILL`；用 `docker exec fde-alice ps -o uid,pid,cmd` 确认 worker 已退出 | worker 进程被终止，退出码合理，没有 `EPERM` 日志 | agentd 以 **ambient** 能力持有 `CAP_KILL`（deploy §6.2 注：`entrypoint.sh` 直接 `exec setpriv --ambient-caps=+setuid,+setgid,+kill`——实现里没有 `prctl(PR_SET_KEEPCAPS)`/`capset()` 这一步；失败就是 `EPERM`，需要切到同 UID/监督进程模型） |
+| S4 worker 能力集为空（#1290） | run 在飞时：`docker exec fde-alice sh -c 'p=$(pgrep -f -n "erix/worker.js"); grep -E "^Uid\|^Cap" /proc/$p/status'` | `Uid` 行是 1002，且 `CapPrm`/`CapEff`/`CapAmb` 全零；`CapBnd` 仍是 Docker 交进来的值（实际 `0xe0`） | `spawnWorker` 经 `setpriv --inh-caps=-all --ambient-caps=-all --no-new-privs` 起 worker（deploy §6.2 注 / runner §11.3）。`CapEff`/`CapAmb` 非零就意味着 worker 能 `setpriv --reuid=0 id` 变回容器内 root——那正是 #1290 修掉的实测症状，且 shell 子进程会整体继承。**不要**要求 `CapBnd=0`：收窄 bounding set 需要 `CAP_SETPCAP`，容器没授它 |
 
 ### 3.9 P1 对话验收用的 LLM mock 网关（deploy §7.3）
 

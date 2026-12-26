@@ -831,7 +831,8 @@ FDE 浏览器        portal                agentd               worker（execute
 
 **UID / 权限策略**：
 
-- **不同 UID 优先**：agentd 与 worker 用**不同 UID**（agentd 是唯一持 token 的进程；worker 以更低权限 UID 运行）。`child_process.fork` 支持 `uid/gid` 参数，在 fork 时切到 worker UID；worker env 里**剔除 `ERIX_STATION_TOKEN`**。
+- **不同 UID 优先**：agentd 与 worker 用**不同 UID**（agentd 是唯一持 token 的进程；worker 以更低权限 UID 运行）。UID 切换在 spawn 时发生，**走 `setpriv`，不是 `child_process.fork` 自带的 `uid/gid` 参数**（见下一条：那个参数只调 `setuid(2)`、不清任何能力——那正是 #1290 的洞）；worker env 里**剔除 `ERIX_STATION_TOKEN`**。
+- **能力怎么清（#1290）**：agentd 自己保留三件 **ambient** 能力（`SETUID`/`SETGID`/`KILL`，由 `runner/entrypoint.sh` 授予），而 ambient 能力同时活过 `setuid(2)` 与 `execve`。修复前实测：worker（UID 1002）`CapEff=CapAmb=0xe0`，在它进程里 `setpriv --reuid=0 id` 就得到 `uid=0(root)`，`lib/shell-tools.js` 的 `spawn('bash')` 又整体继承。故 `spawnWorker` 经 `setpriv --reuid=<workerUid> --regid=<workerGid> --init-groups --inh-caps=-all --ambient-caps=-all --no-new-privs` 起 worker（`runner/agentd.js` 的 `buildWorkerSpawn`）——切 UID 与清能力必须在**同一次 exec** 完成，worker 拿到空能力集。开发机上当前 UID 就等于 worker UID 时，省掉 `--reuid/--regid/--init-groups`（非 root 下 setpriv 换身份会失败），清 caps 三项仍保留。`setpriv` 起不来时 agentd **让该 run 失败**（`release` + `fork_failed`），**不回退裸 fork**——裸 fork 就是本条要修的洞。
 - **同 UID 时的取舍**：若镜像只有单用户（无法建第二个 UID），边界退化为「仅进程约定」——同 UID 下任何进程可读同 UID 进程的 `/proc/<pid>/environ`（含注入 token 的 env）。取舍：要么接受「worker 能读到 token」的残余风险（见下），要么给 agentd/worker 建两个 UID（推荐，模板默认做）。
 
 **`/proc/<pid>/environ` 可读性**：token 经 env 注入 → 出现在 agentd 的 `/proc/<pid>/environ`。同 UID 进程可读；不同 UID 下 Linux 默认权限阻断跨 UID 读取。这是「同 UID = 进程约定不可靠」的根因。
