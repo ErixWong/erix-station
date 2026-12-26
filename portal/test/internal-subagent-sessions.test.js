@@ -1256,8 +1256,11 @@ test('N22 对照前提（防恒真）：同夹具但不触发补偿 ⇒ 同一 t
   const first = await callTask(pool);
   const queue = pool.insertedQueue[0];
   assert.equal(queue.claim_token, first.claim_token, '夹具前提：响应里回的就是队列行上那个 token');
-  queue.lease_until = new Date(Date.now() + 90_000);
+  // 评审 cp-2612261749：把租约设成一个**比续租结果小**的未来值（30s），这样「续租真的延长了」才能被证：
+  // 若先设成 90s，续租同样写 now+90s ⇒ 断言「> now+60s」在没续上也成立。
+  queue.lease_until = new Date(Date.now() + 30_000);
   queue.status = 'claimed';
+  const leaseBefore = queue.lease_until.getTime();
 
   const hb = await heartbeat(pool, {
     container: { id: CONTAINER, fde_name: 'fde-1' },
@@ -1267,6 +1270,7 @@ test('N22 对照前提（防恒真）：同夹具但不触发补偿 ⇒ 同一 t
   });
   assert.equal(hb.runs[0].lease, 'renewed',
     `token 与租约都有效时必须续得上（否则 N21 的 lease_lost 是夹具白给的），实际：${JSON.stringify(hb.runs[0])}`);
-  assert.ok(new Date(pool.insertedQueue[0].lease_until).getTime() > Date.now() + 60_000,
-    '续租真的写到了队列行上（推到 90s 后）');
+  const leaseAfter = new Date(pool.insertedQueue[0].lease_until).getTime();
+  assert.ok(leaseAfter > leaseBefore, `续租真的把租约往后推了（before=${leaseBefore} after=${leaseAfter}）`);
+  assert.ok(leaseAfter > Date.now() + 60_000, '续到 90s 后（LEASE_SECONDS 口径）');
 });

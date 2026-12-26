@@ -2989,15 +2989,20 @@ function isParentSpawnable(status) {
  *   不再能通过后续任何一次 token 校验。
  *
  * ⚠ 但 fence 的保证只能给到**它真的能保证的那一步**（评审 cp-2612261741，别写宽）：
- *   - 只能保证「**之后还会做 token 校验的**操作」被拒：其它 internal 写端点是 `409 lease_lost`
- *     （`assertClaimToken`），而 **`heartbeat` 不是 409**——它回 HTTP 200，逐条目给
- *     `runs[].lease='lease_lost'`（`internal.js` 的心跳循环）。
+ *   - 只能保证「**之后还会做 token 校验的**操作」被拒：**到达 token 校验**的其它 internal 写端点
+ *     是 `409 lease_lost`（`assertClaimToken`），而 **`heartbeat` 不是 409**——它回 HTTP 200，逐条目给
+ *     `runs[].lease='lease_lost'`（`internal.js` 的心跳循环）。注意有些写端点**先**做 `runs.status`
+ *     检查：例如 `putRound` 的 `fetchRun` 先判 `isTerminal` ⇒ 终态的子会先拿 `409 run_terminal`，
+ *     根本走不到 token 校验（评审 cp-2612261749）。
  *   - **在飞的那一笔关不住**：`putRound` 这类写路径是**三条语句**（`fetchRun` → `assertClaimToken`
  *     → 单独的 `INSERT transcript_rounds`，见 `internal.js:1789-1805`）⇒ 「检查已过、补偿随后
  *     提交、INSERT 才执行」的那一笔**仍可能落库**。这是既有写路径「检查与写不在同一原子语句」的
  *     通性，不是本端点新引入的，本端点也不假装能修它。
- *   - **补偿失败时什么都还没撤销**：`claim_token` 与租约**尚未撤销**（重放拿到的 token 甚至还能用），
- *     兜底只有 reaper（`max_attempts=1` + 90s 租约到期后收敛为 `failed`）⇒ 别把「补偿失败」说成即时撤销。
+ *   - **补偿事务报错 / 回滚（含取连接失败）时什么都还没撤销**：`claim_token` 与租约**尚未撤销**
+ *     （重放拿到的 token 甚至还能用），兜底只有 reaper（`max_attempts=1` + 90s 租约到期后收敛为
+ *     `failed`）⇒ 别把「补偿失败」说成即时撤销。⚠ 但 `compensated:false` **不**等于没撤销：补偿里
+ *     `UPDATE runs ... RETURNING` 0 行（子已被别人收掉）时函数仍会继续清 `run_queue` 并提交
+ *     ⇒ token/租约照样被撤（评审 cp-2612261749）。
  *   所以结论是：「补偿 + 409」与「子已建好、随后父被取消」在**终态上**收敛（子终态 + 写被逐步 fence），
  *   而不是“补偿一提交世界就干净了”——无需阻止那个交错（它本来就不是错）。
  *
