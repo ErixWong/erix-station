@@ -19,6 +19,15 @@ export const MSG = {
    * （item 4：停父不杀错）。
    */
   SUBAGENT_RUN_REQUEST: 'subagent_run_request',
+  /**
+   * issue #1303 T9（erix-agent 0.40.1 脱离式后台子）：worker → agentd，取消一个**本进程不持有**的子 run。
+   * 前台子在父的 `owned` 表里、库直接 abort；脱离式后台子不在 owned（父可能已退出、子在 agentd 的独立
+   * worker 里跑）⇒ `createDelegateTool` 的 `cancelChild` 口子转交这里。agentd 找 `state.runs` 里的子 ctx：
+   * 在跑 ⇒ `abortRun` 后回 `{ok:true, aborted:true}`；不在（已终态/从没起）⇒ 回 `{ok:false, reason:"not_found"}`
+   * ⇒ worker 侧 `cancelChild` 抛错 ⇒ 库归一成 `{ok:false, reason:"cancel_failed"}`（不许谎称取消成功）。
+   * `{ child_run_id }` ⇒ `SUBAGENT_CANCEL_RESPONSE`（请求/响应式，走 `ipcRequest` 的 req_id 通道）。
+   */
+  SUBAGENT_CANCEL_REQUEST: 'subagent_cancel_request',
   APPROVAL_REQUEST: 'approval_request',
   RUN_FINISHED: 'run_finished',
   LOG: 'log',
@@ -48,6 +57,21 @@ export const MSG = {
   RUN_START: 'run_start',
   STORE_RESPONSE: 'store_response',
   SUBAGENT_RUN_RESPONSE: 'subagent_run_response',
+  /** issue #1303 T9：`SUBAGENT_CANCEL_REQUEST` 的回包（同 req_id）。`{ok:true, aborted:true}` 或 `{ok:false, reason}`。 */
+  SUBAGENT_CANCEL_RESPONSE: 'subagent_cancel_response',
+  /**
+   * issue #1303（评审 #1322）：agentd → worker，通知某个 **detached 子已终态**（agentd 已写名册/还租约）。
+   * worker 收到后从 `detachedLive` 存活集删除（isRunAlive 随之变 false），避免父进程还活着时陈旧项长期保活。
+   * fire-and-forget（无 req_id、不需回包），形状 `{ child_run_id }`；父已退出/断连则收不到，best-effort。
+   */
+  SUBAGENT_CHILD_TERMINAL: 'subagent_child_terminal',
+  /**
+   * issue #1303（评审 #1322 P1-3）：agentd → worker，**启动父 worker 时**播种它名下仍在跑的 detached 子 runId 列表。
+   * `detachedLive` 只在旧父 worker 内存里；父崩溃重排后新 worker 首次 reconcile 会把被保留、仍在跑的子误判
+   * `interrupted` ⇒ agentd 在 RUN_START 前下发本列表，worker 收到即同步 `detachedLive.add`（确保首个 reconcile 前已在集）。
+   * fire-and-forget（无 req_id），形状 `{ child_run_ids: string[] }`；旧 worker（未实现）收不到则按旧行为。
+   */
+  SUBAGENT_LIVE_CHILDREN: 'subagent_live_children',
   APPROVAL_DECISION: 'approval_decision',
   ABORT: 'abort',
   /**
