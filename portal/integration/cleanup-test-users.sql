@@ -82,6 +82,14 @@ DELETE FROM usage_ledger WHERE user_id IN (SELECT id FROM tgt)
 DELETE FROM port_allocations WHERE id IN (SELECT id FROM tgt_alloc);
 
 -- 主体层
+-- issue #1299（0070 给 chat_sessions 加了 `parent_run_id → runs(id)`、`parent_session_id →
+-- chat_sessions(id)`，两条都 NO ACTION、无级联）：一个测试用户名下若有子会话（kind='subagent'），
+-- 子的 parent_run_id 指着同用户父 run（在 tgt_run）。本脚本先 `DELETE FROM runs` 再 `DELETE FROM
+-- chat_sessions`⇒ 删父 run 时子上还挂着 parent_run_id → 撞 `chat_sessions_parent_run_id_fkey`。
+-- ⇒ 删 runs 之前先把子的 parent_run_id 置空。parent_session_id 不用动：父会话与子会话同属一个
+-- 用户、同在 tgt_sess，会在下面那一条 `DELETE FROM chat_sessions` 里一起删除（自引用外键允许同语句
+-- 一起删）；且子会话有 CHECK `kind='main' OR parent_session_id IS NOT NULL`，置 NULL 反而违反它。
+UPDATE chat_sessions SET parent_run_id = NULL WHERE parent_run_id IN (SELECT id FROM tgt_run);
 DELETE FROM runs         WHERE id IN (SELECT id FROM tgt_run);
 DELETE FROM chat_sessions WHERE id IN (SELECT id FROM tgt_sess);
 DELETE FROM containers   WHERE id IN (SELECT id FROM tgt_container);
@@ -115,8 +123,8 @@ SELECT '残留检查' AS check,
        (SELECT count(*) FROM chat_sessions WHERE user_id NOT IN (SELECT id FROM users)) AS orphan_sessions,
        (SELECT count(*) FROM runs WHERE session_id NOT IN (SELECT id FROM chat_sessions)) AS orphan_runs;
 
--- 保留账号确认
-SELECT login, role, status FROM users ORDER BY login;
+-- 保留账号确认（#1299 顺手修既有缺陷：`users.role` 列已不存在，现在用户角色在 `role_id` FK → roles）。
+SELECT u.login, r.name AS role, u.status FROM users u LEFT JOIN roles r ON r.id = u.role_id ORDER BY u.login;
 
 -- 记得单独收尾（DB 之外）：测试 FDE 容器/网络/工作区
 --   docker rm -f fde-<name>; docker network rm fde-<name>
