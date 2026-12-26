@@ -324,7 +324,7 @@
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
 //   · 0.40.0 → **0.40.1**（工单 chore-261227-02）抬号时的复核现场（本 worktree 现跑；对照面 =
-//     `npm pack` 解包的 0.40.0 发布包 `/tmp/ea0400/package`，并先验装着的 `node_modules/erix-agent/src`
+//     `npm pack` 解包的 0.40.0 发布包，并先验装着的 `node_modules/erix-agent/src`
 //     对 0.40.1 发布包（tarball `shasum` = `b2afe6f339401e9e33e1d0377866e79eea427f3b`）的 `diff -rq` **无输出**）：
 //     ① `src/loop/termination.js` 对 0.40.0 `diff -q` **rc=0**（逐字节相同）⇒ reason 字面值集合逐字相同；
 //     ② `src/loop/orchestrator.js` 与 `src/loop/orchestrator.d.ts` 对 0.40.0 `diff -q` **均 rc=0**
