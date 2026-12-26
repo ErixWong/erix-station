@@ -25,7 +25,7 @@ const PARENT_CLAIM = 'parent-claim-token';
 class Pool {
   constructor({ sessions = [], runs = [], leases = [], childSessions = [], childRows = [], parentSessionMissing = false,
     platformPromptRow, platformPromptThrows, fdeGitHost, parentRunStatus, inputTextReadFails,
-    compensationThrows, connectThrowsAt } = {}) {
+    compensationThrows, compensationNoRow, connectThrowsAt } = {}) {
     this.parentSessionMissing = parentSessionMissing;
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
@@ -74,6 +74,8 @@ class Pool {
     // 小项①：让「锚点在但取文读不到」可造（`fetchInputTextByMessageId` 返回 null）。
     this.inputTextReadFails = inputTextReadFails === true;
     this.compensationThrows = compensationThrows === true;
+    // issue #1302 T7.1：造「子已被别人收掉」⇒ 补偿的 `UPDATE … WHERE status='running'` 命中 0 行。
+    this.compensationNoRow = compensationNoRow === true;
     // P2（评审 cp-2612261730）：让「取连接」这一步自己失败（池耗尽 / 连接报错都发生在 connect() 上）。
     // 按第几次 `connect()` 抛：主流程占第 1 次，补偿的第 2 次才是要害（放 try 外就会 500）。
     this.connectThrowsAt = connectThrowsAt ?? 0;
@@ -237,13 +239,16 @@ class Pool {
     if (q.includes('UPDATE runs') && q.includes("SET status = 'failed'")
       && q.includes('parent_run_not_active_after_child_commit')) {
       if (this.compensationThrows === true) throw new Error('compensation update exploded');
+      if (this.compensationNoRow === true) return { rows: [], rowCount: 0 }; // 已被 reaper/worker 收掉
       const run = this.insertedRuns.find((r) => r.id === params[0] && r.status === 'running');
       if (!run) return { rows: [], rowCount: 0 };
       run.status = 'failed';
       run.error = JSON.parse(params[1]);
       run.termination = { reason: 'aborted', detail: 'parent_run_not_active_after_child_commit' };
       run.ended_at = new Date();
-      return { rows: [{ id: run.id }], rowCount: 1 };
+      // issue #1302 T7.1：产品的 `RETURNING` 现在多取 `session_id`（子的 seq 轴在子会话上），
+      // 假池照真库一样把它回出去。
+      return { rows: [{ id: run.id, session_id: run.session_id }], rowCount: 1 };
     }
     if (q.includes('UPDATE run_queue') && q.includes("SET status = 'cancelled'")) {
       const queue = this.insertedQueue.find((x) => x.run_id === params[0]);
@@ -260,7 +265,14 @@ class Pool {
         if (clears(/lease_until\s*=\s*NULL/)) queue.lease_until = null;
         if (clears(/claimed_at\s*=\s*NULL/)) queue.claimed_at = null;
       }
-      return { rows: [], rowCount: queue ? 1 : 0 };
+      // issue #1302 T7.1：补偿的出队语句现在 `RETURNING attempts`（合成 run_end 的 `attempt` 取真值）。
+      return { rows: queue ? [{ attempts: queue.attempts }] : [], rowCount: queue ? 1 : 0 };
+    }
+    // issue #1302 T7.1：补偿同事务合成的 `run_end`（以前本假池把它当「旁路读」吐空集 ⇒ 写没写看不见）。
+    if (q.includes('INSERT INTO run_events')) {
+      const [run_id, session_id, seq, client_event_id, payloadJson] = params;
+      (this.runEvents ??= []).push({ run_id, session_id, seq, client_event_id, type: 'run_end', payload: JSON.parse(payloadJson) });
+      return { rows: [{}], rowCount: 1 };
     }
     // ⑦c issue #1300 判据 N21：把补偿后的子交给**真实写者路径**（`heartbeat`）验 fence。
     // 只需要 heartbeat 自己那四条语句的最小分流；语义与真库一致：token 不匹配 / 租约不在 ⇒ 不续。
@@ -1151,6 +1163,51 @@ test('N18 防线 3（提交后复核 + 补偿）：COMMIT 后看到 cancelling �
     '上关事务正常提交，补偿另开一个小事务（不能把补偿塞进已提交的连接里）');
   assert.ok(pool.sqlLog.some((x) => /UPDATE runs[\s\S]*SET status = 'failed'/.test(x)), '补偿真的发了 runs 的终态 UPDATE');
   assert.ok(pool.sqlLog.some((x) => /UPDATE run_queue[\s\S]*SET status = 'cancelled'/.test(x)), '补偿真的发了出队 UPDATE');
+});
+
+test('#1302 T7.1 补偿同事务合成 run_end（子会话界面不会永远挂「运行中」）+ additive last_reason', async () => {
+  // 补偿把 `runs.status` 收成了 failed，但事件流里从来没有它的死法 ⇒ 历史回放/子会话页面拿不到
+  // 终态事件（M1 后子是真会话，这不再只是「少一条事件」而是「界面以为还在跑」）。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
+  });
+  await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+
+  const childRun = pool.insertedRuns[0];
+  assert.equal(childRun.error.code, 'parent_run_not_active', '既有契约：error.code 不改');
+  assert.equal(childRun.error.last_reason, 'parent_run_not_active', 'additive：runs.error 里直接看得见死因');
+
+  const ends = (pool.runEvents ?? []).filter((e) => e.run_id === childRun.id && e.type === 'run_end');
+  assert.equal(ends.length, 1, '补偿必须合成恰一条 run_end（撤掉修复 ⇒ 这里是 0）');
+  assert.equal(ends[0].session_id, childRun.session_id, '事件挂在**子会话**上（拿父会话分配 seq 会写错流）');
+  assert.equal(ends[0].client_event_id, `${childRun.id}:final:run_end`, '幂等键照 reaper/stopSession 同形');
+  assert.equal(ends[0].payload.last_reason, 'parent_run_not_active');
+  assert.equal(ends[0].payload.termination.detail, 'parent_run_not_active_after_child_commit');
+  assert.equal(ends[0].payload.error.code, 'parent_run_not_active', '载荷里的 error 与 runs.error 同源');
+  assert.equal(ends[0].payload.attempt, 1, 'attempt 取队列行的真值（子队列行是已认领建的 ⇒ 1，不是 0）');
+
+  // 同事务：合成的事件必须落在补偿那个小事务里（提交后补写 = 崩溃丢事件，#288 已定口径）。
+  const sqls = pool.sqlLog.map((x) => String(x));
+  const begins = sqls.map((s, i) => (/^BEGIN/.test(s) ? i : -1)).filter((i) => i >= 0);
+  const commits = sqls.map((s, i) => (/^COMMIT/.test(s) ? i : -1)).filter((i) => i >= 0);
+  const ins = sqls.findIndex((s) => /INSERT INTO run_events/.test(s));
+  assert.ok(begins.length === 2 && commits.length === 2, `补偿必须另开一个小事务：${JSON.stringify(pool.txLog)}`);
+  assert.ok(ins > begins[1] && ins < commits[1], `run_end 的 INSERT（${ins}）必须在补偿事务内（BEGIN=${begins[1]} / COMMIT=${commits[1]}）`);
+});
+
+test('#1302 T7.1 反例：补偿没改到行（已被别人收掉）⇒ 不得凭空合成 run_end', async () => {
+  // `UPDATE … WHERE status='running'` 命中 0 行时，本函数仍会清队列并提交（既有语义）；
+  // 但终态事件只能由**真的写了终态的那一方**写，否则同一个 run 会出现两条 run_end
+  //（真库上直接撞 `run_events_run_end_key`）。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
+    compensationNoRow: true,
+  });
+  const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.compensated, false, '一行都没改到 ⇒ compensated=false（既有语义不变）');
+  assert.equal((pool.runEvents ?? []).length, 0, '不得替别人写终态事件');
 });
 
 test('N18b 补偿自己失败 ⇒ 仍是 409（不是 500），只留一条 warn，兜底交给 reaper', async () => {

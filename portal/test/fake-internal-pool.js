@@ -217,11 +217,13 @@ export class FakeInternalPool {
       };
     }
 
-    // ---- finishRun：锁 run 行（SELECT id, session_id, status FROM runs WHERE id FOR UPDATE）----
-    if (sql.includes('SELECT id, session_id, status FROM runs') && sql.includes('WHERE id')) {
+    // ---- finishRun / reaper：锁 run 行（SELECT id, session_id, status[, trigger_kind] FROM runs … FOR UPDATE）----
+    // issue #1302 T7：reaper 的锁定读多取一个 `trigger_kind`（子的终态要说真话）；fake 跟着透传，
+    // 没种子该列的旧夹具得到 `null` ⇒ 走父口径（与真库上非子 run 的行为一致）。
+    if (sql.includes('SELECT id, session_id, status') && sql.includes('FROM runs') && sql.includes('WHERE id')) {
       const runId = params[0];
       const r = this._run(runId);
-      return { rows: r ? [{ id: r.id, session_id: r.session_id, status: r.status }] : [] };
+      return { rows: r ? [{ id: r.id, session_id: r.session_id, status: r.status, trigger_kind: r.trigger_kind ?? null }] : [] };
     }
 
     // ---- assertClaimToken / heartbeat / release / events 读 run_queue 单行 ----
@@ -495,19 +497,23 @@ export class FakeInternalPool {
       return { rows: [] };
     }
 
-    // ---- release：runs 收敛（字面量 status）----
+    // ---- release / reaper：runs 收敛（字面量 status）----
     if (sql.includes('UPDATE runs SET status=')) {
       const [runId] = params;
       const r = this._run(runId);
       if (r) {
-        const before = { status: r.status, hadEndedAt: 'ended_at' in r, ended_at: r.ended_at };
+        const before = { status: r.status, hadEndedAt: 'ended_at' in r, ended_at: r.ended_at, hadError: 'error' in r, error: r.error };
         if (sql.includes("'finished'")) r.status = 'finished';
         else if (sql.includes("'queued'")) r.status = 'queued';
         else if (sql.includes("'failed'")) r.status = 'failed';
         if (sql.includes('ended_at')) r.ended_at = Date.now();
+        // issue #1302 T7.1：reaper 分支 ② 现在把终态 `error` 当**参数**传（父/子两套文案），
+        // 旧写法是 SQL 里的字面量。fake 跟着记下来，判据才能读到 `runs.error`。
+        if (sql.includes('error=$2::jsonb') && params[1] != null) r.error = JSON.parse(params[1]);
         if (this._txn) this._txn.undo.push(() => {
           r.status = before.status;
           if (before.hadEndedAt) r.ended_at = before.ended_at; else delete r.ended_at;
+          if (before.hadError) r.error = before.error; else delete r.error;
         });
       }
       return { rows: [] };
