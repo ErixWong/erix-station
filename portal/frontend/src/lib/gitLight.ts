@@ -103,8 +103,9 @@ export function parseGitLightPayload(raw: unknown): GitLightPayload | null {
     counts: { red: num(counts.red), yellow: num(counts.yellow), grey: num(counts.grey), green: num(counts.green) },
     partial: bool(raw.partial),
     git_available: raw.git_available !== false,
-    // 缺格（旧后端没这格）按可用处理，交给 `light`/`reason` 兜灰；只有显式 `false` 才判为不可信。
-    snapshot_available: raw.snapshot_available !== false,
+    // fail-closed（#1277 评审）：只有**字面 `true`** 才算「快照可用」。缺格 / 非布尔 / 显式 false 一律按
+    // 不可信处理 ⇒ `gitLightDisplay` 强制落灰。portal 与前端同版本发布，这格一定在；宁可不显绿。
+    snapshot_available: raw.snapshot_available === true,
     truncated_repos: num(raw.truncated_repos),
     checked_at: str(raw.checked_at),
   };
@@ -152,8 +153,13 @@ export function gitLightDisplay(payload: GitLightPayload | null): GitLightDispla
   let state: GitLightState = known ? (payload.light as GitLightState) : 'grey';
   // #1277 读侧灰门：快照不可信（无快照 / 过期 / 容器不在）⇒ 强制灰，**灰吃绿**。
   // 后端已把这三种 reason 判灰（`projectGitLightFacts.unavailable`）；这层防旧后端把 stale 洗成绿。
-  const snapshotUnreliable = payload.snapshot_available === false || GIT_LIGHT_UNAVAILABLE_REASONS.includes(payload.reason);
+  // `snapshot_available !== true`（缺格 / 非布尔 / false）同样按不可信 —— fail-closed。
+  const snapshotUnreliable = payload.snapshot_available !== true
+    || GIT_LIGHT_UNAVAILABLE_REASONS.includes(payload.reason);
   if (snapshotUnreliable) state = 'grey';
+  // 不认识的 reason ⇒ 不猜颜色（#1277 评审）：后端给了这张表外的判定，说明契约对不上，
+  // 这时候拿着 `light: 'green'` 显绿就是把「不认识」当成「已收工」。落灰 + unknown 文案。
+  if (!KNOWN_REASONS.includes(payload.reason)) state = 'grey';
   if (payload.partial && state === 'green') state = 'grey'; // 后端已兜，这层防旧后端与未来回归
   const needsAction = state === 'red' || state === 'yellow';
   return { state, reasonKey: gitLightReasonKey(payload.reason), needsAction };
