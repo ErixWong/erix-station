@@ -59,6 +59,12 @@ export const MSG = {
   SUBAGENT_RUN_RESPONSE: 'subagent_run_response',
   /** issue #1303 T9：`SUBAGENT_CANCEL_REQUEST` 的回包（同 req_id）。`{ok:true, aborted:true}` 或 `{ok:false, reason}`。 */
   SUBAGENT_CANCEL_RESPONSE: 'subagent_cancel_response',
+  /**
+   * issue #1303（评审 #1322）：agentd → worker，通知某个 **detached 子已终态**（agentd 已写名册/还租约）。
+   * worker 收到后从 `detachedLive` 存活集删除（isRunAlive 随之变 false），避免父进程还活着时陈旧项长期保活。
+   * fire-and-forget（无 req_id、不需回包），形状 `{ child_run_id }`；父已退出/断连则收不到，best-effort。
+   */
+  SUBAGENT_CHILD_TERMINAL: 'subagent_child_terminal',
   APPROVAL_DECISION: 'approval_decision',
   ABORT: 'abort',
   /**

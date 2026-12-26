@@ -277,6 +277,13 @@ export function createStationDelegation(o = {}) {
   const isRunAlive = ({ runId }) => detachedLive.has(runId);
 
   /**
+   * issue #1303（评审 #1322）：收到 agentd 的 detached 子终态通知时，把该 runId 从存活集删。
+   * worker 顶层 IPC 处理器收到 `SUBAGENT_CHILD_TERMINAL` 后调（经 worker.js 的 `detachedTerminalSink` 桥接）。
+   * best-effort：删不删都不得影响终态（roster/租约已由 agentd 落盘）；只为了让 `isRunAlive` 不长期谎报“活”。
+   */
+  const markChildTerminal = (runId) => { detachedLive.delete(runId); };
+
+  /**
    * 透传给 `createDelegateTool` 的取消口子（0.40.1）：不在本进程 owned 的 runId 的 cancel 转交这里。
    * 没接 `submitCancelRequest` ⇒ 不接线（保持旧的 `not_owned`）。抛错 ⇒ 库归一成 `cancel_failed`。
    */
@@ -421,6 +428,8 @@ export function createStationDelegation(o = {}) {
     transcriptPathFor,
     // issue #1303 T9：暴露内部谓词供单测直接驱动（非对外契约）：后台子派发后 isRunAlive 应为 true。
     isRunAlive,
+    // issue #1303（评审 #1322）：worker 收到 detached 终态通知后调，从存活集删除（isRunAlive 随之变 false）。
+    markChildTerminal,
     /**
      * 站内 `delegate` 的收口包装（#1299）。
      * · `model` 非空：`runChild` 请求里没有 model 字段，传了会被静默忽略 ⇒ 响亮拒绝。

@@ -433,3 +433,23 @@ test('T9-WIRING worker.js：submitRunRequest 带 background/max_concurrent、sub
   assert.match(WORKER_SRC, /submitRunRequest:[\s\S]*background[\s\S]*max_concurrent/, 'worker 把 background + max_concurrent 发给 agentd');
   assert.match(WORKER_SRC, /submitCancelRequest:[\s\S]*ipcRequest\(\s*MSG\.SUBAGENT_CANCEL_REQUEST/, 'worker 取消口子落到 ipcRequest(SUBAGENT_CANCEL_REQUEST)');
 });
+
+// ---------------------------------------------------------------------------
+// issue #1303 评审 #1322：detached 终态通知把陈旧项从存活集删（isRunAlive 不再长期谎报“活”）
+// ---------------------------------------------------------------------------
+test('T9-TERMINAL-SINK markChildTerminal：detached 子终态通知后 isRunAlive 变 false', async () => {
+  const { del } = mk({ handler: async (req) => ({ __childRunId: req.childRunId }) });
+  const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
+  const out = await del.execute({ action: 'run', task: 'x', cwd: os.tmpdir(), background: true }, ctx);
+  assert.equal(del.isRunAlive({ runId: out.runId }), true, '派发后先为活');
+  del.markChildTerminal(out.runId); // 模拟 worker 收到 SUBAGENT_CHILD_TERMINAL
+  assert.equal(del.isRunAlive({ runId: out.runId }), false, '终态通知后应从存活集删除');
+});
+
+test('T9-TERMINAL-WIRING worker 处理 SUBAGENT_CHILD_TERMINAL→detachedTerminalSink；agentd 终态尽力发通知（源码锁）', () => {
+  assert.match(WORKER_SRC, /case MSG\.SUBAGENT_CHILD_TERMINAL:/, 'worker 有 SUBAGENT_CHILD_TERMINAL 分支');
+  assert.match(WORKER_SRC, /detachedTerminalSink\(\s*msg\.child_run_id\s*\)/, '分支把 child_run_id 交给 sink');
+  assert.match(WORKER_SRC, /detachedTerminalSink = \(rid\) => \{ delegation\?\.markChildTerminal\(rid\); \}/, 'sink 接到 markChildTerminal');
+  const agentdSrc = fs.readFileSync(path.join(RUNNER_DIR, 'agentd.js'), 'utf8');
+  assert.match(agentdSrc, /type: MSG\.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx\.runId/, 'agentd 在 detached 终态尽力发通知');
+});

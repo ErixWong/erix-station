@@ -177,6 +177,13 @@ let runStart = null;
 // ---------------------------------------------------------------------------
 export const pendingStore = new Map(); // req_id -> {resolve, reject}（#1314 B1：导出供单测断言无残留）
 
+/**
+ * issue #1303（评审 #1322）：agentd 发来 detached 子终态通知时，从本进程 `detachedLive` 存活集删除。
+ * 模块级挂接（`startRun` 里的局部 `delegation` 对顶层 `process.on('message')` 不可见），
+ * 起 run 时设为 `(runId)=>delegation.markChildTerminal(runId)`，run 结束置 null。
+ */
+let detachedTerminalSink = null;
+
 process.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
@@ -237,6 +244,13 @@ process.on('message', (msg) => {
       }
       break;
     }
+    case MSG.SUBAGENT_CHILD_TERMINAL:
+      // issue #1303（评审 #1322）：agentd 报某个 detached 子已终态 ⇒ 从 isRunAlive 存活集删除（best-effort
+      // 通知，无 req_id、不需回包）。父已退出/断连时收不到，不影响终态（roster/租约已由 agentd 落盘）。
+      if (typeof msg.child_run_id === 'string' && msg.child_run_id !== '' && detachedTerminalSink !== null) {
+        try { detachedTerminalSink(msg.child_run_id); } catch { /* best-effort */ }
+      }
+      break;
     case MSG.STEER_ARM:
       // 只装标记（见上面 steerArmed 的注释）。重复投递幂等；run 已结束时无 abortController 也无妨。
       steerArmed = true;
@@ -1379,9 +1393,12 @@ async function startRun(msg) {
             + `${fields.err ? ` ${fields.err}` : ''}${fields.notification ? ` ${fields.notification}` : ''}`,
         }),
       });
+      // issue #1303（评审 #1322）：接上 detached 子终态通知的去活钩子（agentd 发 SUBAGENT_CHILD_TERMINAL 时调）。
+      detachedTerminalSink = (rid) => { delegation?.markChildTerminal(rid); };
     } catch (err) {
       // delegation 是加分项：装配失败只 warn，**不把 run 打死**（同 notes/skills 的降级口径）。
       delegation = null;
+      detachedTerminalSink = null;
       sendIpc(process, {
         type: MSG.LOG, run_id: runId, level: 'warn',
         msg: `delegate unavailable, run continues without it: ${String(err?.message ?? err)}`,
