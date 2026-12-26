@@ -16,7 +16,7 @@
 // env ERIX_AGENTD_CAPACITY 可调），同 cwd 两个 run 各自隔离（run 数据/notes/transcript/artifacts
 // 全 per-run/per-session），工作文件碰撞由用户 git 自治。
 
-import { fork } from 'node:child_process';
+import { fork, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -40,6 +40,8 @@ import { resolveShellMaxTimeoutMs } from './lib/shell-tools.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = path.join(__dirname, 'worker.js');
+// issue #1275：git-light 扫描子进程入口（agentd spawn **自己**执行这个文件，降权 + 最小 env）。
+const GIT_LIGHT_PATH = path.join(__dirname, 'lib', 'git-light.js');
 
 // ---------------------------------------------------------------------------
 // 配置（env §10 / deploy-contract §6.2）
@@ -245,6 +247,9 @@ async function internalRequest(method, p, { body, claimToken, retries = 0, timeo
   // §4.5 错误分类
   const retryable = res.status >= 500 || res.status === 429;
   const err = new InternalError(res.status, code, message, retryable);
+  // issue #1275：把服务端带的 `error.details` 挂上（否则采集侧拿不到 409 `version_conflict` 的
+  // `details.current_version`，只能盲置 0）。**只加属性，不改错误语义**。
+  if (data && typeof data === 'object' && data.error && data.error.details !== undefined) err.details = data.error.details;
 
   // lease_lost / run_terminal / 其余 4xx → 不重试（由调用方按语义处理）。
   // （旧 `checkpoint_stale` 同批退役：那是快照表的 revision CAS 专有的 409，issue #640。）
@@ -1757,6 +1762,8 @@ async function onWorkerFinished(ctx, msg) {
   // issue #64 R1：终态确认后、清场前捕获产物（best-effort，不阻塞）。
   if (runTerminalConfirmed) await captureRunArtifact(ctx);
   cleanupRun(ctx, { archiveRunData: runTerminalConfirmed });
+  // issue #1275：run 大概率改了仓库 ⇒ 终态后补采一次（fire-and-forget，不阻塞终态与 capacity 释放）。
+  triggerGitLightAfterRun();
 }
 
 /**
@@ -2060,6 +2067,243 @@ async function heartbeatLoop() {
 }
 
 // ---------------------------------------------------------------------------
+// issue #1275：git-light 周期采集（采集侧；聚合在 portal 读侧 #1276）
+//
+//   agentd（唯一持 token、唯一 HTTP 客户端）
+//     └─ 每 30s 单飞 + run 完成时补采 → spawn 降权扫描子进程（worker UID、caps 清空、最小 env 无 token）
+//           → 子进程 stdout 打 facts JSON → agentd 校验 → PUT /api/internal/git-light
+//
+// 为什么多一道子进程：git 要看用户仓库（外部输入），而 agentd 的 env 里就躺着 `ERIX_STATION_TOKEN`；
+// 把扫描放进**降权 + 清 caps + 自己拼 env** 的子进程，token 就不会经由 `/proc/<pid>/environ`
+// 或子进程继承链泄露给 git（与 #1273 artifacts / #1290 worker spawn 同一个思路）。
+// ---------------------------------------------------------------------------
+
+/** 扫描子进程的硬闸：超时与 stdout 上限（超限即杀，不喂无限内存）。 */
+const GIT_LIGHT_SCAN_TIMEOUT_MS = 15_000;
+const GIT_LIGHT_SCAN_MAX_STDOUT_BYTES = 1024 * 1024;
+/**
+ * 周期间隔（issue #1275 定为 30s）。**故意不做成 env**：本站有个闸要求「runner 读的每个 env 名
+ * 三腿齐（compose / provisioner / fde-proxy 放行）」（`portal/test/deploy-env-delegate.test.js` 活二①），
+ * 而本单只许改 `runner/`；一个不要求现场可调的间隔，不值得拉三腿。真要改就改这一行。
+ */
+const GIT_LIGHT_INTERVAL_MS = 30_000;
+
+/** 单飞与版本账本（版本按 cwd 各记一份；首次 0）。单测直接读写本对象。 */
+export const gitLightState = {
+  inFlight: false,
+  /** run 完成时的补采请求落在飞的那一轮结束后补一轮（不能因为“正在扫”就丢掉“刚跑完”这一次）。 */
+  pendingAfter: false,
+  /** `~/projects/<name>` → 上一次成功的版本号（或 409 回读到的真相）。 */
+  versions: new Map(),
+  counters: { scans: 0, reported: 0, conflicts: 0, skipped: 0, failed: 0 },
+};
+
+/**
+ * 扫描子进程的 spawn 规格（纯函数，便于单测钉 argv/env）。
+ * dev 分支与 #1290 `buildWorkerSpawn` 同口径：同 uid 时省 `--reuid/--regid/--init-groups`，
+ * **清 caps 三项永不省**。
+ */
+export function buildGitLightScanSpawnSpec({
+  workerUid,
+  workerGid,
+  cwdAbs,
+  name,
+  nodePath = process.execPath,
+  modulePath = GIT_LIGHT_PATH,
+  pathEnv = process.env.PATH,
+  currentUid = (typeof process.getuid === 'function' ? process.getuid() : null),
+} = {}) {
+  const execArgv = [];
+  if (!(currentUid !== null && workerUid === currentUid)) {
+    execArgv.push(`--reuid=${workerUid}`, `--regid=${workerGid}`, '--init-groups');
+  }
+  // 清 caps 三项：agentd 持有的 capability 不能随 fork 漏进看用户仓库的进程。
+  execArgv.push('--inh-caps=-all', '--ambient-caps=-all', '--no-new-privs', nodePath, modulePath, '--cwd', cwdAbs);
+  if (name) execArgv.push('--name', name);
+  // ⚠ 必须把目标 uid 同步给子进程：子进程本身就是降权后的那个 uid（容器里 = 1002），
+  // 它里面的 git 只能走「同 uid ⇒ 只清 caps」分支；不传则子进程会再试一次 `--reuid` 而 EPERM
+  // ⇒ 所有仓库全部 `unchecked_partial`（假「没判完」，不假绿但等于采集不到）。
+  execArgv.push('--worker-uid', String(workerUid), '--worker-gid', String(workerGid));
+  return {
+    execPath: 'setpriv',
+    execArgv,
+    // ⚠ env 是**拼出来的**，不是 `process.env`：agentd 的 env 里有 `ERIX_STATION_TOKEN`。
+    // `NODE_OPTIONS` / `LD_*` 也一律进不来（拼不出 = 带不进）。
+    env: { PATH: pathEnv, HOME: '/nonexistent', LC_ALL: 'C' },
+  };
+}
+
+/** 枚举要扫的 cwd：`<home>/projects` 下的一级目录（跳过点目录 / 非目录 / symlink）。 */
+export function listGitLightProjects({ home = CFG.home } = {}) {
+  const projectsRoot = path.join(home, 'projects');
+  let entries;
+  try { entries = fs.readdirSync(projectsRoot, { withFileTypes: true }); } catch { return []; }
+  const out = [];
+  for (const e of entries) {
+    if (!e.isDirectory() || e.isSymbolicLink()) continue;
+    if (!e.name || e.name.startsWith('.') || e.name === '..' || e.name.includes('/')) continue;
+    out.push({ name: e.name, abs: path.join(projectsRoot, e.name), cwd: `~/projects/${e.name}` });
+  }
+  return out.sort((a, b) => (a.cwd < b.cwd ? -1 : a.cwd > b.cwd ? 1 : 0));
+}
+
+/**
+ * spawn 一次扫描子进程。**任何异常都 resolve `{ok:false,reason}`**（本轮该 cwd 跳过）——
+ * 扫描失败绝不能抛到心跳/事件循环里。
+ */
+export function runGitLightScan({
+  cwdAbs,
+  name,
+  spawnImpl = spawn,
+  timeoutMs = GIT_LIGHT_SCAN_TIMEOUT_MS,
+  maxStdoutBytes = GIT_LIGHT_SCAN_MAX_STDOUT_BYTES,
+  workerUid = CFG.workerUid,
+  workerGid = CFG.workerGid,
+} = {}) {
+  return new Promise((resolve) => {
+    const spec = buildGitLightScanSpawnSpec({ workerUid, workerGid, cwdAbs, name });
+    let child;
+    try {
+      // cwd 给文件系统根：不要把 agentd 自己的目录当作子进程 cwd（那也是一个用户可见的仓库候选）。
+      child = spawnImpl(spec.execPath, spec.execArgv, { cwd: '/', env: spec.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      resolve({ ok: false, reason: `spawn_threw:${err?.code ?? err?.message ?? 'error'}` });
+      return;
+    }
+    let buf = '';
+    let bytes = 0;
+    let stderrTail = '';
+    let settled = false;
+    let timer = null;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(r);
+    };
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+      finish({ ok: false, reason: 'timeout' });
+    }, Math.max(1, timeoutMs));
+    child.stdout?.on('data', (d) => {
+      bytes += d.length;
+      if (bytes > maxStdoutBytes) {
+        try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+        finish({ ok: false, reason: 'stdout_too_large' });
+        return;
+      }
+      buf += d.toString('utf8');
+    });
+    // stderr 只留末尾 2KB（诊断用，**不上报**，避免把仓库内容透传给 portal）。
+    child.stderr?.on('data', (d) => { stderrTail = (stderrTail + d.toString('utf8')).slice(-2048); });
+    child.on('error', (err) => finish({ ok: false, reason: `spawn_error:${err?.code ?? err?.message ?? 'error'}` }));
+    child.on('close', (code) => {
+      if (code !== 0) { finish({ ok: false, reason: `exit_${code}`, stderrTail }); return; }
+      let parsed;
+      try { parsed = JSON.parse(buf); } catch { finish({ ok: false, reason: 'bad_json' }); return; }
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.repos)) { finish({ ok: false, reason: 'bad_shape' }); return; }
+      finish({ ok: true, facts: parsed });
+    });
+  });
+}
+
+/**
+ * 扫 + 报一轮（单飞）。返回 `{ skipped } | { scanned, reported, conflicts, failed }`。
+ * 失败一律**不重试**（不排队）：git-light 快照是易失状态，丢掉一份的归宿就是被下一轮覆盖（#1274 同理）。
+ */
+export async function gitLightScanOnce({
+  request = internalRequest,
+  home = CFG.home,
+  scanImpl = runGitLightScan,
+  logImpl = log,
+  store = gitLightState,
+} = {}) {
+  if (store.inFlight) {
+    store.counters.skipped += 1;
+    return { skipped: 'in_flight' };
+  }
+  store.inFlight = true;
+  const summary = { scanned: 0, reported: 0, conflicts: 0, failed: 0 };
+  try {
+    for (const p of listGitLightProjects({ home })) {
+      // issue #1275 复 audit（独立评审 2026-12-26）：revoke / shutdown 期间不再继续扫下一个项目——
+      // 一轮串行扫描（每项目一个子进程）会把退出时间拖过 30s 的等待。
+      if (state.shutdown || state.revokeReason) break;
+      summary.scanned += 1;
+      // eslint-disable-next-line no-await-in-loop —— 一个 cwd 一个子进程，串行才叫“单飞”
+      const scan = await scanImpl({ cwdAbs: p.abs, name: p.name });
+      if (!scan?.ok) {
+        summary.failed += 1;
+        store.counters.failed += 1;
+        logImpl('warn', 'git-light scan skipped', { cwd: p.cwd, reason: String(scan?.reason ?? 'unknown') });
+        continue; // 本轮该 cwd 跳过：不发 PUT、不动版本号
+      }
+      const baseVersion = store.versions.get(p.cwd) ?? 0;
+      try {
+        // `retries: 0`：`internalRequest` 本身不重试（重试在 `withRetry`），这里显式写死以免将来有人
+        // 给它加重试默认值时静默变成“排队重试”。
+        const res = await request('PUT', '/git-light', {
+          body: { cwd: p.cwd, base_version: baseVersion, facts: scan.facts },
+          retries: 0,
+        });
+        const next = Number.isInteger(res?.data?.version) ? res.data.version : baseVersion + 1;
+        store.versions.set(p.cwd, next);
+        summary.reported += 1;
+        store.counters.reported += 1;
+      } catch (err) {
+        if (err?.status === 409 && err?.code === 'version_conflict') {
+          // CAS 冲突 ⇒ **丢弃本次 DTO**，用服务端回读到的真相作下一轮的 base（拿不到 ⇒ 置 0，下一轮再试）。
+          const cur = Number(err?.details?.current_version);
+          store.versions.set(p.cwd, Number.isInteger(cur) ? cur : 0);
+          summary.conflicts += 1;
+          store.counters.conflicts += 1;
+          logImpl('info', 'git-light version conflict', { cwd: p.cwd, base: baseVersion, current: Number.isInteger(cur) ? cur : null });
+          continue;
+        }
+        // 其它失败（网络/5xx/400）：记 log 丢弃本轮，不排队、不重试。
+        summary.failed += 1;
+        store.counters.failed += 1;
+        logImpl('warn', 'git-light report failed', { cwd: p.cwd, code: String(err?.code ?? 'unknown'), msg: String(err?.message ?? err) });
+      }
+    }
+    return summary;
+  } finally {
+    store.inFlight = false;
+    if (store.pendingAfter) {
+      store.pendingAfter = false;
+      // 在飞期间发生过 run 完成 ⇒ 补一轮（否则“刚跑完的那个 run 改了仓库”会被错过）。
+      void gitLightScanOnce({ request, home, scanImpl, logImpl, store }).catch(() => {});
+    }
+  }
+}
+
+/** run 终态后的补采：fire-and-forget（热路径上绝不阻塞），在飞则置 pendingAfter 补一轮。 */
+function triggerGitLightAfterRun() {
+  if (gitLightState.inFlight) { gitLightState.pendingAfter = true; return; }
+  void gitLightScanOnce().catch((err) => log('warn', 'git-light post-run scan failed', { msg: String(err?.message ?? err) }));
+}
+
+/** 周期采集循环（与 heartbeatLoop 同样：shutdown / revoke 即返，不拖退出）。 */
+async function gitLightLoop({ intervalMs = GIT_LIGHT_INTERVAL_MS, sliceMs = 1000, scanOnce = gitLightScanOnce } = {}) {
+  // issue #1275 复 audit（独立评审 2026-12-26）：**不能** 一次 `sleep(30s)` 再查 revoke——`beginRevoke`
+  // 只置 `revokeReason`（不打断 sleep），而 `main` 的 `Promise.all` 在等本循环返回 ⇒ revoke 被拖到
+  // 最多 30s+（再加一轮串行扫描）。改成按 1s 切片睡，每片都查 shutdown/revoke，收敛延迟 ≤1s。
+  for (;;) {
+    if (state.shutdown || state.revokeReason) return;
+    for (let waited = 0; waited < intervalMs; waited += sliceMs) {
+      await sleep(Math.min(sliceMs, intervalMs - waited));
+      if (state.shutdown || state.revokeReason) return;
+    }
+    try {
+      await scanOnce();
+    } catch (err) {
+      // `gitLightScanOnce` 内部已吃掉逐 cwd 的失败；这里只是防“结构性异常”打断循环。
+      log('warn', 'git-light loop iteration failed', { msg: String(err?.message ?? err) });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 优雅退出（§2/§14）
 // ---------------------------------------------------------------------------
 function shutdown() {
@@ -2132,7 +2376,7 @@ async function main() {
   // issue #79：冷启动 gate——首次心跳成功（models 下行就位）后才放行 claimLoop；
   // 心跳持续故障按 hbInitMaxWaitMs 超时兜底放行（warn，走占位回退），不阻塞启动。
   await initialHeartbeatGate();
-  await Promise.all([claimLoop(), heartbeatLoop()]);
+  await Promise.all([claimLoop(), heartbeatLoop(), gitLightLoop()]);
   // 两个决策循环返回（正常退出/revoke/token_revoked）即收敛退出，残留流由 process.exit 关断。
   sse.stop();
   void sseTask;
@@ -2182,6 +2426,9 @@ export {
   killChildGroups, mcpCatalogResponse, mcpPlatformCallResponse,
   // 「代 worker 取配置」的**承重项是 token**，所以必须能让单测注入假 fetch 验一遍请求头。
   internalRequest as testInternalRequest,
+  // issue #1275：git-light 采集侧的单测可见面（非对外契约）。函数本身就地 `export function`，
+  // 这里只补三个模块内常量（不上对外契约，只是让单测能钉“超时/上限不是随手写的数”）。
+  GIT_LIGHT_PATH, GIT_LIGHT_SCAN_TIMEOUT_MS, GIT_LIGHT_SCAN_MAX_STDOUT_BYTES, GIT_LIGHT_INTERVAL_MS, gitLightLoop,
   // issue #500：`withRetry` 的重试判据是 `err instanceof InternalError && err.retryable`，
   // 所以「有限重试」那条用例必须能造**真**实例（造一个只长得像的错误对象会被判成不可重试 ⇒ 假绿）。
   InternalError,
