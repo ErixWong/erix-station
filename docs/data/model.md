@@ -1236,7 +1236,7 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
   the parent was stopped and would insert another `pending` row — producing a run right after the user pressed stop.
   Written in the same transaction by `stopSession` / `archiveSession` / offboarding; cleared by `postMessage` when the
   user speaks again (`trigger_kind = 'user_send'` only, so a synthetic run cannot un-block it).
-- Two partial indexes, both predicated on `status IN ('pending','delivering')`: `subagent_run_notifications_pending_idx` starts with `parent_session_id` (the deliverer fetching one parent's open rows, oldest first) and `subagent_run_notifications_open_created_idx` starts with `created_at` (the periodic sweep asking 'which parents have waited longest', which has to cross parents — with only the parent-leading index that question is a per-parent scan）. Because
+- Two partial indexes, both predicated on `status IN ('pending','delivering')`: `subagent_run_notifications_pending_idx` starts with `parent_session_id` (the deliverer fetching one parent's open rows, oldest first) and `subagent_run_notifications_open_created_idx` starts with `created_at` (the periodic sweep asking 'which parents have waited longest', which has to cross parents — with only the parent-leading index that question is a per-parent scan). Because
   the deliverer must also re-pick **expired claims** (`delivering` with `claimed_at` older than 60s) — a row left
   there by a crash would otherwise be selectable by nobody.
 

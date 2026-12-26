@@ -404,13 +404,22 @@ ones, whitespace collapse, a length cap) and, like the body, pass `escapeUntrust
 `cutUnits`, which steps back off a split surrogate pair (a lone high surrogate would otherwise be hidden by the
 ellipsis and then break JSON), and the fact line uses the same helper rather than its own `slice`; the whole prompt is
 bounded by `NOTIFY_PROMPT_MAX_CHARS` — staying under `MAX_MESSAGE_CONTENT_LENGTH` is load-bearing, because
-oversize is a `400` and the retry path would recompute the same oversize prompt forever.
+oversize is a `400`, `400` is **not** on the permanent-reject list, so the batch goes back to `pending` with its
+stored prompt and would recompute the same oversize text forever. The cap is therefore enforced by **measuring the
+assembled prompt**: the per-item allowance above is only a starting point, and if the assembled text (fact lines,
+boundary markers and `escapeUntrusted`'s neutralization included) is over the cap, the allowance shrinks and the
+prompt is re-assembled — proportional shrink first, because a single hard cut of the whole prompt would lop off the
+last blocks' `END` markers; the whole-prompt `cutUnits` clamp is only the backstop for the pathological case where
+the boundaries alone exceed the cap.
 
 **14.4 Trigger points.** Immediately after each `drainQueueAfterRun` (user input outranks a notification, and the
 call order is what guarantees it), and a periodic sweep in the reaper loop for the shapes an event trigger cannot
 cover: a child ended by `compensateAbandonedChildRun` whose parent's terminal moment already passed, and batches
 that were released back to `pending`. The sweep's candidate query is ordered by the **oldest** pending row per
-parent (`ORDER BY MIN(created_at)`, served by `subagent_run_notifications_open_created_idx`) and skips parents
+parent (`ORDER BY MIN(created_at)`; the partial index `subagent_run_notifications_open_created_idx` keeps the scan
+inside the open states, but it does **not** hand over that order — with `GROUP BY parent_session_id` the
+`MIN(created_at)` sort is an aggregate-then-sort step, so the index serves the predicate, not the ordering) and
+skips parents
 whose container cannot take a run **right now**: under `LIMIT 20` with no order, parents that cannot be
 delivered to occupy the whole candidate set every round and starve everyone else. The container test is
 deliberately the *delivery gate's own* (`status = 'running' AND runner_token_hash IS NOT NULL`), not the

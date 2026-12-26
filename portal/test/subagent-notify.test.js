@@ -117,6 +117,33 @@ test('终态摘要形状：status/reason/error_code/error_message 都是白名�
 });
 
 // ── ② 投递器闸门（假池） ─────────────────────────────────────────────────────
+/**
+ * SQL 与参数数组自洽（评审四轮 BLOCKER 1/2 的通用闸）。真库的两种死法在这里就先红：
+ *   ① 传 6 个参数而语句只引用 `$1..$5` ⇒ `bind message supplies 6 parameters, but prepared statement
+ *      "" requires 5`；② `$2` 传了却没被引用 ⇒ `could not determine data type of parameter $2`；
+ *   ③ 同一个 `$N` 既 `::int` 又被原样写进 `SET` 的文本列 ⇒ `invalid input syntax for type integer`。
+ * 这三条都是**静态**可判的，不需要真库；真库那一半（语义/约束/锁）在 `subagent-notify-db.test.js`。
+ */
+export function assertBindings(sql, params) {
+  const one = sql.replace(/\s+/g, ' ');
+  const nums = [...sql.matchAll(/\$(\d+)/g)].map((m) => Number(m[1]));
+  const max = nums.length ? Math.max(...nums) : 0;
+  const n = Array.isArray(params) ? params.length : 0;
+  assert.equal(max, n, `SQL 最大编号 $${max} 与参数个数 ${n} 不自洽: ${one.slice(0, 140)}`);
+  const used = new Set(nums);
+  for (let k = 1; k <= max; k += 1) {
+    assert.ok(used.has(k), `$${k} 没被引用（真库报 could not determine data type of parameter）: ${one.slice(0, 140)}`);
+  }
+  const up = sql.toUpperCase();
+  const setStart = up.indexOf(' SET ');
+  const setClause = setStart < 0 ? '' : sql.slice(setStart, up.indexOf(' WHERE ', setStart) < 0 ? sql.length : up.indexOf(' WHERE ', setStart));
+  for (const m of sql.matchAll(/\$(\d+)::(?:int|bigint|numeric|uuid|timestamptz)\b/g)) {
+    const ref = '$' + m[1];
+    const bare = new RegExp(`=\\s*\\${ref}\\s*(?:,|$|\\n)`, 'i');
+    assert.ok(!bare.test(setClause), `${ref} 被当整数用（::${m[2]}）又被原样写进 SET 子句 ⇒ 真库 invalid input syntax: ${one.slice(0, 140)}`);
+  }
+}
+
 function fakePool(state = {}) {
   const calls = [];
   const s = {
@@ -131,6 +158,7 @@ function fakePool(state = {}) {
   const pool = {
     async query(sql, params) {
       calls.push({ sql, params });
+      assertBindings(sql, params);   // 评审四轮 BLOCKER：假池只匹配字符串，把真库必炸的参数错位放过去了
       const q = sql.replace(/\s+/g, ' ');
         // 定批（评审三轮 HIGH-2）：批次身份 + 幂等键 + 正文 + nonce **一条语句**写死，成员 = 真改到的行。
         // `delivery_key IS NULL` 是守卫：已定批的行不许被重新定批（否则「同键不同体」又会回来）。
@@ -734,10 +762,18 @@ test('定批语句把「批次身份 + 幂等键 + 正文 + nonce」一次写死
   assert.ok(define, '必须先有一条定批语句（成员 = 它改到的行）');
   const d = define.sql.replace(/\s+/g, ' ');
   assert.match(d, /delivery_key = \$3, delivery_prompt = \$4, delivery_nonce = \$5/, d);
+  // 过期秒数必须是**自己那一号**（四轮 BLOCKER 1：它原先挤在 $3 上，于是 $3 同时是 text 键与 ::int）
+  assert.match(d, /make_interval\(secs => \$6::int\)/, d);
+  assert.ok(!/make_interval\(secs => \$3::int\)/.test(d), '$3 已用于 delivery_key，不得再当整数：' + d);
   assert.match(d, /AND delivery_key IS NULL/, d);   // 守卫：已定批的行不许被重新定批
   const claim = calls.find((c) => /SET status = 'delivering'/.test(c.sql)).sql.replace(/\s+/g, ' ');
   assert.ok(!/delivery_nonce/.test(claim), '认领 CAS 不许再写 nonce（写了就可能换边界）：' + claim);
   assert.ok(!/delivery_prompt/.test(claim), claim);
+  // 四轮 BLOCKER 2：认领原先传 `[claimed, null, STALE]` 而 SQL 只引用 $1/$3 ⇒ $2 悬空，真库直接报错
+  assert.match(claim, /make_interval\(secs => \$2::int\)/, claim);
+  const claimCall = calls.find((c) => /SET status = 'delivering'/.test(c.sql));
+  assert.equal(claimCall.params.length, 2, JSON.stringify(claimCall.params));
+  assert.ok(claimCall.params.every((v) => v !== null), '参数里不许留占位 null：' + JSON.stringify(claimCall.params));
   // 定批那一次真的把四样东西写进去了（投递成功后库里会清批次，所以看语句参数而不是行）
   assert.equal(define.params.length, 6, JSON.stringify(define.params));
   const [idsArg, batchArg, keyArg, promptArg, nonceArg] = define.params;
@@ -952,7 +988,10 @@ test('退回 pending 保住批次定义，投递成功/丢弃才清批次', asyn
 });
 
 // ── 评审三轮 HIGH-3：写侧不锁父会话行 ⇒ 可能晚于停止事务的「丢弃」才插 pending ────────────────
-test('写侧在父会话行上加锁：预筛过了、插之前父被停住 ⇒ 不插 pending', async () => {
+// **形状闸**：假池按语句里有没有 `FOR UPDATE OF p` 来决定插不插，所以这条钉的是「裁决写在语句里、
+// 且带父行锁」这个形状，不是真的并发行为——真库那一半（EPQ 重判、锁等待、唯一约束）在
+// `subagent-notify-db.test.js` 的 `真库：写侧…` 那条里跑。
+test('写侧在父会话行上加锁：预筛过了、插之前父被停住 ⇒ 不插 pending（形状闸）', async () => {
   const { pool, state, calls } = fakePool({ pending: [], blockedAt: null });
   // 预筛时父还肯收；就在读与插之间，停止事务把 pending 全丢弃并写下 notify_blocked_at 提交了
   state.beforeInsert = () => { state.blockedAt = new Date().toISOString(); };
@@ -975,7 +1014,100 @@ test('sanitizeInline 的截断不拆代理对（不靠省略号盖住孤立高�
   assert.ok(cut.endsWith('…'), '仍要标明被截断：' + JSON.stringify(cut.slice(-6)));
   const mid = sanitizeInline('a' + '🐣'.repeat(50), 100);
   assert.ok(noLone(mid), JSON.stringify(mid.slice(-6)));
-  // 正文那条尺同样不许拆（两处共用 cutUnits）
-  const body = buildNotificationPrompt([{ child_run_id: R1, child_session_id: C1, text: '🐣'.repeat(4_000) }]);
+  // 正文那条尺同样不许拆（两处共用 cutUnits）。
+  // 输入前面那个 'a' 是**必要的**：纯 `'🐣'.repeat(4_000)` 的截断点正好落在配对边界上，
+  // 旧实现（裸 `slice`）也刚好不拆 ⇒ 断言等于空断言。加一位前缀把高代理项推到截断点上，
+  // 旧实现就会留下孤立高代理项（被省略号盖住），这条才真的有牙。
+  const odd = 'a' + '🐣'.repeat(4_000);
+  const { text: cutBody, truncatedChars } = truncateNoticeText(odd, 4_000);
+  assert.ok(noLone(cutBody), JSON.stringify(cutBody.slice(-4)));
+  assert.ok(truncatedChars > 0);
+  const body = buildNotificationPrompt([{ child_run_id: R1, child_session_id: C1, text: odd }]);
   assert.ok(noLone(body), body.slice(-40));
+});
+
+// ── 评审四轮 BLOCKER-adjacent：假池只做字符串匹配 ⇒ 参数错位只能靠真库或静态自检抓到 ──────────
+test('静态自检：本模块里每一条 query(sql, params) 的 $ 编号与参数个数自洽（含未跑到的语句）', () => {
+  const src = fs.readFileSync(new URL('../src/subagent-notify.js', import.meta.url), 'utf8');
+  const problems = [];
+  for (const call of src.matchAll(/\b(?:pool|client)\.query\(/g)) {
+    const rest = src.slice(call.index);
+    const tOpen = rest.indexOf('`');
+    if (tOpen < 0) continue;
+    // 取模板字面量（跳过 ${…}，它们会被拼成 SQL 片段但不带 $n 编号）
+    let i = tOpen + 1;
+    let sql = '';
+    while (i < rest.length) {
+      const ch = rest[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '`') break;
+      if (ch === '$' && rest[i + 1] === '{') {
+        let depth = 1, j = i + 2, tick = null;
+        while (j < rest.length && depth > 0) {
+          const d = rest[j];
+          if ("'\"`".includes(d)) { if (!tick) tick = d; else if (tick === d) tick = null; }
+          else if (!tick && d === '{') depth += 1;
+          else if (!tick && d === '}') depth -= 1;
+          j += 1;
+        }
+        sql += ' '; i = j; continue;
+      }
+      sql += ch; i += 1;
+    }
+    const seg = rest.slice(i + 1, i + 900);
+    const bOpen = seg.indexOf('[');
+    const nums = [...sql.matchAll(/\$(\d+)/g)].map((m) => Number(m[1]));
+    const max = nums.length ? Math.max(...nums) : 0;
+    if (bOpen < 0) {
+      if (max > 0) problems.push(`语句引用 $${max} 却没有参数数组：${sql.trim().slice(0, 60)}`);
+      continue;
+    }
+    // 数参数个数：按顶层逗号切（嵌套 [] {} ()、字符串与模板都不算）
+    let depth = 0, count = 1, j = bOpen + 1, tick = null;
+    while (j < seg.length) {
+      const d = seg[j];
+      if ("'\"`".includes(d)) { tick = tick === d ? null : (tick ?? d); j += 1; continue; }
+      if (!tick) {
+        if ('([{'.includes(d)) depth += 1;
+        else if (d === ']' && depth === 0) break;
+        else if (')]}'.includes(d)) depth -= 1;
+        else if (d === ',' && depth === 0) count += 1;
+      }
+      j += 1;
+    }
+    const line = sql.trim().split('\n')[0].slice(0, 70);
+    if (max !== count) problems.push(`$ 最大编号 $${max} 与参数个数 ${count} 不自洽：${line}`);
+    const used = new Set(nums);
+    for (let k = 1; k <= max; k += 1) if (!used.has(k)) problems.push(`$${k} 没被引用（真库报 could not determine data type）：${line}`);
+  }
+  assert.deepEqual(problems, [], problems.join('\n'));
+});
+
+// ── 评审四轮 MEDIUM-4：prompt 必须真的兜住总长（超长是 400，而 400 不在永久拒名单里 ⇒ 永久堵死）──
+test('红线：20 条满额通知（满正文 + 200 字标题 + reason/error + 正文含 UNTRUSTED）总长 ≤ 90,000 且 < 100,000', () => {
+  const longTitle = '标'.repeat(200);
+  const items = Array.from({ length: 20 }, (_x, k) => ({
+    child_run_id: `00000000-0000-4000-8000-${String(k).padStart(12, '0')}`,
+    child_session_id: `10000000-0000-4000-8000-${String(k).padStart(12, '0')}`,
+    title: longTitle,
+    outcome: { status: 'failed', reason: 'some_reason_code_from_the_child', error_code: 'agent_crashed_oh_no' },
+    // 满额正文，并且每条都含 `UNTRUSTED`：`escapeUntrusted` 会做去势膨胀（每条多几十字），
+    // 上一轮的公式只按正文额度算，正是漏了这部分膨胀才爆到 101,191
+    text: `UNTRUSTED ${'x'.repeat(SUBAGENT_NOTIFY_TEXT_MAX_CHARS)}`,
+  }));
+  const NONCE = 'cafebabe01234567';   // 固定 nonce：下面的「两次拼装逐字相同」才测得动（默认每次现生成）
+  const prompt = buildNotificationPrompt(items, { nonce: NONCE });
+  assert.ok(measureUnits(prompt) <= NOTIFY_PROMPT_MAX_CHARS,
+    `总长 ${measureUnits(prompt)} 超过 ${NOTIFY_PROMPT_MAX_CHARS}`);
+  assert.ok(measureUnits(prompt) < 100_000, `总长 ${measureUnits(prompt)} 撞上 MAX_MESSAGE_CONTENT_LENGTH(100000)`);
+  // 边界必须**完整**：20 条就要有 20 组 BEGIN/END。这条才是「按比例回缩正文」而不是「整份一刀切」的证据
+  assert.equal((prompt.match(/--- BEGIN UNTRUSTED SUBAGENT REPORT/g) ?? []).length, 20,
+    'BEGIN 边界被整份硬截断了 ⇒ 说明没走按实测回缩正文那条路');
+  assert.equal((prompt.match(/--- END UNTRUSTED SUBAGENT REPORT/g) ?? []).length, 20,
+    'END 边界被整份硬截断了 ⇒ 说明没走按实测回缩正文那条路');
+  // 单条极端：10MB 正文也必须被兜住
+  const huge = buildNotificationPrompt([{ child_run_id: R1, child_session_id: C1, text: 'y'.repeat(10_000_000) }]);
+  assert.ok(measureUnits(huge) <= NOTIFY_PROMPT_MAX_CHARS, String(measureUnits(huge)));
+  // 确定性：同一批输入两次拼装逐字相同（幂等键的正文侧前提）
+  assert.equal(buildNotificationPrompt(items, { nonce: NONCE }), prompt);
 });

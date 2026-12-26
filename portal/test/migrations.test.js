@@ -3171,6 +3171,23 @@ test('全部迁移的 dollar-quote 与 DO 块必须配对（能抓 dollar-quote 
       .replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*--.*$/gm, ' ');
     const quotes = sql.match(/\$[A-Za-z_0-9]*\$/g) ?? [];
     if (quotes.length % 2 !== 0) bad.push(`${f}: dollar-quote 标记出现奇数次（${quotes.length}），必有一处没闭合`);
+    // 奇数计数报不出「凑对的那一类坏法」：`DO $$` 掉一个 $ 与 `END $$;` 掉一个 $ 一起出现时总数仍是偶数。
+    // 所以两个方向各自验一遍（四轮 LOW-5：只按配对正则扫会漏掉单美元 `DO $`）：
+    //   ① 每个 `DO` 后面必须是**合法**的 dollar-quote 开标记；② 每个 `END $…` 必须闭合到 `;`。
+    for (const m of sql.matchAll(/\bDO\b/g)) {
+      const after = sql.slice(m.index + m[0].length);
+      // `ON CONFLICT DO NOTHING` / 规则里的 `DO ALSO|INSTEAD` 是 SQL 关键字，不是匿名块的开头
+      if (/^\s*(NOTHING|ALSO|INSTEAD)\b/i.test(after)) continue;
+      if (!/^\s*\$[A-Za-z_0-9]*\$/.test(after)) {
+        bad.push(`${f}: \`DO\` 后面不是合法的 dollar-quote 开标记（少一个 $ 的 \`DO $\` 就在这）：${after.slice(0, 24).replace(/\s+/g, ' ').trim()}`);
+      }
+    }
+    for (const m of sql.matchAll(/\bEND\s+\$/g)) {
+      const after = sql.slice(m.index + 3);
+      if (!/^\s*\$[A-Za-z_0-9]*\$\s*;/.test(after)) {
+        bad.push(`${f}: \`END $…\` 没闭合到 \`;\`（\`END $;\` 就在这）：${after.slice(0, 24).replace(/\s+/g, ' ').trim()}`);
+      }
+    }
     for (const m of sql.matchAll(/\bDO\s+(\$[A-Za-z_0-9]*\$)/g)) {
       const open = m[1];
       const close = new RegExp(`END\\s+${open.replace(/\$/g, '\\$')}\\s*;`, 'i');

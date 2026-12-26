@@ -306,12 +306,17 @@ nonce 与块序号。事实行（`child_session` / `child_run` / `title` / `outc
 所有截断都走 `cutUnits`：切在代理对中间时退一格（孤立高代理项会被省略号盖住、进而弄坏 JSON），事实行也用同一个
 函数而不是各写一份 `slice`。
 整份 prompt 再由 `NOTIFY_PROMPT_MAX_CHARS` 兜总长——待在 `MAX_MESSAGE_CONTENT_LENGTH` 之下是**承重**的：
-超了是 `400`，而重试路径会算出一模一样的超长 prompt，于是永远投不出去。
+超了是 `400`，而 `400` **不在**永久拒名单里 ⇒ 这一批退回 `pending` 且库里正文不变 ⇒ 每一拍都算出同样超长的
+prompt，永远投不出去。所以这条上限是按**拼完实测**来保证的：上面那个每条额度只是起点，拼好后（含事实行、边界
+标记与 `escapeUntrusted` 的去势膨胀）若还超限，就缩额度重拼——先按比例缩正文，因为整份一刀切会把末尾几条的
+`END` 边界削掉；整份 `cutUnits` 硬截只作病态情形（光边界就超限）的兜底。
 
 **14.4 触发点。** 每处 `drainQueueAfterRun` **之后**（用户输入优先级高于通知，真正的优先级由调用顺序保证），
 以及 reaper 环里的周期扫——事件触发盖不住的两种形状：`compensateAbandonedChildRun` 收掉子时父的终态早已发生，
-以及整批被退回 `pending` 的那些。周期扫的候选查询按每个父**最旧**的待投行排序（`ORDER BY MIN(created_at)`，
-走 `subagent_run_notifications_open_created_idx`），并跳过「此刻容器接不了 run」的会话：`LIMIT 20` 而没有排序时，
+以及整批被退回 `pending` 的那些。周期扫的候选查询按每个父**最旧**的待投行排序（`ORDER BY MIN(created_at)`；
+部分索引 `subagent_run_notifications_open_created_idx` 只把扫描范围锁在开放态里，并不交出这个序——带
+`GROUP BY parent_session_id` 时 `MIN(created_at)` 是「先聚合再排序」，所以那条索引服务的是谓词而不是排序），
+并跳过「此刻容器接不了 run」的会话：`LIMIT 20` 而没有排序时，
 投不出去的那些会话可以每一拍都占满候选集，把别人饿死。容器口径**故意**用投递闸那一条（`status = 'running' AND
 runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`status <> 'removed' AND revoked_at IS NULL`）：
 还在启动中的容器之后会领走用户亲手发的消息，但对通知来说它意味着「这一拍投不出去」，就不该占 `LIMIT` 的名额。

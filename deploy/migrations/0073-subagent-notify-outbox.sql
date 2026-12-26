@@ -16,7 +16,7 @@
 --
 -- 语义（一条 = 一次子终态）：
 --   ① `child_run_id uuid PRIMARY KEY REFERENCES runs (id) ON DELETE CASCADE`：**主键就是子 run**。
---      这条是本表存在的关键——子的终态产出点有六处（报终态 U2、reaper 两分支、release 两分支、
+--      这条是本表存在的关键——子的终态产出点有七处（报终态 U2、reaper 两分支、release 两分支、
 --      `stopSession` 级联、`compensateAbandonedChildRun`），同一次终态被两条通路各走一遍是**常态**
 --      （reaper 与迟到的 U2 会撞）。用 run id 当主键 ⇒ 「同事务写一条」天然幂等（`ON CONFLICT DO NOTHING`），
 --      不需要另设幂等台账，也不可能出现「同一个子的终态被投两次」。`ON DELETE CASCADE`：注销子 run
