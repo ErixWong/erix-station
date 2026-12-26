@@ -346,3 +346,25 @@ Leaving the offline case to the reaper was the other allowed choice; the portal 
 | Reaper: child carries `last_reason` / truthful message, `error.code` unchanged; parent byte-identical | `portal/test/internal-subagent-reaper-last-reason.test.js` |
 | Compensation writes its `run_end` inside the compensation transaction, and nothing when it changed no row | `portal/test/internal-subagent-sessions.test.js` |
 | Interrupted hint present in the tool description and in the aborted/timeout child result, absent for `failed`; idempotent append | `runner/test/delegation.test.js` |
+
+## 13. Detached background children: the child outlives the parent (issue #1303 / T9, erix-agent 0.40.1)
+
+`delegate`'s `background:true` was previously rejected in-station (#1299, delivery path not wired). 0.40.1 ships four host ports for "detached background children"; this station wires them:
+
+- **Detached ack (immediate, does not wait for terminal):** after a background child is forked, agentd immediately replies a `subagent_run_response` (`ok:true`, `result` carries `state:"running"`/`background:true`/`detached:true`). The parent worker's IPC request resolves at once and may exit early. The ack does **not** set `childResultSent` (that is the terminal-dedup flag) — the child's terminal state must still be recordable afterward.
+- **Cross-process terminal report:** when the child finishes, the process that can see the parent's `delegationDir` (agentd) calls `recordChildTerminal({ rosterDir, leaseDir, maxConcurrent, runId, outcome })` to write the parent roster terminal row and release the lease slot (roster sharded by `<parentRunId>`, leases laid out identically to the worker side). `maxConcurrent` is carried down from the parent via `subagent_run_request` (`release` only scans slots `[0,maxConcurrent)`, so it must equal `acquire` or the slot leaks). The `outcome` faithfully mirrors what the parent-side `runChild` hands the library: an aborted/timed-out child uses `{ok:true, termination:'aborted'|'timeout'}` (because `recordChildTerminal` maps `ok:false` to `failed` unconditionally, which would lie); a missing record yields `not_found` and is never fabricated. Idempotent: concurrent convergence paths (`onWorkerFinished` / deadline / crash-exit) write once and release once.
+- **isRunAlive (synchronous predicate):** the library calls it synchronously (not `await`ed) inside reconcile/capacity, while worker↔agentd only has async IPC ⇒ the worker self-answers from **the set of background children this process dispatched and has not seen terminal for** (added synchronously on dispatch, removed on dispatch error). It **never probes any pid**, especially not the already-exited parent's.
+- **cancelChild (cross-process cancel):** a detached background child is not in the parent's `owned` map, so `cancel` is handed to agentd over the new `subagent_cancel_request`/`subagent_cancel_response` IPC. agentd finds the running child in `state.runs`, `abortRun(child,'child_cancel')`, replies `{ok:true,aborted:true}`; if absent it replies `{ok:false,reason:'not_found'}` (the parent's `cancelChild` throws ⇒ the library normalizes to `cancel_failed`, never falsely reporting success).
+- **Never cascade-killed on parent exit:** `cascadeAbortForegroundChildren` **skips** `detachedBackground` children — neither a natural parent exit nor a stop touches them; only an explicit parent-initiated cancel does. The foreground path (`background` not true) is byte-for-byte unchanged.
+
+Background completion **wake-up** in M2 is the portal outbox's job (#1303 T10); T9 only guarantees the roster/lease are correct and the terminal state does not lie.
+
+| Behavior | Test |
+| --- | --- |
+| `background:true` ⇒ immediate detached ack, `submitRunRequest` carries `background`, roster stays `running` | `runner/test/delegation.test.js` `T9-DETACHED` |
+| `isRunAlive`: false before dispatch, true after background dispatch, false after dispatch error | `runner/test/delegation.test.js` `T9-ISALIVE` |
+| `cancel` of a non-owned runId is handed to `cancelChild`; success spreads, rejection ⇒ `cancel_failed`, unwired ⇒ `not_owned` | `runner/test/delegation.test.js` `T9-CANCEL` |
+| Detached ack is sent immediately and does **not** set `childResultSent` | `runner/test/agentd-subagent-lifecycle.test.js` `T9-ACK` |
+| `replyToParent`(detached) ⇒ `recordChildTerminal` writes the roster terminal row + releases the slot, sends no IPC; `aborted` is not misreported as `failed`; missing record ⇒ `not_found` | same file `T9-RECORD-OK` / `T9-RECORD-ABORT` / `T9-RECORD-NOTFOUND` |
+| `subagentCancelRequest`: running ⇒ `abortRun` + `{ok:true,aborted:true}`; absent ⇒ `not_found` | same file `T9-CANCEL-FOUND` / `T9-CANCEL-NOTFOUND` |
+| A detached background child is not cascade-stopped by the parent's `onWorkerExit` (the child keeps running after the parent exits) | same file `T9-CASCADE` |

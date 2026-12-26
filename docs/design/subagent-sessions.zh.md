@@ -262,3 +262,25 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 | reaper：子带 `last_reason` 与真实文案，`error.code` 不变；父逐字节不变 | `portal/test/internal-subagent-reaper-last-reason.test.js` |
 | 补偿在补偿事务内写 `run_end`；没改到行时一条都不写 | `portal/test/internal-subagent-sessions.test.js` |
 | 中断提示出现在工具描述与 aborted/timeout 子结局里，`failed` 不带；追加幂等 | `runner/test/delegation.test.js` |
+
+## 13. 脱离式后台子：父退出后子仍跑完（issue #1303 / T9，erix-agent 0.40.1）
+
+`delegate` 的 `background:true` 之前被站内拒绝（#1299，投递链路未接通）。0.40.1 给了「脱离式后台子」四个宿主端口，本站接通：
+
+- **detached ack（立即回，不等终态）**：后台子 fork 成功后 agentd **立刻**回一条 `subagent_run_response`（`ok:true`，`result` 带 `state:"running"`/`background:true`/`detached:true`），父 worker 的这条 IPC 请求随即 resolve、可提前退出。ack **不**置 `childResultSent`（那是终态去重旗）——子的终态之后仍要能落。
+- **跨进程终态上报**：子跑完后，由**看得见父 `delegationDir` 的那个进程**（agentd）调 `recordChildTerminal({ rosterDir, leaseDir, maxConcurrent, runId, outcome })` 写父名册终态并归还租约槽（roster 分片 `<parentRunId>`、leases 与 worker 侧同布局）。`maxConcurrent` 由 `subagent_run_request` 从父侧带下来（`release` 只扫 `[0,maxConcurrent)` 的槽，必须与 `acquire` 同值，否则漏还）。`outcome` 忠实镜像父侧 `runChild` 会给库的那份：被停/超时的子走 `{ok:true, termination:'aborted'|'timeout'}`（因为 `recordChildTerminal` 对 `ok:false` 恒落 `failed`，会谎报）；记录不在 ⇒ `not_found`，不凭空造记。幂等：多路径（`onWorkerFinished` / deadline / 崩溃退出）并发收敛也只写一次、只还一次槽。
+- **isRunAlive（同步谓词）**：库在 reconcile/capacity 里**同步**调用它（不 `await`），而 worker↔agentd 只有异步 IPC ⇒ worker 侧用**本进程已派发且未见终态的后台子集合**自答（`runChild` 派发时同步入集、派发报错时出集）。**不探任何 pid**，尤其不探已退出的父进程。
+- **cancelChild（跨进程取消）**：脱离式后台子不在父的 `owned` 表里，`cancel` 经新增的 `subagent_cancel_request`/`subagent_cancel_response` IPC 转交 agentd；agentd 在 `state.runs` 找到在跑的子就 `abortRun(child,'child_cancel')` 后回 `{ok:true,aborted:true}`，找不到回 `{ok:false,reason:'not_found'}`（父侧 `cancelChild` 抛错 ⇒ 库归一成 `cancel_failed`，不谎称取消成功）。
+- **不被父退出级联杀**：`cascadeAbortForegroundChildren` **跳过** `detachedBackground` 的子——父自然退出或被 stop 都不动它；取消只能由父显式发起。前台（`background` 非 true）路径逐字不变。
+
+M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保证名册/租约正确、终态不谎报。
+
+| 行为 | 测试 |
+| --- | --- |
+| `background:true` ⇒ 立刻返回 detached ack、`submitRunRequest` 带 `background`、名册停在 `running` | `runner/test/delegation.test.js` `T9-DETACHED` |
+| `isRunAlive`：未派发 false、后台派发后 true、派发报错后 false | `runner/test/delegation.test.js` `T9-ISALIVE` |
+| 非 owned 的 `cancel` 转交 `cancelChild`；成功展开、拒绝 ⇒ `cancel_failed`、未接线 ⇒ `not_owned` | `runner/test/delegation.test.js` `T9-CANCEL` |
+| detached ack 立即回且**不**置 `childResultSent` | `runner/test/agentd-subagent-lifecycle.test.js` `T9-ACK` |
+| `replyToParent`(detached) ⇒ `recordChildTerminal` 写名册终态 + 还槽、不再发 IPC；`aborted` 不谎报 `failed`；无记录 ⇒ `not_found` | 同上 `T9-RECORD-OK` / `T9-RECORD-ABORT` / `T9-RECORD-NOTFOUND` |
+| `subagentCancelRequest`：在跑 ⇒ `abortRun` + `{ok:true,aborted:true}`；不在 ⇒ `not_found` | 同上 `T9-CANCEL-FOUND` / `T9-CANCEL-NOTFOUND` |
+| detached 后台子不随父 `onWorkerExit` 级联停（父退出后子仍跑） | 同上 `T9-CASCADE` |
