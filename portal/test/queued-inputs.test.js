@@ -599,3 +599,44 @@ test('#1299 T1 enqueue 子会话 ⇒ 409 session_read_only（入队/直发两路
   );
   assert.equal(wd.postCalls.length, 0, '直发路在会话只读判定处就被挡，不得调 postMessage');
 });
+
+// ── issue #1303 T10（评审收口第 9 条）：用户的发送不许被平台自己的通知挤成 409 ──────────────
+// 竞态的形状：`enqueueQueuedInput` 的直发路先 COMMIT（那一瞬什么都没写）再调 postMessage；
+// 中间那一拍里 #1303 的投递器看到的仍是「父空闲且无可投用户输入」，于是它先建了 synthetic run。
+// 判据落在这里而不是投递器里：用户看到的是「这句话排进了队列」还是「你的操作失败了 409」。
+test('#1303 T10 直发被通知 run 抢先 ⇒ 同一句话降级为入队（零 409、零重复 postMessage）', async () => {
+  const w = world({ activeRun: null });
+  let firstCall = true;
+  w.postImpl = () => {
+    if (firstCall) {
+      firstCall = false;
+      w.activeRun = { id: 'notice-run', status: 'running' };   // 通知在这一拍把会话变忙
+      throw Object.assign(new Error('session has an active run'), { code: 'run_in_progress', httpStatus: 409 });
+    }
+    return { message: { id: 'mX', seq: 1, role: 'user' }, run: { id: 'rX' } };
+  };
+
+  const res = await withFakePostMessage(w, (deps) => enqueueQueuedInput(w.pool, {
+    userId: 'u1', sessionId: SID, kind: 'follow_up', content: '被通知挤的那句话', attachments: [], deps,
+  }));
+
+  assert.equal(res.posted, null, '竞态后不得声称已直发');
+  assert.equal(res.queued.content, '被通知挤的那句话', '同一句话必须落到队列里');
+  assert.equal(w.queued.length, 1);
+  assert.equal(w.queued[0].status, 'pending');
+  assert.equal(w.postCalls.length, 1, '只该试一次直发：重试走真入队分岔，不再打第二次 postMessage');
+});
+
+test('#1303 T10 其它 postMessage 错误一律原样上抛（只让 run_in_progress 这一种竞态）', async () => {
+  const w = world({ activeRun: null });
+  w.postImpl = () => {
+    throw Object.assign(new Error('no active llm binding'), { code: 'llm_not_bound', httpStatus: 409 });
+  };
+  await assert.rejects(
+    withFakePostMessage(w, (deps) => enqueueQueuedInput(w.pool, {
+      userId: 'u1', sessionId: SID, kind: 'follow_up', content: '照常报错', attachments: [], deps,
+    })),
+    (e) => e.code === 'llm_not_bound',
+  );
+  assert.equal(w.queued.length, 0, '真错不得被静默改成「已入队」');
+});

@@ -13,6 +13,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { stopSession, archiveSession, SessionError } from '../src/sessions.js';
+// issue #1303 T10：本文件的后三段判据直接调 outbox 写侧（停父与子终态的竞态只能这样钉）。
+import { insertTerminalNotification, recordSubagentTerminalNotification } from '../src/subagent-notify.js';
 
 const UID = '00000000-0000-4000-8000-0000000000a1';
 const PARENT = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
@@ -37,6 +39,7 @@ class CascadePool {
       model: null, status: 'active', kind: 'main', parent_session_id: null, last_seq: 10,
       created_at: now, updated_at: now,
     }]]);
+    this.userStatus = 'active';   // 父会话属主（产品 SQL 会 JOIN users pu 判它是否还 active）
     this.runs = [];
     this.queue = [];
     this.messages = [];
@@ -57,6 +60,9 @@ class CascadePool {
   #addRun(sessionId, r) {
     this.runs.push({
       id: r.id, session_id: sessionId, status: r.status, termination: r.termination ?? null, error: null,
+      // issue #1303 T10 评审 P1-1：真库里的子 run 一定带这两列（createSubagentSession 写的），而 outbox 的
+      // 写侧判据现在看它们 ⇒ 夹具不带上就是「假池与真库不同形」。
+      trigger_kind: r.trigger_kind ?? "subagent", background: r.background ?? false,
       usage: null, rounds: 0, cancel_requested_at: null, queued_at: new Date('2026-12-26T00:00:00Z'),
       started_at: r.status === 'queued' ? null : new Date(), ended_at: r.status === 'finished' ? new Date() : null,
     });
@@ -266,12 +272,27 @@ class CascadePool {
     if (s.includes("FROM runs r JOIN chat_sessions s ON s.id = r.session_id")) {
       const run = this.runs.find((r) => r.id === params[0]);
       const sess = run ? this.sessions.get(run.session_id) : null;
-      const ok = Boolean(run && sess?.parent_session_id && run.trigger_kind === "subagent"
-        && ["finished", "failed"].includes(run.status));
+      // 假池必须**按产品 SQL 的文本**决定准入（本仓既有写法，见 queued-inputs.test.js 的 staleAware）：
+      // 否则「实现里删掉这个谓词」测试仍绿——那格绿是在测假池的记性，不是在测实现。
+      const bgAware = /r\.background = true/.test(s);
+      const kindAware = /r\.trigger_kind = 'subagent'/.test(s);
+      const blockAware = /p\.notify_blocked_at IS NULL/.test(s);
+      const userAware = /LEFT JOIN users pu/.test(s);
+      // 「父还肯收」= 父会话 active **且没被 notify_blocked_at 挡上**、且属主用户还 active
+      const parent = sess?.parent_session_id ? this.sessions.get(sess.parent_session_id) : null;
+      const accepting = Boolean(parent) && parent.status === 'active'
+        && (!blockAware || !this.blocked?.has(parent.id)) && (!userAware || this.userStatus !== 'disabled');
+      const ok = Boolean(run && sess?.parent_session_id
+        && (!kindAware || run.trigger_kind === "subagent")
+        && (!bgAware || run.background === true)
+        && ["finished", "failed"].includes(run.status)
+        && (!blockAware || !this.blocked?.has(sess.parent_session_id))
+        && (!userAware || this.userStatus !== "disabled"));
       return { rows: ok ? [{
         child_run_id: run.id, child_session_id: run.session_id,
         parent_session_id: sess.parent_session_id, parent_run_id: sess.parent_run_id ?? null,
-        status: run.status, termination: run.termination ?? null, error: run.error ?? null,
+        parent_accepting: accepting,
+        terminal: { status: run.status, termination: run.termination ?? null, error: run.error ?? null },
       }] : [], rowCount: ok ? 1 : 0 };
     }
     if (s.includes("INSERT INTO subagent_run_notifications")) {
@@ -293,6 +314,14 @@ class CascadePool {
       for (const n of hit) n.status = "discarded";
       return { rows: hit.map((n) => ({ child_run_id: n.child_run_id })), rowCount: hit.length };
     }
+
+    // issue #1303 T10 评审 P1-3：停父落的持久阻塞标记（状态化，供「停父后子终态零 pending」断言）
+    if (s.includes("UPDATE chat_sessions SET notify_blocked_at = now()")) {
+      this.blocked ??= new Set();
+      for (const id of (params[0] ?? [])) this.blocked.add(id);
+      return { rows: [...this.blocked], rowCount: (params[0] ?? []).length };
+    }
+    if (s.includes("SET notify_blocked_at = NULL")) return { rows: [], rowCount: 0 };
 
     throw new Error(`CascadePool：未预期的 SQL\n${sql}`);
   }
@@ -582,4 +611,81 @@ test('#1302 E3 预算耗尽：首次 + 3 次重试全部 40P01 ⇒ 抛出原始�
   assert.equal(pool.deadlockHits, 4, '1 次原始尝试 + 最多 3 次重试（写死预算，后人把 limit 改大这里就红）');
   assert.equal(pool.commits, 0);
   assert.equal((pool.notified ?? []).length, 0, '一次都没提交 ⇒ 一条 SSE 都不许推');
+});
+
+// ── issue #1303 T10（评审 P1-1 / P1-3）───────────────────────────────────────
+// 为什么这条判据必须存在于**这份**夹具里：它问的是「停父与子终态之间的竞态」，而级联的假池正是
+// 唯一能同时观察到「子的终态写入」与「父的阻塞事实」的地方（真库要靠 timing，钉不住）。
+test('#1303 T10 停父 ⇒ 父与子都被落下持久阻塞标记（notify_blocked_at），且已存在的待投被丢弃', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-bg', status: 'running', lease: 'expired', background: true }],
+  });
+  // 先让子的终态**先发生**（库里留下一条 pending），再停父：丢弃动作必须把它清掉
+  await insertTerminalNotification(pool, {
+    childRunId: 'child-bg', childSessionId: CHILD, parentSessionId: PARENT, parentRunId: 'parent-done',
+    outcome: { status: 'finished' },
+  });
+  assert.equal(pool.notifications.filter((n) => n.status === 'pending').length, 1, '前置条件：库里确有一条待投');
+
+  await stop(pool);
+
+  assert.ok(pool.blocked?.has(PARENT), '停父必须给父会话落 notify_blocked_at（否则之后的子终态又会插 pending）');
+  assert.ok(pool.blocked?.has(CHILD), '被级联的子也一并挡上');
+  assert.equal(pool.notifications.filter((n) => n.status === 'pending').length, 0, '已存在的待投必须置 discarded');
+});
+
+test('#1303 T10 停父**之后**子才进终态 ⇒ 一条 pending 都不插（零新 run 的根因在这里）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    // 租约还活着 ⇒ 级联只置 cancelling，终态留给之后的 reaper/worker（正是这条竞态的形状）
+    children: [{ sessionId: CHILD, runId: 'child-late', status: 'running', lease: 'live', background: true }],
+  });
+  await stop(pool);
+  const child = pool.run('child-late');
+  assert.equal(child.status, 'cancelling', '前置条件：有活租约时子只进 cancelling，终态在之后发生');
+
+  // 模拟「之后 reaper 把子收敛成终态」时那一步的写侧调用
+  child.status = 'failed';
+  child.error = { code: 'max_attempts_exceeded' };
+  const inserted = await recordSubagentTerminalNotification(pool, 'child-late');
+
+  assert.equal(inserted, false, '父已被用户停住 ⇒ 不该产通知');
+  assert.deepEqual(pool.notifications ?? [], [], '库里一条通知都不该有（插了就会在下一拍起一个 synthetic run）');
+});
+
+test('#1303 T10 前台子（background=false）终态 ⇒ 不落通知（结果已在父的 delegate 结果里）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-fg', status: 'running', lease: 'expired', background: false }],
+  });
+  const child = pool.run('child-fg');
+  child.status = 'finished';
+  child.termination = { reason: 'end_turn' };
+  assert.equal(await recordSubagentTerminalNotification(pool, 'child-fg'), false);
+  assert.equal((pool.notifications ?? []).length, 0);
+  // 同一夹具换成后台子 ⇒ 立刻落一条（证明上面那条红是因为 background，不是因为夹具形状）
+  const pool2 = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-bg2', status: 'running', lease: 'expired', background: true }],
+  });
+  const c2 = pool2.run('child-bg2');
+  c2.status = 'finished';
+  c2.termination = { reason: 'end_turn' };
+  assert.equal(await recordSubagentTerminalNotification(pool2, 'child-bg2'), true);
+  assert.equal(pool2.notifications.length, 1);
+});
+
+test('#1303 T10 父会话属主已停用 ⇒ 不落通知（写侧也看 users.status，不只投递侧）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-off', status: 'running', lease: 'expired', background: true }],
+  });
+  pool.userStatus = 'disabled';   // 下线动作已把用户停用（offboarding）
+  const child = pool.run('child-off');
+  child.status = 'finished';
+  child.termination = { reason: 'end_turn' };
+  assert.equal(await recordSubagentTerminalNotification(pool, 'child-off'), false,
+    '属主停用还产通知 ⇒ 通知会在库里永远投不出去，而每一拍都被周期扫扫到');
+  assert.equal((pool.notifications ?? []).length, 0);
 });

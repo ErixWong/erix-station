@@ -1224,7 +1224,21 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 > **Source: the incremental migration [`deploy/migrations/0073-subagent-notify-outbox.sql`](../../deploy/migrations/0073-subagent-notify-outbox.sql) — the only source.**
 > the baseline `docs/data/schema.sql` is frozen and **does not contain this table**.
 
-**Purpose**: one row = "one **background** subagent run reached a terminal state and its parent session has **not** been told yet". `delegate` was front-ground only (the parent waits for the child); with background delegation the child finishes while the parent is very often still running, so the fact has to be **landed in the DB first** and delivered later as a synthetic run (`runs.trigger_kind = 'synthetic'`). Writing the run at the child's terminal moment instead would collide with `runs_one_active_per_session` and lose the notification — there is no *next* terminal state that would come pick it up. Design: `docs/design/subagent-sessions.md` §13.
+**Purpose**: one row = "one **background** subagent run reached a terminal state and its parent session has **not** been told yet". `delegate` was front-ground only (the parent waits for the child); with background delegation the child finishes while the parent is very often still running, so the fact has to be **landed in the DB first** and delivered later as a synthetic run (`runs.trigger_kind = 'synthetic'`). Writing the run at the child's terminal moment instead would collide with `runs_one_active_per_session` and lose the notification — there is no *next* terminal state that would come pick it up. Design: `docs/design/subagent-sessions.md` §14.
+**Columns added by the same migration (additive, both transparent to old code)**:
+- `runs.background boolean NOT NULL DEFAULT false` — **only background children are notified**. Foreground and
+  background children share `trigger_kind = 'subagent'`, so keying on that alone notifies every foreground child a
+  second time (its result is already the parent's `delegate` tool result). The value arrives from the runner through
+  `POST /api/internal/subagent-sessions` (cross-PR contract with #1322) and is written onto the child run row.
+- `notify_blocked_at` (a `timestamptz` column on `chat_sessions`, i.e. `chat_sessions.notify_blocked_at`) — the durable fact "the user stopped / archived / offboarded this
+  session". `chat_sessions.status` cannot carry it: stopping a parent leaves the session `active`, while the child's
+  terminal state may happen much later (reaper / compensation), and without this column the writer cannot tell that
+  the parent was stopped and would insert another `pending` row — producing a run right after the user pressed stop.
+  Written in the same transaction by `stopSession` / `archiveSession` / offboarding; cleared by `postMessage` when the
+  user speaks again (`trigger_kind = 'user_send'` only, so a synthetic run cannot un-block it).
+- The partial index `subagent_run_notifications_pending_idx` covers `status IN ('pending','delivering')`, because
+  the deliverer must also re-pick **expired claims** (`delivering` with `claimed_at` older than 60s) — a row left
+  there by a crash would otherwise be selectable by nobody.
 
 **Why a separate table and not `queued_inputs`** (three reasons, each fatal on its own): ① `queued_inputs.kind` is whitelisted to `steer` / `follow_up` and both mean "**something the user said**", while this table holds **platform-produced events**; ② the queue only delivers at *normal* terminal states (`queued-inputs.js#NORMAL_END_REASONS`), whereas a child's `failed` / `lease_expired` is precisely what the parent needs to hear about; ③ the queue surfaces verbatim in the UI's "waiting to send" area, and drawing subagent output as a user bubble is a lie.
 

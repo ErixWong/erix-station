@@ -68,6 +68,9 @@ async function runPostMessage({ synthetic }) {
       if (s.startsWith('UPDATE messages SET run_id')) return { rows: [] };
       const activityHit = userActivity.query(sql, params);
       if (activityHit) return activityHit;
+      // issue #1303 T10 评审 P1-3：`notify_blocked_at` 的落挡/解挡 UPDATE（本文件不断言它，
+      // 但它出现在 postMessage/stopSession 的事务里 ⇒ 严格分派的假池必须认得）。
+      if (s.includes("notify_blocked_at")) return { rows: [], rowCount: 0 };
       throw new Error(`unexpected SQL: ${sql}`);
     },
     release() {},
@@ -213,6 +216,8 @@ function recordingSessionPool() {
       // 级联停子读与归档子守卫都返回空 ⇒ 两段新逻辑对本文件是 no-op。
       if (s.includes('#1302 cascade')) return { rows: [], rowCount: 0 };
       if (s.includes('#1302 archive child guard')) return { rows: [{ active_children: 0 }], rowCount: 1 };
+      // issue #1303 T10 评审 P1-3：停父/归档落的 `notify_blocked_at`（本不断言它，但它在同一事务里）。
+      if (s.includes("notify_blocked_at")) return { rows: [], rowCount: 0 };
       throw new Error(`unexpected SQL: ${sql}`);
     },
     release() {},

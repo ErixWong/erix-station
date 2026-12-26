@@ -1220,7 +1220,18 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 > **来源：增量迁移 [`deploy/migrations/0073-subagent-notify-outbox.sql`](../../deploy/migrations/0073-subagent-notify-outbox.sql) —— 唯一来源。**
 > 冻结基线 `docs/data/schema.sql` **不含本表**。
 
-**用途**：一行 = 「某个**后台**子 run 已经进终态，而它的父会话**还**没被告知」。`delegate` 到今天只有前台语义（父 run 阻塞等子）；background 之后，子终态时父很可能还在跑，于是这件事必须**先落库**，等父空了再由平台合成一个 run（`runs.trigger_kind = 'synthetic'`）把通知喂给模型。反过来——在子终态那一刻直接起 run——会撞上 `runs_one_active_per_session`，而这条通知就永久丢了（**没有**下一次终态会回来捞它）。设计：`docs/design/subagent-sessions.md` §13。
+**用途**：一行 = 「某个**后台**子 run 已经进终态，而它的父会话**还**没被告知」。`delegate` 到今天只有前台语义（父 run 阻塞等子）；background 之后，子终态时父很可能还在跑，于是这件事必须**先落库**，等父空了再由平台合成一个 run（`runs.trigger_kind = 'synthetic'`）把通知喂给模型。反过来——在子终态那一刻直接起 run——会撞上 `runs_one_active_per_session`，而这条通知就永久丢了（**没有**下一次终态会回来捞它）。设计：`docs/design/subagent-sessions.md` §14。
+**同一迁移附带的两处 additive 加列（旧代码都不读它们 ⇒ 透明）**：
+- `runs.background boolean NOT NULL DEFAULT false` —— **只有后台子才产通知**。前台子与后台子的
+  `trigger_kind` 都是 `subagent`，只按它判会让每个前台子被通知第二遍（它的结果本来就在父的 `delegate`
+  工具结果里）。值由 runner 经 `POST /api/internal/subagent-sessions` 透传（与 #1322 的跨 PR 契约），写到子 run 行。
+- `notify_blocked_at`（`chat_sessions` 上的一列 `timestamptz`，即 `chat_sessions.notify_blocked_at`）—— 「用户已叫停/归档/下线这个会话」的**持久事实**。为什么不能由
+  `chat_sessions.status` 承担：停父不改变会话状态（仍是 `active`），而子的终态可能晚得多（reaper/补偿），那一刻
+  写侧看不出父已被停住 ⇒ 又会插一条 pending ⇒ 用户刚按停止会话就自己起了 run。`stopSession` / `archiveSession` /
+  下线各自与那两个动作**同事务**写入；`postMessage` 在用户又发消息时清空（只认 `trigger_kind = 'user_send'`，
+  ⇒ synthetic run 与教练催办不得解挡）。
+- 部分索引 `subagent_run_notifications_pending_idx` 的谓词是 `status IN ('pending','delivering')`：投递器还要能
+  重新选中**过期认领**（`delivering` 且 `claimed_at` 超过 60s）——否则崩在那一态的行谁也选不到。
 
 **为什么是独立表而不是复用 `queued_inputs`**（三条理由各自都致命）：① `queued_inputs.kind` 白名单只有 `steer` / `follow_up`，两者语义都是「**用户说的话**」，而本表装的是**平台产出的事件**；② 队列只在*正常*终态投递（`queued-inputs.js#NORMAL_END_REASONS`），而子的 `failed` / `lease_expired` 正是父最该听见的；③ 队列会原样出现在界面的「等待发送」区，把子输出画成用户气泡是假话。
 

@@ -201,6 +201,9 @@ class ActivityPool {
     // issue #1303 T10：本文件的会话不是后台子（判据是停止路径本身）⇒ 通知 outbox 的读写都空返回。
     if (s.includes("subagent_run_notifications")) return { rows: [], rowCount: 0 };
     if (s.includes("FROM runs r JOIN chat_sessions s ON s.id = r.session_id")) return { rows: [], rowCount: 0 };
+    // issue #1303 T10 评审 P1-3：`notify_blocked_at` 的落挡/解挡 UPDATE（本文件不断言它，
+    // 但它出现在 postMessage/stopSession 的事务里 ⇒ 严格分派的假池必须认得）。
+    if (s.includes("notify_blocked_at")) return { rows: [], rowCount: 0 };
     throw new Error(`ActivityPool：未预期的 SQL\n${s}`);
   }
 }

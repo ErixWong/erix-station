@@ -92,6 +92,10 @@ export async function snapshotQueuedInputs(client, sessionId) {
  */
 export async function enqueueQueuedInput(pool, {
   userId, sessionId, kind, content, attachments, triggerKind, deps = {}, record,
+  // 评审收口第 9 条的内部升档位：直发被 #1303 的 synthetic run 抢了行 ⇒ 重试一次（走真入队分岔）。
+  // 为什么不循环：一次升档就能收敛——重试时那个 run 已经在库里（它是先建 run 后报错的那一方），
+  // 活跃 run 分岔必然命中；还抢不到就说明会话真的在动，报错比无限重试诚实。
+  raceRetry = false,
 }) {
   const safeKind = validateQueuedKind(kind);
   const { content: safeContent, attachments: safeAttachments } = validateMessageBody({ content, attachments });
@@ -127,11 +131,28 @@ export async function enqueueQueuedInput(pool, {
       const recordForPost = record
         ? (client, _code, payload) => record(client, 202, { posted: payload, queued: null })
         : undefined;
-      const posted = await (deps.postMessage ?? postMessage)(pool, {
-        userId, sessionId, content: safeContent, attachments: safeAttachments,
-        triggerKind: triggerKind ?? 'user_send',
-        notify: deps.notifyRunEnqueued, record: recordForPost,
-      });
+      let posted;
+      try {
+        posted = await (deps.postMessage ?? postMessage)(pool, {
+          userId, sessionId, content: safeContent, attachments: safeAttachments,
+          triggerKind: triggerKind ?? 'user_send',
+          notify: deps.notifyRunEnqueued, record: recordForPost,
+        });
+      } catch (err) {
+        // issue #1303 T10（评审收口第 9 条）：**用户的发送不许被平台自己的通知挤成 409**。
+        // 窗口在这里：上面那个事务只持过会话行锁（什么都没写就 COMMIT 了），而 `postMessage` 自开
+        // 事务——中间那一拍里，后台子通知投递器看到的仍是「父空闲且无可投用户输入」（我们的行还没
+        // 落库），于是它建了 synthetic run，用户这句话反而吃 `run_in_progress`。
+        // 为什么选「降级为入队」而不是在投递器里加锁：对用户而言「已排入队列，下一轮末尾送达」是
+        // 真话且可行动（队列本来就为此存在）；而 409 把一次平台内部竞态当成用户的错。重试一次就会
+        // 落在真入队分岔上（那个 run 现在就在 `ACTIVE_RUN_STATES` 里）。
+        if (err?.code === 'run_in_progress' && !raceRetry) {
+          return enqueueQueuedInput(pool, {
+            userId, sessionId, kind, content, attachments, triggerKind, deps, record, raceRetry: true,
+          });
+        }
+        throw err;
+      }
       await safeNotify(() => deps.notifyQueueUpdate?.(sessionId));
       return { posted, queued: null };
     }

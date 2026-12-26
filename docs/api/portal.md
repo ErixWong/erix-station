@@ -6498,6 +6498,15 @@ Issue #1288, design `docs/design/subagent-sessions.md`. Called by the **worker t
 POST /api/internal/subagent-sessions
 X-Claim-Token: <parent run claim_token>
 { "parent_session_id": "<uuid>", "parent_run_id": "<uuid>", "child_run_id": "sub-<uuid>", "task": "<non-empty string>" }
+```
+
+**Optional field `background` (boolean, default `false`; issue #1303 T10, cross-PR contract with #1322)**:
+the runner passes it through when the child was delegated in detached mode. Portal writes it onto the **child run
+row** (`runs.background`) and that column — not `trigger_kind`, which is `subagent` for both shapes — is what the
+notification outbox keys on: a foreground child's result already arrives as the parent's `delegate` tool result, so
+notifying it again would have the model say the same thing twice. A non-boolean value is `400 validation_failed
+details.field=background` (never coerced: `"false"` would silently become "foreground" or "background" depending on
+who wrote `Boolean()`), and a missing key means `false` — old agentd versions keep today's behaviour verbatim.
   → 200 { "session_id": "<uuid>", "run_id": "<uuid>", "claim_token": "<the child's>", "lease_until": "<iso>", "replayed": false,
           "ticket": { …the same shape claim hands a main run…, "session_kind": "subagent", "lease_until": "<iso>" } }
 ```

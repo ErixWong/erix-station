@@ -16,7 +16,7 @@ import { readWorkspaceRetentionDays, readOffboardingIdleBackoffMaxMs } from './r
 import { attachLoopWatch, idleDelayMs, sleepCancellable } from './loop-timing.js';
 // issue #1303 T10：下线 ⇒ 这个用户名下会话的后台子待投通知全部作废（与上面的 runs → `cancelling` 同一意图：
 // 人都走了，不给他起新的 synthetic run）。表的 SQL 全部在 `subagent-notify.js`，本文件只调。
-import { discardPendingNotificationsForUserSessions } from './subagent-notify.js';
+import { discardPendingNotificationsForUserSessions, markParentNotifyBlockedForUserSessions } from './subagent-notify.js';
 
 const STEPS = [
   'disable-user',
@@ -228,18 +228,33 @@ async function disableUser(pool, fdeId) {
   });
   await pool.query(`DELETE FROM login_sessions WHERE user_id = $1`, [fdeId]);
   await pool.query(`DELETE FROM login_pending WHERE user_id = $1`, [fdeId]);
-  await pool.query(
-    `UPDATE runs r
-        SET status = 'cancelling', cancel_requested_at = COALESCE(cancel_requested_at, now())
-       FROM chat_sessions s
-      WHERE r.session_id = s.id AND s.user_id = $1
-        AND r.status IN ('queued', 'running', 'cancelling')`,
-    [fdeId],
-  );
-  // issue #1303 T10：同一意图的另一半——待投的后台子通知全部作废（用户已下线，没人读它们的回答）。
-  // 它必须与上面的 `cancelling` 同在一处：只停 run 而不清通知，reaper 周期扫会把子收敛成终态后
-  // 给一个已拆掉容器的会话反复试投（每次都被容器闸拒，没人知道）。
-  await discardPendingNotificationsForUserSessions(pool, fdeId);
+  // 评审 P1-3：三件事必须在**同一个事务**里（原先是三次 `pool.query`，每句一个隐式事务）。
+  // 为什么不是卫词上的完美主义：这三句共同表达一个意图「这个人不再接收任何东西」。分开提交时会存在
+  // 一个中间态：run 已 `cancelling`、通知还是 `pending`、会话也没挡上——周期扫就活在这个窗口里，
+  // 它能把刚被取消的那批 run 当成「父已空闲」，给一个正在下线的用户起一个 synthetic run。
+  const conn = await pool.connect();
+  try {
+    await conn.query('BEGIN');
+    await conn.query(
+      `UPDATE runs r
+          SET status = 'cancelling', cancel_requested_at = COALESCE(cancel_requested_at, now())
+         FROM chat_sessions s
+        WHERE r.session_id = s.id AND s.user_id = $1
+          AND r.status IN ('queued', 'running', 'cancelling')`,
+      [fdeId],
+    );
+    // issue #1303 T10：同一意图的另一半——待投的后台子通知全部作废（用户已下线，没人读它们的回答）。
+    await discardPendingNotificationsForUserSessions(conn, fdeId);
+    // 以及**持久事实**：不下挡这一列，下线之后才被 reaper 收敛成终态的子会再插一条 pending，
+    // 而下一拍投递器只会被容器闸拒（没人知道它为什么永远投不出去）。
+    await markParentNotifyBlockedForUserSessions(conn, fdeId);
+    await conn.query('COMMIT');
+  } catch (err) {
+    await conn.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    conn.release();
+  }
 }
 
 async function stopContainer(pool, row, docker, log) {

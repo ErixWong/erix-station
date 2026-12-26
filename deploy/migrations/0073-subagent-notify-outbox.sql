@@ -44,13 +44,18 @@
 --   `DROP TABLE IF EXISTS subagent_run_notifications;`——它只是「还没送达的消息」，删掉的后果是
 --   后台子的终态不再自动通知父（用户自己看子会话），不损坏任何既有账目。⚠ 回滚前**必须**先回滚代码：
 --   新代码的终态产出点会向本表写行，表没了那些写入会响亮失败（写侧不吞异常，同 #1302 的口径）。
+--   两处加列的可回滚面：`ALTER TABLE runs DROP COLUMN IF EXISTS background;`
+--   `ALTER TABLE chat_sessions DROP COLUMN IF EXISTS notify_blocked_at;`——两者都是 additive，
+--   默认值 `false` / `NULL` 对旧代码透明（旧代码不读它们），所以可以先回滚列再回滚代码而不撞 NOT NULL。
 --
--- 身份：表/索引属 station_portal，由 `station_portal` 角色执行本迁移（口径见 `deploy/migrations/README.md`
---   「迁移身份」），GRANT 口径同 0070/0071。
+-- 身份：本迁移由**迁移身份** `station_platform` 执行（DDL，表的 owner）；运行身份 `station_portal`
+--   只有最小 DML 权限（口径见 `deploy/migrations/README.md`「Migration identity = station_platform
+--   (DDL, the table owner); runtime identity = station_portal (minimal DML)」）。新建表/索引会自动拿到
+--   `station_portal` 的 DML GRANT（README 里那条 baseline 口径），所以这里**不发** GRANT，同 0070/0071。
 --
 -- ⚠ 冻结的 baseline `docs/data/schema.sql` **不含本表**，也不得回写（见 `docs/data/model.md` §1.54）。
 --
--- 登记：`docs/data/model.md` §1.54 / `docs/design/subagent-sessions.md` §13。
+-- 登记：`docs/data/model.md` §1.54 / `docs/design/subagent-sessions.md` §14。
 
 CREATE TABLE IF NOT EXISTS subagent_run_notifications (
   child_run_id    uuid PRIMARY KEY REFERENCES runs (id) ON DELETE CASCADE,
@@ -68,13 +73,42 @@ CREATE TABLE IF NOT EXISTS subagent_run_notifications (
 
 -- 主查询的形状：「某个父会话的待投通知，按落库先后」。部分索引：已投递/已丢弃的行不再参与投递，
 -- 而本表只会随子 run 数量单调增长——不做成部分索引，这张表最终会退化成每次终态都全表扫。
+-- ⚠ 谓词含 `delivering`（评审 P1-2）：投递器要能把「认领了但过期」的行**重新选出来**（崩溃/并发
+-- 留在那一态的行没人捞就是永久堆压），只索引 `pending` 会让那条重认领路径永远走不到索引。
 CREATE INDEX IF NOT EXISTS subagent_run_notifications_pending_idx
   ON subagent_run_notifications (parent_session_id, created_at)
-  WHERE status = 'pending';
+  WHERE status IN ('pending', 'delivering');
 
 -- 反向核对（写侧的丢弃路径按父会话整体置 discarded，父会话删除也要连带）：
 -- 上面 `parent_session_id REFERENCES chat_sessions (id) ON DELETE CASCADE` 已覆盖删除；
 -- 丢弃是 UPDATE，走 `..._pending_idx`（同一谓词）。
+
+-- ── 两处 additive 加列（评审 P1-1 / P1-3）─────────────────────────────────
+-- `runs.background`：**这个 run 是不是「后台子」**。跨 PR 契约（#1322 T9）：runner 把 `background`
+--   透传进 `POST /api/internal/subagent-sessions` 体（前台 `delegate` 不传/false，后台传 true），
+--   portal 把它落到**子 run 行**上。为什么必须落列而不是「按 trigger_kind 判」：前台子与后台子的
+--   `trigger_kind` 都是 `subagent`（0070），前台子的结果本来就在父 run 的 `delegate` 工具结果里，
+--   再通知一次就是让模型把同一件事讲两遍（评审 P1-1）。
+--   默认 `false` 是契约：旧 runner 不发这个键 ⇒ 行为逐字等于今天（不通知），NOT NULL 让「没表意」
+--   与「表意为前台」在库里同值，不需要三态判断。
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS background boolean NOT NULL DEFAULT false;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_name = 'runs' AND column_name = 'background'
+                    AND is_nullable = 'NO' AND column_default = 'false') THEN
+    RAISE EXCEPTION '0073: runs.background 漂移（应为 NOT NULL DEFAULT false）';
+  END IF;
+END $$;
+
+-- `chat_sessions.notify_blocked_at`：**用户已经叫停/归档/下线这个会话**的持久事实（评审 P1-3）。
+--   为什么不能只看 `chat_sessions.status`：停父不改变会话状态（会话还 `active`，用户随时能再发），
+--   而「停掉的父」与「正在跑的父」在 `status` 上同值 ⇒ 子后被 reaper 收敛成终态时，写侧看不出父已被
+--   停住，又会插一条 pending，下一拍给一个用户刚停住的会话起 synthetic run（正是判据「停父后零新 run」要挡的）。
+--   写入点：`stopSession` / `archiveSession` / 下线，各自与那两个动作**同事务**；清空点：用户又发了一条
+--   消息（`postMessage`）⇒ 这个会话重新活着，之后的后台子终态又该通知它。
+--   `NULL` = 未阻塞（默认，旧数据全部如此）⇒ 旧代码不读它，additive。
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS notify_blocked_at timestamptz;
 
 -- 重放证据（纯读）：第二遍应与第一遍一致（本迁移不动数据）。
 DO $$
@@ -92,4 +126,9 @@ BEGIN
   SELECT COUNT(*) INTO n FROM subagent_run_notifications;
   RAISE NOTICE '0073: subagent_run_notifications 存在 = % / 主键(=child_run_id) = % / FK = % / pending 索引 = % / 通知 % 行',
     has_tbl, has_pk, has_fk, has_idx, n;
+  RAISE NOTICE '0073: runs.background = % / chat_sessions.notify_blocked_at = %',
+    EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'runs' AND column_name = 'background'),
+    EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'chat_sessions' AND column_name = 'notify_blocked_at');
 END $$;

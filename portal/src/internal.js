@@ -695,6 +695,34 @@ export async function deliverSubagentNotificationsAfterRun(pool, runId, log = co
 }
 
 /**
+ * #1303 T10（评审收口第 8 条）：通知被用户输入挡住时，替那个用户输入**再去试一次**。
+ *
+ * 为什么拿「本会话最近一个终态 run」去跑 `drainQueueAfterRun`：用户输入的投递资格本来就是从
+ * 那次 run 的 `termination` 算出来的（`drainAfterRunTerminal` 只吃 run id），自己重写一套资格判断
+ * 就是第四把尺。而卡住的那条队列项，它「本该投出去的那一刻」正是那次没投成的终态 ⇒ 拿同一次
+ * run 重入同一条路径是最接近「重试那一次」的做法。
+ * `delivered_run_id` 的 NOT EXISTS 护栏会挡住重复投递（那次已经投过的那条不会再来一次）。
+ * 尽力而为：失败不抛（下一拍还会再来试，频率受周期扫本身限速）。
+ */
+async function retryUserQueueForNoticeSession(pool, sessionId, log = console) {
+  try {
+    const res = await pool.query(
+      `SELECT id FROM runs
+        WHERE session_id = $1 AND status IN ('finished','failed')
+        ORDER BY COALESCE(finished_at, started_at, queued_at) DESC
+        LIMIT 1`,
+      [sessionId],
+    );
+    const runId = res.rows?.[0]?.id ?? null;
+    if (!runId) return null;
+    return await drainQueueAfterRun(pool, runId, log);
+  } catch (err) {
+    log.warn?.(`subagent-notify: 让路重投用户队列失败 session=${sessionId}：${err?.message ?? err}`);
+    return null;
+  }
+}
+
+/**
  * #370：队列快照推送（`queue_update`，portal.md §5.3 第 17 类）。
  * **不落 run_events**：入队时根本没有 run（信封 `run_id NOT NULL`），且队列是**状态**不是**历史**
  * ——真相在 `queued_inputs`，快照可由 `GET /api/sessions/:id` 全量重建（不变式 3）。⇒ 它不进
@@ -2954,7 +2982,11 @@ export function startReaperLoop(pool, {
         try {
           const due = await listPendingParentSessions(pool, 20);
           for (const sessionId of due) {
-            await deliverSubagentNotificationsForSession(pool, sessionId, log);
+            const r = await deliverSubagentNotificationsForSession(pool, sessionId, log);
+            // 评审收口第 8 条：通知被「当前可投的用户输入」挡住时，**先再去试一次那个用户输入**。
+            // 不做的后果是一个死结：一次 drain 失败（容器当时不可用）后，那一行永远 pending 且永远
+            // 「可投」⇒ 每一拍都是 `user_input_first`，而周期扫自己从不重投它 ⇒ 通知与用户输入互相等。
+            if (r?.blocked === 'user_input_first') await retryUserQueueForNoticeSession(pool, sessionId, log);
           }
         } catch (err) {
           log.warn?.(`[reaper] subagent 通知扫失败：${err?.message ?? err}`);
@@ -3315,6 +3347,22 @@ export async function createSubagentSession(pool, {
   // ⚠ 不取 `attachments` / `cwd`：附件是本平台给「人发的那句话」的元数据，子没有附件；
   //   子的 cwd 逐字继承父（见下面的继承源）。
   const ticketMode = Object.prototype.hasOwnProperty.call(src, 'task');
+  // issue #1303 T10（评审 P1-1）：**这个子是后台还是前台**。跨 PR 契约（#1322 T9）：runner 把
+  // `background` 透传在本体里（前台 `delegate` 不传或 false，后台传 true），portal 把它落到**子 run 行**。
+  // 为什么只认布尔而不做 `Boolean(x)` 兼容：`"false"` / `0` 这类字符串/数字在本站一律是 400（与
+  // #1300 对 `task` 的口径同），它们只会来自调用方写错，而错成一个能跑的值比错成 400 难查得多
+  // （一个前台子被当成后台子 ⇒ 用户会看到同一件事被讲两遍）。
+  // 缺省 `false`：旧 agentd 不发这个键 ⇒ 行为逐字等于今天（前台子不通知）。
+  let isBackground = false;
+  if (Object.prototype.hasOwnProperty.call(src, 'background')) {
+    if (typeof src.background !== 'boolean') {
+      throw new InternalError(400, 'validation_failed', 'background 必须是布尔（true = 后台子，缺省 false = 前台）', {
+        details: { field: 'background' },
+        en: 'background must be a boolean (true = detached/background child; defaults to false)',
+      });
+    }
+    isBackground = src.background;
+  }
   let taskText = null;
   if (ticketMode) {
     taskText = typeof src.task === 'string' ? src.task : '';
@@ -3686,10 +3734,10 @@ export async function createSubagentSession(pool, {
     // 而 claim 那条 `UPDATE runs SET model = …` 对子永远不会发生 ⇒ 不写就是永久 NULL。
     // 取法与 claim 同源（`fdeActiveBindingModelNameSql` = 会话属主 active FDE 绑定的主模型名）。
     const runRow = await client.query(
-      `INSERT INTO runs (id, session_id, status, trigger_kind, started_at, model)
-       SELECT $1, $2, 'running', 'subagent', now(), ${fdeActiveBindingModelNameSql('$3')}
+      `INSERT INTO runs (id, session_id, status, trigger_kind, background, started_at, model)
+       SELECT $1, $2, 'running', 'subagent', $4, now(), ${fdeActiveBindingModelNameSql('$3')}
        RETURNING id, model`,
-      [runId, childSessionId, ps.user_id],
+      [runId, childSessionId, ps.user_id, isBackground],
     );
     if (ticketMode && childMessageId !== null) {
       // 消息行挂到子 run 上（与 postMessage 同一手法）：读侧要拿它做助手气泡的 run 归属。

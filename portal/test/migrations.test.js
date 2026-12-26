@@ -3090,7 +3090,7 @@ test('迁移 0072-login-charset：DO 预检 + ADD CONSTRAINT users_login_charset
 //   ④ `outcome` 是 object 的 jsonb（枚举在应用侧，DB 只管形状，同 0071 的分层）；
 //   ⑤ 不写 BEGIN/COMMIT、零存量、baseline 不回写。
 // ---------------------------------------------------------------------------
-test('迁移 0073-subagent-notify-outbox：subagent_run_notifications（主键 = child_run_id + status 四值 + pending 部分索引）', () => {
+test('迁移 0073-subagent-notify-outbox：subagent_run_notifications（主键 = child_run_id + status 四值 + pending/delivering 部分索引 + 两处 additive 加列）', () => {
   const dir = path.join(HERE, '../../deploy/migrations');
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0073-subagent-notify-outbox.sql';
@@ -3113,10 +3113,25 @@ test('迁移 0073-subagent-notify-outbox：subagent_run_notifications（主键 =
   // ③ 部分索引：只装 pending，键是 (parent_session_id, created_at)
   assert.match(sql, /CREATE INDEX IF NOT EXISTS subagent_run_notifications_pending_idx/, '幂等索引名逐字钉');
   assert.match(sql, /ON subagent_run_notifications \(parent_session_id, created_at\)/, '索引键：按父会话取待投、按落库先后');
-  assert.match(sql, /WHERE status = 'pending'/, '部分索引只装 pending（已投递/已丢弃不再参与投递）');
+  assert.match(sql, /WHERE status IN \('pending', 'delivering'\)/,
+    '部分索引装 pending **与 delivering**（评审 P1-2）：投递器还要能重新选中「过期认领」的行——'
+    + '只装 pending 的话，崩在 delivering 的那一行谁也选不到，通知会永远躺着而界面无从显示');
   // ④ outcome 只保证形状，枚举在应用侧（同 0071 的分层理由）
   assert.match(sql, /outcome\s+jsonb NOT NULL DEFAULT '\{\}'::jsonb CHECK \(jsonb_typeof\(outcome\) = 'object'\)/,
     'outcome 是 object 形状的 jsonb，默认空对象');
+  // ③b 评审 P1-1 / P1-3：两处 additive 加列（都不动冻结的 schema.sql）
+  assert.match(sql, /ALTER TABLE runs\s+ADD COLUMN IF NOT EXISTS background boolean NOT NULL DEFAULT false/,
+    'runs.background：只有后台子才产通知（前台/后台的 trigger_kind 同值，只按它判会重复通知）');
+  assert.match(sql, /ALTER TABLE chat_sessions\s+ADD COLUMN IF NOT EXISTS notify_blocked_at timestamptz/,
+    'chat_sessions.notify_blocked_at：用户叫停/归档/下线的持久事实（status 表达不了：停父不改会话状态）');
+  assert.match(sql, /ALTER TABLE runs DROP COLUMN IF EXISTS background;[\s\S]{0,200}ALTER TABLE chat_sessions DROP COLUMN IF EXISTS notify_blocked_at;/,
+    '可回滚面逐字写明（回滚不靠记忆）：两列都是 additive，DROP COLUMN 就回到今天');
+  assert.match(sql, /迁移身份\*\* `station_platform` 执行（DDL，表的 owner）；运行身份 `station_portal`/,
+    '身份口径澄清逐字钉：DDL 归迁移身份 station_platform，运行身份 station_portal 只有最小 DML 权限'
+    + '（不写清就会被读成「运行身份要能建表」，而 0070/0071 的同款写法是靠 README 兜的）');
+  assert.match(sql, /这里\*\*不发\*\* GRANT，同 0070\/0071/,
+    '不发 GRANT 的理由要在文件里（新表自动拿到 baseline 的 DML GRANT）');
+
   // 认领过期重投与投递记账
   assert.match(sql, /claimed_at\s+timestamptz/, 'claimed_at：delivering 的过期重认领判据');
   assert.match(sql, /delivered_run_id uuid REFERENCES runs \(id\) ON DELETE SET NULL/, 'delivered_run_id：这条通知变成了哪个 run');
