@@ -26,8 +26,12 @@ class CascadePool {
    *   - parentRun: 父会话上的 run（可空 = 父空闲）
    *   - children: [{sessionId, runId, status, lease:'live'|'expired'|'none', queueStatus, sessionStatus, kind}]
    */
-  constructor({ parentRun = null, children = [] } = {}) {
+  constructor({ parentRun = null, children = [], deadlockTimes = 0 } = {}) {
     const now = new Date('2026-12-26T00:00:00Z');
+    // E3（评审 cp-2612262243）：前 N 次事务在**第一条语句**上报 `40P01 deadlock_detected`，
+    // 验 `stopSession` 的外层重试（一次事务重来、只 COMMIT/notify 一次、预算耗尽后抛出）。
+    this.deadlockRemaining = deadlockTimes;
+    this.deadlockHits = 0;
     this.sessions = new Map([[PARENT, {
       id: PARENT, user_id: UID, project_id: null, cwd: '~/projects/a', title: '父', title_source: 'manual',
       model: null, status: 'active', kind: 'main', parent_session_id: null, last_seq: 10,
@@ -83,6 +87,13 @@ class CascadePool {
     const s = sql.replace(/\s+/g, ' ');
     this.sqlJournal.push(s);
     if (/^\s*BEGIN/i.test(s)) return { rows: [] };
+    // E3：死锁注入放在**本事务第一条语句**（会话行 `FOR UPDATE`）上：那里还没写过任何东西，
+    // 所以「重试是整段事务重来」这条能被伪证（如果产品复用了上一轮的部分结果，第二次会少语句）。
+    if (this.deadlockRemaining > 0 && s.includes('FROM chat_sessions s')) {
+      this.deadlockRemaining -= 1;
+      this.deadlockHits += 1;
+      throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+    }
     if (/^\s*COMMIT/i.test(s)) { this.commits += 1; return { rows: [] }; }
     if (/^\s*ROLLBACK/i.test(s)) return { rows: [] };
 
@@ -489,4 +500,54 @@ test('#1302 D3 锁序：级联必须在写子 runs 之前，先按 id 把子会�
     if (at < 0) continue; // 该分支这次没走到（两个子已覆盖两条写分支）
     assert.ok(lockAt < at, `${marker}（#${at}）必须排在子会话预锁（#${lockAt}）之后，否则与「直接停子会话」成环`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 评审 cp-2612262243 返工：E2（级联终态的 target 必须锁行）与 E3（40P01 重试）
+// ---------------------------------------------------------------------------
+
+test('#1302 E2 级联终态的 target CTE 必须 FOR UPDATE 锁行（否则并发终态会被覆盖）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-running', status: 'running', lease: 'expired' }],
+  });
+  await stop(pool);
+  const sql = pool.sqlJournal.find((s) => s.includes('#1302 cascade terminal'));
+  assert.ok(sql, '必须发那条级联终态 SQL');
+  // 锁必须落在 **target 那一段**（`FOR UPDATE) AS locked_targets`），而不是随便挂在语句末尾：
+  // 只有 target 自己是锁读，PG 才会在等锁后**用最新版本重评 target 的 WHERE**（已终态 ⇒ 不返回该行）。
+  const targetPart = sql.slice(0, sql.search(/locked AS \(/i));
+  assert.match(targetPart, /FOR UPDATE\)\s*AS locked_targets/, 'target 里必须有 FOR UPDATE（E2）');
+  // 外层 UPDATE 仍从 target 取先态（S1 那条口径不能被这次改动弄丢）
+  assert.match(sql, /target\.status AS previous_status/);
+});
+
+test('#1302 E3 死锁：第一次 40P01 ⇒ 整段事务重来并成功，且只 COMMIT 一次、只 notify 一次', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-running', status: 'running', lease: 'expired' }],
+    deadlockTimes: 1,
+  });
+  const out = await stop(pool);
+
+  assert.equal(pool.deadlockHits, 1, '第一次确实撞了死锁');
+  assert.equal(pool.commits, 1, '重试不得留下第二次提交（一次成功的停止只有一次 COMMIT）');
+  assert.equal((pool.notified ?? []).length, 1, 'SSE 只在提交后推一次（重试不能双推）');
+  assert.equal(out.cascaded.length, 1);
+  assert.equal(pool.run('child-running').status, 'finished', '重试后要把级联真的做完');
+  // 整段事务重来 ⇒ 第二次从头执行（会话读 + 级联读 + 写都在第二轮重新出现，不是复用半成品）
+  assert.ok(pool.sqlJournal.filter((s) => s.includes('FROM chat_sessions s')).length >= 2,
+    '重试是重新走一遍事务，不拿上一轮的部分结果');
+});
+
+test('#1302 E3 预算耗尽：首次 + 3 次重试全部 40P01 ⇒ 抛出原始错误（不无限重试）', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-running', status: 'running', lease: 'expired' }],
+    deadlockTimes: 99,
+  });
+  await assert.rejects(stop(pool), (e) => e.code === '40P01');
+  assert.equal(pool.deadlockHits, 4, '1 次原始尝试 + 最多 3 次重试（写死预算，后人把 limit 改大这里就红）');
+  assert.equal(pool.commits, 0);
+  assert.equal((pool.notified ?? []).length, 0, '一次都没提交 ⇒ 一条 SSE 都不许推');
 });

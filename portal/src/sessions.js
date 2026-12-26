@@ -1459,7 +1459,38 @@ export async function postMessage(pool, {
  * 只在「直接终态」那一步真的写了 `run_end` 后、在 **COMMIT 之后**调一次（失败不影响 200，同 postMessage
  * 的 `onSessionTitle` 口径）。`running → cancelling` 分支**不**推：它的 `run_end` 由 worker 的 U2 终态事务产出。
  */
-export async function stopSession(pool, { userId, sessionId, notify }) {
+/**
+ * E3（评审 cp-2612262243）：`stopSessionOnce` 的外层死锁重试。
+ *
+ * 为什么要重试而不只靠预锁：本文件级联段与 **finishRun（`internal.js:1246→1345`）/ reaper
+ * （`:2706→:2726`）/ 创建补偿（`:3068→:3091`）** 那三条既有的 `runs → sessions` 反向序仍可成环
+ *（那三条的锁序本单不改，取舍与收敛策略写在 `sessions.js` 级联段的 D3/E3 注释里）。
+ * Postgres 断一方时报 SQLSTATE `40P01`，而停止是**用户手按的控制面动作** ⇒ 静默重试一轮比弹
+ * 「操作失败」好；退避 50/100/200ms 与仓内其它重试同量级，**最多重试 3 次**。
+ *
+ * 三条边界：
+ *   · **COMMIT 后不重试**天然成立：`40P01` 只可能由事务内语句抛出，COMMIT 之后的 SSE 推送/`notify`
+ *     抛的不是这个码 ⇒ 不会把已生效的停止重跑一遍，也不会双推。
+ *   · 重试是**整段事务重来**（`stopSessionOnce` 里那些局部量：`runEnds`/`cascaded`/`runEndsBySession`
+ *     等全部随重新调用重新分配），不拿上一轮的部分结果；本轮未提交就全回滚，所以不会丢写也不会重写。
+ *   · 其它错误（包括 `no_active_run` 这类业务 409）照旧直接抛出，**不**被重试掩盖。
+ */
+const STOP_DEADLOCK_RETRY_LIMIT = 3;
+const STOP_DEADLOCK_BACKOFF_MS = [50, 100, 200];
+
+export async function stopSession(pool, opts) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await stopSessionOnce(pool, opts);
+    } catch (err) {
+      if (err?.code !== '40P01' || attempt >= STOP_DEADLOCK_RETRY_LIMIT) throw err;
+      const backoff = STOP_DEADLOCK_BACKOFF_MS[Math.min(attempt, STOP_DEADLOCK_BACKOFF_MS.length - 1)];
+      await new Promise((resolve) => { setTimeout(resolve, backoff); });
+    }
+  }
+}
+
+async function stopSessionOnce(pool, { userId, sessionId, notify }) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -1608,15 +1639,22 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
     if (runEnds.length > 0) runEndsBySession.set(s.id, runEnds);
 
     if (childIds.length > 0) {
-      // D3（评审 cp-2612262214）：**锁序必须是 `父 chat_sessions → 子 chat_sessions（按 id）→ runs → run_queue`**。
-      // 为什么：级联段下面会先 UPDATE 子 `runs`、再 `allocSeq` 去 UPDATE 子 `chat_sessions`；而「直接停
-      // 那个子会话」（`stopSession(子会话)`）是先 `FOR UPDATE` 锁住子 `chat_sessions`、再等同一条 `runs`。
-      // 两者并发 ⇒ 一个持 run 等 session、一个持 session 等 run，正好成环。这里在**任何写之前**按 `id`
-      // 序把子会话行锁住，级联就与本模块自己的 `sessions → runs` 口径对齐（子会话那条路径也是这个序）。
-      // 与 `createSubagentSession` 不成环：它锁的是**父 `runs`** 行（`FOR UPDATE`）然后 INSERT 子会话新行，
-      // 与新行 INSERT 争的是索引键而不是已存在行；级联锁的是**已存在的子会话行**，且从不回头碰父 `runs`。
-      // （reaper 是 `runs → sessions` 的反向序，但那是本文件之外的既有形状：父路径 stopSession 早就这么走，
-      //   两边都是短事务，真撞上由 Postgres 断一方、reaper 下一轮或用户重按即可——不在本单改其锁序。）
+      // D3 + E3（评审 cp-2612262243）：本段的锁序是 **父 chat_sessions → 子 chat_sessions（按 id）→ runs → run_queue**。
+      // 为什么要预锁子会话：级联段下面会先 UPDATE 子 `runs`、再 `allocSeq` 去 UPDATE 子 `chat_sessions`，
+      // 而下面四个对手里至少一个拿的是**反向序**，不预锁就与它们各自成环：
+      //   1. **直接停那个子会话**（`stopSession(子会话)`）：`fetchSession(… FOR UPDATE)` → UPDATE 同一条 `runs`（正向）；
+      //   2. **`finishRun`**（worker 报终态）：`internal.js:1246` 锁 `runs` → `:1345` `allocSeq` 锁 `chat_sessions`（**反向**）；
+      //   3. **reaper**：`internal.js:2706` 锁 `runs`/`run_queue` → `:2726` `allocSeq` 锁 `chat_sessions`（**反向**）；
+      //   4. **创建补偿** `compensateAbandonedChildRun`：`:3068` 锁 `runs` → `:3091` `allocSeq` 锁 `chat_sessions`（**反向**）。
+      // ⚠ 不拿 `createSubagentSession` 当对手：它**不取任何显式行锁**（`internal.js:3253-3264` 写明了
+      // 这一点，#1291 复审的结论就是「不加行锁」；上一版注释说它 `FOR UPDATE` 锁父 run 是错的），
+      // 它只会因两个外键拿父 `chat_sessions`/父 `runs` 的 `FOR KEY SHARE`，与上面的序不闭环。
+      // **取舍（已定口径，不再假装无环）**：2/3/4 那三条反向序是既有形状，本单不改它们的锁序
+      // （改了会同时动 finishRun/reaper/补偿三条收敛路径，风险大于收益）。收敛策略是：
+      //   · 事务短（本段一共五条写语句，没有外部 IO）；
+      //   · 真撞上由 Postgres 断一方（40P01 deadlock_detected）；
+      //   · `stopSession` 外层带 **40P01 重试**（见本文件 `stopSession` 的 wrapper）⇒ 用户那一按多半自愎；
+      //   · reaper / worker 重报下一轮会重入，补偿只在创建那一次跑（失败已有 `compensated:false` 口径）。
       await client.query(
         `SELECT id FROM chat_sessions WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE /* #1302 cascade lock children */`,
         [childIds],
@@ -1652,13 +1690,23 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
       // 合成事件的 detail 也恒是 `cancelled_no_live_worker`（说「执行体已死」而它从未开始）。
       // 假池当时自己存了旧值 ⇒ 两边都不红。现在先 CTE 取出（并锁定）目标行与**先态**，再 UPDATE，
       // `previous_status` 取自 CTE 投影——真库上这个值就是先态，与 `SET` 里那个 `CASE` 同源。
+      // E2（评审 cp-2612262243）：**`target` 必须锁行**。旧写法它只是个普通 SELECT：并发事务（worker
+      // 刚把这条子 run 收敛成终态）提交后，外层 `UPDATE … FROM target` 等锁重评时只重判它自己的
+      // `runs.id = target.id`，**不**重判 target 里的 `status IN (…)` ⇒ 可能把已 `finished` 的行覆盖成
+      // 取消终态，或把「已开始」错判成 `cancelled_before_start`。现在 target 里 `FOR UPDATE`：
+      // READ COMMITTED 下锁读遇到被并发改过的行会**等锁 → 取最新版本 → 重评它自己的 WHERE**
+      //（PG 文档：SELECT FOR UPDATE 等锁后用新数据重评条件，不再满足就不返回该行）⇒ 外层 UPDATE
+      // 拿不到它：既不覆盖已跑完的子，也不会给它写一句「被取消」。（注释写在 SQL 外：这条 SQL 会被
+      // 测试假池把空白归一成一行的日志，SQL 内的 `--` 注释在那种形态下会吞掉后半句。）
       const childTerminal = await client.query(
         `WITH target AS (
-            SELECT r.id, r.session_id, r.status
-              FROM runs r
-             WHERE r.session_id = ANY($1::uuid[]) AND r.status IN ${ACTIVE_RUN_STATES_UNFINISHED}
-               AND NOT EXISTS (SELECT 1 FROM run_queue q
-                                WHERE q.run_id = r.id AND q.status = 'claimed' AND q.lease_until > now())
+            SELECT id, session_id, status
+              FROM (SELECT r.id, r.session_id, r.status
+                      FROM runs r
+                     WHERE r.session_id = ANY($1::uuid[]) AND r.status IN ${ACTIVE_RUN_STATES_UNFINISHED}
+                       AND NOT EXISTS (SELECT 1 FROM run_queue q
+                                        WHERE q.run_id = r.id AND q.status = 'claimed' AND q.lease_until > now())
+                     FOR UPDATE) AS locked_targets
            ),
            locked AS (
              UPDATE runs
