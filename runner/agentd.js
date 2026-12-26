@@ -60,6 +60,8 @@ const CFG = {
   workerUid: Number(process.env.FDE_WORKER_UID || process.env.ERIX_WORKER_UID || 1002),
   workerGid: Number(process.env.FDE_WORKER_GID || process.env.ERIX_WORKER_GID || 1000),
   capacity: Number(process.env.ERIX_AGENTD_CAPACITY || 2),
+  // issue #1301 item 9：子 run（独立 worker）的并发上限，与父 capacity 分开计（不占父坑）。
+  childCapacity: Number(process.env.ERIX_AGENTD_CHILD_CAPACITY || process.env.ERIX_DELEGATE_MAX || 2),
   hbOkPath: process.env.ERIX_HB_OK_PATH || '/run/station/hb-ok',
   heartbeatMs: Number(process.env.ERIX_HEARTBEAT_MS || 15000),
   // /proc 采样根目录（测试可注入 fixture；非 Linux / /proc 不可读 ⇒ listeners 恒空，不影响其余心跳语义）。
@@ -110,6 +112,8 @@ const state = {
   revokeReason: null, // 非空 → 停领新任务、收敛后退出
   shutdown: false,
   runs: new Map(), // runId -> RunCtx
+  // issue #1301 item 10：子容量**同步预留**计数（await ticket 前先占坑，防并发都过检；入表后转由 state.runs 计）。
+  reservedSubagents: 0,
   // issue #38 Phase B2：心跳下行的模型集（{main,embedding,vision} 或 null）。仅 IPC 内存传递，
   // **不落文件/日志**。每次心跳刷新；进行中的 run 不受影响（run 边界生效，见 spawnWorker 快照）。
   llmModels: null,
@@ -140,14 +144,20 @@ function makeRunCtx(runId) {
     finishing: false,
     // 已被租约/停止裁决，丢弃后续写
     dropped: false,
-    /**
-     * issue #1288（设计 §5）：本 worker 进程内**活着的子 run**（childRunId → {runId, sessionId, claimToken, leaseUntil}）。
-     * 心跳把每一条追加进 `runs[]`（带的却是**子自己的** claim_token）——portal 的 heartbeat 只按
-     * claim_token + lease_until 续租，于是子的 90s 租约由父的心跳顺带续下去（子默认死线 240s > 90s，
-     * 不续租必然半途失租）。worker 一死这些子必死（它们就在该进程里），故退出路径上整体清空：
-     * 继续替一个死子续租 = reaper 永远收不走它 = 僵尸 run。
-     */
-    subagents: new Map(),
+    // issue #1301（M1）：子 run 是**独立 worker 进程**。以下字段仅在子 ctx 上有值：
+    // sessionKind（'subagent' 或 null）、parentRunId（父 DB runId）、parentWorker（回包目标）、
+    // parentReqId（父 SUBAGENT_RUN_REQUEST 的 req_id）、childKey（引擎 sub-<uuid>，账本镜像文件名）、
+    // foreground（M1 恒 true）、deadlineTimer（agentd 侧权威超时）、childResultSent（回父去重）。
+    sessionKind: null,
+    parentRunId: null,
+    parentWorker: null,
+    parentReqId: null,
+    childKey: null,
+    foreground: false,
+    deadlineTimer: null,
+    childResultSent: false,
+    // 父 ctx 侧：活着的前台子 run 的 DB runId 集合（watchdog 豁免父：父等子时零 IPC 合法）。
+    foregroundChildren: new Set(),
     // F6：最后一次 IPC 活动（watchdog 用）。D8 修订（2026-09-24）：cwd = 项目目录，无 worktree 清理路径。
     lastIpcAt: Date.now(),
     projectDir: null,
@@ -459,22 +469,7 @@ export function applyHeartbeatLeaseLost(data) {
   for (const item of data?.runs ?? []) {
     if (item?.lease !== 'lease_lost') continue;
     const ctx = state.runs.get(item.run_id);
-    if (!ctx) {
-      // 子 run 不在 `state.runs`（它是父 worker 进程里的第二个 run），但它的心跳条目是真的
-      // ⇒ 按子账本找回**父** ctx，只中止那一个子。找不到就是无关条目（新 portal 也不会发）。
-      // ⚠ 心跳发的是**数据库 run id**（`child.runId`，portal 要按它续租），而 `ctx.subagents`
-      // 的 key 是引擎的 `childRunId`（`sub-<uuid>`）⇒ 必须用 `findChildKeyByRunId` 反查，
-      // 拿 `item.run_id` 直接 `has()`/`abortSubagent()` 永远找不到（评审 261226-05 #4）。
-      const owner = [...state.runs.values()].find((c) => findChildKeyByRunId(c, item.run_id) !== null);
-      if (owner) {
-        const childKey = findChildKeyByRunId(owner, item.run_id);
-        log('warn', 'subagent lease_lost from heartbeat', {
-          run_id: owner.runId, child_run_id: childKey, db_run_id: item.run_id, reason: item.reason,
-        });
-        abortSubagent(owner, childKey, 'lease_lost');
-      }
-      continue;
-    }
+    if (!ctx) continue; // issue #1301：子 run 现在也是 state.runs 的一行，lease_lost 走下面通用分支（abortRun + dropped），由 cleanupRun 兜回父。
     log('warn', 'lease_lost from heartbeat', { run_id: item.run_id, reason: item.reason });
     abortRun(ctx, 'lease_lost');
     // 丢弃缓冲与 spool（§6.4）；run 由新租约持有者/portal 收敛。
@@ -487,12 +482,8 @@ async function heartbeatOnce() {
   for (const ctx of state.runs.values()) {
     if (!ctx.worker) continue;
     runs.push({ run_id: ctx.runId, status: 'running', worker_pid: ctx.workerPid, claim_token: ctx.claimToken });
-    // issue #1288（设计 §5）：本 worker 进程里的子 run 也进心跳，但带**子自己的** claim_token——
-    // portal 的 heartbeat 只按 token + lease_until 续租，于是父的心跳顺带把子的 90s 租约续下去。
-    // `worker_pid` 给父的 pid：子就在该进程内，没有自己的 pid（portal 只把它当运维线索）。
-    for (const child of ctx.subagents?.values?.() ?? []) {
-      runs.push({ run_id: child.runId, status: 'running', worker_pid: ctx.workerPid, claim_token: child.claimToken });
-    }
+    // issue #1301：子 run 现在是 `state.runs` 里**自己的一行**（自己的 ctx/pid/claim_token）⇒ 上面的通用循环
+    // 已经把它带进心跳（用子自己的 token 续自己的租约），不再需要父心跳顺带替子续租的子循环。
   }
   // 观测层 MVP：真实监听快照（绝不 throw，双保险再包一层；旧 portal 不认识该字段会直接忽略，additive）。
   let listeners = [];
@@ -561,108 +552,224 @@ function assertSessionKey(ctx, args) {
 }
 
 /**
- * `subagent_session_request` → `POST /api/internal/subagent-sessions`（设计 §5）。
- * 这里**允许**用无限退避重试：幂等键是 child_run_id，重放回到同一套三元组与**同一个** claim_token，
- * 不会多生一个 run（`5xx/网络` 才重试，4xx 由 `withRetry` 直接放行出去）。成功后把子记进
- * `ctx.subagents`——心跳靠它续子的租约。
+ * `subagent_run_request` 第一步 → `POST /api/internal/subagent-sessions`（带 `task`），要回一张**完整的子 run
+ * ticket**（形状同 claim ticket）。这里**允许**无限退避：幂等键是 child_run_id，重放回到同一张子 run 与
+ * **同一个** claim_token，不会多生一个 run（`5xx/网络` 才重试，4xx 由 `withRetry` 直接放行）。不再记子账本——
+ * 子从此是 `state.runs` 里一行真正的 run（自己的 ctx/pid/claimToken）。
  */
-async function subagentSessionRequest(ctx, msg, deps = {}) {
+async function requestSubagentTicket(parentCtx, { child_run_id: childRunId, task }, deps = {}) {
   const request = deps.request ?? internalRequest;
-  const childRunId = typeof msg?.child_run_id === 'string' ? msg.child_run_id : '';
-  void request;
-  if (childRunId === '') {
-    throw Object.assign(new Error('subagent_session_request requires child_run_id'), { code: 'invalid_message' });
+  if (typeof childRunId !== 'string' || childRunId === '') {
+    throw Object.assign(new Error('subagent_run_request requires child_run_id'), { code: 'invalid_message' });
   }
   const r = await withRetry(
     () => request('POST', '/subagent-sessions', {
-      body: { parent_session_id: ctx.sessionId, parent_run_id: ctx.runId, child_run_id: childRunId },
-      claimToken: ctx.claimToken,
+      body: {
+        parent_session_id: parentCtx.sessionId,
+        parent_run_id: parentCtx.runId,
+        child_run_id: childRunId,
+        task: typeof task === 'string' ? task : '',
+      },
+      claimToken: parentCtx.claimToken,
     }),
-    { what: `subagentSession child=${childRunId}` },
+    { what: `subagentTicket child=${childRunId}`, retryable: () => true },
   );
-  const d = r.data ?? {};
-  if (typeof d.session_id !== 'string' || typeof d.run_id !== 'string' || typeof d.claim_token !== 'string') {
-    // 形状不对就**不登记**：登记一个没有 token 的子等于往心跳里塞一条永远续不上租的记录。
-    throw Object.assign(new Error(`subagent-sessions response incomplete: keys=${JSON.stringify(Object.keys(d))}`),
-      { code: 'subagent_session_malformed' });
-  }
-  ctx.subagents.set(childRunId, {
-    runId: d.run_id, sessionId: d.session_id, claimToken: d.claim_token, leaseUntil: d.lease_until ?? null,
-  });
-  return d;
+  return r.data ?? null;
 }
 
-/** `termination` 可以是 `{reason}`（引擎/U2 口径）也可以是裸词（lib/delegation 的归一值）⇒ 两种都吃。 */
+/** `termination` 可以是 `{reason}`（引擎/U2 口径）也可以是裸词 ⇒ 两种都吃。 */
 function terminationReasonOfMessage(termination) {
   if (typeof termination === 'string') return termination === '' ? undefined : termination;
   const reason = termination?.reason;
   return typeof reason === 'string' && reason !== '' ? reason : undefined;
 }
 
-/** 按写者的 run id 反查这是**哪一个**子（agentd 手里只有 childRunId → 身份这张表）。 */
-function findChildKeyByRunId(ctx, runId) {
-  for (const [childRunId, child] of (ctx.subagents ?? new Map()).entries()) {
-    if (child.runId === runId) return childRunId;
-  }
-  return null;
+/** 当前活着/在跑的**子 run** 数（state.runs 里 session_kind==='subagent' 的行）。 */
+function countSubagentRuns() {
+  let n = 0;
+  for (const ctx of state.runs.values()) if (ctx.sessionKind === 'subagent') n += 1;
+  return n;
 }
 
 /**
- * 让 worker 中止**某一个**子 run（issue #1288 评审 #4）。单向 IPC，无回包：子的结局由它自己的
- * `subagent_run_finish` 收敛（那时 U2 多半拿 409 lease_lost，正是要的形状）。
- * 子不在账本里（已收尾）⇒ 什么都不发，返回 false。
+ * 向**父** worker 回一条 `SUBAGENT_RUN_RESPONSE`（幂等：`childResultSent` 去重；顺手销死线计时器、
+ * 从父的活着子集合里摘掉本行）。父可能已先退场（worker 断开）⇒ 发不出去就默默丢弃，不报错。
  */
-function abortSubagent(ctx, childRunId, reason = 'lease_lost') {
-  if (!childRunId || !ctx.subagents?.has(childRunId)) return false;
-  if (ctx.worker && ctx.worker.connected) {
-    sendIpc(ctx.worker, { type: MSG.SUBAGENT_ABORT, run_id: ctx.runId, child_run_id: childRunId, reason });
-  }
-  return true;
+function replyToParent(childCtx, { ok, result, error }) {
+  if (!childCtx || childCtx.sessionKind !== 'subagent') return;
+  if (childCtx.childResultSent) return;
+  childCtx.childResultSent = true;
+  if (childCtx.deadlineTimer) { clearTimeout(childCtx.deadlineTimer); childCtx.deadlineTimer = null; }
+  const parent = state.runs.get(childCtx.parentRunId);
+  if (parent) parent.foregroundChildren.delete(childCtx.runId);
+  const target = childCtx.parentWorker;
+  if (!target || !target.connected || childCtx.parentReqId == null) return;
+  sendIpc(target, {
+    type: MSG.SUBAGENT_RUN_RESPONSE,
+    req_id: childCtx.parentReqId,
+    ok,
+    ...(ok ? { result } : { error }),
+  });
 }
 
 /**
- * `subagent_run_finish` → `PUT /api/internal/runs/<childRunId>/state`，带**子自己的** claim_token（设计 §8）。
- * 这里**不用**无限退避：终态收敛是 best-effort，让父 worker 卡在收尾里不值得——portal 不可达时
- * 子 run 行留在 running，租约过期由 reaper 收敛成 failed(max_attempts_exceeded)。
- * 无论成败都把子从心跳账本里摘掉：继续替一个已收尾的子续租，等于让 reaper 永远收不走它。
+ * 启动一个**子 worker**（独立进程，用子 ticket 装配，形状同 `handleTicket` 但跳过子不该做的事）。
+ * 返回子 ctx；返回 `null` ⇒ 已在内部直接回父失败（mark-running lease_lost / 装配错 / fork 败）。
  */
-async function subagentRunFinish(ctx, msg, deps = {}) {
-  const request = deps.request ?? internalRequest;
-  const childRunId = typeof msg?.child_run_id === 'string' ? msg.child_run_id : '';
-  void request;
-  const child = ctx.subagents.get(childRunId);
-  if (!child) {
-    throw Object.assign(new Error(`unknown subagent child run: ${childRunId || '(missing)'}`),
-      { code: 'subagent_child_unknown' });
+async function startSubagentWorker(ticket, opts) {
+  const { parentCtx, childKey, task, cwd, deadlineMs, reqId } = opts;
+  const childRunId = ticket.run.id;
+  const failParent = (code, message, retryable = false) => {
+    if (parentCtx.worker?.connected && reqId != null) {
+      sendIpc(parentCtx.worker, {
+        type: MSG.SUBAGENT_RUN_RESPONSE, req_id: reqId, ok: false,
+        error: { code, message, retryable: Boolean(retryable) },
+      });
+    }
+  };
+  if (state.runs.has(childRunId)) return state.runs.get(childRunId); // 幂等：同 childKey 已在跑
+  const ctx = makeRunCtx(childRunId);
+  ctx.claimToken = typeof ticket.claim_token === 'string' ? ticket.claim_token : null;
+  ctx.sessionId = typeof ticket.run.session_id === 'string' && ticket.run.session_id ? ticket.run.session_id : null;
+  ctx.attempt = Number(ticket.run.attempt ?? 1);
+  ctx.sessionKind = 'subagent';
+  ctx.parentRunId = parentCtx.runId;
+  ctx.parentWorker = parentCtx.worker;
+  ctx.parentReqId = reqId;
+  ctx.childKey = childKey;
+  ctx.foreground = true;
+  state.runs.set(childRunId, ctx);
+  parentCtx.foregroundChildren.add(childRunId);
+  // 子 cwd 已由调用方 realpath 校验在父项目目录内（item 6），直接继承、不再 prepareProjectCwd。
+  ctx.projectDir = cwd;
+  try {
+    ctx.runDataPath = prepareRunDataDir(CFG.home, childRunId, { workerUid: CFG.workerUid, workerGid: CFG.workerGid });
+  } catch (err) {
+    log('warn', 'subagent run data dir prep failed', { run_id: childRunId, err: String(err?.message ?? err) });
+    state.runs.delete(childRunId);
+    parentCtx.foregroundChildren.delete(childRunId);
+    failParent('run_data_failed', String(err?.message ?? err));
+    return null;
+  }
+  ctx.notesDir = null;
+  // item 9：子**不自建** delegation 目录（子不递归 delegate）；直接继承父的共享镜像目录（worker 写 mirror 用）。
+  ctx.delegationDir = parentCtx.delegationDir ?? null;
+  // 先 PUT running（子自己的行、子自己的 token）；lease_lost ⇒ 直接判失、回父。
+  try {
+    await internalRequest('PUT', `/runs/${childRunId}/state`, { body: { state: 'running' }, claimToken: ctx.claimToken });
+  } catch (err) {
+    if (err instanceof InternalError && err.code === 'lease_lost') {
+      state.runs.delete(childRunId);
+      parentCtx.foregroundChildren.delete(childRunId);
+      failParent('lease_lost', '子 run 租约已失');
+      return null;
+    }
+    log('warn', 'subagent mark running failed', { run_id: childRunId, code: err?.code, msg: String(err?.message ?? err) });
+  }
+  // 子 runStart 与父同形状（子 ticket 由 portal 渲染好 git_identity/role 等），额外带 session_kind + 子账本镜像名，
+  // 并**覆盖** delegation_dir 为继承的共享目录。子 profile 的具体剪裁在 worker 侧（据 session_kind）。
+  const runStart = {
+    run_id: childRunId,
+    session_id: ctx.sessionId,
+    message_id: ticket.run.message_id ?? null,
+    attempt: ctx.attempt,
+    task,
+    cwd,
+    project: ticket.run.project?.name ?? parentCtx.projectName ?? 'default',
+    model: ticket.run.model ?? null,
+    resume: false,
+    attachments: [],
+    agents_md: typeof ticket.run.agents_md === 'string' ? ticket.run.agents_md : null,
+    ...(ticket.run.engine_prompts && typeof ticket.run.engine_prompts === 'object' && !Array.isArray(ticket.run.engine_prompts)
+      && Object.keys(ticket.run.engine_prompts).length > 0 ? { engine_prompts: ticket.run.engine_prompts } : {}),
+    ...buildRoleStartFields(ticket.run),
+    notes_dir: path.join(ctx.runDataPath, 'notes'),
+    ...(ctx.delegationDir ? { delegation_dir: ctx.delegationDir } : {}),
+    config: { model_config_path: path.join(CFG.home, '.erix', 'config.json') },
+    models: state.llmModels,
+    ...(ticket.run.git_identity ? { git_identity: ticket.run.git_identity } : {}),
+    ...perRunKnobs(ticket.run),
+    // issue #1301：子 profile 的唯一开关 + 账本镜像文件名（= childKey，与父名册 transcriptPath 同名）。
+    session_kind: 'subagent',
+    subagent_child_key: childKey,
+  };
+  // item 5：agentd 侧**权威 deadline**——到点先回父 timeout（子可能因在跑长工具而不立刻回 RUN_FINISHED），
+  // 再 abortRun（SIGTERM→宽限→SIGKILL）。
+  if (Number.isFinite(deadlineMs) && deadlineMs > 0) {
+    ctx.deadlineTimer = setTimeout(() => {
+      if (state.runs.get(childRunId) === ctx && !ctx.childResultSent) {
+        log('warn', 'subagent deadline exceeded', { run_id: childRunId, parent_run_id: ctx.parentRunId, deadline_ms: deadlineMs });
+        replyToParent(ctx, { ok: false, error: { code: 'timeout', message: `子 run 超时（${deadlineMs}ms）`, retryable: false } });
+        ctx.killReport = { killed_by: 'deadline', deadline_ms: deadlineMs };
+        abortRun(ctx, 'child_timeout');
+      }
+    }, deadlineMs);
+    ctx.deadlineTimer.unref?.();
   }
   try {
-    // ⚠ **载荷形状**（评审 #3，这条是计费是否成立的开关）：portal 的 `finishRun` 认的是
-    // `termination = { reason }` 与 `error = { code, message, retryable }`（`docs/data/schema.sql:216`
-    // 的 `runs.error` jsonb 口径）。字符串会被 400 拒掉，而本函数的失败在 worker 那边只是**一行 warn**
-    // ⇒ 症状是「子 run 永远停在 running、usage_ledger 少一行、最后被 reaper 标 failed」。
-    // 所以下面这两处都做**归一**：worker 给对象（新口径），给字符串也救得回来（部署序）。
-    const reason = terminationReasonOfMessage(msg.termination)
-      ?? (msg.ok ? 'end_turn' : 'failed');
-    const body = {
-      // 状态机口径与 onWorkerFinished 同源（aborted 与 end_turn 同为 finished，issue #25 方案②）。
-      state: msg.ok || reason === 'aborted' ? 'finished' : 'failed',
-      termination: { reason },
-      usage: msg.usage ?? { input_tokens: 0, output_tokens: 0 },
-      rounds: msg.rounds ?? 0,
-      ...(!msg.ok && reason !== 'aborted'
-        ? {
-          error: typeof msg.error === 'object' && msg.error !== null
-            ? msg.error
-            : { code: 'failed', message: String(msg.error ?? 'child run failed'), retryable: false },
-        }
-        : {}),
-    };
-    const r = await request('PUT', `/runs/${encodeURIComponent(child.runId)}/state`, {
-      body, claimToken: child.claimToken,
-    });
-    return r.data;
+    spawnWorker(ctx, runStart);
+    log('info', 'subagent worker spawned', { run_id: childRunId, parent_run_id: parentCtx.runId, child_key: childKey, pid: ctx.workerPid, cwd });
+  } catch (err) {
+    log('warn', 'subagent fork failed', { run_id: childRunId, err: String(err?.message ?? err) });
+    if (ctx.deadlineTimer) clearTimeout(ctx.deadlineTimer);
+    state.runs.delete(childRunId);
+    parentCtx.foregroundChildren.delete(childRunId);
+    failParent('fork_failed', String(err?.message ?? err));
+    return null;
+  }
+  return ctx;
+}
+
+/**
+ * `subagent_run_request` 总入口（父 worker 发来）。**失败就地回父**（深度/容量/越界/ticket 缺失/启动失败）；
+ * 成功则**不回包**，子的终态在 `onWorkerFinished`（正常）/`cleanupRun`（崩溃/超时）里回。
+ */
+async function subagentRunRequest(parentCtx, msg, deps = {}) {
+  const reqId = msg.req_id;
+  const replyFail = (code, message, retryable = false) => {
+    if (parentCtx.worker?.connected && reqId != null) {
+      sendIpc(parentCtx.worker, {
+        type: MSG.SUBAGENT_RUN_RESPONSE, req_id: reqId, ok: false,
+        error: { code, message, retryable: Boolean(retryable) },
+      });
+    }
+  };
+  const childKey = typeof msg.child_run_id === 'string' ? msg.child_run_id : '';
+  const task = typeof msg.task === 'string' ? msg.task : '';
+  if (childKey === '' || task === '') return replyFail('invalid_message', 'child_run_id 与 task 必填');
+  // item 2（执行层服务端闸）：子 run 不能再派生子 run（深度 1）。
+  if (parentCtx.sessionKind === 'subagent') return replyFail('subagent_depth_exceeded', '子 run 不能再派生子 run');
+  // item 9/10：子容量闸 + **同步预留**（await ticket 前先占坑，防并发都过检）。
+  if (countSubagentRuns() + state.reservedSubagents >= CFG.childCapacity) {
+    return replyFail('child_capacity_full', `并发子 run 已达上限 ${CFG.childCapacity}`);
+  }
+  state.reservedSubagents += 1;
+  try {
+    // item 6：child cwd **越界校验**（realpath 后必须在父项目目录内或相等）。
+    const requestedCwd = typeof msg.cwd === 'string' && msg.cwd !== '' ? msg.cwd : parentCtx.projectDir;
+    if (!requestedCwd) return replyFail('invalid_cwd', '无可用子 cwd');
+    let realCwd;
+    try { realCwd = fs.realpathSync(requestedCwd); } catch { return replyFail('invalid_cwd', `子 cwd 不可解析: ${requestedCwd}`); }
+    let root;
+    try { root = parentCtx.projectDir ? fs.realpathSync(parentCtx.projectDir) : realCwd; } catch { root = realCwd; }
+    if (!(realCwd === root || realCwd.startsWith(root + path.sep))) {
+      return replyFail('cwd_out_of_project', `子 cwd 越出父项目目录: ${realCwd}`);
+    }
+    let ticket;
+    try {
+      ticket = await requestSubagentTicket(parentCtx, { child_run_id: childKey, task }, deps);
+    } catch (err) {
+      return replyFail(err?.code ?? 'internal', String(err?.message ?? err), err instanceof InternalError ? err.retryable : false);
+    }
+    // item 12：新 agentd + 旧 portal（回包无 run.id）⇒ **不用父 ticket 兜底**，直接回父失败（不复制父 ticket）。
+    if (!ticket || !ticket.run || !ticket.run.id || typeof ticket.claim_token !== 'string') {
+      return replyFail('subagent_session_unsupported', 'portal 未返回完整子 run ticket（旧 portal？），子 run 无法启动');
+    }
+    const deadlineMs = Number.isFinite(msg.deadlineMs) && msg.deadlineMs > 0 ? msg.deadlineMs : null;
+    await startSubagentWorker(ticket, { parentCtx, childKey, task, cwd: realCwd, deadlineMs, reqId });
+    // 成功（返回子 ctx）或内部已回父失败，这里都不再回包。
   } finally {
-    ctx.subagents.delete(childRunId);
+    state.reservedSubagents -= 1;
   }
 }
 
@@ -1296,6 +1403,9 @@ function sweepWatchdog({
   const killedRuns = [];
   for (const ctx of runs) {
     if (!ctx.worker || ctx.finishing) continue;
+    // issue #1301 item 3：父等**活着的**前台子 run 时零 IPC 是合法的（子在自己进程里跑）——只要父还有
+    // 活着的前台子就刷新 lastIpcAt、本轮不杀父；子自己有自己的 deadline/watchdog，卡住的子会自行到点。
+    if (ctx.foregroundChildren && ctx.foregroundChildren.size > 0) { ctx.lastIpcAt = now; continue; }
     try {
       refreshActivity(ctx);
     } catch (err) {
@@ -1569,14 +1679,9 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
         .then((result) => sendIpc(ctx.worker, { type: MSG.STORE_RESPONSE, req_id: msg.req_id, ok: true, result }))
         .catch((err) => {
           const isLeaseLost = err instanceof InternalError && err.code === 'lease_lost';
-          // issue #1288（评审 #4）：**子的**写者请求拿到 lease_lost 只说明**子**的租约没了。
-          // 把父的 `ctx.dropped` 置真会连带丢父的事件缓冲、让父 run 被裁决出局——父的租约明明还在。
-          // 所以这里分岔：带 writer 的请求走子面（中止那个子），只有父自己的请求才置 dropped。
-          if (isLeaseLost && !msg.writer) {
-            ctx.dropped = true;
-          } else if (isLeaseLost) {
-            abortSubagent(ctx, findChildKeyByRunId(ctx, msg.writer?.runId), 'lease_lost');
-          }
+          // issue #1301：子 run 现在是**自己一个 worker / 自己一个 ctx**，它的 store 请求不带 writer，
+          // lease_lost 就置自己（子）的 dropped——不再需要「带 writer ⇒ 中止那个子」的分岔（子已在自己 ctx 里）。
+          if (isLeaseLost) ctx.dropped = true;
           sendIpc(ctx.worker, {
             type: MSG.STORE_RESPONSE,
             req_id: msg.req_id,
@@ -1590,35 +1695,20 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
         });
       break;
     }
-    // issue #1288（设计 §6）：子 agent 会话的身份与终态。**只有 agentd 能答**——容器 token 与父的
-    // claim_token 都在它手里，worker 只有 run_id/session_id（它连 base URL 都不该知道）。
-    case MSG.SUBAGENT_SESSION_REQUEST:
-      subagentSessionRequest(ctx, msg)
-        .then((result) => sendIpc(ctx.worker, { type: MSG.SUBAGENT_SESSION_RESPONSE, req_id: msg.req_id, ok: true, result }))
-        .catch((err) => sendIpc(ctx.worker, {
-          type: MSG.SUBAGENT_SESSION_RESPONSE,
-          req_id: msg.req_id,
-          ok: false,
-          error: {
-            code: err?.code ?? 'internal',
-            message: String(err?.message ?? err),
-            retryable: err instanceof InternalError ? err.retryable : false,
-          },
-        }));
-      break;
-    case MSG.SUBAGENT_RUN_FINISH:
-      subagentRunFinish(ctx, msg)
-        .then((result) => sendIpc(ctx.worker, { type: MSG.SUBAGENT_RUN_FINISH_RESPONSE, req_id: msg.req_id, ok: true, result }))
-        .catch((err) => sendIpc(ctx.worker, {
-          type: MSG.SUBAGENT_RUN_FINISH_RESPONSE,
-          req_id: msg.req_id,
-          ok: false,
-          error: {
-            code: err?.code ?? 'internal',
-            message: String(err?.message ?? err),
-            retryable: err instanceof InternalError ? err.retryable : false,
-          },
-        }));
+    // issue #1301（M1）：子 run 由 **agentd 另起一个 worker 进程**执行（不再同进程嵌套）。父 worker 的
+    // `delegate` 工具发一条 `subagent_run_request`（带 child_run_id/task/cwd/deadlineMs），**只有 agentd 能答**
+    // （容器 token 在它手里）：要子 ticket → 起子 worker → 回包**在子终态时**发（不等 U2）。
+    case MSG.SUBAGENT_RUN_REQUEST:
+      subagentRunRequest(ctx, msg).catch((err) => sendIpc(ctx.worker, {
+        type: MSG.SUBAGENT_RUN_RESPONSE,
+        req_id: msg.req_id,
+        ok: false,
+        error: {
+          code: err?.code ?? 'internal',
+          message: String(err?.message ?? err),
+          retryable: err instanceof InternalError ? err.retryable : false,
+        },
+      }));
       break;
     case MSG.APPROVAL_REQUEST:
       // P1：approvals 路径留空（runner §10 端点 P2 接入）。
@@ -1661,10 +1751,28 @@ function onWorkerExit(ctx, code, signal) {
   // issue #1290：spawn 期失败已经按 `fork_failed` 报过并清场（setpriv 起了又非零退出会同时来
   // 'error' 与 'exit'）⇒ 不能再 release 一次（二次 release 会多打一次 U2、把 attempts 搅乱）。
   if (ctx.spawnFailed) return;
-  // issue #1288（设计 §5）：子 run 就活在这个 worker 进程里 ⇒ 进程一死它们必死。清空本地账本就等于
-  // 「心跳不再替死子续租」，它们的 run 行会被 reaper 收敛。反过来，继续替一个死子续租就是造一个
-  // **永不收敛的僵尸 run**（reaper 只收租约过期的行）。
-  ctx.subagents?.clear?.();
+  // issue #1301：子 run（独立 worker）。M1 语义 max_attempts=1：子不是队列认领来的，任何**非正常收尾**
+  // （崩溃/被杀/超时且没回 RUN_FINISHED，即 !finishing）都就地判失败、回父、清场，**绝不 releaseAndRequeue**
+  //（否则 portal 会把它当普通 run 重新排队，而它本就没有重排的语义）。正常收尾时 finishing=true → 走下面通用路。
+  if (ctx.sessionKind === 'subagent' && !ctx.finishing) {
+    if (ctx.deadlineTimer) { clearTimeout(ctx.deadlineTimer); ctx.deadlineTimer = null; }
+    if (ctx.worker) { ctx.worker = null; ctx.workerPid = null; }
+    const code = ctx.dropReason === 'child_timeout' ? 'timeout'
+      : ctx.dropReason === 'lease_lost' ? 'lease_lost'
+      : (ctx.dropReason === 'stop_request' || ctx.dropReason === 'stop_heartbeat' || ctx.dropReason === 'revoked') ? 'aborted' : 'failed';
+    if (ctx.claimToken && ctx.dropReason !== 'lease_lost' && ctx.dropReason !== 'revoked') {
+      const p = finishRun(ctx, {
+        state: 'finished',
+        termination: { reason: code === 'aborted' ? 'aborted' : 'failed' },
+        usage: { input_tokens: 0, output_tokens: 0 }, rounds: 0, final_text: '',
+      }).catch(() => {});
+      state.pendingReports.add(p);
+      p.finally(() => state.pendingReports.delete(p));
+    }
+    replyToParent(ctx, { ok: false, error: { code, message: `子 run 未正常收尾（${code}）`, retryable: false } });
+    cleanupRun(ctx, { archiveRunData: false });
+    return;
+  }
   if (ctx.worker) { ctx.worker = null; ctx.workerPid = null; }
   // F4：dropped（stop/lease_lost 裁决）也必须清理 ctx——否则 state.runs 永不移除，
   // capacity=1 下 claim 循环永久停摆（评审实测路径）。dropped 不写 U2（租约已易主，写必 409），
@@ -1702,6 +1810,16 @@ async function onWorkerFinished(ctx, msg) {
   // 无论 U2 是否成功，worker 退出后都必须 cleanupRun 释放 capacity（评审 F4：dropped ctx 永留 state.runs）。
   if (ctx.finishing) return;
   ctx.finishing = true;
+
+  // issue #1301 item 4/8：子 run 的终态**第一时间回父**（不等 U2、不等 artifact）。回包用子的
+  // final_text/termination/usage/rounds；父侧 runChild 据此归一（replyToParent 幂等，超时/崩溃先到也不会重复）。
+  if (ctx.sessionKind === 'subagent') {
+    const rsn = terminationReasonOfMessage(msg.termination) ?? (msg.ok ? 'end_turn' : 'failed');
+    const ok = msg.ok === true || rsn === 'aborted' || rsn === 'end_turn' || rsn === 'judge_done';
+    replyToParent(ctx, ok
+      ? { ok: true, result: { text: msg.final_text ?? '', termination: rsn, usage: msg.usage ?? { input_tokens: 0, output_tokens: 0 }, rounds: msg.rounds ?? 0 } }
+      : { ok: false, error: { code: rsn, message: msg.final_text || 'child run failed', retryable: false } });
+  }
 
   // 终态 barrier：先排空事件（§7.6 ①）。
   await drainEvents(ctx);
@@ -1782,6 +1900,8 @@ async function onWorkerFinished(ctx, msg) {
  * 不弄脏用户目录，且产物本身就是审查要看的东西——跳过反而丢审查面。
  */
 async function captureRunArtifact(ctx) {
+  // issue #1301 item 9：子 run 不捕获产物（子只写文件/shell，产物回收只对父 run 有意义）。
+  if (ctx.sessionKind === 'subagent') return { ok: true, skipped: 'subagent' };
   const result = await captureAndUploadArtifact({
     runId: ctx.runId,
     cwd: ctx.projectDir,
@@ -1800,6 +1920,14 @@ async function captureRunArtifact(ctx) {
 }
 
 function cleanupRun(ctx, { archiveRunData: shouldArchive = false } = {}) {
+  // issue #1301 item 4/8：子 run 如果没走到 onWorkerFinished（崩溃/被杀/超时没回 RUN_FINISHED）就在此
+  // 兜底回父一条失败（childResultSent 去重；父 worker 若已断则默默丢弃）。
+  if (ctx.sessionKind === 'subagent' && !ctx.childResultSent) {
+    const code = ctx.dropReason === 'child_timeout' ? 'timeout'
+      : ctx.dropReason === 'lease_lost' ? 'lease_lost'
+      : (ctx.dropReason === 'stop_request' || ctx.dropReason === 'stop_heartbeat' || ctx.dropReason === 'revoked') ? 'aborted' : 'failed';
+    replyToParent(ctx, { ok: false, error: { code, message: `子 run 未正常收尾（${code}）`, retryable: false } });
+  }
   if (ctx.flushTimer) { clearTimeout(ctx.flushTimer); ctx.flushTimer = null; }
   if (ctx.worker) {
     const pid = ctx.workerPid;
@@ -1998,7 +2126,10 @@ async function handleTicket(ticket) {
 async function claimLoop() {
   for (;;) {
     if (state.revokeReason || state.shutdown) return;
-    const available = CFG.capacity - state.runs.size;
+    // issue #1301 item 9：子 run 不占父 capacity 坑（父 capacity 只算非子 run）。
+    let activeParents = 0;
+    for (const c of state.runs.values()) if (c.sessionKind !== 'subagent') activeParents += 1;
+    const available = CFG.capacity - activeParents;
     if (available <= 0) {
       await sleep(1000);
       continue;
@@ -2413,7 +2544,7 @@ if (isDirectRun) {
 export {
   onWorkerFinished, onWorkerExit, initialHeartbeatGate, state, handleStoreRequest,
   // issue #1288：子会话身份与终态收敛（`deps.request` 可注入假 HTTP，同 handleStoreRequest 的口径）。
-  subagentSessionRequest, subagentRunFinish, makeRunCtx as testMakeRunCtx,
+  subagentRunRequest, requestSubagentTicket, startSubagentWorker, replyToParent, makeRunCtx as testMakeRunCtx,
   // 子租约裁决的两条入口都在这个消息处理器里（评审 #4 的判据要驱动真消息）。
   onWorkerMessage,
   resolveRunCwd, buildWorkerEnv, CFG as testConfig,

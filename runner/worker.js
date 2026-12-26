@@ -20,6 +20,8 @@ import { spawnSync } from 'node:child_process';
 import {
   createOpenAIProvider,
   runToolLoop,
+  // issue #1301 item 11：子 worker 写 `delegate tail` 账本镜像用（与 `lib/delegation.js` 同源）。
+  createFileTranscriptStore,
   // issue #309 切片 2b：上游预算闸（与 runToolLoop 同源，包根导出）。只作为**依赖注入**传给
   // resolveModelMetadata——本文件不自己算预算，也不把它的返回值当数据用（只看它抛不抛）。
   computeBudget,
@@ -39,7 +41,7 @@ import {
   parseMaxRounds, isDelegateEnabled, parseDelegateMax,
   parseDelegateChildTimeoutMs, MAIN_ROUNDS_CAP_UNBOUNDED,
 } from './lib/config.js';
-import { createStationDelegation } from './lib/delegation.js';
+import { createStationDelegation, CHILD_SYSTEM_PROMPT, CHILD_ROUNDS_UNBOUNDED, withLedgerMirror } from './lib/delegation.js';
 import { resolveRunModel, resolveModelMetadata } from './lib/llm-models.js';
 import { resolveLlmTimeouts } from './lib/llm-timeouts.js';
 import { createJail, createStationFileTools, STATION_MASKED_PATHS, platformReadExceptions } from './lib/file-tools.js';
@@ -198,13 +200,6 @@ process.on('message', (msg) => {
     case MSG.ABORT:
       if (abortController) abortController.abort();
       break;
-    case MSG.SUBAGENT_ABORT:
-      // 只中止**这一个**子 run（`runChild` 自己那把 AbortController），父 run 继续（评审 #4）。
-      // 登记表里没有这个子（已收尾/本来就没有）⇒ `abortChild` 返回 false，这里不动作。
-      if (typeof activeDelegation?.abortChild === 'function') {
-        activeDelegation.abortChild(msg.child_run_id, msg.reason ?? 'lease_lost');
-      }
-      break;
     // 切片 3（MCP 平台）：目录回包与调用回包都是「整条消息」resolve（归一化在调用方，
     // 它需要 ok / servers / result / error 四个字段，只递 result 会丢掉降级信息）。
     case MSG.MCP_CATALOG_RESPONSE:
@@ -216,11 +211,9 @@ process.on('message', (msg) => {
       }
       break;
     }
-    // issue #1288（设计 §6）：子 agent 会话的两条回包。形状与 `STORE_RESPONSE` **逐字同构**
-    // （ok ⇒ resolve result；否则 reject 带 `code`），因为 `lib/delegation.js` 就是靠 `err.code`
-    // 分岔的：`not_found` ⇒ 旧 portal ⇒ 退回文件账本；其余（典型是 `lease_lost`）⇒ 子的失败。
-    case MSG.SUBAGENT_SESSION_RESPONSE:
-    case MSG.SUBAGENT_RUN_FINISH_RESPONSE: {
+    // issue #1301：子 run 由 agentd 另起 worker 执行，本回包在**子终态时**送回（不等 U2）。解包口径
+    // 与 `STORE_RESPONSE` 同构：ok ⇒ resolve(result)，否则 reject 带 `code`（父侧 runChild 归一成子的失败）。
+    case MSG.SUBAGENT_RUN_RESPONSE: {
       const p = pendingStore.get(msg.req_id);
       if (p) {
         pendingStore.delete(msg.req_id);
@@ -251,14 +244,35 @@ process.on('message', (msg) => {
   }
 });
 
-function ipcRequest(type, payload) {
+function ipcRequest(type, payload, opts) {
+  const { signal, timeoutMs } = opts ?? {};
   return new Promise((resolve, reject) => {
     const reqId = nextReqId();
-    pendingStore.set(reqId, { resolve, reject });
+    // issue #1301 item 4/8：远程子 run 的 IPC 请求必须**可中止、有界超时**（signal 来自库：
+    // 停父 / 子取消 / 宿主超时要能打断这条等待）。不传 signal/timeoutMs 时行为与旧版一致。
+    const settle = (fn) => {
+      if (!pendingStore.has(reqId)) return;
+      pendingStore.delete(reqId);
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => settle(() => reject(Object.assign(new Error('ipc request aborted'), { code: 'aborted', retryable: false })));
+    const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => settle(() => reject(Object.assign(new Error('ipc request timed out'), { code: 'ipc_timeout', retryable: false }))), timeoutMs)
+      : null;
+    if (timer) timer.unref?.();
+    pendingStore.set(reqId, {
+      resolve: (v) => settle(() => resolve(v)),
+      reject: (err) => settle(() => reject(err)),
+    });
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const ok = sendIpc(process, { type, req_id: reqId, ...payload });
     if (!ok) {
-      pendingStore.delete(reqId);
-      reject(Object.assign(new Error(`ipc send failed: ${lastSendError ?? 'channel closed'}`), { code: 'ipc_closed', retryable: true }));
+      settle(() => reject(Object.assign(new Error(`ipc send failed: ${lastSendError ?? 'channel closed'}`), { code: 'ipc_closed', retryable: true })));
     }
   });
 }
@@ -268,12 +282,11 @@ function ipcRequest(type, payload) {
 // ---------------------------------------------------------------------------
 let eventCounter = 0;
 let runId = null;
-/**
- * issue #1288（评审 #4）：`delegation` 是 run 函数里的局部量，而 IPC 消息处理器在**模块作用域**
- * ⇒ `subagent_abort` 进来时够不着它。这里镜像一份引用（装配段赋值），只用于「中止某一个子」。
- */
-let activeDelegation = null;
+// issue #1301：`activeDelegation` / `subagent_abort` 已随「子 run 改独立 worker」删除（子不再在同进程里跑，
+// 父停时由 agentd 直接级联停前台子，无需 worker 侧的单点中止口）。
 let attempt = 1;
+// issue #1301：子 run（独立 worker）的 profile 开关；`startRun` 从 `RUN_START.session_kind` 置位。
+let isSubagent = false;
 let abortController = null;
 /**
  * #370：转向标记。`STEER_ARM` 只置位、不 abort；真正 abort 的位置是引擎的 `onRound`
@@ -679,6 +692,10 @@ async function startRun(msg) {
   runStart = msg;
   runId = msg.run_id;
   attempt = Number(msg.attempt ?? 1);
+  // issue #1301（M1）：子 run 现在是一个**独立的 worker 进程**，agentd 用子 ticket 起它。
+  // `RUN_START.session_kind === 'subagent'` 是子 profile 的唯一开关（声明层去 delegate/note_*/skills/
+  // MCP/recall、关 reflection 与 judge、子系统提示词；deadline 由 agentd 计时）。
+  isSubagent = msg.session_kind === 'subagent';
   // issue #243：终局形态识别的特征集，**每 run 解析一次**（同一个 worker 进程会被复用给下一个 run，
   // 所以既不读全局缓存也不许在模块顶层解析一次就完事）。非法条目**不许静默**：`warnings[]` 里
   // 每一条都点名「是哪个值 + 为什么」，这里逐条落 `warn` LOG（本模块自己不打日志：纯函数零 IO）。
@@ -807,10 +824,21 @@ async function startRun(msg) {
   const sessionId = typeof msg.session_id === 'string' && msg.session_id.length > 0 ? msg.session_id : null;
   const messageId = typeof msg.message_id === 'string' && msg.message_id.length > 0 ? msg.message_id : null;
   const transcriptKey = sessionId ?? runId;
-  const store = makeStore(transcriptKey, {
+  let store = makeStore(transcriptKey, {
     request: (method, args) => ipcRequest(MSG.STORE_REQUEST, { method, args }),
     runId,
   });
+  // issue #1301 item 11：`delegate tail` 与 portal 读侧仍靠这份**账本镜像文件**（直到 #1304/T11 改读 DB）。
+  // 远程子 worker 用自己的 ctx 签名写 DB store，同时把每轮镜像到共享 delegation 目录的
+  // `<delegation_dir>/transcripts/<subagent_child_key>.json`（父名册的 transcriptPath 指的就是这一份）。
+  if (isSubagent && typeof msg.subagent_child_key === 'string' && msg.subagent_child_key !== ''
+      && typeof msg.delegation_dir === 'string' && msg.delegation_dir !== '') {
+    store = withLedgerMirror(store,
+      createFileTranscriptStore({ dir: `${msg.delegation_dir}/transcripts` }),
+      msg.subagent_child_key,
+      (err) => sendIpc(process, { type: MSG.LOG, run_id: runId, level: 'warn',
+        msg: `delegate ledger mirror failed: ${String(err?.message ?? err)}` }));
+  }
 
   // 1) provider（§6.3-1：config.json 占位 key + endpoint；真实 key 由 Traefik 注入）。
   const modelProvider = createModelConfigProvider({ path: modelConfigPath });
@@ -1069,7 +1097,7 @@ async function startRun(msg) {
       ? `${text} ${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join(' ')}`
       : text,
   });
-  if (!reviewOnly) {
+  if (!reviewOnly && !isSubagent) {
     try {
       // 给 IPC 一个上限：agentd 卡住不应让本 worker 永远停在「等目录」上（同旧配置代取的手法）。
       const resp = await Promise.race([
@@ -1117,10 +1145,11 @@ async function startRun(msg) {
   //   也不挂（工具与依赖同生共死）。审查 run 三样一起不给。
   /* #261204-10:fold-slot:start */
   let foldSlot;
-  if (!reviewOnly) {
+  if (!reviewOnly && !isSubagent) {
     try { foldSlot = await modelProvider.resolve('fold'); } catch { foldSlot = undefined; }
   }
-  const recallAssembly = buildRecallAssembly({ reviewOnly, foldSlot, readLedgerRows: () => store.load(transcriptKey) });
+  // 子 run（isSubagent）与审查 run 一样不给 recall（子 profile 只留 file + shell）。
+  const recallAssembly = buildRecallAssembly({ reviewOnly: reviewOnly || isSubagent, foldSlot, readLedgerRows: () => store.load(transcriptKey) });
   /* #261204-10:fold-slot:end */
   // 路由集与工具面同源：`recall_ask` 未挂（端口缺席）时不在集里 ⇒ 即使被叫到也不走 recall 分支。
   const recallToolNames = new Set(recallAssembly.schemas.map((s) => s.name));
@@ -1128,20 +1157,26 @@ async function startRun(msg) {
   // 工单 261214-17：只有技能进场景（MCP 侧只留 `mcp` 网关一个直接声明工具，
   // 不再有 `mcp__*` 的 direct 展开与 deferred 场景）。
   const sceneAssembly = buildSceneSurface({
-    reviewOnly,
+    // 子 run（isSubagent）走「无场景 + 无装载器」这条路（`sceneTools === null` ⇒ baseToolSchemas 只有直接声明集），
+    // 但直接声明集与审查 run 不同：子要 file + shell（写权限随父 review_only 继承）。
+    reviewOnly: reviewOnly || isSubagent,
     directTools: reviewOnly
       ? filterReviewSchemas(fileTools.schemas)
-      : [
-        ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas,
-        ...(mcpPlatformTool ? mcpPlatformTool.schemas : []),
-        // 工单 261204-09 / 261204-10：两个 recall 工具；审查 run 已在上面的 `filterReviewSchemas` 分支隔掉。
-        ...recallAssembly.schemas,
-      ],
-    scenes: reviewOnly ? [] : [...skillScenes],
+      : isSubagent
+        ? [...fileTools.schemas, ...shellTools.schemas]
+        : [
+          ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas,
+          ...(mcpPlatformTool ? mcpPlatformTool.schemas : []),
+          // 工单 261204-09 / 261204-10：两个 recall 工具；审查 run 已在上面的 `filterReviewSchemas` 分支隔掉。
+          ...recallAssembly.schemas,
+        ],
+    scenes: (reviewOnly || isSubagent) ? [] : [...skillScenes],
   });
   const sceneSurface = sceneAssembly.surface;
   const sceneToolsLoader = sceneAssembly.sceneTools;
   const baseToolSchemas = sceneAssembly.baseToolSchemas;
+  // issue #1301 item 2：执行层白名单的声明集（子 run 从它自己的 baseToolSchemas 取）。
+  const declaredToolNames = new Set(baseToolSchemas.map((s) => s.name));
   const noteToolNames = new Set(noteTools.schemas.map((s) => s.name));
   /** delegation 实例（开关关 ⇒ 恒 null；声明在 executeTool 之前，因为路由分支要读它）。 */
   let delegation = null;
@@ -1152,6 +1187,11 @@ async function startRun(msg) {
   // `runner/test/tool-result-envelope-contract.test.js` 的防回装断言红掉（`tool-duration.test.js` 已随撤闸删除）。本处只保留两件事：note_* 路由，以及
   // issue #211 的 abort signal 转交（下面注释）。引擎对抛异常自己 catch ⇒ 本处不 catch。
   const executeTool = async (options) => {
+    // issue #1301 item 2（执行层白名单）：子 run 只许执行子 profile 声明的工具集（file + shell，
+    // 审查子再经 filterReviewSchemas）。即便模型硬叫 note_*/delegate/skills/mcp/recall，这里也响亮拒绝。
+    if (isSubagent && !declaredToolNames.has(options?.name)) {
+      return { content: `子 run 工具面不含 ${options?.name}（子 profile 只有 file + shell）`, isError: true };
+    }
     // delegation 路由（工单 §3-3）：**独立分支，不进 registry.executors**（registry 会先按它自己的
     // schema 校验，形状不对）。`options.context` 必须原样递下去并**用本站真 runId 覆盖 `runId`**：
     // 引擎的 `baseToolContext.runId` = `config.run.runId`，而本站那一格填的是 **transcriptKey(=sessionId)**
@@ -1245,7 +1285,7 @@ async function startRun(msg) {
   // ⇒ 审查 run 只要环境 `ERIX_DELEGATE_ENABLED=1`（FDE 全局开）就能
   // `delegate("跑 shell 把 ~/projects/foo 读出来")` 让子 run 拿 shell 逃逸出**项目目录**（#887 口径：本站没有 worktree 这层）。
   // 关掉后 `delegation` 保持 null ⇒ executeTool 里 `delegation !== null` 那条 delegate 路由自然不通。
-  if (delegateEnabled && !reviewOnly) {
+  if (delegateEnabled && !reviewOnly && !isSubagent) {
     const delegateMax = parseDelegateMax(process.env.ERIX_DELEGATE_MAX);
     const delegateTimeout = parseDelegateChildTimeoutMs(process.env.ERIX_DELEGATE_CHILD_TIMEOUT_MS);
     for (const [name, parsed] of [
@@ -1274,46 +1314,18 @@ async function startRun(msg) {
         parentRunId: runId,
         parentCwd: cwd,
         delegationDir,
-        provider,
-        // 子的工具面：文件 + shell 的 **父实例 schemas**（裁决 ①：不含 delegate / note_* / skills）。
-        childTools: [...fileTools.schemas, ...shellTools.schemas],
-        // 子的 file/shell 执行走**父的 executeTool** ⇒ 同一个 `registry` ⇒ 同一个 `jail`（只有一个沙箱）。
-        executeTool,
-        // ⚠ **不在这里搭 camelCase 的 modelMetadata**：`contextWindowTokens` / `maxOutputTokens` /
-        // `maxTokens` 三键在 worker.js 里只允许出现一次（#309 的防漂移锁，`model-metadata.test.js`
-        // 「各只出现 1 次且全在 #309 装配段内」）⇒ 映射交给 `lib/delegation.js`，本行只递 snake_case 快照。
-        engineModelMetadata,
-        childDeadlineMs: delegateTimeout.value,
         maxConcurrent: delegateMax.value,
-        // 中止级联的唯一入口（父 abort ⇒ 子 signal aborted）。
+        childDeadlineMs: delegateTimeout.value,
+        // 中止级联的唯一入口（父 abort ⇒ 子请求的 IPC 可中止）。
         parentSignal: abortController.signal,
-        // issue #1288（docs/design/subagent-sessions.md §6）：子的**独立会话身份**经 agentd 要三元组，
-        // 子的 transcript 因此走 session 维度的既有端点（DB 是真相，家目录那份降级成镜像）。
-        // 三元组只能由 agentd 补（容器 token 在它那一侧），worker 只把请求转成一条 IPC。
-        spawnSession: ({ childRunId }) => ipcRequest(MSG.SUBAGENT_SESSION_REQUEST, { child_run_id: childRunId }),
-        // 子的终态收敛（best-effort：`lib/delegation.js` 把这里的失败只记成一行 warn，绝不打死父 run）。
-        finishSession: (payload) => ipcRequest(MSG.SUBAGENT_RUN_FINISH, payload),
-        /**
-         * 子的 store：key = 子会话 id（与主 run 同一条规则），而 writer 三元组随每条请求下行给 agentd。
-         * ⚠ 必须下行：`handleStoreRequest` 默认拿**父**的 sessionId/runId/claimToken 签名，不覆盖就会被
-         * portal 拒两次（`assertSessionKey` 不等 + `?run_id=` 带父 run ⇒ 400 transcript_key_mismatch）。
-         */
-        makeChildStore: (childSessionId, { runId: childRunId, claimToken }) => makeStore(childSessionId, {
-          runId: childRunId,
-          request: (method, args) => ipcRequest(MSG.STORE_REQUEST, {
-            // ⚠ 字段名是 **`sessionId`**（agentd 的 `handleStoreRequest` 读的就是这个名）。早期版本这里
-            // 写过 `sessionKey`，而 agentd 读 `sessionId` ⇒ 覆盖**静默失效**，子的写入仍按父会话签名，
-            // `assertSessionKey` 必抛。两边都认（agentd 兼容旧名）但**下行只用一个名**，别再加第三种。
-            method, args, writer: { sessionId: childSessionId, runId: childRunId, claimToken },
-          }),
-        }),
-        // 保活：子 run 执行期父 worker 零 IPC（引擎侧没有 round/tool 回调），agentd 的 F6 watchdog
-        // 会把真在跑的子当死循环误杀（issue #288 同型）。走 `SHELL_LIVENESS.heartbeat` 只刷
-        // `lastIpcAt`，不需要 pgid、agentd 零改动；**绝不得走 emitEvent**（会多一条用户可见事件）。
-        // 节流（≥15s）在 `lib/delegation.js` 里做。
-        onChildLiveness: (childRunId) => sendIpc(process, {
-          type: MSG.SHELL_LIVENESS, run_id: runId, phase: 'heartbeat', command: 'delegate:' + childRunId,
-        }),
+        // issue #1301（M1）：远程薄壳——把「跑一个子 run」转成一条**可中止、有界超时**的 IPC 给 agentd。
+        // `signal` 由 `runChild` 合成（父 abort + 请求 signal + 子取消 + 宿主超时）；`deadlineMs` 交 agentd 计时，
+        // worker 侧的 `timeoutMs` 只是“agentd 本身卡死”时的兵（取 deadline + 宽限缓冲，让 agentd 的回包先到）。
+        submitRunRequest: ({ childRunId, task, cwd: childCwd, deadlineMs, signal }) => ipcRequest(
+          MSG.SUBAGENT_RUN_REQUEST,
+          { run_id: runId, child_run_id: childRunId, task, cwd: childCwd, deadlineMs },
+          { signal, timeoutMs: (Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : delegateTimeout.value) + 30_000 },
+        ),
         logger: (level, logMsg, fields = {}) => sendIpc(process, {
           type: MSG.LOG, run_id: runId, level,
           msg: `${logMsg}${fields.childRunId ? ` [child=${fields.childRunId}]` : ''}`
@@ -1330,8 +1342,6 @@ async function startRun(msg) {
       });
     }
   }
-  // issue #1288（评审 #4）：把引用镜像给模块作用域的 `subagent_abort` 处理器（见 `activeDelegation` 的注释）。
-  activeDelegation = delegation;
   // 工具面（工单 §3-2）：**关掉时逐字等于 `baseToolSchemas`**（判据 7），开了才多一个 `delegate`。
   const tools = [...baseToolSchemas, ...(delegation !== null ? [delegation.definition] : [])];
   // 工单 261214-17：`runToolLoop` 的 `tools` 改成**每轮现算**的 `() => sceneSurface.tools()` 后，
@@ -1477,7 +1487,9 @@ async function startRun(msg) {
           // 决策者 2026-12-14：`runContextSection` 紧跟 SYSTEM_PROMPT——它讲的是「你在哪个目录」，
           // 排在其余按工位变化的内容之前；同目录下逐字节相同（cwd 改绑那一次会重算前缀，见上）。
           // 防漂移锁：runner/test/system-prompt.test.js 数本行的拼装形状（裸常量 = 注入整条死掉且不报错）。
-          system: SYSTEM_PROMPT + runContextSection + agentsMdSection + roleSection + mcpCatalogSection + capabilitySection + localeSection,
+          system: isSubagent
+            ? CHILD_SYSTEM_PROMPT + runContextSection
+            : SYSTEM_PROMPT + runContextSection + agentsMdSection + roleSection + mcpCatalogSection + capabilitySection + localeSection,
           wrapup: false,
           ...buildEngineSeedOptions({ resume: transcriptPlan.resume === true, task }),
         },
@@ -1653,7 +1665,7 @@ async function startRun(msg) {
           // maxRounds：env ERIX_MAX_ROUNDS 可调（默认 16；2026-09-24 用户拍板自 8 上调，与上游
           // judge 常规搭配 DEFAULT_REFLECTION_MIN_ROUNDS=16 对齐）。改值 = 改容器 env + 重建容器，
           // 不需重建镜像（provisioner 注入，docs/env.md 登记）。
-          maxRounds: maxRoundsBudget,
+          maxRounds: isSubagent ? CHILD_ROUNDS_UNBOUNDED : maxRoundsBudget,
           // 0.28 新增的值规则（issue #538）：`config.run.stream` 必须是**布尔**，非布尔在两条路
           // 的入口都抛（`1` / `0` / `"yes"` / `null` 全拒）。本站传 true，保持原样。
           stream: true,
@@ -1697,6 +1709,7 @@ async function startRun(msg) {
           // （`onReflection` / `judge.provider`）才属 `capabilities`——本站两个都不传。
           // issue #1177 ②：`judgeOutputLanguage` 被**逐字**写进判官提示词的语言要求（「必须使用 <value> 书写」），
           //   所以给可读语言名（`English` / `中文`），同上一条：没设 locale ⇒ 键不存在，反射层行为逐字节不变。
+          ...(isSubagent ? { reflection: false, completion: false } : {
           reflection: {
             enabled: true, roundJudge: true, judgeDoneAdvisory: true,
             // issue #1306：**对话型主 run 把轮数硬顶抬到哨兵值**（100000 轮，等同不设，仍是有限上限）。
@@ -1714,6 +1727,7 @@ async function startRun(msg) {
             //   ⇒ 判官提示词逐字节等于今天（引擎内置）。reflection 块从不被 new Function 求值 ⇒ 裸引用安全。
             ...(engineJudgePrompt ? { judgePrompt: engineJudgePrompt } : {}),
           },
+          }),
         },
       },
       // 6) 回调：全桥接到 IPC event（§6.3-6）。

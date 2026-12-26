@@ -9,22 +9,16 @@ export const MSG = {
   EVENT: 'event',
   STORE_REQUEST: 'store_request',
   /**
-   * issue #1288（docs/design/subagent-sessions.md §6）：为一个 `delegate` 子 run 建**它自己的会话**。
-   * 必须由 agentd 应答：容器 token 与父的 `X-Claim-Token` 都在 agentd 手里，worker 只有 run_id/session_id。
-   * `{ child_run_id }` → `{ session_id, run_id, claim_token, lease_until, replayed }`（幂等键 = child_run_id）。
+   * issue #1301（M1，docs/design/runner-integration.md §18）：**子 run 改由 agentd 另起一个 worker 进程执行**。
+   * worker（父）→ agentd：请求跑一个子 run。必须由 agentd 应答——容器 token 与父的 `X-Claim-Token` 都在
+   * agentd 手里，且子的 spawn / 独立 ctx / 租约 / deadline 计时 / 心跳条目都在 agentd 侧（子就是普通 run，
+   * 只是 `trigger_kind='subagent'`，不走 portal 队列认领）。
+   * `{ child_run_id（引擎 sub-<uuid>，幂等键）, task, cwd?, deadlineMs }` ⇒ `SUBAGENT_RUN_RESPONSE`。
+   * 这是**请求/响应式**：回包发生在**子终态时**（收到子的 `RUN_FINISHED` 就回，不等 portal 的 U2——
+   * U2 无限重试，portal 故障会拖住父；兜底回包挂在 `cleanupRun`）。父侧的这条 IPC 请求可中止、有界超时
+   * （item 4：停父不杀错）。
    */
-  SUBAGENT_SESSION_REQUEST: 'subagent_session_request',
-  /**
-   * 子 run 的终态收敛（设计 §8）：`PUT /runs/<childRunId>/state`，带**子自己的** claim_token，
-   * 并把该子从 agentd 的心跳 `runs[]` 里摘掉。best-effort：写不进去由 reaper 收敛，绝不得把父 run 拖下水。
-   */
-  SUBAGENT_RUN_FINISH: 'subagent_run_finish',
-  /**
-   * 子 run 的**单点中止**（agentd→worker，issue #1288 评审 #4）：子的租约没了（心跳回包
-   * `lease_lost`，或子的写者请求拿到 409）**不等于父的租约没了**，所以中止面必须能只落在这一个子上。
-   * `{ run_id（父）, child_run_id, reason }`，单向、无回包（与 `ABORT` 同形）。
-   */
-  SUBAGENT_ABORT: 'subagent_abort',
+  SUBAGENT_RUN_REQUEST: 'subagent_run_request',
   APPROVAL_REQUEST: 'approval_request',
   RUN_FINISHED: 'run_finished',
   LOG: 'log',
@@ -53,8 +47,7 @@ export const MSG = {
   // agentd → worker
   RUN_START: 'run_start',
   STORE_RESPONSE: 'store_response',
-  SUBAGENT_SESSION_RESPONSE: 'subagent_session_response',
-  SUBAGENT_RUN_FINISH_RESPONSE: 'subagent_run_finish_response',
+  SUBAGENT_RUN_RESPONSE: 'subagent_run_response',
   APPROVAL_DECISION: 'approval_decision',
   ABORT: 'abort',
   /**
