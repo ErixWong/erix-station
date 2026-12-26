@@ -58,8 +58,11 @@ export function useGitLight(options: UseGitLightOptions) {
     } catch (err) {
       if (mySeq !== reqSeq) return;
       error.value = toGitLightApiError(err);
-      // 失败**保留旧结论**（与 usePreviewPorts 同口径）：灯不会一闪变成"没检查"，
-      // 但 tooltip 会带上错误码，且此时 `loaded` 不变 ⇒ 视图仍能给出"上次结果 + 本次失败"。
+      // #1277：请求失败 / 超时 ⇒ **不沿用旧结论**（与旧 usePreviewPorts 口径分叉，这是 D9 硬要求）：
+      // 拿不到新鲜证据就没资格继续挂着上一轮的绿。清掉 payload ⇒ `gitLightDisplay(null)` ⇒ ⚪ 灰 + unknown，
+      // tooltip 仍带本次错误码（视图把 error 单独传进 Badge）。`loaded=false` 让视图知道“这轮没结论”。
+      payload.value = null;
+      loaded.value = false;
     } finally {
       if (mySeq === reqSeq) loading.value = false;
     }

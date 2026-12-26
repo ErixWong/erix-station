@@ -11,6 +11,7 @@ function payloadOf(cwd: string, over: Partial<GitLightPayload> = {}): GitLightPa
   return {
     light: 'green', reason: 'synced', primary: null, cwd, repos: [],
     counts: { red: 0, yellow: 0, grey: 0, green: 1 }, partial: false, git_available: true,
+    snapshot_available: true,
     truncated_repos: 0, checked_at: '2026-10-24T08:00:00.000Z', ...over,
   } as GitLightPayload;
 }
@@ -73,16 +74,38 @@ describe('取数', () => {
     expect(loaded.value).toBe(true);
   });
 
-  it('服务端 500 ⇒ error 带状态与码，**旧结论保留**（灯不许一闪变成"没检查"）', async () => {
+  it('服务端 500 ⇒ error 带状态与码，且**不沿用旧结论⇒ 落灰**（#1277：拿不到新鲜证据就没资格挂着上一轮的绿）', async () => {
     let mode: 'ok' | 'fail' = 'ok';
     fetchMock.mockImplementation(async () => (mode === 'ok' ? ok(payloadOf('~/projects/p1')) : fail(500, 'git_unavailable')));
-    const { payload, error, load } = withComposable(() => '~/projects/p1');
+    const { payload, error, display, load } = withComposable(() => '~/projects/p1');
     await load();
     expect(payload.value?.light).toBe('green');
+    expect(display.value.state).toBe('green');
     mode = 'fail';
     await load();
     expect(error.value).toEqual({ status: 500, code: 'git_unavailable', message: 'boom' });
-    expect(payload.value?.light).toBe('green');
+    // 失败 ⇒ payload 清空（不是旧 green）⇒ display 落灰。
+    expect(payload.value).toBeNull();
+    expect(display.value.state).toBe('grey');
+  });
+
+  it('读侧灰门（无行/过期/容器不在）⇒ payload 落灰不显绿（reason 带进来、display.state=grey）', async () => {
+    // 后端 unavailable() 形状：light grey + reason 属于读侧灰门 + partial true + snapshot_available false。
+    fetchMock.mockImplementation(async () =>
+      ok(payloadOf('~/projects/p1', { light: 'grey', reason: 'stale', partial: true, snapshot_available: false })));
+    const { display, load } = withComposable(() => '~/projects/p1');
+    await load();
+    expect(display.value.state).toBe('grey');
+    expect(display.value.reasonKey).toBe('gitLight.reason.stale');
+    expect(display.value.needsAction).toBe(false);
+  });
+
+  it('旧后端把 stale 洗成绿（前端兑底）⇒ display 仍落灰，不拿不可信快照显绿', async () => {
+    fetchMock.mockImplementation(async () =>
+      ok(payloadOf('~/projects/p1', { light: 'green', reason: 'stale', snapshot_available: false })));
+    const { display, load } = withComposable(() => '~/projects/p1');
+    await load();
+    expect(display.value.state).toBe('grey');
   });
 
   it('载荷形状不认识 ⇒ 当"没检查"（payload 清空 + bad_payload），**不拿不认识的东西显绿**', async () => {
