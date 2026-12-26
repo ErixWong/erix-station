@@ -124,6 +124,9 @@ function makeRunCtx(runId) {
     sessionId: null,
     worker: null,
     workerPid: null,
+    // issue #1290：worker 是否已到过 IPC 握手（spawn 失败判据的分界线）；spawn 期失败是否已报过（去重）。
+    workerReady: false,
+    spawnFailed: false,
     // 审计 #34 F-A：worker 退出的可等待句柄（drain 用它等「真退出」而非盲退）
     exited: null,
     // 事件批量缓冲
@@ -1443,10 +1446,55 @@ function buildWorkerEnv(runStart, baseEnv = process.env) {
   return childEnv;
 }
 
+/**
+ * issue #1290 P1：worker 的 spawn 规格（**纯函数**，argv 可被单测直接断言）。
+ *
+ * 为什么不是裸 `fork({uid, gid})`：agentd 自己被 `runner/entrypoint.sh` 以 ambient caps 启起了
+ * `SETUID|SETGID|KILL`（它需要 SETUID/SETGID 切 UID、KILL 跨 UID 杀 worker）。而 Node 的
+ * `fork({uid})` 只调 setuid(2)、**不动 capability** ⇒ 实测 worker（UID 1002）的 CapEff/CapAmb 仍是
+ * `0xe0`，`setpriv --reuid=0 id` 直接变 `uid=0(root)`，`lib/shell-tools.js` 的 `spawn('bash')` 再
+ * 整体继承下去 ⇒ 「worker 是低权限 UID」这条边界（runner §11.3）形同不存在。
+ * UID 切换与清 caps 必须在**同一次 exec** 里完成（先 setuid 再清会被 setuid 重新点亮），所以走
+ * `setpriv`：它做完身份/能力变更后 exec 真正的命令。
+ *
+ * argv 形状由 `child_process.fork` 决定：`file = options.execPath`、`args = [...options.execArgv, modulePath]`
+ * ⇒ `execArgv` 末尾必须是 node 可执行路径，setpriv 最终 exec 的是 `node <workerPath>`。
+ * IPC 通道靠 env 里的 `NODE_CHANNEL_FD` 加继承的 fd 传递（setpriv 不关 fd）⇒ 通道仍通。
+ *
+ * 本机开发（`currentUid === workerUid`：开发机上直跑 agentd，既没 root 也没 erix-worker 用户）：
+ * 省掉 `--reuid/--regid/--init-groups`（非 root 下 setpriv 换身份会失败，且那本来就是无操作），
+ * 但**清 caps 三项保留**——它们不需要特权，也正是本单要的效果。
+ */
+export function buildWorkerSpawn({
+  workerUid,
+  workerGid,
+  nodePath = process.execPath,
+  workerPath = WORKER_PATH,
+  currentUid = (typeof process.getuid === 'function' ? process.getuid() : null),
+} = {}) {
+  const execArgv = [];
+  const skipIdSwitch = currentUid !== null && workerUid === currentUid;
+  if (!skipIdSwitch) {
+    execArgv.push(`--reuid=${workerUid}`, `--regid=${workerGid}`, '--init-groups');
+  }
+  execArgv.push(
+    // agentd 保留的那三件就是这样漏进 worker 的：inh + ambient 一起清成空集。
+    '--inh-caps=-all',
+    '--ambient-caps=-all',
+    // 关掉「exec 时借 setuid-bit 提权」这条路（exec 的是 node，不该拿到任何新特权）。
+    '--no-new-privs',
+    nodePath,
+    workerPath,
+  );
+  return { execPath: 'setpriv', execArgv };
+}
+
 function spawnWorker(ctx, runStart) {
+  // issue #1290：切 UID 的同一次 exec 里清掉 ambient/inh caps（裸 fork 的 uid/gid 只切 UID、不清 caps）。
+  const spec = buildWorkerSpawn({ workerUid: CFG.workerUid, workerGid: CFG.workerGid });
   const child = fork(WORKER_PATH, [], {
-    uid: CFG.workerUid,
-    gid: CFG.workerGid,
+    execPath: spec.execPath,
+    execArgv: spec.execArgv,
     detached: true, // M2：独立进程组，watchdog/abort 可整组杀
     env: buildWorkerEnv(runStart),
     cwd: runStart.cwd,
@@ -1462,8 +1510,32 @@ function spawnWorker(ctx, runStart) {
   child.stderr?.on('data', (d) => process.stderr.write(`[worker ${ctx.runId.slice(0, 8)}] ${d}`));
 
   child.on('message', (msg) => onWorkerMessage(ctx, runStart, msg));
-  child.on('error', (err) => log('warn', 'worker error', { run_id: ctx.runId, err: String(err?.message ?? err) }));
+  child.on('error', (err) => onWorkerSpawnError(ctx, err));
   child.on('exit', (code, signal) => onWorkerExit(ctx, code, signal));
+}
+
+/**
+ * issue #1290：**fail-closed**。`setpriv` 起不来（镜像里没有 setpriv / 参数被拒 ⇒ ENOENT·EINVAL，
+ * child 只发 'error'、通常**没有** 'exit'）时，旧代码只 warn 一行 ⇒ ctx 永远留在 `state.runs` 里占
+ * capacity，run 既不终态也不 release（症状就是「静默继续」）。这里**不**回退成裸 fork——裸 fork 带的
+ * ambient caps 正是本单要修的洞，宁可让这条 run 按现有 fork 失败路径 release/重排队。
+ * 已经就绪（收过 `worker_ready`）之后才来的 'error' 是 IPC 通道错误，语义不变，仍交回 exit 路径裁决。
+ */
+function onWorkerSpawnError(ctx, err) {
+  log('error', 'worker spawn error', {
+    run_id: ctx.runId, err: String(err?.message ?? err), worker_ready: ctx.workerReady === true,
+  });
+  if (ctx.workerReady) return;
+  failWorkerSpawn(ctx);
+}
+
+/** spawn 期失败的单次清场：按 `fork_failed` release + 释放 capacity（'error'/'exit' 都来也只报一次）。 */
+function failWorkerSpawn(ctx) {
+  if (ctx.spawnFailed) return;
+  ctx.spawnFailed = true;
+  // 进程根本没起来就别再对它发信号（cleanupRun 会走「已退出」分支，只补杀登记集里的孤儿）。
+  if (ctx.worker) { ctx.worker = null; ctx.workerPid = null; }
+  void releaseAndRequeue(ctx, 'fork_failed');
 }
 
 function onWorkerMessage(ctx, runStart, msg, deps = {}) {
@@ -1473,6 +1545,9 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
   ctx.lastIpcAt = Date.now(); // F6：任意 IPC 消息都算 worker 活着
   switch (msg.type) {
     case MSG.WORKER_READY:
+      // issue #1290：就绪标记是 fail-closed 的分界线——只有「worker 从没跑到握手」的 'error'
+      // 才按 spawn 失败清场；就绪后的 'error' 是 IPC 通道错误，仍由 exit 路径裁决。
+      ctx.workerReady = true;
       sendIpc(ctx.worker, { type: MSG.RUN_START, ...runStart });
       break;
     case MSG.EVENT:
@@ -1572,6 +1647,9 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
 
 function onWorkerExit(ctx, code, signal) {
   log('info', 'worker exit', { run_id: ctx.runId, code, signal });
+  // issue #1290：spawn 期失败已经按 `fork_failed` 报过并清场（setpriv 起了又非零退出会同时来
+  // 'error' 与 'exit'）⇒ 不能再 release 一次（二次 release 会多打一次 U2、把 attempts 搅乱）。
+  if (ctx.spawnFailed) return;
   // issue #1288（设计 §5）：子 run 就活在这个 worker 进程里 ⇒ 进程一死它们必死。清空本地账本就等于
   // 「心跳不再替死子续租」，它们的 run 行会被 reaper 收敛。反过来，继续替一个死子续租就是造一个
   // **永不收敛的僵尸 run**（reaper 只收租约过期的行）。
@@ -2089,6 +2167,9 @@ export {
   // 子租约裁决的两条入口都在这个消息处理器里（评审 #4 的判据要驱动真消息）。
   onWorkerMessage,
   resolveRunCwd, buildWorkerEnv, CFG as testConfig,
+  // issue #1290：worker spawn 规格（argv 纯函数，就地 `export function buildWorkerSpawn`）与 spawn
+  // 失败的单次清场，均为单测可见面（非对外契约）。
+  failWorkerSpawn,
   // issue #288：watchdog 巡检 / shell 子进程组账本 / 启动不变式，均为**单测可见面**（非对外契约）。
   sweepWatchdog, killShellChildGroups, applyShellLiveness, warnIfWatchdogBelowShellMax, makeRunCtx,
   // 切片 3：MCP 侧的代理（目录 + 平台调用）与 shell 侧同一批测试入口。
