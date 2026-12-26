@@ -16,6 +16,8 @@ no row anywhere in the station's DB, two files under the FDE home (`delegation/r
 `delegation/transcripts/<childRunId>.jsonl`), and a read-only portal projection over those files.
 That bought isolation from the write side for free: nothing to migrate, nothing to fence, nothing to converge.
 
+> **Updated by issue #1301 (M1).** The **host execution model** below (P1/P2) is superseded: as of #1301 the child run **no longer runs inside the parent worker process** — agentd forks its own worker for it (a real run, `session_kind='subagent'`). So the 'second `runToolLoop` inside the parent', the per-request writer override, `subagent_session_request`/`subagent_run_finish`, and the in-parent deadline / `onChildLiveness` keep-alive are gone; the child worker writes the transcript mirror under its **own** ctx and replies the parent over `subagent_run_response`. Authoritative host mechanics: `runner-integration.md` §18.7. The portal-side contract in this doc (the ticket shape, the reaper, the read side) is unchanged.
+
 The costs accumulated, and they all trace back to one fact — **the child has no identity in the station's own model**:
 
 | Cost | Where it bites |
@@ -215,10 +217,10 @@ Two new IPC methods (`runner/lib/ipc.js`), both answered by agentd because **onl
 
 | Method | Direction | What agentd does |
 | --- | --- | --- |
-| `subagent_session_request` | worker → agentd (request/response) | `POST /api/internal/subagent-sessions`, then registers the child in the worker context so the heartbeat carries it |
-| `subagent_run_finish` | worker → agentd (request/response) | `PUT /api/internal/runs/<childRunId>/state` with the **child's** claim token, then drops the child from the heartbeat list |
+| `subagent_run_request` | worker → agentd (request/response) | issue #1301 (M1): `POST /api/internal/subagent-sessions` with the `task`, then agentd `spawnWorker`s a **separate worker process** for the child — its own pid / claim token / heartbeat entry. Replaces the old `subagent_session_request` (which only registered the child in the parent worker's context) |
+| `subagent_run_response` | agentd → worker (response) | issue #1301 (M1): replied when agentd sees the child's terminal `RUN_FINISHED` (with the child's `text`/`usage`/`rounds`), so the parent's `runChild` can resolve. Replaces the old worker→agentd `subagent_run_finish` (the child now converges through the *normal* run terminal path, because it is a normal run) |
 
-The store for a child is `makeStore(childSessionId, { runId: childRunId, request })`, where that `request` stamps every
+**(Superseded by #1301: there is no longer a per-request writer override — the child runs in its own worker process and signs its own `ctx.sessionId`/`ctx.runId`/`ctx.claimToken`, so agentd's store route reads the ctx unconditionally again.)** Historically, the store for a child was `makeStore(childSessionId, { runId: childRunId, request })`, where that `request` stamped every
 store call with the child's writer identity. agentd's store route therefore needs a per-request writer override
 (wire fields `sessionId` / `runId` / `claimToken`; `sessionKey` is still accepted for an older worker, but it is not the
 name new workers send) instead of reading `ctx.sessionId` / `ctx.runId` / `ctx.claimToken` unconditionally —
@@ -259,9 +261,10 @@ calling that file the ledger. It is disposable: deleting it loses the `tail` vie
 The child converges through the existing terminal path — nothing new is invented for it:
 
 ```
-runChild returns → worker sends subagent_run_finish → agentd PUT /api/internal/runs/<childRunId>/state
-                 → finishRun: runs terminal row, run_queue released, usage_ledger line,
-                   assistant anchor message, synthesized run_end event
+child worker RUN_FINISHED → agentd replies subagent_run_response to the parent (immediately, not waiting for U2)
+                           → the child converges through the normal run terminal path (it is a normal run):
+                             finishRun: runs terminal row, run_queue released, usage_ledger line,
+                               assistant anchor message (with final_text), synthesized run_end event
 ```
 
 `usage` therefore lands on the **child run**, and `usage_ledger` gets one line per child (the insert is per-run, keyed by

@@ -252,7 +252,12 @@ test('C13 接线的前置门是「executors 可用」，不是「runId 存在」
   const src = read('worker.js');
   const block = src.match(/\/\* #392:C-fold-notes:start \*\/([\s\S]*?)\/\* #392:C-fold-notes:end \*\//);
   assert.ok(block, 'worker.js 里 `#392:C-fold-notes` 标记没了：C 片的装配点被搬走或删除');
-  assert.match(block[1], /typeof noteTools\.executors === 'function'/);
+  // #1314 Y5：sink 门控已抽进 `foldSemanticGating`（可测纯函数）——本块现在引用 seam，判据仍在 seam 里。
+  assert.match(block[1], /foldSemanticGating\(\{[^}]*\}\)\.foldNoteSinkEnabled/,
+    'C13：折叠 sink 门控经 foldSemanticGating（撤重构/搬走 ⇒ 本锁红）');
+  // 「executors 可用」这一判据必须仍在（现落在 seam 里）；不是 runId/scopeRef 之类会误伤会话作用域的条件。
+  assert.match(src, /foldNoteSinkEnabled:\s*!reviewOnly && !isSubagent && hasExec/,
+    'C13：sink 的判据是 executors 可用（hasExec = typeof noteTools?.executors === "function"），不掺 runId');
   assert.doesNotMatch(block[1], /scopeRef\s*:/,
     '投递处不得再传作用域：B 片已把 scopeRef 绑成 sessionId，这里传第二次就是伪造 __erix');
 });

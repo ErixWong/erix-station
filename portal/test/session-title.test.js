@@ -649,6 +649,28 @@ test('evaluateAutoTitle：生成的标题超 30 字符 → 清洗截断后落库
   assert.equal(title, '长'.repeat(AUTO_TITLE_MAX_LEN), '30 字上限（#322 前后一字未变，只是清洗动作只剩一处）');
 });
 
+// #1301 item 9 / #1314 S2：子会话（kind='subagent'）不生成自动标题；'main' 照旧。
+// mock 层说明：titlePool 的 mock 把 `kind` 作为 SELECT 行的**列值**返回（模拟已过 0070、kind 有值的库），
+// 所以本组测的是 `s.kind !== undefined && s.kind !== 'main'` 的**按值门控**那条路径。另一条路径——
+// 物理缺列（旧库未过 0070）——不会走到那行（SELECT 本身报错 ⇒ 外层 catch 降级为 null），不在本组覆盖内。
+test('evaluateAutoTitle：kind=\'subagent\' 子会话 ⇒ 直接不生成（不查 transcript、不落库）', async () => {
+  const pool = titlePool({ session: { kind: 'subagent' }, messages: [{ role: 'user', content: '数一下文件', seq: 1 }] });
+  const title = await evaluateAutoTitle(pool, {
+    sessionId: 's1', runId: 'r1', config: CFG, log: { warn() {}, info() {} },
+  });
+  assert.equal(title, null, '子会话不自动起标题');
+  assert.equal(pool.updates.length, 0, '子会话不写 chat_sessions.title');
+  assert.ok(!pool.queries.some((q) => q.sql.includes('UPDATE chat_sessions')), '根本不进 UPDATE');
+});
+
+test('evaluateAutoTitle：kind=\'main\' 主会话 ⇒ 照常生成（不被 kind 门控误拦）', async () => {
+  const pool = titlePool({ session: { kind: 'main' }, messages: [{ role: 'user', content: '帮我修复登录页白屏问题', seq: 1 }] });
+  const title = await evaluateAutoTitle(pool, {
+    sessionId: 's1', runId: 'r1', config: CFG, log: { warn() {}, info() {} },
+  });
+  assert.notEqual(title, null, '主会话 kind=main 不被拦，照旧走到生成/降级链');
+});
+
 test('evaluateAutoTitle：生成不合规（仅空引号）且首条消息为空 → 末级降级 cwd basename', async () => {
   const pool = withBinding(titlePool({
     session: { cwd: '~/projects/demo_app' },

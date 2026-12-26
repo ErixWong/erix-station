@@ -203,14 +203,22 @@ test('K3 (c) 审查 run 只有文件工具，装载器 null、目录空、不发
 // ---------------------------------------------------------------------------
 // K4 (d) delegate 子 run 的工具面不含 scene_tools + worker 的路由/装配形状（源码级）
 // ---------------------------------------------------------------------------
-test('K4 (d) delegate 子 run 不含 scene_tools；scene_tools 是 executeTool 的独立分支', () => {
-  // 逐行取形（不剔注释：worker.js 里 `/*` 也会出现在字符串/正则里，剔注释的 regex 会把真代码吐掉）。
-  const childLines = workerSource.split('\n').filter((l) => l.includes('childTools:'));
-  assert.equal(childLines.length, 1, `worker.js 必须只给 delegate 子 run 一处 childTools，实得 ${childLines.length} 处`);
-  assert.match(childLines[0], /childTools:\s*\[\.\.\.fileTools\.schemas,\s*\.\.\.shellTools\.schemas\],/,
-    `子的工具面必须逐字是「文件 + shell 的父实例 schemas」（不带装载器），实得 ${childLines[0].trim()}`);
-  assert.ok(!/scene_tools|SCENE_TOOLS_DEFINITION/.test(childLines[0]),
-    '子 run 的工具面不含 scene_tools');
+test('K4 (d) delegate 子 run 不含 scene_tools；子 profile 由 isSubagent 门控（#1301 独立 worker）', () => {
+  // issue #1301：子 run 不再是同进程嵌套（worker.js 不再有 `childTools:` 依赖），而是**独立 worker**：
+  // 子 profile 的唯一开关是 `isSubagent`（来自 RUN_START.session_kind==='subagent'）。
+  assert.equal((workerSource.match(/childTools:/g) ?? []).length, 0,
+    '子改独立 worker 后 worker.js 不应再有同进程 childTools 装配');
+  // 子走「无场景 + 无装载器」：sceneAssembly 的 reviewOnly 位对 isSubagent 也置真。
+  assert.match(workerSource, /reviewOnly:\s*reviewOnly\s*\|\|\s*isSubagent/, '子 run 必须与审查 run 同路（无场景）');
+  // 子的直接声明集逐字是「文件 + shell」（不带装载器/note/skills/mcp/recall）。
+  assert.match(workerSource,
+    /isSubagent\s*\n?\s*\?\s*\[\.\.\.fileTools\.schemas,\s*\.\.\.shellTools\.schemas\]/,
+    '子的工具面必须逐字是「文件 + shell」（不带 scene_tools）');
+  assert.ok(!/scene_tools|SCENE_TOOLS_DEFINITION/.test(
+    workerSource.split('\n').find((l) => l.includes('...fileTools.schemas, ...shellTools.schemas]')) ?? ''),
+    '子 run 的直接声明集不含 scene_tools');
+  // 执行层白名单：子只允许声明集里的工具（服务端声明层闸之外的第二道）。
+  assert.match(workerSource, /isSubagent\s*&&\s*!declaredToolNames\.has/, '子 run 必须有执行层工具白名单');
   // 第五条路由分支：与 delegate / notes / skills / mcp / recall 并列，且受装载器在场性保护。
   assert.match(workerSource,
     /if\s*\(\s*sceneToolsLoader\s*!==\s*null\s*&&\s*options\?\.name\s*===\s*SCENE_TOOLS_DEFINITION\.name\s*\)/,

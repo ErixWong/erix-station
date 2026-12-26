@@ -325,8 +325,8 @@ Transport: the IPC channel built into Node `child_process.fork` (JSON serializat
 | `event` | worker→agentd | `{run_id, client_event_id, type, ts, payload}` | engine callbacks passed through (`onEvent` 8 kinds / `onDelta` / `onReasoningDelta` / `onToolCall` / `onJudge`), **sent immediately one by one**, batching happens in agentd (§7.2); `onUsage` **does not emit an IPC `event`** (it only feeds the U2 terminal payload, §6.3-6); `client_event_id` = `run_id:attempt:counter` (§7.3, no collision across restart / re-claim) |
 | `store_request` | worker→agentd | `{req_id, method, args}` | `method ∈ appendRound/load/loadRawRows/recall/markRunState/saveRunState/loadRunState/loadRunStateStatus`(`saveRunSnapshot` / `loadLatestRunSnapshot` were deleted in #640; ⚠ **#500's recovery-row trio `appendRecoveryRow` / `listRecoveryRows` / `clearRecoveryRows` (names looked up live in `runner/lib/ipc.js`) also travels over `store_request`, but neither this list nor the §9.1 table has ever registered them** — on the code side this is now pinned by `runner/test/agentd-store-route.test.js` #501 criterion ② "every whitelist entry must have an agentd case", on the documentation side it is still to be added); agentd maps them to U2/U5-U9/runstate (§9.1) and adds token forwarding; `recall` is for legacy compatibility, `loadRunStateStatus` is a host extension |
 | `store_response` | agentd→worker | `{req_id, ok, result?, error?: {code, message, retryable}}` | the counterpart of `store_request`; when `ok:false` the worker-side adapter handles it per the §9.2 retry policy |
-| `subagent_session_request` | worker→agentd | `{req_id, child_run_id}` | issue #1288: give one `delegate` child run **its own session** (`POST /api/internal/subagent-sessions`). Only agentd holds the container token and the parent's `X-Claim-Token`, so only it can answer; the response (`subagent_session_response`) carries `{session_id, run_id, claim_token, lease_until, replayed}` and agentd registers the child so the heartbeat renews **its** lease (`subagent-sessions.md` §5–§6) |
-| `subagent_run_finish` | worker→agentd | `{req_id, child_run_id, ok, termination, usage, rounds}` | converge the child run's terminal state (`PUT /api/internal/runs/<childRunId>/state`) with the **child's own** claim token, then drop it from the heartbeat ledger. Best-effort: a failure leaves that row to the reaper, and a child whose bookkeeping could not be written must never fail its parent (§8) |
+| `subagent_run_request` | worker→agentd | `{req_id, child_run_id, task, deadlineMs, cwd?}` | issue #1301 (M1): start one `delegate` child run as an **independent worker process** (the remote `runChild` sends it). agentd calls `POST /api/internal/subagent-sessions` with the container token + the parent's `X-Claim-Token` + `task`, gets a **full child ticket**, makes a child ctx and `spawnWorker`s it — its own pid / claim token / heartbeat entry / `session_kind='subagent'`, cwd inherited from the parent (realpath-containment checked). Child capacity is admitted in agentd (`ERIX_AGENTD_CHILD_CAPACITY`; full ⇒ immediate tool error `child_capacity_full`, no queue, no retry, and the portal's 409 `child_capacity_full` is `retryable:false`). Depth gate: a child ctx's own request is rejected `subagent_depth_exceeded` (children cannot delegate) |
+| `subagent_run_response` | agentd→worker | `{req_id, ok, result: {text, termination, usage, rounds}}` on ok, else `{req_id, ok: false, error: {code, message, retryable}}` | issue #1301 (M1): agentd replies the moment it sees the child's terminal `RUN_FINISHED` — **immediately, not waiting for the child's U2 bookkeeping** (child U2 is bounded-retried, but a portal outage must still not stall the parent, so the reply is decoupled from it). The reply carries the child's final `text` so `runChild` can hand the answer back to the model. A fallback reply hangs off `cleanupRun` (the child ctx's single exit: no result ⇒ `failed`); the deadline is timed **in agentd** (ABORT then SIGKILL after grace) and replies `timeout`. **Retired**: `subagent_session_request`/`subagent_session_response`, `subagent_run_finish`, and `subagent_abort` (agentd now cascades to the foreground child itself on parent stop / lease loss) |
 | `approval_request` | worker→agentd | `{req_id, run_id, tool_call_id, round, name, input_digest}` | initiated by the `executeTool` wrapper layer; the worker suspends and waits |
 | `approval_decision` | agentd→worker | `{req_id, approval_id, decision: "approved"\|"denied", note?}` | resolves the worker's await; for timeout / denial semantics see §10 |
 | `abort` | agentd→worker | `{run_id, reason}` | stop command (triggered by SSE `stop_request` or the heartbeat fallback); the worker calls `AbortController.abort()` |
@@ -1045,6 +1045,15 @@ into deny-by-default"); ③ `cat .env` inside `shell` **still reads the whole fi
 
 ## 18. Delegation (child runs, the `delegate` tool)
 
+> **Updated by issue #1301 (M1).** As of this slice the child run **no longer runs inside the parent
+> worker process**. It is a real run that agentd forks its own worker for: the parent worker's `runChild`
+> is now a **remote thin shell** that sends `subagent_run_request` over IPC and awaits `subagent_run_response`
+> (§5, §18.7). Every statement below that describes the in-process `runToolLoop` re-entry, the parent's
+> `CHILD_SYSTEM_PROMPT`/`childTools` assembly, the in-parent deadline timer, the `onChildLiveness`
+> keep-alive, the per-child `writer` override, and `SUBAGENT_ABORT` is **superseded by §18.7**.
+> The engine contract (§18.2) and the byte layout (§18.3) still hold: the child worker writes the *same*
+> ledger mirror, and `withLedgerMirror` is kept until #1304/T11 reads the DB.
+
 > Source: the dated design note of 2026-11-08 (shipped in v0.1.57 on 2026-11-09, accepted on real hardware), digested into this section and deleted (2026-12-13). Where the rest of that ticket's content lives: the **read side** (the two endpoints, the `activity` projection, the cost lines, the front-end consumption disciplines) is **portal.md §4.4c**; the four env knobs are **env.md**; what lives **here** is the host side — why a child is shaped like this, what the engine forces on the host, where the bytes land, and which boundaries must not be "fixed as bugs".
 
 ### 18.1 The child run is a station run now (was: why it was not)
@@ -1090,10 +1099,10 @@ not to "fix"), §18.6 (not done) — with one re-label from #1288: the roster is
 Three consequences of that last row worth spelling out:
 
 - **no `note_*` for children, deliberately**: parent and child share the notes scope (`sessionId`), while the invariant behind "one writer" (`runs_one_active_per_session`) cannot reach two loops nested inside one process ⇒ handing note tools to a child would be concurrent writes to one set of files. A child reads, analyses and returns text.
-- a child gets **its own short system prompt** (`CHILD_SYSTEM_PROMPT`, `runner/lib/delegation.js:63`, used at `:295`), not the parent's — the parent's text explains `delegate`, says AGENTS.md has already been injected, and states the preview-port rules: all noise to a child, and an invitation to call tools it does not have.
-- the file tools given to the child are the **same object references** the parent uses ⇒ the jail boundary is not rebuilt per child.
+- a child gets **its own short system prompt** (`CHILD_SYSTEM_PROMPT`, defined at `runner/lib/delegation.js:53`, applied in `runner/worker.js:1504` for a `session_kind==='subagent'` run), not the parent's — the parent's text explains `delegate`, says AGENTS.md has already been injected, and states the preview-port rules: all noise to a child, and an invitation to call tools it does not have.
+- after M1 the child is a **separate worker process**, so its file tools come from the worker's **sub profile** (not the parent's object references), and it builds its **own jail at its own cwd** — the parent's jail is no longer shared (§18.5, item 6).
 
-Usage and liveness: the child's usage is summed field by field into the parent's `RUN_FINISHED.usage` (the accumulator at `runner/lib/delegation.js:244`/`:269`, taken out by `takeChildUsage()` at `:384`), and **no second ledger row is emitted for a child** — one more row would be swallowed silently by `usage_ledger`'s `UNIQUE(run_id, source)` + `ON CONFLICT DO NOTHING` (model.md §1.14), which is precisely the shape of "believed it was recorded". The child's `onEvent` only refreshes the keep-alive (`SHELL_LIVENESS` with `phase:'heartbeat'`, which needs no pgid and needs no agentd change) and forwards **no** child events; the child's default budget is 240 000 ms (`runner/lib/delegation.js:40`), deliberately below the 300 s agentd watchdog — and since #1280 that time gate is the child's only hard ceiling (the round budget was retired).
+Usage and liveness (post-M1): the child is a **run of its own**, so its usage lands on its **own** `usage_ledger` row (its `run_id`, `trigger_kind='subagent'`) — it is no longer summed into the parent's `RUN_FINISHED.usage`; the in-process accumulator (`takeChildUsage`, `runner/lib/delegation.js:366`) stays only as a zeroed ops counter. The child keeps its **own** worker heartbeat entry (`lastIpcAt`), and the parent is exempted from the F6 watchdog while it has a live foreground child (so the parent-side `onChildLiveness` / child `SHELL_LIVENESS` keep-alive bubbling is **deleted**). The child's default budget is `DEFAULT_CHILD_DEADLINE_MS = 240_000` ms (`runner/lib/delegation.js:31`, env `ERIX_DELEGATE_CHILD_TIMEOUT_MS`), deliberately below the 300 s agentd watchdog; the **deadline is timed in agentd** (§18.7 item 6) and child U2 is bounded-retried (5 attempts, `SUBAGENT_U2_MAX_RETRIES`).
 
 ### 18.3 Where the bytes land, and why it is sharded that way
 
@@ -1121,13 +1130,56 @@ Usage and liveness: the child's usage is summed field by field into the parent's
 - A child run is **not a session** in the interface: after a refresh it must be re-fetched from the `runId` on the tool card, there is no "recent sessions" entry for it.
 - `cancel` does not reach a foreground child (engine fact) ⇒ abort travels only over the signal, and the interface offers no "stop this child" button.
 - The roster and the ledgers have **no TTL** and accumulate; the cleaner is unwritten (§18.3).
-- Children **default to** the parent's cwd, but a requested one is honoured: `cwdFor = (requested) => path.resolve(requested ?? parentCwd ?? process.cwd())`, and that result becomes the child's `cwd` (`runner/lib/delegation.js:263, 280, 302`) — P1 performs no per-child cwd validation. The **writable boundary stays the parent's**: the child's file/shell execution rides the parent's `executeTool` ⇒ the same `registry` ⇒ the **same single jail** (`runner/worker.js:1086-1088`, jail built at `runner/worker.js:751`), so a child given an out-of-bounds cwd is rejected at the tool layer — expected, not a bug. Consequence: children sitting in the parent's cwd ⇒ **parallel writes trample each other**; describe the capability as "context isolation + read-heavy parallelism" and nothing stronger.
+- Children **default to** the parent's cwd, but a requested one is honoured only after agentd realpath-containment-checks it against the **parent's project directory** (item 6 / #1314 B2): out-of-bounds ⇒ a tool error `cwd_out_of_project` / `invalid_cwd`, never a silent fallback, and the check **fails closed** (an unresolvable parent project dir rejects the child cwd rather than trusting the request dir). After M1 the child **builds its own jail at its own cwd** (`runner/worker.js:966`), so it no longer rides the parent's single jail. Consequence: children sitting in the parent's cwd ⇒ **parallel writes trample each other**; describe the capability as "context isolation + read-heavy parallelism" and nothing stronger.
 - A child's notes scope is the parent's `sessionId` and children deliberately get no note tools (§18.2) — that is deliberate, not an oversight.
 - Children reuse the parent's folding strategy, so a folded child costs one extra summariser call.
 
 ### 18.6 Explicitly not done
 
 `notifyParent` delivery (it only logs a line), a child with its own cwd, recursive `delegate`, cross-process cancel, handing `tail` to the model, roster and ledger TTL archiving, per-FDE in-flight accounting across the fleet (that needs a migration), a roster DB table (once `removeRecord` is gone the roster is the host's archive responsibility anyway), a stop button for a child, and child runs appearing as history sessions.
+
+### 18.7 M1: the child run is forked by agentd as its own worker (issue #1301)
+
+The in-process model (§18.1–§18.4) is replaced by a **remote** one. The facts that now hold:
+
+1. **The child is a plain run with `trigger_kind='subagent'`.** The parent worker's `runChild`
+   (`delegation.js`) is a thin shell: it composes an **abortable, bounded-timeout** `submitRunRequest`
+   IPC (`subagent_run_request`) and normalizes the reply/throw into the child's outcome — it never lets
+   a child's failure throw into the parent. It no longer calls `runToolLoop` in-process.
+2. **agentd owns the child lifecycle.** On `subagent_run_request` it POSTs `/subagent-sessions`
+   (container token + parent `X-Claim-Token` + `task`), receives a **full child ticket** (with
+   `session_kind` + `lease_until`), builds a child ctx placed in `state.runs` (with
+   `parentRunId` / `childRunId` / `foreground` / `parentReqId` / `deadlineTimer`), and `spawnWorker`s it.
+   The child claims **nothing** from the portal queue (a restart kills it; `max_attempts=1`).
+3. **Child profile (three layers).** Declaration: `worker.js` gates on `ticket.session_kind==='subagent'`
+   → file + shell only (no `delegate`/`note_*`/skills/MCP/recall), system prompt = child profile,
+   reflection/judge off, rounds unbounded. Execution: `executeTool` whitelists against the run's own
+   declared set. Server: agentd rejects `subagent_*` from a child ctx (depth 1).
+4. **Watchdog exemption.** `sweepWatchdog` keys only on `lastIpcAt`; a parent that is idle *waiting for a
+   live foreground child* is exempted (its own `lastIpcAt` would otherwise trip it). The child is governed
+   by its own watchdog and its deadline. `onChildLiveness` (the parent-side keep-alive) is **deleted**.
+5. **Stop-the-parent kills the right thing and loses no usage.** `ipcRequest` now takes a `signal` (the
+   IPC request is abortable); `abortRun` on the parent cascades to the foreground child, so a killed
+   parent still reports non-zero usage and the child reaches a terminal state.
+6. **The deadline is timed in agentd** (ABORT then SIGKILL after grace) — a worker-side timer does not
+   fire when the event loop stalls. The ticket carries no deadline field, so `runChild` passes
+   `deadlineMs` (from `ERIX_DELEGATE_CHILD_TIMEOUT_MS`) and agentd times it.
+7. **Child cwd** is inherited (the portal body takes no cwd); agentd realpath-containment-checks it and
+   returns a tool error on escape (no silent fallback). The child builds its own jail at its cwd.
+8. **Terminal-state U2 carries `final_text`** (only the child's own session can read out the answer) with
+   bounded retries, and never delays the parent's IPC reply (the reply fires on `RUN_FINISHED`).
+9. **Capacity admission is in agentd.** Main slots stay at 2; new `ERIX_AGENTD_CHILD_CAPACITY` (M1 = 2).
+   agentd reserves the child slot **synchronously before** awaiting the portal and releases on failure;
+   full ⇒ immediate tool error, no retry, no queue. `claimLoop`'s free-slot math (`capacity − state.runs.size`)
+   **excludes children**.
+10. **What was deleted:** the in-process child `runLoop`; the per-child `writer` override (the child worker
+    signs its own ctx); `SUBAGENT_ABORT` / `abortSubagent` (agentd cascades to the foreground child on parent
+    stop / lease loss); `ctx.subagents`, `subagent_session_request`/`subagent_run_finish`, the child heartbeat
+    loop, and the `applyHeartbeatLeaseLost` child branch (the generic branch marks `dropped` and does not
+    report; `cleanupRun` now guarantees the parent gets a reply).
+11. **Mixed versions.** worker and agentd ship in the same image, so IPC has no compatibility problem. New
+    agentd + old portal (response has **no `ticket`**) ⇒ mark the row failed with the child token and return
+    a tool error (`subagent_session_unsupported`) — **not** a fallback that copies the parent ticket.
 
 ---
 

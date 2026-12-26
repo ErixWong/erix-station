@@ -196,12 +196,18 @@ export async function evaluateAutoTitle(pool, {
   const minNew = await readAutoTitleMinNew({ pool, config: cfg, log });
   try {
     const sres = await pool.query(
-      `SELECT id, user_id, title, title_source, cwd, auto_title_seq, last_seq, status
+      `SELECT id, user_id, title, title_source, cwd, auto_title_seq, last_seq, status, kind
          FROM chat_sessions WHERE id = $1`,
       [sessionId],
     );
     const s = sres.rows?.[0];
     if (!s || s.status !== 'active') return null;
+    // #1301 item 9 / #1314 S2：子会话（kind='subagent'，迁移 0070）**不生成自动标题**——子会话不对用户
+    // 直接呈现，标题也无意义；只有人机主会话（kind='main'）才起标题。这一行只在 `kind` **值确实存在
+    // 且不是 'main'** 时才拦；值为 undefined（如测试里不带 kind 字段的行）不跳过（向后兼容）。注意区分：
+    //   物理缺列（未过 0070 的旧库）时上面的 SELECT 本身报错 ⇒ 由外层 catch 降级为 null（不生成标题、不抛），
+    //   根本不会走到这一行——不存在「kind 为 undefined 所以保守放行」这条旧库路径。
+    if (s.kind !== undefined && s.kind !== 'main') return null;
     if (s.title_source !== 'auto') return null; // 手工优先：manual 行绝不自动覆盖
 
     // P3 PR②b B1 ②③：首条 / 最新 user 正文**改从 transcript 投影取**（`fetchUserTextTurns`，

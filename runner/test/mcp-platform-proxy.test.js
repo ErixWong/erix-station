@@ -85,6 +85,7 @@ test('P2 目录代理失败：回 {ok:false} 不抛；lease_lost 置 dropped', a
     logImpl: () => {},
   });
   assert.equal(ctx2.dropped, true, 'lease_lost（claim 被抢）必须置 dropped（与其它内部调用同口径）');
+  assert.equal(ctx2.dropReason, 'lease_lost', '#1314 Y1/Z1：dropReason 同步置 lease_lost（与 U2 跳过/重试判据一致）');
 });
 
 test('P3 调用代理：POST /mcp/call，body 只带 mark/tool/args；三种回包形状', async () => {
