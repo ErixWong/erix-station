@@ -6487,6 +6487,17 @@ X-Claim-Token: <父 run 的 claim_token>
 
 **其余错误**：入参非法 ⇒ `400 validation_failed`（`child_run_id` 必须是 `sub-<uuid>`；形状错若不拦就会以 `22P02` 落到 Postgres，症状是一条 500），以及 `409 subagent_session_conflict`——只有手工改过数据才能产出的形状（会话行在、run 行没）。这里拒绝凭空补建第二个 run，因为 `runs_one_active_per_session` 每会话只允许一个活跃 run。
 
+**取消的 fence 是三道，而 token 的撤销要保证得准（#1300 复审）**：谓词 + 提交前复核 + 提交后补偿，
+三层都不加行锁（#1291 的锁序结论）。补偿把子队列行的 `claim_token` 清掉 ⇒ 之前任何响应里发出去的那个
+token **不再能通过之后的任何一次 token 校验**——但保证只能给到这一步（评审 cp-2612261741）：其它 internal
+写端点回 `409 lease_lost`，而 **`heartbeat` 不是 409**（HTTP 200 + `runs[].lease='lease_lost'`）；
+**在飞的那一笔关不住**——`putRound` 这类路径是三条语句（`fetchRun` → `assertClaimToken` → 单独的
+`INSERT INTO transcript_rounds`），「检查已过、补偿随后提交、INSERT 才执行」仍可能落库，这是既有写路径
+「检查与写不在同一原子语句」的通性。**补偿失败时什么都还没撤销**：`claim_token` 与租约原地不动，兜底只有
+reaper（`max_attempts=1` + 90s 租约到期后收敛 `failed`），所以「补偿失败」不得写成即时撤销。重放分支在
+父仍 `running` 时回 `200 + 队列行上现存的 token`（其回读 SQL **不筛** `q.lease_until > now()` ⇒ 该值可能
+已过租约期，一用就 `lease_lost`），读到不可派生则 409 且**不补偿**（既有子的停止归 #1302 / T6）。
+
 **调用之后，子在每一条读路径上就是一个普通会话**：`GET /api/sessions/:id`（消息 + 事件）、transcript 系列端点（worker 用 `makeStore(session_id, { runId, claim_token })` 写），而 `GET /api/sessions/:id/delegates[/:childRunId]` 对旧子照旧可用（它们的 `sessionId` 是 `null`）。
 
 ### 9.12b `PUT /api/internal/git-light`（U14：存一颗收工灯的**事实**快照）

@@ -2984,12 +2984,22 @@ function isParentSpawnable(status) {
  * 补偿失败只 warn——子行已提交，reaper 会按 `max_attempts=1` 把它收敛成 `failed`。
  *
  * ⚠ 安全依据不是「token 只存在于本响应里」（评审 cp-2612261730 P1 指出那句推不住）：
- *   并发重放完全可以在补偿之前拿到 200 + 同一个 token。真正的依据是 **fencing**：
- *   `claim_token` 的有效性由 `run_queue` 行的 `claim_token` + 租约裁定（`assertClaimToken` /
- *   `heartbeat` 都是这么判的），补偿把它清掉 ⇒ **之前任何响应里发出去的 token 当场作废**，
- *   持有者下一次写一律 `409 lease_lost`（与 `stopSession` 取消在跑的 run 同一口径）。
- *   所以「补偿 + 409」与「子已建好、随后父被取消」收敛到同一个结果：子终态 + 写被 fence，
- *   只是拿着 token 的一方晚一步从 `lease_lost` 得知——无需阻止那个交错（它本来就不是错）。
+ *   并发重放完全可以在补偿之前拿到 200 + 同一个 token。依据是 **fencing**：`claim_token` 的有效性
+ *   由 `run_queue` 行的 `claim_token` + 租约裁定，补偿把它清掉 ⇒ 之前任何响应里发出去的 token
+ *   不再能通过后续任何一次 token 校验。
+ *
+ * ⚠ 但 fence 的保证只能给到**它真的能保证的那一步**（评审 cp-2612261741，别写宽）：
+ *   - 只能保证「**之后还会做 token 校验的**操作」被拒：其它 internal 写端点是 `409 lease_lost`
+ *     （`assertClaimToken`），而 **`heartbeat` 不是 409**——它回 HTTP 200，逐条目给
+ *     `runs[].lease='lease_lost'`（`internal.js` 的心跳循环）。
+ *   - **在飞的那一笔关不住**：`putRound` 这类写路径是**三条语句**（`fetchRun` → `assertClaimToken`
+ *     → 单独的 `INSERT transcript_rounds`，见 `internal.js:1789-1805`）⇒ 「检查已过、补偿随后
+ *     提交、INSERT 才执行」的那一笔**仍可能落库**。这是既有写路径「检查与写不在同一原子语句」的
+ *     通性，不是本端点新引入的，本端点也不假装能修它。
+ *   - **补偿失败时什么都还没撤销**：`claim_token` 与租约**尚未撤销**（重放拿到的 token 甚至还能用），
+ *     兜底只有 reaper（`max_attempts=1` + 90s 租约到期后收敛为 `failed`）⇒ 别把「补偿失败」说成即时撤销。
+ *   所以结论是：「补偿 + 409」与「子已建好、随后父被取消」在**终态上**收敛（子终态 + 写被逐步 fence），
+ *   而不是“补偿一提交世界就干净了”——无需阻止那个交错（它本来就不是错）。
  *
  * @returns {Promise<boolean>} 是否真的改到了行（`false` = 已被别人收掉、取连接失败或补偿本身报错）
  */
@@ -3346,11 +3356,15 @@ export async function createSubagentSession(pool, {
       // 「200 + 活的 claim_token」。这里不补偿：子的存在不是本次提交造成的，它的停止归 #1302
       // （T6 级联停止）；本端点只负责不再把它当成「可以接着用」的答案交出去。
       //
-      // 与并发补偿的交错（评审 cp-2612261730 P1，语义在此定死）：请求 A 刚 COMMIT 还没做它的
-      // 提交后复核时，本重放可能读到父仍 `running` ⇒ 这里放过、回 200 + 当时**有效**的 token；
-      // 随后 A 补偿把这个子的 `claim_token` 清空 ⇒ 本响应里那个 token 当场作废（fencing 只看
-      // `run_queue.claim_token` + 租约），持有者下一次写 `409 lease_lost`。看到 `cancelling` 则直接 409。
-      // 两种答法都合法：它们与「子已建好、随后父被取消」语义等价——子本来就该停。
+      // 与并发补偿的交错（评审 cp-2612261730 P1 + cp-2612261741，语义在此定死）：请求 A 刚 COMMIT
+      // 还没做它的提交后复核时，本重放可能读到父仍 `running` ⇒ 这里放过、回 200 + **队列行上现存的
+      // 那个 token**。⚠ 不说「当时有效」：重放的回读 SQL（上面的 `FROM runs r JOIN run_queue q …
+      // WHERE r.session_id = $1`）**不筛 `q.lease_until > now()`** ⇒ 回来的 token 可能已过租约期，
+      // 持有者一用就 `lease_lost`（其它端点 409，`heartbeat` 是 200 + `runs[].lease='lease_lost'`）。
+      // 随后 A 的补偿会把这个子的 `claim_token` 清掉 ⇒ 那个 token 也不再能通过之后的任何校验；
+      // 但「检查已过、INSERT 才执行」的在飞那一笔不在保证内（见 `compensateAbandonedChildRun` 注释）。
+      // 看到 `cancelling` 则直接 409。两种答法都合法：它们与「子已建好、随后父被取消」语义等价
+      // ——子本来就该停。
       const replayPostCommitStatus = await readParentRunStatus(pool, parentRunId);
       if (!isParentSpawnable(replayPostCommitStatus)) {
         throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${replayPostCommitStatus}）`, {

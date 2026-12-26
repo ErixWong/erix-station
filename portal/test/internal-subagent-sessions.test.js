@@ -245,17 +245,20 @@ class Pool {
       run.ended_at = new Date();
       return { rows: [{ id: run.id }], rowCount: 1 };
     }
-    if (q.includes('UPDATE run_queue') && q.includes("SET status = 'cancelled'")
-      && q.includes('claim_token = NULL')) {
+    if (q.includes('UPDATE run_queue') && q.includes("SET status = 'cancelled'")) {
       const queue = this.insertedQueue.find((x) => x.run_id === params[0]);
       if (queue) {
         // 记下被清掉的 token：它就是并发重放会拿到的那个值，N21 拿它再做一次写者动作。
         this.lastDequeuedToken = queue.claim_token;
-        queue.status = 'cancelled';
-        queue.claim_token = null;
-        queue.owner_container_id = null;
-        queue.lease_until = null;
-        queue.claimed_at = null;
+        // ⚠ 逐列**按 SQL 文本求值**（评审 cp-2612261741）：原先拿 `claim_token = NULL` 当分流门，
+        //   撤掉实现里那一行赋值会让整条分流不命中 ⇒ 测试在 heartbeat 之前就挂（假红，什么也没证明）。
+        //   现在门只认「这是出队 UPDATE」，每列清不清由文本决定 ⇒ 撤掉哪个赋值，就只影响哪一列。
+        const clears = (re) => re.test(q);
+        if (clears(/status\s*=\s*'cancelled'/)) queue.status = 'cancelled';
+        if (clears(/claim_token\s*=\s*NULL/)) queue.claim_token = null;
+        if (clears(/owner_container_id\s*=\s*NULL/)) queue.owner_container_id = null;
+        if (clears(/lease_until\s*=\s*NULL/)) queue.lease_until = null;
+        if (clears(/claimed_at\s*=\s*NULL/)) queue.claimed_at = null;
       }
       return { rows: [], rowCount: queue ? 1 : 0 };
     }
@@ -1209,10 +1212,13 @@ test('N18c 取连接失败也算补偿失败 ⇒ 仍是 409、compensated:false�
   assert.deepEqual(pool.txLog, ['BEGIN', 'COMMIT'], '补偿连 BEGIN 都没发生（失败点在取连接）');
 });
 
-test('N21 token 由 run_queue 裁定：补偿清空 claim_token ⇒ 先前发出去的那个 token 再写必被 fence', async () => {
-  // P1（评审 cp-2612261730）：并发重放可以在补偿之前拿到 200 + 同一个 token，所以安全依据不是
-  // 「token 只存在于本响应」，而是 **fencing**：补偿把 `run_queue.claim_token` 清掉 ⇒ 那个 token
-  // 当场作废，持有者下一次写走真实写者路径（`heartbeat` 的租约续期）就得到 `lease_lost`。
+test('N21 token 由 run_queue 裁定：补偿清掉 claim_token ⇒ 先前发出去的那个 token 再写被 fence（reason 非 expired）', async () => {
+  // P1（评审 cp-2612261730 + cp-2612261741）：安全依据是 **fencing**，但必须演得准：
+  // `heartbeat` 的判定顺序是「先比 `claim_token`（internal.js:1659），后看租约（:1665）」，
+  // 而假池的队列行租约是写死的历史时刻（必然过期）⇒ 先前那版无论 token 有没有被清都会得到
+  // `lease_lost / reason='expired'` = **恒真**。这里把租约维度固定成活的（补偿之后手动推回未来），
+  // 于是 token 成为唯一变量：被清 ⇒ 落在 token 不符那一支（`reason` 由 `q.status='cancelled'` 决定，
+  // 见 internal.js:1659-1661 的三分支）；没被清 ⇒ 走到续租 ⇒ `renewed`。
   const pool = basePool({
     runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
     parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
@@ -1220,7 +1226,12 @@ test('N21 token 由 run_queue 裁定：补偿清空 claim_token ⇒ 先前发出
   await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
   const handedOut = pool.lastDequeuedToken;
   assert.ok(handedOut, '夹具前提：补偿清掉的是一个非空 token（那正是并发重放会拿到的值）');
-  assert.equal(pool.insertedQueue[0].claim_token, null);
+  // ⚠ 这里**不**再断言 `insertedQueue[0].claim_token === null`（那一列由 N18 钉死）：在这儿重复一遍
+  //   会让「撤掉 claim_token = NULL」先在夹具断言上挂掉，heartbeat 那条真正的 fence 判据永远走不到
+  //   （评审 cp-2612261741 指的就是这个：要红在结论上，不是红在前提上）。
+  // 隔离变量：租约维度固定为「活」。撤掉实现里的 `claim_token = NULL` 时，这一列仍会被出队清掉，
+  // 但那时 token 相符、租约活 ⇒ 结果必须是 `renewed`（红得其所），不是 `expired`。
+  pool.insertedQueue[0].lease_until = new Date(Date.now() + 90_000);
 
   const hb = await heartbeat(pool, {
     container: { id: CONTAINER, fde_name: 'fde-1' },
@@ -1229,7 +1240,33 @@ test('N21 token 由 run_queue 裁定：补偿清空 claim_token ⇒ 先前发出
     log: { log() {}, warn() {} },
   });
   assert.equal(hb.runs[0].lease, 'lease_lost',
-    '补偿即撤销：先前发出去的 token 再写必须被 fence（撤掉补偿里的 claim_token = NULL 这条就红）');
-  assert.ok(['reclaimed', 'terminal', 'released', 'expired'].includes(hb.runs[0].reason),
-    `答案要说清 fence 的原因，实际：${JSON.stringify(hb.runs[0])}`);
+    `补偿即撤销：先前发出去的 token 再写必须被 fence（撤掉补偿的 claim_token = NULL 这条会拿到 renewed），实际：${JSON.stringify(hb.runs[0])}`);
+  assert.notEqual(hb.runs[0].reason, 'expired',
+    `原因不许是租约过期（那说明夹具的租约根本没固定住，判据会恒真），实际：${JSON.stringify(hb.runs[0])}`);
+  assert.equal(hb.runs[0].reason, 'terminal',
+    'token 不符那一支的 reason 由队列行状态推出（补偿置 cancelled ⇒ terminal），钉死它才能证明走的是 token 维度');
+});
+
+test('N22 对照前提（防恒真）：同夹具但不触发补偿 ⇒ 同一 token 走 heartbeat 必须是 renewed', async () => {
+  // 这条存在的唯一理由：证明 N21 里的 `lease_lost` **只能**来自补偿清 token —— 同一个假池、同一份
+  // 活的租约、同一个由实现发出的 token，不做补偿就续得上。少了它，N21 的 lease_lost 可能是夹具白给的。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+  });
+  const first = await callTask(pool);
+  const queue = pool.insertedQueue[0];
+  assert.equal(queue.claim_token, first.claim_token, '夹具前提：响应里回的就是队列行上那个 token');
+  queue.lease_until = new Date(Date.now() + 90_000);
+  queue.status = 'claimed';
+
+  const hb = await heartbeat(pool, {
+    container: { id: CONTAINER, fde_name: 'fde-1' },
+    user: { id: USER },
+    body: { runs: [{ run_id: pool.insertedRuns[0].id, status: 'running', worker_pid: 1, claim_token: first.claim_token }] },
+    log: { log() {}, warn() {} },
+  });
+  assert.equal(hb.runs[0].lease, 'renewed',
+    `token 与租约都有效时必须续得上（否则 N21 的 lease_lost 是夹具白给的），实际：${JSON.stringify(hb.runs[0])}`);
+  assert.ok(new Date(pool.insertedQueue[0].lease_until).getTime() > Date.now() + 60_000,
+    '续租真的写到了队列行上（推到 90s 后）');
 });
