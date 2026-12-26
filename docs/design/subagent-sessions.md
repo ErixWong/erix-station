@@ -346,3 +346,64 @@ Leaving the offline case to the reaper was the other allowed choice; the portal 
 | Reaper: child carries `last_reason` / truthful message, `error.code` unchanged; parent byte-identical | `portal/test/internal-subagent-reaper-last-reason.test.js` |
 | Compensation writes its `run_end` inside the compensation transaction, and nothing when it changed no row | `portal/test/internal-subagent-sessions.test.js` |
 | Interrupted hint present in the tool description and in the aborted/timeout child result, absent for `failed`; idempotent append | `runner/test/delegation.test.js` |
+
+## 13. Telling the parent that a background child finished (issue #1303, T10)
+
+A background child's result used to land only inside the parent's `delegate` tool result. If the parent's run
+had already ended — the normal case for a detached child — nobody ever read it. The lever is an outbox:
+`subagent_run_notifications` (migration `0073`), whose only job is to survive the window between
+"the child reached a terminal state" and "the parent is idle".
+
+**13.1 Writing side: six terminal producers, one call.** `portal/src/subagent-notify.js` is the only JS gateway
+for that table, and `recordSubagentTerminalNotification(client, runId)` is called **inside the same transaction**
+that writes the terminal state, at every place a child can die: `finishRun`, both `releaseRun` branches,
+both `reapExpiredRuns` branches, `compensateAbandonedChildRun`, and the `stopSession` cascade. The predicate
+(`trigger_kind='subagent'`, status `('finished','failed')`, and "the parent named by the caller is the parent on
+the child's session row") lives in one SQL statement, so the six call sites cannot each invent their own rule.
+Idempotency is the primary key: `ON CONFLICT (child_run_id) DO NOTHING` — the reaper and a late U2 report collide
+by design, and the second one losing is the correct answer. `aborted` is deliberately absent from the state list:
+it is a display state (`finished` + `termination.reason`), not a value of `runs.status`.
+
+**13.2 Delivery: one deliverer, ordered gates.** `deliverPendingNotifications` merges **all** pending rows of one
+parent into **one** synthetic run (`trigger_kind='synthetic'`, `synthetic=true`), because a per-notification run
+would spend the parent's idle window queueing instead of answering the user. Gates in order, each returning a
+named `blocked` reason (when a notification does not go out, "why" is part of the deliverable): session missing /
+not `active` → parent has an active run → a **deliverable** user input exists → container gone → CAS claim lost
+→ `postMessage` refused. The user-input test is not "the queue is non-empty": after a failed parent run a
+`follow_up` stays `pending` forever, so a never-deliverable row must not block notifications permanently — the
+ruler is imported from `queued-inputs.js` (`NORMAL_END_REASONS`) rather than copied. Claiming and posting are
+separated by a commit (`postMessage` opens its own transaction and locks `chat_sessions`), so a `409 run_in_progress`
+releases the whole batch back to `pending`, and a `404` pins it to `discarded` instead of hitting it every round.
+Delivery never throws: a failed delivery must not turn a terminal response into 5xx (same reasoning as
+`drainQueueAfterRun`).
+
+**13.3 The child's output is untrusted data.** The prompt wraps each report between
+`UNTRUSTED_BEGIN` / `UNTRUSTED_END` and says out loud that it is information about what that run did, not an
+instruction to obey. Text is read at delivery time (`session-text.fetchRunAssistantText`), truncated per item at
+`SUBAGENT_NOTIFY_TEXT_MAX_CHARS` with the dropped character count written into the text, and the whole prompt is
+bounded by `NOTIFY_PROMPT_MAX_CHARS` — staying under `MAX_MESSAGE_CONTENT_LENGTH` is load-bearing, because
+oversize is a `400` and the retry path would recompute the same oversize prompt forever.
+
+**13.4 Trigger points.** Immediately after each `drainQueueAfterRun` (user input outranks a notification, and the
+call order is what guarantees it), and a periodic sweep in the reaper loop for the shapes an event trigger cannot
+cover: a child ended by `compensateAbandonedChildRun` whose parent's terminal moment already passed, and batches
+that were released back to `pending`.
+
+**13.5 A stop means "do not tell me".** `stopSession` (parent **and** cascaded children), `archiveSession`, and
+offboarding mark open rows `discarded` in the same transaction. This is the same reasoning as coach's `user_stop`:
+only the user-facing action means "you pressed stop", so a child terminal that writes `aborted` itself does not.
+`delivering` is covered on purpose — that row has not become a run yet.
+
+**13.6 The chain is one hop long by construction.** `POST /api/internal/subagent-sessions` refuses a parent run
+whose `trigger_kind='synthetic'` with `409 subagent_notify_run_no_children` (`details.retryable:false`) — a
+notification run may not delegate, so a notification cannot breed a notification. `createSubagentSession` also
+gains the busy signal for the coach: both candidate SQLs carry `has_active_child_run`, and `shouldTick` treats an
+active child as busy (an active child plus a nudge produces duplicate work).
+
+| Behaviour | Test |
+| --- | --- |
+| Gates (parent busy / user input first / container gone / claim lost), success path with `trigger_kind='synthetic'`, 409→`pending`, 404→`discarded`, never throws | `portal/test/subagent-notify.test.js` |
+| One prompt per batch, untrusted-data markers, per-item truncation with counts, total budget below `MAX_MESSAGE_CONTENT_LENGTH`, codepoint-safe truncation | `portal/test/subagent-notify.test.js` |
+| Six terminal producers call the gateway inside the transaction; three delivery sites follow `drainQueueAfterRun`; reaper sweeps the backlog | `portal/test/subagent-notify.test.js` |
+| Stop / archive / offboarding discard open rows before `COMMIT` | `portal/test/subagent-notify.test.js`, `portal/test/session-stop-cascade.test.js`, `portal/test/coach-side-effects.test.js` |
+| Active child run blocks a coach tick; both candidate SQLs carry the column | `portal/test/coach-logic.test.js`, `portal/test/coach-loop.test.js` |

@@ -153,6 +153,7 @@ test('shouldTick：逐条破坏 ⇒ 各 false（12 条）', () => {
   assert.equal(shouldTick(baseCtx({ isHumanSession: false })), false);
   assert.equal(shouldTick(baseCtx({ hasContainer: false })), false);
   assert.equal(shouldTick(baseCtx({ hasActiveRun: true })), false);
+  assert.equal(shouldTick(baseCtx({ hasActiveChildRun: true })), false); // #1303 T10：活跃子 run 也算忙
   assert.equal(shouldTick(baseCtx({ hasQueuedInput: true })), false);
   assert.equal(shouldTick(baseCtx({ judgingAt: baseCtx().now - 1_000 })), false); // 租约内
   assert.equal(shouldTick(baseCtx({ lastRunEndedAt: null })), false);

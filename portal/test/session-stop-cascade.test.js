@@ -262,6 +262,38 @@ class CascadePool {
     }
     if (s.includes('UPDATE session_coach')) return { rows: [], rowCount: 0 };
 
+    // ---- issue #1303 T10：子终态通知 outbox（读子与父 → INSERT 幂等 → 停父丢弃），状态可断言 ----
+    if (s.includes("FROM runs r JOIN chat_sessions s ON s.id = r.session_id")) {
+      const run = this.runs.find((r) => r.id === params[0]);
+      const sess = run ? this.sessions.get(run.session_id) : null;
+      const ok = Boolean(run && sess?.parent_session_id && run.trigger_kind === "subagent"
+        && ["finished", "failed"].includes(run.status));
+      return { rows: ok ? [{
+        child_run_id: run.id, child_session_id: run.session_id,
+        parent_session_id: sess.parent_session_id, parent_run_id: sess.parent_run_id ?? null,
+        status: run.status, termination: run.termination ?? null, error: run.error ?? null,
+      }] : [], rowCount: ok ? 1 : 0 };
+    }
+    if (s.includes("INSERT INTO subagent_run_notifications")) {
+      this.notifications ??= [];
+      if (this.notifications.some((n) => n.child_run_id === params[0])) return { rows: [], rowCount: 0 };
+      const child = this.sessions.get(params[1]);
+      if (!child || child.parent_session_id !== params[2]) return { rows: [], rowCount: 0 };
+      this.notifications.push({
+        child_run_id: params[0], child_session_id: params[1], parent_session_id: params[2],
+        parent_run_id: params[3], outcome: JSON.parse(params[4]), status: "pending",
+      });
+      return { rows: [{ child_run_id: params[0] }], rowCount: 1 };
+    }
+    if (s.includes("UPDATE subagent_run_notifications")) {
+      this.notifications ??= [];
+      const ids = new Set(params[0]);
+      const hit = this.notifications.filter((n) => ids.has(n.parent_session_id)
+        && (n.status === "pending" || n.status === "delivering"));
+      for (const n of hit) n.status = "discarded";
+      return { rows: hit.map((n) => ({ child_run_id: n.child_run_id })), rowCount: hit.length };
+    }
+
     throw new Error(`CascadePool：未预期的 SQL\n${sql}`);
   }
 

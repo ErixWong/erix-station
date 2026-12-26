@@ -14,6 +14,9 @@ import { userSpaceDir } from '../shared/user-space-dir.js';
 import { disableGiteaAccount } from './git-mint.js';
 import { readWorkspaceRetentionDays, readOffboardingIdleBackoffMaxMs } from './runtime-settings.js';
 import { attachLoopWatch, idleDelayMs, sleepCancellable } from './loop-timing.js';
+// issue #1303 T10：下线 ⇒ 这个用户名下会话的后台子待投通知全部作废（与上面的 runs → `cancelling` 同一意图：
+// 人都走了，不给他起新的 synthetic run）。表的 SQL 全部在 `subagent-notify.js`，本文件只调。
+import { discardPendingNotificationsForUserSessions } from './subagent-notify.js';
 
 const STEPS = [
   'disable-user',
@@ -233,6 +236,10 @@ async function disableUser(pool, fdeId) {
         AND r.status IN ('queued', 'running', 'cancelling')`,
     [fdeId],
   );
+  // issue #1303 T10：同一意图的另一半——待投的后台子通知全部作废（用户已下线，没人读它们的回答）。
+  // 它必须与上面的 `cancelling` 同在一处：只停 run 而不清通知，reaper 周期扫会把子收敛成终态后
+  // 给一个已拆掉容器的会话反复试投（每次都被容器闸拒，没人知道）。
+  await discardPendingNotificationsForUserSessions(pool, fdeId);
 }
 
 async function stopContainer(pool, row, docker, log) {
