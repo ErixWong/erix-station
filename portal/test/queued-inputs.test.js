@@ -573,3 +573,29 @@ test('#805 出队：claimed_by_other 与会话已归档 ⇒ **不投也不发帧
   assert.equal(outA, null, '归档会话不参与自动投递（口径不动）');
   assert.equal(a.notifies.length, 0, '没有收件人 ⇒ 一帧都不推');
 });
+
+// —— issue #1299 T1：子会话（kind='subagent'）只读，enqueueQueuedInput 一律 409 session_read_only ——
+// 放在活跃 run 判定之前 ⇒ 入队路与直发路一并被拒；既不写 queued_inputs，也不动子的 cancel_requested_at。
+test('#1299 T1 enqueue 子会话 ⇒ 409 session_read_only（入队/直发两路），不落行不打 cancel 时间戳', async () => {
+  const sess = (kind) => ({ id: SID, user_id: 'u1', status: 'active', cwd: '/w', title: null, project_id: null, last_seq: 0, kind });
+  for (const kind of ['steer', 'follow_up']) {
+    // 入队路：有活跃 run。
+    const w = world({ session: sess('subagent') });
+    await assert.rejects(
+      withFakePostMessage(w, (deps) => enqueueQueuedInput(w.pool, { userId: 'u1', sessionId: SID, kind, content: 'x', attachments: [], deps })),
+      (e) => e.code === 'session_read_only' && e.httpStatus === 409 && typeof e.en === 'string' && e.en.length > 0,
+      `子会话 ${kind} 入队必须 409 session_read_only`,
+    );
+    assert.equal(w.queued.length, 0, '子会话不得写 queued_inputs');
+    assert.equal(w.cancelFlagged, undefined, 'steer 不得动子的 cancel_requested_at');
+    assert.equal(w.postCalls.length, 0, '入队路不得触发 postMessage');
+  }
+  // 直发路：无活跃 run（!activeRunId 转 postMessage）——同样在 run 判定之前被拒，不会调到 postMessage。
+  const wd = world({ session: sess('subagent'), activeRun: null });
+  await assert.rejects(
+    withFakePostMessage(wd, (deps) => enqueueQueuedInput(wd.pool, { userId: 'u1', sessionId: SID, kind: 'follow_up', content: 'x', attachments: [], deps })),
+    (e) => e.code === 'session_read_only' && e.httpStatus === 409,
+    '子会话直发路也必须 409 session_read_only',
+  );
+  assert.equal(wd.postCalls.length, 0, '直发路在会话只读判定处就被挡，不得调 postMessage');
+});

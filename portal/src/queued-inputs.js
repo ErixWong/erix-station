@@ -98,6 +98,13 @@ export async function enqueueQueuedInput(pool, {
     await client.query('BEGIN');
     const s = await fetchSession(client, sessionId, userId, { forUpdate: true });
 
+    // issue #1299（子会话只读）：同 `sessions.js#postMessage`——子会话不接受用户输入。放在活跃 run
+    // 判定之前 ⇒ 入队路（下面的 INSERT / steer 打 cancel_requested_at）与直发路（!activeRunId 转
+    // postMessage）一并被拒：既不写 queued_inputs，也不动子的 cancel_requested_at。事务里此时只锁了会话行。
+    if (s.kind === 'subagent') {
+      throw new SessionError('session_read_only', '子会话为只读，不接受用户输入', { httpStatus: 409, en: 'subagent sessions are read-only and do not accept user input' });
+    }
+
     const active = await client.query(
       `SELECT r.id, r.status FROM runs r
         WHERE r.session_id = $1 AND r.status IN ${ACTIVE_RUN_STATES}
