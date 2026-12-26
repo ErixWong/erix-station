@@ -137,7 +137,7 @@ export function assertBindings(sql, params) {
   const up = sql.toUpperCase();
   const setStart = up.indexOf(' SET ');
   const setClause = setStart < 0 ? '' : sql.slice(setStart, up.indexOf(' WHERE ', setStart) < 0 ? sql.length : up.indexOf(' WHERE ', setStart));
-  for (const m of sql.matchAll(/\$(\d+)::(?:int|bigint|numeric|uuid|timestamptz)\b/g)) {
+  for (const m of sql.matchAll(/\$(\d+)::(int|bigint|numeric|uuid|timestamptz)\b/g)) {
     const ref = '$' + m[1];
     const bare = new RegExp(`=\\s*\\${ref}\\s*(?:,|$|\\n)`, 'i');
     assert.ok(!bare.test(setClause), `${ref} 被当整数用（::${m[2]}）又被原样写进 SET 子句 ⇒ 真库 invalid input syntax: ${one.slice(0, 140)}`);
@@ -433,6 +433,9 @@ test('丢弃覆盖 pending 与 delivering 两态（用户叫停时那一行可�
   assert.deepEqual(ids, [P, C1], '丢弃要回报被作废的 child_run_id（日志与测试都靠它）');
   const q = calls.find((c) => c.sql.includes('UPDATE subagent_run_notifications'));
   assert.ok(/status IN \('pending', 'delivering'\)/.test(q.sql.replace(/\s+/g, ' ')), q.sql);
+  const flat = q.sql.replace(/\s+/g, ' ');
+  assert.ok(flat.includes('delivery_batch_id = NULL, delivery_key = NULL, delivery_prompt = NULL'),
+    'discarded 必须清掉投递批次三列（否则残留批次键/正文）: ' + flat);
   assert.deepEqual(q.params, [[P, C1]]);
   assert.deepEqual(await discardPendingNotifications(pool, []), []);   // 空集合不发 SQL
 });

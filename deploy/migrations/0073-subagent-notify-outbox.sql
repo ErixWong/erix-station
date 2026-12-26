@@ -86,7 +86,8 @@ CREATE INDEX IF NOT EXISTS subagent_run_notifications_pending_idx
   WHERE status IN ('pending', 'delivering');
 
 -- 周期扫的「最旧优先」要跨父会话按 created_at 取前 N（评审三轮 MEDIUM-6）：上面那条索引以父开头，
---   跨父聚合只能逐父扫；这一条以 created_at 开头，让「哪些父最久没投」这类查询走索引拿有序行。
+--   跨父聚合只能逐父扫；这一条以 created_at 开头，让「哪些父最久没投」这类查询的谓词走索引扫描；
+--   注意 `GROUP BY parent_session_id ORDER BY MIN(created_at)` 仍是先聚合再排序，索引不交出这个序。
 --   谓词与投递侧同一条（pending + 过期 delivering 都要装得下，理由同上）。
 CREATE INDEX IF NOT EXISTS subagent_run_notifications_open_created_idx
   ON subagent_run_notifications (created_at)

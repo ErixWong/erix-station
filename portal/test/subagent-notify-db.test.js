@@ -255,8 +255,8 @@ test('真库：候选 SQL 按「容器现在能被领走」筛；停父丢弃后
         `INSERT INTO runs (id, session_id, status, trigger_kind, background)
          VALUES (gen_random_uuid(), $1, 'finished', 'subagent', true) RETURNING id`, [s])).rows[0].id;
       await pool.query(
-        `INSERT INTO messages (session_id, seq, role, content) VALUES ($1, 1, 'assistant', $2)`,
-        [s, 'UNTRUSTED ' + 'x'.repeat(4000)]);
+        `INSERT INTO messages (session_id, run_id, seq, role, content) VALUES ($1, $2, 1, 'assistant', $3)`,
+        [s, r, 'UNTRUSTED ' + 'x'.repeat(4000)]);
       ids.push(r);
     }
     for (const r of ids) await recordSubagentTerminalNotification(pool, r);

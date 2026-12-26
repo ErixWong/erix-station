@@ -3192,7 +3192,7 @@ async function compensateAbandonedChildRun(pool, { runId, status, log }) {
         RETURNING id, session_id, status AS status_after /* #1302 compensation terminal */`,
       [runId, JSON.stringify(terminalError)],
     );
-    // issue #1303 T10：**第六处子终态产出点**（补偿把子直接收进终态）⇒ 同一事务落一条通知。
+    // issue #1303 T10：**第六处子终态产出点**（internal.js 六处 + sessions.js 级联一处 = 全局七处；这里是把子直接收进终态）⇒ 同一事务落一条通知。
     // 不靠即时投递：这一刻父的终态早已发生（父会话不会再产生终态事件），所以这条靠 reaper 环的
     // 周期扫（`listPendingParentSessions`）把出去——那也是这个扫存在的理由。
     await recordSubagentTerminalNotification(client, runId);

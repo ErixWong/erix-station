@@ -1818,10 +1818,10 @@ async function stopSessionOnce(pool, { userId, sessionId, notify }) {
         );
         if (!runEndsBySession.has(row.session_id)) runEndsBySession.set(row.session_id, []);
         runEndsBySession.get(row.session_id).push({ run_id: runId, seq, payload });
-        // issue #1303 T10：级联也是一处**子 run 终态产出点** ⇒ 同一事务落一条通知（口径与其他五处一致，
+        // issue #1303 T10：级联也是一处**子 run 终态产出点** ⇒ 同一事务落一条通知（口径与其他六处一致，
         // 由 `recordSubagentTerminalNotification` 自己判「是不是子、有没有父、是不是终态」）。
         // 下面收口处会把这些通知连同父的一起置 `discarded`（用户叫停了）⇒ 净效果是零新 run，
-        // 但「子进终态就写一行」这条不变式在六处都是真的（不靠「这一处忘了写」维持）。
+        // 但「子进终态就写一行」这条不变式在七处都是真的（不靠「这一处忘了写」维持）。
         await recordSubagentTerminalNotification(client, runId);
         cascaded.push({ id: runId, session_id: row.session_id, status: 'finished' });
       }

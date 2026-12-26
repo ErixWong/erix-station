@@ -371,7 +371,8 @@ export async function discardPendingNotificationsForUserSessions(client, userId)
 export async function listPendingParentSessions(pool, limit = 20) {
   // 评审二轮 MEDIUM-6：原先 `SELECT DISTINCT … LIMIT` 有两个饿死源——① 没有 ORDER BY，PG 给的顺序
   // 不保证稳定，一批「容器不在」的会话可以每拍都占满 LIMIT，后面的会话永远轮不到；② 候选集不看容器。
-  // 所以：按**最旧的待投**优先（积压最久的先走，走 `subagent_run_notifications_open_created_idx`），
+  // 所以：按**最旧的待投**优先（积压最久的先走；`GROUP BY parent_session_id ORDER BY MIN(created_at)` 是先聚合再排序，
+  // `subagent_run_notifications_open_created_idx` 只服务谓词/扫描范围，不交出这个序），
   // 并把「此刻没有可用容器」的会话排除在候选之外——容器判据用 `CONTAINER_READY_PREDICATE`（与投递侧
   // 同一条常量），**不是**队列那条宽口径：`stopped` / `exited` / 还在 `creating` / 无 runner token 的容器
   // 会被选进候选却每次都投不出去，于是每拍占满 `LIMIT` 的名额，把真正能投的会话饿死。
