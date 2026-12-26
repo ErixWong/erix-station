@@ -290,6 +290,19 @@ export function createStationDelegation(o = {}) {
   /** 子的 usage 累加器（`takeChildUsage()` 取走并清零；worker 把它并进 `RUN_FINISHED.usage`）。 */
   let childUsage = { input_tokens: 0, output_tokens: 0 };
   const childToolNames = new Set(childTools.map((t) => t?.name).filter((n) => typeof n === 'string'));
+  /**
+   * issue #1299：子的执行口包一层名字闸门。引擎的 `executeTool` 按名字路由、**不校验声明集**
+   * （`runner/worker.js` 的 delegate/notes/skills 分支都按 `options.name` 分流）⇒ 子模型若吐
+   * `delegate` 会递归派生子、吐 `note_*` 会写父子共用的那批笔记。这里只放行 `childToolNames`
+   * （文件工具 + shell），其余抛错（引擎把抛错 catch 成工具错误）。**父自己的 `executeTool` 不动**。
+   */
+  const childExecuteTool = async (options) => {
+    const name = options?.name;
+    if (!childToolNames.has(name)) {
+      throw new Error(`子 run 越界工具：${String(name)}（子的工具面只有文件工具与 shell）`);
+    }
+    return executeTool(options);
+  };
 
   const notifyLiveness = createLivenessThrottle({
     intervalMs: livenessIntervalMs,
@@ -428,7 +441,7 @@ export function createStationDelegation(o = {}) {
       const result = await runLoop({
         provider,
         tools: childTools,
-        executeTool,
+        executeTool: childExecuteTool,
         store,
         ...(signal ? { signal } : {}),
         config: {
@@ -569,15 +582,46 @@ export function createStationDelegation(o = {}) {
     notifyParent: (text) => logger('warn', 'delegate child finished', { parentRunId, notification: text }),
   });
 
+  // issue #1299：给模型的工具定义去掉 `background`（前台是站内唯一路径，后台投递链路未接）；
+  // 克隆后删属性，绝不改引擎对象。
+  const modelFacingDefinition = {
+    ...tool.definitions[0],
+    inputSchema: {
+      ...tool.definitions[0].inputSchema,
+      properties: (() => {
+        const props = { ...tool.definitions[0].inputSchema.properties };
+        delete props.background;
+        return props;
+      })(),
+    },
+  };
+  /** #1299 站内 `delegate` 收口的工具错误返回（形状与引擎自己的 capacity_full/invalid_input 同族：`{ok:false,reason,error}`）。 */
+  const childOptionRejected = (reason, error) => ({ ok: false, reason, error });
+
   return {
-    definition: tool.definitions[0],
+    definition: modelFacingDefinition,
     /** 名字集合（判据 8 用；子的工具面里不该有 delegate / note_* / skills）。 */
     childToolNames,
     rosterDir,
     leaseDir,
     transcriptsDir,
     transcriptPathFor,
-    execute: (input, context) => tool.executeTool('delegate', input, context ?? {}),
+    /**
+     * 站内 `delegate` 的收口包装（#1299）。两种入参在**调 executeTool 之前**直接拒，不产生子 run 行：
+     * · `background===true`：后台子 run 的投递/唤醒链路在站内还没接通（父靠 action=result 自取）
+     *   ⇒ 上游 erix-agent#1221 修好前一律拒。
+     * · `model` 非空：0.39.2 的 `runChild` 请求里没有 model 字段，传了会被静默忽略 ⇒ 响亮拒绝
+     *   （schema 里的 model 参数待上游去掉）。
+     */
+    execute: (input, context) => {
+      if (input?.background === true) {
+        return childOptionRejected('background_not_supported', 'delegate background=true 当前不支持：后台子 run 的投递链路尚未接通');
+      }
+      if (typeof input?.model === 'string' && input.model !== '') {
+        return childOptionRejected('child_model_not_supported', `delegate 暂不支持指定子模型（收到 model=${JSON.stringify(input.model)}）`);
+      }
+      return tool.executeTool('delegate', input, context ?? {});
+    },
     /** 取走并清零子的 usage（worker 在 `RUN_FINISHED` 之前调一次）。 */
     takeChildUsage() {
       const taken = childUsage;

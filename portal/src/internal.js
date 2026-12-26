@@ -2986,11 +2986,20 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
   // 继承源：子的 user_id / project_id / cwd 逐字取自父会话（子的文件、笔记作用域、工作目录本来就是父那套，
   // `cwdFor` 一直这么解析 ⇒ 继承 cwd 是对现实的描述，也让会话视图自己的 cwd 校验在子会话上仍有意义）。
   const parentSession = await pool.query(
-    `SELECT id, user_id, project_id, cwd FROM chat_sessions WHERE id = $1`,
+    `SELECT id, user_id, project_id, cwd, kind FROM chat_sessions WHERE id = $1`,
     [parentSessionId],
   );
   const ps = parentSession.rows?.[0];
   if (!ps) throw new InternalError(404, 'session_not_found', 'session not found');
+  // issue #1299：深度 1——子会话（kind≠'main'）不能再当父。子的工具越界之外的另一条入口是
+  // 「拿一个子会话 id 当 parent_session_id」再派生：这里在继承源读到时一并判 kind，非 main 一律拒，
+  // 避免造出「子的子」这条 P1 不支持的谱系（在开事务、写任何行之前拒绝）。
+  if (ps.kind !== 'main') {
+    throw new InternalError(409, 'subagent_session_conflict', '子会话不能再当父（深度 1）', {
+      details: { parent_session_id: parentSessionId, kind: ps.kind ?? null },
+      en: 'a subagent session cannot itself be a parent (depth is capped at 1)',
+    });
+  }
 
   const client = await pool.connect();
   // `committed` 不是装饰：已提交的连接上再 ROLLBACK，Postgres 会回一条「there is no transaction in
