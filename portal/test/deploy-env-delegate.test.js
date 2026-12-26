@@ -5110,6 +5110,11 @@ test('#579-全量闸：11 键全接齐且例外表恰好剩约定 17 条（A 族
     // 有界读上限）。本站**从不注入**它（`docs/design/runner-integration.md` §5「本站不注入」）⇒ 三腿一条都不补，
     // 理由写在 `deploy/env-legs-exceptions.json` 的同名条里；真要投，先改 §5 口径再同批补三腿。
     'ERIX_FILE_READ_MAX_BYTES',
+    // issue #1301（M1）：agentd 侧前台子 run 并发闸 `CFG.childCapacity` 的旋钮。读形
+    // `Number(process.env.ERIX_AGENTD_CHILD_CAPACITY || process.env.ERIX_DELEGATE_MAX || 2)`，缺省回落已在三腿上的
+    // `ERIX_DELEGATE_MAX` ⇒ 容器不注入它也能拿到合法值；M1 不接三腿（接一条腿 = 投进 runtime_settings 面、多一条会漂的
+    // 配置面），登记理由见 `deploy/env-legs-exceptions.json` 同名条。真要接，与 `ERIX_DELEGATE_MAX` 同批接并删本条与本行。
+    'ERIX_AGENTD_CHILD_CAPACITY',
   ];
   assert.deepEqual(entries.map((e) => e.key).sort(), [...expected].sort(),
     '例外表只减不增：接了哪根腿就删哪条并同步本断言；新缺口要登记带理由，不许默默加行');

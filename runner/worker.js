@@ -692,10 +692,6 @@ async function startRun(msg) {
   runStart = msg;
   runId = msg.run_id;
   attempt = Number(msg.attempt ?? 1);
-  // issue #1301（M1）：子 run 现在是一个**独立的 worker 进程**，agentd 用子 ticket 起它。
-  // `RUN_START.session_kind === 'subagent'` 是子 profile 的唯一开关（声明层去 delegate/note_*/skills/
-  // MCP/recall、关 reflection 与 judge、子系统提示词；deadline 由 agentd 计时）。
-  isSubagent = msg.session_kind === 'subagent';
   // issue #243：终局形态识别的特征集，**每 run 解析一次**（同一个 worker 进程会被复用给下一个 run，
   // 所以既不读全局缓存也不许在模块顶层解析一次就完事）。非法条目**不许静默**：`warnings[]` 里
   // 每一条都点名「是哪个值 + 为什么」，这里逐条落 `warn` LOG（本模块自己不打日志：纯函数零 IO）。
@@ -708,6 +704,11 @@ async function startRun(msg) {
   // #370：每个 run 自己一份标记。⚠ 必须在 `startRun` 里复位——同一个 worker 进程会被 agentd
   // 复用给下一个 run（`RUN_START` 再次进来），漏复位就等于「上个 run 的转向把下个 run 也停了」。
   steerArmed = false;
+  // issue #1301（M1）：子 run 现在是一个**独立的 worker 进程**，agentd 用子 ticket 起它。
+  // `RUN_START.session_kind === 'subagent'` 是子 profile 的唯一开关（声明层去 delegate/note_*/skills/
+  // MCP/recall、关 reflection 与 judge、子系统提示词；deadline 由 agentd 计时）。⚠ 本行必须留在
+  // `steerArmed = false` 之后：#370 的接线锁对 `startRun` 前 900 字定长切片断言两个标记复位，往上插行会把它们挤出窗。
+  isSubagent = msg.session_kind === 'subagent';
 
   const { task, cwd } = msg;
   const modelConfigPath = msg.config?.model_config_path || '/home/erix/.erix/config.json';

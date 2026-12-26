@@ -97,13 +97,18 @@
       "key": "ERIX_FILE_READ_MAX_BYTES",
       "where": "runner/lib/vendor/erix-file-tools-0.34.0.js 读侧（收编件自带的旋钮；本站不注入）",
       "reason": "**vendored 件自带、本站不投**：这个 knob 属于上游 `createFileTools` 的 `readFile` 有界读上限（默认 262144 字节）。本站自 0.35.0 起收编 v0.34.0 的实现（`runner/lib/vendor/erix-file-tools-0.34.0.js`，工单 261204-02 / S2；原因与纪律见 `docs/design/runner-integration.md` §1.4），于是上游那行 `process.env.ERIX_FILE_READ_MAX_BYTES` 随文件进了扫描面。但**本站从不下发这个 env**（`docs/design/runner-integration.md` §5 的口径：「本站不注入」，限额就是上游默认值）⇒ 三腿（compose / provisioner / proxy ENV_KEY_ALLOW）一条都不该补：补了等于把一个「谁都没打算调」的旋钮投进容器，反而多一条会漂的配置面。真要调，先改 §5 的口径并同批补三腿。"
+    },
+    {
+      "key": "ERIX_AGENTD_CHILD_CAPACITY",
+      "where": "runner/agentd.js 读侧（agentd 自己的子 run 容量闸；行号由闸按 key 现算）",
+      "reason": "**issue #1301 M1 新增、agentd 进程内部旋钮、本站不接宿主→容器三腿链**：它是 agentd 侧「前台子 run 并发上限」的准入闸（`CFG.childCapacity`），读形是 `Number(process.env.ERIX_AGENTD_CHILD_CAPACITY || process.env.ERIX_DELEGATE_MAX || 2)`。它不是独立可投旋钮——缺省值回落到已在三腿上的 `ERIX_DELEGATE_MAX`，所以容器里 agentd 即使没被注入这个 key 也拿到合法值。M1 把它做成「随镜像默认、运维真要改它要重建镜像」的内部闸（前台子串行，2 足够），不接 compose/provisioner/fde-proxy 三腿：接一条腿（尤其给 provisioner 加一条 `buildContainerConfig` Env）等于把它投进 runtime_settings 面、多一条会漂的配置面，而 M1 没有管理台改它的诉求。真要接三腿，与 `ERIX_DELEGATE_MAX` 同批接并删掉本条。"
     }
   ],
   "unsupported": [
     {
-      "at": "runner/worker.js:1258",
+      "at": "runner/worker.js:1303",
       "read": "process.env[name]",
-      "reason": "**读形认得、名字解析不出**的动态下标：登记行本身在越界告警里回读原值；`name` 来自紧邻的字面量对数组（那两行字面量对在 `runner/worker.js:1252-1253`；`name` 由紧邻上一行的 for-of 解构绑定）（`ERIX_DELEGATE_MAX` / `ERIX_DELEGATE_CHILD_TIMEOUT_MS`，那两行本身是字面量读形、已被枚举覆盖，这里只是越界告警时回读原值）。扫描器**故意**不解析 for-of 解构配对数组（再写一条形状规则去迎合现存代码 = 判据围着样本转），所以这一处必须留登记 ⇒ 「扫不干净」是花钱的，不是静默的。坐标漂移时判据红，重跑一次更新即可。"
+      "reason": "**读形认得、名字解析不出**的动态下标：登记行本身在越界告警里回读原值；`name` 来自紧邻的字面量对数组（那两行字面量对在 `runner/worker.js:1297-1298`；`name` 由紧邻上一行的 for-of 解构绑定）（`ERIX_DELEGATE_MAX` / `ERIX_DELEGATE_CHILD_TIMEOUT_MS`，那两行本身是字面量读形、已被枚举覆盖，这里只是越界告警时回读原值）。扫描器**故意**不解析 for-of 解构配对数组（再写一条形状规则去迎合现存代码 = 判据围着样本转），所以这一处必须留登记 ⇒ 「扫不干净」是花钱的，不是静默的。坐标漂移时判据红，重跑一次更新即可。"
     }
   ]
 }
