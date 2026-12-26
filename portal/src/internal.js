@@ -2956,6 +2956,78 @@ function requireUuid(value, field) {
  */
 export const SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32;
 
+const PARENT_SPAWNABLE_STATUSES = new Set(['queued', 'running']);
+
+/**
+ * 父 run 现在能不能派生子（取消 fence 的三道防线共用这一条读）。
+ *
+ * ⚠ 这条 SELECT 必须是**单语句**且不带 `FOR UPDATE`/`FOR SHARE`：#1291 定的结论是
+ * reaper / `stopSession` / `finishRun` 三方的行锁序互相矛盾（`provisioner.js:1459`），任何显式行锁
+ * 都会与其中一方成环。它能看到的是**语句自己的快照**：事务内调用看到的是事务快照，
+ * 事务外（`pool`）调用看到的是最新已提交快照——这正是提交后复核能封住最后一刀的机制。
+ */
+async function readParentRunStatus(executor, parentRunId) {
+  const res = await executor.query(`SELECT r.status FROM runs r WHERE r.id = $1`, [parentRunId]);
+  return res.rows?.[0]?.status ?? null;
+}
+
+function isParentSpawnable(status) {
+  return status != null && PARENT_SPAWNABLE_STATUSES.has(status);
+}
+
+/**
+ * 提交后复核发现父已不在可派生态 ⇒ 把刚建出来的那一个子收掉（补偿，#1300 评审复审 cp-2612261713）。
+ *
+ * 口径照 `sessions.js#stopSession` 的「未开始就被取消」那一步：`runs` 直接终态（不经 `cancelling`，
+ * 因为没有 worker 会跑它），`run_queue` 按既有出队写法收掉（清 `claim_token`/`owner_container_id`
+ * /`lease_until`/`claimed_at`）。自己开一个小事务：本端点的上关事务已经 COMMIT 了。
+ * 补偿失败只 warn——子行已提交，reaper 会按 `max_attempts=1` 把它收敛成 `failed`。
+ *
+ * 为什么补偿之后可以安全地报 409：子的 `claim_token` **只存在于这个响应里**，我们抛错就不回
+ * token，拿着不存在 token 的人无法对这个子做任何写者动作。
+ *
+ * @returns {Promise<boolean>} 是否真的改到了行（`false` = 已被别人收掉或补偿失败）
+ */
+async function compensateAbandonedChildRun(pool, { runId, status, log }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const run = await client.query(
+      `UPDATE runs
+          SET status = 'failed',
+              error = $2::jsonb,
+              termination = '{"reason":"aborted","detail":"parent_run_not_active_after_child_commit"}'::jsonb,
+              ended_at = now()
+        WHERE id = $1 AND status = 'running'
+        RETURNING id`,
+      [runId, JSON.stringify({
+        code: 'parent_run_not_active',
+        message: `父 run 在子会话提交后转入 ${status}，子从未被跑起（已补偿为终态）`,
+        retryable: false,
+      })],
+    );
+    await client.query(
+      `UPDATE run_queue
+          SET status = 'cancelled', claim_token = NULL, owner_container_id = NULL,
+              lease_until = NULL, claimed_at = NULL
+        WHERE run_id = $1`,
+      [runId],
+    );
+    await client.query('COMMIT');
+    return run.rows?.length === 1;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch { /* 连接已断：回滚由 Postgres 兜，这里不得盖掉原始错误 */ }
+    // 不抛：补偿失败的真实兜底是 reaper（子队列行 `max_attempts=1`，租约到期即判 failed），
+    // 而调用方要的错误答案（409）不能因为补偿没成功被换成 500。
+    log?.warn?.(`[internal] subagent compensation failed: run=${runId} parent_status=${status}: ${err?.message ?? err}`);
+    return false;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * 子 ticket 组装（issue #1300）：**复用** `assembleTicket`，只在它产物上补两个键。
  *
@@ -3199,12 +3271,14 @@ export async function createSubagentSession(pool, {
       // `stopSession` 改 `cancelling` 时保留租约（`sessions.js:1494-1511`），所以租约还在不等于还能派生。
       // 不补这一刀，取消中的父会一路走进重放/冲突分支（对已存在的子回 200），而调用方拿到的答案
       // 与父的实际状态矛盾。只读、无锁（与上面 `parentGate` 同一口径），错误码与形状也与它一致。
-      const parentNow = await client.query(`SELECT r.status FROM runs r WHERE r.id = $1`, [parentRunId]);
-      const parentNowStatus = parentNow.rows?.[0]?.status;
-      if (parentNowStatus != null && parentNowStatus !== 'queued' && parentNowStatus !== 'running') {
-        throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${parentNowStatus}）`, {
-          details: { parent_run_id: parentRunId, status: parentNowStatus },
-          en: `the parent run is no longer spawnable (status=${parentNowStatus})`,
+      // 防线 2 在重放分支的同位版（评审 cp-2612261654）：谓词为假但租约复核成立 ⇒ 剩下的可能就是
+      // **父 run 状态**（`stopSession` 改 `cancelling` 时保留租约，`sessions.js:1494-1511`）。
+      // 不补这一刀，取消中的父会一路走进重放分支（对已存在的子回 200 + 活 token）。只读、无锁。
+      const replayPreCommitStatus = await readParentRunStatus(client, parentRunId);
+      if (!isParentSpawnable(replayPreCommitStatus)) {
+        throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${replayPreCommitStatus}）`, {
+          details: { parent_run_id: parentRunId, status: replayPreCommitStatus },
+          en: `the parent run is no longer spawnable (status=${replayPreCommitStatus})`,
         });
       }
       // 重入（同一个 child_run_id 再要一次身份）：回读既有那一套，**含同一个 claim_token**。
@@ -3260,6 +3334,16 @@ export async function createSubagentSession(pool, {
       }
       await client.query('COMMIT');
       committed = true;
+      // 防线 3（提交后复核，评审复审 cp-2612261713）：重放不建行，但也不能在父已不可派生时回
+      // 「200 + 活的 claim_token」。这里不补偿：子的存在不是本次提交造成的，它的停止归 #1302
+      // （T6 级联停止）；本端点只负责不再把它当成「可以接着用」的答案交出去。
+      const replayPostCommitStatus = await readParentRunStatus(pool, parentRunId);
+      if (!isParentSpawnable(replayPostCommitStatus)) {
+        throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${replayPostCommitStatus}）`, {
+          details: { parent_run_id: parentRunId, status: replayPostCommitStatus },
+          en: `the parent run is no longer spawnable (status=${replayPostCommitStatus})`,
+        });
+      }
       if (!row) {
         // 会话行在而 run/queue 不在：只有「有人手工删过 run 行」能走到这里。不猜、不补建
         // （补建会让两个 run 共用一个会话，而 `runs_one_active_per_session` 只允许一个活跃 run）。
@@ -3408,9 +3492,35 @@ export async function createSubagentSession(pool, {
        RETURNING id, claim_token, lease_until`,
       [runId, container.id, childClaimToken],
     );
+    // 防线 2（提交前复核，评审复审 cp-2612261713）：语句谓词只覆盖它自己那个快照；从谓词求值到
+    // 本事务 COMMIT 之间 `stopSession` 仍可提交 `cancelling`（保留租约）。READ COMMITTED 下每条语句看
+    // 最新已提交快照 ⇒ 在**同一个事务里**、所有写入做完之后、COMMIT 之前再读一次，就能看见之前
+    // 任何一次取消提交。看到不可派生态则抛 409：下面 `catch` 见 `committed=false` 会 ROLLBACK，什么都不落。
+    const preCommitStatus = await readParentRunStatus(client, parentRunId);
+    if (!isParentSpawnable(preCommitStatus)) {
+      throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${preCommitStatus}）`, {
+        details: { parent_run_id: parentRunId, status: preCommitStatus },
+        en: `the parent run is no longer spawnable (status=${preCommitStatus})`,
+      });
+    }
     await client.query('COMMIT');
     committed = true;
     const issued = queued.rows?.[0];
+    // 防线 3（提交后复核 + 补偿）：上面那道复核到 COMMIT 之间还剩一刀（毫秒级，但非零）。
+    // 事务外重读看到的是**最新已提交**快照；若父已不可派生，立即把这个刚建的子收掉再报 409（否则
+    // 库里留着一个永远不会有人跑的 running 子）。「补偿之后提交的那一次取消」仍是残留，归 T6。
+    const afterCommitStatus = await readParentRunStatus(pool, parentRunId);
+    if (!isParentSpawnable(afterCommitStatus)) {
+      const compensated = await compensateAbandonedChildRun(pool, {
+        runId, status: afterCommitStatus, log,
+      });
+      log?.log?.(`[internal] subagent aborted with parent: session=${childSessionId} run=${runId}`
+        + ` parent=${parentRunId} parent_status=${afterCommitStatus} compensated=${compensated}`);
+      throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${afterCommitStatus}）`, {
+        details: { parent_run_id: parentRunId, status: afterCommitStatus, child_run_id: runId, compensated },
+        en: `the parent run is no longer spawnable (status=${afterCommitStatus})`,
+      });
+    }
     log?.log?.(`[internal] subagent session created: session=${childSessionId} run=${runId} parent_run=${parentRunId} container=${container.id}`);
     const issuedToken = issued?.claim_token ?? childClaimToken;
     const issuedLease = issued?.lease_until ?? null;

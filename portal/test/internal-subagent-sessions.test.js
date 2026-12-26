@@ -24,7 +24,8 @@ const PARENT_CLAIM = 'parent-claim-token';
 /** 最小可用假池：按语句文本分流 + 记录事务语句序列（顺序断言是这里的重点，不是装饰）。 */
 class Pool {
   constructor({ sessions = [], runs = [], leases = [], childSessions = [], childRows = [], parentSessionMissing = false,
-    platformPromptRow, platformPromptThrows, fdeGitHost, parentRunStatus, inputTextReadFails } = {}) {
+    platformPromptRow, platformPromptThrows, fdeGitHost, parentRunStatus, inputTextReadFails,
+    compensationThrows } = {}) {
     this.parentSessionMissing = parentSessionMissing;
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
@@ -62,15 +63,54 @@ class Pool {
       : platformPromptRow;
     this.platformPromptThrows = platformPromptThrows === true;
     this.fdeGitHost = fdeGitHost ?? null;
-    // 评审 cp-2612261654 P1：父 run 状态在**不同语句的快照里可以不同**（`stopSession` 在 gate 之后、
-    // 子会话 INSERT 之前提交 `cancelling` 但仍留租约）。给个按阶段求值的钩子才能演这条交错：
-    // `'gate'`（事务内复核）/ `'insert'`（INSERT 谓词）/ `'recheck'`（0 行分支的补复核）。
-    // 缺省从 `runs` 夹具取（既有用例因此一字不改）。
+    // 评审 cp-2612261654 P1：父 run 状态在**不同语句的快照里可以不同**（`stopSession` 在两句之间
+    // 提交 `cancelling` 但仍留租约）。钩子按阶段求值，阶段集合与实现对齐（不多不少）：
+    //   `'gate'`       —— 事务内那道父 run JOIN 队列行的复核；
+    //   `'insert'`     —— 子会话 INSERT 自己的谓词；
+    //   `'precommit'`  —— 事务内的状态复核（建路径 COMMIT 前、以及 0 行分支那两次）；
+    //   `'postcommit'` —— 事务外（COMMIT 之后）的状态复核，防线 3。
+    // 缺省不设钩子 ⇒ 从 `runs` 夹具取（既有用例因此一字不改）。
     this.parentRunStatus = parentRunStatus;
     // 小项①：让「锚点在但取文读不到」可造（`fetchInputTextByMessageId` 返回 null）。
     this.inputTextReadFails = inputTextReadFails === true;
+    this.compensationThrows = compensationThrows === true;
     this.txLog = [];
     this.sqlLog = [];
+    this.snapshots = [];
+    // 事务内/外是区分「提交前复核」与「提交后复核」的唯一根据（两处发的是**同一条** SELECT），
+    // 所以在事务语句那里跟住它，而不是靠调用点各自报阶段。
+    this.inTx = false;
+  }
+
+  /** 事务开始时的写入面快照（ROLLBACK 要能吐干净）。 */
+  snapshot() {
+    return {
+      runs: this.insertedRuns.length,
+      queue: this.insertedQueue.length,
+      messages: this.insertedMessages.length,
+      transcript: this.transcript.length,
+      childSessions: [...this.childSessions],
+      childRows: [...this.childRows.entries()],
+      lastSeq: this.lastSeq,
+    };
+  }
+
+  restore(snap) {
+    this.insertedRuns.length = snap.runs;
+    this.insertedQueue.length = snap.queue;
+    this.insertedMessages.length = snap.messages;
+    this.transcript.length = snap.transcript;
+    this.childSessions = new Set(snap.childSessions);
+    this.childRows = new Map(snap.childRows);
+    this.lastSeq = snap.lastSeq;
+  }
+
+  /** 夹具给定的父 run 状态（按阶段）；没给 ⇒ `undefined`，由调用点回落到 `runs` 夹具行。 */
+  statusFor(phase) {
+    if (this.parentRunStatus === undefined) return undefined;
+    return typeof this.parentRunStatus === 'function'
+      ? this.parentRunStatus(phase)
+      : this.parentRunStatus;
   }
 
   async query(sql, params = []) {
@@ -111,11 +151,20 @@ class Pool {
           && x.claim_token === params[7]);
         if (!leaseOk) return { rows: [] };
         // ④b 评审 cp-2612261654 P1：谓词里现在多了父 run 状态（与租约同一快照）。
+        // ⚠ 不硬编码「看到 JOIN 就过滤」：可派生集合从 SQL 文本里**解析**，再拿夹具状态求值；
+        //   解析不到就抛（fence 被撤或 SQL 改形都要假池先红，不能默默放行）。
         if (q.includes('JOIN runs r ON r.id = q.run_id')) {
-          const st = typeof this.parentRunStatus === 'function'
-            ? this.parentRunStatus('insert')
-            : this.parentRunStatus ?? this.runs.find((r) => r.id === params[6])?.status ?? 'running';
-          if (st !== 'queued' && st !== 'running') return { rows: [] };
+          if (!/(?:q\.)?lease_until > now\(\)/.test(q)) {
+            throw new Error('子会话 INSERT 谓词里没有租约条件了（SQL 改形？）');
+          }
+          const clause = q.match(/r\.status IN \(([^)]*)\)/);
+          if (!clause) {
+            throw new Error("子会话 INSERT 谓词里没有 r.status IN (…) —— 取消 fence 的语句防线被撤了");
+          }
+          const allowed = clause[1].split(',').map((x) => x.trim().replace(/^\s*'|'\s*$/g, ''));
+          const st = this.statusFor('insert')
+            ?? this.runs.find((r) => r.id === params[6])?.status ?? 'running';
+          if (!allowed.includes(st)) return { rows: [] };
         }
       }
       if (this.childSessions.has(params[0])) return { rows: [] };
@@ -127,15 +176,12 @@ class Pool {
       });
       return { rows: [{ id: params[0] }] };
     }
-    // ④c 0 行分支的父 run 状态复核（评审 cp-2612261654 P1）：与 gate 同一钩子，但阶段不同，
-    // 所以「gate 时 running、谓词/recheck 时 cancelling」这条交错能在假池里真演一遍。
+    // ④c 取消 fence 防线 2/3 的状态复核（同一条 SELECT 在事务内与事务外各发一次）：
+    // 事务内 = 提交前复核（`precommit`），事务外 = 提交后复核（`postcommit`）。
     if (q.includes('SELECT r.status FROM runs r WHERE r.id = $1')) {
       const run = this.runs.find((r) => r.id === params[0]);
       if (!run) return { rows: [] };
-      const st = typeof this.parentRunStatus === 'function'
-        ? this.parentRunStatus('recheck')
-        : this.parentRunStatus ?? run.status ?? 'running';
-      return { rows: [{ status: st }] };
+      return { rows: [{ status: this.statusFor(this.inTx ? 'precommit' : 'postcommit') ?? run.status }] };
     }
     // ⑤ 重入回读：子会话已有 run/queue ⇒ 回同一个 claim_token。
     // issue #1300：这一条现在还要带 run 状态（幂等判据③）、model（进 ticket）与 task 锚点
@@ -181,6 +227,31 @@ class Pool {
       this.insertedQueue.push(row);
       return { rows: [{ id: `queue-of-${params[0]}`, claim_token: params[2], lease_until: row.lease_until }] };
     }
+    // ⑦b 防线 3 的补偿（提交后复核发现父不可派生 ⇒ 收掉刚建的子）：两条 UPDATE 的写法照
+    // `sessions.js#stopSession` 的出队口径，假池把内存行改成同样的样子，用例才能断言「真收掉了」。
+    if (q.includes('UPDATE runs') && q.includes("SET status = 'failed'")
+      && q.includes('parent_run_not_active_after_child_commit')) {
+      if (this.compensationThrows === true) throw new Error('compensation update exploded');
+      const run = this.insertedRuns.find((r) => r.id === params[0] && r.status === 'running');
+      if (!run) return { rows: [], rowCount: 0 };
+      run.status = 'failed';
+      run.error = JSON.parse(params[1]);
+      run.termination = { reason: 'aborted', detail: 'parent_run_not_active_after_child_commit' };
+      run.ended_at = new Date();
+      return { rows: [{ id: run.id }], rowCount: 1 };
+    }
+    if (q.includes('UPDATE run_queue') && q.includes("SET status = 'cancelled'")
+      && q.includes('claim_token = NULL')) {
+      const queue = this.insertedQueue.find((x) => x.run_id === params[0]);
+      if (queue) {
+        queue.status = 'cancelled';
+        queue.claim_token = null;
+        queue.owner_container_id = null;
+        queue.lease_until = null;
+        queue.claimed_at = null;
+      }
+      return { rows: [], rowCount: queue ? 1 : 0 };
+    }
     // ⑧ issue #1300：容量兜底的 advisory lock（按父 run）
     if (q.includes('pg_advisory_xact_lock(hashtext($1))')) return { rows: [{ pg_advisory_xact_lock: null }] };
     // ⑨ issue #1300：事务内的父 run 复核（父 run JOIN 父队列行：owner_container_id / status / review_only）
@@ -190,7 +261,8 @@ class Pool {
       if (!run || !lease) return { rows: [] };
       return {
         rows: [{
-          status: run.status,
+          // 钩子给定时以它为准（否则 'gate' 阶段就是死代码）；没给则照夹具行。
+          status: this.statusFor('gate') ?? run.status,
           owner_container_id: lease.owner_container_id ?? CONTAINER,
           review_only: run.review_only ?? null,
         }],
@@ -319,6 +391,15 @@ class Pool {
           // 同时进 sqlLog：`txLog` 只答「发生过哪些事务语句」，而「校验发生在 BEGIN 之前还是之后」
           // 需要**同一条时间轴**上的顺序（评审 #8 的判据就是这条顺序）。
           self.sqlLog.push(head);
+          self.inTx = head === 'BEGIN';
+          if (head === 'BEGIN') {
+            self.snapshots.push(self.snapshot());
+          } else {
+            const snap = self.snapshots.pop();
+            // ROLLBACK 必须真的把这一事务写过的东西吐掉：否则「失败即零落行」这类断言只是在测假池的
+            // 记性，而不是测实现的回滚（评审复审 cp-2612261713 要的就是这一格）。
+            if (head === 'ROLLBACK' && snap) self.restore(snap);
+          }
           return { rows: [] };
         }
         return self.query(sql, params);
@@ -961,7 +1042,7 @@ test('N14b P1 第二道防线：谓词挡下后（撞主键之外的 0 行），
   const pool = basePool({
     runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
     childSessions: [CHILD_UUID],
-    parentRunStatus: (phase) => (phase === 'recheck' ? 'cancelling' : 'running'),
+    parentRunStatus: (phase) => (phase === 'precommit' ? 'cancelling' : 'running'),
   });
   const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
   assert.equal(err.details.status, 'cancelling');
@@ -987,4 +1068,94 @@ test('N16 幂等①的第三支：有锚点但取文读不到 ⇒ reason=task_un
     '投影读不到已存的 task ⇒ 无法证明一致，宁可 409 也不回一个可能错的任务');
   assert.equal(err.details.stored_length, 0);
   assert.equal(err.details.requested_length, TASK.length);
+});
+
+test('N17 防线 2（提交前复核）：谓词时还 running、COMMIT 前的复核看到 cancelling ⇒ 409 + 整笔回滚', async () => {
+  // 谓词只覆盖它自己那个快照；从谓词求值到本事务 COMMIT 之间 `stopSession` 仍可提交。
+  // READ COMMITTED 下每条语句看最新已提交快照 ⇒ 事务内、COMMIT 前再读一次就能看见那次取消。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'precommit' ? 'cancelling' : 'running'),
+  });
+  const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.status, 'cancelling');
+  assert.deepEqual(pool.txLog, ['BEGIN', 'ROLLBACK'], '复核在 COMMIT 之前 ⇒ 失败即整笔回滚');
+  assert.equal(pool.childSessions.has(CHILD_UUID), false, '子会话行没落');
+  assert.equal(pool.insertedRuns.length, 0, '子 run 行没落');
+  assert.equal(pool.insertedQueue.length, 0, '队列行没落');
+  assert.equal(pool.insertedMessages.length, 0, 'task 消息没落');
+  assert.equal(pool.transcript.length, 0, 'transcript 输入行也没落（不是「先写消息再判断」）');
+});
+
+test('N18 防线 3（提交后复核 + 补偿）：COMMIT 后看到 cancelling ⇒ 子被收掉成 failed + 队列 cancelled + 409', async () => {
+  // 上面那道复核到 COMMIT 之间还剩最后一刀。这一刀只能靠「提交后重读 + 补偿」封：
+  // 子行已经提交，回滚不了，所以必须主动把它收掉，而不是留一个没人跑的 running 子。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
+  });
+  const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.status, 'cancelling');
+  assert.equal(err.details.compensated, true, '答案要说清补偿是否真的改到了行');
+  assert.ok(err.details.child_run_id, '指名是哪一条子被收掉');
+
+  const childRun = pool.insertedRuns[0];
+  assert.equal(childRun.status, 'failed', '子 run 直接终态（不经 cancelling：没有 worker 会跑它）');
+  assert.equal(childRun.error.code, 'parent_run_not_active');
+  assert.equal(childRun.error.retryable, false, '不可重试：重试只会再建一个被同样收掉的子');
+  assert.equal(childRun.termination.reason, 'aborted');
+  assert.equal(childRun.termination.detail, 'parent_run_not_active_after_child_commit');
+  assert.ok(childRun.ended_at, 'ended_at 落上（读侧要能算出它活过多久）');
+
+  const queue = pool.insertedQueue[0];
+  assert.equal(queue.status, 'cancelled', '队列行按既有出队口径收掉');
+  assert.equal(queue.claim_token, null, 'claim_token 清空：fence 之后谁都不能再写这条 run');
+  assert.equal(queue.owner_container_id, null);
+  assert.equal(queue.lease_until, null, '租约清掉 ⇒ reaper 也不会再把它当活跃行');
+  assert.equal(queue.claimed_at, null);
+
+  assert.deepEqual(pool.txLog, ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT'],
+    '上关事务正常提交，补偿另开一个小事务（不能把补偿塞进已提交的连接里）');
+  assert.ok(pool.sqlLog.some((x) => /UPDATE runs[\s\S]*SET status = 'failed'/.test(x)), '补偿真的发了 runs 的终态 UPDATE');
+  assert.ok(pool.sqlLog.some((x) => /UPDATE run_queue[\s\S]*SET status = 'cancelled'/.test(x)), '补偿真的发了出队 UPDATE');
+});
+
+test('N18b 补偿自己失败 ⇒ 仍是 409（不是 500），只留一条 warn，兜底交给 reaper', async () => {
+  const warns = [];
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
+    compensationThrows: true,
+  });
+  const err = await expectError(callTask(pool, { log: { log() {}, warn: (m) => warns.push(String(m)) } }),
+    { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.compensated, false);
+  assert.equal(warns.filter((w) => /compensation failed/i.test(w)).length, 1,
+    `只留一条可定位 warn，实际：${JSON.stringify(warns)}`);
+  assert.equal(pool.insertedRuns[0].status, 'running', '补偿没改成行 ⇒ 子仍是 running，由 reaper 按 max_attempts=1 收敛');
+});
+
+test('N19 重放分支也受防线 2/3 覆盖：提交后看到 cancelling ⇒ 409，不再回 200 + 活 token', async () => {
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    childSessions: [CHILD_UUID],
+    parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
+  });
+  const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.status, 'cancelling');
+  assert.equal(pool.txLog.includes('COMMIT'), true, '重放本身已提交（它没写行），但答案不得是 200');
+});
+
+test('N20 阶段钩子不是死代码：只有 gate 那一格看到 cancelling ⇒ 第一道就拦下（一条写语句都不发）', async () => {
+  // 夹具让 `runs` 行本身是 running：只有实现真的把 gate 查询的 status 交出去，这里才会 409。
+  // 撤掉 gate 的状态使用（假池改回硬读 `run.status`）这条就红——它钉的是「三道防线的第一道也真在跑」。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'gate' ? 'cancelling' : 'running'),
+  });
+  const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.status, 'cancelling');
+  assert.equal(pool.sqlLog.some((x) => x.includes('INSERT INTO chat_sessions')), false,
+    'gate 先拦 ⇒ 连子会话 INSERT 都不该发（更不会有 advisory lock 之后的写入）');
+  assert.deepEqual(pool.txLog, ['BEGIN', 'ROLLBACK']);
 });

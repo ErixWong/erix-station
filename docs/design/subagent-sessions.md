@@ -194,15 +194,11 @@ field and a `ticket` field — contract in `docs/api/portal.md` §9.12a, the fou
    so they must not pay a `platform_prompts` read), and it happens **before `BEGIN`** — a slow or failing prompt read must
    not hold the spawn transaction open, and must never roll back a child that was already created. Failure discipline is
    claim's verbatim: one locatable warning, key omitted, ticket still shipped.
-6. **父 run 的可派生状态要进 INSERT 谓词，而不是只在事务里查一眼（评审 P1）。** An in-transaction read and the
-   insert are two statements, and `stopSession` can commit `cancelling` **between them while keeping the parent's lease**
-   (the lease survives so the worker can still report the terminal state — `sessions.js`). A status read that ran earlier
-   therefore cannot be the fence: 「lease valid」 stays true, so the request would still create a child under a parent the
-   user just stopped. The fix is the one already used for the lease — **fold the predicate into the statement that writes**
-   (`WHERE EXISTS (… run_queue q JOIN runs r …)` with `r.status IN ('queued','running')`), atomic in the statement
-   snapshot and **no row lock**, so the lock-order ruling above still holds. The 0-row branch then needs a final
-   read-only status read after `assertClaimToken`: 「0 rows」 now also means 「predicate false」, and answering a replay
-   (`200` with a live `claim_token`) about a cancelling parent would be a claim the database contradicts one read later.
+6. **取消的 fence 是三道，不是一道（评审 P1 + 复审）。** `stopSession` sets `cancelling` while **keeping the parent's lease** (`sessions.js`), so 「lease valid」 ≠ 「spawnable」, and under MVCC no single read can prove 「still spawnable at commit」 — while explicit row locks are ruled out by #1291 (`provisioner.js:1459`: reaper / `stopSession` / `finishRun` have mutually contradictory lock orders, any total order cycles against one of them). So the fence is layered rather than strengthened in one place:
+   **(a) statement predicate** — `r.status IN ('queued','running')` rides inside the child session INSERT, same snapshot as the lease test;
+   **(b) pre-commit re-check** — in the same transaction, after every write, before `COMMIT`: under READ COMMITTED that statement sees the newest committed snapshot, so it catches any cancel committed after (a); failure → `409` → `ROLLBACK`, nothing written; the replay branch carries the same read;
+   **(c) post-commit re-check + compensation** — the (b)→`COMMIT` gap is not zero and by then the child is committed, so it is **collected** rather than rolled back: `runs` → `failed` with `error.code='parent_run_not_active'` / `retryable:false`, `termination.detail='parent_run_not_active_after_child_commit'`, `ended_at=now()`, and `run_queue` dequeued with `sessions.js#stopSession`'s own column list. Then the same 409. Compensation failures only warn (the reaper converges the child via `max_attempts=1`) — the caller's 409 must not degrade into a 500, and the 409 is safe because the child's `claim_token` was never handed out.
+   **The honest residue:** a cancel that commits after (c) describes a child created before the cancel — cascading stop (#1302 / T6) owns it. Saying 「same statement snapshot」 is not a completeness claim: a snapshot only proves what was true **when the statement ran**.
 
 The three idempotency additions (different `task` → `409 idempotency_conflict`; replay writes and counts nothing;
 terminal child replay → `409 subagent_session_finished` instead of 「200 with an empty `claim_token`」) exist because the
