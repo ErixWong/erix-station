@@ -180,6 +180,17 @@ field and a `ticket` field — contract in `docs/api/portal.md` §9.12a, the fou
    rather than globally — matches the limit's own dimension, so children of different parents never contend. The verdict is
    `409 child_capacity_full` + `retryable:false`: `runner/agentd.js` maps 429 to retryable and `withRetry` there defaults
    to infinite retries, so a 429 is a livelock around a verdict that will never change.
+5. **宿主级提示词共用 claim 那一份渲染入口，而不是给子写一份“简化版”。** The child worker eats the same ticket
+   shape, so it gets the same `agents_md` (platform convention body, `{{language}}` resolved by the owner's locale),
+   `engine_prompts` (`judge` 5 + `summarizer` 2 — otherwise the child's engine falls back to its own built-ins and the
+   fold-summarizer / judge wording silently diverges from the platform) and `role_name` / `role_description` (same `user`
+   object as `git_identity` / `locale`). #1300 therefore **extracted** claim's block into
+   `internal.js#resolveTicketPromptOverrides` and calls it from both paths: a second call sequence would be a second
+   thing to drift (the two must agree key for key, or a child run behaves differently from a main run for no stated
+   reason). Two boundaries kept on purpose: rendering happens **only in ticket mode** (legacy callers never read a ticket,
+   so they must not pay a `platform_prompts` read), and it happens **before `BEGIN`** — a slow or failing prompt read must
+   not hold the spawn transaction open, and must never roll back a child that was already created. Failure discipline is
+   claim's verbatim: one locatable warning, key omitted, ticket still shipped.
 
 The three idempotency additions (different `task` → `409 idempotency_conflict`; replay writes and counts nothing;
 terminal child replay → `409 subagent_session_finished` instead of 「200 with an empty `claim_token`」) exist because the
