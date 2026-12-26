@@ -36,6 +36,8 @@ const {
   hostAuthoritativeChildReason, sweepWatchdog,
   // issue #1303（评审 #1322 二轮）：子强杀同源终止码 + 关停清重试 timer。
   subagentExitCode, clearDetachedRetryTimers,
+  // issue #1303（评审 #1322 四轮）：终止码→termination 唯一归一表（timeout→aborted）。
+  rosterTerminationForCode,
   // issue #1303（评审 #1322 三轮）：关停入口（验证 shutdown() 真调用清理）。
   shutdown,
   state, InternalError,
@@ -192,8 +194,8 @@ test('L3 子异常退出（child_timeout）⇒ U2 state=failed + error.code=time
     const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
     assert.ok(put, '子异常退出要写 U2 终态');
     assert.equal(put.body.state, 'failed', 'P1a：非 aborted 是 failed（不是恒 finished）');
-    assert.equal(put.body.termination.reason, 'timeout', '评审 #1322 三轮 P1-2：timeout 强杀终态与 roster 同源（不再写 failed）');
-    assert.equal(put.body.error.code, 'timeout', 'P1a：非 aborted 带 error');
+    assert.equal(put.body.termination.reason, 'aborted', '评审 #1322 四轮 P1：timeout 强杀归一为引擎合法值 aborted（非非法 timeout）；事实留在下面 error.code');
+    assert.equal(put.body.error.code, 'timeout', 'P1a：非 aborted 带 error（事实保留 timeout）');
     assert.equal(put.body.error.retryable, false);
     assert.ok(!http.calls.some((c) => c.method === 'POST' && /\/release$/.test(c.path)), '子绝不 /release（不走队列重排）');
     const resp = sent.filter((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
@@ -982,6 +984,7 @@ test('T9-RECORD-NOTFOUND not_found 不凭空造记、纳入重试、耗尽不通
     recordFn: () => { calls += 1; return { ok: false, reason: 'not_found' }; },
     scheduleRetry: (fn) => { fn(); return null; },
     retryDelays: [1, 1],
+    scheduleSlow: () => null, // 慢重试不在此测跑（另测 T9-PENDING-SLOW-RETRY），此处只验快重试耗尽语义
     onRecorded: () => notified.push('NOTIFY'),
   });
   assert.equal(calls, 3, 'not_found 也触发重试（1 首次 + 2 重试）');
@@ -1134,8 +1137,9 @@ test('T9-CONSIST-TIMEOUT deadline(child_timeout) 后 worker 合作回报 aborted
   try {
     await onWorkerFinished(child, { ok: true, termination: { reason: 'aborted' }, final_text: 'x', usage: { input_tokens: 1, output_tokens: 1 }, rounds: 1 });
     const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
-    assert.equal(put.body.termination.reason, 'timeout', '宿主 deadline 权威 ⇒ portal 写 timeout，不被 worker 的 aborted 冲掉');
+    assert.equal(put.body.termination.reason, 'aborted', '宿主 deadline 权威 ⇒ portal 写引擎合法值 aborted（timeout 不在枚举），不被 worker 的回报冲掉');
     assert.equal(put.body.state, 'failed', 'timeout 落 failed（非 finished）');
+    assert.equal(put.body.error.code, 'timeout', '事实保留：error.code=timeout');
   } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
 });
 
@@ -1182,6 +1186,7 @@ test('T9-RETRY-EXHAUST 一直抛错 ⇒ 1+retryDelays.length 次后耗尽、不�
     recordFn: () => { calls += 1; throw new Error('always down'); },
     scheduleRetry: (fn) => { fn(); return null; },
     retryDelays: [1, 1],
+    scheduleSlow: () => null, // 快重试耗尽后进慢重试（另测）；本测只验快重试不再无限循环
   });
   assert.equal(calls, 3, '1 首次 + 2 重试 = 3，之后耗尽不再调');
   assert.equal(res, undefined);
@@ -1390,6 +1395,7 @@ test('T9-PENDING-EXHAUST-KEPT 重试耗尽仍失败 ⇒ 子留在 detachedPendin
     recordFn: () => { throw new Error('fs down forever'); },
     scheduleRetry: (fn) => { fn(); return null; },
     retryDelays: [1, 1],
+    scheduleSlow: () => null, // 快耗尽后进慢重试（另测）；本测只验耗尽后仍留表、不通知
     pendingRegistry: pending,
     onRecorded: () => { notified += 1; },
   });
@@ -1413,10 +1419,11 @@ test('T9-CONSIST-TIMEOUT-EXIT deadline 到点后 detached 子被强杀（真实 
     await settle();
     const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
     assert.ok(put, '应写 portal 终态');
-    assert.equal(put.body.termination.reason, 'timeout', 'portal termination.reason=timeout');
+    assert.equal(put.body.termination.reason, 'aborted', 'portal termination.reason=aborted（引擎合法值，非非法 timeout）');
+    assert.equal(put.body.error.code, 'timeout', '事实保留：error.code=timeout');
     assert.equal(put.body.state, 'failed', 'timeout → state failed');
     const rosterRec = readRecord(rosterDir, CHILD_DB_RUN);
-    assert.equal(rosterRec.state, 'timeout', 'roster 终态同为 timeout（与 portal 逐字同值，不再分叉 failed）');
+    assert.equal(rosterRec.state, 'aborted', 'roster 终态同为 aborted（与 portal 逐字同值，均为引擎合法值）');
   } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1471,4 +1478,94 @@ test('T9-SHUTDOWN-CLEARS shutdown() 路径真调用清理：清重试 timer + �
     state.detachedPendingTerminal.clear();
     state.detachedRetryTimers.clear();
   }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1303 评审 #1322 四轮：termination 引擎合法值归一 / 待报终态慢速持续重试生命周期 / replyToParent 真实通知 IPC
+// ---------------------------------------------------------------------------
+test('T9-ROSTERTERM-UNIT rosterTerminationForCode 归一：timeout 家族→aborted（引擎合法值）、abort 家族→aborted、failed/未知→failed（四轮 P1）', () => {
+  assert.equal(rosterTerminationForCode('timeout'), 'aborted');
+  assert.equal(rosterTerminationForCode('child_timeout'), 'aborted');
+  assert.equal(rosterTerminationForCode('ipc_timeout'), 'aborted');
+  assert.equal(rosterTerminationForCode('aborted'), 'aborted');
+  assert.equal(rosterTerminationForCode('child_cancel'), 'aborted');
+  assert.equal(rosterTerminationForCode('failed'), 'failed');
+  assert.equal(rosterTerminationForCode(undefined), 'failed');
+});
+
+test('T9-PENDING-SLOW-RETRY 快重试耗尽后进慢速持续重试；慢重试成功⇒删表+发终态通知；间隔=slowRetryMs（四轮 P1-2）', () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = '/tmp/pending-slow-unused'; child.delegateMaxConcurrent = 2;
+  const pending = new Map(); let notified = 0; let calls = 0; const slowFns = []; const slowMsSeen = [];
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; if (calls <= 3) throw new Error('fs down'); return { ok: true, record: { state: 'completed' } }; },
+    scheduleRetry: (fn) => { fn(); return null; }, retryDelays: [1, 1],
+    scheduleSlow: (fn, ms) => { slowFns.push(fn); slowMsSeen.push(ms); return { fake: true }; },
+    slowRetryMs: 30000, slowRetryMax: 5, pendingRegistry: pending, onRecorded: () => { notified += 1; },
+  });
+  assert.equal(calls, 3, '快重试耗尽停在第一次慢重试之前（1 首次 + 2 重试）');
+  assert.ok(pending.has(CHILD_DB_RUN), '耗尽后仍留表');
+  assert.equal(notified, 0, '慢重试未跑前不通知');
+  assert.equal(slowFns.length, 1, '排了一次慢重试');
+  assert.equal(slowMsSeen[0], 30000, '慢重试间隔用 slowRetryMs');
+  slowFns[0](); // 跑一次慢重试：第 4 次成功
+  assert.equal(calls, 4, '慢重试真的调了 recordChildTerminal');
+  assert.ok(!pending.has(CHILD_DB_RUN), '慢重试成功 ⇒ 删表');
+  assert.equal(notified, 1, '慢重试成功 ⇒ 发终态通知');
+});
+
+test('T9-PENDING-SLOW-CAP 慢重试到上限后停止排程（不无限堆积）、仍留在待报终态表（四轮 P1-2 防失控）', () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = '/tmp/pending-slow-cap-unused'; child.delegateMaxConcurrent = 2;
+  const pending = new Map(); let scheduledSlow = 0;
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { throw new Error('fs down forever'); },
+    scheduleRetry: (fn) => { fn(); return null; }, retryDelays: [1, 1],
+    scheduleSlow: (fn) => { scheduledSlow += 1; fn(); return null; }, // 慢重试同步跑，驱动到上限
+    slowRetryMax: 4, pendingRegistry: pending, onRecorded: () => { throw new Error('不应通知'); },
+  });
+  assert.equal(scheduledSlow, 4, '慢重试排到 slowRetryMax 次后停（不无限排）');
+  assert.ok(pending.has(CHILD_DB_RUN), '上限后仍留在待报终态表（交重排播种/portal reaper）');
+});
+
+test('T9-PENDING-SLOW-SHUTDOWN 慢重试 timer 登记进 detachedRetryTimers；clearDetachedRetryTimers 一并清 timer+待报终态集（四轮 P1-2 关停）', () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = '/tmp/pending-slow-shut-unused'; child.delegateMaxConcurrent = 2;
+  const before = state.detachedRetryTimers.size;
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { throw new Error('down'); },
+    scheduleRetry: (fn) => { fn(); return null; }, retryDelays: [1, 1],
+    // scheduleSlow 模拟默认：登记进 state.detachedRetryTimers（关停统一清）
+    scheduleSlow: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); state.detachedRetryTimers.add(t); return t; },
+    slowRetryMs: 60000,
+  });
+  assert.ok(state.detachedRetryTimers.size > before, '慢重试 timer 登记进 detachedRetryTimers');
+  assert.ok(state.detachedPendingTerminal.has(CHILD_DB_RUN), '子进待报终态表（默认 state 表）');
+  clearDetachedRetryTimers();
+  assert.equal(state.detachedRetryTimers.size, 0, '关停清空所有重试 timer（含慢 timer）');
+  assert.equal(state.detachedPendingTerminal.size, 0, '关停清空待报终态集');
+});
+
+test('T9-RETRY-VIA-REPLYTO-IPC replyToParent(detached) 真实通知路径：重试成功后真的向父 worker 发 SUBAGENT_CHILD_TERMINAL（四轮缺口2）', () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'roster', PARENT_RUN), { recursive: true });
+  writeRecord(path.join(dir, 'roster', PARENT_RUN), { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  const { sent, worker } = captureWorker();
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true; child.detachedAckSent = true;
+  child.delegationDir = dir; child.delegateMaxConcurrent = 2; child.parentWorker = worker;
+  let calls = 0;
+  replyToParent(child, { ok: true, result: { text: 'final', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; if (calls < 2) throw new Error('fs down'); return { ok: true, record: { state: 'completed' } }; },
+    scheduleRetry: (fn) => { fn(); return null; }, retryDelays: [1, 1],
+    // 不注入 onRecorded ⇒ 走默认 notifyDetachedChildTerminal（真发 IPC）
+  });
+  const term = sent.filter((m) => m.type === MSG.SUBAGENT_CHILD_TERMINAL);
+  assert.equal(calls, 2, '第 2 次（重试）才成功');
+  assert.equal(term.length, 1, '重试成功后向父 worker 恰好发一条 SUBAGENT_CHILD_TERMINAL');
+  assert.equal(term[0].child_run_id, CHILD_DB_RUN, '通知带子 run_id');
+  fs.rmSync(dir, { recursive: true, force: true });
 });

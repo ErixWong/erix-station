@@ -21,7 +21,8 @@ import {
 import {
   isDelegateEnabled, parseDelegateMax, parseDelegateChildTimeoutMs,
 } from '../lib/config.js';
-import { buildDelegateContext } from '../worker.js';
+import { buildDelegateContext, wireDetachedSeedSink, testSetDetachedSeedSink } from '../worker.js';
+import { MSG } from '../lib/ipc.js';
 
 const RUNNER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKER_SRC = fs.readFileSync(path.join(RUNNER_DIR, 'worker.js'), 'utf8');
@@ -463,14 +464,23 @@ test('T9-SEED-DELEGATION markChildLive 播种使 isRunAlive 为 true（父崩溃
   assert.equal(del.isRunAlive({ runId: '' }), false, '空 id 不播种');
 });
 
-test('T9-SEED-STARTRUN-WIRING 真实 startRun 接线消费播种：sink 接 markChildLive + 就绪即 flush 缓存 + handler 未就绪先缓存（三轮缺口3，源码锁）', () => {
-  // handler：SUBAGENT_LIVE_CHILDREN 分支，sink 就绪直达、未就绪缓存。
-  assert.match(WORKER_SRC, /case MSG\.SUBAGENT_LIVE_CHILDREN:/, 'worker 有 SUBAGENT_LIVE_CHILDREN 分支');
-  assert.match(WORKER_SRC, /detachedSeedSink\(seedIds\)/, 'sink 就绪时把 id 列表交给 sink');
-  assert.match(WORKER_SRC, /else \{\s*for \(const id of seedIds\) detachedSeedBuffer\.add\(id\);/, 'sink 未就绪先缓存到 detachedSeedBuffer');
-  // startRun：delegation 建好后接 sink（接 markChildLive）并 flush 缓存（真实消费，非仅测试接缝）。
-  assert.match(WORKER_SRC, /detachedSeedSink = \(ids\) => \{ for \(const id of ids\) delegation\?\.markChildLive\(id\); \};/,
-    'startRun 把 detachedSeedSink 接到 delegation.markChildLive');
-  assert.match(WORKER_SRC, /if \(detachedSeedBuffer\.size > 0\) \{[\s\S]{0,200}delegation\?\.markChildLive\(id\)[\s\S]{0,120}detachedSeedBuffer\.clear\(\);/,
-    'startRun 在 delegation 就绪时 flush 早到缓存并清空（首个 reconcile 前已入集）');
+test('T9-SEED-STARTRUN-CONSUME 真运行时消费播种：真实 handler 缓存 → 真实 wireDetachedSeedSink flush 进 live 集 → 就绪后直达（四轮测试质量，非源码锁）', () => {
+  // 先确保未就绪且缓存空：用一个空 sink flush 掉可能的残留，再置回 null。
+  testSetDetachedSeedSink((ids) => ids); testSetDetachedSeedSink(null);
+  const live = new Set();
+  // 真实 message handler（startRun 未跑、sink 未就绪）⇒ 早到播种只进缓存，不入 live 集。
+  process.emit('message', { type: MSG.SUBAGENT_LIVE_CHILDREN, child_run_ids: ['late-1', 'late-2', 7, ''] });
+  assert.equal(live.size, 0, 'sink 未就绪 ⇒ 早到播种只进缓存');
+  // 真执行 startRun 在 delegation 就绪时调的同一个函数 wireDetachedSeedSink（接 markChildLive）⇒ flush 缓存进 live 集。
+  wireDetachedSeedSink((rid) => { if (rid) live.add(rid); });
+  assert.ok(live.has('late-1') && live.has('late-2'), '缓存的早到播种被真实 flush 进 live 集（首个 reconcile 前已在集）');
+  assert.equal(live.has(7), false, '非字符串 id 被真实 handler 过滤');
+  assert.equal(live.has(''), false, '空串 id 被过滤');
+  // 就绪后：再来一条走 sink 直达（同步入 live 集）。
+  process.emit('message', { type: MSG.SUBAGENT_LIVE_CHILDREN, child_run_ids: ['after-3'] });
+  assert.ok(live.has('after-3'), 'delegation 就绪后 handler 同步直达 live 集');
+  testSetDetachedSeedSink(null); // 复位，避免污染其它测试
+  // 薄源码锁：startRun 在 delegation 就绪块里调用 wireDetachedSeedSink（防将来忘接线）。
+  assert.match(WORKER_SRC, /wireDetachedSeedSink\(\(rid\) => \{[\s\S]{0,80}delegation\?\.markChildLive\(rid\)/,
+    'startRun 在 delegation 就绪时调 wireDetachedSeedSink 接 markChildLive');
 });

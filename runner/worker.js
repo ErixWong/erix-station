@@ -205,6 +205,19 @@ export function testSetDetachedSeedSink(fn) {
   }
 }
 
+/**
+ * issue #1303（评审 #1322 四轮测试质量）：`startRun` 在 `delegation` 就绪时接上启动播种钩子并 flush 早到缓存。
+ * 抽成导出函数（真执行、可被单测直接驱动），避免只能靠源码正则锁。传入的 `markChildLive(rid)` 即真实
+ * `delegation.markChildLive` 的包装；调用后：sink 就绪（后续播种直达）+ 缓存的早到 id 全部入集 + 清空缓存。
+ */
+export function wireDetachedSeedSink(markChildLive) {
+  detachedSeedSink = (ids) => { for (const id of ids) { try { markChildLive(id); } catch { /* best-effort */ } } };
+  if (detachedSeedBuffer.size > 0) {
+    for (const id of detachedSeedBuffer) { try { markChildLive(id); } catch { /* best-effort */ } }
+    detachedSeedBuffer.clear();
+  }
+}
+
 process.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
@@ -1428,12 +1441,9 @@ async function startRun(msg) {
       });
       // issue #1303（评审 #1322）：接上 detached 子终态通知的去活钩子（agentd 发 SUBAGENT_CHILD_TERMINAL 时调）。
       detachedTerminalSink = (rid) => { delegation?.markChildTerminal(rid); };
-      // issue #1303（评审 #1322 P1-3）：接上启动播种钩子并 flush 早到缓存（仍在首个 reconcile 之前）。
-      detachedSeedSink = (ids) => { for (const id of ids) delegation?.markChildLive(id); };
-      if (detachedSeedBuffer.size > 0) {
-        for (const id of detachedSeedBuffer) { try { delegation?.markChildLive(id); } catch { /* best-effort */ } }
-        detachedSeedBuffer.clear();
-      }
+      // issue #1303（评审 #1322 P1-3 / 四轮测试质量）：接上启动播种钩子并 flush 早到缓存（仍在首个 reconcile 之前）。
+      // 抽成 `wireDetachedSeedSink`（真执行、可被单测直接驱动），startRun 只负责在 delegation 就绪时调它。
+      wireDetachedSeedSink((rid) => { try { delegation?.markChildLive(rid); } catch { /* best-effort */ } });
     } catch (err) {
       // delegation 是加分项：装配失败只 warn，**不把 run 打死**（同 notes/skills 的降级口径）。
       delegation = null;
