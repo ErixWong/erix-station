@@ -2,9 +2,9 @@
  * 防漂移闸：「槽位 → 允许的模型类型」这张表**只有一个真源**（issue #1091，PR #1093 评审修复轮）。
  *
  * 背景：这条判据（对话类 = `text` 或 `vision`，口径来自 issue #1048 / PR #1040）在仓库里曾有
- * **4 份独立字面量副本 / 7 个判定点**（后端 `src/llm.js` 的开户路径与改配路径、
- * `frontend/src/components/UserLlmPane.vue`、`frontend/src/views/AdminUsersView.vue`、
- * `integration/login-case-e2e.mjs`），#1048 那一单就漏过 e2e 那份。
+ * **多份独立字面量副本**（后端 `src/llm.js` 的开户路径与改配路径、
+ * `frontend/src/components/UserLlmPane.vue`、`frontend/src/views/AdminUsersView.vue`），
+ * #1048 那一单就漏过一份。
  *
  * 上一版只钉「import 在不在」与「死导出名在不在」，实测会被**语义副本**绕过：把判据改写成
  * `m.type === 'text' || m.type === 'vision'` 后 import 行仍在、本地常量声明也没有，本闸仍然全绿
@@ -63,7 +63,7 @@ const enumArraySource = (first, second) => `\\[\\s*['"\`]${esc(first)}['"\`]\\s*
 const ENUM_ARRAY_RE = enumArraySource(TYPE_TEXT, TYPE_VISION);
 const ENUM_ARRAY_REVERSED_RE = enumArraySource(TYPE_VISION, TYPE_TEXT);
 
-/** 消费点：四个文件各自 import 单源并使用谓词的义务（前端是 vite/tsconfig 别名，后端与 e2e 是相对路径）。 */
+/** 消费点：三个文件各自 import 单源并使用谓词的义务（前端是 vite/tsconfig 别名，后端是相对路径）。 */
 const CONSUMERS = Object.freeze([
   {
     // 后端：槽位是形参（开户与改配两条路径都把槽位名传进 validateSlotModel），所以 slots 留空，
@@ -85,15 +85,9 @@ const CONSUMERS = Object.freeze([
     slots: MAIN_SLOTS,
     minCalls: 4, // 开户 provider 过滤 + 主/embedding/vision 三个下拉
   },
-  {
-    rel: 'integration/login-case-e2e.mjs',
-    names: 'slotAcceptsType',
-    slots: Object.freeze([SLOT_MAIN]), // e2e 只挑主模型候选
-    minCalls: 2, // provider 过滤 + model 挑选
-  },
 ]);
 
-/** 单源的合法说明符：前端别名（带不带 `.js` 都算）+ 后端/e2e 的相对路径（一层或多层 `../`）。 */
+/** 单源的合法说明符：前端别名（带不带 `.js` 都算）+ 后端的相对路径（一层或多层 `../`）。 */
 const SPECIFIER = '(?:@shared/llm-slots(?:\\.js)?|(?:\\.\\./)+shared/llm-slots\\.js|\\./shared/llm-slots\\.js)';
 /** 具名 import：花括号允许跨行（prettier / eslint 会把长清单折成多行）。 */
 const NAMED_IMPORT_RE = new RegExp(`import\\s*\\{([\\s\\S]*?)\\}\\s*from\\s*['"\`]${SPECIFIER}['"\`]`);

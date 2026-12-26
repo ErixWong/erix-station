@@ -120,7 +120,7 @@ running stack. Test layering, isolation rules and the acceptance wording live in
 `test:integration:wp4` (the pure-docker acceptance leg), `test:integration:wp5`,
 `test:integration:wp6`, `test:integration:version`, `test:integration:seat`,
 `test:integration:llm-usage`, `test:integration:user-usage`, `test:integration:locale`,
-`test:integration:login-case`, `test:integration:admin-ui`, `test:integration:db`,
+`test:integration:admin-ui`, `test:integration:db`,
 `test:integration:prompts`. Which of them need a database and which
 need the full stack: [`docs/ops/ci-release.md`](docs/ops/ci-release.md) and
 [`docs/testing.md`](docs/testing.md).

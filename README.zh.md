@@ -109,7 +109,7 @@ node portal/integration/isolation-negative.mjs --strict
 `test:integration:wp3b`、`test:integration:wp4`（纯 docker 的验收腿）、`test:integration:wp5`、
 `test:integration:wp6`、`test:integration:version`、`test:integration:seat`、
 `test:integration:llm-usage`、`test:integration:user-usage`、`test:integration:locale`、
-`test:integration:login-case`、`test:integration:admin-ui`、`test:integration:db`、
+`test:integration:admin-ui`、`test:integration:db`、
 `test:integration:prompts`。哪几条要数据库、哪几条要整套栈：
 见 [`docs/ops/ci-release.md`](docs/ops/ci-release.md) 与 [`docs/testing.md`](docs/testing.md)。
 

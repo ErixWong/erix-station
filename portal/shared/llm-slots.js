@@ -3,9 +3,8 @@
  *
  * 为什么在 `portal/shared/` 而不是 `portal/frontend/src/lib/`：后端（`portal/src/llm.js`）
  * 不能 import 前端，而前端（开户下拉、改配下拉）与 e2e 也要用同一条判据——
- * 口径此前在仓库里有 **4 份独立字面量副本 / 7 个判定点**（后端开户路径与改配路径、
- * `UserLlmPane.vue`、`AdminUsersView.vue`、`login-case-e2e.mjs`），改一次要同步四处，
- * #1048 那一单就漏过 e2e 那份。
+ * 口径此前在仓库里有 **多份独立字面量副本**（后端开户路径与改配路径、`UserLlmPane.vue`、
+ * `AdminUsersView.vue`），改一次要同步多处，#1048 那一单就漏过一份。
  *
  * 口径来自 issue #1048 / PR #1040：主模型槽接受「对话类」= `type ∈ {text, vision}`
  * （`vision` 是能看图的对话模型，后端 `typeToMode('vision')` 落 `mode=chat`），
