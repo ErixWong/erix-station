@@ -55,6 +55,9 @@ function clipChars(s, n) {
 // git 证据 → 可读段落。两种形状都要能表达：
 //   `{ light, repos:[{name,dirty,untracked}], partial }`（含 no_repo / covered_by_outer_repo / grey / partial）
 //   以及 `null` ⇒ 写「无 git 证据」。⚠ **不许把「没查到」当成「干净」**。
+// issue #1276：现在真的会拿到**服务端 DTO**（`gitlight.js#projectGitLightFacts` 的 `repos[]` 列名是
+// `repo`/`tracked_count`/`untracked_count`），而旧测试钉的是 `{name,dirty,untracked}`——两套列名都收
+// （先试 DTO 名，再退旧名），否则判官看到的永远是 `仓库 ?: dirty=?`。
 function renderGit(gitLight) {
   if (gitLight == null || typeof gitLight !== 'object') return '无 git 证据';
   const lines = [`git: light=${gitLight.light ?? '未知'}`];
@@ -65,7 +68,13 @@ function renderGit(gitLight) {
     lines.push('  仓库: 无（无仓库 / 被外层仓库覆盖 / 目录不在 / 无 git 可执行 ⇒ 不是「干净」）');
   } else {
     for (const r of repos) {
-      lines.push(`  仓库 ${r?.name ?? '?'}: dirty=${r?.dirty ?? '?'} untracked=${r?.untracked ?? '?'}`);
+      const name = r?.repo ?? r?.name ?? '?';
+      const dirty = r?.tracked_count ?? r?.dirty ?? '?';
+      const untracked = r?.untracked_count ?? r?.untracked ?? '?';
+      const bits = [`  仓库 ${name}: dirty=${dirty} untracked=${untracked}`];
+      if (r?.light) bits.push(`light=${r.light}`);
+      if (r?.reason) bits.push(`reason=${r.reason}`);
+      lines.push(bits.join(' '));
     }
   }
   return lines.join('\n');

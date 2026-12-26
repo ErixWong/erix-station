@@ -13,6 +13,8 @@
 import { postMessage as sessionsPostMessage } from './sessions.js';
 import { createNotification } from './notifications.js';
 import { fetchUserTextTurns, fetchRunAssistantText, loadTextContext } from './session-text.js';
+// issue #1276：git 证据改读容器上报的快照（与 `GET /api/git-light` 共用同一份新鲜度/存活口径）。
+import { readGitLightSnapshot } from './gitlight-snapshot.js';
 import { resolveTitleLlmProvider } from './title-llm.js';
 
 import {
@@ -177,11 +179,23 @@ export function makeDefaultDeps(pool, cfg, log, now) {
         // 返回 `{messageId,seq,text,source}`；证据包要的是**正文串**，不是对象（否则会渲染成 `[object Object]`）。
         try { const got = await fetchRunAssistantText(pool, { sessionId, runId, context }); assistantText = typeof got?.text === 'string' ? got.text : null; } catch (e) { log?.warn?.(`[coach] 取助手正文失败 session=${sessionId}：${e?.message}`); }
       }
-      // issue #1272 P0 止血：宿主侧的 git 执行路径已被摘掉（原因与口径见 `http.js#handleGitLight` 的
-      // JSDoc：portal 曾以 uid=0 跑 `git status`，会被用户仓库的 `core.fsmonitor` 反向执行代码）。
-      // 故 git 证据一律 `null`；既有口径不变：**null = 「无 git 证据」**（设计稿 §5.1），不是「干净」。
-      // 恢复注入走 #1274（runner 侧判定）；旧实现与它的 try/catch 一起删。
-      const gitLight = null;
+      // issue #1276（方案 B 第 3 张）：git 证据 = 读 (会话属主, cwd) 的 git-light 快照再投影——与
+      // `http.js#handleGitLight` 走**同一个** `readGitLightSnapshot`（两处各写一条 SQL 迟早会漂，
+      // 漂了的症状是「界面是绿灯而判官说没有 git 证据」）。
+      // **无行 / 过期 / 容器不在 ⇒ `null`**：既有口径不变，null = 「无 git 证据」（设计稿 §5.1），不是「干净」。
+      // ⚠ 不得回退到任何宿主 git 执行（#1272：portal 曾以 uid=0 跑 `git status`，会被用户仓库的
+      //   `core.fsmonitor` 反向执行代码）。读库失败同样落 `null`：证据包缺一格只让判官少一份依据，
+      //   不该把整次判定抛掉（口径同上文的 try/catch）。
+      let gitLight = null;
+      if (candidate.user_id && candidate.cwd) {
+        try {
+          const dto = await readGitLightSnapshot(pool, { fdeId: candidate.user_id, cwd: candidate.cwd, now });
+          // `snapshot_available === false` 就是「无行 / stale / 容器不在」三扇门（`gitlight.js`）。
+          gitLight = dto?.snapshot_available ? dto : null;
+        } catch (e) {
+          log?.warn?.(`[coach] 读 git-light 快照失败 session=${sessionId}：${e?.message}`);
+        }
+      }
       const lastRun = { termination: candidate.termination ?? null, ended_at: candidate.ended_at ?? null };
       return { userTurns, assistantText, lastRun, gitLight };
     },
