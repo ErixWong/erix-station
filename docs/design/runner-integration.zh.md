@@ -1121,8 +1121,8 @@ usage 与保活（M1 后）：子是**自己的一条 run**，其 usage 落在**
 
 ### 18.5 已知边界——不许当 bug 修
 
-- 子 run 在界面上**不是会话**：刷新后要从工具卡上的 `runId` 重新拉，没有「最近会话」那个入口。
-- `cancel` 对前台子无效（引擎事实）⇒ 中止只走 signal，界面不提供「停下某个子」的按钮。
+- #1300 / #1301 之后子 run **就是会话**（`chat_sessions.kind='subagent'`，带 `parent_session_id` / `parent_run_id`）：它有自己的 transcript、自己的终态、自己的停止按钮，既能从父的工具卡进，也能从 `GET /api/sessions?kind=subagent` 进。2026-11-08 那句「不是会话」还成立的部分很窄，而且是**刻意**的：子不出现在**默认**会话列表里（`portal/test/sessions-list.test.js`），且子会话对**写**端点收口（`postMessage` / 输入队列 / coach，#1299）——读与停止属控制面不是写，保持可用（#1302 T6.3）。
+- `cancel` 仍然**过不了引擎**那一关打到前台子（引擎事实）：agentd 活着时中止走 signal（`cascadeAbortForegroundChildren`）；它不活时，是 portal 的级联在停子（#1302 T6.2，`portal/src/sessions.js#stopSession`）。两条路会收敛到同一结果，且谁都不依赖对方存在。
 - 名册与账本**无 TTL**，会累积；清理器未写（§18.3）。
 - 子**默认**共用父 cwd，但给了也要先经 agentd 对**父项目目录**做 realpath 包含校验（第 6 项 / #1314 B2）才作数：越界 ⇒ 工具错误 `cwd_out_of_project` / `invalid_cwd`，从不静默回退，且该校验 **fail closed**（父项目目录解析不出时拒绝子 cwd，而不是拿请求目录当根）。M1 之后子**在自己的 cwd 上自建 jail**（`runner/worker.js:966`），不再骑父的单一沙箱。后果：同在父 cwd 里的子 ⇒ **写并行会互踩**；对外只说「上下文隔离 + 读密集并行」，不多说一分。
 - 子的 notes 作用域 = 父的 `sessionId`，且子刻意不给 notes 工具（§18.2）——这是**刻意**，不是疏忽。

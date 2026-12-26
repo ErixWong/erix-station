@@ -1,0 +1,25 @@
+{
+  "key": "stopSession-shape",
+  "scope": "run",
+  "scopeRef": "erix-run-2026-12-26T13-37-12.151Z-aa92d7",
+  "current": {
+    "content": "portal/src/sessions.js:1406-1559 `stopSession(pool,{userId,sessionId,notify})`: BEGIN → fetchSession(forUpdate) → 步1 CAS `UPDATE runs SET status='finished', termination={\"reason\":\"aborted\",\"detail\":\"cancelled_before_start\"}, cancel_requested_at, ended_at WHERE session_id=$1 AND status='queued' AND NOT EXISTS(run_queue q claimed AND lease_until>now())` → 对每条 killedQueued: UPDATE messages SET cancelled_at（仅 queued 未开始）、UPDATE run_queue→'cancelled'+清租约、allocSeq + INSERT run_events run_end (client_event_id `<runId>:final:run_end`, payload {termination,usage:0,rounds:0,attempt}) → 步2（仅当步1 0 行）CAS running→cancelling（或 queued+租约有效）→ 都 0 行则 replay 查 cancelling/finished+cancelled_before_start，否则 409 no_active_run → coach disable user_stop → COMMIT → notify(s.id, runEnds map to {seq,ts,run_id,type:'run_end',payload}) → return {run:{id:res[0].id,status:res[0].status}}。关键：SQL 全按 session_id=$1 单会话过滤。ACTIVE_RUN_STATES 常量在同文件。archiveSession=同文件 1010-1039（只查本会话活跃 run → 409 run_in_progress）。postMessage 只读闸 1107-1111：kind==='subagent' → SessionError('session_read_only',409)。",
+    "provenance": {
+      "source": "agent",
+      "verified": true,
+      "ts": "2026-12-26T13:37:44.819Z"
+    },
+    "ts": "2026-12-26T13:37:44.819Z"
+  },
+  "superseded": [],
+  "folded": 0,
+  "pinned": false,
+  "tags": [
+    "T6",
+    "portal"
+  ],
+  "relevance": 0.5,
+  "state": "active",
+  "created_at": "2026-12-26T13:37:44.819Z",
+  "updated_at": "2026-12-26T13:37:44.819Z"
+}

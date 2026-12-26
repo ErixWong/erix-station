@@ -234,3 +234,31 @@ agentd 把某个 worker 名下每个活着的子 run 连同它自己的 `claim_t
 | delegates 响应带 `sessionId`，legacy 子为 `null`，且不产生按条查询 | `portal/test/delegation.test.js` |
 | 子 run 把 transcript 写进自己会话的键、用自己的 token，并镜像到文件；镜像失败不拖垮子 | `runner/test/delegation.test.js` |
 | 父的 `RUN_FINISHED.usage` 就是父自己的 usage，子的不再并入 | `runner/test/delegation.test.js` |
+
+## 12. 级联停止、归档守卫，以及一句真话（issue #1302，2026-12-26）
+
+M1 让子成为真会话。这一改动把三句原本只关于「一行没人看的记录」的说法变成了用户看得见的缺陷，因此在此收口。
+
+**12.1 停父就停子——且在同一个事务里。** `portal/src/sessions.js#stopSession` 过去按 `session_id = 该会话` 取活跃 run，而子 run 长在**子会话**上（父 run 往往早已结束：父空闲、子还在跑），那条谓词根本捞不到子。现在同一事务内沿 `chat_sessions.parent_session_id` 递归（只认 `status='active'`）取出子会话，对每个子跑同一套两步逻辑：
+
+- **有活租约**（`run_queue.status='claimed' AND lease_until > now()`，与父那一侧 #277-A2 守卫**同一句话**）⇒ `cancelling`。活着的 worker 经 U2 报终态；若容器紧接着就死，reaper 分支 ① 会收，所以这不是死路。
+- **没有活租约**（agentd 离线：容器死 / 断链）⇒ 就地终态：`finished` + `termination.reason='aborted'`，`detail` 按先态分两种真话——`cancelled_before_start`（从未开始）/ `cancelled_no_live_worker`（已开始、执行体已死）。队列行转 `cancelled` 并清租约字段，从未开始的那条输入打 `cancelled_at`（#346），并在**子会话自己的 seq 轴**上合成 `run_end`。
+- 已经在 `cancelling` ⇒ 一个字都不写，但**要报出来**（幂等重放；否则第二次停止会在子仍待收敛时回 409 `no_active_run`）。
+
+「交给 reaper」是另一种被允许的选择；选 portal 是因为判据就在它手里、用户刚刚按了停止，而且 reaper 只会把它收成 `failed`，而不是「用户停止导致的 aborted」。响应保持原契约（`run` 仍是本会话那一条，父自己没有可停的 run 时为 `null`），additive 新增 `cascaded: [{id, session_id, status}]`；SSE **按会话**推（只推父会话会让打开着的子页面永远转圈）。`handleStopSession` 对每一个被停的 run 都推 `stop_request`，并对本次终态化的每个 run 投一次输入队列。
+
+**12.2 父有活跃子时归档答 409 `child_run_in_progress`**（`retryable:false`，`details.active_children`），而不是级联归档：归档不 abort 任何东西——子的 worker 继续烧 token，并把终态写进一个界面上已经看不见的会话。先停，再归档。
+
+**12.3 子的终态要说清「这次是怎么死的」。` 子的 `max_attempts` 恒为 1，所以「attempts exhausted」对它是误导。reaper 保留 `error.code='max_attempts_exceeded'`（对外契约，§6.4），但对 `trigger_kind='subagent'` 的 run，message 点名真实死因，并 additive 挂 `error.last_reason='lease_expired'`（写法照 #288/#292）；`run_end.payload.last_reason` 自 #292 起就在，保持不动。`compensateAbandonedChildRun` 过去只把行改成 `failed` 而不写任何终态事件——M1 之后那就是「子页面永远转圈」，现在它在补偿事务内合成 `run_end`，`last_reason='parent_run_not_active'`；若那一行已被别人收掉则什么都不写。父一字未动：两条 SQL 与载荷逐字节相同。
+
+**12.4 被中断的 `delegate` 结果要提醒模型去看工作区。** resume 时那条 interrupted 的 tool_result 由引擎自己合成（`erix-agent` `src/loop/orchestrator.js`，正文硬编码在上游），而子在另一个 worker 进程里跑过，可能已经改了半个仓库。宿主这一侧的杠杆是 `runner/lib/delegation.js#INTERRUPTED_CHILD_HINT`：同一个常量注入两个模型可见面——`delegate` 的工具描述（resume 会重新下发）与子被归一成 `aborted` / `timeout` 时的 `text`。
+
+| 行为 | 测试 |
+| --- | --- |
+| 父空闲 + 子 running 且租约过期 ⇒ 停父把子收敛成终态、在它自己的会话上合成 `run_end`、并推给那个会话 | `portal/test/session-stop-cascade.test.js` |
+| 有活租约 ⇒ 子进 `cancelling`，不抢 worker 的 `run_end`；已 `cancelling` 的子重放时只报不写、不消费 seq | `portal/test/session-stop-cascade.test.js` |
+| 停止端点对子会话 id 可用（写闸不挡控制面）；已归档的子不被级联越界 | `portal/test/session-stop-cascade.test.js` |
+| 有活跃子时归档 ⇒ 409 `child_run_in_progress`；本会话自己的活跃 run 仍报 `run_in_progress` | `portal/test/session-stop-cascade.test.js` |
+| reaper：子带 `last_reason` 与真实文案，`error.code` 不变；父逐字节不变 | `portal/test/internal-subagent-reaper-last-reason.test.js` |
+| 补偿在补偿事务内写 `run_end`；没改到行时一条都不写 | `portal/test/internal-subagent-sessions.test.js` |
+| 中断提示出现在工具描述与 aborted/timeout 子结局里，`failed` 不带；追加幂等 | `runner/test/delegation.test.js` |
