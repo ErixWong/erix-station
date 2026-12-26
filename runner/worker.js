@@ -244,7 +244,8 @@ process.on('message', (msg) => {
   }
 });
 
-function ipcRequest(type, payload, opts) {
+/** 单测可见面（非对外契约）：issue #1301 item 4/8 的可中止、有界超时 IPC。 */
+export function ipcRequest(type, payload, opts) {
   const { signal, timeoutMs } = opts ?? {};
   return new Promise((resolve, reject) => {
     const reqId = nextReqId();

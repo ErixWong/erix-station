@@ -557,11 +557,33 @@ function assertSessionKey(ctx, args) {
  * **同一个** claim_token，不会多生一个 run（`5xx/网络` 才重试，4xx 由 `withRetry` 直接放行）。不再记子账本——
  * 子从此是 `state.runs` 里一行真正的 run（自己的 ctx/pid/claimToken）。
  */
-async function requestSubagentTicket(parentCtx, { child_run_id: childRunId, task }, deps = {}) {
+// item P1c（issue #1301 复核）：子 ticket 请求的重试预算与宽限。portal 持续 5xx 时——
+//   · **父 worker 侧的 IPC timeout** 是「父在 deadline+宽限内见到工具错误」的硬保证（worker.js ipcRequest）；
+//   · **本预算**是 agentd 侧的自律：不无限重试、不长期占 `state.reservedSubagents`、不给一个已死的父起孤儿子。
+const SUBAGENT_REQUEST_GRACE_MS = 30_000;
+// 正常 worker 总会带 deadlineMs；拿不到时用这个兜底预算（与父 watchdog 同量级）。
+const SUBAGENT_REQUEST_DEFAULT_MS = 120_000;
+
+/**
+ * 父是否还「活着且能接收回包」：state.runs 里仍是这个父 ctx、没被裁决 dropped、worker IPC 仍连着。
+ * 父一旦被 stop / lease-lost / revoke / 崩溃 / 断链，就不该再替它去 portal 要子 ticket、起子 worker。
+ */
+function parentCanReceiveChild(parentCtx) {
+  return !!parentCtx
+    && state.runs.get(parentCtx.runId) === parentCtx
+    && parentCtx.dropped !== true
+    && parentCtx.worker?.connected === true;
+}
+
+async function requestSubagentTicket(parentCtx, { child_run_id: childRunId, task, deadlineMs }, deps = {}) {
   const request = deps.request ?? internalRequest;
   if (typeof childRunId !== 'string' || childRunId === '') {
     throw Object.assign(new Error('subagent_run_request requires child_run_id'), { code: 'invalid_message' });
   }
+  // item P1c：重试只在「父还活着」且「未超预算」时进行——任一不成立即停止重试（withRetry 抛出最后错误），
+  // 交给 subagentRunRequest 兜底（父没了就静默；预留由 finally 释放；不再起子）。
+  const startedAt = Date.now();
+  const requestBudgetMs = (Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : SUBAGENT_REQUEST_DEFAULT_MS) + SUBAGENT_REQUEST_GRACE_MS;
   const r = await withRetry(
     () => request('POST', '/subagent-sessions', {
       body: {
@@ -572,7 +594,10 @@ async function requestSubagentTicket(parentCtx, { child_run_id: childRunId, task
       },
       claimToken: parentCtx.claimToken,
     }),
-    { what: `subagentTicket child=${childRunId}`, retryable: () => true },
+    {
+      what: `subagentTicket child=${childRunId}`,
+      retryable: () => parentCanReceiveChild(parentCtx) && Date.now() - startedAt < requestBudgetMs,
+    },
   );
   return r.data ?? null;
 }
@@ -755,9 +780,10 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
     if (!(realCwd === root || realCwd.startsWith(root + path.sep))) {
       return replyFail('cwd_out_of_project', `子 cwd 越出父项目目录: ${realCwd}`);
     }
+    const deadlineMs = Number.isFinite(msg.deadlineMs) && msg.deadlineMs > 0 ? msg.deadlineMs : null;
     let ticket;
     try {
-      ticket = await requestSubagentTicket(parentCtx, { child_run_id: childKey, task }, deps);
+      ticket = await requestSubagentTicket(parentCtx, { child_run_id: childKey, task, deadlineMs }, deps);
     } catch (err) {
       return replyFail(err?.code ?? 'internal', String(err?.message ?? err), err instanceof InternalError ? err.retryable : false);
     }
@@ -765,7 +791,11 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
     if (!ticket || !ticket.run || !ticket.run.id || typeof ticket.claim_token !== 'string') {
       return replyFail('subagent_session_unsupported', 'portal 未返回完整子 run ticket（旧 portal？），子 run 无法启动');
     }
-    const deadlineMs = Number.isFinite(msg.deadlineMs) && msg.deadlineMs > 0 ? msg.deadlineMs : null;
+    // item P1c：portal 恢复得晚、ticket 拿到时父可能已经走了（被停/退出）⇒ 起子前再核一次父存活，
+    // 否则为一个已不存在的父 spawn 子 worker = 孤儿 + 占子槽。父没了就不起子（预留由 finally 释放、回包由 worker 侧 timeout 兜底）。
+    if (!parentCanReceiveChild(parentCtx)) {
+      return replyFail('parent_gone', '父 run 已结束，子 run 不再启动');
+    }
     await startSubagentWorker(ticket, { parentCtx, childKey, task, cwd: realCwd, deadlineMs, reqId });
     // 成功（返回子 ctx）或内部已回父失败，这里都不再回包。
   } finally {
@@ -1156,14 +1186,20 @@ async function drainEvents(ctx) {
 // ---------------------------------------------------------------------------
 // 终态收敛（U2，§7.6）
 // ---------------------------------------------------------------------------
+// item P1d（issue #1301 复核）：子 run 终态 U2 的重试上限。portal 持续不可达时子不能永久占子槽
+// （父早已在 RUN_FINISHED 时拿到回包）；指数退避到上限后放弃，靠 portal reaper 兜底收敛终态。父 run 口径不变。
+const SUBAGENT_U2_MAX_RETRIES = 5;
+
 async function finishRun(ctx, payload) {
   // M1：终态上报必须 transient 重试（网络闪断/5xx 时丢终态 → run 卡 running 只能靠 reaper 收敛）。
+  // item P1d：子 ctx 有界（见上），父 ctx 无限（口径不变）。
+  const maxRetries = ctx.sessionKind === 'subagent' ? SUBAGENT_U2_MAX_RETRIES : Infinity;
   const r = await withRetry(
     () => internalRequest('PUT', `/runs/${ctx.runId}/state`, {
       body: payload,
       claimToken: ctx.claimToken,
     }),
-    { what: `finishRun run=${ctx.runId}`, retryable: () => !ctx.dropped },
+    { what: `finishRun run=${ctx.runId}`, retryable: () => !ctx.dropped, maxRetries },
   );
   return r.data;
 }
@@ -1452,6 +1488,18 @@ function warnIfWatchdogBelowShellMax({
   return true;
 }
 
+// item 4/11（issue #1301 复核）：级联停父的前台子。父被 stop / lease-lost / revoke（都经 abortRun）或
+// 父 worker 崩溃/被杀（经 onWorkerExit）时，父的前台子 worker 必须一起停，否则成孤儿一路跑到自己的
+// deadline，违背「父等子时点停止：父 aborted、子终态、无残留进程」验收。
+// 幂等：abortRun 的 `if (ctx.dropped) return` 保证重复调用 no-op；子没有 foregroundChildren ⇒ 递归天然一层终止。
+function cascadeAbortForegroundChildren(ctx, reason) {
+  if (!ctx.foregroundChildren || ctx.foregroundChildren.size === 0) return;
+  for (const childRunId of [...ctx.foregroundChildren]) {
+    const childCtx = state.runs.get(childRunId);
+    if (childCtx) abortRun(childCtx, reason);
+  }
+}
+
 function abortRun(ctx, reason) {
   if (ctx.dropped) return;
   ctx.dropped = true;
@@ -1473,6 +1521,9 @@ function abortRun(ctx, reason) {
     // 无 IPC 通道（worker 已退出或从未连上）：没有宽限可等，登记过的 shell 组当场就成孤儿。
     killChildGroups(ctx);
   }
+  // item 4/11（issue #1301 复核）：级联停仍在跑的前台子（父被 stop/lease-lost/revoke 时一起停；
+  // 幂等靠 abortRun 的 dropped 守卫，子无 foregroundChildren 故递归一层即止；子随后自己回父/清场）。
+  cascadeAbortForegroundChildren(ctx, reason);
   log('info', 'abort run', { run_id: ctx.runId, reason });
 }
 
@@ -1656,6 +1707,25 @@ function failWorkerSpawn(ctx) {
   ctx.spawnFailed = true;
   // 进程根本没起来就别再对它发信号（cleanupRun 会走「已退出」分支，只补杀登记集里的孤儿）。
   if (ctx.worker) { ctx.worker = null; ctx.workerPid = null; }
+  // item P1b（issue #1301 复核）：子 run 不走队列（max_attempts=1）——fork 异步失败（worker 的 'error' 事件）
+  // 绝不能走 releaseAndRequeue：portal 会把子当普通 run 记成 max_attempts_exceeded + kill 事件（错形状），
+  // 而子本没有重排语义。就地判失败：finishRun failed + 回父 + 清场（**不**发 /release）。
+  if (ctx.sessionKind === 'subagent') {
+    if (ctx.deadlineTimer) { clearTimeout(ctx.deadlineTimer); ctx.deadlineTimer = null; }
+    if (ctx.claimToken) {
+      const p = finishRun(ctx, {
+        state: 'failed',
+        termination: { reason: 'failed' },
+        usage: { input_tokens: 0, output_tokens: 0 }, rounds: 0, final_text: '',
+        error: { code: 'fork_failed', message: '子 worker 起进程失败（fork_failed）', retryable: false },
+      }).catch(() => {});
+      state.pendingReports.add(p);
+      p.finally(() => state.pendingReports.delete(p));
+    }
+    replyToParent(ctx, { ok: false, error: { code: 'failed', message: '子 worker 起进程失败（fork_failed）', retryable: false } });
+    cleanupRun(ctx);
+    return;
+  }
   void releaseAndRequeue(ctx, 'fork_failed');
 }
 
@@ -1751,6 +1821,9 @@ function onWorkerExit(ctx, code, signal) {
   // issue #1290：spawn 期失败已经按 `fork_failed` 报过并清场（setpriv 起了又非零退出会同时来
   // 'error' 与 'exit'）⇒ 不能再 release 一次（二次 release 会多打一次 U2、把 attempts 搅乱）。
   if (ctx.spawnFailed) return;
+  // item 4/11（issue #1301 复核）：父 worker 已消失（崩溃/被杀/未走 abortRun 就退出）——残留的前台子就地级联停。
+  // stop 路径 abortRun 已用原始 reason 级联过，这里对已 dropped 的子是幂等 no-op；崩溃路径靠这里兜底（'parent_gone'）。
+  cascadeAbortForegroundChildren(ctx, 'parent_gone');
   // issue #1301：子 run（独立 worker）。M1 语义 max_attempts=1：子不是队列认领来的，任何**非正常收尾**
   // （崩溃/被杀/超时且没回 RUN_FINISHED，即 !finishing）都就地判失败、回父、清场，**绝不 releaseAndRequeue**
   //（否则 portal 会把它当普通 run 重新排队，而它本就没有重排的语义）。正常收尾时 finishing=true → 走下面通用路。
@@ -1761,11 +1834,16 @@ function onWorkerExit(ctx, code, signal) {
       : ctx.dropReason === 'lease_lost' ? 'lease_lost'
       : (ctx.dropReason === 'stop_request' || ctx.dropReason === 'stop_heartbeat' || ctx.dropReason === 'revoked') ? 'aborted' : 'failed';
     if (ctx.claimToken && ctx.dropReason !== 'lease_lost' && ctx.dropReason !== 'revoked') {
-      const p = finishRun(ctx, {
-        state: 'finished',
-        termination: { reason: code === 'aborted' ? 'aborted' : 'failed' },
+      // item P1a（issue #1301 复核）：state/error 与 onWorkerFinished 的 body 口径一致——
+      // aborted（用户停止）同 finished，其余（timeout/failed）是 failed 且带 error。
+      const aborted = code === 'aborted';
+      const failBody = {
+        state: aborted ? 'finished' : 'failed',
+        termination: { reason: aborted ? 'aborted' : 'failed' },
         usage: { input_tokens: 0, output_tokens: 0 }, rounds: 0, final_text: '',
-      }).catch(() => {});
+      };
+      if (!aborted) failBody.error = { code, message: `子 run 未正常收尾（${code}）`, retryable: false };
+      const p = finishRun(ctx, failBody).catch(() => {});
       state.pendingReports.add(p);
       p.finally(() => state.pendingReports.delete(p));
     }
@@ -2545,6 +2623,8 @@ export {
   onWorkerFinished, onWorkerExit, initialHeartbeatGate, state, handleStoreRequest,
   // issue #1288：子会话身份与终态收敛（`deps.request` 可注入假 HTTP，同 handleStoreRequest 的口径）。
   subagentRunRequest, requestSubagentTicket, startSubagentWorker, replyToParent, makeRunCtx as testMakeRunCtx,
+  // issue #1301 复核：级联停前台子的入口（abortRun）是单测可见面（非对外契约）。
+  abortRun,
   // 子租约裁决的两条入口都在这个消息处理器里（评审 #4 的判据要驱动真消息）。
   onWorkerMessage,
   resolveRunCwd, buildWorkerEnv, CFG as testConfig,
