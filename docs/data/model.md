@@ -32,7 +32,7 @@ Table group overview (writer / reader see each table's entry; the "no mixing" bo
 | Accounts and auth | `users` / `login_sessions` / `login_pending` / `login_email_codes` (migration 0026, email verification codes) / `api_tokens` / `preview_grants` (preview credentials) | Spec §7 / portal.md §2.2/§2.3a/§2.7 / issue #449 |
 | Mail channel config | `mail_settings` (migration 0026, single row) | issue #449 (SMTP parameters stored in the DB, maintained via the admin console) |
 | Containers and projects | `containers` / `projects` | Spec §4 / §7.2 |
-| Sessions and conversations | `chat_sessions` / `runs` / `messages` / `queued_inputs` (migration 0024) / `session_coach` (migration 0051) | Spec §9.1 / issue #370 / issue #974 (coach state in a separate optional table) |
+| Sessions and conversations | `chat_sessions` / `runs` / `messages` / `queued_inputs` (migration 0024) / `session_coach` (migration 0051) / `subagent_run_notifications` (migration `0073`) | Spec §9.1 / issue #370 / issue #974 (coach state in a separate optional table) / issue #1303 T10 (background subagent terminal-state outbox) |
 | End-of-day light (git light) | `git_light_snapshots` (migration `0071`) | issue #1274, decision D9 plan B (the light's **facts**, measured inside the container; portal.md §9.12b) |
 | Write idempotency | `idempotency_keys` | portal.md §1.4 (implemented this round; provided **only** by incremental migration 0001, the baseline does not include this table) |
 | Port allocation and routing | `port_allocations` / `route_outbox` / `route_revisions` | Spec §8 / topology.md §5/§8 |
@@ -1219,6 +1219,36 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 
 ---
 
+### 1.54 `subagent_run_notifications` — background subagent terminal-state outbox (issue #1303 T10, migration `0073`)
+
+> **Source: the incremental migration [`deploy/migrations/0073-subagent-notify-outbox.sql`](../../deploy/migrations/0073-subagent-notify-outbox.sql) — the only source.**
+> the baseline `docs/data/schema.sql` is frozen and **does not contain this table**.
+
+**Purpose**: one row = "one **background** subagent run reached a terminal state and its parent session has **not** been told yet". `delegate` was front-ground only (the parent waits for the child); with background delegation the child finishes while the parent is very often still running, so the fact has to be **landed in the DB first** and delivered later as a synthetic run (`runs.trigger_kind = 'synthetic'`). Writing the run at the child's terminal moment instead would collide with `runs_one_active_per_session` and lose the notification — there is no *next* terminal state that would come pick it up. Design: `docs/design/subagent-sessions.md` §13.
+
+**Why a separate table and not `queued_inputs`** (three reasons, each fatal on its own): ① `queued_inputs.kind` is whitelisted to `steer` / `follow_up` and both mean "**something the user said**", while this table holds **platform-produced events**; ② the queue only delivers at *normal* terminal states (`queued-inputs.js#NORMAL_END_REASONS`), whereas a child's `failed` / `lease_expired` is precisely what the parent needs to hear about; ③ the queue surfaces verbatim in the UI's "waiting to send" area, and drawing subagent output as a user bubble is a lie.
+
+**Column definitions**:
+
+| Column | Type | Constraint | Notes |
+|---|---|---|---|
+| `child_run_id` | `uuid` | **`PRIMARY KEY`**, `REFERENCES runs (id) ON DELETE CASCADE` | **the primary key *is* the child run.** There are six places that write a child's terminal state (U2 terminal report, both reaper branches, both release branches, the `stopSession` cascade, `compensateAbandonedChildRun`), and the same terminal state being walked by two of them is the **normal** case (the reaper and a late U2 collide). Keying the row by the run makes "write it in the same transaction" idempotent by construction (`ON CONFLICT DO NOTHING`) — no separate idempotency ledger, and "the same child terminal delivered twice" is unrepresentable. `ON DELETE CASCADE`: a deleted child run takes its undelivered notification with it |
+| `child_session_id` | `uuid` | `NOT NULL REFERENCES chat_sessions (id) ON DELETE CASCADE` | which child session the output came from — the notification text names it |
+| `parent_session_id` | `uuid` | `NOT NULL REFERENCES chat_sessions (id) ON DELETE CASCADE` | the session to notify; the delivery gate asks "is **this** session idle", so "pending notifications of one parent" is this table's primary query (the partial index below is built on exactly that predicate). ⚠ **not** re-derived from `chat_sessions.parent_session_id` at delivery time: a child session can be deleted or archived, and the notification must still go out — the parent id at write time is a **fact**, later derivation is a guess |
+| `parent_run_id` | `uuid` | `REFERENCES runs (id) ON DELETE SET NULL` | the parent run that spawned this child (`NULL` on legacy/odd paths). Audit anchor for "which spawn produced this"; **not** part of the gate |
+| `status` | `text` | `NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivering', 'delivered', 'discarded'))` | `pending` → `delivering` (CAS-claimed, building the synthetic run) → `delivered`. `discarded` is a **user-intent** terminal (parent stopped / session archived / user offboarded), not a failure. Claiming is a CAS because claim and run creation span **two commits** (`postMessage` opens its own transaction and locks `chat_sessions`; calling it inside ours would self-lock) — a crash in between leaves the row in `delivering`, and the reclaim path uses `claimed_at` staleness (same shape as `queued_inputs#CLAIM_STALE_MS`, the third such lease in this codebase) |
+| `outcome` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(outcome) = 'object')` | **a terminal-state summary, not the child's output**: `{status, reason?, error_code?, error_message?}`, taken from the values already in hand at terminal time. Copying a possibly hundreds-of-KB transcript into an outbox row is treating an event log as storage — the text is read at delivery time and truncated there (`subagent-notify.js#SUBAGENT_NOTIFY_TEXT_MAX_CHARS`). Same layering as 0036/0046/0071: the enum lives on the app side, the DB only guards the shape |
+| `claimed_at` | `timestamptz` | nullable | written on `delivering`; the stale-claim reclaim predicate reads it |
+| `delivered_run_id` | `uuid` | `REFERENCES runs (id) ON DELETE SET NULL` | the synthetic run this notification became — "which run is this notification" must be answerable, otherwise nothing on screen is explainable |
+| `delivered_at` | `timestamptz` | nullable | delivery moment (server clock) |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | write order = delivery order (batch merge keeps the narrative chronological) |
+
+**Value domain / state machine**: `pending → delivering → delivered`; `pending`/`delivering → discarded`; a failed claim or a `run_in_progress` collision puts `delivering` **back to `pending`** (the row is not consumed, the next trigger tries again). Every transition and its producer/consumer is listed in §2.
+
+**Who writes, who reads**: write = the six child terminal points (`internal.js#finishRun`, `reapExpiredRuns` both branches, `releaseRun` both branches, `compensateAbandonedChildRun`, the `sessions.js#stopSessionOnce` child cascade) — each inside the **same transaction** as the `UPDATE runs … terminal` write, plus the discard paths (`sessions.js#stopSessionOnce` / `archiveSession`, `offboarding.js`). Read/deliver = `subagent-notify.js#deliverPendingNotifications`, triggered after a child terminal commit and after `drainQueueAfterRun`; it merges *all* pending rows of one parent session into **one** synthetic run and pushes the browser frame in the shape of queue delivery (`delivered_run_id`). Rollback: `DROP TABLE IF EXISTS subagent_run_notifications;` — it holds undelivered messages, so dropping it only stops the automatic notification (users still read child sessions themselves).
+
+---
+
 ## 2. State machines
 
 > Acceptance anchor: **every state lists its producer and its consumer**. Transitions are executed by the application layer, and the DB layer confines the value set with CHECKs; "illegal transition" enforcement lives in the application layer (portal / runner each write only the transitions they own, see each table's "who writes").
@@ -1422,6 +1452,21 @@ One `run` (`runs.id`) = one logical task, which can span multiple container life
 | Which checkpoint does recovery take | **the latest persisted one**: the single row of the snapshot table, the `snapshot + revision` returned by U9. The failed save never reached the DB (revision CAS rejects stale writes / a failed write writes nothing), there is no "half a checkpoint"; after the `runs.status='failed'` terminal state, resume is not possible (terminal-state barrier) |
 | Relation to revision CAS | a failed write does not change the snapshot table's `revision` (either the update touches 0 rows and is rejected, or the network fails and the write never reaches the DB); U9 reads back the last successful revision; if same-run resume is ever enabled, counting continues from `revision+1`, no conflict |
 | Does it need manual intervention | **Yes**: storage recovery + the user resends (`POST /messages` produces a new run). There is no cross-run resume this iteration (Plan A is not implemented); "progress not lost" only means the checkpoint/transcript data is still fully retained in the DB, available for a future resume or manual inspection — it does **not** continue running automatically |
+
+---
+
+### 2.10 `subagent_run_notifications.status` (issue #1303 T10, migration `0073`)
+
+> Background subagent terminal-state outbox (§1.54). Acceptance anchor as everywhere in §2: **every state lists its producer and its consumer**.
+
+| State | Meaning | Producer (who writes it) | Consumer (who reads it) |
+|---|---|---|---|
+| `pending` | the child's terminal state has not reached the parent yet | the six child terminal points, **in the same transaction** as `UPDATE runs … terminal` (`internal.js#finishRun`, `reapExpiredRuns` ①②, `releaseRun` cancelled / `failed_max_attempts`, `compensateAbandonedChildRun`, the `sessions.js#stopSessionOnce` child cascade) — `ON CONFLICT (child_run_id) DO NOTHING`, so a terminal state walked twice writes one row | `subagent-notify.js#deliverPendingNotifications` (fetches all pending rows of one parent session), and the discard paths below |
+| `delivering` | CAS-claimed, the synthetic run is being built | `deliverPendingNotifications` (`UPDATE … SET status='delivering', claimed_at=now() WHERE status='pending' OR claimed_at` stale — 0 rows means someone else won, this round gives up) | the same function writes the follow-up state; a crash in between is reclaimed by the stale-`claimed_at` predicate on the next trigger |
+| `delivered` | a synthetic run started (`runs.trigger_kind='synthetic'`) | `deliverPendingNotifications` after `sessions.js#postMessage` returns, writing `delivered_run_id` / `delivered_at` | the read side (which run carried which notification); the browser frame `queue_update.delivered_run_id` |
+| `discarded` | **the user said stop** — the notification will never be delivered | `sessions.js#stopSessionOnce` (stopping the parent, incl. the cascade), `sessions.js#archiveSession`, `offboarding.js` (user offboarded) — all in the same transaction as the stop/archive write | nobody re-delivers it; acceptance criterion "zero new runs after the parent was stopped" depends on exactly this state |
+| `delivering → pending` (rollback edge) | the run could not start | `deliverPendingNotifications` when `postMessage` answers `409 run_in_progress` (the parent got busy in the window), or any other delivery error | the next trigger retries |
+| `pending/delivering → discarded` (404 edge) | the session is gone | `deliverPendingNotifications` when `postMessage` answers `404` — pin it, do not retry every terminal state forever | — |
 
 ---
 
