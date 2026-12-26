@@ -194,7 +194,7 @@ test('L3 子异常退出（child_timeout）⇒ U2 state=failed + error.code=time
     const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
     assert.ok(put, '子异常退出要写 U2 终态');
     assert.equal(put.body.state, 'failed', 'P1a：非 aborted 是 failed（不是恒 finished）');
-    assert.equal(put.body.termination.reason, 'aborted', '评审 #1322 四轮 P1：timeout 强杀归一为引擎合法值 aborted（非非法 timeout）；事实留在下面 error.code');
+    assert.equal(put.body.termination.reason, 'failed', '评审 #1322 五轮 P1：timeout 强杀归一为引擎合法值 failed（不再误归 aborted，前端 aborted=用户停止）；事实留在 error.code');
     assert.equal(put.body.error.code, 'timeout', 'P1a：非 aborted 带 error（事实保留 timeout）');
     assert.equal(put.body.error.retryable, false);
     assert.ok(!http.calls.some((c) => c.method === 'POST' && /\/release$/.test(c.path)), '子绝不 /release（不走队列重排）');
@@ -1137,7 +1137,7 @@ test('T9-CONSIST-TIMEOUT deadline(child_timeout) 后 worker 合作回报 aborted
   try {
     await onWorkerFinished(child, { ok: true, termination: { reason: 'aborted' }, final_text: 'x', usage: { input_tokens: 1, output_tokens: 1 }, rounds: 1 });
     const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
-    assert.equal(put.body.termination.reason, 'aborted', '宿主 deadline 权威 ⇒ portal 写引擎合法值 aborted（timeout 不在枚举），不被 worker 的回报冲掉');
+    assert.equal(put.body.termination.reason, 'failed', '宿主 deadline 权威 ⇒ portal 写引擎合法值 failed（timeout 不当用户停止），不被 worker 的回报冲掉');
     assert.equal(put.body.state, 'failed', 'timeout 落 failed（非 finished）');
     assert.equal(put.body.error.code, 'timeout', '事实保留：error.code=timeout');
   } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
@@ -1419,11 +1419,11 @@ test('T9-CONSIST-TIMEOUT-EXIT deadline 到点后 detached 子被强杀（真实 
     await settle();
     const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
     assert.ok(put, '应写 portal 终态');
-    assert.equal(put.body.termination.reason, 'aborted', 'portal termination.reason=aborted（引擎合法值，非非法 timeout）');
+    assert.equal(put.body.termination.reason, 'failed', 'portal termination.reason=failed（引擎合法值；timeout 不归 aborted）');
     assert.equal(put.body.error.code, 'timeout', '事实保留：error.code=timeout');
     assert.equal(put.body.state, 'failed', 'timeout → state failed');
     const rosterRec = readRecord(rosterDir, CHILD_DB_RUN);
-    assert.equal(rosterRec.state, 'aborted', 'roster 终态同为 aborted（与 portal 逐字同值，均为引擎合法值）');
+    assert.equal(rosterRec.state, 'failed', 'roster 终态同为 failed（与 portal 逐字同值）');
   } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1483,12 +1483,18 @@ test('T9-SHUTDOWN-CLEARS shutdown() 路径真调用清理：清重试 timer + �
 // ---------------------------------------------------------------------------
 // issue #1303 评审 #1322 四轮：termination 引擎合法值归一 / 待报终态慢速持续重试生命周期 / replyToParent 真实通知 IPC
 // ---------------------------------------------------------------------------
-test('T9-ROSTERTERM-UNIT rosterTerminationForCode 归一：timeout 家族→aborted（引擎合法值）、abort 家族→aborted、failed/未知→failed（四轮 P1）', () => {
-  assert.equal(rosterTerminationForCode('timeout'), 'aborted');
-  assert.equal(rosterTerminationForCode('child_timeout'), 'aborted');
-  assert.equal(rosterTerminationForCode('ipc_timeout'), 'aborted');
+test('T9-ROSTERTERM-UNIT rosterTerminationForCode 归一：timeout 家族→failed（不谎报为用户停止）、真用户/级联停止→aborted、failed/未知→failed（五轮 P1）', () => {
+  // timeout 家族 ⇒ 引擎合法值 failed（前端 aborted = 用户主动停止，不能给 timeout）。
+  assert.equal(rosterTerminationForCode('timeout'), 'failed');
+  assert.equal(rosterTerminationForCode('child_timeout'), 'failed');
+  assert.equal(rosterTerminationForCode('ipc_timeout'), 'failed');
+  // 真用户/级联停止 ⇒ aborted。
   assert.equal(rosterTerminationForCode('aborted'), 'aborted');
   assert.equal(rosterTerminationForCode('child_cancel'), 'aborted');
+  assert.equal(rosterTerminationForCode('stop_request'), 'aborted');
+  assert.equal(rosterTerminationForCode('stop_heartbeat'), 'aborted');
+  assert.equal(rosterTerminationForCode('revoked'), 'aborted');
+  assert.equal(rosterTerminationForCode('parent_run_not_active'), 'aborted');
   assert.equal(rosterTerminationForCode('failed'), 'failed');
   assert.equal(rosterTerminationForCode(undefined), 'failed');
 });
@@ -1515,7 +1521,7 @@ test('T9-PENDING-SLOW-RETRY 快重试耗尽后进慢速持续重试；慢重试�
   assert.equal(notified, 1, '慢重试成功 ⇒ 发终态通知');
 });
 
-test('T9-PENDING-SLOW-CAP 慢重试到上限后停止排程（不无限堆积）、仍留在待报终态表（四轮 P1-2 防失控）', () => {
+test('T9-PENDING-SLOW-CAP 慢重试到上限后停止排程（不无限堆积）且从待报终态表删条目（不再播种，交 portal reaper）（五轮 P1-1）', () => {
   const child = makeRunCtx(CHILD_DB_RUN);
   child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
   child.delegationDir = '/tmp/pending-slow-cap-unused'; child.delegateMaxConcurrent = 2;
@@ -1527,29 +1533,29 @@ test('T9-PENDING-SLOW-CAP 慢重试到上限后停止排程（不无限堆积）
     slowRetryMax: 4, pendingRegistry: pending, onRecorded: () => { throw new Error('不应通知'); },
   });
   assert.equal(scheduledSlow, 4, '慢重试排到 slowRetryMax 次后停（不无限排）');
-  assert.ok(pending.has(CHILD_DB_RUN), '上限后仍留在待报终态表（交重排播种/portal reaper）');
+  assert.ok(!pending.has(CHILD_DB_RUN), '慢重试到顶 ⇒ 从待报终态表删条目（之后不再播种，交 portal reaper / re-claim 收敛，不永久滞留）');
 });
 
-test('T9-PENDING-SLOW-SHUTDOWN 慢重试 timer 登记进 detachedRetryTimers；clearDetachedRetryTimers 一并清 timer+待报终态集（四轮 P1-2 关停）', () => {
+test('T9-PENDING-SLOW-SHUTDOWN 生产默认调度器把慢重试 timer 登记进 detachedRetryTimers；clearDetachedRetryTimers 一并清 timer+待报终态集（五轮测试缺口）', async () => {
   const child = makeRunCtx(CHILD_DB_RUN);
   child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
   child.delegationDir = '/tmp/pending-slow-shut-unused'; child.delegateMaxConcurrent = 2;
-  const before = state.detachedRetryTimers.size;
+  state.detachedRetryTimers.clear(); state.detachedPendingTerminal.clear();
+  // 不注入 scheduleRetry / scheduleSlow ⇒ 走生产默认调度器（setTimeout，登记进 state.detachedRetryTimers）。
   reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
-    recordFn: () => { throw new Error('down'); },
-    scheduleRetry: (fn) => { fn(); return null; }, retryDelays: [1, 1],
-    // scheduleSlow 模拟默认：登记进 state.detachedRetryTimers（关停统一清）
-    scheduleSlow: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); state.detachedRetryTimers.add(t); return t; },
-    slowRetryMs: 60000,
+    recordFn: () => { throw new Error('down forever'); },
+    retryDelays: [1, 1], // 快重试 1ms，会很快耗尽 → 进慢重试
+    slowRetryMs: 60000, // 慢 timer 60s：测试期内不触发，一直挂在集合里，证明默认调度器登记了它
   });
-  assert.ok(state.detachedRetryTimers.size > before, '慢重试 timer 登记进 detachedRetryTimers');
+  await new Promise((r) => setTimeout(r, 40)); // 让 1ms 快重试链跑完 → 进慢重试并登记 60s timer
+  assert.ok(state.detachedRetryTimers.size >= 1, '生产默认调度器把慢重试 timer 登记进 detachedRetryTimers');
   assert.ok(state.detachedPendingTerminal.has(CHILD_DB_RUN), '子进待报终态表（默认 state 表）');
   clearDetachedRetryTimers();
-  assert.equal(state.detachedRetryTimers.size, 0, '关停清空所有重试 timer（含慢 timer）');
+  assert.equal(state.detachedRetryTimers.size, 0, '关停清空所有 timer（含默认登记的慢 timer）');
   assert.equal(state.detachedPendingTerminal.size, 0, '关停清空待报终态集');
 });
 
-test('T9-RETRY-VIA-REPLYTO-IPC replyToParent(detached) 真实通知路径：重试成功后真的向父 worker 发 SUBAGENT_CHILD_TERMINAL（四轮缺口2）', () => {
+test('T9-RETRY-VIA-REPLYTO-IPC replyToParent(detached) 真实通知时序：首次写失败后零通知、重试成功后恰一条 SUBAGENT_CHILD_TERMINAL（五轮测试缺口）', () => {
   const dir = tmpDir();
   fs.mkdirSync(path.join(dir, 'roster', PARENT_RUN), { recursive: true });
   writeRecord(path.join(dir, 'roster', PARENT_RUN), { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
@@ -1557,15 +1563,42 @@ test('T9-RETRY-VIA-REPLYTO-IPC replyToParent(detached) 真实通知路径：重�
   const child = makeRunCtx(CHILD_DB_RUN);
   child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true; child.detachedAckSent = true;
   child.delegationDir = dir; child.delegateMaxConcurrent = 2; child.parentWorker = worker;
-  let calls = 0;
+  let calls = 0; const retryFns = [];
   replyToParent(child, { ok: true, result: { text: 'final', termination: 'end_turn' } }, {
     recordFn: () => { calls += 1; if (calls < 2) throw new Error('fs down'); return { ok: true, record: { state: 'completed' } }; },
-    scheduleRetry: (fn) => { fn(); return null; }, retryDelays: [1, 1],
+    scheduleRetry: (fn) => { retryFns.push(fn); return null; }, // 捕获重试、先不跑
+    retryDelays: [1, 1],
     // 不注入 onRecorded ⇒ 走默认 notifyDetachedChildTerminal（真发 IPC）
   });
+  // 首次写失败、重试已排但未跑 ⇒ 此刻一条通知都不该发（验证“只在成功后发”的时序）。
+  assert.equal(calls, 1, '首次 attempt 失败即返回（重试尚未跑）');
+  assert.equal(sent.filter((m) => m.type === MSG.SUBAGENT_CHILD_TERMINAL).length, 0, '首次失败后、重试未跑前 ⇒ 零通知');
+  retryFns[0](); // 跑重试：第 2 次成功
   const term = sent.filter((m) => m.type === MSG.SUBAGENT_CHILD_TERMINAL);
   assert.equal(calls, 2, '第 2 次（重试）才成功');
   assert.equal(term.length, 1, '重试成功后向父 worker 恰好发一条 SUBAGENT_CHILD_TERMINAL');
   assert.equal(term[0].child_run_id, CHILD_DB_RUN, '通知带子 run_id');
+  state.detachedPendingTerminal.delete(CHILD_DB_RUN);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T9-PENDING-HARD-CAP-EVICT 待报终态表硬上限：满时淘汰最旧、保留最新（不再无界增长/每条刷告警，五轮 P1-1）', () => {
+  const pending = new Map();
+  const mkChild = (id) => {
+    const c = makeRunCtx(id);
+    c.sessionKind = 'subagent'; c.parentRunId = PARENT_RUN; c.detachedBackground = true;
+    c.delegationDir = '/tmp/hardcap-unused'; c.delegateMaxConcurrent = 2;
+    return c;
+  };
+  // 硬上限 2：报 3 个都失败的 detached 子（快/慢重试都不跑，只验证 markPending）⇒ 最旧被踢，保留后两条。
+  for (const id of ['old-1', 'mid-2', 'new-3']) {
+    reportDetachedChildTerminal(mkChild(id), { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+      recordFn: () => { throw new Error('down'); },
+      scheduleRetry: () => null, scheduleSlow: () => null, retryDelays: [1, 1],
+      maxPending: 2, pendingRegistry: pending, onRecorded: () => {},
+    });
+  }
+  assert.equal(pending.size, 2, '硬上限 2：表最多 2 条（无界增长被真正限制）');
+  assert.ok(!pending.has('old-1'), '最旧的 old-1 被淘汰');
+  assert.ok(pending.has('mid-2') && pending.has('new-3'), '较新的 mid-2/new-3 保留');
 });

@@ -737,16 +737,18 @@ function subagentExitCode(ctx) {
 /**
  * issue #1303（评审 #1322 三轮 P1-2）：错误码 → 名册 `termination` 的**唯一**归一表。portal 终态
  * （`onWorkerExit` 的 `failBody.termination.reason`）与 detached 名册回报（`reportDetachedChildTerminal`
- * 的 `outcome.termination`）都走它 ⇒ 强杀路径两边逐字同值。评审 #1322 四轮 P1：`timeout` **不是**引擎合法
- * `termination.reason`（九值枚举无它，且不在前端 RUN_FAIL/RUN_TERMINATION_SYSERR 集合）⇒ timeout 归一为 `aborted`，
- * 事实留在 `error.code`（timeout/child_timeout）与 `dropReason`。
+ * 的 `outcome.termination`）都走它 ⇒ 强杀路径两边逐字同值。评审 #1322 五轮 P1：引擎 `termination.reason` 全集是
+ * **十值**（end_turn/no_tool/stall/max_rounds_cap/judge_done/continuation_exhausted/final_guard_unverified/aborted/failed/**persistence_failed**），**无 `timeout`**；且前端把 `aborted` 语义定为“用户主动停止”（中性分隔条），
+ * 把 timeout 归 `aborted` 会误显为用户停止 ⇒ timeout 家族（`child_timeout`/`ipc_timeout`）统一归为合法值 **`failed`**
+ *（`rosterTerminationForCode` 默认分支），事实留在 `error.code`（timeout）与 `dropReason`（child_timeout）；`aborted` 只给真用户/级联停止。
  */
 function rosterTerminationForCode(code) {
-  // 引擎 `termination.reason` 枚举无 `timeout`（九值：end_turn/no_tool/stall/max_rounds_cap/judge_done/
-  // continuation_exhausted/final_guard_unverified/aborted/failed）。宿主强判的 timeout 归一成合法 `aborted`，
-  // 事实留在 `error.code`（timeout/child_timeout）——前端红色分级与失败补拉都认 `aborted`，不认 `timeout`。
-  if (code === 'aborted' || code === 'parent_gone' || code === 'lease_lost' || code === 'revoked' || code === 'stop_request' || code === 'child_cancel'
-    || code === 'timeout' || code === 'child_timeout' || code === 'ipc_timeout') return 'aborted';
+  // 引擎 `termination.reason` 全集十值（end_turn/no_tool/stall/max_rounds_cap/judge_done/continuation_exhausted/
+  // final_guard_unverified/aborted/failed/persistence_failed），**无 `timeout`**。评审 #1322 五轮 P1：`aborted` 在前端 = 用户
+  // 主动停止（中性分隔条），把 timeout 归 `aborted` 会误显为用户停止 ⇒ timeout 家族**不归 aborted**，而是落到下面默认
+  // `failed`（红色、与真失败同格），事实留在 `error.code`。`aborted` 只给真用户/级联停止。
+  if (code === 'aborted' || code === 'parent_gone' || code === 'parent_run_not_active' || code === 'lease_lost' || code === 'revoked' || code === 'stop_request' || code === 'stop_heartbeat' || code === 'child_cancel') return 'aborted';
+  // timeout 家族（timeout/child_timeout/ipc_timeout）与其余额外值 ⇒ 引擎合法值 `failed`（不谎报为用户停止）。
   return 'failed';
 }
 
@@ -792,10 +794,11 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
       ...(result?.usage !== undefined ? { usage: result.usage } : {}),
     };
   } else {
-    // 评审 #1322 三轮 P1-2：aborted/timeout/failed 的归一走 `rosterTerminationForCode`（与 onWorkerExit portal 同源）。
+    // 评审 #1322 三轮 P1-2 + 五轮 P1：aborted/failed 的归一走 `rosterTerminationForCode`（与 onWorkerExit portal 同源）。
+    // timeout 家族现在归 `failed` ⇒ 走下面 `{ok:false,error}`（recordChildTerminal 对 ok:false 恒写 failed）⇒ portal termination.reason
+    // 与 roster outcome 逐字同值 `failed`；真用户/级联停止（aborted）走 `{ok:true, termination:'aborted'}`。
     const term = rosterTerminationForCode(error?.code);
     if (term === 'aborted') outcome = { ok: true, text: '', termination: 'aborted' };
-    else if (term === 'timeout') outcome = { ok: true, text: '', termination: 'timeout' };
     else outcome = { ok: false, error };
   }
   // 终态写只走 recordChildTerminal（幂等：已终态⇒alreadyTerminal、不重写）。**成功 = ok:true（含 alreadyTerminal）**；
@@ -811,8 +814,8 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
     state.detachedRetryTimers.add(t);
     return t;
   });
-  // 评审 #1322 四轮 P1-2：快重试耗尽后进「慢速持续重试」——每 slowMs（默认 30s）一次，最多 slowMax 次（默认 20 ⇒ ~10min），
-  // 写成功即删表 + 通知；上限后仍失败留在表里交重排播种/portal reaper。慢 timer 同样登记进 detachedRetryTimers（shutdown 统一 clearTimeout）。
+  // 评审 #1322 四轮 P1-2 / 五轮 P1-1：快重试耗尽后进「慢速持续重试」——每 slowMs（默认 30s）一次，最多 slowMax 次（默认 20 ⇒ ~10min），
+  // 写成功即删表 + 通知；**上限到顶后从表里删条目**（不再播种，交 portal reaper / re-claim 收敛）。慢 timer 同样登记进 detachedRetryTimers（shutdown 统一 clearTimeout）。
   const scheduleSlow = deps.scheduleSlow ?? scheduleRetry;
   const slowMs = Number.isInteger(deps.slowRetryMs) && deps.slowRetryMs > 0 ? deps.slowRetryMs : 30_000;
   const slowMax = Number.isInteger(deps.slowRetryMax) && deps.slowRetryMax >= 0 ? deps.slowRetryMax : 20;
@@ -821,12 +824,17 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
   // issue #1303（评审 #1322 三轮 P1-1）：待完成终态登记表（runId→ctx）。终态**写成功**才出表；写失败/耗尽**留在表里**，
   // 供重排后的父 worker 在 WORKER_READY 播种进 detachedLive（名册仍 running，不能被 reconcile 判 interrupted），直到成功或关停。
   const pending = deps.pendingRegistry ?? state.detachedPendingTerminal;
-  // 软上限告警（不丢弃）：长期运行下未收敛子数异常高 ⇒ 告警（慢重试会逐步清掉成功项，上限只是防失控）。
-  const MAX_PENDING = Number.isInteger(deps.maxPending) && deps.maxPending > 0 ? deps.maxPending : 1000;
+  // 硬上限（评审 #1322 五轮 P1-1）：防表无限增长——满时淘汰最旧（Map 保持插入序），给最新让位；只在实际淘汰时告警一条，不再“每条新增都刷告警”。
+  const HARD_CAP = Number.isInteger(deps.maxPending) && deps.maxPending > 0 ? deps.maxPending : 1000;
   const markPending = () => {
     if (!pending) return;
-    if (!pending.has(runId) && pending.size >= MAX_PENDING) {
-      log('warn', 'detached pending-terminal registry large', { size: pending.size, cap: MAX_PENDING, run_id: runId });
+    if (!pending.has(runId)) {
+      while (pending.size >= HARD_CAP) {
+        const oldest = pending.keys().next().value; // Map 按插入序 ⇒ 首个即最旧
+        if (oldest === undefined) break;
+        pending.delete(oldest);
+        log('warn', 'detached pending-terminal registry at hard cap, evicted oldest (portal reaper backstops)', { evicted_run_id: oldest, cap: HARD_CAP });
+      }
     }
     pending.set(runId, childCtx);
   };
@@ -875,8 +883,9 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
       if (r.done) { succeed(r.res); return; }
       n += 1;
       if (n >= slowMax) {
-        // 慢重试上限：仍留在 detachedPendingTerminal（名册可能仍未写），交重排播种 / portal reaper；不再排避免无限堆积。
-        log('warn', 'detached child terminal slow retries capped (kept pending for reseed/reaper)', { run_id: runId, slowAttempts: n });
+        // 评审 #1322 五轮 P1-1：慢重试到顶 ⇒ **从待报终态表删条目**（之后不再播种，交 portal reaper / re-claim 兜底收敛），避免条目永久滞留。
+        if (pending) pending.delete(runId);
+        log('error', 'detached child terminal slow retries exhausted, dropped from pending (portal reaper / re-claim backstops)', { run_id: runId, slowAttempts: n });
         return;
       }
       tick();
@@ -2369,8 +2378,8 @@ function onWorkerExit(ctx, code, signal) {
     const term = rosterTerminationForCode(code);
     if (ctx.claimToken && ctx.dropReason !== 'lease_lost' && ctx.dropReason !== 'revoked') {
       // item P1a（issue #1301 复核）：state/error 与 onWorkerFinished 的 body 口径一致——
-      // 用户中止（aborted）同 finished；timeout/failed 是 failed 且带 error。评审 #1322 四轮 P1：termination 归一为
-      // 引擎合法值（timeout→aborted），但 aborted/finished 的区分按**事实**（code），timeout 事实留在 error.code。
+      // 用户中止（aborted）同 finished；timeout/failed 是 failed 且带 error。评审 #1322 五轮 P1：termination 归一为
+      // 引擎合法值（timeout→failed，不再归 aborted），但 aborted/finished 的区分按**事实**（code），timeout 事实留在 error.code。
       const aborted = code === 'aborted';
       const failBody = {
         state: aborted ? 'finished' : 'failed',
@@ -2495,7 +2504,7 @@ async function onWorkerFinished(ctx, msg) {
   // 已是 timeout，这里不能再让 portal 落 aborted）。无宿主裁决（hostReasonOverride=null）⇒ body 逐字不变。
   const hostReasonOverride = ctx.sessionKind === 'subagent' ? hostAuthoritativeChildReason(ctx) : null;
   if (hostReasonOverride) {
-    // 评审 #1322 四轮 P1：termination 用引擎**合法值**（timeout→aborted），事实留在下面的 error.code；state 仍按事实（timeout→failed）。
+    // 评审 #1322 五轮 P1：termination 用引擎**合法值**（timeout→failed，不再归 aborted——前端把 aborted 当用户停止），事实留在下面的 error.code；state 按事实（timeout→failed）。
     body.termination = { reason: rosterTerminationForCode(hostReasonOverride) };
     body.state = hostReasonOverride === 'aborted' ? 'finished' : 'failed';
     if (hostReasonOverride === 'timeout') {
