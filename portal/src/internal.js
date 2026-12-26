@@ -238,6 +238,79 @@ export function assembleTicket({
   };
 }
 
+/**
+ * ticket 的「宿主级提示词」渲染（issue #1300 从 `tryClaim` 抽出，claim 与子 ticket **共用同一份**）。
+ *
+ * 为什么抽出来：M1 之后子 run 由 agentd 另起的普通 worker 执行，它吃的也是 ticket。缺 `agents_md`
+ * 就没有平台约定段、缺 `engine_prompts` 就回落引擎内置（折叠摘要器/判官提示词与平台不一致）、
+ * 缺 `role_name`/`role_description` 就没有角色提示——四样都在 `assembleTicket` 的形参里，
+ * 只有渲染入口是共用的才谈得上「与 claim 同源」。`resolveEffectiveAgentsMd` / `resolveEnginePrompts` /
+ * `loadResolved` 是 portal 唯一那份渲染入口（与盘上那份文件同一个函数、同一份 DB 输入）。
+ *
+ * 纪律（与抽出前逐字一致）：**绝不因为渲染不出来而阻断**——抛出去 ⇒ ticket 发不出去 ⇒
+ * 主 run 卡在队列里 / 子会话白生一个 run。`loadResolved`→`readRow` 本不抛（读失败 / 超时 / 无行都
+ * 折成 fallback resolved），两处 resolver 拿到 fallback 后天然回落内置 / `{}`；外层 try/catch 是纵深。
+ * issue #1182 优化 5：`platform_prompts` 一行**只读一次**，agents_md 与 engine_prompts 共用 `sharedResolved`
+ * ⇒ 读失败时全站只留一条可定位 warn（`claim-engine-prompts.test.js` 钉着这条判据）。
+ *
+ * @param {string} [what] 可观测性用词（默认 `claim` ⇒ warn 文案与抽出前逐字相同）
+ * @returns {Promise<{agentsMd: string|null, enginePrompts: object|null}>}
+ */
+async function resolveTicketPromptOverrides({ pool, container, user, log, what = 'claim' }) {
+  let sharedResolved = null;
+  // 读超时旋钮每次只读**一次**：非法形状时 `readTimeoutMs` 要留一条 warn，而下面三处读取
+  // （`loadResolved` / `resolveEffectiveAgentsMd` 里的语言与 git host）各自默认值都调它一次
+  // ⇒ 不传就是一条非法 env 刷好几条一样的 warn（#1254 评审必修 2）。
+  const promptsReadTimeoutMs = readTimeoutMs({ log });
+  try {
+    sharedResolved = (await loadResolved({ pool, log, timeoutMs: promptsReadTimeoutMs })).resolved;
+  } catch (err) {
+    // loadResolved 本不抛，这是纵深：真抛了也不能把 ticket 发不出去。
+    log?.warn?.(`[internal] platform prompts read failed, ${what} ticket ships without overrides: ${String(err?.message ?? err)}`);
+  }
+
+  let agentsMd = null;
+  try {
+    // 注意：`container.fde_name` 在某些注入下是会抛的 getter ⇒ 访问必须留在 try 内（旧行为：抛了
+    //   被下面 catch 接住、留一条可定位 warn，ticket 照发）。
+    const seatName = typeof container?.fde_name === 'string' ? container.fde_name : '';
+    if (seatName === '') {
+      // 没有工位名就渲染不出标识行（会落示例名 `example`），宁可不注入也不给一份署名错的正文。
+      log?.warn?.(`[internal] no fde_name on container, ${what} ticket ships without agents_md`);
+    } else {
+      // 语言取属主 `users.locale`（`authenticateContainer` 已顺带 JOIN 取出 ⇒ 零额外查询），
+      // 归一后传进去；脏值 ⇒ `undefined` ⇒ 由 `resolveEffectiveAgentsMd` 自己按工位属主查。
+      const eff = await resolveEffectiveAgentsMd({
+        pool, fdeName: seatName, locale: normalizeLocale(user?.locale) ?? undefined, log, resolved: sharedResolved,
+        timeoutMs: promptsReadTimeoutMs,
+      });
+      // 注入的是**正文**（`body`），不是整份「文件」（`text` 含标识行，那是文件时代的口径）。
+      if (typeof eff?.body === 'string' && eff.body.trim() !== '') {
+        // issue #1177 片 A：正文里的 `{{language}}` 占位符按属主语言替换（与上面同一个
+        // `normalizeLocale` 口径；脏值/没设 ⇒ null ⇒ 占位符落「跟随用户消息的语言」）。
+        // **不含占位符 ⇒ 逐字节不变** ⇒ 没写过这个占位符的现有正文零影响。
+        agentsMd = renderLanguageToken(eff.body, normalizeLocale(user?.locale));
+      }
+    }
+  } catch (err) {
+    log?.warn?.(`[internal] platform prompt render failed, ${what} ticket ships without agents_md: ${String(err?.message ?? err)}`);
+  }
+
+  // issue #1177 片 B：引擎提示词（judge 5 段 + 摘要器 2 段）与 `agents_md` 同一个时点、同一个纪律。
+  // `resolveEnginePrompts` 自己永不抛（读失败 ⇒ `{}`）；这层 try/catch 是纵深。
+  // 空对象 ⇒ `assembleTicket` 不写 `engine_prompts` 键（形状逐字节不变）。
+  let enginePrompts = null;
+  try {
+    const ep = await resolveEnginePrompts({ pool, locale: normalizeLocale(user?.locale), log, resolved: sharedResolved });
+    if (ep && Object.keys(ep).length > 0) enginePrompts = ep;
+  } catch (err) {
+    log?.warn?.(`[internal] engine prompt render failed, ${what} ticket ships without engine_prompts: ${String(err?.message ?? err)}`);
+  }
+
+  return { agentsMd, enginePrompts };
+}
+
+
 /** 事件载荷合法性：payload 必须为 JSON 对象（portal.md §9.4）。 */
 export function validateEventPayload(payload) {
   return payload !== null && typeof payload === 'object' && !Array.isArray(payload);
@@ -437,66 +510,10 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   // 事务内落树），注入成为死重；thinking 模型还会因 `reasoning_content must be passed back` 被上游拒
   // （deploy/migrations/0007 头部实证）。会话上下文唯一来源 = transcript resume。
 
-  // issue #261214-21：平台提示词在 **run 启动时**注入。渲染走 portal 唯一那份入口
-  // （`platform-prompts.js#resolveEffectiveAgentsMd` ⇒ `materializer.js#renderHomeAgentsMd`），
-  // 与「盘上那份文件」用的是同一个函数、同一份 DB 输入 ⇒ 两边不可能漂。
-  // 语言取容器属主的 `users.locale`（`authenticateContainer` 已顺带 JOIN 取出 ⇒ 零额外查询），
-  // 归一后传进去；脏值 ⇒ `undefined` ⇒ 由 `resolveEffectiveAgentsMd` 自己按工位属主查（今天的行为）。
-  // 代价：每次 claim 多一条 `SELECT ... FROM platform_prompts`（claim 是「每个 run 一次」，不是每轮）。
-  // 纪律：**绝不因为渲染不出来而阻断 claim**——抛出去 ⇒ ticket 发不出去 ⇒ run 卡在队列里。
-  // issue #1182 优化 5：`platform_prompts` 一行只读一次，agents_md 与 engine_prompts 共用同一份 `resolved`
-  //   （旧版分别调 `resolveEffectiveAgentsMd` 与 `resolveEnginePrompts`，各发一条 `FROM platform_prompts`）。
-  //   `loadResolved`→`readRow` 永不抛（读失败 / 超时 / 无行都折成 fallback resolved），故这条读不阻断 claim；
-  //   两处 resolver 拿到 fallback（各列空串）后天然回落内置 / `{}`，纪律不变。
-  let sharedResolved = null;
-  // 读超时旋钮每次 claim 只读**一次**：非法形状时 `readTimeoutMs` 要留一条 warn，而下面三处读取
-  // （`loadResolved` / `resolveEffectiveAgentsMd` 里的语言与 git host）各自默认值都调它一次
-  // ⇒ 不传就是一条非法 env 刷好几条一样的 warn（#1254 评审必修 2）。
-  const promptsReadTimeoutMs = readTimeoutMs({ log });
-  try {
-    sharedResolved = (await loadResolved({ pool, log, timeoutMs: promptsReadTimeoutMs })).resolved;
-  } catch (err) {
-    // loadResolved 本不抛，这是纵深：真抛了也不能把 claim 打死。
-    log?.warn?.(`[internal] platform prompts read failed, claim ticket ships without overrides: ${String(err?.message ?? err)}`);
-  }
-
-  let agentsMd = null;
-  try {
-    // 注意：`container.fde_name` 在某些注入下是会抛的 getter ⇒ 访问必须留在 try 内（旧行为：抛了
-    //   被下面 catch 接住、留一条可定位 warn，claim 不受影响）。
-    const seatName = typeof container?.fde_name === 'string' ? container.fde_name : '';
-    if (seatName === '') {
-      // 没有工位名就渲染不出标识行（会落示例名 `example`），宁可不注入也不给一份署名错的正文。
-      log?.warn?.('[internal] no fde_name on container, claim ticket ships without agents_md');
-    } else {
-      const eff = await resolveEffectiveAgentsMd({
-        pool, fdeName: seatName, locale: normalizeLocale(user?.locale) ?? undefined, log, resolved: sharedResolved,
-        timeoutMs: promptsReadTimeoutMs,
-      });
-      // 注入的是**正文**（`body`），不是整份「文件」（`text` 含标识行，那是文件时代的口径）。
-      if (typeof eff?.body === 'string' && eff.body.trim() !== '') {
-        // issue #1177 片 A：把正文里的 `{{language}}` 占位符按**容器属主**语言替换（归一口径与上面
-        //   `resolveEffectiveAgentsMd` 传 locale 同一个 `normalizeLocale`；脏值/没设 ⇒ null ⇒ 占位符落
-        //   「跟随用户消息的语言」）。**不含占位符 ⇒ 逐字节不变** ⇒ 没写过这个占位符的现有正文零影响。
-        agentsMd = renderLanguageToken(eff.body, normalizeLocale(user?.locale));
-      }
-    }
-  } catch (err) {
-    log?.warn?.(`[internal] platform prompt render failed, claim ticket ships without agents_md: ${String(err?.message ?? err)}`);
-  }
-
-  // issue #1177 片 B：引擎提示词（judge 5 段 + 摘要器 2 段）与 `agents_md` 同一个时点、同一个纪律：
-  // 渲染不出来只 warn、**绝不阻断 claim**。语言取容器属主 `users.locale`（与上面 `{{language}}` 渲染同一个
-  // `normalizeLocale` 口径）。`resolveEnginePrompts` 自己永不抛（读失败 ⇒ `{}`）；这里再包一层 try/catch
-  // 是纵深：万一读侧改动引入新抛错，也不能把 claim 打死。空对象 ⇒ assembleTicket 不写 engine_prompts 键。
-  // issue #1182 优化 5：`resolved: sharedResolved` 复用上面那一次读 ⇒ 不再发第二条 `FROM platform_prompts`。
-  let enginePrompts = null;
-  try {
-    const ep = await resolveEnginePrompts({ pool, locale: normalizeLocale(user?.locale), log, resolved: sharedResolved });
-    if (ep && Object.keys(ep).length > 0) enginePrompts = ep;
-  } catch (err) {
-    log?.warn?.(`[internal] engine prompt render failed, claim ticket ships without engine_prompts: ${String(err?.message ?? err)}`);
-  }
+  // 平台提示词正文 + 引擎提示词（issue #261214-21 · #1177 片 B · #1182 优化 5）与角色名/描述
+  // （issue #1237 切片 2a-2）。issue #1300 起这段搬进 `resolveTicketPromptOverrides`：claim 与子 ticket
+  // 共用**同一份**渲染入口与纪律（读/渲染失败只 warn、绝不阻断；键缺省），不再有两份会漂的调用序列。
+  const { agentsMd, enginePrompts } = await resolveTicketPromptOverrides({ pool, container, user, log });
 
   return assembleTicket({
     queueId: row.queue_id,
@@ -2954,11 +2971,20 @@ export const SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32;
  */
 function assembleSubagentTicket({
   queueId, claimToken, leaseUntil, run, project, message, reviewOnly, user, baseDomain,
+  agentsMd = null, enginePrompts = null,
 }) {
   const ticket = assembleTicket({
     queueId,
     claimToken,
     leaseUntil,
+    // issue #1300 补口：子 ticket 也是**普通 worker 要吃的 ticket**，宿主级四样一样不能缺
+    //   （缺 `agents_md` ⇒ 没有平台约定段；缺 `engine_prompts` ⇒ 回落引擎内置，折叠摘要器/判官
+    //   提示词与平台不一致；缺角色名/描述 ⇒ 没有角色提示）。渲染走 claim 那份共用入口
+    //   （`resolveTicketPromptOverrides`），角色名/描述与 `git_identity`/`locale` 同源同一个 `user` 对象。
+    agentsMd,
+    enginePrompts,
+    roleName: user?.role_name ?? null,
+    roleDescription: user?.role_description ?? null,
     run: { ...run, max_rounds: null, review_only: reviewOnly === true ? true : null },
     project,
     message,
@@ -3089,6 +3115,15 @@ export async function createSubagentSession(pool, {
       en: 'a subagent session cannot itself be a parent (depth is capped at 1)',
     });
   }
+
+  // issue #1300 补口：子 ticket 与 claim ticket **同形** ⇒ 宿主级提示词也得渲染。两点口径：
+  //   ① **只在 ticket 模式渲染**：旧模式（不带 `task`）不读库、不渲染 ⇒ 响应形状逐字不变；
+  //   ② **开事务之前算**：`platform_prompts` 与子的建行无关，读慢/读失败都不该把子会话的建行
+  //     卡在事务里，更不能让已建好的子因提示词渲染失败而回滚（纪律：只 warn、键缺省）。
+  const promptOverrides = ticketMode
+    // warn 文案里的 `what` 只影响可定位性（默认 `claim` 与抽出前逐字相同），这里报的是子派生。
+    ? await resolveTicketPromptOverrides({ pool, container, user, log, what: 'subagent' })
+    : { agentsMd: null, enginePrompts: null };
 
   const client = await pool.connect();
   // `committed` 不是装饰：已提交的连接上再 ROLLBACK，Postgres 会回一条「there is no transaction in
@@ -3264,6 +3299,8 @@ export async function createSubagentSession(pool, {
         ticket: assembleSubagentTicket({
           queueId: row.queue_id ?? null,
           claimToken: row.claim_token,
+          agentsMd: promptOverrides.agentsMd,
+          enginePrompts: promptOverrides.enginePrompts,
           leaseUntil: row.lease_until,
           run: {
             id: row.run_id, session_id: childSessionId,
@@ -3373,6 +3410,8 @@ export async function createSubagentSession(pool, {
       ticket: assembleSubagentTicket({
         queueId: issued?.id ?? null,
         claimToken: issuedToken,
+        agentsMd: promptOverrides.agentsMd,
+        enginePrompts: promptOverrides.enginePrompts,
         leaseUntil: issuedLease,
         run: {
           id: runId,

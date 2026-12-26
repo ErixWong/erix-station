@@ -23,7 +23,8 @@ const PARENT_CLAIM = 'parent-claim-token';
 
 /** 最小可用假池：按语句文本分流 + 记录事务语句序列（顺序断言是这里的重点，不是装饰）。 */
 class Pool {
-  constructor({ sessions = [], runs = [], leases = [], childSessions = [], childRows = [], parentSessionMissing = false } = {}) {
+  constructor({ sessions = [], runs = [], leases = [], childSessions = [], childRows = [], parentSessionMissing = false,
+    platformPromptRow, platformPromptThrows, fdeGitHost } = {}) {
     this.parentSessionMissing = parentSessionMissing;
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
@@ -50,6 +51,17 @@ class Pool {
     this.transcript = [];
     this.lastSeq = 0;
     this.childModel = 'claude-sonnet-4';
+    // issue #1300 补口：平台提示词那一行（默认给一段非空正文 + judge/摘要器，让子 ticket 的
+    // `agents_md`/`engine_prompts` 真能渲染出来）与 git host。置 null / throws 即测降级。
+    this.platformPromptRow = platformPromptRow === undefined
+      ? { agents_md_override: '平台约定正文：先读仓再动手。', title_prompt: '', coach_judge_prompt: '',
+        engine_judge_prompt_system: 'JUDGE_SYS', engine_judge_prompt_intro: 'JUDGE_INTRO',
+        engine_judge_prompt_instruction: 'JUDGE_INSTR', engine_judge_prompt_direction: 'JUDGE_DIR',
+        engine_judge_prompt_appendix: 'JUDGE_APPX', summarizer_prompt_system: 'SUM_SYS',
+        summarizer_prompt_guide: 'SUM_GUIDE' }
+      : platformPromptRow;
+    this.platformPromptThrows = platformPromptThrows === true;
+    this.fdeGitHost = fdeGitHost ?? null;
     this.txLog = [];
     this.sqlLog = [];
   }
@@ -257,6 +269,17 @@ class Pool {
       }
       // 其余都是诊断/事件类的旁路读（run_events 等）：空集就是它们的合法答案。
       return { rows: [] };
+    }
+    // ⑮ issue #1300 补口：子 ticket 的宿主级提示词渲染（与 claim 同一入口）会发两条读：
+    //   `FROM platform_prompts`（一行兼 feeds agents_md 与 engine_prompts）与 FDE 托管 git host。
+    //   旧模式（不带 task）根本不渲染 ⇒ 这两条分流对旧用例是惰的。
+    if (/\bFROM platform_prompts\b/i.test(q)) {
+      if (this.platformPromptThrows === true) throw new Error('platform_prompts read exploded');
+      const row = this.platformPromptRow;
+      return { rows: row ? [{ updated_at: null, updated_by: null, ...row }] : [] };
+    }
+    if (/\bFROM users u\b[\s\S]*\bfde_git_accounts\b/i.test(q)) {
+      return { rows: this.fdeGitHost ? [{ base_url: this.fdeGitHost }] : [] };
     }
     throw new Error(`假池未登记的语句：${sql.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
   }
@@ -588,7 +611,16 @@ test('T7 #1299 父会话 kind≠main ⇒ 409 subagent_session_conflict，不开�
 const TASK = '把 portal/src/internal.js 里的租约逻辑读一遍，列出可复用的辅助函数';
 
 /** 新模式调用：与 `call` 同一套夹具，只是带上 `task`。 */
+const FDE_NAME = 'alice';
+const ROLE_NAME = 'FDE 交付工程师';
+const ROLE_DESCRIPTION = '负责把需求落成可运行的交付，并把结论写回会话。';
+
+// issue #1300 补口：新模式（ticket 模式）的容器/属主夹具带上 `fde_name` + `locale` + 角色名描述——
+// 子 ticket 的 `agents_md` 要有署名工位、`role_name`/`role_description` 要有值，缺一样那一格就渲染不出来。
 const callTask = (pool, over = {}) => call(pool, {
+  container: { id: CONTAINER, fde_name: FDE_NAME },
+  user: { id: USER, login: 'alice', display_name: 'Alice', email: 'alice@example.test', locale: 'zh-CN',
+    role_name: ROLE_NAME, role_description: ROLE_DESCRIPTION },
   body: { parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN, child_run_id: CHILD_RUN, task: TASK },
   ...over,
 });
@@ -654,6 +686,22 @@ test('N2 新模式：回完整子 ticket（子自己的 message_id / resume=fals
     'max_rounds', 'review_only', 'resume', 'attachments']) {
     assert.ok(key in t.run, `ticket.run.${key} 必须在场`);
   }
+
+  // issue #1300 补口（判据）：子 worker 吃的是**同一个 ticket 形状**，宿主级四样必须与 claim 同源同现。
+  // 缺 `agents_md` ⇒ 没有平台约定段；缺 `engine_prompts` ⇒ 引擎回落内置（折叠摘要器/判官与平台不一致）；
+  // 缺 `role_name`/`role_description` ⇒ 没有角色提示。值与形状口径逐字照 claim（见 claim-engine-prompts.test.js）。
+  assert.equal(t.run.role_name, ROLE_NAME, 'role_name 来自属主角色（与 claim 同源）');
+  assert.equal(t.run.role_description, ROLE_DESCRIPTION, 'role_description 同上');
+  assert.equal(t.run.locale, 'zh-CN', 'locale 同源（`assembleTicket` 从 gitIdentity.locale 归一）');
+  assert.ok(String(t.run.agents_md).includes('平台约定正文'),
+    `agents_md 是平台提示词**正文**（不是文件全文），实际：${JSON.stringify(t.run.agents_md)}`);
+  assert.deepEqual(t.run.engine_prompts, {
+    judge: {
+      system: 'JUDGE_SYS', intro: 'JUDGE_INTRO', instruction: 'JUDGE_INSTR',
+      direction: 'JUDGE_DIR', appendix: 'JUDGE_APPX',
+    },
+    summarizer: { system: 'SUM_SYS', promptGuide: 'SUM_GUIDE' },
+  }, 'engine_prompts = judge 五键 + summarizer 两键（与 claim 逐字同形状）');
 });
 
 test('N2b 新模式：review_only 继承父（父是只读审查 run ⇒ 子也是；否则恒 null）', async () => {
@@ -812,4 +860,49 @@ test('N11 新模式：子在 running 时，getSession 读得到 task 那条用�
   await call(legacyPool);
   const legacyView = await getSession(legacyPool, { userId: USER, sessionId: CHILD_UUID });
   assert.equal(legacyView.messages.length, 0, '旧模式（无 task）不写消息：读侧形状不变');
+});
+
+test('N12 降级：platform_prompts 读失败 ⇒ 子 ticket 照出，engine_prompts 键不出现（角色仍在）', async () => {
+  const warns = [];
+  const pool = basePool({ platformPromptThrows: true });
+  const res = await callTask(pool, { log: { log() {}, warn: (m) => warns.push(String(m)) } });
+  const t = res.ticket;
+
+  assert.ok(t && t.run, '读失败绝不阻断派生：ticket 必须在场（旧行为也是「渲染失败只 warn」）');
+  assert.ok(typeof t.run.message_id === 'string' && t.run.message_id !== '', '子的身份字段不受影响');
+  assert.ok(!('engine_prompts' in t.run), '读不到 ⇒ 整个键不出现（与 claim 逐字同口径，见 #1177B-4）');
+  assert.ok(!String(t.run.agents_md ?? '').includes('平台约定正文'),
+    '读失败 ⇒ `agents_md` 回落引擎内置正文（不是把 override 空串当正文）；键是否出现由内置文本决定，与 claim 同一行为');
+  assert.equal(t.run.role_name, ROLE_NAME, '角色名描述来自 `user`（不依赖提示词读）⇒ 仍在');
+  assert.equal(t.run.role_description, ROLE_DESCRIPTION);
+  assert.equal(warns.filter((w) => /platform_prompts|platform prompt/i.test(w)).length, 1,
+    `只允许一条来自 readRow 的可定位 warn，实际：${JSON.stringify(warns)}`);
+  assert.equal(pool.sqlLog.filter((x) => /FROM platform_prompts/i.test(x)).length, 1,
+    '一次派生只读一行（agents_md 与 engine_prompts 共用同一份 resolved，#1182 优化 5 同源）');
+  assert.equal(pool.txLog.filter((x) => x === 'COMMIT').length, 1, '提示词读失败不回滚已建的子');
+});
+
+test('N12b 重放分支也带宿主级四样（agentd 重试走的就是重放那条路）', async () => {
+  const pool = basePool();
+  const first = await callTask(pool);
+  const replay = await callTask(pool); // 同 child_run_id + 同 task ⇒ replayed
+  assert.equal(replay.replayed, true, '夹具前提：这是重放分支');
+
+  for (const [label, t] of [['新建', first.ticket], ['重放', replay.ticket]]) {
+    assert.equal(t.run.role_name, ROLE_NAME, `${label}分支都要有 role_name`);
+    assert.equal(t.run.role_description, ROLE_DESCRIPTION, `${label}分支都要有 role_description`);
+    assert.ok(String(t.run.agents_md).includes('平台约定正文'), `${label}分支都要有 agents_md`);
+    assert.ok(t.run.engine_prompts?.judge?.system === 'JUDGE_SYS', `${label}分支都要有 engine_prompts`);
+  }
+  assert.deepEqual(replay.ticket.run, first.ticket.run,
+    '重放的 ticket 与新建逐字相同（不能让重试的子 worker 拿到一份缺字段的）');
+});
+
+test('N13 旧模式（不带 task）根本不渲染：一条 platform_prompts 读都不发', async () => {
+  const pool = basePool();
+  const res = await call(pool); // 只带旧三件套
+  assert.deepEqual(Object.keys(res), ['session_id', 'run_id', 'claim_token', 'lease_until', 'replayed']);
+  assert.ok(!pool.sqlLog.some((s) => /FROM platform_prompts/i.test(s)),
+    '旧 agentd 不吃 ticket ⇒ 不渲染、不读库（派生路径的成本不得因补口上涨）');
+  assert.ok(!pool.sqlLog.some((s) => /fde_git_accounts/i.test(s)));
 });
