@@ -227,6 +227,16 @@ process.on('message', (msg) => {
       }
       break;
     }
+    // issue #1303 T9：取消后台子的回包——**整条消息** resolve（调用方 `submitCancelRequest` 需要 ok / aborted / reason
+    // 才能判「真取消了」还是「没找到」，只递 result 会把降级信息丢掉）。与 MCP 回包同口径。
+    case MSG.SUBAGENT_CANCEL_RESPONSE: {
+      const p = pendingStore.get(msg.req_id);
+      if (p) {
+        pendingStore.delete(msg.req_id);
+        p.resolve(msg);
+      }
+      break;
+    }
     case MSG.STEER_ARM:
       // 只装标记（见上面 steerArmed 的注释）。重复投递幂等；run 已结束时无 abortController 也无妨。
       steerArmed = true;
@@ -1343,11 +1353,25 @@ async function startRun(msg) {
         // issue #1301（M1）：远程薄壳——把「跑一个子 run」转成一条**可中止、有界超时**的 IPC 给 agentd。
         // `signal` 由 `runChild` 合成（父 abort + 请求 signal + 子取消 + 宿主超时）；`deadlineMs` 交 agentd 计时，
         // worker 侧的 `timeoutMs` 只是“agentd 本身卡死”时的兵（取 deadline + 宽限缓冲，让 agentd 的回包先到）。
-        submitRunRequest: ({ childRunId, task, cwd: childCwd, deadlineMs, signal }) => ipcRequest(
+        submitRunRequest: ({ childRunId, task, cwd: childCwd, deadlineMs, signal, background }) => ipcRequest(
           MSG.SUBAGENT_RUN_REQUEST,
-          { run_id: runId, child_run_id: childRunId, task, cwd: childCwd, deadlineMs },
+          // issue #1303 T9：`background` 透传给 agentd——真的后台 ⇒ agentd **立即**回 detached ack（子已起、
+          // 在跑），不等子终态；`max_concurrent` 是父侧 delegate 的并发上限，agentd 报终态时用它 `release`
+          // （`release` 只扫 `[0,maxConcurrent)` 的槽，不一致就漏还 ⇒ 必须与 acquire 同值）。
+          { run_id: runId, child_run_id: childRunId, task, cwd: childCwd, deadlineMs,
+            ...(background === true ? { background: true } : {}), max_concurrent: delegateMax.value },
           { signal, timeoutMs: (Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : delegateTimeout.value) + 30_000 },
         ),
+        // issue #1303 T9：取消一个不在本进程 owned 的（脱离式）后台子 ⇒ 转交 agentd abort。
+        // 整条回包 resolve：`{ok:true,aborted:true}` ⇒ 返回（库展开）；否则抛错 → cancel_failed。
+        submitCancelRequest: ({ childRunId }) => ipcRequest(
+          MSG.SUBAGENT_CANCEL_REQUEST,
+          { run_id: runId, child_run_id: childRunId },
+          { timeoutMs: 15_000 },
+        ).then((msg) => {
+          if (msg?.ok === true) return { ok: true, ...(msg.aborted === true ? { aborted: true } : {}) };
+          throw new Error(`cancel child rejected: ${msg?.reason ?? msg?.error?.code ?? 'unknown'}`);
+        }),
         logger: (level, logMsg, fields = {}) => sendIpc(process, {
           type: MSG.LOG, run_id: runId, level,
           msg: `${logMsg}${fields.childRunId ? ` [child=${fields.childRunId}]` : ''}`

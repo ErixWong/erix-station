@@ -31,6 +31,12 @@ import { isDelegateEnabled } from './lib/config.js';
 // 被打回的是**整条终态**（终态不写、不重试），一个显示片段不该有那种权力。
 import { TEXTUALIZED_MARKER_MAX_CHARS } from './lib/final-text-toolcall.js';
 import { archiveRunData, prepareRunDataDir, prepareSessionNotesDir, prepareDelegationDirs, delegationDir as delegationRootDir, sweepRunDataDir, touchRunDataDir } from './lib/run-data.js';
+// issue #1303 T9（erix-agent 0.40.1 脱离式后台子）：终态跨进程写的**唯一入口**（不依赖工具实例闭包，
+// 任何看得见同一名册/租约目录的进程都能调）。agentd 就是那个看得见父 `delegationDir` 的进程：
+// 子在 agentd 的独立 worker 里跑完后，由这里替已可退出的父写名册终态 + 还租约槽。
+import { recordChildTerminal } from 'erix-agent/tools';
+// termination reason 的本站归一（与 worker 侧**同一个函数**：两边各写一份就会分叉，名册词汇要一致）。
+import { normalizeChildTermination } from './lib/delegation.js';
 import { captureAndUploadArtifact } from './lib/artifacts.js';
 // 端口呈现优化·观测层 MVP（迁移 0022）：/proc 采样当前真实监听，随 U4 heartbeat 捐带 `listeners`。
 // 只读展示用途，不做管控（#246 不变式）；采样失败只报空数组，绝不拖死心跳。
@@ -629,6 +635,28 @@ function replyToParent(childCtx, { ok, result, error }) {
   if (childCtx.deadlineTimer) { clearTimeout(childCtx.deadlineTimer); childCtx.deadlineTimer = null; }
   const parent = state.runs.get(childCtx.parentRunId);
   if (parent) parent.foregroundChildren.delete(childCtx.runId);
+  // issue #1303 T9：脱离式后台子的终态**不走 IPC 给父**（父可能已退出，且 detached ack 已在 spawn 时回过）；
+  // 改走 `recordChildTerminal` 直接写父名册 + 还租约。这是本 ctx 终态收敛的**唯一**入口（
+  // onWorkerFinished / deadline 定时器 / onWorkerExit 崩溃都经这里）；recordChildTerminal 幂等（已终态
+  // ⇒ alreadyTerminal、不重写/不还槽），所以多路径并发收敛也只写一次。
+  if (childCtx.detachedBackground) {
+    // 子已 ack（已 fork）⇒ 父已拿到 detached ack、可能已退出，不再发 IPC；只写终态。
+    // 子**未** ack（ack 前的失败：父没了/预算耗尽/fork 失败）⇒ 除了写终态，还要把这条失败回父，
+    // 否则父侧 `runChild` 的 IPC 请求会挂到兵超时才 settle。
+    if (!childCtx.detachedAckSent) {
+      const target = childCtx.parentWorker;
+      if (target && target.connected && childCtx.parentReqId != null) {
+        sendIpc(target, {
+          type: MSG.SUBAGENT_RUN_RESPONSE,
+          req_id: childCtx.parentReqId,
+          ok,
+          ...(ok ? { result } : { error }),
+        });
+      }
+    }
+    reportDetachedChildTerminal(childCtx, { ok, result, error });
+    return;
+  }
   const target = childCtx.parentWorker;
   if (!target || !target.connected || childCtx.parentReqId == null) return;
   sendIpc(target, {
@@ -640,11 +668,87 @@ function replyToParent(childCtx, { ok, result, error }) {
 }
 
 /**
+ * issue #1303 T9：向**父**发一个脱离式后台子的**立即 ack**（子已 fork、在跑）。直接发 IPC，
+ * **不设 `childResultSent`**（那是终态去重的旗；ack 不是终态）。父侧 `runChild` 的 IPC 请求据此
+ * 立即 resolve，父 worker 不等子终态即可结束。
+ */
+function sendDetachedAck(childCtx) {
+  const target = childCtx.parentWorker;
+  if (!target || !target.connected || childCtx.parentReqId == null) return;
+  childCtx.detachedAckSent = true;
+  sendIpc(target, {
+    type: MSG.SUBAGENT_RUN_RESPONSE,
+    req_id: childCtx.parentReqId,
+    ok: true,
+    result: { state: 'running', background: true, detached: true, childRunId: childCtx.runId },
+  });
+}
+
+/**
+ * issue #1303 T9：把子终态用 `recordChildTerminal` 写进父名册 + 还租约。
+ * outcome 形状**忠实镜像父侧 `runChild` 会给库的那一份**（不谎报）：
+ * · 正常收尾（ok:true）：`{ok:true, text, termination:<归一>, verification?, usage?}` ⇒ 库按 TERMINATION_TO_STATE 落 completed/aborted/timeout/failed；
+ * · 异常：`code` 映射到 aborted/timeout 时走 `{ok:true, text:'', termination:'aborted'|'timeout'}`（因为 recordChildTerminal
+ *   对 ok:false 恒写 failed，而被停/超时的子名册应为 aborted/timeout）；真失败（fork_failed/failed 等）走 `{ok:false, error}`。
+ * rosterDir / leaseDir / maxConcurrent 与父 worker 侧同一布局（`delegationDir/roster/<parentRunId>` + `delegationDir/leases`）；
+ * `max_concurrent` 由派发请求带下来（release 只扫 [0,maxConcurrent) 的槽，必须与 acquire 同值）。名册记录不存在
+ * ⇒ not_found（不凭空造记，与跨进程调用方一致：不传 createIfMissing）。
+ * @returns {object|undefined} recordChildTerminal 的返回（便于单测断言）。
+ */
+function reportDetachedChildTerminal(childCtx, { ok, result, error }) {
+  const delegationDir = childCtx.delegationDir;
+  const parentRunId = childCtx.parentRunId;
+  const runId = childCtx.runId;
+  if (typeof delegationDir !== 'string' || delegationDir === '' || typeof parentRunId !== 'string' || parentRunId === '') {
+    log('warn', 'detached child terminal report skipped (no roster path)', { run_id: runId, parent_run_id: parentRunId ?? null });
+    return undefined;
+  }
+  const rosterDir = path.join(delegationDir, 'roster', parentRunId);
+  const leaseDir = path.join(delegationDir, 'leases');
+  let outcome;
+  if (ok) {
+    outcome = {
+      ok: true,
+      text: typeof result?.final_text === 'string' ? result.final_text : (typeof result?.text === 'string' ? result.text : ''),
+      termination: normalizeChildTermination(result?.termination ?? result?.terminationReason) ?? 'end_turn',
+      ...(result?.verification !== undefined ? { verification: result.verification } : {}),
+      ...(result?.usage !== undefined ? { usage: result.usage } : {}),
+    };
+  } else {
+    const code = error?.code;
+    if (code === 'aborted' || code === 'parent_gone' || code === 'lease_lost' || code === 'revoked' || code === 'stop_request' || code === 'child_cancel') {
+      outcome = { ok: true, text: '', termination: 'aborted' };
+    } else if (code === 'timeout' || code === 'child_timeout' || code === 'ipc_timeout') {
+      outcome = { ok: true, text: '', termination: 'timeout' };
+    } else {
+      outcome = { ok: false, error };
+    }
+  }
+  try {
+    const res = recordChildTerminal({
+      rosterDir,
+      leaseDir,
+      ...(Number.isInteger(childCtx.delegateMaxConcurrent) && childCtx.delegateMaxConcurrent >= 1 ? { maxConcurrent: childCtx.delegateMaxConcurrent } : {}),
+      runId,
+      outcome,
+    });
+    log('info', 'detached child terminal recorded', {
+      run_id: runId, parent_run_id: parentRunId, ok: res?.ok === true,
+      state: res?.record?.state ?? null, alreadyTerminal: res?.alreadyTerminal === true, reason: res?.reason ?? null,
+    });
+    return res;
+  } catch (err) {
+    log('warn', 'detached child terminal report failed', { run_id: runId, err: String(err?.message ?? err) });
+    return undefined;
+  }
+}
+
+/**
  * 启动一个**子 worker**（独立进程，用子 ticket 装配，形状同 `handleTicket` 但跳过子不该做的事）。
  * 返回子 ctx；返回 `null` ⇒ 已在内部直接回父失败（mark-running lease_lost / 装配错 / fork 败）。
  */
 async function startSubagentWorker(ticket, opts) {
-  const { parentCtx, childKey, task, cwd, deadlineMs, deadlineAt, reqId } = opts;
+  const { parentCtx, childKey, task, cwd, deadlineMs, deadlineAt, reqId, background, maxConcurrent } = opts;
   const childRunId = ticket.run.id;
   const failParent = (code, message, retryable = false) => {
     if (parentCtx.worker?.connected && reqId != null) {
@@ -671,6 +775,10 @@ async function startSubagentWorker(ticket, opts) {
   ctx.parentReqId = reqId;
   ctx.childKey = childKey;
   ctx.foreground = true;
+  // issue #1303 T9：脱离式后台子——终态由 `recordChildTerminal` 写（见 replyToParent 里的分流），
+  // 且**不能因父退出被级联杀**（cascadeAbortForegroundChildren 会跳过它）。`delegateMaxConcurrent` 供终态 release 扫槽。
+  ctx.detachedBackground = background === true;
+  ctx.delegateMaxConcurrent = maxConcurrent;
   state.runs.set(childRunId, ctx);
   parentCtx.foregroundChildren.add(childRunId);
   // 子 cwd 已由调用方 realpath 校验在父项目目录内（item 6），直接继承、不再 prepareProjectCwd。
@@ -785,7 +893,35 @@ async function startSubagentWorker(ticket, opts) {
     failParent('fork_failed', String(err?.message ?? err));
     return null;
   }
+  // issue #1303 T9：脱离式后台子——子已 fork、在跑 ⇒ **立即**回一个 detached ack（不等子终态），
+  // 父 worker 据此结束这条 IPC 请求、可提前退出。子继续在本 agentd 的独立 worker 里跑完，
+  // 终态由 replyToParent 里的 `recordChildTerminal` 分支落盘。
+  if (ctx.detachedBackground) sendDetachedAck(ctx);
   return ctx;
+}
+
+/**
+ * issue #1303 T9：`subagent_cancel_request`（父 worker 发来，取消一个**本进程不持有**的后台子）。
+ * 在 `state.runs` 里找子 ctx：在跑（且未 dropped）⇒ `abortRun(child,'child_cancel')` + 回 `{ok:true, aborted:true}`；
+ * 不在（已终态/从没起/已 drop）⇒ 回 `{ok:false, reason:'not_found'}`（worker 侧 `cancelChild` 据此抛错
+ * → 库归一成 `cancel_failed`，不许谎称取消成功）。abortRun 会让子 worker 走终态（aborted），
+ * 进而经 replyToParent 的 detached 分支 `recordChildTerminal` 落 aborted。
+ */
+function subagentCancelRequest(ctx, msg) {
+  const reqId = msg.req_id;
+  const childRunId = typeof msg.child_run_id === 'string' ? msg.child_run_id : '';
+  const reply = (payload) => {
+    if (ctx.worker?.connected && reqId != null) {
+      sendIpc(ctx.worker, { type: MSG.SUBAGENT_CANCEL_RESPONSE, req_id: reqId, ...payload });
+    }
+  };
+  if (childRunId === '') return reply({ ok: false, reason: 'invalid_message' });
+  const childCtx = state.runs.get(childRunId);
+  if (!childCtx || childCtx.sessionKind !== 'subagent' || childCtx.dropped) {
+    return reply({ ok: false, reason: 'not_found' });
+  }
+  abortRun(childCtx, 'child_cancel');
+  return reply({ ok: true, aborted: true });
 }
 
 /**
@@ -886,7 +1022,12 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
     }
     // X1：把**绝对** deadlineAt + 原始 deadlineMs 传下去（startSubagentWorker 在 PUT running 后自己重算剩余，
     //   不在这里预先扣减——PUT 自己也要时间）。
-    await startSubagentWorker(ticket, { parentCtx, childKey, task, cwd: realCwd, deadlineMs, deadlineAt, reqId });
+    // issue #1303 T9：`background`（脱离式后台子）+ `max_concurrent`（父侧 delegate 并发上限，终态 release 用）透传。
+    await startSubagentWorker(ticket, {
+      parentCtx, childKey, task, cwd: realCwd, deadlineMs, deadlineAt, reqId,
+      background: msg.background === true,
+      maxConcurrent: Number.isInteger(msg.max_concurrent) && msg.max_concurrent >= 1 ? msg.max_concurrent : undefined,
+    });
     // 成功（返回子 ctx）或内部已回父失败，这里都不再回包。
   } finally {
     state.reservedSubagents -= 1;
@@ -1686,7 +1827,11 @@ function cascadeAbortForegroundChildren(ctx, reason) {
   if (!ctx.foregroundChildren || ctx.foregroundChildren.size === 0) return;
   for (const childRunId of [...ctx.foregroundChildren]) {
     const childCtx = state.runs.get(childRunId);
-    if (childCtx) abortRun(childCtx, reason);
+    if (!childCtx) continue;
+    // issue #1303 T9：脱离式后台子**不随父退出而停**（这正是 detached 的全部要点：子比父活得久）。
+    // 它的取消只能走 `cancelChild` → SUBAGENT_CANCEL（父显式发起）；父自然退出 / 被 stop 都不级联到它。
+    if (childCtx.detachedBackground) continue;
+    abortRun(childCtx, reason);
   }
 }
 
@@ -1974,6 +2119,10 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
           retryable: err instanceof InternalError ? err.retryable : false,
         },
       }));
+      break;
+    case MSG.SUBAGENT_CANCEL_REQUEST:
+      // issue #1303 T9：取消一个不在本进程 owned 的（脱离式）后台子（父可能已退出）。
+      subagentCancelRequest(ctx, msg);
       break;
     case MSG.APPROVAL_REQUEST:
       // P1：approvals 路径留空（runner §10 端点 P2 接入）。
@@ -2839,6 +2988,8 @@ export {
   onWorkerFinished, onWorkerExit, initialHeartbeatGate, state, handleStoreRequest,
   // issue #1288：子会话身份与终态收敛（`deps.request` 可注入假 HTTP，同 handleStoreRequest 的口径）。
   subagentRunRequest, requestSubagentTicket, startSubagentWorker, replyToParent, makeRunCtx as testMakeRunCtx,
+  // issue #1303 T9：脱离式后台子的三个单测可见面（非对外契约）：立即 ack、终态写名册、跨进程取消。
+  sendDetachedAck, reportDetachedChildTerminal, subagentCancelRequest,
   // issue #1301 复核：级联停前台子的入口（abortRun）是单测可见面（非对外契约）。
   abortRun,
   // #1314 B5：子行终结入口（旧 portal/parent_gone/各种早退都走它）。
