@@ -1104,6 +1104,13 @@ export async function postMessage(pool, {
     await client.query('BEGIN');
     const s = await fetchSession(client, sessionId, userId, { forUpdate: true });
 
+    // issue #1299（子会话只读）：`kind='subagent'` 的会话是父 run 派生的执行体，没有「用户」这个
+    // 角色，不接受任何用户输入。**必须在任何写入之前拒绝**（此处只握着会话行锁，一条业务写都没发）：
+    // 教练 / 宏 等走 postMessage 的路径一并被挡。409 + SessionError 信封，形状照同文件 run_in_progress。
+    if (s.kind === 'subagent') {
+      throw new SessionError('session_read_only', '子会话为只读，不接受用户输入', { httpStatus: 409, en: 'subagent sessions are read-only and do not accept user input' });
+    }
+
     const active = await client.query(
       `SELECT id FROM runs WHERE session_id = $1 AND status IN ${ACTIVE_RUN_STATES} LIMIT 1`,
       [s.id],

@@ -302,3 +302,46 @@ test('回归：validateSessionCwd 仍只认 ~/projects/<name>', () => {
   assert.equal(validateSessionCwd('~/projects/a'), '~/projects/a');
   assert.throws(() => validateSessionCwd('/abs'), SessionError);
 });
+
+// —— issue #1299 T1：子会话（kind='subagent'）只读，postMessage 在任何写入之前拒绝 ——
+// 假池驱动真实 postMessage（同 #890 的 harness）：子的会话行带 kind='subagent' ⇒ 必须 409
+// session_read_only，且**不发任何写**（无 INSERT INTO runs / 无 UPDATE chat_sessions SET last_seq）。
+// 撤掉修复后这条会红：kind 检查没了 ⇒ 一路走到建 run ⇒ INSERT INTO runs 出现。
+test('#1299 T1 postMessage 子会话 ⇒ 409 session_read_only 且不建 run（不写任何行）', async () => {
+  const userId = crypto.randomUUID();
+  const sessionId = crypto.randomUUID();
+  const sessionRow = {
+    id: sessionId, user_id: userId, project_id: null, cwd: '~/projects/orig', title: 't',
+    title_source: 'auto', model: 'mock-model', status: 'active', last_seq: 0, origin: null,
+    kind: 'subagent',
+  };
+  const queries = [];
+  const dispatch = (sql) => {
+    if (/FROM chat_sessions s/.test(sql)) return { rows: [sessionRow] };
+    if (/UPDATE chat_sessions SET last_seq/.test(sql)) return { rows: [{ last_seq: 1 }] };
+    if (/INSERT INTO runs /.test(sql)) return { rows: [{ id: crypto.randomUUID(), status: 'queued' }] };
+    return { rows: [] };
+  };
+  const client = { async query(sql, params = []) { queries.push({ sql, params }); return dispatch(sql, params); }, release() {} };
+  const EXPECTED_PRECHECK_SQL = "SELECT 1 FROM fde_llm_bindings b WHERE b.fde_id = $1 AND b.state = 'active' AND b.gateway = 'litellm' AND b.api_key IS NOT NULL AND b.api_key <> '' AND b.main_model_id IS NOT NULL LIMIT 1";
+  const pool = {
+    async query(sql) {
+      const s = String(sql).replace(/\s+/g, ' ').trim();
+      if (s === EXPECTED_PRECHECK_SQL) return { rows: [{ '?column?': 1 }] };
+      throw new Error(`unexpected pool SQL: ${sql}`);
+    },
+    async connect() { return client; },
+  };
+
+  await assert.rejects(
+    () => postMessage(pool, {
+      userId, sessionId, content: 'hi', cwd: '~/projects/orig',
+      config: { userSpaceRoot: '/srv/erix/users' },
+    }),
+    (e) => e instanceof SessionError && e.code === 'session_read_only' && e.httpStatus === 409 && typeof e.en === 'string' && e.en.length > 0,
+    '子会话 postMessage 必须 409 session_read_only',
+  );
+  // 写入之前拒绝 ⇒ 一条业务写都没发（ROLLBACK）。
+  assert.equal(queries.some((q) => /INSERT INTO runs /.test(q.sql)), false, '子会话不得建 run（runs 行数不变）');
+  assert.equal(queries.some((q) => /UPDATE chat_sessions SET last_seq/.test(q.sql)), false, '子会话不得刷 seq');
+});

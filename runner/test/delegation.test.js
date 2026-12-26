@@ -29,6 +29,7 @@ import {
   createLivenessThrottle, isProcessAlive, CHILD_SYSTEM_PROMPT, DELEGATE_REASON_NORMALIZATIONS,
   CHILD_ROUNDS_UNBOUNDED, withLedgerMirror,
 } from '../lib/delegation.js';
+import { createDelegateTool } from 'erix-agent/tools';
 import {
   isDelegateEnabled, parseDelegateMax, parseDelegateChildTimeoutMs,
 } from '../lib/config.js';
@@ -243,10 +244,10 @@ test('D4 配额：两个装配实例共享 leaseDir ⇒ 第三个子 capacity_fu
   // leases 是**每 FDE 共享**的（设计 §3）：两个父 run 真共享同一个配额池
   assert.equal(a.leaseDir, b.leaseDir, 'leaseDir 必须与父 run 无关（每 FDE 一份 ⇒ 全局子配额）');
 
-  const first = a.execute({ action: 'run', task: 'one', background: true }, parentContext());
-  const second = b.execute({ action: 'run', task: 'two', background: true }, parentContext());
+  const first = a.execute({ action: 'run', task: 'one' }, parentContext());
+  const second = b.execute({ action: 'run', task: 'two' }, parentContext());
   await tick(); await tick();
-  const third = await b.execute({ action: 'run', task: 'three', background: true }, parentContext());
+  const third = await b.execute({ action: 'run', task: 'three' }, parentContext());
   assert.equal(third.ok, false, `池子满了第三个必须被拒：${JSON.stringify(third)}`);
   assert.equal(third.reason, 'capacity_full');
   assert.equal(third.maxConcurrent, 2);
@@ -256,6 +257,49 @@ test('D4 配额：两个装配实例共享 leaseDir ⇒ 第三个子 capacity_fu
   release();
   const [r1, r2] = await Promise.all([first, second]);
   assert.ok(r1.runId && r2.runId);
+});
+
+// ---------------------------------------------------------------------------
+// 判据 4b —— #1299：delegate 收口（background / model 入参在调 executeTool 前直接拒）
+// ---------------------------------------------------------------------------
+test('D4b #1299 background:true / model 非空 ⇒ 工具错误且不产生子行；definition 不再暴露 background（不改引擎对象）', async () => {
+  const h = harness({ engineResult: { finalText: 'ok', termination: { reason: 'end_turn' } } });
+  const rosterCount = () => (fs.existsSync(h.delegation.rosterDir)
+    ? fs.readdirSync(h.delegation.rosterDir).filter((f) => f.endsWith('.json')).length : 0);
+
+  // background=true：在调 executeTool 之前就被拒 ⇒ 子 runLoop 从没被调、名册没子行。
+  const bg = await h.delegation.execute({ action: 'run', task: 't', background: true }, parentContext());
+  assert.equal(bg.ok, false, `background=true 必须返回工具错误：${JSON.stringify(bg)}`);
+  assert.equal(bg.reason, 'background_not_supported');
+  assert.ok(typeof bg.error === 'string' && bg.error.length > 0, '工具错误必须带 error 文案');
+  assert.equal(h.engine.calls.length, 0, 'background 被拒 ⇒ 子的 runToolLoop 绝不能被调（不产生子 run）');
+  assert.equal(rosterCount(), 0, 'background 被拒 ⇒ 名册里没有子行');
+
+  // model 非空：同样响亮拒绝（0.39.2 runChild 无 model 字段，静默忽略不可接受）。
+  const md = await h.delegation.execute({ action: 'run', task: 't', model: 'some-child-model' }, parentContext());
+  assert.equal(md.ok, false, `model 非空必须返回工具错误：${JSON.stringify(md)}`);
+  assert.equal(md.reason, 'child_model_not_supported');
+  assert.equal(h.engine.calls.length, 0, 'model 被拒 ⇒ 不产生子 run');
+
+  // 空 model 不是「指定子模型」⇒ 不误伤（仍正常派生）。
+  const okRun = await h.delegation.execute({ action: 'run', task: 't', model: '' }, parentContext());
+  assert.equal(okRun.ok, true, `model 空串不应被拒：${JSON.stringify(okRun)}`);
+  assert.equal(h.engine.calls.length, 1, '空 model 正常派生一次');
+
+  // 给模型的工具定义不再暴露 background，但核心属性仍在。
+  const props = h.delegation.definition.inputSchema.properties;
+  assert.ok(!('background' in props), '#1299：definition 必须删掉 background 属性');
+  assert.ok('action' in props && 'task' in props && 'model' in props, '核心属性（action/task/model）仍在');
+  assert.ok(!/background/i.test(String(h.delegation.definition.description ?? '')),
+    '#1299 评审：描述里也不能再提 background（否则诱导模型试一个被拒的参数）');
+
+  // 没改引擎对象：引擎自己的 delegate 定义仍带 background（克隆后删，不污染 engine）。
+  const engineTool = createDelegateTool({
+    runChild: async () => ({ text: '', termination: 'end_turn' }),
+    rosterDir: tmpDir('eng-roster'), leaseDir: tmpDir('eng-lease'),
+  });
+  assert.ok('background' in engineTool.definitions[0].inputSchema.properties,
+    '#1299：不得改引擎的 delegate 定义（应在克隆上删 background）');
 });
 
 // ---------------------------------------------------------------------------
@@ -392,8 +436,13 @@ test('D7b env 边界：越界钳到边界并给出 clamped 标记（不静默回
 // ---------------------------------------------------------------------------
 // 判据 8 —— 子工具面（不递归、无 notes、无 skills，且复用父实例）
 // ---------------------------------------------------------------------------
-test('D8 子工具面：只有文件工具 + shell，没有 delegate / note_* / skills；executeTool 是父的那一个', async () => {
-  const h = harness({ engineResult: { finalText: 'ok', termination: { reason: 'end_turn' } } });
+test('D8 子工具面：只有文件工具 + shell，没有 delegate / note_* / skills；子 executeTool 是父实例的名字闸门', async () => {
+  const h = harness({
+    engineResult: { finalText: 'ok', termination: { reason: 'end_turn' } },
+    // #1299：父 executeTool 换成记录器：D8 只验「子拿到的那层把允许的名字转发到父实例、拒越界名」，
+    // 不真跑子工具（engineResult 让子 runLoop 立即返回，不会调 executeTool）。
+    executeTool: async (options) => `FWD:${String(options?.name)}`,
+  });
   await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
   const childOptions = h.engine.calls[0];
   assert.ok(childOptions, '子 run 没跑起来');
@@ -402,8 +451,18 @@ test('D8 子工具面：只有文件工具 + shell，没有 delegate / note_* / 
   assert.ok(!names.includes('delegate'), `子的工具面不许有 delegate（v1 不递归）：${names.join(',')}`);
   assert.ok(!names.some((n) => n.startsWith('note_')), `子的工具面不许有 note_*（父子共用同一批笔记，并发写互踩）：${names.join(',')}`);
   assert.ok(!names.includes('runSkill'), `子的工具面不许有 skills 工具：${names.join(',')}`);
-  // 子的执行口 = 父的那一个（对象引用相等 ⇒ 同一个 registry ⇒ 同一个 jail）
-  assert.equal(childOptions.executeTool, h.executeToolRef, '子的 executeTool 必须是父的那个实例（重建就多一个漂移的边界）');
+  // #1299：子拿到的执行口是**包了一层名字闸门的**——越界名（子模型误吐 delegate / note_*）当场抛错
+  // （引擎 catch 成工具错误 ⇒ 不递归派生、不写共用笔记），允许的名原样转发到父 executeTool
+  // （同一个 registry ⇒ 同一个 jail）。
+  const childExec = childOptions.executeTool;
+  assert.equal(typeof childExec, 'function');
+  assert.notEqual(childExec, h.executeToolRef, '#1299：子必须拿到名字闸门的一层，不是父实例本体（否则子吐 delegate 会递归）');
+  await assert.rejects(() => childExec({ name: 'delegate', input: {}, context: {} }), /越界工具/, '子吐 delegate 必须被闸门拒');
+  await assert.rejects(() => childExec({ name: 'note_take', input: {}, context: {} }), /越界工具/, '子吐 note_* 必须被闸门拒');
+  const allowedName = h.face.schemas[0].name;
+  assert.ok(childOptions.tools.some((t) => t?.name === allowedName), '夹具前提：允许名在子工具面里');
+  assert.equal(await childExec({ name: allowedName, input: {}, context: {} }), `FWD:${allowedName}`,
+    '允许的工具名必须原样转发到父 executeTool（同一个 jail）');
   assert.equal(childOptions.provider, h.providerRef, '子复用父的 provider 实例（同一凭据 / 同一超时口径）');
   // 复用父实例 ⇒ 只有一个 jail：worker 侧的接线形状（重建一套就多一个可能与父漂移的边界）
   const src = readWorkerSource();

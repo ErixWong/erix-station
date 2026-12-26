@@ -50,7 +50,7 @@ export const COACH_CANDIDATE_SQL = `SELECT c.session_id, c.enabled, c.interval_m
                 WHERE ct.user_id = s.user_id AND ct.status <> 'removed' AND ct.revoked_at IS NULL) AS has_container,
        (s.status = 'active') AS session_active,
        (u.status = 'active') AS user_active,
-       (s.origin = 'human')  AS is_human_session
+       (s.origin = 'human' AND s.kind = 'main')  AS is_human_session
   FROM session_coach c
   JOIN chat_sessions s ON s.id = c.session_id
   JOIN users u         ON u.id = s.user_id
@@ -60,6 +60,7 @@ export const COACH_CANDIDATE_SQL = `SELECT c.session_id, c.enabled, c.interval_m
      ORDER BY queued_at DESC LIMIT 1
   ) r ON true
  WHERE c.enabled
+   AND s.kind = 'main'
    AND (c.judging_at IS NULL OR c.judging_at < now() - interval '5 minutes')
    AND r.ended_at <= now() - (
          c.interval_ms
@@ -87,7 +88,7 @@ export const COACH_SINGLE_SESSION_SQL = `SELECT c.session_id, c.enabled, c.inter
                 WHERE ct.user_id = s.user_id AND ct.status <> 'removed' AND ct.revoked_at IS NULL) AS has_container,
        (s.status = 'active') AS session_active,
        (u.status = 'active') AS user_active,
-       (s.origin = 'human')  AS is_human_session
+       (s.origin = 'human' AND s.kind = 'main')  AS is_human_session
   FROM session_coach c
   JOIN chat_sessions s ON s.id = c.session_id
   JOIN users u         ON u.id = s.user_id

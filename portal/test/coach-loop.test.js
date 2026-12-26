@@ -332,10 +332,10 @@ test('13 投递前 CAS 失败 ⇒ 不投、不计账、不关', async () => {
   assert.equal(h.calls.disabled.length, 0);
 });
 
-// 形状钉 —— COACH_CANDIDATE_SQL 必含 7 个关键片段
-test('COACH_CANDIDATE_SQL 形状钉（7 个关键片段齐备）', () => {
+// 形状钉 —— COACH_CANDIDATE_SQL 必含 8 个关键片段（含 #1299 的 s.kind = 'main'：子会话不进教练候选）
+test('COACH_CANDIDATE_SQL 形状钉（8 个关键片段齐备）', () => {
   for (const frag of [
-    "u.status = 'active'", "s.origin = 'human'", 'FROM containers ct',
+    "u.status = 'active'", "s.origin = 'human'", "s.kind = 'main'", 'FROM containers ct',
     'queued_inputs', "interval '5 minutes'", 'ORDER BY r.ended_at ASC', 'LIMIT 5',
   ]) {
     assert.ok(COACH_CANDIDATE_SQL.includes(frag), `候选 SQL 缺片段：${frag}`);

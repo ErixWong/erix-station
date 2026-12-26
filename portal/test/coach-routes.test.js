@@ -353,3 +353,27 @@ test('GET session 的 session.coach 与 DTO 同形', async () => {
     assertCoachShape(session.coach);
   } finally { await app.close(); }
 });
+
+// —— issue #1299（评审 261226-02）：子会话只读 —— 教练写入口（PUT /coach、POST /check）一律 409
+// session_read_only；读侧 GET 照旧（看状态不算写）。撤掉 assertWritable 后 PUT 会走到 coach 写 SQL（200）⇒ 红。
+test('#1299 子会话 ⇒ PUT /coach 与 POST /check 409 session_read_only；GET 仍 200', async () => {
+  const pool = new CoachTestPool({ coachRow: null });
+  pool.sessionRow = { ...pool.sessionRow, kind: 'subagent' };
+  const app = await start(pool);
+  try {
+    const h = { ...app.headers, 'Content-Type': 'application/json' };
+    const put = await fetch(`${app.base}/api/sessions/${SESSION}/coach`, {
+      method: 'PUT', headers: h, body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(put.status, 409, '子会话不许开教练');
+    assert.equal((await put.json()).error.code, 'session_read_only');
+    assert.equal(pool.coachRow, null, '不得写 session_coach 行');
+
+    const chk = await fetch(`${app.base}/api/sessions/${SESSION}/coach/check`, { method: 'POST', headers: h });
+    assert.equal(chk.status, 409, '子会话不许立即检查');
+    assert.equal((await chk.json()).error.code, 'session_read_only');
+
+    const get = await fetch(`${app.base}/api/sessions/${SESSION}/coach`, { headers: app.headers });
+    assert.equal(get.status, 200, '读侧 GET 照旧（看状态不算写）');
+  } finally { await app.close(); }
+});

@@ -18,7 +18,14 @@ const LAST_TERMINAL_RUN_SQL = `SELECT ended_at FROM runs
 
 /** 属主 / 存在性 / 归档：同 GET /api/sessions/:id（fetchSession 抛 404，不泄露存在性）。 */
 async function assertCanAccess(pool, userId, sessionId) {
-  await fetchSession(pool, sessionId, userId, { includeArchived: false });
+  return fetchSession(pool, sessionId, userId, { includeArchived: false });
+}
+
+/** issue #1299（评审 261226-02）：子会话只读——教练的写入口（PUT / coach / 立即检查）一律 409。 */
+function assertWritable(session) {
+  if (session?.kind === 'subagent') {
+    throw new SessionError('session_read_only', '子会话为只读，不接受用户输入', { httpStatus: 409, en: 'subagent sessions are read-only and do not accept user input' });
+  }
 }
 
 /** 写侧：从 `RETURNING` 行算 DTO；有行则补一次「最后终态 run ended_at」得到 next_check_at（工单 §3：响应来自 RETURNING）。 */
@@ -43,7 +50,7 @@ export async function getCoach(pool, { userId, sessionId, now } = {}) {
  *   · 响应来自 `RETURNING`。
  */
 export async function updateCoach(pool, { userId, sessionId, body, now } = {}) {
-  await assertCanAccess(pool, userId, sessionId);
+  assertWritable(await assertCanAccess(pool, userId, sessionId));
   const b = body && typeof body === 'object' ? body : {};
   const hasEnabled = Object.prototype.hasOwnProperty.call(b, 'enabled');
   const hasInterval = Object.prototype.hasOwnProperty.call(b, 'interval_ms');
@@ -105,7 +112,7 @@ export async function updateCoach(pool, { userId, sessionId, body, now } = {}) {
  * 三档 409：coach_disabled（未武装）/ coach_no_evidence（无终态 run）/ coach_busy（租约在飞）。
  */
 export async function checkCoach(pool, { userId, sessionId, config, log, notify, judge, postMessage, now } = {}) {
-  await assertCanAccess(pool, userId, sessionId);
+  assertWritable(await assertCanAccess(pool, userId, sessionId));
   let timer;
   const run = runCoachForSession(pool, sessionId, { config, log, notify, judge, postMessage, ignoreTimeGate: true });
   const budget = new Promise((_res, rej) => {

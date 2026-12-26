@@ -64,7 +64,7 @@ class Pool {
       return { rows: q ? [{ claim_token: q.claim_token, status: q.status }] : [] };
     }
     // ③ 父会话（继承源）
-    if (sql.includes('SELECT id, user_id, project_id, cwd FROM chat_sessions WHERE id = $1')) {
+    if (sql.includes('SELECT id, user_id, project_id, cwd, kind FROM chat_sessions WHERE id = $1')) {
       if (this.parentSessionMissing === true) return { rows: [] };
       const s = this.sessions.find((x) => x.id === params[0]);
       return { rows: s ? [s] : [] };
@@ -143,7 +143,7 @@ class Pool {
 
 function basePool(over = {}) {
   return new Pool({
-    sessions: [{ id: PARENT_SESSION, user_id: USER, project_id: 'p1', cwd: '~/projects/demo' }],
+    sessions: [{ id: PARENT_SESSION, user_id: USER, project_id: 'p1', cwd: '~/projects/demo', kind: 'main' }],
     runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
     leases: [{ run_id: PARENT_RUN, claim_token: PARENT_CLAIM, status: 'claimed' }],
     ...over,
@@ -423,4 +423,18 @@ test('T12 子的租约由父的心跳续期（`runs[]` 带子的条目 + 子自�
   assert.equal(again.runs[1].reason, 'reclaimed', '答案要说清是「被别人认领走了」，不是「过期」——agentd 按这个分岔');
   assert.equal(pool.queue[1].lease_until, childLeaseBefore,
     'token 不符时**一条续租 SQL 都不该发**：租约逐字不变（没被我们续到 +90s 才是对的）');
+});
+
+// ---------------------------------------------------------------------------
+// #1299 T2：子会话不能当父（深度 1）
+// ---------------------------------------------------------------------------
+test('T7 #1299 父会话 kind≠main ⇒ 409 subagent_session_conflict，不开事务不写行', async () => {
+  // 把一个 kind='subagent' 的会话当 parent_session_id：继承源读到时当场拒（深度 1）。
+  const pool = basePool({
+    sessions: [{ id: PARENT_SESSION, user_id: USER, project_id: 'p1', cwd: '~/projects/demo', kind: 'subagent' }],
+  });
+  const err = await expectError(call(pool), { status: 409, code: 'subagent_session_conflict' });
+  assert.ok(err.en, '英文面齐（#803 E 片口径）');
+  assert.deepEqual(pool.txLog, [], '继承源读到时当场拒 ⇒ 不得开事务（开事务在继承源之后）');
+  assert.equal(pool.insertedRuns.length, 0, '不得插子 run');
 });
