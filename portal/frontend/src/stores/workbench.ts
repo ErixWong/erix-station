@@ -2169,22 +2169,26 @@ export const useWorkbenchStore = defineStore('workbench', () => {
    * 场景里父早已终态 ⇒ 直接 return，界面上根本没有任何一条路能停子（issue 验收的那一条）。
    * 后端已支持对子会话 id 调 `POST /api/sessions/:id/stop`（#1302 T6.3：写闸不挡控制面）。
    */
-  const stoppingDelegateChild = ref<string | null>(null);
+  const stoppingDelegateChild = ref<string[]>([]);
+  /** 任意一发停子在途（E4：全局在途时**其它行也禁用**，不让它们静默返 false）。 */
+  const delegateStopInFlight = computed(() => stoppingDelegateChild.value.length > 0);
   async function stopDelegateChild(item: DelegateActivityItem): Promise<boolean> {
     if (item.childSessionId === '') {
-      // 旧子（名册里没有 `chat_sessions` 行）：没有可停的会话。说一句真话，不默默失败。
+      // 旧子（名册里没有 `chat_sessions` 行）：没有可停的会话。按钮已经把这句话说在面上
+      // （`stopUnavailable`），这里的 toast 只是旁路调用（测试/其它入口）的兵底。
       alert(t('delegate.activity.stopNoSession'));
       return false;
     }
-    if (stoppingDelegateChild.value !== null) return false; // 一次只发一发（按钮也已禁用，这是兼顶）
-    stoppingDelegateChild.value = item.childRunId;
+    if (stoppingDelegateChild.value.includes(item.childRunId)) return false; // 同一个子不重发
+    stoppingDelegateChild.value = [...stoppingDelegateChild.value, item.childRunId];
     try {
       const ok = await stop(item.childSessionId);
       // 名册本来就在轮询，但用户刚按了按钮 ⇒ 立刻补一发，别等下一个 2s 周期才看到变化。
+      // （父空闲时这一发用 `retainedRunId` 拉，E1 之后依旧可用。）
       if (ok) delegateActivity.refresh();
       return ok;
     } finally {
-      stoppingDelegateChild.value = null;
+      stoppingDelegateChild.value = stoppingDelegateChild.value.filter((id) => id !== item.childRunId);
     }
   }
 
@@ -2276,7 +2280,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     createSession, createApplication, resolveRouteSession, resetSessionView, renameSession, aiRenameSession,
     // issue #488：隐藏会话（DELETE /api/sessions/:id ⇒ 归档；成功原地摘项，当前会话则复位详情区）
     hideSession,
-    saveDraft, addMessage, addPartialOutput, addRunTermination, send, stop, stopDelegateChild, stoppingDelegateChild, refreshSession,
+    saveDraft, addMessage, addPartialOutput, addRunTermination, send, stop, stopDelegateChild, stoppingDelegateChild, delegateStopInFlight, refreshSession,
     // issue #370：运行中说话（steer / follow_up 入队）与整队取回
     sendQueued, recallQueue, applyQueueSnapshot, adoptDeliveredRun, adoptDeliveredMessage,
     loadOlderMessages,

@@ -728,3 +728,127 @@ describe('#1302 D1：从委派活动栏停掉某一个子', () => {
     expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes('/stop'))).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1302 E1 / E4（评审 cp-2612262243）：
+//   E1 —— 父 run 结束（`run_end` 把 `activeRunId` 置空）恰恰**就是**「父空闲、子还在跑」那个时刻，
+//         旧实现在此刻清名册 + 收面板 ⇒ 「停止」按钮在唯一需要它的状态下不可达。
+//   E4 —— 禁用态必须把原因说在面上；全局在途时别的行也不许静默失败。
+// 这两组都**必须挂载面板**跑：只调 `store.stop(childId)` 测不出「按钮看不看得见」。
+// ---------------------------------------------------------------------------
+describe('#1302 E1：父 run 结束后名册保留、停子仍可达', () => {
+  const CHILD_SESSION = 'child-sess-0009';
+
+  it('activeRunId 被 run_end 置空后：名册保留、面板仍可见、那一行仍有可用的「停止」，点击打子会话端点', async () => {
+    stubRoster({ items: [rosterItem({ childRunId: 'sub-live-aaaa', state: 'running', sessionId: CHILD_SESSION })] });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists()).toBe(true);
+
+    // 这一步才是「父空闲」的真实成因（`useEventStream` 在 run_end 里置空 activeRunId）。
+    store.es.activeRunId = '';
+    await tick(0);
+
+    expect(store.delegateRows, 'E1：父结束但儿子还活着 ⇒ 名册不许被清掉').toHaveLength(1);
+    expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists(),
+      '还有活态子 ⇒ 面板不得自己收起').toBe(true);
+    const stop = wrapper.get('[data-testid="delegate-activity-stop"]');
+    expect(stop.attributes('disabled'), '父空闲时按钮必须可用').toBeUndefined();
+
+    await stop.trigger('click');
+    await flushPromises();
+    await tick(0);
+    const stopCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('/stop'));
+    expect(stopCalls).toHaveLength(1);
+    expect(String(stopCalls[0][0])).toBe(`/api/sessions/${CHILD_SESSION}/stop`);
+  });
+
+  it('父空闲 + 名册后来全终态（live_count 归 0）⇒ 面板自己收起，且终态行没有「停止」', async () => {
+    stubRoster(
+      { items: [rosterItem({ childRunId: 'sub-live-aaaa', state: 'running', sessionId: CHILD_SESSION })] },
+      { items: [rosterItem({ childRunId: 'sub-live-aaaa', state: 'completed', sessionId: CHILD_SESSION, endedAt: 1_700_000_001_000 })], live_count: 0 },
+    );
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    store.es.activeRunId = '';
+    await tick(0);
+    expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists()).toBe(true);
+
+    await tick(2_000); // 用保留的 runId 拉到的第二发：活态归 0
+    expect(store.delegateLiveCount).toBe(0);
+    expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists(),
+      '没有活态子了 ⇒ 面板该收起（徽标此时也已不出）').toBe(false);
+    expect(wrapper.findAll('[data-testid="delegate-activity-stop"]')).toHaveLength(0);
+  });
+});
+
+describe('#1302 E4：禁用原因可见 + 全局在途时其它行不静默', () => {
+  it('旧子（名册没有 sessionId）⇒ 按钮禁用，且原因同时写在文案 / title / aria-label 上', async () => {
+    stubRoster({ items: [rosterItem({ childRunId: 'sub-legacy-aaa', state: 'running' })] });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+
+    const btn = wrapper.get('[data-testid="delegate-activity-stop"]');
+    expect(btn.attributes('disabled')).toBeDefined();
+    // 禁用了就点不到 ⇒ 只靠 store 里的 alert 永远不可达 ⇒ 原因必须在可见面上。
+    // ⚠ 用逐字相等而不是 `not.toContain('停止')`：中文里「无法停止」本身就含「停止」，
+    //    子串断言会把这条判据自身打红（踩过）。
+    expect(btn.text().trim()).toBe(COPY.stopUnavailable);
+    expect(btn.attributes('title')).toContain(COPY.stopUnavailable);
+    expect(btn.attributes('aria-label')).toContain(COPY.stopUnavailable);
+  });
+
+  it('某一行的停在途 ⇒ 那一行说「停止中…」，其它行同时禁用（不再静默返回 false）', async () => {
+    const body = { items: [
+      rosterItem({ childRunId: 'sub-live-aaaa', state: 'running', sessionId: 'sess-a' }),
+      rosterItem({ childRunId: 'sub-live-bbbb', state: 'running', sessionId: 'sess-b' }),
+    ], live_count: 2 };
+    // 停子的响应握在手上（不 resolve）⇒ 真的处在「在途」。
+    // ⚠ 用「先建 promise、再交出 resolve」而不是 `let f: (()=>void)|null = null`：
+    //    后者 TS 会把它窄化成 `never`（在回调里赋值它看不见），`vue-tsc` 直接红。
+    let releaseStop: () => void = () => {};
+    const stopPending = new Promise<void>((resolve) => { releaseStop = resolve; });
+    fetchMock.mockImplementation(async (input: unknown) => {
+      if (String(input).includes('/stop')) {
+        await stopPending;
+        return jsonResponse(200, { ok: true });
+      }
+      return jsonResponse(200, body);
+    });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+
+    const rows = wrapper.findAll('[data-testid="delegate-activity-stop"]');
+    expect(rows).toHaveLength(2);
+    await rows[0].trigger('click');
+    await flushPromises();
+
+    const inflight = wrapper.findAll('[data-testid="delegate-activity-stop"]');
+    expect(inflight[0].text(), '发起那一行显示在途').toContain(COPY.stopping);
+    expect(inflight[0].attributes('disabled')).toBeDefined();
+    expect(inflight[1].attributes('disabled'), '另一行也必须禁用（点了只会静默 false）').toBeDefined();
+
+    releaseStop();
+    await flushPromises();
+    await tick(0);
+    const after = wrapper.findAll('[data-testid="delegate-activity-stop"]');
+    expect(after[1].attributes('disabled')).toBeUndefined();
+    expect(after[0].attributes('disabled'), 'A 那一行本身也恢复可用（名册里它还是 running）').toBeUndefined();
+  });
+});

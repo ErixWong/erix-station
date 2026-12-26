@@ -273,24 +273,60 @@ describe('轮询四条纪律', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('`activeRunId` 变 null（run 结束）⇒ 当场停，且上一个 run 的行不残留', async () => {
+  it('`activeRunId` 变 null（父 run 结束）⇒ 名册**保留**并用保留的 runId 继续轮询（issue #1302 E1）', async () => {
+    // 旧契约是「run 结束 ⇒ 当场停 + 清空」，而那条契约把「父空闲、子还在跑」这个状态下的
+    // 「停子」入口直接抽掉了（`DelegateActivityBar` 收起 ⇒ 按钮不可达）⇒ E1 改了契约。
+    // 保留的只是**父 run id** 一个字符串：轮询纪律（单飞 / 可见性 / 终态即停）一律照旧。
     queueResponses(ok(rosterBody(rosterItem())));
     const { activeRunId, handle } = setup({ cards: [delegateCard()] });
     await tick(0);
     expect(handle.items.value).toHaveLength(1);
-    // 轮询期间确实挂着两个 interval（名册 2s + 时长 1s）——没有这个前置，下面的 0 可以假绿。
     expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2);
 
+    activeRunId.value = null; // `useEventStream` 在 `run_end` 里做的就是这件事
+    await nextTick();
+
+    expect(handle.items.value, '父结束了但儿子还活着 ⇒ 名册不许清空').toHaveLength(1);
+    expect(handle.hasLive.value).toBe(true);
+    expect(handle.shouldPoll.value, '还有活态子 ⇒ 轮询不能停').toBe(true);
+    const at = fetchMock.mock.calls.length;
+    await tick(DELEGATE_POLL_MS);
+    expect(fetchMock.mock.calls.length, '下一拍照常发（用保留的 runId）').toBeGreaterThan(at);
+    expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain(`runId=${PARENT}`);
+  });
+
+  it('父 run 已结束且名册已无活态子 ⇒ 轮询照旧停（timer 清零，不拿保留的 runId 白轮）', async () => {
+    queueResponses(ok({ ...rosterBody(rosterItem({ state: 'completed', endedAt: 1_700_000_001_000 })), live_count: 0 }));
+    const { activeRunId, handle } = setup({
+      cards: [delegateCard({ ok: true, resultPreview: JSON.stringify({ childRunId: 'sub-aaaa', state: 'completed' }) })],
+    });
+    await tick(0);
     activeRunId.value = null;
     await nextTick();
-    // 判据本体：**timer 真的被清了**。只断言「没有新请求」证不了这件事——`poll()` 自己在 runId
-    // 为空时就早退，interval 泄漏也照样绿（验收复核指出的假绿）。
-    expect(vi.getTimerCount()).toBe(0);
+
+    expect(handle.hasLive.value, 'live_count=0 ⇒ 徽标该说没活态').toBe(false);
+    expect(handle.shouldPoll.value, '没有卡上的活态子也没有 pending 卡 ⇒ 终态即停仍成立').toBe(false);
+    expect(vi.getTimerCount(), '轮询 timer 真的被拆了（不是只在 poll 里早退）').toBe(0);
     const at = fetchMock.mock.calls.length;
-    await tick(DELEGATE_POLL_MS * 4);
+    await tick(DELEGATE_POLL_MS * 3);
     expect(fetchMock.mock.calls.length).toBe(at);
-    expect(handle.items.value).toEqual([]);
-    expect(handle.hasLive.value).toBe(false);
+  });
+
+  it('换会话 ⇒ 清空名册且作废保留的 runId（上一个会话的儿子不是这个会话的儿子）', async () => {
+    queueResponses(ok(rosterBody(rosterItem())));
+    const { sessionId, activeRunId, handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    activeRunId.value = null; // 先让保留生效（E1）
+    await nextTick();
+    expect(handle.items.value).toHaveLength(1);
+
+    sessionId.value = 'sess-2';
+    await nextTick();
+    expect(handle.items.value, '换会话必须清账').toEqual([]);
+    expect(handle.shouldPoll.value, '新会话没有活跃 run ⇒ 不拿上一个会话的 runId 继续拉').toBe(false);
+    const at = fetchMock.mock.calls.length;
+    await tick(DELEGATE_POLL_MS * 2);
+    expect(fetchMock.mock.calls.length).toBe(at);
   });
 
   it('纪律 4：作用域销毁 ⇒ 清 timer + **abort 在途**，abort 之后的 reject 不当故障', async () => {

@@ -757,6 +757,7 @@ export const en = {
       stopping: 'Stopping…',
       stopAria: 'Stop sub-task {id}',
       stopPending: 'Stop requested; waiting for it to settle',
+      stopUnavailable: 'Cannot stop (no child session)',
       stopNoSession: 'This sub-task has no child session (legacy data), so it cannot be stopped.',
     },
   },

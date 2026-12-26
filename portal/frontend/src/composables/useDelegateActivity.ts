@@ -79,7 +79,9 @@ export interface DelegateActivityCardLike {
 export interface UseDelegateActivityOptions {
   /** 当前会话 id（`store.sessionId`）。空 ⇒ 不发请求（没有会话就没有名册）。 */
   sessionId: () => string | null | undefined;
-  /** 当前活跃 run（`store.es.activeRunId`）= 名册的 `parentRunId`。变 null ⇒ 立刻停（run 结束了）。 */
+  /** 当前活跃 run（`store.es.activeRunId`）= 名册的 `parentRunId`。变 null（run 结束）**不再清账**：
+   * issue #1302 E1 后退回「保留的最后那个父 run」继续拉名册（父空闲时子可能还在跑），
+   * 只有**换会话**或换成另一个 run 才清。 */
   activeRunId: () => string | null | undefined;
   /** 工具卡片集合（`store.es.toolCards` 的 values）。用 getter 注入 ⇒ 组件侧保持响应式追踪。 */
   cards: () => Iterable<DelegateActivityCardLike>;
@@ -275,14 +277,30 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   /** 本发落定后需要再补一发（越界页夹回后自动续取）。 */
   let repoll = false;
 
-  /** 有会话且有活跃 run 时的 parentRunId；否则 `''`（空串 = 不轮询，且能当 watch 的「换 run」信号）。 */
-  const parentRunId = computed(() => {
+  /** 会话键（`''` = 没有会话）。**换会话是唯一必须清账的时机**（上一个会话的儿子不是这个会话的儿子）。 */
+  const sessionKey = computed(() => {
     const sid = options.sessionId();
-    const rid = options.activeRunId();
-    if (typeof sid !== 'string' || sid === '') return '';
-    if (typeof rid !== 'string' || rid === '') return '';
-    return rid;
+    return typeof sid === 'string' ? sid : '';
   });
+  /** 当前**活跃** run（`''` = 没有）；只作 watch 的「换 run / run 结束」信号，不直接驱动拉取。 */
+  const activeRunKey = computed(() => {
+    if (sessionKey.value === '') return '';
+    const rid = options.activeRunId();
+    return typeof rid === 'string' && rid !== '' ? rid : '';
+  });
+  /**
+   * issue #1302 E1：保留的父 run id（上一个非空 `activeRunId`）。
+   *
+   * 为什么必须有它：`useEventStream.ts` 在 `run_end` 里把 `activeRunId` 置空，而「父会话空闲、子还在跑」
+   * 恰好**就是那一刻**。旧实现在此刻 `reset()` 清空名册并停轮询 ⇒「停子」那颗按钮在唯一需要它的状态
+   * 下不可达（评审 E1）。这里只保留一个字符串（不是数据），清它的时机只有两个：换会话、换成另一个 run。
+   */
+  const retainedRunId = ref('');
+  /**
+   * 名册实际按哪个父 run 拉。**issue #1302 E1 后它不再等于「当前活跃 run」**：活跃 run 优先，
+   * 父空闲时退回保留的那个 ⇒ `poll()` / `shouldPoll` / `refresh()` 在父结束后仍可用。
+   */
+  const parentRunId = computed(() => (activeRunKey.value !== '' ? activeRunKey.value : retainedRunId.value));
 
   /** 本轮是否存在「值得为它轮询」的 delegate 卡（判据 1/2/7 的正身）。 */
   const hasTriggerCard = computed(() => {
@@ -509,9 +527,23 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     else void poll();
   }
 
-  // 换 run / 换会话（含 `activeRunId` 变 null）⇒ 先清账，再让下面的 watch 决定停不停。
-  watch(parentRunId, (next, prev) => {
-    if (next !== prev) reset();
+  // ⚠ **issue #1302 E1**：只有**换会话**与**换成另一个 run**才清账；父 run 结束（`activeRunId` 变空）
+  // **不清**，而是把那个 run id 交给 `retainedRunId` 继续用——面板是父空闲时停子的唯一入口。
+  // 「什么时候可以收起来」不靠这里：轮询由 `shouldPoll`（子全终态 ⇒ 停）收，面板由 `DelegateActivityBar`
+  // 对 `liveCount` 的 watch 收（⇒ 「父已结束且名册已无活态子」才会真的收起）。
+  watch([sessionKey, activeRunKey], ([sid, next], [prevSid, prev]) => {
+    if (sid !== prevSid) {
+      retainedRunId.value = '';
+      reset();
+      return;
+    }
+    if (next === prev) return;
+    if (next === '') {
+      retainedRunId.value = prev; // 父 run 结束：名册保留、轮询继续（E1）
+      return;
+    }
+    retainedRunId.value = '';      // 换成另一个 run：上一个 run 的儿子一项不剩
+    reset();
   });
 
   // 轮询开关（纪律 3）：判据假 ⇒ 当场拆 timer + abort，不等下一拍。

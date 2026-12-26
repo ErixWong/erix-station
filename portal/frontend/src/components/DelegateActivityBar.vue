@@ -40,7 +40,9 @@ const pagination = computed(() => store.delegatePagination);
 const paged = computed(() => pagination.value.total_pages > 1);
 /** 翻页请求在途 ⇒ 页码条禁用（独立评审 MINOR③：连点不发重复请求，翻页有反馈）。 */
 const paginationLoading = computed(() => store.delegateLoading);
-/** 挂不挂：徽标点开了且有内容，或者已经降级成「暂不可读」那一行（那时徽标可能已经没了）。 */
+/** 挂不挂：徽标点开了且有内容，或者已经降级成「暂不可读」那一行（那时徽标可能已经没了）。
+ * ⚠ issue #1302 E1：这里**不**拿 `activeRunId` 当条件——「父空闲、子还在跑」恰好就是 `activeRunId`
+ * 已被 `run_end` 置空的那个时刻，拿它当条件会把停子入口在唯一需要它的状态下抽掉。 */
 const visible = computed(() => store.delegatePanelOpen && (rows.value.length > 0 || unavailable.value));
 
 /**
@@ -137,24 +139,39 @@ function isLive(item: DelegateActivityItem): boolean {
   return STOP_VISIBLE_STATES.has(item.state);
 }
 
-/** 本行自己的那一发停止请求在途（store 顶层导出的 ref ⇒ pinia 已 unwrap，直接比字面值）。 */
+/** 本行自己的那一发停止请求在途（E4：逐子守卫 ⇒ 只有那一行显示「停止中…」）。 */
 function isStopping(item: DelegateActivityItem): boolean {
-  return store.stoppingDelegateChild === item.childRunId;
-}
-
-/** 按钮文案：在途 ⇒「停止中…」；已在 `cancelling` ⇒「已请求停止，等待收尾」；否则「停止」。 */
-function stopText(item: DelegateActivityItem): string {
-  if (isStopping(item)) return t('delegate.activity.stopping');
-  if (item.state === 'cancelling') return t('delegate.activity.stopPending');
-  return t('delegate.activity.stop');
+  return store.stoppingDelegateChild.includes(item.childRunId);
 }
 
 /**
- * 禁用条件：在途、已在 `cancelling`（再点只是重复请求），或这个子**没有子会话 id**（旧数据）。
+ * 「为什么不能停」的那句话（E4：禁用态必须把原因说在面上——禁用了就点不到，只靠
+ * `workbench.stopDelegateChild` 里的 alert 永远不可达）。优先级：在途 > 无子会话 > 已在收尾。
+ * 空串 = 没有要解释的（可以停）。
+ */
+function stopReason(item: DelegateActivityItem): string {
+  if (isStopping(item)) return t('delegate.activity.stopping');
+  if (item.childSessionId === '') return t('delegate.activity.stopUnavailable');
+  if (item.state === 'cancelling') return t('delegate.activity.stopPending');
+  return '';
+}
+
+/** 按钮文案：能停 ⇒「停止」；不能停 ⇒ 把原因当文案（禁用态下 tooltip 未必悬得到）。 */
+function stopText(item: DelegateActivityItem): string {
+  const reason = stopReason(item);
+  return reason === '' ? t('delegate.activity.stop') : reason;
+}
+
+/**
+ * 禁用条件（E4）：本行在途、**任意一发在途**（全局单飞时其它行也不得静默返 false）、
+ * 已在 `cancelling`（再点只是重复请求），或这个子**没有子会话 id**（旧数据）。
  * 后者仍**渲染**按钮而不是静默不给：活态子就该看得见「停不了」，而不是「根本没有这个按钮」。
  */
 function stopDisabled(item: DelegateActivityItem): boolean {
-  return isStopping(item) || item.state === 'cancelling' || item.childSessionId === '';
+  return isStopping(item)
+    || store.delegateStopInFlight
+    || item.state === 'cancelling'
+    || item.childSessionId === '';
 }
 
 function stopItem(item: DelegateActivityItem): void {
@@ -244,7 +261,10 @@ onUnmounted(() => {
           data-testid="delegate-activity-stop"
           class="delegate-activity-stop shrink-0 rounded px-1.5 py-0.5 text-black/60 hover:bg-black/5 dark:text-white/60 dark:hover:bg-white/10 disabled:text-black/35 dark:disabled:text-white/35"
           :disabled="stopDisabled(item)"
-          :aria-label="t('delegate.activity.stopAria', { id: shortRunId(item.childRunId) || item.childRunId })"
+          :title="stopReason(item)"
+          :aria-label="item.childSessionId === ''
+            ? t('delegate.activity.stopUnavailable')
+            : t('delegate.activity.stopAria', { id: shortRunId(item.childRunId) || item.childRunId })"
           @click="stopItem(item)"
         >{{ stopText(item) }}</button>
         <button

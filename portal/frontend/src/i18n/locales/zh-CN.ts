@@ -766,6 +766,7 @@ export const zhCN = {
       stopping: '停止中…',
       stopAria: '停止子任务 {id}',
       stopPending: '已请求停止，等待收尾',
+      stopUnavailable: '无法停止（无子会话）',
       stopNoSession: '这个子任务没有对应的子会话（旧数据），停不了。',
     },
   },
