@@ -151,6 +151,64 @@ with its own `claim_token`, and `internal.js#heartbeat` renews purely on `claim_
 endpoint, no new field in the heartbeat contract, and a child whose lease is lost reports `lease_lost` back through the
 store's own error channel like any other writer.
 
+### 5a. Addendum (issue #1300 / M1): the same call also hands the child its own ticket
+
+M1 moves the child run into a worker that agentd starts on its own. That worker needs a ticket, and it cannot reuse the
+parent's: `message_id`, `attempt`, `resume`, `attachments`, `max_rounds`, `model` and `lease_until` all have to be the
+child's own values (`resume=true` alone would make the child resume the **parent's** ledger). So the call grew a `task`
+field and a `ticket` field — contract in `docs/api/portal.md` §9.12a, the four decisions behind it here:
+
+1. **`task` presence is the mode switch, not a required field.** Deployment order is portal-first (the FDE image rolls
+   later), and the old agentd sends only the three identity fields. A body without the `task` key must therefore keep the
+   pre-#1300 **response shape** byte for byte (five keys, no `ticket`, no message written, no prompt read) — hence
+   `hasOwnProperty('task')` decides, and 「task 缺失」 is legacy, not a 400. **Only the response is mode-gated**: the parent
+   re-check, the capacity advisory lock/count and the `runs.model` write run for both modes — the holes they close do not
+   care who is asking.
+   In ticket mode `task` is validated **before** `BEGIN`: a rejected request must not leave a child session that has no
+   input row (that shape is readable-but-empty forever, and nothing converges it).
+2. **The task becomes the child's first user message, written the way `postMessage` writes one.** `allocSeq` → `messages`
+   anchor row (`content=''`) → `appendUserInputTurn` (engine-owned dedupKey `<child session id>:input:<messageId>`).
+   Writing `content=task` directly would create a second source of truth: the session projection maps that input row onto
+   the anchor, and `claim` reads ticket text through `fetchInputTextByMessageId` — both only agree with the transcript
+   version. Doing it by hand in one column instead would make the child invisible to `getSession` while it runs.
+3. **`runs.model` is written in the child's INSERT.** Main runs get it from the `UPDATE runs SET model = …` inside
+   `tryClaim`; a child is born `claimed` and never passes through that code, so without this the column is NULL forever.
+   Same fragment (`fdeActiveBindingModelNameSql`), so `runs.model`, `ticket.run.model` and the session's bound-model column
+   stay one derivation.
+4. **Capacity is a policy backstop with its own lock dimension.** The admission decision belongs to agentd (T5). Portal
+   caps children per parent run at `SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32` and serialises count-then-insert with
+   `pg_advisory_xact_lock(hashtext('subagent-capacity:' || parent_run_id))`. That advisory lock does **not** violate the
+   「take no explicit row lock」 ruling above: advisory locks live outside the `runs`/`run_queue`/`chat_sessions` row-lock
+   partial order, so they cannot close a cycle with the reaper / `stopSession` / `finishRun`. Keying it per parent run —
+   rather than globally — matches the limit's own dimension, so children of different parents never contend. The verdict is
+   `409 child_capacity_full` + `retryable:false`: `runner/agentd.js` maps 429 to retryable and `withRetry` there defaults
+   to infinite retries, so a 429 is a livelock around a verdict that will never change.
+5. **宿主级提示词共用 claim 那一份渲染入口，而不是给子写一份“简化版”。** The child worker eats the same ticket
+   shape, so it gets the same `agents_md` (platform convention body, `{{language}}` resolved by the owner's locale),
+   `engine_prompts` (`judge` 5 + `summarizer` 2 — otherwise the child's engine falls back to its own built-ins and the
+   fold-summarizer / judge wording silently diverges from the platform) and `role_name` / `role_description` (same `user`
+   object as `git_identity` / `locale`). #1300 therefore **extracted** claim's block into
+   `internal.js#resolveTicketPromptOverrides` and calls it from both paths: a second call sequence would be a second
+   thing to drift (the two must agree key for key, or a child run behaves differently from a main run for no stated
+   reason). Two boundaries kept on purpose: rendering happens **only in ticket mode** (legacy callers never read a ticket,
+   so they must not pay a `platform_prompts` read), and it happens **before `BEGIN`** — a slow or failing prompt read must
+   not hold the spawn transaction open, and must never roll back a child that was already created. Failure discipline is
+   claim's verbatim: one locatable warning, key omitted, ticket still shipped.
+6. **取消的 fence 是三道，不是一道（评审 P1 + 复审）。** `stopSession` sets `cancelling` while **keeping the parent's lease** (`sessions.js`), so 「lease valid」 ≠ 「spawnable」, and under MVCC no single read can prove 「still spawnable at commit」 — while explicit row locks are ruled out by #1291 (`provisioner.js:1459`: reaper / `stopSession` / `finishRun` have mutually contradictory lock orders, any total order cycles against one of them). So the fence is layered rather than strengthened in one place:
+   **(a) statement predicate** — `r.status IN ('queued','running')` rides inside the child session INSERT, same snapshot as the lease test;
+   **(b) pre-commit re-check** — in the same transaction, after every write, before `COMMIT`: under READ COMMITTED that statement sees the newest committed snapshot, so it catches any cancel committed after (a); failure → `409` → `ROLLBACK`, nothing written; the replay branch carries the same read;
+   **(c) post-commit re-check + compensation** — the (b)→`COMMIT` gap is not zero and by then the child is committed, so it is **collected** rather than rolled back: `runs` → `failed` with `error.code='parent_run_not_active'` / `retryable:false`, `termination.detail='parent_run_not_active_after_child_commit'`, `ended_at=now()`, and `run_queue` dequeued with `sessions.js#stopSession`'s own column list. Then the same 409. Compensation failures — **including failing to acquire the connection** (`pool.connect()` is inside the `try`, review P2) — only warn (the reaper converges the child via `max_attempts=1`); the caller's 409 must not degrade into a 500. The 409 is safe because of **revocation**, stated with its limits (review cp-2612261730 + cp-2612261741): token validity is decided by `run_queue.claim_token` + a live lease, so clearing it stops every token already handed out for that child from passing any **later** token check — **到达 token 校验**的其它 internal 写端点回 `409 lease_lost`（注意 `putRound` 先 `fetchRun` 判终态 ⇒ 终态子先拿 `409 run_terminal`，走不到 token 校验，评审 cp-2612261749），而 **`heartbeat` 回 HTTP 200 + `runs[].lease='lease_lost'`（不是 409）**。**在飞的那一笔不在保证内**：`putRound` 这类写路径是三条语句（`fetchRun` → `assertClaimToken` → 单独的 `INSERT INTO transcript_rounds`，`internal.js:1789-1805`），「检查已过、补偿随后提交、INSERT 才执行」仍可能落库 —— 这是既有写路径「检查与写不在同一原子语句」的通性，本端点没引入也没假装修。**补偿事务已知未提交或已回滚时（取连接失败、语句报错并 ROLLBACK）什么都还没撤销**（⚠ 提交结果不明——`COMMIT` 已发出但随后连接/响应出错，同样回 `compensated:false`——不得断言未撤销，评审 cp-2612261753）：`claim_token` 与租约原地不动（重放拿到的 token 甚至还能用），兜底只有 reaper（`max_attempts=1` + 90s 租约到期 ⇒ `failed`）⇒ 「补偿失败」不得说成即时撤销；⚠ `compensated:false` 不必然意味着没撤销（`UPDATE runs … RETURNING` 0 行时仍会清 `run_queue` 并提交，评审 cp-2612261749）。因此可主张的只是：「补偿 + 409」与「子已建好、随后父被取消」在**终态上**收敛（子终态 + 写被逐步 fence），而不是补偿提交的那一刻世界就干净了。并发重放在补偿之前回 `200 + token` 不是要阻止的错误：它落到的正是同一个终态。
+   **The honest residue:** a cancel that commits after (c) describes a child created before the cancel — cascading stop (#1302 / T6) owns it. Saying 「same statement snapshot」 is not a completeness claim: a snapshot only proves what was true **when the statement ran**.
+
+The three idempotency additions (different `task` → `409 idempotency_conflict`; replay writes and counts nothing;
+terminal child replay → `409 subagent_session_finished` instead of 「200 with an empty `claim_token`」) exist because the
+release of a claim token at terminal state made the old replay answer a shape the runner classifies as
+`subagent_session_malformed` — an error code standing in for an answer. Full list: §9.12a.
+
+One trap worth recording: `transcript_rounds.transcript_key` is **text** while `runs.session_id` is **uuid**, so the
+idempotency read must compare `t.transcript_key = r.session_id::text`. Postgres refuses the plain form
+(`42883 operator does not exist: text = uuid`), and no fake-pool test can see it — the real-database run is what caught it.
+
 ## 6. Runner wiring
 
 Two new IPC methods (`runner/lib/ipc.js`), both answered by agentd because **only agentd holds the container token**:
