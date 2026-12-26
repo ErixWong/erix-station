@@ -30,9 +30,21 @@ const {
   subagentRunRequest, requestSubagentTicket, replyToParent, makeRunCtx,
   onWorkerMessage, onWorkerExit, onWorkerFinished, failWorkerSpawn, abortRun,
   startSubagentWorker, failChildRowBestEffort, parseChildCapacity,
+  // issue #1303 T9：脱离式后台子的三个可见面。
+  sendDetachedAck, reportDetachedChildTerminal, subagentCancelRequest,
+  // issue #1303（评审 #1322）：宿主权威终止归一 + watchdog 巡检（detached 子不该让父免死）。
+  hostAuthoritativeChildReason, sweepWatchdog,
+  // issue #1303（评审 #1322 二轮）：子强杀同源终止码 + 关停清重试 timer。
+  subagentExitCode, clearDetachedRetryTimers,
+  // issue #1303（评审 #1322 四轮）：终止码→termination 唯一归一表（timeout→aborted）。
+  rosterTerminationForCode,
+  // issue #1303（评审 #1322 三轮）：关停入口（验证 shutdown() 真调用清理）。
+  shutdown,
   state, InternalError,
 } = await import('../agentd.js');
-import { ipcRequest } from '../worker.js';
+import { ipcRequest, testSetDetachedSeedSink } from '../worker.js';
+// issue #1303 T9：预置名册 running 记录 + 抢一个租约槽，验证终态写回后槽被还。
+import { writeRecord, acquire, readRecord, release } from 'erix-agent/tools';
 
 test.after(() => { fs.rmSync(process.env.FDE_HOME, { recursive: true, force: true }); });
 
@@ -182,8 +194,8 @@ test('L3 子异常退出（child_timeout）⇒ U2 state=failed + error.code=time
     const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
     assert.ok(put, '子异常退出要写 U2 终态');
     assert.equal(put.body.state, 'failed', 'P1a：非 aborted 是 failed（不是恒 finished）');
-    assert.equal(put.body.termination.reason, 'failed');
-    assert.equal(put.body.error.code, 'timeout', 'P1a：非 aborted 带 error');
+    assert.equal(put.body.termination.reason, 'failed', '评审 #1322 五轮 P1：timeout 强杀归一为引擎合法值 failed（不再误归 aborted，前端 aborted=用户停止）；事实留在 error.code');
+    assert.equal(put.body.error.code, 'timeout', 'P1a：非 aborted 带 error（事实保留 timeout）');
     assert.equal(put.body.error.retryable, false);
     assert.ok(!http.calls.some((c) => c.method === 'POST' && /\/release$/.test(c.path)), '子绝不 /release（不走队列重排）');
     const resp = sent.filter((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
@@ -886,3 +898,707 @@ test('L99 收尾：state.runs 不含本文件用过的 run', () => {
 //   scene-surface.test.js（isSubagent 门控 + buildSceneSurface 形状）钉住，本文件不重复。
 // - sweepWatchdog 的「父有活着前台子 ⇒ 不被杀 / 子零 IPC ⇒ 被自己 watchdog 管」行为已由 watchdog 既有
 //   行为测覆盖（foregroundChildren 豁免分支在 sweepWatchdog:1408）；本文件不重复源码断言。
+
+// ---------------------------------------------------------------------------
+// issue #1303 T9：脱离式后台子（erix-agent 0.40.1 四端口的宿主侧）
+// ---------------------------------------------------------------------------
+function tmpDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'erix-t9-')); }
+
+test('T9-ACK sendDetachedAck：立即回 ok:true/detached:true 且**不**置 childResultSent（ack 不是终态）', () => {
+  const { sent, worker } = captureWorker();
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent';
+  child.parentRunId = PARENT_RUN;
+  child.parentWorker = worker;
+  child.parentReqId = 7;
+  child.detachedBackground = true;
+  sendDetachedAck(child);
+  const ack = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
+  assert.ok(ack, '应发一条 SUBAGENT_RUN_RESPONSE ack');
+  assert.equal(ack.req_id, 7);
+  assert.equal(ack.ok, true);
+  assert.equal(ack.result.detached, true, 'ack 带 detached:true');
+  assert.equal(ack.result.state, 'running');
+  assert.equal(child.childResultSent, false, 'ack 不置终态去重旗（终态仍要能落；makeRunCtx 初始为 false）');
+  assert.equal(child.detachedAckSent, true);
+});
+
+test('T9-RECORD-OK replyToParent(detached) ⇒ recordChildTerminal 写名册 completed + 还租约，**不**再发 IPC 给父', () => {
+  const dir = tmpDir();
+  const rosterDir = path.join(dir, 'roster', PARENT_RUN);
+  const leaseDir = path.join(dir, 'leases');
+  fs.mkdirSync(rosterDir, { recursive: true });
+  fs.mkdirSync(leaseDir, { recursive: true });
+  writeRecord(rosterDir, { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1, parentRunId: PARENT_RUN });
+  const got = acquire(leaseDir, { runId: CHILD_DB_RUN, maxConcurrent: 2, now: Date.now() });
+  assert.equal(got.ok, true, '预置：抢到槽');
+  const { sent, worker } = captureWorker();
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent';
+  child.parentRunId = PARENT_RUN;
+  child.parentWorker = worker;
+  child.parentReqId = 7;
+  child.detachedBackground = true;
+  child.detachedAckSent = true; // 已 ack ⇒ 终态不再发 IPC
+  child.delegationDir = dir;
+  child.delegateMaxConcurrent = 2;
+  const res = replyToParent(child, { ok: true, result: { text: '最终答案', termination: 'end_turn' } });
+  assert.equal(res, undefined);
+  assert.equal(readRecord(rosterDir, CHILD_DB_RUN).state, 'completed', 'end_turn 归一后名册落 completed');
+  assert.equal(child.childResultSent, true, 'replyToParent 置终态去重旗');
+  assert.equal(sent.filter((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).length, 0, 'detached 终态不再给父发 IPC');
+  // 槽已还：再 release 应报 released:false。
+  assert.equal(release(leaseDir, { runId: CHILD_DB_RUN, maxConcurrent: 2 }).released, false, '终态后槽已被 recordChildTerminal 归还');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T9-RECORD-ABORT replyToParent(detached, ok:false code=aborted) ⇒ 名册落 aborted（不谎报 failed）', () => {
+  const dir = tmpDir();
+  const rosterDir = path.join(dir, 'roster', PARENT_RUN);
+  fs.mkdirSync(rosterDir, { recursive: true });
+  writeRecord(rosterDir, { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent';
+  child.parentRunId = PARENT_RUN;
+  child.detachedBackground = true;
+  child.detachedAckSent = true;
+  child.delegationDir = dir;
+  child.parentWorker = { connected: false, send: () => {} };
+  replyToParent(child, { ok: false, error: { code: 'aborted', message: 'stopped' } });
+  assert.equal(readRecord(rosterDir, CHILD_DB_RUN).state, 'aborted', '被停子名册应为 aborted');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T9-RECORD-NOTFOUND not_found 不凭空造记、纳入重试、耗尽不通知（评审 #1322 P1-1）', () => {
+  // 真实 recordChildTerminal 对无记录返回 {ok:false, reason:'not_found'}（不造记）；评审要求这也触发重试。
+  // 注入同形状的 recordFn（不碰真盘）驱动重试时序，断言耗尽不通知。
+  let calls = 0;
+  const notified = [];
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent';
+  child.parentRunId = PARENT_RUN;
+  child.detachedBackground = true;
+  child.delegationDir = '/tmp/roster-notfound-never-touched';
+  child.delegateMaxConcurrent = 2;
+  const res = reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; return { ok: false, reason: 'not_found' }; },
+    scheduleRetry: (fn) => { fn(); return null; },
+    retryDelays: [1, 1],
+    scheduleSlow: () => null, // 慢重试不在此测跑（另测 T9-PENDING-SLOW-RETRY），此处只验快重试耗尽语义
+    onRecorded: () => notified.push('NOTIFY'),
+  });
+  assert.equal(calls, 3, 'not_found 也触发重试（1 首次 + 2 重试）');
+  assert.equal(res, undefined, 'not_found 耗尽 ⇒ 返回 undefined（不当成功）');
+  assert.equal(notified.length, 0, 'not_found 从不通知（isRunAlive 保持 true，交 reaper）');
+  assert.ok(!fs.existsSync('/tmp/roster-notfound-never-touched'), '不凭空造记：未碰真盘');
+});
+
+test('T9-CANCEL-FOUND 取消在跑的子 ⇒ abortRun(child_cancel) + 回 ok:true/aborted:true', () => {
+  const { sent, worker } = captureWorker();
+  const parent = parentCtx();
+  parent.worker = worker;
+  state.runs.set(PARENT_RUN, parent);
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent';
+  child.parentRunId = PARENT_RUN;
+  child.detachedBackground = true; // 评审 #1322：cancel 路只服务 detached 子
+  child.worker = { connected: false, send: () => {} }; // 断连 ⇒ abortRun 不走 5s SIGKILL 定时
+  child.workerPid = null;
+  state.runs.set(CHILD_DB_RUN, child);
+  try {
+    subagentCancelRequest(parent, { req_id: 9, child_run_id: CHILD_DB_RUN });
+    const resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE);
+    assert.ok(resp, '应回一条 SUBAGENT_CANCEL_RESPONSE');
+    assert.equal(resp.req_id, 9);
+    assert.equal(resp.ok, true);
+    assert.equal(resp.aborted, true);
+    assert.equal(child.dropped, true, '子被 abortRun');
+    assert.equal(child.dropReason, 'child_cancel');
+  } finally {
+    state.runs.delete(CHILD_DB_RUN);
+    state.runs.delete(PARENT_RUN);
+  }
+});
+
+test('T9-CANCEL-NOTFOUND 不在跑的 runId ⇒ ok:false reason=not_found（不许谎称取消成功）', () => {
+  const { sent, worker } = captureWorker();
+  const parent = parentCtx();
+  parent.worker = worker;
+  state.runs.set(PARENT_RUN, parent);
+  try {
+    subagentCancelRequest(parent, { req_id: 10, child_run_id: 'sub-not-here' });
+    const resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE);
+    assert.equal(resp.ok, false);
+    assert.equal(resp.reason, 'not_found');
+  } finally {
+    state.runs.delete(PARENT_RUN);
+  }
+});
+
+test('T9-CASCADE detached 后台子**不随父 abort 级联停**（父退出后子仍跑）', () => {
+  const parent = parentCtx();
+  parent.worker = { connected: false, send: () => {} };
+  parent.workerPid = null;
+  state.runs.set(PARENT_RUN, parent);
+  const detached = makeRunCtx(CHILD_DB_RUN);
+  detached.sessionKind = 'subagent';
+  detached.parentRunId = PARENT_RUN;
+  detached.worker = { connected: false, send: () => {} };
+  detached.workerPid = null;
+  detached.detachedBackground = true;
+  state.runs.set(CHILD_DB_RUN, detached);
+  parent.foregroundChildren.add(CHILD_DB_RUN);
+  try {
+    onWorkerExit(parent, 0, null); // 父正常退出：顶部级联对 detached 子跳过
+    assert.notEqual(detached.dropped, true, '脱离式后台子不能被 parent_gone 级联停');
+  } finally {
+    state.runs.delete(CHILD_DB_RUN);
+    state.runs.delete(PARENT_RUN);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1303 评审 #1322 修复：取消越权 / watchdog 豁免 / 终态一致 / 终态通知重试
+// ---------------------------------------------------------------------------
+test('T9-CANCEL-CROSSPARENT 跨父取消被拒（别的父知道子 runId 也停不了）', () => {
+  const { sent, worker } = captureWorker();
+  const attacker = makeRunCtx('parent-attacker-0001');
+  attacker.worker = worker;
+  state.runs.set('parent-attacker-0001', attacker);
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.worker = { connected: false, send: () => {} }; child.workerPid = null;
+  state.runs.set(CHILD_DB_RUN, child);
+  try {
+    subagentCancelRequest(attacker, { req_id: 20, child_run_id: CHILD_DB_RUN });
+    const resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE);
+    assert.equal(resp.ok, false);
+    assert.equal(resp.reason, 'not_found');
+    assert.notEqual(child.dropped, true, '跨父不得 abort 别人的子');
+  } finally { state.runs.delete('parent-attacker-0001'); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('T9-CANCEL-TERMINAL 已进终态收敛（childResultSent）的子取消被拒（不谎报成功）', () => {
+  const { sent, worker } = captureWorker();
+  const parent = parentCtx(); parent.worker = worker;
+  state.runs.set(PARENT_RUN, parent);
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.childResultSent = true;
+  child.worker = { connected: false, send: () => {} }; child.workerPid = null;
+  state.runs.set(CHILD_DB_RUN, child);
+  try {
+    subagentCancelRequest(parent, { req_id: 21, child_run_id: CHILD_DB_RUN });
+    const resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE);
+    assert.equal(resp.ok, false);
+    assert.equal(resp.reason, 'not_found');
+    assert.notEqual(child.dropped, true, '已终态的子不应被再次 abort');
+  } finally { state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('T9-ADDGUARD startSubagentWorker 只在非 detached 时把子记入父 foregroundChildren（源码锁，撤实现即红）', () => {
+  const src = fs.readFileSync(AGENTD_SRC, 'utf8');
+  assert.match(src, /if \(!ctx\.detachedBackground\) parentCtx\.foregroundChildren\.add\(childRunId\)/,
+    'detached 子不能记入父 foregroundChildren（否则父被 sweepWatchdog 免死）');
+});
+
+test('T9-WATCHDOG 父只挂 detached 子（不在 foregroundChildren）⇒ 无响应仍被 watchdog 处理', () => {
+  const parent = parentCtx();
+  parent.worker = { connected: true, send: () => {} };
+  parent.workerPid = 30001;
+  parent.lastIpcAt = 1;
+  state.runs.set(PARENT_RUN, parent);
+  const detached = makeRunCtx(CHILD_DB_RUN);
+  detached.sessionKind = 'subagent'; detached.parentRunId = PARENT_RUN; detached.detachedBackground = true;
+  state.runs.set(CHILD_DB_RUN, detached);
+  try {
+    const killed = sweepWatchdog({ runs: [parent], now: 10_000_000, watchdogMs: 1000, kill: () => {}, refreshActivity: () => {} });
+    assert.ok(killed.some((k) => k.run_id === PARENT_RUN), '父无活着前台子 ⇒ watchdog 应处理父');
+  } finally { state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('T9-HOSTAUTHOR 映射：child_timeout→timeout、child_cancel/stop*/revoked/parent_run_not_active→aborted、其余 null', () => {
+  assert.equal(hostAuthoritativeChildReason({ dropReason: 'child_timeout' }), 'timeout');
+  assert.equal(hostAuthoritativeChildReason({ dropReason: 'child_cancel' }), 'aborted');
+  assert.equal(hostAuthoritativeChildReason({ dropReason: 'stop_request' }), 'aborted');
+  assert.equal(hostAuthoritativeChildReason({ dropReason: 'revoked' }), 'aborted');
+  assert.equal(hostAuthoritativeChildReason({ dropReason: 'parent_run_not_active' }), 'aborted');
+  assert.equal(hostAuthoritativeChildReason({}), null);
+  assert.equal(hostAuthoritativeChildReason({ dropReason: 'worker_crashed' }), null);
+});
+
+test('T9-CONSIST-TIMEOUT deadline(child_timeout) 后 worker 合作回报 aborted ⇒ portal 终态按宿主权威写 failed（与 roster 一致；timeout 事实留在 error.code）', async () => {
+  const parent = parentCtx();
+  const { worker } = captureWorker(); parent.worker = worker;
+  const child = childInFlight(parent);
+  child.worker = { connected: true, send: () => {} }; child.workerPid = 2;
+  child.dropReason = 'child_timeout'; // 宿主权威：deadline 已到（roster 已由 deadline 写 timeout）
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    await onWorkerFinished(child, { ok: true, termination: { reason: 'aborted' }, final_text: 'x', usage: { input_tokens: 1, output_tokens: 1 }, rounds: 1 });
+    const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
+    assert.equal(put.body.termination.reason, 'failed', '宿主 deadline 权威 ⇒ portal 写引擎合法值 failed（timeout 不当用户停止），不被 worker 的回报冲掉');
+    assert.equal(put.body.state, 'failed', 'timeout 落 failed（非 finished）');
+    assert.equal(put.body.error.code, 'timeout', '事实保留：error.code=timeout');
+  } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
+});
+
+test('T9-CONSIST-CANCEL 取消后 worker 被强杀（onWorkerExit !finishing）⇒ portal 落 aborted（不再 failed）', async () => {
+  const parent = parentCtx(); const { worker } = captureWorker(); parent.worker = worker;
+  const child = childInFlight(parent);
+  child.worker = { connected: false, send: () => {} }; child.workerPid = null;
+  child.dropReason = 'child_cancel';
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    onWorkerExit(child, 1, null);
+    await settle();
+    const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
+    assert.equal(put.body.state, 'finished', '取消是 aborted ⇒ 与用户停止一致，state=finished');
+    assert.equal(put.body.termination.reason, 'aborted');
+    assert.ok(!put.body.error, 'aborted 不带 error');
+  } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
+});
+
+test('T9-RETRY reportDetachedChildTerminal：前两次抛错、第三次成功 ⇒ 重试后只写一次，返回 undefined（首次失败语义）', () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'roster', PARENT_RUN), { recursive: true });
+  writeRecord(path.join(dir, 'roster', PARENT_RUN), { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = dir; child.delegateMaxConcurrent = 2;
+  let calls = 0;
+  const res = reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; if (calls < 3) throw new Error('fs transient'); return { ok: true, record: { state: 'completed' } }; },
+    scheduleRetry: (fn) => { fn(); return null; },
+    retryDelays: [1, 1],
+  });
+  assert.equal(calls, 3, '首次抛 + 2 次重试 ⇒ 共 3 次');
+  assert.equal(res, undefined, '首次失败路径返回 undefined');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T9-RETRY-EXHAUST 一直抛错 ⇒ 1+retryDelays.length 次后耗尽、不再重试（不无限循环）', () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = tmpDir(); child.delegateMaxConcurrent = 2;
+  let calls = 0;
+  const res = reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; throw new Error('always down'); },
+    scheduleRetry: (fn) => { fn(); return null; },
+    retryDelays: [1, 1],
+    scheduleSlow: () => null, // 快重试耗尽后进慢重试（另测）；本测只验快重试不再无限循环
+  });
+  assert.equal(calls, 3, '1 首次 + 2 重试 = 3，之后耗尽不再调');
+  assert.equal(res, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// issue #1303 跨 PR（T10）：agentd→portal 建子请求透传 background（portal 侧据此只对后台子写终态通知）
+// ---------------------------------------------------------------------------
+test('T10-CONTRACT requestSubagentTicket：background:true ⇒ POST 体含 background:true；不传 ⇒ 无该键', async () => {
+  const parent = parentCtx();
+  const bodies = [];
+  const req = async (_m, _p, opts) => { bodies.push(opts?.body); return { data: {} }; };
+  await requestSubagentTicket(parent, { child_run_id: CHILD_KEY, task: 'x', background: true }, { request: req });
+  await requestSubagentTicket(parent, { child_run_id: CHILD_KEY, task: 'x' }, { request: req });
+  assert.equal(bodies[0].background, true, '后台：体含 background:true');
+  assert.ok(!('background' in bodies[1]), '前台：不给的字段不写（无 background 键）');
+});
+
+test('T10-CONTRACT subagentRunRequest 端到端：msg.background=true ⇒ 建子 POST 体带 background；前台不带', async () => {
+  const capturePost = async (isBackground) => {
+    const calls = [];
+    const parent = parentCtx();
+    parent.projectDir = os.tmpdir(); // cwd 越界校验需要
+    const { worker } = captureWorker();
+    parent.worker = worker; // 不放进 state.runs ⇒ ticket 之后 parentCanReceiveChild false ⇒ parent_gone，不 fork
+    const http = stubFetch(() => ({ status: 200, data: {} }));
+    try {
+      await subagentRunRequest(parent,
+        { req_id: 30, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir(), ...(isBackground ? { background: true } : {}) },
+        { request: async (method, path, opts) => { calls.push({ method, path, body: opts?.body }); return { data: ticketResponse() }; } });
+      return calls.find((c) => c.method === 'POST' && /subagent-sessions$/.test(String(c.path)))?.body;
+    } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
+  };
+  const bgBody = await capturePost(true);
+  assert.ok(bgBody, '后台请求发出了 POST /subagent-sessions');
+  assert.equal(bgBody.background, true, '后台建子请求体含 background:true（portal 据此标后台子、T10 outbox 只通知后台）');
+  const fgBody = await capturePost(false);
+  assert.ok(fgBody, '前台请求发出了 POST /subagent-sessions');
+  assert.ok(!('background' in fgBody), '前台建子请求体不含 background 键（避免前台子终态被 outbox 重复通知）');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1303 评审 #1322 二轮：通知只在成功后 / 关停不写终态 / 启动播种 / parent_run_not_active 同源
+// ---------------------------------------------------------------------------
+test('T9-RETRY-THEN-NOTIFY 终态通知只在 recordChildTerminal 成功后发（重试成功才通知，评审 P1-1）', () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = '/tmp/roster-then-notify-unused'; child.delegateMaxConcurrent = 2;
+  const seq = []; let calls = 0;
+  const res = reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; seq.push('record' + calls); if (calls < 3) throw new Error('fs down'); return { ok: true, record: { state: 'completed' } }; },
+    scheduleRetry: (fn) => { fn(); return null; },
+    retryDelays: [1, 1],
+    onRecorded: () => seq.push('NOTIFY'),
+  });
+  // 顺序：record1(throw) → record2(throw) → record3(ok) → NOTIFY。通知必须在成功之后，且只一次。
+  assert.deepEqual(seq, ['record1', 'record2', 'record3', 'NOTIFY'], '通知严格在成功之后发、且只一次');
+  assert.equal(res, undefined, '首次失败 ⇒ 返回 undefined（成功发生在重试里，靠通知而非返回值）');
+});
+
+test('T9-SHUTDOWN-DETACHED 关停（agent_shutdown）⇒ detached 子终态不写名册、不发终态通知（真实走 onWorkerExit→cleanupRun，评审 P1-2）', () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'roster', PARENT_RUN), { recursive: true });
+  writeRecord(path.join(dir, 'roster', PARENT_RUN), { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  const { sent, worker } = captureWorker();
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.detachedAckSent = true; child.delegationDir = dir; child.delegateMaxConcurrent = 2;
+  child.claimToken = CHILD_TOKEN; child.parentWorker = worker;
+  // 关停语义：finishing=true（挡 U2）、dropped=true、dropReason=agent_shutdown；worker 已由 onWorkerExit 置 null。
+  child.finishing = true; child.dropped = true; child.dropReason = 'agent_shutdown';
+  child.worker = { connected: true, send: () => {} }; child.workerPid = null;
+  state.runs.set(CHILD_DB_RUN, child);
+  state.shutdown = true;
+  try {
+    onWorkerExit(child, 0, null); // finishing ⇒ 跳过 !finishing 分支 → dropped else → cleanupRun → replyToParent(detached) → 关停闸
+    assert.equal(readRecord(path.join(dir, 'roster', PARENT_RUN), CHILD_DB_RUN).state, 'running', '关停不得把 detached 子写 failed');
+    assert.equal(sent.filter((m) => m.type === MSG.SUBAGENT_CHILD_TERMINAL).length, 0, '关停不发终态通知');
+    assert.equal(sent.filter((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE).length, 0, '关停不发回父 IPC（detached 已 ack）');
+  } finally {
+    state.shutdown = false;
+    state.runs.delete(CHILD_DB_RUN);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('T9-SHUTDOWN-DETACHED-RETRY 关停闸 + clearDetachedRetryTimers 清掉未执行的重试 timer（评审 P1-2）', async () => {
+  let fired = false;
+  const t = setTimeout(() => { fired = true; }, 10);
+  state.detachedRetryTimers.add(t);
+  clearDetachedRetryTimers();
+  assert.equal(state.detachedRetryTimers.size, 0, 'timer 集合被清空');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(fired, false, '未执行的重试 timer 被 clearTimeout，不会在关停后抢跑写终态');
+});
+
+test('T9-CONSIST-PARENTGONE-EXIT 父 run 不在（parent_run_not_active）强杀路径 ⇒ portal 落 aborted（与 onWorkerFinished 同源，评审 P2-4）', async () => {
+  const parent = parentCtx(); const { worker } = captureWorker(); parent.worker = worker;
+  const child = childInFlight(parent); // 前台子，claimToken=CHILD_TOKEN
+  child.worker = { connected: false, send: () => {} }; child.workerPid = null;
+  child.dropReason = 'parent_run_not_active';
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    onWorkerExit(child, 1, null); // 前台子 !finishing → code=subagentExitCode→aborted
+    await settle();
+    const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
+    assert.equal(put.body.state, 'finished', 'parent_run_not_active 归 aborted ⇒ finished');
+    assert.equal(put.body.termination.reason, 'aborted', '与 onWorkerFinished 同源，不再落 failed 分叉');
+    assert.ok(!put.body.error, 'aborted 不带 error');
+  } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
+});
+
+test('T9-EXITCODE-UNIT subagentExitCode 与 hostAuthoritativeChildReason 同源：parent_run_not_active→aborted、child_timeout→timeout、lease_lost→lease_lost、纯崩溃→failed', () => {
+  assert.equal(subagentExitCode({ dropReason: 'parent_run_not_active' }), 'aborted');
+  assert.equal(subagentExitCode({ dropReason: 'child_timeout' }), 'timeout');
+  assert.equal(subagentExitCode({ dropReason: 'child_cancel' }), 'aborted');
+  assert.equal(subagentExitCode({ dropReason: 'stop_request' }), 'aborted');
+  assert.equal(subagentExitCode({ dropReason: 'revoked' }), 'aborted');
+  assert.equal(subagentExitCode({ dropReason: 'lease_lost' }), 'lease_lost');
+  assert.equal(subagentExitCode({}), 'failed');
+  assert.equal(subagentExitCode({ dropReason: 'worker_crashed' }), 'failed');
+});
+
+test('T9-SEED-AGENTD 启动父 worker（WORKER_READY）先播种其名下仍在跑的 detached 子、在 RUN_START 之前（评审 P1-3）', async () => {
+  const { sent, worker } = captureWorker();
+  const parent = parentCtx(); parent.worker = worker;
+  state.runs.set(PARENT_RUN, parent);
+  const detached = makeRunCtx(CHILD_DB_RUN);
+  detached.sessionKind = 'subagent'; detached.detachedBackground = true; detached.parentRunId = PARENT_RUN;
+  state.runs.set(CHILD_DB_RUN, detached);
+  const done = makeRunCtx('done-child-1'); done.sessionKind = 'subagent'; done.detachedBackground = true; done.parentRunId = PARENT_RUN; done.childResultSent = true;
+  state.runs.set('done-child-1', done); // 已终态 ⇒ 不播种
+  const fg = makeRunCtx('fg-child-1'); fg.sessionKind = 'subagent'; fg.detachedBackground = false; fg.parentRunId = PARENT_RUN;
+  state.runs.set('fg-child-1', fg); // 前台 ⇒ 不播种
+  try {
+    await onWorkerMessage(parent, {}, { type: MSG.WORKER_READY });
+    const iLive = sent.findIndex((m) => m.type === MSG.SUBAGENT_LIVE_CHILDREN);
+    const iStart = sent.findIndex((m) => m.type === MSG.RUN_START);
+    assert.ok(iLive >= 0, '应发 SUBAGENT_LIVE_CHILDREN');
+    assert.ok(iStart >= 0, '仍发 RUN_START');
+    assert.ok(iLive < iStart, '播种必须在 RUN_START 之前');
+    assert.deepEqual(sent[iLive].child_run_ids, [CHILD_DB_RUN], '只播种仍在跑的 detached 子（排除已终态/前台）');
+  } finally { for (const k of [PARENT_RUN, CHILD_DB_RUN, 'done-child-1', 'fg-child-1']) state.runs.delete(k); }
+});
+
+test('T9-SEED-HANDLER worker 真实 message handler：SUBAGENT_LIVE_CHILDREN 同步播种 / 早到先缓存后 flush（评审 P1-3）', () => {
+  testSetDetachedSeedSink(null);
+  process.emit('message', { type: MSG.SUBAGENT_LIVE_CHILDREN, child_run_ids: ['c1', 42, 'c2', ''] });
+  const flushed = [];
+  testSetDetachedSeedSink((ids) => flushed.push(...ids)); // sink 就绪 ⇒ flush 早到缓存
+  assert.deepEqual([...flushed].sort(), ['c1', 'c2'], '早到缓存被 flush，非字符串/空串被过滤');
+  const live = [];
+  testSetDetachedSeedSink((ids) => live.push(...ids));
+  process.emit('message', { type: MSG.SUBAGENT_LIVE_CHILDREN, child_run_ids: ['c3'] });
+  assert.deepEqual(live, ['c3'], 'sink 就绪时同步直达（首个 reconcile 前已在集）');
+  testSetDetachedSeedSink(null);
+});
+
+// ---------------------------------------------------------------------------
+// issue #1303 评审 #1322 三轮：待报终态重排播种 / 强杀 timeout portal=roster 同源 / replyToParent 集成 / shutdown 真清 timer
+// ---------------------------------------------------------------------------
+test('T9-PENDING-RESEED 名册写失败排重试期间 ⇒ 子进 detachedPendingTerminal，重排父 worker 播种包含它；重试成功才出表（三轮 P1-1）', async () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'roster', PARENT_RUN), { recursive: true });
+  writeRecord(path.join(dir, 'roster', PARENT_RUN), { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.detachedAckSent = true; child.childResultSent = true; // replyToParent 已置终态去重旗
+  child.delegationDir = dir; child.delegateMaxConcurrent = 2;
+  // 关键：ctx 不在 state.runs（清理已移除），仅靠 detachedPendingTerminal 才能被播种。
+  assert.equal(state.runs.has(CHILD_DB_RUN), false);
+  let calls = 0; const scheduled = []; let notified = 0;
+  const pending = state.detachedPendingTerminal;
+  pending.delete(CHILD_DB_RUN);
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; if (calls < 2) throw new Error('fs down'); return { ok: true, record: { state: 'completed' } }; },
+    scheduleRetry: (fn) => { scheduled.push(fn); return null; }, // 不立即跑：停在重试中
+    retryDelays: [1, 1],
+    pendingRegistry: pending,
+    onRecorded: () => { notified += 1; },
+  });
+  try {
+    assert.ok(pending.has(CHILD_DB_RUN), '首次写失败 ⇒ 进待报终态表（重排播种源）');
+    // 重排父 worker ⇒ WORKER_READY 播种包含这个已不在 state.runs 的待报终态子
+    const { sent, worker } = captureWorker(); const parent = parentCtx(); parent.worker = worker;
+    state.runs.set(PARENT_RUN, parent);
+    try {
+      await onWorkerMessage(parent, {}, { type: MSG.WORKER_READY });
+      const live = sent.find((m) => m.type === MSG.SUBAGENT_LIVE_CHILDREN);
+      assert.ok(live, '应发 SUBAGENT_LIVE_CHILDREN');
+      assert.ok(live.child_run_ids.includes(CHILD_DB_RUN), '待报终态（重试中）子被重排播种，首个 reconcile 不误判 interrupted');
+    } finally { state.runs.delete(PARENT_RUN); }
+    // 跑捕获的重试 ⇒ 第二次成功 ⇒ 出表 + 才通知
+    scheduled[0]();
+    assert.ok(!pending.has(CHILD_DB_RUN), '重试成功 ⇒ 从待报终态表移除');
+    assert.equal(notified, 1, '重试成功才发通知');
+  } finally { pending.delete(CHILD_DB_RUN); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('T9-PENDING-EXHAUST-KEPT 重试耗尽仍失败 ⇒ 子留在 detachedPendingTerminal（不谎报已终态、不通知）（三轮 P1-1）', () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = '/tmp/pending-exhaust-unused'; child.delegateMaxConcurrent = 2;
+  const pending = new Map(); let notified = 0;
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { throw new Error('fs down forever'); },
+    scheduleRetry: (fn) => { fn(); return null; },
+    retryDelays: [1, 1],
+    scheduleSlow: () => null, // 快耗尽后进慢重试（另测）；本测只验耗尽后仍留表、不通知
+    pendingRegistry: pending,
+    onRecorded: () => { notified += 1; },
+  });
+  assert.ok(pending.has(CHILD_DB_RUN), '耗尽后仍留在待报终态表（名册可能仍未写，交给后续重排播种/re-claim 后 reconcile 兜底）');
+  assert.equal(notified, 0, '耗尽不通知（isRunAlive 保持 true）');
+});
+
+test('T9-CONSIST-TIMEOUT-EXIT deadline 到点后 detached 子被强杀（真实 onWorkerExit）⇒ portal 终态与 roster 同值=failed（timeout 事实留在 error.code；三轮 P1-2）', async () => {
+  const dir = tmpDir();
+  const rosterDir = path.join(dir, 'roster', PARENT_RUN);
+  fs.mkdirSync(rosterDir, { recursive: true });
+  writeRecord(rosterDir, { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  const parent = parentCtx(); const { worker } = captureWorker(); parent.worker = worker;
+  const child = childInFlight(parent); // 有 claimToken
+  child.detachedBackground = true; child.detachedAckSent = true; child.delegationDir = dir; child.delegateMaxConcurrent = 2;
+  child.worker = { connected: false, send: () => {} }; child.workerPid = null;
+  child.dropReason = 'child_timeout'; // deadline 到点 → 宿主权威 timeout
+  const http = stubFetch(() => ({ status: 200, data: {} }));
+  try {
+    onWorkerExit(child, 1, null); // 强杀：!finishing 分支 → failBody + replyToParent(detached)→roster
+    await settle();
+    const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path));
+    assert.ok(put, '应写 portal 终态');
+    assert.equal(put.body.termination.reason, 'failed', 'portal termination.reason=failed（引擎合法值；timeout 不归 aborted）');
+    assert.equal(put.body.error.code, 'timeout', '事实保留：error.code=timeout');
+    assert.equal(put.body.state, 'failed', 'timeout → state failed');
+    const rosterRec = readRecord(rosterDir, CHILD_DB_RUN);
+    assert.equal(rosterRec.state, 'failed', 'roster 终态同为 failed（与 portal 逐字同值）');
+  } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('T9-RETRY-VIA-REPLYTO replyToParent(detached) 集成：首次 recordChildTerminal 失败不发通知、重试成功才发（三轮缺口1）', () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'roster', PARENT_RUN), { recursive: true });
+  writeRecord(path.join(dir, 'roster', PARENT_RUN), { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  const { sent } = captureWorker();
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true; child.detachedAckSent = true;
+  child.delegationDir = dir; child.delegateMaxConcurrent = 2;
+  child.parentWorker = { connected: true, send: (m) => sent.push(m) };
+  const seq = []; let calls = 0;
+  const res = replyToParent(child, { ok: true, result: { text: 'final', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; seq.push('record' + calls); if (calls < 3) throw new Error('fs down'); return { ok: true, record: { state: 'completed' } }; },
+    scheduleRetry: (fn) => { fn(); return null; },
+    retryDelays: [1, 1],
+    onRecorded: () => seq.push('NOTIFY'),
+  });
+  assert.equal(child.childResultSent, true, 'replyToParent 仍置去重旗');
+  assert.deepEqual(seq, ['record1', 'record2', 'record3', 'NOTIFY'], '通知严格在重试成功之后、且只一次（经 replyToParent 入口）');
+  assert.equal(res, undefined, '首次失败路径返回 undefined');
+  // 默认 onRecorded（未注入时）才会发 SUBAGENT_CHILD_TERMINAL；这里注入了 ⇒ 不发 IPC，验证未串台
+  assert.equal(sent.filter((m) => m.type === MSG.SUBAGENT_CHILD_TERMINAL).length, 0, '注入 onRecorded 时不经默认 IPC 路径');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T9-SHUTDOWN-CLEARS shutdown() 路径真调用清理：清重试 timer + 待报终态集，且不调 process.exit 前 timer 抢跑（三轮缺口2）', async () => {
+  assert.equal(state.shutdown, false, '前置：未处于关停');
+  let fired = false;
+  const t = setTimeout(() => { fired = true; }, 10);
+  state.detachedRetryTimers.add(t);
+  // 放一个待报终态子，验证 shutdown 也清它
+  const ph = makeRunCtx('pending-for-shutdown'); ph.sessionKind = 'subagent'; ph.parentRunId = PARENT_RUN; ph.detachedBackground = true;
+  state.detachedPendingTerminal.set('pending-for-shutdown', ph);
+  const realExit = process.exit;
+  let exitCode = null;
+  process.exit = (c) => { exitCode = c; };
+  try {
+    shutdown();
+    // shutdown 同步先 clearDetachedRetryTimers，再 drain（空 runs 立即 resolve）→ .finally 调 process.exit
+    for (let i = 0; i < 50 && exitCode === null; i++) await settle();
+    assert.equal(state.detachedRetryTimers.size, 0, 'shutdown 清掉未执行重试 timer');
+    assert.equal(state.detachedPendingTerminal.size, 0, 'shutdown 清掉待报终态集');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fired, false, 'timer 被 clearTimeout，不会在关停后抢跑写终态');
+    assert.equal(state.shutdown, true, 'shutdown 置位');
+    assert.equal(exitCode, 0, 'shutdown 走完 drain 后调用 process.exit(0)');
+  } finally {
+    process.exit = realExit;
+    state.shutdown = false; // 复位供后续测试
+    state.detachedPendingTerminal.clear();
+    state.detachedRetryTimers.clear();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// issue #1303 评审 #1322 四轮：termination 引擎合法值归一 / 待报终态慢速持续重试生命周期 / replyToParent 真实通知 IPC
+// ---------------------------------------------------------------------------
+test('T9-ROSTERTERM-UNIT rosterTerminationForCode 归一：timeout 家族→failed（不谎报为用户停止）、真用户/级联停止→aborted、failed/未知→failed（五轮 P1）', () => {
+  // timeout 家族 ⇒ 引擎合法值 failed（前端 aborted = 用户主动停止，不能给 timeout）。
+  assert.equal(rosterTerminationForCode('timeout'), 'failed');
+  assert.equal(rosterTerminationForCode('child_timeout'), 'failed');
+  assert.equal(rosterTerminationForCode('ipc_timeout'), 'failed');
+  // 真用户/级联停止 ⇒ aborted。
+  assert.equal(rosterTerminationForCode('aborted'), 'aborted');
+  assert.equal(rosterTerminationForCode('child_cancel'), 'aborted');
+  assert.equal(rosterTerminationForCode('stop_request'), 'aborted');
+  assert.equal(rosterTerminationForCode('stop_heartbeat'), 'aborted');
+  assert.equal(rosterTerminationForCode('revoked'), 'aborted');
+  assert.equal(rosterTerminationForCode('parent_run_not_active'), 'aborted');
+  assert.equal(rosterTerminationForCode('failed'), 'failed');
+  assert.equal(rosterTerminationForCode(undefined), 'failed');
+});
+
+test('T9-PENDING-SLOW-RETRY 快重试耗尽后进慢速持续重试；慢重试成功⇒删表+发终态通知；间隔=slowRetryMs（四轮 P1-2）', () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = '/tmp/pending-slow-unused'; child.delegateMaxConcurrent = 2;
+  const pending = new Map(); let notified = 0; let calls = 0; const slowFns = []; const slowMsSeen = [];
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; if (calls <= 3) throw new Error('fs down'); return { ok: true, record: { state: 'completed' } }; },
+    scheduleRetry: (fn) => { fn(); return null; }, retryDelays: [1, 1],
+    scheduleSlow: (fn, ms) => { slowFns.push(fn); slowMsSeen.push(ms); return { fake: true }; },
+    slowRetryMs: 30000, slowRetryMax: 5, pendingRegistry: pending, onRecorded: () => { notified += 1; },
+  });
+  assert.equal(calls, 3, '快重试耗尽停在第一次慢重试之前（1 首次 + 2 重试）');
+  assert.ok(pending.has(CHILD_DB_RUN), '耗尽后仍留表');
+  assert.equal(notified, 0, '慢重试未跑前不通知');
+  assert.equal(slowFns.length, 1, '排了一次慢重试');
+  assert.equal(slowMsSeen[0], 30000, '慢重试间隔用 slowRetryMs');
+  slowFns[0](); // 跑一次慢重试：第 4 次成功
+  assert.equal(calls, 4, '慢重试真的调了 recordChildTerminal');
+  assert.ok(!pending.has(CHILD_DB_RUN), '慢重试成功 ⇒ 删表');
+  assert.equal(notified, 1, '慢重试成功 ⇒ 发终态通知');
+});
+
+test('T9-PENDING-SLOW-CAP 慢重试到上限后停止排程（不无限堆积）且从待报终态表删条目（不再播种，交 portal reaper）（五轮 P1-1）', () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = '/tmp/pending-slow-cap-unused'; child.delegateMaxConcurrent = 2;
+  const pending = new Map(); let scheduledSlow = 0;
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { throw new Error('fs down forever'); },
+    scheduleRetry: (fn) => { fn(); return null; }, retryDelays: [1, 1],
+    scheduleSlow: (fn) => { scheduledSlow += 1; fn(); return null; }, // 慢重试同步跑，驱动到上限
+    slowRetryMax: 4, pendingRegistry: pending, onRecorded: () => { throw new Error('不应通知'); },
+  });
+  assert.equal(scheduledSlow, 4, '慢重试排到 slowRetryMax 次后停（不无限排）');
+  assert.ok(!pending.has(CHILD_DB_RUN), '慢重试到顶 ⇒ 从待报终态表删条目（之后不再播种，交 portal reaper / re-claim 收敛，不永久滞留）');
+});
+
+test('T9-PENDING-SLOW-SHUTDOWN 生产默认调度器把慢重试 timer 登记进 detachedRetryTimers；clearDetachedRetryTimers 一并清 timer+待报终态集（五轮测试缺口）', async () => {
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.delegationDir = '/tmp/pending-slow-shut-unused'; child.delegateMaxConcurrent = 2;
+  state.detachedRetryTimers.clear(); state.detachedPendingTerminal.clear();
+  // 不注入 scheduleRetry / scheduleSlow ⇒ 走生产默认调度器（setTimeout，登记进 state.detachedRetryTimers）。
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => { throw new Error('down forever'); },
+    retryDelays: [1, 1], // 快重试 1ms，会很快耗尽 → 进慢重试
+    slowRetryMs: 60000, // 慢 timer 60s：测试期内不触发，一直挂在集合里，证明默认调度器登记了它
+  });
+  await new Promise((r) => setTimeout(r, 40)); // 让 1ms 快重试链跑完 → 进慢重试并登记 60s timer
+  assert.ok(state.detachedRetryTimers.size >= 1, '生产默认调度器把慢重试 timer 登记进 detachedRetryTimers');
+  assert.ok(state.detachedPendingTerminal.has(CHILD_DB_RUN), '子进待报终态表（默认 state 表）');
+  clearDetachedRetryTimers();
+  assert.equal(state.detachedRetryTimers.size, 0, '关停清空所有 timer（含默认登记的慢 timer）');
+  assert.equal(state.detachedPendingTerminal.size, 0, '关停清空待报终态集');
+});
+
+test('T9-RETRY-VIA-REPLYTO-IPC replyToParent(detached) 真实通知时序：首次写失败后零通知、重试成功后恰一条 SUBAGENT_CHILD_TERMINAL（五轮测试缺口）', () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'roster', PARENT_RUN), { recursive: true });
+  writeRecord(path.join(dir, 'roster', PARENT_RUN), { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  const { sent, worker } = captureWorker();
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true; child.detachedAckSent = true;
+  child.delegationDir = dir; child.delegateMaxConcurrent = 2; child.parentWorker = worker;
+  let calls = 0; const retryFns = [];
+  replyToParent(child, { ok: true, result: { text: 'final', termination: 'end_turn' } }, {
+    recordFn: () => { calls += 1; if (calls < 2) throw new Error('fs down'); return { ok: true, record: { state: 'completed' } }; },
+    scheduleRetry: (fn) => { retryFns.push(fn); return null; }, // 捕获重试、先不跑
+    retryDelays: [1, 1],
+    // 不注入 onRecorded ⇒ 走默认 notifyDetachedChildTerminal（真发 IPC）
+  });
+  // 首次写失败、重试已排但未跑 ⇒ 此刻一条通知都不该发（验证“只在成功后发”的时序）。
+  assert.equal(calls, 1, '首次 attempt 失败即返回（重试尚未跑）');
+  assert.equal(sent.filter((m) => m.type === MSG.SUBAGENT_CHILD_TERMINAL).length, 0, '首次失败后、重试未跑前 ⇒ 零通知');
+  retryFns[0](); // 跑重试：第 2 次成功
+  const term = sent.filter((m) => m.type === MSG.SUBAGENT_CHILD_TERMINAL);
+  assert.equal(calls, 2, '第 2 次（重试）才成功');
+  assert.equal(term.length, 1, '重试成功后向父 worker 恰好发一条 SUBAGENT_CHILD_TERMINAL');
+  assert.equal(term[0].child_run_id, CHILD_DB_RUN, '通知带子 run_id');
+  state.detachedPendingTerminal.delete(CHILD_DB_RUN);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T9-PENDING-HARD-CAP-EVICT 待报终态表硬上限：满时淘汰最旧、保留最新（不再无界增长/每条刷告警，五轮 P1-1）', () => {
+  const pending = new Map();
+  const mkChild = (id) => {
+    const c = makeRunCtx(id);
+    c.sessionKind = 'subagent'; c.parentRunId = PARENT_RUN; c.detachedBackground = true;
+    c.delegationDir = '/tmp/hardcap-unused'; c.delegateMaxConcurrent = 2;
+    return c;
+  };
+  // 硬上限 2：报 3 个都失败的 detached 子（快/慢重试都不跑，只验证 markPending）⇒ 最旧被踢，保留后两条。
+  for (const id of ['old-1', 'mid-2', 'new-3']) {
+    reportDetachedChildTerminal(mkChild(id), { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+      recordFn: () => { throw new Error('down'); },
+      scheduleRetry: () => null, scheduleSlow: () => null, retryDelays: [1, 1],
+      maxPending: 2, pendingRegistry: pending, onRecorded: () => {},
+    });
+  }
+  assert.equal(pending.size, 2, '硬上限 2：表最多 2 条（无界增长被真正限制）');
+  assert.ok(!pending.has('old-1'), '最旧的 old-1 被淘汰');
+  assert.ok(pending.has('mid-2') && pending.has('new-3'), '较新的 mid-2/new-3 保留');
+});

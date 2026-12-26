@@ -177,6 +177,47 @@ let runStart = null;
 // ---------------------------------------------------------------------------
 export const pendingStore = new Map(); // req_id -> {resolve, reject}（#1314 B1：导出供单测断言无残留）
 
+/**
+ * issue #1303（评审 #1322）：agentd 发来 detached 子终态通知时，从本进程 `detachedLive` 存活集删除。
+ * 模块级挂接（`startRun` 里的局部 `delegation` 对顶层 `process.on('message')` 不可见），
+ * 起 run 时设为 `(runId)=>delegation.markChildTerminal(runId)`，run 结束置 null。
+ */
+let detachedTerminalSink = null;
+
+/**
+ * issue #1303（评审 #1322 P1-3）：启动播种的仍在跑 detached 子。`SUBAGENT_LIVE_CHILDREN` 可能在 `startRun`
+ * 建好 `delegation`（局部）之前就到（同一 tick 里先于 RUN_START 处理），此时 sink 未就绪 ⇒ 先缓存在
+ * `detachedSeedBuffer`，待 `startRun` 里 `delegation` 建好时同步 flush（仍在首个 reconcile 之前）。
+ */
+let detachedSeedSink = null;
+const detachedSeedBuffer = new Set();
+
+/**
+ * 单测接缝（非对外契约）：装一个 detached 播种 sink并 flush 早到缓存（镜像 `startRun` 里的行为）。
+ * 传 `null` ⇒ 回到未就绪（后续播种重新缓存）。传函数 ⇒ 立即把已缓存的 id flush 给它。
+ */
+export function testSetDetachedSeedSink(fn) {
+  detachedSeedSink = fn;
+  if (fn !== null && detachedSeedBuffer.size > 0) {
+    const ids = [...detachedSeedBuffer];
+    detachedSeedBuffer.clear();
+    fn(ids);
+  }
+}
+
+/**
+ * issue #1303（评审 #1322 四轮测试质量）：`startRun` 在 `delegation` 就绪时接上启动播种钩子并 flush 早到缓存。
+ * 抽成导出函数（真执行、可被单测直接驱动），避免只能靠源码正则锁。传入的 `markChildLive(rid)` 即真实
+ * `delegation.markChildLive` 的包装；调用后：sink 就绪（后续播种直达）+ 缓存的早到 id 全部入集 + 清空缓存。
+ */
+export function wireDetachedSeedSink(markChildLive) {
+  detachedSeedSink = (ids) => { for (const id of ids) { try { markChildLive(id); } catch { /* best-effort */ } } };
+  if (detachedSeedBuffer.size > 0) {
+    for (const id of detachedSeedBuffer) { try { markChildLive(id); } catch { /* best-effort */ } }
+    detachedSeedBuffer.clear();
+  }
+}
+
 process.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
@@ -227,6 +268,35 @@ process.on('message', (msg) => {
       }
       break;
     }
+    // issue #1303 T9：取消后台子的回包——**整条消息** resolve（调用方 `submitCancelRequest` 需要 ok / aborted / reason
+    // 才能判「真取消了」还是「没找到」，只递 result 会把降级信息丢掉）。与 MCP 回包同口径。
+    case MSG.SUBAGENT_CANCEL_RESPONSE: {
+      const p = pendingStore.get(msg.req_id);
+      if (p) {
+        pendingStore.delete(msg.req_id);
+        p.resolve(msg);
+      }
+      break;
+    }
+    case MSG.SUBAGENT_LIVE_CHILDREN:
+      // issue #1303（评审 #1322 P1-3）：启动播种该父名下仍在跑的 detached 子 ⇒ 同步入 isRunAlive 存活集，
+      // 确保新 worker 首个 reconcile 前已在集（否则被保留、仍在跑的子会被误判 interrupted）。sink 未就绪先缓存。
+      {
+        const seedIds = Array.isArray(msg.child_run_ids) ? msg.child_run_ids.filter((id) => typeof id === 'string' && id !== '') : [];
+        if (detachedSeedSink !== null) {
+          try { detachedSeedSink(seedIds); } catch { /* best-effort */ }
+        } else {
+          for (const id of seedIds) detachedSeedBuffer.add(id);
+        }
+      }
+      break;
+    case MSG.SUBAGENT_CHILD_TERMINAL:
+      // issue #1303（评审 #1322）：agentd 报某个 detached 子已终态 ⇒ 从 isRunAlive 存活集删除（best-effort
+      // 通知，无 req_id、不需回包）。父已退出/断连时收不到，不影响终态（roster/租约已由 agentd 落盘）。
+      if (typeof msg.child_run_id === 'string' && msg.child_run_id !== '' && detachedTerminalSink !== null) {
+        try { detachedTerminalSink(msg.child_run_id); } catch { /* best-effort */ }
+      }
+      break;
     case MSG.STEER_ARM:
       // 只装标记（见上面 steerArmed 的注释）。重复投递幂等；run 已结束时无 abortController 也无妨。
       steerArmed = true;
@@ -1343,11 +1413,25 @@ async function startRun(msg) {
         // issue #1301（M1）：远程薄壳——把「跑一个子 run」转成一条**可中止、有界超时**的 IPC 给 agentd。
         // `signal` 由 `runChild` 合成（父 abort + 请求 signal + 子取消 + 宿主超时）；`deadlineMs` 交 agentd 计时，
         // worker 侧的 `timeoutMs` 只是“agentd 本身卡死”时的兵（取 deadline + 宽限缓冲，让 agentd 的回包先到）。
-        submitRunRequest: ({ childRunId, task, cwd: childCwd, deadlineMs, signal }) => ipcRequest(
+        submitRunRequest: ({ childRunId, task, cwd: childCwd, deadlineMs, signal, background }) => ipcRequest(
           MSG.SUBAGENT_RUN_REQUEST,
-          { run_id: runId, child_run_id: childRunId, task, cwd: childCwd, deadlineMs },
+          // issue #1303 T9：`background` 透传给 agentd——真的后台 ⇒ agentd **立即**回 detached ack（子已起、
+          // 在跑），不等子终态；`max_concurrent` 是父侧 delegate 的并发上限，agentd 报终态时用它 `release`
+          // （`release` 只扫 `[0,maxConcurrent)` 的槽，不一致就漏还 ⇒ 必须与 acquire 同值）。
+          { run_id: runId, child_run_id: childRunId, task, cwd: childCwd, deadlineMs,
+            ...(background === true ? { background: true } : {}), max_concurrent: delegateMax.value },
           { signal, timeoutMs: (Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : delegateTimeout.value) + 30_000 },
         ),
+        // issue #1303 T9：取消一个不在本进程 owned 的（脱离式）后台子 ⇒ 转交 agentd abort。
+        // 整条回包 resolve：`{ok:true,aborted:true}` ⇒ 返回（库展开）；否则抛错 → cancel_failed。
+        submitCancelRequest: ({ childRunId }) => ipcRequest(
+          MSG.SUBAGENT_CANCEL_REQUEST,
+          { run_id: runId, child_run_id: childRunId },
+          { timeoutMs: 15_000 },
+        ).then((msg) => {
+          if (msg?.ok === true) return { ok: true, ...(msg.aborted === true ? { aborted: true } : {}) };
+          throw new Error(`cancel child rejected: ${msg?.reason ?? msg?.error?.code ?? 'unknown'}`);
+        }),
         logger: (level, logMsg, fields = {}) => sendIpc(process, {
           type: MSG.LOG, run_id: runId, level,
           msg: `${logMsg}${fields.childRunId ? ` [child=${fields.childRunId}]` : ''}`
@@ -1355,9 +1439,16 @@ async function startRun(msg) {
             + `${fields.err ? ` ${fields.err}` : ''}${fields.notification ? ` ${fields.notification}` : ''}`,
         }),
       });
+      // issue #1303（评审 #1322）：接上 detached 子终态通知的去活钩子（agentd 发 SUBAGENT_CHILD_TERMINAL 时调）。
+      detachedTerminalSink = (rid) => { delegation?.markChildTerminal(rid); };
+      // issue #1303（评审 #1322 P1-3 / 四轮测试质量）：接上启动播种钩子并 flush 早到缓存（仍在首个 reconcile 之前）。
+      // 抽成 `wireDetachedSeedSink`（真执行、可被单测直接驱动），startRun 只负责在 delegation 就绪时调它。
+      wireDetachedSeedSink((rid) => { try { delegation?.markChildLive(rid); } catch { /* best-effort */ } });
     } catch (err) {
       // delegation 是加分项：装配失败只 warn，**不把 run 打死**（同 notes/skills 的降级口径）。
       delegation = null;
+      detachedTerminalSink = null;
+      detachedSeedSink = null;
       sendIpc(process, {
         type: MSG.LOG, run_id: runId, level: 'warn',
         msg: `delegate unavailable, run continues without it: ${String(err?.message ?? err)}`,

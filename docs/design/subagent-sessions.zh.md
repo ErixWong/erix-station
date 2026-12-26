@@ -262,3 +262,43 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 | reaper：子带 `last_reason` 与真实文案，`error.code` 不变；父逐字节不变 | `portal/test/internal-subagent-reaper-last-reason.test.js` |
 | 补偿在补偿事务内写 `run_end`；没改到行时一条都不写 | `portal/test/internal-subagent-sessions.test.js` |
 | 中断提示出现在工具描述与 aborted/timeout 子结局里，`failed` 不带；追加幂等 | `runner/test/delegation.test.js` |
+
+## 13. 脱离式后台子：父退出后子仍跑完（issue #1303 / T9，erix-agent 0.40.1）
+
+`delegate` 的 `background:true` 之前被站内拒绝（#1299，投递链路未接通）。0.40.1 给了「脱离式后台子」四个宿主端口，本站接通：
+
+- **detached ack（立即回，不等终态）**：后台子 fork 成功后 agentd **立刻**回一条 `subagent_run_response`（`ok:true`，`result` 带 `state:"running"`/`background:true`/`detached:true`），父 worker 的这条 IPC 请求随即 resolve、可提前退出。ack **不**置 `childResultSent`（那是终态去重旗）——子的终态之后仍要能落。
+- **跨进程终态上报**：子跑完后，由**看得见父 `delegationDir` 的那个进程**（agentd）调 `recordChildTerminal({ rosterDir, leaseDir, maxConcurrent, runId, outcome })` 写父名册终态并归还租约槽（roster 分片 `<parentRunId>`、leases 与 worker 侧同布局）。`maxConcurrent` 由 `subagent_run_request` 从父侧带下来（`release` 只扫 `[0,maxConcurrent)` 的槽，必须与 `acquire` 同值，否则漏还）。`outcome` 忠实镜像父侧 `runChild` 会给库的那份：真被停（用户/级联）的子走 `{ok:true, termination:'aborted'}`；timeout 与真失败走 `{ok:false, error}` ⇒ 名册 `failed`（引擎 reason 枚举无 `timeout`，`aborted` 只留给用户/级联停止）；记录不在 ⇒ `not_found`，不凭空造记。幂等：多路径（`onWorkerFinished` / deadline / 崩溃退出）并发收敛也只写一次、只还一次槽。
+- **isRunAlive（同步谓词）**：库在 reconcile/capacity 里**同步**调用它（不 `await`），而 worker↔agentd 只有异步 IPC ⇒ worker 侧用**本进程已派发且未见终态的后台子集合**自答（`runChild` 派发时同步入集、派发报错时出集）。**不探任何 pid**，尤其不探已退出的父进程。
+- **cancelChild（跨进程取消）**：脱离式后台子不在父的 `owned` 表里，`cancel` 经新增的 `subagent_cancel_request`/`subagent_cancel_response` IPC 转交 agentd；agentd 在 `state.runs` 找到在跑的子就 `abortRun(child,'child_cancel')` 后回 `{ok:true,aborted:true}`，找不到回 `{ok:false,reason:'not_found'}`（父侧 `cancelChild` 抛错 ⇒ 库归一成 `cancel_failed`，不谎称取消成功）。
+- **不被父退出级联杀**：`cascadeAbortForegroundChildren` **跳过** `detachedBackground` 的子——父自然退出或被 stop 都不动它；取消只能由父显式发起。前台（`background` 非 true）路径逐字不变。
+
+**二轮收紧（评审 #1322）**：
+- **终态通知只在成功后发**：`subagent_child_terminal`（agentd→worker，令 worker 从 `detachedLive` 删除）由 `reportDetachedChildTerminal` **仅在 `recordChildTerminal` 成功（`ok:true`，含 `alreadyTerminal`）后**发；`ok:false`（如 `not_found`）与抛错一样纳入有限退避重试（`setTimeout` 非阻塞），耗尽后转**慢速持续重试**（见下条）；**只有最终写成功才发通知**，未成功前不发（`isRunAlive` 保持 true，交 reaper/reconcile 兜底），避免名册未落盘就误置 `isRunAlive=false` 让 reconcile 把在跑记录判 `interrupted`。
+- **关停不写 detached 终态**：`agent_shutdown` 路径对 detached 子**不写名册、不发终态通知、不排重试**（容器是牲口，兜底 = 父 run 被 re-claim 后新 worker 的 reconcile 判 `interrupted`；portal reaper 只收敛 DB run 行，不碰容器本地名册）；重试 timer 登记进 `state.detachedRetryTimers`，关停时 `clearDetachedRetryTimers` 统一取消，防 `process.exit` 前抢跑写终态/还槽。
+- **启动播种存活集**：父 worker（崩溃重排后）启动时，agentd 在 `RUN_START` 之前用 `subagent_live_children` 下发该 `parentRunId` 下**仍在跑或待报终态的 detached 子**列表；worker 在 message handler 里同步 `detachedLive.add`（早到先缓存、`delegation` 就绪即 flush），确保新 worker 首个 reconcile 前就在集里。播种集 = 在跑的子 ∪ **待报终态的子**（评审 #1322 三轮 P1-1）：终态写失败/重试耗尽时子登记进 `state.detachedPendingTerminal`，即使已从 `state.runs` 移除也会被重排播种（名册仍 `running`，不能被误判 `interrupted`），直到写成功或关停。
+- **待报终态收敛（慢重试 + 硬上限）**（评审 #1322 四轮 P1-2 / 五轮 P1-1）：终态写失败先进有限快重试；**快重试耗尽后进慢速持续重试**（默认每 30s、上限 20 次，合理退避），**写成功即从 `detachedPendingTerminal` 删表并发终态通知**；慢重试 timer 同样登记进 `state.detachedRetryTimers`，关停 `clearDetachedRetryTimers` 一并清 timer + 待报终态集。**慢重试到顶（默认 20 次）后从表里删条目**（记 error 日志，之后不再播种；兜底 = 父 run 被 re-claim 后 reconcile 判 `interrupted`——portal reaper 不碰本地名册，该子租约槽在父 worker 存活期内不会被回收）——避免条目永久滞留被后续父 worker 重复播种。表另有**硬上限**（默认 1000）：满时淘汰最旧（Map 插入序）并只在淘汰时告警一条，防无界增长、不再“每条新增都刷告警”；re-claim 后 reconcile 为兜底（本地槽位回收受限）。
+- **终止码同源**：`onWorkerFinished`、`onWorkerExit`、`cleanupRun` 的回父/名册/portal 共用 `hostAuthoritativeChildReason`/`subagentExitCode`/`rosterTerminationForCode` 三张同源表。评审 #1322 五轮 P1：引擎 `termination.reason` 全集是**十值**（`end_turn/no_tool/stall/max_rounds_cap/judge_done/continuation_exhausted/final_guard_unverified/aborted/failed/persistence_failed`），**无 `timeout`**；且前端把 `aborted` 语义定为“用户主动停止”（中性分隔条），把 timeout 归 `aborted` 会误显为用户停止（实时还有 error 红行、刷新后只剩中性 aborted）。⇒ `rosterTerminationForCode` 把 timeout 家族（`child_timeout`/`ipc_timeout`）**归一为引擎合法值 `failed`**，portal `termination.reason` 与 detached roster **逐字同值 `failed`**；**事实保留**在 `error.code`（`timeout`）与 `ctx.dropReason`（`child_timeout`）。`aborted` 只给真用户/级联停止（`child_cancel`/`stop*`/`revoked`/`parent_run_not_active` 等）⇒ `state=finished` 无 error；timeout/纯崩溃 ⇒ `state=failed`（timeout 带 `error.code=timeout`）；`lease_lost`⇒`lease_lost`（写必 409，上层跳过 U2）。旧路曾把 timeout 写成非法的 `timeout`（三轮）、又误归 `aborted`（四轮），五轮改归合法且不误显为用户停止的 `failed`。
+
+M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保证名册/租约正确、终态不谎报。
+
+**跨 PR 契约（T10）**：agentd → portal 的 `POST /api/internal/subagent-sessions` 请求体对后台子透传 `background:true`（前台不带）；portal 把它存到子 run 上，outbox **只对后台子**写终态通知（避免前台子终态重复通知父）。runner 侧只负责透传 + 判据。
+
+| 行为 | 测试 |
+| --- | --- |
+| `background:true` ⇒ 立刻返回 detached ack、`submitRunRequest` 带 `background`、名册停在 `running` | `runner/test/delegation.test.js` `T9-DETACHED` |
+| `isRunAlive`：未派发 false、后台派发后 true、派发报错后 false | `runner/test/delegation.test.js` `T9-ISALIVE` |
+| 非 owned 的 `cancel` 转交 `cancelChild`；成功展开、拒绝 ⇒ `cancel_failed`、未接线 ⇒ `not_owned` | `runner/test/delegation.test.js` `T9-CANCEL` |
+| detached ack 立即回且**不**置 `childResultSent` | `runner/test/agentd-subagent-lifecycle.test.js` `T9-ACK` |
+| `replyToParent`(detached) ⇒ `recordChildTerminal` 写名册终态 + 还槽、不再发 IPC；`aborted` 不谎报 `failed`；无记录 ⇒ `not_found` | 同上 `T9-RECORD-OK` / `T9-RECORD-ABORT` / `T9-RECORD-NOTFOUND` |
+| `subagentCancelRequest`：在跑 ⇒ `abortRun` + `{ok:true,aborted:true}`；不在 ⇒ `not_found` | 同上 `T9-CANCEL-FOUND` / `T9-CANCEL-NOTFOUND` |
+| detached 后台子不随父 `onWorkerExit` 级联停（父退出后子仍跑） | 同上 `T9-CASCADE` |
+| 终态通知只在成功后发（重试成功才通知）；`not_found` 纳入重试、耗尽不通知 | `runner/test/agentd-subagent-lifecycle.test.js` `T9-RETRY-THEN-NOTIFY` / `T9-RECORD-NOTFOUND` |
+| 关停（`agent_shutdown`）对 detached 子不写名册/不发通知/清重试 timer | 同上 `T9-SHUTDOWN-DETACHED` / `T9-SHUTDOWN-DETACHED-RETRY` |
+| 启动播种：agentd `RUN_START` 前发 `subagent_live_children`；worker handler 同步播种 | 同上 `T9-SEED-AGENTD` / `T9-SEED-HANDLER`、`runner/test/delegation.test.js` `T9-SEED-DELEGATION` |
+| 终止码同源：`parent_run_not_active` 在 `onWorkerExit` 也归 `aborted` | 同上 `T9-CONSIST-PARENTGONE-EXIT` / `T9-EXITCODE-UNIT` |
+| 名册写失败/耗尽排重试期间，子进 `detachedPendingTerminal`；重排父 worker 播种包含它、重试成功才出表 | 同上 `T9-PENDING-RESEED` / `T9-PENDING-EXHAUST-KEPT` |
+| 快重试耗尽后进慢速持续重试（每 30s、上限），成功即删表+通知；到顶删条目不再播种；硬上限满时淘汰最旧；timer 入 `detachedRetryTimers`、关停清空（用生产默认调度器验） | 同上 `T9-PENDING-SLOW-RETRY` / `T9-PENDING-SLOW-CAP` / `T9-PENDING-SLOW-SHUTDOWN` / `T9-PENDING-HARD-CAP-EVICT` |
+| 强杀 timeout ⇒ portal `termination.reason` 与 roster 同归引擎合法值 `failed`（不误显为用户停止；事实留 `error.code=timeout`） | 同上 `T9-CONSIST-TIMEOUT-EXIT` / `T9-ROSTERTERM-UNIT` / `L3` |
+| `replyToParent`(detached) 真实通知时序：首次写失败后零通知、重试成功后恰一条 `SUBAGENT_CHILD_TERMINAL`；真实 `startRun` 播种消费 | 同上 `T9-RETRY-VIA-REPLYTO-IPC`；`runner/test/delegation.test.js` `T9-SEED-STARTRUN-CONSUME`（真运行时） |
+| `replyToParent`(detached) 集成：首次写失败不发通知、重试成功才发；`shutdown()` 真清重试 timer+待报终态集 | 同上 `T9-RETRY-VIA-REPLYTO` / `T9-SHUTDOWN-CLEARS` |
