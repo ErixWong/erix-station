@@ -703,7 +703,7 @@ async function startSubagentWorker(ticket, opts) {
   }
   // #1314 X1/X2：PUT running **之后、spawn 之前**重算权威预算并复检父存活。PUT 自身可能耗掉剩余预算
   //   （X1），await 期间父也可能被 stop 级联把子 ctx abortRun ⇒ dropped（X2）；此时照样 spawn
-  //   出的 worker 杀不掉（deadline 回调的 abortRun 被 `if (ctx.dropped) return` 挡掉）。
+  //   出的 worker 杀不掉（abortSignaled 已置 ⇒ deadline 回调的 abortRun 会被幂等守卫挡掉，见 W1）。
   if (deadlineAt != null && Date.now() >= deadlineAt) {
     state.runs.delete(childRunId);
     parentCtx.foregroundChildren.delete(childRunId);
@@ -836,8 +836,8 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
       //   ① lease_lost / parent_container_mismatch（父租约不在本容器）⇒ 同租约丢失：回父 + abortRun（父不再跑）。
       //   ② parent_run_not_active（父已不在可派生态 = cancelling/terminal）⇒ 父不该继续跑：回父 + abortRun
       //      （reason=parent_run_not_active，onWorkerExit 据此走 reportTerminalAfterDrop 立即收敛）。
-      //   ③ 其它 409（child_capacity_full / idempotency_conflict / validation_failed / subagent_session_finished
-      //      / network_error 等）⇒ 只回包，不动父 ctx（不 dropped、不 abort）。
+      //   ③ 其它错误码（child_capacity_full / idempotency_conflict / subagent_session_finished / validation_failed(400)
+      //      / network_error 等，不限于 409）⇒ 只回包，不动父 ctx（不 dropped、不 abort）。
       const pcode = err instanceof InternalError ? err.code : undefined;
       if (pcode === 'lease_lost' || pcode === 'parent_container_mismatch') {
         replyFail(pcode, String(err?.message ?? err), false);
@@ -1672,7 +1672,7 @@ function warnIfWatchdogBelowShellMax({
 // item 4/11（issue #1301 复核）：级联停父的前台子。父被 stop / lease-lost / revoke（都经 abortRun）或
 // 父 worker 崩溃/被杀（经 onWorkerExit）时，父的前台子 worker 必须一起停，否则成孤儿一路跑到自己的
 // deadline，违背「父等子时点停止：父 aborted、子终态、无残留进程」验收。
-// 幂等：abortRun 的 `if (ctx.dropped) return` 保证重复调用 no-op；子没有 foregroundChildren ⇒ 递归天然一层终止。
+// 幂等：abortRun 的 `if (ctx.abortSignaled) return`（W1）保证重复调用 no-op；子没有 foregroundChildren ⇒ 递归天然一层终止。
 function cascadeAbortForegroundChildren(ctx, reason) {
   if (!ctx.foregroundChildren || ctx.foregroundChildren.size === 0) return;
   for (const childRunId of [...ctx.foregroundChildren]) {
@@ -1708,7 +1708,7 @@ function abortRun(ctx, reason) {
     killChildGroups(ctx);
   }
   // item 4/11（issue #1301 复核）：级联停仍在跑的前台子（父被 stop/lease-lost/revoke 时一起停；
-  // 幂等靠 abortRun 的 dropped 守卫，子无 foregroundChildren 故递归一层即止；子随后自己回父/清场）。
+  // 幂等靠 abortRun 的 abortSignaled 守卫（W1），子无 foregroundChildren 故递归一层即止；子随后自己回父/清场）。
   cascadeAbortForegroundChildren(ctx, reason);
   log('info', 'abort run', { run_id: ctx.runId, reason });
 }
