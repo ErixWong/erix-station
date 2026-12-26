@@ -15,6 +15,7 @@ import {
   checkedAgo,
   dirtyRepoNames,
   gitLightDisplay,
+  gitLightReasonKey,
   type GitLightApiError,
   type GitLightPayload,
 } from '../lib/gitLight';
@@ -80,25 +81,13 @@ const dotClass = computed(() => ({
 const rows = computed(() => props.payload?.repos ?? []);
 
 function rowTip(row: { reason: string; light: string; branch: string | null; tracked_count: number; untracked_count: number; truncated: boolean; shell: boolean }): string {
-  const parts = [t(`gitLight.reason.${rowReasonKey(row.reason)}`)];
+  const parts = [t(gitLightReasonKey(row.reason))];
   if (row.shell) parts.push(t('gitLight.row.shellNote'));
   if (row.tracked_count > 0 || row.untracked_count > 0) {
     parts.push(t('gitLight.row.counts', { tracked: row.tracked_count, untracked: row.untracked_count }));
   }
   if (row.truncated) parts.push(t('gitLight.row.truncated'));
   return parts.join(' ');
-}
-
-/** 与 lib 同一张 reason→key 表（不自己拼，避免两边漂移）。 */
-function rowReasonKey(reason: string): string {
-  const known = [
-    'uncommitted', 'untracked', 'no_commits', 'unpushed_or_diverged', 'no_remote', 'no_upstream',
-    'never_fetched', 'detached', 'synced', 'no_repo', 'covered_by_outer_repo', 'empty',
-    'unchecked_partial', 'unchecked_failed', 'busy', 'unreadable', 'git_unavailable', 'shell', 'unknown',
-    'container_unavailable', 'no_snapshot', 'stale',
-  ];
-  // 与 `lib/gitLight.ts#gitLightReasonKey` 同口径：表外 reason 落 `unrecognized`（`unknown` 是真实 reason）。
-  return known.includes(reason) ? reason : 'unrecognized';
 }
 
 function prefillFinish(): void {

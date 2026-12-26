@@ -114,7 +114,7 @@ export function parseGitLightPayload(raw: unknown): GitLightPayload | null {
 /** 显示口径：`state` 只可能是四色，且**灰吃掉绿**（partial / 没判完 / 不认识的值）。 */
 export interface GitLightDisplay {
   state: GitLightState;
-  /** `gitLight.reason.<reason>`；不认识的 reason 落 `gitLight.reason.unknown`（绝不落到绿的文案）。 */
+  /** `gitLight.reason.<reason>`；表外 reason 落 `unrecognized`、无 payload 落 `noData`（绝不落到绿的文案）。 */
   reasonKey: string;
   /** 是否该给「让 AI 收尾」——只有"改动还没保住"或"没推出去"才给。 */
   needsAction: boolean;
