@@ -137,13 +137,26 @@ describe('触发判据（本轮存在 delegate 卡才轮询，设计 §4.2）', 
     expect(handle.shouldPoll.value).toBe(false);
   });
 
-  it('判据 1 反证面：没有会话或没有活跃 run ⇒ 也不发（没有名册可读）', async () => {
+  it('判据 1 反证面：没有会话 ⇒ 一次都不发；父空闲 ⇒ 不轮询但**恰好拉一次**（#1302 F1/F2）', async () => {
     const noSession = setup({ sessionId: null, cards: [delegateCard()] });
     await tick(6_000);
     expect(fetchMock).not.toHaveBeenCalled();
     noSession.scope.stop();
 
-    setup({ activeRunId: null, cards: [delegateCard()] }); // 没有活跃 run ⇒ 连一次都不该发
+    // F2：父空闲 ⇒ 定时器一个都不挖。旧契约是「一次都不发」，但那让「刷新页面时父已终态」这条
+    // 到达路径上的徽标/面板永远拿不到事实 ⇒ F1 的入口又不可达。改成**一次性**拉取。
+    const idle = setup({ activeRunId: null, cards: [delegateCard()] });
+    await tick(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(idle.handle.shouldPoll.value, '空闲不是轮询的理由').toBe(false);
+    expect(vi.getTimerCount(), '一次性拉取不留 timer').toBe(0);
+    await tick(6_000);
+    expect(fetchMock.mock.calls.length, '只拉一次，不许变成隐形轮询').toBe(1);
+    idle.scope.stop();
+
+    // 父空闲且**没有** delegate 卡 ⇒ 没理由读名册，一次都不发（旧契约在这一支照旧成立）
+    fetchMock.mockClear();
+    setup({ activeRunId: null, cards: [] });
     await tick(6_000);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -273,10 +286,10 @@ describe('轮询四条纪律', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('`activeRunId` 变 null（父 run 结束）⇒ 名册**保留**并用保留的 runId 继续轮询（issue #1302 E1）', async () => {
-    // 旧契约是「run 结束 ⇒ 当场停 + 清空」，而那条契约把「父空闲、子还在跑」这个状态下的
-    // 「停子」入口直接抽掉了（`DelegateActivityBar` 收起 ⇒ 按钮不可达）⇒ E1 改了契约。
-    // 保留的只是**父 run id** 一个字符串：轮询纪律（单飞 / 可见性 / 终态即停）一律照旧。
+  it('E1 + F2：父 run 结束 ⇒ 名册**保留**，但轮询当场停（`shouldPoll=false`、timer 归零）', async () => {
+    // 评审给的形状：名册里那条子还是 running，工具卡也未决（`run_end` 不会把它变成已决）。
+    // 旧契约「run 结束 ⇒ 清空名册」被 E1 推翻；上一轮 E1 的「继续轮询」又被 F2 推翻
+    //（父结束后 stale 行永不判终态 + pending 卡 ⇒ `shouldPoll` 恒真 ⇒ interval 永不停）。
     queueResponses(ok(rosterBody(rosterItem())));
     const { activeRunId, handle } = setup({ cards: [delegateCard()] });
     await tick(0);
@@ -286,13 +299,38 @@ describe('轮询四条纪律', () => {
     activeRunId.value = null; // `useEventStream` 在 `run_end` 里做的就是这件事
     await nextTick();
 
-    expect(handle.items.value, '父结束了但儿子还活着 ⇒ 名册不许清空').toHaveLength(1);
-    expect(handle.hasLive.value).toBe(true);
-    expect(handle.shouldPoll.value, '还有活态子 ⇒ 轮询不能停').toBe(true);
+    expect(handle.items.value, '父结束了但儿子还挂在名册里 ⇒ 一项都不许清').toHaveLength(1);
+    expect(handle.rosterParentRunId.value, '保留的父 run id 还在（查看/停子/刷新都要用）').toBe(PARENT);
+    expect(handle.shouldPoll.value, '父已经不在了 ⇒ 轮询必须当场判停').toBe(false);
+    expect(vi.getTimerCount(), '轮询 timer 与 1s 时钟都被真的拆掉（不是只在 poll 里早退）').toBe(0);
     const at = fetchMock.mock.calls.length;
-    await tick(DELEGATE_POLL_MS);
-    expect(fetchMock.mock.calls.length, '下一拍照常发（用保留的 runId）').toBeGreaterThan(at);
+    await tick(DELEGATE_POLL_MS * 4);
+    expect(fetchMock.mock.calls.length, '空闲后不留隐形轮询（F1 的一次性补拉最多一发）')
+      .toBeLessThanOrEqual(at + 1);
     expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain(`runId=${PARENT}`);
+
+    // 手动刷新（停子/翻页走的同一条路）照样用**保留的** runId 拉
+    handle.refresh();
+    await tick(0);
+    expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain(`runId=${PARENT}`);
+    expect(handle.items.value).toHaveLength(1);
+  });
+
+  it('F1：`stale_count` 进聚合（父终态时 `live_count=0` 也数得到孤儿）；缺字段回退当前页现算', async () => {
+    const staleRow = rosterItem({ activity: { kind: 'none', turns: null, stale: true } });
+    queueResponses(ok({ ...rosterBody(staleRow), live_count: 0, stale_count: 2 }));
+    const { handle } = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(handle.liveCount.value, '既有语义：stale 不算活').toBe(0);
+    expect(handle.staleCount.value, 'F1 新键：两条孤儿要数得到').toBe(2);
+    expect(handle.hasStale.value).toBe(true);
+    expect(handle.items.value[0].activity.stale, '逐条 stale 也照原样进模型').toBe(true);
+
+    // 旧后端没有这个键 ⇒ 回退到「当前页里标了 stale 的活态行」现算（不是 0 冒充没有）
+    queueResponses(ok(rosterBody(staleRow)));
+    const fallback = setup({ cards: [delegateCard()] });
+    await tick(0);
+    expect(fallback.handle.staleCount.value).toBe(1);
   });
 
   it('父 run 已结束且名册已无活态子 ⇒ 轮询照旧停（timer 清零，不拿保留的 runId 白轮）', async () => {

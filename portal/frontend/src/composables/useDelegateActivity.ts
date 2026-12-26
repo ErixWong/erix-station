@@ -266,6 +266,13 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
    * `null` = 响应里没这个字段（旧后端）⇒ `liveCount` 回退到「当前页现算」，行为与修前一致。
    */
   const aggregateLiveCount = ref<number | null>(null);
+  /**
+   * issue #1302 F1（评审 cp-2612262331）：服务端聚合的 `stale_count`（父 run 已终态时名册里仍写着
+   * 活态的条数）。为什么不能拿 `live_count` 代替：父终态时它**故意**是 0（stale 不是「在跑」），
+   * 而前端徒标/面板一见 0 就收 ⇒「父空闲、子卡在 running」这个唯一需要停子的状态下入口不可达。
+   * `null` = 旧后端没这个键 ⇒ 回退到「当前页里标了 stale 的活态行」现算。
+   */
+  const aggregateStaleCount = ref<number | null>(null);
   /** 1s 时钟（已跑时长的基准；只在轮询期间走表，面板收起/终态后不白跑）。 */
   const nowMs = ref(nowFn());
 
@@ -298,9 +305,31 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   const retainedRunId = ref('');
   /**
    * 名册实际按哪个父 run 拉。**issue #1302 E1 后它不再等于「当前活跃 run」**：活跃 run 优先，
-   * 父空闲时退回保留的那个 ⇒ `poll()` / `shouldPoll` / `refresh()` 在父结束后仍可用。
+   * 父空闲时退回保留的那个；两者都没有（**刷新页面时父已终态**——F1 最常见的到达路径）时，
+   * 只能从**还在触发的 delegate 工具卡**认（`triggerCardRunId`），否则 `parentRunId` 是空串
+   * ⇒ 一发都不发 ⇒ 徽标/面板连一个可说的事实都没有。
    */
-  const parentRunId = computed(() => (activeRunKey.value !== '' ? activeRunKey.value : retainedRunId.value));
+  const parentRunId = computed(() => {
+    if (activeRunKey.value !== '') return activeRunKey.value;
+    if (retainedRunId.value !== '') return retainedRunId.value;
+    return triggerCardRunId.value;
+  });
+
+  /**
+   * F1 补口：最后一条「还在触发」的 delegate 卡的 `runId`（判据复用 `cardTriggers`，不另造）：
+   * 未决卡，或卡上那个子还写着活态。它就是「儿子挂在哪个父 run 上」的唯一证据。
+   * 取**后出现**的那条（卡片数组按流顺序）⇒ 多个历史卡时认最近的一个。
+   */
+  function triggerCardRunIdOf(): string {
+    let hit = '';
+    for (const card of options.cards()) {
+      const rid = typeof card.runId === 'string' ? card.runId : '';
+      if (rid === '') continue;
+      if (cardTriggers(card, rid).hit) hit = rid;
+    }
+    return hit;
+  }
+  const triggerCardRunId = computed(() => triggerCardRunIdOf());
 
   /** 本轮是否存在「值得为它轮询」的 delegate 卡（判据 1/2/7 的正身）。 */
   const hasTriggerCard = computed(() => {
@@ -335,9 +364,18 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     return items.value.every((item) => isDelegateTerminal(item.state));
   });
 
-  /** 纪律 3：终态即停（还留着 pending 卡就不停——那个卡可能还要再生子）。 */
+  /**
+   * 轮询开关（纪律 3）+ **F2（评审 cp-2612262331）：只对「父 run 还活着」的轮询负责**。
+   *
+   * 为什么要把判据换回 `activeRunKey` 而不是 `parentRunId`（含保留的那个）：`run_end` 不会把一张
+   * 未决的 delegate 工具卡变成已决，而名册里的 stale 行又永远不判「终态」⇒ 以保留 id 为判据时
+   * `shouldPoll` 在父结束后恒为 true，那个 2s 的 interval 会**永不停**（定时器挖在那儿一直打端点）。
+   * 父结束后名册不再自动拉：保留的数据照旧画（F1 的 `stale_count` 就是为这个状态服务的），
+   * 用户按「停止」/翻页/重开会话都会走一次性 `refresh()`（那里用的是 `parentRunId`，含保留值）。
+   */
   const shouldPoll = computed(
-    () => parentRunId.value !== ''
+    () => activeRunKey.value !== ''
+      && parentRunId.value !== ''
       && hasTriggerCard.value
       && !(allChildrenTerminal.value && !hasPendingCard.value),
   );
@@ -363,6 +401,18 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     () => aggregateLiveCount.value ?? pageLiveCount.value,
   );
   const hasLive = computed(() => liveCount.value > 0);
+  /**
+   * F1：当前页的 stale 现算回退（旧后端没 `stale_count` 时）。尺规与 `pageLiveCount` 同一条，
+   * 只是取**反**那一半：活态且 `activity.stale === true`（只认 `=== true`，缺字段不当真）。
+   */
+  const pageStaleCount = computed(
+    () => items.value.filter((item) => isDelegateLive(item.state) && item.activity.stale === true).length,
+  );
+  /** 「停在那里的孤儿」数：优先服务端全名册聚合，缺字段才回退到本页现算（与 `liveCount` 同构）。 */
+  const staleCount = computed(
+    () => aggregateStaleCount.value ?? pageStaleCount.value,
+  );
+  const hasStale = computed(() => staleCount.value > 0);
   /**
    * **降级态**：连续失败到阈值且**一条都没拉到过** ⇒ 「读不到」不等于「没有」。
    *
@@ -439,6 +489,7 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
       items.value = rows;
       const root = asRecord(dto);
       aggregateLiveCount.value = normalizeLiveCount(root?.live_count);
+      aggregateStaleCount.value = normalizeLiveCount(root?.stale_count);
       pagination.value = normalizePagination(root?.pagination, {
         page: page.value, pageSize: pageSize.value, itemCount: rows.length,
       });
@@ -500,6 +551,7 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     loaded.value = false;
     error.value = false;
     aggregateLiveCount.value = null;
+    aggregateStaleCount.value = null;
     repoll = false;
     failures = 0;
     abortInFlight();
@@ -529,8 +581,8 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
 
   // ⚠ **issue #1302 E1**：只有**换会话**与**换成另一个 run**才清账；父 run 结束（`activeRunId` 变空）
   // **不清**，而是把那个 run id 交给 `retainedRunId` 继续用——面板是父空闲时停子的唯一入口。
-  // 「什么时候可以收起来」不靠这里：轮询由 `shouldPoll`（子全终态 ⇒ 停）收，面板由 `DelegateActivityBar`
-  // 对 `liveCount` 的 watch 收（⇒ 「父已结束且名册已无活态子」才会真的收起）。
+  // 「什么时候可以收起来」不靠这里：轮询由 `shouldPoll`（父不在了就停）收，面板由 `DelegateActivityBar`
+  // 对「活态 + 孤儿」计数的 watch 收（⇒ 两者都归 0 才会真的收起）。
   watch([sessionKey, activeRunKey], ([sid, next], [prevSid, prev]) => {
     if (sid !== prevSid) {
       retainedRunId.value = '';
@@ -545,6 +597,28 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     retainedRunId.value = '';      // 换成另一个 run：上一个 run 的儿子一项不剩
     reset();
   });
+
+  /**
+   * F1/F2 的补口（评审 cp-2612262331）：父空闲时**不轮询，但要拉一次**。
+   *
+   * 为什么需要：`shouldPoll` 改成「父还活着」后，「刷新页面时父已终态」这条最常见的到达路径上
+   * 一发请求都不会发 ⇒ `stale_count` 永远不知道 ⇒ 徽标不出、面板开不了（又是一个「入口不可达」）。
+   * 也不拿它当轮询：每个空闲的父 run 只拉一次（`idleFetchedFor` 记住拉过谁），定时器一个不挖。
+   * 父刚结束的那一刻也会走到这里 ⇒ 那一发把服务端的新口径（`live_count` 归 0、`stale_count` 归真）
+   * 拉回来，前端才能从「N 个在跑」改成「N 个状态未知」（不拿旧的活态数继续谎报）。
+   */
+  let idleFetchedFor = '';
+  watch([parentRunId, hasTriggerCard, activeRunKey], ([rid, trigger]) => {
+    if (rid === '' || trigger !== true || activeRunKey.value !== '') return;
+    if (idleFetchedFor === rid) return;
+    idleFetchedFor = rid;
+    // ⚠ 必须**排到微任务**再发：`activeRunId` 变空这一批效应里，`shouldPoll` 的 watch 会紧跟着
+    // `stop()` ⇒ `abortInFlight()` 把这一发打断，响应被当作「迟到的旧响应」丢弃 ⇒ 等于没发（踩过）。
+    // 再判一次父是否仍空闲（微任务之间用户可能已经开了新 run）。
+    void Promise.resolve().then(() => {
+      if (activeRunKey.value === '') void poll();
+    });
+  }, { immediate: true });
 
   // 轮询开关（纪律 3）：判据假 ⇒ 当场拆 timer + abort，不等下一拍。
   watch(shouldPoll, (on) => (on ? start() : stop()), { immediate: true });
@@ -598,6 +672,10 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
     degraded,
     liveCount,
     hasLive,
+    staleCount,
+    hasStale,
+    /** F3：名册**当前在用的**父 run id（含父空闲时保留的那个）——「查看」拼 transcript URL 要用它。 */
+    rosterParentRunId: parentRunId,
     hasRows,
     nowMs,
     shouldPoll,

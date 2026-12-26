@@ -376,7 +376,7 @@ test('B9 判据9 名册目录不存在 ⇒ { items: [], skipped: 0 }，200 语�
     await fsp.rm(path.join(h.root, 'roster', PARENT_RUN), { recursive: true, force: true });
     const res = await callList(h);
     assert.deepEqual(res, {
-      items: [], skipped: 0, live_count: 0, pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 },
+      items: [], skipped: 0, live_count: 0, stale_count: 0, pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 },
     });
     assert.deepEqual(transcriptReads(h.fsSpy.calls), [], '一条 transcript 都不许碰');
     assert.equal(h.fsSpy.calls.filter(([op]) => op === 'readdir').length, 1, '只 readdir 那一次');
@@ -467,7 +467,7 @@ test('B12 state 非字符串 / 非对象 record ⇒ 损坏件，进 skipped 而�
     await fsp.writeFile(path.join(rosterAbs, `${CHILD_2}.json`), JSON.stringify([1, 2]));
     const res = await callList(h);
     assert.deepEqual(res, {
-      items: [], skipped: 2, live_count: 0, pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 },
+      items: [], skipped: 2, live_count: 0, stale_count: 0, pagination: { page: 1, page_size: 10, total: 0, total_pages: 0 },
     });
   } finally { h.cleanup(); }
 });
@@ -761,7 +761,7 @@ test('H1 HTTP：两个端点 200 的形状 + 未登录 401 + runId 缺失/非法
     const list = await h.get(`/api/sessions/${SESSION_A}/delegates?runId=${PARENT_RUN}`, h.cookie);
     assert.equal(list.status, 200);
     const listBody = await list.json();
-    assert.deepEqual(Object.keys(listBody).sort(), ['items', 'live_count', 'pagination', 'skipped']);
+    assert.deepEqual(Object.keys(listBody).sort(), ['items', 'live_count', 'pagination', 'skipped', 'stale_count']);
     assert.equal(listBody.items[0].childRunId, CHILD_1);
     assert.equal(listBody.items[0].hasTranscript, true);
 
@@ -960,7 +960,7 @@ test('I1 判据1 不带 activity ⇒ items 逐字段与今天相同、`activity`
     ].sort();
     // ① 不带：形状与今天逐字段相同，`activity` 一格都不许多（变异「无条件给每条加 activity」⇒ 这里红）
     const plain = await callList(h);
-    assert.deepEqual(Object.keys(plain).sort(), ['items', 'live_count', 'pagination', 'skipped']);
+    assert.deepEqual(Object.keys(plain).sort(), ['items', 'live_count', 'pagination', 'skipped', 'stale_count']);
     for (const item of plain.items) {
       assert.deepEqual(Object.keys(item).sort(), WHITE_LIST, `白名单外的键进了响应：${JSON.stringify(item)}`);
       assert.ok(!('activity' in item), `不带 activity=1 却多了 activity 键：${JSON.stringify(item)}`);
@@ -971,7 +971,7 @@ test('I1 判据1 不带 activity ⇒ items 逐字段与今天相同、`activity`
     // ② 带了：白名单**减去**原样 + 只多 `activity` 这一个键，其余一格不少（DTO 白名单不变）
     clearActivityCache();
     const withAct = await callList(h, { activity: true });
-    assert.deepEqual(Object.keys(withAct).sort(), ['items', 'live_count', 'pagination', 'skipped']);
+    assert.deepEqual(Object.keys(withAct).sort(), ['items', 'live_count', 'pagination', 'skipped', 'stale_count']);
     for (const item of withAct.items) {
       assert.deepEqual(Object.keys(item).sort(), [...WHITE_LIST, 'activity'].sort());
     }
@@ -1572,7 +1572,7 @@ test('N5 HTTP：保留 runId / activity 既有参数，再叠 page / page_size',
     assert.deepEqual(body.items.map((i) => i.childRunId), [CHILD_NOT_ROSTERED],
       '第 2 页只剩 createdAt 最大的那一条');
     assert.ok(body.items[0].activity, 'activity=1 仍然生效（既有参数没被分页吃掉）');
-    assert.equal(Object.keys(body).sort().join(','), 'items,live_count,pagination,skipped');
+    assert.equal(Object.keys(body).sort().join(','), 'items,live_count,pagination,skipped,stale_count');
   } finally { await h.close(); }
 });
 
@@ -1635,6 +1635,54 @@ test('N7 live_count 排除 stale：父 run 终态 + 名册仍写 running ⇒ 0�
     const withAct = await callList(h, { pageSize: 3, activity: true });
     assert.ok(withAct.items.every((item) => item.activity.stale === true));
     assert.equal(withAct.live_count, 0);
+  } finally { h.cleanup(); }
+});
+
+test('#1302 F1 stale_count：父终态时名册里仍写着活态的条数（additive，不动 live_count）', async () => {
+  const ids = childIds(3);
+  const h = await makeHarness({
+    roster: ids.map((id, i) => [
+      id, rosterRecord({ childRunId: id, state: 'running', createdAt: 1_700_000_000_000 + i }),
+    ]),
+  });
+  try {
+    // ① 父还在跑 ⇒ 「状态未知」这件事还没发生，一律 0（不是「活态的补集」）
+    const live = await callList(h, { pageSize: 1 });
+    assert.equal(live.live_count, 3, '既有语义：父非终态 ⇒ 三条都算活');
+    assert.equal(live.stale_count, 0, 'F1：父非终态 ⇒ stale_count 恒 0');
+
+    // ② 父终态 ⇒ `live_count` 照旧 0（既有契约，被很多测试在读），新键把那三条数出来
+    h.pool.runs.find((r) => r.id === PARENT_RUN).status = 'finished';
+    const terminal = await callList(h, { pageSize: 1 });
+    assert.equal(terminal.live_count, 0, 'live_count 的既有语义不许被这次改动带跑');
+    assert.equal(terminal.stale_count, 3,
+      'F1 判据：三条仍写着 running 的行都要数得到（前端徽标/面板只认这个数才不会被 live_count=0 收掉）');
+
+    // ③ 只数活态：同一父终态下，已终态的行不算孤儿
+    const mixed = await makeHarness({
+      roster: [
+        [ids[0], rosterRecord({ childRunId: ids[0], state: 'completed', createdAt: 1_700_000_000_000 })],
+        [ids[1], rosterRecord({ childRunId: ids[1], state: 'failed', createdAt: 1_700_000_000_001 })],
+        [ids[2], rosterRecord({ childRunId: ids[2], state: 'running', createdAt: 1_700_000_000_002 })],
+      ],
+    });
+    try {
+      mixed.pool.runs.find((r) => r.id === PARENT_RUN).status = 'finished';
+      const one = await callList(mixed, { pageSize: 3 });
+      assert.equal(one.live_count, 0);
+      assert.equal(one.stale_count, 1, 'completed/failed 不是「停在跑」，一条都不能多数');
+    } finally { mixed.cleanup(); }
+
+    // ④ 越界页短路也要回这个键（它不是本页聚合，短路不许吃掉入口判据）
+    const out = await callList(h, { page: 99, pageSize: 1 });
+    assert.deepEqual(out.items, []);
+    assert.equal(out.stale_count, 3, '越界页照回全名册口径');
+
+    // ⑤ 与逐条 `activity.stale` 同源：同一个尺规的两面，数字必须等于打了 stale 标记的条数
+    clearActivityCache();
+    const withAct = await callList(h, { pageSize: 3, activity: true });
+    assert.equal(withAct.stale_count, withAct.items.filter((i) => i.activity.stale === true).length,
+      '聚合与逐条 stale 必须同尺，否则徽标说 3 而行说 1');
   } finally { h.cleanup(); }
 });
 

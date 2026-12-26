@@ -24,11 +24,27 @@ const store = useWorkbenchStore();
 const { t } = useI18n();
 
 const liveCount = computed(() => store.delegateLiveCount);
+/** issue #1302 F1：父已结束而名册仍写着活态的那些（它们不是「在跑」，但**必须看得见**）。 */
+const staleCount = computed(() => store.delegateStaleCount);
 const degraded = computed(() => store.delegateDegraded);
 /** 一个数都报不出来（读不到且没有行）⇒ 中性灰 + 静止的 `·`，**不**转圈、不拿 0 冒充「没有」。 */
 const unknown = computed(() => degraded.value && liveCount.value === 0);
-/** 判据 5 的可见面：活态数为 0 **且真的读到了** ⇒ 整段不渲染；读不到时仍要说话（见头注 ⚠ 段）。 */
-const visible = computed(() => liveCount.value > 0 || degraded.value);
+/**
+ * 判据 5 的可见面：活态数为 0 **且真的读到了** ⇒ 整段不渲染；读不到时仍要说话（见头注 ⚠ 段）。
+ *
+ * ⚠ issue #1302 F1（评审 cp-2612262331）：还要加一条 `staleCount > 0`——父 run 终态时服务端
+ * `live_count` **故意**是 0（stale = 「状态未知」不是「在跑」），而徽标是面板唯一的入口；
+ * 不把它算进可见性，「父空闲、子卡在 running」这个唯一需要停子的状态就又把入口收掉了。
+ */
+const visible = computed(() => liveCount.value > 0 || staleCount.value > 0 || degraded.value);
+/** 转圈只在「真的有人在跑」时给：stale-only（轮询已停）与降级态都是静止的，拿转圈冒充在跑就是谎报。 */
+const spinning = computed(() => !unknown.value && liveCount.value > 0);
+/** 徒标上那个数：有活态说活态；一个活态也没有但还有孤儿 ⇒ 说「?」（不拿 0 冒充「没儿子」）。 */
+const displayText = computed(() => {
+  if (unknown.value) return t('delegate.activity.titleUnknown');
+  if (liveCount.value === 0 && staleCount.value > 0) return t('delegate.activity.titleUnknown');
+  return t('delegate.activity.title', { count: liveCount.value });
+});
 /** 展开态与面板共用 store 里那一份（徽标在状态条、面板在它下方，两个组件必须同步）。 */
 const expanded = computed(() => store.delegatePanelOpen);
 </script>
@@ -42,14 +58,18 @@ const expanded = computed(() => store.delegatePanelOpen);
     class="delegate-activity-badge inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 font-medium hover:bg-black/5 dark:hover:bg-white/10"
     :class="unknown ? 'text-black/50 dark:text-white/50' : 'text-brand'"
     :aria-expanded="expanded ? 'true' : 'false'"
-    :aria-label="unknown ? t('delegate.activity.toggleUnknown') : t('delegate.activity.toggle', { count: liveCount })"
+    :aria-label="unknown
+      ? t('delegate.activity.toggleUnknown')
+      : (liveCount === 0 && staleCount > 0
+        ? t('delegate.activity.toggleStale', { count: staleCount })
+        : t('delegate.activity.toggle', { count: liveCount }))"
     :title="t('delegate.activity.hint')"
     @click="store.toggleDelegatePanel()"
   >
     <!-- 转圈照 RunStatusBar / DelegateChildDrawer 的手法（复用 Tailwind animate-spin，不新造动画）；
          **活态才转**：静止的徽标 = 已经没有子在跑了；降级态画 `·`（拿转圈冒充「在跑」就是谎报）。 -->
     <svg
-      v-if="!unknown"
+      v-if="spinning"
       class="h-3 w-3 shrink-0 animate-spin"
       viewBox="0 0 24 24"
       fill="none"
@@ -60,6 +80,6 @@ const expanded = computed(() => store.delegatePanelOpen);
     </svg>
     <span v-else class="shrink-0" aria-hidden="true">·</span>
     <span aria-hidden="true">🤖</span>
-    <span>{{ unknown ? t('delegate.activity.titleUnknown') : t('delegate.activity.title', { count: liveCount }) }}</span>
+    <span aria-hidden="true">{{ displayText }}</span>
   </button>
 </template>

@@ -43,24 +43,37 @@ const paginationLoading = computed(() => store.delegateLoading);
 /** 挂不挂：徽标点开了且有内容，或者已经降级成「暂不可读」那一行（那时徽标可能已经没了）。
  * ⚠ issue #1302 E1：这里**不**拿 `activeRunId` 当条件——「父空闲、子还在跑」恰好就是 `activeRunId`
  * 已被 `run_end` 置空的那个时刻，拿它当条件会把停子入口在唯一需要它的状态下抽掉。 */
-const visible = computed(() => store.delegatePanelOpen && (rows.value.length > 0 || unavailable.value));
+const visible = computed(() => store.delegatePanelOpen
+  && (rows.value.length > 0 || unavailable.value || staleCount.value > 0));
 
 /**
- * 没有活态子了就自己收起来：徽标在 `liveCount === 0` 时整段不出，面板要是继续挂着就成了
+ * 没有值得盯的子了就自己收起来：徽标在「没活态也没孤儿」时整段不出，面板要是继续挂着就成了
  * 「关不掉的孤儿」（它的唯一开关就是那颗徽标）。终态子 run 的归属是工具卡，不是这里。
  *
  * ⚠ 分页（独立评审 MAJOR ①）：`liveCount` 现在是**全名册**聚合（服务端 `live_count`，旧后端才回退
  * 到当前页）⇒ 当前页全是终态、活态子在第 2 页时**不**收起，否则用户永远翻不到那一页。
+ *
+ * ⚠ issue #1302 F1（评审 cp-2612262331）：收起判据必须算上 `staleCount`。父 run 终态时服务端
+ * `live_count` 就是 0（那些行是「状态未知」而不是「在跑」），只看它就会在唯一需要停子的时刻
+ * 把面板收起。口径：**没有任何值得盯的行（活态 0 且 孤儿 0）才收**。
  */
 const liveCount = computed(() => store.delegateLiveCount);
-watch(liveCount, (n) => {
+const staleCount = computed(() => store.delegateStaleCount);
+/** 还有什么值得盯：在跑的 + 停在跑里的孤儿（两者都得看得见、能停）。 */
+const worthWatching = computed(() => liveCount.value + staleCount.value);
+watch(worthWatching, (n) => {
   if (n === 0) store.collapseDelegatePanel();
 });
-/** 读不到且一行都没有 ⇒ 标题也说「子任务 ?」（与徒标同一说法，不拿 0 冒充「没有」）。 */
+/** 读不到且一行都没有 ⇒ 标题也说「子任务 ?」（与徽标同一说法，不拿 0 冒充「没有」）。 */
 const unknown = computed(() => store.delegateDegraded && rows.value.length === 0);
-const panelTitle = computed(() =>
-  unknown.value ? t('delegate.activity.titleUnknown') : t('delegate.activity.panelTitle', { count: liveCount.value }),
-);
+/** 标题：有活态报活态；一个活态也没有但还有孤儿 ⇒ 说「N 个状态未知」（不报「子任务 0」那种谎）。 */
+const panelTitle = computed(() => {
+  if (unknown.value) return t('delegate.activity.titleUnknown');
+  if (liveCount.value === 0 && staleCount.value > 0) {
+    return t('delegate.activity.panelTitleStale', { count: staleCount.value });
+  }
+  return t('delegate.activity.panelTitle', { count: liveCount.value });
+});
 
 function dotClass(item: DelegateActivityItem): string {
   // `stale`（父 run 已终态而名册还写着活态）⇒ **中性灰**（取 `DELEGATE_BADGE_CLASS.unknown`，
@@ -108,8 +121,11 @@ function elapsedText(item: DelegateActivityItem): string {
 /** 「查看」⇒ 打开**共享的**只读抽屉（挂载点只有 StreamPanel 那一处；这里只写状态）。 */
 function openViewer(item: DelegateActivityItem): void {
   store.openDelegateViewer({
-    // 面板行是**当前**父 run 的儿子 ⇒ parentRunId 取活跃 run（与端点入参同源，不从行里猜）。
-    parentRunId: typeof store.es.activeRunId === 'string' ? store.es.activeRunId : '',
+    // F3（评审 cp-2612262331）：父 run id 取**名册当前在用的那一个**（含父空闲时保留的那个），
+    // 不能取 `store.es.activeRunId`——它在 `run_end` 后就是空串，而抽屉的 transcript 端点要求合法的
+    // 父 run id（`delegation.js` 的 `resolveScope`）⇒ 传空串就坏在「父空闲时查看」这个入口上。
+    parentRunId: store.delegateRosterParentRunId
+      || (typeof store.es.activeRunId === 'string' ? store.es.activeRunId : ''),
     childRunId: item.childRunId,
     label: 'delegate',
     termination: item.termination === '' ? undefined : item.termination,
@@ -145,14 +161,16 @@ function isStopping(item: DelegateActivityItem): boolean {
 }
 
 /**
- * 「为什么不能停」的那句话（E4：禁用态必须把原因说在面上——禁用了就点不到，只靠
- * `workbench.stopDelegateChild` 里的 alert 永远不可达）。优先级：在途 > 无子会话 > 已在收尾。
- * 空串 = 没有要解释的（可以停）。
+ * 「为什么不能停」的那句话（E4/F4：禁用态必须把原因说在面上——禁用了就点不到，只靠
+ * `workbench.stopDelegateChild` 里的 alert 永远不可达）。优先级先说本行自己的事实：
+ * 本行在途 > 无子会话 > 已在收尾 > 全局单飞（另一行在停）。空串 = 没有要解释的（可以停）。
  */
 function stopReason(item: DelegateActivityItem): string {
   if (isStopping(item)) return t('delegate.activity.stopping');
   if (item.childSessionId === '') return t('delegate.activity.stopUnavailable');
   if (item.state === 'cancelling') return t('delegate.activity.stopPending');
+  // F4：上一版漏了这一格 ⇒ 另一行在途时本行按钮仍写着「停止」、title 空（按不动但不知为何）。
+  if (store.delegateStopInFlight) return t('delegate.activity.stopBusyOther');
   return '';
 }
 
@@ -262,9 +280,12 @@ onUnmounted(() => {
           class="delegate-activity-stop shrink-0 rounded px-1.5 py-0.5 text-black/60 hover:bg-black/5 dark:text-white/60 dark:hover:bg-white/10 disabled:text-black/35 dark:disabled:text-white/35"
           :disabled="stopDisabled(item)"
           :title="stopReason(item)"
-          :aria-label="item.childSessionId === ''
-            ? t('delegate.activity.stopUnavailable')
-            : t('delegate.activity.stopAria', { id: shortRunId(item.childRunId) || item.childRunId })"
+          :aria-label="stopReason(item) === ''
+            ? t('delegate.activity.stopAria', { id: shortRunId(item.childRunId) || item.childRunId })
+            : t('delegate.activity.stopAriaBlocked', {
+              id: shortRunId(item.childRunId) || item.childRunId,
+              reason: stopReason(item),
+            })"
           @click="stopItem(item)"
         >{{ stopText(item) }}</button>
         <button

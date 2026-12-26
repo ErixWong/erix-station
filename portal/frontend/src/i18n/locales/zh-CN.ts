@@ -768,6 +768,12 @@ export const zhCN = {
       stopPending: '已请求停止，等待收尾',
       stopUnavailable: '无法停止（无子会话）',
       stopNoSession: '这个子任务没有对应的子会话（旧数据），停不了。',
+      // issue #1302 F4：全局单飞时「其它行」也被禁用 ⇒ 原因也必须看得见（不然就是「按不动但不知为何」）。
+      stopBusyOther: '正在停止另一个子任务，请稍候',
+      stopAriaBlocked: '无法停止子任务 {id}：{reason}',
+      // issue #1302 F1：父已结束、子卡在名册里（状态未知）时，徒标/标题不能说「0 个在跑」。
+      toggleStale: '展开或收起子任务面板（{count} 个状态未知）',
+      panelTitleStale: '子任务：{count} 个状态未知',
     },
   },
   // 文件预览 modal（components/FilePreviewPanel.vue）

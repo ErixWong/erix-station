@@ -649,6 +649,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   // 才能跑、写了才不报错」这种反向形状就是下一个假红的伏子。顶层 computed 没有这道缝。
   const delegateRows = computed(() => delegateActivity.items.value);
   const delegateLiveCount = computed(() => delegateActivity.liveCount.value);
+  /** issue #1302 F1：「父已结束但名册还写着活态」的条数（徒标/面板靠它在 `live_count=0` 时仍可见）。 */
+  const delegateStaleCount = computed(() => delegateActivity.staleCount.value);
+  /** F3：名册当前用的父 run id（父空闲时 = 保留的那个），「查看」拼抽屉 transcript URL 要用。 */
+  const delegateRosterParentRunId = computed(() => delegateActivity.rosterParentRunId.value);
   const delegateHasLive = computed(() => delegateActivity.hasLive.value);
   /** 连续失败到阈值 ⇒ 面板出**一行灰字**（中性，不是红条）。 */
   const delegateRowsUnavailable = computed(() => delegateActivity.error.value);
@@ -2306,7 +2310,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // issue #592：子 run 活动面（徽标 + 面板）与**共享的**子 run 抽屉状态。
     // 数据只有一份（两份实例 = 两份轮询）；抽屉的挂载点仍在 StreamPanel，这里导出的是「谁能写它」：
     // 工具卡的按钮 + 面板行的「查看」。
-    delegateRows, delegateLiveCount, delegateHasLive, delegateRowsUnavailable, delegateDegraded, delegateElapsedMs,
+    delegateRows, delegateLiveCount, delegateStaleCount, delegateRosterParentRunId, delegateHasLive, delegateRowsUnavailable, delegateDegraded, delegateElapsedMs,
     delegatePagination, delegateSetPage, delegateSetPageSize, delegateLoading,
     delegateViewer, delegatePanelOpen,
     openDelegateViewer, closeDelegateViewer, toggleDelegatePanel, collapseDelegatePanel, resetDelegateSurface,

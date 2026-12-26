@@ -410,12 +410,23 @@ describe('W3：「最近动作」那一格（#593 的 activity）与 stale 行',
     expect(liveDot.attributes('data-badge-kind')).toBe('running');
   });
 
-  it('全部行都 stale ⇒ 徽标整段不出（一堆「不知道」不等于「在跑」）', async () => {
-    stubRoster({ items: [rosterItem({ childRunId: 'sub-z1', state: 'running', activity: { kind: 'none', stale: true } })] });
+  it('全部行都 stale ⇒ 徽标**照旧出**（它是入口）但不转圈、也不说「几个在跑」（#1302 F1 改写旧契约）', async () => {
+    // 旧契约「stale 一堆 ⇒ 徽标整段不出」把「父已结束、子卡在 running」这个状态下唯一的停子入口
+    // 一起收掉了（评审 F1 点名的病灶）。新契约：**入口必须看得见**，但「不知道」仍不许演成「在跑」
+    // ——不转圈、文案不说在跑（D9 的 ⚪ 不得显绿，同一条口径）。
+    stubRoster({
+      items: [rosterItem({ childRunId: 'sub-z1', state: 'running', activity: { kind: 'none', stale: true } })],
+      live_count: 0,
+      stale_count: 1,
+    });
     driveDelegateCard(useWorkbenchStore());
     const wrapper = mountSurface();
     await tick(0);
-    expect(wrapper.find('[data-testid="delegate-activity-badge"]').exists()).toBe(false);
+    const badge = wrapper.find('[data-testid="delegate-activity-badge"]');
+    expect(badge.exists(), 'F1：stale_count>0 ⇒ 徽标不得被 live_count=0 收掉').toBe(true);
+    expect(badge.find('svg').exists(), '没有人真的在跑 ⇒ 不许转圈').toBe(false);
+    expect(badge.attributes('aria-label')).toContain('1 个状态未知');
+    expect(visibleHtml(badge)).not.toContain('在跑');
   });
 });
 
@@ -767,10 +778,13 @@ describe('#1302 E1：父 run 结束后名册保留、停子仍可达', () => {
     expect(String(stopCalls[0][0])).toBe(`/api/sessions/${CHILD_SESSION}/stop`);
   });
 
-  it('父空闲 + 名册后来全终态（live_count 归 0）⇒ 面板自己收起，且终态行没有「停止」', async () => {
+  it('父空闲后拉到全终态的名册 ⇒ 面板自己收起、徽标不出、终态行没有「停止」', async () => {
+    // ⚠ F2 之后父空闲不轮询，但会**补拉一次**（`useDelegateActivity` 的空闲一次性拉取）⇒ 这一发
+    // 就是本用例的「第二发」。上一版在这里还断言了一次「父空闲但面板还挂着」的中间态，那个状态
+    // 现在只存在到补拉落地前，且由同组第一条用例负责（那里断言的是名册保留 + 按钮可用）。
     stubRoster(
       { items: [rosterItem({ childRunId: 'sub-live-aaaa', state: 'running', sessionId: CHILD_SESSION })] },
-      { items: [rosterItem({ childRunId: 'sub-live-aaaa', state: 'completed', sessionId: CHILD_SESSION, endedAt: 1_700_000_001_000 })], live_count: 0 },
+      { items: [rosterItem({ childRunId: 'sub-live-aaaa', state: 'completed', sessionId: CHILD_SESSION, endedAt: 1_700_000_001_000 })], live_count: 0, stale_count: 0 },
     );
     const store = useWorkbenchStore();
     driveDelegateCard(store);
@@ -778,14 +792,17 @@ describe('#1302 E1：父 run 结束后名册保留、停子仍可达', () => {
     await tick(0);
     store.toggleDelegatePanel();
     await nextTick();
-    store.es.activeRunId = '';
-    await tick(0);
     expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists()).toBe(true);
 
-    await tick(2_000); // 用保留的 runId 拉到的第二发：活态归 0
+    store.es.activeRunId = ''; // `run_end`：触发一次补拉，拿到的是全终态的名册
+    await tick(0);
+
+    expect(store.delegateRows, '名册仍保留（终态行也要看得见）').toHaveLength(1);
     expect(store.delegateLiveCount).toBe(0);
+    expect(store.delegateStaleCount).toBe(0);
     expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists(),
-      '没有活态子了 ⇒ 面板该收起（徽标此时也已不出）').toBe(false);
+      '活态与 stale 都归 0 ⇒ 面板该收起（徽标此时也已不出）').toBe(false);
+    expect(wrapper.find('[data-testid="delegate-activity-badge"]').exists(), '徽标同步收起').toBe(false);
     expect(wrapper.findAll('[data-testid="delegate-activity-stop"]')).toHaveLength(0);
   });
 });
@@ -843,6 +860,12 @@ describe('#1302 E4：禁用原因可见 + 全局在途时其它行不静默', ()
     expect(inflight[0].text(), '发起那一行显示在途').toContain(COPY.stopping);
     expect(inflight[0].attributes('disabled')).toBeDefined();
     expect(inflight[1].attributes('disabled'), '另一行也必须禁用（点了只会静默 false）').toBeDefined();
+    // F4（评审 cp-2612262331）：这一行的禁用原因也必须在**可见面**上（上一版只断言了 disabled，
+    // 按钮仍写着「停止」、title 空 ⇒ 按不动但不知为何）。
+    expect(inflight[1].text().trim()).toBe(COPY.stopBusyOther);
+    expect(inflight[1].attributes('title')).toContain(COPY.stopBusyOther);
+    expect(inflight[1].attributes('aria-label'), 'aria-label 要带上原因（读屏用户也要知道为什么）')
+      .toContain(COPY.stopBusyOther);
 
     releaseStop();
     await flushPromises();
@@ -850,5 +873,119 @@ describe('#1302 E4：禁用原因可见 + 全局在途时其它行不静默', ()
     const after = wrapper.findAll('[data-testid="delegate-activity-stop"]');
     expect(after[1].attributes('disabled')).toBeUndefined();
     expect(after[0].attributes('disabled'), 'A 那一行本身也恢复可用（名册里它还是 running）').toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issue #1302 F1 / F3（评审 cp-2612262331）：上一轮的 stub 太干净（没有 `activity.stale`、
+// 没有 `live_count`/`stale_count`）⇒ 真实的 stale 形状下入口照样被收掉（假绿）。
+// 这一组一律用**后端真实响应形状**：条目带 `activity.stale=true`、`live_count:0`、`stale_count:1`。
+// ---------------------------------------------------------------------------
+describe('#1302 F1：真实 stale 形状（live_count=0 + stale_count=1）下入口仍可达', () => {
+  const CHILD_SESSION = 'child-sess-0009';
+
+  /** 一条被服务端判为 stale 的名册行（父已终态而名册还写着 running）。 */
+  function staleItem(overrides: Record<string, unknown> = {}) {
+    return rosterItem({
+      childRunId: 'sub-orphan-aaaa',
+      state: 'running',
+      sessionId: CHILD_SESSION,
+      activity: { kind: 'tool', tool: 'edit', args: 'src/a.ts', turns: 1, at: 1_700_000_000_500, stale: true },
+      ...overrides,
+    });
+  }
+
+  it('徽标可见、面板可见、标题说「1 个状态未知」、那一行有可用的「停止」，点击打子会话 stop', async () => {
+    stubRoster({
+      items: [staleItem()],
+      skipped: 0,
+      live_count: 0,
+      stale_count: 1,
+      pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 },
+    });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+
+    // 徽标：`live_count` 为 0 也必须在（它是面板唯一的入口）
+    const badge = wrapper.find('[data-testid="delegate-activity-badge"]');
+    expect(badge.exists(), 'F1：stale_count>0 ⇒ 徽标不得被 live_count=0 收掉').toBe(true);
+    expect(badge.attributes('aria-label')).toContain('1');
+
+    store.toggleDelegatePanel();
+    await nextTick();
+    const panel = wrapper.find('[data-testid="delegate-activity-panel"]');
+    expect(panel.exists(), 'F1：stale 行就是要点的那一行 ⇒ 面板必须挂得住').toBe(true);
+    expect(visibleHtml(panel)).toContain(COPY.panelTitleStale.replace('{count}', '1'));
+
+    // 父空闲（`run_end` 已把 activeRunId 置空）——评审点名的那个状态
+    store.es.activeRunId = '';
+    await tick(0);
+    expect(store.delegateRows, '名册不许被清空').toHaveLength(1);
+    const stop = wrapper.get('[data-testid="delegate-activity-stop"]');
+    expect(stop.attributes('disabled'), 'stale 的活态行就是要停的孤儿 ⇒ 必须可点').toBeUndefined();
+
+    await stop.trigger('click');
+    await flushPromises();
+    await tick(0);
+    const stopCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('/stop'));
+    expect(stopCalls).toHaveLength(1);
+    expect(String(stopCalls[0][0])).toBe(`/api/sessions/${CHILD_SESSION}/stop`);
+  });
+
+  it('活态与 stale 都归 0 ⇒ 面板自己收起、徽标也不出（不许留一条关不掉的孤儿面板）', async () => {
+    stubRoster(
+      {
+        items: [staleItem()], skipped: 0, live_count: 0, stale_count: 1,
+        pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 },
+      },
+      {
+        // 第二发：孤儿被收敛成终态 ⇒ 两个计数都是 0
+        items: [staleItem({ state: 'cancelled', endedAt: 1_700_000_002_000,
+          activity: { kind: 'none', turns: null, stale: false } })],
+        skipped: 0, live_count: 0, stale_count: 0,
+        pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 },
+      },
+    );
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists()).toBe(true);
+
+    await tick(2_000); // 父还活着 ⇒ 正常轮询的第二发
+    expect(store.delegateLiveCount).toBe(0);
+    expect(store.delegateStaleCount, 'stale_count 也要进 store（面板/徽标共用同一个数）').toBe(0);
+    expect(wrapper.find('[data-testid="delegate-activity-panel"]').exists(), '两者都归 0 ⇒ 收起').toBe(false);
+    expect(wrapper.find('[data-testid="delegate-activity-badge"]').exists(), '徽标同步消失').toBe(false);
+  });
+
+  it('F3：父空闲（activeRunId 已空）时点「查看」，抽屉拿到的是**保留的**父 run id', async () => {
+    stubRoster({
+      items: [staleItem()], skipped: 0, live_count: 0, stale_count: 1,
+      pagination: { page: 1, page_size: 10, total: 1, total_pages: 1 },
+    });
+    const store = useWorkbenchStore();
+    driveDelegateCard(store);
+    const wrapper = mountSurface();
+    await tick(0);
+    store.toggleDelegatePanel();
+    await nextTick();
+    store.es.activeRunId = ''; // `run_end` 之后
+    await tick(0);
+
+    await wrapper.get('.delegate-activity-view').trigger('click');
+    await nextTick();
+    expect(store.delegateViewer, '抽屉要打开').not.toBeNull();
+    expect(store.delegateViewer!.parentRunId,
+      'F3：不能拿 `es.activeRunId`（此刻是空串）⇒ 后端要求合法父 run id，传空串就 400')
+      .toBe(PARENT);
+    await tick(0);
+    const transcript = fetchMock.mock.calls.map((c) => String(c[0])).find((u) => u.includes('/delegates/sub-orphan-aaaa'));
+    expect(transcript, '抽屉真的去拉了账本').toBeDefined();
+    expect(transcript).toContain(`runId=${PARENT}`);
   });
 });
