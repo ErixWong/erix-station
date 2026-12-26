@@ -25,7 +25,7 @@ const PARENT_CLAIM = 'parent-claim-token';
 class Pool {
   constructor({ sessions = [], runs = [], leases = [], childSessions = [], childRows = [], parentSessionMissing = false,
     platformPromptRow, platformPromptThrows, fdeGitHost, parentRunStatus, inputTextReadFails,
-    compensationThrows } = {}) {
+    compensationThrows, connectThrowsAt } = {}) {
     this.parentSessionMissing = parentSessionMissing;
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
@@ -74,6 +74,11 @@ class Pool {
     // 小项①：让「锚点在但取文读不到」可造（`fetchInputTextByMessageId` 返回 null）。
     this.inputTextReadFails = inputTextReadFails === true;
     this.compensationThrows = compensationThrows === true;
+    // P2（评审 cp-2612261730）：让「取连接」这一步自己失败（池耗尽 / 连接报错都发生在 connect() 上）。
+    // 按第几次 `connect()` 抛：主流程占第 1 次，补偿的第 2 次才是要害（放 try 外就会 500）。
+    this.connectThrowsAt = connectThrowsAt ?? 0;
+    this.connects = 0;
+    this.lastDequeuedToken = undefined;
     this.txLog = [];
     this.sqlLog = [];
     this.snapshots = [];
@@ -244,6 +249,8 @@ class Pool {
       && q.includes('claim_token = NULL')) {
       const queue = this.insertedQueue.find((x) => x.run_id === params[0]);
       if (queue) {
+        // 记下被清掉的 token：它就是并发重放会拿到的那个值，N21 拿它再做一次写者动作。
+        this.lastDequeuedToken = queue.claim_token;
         queue.status = 'cancelled';
         queue.claim_token = null;
         queue.owner_container_id = null;
@@ -251,6 +258,27 @@ class Pool {
         queue.claimed_at = null;
       }
       return { rows: [], rowCount: queue ? 1 : 0 };
+    }
+    // ⑦c issue #1300 判据 N21：把补偿后的子交给**真实写者路径**（`heartbeat`）验 fence。
+    // 只需要 heartbeat 自己那四条语句的最小分流；语义与真库一致：token 不匹配 / 租约不在 ⇒ 不续。
+    if (q.includes('UPDATE containers')) return { rows: [] };
+    if (q.includes('SELECT claim_token, status, lease_until FROM run_queue WHERE run_id = $1')) {
+      const queue = this.insertedQueue.find((x) => x.run_id === params[0]);
+      return { rows: queue ? [{ claim_token: queue.claim_token, status: queue.status, lease_until: queue.lease_until }] : [] };
+    }
+    if (q.includes('UPDATE run_queue SET lease_until = now() + interval')
+      && q.includes('AND claim_token = $2 AND lease_until > now()')) {
+      const queue = this.insertedQueue.find((x) => x.run_id === params[0]);
+      const okLease = queue && queue.claim_token === params[1]
+        && new Date(queue.lease_until).getTime() > Date.now();
+      if (!okLease) return { rows: [] };
+      queue.lease_until = new Date(Date.now() + 90_000);
+      return { rows: [{ lease_until: queue.lease_until }] };
+    }
+    // 心跳尾部的 LiteLLM 投影（`llm.js#getFdeLlmHeartbeatModels`）：本用例只关心 fence，给空投影。
+    if (q.includes('SELECT main_model_id, main_model_name, embedding_model_id')) return { rows: [] };
+    if (q.includes('SELECT id FROM runs WHERE id = ANY($1::uuid[])')) {
+      return { rows: this.insertedRuns.filter((r) => params[0].includes(r.id) && r.cancel_requested_at) };
     }
     // ⑧ issue #1300：容量兜底的 advisory lock（按父 run）
     if (q.includes('pg_advisory_xact_lock(hashtext($1))')) return { rows: [{ pg_advisory_xact_lock: null }] };
@@ -383,6 +411,8 @@ class Pool {
 
   connect() {
     const self = this;
+    self.connects += 1;
+    if (self.connects === self.connectThrowsAt) throw new Error('pool exhausted');
     return {
       async query(sql, params = []) {
         const head = sql.trim().toUpperCase();
@@ -1158,4 +1188,48 @@ test('N20 阶段钩子不是死代码：只有 gate 那一格看到 cancelling �
   assert.equal(pool.sqlLog.some((x) => x.includes('INSERT INTO chat_sessions')), false,
     'gate 先拦 ⇒ 连子会话 INSERT 都不该发（更不会有 advisory lock 之后的写入）');
   assert.deepEqual(pool.txLog, ['BEGIN', 'ROLLBACK']);
+});
+
+test('N18c 取连接失败也算补偿失败 ⇒ 仍是 409、compensated:false、恰好一条 warn（不 500）', async () => {
+  // P2（评审 cp-2612261730）：`pool.connect()` 若落在 try 外，池耗尽会让承诺的「补偿失败只 warn、
+  // 409 照回」退化成 500。第 2 次 connect 正是补偿要的那条连接。
+  const warns = [];
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
+    connectThrowsAt: 2,
+  });
+  const err = await expectError(callTask(pool, { log: { log() {}, warn: (m) => warns.push(String(m)) } }),
+    { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.compensated, false);
+  assert.equal(warns.filter((w) => /compensation failed/i.test(w)).length, 1,
+    `只留一条可定位 warn，实际：${JSON.stringify(warns)}`);
+  assert.ok(warns.some((w) => /pool exhausted/.test(w)), 'warn 里要说得清失败原因（取连接失败）');
+  assert.equal(pool.insertedRuns[0].status, 'running', '什么都没改成 ⇒ 兜底仍是 reaper 的 max_attempts=1');
+  assert.deepEqual(pool.txLog, ['BEGIN', 'COMMIT'], '补偿连 BEGIN 都没发生（失败点在取连接）');
+});
+
+test('N21 token 由 run_queue 裁定：补偿清空 claim_token ⇒ 先前发出去的那个 token 再写必被 fence', async () => {
+  // P1（评审 cp-2612261730）：并发重放可以在补偿之前拿到 200 + 同一个 token，所以安全依据不是
+  // 「token 只存在于本响应」，而是 **fencing**：补偿把 `run_queue.claim_token` 清掉 ⇒ 那个 token
+  // 当场作废，持有者下一次写走真实写者路径（`heartbeat` 的租约续期）就得到 `lease_lost`。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
+  });
+  await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  const handedOut = pool.lastDequeuedToken;
+  assert.ok(handedOut, '夹具前提：补偿清掉的是一个非空 token（那正是并发重放会拿到的值）');
+  assert.equal(pool.insertedQueue[0].claim_token, null);
+
+  const hb = await heartbeat(pool, {
+    container: { id: CONTAINER, fde_name: 'fde-1' },
+    user: { id: USER },
+    body: { runs: [{ run_id: pool.insertedRuns[0].id, status: 'running', worker_pid: 1, claim_token: handedOut }] },
+    log: { log() {}, warn() {} },
+  });
+  assert.equal(hb.runs[0].lease, 'lease_lost',
+    '补偿即撤销：先前发出去的 token 再写必须被 fence（撤掉补偿里的 claim_token = NULL 这条就红）');
+  assert.ok(['reclaimed', 'terminal', 'released', 'expired'].includes(hb.runs[0].reason),
+    `答案要说清 fence 的原因，实际：${JSON.stringify(hb.runs[0])}`);
 });

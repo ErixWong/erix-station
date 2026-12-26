@@ -2983,14 +2983,22 @@ function isParentSpawnable(status) {
  * /`lease_until`/`claimed_at`）。自己开一个小事务：本端点的上关事务已经 COMMIT 了。
  * 补偿失败只 warn——子行已提交，reaper 会按 `max_attempts=1` 把它收敛成 `failed`。
  *
- * 为什么补偿之后可以安全地报 409：子的 `claim_token` **只存在于这个响应里**，我们抛错就不回
- * token，拿着不存在 token 的人无法对这个子做任何写者动作。
+ * ⚠ 安全依据不是「token 只存在于本响应里」（评审 cp-2612261730 P1 指出那句推不住）：
+ *   并发重放完全可以在补偿之前拿到 200 + 同一个 token。真正的依据是 **fencing**：
+ *   `claim_token` 的有效性由 `run_queue` 行的 `claim_token` + 租约裁定（`assertClaimToken` /
+ *   `heartbeat` 都是这么判的），补偿把它清掉 ⇒ **之前任何响应里发出去的 token 当场作废**，
+ *   持有者下一次写一律 `409 lease_lost`（与 `stopSession` 取消在跑的 run 同一口径）。
+ *   所以「补偿 + 409」与「子已建好、随后父被取消」收敛到同一个结果：子终态 + 写被 fence，
+ *   只是拿着 token 的一方晚一步从 `lease_lost` 得知——无需阻止那个交错（它本来就不是错）。
  *
- * @returns {Promise<boolean>} 是否真的改到了行（`false` = 已被别人收掉或补偿失败）
+ * @returns {Promise<boolean>} 是否真的改到了行（`false` = 已被别人收掉、取连接失败或补偿本身报错）
  */
 async function compensateAbandonedChildRun(pool, { runId, status, log }) {
-  const client = await pool.connect();
+  // ⚠ 取连接必须在 try 里（评审 cp-2612261730 P2）：池耗尽 / 连接报错都发生在 `connect()` 上，
+  //   把它放在 try 外会让承诺的「补偿失败只 warn、409 照回」退化成 500。
+  let client = null;
   try {
+    client = await pool.connect();
     await client.query('BEGIN');
     const run = await client.query(
       `UPDATE runs
@@ -3020,11 +3028,11 @@ async function compensateAbandonedChildRun(pool, { runId, status, log }) {
       await client.query('ROLLBACK');
     } catch { /* 连接已断：回滚由 Postgres 兜，这里不得盖掉原始错误 */ }
     // 不抛：补偿失败的真实兜底是 reaper（子队列行 `max_attempts=1`，租约到期即判 failed），
-    // 而调用方要的错误答案（409）不能因为补偿没成功被换成 500。
+    // 而调用方要的错误答案（409）不能因为补偿没成功（包括取连接失败）被换成 500。
     log?.warn?.(`[internal] subagent compensation failed: run=${runId} parent_status=${status}: ${err?.message ?? err}`);
     return false;
   } finally {
-    client.release();
+    client?.release();
   }
 }
 
@@ -3337,6 +3345,12 @@ export async function createSubagentSession(pool, {
       // 防线 3（提交后复核，评审复审 cp-2612261713）：重放不建行，但也不能在父已不可派生时回
       // 「200 + 活的 claim_token」。这里不补偿：子的存在不是本次提交造成的，它的停止归 #1302
       // （T6 级联停止）；本端点只负责不再把它当成「可以接着用」的答案交出去。
+      //
+      // 与并发补偿的交错（评审 cp-2612261730 P1，语义在此定死）：请求 A 刚 COMMIT 还没做它的
+      // 提交后复核时，本重放可能读到父仍 `running` ⇒ 这里放过、回 200 + 当时**有效**的 token；
+      // 随后 A 补偿把这个子的 `claim_token` 清空 ⇒ 本响应里那个 token 当场作废（fencing 只看
+      // `run_queue.claim_token` + 租约），持有者下一次写 `409 lease_lost`。看到 `cancelling` 则直接 409。
+      // 两种答法都合法：它们与「子已建好、随后父被取消」语义等价——子本来就该停。
       const replayPostCommitStatus = await readParentRunStatus(pool, parentRunId);
       if (!isParentSpawnable(replayPostCommitStatus)) {
         throw new InternalError(409, 'parent_run_not_active', `父 run 已不在可派生态（${replayPostCommitStatus}）`, {
