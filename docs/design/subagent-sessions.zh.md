@@ -275,6 +275,8 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 
 M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保证名册/租约正确、终态不谎报。
 
+**跨 PR 契约（T10）**：agentd → portal 的 `POST /api/internal/subagent-sessions` 请求体对后台子透传 `background:true`（前台不带）；portal 把它存到子 run 上，outbox **只对后台子**写终态通知（避免前台子终态重复通知父）。runner 侧只负责透传 + 判据。
+
 | 行为 | 测试 |
 | --- | --- |
 | `background:true` ⇒ 立刻返回 detached ack、`submitRunRequest` 带 `background`、名册停在 `running` | `runner/test/delegation.test.js` `T9-DETACHED` |

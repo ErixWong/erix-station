@@ -359,6 +359,8 @@ Leaving the offline case to the reaper was the other allowed choice; the portal 
 
 Background completion **wake-up** in M2 is the portal outbox's job (#1303 T10); T9 only guarantees the roster/lease are correct and the terminal state does not lie.
 
+**Cross-PR contract (T10):** agentd → portal `POST /api/internal/subagent-sessions` passes `background:true` in the request body for a background child (foreground omits it); portal stores it on the child run and the outbox notifies **only background children** on terminal (so a foreground child's terminal is not re-notified to the parent). The runner side owns only the pass-through + its tests.
+
 | Behavior | Test |
 | --- | --- |
 | `background:true` ⇒ immediate detached ack, `submitRunRequest` carries `background`, roster stays `running` | `runner/test/delegation.test.js` `T9-DETACHED` |

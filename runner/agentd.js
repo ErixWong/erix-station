@@ -583,7 +583,7 @@ function parentCanReceiveChild(parentCtx) {
     && parentCtx.worker?.connected === true;
 }
 
-async function requestSubagentTicket(parentCtx, { child_run_id: childRunId, task, deadlineMs }, deps = {}) {
+async function requestSubagentTicket(parentCtx, { child_run_id: childRunId, task, deadlineMs, background }, deps = {}) {
   const request = deps.request ?? internalRequest;
   if (typeof childRunId !== 'string' || childRunId === '') {
     throw Object.assign(new Error('subagent_run_request requires child_run_id'), { code: 'invalid_message' });
@@ -599,6 +599,9 @@ async function requestSubagentTicket(parentCtx, { child_run_id: childRunId, task
         parent_run_id: parentCtx.runId,
         child_run_id: childRunId,
         task: typeof task === 'string' ? task : '',
+        // issue #1303（跨 PR T10）：后台/脱离子 ⇒ 透传 `background:true`，portal 给子 run 记后台标记，
+        // T10 的 outbox 只对后台子写终态通知（避免前台子终态重复通知父）。前台不带（“不给的字段不写”）。
+        ...(background === true ? { background: true } : {}),
       },
       claimToken: parentCtx.claimToken,
     }),
@@ -1028,7 +1031,7 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
     const deadlineAt = deadlineMs != null ? Date.now() + deadlineMs : null;
     let resp;
     try {
-      resp = await requestSubagentTicket(parentCtx, { child_run_id: childKey, task, deadlineMs }, deps);
+      resp = await requestSubagentTicket(parentCtx, { child_run_id: childKey, task, deadlineMs, background: msg.background === true }, deps);
     } catch (err) {
       // #1314 Z1/W2：requestSubagentTicket 用**父**的 claim token ⇒ portal 对父侧状态回 409。不能把
       //   所有 409 一律当租约丢失，也不该一律只回包：

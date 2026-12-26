@@ -1171,3 +1171,39 @@ test('T9-RETRY-EXHAUST 一直抛错 ⇒ 1+retryDelays.length 次后耗尽、不�
   assert.equal(calls, 3, '1 首次 + 2 重试 = 3，之后耗尽不再调');
   assert.equal(res, undefined);
 });
+
+// ---------------------------------------------------------------------------
+// issue #1303 跨 PR（T10）：agentd→portal 建子请求透传 background（portal 侧据此只对后台子写终态通知）
+// ---------------------------------------------------------------------------
+test('T10-CONTRACT requestSubagentTicket：background:true ⇒ POST 体含 background:true；不传 ⇒ 无该键', async () => {
+  const parent = parentCtx();
+  const bodies = [];
+  const req = async (_m, _p, opts) => { bodies.push(opts?.body); return { data: {} }; };
+  await requestSubagentTicket(parent, { child_run_id: CHILD_KEY, task: 'x', background: true }, { request: req });
+  await requestSubagentTicket(parent, { child_run_id: CHILD_KEY, task: 'x' }, { request: req });
+  assert.equal(bodies[0].background, true, '后台：体含 background:true');
+  assert.ok(!('background' in bodies[1]), '前台：不给的字段不写（无 background 键）');
+});
+
+test('T10-CONTRACT subagentRunRequest 端到端：msg.background=true ⇒ 建子 POST 体带 background；前台不带', async () => {
+  const capturePost = async (isBackground) => {
+    const calls = [];
+    const parent = parentCtx();
+    parent.projectDir = os.tmpdir(); // cwd 越界校验需要
+    const { worker } = captureWorker();
+    parent.worker = worker; // 不放进 state.runs ⇒ ticket 之后 parentCanReceiveChild false ⇒ parent_gone，不 fork
+    const http = stubFetch(() => ({ status: 200, data: {} }));
+    try {
+      await subagentRunRequest(parent,
+        { req_id: 30, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir(), ...(isBackground ? { background: true } : {}) },
+        { request: async (method, path, opts) => { calls.push({ method, path, body: opts?.body }); return { data: ticketResponse() }; } });
+      return calls.find((c) => c.method === 'POST' && /subagent-sessions$/.test(String(c.path)))?.body;
+    } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
+  };
+  const bgBody = await capturePost(true);
+  assert.ok(bgBody, '后台请求发出了 POST /subagent-sessions');
+  assert.equal(bgBody.background, true, '后台建子请求体含 background:true（portal 据此标后台子、T10 outbox 只通知后台）');
+  const fgBody = await capturePost(false);
+  assert.ok(fgBody, '前台请求发出了 POST /subagent-sessions');
+  assert.ok(!('background' in fgBody), '前台建子请求体不含 background 键（避免前台子终态被 outbox 重复通知）');
+});
