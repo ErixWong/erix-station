@@ -58,7 +58,11 @@ const tip = computed(() => {
   if (props.payload && props.payload.truncated_repos > 0) {
     parts.push(t('gitLight.tip.truncatedRepos', { count: props.payload.truncated_repos }));
   }
-  if (props.payload && !props.payload.git_available) parts.push(t('gitLight.tip.gitUnavailable'));
+  // ⚠ 只有**真的**是「没 git」才说这句话：读侧灰门（no_snapshot / stale / container_unavailable）也会
+  // 把 `git_available` 置 false（那是「没结论」，不是「宿主没 git」）——#1277 e2e 实测 tip 因此说过假话。
+  const gitMissing = !!props.payload
+    && (props.payload.reason === 'git_unavailable' || props.payload.repos.some((r) => r.reason === 'git_unavailable'));
+  if (gitMissing) parts.push(t('gitLight.tip.gitUnavailable'));
   if (display.value.state === 'green') parts.push(t('gitLight.tip.greenHonest'));
   if (props.error) parts.push(t('gitLight.tip.error', { status: props.error.status, code: props.error.code }));
   if (ago.value) parts.push(t('gitLight.tip.checkedAgo', { ago: ago.value }));
@@ -93,7 +97,8 @@ function rowReasonKey(reason: string): string {
     'unchecked_partial', 'unchecked_failed', 'busy', 'unreadable', 'git_unavailable', 'shell', 'unknown',
     'container_unavailable', 'no_snapshot', 'stale',
   ];
-  return known.includes(reason) ? reason : 'unknown';
+  // 与 `lib/gitLight.ts#gitLightReasonKey` 同口径：表外 reason 落 `unrecognized`（`unknown` 是真实 reason）。
+  return known.includes(reason) ? reason : 'unrecognized';
 }
 
 function prefillFinish(): void {

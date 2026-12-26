@@ -120,7 +120,7 @@ export interface GitLightDisplay {
   needsAction: boolean;
 }
 
-/** 已知的 reason 键集合（视图与测试共用；未知 reason 一律走 `unknown`）。 */
+/** 已知的 reason 键集合（视图与测试共用；表外 reason 一律走 `unrecognized`，不再是 `unknown`）。 */
 export const KNOWN_GIT_LIGHT_REASONS = [
   'uncommitted', 'untracked', 'no_commits',
   'unpushed_or_diverged', 'no_remote', 'no_upstream', 'never_fetched', 'detached', 'synced',
@@ -137,10 +137,24 @@ export const KNOWN_GIT_LIGHT_REASONS = [
  */
 export const GIT_LIGHT_UNAVAILABLE_REASONS: readonly string[] = ['container_unavailable', 'no_snapshot', 'stale'];
 
+/**
+ * **只给显示兜底用**的 reason 键（后端永远不会发这两个名字）：
+ * - `unrecognized`：后端给了表外的 reason（契约对不上）；
+ * - `noData`：压根没有 payload（没请求过 / 脏载荷 / 请求失败）。
+ * 与 `KNOWN_GIT_LIGHT_REASONS` 分开列，因为那张表是「服务端 reason 枚举」，这两格是「前端自己的兜底」。
+ */
+export const GIT_LIGHT_REASON_FALLBACK_KEYS = ['unrecognized', 'noData'] as const;
+
 const KNOWN_REASONS: readonly string[] = KNOWN_GIT_LIGHT_REASONS;
 
+/**
+ * reason → i18n key。
+ * ⚠ 表外 reason 落 `unrecognized`（**不是** `unknown`）：`unknown` 现在是后端**真实会发**的一个 reason
+ * （push_state 判不了：没上游 / 从没 fetch / detached），把它当「UI 不认识的状态」说会自相矛盾
+ * （#1277 e2e 实测：徽标写 "Not pushed"、tip 却写 "the server reported a state this UI does not know"）。
+ */
 export function gitLightReasonKey(reason: string): string {
-  return `gitLight.reason.${KNOWN_REASONS.includes(reason) ? reason : 'unknown'}`;
+  return `gitLight.reason.${KNOWN_REASONS.includes(reason) ? reason : 'unrecognized'}`;
 }
 
 /**
@@ -148,7 +162,8 @@ export function gitLightReasonKey(reason: string): string {
  * `payload === null`（没请求过 / 脏载荷 / 请求失败）⇒ `grey + unknown`，**不是绿**。
  */
 export function gitLightDisplay(payload: GitLightPayload | null): GitLightDisplay {
-  if (!payload) return { state: 'grey', reasonKey: 'gitLight.reason.unknown', needsAction: false };
+  // 没有 payload（没请求过 / 脏载荷 / 请求失败）不是「不认识的状态」，也不是「未推送」⇒ 自己的文案。
+  if (!payload) return { state: 'grey', reasonKey: 'gitLight.reason.noData', needsAction: false };
   const known = (GIT_LIGHT_STATES as readonly string[]).includes(payload.light);
   let state: GitLightState = known ? (payload.light as GitLightState) : 'grey';
   // #1277 读侧灰门：快照不可信（无快照 / 过期 / 容器不在）⇒ 强制灰，**灰吃绿**。

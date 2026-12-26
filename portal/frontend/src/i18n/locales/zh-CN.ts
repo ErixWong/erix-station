@@ -2567,7 +2567,9 @@ export const zhCN = {
       container_unavailable: '采集 git 状态的容器当前不可用。',
       no_snapshot: '还没有为这个应用采集到 git 快照。',
       stale: '快照太旧或时间戳无效，这不是当前的结论。',
-      unknown: '说不清（服务端给了不认识的状态）',
+      unknown: '还没推送，或没有可比对的上游（判不了是否与远端一致）',
+      unrecognized: '说不清（服务端给了不认识的状态）',
+      noData: '还没有当前结论（检查没成功）',
     },
     tip: {
       partial: '这是没检查完的结果：未检查的部分按未知处理，不得当成已收工。',

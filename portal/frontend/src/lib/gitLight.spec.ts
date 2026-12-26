@@ -90,7 +90,8 @@ describe('脏载荷消毒（拿值判形状，不 as 一把梭）', () => {
 
 describe('显示口径：⚪ 不得显绿', () => {
   it('没数据（未请求 / 脏载荷 / 请求失败）⇒ grey + unknown，不是绿', () => {
-    expect(gitLightDisplay(null)).toEqual({ state: 'grey', reasonKey: 'gitLight.reason.unknown', needsAction: false });
+    // 没有 payload ⇒ `noData`（不是 `unknown`：`unknown` 现在是后端真实会发的 reason = 推送判不了）。
+    expect(gitLightDisplay(null)).toEqual({ state: 'grey', reasonKey: 'gitLight.reason.noData', needsAction: false });
   });
 
   it.each([
@@ -120,17 +121,23 @@ describe('显示口径：⚪ 不得显绿', () => {
     expect(gitLightDisplay(payloadOf({ light: 'magenta' })).state).toBe('grey');
   });
 
-  it('reason 不在表上 ⇒ 走 reason.unknown 文案，不拼出没这个键的 i18n key', () => {
-    expect(gitLightReasonKey('made_up_reason')).toBe('gitLight.reason.unknown');
+  it('reason 不在表上 ⇒ 走 reason.unrecognized 文案，不拼出没这个键的 i18n key', () => {
+    expect(gitLightReasonKey('made_up_reason')).toBe('gitLight.reason.unrecognized');
     expect(gitLightReasonKey('never_fetched')).toBe('gitLight.reason.never_fetched');
     const d = gitLightDisplay(payloadOf({ light: 'yellow', reason: 'made_up_reason' }));
-    expect(d.reasonKey).toBe('gitLight.reason.unknown');
+    expect(d.reasonKey).toBe('gitLight.reason.unrecognized');
   });
 
   it('**reason 不在表上 ⇒ 落灰**（不猜颜色：#1277 评审，`light:green` + 未知 reason 不许显绿）', () => {
     const d = gitLightDisplay(payloadOf({ light: 'green', reason: 'made_up_reason' }));
     expect(d.state).toBe('grey');
     expect(d.needsAction).toBe(false);
+    expect(d.reasonKey).toBe('gitLight.reason.unrecognized');
+  });
+
+  it('后端真实 reason=unknown（推送判不了）⇒ 走 unknown 文案，**不是** unrecognized（#1277 e2e 实测的自相矛盾）', () => {
+    const d = gitLightDisplay(payloadOf({ light: 'yellow', reason: 'unknown' }));
+    expect(d.state).toBe('yellow');
     expect(d.reasonKey).toBe('gitLight.reason.unknown');
   });
 
