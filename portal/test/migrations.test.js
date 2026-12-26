@@ -3053,8 +3053,10 @@ test('迁移 0072-login-charset：DO 预检 + ADD CONSTRAINT users_login_charset
   // ② 约束名与字符集正则逐字钉
   assert.match(sql, /ALTER TABLE users DROP CONSTRAINT IF EXISTS users_login_charset_ck/i, '幂等：先 DROP IF EXISTS');
   assert.match(sql, /ADD CONSTRAINT users_login_charset_ck/, '约束名逐字钉');
-  assert.match(sql, /CHECK \(login ~ '\^\[A-Za-z0-9\]\[A-Za-z0-9\._@\+-\]\*\$'\)/,
-    'CHECK 的字符集 = ASCII 字母/数字 + . _ - @ +，且首字符字母或数字');
+  assert.match(sql, /CHECK \(\(login COLLATE "C"\) ~ '\^\[A-Za-z0-9\]\[A-Za-z0-9\._@\+-\]\*\$'\)/,
+    'CHECK 的字符集 = ASCII 字母/数字 + . _ - @ +，且首字符字母或数字；COLLATE "C" 固定（范围类受 locale 影响）');
+  assert.match(sql, /WHERE \(login COLLATE "C"\) !~ '\^\[A-Za-z0-9\]\[A-Za-z0-9\._@\+-\]\*\$'/,
+    'DO 预检用同一个 COLLATE "C" 正则（与 CHECK 逐字同口径，否则预检与约束会各判一套）');
   // ③ 应用侧同一口径：admin.js 导出的 LOGIN_CHARSET_RE 必须与迁移里的正则逐字相同
   const admin = await import('../src/admin.js');
   assert.equal(admin.LOGIN_CHARSET_RE.source, '^[A-Za-z0-9][A-Za-z0-9._@+-]*$',

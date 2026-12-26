@@ -15,6 +15,9 @@
 --
 -- fail closed：存量若已有不合规的 login，DO 预检直接 RAISE 中止并点名，绝不静默改名/删号。
 --
+-- 排序规则固定 `COLLATE "C"`：PG 的 `[A-Za-z]` 范围按 collation 解释（文档明写 bracket expression 受排序规则影响），
+--   不固定的话「是不是只收 ASCII」取决于库的 locale；`COLLATE "C"` 让它跨 locale 确定（与 JS 正则逐字等价）。
+--
 -- 幂等：预检 + `DROP CONSTRAINT IF EXISTS` + `ADD CONSTRAINT`；事务边界归 migrate.js runner，
 --   故本文件不写 BEGIN/COMMIT。baseline `docs/data/schema.sql` 已冻结、不回写。
 DO $$
@@ -23,7 +26,7 @@ DECLARE
 BEGIN
   SELECT string_agg(login, ', ' ORDER BY login) INTO bad
     FROM users
-   WHERE login !~ '^[A-Za-z0-9][A-Za-z0-9._@+-]*$';
+   WHERE (login COLLATE "C") !~ '^[A-Za-z0-9][A-Za-z0-9._@+-]*$';
   IF bad IS NOT NULL THEN
     RAISE EXCEPTION '0072 中止：login 含非法字符（只允许 ASCII 字母/数字与 . _ - @ +，且必须以字母或数字开头）：% —— 需人工改名后重跑', bad;
   END IF;
@@ -31,4 +34,4 @@ END $$;
 
 ALTER TABLE users DROP CONSTRAINT IF EXISTS users_login_charset_ck;
 ALTER TABLE users ADD CONSTRAINT users_login_charset_ck
-  CHECK (login ~ '^[A-Za-z0-9][A-Za-z0-9._@+-]*$');
+  CHECK ((login COLLATE "C") ~ '^[A-Za-z0-9][A-Za-z0-9._@+-]*$');

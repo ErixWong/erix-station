@@ -256,7 +256,8 @@ async function bootstrapAdmin(values) {
     process.exit(2);
   }
   // issue #1295：字符集与 `admin.createUser` / 迁移 0072 同一口径（DB 的 CHECK 是兵）。
-  if (!LOGIN_CHARSET_RE.test(String(login).trim())) {
+  // 校验**原始值**（不 trim）：写入/查重用的都是原值，trim 后校验会让 `"alice "` 落到 DB 的 CHECK 上。
+  if (!LOGIN_CHARSET_RE.test(String(login))) {
     // eslint-disable-next-line no-console
     console.error(LOGIN_CHARSET_MESSAGE_ZH);
     process.exit(2);
@@ -351,7 +352,9 @@ export async function bootstrapAdminAccount(pool, {
     throw new BootstrapError('login_required', '--login is required', 2);
   }
   // issue #1295：字符集与 `admin.createUser` / 迁移 0072 同一口径（DB 的 CHECK 是兵）。
-  if (!LOGIN_CHARSET_RE.test(login.trim())) {
+  // 校验**原始值**（不 trim）：下面查重与 INSERT 用的都是原值，trim 后校验会让 `"alice "`
+  // 过了应用校验再被 DB 的 CHECK 拒（那会变成未预期的 500 形状，而不是 login_invalid）。
+  if (!LOGIN_CHARSET_RE.test(String(login))) {
     throw new BootstrapError('login_invalid', LOGIN_CHARSET_MESSAGE_ZH, 2);
   }
   return withCliTransaction(pool, async (client) => {
@@ -395,7 +398,8 @@ async function createUser(values) {
     process.exit(2);
   }
   // issue #1295：字符集与 `admin.createUser` / 迁移 0072 同一口径（DB 的 CHECK 是兵）。
-  if (!LOGIN_CHARSET_RE.test(String(login).trim())) {
+  // 校验**原始值**（不 trim）：写入/查重用的都是原值，trim 后校验会让 `"alice "` 落到 DB 的 CHECK 上。
+  if (!LOGIN_CHARSET_RE.test(String(login))) {
     // eslint-disable-next-line no-console
     console.error(LOGIN_CHARSET_MESSAGE_ZH);
     process.exit(2);
