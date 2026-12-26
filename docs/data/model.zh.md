@@ -33,6 +33,7 @@ DDL 全局约定（schema.sql 头部亦有注）：
 | 邮件通道配置 | `mail_settings`（migration 0026，单行） | issue #449（SMTP 参数存 DB，管理台维护） |
 | 容器与项目 | `containers` / `projects` | 规格 §4 / §7.2 |
 | 会话与对话 | `chat_sessions` / `runs` / `messages` / `queued_inputs`（migration 0024） / `session_coach`（migration 0051） | 规格 §9.1 / issue #370 / issue #974（教练状态独立可选表） |
+| 收工灯（git light） | `git_light_snapshots`（迁移 `0071`） | issue #1274、决策 D9 方案 B（存的是灯的**事实**，在容器内量；portal.md §9.12b） |
 | 写操作幂等 | `idempotency_keys` | portal.md §1.4（本轮实现；**仅**由增量迁移 0001 提供，baseline 不含本表） |
 | 端口分配与路由 | `port_allocations` / `route_outbox` / `route_revisions` | 规格 §8 / topology.md §5/§8 |
 | 引擎持久化 | `transcript_rounds` / `transcript_recovery_rows` / `run_events`（~~快照表~~ 已随 #640 由迁移 `0041` 撤） | 规格 §9.2/§9.3 |
@@ -1188,6 +1189,29 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 | `mcp_server_headers` | 每次上游交互注入的 HTTP 请求头（取代 `mcp_server_credentials`：issue #1250，迁移 `0068`）：主键 `(server_id, key)` 按**原样大小写**的 `key`（HTTP 头名——人可读、可编辑，没有不透明槽 id），另有唯一索引 `mcp_server_headers_server_lower_key (server_id, lower(key))`，故 `Authorization` 与 `authorization` 不能并存、同一个头也不可能被注入两次；`value_plain` **`NOT NULL`**（请求头恒有值——旧的「声明了但未设置」态没了）；`sensitive` `boolean NOT NULL DEFAULT false`（勾选 = 值是秘密：API 永不回显、只写，上游回显时脱敏；未勾 = 值明文回显、不脱敏）；`updated_at` / `updated_by`；`server_id` `ON DELETE CASCADE` |
 | `mcp_role_grants` | 角色 ↔ 服务器授权：主键 `(server_id, role_id)`，`tools text[]`（NULL = 全部工具）；两侧均 `ON DELETE CASCADE` |
 | `mcp_call_logs` | 调用历史（完整原始 request/response 文本，仅管理员可见）：`kind` CHECK `IN ('call', 'tools_list', 'test')`、`outcome` CHECK `IN ('ok', 'error')`、`tool`、`error_code`、`duration_ms`、`request` / `response`、`bytes`、`created_at`；`server_id` **无 FK**（历史快照）。索引：`mcp_call_logs_server_ts_idx (server_id, created_at DESC)` 与 `mcp_call_logs_created_idx (created_at)` |
+
+---
+
+### 1.53 `git_light_snapshots` —— 收工灯的易失事实（issue #1274，迁移 `0071`）
+
+> **来源：增量迁移 [`deploy/migrations/0071-git-light-snapshots.sql`](../../deploy/migrations/0071-git-light-snapshots.sql) —— 唯一来源。**
+> 冻结基线 `docs/data/schema.sql` **不含本表**。
+
+**用途**：一行 = 一个（`FDE`，目录）在 D9「收工灯」上的**当下事实**，由**FDE 容器内的低权限扫描器**量出来。决策 D9 摘掉了旧形状（portal 宿主以 **uid 0** spawn `git status`，而 git 会执行**用户自己仓库**的 `.git/config` 里的 `core.fsmonitor` ⇒ 用户可控代码在宿主以 root 执行）；方案 B 改成在容器内量、经 L3 上报事实。**按契约是易失状态**：新一盖过旧一，丢掉的那一份下一轮自然被取代——所以本表旁边**没有** `report_id` 台账、**没有**重试队列（评审口径），而同一次评审**保留的 CAS 就在这里**（`version`）。
+
+**列定义**：
+
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| `fde_id` | `uuid` | `NOT NULL REFERENCES users (id) ON DELETE CASCADE`，是 `PRIMARY KEY (fde_id, cwd)` 的一半 | **`fde_id` 就是 `users.id`**——本仓既有约定（`port_allocations.fde_id` / `fde_networks`）。值只从容器 token 推导，绝不取 body 里的自称。`ON DELETE CASCADE` 的理由：没人的灯再没有读者，留着只会变成「行还活着而人已没了、界面上又看不见」这种没人盘的状态 |
+| `cwd` | `text` | `NOT NULL`，主键另一半 | 这盏灯量的是哪个目录，形态 `~/projects/<name>`——与 `chat_sessions.cwd` 同形状、同一校验（`sessions.js#validateSessionCwd`）。**存相对形式而不是宿主绝对路径**：把宿主目录布局泄进数据，正是 #890 三层各存一份 cwd 的来源 |
+| `version` | `bigint` | `NOT NULL` | **CAS 计数器，不是幂等台账。**上报的 `base_version` 不等于库里那一版，就落不到 `WHERE git_light_snapshots.version = EXCLUDED.version - 1` ⇒ `409 version_conflict` + `details.current_version`。它买到的是「该红的灯绿了」这个症状变成**可观测**而不是静默错乱（乱序到达从静默变报错） |
+| `facts` | `jsonb` | `NOT NULL CHECK (jsonb_typeof(facts) = 'object')` | **只装事实，不装颜色**——颜色是读侧从事实 + 用户旋钮推导的结果，存进库就是第二份真相。值域（`repos` ≤ 20、`check_state ∈ ok\|busy\|unreadable\|unchecked_partial\|git_unavailable`、`push_state ∈ synced\|unpushed_or_diverged\|unknown` 等）在**写侧**白名单，分层故意跟 0036/0046/0048 一致：枚举一旦写进 DB CHECK，「库里脏值 ⇒ 读侧回落」这条判据在真机上永远走不到。用 `jsonb` 而不是拆子表：**CAS 必须是单语句**才没有中间态 |
+| `received_at` | `timestamptz` | `NOT NULL` | 由**服务端**写（`statement_timestamp()`），不接受客户端值：「这盏灯多久没更新了」必须可信，而扫描端时钟整体偏一天就永远不会显得过期 |
+
+**值域 / 状态机**：没有状态机——这一行没有生命周期，只有同一个 `(fde_id, cwd)` 被更的一份覆盖。删掉它就是「灯灭 / 没判」态（`GET /api/git-light` 返 ⚪ `snapshot_unavailable`），所以**回滚零数据损失**：`DROP TABLE IF EXISTS git_light_snapshots;` 只是把灯退回「没判」，而这正是 D9 硬口径唯一允许的状态（证据不足时不得做出承诺）。
+
+**谁写谁读**：写 = `PUT /api/internal/git-light`（`portal/src/internal.js#putGitLightSnapshot`，portal.md §9.12b / runner-integration.md §4.2 U14）——单语句、不拿租约（**不要求 `X-Claim-Token`**：快照属于「这个 FDE + 这个目录」而不是某个 run）。读 = D9 的读侧（issue #1276，`GET /api/git-light`）；在它接上本表之前照旧恒返 ⚪ `snapshot_unavailable`。
 
 ---
 

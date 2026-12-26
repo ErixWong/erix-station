@@ -33,6 +33,7 @@ Table group overview (writer / reader see each table's entry; the "no mixing" bo
 | Mail channel config | `mail_settings` (migration 0026, single row) | issue #449 (SMTP parameters stored in the DB, maintained via the admin console) |
 | Containers and projects | `containers` / `projects` | Spec §4 / §7.2 |
 | Sessions and conversations | `chat_sessions` / `runs` / `messages` / `queued_inputs` (migration 0024) / `session_coach` (migration 0051) | Spec §9.1 / issue #370 / issue #974 (coach state in a separate optional table) |
+| End-of-day light (git light) | `git_light_snapshots` (migration `0071`) | issue #1274, decision D9 plan B (the light's **facts**, measured inside the container; portal.md §9.12b) |
 | Write idempotency | `idempotency_keys` | portal.md §1.4 (implemented this round; provided **only** by incremental migration 0001, the baseline does not include this table) |
 | Port allocation and routing | `port_allocations` / `route_outbox` / `route_revisions` | Spec §8 / topology.md §5/§8 |
 | Engine persistence | `transcript_rounds` / `transcript_recovery_rows` / `run_events` (~~snapshot table~~ retired via #640 by migration `0041`) | Spec §9.2/§9.3 |
@@ -1192,6 +1193,29 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 | `mcp_server_headers` | HTTP request headers injected on every upstream interaction (replaces `mcp_server_credentials`: issue #1250, migration `0068`): primary key `(server_id, key)` on the **as-entered** `key` (the HTTP header name — human-readable and editable, there is no opaque slot id), plus a unique index `mcp_server_headers_server_lower_key (server_id, lower(key))` so `Authorization` and `authorization` cannot coexist and the same header is never injected twice; `value_plain` **`NOT NULL`** (a header always carries a value — the old "declared but unset" state is gone); `sensitive` `boolean NOT NULL DEFAULT false` (checked = the value is a secret: never echoed by the API, write-only, redacted when the upstream echoes it back; unchecked = the value is returned in plaintext and not redacted); `updated_at` / `updated_by`; `server_id` `ON DELETE CASCADE` |
 | `mcp_role_grants` | role ↔ server grants: primary key `(server_id, role_id)`, `tools text[]` (NULL = all tools); both sides `ON DELETE CASCADE` |
 | `mcp_call_logs` | Call history (raw request/response text, admin-visible only): `kind` CHECK `IN ('call', 'tools_list', 'test')`, `outcome` CHECK `IN ('ok', 'error')`, `tool`, `error_code`, `duration_ms`, `request` / `response`, `bytes`, `created_at`; `server_id` has **no FK** (historical snapshot). Indexes: `mcp_call_logs_server_ts_idx (server_id, created_at DESC)` and `mcp_call_logs_created_idx (created_at)` |
+
+---
+
+### 1.53 `git_light_snapshots` — the end-of-day light's volatile facts (issue #1274, migration `0071`)
+
+> **Source: the incremental migration [`deploy/migrations/0071-git-light-snapshots.sql`](../../deploy/migrations/0071-git-light-snapshots.sql) — the only source.**
+> the baseline `docs/data/schema.sql` is frozen and **does not contain this table**.
+
+**Purpose**: one row = the **current facts** of one (`FDE`, directory) for the D9 "end-of-day light", measured by a **low-privilege scanner inside the FDE container**. Decision D9 removed the old shape (the portal host spawned `git status` as **uid 0**, and git runs `core.fsmonitor` from the *user's* `.git/config` ⇒ user-controlled code as root); plan B measures inside the container and reports the facts over L3. **Volatile state by contract**: the newest report overwrites the previous one and a dropped report is simply replaced next round — that is why there is **no** `report_id` ledger and **no** retry queue beside this table (review decision), while the **CAS the same review kept *is* here** (`version`).
+
+**Column definitions**:
+
+| Column | Type | Constraint | Notes |
+|---|---|---|---|
+| `fde_id` | `uuid` | `NOT NULL REFERENCES users (id) ON DELETE CASCADE`, part of `PRIMARY KEY (fde_id, cwd)` | **`fde_id` *is* `users.id`** — the station's existing convention (`port_allocations.fde_id`, `fde_networks`). The value is derived from the container token, never from the request body. `ON DELETE CASCADE` because a light nobody can read is garbage, and keeping it would leave the row surviving the user while the UI hides it — the state nobody audits |
+| `cwd` | `text` | `NOT NULL`, part of the PK | the directory the light is about, `~/projects/<name>` — same shape and same validator as `chat_sessions.cwd` (`sessions.js#validateSessionCwd`). **Relative, not host-absolute**: writing the host layout into the data is what produced #890's three-way disagreement |
+| `version` | `bigint` | `NOT NULL` | **a CAS counter, not an idempotency ledger.** A report whose `base_version` is not the stored `version` matches `WHERE git_light_snapshots.version = EXCLUDED.version - 1` on nothing ⇒ `409 version_conflict` + `details.current_version`. The symptom it buys is "the light that should be red went green" — out-of-order arrival becomes observable instead of silent |
+| `facts` | `jsonb` | `NOT NULL CHECK (jsonb_typeof(facts) = 'object')` | **facts only, never a colour** — colour is derived by the reader from facts plus the user's knob, and storing it would put a second source of truth in the DB. The value domain (`repos` ≤ 20, `check_state ∈ ok\|busy\|unreadable\|unchecked_partial\|git_unavailable`, `push_state ∈ synced\|unpushed_or_diverged\|unknown`, …) is whitelisted by the **write** side, deliberately the same layering as 0036/0046/0048: with the enums in a DB CHECK, "a dirty value in the DB ⇒ the reader falls back" is a branch no real machine can ever reach. `jsonb` rather than child tables because **the CAS must be a single statement** to have no intermediate state |
+| `received_at` | `timestamptz` | `NOT NULL` | written by the **server** (`statement_timestamp()`), never by the client: "how long since this light refreshed" has to be trustworthy, and a scanner whose clock is off wholesale would otherwise never look stale |
+
+**Value domain / state machine**: no state machine — the row has no lifecycle, only a newer overwrite of the same `(fde_id, cwd)`. Deleting it is the "light is off / never judged" state (`GET /api/git-light` answers ⚪ `snapshot_unavailable`), so **the rollback loses no data**: `DROP TABLE IF EXISTS git_light_snapshots;` returns the light to "not judged", which is the one thing D9's hard rule allows (never promise on insufficient evidence).
+
+**Who writes, who reads**: write = `PUT /api/internal/git-light` (`portal/src/internal.js#putGitLightSnapshot`, portal.md §9.12b / runner-integration.md §4.2 U14) — one statement, no lease (`X-Claim-Token` is not required: a snapshot belongs to this FDE + directory, not to a run). Read = the D9 read side (issue #1276, `GET /api/git-light`), which keeps answering ⚪ `snapshot_unavailable` until it is pointed at this table.
 
 ---
 
