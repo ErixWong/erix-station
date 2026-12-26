@@ -54,6 +54,8 @@ function mk(overrides = {}) {
     maxConcurrent: overrides.maxConcurrent,
     parentSignal: overrides.parentSignal,
     submitRunRequest,
+    // issue #1303 T9：可选注入取消口子（不传 ⇒ 不接线，库对外来 runId 仍答 not_owned）。
+    ...(overrides.submitCancelRequest ? { submitCancelRequest: overrides.submitCancelRequest } : {}),
     clock: overrides.clock ?? (() => Date.now()),
     logger: (lvl, msg, fields) => logs.push({ lvl, msg, ...fields }),
   });
@@ -197,9 +199,14 @@ test('#1302 T7.2 工具描述也带同一份提示（resume 时「要不要重�
   assert.ok(del.definition.description.includes(INTERRUPTED_CHILD_HINT),
     '描述里必须有提示：引擎合成的 interrupted 正文是上游硬编码的，本站只能在这里补');
   assert.match(del.definition.description, /git status/);
-  // 不得因为追加提示而破掉 #1299 的两项收口（background 参数与旧描述里那句）
-  assert.ok(!('background' in (del.definition.inputSchema.properties ?? {})));
-  assert.ok(!del.definition.description.includes('run (optionally in background)'));
+  // issue #1303 T9：后台已接通 ⇒ 描述里仍带 `run (optionally in background)`、inputSchema 仍暴露 `background`。
+  // （撤掉实现——把 background 删回 #1299 的样子——这里就该红。）
+  assert.ok(del.definition.description.includes('run (optionally in background)'),
+    'T9 恢复了后台选项，描述里的 background 那句不得再被删');
+  assert.ok('background' in (del.definition.inputSchema.properties ?? {}),
+    'T9 恢复了 `background` 参数，模型才能请求后台子');
+  assert.ok(withInterruptedChildHint(del.definition.description) === del.definition.description,
+    '描述已经过 withInterruptedChildHint（幂等：再套一次不变）');
 });
 
 test('#1302 T7.2 提示幂等：重建定义不得在模型上下文里累第二遍', () => {
@@ -243,17 +250,16 @@ test('R8 名册：delegate action=run 正常收尾 ⇒ 名册该子行 state=com
   assert.equal(row.parentRunId, PARENT);
 });
 
-test('R9 #1299 入参拒绝：background=true / model 非空 ⇒ 工具错误且不调 submitRunRequest', async () => {
+test('R9 入参收口（T9 后仅剩 model）：model 非空⇒拒且不调 submitRunRequest；background 已放行', async () => {
   const { del, calls } = mk();
-  const bg = await del.execute({ task: 'x', runId: 'sub-bg', background: true }, {});
-  assert.equal(bg.ok, false);
-  assert.equal(bg.reason, 'background_not_supported');
-  const mdl = await del.execute({ task: 'x', runId: 'sub-mdl', model: 'gpt' }, {});
+  // model 非空仍在**调 executeTool 之前**响亮拒绝（runChild 没有 model 字段，静默忽略不可接受）。
+  const mdl = await del.execute({ action: 'run', task: 'x', background: true, model: 'gpt' }, {});
   assert.equal(mdl.ok, false);
   assert.equal(mdl.reason, 'child_model_not_supported');
-  assert.equal(calls.length, 0, '两种拒绝都在调 submitRunRequest 之前');
-  // 模型可见定义不再暴露 background
-  assert.ok(!('background' in (del.definition.inputSchema.properties ?? {})), 'definition 不应再暴露 background');
+  assert.equal(calls.length, 0, 'model 拒绝发生在 submitRunRequest 之前');
+  // issue #1303 T9：`background` 不再是站内拒绝项——定义仍暴露它，且 execute 不再返 background_not_supported。
+  assert.ok('background' in (del.definition.inputSchema.properties ?? {}), 'definition 仍暴露 background');
+  assert.ok(!del.definition.description.includes('当前不支持：后台'), '描述不应再带旧的“后台不支持”文案');
 });
 
 // ---------------------------------------------------------------------------
@@ -364,4 +370,66 @@ test('R18 config：isDelegateEnabled 默认开、显式非 1 关；parseDelegate
   assert.deepEqual(parseDelegateMax('999'), { value: 8, clamped: true });
   assert.equal(parseDelegateChildTimeoutMs('30000').value, 30000);
   assert.equal(parseDelegateChildTimeoutMs('1').clamped, true);
+});
+
+// ---------------------------------------------------------------------------
+// issue #1303 T9：脱离式后台子（erix-agent 0.40.1 四端口）
+// ---------------------------------------------------------------------------
+test('T9-DETACHED background:true ⇒ execute 立刻返回 detached ack、submitRunRequest 带 background、名册停在 running', async () => {
+  const { del, calls, delegationDir } = mk({ handler: async () => ({ text: '终稿', termination: 'end_turn' }) });
+  const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
+  const out = await del.execute({ action: 'run', task: '后台干一件事', cwd: os.tmpdir(), background: true }, ctx);
+  // 库在 detachedBackground 下**不等** runChild 的返回，直接给 detached ack。
+  assert.equal(out.ok, true);
+  assert.equal(out.background, true, '回包标 background');
+  assert.equal(out.detached, true, '回包标 detached（0.40.1 新形状）');
+  assert.equal(out.state, 'running', '名册/回包 state=running');
+  assert.ok(typeof out.runId === 'string' && out.runId.startsWith('sub-'), '返回子 runId');
+  // submitRunRequest 被调、带了 background:true（⇒ agentd 会立即回 ack）。
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].background, true, 'runChild 把 background 透传给 submitRunRequest');
+  assert.equal(calls[0].childRunId, out.runId);
+  // 名册该子行停在 running（detached 不挂终态；终态等 agentd recordChildTerminal）。
+  const files = fs.readdirSync(path.join(delegationDir, 'roster', PARENT));
+  const row = JSON.parse(fs.readFileSync(path.join(delegationDir, 'roster', PARENT, files[0]), 'utf8'));
+  assert.equal(row.state, 'running', 'detached 后台子的名册不写终态（running 留给宿主）');
+});
+
+test('T9-ISALIVE isRunAlive：未派发=false、后台派发后=true、派发报错后=false（不探 pid）', async () => {
+  const { del } = mk({ handler: async (req) => ({ __childRunId: req.childRunId }) });
+  const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
+  assert.equal(del.isRunAlive({ runId: 'sub-never' }), false, '没派发的 runId 不算活');
+  const out = await del.execute({ action: 'run', task: 'x', cwd: os.tmpdir(), background: true }, ctx);
+  assert.equal(del.isRunAlive({ runId: out.runId }), true, '后台子派发后 isRunAlive 应为真（本进程已派发生）');
+  // 派发即报错 ⇒ 从存活集出集。
+  const { del: del2 } = mk({ handler: async () => { throw Object.assign(new Error('ipc closed'), { code: 'ipc_closed' }); } });
+  await del2.runChild({ runId: 'sub-boom', task: 'x', background: true });
+  assert.equal(del2.isRunAlive({ runId: 'sub-boom' }), false, '后台子派发就报错 ⇒ 不再谎报“活”');
+});
+
+test('T9-CANCEL 不在 owned 的 runId 的 cancel ⇒ 转交 submitCancelRequest；成功展开、拒绝⇒cancel_failed、未接线⇒not_owned', async () => {
+  // 成功：agentd 回了 aborted。
+  const cancelCalls = [];
+  const okDel = mk({ submitCancelRequest: async ({ childRunId }) => { cancelCalls.push(childRunId); return { ok: true, aborted: true }; } }).del;
+  const ok = await okDel.execute({ action: 'cancel', runId: 'sub-c1' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(ok.ok, true, 'cancelChild 成功 ⇒ ok:true');
+  assert.equal(ok.aborted, true);
+  assert.equal(ok.runId, 'sub-c1');
+  assert.deepEqual(cancelCalls, ['sub-c1'], '转交了正确的 childRunId');
+  // 拒绝：submitCancelRequest 抛错 ⇒ 库归一 cancel_failed（不许谎称取消成功）。
+  const badDel = mk({ submitCancelRequest: async () => { throw new Error('agentd said no'); } }).del;
+  const bad = await badDel.execute({ action: 'cancel', runId: 'sub-c2' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(bad.ok, false);
+  assert.equal(bad.reason, 'cancel_failed', '抛错归一成 cancel_failed');
+  assert.match(bad.error, /agentd said no/);
+  // 未接线（没给 submitCancelRequest）⇒ 旧的 not_owned（逐字保持）。
+  const unWired = mk().del;
+  const no = await unWired.execute({ action: 'cancel', runId: 'sub-c3' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(no.ok, false);
+  assert.equal(no.reason, 'not_owned', '没给取消口子时仍答 not_owned');
+});
+
+test('T9-WIRING worker.js：submitRunRequest 带 background/max_concurrent、submitCancelRequest 落 ipcRequest', () => {
+  assert.match(WORKER_SRC, /submitRunRequest:[\s\S]*background[\s\S]*max_concurrent/, 'worker 把 background + max_concurrent 发给 agentd');
+  assert.match(WORKER_SRC, /submitCancelRequest:[\s\S]*ipcRequest\(\s*MSG\.SUBAGENT_CANCEL_REQUEST/, 'worker 取消口子落到 ipcRequest(SUBAGENT_CANCEL_REQUEST)');
 });

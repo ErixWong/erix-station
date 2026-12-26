@@ -234,6 +234,9 @@ export function createStationDelegation(o = {}) {
     maxConcurrent = DEFAULT_MAX_CONCURRENT,
     parentSignal, logger = () => {},
     submitRunRequest,
+    // issue #1303 T9：取消一个不在本进程 owned 的（脱离式）后台子的宿主口子（worker 侧接 IPC）。
+    // 不传 ⇒ `cancelChild` 不接线 ⇒ 库对外来 runId 仍答 `not_owned`（与旧行为逐字一致）。
+    submitCancelRequest,
     clock = () => Date.now(),
   } = o;
 
@@ -259,6 +262,27 @@ export function createStationDelegation(o = {}) {
 
   /** 子的实际工作目录：没给就用父的（真实越界校验在 agentd 侧 realpath 包含，item 6）。 */
   const cwdFor = (requested) => path.resolve(requested ?? parentCwd ?? process.cwd());
+
+  /**
+   * issue #1303 T9：本进程已派发且未见到终态的**脱离式后台子** runId 集合。
+   * 为什么要自己记：erix-agent 0.40.1 的 `isRunAlive` 是**同步**谓词（roster.reconcile / capacity
+   * 里 `answer = isRunAlive(...)`，不 await），而 worker↔agentd 只有异步 IPC——同步 IPC 会阻塞整个
+   * 事件循环，不可取。本进程派发过的后台子就是它的可达面：`runChild` 派发时同步入集（agentd 已
+   * 起子并在跑），派发报错时出集。不探任何 pid（尤其不探已退出的父进程 pid）。
+   * 前台子在库的 `owned` 表里（reconcile 先排 owned），不进这个集。
+   */
+  const detachedLive = new Set();
+
+  /** 透传给 `createDelegateTool` 的同步存活谓词（0.40.1）：后台子在本进程派发生过 ⇒ 活着。 */
+  const isRunAlive = ({ runId }) => detachedLive.has(runId);
+
+  /**
+   * 透传给 `createDelegateTool` 的取消口子（0.40.1）：不在本进程 owned 的 runId 的 cancel 转交这里。
+   * 没接 `submitCancelRequest` ⇒ 不接线（保持旧的 `not_owned`）。抛错 ⇒ 库归一成 `cancel_failed`。
+   */
+  const cancelChild = typeof submitCancelRequest === 'function'
+    ? async ({ runId }) => submitCancelRequest({ childRunId: runId })
+    : undefined;
 
   /**
    * issue #1301：子的 token **不再并进父**（子在 portal 有自己的 runs 行，自己的 U2 记账）。
@@ -289,6 +313,10 @@ export function createStationDelegation(o = {}) {
     const signal = combineSignals([request.signal, parentSignal, timeoutSignal]);
     const parentAborted = () => request.signal?.aborted === true || parentSignal?.aborted === true;
     const startedAt = clock();
+    // issue #1303 T9：脱离式后台子——**同步**入集（在 await 之前），让 `isRunAlive` 在派发瞬间就答「活」
+    // （reconcile/acquire 可能在这条 await 期间被新的 delegate 触发）。派发报错则在 catch 里出集。
+    const isBackground = request.background === true;
+    if (isBackground) detachedLive.add(childRunId);
 
     logger('info', 'delegate child dispatched (remote worker)', { childRunId, budgetMs });
     try {
@@ -298,6 +326,8 @@ export function createStationDelegation(o = {}) {
         cwd: childCwd,
         deadlineMs: budgetMs,
         signal,
+        // issue #1303 T9：后台 ⇒ worker 侧把 `background:true` 带上，agentd 会**立即**回 detached ack（不等终态）。
+        ...(isBackground ? { background: true } : {}),
       });
       // res = 子 worker 的终态结果（agentd 在收到子 `RUN_FINISHED` 时回包）：{ text, termination, usage, rounds }。
       const rawReason = terminationReasonOf(res?.termination);
@@ -323,6 +353,9 @@ export function createStationDelegation(o = {}) {
         rounds: res?.rounds,
       };
     } catch (err) {
+      // issue #1303 T9：后台子派发就报错 ⇒ 它根本没在 agentd 跑起来 ⇒ 从存活集出集（isRunAlive 不再谎报「活」）。
+      // 前台路径不碰这个集，逐字不变。
+      if (isBackground) detachedLive.delete(childRunId);
       // item 4/8：IPC 请求被中止 / 有界超时 ⇒ 归一成子的结局（aborted / timeout / failed），绝不上抛。
       // 父取消优先：父 signal aborted ⇒ 'aborted'；否则 abort 类（aborted/ipc_timeout）⇒ 'timeout'。
       const abortedByParent = parentAborted();
@@ -356,23 +389,24 @@ export function createStationDelegation(o = {}) {
     isProcessAlive,
     clock,
     // P1 不投递：后台子 run 完成只记一行日志，父 run 自己 `action=result` 去取。
+    // （真正的后台唤醒由 portal outbox 负责，见 issue #1303 T10；本站不靠这个口子。）
     notifyParent: (text) => logger('warn', 'delegate child finished', { parentRunId, notification: text }),
+    // issue #1303 T9（erix-agent 0.40.1 脱离式后台子四端口）：
+    // · `detachedBackground`：`background:true` 时库**不挂终态、不进 owned**，立刻返回
+    //   `{ok:true,runId,state:"running",background:true,detached:true}`，租约留盘等 agentd 报终态时还；
+    // · `isRunAlive`：本进程同步自答后台子是否还活（不探已退出的父 pid）；
+    // · `cancelChild`：不在本进程 owned 的后台子 cancel 转交 worker 侧 IPC → agentd abort。
+    detachedBackground: true,
+    isRunAlive,
+    ...(cancelChild === undefined ? {} : { cancelChild }),
   });
 
-  // issue #1299：给模型的工具定义去掉 `background`（前台是站内唯一路径，后台投递链路未接）；
-  // 克隆后删属性，绝不改引擎对象。评审 261226-02：描述里的 "run (optionally in background)" 也要去掉。
+  // issue #1299 曾把模型定义里的 `background` 删掉（当时后台链路未接）；T9 把脱离式后台接通了
+  // ⇒ **保留** `background` 参数与描述里的原句（不删）；但仍要**克隆后改**、绝不改引擎对象。
+  // `withInterruptedChildHint` 仍追加被停子的核对提示（前台/后台都会遇到被停子）。其余收口（model）保留。
   const modelFacingDefinition = {
     ...tool.definitions[0],
-    description: withInterruptedChildHint(String(tool.definitions[0].description ?? '')
-      .replace('run (optionally in background)', 'run')),
-    inputSchema: {
-      ...tool.definitions[0].inputSchema,
-      properties: (() => {
-        const props = { ...tool.definitions[0].inputSchema.properties };
-        delete props.background;
-        return props;
-      })(),
-    },
+    description: withInterruptedChildHint(String(tool.definitions[0].description ?? '')),
   };
   /** #1299 站内 `delegate` 收口的工具错误返回（形状与引擎自己的 capacity_full/invalid_input 同族）。 */
   const childOptionRejected = (reason, error) => ({ ok: false, reason, error });
@@ -385,15 +419,15 @@ export function createStationDelegation(o = {}) {
     leaseDir,
     transcriptsDir,
     transcriptPathFor,
+    // issue #1303 T9：暴露内部谓词供单测直接驱动（非对外契约）：后台子派发后 isRunAlive 应为 true。
+    isRunAlive,
     /**
-     * 站内 `delegate` 的收口包装（#1299）。两种入参在**调 executeTool 之前**直接拒，不产生子 run 行：
-     * · `background===true`：后台子 run 的投递/唤醒链路未接通 ⇒ 一律拒。
+     * 站内 `delegate` 的收口包装（#1299）。
      * · `model` 非空：`runChild` 请求里没有 model 字段，传了会被静默忽略 ⇒ 响亮拒绝。
+     * · `background===true`：T9 已接通脱离式后台 ⇒ **不再拒**，透传给引擎工具
+     *   （`detachedBackground:true` 会立刻返回 detached ack，终态由 agentd `recordChildTerminal` 上报）。
      */
     execute: (input, context) => {
-      if (input?.background === true) {
-        return childOptionRejected('background_not_supported', 'delegate background=true 当前不支持：后台子 run 的投递链路尚未接通');
-      }
       if (typeof input?.model === 'string' && input.model !== '') {
         return childOptionRejected('child_model_not_supported', `delegate 暂不支持指定子模型（收到 model=${JSON.stringify(input.model)}）`);
       }
