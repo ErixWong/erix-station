@@ -226,12 +226,14 @@ RETURNING 1;      -- 空 ⇒ 409 coach_busy（有人正在判）
 | 最近 3 条**用户**轮 | `fetchUserTextTurns`（`portal/src/session-text.js:124`） | 各 500 字（按 §7.2 修正后已排除合成轮） |
 | 最后一条 assistant 正文 | `fetchRunAssistantText`（`:156`） | 4000 字 |
 | 最后 run 的 `termination.reason` / `ended_at` | `runs` | 原样 |
-| git 状态 | `getGitLight`（`portal/src/gitlight.js:377`） | light + 各仓库 dirty/untracked 计数 + `partial` 标记 |
+| git 状态 | `readGitLightSnapshot`（`portal/src/gitlight-snapshot.js`）→ `projectGitLightFacts`（`portal/src/gitlight.js`） | light + 各仓库 dirty/untracked 计数 + `partial` 标记；不可用的快照由教练折成 **`null`** |
 | 教练自己的历史 | `session_coach` | 今日已投 N 次 + 上次判定与建议（防判官每拍给同一句） |
 
-⚠ **`getGitLight` 会抛错，不会自己"降级成证据"**：它校验 `cwd`（非法 ⇒ `validation_failed`）、目录缺失 ⇒ `not_found`、
-缺 `userSpaceRoot`/`fdeName` ⇒ `internal`。**必须 try/catch 包住**，四种情形（`cwd` 为 null / 目录不在 / 无仓库 / 无 git 可执行）
-一律在证据包里写"无 git 证据"，并把 `gitlight` 的 `no_repo` / `covered_by_outer_repo` / `grey` / `partial` 原样透传给判官。
+⚠ **`null` 的折算在调用方（`portal/src/coach-loop.js#loadEvidence`），不在读侧函数里**：**无行**、快照**过期**（超 `GIT_LIGHT_FRESH_MS` 或未来时间戳）、
+或**容器不在**时，`readGitLightSnapshot` 返的是**灰色 DTO**（`snapshot_available: false`），且数据库出错时它**会抛**。`loadEvidence` 把 `snapshot_available === false`
+折成 **`null`**、把读库异常也吞成 `null`（记一条 warn），于是 **`null` 的意思是"无 git 证据"，绝不是"干净"**，读库失败也不会把整次判定打掉。
+确实有可用快照时，DTO 的 `grey` / `partial` 与逐仓库的 `no_repo` / `covered_by_outer_repo` 原样透传给判官，而灰色的 `stale` / `no_snapshot` / `container_unavailable`
+读作"证据不足"，不是已收工。
 **不许把"没查到"当成"干净"**。
 
 判官用的模型 = 该 FDE 的**活绑定**（`resolveTitleLlmProvider`，`portal/src/title-llm.js:89`；无绑定返回 `null`），不另配模型。

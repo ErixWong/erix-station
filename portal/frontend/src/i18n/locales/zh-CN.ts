@@ -2564,6 +2564,9 @@ export const zhCN = {
       unreadable: '有仓库读不动',
       git_unavailable: '服务端没有 git，判不了未提交与未跟踪',
       shell: '应用根目录只是外壳，真正的仓库在它里面',
+      container_unavailable: '采集 git 状态的容器当前不可用。',
+      no_snapshot: '还没有为这个应用采集到 git 快照。',
+      stale: '快照太旧或时间戳无效，这不是当前的结论。',
       unknown: '说不清（服务端给了不认识的状态）',
     },
     tip: {
@@ -2572,7 +2575,7 @@ export const zhCN = {
       truncatedRepos: '仓库太多，另有 {count} 个目录没检查。',
       gitUnavailable: '服务端没有 git，未提交与未跟踪判不了。',
       greenHonest: '绿只表示与你已知的远端一致；同事推过而你还没 fetch 到的东西，这里看不见。',
-      error: '本次检查失败（HTTP {status} / {code}），显示的是上一次结果。',
+      error: '本次检查失败（HTTP {status} / {code}），没有可显示的当前结果（不当作已收工）。',
       checkedAgo: '检查于 {ago} 前。',
     },
     row: {

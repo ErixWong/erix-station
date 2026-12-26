@@ -23,6 +23,7 @@ function payloadOf(over: Partial<GitLightPayload> = {}): GitLightPayload {
       no_commits: false, tracked_count: 0, untracked_count: 0, truncated: false, push_state: 'synced',
     }],
     counts: { red: 0, yellow: 0, grey: 0, green: 1 }, partial: false, git_available: true,
+    snapshot_available: true,
     truncated_repos: 0, checked_at: '2026-10-24T08:00:00.000Z', ...over,
   };
 }
@@ -140,11 +141,46 @@ describe('动作：只预填，不发送（平台零 git 写）', () => {
     expect(await see(payloadOf({ light: 'yellow', reason: 'no_remote' }))).toBe(true);
     expect(await see(payloadOf({ light: 'green' }))).toBe(false);
     expect(await see(payloadOf({ light: 'grey', reason: 'no_repo' }))).toBe(false);
+    // #1277：读侧灰门（stale / 无快照 / 容器不在）也是灰 ⇒ 不给「让 AI 收尾」；旧后端把 stale 洗成绿也强制灰。
+    expect(await see(payloadOf({ light: 'grey', reason: 'stale', partial: true, snapshot_available: false }))).toBe(false);
+    expect(await see(payloadOf({ light: 'grey', reason: 'no_snapshot', partial: true, snapshot_available: false }))).toBe(false);
+    expect(await see(payloadOf({ light: 'grey', reason: 'container_unavailable', partial: true, snapshot_available: false }))).toBe(false);
+    expect(await see(payloadOf({ light: 'green', reason: 'stale', snapshot_available: false }))).toBe(false);
     // 绿/灰没什么可收尾，但**万能兜底与重检不随状态消失**（用户任何时候都能问）
     const green = mountBadge({ payload: payloadOf({ light: 'green' }) });
     await green.get('[data-test="git-light-badge"]').trigger('click');
     expect(green.find('[data-test="git-light-ask"]').exists()).toBe(true);
     expect(green.find('[data-test="git-light-refresh"]').exists()).toBe(true);
+  });
+
+  it('灰（stale 读侧灰门）时「问 AI」仍在且预填不自动发送（只 emit prefill，组件不发请求）', async () => {
+    const fetchStub = vi.fn();
+    vi.stubGlobal('fetch', fetchStub);
+    const w = mountBadgeHost({ payload: payloadOf({ light: 'grey', reason: 'stale', partial: true, snapshot_available: false }), cwd: '~/projects/p1' });
+    await w.get('[data-test="git-light-badge"]').trigger('click');
+    expect(w.find('[data-test="git-light-finish"]').exists()).toBe(false);
+    expect(w.find('[data-test="git-light-ask"]').exists()).toBe(true);
+    expect(w.find('[data-test="git-light-refresh"]').exists()).toBe(true);
+    expect(w.get('[data-test="host-prefill-count"]').text()).toBe('0'); // 没点之前不自动预填
+    await w.get('[data-test="git-light-ask"]').trigger('click');
+    expect(w.get('[data-test="host-prefill-count"]').text()).toBe('1'); // 只 emit prefill，不自动发送
+    expect(fetchStub).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('展开面板逐仓库行**显示分支名**（用户裁定保留：仓库名与分支名，不保留的是文件级细节）', async () => {
+    const w = mountBadge({
+      payload: payloadOf({
+        light: 'red', reason: 'uncommitted',
+        repos: [
+          { rel: '', repo: 'p1', light: 'red', reason: 'uncommitted', shell: false, branch: 'feat-x', no_commits: false, tracked_count: 1, untracked_count: 0, truncated: false, push_state: 'unknown' },
+        ],
+      }),
+    });
+    await w.get('[data-test="git-light-badge"]').trigger('click');
+    const row = w.get('[data-test="git-light-row"]');
+    expect(row.text()).toContain('p1');       // 仓库名
+    expect(row.text()).toContain('feat-x');   // 分支名（用户裁定保留）
   });
 
   it('点「让 AI 收尾」⇒ emit prefill，文本点名脏仓库、不掺 undefined，**不发任何请求**', async () => {

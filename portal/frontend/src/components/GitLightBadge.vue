@@ -91,6 +91,7 @@ function rowReasonKey(reason: string): string {
     'uncommitted', 'untracked', 'no_commits', 'unpushed_or_diverged', 'no_remote', 'no_upstream',
     'never_fetched', 'detached', 'synced', 'no_repo', 'covered_by_outer_repo', 'empty',
     'unchecked_partial', 'unchecked_failed', 'busy', 'unreadable', 'git_unavailable', 'shell', 'unknown',
+    'container_unavailable', 'no_snapshot', 'stale',
   ];
   return known.includes(reason) ? reason : 'unknown';
 }

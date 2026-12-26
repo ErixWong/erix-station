@@ -45,6 +45,9 @@ const GIT_LIGHT_GREEN = {
   repos: [{ rel: '', repo: 'demo', light: 'green', reason: 'synced', shell: false, branch: 'main',
     no_commits: false, tracked_count: 0, untracked_count: 0, truncated: false, push_state: 'synced' }],
   counts: { red: 0, yellow: 0, grey: 0, green: 1 }, partial: false, git_available: true,
+  // #1277：`snapshot_available` 是 fail-closed 的（只有字面 true 才算可用）⇒ 夹具必须带上，
+  // 否则前端按「快照不可信」落灰，这条「已收工」的接线断言会红。
+  snapshot_available: true,
   truncated_repos: 0, checked_at: '2026-10-24T08:00:00.000Z',
 };
 

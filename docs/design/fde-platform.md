@@ -926,10 +926,7 @@ The complete process model, outbound protocol, store adapter and run lifecycle d
 - **The notification side comes first**: closing the product loop requires that the agent inside the container really does "commit as soon as it wraps up", and it cannot see the light ⇒ the requirement must first be written into the
   `~/AGENTS.md` that it reads, and the light (P0a/P0b) comes after. Get the order backwards and you get "the light sitting red/yellow for a long time,
   with nobody responsible for turning it green".
-- **Implementation coordinates** (verified live on 261110, `git ls-files`): the verdict and its aggregation live in `portal/src/gitlight.js` (its criterion tests
-  `portal/test/gitlight.test.js`); the frontend in `portal/frontend/src/lib/gitLight.ts`,
-  `composables/useGitLight.ts`, `components/GitLightBadge.vue` (each with a `.spec.ts` of the same name);
-  and the API is `GET /api/git-light?cwd=` (`docs/api/portal.md`).
+- **Implementation coordinates**: collection runs **inside the FDE container** as a low-privilege scanner (`runner/lib/git-light.js`; scan tests `runner/test/gitlight-scan.test.js` and `runner/test/agentd-gitlight.test.js`); agentd reports the facts over L3 to `PUT /api/internal/git-light`; the aggregation and colour projection live in `portal/src/gitlight.js` (`projectGitLightFacts`; criterion tests `portal/test/gitlight-projection.test.js` and `portal/test/gitlight-fail-closed.test.js`). The frontend is `portal/frontend/src/lib/gitLight.ts`, `composables/useGitLight.ts`, `components/GitLightBadge.vue` (each with a `.spec.ts` of the same name); the API is `GET /api/git-light?cwd=` (`docs/api/portal.md`).
 - **What is not done** (guarding against scope creep): the branch list / branch count, detached, worktree/submodule structure, the time of the last commit, ↑N/↓N,
   diff content, the inotify event source — none of it is done (measured records are in the body and the appendix of issue #359).
 
@@ -940,11 +937,11 @@ The complete process model, outbound protocol, store adapter and run lifecycle d
   the one-line criterion given to the user: "each day after being busy you must keep it green".
 - **portal performs zero git writes**: no init / no commit / no push / no checkout / no cloning on someone's behalf (same footing as "the
   platform does not clone"). Writes always go through a run = the "let the AI wrap it up" in the UI, and it is **prefilled only, never auto-sent** (firing a run occupies capacity
-  and spends tokens). When in doubt, "ask the AI" — **this fallback is kept in every state**. The only git detail kept is **the repository name**,
-  because the text prefilled for the AI must name the target repository (several repositories in one directory is the actual state of things).
-- **Data source and cost upper bound**: the host portal reads `<userSpaceRoot>/<fde>/projects/<dir>/.git` directly (the same bind-mount channel as `/api/dirs`,
-  `/api/files/tree`); one repository = one `git status --porcelain -uall` +
-  three plain-text sha reads. **`-uno` must not be used** (measured: it makes a root repository with 0 commits report empty output and rc=0 for three dirty sub-repositories,
+  and spends tokens). When in doubt, "ask the AI" — **this fallback is kept in every state**. The git details kept are **the repository name and the branch name**:
+  the row names the target repository (several repositories in one directory is the actual state of things) and shows the current branch so the wrap-up aims at the right one.
+  What is **not** kept are the **file-level** details (diff content, per-entry status, commit history).
+- **Data source and cost upper bound**: the scan runs **inside the FDE container** (`runner/lib/git-light.js`) as a low-privilege reader of `<userSpaceRoot>/<fde>/projects/<dir>/.git`; agentd reports the facts every 30s to `PUT /api/internal/git-light`, and the portal only reads `git_light_snapshots` and projects the colour (`projectGitLightFacts`) — **zero subprocess and no `.git` access on the host**. One repository = one `git status --porcelain -uall` +
+  three plain-text sha reads (in the container). **`-uno` must not be used** (measured: it makes a root repository with 0 commits report empty output and rc=0 for three dirty sub-repositories,
   taking itself to be clean ⇒ it simply lies). The upper bound comes from `.gitignore` pruning + counting stdout as a stream and killing at 50 + a 2s timeout (a timeout falls to ⚪).
 
 ### A.3 Numbering note: the `D9` in this table and the `D9` in `AGENTS.md` are not the same thing

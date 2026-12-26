@@ -2579,6 +2579,9 @@ export const en = {
       unreadable: 'A repository could not be read',
       git_unavailable: 'The server has no git, so uncommitted and untracked cannot be judged',
       shell: 'The application root is only a shell; the real repositories live inside it',
+      container_unavailable: 'The container that collects git status is not available right now.',
+      no_snapshot: 'No git snapshot has been collected for this application yet.',
+      stale: 'The snapshot is too old or its timestamp is invalid, so this is not a current answer.',
       unknown: 'Unknown (the server reported a state this UI does not know)',
     },
     tip: {
@@ -2587,7 +2590,7 @@ export const en = {
       truncatedRepos: 'Too many repositories: {count} more directories were not checked.',
       gitUnavailable: 'The server has no git, so uncommitted and untracked cannot be judged.',
       greenHonest: 'Green means matching the remote as your machine knows it; pushes your colleagues made that you have not fetched stay invisible here.',
-      error: 'This check failed (HTTP {status} / {code}); showing the previous result.',
+      error: 'This check failed (HTTP {status} / {code}); there is no current result to show (not treated as wrapped up).',
       checkedAgo: 'Checked {ago} ago.',
     },
     row: {

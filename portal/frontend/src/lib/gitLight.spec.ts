@@ -22,6 +22,7 @@ function payloadOf(over: Partial<GitLightPayload> = {}): GitLightPayload {
     counts: { red: 0, yellow: 0, grey: 0, green: 1 },
     partial: false,
     git_available: true,
+    snapshot_available: true,
     truncated_repos: 0,
     checked_at: '2026-10-24T08:00:00.000Z',
     ...over,
@@ -124,6 +125,52 @@ describe('显示口径：⚪ 不得显绿', () => {
     expect(gitLightReasonKey('never_fetched')).toBe('gitLight.reason.never_fetched');
     const d = gitLightDisplay(payloadOf({ light: 'yellow', reason: 'made_up_reason' }));
     expect(d.reasonKey).toBe('gitLight.reason.unknown');
+  });
+
+  it('**reason 不在表上 ⇒ 落灰**（不猜颜色：#1277 评审，`light:green` + 未知 reason 不许显绿）', () => {
+    const d = gitLightDisplay(payloadOf({ light: 'green', reason: 'made_up_reason' }));
+    expect(d.state).toBe('grey');
+    expect(d.needsAction).toBe(false);
+    expect(d.reasonKey).toBe('gitLight.reason.unknown');
+  });
+
+  // #1277 读侧灰门：后端已把这三种 reason 判灰；前端再兑一层，旧后端就算给绿也必须落灰。
+  it.each(['container_unavailable', 'no_snapshot', 'stale'])(
+    '快照不可信 reason=%s ⇒ grey（无绿、无收尾），reasonKey 用专门文案不是 unknown',
+    (reason) => {
+      const d = gitLightDisplay(payloadOf({ light: 'grey', reason, partial: true, snapshot_available: false }));
+      expect(d.state).toBe('grey');
+      expect(d.needsAction).toBe(false);
+      expect(d.reasonKey).toBe(`gitLight.reason.${reason}`);
+    },
+  );
+
+  it('**旧后端把 stale 洗成绿⇒ 前端强制灰**（snapshot_available=false 或 reason=stale 都不许显绿）', () => {
+    expect(gitLightDisplay(payloadOf({ light: 'green', reason: 'stale', snapshot_available: false })).state).toBe('grey');
+    expect(gitLightDisplay(payloadOf({ light: 'green', reason: 'no_snapshot' })).state).toBe('grey');
+    expect(gitLightDisplay(payloadOf({ light: 'green', reason: 'container_unavailable' })).state).toBe('grey');
+  });
+
+  it('snapshot_available=false（无行/过期/容器不在）⇒ grey，即使 reason 不在灰门表上也吃绿', () => {
+    expect(gitLightDisplay(payloadOf({ light: 'green', reason: 'synced', snapshot_available: false })).state).toBe('grey');
+  });
+
+  it('**缺 snapshot_available 格（或不是字面 true）⇒ 不可信 ⇒ 落灰**（fail-closed：#1277 评审）', () => {
+    const missing = { ...payloadOf({ light: 'green', reason: 'synced' }) } as Record<string, unknown>;
+    delete missing.snapshot_available;
+    expect(gitLightDisplay(missing as unknown as GitLightPayload).state).toBe('grey');
+    expect(gitLightDisplay(payloadOf({ light: 'green', reason: 'synced', snapshot_available: 'yes' as unknown as boolean })).state).toBe('grey');
+  });
+
+  it('parse：snapshot_available 只有字面 true 才算可用（缺格/非布尔 ⇒ false）', () => {
+    const base = {
+      light: 'green', reason: 'synced', cwd: '~/projects/p1', repos: [], partial: false,
+      git_available: true, truncated_repos: 0, checked_at: '2026-10-24T08:00:00.000Z',
+      counts: { red: 0, yellow: 0, grey: 0, green: 1 },
+    };
+    expect(parseGitLightPayload({ ...base, snapshot_available: true })?.snapshot_available).toBe(true);
+    expect(parseGitLightPayload({ ...base })?.snapshot_available).toBe(false);
+    expect(parseGitLightPayload({ ...base, snapshot_available: 'true' })?.snapshot_available).toBe(false);
   });
 });
 
