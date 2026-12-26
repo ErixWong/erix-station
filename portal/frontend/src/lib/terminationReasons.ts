@@ -323,8 +323,21 @@
 //        不在 reason 值域 / 可重试码面上。
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 
+//   · 0.40.0 → **0.40.1**（工单 chore-261227-02）抬号时的复核现场（本 worktree 现跑；对照面 =
+//     `npm pack` 解包的 0.40.0 发布包 `/tmp/ea0400/package`，并先验装着的 `node_modules/erix-agent/src`
+//     对 0.40.1 发布包（tarball `shasum` = `b2afe6f339401e9e33e1d0377866e79eea427f3b`）的 `diff -rq` **无输出**）：
+//     ① `src/loop/termination.js` 对 0.40.0 `diff -q` **rc=0**（逐字节相同）⇒ reason 字面值集合逐字相同；
+//     ② `src/loop/orchestrator.js` 与 `src/loop/orchestrator.d.ts` 对 0.40.0 `diff -q` **均 rc=0**
+//        ⇒ typedef 仍同九值同序，`persistence_failed` 定值三元 / `signal?.aborted` / `operation` 透传三句均仍在；
+//     ③ `src/providers/` 三件（`errors.js` / `payload.js` / `timeout.js`）对 0.40.0 `diff -q` **均 rc=0**
+//        ⇒ `RETRYABLE_CODES` 仍四码 `timeout` / `rate_limited` / `server` / `disconnect`；
+//     ④ `diff -rq <0.40.0 发布包>/src <装着的 0.40.1>/src` = **8 differ + 0 新增 + 0 删除**
+//        （`tools/delegation/{capacity,roster,tool}.{js,d.ts}`、`tools/index.{js,d.ts}`）—— 改动全在
+//        **脱离式后台子 + 跨进程终态上报**（上游 #1227 / PR #1228：`recordChildTerminal` 新导出、
+//        `detachedBackground` / `isRunAlive` / `cancelChild` 三个可选端口），不在 reason 值域 / 可重试码面上。
+//     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.40.0';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.40.1';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。
