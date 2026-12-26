@@ -417,21 +417,33 @@ test('B4 停父竞态：finishing 中 dropped ⇒ 不补报零 usage（交 onWor
   } finally { http.restore(); state.runs.delete(PARENT_RUN); }
 });
 
-// #1314 Y3：真实竞态——worker 既发了 RUN_FINISHED、又被 SIGKILL ⇒ onWorkerFinished 先跑（finishing=true
-// + 一次带真实 usage 的 finishRun），随后 onWorkerExit 看到 finishing ⇒ no-op，**不会**再发零 usage 补报。
-test('B4/Y3 真实竞态：RUN_FINISHED 后 worker 退出 ⇒ 只一次 PUT（带真实 usage），无零 usage 补报', async () => {
+// #1314 Z3/B4：真重叠竞态——先启动 onWorkerFinished（**不 await**，U2 的 /state PUT 被桩挂住）
+// → 立刻 onWorkerExit（dropped+stop_request）→ 释放挂起的 U2。因为 onWorkerFinished 在首个 await
+// 前就同步置了 finishing=true ⇒ onWorkerExit 看到 finishing ⇒ no-op ⇒ 只发生**一次**带真实 usage 的
+// PUT、无零 usage 补报、cleanupRun 只跑一次（可观察等价物：全程只 1 次 /state + run 从 state.runs 消失）。
+test('Z3/B4 真重叠：U2 未落地时 worker 退出 ⇒ 只一次 PUT（真实 usage）、无零补报、cleanup 一次', async () => {
   const ctx = makeRunCtx(PARENT_RUN);
   ctx.claimToken = PARENT_TOKEN; ctx.dropped = true; ctx.dropReason = 'stop_request'; ctx.worker = null; ctx.workerPid = null; ctx.finishing = false;
   state.runs.set(PARENT_RUN, ctx);
-  let putCount = 0; let realPut = null;
-  const http = stubFetch(({ method, path, body }) => { if (method === 'PUT' && /\/state$/.test(path)) { putCount += 1; realPut = body; return { status: 200, data: {} }; } return { status: 200, data: {} }; });
+  let putCount = 0; let realPut = null; let resolveState;
+  const statePut = new Promise((r) => { resolveState = r; });
+  const http = controllableFetch((rec) => {
+    if (rec.method === 'PUT' && /\/state$/.test(rec.path)) { putCount += 1; realPut = rec.body; return statePut; } // U2 挂住
+    return ok200();
+  });
   try {
-    await onWorkerFinished(ctx, { ok: true, termination: { reason: 'end_turn' }, usage: { input_tokens: 7, output_tokens: 2 }, rounds: 4, final_text: 'done' });
-    onWorkerExit(ctx, 143, null);
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(putCount, 1, '只一次终态 PUT（onWorkerExit 见 finishing ⇒ 不重复补报）');
-    assert.equal(realPut.usage.input_tokens, 7, '那一次带真实 usage（来自 RUN_FINISHED，非零）');
+    const finished = onWorkerFinished(ctx, { ok: true, termination: { reason: 'end_turn' }, usage: { input_tokens: 7, output_tokens: 2 }, rounds: 4, final_text: 'done' });
+    await new Promise((r) => setTimeout(r, 20)); // 让 onWorkerFinished 走到 await finishRun（/state PUT 已发起并挂住）
+    assert.equal(putCount, 1, '重叠窗口前已发出一次真实 usage 的 U2');
+    onWorkerExit(ctx, 143, null); // 退出信号在 U2 未落地时到达 ⇒ 见 finishing ⇒ no-op，不补零 usage
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(putCount, 1, '重叠窗口内 onWorkerExit 未补第 2 次 PUT（撤 Y3/B4→会多一次零 usage）');
+    assert.equal(realPut.usage.input_tokens, 7);
     assert.equal(realPut.rounds, 4);
+    resolveState({ status: 200, text: async () => '' }); // 释放挂起的 U2
+    await finished;
+    assert.equal(putCount, 1, 'U2 落地后仍只一次（cleanupRun 不再发终态）');
+    assert.equal(state.runs.has(PARENT_RUN), false, 'cleanupRun 已清场（capacity 释放一次）');
   } finally { http.restore(); state.runs.delete(PARENT_RUN); }
 });
 
@@ -562,6 +574,8 @@ test('S5 parseChildCapacity 行为：非法值回落 2、`0` 有效、合法正�
   assert.equal(parseChildCapacity('2.5'), 2, '小数 ⇒ 2');
   assert.equal(parseChildCapacity('-1'), 2, '负数 ⇒ 2');
   assert.equal(parseChildCapacity(''), 2, '空串 ⇒ 2');
+  assert.equal(parseChildCapacity(0), 0, 'Z4：数字 0 合法（不是回落 2）');
+  assert.equal(parseChildCapacity(null), 2, 'Z4：null ⇒ 2');
   // 撤 S5（`Number.isSafeInteger` 校验没了）时，'abc'→NaN 会直接返回 NaN（非 2）⇒ 本测红。
   assert.ok(Number.isSafeInteger(parseChildCapacity('abc')), '返回值必为安全整数（撤校验⇒NaN⇒本断言红）');
   // 读形必须留在调用点的 `process.env.*` 字面量（否则 env 扫描器认不到⇒例外条目会被判过期），且缺省回落 ERIX_DELEGATE_MAX。
@@ -611,7 +625,7 @@ test('X1：PUT running 吃掉剩余预算 ⇒ spawn 前重算过期 ⇒ 不 spaw
   } finally { http.restore(); state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
 });
 
-test('X2：父在 PUT running 挂起窗口内被停 ⇒ 不 spawn 孤儿子、终结子行、回父失败、无 worker', async () => {
+test('X2a：父在 PUT running 挂起窗口内被 stop_request ⇒ 不 spawn、子行写 aborted 形状（无 error）、回父失败', async () => {
   const parent = parentCtx();
   const { sent, worker } = captureWorker();
   parent.worker = worker; parent.workerPid = null; state.runs.set(PARENT_RUN, parent);
@@ -628,14 +642,48 @@ test('X2：父在 PUT running 挂起窗口内被停 ⇒ 不 spawn 孤儿子、�
     );
     await settle(); await settle(); // 让控制流进入 await PUT running（子已入 state.runs / foregroundChildren）
     assert.equal(state.runs.has(CHILD_DB_RUN), true, '挂起期间子 ctx 已在 state.runs');
-    abortRun(parent, 'stop_request'); // 级联把子 abortRun（dropped=true）
-    resolveRunning({ status: 200, text: async () => '' }); // PUT 返回
+    abortRun(parent, 'stop_request'); // 级联把子 abortRun（dropReason=stop_request）
+    resolveRunning({ status: 200, text: async () => '' });
     const ret = await p;
     assert.equal(ret, null, 'X2：不 spawn ⇒ 返回 null');
     assert.equal(state.runs.has(CHILD_DB_RUN), false, '子 ctx 已摘除（无孤儿子）');
-    const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
-    assert.ok(resp && resp.ok === false, '父收到失败回包');
-    assert.ok(http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path) && c.body?.state === 'failed'), '子行被终结（PUT failed）');
+    assert.ok(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE && m.ok === false), '父收到失败回包');
+    // #1314 Z2：stop 类 ⇒ 子行必须是 finished/aborted、**不带 error**（与「子启动后被 stop」同口径）。
+    const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path) && c.body?.state !== 'running');
+    assert.ok(put, '子行收到终态 PUT');
+    assert.equal(put.body.state, 'finished', 'Z2：stop 类写 finished（非 failed）');
+    assert.equal(put.body.termination.reason, 'aborted', 'Z2：stop 类 termination=aborted');
+    assert.equal(put.body.error, undefined, 'Z2：aborted 形状不带 error 字段');
+  } finally { http.restore(); state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('X2b：父在 PUT running 挂起窗口内离场（parent_gone）⇒ 子行仍写 failed + error（与 Z2 aborted 形状对分）', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker; parent.workerPid = null; state.runs.set(PARENT_RUN, parent);
+  let resolveRunning;
+  const runningPending = new Promise((r) => { resolveRunning = r; });
+  const http = controllableFetch((rec) => {
+    if (rec.method === 'PUT' && /\/state$/.test(rec.path) && rec.body?.state === 'running') return runningPending;
+    return ok200();
+  });
+  try {
+    const p = startSubagentWorker(
+      { run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION }, claim_token: CHILD_TOKEN },
+      { parentCtx: parent, childKey: CHILD_KEY, task: 't', cwd: os.tmpdir(), deadlineMs: 100000, deadlineAt: null, reqId: 24 },
+    );
+    await settle(); await settle();
+    // 父从 state.runs 消失（未 abortRun ⇒ ctx.dropped 仍假，但 parentCanReceiveChild=false）⇒ X2 的 parent_gone 支。
+    state.runs.delete(PARENT_RUN);
+    resolveRunning({ status: 200, text: async () => '' });
+    const ret = await p;
+    assert.equal(ret, null, 'X2b：不 spawn ⇒ 返回 null');
+    assert.equal(state.runs.has(CHILD_DB_RUN), false, '子 ctx 已摘除');
+    assert.ok(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE && m.ok === false), '父收到失败回包');
+    const put = http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path) && c.body?.state !== 'running');
+    assert.ok(put, '子行收到终态 PUT');
+    assert.equal(put.body.state, 'failed', 'Z2：parent_gone 仍写 failed');
+    assert.equal(put.body.error?.code, 'parent_gone', 'Z2：非 stop 类仍带 error');
   } finally { http.restore(); state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
 });
 
@@ -679,6 +727,22 @@ test('Y2：portal 子行终结 PUT 挂起 ⇒ 父立刻拿到回包、reservedSu
     assert.equal(state.reservedSubagents, 0, 'Y2：预留立即释放（撤 Y2→await hang⇒ 这行到不了/超时）');
     hangResolve({ status: 200, text: async () => '' });
   } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('Z1：requestSubagentTicket 回 409 lease_lost ⇒ 父走租约丢失收敛（dropped+dropReason+abortRun）、回父 lease_lost、预留归零', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker; parent.workerPid = null; parent.projectDir = os.tmpdir(); parent.claimToken = PARENT_TOKEN;
+  state.runs.set(PARENT_RUN, parent); // 父在 state.runs：abortRun 可被 lookup/级联前台子
+  try {
+    await subagentRunRequest(parent, { req_id: 41, child_run_id: CHILD_KEY, task: 't', cwd: os.tmpdir() },
+      { request: async () => { throw new InternalError(409, 'lease_lost', 'lease stolen', false); } });
+    assert.equal(parent.dropped, true, 'Z1：lease_lost 置父 dropped');
+    assert.equal(parent.dropReason, 'lease_lost', 'Z1：dropReason=lease_lost（与 abortRun 一致）');
+    const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
+    assert.ok(resp && resp.ok === false && resp.error.code === 'lease_lost', 'Z1：父收到 lease_lost 错误回包');
+    assert.equal(state.reservedSubagents, 0, 'Z1：预留归零（finally）');
+  } finally { state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
 });
 
 // 兜底：确保测试没把子/父留在 state.runs 里影响其它文件（同文件内各自 finally 已清）。
