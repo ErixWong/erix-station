@@ -21,6 +21,10 @@ import { snapshotQueuedInputs, drainAfterRunTerminal } from './queued-inputs.js'
 import { getFdeLlmHeartbeatModels, sessionBoundModelSelectSql, fdeActiveBindingModelNameSql, SESSION_BOUND_MODEL_COLUMN } from './llm.js'; // #1081：会话 model 的派生片段与心跳同源（#1088：claim 写 runs.model 复用同一份谓词）
 import { scheduleAutoTitle } from './session-title.js';
 import { fetchInputTextByMessageId, fetchRunAssistantText } from './session-text.js';
+// issue #1274：`PUT /api/internal/git-light` 的 `cwd` 与**会话面同一把尺**（`validateSessionCwd`）——
+// 自己重写一份 `~/projects/<name>` 正则就会有两份漂移的尺，而 #890 的教训正是「三层各存一份 cwd 形态」。
+// 不成环：`sessions.js` 不 import 本模块（本模块只被 `http.js`/`cli.js`/`provisioner.js`/`artifacts.js` 引入）。
+import { validateSessionCwd } from './sessions.js';
 import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transcript-payload.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20 M1：常量下沉叶子模块（§9.7 算术契约注释就在那边）
 // issue #346：引擎侧隐藏「起跑前就被取消」的用户输入——谓词与 `transcript-store.js#readRoundRows` **共用同一份文本**，
@@ -3096,4 +3100,271 @@ export async function createSubagentSession(pool, { container, user, body = {}, 
   } finally {
     client.release();
   }
+}
+
+// ---------------------------------------------------------------------------
+// issue #1274（方案 B 第 1 张）：`PUT /api/internal/git-light`——容器内低权限 git 扫描上报的
+// 「收工灯」**事实**落库（存储 = 迁移 0071 的 `git_light_snapshots`；契约见 docs/api/portal.md §9）。
+//
+// 为什么长这样（决策 D9 → 方案 B）：旧实现在 portal **宿主**以 uid=0 spawn `git status`，而 git 会执行
+// **用户仓库** `.git/config` 里的 `core.fsmonitor` ⇒ 用户可控代码在宿主以 root 执行（#1272 已把整条路径
+// 摘掉，`GET /api/git-light` 现恒返 ⚪）。方案 B 把「量仓库」搬进容器：容器内低权限扫描 → agentd 经 L3
+// 上报 → 本函数落库 → 读侧（#1276）从库里读事实再算颜色。**本模块只收事实**：
+//   · 颜色不在这里算（颜色 = 事实 + 用户旋钮的推导，落在库里就有两份真相）；
+//   · 身份不在这里问（`fde_id = user.id` 由容器 token 推导，body 自称的 `fde_id`/`user_id`/`container_id`
+//     一律 400——一旦接受，A 就能把快照写进 B 的灯里，而这条通道根本没有「谁有权写谁的灯」那层授权）；
+//   · 时间不在这里问（`received_at` 由服务端 `statement_timestamp()` 写：「这盏灯多久没更新了」必须可信，
+//     而扫描端的时间可能整体偏掉——那会让「5 分钟没更新」永远不成立，读侧的过期判据静默失效）。
+// ---------------------------------------------------------------------------
+
+/** 单次上报最多多少个仓库——与旧 `getGitLight` 时代的 `GIT_LIGHT_MAX_REPOS` 同值（同一物理上限：
+ *  扫描端自己截断并如实报 `truncated_repos`，服务端**不静默截断**：静默截断会把「有仓库没看」
+ *  这件事从事实上抹掉，而它正是灯该黄的那个判据）。 */
+export const GIT_LIGHT_MAX_REPOS = 20;
+
+/** `repos[].check_state` 值域。**含 `unknown` 之外的每个旧档位**（旧映射里 `unreadable`（仓库读不动）、
+ *  `unchecked_partial`（本轮没查完）、`git_unavailable`（容器内没有 git）三档是「没判」的不同成因，
+ *  读侧要按成因区分「灰」和「黄」，合成一档就分不开了）。 */
+export const GIT_LIGHT_CHECK_STATES = Object.freeze(['ok', 'busy', 'unreadable', 'unchecked_partial', 'git_unavailable']);
+/** `repos[].push_state` 值域。**`unknown` 在枚举里**——旧映射有这一档（拿不到 upstream 时不能承诺
+ *  「已同步」，也不能报「有未推送」；缺了它就只能二选一，两个都是说谎）。 */
+export const GIT_LIGHT_PUSH_STATES = Object.freeze(['synced', 'unpushed_or_diverged', 'unknown']);
+
+/** body 顶层白名单（`cwd` + `base_version` + `facts`）。 */
+const GIT_LIGHT_BODY_FIELDS = Object.freeze(['cwd', 'base_version', 'facts']);
+/** `facts` 白名单。 */
+const GIT_LIGHT_FACT_FIELDS = Object.freeze(['partial', 'git_available', 'outer_repo_covered', 'truncated_repos', 'repos']);
+/** `facts.repos[]` 白名单（逐字对齐工单契约；**没有**文件名列表/diff/remote URL/stderr 的位置）。 */
+const GIT_LIGHT_REPO_FIELDS = Object.freeze([
+  'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
+  'status_truncated', 'check_state', 'push_state',
+]);
+/**
+ * 客户端**不许**自己报的字段（评审口径：出现即 400，且要在白名单之前点名——白名单只会说「未知键」，
+ * 而这里的报错要点名「这一格由服务端决定」，因为采集侧（#1275）最容易犯的正是顺手把 id/时间塞进 body）。
+ */
+const GIT_LIGHT_SERVER_OWNED_FIELDS = Object.freeze(['fde_id', 'user_id', 'container_id', 'received_at', 'checked_at']);
+/** `rel` 的长度上限：路径来自磁盘，`PATH_MAX` 量级；这里取 1024 只为兜住「异常长名」，不是产品规则。 */
+const GIT_LIGHT_REL_MAX_LEN = 1024;
+
+/** 400 `validation_failed` 的统一出口（`details.field` 点名，口径同其它 internal 端点）。 */
+function gitLightInvalid(field, message, en) {
+  throw new InternalError(400, 'validation_failed', message, { details: { field }, en });
+}
+
+/**
+ * 未知键 ⇒ **400 拒绝**（而不是「按白名单丢弃 + 记 warn」）。选这条的理由写在这里，因为两种做法都成立：
+ *   ① 丢弃会造出「上报 200、库里少一格」的静默错位：采集侧（#1275）把 `tracked_count` 误写成
+ *      `tracked` 时，丢弃路线上它永远拿 2xx，而读侧（#1276）拿到的永远是 undefined ⇒ 灯按「无变更」亮绿。
+ *      症状是**颜色不对**，没人会去查上报体；warn 在 agentd 的日志里，不在任何人的通路上。
+ *   ② 本表是易失状态，重报代价 = 下一轮（同一节拍），所以拒绝没有实际代价；
+ *   ③ 契约是跨进程的（worker / agentd / portal 三方版本不保证同步发布），400 让错位**在第一天**暴露，
+ *      而静默兼容会让三方各自「看起来都成功」地把错位带上生产。
+ */
+function gitLightRejectUnknown(obj, allowed, prefix) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.includes(key)) {
+      gitLightInvalid(`${prefix}${prefix.endsWith('.') ? '' : '.'}${key}`,
+        `未知字段 ${prefix}${prefix.endsWith('.') ? '' : '.'}${key}（白名单：${allowed.join(', ')}）`,
+        `unknown field ${prefix}${prefix.endsWith('.') ? '' : '.'}${key} (whitelist: ${allowed.join(', ')})`);
+    }
+  }
+}
+
+function gitLightBool(obj, key, field) {
+  if (typeof obj[key] !== 'boolean') {
+    gitLightInvalid(field, `${field} 必须为布尔值`, `${field} must be a boolean`);
+  }
+  return obj[key];
+}
+
+function gitLightCount(obj, key, field) {
+  const v = obj[key];
+  if (!Number.isInteger(v) || v < 0) {
+    gitLightInvalid(field, `${field} 必须为非负整数`, `${field} must be a non-negative integer`);
+  }
+  return v;
+}
+
+function gitLightEnum(obj, key, field, allowed) {
+  const v = obj[key];
+  if (typeof v !== 'string' || !allowed.includes(v)) {
+    gitLightInvalid(field, `${field} 必须为 ${allowed.join(' / ')} 之一`, `${field} must be one of ${allowed.join(' / ')}`);
+  }
+  return v;
+}
+
+/** `rel`：仓库相对被扫描目录的路径（`''` = 外层仓库本身）。不许绝对、不许 `..`——它将来会被读侧
+ *  拼成展示路径，放一个绝对路径进来就是把「扫别人的目录」写进事实。 */
+function gitLightRel(obj, field) {
+  const v = obj.rel;
+  if (typeof v !== 'string') gitLightInvalid(field, `${field} 必须为字符串`, `${field} must be a string`);
+  if (v === '') return '';
+  if (v.startsWith('/')) {
+    gitLightInvalid(field, `${field} 不得为绝对路径`, `${field} must not be an absolute path`);
+  }
+  if (v.split('/').some((seg) => seg === '..')) {
+    gitLightInvalid(field, `${field} 不得含 ..`, `${field} must not contain ..`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(v)) {
+    gitLightInvalid(field, `${field} 不得含控制字符`, `${field} must not contain control characters`);
+  }
+  if (v.length > GIT_LIGHT_REL_MAX_LEN) {
+    gitLightInvalid(field, `${field} 过长（上限 ${GIT_LIGHT_REL_MAX_LEN}）`, `${field} is too long (max ${GIT_LIGHT_REL_MAX_LEN})`);
+  }
+  return v;
+}
+
+/** 单个仓库条目：全部键**必须出现**（缺键 = 400）。要求 presence 而不是「缺省即 null」的理由与
+ *  未知键同源：这是一份跨进程契约，让缺省生效就等于允许采集侧漏发字段而永远不报错。 */
+function gitLightRepo(item, prefix) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    gitLightInvalid(prefix, `${prefix} 必须为对象`, `${prefix} must be an object`);
+  }
+  gitLightRejectUnknown(item, GIT_LIGHT_REPO_FIELDS, prefix);
+  for (const key of GIT_LIGHT_REPO_FIELDS) {
+    if (item[key] === undefined) gitLightInvalid(`${prefix}.${key}`, `缺少 ${prefix}.${key}`, `missing ${prefix}.${key}`);
+  }
+  return {
+    rel: gitLightRel(item, `${prefix}.rel`),
+    branch: item.branch === null ? null : (() => {
+      if (typeof item.branch !== 'string') {
+        gitLightInvalid(`${prefix}.branch`, `${prefix}.branch 必须为字符串或 null`, `${prefix}.branch must be a string or null`);
+      }
+      return item.branch;
+    })(),
+    no_commits: gitLightBool(item, 'no_commits', `${prefix}.no_commits`),
+    has_content: gitLightBool(item, 'has_content', `${prefix}.has_content`),
+    nested_count: gitLightCount(item, 'nested_count', `${prefix}.nested_count`),
+    tracked_count: gitLightCount(item, 'tracked_count', `${prefix}.tracked_count`),
+    untracked_count: gitLightCount(item, 'untracked_count', `${prefix}.untracked_count`),
+    status_truncated: gitLightBool(item, 'status_truncated', `${prefix}.status_truncated`),
+    check_state: gitLightEnum(item, 'check_state', `${prefix}.check_state`, GIT_LIGHT_CHECK_STATES),
+    push_state: gitLightEnum(item, 'push_state', `${prefix}.push_state`, GIT_LIGHT_PUSH_STATES),
+  };
+}
+
+/** `facts` 严格校验 + 规范化（返回**只含白名单键**、键序固定的对象 ⇒ 入库的 jsonb 形状可预期）。 */
+export function validateGitLightFacts(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    gitLightInvalid('facts', 'facts 必须为对象', 'facts must be an object');
+  }
+  gitLightRejectUnknown(raw, GIT_LIGHT_FACT_FIELDS, 'facts');
+  for (const key of GIT_LIGHT_FACT_FIELDS) {
+    if (raw[key] === undefined) gitLightInvalid(`facts.${key}`, `缺少 facts.${key}`, `missing facts.${key}`);
+  }
+  if (!Array.isArray(raw.repos)) gitLightInvalid('facts.repos', 'facts.repos 必须为数组', 'facts.repos must be an array');
+  if (raw.repos.length > GIT_LIGHT_MAX_REPOS) {
+    gitLightInvalid('facts.repos',
+      `仓库条数超过上限 ${GIT_LIGHT_MAX_REPOS}（超出部分应由扫描端截断并计入 truncated_repos）`,
+      `facts.repos exceeds the limit of ${GIT_LIGHT_MAX_REPOS} (the scanner must truncate and count them in truncated_repos)`);
+  }
+  return {
+    partial: gitLightBool(raw, 'partial', 'facts.partial'),
+    git_available: gitLightBool(raw, 'git_available', 'facts.git_available'),
+    outer_repo_covered: gitLightBool(raw, 'outer_repo_covered', 'facts.outer_repo_covered'),
+    truncated_repos: gitLightCount(raw, 'truncated_repos', 'facts.truncated_repos'),
+    repos: raw.repos.map((item, i) => gitLightRepo(item, `facts.repos[${i}]`)),
+  };
+}
+
+/** `base_version` 归一：`null`/缺省 ⇒ 0（「我以为还没有快照」）；否则必须是非负整数。 */
+function gitLightBaseVersion(v) {
+  if (v === undefined || v === null) return 0;
+  if (!Number.isInteger(v) || v < 0) {
+    gitLightInvalid('base_version', 'base_version 必须为 null 或非负整数', 'base_version must be null or a non-negative integer');
+  }
+  return v;
+}
+
+/**
+ * 一次快照上报的全部校验（不含 SQL）；返回 `{ cwd, baseVersion, facts }`。
+ * 导出是为了判据能直接打在这一层（不碰池子），也是「契约的形状」唯一权威处。
+ */
+export function parseGitLightSnapshotBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    gitLightInvalid('body', 'body 必须为 JSON 对象', 'the body must be a JSON object');
+  }
+  // 服务端自管的字段先点名（在白名单之前）：见 `GIT_LIGHT_SERVER_OWNED_FIELDS` 的注释。
+  for (const field of GIT_LIGHT_SERVER_OWNED_FIELDS) {
+    if (body[field] !== undefined) {
+      gitLightInvalid(field,
+        `${field} 由服务端决定（身份取自容器 token，时间取自服务端时钟），不得由客户端上报`,
+        `${field} is server-owned (identity comes from the container token, time from the server clock) and must not be reported`);
+    }
+  }
+  gitLightRejectUnknown(body, GIT_LIGHT_BODY_FIELDS, 'body');
+  let cwd;
+  try {
+    // 与 `chat_sessions.cwd` 同一把尺（`~/projects/<name>` 一级目录，拒 `.`/`..`/控制字符）。
+    // 错误文案改写成 `cwd`：`SessionError` 的 `details.field` 是 `project_id`，而这里的字段名就叫 cwd，
+    // 让客户端拿着 `project_id` 去改 body 里的 `cwd` 是白跑一趟。
+    cwd = validateSessionCwd(body.cwd);
+  } catch (err) {
+    throw new InternalError(400, 'validation_failed', 'cwd 必须是 ~/projects/<name> 一级目录形式', {
+      details: { field: 'cwd' },
+      en: 'cwd must be a single-level directory of the form ~/projects/<name>',
+    });
+  }
+  return { cwd, baseVersion: gitLightBaseVersion(body.base_version), facts: validateGitLightFacts(body.facts) };
+}
+
+/**
+ * `PUT /api/internal/git-light` 的写入面。身份由 http.js 从容器 token 解出后传进来
+ * （`user.id` 即 `fde_id`，本仓约定见 `port_allocations.fde_id`），**不要求** `X-Claim-Token`：
+ * 快照不是 run 资源，它属于「这个 FDE 的这个目录」，任何一轮上报都有资格覆盖上一轮——
+ * 拿租约当闸门反而会让大家都在跑的时候没人在报灯。
+ *
+ * **CAS 在一条语句里**（这是原子性的全部来源，拆成读-判-写就有竞态窗口）：
+ *   `INSERT … ON CONFLICT (fde_id, cwd) DO UPDATE … WHERE git_light_snapshots.version = EXCLUDED.version - 1`
+ * 其中 `EXCLUDED.version = base_version + 1`，于是：
+ *   · **有行**：`WHERE` 要求「库里的 version 正好是客户端说的那一版」⇒ 对上了就 +1 写入，
+ *     对不上（乱序/两个采集端）就 0 行 ⇒ 409；
+ *   · **无行**：`ON CONFLICT` 的 `WHERE` 根本不参与，所以「还没有快照时 base_version 必须为 null/0」
+ *     这一条改由 `INSERT … SELECT … WHERE $3 = 1 OR EXISTS (…)` 这个守卫承担（`$3 = base + 1`，
+ *     故 `$3 = 1` ⇔ 客户端说「还没有」）。写成子查询守卫而不是先读一次，是为了**整条写入仍是一条语句**：
+ *     先读后写的那条读语句看不见「读之后才提交的第一份快照」，会把那条合法上报错杀成 409。
+ * `rowCount === 0` ⇒ 冲突：回读当前 version（无行报 0）后抛 409 `version_conflict` + `details.current_version`，
+ * 让采集侧下一轮直接以真相为 base，不需要任何重试队列（快照是易失状态，「丢掉一份」的正确归宿就是被
+ * 下一份覆盖——这正是评审 2026-12-25 说**不要** `report_id` 的原因）。
+ */
+export async function putGitLightSnapshot(pool, { user, body = {} } = {}) {
+  const { cwd, baseVersion, facts } = parseGitLightSnapshotBody(body);
+  const fdeId = user?.id ?? null;
+  const nextVersion = baseVersion + 1;
+  const res = await pool.query(
+    `INSERT INTO git_light_snapshots (fde_id, cwd, version, facts, received_at)
+          SELECT $1::uuid, $2, $3::bigint, $4::jsonb, statement_timestamp()
+            WHERE $3::bigint = 1
+               OR EXISTS (SELECT 1 FROM git_light_snapshots g
+                           WHERE g.fde_id = $1::uuid AND g.cwd = $2)
+     ON CONFLICT (fde_id, cwd) DO UPDATE
+            SET version = git_light_snapshots.version + 1,
+                facts = EXCLUDED.facts,
+                received_at = EXCLUDED.received_at
+          WHERE git_light_snapshots.version = EXCLUDED.version - 1
+     RETURNING version, received_at`,
+    [fdeId, cwd, nextVersion, JSON.stringify(facts)],
+  );
+  const row = res.rows?.[0];
+  if (!row) {
+    const cur = await pool.query(
+      `SELECT version FROM git_light_snapshots WHERE fde_id = $1 AND cwd = $2`,
+      [fdeId, cwd],
+    );
+    const currentVersion = cur.rows?.[0] ? Number(cur.rows[0].version) : 0;
+    throw new InternalError(409, 'version_conflict',
+      `base_version=${baseVersion} 与当前快照版本不符（当前 ${currentVersion}）`,
+      {
+        details: { current_version: currentVersion, base_version: baseVersion },
+        en: `base_version=${baseVersion} does not match the current snapshot version (${currentVersion})`,
+      });
+  }
+  // ⚠ 这里**不**用 `container.id`：快照属于「FDE + 目录」而不是「容器 + 目录」（表里没有 container_id 列）。
+  // 容器只是它的搬运工——把容器 id 写进表会让「换容器后灯灭」被误读成数据丢失，而它其实只是 base_version
+  // 在新容器里从 0 重新开始（⇒ 第一次上报走 409，采集侧拿 `current_version` 重试一次就好）。
+  return {
+    version: Number(row.version),
+    received_at: row.received_at instanceof Date ? row.received_at.toISOString() : String(row.received_at),
+  };
 }
