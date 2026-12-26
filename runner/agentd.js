@@ -62,10 +62,7 @@ const CFG = {
   capacity: Number(process.env.ERIX_AGENTD_CAPACITY || 2),
   // issue #1301 item 9：子 run（独立 worker）的并发上限，与父 capacity 分开计（不占父坑）。
   // #1314 S5：非法值（NaN/小数/负数）回落默认 2——`count + reserved >= NaN` 恒 false 会让容量闸形同虚设。
-  childCapacity: (() => {
-    const n = Number(process.env.ERIX_AGENTD_CHILD_CAPACITY || process.env.ERIX_DELEGATE_MAX || 2);
-    return Number.isSafeInteger(n) && n >= 0 ? n : 2;
-  })(),
+  childCapacity: parseChildCapacity(process.env.ERIX_AGENTD_CHILD_CAPACITY || process.env.ERIX_DELEGATE_MAX),
   hbOkPath: process.env.ERIX_HB_OK_PATH || '/run/station/hb-ok',
   heartbeatMs: Number(process.env.ERIX_HEARTBEAT_MS || 15000),
   // /proc 采样根目录（测试可注入 fixture；非 Linux / /proc 不可读 ⇒ listeners 恒空，不影响其余心跳语义）。
@@ -646,7 +643,7 @@ function replyToParent(childCtx, { ok, result, error }) {
  * 返回子 ctx；返回 `null` ⇒ 已在内部直接回父失败（mark-running lease_lost / 装配错 / fork 败）。
  */
 async function startSubagentWorker(ticket, opts) {
-  const { parentCtx, childKey, task, cwd, deadlineMs, reqId } = opts;
+  const { parentCtx, childKey, task, cwd, deadlineMs, deadlineAt, reqId } = opts;
   const childRunId = ticket.run.id;
   const failParent = (code, message, retryable = false) => {
     if (parentCtx.worker?.connected && reqId != null) {
@@ -684,7 +681,7 @@ async function startSubagentWorker(ticket, opts) {
     state.runs.delete(childRunId);
     parentCtx.foregroundChildren.delete(childRunId);
     // #1314 B5：子行已在 portal 建好 ⇒ 用子 token 终结它（否则留 running 到 reaper）。
-    void failChildRowBestEffort({ runId: childRunId, claimToken: ctx.claimToken }, 'run_data_failed', String(err?.message ?? err));
+    trackTerminal(failChildRowBestEffort({ runId: childRunId, claimToken: ctx.claimToken }, 'run_data_failed', String(err?.message ?? err)));
     failParent('run_data_failed', String(err?.message ?? err));
     return null;
   }
@@ -703,6 +700,29 @@ async function startSubagentWorker(ticket, opts) {
     }
     log('warn', 'subagent mark running failed', { run_id: childRunId, code: err?.code, msg: String(err?.message ?? err) });
   }
+  // #1314 X1/X2：PUT running **之后、spawn 之前**重算权威预算并复检父存活。PUT 自身可能耗掉剩余预算
+  //   （X1），await 期间父也可能被 stop 级联把子 ctx abortRun ⇒ dropped（X2）；此时照样 spawn
+  //   出的 worker 杀不掉（deadline 回调的 abortRun 被 `if (ctx.dropped) return` 挡掉）。
+  if (deadlineAt != null && Date.now() >= deadlineAt) {
+    state.runs.delete(childRunId);
+    parentCtx.foregroundChildren.delete(childRunId);
+    trackTerminal(failChildRowBestEffort({ runId: childRunId, claimToken: ctx.claimToken }, 'timeout', `子 run 超时（预算 ${deadlineMs}ms 在 PUT running 期间已耗尽）`));
+    replyToParent(ctx, { ok: false, error: { code: 'timeout', message: `子 run 超时（预算 ${deadlineMs}ms 在起子前已耗尽）`, retryable: false } });
+    cleanupRun(ctx, { archiveRunData: false });
+    return null;
+  }
+  if (ctx.dropped || !parentCanReceiveChild(parentCtx)) {
+    // #1314 X2：父在 PUT running 窗口内被停/退出 ⇒ 别 spawn 一个杀不掉的孤儿子。dropReason 是
+    //   lease_lost/revoked 时 failChildRowBestEffort 内部会跳过（终态已别处收敛）；replyToParent 只在父仍 connected 时回。
+    state.runs.delete(childRunId);
+    parentCtx.foregroundChildren.delete(childRunId);
+    trackTerminal(failChildRowBestEffort({ runId: childRunId, claimToken: ctx.claimToken }, ctx.dropReason ?? 'parent_gone', '父 run 已停止/结束，子 run 不再启动'));
+    replyToParent(ctx, { ok: false, error: { code: ctx.dropReason ?? 'parent_gone', message: '父 run 已停止，子 run 不再启动', retryable: false } });
+    cleanupRun(ctx, { archiveRunData: false }); // childResultSent 已置 ⇒ 不重复回包
+    return null;
+  }
+  // X1：重算后的**剩余预算**才给 deadlineTimer（不能用调用方在 PUT 前算的旧值）。
+  const remainingMs = deadlineAt != null ? Math.max(1, deadlineAt - Date.now()) : null;
   // 子 runStart 与父同形状（子 ticket 由 portal 渲染好 git_identity/role 等），额外带 session_kind + 子账本镜像名，
   // 并**覆盖** delegation_dir 为继承的共享目录。子 profile 的具体剪裁在 worker 侧（据 session_kind）。
   const childRunStart = {
@@ -732,15 +752,15 @@ async function startSubagentWorker(ticket, opts) {
   };
   // item 5：agentd 侧**权威 deadline**——到点先回父 timeout（子可能因在跑长工具而不立刻回 RUN_FINISHED），
   // 再 abortRun（SIGTERM→宽限→SIGKILL）。
-  if (Number.isFinite(deadlineMs) && deadlineMs > 0) {
+  if (Number.isFinite(remainingMs) && remainingMs > 0) {
     ctx.deadlineTimer = setTimeout(() => {
       if (state.runs.get(childRunId) === ctx && !ctx.childResultSent) {
-        log('warn', 'subagent deadline exceeded', { run_id: childRunId, parent_run_id: ctx.parentRunId, deadline_ms: deadlineMs });
+        log('warn', 'subagent deadline exceeded', { run_id: childRunId, parent_run_id: ctx.parentRunId, deadline_ms: deadlineMs, remaining_ms: remainingMs });
         replyToParent(ctx, { ok: false, error: { code: 'timeout', message: `子 run 超时（${deadlineMs}ms）`, retryable: false } });
         ctx.killReport = { killed_by: 'deadline', deadline_ms: deadlineMs };
         abortRun(ctx, 'child_timeout');
       }
-    }, deadlineMs);
+    }, remainingMs);
     ctx.deadlineTimer.unref?.();
   }
   try {
@@ -752,7 +772,7 @@ async function startSubagentWorker(ticket, opts) {
     state.runs.delete(childRunId);
     parentCtx.foregroundChildren.delete(childRunId);
     // #1314 B5：同步 fork 失败同样要终结 portal 子行（异步失败由 failWorkerSpawn 的 finishRun 兜）。
-    void failChildRowBestEffort({ runId: childRunId, claimToken: ctx.claimToken }, 'fork_failed', String(err?.message ?? err));
+    trackTerminal(failChildRowBestEffort({ runId: childRunId, claimToken: ctx.claimToken }, 'fork_failed', String(err?.message ?? err)));
     failParent('fork_failed', String(err?.message ?? err));
     return null;
   }
@@ -812,7 +832,7 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
       const legacyRunId = ticket && (ticket.run_id ?? ticket.run?.id);
       const legacyToken = ticket && ticket.claim_token;
       if (legacyRunId && typeof legacyToken === 'string' && legacyToken !== '') {
-        await failChildRowBestEffort({ runId: legacyRunId, claimToken: legacyToken }, 'subagent_session_unsupported', '旧 portal 未回完整子 ticket，子 run 无法启动');
+        trackTerminal(failChildRowBestEffort({ runId: legacyRunId, claimToken: legacyToken }, 'subagent_session_unsupported', '旧 portal 未回完整子 ticket，子 run 无法启动'));
       }
       return replyFail('subagent_session_unsupported', 'portal 未返回完整子 run ticket（旧 portal？），子 run 无法启动');
     }
@@ -820,17 +840,17 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
     // 否则为一个已不存在的父 spawn 子 worker = 孤儿 + 占子槽。父没了就不起子（预留由 finally 释放、回包由 worker 侧 timeout 兜底）。
     if (!parentCanReceiveChild(parentCtx)) {
       // #1314 B5：子行已由 portal 建好 ⇒ 用子 token 终结它，别留 running 到 reaper。
-      await failChildRowBestEffort({ runId: ticket.run.id, claimToken: ticket.claim_token }, 'parent_gone', '父 run 已结束，子 run 不再启动');
+      trackTerminal(failChildRowBestEffort({ runId: ticket.run.id, claimToken: ticket.claim_token }, 'parent_gone', '父 run 已结束，子 run 不再启动'));
       return replyFail('parent_gone', '父 run 已结束，子 run 不再启动');
     }
     if (deadlineAt != null && Date.now() >= deadlineAt) {
       // #1314 B3：ticket 晚到、预算在起子前已耗尽 ⇒ 不 spawn（否则为一个已放弃的父起子）：终结子行 + 回 timeout。
-      await failChildRowBestEffort({ runId: ticket.run.id, claimToken: ticket.claim_token }, 'timeout', `子 run 超时（预算 ${deadlineMs}ms 在起子前已耗尽）`);
+      trackTerminal(failChildRowBestEffort({ runId: ticket.run.id, claimToken: ticket.claim_token }, 'timeout', `子 run 超时（预算 ${deadlineMs}ms 在起子前已耗尽）`));
       return replyFail('timeout', `子 run 超时（预算 ${deadlineMs}ms 在起子前已耗尽）`);
     }
-    // 把**剩余预算**交给 deadlineTimer（从 spawn 时刻续算到原始 deadline）。
-    const remainingMs = deadlineAt != null ? Math.max(1, deadlineAt - Date.now()) : null;
-    await startSubagentWorker(ticket, { parentCtx, childKey, task, cwd: realCwd, deadlineMs: remainingMs, reqId });
+    // X1：把**绝对** deadlineAt + 原始 deadlineMs 传下去（startSubagentWorker 在 PUT running 后自己重算剩余，
+    //   不在这里预先扣减——PUT 自己也要时间）。
+    await startSubagentWorker(ticket, { parentCtx, childKey, task, cwd: realCwd, deadlineMs, deadlineAt, reqId });
     // 成功（返回子 ctx）或内部已回父失败，这里都不再回包。
   } finally {
     state.reservedSubagents -= 1;
@@ -1167,6 +1187,9 @@ async function flushEvents(ctx) {
     // 不可重试的 409 lease_lost/run_terminal → 丢弃该 run 缓冲（§4.5/§6.5）。
     if (err instanceof InternalError && !err.retryable && err.status === 409) {
       ctx.dropped = true;
+      // #1314 Y1：lease_lost 才补 dropReason（与 finishRun/onWorkerFinished 的跳过+重试判据一致）；
+      //   run_terminal 不冒充租约易主 ⇒ 不设（终态已由别处收敛，dropReason 保持原样）。
+      if (err.code === 'lease_lost') ctx.dropReason ??= 'lease_lost';
       log('warn', 'events dropped (409)', { run_id: ctx.runId, code: err.code });
       ctx.events.length = 0;
       ctx.eventBytes = 0;
@@ -1228,13 +1251,24 @@ async function finishRun(ctx, payload) {
   // M1：终态上报必须 transient 重试（网络闪断/5xx 时丢终态 → run 卡 running 只能靠 reaper 收敛）。
   // item P1d：子 ctx 有界（见上），父 ctx 无限（口径不变）。
   const isSub = ctx.sessionKind === 'subagent';
-  const maxRetries = isSub ? SUBAGENT_U2_MAX_RETRIES : Infinity;
-  // #1314 S1：子的 U2 重试判据不能看 `!ctx.dropped`——stop/child_timeout/parent_gone 都先 abortRun 置
-  // dropped=true ⇒ 真 5xx 也只试一次。改按 dropReason：只要不是租约已失（lease_lost/revoked）
-  // 就允许有界重试（maxRetries=5）。父口径不变（dropped 即停）。
-  const retryable = isSub
-    ? () => ctx.dropReason !== 'lease_lost' && ctx.dropReason !== 'revoked'
-    : () => !ctx.dropped;
+  // #1314 Y3：重试预算按 dropReason 分三档——
+  //   ① 子：非租约已失就允许有界重试（maxRetries=5）；
+  //   ② 父且是停止类（stop_request/stop_heartbeat）：停止不夺租约（token 仍在我方），真实 payload 遇 5xx
+  //      不能只试一次丢给 reaper ⇒ 同样有界重试 5 次；
+  //   ③ 其它 dropped（lease_lost/revoked）：U2 必 409/401 ⇒ 不重试；非 dropped 的父正常终态维持无限重试。
+  const isStop = ctx.dropReason === 'stop_request' || ctx.dropReason === 'stop_heartbeat';
+  let maxRetries;
+  let retryable;
+  if (isSub) {
+    maxRetries = SUBAGENT_U2_MAX_RETRIES;
+    retryable = () => ctx.dropReason !== 'lease_lost' && ctx.dropReason !== 'revoked';
+  } else if (isStop) {
+    maxRetries = SUBAGENT_U2_MAX_RETRIES;
+    retryable = () => true;
+  } else {
+    maxRetries = Infinity;
+    retryable = () => !ctx.dropped;
+  }
   const r = await withRetry(
     () => internalRequest('PUT', `/runs/${ctx.runId}/state`, {
       body: payload,
@@ -1291,6 +1325,16 @@ async function failChildRowBestEffort(o, code, message, deps = {}) {
   }
 }
 
+/** #1314 Y2：把**不阻塞回包/预留释放**的终态写收进 state.pendingReports（退出前由 drainPendingReports 排空），
+ *  这样 `failChildRowBestEffort` 的 PUT 再慢也不会拖住父回包或占住 reservedSubagents。promise 永不 reject（内部已兑）。*/
+function trackTerminal(promise) {
+  const p = Promise.resolve(promise)
+    .catch(() => {})
+    .finally(() => { state.pendingReports.delete(p); });
+  state.pendingReports.add(p);
+  return p;
+}
+
 /**
  * 方案②（issue #25 第 4 项）：abort 后 worker 被 SIGKILL/未回 U2 消息时的显式终态补报。
  * 语义与 reaper A2 对齐：cancelling → runs finished + termination aborted（用户停止）。
@@ -1299,16 +1343,10 @@ async function failChildRowBestEffort(o, code, message, deps = {}) {
  */
 async function reportTerminalAfterDrop(ctx) {
   try {
-    // #1314 B4：若已收到 RUN_FINISHED 载荷（ctx.lastRunFinishedMsg），复用它带真实 usage，
-    // 别用固定 0 覆盖真实用量（竞态里零 usage 补报可能先抢锁终态）。
-    const m = ctx.lastRunFinishedMsg;
-    await finishRun(ctx, m ? {
-      state: m.ok || m.termination?.reason === 'aborted' ? 'finished' : 'failed',
-      termination: m.termination ?? (m.ok ? { reason: 'end_turn' } : { reason: 'failed' }),
-      usage: m.usage ?? { input_tokens: 0, output_tokens: 0 },
-      rounds: m.rounds ?? 0,
-      final_text: m.final_text ?? '',
-    } : {
+    // #1314 Y3：本函数只在**没收到 RUN_FINISHED**（!finishing）时由 onWorkerExit 调用 ⇒ 真实终态载荷
+    // 无从取得，按「abort ⇒ aborted/零用量」补报（真实 usage 的情形走 onWorkerFinished 自己的 finishRun，
+    // 不再有 lastRunFinishedMsg 复用分支——那在生产里是死代码）。
+    await finishRun(ctx, {
       state: 'finished',
       termination: { reason: 'aborted' },
       usage: { input_tokens: 0, output_tokens: 0 },
@@ -1444,7 +1482,7 @@ async function mcpCatalogResponse(ctx, msg, { request = internalRequest, logImpl
       error: `${err?.code ?? 'internal'}:${String(err?.message ?? err)}`,
     };
     // 401 的两种语义要分开（与本站其它内部调用同径）：run 的 claim 被抢 ≠ token 被吊。
-    if (err?.code === 'lease_lost') ctx.dropped = true;
+    if (err?.code === 'lease_lost') { ctx.dropped = true; ctx.dropReason ??= 'lease_lost'; } // #1314 Y1
     logImpl('warn', 'mcp catalog proxy failed, run continues without mcp', {
       run_id: ctx.runId, code: err?.code ?? null, msg: String(err?.message ?? err),
     });
@@ -1486,7 +1524,7 @@ async function mcpPlatformCallResponse(ctx, msg, { request = internalRequest, lo
   } catch (err) {
     // lease_lost（claim 被抢）与目录代取一致：置 dropped；其余失败只降级这一次调用。
     // （判据按 `err.code`：注入的假 request 也能走到这里，口径与 InternalError 一致。）
-    if (err?.code === 'lease_lost') ctx.dropped = true;
+    if (err?.code === 'lease_lost') { ctx.dropped = true; ctx.dropReason ??= 'lease_lost'; } // #1314 Y1
     // 403 拒绝的响应体是 `{ok:false,error:{code,reason}}`，`internalRequest` 把整段文本当 message 抛出来
     // ⇒ 压成一行并截短（模型读的是这行：要能看出「被拒 + 理由」，不能是 2KB 的 JSON 串）。
     const rawMsg = String(err?.message ?? err).replace(/\s+/g, ' ').trim();
@@ -1832,7 +1870,7 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
           const isLeaseLost = err instanceof InternalError && err.code === 'lease_lost';
           // issue #1301：子 run 现在是**自己一个 worker / 自己一个 ctx**，它的 store 请求不带 writer，
           // lease_lost 就置自己（子）的 dropped——不再需要「带 writer ⇒ 中止那个子」的分岔（子已在自己 ctx 里）。
-          if (isLeaseLost) ctx.dropped = true;
+          if (isLeaseLost) { ctx.dropped = true; ctx.dropReason ??= 'lease_lost'; } // #1314 Y1：dropReason 同步置，供子 U2 跳过/重试判据一致
           sendIpc(ctx.worker, {
             type: MSG.STORE_RESPONSE,
             req_id: msg.req_id,
@@ -1975,9 +2013,6 @@ async function onWorkerFinished(ctx, msg) {
   // 无论 U2 是否成功，worker 退出后都必须 cleanupRun 释放 capacity（评审 F4：dropped ctx 永留 state.runs）。
   if (ctx.finishing) return;
   ctx.finishing = true;
-  // #1314 B4：先把终态载荷存一份——若随后 worker 退出竞态进 onWorkerExit 的 dropped 分支，
-  // reportTerminalAfterDrop 会复用它（真实 usage），而不是写死 0。
-  ctx.lastRunFinishedMsg = msg;
 
   // issue #1301 item 4/8：子 run 的终态**第一时间回父**（不等 U2、不等 artifact）。回包用子的
   // final_text/termination/usage/rounds；父侧 runChild 据此归一（replyToParent 幂等，超时/崩溃先到也不会重复）。
@@ -1990,6 +2025,7 @@ async function onWorkerFinished(ctx, msg) {
     // #1314 S1：子已 lease_lost/revoked（回父已在上）⇒ 跳过 U2（写必 409/401），直接清场释放子槽。
     if (ctx.dropReason === 'lease_lost' || ctx.dropReason === 'revoked') {
       cleanupRun(ctx, { archiveRunData: false });
+      triggerGitLightAfterRun(); // #1314 Y6：与正常路径末尾一致（终态后补采一次 git 轻状态，fire-and-forget）
       return;
     }
   }
@@ -2714,6 +2750,15 @@ if (isDirectRun) {
 // 测试导出（issue #64：终态清场路径的捕获触发用 node:test + stub fetch 覆盖；非对外契约）。
 // issue #79：initialHeartbeatGate/state 供冷启动顺序单测注入桩断言（非对外契约）。
 // P5：resolveRunCwd 供 cwd 解析/回退语义单测；testConfig 仅暴露 capacity 默认值断言（非对外契约）。
+/** #1314 S5：解析子容量旋钮的**取值**（由调用点传入 `process.env.ERIX_AGENTD_CHILD_CAPACITY || process.env.ERIX_DELEGATE_MAX`，
+ *  回落已在调用点完成，这里只管校验）。只接受**非负安全整数**；其它（NaN / 小数 / 负数 / 非数字串）一律
+ *  回落 2——否则 `count + reserved >= NaN` 恒 false 会令容量闸形同虚设（无限起子）。`0` 合法。纯函数，便于行为测。
+ *  注：读形必须留在调用点的 `process.env.*` 字面量上（env 扫描器只认 `process.env.`，参数成员 `env.X` 认不到）。*/
+function parseChildCapacity(raw) {
+  const n = Number(raw || 2);
+  return Number.isSafeInteger(n) && n >= 0 ? n : 2;
+}
+
 export {
   onWorkerFinished, onWorkerExit, initialHeartbeatGate, state, handleStoreRequest,
   // issue #1288：子会话身份与终态收敛（`deps.request` 可注入假 HTTP，同 handleStoreRequest 的口径）。
@@ -2724,7 +2769,7 @@ export {
   failChildRowBestEffort,
   // 子租约裁决的两条入口都在这个消息处理器里（评审 #4 的判据要驱动真消息）。
   onWorkerMessage,
-  resolveRunCwd, buildWorkerEnv, CFG as testConfig,
+  resolveRunCwd, buildWorkerEnv, CFG as testConfig, parseChildCapacity,
   // issue #1290：worker spawn 规格（argv 纯函数，就地 `export function buildWorkerSpawn`）与 spawn
   // 失败的单次清场，均为单测可见面（非对外契约）。
   failWorkerSpawn,

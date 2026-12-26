@@ -650,6 +650,9 @@ test('evaluateAutoTitle：生成的标题超 30 字符 → 清洗截断后落库
 });
 
 // #1301 item 9 / #1314 S2：子会话（kind='subagent'）不生成自动标题；'main' 照旧。
+// mock 层说明：titlePool 的 mock 把 `kind` 作为 SELECT 行的**列值**返回（模拟已过 0070、kind 有值的库），
+// 所以本组测的是 `s.kind !== undefined && s.kind !== 'main'` 的**按值门控**那条路径。另一条路径——
+// 物理缺列（旧库未过 0070）——不会走到那行（SELECT 本身报错 ⇒ 外层 catch 降级为 null），不在本组覆盖内。
 test('evaluateAutoTitle：kind=\'subagent\' 子会话 ⇒ 直接不生成（不查 transcript、不落库）', async () => {
   const pool = titlePool({ session: { kind: 'subagent' }, messages: [{ role: 'user', content: '数一下文件', seq: 1 }] });
   const title = await evaluateAutoTitle(pool, {

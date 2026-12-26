@@ -203,8 +203,10 @@ export async function evaluateAutoTitle(pool, {
     const s = sres.rows?.[0];
     if (!s || s.status !== 'active') return null;
     // #1301 item 9 / #1314 S2：子会话（kind='subagent'，迁移 0070）**不生成自动标题**——子会话不对用户
-    // 直接呈现，标题也无意义；只有人机主会话（kind='main'）才起标题。列缺失（旧库/测试未过 0070）
-    // 时 kind 为 undefined ⇒ 保守不跳过（向后兼容：kind 只在确实不是 main 时才拦）。
+    // 直接呈现，标题也无意义；只有人机主会话（kind='main'）才起标题。这一行只在 `kind` **值确实存在
+    // 且不是 'main'** 时才拦；值为 undefined（如测试里不带 kind 字段的行）不跳过（向后兼容）。注意区分：
+    //   物理缺列（未过 0070 的旧库）时上面的 SELECT 本身报错 ⇒ 由外层 catch 降级为 null（不生成标题、不抛），
+    //   根本不会走到这一行——不存在「kind 为 undefined 所以保守放行」这条旧库路径。
     if (s.kind !== undefined && s.kind !== 'main') return null;
     if (s.title_source !== 'auto') return null; // 手工优先：manual 行绝不自动覆盖
 

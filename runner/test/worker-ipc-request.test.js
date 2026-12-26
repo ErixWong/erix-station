@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { MSG } from '../lib/ipc.js';
-import { ipcRequest, pendingStore } from '../worker.js';
+import { ipcRequest, pendingStore, foldSemanticGating } from '../worker.js';
 
 const WORKER_SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'worker.js');
 
@@ -86,10 +86,24 @@ test('B1 收尾：pendingStore 无残留', () => {
 });
 
 // #1314 S4：worker 子 profile 残留 note 钩子门控（子虽无 note_* 工具，折叠/semanticState 也不能写父子共享笔记）。
-test('S4 worker 折叠 sink 与 semanticStateProvider 按 isSubagent 门控（源码锁）', () => {
+// #1314 Y5：门控已抽成可测纯函数 `foldSemanticGating`——这里做**行为断言**（喂 isSubagent，非源码正则）。
+test('S4/Y5 foldSemanticGating 行为：子 ⇒ 折叠 sink 关 + semanticStateProvider 关', () => {
+  const noteTools = { executors: () => {}, semanticStateProvider: { tag: 'ssp' } };
+  const sub = foldSemanticGating({ isSubagent: true, reviewOnly: false, noteTools });
+  assert.equal(sub.foldNoteSinkEnabled, false, '子 ⇒ foldNoteSink 关（onFoldSummary 缺席）');
+  assert.equal(sub.semanticStateProviderEnabled, false, '子 ⇒ semanticStateProvider 关（undefined）');
+  // 主会话且非审查 ⇒ 两者都开。
+  const main = foldSemanticGating({ isSubagent: false, reviewOnly: false, noteTools });
+  assert.equal(main.foldNoteSinkEnabled, true);
+  assert.equal(main.semanticStateProviderEnabled, true);
+  // 审查 run ⇒ sink 关（与子同纪律），但 semanticStateProvider 仍开（审查有 note）。
+  const review = foldSemanticGating({ isSubagent: false, reviewOnly: true, noteTools });
+  assert.equal(review.foldNoteSinkEnabled, false);
+  assert.equal(review.semanticStateProviderEnabled, true);
+  // 无 executors ⇒ sink 关。
+  assert.equal(foldSemanticGating({ isSubagent: false, reviewOnly: false, noteTools: {} }).foldNoteSinkEnabled, false);
+  // 钉住两处调用点都经 seam（防旁路绕过门控）。
   const src = fs.readFileSync(WORKER_SRC, 'utf8');
-  assert.match(src, /const foldNoteSink = !reviewOnly && !isSubagent && typeof noteTools\.executors === 'function'/,
-    'foldNoteSink 必须含 !isSubagent（子不写父子共享 notes）');
-  assert.match(src, /semanticStateProvider:\s*isSubagent \? undefined : noteTools\.semanticStateProvider/,
-    'semanticStateProvider 对子传 undefined');
+  assert.match(src, /const foldNoteSink = foldSemanticGating\(\{ isSubagent, reviewOnly, noteTools \}\)\.foldNoteSinkEnabled/, 'foldNoteSink 调用点经 seam');
+  assert.match(src, /semanticStateProvider: foldSemanticGating\(\{ isSubagent, reviewOnly, noteTools \}\)\.semanticStateProviderEnabled/, 'semanticStateProvider 调用点经 seam');
 });

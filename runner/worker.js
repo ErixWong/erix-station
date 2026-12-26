@@ -535,6 +535,17 @@ export function foldDegradeNotice(compaction) {
  * @param {{ reviewOnly: boolean, foldSlot?: {model: string, endpoint: string, apiKey: string}|null, readLedgerRows: () => Promise<any[]>|any[] }} args
  * @returns {{ schemas: object[], readTools: any|null, askTools: any|null, recallProviderPort: any|undefined }} —— `schemas`：`recall_read` 恒在，`recall_ask` 仅当端口接上时在内
  */
+/** #1314 Y5：子 profile 对「折叠写注 sink」与「notes 语义态 provider」的门控（抽成可测纯函数）。
+ *  子 run（isSubagent）两者都关：onFoldSummary 不接线（缺席）、semanticStateProvider=undefined。
+ *  返回布尔位；worker 调用点据此接 sink / 透传 provider（撤门控⇒子变 true ⇒ 行为测红）。*/
+export function foldSemanticGating({ isSubagent, reviewOnly, noteTools }) {
+  const hasExec = typeof noteTools?.executors === 'function';
+  return {
+    foldNoteSinkEnabled: !reviewOnly && !isSubagent && hasExec,
+    semanticStateProviderEnabled: !isSubagent,
+  };
+}
+
 export function buildRecallAssembly({ reviewOnly, foldSlot, readLedgerRows }) {
   // 审查 run：连工具带端口一起不给（决策 #3）——不构工具、不造端口，与只读三件套同纪律。
   if (reviewOnly) {
@@ -1377,7 +1388,7 @@ async function startRun(msg) {
   // 口径：新增任何 `executors(...)` 直调点时都要问一句「review run 会走到吗」。
   // 修法与 note 路由同口径：reviewOnly 时**不构建 sink**（onFoldSummary 不接线 ⇒ 折叠仍产出
   // 替代物、仍进上下文，只是不往会话 notes 写行——审查 run 本来也没有 note 可翻）。
-  const foldNoteSink = !reviewOnly && !isSubagent && typeof noteTools.executors === 'function'
+  const foldNoteSink = foldSemanticGating({ isSubagent, reviewOnly, noteTools }).foldNoteSinkEnabled
     ? createFoldNoteSink({
       noteTools,
       runId,
@@ -1826,7 +1837,7 @@ async function startRun(msg) {
       // context 折叠重建 run state 时回调（宿主契约 §Run state），返回 {text, version, status}
       // 注入 run-state 的 semantic 段；undefined/非函数时引擎按「未提供」跳过（工厂加载失败的
       // 降级路径同样安全：noteTools 回退对象无此字段）。
-      semanticStateProvider: isSubagent ? undefined : noteTools.semanticStateProvider,
+      semanticStateProvider: foldSemanticGating({ isSubagent, reviewOnly, noteTools }).semanticStateProviderEnabled ? noteTools.semanticStateProvider : undefined,
       /* #392:C-onFoldSummary:start */
       // 折一次 → 写一条注（`lib/fold-notes.js`）。⚠ **这是顶层选项，不是 `config.folding.context` 的
       // 子键**：引擎从 options 里解构它（`orchestrator.js` 的 `onFoldSummary` 形参 +
