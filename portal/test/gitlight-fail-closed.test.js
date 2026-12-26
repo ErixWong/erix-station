@@ -74,8 +74,13 @@ test('#1272/#1276：读侧的四个文件完全不碰 child_process（漏 import
     const src = fs.readFileSync(file, 'utf8');
     const label = path.relative(REPO, file);
     assert.doesNotMatch(src, /node:child_process/, `${label} 还 import 了 child_process`);
+    // 裸 `'child_process'` 也要拦：`import cp from 'child_process'; cp.spawn(...)` 绕得过上面的钉子。
+    assert.doesNotMatch(src, /['"]child_process['"]/, `${label} 还 import 了裸 'child_process'（命名空间别名同样能起子进程）`);
     assert.doesNotMatch(src, /(?<![.\w])(?:spawn|spawnSync|execFile|execFileSync|execSync|exec)\s*\(/,
       `${label} 还在起子进程（负向后瞻只为不误伤 RegExp.exec：钉的是没有点号前缀的那个 exec）`);
+    // 命名空间别名调用（`cp.spawn(...)`）也要拦：上面那条只抓无点号前缀的直接调用。
+    assert.doesNotMatch(src, /\.\s*(?:spawn|spawnSync|execFile|execFileSync|execSync)\s*\(/,
+      `${label} 还在经命名空间别名起子进程（cp.spawn(...)）`);
   }
 });
 

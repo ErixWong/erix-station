@@ -204,7 +204,9 @@ export function projectGitLightFacts(facts, {
       outer_repo: outer,
       repos: [],
       counts: { red: 0, yellow: 0, grey: 0, green: 0 },
-      partial: factsPartial,
+      // `partial` 必须把 `truncated_repos > 0` 也算进来：写侧契约允许 `{partial:false, truncated_repos:1, repos:[]}`
+      // （`internal.js` 三格分别校验，没禁止这个组合），那一格若只看 `factsPartial` 就会谎报「完整结论」。
+      partial: notFullyScanned,
       git_available: gitAvailable,
       truncated_repos: truncatedRepos,
       checked_at: new Date(recv).toISOString(),

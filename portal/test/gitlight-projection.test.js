@@ -114,10 +114,18 @@ test('0 提交 + 空目录 ⇒ ⚪ empty（别把刚 init 的空目录染红）'
   assert.equal(r.reason, 'empty');
 });
 
-test('0 提交但已 git add（tracked>0）⇒ 🔴 uncommitted（旧实现会误说成 no_commits，颜色不变、文案更准）', () => {
+test('0 提交 + 有内容 + tracked>0 ⇒ 🔴 uncommitted（颜色不变，只是 reason 更准）', () => {
+  const r = project(one({ no_commits: true, has_content: true, tracked_count: 1 }));
+  assert.equal(r.light, 'red');
+  assert.equal(r.reason, 'uncommitted', '有已跟踪改动就说"未提交"；旧实现先判 no_commits ⇒ 同色但说成 no_commits');
+});
+
+test('0 提交 + has_content=false + tracked>0（暂存后又删掉工作区文件）⇒ 🔴 uncommitted：**颜色变了**（保守侧）', () => {
+  // ⚠ 这一格**不是**「颜色等价」：旧实现先判 no_commits 再看 has_content=false ⇒ 灰 `empty`；
+  // 新实现把 tracked/untracked 提到最前 ⇒ 红。红是已见证据，不许被"看起来像空目录"洗掉。
   const r = project(one({ no_commits: true, has_content: false, tracked_count: 1 }));
   assert.equal(r.light, 'red');
-  assert.equal(r.reason, 'uncommitted', '有已跟踪改动就说"未提交"；旧实现先判 no_commits ⇒ 这一格被说成 no_commits');
+  assert.equal(r.reason, 'uncommitted');
 });
 
 test('干净 + 已同步 ⇒ 🟢 synced（**唯一**给绿的形状）', () => {
@@ -457,4 +465,19 @@ test('纯模块：`gitlight.js` 里没有 fs / child_process / db（判定不在
   assert.doesNotMatch(src, /node:child_process|node:fs|node:net|from '\.\/db\.js'/,
     '投影模块必须保持纯：只吃 facts，不碰磁盘/子进程/连接池');
   assert.doesNotMatch(src, /\bspawn\(|\bexecSync\(|\bexecFile\(/, '不许出现任何 git 执行');
+});
+
+test('detached（branch=null，push_state=unknown）⇒ 🟡 unknown（不是绿：没上游就没资格承诺已同步）', () => {
+  const r = project(one({ branch: null, push_state: 'unknown' }));
+  assert.equal(r.light, 'yellow');
+  assert.equal(r.reason, 'unknown');
+});
+
+test('0 仓库但 truncated_repos>0 ⇒ partial=true（不许把「仓库数封顶/发现被截断」谎报成完整结论）', () => {
+  // 写侧契约允许 `{partial:false, truncated_repos:1, repos:[]}`（`internal.js` 三格分别校验）。
+  const r = project({ partial: false, git_available: true, outer_repo_covered: false, truncated_repos: 1, repos: [] });
+  assert.equal(r.light, 'grey');
+  assert.equal(r.reason, 'no_repo');
+  assert.equal(r.partial, true, 'truncated_repos>0 也算没扫完');
+  assert.equal(r.truncated_repos, 1);
 });
