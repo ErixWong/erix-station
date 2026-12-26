@@ -640,3 +640,51 @@ function runCli(args) {
     child.on('error', (err) => resolve({ code: -1, stdout: '', stderr: String(err) }));
   });
 }
+
+// ---------------------------------------------------------------------------
+// issue #1275 复 audit（独立评审 2026-12-26）：**生产路径**里 setpriv 能起来、但内层 git 不存在时，
+// Node 收到的是非零 close（127 + `setpriv: failed to execute git: No such file or directory`），
+// 不是 ENOENT 的 `error` 事件。旧代码一律记 `unchecked_partial` ⇒ 生产里缺 git 时 `git_available`
+// 永远是 true。这里用假子进程钉住 close 路径的映射。
+// ---------------------------------------------------------------------------
+test('生产路径：setpriv 起来但内层 git 不存在（close 127 + failed to execute）⇒ git_unavailable，不是 unchecked_partial', async () => {
+  const { projects } = tmpProjects();
+  makeRepo(projects, 'p1', { commits: 1 });
+  const { EventEmitter } = await import('node:events');
+  const fakeSpawn = () => {
+    const c = new EventEmitter();
+    c.stdout = new EventEmitter();
+    c.stderr = new EventEmitter();
+    c.kill = () => {};
+    setImmediate(() => {
+      c.stderr.emit('data', Buffer.from('setpriv: failed to execute git: No such file or directory\n'));
+      c.stdout.emit('data', Buffer.alloc(0));
+      c.emit('close', 127);
+    });
+    return c;
+  };
+  const facts = await scan(projects, 'p1', { spawnImpl: fakeSpawn });
+  assert.equal(facts.git_available, false, '内层 git 起不来 ⇒ git_available 必须为 false');
+  assert.equal(repoOf(facts, '').check_state, 'git_unavailable');
+  assert.equal(facts.partial, true);
+});
+
+test('对照：close 非 0 但不是「exec 失败」⇒ 仍记 unchecked_partial（不把普通失败说成缺 git）', async () => {
+  const { projects } = tmpProjects();
+  makeRepo(projects, 'p1', { commits: 1 });
+  const { EventEmitter } = await import('node:events');
+  const fakeSpawn = () => {
+    const c = new EventEmitter();
+    c.stdout = new EventEmitter();
+    c.stderr = new EventEmitter();
+    c.kill = () => {};
+    setImmediate(() => {
+      c.stderr.emit('data', Buffer.from('fatal: some git failure\n'));
+      c.emit('close', 128);
+    });
+    return c;
+  };
+  const facts = await scan(projects, 'p1', { spawnImpl: fakeSpawn });
+  assert.equal(repoOf(facts, '').check_state, 'unchecked_partial');
+  assert.equal(facts.git_available, true, '普通失败不得冒充「没有 git」');
+});

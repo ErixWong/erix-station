@@ -510,3 +510,39 @@ test('baseUrl 已含 /api/internal ⇒ 请求路径是 /git-light（不重复拼
     globalThis.fetch = savedFetch;
   }
 });
+
+// ---------------------------------------------------------------------------
+// issue #1275 复 audit（独立评审 2026-12-26）：`gitLightLoop` 旧版一次 `sleep(30s)` 再查 revoke，
+// 而 `beginRevoke` 只置 `revokeReason`（不打断 sleep）、`main` 的 `Promise.all` 在等它返回
+// ⇒ revoke 被拖到最多 30s+。修法是按 slice 睡、每片查一次。
+// ---------------------------------------------------------------------------
+test('revoke 已置位时 gitLightLoop 立刻返回（不睡满 interval、也不扫）', async () => {
+  const { gitLightLoop, state } = agentd;
+  const prev = state.revokeReason;
+  state.revokeReason = 'revoked';
+  let scanned = 0;
+  const t0 = Date.now();
+  try {
+    await gitLightLoop({ intervalMs: 60_000, sliceMs: 20, scanOnce: async () => { scanned += 1; } });
+    assert.equal(scanned, 0, 'revoke 后不该再扫描');
+    assert.ok(Date.now() - t0 < 1000, `必须在 1s 内返回（实际 ${Date.now() - t0}ms）`);
+  } finally {
+    state.revokeReason = prev;
+  }
+});
+
+test('revoke 在等待切片里置位 ⇒ 循环在下一切片返回（不等到 interval 走完）', async () => {
+  const { gitLightLoop, state } = agentd;
+  const prev = state.revokeReason;
+  state.revokeReason = null;
+  let scanned = 0;
+  const t0 = Date.now();
+  setTimeout(() => { state.revokeReason = 'revoked'; }, 30);
+  try {
+    await gitLightLoop({ intervalMs: 60_000, sliceMs: 20, scanOnce: async () => { scanned += 1; } });
+    assert.equal(scanned, 0);
+    assert.ok(Date.now() - t0 < 1000, `切片里发现 revoke 就必须收敛（实际 ${Date.now() - t0}ms）`);
+  } finally {
+    state.revokeReason = prev;
+  }
+});

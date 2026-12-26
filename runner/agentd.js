@@ -2226,6 +2226,9 @@ export async function gitLightScanOnce({
   const summary = { scanned: 0, reported: 0, conflicts: 0, failed: 0 };
   try {
     for (const p of listGitLightProjects({ home })) {
+      // issue #1275 复 audit（独立评审 2026-12-26）：revoke / shutdown 期间不再继续扫下一个项目——
+      // 一轮串行扫描（每项目一个子进程）会把退出时间拖过 30s 的等待。
+      if (state.shutdown || state.revokeReason) break;
       summary.scanned += 1;
       // eslint-disable-next-line no-await-in-loop —— 一个 cwd 一个子进程，串行才叫“单飞”
       const scan = await scanImpl({ cwdAbs: p.abs, name: p.name });
@@ -2281,13 +2284,18 @@ function triggerGitLightAfterRun() {
 }
 
 /** 周期采集循环（与 heartbeatLoop 同样：shutdown / revoke 即返，不拖退出）。 */
-async function gitLightLoop() {
+async function gitLightLoop({ intervalMs = GIT_LIGHT_INTERVAL_MS, sliceMs = 1000, scanOnce = gitLightScanOnce } = {}) {
+  // issue #1275 复 audit（独立评审 2026-12-26）：**不能** 一次 `sleep(30s)` 再查 revoke——`beginRevoke`
+  // 只置 `revokeReason`（不打断 sleep），而 `main` 的 `Promise.all` 在等本循环返回 ⇒ revoke 被拖到
+  // 最多 30s+（再加一轮串行扫描）。改成按 1s 切片睡，每片都查 shutdown/revoke，收敛延迟 ≤1s。
   for (;;) {
     if (state.shutdown || state.revokeReason) return;
-    await sleep(GIT_LIGHT_INTERVAL_MS);
-    if (state.shutdown || state.revokeReason) return;
+    for (let waited = 0; waited < intervalMs; waited += sliceMs) {
+      await sleep(Math.min(sliceMs, intervalMs - waited));
+      if (state.shutdown || state.revokeReason) return;
+    }
     try {
-      await gitLightScanOnce();
+      await scanOnce();
     } catch (err) {
       // `gitLightScanOnce` 内部已吃掉逐 cwd 的失败；这里只是防“结构性异常”打断循环。
       log('warn', 'git-light loop iteration failed', { msg: String(err?.message ?? err) });
@@ -2420,7 +2428,7 @@ export {
   internalRequest as testInternalRequest,
   // issue #1275：git-light 采集侧的单测可见面（非对外契约）。函数本身就地 `export function`，
   // 这里只补三个模块内常量（不上对外契约，只是让单测能钉“超时/上限不是随手写的数”）。
-  GIT_LIGHT_PATH, GIT_LIGHT_SCAN_TIMEOUT_MS, GIT_LIGHT_SCAN_MAX_STDOUT_BYTES, GIT_LIGHT_INTERVAL_MS,
+  GIT_LIGHT_PATH, GIT_LIGHT_SCAN_TIMEOUT_MS, GIT_LIGHT_SCAN_MAX_STDOUT_BYTES, GIT_LIGHT_INTERVAL_MS, gitLightLoop,
   // issue #500：`withRetry` 的重试判据是 `err instanceof InternalError && err.retryable`，
   // 所以「有限重试」那条用例必须能造**真**实例（造一个只长得像的错误对象会被判成不可重试 ⇒ 假绿）。
   InternalError,

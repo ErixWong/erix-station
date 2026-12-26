@@ -259,6 +259,11 @@ function runGitStatus(repoAbs, {
     }
     let buf = '';
     let settled = false;
+    // stderr 末尾：只用于区分「git 二进制不存在」（setpriv 能起来、内层 exec 失败：exit 127 +
+    // `setpriv: failed to execute git: No such file or directory`）与「git 跑了但失败」（unchecked_partial）。
+    // 只留末尾一小段，不上报、不落日志（仓库内容可能出现在 stderr 里）。
+    let stderrTail = '';
+    child.stderr?.on('data', (d) => { stderrTail = (stderrTail + d.toString('utf8')).slice(-512); });
     // resolve 的是**快照**而不是 `state` 本体：截断/超时路径先 resolve，随后 `close` 还会带
     // `code:null`（被自己 SIGKILL）再改一次引用值——拿引用就会在 resolve 之后污染调用方读到的值。
     const finish = () => { if (!settled) { settled = true; clearTimeout(timer); resolve({ ...state }); } };
@@ -292,7 +297,20 @@ function runGitStatus(repoAbs, {
       finish();
     });
     child.on('close', (code) => {
-      if (code !== 0) { state.reason = 'unchecked_partial'; finish(); return; }
+      if (code !== 0) {
+        // issue #1275 复 audit（独立评审 2026-12-26）：默认路径是 `setpriv … git`——setpriv 自己能起来、
+        // 但内层 `git` 不存在时，Node 收到的是**非零 close**（127 + `setpriv: failed to execute git: …`），
+        // 旧代码一律记 `unchecked_partial` ⇒ 生产里缺 git 时 `git_available` 永远是 true。
+        // 这里按「setpriv 的 exec 失败」显式识别成 `git_unavailable`（ENOENT 的 `error` 路径同上）。
+        if (code === 127 || /failed to execute/i.test(stderrTail)) {
+          state.available = false;
+          state.reason = 'git_unavailable';
+        } else {
+          state.reason = 'unchecked_partial';
+        }
+        finish();
+        return;
+      }
       const tail = buf.trim();
       if (tail) pushEntry(state, tail); // 无换行尾的残段也要计入，否则最后一行被吞
       state.ok = true;
