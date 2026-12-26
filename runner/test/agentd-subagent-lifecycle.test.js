@@ -1127,7 +1127,7 @@ test('T9-HOSTAUTHOR 映射：child_timeout→timeout、child_cancel/stop*/revoke
   assert.equal(hostAuthoritativeChildReason({ dropReason: 'worker_crashed' }), null);
 });
 
-test('T9-CONSIST-TIMEOUT deadline(child_timeout) 后 worker 合作回报 aborted ⇒ portal 终态按宿主权威写 timeout（与 roster 一致）', async () => {
+test('T9-CONSIST-TIMEOUT deadline(child_timeout) 后 worker 合作回报 aborted ⇒ portal 终态按宿主权威写 failed（与 roster 一致；timeout 事实留在 error.code）', async () => {
   const parent = parentCtx();
   const { worker } = captureWorker(); parent.worker = worker;
   const child = childInFlight(parent);
@@ -1399,11 +1399,11 @@ test('T9-PENDING-EXHAUST-KEPT 重试耗尽仍失败 ⇒ 子留在 detachedPendin
     pendingRegistry: pending,
     onRecorded: () => { notified += 1; },
   });
-  assert.ok(pending.has(CHILD_DB_RUN), '耗尽后仍留在待报终态表（名册可能仍未写，交给后续重排播种/portal reaper）');
+  assert.ok(pending.has(CHILD_DB_RUN), '耗尽后仍留在待报终态表（名册可能仍未写，交给后续重排播种/re-claim 后 reconcile 兜底）');
   assert.equal(notified, 0, '耗尽不通知（isRunAlive 保持 true）');
 });
 
-test('T9-CONSIST-TIMEOUT-EXIT deadline 到点后 detached 子被强杀（真实 onWorkerExit）⇒ portal 终态与 roster 同值=timeout（三轮 P1-2）', async () => {
+test('T9-CONSIST-TIMEOUT-EXIT deadline 到点后 detached 子被强杀（真实 onWorkerExit）⇒ portal 终态与 roster 同值=failed（timeout 事实留在 error.code；三轮 P1-2）', async () => {
   const dir = tmpDir();
   const rosterDir = path.join(dir, 'roster', PARENT_RUN);
   fs.mkdirSync(rosterDir, { recursive: true });

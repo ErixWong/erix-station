@@ -650,7 +650,7 @@ function replyToParent(childCtx, { ok, result, error }, deps = {}) {
   // ⇒ alreadyTerminal、不重写/不还槽），所以多路径并发收敛也只写一次。
   if (childCtx.detachedBackground) {
     // issue #1303（评审 #1322 P1-2）：agent 关停 ⇒ 对 detached 子**不写终态、不发终态通知、不排重试**。
-    // 关停属“容器是牲口”，detached 子的终态交给 portal reaper / re-claim 收敛；这里写 failed + 还槽会谎报终态、丢恢复。
+    // 关停属“容器是牲口”，detached 子的终态交给 re-claim 后新 worker 的 reconcile 兜底（portal reaper 只收敛 DB run 行，不碰容器本地名册）；这里写 failed + 还槽会谎报终态、丢恢复。
     //（childResultSent 已在顶部置位，幂等旗照置；未执行的重试 timer 由 shutdown() 统一清。）
     if (state.shutdown) return;
     // 子已 ack ⇒ 父已拿到 detached ack、可能已退出，不再发终态 IPC；只走 recordChildTerminal 写名册 + 还租约。
@@ -702,8 +702,8 @@ function sendDetachedAck(childCtx) {
  * issue #1303 T9：把子终态用 `recordChildTerminal` 写进父名册 + 还租约。
  * outcome 形状**忠实镜像父侧 `runChild` 会给库的那一份**（不谎报）：
  * · 正常收尾（ok:true）：`{ok:true, text, termination:<归一>, verification?, usage?}` ⇒ 库按 TERMINATION_TO_STATE 落 completed/aborted/timeout/failed；
- * · 异常：`code` 映射到 aborted/timeout 时走 `{ok:true, text:'', termination:'aborted'|'timeout'}`（因为 recordChildTerminal
- *   对 ok:false 恒写 failed，而被停/超时的子名册应为 aborted/timeout）；真失败（fork_failed/failed 等）走 `{ok:false, error}`。
+ * · 异常：`code` 映射到真停止（用户/级联）时走 `{ok:true, text:'', termination:'aborted'}`；timeout 与真失败走
+ *   `{ok:false, error}` ⇒ 名册 `failed`（引擎 reason 无 `timeout`，`aborted` 只给用户/级联停止）。
  * rosterDir / leaseDir / maxConcurrent 与父 worker 侧同一布局（`delegationDir/roster/<parentRunId>` + `delegationDir/leases`）；
  * `max_concurrent` 由派发请求带下来（release 只扫 [0,maxConcurrent) 的槽，必须与 acquire 同值）。名册记录不存在
  * ⇒ not_found（不凭空造记，与跨进程调用方一致：不传 createIfMissing）。
@@ -747,7 +747,7 @@ function rosterTerminationForCode(code) {
   // final_guard_unverified/aborted/failed/persistence_failed），**无 `timeout`**。评审 #1322 五轮 P1：`aborted` 在前端 = 用户
   // 主动停止（中性分隔条），把 timeout 归 `aborted` 会误显为用户停止 ⇒ timeout 家族**不归 aborted**，而是落到下面默认
   // `failed`（红色、与真失败同格），事实留在 `error.code`。`aborted` 只给真用户/级联停止。
-  if (code === 'aborted' || code === 'parent_gone' || code === 'parent_run_not_active' || code === 'lease_lost' || code === 'revoked' || code === 'stop_request' || code === 'stop_heartbeat' || code === 'child_cancel') return 'aborted';
+  if (code === 'aborted' || code === 'parent_gone' || code === 'parent_run_not_active' || code === 'revoked' || code === 'stop_request' || code === 'stop_heartbeat' || code === 'child_cancel') return 'aborted';
   // timeout 家族（timeout/child_timeout/ipc_timeout）与其余额外值 ⇒ 引擎合法值 `failed`（不谎报为用户停止）。
   return 'failed';
 }
@@ -765,7 +765,7 @@ function notifyDetachedChildTerminal(childCtx) {
 
 /**
  * issue #1303（评审 #1322 P1-2）：取消全部未执行的 detached 终态重试 timer（关停时调）。
- * 关停属“容器是牲口”，detached 子终态交给 portal reaper / re-claim，不让 timer 在 process.exit 前抢跑写终态/还槽。
+ * 关停属“容器是牲口”，detached 子终态交给 re-claim 后 reconcile 兜底（portal reaper 不碰本地名册），不让 timer 在 process.exit 前抢跑写终态/还槽。
  */
 function clearDetachedRetryTimers() {
   for (const t of state.detachedRetryTimers) { try { clearTimeout(t); } catch { /* ignore */ } }
@@ -805,7 +805,7 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
   // `ok:false`（not_found 等）与抛错都视作**未完成** ⇒ 纳入重试。`SUBAGENT_CHILD_TERMINAL` 通知**只在成功后发**。
   const recordFn = deps.recordFn ?? recordChildTerminal;
   const delays = Array.isArray(deps.retryDelays) ? deps.retryDelays : [100, 500]; // 首次 + 最多 delays.length 次重试
-  // 关停⇒不排重试、不通知（detached 子终态交给 portal reaper / re-claim；已排的 timer 由 shutdown() 统一清）。
+  // 关停⇒不排重试、不通知（detached 子终态交给 re-claim 后 reconcile 兜底；已排的 timer 由 shutdown() 统一清）。
   const isShutdown = deps.isShutdown ?? (() => state.shutdown);
   // 重试 timer 默认登记进 state.detachedRetryTimers（触发时自摘），关停可统一 clearTimeout。
   const scheduleRetry = deps.scheduleRetry ?? ((fn, ms) => {
@@ -815,7 +815,7 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
     return t;
   });
   // 评审 #1322 四轮 P1-2 / 五轮 P1-1：快重试耗尽后进「慢速持续重试」——每 slowMs（默认 30s）一次，最多 slowMax 次（默认 20 ⇒ ~10min），
-  // 写成功即删表 + 通知；**上限到顶后从表里删条目**（不再播种，交 portal reaper / re-claim 收敛）。慢 timer 同样登记进 detachedRetryTimers（shutdown 统一 clearTimeout）。
+  // 写成功即删表 + 通知；**上限到顶后从表里删条目**（不再播种；兜底 = 父 run 被 re-claim 后新 worker reconcile 判 interrupted，且该子槽位在父 worker 存活期内不会被回收）。慢 timer 同样登记进 detachedRetryTimers（shutdown 统一 clearTimeout）。
   const scheduleSlow = deps.scheduleSlow ?? scheduleRetry;
   const slowMs = Number.isInteger(deps.slowRetryMs) && deps.slowRetryMs > 0 ? deps.slowRetryMs : 30_000;
   const slowMax = Number.isInteger(deps.slowRetryMax) && deps.slowRetryMax >= 0 ? deps.slowRetryMax : 20;
@@ -833,7 +833,7 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
         const oldest = pending.keys().next().value; // Map 按插入序 ⇒ 首个即最旧
         if (oldest === undefined) break;
         pending.delete(oldest);
-        log('warn', 'detached pending-terminal registry at hard cap, evicted oldest (portal reaper backstops)', { evicted_run_id: oldest, cap: HARD_CAP });
+        log('warn', 'detached pending-terminal registry at hard cap, evicted oldest (re-claim reconcile backstops; local slot reclaim limited)', { evicted_run_id: oldest, cap: HARD_CAP });
       }
     }
     pending.set(runId, childCtx);
@@ -883,9 +883,9 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
       if (r.done) { succeed(r.res); return; }
       n += 1;
       if (n >= slowMax) {
-        // 评审 #1322 五轮 P1-1：慢重试到顶 ⇒ **从待报终态表删条目**（之后不再播种，交 portal reaper / re-claim 兜底收敛），避免条目永久滞留。
+        // 评审 #1322 五轮 P1-1：慢重试到顶 ⇒ **从待报终态表删条目**（之后不再播种，交 re-claim 后 reconcile 判 interrupted 兜底（portal reaper 不碰本地名册；槽位回收受限）），避免条目永久滞留。
         if (pending) pending.delete(runId);
-        log('error', 'detached child terminal slow retries exhausted, dropped from pending (portal reaper / re-claim backstops)', { run_id: runId, slowAttempts: n });
+        log('error', 'detached child terminal slow retries exhausted, dropped from pending (re-claim reconcile backstops; local slot reclaim limited)', { run_id: runId, slowAttempts: n });
         return;
       }
       tick();
