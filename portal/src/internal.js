@@ -3185,7 +3185,7 @@ export async function createSubagentSession(pool, {
                 q.claim_token, q.lease_until,
                 (SELECT split_part(t.dedup_key, ':input:', 2)
                    FROM transcript_rounds t
-                  WHERE t.transcript_key = r.session_id AND t.dedup_key LIKE $2
+                  WHERE t.transcript_key = r.session_id::text AND t.dedup_key LIKE $2
                   ORDER BY t.round, t.append_seq
                   LIMIT 1) AS task_message_id
            FROM runs r JOIN run_queue q ON q.run_id = r.id
@@ -3194,6 +3194,9 @@ export async function createSubagentSession(pool, {
           LIMIT 1`,
         [childSessionId, `${childSessionId}:input:%`],
       );
+      // ⚠ `transcript_rounds.transcript_key` 是 **text**（它可以是 session id 也可以是 runId），
+      //   而 `runs.session_id` 是 **uuid** ⇒ 子查询里的等值必须写 `r.session_id::text`（真 PG 直接
+      //   报 42883 `operator does not exist: text = uuid`；假池不解析类型 ⇒ 只有真库能挡住）。
       const row = existing.rows?.[0];
       // 幂等判据①（**事务内**读，与上面同一个快照）：取子会话已存的那句 task，走的是 claim 取
       // ticket.task 的同一条取文路（`fetchInputTextByMessageId` ⇒ `<子会话>:input:<messageId>` 点查）。
