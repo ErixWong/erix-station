@@ -223,7 +223,14 @@ export class FakeInternalPool {
     if (sql.includes('SELECT id, session_id, status') && sql.includes('FROM runs') && sql.includes('WHERE id')) {
       const runId = params[0];
       const r = this._run(runId);
-      return { rows: r ? [{ id: r.id, session_id: r.session_id, status: r.status, trigger_kind: r.trigger_kind ?? null }] : [] };
+      if (!r) return { rows: [] };
+      // A1（评审 cp-2612262214）：**按 SELECT 列清单投影**。以前无论调用方选没选 `trigger_kind` 都回它
+      // ⇒ 把产品里那个投影删掉、fake 照样给值 ⇒ 「投影还在不在」测不出来。现在 SQL 里没点名
+      // `trigger_kind` 就不回这一列（其余列不动：多个列只会让调用方多拿到一个 undefined，不会默默编造事实）。
+      const selectPart = sql.slice(0, sql.search(/\bFROM\b/i) < 0 ? sql.length : sql.search(/\bFROM\b/i));
+      const row = { id: r.id, session_id: r.session_id, status: r.status };
+      if (/\btrigger_kind\b/.test(selectPart)) row.trigger_kind = r.trigger_kind ?? null;
+      return { rows: [row] };
     }
 
     // ---- assertClaimToken / heartbeat / release / events 读 run_queue 单行 ----

@@ -25,7 +25,7 @@ const PARENT_CLAIM = 'parent-claim-token';
 class Pool {
   constructor({ sessions = [], runs = [], leases = [], childSessions = [], childRows = [], parentSessionMissing = false,
     platformPromptRow, platformPromptThrows, fdeGitHost, parentRunStatus, inputTextReadFails,
-    compensationThrows, compensationNoRow, connectThrowsAt } = {}) {
+    compensationThrows, compensationNoRow, compensateWhileCancelling, connectThrowsAt } = {}) {
     this.parentSessionMissing = parentSessionMissing;
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
@@ -76,6 +76,8 @@ class Pool {
     this.compensationThrows = compensationThrows === true;
     // issue #1302 T7.1：造「子已被别人收掉」⇒ 补偿的 `UPDATE … WHERE status='running'` 命中 0 行。
     this.compensationNoRow = compensationNoRow === true;
+    // issue #1302 D2（评审 cp-2612262214）：补偿前子已被级联停止标成 `cancelling` 的交错。
+    this.compensateWhileCancelling = compensateWhileCancelling === true;
     // P2（评审 cp-2612261730）：让「取连接」这一步自己失败（池耗尽 / 连接报错都发生在 connect() 上）。
     // 按第几次 `connect()` 抛：主流程占第 1 次，补偿的第 2 次才是要害（放 try 外就会 500）。
     this.connectThrowsAt = connectThrowsAt ?? 0;
@@ -240,15 +242,21 @@ class Pool {
       && q.includes('parent_run_not_active_after_child_commit')) {
       if (this.compensationThrows === true) throw new Error('compensation update exploded');
       if (this.compensationNoRow === true) return { rows: [], rowCount: 0 }; // 已被 reaper/worker 收掉
-      const run = this.insertedRuns.find((r) => r.id === params[0] && r.status === 'running');
-      if (!run) return { rows: [], rowCount: 0 };
+      const run = this.insertedRuns.find((r) => r.id === params[0]);
+      // D2（评审 cp-2612262214）：造「级联停止已抢先把子标成 cancelling」的交错。
+      if (this.compensateWhileCancelling === true && run && run.status === 'running') run.status = 'cancelling';
+      // ⚠ 先态闸门**按 SQL 文本**定（不拿假池自己的规则兼容产品）：SQL 只捞 `status = 'running'`
+      // 时，一条 `cancelling` 的子就是命中 0 行——产品不放宽 WHERE，D2 用判据就红在这里。
+      const acceptsCancelling = /status IN \(\s*'running',\s*'cancelling'\s*\)/.test(q);
+      const hit = run && (run.status === 'running' || (acceptsCancelling && run.status === 'cancelling'));
+      if (!hit) return { rows: [], rowCount: 0 };
       run.status = 'failed';
       run.error = JSON.parse(params[1]);
       run.termination = { reason: 'aborted', detail: 'parent_run_not_active_after_child_commit' };
       run.ended_at = new Date();
       // issue #1302 T7.1：产品的 `RETURNING` 现在多取 `session_id`（子的 seq 轴在子会话上），
-      // 假池照真库一样把它回出去。
-      return { rows: [{ id: run.id, session_id: run.session_id }], rowCount: 1 };
+      // 假池照真库一样把它回出去（`status_after` 同理：`RETURNING` 回的是**新**列）。
+      return { rows: [{ id: run.id, session_id: run.session_id, status_after: 'failed' }], rowCount: 1 };
     }
     if (q.includes('UPDATE run_queue') && q.includes("SET status = 'cancelled'")) {
       const queue = this.insertedQueue.find((x) => x.run_id === params[0]);
@@ -1194,6 +1202,29 @@ test('#1302 T7.1 补偿同事务合成 run_end（子会话界面不会永远挂�
   const ins = sqls.findIndex((s) => /INSERT INTO run_events/.test(s));
   assert.ok(begins.length === 2 && commits.length === 2, `补偿必须另开一个小事务：${JSON.stringify(pool.txLog)}`);
   assert.ok(ins > begins[1] && ins < commits[1], `run_end 的 INSERT（${ins}）必须在补偿事务内（BEGIN=${begins[1]} / COMMIT=${commits[1]}）`);
+});
+
+test('#1302 D2 交错：子已被级联停成 `cancelling` ⇒ 补偿仍必须收掉它（不得留永久 cancelling）', async () => {
+  // 现场（评审 cp-2612262214）：子的队列行**生下来就是 `claimed` + 90s 租约** ⇒ 级联停止把它归入
+  // 「有活租约」而标成 `cancelling`；随后创建流程的提交后复核才发现父不可派生。旧补偿只捞
+  // `status='running'` ⇒ 命中 0 行却照样把队列行改成 `cancelled` ⇒ 永不被领、reaper 也只扫
+  // `claimed`+过期租约 ⇒ 子永远挂在 `cancelling`（界面永远转圈，而实际上已经没人会跑它）。
+  const pool = basePool({
+    runs: [{ id: PARENT_RUN, session_id: PARENT_SESSION, status: 'running' }],
+    parentRunStatus: (phase) => (phase === 'postcommit' ? 'cancelling' : 'running'),
+    compensateWhileCancelling: true,
+  });
+  const err = await expectError(callTask(pool), { status: 409, code: 'parent_run_not_active' });
+  assert.equal(err.details.compensated, true,
+    '补偿必须真的改到行（旧实现只捞 running ⇒ 命中 0 行 ⇒ false，子永久 cancelling）');
+
+  const childRun = pool.insertedRuns[0];
+  assert.equal(childRun.status, 'failed', 'cancelling → failed 是合法边（validateTransition），必须收干');
+  assert.equal(childRun.termination.detail, 'parent_run_not_active_after_child_commit');
+  assert.equal(childRun.error.last_reason, 'parent_run_not_active');
+  assert.equal(pool.insertedQueue[0].status, 'cancelled', '队列行同步收掉');
+  assert.equal((pool.runEvents ?? []).filter((e) => e.type === 'run_end').length, 1,
+    '终态事件也必须补上（否则行虽终态、子会话页面依旧挂「运行中」）');
 });
 
 test('#1302 T7.1 反例：补偿没改到行（已被别人收掉）⇒ 不得凭空合成 run_end', async () => {

@@ -1608,6 +1608,19 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
     if (runEnds.length > 0) runEndsBySession.set(s.id, runEnds);
 
     if (childIds.length > 0) {
+      // D3（评审 cp-2612262214）：**锁序必须是 `父 chat_sessions → 子 chat_sessions（按 id）→ runs → run_queue`**。
+      // 为什么：级联段下面会先 UPDATE 子 `runs`、再 `allocSeq` 去 UPDATE 子 `chat_sessions`；而「直接停
+      // 那个子会话」（`stopSession(子会话)`）是先 `FOR UPDATE` 锁住子 `chat_sessions`、再等同一条 `runs`。
+      // 两者并发 ⇒ 一个持 run 等 session、一个持 session 等 run，正好成环。这里在**任何写之前**按 `id`
+      // 序把子会话行锁住，级联就与本模块自己的 `sessions → runs` 口径对齐（子会话那条路径也是这个序）。
+      // 与 `createSubagentSession` 不成环：它锁的是**父 `runs`** 行（`FOR UPDATE`）然后 INSERT 子会话新行，
+      // 与新行 INSERT 争的是索引键而不是已存在行；级联锁的是**已存在的子会话行**，且从不回头碰父 `runs`。
+      // （reaper 是 `runs → sessions` 的反向序，但那是本文件之外的既有形状：父路径 stopSession 早就这么走，
+      //   两边都是短事务，真撞上由 Postgres 断一方、reaper 下一轮或用户重按即可——不在本单改其锁序。）
+      await client.query(
+        `SELECT id FROM chat_sessions WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE /* #1302 cascade lock children */`,
+        [childIds],
+      );
       // 幂等重放（重复点停止）：子**在本次调用之前**就已经在 `cancelling` ⇒ 不写任何东西，但必须
       // **报出来**——否则第二次停止会因为「父已终态 + 子无可写」掉进 409 `no_active_run`，而界面上
       // 那次停止明明还没收敛完。
@@ -1634,21 +1647,37 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
       // `detail` 按先态分两种真话：`queued`（从未开始）⇒ `cancelled_before_start`，与父那条同值
       // （也让下面的幂等重放读认得它）；`running`（已开始、执行体已死）⇒ `cancelled_no_live_worker`，
       // 不说谎成「没开始」。
+      // S1（评审 cp-2612262214）：旧写法 `UPDATE runs … RETURNING status AS previous_status` 在真 PG 里
+      // 拿到的是**更新后**的值（恒 `finished`）⇒ `queued` 子永远不会被写 `messages.cancelled_at`，
+      // 合成事件的 detail 也恒是 `cancelled_no_live_worker`（说「执行体已死」而它从未开始）。
+      // 假池当时自己存了旧值 ⇒ 两边都不红。现在先 CTE 取出（并锁定）目标行与**先态**，再 UPDATE，
+      // `previous_status` 取自 CTE 投影——真库上这个值就是先态，与 `SET` 里那个 `CASE` 同源。
       const childTerminal = await client.query(
-        `UPDATE runs
-            SET status = 'finished',
-                termination = CASE WHEN status = 'queued'
-                      THEN '{"reason":"aborted","detail":"cancelled_before_start"}'::jsonb
-                      ELSE '{"reason":"aborted","detail":"cancelled_no_live_worker"}'::jsonb END,
-                cancel_requested_at = COALESCE(cancel_requested_at, now()),
-                ended_at = now()
-          WHERE session_id = ANY($1::uuid[]) AND status IN ${ACTIVE_RUN_STATES_UNFINISHED}
-            AND NOT EXISTS (SELECT 1 FROM run_queue q
-                             WHERE q.run_id = runs.id AND q.status = 'claimed' AND q.lease_until > now())
-          RETURNING id, session_id, status AS previous_status /* #1302 cascade terminal */`,
+        `WITH target AS (
+            SELECT r.id, r.session_id, r.status
+              FROM runs r
+             WHERE r.session_id = ANY($1::uuid[]) AND r.status IN ${ACTIVE_RUN_STATES_UNFINISHED}
+               AND NOT EXISTS (SELECT 1 FROM run_queue q
+                                WHERE q.run_id = r.id AND q.status = 'claimed' AND q.lease_until > now())
+           ),
+           locked AS (
+             UPDATE runs
+                SET status = 'finished',
+                    termination = CASE WHEN target.status = 'queued'
+                          THEN '{"reason":"aborted","detail":"cancelled_before_start"}'::jsonb
+                          ELSE '{"reason":"aborted","detail":"cancelled_no_live_worker"}'::jsonb END,
+                    cancel_requested_at = COALESCE(runs.cancel_requested_at, now()),
+                    ended_at = now()
+               FROM target
+              WHERE runs.id = target.id
+              RETURNING runs.id AS run_id, target.session_id AS session_id,
+                        target.status AS previous_status
+           )
+         SELECT run_id, session_id, previous_status FROM locked /* #1302 cascade terminal */`,
         [childIds],
       );
       for (const row of childTerminal.rows) {
+        const runId = row.run_id ?? row.id; // CTE 投影叫 `run_id`；假库可能按旧名回 ⇒ 两个名字都接
         // 出队 + 消息标记 + 合成 run_end：三条都与父的两条路径同口径（#277-A2 / #346 / F3）。
         // 与父的唯一差别：`cancelled_at` 只给**从未开始**（`queued`）的那批——`running` 过的子
         // 已经执行到一半，把它的输入判成「未执行」是撒谎（#346 的原口径）。
@@ -1656,7 +1685,7 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
           await client.query(
             `UPDATE messages SET cancelled_at = now()
               WHERE run_id = $1 AND role = 'user' AND cancelled_at IS NULL`,
-            [row.id],
+            [runId],
           );
         }
         const q = await client.query(
@@ -1664,7 +1693,7 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
               SET status = 'cancelled', claim_token = NULL, owner_container_id = NULL,
                   lease_until = NULL, claimed_at = NULL
             WHERE run_id = $1 RETURNING attempts`,
-          [row.id],
+          [runId],
         );
         const payload = {
           termination: { reason: 'aborted', detail: row.previous_status === 'queued' ? 'cancelled_before_start' : 'cancelled_no_live_worker' },
@@ -1677,11 +1706,11 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
           `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
            VALUES ($1, $2, $3, $4, 'run_end', $5, now())
            ON CONFLICT (run_id, client_event_id) DO NOTHING`,
-          [row.id, row.session_id, seq, `${row.id}:final:run_end`, JSON.stringify(payload)],
+          [runId, row.session_id, seq, `${runId}:final:run_end`, JSON.stringify(payload)],
         );
         if (!runEndsBySession.has(row.session_id)) runEndsBySession.set(row.session_id, []);
-        runEndsBySession.get(row.session_id).push({ run_id: row.id, seq, payload });
-        cascaded.push({ id: row.id, session_id: row.session_id, status: 'finished' });
+        runEndsBySession.get(row.session_id).push({ run_id: runId, seq, payload });
+        cascaded.push({ id: runId, session_id: row.session_id, status: 'finished' });
       }
 
       // 子·第 2 步：有活租约（含「已领走但还 queued」）⇒ `cancelling`，等 worker 经 U2 报终态；

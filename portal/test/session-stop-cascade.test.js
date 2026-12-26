@@ -94,18 +94,37 @@ class CascadePool {
       return { rows: kids, rowCount: kids.length };
     }
 
+    // ---- #1302 D3：级联开头的子会话预锁（`… ORDER BY id FOR UPDATE`）----
+    // 不仿真锁语义，但必须**登记在日志里**：D3 的判据是「它排在任何子 `runs` 写之前」。
+    if (s.includes('#1302 cascade lock children')) {
+      const ids = params[0];
+      const rows = [...this.sessions.values()]
+        .filter((x) => ids.includes(x.id))
+        .sort((a, b) => (a.id < b.id ? -1 : 1))
+        .map((x) => ({ id: x.id }));
+      return { rows, rowCount: rows.length };
+    }
+
     // ---- #1302 级联第 1 步：无活租约的活跃子 run ⇒ 直接终态（detail 按先态分两种真话）----
     if (s.includes('#1302 cascade terminal')) {
       const ids = params[0];
+      // S1（评审 cp-2612262214）：**照真 PG 的 `RETURNING` 语义**——它回的是**更新后**的列。
+      // 产品现在从 CTE 投影里取先态（`target.status AS previous_status`）⇒ 假池给先态；
+      // 产若退回旧写法（`RETURNING … status AS previous_status`）⇒ 这里就得给**新值** `finished`，
+      // 于是 `queued` 子的 `cancelled_at` 与 detail 判据当场红——以前是假池自己存了旧值，两边都不红。
+      const priorFromCte = /target\.status AS previous_status/.test(s);
       const hit = this.runs.filter((r) => ids.includes(r.session_id)
         && ['queued', 'running'].includes(r.status) && !this.claimedLive(r.id));
       return { rows: hit.map((r) => {
-        const previous_status = r.status;
+        const before = r.status;
         r.status = 'finished';
-        r.termination = { reason: 'aborted', detail: previous_status === 'queued' ? 'cancelled_before_start' : 'cancelled_no_live_worker' };
+        r.termination = { reason: 'aborted', detail: before === 'queued' ? 'cancelled_before_start' : 'cancelled_no_live_worker' };
         r.cancel_requested_at = r.cancel_requested_at ?? new Date();
         r.ended_at = new Date();
-        return { id: r.id, session_id: r.session_id, previous_status };
+        // 列名照 SQL：CTE 投影叫 `run_id`（旧写法叫 `id`），假池按同样的名字回。
+        const key = /RETURNING runs\.id AS run_id/.test(s) ? 'run_id' : 'id';
+        return { [key]: r.id, id: r.id, run_id: r.id, session_id: r.session_id,
+          previous_status: priorFromCte ? before : r.status };
       }), rowCount: hit.length };
     }
 
@@ -412,4 +431,62 @@ test('T6.4 反例：本会话自己的活跃 run 仍是 run_in_progress（新守
   await assert.rejects(
     archiveSession(pool, { userId: UID, sessionId: PARENT }),
     (e) => e.code === 'run_in_progress', '父自己的 run 优先报既有码（前端已有文案）');
+});
+
+// ---------------------------------------------------------------------------
+// 评审 cp-2612262214 返工：S1（真 PG 的 RETURNING 回新值）与 D3（级联的锁序）
+// ---------------------------------------------------------------------------
+
+test('#1302 S1 先态必须来自 CTE：queued 子 ⇒ messages.cancelled_at 真写上、detail 是 cancelled_before_start', async () => {
+  // 撤掉修复就红：旧写法 `UPDATE runs … RETURNING status AS previous_status` 在真 PG 里拿到的是
+  // **更新后**的值（恒 `finished`），本用例的假池现在照真库语义回新值 ⇒ `cancelled_at` 不会写、
+  // detail 会说成 `cancelled_no_live_worker`（对一条从未开始的子撒谎）。
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-queued', status: 'queued', lease: 'none' }],
+  });
+  await stop(pool);
+
+  assert.equal(pool.run('child-queued').termination.detail, 'cancelled_before_start',
+    '从未开始的子：detail 必须是 cancelled_before_start');
+  const msg = pool.messages.find((m) => m.run_id === 'child-queued');
+  assert.ok(msg && msg.cancelled_at, '#346：从未执行的那条用户输入必须打 cancelled_at');
+  assert.equal(pool.eventsOf('child-queued')[0].payload.termination.detail, 'cancelled_before_start',
+    '合成 run_end 的 detail 与真值同源');
+});
+
+test('#1302 S1 反例：running 过的子不改口成 before_start，也不许把它的输入判成未执行', async () => {
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [{ sessionId: CHILD, runId: 'child-ran', status: 'running', lease: 'expired' }],
+  });
+  await stop(pool);
+  assert.equal(pool.run('child-ran').termination.detail, 'cancelled_no_live_worker');
+  const msg = pool.messages.find((m) => m.run_id === 'child-ran');
+  assert.equal(msg.cancelled_at, null, '它已经执行到一半，把输入判成「未执行」是撒谎（#346 原口径）');
+});
+
+test('#1302 D3 锁序：级联必须在写子 runs 之前，先按 id 把子会话行 FOR UPDATE 锁住', async () => {
+  // 并发对手是「直接停那个子会话」：它先 FOR UPDATE 子 chat_sessions 再等同一条 runs。
+  // 级联若先写 runs 再 allocSeq(子会话)，两边就成环。锁序：子会话(按 id) → runs → run_queue。
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-done', status: 'finished', lease: 'none', termination: { reason: 'end_turn' } },
+    children: [
+      { sessionId: CHILD, runId: 'child-queued', status: 'queued', lease: 'none' },   // 终态分支
+      { sessionId: CHILD2, runId: 'child-live', status: 'running', lease: 'live' },   // cancelling 分支
+    ],
+  });
+  await stop(pool);
+
+  const j = pool.sqlJournal;
+  const lockAt = j.findIndex((s) => s.includes('#1302 cascade lock children'));
+  assert.ok(lockAt >= 0, '级联段必须有一条子会话预锁（撤掉修复 ⇒ 这里就是 -1）');
+  const lockSql = j[lockAt];
+  assert.match(lockSql, /ORDER BY id\s+FOR UPDATE/, '按 id 定序 + 真锁（不是普通 SELECT）');
+
+  for (const marker of ['#1302 cascade terminal', '#1302 cascade cancelling', 'UPDATE chat_sessions SET last_seq', 'UPDATE run_queue']) {
+    const at = j.findIndex((s) => s.includes(marker));
+    if (at < 0) continue; // 该分支这次没走到（两个子已覆盖两条写分支）
+    assert.ok(lockAt < at, `${marker}（#${at}）必须排在子会话预锁（#${lockAt}）之后，否则与「直接停子会话」成环`);
+  }
 });

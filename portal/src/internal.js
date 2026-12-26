@@ -3050,14 +3050,23 @@ async function compensateAbandonedChildRun(pool, { runId, status, log }) {
       retryable: false,
       last_reason: 'parent_run_not_active',
     };
+    // D2（评审 cp-2612262214）：**补偿必须能收掉已被级联标成 `cancelling` 的子**。
+    // 交错现场：`createSubagentSession` 建的队列行**生下来就是 `claimed` + 90s 租约**（下面 :3576 那段），
+    // 所以级联停止会把它归到「有活租约」⇒ `cancelling`；随后创建流程的提交后复核才发现父不可派生。
+    // 旧写法只捞 `status='running'` ⇒ 命中 0 行，但它**仍会把队列行改成 `cancelled`**，而：
+    //   · 没有 worker 会启动它（队列行已 `cancelled`，永不再被领）；
+    //   · reaper 的候选只扫 `q.status='claimed' AND q.lease_until < now()`（见 :2691）⇒ 也扫不到；
+    //   · 于是子永远挂在 `cancelling`。这就是「行没人收、事件没人写」的真孤儿。
+    // `cancelling → failed` 在本站状态机里是合法边（`validateTransition`：`internal.js:159-160`），
+    // 而 `termination` 仍是 `aborted/parent_run_not_active_after_child_commit` ⇒ 写法不变，只放宽 WHERE。
     const run = await client.query(
       `UPDATE runs
           SET status = 'failed',
               error = $2::jsonb,
               termination = '{"reason":"aborted","detail":"parent_run_not_active_after_child_commit"}'::jsonb,
               ended_at = now()
-        WHERE id = $1 AND status = 'running'
-        RETURNING id, session_id /* #1302 compensation terminal */`,
+        WHERE id = $1 AND status IN ('running', 'cancelling') /* #1302 compensation terminal */
+        RETURNING id, session_id, status AS status_after /* #1302 compensation terminal */`,
       [runId, JSON.stringify(terminalError)],
     );
     const q = await client.query(
