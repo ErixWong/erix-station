@@ -180,6 +180,7 @@ Creation/archival/delete rules:
   - `macro`: platform macro sessions (`origin` like `macro:<template>` or macro run association); `subject_id` identifies the macro run/template. Macro review sessions (`origin` like `review:<macroRunId>`) are mapped here as macro-related sessions, not silently reclassified as owner application sessions; resolver gives the existing cwd/workspace and restricts visibility.
   - `system`: platform/system work sessions that are not macro/evaluation/application; `subject_id` identifies the internal system object. `chat_sessions.user_id` remains NOT NULL (use the real owner/service account id; there is no nullable system user); resolver restricts visibility and never exposes these on the bookshelf.
   - `documentation`: platform-side documentation agent runs; `subject_id` = application ID; resolver gives the review snapshot workspace and documentation write capability (via runner tool), visible to reviewer/admin; not an owner application session. Used for background doc refresh on project-upgrade/release gates.
+  - `agent_api`: external agent capability sessions created through `/api/agent/*`; `subject_id` = the `api_tokens` credential that owns the session; resolver has no cwd/workspace, authorizes by token owner, and these sessions run container-less. See [agent-api.md](agent-api.md).
   - `legacy`: unmappable old sessions (hidden/unknown cwd, ambiguous origin). `subject_id` = old cwd or session id; resolver is read-only/audit-only, rejects new writable runs, and migration reports every legacy session. Do not leave unmappable rows without a resolver or writable capability.
   - Future `transition` / `release`: approval discussion sessions attached to a transition/release object; resolver points to the application snapshot/repo; not required for v1 but the generic binding leaves room.
 - `session_coach` is **not** a subject; it is attached state on an existing chat session (keyed by `session_id`) and follows that session's subject/resolver.
@@ -326,6 +327,7 @@ Creation/archival/delete rules:
   - Approvals and details use UI / normal API.
 - **Platform capabilities for agents are runner tools, not MCP**: the agent-facing port tools (`port.list` / `port.claim` / `port.revoke`) and any future platform capability used by an internal agent run through runner tools calling the portal internal API with the agentd per-container token. No in-platform MCP server and no internal API token are needed.
 - The `/MCP` endpoint remains for future external clients (for example existing `api_tokens` `st_` Bearer); it is not the transport for platform-internal agent capabilities.
+- The **external agent capability API** (`/api/agent/*`: create/continue/query/fetch-history sessions, SSE, caller-provided tools, container-less runs) is a dedicated surface defined in [agent-api.md](agent-api.md); it is not MCP.
 - Existing MCP permission model is kept unchanged.
 - If external platform-capability calls ever go through `/MCP`, their logs merge into existing `mcp_call_logs`; no separate platform-capability log table.
 - Azure repository listing via MCP is deferred and does not affect the overall architecture.

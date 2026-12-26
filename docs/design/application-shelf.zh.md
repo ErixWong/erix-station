@@ -181,6 +181,7 @@
   - `macro`：平台 macro session（`origin` 类似 `macro:<template>` 或 macro run 关联）；`subject_id` 标识 macro run/template。macro 审查 session（`origin` 类似 `review:<macroRunId>`）也归为 macro 相关 session，不被静默重分类成 owner application session；resolver 给现有 cwd/工作区并限制可见性。
   - `system`：不属于 macro/evaluation/application 的平台/系统工作 session；`subject_id` 标识内部系统对象。`chat_sessions.user_id` 仍为 NOT NULL（用真实 owner/服务账号 id；不存在可空 system user）；resolver 限制可见性，永不出现在书架。
   - `documentation`：平台侧文档 agent 的 run；`subject_id` = application ID；resolver 给评审快照工作区和文档写入能力（经 runner tool），reviewer/admin 可见；不是 owner application session。用于 project 升级/发版门禁时的后台文档刷新。
+  - `agent_api`：经 `/api/agent/*` 创建的外部 agent 能力会话；`subject_id` = 拥有该会话的 `api_tokens` 凭证；resolver 无 cwd/工作区，按令牌属主授权；这类会话无容器执行。见 [agent-api.zh.md](agent-api.zh.md)。
   - `legacy`：不可映射的旧 session（隐藏/未知 cwd、origin 模糊）。`subject_id` = 旧 cwd 或 session id；resolver 只读/审计，拒绝新可写 run；迁移逐条报告。不可映射行不能没有 resolver 或获得可写能力。
   - 未来 `transition` / `release`：挂在流转/发版对象上的审批讨论 session；resolver 指向 application 快照/仓库；v1 不要求，但泛化绑定留了空间。
 - `session_coach` **不是** subject；它是挂在既有 chat session 上的状态（按 `session_id`），跟随该 session 的 subject/resolver。
@@ -327,6 +328,7 @@
   - 审批与详情走 UI / 普通 API。
 - **给 agent 的平台能力走 runner tools，不走 MCP**：agent 侧端口工具（`port.list` / `port.claim` / `port.revoke`）以及未来内部 agent 使用的平台能力，都走 runner tools，用 agentd per-container token 调 portal internal API；不需要平台内置 MCP server，也不需要内部 API token。
 - `/MCP` 端点留给未来外部客户端（例如现有 `api_tokens` `st_` Bearer）；它不是平台内部 agent 能力的传输通道。
+- **对外 agent 能力接口**（`/api/agent/*`：建会话/续跑/查询/取回历史、SSE、调用方自带工具、无容器 run）是独立接口面，定义见 [agent-api.zh.md](agent-api.zh.md)；它不是 MCP。
 - 沿用现有 MCP 权限模型。
 - 若未来外部平台能力调用走 `/MCP`，日志并入现有 `mcp_call_logs`；不另设平台能力日志表。
 - 经 MCP 列 Azure 仓库清单后续再议，不影响整体架构。
