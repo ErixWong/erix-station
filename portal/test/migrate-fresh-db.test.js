@@ -423,9 +423,11 @@ test('0041 撤 run_checkpoints：全新库跑到 head、表确实不在、DROP �
       // includes('0041') 断「0041 确在链上」，head 断「链末」——两件事。
       assert.ok(versions.includes('0041-retire-run-checkpoints'),
         '台账必须有 0041（迁移 runner 真的应用了它，而不是只躺在目录里）');
-      assert.equal(versions[versions.length - 1], '0063-login-auth-methods',
-        'head 就是 0063-login-auth-methods（#1214 片 1a 登录认证三开关；0057 之后追加至 63；只在有 PG 时跑）');
-      assert.equal(versions.length, computeExpectedVersions().length, '台账 = baseline + 全部增量');
+      // #1015：原来这里把 head 硬钉成历史字符串（`0063-login-auth-methods`），迁移目录一往前走它就烂
+      //（而且这文件只在设了 TEST_DATABASE_URL 时才跑 ⇒ CI 里永远看不见）。
+      // 改成与迁移目录现算的清单**逐项**比：以后加迁移不用改这里，还比原来更严（中间漏一版也会红）。
+      assert.deepEqual(versions, computeExpectedVersions(),
+        '台账必须逐项等于当前迁移目录（baseline + 全部增量）');
 
       // ② 表真的不在了（`to_regclass` 不存在给 NULL，不因缺表报错）。
       const gone = await pool.query(`SELECT to_regclass('public.run_checkpoints') AS reg`);
@@ -496,7 +498,8 @@ test('0054-password-reset-codes：全新库建表成功、整文件重放两次�
       const ledger = await pool.query('SELECT version FROM schema_migrations ORDER BY version');
       const versions = ledger.rows.map((r) => r.version);
       assert.ok(versions.includes('0054-password-reset-codes'), '台账必须有 0054（runner 真应用了它）');
-      assert.equal(versions[versions.length - 1], '0063-login-auth-methods', '0054 之后 0063 是当前 head（#1214 片 1a）');
+      assert.deepEqual(versions, computeExpectedVersions(),
+        '台账必须逐项等于当前迁移目录（baseline + 全部增量）');
 
       // 建表确实到位（to_regclass 不存在给 NULL）。
       assert.notEqual(
@@ -593,7 +596,9 @@ test('0057-runs-model：chat_sessions.model 有非 NULL 值 ⇒ 迁移中止且�
       await pool.query(`ALTER TABLE chat_sessions ADD COLUMN model text`);
       await pool.query(`
         WITH u AS (
-          INSERT INTO users (login, email) VALUES ('guardrail-user', 'guardrail@e.io') RETURNING id
+          -- 0064 起 users.role_id 是 NOT NULL（角色表）⇒ 造行必须带上；这几格只在有 PG 时才跑，
+          -- 0064 之后一直红着没人看见（#1015 同类）。
+          INSERT INTO users (login, email, role_id) VALUES ('guardrail-user', 'guardrail@e.io', (SELECT id FROM roles WHERE name = 'fde')) RETURNING id
         ), p AS (
           INSERT INTO projects (user_id, name, repo_url, root_path, slot)
                SELECT id, 'guardrailproj', 'file:///srv/guardrailproj.git', '~/projects/guardrailproj', 0
@@ -666,7 +671,7 @@ test('0057-runs-model：裸跑逐语句（模拟 psql -f 无事务包装）⇒ �
       await pool.query(`ALTER TABLE chat_sessions ADD COLUMN model text`);
       await pool.query(`
         WITH u AS (
-          INSERT INTO users (login, email) VALUES ('bare-user', 'bare@e.io') RETURNING id
+          INSERT INTO users (login, email, role_id) VALUES ('bare-user', 'bare@e.io', (SELECT id FROM roles WHERE name = 'fde')) RETURNING id
         ), p AS (
           INSERT INTO projects (user_id, name, repo_url, root_path, slot)
                SELECT id, 'bareproj', 'file:///srv/bareproj.git', '~/projects/bareproj', 0
@@ -739,7 +744,7 @@ test('0057-runs-model：预检表锁堵并发写窗口（SHARE ROW EXCLUSIVE 挡
       await boot.query(`ALTER TABLE chat_sessions ADD COLUMN model text`);
       await boot.query(`
         WITH u AS (
-          INSERT INTO users (login, email) VALUES ('race-user', 'race@e.io') RETURNING id
+          INSERT INTO users (login, email, role_id) VALUES ('race-user', 'race@e.io', (SELECT id FROM roles WHERE name = 'fde')) RETURNING id
         ), p AS (
           INSERT INTO projects (user_id, name, repo_url, root_path, slot)
                SELECT id, 'raceproj', 'file:///srv/raceproj.git', '~/projects/raceproj', 0

@@ -46,6 +46,8 @@ import {
   lockLastAdminGuard,
   resolveDefaultRole,
   resolveBootstrapAdminRole,
+  LOGIN_CHARSET_RE,
+  LOGIN_CHARSET_MESSAGE_ZH,
 } from './admin.js';
 
 function usage() {
@@ -253,6 +255,12 @@ async function bootstrapAdmin(values) {
     console.error('--login is required');
     process.exit(2);
   }
+  // issue #1295：字符集与 `admin.createUser` / 迁移 0072 同一口径（DB 的 CHECK 是兵）。
+  if (!LOGIN_CHARSET_RE.test(String(login).trim())) {
+    // eslint-disable-next-line no-console
+    console.error(LOGIN_CHARSET_MESSAGE_ZH);
+    process.exit(2);
+  }
   const config = loadConfig();
   // bootstrap-admin 属 bootstrap 操作：用 bootstrap 超级用户（BOOTSTRAP_DATABASE_URL）执行迁移与写 users。
   const pool = createPool(config.bootstrapDatabaseUrl);
@@ -342,6 +350,10 @@ export async function bootstrapAdminAccount(pool, {
   if (typeof login !== 'string' || login.trim() === '') {
     throw new BootstrapError('login_required', '--login is required', 2);
   }
+  // issue #1295：字符集与 `admin.createUser` / 迁移 0072 同一口径（DB 的 CHECK 是兵）。
+  if (!LOGIN_CHARSET_RE.test(login.trim())) {
+    throw new BootstrapError('login_invalid', LOGIN_CHARSET_MESSAGE_ZH, 2);
+  }
   return withCliTransaction(pool, async (client) => {
     await lockLastAdminGuard(client);
     let resolved;
@@ -380,6 +392,12 @@ async function createUser(values) {
   if (!login) {
     // eslint-disable-next-line no-console
     console.error('--login is required');
+    process.exit(2);
+  }
+  // issue #1295：字符集与 `admin.createUser` / 迁移 0072 同一口径（DB 的 CHECK 是兵）。
+  if (!LOGIN_CHARSET_RE.test(String(login).trim())) {
+    // eslint-disable-next-line no-console
+    console.error(LOGIN_CHARSET_MESSAGE_ZH);
     process.exit(2);
   }
   const config = loadConfig();

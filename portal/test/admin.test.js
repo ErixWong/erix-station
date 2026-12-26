@@ -2045,6 +2045,10 @@ test('admin 面错误文案双语：英文态出英文、缺省出中文原文�
       { name: '字段超长（login）',
         req: (c) => fetch(`${base}/api/admin/users`, { method: 'POST', headers: jsonH(c), body: JSON.stringify({ login: 'l'.repeat(200), llm: TEST_LLM, git_host_id: TEST_GIT_HOST_ID }) }),
         zh: 'login 长度超过上限 128', en: 'login exceeds the limit of 128 characters' },
+      { name: 'login 字符集（非 ASCII）',
+        req: (c) => fetch(`${base}/api/admin/users`, { method: 'POST', headers: jsonH(c), body: JSON.stringify({ login: 'İsmail', llm: TEST_LLM, git_host_id: TEST_GIT_HOST_ID }) }),
+        zh: 'login 只能包含 ASCII 字母、数字与 . _ - @ +，且必须以字母或数字开头',
+        en: 'login may only contain ASCII letters, digits and . _ - @ +, and must start with a letter or digit' },
       { name: 'login 重复',
         req: (c) => fetch(`${base}/api/admin/users`, { method: 'POST', headers: jsonH(c), body: JSON.stringify({ login: 'root', password: 'ValidPass123', email: 'brandnew@example.test', fde_name: 'freshfde-9', llm: TEST_LLM, git_host_id: TEST_GIT_HOST_ID }) }),
         zh: 'login root 已被占用', en: 'login root is already taken' },
@@ -2078,6 +2082,45 @@ test('admin 面错误文案双语：英文态出英文、缺省出中文原文�
     assert.deepEqual(Object.keys(noDetails.error).sort(), ['code', 'message', 'retryable']);
     assert.equal(noDetails.error.code, 'not_found');
     assert.equal(noDetails.error.retryable, false);
+  } finally {
+    await close();
+  }
+});
+
+// ---- issue #1295：login 字符集限制（ASCII 字母/数字 + . _ - @ +，首字符必须是字母或数字）----
+// 只收 ASCII 的另一个原因：PG 的 lower()（简单映射）与 JS 的 toLowerCase()（完整映射）在 4 个
+// 非 ASCII 字母上结果不同（İ 最典型），限成 ASCII 后两侧在合法 login 上完全一致。
+test('#1295 login 字符集：非 ASCII / 空格 / 控制字符 / 首字符非字母数字 ⇒ 400；邮箱形状照常 201', async () => {
+  const { base, cookie, close } = await startAdminServer();
+  try {
+    const H = { cookie, 'content-type': 'application/json' };
+    const post = (body) => fetch(`${base}/api/admin/users`, {
+      method: 'POST', headers: H,
+      body: JSON.stringify({ password: 'whatever-1', git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM, ...body }),
+    });
+
+    // 拒绝：非 ASCII（土耳其 İ / 中文）、空白、控制字符、首字符不是字母数字
+    const badLogins = ['İsmail', '张三', 'foo bar', 'foo\u0000bar', '-leading', '.dot', '_under', '@at', '+plus', ''];
+    for (const [i, bad] of badLogins.entries()) {
+      const res = await post({
+        login: bad, email: `bad${i}@example.test`, fde_name: `bad-fde-${i}`,
+      });
+      const body = await res.json();
+      assert.equal(res.status, 400, `login=${JSON.stringify(bad)} 必须被拒：${JSON.stringify(body)}`);
+      assert.equal(body.error.code, 'validation_failed', `login=${JSON.stringify(bad)} 的错码`);
+      assert.equal(body.error.details?.field, 'login', `login=${JSON.stringify(bad)} 的 details.field`);
+    }
+
+    // 接受：字母数字 + . _ - @ +（login 可以是邮箱），首字符字母或数字
+    const goodLogins = ['alice-2', 'alice.test', 'alice_1', 'alice@example.com', 'alice+tag@example.com', '50xxa-b'];
+    for (const [i, good] of goodLogins.entries()) {
+      const res = await post({
+        login: good, email: `good${i}@example.test`, fde_name: `good-fde-${i}`,
+      });
+      const body = await res.json();
+      assert.equal(res.status, 201, `login=${good} 必须能建（${JSON.stringify(body)}）`);
+      assert.equal(body.user.login, good, `login=${good} 原样存`);
+    }
   } finally {
     await close();
   }

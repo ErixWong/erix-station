@@ -267,3 +267,17 @@ test('bootstrapAdminAccount：login 已存在（大小写无关）⇒ 拒（logi
   assert.equal(pool.users.length, 1);
   assert.ok(pool.statements.includes('ROLLBACK'));
 });
+
+// issue #1295：login 字符集与 `admin.createUser` / 迁移 0072 同一口径（ASCII 字母/数字 + . _ - @ +）。
+test('bootstrapAdminAccount：login 含非法字符（非 ASCII / 空格）⇒ 拒（login_invalid，exitCode 2），不 INSERT', async () => {
+  for (const bad of ['İsmail', '张三', 'foo bar']) {
+    const pool = new BootstrapPool({ roles: [role('r-admin', 'admin', true)], users: [] });
+    await assert.rejects(
+      () => bootstrapAdminAccount(pool, { login: bad, passwordHash: 'h', totpSecret: 't' }),
+      (e) => e instanceof BootstrapError && e.reason === 'login_invalid' && e.exitCode === 2,
+      `login=${JSON.stringify(bad)} 必须被拒`,
+    );
+    assert.equal(pool.users.length, 0, `login=${JSON.stringify(bad)} 绝不能建出账号`);
+    assert.equal(pool.statements.some((s) => s.includes('INSERT INTO users')), false, '不能发 INSERT');
+  }
+});

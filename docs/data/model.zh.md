@@ -56,7 +56,7 @@ DDL 全局约定（schema.sql 头部亦有注）：
 
 | 关键字段 | 语义 |
 |---|---|
-| `login` | 登录名。**库里保留输入的原始大小写**（显示保真），唯一性**大小写无关**（#1011）：载体是表达式唯一索引 `users_login_lower_ux`（建在 `lower(login)` 上，增量迁移 `0053`）；baseline `docs/data/schema.sql` 里的 `users_login_key`（原样列唯一约束）是**冻结件**，被 0053 `DROP CONSTRAINT` 后**不回写** baseline。所有按名查找走 SQL 侧 `lower(login) = lower($1)`（归一化只有 PG 一份实现） |
+| `login` | 登录名。**库里保留输入的原始大小写**（显示保真），唯一性**大小写无关**（#1011）：载体是表达式唯一索引 `users_login_lower_ux`（建在 `lower(login)` 上，增量迁移 `0053`）；baseline `docs/data/schema.sql` 里的 `users_login_key`（原样列唯一约束）是**冻结件**，被 0053 `DROP CONSTRAINT` 后**不回写** baseline。所有按名查找走 SQL 侧 `lower(login) = lower($1)`（归一化只有 PG 一份实现）。**字符集**（issue #1295，迁移 `0072`）：CHECK 约束 `users_login_charset_ck` 只允许 ASCII 字母/数字加 `.` `_` `-` `@` `+`，且必须以字母或数字开头（login 可以是邮箱地址）——与写侧 `admin.LOGIN_CHARSET_RE` 同一口径；0072 对存量不合规的 login fail closed（RAISE 并点名，绝不静默改名）。只收 ASCII 的另一个效果：PG 的 `lower()` 与 JS 的 `toLowerCase()` 在合法 login 上完全一致（两者在 4 个非 ASCII 大写字母上不同，`İ` 最典型） |
 | `email` | 邮箱。同样**原样存**、唯一性**大小写无关**：载体是表达式唯一索引 `users_email_lower_ux`（建在 `lower(email)` 上，迁移 `0053`），baseline 的 `users_email_key` 冻结不回写。「不同人共用同一 email」仍**不允许**（唯一性保留，只是变成大小写无关）；`email` 为 `NULL` **可多行**（Postgres 唯一约束/唯一索引都不管 `NULL`，现状即如此，0053 不改） |
 | `role_id` | uuid → `roles (id)`（`NOT NULL`，迁移 `0064`，issue #1237 切片 1）：一个用户**恰好属于一个角色**。它取代了旧的 `users.role` 枚举列——迁移 `0064` 先回填 `role_id`（`'admin'` → `admin` 角色行，其余一律 → `fde` 角色行，保守方向：历史脏值不会被升成管理员），再 `SET NOT NULL`，最后 `DROP COLUMN role`。**代码不再按角色名判断**：「管理员」= `roles.is_admin`（见 §1.51 `roles`）。**平台本地指派**（管理台 / `bootstrap-admin`），OIDC 只做认证、不从 claim 同步（裁决 2026-11-30，规格 §7.1） |
 | `fde_name` | FDE 标识 = 容器名 `fde-<name>` 的 `<name>`、预览域名首段；未建容器时 `NULL`。全表唯一 |
