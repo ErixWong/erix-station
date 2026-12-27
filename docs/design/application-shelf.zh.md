@@ -272,8 +272,8 @@
 ### 9.2 发布概念与流程
 
 - 发布是 `project` 的一个新版本。**版本号由平台自动生成**（按 application 单调递增的 `release_no`，展示为 `v1`、`v2`…；审批通过时原子分配；`UNIQUE(application_id, release_no)`）；owner 不填版本号、不打 tag。
-- **流程**：project owner 从业务面提交发布请求（`status=pending_precheck`；`source_branch` 默认 `main`；`commit_sha` 快照本地 `main` HEAD；发布说明可空）→ portal 在专用 reviewer 服务账号/容器（§3.5；不是 owner 容器；reviewer 容器缺失/忙时 release 保持 `pending_precheck`，平台供给/对账）上入队一条**预检 run**（`precheck_run_id`、`precheck_attempts`）**以及一条后台文档刷新 run**（`doc_refresh_run_id`，为该 release commit 更新文档，见 §8.2.1）→ **平台侧预检 agent** 验证发布的是什么版本：工作区干净/无未提交改动、分支存在、本地 commit 已推到 Git 托管远端分支且远端 commit 与快照一致、仓库可访问（Git 托管 fail-closed）→ 失败或文档刷新失败/超时则 `status=precheck_failed`，用 `precheck_note` 写清打回理由；owner 修复后重新提交，也可以把理由贴给自己的 agent → 预检与文档刷新都通过（`docs.source_commit = commit_sha`）则 `status=pending_approval` → admin 在业务面审批工作台批准/拒绝 → 通过时分配 `release_no` 并回填（`status=approved`）→ **手动交接步骤**：把已批准 commit/main 推送到 Azure 对应仓库分支。本设计止于该交接。
-- **预检执行/状态契约**：预检 run ticket 携带 `release_id`、`commit_sha`、`source_branch`、application/repo 上下文；复用现有 run_queue lease/attempts/reaper 和 review-workspace cwd 白名单。预检通过只读探针读取 owner 工作区/分支状态（`git status --porcelain`、`git rev-parse`，远端检查走 Git 托管 API/ls-remote；不做 init/commit/push/checkout/clone），并检查钉死快照内容。`precheck_run_id` 把 release 关联到预检 run；`doc_refresh_run_id` 关联文档刷新 run；两者都成功进入 `pending_approval`，失败/拒绝或超时/agent 死且有限重试耗尽进入 `precheck_failed` 并保存理由。预检与文档刷新都通过前 admin 不能批准；admin 可重新入队/重触发预检/文档刷新（审计），基础设施失败不绕过门槛。
+- **流程**：project owner 从业务面提交发布请求（`status=pending_precheck`；`source_branch` 默认 `main`；`commit_sha` 在提交时钉死——由 owner 填，或从暂存快照的 `.git` refs 按文件读取；发布说明可空）→ portal 在专用 reviewer 服务账号/容器（§3.5；不是 owner 容器；reviewer 容器缺失/忙时 release 保持 `pending_precheck`，平台供给/对账）上入队一条**预检 run**（`precheck_run_id`、`precheck_attempts`）**以及一条后台文档刷新 run**（`doc_refresh_run_id`，为该 release commit 更新文档，见 §8.2.1）→ **平台侧预检**验证发布的是什么版本：钉死的 `commit_sha` 在 Git 托管远端 `source_branch` 上存在且远端 commit 与钉死 SHA 一致（Git 托管 API，不可达时 fail-closed）、仓库可访问；reviewer agent 检查暂存快照的内容（文档与语义）。**不检查工作区干净**：暂存快照是 application 目录的副本，未提交文件不属于本次发布（在预检报告里标注，不阻断）→ 失败或文档刷新失败/超时则 `status=precheck_failed`，用 `precheck_note` 写清打回理由；owner 修复后重新提交，也可以把理由贴给自己的 agent → 预检与文档刷新都通过（`docs.source_commit = commit_sha`）则 `status=pending_approval` → admin 在业务面审批工作台批准/拒绝 → 通过时分配 `release_no` 并回填（`status=approved`）→ **手动交接步骤**：把已批准 commit/main 推送到 Azure 对应仓库分支。本设计止于该交接。
+- **预检执行/状态契约**：预检 run ticket 携带 `release_id`、`commit_sha`、`source_branch`、application/repo 上下文；复用现有 run_queue lease/attempts/reaper 和 review-workspace cwd 白名单。钉死的 `commit_sha` 通过 Git 托管 API 做远端校验（`ls-remote` / API：该 commit 在远端 `source_branch` 上存在且等于钉死 SHA），reviewer agent 检查暂存快照内容。**不对 owner 工作区跑 `git status` / `git rev-parse` 探针**（快照就是暂存的目录副本；未提交文件本就不属于本次发布）；不做 init/commit/push/checkout/clone。`precheck_run_id` 把 release 关联到预检 run；`doc_refresh_run_id` 关联文档刷新 run；两者都成功进入 `pending_approval`，失败/拒绝或超时/agent 死且有限重试耗尽进入 `precheck_failed` 并保存理由。预检与文档刷新都通过前 admin 不能批准；admin 可重新入队/重触发预检/文档刷新（审计），基础设施失败不绕过门槛。
 - 被拒绝的发布（预检或 admin）不占用版本号；拒绝理由存 `precheck_note`/`decision_note` 并展示给 owner。v1 不跟踪 handoff/已推送状态。
 - admin console 不放审批 UI；发布审批队列与其它审批一起放业务面。审批页对 admin 开放，不依赖其是否有容器。
 - 预检 agent 在平台侧 reviewer 服务账号/容器（§3.5）运行，不是 owner 容器；完整可配置 checklist 门禁仍押后。
@@ -349,7 +349,7 @@
 4. **书架 UI（自留地）**：FDE 用户面按类型分组、icon + 小字标题、详情 panel、进入对话（owner 可写）、去掉左上角 application 下拉框；归档隐藏。
 5. **流转/审批**：流转请求、写死在代码里的确定性检查、agent 语义查重硬阻止 + admin override、文档门禁（`idea → project`）+ 后台文档 agent、supervisor 审批（`playground → idea`）、admin 审批（`idea → project`）、Git 托管绑定验证、待审角标（刷新计算；SSE 可选）、业务面审批工作台（无容器也可访问）。
 6. **supervisor tabs + `projects_ro`**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的稳定每 FDE `projects_ro` 只读挂载、宿主机侧 copy/更新/删除授权 application 副本、supervisor 容器内用自己 LLM 跑只读 session；撤权删除副本并取消活跃只读 run；不需要按关系重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
-7. **发布流程**：发布请求 + reviewer 服务账号/容器（§3.5）+ 平台预检 agent（工作区干净、分支已推、远端 commit 一致、Gitea 可达）+ 针对 release commit 的后台文档刷新 + 预检/文档打回理由 + admin 审批 + 自动分配 `release_no`；仅手动交接；不做环境管理。
+7. **发布流程**：发布请求 + reviewer 服务账号/容器（§3.5）+ 平台侧预检（钉死的 commit 已推且与远端分支一致、仓库可达）+ reviewer 对暂存快照的内容检查 + 针对 release commit 的后台文档刷新 + 预检/文档打回理由 + admin 审批 + 自动分配 `release_no`；仅手动交接；不做环境管理。
 8. **端口**：每 FDE 独立端口空间（移除全局唯一索引）、释放全部旧分配、claim 登记 UI/API + agent runner tools、按 active claims 重生成路由、观测监听地址、巡检/清理执行、审计。
 9. **业务 dashboard + 运维视图**：业务 dashboard（总览计数、分组卡片、搜索/过滤/排序、只读详情、可选最近已批准发布；无排行榜）和 admin-only 运维视图（平台健康、Gitea/DB/容器/agentd/巡检状态、按 FDE/owner 的磁盘/仓库/端口/容器占用、运维告警、平台事件 inbox）。
 10. **平台大总管 agent + 事件**：平台侧大总管服务身份（无容器）消费任务/事件状态、读取 transcript/events、督促容器 agent、验收提交/交付物、升级到 `platform_events`；管理员事件 inbox 带 acknowledge/resolve/dismiss；可选邮件/SSE。
@@ -367,7 +367,7 @@
   - 迁移指导/脚本一步执行报告隐藏目录 session 与无 git 目录；不可映射项有明确策略；回滚/崩溃恢复已验证；旧 session 保留 ID 且回填结果被报告；旧 cwd-only API 直接退役，没有 alias/兼容层。
   - 旧 port allocations 全部 released、旧 preview grants 吊销、旧路由移除、Traefik 按当前 claims 重生成；agent 经 runner tools 重新 claim；巡检忽略 loopback；未知/不完整观测绝不 kill；active+pending claim 预留唯一性允许撤销端口复用；≤10 活动端口自动批准，超配额需 admin 审批/拒绝。
   - `observed_at` 回答最后监听观测；`last_accessed_at` 只在经 forwardAuth 放行的预览 HTTP 流量更新（节流），不覆盖容器内直接访问。
-  - 发布预检对未提交/未推送分支打回并保存理由；只有预检通过才能 admin 审批；通过时分配 `release_no`；被拒发布不占号。
+  - 发布预检对缺失/未推送的钉死 commit（或仓库不可达）打回并保存理由；未提交的工作区文件**不算**预检失败（在报告里标注不属于本次发布）；只有预检通过才能 admin 审批；通过时分配 `release_no`；被拒发布不占号。
   - P5 API 切换后，旧 session 端点不能创建/mkdir 未注册 cwd，不能绕过 application 注册表。
   - Gitea 不可达：平台级 fail-closed、显著管理员告警、恢复健康前拒绝平台工作。
   - 业务 dashboard 只展示公开 idea/project，含总览计数、卡片、搜索/过滤/排序、只读详情和可选最近已批准发布；无排行榜；运维视图仅 admin 可见，展示平台健康和按 FDE/owner 的磁盘/仓库/端口/容器占用，不做公共排名；高级别事件出现在管理员 inbox，保持 open 直到管理员 acknowledge/resolve/dismiss 并审计。

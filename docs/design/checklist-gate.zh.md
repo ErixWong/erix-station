@@ -86,12 +86,12 @@
 
 ### 3.3 快照准备与 `projects_ro` 只读挂载
 
-- **平台准备快照，不是评审 agent 自己拉，且 portal 不做 git 操作**（D9：portal 零 git 写操作，包括 clone/checkout-on-behalf）：提交评估时，portal 把指定分支/tag/ref 解析成**精确 commit SHA**（钉死，之后不再重新拉移动的分支），并在宿主机评审账号的 `projects_ro` 下准备快照目录，例如 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`。Git 托管仓库用 Git 托管的只读 archive/tarball API 拉取该精确 commit（或由 portal 之外的专用 staging run 处理；Git 托管不可达则 fail-closed），不是在 portal 里 `git clone/checkout`。本地未推送的 application 在无活跃 run 前提下由平台按显式排除策略复制文件（不执行 git 命令；跳过未跟踪/被忽略文件及 `.env*`、`*.pem`、`*.key`、凭据目录等敏感文件）。
+- **平台准备快照，不是评审 agent 自己拉，且 portal 不做 git 操作**（D9：portal 零 git 写操作，包括 clone/checkout-on-behalf）：提交评估时，portal 在宿主机评审账号的 `projects_ro` 下暂存**application 目录的副本**（整棵工作树），例如 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`，按显式排除策略（不执行 git 命令；跳过 `.env*`、`*.pem`、`*.key`、凭据目录等敏感文件），前提是无活跃 run。发布/评估另外钉一个**精确 commit SHA**（由请求方给，或从快照的 `.git` refs 按文件读取；绝不重新拉移动的分支）；**不检查工作区干净**——暂存副本里的未提交文件不属于本次发布（在报告里标注，不阻断）。Git 托管仓库的钉死 commit 通过 Git 托管只读 API 验证（`ls-remote` / API；不可达则 fail-closed），不是在 portal 里 `git clone/checkout`。
 - **稳定 `projects_ro` 挂载**：每个 FDE 容器（含 reviewer/admin 容器）都有同一个稳定只读 bind mount：宿主机 `<userSpaceRoot>/<fdeName>/projects_ro` → 容器 `/run/erix/projects_ro`（`:ro`），像现有 `platform/git`/`platform/skills` 一样在容器创建时挂好。宿主机目录由平台管理（root/平台属主权限）；portal 在宿主机侧往里面创建/删除每次评估的子目录即可，不需要重建容器；容器只能只读看到它。这取代之前的 `other_projects` 命名，需要扩展 `JAIL_MOUNTS` 单一真值、provisioner、fde-proxy 白名单；proxy 镜像先升级。既有容器需要一次性重建以加挂载。
 - **可写工作区**：容器自己的 `/tmp` 可写；评审 agent 把只读快照复制到每次评估独立的可写目录（例如 `/tmp/erix-review/<evaluationId>/`）再跑脚本/测试/构建。不要把 `projects_ro` 挂成可写。证据/结果必须提交到平台（DB/artifacts），不能只留在 `/tmp`。
 - **run cwd**：runner 现在只接受 `~/projects/<name>` 作为 run cwd；需要为 review workspace 根扩展 session/run-ticket cwd 白名单（例如 `~/review/<evaluationId>` 或 review workspace 挂载）及 `projects_ro` 只读路径，避免为评审注册假 application。文件 jail 的 root 就是该可写工作区；shell 在其中运行。
 - **清理**：评估进入终态（已提交或失败）后，平台删除宿主机 staging 目录 `<projects_ro>/<evaluationId>` 和容器工作区（或销毁临时容器）；崩溃遗留目录由 sweeper 清理；提交的结果/证据按保留策略留在平台存储。
-- **隔离与密钥边界**：reviewer 容器不得挂载申请人 FDE 文件系统或平台/owner 密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。快照只包含钉死 commit 的树（或过滤后的本地副本）；仓库里已提交的密钥属于评审对象，按不可信证据处理，不注入 reviewer 环境。不注入申请人 `.env`/密钥；如果快照不能完全无密钥，这个边界是明确的，不静默假设。
+- **隔离与密钥边界**：reviewer 容器不得挂载申请人 FDE 文件系统或平台/owner 密钥，只暴露本次评估快照的只读目录；快照目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。快照是按排除策略暂存的目录副本（敏感文件已排除）；仓库里已提交的密钥属于评审对象，按不可信证据处理，不注入 reviewer 环境。不注入申请人 `.env`/密钥；如果快照不能完全无密钥，这个边界是明确的，不静默假设。
 
 ### 3.4 超时、存活检查与平台大总管 agent
 
