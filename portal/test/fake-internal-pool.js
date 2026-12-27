@@ -183,6 +183,8 @@ export class FakeInternalPool {
           session_id: r.session_id,
           [SESSION_BOUND_MODEL_COLUMN]: derived[SESSION_BOUND_MODEL_COLUMN] ?? null,
           cwd: s?.cwd ?? null,
+          // T12：RETURNING 列清单里点了 trigger_kind 才回这列（与 reaper 锁定读同一投影纪律）。
+          ...( /\btrigger_kind\b/.test(sql) ? { trigger_kind: r.trigger_kind ?? null } : {} ),
           max_rounds: r.run_state?.host_max_rounds ?? null,
           review_only: r.run_state?.host_review_only ?? null,
         }],
@@ -215,6 +217,30 @@ export class FakeInternalPool {
           },
         ],
       };
+    }
+
+    // ---- T12：列本会话在跑的子 run（按 parent_session_id JOIN chat_sessions→runs）----
+    //   `FROM chat_sessions c JOIN runs r ON r.session_id = c.id WHERE c.parent_session_id = $1
+    //    AND c.kind='subagent' AND r.status IN (…) ORDER BY since ASC, r.id ASC`
+    if (sql.includes('FROM chat_sessions c') && sql.includes('parent_session_id')) {
+      const parentSessionId = params[0];
+      const rows = this.sessions
+        .filter((c) => c.parent_session_id === parentSessionId && c.kind === 'subagent')
+        .flatMap((c) => this.runs
+          .filter((r) => r.session_id === c.id
+            && ['queued', 'running', 'cancelling'].includes(r.status))
+          .map((r) => ({
+            child_run_id: r.id,
+            child_session_id: r.session_id,
+            status: r.status,
+            since: r.started_at ?? r.queued_at ?? null,
+          })));
+      rows.sort((a, b) => {
+        const am = a.since instanceof Date ? a.since.getTime() : Number(a.since ?? 0);
+        const bm = b.since instanceof Date ? b.since.getTime() : Number(b.since ?? 0);
+        return (am - bm) || String(a.child_run_id).localeCompare(String(b.child_run_id));
+      });
+      return { rows };
     }
 
     // ---- finishRun / reaper：锁 run 行（SELECT id, session_id, status[, trigger_kind] FROM runs … FOR UPDATE）----
@@ -528,17 +554,36 @@ export class FakeInternalPool {
 
     // ---- session transcript rounds（issue #81 P2：键 = transcript_key，唯一性 = (key, dedup_key)）----
     if (sql.includes('INSERT INTO transcript_rounds') && sql.includes('transcript_key')) {
-      const [key, dedupKey, round, record, folded, messages, foldedPayload] = params;
+      // 两条 INSERT 共用同一列清单，但参数个数不同：
+      //   · appendRound（transcript-store）实发 5 参 `[key, dedupKey, round, record, messages]`，
+      //     SQL 里 `false`/`NULL`（folded / folded_payload）是字面量，不是参数；
+      //   · putSessionRound（internal）实发 7 参 `[key, dedupKey, round, record, folded, messages, foldedPayload]`。
+      // 旧代码无条件按 7 参解构，会把 appendRound 的 record 当 folded、messages 当 undefined ⇒ JSON.parse 抛。
+      let key; let dedupKey; let round; let record; let messages; let folded; let foldedPayload;
+      if (params.length === 5) {
+        [key, dedupKey, round, record, messages] = params;
+        folded = false;
+        foldedPayload = null;
+      } else {
+        [key, dedupKey, round, record, folded, messages, foldedPayload] = params;
+      }
       if (this.rounds.some((x) => x.transcript_key === key && x.dedup_key === dedupKey)) return { rows: [] };
       // append_seq = 插入序（真实 schema 由迁移 0016 的序列保证；fake 用同一自增计数器模拟）。
       const seq = ++this._claim;
-      this.rounds.push({ transcript_key: key, dedup_key: dedupKey, run_id: null, round, record: JSON.parse(record), folded, messages: JSON.parse(messages), folded_payload: foldedPayload ? JSON.parse(foldedPayload) : null, created_at: seq, append_seq: seq });
+      this.rounds.push({ transcript_key: key, dedup_key: dedupKey, run_id: null, round, record: JSON.parse(record), folded: folded === true, messages: JSON.parse(messages), folded_payload: foldedPayload ? JSON.parse(foldedPayload) : null, created_at: seq, append_seq: seq });
       return { rows: [{ id: 'sr' + this.rounds.length }] };
     }
     if (sql.includes('FROM transcript_rounds WHERE transcript_key') && sql.includes('dedup_key')) {
       const [key, dedupKey] = params;
       const r = this.rounds.find((x) => x.transcript_key === key && x.dedup_key === dedupKey);
       return { rows: r ? [{ record: r.record, folded: r.folded }] : [] };
+    }
+    // loadMaxRound（宿主预写行取 round 续点）：`SELECT MAX(round) AS max_round … WHERE transcript_key = $1`。
+    // 空 store ⇒ MAX 为 null（与真库同形，appendHostNoticeTurn 据此派生 round=0）。
+    if (sql.includes('SELECT MAX(round) AS max_round') && sql.includes('FROM transcript_rounds')) {
+      const [key] = params;
+      const rounds = this.rounds.filter((x) => x.transcript_key === key).map((x) => Number(x.round));
+      return { rows: [{ max_round: rounds.length ? Math.max(...rounds) : null }] };
     }
     if (sql.includes('UPDATE transcript_rounds SET record') && sql.includes('transcript_key')) {
       const [key, dedupKey, record, folded, messages, foldedPayload] = params;
@@ -787,7 +832,7 @@ export function seedClaimable({ userId = 'u1', containerId = 'c1', runId = 'run1
     projects: [{ id: projectId, name: 'proj1', root_path: '~/projects/proj1' }],
     // #1081：会话不再带 `model` 列（派生自下面的绑定行）⇒ 种子行不再放 `model`，免人误读。
     sessions: [{ id: sessionId, user_id: userId, project_id: projectId, cwd: '~/projects/proj1', last_seq: 0 }],
-    runs: [{ id: runId, session_id: sessionId, status: 'queued' }],
+    runs: [{ id: runId, session_id: sessionId, status: 'queued', trigger_kind: 'user_send' }],
     queue: [{ id: 'q1', run_id: runId, container_id: containerId, status: 'pending', attempts: 0, max_attempts: 3, created_at: 1 }],
     messages: [{ id: 'm1', run_id: runId, session_id: sessionId, role: 'user', content: 'hello', seq: 1, attachments: [] }],
     llm: { bindings },
