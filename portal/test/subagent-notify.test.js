@@ -280,6 +280,8 @@ function okDeps(extra = {}) {
     idem.push(meta);
     // 真 `idempotency.js#executeWithIdempotency` 的形状：fn 返回 `{statusCode, response}`，台账返回 `{replayed, statusCode, response}`。
     const fresh = await fn(async () => {});
+    assert.equal(fresh.statusCode, 202, 'fn 必须按 executeWithIdempotency 契约返回 {statusCode:202, response}');
+    assert.ok(fresh.response && fresh.response.run && fresh.response.message, 'fn 的 response 必须是 postMessage 的 payload');
     return { replayed: false, statusCode: fresh.statusCode, response: fresh.response };
   };
   return {
@@ -385,6 +387,7 @@ test('成功路径：认领 → postMessage(trigger_kind=synthetic, synthetic=tr
   assert.equal(frames.length, 1);
   assert.equal(frames[0].runId, 'new-run-1');
   assert.equal(frames[0].sid, P);
+  assert.deepEqual(frames[0].delivered, { id: 'msg-1' }, '浏览器帧要带合成用户消息对象（posted.response.message）');
   const done = calls.find((c) => c.sql.includes('SET status = \'delivered\''));
   assert.deepEqual(done.params[0], [R1], 'delivered 要按认领到的 child_run_id 收口');
   assert.equal(done.params[1], 'new-run-1', 'delivered 必须带 delivered_run_id');
