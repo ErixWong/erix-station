@@ -18,6 +18,7 @@ import * as queuedInputs from './queued-inputs.js'; // #370：对话输入队列
 import * as idempotency from './idempotency.js';
 import * as preview from './preview.js';
 import * as internal from './internal.js';
+import { controlSubagent } from './subagent-control.js'; // issue #1304 M3 T11a：delegate 控制面读 DB
 import { partialOutputs } from './run-partial-buffer.js'; // issue #502 D-5：补发侧读的就是写入侧喂的那份缓冲
 import * as artifacts from './artifacts.js';
 import * as llm from './llm.js';
@@ -7592,6 +7593,29 @@ async function handleInternal(req, res, ctx, url) {
     const result = await internal.createSubagentSession(ctx.pool, {
       // issue #1300：`baseDomain` 与 claim 同源（子 ticket 的 `git_identity.email` 靠它拼）。
       container, user, body, claimToken: claimTokenHeader(req), log: ctx.log, baseDomain: ctx.config.baseDomain,
+    });
+    return sendJson(res, 200, result);
+  }
+
+  // issue #1304 M3 T11a（docs/design/subagent-sessions.md §16）：`POST /api/internal/subagent-control`——
+  // delegate 控制面（`list`/`status`/`result`/`tail`/`cancel`）**读侧改读 DB**。容器 token 已在 `handleInternal`
+  // 开头验过；`X-Claim-Token` 是**父 run 的派生资格**（同 `subagent-sessions`）。body `{parent_run_id, action,
+  // child_run_id?, limit?}`；子按父会话作用域（`chat_sessions.parent_session_id`）读写，唯一写动作是 `cancel`
+  // （置 `cancelling`）。返回体逐字对齐上游 delegate 工具各动作形状；鉴权失败抛 `InternalError`（下方统一转信封），
+  // 业务级 `not_found`/`not_running`/`still_running`/`invalid_input`/`unknown_action` 以 `{ok:false,...}` 200 返回。
+  if (pathname === '/api/internal/subagent-control') {
+    if (req.method !== 'POST') throw methodNotAllowed();
+    requireJson(req);
+    const body = await readJsonBody(req);
+    const src = body ?? {};
+    const result = await controlSubagent(ctx.pool, {
+      container, user,
+      parentRunId: src.parent_run_id,
+      action: src.action,
+      childRunId: src.child_run_id,
+      limit: src.limit,
+      claimToken: claimTokenHeader(req),
+      log: ctx.log,
     });
     return sendJson(res, 200, result);
   }

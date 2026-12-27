@@ -252,6 +252,7 @@ Why keep the file at all, since it is now derived data:
   right now") because the storage moved, and this ticket does not touch upstream;
 - `GET /api/sessions/:id/delegates/:childRunId` reads that same file, so the existing read side keeps working **with no
   behaviour change**, including for children created before this ticket (their ledgers are files and nothing rewrites them).
+ - **The sentence above covers only the portal UI `GET`.** Since #1304 T11a, the delegate **tool's own** `list`/`status`/`result`/`tail`/`cancel` read side has moved from that file to the DB (`POST /api/internal/subagent-control`, see §16); the roster file now serves only the UI `GET` and the engine's own bookkeeping.
 
 Why not keep pointing at a path that no longer exists: the field is not decorative — the engine and portal both open it.
 A path to a file that never appears would report "the child produced nothing", which is a lie about a child whose rounds are
@@ -533,3 +534,37 @@ now produces background children **only**:
 | A heartbeat `stop_run_ids` entry aborts a detached child ctx with `stop_heartbeat`; the heartbeat loop really calls the extracted function | `runner/test/agentd-subagent-session.test.js` `C1-STOP` / `C1-STOP-WIRING` |
 | Stopping the parent cascades a background (detached) child run to `cancelling` **and** stamps `cancel_requested_at` | `portal/test/session-stop-cascade.test.js` |
 | 40 existing children no longer refuse the 33rd: no count query, no `child_capacity_full` | `portal/test/internal-subagent-sessions.test.js` `N7` / `N9` |
+
+## 16. The delegate control plane reads the DB (issue #1304, T11a)
+
+The "file mirror" that §7/§9 set up covers exactly two things: the engine's own bookkeeping and the portal UI's `GET /api/sessions/:id/delegates`.
+**The delegate tool's own read side** (`list` / `status` / `result` / `tail` / `cancel`) used to read that same roster file too, inheriting the whole set of file side-effects: roster sharding is parent-run-scoped (a child dispatched by a previous run is invisible to a later run), leases are guessed from mtime, and `tail` reads the disk by path.
+Upstream `erix-agent@0.40.1`'s `createDelegateTool` has **no injectable roster read** (`rosterDir` file read is hard-coded in the library), so we cannot fix it upstream. The station's ruling: **the engine keeps writing** roster / lease files (its own reconcile / lease logic still needs them), but **the read side's single source of truth becomes the DB**.
+
+The chain: the host intercepts non-`run` actions in the `execute` wrapper of `runner/lib/delegation.js` (`run` still goes through the upstream `executeTool` + forced background) → `subagent_control_request` (worker→agentd IPC) → agentd posts `POST /api/internal/subagent-control` on the parent's behalf (container token + parent `X-Claim-Token`) → portal `controlSubagent` reads the DB → the result returns unchanged as `{type:'subagent_control_response', req_id, ok, result|error}`.
+**Judgement criterion**: delete the roster files, and all five actions still answer correctly (the read side no longer depends on the file).
+
+- **Scoped by parent session** (`chat_sessions.parent_session_id`), not by parent run — so children of this session stay visible across runs (fixing the file-read cross-run blind spot).
+- The child's `parent_session_id` and `kind='subagent'` are written at derivation time (§4); this only reads them.
+- `state` is a closed 5-value mapping (`queued/running/completed/aborted/failed`); no invented `timeout`/`interrupted` (same source as the §13 termination codes).
+- `cancel` is the only write among the five: `UPDATE runs SET status='cancelling', cancel_requested_at=COALESCE(...,now()) WHERE id=$1 AND status IN (queued,running,cancelling)` — **it never writes `finished` directly**; the stop still converges via agentd heartbeat (§12).
+  Since the stop converges through the heartbeat, `cancel` takes effect on the next heartbeat (default ~15s) — an immediate `result` still answers `still_running`. The T9 `submitCancelRequest` / agentd `subagentCancelRequest` path is no longer reached from the delegate tool (kept only as the un-wired fallback).
+- Children born before #1288 have no `chat_sessions` row (`kind='subagent'`), so the DB control plane reports `not_found`/empty for them — a known mixed-version gap (the old file read could still see them).
+- `tail`'s `rows` are the child's ledger (`transcript_rounds`) projected through the **same fold** the engine uses, sharing the fold core with the portal side.
+- Business-level `{ok:false, reason:'not_found'|'not_running'|'still_running'|'invalid_input'|'unknown_action'}` are answers, not errors — HTTP stays 200 (the tool never throws).
+
+The contract surface is `docs/api/portal.md` §9.12c / `docs/api/portal.zh.md` §9.12c (U15).
+
+| Judgement criterion | Pinned by |
+| --- | --- |
+| `state` full enumeration: active splits `queued`/`running` by `startedAt`, `cancelling` counts as active, `aborted` regardless of status, `finished` + station-normal ⇒ `completed`, otherwise ⇒ `failed` | `portal/test/subagent-control.test.js` |
+| `resultText` clipped to 4000 (with `resultTruncated:true`), `errorMessage` to 1000, active child writes no `resultText` | same |
+| list scoped by `parent_session_id=$1`, ascending by createdAt, the four file-only buckets always empty | same |
+| `tail` limit default 8 / max 20 / non-finite clamps to 8, each row text clipped to 300, tail projection with seq, no ledger ⇒ `no_transcript` without a `transcriptPath` | same |
+| `cancel` sets only `cancelling`+`cancel_requested_at`, guarded on active statuses, never writes `finished`, already-terminal / 0-row race ⇒ `not_running` | same |
+| parent claim: `X-Claim-Token` mismatch / expired lease / missing parent row ⇒ 409 `lease_lost`; container mismatch ⇒ 409; user mismatch ⇒ 403 | same + `portal/test/http-internal-subagent-control.test.js` |
+| Route surface: POST only (GET 405), no token 401, non-uuid `parent_run_id` 400, unknown action 200 `{ok:false}` | `portal/test/http-internal-subagent-control.test.js` |
+| Every `alias.column` in the SQL points at a column that really exists in `docs/data/schema.sql` (positive + reverse self-proof) | `portal/test/subagent-control.test.js` |
+| With `submitControlRequest` wired: five actions go through the control plane and pass results through, `cancel` bypasses the cancel hook, `run` still goes upstream + forced background, no hook falls back upstream, throw normalizes to `control_failed`, `{ok:false,reason}` passes through, no input mutation | `runner/test/delegation.test.js` `T11a*` |
+| agentd `subagentControlRequest` POSTs `/subagent-control` with `parent_run_id`=parent runId + parent claim_token, omits absent fields, `action` missing ⇒ `invalid_message` with no request, portal error ⇒ `ok:false`, `onWorkerMessage` dispatch drives a real message | `runner/test/agentd-subagent-session.test.js` `C1`–`C4` |
+| IPC names + worker wiring (`subagent_control_request`/`response`, `submitControlRequest` → `ipcRequest`) | `runner/test/ipc.test.js`, `runner/test/delegation.test.js` `T11a-WIRING` |

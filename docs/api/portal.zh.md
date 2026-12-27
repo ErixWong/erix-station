@@ -5681,6 +5681,7 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | U11 | `GET /api/internal/approvals/:id` | 审批决定轮询兜底（§9.10） | 只读 |
 | U12 | `POST /api/internal/runs/:id/release` | 主动放弃已领任务（§9.11） | 重复 release 返回首次结果 |
 | U13 | `POST /api/internal/subagent-sessions` | 为 `delegate` 的一个子 run 建它自己的会话（§9.12a；issue #1288） | 以 `child_run_id` 幂等——重放回**同一个** `run_id` 与 `claim_token` |
+| U15 | `POST /api/internal/subagent-control` | delegate **控制面**（list / status / result / tail / cancel）读侧改读 DB（§9.12c；issue #1304 M3 T11a） | **只读**：唯一写动作是 `cancel`（置 `cancelling`）；其余四个不改库 ⇒ 天然幂等；`cancel` 以子 run id 幂等 |
 | U14 | `PUT /api/internal/git-light` | 存下容器内低权限扫描量出来的收工灯**事实**（§9.12b；issue #1274；表 = 迁移 `0071`） | **按契约不幂等**（易失状态）：以 `base_version` 做 CAS——旧的那一份吃 `409 version_conflict` + `details.current_version`，下一轮自然覆盖；**没有** `report_id`、没有重试队列 |
 | U13 | `PUT /api/internal/runs/:id/artifact` | **run 终态产物 bundle 上传**（issue #64 R1，runner §6.6） | `UNIQUE(run_id, kind)`；重复上传 409 `artifact_exists`（不覆盖） |
 | S1 | `GET /api/internal/transcript/:key` | store：`load`（session 维度，§9.8b，issue #81 P2） | 只读 |
@@ -6543,6 +6544,36 @@ RETURNING version, received_at
 **响应**：`200 {version, received_at}`（新版本号 + 服务端收到的时刻）。CAS 不成立 ⇒ `409 version_conflict`，带 `details.current_version`（另给 `details.base_version`），让采集侧下一轮直接以真相为 base——「库里没有行却报了非 0 的 `base_version`」也走这一条，报 `current_version: 0`。按评审口径**没有 `report_id`、没有重试队列**：这个计数器是为**时序**存在的，不是为幂等；一份被丢掉快照的正确归宿就是被下一份取代。
 
 **其它错误**：非 PUT 方法 ⇒ `405`；`401 token_invalid` / `401 token_revoked` 来自共用的容器 token 那道门（§9.1）——本端点不另建门，也**不要求 `X-Claim-Token`**（快照属于「这个 FDE 的这个目录」而不是某个 run；拿租约当闸门，等于让人都在跑的时候没人在报灯）。
+
+### 9.12c `POST /api/internal/subagent-control`（U15：delegate 控制面读 DB，issue #1304 M3 T11a）
+
+上游 `erix-agent@0.40.1` 的 `createDelegateTool` 没有可注入的**名册读口**（`rosterDir` 文件读死在库里）。
+本站的裁决：**引擎照旧写** roster / 租约文件做自身簿记，但 delegate 的**读侧真相改成 DB**——宿主在
+`runner/lib/delegation.js` 的 `execute` 包装里拦截非 `run` 的 action，走 `subagent_control_request` IPC → agentd → 本端点
+（完整链路见 `docs/design/subagent-sessions.md` §16 / `.zh.md` §16）。删名册文件后五个动作仍回答正确。
+
+- **鉴权**：容器 token 已在 internal 通道入口统一验过；`X-Claim-Token` 是**父 run 的派生资格**（同 U13：
+  不符或租约过期 ⇒ `409 lease_lost`；父 run 不属本容器 ⇒ `403`；被别的容器领走 ⇒ `409 parent_container_mismatch`）。
+- **请求体**（只认白名单字段；多余字段忽略）：
+
+  ```json
+  { "parent_run_id": "<uuid>", "action": "list | status | result | tail | cancel",
+    "child_run_id": "sub-<uuid>", "limit": 8 }
+  ```
+
+  `parent_run_id` 非 uuid ⇒ `400 validation_failed`。子按**父会话**作用域取（`chat_sessions.parent_session_id`），
+  不是按父 run——于是跨 run（父派完子就退、结果由同会话后续 run 取）也能看到本会话的所有子。
+  `child_run_id` 只给本会话名下的子；不属于本父会话 ⇒ `{ok:false,reason:'not_found'}`（不泄露存在性）。
+- **返回体**逐字对齐上游 delegate 工具各动作形状（`200` 下 `sendJson(res, 200, result)`）：
+  - `list`：`{ok:true, records:[RosterRecord…], corrupt:[], interrupted:[], foreignOwned:[], unverified:[]}`（按 createdAt 升序；空 = `[]`；
+    DB 版没有文件读侧才有的四个桶 ⇒ 恒空）。`RosterRecord` 的 `state` 封闭 5 值：`queued/running/completed/aborted/failed`（不发明新的）。
+  - `status`：`{ok:true, record}` 或 `{ok:false, reason:'not_found', runId}`。
+  - `result`：活跃 ⇒ `{ok:false, reason:'still_running', runId, state}`；终态 ⇒ `{ok:true, runId, state, endedAt, termination}`（`termination` 是 reason 字符串，与上游名册同形；无值不写键），另按有值才带 `text`/`truncated`/`error`（`text` 截 4000、`error` 截 1000；读 `text` 的 DB 失败冒成 `control_failed`，绝不降级成空成功）；不存在 ⇒ `{ok:false, reason:'not_found', runId}`。
+  - `tail`：`{ok:true, runId, state, updatedAt, rows:[{seq, round?, kind, role?, tool?, argsDigest?, text}], truncated, readAt}` —— 行形状与上游 `tail.js` 逐字一致（`kind` = 块自身类型 `text`/`tool_use`/`tool_result`/…，一块一行；`tool_use` 行带 `tool` + 取自 `block.input` 的 `argsDigest` + `text = argsDigest`；`tool_result` 行带摊平的 `content` 文本；limit 缺省 8 / 上限 20，非数字或 `< 1` 回落 8；每行 text 按 `bound` 截 300 且超长末位补 `…`；子账本先按引擎同口径折叠再切尾；账本读取有最新 2000 行窗口上限，命中窗口也置 `truncated`；无账本 ⇒ `{ok:false, reason:'no_transcript', runId, state, updatedAt}`）。
+  - `cancel`：仅当子属本父会话且 `runs.status IN (queued, running, cancelling)` ⇒ `{ok:true, runId, aborted:true}`；已是终态/不存在 ⇒ `{ok:false, reason:'not_running'|'not_found', runId}`。**不直接写 finished**：置 `cancelling` + `cancel_requested_at`，停止由 agentd 心跳收敛。
+- **cancel 时延 / 旧路径**：`cancel` 只置 `cancelling` + `cancel_requested_at`，停止在下一次 agentd 心跳生效（缺省约 15s），立刻 `result` 仍答 `still_running`；T9 的 `submitCancelRequest` / `subagentCancelRequest` IPC 路径在 delegate 工具上已不可达。
+- **#1288 之前的子**：没有 `chat_sessions` 行（`kind='subagent'`）⇒ DB 控制面答 `not_found`/空（已知的混合版本缺口）。
+- 业务级 `not_found`/`not_running`/`still_running`/`invalid_input`/`unknown_action` 都是「答案」而非错误 ⇒ **200** + `{ok:false, …}`（工具不抛异常）。
 
 ### 9.13 错误码与重试策略（internal 通道）
 

@@ -16,6 +16,7 @@ import { MSG } from '../lib/ipc.js';
 import {
   subagentRunRequest, requestSubagentTicket, replyToParent, makeRunCtx,
   applyHeartbeatLeaseLost, applyHeartbeatStopRunIds, onWorkerMessage, state, InternalError, testConfig,
+  subagentControlRequest,
 } from '../agentd.js';
 
 const PARENT_RUN = '11111111-1111-4111-8111-111111111111';
@@ -312,4 +313,77 @@ test('E3 claimLoop capacity 只算非子 run（子不占父坑）', () => {
   const src = fs.readFileSync(AGENTD_SRC, 'utf8');
   assert.match(src, /c\.sessionKind !== 'subagent'/, 'available 必须排除 session_kind=subagent 的行');
   assert.match(src, /const available = CFG\.capacity - activeParents/, '父 capacity 减去的是活跃父数，不是 state.runs.size');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1304 M3 T11a：subagentControlRequest 代父发 POST /subagent-control（读侧真相在 DB）
+// ---------------------------------------------------------------------------
+test('C1 subagentControlRequest：POST /subagent-control 带 parent_run_id=父 runId + 父 claim_token + action/child_run_id/limit，回 ok:true+result', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  const portalResult = { ok: true, records: [{ runId: CHILD_RUN, state: 'completed' }] };
+  const http = fakeHttp(() => portalResult);
+  await subagentControlRequest(parent, { req_id: 7, action: 'list', child_run_id: CHILD_RUN, limit: 5 }, { request: http.request });
+  assert.deepEqual(http.calls[0], {
+    method: 'POST',
+    path: '/subagent-control',
+    body: { parent_run_id: PARENT_RUN, action: 'list', child_run_id: CHILD_RUN, limit: 5 },
+    claimToken: PARENT_TOKEN,
+  }, 'parent_run_id 必须是父 runId、claim_token 必须是父租约（否则 portal 作用域/认领校验失效）');
+  const msg = sent.find((m) => m.type === MSG.SUBAGENT_CONTROL_RESPONSE);
+  assert.ok(msg, '回一条 SUBAGENT_CONTROL_RESPONSE');
+  assert.equal(msg.req_id, 7);
+  assert.equal(msg.ok, true);
+  assert.deepEqual(msg.result, portalResult, 'portal 的控制面结果原样交给 worker');
+});
+
+test('C1b list 不带 child_run_id、不带 limit ⇒ body 里不塞这两个键（“不给的字段不写”）', async () => {
+  const parent = parentCtx();
+  const { worker } = captureWorker();
+  parent.worker = worker;
+  const http = fakeHttp(() => ({ ok: true, records: [] }));
+  await subagentControlRequest(parent, { req_id: 1, action: 'list' }, { request: http.request });
+  assert.deepEqual(http.calls[0].body, { parent_run_id: PARENT_RUN, action: 'list' });
+});
+
+test('C2 action 缺失/非字符串 ⇒ invalid_message，且一个 HTTP 请求都不发', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  const http = fakeHttp(() => ({}));
+  await subagentControlRequest(parent, { req_id: 1 }, { request: http.request });
+  assert.deepEqual(http.calls, [], 'action 没给 ⇒ 不发 portal');
+  const msg = sent.find((m) => m.type === MSG.SUBAGENT_CONTROL_RESPONSE);
+  assert.equal(msg.ok, false);
+  assert.equal(msg.error.code, 'invalid_message');
+});
+
+test('C3 portal 报错（request 抛）⇒ 回 ok:false + error{code,message,retryable}', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  const http = { request: async () => { throw new InternalError(409, 'lease_lost', 'parent reclaimed', false); } };
+  await subagentControlRequest(parent, { req_id: 3, action: 'status', child_run_id: CHILD_RUN }, { request: http.request });
+  const msg = sent.find((m) => m.type === MSG.SUBAGENT_CONTROL_RESPONSE);
+  assert.equal(msg.ok, false);
+  assert.equal(msg.error.code, 'lease_lost');
+  assert.equal(msg.error.retryable, false);
+});
+
+test('C4 onWorkerMessage 分发 SUBAGENT_CONTROL_REQUEST：真消息驱动 → 代发 portal → 回包', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker;
+  state.runs.set(PARENT_RUN, parent);
+  const http = fakeHttp(() => ({ ok: true, runId: CHILD_RUN, state: 'completed' }));
+  // onWorkerMessage(ctx, runStart, msg, deps) —— 与 SUBAGENT_RUN_REQUEST 同口径（deps.request 注入假 HTTP，case 会转给 handler）。
+  onWorkerMessage(parent, {}, { type: MSG.SUBAGENT_CONTROL_REQUEST, req_id: 11, action: 'result', child_run_id: CHILD_RUN }, { request: http.request });
+  await settle(); await settle();
+  assert.equal(http.calls[0].path, '/subagent-control');
+  assert.deepEqual(http.calls[0].body, { parent_run_id: PARENT_RUN, action: 'result', child_run_id: CHILD_RUN });
+  const msg = sent.find((m) => m.type === MSG.SUBAGENT_CONTROL_RESPONSE);
+  assert.equal(msg.req_id, 11);
+  assert.equal(msg.ok, true);
+  state.runs.delete(PARENT_RUN);
 });
