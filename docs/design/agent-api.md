@@ -30,7 +30,7 @@
 | Topic | Decision |
 |---|---|
 | Surface | `/api/agent/*`, Bearer token, SSE for events |
-| Credential | One unified credential table `api_tokens` with `kind='agent_api'` (see #1324); **route allowlist: accepted only on `/api/agent/*`**, every other route ⇒ `403 forbidden`; the owner must be a dedicated **non-admin, container-less** user; no cookie accepted on this surface |
+| Credential | One unified credential table `api_tokens` with `kind='agent_api'` (see #1324); **route allowlist: accepted only on `/api/agent/*`**, every other route ⇒ `403 forbidden`; the owner must be a **non-admin** user (no container or application is required); no cookie accepted on this surface |
 | Session identity | `chat_sessions.subject_type = 'agent_api'`, `subject_id` = `api_tokens.id` (the credential that owns the session), `mode = 'writable'`, `cwd` NULL, `project_id` NULL, `origin = 'agent_api'` |
 | Execution | Container-less: portal-side library executor (`erix-agent` `runToolLoop` inside a `worker_threads` Worker); no `run_queue` row, no container; `runs.executor = 'portal'` |
 | Tool surface | Locked whitelist: **caller-provided tools** (executed by the caller) + `recall_read` only |
@@ -303,7 +303,7 @@ The platform never executes caller tools and never holds caller credentials.
 
 - **One unified credential table**: `api_tokens` with `kind='agent_api'` (#1324). The container's per-container token becomes `api_tokens.kind='container'` in the same table; a full-user (`user`) kind is not issued in v1.
 - **Route allowlist enforced at the single auth seam**: a `kind='agent_api'` token is accepted **only** on `/api/agent/*`; every other route (business surface, admin console, internal) ⇒ `403 forbidden`. A `kind='container'` token is accepted only on `/api/internal/*`. New routes are denied to non-`user` kinds by default (allowlist, not blocklist).
-- **Owner constraint at issuance**: `kind='agent_api'` may only be issued to a **non-admin** user (`roles.is_admin=false`); the owner does **not** need an FDE container or an application (that is the point of container-less sessions). Issuance for an admin user is rejected.
+- **Owner constraint at issuance**: `kind='agent_api'` may only be issued to a **non-admin** user (`roles.is_admin=false`); the owner does **not** need an FDE container or an application (that is the point of container-less sessions), but having one is allowed. Issuance for an admin user is rejected. ⚠ **Today's `admin.createUser` requires `fde_name` (plus password/email) and enqueues onboarding**, so there is no way to create a no-container user yet — see §10.
 - **No cookie on `/api/agent/*`**: the surface accepts only `kind='agent_api'` Bearer tokens (uniform, CSRF-free).
 - **Lifecycle**: revocation via `revoked_at` blocks new requests immediately and cancels in-flight runs (pending tool calls become `cancelled`). Optional `expires_at` for `agent_api` tokens is an open question (§10); v1 relies on revocation.
 - **Plaintext** appears only once at issuance; the DB stores only the sha256 hex.
@@ -343,6 +343,7 @@ The platform never executes caller tools and never holds caller credentials.
 
 ## 10. Open questions
 
+- **No-container token owner path**: `admin.createUser` currently requires `fde_name` and enqueues onboarding, so a user without a container cannot be created today. Options: (a) add a `no_container`/`skip_onboarding` creation flag (`fde_name NULL`, no container/onboarding; the user can log in to the business surface and own `agent_api` tokens) — recommended; (b) use a non-login service account as the token owner (no human login). v1 requires no container-less owner, so this can land separately.
 - Whether to add a session list endpoint (`GET /api/agent/sessions`) in v1.
 - Whether the caller may choose the model (default: the owner's main model from the LLM binding).
 - Whether to expose `recall_ask` later (needs a fold-slot provider).
