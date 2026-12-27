@@ -82,7 +82,7 @@
 - `application_docs`（**v1 纳入**；每 `(application_id, doc_type)` 一行当前文档）：`id`（`doc_` 有序 ID）、`application_id`、`doc_type`（`overview` | `requirements` | `design` | `operations` | `decisions` | `links`）、`title`、`content_md`、`content_sha256`、`source_commit`（可空；文档描述的仓库 commit）、`updated_by`、`updated_by_kind`（`user` | `agent`）、`updated_at`、`created_at`；`UNIQUE(application_id, doc_type)`。Markdown 有长度限制/sanitize；不放密钥/凭据；可见性跟随 application；**只有 owner（UI 或 owner runner tool）可写**；reviewer/checklist agent 对文档只读，改为开一条 `application_issues`。
 - `application_doc_revisions`（append-only 修订日志，用于审计/回滚/门禁快照）：`id`（`dcr_` 有序 ID）、`doc_id`、`content_md`、`content_sha256`、`source_commit`、`updated_by`、`updated_by_kind`、`created_at`。agent 更新不得静默覆盖更新的人类修订：用乐观 `base_sha256`；冲突时存 proposal revision 交 owner 审阅。
 - `application_transitions`（application 类型流转）：`id`（`atr_` 有序 ID）、`application_id`、`kind`（`playground_to_idea` | `idea_to_project`）、`status`（`pending` | `approved` | `rejected`）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不存 `from_kind`/`to_kind`；v1 不存 checklist_version/evidence（检查写死在代码里，动作进 `audit_log`）。部分唯一索引：同一 `(application_id, kind)` 同时只能一个 pending。
-- `application_releases`（project 发版 + 审批）：`id`（`rel_` 有序 ID）、`application_id`、`release_no`（整数，审批通过时原子分配；pending 时为空；`UNIQUE(application_id, release_no)`）、`source_branch`（默认 `main`；预检记录用；owner 不填 tag/git_ref）、`commit_sha`（提交时快照的 `main` HEAD）、`notes`、`status`（`pending_precheck` | `precheck_failed` | `pending_approval` | `approved` | `rejected`）、`precheck_run_id`（可空，引用预检 run 的 UUID）、`precheck_attempts`、`precheck_note`（预检失败理由）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不建独立 release 审批表。
+- `application_releases`（project 发版 + 审批）：`id`（`rel_` 有序 ID）、`application_id`、`release_no`（整数，审批通过时原子分配；pending 时为空；`UNIQUE(application_id, release_no)`）、`source_branch`（默认 `main`；预检记录用；owner 不填 tag/git_ref）、`commit_sha`（提交时快照的 `main` HEAD）、`notes`、`status`（`pending_precheck` | `precheck_failed` | `pending_approval` | `approved` | `rejected`）、`precheck_run_id`（可空，引用预检 run 的 UUID）、`precheck_attempts`、`precheck_note`（预检失败理由）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不建独立 release 审批表。部分唯一索引 `UNIQUE(application_id) WHERE status IN ('pending_precheck','pending_approval')` —— 每个 application 同一时刻只能有一个在飞发布；`precheck_failed` / `approved` / `rejected` 行不阻断新请求。
 - `application_issues`（评审/checklist agent 开的平台侧 issue，在 application 页面展示）：`id`（`ais_` 有序 ID）、`application_id`、`source`（`evaluation` | `precheck` | `transition` | `user`）、`title`、`body_md`、`status`（`open` | `closed`）、`severity`（`blocking` | `advisory`）、`evaluation_id`（可空；关联 `checklist_evaluations`）、`line_key`（可空；失败的 checklist 条目）、`created_by`、`created_by_kind`（`agent` | `user` | `system`）、`created_at`、`closed_by`、`closed_at`、`closed_note`；部分 `UNIQUE(evaluation_id, line_key)` 做重试幂等。页面展示 open issue，并带「预填会话」动作（**预填、不自动发送**，D9）；以后可选镜像到 Git 托管 issue tracker。
 - `users.supervisor_id`：可空自引用 `users(id)`、建索引、禁自指/成环。**`NULL` = 无主管**（内置 admin 按约定处于顶层；这不是存储的 root 标记/角色）。允许多个用户 `supervisor_id NULL`。有主管的用户必须引用存在的用户；管理台新建/编辑时必须选主管或显式不设主管（并审计）。无主管的用户**不能提交 `playground → idea`**（没有审批路由）；admin 权限来自 `roles.is_admin`，不来自主管状态。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。主管删除/调岗用 `ON DELETE RESTRICT`/显式重指派处理。平台不管理完整组织架构/部门，只管这棵 supervisor 森林。
 
@@ -105,7 +105,7 @@
 - **平台 agent**：「平台 reviewer agent」就是这个服务账号 + 一个 reviewer 容器 + 平台提供的 system prompt/tools。它不是人类聊天界面：portal 把持久任务写入 `run_queue`（带 release/evaluation 上下文）；reviewer 容器的 agentd 长轮询 `/api/internal/claim`，用服务账号的 LLM binding 跑 worker，并通过 runner tools 提交结果。session 以 `user_id` = 服务账号、subject 为 `evaluation` 存储；人类没有登录/聊天 UI。
 - **供给**：admin 创建/管理服务账号及**一个长驻 reviewer 容器**（自己的 FDE 式 jail + 稳定 `projects_ro` 只读挂载）。评估在该容器内**严格串行**执行：每次评估时平台把 application 目录 copy 到 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`（同一时刻只有一个子目录，终态后删除；见 checklist-gate §3.3）——不按评估建容器，也不改挂载。容器缺失/停止/忙时任务留在队列，平台对账/供给。v1 覆盖发版预检 + checklist 评估；v1 不做后台文档 agent（文档归 owner；reviewer 改为开 issue）。
 - **与人类 admin 分离**：人类 admin 进审批页不需要容器；reviewer 服务账号与人类 admin 分开，没有 admin console 权限。
-- **平台大总管 agent**：平台侧服务身份，无 FDE 容器（`fde_name NULL`、`account_type=service`、平台 LLM binding、专用 `platform_manager` 角色/工具）。不是人类登录/聊天界面；portal 作为平台 worker 运行它。它消费任务/事件状态，读取 run/session/transcript/events，通过 portal internal API 给相关容器里的 agent 追加 user turn 或入队后续 run（限频、审计）来督促干活，检查交付物/提交/文档修订是否存在且完整，要求容器 agent 修复，并通过创建/更新 platform events 升级未解决/停滞/不交作业的情况。它不能批准流转/发版、不能绕过预检/门禁、不能改仓库文件或删除数据；确定性 watchdog 仍是超时/取消/重试状态转换的权威。大总管不可用/失败时，确定性 watchdog 仍会产生事件并升级给管理员。
+- **平台大总管 agent**：平台侧服务身份，无 FDE 容器（`fde_name NULL`、`account_type=service`、平台 LLM binding、专用 `platform_manager` 角色/工具）。不是人类登录/聊天界面；portal 作为平台 worker 运行它。它消费任务/事件状态，读取 run/session/transcript/events，通过 portal internal API 给相关容器里的 agent 追加一条 **host-notice user turn**（`portal/src/transcript-store.js` 的 `appendHostNoticeTurn`：`dedupKey`、`source` 标记、按 synthetic 渲染——永不冒充人类用户气泡）或入队后续 run（限频、审计）来督促干活，检查交付物/提交/文档修订是否存在且完整，要求容器 agent 修复，并通过创建/更新 platform events 升级未解决/停滞/不交作业的情况。它不能批准流转/发版、不能绕过预检/门禁、不能改仓库文件或删除数据；确定性 watchdog 仍是超时/取消/重试状态转换的权威。大总管不可用/失败时，确定性 watchdog 仍会产生事件并升级给管理员。
 
 ### 3.6 平台事件与管理员 inbox
 
@@ -149,8 +149,7 @@
   - 平台健康：Gitea 可达性/健康状态、portal DB 状态与平台 DB 体积、容器数（running/unhealthy/stopped）、agentd 心跳新鲜度、reviewer/checker 队列与 pending 预检/checklist 状态、端口巡检状态/最近清理事件；
   - 按 FDE/owner 的资源视图（仅 admin）：用户空间磁盘占用（projects/repos、`projects_ro` 副本、cache/artifacts）、按 application 的仓库大小、active/pending 端口 claim、容器 CPU/内存/状态；平台 DB 体积作为平台指标展示，不做成按 application 的数据库大小排名；
   - 运维告警：过期 `projects_ro` 副本/孤儿评审工作区、离职清理排除项、Gitea fail-closed 横幅、巡检告警、失败/超时的预检任务；
-  - 高级别平台事件 inbox（§3.6）：open/acknowledged/resolved/dismissed 列表，带 severity/source/subject 链接和 admin acknowledge/resolve/dismiss 动作；不做公共排名或访问/活跃度榜单。
-- 运维视图不做公共排名或访问/活跃度榜单；原始资源占用仅 admin 用于容量/清理决策。
+  - 高级别平台事件 inbox（§3.6）：open/acknowledged/resolved/dismissed 列表，带 severity/source/subject 链接和 admin acknowledge/resolve/dismiss 动作；不做公共排名或访问/活跃度榜单；原始资源占用仅 admin 用于容量/清理决策。
 
 ## 5. Session 模型
 
@@ -304,7 +303,7 @@
 ### 10.2 定期巡检（sweep）
 
 - 本策略**明确取代**早先 #246/#361「平台只观测端口、不做容器侧端口管控/reconcile」的不变式；实现与文档必须记录这次取代。
-- 定期巡检（agentd 侧，例如每 30–60 秒）采样监听并对照登记表：
+- 定期巡检（agentd 侧，例如每 30–60 秒）采样监听并对照登记表。**agentd 没有 DB 访问、读不到 claim 表**：由 portal 在心跳响应里下发该容器的生效 claim 集（port + application 目录 + `launch_command`，claim 变更时刷新；claim 集缺失/过期 ⇒ 只告警、绝不杀）。
   - **排除 loopback**：`127.0.0.1` / `::1` 监听一律忽略、不杀（用户可能自己起本地服务自用）。
   - 非 loopback 监听在已登记端口：仅当进程 `cwd` 在该 application 目录内且 `cmdline` 匹配 `launch_command` 时合法；否则非法。
   - 非 loopback 监听在未登记端口：非法（野生监听）。迁移后旧端口全部 unclaimed/released，旧监听在重新 claim 前都是非法（上线可先 warn-only 再 enforce）。
@@ -338,7 +337,7 @@
 ## 12. 旧目录迁移（一步到位指导）
 
 - 提供**迁移指导/HOWTO + 脚本**，交宿主机 agent 在一个维护窗口内一步执行；**不做多阶段兼容窗口，不建 alias 表**。
-- 一步流程（写在指导里），迁移拆为 **expand → 回填 → contract** 三段，保证不在数据回填前加约束：停止/确保零活跃 run → 备份 DB + 相关目录 → **expand 段**：只应用加法迁移（新表、可空列、索引；对尚未回填的列不加 NOT NULL/CHECK/FK/unique）→ 扫 `~/projects/` 一级目录并创建 `applications` 行（`display_name` = 旧目录名，默认 `playground`）→ **把旧目录重命名为新短 ID** → 更新**全部**已存的 cwd 引用：`chat_sessions.cwd`、`macro_assignments.cwd`、`port_observations.cwd`、`git_light_snapshots.cwd`（其 PK 是 `(fde_id, cwd)`）及其他任何存了 cwd 的地方 → 按显式优先级回填 session subject：(1) 按 `origin`/macro-run 关联的 macro/review session -> `macro`；(2) 按 origin 的 evaluation/review session -> `evaluation`；(3) 其余 cwd 映射到已注册 application 的 -> `application` + `mode='writable'`；(4) 不可映射/隐藏/未知 -> `legacy`（只读/审计，无 writable run）；`session_coach` 仍是附着状态，不是 subject → **contract 段**：加 NOT NULL/CHECK/FK/unique 约束（单独一个迁移，仅在回填校验通过后）→ **把所有既有 port allocations 置 released**、吊销旧 preview grants、移除旧路由、按当前注册表/claim 重生成 Traefik 定义 → 既有容器一次性重建/升级以获得稳定 `projects_ro` 挂载 → 校验。
+- 一步流程（写在指导里），迁移拆为 **expand → 回填 → contract** 三段，保证不在数据回填前加约束：停止/确保零活跃 run → 备份 DB + 相关目录 → **expand 段**：只应用加法迁移（新表、可空列、索引；对尚未回填的列不加 NOT NULL/CHECK/FK/unique）→ 扫 `~/projects/` 一级目录并创建 `applications` 行（`display_name` = 旧目录名，默认 `playground`）→ **把旧目录重命名为新短 ID** → 更新**全部**已存的 cwd 引用：`chat_sessions.cwd`、`macro_assignments.cwd`、`port_observations.cwd`、`git_light_snapshots.cwd`（其 PK 是 `(fde_id, cwd)`）及其他任何存了 cwd 的地方 → 按显式优先级回填 session subject：(1) 按 `origin`/macro-run 关联的 macro/review session -> `macro`；(2) 按 origin 的 evaluation/review session -> `evaluation`；(3) 其余 cwd 映射到已注册 application 的 -> `application` + `mode='writable'`；(4) 不可映射/隐藏/未知 -> `legacy`（只读/审计，无 writable run）；`session_coach` 仍是附着状态，不是 subject → **既有 `kind='subagent'` 子 session 继承其 `parent_session_id` 映射后的 subject 与 `mode`**（同一 subject；无映射父会话的孤儿 → `legacy`）→ **contract 段**：加 NOT NULL/CHECK/FK/unique 约束（单独一个迁移，仅在回填校验通过后）→ **把所有既有 port allocations 置 released**、吊销旧 preview grants、移除旧路由、按当前注册表/claim 重生成 Traefik 定义 → 既有容器一次性重建/升级以获得稳定 `projects_ro` 挂载 → 校验。
 - 指导必须包含 precheck/dry-run 报告、备份/回滚步骤、崩溃恢复说明和校验；脚本在可行范围内支持幂等/回滚。dry-run 报告隐藏/工具目录、绑定到它们的 session、无 git 目录、ID/名称冲突、除 `chat_sessions.cwd` 外需更新的引用，以及不可映射 session 的保留/回滚策略。
 - 旧 cwd-only session 端点和旧目录名链接随本次迁移退役；既有 session ID 保持有效；旧 cwd 深链不支持（指导中说明）。
 - **离职清理**：用户停用/用户空间清理必须保留已注册 application 的目录；只有管理员显式硬删才移除 application 目录（见 §3.1）。

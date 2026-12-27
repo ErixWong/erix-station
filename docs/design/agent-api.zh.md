@@ -30,7 +30,7 @@
 | 主题 | 决策 |
 |---|---|
 | 接口面 | `/api/agent/*`，Bearer 令牌，事件用 SSE |
-| 凭证 | 统一凭证表 `api_tokens` 里 `kind='agent_api'`（见 #1324）；**路由白名单：只在 `/api/agent/*` 被接受**，其它路由一律 `403 forbidden`；属主必须是专用的**非 admin、无容器**用户；这个面不收 cookie |
+| 凭证 | 统一凭证表 `api_tokens` 里 `kind='agent_api'`（见 #1324）；**路由白名单：只在 `/api/agent/*` 被接受**，其它路由一律 `403 forbidden`；属主必须是**非 admin** 用户（不需要容器或 application）；这个面不收 cookie |
 | 会话身份 | `chat_sessions.subject_type = 'agent_api'`，`subject_id` = `api_tokens.id`（拥有该会话的凭证），`mode = 'writable'`，`cwd` NULL，`project_id` NULL，`origin = 'agent_api'` |
 | 执行 | 无容器：portal 侧库执行器（`worker_threads` Worker 里跑 `erix-agent` `runToolLoop`）；不写 `run_queue`，没有容器；`runs.executor = 'portal'` |
 | 工具面 | 锁死白名单：**调用方工具**（调用方执行）+ 只有 `recall_read` |
@@ -303,7 +303,7 @@ agent API 会话里模型能看到的只有：
 
 - **统一凭证表**：`api_tokens` 里 `kind='agent_api'`（#1324）。容器的 per-container token 在同一个表里成为 `api_tokens.kind='container'`；全功能（`user`）类 v1 不签发。
 - **认证缝一处强制路由白名单**：`kind='agent_api'` 令牌**只在** `/api/agent/*` 被接受；其它路由（业务面、管理面、内部面）一律 `403 forbidden`。`kind='container'` 只在 `/api/internal/*` 被接受。新路由默认拒绝非 `user` 类（白名单不是黑名单）。
-- **签发时的属主约束**：`kind='agent_api'` 只能签给**非 admin** 用户（`roles.is_admin=false`）；属主**不需要** FDE 容器或 application（这正是无容器会话的意义）。给 admin 用户签发一律拒绝。
+- **签发时的属主约束**：`kind='agent_api'` 只能签给**非 admin** 用户（`roles.is_admin=false`）；属主**不需要** FDE 容器或 application（这正是无容器会话的意义），但拥有一个也可以。给 admin 用户签发一律拒绝。⚠ **今天的 `admin.createUser` 必填 `fde_name`（加密码/邮箱）并入队 onboarding**，所以还建不出无容器用户 —— 见 §10。
 - **`/api/agent/*` 不收 cookie**：这个面只接受 `kind='agent_api'` 的 Bearer 令牌（统一、免 CSRF）。
 - **生命周期**：`revoked_at` 吊销立即挡住新请求并取消在飞 run（pending 工具调用置 `cancelled`）。`agent_api` 令牌是否加 `expires_at` 是未决项（§10）；v1 靠吊销。
 - **明文**只在签发时出现一次；库里只存 sha256 hex。
@@ -343,6 +343,7 @@ agent API 会话里模型能看到的只有：
 
 ## 10. 未决问题
 
+- **无容器令牌属主路径**：`admin.createUser` 今天必填 `fde_name` 并入队 onboarding，无容器用户建不出来。选项：(a) 加 `no_container`/`skip_onboarding` 创建开关（`fde_name NULL`，不建容器/不入队 onboarding；用户可登录业务面并可拥有 `agent_api` 令牌）—— 推荐；(b) 用不可登录的服务账号当令牌属主。v1 不要求无容器属主，可以单独做。
 - v1 是否需要会话列表端点（`GET /api/agent/sessions`）。
 - 调用方能否自选模型（默认：属主 LLM 绑定里的主模型）。
 - 以后是否开放 `recall_ask`（需要 fold 槽 provider）。
