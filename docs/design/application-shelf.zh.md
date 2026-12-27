@@ -45,7 +45,7 @@
 | `project` | 正式项目，全平台可见，可进入发布生命周期 | 必需 | 必需且已验证 |
 
 - 目录名**就是 application 的短 ID**：`~/projects/<applicationId>`。
-- Application ID 采用从 `fde-workshop`（`packages/database/src/ids.js`）移植的有序 ID 方案：前缀登记表（`application: 'app'`）、31 字符安全集（`23456789abcdefghjkmnpqrstuvwxyz`）、定长主体 = 9 位时间戳 + 1 位工位 + 6 位同毫秒计数，总长 **`app_` + 16 = 20 字符**（贴全局约 20 字符约定）。同进程同毫秒严格递增、时钟回拨不倒退、拒绝采样去偏置、跨进程工位用 `ERIX_ID_SLOT`、未登记前缀直接抛、导出 `ID_BODY_PATTERN_SOURCE` 给 DDL CHECK。既有 UUID 表不改写；**所有新的注册表/流转/claim/评估表都用同一个有序 ID 生成器（`newId(prefix)`），不用 UUID**；登记前缀（如 `app` application、`atr` transition、`rel` release、`apc` port claim、`doc` application doc、`dcr` application doc revision、`evl` checklist evaluation），每个新 ID 列都用导出的 DDL pattern 做 CHECK。
+- Application ID 采用从 `fde-workshop`（`packages/database/src/ids.js`）移植的有序 ID 方案：前缀登记表（`application: 'app'`）、31 字符安全集（`23456789abcdefghjkmnpqrstuvwxyz`）、定长主体 = 9 位时间戳 + 1 位工位 + 6 位同毫秒计数，总长 **`app_` + 16 = 20 字符**（贴全局约 20 字符约定）。同进程同毫秒严格递增、时钟回拨不倒退、拒绝采样去偏置、跨进程工位用 `ERIX_ID_SLOT`、未登记前缀直接抛、导出 `ID_BODY_PATTERN_SOURCE` 给 DDL CHECK。既有 UUID 表不改写；**所有新的注册表/流转/claim/评估表都用同一个有序 ID 生成器（`newId(prefix)`），不用 UUID**；登记前缀（如 `app` application、`atr` transition、`rel` release、`apc` port claim、`doc` application doc、`dcr` application doc revision、`evl` checklist evaluation、`ais` application issue），每个新 ID 列都用导出的 DDL pattern 做 CHECK。
 - 显示名单独存，可为任意文本（中文/英文/混合大小写/空格）。每个 application 还可有**自定义 icon**（可空 `icon` 字段：预置 key/emoji 或平台托管的图片上传引用）；书架渲染时 icon 下面用小字显示标题。
 - 旧目录由迁移工具重命名为新短 ID（§12）。
 
@@ -79,10 +79,11 @@
 ### 3.2 支撑表
 
 - 所有新表的 ID 都用有序 ID 生成器（`newId(prefix)`），不用 UUID；既有 UUID 表（`users`、`chat_sessions`、`port_allocations` 等）保留 UUID 主键。
-- `application_docs`（**v1 纳入**；每 `(application_id, doc_type)` 一行当前文档）：`id`（`doc_` 有序 ID）、`application_id`、`doc_type`（`overview` | `requirements` | `design` | `operations` | `decisions` | `links`）、`title`、`content_md`、`content_sha256`、`source_commit`（可空；文档描述的仓库 commit）、`updated_by`、`updated_by_kind`（`user` | `agent`）、`updated_at`、`created_at`；`UNIQUE(application_id, doc_type)`。Markdown 有长度限制/sanitize；不放密钥/凭据；可见性跟随 application；只有 owner（UI 或 owner runner tool）与平台侧文档 agent 可写。
+- `application_docs`（**v1 纳入**；每 `(application_id, doc_type)` 一行当前文档）：`id`（`doc_` 有序 ID）、`application_id`、`doc_type`（`overview` | `requirements` | `design` | `operations` | `decisions` | `links`）、`title`、`content_md`、`content_sha256`、`source_commit`（可空；文档描述的仓库 commit）、`updated_by`、`updated_by_kind`（`user` | `agent`）、`updated_at`、`created_at`；`UNIQUE(application_id, doc_type)`。Markdown 有长度限制/sanitize；不放密钥/凭据；可见性跟随 application；**只有 owner（UI 或 owner runner tool）可写**；reviewer/checklist agent 对文档只读，改为开一条 `application_issues`。
 - `application_doc_revisions`（append-only 修订日志，用于审计/回滚/门禁快照）：`id`（`dcr_` 有序 ID）、`doc_id`、`content_md`、`content_sha256`、`source_commit`、`updated_by`、`updated_by_kind`、`created_at`。agent 更新不得静默覆盖更新的人类修订：用乐观 `base_sha256`；冲突时存 proposal revision 交 owner 审阅。
 - `application_transitions`（application 类型流转）：`id`（`atr_` 有序 ID）、`application_id`、`kind`（`playground_to_idea` | `idea_to_project`）、`status`（`pending` | `approved` | `rejected`）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不存 `from_kind`/`to_kind`；v1 不存 checklist_version/evidence（检查写死在代码里，动作进 `audit_log`）。部分唯一索引：同一 `(application_id, kind)` 同时只能一个 pending。
-- `application_releases`（project 发版 + 审批）：`id`（`rel_` 有序 ID）、`application_id`、`release_no`（整数，审批通过时原子分配；pending 时为空；`UNIQUE(application_id, release_no)`）、`source_branch`（默认 `main`；预检记录用；owner 不填 tag/git_ref）、`commit_sha`（提交时快照的 `main` HEAD）、`notes`、`status`（`pending_precheck` | `precheck_failed` | `pending_approval` | `approved` | `rejected`）、`precheck_run_id`（可空，引用预检 run 的 UUID）、`doc_refresh_run_id`（可空，引用后台文档刷新 run 的 UUID）、`precheck_attempts`、`precheck_note`（预检/文档刷新失败理由）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不建独立 release 审批表。
+- `application_releases`（project 发版 + 审批）：`id`（`rel_` 有序 ID）、`application_id`、`release_no`（整数，审批通过时原子分配；pending 时为空；`UNIQUE(application_id, release_no)`）、`source_branch`（默认 `main`；预检记录用；owner 不填 tag/git_ref）、`commit_sha`（提交时快照的 `main` HEAD）、`notes`、`status`（`pending_precheck` | `precheck_failed` | `pending_approval` | `approved` | `rejected`）、`precheck_run_id`（可空，引用预检 run 的 UUID）、`precheck_attempts`、`precheck_note`（预检失败理由）、`requested_by`、`decided_by`、`decided_at`、`decision_note`、`created_at`。不建独立 release 审批表。
+- `application_issues`（评审/checklist agent 开的平台侧 issue，在 application 页面展示）：`id`（`ais_` 有序 ID）、`application_id`、`source`（`evaluation` | `precheck` | `transition` | `user`）、`title`、`body_md`、`status`（`open` | `closed`）、`created_by`、`created_by_kind`（`agent` | `user` | `system`）、`created_at`、`closed_by`、`closed_at`、`closed_note`。页面展示 open issue，并带「预填会话」动作（**预填、不自动发送**，D9）；以后可选镜像到 Git 托管 issue tracker。
 - `users.supervisor_id`：可空自引用 `users(id)`、建索引、禁自指/成环。**`NULL` = 无主管**（内置 admin 按约定处于顶层；这不是存储的 root 标记/角色）。允许多个用户 `supervisor_id NULL`。有主管的用户必须引用存在的用户；管理台新建/编辑时必须选主管或显式不设主管（并审计）。无主管的用户**不能提交 `playground → idea`**（没有审批路由）；admin 权限来自 `roles.is_admin`，不来自主管状态。**只算直接汇报**（`WHERE supervisor_id = me`），不递归。主管删除/调岗用 `ON DELETE RESTRICT`/显式重指派处理。平台不管理完整组织架构/部门，只管这棵 supervisor 森林。
 
 ### 3.3 session 绑定
@@ -100,17 +101,17 @@
 ### 3.5 服务账号与平台评审 agent
 
 - **服务账号**：增加不可登录的账号类型（`users.account_type` = `human` | `service` 或等价字段；既有用户保持 `human`）。服务账号不能登录（无密码/TOTP/OIDC/login session），不能被选为主管/审批人，不出现在人类组织选择器。可分配 `fde_name` + 容器、LLM binding 和专用角色/权限集。
-- **reviewer 角色**：增加非 admin 的 `reviewer` 角色（或等价权限集），只授予平台评审/文档/预检 runner tools（`evaluation.submit`、`docs.get/update`、`repo.verify` 等）和任务 claim 权限；不允许 admin console API、不访问申请人文件系统，只有 `projects_ro` 只读和每次评审的工作区。角色由 admin 分配并审计。
-- **平台 agent**：「平台 reviewer agent」就是这个服务账号 + 专用 FDE 容器 + 平台提供的 system prompt/tools。它不是人类聊天界面：portal 把持久任务写入 `run_queue`（带 release/evaluation/documentation 上下文）；reviewer 容器的 agentd 长轮询 `/api/internal/claim`，用服务账号的 LLM binding 跑 worker，并通过 runner tools 提交结果。session 以 `user_id` = 服务账号、subject 为 `evaluation`/`documentation` 存储；人类没有登录/聊天 UI。
-- **供给**：admin 创建/管理服务账号及其容器（类似 FDE 工位），挂 `projects_ro`；reviewer 容器缺失/停止/忙时任务留在队列，平台对账/供给。v1 用一个专用 reviewer 服务账号/容器做发版预检 + 文档刷新；后续 checklist-gate 可再加 worker/角色。
+- **reviewer 角色**：增加非 admin 的 `reviewer` 角色（或等价权限集），只授予平台评审/预检 runner tools（`evaluation.submit`、`repo.verify`、`checklist.get`、`application.get`、`issue.create`）和任务 claim 权限；**reviewer 对文档只读**（没有 `docs.update`；文档归 owner——文档缺口变成一条 `application_issues` 交 owner/owner-agent 修）；不允许 admin console API、不访问申请人文件系统，只有每次评估的快照只读和每次评估的评审工作区。角色由 admin 分配并审计。
+- **平台 agent**：「平台 reviewer agent」就是这个服务账号 + 一个 reviewer 容器 + 平台提供的 system prompt/tools。它不是人类聊天界面：portal 把持久任务写入 `run_queue`（带 release/evaluation 上下文）；reviewer 容器的 agentd 长轮询 `/api/internal/claim`，用服务账号的 LLM binding 跑 worker，并通过 runner tools 提交结果。session 以 `user_id` = 服务账号、subject 为 `evaluation` 存储；人类没有登录/聊天 UI。
+- **供给**：admin 创建/管理服务账号及其 reviewer 容器；容器**按评估临时创建**（只只读挂这次评估的项目快照；checklist-gate §3.3），或专用 reviewer 容器**严格串行**评估；容器缺失/停止/忙时任务留在队列，平台对账/供给。v1 覆盖发版预检 + checklist 评估；v1 不做后台文档 agent（文档归 owner；reviewer 改为开 issue）。
 - **与人类 admin 分离**：人类 admin 进审批页不需要容器；reviewer 服务账号与人类 admin 分开，没有 admin console 权限。
 - **平台大总管 agent**：平台侧服务身份，无 FDE 容器（`fde_name NULL`、`account_type=service`、平台 LLM binding、专用 `platform_manager` 角色/工具）。不是人类登录/聊天界面；portal 作为平台 worker 运行它。它消费任务/事件状态，读取 run/session/transcript/events，通过 portal internal API 给相关容器里的 agent 追加 user turn 或入队后续 run（限频、审计）来督促干活，检查交付物/提交/文档修订是否存在且完整，要求容器 agent 修复，并通过创建/更新 platform events 升级未解决/停滞/不交作业的情况。它不能批准流转/发版、不能绕过预检/门禁、不能改仓库文件或删除数据；确定性 watchdog 仍是超时/取消/重试状态转换的权威。大总管不可用/失败时，确定性 watchdog 仍会产生事件并升级给管理员。
 
 ### 3.6 平台事件与管理员 inbox
 
-- 高级别平台事件存 `platform_events`（不是聊天消息/notifications）：`id`（`evt_` 有序 ID）、`event_key`（去重键）、`type`（如 `job_timeout`、`agent_dead`、`no_submission`、`gitea_unreachable`、`reviewer_queue_stalled`、`doc_refresh_failed`、`precheck_failed`、`manager_escalation`、`sweep_warning`）、`severity`（`critical` | `warning` | `info`）、`status`（`open` | `acknowledged` | `resolved` | `dismissed`）、`title`、`body`、`detail` JSONB、`source`（`watchdog` | `manager_agent` | `service`）、`subject_type`、`subject_id`、`first_seen_at`、`last_seen_at`、`occurrence_count`、`acknowledged_by/at`、`resolved_by/at`、`resolution_note`、`created_at`、`updated_at`。同一 open 事件重复发生只更新 `last_seen_at`/`occurrence_count`，不重复插行（open/acknowledged `event_key` 部分唯一）。
+- 高级别平台事件存 `platform_events`（不是聊天消息/notifications）：`id`（`evt_` 有序 ID）、`event_key`（去重键）、`type`（如 `job_timeout`、`agent_dead`、`no_submission`、`gitea_unreachable`、`reviewer_queue_stalled`、`precheck_failed`、`checklist_failed`、`manager_escalation`、`sweep_warning`）、`severity`（`critical` | `warning` | `info`）、`status`（`open` | `acknowledged` | `resolved` | `dismissed`）、`title`、`body`、`detail` JSONB、`source`（`watchdog` | `manager_agent` | `service`）、`subject_type`、`subject_id`、`first_seen_at`、`last_seen_at`、`occurrence_count`、`acknowledged_by/at`、`resolved_by/at`、`resolution_note`、`created_at`、`updated_at`。同一 open 事件重复发生只更新 `last_seen_at`/`occurrence_count`，不重复插行（open/acknowledged `event_key` 部分唯一）。
 - **生命周期**：高级别事件保持 open 直到管理员 acknowledge/resolve/dismiss 并写 note；不自动删除；处理动作审计。事件与现有用户 `notifications` 分开。
-- **来源**：确定性 watchdog（timeout、agent 死、不交作业、Gitea 不可达、巡检告警、预检/文档刷新失败/超时）、平台大总管 agent（督促/验收失败后升级）、系统健康探针。
+- **来源**：确定性 watchdog（timeout、agent 死、不交作业、Gitea 不可达、巡检告警、预检/checklist 失败/超时）、平台大总管 agent（督促/验收失败后升级）、系统健康探针。
 - **管理面**：admin-only 运维视图（§4.4）有事件栈/列表（open/acknowledged/resolved/dismissed、severity/source/subject 链接、first/last seen、occurrence count），带 acknowledge/resolve/dismiss 动作和导航角标。管理员页面加载/刷新时从 DB 读；SSE 可选。`critical` 事件发邮件是可选通知 worker/渠道，不是真相源。
 
 ## 4. 可见性与界面
@@ -145,9 +146,9 @@
 
 - **运维视图**是管理台里的 admin-only 系统/健康界面（不是公共业务 dashboard，也不是排行榜）；v1 只读；操作链接到现有带审计的管理操作。
 - **v1 内容**：
-  - 平台健康：Gitea 可达性/健康状态、portal DB 状态与平台 DB 体积、容器数（running/unhealthy/stopped）、agentd 心跳新鲜度、reviewer/checker 队列与 pending 预检/文档刷新状态、端口巡检状态/最近清理事件；
+  - 平台健康：Gitea 可达性/健康状态、portal DB 状态与平台 DB 体积、容器数（running/unhealthy/stopped）、agentd 心跳新鲜度、reviewer/checker 队列与 pending 预检/checklist 状态、端口巡检状态/最近清理事件；
   - 按 FDE/owner 的资源视图（仅 admin）：用户空间磁盘占用（projects/repos、`projects_ro` 副本、cache/artifacts）、按 application 的仓库大小、active/pending 端口 claim、容器 CPU/内存/状态；平台 DB 体积作为平台指标展示，不做成按 application 的数据库大小排名；
-  - 运维告警：过期 `projects_ro` 副本/孤儿评审工作区、离职清理排除项、Gitea fail-closed 横幅、巡检告警、失败/超时的预检/文档刷新任务；
+  - 运维告警：过期 `projects_ro` 副本/孤儿评审工作区、离职清理排除项、Gitea fail-closed 横幅、巡检告警、失败/超时的预检任务；
   - 高级别平台事件 inbox（§3.6）：open/acknowledged/resolved/dismissed 列表，带 severity/source/subject 链接和 admin acknowledge/resolve/dismiss 动作；不做公共排名或访问/活跃度榜单。
 - 运维视图不做公共排名或访问/活跃度榜单；原始资源占用仅 admin 用于容量/清理决策。
 
@@ -180,7 +181,7 @@
   - `evaluation`：`subject_id` = evaluation ID（checklist/评审任务，含 release 预检）。reviewer/checker agent 使用；resolver 给评审工作区（可写副本）与评审上下文；reviewer/admin 可见；不走 application owner 语义。见 checklist-gate 草案。
   - `macro`：平台 macro session（`origin` 类似 `macro:<template>` 或 macro run 关联）；`subject_id` 标识 macro run/template。macro 审查 session（`origin` 类似 `review:<macroRunId>`）也归为 macro 相关 session，不被静默重分类成 owner application session；resolver 给现有 cwd/工作区并限制可见性。
   - `system`：不属于 macro/evaluation/application 的平台/系统工作 session；`subject_id` 标识内部系统对象。`chat_sessions.user_id` 仍为 NOT NULL（用真实 owner/服务账号 id；不存在可空 system user）；resolver 限制可见性，永不出现在书架。
-  - `documentation`：平台侧文档 agent 的 run；`subject_id` = application ID；resolver 给评审快照工作区和文档写入能力（经 runner tool），reviewer/admin 可见；不是 owner application session。用于 project 升级/发版门禁时的后台文档刷新。
+  - `documentation`：**未来/可选**——平台侧文档 agent 的 run（v1 不做：文档由 owner/owner-agent 在 issue 后修）；`subject_id` = application ID；resolver 给评审快照工作区和文档写入能力（经 runner tool），reviewer/admin 可见；不是 owner application session。
   - `agent_api`：经 `/api/agent/*` 创建的外部 agent 能力会话；`subject_id` = 拥有该会话的 `api_tokens` 凭证；resolver 无 cwd/工作区，按令牌属主授权；这类会话无容器执行。见 [agent-api.zh.md](agent-api.zh.md)。
   - `legacy`：不可映射的旧 session（隐藏/未知 cwd、origin 模糊）。`subject_id` = 旧 cwd 或 session id；resolver 只读/审计，拒绝新可写 run；迁移逐条报告。不可映射行不能没有 resolver 或获得可写能力。
   - 未来 `transition` / `release`：挂在流转/发版对象上的审批讨论 session；resolver 指向 application 快照/仓库；v1 不要求，但泛化绑定留了空间。
@@ -225,14 +226,15 @@
 - 动作/决定写 `audit_log`；以后需要可配置 checklist 或逐项证据再单独建表（checklist-gate 草案）。
 - 防自证：机械检查由平台判；审批人决定；审批人不能批自己的请求。
 
-### 8.2.1 文档门禁与后台文档 agent
+### 8.2.1 文档门禁与文档 issue
 
 - **文档是 v1 业务档案**：`overview`、`requirements`、`design`、`operations`、`decisions`、`links` 存 `application_docs`（见 §3.2）；代码 README/AGENTS 留在仓库里用链接指向，不复制。发布说明留在 `application_releases.notes`。
-- **写者**：owner 可在 UI 或经 owner-agent runner tool（`docs.get` / `docs.update`，乐观 `base_sha256`，审计）编辑；**平台侧文档 agent**（专用 reviewer 服务账号/容器，见 §3.5，与发版预检同基础设施）可在后台更新。每次更新 append 一条 `application_doc_revisions`，记录 `source_commit` 与 `updated_by_kind`；agent 写入不得静默覆盖更新的人类修订（冲突存 proposal revision 交 owner 审阅）。
-- **触发**：`idea → project` 流转请求、每次发版请求、以及 owner/admin 显式「刷新文档」动作。文档 agent 从 `projects_ro` 读取钉死仓库快照/diff，更新相关 doc 类型并记录 `source_commit`。默认不做任意定时任务。
-- **`idea → project` 门禁**：必需文档（`overview`、`requirements`、`design`、`operations`）必须存在、非空、`source_commit` 匹配 application 当前 HEAD/已批准快照，并通过平台侧 reviewer agent 对仓库做完整性/一致性检查；门禁失败写入理由并阻止 admin 审批，直到修复/重提。门禁通过后仍需要 admin 审批。
-- **发版集成**：每次发版请求派文档 agent 针对该 release commit 刷新文档（相对上一个 release/上次 `source_commit` 的 diff）；发版预检/审批门禁要求文档刷新完成且 `source_commit = release.commit_sha`。文档刷新失败/超时则 release 为 `precheck_failed` 并保存理由，可重触发；文档不得静默描述旧 commit。
-- **安全**：文档对提示注入而言是不可信用户/agent 内容；文档 agent 只写文档（不改仓库/代码），不接触申请人密钥，每次写入带 revision/hash 审计。
+- **写者**：**只有 owner** 可以编辑文档——UI 或 owner-agent runner tool（`docs.get` / `docs.update`，乐观 `base_sha256`，审计）。每次更新 append 一条 `application_doc_revisions`，记录 `source_commit` 与 `updated_by_kind`；agent 写入不得静默覆盖更新的人类修订（冲突存 proposal revision 交 owner 审阅）。reviewer/checklist agent 对文档**只读**：它们的写能力只有 `evaluation.submit` 与 `issue.create`。
+- **文档 issue**：文档门禁不过时（缺失 / 空 / `source_commit` 过期 / 完整性检查不过），reviewer 开一条 `application_issues`（`source` = `precheck` | `transition` | `evaluation`），在 application 页面（及发版请求页）展示。页面提供 owner 容器 agent 的**预填**会话动作（预填、永不自动发送，D9），或 owner 在 UI 里改；门禁通过后 issue 关闭（或手工带理由关闭）。
+- **触发**：`idea → project` 流转请求、每次发版请求、以及 owner/admin 显式「刷新文档」动作。
+- **`idea → project` 门禁**：必需文档（`overview`、`requirements`、`design`、`operations`）必须存在、非空、`source_commit` 匹配钉死的 commit（流转请求钉死的 SHA），并通过平台侧 reviewer agent 的完整性/一致性检查；门禁失败写理由、开 issue，并阻断 admin 审批直到修好/重提。门禁通过后仍需 admin 审批。
+- **发版集成**：每次发版请求在预检里跑文档检查；门禁要求 `docs.source_commit = release.commit_sha` 且 reviewer 检查通过。失败则 release 为 `precheck_failed`，保存理由 + 开 issue；owner（或 owner 的容器 agent 在新会话里）更新文档并重提。v1 没有自动后台文档 agent；文档不得静默描述旧 commit。
+- **安全**：文档对提示注入而言是不可信用户/agent 内容；reviewer 只写评估结果与 issue（不改仓库/代码），不接触申请人密钥，每次写入带 revision/hash 审计。
 
 ### 8.3 查重口径
 
@@ -272,8 +274,8 @@
 ### 9.2 发布概念与流程
 
 - 发布是 `project` 的一个新版本。**版本号由平台自动生成**（按 application 单调递增的 `release_no`，展示为 `v1`、`v2`…；审批通过时原子分配；`UNIQUE(application_id, release_no)`）；owner 不填版本号、不打 tag。
-- **流程**：project owner 从业务面提交发布请求（`status=pending_precheck`；`source_branch` 默认 `main`；`commit_sha` 在提交时钉死——由 owner 填，或从暂存快照的 `.git` refs 按文件读取；发布说明可空）→ portal 在专用 reviewer 服务账号/容器（§3.5；不是 owner 容器；reviewer 容器缺失/忙时 release 保持 `pending_precheck`，平台供给/对账）上入队一条**预检 run**（`precheck_run_id`、`precheck_attempts`）**以及一条后台文档刷新 run**（`doc_refresh_run_id`，为该 release commit 更新文档，见 §8.2.1）→ **平台侧预检**验证发布的是什么版本：钉死的 `commit_sha` 在 Git 托管远端 `source_branch` 上存在且远端 commit 与钉死 SHA 一致（Git 托管 API，不可达时 fail-closed）、仓库可访问；reviewer agent 检查暂存快照的内容（文档与语义）。**不检查工作区干净**：暂存快照是 application 目录的副本，未提交文件不属于本次发布（在预检报告里标注，不阻断）→ 失败或文档刷新失败/超时则 `status=precheck_failed`，用 `precheck_note` 写清打回理由；owner 修复后重新提交，也可以把理由贴给自己的 agent → 预检与文档刷新都通过（`docs.source_commit = commit_sha`）则 `status=pending_approval` → admin 在业务面审批工作台批准/拒绝 → 通过时分配 `release_no` 并回填（`status=approved`）→ **手动交接步骤**：把已批准 commit/main 推送到 Azure 对应仓库分支。本设计止于该交接。
-- **预检执行/状态契约**：预检 run ticket 携带 `release_id`、`commit_sha`、`source_branch`、application/repo 上下文；复用现有 run_queue lease/attempts/reaper 和 review-workspace cwd 白名单。钉死的 `commit_sha` 通过 Git 托管 API 做远端校验（`ls-remote` / API：该 commit 在远端 `source_branch` 上存在且等于钉死 SHA），reviewer agent 检查暂存快照内容。**不对 owner 工作区跑 `git status` / `git rev-parse` 探针**（快照就是暂存的目录副本；未提交文件本就不属于本次发布）；不做 init/commit/push/checkout/clone。`precheck_run_id` 把 release 关联到预检 run；`doc_refresh_run_id` 关联文档刷新 run；两者都成功进入 `pending_approval`，失败/拒绝或超时/agent 死且有限重试耗尽进入 `precheck_failed` 并保存理由。预检与文档刷新都通过前 admin 不能批准；admin 可重新入队/重触发预检/文档刷新（审计），基础设施失败不绕过门槛。
+- **流程**：project owner 从业务面提交发布请求（`status=pending_precheck`；`source_branch` 默认 `main`；`commit_sha` 在提交时钉死——由 owner 填，或从暂存快照的 `.git` refs 按文件读取；发布说明可空）→ portal 在 reviewer 服务账号（按评估的容器，§3.5；不是 owner 容器；reviewer 容器缺失/忙时 release 保持 `pending_precheck`，平台供给/对账）上入队一条**预检 run**（`precheck_run_id`、`precheck_attempts`）→ **平台侧预检**验证发布的是什么版本：钉死的 `commit_sha` 在 Git 托管远端 `source_branch` 上存在且远端 commit 与钉死 SHA 一致（Git 托管 API，不可达时 fail-closed）、仓库可访问；reviewer agent 检查暂存快照的内容（文档与语义）。**不检查工作区干净**：暂存快照是 application 目录的副本，未提交文件不属于本次发布（在预检报告里标注，不阻断）→ 失败（含文档门禁失败 → 为 owner 开一条 `application_issues`）则 `status=precheck_failed`，用 `precheck_note` 写清打回理由；owner 修复后重新提交，也可以把理由贴给自己的 agent → 预检通过且 `docs.source_commit = commit_sha` 则 `status=pending_approval` → admin 在业务面审批工作台批准/拒绝 → 通过时分配 `release_no` 并回填（`status=approved`）→ **手动交接步骤**：把已批准 commit/main 推送到 Azure 对应仓库分支。本设计止于该交接。
+- **预检执行/状态契约**：预检 run ticket 携带 `release_id`、`commit_sha`、`source_branch`、application/repo 上下文；复用现有 run_queue lease/attempts/reaper 和 review-workspace cwd 白名单（`~/review/<evaluationId>`）。钉死的 `commit_sha` 通过 Git 托管 API 做远端校验（`ls-remote` / API：该 commit 在远端 `source_branch` 上存在且等于钉死 SHA），reviewer agent 检查暂存快照内容。**不对 owner 工作区跑 `git status` / `git rev-parse` 探针**（快照就是暂存的目录副本；未提交文件本就不属于本次发布）；不做 init/commit/push/checkout/clone。`precheck_run_id` 把 release 关联到预检 run；成功进入 `pending_approval`，失败/拒绝或超时/agent 死且有限重试耗尽进入 `precheck_failed` 并保存理由。预检与文档门禁都通过前 admin 不能批准；admin 可重新入队/重触发预检（审计），基础设施失败不绕过门槛。
 - 被拒绝的发布（预检或 admin）不占用版本号；拒绝理由存 `precheck_note`/`decision_note` 并展示给 owner。v1 不跟踪 handoff/已推送状态。
 - admin console 不放审批 UI；发布审批队列与其它审批一起放业务面。审批页对 admin 开放，不依赖其是否有容器。
 - 预检 agent 在平台侧 reviewer 服务账号/容器（§3.5）运行，不是 owner 容器；完整可配置 checklist 门禁仍押后。
@@ -344,12 +346,12 @@
 ## 13. 交付切片（建议）
 
 1. **设计拍板 + schema 设计**：有序 ID 方案与迁移、元数据/icon 字段、Git 托管验证（两种模式）、`users.supervisor_id`、服务账号/reviewer 角色、`projects_ro` 挂载、端口策略、session subject resolver。
-2. **DB + 迁移脚本/HOWTO**：新的有序 ID 表（`applications`、`application_docs`、`application_doc_revisions`、`application_transitions`、`application_releases`、`application_port_claims`）、`users.supervisor_id`、服务账号字段/角色、`chat_sessions.subject_type + subject_id + mode`、端口观测/访问列；**一步到位迁移指导/脚本**；释放全部旧 port allocations 并重生成路由；判据：空库重放、dry-run/校验/回滚、现有 session 对齐。
+2. **DB + 迁移脚本/HOWTO**：新的有序 ID 表（`applications`、`application_docs`、`application_doc_revisions`、`application_transitions`、`application_releases`、`application_issues`、`application_port_claims`）、`users.supervisor_id`、服务账号字段/角色、`chat_sessions.subject_type + subject_id + mode`、端口观测/访问列；**一步到位迁移指导/脚本**；释放全部旧 port allocations 并重生成路由；判据：空库重放、dry-run/校验/回滚、现有 session 对齐。
 3. **注册表 API + session 创建**：application 创建（owner、自定义 icon、不限数量）、软归档/恢复、admin 彻底删除、目录缺失报错；经 resolver 按 `(subject_type, subject_id, mode)` 建 session；`/api/dirs` 退为派生视图并改名 `/api/applications`（admin 列表 `/api/admin/fdes/:fdeName/applications`），旧 cwd-only session 端点在同一次切换里退役、不留别名（§8.5）；权限（owner / supervisor 经 `supervisor_id`）、审计。
 4. **书架 UI（自留地）**：FDE 用户面按类型分组、icon + 小字标题、详情 panel、进入对话（owner 可写）、去掉左上角 application 下拉框；归档隐藏。
-5. **流转/审批**：流转请求、写死在代码里的确定性检查、agent 语义查重硬阻止 + admin override、文档门禁（`idea → project`）+ 后台文档 agent、supervisor 审批（`playground → idea`）、admin 审批（`idea → project`）、Git 托管绑定验证、待审角标（刷新计算；SSE 可选）、业务面审批工作台（无容器也可访问）。
+5. **流转/审批**：流转请求、写死在代码里的确定性检查、agent 语义查重硬阻止 + admin override、文档门禁（`idea → project`）+ 文档 issue 流程（reviewer 开 issue；owner/owner-agent 修文档）、supervisor 审批（`playground → idea`）、admin 审批（`idea → project`）、Git 托管绑定验证、待审角标（刷新计算；SSE 可选）、业务面审批工作台（无容器也可访问）。
 6. **supervisor tabs + `projects_ro`**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的稳定每 FDE `projects_ro` 只读挂载、宿主机侧 copy/更新/删除授权 application 副本、supervisor 容器内用自己 LLM 跑只读 session；撤权删除副本并取消活跃只读 run；不需要按关系重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
-7. **发布流程**：发布请求 + reviewer 服务账号/容器（§3.5）+ 平台侧预检（钉死的 commit 已推且与远端分支一致、仓库可达）+ reviewer 对暂存快照的内容检查 + 针对 release commit 的后台文档刷新 + 预检/文档打回理由 + admin 审批 + 自动分配 `release_no`；仅手动交接；不做环境管理。
+7. **发布流程**：发布请求 + reviewer 服务账号 + 按评估的 reviewer 容器（§3.5）+ 平台侧预检（钉死的 commit 已推且与远端分支一致、仓库可达）+ reviewer 对暂存快照的内容/文档检查 + 文档 issue 流程 + 预检打回理由 + admin 审批 + 自动分配 `release_no`；仅手动交接；不做环境管理。
 8. **端口**：每 FDE 独立端口空间（移除全局唯一索引）、释放全部旧分配、claim 登记 UI/API + agent runner tools、按 active claims 重生成路由、观测监听地址、巡检/清理执行、审计。
 9. **业务 dashboard + 运维视图**：业务 dashboard（总览计数、分组卡片、搜索/过滤/排序、只读详情、可选最近已批准发布；无排行榜）和 admin-only 运维视图（平台健康、Gitea/DB/容器/agentd/巡检状态、按 FDE/owner 的磁盘/仓库/端口/容器占用、运维告警、平台事件 inbox）。
 10. **平台大总管 agent + 事件**：平台侧大总管服务身份（无容器）消费任务/事件状态、读取 transcript/events、督促容器 agent、验收提交/交付物、升级到 `platform_events`；管理员事件 inbox 带 acknowledge/resolve/dismiss；可选邮件/SSE。
@@ -357,7 +359,7 @@
 
 ### 13.1 权限矩阵与验收判据
 
-- **权限矩阵**：owner — 自己的 application 读写、创建/归档、提交流转/发布；supervisor — 直接汇报者的被授权 application 只读、审批直接汇报者的 `playground → idea`、发起只读提问 session；admin — 全平台 idea/project 总览与审批（`idea → project`、发布）、彻底删除、admin console 系统配置、管理服务账号；reviewer 服务账号 — 不可登录、专用容器/角色，只 claim 评审/预检/文档任务；公共已登录用户 — `idea`/`project` 只读可见，不可写/无 session；无主管用户（含按约定处于顶层的 admin）可拥有 application 但不可提交 `playground → idea`；不存在存储的 root 角色/标记。
+- **权限矩阵**：owner — 自己的 application 读写、创建/归档、提交流转/发布；supervisor — 直接汇报者的被授权 application 只读、审批直接汇报者的 `playground → idea`、发起只读提问 session；admin — 全平台 idea/project 总览与审批（`idea → project`、发布）、彻底删除、admin console 系统配置、管理服务账号；reviewer 服务账号 — 不可登录、reviewer 角色，只 claim 评审/预检任务；公共已登录用户 — `idea`/`project` 只读可见，不可写/无 session；无主管用户（含按约定处于顶层的 admin）可拥有 application 但不可提交 `playground → idea`；不存在存储的 root 角色/标记。
 - **验收判据（最低）**：
   - owner 创建带自定义 icon 的 application；书架 icon 下用小字显示标题；不限数量；归档从书架/公共/supervisor/入口隐藏但记录保留；admin 彻底删除有审计。
   - 公共 `idea`/`project`：非 owner 只能看详情，不能改文件或开可写 session；supervisor 只读例外仅对直接汇报者生效。
@@ -367,6 +369,7 @@
   - 迁移指导/脚本一步执行报告隐藏目录 session 与无 git 目录；不可映射项有明确策略；回滚/崩溃恢复已验证；旧 session 保留 ID 且回填结果被报告；旧 cwd-only API 直接退役，没有 alias/兼容层。
   - 旧 port allocations 全部 released、旧 preview grants 吊销、旧路由移除、Traefik 按当前 claims 重生成；agent 经 runner tools 重新 claim；巡检忽略 loopback；未知/不完整观测绝不 kill；active+pending claim 预留唯一性允许撤销端口复用；≤10 活动端口自动批准，超配额需 admin 审批/拒绝。
   - `observed_at` 回答最后监听观测；`last_accessed_at` 只在经 forwardAuth 放行的预览 HTTP 流量更新（节流），不覆盖容器内直接访问。
+  - 文档门禁：`idea → project` 或发版预检中，文档缺失/空/`source_commit` 过期时失败，保存理由并开一条 `application_issues`（在 application 页面展示）；reviewer 永不改文档；owner（或 owner 的 agent 从预填会话）修文档后重提；文档永不被后台静默刷新；门禁通过后仍需 admin 审批。
   - 发布预检对缺失/未推送的钉死 commit（或仓库不可达）打回并保存理由；未提交的工作区文件**不算**预检失败（在报告里标注不属于本次发布）；只有预检通过才能 admin 审批；通过时分配 `release_no`；被拒发布不占号。
   - P5 API 切换后，旧 session 端点不能创建/mkdir 未注册 cwd，不能绕过 application 注册表。
   - Gitea 不可达：平台级 fail-closed、显著管理员告警、恢复健康前拒绝平台工作。
@@ -384,7 +387,7 @@
 ## 14. 未决问题
 
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 按约定处于顶层；其他现有用户需指定主管或显式无主管。
-- 元数据最终字段清单；自定义 icon 上传存储/校验细节；文档 agent 触发/重试/冲突审阅 UI 细节。
+- 元数据最终字段清单；自定义 icon 上传存储/校验细节；文档 issue UI/关闭策略细节。
 - agent 侧端口 runner tools（`port.list` / `port.claim` / `port.revoke`）的形态/契约，以及如何用 agentd per-container token 鉴权；这是 runner tool 范围，不是 MCP。
 - 业务 dashboard 与运维视图的布局/指标细节（内容已在 §4.3/§4.4 定，无排行榜）。
 - 仓库验证 API/token 细节与告警呈现。

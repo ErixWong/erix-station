@@ -309,7 +309,7 @@ agent API 会话里模型能看到的只有：
 
 - **application-shelf §11**（MCP 范围）：给 agent 的平台能力走 runner tools，不走 MCP；`/MCP` 是另一个对外面。agent API 是**专门的对外 HTTP 面**（Bearer + SSE）——不是 MCP，也不是那套平台能力工具。
 - **application-shelf §5.3**（session subject）：新增 `agent_api` subject 类型（`subject_id` = `api_tokens.id`）；它的 resolver 没有 cwd/工作区，按令牌属主授权，拒收别的凭证的写。
-- **checklist-gate §3.2**（内部评审工具）：评审 / 文档 / 预检 agent 继续走内部面 + per-container token；不经 `/api/agent/*` 暴露。
+- **checklist-gate §3.2**（内部评审工具）：评审 / 预检（checker）agent 继续走内部面 + per-container token；不经 `/api/agent/*` 暴露。
 - **#1324**（凭证统一）：`api_tokens` 加 `kind` + `container_id`；容器 token 搬进同一张表。agent API 需要那张 issue 里的 `kind` 列与路由白名单。
 - **容器侧会话**（人用的工作台路径）不变：同 `chat_sessions` / `runs` / `run_events` 表、同 SSE 契约、`executor='container'`。
 

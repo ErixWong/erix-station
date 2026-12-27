@@ -309,7 +309,7 @@ The platform never executes caller tools and never holds caller credentials.
 
 - **application-shelf §11** (MCP scope): platform capabilities for agents are runner tools, not MCP; `/MCP` remains a separate external surface. The agent API is a **dedicated external HTTP surface** (Bearer + SSE) — not MCP, and not the platform-capability tool set.
 - **application-shelf §5.3** (session subjects): adds the `agent_api` subject type (`subject_id` = `api_tokens.id`); its resolver has no cwd/workspace, authorizes by token owner, and rejects writes from other credentials.
-- **checklist-gate §3.2** (internal reviewer tools): reviewer/documentation/precheck agents stay on the internal surface with the per-container token; they are not exposed through `/api/agent/*`.
+- **checklist-gate §3.2** (internal reviewer tools): reviewer/precheck agents stay on the internal surface with the per-container token; they are not exposed through `/api/agent/*`.
 - **#1324** (credential unification): `api_tokens` gains `kind` + `container_id`; the container token moves into the same table. Agent API needs the `kind` column and the route allowlist from that issue.
 - **Container-backed sessions** (the human workbench path) are unchanged: same `chat_sessions` / `runs` / `run_events` tables, same SSE contract, `executor='container'`.
 
