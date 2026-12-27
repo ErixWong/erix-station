@@ -1333,11 +1333,15 @@ with the email verification code turned on sends a real email at every password 
 - `POST /api/auth/logout` with a Bearer ⇒ `400 logout_not_applicable_for_tokens` (a token can only be revoked); the program-sent copy is at portal/src/http.js:1486.
 - The CSRF/Origin gate does not change its logic: a Bearer request carries no cookie ⇒ it does not form a CSRF surface (a curl without an Origin is let through as before).
 
-**Planned change — credential unification (issue #1324; design drafts `docs/design/agent-api.md` §7 / `docs/design/application-shelf.md` §3.5; not implemented yet)**:
-- `api_tokens` gains **`kind`** (`container` | `agent_api`; a `user` kind is reserved but not issued in v1) and **`container_id`** (bound to the owning container for `kind='container'`, CHECK-constrained; NULL for `agent_api`).
-- The Bearer authentication seam routes by `kind` with a **route whitelist**: `container` tokens are accepted only on `/api/internal/*`; `agent_api` tokens are accepted only on `/api/agent/*` (and their owner must be a non-admin account). A token of the wrong kind on a route ⇒ `403 forbidden`. `X-Claim-Token` stays a lease fencing token, not an identity.
+**Planned change — credential unification (issue #1324; design drafts `docs/design/agent-api.md` §7 / `docs/design/application-shelf.md` §3.5; not implemented yet)** — decisions recorded on #1324:
+- `api_tokens` gains **`kind`** with CHECK `('container', 'agent_api')` (fixed now; a future `user` kind is a later additive CHECK migration) and **`container_id`** (`kind='container'` ⇒ NOT NULL, `REFERENCES containers(id)` with the default `NO ACTION`; `agent_api` ⇒ NULL).
+- **`name`**: `api_tokens.name` becomes **nullable**; container tokens have **no name** (`NULL`) — the admin list identifies them by container + `created_at`/`last_used_at`/`revoked_at`. `UNIQUE(user_id, name)` is replaced by a **partial unique index for `kind='agent_api'`** (only issued tokens carry a human-readable label; duplicate label ⇒ `409 token_name_taken`, revoking does not release the label).
+- **`scopes`** is kept as-is and stays unused in v1 (not dropped; the route allowlist below is the scope mechanism).
+- **No expiry**: container tokens rely on container lifecycle/rotation/revocation; `agent_api` tokens have no `expires_at` in v1.
+- The Bearer authentication seam routes by `kind` with a **route whitelist**: `container` tokens are accepted only on `/api/internal/*`; `agent_api` tokens are accepted only on `/api/agent/*` (and their owner must be a non-admin account). A token of the wrong kind on a route ⇒ `403 forbidden`; unknown/revoked/expired tokens ⇒ `401 unauthorized` (the container path keeps `401 token_revoked` for a revoked row). `X-Claim-Token` stays a lease fencing token, not an identity.
 - `/api/agent/*` never accepts a session cookie (`400 ambiguous_credential` as in the seam above; a cookie-only request ⇒ `401 unauthorized`).
-- Rotation = revoke the old row and insert a new row (replaces the `token_generation`-style increment); revoking never deletes the row, so the name is not released.
+- Rotation = revoke the old row and insert a new row (replaces the `token_generation`-style increment); revoking never deletes the row. `api_tokens.id` keeps the baseline `uuid` PK.
+- The admin list (§2.13.2) gains a `kind` filter and shows container tokens too (fields: `kind`, container, `created_at`, `last_used_at`, `revoked_at`; no hash/plaintext).
 
 **Endpoints** (all go through `requireSession`, the target user is resolved by `login`):
 

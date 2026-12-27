@@ -88,7 +88,7 @@ cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`r
 
 ### 1.3 `api_tokens` — 程序化访问令牌
 
-非浏览器客户端用（脚本 / agent / 长期 runner；portal.md §2.13）。**现状（#736 落地后）**：库里只存 `sha256(明文)` 的 hex（与会话 `token_hash` 同口径，`portal/src/auth.js`），明文 = `st_` + base64url(32 字节随机)，**只在签发响应里出现一次**。认证缝是 `Authorization: Bearer <明文>`。`scopes` 是 `text[]` 但**本期恒为空**（签发只支持空数组，给了非空 ⇒ `400 scopes_unsupported`）；数组列是为将来预留，不是已实现的能力。**不设过期**：表里没有 `expires_at`（本期不加列），**靠吊销**（`revoked_at`）。**无 `created_by` 列**：「谁签的」只记在审计（`auth.token_created`）里。`UNIQUE(user_id, name)` 便于按名管理；**吊销不删行**，所以同名也不释放（再签同名 ⇒ `409 token_name_taken`）。`last_used_at` 只在「从未用过或距上次超 5 分钟」时用一条条件 UPDATE 节流写。⚠️ **`id` 是 `uuid`（默认 `gen_random_uuid()`）**，偏离全局 §3.4「主键一律字符串前缀」的口径——原因是 `api_tokens` 建表早于该约定（baseline `docs/data/schema.sql:128`），本单不动 PK。⚠️ **计划（issue #1324，设计草案，尚未实现）**：增加 `kind`（`container` | `agent_api`；`user` 保留）与 `container_id`（`container` 时 CHECK 绑定，`agent_api` 为 NULL）；Bearer 认证缝按 `kind` 路由 + 路由白名单（`container` → `/api/internal/*`，`agent_api` → `/api/agent/*`，属主必须非 admin）——见 portal.md §2.13 与 `docs/design/agent-api.md` §4/§7。
+非浏览器客户端用（脚本 / agent / 长期 runner；portal.md §2.13）。**现状（#736 落地后）**：库里只存 `sha256(明文)` 的 hex（与会话 `token_hash` 同口径，`portal/src/auth.js`），明文 = `st_` + base64url(32 字节随机)，**只在签发响应里出现一次**。认证缝是 `Authorization: Bearer <明文>`。`scopes` 是 `text[]` 但**本期恒为空**（签发只支持空数组，给了非空 ⇒ `400 scopes_unsupported`）；数组列是为将来预留，不是已实现的能力。**不设过期**：表里没有 `expires_at`（本期不加列），**靠吊销**（`revoked_at`）。**无 `created_by` 列**：「谁签的」只记在审计（`auth.token_created`）里。`UNIQUE(user_id, name)` 便于按名管理；**吊销不删行**，所以同名也不释放（再签同名 ⇒ `409 token_name_taken`）。`last_used_at` 只在「从未用过或距上次超 5 分钟」时用一条条件 UPDATE 节流写。⚠️ **`id` 是 `uuid`（默认 `gen_random_uuid()`）**，偏离全局 §3.4「主键一律字符串前缀」的口径——原因是 `api_tokens` 建表早于该约定（baseline `docs/data/schema.sql:128`），本单不动 PK。⚠️ **计划（issue #1324，设计草案，尚未实现；结论已在 #1324 拍板）**：增加 `kind`（CHECK `('container','agent_api')`）与 `container_id`（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）；`name` 改为**可空**（容器令牌无名字），`UNIQUE(user_id, name)` 换成**只约束 `kind='agent_api'` 的部分唯一索引**；`scopes` 保留不用（不删）；不过期；Bearer 认证缝按 `kind` 路由 + 路由白名单（`container` → `/api/internal/*`，`agent_api` → `/api/agent/*`，属主必须非 admin），kind/路由不匹配 ⇒ `403 forbidden`，未知/吊销/过期 ⇒ `401 unauthorized`（容器路径沿用 `401 token_revoked`）；管理台列表加 `kind` 过滤并展示容器令牌——见 portal.md §2.13 与 `docs/design/agent-api.md` §4/§7。
 
 ### 1.4 `containers` — FDE 容器（每 FDE 一行）
 
@@ -1237,7 +1237,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 **计划新增的既有表列**：
 - `runs.executor`（`container` | `portal`，默认 `container`）与 `runs.tool_snapshot` jsonb（agent-api §4.2）。
 - `chat_sessions.subject_type` / `subject_id` / `mode`（application-shelf §3.3）——`agent_api` session 用 `subject_type='agent_api'`、`subject_id=api_tokens.id`、`origin='agent_api'`。
-- `api_tokens.kind` / `api_tokens.container_id`（issue #1324；见 §1.3）。
+- `api_tokens.kind` / `api_tokens.container_id` / `api_tokens.name` 可空 + 只约束 `kind='agent_api'` 的部分唯一索引（issue #1324；见 §1.3）。
 - `git_light_snapshots.facts.repos[].head_sha`（计划中的白名单新增；`idea → project` 本地 HEAD 钉死来源，checklist-gate §3.3）。
 - `users.supervisor_id`、服务账号字段（`users.account_type`）、`application_*` 迁移列（application-shelf §13 切片 2）。
 

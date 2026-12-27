@@ -305,7 +305,7 @@ agent API 会话里模型能看到的只有：
 - **认证缝一处强制路由白名单**：`kind='agent_api'` 令牌**只在** `/api/agent/*` 被接受；其它路由（业务面、管理面、内部面）一律 `403 forbidden`。`kind='container'` 只在 `/api/internal/*` 被接受。新路由默认拒绝非 `user` 类（白名单不是黑名单）。
 - **签发时的属主约束**：`kind='agent_api'` 只能签给**非 admin** 用户（`roles.is_admin=false`）；属主**不需要** FDE 容器或 application（这正是无容器会话的意义），但拥有一个也可以。给 admin 用户签发一律拒绝。⚠ **今天的 `admin.createUser` 必填 `fde_name`（加密码/邮箱）并入队 onboarding**，所以还建不出无容器用户 —— 见 §10。
 - **`/api/agent/*` 不收 cookie**：这个面只接受 `kind='agent_api'` 的 Bearer 令牌（统一、免 CSRF）。
-- **生命周期**：`revoked_at` 吊销立即挡住新请求并取消在飞 run（pending 工具调用置 `cancelled`）。`agent_api` 令牌是否加 `expires_at` 是未决项（§10）；v1 靠吊销。
+- **生命周期**：`revoked_at` 吊销立即挡住新请求并取消在飞 run（pending 工具调用置 `cancelled`）。`agent_api` 令牌 v1 **不加 `expires_at`**（#1324 已定）；v1 靠吊销。
 - **明文**只在签发时出现一次；库里只存 sha256 hex。
 
 ### 7.2 权限矩阵
@@ -349,6 +349,6 @@ agent API 会话里模型能看到的只有：
 - 以后是否开放 `recall_ask`（需要 fold 槽 provider）。
 - `Idempotency-Key`：v1 在建会话/发消息上必填（建议；`idempotency_keys` 账本已有）还是可选。
 - `agent_tool_calls` 行的保留期与结果大小上限的确切数值（提议：同 MCP 工具结果的 20 KiB 裁剪）。
-- `agent_api` 令牌是否加可选 `expires_at`。
+- ~~`agent_api` 令牌是否加可选 `expires_at`~~ —— #1324 已定：v1 不过期。
 - 以后是否把 `agent_tool_calls` 与现有 `tool_calls` 表合并。
 - 指标/可观测性面（活跃 run、时长、工具等待时长）。
