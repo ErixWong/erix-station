@@ -338,13 +338,14 @@
 ## 12. 旧目录迁移（一步到位指导）
 
 - 提供**迁移指导/HOWTO + 脚本**，交宿主机 agent 在一个维护窗口内一步执行；**不做多阶段兼容窗口，不建 alias 表**。
-- 一步流程（写在指导里）：停止/确保零活跃 run → 备份 DB + 相关目录 → 应用全部新 schema 迁移（含 NOT NULL/CHECK/FK/unique 约束）→ 扫 `~/projects/` 一级目录并创建 `applications` 行（`display_name` = 旧目录名，默认 `playground`）→ **把旧目录重命名为新短 ID** → 更新 `chat_sessions.cwd` 与其他引用（`macro_assignments.cwd`）→ 按显式优先级回填 session subject：(1) 按 `origin`/macro-run 关联的 macro/review session -> `macro`；(2) 按 origin 的 evaluation/review session -> `evaluation`；(3) 其余 cwd 映射到已注册 application 的 -> `application` + `mode='writable'`；(4) 不可映射/隐藏/未知 -> `legacy`（只读/审计，无 writable run）；`session_coach` 仍是附着状态，不是 subject → **把所有既有 port allocations 置 released**、吊销旧 preview grants、移除旧路由、按当前注册表/claim 重生成 Traefik 定义 → 既有容器一次性重建/升级以获得稳定 `projects_ro` 挂载 → 校验。
+- 一步流程（写在指导里），迁移拆为 **expand → 回填 → contract** 三段，保证不在数据回填前加约束：停止/确保零活跃 run → 备份 DB + 相关目录 → **expand 段**：只应用加法迁移（新表、可空列、索引；对尚未回填的列不加 NOT NULL/CHECK/FK/unique）→ 扫 `~/projects/` 一级目录并创建 `applications` 行（`display_name` = 旧目录名，默认 `playground`）→ **把旧目录重命名为新短 ID** → 更新**全部**已存的 cwd 引用：`chat_sessions.cwd`、`macro_assignments.cwd`、`port_observations.cwd`、`git_light_snapshots.cwd`（其 PK 是 `(fde_id, cwd)`）及其他任何存了 cwd 的地方 → 按显式优先级回填 session subject：(1) 按 `origin`/macro-run 关联的 macro/review session -> `macro`；(2) 按 origin 的 evaluation/review session -> `evaluation`；(3) 其余 cwd 映射到已注册 application 的 -> `application` + `mode='writable'`；(4) 不可映射/隐藏/未知 -> `legacy`（只读/审计，无 writable run）；`session_coach` 仍是附着状态，不是 subject → **contract 段**：加 NOT NULL/CHECK/FK/unique 约束（单独一个迁移，仅在回填校验通过后）→ **把所有既有 port allocations 置 released**、吊销旧 preview grants、移除旧路由、按当前注册表/claim 重生成 Traefik 定义 → 既有容器一次性重建/升级以获得稳定 `projects_ro` 挂载 → 校验。
 - 指导必须包含 precheck/dry-run 报告、备份/回滚步骤、崩溃恢复说明和校验；脚本在可行范围内支持幂等/回滚。dry-run 报告隐藏/工具目录、绑定到它们的 session、无 git 目录、ID/名称冲突、除 `chat_sessions.cwd` 外需更新的引用，以及不可映射 session 的保留/回滚策略。
 - 旧 cwd-only session 端点和旧目录名链接随本次迁移退役；既有 session ID 保持有效；旧 cwd 深链不支持（指导中说明）。
 - **离职清理**：用户停用/用户空间清理必须保留已注册 application 的目录；只有管理员显式硬删才移除 application 目录（见 §3.1）。
 
 ## 13. 交付切片（建议）
 
+0. **切片 0 —— 前置**：凭据统一（issue #1324：`api_tokens.kind` + `container_id` + 路由白名单；`api_tokens` 今天 0 行，改语义零成本）与迁移安全（expand → 回填 → contract；不在数据前加约束）。必须在下列切片之前落地。
 1. **设计拍板 + schema 设计**：有序 ID 方案与迁移、元数据/icon 字段、Git 托管验证（两种模式）、`users.supervisor_id`、服务账号/reviewer 角色、`projects_ro` 挂载、端口策略、session subject resolver。
 2. **DB + 迁移脚本/HOWTO**：新的有序 ID 表（`applications`、`application_docs`、`application_doc_revisions`、`application_transitions`、`application_releases`、`application_issues`、`application_port_claims`）、`users.supervisor_id`、服务账号字段/角色、`chat_sessions.subject_type + subject_id + mode`、端口观测/访问列；**一步到位迁移指导/脚本**；释放全部旧 port allocations 并重生成路由；判据：空库重放、dry-run/校验/回滚、现有 session 对齐。
 3. **注册表 API + session 创建**：application 创建（owner、自定义 icon、不限数量）、软归档/恢复、admin 彻底删除、目录缺失报错；经 resolver 按 `(subject_type, subject_id, mode)` 建 session；`/api/dirs` 退为派生视图并改名 `/api/applications`（admin 列表 `/api/admin/fdes/:fdeName/applications`），旧 cwd-only session 端点在同一次切换里退役、不留别名（§8.5）；权限（owner / supervisor 经 `supervisor_id`）、审计。
