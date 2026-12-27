@@ -34,6 +34,14 @@ export const DEFAULT_MAX_CONCURRENT = 2;
 /** 保活的最小间隔（保留导出：worker 侧的子保活节流仍引用这个口径）。 */
 export const LIVENESS_MIN_INTERVAL_MS = 15_000;
 
+/**
+ * 模型面描述里「可选后台」那句的替换（issue #261227-08）：本站只有后台一种形态，
+ * 描述必须与 `execute` 的强制行为同源（描述说「可以前台」而实现强制后台 = 教模型犯错）。
+ * 导出是为了让单测能钉住「替换源串仍是引擎描述里的原句」（引擎改文案时测试先红，而不是默默失效）。
+ */
+export const BACKGROUND_DESCRIPTION_FROM = 'run (optionally in background)';
+export const BACKGROUND_DESCRIPTION_TO = 'run (in background; returns a child runId immediately)';
+
 /** usage 里会被累加的字段（引擎口径：`cacheRead`/`cacheWrite` 只在来源报过时才出现）。 */
 const USAGE_FIELDS = Object.freeze(['input_tokens', 'output_tokens', 'cacheRead', 'cacheWrite']);
 
@@ -415,12 +423,27 @@ export function createStationDelegation(o = {}) {
     ...(cancelChild === undefined ? {} : { cancelChild }),
   });
 
-  // issue #1299 曾把模型定义里的 `background` 删掉（当时后台链路未接）；T9 把脱离式后台接通了
-  // ⇒ **保留** `background` 参数与描述里的原句（不删）；但仍要**克隆后改**、绝不改引擎对象。
-  // `withInterruptedChildHint` 仍追加被停子的核对提示（前台/后台都会遇到被停子）。其余收口（model）保留。
+  // issue #1299 曾把模型定义里的 `background` 删掉（当时后台链路未接）；T9（#1303）把脱离式后台接通了，
+  // 而 **#261227-08（用户拍板：子 agent 必须是后台的）把它推成唯一形态** ⇒ 模型面**不再有 `background`
+  // 参数**：前台子意味着父 worker 要守着子终态、自己不能退（占着 worker 槽位），没有意义。
+  // 描述里引擎那句 `run (optionally in background)` 同步改成只讲后台，否则模型会以为自己还能选前台。
+  // ⚠ 一律**克隆后改**、绝不改引擎对象（`DELEGATE_DEFINITION` 是模块级共享常量，改它会污染其他使用者）。
+  // `withInterruptedChildHint` 仍追加被停子的核对提示（被停子这个形状与前后台无关）。
+  const engineDefinition = tool.definitions[0];
+  const engineInputSchema = engineDefinition.inputSchema ?? {};
   const modelFacingDefinition = {
-    ...tool.definitions[0],
-    description: withInterruptedChildHint(String(tool.definitions[0].description ?? '')),
+    ...engineDefinition,
+    description: withInterruptedChildHint(
+      String(engineDefinition.description ?? '')
+        .replace(BACKGROUND_DESCRIPTION_FROM, BACKGROUND_DESCRIPTION_TO),
+    ),
+    inputSchema: {
+      ...engineInputSchema,
+      // 先克隆 properties 再筛键：直接 `delete` 会改到引擎那份 schema 上。
+      properties: Object.fromEntries(
+        Object.entries(engineInputSchema.properties ?? {}).filter(([key]) => key !== 'background'),
+      ),
+    },
   };
   /** #1299 站内 `delegate` 收口的工具错误返回（形状与引擎自己的 capacity_full/invalid_input 同族）。 */
   const childOptionRejected = (reason, error) => ({ ok: false, reason, error });
@@ -440,16 +463,22 @@ export function createStationDelegation(o = {}) {
     // issue #1303（评审 #1322 P1-3）：启动播种仍在跑的 detached 子（isRunAlive 随之变 true）。
     markChildLive,
     /**
-     * 站内 `delegate` 的收口包装（#1299）。
-     * · `model` 非空：`runChild` 请求里没有 model 字段，传了会被静默忽略 ⇒ 响亮拒绝。
-     * · `background===true`：T9 已接通脱离式后台 ⇒ **不再拒**，透传给引擎工具
-     *   （`detachedBackground:true` 会立刻返回 detached ack，终态由 agentd `recordChildTerminal` 上报）。
+     * 站内 `delegate` 的收口包装（#1299 + #261227-08）。
+     * · `model` 非空：`runChild` 请求里没有 model 字段，传了会被静默忽略 ⇒ 响亮拒绝（这条保留）。
+     * · `action==='run'` ⇒ **强制 `background:true`**（#261227-08：子只有后台一种形态）。模型即使显式
+     *   传 `background:false` 或漏传也走脱离式后台：`detachedBackground:true` 让库立刻返回
+     *   `{ok:true,runId,state:"running",background:true,detached:true}`，终态由 agentd `recordChildTerminal`
+     *   收尾（名册/租约），父随后靠 `delegate result/status/tail` 或 M2 通知取结果。
+     * ⚠ **克隆后再改**：`input` 是调用方（引擎桥接层 / 单测）递进来的对象，直接 `input.background = true`
+     *   是原地改别人的东西（引擎可能在重试时重用同一个 input， mutation 会让「模型说了什么」失真）。
      */
     execute: (input, context) => {
       if (typeof input?.model === 'string' && input.model !== '') {
         return childOptionRejected('child_model_not_supported', `delegate 暂不支持指定子模型（收到 model=${JSON.stringify(input.model)}）`);
       }
-      return tool.executeTool('delegate', input, context ?? {});
+      // 只给 `run` 补 background：其余 action（status/result/list/cancel/tail）没有这个字段，不该被添脏。
+      const effective = input?.action === 'run' ? { ...input, background: true } : input;
+      return tool.executeTool('delegate', effective, context ?? {});
     },
     /** 取走并清零子的 usage（worker 在 `RUN_FINISHED` 之前调一次；远程子恒零，纯运维日志）。 */
     takeChildUsage() {

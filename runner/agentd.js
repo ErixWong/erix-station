@@ -491,6 +491,25 @@ export function applyHeartbeatLeaseLost(data) {
   }
 }
 
+/**
+ * 心跳回包里的「该停了」（U4 `stop_run_ids`）——#261227-08 从 `heartbeatLoop` 里抽出来是为了**可判据**。
+ *
+ * 为什么这条链现在尤其重要：**所有子都是后台 detached**，父 worker 派完就退，停子只剩这一条路：
+ * 用户 stop 父会话 → portal `stopSession` 级联把子 run 置 `cancelling`（`sessions.js`）
+ * → 下一次心跳把子 runId 带在 `stop_run_ids` 里（谓词：`status='cancelling'` 且 `cancel_requested_at` 非空
+ * 且该 run 在 worker 上报列表里，`internal.js`）→ 这里 `abortRun(子 ctx, 'stop_heartbeat')`。
+ * ⚠ detached **不影响这一条**：`cascadeAbortForegroundChildren` 跳过 detached 子（父退出不杀它），
+ * 而用户主动停止走的是上面这条以 runId 为键的路，不看父还在不在。
+ * 子 ctx 自己就是 `state.runs` 的一行（#1301），所以同一个循环就能查到它，无需反查父。
+ */
+export function applyHeartbeatStopRunIds(data) {
+  for (const runId of data?.stop_run_ids ?? []) {
+    const ctx = state.runs.get(runId);
+    if (!ctx) continue; // 本容器没在跑这个 run（已清场 / 已易主）：没什么可 abort 的
+    abortRun(ctx, 'stop_heartbeat');
+  }
+}
+
 async function heartbeatOnce() {
   const runs = [];
   for (const ctx of state.runs.values()) {
@@ -2831,10 +2850,7 @@ async function heartbeatLoop() {
         beginRevoke('revoked');
         return;
       }
-      for (const runId of data?.stop_run_ids ?? []) {
-        const ctx = state.runs.get(runId);
-        if (ctx) abortRun(ctx, 'stop_heartbeat');
-      }
+      applyHeartbeatStopRunIds(data);
       applyHeartbeatLeaseLost(data);
     } catch (err) {
       if (err instanceof InternalError && err.code === 'token_revoked') {

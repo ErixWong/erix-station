@@ -271,7 +271,7 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 - **跨进程终态上报**：子跑完后，由**看得见父 `delegationDir` 的那个进程**（agentd）调 `recordChildTerminal({ rosterDir, leaseDir, maxConcurrent, runId, outcome })` 写父名册终态并归还租约槽（roster 分片 `<parentRunId>`、leases 与 worker 侧同布局）。`maxConcurrent` 由 `subagent_run_request` 从父侧带下来（`release` 只扫 `[0,maxConcurrent)` 的槽，必须与 `acquire` 同值，否则漏还）。`outcome` 忠实镜像父侧 `runChild` 会给库的那份：真被停（用户/级联）的子走 `{ok:true, termination:'aborted'}`；timeout 与真失败走 `{ok:false, error}` ⇒ 名册 `failed`（引擎 reason 枚举无 `timeout`，`aborted` 只留给用户/级联停止）；记录不在 ⇒ `not_found`，不凭空造记。幂等：多路径（`onWorkerFinished` / deadline / 崩溃退出）并发收敛也只写一次、只还一次槽。
 - **isRunAlive（同步谓词）**：库在 reconcile/capacity 里**同步**调用它（不 `await`），而 worker↔agentd 只有异步 IPC ⇒ worker 侧用**本进程已派发且未见终态的后台子集合**自答（`runChild` 派发时同步入集、派发报错时出集）。**不探任何 pid**，尤其不探已退出的父进程。
 - **cancelChild（跨进程取消）**：脱离式后台子不在父的 `owned` 表里，`cancel` 经新增的 `subagent_cancel_request`/`subagent_cancel_response` IPC 转交 agentd；agentd 在 `state.runs` 找到在跑的子就 `abortRun(child,'child_cancel')` 后回 `{ok:true,aborted:true}`，找不到回 `{ok:false,reason:'not_found'}`（父侧 `cancelChild` 抛错 ⇒ 库归一成 `cancel_failed`，不谎称取消成功）。
-- **不被父退出级联杀**：`cascadeAbortForegroundChildren` **跳过** `detachedBackground` 的子——父自然退出或被 stop 都不动它；取消只能由父显式发起。前台（`background` 非 true）路径逐字不变。
+- **不被父退出级联杀**：`cascadeAbortForegroundChildren` **跳过** `detachedBackground` 的子——父自然退出或被 stop 都不动它；取消只能由父显式发起。#261227-08（见 §15）之后模型面只产生 detached 子，这条级联已成了「本站不再造那个形状」的兵；而**用户主动停止**走的是另一条路（`stop_run_ids`，见 §15）去停 detached 子，不经这里。
 
 **二轮收紧（评审 #1322）**：
 - **终态通知只在成功后发**：`subagent_child_terminal`（agentd→worker，令 worker 从 `detachedLive` 删除）由 `reportDetachedChildTerminal` **仅在 `recordChildTerminal` 成功（`ok:true`，含 `alreadyTerminal`）后**发；`ok:false`（如 `not_found`）与抛错一样纳入有限退避重试（`setTimeout` 非阻塞），耗尽后转**慢速持续重试**（见下条）；**只有最终写成功才发通知**，未成功前不发（`isRunAlive` 保持 true，交 reaper/reconcile 兜底），避免名册未落盘就误置 `isRunAlive=false` 让 reconcile 把在跑记录判 `interrupted`。
@@ -282,7 +282,7 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 
 M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保证名册/租约正确、终态不谎报。
 
-**跨 PR 契约（T10）**：agentd → portal 的 `POST /api/internal/subagent-sessions` 请求体对后台子透传 `background:true`（前台不带）；portal 把它存到子 run 上，outbox **只对后台子**写终态通知（避免前台子终态重复通知父）。runner 侧只负责透传 + 判据。
+**跨 PR 契约（T10）**：agentd → portal 的 `POST /api/internal/subagent-sessions` 请求体对后台子透传 `background:true`；portal 把它存到子 run 上，outbox **只对后台子**写终态通知。#261227-08（见 §15）之后 runner 对**每一个子**都带 `background:true`，所以每个子的终态都具备被通知的资格；那个接口上 `background:false` 现在只有手搓请求才能造出来。
 
 | 行为 | 测试 |
 | --- | --- |
@@ -382,3 +382,39 @@ runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`s
 | 七个调用点（internal.js 六处 + sessions.js 级联一处）在事务内调入口；三处投递跟随 `drainQueueAfterRun`；reaper 周期扫积压 | `portal/test/subagent-notify.test.js` |
 | 停父 / 归档 / 下线在 `COMMIT` 前置 discarded | `portal/test/subagent-notify.test.js`、`portal/test/session-stop-cascade.test.js`、`portal/test/coach-side-effects.test.js` |
 | 活跃子 run 挡住教练催办；两份候选 SQL 都带该列 | `portal/test/coach-logic.test.js`、`portal/test/coach-loop.test.js` |
+
+## 15. 子只有后台这一种（issue #261227-08）
+
+拍板：**前台子没有意义**。父 worker 为了拿一段日后还能重取的正文，必须坐着等子的终态，全程占着一个 worker 槽位。
+所以 `delegate` 现在**只**产生后台子：
+
+- **模型面不再有 `background` 参数。** `createStationDelegation` **克隆**引擎定义后删掉
+  `inputSchema.properties.background`——绝不改引擎那份共享的 `DELEGATE_DEFINITION`（连 `properties` 也是新份），
+  并把引擎那句 `run (optionally in background)` 改写成 `run (in background; returns a child runId immediately)`，
+  **再**追写 `withInterruptedChildHint`。两个句式都是 `runner/lib/delegation.js` 里的导出常量，判据能钉住
+  「替换源串仍是引擎原句」（引擎改文案时测试先红）。描述与实现必须同源：描述说「可以前台」而实现强制后台，
+  就是在教模型犯错。
+- **`execute` 对 `action:'run'` 强制 `background:true`**——模型即使显式传 `background:false` 或漏传也一样。
+  实现是 `{ ...input, background: true }` 而**不是**在调用方对象上赋值（引擎重试可能重用同一个 input，原地改会让
+  「模型到底要了什么」不可回溯）。其余 action 原样透传，`model` 的拒绍照旧。
+- **模型拿到的是 detached 句柄** `{ok:true, runId, state:"running", background:true, detached:true}`；结果事后靠
+  `delegate result` / `status` / `tail` 或 M2 通知（§14）取。
+- **T9 的 detached 语义一字未改**：名册/租约的终态仍由 agentd `recordChildTerminal` 写，`isRunAlive` / `cancelChild`
+  照旧，`cascadeAbortForegroundChildren` 仍跳过 detached 子（当兵留着，即兜底）。
+- **用户停止仍能停掉后台子**——而这现在是唯一的停子路径。父退出故意不碰它；停止会：`stopSession` 级联把子 run 置
+  `cancelling` 并写 `cancel_requested_at`（`portal/src/sessions.js`）→ 下一次心跳把该 runId 放进 `stop_run_ids`
+  （`portal/src/internal.js`：`status='cancelling'` + `cancel_requested_at IS NOT NULL` + 该 run 在上报列表里）
+  → agentd `applyHeartbeatStopRunIds` 调 `abortRun(childCtx,'stop_heartbeat')`。
+- **每父 run 的累计子数上限已撤销**（英文侧 §5 第 4 条：原 `SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32` 与那条
+  「先数再插」的 COUNT 一并删，portal 不再因累计数发 409 `child_capacity_full`）；**并发闸仍在 agentd**
+  （`ERIX_AGENTD_CHILD_CAPACITY`），按父 run 的 advisory lock 保留（串行同一父的并发派子）。
+
+| 行为 | 判据 |
+| --- | --- |
+| 模型面定义里无 `background` 属性；描述只讲后台；其余属性与 `required` 不受影响 | `runner/test/delegation.test.js`（`#1302 T7.2` 那条描述用例） |
+| `execute` 强制 `background:true`：`background:false` 与漏传都拿 detached ack；`model` 仍被拒 | 同上 `R9` |
+| 不 mutate 调用方 `input`；引擎 `DELEGATE_DEFINITION`（schema 与描述）不被污染 | 同上 `#261227-08 强制后台的三个边界` |
+| 名册行派发后停在 `running`——终态行是 agentd `recordChildTerminal` 的活 | 同上 `R8` / `T9-DETACHED` |
+| 心跳 `stop_run_ids` 能 abort 一个 detached 子 ctx（原因 `stop_heartbeat`）；心跳循环真的调了抽出的函数 | `runner/test/agentd-subagent-session.test.js` `C1-STOP` / `C1-STOP-WIRING` |
+| 停父会把后台（detached）子 run 级联到 `cancelling` **并**写上 `cancel_requested_at` | `portal/test/session-stop-cascade.test.js` |
+| 已有 40 个子仍不拦第 33 个：不发 COUNT、不发 `child_capacity_full` | `portal/test/internal-subagent-sessions.test.js` `N7` / `N9` |
