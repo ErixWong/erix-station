@@ -278,7 +278,9 @@ function okDeps(extra = {}) {
   // 需要验回放/竞争的测试自己覆盖 `executeWithIdempotency`。
   const executeWithIdempotency = async (_pool, meta, fn) => {
     idem.push(meta);
-    return { replayed: false, ...(await fn(async () => {})) };
+    // 真 `idempotency.js#executeWithIdempotency` 的形状：fn 返回 `{statusCode, response}`，台账返回 `{replayed, statusCode, response}`。
+    const fresh = await fn(async () => {});
+    return { replayed: false, statusCode: fresh.statusCode, response: fresh.response };
   };
   return {
     posted, frames, idem,
@@ -621,8 +623,8 @@ test('投递走幂等台账：重投同一批拿回同一个 run 并标 delivere
       assert.ok(typeof meta.requestHash === 'string' && meta.requestHash.length > 0);
       if (stored) return { replayed: true, ...stored };
       const out = await fn(async () => {});
-      stored = out;
-      return { replayed: false, ...out };
+      stored = { statusCode: out.statusCode, response: out.response };
+      return { replayed: false, ...stored };
     },
   };
   const first = await deliverPendingNotifications(pool, { sessionId: P, deps });

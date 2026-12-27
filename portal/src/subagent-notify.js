@@ -729,19 +729,26 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
     //    COMMIT（G2 口径）⇒ 崩溃后重投同一批会命中回放，拿到同一个 run，而不是第二个 run。
     let posted;
     try {
+      // ⚠ `executeWithIdempotency` 的 fn 契约返回形状是 `{statusCode, response}`（**不是** postMessage 的业务结果本身）。
+      //   直接返回 payload 会让 `posted.run` 恒 undefined ⇒ 真库上每次投递都「没回 run.id」退回 pending（run 已建、
+      //   通知永远 pending、周期扫每拍重试；真机 e2e 抓到的生产 bug）。回放路径同样按 `.response` 取。
       posted = await withIdem(pool, {
         userId: session.user_id, endpoint: NOTIFY_IDEMPOTENCY_ENDPOINT, key,
         requestHash: requestHash({ sessionId, content, noticeVersion: 1 }), log,
-      }, (record) => post(pool, {
-        userId: session.user_id, sessionId, content, attachments: [],
-        triggerKind: 'synthetic', synthetic: true, notify: deps.notifyRunEnqueued, record,
-        // 评审二轮 HIGH-3：与会话状态/阻塞标记的核验**同一个事务、同一把行锁**（postMessage 里实现）
-        requireAcceptingNotifications: true,
+      }, async (record) => ({
+        statusCode: 202,
+        response: await post(pool, {
+          userId: session.user_id, sessionId, content, attachments: [],
+          triggerKind: 'synthetic', synthetic: true, notify: deps.notifyRunEnqueued, record,
+          // 评审二轮 HIGH-3：与会话状态/阻塞标记的核验**同一个事务、同一把行锁**（postMessage 里实现）
+          requireAcceptingNotifications: true,
+        }),
       }));
     } catch (err) {
       return await releaseAfterFailedDelivery(pool, { sessionId, claimed, err, log });
     }
-    const runId = posted?.run?.id ?? null;
+    const payload = posted?.response ?? null;
+    const runId = payload?.run?.id ?? null;
     if (!runId) return await releaseAfterFailedDelivery(pool, { sessionId, claimed, err: new Error('postMessage 没回 run.id'), log });
 
     // ⑨ 记账。`AND status = 'delivering'` 是护栏：中间被 discard 掉的行不许被这次投递「救活」。
@@ -763,7 +770,7 @@ export async function deliverPendingNotifications(pool, { sessionId, deps = {}, 
     // ⑩ 通知浏览器（评审要求的形状）：照队列投递那条 `queue_update` 发，带 `delivered_run_id`。
     //     为什么照它而不新造一种帧：那条帧的语义正是「有个你没亲手发出的 run 起了，且这里有一条
     //     要就地显示的用户消息」——synthetic run 对浏览器完全同构。
-    await safeNotify(() => deps.notifyQueueUpdate?.(sessionId, null, runId, posted?.message ?? null), log);
+    await safeNotify(() => deps.notifyQueueUpdate?.(sessionId, null, runId, payload?.message ?? null), log);
     return { delivered: claimed.length, runId, items: claimed };
   } catch (err) {
     // best-effort 的兜底：连「读不到 pending」这种意外都不该把调用方弄成 5xx。
