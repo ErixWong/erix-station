@@ -533,3 +533,38 @@ now produces background children **only**:
 | A heartbeat `stop_run_ids` entry aborts a detached child ctx with `stop_heartbeat`; the heartbeat loop really calls the extracted function | `runner/test/agentd-subagent-session.test.js` `C1-STOP` / `C1-STOP-WIRING` |
 | Stopping the parent cascades a background (detached) child run to `cancelling` **and** stamps `cancel_requested_at` | `portal/test/session-stop-cascade.test.js` |
 | 40 existing children no longer refuse the 33rd: no count query, no `child_capacity_full` | `portal/test/internal-subagent-sessions.test.js` `N7` / `N9` |
+
+## 16. Injecting a snapshot of in-flight children (issue #1304, T12)
+
+After §13/§15, children only exist as detached background runs. At the **moment a parent run starts**, the session may already have children running, and the parent model knows nothing about them — it can only ask later via `delegate list`. T12 writes the fact "these children are running in this session" into `transcript_rounds` as a **host-synthesized ledger row** at the moment the parent run is **claimed**, so the engine naturally reads it into context on resume.
+
+**Why a host pre-written ledger row, not some "injection port".** The engine's `runToolLoop` public API has no "temporary host injection port that doesn't persist": `systemCatalog` goes into the system prompt (excluded); `config.input.initialMessages/initialUserMessage` are dropped on resume; `capabilities.hooks.nextUserTurn` asks every round and writes a `:msg:` row (would require amending the site's event-exclusion table). Writing a host pre-written row ⇒ **zero changes to engine/runner** (the worker's `store.load` reads it naturally), and resume reads the ledger **verbatim** ⇒ identical content, not in the system prompt, not concatenated into the user's text. The precedent is the `:input:` row (`portal/src/transcript-store.js#appendUserInputTurn`).
+
+**Write point and gates.** The hook is in `portal/src/internal.js#tryClaim` (run-start moment): the `UPDATE runs … RETURNING` also selects `trigger_kind`, and after the run row is obtained — before assembling the ticket — `maybeWriteSubagentSnapshot` runs. Two gates:
+- `attempts === 1` — a reclaim does not rewrite, preserving "the resume surface of a given run is constant" (on reclaim the child set/durations may have changed; a hard write would hit a payload conflict under the same `dedupKey`).
+- `trigger_kind` is a **user-initiated kind** (`user_send` / `queued_steer` / `queued_follow_up`) — excluding `synthetic` (synthetic notification) and `subagent` (a child itself, which must not stack another snapshot).
+
+The whole block is **best-effort**: entirely wrapped in `try/catch`, failure only `log.warn`s and **never blocks the claim** (the snapshot is a nice-to-have, not a precondition of claiming).
+
+**Query by `parent_session_id`, not `parent_run_id`.** The parent-child link lives on the child session's `chat_sessions.parent_session_id` (migration 0070), not on `runs`. The live-child predicate is the same family/value as `portal/src/coach-loop.js`'s `has_active_child_run` (status set `('queued','running','cancelling')`; a cross-file source-lock test guards the two from drifting apart).
+
+**Record shape and namespace.** `dedupKey = roundKey = <sessionId>:host:subagent-snapshot:<runId>` — the `:host:` namespace makes the engine's `resume-manager` treat it as a host row (any key not matching `:engine:`/`:msg:`/`:round:` is a host row). The record is **isomorphic** to `appendUserTurn`'s output: one `user` message, `content` all text blocks, no `kind`/`seq`, `meta.source = 'subagent-snapshot'`. It lands as `run_id=NULL / transcript_key=sessionId / folded=false / folded_payload=NULL`, with `round` reusing the existing `MAX(round)` (the engine's resume continuation point, no +1; empty ledger ⇒ 0). The write goes through `transcript-store.js#appendHostNoticeTurn`, reusing the existing idempotency/conflict/size gates — no new SQL.
+
+**Empty list ⇒ no row.** With no running children the render yields an empty string ⇒ the write is skipped (zero noise). The rendered text is **deterministic** (same input, same output; no local paths/coordinates/clock): a count, each child's run id, how long it has run, an explicit "taken at this run's start moment, may have changed since", and a pointer to "`delegate list` for live status".
+
+**Invisible in the UI.** No `messages` anchor row is written: `display-projection.js#syntheticInfo` marks synthetic by `meta.source`, and `session-view.js#userTurnTexts` filters `meta.synthetic` ⇒ with no anchor row it never enters the DTO, never becomes a user bubble, never claims an anchor, never reaches the title.
+
+**Live status belongs to `delegate list`.** The snapshot is "a photo taken at start", not the live state — children change afterward, and the model calls `delegate list` for the truth. The snapshot does not replace it; it just lets the parent open its eyes and know "N children are running".
+
+| Behavior | Test |
+| --- | --- |
+| Claim with live children ⇒ `transcript_rounds` gains exactly 1 row, `dedup_key=<sessionId>:host:subagent-snapshot:<runId>`, `round=existing MAX(round)`, `meta.source='subagent-snapshot'`, text contains each run id + duration | `portal/test/subagent-snapshot-claim.test.js` |
+| Live-child query uses `parent_session_id`, never `parent_run_id` | same file (SQL-log assertion) |
+| 0 live children ⇒ no row; `attempts≥2` reclaim ⇒ no row and no overwrite of an existing different-payload row | same file |
+| `trigger_kind` of `synthetic` / `subagent` ⇒ no row | same file |
+| `appendRound` throwing ⇒ claim still returns a ticket and leaves a warn | same file |
+| `renderSubagentSnapshot` empty ⇒ `''`; 1/2 children text contains count/run ids/duration/`delegate list`; `formatSnapshotDuration` three tiers; `dedupKey` literal shape | `portal/test/subagent-snapshot.test.js` |
+| Live-child status set equals coach-loop's (drift guard) | same file (source lock) |
+| resume: snapshot enters model context (user + `meta.source`), **not in system**; second resume keeps exactly 1 verbatim-identical message; `validateMessages` accepts consecutive user; after a dangling `tool_use` recovery the snapshot is not trimmed by the crash boundary | `runner/test/subagent-snapshot-resume.test.js` |
+| worker's `system` assembly does not reference the snapshot (guards against moving it into the system prompt later) | same file (source lock) |
+| Display: projection marks `synthetic`+`source`, `userTurnTexts` is empty, `projectSessionMessages` yields exactly 1 user bubble and claims no anchor, `fetchInputTextByMessageId` still returns the original input | `portal/test/session-view-subagent-snapshot.test.js` |

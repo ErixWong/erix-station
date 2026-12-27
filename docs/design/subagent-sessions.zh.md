@@ -418,3 +418,38 @@ runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`s
 | 心跳 `stop_run_ids` 能 abort 一个 detached 子 ctx（原因 `stop_heartbeat`）；心跳循环真的调了抽出的函数 | `runner/test/agentd-subagent-session.test.js` `C1-STOP` / `C1-STOP-WIRING` |
 | 停父会把后台（detached）子 run 级联到 `cancelling` **并**写上 `cancel_requested_at` | `portal/test/session-stop-cascade.test.js` |
 | 已有 40 个子仍不拦第 33 个：不发 COUNT、不发 `child_capacity_full` | `portal/test/internal-subagent-sessions.test.js` `N7` / `N9` |
+
+## 16. 运行中子 run 的快照注入（issue #1304，T12）
+
+§13/§15 之后，子只有「脱离式后台」这一种。父 run 在**启动那一刻**，本会话可能已经有在跑的子 run，而父模型对此一无所知——它只能事后靠 `delegate list` 主动去问。T12 把「本会话在跑的子 run」这一事实，在**父 run 被认领的时刻**作为一条宿主合成账本行写进 `transcript_rounds`，让引擎 resume 时自然把它读进上下文。
+
+**为什么写成宿主预写账本行，而不是任何「注入口」。** 引擎的 `runToolLoop` 公开 API 没有一个「不落库的临时宿主注入口」：`systemCatalog` 会进系统提示（被排除）；`config.input.initialMessages/initialUserMessage` 在 resume 时被丢弃；`capabilities.hooks.nextUserTurn` 每轮都问、且落 `:msg:` 行（要改站点事件豁免表）。写成宿主预写行 ⇒ **引擎/runner 零改动**（worker 的 `store.load` 自然读到），resume 从账本**原样读回** ⇒ 内容一致、不进系统提示、不拼进用户原文。先例是 `:input:` 行（`portal/src/transcript-store.js#appendUserInputTurn`）。
+
+**写入时点与条件门。** 落点在 `portal/src/internal.js#tryClaim`（run 启动时刻）：`UPDATE runs … RETURNING` 顺带取回 `trigger_kind`，在拿到 run 行之后、组装 ticket 之前调 `maybeWriteSubagentSnapshot`。两道门：
+- `attempts === 1`——重领不重写，保住「同一 run 的 resume 面恒定」这条不变式（重领时子集/时长可能已变，硬写会撞同 `dedupKey` 的异 payload）。
+- `trigger_kind` 是**用户发起类**（`user_send` / `queued_steer` / `queued_follow_up`）——排除 `synthetic`（合成通知）与 `subagent`（子自身，不该再叠一层快照）。
+
+整段是 **best-effort**：全程 `try/catch`，失败只 `log.warn`，**绝不阻断认领**（快照是锦上添花，不是认领的前置条件）。
+
+**查询按 `parent_session_id`，不是 `parent_run_id`。** 父子关系在子会话的 `chat_sessions.parent_session_id`（迁移 0070），不在 `runs` 上。活跃子谓词与 `portal/src/coach-loop.js` 的 `has_active_child_run` 同族同值（状态集 `('queued','running','cancelling')`，测试里有一条跨文件源码锁防止两处漂）。
+
+**记录形状与命名空间。** `dedupKey = roundKey = <sessionId>:host:subagent-snapshot:<runId>`——`:host:` 命名空间让引擎 `resume-manager` 认它为宿主行（非 `:engine:`/`:msg:`/`:round:` 的键 = 宿主）。record 与 `appendUserTurn` 产出**同构**：一条 `user` 消息、`content` 全是 text 块、无 `kind`/`seq`、`meta.source = 'subagent-snapshot'`。落库 `run_id=NULL / transcript_key=sessionId / folded=false / folded_payload=NULL`，`round` 复用现有 `MAX(round)`（引擎 resume 续点，不 +1；空账本 0）。写入走 `transcript-store.js#appendHostNoticeTurn`，复用既有幂等/冲突/体积闸，不新开 SQL。
+
+**空列表不写。** 没有任何在跑的子 ⇒ 渲染出空串 ⇒ 跳过写入（零噪声）。渲染文本是**确定性**的（同输入同输出，无本机路径/坐标/时钟）：数量、每个子的 run id、已运行时长、明说「取自本次运行启动时刻、之后可能已变化」、指路「实时状态请调 `delegate list`」。
+
+**UI 不可见。** 不写 `messages` 锚点行：`display-projection.js#syntheticInfo` 凭 `meta.source` 判 `synthetic`、`session-view.js#userTurnTexts` 过滤 `meta.synthetic` ⇒ 无锚点行 ⇒ 不进 DTO、不成用户气泡、不抢锚点、不进标题。
+
+**实时状态归 `delegate list`。** 快照是「启动时刻的一张照片」，不是实况——之后子的状态会变，模型要真值就调 `delegate list`。快照不取代它，只是让父一睁眼就知道「有几个子在跑」。
+
+| 行为 | 判据 |
+| --- | --- |
+| 认领时刻有活子 ⇒ `transcript_rounds` 恰多 1 行，`dedup_key=<sessionId>:host:subagent-snapshot:<runId>`、`round=既有 MAX(round)`、`meta.source='subagent-snapshot'`、文本含各 run id + 时长 | `portal/test/subagent-snapshot-claim.test.js` |
+| 活跃子查询走 `parent_session_id`、绝不走 `parent_run_id` | 同上（SQL 日志判据） |
+| 0 活子 ⇒ 不写行；`attempts≥2` 重领 ⇒ 不写行且不覆盖既有异 payload 行 | 同上 |
+| `trigger_kind` 为 `synthetic` / `subagent` ⇒ 不写行 | 同上 |
+| `appendRound` 抛错 ⇒ claim 仍返回 ticket 且留 warn | 同上 |
+| `renderSubagentSnapshot` 空 ⇒ `''`；1/2 个子文本含数量/run id/时长/`delegate list`；`formatSnapshotDuration` 三档；`dedupKey` 字面形状 | `portal/test/subagent-snapshot.test.js` |
+| 活跃子状态集与 coach-loop 同值（防漂） | 同上（源码锁） |
+| resume：快照进模型上下文（user + `meta.source`）、**不在 system**；二次 resume 恰 1 条且逐字相同；`validateMessages` 接受连续 user；悬空 `tool_use` 恢复后快照不被崩溃边界裁掉 | `runner/test/subagent-snapshot-resume.test.js` |
+| worker 的 `system` 拼装不引用快照（防将来挪进系统提示） | 同上（源码锁） |
+| 展示面：投影打 `synthetic`+`source`、`userTurnTexts` 为空、`projectSessionMessages` 恰 1 条用户气泡且不抢锚点、`fetchInputTextByMessageId` 仍取原文 | `portal/test/session-view-subagent-snapshot.test.js` |

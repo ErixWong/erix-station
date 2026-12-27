@@ -97,19 +97,25 @@ test('0 个活子 ⇒ 不写行（零噪声）', async () => {
   assert.equal(pool.rounds.length, 0, '空账本 + 无子 ⇒ 一行都不写');
 });
 
-test('attempts:2（重领）⇒ 不写行，既有行不被改写', async () => {
-  const { pool, sessionId, runId } = seedWithChildren({ children: 2, attempts: 1 });
-  const dedupKey = subagentSnapshotDedupKey(sessionId, runId);
-  // 预置一条既有快照行（异 payload），重领不得覆盖它。
-  pool.rounds.push({
-    transcript_key: sessionId, dedup_key: dedupKey, run_id: null, round: 3,
+test('attempts:2（重领）⇒ 不写行；既有异 payload 行也不被重写', async () => {
+  // 场景 A：空账本重领 ⇒ 一行都不写（直接钉住 attempts===1 门：去掉门就会写 ⇒ 红）。
+  const envA = seedWithChildren({ children: 2, attempts: 1 });
+  await claimRun(envA.pool, { ...ctx(envA), capacity: 1, holdMs: 10, now: NOW });
+  assert.equal(envA.pool.rounds.length, 0, '重领（attempts!==1）不写快照行');
+
+  // 场景 B：已有异 payload 快照行，重领不得覆盖（去 attempts 门后 appendHostNoticeTurn 会拿新 payload
+  // 撞同 dedupKey ⇒ 真库 dedup_payload_conflict；本站靠门在写之前就跳过）。
+  const envB = seedWithChildren({ children: 2, attempts: 1 });
+  const dedupKey = subagentSnapshotDedupKey(envB.sessionId, envB.runId);
+  envB.pool.rounds.push({
+    transcript_key: envB.sessionId, dedup_key: dedupKey, run_id: null, round: 3,
     record: { round: 3, dedupKey, roundKey: dedupKey, ts: '2025-01-01T00:00:00.000Z', messages: [{ role: 'user', meta: { source: 'subagent-snapshot' }, content: [{ type: 'text', text: 'ORIGINAL' }] }] },
     folded: false, messages: [],
   });
-  await claimRun(pool, { ...ctx({ containerId: 'c1', userId: 'u1' }), capacity: 1, holdMs: 10, now: NOW });
-  const row = pool.rounds.find((x) => x.dedup_key === dedupKey);
+  await claimRun(envB.pool, { ...ctx(envB), capacity: 1, holdMs: 10, now: NOW });
+  const row = envB.pool.rounds.find((x) => x.dedup_key === dedupKey);
   assert.equal(row.record.messages[0].content[0].text, 'ORIGINAL', '既有快照行原样保留（重领不重写）');
-  assert.equal(pool.rounds.filter((x) => x.dedup_key === dedupKey).length, 1, '没有第二笔快照行');
+  assert.equal(envB.pool.rounds.filter((x) => x.dedup_key === dedupKey).length, 1, '没有第二笔快照行');
 });
 
 test("trigger_kind='synthetic' ⇒ 不写行", async () => {
