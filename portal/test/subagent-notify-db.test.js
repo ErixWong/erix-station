@@ -55,7 +55,10 @@ function okDeps({ boomTimes = 0, texts = new Map(), realText = false } = {}) {
       ...(realText ? {} : { fetchRunAssistantText: async (_pool, { runId }) => ({ text: texts.get(runId) ?? '子正文' }) }),
       notifyQueueUpdate: async () => {},
       // 幂等台账自己有测试；这里只把它当「同事务记账」的黑洞，避免把 ledger 的表结构牵扯进来
-      executeWithIdempotency: async (_p, _meta, fn) => ({ replayed: false, ...(await fn(async () => {})) }),
+      executeWithIdempotency: async (_p, _meta, fn) => {
+        const fresh = await fn(async () => {});
+        return { replayed: false, statusCode: fresh.statusCode, response: fresh.response };
+      },
     },
   };
 }
