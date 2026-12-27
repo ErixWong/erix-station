@@ -24,7 +24,6 @@ export const TAIL_LIMIT_DEFAULT = 8;     // = 上游 tail.js 的 TAIL_LIMIT_DEFA
 export const TAIL_LIMIT_MAX = 20;        // = 上游 tail.js 的 TAIL_LIMIT_MAX
 export const TAIL_TEXT_DEFAULT = 300;    // = 上游 tail.js 的 TAIL_TEXT_LIMIT_DEFAULT
 export const TAIL_TEXT_MAX = 1000;       // = 上游 tail.js 的 TAIL_TEXT_LIMIT_MAX
-export const ARGS_DIGEST_LIMIT = 300;    // = 上游 tail.js 的 digestArgs 缺省 textLimit（超长末位补 `…`）
 
 /** 站内「正常收尾」的 termination.reason 集合（对齐 runner 的 STATION_OK_BUT_ENGINE_FAILED 反向 + 引擎收尾）。 */
 export const STATION_OK_REASONS = new Set(['end_turn', 'judge_done', 'no_tool', 'continuation_exhausted']);

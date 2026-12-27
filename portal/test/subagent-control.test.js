@@ -295,16 +295,20 @@ test('tail：折叠先于切尾——载体与 :msg: 行同正文不重复出两
   assert.equal(r.truncated, false);
 });
 
-test('tail：账本窗口上限 TAIL_LEDGER_WINDOW+1 行 ⇒ 截断窗口并置 truncated', async () => {
+test('tail：账本读取带窗口上限（SQL LIMIT 窗口+1 且倒序取最新）——无窗口守卫必红', async () => {
   const { TAIL_LEDGER_WINDOW } = await import('../src/subagent-control.js');
   const ledger = Array.from({ length: TAIL_LEDGER_WINDOW + 1 }, (_, i) => ({
     round: i + 1,
     record: { round: i + 1, dedupKey: `k:engine:round:${i + 1}`, messages: [{ role: 'assistant', content: [{ type: 'text', text: `m${i}` }] }] },
   }));
-  const r = await ctrl(fakePool({ ledger }).pool, { action: 'tail', childRunId: CHILD1, limit: 3 });
+  const { pool, calls } = fakePool({ ledger });
+  const r = await ctrl(pool, { action: 'tail', childRunId: CHILD1, limit: 20 });
   assert.equal(r.ok, true);
-  assert.equal(r.truncated, true, '超窗口/超 limit 都算截断');
-  assert.deepEqual(r.rows.map((x) => x.text), [`m${TAIL_LEDGER_WINDOW - 2}`, `m${TAIL_LEDGER_WINDOW - 1}`, `m${TAIL_LEDGER_WINDOW}`], '保留最新窗口的尾部');
+  assert.equal(r.truncated, true, '超 limit/命中窗口都算截断');
+  assert.deepEqual(r.rows.map((x) => x.text), Array.from({ length: 20 }, (_, i) => `m${TAIL_LEDGER_WINDOW - 19 + i}`), '保留最新 20 行');
+  const tailSql = calls.find((c) => /transcript_key = \$1/.test(c.sql)).sql.replace(/\s+/g, ' ');
+  assert.ok(tailSql.includes(`LIMIT ${TAIL_LEDGER_WINDOW + 1}`), 'SQL 必须带窗口 LIMIT（窗口+1 用于判 hasMore）');
+  assert.ok(/ORDER BY round DESC, append_seq DESC LIMIT/.test(tailSql), '子查询倒序取最新行（不是全量正序读）');
 });
 
 test('对拍：同一批真形状记录喂上游 tailChildTranscript 与 projectTailRows，rows 逐字段一致', async () => {
