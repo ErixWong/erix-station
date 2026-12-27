@@ -88,7 +88,7 @@ cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`r
 
 ### 1.3 `api_tokens` — 程序化访问令牌
 
-非浏览器客户端用（脚本 / agent / 长期 runner；portal.md §2.13）。**现状（#736 落地后）**：库里只存 `sha256(明文)` 的 hex（与会话 `token_hash` 同口径，`portal/src/auth.js`），明文 = `st_` + base64url(32 字节随机)，**只在签发响应里出现一次**。认证缝是 `Authorization: Bearer <明文>`。`scopes` 是 `text[]` 但**本期恒为空**（签发只支持空数组，给了非空 ⇒ `400 scopes_unsupported`）；数组列是为将来预留，不是已实现的能力。**不设过期**：表里没有 `expires_at`（本期不加列），**靠吊销**（`revoked_at`）。**无 `created_by` 列**：「谁签的」只记在审计（`auth.token_created`）里。`UNIQUE(user_id, name)` 便于按名管理；**吊销不删行**，所以同名也不释放（再签同名 ⇒ `409 token_name_taken`）。`last_used_at` 只在「从未用过或距上次超 5 分钟」时用一条条件 UPDATE 节流写。⚠️ **`id` 是 `uuid`（默认 `gen_random_uuid()`）**，偏离全局 §3.4「主键一律字符串前缀」的口径——原因是 `api_tokens` 建表早于该约定（baseline `docs/data/schema.sql:128`），本单不动 PK。
+非浏览器客户端用（脚本 / agent / 长期 runner；portal.md §2.13）。**现状（#736 落地后）**：库里只存 `sha256(明文)` 的 hex（与会话 `token_hash` 同口径，`portal/src/auth.js`），明文 = `st_` + base64url(32 字节随机)，**只在签发响应里出现一次**。认证缝是 `Authorization: Bearer <明文>`。`scopes` 是 `text[]` 但**本期恒为空**（签发只支持空数组，给了非空 ⇒ `400 scopes_unsupported`）；数组列是为将来预留，不是已实现的能力。**不设过期**：表里没有 `expires_at`（本期不加列），**靠吊销**（`revoked_at`）。**无 `created_by` 列**：「谁签的」只记在审计（`auth.token_created`）里。`UNIQUE(user_id, name)` 便于按名管理；**吊销不删行**，所以同名也不释放（再签同名 ⇒ `409 token_name_taken`）。`last_used_at` 只在「从未用过或距上次超 5 分钟」时用一条条件 UPDATE 节流写。⚠️ **`id` 是 `uuid`（默认 `gen_random_uuid()`）**，偏离全局 §3.4「主键一律字符串前缀」的口径——原因是 `api_tokens` 建表早于该约定（baseline `docs/data/schema.sql:128`），本单不动 PK。⚠️ **计划（issue #1324，设计草案，尚未实现）**：增加 `kind`（`container` | `agent_api`；`user` 保留）与 `container_id`（`container` 时 CHECK 绑定，`agent_api` 为 NULL）；Bearer 认证缝按 `kind` 路由 + 路由白名单（`container` → `/api/internal/*`，`agent_api` → `/api/agent/*`，属主必须非 admin）——见 portal.md §2.13 与 `docs/design/agent-api.md` §4/§7。
 
 ### 1.4 `containers` — FDE 容器（每 FDE 一行）
 
@@ -1217,6 +1217,29 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 **值域 / 状态机**：没有状态机——这一行没有生命周期，只有同一个 `(fde_id, cwd)` 被更的一份覆盖。删掉它就是「灯灭 / 没判」态（读侧返 ⚪ 灰，reason 为 `no_snapshot`），所以**回滚零数据损失**：`DROP TABLE IF EXISTS git_light_snapshots;` 只是把灯退回「没判」，而这正是 D9 硬口径唯一允许的状态（证据不足时不得做出承诺）。
 
 **谁写谁读**：写 = `PUT /api/internal/git-light`（`portal/src/internal.js#putGitLightSnapshot`，portal.md §9.12b / runner-integration.md §4.2 U14）——单语句、不拿租约（**不要求 `X-Claim-Token`**：快照属于「这个 FDE + 这个目录」而不是某个 run）。读 = D9 的读侧（issue #1276：`readGitLightSnapshot` + `projectGitLightFacts`，`GET /api/git-light`）；它每次请求都读这张表——**无行⇒⚪ 灰 `no_snapshot`、快照超 60s（或未来时间戳）⇒`stale`、容器不在⇒`container_unavailable`**，全灰、全都不是绿（`snapshot_available:false`）。
+
+### 1.54 设计草案表与列（尚未实现）
+
+> 形状与理由的真值：`docs/design/application-shelf.md` §3.2/§3.6、`docs/design/checklist-gate.md` §4、`docs/design/agent-api.md` §4。本节内容尚未进入 `schema.sql` 或 `deploy/migrations/`；各自切片开工时通过自己的编号迁移落地。
+
+**有序 ID 前缀（计划）**：`app` applications、`atr` application transitions、`rel` application releases、`apc` application port claims、`doc` application docs、`dcr` application doc revisions、`ais` application issues、`evl` checklist evaluations、`ckl` checklists、`cln` checklist lines、`clr` checklist results、`atc` agent tool calls、`evt` platform events。
+
+**计划新增的表**：
+- `applications` —— application 注册表（application-shelf §3.2）。
+- `application_docs` / `application_doc_revisions` —— owner 拥有的文档 + append-only 修订（application-shelf §3.2/§8.2.1）。
+- `application_transitions` / `application_releases` —— 流转与发版流程；`application_releases` 带 `precheck_run_id`、`precheck_attempts`、`precheck_note`（无 `doc_refresh_run_id`），无 checklist 列（application-shelf §9.2）。
+- `application_issues` —— `ais_` 有序 ID；`severity`（`blocking` | `advisory`）、`evaluation_id`、`line_key`，部分 `UNIQUE(evaluation_id, line_key)`（application-shelf §3.2）。
+- `application_port_claims` —— 每 FDE 端口 claim 注册表（application-shelf §10）。
+- `checklists` / `checklist_lines` / `checklist_evaluations` / `checklist_results` —— checklist 定义（master-detail）与运行时评估/结果（master-detail），`UNIQUE(evaluation_id, line_key)`、`UNIQUE(scope, applies_to, version)`、`UNIQUE(checklist_id, line_key)`（checklist-gate §4）。
+- `platform_events` —— 管理员 inbox 的高级平台事件（application-shelf §3.6）。
+- `agent_tool_calls` —— `atc_` 有序 ID，portal 执行器 run 的调用方工具中转行（`agent-api` §4.3）；与现有 `tool_calls` 表不重叠。
+
+**计划新增的既有表列**：
+- `runs.executor`（`container` | `portal`，默认 `container`）与 `runs.tool_snapshot` jsonb（agent-api §4.2）。
+- `chat_sessions.subject_type` / `subject_id` / `mode`（application-shelf §3.3）——`agent_api` session 用 `subject_type='agent_api'`、`subject_id=api_tokens.id`、`origin='agent_api'`。
+- `api_tokens.kind` / `api_tokens.container_id`（issue #1324；见 §1.3）。
+- `git_light_snapshots.facts.repos[].head_sha`（计划中的白名单新增；`idea → project` 本地 HEAD 钉死来源，checklist-gate §3.3）。
+- `users.supervisor_id`、服务账号字段（`users.account_type`）、`application_*` 迁移列（application-shelf §13 切片 2）。
 
 ---
 

@@ -1326,6 +1326,12 @@ station-portal user enable  --login <login>
 - `POST /api/auth/logout` 带 Bearer ⇒ `400 logout_not_applicable_for_tokens`（令牌只能被吊销；程序真发原文 portal/src/http.js:1486）。
 - CSRF/Origin 闸不改逻辑：Bearer 请求不带 cookie ⇒ 不构成 CSRF 面（无 Origin 的 curl 照旧放行）。
 
+**计划变更 —— 凭据统一（issue #1324；设计草案 `docs/design/agent-api.md` §7 / `docs/design/application-shelf.md` §3.5；尚未实现）**：
+- `api_tokens` 增加 **`kind`**（`container` | `agent_api`；`user` 保留但 v1 不签发）与 **`container_id`**（`kind='container'` 时绑定所属容器，CHECK 约束；`agent_api` 为 NULL）。
+- Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`。`X-Claim-Token` 仍只是租约 fencing，不是身份。
+- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）。
+- 轮换 = 吊销旧行 + 插新行（替代 `token_generation` 式自增）；吊销永不删行，所以名字不释放。
+
 **端点**（均走 `requireSession`，目标用户按 `login` 解析）：
 
 #### 2.13.1 `POST /api/admin/users/:login/tokens`（签发）
@@ -1444,6 +1450,47 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 ⇒ `200 {status:"ok", version:{station,revision,builtAt}}`（`partialBuffer` **只在有缓冲实例时**才出现，additive）；
 不就绪 ⇒ `503` + 标准错误信封 `migration_failed`。**无需鉴权**（它就在路由分派之前），健康检查只看 `res.ok`、
 不解析 body。`version` 三格读不到时全是 `unknown`（#586）；本端点**不**报引擎版本（那在 §4.16）。
+
+### 2.18 Agent API 面：`/api/agent/*`（设计草案，`docs/design/agent-api.md`；尚未实现）
+
+> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。下面是设计草案契约形状；实现切片见 `docs/design/agent-api.md` §9。现有 session 路由必须拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。
+
+#### 2.18.1 `POST /api/agent/sessions` — 创建 session（可选启动首个 run）
+
+- Body `{text?, tools?}`；**只要带了 `text`，`tools` 必传**（每次 run 的调用方工具声明，见设计草案 §6.1）。必须带 `Idempotency-Key` 头（走现有 `idempotency_keys` 账本）。
+- ⇒ `202 {session_id, run_id?, state}`。
+- 错误：`400 validation_failed`、`401 unauthorized`、`403 forbidden`、`409 llm_not_configured`、`409 llm_model_not_found`、`409 idempotency_conflict`、`429 rate_limited`。
+
+#### 2.18.2 `POST /api/agent/sessions/:id/messages` — 继续 session
+
+- Body `{text, tools}`（每次启动 run 都**必须**带 `tools`；不传历史——平台从 transcript 账本构建上下文）。必须带 `Idempotency-Key`。
+- ⇒ `202 {run_id, state}`。
+- 错误：同上加 `404 session_not_found`、`409 run_in_progress`。
+
+#### 2.18.3 `GET /api/agent/sessions/:id` — session 状态
+
+- ⇒ `200 {session_id, title, state, last_seq, current_run?, last_answer?, pending_tool_calls[]}`。
+- 对外 `state`：`idle` | `busy` | `done` | `error`（`aborted` 不是状态；被取消的 run 是 `finished` + `termination.reason='aborted'`）。
+
+#### 2.18.4 `GET /api/agent/sessions/:id/messages` — 完整历史
+
+- Query `?after_seq=&limit=`。`content` 从 transcript 投影（`transcript_rounds`）得来，不是 `messages.content`。
+- ⇒ `200 {messages[], tool_calls[], last_seq}`；`tool_calls[]` 按 `seq` 合并 `agent_tool_calls` 行。
+
+#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE 事件流
+
+- 游标：`Last-Event-ID` 头或 `?last_event_id=` query（传输语义同 §5）。无游标 ⇒ 不重放持久历史。
+- 事件类型是现有 `run_events` 类型加 `agent_tool_call`（`{call_id, tool, args}`）与 `agent_tool_result`（`{call_id, status, ok}`）。每次连接都重放 pending 的 `agent_tool_call`。流式档片段 `seq: null` 不落库。活跃 run 进入终态后流关闭。
+
+#### 2.18.6 `POST /api/agent/sessions/:id/cancel` — 取消活跃 run
+
+- ⇒ `202 {run_id, state}`；无活跃 run ⇒ `409 no_active_run`。
+
+#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — 回传调用方工具结果
+
+- Body `{ok, content, error?}` ⇒ `200 {call_id, status}`。同一结果幂等；对已解决的 call 再回传 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`。
+
+> 错误信封与通用码见 §1.1/§1.2；本面专属码（`session_not_found`、`tool_call_not_found`、`run_in_progress`、`no_active_run`、`tool_call_already_resolved`、`tool_call_expired`）与完整形状见 `docs/design/agent-api.md` §3。v1 没有 session 列表端点。
 
 ## 3. 项目（Projects）
 

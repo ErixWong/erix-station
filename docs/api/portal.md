@@ -1333,6 +1333,12 @@ with the email verification code turned on sends a real email at every password 
 - `POST /api/auth/logout` with a Bearer ⇒ `400 logout_not_applicable_for_tokens` (a token can only be revoked); the program-sent copy is at portal/src/http.js:1486.
 - The CSRF/Origin gate does not change its logic: a Bearer request carries no cookie ⇒ it does not form a CSRF surface (a curl without an Origin is let through as before).
 
+**Planned change — credential unification (issue #1324; design drafts `docs/design/agent-api.md` §7 / `docs/design/application-shelf.md` §3.5; not implemented yet)**:
+- `api_tokens` gains **`kind`** (`container` | `agent_api`; a `user` kind is reserved but not issued in v1) and **`container_id`** (bound to the owning container for `kind='container'`, CHECK-constrained; NULL for `agent_api`).
+- The Bearer authentication seam routes by `kind` with a **route whitelist**: `container` tokens are accepted only on `/api/internal/*`; `agent_api` tokens are accepted only on `/api/agent/*` (and their owner must be a non-admin account). A token of the wrong kind on a route ⇒ `403 forbidden`. `X-Claim-Token` stays a lease fencing token, not an identity.
+- `/api/agent/*` never accepts a session cookie (`400 ambiguous_credential` as in the seam above; a cookie-only request ⇒ `401 unauthorized`).
+- Rotation = revoke the old row and insert a new row (replaces the `token_generation`-style increment); revoking never deletes the row, so the name is not released.
+
 **Endpoints** (all go through `requireSession`, the target user is resolved by `login`):
 
 #### 2.13.1 `POST /api/admin/users/:login/tokens` (mint)
@@ -1451,6 +1457,47 @@ The same handler as `/healthz` (`http.js:1218-1237`): non-`GET` ⇒ `405 method_
 ⇒ `200 {status:"ok", version:{station,revision,builtAt}}` (`partialBuffer` appears **only when there is a buffered instance**, additive);
 not ready ⇒ `503` + the standard error envelope `migration_failed`. **No authentication needed** (it sits before route dispatch), and the health check only looks at `res.ok`,
 and does not parse the body. When none of the three `version` fields can be read they are all `unknown` (#586); this endpoint does **not** report the engine version (that is in §4.16).
+
+### 2.18 Agent API surface: `/api/agent/*` (design draft, `docs/design/agent-api.md`; not implemented yet)
+
+> A dedicated external HTTP surface for callers (Bearer `api_tokens` with `kind='agent_api'` + SSE; **no cookie auth**; **no container execution** — the run executes in the portal process via the engine library). Contract shapes below are the design-draft contract; implementation slices are listed in `docs/design/agent-api.md` §9. The existing session routes must reject `agent_api` sessions (`origin='agent_api'`, `subject_type='agent_api'`) and session lists exclude them by default.
+
+#### 2.18.1 `POST /api/agent/sessions` — create a session (optionally start the first run)
+
+- Body `{text?, tools?}`; `tools` is **required whenever `text` is given** (per-run caller tool declaration, §6.1 of the design draft). `Idempotency-Key` header required (existing `idempotency_keys` ledger).
+- ⇒ `202 {session_id, run_id?, state}`.
+- Errors: `400 validation_failed`, `401 unauthorized`, `403 forbidden`, `409 llm_not_configured`, `409 llm_model_not_found`, `409 idempotency_conflict`, `429 rate_limited`.
+
+#### 2.18.2 `POST /api/agent/sessions/:id/messages` — continue a session
+
+- Body `{text, tools}` (`tools` **required** on every request that starts a run; no history is sent — the platform builds context from the transcript ledger). `Idempotency-Key` required.
+- ⇒ `202 {run_id, state}`.
+- Errors: as above plus `404 session_not_found`, `409 run_in_progress`.
+
+#### 2.18.3 `GET /api/agent/sessions/:id` — session state
+
+- ⇒ `200 {session_id, title, state, last_seq, current_run?, last_answer?, pending_tool_calls[]}`.
+- Exposed `state`: `idle` | `busy` | `done` | `error` (`aborted` is not a status; a cancelled run is `finished` with `termination.reason='aborted'`).
+
+#### 2.18.4 `GET /api/agent/sessions/:id/messages` — full history
+
+- Query `?after_seq=&limit=`. `content` is derived from the transcript projection (`transcript_rounds`), not from `messages.content`.
+- ⇒ `200 {messages[], tool_calls[], last_seq}`; `tool_calls[]` merges `agent_tool_calls` rows by `seq`.
+
+#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE event stream
+
+- Cursor: `Last-Event-ID` header or `?last_event_id=` query (same transport semantics as §5). No cursor ⇒ no durable history replay.
+- Event types are the existing `run_events` types plus `agent_tool_call` (`{call_id, tool, args}`) and `agent_tool_result` (`{call_id, status, ok}`). Pending `agent_tool_call` events are replayed on every connection. Stream-tier fragments carry `seq: null` and are not persisted. The stream closes when the active run reaches a terminal state.
+
+#### 2.18.6 `POST /api/agent/sessions/:id/cancel` — cancel the active run
+
+- ⇒ `202 {run_id, state}`; no active run ⇒ `409 no_active_run`.
+
+#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — return a caller tool result
+
+- Body `{ok, content, error?}` ⇒ `200 {call_id, status}`. Idempotent on the same result; a second result for an already-resolved call ⇒ `409 tool_call_already_resolved`; expired/cancelled call ⇒ `409 tool_call_expired`.
+
+> Error envelope and common codes follow §1.1/§1.2; the surface-specific codes (`session_not_found`, `tool_call_not_found`, `run_in_progress`, `no_active_run`, `tool_call_already_resolved`, `tool_call_expired`) and the full shapes are in `docs/design/agent-api.md` §3. No session list endpoint in v1.
 
 ## 3. Projects
 
