@@ -1450,7 +1450,7 @@ async function startRun(msg) {
           { timeoutMs: 15_000 },
         ).then((msg) => {
           if (msg?.ok === true) return msg.result;
-          throw Object.assign(new Error(`control request rejected: ${msg?.error?.code ?? 'unknown'}`), { controlError: msg?.error });
+          throw Object.assign(new Error(`control request rejected: ${msg?.error?.code ?? 'unknown'}${msg?.error?.message ? `: ${msg.error.message}` : ''}`), { controlError: msg?.error });
         }),
         logger: (level, logMsg, fields = {}) => sendIpc(process, {
           type: MSG.LOG, run_id: runId, level,

@@ -24,7 +24,7 @@ export const TAIL_LIMIT_DEFAULT = 8;     // = 上游 tail.js 的 TAIL_LIMIT_DEFA
 export const TAIL_LIMIT_MAX = 20;        // = 上游 tail.js 的 TAIL_LIMIT_MAX
 export const TAIL_TEXT_DEFAULT = 300;    // = 上游 tail.js 的 TAIL_TEXT_LIMIT_DEFAULT
 export const TAIL_TEXT_MAX = 1000;       // = 上游 tail.js 的 TAIL_TEXT_LIMIT_MAX
-export const ARGS_DIGEST_LIMIT = 120;    // = 上游 tail.js 的 argsDigest 截断（JSON.stringify 后截 120）
+export const ARGS_DIGEST_LIMIT = 300;    // = 上游 tail.js 的 digestArgs 缺省 textLimit（超长末位补 `…`）
 
 /** 站内「正常收尾」的 termination.reason 集合（对齐 runner 的 STATION_OK_BUT_ENGINE_FAILED 反向 + 引擎收尾）。 */
 export const STATION_OK_REASONS = new Set(['end_turn', 'judge_done', 'no_tool', 'continuation_exhausted']);
@@ -89,7 +89,8 @@ export function rosterRecordFromDb(row = {}, { resultText } = {}) {
   if (row.parentRunId) record.parentRunId = row.parentRunId;
   if (row.cwd) record.cwd = row.cwd;
   if (row.model) record.model = row.model;
-  if (row.termination !== undefined && row.termination !== null) record.termination = row.termination;
+  const termReason = reasonOf(row.termination);
+  if (termReason !== undefined) record.termination = termReason;
   if (row.endedAt != null) record.endedAt = toMs(row.endedAt);
   // 活跃子没有终稿：`resultText` 传 null/undefined ⇒ 不写这两个键。
   if (typeof resultText === 'string') {
@@ -102,63 +103,122 @@ export function rosterRecordFromDb(row = {}, { resultText } = {}) {
   return record;
 }
 
-/** 与上游 tail.js 的 `digestArgs` 同口径：`JSON.stringify(args ?? null)` 后截 120。 */
-export function digestArgs(args) {
-  let s;
-  try { s = JSON.stringify(args ?? null); } catch { s = '"[unserializable]"'; }
-  if (typeof s !== 'string') s = String(s);
-  return s.length > ARGS_DIGEST_LIMIT ? s.slice(0, ARGS_DIGEST_LIMIT) : s;
+/** 上游 `tail.js#bound`：超长时末位换 `…`（长度恒 ≤ limit；limit ≤ 1 时只回省略号）。 */
+function bound(value, limit) {
+  const text = typeof value === 'string' ? value : String(value ?? '');
+  if (text.length <= limit) return text;
+  if (limit <= 1) return '…'.slice(0, limit);
+  return `${text.slice(0, limit - 1)}…`;
 }
 
-/** 把一段文本按 \n 切成逻辑行（空串切成单空行，与上游一致），供 tail 逐行投影。 */
-function splitLines(text) {
-  const s = typeof text === 'string' ? text : '';
-  return s.split('\n');
+/** 与上游 `tail.js#digestArgs` 同口径：`undefined ⇒ ''`；否则紧凑 JSON 后 `bound(raw, limit)`。 */
+export function digestArgs(input, limit = TAIL_TEXT_DEFAULT) {
+  if (input === undefined) return '';
+  let raw;
+  try {
+    raw = typeof input === 'string' ? input : JSON.stringify(input) ?? '';
+  } catch {
+    raw = String(input);
+  }
+  return bound(raw, limit);
+}
+
+/** 上游 `tail.js#blockText`：把 content block 的正文摊平成字符串（字符串/块数组/对象.text 三形）。 */
+function blockText(value, limit) {
+  if (typeof value === 'string') return bound(value, limit);
+  if (Array.isArray(value)) {
+    const parts = [];
+    for (const item of value) {
+      if (typeof item === 'string') parts.push(item);
+      else if (item !== null && typeof item === 'object' && typeof item.text === 'string') parts.push(item.text);
+    }
+    return bound(parts.join('\n'), limit);
+  }
+  if (value !== null && typeof value === 'object' && typeof value.text === 'string') return bound(value.text, limit);
+  return '';
+}
+
+/** 上游 `tail.js#contentBlocks`：content 是数组 ⇒ 原样；null/undefined ⇒ 空；否则单块数组。 */
+function contentBlocks(message) {
+  const content = message?.content;
+  if (Array.isArray(content)) return content;
+  if (content === undefined || content === null) return [];
+  return [content];
+}
+
+/**
+ * 一条逻辑消息 → 若干行（每个 content block 一行）——**逐字对齐上游 `tail.js#projectMessage`**：
+ * `kind` 用块自己的类型词汇（`text`/`tool_use`/`tool_result`/其它原样）；`tool_use` 行带 `tool` + `argsDigest`
+ * （取自 `block.input`）且 `text = argsDigest`；`tool_result` 行带 `text = blockText(block.content)`；
+ * 其它块带 `text = blockText(block.text ?? block.content)`。**一块一行**（text 块与 tool_use 块各出行）。
+ */
+export function projectTailMessage(message, round, textLimit) {
+  const role = typeof message?.role === 'string' && message.role !== '' ? message.role : undefined;
+  const rows = [];
+  for (const block of contentBlocks(message)) {
+    if (typeof block === 'string') {
+      rows.push({ kind: 'text', ...(role === undefined ? {} : { role }), text: bound(block, textLimit) });
+      continue;
+    }
+    if (block === null || typeof block !== 'object') continue;
+    const type = typeof block.type === 'string' && block.type !== '' ? block.type : 'unknown';
+    const base = { kind: type, ...(role === undefined ? {} : { role }) };
+    if (type === 'tool_use') {
+      const tool = typeof block.name === 'string' && block.name !== '' ? block.name : undefined;
+      const argsDigest = digestArgs(block.input, textLimit);
+      rows.push({
+        ...base,
+        ...(tool === undefined ? {} : { tool }),
+        ...(argsDigest === '' ? {} : { argsDigest }),
+        text: argsDigest,
+      });
+      continue;
+    }
+    if (type === 'tool_result') {
+      const tool = typeof block.name === 'string' && block.name !== '' ? block.name : undefined;
+      rows.push({ ...base, ...(tool === undefined ? {} : { tool }), text: blockText(block.content, textLimit) });
+      continue;
+    }
+    rows.push({ ...base, text: blockText(block.text ?? block.content, textLimit) });
+  }
+  return rows;
 }
 
 /**
  * 折叠后的账本记录（`foldLedgerRecords` 的输出，轮载体带 `.messages`）→ 上游 `tail.js` 同形行。
  *
- * 投影口径逐字对齐上游 `projectTailRows`：
- * · 非 message 轮行（无 messages / 无 tool_use）⇒ `{round, kind:'round', role:undefined, text}`（content 空串）；
- * · message 轮逐条消息：含 `tool_use` 块 ⇒ 每个一块 `{round, kind:'tool', tool, argsDigest}`；
- *   否则 ⇒ `{round, kind:'message', role, text}`，`text` 再按 \n 切成多行。
- * 切尾窗口先折再切：先对本函数入参（已折叠）投影成逻辑消息流，再取尾部 `limit` 行，超限夹住不报错。
+ * 投影口径逐字对齐上游 `tail.js`（`foldLedgerMessages` → `projectMessage` → `bound`/`digestArgs`/`blockText`）：
+ * 每条消息的每个 content block 出一行；`kind` 用块自身类型；`tool_use` 行带 `tool`+`argsDigest`+`text`；
+ * `tool_result` 行带 `text`；`round` 只在安全整数时出现。切尾窗口先折再切：先对（已折叠）记录投影成行，
+ * 再取最后 `limit` 行并重排 `seq = 1..N`。
  */
 export function projectTailRows(foldedRecords = [], { limit = TAIL_LIMIT_DEFAULT, textLimit = TAIL_TEXT_DEFAULT } = {}) {
-  const rows = [];
+  const projected = [];
   for (const record of foldedRecords) {
     if (record == null) continue;
-    const round = record.round;
-    const messages = Array.isArray(record.messages) ? record.messages : null;
-    if (messages === null) {
-      // 非折叠正文的轮行（例如纯 tool_use 载体或旧行）：content 缺省空串（0.18 后轮行不再携 content）。
-      const content = typeof record.content === 'string' ? record.content : '';
-      for (const line of splitLines(content)) rows.push({ round, kind: 'round', text: line });
-      continue;
-    }
+    const round = Number.isSafeInteger(record.round) ? record.round : undefined;
+    const messages = Array.isArray(record.messages) ? record.messages : [];
     for (const message of messages) {
       if (message == null) continue;
-      const blocks = Array.isArray(message.content) ? message.content : null;
-      const toolUse = blocks?.filter((b) => b && b.type === 'tool_use') ?? [];
-      if (toolUse.length > 0) {
-        for (const b of toolUse) rows.push({ round, kind: 'tool', tool: b.name, argsDigest: digestArgs(b.args) });
-        // tool_use 行不再输出这条消息的 text（与上游同：工具调用行与正文行是分开的）。
-        continue;
+      for (const row of projectTailMessage(message, round, textLimit)) {
+        projected.push(round === undefined ? row : { round, ...row });
       }
-      const text = typeof message.text === 'string' ? message.text
-        : (blocks ? blocks.filter((b) => b && b.type === 'text').map((b) => b.text).join('') : '');
-      for (const line of splitLines(text)) rows.push({ round, kind: 'message', role: message.role, text: line });
     }
   }
-  // 截每行 text 到 textLimit，并夹 limit 尾窗口（先折再切：投影已完成，这里切最后 limit 行）。
-  const clipped = rows.map((r) => (r.text != null && r.text.length > textLimit
-    ? { ...r, text: r.text.slice(0, textLimit) }
-    : r));
-  const truncated = clipped.length > limit;
-  const tail = truncated ? clipped.slice(clipped.length - limit) : clipped;
-  // 给行补 1..N 的 seq（与上游 tail 的行序号口径一致：投影后重排，非 DB 原始 seq）。
-  return { rows: tail.map((r, i) => ({ seq: i + 1, ...r })), truncated };
+  const truncated = projected.length > limit;
+  const kept = truncated ? projected.slice(projected.length - limit) : projected;
+  return {
+    rows: kept.map((row, index) => ({
+      seq: index + 1,
+      ...(row.round === undefined ? {} : { round: row.round }),
+      kind: row.kind,
+      ...(row.role === undefined ? {} : { role: row.role }),
+      ...(row.tool === undefined ? {} : { tool: row.tool }),
+      ...(row.argsDigest === undefined ? {} : { argsDigest: row.argsDigest }),
+      text: row.text,
+    })),
+    truncated,
+  };
 }
 
 // ── DB 作用域取数 ───────────────────────────────────────────────────────────────
@@ -212,10 +272,18 @@ const SINGLE_CHILD_SQL = `
    ORDER BY r.queued_at DESC
    LIMIT 1`;
 
+// 行数上限窗口（#1304 T11a 评审 P2-7）：长子账本可能上千行，全量读会拖过 worker 的 15s ipcRequest 超时。
+// 取最新 `TAIL_LEDGER_WINDOW + 1` 行（多取一行判 hasMore），再按正序返回给折叠/投影。
+export const TAIL_LEDGER_WINDOW = 2000;
 const TAIL_LEDGER_SQL = `
   SELECT round, record
-    FROM transcript_rounds
-   WHERE transcript_key = $1
+    FROM (
+      SELECT round, record, append_seq
+        FROM transcript_rounds
+       WHERE transcript_key = $1
+       ORDER BY round DESC, append_seq DESC
+       LIMIT ${TAIL_LEDGER_WINDOW + 1}
+    ) w
    ORDER BY round ASC, append_seq ASC`;
 
 const CANCEL_UPDATE_SQL = `
@@ -305,14 +373,20 @@ export async function controlSubagent(pool, {
   }
 }
 
-/** 取一个子会话的终稿原文（活跃/无终稿 ⇒ null）。异常按「取不到终稿」处理，不让整个动作挂掉。 */
-async function safeResultText(fetchResultText, pool, child) {
+/**
+ * 取一个子会话的终稿原文（活跃/无终稿 ⇒ null）。
+ * `swallowErrors` 缺省 true（`list`/`status` 读不到正文只降级为缺字段，不让整个动作挂掉）；
+ * `result` 传 false —— 终稿就是答案本身，DB 读失败必须冒成错误（worker 归一 `control_failed`），
+ * 不许让父模型看到 `{ok:true,state:'completed'}` 却以为「子什么都没产出」。
+ */
+async function safeResultText(fetchResultText, pool, child, { swallowErrors = true } = {}) {
   if (!child || ACTIVE_STATUSES.has(child.status)) return null;
   try {
     const got = await fetchResultText(pool, { runId: child.runId, sessionId: child.childSessionId });
     return typeof got?.text === 'string' ? got.text : null;
-  } catch {
-    return null;
+  } catch (err) {
+    if (swallowErrors) return null;
+    throw err;
   }
 }
 
@@ -359,9 +433,10 @@ async function doResult(pool, { parentSessionId, childSessionId, childRunId, fet
     runId: childRunId,
     state,
     endedAt: toMs(child.endedAt ?? child.startedAt ?? child.queuedAt),
-    termination: child.termination,
   };
-  const raw = await safeResultText(fetchResultText, pool, child);
+  const termReason = reasonOf(child.termination);
+  if (termReason !== undefined) out.termination = termReason;
+  const raw = await safeResultText(fetchResultText, pool, child, { swallowErrors: false });
   if (typeof raw === 'string') {
     const { text, truncated } = clip(raw, RESULT_TEXT_LIMIT);
     out.text = text;
@@ -382,14 +457,17 @@ async function doTail(pool, { parentSessionId, childSessionId, childRunId, limit
   const lim = clampInt(limit, TAIL_LIMIT_DEFAULT, 1, TAIL_LIMIT_MAX);
   const textLimit = TAIL_TEXT_DEFAULT; // 上游无对外 textLimit 入参，固定用缺省 300。
   const res = await pool.query(TAIL_LEDGER_SQL, [childSessionId]);
-  const ledgerRows = res.rows ?? [];
-  if (ledgerRows.length === 0) {
+  const allRows = res.rows ?? [];
+  if (allRows.length === 0) {
     return { ok: false, reason: 'no_transcript', runId: childRunId, state, updatedAt };
   }
+  // 窗口多取了 1 行 ⇒ 超出窗口说明还有更早的账本行（truncated 为真）。
+  const ledgerHasMore = allRows.length > TAIL_LEDGER_WINDOW;
+  const ledgerRows = ledgerHasMore ? allRows.slice(allRows.length - TAIL_LEDGER_WINDOW) : allRows;
   const rawRecords = ledgerRows.map((r) => r.record);
   const folded = foldLedgerRecords(rawRecords, { keyOf: (rec) => rec?.dedupKey ?? rec?.roundKey ?? rec?.round });
   const { rows, truncated } = projectTailRows(folded, { limit: lim, textLimit });
-  return { ok: true, runId: childRunId, state, updatedAt, rows, truncated, readAt: Date.now() };
+  return { ok: true, runId: childRunId, state, updatedAt, rows, truncated: truncated || ledgerHasMore, readAt: Date.now() };
 }
 
 async function doCancel(pool, { parentSessionId, childSessionId, childRunId }) {
@@ -402,8 +480,12 @@ async function doCancel(pool, { parentSessionId, childSessionId, childRunId }) {
   return { ok: true, runId: childRunId, aborted: true };
 }
 
-/** 把入参夹进 [min,max] 整数区间；非有限值用 `fallback`（再夹区间）。 */
+/**
+ * 对齐上游 `tail.js#clampLimit`：只有有限数字才取整；`!Number.isInteger(n) || n < 1`（含 0 / 负数 / 非数字）
+ * 一律回落 `fallback`；再夹上限。
+ */
 function clampInt(value, fallback, min, max) {
-  const n = Number.isFinite(value) ? Math.trunc(value) : fallback;
-  return Math.min(max, Math.max(min, n));
+  const numeric = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : NaN;
+  if (!Number.isInteger(numeric) || numeric < 1) return fallback;
+  return Math.min(max, Math.max(min, numeric));
 }

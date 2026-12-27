@@ -1,7 +1,7 @@
 // runner/lib/ipc.js 纯函数单测（零依赖，不碰 docker）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeRoundRecord, createReqIdGenerator, sendIpc } from '../lib/ipc.js';
+import { normalizeRoundRecord, createReqIdGenerator, sendIpc, MSG } from '../lib/ipc.js';
 
 test('normalizeRoundRecord：常规轮（roundKey+dedupKey）保留字段并注入 round', () => {
   const record = {
@@ -68,4 +68,11 @@ test('sendIpc：channel 已连接但 send 抛错 → 失败并留真实原因', 
 test('sendIpc：connected=false → 失败（channel closed）', () => {
   const proc = { connected: false, send() { return true; } };
   assert.equal(sendIpc(proc, {}), false);
+});
+
+test('#1304 T11a：控制面 IPC 名逐字钉住（与 SUBAGENT_CANCEL_* 同族、不撞名）', () => {
+  assert.equal(MSG.SUBAGENT_CONTROL_REQUEST, 'subagent_control_request');
+  assert.equal(MSG.SUBAGENT_CONTROL_RESPONSE, 'subagent_control_response');
+  const all = Object.values(MSG);
+  assert.equal(new Set(all).size, all.length, 'MSG 值无重复');
 });

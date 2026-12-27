@@ -6568,11 +6568,13 @@ RETURNING version, received_at
   - `list`：`{ok:true, records:[RosterRecord…], corrupt:[], interrupted:[], foreignOwned:[], unverified:[]}`（按 createdAt 升序；空 = `[]`；
     DB 版没有文件读侧才有的四个桶 ⇒ 恒空）。`RosterRecord` 的 `state` 封闭 5 值：`queued/running/completed/aborted/failed`（不发明新的）。
   - `status`：`{ok:true, record}` 或 `{ok:false, reason:'not_found', runId}`。
-  - `result`：活跃 ⇒ `{ok:false, reason:'still_running', runId, state}`；终态 ⇒ `{ok:true, runId, state, endedAt, termination}` + 有值才带
+  - `result`：活跃 ⇒ `{ok:false, reason:'still_running', runId, state}`；终态 ⇒ `{ok:true, runId, state, endedAt, termination}`（`termination` 是 reason 字符串，与上游名册同形；无值不写键），另按有值才带 `text`/`truncated`/`error`（`text` 截 4000、`error` 截 1000；读 `text` 的 DB 失败冒成 `control_failed`，绝不降级成空成功）；不存在 ⇒ `{ok:false, reason:'not_found', runId}`。
     `text`/`truncated`/`error`（无则不写键；`text` 截 4000、`error` 截 1000）；不存在 ⇒ `{ok:false, reason:'not_found', runId}`。
-  - `tail`：`{ok:true, runId, state, updatedAt, rows:[{seq, round?, kind, role?, tool?, argsDigest?, text}], truncated, readAt}`
+  - `tail`：`{ok:true, runId, state, updatedAt, rows:[{seq, round?, kind, role?, tool?, argsDigest?, text}], truncated, readAt}` —— 行形状与上游 `tail.js` 逐字一致（`kind` = 块自身类型 `text`/`tool_use`/`tool_result`/…，一块一行；`tool_use` 行带 `tool` + 取自 `block.input` 的 `argsDigest` + `text = argsDigest`；`tool_result` 行带摊平的 `content` 文本；limit 缺省 8 / 上限 20，非数字或 `< 1` 回落 8；每行 text 按 `bound` 截 300 且超长末位补 `…`；子账本先按引擎同口径折叠再切尾；账本读取有最新 2000 行窗口上限，命中窗口也置 `truncated`；无账本 ⇒ `{ok:false, reason:'no_transcript', runId, state, updatedAt}`）。
     （limit 缺省 8 / 上限 20、每行 text 截 300，超限夹住不报错；行 = 子账本按与引擎同口径折叠后的投影；无账本 ⇒ `{ok:false, reason:'no_transcript', runId, state, updatedAt}`）。
   - `cancel`：仅当子属本父会话且 `runs.status IN (queued, running, cancelling)` ⇒ `{ok:true, runId, aborted:true}`；已是终态/不存在 ⇒
+- **cancel 时延 / 旧路径**：`cancel` 只置 `cancelling` + `cancel_requested_at`，停止在下一次 agentd 心跳生效（缺省约 15s），立刻 `result` 仍答 `still_running`；T9 的 `submitCancelRequest` / `subagentCancelRequest` IPC 路径在 delegate 工具上已不可达。
+- **#1288 之前的子**：没有 `chat_sessions` 行（`kind='subagent'`）⇒ DB 控制面答 `not_found`/空（已知的混合版本缺口）。
     `{ok:false, reason:'not_running'|'not_found', runId}`。**不直接写 finished**：置 `cancelling` + `cancel_requested_at`，停止由 agentd 心跳收敛。
 - 业务级 `not_found`/`not_running`/`still_running`/`invalid_input`/`unknown_action` 都是「答案」而非错误 ⇒ **200** + `{ok:false, …}`（工具不抛异常）。
 

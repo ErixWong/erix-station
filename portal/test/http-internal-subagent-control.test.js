@@ -82,7 +82,7 @@ const post = (base, body, opts = {}) => {
   });
 };
 
-test('POST 通：list 返回逐字对齐上游的形状（records + 五个空桶），业务级 {ok:false} 也是 200', async () => {
+test('POST 通：list 返回逐字对齐上游的形状（records + 四个空桶），业务级 {ok:false} 也是 200', async () => {
   await withServer({ listRows: [runningChild] }, async ({ base, token }) => {
     const res = await post(base, { parent_run_id: PARENT_RUN, action: 'list' }, { token });
     assert.equal(res.status, 200);

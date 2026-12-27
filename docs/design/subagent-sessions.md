@@ -548,6 +548,8 @@ The chain: the host intercepts non-`run` actions in the `execute` wrapper of `ru
 - The child's `parent_session_id` and `kind='subagent'` are written at derivation time (§4); this only reads them.
 - `state` is a closed 5-value mapping (`queued/running/completed/aborted/failed`); no invented `timeout`/`interrupted` (same source as the §13 termination codes).
 - `cancel` is the only write among the five: `UPDATE runs SET status='cancelling', cancel_requested_at=COALESCE(...,now()) WHERE id=$1 AND status IN (queued,running,cancelling)` — **it never writes `finished` directly**; the stop still converges via agentd heartbeat (§12).
+  Since the stop converges through the heartbeat, `cancel` takes effect on the next heartbeat (default ~15s) — an immediate `result` still answers `still_running`. The T9 `submitCancelRequest` / agentd `subagentCancelRequest` path is no longer reached from the delegate tool (kept only as the un-wired fallback).
+- Children born before #1288 have no `chat_sessions` row (`kind='subagent'`), so the DB control plane reports `not_found`/empty for them — a known mixed-version gap (the old file read could still see them).
 - `tail`'s `rows` are the child's ledger (`transcript_rounds`) projected through the **same fold** the engine uses, sharing the fold core with the portal side.
 - Business-level `{ok:false, reason:'not_found'|'not_running'|'still_running'|'invalid_input'|'unknown_action'}` are answers, not errors — HTTP stays 200 (the tool never throws).
 
@@ -557,7 +559,7 @@ The contract surface is `docs/api/portal.md` §9.12c / `docs/api/portal.zh.md` �
 | --- | --- |
 | `state` full enumeration: active splits `queued`/`running` by `startedAt`, `cancelling` counts as active, `aborted` regardless of status, `finished` + station-normal ⇒ `completed`, otherwise ⇒ `failed` | `portal/test/subagent-control.test.js` |
 | `resultText` clipped to 4000 (with `resultTruncated:true`), `errorMessage` to 1000, active child writes no `resultText` | same |
-| list scoped by `parent_session_id=$1`, ascending by createdAt, the five file-only buckets always empty | same |
+| list scoped by `parent_session_id=$1`, ascending by createdAt, the four file-only buckets always empty | same |
 | `tail` limit default 8 / max 20 / non-finite clamps to 8, each row text clipped to 300, tail projection with seq, no ledger ⇒ `no_transcript` without a `transcriptPath` | same |
 | `cancel` sets only `cancelling`+`cancel_requested_at`, guarded on active statuses, never writes `finished`, already-terminal / 0-row race ⇒ `not_running` | same |
 | parent claim: `X-Claim-Token` mismatch / expired lease / missing parent row ⇒ 409 `lease_lost`; container mismatch ⇒ 409; user mismatch ⇒ 403 | same + `portal/test/http-internal-subagent-control.test.js` |
@@ -565,4 +567,4 @@ The contract surface is `docs/api/portal.md` §9.12c / `docs/api/portal.zh.md` �
 | Every `alias.column` in the SQL points at a column that really exists in `docs/data/schema.sql` (positive + reverse self-proof) | `portal/test/subagent-control.test.js` |
 | With `submitControlRequest` wired: five actions go through the control plane and pass results through, `cancel` bypasses the cancel hook, `run` still goes upstream + forced background, no hook falls back upstream, throw normalizes to `control_failed`, `{ok:false,reason}` passes through, no input mutation | `runner/test/delegation.test.js` `T11a*` |
 | agentd `subagentControlRequest` POSTs `/subagent-control` with `parent_run_id`=parent runId + parent claim_token, omits absent fields, `action` missing ⇒ `invalid_message` with no request, portal error ⇒ `ok:false`, `onWorkerMessage` dispatch drives a real message | `runner/test/agentd-subagent-session.test.js` `C1`–`C4` |
-| IPC names + worker wiring (`subagent_control_request`/`response`, `submitControlRequest` → `ipcRequest`) | `runner/test/ipc-protocol.test.js`, `runner/test/delegation.test.js` `T11a-WIRING` |
+| IPC names + worker wiring (`subagent_control_request`/`response`, `submitControlRequest` → `ipcRequest`) | `runner/test/ipc.test.js`, `runner/test/delegation.test.js` `T11a-WIRING` |

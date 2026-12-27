@@ -438,6 +438,8 @@ runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`s
 - 子会话的 `parent_session_id` 与 `kind='subagent'` 在派生时（§4）已落库，这里只是读。
 - `state` 是封闭 5 值映射（`queued/running/completed/aborted/failed`），不发明 `timeout`/`interrupted`（§13 终止码同源）。
 - `cancel` 是五个动作里唯一的写：`UPDATE runs SET status='cancelling', cancel_requested_at=COALESCE(...,now()) WHERE id=$1 AND status IN (queued,running,cancelling)`——**不直接写 finished**，停止仍由 agentd 心跳收敛（§12）。
+  因为停止靠心跳收敛，`cancel` 要到下一次心跳才生效（缺省约 15s）——立刻 `result` 仍会答 `still_running`。T9 的 `submitCancelRequest` / agentd `subagentCancelRequest` 这条旧路径在 delegate 工具上已不可达（只保留作未接线回落）。
+- #1288 之前出生的子没有 `chat_sessions` 行（`kind='subagent'`），DB 控制面对它们答 `not_found`/空——已知的混合版本缺口（旧文件读侧还能看到）。
 - `tail` 的 `rows` 是把子的账本（`transcript_rounds`）按与引擎**同一折叠口径**投影出来的，与 portal 侧账本共用折叠核。
 - 业务级 `{ok:false, reason:'not_found'|'not_running'|'still_running'|'invalid_input'|'unknown_action'}` 都是答案不是错误，HTTP 仍 200（工具不抛异常）。
 
@@ -447,7 +449,7 @@ runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`s
 | --- | --- |
 | `state` 全枚举：活跃按 `startedAt` 分 `queued`/`running`、`cancelling` 算活跃、`aborted` 不论 status、`finished`+站内正常收尾 ⇒ `completed`、其余 ⇒ `failed` | `portal/test/subagent-control.test.js` |
 | `resultText` 截 4000（带 `resultTruncated:true`）、`errorMessage` 截 1000、活跃子不写 `resultText` | 同上 |
-| list 作用域按 `parent_session_id=$1`、按 createdAt 升序、五个文件专属桶恒空 | 同上 |
+| list 作用域按 `parent_session_id=$1`、按 createdAt 升序、四个文件专属桶恒空 | 同上 |
 | `tail` limit 缺省 8 / 上限 20 / 非有限夹 8、每行 text 截 300、投影切尾带 seq、无账本 ⇒ `no_transcript` 且不塞 `transcriptPath` | 同上 |
 | `cancel` 只置 `cancelling`+`cancel_requested_at`、带活跃态守卫、绝不直写 finished、已终态/竞争 0 行 ⇒ `not_running` | 同上 |
 | 父认领：`X-Claim-Token` 不符 / 租约过期 / 父行缺失 ⇒ 409 `lease_lost`；容器不符 ⇒ 409；用户不符 ⇒ 403 | 同上 + `portal/test/http-internal-subagent-control.test.js` |
@@ -455,4 +457,4 @@ runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`s
 | SQL 里每个 `别名.列` 都指向 `docs/data/schema.sql` 真存在的列（正向 + 反向自证） | `portal/test/subagent-control.test.js` |
 | 接了 `submitControlRequest` ⇒ 五个 action 走控制面且结果透传、`cancel` 不走取消口子、`run` 仍走上游强制后台、无口子回落上游、抛错归一 `control_failed`、`{ok:false,reason}` 原样透传、不 mutate input | `runner/test/delegation.test.js` `T11a*` |
 | agentd `subagentControlRequest` POST `/subagent-control` 带 `parent_run_id`=父 runId + 父 claim_token、不给字段不写键、`action` 缺失 `invalid_message` 不发请求、portal 报错回 `ok:false`、`onWorkerMessage` 分发真消息驱动 | `runner/test/agentd-subagent-session.test.js` `C1`–`C4` |
-| IPC 名与 worker 接线（`subagent_control_request`/`response`、`submitControlRequest` 落 `ipcRequest`） | `runner/test/ipc-protocol.test.js`、`runner/test/delegation.test.js` `T11a-WIRING` |
+| IPC 名与 worker 接线（`subagent_control_request`/`response`、`submitControlRequest` 落 `ipcRequest`） | `runner/test/ipc.test.js`、`runner/test/delegation.test.js` `T11a-WIRING` |
