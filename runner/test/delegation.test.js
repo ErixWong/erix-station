@@ -59,6 +59,8 @@ function mk(overrides = {}) {
     submitRunRequest,
     // issue #1303 T9：可选注入取消口子（不传 ⇒ 不接线，库对外来 runId 仍答 not_owned）。
     ...(overrides.submitCancelRequest ? { submitCancelRequest: overrides.submitCancelRequest } : {}),
+    // issue #1304 M3 T11a：可选注入控制面口子（不传 ⇒ 非-run 的五个 action 回落上游 executeTool）。
+    ...(overrides.submitControlRequest ? { submitControlRequest: overrides.submitControlRequest } : {}),
     clock: overrides.clock ?? (() => Date.now()),
     logger: (lvl, msg, fields) => logs.push({ lvl, msg, ...fields }),
   });
@@ -473,6 +475,78 @@ test('T9-CANCEL 不在 owned 的 runId 的 cancel ⇒ 转交 submitCancelRequest
 test('T9-WIRING worker.js：submitRunRequest 带 background/max_concurrent、submitCancelRequest 落 ipcRequest', () => {
   assert.match(WORKER_SRC, /submitRunRequest:[\s\S]*background[\s\S]*max_concurrent/, 'worker 把 background + max_concurrent 发给 agentd');
   assert.match(WORKER_SRC, /submitCancelRequest:[\s\S]*ipcRequest\(\s*MSG\.SUBAGENT_CANCEL_REQUEST/, 'worker 取消口子落到 ipcRequest(SUBAGENT_CANCEL_REQUEST)');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1304 M3 T11a：接了 submitControlRequest ⇒ 非-run 的五个 action 走 DB、不碰上游名册；run 仍走上游。
+// ---------------------------------------------------------------------------
+test('T11a 接了口子：list/status/result/tail/cancel 全部转交 submitControlRequest，结果直接透传', async () => {
+  const ctrlCalls = [];
+  const marker = { ok: true, sentinel: 'FROM-DB' };
+  const { del } = mk({ submitControlRequest: async (req) => { ctrlCalls.push(req); return marker; } });
+  const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
+  for (const action of ['list', 'status', 'result', 'tail', 'cancel']) {
+    const out = await del.execute({ action, runId: `sub-${action}`, limit: 5 }, ctx);
+    assert.deepEqual(out, marker, `${action} 直接返回 submitControlRequest 的结果（不重新包）`);
+    assert.equal(ctrlCalls.at(-1).action, action);
+    assert.equal(ctrlCalls.at(-1).childRunId, `sub-${action}`, 'input.runId 透传为 childRunId');
+    assert.equal(ctrlCalls.at(-1).limit, 5, 'input.limit 透传');
+  }
+});
+test('T11a cancel 接了口子 ⇒ 走控制面、不走 submitCancelRequest（不碰上游名册取消）', async () => {
+  let cancelCalled = 0; let ctrlCalled = 0;
+  const { del } = mk({
+    submitCancelRequest: async () => { cancelCalled += 1; return { ok: true, aborted: true }; },
+    submitControlRequest: async () => { ctrlCalled += 1; return { ok: true, runId: 'sub-x', aborted: true }; },
+  });
+  const out = await del.execute({ action: 'cancel', runId: 'sub-x' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(ctrlCalled, 1); assert.equal(cancelCalled, 0, '接了控制面口子时 cancel 不走取消口子');
+  assert.equal(out.aborted, true);
+});
+test('T11a list 不传 childRunId（上游 requireChildRunId 不适用 list）：childRunId=undefined 透传', async () => {
+  const seen = [];
+  const { del } = mk({ submitControlRequest: async (req) => { seen.push(req); return { ok: true, records: [] }; } });
+  await del.execute({ action: 'list' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(seen[0].action, 'list');
+  assert.equal(seen[0].childRunId, undefined, 'list 无 runId ⇒ childRunId undefined');
+  assert.ok(!('limit' in seen[0]), 'input 无 limit ⇒ 不塞 limit 键');
+});
+test('T11a run 仍走上游 executeTool（强制 background），不碰 submitControlRequest', async () => {
+  let ctrlCalled = 0;
+  const { del, calls } = mk({ submitControlRequest: async () => { ctrlCalled += 1; return {}; } });
+  const out = await del.execute({ action: 'run', task: '干活', cwd: os.tmpdir() }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(ctrlCalled, 0, 'run 不走控制面');
+  assert.equal(out.detached, true, 'run 仍被强制 detached（走 submitRunRequest）');
+  assert.equal(calls[0].background, true);
+});
+test('T11a 无 submitControlRequest ⇒ 非-run 回落上游 executeTool（现有行为不变）', async () => {
+  // 空名册目录的上游 list ⇒ {ok:true, records:[]}；证明没口子时不报错、走引擎读侧。
+  const { del } = mk();
+  const out = await del.execute({ action: 'list' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(out.ok, true); assert.ok(Array.isArray(out.records), '回落到上游名册读（空 ⇒ []）');
+});
+test('T11a submitControlRequest 抛错 ⇒ 归一 control_failed，不向上抛异常', async () => {
+  const { del } = mk({ submitControlRequest: async () => { throw new Error('portal down'); } });
+  const out = await del.execute({ action: 'status', runId: 'sub-z' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(out.ok, false); assert.equal(out.reason, 'control_failed'); assert.match(out.error, /portal down/);
+});
+test('T11a 控制面返回 {ok:false,error}（无 reason）⇒ 归一 control_failed；返回 {ok:false,reason:not_found} ⇒ 原样透传', async () => {
+  const errDel = mk({ submitControlRequest: async () => ({ ok: false, error: { message: 'boom', code: 'x' } }) }).del;
+  const e = await errDel.execute({ action: 'result', runId: 'sub-e' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(e.reason, 'control_failed'); assert.match(e.error, /boom/);
+  const nfDel = mk({ submitControlRequest: async () => ({ ok: false, reason: 'not_found', runId: 'sub-n' }) }).del;
+  const n = await nfDel.execute({ action: 'result', runId: 'sub-n' }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.deepEqual(n, { ok: false, reason: 'not_found', runId: 'sub-n' }, 'not_found 是答案，原样透传不包 control_failed');
+});
+test('T11a 控制面路径不 mutate 调用方 input', async () => {
+  const { del } = mk({ submitControlRequest: async () => ({ ok: true }) });
+  const input = Object.freeze({ action: 'tail', runId: 'sub-t', limit: 3 });
+  await del.execute(input, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.deepEqual(Object.keys(input).sort(), ['action', 'limit', 'runId'], 'input 一字未动（冻结也不报错）');
+});
+test('T11a-WIRING worker.js：submitControlRequest 落 ipcRequest(SUBAGENT_CONTROL_REQUEST)，并解析 SUBAGENT_CONTROL_RESPONSE', () => {
+  assert.match(WORKER_SRC, /submitControlRequest:[\s\S]*ipcRequest\(\s*MSG\.SUBAGENT_CONTROL_REQUEST/, 'worker 控制面口子落到 ipcRequest(SUBAGENT_CONTROL_REQUEST)');
+  assert.match(WORKER_SRC, /case MSG\.SUBAGENT_CONTROL_RESPONSE/, 'worker 顶层分发解析 SUBAGENT_CONTROL_RESPONSE');
 });
 
 // ---------------------------------------------------------------------------
