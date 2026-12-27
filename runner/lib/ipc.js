@@ -28,6 +28,14 @@ export const MSG = {
    * `{ child_run_id }` ⇒ `SUBAGENT_CANCEL_RESPONSE`（请求/响应式，走 `ipcRequest` 的 req_id 通道）。
    */
   SUBAGENT_CANCEL_REQUEST: 'subagent_cancel_request',
+  /**
+   * issue #1304 M3 T11a：worker → agentd，delegate **控制面**（list / status / result / tail / cancel）
+   * 读侧改读 DB。上游 `createDelegateTool` 没有可注入的名册读口（`rosterDir` 读死在库里），故宿主在
+   * `createStationDelegation.execute` 包装里拦截非 `run` 的 action，走这条 IPC → agentd → portal 新端点
+   * `POST /api/internal/subagent-control`（答案来自 DB；删名册文件后仍正确）。`action==='run'` 不走这里。
+   * 形状 `{ action, child_run_id?, limit? }` ⇒ `SUBAGENT_CONTROL_RESPONSE`（请求/响应式，走 `ipcRequest` 的 req_id 通道）。
+   */
+  SUBAGENT_CONTROL_REQUEST: 'subagent_control_request',
   APPROVAL_REQUEST: 'approval_request',
   RUN_FINISHED: 'run_finished',
   LOG: 'log',
@@ -59,6 +67,8 @@ export const MSG = {
   SUBAGENT_RUN_RESPONSE: 'subagent_run_response',
   /** issue #1303 T9：`SUBAGENT_CANCEL_REQUEST` 的回包（同 req_id）。`{ok:true, aborted:true}` 或 `{ok:false, reason}`。 */
   SUBAGENT_CANCEL_RESPONSE: 'subagent_cancel_response',
+  /** issue #1304 M3 T11a：`SUBAGENT_CONTROL_REQUEST` 的回包（同 req_id）。成功 `{ok:true, result}`（result = 控制面结果对象），失败 `{ok:false, error:{code,message,retryable}}`。 */
+  SUBAGENT_CONTROL_RESPONSE: 'subagent_control_response',
   /**
    * issue #1303（评审 #1322）：agentd → worker，通知某个 **detached 子已终态**（agentd 已写名册/还租约）。
    * worker 收到后从 `detachedLive` 存活集删除（isRunAlive 随之变 false），避免父进程还活着时陈旧项长期保活。

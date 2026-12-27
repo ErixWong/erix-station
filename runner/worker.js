@@ -278,6 +278,15 @@ process.on('message', (msg) => {
       }
       break;
     }
+    case MSG.SUBAGENT_CONTROL_RESPONSE: {
+      // issue #1304 M3 T11a：控制面回包——**整条消息** resolve（同 SUBAGENT_CANCEL_RESPONSE：调用方需要 ok/result/error）。
+      const p = pendingStore.get(msg.req_id);
+      if (p) {
+        pendingStore.delete(msg.req_id);
+        p.resolve(msg);
+      }
+      break;
+    }
     case MSG.SUBAGENT_LIVE_CHILDREN:
       // issue #1303（评审 #1322 P1-3）：启动播种该父名下仍在跑的 detached 子 ⇒ 同步入 isRunAlive 存活集，
       // 确保新 worker 首个 reconcile 前已在集（否则被保留、仍在跑的子会被误判 interrupted）。sink 未就绪先缓存。
@@ -1431,6 +1440,17 @@ async function startRun(msg) {
         ).then((msg) => {
           if (msg?.ok === true) return { ok: true, ...(msg.aborted === true ? { aborted: true } : {}) };
           throw new Error(`cancel child rejected: ${msg?.reason ?? msg?.error?.code ?? 'unknown'}`);
+        }),
+        // issue #1304 M3 T11a：delegate 控制面（list/status/result/tail/cancel）转交 agentd → portal 读 DB。
+        // 整条回包 resolve：`{ok:true,result}` ⇒ 返回 `result`（已是逐字对齐上游形状的控制面结果）；
+        // `{ok:false,error}` / IPC 抛错 ⇒ 抛错（`createStationDelegation.execute` 归一成工具错误，不向上抛）。
+        submitControlRequest: ({ action, childRunId, limit }) => ipcRequest(
+          MSG.SUBAGENT_CONTROL_REQUEST,
+          { run_id: runId, action, ...(childRunId !== undefined ? { child_run_id: childRunId } : {}), ...(limit !== undefined ? { limit } : {}) },
+          { timeoutMs: 15_000 },
+        ).then((msg) => {
+          if (msg?.ok === true) return msg.result;
+          throw Object.assign(new Error(`control request rejected: ${msg?.error?.code ?? 'unknown'}`), { controlError: msg?.error });
         }),
         logger: (level, logMsg, fields = {}) => sendIpc(process, {
           type: MSG.LOG, run_id: runId, level,

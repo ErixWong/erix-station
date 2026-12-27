@@ -52,6 +52,12 @@ const USAGE_FIELDS = Object.freeze(['input_tokens', 'output_tokens', 'cacheRead'
  */
 export const STATION_OK_BUT_ENGINE_FAILED = Object.freeze(['no_tool', 'continuation_exhausted']);
 
+/**
+ * issue #1304 M3 T11a：`execute` 包装要拦截、改走 DB 的控制面 action（`run` 不在内——仍走上游 executeTool）。
+ * 与上游 `DELEGATE_ACTIONS` 里的非-`run` 子集逐字一致（portal `subagent-control.js` 的 `CONTROL_ACTIONS` 同源）。
+ */
+export const STATION_CONTROL_ACTIONS = new Set(['list', 'status', 'result', 'tail', 'cancel']);
+
 /** 本站的归一表（从上面那张派生，不要手写两份）：原始 reason → 交给库的 reason。 */
 export const DELEGATE_REASON_NORMALIZATIONS = Object.freeze(
   Object.fromEntries(STATION_OK_BUT_ENGINE_FAILED.map((reason) => [reason, 'end_turn'])),
@@ -245,6 +251,10 @@ export function createStationDelegation(o = {}) {
     // issue #1303 T9：取消一个不在本进程 owned 的（脱离式）后台子的宿主口子（worker 侧接 IPC）。
     // 不传 ⇒ `cancelChild` 不接线 ⇒ 库对外来 runId 仍答 `not_owned`（与旧行为逐字一致）。
     submitCancelRequest,
+    // issue #1304 M3 T11a：delegate **控制面**（list/status/result/tail/cancel）读 DB 的宿主口子（worker 侧接 IPC）。
+    // 传了函数 ⇒ `execute` 包装拦截这五个 action、直接返回它的结果（不再进上游名册读）；
+    // 不传 ⇒ 回落上游 `tool.executeTool`（现有单测行为不变，向后兼容）。
+    submitControlRequest,
     clock = () => Date.now(),
   } = o;
 
@@ -259,8 +269,9 @@ export function createStationDelegation(o = {}) {
   }
 
   // §3 落盘布局（唯一真相，门户 P2 按同一布局读）：roster 按父 run 分片、leases 每 FDE 共享、
-  // transcripts 扁平按子 runId。名册/租约/账本路径逻辑保留——`delegate tail` 与读侧在 #1304/T11
-  // 改读 DB 之前仍靠这份镜像（由**子 worker** 写）。
+  // transcripts 扁平按子 runId。名册/租约/账本路径逻辑保留——但自 **#1304/T11a** 起它们**降为引擎的
+  // 写侧簿记**：`delegate` 的读侧（`list/status/result/tail/cancel`）已由 `execute` 包装改走 DB（`submitControlRequest`），
+  // 不再依赖这份镜像；引擎写 roster/lease 只为它自己的 reconcile/capacity。`transcriptsDir` 仍是子 worker 的引擎文件 store 落点。
   const rosterDir = path.join(delegationDir, 'roster', parentRunId);
   const leaseDir = path.join(delegationDir, 'leases');
   const transcriptsDir = path.join(delegationDir, 'transcripts');
@@ -472,9 +483,29 @@ export function createStationDelegation(o = {}) {
      * ⚠ **克隆后再改**：`input` 是调用方（引擎桥接层 / 单测）递进来的对象，直接 `input.background = true`
      *   是原地改别人的东西（引擎可能在重试时重用同一个 input， mutation 会让「模型说了什么」失真）。
      */
-    execute: (input, context) => {
+    execute: async (input, context) => {
       if (typeof input?.model === 'string' && input.model !== '') {
         return childOptionRejected('child_model_not_supported', `delegate 暂不支持指定子模型（收到 model=${JSON.stringify(input.model)}）`);
+      }
+      // issue #1304 M3 T11a：非 `run` 的五个控制面 action，接了 `submitControlRequest` ⇒ **走 DB**（拦截，不进上游名册读）。
+      // 引擎照旧写 roster/租约文件做自身簿记，但读侧真相 = DB。没接线（旧调用/单测）⇒ 回落上游 executeTool（行为不变）。
+      const action = input?.action;
+      if (action !== 'run' && STATION_CONTROL_ACTIONS.has(action) && typeof submitControlRequest === 'function') {
+        try {
+          const result = await submitControlRequest({
+            action,
+            childRunId: typeof input.runId === 'string' ? input.runId : undefined,
+            ...(Number.isFinite(input.limit) ? { limit: input.limit } : {}),
+          });
+          // 透传控制面结果（含 `{ok:false,reason:'not_found'/'still_running'/...}` 这种「正常答案」）。
+          // 只把“错误形态”（`{ok:false,error}` 且无 `reason`，即 IPC/portal 请求失败）归一成 `control_failed`，不谎报成功。
+          if (result && result.ok === false && result.error !== undefined && result.reason === undefined) {
+            return childOptionRejected('control_failed', result.error?.message ?? String(result.error));
+          }
+          return result ?? childOptionRejected('control_failed', 'control request returned no result');
+        } catch (err) {
+          return childOptionRejected('control_failed', String(err?.message ?? err));
+        }
       }
       // 只给 `run` 补 background：其余 action（status/result/list/cancel/tail）没有这个字段，不该被添脏。
       const effective = input?.action === 'run' ? { ...input, background: true } : input;

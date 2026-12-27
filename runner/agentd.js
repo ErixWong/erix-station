@@ -1129,6 +1129,41 @@ function subagentCancelRequest(ctx, msg) {
 }
 
 /**
+ * issue #1304 M3 T11a：`subagent_control_request` 总入口（父 worker 发来）。
+ *
+ * delegate 控制面（`list`/`status`/`result`/`tail`/`cancel`）的**读侧真相在 DB**，而 worker 不持
+ * per-container token / 父 `claimToken`（都在 agentd 手里）⇒ 由这里代发一条 portal 内部请求：
+ * `POST /api/internal/subagent-control`（`parent_run_id = ctx.runId`、`claim_token = ctx.claimToken`）。portal
+ * 按父会话作用域读子 run 并返回逐字对齐上游工具形状的结果。异步不阻塞消息循环（调用方 `.catch` 兵底）。
+ *
+ * 边界：`action` 非空字符串以外⇒回 `invalid_message`；portal 报错（包括 `lease_lost`/4xx/5xx）⇒ 回
+ * `{ok:false, error:{code,message,retryable}}`，worker 侧 `submitControlRequest` 把 `{ok:false}` 归一成工具错误。
+ * `ctx` 非父/已终态：本请求只在父 worker 活跳时发（它是从父 worker 的 `execute` 发出的），无需额外 ctx 闸；
+ * 真正的归属/作用域校验在 portal（按 `parent_session_id` + 认领）。
+ */
+async function subagentControlRequest(ctx, msg, deps = {}) {
+  const request = deps.request ?? internalRequest;
+  const reqId = msg.req_id;
+  const reply = (payload) => {
+    if (ctx.worker?.connected && reqId != null) {
+      sendIpc(ctx.worker, { type: MSG.SUBAGENT_CONTROL_RESPONSE, req_id: reqId, ...payload });
+    }
+  };
+  const action = typeof msg.action === 'string' ? msg.action : '';
+  if (action === '') return reply({ ok: false, error: { code: 'invalid_message', message: 'action 必填', retryable: false } });
+  const childRunId = typeof msg.child_run_id === 'string' && msg.child_run_id !== '' ? msg.child_run_id : undefined;
+  const limit = Number.isFinite(msg.limit) ? msg.limit : undefined;
+  const body = {
+    parent_run_id: ctx.runId,
+    action,
+    ...(childRunId !== undefined ? { child_run_id: childRunId } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  };
+  const r = await request('POST', '/subagent-control', { body, claimToken: ctx.claimToken });
+  return reply({ ok: true, result: r.data });
+}
+
+/**
  * `subagent_run_request` 总入口（父 worker 发来）。**失败就地回父**（深度/容量/越界/ticket 缺失/启动失败）；
  * 成功则**不回包**，子的终态在 `onWorkerFinished`（正常）/`cleanupRun`（崩溃/超时）里回。
  */
@@ -2341,6 +2376,16 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
       // issue #1303 T9：取消一个不在本进程 owned 的（脱离式）后台子（父可能已退出）。
       subagentCancelRequest(ctx, msg);
       break;
+    case MSG.SUBAGENT_CONTROL_REQUEST:
+      // issue #1304 M3 T11a：delegate 控制面读 DB——代父 worker 发一条 portal 内部请求（容器 token 在 agentd 手里）。
+      // handler 内部已回包（成功/失败都回）；这里的 `.catch` 只兵底未预期抛错（不让挂消息循环）。
+      subagentControlRequest(ctx, msg).catch((err) => sendIpc(ctx.worker, {
+        type: MSG.SUBAGENT_CONTROL_RESPONSE,
+        req_id: msg.req_id,
+        ok: false,
+        error: { code: err?.code ?? 'internal', message: String(err?.message ?? err), retryable: err instanceof InternalError ? err.retryable : false },
+      }));
+      break;
     case MSG.APPROVAL_REQUEST:
       // P1：approvals 路径留空（runner §10 端点 P2 接入）。
       sendIpc(ctx.worker, { type: MSG.APPROVAL_DECISION, req_id: msg.req_id, decision: 'denied', note: 'approvals not implemented (P1)' });
@@ -3225,6 +3270,8 @@ export {
   subagentRunRequest, requestSubagentTicket, startSubagentWorker, replyToParent, makeRunCtx as testMakeRunCtx,
   // issue #1303 T9：脱离式后台子的三个单测可见面（非对外契约）：立即 ack、终态写名册、跨进程取消。
   sendDetachedAck, reportDetachedChildTerminal, subagentCancelRequest,
+  // issue #1304 M3 T11a：delegate 控制面读 DB 的 agentd 转发入口（`deps.request` 可注入假 HTTP，同上口径）。
+  subagentControlRequest,
   // issue #1303（评审 #1322）：宿主权威终止归一（portal/roster/回父共用的单一真相）供单测直接驱动。
   hostAuthoritativeChildReason, subagentExitCode,
   // issue #1303（评审 #1322 四轮）：错误码→termination 唯一归一表（timeout 家族→引擎合法值 aborted）。
