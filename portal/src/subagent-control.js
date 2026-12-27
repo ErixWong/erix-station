@@ -44,7 +44,7 @@ const reasonOf = (termination) => {
 };
 
 /**
- * DB 行（`runs.status` + `runs.termination` + `runs.started_at`）→ 名册 `state`（封闭 5 值，不发明新的）。
+ * DB 行（经 `normalizeChildRow` 归一后的 camel 形状：`status` / `termination` / `startedAt`）→ 名册 `state`。
  *
  * · 活跃（queued / running / cancelling）⇒ `started_at` 有值 = `running`，否则 = `queued`；
  * · 终态且 `termination.reason === 'aborted'` ⇒ `aborted`（不论 status 是 finished 还是 failed：
@@ -57,7 +57,7 @@ const reasonOf = (termination) => {
  */
 export function stateFromDb(row = {}) {
   const status = row.status;
-  if (ACTIVE_STATUSES.has(status)) return row.started_at ? 'running' : 'queued';
+  if (ACTIVE_STATUSES.has(status)) return row.startedAt ? 'running' : 'queued';
   const reason = reasonOf(row.termination);
   if (reason === 'aborted') return 'aborted';
   if (status === 'finished' && STATION_OK_REASONS.has(reason)) return 'completed';

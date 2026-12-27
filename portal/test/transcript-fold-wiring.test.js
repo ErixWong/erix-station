@@ -97,7 +97,7 @@ test('#337 引擎取上下文与 run 作用域 legacy 端点**不折**（`intern
     + '端点再折一遍是页内折（跨页轮会漏），legacy run 作用域端点更不该动');
 });
 
-test('#337 折叠模块只有三个消费点（`session-view.js` / `transcript-store.js` / `delegation.js`），别处引用即红', () => {
+test('#337 折叠模块只有四个消费点（`session-view.js` / `transcript-store.js` / `delegation.js` / `subagent-control.js`），别处引用即红', () => {
   // 判据是「**真的 import 了本模块**」，不是「文本里出现过模块名」。护栏自己说过：注释不是消费点
   // （所以模块自己的文件早就是排除项）——但旧写法只排除了自身，别的文件在**注释里**提一下模块名
   // 就被咬红（#387 实测：`sessions.js` 重建路的注释点了「读侧折叠」的名字 ⇒ 假红）。
@@ -130,8 +130,10 @@ test('#337 折叠模块只有三个消费点（`session-view.js` / `transcript-s
   //   配对交给上游投影」，**不折**（端点 SQL 只取 `round, messages`，拿不到 record 级形状，
   //   而放载体行进来会让投影走 `response.content` 回退分支⇒ 正文重复）。它不消费本模块，
   //   所以名单就该是三个——真加第四个消费点仍要改这里并写理由。
-  assert.deepEqual(importers, ['delegation.js', 'session-view.js', 'transcript-store.js'],
-    `只允许这三个消费点 import transcript-fold.js（口径只此一份），实际：${importers.join(', ') || '零个'}`);
+  // issue #1304 M3 T11a 把它从 3 个抬到 4 个：`subagent-control.js` 的 `delegate tail` 从 DB 账本
+  // 投影尾部行，与 `delegation.js` 读子账本文件同一条规则（先折再切，口径只此一份 `transcript-fold.js`）。
+  assert.deepEqual(importers, ['delegation.js', 'session-view.js', 'subagent-control.js', 'transcript-store.js'],
+    `只允许这四个消费点 import transcript-fold.js（口径只此一份），实际：${importers.join(', ') || '零个'}`);
   // 反向自证：把「注释里提一下」和「真的 import 了」分开——自己拼一句 import 喂给谓词必须判为消费。
   assert.ok(CONSUMES.test("\nimport { foldLedgerRecords } from './transcript-fold.js';\n"),
     '谓词本身必须能认出真 import（空转的谓词会把「谁都能引用」读成绿灯）');

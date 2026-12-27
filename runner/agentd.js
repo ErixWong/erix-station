@@ -1159,8 +1159,11 @@ async function subagentControlRequest(ctx, msg, deps = {}) {
     ...(childRunId !== undefined ? { child_run_id: childRunId } : {}),
     ...(limit !== undefined ? { limit } : {}),
   };
-  const r = await request('POST', '/subagent-control', { body, claimToken: ctx.claimToken });
-  return reply({ ok: true, result: r.data });
+  const r = await request('POST', '/subagent-control', { body, claimToken: ctx.claimToken }).then(
+    (res) => reply({ ok: true, result: res.data }),
+    (err) => reply({ ok: false, error: { code: err?.code ?? 'internal', message: String(err?.message ?? err), retryable: err instanceof InternalError ? err.retryable : false } }),
+  );
+  return r;
 }
 
 /**
@@ -2379,7 +2382,7 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
     case MSG.SUBAGENT_CONTROL_REQUEST:
       // issue #1304 M3 T11a：delegate 控制面读 DB——代父 worker 发一条 portal 内部请求（容器 token 在 agentd 手里）。
       // handler 内部已回包（成功/失败都回）；这里的 `.catch` 只兵底未预期抛错（不让挂消息循环）。
-      subagentControlRequest(ctx, msg).catch((err) => sendIpc(ctx.worker, {
+      subagentControlRequest(ctx, msg, deps).catch((err) => sendIpc(ctx.worker, {
         type: MSG.SUBAGENT_CONTROL_RESPONSE,
         req_id: msg.req_id,
         ok: false,
