@@ -305,7 +305,7 @@ The platform never executes caller tools and never holds caller credentials.
 - **Route allowlist enforced at the single auth seam**: a `kind='agent_api'` token is accepted **only** on `/api/agent/*`; every other route (business surface, admin console, internal) ⇒ `403 forbidden`. A `kind='container'` token is accepted only on `/api/internal/*`. New routes are denied to non-`user` kinds by default (allowlist, not blocklist).
 - **Owner constraint at issuance**: `kind='agent_api'` may only be issued to a **non-admin** user (`roles.is_admin=false`); the owner does **not** need an FDE container or an application (that is the point of container-less sessions), but having one is allowed. Issuance for an admin user is rejected. ⚠ **Today's `admin.createUser` requires `fde_name` (plus password/email) and enqueues onboarding**, so there is no way to create a no-container user yet — see §10.
 - **No cookie on `/api/agent/*`**: the surface accepts only `kind='agent_api'` Bearer tokens (uniform, CSRF-free).
-- **Lifecycle**: revocation via `revoked_at` blocks new requests immediately and cancels in-flight runs (pending tool calls become `cancelled`). Optional `expires_at` for `agent_api` tokens is an open question (§10); v1 relies on revocation.
+- **Lifecycle**: revocation via `revoked_at` blocks new requests immediately and cancels in-flight runs (pending tool calls become `cancelled`). `agent_api` tokens have **no `expires_at`** in v1 (decided on #1324); v1 relies on revocation.
 - **Plaintext** appears only once at issuance; the DB stores only the sha256 hex.
 
 ### 7.2 Permissions matrix
@@ -349,6 +349,6 @@ The platform never executes caller tools and never holds caller credentials.
 - Whether to expose `recall_ask` later (needs a fold-slot provider).
 - `Idempotency-Key`: v1 requires it on create/messages (recommended; the `idempotency_keys` ledger exists) or makes it optional.
 - Retention of `agent_tool_calls` rows and the exact result size cap (proposed: same 20 KiB clipping as MCP tool results).
-- Optional `expires_at` for `agent_api` tokens.
+- ~~Optional `expires_at` for `agent_api` tokens~~ — decided on #1324: no expiry in v1.
 - Consolidating `agent_tool_calls` with the existing `tool_calls` table later.
 - Metrics/observability surface (active runs, durations, tool wait times).

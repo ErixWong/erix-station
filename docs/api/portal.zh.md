@@ -1326,11 +1326,15 @@ station-portal user enable  --login <login>
 - `POST /api/auth/logout` 带 Bearer ⇒ `400 logout_not_applicable_for_tokens`（令牌只能被吊销；程序真发原文 portal/src/http.js:1486）。
 - CSRF/Origin 闸不改逻辑：Bearer 请求不带 cookie ⇒ 不构成 CSRF 面（无 Origin 的 curl 照旧放行）。
 
-**计划变更 —— 凭据统一（issue #1324；设计草案 `docs/design/agent-api.md` §7 / `docs/design/application-shelf.md` §3.5；尚未实现）**：
-- `api_tokens` 增加 **`kind`**（`container` | `agent_api`；`user` 保留但 v1 不签发）与 **`container_id`**（`kind='container'` 时绑定所属容器，CHECK 约束；`agent_api` 为 NULL）。
-- Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`。`X-Claim-Token` 仍只是租约 fencing，不是身份。
+**计划变更 —— 凭据统一（issue #1324；设计草案 `docs/design/agent-api.md` §7 / `docs/design/application-shelf.md` §3.5；尚未实现）** —— #1324 上已拍板的结论：
+- `api_tokens` 增加 **`kind`**，CHECK 写死 `('container', 'agent_api')`（现在定死；以后要 `user` 再加一条加法 CHECK 迁移）与 **`container_id`**（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）。
+- **`name`**：`api_tokens.name` 改为**可空**；容器令牌**没有名字**（`NULL`）——管理台列表靠容器 + `created_at`/`last_used_at`/`revoked_at` 识别。`UNIQUE(user_id, name)` 换成**只约束 `kind='agent_api'` 的部分唯一索引**（只有签发的令牌带人类可读标签；重名 ⇒ `409 token_name_taken`，吊销不释放标签）。
+- **`scopes`** 原样保留、v1 继续不用（不删；作用域机制是下面的路由白名单）。
+- **不过期**：容器令牌靠容器生命周期/轮换/吊销；`agent_api` 令牌 v1 不加 `expires_at`。
+- Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`；未知/已吊销/过期令牌 ⇒ `401 unauthorized`（容器路径吊销行沿用 `401 token_revoked`）。`X-Claim-Token` 仍只是租约 fencing，不是身份。
 - `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）。
-- 轮换 = 吊销旧行 + 插新行（替代 `token_generation` 式自增）；吊销永不删行，所以名字不释放。
+- 轮换 = 吊销旧行 + 插新行（替代 `token_generation` 式自增）；吊销永不删行。`api_tokens.id` 保持 baseline 的 `uuid` PK。
+- 管理台列表（§2.13.2）加 `kind` 过滤，并展示容器令牌（字段：`kind`、容器、`created_at`、`last_used_at`、`revoked_at`；不含 hash/明文）。
 
 **端点**（均走 `requireSession`，目标用户按 `login` 解析）：
 
