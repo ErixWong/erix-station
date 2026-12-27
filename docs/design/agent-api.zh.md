@@ -17,7 +17,7 @@
 
 **非目标（v1）**
 
-- 平台能力 MCP 化；`/MCP` 仍是独立对外面（application-shelf §11）。agent API **不是** MCP。
+- 平台能力 MCP 化；平台 MCP 支持只有注册/管理（`/api/admin/mcp/*`、`/api/internal/mcp/*`）——今天没有对外 `/MCP` 路由（application-shelf §11）。agent API **不是** MCP。
 - 给 agent 用的平台能力工具（端口 / 文档 / 评审 / 审批 / checklist 门禁）。
 - 人工审批流程、多租户共享、跨用户访问会话。
 - 这些会话的容器侧工具面：**没有**文件工具、**没有** shell、**没有**技能、**没有**笔记、**没有** delegate、**没有** MCP 网关。
@@ -307,7 +307,7 @@ agent API 会话里模型能看到的只有：
 
 ## 8. 与现有设计的关系
 
-- **application-shelf §11**（MCP 范围）：给 agent 的平台能力走 runner tools，不走 MCP；`/MCP` 是另一个对外面。agent API 是**专门的对外 HTTP 面**（Bearer + SSE）——不是 MCP，也不是那套平台能力工具。
+- **application-shelf §11**（MCP 范围）：给 agent 的平台能力走 runner tools，不走 MCP；平台 MCP 只有注册/管理（今天没有对外 `/MCP` 路由）。agent API 是**专门的对外 HTTP 面**（Bearer + SSE）——不是 MCP，也不是那套平台能力工具。
 - **application-shelf §5.3**（session subject）：新增 `agent_api` subject 类型（`subject_id` = `api_tokens.id`）；它的 resolver 没有 cwd/工作区，按令牌属主授权，拒收别的凭证的写。
 - **checklist-gate §3.2**（内部评审工具）：评审 / 预检（checker）agent 继续走内部面 + per-container token；不经 `/api/agent/*` 暴露。
 - **#1324**（凭证统一）：`api_tokens` 加 `kind` + `container_id`；容器 token 搬进同一张表。agent API 需要那张 issue 里的 `kind` 列与路由白名单。
