@@ -230,7 +230,7 @@ export class FakeInternalPool {
           .filter((r) => r.session_id === c.id
             && ['queued', 'running', 'cancelling'].includes(r.status))
           .map((r) => ({
-            child_run_id: r.id,
+            child_run_id: `sub-${r.session_id}`,
             child_session_id: r.session_id,
             status: r.status,
             since: r.started_at ?? r.queued_at ?? null,

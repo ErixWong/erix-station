@@ -100,7 +100,10 @@ export function renderSubagentSnapshot({ children, now } = {}) {
  */
 export async function listLiveChildren(pool, parentSessionId) {
   const res = await pool.query(
-    `SELECT r.id AS child_run_id, r.session_id AS child_session_id, r.status,
+    // 模型面的子 run 身份是 `sub-<childSessionId>`（引擎 `delegate` 的 runId；`delegate list/status/result/tail/cancel`
+    // 都只认这个形状）。这里必须输出同一个字面值——输出 `runs.id`（另一枚 uuid）会让模型拿着它去调 delegate 时
+    // 全部 invalid_input（真机 e2e 抓到：模型自己点名「快照里的 id 与 list 里的不是同一个字面值」）。
+    `SELECT 'sub-' || r.session_id::text AS child_run_id, r.session_id AS child_session_id, r.status,
             COALESCE(r.started_at, r.queued_at) AS since
        FROM chat_sessions c
        JOIN runs r ON r.session_id = c.id
