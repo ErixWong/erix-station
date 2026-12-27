@@ -209,6 +209,11 @@ cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`r
 
 **`append_seq` 与同 round 保序（迁移 0016，erix-agent 0.16.0）**：同一 `(transcript_key, round)` 可有多行（CLI 行号复用 + 引擎 `:resume` 补跑重落盘；session 行 `run_id IS NULL` 不受 `UNIQUE(run_id, round)` 限制）。`append_seq bigint`（默认 `nextval`）是**持久化追加序列**，新行由序列保证严格追加序；存量行按 `created_at, id` 确定性回填（历史行近似还原）。`load()` 契约要求按追加序返回同 round 记录（引擎不再二次排序），故 `getSessionTranscript` / legacy `getTranscript` 用 `ORDER BY round ASC, append_seq ASC`——不得依赖 `created_at`、执行计划或主键扫描顺序（真机已存在 `created_at` 完全相同的同轮行）。
 
+**`dedup_key` 命名空间族（宿主预写行）**。除引擎自写的 `:engine:` / `:msg:` / `:round:` 键外，宿主也会预写行；引擎 `resume-manager` 的归属判据是「非 `:engine:`/`:msg:`/`:round:` 的键 = 宿主行」。宿主行族目前两支：
+- `<sessionId>:input:<messageId>` —— 用户输入预写行（`sessions.js#appendUserInputTurn`，先例，见 §1.8）。
+- `<sessionId>:host:subagent-snapshot:<runId>` —— **T12 运行中子 run 快照**（`internal.js#tryClaim` 在认领时刻、`attempts===1` 且 `trigger_kind` 为用户发起类时，经 `transcript-store.js#appendHostNoticeTurn` 写入）。形状与 `:input:` 同构（一条 `user` 消息、`content` 全 text、`meta.source='subagent-snapshot'`），`run_id=NULL`、`round` 复用现有 `MAX(round)`；`meta.source` 令展示端判 `synthetic` ⇒ UI 不可见（不写 `messages` 锚点、不进 DTO）。判据见 subagent-sessions §17。新宿主行命名空间一律走 `appendHostNoticeTurn`，复用同一套幂等/冲突/体积闸。
+
+
 ### 1.11 快照表（run snapshot，crash-resume 的落点）**【已退役：迁移 `0041`，issue #640】**
 
 > 表原名在下面这几段历史文字里**不再重复写出**（判据：活文档里不留这个名字）——建表 DDL 见

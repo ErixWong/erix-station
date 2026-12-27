@@ -464,3 +464,46 @@ export function createRecoveryRowStore(client) {
 export function appendUserInputTurn(client, { key, text, messageId }) {
   return appendUserTurn(createSessionTranscriptStore(client), { key, text, messageId });
 }
+
+/**
+ * 宿主合成提示行（T12 子 run 快照，先例是 `:input:`）。形状与 `appendUserTurn` 的产出**同构**：
+ * 一条 `user` 消息、content 全是 text 块、无 `kind`/`seq`，`meta.source` 标记来源（display 端据此判
+ * synthetic，UI 不渲染成用户气泡）。`dedupKey` 由调用方给（`:host:` 命名空间）。
+ *
+ * 复用既有幂等/冲突/体积闸，不新开 SQL：
+ *   ① 先 `loadByDedupKey` 点查：命中 ⇒ 原样回带既有 record、`written:false`，**绝不重写**
+ *      （重写异 payload 会触发 `dedup_payload_conflict`；同 payload 重写也是白耗一笔 SELECT）。
+ *   ② `round` 复用现有 `MAX(round)`（引擎 resume 续点，不 +1；空 store ⇒ 0）。
+ *   ③ 组 record 后 `appendRound`（同 client 事务，冲突判定与幂等共用那条面）。
+ *
+ * @param {{ query: Function }} client
+ * @param {{ key:string, dedupKey:string, source:string, text:string }} args
+ * @returns {Promise<{written:boolean, round?:number, dedupKey:string, record:object}>}
+ */
+export async function appendHostNoticeTurn(client, { key, dedupKey, source, text }) {
+  const store = createSessionTranscriptStore(client);
+  const existing = await store.loadByDedupKey(key, dedupKey);
+  if (existing !== null && existing !== undefined) {
+    return {
+      written: false,
+      ...(Number.isSafeInteger(existing.round) ? { round: existing.round } : {}),
+      dedupKey,
+      record: existing,
+    };
+  }
+  const maxRound = await store.loadMaxRound(key);
+  const round = Number.isSafeInteger(maxRound) ? maxRound : 0;
+  const record = {
+    round,
+    dedupKey,
+    roundKey: dedupKey,
+    ts: new Date().toISOString(),
+    messages: [{
+      role: 'user',
+      meta: { source },
+      content: [{ type: 'text', text }],
+    }],
+  };
+  const appended = await store.appendRound(key, record);
+  return { written: appended?.inserted !== false, round, dedupKey, record };
+}

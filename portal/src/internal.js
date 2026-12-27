@@ -40,6 +40,7 @@ import { CANCELLED_INPUT_ENGINE_EXCLUSION } from './transcript-store.js';
 // issue #500：恢复行三个端点复用 store 层的同一套 SQL + 幂等判据（**不在这里重写一份**）：
 // 写路径 / 读路径 / 清盘各只有一处实现，否则会出现「store 适配器幂等、端点不幂等」这种单侧可观测的行为。
 import { createRecoveryRowStore, appendUserInputTurn } from './transcript-store.js';
+import { maybeWriteSubagentSnapshot } from './subagent-snapshot.js'; // issue #1304 M3 / T12：认领时刻写运行中子 run 快照宿主行
 import { partialOutputs } from './run-partial-buffer.js'; // issue #502 D-4：stream 档正文的进程内缓冲
 import { enqueueMaterializeChange } from './outbox.js';
 import { attachLoopWatch, sleepCancellable } from './loop-timing.js'; // issue #520
@@ -465,6 +466,7 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
        FROM chat_sessions s
       WHERE r.id = $1 AND s.id = r.session_id
       RETURNING r.id, r.session_id, ${sessionBoundModelSelectSql('s.user_id')}, s.cwd,
+                r.trigger_kind,
                 (r.run_state ->> 'host_max_rounds')::int AS max_rounds,
                 (r.run_state ->> 'host_review_only')::boolean AS review_only`,
     [row.run_id],
@@ -521,6 +523,18 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   // （issue #1237 切片 2a-2）。issue #1300 起这段搬进 `resolveTicketPromptOverrides`：claim 与子 ticket
   // 共用**同一份**渲染入口与纪律（读/渲染失败只 warn、绝不阻断；键缺省），不再有两份会漂的调用序列。
   const { agentsMd, enginePrompts } = await resolveTicketPromptOverrides({ pool, container, user, log });
+
+  // issue #1304 M3 / T12：在 run 启动（认领）时刻写一条「本会话在跑的子 run」快照宿主账本行。
+  //   best-effort：整个写段在 `maybeWriteSubagentSnapshot` 内 try/catch，失败只 warn，**绝不阻断 claim**；
+  //   ticket 形状不变（快照不进 ticket，只进账本，靠 resume 读回）。`now` 传进来做时长基准（测试确定性）。
+  await maybeWriteSubagentSnapshot(pool, {
+    sessionId: runRow.session_id,
+    runId: row.run_id,
+    attempts: Number(row.attempts),
+    triggerKind: runRow.trigger_kind,
+    now,
+    log,
+  });
 
   return assembleTicket({
     queueId: row.queue_id,
