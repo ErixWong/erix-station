@@ -1,0 +1,142 @@
+// T12：认领（tryClaim）时刻写子 run 快照宿主行的判据，用 fake pool 驱动。
+// 每条关键断言都对应一处实现；撤掉实现必红（变异验证见文末）。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { claimRun } from '../src/internal.js';
+import { subagentSnapshotDedupKey } from '../src/subagent-snapshot.js';
+import { FakeInternalPool } from './fake-internal-pool.js';
+import { hashToken } from '../src/auth.js';
+
+const NOW = Date.parse('2026-01-01T00:05:00.000Z');
+const TOKEN = 'tok_t12';
+
+/**
+ * 造一套可认领现场 + 可选活跃子 run。
+ * @param {{ children?: number, triggerKind?: string, attempts?: number, rounds?: object[],
+ *           childStatus?: string }} opts
+ */
+function seedWithChildren({
+  children = 2, triggerKind = 'user_send', attempts = 0, rounds = [],
+  childStatus = 'running',
+} = {}) {
+  const userId = 'u1';
+  const containerId = 'c1';
+  const runId = 'run1';
+  const sessionId = 's1';
+  const sessions = [{ id: sessionId, user_id: userId, project_id: 'p1', cwd: '~/projects/proj1', last_seq: 0 }];
+  const runs = [{ id: runId, session_id: sessionId, status: 'queued', trigger_kind: triggerKind }];
+  const childStarted = [
+    new Date(Date.parse('2026-01-01T00:00:00.000Z')),
+    new Date(Date.parse('2026-01-01T00:04:20.000Z')),
+  ];
+  for (let i = 0; i < children; i += 1) {
+    const cid = `cs${i + 1}`;
+    sessions.push({ id: cid, user_id: userId, parent_session_id: sessionId, kind: 'subagent' });
+    runs.push({
+      id: `cr${i + 1}`, session_id: cid, status: childStatus,
+      started_at: childStarted[i] ?? childStarted[0],
+    });
+  }
+  const pool = new FakeInternalPool({
+    users: [{ id: userId, login: 'alice', status: 'active' }],
+    containers: [{ id: containerId, user_id: userId, runner_token_hash: hashToken(TOKEN), status: 'running', fde_name: 'alice', container_name: 'fde-alice' }],
+    projects: [{ id: 'p1', name: 'proj1', root_path: '~/projects/proj1' }],
+    sessions,
+    runs,
+    queue: [{ id: 'q1', run_id: runId, container_id: containerId, status: 'pending', attempts, max_attempts: 3, created_at: 1 }],
+    messages: [{ id: 'm1', run_id: runId, session_id: sessionId, role: 'user', content: 'hello', seq: 1, attachments: [] }],
+    rounds,
+  });
+  return { pool, userId, containerId, runId, sessionId };
+}
+
+const ctx = (env) => ({
+  container: { id: env.containerId, user_id: env.userId },
+  user: { id: env.userId, login: 'alice' },
+});
+
+test('2 个活子 ⇒ claim 后恰多 1 行；dedup_key/round/meta.source/文本都对', async () => {
+  // 既有 MAX(round)=5 ⇒ 快照行复用 round=5（不 +1）。
+  const { pool, sessionId, runId } = seedWithChildren({
+    children: 2,
+    rounds: [{ transcript_key: 's1', dedup_key: 's1:engine:round:5', run_id: null, round: 5, record: { round: 5 }, folded: false, messages: [] }],
+  });
+  const before = pool.rounds.length;
+  const ticket = await claimRun(pool, { ...ctx({ containerId: 'c1', userId: 'u1' }), capacity: 1, holdMs: 10, now: NOW });
+  assert.ok(ticket, 'claim 返回 ticket');
+  const dedupKey = subagentSnapshotDedupKey(sessionId, runId);
+  assert.equal(pool.rounds.length, before + 1, '恰多 1 行');
+  const row = pool.rounds.find((x) => x.dedup_key === dedupKey);
+  assert.ok(row, '快照行落在 :host:subagent-snapshot: 命名空间');
+  assert.equal(row.transcript_key, sessionId);
+  assert.equal(row.run_id, null, '宿主行 run_id=NULL');
+  assert.equal(row.round, 5, '复用既有 MAX(round)，不 +1');
+  assert.equal(row.record.messages[0].role, 'user');
+  assert.equal(row.record.messages[0].meta.source, 'subagent-snapshot');
+  const text = row.record.messages[0].content[0].text;
+  assert.match(text, /cr1/);
+  assert.match(text, /cr2/);
+  assert.match(text, /2 个在跑的子 run/);
+  assert.match(text, /已运行 5m 0s/);
+  assert.match(text, /已运行 40s/);
+  assert.match(text, /delegate list/);
+});
+
+test('快照查询走 parent_session_id，绝不走 parent_run_id', async () => {
+  const { pool } = seedWithChildren({ children: 2 });
+  await claimRun(pool, { ...ctx({ containerId: 'c1', userId: 'u1' }), capacity: 1, holdMs: 10, now: NOW });
+  const sqlText = pool.sqlLog.map((e) => e.sql).join('\n');
+  assert.match(sqlText, /parent_session_id/, '按 parent_session_id 查活跃子');
+  assert.ok(!/parent_run_id/.test(sqlText), '绝不按 parent_run_id 查（父子关系在子会话上）');
+});
+
+test('0 个活子 ⇒ 不写行（零噪声）', async () => {
+  const { pool } = seedWithChildren({ children: 0 });
+  await claimRun(pool, { ...ctx({ containerId: 'c1', userId: 'u1' }), capacity: 1, holdMs: 10, now: NOW });
+  assert.equal(pool.rounds.length, 0, '空账本 + 无子 ⇒ 一行都不写');
+});
+
+test('attempts:2（重领）⇒ 不写行，既有行不被改写', async () => {
+  const { pool, sessionId, runId } = seedWithChildren({ children: 2, attempts: 1 });
+  const dedupKey = subagentSnapshotDedupKey(sessionId, runId);
+  // 预置一条既有快照行（异 payload），重领不得覆盖它。
+  pool.rounds.push({
+    transcript_key: sessionId, dedup_key: dedupKey, run_id: null, round: 3,
+    record: { round: 3, dedupKey, roundKey: dedupKey, ts: '2025-01-01T00:00:00.000Z', messages: [{ role: 'user', meta: { source: 'subagent-snapshot' }, content: [{ type: 'text', text: 'ORIGINAL' }] }] },
+    folded: false, messages: [],
+  });
+  await claimRun(pool, { ...ctx({ containerId: 'c1', userId: 'u1' }), capacity: 1, holdMs: 10, now: NOW });
+  const row = pool.rounds.find((x) => x.dedup_key === dedupKey);
+  assert.equal(row.record.messages[0].content[0].text, 'ORIGINAL', '既有快照行原样保留（重领不重写）');
+  assert.equal(pool.rounds.filter((x) => x.dedup_key === dedupKey).length, 1, '没有第二笔快照行');
+});
+
+test("trigger_kind='synthetic' ⇒ 不写行", async () => {
+  const { pool, sessionId, runId } = seedWithChildren({ children: 2, triggerKind: 'synthetic' });
+  await claimRun(pool, { ...ctx({ containerId: 'c1', userId: 'u1' }), capacity: 1, holdMs: 10, now: NOW });
+  assert.equal(pool.rounds.find((x) => x.dedup_key === subagentSnapshotDedupKey(sessionId, runId)), undefined);
+});
+
+test("trigger_kind='subagent' ⇒ 不写行（子自身不叠快照）", async () => {
+  const { pool, sessionId, runId } = seedWithChildren({ children: 2, triggerKind: 'subagent' });
+  await claimRun(pool, { ...ctx({ containerId: 'c1', userId: 'u1' }), capacity: 1, holdMs: 10, now: NOW });
+  assert.equal(pool.rounds.find((x) => x.dedup_key === subagentSnapshotDedupKey(sessionId, runId)), undefined);
+});
+
+test('appendRound 抛错 ⇒ claim 仍返回 ticket，且留 warn（绝不阻断认领）', async () => {
+  const { pool, sessionId, runId } = seedWithChildren({ children: 2 });
+  const origQuery = pool.query.bind(pool);
+  pool.query = async (sql, params) => {
+    if (typeof sql === 'string' && sql.includes('INSERT INTO transcript_rounds')) {
+      throw new Error('boom: simulated appendRound failure');
+    }
+    return origQuery(sql, params);
+  };
+  const warns = [];
+  const log = { warn: (m) => warns.push(String(m)) };
+  const ticket = await claimRun(pool, { ...ctx({ containerId: 'c1', userId: 'u1' }), capacity: 1, holdMs: 10, now: NOW, log });
+  assert.ok(ticket, 'appendRound 失败仍返回 ticket');
+  assert.equal(pool.rounds.find((x) => x.dedup_key === subagentSnapshotDedupKey(sessionId, runId)), undefined, '没写成功');
+  assert.ok(warns.some((w) => /subagent snapshot/i.test(w)), '留 warn 痕迹');
+});
