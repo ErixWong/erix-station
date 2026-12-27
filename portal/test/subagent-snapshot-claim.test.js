@@ -75,8 +75,9 @@ test('2 个活子 ⇒ claim 后恰多 1 行；dedup_key/round/meta.source/文本
   assert.equal(row.record.messages[0].role, 'user');
   assert.equal(row.record.messages[0].meta.source, 'subagent-snapshot');
   const text = row.record.messages[0].content[0].text;
-  assert.match(text, /cr1/);
-  assert.match(text, /cr2/);
+  assert.match(text, /sub-cs1/, '快照列的是模型面 delegate runId（sub-<childSessionId>），不是 runs.id');
+  assert.match(text, /sub-cs2/);
+  assert.ok(!/\bcr1\b/.test(text), '不得输出 runs.id（delegate 工具不认它）');
   assert.match(text, /2 个在跑的子 run/);
   assert.match(text, /已运行 5m 0s/);
   assert.match(text, /已运行 40s/);
@@ -89,6 +90,8 @@ test('快照查询走 parent_session_id，绝不走 parent_run_id', async () => 
   const sqlText = pool.sqlLog.map((e) => e.sql).join('\n');
   assert.match(sqlText, /parent_session_id/, '按 parent_session_id 查活跃子');
   assert.ok(!/parent_run_id/.test(sqlText), '绝不按 parent_run_id 查（父子关系在子会话上）');
+  // 模型面 runId 必须是 `sub-<childSessionId>`（与 delegate list 同字面值），不是 runs.id
+  assert.match(sqlText, /'sub-' \|\| r\.session_id::text AS child_run_id/, 'SQL 必须把 child_run_id 拼成 sub-<session_id>');
 });
 
 test('0 个活子 ⇒ 不写行（零噪声）', async () => {

@@ -473,6 +473,8 @@ runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`s
 
 **查询按 `parent_session_id`，不是 `parent_run_id`。** 父子关系在子会话的 `chat_sessions.parent_session_id`（迁移 0070），不在 `runs` 上。活跃子谓词与 `portal/src/coach-loop.js` 的 `has_active_child_run` 同族同值（状态集 `('queued','running','cancelling')`，测试里有一条跨文件源码锁防止两处漂）。
 
+**run id 用模型面 `sub-<childSessionId>`**（与 `delegate list` 的 `runId` 同字面值，不是 `runs.id`），父拿到后可直接传给 `delegate status/tail/cancel`。
+
 **记录形状与命名空间。** `dedupKey = roundKey = <sessionId>:host:subagent-snapshot:<runId>`——`:host:` 命名空间让引擎 `resume-manager` 认它为宿主行（非 `:engine:`/`:msg:`/`:round:` 的键 = 宿主）。record 与 `appendUserTurn` 产出**同构**：一条 `user` 消息、`content` 全是 text 块、无 `kind`/`seq`、`meta.source = 'subagent-snapshot'`。落库 `run_id=NULL / transcript_key=sessionId / folded=false / folded_payload=NULL`，`round` 复用现有 `MAX(round)`（引擎 resume 续点，不 +1；空账本 0）。写入走 `transcript-store.js#appendHostNoticeTurn`，复用既有幂等/冲突/体积闸，不新开 SQL。
 
 **空列表不写。** 没有任何在跑的子 ⇒ 渲染出空串 ⇒ 跳过写入（零噪声）。渲染文本是**确定性**的（同输入同输出，无本机路径/坐标/时钟）：数量、每个子的 run id、已运行时长、明说「取自本次运行启动时刻、之后可能已变化」、指路「实时状态请调 `delegate list`」。
