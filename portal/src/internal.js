@@ -3339,7 +3339,8 @@ export async function createSubagentSession(pool, {
   //   子的 cwd 逐字继承父（见下面的继承源）。
   const ticketMode = Object.prototype.hasOwnProperty.call(src, 'task');
   // issue #1303 T10（评审 P1-1）：**这个子是后台还是前台**。跨 PR 契约（#1322 T9）：runner 把
-  // `background` 透传在本体里（前台 `delegate` 不传或 false，后台传 true），portal 把它落到**子 run 行**。
+  // `background` 透传在本体里；#261227-08 起 runner 对 `action=run` 恒发 `true`（所有子都是后台），
+  // 但端点契约仍接受 false/缺省（旧 agentd 不传或传 false ⇒ 行为等于当时的前台子、不写通知）。portal 把它落到**子 run 行**。
   // 为什么只认布尔而不做 `Boolean(x)` 兼容：`"false"` / `0` 这类字符串/数字在本站一律是 400（与
   // #1300 对 `task` 的口径同），它们只会来自调用方写错，而错成一个能跑的值比错成 400 难查得多
   // （一个前台子被当成后台子 ⇒ 用户会看到同一件事被讲两遍）。
