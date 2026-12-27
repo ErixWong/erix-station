@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { MSG } from '../lib/ipc.js';
 import {
   subagentRunRequest, requestSubagentTicket, replyToParent, makeRunCtx,
-  applyHeartbeatLeaseLost, onWorkerMessage, state, InternalError, testConfig,
+  applyHeartbeatLeaseLost, applyHeartbeatStopRunIds, onWorkerMessage, state, InternalError, testConfig,
 } from '../agentd.js';
 
 const PARENT_RUN = '11111111-1111-4111-8111-111111111111';
@@ -231,6 +231,44 @@ test('C1 子 run 的 lease_lost 走通用 abortRun + dropped（不再是「反�
     child.worker = null;
     state.runs.delete(CHILD_DB_RUN);
   }
+});
+
+// ---------------------------------------------------------------------------
+// #261227-08：用户停父 ⇒ 后台（detached）子也要停得掉。链路：portal `stopSession` 级联把子 run
+// 置 `cancelling` → portal 心跳回包 `stop_run_ids` 带上它 → agentd `applyHeartbeatStopRunIds` abort 子 ctx。
+// 子现在**只有 detached 后台这一种**，而 detached 子的要点是「父退了它还在」⇒
+// `cascadeAbortForegroundChildren` 故意不碰它，能停它的只剩下面这条路，必须钉住。
+// ---------------------------------------------------------------------------
+test('C1-STOP 心跳 stop_run_ids ⇒ abort 一个 detached 后台子（abortRun(…, \'stop_heartbeat\') + 对它发 ABORT）', () => {
+  const sent = [];
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent';
+  child.parentRunId = PARENT_RUN;
+  child.detachedBackground = true; // 站点今天的全部子都是这一形状
+  child.worker = { connected: true, send: (m) => sent.push(m) };
+  child.workerPid = 4343;
+  state.runs.set(CHILD_DB_RUN, child);
+  try {
+    applyHeartbeatStopRunIds({ stop_run_ids: [CHILD_DB_RUN, 'no-such-run-here'] });
+    assert.equal(child.dropped, true, '子 ctx 被置 dropped');
+    assert.equal(child.dropReason, 'stop_heartbeat', '停止原因要说是心跳停的（不是 deadline/lease_lost）');
+    const abort = sent.find((m) => m.type === MSG.ABORT);
+    assert.ok(abort, '对子自己那条 IPC 通道发了 ABORT（它是独立 worker）');
+    assert.equal(abort.run_id, CHILD_DB_RUN);
+    assert.equal(abort.reason, 'stop_heartbeat');
+  } finally {
+    child.worker = null;
+    state.runs.delete(CHILD_DB_RUN);
+  }
+});
+
+test('C1-STOP-WIRING 心跳循环真的调了 applyHeartbeatStopRunIds（抽出函数后漏调就断链）', () => {
+  const src = fs.readFileSync(AGENTD_SRC, 'utf8');
+  assert.match(src, /applyHeartbeatStopRunIds\(data\);/, 'heartbeatLoop 里必须调它（否则子永远停不了）');
+  assert.match(src, /export function applyHeartbeatStopRunIds/, '它是导出的可判据面（与 applyHeartbeatLeaseLost 同例）');
+  // 反面：旧的内联循环不得复活成第二份实现（两份会漂）
+  assert.equal((src.match(/data\?\.stop_run_ids/g) ?? []).length, 1,
+    '只有这一处读 stop_run_ids（不得在心跳循环里再内联一份）');
 });
 
 // ---------------------------------------------------------------------------

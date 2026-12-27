@@ -177,14 +177,17 @@ field and a `ticket` field — contract in `docs/api/portal.md` §9.12a, the fou
    `tryClaim`; a child is born `claimed` and never passes through that code, so without this the column is NULL forever.
    Same fragment (`fdeActiveBindingModelNameSql`), so `runs.model`, `ticket.run.model` and the session's bound-model column
    stay one derivation.
-4. **Capacity is a policy backstop with its own lock dimension.** The admission decision belongs to agentd (T5). Portal
-   caps children per parent run at `SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32` and serialises count-then-insert with
-   `pg_advisory_xact_lock(hashtext('subagent-capacity:' || parent_run_id))`. That advisory lock does **not** violate the
-   「take no explicit row lock」 ruling above: advisory locks live outside the `runs`/`run_queue`/`chat_sessions` row-lock
-   partial order, so they cannot close a cycle with the reaper / `stopSession` / `finishRun`. Keying it per parent run —
-   rather than globally — matches the limit's own dimension, so children of different parents never contend. The verdict is
-   `409 child_capacity_full` + `retryable:false`: `runner/agentd.js` maps 429 to retryable and `withRetry` there defaults
-   to infinite retries, so a 429 is a livelock around a verdict that will never change.
+4. **Capacity: concurrency is admitted in agentd, not here.** **#261227-08 removed the cumulative cap** (see §15):
+   every child is now a detached background child whose parent worker exits right after dispatch, so "how many children
+   this parent produced in total" bounds nothing painful — only *concurrently live* children do, and that gate belongs to
+   agentd (`ERIX_AGENTD_CHILD_CAPACITY`). Portal therefore no longer answers `409 child_capacity_full` for a cumulative
+   count (it used to cap at `SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32` with a count-then-insert guard, and that COUNT
+   query is gone too). The `pg_advisory_xact_lock(hashtext('subagent-capacity:' || parent_run_id))` **stays**: it
+   serialises child creation for one parent run (the in-transaction parent re-check plus the child `INSERT`), and keying
+   it per parent run — rather than globally — keeps children of different parents from contending. That advisory lock
+   does **not** violate the 「take no explicit row lock」 ruling above: advisory locks live outside the
+   `runs`/`run_queue`/`chat_sessions` row-lock partial order, so they cannot close a cycle with the reaper /
+   `stopSession` / `finishRun`.
 5. **宿主级提示词共用 claim 那一份渲染入口，而不是给子写一份“简化版”。** The child worker eats the same ticket
    shape, so it gets the same `agents_md` (platform convention body, `{{language}}` resolved by the owner's locale),
    `engine_prompts` (`judge` 5 + `summarizer` 2 — otherwise the child's engine falls back to its own built-ins and the
@@ -355,7 +358,7 @@ Leaving the offline case to the reaper was the other allowed choice; the portal 
 - **Cross-process terminal report:** when the child finishes, the process that can see the parent's `delegationDir` (agentd) calls `recordChildTerminal({ rosterDir, leaseDir, maxConcurrent, runId, outcome })` to write the parent roster terminal row and release the lease slot (roster sharded by `<parentRunId>`, leases laid out identically to the worker side). `maxConcurrent` is carried down from the parent via `subagent_run_request` (`release` only scans slots `[0,maxConcurrent)`, so it must equal `acquire` or the slot leaks). The `outcome` faithfully mirrors what the parent-side `runChild` hands the library: a genuinely stopped child (user/cascade) uses `{ok:true, termination:'aborted'}`; timeout and true failures use `{ok:false, error}` ⇒ roster `failed` (the engine reason enum has no `timeout`; `aborted` is reserved for user/cascade stops); a missing record yields `not_found` and is never fabricated. Idempotent: concurrent convergence paths (`onWorkerFinished` / deadline / crash-exit) write once and release once.
 - **isRunAlive (synchronous predicate):** the library calls it synchronously (not `await`ed) inside reconcile/capacity, while worker↔agentd only has async IPC ⇒ the worker self-answers from **the set of background children this process dispatched and has not seen terminal for** (added synchronously on dispatch, removed on dispatch error). It **never probes any pid**, especially not the already-exited parent's.
 - **cancelChild (cross-process cancel):** a detached background child is not in the parent's `owned` map, so `cancel` is handed to agentd over the new `subagent_cancel_request`/`subagent_cancel_response` IPC. agentd finds the running child in `state.runs`, `abortRun(child,'child_cancel')`, replies `{ok:true,aborted:true}`; if absent it replies `{ok:false,reason:'not_found'}` (the parent's `cancelChild` throws ⇒ the library normalizes to `cancel_failed`, never falsely reporting success).
-- **Never cascade-killed on parent exit:** `cascadeAbortForegroundChildren` **skips** `detachedBackground` children — neither a natural parent exit nor a stop touches them; only an explicit parent-initiated cancel does. The foreground path (`background` not true) is byte-for-byte unchanged.
+- **Never cascade-killed on parent exit:** `cascadeAbortForegroundChildren` **skips** `detachedBackground` children — neither a natural parent exit nor a stop touches them; only an explicit parent-initiated cancel does. Since #261227-08 (§15) the model surface produces nothing but detached children, so this cascade is now a safety net for shapes the station no longer creates — and a **user stop** reaches a detached child by a different route (`stop_run_ids`, §15), not by this one.
 
 **Round-2 hardening (review #1322):**
 - **Terminal notify only after success:** `subagent_child_terminal` (agentd→worker, makes the worker drop the id from `detachedLive`) is sent by `reportDetachedChildTerminal` **only after `recordChildTerminal` succeeds (`ok:true`, including `alreadyTerminal`)**. `ok:false` (e.g. `not_found`) is retried exactly like a throw, with bounded non-blocking backoff (`setTimeout`); after the fast retries are exhausted it moves to a **slow persistent retry** (see the round-4 bullet), and **only the eventual success notifies** — never before (so `isRunAlive` stays true and reaper/reconcile backstops it), so the roster is never marked alive-false before it is actually written.
@@ -366,7 +369,7 @@ Leaving the offline case to the reaper was the other allowed choice; the portal 
 
 Background completion **wake-up** in M2 is the portal outbox's job (#1303 T10); T9 only guarantees the roster/lease are correct and the terminal state does not lie.
 
-**Cross-PR contract (T10):** agentd → portal `POST /api/internal/subagent-sessions` passes `background:true` in the request body for a background child (foreground omits it); portal stores it on the child run and the outbox notifies **only background children** on terminal (so a foreground child's terminal is not re-notified to the parent). The runner side owns only the pass-through + its tests.
+**Cross-PR contract (T10):** agentd → portal `POST /api/internal/subagent-sessions` passes `background:true` in the request body for a background child; portal stores it on the child run and the outbox notifies **only background children** on terminal. Since #261227-08 (§15) the runner sends `background:true` on **every** child, so every child's terminal state is notification-eligible — a `background` of `false` on that endpoint is now reachable only from a hand-made request.
 
 | Behavior | Test |
 | --- | --- |
@@ -492,3 +495,41 @@ active child as busy (an active child plus a nudge produces duplicate work).
 | Seven call sites (six in `internal.js`, the cascade in `sessions.js`) call the gateway inside the transaction; three delivery sites follow `drainQueueAfterRun`; reaper sweeps the backlog | `portal/test/subagent-notify.test.js` |
 | Stop / archive / offboarding discard open rows before `COMMIT` | `portal/test/subagent-notify.test.js`, `portal/test/session-stop-cascade.test.js`, `portal/test/coach-side-effects.test.js` |
 | Active child run blocks a coach tick; both candidate SQLs carry the column | `portal/test/coach-logic.test.js`, `portal/test/coach-loop.test.js` |
+
+## 15. Every child is a background child (issue #261227-08)
+
+Decision: **a foreground child has no meaning here.** The parent worker would have to sit and await the child's terminal
+state, holding a worker slot the whole time, to receive a text blob it could just as well fetch later. So `delegate`
+now produces background children **only**:
+
+- **No model-facing `background` parameter.** `createStationDelegation` clones the engine definition and drops
+  `inputSchema.properties.background` — never mutating the engine's shared `DELEGATE_DEFINITION`, the `properties`
+  object included — and rewrites the engine phrase `run (optionally in background)` into
+  `run (in background; returns a child runId immediately)` **before** appending `withInterruptedChildHint`. Both phrases
+  are named constants in `runner/lib/delegation.js` so a test can pin that the source string is still the engine's
+  original wording: a description offering a choice the implementation ignores teaches the model to lie.
+- **`execute` forces `background: true` for `action:'run'`** — including when the model explicitly passes
+  `background:false` or omits the key. It builds `{ ...input, background: true }` instead of assigning onto the caller's
+  object (the engine may reuse that object on a retry; mutating it makes "what the model asked for" unrecoverable).
+  Other actions pass through untouched, and the `model` rejection stays.
+- **What the model gets is the detached handle** `{ok:true, runId, state:"running", background:true, detached:true}`.
+  The result arrives later, via `delegate result` / `status` / `tail` or the M2 notification (§14).
+- **T9's detached semantics are unchanged**: the roster/lease terminal is still agentd's `recordChildTerminal` job,
+  `isRunAlive` / `cancelChild` behave as before, and `cascadeAbortForegroundChildren` still skips detached children (kept
+  as a safety net for shapes the model surface no longer produces).
+- **A user stop still reaches a background child** — and this is now the only route that stops one. Parent exit
+  deliberately does not touch it; a stop does: `stopSession`'s cascade sets the child run to `cancelling` and stamps
+  `cancel_requested_at` (`portal/src/sessions.js`) → the next heartbeat returns that runId in `stop_run_ids`
+  (`portal/src/internal.js`: `status='cancelling'` + `cancel_requested_at IS NOT NULL` + the run appears in the reported
+  list) → agentd `applyHeartbeatStopRunIds` calls `abortRun(childCtx,'stop_heartbeat')`.
+- **The cumulative per-parent-run cap is gone** (§5 item 4); concurrency admission stays in agentd.
+
+| Behavior | Test |
+| --- | --- |
+| Model-facing definition has no `background` property; description says background-only; every other property and `required` untouched | `runner/test/delegation.test.js` (the `#1302 T7.2` description case) |
+| `execute` forces `background:true`: `background:false` and a missing key both return the detached ack; `model` still rejected | same file `R9` |
+| The caller's `input` is not mutated; the engine `DELEGATE_DEFINITION` (schema and description) is not polluted | same file `#261227-08 强制后台的三个边界` |
+| Roster row stays `running` after dispatch — the terminal row is agentd's `recordChildTerminal` job | same file `R8` / `T9-DETACHED` |
+| A heartbeat `stop_run_ids` entry aborts a detached child ctx with `stop_heartbeat`; the heartbeat loop really calls the extracted function | `runner/test/agentd-subagent-session.test.js` `C1-STOP` / `C1-STOP-WIRING` |
+| Stopping the parent cascades a background (detached) child run to `cancelling` **and** stamps `cancel_requested_at` | `portal/test/session-stop-cascade.test.js` |
+| 40 existing children no longer refuse the 33rd: no count query, no `child_capacity_full` | `portal/test/internal-subagent-sessions.test.js` `N7` / `N9` |

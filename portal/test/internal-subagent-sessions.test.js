@@ -8,7 +8,7 @@
 // 事务语句序列与按语句分流，硬套反而看不清）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSubagentSession, heartbeat, InternalError, SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN } from '../src/internal.js';
+import { createSubagentSession, heartbeat, InternalError } from '../src/internal.js';
 import { getSession } from '../src/sessions.js';
 import { seedClaimable } from './fake-internal-pool.js';
 
@@ -948,19 +948,25 @@ test('N6 幂等①：同 child_run_id 异 task ⇒ 409 idempotency_conflict，�
   assert.equal(again.ticket.run.message_id, first.ticket.run.message_id, '重放的 ticket 指向同一条消息');
 });
 
-test('N7 容量兜底：累计子数越界 ⇒ 409 child_capacity_full（retryable:false，不是 429），且整笔回滚', async () => {
-  const existing = Array.from({ length: SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN }, (_, i) => ({
+test('N7 累计子数闸已撤（#261227-08）：已有 40 个子仍正常建子，不发 COUNT、不发 child_capacity_full', async () => {
+  // 旧行为：同一父 run 累计子数 > 32 ⇒ 409 `child_capacity_full`。用户拍板「累计上限不用管」
+  // ⇒ 这条现在钉的是**反向**：再多历史子也不拦（撤掉实现——把上限判据加回来——这里就红）。
+  const existing = Array.from({ length: 40 }, (_, i) => ({
     id: `${i.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`,
     kind: 'subagent', user_id: USER, parent_session_id: PARENT_SESSION, parent_run_id: PARENT_RUN,
   }));
-  assert.equal(existing.length, 32, '上限常量就是 32（改它要同时改这条判据）');
+  assert.equal(existing.length, 40, '故意越过旧上限 32');
   const pool = basePool({ childRows: existing });
-  const err = await expectError(callTask(pool), { status: 409, code: 'child_capacity_full' });
-  assert.equal(err.retryable, false, '409 且不可重试：429 会被 agentd 判可重试而无限退避');
-  assert.deepEqual(err.details, { parent_run_id: PARENT_RUN, limit: 32, children: 33 });
-  assert.deepEqual(pool.txLog, ['BEGIN', 'ROLLBACK'], '额度不够 ⇒ 刚插的子会话行也回滚（不留永不运行的壳）');
-  assert.equal(pool.insertedRuns.length, 0);
-  assert.equal(pool.insertedMessages.length, 0);
+  const res = await callTask(pool);
+  assert.ok(res.ticket, '第 33+ 个子照样拿到 ticket');
+  assert.equal(res.replayed, false);
+  assert.deepEqual(pool.txLog, ['BEGIN', 'COMMIT'], '不再出现「刚插就 ROLLBACK」那一路');
+  assert.equal(pool.insertedRuns.length, 1);
+  assert.equal(pool.sqlLog.filter((s) => s.includes('COUNT(*)::int AS children')).length, 0,
+    '「先数再插」的那条 COUNT 已随之删掉（留着就是一行没人读的查询）');
+  // 并发闸不在这里：agentd 的 `childCapacity` 与父状态/租约三道门仍照旧（N20 等钉它们）。
+  assert.ok(pool.sqlLog.some((s) => s.includes('pg_advisory_xact_lock(hashtext($1))')),
+    '按父 run 的 advisory lock 仍保留（串行同一父的并发派子）');
 });
 
 test('N8 幂等③：子已终态的重放 ⇒ 409 subagent_session_finished（不回空 claim_token）', async () => {
@@ -981,13 +987,13 @@ test('N8 幂等③：子已终态的重放 ⇒ 409 subagent_session_finished（�
   assert.equal(legacy.claim_token, null, '旧模式的既有行为不在本单改（旧 agentd 不消费 ticket）');
 });
 
-test('N9 幂等②：重放不重算容量、不重写消息（数子那条 SQL 只跑一次）', async () => {
+test('N9 幂等②：重放不重写消息（#261227-08 后也不再数子：累计闸已撤销）', async () => {
   const pool = basePool();
   await callTask(pool);
   const countSql = (p) => p.sqlLog.filter((s) => s.includes('COUNT(*)::int AS children')).length;
-  assert.equal(countSql(pool), 1, '新建时数一次子');
+  assert.equal(countSql(pool), 0, '#261227-08：累计子数闸已撤 ⇒ 这条 COUNT 根本不再发');
   await callTask(pool);
-  assert.equal(countSql(pool), 1, '重放不再数（撞主键后直接进重放分支）');
+  assert.equal(countSql(pool), 0, '重放也不数');
   assert.equal(pool.insertedMessages.length, 1, '重放不再写消息');
 });
 

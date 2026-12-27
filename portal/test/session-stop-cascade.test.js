@@ -386,6 +386,35 @@ test('T6.2 有活租约（agentd 在线）⇒ 子进 cancelling，终态留给 w
   assert.equal(pool.queueFor('child-live').status, 'claimed', 'cancelling 分支不清租约（否则 worker 写终态被 fencing 拒）');
 });
 
+test('#261227-08 停父能停住 detached 后台子：进 cancelling 且 cancel_requested_at 写上（心跳 stop_run_ids 谓词的前提）', async () => {
+  // 子现在**只有后台 detached 这一种**，而 detached 的要点是「父 worker 退了它还在」⇒
+  // agentd 侧 `cascadeAbortForegroundChildren` 故意不碰它。用户停止能停到它，全靠：
+  //   本节把子 run 置 `cancelling` + 写 `cancel_requested_at`
+  //   → `internal.js` 心跳回包的 `stop_run_ids` 谓词（`status='cancelling'` 且 `cancel_requested_at IS NOT NULL`
+  //     且该 run 在上报列表里）能命中它
+  //   → agentd `applyHeartbeatStopRunIds` abort 子 ctx（钉在 runner/test/agentd-subagent-session.test.js 的 C1-STOP）。
+  // `background: true` 就是今天的 detached 形状（`createSubagentSession` 写的就是这个值）。
+  const pool = new CascadePool({
+    parentRun: { id: 'parent-running', status: 'running', lease: 'live' },
+    children: [{ sessionId: CHILD, runId: 'child-detached-bg', status: 'running', lease: 'live', background: true }],
+  });
+
+  const out = await stop(pool);
+
+  assert.deepEqual(out.cascaded, [{ id: 'child-detached-bg', session_id: CHILD, status: 'cancelling' }],
+    '后台子与前台子同路：有活租约 ⇒ 落 cancelling（终态留给子自己的 worker 经 U2 报）');
+  const child = pool.run('child-detached-bg');
+  assert.equal(child.status, 'cancelling');
+  assert.ok(child.cancel_requested_at, 'cancel_requested_at 必须写上——否则心跳那条谓词永远命不中，子就停不下来');
+  // 假池对这一列是**自己仿真**的（它不解析 SET 子句），所以上面那条单独不构成对实现的钉：
+  // 这里再看一眼真的发出去的 SQL Shape（与 #1302 其它用例同手法，从 sqlJournal 取）。
+  const cancellingSql = pool.sqlJournal.find((s) => s.includes('#1302 cascade cancelling'));
+  assert.ok(cancellingSql, '级联 cancelling 那条 UPDATE 必须发出来');
+  assert.match(cancellingSql, /cancel_requested_at = COALESCE\(cancel_requested_at, now\(\)\)/,
+    '#261227-08：该语句必须写 cancel_requested_at（心跳 `stop_run_ids` 谓词的一半就在这一列上）');
+  assert.equal(pool.queueFor('child-detached-bg').status, 'claimed', '不清租约：子 worker 还要拿它写终态');
+});
+
 test('T6.1 子 queued 且未被领走 ⇒ 直接终态 cancelled_before_start + 输入打删除标记（#346 同口径）', async () => {
   const pool = new CascadePool({
     parentRun: { id: 'parent-running', status: 'running', lease: 'live' },

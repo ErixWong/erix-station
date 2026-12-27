@@ -17,7 +17,9 @@ import {
   createLivenessThrottle, isProcessAlive, CHILD_SYSTEM_PROMPT, DELEGATE_REASON_NORMALIZATIONS,
   CHILD_ROUNDS_UNBOUNDED, STATION_OK_BUT_ENGINE_FAILED, withLedgerMirror,
   DEFAULT_CHILD_DEADLINE_MS, INTERRUPTED_CHILD_HINT, withInterruptedChildHint,
+  BACKGROUND_DESCRIPTION_FROM, BACKGROUND_DESCRIPTION_TO,
 } from '../lib/delegation.js';
+import { DELEGATE_DEFINITION } from 'erix-agent/tools';
 import {
   isDelegateEnabled, parseDelegateMax, parseDelegateChildTimeoutMs,
 } from '../lib/config.js';
@@ -200,12 +202,20 @@ test('#1302 T7.2 工具描述也带同一份提示（resume 时「要不要重�
   assert.ok(del.definition.description.includes(INTERRUPTED_CHILD_HINT),
     '描述里必须有提示：引擎合成的 interrupted 正文是上游硬编码的，本站只能在这里补');
   assert.match(del.definition.description, /git status/);
-  // issue #1303 T9：后台已接通 ⇒ 描述里仍带 `run (optionally in background)`、inputSchema 仍暴露 `background`。
-  // （撤掉实现——把 background 删回 #1299 的样子——这里就该红。）
-  assert.ok(del.definition.description.includes('run (optionally in background)'),
-    'T9 恢复了后台选项，描述里的 background 那句不得再被删');
-  assert.ok('background' in (del.definition.inputSchema.properties ?? {}),
-    'T9 恢复了 `background` 参数，模型才能请求后台子');
+  // issue #261227-08（用户拍板：子 agent 只能是后台的）：模型面**不再有 `background` 参数**，
+  // 描述里那句「可选后台」也换成只讲后台（撤掉实现就会红：把 background 放回 schema / 把描述改回
+  // `run (optionally in background)`，下面两条分别红）。
+  assert.ok(!del.definition.description.includes('run (optionally in background)'),
+    '#261227-08：描述不得再说「可选后台」，否则模型会以为自己还能选前台');
+  assert.ok(del.definition.description.includes(BACKGROUND_DESCRIPTION_TO),
+    `描述必须写定后台唯一形态（${BACKGROUND_DESCRIPTION_TO}）`);
+  assert.ok(!('background' in (del.definition.inputSchema.properties ?? {})),
+    '#261227-08：inputSchema.properties 不得再向模型暴露 background');
+  // 其余参数仍在（防止“把整个 properties 都删了”这种假绿灯）。
+  for (const key of ['action', 'task', 'cwd', 'model', 'deadlineMs', 'runId', 'limit']) {
+    assert.ok(key in (del.definition.inputSchema.properties ?? {}), `${key} 必须还在 schema 里`);
+  }
+  assert.deepEqual(del.definition.inputSchema.required, ['action'], 'required 不受影响');
   assert.ok(withInterruptedChildHint(del.definition.description) === del.definition.description,
     '描述已经过 withInterruptedChildHint（幂等：再套一次不变）');
 });
@@ -240,27 +250,56 @@ test('R7 其它抛错 ⇒ failed（子失败不打死父：仍返回、不上抛
 // ---------------------------------------------------------------------------
 // 名册回写：远程回包仍穿过 createDelegateTool 的名册（引擎侧未改）
 // ---------------------------------------------------------------------------
-test('R8 名册：delegate action=run 正常收尾 ⇒ 名册该子行 state=completed（终态经 submitRunRequest 回包写盘）', async () => {
+test('R8 名册：delegate action=run ⇒ 名册先落 running，终态行由 agentd recordChildTerminal 写（#261227-08：已无前台等待路径）', async () => {
   const { del } = mk({ handler: async () => ({ text: '结论', termination: { reason: 'end_turn' }, rounds: 2 }) });
   const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
   await del.execute({ action: 'run', task: '干一件事', cwd: os.tmpdir() }, ctx);
   const files = fs.readdirSync(del.rosterDir);
   assert.equal(files.length, 1, `名册目录应恰有一行（实得：${files.join(',')}）`);
   const row = JSON.parse(fs.readFileSync(path.join(del.rosterDir, files[0]), 'utf8'));
-  assert.equal(row.state, 'completed', 'end_turn 回包经归一后名册落 completed');
+  // #261227-08 之前这条判的是 `completed`（前台等待路径：库的 finishRun 在子 promise  resolve 时写终态）。
+  // 现在 execute 强制 background ⇒ 库走 detachedBackground 分支，**不挂终态**；终态写入已整体迁到
+  // agentd 的 `recordChildTerminal`（钉在 runner/test/agentd-subagent-lifecycle.test.js 的 T9-RECORD-OK）。
+  assert.equal(row.state, 'running', 'detached 后台子：名册在父侧停在 running，终态归 agentd');
   assert.equal(row.parentRunId, PARENT);
 });
 
-test('R9 入参收口（T9 后仅剩 model）：model 非空⇒拒且不调 submitRunRequest；background 已放行', async () => {
+test('R9 入参收口：model 非空⇒拒且不调 submitRunRequest；background 已从模型面摸掉但 execute 强制 true（#261227-08）', async () => {
   const { del, calls } = mk();
   // model 非空仍在**调 executeTool 之前**响亮拒绝（runChild 没有 model 字段，静默忽略不可接受）。
   const mdl = await del.execute({ action: 'run', task: 'x', background: true, model: 'gpt' }, {});
   assert.equal(mdl.ok, false);
   assert.equal(mdl.reason, 'child_model_not_supported');
   assert.equal(calls.length, 0, 'model 拒绝发生在 submitRunRequest 之前');
-  // issue #1303 T9：`background` 不再是站内拒绝项——定义仍暴露它，且 execute 不再返 background_not_supported。
-  assert.ok('background' in (del.definition.inputSchema.properties ?? {}), 'definition 仍暴露 background');
+  assert.ok(!('background' in (del.definition.inputSchema.properties ?? {})),
+    '#261227-08：definition 不再向模型暴露 background');
   assert.ok(!del.definition.description.includes('当前不支持：后台'), '描述不应再带旧的“后台不支持”文案');
+  // 强制后台：模型即使传 `background:false` 也走 detached（拿不到正文，只拿句柄）。
+  const forced = await del.execute({ action: 'run', task: 'y', background: false }, buildDelegateContext({ runId: PARENT }, PARENT));
+  assert.equal(forced.ok, true);
+  assert.equal(forced.detached, true, 'background:false 也被强制成 detached');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].background, true, '传给 submitRunRequest 的 background 被强制为 true');
+});
+
+test('#261227-08 强制后台的三个边界：漏传也走 detached / 不 mutate 调用方 input / 不污染引擎定义', async () => {
+  // ① 漏传（模型按新 schema 根本不填）⇒ 同样 detached
+  const { del, calls } = mk();
+  const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
+  const input = { action: 'run', task: '没有 background 这个键', cwd: os.tmpdir() };
+  const out = await del.execute(input, ctx);
+  assert.equal(out.detached, true, '漏传 background ⇒ 仍是后台 detached');
+  assert.equal(calls[0].background, true);
+  assert.ok(!('background' in input), '⨅ 不得原地改调用方的 input（直接 input.background=true 就在这里红）');
+  // ② 引擎对象不被污染：本站删了模型面的 background，但 `DELEGATE_DEFINITION` 本身得保持原样
+  //   （它是模块级共享常量；直接 delete 会在其他使用者身上生效）。
+  assert.ok('background' in (DELEGATE_DEFINITION.inputSchema.properties ?? {}),
+    '引擎 definition 的 background 仍在（本站只改了克隆）');
+  assert.ok(DELEGATE_DEFINITION.description.includes(BACKGROUND_DESCRIPTION_FROM),
+    `引擎描述未被本站改写（且替换源串 ${BACKGROUND_DESCRIPTION_FROM} 仍是引擎原句，引擎改文案时这里先红）`);
+  // 本站的定义与引擎的不是同一个对象（浅拷贝不够：properties 也得是新份）
+  assert.notEqual(del.definition.inputSchema, DELEGATE_DEFINITION.inputSchema);
+  assert.notEqual(del.definition.inputSchema.properties, DELEGATE_DEFINITION.inputSchema.properties);
 });
 
 // ---------------------------------------------------------------------------
@@ -379,6 +418,7 @@ test('R18 config：isDelegateEnabled 默认开、显式非 1 关；parseDelegate
 test('T9-DETACHED background:true ⇒ execute 立刻返回 detached ack、submitRunRequest 带 background、名册停在 running', async () => {
   const { del, calls, delegationDir } = mk({ handler: async () => ({ text: '终稿', termination: 'end_turn' }) });
   const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
+  // #261227-08：这个 `background:true` 现在是「写了也白写」（模型面已无此参数），写上只为保留 T9 的原始形状。
   const out = await del.execute({ action: 'run', task: '后台干一件事', cwd: os.tmpdir(), background: true }, ctx);
   // 库在 detachedBackground 下**不等** runChild 的返回，直接给 detached ack。
   assert.equal(out.ok, true);

@@ -3084,21 +3084,12 @@ function requireUuid(value, field) {
   return v;
 }
 
-/**
- * issue #1300：**每父 run 的累计子数上限**（容量兜底闸）。
- *
- * 为什么是 32：worker 侧 `delegate` 的并发闸（`maxConcurrent`）今天是个位数，而引擎在一次 run 里
- * 可以反复派生；32 是「一次 run 里合理用 delegate」的量级再留一段余量。超过它意味着有人在写
- * 「循环无脑 delegate」，此时让父 run 当场收到一条 409，比让库里长出几百个孤儿子会话、再靠
- * reaper 一个个把租约收敛成 `failed` 便宜得多。
- *
- * ⚠ **准入的主战场在 agentd**（M1 T5：只有它知道本机还剩几个 worker 槽位），portal 这一道只是
- * 策略兜底——防「agentd 没闸」或「有人手搓 HTTP」。所以它是 409 `child_capacity_full`
- * 且 `retryable:false`：**不是 429**——`runner/agentd.js` 的 `internalRequest` 把 429 与 5xx 一样
- * 判可重试，而 `subagentSessionRequest` 用的 `withRetry` 默认 `maxRetries: Infinity`，
- * 一个 429 会让 agentd 无限退避地缠着一个「今天就再也不给额度」的判定。
- */
-export const SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32;
+// issue #1300 曾在 261227-08 之前立一条「每父 run 累计子数 ≤ 32」的兜底闸
+// （`SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN`）。**#261227-08 用户拍板撤掉它**：
+// 子只有后台一种形态（`delegate` 强制 `background:true`），父派完子就退，累计条数不再有
+// 「一次 run 卡住几百个前台等待」那种形状；真正会痛的只有**并发**（同时活着的子），而并发闸在
+// agentd（`ERIX_AGENTD_CHILD_CAPACITY`，M1 T5：只有它知道本机还剩几个 worker 槽位）。
+// 遗留的 409 `child_capacity_full` 语义因此**只剩并发**：portal 不再因累计数发它。
 
 const PARENT_SPAWNABLE_STATUSES = new Set(['queued', 'running']);
 
@@ -3440,9 +3431,9 @@ export async function createSubagentSession(pool, {
   let committed = false;
   try {
     await client.query('BEGIN');
-    // issue #1300 容量兜底的一半：**按父 run 的 advisory lock**。本事务里「数子」与「插子」之间
-    // 需要一把串行锁，否则两个并发请求都数到 31、都插 ⇒ 上限被穿透。键取父 run id：
-    // 额度本来就是「每父 run」的，锁与额度同维度才不多造争用（不同父的子互不阻塞）。
+    // issue #1300：**按父 run 的 advisory lock**。#261227-08 撤掉累计子数闸之后**仍保留**：它串行的是
+    // 「同一个父 run 的并发派子」这一整段（父状态复核 + 子会话 INSERT），键取父 run id ⇒ 不同父的子互不阻塞。
+    // 它不再是为某条上限守「先数再插」，而是让同一父的派子请求排队进入，别在同快照上互相看不见对方刚插的行。
     // 手法照仓里既有用法（`llm.js:1658` / `admin.js`：`pg_advisory_xact_lock(hashtext($1))`，
     // 事务级，COMMIT/ROLLBACK 自释）。它与上面那段「不取显式行锁」不矛盾：advisory lock
     // 不在 `runs`/`run_queue`/`chat_sessions` 的行锁偏序里，与 reaper/stopSession/finishRun 互不认识。
@@ -3674,29 +3665,9 @@ export async function createSubagentSession(pool, {
       };
     }
 
-    // issue #1300 容量兜底另一半：**新**子才占额度（重放已在上面 return，不重算容量）。
-    // 本事务已持上面那把 advisory lock ⇒ 「先数再插」不会被并发穿透。
-    // 口径：数的是**已提交的子会话行**（含刚插进去的这条 ⇒ 判「> 上限」而不是「>=」）。
-    const counted = await client.query(
-      `SELECT COUNT(*)::int AS children FROM chat_sessions WHERE parent_run_id = $1`,
-      [parentRunId],
-    );
-    const children = Number(counted.rows?.[0]?.children ?? 0);
-    if (children > SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN) {
-      // 抛出 ⇒ 外层 ROLLBACK ⇒ 刚才那条子会话行也不会落库（不留下一个永远不会被跑的壳）。
-      throw new InternalError(409, 'child_capacity_full',
-        `父 run 的累计子数已达上限 ${SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN}`,
-        {
-          // ⚠ 不得是 429：agentd 把 429 与 5xx 同列判可重试，而 `withRetry` 默认无限次。
-          retryable: false,
-          details: {
-            parent_run_id: parentRunId,
-            limit: SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN,
-            children,
-          },
-          en: `this parent run has reached its subagent limit (${SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN})`,
-        });
-    }
+    // issue #261227-08：**累计子数上限已撤**（原 `SUBAGENT_MAX_CHILDREN_PER_PARENT_RUN = 32` 那条
+    // 「先数再插」的 COUNT + 409 `child_capacity_full` 一并删）。并发闸留在 agentd，portal 不再按
+    // 「这个父 run 历史上生过多少子」拒人——一个跑了几十个后台子的父不该被平台判超限。
 
     const runId = crypto.randomUUID();
     const childClaimToken = crypto.randomBytes(24).toString('base64url');
