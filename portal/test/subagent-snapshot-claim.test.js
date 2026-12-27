@@ -103,8 +103,9 @@ test('attempts:2（重领）⇒ 不写行；既有异 payload 行也不被重写
   await claimRun(envA.pool, { ...ctx(envA), capacity: 1, holdMs: 10, now: NOW });
   assert.equal(envA.pool.rounds.length, 0, '重领（attempts!==1）不写快照行');
 
-  // 场景 B：已有异 payload 快照行，重领不得覆盖（去 attempts 门后 appendHostNoticeTurn 会拿新 payload
-  // 撞同 dedupKey ⇒ 真库 dedup_payload_conflict；本站靠门在写之前就跳过）。
+  // 场景 B：已有异 payload 快照行，重领不得覆盖（真库上 `appendHostNoticeTurn` 先 `loadByDedupKey`
+  // 命中即 `written:false` 不重写，不会撞 `dedup_payload_conflict`；`attempts===1` 门让重领连这次
+  // 前查都省掉，并把「重领不重写」钉在写入口之前）。
   const envB = seedWithChildren({ children: 2, attempts: 1 });
   const dedupKey = subagentSnapshotDedupKey(envB.sessionId, envB.runId);
   envB.pool.rounds.push({
@@ -145,4 +146,21 @@ test('appendRound 抛错 ⇒ claim 仍返回 ticket，且留 warn（绝不阻断
   assert.ok(ticket, 'appendRound 失败仍返回 ticket');
   assert.equal(pool.rounds.find((x) => x.dedup_key === subagentSnapshotDedupKey(sessionId, runId)), undefined, '没写成功');
   assert.ok(warns.some((w) => /subagent snapshot/i.test(w)), '留 warn 痕迹');
+});
+
+test('appendHostNoticeTurn 幂等：同 (key, dedupKey) 第二次 written:false、不增行、不抛冲突', async () => {
+  const { appendHostNoticeTurn } = await import('../src/transcript-store.js');
+  const env = seedWithChildren({ children: 1, attempts: 1 });
+  const key = env.sessionId;
+  const dedupKey = subagentSnapshotDedupKey(key, env.runId);
+  const first = await appendHostNoticeTurn(env.pool, { key, dedupKey, source: 'subagent-snapshot', text: 'FIRST' });
+  assert.equal(first.written, true);
+  assert.equal(env.pool.rounds.length, 1);
+  // 同键异 payload（模拟重领后重算的文本不同）：loadByDedupKey 先命中 ⇒ 不重写、不抛 dedup_payload_conflict。
+  const second = await appendHostNoticeTurn(env.pool, { key, dedupKey, source: 'subagent-snapshot', text: 'SECOND-DIFFERENT' });
+  assert.equal(second.written, false, '第二次不写');
+  assert.equal(second.round, first.round, '回带既有 round');
+  assert.equal(env.pool.rounds.length, 1, '行数不增');
+  const text = env.pool.rounds[0].record.messages[0].content[0].text;
+  assert.equal(text, 'FIRST', '既有行正文不被覆盖');
 });

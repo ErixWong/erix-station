@@ -484,7 +484,12 @@ export async function appendHostNoticeTurn(client, { key, dedupKey, source, text
   const store = createSessionTranscriptStore(client);
   const existing = await store.loadByDedupKey(key, dedupKey);
   if (existing !== null && existing !== undefined) {
-    return { written: false, dedupKey, record: existing };
+    return {
+      written: false,
+      ...(Number.isSafeInteger(existing.round) ? { round: existing.round } : {}),
+      dedupKey,
+      record: existing,
+    };
   }
   const maxRound = await store.loadMaxRound(key);
   const round = Number.isSafeInteger(maxRound) ? maxRound : 0;
@@ -499,6 +504,6 @@ export async function appendHostNoticeTurn(client, { key, dedupKey, source, text
       content: [{ type: 'text', text }],
     }],
   };
-  await store.appendRound(key, record);
-  return { written: true, round, dedupKey, record };
+  const appended = await store.appendRound(key, record);
+  return { written: appended?.inserted !== false, round, dedupKey, record };
 }

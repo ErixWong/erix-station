@@ -13,6 +13,7 @@
 //   `:engine:`/`:msg:`/`:round:` 的键 = 宿主行），与 `:input:` 先例同族。
 
 import { appendHostNoticeTurn } from './transcript-store.js';
+import { USER_INITIATED_TRIGGER_KINDS } from './sessions.js';
 
 /** 快照行的 `meta.source`（`display-projection.js#syntheticInfo` 凭它判 synthetic，UI 不渲染成用户气泡）。 */
 export const SUBAGENT_SNAPSHOT_SOURCE = 'subagent-snapshot';
@@ -113,7 +114,8 @@ export async function listLiveChildren(pool, parentSessionId) {
 }
 
 /** 用户发起类 trigger_kind（可写快照）；排除 `synthetic`（合成通知）与 `subagent`（子自身）。 */
-const USER_INITIATED_TRIGGER_KINDS = Object.freeze(['user_send', 'queued_steer', 'queued_follow_up']);
+// 用户发起类 trigger_kind 的唯一真源在 `sessions.js`（`USER_INITIATED_TRIGGER_KINDS`）；这里 import 它，
+// 不另抄一份（新增 trigger_kind 时两处静默漂移会让「通知 run 也写快照」这类洞无声出现）。
 
 /**
  * best-effort 在认领时刻写一条子 run 快照宿主行。
@@ -127,7 +129,7 @@ export async function maybeWriteSubagentSnapshot(
 ) {
   try {
     if (attempts !== 1) return { written: false, skipped: 'not_first_attempt' };
-    if (!USER_INITIATED_TRIGGER_KINDS.includes(triggerKind)) {
+    if (!USER_INITIATED_TRIGGER_KINDS.has(triggerKind)) {
       return { written: false, skipped: 'trigger_kind_not_user_initiated' };
     }
     const children = await listLiveChildren(pool, sessionId);

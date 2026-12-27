@@ -573,7 +573,7 @@ export class FakeInternalPool {
       this.rounds.push({ transcript_key: key, dedup_key: dedupKey, run_id: null, round, record: JSON.parse(record), folded: folded === true, messages: JSON.parse(messages), folded_payload: foldedPayload ? JSON.parse(foldedPayload) : null, created_at: seq, append_seq: seq });
       return { rows: [{ id: 'sr' + this.rounds.length }] };
     }
-    if (sql.includes('FROM transcript_rounds WHERE transcript_key') && sql.includes('dedup_key')) {
+    if (sql.includes('FROM transcript_rounds') && sql.includes('WHERE transcript_key = $1 AND dedup_key = $2')) {
       const [key, dedupKey] = params;
       const r = this.rounds.find((x) => x.transcript_key === key && x.dedup_key === dedupKey);
       return { rows: r ? [{ record: r.record, folded: r.folded }] : [] };
