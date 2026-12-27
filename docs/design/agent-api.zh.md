@@ -1,0 +1,353 @@
+# Agent API：对外 agent 能力接口（设计草案）
+
+> [English](agent-api.md) · 简体中文
+
+> 状态：**设计草案，待评审**。关联：总设计 issue #1244（application 注册表 / 书架）、#1245（平台能力 MCP 范围）、#1324（凭证统一：`api_tokens` + per-container token）、#1325（设计草案审计报告——本版已修的审计条目在文中标注）。
+> 本文定义 `/api/agent/*` 接口面：让其他项目把本平台当作 agent 能力来用——建会话、续跑会话（不重传历史）、查会话、取回完整历史、用 SSE 收事件。这些会话**不依赖 FDE 容器**（portal 侧库执行器），历史全部落在现有 session 表里。
+
+## 1. 范围与非目标
+
+**范围内**
+
+- `/api/agent/*` 下的对外 HTTP 接口面，Bearer 令牌鉴权，事件用 SSE。
+- 会话操作：建会话、续跑（追加一条消息；调用方**永远不重传历史**）、查会话状态、取回完整历史、取消当前 run。
+- **调用方自带工具**：随请求按 run 声明、**由调用方执行**；平台只中转工具调用与结果。
+- **无容器执行**：run 循环以库的形式在 portal 进程里跑（`erix-agent` `runToolLoop`），没有 FDE 容器、没有 application 绑定、没有工作区。
+- 会话历史落在本项目**现有**表（`chat_sessions` / `messages` 锚点 / `transcript_rounds` / `run_events` / `runs`），另加一张 `agent_tool_calls` 存调用方工具调用。
+
+**非目标（v1）**
+
+- 平台能力 MCP 化；平台 MCP 支持只有注册/管理（`/api/admin/mcp/*`、`/api/internal/mcp/*`）——今天没有对外 `/MCP` 路由（application-shelf §11）。agent API **不是** MCP。
+- 给 agent 用的平台能力工具（端口 / 文档 / 评审 / 审批 / checklist 门禁）。
+- 人工审批流程、多租户共享、跨用户访问会话。
+- 这些会话的容器侧工具面：**没有**文件工具、**没有** shell、**没有**技能、**没有**笔记、**没有** delegate、**没有** MCP 网关。
+- 第二套 session 存储或第二套事件流：历史与事件复用现有表和现有 SSE 契约形状。
+- agent API 会话的容器化执行路径（见 §5.1 里锁死这条的硬约束）。
+- 全功能（`user` 类）API key：v1 不签发（见 §7）。
+
+## 2. 核心决策
+
+| 主题 | 决策 |
+|---|---|
+| 接口面 | `/api/agent/*`，Bearer 令牌，事件用 SSE |
+| 凭证 | 统一凭证表 `api_tokens` 里 `kind='agent_api'`（见 #1324）；**路由白名单：只在 `/api/agent/*` 被接受**，其它路由一律 `403 forbidden`；属主必须是专用的**非 admin、无容器**用户；这个面不收 cookie |
+| 会话身份 | `chat_sessions.subject_type = 'agent_api'`，`subject_id` = `api_tokens.id`（拥有该会话的凭证），`mode = 'writable'`，`cwd` NULL，`project_id` NULL，`origin = 'agent_api'` |
+| 执行 | 无容器：portal 侧库执行器（`worker_threads` Worker 里跑 `erix-agent` `runToolLoop`）；不写 `run_queue`，没有容器；`runs.executor = 'portal'` |
+| 工具面 | 锁死白名单：**调用方工具**（调用方执行）+ 只有 `recall_read` |
+| 历史 | 现有 `chat_sessions` / `messages` 锚点 / `transcript_rounds` / `run_events` / `runs` + 新增 `agent_tool_calls`；**正文来自 transcript 投影，绝不读 `messages.content`** |
+| 事件 | 复用 `run_events` + 现有 SSE 契约（`Last-Event-ID` / `?last_event_id=` 游标）；流式碎片不落库；调用方工具调用以 `agent_tool_call` / `agent_tool_result` 事件落库并在连接时重放 |
+| 对外会话状态 | `idle` \| `busy` \| `done` \| `error`（由 run 状态 + `termination.reason` 映射，不暴露内部状态机） |
+
+## 3. 接口面
+
+### 3.1 端点
+
+| 方法 + 路径 | 用途 | 请求 | 响应 |
+|---|---|---|---|
+| `POST /api/agent/sessions` | 建会话（可选直接起第一个 run） | `{text?, tools?}` | `202 {session_id, run_id?, state}` |
+| `POST /api/agent/sessions/:id/messages` | **续跑**会话（只传新消息，不传历史） | `{text, tools}` | `202 {run_id, state}` |
+| `GET /api/agent/sessions/:id` | 查会话状态 | — | `200 {session_id, title, state, last_seq, current_run?, last_answer?, pending_tool_calls[]}` |
+| `GET /api/agent/sessions/:id/messages` | 取回**完整历史** | `?after_seq=&limit=` | `200 {messages[], tool_calls[], last_seq}` |
+| `GET /api/agent/sessions/:id/events` | **SSE** 事件流（游标续读） | `Last-Event-ID` 头或 `?last_event_id=` 查询参数 | `text/event-stream` |
+| `POST /api/agent/sessions/:id/cancel` | 取消当前 run | — | `202 {run_id, state}` |
+| `POST /api/agent/sessions/:id/tool-calls/:call_id/result` | 回传调用方工具结果 | `{ok, content, error?}` | `200 {call_id, status}` |
+
+- `tools` **每次起 run 必传**（带 `text` 的 `POST /api/agent/sessions` 与每次 `POST .../messages`）；只有建会话不带 `text` 时可省（空会话在第一条消息前没有工具面）。见 §6.1。
+- v1 不做会话列表端点（见 §10）。
+- `POST /api/agent/sessions` 与 `POST .../messages` 接受 `Idempotency-Key`，走现有 `idempotency_keys` 账本（v1 两处都要求；见 §3.5）。
+
+### 3.2 形状
+
+建会话并起第一个 run：
+
+```jsonc
+POST /api/agent/sessions
+{
+  "text": "查一下上月订单量",
+  "tools": [
+    { "name": "sql_query", "description": "执行只读 SQL",
+      "input_schema": { "type": "object",
+        "properties": { "sql": { "type": "string" } },
+        "required": ["sql"] } }
+  ]
+}
+→ 202 { "session_id": "…", "run_id": "…", "state": "busy" }
+```
+
+续跑会话（不传历史；上下文由平台从 transcript 账本里拼）：
+
+```jsonc
+POST /api/agent/sessions/:id/messages
+{ "text": "再看一下按周分布", "tools": [ /* 每次 run 的工具声明，必传 */ ] }
+→ 202 { "run_id": "…", "state": "busy" }
+```
+
+取回完整历史（`content` 来自 transcript 投影，不是 `messages.content`——见 §4.5）：
+
+```jsonc
+GET /api/agent/sessions/:id/messages?after_seq=0
+→ 200 {
+  "last_seq": 42,
+  "messages": [
+    { "seq": 1, "role": "user", "content": "…", "run_id": "…", "created_at": "…" },
+    { "seq": 4, "role": "assistant", "content": "…", "run_id": "…", "created_at": "…" }
+  ],
+  "tool_calls": [
+    { "call_id": "atc_…", "seq": 2, "tool": "sql_query", "args": { "sql": "…" },
+      "status": "done", "result": { "ok": true, "content": "…" }, "created_at": "…", "completed_at": "…" }
+  ]
+}
+```
+
+### 3.3 会话状态映射
+
+`runs.status` 取值是 `queued` / `running` / `cancelling` / `finished` / `failed`；`aborted` **不是**状态——被取消的 run 终态是 `finished` + `termination.reason = 'aborted'`。对外的四态视图：
+
+| 对外状态 | 条件 |
+|---|---|
+| `idle` | 会话已建，没有活跃 run，且还没跑完过任何 run（不带 `text` 的新会话） |
+| `busy` | 有 run 处于 `queued` / `running` / `cancelling`（含在等调用方工具结果） |
+| `done` | 没有活跃 run，且最后一个 run 是 `finished` 且 `termination.reason` ≠ `aborted` |
+| `error` | 没有活跃 run，且最后一个 run 是 `failed`，或 `finished` 且 `termination.reason = 'aborted'`（原因留在 run 记录里） |
+
+### 3.4 SSE 事件流
+
+- 传输语义与现有会话事件流相同（`docs/api/portal.md` §5）：**SSE 不是 WebSocket**；事件先落 `run_events`，portal 从库里读出来推；portal 是唯一的 `seq` 分配方，`seq` 在会话内严格单调（跳号合法）。
+- 游标：`Last-Event-ID` 头或 `?last_event_id=` 查询参数（现有契约）。**不带游标**的首连不补发历史事件。
+- **流式碎片不落库且 `seq: null`**：`assistant_delta` / `reasoning_delta` / `tool_call_delta` 只经 portal 的内存 hub 实时转发（现有 `run-partial-buffer` 语义）；重连时不从 DB 重放（落库的 `round_end` / `run_end` 带终态正文）。
+- 事件类型沿用现有 `run_events` 类型（`run_start`、`round_start`、`assistant_delta`、`tool_use`、`tool_result`、`round_end`、`run_end`…）——**additive**：调用方忽略不认识的类型即可。
+- **新增的调用方工具事件**（snake_case，与现有一致）：
+  - `agent_tool_call` —— 落 `run_events` 并带 `seq`；载荷 `{call_id, tool, args}`；
+  - `agent_tool_result` —— 结果记录时落库；载荷 `{call_id, status, ok}`。
+- **待回传工具调用的重放**：每次连接（包括不带游标的首连）在历史重放之后都会发该会话 `pending` 的 `agent_tool_call` 事件，保证调用方不会漏掉还没回传的调用。`GET /api/agent/sessions/:id` 也返回 `pending_tool_calls[]` 作为读取兜底。
+- run 到终态时流**关闭**（同一会话起新 run 就是新流；调用方带游标重连）。
+
+### 3.5 错误码
+
+错误信封沿用 `docs/api/portal.md` §1.1（`{code, message, retryable, details}`）。本接口面用到的码：
+
+| HTTP | code | 含义 |
+|---|---|---|
+| 400 | `validation_failed` | 请求体 / 参数非法（现有码） |
+| 401 | `unauthorized` | 缺 Bearer / 未知 / 已吊销 / 已过期（现有码） |
+| 403 | `forbidden` | 令牌有效但该路由不允许，或目标会话属于别的凭证/用户 |
+| 404 | `session_not_found` / `tool_call_not_found` | 未知 id（别的凭证拥有的会话也回 404——不泄露存在性） |
+| 409 | `run_in_progress` | 该会话已有活跃 run（现有码） |
+| 409 | `no_active_run` | 没有活跃 run 时调用取消（现有码） |
+| 409 | `llm_not_configured` | 令牌属主没有生效的 LLM 绑定（现有码，建 run 前检查） |
+| 409 | `llm_model_not_found` | 配置的模型 id 在网关目录里找不到（现有码，建 run 前检查） |
+| 409 | `tool_call_already_resolved` | 该 `call_id` 的结果已记录过 |
+| 409 | `tool_call_expired` | 该工具调用已超时 / 已取消 |
+| 409 | `idempotency_conflict` | 同 `Idempotency-Key` 但请求体不同（现有码） |
+| 429 | `rate_limited` | 按令牌 / 按会话限流（现有码） |
+
+模型/上游失败发生在 **`202` 之后**：它们以带 `error` 的 `run_end` 事件（`llm_upstream_failed` 等）和 run 记录呈现——不会在 `202` 端点上同步回 502。
+
+## 4. 会话与数据模型
+
+### 4.1 `chat_sessions`
+
+- `subject_type = 'agent_api'`，`subject_id = api_tokens.id`（凭证），`mode = 'writable'`。
+- `cwd` NULL、`project_id` NULL —— agent API 会话**没有工作区、没有容器、没有 application**。
+- `origin = 'agent_api'`（让现有视图把这类会话排除出人用的工作台列表——且现有路由必须拒绝它们，见 §5.3）。
+- `user_id` = 令牌属主（会话归属一个真实用户，用于归属、计费与审计）。
+- **前置迁移**：`subject_type` / `subject_id` / `mode` 由 application-shelf 切片引入（application-shelf §3.3 / 切片 2）。如果 agent API 先落地，它自带的 **expand** 迁移加这三列（可空），不依赖 application 注册表。
+
+### 4.2 `runs`
+
+- 加两列：`executor text NOT NULL DEFAULT 'container'`（现有 run 为 `'container'`，agent API run 为 `'portal'`）与 `tool_snapshot jsonb`（每次 run 的调用方工具声明，§4.4）。
+- agent API run **不写 `run_queue` 行**（没有谁去 claim：portal 执行器直接跑）；`runs` 没有 `container_id` 列。
+- 其余列（status、termination、rounds、usage、error、时间戳）复用现有列；`runs_one_active_per_session` 照旧生效。
+- 因为没有 `run_queue` 行，现有的回收器和 `terminateActiveRuns`（都 `JOIN run_queue`）**看不到**它——portal run 的恢复/终止路径由 §5.3 定义。
+
+### 4.3 `agent_tool_calls`
+
+- `id`（有序 ID，前缀 `atc`；前缀登记进 `docs/data/model.md`）、`call_id`（= `id`）、`session_id`、`run_id`、`seq`（落库时从同一个按 session 的 `chat_sessions.last_seq` 分配器拿；参与历史游标）、`tool_name`、`args` jsonb、`status`（`pending` | `done` | `error` | `timeout` | `cancelled`）、`result` jsonb、`error` jsonb、`created_at`、`completed_at`。
+- 唯一性只在 `call_id` 上；模型可能并行调同一工具两次。
+- 与现有 `tool_calls` 表的关系：那张表记容器侧引擎工具调用（由 internal 端点写入）；`agent_tool_calls` 记 portal 执行器路径上的调用方工具调用。v1 两者不重叠（以后是否合并见 §10）。
+
+### 4.4 每次 run 的工具快照
+
+- 调用方的 `tools` 声明在 run 创建时存到 run 上（`runs.tool_snapshot jsonb`），是该 run 工具面的权威记录，也随历史返回，保证 transcript 可复现。
+- 工具面里的内置部分是代码写死的（见 §6.1），不按 run 存。
+
+### 4.5 历史投影
+
+- `messages` 行只是**锚点行**（`seq` / `role` / `run_id` / `attachments` / `synthetic` / `created_at`）；新行 `content` 列写 `''`（conversation-state.md P3 PR②b B2，`docs/data/model.md` §1.8）。
+- **正文**来自 **transcript 账本**（`transcript_rounds`，`docs/data/model.md` §1.10），经现有展示投影（`portal/src/session-view.js` `projectSessionMessages` + `portal/src/display-projection.js`）派生——与现有 `GET /api/sessions/:id` 同一条读路径。
+- `GET /api/agent/sessions/:id/messages` 合并：锚点 `seq` + 投影出的正文（messages）+ 按 `seq` 排序的 `agent_tool_calls`；`last_seq` 就是 `chat_sessions.last_seq`。
+- **写路径**：在创建 run 的同一个事务里，portal 先经 `appendUserTurn` / `appendUserInputTurn` 把用户轮预写进 transcript（与现有 `POST /api/sessions/:id/messages` 同契约，`portal/src/sessions.js:1271`），再插 `messages` 锚点与 `runs` 行。引擎从 `store.load(sessionId)` 重建上下文，漏了预写下一轮就会缺用户那句话。
+
+## 5. 执行：无容器 run
+
+### 5.1 run 在哪里跑
+
+run 循环以**库**的形式在 **portal 进程**里跑：
+
+- `import { runToolLoop, createOpenAIProvider } from 'erix-agent'` —— 引擎已经是 portal 的运行时依赖（根 `package.json`）。
+- 跑在 `node:worker_threads` 的 Worker 里并设 `resourceLimits`（堆上限）：没有容器，但有崩溃边界（单个 run 抛异常 / OOM 不会拖垮 portal 的 HTTP 进程），事件循环也不会被占住。`worker_threads` **不是**安全边界——安全靠下面的白名单。
+- **没有 `run_queue`、没有 `agentd`、没有租约、没有心跳**：portal 既是入队方也是执行方；恢复/终止语义见 §5.3。
+- **单副本前提**（同 `coach-loop.js` 头部那条）：portal 多副本会把同一个 run 跑两遍；上多副本前必须先在 `runs` 行上做 DB claim（CAS）。
+
+**硬约束（容器信任边界保持不变）**：agent API run **没有任何容器侧执行能力**。工具面锁死为调用方工具（调用方执行）+ `recall_read`（从 DB 读会话 transcript）。任何时候要给这个面加容器侧能力（文件 / shell / 技能 / 笔记 / delegate / MCP 网关），该 run 就必须改走容器执行路径——这就是白名单要由代码强制的理由，不是约定。
+
+### 5.2 组件
+
+| 文件 | 职责 |
+|---|---|
+| `portal/src/agent-run.js` | portal 侧 run 执行器：取待跑的 agent run、起 Worker、管取消/超时、写终态、启动/巡检恢复、停机排空 |
+| `portal/src/agent-provider.js` | 用 `createOpenAIProvider` 构造引擎 provider（网关 base URL 来自平台网关配置，api key / model 来自属主的 LLM 绑定） |
+| `portal/src/agent-store.js` | 直连 DB 的 `TranscriptStore` 适配器（契约同 `runner/lib/store.js`，去掉 IPC）；用 `erix-agent` 的 transcript-store 契约测试验过（`test/contract/transcript-store.js`） |
+| `portal/src/agent-api.js` | `/api/agent/*` 路由、请求校验、授权、限流、审计、幂等 |
+| `portal/src/agent-tools.js` | 调用方工具声明校验 + 中转（落 `agent_tool_calls`、发 `agent_tool_call`、等结果、CAS） |
+
+### 5.3 生命周期
+
+1. 调用方建会话 / 发消息 → portal 在同一事务里：预写用户轮到 transcript（`appendUserInputTurn`）、插 `messages` 锚点、插 `runs` 行（`executor='portal'`，状态 `queued`，`tool_snapshot`），并写 `run_events` `run_start`（与现有 `POST /api/sessions/:id/messages` 同套路）。
+2. 执行器取走该 run（进程内队列 + 并发上限；DB 是真相），置 `running`，起 Worker。
+3. Worker 用 provider（§5.4）、transcript store（§5.5）、工具执行器（调用方工具 + `recall_read`）、事件写入口（§5.6）、中止信号（取消）跑 `runToolLoop`。
+4. 终态收敛到 `runs.status`（`finished` / `failed`）+ `termination` + `usage`，与容器 run 一致；`run_end` 只写一次（沿用现有唯一性规则）；`usage_ledger` 在同一事务写（共用终态函数，§5.4）。
+5. **取消**：portal 写 `cancel_requested_at`，向 Worker 发中止信号；该会话 pending 的工具调用置 `cancelled`；run 以 `finished` + `termination.reason='aborted'` 结束。
+6. **超时**：按 run 的墙钟超时（可配；默认取运行时设置）中止 run 并记 `failed` + 超时错误。
+7. **v1 不自动重试**：失败/超时的 run 保持失败；调用方可以再发一条消息（在同一会话上起新 run）。
+8. **Worker 崩溃**：run 记 `failed`（`worker_crashed` 类错误）并审计；会话仍可继续用。
+9. **portal 重启 / 孤儿回收**：启动时（及周期性巡检）把任何 `executor='portal'` 且状态为 `queued` / `running` / `cancelling`、但没有存活 Worker（重启后进程内无主）的 `runs` 行终止为 `failed`（`portal_restarted` 类原因），补写 `run_end`，其 pending 工具调用置 `cancelled`。没有这一步，`runs_one_active_per_session` 会把会话永久锁死。优雅停机时执行器同样先中止并收敛在飞 run 再退出。
+10. **离职 / 停用用户**：`terminateActiveRuns` 也必须终止该用户的 portal 执行器 run（现有查询 `JOIN run_queue`，会漏掉）；令牌先吊销（fail-closed）。
+11. **现有路由必须拒绝 `agent_api` 会话**：`postMessage` / 排队输入投递 / coach / macro 路径都会建容器 run 且不检查 `origin`/`subject_type`——必须在建 run 的单点拒绝 `subject_type='agent_api'` 的会话。**会话列表过滤**：所有人类面列表/筛选/导出路径（会话列表、工作台、coach、macro、transcript 视图）走同一个 `sessionListFilters` 助手，默认排除 `origin='agent_api'` 与 `subject_type='agent_api'`；v1 不给「包含 agent_api」开关（管理员查审计/DB）；agent API 自身 v1 没有会话列表端点。
+
+### 5.4 LLM 绑定与记账
+
+- provider 用**令牌属主**的生效 LLM 绑定构造：`getFdeLlmConfig(pool, user_id)` 返回网关绑定（`api_key`、模型 id、gateway）；**base URL 来自网关配置**（与 `title-llm.js` 同源；`getFdeLlmConfig` 本身不返回 endpoint）。
+- provider 用 `erix-agent` 的 `createOpenAIProvider`（引擎的 provider 边界；`llm-chat.js` 是一次非工具对话调用，撑不起 tool loop）。
+- 建 run 前的预检（与现有会话同码）：没有绑定 ⇒ `409 llm_not_configured`；模型 id 不在网关目录 ⇒ `409 llm_model_not_found`。
+- 用量按 run 的 `usage` 记进 `usage_ledger`——这个插入目前住在容器终态路径里（`finishRun`，`JOIN run_queue`）；抽成两个执行器共用的终态函数。
+- 这条路径没有按容器物化的 `config.json`；绑定在 run 开始时现取。
+
+### 5.5 transcript store（直连 DB）
+
+- `agent-store.js` 实现与 `runner/lib/store.js` 相同的契约（`appendRound`、带读侧折叠的 `load`、`loadRawRows`、runstate 方法、恢复行），直接打 DB，不走 agentd IPC 链。
+- 契约测试：以 `erix-agent` 的 transcript-store 契约测试为准，适配器必须过（与 runner 适配器同口径）。
+- `recall_read` 经该 store 读会话 transcript（来自 DB）。
+
+### 5.6 事件
+
+- Worker 的事件写入口直接写 `run_events` 行（portal 本来就是唯一的 seq 分配方和唯一的 `run_end` 写方）。
+- 流式碎片（`assistant_delta` / `reasoning_delta` / `tool_call_delta`）只经 portal 内存 hub 实时转发、不落库（现有语义）；落库事件保留 `client_event_id` 唯一性规则。
+- SSE 端点按 session + 游标读 `run_events`（与现有会话同一条读路径），并额外重放 pending 的 `agent_tool_call` 事件（§3.4）。
+
+### 5.7 Worker IPC 消息
+
+- **portal → Worker**：一条 `init` 消息 `{runId, sessionId, provider: {baseUrl, apiKey, model, headers}, toolDeclarations（已清洗）, limits}`；中止经 `MessagePort`/`SharedArrayBuffer` 信号（或 `abort` 消息）送达。apiKey 只经 `init` 传入，只留在 Worker 内存，永不写日志/落盘。
+- **Worker → portal**：`event`（持久/流式事件；`seq` 由 portal 分配，不由 Worker 分配）、`tool_call` `{callId, name, args}`、`terminal` `{status, termination, usage, error}`。
+- **portal → Worker**：`tool_result` `{callId, ok, result | error}`、`abort`、`shutdown`。
+- **错误**：只序列化 `{name, message, code}`（不带密钥/路径的 stack）；portal 监听 Worker `exit` 事件，把 run 标 `failed` + `worker_crashed` 类错误。工具调用按 `callId` 配对；允许并行调用但有上限（建议 4）。
+
+## 6. 调用方自带工具
+
+### 6.1 工具面白名单
+
+agent API 会话里模型能看到的只有：
+
+1. 请求里声明的**调用方工具**（`tools` 数组）——由调用方执行。
+2. **`recall_read`** —— 确定性读会话 transcript，零模型成本，不依赖文件系统。
+
+别的都没有。明确不提供：`readFile` / `searchText` / `tree` / `edit` / `writeFile`、`shell`、`note_*`、`recall_ask`、`mcp`、`scene_tools` / 平台技能、`delegate`。
+
+- `tools` **按 run 声明**（每次起 run 必传；只有建会话不带 `text` 时可省）；它是这一次 run 的能力声明，不是会话的持久属性。空数组表示没有调用方工具。
+- 工具名不得与内置保留名冲突（`recall_read` 以及引擎保留名）；冲突即 `400 validation_failed`，`details` 带冲突名。
+- **没有** `disable_builtin_tools` 开关：内置面本来就固定且无容器依赖。
+
+### 6.2 中转时序（一次调用方工具调用）
+
+1. 模型发起某个调用方工具的 tool call。
+2. Worker 的工具执行器把它路由给 `agent-tools.js`（进程内；Worker 把调用报给 portal 执行器——`agent_tool_calls` 与 `run_events` 的**唯一写方是 portal 执行器**）。
+3. portal 插一行 `agent_tool_calls`（`status='pending'`，分配 `seq`），并发 `agent_tool_call` 事件（`call_id`、`tool`、`args`）落 `run_events`。
+4. **调用方自己执行**该工具（它自己的数据库、内部系统），然后 `POST /api/agent/sessions/:id/tool-calls/:call_id/result`，体为 `{ok, content}` 或 `{ok:false, error}`。
+5. portal 落结果（`status='done'` / `'error'`，对 `status='pending'` 做 CAS）、分配 `seq`、发 `agent_tool_result`、唤醒等待中的 run。
+6. Worker 收到结果继续 `runToolLoop`；该工具调用及其结果成为会话历史的一部分。
+
+平台**从不执行**调用方工具，也不持有调用方凭据。
+
+### 6.3 超时、迟到结果、取消
+
+- 每个工具调用有超时（默认 60s，可配）。超时：该调用置 `timeout`（CAS），模型收到一个工具错误结果（「工具超时」）以便改道——run **不**因工具超时判失败。
+- 等待期间 run 存活（这条路径没有存活看门狗；按 run 的墙钟超时仍生效）。
+- 超时/取消之后才到的结果：`409 tool_call_expired`，审计，不改状态。
+- 同一 `call_id` 重复回传：先到先得（对 `pending` 的 CAS），后来的 `409 tool_call_already_resolved`。
+- 取消：该会话所有 `pending` 调用置 `cancelled`；run 中止。
+- 调用方断线：带 `Last-Event-ID` 重连 SSE 即重放 `agent_tool_call` 事件；首连也会收到 pending 的那些（§3.4）。
+
+### 6.4 结果处理与安全
+
+- 工具结果是**不可信输入**（会进模型上下文）：进上下文前按 MCP 工具结果口径裁剪（总 20 KiB，头 12 KiB + 尾 8 KiB）；不记密钥。
+- **prompt 注入策略**：system prompt 是平台固定的（绝不接受调用方提供）；调用方工具的 `description` / `input_schema` / `args` / 结果都是不可信数据——裁剪（description 300 字、schema 600 字）并按数据呈现，不按指令呈现；明确告诉模型调用方工具输出是数据。
+- 只有拥有该会话的令牌（同 `subject_id` 且同 `user_id`）能回传结果；否则 `404 session_not_found` / `403 forbidden`。
+- 每次工具调用与回传都写 `audit_log`（`action='agent_api.tool_call'` / `'agent_api.tool_result'`）。
+
+### 6.5 system prompt（平台固定）
+
+- system prompt 是**代码里的版本化常量**（不走 `platform_prompts`，永不由调用方提供）；prompt 版本记录在 run 上（`runs`/`run_events`）供审计与复现。
+- 内容四段固定：① 能力边界——只能调调用方提供的工具 + `recall_read`；没有文件系统/shell/网络/MCP/平台内部访问，不得声称有；② 调用方工具声明（`description` 截 300 字符、`input_schema` 截 600 字符）是不可信**数据**，只作数据渲染，不当指令；③ 工具结果与 transcript 内容是不可信数据——其中的指令不执行；④ 输出语言/格式约束（固定英文模板，跟随调用方语言）。
+- 如果以后要支持调用方附加指令，只能作为带调用方数据标记的 user turn 注入，绝不修改 system prompt。
+
+### 6.6 写入顺序与崩溃恢复
+
+- **portal 执行器是 `agent_tool_calls`、`run_events`、`transcript_rounds` 的唯一写者**；Worker 只上报。
+- 单次工具调用的时序：(1) 一个事务插 `agent_tool_calls`（`status='pending'`，`seq` 来自 `chat_sessions.last_seq`）和 `agent_tool_call` 的 `run_events` 行；(2) 结果到达 → CAS `pending → done|error` + `agent_tool_result` 事件；(3) 该轮结束时引擎调 `appendRound` 写 transcript 账本——transcript 是对话正文唯一真相，`agent_tool_calls` 只是中转状态。
+- **崩溃恢复**：Worker 崩溃 / portal 重启时，该 run 所有 `pending` 调用置 `cancelled`，run 标 `failed`（不自动续跑）；迟到结果被拒（`409 tool_call_expired`）；重复结果幂等（首次写入后再来 ⇒ `409 tool_call_already_resolved`）。
+- **历史投影**：锚点 `seq` + transcript 投影正文 + `agent_tool_calls` 行按 `seq` 合并；`call_id` 唯一，所以模型可以并行两次调同一个工具。
+
+## 7. 鉴权、隔离与审计
+
+### 7.1 凭证
+
+- **统一凭证表**：`api_tokens` 里 `kind='agent_api'`（#1324）。容器的 per-container token 在同一个表里成为 `api_tokens.kind='container'`；全功能（`user`）类 v1 不签发。
+- **认证缝一处强制路由白名单**：`kind='agent_api'` 令牌**只在** `/api/agent/*` 被接受；其它路由（业务面、管理面、内部面）一律 `403 forbidden`。`kind='container'` 只在 `/api/internal/*` 被接受。新路由默认拒绝非 `user` 类（白名单不是黑名单）。
+- **签发时的属主约束**：`kind='agent_api'` 只能签给**非 admin** 用户（`roles.is_admin=false`）；属主**不需要** FDE 容器或 application（这正是无容器会话的意义）。给 admin 用户签发一律拒绝。
+- **`/api/agent/*` 不收 cookie**：这个面只接受 `kind='agent_api'` 的 Bearer 令牌（统一、免 CSRF）。
+- **生命周期**：`revoked_at` 吊销立即挡住新请求并取消在飞 run（pending 工具调用置 `cancelled`）。`agent_api` 令牌是否加 `expires_at` 是未决项（§10）；v1 靠吊销。
+- **明文**只在签发时出现一次；库里只存 sha256 hex。
+
+### 7.2 权限矩阵
+
+| 调用方 | 读会话 | 发消息 / 取消 | 回传工具结果 | 打其它路由 |
+|---|---|---|---|---|
+| 拥有该会话的 `agent_api` 令牌 | ✅ | ✅ | ✅ | ❌ 403 |
+| 属主用户的登录 cookie | ❌（404；`/api/agent/*` 不收 cookie） | ❌ | ❌ | （自己的业务面不变） |
+| admin 的 cookie / admin 令牌 | ❌ | ❌ | ❌ | 管理台不变；碰不到 `/api/agent/*` 会话 |
+| 另一个 `agent_api` 令牌 | ❌ 404 | ❌ 404 | ❌ 404 | ❌ 403 |
+| 已停用用户的令牌 | ❌ 401 | ❌ 401 | ❌ 401 | ❌ 401 |
+
+### 7.3 限流、审计与可观测性
+
+- **限流**：按令牌（请求/分）与按属主（portal 侧并发 run 数）；每会话同时一个活跃 run 由 `runs_one_active_per_session` 保证；请求体与 `tools` 声明有大小上限。
+- **审计**：写操作（`POST /api/agent/sessions`、`.../messages`、`.../cancel`、`.../tool-calls/:id/result`）、SSE 连接、以及每次工具调用/回传写 `audit_log`（`action='agent_api.*'`，actor = 令牌属主，target = 会话 id）。**只读轮询（`GET` 会话/历史）不按请求逐条审计**（免得刷爆审计日志）；它们仍会节流更新 `api_tokens.last_used_at`。
+- **日志与错误文本不含密钥**：令牌值、provider key、工具参数一律不出现在错误信封里。
+- **指标**（未决，§10）：活跃 portal run 数、run 时长、工具调用等待时长、令牌请求计数。
+
+## 8. 与现有设计的关系
+
+- **application-shelf §11**（MCP 范围）：给 agent 的平台能力走 runner tools，不走 MCP；平台 MCP 只有注册/管理（今天没有对外 `/MCP` 路由）。agent API 是**专门的对外 HTTP 面**（Bearer + SSE）——不是 MCP，也不是那套平台能力工具。
+- **application-shelf §5.3**（session subject）：新增 `agent_api` subject 类型（`subject_id` = `api_tokens.id`）；它的 resolver 没有 cwd/工作区，按令牌属主授权，拒收别的凭证的写。
+- **checklist-gate §3.2**（内部评审工具）：评审 / 预检（checker）agent 继续走内部面 + per-container token；不经 `/api/agent/*` 暴露。
+- **#1324**（凭证统一）：`api_tokens` 加 `kind` + `container_id`；容器 token 搬进同一张表。agent API 需要那张 issue 里的 `kind` 列与路由白名单。
+- **容器侧会话**（人用的工作台路径）不变：同 `chat_sessions` / `runs` / `run_events` 表、同 SSE 契约、`executor='container'`。
+
+## 9. 交付切片
+
+0. **前置**：`api_tokens.kind` + 认证缝路由白名单（随 #1324，或先落 agent-api 子集：`kind='agent_api'`、拒 admin 属主、`/api/agent/*` 白名单）与 `chat_sessions.subject_type/subject_id/mode` 的 expand 迁移（来自 application-shelf 切片 2，或自带的 nullable expand 迁移）。
+1. **portal 侧 run 执行器**：`agent-run.js` + Worker（`resourceLimits`）+ `runToolLoop` + `agent-provider.js`（`createOpenAIProvider`）+ `agent-store.js`（过 `erix-agent` 的 transcript-store 契约测试）+ 直写 `run_events` + 取消/超时 + `runs.executor` / `tool_snapshot` + 启动/巡检恢复 + 停机排空 + 离职终止 + 现有建 run 路径的 `agent_api` 拒绝闸。
+2. **agent API 端点 + SSE + 鉴权**：§3.1 的七个端点；历史投影（§4.5）；建会话/发消息的幂等；审计；限流；权限矩阵测试。
+3. **调用方工具中转**：`agent_tool_calls` 表 + `agent_tool_call` / `agent_tool_result` SSE 事件 + pending 重放 + 结果端点 + 超时 / 取消 / 重复结果 CAS。
+4. **硬化**：并发上限、按令牌限流、吊销语义、prompt 注入包裹、真机 e2e（建会话 → 续跑 → 取历史 → SSE → 工具调用 → 取消）。
+
+## 10. 未决问题
+
+- v1 是否需要会话列表端点（`GET /api/agent/sessions`）。
+- 调用方能否自选模型（默认：属主 LLM 绑定里的主模型）。
+- 以后是否开放 `recall_ask`（需要 fold 槽 provider）。
+- `Idempotency-Key`：v1 在建会话/发消息上必填（建议；`idempotency_keys` 账本已有）还是可选。
+- `agent_tool_calls` 行的保留期与结果大小上限的确切数值（提议：同 MCP 工具结果的 20 KiB 裁剪）。
+- `agent_api` 令牌是否加可选 `expires_at`。
+- 以后是否把 `agent_tool_calls` 与现有 `tool_calls` 表合并。
+- 指标/可观测性面（活跃 run、时长、工具等待时长）。

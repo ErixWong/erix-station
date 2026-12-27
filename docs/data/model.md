@@ -88,7 +88,7 @@ Cookie tokens are stored as a **hash** (`token_hash` is unique) and can be revok
 
 ### 1.3 `api_tokens` — programmatic access tokens
 
-For non-browser clients (scripts / agent / long-lived runner; portal.md §2.13). **Current state (after #736 landed)**: the database stores only the hex of `sha256(plaintext)` (same convention as the session's `token_hash`, `portal/src/auth.js`); the plaintext = `st_` + base64url(32 random bytes), and **appears only once, in the issuance response**. The authentication seam is `Authorization: Bearer <plaintext>`. `scopes` is `text[]` but **is always empty this iteration** (issuance supports only an empty array; giving a non-empty value ⇒ `400 scopes_unsupported`); the array column is reserved for the future, not a capability that has been implemented. **No expiration is set**: the table has no `expires_at` (no column is added this iteration), **relying on revocation** (`revoked_at`). **No `created_by` column**: "who issued it" is recorded only in the audit log (`auth.token_created`). `UNIQUE(user_id, name)` eases management by name; **revocation does not delete the row**, so the name is not released either (re-issuing the same name ⇒ `409 token_name_taken`). `last_used_at` is written with a throttled conditional UPDATE only when "never used, or more than 5 minutes since the last use". ⚠️ **`id` is a `uuid` (default `gen_random_uuid()`)**, deviating from the global §3.4 convention "primary keys are uniformly string-prefixed" — the reason is that `api_tokens` was created before that convention (baseline `docs/data/schema.sql:128`); this ticket does not touch the PK.
+For non-browser clients (scripts / agent / long-lived runner; portal.md §2.13). **Current state (after #736 landed)**: the database stores only the hex of `sha256(plaintext)` (same convention as the session's `token_hash`, `portal/src/auth.js`); the plaintext = `st_` + base64url(32 random bytes), and **appears only once, in the issuance response**. The authentication seam is `Authorization: Bearer <plaintext>`. `scopes` is `text[]` but **is always empty this iteration** (issuance supports only an empty array; giving a non-empty value ⇒ `400 scopes_unsupported`); the array column is reserved for the future, not a capability that has been implemented. **No expiration is set**: the table has no `expires_at` (no column is added this iteration), **relying on revocation** (`revoked_at`). **No `created_by` column**: "who issued it" is recorded only in the audit log (`auth.token_created`). `UNIQUE(user_id, name)` eases management by name; **revocation does not delete the row**, so the name is not released either (re-issuing the same name ⇒ `409 token_name_taken`). `last_used_at` is written with a throttled conditional UPDATE only when "never used, or more than 5 minutes since the last use". ⚠️ **`id` is a `uuid` (default `gen_random_uuid()`)**, deviating from the global §3.4 convention "primary keys are uniformly string-prefixed" — the reason is that `api_tokens` was created before that convention (baseline `docs/data/schema.sql:128`); this ticket does not touch the PK. ⚠️ **Planned (issue #1324, design drafts, not implemented)**: add `kind` (`container` | `agent_api`; `user` reserved) and `container_id` (CHECK-bound for `container`, NULL for `agent_api`); the Bearer seam then routes by `kind` with a route whitelist (`container` → `/api/internal/*`, `agent_api` → `/api/agent/*`, owner must be non-admin) — see portal.md §2.13 and `docs/design/agent-api.md` §4/§7.
 
 ### 1.4 `containers` — FDE containers (one row per FDE)
 
@@ -1220,6 +1220,29 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 **Value domain / state machine**: no state machine — the row has no lifecycle, only a newer overwrite of the same `(fde_id, cwd)`. Deleting it is the "light is off / never judged" state (the read side answers ⚪ grey with reason `no_snapshot`), so **the rollback loses no data**: `DROP TABLE IF EXISTS git_light_snapshots;` returns the light to "not judged", which is the one thing D9's hard rule allows (never promise on insufficient evidence).
 
 **Who writes, who reads**: write = `PUT /api/internal/git-light` (`portal/src/internal.js#putGitLightSnapshot`, portal.md §9.12b / runner-integration.md §4.2 U14) — one statement, no lease (`X-Claim-Token` is not required: a snapshot belongs to this FDE + directory, not to a run). Read = the D9 read side (issue #1276: `readGitLightSnapshot` + `projectGitLightFacts`, `GET /api/git-light`), which reads this table on every request — **no row ⇒ ⚪ grey `no_snapshot`, a snapshot older than 60s (or a future timestamp) ⇒ `stale`, the container gone ⇒ `container_unavailable`**, all grey and none of them green (`snapshot_available:false`).
+
+### 1.54 Design-draft tables and columns (not implemented yet)
+
+> Source of truth for shapes and rationale: `docs/design/application-shelf.md` §3.2/§3.6, `docs/design/checklist-gate.md` §4, `docs/design/agent-api.md` §4. Nothing in this section is in `schema.sql` or `deploy/migrations/` yet; each lands through its own numbered migration when its slice starts.
+
+**Ordered-ID prefixes (planned)**: `app` applications, `atr` application transitions, `rel` application releases, `apc` application port claims, `doc` application docs, `dcr` application doc revisions, `ais` application issues, `evl` checklist evaluations, `ckl` checklists, `cln` checklist lines, `clr` checklist results, `atc` agent tool calls, `evt` platform events.
+
+**Planned tables**:
+- `applications` — application registry (application-shelf §3.2).
+- `application_docs` / `application_doc_revisions` — owner-owned docs + append-only revisions (application-shelf §3.2/§8.2.1).
+- `application_transitions` / `application_releases` — transition and release workflow; `application_releases` carries `precheck_run_id`, `precheck_attempts`, `precheck_note` (no `doc_refresh_run_id`), no checklist columns (application-shelf §9.2).
+- `application_issues` — `ais_` ordered ID; `severity` (`blocking` | `advisory`), `evaluation_id`, `line_key`, partial `UNIQUE(evaluation_id, line_key)` (application-shelf §3.2).
+- `application_port_claims` — per-FDE port claim registry (application-shelf §10).
+- `checklists` / `checklist_lines` / `checklist_evaluations` / `checklist_results` — checklist definitions (master-detail) and run-time evaluations/results (master-detail), `UNIQUE(evaluation_id, line_key)`, `UNIQUE(scope, applies_to, version)`, `UNIQUE(checklist_id, line_key)` (checklist-gate §4).
+- `platform_events` — high-level platform events for the admin inbox (application-shelf §3.6).
+- `agent_tool_calls` — `atc_` ordered ID, caller-side tool relay rows for portal-executor runs (`agent-api` §4.3); does not overlap with the existing `tool_calls` table.
+
+**Planned columns on existing tables**:
+- `runs.executor` (`container` | `portal`, default `container`) and `runs.tool_snapshot` jsonb (agent-api §4.2).
+- `chat_sessions.subject_type` / `subject_id` / `mode` (application-shelf §3.3) — `agent_api` sessions use `subject_type='agent_api'`, `subject_id=api_tokens.id`, `origin='agent_api'`.
+- `api_tokens.kind` / `api_tokens.container_id` (issue #1324; see §1.3).
+- `git_light_snapshots.facts.repos[].head_sha` (planned whitelist addition; the `idea → project` local-HEAD pin source, checklist-gate §3.3).
+- `users.supervisor_id`, service-account fields (`users.account_type`), `application_*` migration columns (application-shelf §13 slice 2).
 
 ---
 

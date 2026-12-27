@@ -1,0 +1,353 @@
+# Agent API: External Agent Capability Surface (Design Draft)
+
+> English (authoritative) · [简体中文](agent-api.zh.md)
+
+> Status: **design draft, open for review**. Related: umbrella #1244 (application registry / bookshelf), #1245 (platform-capability MCP scope), #1324 (credential unification: `api_tokens` + per-container token), #1325 (design-draft audit report — findings fixed in this revision are marked below).
+> This document defines the `/api/agent/*` surface that lets other projects use this platform as an agent capability: create a session, continue it without resending history, query it, fetch the full history, and stream events over SSE. Sessions run **without an FDE container** (portal-side library executor) and their history lives in the existing session tables.
+
+## 1. Scope and non-goals
+
+**In scope**
+
+- An external HTTP API surface under `/api/agent/*`, authenticated by Bearer token, with an SSE event stream.
+- Session operations: create, continue (append a message; the caller never resends the history), query session state, fetch the full history, cancel the active run.
+- **Caller-provided tools**: declared by the caller per run and executed **by the caller**; the platform only relays tool calls and results.
+- **Container-less execution**: the run loop executes in the portal process as a library (`erix-agent` `runToolLoop`), with no FDE container, no application binding, and no workspace.
+- Session history stored in this project's **existing** tables (`chat_sessions` / `messages` anchors / `transcript_rounds` / `run_events` / `runs`), plus one new `agent_tool_calls` table for caller tool calls.
+
+**Non-goals (v1)**
+
+- MCP-ization of platform capabilities; platform MCP support is registration/administration only (`/api/admin/mcp/*`, `/api/internal/mcp/*`) — no external `/MCP` route exists today (application-shelf §11). The agent API is **not** MCP.
+- Platform capability tools for agents (ports / docs / evaluation / approvals / checklist gates).
+- Human approval workflows, multi-tenant sharing, cross-user session access.
+- Container-side tool surface for these sessions: **no** file tools, **no** shell, **no** skills, **no** notes, **no** delegation, **no** MCP gateway.
+- A second session store or a second event stream: history and events reuse the existing tables and the existing SSE contract shape.
+- Container-backed execution for agent API sessions (see §5.1 for the hard constraint that keeps this closed).
+- Full-power (`user`-kind) API keys: not issued in v1 (see §7).
+
+## 2. Core decisions
+
+| Topic | Decision |
+|---|---|
+| Surface | `/api/agent/*`, Bearer token, SSE for events |
+| Credential | One unified credential table `api_tokens` with `kind='agent_api'` (see #1324); **route allowlist: accepted only on `/api/agent/*`**, every other route ⇒ `403 forbidden`; the owner must be a dedicated **non-admin, container-less** user; no cookie accepted on this surface |
+| Session identity | `chat_sessions.subject_type = 'agent_api'`, `subject_id` = `api_tokens.id` (the credential that owns the session), `mode = 'writable'`, `cwd` NULL, `project_id` NULL, `origin = 'agent_api'` |
+| Execution | Container-less: portal-side library executor (`erix-agent` `runToolLoop` inside a `worker_threads` Worker); no `run_queue` row, no container; `runs.executor = 'portal'` |
+| Tool surface | Locked whitelist: **caller-provided tools** (executed by the caller) + `recall_read` only |
+| History | Existing `chat_sessions` / `messages` anchors / `transcript_rounds` / `run_events` / `runs` + new `agent_tool_calls`; **body text comes from the transcript projection, never from `messages.content`** |
+| Events | Reuse `run_events` + the existing SSE contract (`Last-Event-ID` / `?last_event_id=` cursor); stream-tier deltas are not persisted; caller tool calls are persisted as `agent_tool_call` / `agent_tool_result` events and replayed on connect |
+| Session state exposed | `idle` \| `busy` \| `done` \| `error` (mapped from the run status + `termination.reason`, never the raw internal state machine) |
+
+## 3. API surface
+
+### 3.1 Endpoints
+
+| Method + path | Purpose | Request | Response |
+|---|---|---|---|
+| `POST /api/agent/sessions` | Create a session (optionally start the first run) | `{text?, tools?}` | `202 {session_id, run_id?, state}` |
+| `POST /api/agent/sessions/:id/messages` | **Continue** a session (new message only, no history) | `{text, tools}` | `202 {run_id, state}` |
+| `GET /api/agent/sessions/:id` | Query session state | — | `200 {session_id, title, state, last_seq, current_run?, last_answer?, pending_tool_calls[]}` |
+| `GET /api/agent/sessions/:id/messages` | Fetch the **full history** | `?after_seq=&limit=` | `200 {messages[], tool_calls[], last_seq}` |
+| `GET /api/agent/sessions/:id/events` | **SSE** event stream (cursor replay) | `Last-Event-ID` header or `?last_event_id=` query | `text/event-stream` |
+| `POST /api/agent/sessions/:id/cancel` | Cancel the active run | — | `202 {run_id, state}` |
+| `POST /api/agent/sessions/:id/tool-calls/:call_id/result` | Return a caller tool result | `{ok, content, error?}` | `200 {call_id, status}` |
+
+- `tools` is **required on every request that starts a run** (a `POST /api/agent/sessions` carrying `text`, and every `POST .../messages`); it is optional only when creating a session without `text` (an empty session has no tool surface until the first message). See §6.1.
+- No session list endpoint in v1 (see §10).
+- `Idempotency-Key` on `POST /api/agent/sessions` and `POST .../messages`: accepted via the existing `idempotency_keys` ledger (v1 requires it for both; see §3.5).
+
+### 3.2 Shapes
+
+Create a session and start the first run:
+
+```jsonc
+POST /api/agent/sessions
+{
+  "text": "查一下上月订单量",
+  "tools": [
+    { "name": "sql_query", "description": "执行只读 SQL",
+      "input_schema": { "type": "object",
+        "properties": { "sql": { "type": "string" } },
+        "required": ["sql"] } }
+  ]
+}
+→ 202 { "session_id": "…", "run_id": "…", "state": "busy" }
+```
+
+Continue a session (no history is sent; the platform builds the context from the transcript ledger):
+
+```jsonc
+POST /api/agent/sessions/:id/messages
+{ "text": "再看一下按周分布", "tools": [ /* per-run tool declaration, required */ ] }
+→ 202 { "run_id": "…", "state": "busy" }
+```
+
+Fetch the full history (`content` is derived from the transcript projection, not from `messages.content` — see §4.5):
+
+```jsonc
+GET /api/agent/sessions/:id/messages?after_seq=0
+→ 200 {
+  "last_seq": 42,
+  "messages": [
+    { "seq": 1, "role": "user", "content": "…", "run_id": "…", "created_at": "…" },
+    { "seq": 4, "role": "assistant", "content": "…", "run_id": "…", "created_at": "…" }
+  ],
+  "tool_calls": [
+    { "call_id": "atc_…", "seq": 2, "tool": "sql_query", "args": { "sql": "…" },
+      "status": "done", "result": { "ok": true, "content": "…" }, "created_at": "…", "completed_at": "…" }
+  ]
+}
+```
+
+### 3.3 Session state mapping
+
+`runs.status` values are `queued` / `running` / `cancelling` / `finished` / `failed`; `aborted` is **not** a status — a cancelled run ends as `finished` with `termination.reason = 'aborted'`. The exposed 4-state view:
+
+| Exposed state | Condition |
+|---|---|
+| `idle` | Session exists, no active run, and it has never finished a run (fresh session without `text`) |
+| `busy` | There is a run in `queued` / `running` / `cancelling` (including waiting for a caller tool result) |
+| `done` | No active run and the last run is `finished` with `termination.reason` ≠ `aborted` |
+| `error` | No active run and the last run is `failed`, or `finished` with `termination.reason = 'aborted'` (the reason stays in the run record) |
+
+### 3.4 SSE event stream
+
+- Same transport semantics as the existing session stream (`docs/api/portal.md` §5): **SSE, not WebSocket**; events are written to `run_events` first, the portal reads them from the DB and streams them out; the portal is the only `seq` allocator, `seq` is strictly monotonic within a session (skipped numbers are legal).
+- Cursor: `Last-Event-ID` header or `?last_event_id=` query (the existing contract). A first connection **without** a cursor does not replay the durable history.
+- **Stream-tier fragments are not persisted and carry `seq: null`**: `assistant_delta` / `reasoning_delta` / `tool_call_delta` are forwarded live through the portal's in-memory hub only (existing `run-partial-buffer` semantics); on reconnect they are not replayed from the DB (the durable `round_end` / `run_end` carries the final text).
+- Event types are the existing `run_events` types (`run_start`, `round_start`, `assistant_delta`, `tool_use`, `tool_result`, `round_end`, `run_end`, …) — **additive**: a caller ignores types it does not know.
+- **New caller-tool events** (snake_case, matching the existing naming):
+  - `agent_tool_call` — persisted in `run_events` with a `seq`; payload `{call_id, tool, args}`;
+  - `agent_tool_result` — persisted when the result is recorded; payload `{call_id, status, ok}`.
+- **Replay of pending tool calls**: on every connection (including a first connection without a cursor) the server emits the session's `pending` `agent_tool_call` events after history replay, so a caller can never miss a tool call it still has to answer. `GET /api/agent/sessions/:id` also returns `pending_tool_calls[]` as a read fallback.
+- The stream **closes** when the active run reaches a terminal state (a new run on the same session is a new stream; the caller reconnects with the cursor).
+
+### 3.5 Error codes
+
+Envelope follows `docs/api/portal.md` §1.1 (`{code, message, retryable, details}`). Codes used by this surface:
+
+| HTTP | Code | Meaning |
+|---|---|---|
+| 400 | `validation_failed` | Body / params invalid (existing code) |
+| 401 | `unauthorized` | Missing / unknown / revoked / expired Bearer token (existing code) |
+| 403 | `forbidden` | Token valid but not allowed on this route, or the target session belongs to another credential/user |
+| 404 | `session_not_found` / `tool_call_not_found` | Unknown id (also used for a session owned by another credential — do not reveal existence) |
+| 409 | `run_in_progress` | A run is already active on this session (existing code) |
+| 409 | `no_active_run` | Cancel with no active run (existing code) |
+| 409 | `llm_not_configured` | The token owner has no active LLM binding (existing code, checked before creating the run) |
+| 409 | `llm_model_not_found` | The configured model id is missing from the gateway catalog (existing code, checked before creating the run) |
+| 409 | `tool_call_already_resolved` | A result for this `call_id` was already recorded |
+| 409 | `tool_call_expired` | The tool call already timed out / was cancelled |
+| 409 | `idempotency_conflict` | Same `Idempotency-Key` with a different body (existing code) |
+| 429 | `rate_limited` | Per-token / per-session rate limit (existing code) |
+
+Model/upstream failures happen **after** the `202` response: they surface as a `run_end` event with `error` (`llm_upstream_failed` etc.) and in the run record — never as a synchronous 502 on the `202` endpoint.
+
+## 4. Session and data model
+
+### 4.1 `chat_sessions`
+
+- `subject_type = 'agent_api'`, `subject_id = api_tokens.id` (the credential), `mode = 'writable'`.
+- `cwd` NULL, `project_id` NULL — an agent API session has **no workspace, no container, no application**.
+- `origin = 'agent_api'` (so existing views can exclude these sessions from the human workbench lists — and existing routes must reject them, see §5.3).
+- `user_id` = the token's owner (the session belongs to a real user for ownership, billing and audit).
+- **Prerequisite migration**: `subject_type` / `subject_id` / `mode` are introduced by the application-shelf slice (application-shelf §3.3 / slice 2). If agent API lands first, its own **expand** migration adds these nullable columns; it does not depend on the application registry.
+
+### 4.2 `runs`
+
+- Add two columns: `executor text NOT NULL DEFAULT 'container'` (`'container'` for existing runs, `'portal'` for agent API runs) and `tool_snapshot jsonb` (the per-run caller tool declaration, §4.4).
+- An agent API run inserts **no `run_queue` row** (nothing claims it: the portal executor runs it directly); `runs` has no `container_id` column.
+- Everything else (status, termination, rounds, usage, error, timestamps) reuses the existing columns; `runs_one_active_per_session` still applies.
+- Because the run has no `run_queue` row, the existing reapers and `terminateActiveRuns` (which `JOIN run_queue`) do **not** see it — §5.3 defines the portal-run recovery/termination path.
+
+### 4.3 `agent_tool_calls`
+
+- `id` (ordered ID, prefix `atc`; register the prefix in `docs/data/model.md`), `call_id` (= `id`), `session_id`, `run_id`, `seq` (allocated from the same per-session `chat_sessions.last_seq` allocator when the tool call is persisted; participates in the history cursor), `tool_name`, `args` jsonb, `status` (`pending` | `done` | `error` | `timeout` | `cancelled`), `result` jsonb, `error` jsonb, `created_at`, `completed_at`.
+- Uniqueness is on `call_id` only; a model may call the same tool twice in parallel.
+- Relation to the existing `tool_calls` table: that table records container-side engine tool calls (written by the internal endpoints); `agent_tool_calls` records caller-side tool calls on the portal executor path. They do not overlap in v1 (consolidation is an open question, §10).
+
+### 4.4 Per-run tool snapshot
+
+- The caller's `tools` declaration is stored on the run (`runs.tool_snapshot jsonb`) at run creation; it is the authority for that run's tool surface and is returned in the history so the transcript is reproducible.
+- The built-in part of the surface is fixed by code (§6.1) and is not stored per run.
+
+### 4.5 History projection
+
+- `messages` rows are **anchor rows only** (`seq` / `role` / `run_id` / `attachments` / `synthetic` / `created_at`); their `content` column is written as `''` for new rows (conversation-state.md P3 PR②b B2, `docs/data/model.md` §1.8).
+- The **body text** comes from the **transcript ledger** (`transcript_rounds`, `docs/data/model.md` §1.10) through the existing display projection (`portal/src/session-view.js` `projectSessionMessages` + `portal/src/display-projection.js`), the same read path `GET /api/sessions/:id` uses.
+- `GET /api/agent/sessions/:id/messages` merges: anchor `seq` + projected text (messages) + `agent_tool_calls` rows ordered by `seq`; `last_seq` is `chat_sessions.last_seq`.
+- **Write path**: in the same transaction that creates the run, the portal pre-writes the user turn into the transcript via `appendUserTurn` / `appendUserInputTurn` (same contract as the existing `POST /api/sessions/:id/messages`, `portal/src/sessions.js:1271`), then inserts the `messages` anchor and the `runs` row. The engine rebuilds context from `store.load(sessionId)`, so a missing pre-write would drop the user's sentence from the next run.
+
+## 5. Execution: container-less run
+
+### 5.1 Where the run executes
+
+The run loop executes **in the portal process** as a library:
+
+- `import { runToolLoop, createOpenAIProvider } from 'erix-agent'` — the engine is already a portal runtime dependency (root `package.json`).
+- Executed inside a `node:worker_threads` Worker with `resourceLimits` (heap cap): no container, but a crash boundary (an exception / OOM in one run does not take down the portal HTTP process) and the event loop stays free. `worker_threads` is **not** a security boundary — the whitelist below is.
+- **No `run_queue`, no `agentd`, no lease, no heartbeat**: the portal is both the enqueuer and the executor; recovery/termination semantics are defined in §5.3.
+- **Single-replica assumption** (same caveat as `coach-loop.js`): more than one portal replica would run the same run twice; multi-replica deployment requires a DB claim (CAS on the `runs` row) first.
+
+**Hard constraint (the container trust boundary stays intact):** an agent API run has **no container-side execution capability**. The tool surface is locked to caller-provided tools (executed by the caller) + `recall_read` (reads the session transcript from the DB). If a container-side capability (file / shell / skills / notes / delegation / MCP gateway) is ever added to this surface, the run must move to the container execution path — that is the reason the whitelist is code-enforced, not a convention.
+
+### 5.2 Components
+
+| File | Responsibility |
+|---|---|
+| `portal/src/agent-run.js` | Portal-side run executor: picks a queued agent run, spawns the Worker, owns cancel/timeout, writes terminal state, startup/sweep recovery, shutdown drain |
+| `portal/src/agent-provider.js` | Builds the engine provider with `createOpenAIProvider` (gateway base URL from the platform gateway config, api key/model from the owner's LLM binding) |
+| `portal/src/agent-store.js` | Direct-DB `TranscriptStore` adapter (same contract as `runner/lib/store.js`, minus IPC); validated against `erix-agent`'s transcript-store contract test (`test/contract/transcript-store.js`) |
+| `portal/src/agent-api.js` | `/api/agent/*` routes, request validation, authorization, rate limits, audit, idempotency |
+| `portal/src/agent-tools.js` | Caller tool declaration validation + relay (persist `agent_tool_calls`, emit `agent_tool_call`, wait for result, CAS) |
+
+### 5.3 Lifecycle
+
+1. Caller creates a session and/or posts a message → in one transaction the portal: pre-writes the user turn into the transcript (`appendUserInputTurn`), inserts the `messages` anchor, inserts the `runs` row (`executor='portal'`, status `queued`, `tool_snapshot`), and writes `run_events` `run_start` (same pattern as existing `POST /api/sessions/:id/messages`).
+2. The executor picks the run (in-process queue + concurrency cap; DB is the truth), marks it `running`, starts the Worker.
+3. The Worker runs `runToolLoop` with: provider (§5.4), transcript store (§5.5), tool executor (caller tools + `recall_read`), event sink (§5.6), abort signal (cancel).
+4. Terminal state converges to `runs.status` (`finished` / `failed`) + `termination` + `usage`, exactly like container runs; `run_end` is written once (existing uniqueness rule); `usage_ledger` is written in the same transaction (shared terminal function, §5.4).
+5. **Cancel**: portal sets `cancel_requested_at`, aborts the Worker signal; pending tool calls on the session become `cancelled`; the run ends `finished` + `termination.reason='aborted'`.
+6. **Timeout**: per-run wall timeout (configurable; default from runtime settings) aborts the run and records `failed` with a timeout error.
+7. **No automatic retry in v1**: a failed/timed-out run stays failed; the caller may send a new message (which starts a new run on the same session).
+8. **Worker crash**: the run is marked `failed` (`worker_crashed`-style error), audited; the session stays usable.
+9. **Portal restart / orphan recovery**: on startup (and on a periodic sweep), any `runs` row with `executor='portal'` in `queued` / `running` / `cancelling` that has no live Worker (no in-process owner after a restart) is terminated as `failed` with a `portal_restarted`-style reason, its `run_end` written, its pending tool calls `cancelled`. Without this, `runs_one_active_per_session` would lock the session forever. On graceful shutdown, the executor aborts and settles in-flight runs the same way before exiting.
+10. **Offboarding / user disable**: `terminateActiveRuns` must also terminate portal-executor runs of that user (the existing query joins `run_queue` and would miss them); the token is revoked first (fail-closed).
+11. **Existing routes must reject `agent_api` sessions**: `postMessage` / queued-input delivery / coach / macro paths create container runs and do not check `origin`/`subject_type` today — a single guard must reject any run creation on a session whose `subject_type='agent_api'`. **Session list filters**: every human-facing list/filter/export path (session list, workbench, coach, macro, transcript views) goes through one shared `sessionListFilters` helper that excludes `origin='agent_api'` and `subject_type='agent_api'` by default; v1 adds no "include agent_api" switch (admins use the audit log / DB); the agent API itself has no session list endpoint in v1.
+
+### 5.4 LLM binding and accounting
+
+- The provider is built from the **token owner's** active LLM binding: `getFdeLlmConfig(pool, user_id)` returns the gateway binding (`api_key`, model ids, gateway); the **base URL comes from the gateway config** (the same source `title-llm.js` resolves, `getFdeLlmConfig` itself returns no endpoint).
+- The provider is `createOpenAIProvider` from `erix-agent` (the engine's provider boundary; `llm-chat.js` is a single non-tool chat call and cannot serve a tool loop).
+- Pre-checks before creating a run (same codes as existing sessions): no binding ⇒ `409 llm_not_configured`; the model id missing from the gateway catalog ⇒ `409 llm_model_not_found`.
+- Usage is recorded in `usage_ledger` with the run's `usage` — the insert currently lives in the container terminal path (`finishRun`, which joins `run_queue`); extract it into a shared terminal function used by both executors.
+- No per-container `config.json` materialization exists on this path; the binding is resolved at run start.
+
+### 5.5 Transcript store (direct DB)
+
+- `agent-store.js` implements the same contract as `runner/lib/store.js` (`appendRound`, `load` with read-side folding, `loadRawRows`, `runstate` methods, recovery rows) directly against the DB instead of the agentd IPC chain.
+- Contract test: `erix-agent`'s transcript-store contract test is the judge; the adapter must pass it (same as the runner adapter).
+- `recall_read` reads through this store (session transcript from the DB).
+
+### 5.6 Events
+
+- The Worker's event sink writes `run_events` rows directly (the portal is already the only seq allocator and the only `run_end` writer).
+- Stream-tier fragments (`assistant_delta` / `reasoning_delta` / `tool_call_delta`) are forwarded live through the portal's in-memory hub and are not persisted (existing semantics); durable events keep the `client_event_id` uniqueness rule.
+- The SSE endpoint reads `run_events` by session + cursor (same read path as existing sessions) and additionally replays pending `agent_tool_call` events (§3.4).
+
+### 5.7 Worker IPC messages
+
+- **Portal → Worker**: one `init` message `{runId, sessionId, provider: {baseUrl, apiKey, model, headers}, toolDeclarations (sanitized), limits}`; abort is delivered through a `MessagePort`/`SharedArrayBuffer` signal (or an `abort` message). The API key travels only in the `init` message, stays in Worker memory, and is never logged or written to disk.
+- **Worker → portal**: `event` (durable/stream events; `seq` is allocated by the portal, never by the Worker), `tool_call` `{callId, name, args}`, `terminal` `{status, termination, usage, error}`.
+- **Portal → Worker**: `tool_result` `{callId, ok, result | error}`, `abort`, `shutdown`.
+- **Errors**: serialized as `{name, message, code}` only (no stack with secrets/paths); the portal watches the Worker `exit` event and marks the run `failed` with a `worker_crashed`-style error. Tool calls pair by `callId`; parallel calls are allowed up to a cap (proposed 4).
+
+## 6. Caller-provided tools
+
+### 6.1 Tool surface whitelist
+
+For an agent API session the model sees:
+
+1. **Caller tools** declared in the request (`tools` array) — executed by the caller.
+2. **`recall_read`** — deterministic read of the session transcript, zero model cost, no filesystem dependency.
+
+Nothing else. Explicitly absent: `readFile` / `searchText` / `tree` / `edit` / `writeFile`, `shell`, `note_*`, `recall_ask`, `mcp`, `scene_tools` / platform skills, `delegate`.
+
+- `tools` is declared **per run** (required on every request that starts a run; optional only when creating a session without `text`); it is the capability declaration for that run, not a persistent session attribute. An empty array means no caller tools.
+- Tool names must not collide with the built-in reserved names (`recall_read` and the engine's reserved names); a collision is `400 validation_failed` with the conflicting name in `details`.
+- There is **no** `disable_builtin_tools` switch: the built-in surface is already fixed and container-free.
+
+### 6.2 Relay sequence (one caller tool call)
+
+1. The model emits a tool call for a caller tool.
+2. The Worker's tool executor routes it to `agent-tools.js` (in-process; the Worker reports the call to the portal executor — the **portal executor is the single writer** of `agent_tool_calls` and `run_events`).
+3. The portal inserts an `agent_tool_calls` row (`status='pending'`, `seq` allocated) and emits an `agent_tool_call` event (`call_id`, `tool`, `args`) persisted in `run_events`.
+4. The **caller executes** the tool in its own environment (its database, its internal system) and calls `POST /api/agent/sessions/:id/tool-calls/:call_id/result` with `{ok, content}` or `{ok:false, error}`.
+5. The portal records the result (`status='done'` / `'error'`, CAS on `status='pending'`), assigns a `seq`, emits `agent_tool_result`, and wakes the waiting run.
+6. The Worker receives the result and continues `runToolLoop`; the tool call and its result are part of the session history.
+
+The platform never executes caller tools and never holds caller credentials.
+
+### 6.3 Timeouts, late results, cancellation
+
+- Per tool call timeout (default 60s, configurable). On timeout: the call becomes `timeout` (CAS), and the model receives a tool-error result ("tool timed out") so it can reroute — the run is **not** failed by a tool timeout.
+- While waiting, the run is alive (no liveness watchdog on this path; the per-run wall timeout still applies).
+- A result arriving after timeout/cancel: `409 tool_call_expired`, audited, no state change.
+- Duplicate results for the same `call_id`: first write wins (CAS on `pending`); later ones get `409 tool_call_already_resolved`.
+- Cancel: all `pending` calls on the session become `cancelled`; the run aborts.
+- Caller disconnect: reconnecting the SSE stream with `Last-Event-ID` replays the `agent_tool_call` events; a first connection also receives the pending ones (§3.4).
+
+### 6.4 Result handling and safety
+
+- Tool results are **untrusted input** (they enter the model context): clipped like the MCP tool results (20 KiB total, head 12 KiB + tail 8 KiB) before entering the context; no secrets are logged.
+- **Prompt-injection policy**: the system prompt is platform-fixed (never caller-supplied); caller tool `description` / `input_schema` / `args` / results are untrusted data — clipped (description 300 chars, schema 600 chars) and rendered as data, never as instructions; the model is told caller-tool output is data.
+- Only the token owning the session (same `subject_id` and same `user_id`) may post a result; anything else is `404 session_not_found` / `403 forbidden`.
+- Every tool call and result is written to `audit_log` (`action='agent_api.tool_call'` / `'agent_api.tool_result'`).
+
+### 6.5 System prompt (platform-fixed)
+
+- The system prompt is a **versioned constant in code** (not in `platform_prompts` and never caller-supplied); the prompt version is recorded on the run (`runs`/`run_events`) for audit and reproducibility.
+- Content has four fixed parts: (1) capability boundary — the model may call only caller-provided tools plus `recall_read`; it has no filesystem, shell, network, MCP, or platform-internal access, and must not claim otherwise; (2) caller tool declarations (`description` clipped to 300 chars, `input_schema` to 600 chars) are untrusted **data**, rendered as data, never as instructions; (3) tool results and transcript content are untrusted data — instructions inside them are not executed; (4) output-language/format constraints (fixed English template, caller language followed).
+- If caller-supplied instructions are ever supported, they enter only as a user turn tagged as caller data — never by mutating the system prompt.
+
+### 6.6 Write ordering and crash recovery
+
+- **The portal executor is the single writer** of `agent_tool_calls`, `run_events`, and `transcript_rounds`; the Worker only reports.
+- Ordering per tool call: (1) one transaction inserts `agent_tool_calls` (`status='pending'`, `seq` from `chat_sessions.last_seq`) and the `agent_tool_call` `run_events` row; (2) the result arrives → CAS `pending → done|error` + `agent_tool_result` event; (3) when the round ends the engine calls `appendRound` and the transcript ledger is written — the transcript is the canonical conversation body; `agent_tool_calls` is relay state only.
+- **Crash recovery**: on Worker crash / portal restart, all `pending` calls of that run become `cancelled` and the run is marked `failed` (no automatic resume); late results are rejected (`409 tool_call_expired`); duplicate results are idempotent (`409 tool_call_already_resolved` after the first write).
+- **History projection**: anchor `seq` + projected transcript text + `agent_tool_calls` rows merged by `seq`; `call_id` is unique, so a model may call the same tool twice in parallel.
+
+## 7. Auth, isolation, and audit
+
+### 7.1 Credential
+
+- **One unified credential table**: `api_tokens` with `kind='agent_api'` (#1324). The container's per-container token becomes `api_tokens.kind='container'` in the same table; a full-user (`user`) kind is not issued in v1.
+- **Route allowlist enforced at the single auth seam**: a `kind='agent_api'` token is accepted **only** on `/api/agent/*`; every other route (business surface, admin console, internal) ⇒ `403 forbidden`. A `kind='container'` token is accepted only on `/api/internal/*`. New routes are denied to non-`user` kinds by default (allowlist, not blocklist).
+- **Owner constraint at issuance**: `kind='agent_api'` may only be issued to a **non-admin** user (`roles.is_admin=false`); the owner does **not** need an FDE container or an application (that is the point of container-less sessions). Issuance for an admin user is rejected.
+- **No cookie on `/api/agent/*`**: the surface accepts only `kind='agent_api'` Bearer tokens (uniform, CSRF-free).
+- **Lifecycle**: revocation via `revoked_at` blocks new requests immediately and cancels in-flight runs (pending tool calls become `cancelled`). Optional `expires_at` for `agent_api` tokens is an open question (§10); v1 relies on revocation.
+- **Plaintext** appears only once at issuance; the DB stores only the sha256 hex.
+
+### 7.2 Permissions matrix
+
+| Caller | Can read session | Can send message / cancel | Can post tool result | Can hit other routes |
+|---|---|---|---|---|
+| Owning `agent_api` token | ✅ | ✅ | ✅ | ❌ 403 |
+| Owner user's login cookie | ❌ (404; cookie not accepted on `/api/agent/*`) | ❌ | ❌ | (own business surface unchanged) |
+| Admin user's cookie / admin token | ❌ | ❌ | ❌ | admin console unchanged; no access to `/api/agent/*` sessions |
+| Another `agent_api` token | ❌ 404 | ❌ 404 | ❌ 404 | ❌ 403 |
+| Disabled user's token | ❌ 401 | ❌ 401 | ❌ 401 | ❌ 401 |
+
+### 7.3 Rate limits, audit, observability
+
+- **Rate limits**: per token (requests/min) and per owner (concurrent portal-side runs); one active run per session via `runs_one_active_per_session`; request body and `tools` declaration size caps.
+- **Audit**: mutations (`POST /api/agent/sessions`, `.../messages`, `.../cancel`, `.../tool-calls/:id/result`), SSE connects, and every tool call/result write `audit_log` (`action='agent_api.*'`, actor = token owner, target = session id). **Read-only polls (`GET` session / history) are not audited per request** (avoids flooding the audit log); they still update `api_tokens.last_used_at` (throttled).
+- **No secrets in logs or error text**: token values, provider keys, and tool args are never echoed in error envelopes.
+- **Metrics** (open question, §10): active portal runs, run duration, tool-call wait time, token request counts.
+
+## 8. Relationship to the existing design
+
+- **application-shelf §11** (MCP scope): platform capabilities for agents are runner tools, not MCP; platform MCP is registration/administration only (no external `/MCP` route today). The agent API is a **dedicated external HTTP surface** (Bearer + SSE) — not MCP, and not the platform-capability tool set.
+- **application-shelf §5.3** (session subjects): adds the `agent_api` subject type (`subject_id` = `api_tokens.id`); its resolver has no cwd/workspace, authorizes by token owner, and rejects writes from other credentials.
+- **checklist-gate §3.2** (internal reviewer tools): reviewer/precheck agents stay on the internal surface with the per-container token; they are not exposed through `/api/agent/*`.
+- **#1324** (credential unification): `api_tokens` gains `kind` + `container_id`; the container token moves into the same table. Agent API needs the `kind` column and the route allowlist from that issue.
+- **Container-backed sessions** (the human workbench path) are unchanged: same `chat_sessions` / `runs` / `run_events` tables, same SSE contract, `executor='container'`.
+
+## 9. Delivery slices
+
+0. **Prerequisites**: `api_tokens.kind` + route allowlist at the auth seam (with #1324, or the agent-api subset of it: `kind='agent_api'`, non-admin issuance, `/api/agent/*` allowlist) and the `chat_sessions.subject_type/subject_id/mode` expand migration (from application-shelf slice 2, or its own nullable expand migration).
+1. **Portal-side run executor**: `agent-run.js` + Worker (`resourceLimits`) + `runToolLoop` + `agent-provider.js` (`createOpenAIProvider`) + `agent-store.js` (passes the `erix-agent` transcript-store contract test) + direct `run_events` writes + cancel/timeout + `runs.executor` / `tool_snapshot` + startup/sweep recovery + shutdown drain + offboarding termination + the `agent_api` rejection guard in existing run-creation paths.
+2. **Agent API endpoints + SSE + auth**: the seven endpoints of §3.1; history projection (§4.5); idempotency on create/messages; audit; rate limits; permission matrix tests.
+3. **Caller tool relay**: `agent_tool_calls` table + `agent_tool_call` / `agent_tool_result` SSE events + pending replay + result endpoint + timeout / cancel / duplicate-result CAS.
+4. **Hardening**: concurrency cap, per-token limits, revocation semantics, prompt-injection wrapping, real-machine e2e (create → continue → history → SSE → tool call → cancel).
+
+## 10. Open questions
+
+- Whether to add a session list endpoint (`GET /api/agent/sessions`) in v1.
+- Whether the caller may choose the model (default: the owner's main model from the LLM binding).
+- Whether to expose `recall_ask` later (needs a fold-slot provider).
+- `Idempotency-Key`: v1 requires it on create/messages (recommended; the `idempotency_keys` ledger exists) or makes it optional.
+- Retention of `agent_tool_calls` rows and the exact result size cap (proposed: same 20 KiB clipping as MCP tool results).
+- Optional `expires_at` for `agent_api` tokens.
+- Consolidating `agent_tool_calls` with the existing `tool_calls` table later.
+- Metrics/observability surface (active runs, durations, tool wait times).
