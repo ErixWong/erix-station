@@ -327,6 +327,8 @@ internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 cod
 | `store_response` | agentd→worker | `{req_id, ok, result?, error?: {code, message, retryable}}` | 对应 `store_request`；`ok:false` 时 worker 侧 adapter 按 §9.2 重试策略处理 |
 | `subagent_run_request` | worker→agentd | `{req_id, child_run_id, task, deadlineMs, cwd?}` | issue #1301（M1）：把**一次 `delegate` 子 run 起成一个独立 worker 进程**（远程 `runChild` 发这条）。agentd 用容器 token + 父的 `X-Claim-Token` + `task` 调 `POST /api/internal/subagent-sessions`，拿回**完整子 ticket**，建子 ctx 并 `spawnWorker` 它——它自己的 pid / claim token / 心跳条目 / `session_kind='subagent'`，cwd 继承父（做 realpath 包含校验）。子容量在 agentd 准入（`ERIX_AGENTD_CHILD_CAPACITY`；满了 ⇒ 立即工具错误 `child_capacity_full`，不排队、不重试）。自 #261227-08 起 portal 不再有每父 run 累计子数闸，所以该端点不再产生 409 `child_capacity_full`——并发只在 agentd 侧受限。深度闸：子 ctx 自己发来的请求被拒 `subagent_depth_exceeded`（子不能再派生子） |
 | `subagent_run_response` | agentd→worker | ok 时 `{req_id, ok, result: {text, termination, usage, rounds}}`，否则 `{req_id, ok: false, error: {code, message, retryable}}` | issue #1301（M1）：agentd 一收到子的终态 `RUN_FINISHED` 就回父——**立刻回、不等子的 U2 记账**（子 U2 已有界重试，但 portal 故障仍不能拖住父，故回包与它解耦）。回包带子的最终 `text`，让 `runChild` 能把回答递回模型。兜底回包挂在 `cleanupRun`（子 ctx 的唯一离场口：没结果 ⇒ `failed`）；deadline **在 agentd 侧计时**（先 ABORT、宽限后 SIGKILL）并回 `timeout`。**退役**：`subagent_session_request`/`subagent_session_response`、`subagent_run_finish`、`subagent_abort`（父停止 / 丢租时改由 agentd 自己级联停前台子） |
+| `subagent_control_request` | worker→agentd | `{req_id, action: "list"\|"status"\|"result"\|"tail"\|"cancel", child_run_id?, limit?}` | issue #1304（M3 T11a）：delegate 工具的**非-run 读侧**走 DB。宿主在 `runner/lib/delegation.js` 的 `execute` 包装里拦下这五个 action（`run` 仍走上游 `executeTool` + 强制后台），转这条 IPC。agentd 代父发 `POST /api/internal/subagent-control`（容器 token + 父 `X-Claim-Token` + `parent_run_id`=父 runId）把结果原路回。不碰名册文件（§18.8） |
+| `subagent_control_response` | agentd→worker | ok 时 `{req_id, ok, result}`（`result` = portal 控制面回包，逐字对齐上游各 action 形状），否则 `{req_id, ok: false, error: {code, message, retryable}}` | issue #1304（M3 T11a）：`control_request` 的回包。agentd 对每个 req 都回一条（成功/失败都回）；业务级 `{ok:false,reason}` 走 `result`（是答案），只有传输/鉴权错才走 `error` |
 | `approval_request` | worker→agentd | `{req_id, run_id, tool_call_id, round, name, input_digest}` | `executeTool` 包装层发起；worker 挂起等待 |
 | `approval_decision` | agentd→worker | `{req_id, approval_id, decision: "approved"\|"denied", note?}` | resolve worker 的 await；超时/拒绝语义见 §10 |
 | `abort` | agentd→worker | `{run_id, reason}` | 停止指令（SSE `stop_request` 或心跳兜底触发）；worker 调 `AbortController.abort()` |
@@ -1167,6 +1169,18 @@ usage 与保活（M1 后）：子是**自己的一条 run**，其 usage 落在**
     用子 token 把行标 failed + 回工具错误（`subagent_session_unsupported`）——**不是**退回复制父 ticket。
 
 ---
+
+### 18.8 M3 T11a：delegate 控制面读 DB（issue #1304）
+
+上游 `createDelegateTool` 没有可注入的名册读口，`list`/`status`/`result`/`tail`/`cancel` 五个 action 此前直读父本地
+名册文件。本站把 delegate 的**读侧真相改成 DB**：宿主 `runner/lib/delegation.js` 的 `execute` 包装拦下这五个 action
+（`run` 不变），转 `subagent_control_request`（§5 IPC 表）→ agentd `subagentControlRequest` 代父发
+`POST /api/internal/subagent-control` → portal `controlSubagent` 读 DB。**判据**：删名册文件后五个 action 仍回答正确。
+名册文件此后只是引擎自身簿记（reconcile/租约）与 portal UI `GET /api/sessions/:id/delegates` 的数据源（§18.3）。
+
+- 作用域按**父会话**（`chat_sessions.parent_session_id`），不按父 run ⇒ 修了文件读侧的跨 run 盲点。
+- `state` 封闭 5 值映射（不发明 `timeout`/`interrupted`）；`cancel` 是唯一写（置 `cancelling`，不直写 finished）。
+- 控制面完整契约见 `docs/api/portal.md` §9.12c；设计与判据表见 `docs/design/subagent-sessions.md` §16 / `.zh.md` §16。
 
 ## 附录：关键上游事实速查（erix-agent v0.3.5 实测）
 

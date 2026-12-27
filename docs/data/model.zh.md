@@ -211,7 +211,7 @@ cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`r
 
 **`dedup_key` 命名空间族（宿主预写行）**。除引擎自写的 `:engine:` / `:msg:` / `:round:` 键外，宿主也会预写行；引擎 `resume-manager` 的归属判据是「非 `:engine:`/`:msg:`/`:round:` 的键 = 宿主行」。宿主行族目前两支：
 - `<sessionId>:input:<messageId>` —— 用户输入预写行（`sessions.js#appendUserInputTurn`，先例，见 §1.8）。
-- `<sessionId>:host:subagent-snapshot:<runId>` —— **T12 运行中子 run 快照**（`internal.js#tryClaim` 在认领时刻、`attempts===1` 且 `trigger_kind` 为用户发起类时，经 `transcript-store.js#appendHostNoticeTurn` 写入）。形状与 `:input:` 同构（一条 `user` 消息、`content` 全 text、`meta.source='subagent-snapshot'`），`run_id=NULL`、`round` 复用现有 `MAX(round)`；`meta.source` 令展示端判 `synthetic` ⇒ UI 不可见（不写 `messages` 锚点、不进 DTO）。判据见 subagent-sessions §16。新宿主行命名空间一律走 `appendHostNoticeTurn`，复用同一套幂等/冲突/体积闸。
+- `<sessionId>:host:subagent-snapshot:<runId>` —— **T12 运行中子 run 快照**（`internal.js#tryClaim` 在认领时刻、`attempts===1` 且 `trigger_kind` 为用户发起类时，经 `transcript-store.js#appendHostNoticeTurn` 写入）。形状与 `:input:` 同构（一条 `user` 消息、`content` 全 text、`meta.source='subagent-snapshot'`），`run_id=NULL`、`round` 复用现有 `MAX(round)`；`meta.source` 令展示端判 `synthetic` ⇒ UI 不可见（不写 `messages` 锚点、不进 DTO）。判据见 subagent-sessions §17。新宿主行命名空间一律走 `appendHostNoticeTurn`，复用同一套幂等/冲突/体积闸。
 
 
 ### 1.11 快照表（run snapshot，crash-resume 的落点）**【已退役：迁移 `0041`，issue #640】**
