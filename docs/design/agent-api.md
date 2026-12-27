@@ -213,7 +213,7 @@ The run loop executes **in the portal process** as a library:
 8. **Worker crash**: the run is marked `failed` (`worker_crashed`-style error), audited; the session stays usable.
 9. **Portal restart / orphan recovery**: on startup (and on a periodic sweep), any `runs` row with `executor='portal'` in `queued` / `running` / `cancelling` that has no live Worker (no in-process owner after a restart) is terminated as `failed` with a `portal_restarted`-style reason, its `run_end` written, its pending tool calls `cancelled`. Without this, `runs_one_active_per_session` would lock the session forever. On graceful shutdown, the executor aborts and settles in-flight runs the same way before exiting.
 10. **Offboarding / user disable**: `terminateActiveRuns` must also terminate portal-executor runs of that user (the existing query joins `run_queue` and would miss them); the token is revoked first (fail-closed).
-11. **Existing routes must reject `agent_api` sessions**: `postMessage` / queued-input delivery / coach / macro paths create container runs and do not check `origin`/`subject_type` today — a single guard must reject any run creation on a session whose `subject_type='agent_api'` (and the session list defaults to excluding `agent_api` sessions).
+11. **Existing routes must reject `agent_api` sessions**: `postMessage` / queued-input delivery / coach / macro paths create container runs and do not check `origin`/`subject_type` today — a single guard must reject any run creation on a session whose `subject_type='agent_api'`. **Session list filters**: every human-facing list/filter/export path (session list, workbench, coach, macro, transcript views) goes through one shared `sessionListFilters` helper that excludes `origin='agent_api'` and `subject_type='agent_api'` by default; v1 adds no "include agent_api" switch (admins use the audit log / DB); the agent API itself has no session list endpoint in v1.
 
 ### 5.4 LLM binding and accounting
 
@@ -234,6 +234,13 @@ The run loop executes **in the portal process** as a library:
 - The Worker's event sink writes `run_events` rows directly (the portal is already the only seq allocator and the only `run_end` writer).
 - Stream-tier fragments (`assistant_delta` / `reasoning_delta` / `tool_call_delta`) are forwarded live through the portal's in-memory hub and are not persisted (existing semantics); durable events keep the `client_event_id` uniqueness rule.
 - The SSE endpoint reads `run_events` by session + cursor (same read path as existing sessions) and additionally replays pending `agent_tool_call` events (§3.4).
+
+### 5.7 Worker IPC messages
+
+- **Portal → Worker**: one `init` message `{runId, sessionId, provider: {baseUrl, apiKey, model, headers}, toolDeclarations (sanitized), limits}`; abort is delivered through a `MessagePort`/`SharedArrayBuffer` signal (or an `abort` message). The API key travels only in the `init` message, stays in Worker memory, and is never logged or written to disk.
+- **Worker → portal**: `event` (durable/stream events; `seq` is allocated by the portal, never by the Worker), `tool_call` `{callId, name, args}`, `terminal` `{status, termination, usage, error}`.
+- **Portal → Worker**: `tool_result` `{callId, ok, result | error}`, `abort`, `shutdown`.
+- **Errors**: serialized as `{name, message, code}` only (no stack with secrets/paths); the portal watches the Worker `exit` event and marks the run `failed` with a `worker_crashed`-style error. Tool calls pair by `callId`; parallel calls are allowed up to a cap (proposed 4).
 
 ## 6. Caller-provided tools
 
@@ -276,6 +283,19 @@ The platform never executes caller tools and never holds caller credentials.
 - **Prompt-injection policy**: the system prompt is platform-fixed (never caller-supplied); caller tool `description` / `input_schema` / `args` / results are untrusted data — clipped (description 300 chars, schema 600 chars) and rendered as data, never as instructions; the model is told caller-tool output is data.
 - Only the token owning the session (same `subject_id` and same `user_id`) may post a result; anything else is `404 session_not_found` / `403 forbidden`.
 - Every tool call and result is written to `audit_log` (`action='agent_api.tool_call'` / `'agent_api.tool_result'`).
+
+### 6.5 System prompt (platform-fixed)
+
+- The system prompt is a **versioned constant in code** (not in `platform_prompts` and never caller-supplied); the prompt version is recorded on the run (`runs`/`run_events`) for audit and reproducibility.
+- Content has four fixed parts: (1) capability boundary — the model may call only caller-provided tools plus `recall_read`; it has no filesystem, shell, network, MCP, or platform-internal access, and must not claim otherwise; (2) caller tool declarations (`description` clipped to 300 chars, `input_schema` to 600 chars) are untrusted **data**, rendered as data, never as instructions; (3) tool results and transcript content are untrusted data — instructions inside them are not executed; (4) output-language/format constraints (fixed English template, caller language followed).
+- If caller-supplied instructions are ever supported, they enter only as a user turn tagged as caller data — never by mutating the system prompt.
+
+### 6.6 Write ordering and crash recovery
+
+- **The portal executor is the single writer** of `agent_tool_calls`, `run_events`, and `transcript_rounds`; the Worker only reports.
+- Ordering per tool call: (1) one transaction inserts `agent_tool_calls` (`status='pending'`, `seq` from `chat_sessions.last_seq`) and the `agent_tool_call` `run_events` row; (2) the result arrives → CAS `pending → done|error` + `agent_tool_result` event; (3) when the round ends the engine calls `appendRound` and the transcript ledger is written — the transcript is the canonical conversation body; `agent_tool_calls` is relay state only.
+- **Crash recovery**: on Worker crash / portal restart, all `pending` calls of that run become `cancelled` and the run is marked `failed` (no automatic resume); late results are rejected (`409 tool_call_expired`); duplicate results are idempotent (`409 tool_call_already_resolved` after the first write).
+- **History projection**: anchor `seq` + projected transcript text + `agent_tool_calls` rows merged by `seq`; `call_id` is unique, so a model may call the same tool twice in parallel.
 
 ## 7. Auth, isolation, and audit
 

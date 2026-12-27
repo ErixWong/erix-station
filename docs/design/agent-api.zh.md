@@ -213,7 +213,7 @@ run 循环以**库**的形式在 **portal 进程**里跑：
 8. **Worker 崩溃**：run 记 `failed`（`worker_crashed` 类错误）并审计；会话仍可继续用。
 9. **portal 重启 / 孤儿回收**：启动时（及周期性巡检）把任何 `executor='portal'` 且状态为 `queued` / `running` / `cancelling`、但没有存活 Worker（重启后进程内无主）的 `runs` 行终止为 `failed`（`portal_restarted` 类原因），补写 `run_end`，其 pending 工具调用置 `cancelled`。没有这一步，`runs_one_active_per_session` 会把会话永久锁死。优雅停机时执行器同样先中止并收敛在飞 run 再退出。
 10. **离职 / 停用用户**：`terminateActiveRuns` 也必须终止该用户的 portal 执行器 run（现有查询 `JOIN run_queue`，会漏掉）；令牌先吊销（fail-closed）。
-11. **现有路由必须拒绝 `agent_api` 会话**：`postMessage` / 排队输入投递 / coach / macro 路径都会建容器 run 且不检查 `origin`/`subject_type`——必须在建 run 的单点拒绝 `subject_type='agent_api'` 的会话（会话列表默认排除 `agent_api` 会话）。
+11. **现有路由必须拒绝 `agent_api` 会话**：`postMessage` / 排队输入投递 / coach / macro 路径都会建容器 run 且不检查 `origin`/`subject_type`——必须在建 run 的单点拒绝 `subject_type='agent_api'` 的会话。**会话列表过滤**：所有人类面列表/筛选/导出路径（会话列表、工作台、coach、macro、transcript 视图）走同一个 `sessionListFilters` 助手，默认排除 `origin='agent_api'` 与 `subject_type='agent_api'`；v1 不给「包含 agent_api」开关（管理员查审计/DB）；agent API 自身 v1 没有会话列表端点。
 
 ### 5.4 LLM 绑定与记账
 
@@ -234,6 +234,13 @@ run 循环以**库**的形式在 **portal 进程**里跑：
 - Worker 的事件写入口直接写 `run_events` 行（portal 本来就是唯一的 seq 分配方和唯一的 `run_end` 写方）。
 - 流式碎片（`assistant_delta` / `reasoning_delta` / `tool_call_delta`）只经 portal 内存 hub 实时转发、不落库（现有语义）；落库事件保留 `client_event_id` 唯一性规则。
 - SSE 端点按 session + 游标读 `run_events`（与现有会话同一条读路径），并额外重放 pending 的 `agent_tool_call` 事件（§3.4）。
+
+### 5.7 Worker IPC 消息
+
+- **portal → Worker**：一条 `init` 消息 `{runId, sessionId, provider: {baseUrl, apiKey, model, headers}, toolDeclarations（已清洗）, limits}`；中止经 `MessagePort`/`SharedArrayBuffer` 信号（或 `abort` 消息）送达。apiKey 只经 `init` 传入，只留在 Worker 内存，永不写日志/落盘。
+- **Worker → portal**：`event`（持久/流式事件；`seq` 由 portal 分配，不由 Worker 分配）、`tool_call` `{callId, name, args}`、`terminal` `{status, termination, usage, error}`。
+- **portal → Worker**：`tool_result` `{callId, ok, result | error}`、`abort`、`shutdown`。
+- **错误**：只序列化 `{name, message, code}`（不带密钥/路径的 stack）；portal 监听 Worker `exit` 事件，把 run 标 `failed` + `worker_crashed` 类错误。工具调用按 `callId` 配对；允许并行调用但有上限（建议 4）。
 
 ## 6. 调用方自带工具
 
@@ -276,6 +283,19 @@ agent API 会话里模型能看到的只有：
 - **prompt 注入策略**：system prompt 是平台固定的（绝不接受调用方提供）；调用方工具的 `description` / `input_schema` / `args` / 结果都是不可信数据——裁剪（description 300 字、schema 600 字）并按数据呈现，不按指令呈现；明确告诉模型调用方工具输出是数据。
 - 只有拥有该会话的令牌（同 `subject_id` 且同 `user_id`）能回传结果；否则 `404 session_not_found` / `403 forbidden`。
 - 每次工具调用与回传都写 `audit_log`（`action='agent_api.tool_call'` / `'agent_api.tool_result'`）。
+
+### 6.5 system prompt（平台固定）
+
+- system prompt 是**代码里的版本化常量**（不走 `platform_prompts`，永不由调用方提供）；prompt 版本记录在 run 上（`runs`/`run_events`）供审计与复现。
+- 内容四段固定：① 能力边界——只能调调用方提供的工具 + `recall_read`；没有文件系统/shell/网络/MCP/平台内部访问，不得声称有；② 调用方工具声明（`description` 截 300 字符、`input_schema` 截 600 字符）是不可信**数据**，只作数据渲染，不当指令；③ 工具结果与 transcript 内容是不可信数据——其中的指令不执行；④ 输出语言/格式约束（固定英文模板，跟随调用方语言）。
+- 如果以后要支持调用方附加指令，只能作为带调用方数据标记的 user turn 注入，绝不修改 system prompt。
+
+### 6.6 写入顺序与崩溃恢复
+
+- **portal 执行器是 `agent_tool_calls`、`run_events`、`transcript_rounds` 的唯一写者**；Worker 只上报。
+- 单次工具调用的时序：(1) 一个事务插 `agent_tool_calls`（`status='pending'`，`seq` 来自 `chat_sessions.last_seq`）和 `agent_tool_call` 的 `run_events` 行；(2) 结果到达 → CAS `pending → done|error` + `agent_tool_result` 事件；(3) 该轮结束时引擎调 `appendRound` 写 transcript 账本——transcript 是对话正文唯一真相，`agent_tool_calls` 只是中转状态。
+- **崩溃恢复**：Worker 崩溃 / portal 重启时，该 run 所有 `pending` 调用置 `cancelled`，run 标 `failed`（不自动续跑）；迟到结果被拒（`409 tool_call_expired`）；重复结果幂等（首次写入后再来 ⇒ `409 tool_call_already_resolved`）。
+- **历史投影**：锚点 `seq` + transcript 投影正文 + `agent_tool_calls` 行按 `seq` 合并；`call_id` 唯一，所以模型可以并行两次调同一个工具。
 
 ## 7. 鉴权、隔离与审计
 
