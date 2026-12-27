@@ -5705,6 +5705,7 @@ Three key points:
 | U11 | `GET /api/internal/approvals/:id` | the fallback poll of the approval decision (§9.10) | read-only |
 | U12 | `POST /api/internal/runs/:id/release` | give up a claimed task deliberately (§9.11) | a repeated release returns the first result |
 | U13 | `POST /api/internal/subagent-sessions` | give a `delegate` child run its own session (§9.12a; issue #1288) | idempotent by `child_run_id` — a replay returns the **same** `run_id` and `claim_token` |
+| U15 | `POST /api/internal/subagent-control` | delegate **control plane** (list / status / result / tail / cancel) reading the **DB** (§9.12c; issue #1304 M3 T11a) | **read-only**: the only write is `cancel` (sets `cancelling`); the other four don't touch the DB ⇒ naturally idempotent; `cancel` is idempotent per child run id |
 | U14 | `PUT /api/internal/git-light` | store the git "end-of-day light" **facts** a low-privilege in-container scanner measured (§9.12b; issue #1274; table = migration `0071`) | **not idempotent by design** (volatile state): CAS on `base_version` — a stale report gets `409 version_conflict` + `details.current_version` and is simply overwritten next round; no `report_id`, no retry queue |
 | U13 | `PUT /api/internal/runs/:id/artifact` | **run terminal-state artifact bundle upload** (issue #64 R1, runner §6.6) | `UNIQUE(run_id, kind)`; a repeated upload gets 409 `artifact_exists` (no overwrite) |
 | S1 | `GET /api/internal/transcript/:key` | store: `load` (session scope, §9.8b, issue #81 P2) | read-only |
@@ -6593,6 +6594,28 @@ RETURNING version, received_at
 **Responses**: `200 {version, received_at}` (the new `version`, the server-side receive time). A CAS miss answers `409 version_conflict` with `details.current_version` (plus `details.base_version`) so the reporter's next round uses the truth as its base — including the "no row exists but `base_version` was not 0" case, which reports `current_version: 0`. There is **no `report_id` and no retry queue** by review decision: the counter exists for **ordering**, not for idempotency, and the correct disposition of a dropped snapshot is to be replaced by the next one.
 
 **Other errors**: `405` for any method other than PUT; `401 token_invalid` / `401 token_revoked` from the shared container-token door (§9.1) — this endpoint adds no door of its own and does not require `X-Claim-Token` (a snapshot belongs to "this FDE and this directory", not to a run; gating it on a lease would mean nobody reports the light while everyone is busy running).
+
+### 9.12c `POST /api/internal/subagent-control` (U15: delegate control plane reads the DB, issue #1304 M3 T11a)
+
+Upstream `erix-agent@0.40.1`'s `createDelegateTool` has **no injectable roster read** (`rosterDir` file read is hard-coded in the library).
+The station's ruling: the **engine keeps writing** roster / lease files for its own bookkeeping, but the **read side's single source of truth becomes the DB** — the host intercepts non-`run` actions in the `execute` wrapper of `runner/lib/delegation.js` and routes them via the `subagent_control_request` IPC → agentd → this endpoint (full chain in `docs/design/subagent-sessions.md` §16 / `.zh.md` §16). After deleting the roster files, all five actions still answer correctly.
+
+- **Auth**: the container token is already verified at the internal-channel entry; `X-Claim-Token` is the **parent run's derivation right** (same as U13: mismatch or expired lease ⇒ `409 lease_lost`; parent not owned by this container ⇒ `403`; claimed by another container ⇒ `409 parent_container_mismatch`).
+- **Request body** (whitelist only; extra fields ignored):
+
+  ```json
+  { "parent_run_id": "<uuid>", "action": "list | status | result | tail | cancel",
+    "child_run_id": "sub-<uuid>", "limit": 8 }
+  ```
+
+  A non-uuid `parent_run_id` ⇒ `400 validation_failed`. Children are scoped by the **parent session** (`chat_sessions.parent_session_id`), not by parent run — so across runs (the parent dispatches then exits, results fetched by a later run in the same session) all children of this session stay visible. A `child_run_id` outside this session ⇒ `{ok:false,reason:'not_found'}` (does not leak existence).
+- **Response body** matches the upstream delegate tool's per-action shapes verbatim (`sendJson(res, 200, result)`):
+  - `list`: `{ok:true, records:[RosterRecord…], corrupt:[], interrupted:[], foreignOwned:[], unverified:[]}` (ascending by createdAt; empty = `[]`; the DB version has no file-read-only buckets ⇒ always empty). `RosterRecord.state` is a closed 5-value set: `queued/running/completed/aborted/failed` (no invented states).
+  - `status`: `{ok:true, record}` or `{ok:false, reason:'not_found', runId}`.
+  - `result`: active ⇒ `{ok:false, reason:'still_running', runId, state}`; terminal ⇒ `{ok:true, runId, state, endedAt, termination}` plus `text`/`truncated`/`error` only when present (no key if absent; `text` clipped to 4000, `error` to 1000); missing ⇒ `{ok:false, reason:'not_found', runId}`.
+  - `tail`: `{ok:true, runId, state, updatedAt, rows:[{seq, round?, kind, role?, tool?, argsDigest?, text}], truncated, readAt}` (limit default 8 / max 20, each row's text clipped to 300, out-of-range clamped without error; rows = projection of the child ledger folded with the engine's same algorithm; no ledger ⇒ `{ok:false, reason:'no_transcript', runId, state, updatedAt}`).
+  - `cancel`: only when the child belongs to this parent session and `runs.status IN (queued, running, cancelling)` ⇒ `{ok:true, runId, aborted:true}`; already terminal / missing ⇒ `{ok:false, reason:'not_running'|'not_found', runId}`. **Never writes `finished` directly**: sets `cancelling` + `cancel_requested_at`; the stop converges via agentd heartbeat.
+- Business-level `not_found`/`not_running`/`still_running`/`invalid_input`/`unknown_action` are answers, not errors ⇒ **200** + `{ok:false, …}` (the tool never throws).
 
 ### 9.13 Error codes and retry policy (the internal channel)
 
