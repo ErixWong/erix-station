@@ -606,12 +606,11 @@ The whole block is **best-effort**: entirely wrapped in `try/catch`, failure onl
 | worker's `system` assembly does not reference the snapshot (guards against moving it into the system prompt later) | same file (source lock) |
 | Display: projection marks `synthetic`+`source`, `userTurnTexts` is empty, `projectSessionMessages` yields exactly 1 user bubble and claims no anchor, `fetchInputTextByMessageId` still returns the original input | `portal/test/session-view-subagent-snapshot.test.js` |
 
-## 18. Pending decision: concurrent writes to the same project directory (issue #1305)
+## 18. Concurrent writes to the same project directory (issue #1305 ruling)
 
-D8 (revised) makes the project directory the isolation unit and defers a per-project write lock until parallel execution truly requires it. Background children make that moment arrive: the parent can start a new run while a background child is still writing the same `cwd`. This needs a product ruling (issue #1305) before implementation:
+**Ruling: no platform-level lock or write-type restriction (option 3).** Concurrent writes to the same `cwd` are accepted; the user / model self-governs with git.
 
-1. Limit to one writing background child per project — **not sufficient alone**: the parent's new run can still write concurrently unless it is also queued behind the child, which blocks the user's foreground interaction.
-2. Background children run through the `review_only` gate (`RUN_REVIEW_ONLY=1`, `runner/lib/review-tools.js` keeps only `readFile` / `searchText` / `tree`; no shell / write / notes) — **proposed for v1**: zero new mechanism, no concurrent writes; a background child can read/analyse but not persist files.
-3. Accept concurrent writes, user self-governs with git — silent overwrite/half-written files, not recommended.
-
-If a later version needs writing background children, add a project-level write lock that both parent and child respect.
+- Collisions surface as ordinary tool errors (edit anchor missing, `git` index lock, failing tests, conflicting diffs) — the LLM reads the error and decides how to repair it. No platform-side serialization.
+- Parent and child writing the same directory at the same moment is not the normal path (children are background; the parent usually ends its turn after dispatching), and when it happens the same error-repair loop applies.
+- The realistic concurrency is **several subagents on the same project**. When isolation is wanted, use git worktrees — a user/agent-level practice, not a platform-managed feature (D8 revised removed platform worktree management).
+- Rejected: (1) one-writing-child-per-project lock — does not cover parent-vs-child without serializing the user's foreground, and adds a lock/deadlock surface; (2) forcing background children through the `review_only` gate — removes write/shell capability, so background children could only analyse, not implement.
