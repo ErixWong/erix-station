@@ -28,16 +28,28 @@ const CONFIG = {
 };
 const quietLog = () => ({ log() {}, warn() {}, error() {} });
 
-/** 记录型假 pool：跑通 onboardFde 全链，并把 api_tokens 的两条写路径（revoke / insert）记下来。 */
-function makePool({ dbRow = null } = {}) {
+/** 记录型假 pool：跑通 onboardFde 全链，并把 api_tokens 的两条写路径（revoke / insert）记下来。
+ * 评审阻断项 2 增强：
+ *   · 维一个**真实** api_tokens 存（seedApiTokens 可预置旧令牌行），供原子性/回滚断言；
+ *   · connect() 支持 BEGIN 快照 / COMMIT 丢弃 / ROLLBACK 还原（能真的撤销 revoke+insert）；
+ *   · failMintOnce=true 让下一条 INSERT INTO api_tokens 招错（模拟轮换中途失败 ⇒ 验证 ROLLBACK）。 */
+function makePool({ dbRow = null, seedApiTokens = [], failMintOnce = false } = {}) {
   let portSeq = 22000;
   const calls = [];
   const apiTokenInserts = [];
   const apiTokenRevs = [];
   const containerWrites = [];
+  let apiTokens = seedApiTokens.map((r) => ({ name: null, revoked_at: null, ...r }));
+  let seq = 0;
+  let mintShouldFail = failMintOnce;
+  let snapshot = null; // 事务撤销快照（BEGIN 拍、COMMIT 丢、ROLLBACK 还原）。
   const query = async (text, params = []) => {
     const s = String(text).replace(/\s+/g, ' ').trim();
     calls.push(s);
+    const head = s.split(' ')[0].toUpperCase();
+    if (head === 'BEGIN') { snapshot = apiTokens.map((r) => ({ ...r })); return { rows: [] }; }
+    if (head === 'COMMIT') { snapshot = null; return { rows: [] }; }
+    if (head === 'ROLLBACK') { if (snapshot) apiTokens = snapshot.map((r) => ({ ...r })); snapshot = null; return { rows: [] }; }
     if (s.includes('FROM users WHERE fde_name')) {
       return { rows: [{ id: 'u-alice', fde_name: 'alice', login: 'alice', status: 'active' }] };
     }
@@ -61,17 +73,29 @@ function makePool({ dbRow = null } = {}) {
       containerWrites.push({ kind: 'update', s });
       return { rows: [] };
     }
+    // ensureContainerToken 的存在探测（#1339 评审阻断项 2）：kind='container' AND container_id=$1 AND token_hash=$2。
+    if (s.includes('FROM api_tokens') && s.includes('container_id = $1') && s.includes('token_hash = $2')) {
+      const rows = apiTokens
+        .filter((x) => x.kind === 'container' && x.container_id === params[0] && x.token_hash === params[1] && x.revoked_at === null)
+        .map((x) => ({ id: x.id }));
+      return { rows, rowCount: rows.length };
+    }
     // 双写的两条 api_tokens 语句：
-    //   吊销旧容器令牌（revokeContainerTokens：按 container_id）
+    //   吊销旧容器令牌（revokeContainerTokens：按 container_id）——真实作用于存。
     if (s.includes('UPDATE api_tokens SET revoked_at') && s.includes('container_id = $1')) {
       apiTokenRevs.push({ containerId: params[0], s });
-      return { rows: [], rowCount: 1 };
+      let n = 0; const now = new Date();
+      for (const t of apiTokens) if (t.kind === 'container' && t.container_id === params[0] && t.revoked_at === null) { t.revoked_at = now; n++; }
+      return { rows: [], rowCount: n };
     }
-    //   插一条新容器令牌（mintToken kind='container'）
+    //   插一条新容器令牌（mintToken kind='container'）——真实落存；failMintOnce 时招错。
     if (s.includes('INSERT INTO api_tokens')) {
       const [userId, name, tokenHash, kind, containerId] = params;
       apiTokenInserts.push({ userId, name, tokenHash, kind, containerId, s });
-      return { rows: [{ id: 'at-1', name, scopes: [], created_at: new Date() }] };
+      if (mintShouldFail) { mintShouldFail = false; throw new Error('fake: mint INSERT 失败（模拟轮换中途出错）'); }
+      const id = `at-${++seq}`;
+      apiTokens.push({ id, user_id: userId, name, token_hash: tokenHash, kind, container_id: containerId ?? null, revoked_at: null });
+      return { rows: [{ id, name, scopes: [], created_at: new Date() }] };
     }
     if (s.startsWith('INSERT INTO materialize_revisions')) return { rows: [{ revision: 1 }] };
     if (s.startsWith('INSERT INTO route_revisions')) return { rows: [{ revision: 1 }] };
@@ -80,7 +104,11 @@ function makePool({ dbRow = null } = {}) {
     return { rows: [] };
   };
   const client = { query, release() {} };
-  return { pool: { query, connect: async () => client, end: async () => {} }, calls, apiTokenInserts, apiTokenRevs, containerWrites };
+  return {
+    pool: { query, connect: async () => client, end: async () => {} },
+    calls, apiTokenInserts, apiTokenRevs, containerWrites,
+    get apiTokens() { return apiTokens; },
+  };
 }
 
 function makeDocker() {
@@ -129,4 +157,54 @@ test('onboardFde 轮换：库里有行需重建 → 先按 container_id 吊销�
   const revokeIdx = f.calls.findIndex((c) => c.includes('UPDATE api_tokens SET revoked_at') && c.includes('container_id = $1'));
   const insertIdx = f.calls.findIndex((c) => c.includes('INSERT INTO api_tokens'));
   assert.ok(revokeIdx >= 0 && insertIdx >= 0 && revokeIdx < insertIdx, '先吊销再插新行');
+});
+
+// 事务窗口定位：拿紧邻 revoke 之前的 BEGIN、紧邻 insert 之后的 COMMIT（避开 allocateNetwork 自己的 BEGIN/COMMIT）。
+function txWindow(calls, revokeIdx, insertIdx) {
+  let begin = -1;
+  for (let i = 0; i < revokeIdx; i++) if (calls[i] === 'BEGIN') begin = i;
+  let commit = -1;
+  for (let i = insertIdx; i < calls.length; i++) if (calls[i] === 'COMMIT') { commit = i; break; }
+  return { begin, commit };
+}
+
+test('#1339 阻断项2：轮换在一个事务内完成——旧令牌立即失效、新行已插、且 BEGIN…COMMIT 包裹', async () => {
+  const f = makePool({
+    dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null },
+    seedApiTokens: [{ id: 'at-old', user_id: 'u-alice', token_hash: 'old-container-hash', kind: 'container', container_id: 'c-old' }],
+  });
+  await onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() });
+
+  const revokeIdx = f.calls.findIndex((c) => c.includes('UPDATE api_tokens SET revoked_at') && c.includes('container_id = $1'));
+  const insertIdx = f.calls.findIndex((c) => c.includes('INSERT INTO api_tokens'));
+  const { begin, commit } = txWindow(f.calls, revokeIdx, insertIdx);
+  assert.ok(begin >= 0, '写 containers + revoke + insert 必须包在 BEGIN 事务内');
+  assert.ok(commit > insertIdx, '事务必须 COMMIT');
+  assert.ok(begin < revokeIdx && revokeIdx < insertIdx && insertIdx < commit, 'revoke+insert 落在同一事务窗口内（旧行与新行同事务可见）');
+
+  // 旧令牌已吊销 + 新行活跃 ⇒ 轮换后旧令牌立即失效。
+  const old = f.apiTokens.find((t) => t.token_hash === 'old-container-hash');
+  assert.ok(old && old.revoked_at !== null, '旧容器令牌必须被吊销（轮换后旧令牌立即失效）');
+  const fresh = f.apiTokens.filter((t) => t.kind === 'container' && t.container_id === 'c-old' && t.revoked_at === null);
+  assert.equal(fresh.length, 1, '恰有一条新的活跃容器令牌');
+  assert.notEqual(fresh[0].token_hash, 'old-container-hash', '新行是当前 token、不是旧行复活');
+});
+
+test('#1339 阻断项2：轮换中途 mint 失败 ⇒ ROLLBACK，旧令牌仍有效、不留半写', async () => {
+  const f = makePool({
+    dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null },
+    seedApiTokens: [{ id: 'at-old', user_id: 'u-alice', token_hash: 'old-container-hash', kind: 'container', container_id: 'c-old' }],
+    failMintOnce: true,
+  });
+  await assert.rejects(
+    () => onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() }),
+  );
+  // ROLLBACK 后：旧令牌的吊销被撤销（仍有效）、且不留下未配对的半写新行。
+  const old = f.apiTokens.find((t) => t.token_hash === 'old-container-hash');
+  assert.ok(old, '旧令牌行仍在（吊销未删行）');
+  assert.equal(old.revoked_at ?? null, null, 'ROLLBACK 后旧令牌仍有效（吊销被撤销）');
+  assert.equal(
+    f.apiTokens.filter((t) => t.kind === 'container' && t.container_id === 'c-old' && t.revoked_at === null).length,
+    1, '只剩旧这一条活跃令牌，没有半写的新行',
+  );
 });

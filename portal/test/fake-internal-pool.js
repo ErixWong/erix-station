@@ -108,7 +108,13 @@ export class FakeInternalPool {
     //   找不到对应 api_tokens 行（旧测试只种子了 containers.runner_token_hash）⇒ 回空行，上层回落到旧列分支。
     if (sql.includes('FROM api_tokens t') && sql.includes('JOIN containers c')) {
       const tokenHash = params[0];
-      const t = this.apiTokens.find((x) => x.token_hash === tokenHash && x.kind === 'container');
+      // #1339 评审阻断项 3：按 SQL 文本决定语义，不在 JS 里自己筛（否则生产漏谓词时本 fake 仍绿）。
+      //   SQL 含 `kind = 'container'` 才按 kind 筛；不含 ⇒ 任意 kind 都能命中（漏谓词会变红）。
+      //   SQL 含 `COALESCE(t.revoked_at` 才把容器 revoked_at 合并进来；否则只看令牌自行的 revoked_at。
+      const requireContainerKind = /kind\s*=\s*'container'/.test(sql);
+      const coalesceContainerRevoked = /COALESCE\(\s*t\.revoked_at/.test(sql);
+      const t = this.apiTokens.find((x) => x.token_hash === tokenHash
+        && (!requireContainerKind || x.kind === 'container'));
       if (!t) return { rows: [] };
       const c = this.containers.find((x) => x.id === t.container_id);
       if (!c) return { rows: [] };
@@ -120,7 +126,8 @@ export class FakeInternalPool {
             container_id: c.id,
             user_id: c.user_id,
             // COALESCE(t.revoked_at, c.revoked_at)：任一已吊销 ⇒ 非 NULL ⇒ 上层 token_revoked。
-            revoked_at: t.revoked_at ?? c.revoked_at ?? null,
+            // SQL 未写 COALESCE 时只看 t.revoked_at（按 SQL 说的做）。
+            revoked_at: coalesceContainerRevoked ? (t.revoked_at ?? c.revoked_at ?? null) : (t.revoked_at ?? null),
             container_status: c.status ?? 'running',
             fde_name: c.fde_name,
             container_name: c.container_name,

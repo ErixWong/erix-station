@@ -17,7 +17,8 @@ import { ensureDirSafe } from './fsutil.js';
 import { parseCidr, intToIp, allocateNetwork } from './ipam.js';
 import { hashToken } from './auth.js';
 // #1339 切片 0a：容器令牌双写到统一的 api_tokens（kind='container'）。
-import { mintToken, revokeContainerTokens } from './api-tokens.js';
+// #1339 评审阻断项 2：另引入 ensureContainerToken——adopt/复用分支幂等补写当前令牌的统一行。
+import { mintToken, revokeContainerTokens, ensureContainerToken } from './api-tokens.js';
 import { enqueueRouteChange } from './outbox.js';
 import { provisionFdePreviewPorts } from './portalloc.js';
 import { allocSeq } from './seq.js';
@@ -873,34 +874,86 @@ export async function withFdeProvisioningLock(pool, fdeName, fn) {
   return withFdeLock(pool, fdeName, fn, { requireLock: true });
 }
 
+/** #1339 评审阻断项 2：把一个回调跑在**同一个数据库事务**里。
+ *  - `pool.connect()` 可用 ⇒ BEGIN / fn(client) / COMMIT，失败 ROLLBACK 后重抛（保证原子）；
+ *  - `pool.connect` 不存在或调用失败 ⇒ 退化为直调 `pool.query`（兼容只实现 query、或 connect 招错
+ *    的测试替身；与 withFdeLock 对 connect 失败的回退口径一致）。
+ * 退化路径不开事务（无 BEGIN/COMMIT），但行为与旧直调一致；真库总走事务路径。
+ * @param fn 接一个带 .query 的查询面（client 或直调门面）。
+ */
+async function runInTx(pool, fn) {
+  let client = null;
+  if (typeof pool.connect === 'function') {
+    try {
+      client = await pool.connect();
+    } catch {
+      client = null; // connect 不可用（测试替身故意抛错）⇒ 下面退化。
+    }
+  }
+  if (!client) {
+    return fn({ query: (text, params) => pool.query(text, params) });
+  }
+  try {
+    await client.query('BEGIN');
+    const out = await fn(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* 撤销失败不掩盖原错 */ }
+    throw err;
+  } finally {
+    client.release?.();
+  }
+}
+
+/** #1339 评审阻断项 2：事务化地「写 containers 行 + 吊销旧容器令牌 + 插新容器令牌」。
+ * writeContainer(q) 在事务内写 containers（INSERT/UPDATE），返回 { containerId, ownerUserId }；
+ * 拿到 containerId 后同事务内 revokeContainerTokens + mintToken(kind='container')。
+ * 拿不到 containerId（旧 fake 不回 RETURNING）⇒ 只写 containers、不双写（与旧行为一致）。
+ * @returns {Promise<string|null|undefined>} 容器 id（供调用方记录）。
+ */
+async function writeContainerTokenTx(pool, { userId, tokenHash, writeContainer }) {
+  return runInTx(pool, async (q) => {
+    const { containerId, ownerUserId } = await writeContainer(q);
+    if (containerId) {
+      await revokeContainerTokens(q, { containerId });
+      await mintToken(q, { userId: ownerUserId ?? userId, name: null, tokenHash, kind: 'container', containerId });
+    }
+    return containerId;
+  });
+}
+
 /** 同步 upsert containers 行（F7/F8：ON CONFLICT 幂等 + 含 token hash），消除 DB/容器分裂。
  * #1339 切片 0a（双写）：旧列 runner_token_hash 写入保持原样；同一时刻把新 token 同步到 api_tokens（
  * 先吊销该容器旧的 kind='container' 行，再插一条 kind='container'）。旧列留给后续 contract 删。
  * RETURNING id, user_id 供双写拿回容器号（ON CONFLICT 两条分支都回行）。 */
 async function upsertContainerRow(pool, { userId, fdeName, containerName, tokenHash, image, agentVersion }) {
-  const res = await pool.query(
-    `INSERT INTO containers (user_id, fde_name, container_name, runner_token_hash, token_generation, status, image, agent_version)
-     VALUES ($1, $2, $3, $4, 1, 'creating', $5, $6)
-     ON CONFLICT (fde_name) DO UPDATE SET
-       container_name = EXCLUDED.container_name,
-       runner_token_hash = EXCLUDED.runner_token_hash,
-       token_generation = containers.token_generation + 1,
-       status = 'creating',
-       revoked_at = NULL,  -- issue #22 F1：deprovision→重新 provision 的同一行必须清吊销标记，否则新 agentd 永久 401 DOA
-       image = EXCLUDED.image,
-       agent_version = EXCLUDED.agent_version,
-       rotated_at = now(),
-       updated_at = now()
-     RETURNING id, user_id`,
-    [userId, fdeName, containerName, tokenHash, image, agentVersion],
-  );
-  const row = res.rows?.[0];
-  const containerId = row?.id;
-  // 双写 api_tokens：拿不到容器号（旧 fake pool 不回 RETURNING）则跳过，不伤既有行为。
-  if (containerId) {
-    await revokeContainerTokens(pool, { containerId });
-    await mintToken(pool, { userId: row.user_id ?? userId, name: null, tokenHash, kind: 'container', containerId });
-  }
+  // #1339 评审阻断项 2：写 containers 行 + 吊销旧容器令牌 + 插新行放同一事务（runInTx）。
+  // 旧列 runner_token_hash 写入保持原样；RETURNING id,user_id 供双写拿回容器号（ON CONFLICT 两分支都回行）。
+  await writeContainerTokenTx(pool, {
+    userId,
+    tokenHash,
+    writeContainer: async (q) => {
+      const res = await q.query(
+        `INSERT INTO containers (user_id, fde_name, container_name, runner_token_hash, token_generation, status, image, agent_version)
+         VALUES ($1, $2, $3, $4, 1, 'creating', $5, $6)
+         ON CONFLICT (fde_name) DO UPDATE SET
+           container_name = EXCLUDED.container_name,
+           runner_token_hash = EXCLUDED.runner_token_hash,
+           token_generation = containers.token_generation + 1,
+           status = 'creating',
+           revoked_at = NULL,  -- issue #22 F1：deprovision→重新 provision 的同一行必须清吊销标记，否则新 agentd 永久 401 DOA
+           image = EXCLUDED.image,
+           agent_version = EXCLUDED.agent_version,
+           rotated_at = now(),
+           updated_at = now()
+         RETURNING id, user_id`,
+        [userId, fdeName, containerName, tokenHash, image, agentVersion],
+      );
+      const row = res.rows?.[0];
+      return { containerId: row?.id, ownerUserId: row?.user_id };
+    },
+  });
 }
 
 /**
@@ -997,6 +1050,14 @@ export async function reconcileOnce(pool, config, { docker, log = console } = {}
               WHERE user_id = $1 AND status <> 'removed'`,
             [row.user_id, res.image ?? null],
           );
+          // #1339 评审阻断项 2：adopt（本轮没创建）也要幂等补上统一令牌——迁移前旧容器 /
+          // 之前双写失败的容器会一直缺 kind='container' 的 api_tokens 行。进 adopt 分支意味着
+          // 容器 env token 与 dbHash 一致（否则上方已重建），故用 dbHash 作当前令牌 hash。
+          if (row.container_id && dbHash) {
+            await runInTx(pool, (q) => ensureContainerToken(q, {
+              containerId: row.container_id, userId: row.user_id, tokenHash: dbHash,
+            }));
+          }
           if (res.started) {
             await pool.query(
               `UPDATE containers SET status = 'running', updated_at = now()
@@ -1205,35 +1266,42 @@ export async function onboardFde(pool, config, {
           WHERE id = $1 AND status <> 'removed'`,
         [dbRow.id, existing.data?.Config?.Image ?? existing.data?.Image ?? null],
       );
+      // #1339 评审阻断项 2：复用（未重建）也要幂等补上统一令牌——迁移前旧容器 / 之前双写失败的
+      // 容器会一直缺 kind='container' 的 api_tokens 行。tokenHash = 当前复用的 dbRow.runner_token_hash；
+      // 事务化（与轮换同口径）：已有则无操作，缺则同事务内吊销旧行+插新行。
+      await runInTx(pool, (q) => ensureContainerToken(q, {
+        containerId: dbRow.id, userId, tokenHash: dbRow.runner_token_hash,
+      }));
     } else {
       ({ token, tokenHash } = generateRunnerToken());
       needRecreate = true;
-      if (dbRow) {
-        await pool.query(
-          `UPDATE containers SET runner_token_hash = $2, token_generation = token_generation + 1,
-              status = 'creating', revoked_at = NULL, rotated_at = now(),
-              image = COALESCE($3, image), updated_at = now() WHERE id = $1`,
-          // issue #404：这条 UPDATE 马上会跟一次 create（用的就是 config.fdeImage），所以此刻写
-          // 期望值是真话；status='creating' 也已经把"还没起来"标了出来。
-          [dbRow.id, tokenHash, config.fdeImage ?? null],
-        );
-        containerId = dbRow.id;
-      } else {
-        const row = await pool.query(
-          `INSERT INTO containers
-             (user_id, fde_name, container_name, runner_token_hash, token_generation, status, image, agent_version, git_provider)
-           VALUES ($1, $2, $3, $4, 1, 'creating', $5, $6, $7)
-           RETURNING id`,
-          [userId, fdeName, containerName, tokenHash, config.fdeImage, config.fdeAgentVersion ?? 'dev', gitHost?.provider ?? null],
-        );
-        containerId = row.rows[0].id;
-      }
-      // #1339 切片 0a（双写）：token 轮换/重建后，旧列已写新 hash（上方 UPDATE/INSERT 原样保留）；
-      // 同步把新 token 写进 api_tokens：先吊销该容器旧的 kind='container' 行，再插一条新的。
-      if (containerId) {
-        await revokeContainerTokens(pool, { containerId });
-        await mintToken(pool, { userId, name: null, tokenHash, kind: 'container', containerId });
-      }
+      // #1339 评审阻断项 2：写 containers 行 + 吊销旧容器令牌 + 插新行放同一事务（writeContainerTokenTx）。
+      // 旧列 UPDATE/INSERT 原样保留；拿不到 containerId 时只写 containers、不双写（与旧行为一致）。
+      containerId = await writeContainerTokenTx(pool, {
+        userId,
+        tokenHash,
+        writeContainer: async (q) => {
+          if (dbRow) {
+            await q.query(
+              `UPDATE containers SET runner_token_hash = $2, token_generation = token_generation + 1,
+                  status = 'creating', revoked_at = NULL, rotated_at = now(),
+                  image = COALESCE($3, image), updated_at = now() WHERE id = $1`,
+              // issue #404：这条 UPDATE 马上会跟一次 create（用的就是 config.fdeImage），所以此刻写
+              // 期望值是真话；status='creating' 也已经把"还没起来"标了出来。
+              [dbRow.id, tokenHash, config.fdeImage ?? null],
+            );
+            return { containerId: dbRow.id };
+          }
+          const inserted = await q.query(
+            `INSERT INTO containers
+               (user_id, fde_name, container_name, runner_token_hash, token_generation, status, image, agent_version, git_provider)
+             VALUES ($1, $2, $3, $4, 1, 'creating', $5, $6, $7)
+             RETURNING id`,
+            [userId, fdeName, containerName, tokenHash, config.fdeImage, config.fdeAgentVersion ?? 'dev', gitHost?.provider ?? null],
+          );
+          return { containerId: inserted.rows[0].id };
+        },
+      });
     }
 
     ensureUserSpaceMountDirs({

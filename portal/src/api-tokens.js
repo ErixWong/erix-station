@@ -55,6 +55,10 @@ export async function mintToken(pool, { userId, name, tokenHash, kind = 'agent_a
 export async function findActiveByToken(pool, token) {
   if (!token || typeof token !== 'string') return null;
   const tokenHash = hashApiToken(token);
+  // #1339 评审阻断项 1：通用 Bearer 认证（resolveSession 的 token 分支）**只认 agent_api 令牌**。
+  // 切片 0a 双写后容器令牌（kind='container'）的 hash 也在 api_tokens 里；若本查询不限定 kind，
+  // 容器令牌会被折成一个普通用户会话、能打遍所有 requireSession 路由（容器令牌本应只打
+  // /api/internal/*；路由白名单是后续 #1340，本单先堵这个洞）。
   const res = await pool.query(
     `SELECT t.id AS token_id, t.name, t.scopes, t.created_at, t.last_used_at, t.kind, t.container_id,
             u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source,
@@ -64,6 +68,7 @@ export async function findActiveByToken(pool, token) {
        JOIN roles r ON r.id = u.role_id
       WHERE t.token_hash = $1
         AND t.revoked_at IS NULL
+        AND t.kind = 'agent_api'
         AND u.status = 'active'`,
     [tokenHash],
   );
@@ -194,6 +199,29 @@ export async function revokeContainerTokens(pool, { containerId }) {
     [containerId],
   );
   return res.rowCount ?? res.rows?.length ?? 0;
+}
+
+/**
+ * 幂等修复（#1339 评审阻断项 2）：确保 `api_tokens` 里有「当前容器 token」对应的活跃行（kind='container'）。
+ * 迁移前的旧容器 / 之前双写失败的容器会一直缺这条行 ⇒ 这里补上；已有 ⇒ 什么都不做。
+ * 语义：查 `kind='container' AND container_id=$1 AND token_hash=$2 AND revoked_at IS NULL` 有无活跃行；
+ *   有 ⇒ 直接返回（幂等，不吊销、不插）；
+ *   无 ⇒ 先吊销该容器旧的未吊销 container 令牌，再插一条新行（与轮换一致，永不删行）。
+ * 只做 `pool.query`（幂等、可安全重放）；调用方若需原子性可自行包事务（provisioner 的 adopt/复用分支即如此）。
+ * @param pool 查询面（真库 client 或 pool，只要求有 .query）。
+ * @returns {Promise<{created:boolean, reason:string}>}
+ */
+export async function ensureContainerToken(pool, { containerId, userId, tokenHash }) {
+  if (!containerId || !tokenHash) return { created: false, reason: 'missing_args' };
+  const existing = await pool.query(
+    `SELECT id FROM api_tokens
+      WHERE kind = 'container' AND container_id = $1 AND token_hash = $2 AND revoked_at IS NULL`,
+    [containerId, tokenHash],
+  );
+  if (existing.rows?.length) return { created: false, reason: 'already_present' };
+  await revokeContainerTokens(pool, { containerId });
+  await mintToken(pool, { userId, name: null, tokenHash, kind: 'container', containerId });
+  return { created: true, reason: 'inserted' };
 }
 
 /** 按 login 解析目标用户 id（管理员代签用）；不存在 → null（404）。 */

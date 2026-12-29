@@ -274,7 +274,13 @@ test('reconcileOnce：DB 说该有而 Docker 没有 → 重建；孤儿容器 �
     audit: [],
     containerUpserts: [],
     orphanRemovedRows: [],
+    // #1339 评审阻断项 2：reconcile 重建的双写也须真实落 api_tokens、且走事务。
+    apiTokenInserts: [],
+    apiTokenRevs: [],
+    txnHeads: [],
     async query(sql, params = []) {
+      const head = String(sql).trim().toUpperCase();
+      if (head === 'BEGIN' || head === 'COMMIT' || head === 'ROLLBACK') { this.txnHeads.push(head); return { rows: [] }; }
       if (sql.includes('FROM users u') && sql.includes('JOIN fde_networks n')) {
         return {
           rows: [
@@ -299,7 +305,18 @@ test('reconcileOnce：DB 说该有而 Docker 没有 → 重建；孤儿容器 �
       // F8：对账创建容器时同步 upsert containers 行（含 token hash）
       if (sql.includes('INSERT INTO containers') && sql.includes('ON CONFLICT (fde_name)')) {
         this.containerUpserts.push({ user_id: params[0], fde_name: params[1], token_hash: params[3] });
-        return { rows: [] };
+        // #1339 评审阻断项 2：RETURNING id,user_id ⇒ 双写拿得到容器号（旧 fake 回空行 ⇒ 跳过双写）。
+        return { rows: [{ id: 'c1', user_id: params[0] }] };
+      }
+      // #1339 评审阻断项 2：双写的两条 api_tokens 语句（吊销旧行 + 插新行），真实记录以便断言。
+      if (sql.includes('UPDATE api_tokens SET revoked_at') && sql.includes('container_id = $1')) {
+        this.apiTokenRevs.push({ containerId: params[0] });
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes('INSERT INTO api_tokens')) {
+        const [userId, name, tokenHash, kind, containerId] = params;
+        this.apiTokenInserts.push({ userId, name, tokenHash, kind, containerId });
+        return { rows: [{ id: 'at1', name, scopes: [], created_at: new Date() }] };
       }
       if (sql.includes('INSERT INTO audit_log')) {
         // provisioner 的 SQL 把 action 作为字面量，target/details 为参数（容器/网络两条孤儿路径）。
@@ -402,6 +419,84 @@ test('reconcileOnce：DB 说该有而 Docker 没有 → 重建；孤儿容器 �
   assert.equal(pool.containerUpserts.length, 1);
   assert.ok(pool.containerUpserts[0].token_hash, 'upsert 含 runner_token_hash');
   assert.equal(pool.containerUpserts[0].fde_name, 'alice');
+  // #1339 评审阻断项 2：reconcile 重建也必须双写统一令牌（kind='container'）、挂本次 RETURNING 的容器号，且走事务。
+  assert.equal(pool.apiTokenInserts.length, 1, 'reconcile 重建必须双写一条 kind=container 统一令牌');
+  assert.equal(pool.apiTokenInserts[0].kind, 'container');
+  assert.equal(pool.apiTokenInserts[0].containerId, 'c1', '双写挂本次 RETURNING 的容器号（非空行才双写）');
+  assert.ok(pool.txnHeads.includes('BEGIN') && pool.txnHeads.includes('COMMIT'), 'reconcile 双写必须走事务（BEGIN…COMMIT）');
+});
+
+test('reconcileOnce adopt（未重建）：缺统一令牌则补插、已有则不动（#1339 评审阻断项 2）', async () => {
+  const plain = 'tok_adopt_plain';
+  const H = hashToken(plain);
+  const qlog = { log() {}, warn() {}, error() {} };
+  const config = {
+    userSpaceRoot: RECONCILE_USER_SPACE_ROOT,
+    userSpaceRootHost: '/tmp/erix-users-test',
+    fdeUid: SELF_UID, fdeGid: SELF_GID,
+    fdeImage: 'traefik/whoami', fdeCmd: ['-port', '4000'], fdeMemoryLimit: '512m',
+    fdeAgentVersion: 'dev', baseDomain: 'localhost', llmHost: 'llm.localhost',
+  };
+  // 容器已存在且 env token 与 DB hash 一致 ⇒ ensureFdeContainer 回 created=false ⇒ 走 adopt 分支。
+  const docker = {
+    async inspectNetwork() { return { status: 404, data: null }; },
+    async createNetwork() { return { status: 201, data: { Id: 'nid' } }; },
+    async inspectContainer() {
+      return { status: 200, data: { Id: 'c1', State: { Status: 'running' }, Config: { Image: 'img:run', Env: [`ERIX_STATION_TOKEN=${plain}`] } } };
+    },
+    async startContainer() { return { status: 204 }; },
+    async stopContainer() { return { status: 204 }; },
+    async removeContainer() { return { status: 204 }; },
+    async createContainer() { return { status: 201, data: { Id: 'c1' } }; },
+    async listContainers() { return { status: 200, data: [] }; },
+    async listNetworks() { return { status: 200, data: [] }; },
+    async removeNetwork() { return { status: 204 }; },
+  };
+  const makeAdoptPool = ({ tokenPresent }) => {
+    const state = { apiInserts: [], apiRevs: [], txnHeads: [] };
+    const pool = {
+      async query(sql, params = []) {
+        const head = String(sql).trim().toUpperCase();
+        if (head === 'BEGIN' || head === 'COMMIT' || head === 'ROLLBACK') { state.txnHeads.push(head); return { rows: [] }; }
+        if (sql.includes('FROM users u') && sql.includes('JOIN fde_networks n')) {
+          return { rows: [{ user_id: 'u1', fde_name: 'alice', subnet: '10.200.1.0/29', gateway: '10.200.1.1', network_name: 'fde-alice', container_id: 'c1', container_name: 'fde-alice', container_status: 'running', runner_token_hash: H }] };
+        }
+        if (sql.includes('SELECT 1 FROM fde_networks WHERE fde_id')) return { rows: [{ '?column?': 1 }] };
+        // ensureContainerToken 存在探测：由 tokenPresent 控制“当前令牌的活跃统一行”有无。
+        if (sql.includes('FROM api_tokens') && sql.includes('container_id = $1') && sql.includes('token_hash = $2')) {
+          return { rows: tokenPresent ? [{ id: 'at-existing' }] : [] };
+        }
+        if (sql.includes('UPDATE api_tokens SET revoked_at') && sql.includes('container_id = $1')) { state.apiRevs.push(params[0]); return { rows: [], rowCount: 0 }; }
+        if (sql.includes('INSERT INTO api_tokens')) {
+          const [, name, tokenHash, kind, containerId] = params;
+          state.apiInserts.push({ name, tokenHash, kind, containerId });
+          return { rows: [{ id: 'at1', name, scopes: [], created_at: new Date() }] };
+        }
+        return { rows: [] };
+      },
+      async connect() { return { query: (sql, params) => this.query(sql, params), release() {} }; },
+      async end() {},
+    };
+    return { pool, state };
+  };
+
+  // 缺统一令牌 ⇒ 补插（走事务）。
+  {
+    const { pool, state } = makeAdoptPool({ tokenPresent: false });
+    await reconcileOnce(pool, config, { docker, log: qlog });
+    assert.equal(state.apiInserts.length, 1, 'adopt 缺统一令牌 ⇒ 补插一条');
+    assert.equal(state.apiInserts[0].kind, 'container');
+    assert.equal(state.apiInserts[0].containerId, 'c1', '补插挂当前容器号');
+    assert.equal(state.apiInserts[0].tokenHash, H, '补的令牌 hash = 容器当前 token（env 与 DB 一致）');
+    assert.ok(state.txnHeads.includes('BEGIN') && state.txnHeads.includes('COMMIT'), 'adopt 补写走事务');
+  }
+  // 已有 ⇒ 不动（不补插、不吊销）。
+  {
+    const { pool, state } = makeAdoptPool({ tokenPresent: true });
+    await reconcileOnce(pool, config, { docker, log: qlog });
+    assert.equal(state.apiInserts.length, 0, '已有当前令牌的活跃行 ⇒ 不补插');
+    assert.equal(state.apiRevs.length, 0, '已有 ⇒ 不吊销');
+  }
 });
 
 test('DOCKER_ALLOWED_PATHS 白名单表只含 containers/networks 生命周期（不含 exec/images/system）', () => {

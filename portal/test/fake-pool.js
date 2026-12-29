@@ -1138,7 +1138,12 @@ export class FakePool {
     // findActiveByToken：按 token_hash 取「未吊销令牌 + 活跃用户」（JOIN users）。
     if (sql.includes('FROM api_tokens t') && sql.includes('JOIN users')) {
       const [tokenHash] = params;
-      const t = this.apiTokens.find((x) => x.token_hash === tokenHash && x.revoked_at === null);
+      // #1339 评审阻断项 1：按 SQL 说的做——生产 WHERE 含 `kind = 'agent_api'` 时只匹配 agent_api；
+      // 不含则任意 kind 都能命中。故生产一旦漏了该谓词，本 fake 会放行 kind='container' 行
+      // ⇒ 上层用例（断言容器令牌被拒）会变红，不会被 fake 自说自话掩盖。
+      const requireAgentApi = /kind\s*=\s*'agent_api'/.test(sql);
+      const t = this.apiTokens.find((x) => x.token_hash === tokenHash && x.revoked_at === null
+        && (!requireAgentApi || x.kind === 'agent_api'));
       if (!t) return { rows: [] };
       const u = this.users.find((x) => x.id === t.user_id && x.status === 'active');
       if (!u) return { rows: [] };
@@ -1202,6 +1207,18 @@ export class FakePool {
       t.revoked_at = new Date();
       // 产品 SQL 是 `RETURNING id, name`（name 供审计 details）⇒ fake 照形状回。
       return { rows: [{ id: tokenId, name: t.name }], rowCount: 1 };
+    }
+
+    // ensureContainerToken（#1339 评审阻断项 2）：查该容器当前令牌的活跃统一行是否已存在
+    //（kind='container' AND container_id=$1 AND token_hash=$2 AND revoked_at IS NULL）。
+    if (sql.includes('FROM api_tokens') && sql.includes('container_id = $1')
+        && sql.includes('token_hash = $2') && !sql.includes('UPDATE api_tokens')) {
+      const [containerId, tokenHash] = params;
+      const rows = this.apiTokens
+        .filter((x) => x.kind === 'container' && x.container_id === containerId
+          && x.token_hash === tokenHash && x.revoked_at === null)
+        .map((x) => ({ id: x.id }));
+      return { rows, rowCount: rows.length };
     }
 
     // revokeToken step2：存在探测（已吊销但仍在本账号下 ⇒ 幂等 200）。

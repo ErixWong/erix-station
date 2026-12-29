@@ -8,6 +8,9 @@
 // 隔离：注入 FakeInternalPool，不碰真实 DB。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { authenticateContainer, InternalError } from '../src/internal.js';
 import { hashToken } from '../src/auth.js';
 import { FakeInternalPool } from './fake-internal-pool.js';
@@ -107,4 +110,39 @@ test('authenticateContainer：api_tokens 行 kind=agent_api 不被容器通道�
   // agent_api 令牌 hash 命中，但 kind 不是 container ⇒ 主路径过滤掉；回落旧列也不命中（runner_token_hash 是别的值）。
   const { pool } = seed({ apiTokens: [containerTokenRow({ kind: 'agent_api' })] });
   await assert.rejects(() => authenticateContainer(pool, TOKEN), (e) => e.code === 'token_invalid');
+});
+
+// #1339 评审阻断项 3：假库现在**按 SQL 文本决定语义**（含 `kind = 'container'` 才筛 kind、含
+// `COALESCE(t.revoked_at` 才合并容器吊销）。若生产 SQL 漏了这两个谓词，假库会“按 SQL 说的做”
+// ⇒ 上面③（容器吊销⇒token_revoked）/⑤（agent_api 不被认）都会变红。下面两道钉住：
+//   (a) 假库自身确实“缺谓词就放宽”（否则红不了，只是自说自话）；
+//   (b) 源码锁：生产 authenticateContainer 的统一查询必须真带这两个谓词。
+test('#1339 阻断项3：假库按 SQL 说的做——SQL 缺 kind 谓词时任意 kind 都命中（fake 有判别力）', async () => {
+  const { pool } = seed({ apiTokens: [containerTokenRow({ kind: 'agent_api' })] });
+  // 含 `kind = 'container'` 谓词⇒ agent_api 行被排除（空行）。
+  const withPred = await pool.query(
+    `SELECT c.id FROM api_tokens t JOIN containers c ON c.id = t.container_id
+      WHERE t.token_hash = $1 AND t.kind = 'container'`,
+    [TH],
+  );
+  assert.equal(withPred.rows.length, 0, '含 kind 谓词时 agent_api 不应命中');
+  // 去掉谓词⇒同一行命中（证明 fake 不再在 JS 里硬筛 kind）。
+  const noPred = await pool.query(
+    `SELECT c.id FROM api_tokens t JOIN containers c ON c.id = t.container_id
+      WHERE t.token_hash = $1`,
+    [TH],
+  );
+  assert.equal(noPred.rows.length, 1, '去谓词后 agent_api 行应命中（fake 按 SQL 说的做）');
+});
+
+test('#1339 阻断项3：源码锁——authenticateContainer 统一查询必含 kind=\'container\' 与 COALESCE(t.revoked_at', async () => {
+  const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'internal.js'), 'utf8');
+  // 钉住 authenticateContainer 函数体（下一个 `export` 之前）。
+  const start = src.indexOf('export async function authenticateContainer');
+  assert.ok(start > 0, '找到 authenticateContainer');
+  const end = src.indexOf('\nexport ', start + 1);
+  const block = src.slice(start, end > 0 ? end : undefined);
+  assert.match(block, /FROM api_tokens t/, '统一查询仍从 api_tokens 取行');
+  assert.match(block, /kind\s*=\s*'container'/, "生产 WHERE 必须限定 kind = 'container'（否则假库不再筛 kind ⇒ 泄露）");
+  assert.match(block, /COALESCE\(\s*t\.revoked_at\s*,\s*c\.revoked_at\s*\)/, '生产必须 COALESCE 合并令牌/容器吊销标记');
 });
