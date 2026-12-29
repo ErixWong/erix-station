@@ -117,6 +117,23 @@ test('authenticateContainer：api_tokens 行 kind=agent_api 不被容器通道�
   );
 });
 
+// 已吊销 / 属主停用的 agent_api 令牌不是「有效令牌打错面」⇒ 不返 403，落回 401（与未知/吊销同口径）。
+test('authenticateContainer：已吊销的 agent_api 令牌不被探测当成 403 ⇒ 401 token_invalid（#1340）', async () => {
+  const { pool } = seed({ apiTokens: [containerTokenRow({ kind: 'agent_api', revoked_at: new Date() })] });
+  await assert.rejects(
+    () => authenticateContainer(pool, TOKEN),
+    (e) => e instanceof InternalError && e.status === 401 && e.code === 'token_invalid',
+  );
+});
+
+test('authenticateContainer：属主已停用的 agent_api 令牌不被探测当成 403 ⇒ 401 token_invalid（#1340）', async () => {
+  const { pool } = seed({ apiTokens: [containerTokenRow({ kind: 'agent_api' })], user: { status: 'disabled' } });
+  await assert.rejects(
+    () => authenticateContainer(pool, TOKEN),
+    (e) => e instanceof InternalError && e.status === 401 && e.code === 'token_invalid',
+  );
+});
+
 // #1339 评审阻断项 3：假库现在**按 SQL 文本决定语义**（含 `kind = 'container'` 才筛 kind、含
 // `COALESCE(t.revoked_at` 才合并容器吊销）。若生产 SQL 漏了这两个谓词，假库会“按 SQL 说的做”
 // ⇒ 上面③（容器吊销⇒token_revoked）/⑤（agent_api 不被认）都会变红。下面两道钉住：
@@ -150,4 +167,14 @@ test('#1339 阻断项3：源码锁——authenticateContainer 统一查询必含
   assert.match(block, /FROM api_tokens t/, '统一查询仍从 api_tokens 取行');
   assert.match(block, /kind\s*=\s*'container'/, "生产 WHERE 必须限定 kind = 'container'（否则假库不再筛 kind ⇒ 泄露）");
   assert.match(block, /COALESCE\(\s*t\.revoked_at\s*,\s*c\.revoked_at\s*\)/, '生产必须 COALESCE 合并令牌/容器吊销标记');
+});
+
+test('#1340：源码锁——agent_api 探测必须排除已吊销/属主停用（否则已吊销令牌被错判 403）', async () => {
+  const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'internal.js'), 'utf8');
+  const start = src.indexOf('export async function authenticateContainer');
+  const end = src.indexOf('\nexport ', start + 1);
+  const block = src.slice(start, end > 0 ? end : undefined);
+  assert.match(block, /kind\s*=\s*'agent_api'/, "agent 探测必须限定 kind = 'agent_api'");
+  assert.match(block, /t\.revoked_at\s+IS\s+NULL/i, 'agent 探测必须排除已吊销行（吊销 ⇒ 401）');
+  assert.match(block, /u\.status\s*=\s*'active'/, "agent 探测必须要求属主 status = 'active'（停用 ⇒ 401）");
 });

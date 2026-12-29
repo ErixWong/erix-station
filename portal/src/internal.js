@@ -360,8 +360,12 @@ export async function authenticateContainer(pool, token, { now = new Date() } = 
     // 归 resolveSession 的 kind 白名单管），不是容器令牌。容器通道按「有效令牌打错面」语义拒它 ⇒
     // 403 forbidden（与「agent_api 打非 /api/agent 路由 ⇒ 403」同口径），既不退化成 401「无效」、
     // 也不当容器认证。探测只在统一查询 miss 后跑，不影响既有 401 token_invalid/token_revoked 语义。
+    // 已吊销/属主已停用的 agent_api 令牌不是「有效令牌打错面」⇒ 探测不命中，落到下面回落查询再 401。
     const agentProbe = await pool.query(
-      `SELECT 1 AS hit FROM api_tokens t WHERE t.token_hash = $1 AND t.kind = 'agent_api'`,
+      `SELECT 1 AS hit FROM api_tokens t
+         JOIN users u ON u.id = t.user_id
+        WHERE t.token_hash = $1 AND t.kind = 'agent_api'
+          AND t.revoked_at IS NULL AND u.status = 'active'`,
       [tokenHash],
     );
     if (agentProbe.rows?.length) {
