@@ -496,12 +496,11 @@ runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`s
 | worker 的 `system` 拼装不引用快照（防将来挪进系统提示） | 同上（源码锁） |
 | 展示面：投影打 `synthetic`+`source`、`userTurnTexts` 为空、`projectSessionMessages` 恰 1 条用户气泡且不抢锚点、`fetchInputTextByMessageId` 仍取原文 | `portal/test/session-view-subagent-snapshot.test.js` |
 
-## 18. 待裁决：同一项目目录的并发写（issue #1305）
+## 18. 同一项目目录的并发写（issue #1305 裁决）
 
-D8（修订）把项目目录作为隔离单位，项目级写锁留到真需要并行时再加。后台子让这个时刻到了：父开新 run 时后台子可能还在写同一个 `cwd`。需要产品裁决（issue #1305）后再实现：
+**裁决：不做平台级锁、不做写入型限制（选第 3 条）。** 接受同一 `cwd` 的并发写，由用户/模型用 git 自治理。
 
-1. 每个项目最多 1 个写入型后台子 —— **单独不够**：父的新 run 仍可与它并发写，除非父新 run 也排队等它，会卡住用户前台交互。
-2. 后台子走 `review_only` 闸（`RUN_REVIEW_ONLY=1`，`runner/lib/review-tools.js` 只留 `readFile` / `searchText` / `tree`，没有 shell / 写文件 / notes）—— **v1 建议**：零新机制、无并发写；后台子只能读/分析，不能落盘。
-3. 接受并发写、用户用 git 自治理 —— 静默覆盖/半截文件，不建议。
-
-以后若确实需要能写的后台子，再加项目级写锁（父/子同锁）。
+- 冲突会以普通工具错误暴露（edit 找不到锚点、`git` index lock、测试失败、diff 冲突）——LLM 读错误信息自己决定怎么修；平台不做串行化。
+- 父与子同时写同一目录不是常态（子全是后台，父通常在派完后就结束这一轮）；真撞上同样靠上面这条错误—修复循环。
+- 真正现实的并发是**多个 subagent 改同一个项目**。需要隔离时用 git worktree——这是用户/agent 层的做法，不是平台托管功能（D8 修订已移除平台 worktree 管理）。
+- 否决：(1) 每项目最多 1 个写入型后台子——不覆盖父-子并发，除非把用户前台也串行化，还引入锁/死锁面；(2) 后台子强制走 `review_only` 闸——砍掉写文件/shell 能力，后台子只能分析不能实现。
