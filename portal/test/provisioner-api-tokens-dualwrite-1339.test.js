@@ -1,0 +1,132 @@
+// issue #1339 / #1324 切片 0a：`onboardFde` 生成/轮换容器令牌时**双写** api_tokens（kind='container'）。
+// 判据：
+//   · 新建（库里没有 containers 行）→ 旧列 INSERT 之后，插一条 kind='container' 的 api_tokens 行；
+//   · 轮换（库里有行、需重建）→ 先按 container_id 吊销旧容器令牌，再插新行；
+//   · 容器令牌 name=NULL（不参与 agent_api 的重名唯一约束）；container_id = 本次容器号；
+//   · 旧列 containers.runner_token_hash / token_generation / rotated_at 的写入保持不变（双写）。
+// 夹具沿用 provisioner-proxy-stale-960 的 onboardFde 全链假 pool（够跑到成功返回）。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { onboardFde } from '../src/provisioner.js';
+
+const USER_SPACE_ROOT = '/tmp/erix-1339-user-space';
+const SELF_UID = process.getuid?.() ?? 1000;
+const SELF_GID = process.getgid?.() ?? 1000;
+const CONFIG = {
+  stackId: 'default',
+  userSpaceRoot: USER_SPACE_ROOT,
+  userSpaceRootHost: USER_SPACE_ROOT,
+  fdeUid: SELF_UID, fdeGid: SELF_GID,
+  fdeImage: 'erix/fde:test',
+  fdeCmd: ['-port', '4000'],
+  fdeMemoryLimit: '512m',
+  baseDomain: 'example.test',
+  llmHost: 'llm.example.test',
+  portalPublicBaseUrl: 'http://station.example.test',
+  reservedSubnets: [],
+};
+const quietLog = () => ({ log() {}, warn() {}, error() {} });
+
+/** 记录型假 pool：跑通 onboardFde 全链，并把 api_tokens 的两条写路径（revoke / insert）记下来。 */
+function makePool({ dbRow = null } = {}) {
+  let portSeq = 22000;
+  const calls = [];
+  const apiTokenInserts = [];
+  const apiTokenRevs = [];
+  const containerWrites = [];
+  const query = async (text, params = []) => {
+    const s = String(text).replace(/\s+/g, ' ').trim();
+    calls.push(s);
+    if (s.includes('FROM users WHERE fde_name')) {
+      return { rows: [{ id: 'u-alice', fde_name: 'alice', login: 'alice', status: 'active' }] };
+    }
+    if (s.startsWith('SELECT id, fde_name, status')) return { rows: [] };
+    // onboardFde 的 dbRow 探测：`SELECT id, runner_token_hash, revoked_at FROM containers WHERE user_id = $1`
+    if (s.includes('FROM containers WHERE user_id')) return { rows: dbRow ? [{ ...dbRow }] : [] };
+    if (s.includes("FROM fde_networks WHERE fde_id = $1 AND state IN ('allocated', 'active')")) return { rows: [] };
+    if (s.startsWith('SELECT subnet FROM fde_networks')) return { rows: [] };
+    if (s.startsWith('SELECT fde_id FROM fde_networks')) return { rows: [] };
+    if (s.startsWith('UPDATE fde_networks')) return { rows: [] };
+    if (s.startsWith('INSERT INTO fde_networks')) {
+      const [fdeId, networkName, subnet, prefixLen, gateway, poolName] = params;
+      return { rows: [{ fde_id: fdeId, network_name: networkName, subnet, prefix_len: prefixLen, gateway, pool: poolName, state: 'allocated', revision: 0, released_at: null }] };
+    }
+    // 旧列 containers 写入（双写要保留）：INSERT ... RETURNING id / UPDATE ...
+    if (s.startsWith('INSERT INTO containers')) {
+      containerWrites.push({ kind: 'insert', s });
+      return { rows: [{ id: 'ctr-alice' }] };
+    }
+    if (s.startsWith('UPDATE containers SET')) {
+      containerWrites.push({ kind: 'update', s });
+      return { rows: [] };
+    }
+    // 双写的两条 api_tokens 语句：
+    //   吊销旧容器令牌（revokeContainerTokens：按 container_id）
+    if (s.includes('UPDATE api_tokens SET revoked_at') && s.includes('container_id = $1')) {
+      apiTokenRevs.push({ containerId: params[0], s });
+      return { rows: [], rowCount: 1 };
+    }
+    //   插一条新容器令牌（mintToken kind='container'）
+    if (s.includes('INSERT INTO api_tokens')) {
+      const [userId, name, tokenHash, kind, containerId] = params;
+      apiTokenInserts.push({ userId, name, tokenHash, kind, containerId, s });
+      return { rows: [{ id: 'at-1', name, scopes: [], created_at: new Date() }] };
+    }
+    if (s.startsWith('INSERT INTO materialize_revisions')) return { rows: [{ revision: 1 }] };
+    if (s.startsWith('INSERT INTO route_revisions')) return { rows: [{ revision: 1 }] };
+    if (s.startsWith('SELECT DISTINCT port FROM port_allocations')) return { rows: [] };
+    if (s.startsWith('INSERT INTO port_allocations')) return { rows: [{ id: `pa-${++portSeq}`, port: portSeq }] };
+    return { rows: [] };
+  };
+  const client = { query, release() {} };
+  return { pool: { query, connect: async () => client, end: async () => {} }, calls, apiTokenInserts, apiTokenRevs, containerWrites };
+}
+
+function makeDocker() {
+  return {
+    async listNetworks() { return { status: 200, data: [] }; },
+    async inspectContainer() { return { status: 404, data: null }; }, // 无既有容器 ⇒ 走轮换/新建
+    async createContainer() { return { status: 201, data: { Id: 'ctr-alice' } }; },
+    async startContainer() { return { status: 204 }; },
+    async stopContainer() { return { status: 404 }; },
+    async removeContainer() { return { status: 404 }; },
+    async inspectNetwork() { return { status: 404, data: null }; },
+    async createNetwork() { return { status: 201, data: { Id: 'net-alice' } }; },
+    async removeNetwork() { return { status: 204 }; },
+  };
+}
+
+test('onboardFde 新建：旧列 INSERT 之后双写一条 kind=container 的 api_tokens（name=NULL、container_id=容器号）', async () => {
+  const f = makePool({ dbRow: null }); // 库里没有 containers 行 ⇒ INSERT ... RETURNING id
+  await onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() });
+
+  assert.equal(f.containerWrites.some((w) => w.kind === 'insert'), true, '旧列 containers INSERT 必须仍写（双写不替代旧列）');
+  assert.equal(f.apiTokenInserts.length, 1, '应恰插入一条 api_tokens 容器令牌');
+  const ins = f.apiTokenInserts[0];
+  assert.equal(ins.kind, 'container', 'kind 必须是 container');
+  assert.equal(ins.name, null, '容器令牌 name 必须 NULL（不参与 agent_api 重名唯一）');
+  assert.equal(ins.containerId, 'ctr-alice', 'container_id = 本次 RETURNING 的容器号');
+  assert.equal(ins.userId, 'u-alice', 'user_id 归容器属主');
+  // 新建前也要先吊销（幂等：此时通常 0 行），顺序 = 先 revoke 再 insert。
+  assert.ok(f.calls.indexOf(f.calls.find((c) => c.includes('UPDATE api_tokens SET revoked_at') && c.includes('container_id = $1')))
+    < f.calls.indexOf(f.calls.find((c) => c.includes('INSERT INTO api_tokens'))),
+  '双写顺序：先吊销旧容器令牌，再插新行');
+});
+
+test('onboardFde 轮换：库里有行需重建 → 先按 container_id 吊销旧容器令牌，再插 kind=container 新行', async () => {
+  // dbRow 存在但容器 env 对不上（inspect 404）⇒ 走轮换 UPDATE containers 分支。
+  const f = makePool({ dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null } });
+  await onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() });
+
+  assert.equal(f.containerWrites.some((w) => w.kind === 'update'), true, '轮换必须仍写旧列 UPDATE（token_generation+1/rotated_at 等，双写不替代旧列）');
+  assert.equal(f.apiTokenRevs.length, 1, '轮换应先吊销旧容器令牌');
+  assert.equal(f.apiTokenRevs[0].containerId, 'c-old', '吊销按 dbRow 的 container_id');
+  assert.equal(f.apiTokenInserts.length, 1, '轮换后应插一条新容器令牌');
+  assert.equal(f.apiTokenInserts[0].kind, 'container');
+  assert.equal(f.apiTokenInserts[0].containerId, 'c-old', '新行挂同一 container_id');
+  // 顺序：revoke 在 insert 之前。
+  const revokeIdx = f.calls.findIndex((c) => c.includes('UPDATE api_tokens SET revoked_at') && c.includes('container_id = $1'));
+  const insertIdx = f.calls.findIndex((c) => c.includes('INSERT INTO api_tokens'));
+  assert.ok(revokeIdx >= 0 && insertIdx >= 0 && revokeIdx < insertIdx, '先吊销再插新行');
+});

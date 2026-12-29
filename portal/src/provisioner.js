@@ -16,6 +16,8 @@ import crypto from 'node:crypto';
 import { ensureDirSafe } from './fsutil.js';
 import { parseCidr, intToIp, allocateNetwork } from './ipam.js';
 import { hashToken } from './auth.js';
+// #1339 切片 0a：容器令牌双写到统一的 api_tokens（kind='container'）。
+import { mintToken, revokeContainerTokens } from './api-tokens.js';
 import { enqueueRouteChange } from './outbox.js';
 import { provisionFdePreviewPorts } from './portalloc.js';
 import { allocSeq } from './seq.js';
@@ -871,9 +873,12 @@ export async function withFdeProvisioningLock(pool, fdeName, fn) {
   return withFdeLock(pool, fdeName, fn, { requireLock: true });
 }
 
-/** 同步 upsert containers 行（F7/F8：ON CONFLICT 幂等 + 含 token hash），消除 DB/容器分裂。 */
+/** 同步 upsert containers 行（F7/F8：ON CONFLICT 幂等 + 含 token hash），消除 DB/容器分裂。
+ * #1339 切片 0a（双写）：旧列 runner_token_hash 写入保持原样；同一时刻把新 token 同步到 api_tokens（
+ * 先吊销该容器旧的 kind='container' 行，再插一条 kind='container'）。旧列留给后续 contract 删。
+ * RETURNING id, user_id 供双写拿回容器号（ON CONFLICT 两条分支都回行）。 */
 async function upsertContainerRow(pool, { userId, fdeName, containerName, tokenHash, image, agentVersion }) {
-  await pool.query(
+  const res = await pool.query(
     `INSERT INTO containers (user_id, fde_name, container_name, runner_token_hash, token_generation, status, image, agent_version)
      VALUES ($1, $2, $3, $4, 1, 'creating', $5, $6)
      ON CONFLICT (fde_name) DO UPDATE SET
@@ -885,9 +890,17 @@ async function upsertContainerRow(pool, { userId, fdeName, containerName, tokenH
        image = EXCLUDED.image,
        agent_version = EXCLUDED.agent_version,
        rotated_at = now(),
-       updated_at = now()`,
+       updated_at = now()
+     RETURNING id, user_id`,
     [userId, fdeName, containerName, tokenHash, image, agentVersion],
   );
+  const row = res.rows?.[0];
+  const containerId = row?.id;
+  // 双写 api_tokens：拿不到容器号（旧 fake pool 不回 RETURNING）则跳过，不伤既有行为。
+  if (containerId) {
+    await revokeContainerTokens(pool, { containerId });
+    await mintToken(pool, { userId: row.user_id ?? userId, name: null, tokenHash, kind: 'container', containerId });
+  }
 }
 
 /**
@@ -1214,6 +1227,12 @@ export async function onboardFde(pool, config, {
           [userId, fdeName, containerName, tokenHash, config.fdeImage, config.fdeAgentVersion ?? 'dev', gitHost?.provider ?? null],
         );
         containerId = row.rows[0].id;
+      }
+      // #1339 切片 0a（双写）：token 轮换/重建后，旧列已写新 hash（上方 UPDATE/INSERT 原样保留）；
+      // 同步把新 token 写进 api_tokens：先吊销该容器旧的 kind='container' 行，再插一条新的。
+      if (containerId) {
+        await revokeContainerTokens(pool, { containerId });
+        await mintToken(pool, { userId, name: null, tokenHash, kind: 'container', containerId });
       }
     }
 
