@@ -143,6 +143,20 @@ export class FakeInternalPool {
       };
     }
 
+    // ---- #1340：authenticateContainer 的 agent 令牌探测——hash 命中 kind='agent_api' 行
+    //   （不 JOIN containers：agent 令牌 container_id 为 NULL）。按 SQL 文本裁决：含 `kind = 'agent_api'` 才筛 kind；
+    //   含 `t.revoked_at IS NULL` 才排除已吊销行；含 `JOIN users u` + `u.status = 'active'` 才要求属主活跃
+    //   （生产漏谓词时 fake 会“按 SQL 说的做”⇒ 已吊销/停用属主令牌被错判成 403 的用例必红）。
+    if (sql.includes('FROM api_tokens t') && /kind\s*=\s*'agent_api'/.test(sql) && !sql.includes('JOIN containers')) {
+      const tokenHash = params[0];
+      const requireNotRevoked = /t\.revoked_at\s+IS\s+NULL/i.test(sql);
+      const requireActiveUser = /JOIN\s+users\s+u/i.test(sql) && /u\.status\s*=\s*'active'/.test(sql);
+      const hit = this.apiTokens.some((x) => x.token_hash === tokenHash && x.kind === 'agent_api'
+        && (!requireNotRevoked || x.revoked_at == null)
+        && (!requireActiveUser || (this._user(x.user_id)?.status ?? 'active') === 'active'));
+      return { rows: hit ? [{ hit: 1 }] : [], rowCount: hit ? 1 : 0 };
+    }
+
     // ---- authenticateContainer ----
     if (sql.includes('FROM containers c') && sql.includes('JOIN users u')) {
       const tokenHash = params[0];

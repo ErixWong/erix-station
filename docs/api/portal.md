@@ -71,9 +71,9 @@
 | Admin | `POST /api/admin/users/:id/reset-password` | Resets the password and forces re-login |
 | Admin | `POST /api/admin/users/:id/totp-reset` | Clears the TOTP binding and forces re-login |
 | Admin | `POST /api/admin/users/:id/totp-enroll` | Binds/re-binds TOTP; the new seed is delivered only in this response and forces re-login |
-| Admin | `POST /api/admin/users/:login/tokens` | **Issue an API token** (#736, §2.13): signs on behalf of an FDE, `{name, scopes?}`⇒`201`, the plaintext is shown **only this once**; non-admin⇒`403 insufficient_role`, duplicate name⇒`409 token_name_taken`, non-empty scopes⇒`400 scopes_unsupported`; **currently disabled (`TOKEN_ROUTES_ENABLED=false`) ⇒ 404**; §2.13 is the conditional contract once enabled |
-| Admin | `GET /api/admin/users/:login/tokens` | **List tokens** (#736, §2.13): `{tokens:[{id,name,scopes,created_at,last_used_at,revoked_at}]}`, **does not return the hash**, includes revoked ones, sorted by creation time ascending; **currently disabled (`TOKEN_ROUTES_ENABLED=false`) ⇒ 404**; §2.13 is the conditional contract once enabled |
-| Admin | `DELETE /api/admin/users/:login/tokens/:id` | **Revoke a token** (#736, §2.13): idempotent `{status:"revoked", already_revoked}`; cross-account/not found⇒`404`; **currently disabled (`TOKEN_ROUTES_ENABLED=false`) ⇒ 404**; §2.13 is the conditional contract once enabled |
+| Admin | `POST /api/admin/users/:login/tokens` | **Issue an API token** (#736 + #1324/#1340, §2.13): signs on behalf of an FDE, `{name, scopes?, kind?}`⇒`201` (`kind` defaults to `agent_api`; any other value ⇒ `400 validation_failed`; admin owner ⇒ `403 forbidden`), the plaintext is shown **only this once**; non-admin⇒`403 insufficient_role`, duplicate name⇒`409 token_name_taken`, non-empty scopes⇒`400 scopes_unsupported` |
+| Admin | `GET /api/admin/users/:login/tokens` | **List tokens** (#736 + #1324/#1340, §2.13): `?kind=container|agent_api` optional filter (invalid ⇒ `400 validation_failed`); `{tokens:[{id,kind,container_id,container,name,scopes,created_at,last_used_at,revoked_at}]}`, **does not return the hash**, includes revoked ones, sorted by creation time ascending; no `kind` ⇒ all kinds (container tokens included) |
+| Admin | `DELETE /api/admin/users/:login/tokens/:id` | **Revoke a token** (#736, §2.13): idempotent `{status:"revoked", already_revoked}`; cross-account/not found⇒`404` |
 | Admin | `GET /api/admin/mail/settings` | **Mail channel configuration: read** (#449, §4.12). **never returns the password**: only gives a `hasPassword` boolean; with no row (not configured) it still returns `200` + the default DTO |
 | Admin | `PUT /api/admin/mail/settings` | **Mail channel configuration: write** (#449, §4.12). The password is **write-only**: a missing key = no change, `null`/`""` = clear; after persisting, the cache is invalidated **immediately** (does not wait for the 60s TTL) |
 | Admin | `POST /api/admin/mail/test` | **Sends one test email using the saved configuration** (#449, §4.12). When not enabled ⇒ `409 mail_not_configured`; 5 times per hour per admin |
@@ -1300,13 +1300,11 @@ Both kinds **keep the output field names unchanged** (zero front-end changes). T
 
 ### 2.13 API tokens (#736: scripts / agents no more logging in, no more emailed codes)
 
-> **Current state (disabled on 261125)**: the three admin console endpoints (mint / list / revoke) **are disabled** —— `portal/src/http.js`
-> where the module-level constant `TOKEN_ROUTES_ENABLED=false` gates the route matching —— the constant is at portal/src/http.js:105 and the gate at portal/src/http.js:1937 ⇒ `POST/GET/DELETE /api/admin/users/:login/tokens[/:id]`
-> all land on the generic `404 not_found`. But **the Bearer authentication seam is still in force** (`Authorization: Bearer` verifies tokens as usual, sends `X-Auth-Method: api_token` —— emitted at portal/src/http.js:6392 —— and sends no `Set-Cookie`); `api_tokens` has 0 rows in the database ⇒ any Bearer is always `401`. How to open it: change `TOKEN_ROUTES_ENABLED` to `true` (just one constant). Why it is closed: 0 callers repo-wide + nobody dares to sign "an admin-signed key that never expires", and the UI ticket #746 is already closed; see the details. The **contract table, the error codes and the three-step curl below are all kept** —— they describe the contract "after it is enabled".
+> **Current state (after #1324 slices 0a #1339 + 0b #1340)**: the three admin console endpoints (mint / list / revoke) are **enabled** (`TOKEN_ROUTES_ENABLED=true`, `portal/src/http.js`), the `api_tokens` table is unified with the container per-container tokens (`kind` = `container` | `agent_api`, `container_id`, `name` nullable), and the Bearer authentication seam routes by `kind` with a route allowlist (see "Credential unification" below). The container path (`/api/internal/*`) still authenticates via `authenticateContainer` (now reads `api_tokens` with a legacy `containers.runner_token_hash` fallback until the contract migration).
 
 Long-lived runners, scripts and agents that need to call the portal API could previously only "log in to trade for a session cookie"; an account
 with the email verification code turned on sends a real email at every password step and never gets a session. The `api_tokens` table has long existed (the DDL
-`docs/data/schema.sql:128`) but the code contains zero INSERT —— this section fills exactly that gap, it is not a new invention.
+`docs/data/schema.sql:128`) and for a long time the code contained zero INSERT; `mintToken` (with the live mint / list / revoke endpoints) has since landed in slices 0a/0b, so this section now documents shipped behavior rather than a gap it fills.
 
 **The design terms (already decided)**:
 - **Minting right**: only admin can mint (on behalf of an FDE); this iteration does **not** do self-service minting.
@@ -1330,27 +1328,27 @@ with the email verification code turned on sends a real email at every password 
 - **`last_used_at` throttling**: only when `last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'`
   it is written with **one conditional UPDATE** (no read-then-write).
 - **token requests never send `Set-Cookie`** (including the places that renew a session).
-- `POST /api/auth/logout` with a Bearer ⇒ `400 logout_not_applicable_for_tokens` (a token can only be revoked); the program-sent copy is at portal/src/http.js:1486.
+- `POST /api/auth/logout` with a Bearer ⇒ `400 logout_not_applicable_for_tokens` (a token can only be revoked); the program-sent copy is at portal/src/http.js:1486. **A cookie and a Bearer on the same logout request ⇒ `400 ambiguous_credential` first** (the same credential-ambiguity refusal as the seam above); only Bearer alone ⇒ `logout_not_applicable_for_tokens`.
 - The CSRF/Origin gate does not change its logic: a Bearer request carries no cookie ⇒ it does not form a CSRF surface (a curl without an Origin is let through as before).
 
-**Planned change — credential unification (issue #1324; design drafts `docs/design/agent-api.md` §7 / `docs/design/application-shelf.md` §3.5; not implemented yet)** — decisions recorded on #1324:
-- `api_tokens` gains **`kind`** with CHECK `('container', 'agent_api')` (fixed now; a future `user` kind is a later additive CHECK migration) and **`container_id`** (`kind='container'` ⇒ NOT NULL, `REFERENCES containers(id)` with the default `NO ACTION`; `agent_api` ⇒ NULL).
-- **`name`**: `api_tokens.name` becomes **nullable**; container tokens have **no name** (`NULL`) — the admin list identifies them by container + `created_at`/`last_used_at`/`revoked_at`. `UNIQUE(user_id, name)` is replaced by a **partial unique index for `kind='agent_api'`** (only issued tokens carry a human-readable label; duplicate label ⇒ `409 token_name_taken`, revoking does not release the label).
+**Credential unification (issue #1324; slices 0a #1339 + 0b #1340 — implemented)** — decisions recorded on #1324:
+- `api_tokens` has **`kind`** with CHECK `('container', 'agent_api')` (fixed now; a future `user` kind is a later additive CHECK migration) and **`container_id`** (`kind='container'` ⇒ NOT NULL, `REFERENCES containers(id)` with the default `NO ACTION`; `agent_api` ⇒ NULL). Migration `0074-api-tokens-kind.sql`; the legacy `containers.runner_token_hash` / `token_generation` / `rotated_at` columns are still written and read as a fallback (dual-write/dual-auth) until the later contract migration drops them.
+- **`name`**: `api_tokens.name` is **nullable**; container tokens have **no name** (`NULL`) — the admin list identifies them by container + `created_at`/`last_used_at`/`revoked_at`. `UNIQUE(user_id, name)` is replaced by a **partial unique index for `kind='agent_api'`** (only issued tokens carry a human-readable label; duplicate label ⇒ `409 token_name_taken`, revoking does not release the label).
 - **`scopes`** is kept as-is and stays unused in v1 (not dropped; the route allowlist below is the scope mechanism).
 - **No expiry**: container tokens rely on container lifecycle/rotation/revocation; `agent_api` tokens have no `expires_at` in v1.
-- The Bearer authentication seam routes by `kind` with a **route whitelist**: `container` tokens are accepted only on `/api/internal/*`; `agent_api` tokens are accepted only on `/api/agent/*` (and their owner must be a non-admin account). A token of the wrong kind on a route ⇒ `403 forbidden`; unknown/revoked/expired tokens ⇒ `401 unauthorized` (the container path keeps `401 token_revoked` for a revoked row). `X-Claim-Token` stays a lease fencing token, not an identity.
-- `/api/agent/*` never accepts a session cookie (`400 ambiguous_credential` as in the seam above; a cookie-only request ⇒ `401 unauthorized`).
+- The Bearer authentication seam routes by `kind` with a **route whitelist**: `container` tokens are accepted only on `/api/internal/*`; `agent_api` tokens are accepted only on `/api/agent/*` (and their owner must be a non-admin account). A token of the wrong kind on a route ⇒ `403 forbidden`; unknown/revoked/expired tokens ⇒ `401 unauthorized` (the container path keeps `401 token_revoked` for a revoked row; a live `agent_api` token presented to the internal seam ⇒ `403 forbidden`, while a revoked one or one whose owner is disabled ⇒ `401`); a live `agent_api` token whose owner **is or has been promoted to** an admin is likewise refused at authentication time ⇒ `403 forbidden` (the mint-time admin-owner rejection is not the only gate; the owner is read via `r.is_admin` on the auth lookup, and the refusal happens before `last_used_at` is touched). `X-Claim-Token` stays a lease fencing token, not an identity.
+- `/api/agent/*` never accepts a session cookie (`400 ambiguous_credential` as in the seam above; a cookie-only request ⇒ `401 unauthorized`) — **and the cookie credential-type check runs before the restricted-session gate**, so a cookie-only request from a session that still owes a password change is `401 unauthorized`, never `403 password_change_required` (a Bearer-only `agent_api` token whose owner owes a password change still hits that gate ⇒ `403`, that meaning is unchanged). The `/api/agent/*` routes themselves are not implemented yet: a valid `agent_api` Bearer passes the auth guard and then gets `404`.
 - Rotation = revoke the old row and insert a new row (replaces the `token_generation`-style increment); revoking never deletes the row. `api_tokens.id` keeps the baseline `uuid` PK.
-- The admin list (§2.13.2) gains a `kind` filter and shows container tokens too (fields: `kind`, container, `created_at`, `last_used_at`, `revoked_at`; no hash/plaintext).
+- The admin list (§2.13.2) gains a `kind` filter and shows container tokens too (fields: `kind`, `container_id`, `container`, `name`, `created_at`, `last_used_at`, `revoked_at`; no hash/plaintext).
 
 **Endpoints** (all go through `requireSession`, the target user is resolved by `login`):
 
 #### 2.13.1 `POST /api/admin/users/:login/tokens` (mint)
-- Body `{name, scopes?}`: `name` is required, 1..40 characters after trimming (otherwise `400 validation_failed`);
+- Body `{name, scopes?, kind?}`: `kind` defaults to `agent_api` (any other value ⇒ `400 validation_failed`, `details.field='kind'`); `name` is required, 1..40 characters after trimming (otherwise `400 validation_failed`);
   `scopes` absent or `[]` is legal, non-empty ⇒ `400 scopes_unsupported`.
-- Not admin ⇒ `403 insufficient_role`; the target user does not exist ⇒ `404`.
-- **The name is unique within one account** (`UNIQUE (user_id, name)`, and revoking **does not delete the row**, so a duplicated name is never released)
-  ⇒ a name clash ⇒ `409 token_name_taken` (it does not bubble up as a 500); the program-sent copy is at portal/src/http.js:2062.
+- Not admin ⇒ `403 insufficient_role`; the target user does not exist ⇒ `404`; **the target user is an admin** ⇒ `403 forbidden` (an `agent_api` token owner must be a non-admin).
+- **The name is unique within one account among `kind='agent_api'` tokens** (partial unique index `WHERE kind='agent_api'`; revoking **does not delete the row**, so a duplicated name is never released)
+  ⇒ a name clash ⇒ `409 token_name_taken` (it does not bubble up as a 500).
 - Rate limiting: its own counter (key `auth-token-mint:user:<id>`, 10/hour by default, counted only when the mint **really succeeds**,
   a 409 name clash / a validation failure does not burn quota); over the limit ⇒ `429 rate_limited` + `Retry-After`.
   the knob is in `config.authTokenMintRateLimit` (env `AUTH_TOKEN_MINT_RATE_LIMIT_MAX` /
@@ -1359,8 +1357,9 @@ with the email verification code turned on sends a real email at every password 
 - Audit `auth.token_created`, `details` is only `{token_id, name, user}` (**no hash / no plaintext**); the action name is emitted at portal/src/http.js:2067.
 
 #### 2.13.2 `GET /api/admin/users/:login/tokens` (list)
-- ⇒ `200 {tokens:[{id, name, scopes, created_at, last_used_at, revoked_at}]}` (**no hash is returned**;
-  revoked ones are included, ascending by creation time). **No audit**.
+- Optional `?kind=container|agent_api` filter; any other value — **including an empty `?kind=`** — ⇒ `400 validation_failed` (`details.field='kind'`); `kind` omitted (not the empty string) ⇒ all kinds (container tokens included).
+- ⇒ `200 {tokens:[{id, kind, container_id, container, name, scopes, created_at, last_used_at, revoked_at}]}` (**no hash is returned**;
+  revoked ones are included, ascending by creation time; `container` = `{id, fde_name, container_name}` for container tokens, `null` otherwise; `name` is `null` for container tokens). **No audit**.
 
 #### 2.13.3 `DELETE /api/admin/users/:login/tokens/:id` (revoke)
 - Idempotent: a repeated revoke returns `200 {status: "revoked", already_revoked: <bool>}` (the second time `true`).
@@ -1368,11 +1367,10 @@ with the email verification code turned on sends a real email at every password 
 - On a real revoke it audits `auth.token_revoked`, `details` is the same as in 2.13.1; the action name is emitted at portal/src/http.js:2094.
 
 **Implementation**: the business logic is in `portal/src/api-tokens.js` (`mintToken` / `findActiveByToken` /
-`findApiTokenUser` / `touchToken` / `listTokens` / `revokeToken`); the authentication seam is in `http.js`'s
-`resolveSession` / `requireSession`; the endpoints are in `http.js`'s `handleUserApiTokens`.
-**No migration is added** (`api_tokens` is in the baseline DDL). Tests: `portal/test/api-tokens.test.js`
-(15 items on the fake pool) + `portal/test/api-tokens-db.test.js` (**6 real-database legs**: `AND t.revoked_at IS NULL` /
-`last_used_at` window / `ON CONFLICT` / the unfolded user column surface —— the fake pool adjudicates by SQL text, so these are beyond its reach).
+`findActiveTokenForRouting` / `findApiTokenUser` / `touchToken` / `listTokens` / `revokeToken` / `revokeContainerTokens` / `ensureContainerToken`); the authentication seam is in `http.js`'s
+`resolveSession` / `requireSession` (kind route allowlist) and `internal.js`'s `authenticateContainer` (container tokens, dual-auth with the legacy column); the endpoints are in `http.js`'s `handleUserApiTokens`.
+**Migrations**: `0074-api-tokens-kind.sql` (expand: kind/container_id/name nullable/partial unique index/backfill) and `0075-chat-sessions-subject.sql` (chat_sessions subject columns, expand). Tests: `portal/test/api-tokens.test.js`
+(fake pool, incl. kind allowlist / admin-owner rejection / list kind filter) + `portal/test/api-tokens-container-auth.test.js` (dual-auth) + `portal/test/api-tokens-db.test.js` (**real-database legs** — need `TEST_DATABASE_URL`).
 
 **Minimal usage (scripts / agents)**:
 
@@ -1387,9 +1385,10 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -b /tmp/adm.jar -X POST \
   https://admin.fde.erix.vip:9443/api/admin/users/alice/tokens \
   -H 'Content-Type: application/json' -H "Origin: https://admin.fde.erix.vip:9443" \
   -d '{"name":"ci-probe"}'      # ⇒ {id, name, scopes:[], created_at, token:"st_…"}
-# 3) call the API with the token (no login, no cookie, no email sent)
+# 3) call the API with the token (no login, no cookie, no email sent) — an agent_api token is accepted only on `/api/agent/*`
+#    (routes are not implemented yet ⇒ 404 after auth); presenting it on `/api/me` or any other route ⇒ 403 forbidden
 curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer st_…' \
-  https://admin.fde.erix.vip:9443/api/me   # ⇒ 200 + X-Auth-Method: api_token
+  https://admin.fde.erix.vip:9443/api/agent/sessions   # auth passes (currently 404)
 ```
 
 > Where to keep the token: the local convention puts it in the credentials directory (600, never in the database, never committed; the path is in the cold layer `~/projects/docs/station-dev-machine.md`). If it is lost, re-minting is the only way ——

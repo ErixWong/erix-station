@@ -76,6 +76,32 @@ export async function findActiveByToken(pool, token) {
 }
 
 /**
+ * 认证缝「按 hash 取活跃令牌行」的**不限 kind** 版本（#1340 kind 路由白名单用）。
+ * 与 `findActiveByToken` 同一片列，但 WHERE **不带** `t.kind = 'agent_api'`——
+ * 仍保留 `revoked_at IS NULL` 与 `u.status = 'active'`（⇒ 未知 / 已吊销 / 用户停用一律 null，
+ * 由调用方折成 401），差别只在**活跃令牌的 kind 照实返回**（container / agent_api），
+ * 好让 `resolveSession` 区分「令牌有效但 kind 不允许打当前路由 ⇒ 403」与「不存在/吊销/停用 ⇒ 401」。
+ * @returns {Promise<object|null>} 活跃令牌行（含 kind/container_id/用户列），或 null。
+ */
+export async function findActiveTokenForRouting(pool, token) {
+  if (!token || typeof token !== 'string') return null;
+  const tokenHash = hashApiToken(token);
+  const res = await pool.query(
+    `SELECT t.id AS token_id, t.name, t.scopes, t.created_at, t.last_used_at, t.kind, t.container_id,
+            u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source,
+            u.status, u.must_change_password, u.file_upload_enabled, u.locale
+       FROM api_tokens t
+       JOIN users u ON u.id = t.user_id
+       JOIN roles r ON r.id = u.role_id
+      WHERE t.token_hash = $1
+        AND t.revoked_at IS NULL
+        AND u.status = 'active'`,
+    [tokenHash],
+  );
+  return res.rows?.[0] ?? null;
+}
+
+/**
  * 认证缝入口：把令牌行折成**与 cookie 会话同一个对象**（下游不改），
  * 只多挂 `viaToken:true`（供审计/日志区分，§2.13 设计点 10）。
  * `session.id = null`：api_tokens 无 login_sessions 行 ⇒ 续期 `WHERE id = $1`
@@ -86,6 +112,16 @@ export async function findActiveByToken(pool, token) {
 export async function findApiTokenUser(pool, token) {
   const row = await findActiveByToken(pool, token);
   if (!row) return null;
+  return buildApiTokenUser(row);
+}
+
+/**
+ * 把令牌联表行折成会话形状（#1340 从 `findApiTokenUser` 抽出，好让 `resolveSession`
+ * 在白名单通过后对 `findActiveTokenForRouting` 的行复用**同一个**折形口径）。
+ * @param row 含用户列的令牌行（`findActiveByToken` / `findActiveTokenForRouting` 行形状）。
+ * @returns {object} `{ user, token, session, viaToken:true }`。
+ */
+export function buildApiTokenUser(row) {
   return {
     user: {
       id: row.id,
@@ -152,13 +188,17 @@ export async function listTokens(pool, userId, { kind } = {}) {
   let filter = '';
   if (kind) {
     args.push(kind);
-    filter = ' AND kind = $2';
+    filter = ' AND t.kind = $2';
   }
+  // #1340 管理台列表要展示容器令牌所属容器（#1324 第 7 条）：LEFT JOIN containers 带出
+  // `fde_name`/`container_name`（agent_api 令牌 container_id 为 NULL ⇒ 两列自然为 null）。
   const res = await pool.query(
-    `SELECT id, name, scopes, created_at, last_used_at, revoked_at, kind, container_id
-       FROM api_tokens
-      WHERE user_id = $1${filter}
-      ORDER BY created_at ASC`,
+    `SELECT t.id, t.name, t.scopes, t.created_at, t.last_used_at, t.revoked_at, t.kind, t.container_id,
+            c.fde_name AS container_fde_name, c.container_name AS container_name
+       FROM api_tokens t
+       LEFT JOIN containers c ON c.id = t.container_id
+      WHERE t.user_id = $1${filter}
+      ORDER BY t.created_at ASC`,
     args,
   );
   return res.rows ?? [];
@@ -232,4 +272,20 @@ export async function findUserIdByLogin(pool, login) {
     [login],
   );
   return res.rows?.[0]?.id ?? null;
+}
+
+/**
+ * 按 login 查该活跃用户的角色是否 admin（#1340：agent_api 属主不得为 admin ⇒ 代签前校验）。
+ * 不存在 / 非活跃 ⇒ false（无行 ⇒ falsy）。
+ * @returns {Promise<boolean>}
+ */
+export async function findUserIsAdmin(pool, login) {
+  if (!login || typeof login !== 'string') return false;
+  const res = await pool.query(
+    `SELECT (r.is_admin = true) AS is_admin
+       FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE lower(u.login) = lower($1)`,
+    [login],
+  );
+  return res.rows?.[0]?.is_admin === true;
 }

@@ -100,9 +100,9 @@ const DEFAULT_JSON_BODY_LIMIT = 64 * 1024;
  */
 const MESSAGE_BODY_LIMIT = 1024 * 1024;
 
-// #736：签发/列表/吊销端点当前停用（库里 0 枚、消费者 0，且不过期的管理员钥匙没人敢签 ⇒ #746 已关）。
-// 认证缝（Bearer）保留；重新启用 = 把这个常量改成 true。
-const TOKEN_ROUTES_ENABLED = false;
+// #736：签发/列表/吊销端点。#1340 切片 0b：重新开启（三个路由 mint/list/revoke 上线）。
+// 认证缝（Bearer）与 kind 路由白名单同在 `resolveSession`；管理台代签的 kind/属主限制见 `handleUserApiTokens`。
+const TOKEN_ROUTES_ENABLED = true;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -1403,6 +1403,26 @@ async function routeApi(req, res, ctx, url) {
     );
   }
 
+  // ---- #1340 评审阻断修复：/api/agent/* 的 cookie 凭证类型检查必须**早于**下面的受限会话门 ----
+  // `/api/agent/*` 只认 agent_api Bearer、**不收 cookie**。若把这条凭证判定留在受限会话门之后，
+  // 一个 `must_change_password=true` 会话的 cookie-only 请求会先被门拦成 403 password_change_required，
+  // 而契约要求的是 401 unauthorized。判据只看「带没带会话 cookie」，不看会话是否有效：
+  //   cookie+Bearer ⇒ 400 ambiguous_credential（与 resolveSession 同口径）；cookie-only ⇒ 401。
+  // Bearer-only 令牌属主若欠改密，仍走后面的受限会话门（/api/agent 不在放行清单 ⇒ 403），此处不绕过。
+  if (pathname.startsWith('/api/agent/')) {
+    const agentCookieEarly = getCookie(req, config.cookie.name);
+    const agentBearerEarly = getBearerToken(req);
+    if (agentCookieEarly && agentBearerEarly.present) {
+      throw new HttpError(
+        400, 'ambiguous_credential',
+        'cookie 与 Bearer 令牌不能同时用于同一请求（二选一）', { en: 'A cookie and a Bearer token cannot be used in the same request (choose one)' },
+      );
+    }
+    if (agentCookieEarly && !agentBearerEarly.present) {
+      throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
+    }
+  }
+
   // ---- #255 受限会话门（首登强制改密，portal.md §2.11a）----
   // `must_change_password=true` 的会话（口令由管理员代设/重置，还没经过本人之手）在改密前只能碰
   // `RESTRICTED_SESSION_ALLOWLIST`。落点：紧跟 #234 CSRF 门之后、**分派到任何 handler 之前**（与 #234
@@ -1507,8 +1527,18 @@ async function routeApi(req, res, ctx, url) {
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/logout') {
+    // #1340 评审 should-fix：cookie 与 Bearer 同现时先按「凭证歧义」拒（与 resolveSession /
+    // /api/agent 守卫同口径 400 ambiguous_credential），而不是误报成「令牌不能登出」。
+    const logoutBearer = getBearerToken(req);
+    const logoutCookie = getCookie(req, config.cookie.name);
+    if (logoutCookie && logoutBearer.present) {
+      throw new HttpError(
+        400, 'ambiguous_credential',
+        'cookie 与 Bearer 令牌不能同时用于同一请求（二选一）', { en: 'A cookie and a Bearer token cannot be used in the same request (choose one)' },
+      );
+    }
     // #736（设计点 12）：Bearer 令牌不能被「登出」，只能被吊销 ⇒ 400（不带 body 的旧语义不变）。
-    if (getBearerToken(req).present) {
+    if (logoutBearer.present) {
       throw new HttpError(
         400, 'logout_not_applicable_for_tokens',
         'API 令牌不能登出（令牌没有会话）；作废需由管理员吊销该令牌', { en: 'API tokens cannot log out (a token has no session); to invalidate one, an administrator must revoke the token' },
@@ -1974,6 +2004,22 @@ async function routeApi(req, res, ctx, url) {
     return handleAdminApi(req, res, ctx, url);
   }
 
+  // #1340：`/api/agent/*` 命名空间的认证缝——只认 agent_api Bearer，**不收 cookie**。
+  // 路由本身尚未实现（本单只落认证/守卫），故认证通过后落 404；但坏凭证（cookie-only /
+  // 二者皆无 / 未知 / 吊销 / 停用 / 容器令牌 / 坏 scheme / cookie+Bearer）必须在守卫处就被拒，
+  // 不许落到 404（尤其 cookie-only 必须 401，不能退化成 404）。
+  if (pathname.startsWith('/api/agent/')) {
+    const agentBearer = getBearerToken(req);
+    const agentCookie = getCookie(req, ctx.config.cookie.name);
+    if (agentCookie && !agentBearer.present) {
+      throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
+    }
+    // cookie+Bearer ⇒ resolveSession 抛 400 ambiguous_credential；二者皆无 ⇒ 401；
+    // container 令牌 ⇒ resolveSession 抛 403；未知/吊销/停用 ⇒ 401；agent_api ⇒ 认证通过。
+    await requireSession(req, ctx);
+    return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
+  }
+
   // #1031 第5片：未知 API 路由的兜底 404——旧书签 / 前端写错路径都会撞上来，是**用户看得见**的文案。
   return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
 }
@@ -2065,6 +2111,14 @@ async function handleUserApiTokens(req, res, ctx, match) {
   if (!rawId && method === 'POST') {
     requireJson(req);
     const body = await readJsonBody(req);
+    // #1340：body 可带 `kind`（省略 ⇒ 默认 agent_api）；本期只能签 agent_api，给 container 或其它值 ⇒ 400。
+    const kind = body?.kind === undefined ? 'agent_api' : body.kind;
+    if (kind !== 'agent_api') {
+      throw new HttpError(400, 'validation_failed', '本期只能签发 agent_api 令牌', {
+        en: 'This iteration can only issue agent_api tokens',
+        details: { field: 'kind' },
+      });
+    }
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (name.length < 1 || name.length > 40) {
       throw new HttpError(400, 'validation_failed', 'name 必填且 1..40 字符', {
@@ -2075,6 +2129,10 @@ async function handleUserApiTokens(req, res, ctx, match) {
     // scopes 本期只支持空数组（给了非空 ⇒ 400，不许留死列）。
     if (body?.scopes !== undefined && (!Array.isArray(body.scopes) || body.scopes.length !== 0)) {
       throw new HttpError(400, 'scopes_unsupported', '本期 scopes 只支持空数组', { en: 'This iteration only supports an empty scopes array' });
+    }
+    // #1340：agent_api 令牌的属主不能是 admin（管理员是交互账号，不该持有长期脚本钥匙）。
+    if (await apiTokens.findUserIsAdmin(pool, login)) {
+      throw new HttpError(403, 'forbidden', '不能给管理员账号签发 API 令牌', { en: 'Cannot issue an API token for an administrator account' });
     }
     // 限流（键 `auth-token-mint:user:<id>`，默认 10/小时）。
     const limiterKey = `auth-token-mint:user:${targetUserId}`;
@@ -2088,7 +2146,7 @@ async function handleUserApiTokens(req, res, ctx, match) {
     }
     const token = apiTokens.generateApiToken();
     const tokenHash = apiTokens.hashApiToken(token);
-    const minted = await apiTokens.mintToken(pool, { userId: targetUserId, name, tokenHash });
+    const minted = await apiTokens.mintToken(pool, { userId: targetUserId, name, tokenHash, kind: 'agent_api' });
     if (!minted) {
       // 同账号重名（含已吊销，因为吊销不删行）⇒ 409，不冒 500。
       throw new HttpError(409, 'token_name_taken', '该用户已有同名令牌（吊销不释放名字）', { en: 'This user already has a token with the same name (revoking does not free the name)' });
@@ -2109,10 +2167,36 @@ async function handleUserApiTokens(req, res, ctx, match) {
     });
   }
 
-  // GET /api/admin/users/<login>/tokens ⇒ 列表（不返 hash，含已吊销，创建时间升序，不审计）。
+  // GET /api/admin/users/<login>/tokens ⇒ 列表（不返 hash/明文，含已吊销，创建时间升序，不审计）。
+  // #1340：可选 `?kind=`（container|agent_api）过滤；非法 kind ⇒ 400 validation_failed field=kind；
+  // 不传 ⇒ 全列（含容器令牌，#1324 第 7 条：管理台要展示容器令牌）。
   if (!rawId && method === 'GET') {
-    const tokens = await apiTokens.listTokens(pool, targetUserId);
-    return sendJson(res, 200, { tokens });
+    const rawKind = new URL(req.url, 'http://localhost').searchParams.get('kind');
+    // #1340 评审 should-fix：只有「未传」（null）才当全列；空串 `?kind=` 属非法值 ⇒ 下面折成
+    // 400 validation_failed field=kind（契约：kind 只接受 container|agent_api 或缺省）。
+    const kindFilter = rawKind === null ? null : rawKind;
+    if (kindFilter !== null && kindFilter !== 'container' && kindFilter !== 'agent_api') {
+      throw new HttpError(400, 'validation_failed', 'kind 只支持 container 或 agent_api', {
+        en: 'kind must be container or agent_api',
+        details: { field: 'kind' },
+      });
+    }
+    const tokens = await apiTokens.listTokens(pool, targetUserId, { kind: kindFilter ?? undefined });
+    const items = tokens.map((t) => ({
+      id: t.id,
+      kind: t.kind ?? null,
+      container_id: t.container_id ?? null,
+      // 容器令牌才带容器坐标（agent_api 令牌 container_id 为 NULL ⇒ container 为 null）。
+      container: t.kind === 'container' && t.container_fde_name != null
+        ? { id: t.container_id, fde_name: t.container_fde_name, container_name: t.container_name }
+        : null,
+      name: t.name ?? null,
+      scopes: t.scopes ?? [],
+      created_at: t.created_at,
+      last_used_at: t.last_used_at,
+      revoked_at: t.revoked_at,
+    }));
+    return sendJson(res, 200, { tokens: items });
   }
 
   // DELETE /api/admin/users/<login>/tokens/<id> ⇒ 吊销（幂等）。
@@ -6683,15 +6767,35 @@ async function resolveSession(req, ctx) {
     if (bearer.badScheme) {
       throw new HttpError(401, 'unsupported_scheme', 'Authorization 只支持 Bearer scheme', { en: 'Authorization only supports the Bearer scheme' });
     }
-    const viaToken = bearer.token
-      ? await apiTokens.findApiTokenUser(ctx.pool, bearer.token)
+    // #1340 kind 路由白名单：按 hash 取「活跃令牌行（不限 kind）」——未知 / 已吊销 / 用户停用 ⇒ null
+    // （经 requireSession 折成 401）；活跃令牌照实带 kind，由下面的白名单决定「认证通过」还是 403。
+    const row = bearer.token
+      ? await apiTokens.findActiveTokenForRouting(ctx.pool, bearer.token)
       : null;
-    req[REQ_SESSION] = viaToken;
-    if (viaToken) {
-      req[REQ_RES]?.setHeader?.('X-Auth-Method', 'api_token');
-      // 节流写 last_used_at（设计点 8）：best-effort，失败不影响响应。
-      Promise.resolve(apiTokens.touchToken(ctx.pool, viaToken.token.id)).catch(() => {});
+    if (!row) {
+      req[REQ_SESSION] = null;
+      return null;
     }
+    // kind 白名单（白名单，不是黑名单）：
+    //   · kind='agent_api' 只允许打 `/api/agent/*`（其余 requireSession 路由 ⇒ 403 forbidden）；
+    //   · kind='container' 只属于 `/api/internal/*`（那条缝不走 resolveSession）⇒ 在 requireSession 路由一律 403。
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    const isAgentRoute = pathname.startsWith('/api/agent/');
+    if (row.kind !== 'agent_api' || !isAgentRoute) {
+      throw new HttpError(403, 'forbidden', '该令牌的类型不允许访问此路由', { en: 'This token kind is not allowed on this route' });
+    }
+    // #1340 评审 should-fix：agent_api 令牌属主必须是**非 admin**。签发时已拒 admin，但属主可能事后被
+    // 提为 admin（或存量 admin 令牌）⇒ 认证缝也要拒。403 = 令牌本身有效、只是属主不被允许持有它；
+    // 抛在 touchToken 之前 ⇒ 被拒不算一次使用，不写 last_used_at、不发 X-Auth-Method。
+    if (row.is_admin === true) {
+      throw new HttpError(403, 'forbidden', '管理员账号不能持有 agent_api 令牌', { en: 'Administrator accounts cannot hold agent_api tokens' });
+    }
+    const viaToken = apiTokens.buildApiTokenUser(row);
+    req[REQ_SESSION] = viaToken;
+    // 既有不变量：令牌命中就发 `X-Auth-Method: api_token` 并节流写 `last_used_at`（设计点 8）。
+    // 仅在令牌**真正通过认证**（走完白名单）时发；403 拒绝不算一次使用，不发头、不 touch。
+    req[REQ_RES]?.setHeader?.('X-Auth-Method', 'api_token');
+    Promise.resolve(apiTokens.touchToken(ctx.pool, viaToken.token.id)).catch(() => {});
     return req[REQ_SESSION];
   }
   req[REQ_SESSION] = null;

@@ -88,7 +88,7 @@ cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`r
 
 ### 1.3 `api_tokens` — 程序化访问令牌
 
-非浏览器客户端用（脚本 / agent / 长期 runner；portal.md §2.13）。**现状（#736 落地后）**：库里只存 `sha256(明文)` 的 hex（与会话 `token_hash` 同口径，`portal/src/auth.js`），明文 = `st_` + base64url(32 字节随机)，**只在签发响应里出现一次**。认证缝是 `Authorization: Bearer <明文>`。`scopes` 是 `text[]` 但**本期恒为空**（签发只支持空数组，给了非空 ⇒ `400 scopes_unsupported`）；数组列是为将来预留，不是已实现的能力。**不设过期**：表里没有 `expires_at`（本期不加列），**靠吊销**（`revoked_at`）。**无 `created_by` 列**：「谁签的」只记在审计（`auth.token_created`）里。`UNIQUE(user_id, name)` 便于按名管理；**吊销不删行**，所以同名也不释放（再签同名 ⇒ `409 token_name_taken`）。`last_used_at` 只在「从未用过或距上次超 5 分钟」时用一条条件 UPDATE 节流写。⚠️ **`id` 是 `uuid`（默认 `gen_random_uuid()`）**，偏离全局 §3.4「主键一律字符串前缀」的口径——原因是 `api_tokens` 建表早于该约定（baseline `docs/data/schema.sql:128`），本单不动 PK。⚠️ **计划（issue #1324，设计草案，尚未实现；结论已在 #1324 拍板）**：增加 `kind`（CHECK `('container','agent_api')`）与 `container_id`（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）；`name` 改为**可空**（容器令牌无名字），`UNIQUE(user_id, name)` 换成**只约束 `kind='agent_api'` 的部分唯一索引**；`scopes` 保留不用（不删）；不过期；Bearer 认证缝按 `kind` 路由 + 路由白名单（`container` → `/api/internal/*`，`agent_api` → `/api/agent/*`，属主必须非 admin），kind/路由不匹配 ⇒ `403 forbidden`，未知/吊销/过期 ⇒ `401 unauthorized`（容器路径沿用 `401 token_revoked`）；管理台列表加 `kind` 过滤并展示容器令牌——见 portal.md §2.13 与 `docs/design/agent-api.md` §4/§7。
+非浏览器客户端用（脚本 / agent / 长期 runner；portal.md §2.13）。**现状（#736 落地后）**：库里只存 `sha256(明文)` 的 hex（与会话 `token_hash` 同口径，`portal/src/auth.js`），明文 = `st_` + base64url(32 字节随机)，**只在签发响应里出现一次**。认证缝是 `Authorization: Bearer <明文>`。`scopes` 是 `text[]` 但**本期恒为空**（签发只支持空数组，给了非空 ⇒ `400 scopes_unsupported`）；数组列是为将来预留，不是已实现的能力。**不设过期**：表里没有 `expires_at`（本期不加列），**靠吊销**（`revoked_at`）。**无 `created_by` 列**：「谁签的」只记在审计（`auth.token_created`）里。`UNIQUE(user_id, name)` 便于按名管理——**它已被一个只约束 `kind='agent_api'` 的部分唯一索引取代**（容器令牌 name 为 `NULL` 不互撞；见下文「凭据统一」段与 §1.3），所以在 `agent_api` 内**吊销不删行**、同名也不释放（再签同名 ⇒ `409 token_name_taken`）。`last_used_at` 只在「从未用过或距上次超 5 分钟」时用一条条件 UPDATE 节流写。⚠️ **`id` 是 `uuid`（默认 `gen_random_uuid()`）**，偏离全局 §3.4「主键一律字符串前缀」的口径——原因是 `api_tokens` 建表早于该约定（baseline `docs/data/schema.sql:128`），本单不动 PK。**凭据统一（issue #1324；迁移 `0074-api-tokens-kind.sql`，切片 0a #1339 + 0b #1340 —— 已实现）**：`kind`（CHECK `('container','agent_api')`）与 `container_id`（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）；`name` **可空**（容器令牌无名字），`UNIQUE(user_id, name)` 为**只约束 `kind='agent_api'` 的部分唯一索引**；`scopes` 保留不用（不删）；不过期；Bearer 认证缝按 `kind` 路由 + 路由白名单（`container` → `/api/internal/*`，`agent_api` → `/api/agent/*`，属主必须非 admin），kind/路由不匹配 ⇒ `403 forbidden`，未知/吊销/过期 ⇒ `401 unauthorized`（容器路径沿用 `401 token_revoked`）；管理台列表加 `kind` 过滤并展示容器令牌。旧列 `containers.runner_token_hash` / `token_generation` / `rotated_at` 仍双写双认，留给后续 contract 迁移删 —— 见 portal.md §2.13 与 `docs/design/agent-api.md` §4/§7。
 
 ### 1.4 `containers` — FDE 容器（每 FDE 一行）
 
@@ -1218,29 +1218,6 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 **谁写谁读**：写 = `PUT /api/internal/git-light`（`portal/src/internal.js#putGitLightSnapshot`，portal.md §9.12b / runner-integration.md §4.2 U14）——单语句、不拿租约（**不要求 `X-Claim-Token`**：快照属于「这个 FDE + 这个目录」而不是某个 run）。读 = D9 的读侧（issue #1276：`readGitLightSnapshot` + `projectGitLightFacts`，`GET /api/git-light`）；它每次请求都读这张表——**无行⇒⚪ 灰 `no_snapshot`、快照超 60s（或未来时间戳）⇒`stale`、容器不在⇒`container_unavailable`**，全灰、全都不是绿（`snapshot_available:false`）。
 
-### 1.54 设计草案表与列（尚未实现）
-
-> 形状与理由的真值：`docs/design/application-shelf.md` §3.2/§3.6、`docs/design/checklist-gate.md` §4、`docs/design/agent-api.md` §4。本节内容尚未进入 `schema.sql` 或 `deploy/migrations/`；各自切片开工时通过自己的编号迁移落地。
-
-**有序 ID 前缀（计划）**：`app` applications、`atr` application transitions、`rel` application releases、`apc` application port claims、`doc` application docs、`dcr` application doc revisions、`ais` application issues、`evl` checklist evaluations、`ckl` checklists、`cln` checklist lines、`clr` checklist results、`atc` agent tool calls、`evt` platform events。
-
-**计划新增的表**：
-- `applications` —— application 注册表（application-shelf §3.2）。
-- `application_docs` / `application_doc_revisions` —— owner 拥有的文档 + append-only 修订（application-shelf §3.2/§8.2.1）。
-- `application_transitions` / `application_releases` —— 流转与发版流程；`application_releases` 带 `precheck_run_id`、`precheck_attempts`、`precheck_note`（无 `doc_refresh_run_id`），无 checklist 列（application-shelf §9.2）。
-- `application_issues` —— `ais_` 有序 ID；`severity`（`blocking` | `advisory`）、`evaluation_id`、`line_key`，部分 `UNIQUE(evaluation_id, line_key)`（application-shelf §3.2）。
-- `application_port_claims` —— 每 FDE 端口 claim 注册表（application-shelf §10）。
-- `checklists` / `checklist_lines` / `checklist_evaluations` / `checklist_results` —— checklist 定义（master-detail）与运行时评估/结果（master-detail），`UNIQUE(evaluation_id, line_key)`、`UNIQUE(scope, applies_to, version)`、`UNIQUE(checklist_id, line_key)`（checklist-gate §4）。
-- `platform_events` —— 管理员 inbox 的高级平台事件（application-shelf §3.6）。
-- `agent_tool_calls` —— `atc_` 有序 ID，portal 执行器 run 的调用方工具中转行（`agent-api` §4.3）；与现有 `tool_calls` 表不重叠。
-
-**计划新增的既有表列**：
-- `runs.executor`（`container` | `portal`，默认 `container`）与 `runs.tool_snapshot` jsonb（agent-api §4.2）。
-- `chat_sessions.subject_type` / `subject_id` / `mode`（application-shelf §3.3）——`agent_api` session 用 `subject_type='agent_api'`、`subject_id=api_tokens.id`、`origin='agent_api'`。
-- `api_tokens.kind` / `api_tokens.container_id` / `api_tokens.name` 可空 + 只约束 `kind='agent_api'` 的部分唯一索引（issue #1324；见 §1.3）。
-- `git_light_snapshots.facts.repos[].head_sha`（计划中的白名单新增；`idea → project` 本地 HEAD 钉死来源，checklist-gate §3.3）。
-- `users.supervisor_id`、服务账号字段（`users.account_type`）、`application_*` 迁移列（application-shelf §13 切片 2）。
-
 ---
 
 ### 1.54 `subagent_run_notifications` —— 后台子 run 终态通知 outbox（issue #1303 T10，迁移 `0073`）
@@ -1286,6 +1263,31 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 **谁写谁读**：写 = 七处子终态调用点（`internal.js#finishRun`、`reapExpiredRuns` 两分支、`releaseRun` 两分支、`compensateAbandonedChildRun` ⇒ internal.js 六处；`sessions.js#stopSessionOnce` 的子级联 ⇒ sessions.js 一处），每一处都与 `UPDATE runs … 终态` 落在**同一事务**；丢弃 = `sessions.js#stopSessionOnce` / `archiveSession` / `offboarding.js`。读与投递 = `subagent-notify.js#deliverPendingNotifications`，触发点在子终态提交之后与 `drainQueueAfterRun` 之后；它把同一个父会话的全部 pending 行**合并成一个** synthetic run，并按队列投递的形状推浏览器帧（`delivered_run_id`）。回滚：`DROP TABLE IF EXISTS subagent_run_notifications;`——里面装的是没送出的消息，删掉只是让后台子的终态不再自动通知父（用户仍自己看子会话）。
 
+
+---
+
+### 1.55 设计草案表与列（未落地项尚未实现）
+
+> 形状与理由的真值：`docs/design/application-shelf.md` §3.2/§3.6、`docs/design/checklist-gate.md` §4、`docs/design/agent-api.md` §4。本节**列出的未落地项**尚未进入 `schema.sql` 或 `deploy/migrations/`；各自切片开工时通过自己的编号迁移落地，已落地项已在文中就地标注（见 §1.3 / 对应章节）。（已落地项：`api_tokens.kind/container_id/name` 走 `0074` —— 见 §1.3；`chat_sessions.subject_type/subject_id/mode` expand 可空列走 `0075` —— 约束待后续。）
+
+**有序 ID 前缀（计划）**：`app` applications、`atr` application transitions、`rel` application releases、`apc` application port claims、`doc` application docs、`dcr` application doc revisions、`ais` application issues、`evl` checklist evaluations、`ckl` checklists、`cln` checklist lines、`clr` checklist results、`atc` agent tool calls、`evt` platform events。
+
+**计划新增的表**：
+- `applications` —— application 注册表（application-shelf §3.2）。
+- `application_docs` / `application_doc_revisions` —— owner 拥有的文档 + append-only 修订（application-shelf §3.2/§8.2.1）。
+- `application_transitions` / `application_releases` —— 流转与发版流程；`application_releases` 带 `precheck_run_id`、`precheck_attempts`、`precheck_note`（无 `doc_refresh_run_id`），无 checklist 列（application-shelf §9.2）。
+- `application_issues` —— `ais_` 有序 ID；`severity`（`blocking` | `advisory`）、`evaluation_id`、`line_key`，部分 `UNIQUE(evaluation_id, line_key)`（application-shelf §3.2）。
+- `application_port_claims` —— 每 FDE 端口 claim 注册表（application-shelf §10）。
+- `checklists` / `checklist_lines` / `checklist_evaluations` / `checklist_results` —— checklist 定义（master-detail）与运行时评估/结果（master-detail），`UNIQUE(evaluation_id, line_key)`、`UNIQUE(scope, applies_to, version)`、`UNIQUE(checklist_id, line_key)`（checklist-gate §4）。
+- `platform_events` —— 管理员 inbox 的高级平台事件（application-shelf §3.6）。
+- `agent_tool_calls` —— `atc_` 有序 ID，portal 执行器 run 的调用方工具中转行（`agent-api` §4.3）；与现有 `tool_calls` 表不重叠。
+
+**计划新增的既有表列**：
+- `runs.executor`（`container` | `portal`，默认 `container`）与 `runs.tool_snapshot` jsonb（agent-api §4.2）。
+- `chat_sessions.subject_type` / `subject_id` / `mode` —— **已落地**（`0075-chat-sessions-subject.sql` 可空 expand 列；约束/回填留给 application-shelf 切片 2 的 contract 段；`agent_api` session 将用 `subject_type='agent_api'`、`subject_id=api_tokens.id`、`origin='agent_api'`）。
+- ~~`api_tokens.kind` / `container_id` / `name` 可空 + 部分唯一索引~~ —— **已落地**（`0074`，见 §1.3）。
+- `git_light_snapshots.facts.repos[].head_sha`（计划中的白名单新增；`idea → project` 本地 HEAD 钉死来源，checklist-gate §3.3）。
+- `users.supervisor_id`、服务账号字段（`users.account_type`）、`application_*` 迁移列（application-shelf §13 切片 2）。
 ---
 
 ## 2. 状态机
