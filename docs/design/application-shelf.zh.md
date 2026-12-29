@@ -100,7 +100,7 @@
 
 ### 3.5 服务账号与平台评审 agent
 
-- **服务账号**：增加不可登录的账号类型（`users.account_type` = `human` | `service` 或等价字段；既有用户保持 `human`）。服务账号不能登录（无密码/TOTP/OIDC/login session），不能被选为主管/审批人，不出现在人类组织选择器。可分配 `fde_name` + 容器、LLM binding 和专用角色/权限集。
+- **账号类型**：`users.account_type` = `human` | `service`，创建时设定、**创建后不允许修改**（无转换路径）。有没有容器在创建时按类型/角色定，之后不改：`human` 账号必有容器（`fde_name` + `containers` 行）；`service` 账号不能登录（无密码/TOTP/OIDC/login session），不能被选为主管/审批人，不出现在人类组织选择器，可分配 `fde_name` + 容器（reviewer）、LLM binding 和专用角色/权限集（大总管 agent 是 `service`、无容器）。v1 **没有无容器人类账号**（没有这个场景）。
 - **reviewer 角色**：增加非 admin 的 `reviewer` 角色（或等价权限集），只授予平台评审/预检 runner tools（`evaluation.submit`、`repo.verify`、`checklist.get`、`application.get`、`issue.create`）和任务 claim 权限；**reviewer 对文档只读**（没有 `docs.update`；文档归 owner——文档缺口变成一条 `application_issues` 交 owner/owner-agent 修）；不允许 admin console API、不访问申请人文件系统，只有 `projects_ro` 下暂存的只读副本和评审工作区。角色由 admin 分配并审计。
 - **平台 agent**：「平台 reviewer agent」就是这个服务账号 + 一个 reviewer 容器 + 平台提供的 system prompt/tools。它不是人类聊天界面：portal 把持久任务写入 `run_queue`（带 release/evaluation 上下文）；reviewer 容器的 agentd 长轮询 `/api/internal/claim`，用服务账号的 LLM binding 跑 worker，并通过 runner tools 提交结果。session 以 `user_id` = 服务账号、subject 为 `evaluation` 存储；人类没有登录/聊天 UI。
 - **供给**：admin 创建/管理服务账号及**一个长驻 reviewer 容器**（自己的 FDE 式 jail + 稳定 `projects_ro` 只读挂载）。评估在该容器内**严格串行**执行：每次评估时平台把 application 目录 copy 到 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`（同一时刻只有一个子目录，终态后删除；见 checklist-gate §3.3）——不按评估建容器，也不改挂载。容器缺失/停止/忙时任务留在队列，平台对账/供给。v1 覆盖发版预检 + checklist 评估；v1 不做后台文档 agent（文档归 owner；reviewer 改为开 issue）。
@@ -244,7 +244,7 @@
 
 ### 8.4 仓库验证与 Git 托管不可达行为
 
-- `project` 需验证 Git 托管仓库绑定：从 application 本地仓库读 `remote.origin.url`，解析 host/org/repo/branch，确认 host 是已配置的 git host，并用 Git 托管 API 确认仓库存在且可访问；把绑定与 `repo_verified_at` 存为审批证据。
+- `project` 需验证 Git 托管仓库绑定：从 application 本地仓库读 `remote.origin.url`（**纯文本读 `.git/config`；不执行 git 命令**），解析 host/org/repo/branch，确认 host 是已配置的 git host，并用 Git 托管 API 确认仓库存在且可访问；把绑定与 `repo_verified_at` 存为审批证据。
 - 验证必须覆盖 `git_hosts.mode` 两种配置：`minted`（平台 admin key）与 `per_fde_pat`（每 FDE PAT）；不能假设一定有 admin key。
 - **Git 托管不可达：平台级 fail-closed + 大声告警。** Gitea 是整个项目的硬依赖：平台做健康探针；不可达时显著告警管理员，并拒绝平台工作（新的 application/session/run/release 操作以及依赖 Git 托管的操作）直到恢复健康；不静默降级。阻塞期间只允许健康/状态/告警和管理员恢复端点。
 - 未定：两种模式的具体 API 调用细节与告警 UI 细节。
@@ -387,6 +387,7 @@
 ## 14. 未决问题
 
 - 现有用户 `supervisor_id` 迁移回填：内置 admin 按约定处于顶层；其他现有用户需指定主管或显式无主管。
+- 账号类型形态：两种（`human` / `service`）+ 创建时定有没有容器（reviewer 服务账号有容器、大总管 agent 无容器），还是给有容器的服务账号开第三种类型。
 - 元数据最终字段清单；自定义 icon 上传存储/校验细节；文档 issue UI/关闭策略细节。
 - agent 侧端口 runner tools（`port.list` / `port.claim` / `port.revoke`）的形态/契约，以及如何用 agentd per-container token 鉴权；这是 runner tool 范围，不是 MCP。
 - 业务 dashboard 与运维视图的布局/指标细节（内容已在 §4.3/§4.4 定，无排行榜）。

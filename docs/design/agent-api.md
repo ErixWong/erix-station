@@ -228,6 +228,7 @@ The run loop executes **in the portal process** as a library:
 - `agent-store.js` implements the same contract as `runner/lib/store.js` (`appendRound`, `load` with read-side folding, `loadRawRows`, `runstate` methods, recovery rows) directly against the DB instead of the agentd IPC chain.
 - Contract test: `erix-agent`'s transcript-store contract test is the judge; the adapter must pass it (same as the runner adapter).
 - `recall_read` reads through this store (session transcript from the DB).
+- ⚠ **Upstream dependency — store v2**: `erix-llm-kit` is drafting store v2 (`docs/design/2026-12-27-store-v2-shape.md`, issue #1238): the engine store becomes five tables (`messages` / `rounds` / `events` / `folds` / `notes`), `checkpoint`/`run_state`, `partial` and `markRunState` retire, and host pre-write moves to "scheme C" (host only receives `ext_id` + text + ts; the engine materializes `(round, seq)`). The `agent-store.js` adapter, the history projection (§4.5) and the pre-write path (§5.3 item 1) must be aligned **after** v2's P1–P12 decisions; slices that do not touch `messages`/`rounds` can start earlier.
 
 ### 5.6 Events
 
@@ -303,7 +304,7 @@ The platform never executes caller tools and never holds caller credentials.
 
 - **One unified credential table**: `api_tokens` with `kind='agent_api'` (#1324). The container's per-container token becomes `api_tokens.kind='container'` in the same table; a full-user (`user`) kind is not issued in v1.
 - **Route allowlist enforced at the single auth seam**: a `kind='agent_api'` token is accepted **only** on `/api/agent/*`; every other route (business surface, admin console, internal) ⇒ `403 forbidden`. A `kind='container'` token is accepted only on `/api/internal/*`. New routes are denied to non-`user` kinds by default (allowlist, not blocklist).
-- **Owner constraint at issuance**: `kind='agent_api'` may only be issued to a **non-admin** user (`roles.is_admin=false`); the owner does **not** need an FDE container or an application (that is the point of container-less sessions), but having one is allowed. Issuance for an admin user is rejected. ⚠ **Today's `admin.createUser` requires `fde_name` (plus password/email) and enqueues onboarding**, so there is no way to create a no-container user yet — see §10.
+- **Owner constraint at issuance**: `kind='agent_api'` may only be issued to a **non-admin** user (`roles.is_admin=false`); the owner does **not** need an FDE container or an application (that is the point of container-less sessions), but having one is allowed. Issuance for an admin user is rejected. **No-container human accounts are not a v1 scenario** (decided); the no-container owner path, if ever needed, is a **service account** (`account_type='service'`, application-shelf §3.5, planned).
 - **No cookie on `/api/agent/*`**: the surface accepts only `kind='agent_api'` Bearer tokens (uniform, CSRF-free).
 - **Lifecycle**: revocation via `revoked_at` blocks new requests immediately and cancels in-flight runs (pending tool calls become `cancelled`). `agent_api` tokens have **no `expires_at`** in v1 (decided on #1324); v1 relies on revocation.
 - **Plaintext** appears only once at issuance; the DB stores only the sha256 hex.
@@ -343,7 +344,7 @@ The platform never executes caller tools and never holds caller credentials.
 
 ## 10. Open questions
 
-- **No-container token owner path**: `admin.createUser` currently requires `fde_name` and enqueues onboarding, so a user without a container cannot be created today. Options: (a) add a `no_container`/`skip_onboarding` creation flag (`fde_name NULL`, no container/onboarding; the user can log in to the business surface and own `agent_api` tokens) — recommended; (b) use a non-login service account as the token owner (no human login). v1 requires no container-less owner, so this can land separately.
+- ~~No-container token owner path~~ — decided: no no-container human accounts in v1 (no scenario); the owner is a non-admin user (with or without a container), and a service account (`account_type='service'`) is the future no-container owner when service accounts land (application-shelf §3.5).
 - Whether to add a session list endpoint (`GET /api/agent/sessions`) in v1.
 - Whether the caller may choose the model (default: the owner's main model from the LLM binding).
 - Whether to expose `recall_ask` later (needs a fold-slot provider).
