@@ -208,3 +208,15 @@ test('#1339 阻断项2：轮换中途 mint 失败 ⇒ ROLLBACK，旧令牌仍有
     1, '只剩旧这一条活跃令牌，没有半写的新行',
   );
 });
+
+test('#1339 复审阻断项：pool.connect 报错必须原样抛出、绝不退化成非事务写', async () => {
+  const f = makePool({ dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null } });
+  // connect 存在但连接失败（池耗尽 / DB 不可达）：不得吞错退化到 pool.query（那会丢事务原子性）。
+  f.pool.connect = async () => { throw new Error('connect 失败（模拟池耗尽）'); };
+  await assert.rejects(
+    () => onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() }),
+    /connect 失败/,
+  );
+  assert.equal(f.containerWrites.length, 0, 'connect 失败时不得写 containers（不退化执行）');
+  assert.equal(f.apiTokenInserts.length, 0, 'connect 失败时不得插 api_tokens');
+});

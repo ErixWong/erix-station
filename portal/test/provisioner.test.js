@@ -528,7 +528,7 @@ test('F6：create 成功 + DB update 失败 → 重试重建后容器 env token 
       }
       return { rows: [] };
     },
-    async connect() { throw new Error('no real pool in unit test'); },
+    async connect() { return { query: (sql, params) => pool.query(sql, params), release() {} }; },
     async end() {},
   };
 
@@ -592,7 +592,7 @@ test('F7：reconcile 幂等——两轮后第二轮不重建（同一容器）',
       }
       return { rows: [] };
     },
-    async connect() { throw new Error('no real pool'); },
+    async connect() { return { query: (sql, params) => pool.query(sql, params), release() {} }; },
     async end() {},
   };
   let containerEnvToken = null;

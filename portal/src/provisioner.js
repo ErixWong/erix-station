@@ -875,24 +875,17 @@ export async function withFdeProvisioningLock(pool, fdeName, fn) {
 }
 
 /** #1339 评审阻断项 2：把一个回调跑在**同一个数据库事务**里。
- *  - `pool.connect()` 可用 ⇒ BEGIN / fn(client) / COMMIT，失败 ROLLBACK 后重抛（保证原子）；
- *  - `pool.connect` 不存在或调用失败 ⇒ 退化为直调 `pool.query`（兼容只实现 query、或 connect 招错
- *    的测试替身；与 withFdeLock 对 connect 失败的回退口径一致）。
- * 退化路径不开事务（无 BEGIN/COMMIT），但行为与旧直调一致；真库总走事务路径。
+ *  - `pool.connect` 不存在（只实现 query 的测试替身）⇒ 退化直调 `pool.query`（无事务）；
+ *  - `pool.connect` 存在 ⇒ BEGIN / fn(client) / COMMIT，失败 ROLLBACK 后重抛；
+ *    **connect 本身报错（池耗尽/DB 不可达）原样抛出不退化**（#1339 复审阻断项：退化会让
+ *    写 containers 与吊销/插入 api_tokens 散成多条独立语句，原子性失效、旧令牌可能继续有效）。
  * @param fn 接一个带 .query 的查询面（client 或直调门面）。
  */
 async function runInTx(pool, fn) {
-  let client = null;
-  if (typeof pool.connect === 'function') {
-    try {
-      client = await pool.connect();
-    } catch {
-      client = null; // connect 不可用（测试替身故意抛错）⇒ 下面退化。
-    }
-  }
-  if (!client) {
+  if (typeof pool.connect !== 'function') {
     return fn({ query: (text, params) => pool.query(text, params) });
   }
+  const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const out = await fn(client);
