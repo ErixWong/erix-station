@@ -209,14 +209,24 @@ test('#1339 阻断项2：轮换中途 mint 失败 ⇒ ROLLBACK，旧令牌仍有
   );
 });
 
-test('#1339 复审阻断项：pool.connect 报错必须原样抛出、绝不退化成非事务写', async () => {
+test('#1339 复审阻断项：runInTx 的 pool.connect 报错必须原样抛出、绝不退化成非事务写', async () => {
   const f = makePool({ dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null } });
-  // connect 存在但连接失败（池耗尽 / DB 不可达）：不得吞错退化到 pool.query（那会丢事务原子性）。
-  f.pool.connect = async () => { throw new Error('connect 失败（模拟池耗尽）'); };
+  // 前两次 connect 属 withFdeLock 与 IPAM allocateNetwork（正常放行），第 3 次起是 runInTx 的 connect：
+  // 让它报错（池耗尽 / DB 不可达）。若 runInTx 吞错退化，就会继续用 pool.query 写 containers + 插
+  // api_tokens ⇒ 下面的 0 断言变红（用例有判别力）。
+  const realConnect = f.pool.connect;
+  let connects = 0;
+  f.pool.connect = async () => {
+    connects += 1;
+    if (connects >= 3) throw new Error('connect 失败（模拟池耗尽）');
+    return realConnect();
+  };
   await assert.rejects(
     () => onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() }),
     /connect 失败/,
   );
+  assert.ok(connects >= 3, '失败发生在 runInTx 的 connect（前两次 withFdeLock/IPAM 已通过）');
+  assert.ok(f.calls.includes('BEGIN'), '前序 IPAM 事务已执行 ⇒ 不是更早的 connect 失败');
   assert.equal(f.containerWrites.length, 0, 'connect 失败时不得写 containers（不退化执行）');
   assert.equal(f.apiTokenInserts.length, 0, 'connect 失败时不得插 api_tokens');
 });
