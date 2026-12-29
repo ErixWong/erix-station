@@ -605,3 +605,13 @@ The whole block is **best-effort**: entirely wrapped in `try/catch`, failure onl
 | resume: snapshot enters model context (user + `meta.source`), **not in system**; second resume keeps exactly 1 verbatim-identical message; `validateMessages` accepts consecutive user; after a dangling `tool_use` recovery the snapshot is not trimmed by the crash boundary | `runner/test/subagent-snapshot-resume.test.js` |
 | worker's `system` assembly does not reference the snapshot (guards against moving it into the system prompt later) | same file (source lock) |
 | Display: projection marks `synthetic`+`source`, `userTurnTexts` is empty, `projectSessionMessages` yields exactly 1 user bubble and claims no anchor, `fetchInputTextByMessageId` still returns the original input | `portal/test/session-view-subagent-snapshot.test.js` |
+
+## 18. Pending decision: concurrent writes to the same project directory (issue #1305)
+
+D8 (revised) makes the project directory the isolation unit and defers a per-project write lock until parallel execution truly requires it. Background children make that moment arrive: the parent can start a new run while a background child is still writing the same `cwd`. This needs a product ruling (issue #1305) before implementation:
+
+1. Limit to one writing background child per project — **not sufficient alone**: the parent's new run can still write concurrently unless it is also queued behind the child, which blocks the user's foreground interaction.
+2. Background children run through the `review_only` gate (`RUN_REVIEW_ONLY=1`, `runner/lib/review-tools.js` keeps only `readFile` / `searchText` / `tree`; no shell / write / notes) — **proposed for v1**: zero new mechanism, no concurrent writes; a background child can read/analyse but not persist files.
+3. Accept concurrent writes, user self-governs with git — silent overwrite/half-written files, not recommended.
+
+If a later version needs writing background children, add a project-level write lock that both parent and child respect.

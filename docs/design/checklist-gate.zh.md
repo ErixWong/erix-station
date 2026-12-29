@@ -87,7 +87,7 @@
 
 ### 3.3 副本暂存与 `projects_ro` 只读挂载
 
-- **请求时钉死 commit**：收到转换/发版请求时平台钉一个**精确 commit SHA**，之后永不再重读。`release` / `project` scope 的 SHA 是 **Git 托管只读 API 读到的远端 `source_branch`（默认 `main`）head**（不可达时 fail-closed）；`idea → project` 的 SHA 是**容器侧即时扫描事实上报的本地 HEAD**（git-light `facts.repos[]` 的 `head_sha`）——`idea` 仓库可能还没推到 Git 托管。portal 不在宿主跑 git 命令、不读 `.git` 文件（D9：portal 零 git 操作）。
+- **请求时钉死 commit**：收到转换/发版请求时平台钉一个**精确 commit SHA**，之后永不再重读。`release` / `project` scope 的 SHA 是 **Git 托管只读 API 读到的远端 `source_branch`（默认 `main`）head**（不可达时 fail-closed）；`idea → project` 的 SHA 是**容器侧即时扫描事实上报的本地 HEAD**（git-light `facts.repos[]` 的 `head_sha`）——`idea` 仓库可能还没推到 Git 托管。portal 不在宿主跑 git 命令（D9：portal 零 git 操作）；唯一读 `.git` 文件的地方是 Git 托管绑定校验以**纯文本**读 `.git/config`（application-shelf §8.4）——从不执行它。
 - **前置条件**（请求时从容器侧即时扫描事实校验，不做宿主 git 探针）：当前分支 = `source_branch`；**工作区干净**（无未提交改动、无未跟踪文件）；`release` / `project` scope 还要求**已推到远端**（本地 `source_branch` == 远端 `source_branch`）。任一条件不满足 ⇒ 请求被拒 / 预检失败并保存理由，为 owner 开一条 `application_issues`（提交/清理/推送后重提）；不猜。目录没有 `.git`（遗留/坏了）⇒ 评估以保存的理由失败，评审开一条 `application_issues`。
 - **平台暂存只读副本，不是评审 agent 自己拉**：portal 在宿主机把 application 目录 copy 到 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`（temp-dir + rename；realpath 检查拒绝 symlink/路径逃逸），排除清单：`node_modules`、`.git`、`dist`/`build`、`.venv`、缓存目录（文件系统支持时用 `cp --reflink=auto`）。因为要求工作区干净且（发版/project）已推，副本内容等于钉死 commit 内容——不再有未提交文件标注。仓库里已提交的密钥属于评审对象（不可信证据，不注入 reviewer 环境）。
 - **长驻 reviewer 容器，严格串行**：一个专用 reviewer 容器带稳定的 `projects_ro` 只读 bind 挂载（宿主机 `<userSpaceRoot>/<reviewerFde>/projects_ro` → 容器 `/run/erix/projects_ro` `:ro`；application-shelf §5.2）。因为整棵 `projects_ro` 在容器内可见，评估在该容器内**严格串行**：同一时刻只存在一个 `<evaluationId>` 子目录，评估进入终态即删除，崩溃遗留目录由 sweeper（portal 侧周期性清理循环：定时扫库/扫盘、幂等删除孤儿残留与过期状态）清。**不用**每次评估的临时容器；同一容器并发评估被否决（会互相暴露子目录）。
@@ -124,22 +124,28 @@
 - `checklist_results`（`id`、`evaluation_id`、`line_id`、`line_key`、`verdict`、`score`、`reason`、`evidence` jsonb、`created_at`；append-only；`UNIQUE(evaluation_id, line_key)`）
 - 评审开的 issue 是 `application_issues` 行（application-shelf §3.2；有序 ID 前缀 `ais`），在 application 页面展示；字段包括 `evaluation_id`、`line_key`、`severity`（`blocking` | `advisory`）和部分 `UNIQUE(evaluation_id, line_key)` 做重试幂等。关闭策略：新一次评估同一 `line_key` 通过时自动关，或 owner/admin 手动带理由关。
 
-## 5. 未决问题
+## 5. 默认值与未决问题
 
-- 评审超时值、重试次数、存活阈值，以及 review run 是否需要专门的 watchdog/timeout override；迟到提交/重试如何与评估状态交互。
-- 平台大总管 agent 策略细节（督促频率上限、重试/验收阈值、LLM binding/成本上限、具体工具面）与管理员事件邮件/SSE 投递。
-- 每次评估副本的清理调度、排除清单维护、已提交证据的保留策略。
-- reviewer 服务账号细节（容器供给/容量、LLM binding、runner tool 授权、工作区）；由 admin 管理，无人类登录/聊天。
-- 评审 runner tools（`evaluation.submit`、`issue.create`、`repo.verify` 等）的契约与鉴权（agentd per-container token）；不走 MCP server。
-- 评审任务 schema：扩展现有 `run_queue`/run ticket 还是单独 job 表；`evaluation_id`/checklist 版本/commit 上下文怎么传；重试/超时如何与评估状态交互。
+**v1 默认值**（适用处值放 `runtime_settings`；不改设计就能调）：
+
+- **超时 / 重试 / 存活**：复用现有 `run_queue` lease/attempts/reaper；评审 run `max_attempts = 2`；单次评估 deadline 默认 15 分钟；portal sweeper 节拍 30 秒；不另设存活 watchdog——靠现有 agentd 心跳 + 租约过期；超时后迟到的 `evaluation.submit` 被拒并审计；重试只针对基础设施失败（agent 死 / 租约过期 / 超时），不针对已提交结果；attempts 耗尽 ⇒ `error`（reason `no_submission` / `timeout`），回落人工复核，绝不自动通过。
+- **大总管 agent 策略**：只读工具 + `nudge` 能力（`appendHostNoticeTurn` + `dedupKey`）；每个 evaluation/run 最多督促 2 次、间隔 ≥10 分钟；超限或 2× deadline ⇒ 升 `platform_events` 给管理员；不能批准、不能改仓库文件。
+- **副本清理 / 保留**：终态立即删 `<projects_ro>/<evaluationId>` 和 `~/review/<evaluationId>`；sweeper（portal 侧周期性清理循环）每 5 分钟跑一次，删超过 1 小时的孤儿目录；排除清单写在代码常量（`node_modules`、`.git`、`dist`/`build`、`.venv`、缓存）；已提交证据留在 `checklist_results.evidence`；评审 session/transcript 跟现有 session 保留策略。
+- **reviewer 服务账号**：一个 `reviewer` 服务账号（`account_type='service'`）+ 一个容器 + 平台付费的 LLM binding + `reviewer` 角色；不可登录、不可选为 supervisor/approver。
+- **runner tools 契约 / 鉴权**：全走现有 internal API + agentd per-container token；`evaluation.submit` 是唯一写结果能力；`issue.create` 服务端推导 `application_id`、按 `(evaluation_id, line_key)` 幂等；`checklist.get` / `application.get` 上下文注入 run ticket（免往返）；`repo.verify` 是只读 Git 托管校验；不走 MCP。
+- **评审 job schema**：扩展现有 `run_queue` ticket（不新开 job 表）——ticket 携带 `evaluation_id`、`checklist_id/version`、`application_id`、`commit_sha`、`subject_type/subject_id`；评估状态在 `checklist_evaluations`；lease/attempts/reaper 复用。
+- **工具链 / 依赖**：v1 用标准 FDE 镜像；reviewer 只读代码/文档 + 平台机械检查；不跑项目构建/测试（项目声明 setup/check 命令是以后的事）。
+- **issue 开单策略**：`blocking` / `return_to_user` 失败 ⇒ 每项开一条 `application_issues`；`to_approver` 失败 ⇒ 只进 `checklist_results`（审批人看，不开 issue）；环境问题（缺 `.git`、缺文档）也开 issue。结果永远写 `checklist_results`，issue 只是给 owner 的跟进面。
+- **checklist 定义配置**：v1 放 admin console（admin-only 管理页/API）；transition key 仍由代码拥有；业务面不开放编辑。
+- **`idea → project` 本地 HEAD 钉死 vs Git 托管绑定校验**：钉死的是容器侧即时扫描上报的本地 HEAD；绑定校验（application-shelf §8.4）仍以**纯文本**读 `.git/config` 的 `remote.origin.url`（不执行 git 命令）；「已推到远端」只对 release/project scope 要求，`idea → project` 门禁不要求。
+
+**仍未决**：
+
 - 若 checklist-gate 未来扩成池：worker 池形态、凭据/配额归属、审计。
-- 任意项目的工具链/依赖 setup（通用镜像 vs 项目提供 setup/check 命令；构建/测试隔离）。
-- issue 创建策略：评审什么时候开 `application_issues` 行，什么时候只在评估结果里报告；checklist 定义编写/版本化 UI/API。
-- `idea → project` 本地 HEAD 钉死与 Git 托管绑定校验的关系（仓库已绑定但分支尚未推送时）。
 - 提示注入/篡改防护；如何区分可信机械检查与不可信仓库内容。
-- 成本/队列/超时/重试；证据保留；评估进度/结果/override 的审计与 UI。
-- checklist 库/绑定在哪配置（业务面管理视图 vs admin console）、谁可编辑。
+- 成本/队列/超时/重试；证据保留时长；评估进度/结果/override 的审计与 UI。
 - 与当前 `application_transitions` / `application_releases` 表的关系（评估关联；v1 表不加 checklist 列）。
+- 管理员事件邮件/SSE 投递。
 
 ## 6. 押后
 
