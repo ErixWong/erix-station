@@ -76,6 +76,32 @@ export async function findActiveByToken(pool, token) {
 }
 
 /**
+ * 认证缝「按 hash 取活跃令牌行」的**不限 kind** 版本（#1340 kind 路由白名单用）。
+ * 与 `findActiveByToken` 同一片列，但 WHERE **不带** `t.kind = 'agent_api'`——
+ * 仍保留 `revoked_at IS NULL` 与 `u.status = 'active'`（⇒ 未知 / 已吊销 / 用户停用一律 null，
+ * 由调用方折成 401），差别只在**活跃令牌的 kind 照实返回**（container / agent_api），
+ * 好让 `resolveSession` 区分「令牌有效但 kind 不允许打当前路由 ⇒ 403」与「不存在/吊销/停用 ⇒ 401」。
+ * @returns {Promise<object|null>} 活跃令牌行（含 kind/container_id/用户列），或 null。
+ */
+export async function findActiveTokenForRouting(pool, token) {
+  if (!token || typeof token !== 'string') return null;
+  const tokenHash = hashApiToken(token);
+  const res = await pool.query(
+    `SELECT t.id AS token_id, t.name, t.scopes, t.created_at, t.last_used_at, t.kind, t.container_id,
+            u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source,
+            u.status, u.must_change_password, u.file_upload_enabled, u.locale
+       FROM api_tokens t
+       JOIN users u ON u.id = t.user_id
+       JOIN roles r ON r.id = u.role_id
+      WHERE t.token_hash = $1
+        AND t.revoked_at IS NULL
+        AND u.status = 'active'`,
+    [tokenHash],
+  );
+  return res.rows?.[0] ?? null;
+}
+
+/**
  * 认证缝入口：把令牌行折成**与 cookie 会话同一个对象**（下游不改），
  * 只多挂 `viaToken:true`（供审计/日志区分，§2.13 设计点 10）。
  * `session.id = null`：api_tokens 无 login_sessions 行 ⇒ 续期 `WHERE id = $1`
@@ -86,6 +112,16 @@ export async function findActiveByToken(pool, token) {
 export async function findApiTokenUser(pool, token) {
   const row = await findActiveByToken(pool, token);
   if (!row) return null;
+  return buildApiTokenUser(row);
+}
+
+/**
+ * 把令牌联表行折成会话形状（#1340 从 `findApiTokenUser` 抽出，好让 `resolveSession`
+ * 在白名单通过后对 `findActiveTokenForRouting` 的行复用**同一个**折形口径）。
+ * @param row 含用户列的令牌行（`findActiveByToken` / `findActiveTokenForRouting` 行形状）。
+ * @returns {object} `{ user, token, session, viaToken:true }`。
+ */
+export function buildApiTokenUser(row) {
   return {
     user: {
       id: row.id,

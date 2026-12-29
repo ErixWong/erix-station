@@ -356,6 +356,17 @@ export async function authenticateContainer(pool, token, { now = new Date() } = 
   );
   let row = unified.rows?.[0];
   if (!row) {
+    // #1340：hash 命中 api_tokens 里的 kind='agent_api' 行 ⇒ 这是一枚 agent 令牌（属主是用户，
+    // 归 resolveSession 的 kind 白名单管），不是容器令牌。容器通道按「有效令牌打错面」语义拒它 ⇒
+    // 403 forbidden（与「agent_api 打非 /api/agent 路由 ⇒ 403」同口径），既不退化成 401「无效」、
+    // 也不当容器认证。探测只在统一查询 miss 后跑，不影响既有 401 token_invalid/token_revoked 语义。
+    const agentProbe = await pool.query(
+      `SELECT 1 AS hit FROM api_tokens t WHERE t.token_hash = $1 AND t.kind = 'agent_api'`,
+      [tokenHash],
+    );
+    if (agentProbe.rows?.length) {
+      throw new InternalError(403, 'forbidden', 'this token is not a container token', { en: 'this token is not a container token' });
+    }
     // 回落：旧列双认（expand 期间旧 token 仍在 containers.runner_token_hash 上）。
     const legacy = await pool.query(
       `SELECT c.id AS container_id, c.user_id, c.revoked_at, c.status AS container_status,

@@ -143,6 +143,14 @@ export class FakeInternalPool {
       };
     }
 
+    // ---- #1340：authenticateContainer 的 agent 令牌探测——hash 命中 kind='agent_api' 行
+    //   （不 JOIN containers：agent 令牌 container_id 为 NULL）。含 `kind = 'agent_api'` 才筛 kind（按 SQL 说的做）。
+    if (sql.includes('FROM api_tokens t') && /kind\s*=\s*'agent_api'/.test(sql) && !sql.includes('JOIN containers')) {
+      const tokenHash = params[0];
+      const hit = this.apiTokens.some((x) => x.token_hash === tokenHash && x.kind === 'agent_api');
+      return { rows: hit ? [{ hit: 1 }] : [], rowCount: hit ? 1 : 0 };
+    }
+
     // ---- authenticateContainer ----
     if (sql.includes('FROM containers c') && sql.includes('JOIN users u')) {
       const tokenHash = params[0];

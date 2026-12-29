@@ -4,7 +4,7 @@
 //   ② 旧列回落（只种子 containers.runner_token_hash、api_tokens 无行）→ 仍成功；
 //   ③ api_tokens 令牌已吊销 / 容器 revoked_at / 容器 removed / 用户停用 ⇒ 401 token_revoked；
 //   ④ 未知 token / 空 token ⇒ 401 token_invalid；
-//   ⑤ kind='agent_api' 的 api_tokens 行**不**被容器通道认（kind 过滤生效）。
+//   ⑤ kind='agent_api' 的 api_tokens 行**不**被容器通道认（#1340：hash 命中 agent_api 行 ⇒ 不是容器令牌 ⇒ 403 forbidden）。
 // 隔离：注入 FakeInternalPool，不碰真实 DB。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -106,10 +106,15 @@ test('authenticateContainer：空 token → 401 token_invalid（不查库）', a
   await assert.rejects(() => authenticateContainer(pool, undefined), (e) => e.code === 'token_invalid');
 });
 
-test('authenticateContainer：api_tokens 行 kind=agent_api 不被容器通道认（kind 过滤生效）→ token_invalid', async () => {
-  // agent_api 令牌 hash 命中，但 kind 不是 container ⇒ 主路径过滤掉；回落旧列也不命中（runner_token_hash 是别的值）。
+test('authenticateContainer：api_tokens 行 kind=agent_api 不被容器通道当容器认证（#1340）→ 403 forbidden', async () => {
+  // agent_api 令牌 hash 命中，但 kind 不是 container ⇒ 主路径（kind='container'）过滤掉；
+  // #1340：此时统一查询 miss 后的 agent 探测命中 ⇒ 403 forbidden（有效令牌打错面），
+  // 既不退化成 401「无效」、也不当容器认证。
   const { pool } = seed({ apiTokens: [containerTokenRow({ kind: 'agent_api' })] });
-  await assert.rejects(() => authenticateContainer(pool, TOKEN), (e) => e.code === 'token_invalid');
+  await assert.rejects(
+    () => authenticateContainer(pool, TOKEN),
+    (e) => e instanceof InternalError && e.status === 403 && e.code === 'forbidden',
+  );
 });
 
 // #1339 评审阻断项 3：假库现在**按 SQL 文本决定语义**（含 `kind = 'container'` 才筛 kind、含

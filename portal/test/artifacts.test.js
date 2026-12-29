@@ -180,6 +180,11 @@ function makeSessionPool({ userId = 'u1', role = 'fde', ownerId = 'u1', rows = [
       if (sql.includes('FROM api_tokens t') && sql.includes('JOIN containers c')) {
         return { rows: [] };
       }
+      // #1340：统一查询 miss 后 authenticateContainer 会探测 hash 是否命中 kind='agent_api' 行。
+      //   本夹具只有旧列容器令牌（无 agent_api 行）⇒ 回空行 ⇒ 继续回落旧列（下面那条分支）。
+      if (sql.includes('FROM api_tokens t') && /kind\s*=\s*'agent_api'/.test(sql)) {
+        return { rows: [] };
+      }
       if (sql.includes('FROM containers c') && sql.includes('JOIN users u')) {
         const c = params[0] === hashToken('tok')
           ? { id: 'c1', user_id: ownerId, revoked_at: null, container_status: 'running', fde_name: 'fde1', container_name: 'fde1', token_generation: 1 }

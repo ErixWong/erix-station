@@ -1974,6 +1974,22 @@ async function routeApi(req, res, ctx, url) {
     return handleAdminApi(req, res, ctx, url);
   }
 
+  // #1340：`/api/agent/*` 命名空间的认证缝——只认 agent_api Bearer，**不收 cookie**。
+  // 路由本身尚未实现（本单只落认证/守卫），故认证通过后落 404；但坏凭证（cookie-only /
+  // 二者皆无 / 未知 / 吊销 / 停用 / 容器令牌 / 坏 scheme / cookie+Bearer）必须在守卫处就被拒，
+  // 不许落到 404（尤其 cookie-only 必须 401，不能退化成 404）。
+  if (pathname.startsWith('/api/agent/')) {
+    const agentBearer = getBearerToken(req);
+    const agentCookie = getCookie(req, ctx.config.cookie.name);
+    if (agentCookie && !agentBearer.present) {
+      throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
+    }
+    // cookie+Bearer ⇒ resolveSession 抛 400 ambiguous_credential；二者皆无 ⇒ 401；
+    // container 令牌 ⇒ resolveSession 抛 403；未知/吊销/停用 ⇒ 401；agent_api ⇒ 认证通过。
+    await requireSession(req, ctx);
+    return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
+  }
+
   // #1031 第5片：未知 API 路由的兜底 404——旧书签 / 前端写错路径都会撞上来，是**用户看得见**的文案。
   return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
 }
@@ -6683,15 +6699,29 @@ async function resolveSession(req, ctx) {
     if (bearer.badScheme) {
       throw new HttpError(401, 'unsupported_scheme', 'Authorization 只支持 Bearer scheme', { en: 'Authorization only supports the Bearer scheme' });
     }
-    const viaToken = bearer.token
-      ? await apiTokens.findApiTokenUser(ctx.pool, bearer.token)
+    // #1340 kind 路由白名单：按 hash 取「活跃令牌行（不限 kind）」——未知 / 已吊销 / 用户停用 ⇒ null
+    // （经 requireSession 折成 401）；活跃令牌照实带 kind，由下面的白名单决定「认证通过」还是 403。
+    const row = bearer.token
+      ? await apiTokens.findActiveTokenForRouting(ctx.pool, bearer.token)
       : null;
-    req[REQ_SESSION] = viaToken;
-    if (viaToken) {
-      req[REQ_RES]?.setHeader?.('X-Auth-Method', 'api_token');
-      // 节流写 last_used_at（设计点 8）：best-effort，失败不影响响应。
-      Promise.resolve(apiTokens.touchToken(ctx.pool, viaToken.token.id)).catch(() => {});
+    if (!row) {
+      req[REQ_SESSION] = null;
+      return null;
     }
+    // kind 白名单（白名单，不是黑名单）：
+    //   · kind='agent_api' 只允许打 `/api/agent/*`（其余 requireSession 路由 ⇒ 403 forbidden）；
+    //   · kind='container' 只属于 `/api/internal/*`（那条缝不走 resolveSession）⇒ 在 requireSession 路由一律 403。
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    const isAgentRoute = pathname.startsWith('/api/agent/');
+    if (row.kind !== 'agent_api' || !isAgentRoute) {
+      throw new HttpError(403, 'forbidden', '该令牌的类型不允许访问此路由', { en: 'This token kind is not allowed on this route' });
+    }
+    const viaToken = apiTokens.buildApiTokenUser(row);
+    req[REQ_SESSION] = viaToken;
+    // 既有不变量：令牌命中就发 `X-Auth-Method: api_token` 并节流写 `last_used_at`（设计点 8）。
+    // 仅在令牌**真正通过认证**（走完白名单）时发；403 拒绝不算一次使用，不发头、不 touch。
+    req[REQ_RES]?.setHeader?.('X-Auth-Method', 'api_token');
+    Promise.resolve(apiTokens.touchToken(ctx.pool, viaToken.token.id)).catch(() => {});
     return req[REQ_SESSION];
   }
   req[REQ_SESSION] = null;
