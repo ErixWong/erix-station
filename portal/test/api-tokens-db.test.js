@@ -71,12 +71,16 @@ async function withFreshDb(fn, opts = {}) {
 /** 口令直登账号：关 TOTP/邮箱码，file_upload_enabled 置 true（供 ④ 点名）。 */
 async function seedUser(pool, { login, role = 'fde', email = null } = {}) {
   const id = crypto.randomUUID();
+  // 0064 起 users.role 列已删、改为 role_id → roles(name)（NOT NULL）；写死 role 列会在真库上报列不存在。
+  const roleRow = await pool.query('SELECT id FROM roles WHERE name = $1', [role]);
+  const roleId = roleRow.rows[0]?.id;
+  if (!roleId) throw new Error(`seedUser: role ${role} not found (0064 roles seed missing)`);
   await pool.query(
     `INSERT INTO users
-       (id, login, password_hash, status, role, email,
+       (id, login, password_hash, status, role_id, email,
         must_change_password, file_upload_enabled, mail_otp_enabled, totp_login_enabled)
      VALUES ($1, $2, $3, 'active', $4, $5, false, true, false, false)`,
-    [id, login, await passwordHash(), role, email],
+    [id, login, await passwordHash(), roleId, email],
   );
   return { id, login };
 }
@@ -339,11 +343,8 @@ test('#736 真库 HTTP Bearer 200 无 Set-Cookie，吊销后 401', { skip: SKIP 
 test('#1340 真库 findActiveTokenForRouting 吊销/停用返 null、活跃返含 kind+is_admin；listTokens 按 kind 过滤',
   { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
-    const roles = await pool.query('SELECT id, name FROM roles');
-    const fdeRoleId = roles.rows.find((r) => r.name === 'fde').id;
-    // 活跃非 admin 属主：显式补 role_id（否则 INNER JOIN roles 丢行）。
+    // seedUser 已按 0064 的 role_id 口径建账号（否则 INNER JOIN roles 丢行）。
     const owner = await seedUser(pool, { login: 'agent-owner' });
-    await pool.query('UPDATE users SET role_id = $1 WHERE id = $2', [fdeRoleId, owner.id]);
     const { token, row } = await mintFor(pool, owner, 'ci');
     const live = await findActiveTokenForRouting(pool, token);
     assert.ok(live, '活跃 agent_api 令牌应命中');
@@ -357,7 +358,6 @@ test('#1340 真库 findActiveTokenForRouting 吊销/停用返 null、活跃返�
 
     // 属主停用 ⇒ null（u.status = 'active' 谓词真生效）。
     const owner2 = await seedUser(pool, { login: 'agent-owner2' });
-    await pool.query('UPDATE users SET role_id = $1 WHERE id = $2', [fdeRoleId, owner2.id]);
     const { token: tok2 } = await mintFor(pool, owner2, 'ci2');
     assert.ok(await findActiveTokenForRouting(pool, tok2), '停用前活跃');
     await pool.query(`UPDATE users SET status = 'disabled' WHERE id = $1`, [owner2.id]);
@@ -365,7 +365,6 @@ test('#1340 真库 findActiveTokenForRouting 吊销/停用返 null、活跃返�
 
     // listTokens kind 过滤：一枚 agent_api + 一枚 container ⇒ 各 kind 只回对应行。
     const owner3 = await seedUser(pool, { login: 'agent-list' });
-    await pool.query('UPDATE users SET role_id = $1 WHERE id = $2', [fdeRoleId, owner3.id]);
     await mintFor(pool, owner3, 'ci3'); // agent_api
     // 插一枚真容器（api_tokens.container_id 有 FK ⇒ 不能塞假 id）。
     const ctr = await pool.query(
