@@ -100,9 +100,9 @@ const DEFAULT_JSON_BODY_LIMIT = 64 * 1024;
  */
 const MESSAGE_BODY_LIMIT = 1024 * 1024;
 
-// #736：签发/列表/吊销端点当前停用（库里 0 枚、消费者 0，且不过期的管理员钥匙没人敢签 ⇒ #746 已关）。
-// 认证缝（Bearer）保留；重新启用 = 把这个常量改成 true。
-const TOKEN_ROUTES_ENABLED = false;
+// #736：签发/列表/吊销端点。#1340 切片 0b：重新开启（三个路由 mint/list/revoke 上线）。
+// 认证缝（Bearer）与 kind 路由白名单同在 `resolveSession`；管理台代签的 kind/属主限制见 `handleUserApiTokens`。
+const TOKEN_ROUTES_ENABLED = true;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -2081,6 +2081,14 @@ async function handleUserApiTokens(req, res, ctx, match) {
   if (!rawId && method === 'POST') {
     requireJson(req);
     const body = await readJsonBody(req);
+    // #1340：body 可带 `kind`（省略 ⇒ 默认 agent_api）；本期只能签 agent_api，给 container 或其它值 ⇒ 400。
+    const kind = body?.kind === undefined ? 'agent_api' : body.kind;
+    if (kind !== 'agent_api') {
+      throw new HttpError(400, 'validation_failed', '本期只能签发 agent_api 令牌', {
+        en: 'This iteration can only issue agent_api tokens',
+        details: { field: 'kind' },
+      });
+    }
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (name.length < 1 || name.length > 40) {
       throw new HttpError(400, 'validation_failed', 'name 必填且 1..40 字符', {
@@ -2091,6 +2099,10 @@ async function handleUserApiTokens(req, res, ctx, match) {
     // scopes 本期只支持空数组（给了非空 ⇒ 400，不许留死列）。
     if (body?.scopes !== undefined && (!Array.isArray(body.scopes) || body.scopes.length !== 0)) {
       throw new HttpError(400, 'scopes_unsupported', '本期 scopes 只支持空数组', { en: 'This iteration only supports an empty scopes array' });
+    }
+    // #1340：agent_api 令牌的属主不能是 admin（管理员是交互账号，不该持有长期脚本钥匙）。
+    if (await apiTokens.findUserIsAdmin(pool, login)) {
+      throw new HttpError(403, 'forbidden', '不能给管理员账号签发 API 令牌', { en: 'Cannot issue an API token for an administrator account' });
     }
     // 限流（键 `auth-token-mint:user:<id>`，默认 10/小时）。
     const limiterKey = `auth-token-mint:user:${targetUserId}`;
@@ -2104,7 +2116,7 @@ async function handleUserApiTokens(req, res, ctx, match) {
     }
     const token = apiTokens.generateApiToken();
     const tokenHash = apiTokens.hashApiToken(token);
-    const minted = await apiTokens.mintToken(pool, { userId: targetUserId, name, tokenHash });
+    const minted = await apiTokens.mintToken(pool, { userId: targetUserId, name, tokenHash, kind: 'agent_api' });
     if (!minted) {
       // 同账号重名（含已吊销，因为吊销不删行）⇒ 409，不冒 500。
       throw new HttpError(409, 'token_name_taken', '该用户已有同名令牌（吊销不释放名字）', { en: 'This user already has a token with the same name (revoking does not free the name)' });
@@ -2125,10 +2137,34 @@ async function handleUserApiTokens(req, res, ctx, match) {
     });
   }
 
-  // GET /api/admin/users/<login>/tokens ⇒ 列表（不返 hash，含已吊销，创建时间升序，不审计）。
+  // GET /api/admin/users/<login>/tokens ⇒ 列表（不返 hash/明文，含已吊销，创建时间升序，不审计）。
+  // #1340：可选 `?kind=`（container|agent_api）过滤；非法 kind ⇒ 400 validation_failed field=kind；
+  // 不传 ⇒ 全列（含容器令牌，#1324 第 7 条：管理台要展示容器令牌）。
   if (!rawId && method === 'GET') {
-    const tokens = await apiTokens.listTokens(pool, targetUserId);
-    return sendJson(res, 200, { tokens });
+    const rawKind = new URL(req.url, 'http://localhost').searchParams.get('kind');
+    const kindFilter = rawKind === null || rawKind === '' ? null : rawKind;
+    if (kindFilter !== null && kindFilter !== 'container' && kindFilter !== 'agent_api') {
+      throw new HttpError(400, 'validation_failed', 'kind 只支持 container 或 agent_api', {
+        en: 'kind must be container or agent_api',
+        details: { field: 'kind' },
+      });
+    }
+    const tokens = await apiTokens.listTokens(pool, targetUserId, { kind: kindFilter ?? undefined });
+    const items = tokens.map((t) => ({
+      id: t.id,
+      kind: t.kind ?? null,
+      container_id: t.container_id ?? null,
+      // 容器令牌才带容器坐标（agent_api 令牌 container_id 为 NULL ⇒ container 为 null）。
+      container: t.kind === 'container' && t.container_fde_name != null
+        ? { id: t.container_id, fde_name: t.container_fde_name, container_name: t.container_name }
+        : null,
+      name: t.name ?? null,
+      scopes: t.scopes ?? [],
+      created_at: t.created_at,
+      last_used_at: t.last_used_at,
+      revoked_at: t.revoked_at,
+    }));
+    return sendJson(res, 200, { tokens: items });
   }
 
   // DELETE /api/admin/users/<login>/tokens/<id> ⇒ 吊销（幂等）。

@@ -188,13 +188,17 @@ export async function listTokens(pool, userId, { kind } = {}) {
   let filter = '';
   if (kind) {
     args.push(kind);
-    filter = ' AND kind = $2';
+    filter = ' AND t.kind = $2';
   }
+  // #1340 管理台列表要展示容器令牌所属容器（#1324 第 7 条）：LEFT JOIN containers 带出
+  // `fde_name`/`container_name`（agent_api 令牌 container_id 为 NULL ⇒ 两列自然为 null）。
   const res = await pool.query(
-    `SELECT id, name, scopes, created_at, last_used_at, revoked_at, kind, container_id
-       FROM api_tokens
-      WHERE user_id = $1${filter}
-      ORDER BY created_at ASC`,
+    `SELECT t.id, t.name, t.scopes, t.created_at, t.last_used_at, t.revoked_at, t.kind, t.container_id,
+            c.fde_name AS container_fde_name, c.container_name AS container_name
+       FROM api_tokens t
+       LEFT JOIN containers c ON c.id = t.container_id
+      WHERE t.user_id = $1${filter}
+      ORDER BY t.created_at ASC`,
     args,
   );
   return res.rows ?? [];
@@ -268,4 +272,20 @@ export async function findUserIdByLogin(pool, login) {
     [login],
   );
   return res.rows?.[0]?.id ?? null;
+}
+
+/**
+ * 按 login 查该活跃用户的角色是否 admin（#1340：agent_api 属主不得为 admin ⇒ 代签前校验）。
+ * 不存在 / 非活跃 ⇒ false（无行 ⇒ falsy）。
+ * @returns {Promise<boolean>}
+ */
+export async function findUserIsAdmin(pool, login) {
+  if (!login || typeof login !== 'string') return false;
+  const res = await pool.query(
+    `SELECT (r.is_admin = true) AS is_admin
+       FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE lower(u.login) = lower($1)`,
+    [login],
+  );
+  return res.rows?.[0]?.is_admin === true;
 }

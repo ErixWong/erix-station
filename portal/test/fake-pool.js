@@ -62,7 +62,7 @@ function insertColumnValue(sql, col, params, userFor) {
 }
 
 export class FakePool {
-  constructor({ users = [] } = {}) {
+  constructor({ users = [], containers = [] } = {}) {
     this.users = users; // [{id, login, display_name, role, fde_name, auth_source, status, password_hash, totp_secret, last_totp_step}]
     this.pending = [];
     this.sessions = [];
@@ -93,6 +93,8 @@ export class FakePool {
     // #736：API 令牌（`api_tokens`）。按 SQL 文本真模拟：INSERT（含 UNIQUE(user_id,name) 撞名）、
     // 按 hash 取活跃行、条件 UPDATE last_used_at、UPDATE revoked_at、列表。列名写错真库才报（见工单）。
     this.apiTokens = [];
+    // #1340：listTokens 的 LEFT JOIN containers 需要容器行（id/fde_name/container_name）；默认空 ⇒ 不影响既有测试。
+    this.containers = containers;
     // #456 M2：**语句流水**（`{sql, params}`，每条进来的语句）。只给「零副作用」这类判据用：
     // `POST /api/admin/tls/inspect` 必须一条写语句都不发（`SELECT` 可以，鉴权本身要查会话）。
     // ⚠ 刻意**不叫** `sqlLog`：子类（admin/must-change-password/…）自带同名字段并在自己的 `query` 里
@@ -1229,7 +1231,7 @@ export class FakePool {
     }
 
     // listTokens：某用户全部令牌（含已吊销），按 created_at 升序；可选 kind 过滤（params[1]）。
-    if (sql.includes('FROM api_tokens') && sql.includes('ORDER BY created_at')) {
+    if (sql.includes('FROM api_tokens') && sql.includes('ORDER BY')) {
       const [userId, kind] = params;
       const rows = this.apiTokens
         .filter((x) => x.user_id === userId && (kind === undefined || kind === null || x.kind === kind))
@@ -1245,6 +1247,11 @@ export class FakePool {
           // #1339 切片 0a：listTokens 的 SELECT 点了名才回（与真库同形）。
           ...( /\bkind\b/.test(sql) ? { kind: x.kind ?? 'agent_api' } : {} ),
           ...( /\bcontainer_id\b/.test(sql) ? { container_id: x.container_id ?? null } : {} ),
+          // #1340：SQL 含 `LEFT JOIN containers` 时按 LEFT JOIN 语义带出容器坐标（无匹配 ⇒ null）。
+          ...(/\bcontainers\b/.test(sql) ? (() => {
+            const c = x.container_id == null ? null : this.containers.find((cc) => cc.id === x.container_id);
+            return { container_fde_name: c ? c.fde_name : null, container_name: c ? c.container_name : null };
+          })() : {}),
         }));
       return { rows, rowCount: rows.length };
     }

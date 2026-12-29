@@ -233,28 +233,31 @@ test('① 签发返回明文一次；库中只存 hash', async () => {
 // last_totp_step/mail_otp_enabled 等 15+3 列；两路径都只投影 8 列
 // {id,login,display_name,role,fde_name,auth_source,must_change_password,
 // file_upload_enabled} ⇒ 秘密列全在 user 之外——深比较守的就是这个。
-test('② 两条认证路径的 user 逐字段一致', async () => {
+test('② 两条认证路径的 user 逐字段一致（#1340：agent_api 仅认证于 /api/agent/*，user 折形在模块层比对）', async () => {
   const env = await harness();
   const mint = await env.mint('eric', 'ci');
-  const bearer = `Bearer ${mint.token}`;
-
-  const viaCookie = await req(env.base, { cookie: env.cookies.eric });
-  const sessionsBeforeToken = env.pool.sessions.length;
-  const viaToken = await req(env.base, { authz: bearer });
-  assert.equal(viaCookie.status, 200);
-  assert.equal(viaToken.status, 200);
+  // 令牌路径折形（模块层：#1340 白名单后 HTTP 面 agent_api 只认 /api/agent/*，那里无 handler 拿不到 user JSON）。
+  const viaToken = await apiTokens.findApiTokenUser(env.pool, mint.token);
+  assert.ok(viaToken && viaToken.viaToken === true, 'findApiTokenUser 折会话并带 viaToken');
+  // cookie 路径折形：取登录 cookie 值喂 findSessionUser（与 resolveSession 同一入口）。
+  const cookieValue = env.cookies.eric.split(';')[0].split('=').slice(1).join('=');
+  const viaCookie = await auth.findSessionUser(env.pool, cookieValue);
+  assert.ok(viaCookie, 'cookie 会话解析成功');
   assert.deepEqual(
-    Object.keys(viaToken.json.user).sort(),
+    Object.keys(viaToken.user).sort(),
     ['auth_source', 'display_name', 'fde_name', 'file_upload_enabled', 'id', 'is_admin', 'locale', 'login',
       'must_change_password', 'role', 'role_id', 'role_name'],
     '令牌路径的 user 键集 = cookie 路径的键集（秘密列不许混进来）',
   );
-  assert.deepEqual(viaToken.json.user, viaCookie.json.user,
+  assert.deepEqual(viaToken.user, viaCookie.user,
     '两路径 user 逐字段相等（auth_source 是账号自己的 local）');
-  assert.equal(viaToken.headers.get('x-auth-method'), 'api_token', '令牌路径发 X-Auth-Method');
-  assert.equal(viaCookie.headers.get('x-auth-method'), null, 'cookie 路径不发该头');
-  // agent 不登录：令牌请求前后会话数不变（设计点 1 的构造性证据）。
-  assert.equal(env.pool.sessions.length, sessionsBeforeToken, '令牌请求不落新会话');
+  assert.equal(viaToken.session.id, null, '令牌会话无 login_sessions 行 ⇒ session.id null（不发 Set-Cookie 的前提）');
+  // HTTP 面：agent_api Bearer 打 /api/me（requireSession 非 agent 路由）⇒ 403 forbidden（白名单）。
+  assert.equal((await req(env.base, { authz: `Bearer ${mint.token}` })).status, 403);
+  // 打 /api/agent/* ⇒ 认证通过（无 handler ⇒ 404），且发 X-Auth-Method。
+  const onAgent = await req(env.base, { pathname: '/api/agent/ping', authz: `Bearer ${mint.token}` });
+  assert.equal(onAgent.status, 404);
+  assert.equal(onAgent.headers.get('x-auth-method'), 'api_token', '认证通过的 agent_api 发 X-Auth-Method');
   assert.equal(env.provider.sent.length, 0, '全程零邮件');
   await env.close();
 });
@@ -265,9 +268,10 @@ test('③ 令牌请求绝不触发 Set-Cookie', async () => {
   const mint = await env.mint('eric', 'ci');
   const bearer = `Bearer ${mint.token}`;
   for (let i = 1; i <= 3; i += 1) {
-    const res = await req(env.base, { authz: bearer });
-    assert.equal(res.status, 200);
+    const res = await req(env.base, { pathname: '/api/agent/ping', authz: bearer });
+    assert.equal(res.status, 404, `第 ${i} 次：agent_api 认证通过后落 404（无 handler）`);
     assert.equal(res.setCookie, null, `第 ${i} 次令牌请求不应吐 Set-Cookie`);
+    assert.equal(res.headers.get('x-auth-method'), 'api_token', '认证通过 ⇒ X-Auth-Method');
   }
   await env.close();
 });
@@ -279,9 +283,9 @@ test('④ cookie 与 Bearer 同时出现 ⇒ 400 ambiguous_credential', async ()
   const res = await req(env.base, { cookie: env.cookies.eric, authz: `Bearer ${mint.token}` });
   assert.equal(res.status, 400);
   assert.equal(res.json.error.code, 'ambiguous_credential');
-  // 反证：只给其中一个都正常。
+  // 反证：只给 cookie ⇒ 200；只给 Bearer（打 /api/me）⇒ 403 forbidden（#1340 白名单），都**不是** 400。
   assert.equal((await req(env.base, { cookie: env.cookies.eric })).status, 200);
-  assert.equal((await req(env.base, { authz: `Bearer ${mint.token}` })).status, 200);
+  assert.equal((await req(env.base, { authz: `Bearer ${mint.token}` })).status, 403);
   await env.close();
 });
 
@@ -320,14 +324,14 @@ test('⑦ 吊销：立即失效、revoked_at 恰一行、重复吊销幂等', as
   const env = await harness();
   const mint = await env.mint('eric', 'ci');
   const { id, token } = mint;
-  assert.equal((await req(env.base, { authz: `Bearer ${token}` })).status, 200);
+  assert.equal((await req(env.base, { pathname: '/api/agent/ping', authz: `Bearer ${token}` })).status, 404, '吊销前认证通过落 404');
 
   const first = await env.revokeDirect('eric', id);
   assert.deepEqual(first, { outcome: 'revoked', name: 'ci' });
   assert.notEqual(env.row('ci').revoked_at, null);
 
-  const dead = await req(env.base, { authz: `Bearer ${token}` });
-  assert.equal(dead.status, 401, '吊销后同令牌应 401（认证缝）');
+  const dead = await req(env.base, { pathname: '/api/agent/ping', authz: `Bearer ${token}` });
+  assert.equal(dead.status, 401, '吊销后同令牌应 401（认证缝，/api/agent 也拒）');
   assert.equal(dead.json.error.code, 'unauthorized');
 
   const second = await env.revokeDirect('eric', id);
@@ -338,28 +342,31 @@ test('⑦ 吊销：立即失效、revoked_at 恰一行、重复吊销幂等', as
   await env.close();
 });
 
-// ⑧ 端点停用后，非 admin（FDE）打到旧路径会落到 blanket admin 分派 ⇒ 先过 requireAdmin
-// ⇒ 403 `forbidden`（不再是 #736 特有的 `insufficient_role`：那个 handler 已被常量短路）。
-test('⑧ 非 admin 打停用端点 ⇒ 403 forbidden（requireAdmin 先拒）', async () => {
+// ⑧ 令牌端点已启用 ⇒ 非 admin（FDE）过不了 handleUserApiTokens 的角色闸 ⇒ 403 `insufficient_role`。
+test('⑧ 非 admin 打令牌端点 ⇒ 403 insufficient_role（#1340：端点已启用）', async () => {
   const env = await harness();
+  // 角色闸排在目标解析/限流之前：非 admin 连属主自己都不例外。
   const post = await env.rawMint('eric', 'eric', { name: 'self-serve' });
-  assert.equal(post.status, 403);
-  assert.equal(post.json.error.code, 'forbidden');
+  assert.equal(post.status, 403, '非 admin POST ⇒ 403');
+  assert.equal(post.json.error.code, 'insufficient_role');
   const get = await env.rawList('eric', 'eric');
-  assert.equal(get.status, 403);
-  assert.equal(get.json.error.code, 'forbidden');
-  assert.equal(env.pool.apiTokens.length, 0, '零签发');
+  assert.equal(get.status, 403, '非 admin GET ⇒ 403');
+  assert.equal(get.json.error.code, 'insufficient_role');
+  const del = await env.rawRevoke('eric', 'eric', '00000000-0000-4000-8000-000000000000');
+  assert.equal(del.status, 403, '非 admin DELETE ⇒ 403');
+  assert.equal(del.json.error.code, 'insufficient_role');
+  assert.equal(env.pool.apiTokens.length, 0, '非 admin 零签发');
   await env.close();
 });
 
-// ⑨ 端点停用 ⇒ 带 scopes 的 POST 一律 404（scopes 校验代码在已停用的 handler 内），且不留行。
+// ⑨ 端点已启用 ⇒ 带非空 scopes 的 POST 进真校验 ⇒ 400 `scopes_unsupported`，且不留行。
 // （`scopes: []` 落库为 `[]` 的函数级行为已由①的 `minted.scopes` 断言覆盖。）
-test('⑨ scopes 校验随端点停用 ⇒ POST 恒 404 且不留行', async () => {
+test('⑨ scopes 非空 ⇒ 400 scopes_unsupported 且不留行（#1340：端点已启用）', async () => {
   const env = await harness();
   const bad = await env.rawMint('root', 'eric', { name: 'scoped', scopes: ['read'] });
-  assert.equal(bad.status, 404);
-  assert.equal(bad.json.error.code, 'not_found');
-  assert.equal(env.pool.apiTokens.length, 0, '停用的签发不留行');
+  assert.equal(bad.status, 400, '非空 scopes ⇒ 400');
+  assert.equal(bad.json.error.code, 'scopes_unsupported');
+  assert.equal(env.pool.apiTokens.length, 0, '不留行');
   await env.close();
 });
 
@@ -373,19 +380,19 @@ test('⑩ last_used_at 窗内只写一次（假库 UPDATE 计数 + 行值）', a
   const touched = () => env.pool.statements
     .filter((s) => s.sql.includes('UPDATE api_tokens SET last_used_at')).length;
 
-  assert.equal((await req(env.base, { authz: bearer })).status, 200);
+  assert.equal((await req(env.base, { pathname: '/api/agent/ping', authz: bearer })).status, 404);
   await env.settle();
   assert.equal(touched(), 1, '第 1 次认证写一次 last_used_at');
   const first = env.row('ci').last_used_at;
   assert.notEqual(first, null);
 
-  assert.equal((await req(env.base, { authz: bearer })).status, 200);
+  assert.equal((await req(env.base, { pathname: '/api/agent/ping', authz: bearer })).status, 404);
   await env.settle();
   assert.equal(touched(), 2, '第 2 次认证仍触达节流判定（路由在 seam）');
   assert.equal(env.row('ci').last_used_at, first, '但 5 分钟窗口内不再真写');
 
   env.row('ci').last_used_at = new Date(Date.now() - 6 * 60 * 1000); // 拨回窗口外
-  assert.equal((await req(env.base, { authz: bearer })).status, 200);
+  assert.equal((await req(env.base, { pathname: '/api/agent/ping', authz: bearer })).status, 404);
   await env.settle();
   assert.equal(touched(), 3);
   const third = env.row('ci').last_used_at;
@@ -407,15 +414,15 @@ test('⑪ 跨用户吊销 ⇒ missing 且不误伤他人令牌', async () => {
   await env.close();
 });
 
-// ⑫ 停用后：签发/吊销走直调 ⇒ 端点不再写 auth.token_created/token_revoked；Bearer 认证也不写审计。
+// ⑫ 签发/吊销走直调 ⇒ 端点不写 auth.token_created/token_revoked；Bearer 认证也不写审计。
 // 保留的不变量：无论审计里有什么（此处只剩 harness 登录等写的 auth.login），永不含明文/hash。
-test('⑫ 停用后无端点审计，且任何审计绝不含明文/hash', async () => {
+test('⑫ 直调签发/吊销不写端点审计，且任何审计绝不含明文/hash', async () => {
   const env = await harness();
   const mint = await env.mint('eric', 'audit-ci');
   const { token } = mint;
   const hash = apiTokens.hashApiToken(token);
 
-  assert.equal((await req(env.base, { authz: `Bearer ${token}` })).status, 200);
+  assert.equal((await req(env.base, { pathname: '/api/agent/ping', authz: `Bearer ${token}` })).status, 404);
   await env.settle();
   const revoked = await env.revokeDirect('eric', mint.id);
   assert.equal(revoked.outcome, 'revoked');
@@ -454,8 +461,8 @@ test('⑬ 重名 ⇒ mintToken 返回 null；吊销后同名仍撞', async () =>
   await env.close();
 });
 
-// ⑭（设计点 12）登出守卫：Bearer ⇒ 400 且令牌仍活着；cookie ⇒ 204 照旧
-// （配对断言防「守卫写反」的变异）。
+// ⑭（设计点 12 / #1340）登出守卫：agent_api Bearer 打 /api/auth/logout ⇒ 400 `logout_not_applicable_for_tokens`
+//（logout 路由对 token 有自己的守卫，先于 kind 白名单）；令牌仍活着不被吊销；cookie ⇒ 204 照旧。
 test('⑭ 登出对 Bearer 400、对 cookie 204', async () => {
   const env = await harness();
   const mint = await env.mint('eric', 'ci');
@@ -467,7 +474,8 @@ test('⑭ 登出对 Bearer 400、对 cookie 204', async () => {
   assert.equal(bad.status, 400);
   assert.equal(bad.json.error.code, 'logout_not_applicable_for_tokens');
   assert.equal(env.row('ci').revoked_at, null, '登出尝试不该把令牌吊销');
-  assert.equal((await req(env.base, { authz: bearer })).status, 200, '令牌仍可用');
+  // 令牌仍可用：打白名单允许的 /api/agent/* ⇒ 认证通过落 404（#1340：/api/me 对 agent_api 已 403）。
+  assert.equal((await req(env.base, { pathname: '/api/agent/ping', authz: bearer })).status, 404, '令牌仍可用');
 
   const ok = await req(env.base, {
     method: 'POST', pathname: '/api/auth/logout', cookie: env.cookies.eric,
@@ -485,44 +493,46 @@ test('⑮ 邮箱码账号用令牌：零邮件、零会话', async () => {
 
   const mint = await env.mint('bob', 'agent');
   assert.ok(mint.token, '直调为 bob 签出一枚');
-  const res = await req(env.base, { authz: `Bearer ${mint.token}` });
-  assert.equal(res.status, 200);
-  assert.equal(res.json.user.login, 'bob');
+  const res = await req(env.base, { pathname: '/api/agent/ping', authz: `Bearer ${mint.token}` });
+  assert.equal(res.status, 404, 'bob 令牌认证通过落 404（无 handler）');
+  assert.equal(res.headers.get('x-auth-method'), 'api_token');
+  const folded = await apiTokens.findApiTokenUser(env.pool, mint.token);
+  assert.equal(folded.user.login, 'bob', 'bob 用令牌，折出的是 bob');
   assert.equal(env.provider.sent.length, 0, '令牌路径全程零发信');
   const bobSessions = env.pool.sessions.filter((s) => s.user_id === 'u-bob');
   assert.deepEqual(bobSessions, [], 'bob 名下无会话');
   await env.close();
 });
 
-// —— 停用态三格：TOKEN_ROUTES_ENABLED=false ⇒ 三端点对 admin 也一律落通用 404（不新造错误码）。
-// 路径仍形如 /api/admin/... ⇒ 落到 blanket handleAdminApi，admin 过 requireAdmin 后无人认领
-// ⇒ 文件末尾通用 404（code `not_found`）。cookie 必须是 admin（非 admin 会先被 403 拦下，见⑧）。
-test('⑯ POST 签发端点停用 ⇒ 404 not_found（即便 admin）', async () => {
+// —— 启用态三格：TOKEN_ROUTES_ENABLED=true ⇒ 三端点对 admin 正常服务（#1340）。
+// cookie 必须是 admin（非 admin 会先被 insufficient_role 拦下，见⑧）。
+test('⑯ POST 签发端点已启用 ⇒ 201 且明文一次、落一行', async () => {
   const env = await harness();
   const post = await env.rawMint('root', 'eric', { name: 'ci' });
-  assert.equal(post.status, 404, post.text);
-  assert.equal(post.json.error.code, 'not_found');
-  assert.equal(env.pool.apiTokens.length, 0, '停用的签发不落行');
+  assert.equal(post.status, 201, post.text);
+  assert.equal(typeof post.json.token, 'string', '明文只经一次响应');
+  assert.equal(env.pool.apiTokens.length, 1, '签发落一行');
   await env.close();
 });
 
-test('⑰ GET 列表端点停用 ⇒ 404 not_found', async () => {
+test('⑰ GET 列表端点已启用 ⇒ 200 { tokens }', async () => {
   const env = await harness();
   const get = await env.rawList('root', 'eric');
-  assert.equal(get.status, 404, get.text);
-  assert.equal(get.json.error.code, 'not_found');
+  assert.equal(get.status, 200, get.text);
+  assert.ok(Array.isArray(get.json.tokens));
   await env.close();
 });
 
-test('⑱ DELETE 吊销端点停用 ⇒ 404 且**不得落吊销**（用真 id，否则与“令牌不存在”同形）', async () => {
+test('⑱ DELETE 吊销端点已启用 ⇒ 200 且真落 revoked_at', async () => {
   const env = await harness();
   const m = await env.mint('eric', 'ci');
-  assert.ok(m.id, '先真造一枚：拿假 id 时“路由开着”也回 404，那这格没有判别力');
+  assert.ok(m.id);
   const del = await env.rawRevoke('root', 'eric', m.id);
-  assert.equal(del.status, 404, del.text);
-  assert.equal(del.json.error.code, 'not_found');
-  // 真判别力：路由真的关了 ⇒ 这枚绝不会被标成已吊销（端点开着则会 200 + 落 revoked_at）。
-  assert.equal(env.row('ci').revoked_at ?? null, null, '路由已关 ⇒ 不得把真令牌吊销掉');
+  assert.equal(del.status, 200, del.text);
+  assert.equal(del.json.status, 'revoked');
+  assert.notEqual(env.row('ci').revoked_at, null, '真 id 真落 revoked_at（端点没被短路）');
+  const ghost = await env.rawRevoke('root', 'eric', '00000000-0000-4000-8000-000000000000');
+  assert.equal(ghost.status, 404, '不存在的 id ⇒ missing 转 404');
   await env.close();
 });
 
@@ -555,4 +565,99 @@ test('#1339 阻断项1：容器令牌(kind=container)不被通用 Bearer 认证�
   // 生产一旦漏了该谓词，findActiveByToken 会放行容器令牌 ⇒ 本用例变红。
   const stored = pool.apiTokens.find((x) => x.kind === 'container' && x.token_hash === ctrHash);
   assert.ok(stored && stored.revoked_at === null, '容器令牌行确在库且活跃 ⇒ null 只能来自 SQL 谓词');
+});
+
+// ===========================================================================
+// #1340 切片 0b：kind 路由白名单 + 容器令牌在 requireSession 路由 403 + /api/agent 守卫
+//   + 管理台 list 的 kind 过滤/容器展示/非法 kind + mint 给 admin 属主拒签。
+// ===========================================================================
+const listTokens = (env, target, kind) => {
+  const url = `${env.base}/api/admin/users/${target}/tokens${kind ? `?kind=${kind}` : ''}`;
+  return (async () => {
+    const res = await fetch(url, { headers: { cookie: env.cookies.root } });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* 非 JSON */ }
+    return { status: res.status, json, headers: res.headers };
+  })();
+};
+
+test('#1340 白名单：容器令牌打 requireSession 路由 /api/me ⇒ 403 forbidden', async () => {
+  const env = await harness();
+  const plain = apiTokens.generateApiToken();
+  await apiTokens.mintToken(env.pool, {
+    userId: 'u-eric', name: null, tokenHash: apiTokens.hashApiToken(plain), kind: 'container', containerId: 'c-1',
+  });
+  const res = await req(env.base, { authz: `Bearer ${plain}` });
+  assert.equal(res.status, 403, '容器令牌在 requireSession 路由 ⇒ 403');
+  assert.equal(res.json.error.code, 'forbidden');
+  await env.close();
+});
+
+test('#1340 白名单：agent_api 打 /api/agent/* ⇒ 认证通过落 404（X-Auth-Method、无 Set-Cookie）', async () => {
+  const env = await harness();
+  const plain = apiTokens.generateApiToken();
+  await apiTokens.mintToken(env.pool, { userId: 'u-eric', name: 'ci', tokenHash: apiTokens.hashApiToken(plain) });
+  const res = await req(env.base, { pathname: '/api/agent/foo', authz: `Bearer ${plain}` });
+  assert.equal(res.status, 404, '合法 agent_api 过认证后因无 handler 落 404（在守卫之后）');
+  assert.equal(res.headers.get('x-auth-method'), 'api_token');
+  assert.equal(res.setCookie, null, '令牌请求不发 Set-Cookie');
+  await env.close();
+});
+
+test('#1340 白名单：未知令牌⇒401、cookie-only 打 /api/agent⇒401（不落 404）、cookie+Bearer⇒400', async () => {
+  const env = await harness();
+  assert.equal((await req(env.base, { pathname: '/api/agent/foo', authz: 'Bearer nope-not-a-token' })).status, 401, '未知令牌 ⇒ 401');
+  const cookieOnly = await req(env.base, { pathname: '/api/agent/foo', cookie: env.cookies.eric });
+  assert.equal(cookieOnly.status, 401, 'cookie-only 打 /api/agent ⇒ 401（不能退化成 404）');
+  const mint = await env.mint('eric', 'ci');
+  const both = await req(env.base, { pathname: '/api/agent/foo', cookie: env.cookies.eric, authz: `Bearer ${mint.token}` });
+  assert.equal(both.status, 400);
+  assert.equal(both.json.error.code, 'ambiguous_credential');
+  await env.close();
+});
+
+test('#1340 管理台：GET 列表 kind 过滤 + 容器令牌展示 container，非法 kind ⇒ 400 field=kind', async () => {
+  const env = await harness();
+  env.pool.containers = [{ id: 'c-1', fde_name: 'fde-a', container_name: 'runner-box' }];
+  // 一枚 agent_api + 一枚 container（同名不互撞：部分唯一索引只卡 agent_api）。
+  await apiTokens.mintToken(env.pool, { userId: 'u-eric', name: 'ci', tokenHash: apiTokens.hashApiToken(apiTokens.generateApiToken()) });
+  await apiTokens.mintToken(env.pool, { userId: 'u-eric', name: null, tokenHash: apiTokens.hashApiToken(apiTokens.generateApiToken()), kind: 'container', containerId: 'c-1' });
+
+  const all = await listTokens(env, 'eric');
+  assert.equal(all.status, 200);
+  assert.equal(all.json.tokens.length, 2, '不传 kind ⇒ 全列（含容器令牌）');
+  const ctrItem = all.json.tokens.find((t) => t.kind === 'container');
+  assert.ok(ctrItem, '列表含容器令牌');
+  assert.deepEqual(ctrItem.container, { id: 'c-1', fde_name: 'fde-a', container_name: 'runner-box' }, '容器令牌带 container 坐标');
+  assert.equal(ctrItem.name, null, '容器令牌 name 为 null');
+  assert.ok(!('token_hash' in ctrItem) && !('token' in ctrItem), '列表不返 hash/明文');
+  const agentItem = all.json.tokens.find((t) => t.kind === 'agent_api');
+  assert.equal(agentItem.container, null, 'agent_api 令牌 container 为 null');
+  assert.equal(agentItem.name, 'ci');
+
+  const onlyAgent = await listTokens(env, 'eric', 'agent_api');
+  assert.equal(onlyAgent.status, 200);
+  assert.deepEqual(onlyAgent.json.tokens.map((t) => t.kind), ['agent_api'], '?kind=agent_api 只回 agent_api');
+  const onlyCtr = await listTokens(env, 'eric', 'container');
+  assert.deepEqual(onlyCtr.json.tokens.map((t) => t.kind), ['container'], '?kind=container 只回 container');
+
+  const bad = await listTokens(env, 'eric', 'bogus');
+  assert.equal(bad.status, 400);
+  assert.equal(bad.json.error.code, 'validation_failed');
+  assert.equal(bad.json.error.details.field, 'kind');
+  await env.close();
+});
+
+test('#1340 管理台：mint 给 admin 属主签 agent_api ⇒ 403；body kind=container ⇒ 400 field=kind', async () => {
+  const env = await harness();
+  const adminMint = await env.rawMint('root', 'root', { name: 'root-agent' });
+  assert.equal(adminMint.status, 403, 'admin 属主 ⇒ 拒签 agent_api');
+  assert.equal(adminMint.json.error.code, 'forbidden');
+  assert.equal(env.pool.apiTokens.length, 0, '被拒不落行');
+  const badKind = await env.rawMint('root', 'eric', { name: 'x', kind: 'container' });
+  assert.equal(badKind.status, 400);
+  assert.equal(badKind.json.error.code, 'validation_failed');
+  assert.equal(badKind.json.error.details.field, 'kind');
+  await env.close();
 });
