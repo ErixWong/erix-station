@@ -1272,7 +1272,7 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 
 ---
 
-### 1.55 Design-draft tables and columns (not implemented yet)
+### 1.55 Design-draft tables and columns (remaining items not implemented yet)
 
 > Source of truth for shapes and rationale: `docs/design/application-shelf.md` §3.2/§3.6, `docs/design/checklist-gate.md` §4, `docs/design/agent-api.md` §4. The items listed in this section that are **not yet landed** are not in `schema.sql` or `deploy/migrations/` yet; each lands through its own numbered migration when its slice starts, and items already landed are flagged inline (see §1.3 / the corresponding section). (Already landed elsewhere: `api_tokens.kind/container_id/name` via `0074` — see §1.3; `chat_sessions.subject_type/subject_id/mode` expand columns via `0075` — nullable, constraints pending.)
 

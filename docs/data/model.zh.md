@@ -1266,7 +1266,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 ---
 
-### 1.55 设计草案表与列（尚未实现）
+### 1.55 设计草案表与列（未落地项尚未实现）
 
 > 形状与理由的真值：`docs/design/application-shelf.md` §3.2/§3.6、`docs/design/checklist-gate.md` §4、`docs/design/agent-api.md` §4。本节**列出的未落地项**尚未进入 `schema.sql` 或 `deploy/migrations/`；各自切片开工时通过自己的编号迁移落地，已落地项已在文中就地标注（见 §1.3 / 对应章节）。（已落地项：`api_tokens.kind/container_id/name` 走 `0074` —— 见 §1.3；`chat_sessions.subject_type/subject_id/mode` expand 可空列走 `0075` —— 约束待后续。）
 
