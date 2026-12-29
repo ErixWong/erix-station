@@ -28,18 +28,19 @@ export function generateApiToken() {
 
 /**
  * 签发：INSERT 一条 api_tokens（id/scopes/created_at 走 DDL 默认）。
- * `ON CONFLICT (user_id, name) DO NOTHING` ⇒ 同账号重名（含已吊销，
- * 因吊销不删行）返回空 rows，
- * 调用方据此转 409 `token_name_taken`（§2.13，别让它冒 500）。
- * @returns {Promise<{id,name,scopes,created_at}|null>} null = 撞名。
+ * #1339 切片 0a：加 `kind`（'agent_api' 默认 / 'container'）与 `container_id`。
+ * `agent_api` 的重名冲突走 0074 的部分唯一索引 `ON CONFLICT (user_id, name) WHERE kind = 'agent_api' DO NOTHING`
+ * ⇒ 同账号重名（含已吊销，因吊销不删行）返回空 rows，调用方据此转 409 `token_name_taken`。
+ * 容器令牌 name 为 NULL、kind='container' 不命中该部分索引 ⇒ 永不因重名撞车。
+ * @returns {Promise<{id,name,scopes,created_at}|null>} null = 撞名（仅 agent_api）。
  */
-export async function mintToken(pool, { userId, name, tokenHash }) {
+export async function mintToken(pool, { userId, name, tokenHash, kind = 'agent_api', containerId = null }) {
   const res = await pool.query(
-    `INSERT INTO api_tokens (user_id, name, token_hash)
-     VALUES ($1, $2, $3)
-     ON CONFLICT (user_id, name) DO NOTHING
+    `INSERT INTO api_tokens (user_id, name, token_hash, kind, container_id)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (user_id, name) WHERE kind = 'agent_api' DO NOTHING
      RETURNING id, name, scopes, created_at`,
-    [userId, name, tokenHash],
+    [userId, name, tokenHash, kind, containerId],
   );
   return res.rows?.[0] ?? null;
 }
@@ -55,7 +56,7 @@ export async function findActiveByToken(pool, token) {
   if (!token || typeof token !== 'string') return null;
   const tokenHash = hashApiToken(token);
   const res = await pool.query(
-    `SELECT t.id AS token_id, t.name, t.scopes, t.created_at, t.last_used_at,
+    `SELECT t.id AS token_id, t.name, t.scopes, t.created_at, t.last_used_at, t.kind, t.container_id,
             u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source,
             u.status, u.must_change_password, u.file_upload_enabled, u.locale
        FROM api_tokens t
@@ -106,6 +107,9 @@ export async function findApiTokenUser(pool, token) {
       scopes: row.scopes ?? [],
       created_at: row.created_at,
       last_used_at: row.last_used_at,
+      // #1339 切片 0a：凭证统一后令牌带 kind（container|agent_api）与 container_id（容器令牌才有）。
+      kind: row.kind ?? null,
+      container_id: row.container_id ?? null,
     },
     session: {
       id: null,
@@ -135,15 +139,22 @@ export async function touchToken(pool, tokenId) {
 
 /**
  * 列某用户的令牌（不返 hash；含已吊销；按创建时间升序，§2.13）。
- * @returns {Promise<Array<{id,name,scopes,created_at,last_used_at,revoked_at}>>}
+ * #1339 切片 0a：可选 `kind` 过滤（'container' | 'agent_api'）；不传 ⇒ 全列（既有调用方不变）。
+ * @returns {Promise<Array<{id,name,scopes,created_at,last_used_at,revoked_at,kind,container_id}>>}
  */
-export async function listTokens(pool, userId) {
+export async function listTokens(pool, userId, { kind } = {}) {
+  const args = [userId];
+  let filter = '';
+  if (kind) {
+    args.push(kind);
+    filter = ' AND kind = $2';
+  }
   const res = await pool.query(
-    `SELECT id, name, scopes, created_at, last_used_at, revoked_at
+    `SELECT id, name, scopes, created_at, last_used_at, revoked_at, kind, container_id
        FROM api_tokens
-      WHERE user_id = $1
+      WHERE user_id = $1${filter}
       ORDER BY created_at ASC`,
-    [userId],
+    args,
   );
   return res.rows ?? [];
 }
@@ -169,6 +180,20 @@ export async function revokeToken(pool, { userId, tokenId }) {
   );
   if (exists.rows?.length) return { outcome: 'already', name: null };
   return { outcome: 'missing', name: null };
+}
+
+/**
+ * 吊销某容器全部未吊销的容器令牌（kind='container'）——轮换/重建/下架时先调它。
+ * #1339 切片 0a：轮换 = 吊销旧行 + 插新行（吊销永不删行）。幂等：已吊销的行不再命中。
+ * @returns {Promise<number>} 本次置吊销的行数。
+ */
+export async function revokeContainerTokens(pool, { containerId }) {
+  const res = await pool.query(
+    `UPDATE api_tokens SET revoked_at = now()
+      WHERE kind = 'container' AND container_id = $1 AND revoked_at IS NULL`,
+    [containerId],
+  );
+  return res.rowCount ?? res.rows?.length ?? 0;
 }
 
 /** 按 login 解析目标用户 id（管理员代签用）；不存在 → null（404）。 */

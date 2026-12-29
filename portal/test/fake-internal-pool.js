@@ -12,6 +12,12 @@ export class FakeInternalPool {
   constructor(seed = {}) {
     this.users = seed.users ?? [];
     this.containers = seed.containers ?? [];
+    // #1339 切片 0a：authenticateContainer 现在先查 api_tokens（kind='container'）再回落旧列。
+    //   种子行形状：{ id, user_id, container_id, token_hash, kind, revoked_at }。默认空 ⇒ 旧测试仍走回落。
+    this.apiTokens = seed.apiTokens ?? [];
+    // roles 可选（authenticateContainer 的 LEFT JOIN roles r 取 name/description）：
+    //   [{ id, name, description }]，用户行带 role_id 时才能 JOIN 到。默认空 ⇒ role 字段回 null。
+    this.roles = seed.roles ?? [];
     this.projects = seed.projects ?? [];
     this.sessions = seed.sessions ?? [];
     this.runs = seed.runs ?? [];
@@ -58,6 +64,9 @@ export class FakeInternalPool {
   _user(id) {
     return this.users.find((u) => u.id === id);
   }
+  _role(roleId) {
+    return this.roles.find((r) => r.id === roleId);
+  }
   _container(id) {
     return this.containers.find((c) => c.id === id);
   }
@@ -94,6 +103,38 @@ export class FakeInternalPool {
     // session-text.js（AI 改名 / 自动标题 / claim task / claim 历史 / 终态幂等）的取数 SQL：优先派发。
     const textHit = this.sessionText(sql, params);
     if (textHit) return textHit;
+
+    // ---- authenticateContainer（#1339 切片 0a）：主路径——统一后的 api_tokens(kind='container') JOIN containers/users/roles。
+    //   找不到对应 api_tokens 行（旧测试只种子了 containers.runner_token_hash）⇒ 回空行，上层回落到旧列分支。
+    if (sql.includes('FROM api_tokens t') && sql.includes('JOIN containers c')) {
+      const tokenHash = params[0];
+      const t = this.apiTokens.find((x) => x.token_hash === tokenHash && x.kind === 'container');
+      if (!t) return { rows: [] };
+      const c = this.containers.find((x) => x.id === t.container_id);
+      if (!c) return { rows: [] };
+      const u = this._user(c.user_id);
+      const r = u ? this._role(u.role_id) : null;
+      return {
+        rows: [
+          {
+            container_id: c.id,
+            user_id: c.user_id,
+            // COALESCE(t.revoked_at, c.revoked_at)：任一已吊销 ⇒ 非 NULL ⇒ 上层 token_revoked。
+            revoked_at: t.revoked_at ?? c.revoked_at ?? null,
+            container_status: c.status ?? 'running',
+            fde_name: c.fde_name,
+            container_name: c.container_name,
+            login: u?.login ?? '',
+            display_name: u?.display_name ?? null,
+            email: u?.email ?? null,
+            user_status: u?.status ?? 'active',
+            ...( /\bu\.locale\b/.test(sql) ? { locale: u?.locale ?? null } : {} ),
+            ...( /\brole_name\b/.test(sql) ? { role_name: r?.name ?? null } : {} ),
+            ...( /\brole_description\b/.test(sql) ? { role_description: r?.description ?? null } : {} ),
+          },
+        ],
+      };
+    }
 
     // ---- authenticateContainer ----
     if (sql.includes('FROM containers c') && sql.includes('JOIN users u')) {

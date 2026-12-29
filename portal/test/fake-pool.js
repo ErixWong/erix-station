@@ -1101,13 +1101,14 @@ export class FakePool {
     // 假库不校 SQL 列名（列名写错只有真库会报），所以这里**按 SQL 说的做**；列面/类型对账在
     // M2 真库事务里跑一次（见工单）。分支顺序：INSERT / 按 hash 联查 / touch / revoke / 存在探测 / 列表。
     if (sql.includes('INSERT INTO api_tokens')) {
-      const [userId, name, tokenHash] = params;
+      const [userId, name, tokenHash, kind = 'agent_api', containerId = null] = params;
       // 库事实：`token_hash` 只存 sha256 hex —— 产品侧把明文写进来这里就该炸（明文只出一次）。
       if (!/^[0-9a-f]{64}$/.test(String(tokenHash))) {
         throw new Error('fake: api_tokens.token_hash 必须是 sha256 hex（明文不得落库）');
       }
-      // UNIQUE (user_id, name)：同账号重名（含已吊销，因吊销不删行）⇒ ON CONFLICT DO NOTHING ⇒ 空 rows。
-      if (this.apiTokens.some((t) => t.user_id === userId && t.name === name)) {
+      // 0074 部分唯一索引：只约束 kind='agent_api' 的 (user_id, name)；容器令牌 name=NULL 不互撞。
+      if (kind === 'agent_api' && name != null
+        && this.apiTokens.some((t) => t.user_id === userId && t.name === name && t.kind === 'agent_api')) {
         return { rows: [], rowCount: 0 };
       }
       if (this.apiTokens.some((t) => t.token_hash === tokenHash)) {
@@ -1120,6 +1121,8 @@ export class FakePool {
         user_id: userId,
         name,
         token_hash: tokenHash,
+        kind,
+        container_id: containerId ?? null,
         scopes: [],
         created_at: new Date(),
         last_used_at: null,
@@ -1146,6 +1149,9 @@ export class FakePool {
           scopes: t.scopes,
           created_at: t.created_at,
           last_used_at: t.last_used_at,
+          // #1339 切片 0a：findActiveByToken 的 SELECT 点了名才回（与真库同形）。
+          ...( /\bt\.kind\b/.test(sql) ? { kind: t.kind ?? 'agent_api' } : {} ),
+          ...( /\bt\.container_id\b/.test(sql) ? { container_id: t.container_id ?? null } : {} ),
           id: u.id,
           login: u.login,
           display_name: u.display_name,
@@ -1175,6 +1181,17 @@ export class FakePool {
       return { rows: [], rowCount: 0 };
     }
 
+    // revokeContainerTokens（#1339 切片 0a）：按 container_id 吊销 kind='container' 未吊销行。
+    //   必须在通用 revokeToken 分支之前（两条都含 `UPDATE api_tokens SET revoked_at`）。
+    if (sql.includes('UPDATE api_tokens SET revoked_at') && sql.includes('container_id = $1')) {
+      const [containerId] = params;
+      const hit = this.apiTokens.filter(
+        (x) => x.kind === 'container' && x.container_id === containerId && x.revoked_at === null,
+      );
+      for (const t of hit) t.revoked_at = new Date();
+      return { rows: hit.map((t) => ({ id: t.id })), rowCount: hit.length };
+    }
+
     // revokeToken step1：置 revoked_at（仅未吊销、按 user_id 维度）。
     if (sql.includes('UPDATE api_tokens SET revoked_at')) {
       const [userId, tokenId] = params;
@@ -1194,11 +1211,11 @@ export class FakePool {
       return { rows: found ? [{ '?column?': 1 }] : [], rowCount: found ? 1 : 0 };
     }
 
-    // listTokens：某用户全部令牌（含已吊销），按 created_at 升序。
+    // listTokens：某用户全部令牌（含已吊销），按 created_at 升序；可选 kind 过滤（params[1]）。
     if (sql.includes('FROM api_tokens') && sql.includes('ORDER BY created_at')) {
-      const [userId] = params;
+      const [userId, kind] = params;
       const rows = this.apiTokens
-        .filter((x) => x.user_id === userId)
+        .filter((x) => x.user_id === userId && (kind === undefined || kind === null || x.kind === kind))
         .slice()
         .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
         .map((x) => ({
@@ -1208,6 +1225,9 @@ export class FakePool {
           created_at: x.created_at,
           last_used_at: x.last_used_at,
           revoked_at: x.revoked_at,
+          // #1339 切片 0a：listTokens 的 SELECT 点了名才回（与真库同形）。
+          ...( /\bkind\b/.test(sql) ? { kind: x.kind ?? 'agent_api' } : {} ),
+          ...( /\bcontainer_id\b/.test(sql) ? { container_id: x.container_id ?? null } : {} ),
         }));
       return { rows, rowCount: rows.length };
     }
