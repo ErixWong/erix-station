@@ -1403,6 +1403,26 @@ async function routeApi(req, res, ctx, url) {
     );
   }
 
+  // ---- #1340 评审阻断修复：/api/agent/* 的 cookie 凭证类型检查必须**早于**下面的受限会话门 ----
+  // `/api/agent/*` 只认 agent_api Bearer、**不收 cookie**。若把这条凭证判定留在受限会话门之后，
+  // 一个 `must_change_password=true` 会话的 cookie-only 请求会先被门拦成 403 password_change_required，
+  // 而契约要求的是 401 unauthorized。判据只看「带没带会话 cookie」，不看会话是否有效：
+  //   cookie+Bearer ⇒ 400 ambiguous_credential（与 resolveSession 同口径）；cookie-only ⇒ 401。
+  // Bearer-only 令牌属主若欠改密，仍走后面的受限会话门（/api/agent 不在放行清单 ⇒ 403），此处不绕过。
+  if (pathname.startsWith('/api/agent/')) {
+    const agentCookieEarly = getCookie(req, config.cookie.name);
+    const agentBearerEarly = getBearerToken(req);
+    if (agentCookieEarly && agentBearerEarly.present) {
+      throw new HttpError(
+        400, 'ambiguous_credential',
+        'cookie 与 Bearer 令牌不能同时用于同一请求（二选一）', { en: 'A cookie and a Bearer token cannot be used in the same request (choose one)' },
+      );
+    }
+    if (agentCookieEarly && !agentBearerEarly.present) {
+      throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
+    }
+  }
+
   // ---- #255 受限会话门（首登强制改密，portal.md §2.11a）----
   // `must_change_password=true` 的会话（口令由管理员代设/重置，还没经过本人之手）在改密前只能碰
   // `RESTRICTED_SESSION_ALLOWLIST`。落点：紧跟 #234 CSRF 门之后、**分派到任何 handler 之前**（与 #234
@@ -1507,8 +1527,18 @@ async function routeApi(req, res, ctx, url) {
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/logout') {
+    // #1340 评审 should-fix：cookie 与 Bearer 同现时先按「凭证歧义」拒（与 resolveSession /
+    // /api/agent 守卫同口径 400 ambiguous_credential），而不是误报成「令牌不能登出」。
+    const logoutBearer = getBearerToken(req);
+    const logoutCookie = getCookie(req, config.cookie.name);
+    if (logoutCookie && logoutBearer.present) {
+      throw new HttpError(
+        400, 'ambiguous_credential',
+        'cookie 与 Bearer 令牌不能同时用于同一请求（二选一）', { en: 'A cookie and a Bearer token cannot be used in the same request (choose one)' },
+      );
+    }
     // #736（设计点 12）：Bearer 令牌不能被「登出」，只能被吊销 ⇒ 400（不带 body 的旧语义不变）。
-    if (getBearerToken(req).present) {
+    if (logoutBearer.present) {
       throw new HttpError(
         400, 'logout_not_applicable_for_tokens',
         'API 令牌不能登出（令牌没有会话）；作废需由管理员吊销该令牌', { en: 'API tokens cannot log out (a token has no session); to invalidate one, an administrator must revoke the token' },
@@ -2142,7 +2172,9 @@ async function handleUserApiTokens(req, res, ctx, match) {
   // 不传 ⇒ 全列（含容器令牌，#1324 第 7 条：管理台要展示容器令牌）。
   if (!rawId && method === 'GET') {
     const rawKind = new URL(req.url, 'http://localhost').searchParams.get('kind');
-    const kindFilter = rawKind === null || rawKind === '' ? null : rawKind;
+    // #1340 评审 should-fix：只有「未传」（null）才当全列；空串 `?kind=` 属非法值 ⇒ 下面折成
+    // 400 validation_failed field=kind（契约：kind 只接受 container|agent_api 或缺省）。
+    const kindFilter = rawKind === null ? null : rawKind;
     if (kindFilter !== null && kindFilter !== 'container' && kindFilter !== 'agent_api') {
       throw new HttpError(400, 'validation_failed', 'kind 只支持 container 或 agent_api', {
         en: 'kind must be container or agent_api',
@@ -6751,6 +6783,12 @@ async function resolveSession(req, ctx) {
     const isAgentRoute = pathname.startsWith('/api/agent/');
     if (row.kind !== 'agent_api' || !isAgentRoute) {
       throw new HttpError(403, 'forbidden', '该令牌的类型不允许访问此路由', { en: 'This token kind is not allowed on this route' });
+    }
+    // #1340 评审 should-fix：agent_api 令牌属主必须是**非 admin**。签发时已拒 admin，但属主可能事后被
+    // 提为 admin（或存量 admin 令牌）⇒ 认证缝也要拒。403 = 令牌本身有效、只是属主不被允许持有它；
+    // 抛在 touchToken 之前 ⇒ 被拒不算一次使用，不写 last_used_at、不发 X-Auth-Method。
+    if (row.is_admin === true) {
+      throw new HttpError(403, 'forbidden', '管理员账号不能持有 agent_api 令牌', { en: 'Administrator accounts cannot hold agent_api tokens' });
     }
     const viaToken = apiTokens.buildApiTokenUser(row);
     req[REQ_SESSION] = viaToken;

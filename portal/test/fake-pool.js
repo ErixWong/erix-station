@@ -1144,10 +1144,16 @@ export class FakePool {
       // 不含则任意 kind 都能命中。故生产一旦漏了该谓词，本 fake 会放行 kind='container' 行
       // ⇒ 上层用例（断言容器令牌被拒）会变红，不会被 fake 自说自话掩盖。
       const requireAgentApi = /kind\s*=\s*'agent_api'/.test(sql);
-      const t = this.apiTokens.find((x) => x.token_hash === tokenHash && x.revoked_at === null
+      // #1340 评审 should-fix：revoked / 用户活跃两个过滤也按 SQL 文本裁决（与上面 kind 同纪律）——
+      // 仅当 SQL 含 `t.revoked_at IS NULL` 才排除已吊销行、仅当含 `u.status = 'active'` 才要求属主活跃。
+      // 缺谓词时放行 ⇒ 生产一旦漏了该谓词，本 fake 会放行已吊销/停用行，上层「吊销/停用应 401」用例变红。
+      const requireNotRevoked = /t\.revoked_at\s+IS\s+NULL/i.test(sql);
+      const requireActiveUser = /u\.status\s*=\s*'active'/i.test(sql);
+      const t = this.apiTokens.find((x) => x.token_hash === tokenHash
+        && (!requireNotRevoked || x.revoked_at === null)
         && (!requireAgentApi || x.kind === 'agent_api'));
       if (!t) return { rows: [] };
-      const u = this.users.find((x) => x.id === t.user_id && x.status === 'active');
+      const u = this.users.find((x) => x.id === t.user_id && (!requireActiveUser || x.status === 'active'));
       if (!u) return { rows: [] };
       return {
         rows: [{
@@ -1162,7 +1168,12 @@ export class FakePool {
           id: u.id,
           login: u.login,
           display_name: u.display_name,
-          ...this.roleFields(u),
+          // #1340 评审 should-fix：`is_admin` 按 SQL 文本裁决（仅当 SQL 点了 `r.is_admin` 才回该列，
+          // 值仍取自 roles 种子）。生产漏选 `r.is_admin` ⇒ 本列缺席 ⇒ 认证缝 admin-属主 403 用例因
+          // row.is_admin 变 undefined 而红（fake 有判别力）；role_id / role_name 两条 SQL 都点名⇒恒回。
+          role_id: this.roleFields(u).role_id,
+          role_name: this.roleFields(u).role_name,
+          ...( /\br\.is_admin\b/.test(sql) ? { is_admin: this.roleFields(u).is_admin } : {} ),
           fde_name: u.fde_name,
           auth_source: u.auth_source,
           status: u.status,
@@ -1233,8 +1244,12 @@ export class FakePool {
     // listTokens：某用户全部令牌（含已吊销），按 created_at 升序；可选 kind 过滤（params[1]）。
     if (sql.includes('FROM api_tokens') && sql.includes('ORDER BY')) {
       const [userId, kind] = params;
+      // #1340 评审 should-fix：kind 过滤按 SQL 文本裁决——仅当 SQL 真写了 `kind = $2` 谓词才应用
+      // 过滤（params 带了值但 SQL 没写谓词也**不过滤**）。生产漏了该谓词 ⇒ 带 kind 参数也返全列
+      // ⇒ listTokens 的 kind 过滤用例变红（fake 有判别力）。
+      const applyKindFilter = /kind\s*=\s*\$2/.test(sql);
       const rows = this.apiTokens
-        .filter((x) => x.user_id === userId && (kind === undefined || kind === null || x.kind === kind))
+        .filter((x) => x.user_id === userId && (!applyKindFilter || kind === undefined || kind === null || x.kind === kind))
         .slice()
         .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
         .map((x) => ({

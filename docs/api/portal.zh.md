@@ -1297,7 +1297,7 @@ station-portal user enable  --login <login>
 
 长期 runner、脚本、agent 要调 portal API，以前只能「登录换会话 cookie」；开了邮箱
 验证码的账号每次口令步都寄一封真邮件且永远拿不到会话。`api_tokens` 表早已存在（DDL
-`docs/data/schema.sql:128`）但代码里零 INSERT——本节就是补这块，不是新发明。
+`docs/data/schema.sql:128`）且很长一段时间里代码里零 INSERT；`mintToken`（连同已启用的签发/列表/吊销端点）已在切片 0a/0b 落地，所以本节现在写的是已交付行为，不再是它要补的空缺。
 
 **设计口径（已拍板）**：
 - **签发权**：只有 admin 能签（代 FDE）；本期**不做**自助签发。
@@ -1321,7 +1321,7 @@ station-portal user enable  --login <login>
 - **`last_used_at` 节流**：只在 `last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'`
   时用**一条条件 UPDATE** 写（不先读再写）。
 - **token 请求一律不发 `Set-Cookie`**（含会话续期那几处）。
-- `POST /api/auth/logout` 带 Bearer ⇒ `400 logout_not_applicable_for_tokens`（令牌只能被吊销；程序真发原文 portal/src/http.js:1486）。
+- `POST /api/auth/logout` 带 Bearer ⇒ `400 logout_not_applicable_for_tokens`（令牌只能被吊销；程序真发原文 portal/src/http.js:1486）。**同一次 logout 请求同时带 cookie 与 Bearer ⇒ 先报 `400 ambiguous_credential`**（与上面认证缝同一凭证歧义拒绝）；只有 Bearer 时才是 `logout_not_applicable_for_tokens`。
 - CSRF/Origin 闸不改逻辑：Bearer 请求不带 cookie ⇒ 不构成 CSRF 面（无 Origin 的 curl 照旧放行）。
 
 **凭据统一（issue #1324；切片 0a #1339 + 0b #1340 —— 已实现）** —— #1324 上已拍板的结论：
@@ -1329,8 +1329,8 @@ station-portal user enable  --login <login>
 - **`name`**：`api_tokens.name` **可空**；容器令牌**没有名字**（`NULL`）——管理台列表靠容器 + `created_at`/`last_used_at`/`revoked_at` 识别。`UNIQUE(user_id, name)` 换成**只约束 `kind='agent_api'` 的部分唯一索引**（重名 ⇒ `409 token_name_taken`，吊销不释放标签）。
 - **`scopes`** 原样保留、v1 继续不用（不删；作用域机制是下面的路由白名单）。
 - **不过期**：容器令牌靠容器生命周期/轮换/吊销；`agent_api` 令牌 v1 不加 `expires_at`。
-- Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`；未知/已吊销/过期令牌 ⇒ `401 unauthorized`（容器路径吊销行沿用 `401 token_revoked`；有效的 `agent_api` 令牌打到内部缝 ⇒ `403 forbidden`，已吊销或属主停用的 ⇒ `401`）。`X-Claim-Token` 仍只是租约 fencing，不是身份。
-- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）。`/api/agent/*` 路由本身尚未实现：合法的 `agent_api` Bearer 通过认证守卫后落 `404`。
+- Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`；未知/已吊销/过期令牌 ⇒ `401 unauthorized`（容器路径吊销行沿用 `401 token_revoked`；有效的 `agent_api` 令牌打到内部缝 ⇒ `403 forbidden`，已吊销或属主停用的 ⇒ `401`）；一枚有效的 `agent_api` 令牌若其属主**本就是 admin 或事后被提为 admin**，在认证时同样被拒 ⇒ `403 forbidden`（签发时的 admin 属主拒签不是唯一的闸；属主经认证查表的 `r.is_admin` 读出，且拒绝发生在写 `last_used_at` 之前）。`X-Claim-Token` 仍只是租约 fencing，不是身份。
+- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）——**且 cookie 凭证类型检查先于受限会话门**，所以一个仍欠改密的会话发 cookie-only 请求是 `401 unauthorized`，绝不会是 `403 password_change_required`（Bearer-only 的 `agent_api` 令牌若属主欠改密仍走那道门 ⇒ `403`，该语义不变）。`/api/agent/*` 路由本身尚未实现：合法的 `agent_api` Bearer 通过认证守卫后落 `404`。
 - 轮换 = 吊销旧行 + 插新行（替代 `token_generation` 式自增）；吊销永不删行。`api_tokens.id` 保持 baseline 的 `uuid` PK。
 - 管理台列表（§2.13.2）加 `kind` 过滤，并展示容器令牌（字段：`kind`、`container_id`、`container`、`name`、`created_at`、`last_used_at`、`revoked_at`；不含 hash/明文）。
 
@@ -1350,7 +1350,7 @@ station-portal user enable  --login <login>
 - 审计 `auth.token_created`，`details` 只 `{token_id, name, user}`（**不含 hash/明文**；审计动作原文 portal/src/http.js:2067）。
 
 #### 2.13.2 `GET /api/admin/users/:login/tokens`（列表）
-- 可选 `?kind=container|agent_api` 过滤；其它值 ⇒ `400 validation_failed`（`details.field='kind'`）；不传 `kind` ⇒ 全列（含容器令牌）。
+- 可选 `?kind=container|agent_api` 过滤；其它值——**包括空串 `?kind=`**——⇒ `400 validation_failed`（`details.field='kind'`）；`kind` 缺省（不是空串）⇒ 全列（含容器令牌）。
 - ⇒ `200 {tokens:[{id, kind, container_id, container, name, scopes, created_at, last_used_at, revoked_at}]}`（**不返 hash**；
   含已吊销，按创建时间升序；容器令牌 `container` = `{id, fde_name, container_name}`，否则 `null`；容器令牌 `name` 为 `null`）。**不审计**。
 

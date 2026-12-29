@@ -3298,17 +3298,28 @@ test('迁移 0075-chat-sessions-subject：chat_sessions 加三个可空列（sub
   assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD, '0075 号 = MIGRATION_HEAD');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
-  // ① 三列均为 additive、可空（旧行 = 无主体，语义待定）。
+  // #1340 评审 should-fix：先剥整行注释——正向 additive / 可执行语句 / 负向 NOT NULL・CHECK 断言
+  // 一律在**无注释**文本上做，否则注释里的字样（回滚段的 DROP COLUMN、说明文字里的 NOT NULL/CHECK）会污染判据。
+  const noComment = sql.replace(/^\s*--.*$/gm, '');
+  // ① 三列均为 additive、可空（旧行 = 无主体，语义待定）——在无注释文本上断言。
   for (const col of ['subject_type text', 'subject_id text', 'mode text']) {
-    assert.ok(new RegExp(`ADD COLUMN IF NOT EXISTS ${col.replace(/\s/g, '\\s')}`).test(sql),
+    assert.ok(new RegExp(`ADD COLUMN IF NOT EXISTS ${col.replace(/\s/g, '\\s')}`).test(noComment),
       `${col} 必须是 additive 且可空（ADD COLUMN IF NOT EXISTS，旧行不受影响）`);
   }
-  // ② 本段不加 NOT NULL / 不写 CHECK（约束后置交 contract 段）。
-  assert.doesNotMatch(sql, /ADD COLUMN[^;]*\b(subject_type|subject_id|mode)\b[^;]*NOT NULL/, '本段三列均不得带 NOT NULL');
-  assert.doesNotMatch(sql, /CONSTANT|CONSTRAINT[^;]*chat_sessions[^;]*(subject_type|subject_id|mode)/, '本段不得加命名 CHECK');
-  assert.doesNotMatch(sql, /CHECK\s*\([^)]*\b(subject_type|subject_id|mode)\b/, '本段不得对三列写 CHECK 约束（值域留 contract 段）');
+  // ①b 可执行语句恰好三条，且逐条是 `ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS <col> text`：
+  //     按 `;` 切分、去空后必须是 3 条、每条都匹配该形状 ⇒ 不含 INSERT/UPDATE/DELETE/回填/数据变更。
+  const stmts = noComment.split(';').map((s) => s.trim()).filter((s) => s.length > 0);
+  assert.equal(stmts.length, 3, '可执行语句必须恰好三条（多一条即掺入了数据变更/回填）');
+  for (const s of stmts) {
+    assert.match(s, /^ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS (subject_type|subject_id|mode) text$/,
+      `每条可执行语句必须是可空 ADD COLUMN：\n${s}`);
+  }
+  assert.doesNotMatch(noComment, /\b(INSERT|UPDATE|DELETE)\b/i, '本段不得含 INSERT/UPDATE/DELETE（零回填、零数据变更）');
+  // ② 本段不加 NOT NULL / 不写 CHECK（约束后置交 contract 段）——同样在无注释文本上断言。
+  assert.doesNotMatch(noComment, /ADD COLUMN[^;]*\b(subject_type|subject_id|mode)\b[^;]*NOT NULL/, '本段三列均不得带 NOT NULL');
+  assert.doesNotMatch(noComment, /CONSTANT|CONSTRAINT[^;]*chat_sessions[^;]*(subject_type|subject_id|mode)/, '本段不得加命名 CHECK');
+  assert.doesNotMatch(noComment, /CHECK\s*\([^)]*\b(subject_type|subject_id|mode)\b/, '本段不得对三列写 CHECK 约束（值域留 contract 段）');
   // ③ 事务边界归 runner；不写 BEGIN/COMMIT。
-  const noComment = sql.replace(/^\s*--.*$/gm, '');
   assert.doesNotMatch(noComment, /^\s*BEGIN\s*;/im, '不写顶层 BEGIN');
   assert.doesNotMatch(noComment, /^\s*COMMIT\s*;/im, '不写顶层 COMMIT');
   // 头注引用 issue。

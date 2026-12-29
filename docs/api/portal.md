@@ -1304,7 +1304,7 @@ Both kinds **keep the output field names unchanged** (zero front-end changes). T
 
 Long-lived runners, scripts and agents that need to call the portal API could previously only "log in to trade for a session cookie"; an account
 with the email verification code turned on sends a real email at every password step and never gets a session. The `api_tokens` table has long existed (the DDL
-`docs/data/schema.sql:128`) but the code contains zero INSERT —— this section fills exactly that gap, it is not a new invention.
+`docs/data/schema.sql:128`) and for a long time the code contained zero INSERT; `mintToken` (with the live mint / list / revoke endpoints) has since landed in slices 0a/0b, so this section now documents shipped behavior rather than a gap it fills.
 
 **The design terms (already decided)**:
 - **Minting right**: only admin can mint (on behalf of an FDE); this iteration does **not** do self-service minting.
@@ -1328,7 +1328,7 @@ with the email verification code turned on sends a real email at every password 
 - **`last_used_at` throttling**: only when `last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'`
   it is written with **one conditional UPDATE** (no read-then-write).
 - **token requests never send `Set-Cookie`** (including the places that renew a session).
-- `POST /api/auth/logout` with a Bearer ⇒ `400 logout_not_applicable_for_tokens` (a token can only be revoked); the program-sent copy is at portal/src/http.js:1486.
+- `POST /api/auth/logout` with a Bearer ⇒ `400 logout_not_applicable_for_tokens` (a token can only be revoked); the program-sent copy is at portal/src/http.js:1486. **A cookie and a Bearer on the same logout request ⇒ `400 ambiguous_credential` first** (the same credential-ambiguity refusal as the seam above); only Bearer alone ⇒ `logout_not_applicable_for_tokens`.
 - The CSRF/Origin gate does not change its logic: a Bearer request carries no cookie ⇒ it does not form a CSRF surface (a curl without an Origin is let through as before).
 
 **Credential unification (issue #1324; slices 0a #1339 + 0b #1340 — implemented)** — decisions recorded on #1324:
@@ -1336,8 +1336,8 @@ with the email verification code turned on sends a real email at every password 
 - **`name`**: `api_tokens.name` is **nullable**; container tokens have **no name** (`NULL`) — the admin list identifies them by container + `created_at`/`last_used_at`/`revoked_at`. `UNIQUE(user_id, name)` is replaced by a **partial unique index for `kind='agent_api'`** (only issued tokens carry a human-readable label; duplicate label ⇒ `409 token_name_taken`, revoking does not release the label).
 - **`scopes`** is kept as-is and stays unused in v1 (not dropped; the route allowlist below is the scope mechanism).
 - **No expiry**: container tokens rely on container lifecycle/rotation/revocation; `agent_api` tokens have no `expires_at` in v1.
-- The Bearer authentication seam routes by `kind` with a **route whitelist**: `container` tokens are accepted only on `/api/internal/*`; `agent_api` tokens are accepted only on `/api/agent/*` (and their owner must be a non-admin account). A token of the wrong kind on a route ⇒ `403 forbidden`; unknown/revoked/expired tokens ⇒ `401 unauthorized` (the container path keeps `401 token_revoked` for a revoked row; a live `agent_api` token presented to the internal seam ⇒ `403 forbidden`, while a revoked one or one whose owner is disabled ⇒ `401`). `X-Claim-Token` stays a lease fencing token, not an identity.
-- `/api/agent/*` never accepts a session cookie (`400 ambiguous_credential` as in the seam above; a cookie-only request ⇒ `401 unauthorized`). The `/api/agent/*` routes themselves are not implemented yet: a valid `agent_api` Bearer passes the auth guard and then gets `404`.
+- The Bearer authentication seam routes by `kind` with a **route whitelist**: `container` tokens are accepted only on `/api/internal/*`; `agent_api` tokens are accepted only on `/api/agent/*` (and their owner must be a non-admin account). A token of the wrong kind on a route ⇒ `403 forbidden`; unknown/revoked/expired tokens ⇒ `401 unauthorized` (the container path keeps `401 token_revoked` for a revoked row; a live `agent_api` token presented to the internal seam ⇒ `403 forbidden`, while a revoked one or one whose owner is disabled ⇒ `401`); a live `agent_api` token whose owner **is or has been promoted to** an admin is likewise refused at authentication time ⇒ `403 forbidden` (the mint-time admin-owner rejection is not the only gate; the owner is read via `r.is_admin` on the auth lookup, and the refusal happens before `last_used_at` is touched). `X-Claim-Token` stays a lease fencing token, not an identity.
+- `/api/agent/*` never accepts a session cookie (`400 ambiguous_credential` as in the seam above; a cookie-only request ⇒ `401 unauthorized`) — **and the cookie credential-type check runs before the restricted-session gate**, so a cookie-only request from a session that still owes a password change is `401 unauthorized`, never `403 password_change_required` (a Bearer-only `agent_api` token whose owner owes a password change still hits that gate ⇒ `403`, that meaning is unchanged). The `/api/agent/*` routes themselves are not implemented yet: a valid `agent_api` Bearer passes the auth guard and then gets `404`.
 - Rotation = revoke the old row and insert a new row (replaces the `token_generation`-style increment); revoking never deletes the row. `api_tokens.id` keeps the baseline `uuid` PK.
 - The admin list (§2.13.2) gains a `kind` filter and shows container tokens too (fields: `kind`, `container_id`, `container`, `name`, `created_at`, `last_used_at`, `revoked_at`; no hash/plaintext).
 
@@ -1357,7 +1357,7 @@ with the email verification code turned on sends a real email at every password 
 - Audit `auth.token_created`, `details` is only `{token_id, name, user}` (**no hash / no plaintext**); the action name is emitted at portal/src/http.js:2067.
 
 #### 2.13.2 `GET /api/admin/users/:login/tokens` (list)
-- Optional `?kind=container|agent_api` filter; any other value ⇒ `400 validation_failed` (`details.field='kind'`); no `kind` ⇒ all kinds (container tokens included).
+- Optional `?kind=container|agent_api` filter; any other value — **including an empty `?kind=`** — ⇒ `400 validation_failed` (`details.field='kind'`); `kind` omitted (not the empty string) ⇒ all kinds (container tokens included).
 - ⇒ `200 {tokens:[{id, kind, container_id, container, name, scopes, created_at, last_used_at, revoked_at}]}` (**no hash is returned**;
   revoked ones are included, ascending by creation time; `container` = `{id, fde_name, container_name}` for container tokens, `null` otherwise; `name` is `null` for container tokens). **No audit**.
 

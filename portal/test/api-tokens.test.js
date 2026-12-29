@@ -661,3 +661,109 @@ test('#1340 管理台：mint 给 admin 属主签 agent_api ⇒ 403；body kind=c
   assert.equal(badKind.json.error.details.field, 'kind');
   await env.close();
 });
+
+// ===========================================================================
+// #1340 切片 0b 第三方评审修复回归（1 阻断 + 6 should-fix 的 HTTP 面）
+// ===========================================================================
+
+// 阻断：受限会话门的 cookie 凭证判定必须早于它 ⇒ cookie-only 打 /api/agent/* 是 401、不是 403。
+test('#1340 阻断：受限会话 cookie-only 打 /api/agent/* ⇒ 401（不是 403 password_change_required）；cookie+Bearer ⇒ 400', async () => {
+  const mcp = await makeUser({ id: 'u-mcp', login: 'mcp', role: 'fde' });
+  mcp.must_change_password = true;
+  const env = await harness({ logins: ['root', 'eric'], extraUsers: [mcp] });
+  const mcpCookie = await loginCookie(env.base, 'mcp');
+  // 反证（受限语义仍在）：非放行清单路径上，受限 cookie 仍被门拦成 403 password_change_required。
+  // （注：`GET /api/me` 本身在放行清单里，不能拿来当反证。）
+  const gated = await req(env.base, { pathname: '/api/nonexistent-restricted-check', cookie: mcpCookie });
+  assert.equal(gated.status, 403, '受限 cookie 打非放行路径 ⇒ 403');
+  assert.equal(gated.json.error.code, 'password_change_required');
+  // 正题：cookie-only 打 /api/agent/* ⇒ 401 unauthorized（不能退化成 403 password_change_required）。
+  const cookieOnly = await req(env.base, { pathname: '/api/agent/anything', cookie: mcpCookie });
+  assert.equal(cookieOnly.status, 401, '受限 cookie-only 打 /api/agent ⇒ 401，不是 403');
+  assert.equal(cookieOnly.json.error.code, 'unauthorized');
+  // cookie+Bearer 打 /api/agent/* ⇒ 400 ambiguous_credential。
+  const mint = await env.mint('eric', 'ci');
+  const both = await req(env.base, { pathname: '/api/agent/anything', cookie: mcpCookie, authz: `Bearer ${mint.token}` });
+  assert.equal(both.status, 400);
+  assert.equal(both.json.error.code, 'ambiguous_credential');
+  await env.close();
+});
+
+// should-fix 2：agent_api 属主是 admin（事后提权/存量令牌）⇒ 认证缝 403 forbidden，且不写 last_used_at。
+test('#1340 should-fix：admin 属主的 agent_api 令牌打 /api/agent/* ⇒ 403 forbidden 且不写 last_used_at', async () => {
+  const env = await harness();
+  // 直调为 admin（root）签一枚 agent_api（签发层已拒，这里模拟属主后来变 admin / 存量 admin 令牌）。
+  const mint = await env.mint('root', 'ci');
+  assert.ok(mint.token, '直调为 admin 属主签出一枚');
+  const res = await req(env.base, { pathname: '/api/agent/anything', authz: `Bearer ${mint.token}` });
+  assert.equal(res.status, 403, 'admin 属主 agent_api 打 /api/agent ⇒ 403');
+  assert.equal(res.json.error.code, 'forbidden');
+  await env.settle();
+  assert.equal(env.row('ci').last_used_at, null, 'admin 属主被拒不算一次使用，不写 last_used_at');
+  await env.close();
+});
+
+// should-fix 3：logout cookie+Bearer ⇒ 400 ambiguous_credential（优先于 logout_not_applicable）；Bearer-only 保留原 400。
+test('#1340 should-fix：/api/auth/logout cookie+Bearer ⇒ 400 ambiguous_credential、Bearer-only ⇒ 400 logout_not_applicable', async () => {
+  const env = await harness();
+  const mint = await env.mint('eric', 'ci');
+  const both = await req(env.base, { method: 'POST', pathname: '/api/auth/logout', cookie: env.cookies.eric, authz: `Bearer ${mint.token}` });
+  assert.equal(both.status, 400);
+  assert.equal(both.json.error.code, 'ambiguous_credential', 'cookie+Bearer 同现优先报凭证歧义');
+  const bearerOnly = await req(env.base, { method: 'POST', pathname: '/api/auth/logout', authz: `Bearer ${mint.token}` });
+  assert.equal(bearerOnly.status, 400);
+  assert.equal(bearerOnly.json.error.code, 'logout_not_applicable_for_tokens', 'Bearer-only 保留原语义');
+  await env.close();
+});
+
+// should-fix 4：`?kind=` 空串⇒非法（400 validation_failed field=kind）；缺省⇒全列 200。
+test('#1340 should-fix：?kind= 空串 ⇒ 400 validation_failed field=kind（缺省才是全列）', async () => {
+  const env = await harness();
+  const empty = await fetch(`${env.base}/api/admin/users/eric/tokens?kind=`, { headers: { cookie: env.cookies.root } });
+  assert.equal(empty.status, 400, '空串 kind ⇒ 400');
+  const json = await empty.json();
+  assert.equal(json.error.code, 'validation_failed');
+  assert.equal(json.error.details.field, 'kind');
+  const none = await fetch(`${env.base}/api/admin/users/eric/tokens`, { headers: { cookie: env.cookies.root } });
+  assert.equal(none.status, 200, '缺省 kind ⇒ 200 全列');
+  await env.close();
+});
+
+// should-fix 5（假库侧）：JOIN 分支按 SQL 文本裁决 revoked——去掉谓词后已吊销行仍命中（仿 #1339 阻断项 3）。
+test('#1340 fake 判别力：JOIN 分支去掉 t.revoked_at IS NULL 后已吊销行仍命中', async () => {
+  const users = [await makeUser({ id: 'u-eric', login: 'eric', role: 'fde' })];
+  const pool = new FakePool({ users });
+  const plain = apiTokens.generateApiToken();
+  const h = apiTokens.hashApiToken(plain);
+  const minted = await apiTokens.mintToken(pool, { userId: 'u-eric', name: 'ci', tokenHash: h });
+  await apiTokens.revokeToken(pool, { userId: 'u-eric', tokenId: minted.id });
+  assert.notEqual(pool.apiTokens.find((x) => x.id === minted.id).revoked_at, null, '已吊销前置成立');
+  // 生产口径（含谓词）：已吊销 ⇒ 查不回。
+  const withPred = await pool.query(
+    `SELECT t.id AS token_id FROM api_tokens t JOIN users u ON u.id=t.user_id JOIN roles r ON r.id=u.role_id
+      WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND u.status = 'active'`, [h]);
+  assert.equal(withPred.rows.length, 0, '含 t.revoked_at IS NULL ⇒ 已吊销行不命中');
+  // 变异（生产漏谓词）：fake 必须放行已吊销行 ⇒ 上层「吊销应 401」用例变红。
+  const noPred = await pool.query(
+    `SELECT t.id AS token_id FROM api_tokens t JOIN users u ON u.id=t.user_id JOIN roles r ON r.id=u.role_id
+      WHERE t.token_hash = $1 AND u.status = 'active'`, [h]);
+  assert.equal(noPred.rows.length, 1, '去掉 t.revoked_at IS NULL ⇒ 已吊销行仍命中（fake 按 SQL 裁决）');
+});
+
+// should-fix 5（假库侧）：listTokens 分支按 SQL 文本裁决 kind——去掉 kind = $2 后带 kind 参数仍返全列。
+test('#1340 fake 判别力：listTokens 去掉 kind = $2 后带 kind 参数仍返全列', async () => {
+  const users = [await makeUser({ id: 'u-eric', login: 'eric', role: 'fde' })];
+  const pool = new FakePool({ users });
+  await apiTokens.mintToken(pool, { userId: 'u-eric', name: 'ci', tokenHash: apiTokens.hashApiToken(apiTokens.generateApiToken()) });
+  await apiTokens.mintToken(pool, { userId: 'u-eric', name: null, tokenHash: apiTokens.hashApiToken(apiTokens.generateApiToken()), kind: 'container', containerId: 'c-1' });
+  // 生产口径（含谓词）：kind='container' ⇒ 只回容器令牌。
+  const withPred = await pool.query(
+    `SELECT t.id, t.kind FROM api_tokens t WHERE t.user_id = $1 AND t.kind = $2 ORDER BY t.created_at ASC`,
+    ['u-eric', 'container']);
+  assert.deepEqual(withPred.rows.map((x) => x.kind), ['container'], '含 kind = $2 ⇒ 只回该 kind');
+  // 变异（SQL 漏 kind 谓词、params 仍带 kind）：fake 必须返全列 ⇒ 上层过滤用例变红。
+  const noPred = await pool.query(
+    `SELECT t.id, t.kind FROM api_tokens t WHERE t.user_id = $1 ORDER BY t.created_at ASC`,
+    ['u-eric', 'container']);
+  assert.equal(noPred.rows.length, 2, '去掉 kind = $2 ⇒ 带 kind 参数也返全列（fake 按 SQL 裁决）');
+});

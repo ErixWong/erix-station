@@ -28,7 +28,9 @@ import {
   generateApiToken,
   mintToken,
   findActiveByToken,
+  findActiveTokenForRouting,
   findApiTokenUser,
+  listTokens,
   touchToken,
   revokeToken,
 } from '../src/api-tokens.js';
@@ -329,7 +331,63 @@ test('#736 真库 HTTP Bearer 200 无 Set-Cookie，吊销后 401', { skip: SKIP 
 });
 
 // ---------------------------------------------------------------------------
-// 环境门自证（不设 skip）：没 PG 时上面五格必须是 skip，不是假通过。
+// #1340 真库腿：findActiveTokenForRouting 的 revoked / 属主停用谓词与 kind/is_admin 列，
+// 以及 listTokens 的 kind 过滤。假库只按 SQL 文本裁决，这几条要在真 postgres 上钉住谓词真的生效。
+// ⚠ #1340 起 findActive*Token* 走 `JOIN roles r ON r.id = u.role_id`（INNER）⇒ 种子账号必须显式有
+//   role_id，否则 INNER JOIN 丢行（schema.sql 的 users 基线无 role_id，迁移 0064 才补加）。
+// ---------------------------------------------------------------------------
+test('#1340 真库 findActiveTokenForRouting 吊销/停用返 null、活跃返含 kind+is_admin；listTokens 按 kind 过滤',
+  { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const roles = await pool.query('SELECT id, name FROM roles');
+    const fdeRoleId = roles.rows.find((r) => r.name === 'fde').id;
+    // 活跃非 admin 属主：显式补 role_id（否则 INNER JOIN roles 丢行）。
+    const owner = await seedUser(pool, { login: 'agent-owner' });
+    await pool.query('UPDATE users SET role_id = $1 WHERE id = $2', [fdeRoleId, owner.id]);
+    const { token, row } = await mintFor(pool, owner, 'ci');
+    const live = await findActiveTokenForRouting(pool, token);
+    assert.ok(live, '活跃 agent_api 令牌应命中');
+    assert.equal(live.kind, 'agent_api', '活跃行带 kind');
+    assert.ok('is_admin' in live, '活跃行带 is_admin 列（admin-属主闸的判据）');
+    assert.equal(live.is_admin, false, 'fde 属主 is_admin 为 false');
+
+    // 吊销 ⇒ null（revoked_at IS NULL 谓词真生效）。
+    await revokeToken(pool, { userId: owner.id, tokenId: row.id });
+    assert.equal(await findActiveTokenForRouting(pool, token), null, '吊销后返 null');
+
+    // 属主停用 ⇒ null（u.status = 'active' 谓词真生效）。
+    const owner2 = await seedUser(pool, { login: 'agent-owner2' });
+    await pool.query('UPDATE users SET role_id = $1 WHERE id = $2', [fdeRoleId, owner2.id]);
+    const { token: tok2 } = await mintFor(pool, owner2, 'ci2');
+    assert.ok(await findActiveTokenForRouting(pool, tok2), '停用前活跃');
+    await pool.query(`UPDATE users SET status = 'disabled' WHERE id = $1`, [owner2.id]);
+    assert.equal(await findActiveTokenForRouting(pool, tok2), null, '属主停用后返 null');
+
+    // listTokens kind 过滤：一枚 agent_api + 一枚 container ⇒ 各 kind 只回对应行。
+    const owner3 = await seedUser(pool, { login: 'agent-list' });
+    await pool.query('UPDATE users SET role_id = $1 WHERE id = $2', [fdeRoleId, owner3.id]);
+    await mintFor(pool, owner3, 'ci3'); // agent_api
+    // 插一枚真容器（api_tokens.container_id 有 FK ⇒ 不能塞假 id）。
+    const ctr = await pool.query(
+      `INSERT INTO containers (user_id, fde_name, container_name, runner_token_hash, image, agent_version)
+       VALUES ($1, $2, $3, 'hash-x', 'img:1', 'v1') RETURNING id`,
+      [owner3.id, `fde-${owner3.login}`, `fde-${owner3.login}`],
+    );
+    await mintToken(pool, {
+      userId: owner3.id, name: null, tokenHash: hashApiToken(generateApiToken()),
+      kind: 'container', containerId: ctr.rows[0].id,
+    });
+    const agents = await listTokens(pool, owner3.id, { kind: 'agent_api' });
+    assert.deepEqual(agents.map((t) => t.kind), ['agent_api'], '?kind=agent_api 只回 agent_api');
+    const ctrs = await listTokens(pool, owner3.id, { kind: 'container' });
+    assert.deepEqual(ctrs.map((t) => t.kind), ['container'], '?kind=container 只回 container');
+    const all = await listTokens(pool, owner3.id);
+    assert.equal(all.length, 2, '不传 kind ⇒ 全列（两枚）');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 环境门自证（不设 skip）：没 PG 时上面六格必须是 skip，不是假通过。
 // ---------------------------------------------------------------------------
 const GUARDED = [
   '#736 真库① 未吊销查回一行，吊销后查回 null',
@@ -337,12 +395,13 @@ const GUARDED = [
   '#736 真库③ 同名第二次 mintToken 空 rows（ON CONFLICT）',
   '#736 真库④ findApiTokenUser 折的 user 与 cookie 全等，session.id 为 null',
   '#736 真库 HTTP Bearer 200 无 Set-Cookie，吊销后 401',
+  '#1340 真库 findActiveTokenForRouting 吊销/停用返 null、活跃返含 kind+is_admin；listTokens 按 kind 过滤',
 ];
 
 test('#736 环境门自证：五格真库用例名与本文件一一对应，且门形状正确',
   () => {
   const selfSrc = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8');
-  assert.equal(GUARDED.length, 5, '真库判据五格：①②③④ + HTTP 端到端');
+  assert.equal(GUARDED.length, 6, '真库判据六格：①②③④ + HTTP 端到端 + #1340 认证缝/列表 kind 过滤');
   for (const name of GUARDED) {
     assert.ok(selfSrc.includes(`test('${name}'`), `用例名漂移：${name}`);
   }
