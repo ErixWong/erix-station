@@ -71,9 +71,9 @@
 | 管理 | `POST /api/admin/users/:id/reset-password` | 重置口令并强制重新登录 |
 | 管理 | `POST /api/admin/users/:id/totp-reset` | 清除 TOTP 绑定并强制重新登录 |
 | 管理 | `POST /api/admin/users/:id/totp-enroll` | 补绑/重绑 TOTP；新种子只在本次响应下发并强制重新登录 |
-| 管理 | `POST /api/admin/users/:login/tokens` | **签发 API 令牌**（#736，§2.13）：代 FDE 签，`{name, scopes?}`⇒`201`，明文**仅此一次**；非 admin⇒`403 insufficient_role`，重名⇒`409 token_name_taken`，非空 scopes⇒`400 scopes_unsupported`；**当前停用（`TOKEN_ROUTES_ENABLED=false`）⇒ 404**；§2.13 是启用后的条件契约 |
-| 管理 | `GET /api/admin/users/:login/tokens` | **列出令牌**（#736，§2.13）：`{tokens:[{id,name,scopes,created_at,last_used_at,revoked_at}]}`，**不返 hash**，含已吊销，按创建时间升序；**当前停用（`TOKEN_ROUTES_ENABLED=false`）⇒ 404**；§2.13 是启用后的条件契约 |
-| 管理 | `DELETE /api/admin/users/:login/tokens/:id` | **吊销令牌**（#736，§2.13）：幂等 `{status:"revoked", already_revoked}`；跨账号/查无⇒`404`；**当前停用（`TOKEN_ROUTES_ENABLED=false`）⇒ 404**；§2.13 是启用后的条件契约 |
+| 管理 | `POST /api/admin/users/:login/tokens` | **签发 API 令牌**（#736 + #1324/#1340，§2.13）：代 FDE 签，`{name, scopes?, kind?}`⇒`201`（`kind` 默认 `agent_api`；其它值 ⇒ `400 validation_failed`；属主是 admin ⇒ `403 forbidden`），明文**仅此一次**；非 admin⇒`403 insufficient_role`，重名⇒`409 token_name_taken`，非空 scopes⇒`400 scopes_unsupported` |
+| 管理 | `GET /api/admin/users/:login/tokens` | **列出令牌**（#736 + #1324/#1340，§2.13）：可选 `?kind=container|agent_api` 过滤（非法 ⇒ `400 validation_failed`）；`{tokens:[{id,kind,container_id,container,name,scopes,created_at,last_used_at,revoked_at}]}`，**不返 hash**，含已吊销，按创建时间升序；不传 `kind` ⇒ 全列（含容器令牌） |
+| 管理 | `DELETE /api/admin/users/:login/tokens/:id` | **吊销令牌**（#736，§2.13）：幂等 `{status:"revoked", already_revoked}`；跨账号/查无⇒`404` |
 | 管理 | `GET /api/admin/mail/settings` | **邮件通道配置：读**（#449，§4.12）。**永不返回口令**：只给 `hasPassword` 布尔；无行（未配置）也回 `200` + 默认 DTO |
 | 管理 | `PUT /api/admin/mail/settings` | **邮件通道配置：写**（#449，§4.12）。口令**只写**：键缺席 = 不修改、`null`/`""` = 清除；落库后缓存**立刻**失效（不等 60s TTL） |
 | 管理 | `POST /api/admin/mail/test` | **用已保存的配置发一封测试信**（#449，§4.12）。未启用 ⇒ `409 mail_not_configured`；每管理员 5 次/小时 |
@@ -1293,9 +1293,7 @@ station-portal user enable  --login <login>
 
 ### 2.13 API 令牌（#736：脚本 / agent 不再走登录、不再寄邮件）
 
-> **当前状态（261125 停用）**：三个管理台端点（签发/列表/吊销）**已停用**——`portal/src/http.js`
-> 里模块级常量 `TOKEN_ROUTES_ENABLED=false` 门掉路由匹配（常量原文 portal/src/http.js:105、门原文 portal/src/http.js:1937）⇒ `POST/GET/DELETE /api/admin/users/:login/tokens[/:id]`
-> 一律落通用 `404 not_found`。但 **Bearer 认证缝仍生效**（`Authorization: Bearer` 照常验令牌、发 `X-Auth-Method: api_token`（发头原文 portal/src/http.js:6392）、不发 `Set-Cookie`）；`api_tokens` 库里 0 行 ⇒ 任何 Bearer 恒 `401`。怎么打开：把 `TOKEN_ROUTES_ENABLED` 改成 `true`（就一个常量）。为什么关：全仓 0 个调用方 + 「不过期、代签的管理员钥匙」没人敢签，界面单 #746 已关；详见。下面的**契约表、错误码、三步 curl 全部保留**——它们描述的是「启用后」的契约。
+> **当前状态（#1324 切片 0a #1339 + 0b #1340 之后）**：三个管理台端点（签发/列表/吊销）**已启用**（`TOKEN_ROUTES_ENABLED=true`，`portal/src/http.js`）；`api_tokens` 表已与容器 per-container token 统一（`kind` = `container` | `agent_api`、`container_id`、`name` 可空）；Bearer 认证缝按 `kind` 路由 + 路由白名单（见下文「凭据统一」）。容器通道（`/api/internal/*`）仍走 `authenticateContainer`（现在读 `api_tokens`，带旧列 `containers.runner_token_hash` 回落，直到 contract 迁移）。
 
 长期 runner、脚本、agent 要调 portal API，以前只能「登录换会话 cookie」；开了邮箱
 验证码的账号每次口令步都寄一封真邮件且永远拿不到会话。`api_tokens` 表早已存在（DDL
@@ -1326,24 +1324,24 @@ station-portal user enable  --login <login>
 - `POST /api/auth/logout` 带 Bearer ⇒ `400 logout_not_applicable_for_tokens`（令牌只能被吊销；程序真发原文 portal/src/http.js:1486）。
 - CSRF/Origin 闸不改逻辑：Bearer 请求不带 cookie ⇒ 不构成 CSRF 面（无 Origin 的 curl 照旧放行）。
 
-**计划变更 —— 凭据统一（issue #1324；设计草案 `docs/design/agent-api.md` §7 / `docs/design/application-shelf.md` §3.5；尚未实现）** —— #1324 上已拍板的结论：
-- `api_tokens` 增加 **`kind`**，CHECK 写死 `('container', 'agent_api')`（现在定死；以后要 `user` 再加一条加法 CHECK 迁移）与 **`container_id`**（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）。
-- **`name`**：`api_tokens.name` 改为**可空**；容器令牌**没有名字**（`NULL`）——管理台列表靠容器 + `created_at`/`last_used_at`/`revoked_at` 识别。`UNIQUE(user_id, name)` 换成**只约束 `kind='agent_api'` 的部分唯一索引**（只有签发的令牌带人类可读标签；重名 ⇒ `409 token_name_taken`，吊销不释放标签）。
+**凭据统一（issue #1324；切片 0a #1339 + 0b #1340 —— 已实现）** —— #1324 上已拍板的结论：
+- `api_tokens` 有 **`kind`**，CHECK 写死 `('container', 'agent_api')`（以后要 `user` 再加加法 CHECK 迁移）与 **`container_id`**（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）。迁移 `0074-api-tokens-kind.sql`；旧列 `containers.runner_token_hash` / `token_generation` / `rotated_at` 仍双写双认，留给后续 contract 迁移删。
+- **`name`**：`api_tokens.name` **可空**；容器令牌**没有名字**（`NULL`）——管理台列表靠容器 + `created_at`/`last_used_at`/`revoked_at` 识别。`UNIQUE(user_id, name)` 换成**只约束 `kind='agent_api'` 的部分唯一索引**（重名 ⇒ `409 token_name_taken`，吊销不释放标签）。
 - **`scopes`** 原样保留、v1 继续不用（不删；作用域机制是下面的路由白名单）。
 - **不过期**：容器令牌靠容器生命周期/轮换/吊销；`agent_api` 令牌 v1 不加 `expires_at`。
-- Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`；未知/已吊销/过期令牌 ⇒ `401 unauthorized`（容器路径吊销行沿用 `401 token_revoked`）。`X-Claim-Token` 仍只是租约 fencing，不是身份。
-- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）。
+- Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`；未知/已吊销/过期令牌 ⇒ `401 unauthorized`（容器路径吊销行沿用 `401 token_revoked`；有效的 `agent_api` 令牌打到内部缝 ⇒ `403 forbidden`，已吊销或属主停用的 ⇒ `401`）。`X-Claim-Token` 仍只是租约 fencing，不是身份。
+- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）。`/api/agent/*` 路由本身尚未实现：合法的 `agent_api` Bearer 通过认证守卫后落 `404`。
 - 轮换 = 吊销旧行 + 插新行（替代 `token_generation` 式自增）；吊销永不删行。`api_tokens.id` 保持 baseline 的 `uuid` PK。
-- 管理台列表（§2.13.2）加 `kind` 过滤，并展示容器令牌（字段：`kind`、容器、`created_at`、`last_used_at`、`revoked_at`；不含 hash/明文）。
+- 管理台列表（§2.13.2）加 `kind` 过滤，并展示容器令牌（字段：`kind`、`container_id`、`container`、`name`、`created_at`、`last_used_at`、`revoked_at`；不含 hash/明文）。
 
 **端点**（均走 `requireSession`，目标用户按 `login` 解析）：
 
 #### 2.13.1 `POST /api/admin/users/:login/tokens`（签发）
-- 体 `{name, scopes?}`：`name` 必填、trim 后 1..40 字符（否则 `400 validation_failed`）；
+- 体 `{name, scopes?, kind?}`：`kind` 默认 `agent_api`（其它值 ⇒ `400 validation_failed`，`details.field='kind'`）；`name` 必填、trim 后 1..40 字符（否则 `400 validation_failed`）；
   `scopes` 缺席或 `[]` 合法，非空 ⇒ `400 scopes_unsupported`。
-- 非 admin ⇒ `403 insufficient_role`；目标用户不存在 ⇒ `404`。
-- **同账号名字唯一**（`UNIQUE (user_id, name)`，且吊销**不删行**所以同名也不释放）
-  ⇒ 撞名 ⇒ `409 token_name_taken`（不冒 500；程序真发原文 portal/src/http.js:2062）。
+- 非 admin ⇒ `403 insufficient_role`；目标用户不存在 ⇒ `404`；**目标用户是 admin** ⇒ `403 forbidden`（`agent_api` 令牌属主必须非 admin）。
+- **同账号名字在 `kind='agent_api'` 内唯一**（部分唯一索引 `WHERE kind='agent_api'`；吊销**不删行**所以同名也不释放）
+  ⇒ 撞名 ⇒ `409 token_name_taken`（不冒 500）。
 - 限流：单独一个计数器（键 `auth-token-mint:user:<id>`，默认 10/小时，只在**真签发成功**时计数，
   撞名 409 / 校验失败不烧配额）；越界 ⇒ `429 rate_limited` + `Retry-After`。
   旋钮在 `config.authTokenMintRateLimit`（env `AUTH_TOKEN_MINT_RATE_LIMIT_MAX` /
@@ -1352,8 +1350,9 @@ station-portal user enable  --login <login>
 - 审计 `auth.token_created`，`details` 只 `{token_id, name, user}`（**不含 hash/明文**；审计动作原文 portal/src/http.js:2067）。
 
 #### 2.13.2 `GET /api/admin/users/:login/tokens`（列表）
-- ⇒ `200 {tokens:[{id, name, scopes, created_at, last_used_at, revoked_at}]}`（**不返 hash**；
-  含已吊销，按创建时间升序）。**不审计**。
+- 可选 `?kind=container|agent_api` 过滤；其它值 ⇒ `400 validation_failed`（`details.field='kind'`）；不传 `kind` ⇒ 全列（含容器令牌）。
+- ⇒ `200 {tokens:[{id, kind, container_id, container, name, scopes, created_at, last_used_at, revoked_at}]}`（**不返 hash**；
+  含已吊销，按创建时间升序；容器令牌 `container` = `{id, fde_name, container_name}`，否则 `null`；容器令牌 `name` 为 `null`）。**不审计**。
 
 #### 2.13.3 `DELETE /api/admin/users/:login/tokens/:id`（吊销）
 - 幂等：重复吊销返 `200 {status: "revoked", already_revoked: <bool>}`（第二次 `true`）。
@@ -1361,11 +1360,10 @@ station-portal user enable  --login <login>
 - 真吊销时审计 `auth.token_revoked`，`details` 同 2.13.1（审计动作原文 portal/src/http.js:2094）。
 
 **实现**：业务在 `portal/src/api-tokens.js`（`mintToken` / `findActiveByToken` /
-`findApiTokenUser` / `touchToken` / `listTokens` / `revokeToken`）；认证缝在 `http.js`
-的 `resolveSession` / `requireSession`；端点在 `http.js` `handleUserApiTokens`。
-**不加迁移**（`api_tokens` 在 baseline DDL 里）。测试：`portal/test/api-tokens.test.js`
-（假库 15 格）+ `portal/test/api-tokens-db.test.js`（**真库腿 6 格**：`AND t.revoked_at IS NULL` /
-`last_used_at` 窗 / `ON CONFLICT` / 折出的 user 列面——假库按 SQL 文本裁决，这些它抓不到）。
+`findActiveTokenForRouting` / `findApiTokenUser` / `touchToken` / `listTokens` / `revokeToken` / `revokeContainerTokens` / `ensureContainerToken`）；认证缝在 `http.js`
+的 `resolveSession` / `requireSession`（kind 路由白名单）与 `internal.js` 的 `authenticateContainer`（容器令牌，带旧列双认）；端点在 `http.js` `handleUserApiTokens`。
+**迁移**：`0074-api-tokens-kind.sql`（expand：kind/container_id/name 可空/部分唯一索引/回填）与 `0075-chat-sessions-subject.sql`（chat_sessions 主体列，expand）。测试：`portal/test/api-tokens.test.js`
+（假库，含 kind 白名单 / admin 属主拒签 / list kind 过滤）+ `portal/test/api-tokens-container-auth.test.js`（双认）+ `portal/test/api-tokens-db.test.js`（**真库腿**——需 `TEST_DATABASE_URL`）。
 
 **最小用法（脚本/agent）**：
 
@@ -1380,9 +1378,10 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -b /tmp/adm.jar -X POST \
   https://admin.fde.erix.vip:9443/api/admin/users/alice/tokens \
   -H 'Content-Type: application/json' -H "Origin: https://admin.fde.erix.vip:9443" \
   -d '{"name":"ci-probe"}'      # ⇒ {id, name, scopes:[], created_at, token:"st_…"}
-# 3) 用令牌调 API（不登录、不带 cookie、不发邮件）
+# 3) 用令牌调 API（不登录、不带 cookie、不发邮件）——agent_api 令牌只在 `/api/agent/*` 被接受
+#    （路由尚未实现 ⇒ 认证通过后 404）；拿它打 `/api/me` 之类其它路由 ⇒ 403 forbidden
 curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer st_…' \
-  https://admin.fde.erix.vip:9443/api/me   # ⇒ 200 + X-Auth-Method: api_token
+  https://admin.fde.erix.vip:9443/api/agent/sessions   # 认证通过（当前 404）
 ```
 
 > 令牌存哪：本机约定进凭据目录（600，不入库不提交，路径见冷层 `~/projects/docs/station-dev-machine.md`）。丢了只能重签——
