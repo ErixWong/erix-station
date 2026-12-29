@@ -47,6 +47,13 @@ class OffboardingPool {
     this.pending = [{ user_id: FDE_ID }];
     this.runs = [{ user_id: FDE_ID, status: 'running' }];
     this.containers = [{ user_id: FDE_ID, runner_token_hash: 'old-hash', status: 'running' }];
+    // #1339 切片 0a：统一的 api_tokens 也要随 offboarding 同批吊销 kind='container' 行。
+    //   种子：一条未吊销的容器令牌（应被吊销）、一条已吊销的容器令牌（幂等）、一条 agent_api（不得被误伤）。
+    this.apiTokens = [
+      { id: 'at-ctr', user_id: FDE_ID, container_id: 'ctr-1', kind: 'container', revoked_at: null },
+      { id: 'at-ctr-revoked', user_id: FDE_ID, container_id: 'ctr-1', kind: 'container', revoked_at: new Date('2020-01-01T00:00:00Z') },
+      { id: 'at-agent', user_id: FDE_ID, container_id: null, kind: 'agent_api', revoked_at: null },
+    ];
     this.llmBinding = llmBinding;
     this.gitAccount = gitAccount;
     this.queryLog = [];
@@ -196,6 +203,16 @@ class OffboardingPool {
       });
       return { rows: [] };
     }
+    // #1339 切片 0a：offboarding 同批吊销该用户未吊销的 kind='container' 令牌（谓词由 SQL 决定）。
+    if (normalized.startsWith('UPDATE api_tokens SET revoked_at')
+      && normalized.includes("kind = 'container'") && normalized.includes('user_id = $1')) {
+      const [userId] = params;
+      let n = 0;
+      for (const t of this.apiTokens) {
+        if (t.kind === 'container' && t.user_id === userId && t.revoked_at === null) { t.revoked_at = new Date(); n += 1; }
+      }
+      return { rows: [], rowCount: n };
+    }
     if (normalized.startsWith('SELECT api_key, key_alias, gateway FROM fde_llm_bindings')) {
       return { rows: this.llmBinding?.state === 'active' ? [this.llmBinding] : [] };
     }
@@ -341,6 +358,11 @@ test('offboarding runs every step idempotently when external resources are alrea
   assert.equal(pool.runs[0].status, 'cancelling');
   assert.equal(pool.containers[0].runner_token_hash, null);
   assert.equal(pool.containers[0].status, 'removed');
+  // #1339 切片 0a（双写）：offboarding 同批吊销该用户未吊销的 kind='container' 令牌；
+  // agent_api 不得被误伤（revokeRunnerToken 只按 kind='container'）。
+  assert.ok(pool.apiTokens.find((x) => x.id === 'at-ctr').revoked_at, '未吊销的容器令牌必须被吊销');
+  assert.ok(pool.apiTokens.find((x) => x.id === 'at-ctr-revoked').revoked_at, '早已吊销的保持吊销');
+  assert.equal(pool.apiTokens.find((x) => x.id === 'at-agent').revoked_at, null, 'agent_api 令牌不得被误伤');
   assert.deepEqual(Object.keys(initialOffboardingSteps()), [
     'disable-user',
     'stop-container',

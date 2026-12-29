@@ -278,6 +278,12 @@ async function revokeRunnerToken(pool, fdeId) {
       WHERE user_id = $1 AND runner_token_hash IS NOT NULL`,
     [fdeId],
   );
+  // #1339 切片 0a（双写）：统一的 api_tokens 也要同批吊销该用户全部未吊销的容器令牌（kind='container'）。
+  await pool.query(
+    `UPDATE api_tokens SET revoked_at = now()
+      WHERE kind = 'container' AND user_id = $1 AND revoked_at IS NULL`,
+    [fdeId],
+  );
 }
 
 async function revokeLlmKey(pool, row, gateway) {

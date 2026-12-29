@@ -525,3 +525,34 @@ test('⑱ DELETE 吊销端点停用 ⇒ 404 且**不得落吊销**（用真 id�
   assert.equal(env.row('ci').revoked_at ?? null, null, '路由已关 ⇒ 不得把真令牌吊销掉');
   await env.close();
 });
+
+// #1339 评审阻断项 1：切片 0a 双写后，容器令牌（kind='container'）的 hash 也在 api_tokens 里。
+// 通用 Bearer 认证（findActiveByToken/findApiTokenUser，即 resolveSession 的 token 分支）只能认
+// agent_api；否则容器令牌会被折成一个普通用户会话、能打遍 requireSession 路由。
+test('#1339 阻断项1：容器令牌(kind=container)不被通用 Bearer 认证当普通会话接受，agent_api 仍命中', async () => {
+  const users = [await makeUser({ id: 'u-eric', login: 'eric', role: 'fde' })];
+  const pool = new FakePool({ users });
+
+  // agent_api 令牌：应正常折成用户会话（认证缝不回归）。
+  const agentPlain = apiTokens.generateApiToken();
+  await apiTokens.mintToken(pool, { userId: 'u-eric', name: 'ci', tokenHash: apiTokens.hashApiToken(agentPlain) });
+  const agentUser = await apiTokens.findApiTokenUser(pool, agentPlain);
+  assert.ok(agentUser, 'agent_api 令牌应命中');
+  assert.equal(agentUser.user.login, 'eric');
+  assert.equal(agentUser.token.kind, 'agent_api');
+
+  // 容器令牌：同一个 findActiveByToken/findApiTokenUser 必须返回 null（0a 期间通用 Bearer 只认 agent_api）。
+  const ctrPlain = apiTokens.generateApiToken();
+  const ctrHash = apiTokens.hashApiToken(ctrPlain);
+  await apiTokens.mintToken(pool, {
+    userId: 'u-eric', name: null, tokenHash: ctrHash, kind: 'container', containerId: 'c-1',
+  });
+  assert.equal(await apiTokens.findActiveByToken(pool, ctrPlain), null, 'findActiveByToken 不得命中容器令牌');
+  assert.equal(await apiTokens.findApiTokenUser(pool, ctrPlain), null, 'findApiTokenUser 不得把容器令牌折成会话');
+
+  // 反证 fake 有判别力：直连假库确认容器令牌行确存在且未吊销——
+  // ⇒ 上面两个 null 只能来自 SQL 的 `kind = 'agent_api'` 谓词（fake 仅在 SQL 含该谓词时才筛 kind）。
+  // 生产一旦漏了该谓词，findActiveByToken 会放行容器令牌 ⇒ 本用例变红。
+  const stored = pool.apiTokens.find((x) => x.kind === 'container' && x.token_hash === ctrHash);
+  assert.ok(stored && stored.revoked_at === null, '容器令牌行确在库且活跃 ⇒ null 只能来自 SQL 谓词');
+});
