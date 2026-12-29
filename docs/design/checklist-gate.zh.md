@@ -90,20 +90,20 @@
 - **请求时钉死 commit**：收到转换/发版请求时平台钉一个**精确 commit SHA**，之后永不再重读。`release` / `project` scope 的 SHA 是 **Git 托管只读 API 读到的远端 `source_branch`（默认 `main`）head**（不可达时 fail-closed）；`idea → project` 的 SHA 是**容器侧即时扫描事实上报的本地 HEAD**（git-light `facts.repos[]` 的 `head_sha`）——`idea` 仓库可能还没推到 Git 托管。portal 不在宿主跑 git 命令、不读 `.git` 文件（D9：portal 零 git 操作）。
 - **前置条件**（请求时从容器侧即时扫描事实校验，不做宿主 git 探针）：当前分支 = `source_branch`；**工作区干净**（无未提交改动、无未跟踪文件）；`release` / `project` scope 还要求**已推到远端**（本地 `source_branch` == 远端 `source_branch`）。任一条件不满足 ⇒ 请求被拒 / 预检失败并保存理由，为 owner 开一条 `application_issues`（提交/清理/推送后重提）；不猜。目录没有 `.git`（遗留/坏了）⇒ 评估以保存的理由失败，评审开一条 `application_issues`。
 - **平台暂存只读副本，不是评审 agent 自己拉**：portal 在宿主机把 application 目录 copy 到 `<userSpaceRoot>/<reviewerFde>/projects_ro/<evaluationId>/`（temp-dir + rename；realpath 检查拒绝 symlink/路径逃逸），排除清单：`node_modules`、`.git`、`dist`/`build`、`.venv`、缓存目录（文件系统支持时用 `cp --reflink=auto`）。因为要求工作区干净且（发版/project）已推，副本内容等于钉死 commit 内容——不再有未提交文件标注。仓库里已提交的密钥属于评审对象（不可信证据，不注入 reviewer 环境）。
-- **长驻 reviewer 容器，严格串行**：一个专用 reviewer 容器带稳定的 `projects_ro` 只读 bind 挂载（宿主机 `<userSpaceRoot>/<reviewerFde>/projects_ro` → 容器 `/run/erix/projects_ro` `:ro`；application-shelf §5.2）。因为整棵 `projects_ro` 在容器内可见，评估在该容器内**严格串行**：同一时刻只存在一个 `<evaluationId>` 子目录，评估进入终态即删除，崩溃遗留目录由 sweeper 清。**不用**每次评估的临时容器；同一容器并发评估被否决（会互相暴露子目录）。
+- **长驻 reviewer 容器，严格串行**：一个专用 reviewer 容器带稳定的 `projects_ro` 只读 bind 挂载（宿主机 `<userSpaceRoot>/<reviewerFde>/projects_ro` → 容器 `/run/erix/projects_ro` `:ro`；application-shelf §5.2）。因为整棵 `projects_ro` 在容器内可见，评估在该容器内**严格串行**：同一时刻只存在一个 `<evaluationId>` 子目录，评估进入终态即删除，崩溃遗留目录由 sweeper（portal 侧周期性清理循环：定时扫库/扫盘、幂等删除孤儿残留与过期状态）清。**不用**每次评估的临时容器；同一容器并发评估被否决（会互相暴露子目录）。
 - **可写工作区与 run cwd**：reviewer 有可写工作区 `~/review/<evaluationId>`（唯一 review-workspace 根；为它和 `projects_ro` 只读路径扩展 session/run-ticket cwd 白名单，避免为评审注册假 application）。文件 jail 的 root 就是该工作区；shell 在其中运行；暂存副本永不可写。证据/结果必须提交到平台（DB/artifacts），不能只留在工作区。因为容器长驻，每次评估后清理该次评估状态：暂存副本、`~/review/<evaluationId>` 以及该次评估的临时/home 暂存；每次评估用新 session（不复用跨评估 session）。
-- **清理**：评估进入终态（已提交或失败）后，平台删除 `<projects_ro>/<evaluationId>` 和评审工作区；崩溃遗留目录由 sweeper 清理；提交的结果/证据按保留策略留在平台存储。
+- **清理**：评估进入终态（已提交或失败）后，平台删除 `<projects_ro>/<evaluationId>` 和评审工作区；崩溃遗留目录由 sweeper（同一周期性清理循环）清理；提交的结果/证据按保留策略留在平台存储。
 - **隔离与密钥边界**：reviewer 容器不得挂载申请人 FDE 文件系统或平台/owner 密钥，只暴露本次评估暂存副本的只读目录。副本目录要用安全属主/权限创建，拒绝 symlink/路径逃逸。不注入申请人 `.env`/密钥；仓库里已提交的密钥属于评审对象，按不可信证据处理，不注入 reviewer 环境。
 
 ### 3.4 超时、存活检查与平台大总管 agent
 
-- **权威看门狗是确定性平台服务，不是 LLM**：portal 的 sweeper 循环（与现有 reconciler/reaper 同形，例如每 15–30s 一拍）负责评估 deadline 与存活检查；它不依赖大总管 agent 是否在线。
+- **权威看门狗（watchdog：portal 里定时跑的确定性检查器，不是 LLM）**：portal 的 sweeper 循环（定时周期扫描，与现有 reconciler/reaper 同形，例如每 15–30s 一拍）负责评估 deadline 与存活检查；它不依赖大总管 agent 是否在线。
 - 评估状态字段：`status`（`pending` | `queued` | `running` | `blocked` | `to_approval` | `error` | `timeout` | `cancelled`）、`run_id`、`attempts`、`deadline_at`、`started_at`、`submitted_at`、`last_progress_at`（可选）。`evaluation.submit` 与 sweeper 用行锁/CAS 安全竞争：超时后的迟到提交被拒并审计；成功提交幂等。
 - sweeper 检查：
   - 未提交且 `deadline_at` 已过 → 取消活跃 run（如有），置 `timeout`；按最大尝试次数重试，耗尽后回落人工审批；
   - run 已终态但没有 `evaluation.submit` → `error`（reason `no_submission`）（绝不自动通过）；
-  - 容器/agent 存活：`containers.last_heartbeat` 新鲜度（agentd 心跳，默认 15s；沿用现有漏心跳规则）与 `run_queue.lease_until`/租约 reaper（现有过期租约处理）→ agent 死 ⇒ 标 run failed、释放/重排、清理工作区；
-  - 评审 deadline 与现有 agentd worker watchdog（默认 300s 无 IPC）和 run 队列租约分开；长评审需要周期 IPC/shell liveness 和单独的 review timeout 配置。
+  - 容器/agent 存活：`containers.last_heartbeat` 新鲜度（agentd 心跳，默认 15s；沿用现有漏心跳规则）与 `run_queue.lease_until`/租约 reaper（周期回收过期 `run_queue` 租约的循环；现有过期租约处理）→ agent 死 ⇒ 标 run failed、释放/重排、清理工作区；
+  - 评审 deadline 与现有 agentd worker watchdog（定时存活检查：worker 无 IPC 超过 300s 就判失败）和 run 队列租约分开；长评审需要周期 IPC/shell liveness 和单独的 review timeout 配置。
 - **平台大总管 agent**：平台侧服务身份、无 FDE 容器（application-shelf §3.5/§3.6），消费任务/事件状态，读取评估、run 状态、session transcript/events、容器心跳和部分产物，督促容器 agent（append user turn/追加 run），验收提交/交付物是否存在且完整，要求修复，并通过创建/更新高级别 `platform_events` 升级未解决/停滞/不交作业的情况到管理员 inbox。它不替代确定性 watchdog、不能直接批准、不能绕过门禁、不能改仓库文件，且必须有上限（频率/超时/成本）。大总管不可用时，确定性 watchdog 仍会产生事件并升级给管理员。
 - **读取 agent session**：reviewer 的 session/transcript/run events 已经由 runner 通过现有 internal API 落 portal DB（`chat_sessions` / `messages` / `run_events` / transcript store），不是只在容器里。reviewer run 使用 `chat_sessions.subject_type='evaluation'`、`subject_id=<evaluationId>`（见 application-shelf §5.3）。平台/大总管可通过 DB 或只读内部工具（`evaluation.get`、`run.get`、`session.transcript.read`、`run_events.list`）读取，不需要 exec 进容器。容器死了仍保留已落盘的部分 transcript/events；未 flush 的在途输出可能丢失；宿主机 `projects_ro` 快照仍可用于排查。
 

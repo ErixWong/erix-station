@@ -158,7 +158,7 @@ Model/upstream failures happen **after** the `202` response: they surface as a `
 - Add two columns: `executor text NOT NULL DEFAULT 'container'` (`'container'` for existing runs, `'portal'` for agent API runs) and `tool_snapshot jsonb` (the per-run caller tool declaration, §4.4).
 - An agent API run inserts **no `run_queue` row** (nothing claims it: the portal executor runs it directly); `runs` has no `container_id` column.
 - Everything else (status, termination, rounds, usage, error, timestamps) reuses the existing columns; `runs_one_active_per_session` still applies.
-- Because the run has no `run_queue` row, the existing reapers and `terminateActiveRuns` (which `JOIN run_queue`) do **not** see it — §5.3 defines the portal-run recovery/termination path.
+- Because the run has no `run_queue` row, the existing reapers (the periodic loops that expire overdue leases and abandoned runs) and `terminateActiveRuns` (which `JOIN run_queue`) do **not** see it — §5.3 defines the portal-run recovery/termination path.
 
 ### 4.3 `agent_tool_calls`
 
@@ -271,7 +271,7 @@ The platform never executes caller tools and never holds caller credentials.
 ### 6.3 Timeouts, late results, cancellation
 
 - Per tool call timeout (default 60s, configurable). On timeout: the call becomes `timeout` (CAS), and the model receives a tool-error result ("tool timed out") so it can reroute — the run is **not** failed by a tool timeout.
-- While waiting, the run is alive (no liveness watchdog on this path; the per-run wall timeout still applies).
+- While waiting, the run is alive (no liveness watchdog — no timer-driven liveness check — on this path; the per-run wall timeout still applies).
 - A result arriving after timeout/cancel: `409 tool_call_expired`, audited, no state change.
 - Duplicate results for the same `call_id`: first write wins (CAS on `pending`); later ones get `409 tool_call_already_resolved`.
 - Cancel: all `pending` calls on the session become `cancelled`; the run aborts.

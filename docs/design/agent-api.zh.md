@@ -158,7 +158,7 @@ GET /api/agent/sessions/:id/messages?after_seq=0
 - 加两列：`executor text NOT NULL DEFAULT 'container'`（现有 run 为 `'container'`，agent API run 为 `'portal'`）与 `tool_snapshot jsonb`（每次 run 的调用方工具声明，§4.4）。
 - agent API run **不写 `run_queue` 行**（没有谁去 claim：portal 执行器直接跑）；`runs` 没有 `container_id` 列。
 - 其余列（status、termination、rounds、usage、error、时间戳）复用现有列；`runs_one_active_per_session` 照旧生效。
-- 因为没有 `run_queue` 行，现有的回收器和 `terminateActiveRuns`（都 `JOIN run_queue`）**看不到**它——portal run 的恢复/终止路径由 §5.3 定义。
+- 因为没有 `run_queue` 行，现有的 reaper（周期回收过期租约与无人管 run 的循环）和 `terminateActiveRuns`（都 `JOIN run_queue`）**看不到**它——portal run 的恢复/终止路径由 §5.3 定义。
 
 ### 4.3 `agent_tool_calls`
 
@@ -271,7 +271,7 @@ agent API 会话里模型能看到的只有：
 ### 6.3 超时、迟到结果、取消
 
 - 每个工具调用有超时（默认 60s，可配）。超时：该调用置 `timeout`（CAS），模型收到一个工具错误结果（「工具超时」）以便改道——run **不**因工具超时判失败。
-- 等待期间 run 存活（这条路径没有存活看门狗；按 run 的墙钟超时仍生效）。
+- 等待期间 run 存活（这条路径没有 watchdog——定时跑的存活检查器；按 run 的墙钟超时仍生效）。
 - 超时/取消之后才到的结果：`409 tool_call_expired`，审计，不改状态。
 - 同一 `call_id` 重复回传：先到先得（对 `pending` 的 CAS），后来的 `409 tool_call_already_resolved`。
 - 取消：该会话所有 `pending` 调用置 `cancelled`；run 中止。
