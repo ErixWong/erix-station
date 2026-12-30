@@ -39,6 +39,7 @@ import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transc
 import {
   messageRowWriteProblem, eventRowWriteProblem,
   insertMessageRow, selectMessageRows, insertEventRow, selectEventRows,
+  compareAppendSeq,
 } from './transcript-channels.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20 M1：常量下沉叶子模块（§9.7 算术契约注释就在那边）
 // issue #346 / #1347：引擎侧隐藏「起跑前就被取消」的用户输入——谓词只存在一份（在
@@ -2241,14 +2242,15 @@ function paginateLedgerRows(rows, { limit, cursor }) {
     if (found >= 0) {
       start = found + 1;
     } else {
-      const [curRound, curSeq] = needle.split(':');
-      const roundC = Number(curRound);
-      const seqC = Number(curSeq);
+      // 游标行已不在账本里（折叠收走 / 并发回滚）：**按合并后的顺序**找第一条 append_seq 严格大于
+      // 游标 seq 的行（append_seq 是全局写序，字符串/BigInt 比较，防 >2^53 精度折叠）。不再退回
+      // `(round, seq)` 的 keyset 比较——合并后的顺序不是 `(round, append_seq)` 单调（复审 finding 1）。
+      const [, curSeq] = needle.split(':');
       const after = rows.findIndex((row) => {
-        const round = Number(row?.round);
-        const seq = Number(row?.append_seq);
-        if (!Number.isFinite(round) || !Number.isFinite(seq)) return false;
-        return round > roundC || (round === roundC && seq > seqC);
+        const seq = row?.append_seq;
+        if (seq === undefined || seq === null || seq === '') return false;
+        const cmp = compareAppendSeq(seq, curSeq);
+        return cmp !== null && cmp > 0;
       });
       start = after < 0 ? rows.length : after;
     }
@@ -2294,7 +2296,26 @@ export async function getSessionTranscript(pool, { container, user, key, claimTo
   // 谓词、行→record 映射与跨通道合并**都不在这里重写**：整条读面就是 `transcript-store.js#readLedgerRows`
   // （含 #346 的取消谓词与迁移 0016 的 `append_seq` 定序）⇒ 两个读面从此同一本账。
   // events 通道**不进**这里：契约明写「event 行绝不污染其余通道」。
-  const ledger = await readLedgerRows(pool, key);
+  // 评审 #1350 复审新增 should-fix：轮通道与 messages 通道是两条 SELECT；直接打 pool 是两次 autocommit
+  // ⇒ 并发写会让这次读看到「混合快照」（轮行是旧的、消息行是新的）。拿一条连接、在同一个
+  // REPEATABLE READ 只读事务里读两条腿 ⇒ 单一快照；无 `connect()` 的假库/事务内 client 退回直接读
+  // （调用方本身已在事务里，或测试假库不需要快照语义）。
+  let ledger;
+  if (typeof pool?.connect === 'function') {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      ledger = await readLedgerRows(client, key);
+      await client.query('COMMIT');
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* best effort */ }
+      throw err;
+    } finally {
+      client.release?.();
+    }
+  } else {
+    ledger = await readLedgerRows(pool, key);
+  }
   const { page, nextCursor } = paginateLedgerRows(ledger, { limit: lim, cursor });
   // `append_seq` 是分页内部列（以**非可枚举**属性挂在行上），绝不进返回集（0.23 契约：宿主/引擎可见的
   // record 形状不变）；游标在剥号之前算完（`paginateLedgerRows` 里）。

@@ -595,12 +595,14 @@ test('#338：cursor 形态非法 → 400 validation_failed + details.field=curso
     const big = await fetch(`${s.base}/api/internal/transcript/${key}?cursor=${encodeURIComponent('2:9007199254740993')}${qs.replace('?', '&')}`, { headers: h });
     assert.equal(big.status, 200, 'append_seq 超 MAX_SAFE_INTEGER 也不得报错（bigint 走字符串）');
     assert.deepEqual(seqOf((await big.json()).records), [], '该断点之后没有行 ⇒ 空页 + next_cursor=null');
-    // 对照：同 round、断点略靠前（2:1）⇒ 该 round 的行还在（证明不是「round > 2」语义）。
-    const mid = await (await fetch(`${s.base}/api/internal/transcript/${key}?cursor=${encodeURIComponent('2:1')}${qs.replace('?', '&')}`, { headers: h })).json();
+    // 对照：游标行不在账本里时按**合并后顺序**取第一条 append_seq 严格大于游标 seq 的行
+    // （评审 #1350 复审：不再退回 `(round, seq)` keyset；本现场 round 1 行 seq 2..5、round 2 行 seq 6..7
+    // ⇒ 游标 `2:5` 的后继正好是 round 2 两行）。
+    const mid = await (await fetch(`${s.base}/api/internal/transcript/${key}?cursor=${encodeURIComponent('2:5')}${qs.replace('?', '&')}`, { headers: h })).json();
     assert.deepEqual(seqOf(mid.records), [
       [2, `${key}:msg:2:0`],
       [2, `${key}:engine:round:2`],
-    ], '同 round 的后继行按 append_seq 断点续读');
+    ], '游标行缺席时按合并顺序的 append_seq > 游标 seq 续读（BigInt 比较）');
   } finally {
     await s.close();
   }

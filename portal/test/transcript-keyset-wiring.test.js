@@ -45,6 +45,10 @@ test('#338 ①（#1350 finding 1 改口径）：`getSessionTranscript` 走共用
   assert.doesNotMatch(body, /UNION ALL|FROM transcript_messages|jsonb_strip_nulls|ORDER BY round ASC/,
     '端点里不得再开第二条通道 SQL 或第二份物化投影（递归剥 null 会碎 `message` 内嵌的 null）');
   assert.doesNotMatch(body, /AND round > \$2\b/, '旧谓词 `AND round > $2` 已退役（严格大于 ⇒ 丢同 round 后继行）');
+  // 评审 #1350 复审新增 should-fix：两条通道读必须在同一个只读快照里（两条 autocommit SELECT 会读到混合快照）。
+  assert.match(body, /BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY/,
+    'getSessionTranscript 必须在单一 REPEATABLE READ 只读事务里读轮通道与 messages 通道');
+  assert.match(body, /client\.release\?\.\(\)/, '连接必须归还（finally release）');
 });
 
 test('#338 ①：`next_cursor` 由 round 与 append_seq 两段拼成（游标 = 行身份），且 append_seq 不进返回集', () => {
@@ -55,11 +59,14 @@ test('#338 ①：`next_cursor` 由 round 与 append_seq 两段拼成（游标 = 
   // agentd 的翻页循环都不靠这个形状）。
   assert.match(cursorBody, /`\$\{round\}:\$\{String\(seq\)\}`/,
     '游标必须由 (round, append_seq) 两段拼成——只回 round 会让同 round 行被重读');
-  // 行定位 + 退回旧 keyset（游标行已不在账本里 ⇒ 第一个二元组严格大于它的行，都没有 ⇒ 空页）。
+  // 行定位 + 游标行缺席时按**合并后顺序**取第一条 append_seq 严格大于游标 seq 的行（BigInt 比较；
+  // 评审 #1350 复审：不再退回 `(round, seq)` keyset —— 合并顺序不是 (round, append_seq) 单调）。
   const pageBody = functionBody(readSrc('internal.js'), 'function paginateLedgerRows(rows,', 'internal.js');
   assert.match(pageBody, /ledgerRowCursor\(row\) === needle/, '游标命中行身份 ⇒ 从下一行接着切（不重行）');
-  assert.match(pageBody, /round > roundC \|\| \(round === roundC && seq > seqC\)/,
-    '游标行不在账本里时必须退回 `(round, append_seq)` 严格大于的旧 keyset 语义（不静默从头）');
+  assert.match(pageBody, /compareAppendSeq\(seq, curSeq\)/,
+    '游标行不在账本里时按合并顺序比较 append_seq（BigInt，防 >2^53 精度折叠；不静默从头）');
+  assert.doesNotMatch(pageBody, /round > roundC/,
+    '旧的 (round, append_seq) keyset 比较已退役（合并顺序不是该序单调）');
   // 终止性：只有「本页没取到行」才 null（取到行就给游标，允许一轮跳页）。
   assert.match(pageBody, /nextCursor: page\.length === 0 \? null : ledgerRowCursor\(last\)/,
     '空页才 null；非空页必须给游标');

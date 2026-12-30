@@ -10,7 +10,7 @@ import {
   messageRowWriteProblem, eventRowWriteProblem,
   insertMessageRow, insertEventRow, selectMessageRows,
   mergeChannelRows, materializeMessageChannelRow,
-  MESSAGE_ROW_COLUMNS, EVENT_ROW_COLUMNS, unknownTopLevelFields,
+  MESSAGE_ROW_COLUMNS, EVENT_ROW_COLUMNS, unknownTopLevelFields, compareAppendSeq,
 } from '../src/transcript-channels.js';
 import { createChannelTables, handleTranscriptChannelSql } from './fake-transcript-channels.js';
 
@@ -259,4 +259,31 @@ test('#1350 finding 5：负 `round`、缺 `kind` 当场被守卫拒（过去过�
   assert.equal(eventRowWriteProblem({ eventKey: 'e:1', kind: 'cancel', round: 0 }), null);
   assert.match(String(eventRowWriteProblem({ eventKey: 'e:1', kind: 'cancel', round: '3' })), /not a safe integer/u,
     '非整数的措辞与上游契约同式（契约格子按 `/not a safe integer/u` 匹配）');
+});
+
+// ── 复审（cp-2612310443）：保留列名 / 存储上界 / bigint 精度 ───────────────────────────
+test('#1350 复审：调用方自带保留顶层键 `extra` 当场拒（不静默丢字段造成假冲突）', () => {
+  assert.match(String(messageRowWriteProblem({ ...msgRow({}), extra: { x: 1 } })), /reserved top-level field `extra`/u);
+  assert.match(String(eventRowWriteProblem({ eventKey: 'e:extra', kind: 'cancel', extra: { x: 1 } })), /reserved top-level field `extra`/u);
+  assert.equal(messageRowWriteProblem(msgRow({})), null, '正常行不受影响');
+  assert.equal(eventRowWriteProblem({ eventKey: 'e:extra-ok', kind: 'cancel' }), null);
+});
+
+test('#1350 复审：round/seq 超过 PostgreSQL integer 上界当场拒（不让 INSERT 在事务里炸）', () => {
+  assert.match(String(messageRowWriteProblem(msgRow({ round: 2147483648 }))), /above the storage range/u);
+  assert.match(String(messageRowWriteProblem(msgRow({ seq: 2147483648 }))), /above the storage range/u);
+  assert.equal(messageRowWriteProblem(msgRow({ round: 2147483647 })), null, '上界本身合法（正向对照）');
+  assert.match(String(eventRowWriteProblem({ eventKey: 'e:big', kind: 'cancel', round: 2147483648 })), /above the storage range/u);
+});
+
+test('#1350 复审：append_seq 是 bigint 字符串时不被 Number() 折叠（>2^53 仍可区分）', () => {
+  const row = {
+    round: 1, seq: 0, role: 'assistant', origin: 'model',
+    message: { role: 'assistant', content: [] }, append_seq: '9007199254740993',
+  };
+  const m = materializeMessageChannelRow(row, KEY);
+  assert.equal(m.append_seq, '9007199254740993', 'append_seq 原样保留字符串（不 Number 化）');
+  assert.equal(compareAppendSeq('9007199254740993', '9007199254740992'), 1, '相邻大整数仍可区分（BigInt）');
+  assert.equal(compareAppendSeq('9007199254740992', '9007199254740992'), 0);
+  assert.equal(compareAppendSeq(10, 9), 1, 'number 形态照旧可比');
 });

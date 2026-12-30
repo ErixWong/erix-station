@@ -47,6 +47,9 @@ function describeValue(value) {
   return `${String(value)} (${type})`;
 }
 
+/** PostgreSQL `integer` 上界（迁移 0076 的 `round` / `seq` 列）；守卫先拒，别让 INSERT 在调用方事务里炸。 */
+const PG_INT_MAX = 2147483647;
+
 /**
  * messages 通道写侧守卫（移植自上游 `assertMessageRow`，issue #1270 §2.1/§12.1）。
  * @param {any} row 要落的那一行 `{round, seq, role, origin, message, extId?, ts?}`
@@ -59,6 +62,11 @@ export function messageRowWriteProblem(row) {
       + ' `{ round, seq, role, origin, message, extId?, ts }`.';
   }
   const at = `\`${String(row.round)}:${String(row.seq)}\``;
+  // 保留列名：`extra` 是本站存未知顶层字段的内部列（见 `unknownTopLevelFields`）。调用方自带同名键
+  // 会被落库/读回口径吞掉而指纹仍包含它 ⇒ 重放假冲突；直接在边界拒掉（评审 #1350 复审 finding 4）。
+  if (Object.hasOwn(row, 'extra')) {
+    return `the message row ${at} carries a reserved top-level field \`extra\` — omit it (unknown top-level fields are stored automatically).`;
+  }
   if (!Number.isSafeInteger(row.round)) {
     return `the message row ${at} carries a \`round\` that is not a safe integer`
       + ` — received ${describeValue(row.round)}.`;
@@ -69,8 +77,16 @@ export function messageRowWriteProblem(row) {
     return `the message row ${at} carries a \`round\` that is not a non-negative safe integer`
       + ` — received ${describeValue(row.round)}.`;
   }
+  if (row.round > PG_INT_MAX) {
+    return `the message row ${at} carries a \`round\` above the storage range (${PG_INT_MAX})`
+      + ` — received ${describeValue(row.round)}.`;
+  }
   if (!Number.isSafeInteger(row.seq) || row.seq < 0) {
     return `the message row ${at} carries a \`seq\` that is not a non-negative safe integer`
+      + ` — received ${describeValue(row.seq)}.`;
+  }
+  if (row.seq > PG_INT_MAX) {
+    return `the message row ${at} carries a \`seq\` above the storage range (${PG_INT_MAX})`
       + ` — received ${describeValue(row.seq)}.`;
   }
   if (!MESSAGE_ROLES.includes(row.role)) {
@@ -111,6 +127,9 @@ export function eventRowWriteProblem(event) {
       + ' The events channel (store v2 §2.3) takes'
       + ' `{ eventKey, kind, round?, payload?, invocationId?, ts }`.';
   }
+  if (Object.hasOwn(event, 'extra')) {
+    return `the event row carries a reserved top-level field \`extra\` — omit it (unknown top-level fields are stored automatically).`;
+  }
   const key = event.eventKey;
   if (!(typeof key === 'string' && key !== '')) {
     const kind = typeof event.kind === 'string' && event.kind !== '' ? ` (kind=${String(event.kind)})` : '';
@@ -131,6 +150,10 @@ export function eventRowWriteProblem(event) {
     }
     if (event.round < 0) {
       return `the event \`${String(key)}\` carries a \`round\` that is not a non-negative safe integer`
+        + ` — received ${describeValue(event.round)}.`;
+    }
+    if (event.round > PG_INT_MAX) {
+      return `the event \`${String(key)}\` carries a \`round\` above the storage range (${PG_INT_MAX})`
         + ` — received ${describeValue(event.round)}.`;
     }
   }
@@ -435,12 +458,31 @@ function hasToolResultBlock(message) {
   return blocks.some((block) => block?.type === 'tool_result');
 }
 
-/** 读 `append_seq`：PG 的 bigint 在 node-postgres 里是**字符串**，字符串也照收（上游 `readAppendSeq` 同口径）。 */
+/**
+ * 读 `append_seq`：PG 的 bigint 在 node-postgres 里是**字符串**（可能 > Number.MAX_SAFE_INTEGER）。
+ * 评审 #1350 复审 finding 1：**不许 Number() 化**——两个只差 1 的 >2^53 号会被折成同一个游标身份。
+ * 原样保留字符串（fake 给 number 也原样留），游标一律按字符串比较。
+ */
 function readAppendSeq(row) {
   const v = row?.append_seq;
-  if (v === undefined || v === null) return undefined;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : undefined;
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v === 'string') return v;
+  return Number.isFinite(v) ? v : undefined;
+}
+
+/** 两个 append_seq 值按大整数比较（字符串走 BigInt；非法值退回 Number 比较）。 */
+export function compareAppendSeq(left, right) {
+  const a = String(left);
+  const b = String(right);
+  if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+    const x = BigInt(a);
+    const y = BigInt(b);
+    return x === y ? 0 : (x > y ? 1 : -1);
+  }
+  const x = Number(left);
+  const y = Number(right);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return x === y ? 0 : (x > y ? 1 : -1);
 }
 
 /** 上游 `inferLegacyMessageOrigin`（#1285 gap 2）：通道行自带 `origin` 时走不到这里，只作兜底。 */
