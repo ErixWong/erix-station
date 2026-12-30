@@ -1287,7 +1287,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 - `chat_sessions.subject_type` / `subject_id` / `mode` —— **已落地**（`0075-chat-sessions-subject.sql` 可空 expand 列；约束/回填留给 application-shelf 切片 2 的 contract 段；`agent_api` session 将用 `subject_type='agent_api'`、`subject_id=api_tokens.id`、`origin='agent_api'`）。
 - ~~`api_tokens.kind` / `container_id` / `name` 可空 + 部分唯一索引~~ —— **已落地**（`0074`，见 §1.3）。
 - `git_light_snapshots.facts.repos[].head_sha`（计划中的白名单新增；`idea → project` 本地 HEAD 钉死来源，checklist-gate §3.3）。
-- `users.supervisor_id`、服务账号字段（`users.account_type`）、`application_*` 迁移列（application-shelf §13 切片 2）。
+- `users.supervisor_id`、服务账号字段（`users.account_type` = `human` | `service`，创建后不可改；有没有容器仍由 `containers` / `fde_name` 正交表达——application-shelf §3.5）、`application_*` 迁移列（application-shelf §13 切片 2）。
 ---
 
 ## 2. 状态机
