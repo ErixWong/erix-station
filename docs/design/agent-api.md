@@ -345,11 +345,11 @@ The platform never executes caller tools and never holds caller credentials.
 ## 10. Open questions
 
 - ~~No-container token owner path~~ — decided: no no-container human accounts in v1 (no scenario); the owner is a non-admin user (with or without a container), and a service account (`account_type='service'`) is the future no-container owner when service accounts land (application-shelf §3.5).
-- Whether to add a session list endpoint (`GET /api/agent/sessions`) in v1.
-- Whether the caller may choose the model (default: the owner's main model from the LLM binding).
-- Whether to expose `recall_ask` later (needs a fold-slot provider).
-- `Idempotency-Key`: v1 requires it on create/messages (recommended; the `idempotency_keys` ledger exists) or makes it optional.
-- Retention of `agent_tool_calls` rows and the exact result size cap (proposed: same 20 KiB clipping as MCP tool results).
+- ~~Session list endpoint (`GET /api/agent/sessions`) in v1~~ — decided: **not in v1** (create/continue use the known session id; no list endpoint).
+- ~~Caller-chosen model~~ — decided: **no in v1**; the model is fixed to the owner's main model from the LLM binding.
+- ~~Exposing `recall_ask`~~ — decided: **not exposed** (the locked tool surface stays caller tools + `recall_read`; `recall_ask` needs a fold-slot provider and is not part of v1).
+- ~~`Idempotency-Key` required vs optional~~ — decided: **required** on create/messages (the `idempotency_keys` ledger exists).
+- ~~Retention of `agent_tool_calls` rows and result size cap~~ — decided: results clipped at **20 KiB** (same as MCP tool results: head 12 KiB + tail 8 KiB); `agent_tool_calls` rows follow the existing session retention.
 - ~~Optional `expires_at` for `agent_api` tokens~~ — decided on #1324: no expiry in v1.
 - Consolidating `agent_tool_calls` with the existing `tool_calls` table later.
 - Metrics/observability surface (active runs, durations, tool wait times).
