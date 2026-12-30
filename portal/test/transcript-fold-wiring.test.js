@@ -83,7 +83,7 @@ test('#337 `fetchInputTextByMessageId` **不折**（点查单行 `:input:` 行�
   const body = functionBody(src, 'export async function fetchInputTextByMessageId(', 'session-text.js');
   assert.match(body, /:input:\$\{messageId\}/, '该函数必须仍是按 `<sessionId>:input:<messageId>` 点查单行');
   assert.doesNotMatch(body, FOLD_CALL, '单行点查不得折叠（它读的是 appendUserTurn 写的用户输入行）');
-  assert.doesNotMatch(src, /transcript-fold/, 'session-text 不得引用折叠模块（文本读取走 projectSessionMessages 的咽喉点）');
+  assert.doesNotMatch(src, /transcript-fold\.js/, 'session-text 不得引用旧正文折叠模块 transcript-fold.js（文本读取走 projectSessionMessages 的咽喉点）');
 });
 
 test('#337 引擎取上下文与 run 作用域 legacy 端点**不折**（`internal.js`）', () => {
@@ -91,7 +91,8 @@ test('#337 引擎取上下文与 run 作用域 legacy 端点**不折**（`intern
   for (const marker of ['getSessionTranscript', 'getTranscript', 'collectRoundText', 'recallTranscript']) {
     assert.ok(src.includes(marker), `internal.js 应仍包含「${marker}」（否则本条护栏空转）`);
   }
-  assert.doesNotMatch(src, /transcript-fold/, 'internal.js 不得引用折叠模块');
+  // 护栏本意：internal.js 不得做**正文折叠**（旧模块 `transcript-fold.js` / planFold）。#1347 切片 C 引入的是**折叠事实通道**模块 `transcript-folds.js`（复数，appendFold/loadFolds 端点），不是本护栏管的对象 ⇒ 正则收紧到精确模块名。
+  assert.doesNotMatch(src, /transcript-fold\.js/, 'internal.js 不得引用旧正文折叠模块 transcript-fold.js（读侧折叠只住 transcript-store.js 的 readLedgerRows）');
   assert.doesNotMatch(src, FOLD_CALL,
     '#351 后口径：引擎只调 foldLedgerMessages（只接 partOf），载体折叠归 store——那是 runner/lib/store.js 的活；'
     + '端点再折一遍是页内折（跨页轮会漏），legacy run 作用域端点更不该动');

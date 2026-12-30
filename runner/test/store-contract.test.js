@@ -56,6 +56,7 @@ function createFakeAgentdPeer() {
   // issue #1347 切片 A：两条必需通道。幂等/冲突/守卫复用站内共用件（判据从 `portal/src/transcript-channels.js`
   // 导），不在 runner 侧另抄一把尺——那正是 #501 的老病。
   const channels = createChannelStub();
+  const folds = new Map(); // runId -> 折叠行（12 列）；seq 由本 peer 分配（同 portal store 口径）
 
   const peer = {
     calls: [],
@@ -121,6 +122,28 @@ function createFakeAgentdPeer() {
           return { inserted: await channels.appendEvent(runId, jsonClone(args.record)) };
         case 'loadEvents':
           return { rows: await channels.loadEvents(runId) };
+        // issue #1347 切片 C：折叠事实独立通道两法。上游 0.44 契约套件不跑 folds（无 folds 组），
+        // 但 `makeStore()` 带着这两方法 ⇒ peer 必须接得住（否则 unknown method）。语义同 portal store：
+        // 同 foldId 幂等返回既有行；否则 seq = 最大 seq + 1；appendFold 返回**落账整行**（含分配 seq）。
+        case 'appendFold': {
+          const list = folds.get(runId) ?? [];
+          const row = structuredClone(args.record);
+          const fid = typeof row?.foldId === 'string' && row.foldId !== '' ? row.foldId : undefined;
+          if (fid !== undefined) {
+            const hit = list.find((r) => r.foldId === fid);
+            if (hit !== undefined) return structuredClone(hit); // 幂等：既有整行
+          }
+          const seq = list.reduce((m, r) => Math.max(m, Number(r.seq) || 0), 0) + 1;
+          const stored = { ...row, runId, seq }; // store 分配 seq（调用方给的 seq 不信）
+          list.push(stored);
+          folds.set(runId, list);
+          return structuredClone(stored); // 落账整行
+        }
+        case 'loadFolds': {
+          const list = [...(folds.get(runId) ?? [])]
+            .sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+          return { rows: structuredClone(list) };
+        }
         // ⚠ run-state 四条路由（markRunState / saveRunState / loadRunState / loadRunStateStatus）已随
         //   issue #1347 切片 B 删除（session 两列由迁移 `0077` DROP）⇒ 不在此实现，落 `default` 报 unknown。
         // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 两条路由已随 issue #640 删除（表也 DROP 了）。

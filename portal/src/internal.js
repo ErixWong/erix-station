@@ -41,6 +41,10 @@ import {
   insertMessageRow, selectMessageRows, insertEventRow, selectEventRows,
   compareAppendSeq,
 } from './transcript-channels.js';
+// issue #1347 切片 C（erix-agent 0.44）：折叠通道写读件（与进程内 store 同一份）。
+import {
+  foldRowWriteProblem, insertFoldRow, selectFoldRows,
+} from './transcript-folds.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20 M1：常量下沉叶子模块（§9.7 算术契约注释就在那边）
 // issue #346 / #1347：引擎侧隐藏「起跑前就被取消」的用户输入——谓词只存在一份（在
 // `transcript-store.js#readRoundRows` 里）。本端点是第二个读面，现在直接走**同一条合并读面**
@@ -2421,6 +2425,45 @@ export async function getSessionEvents(pool, { container, user, key, claimToken,
   await fetchWriterRun(pool, writerRunId, user.id, key);
   await assertClaimToken(pool, writerRunId, claimToken);
   const rows = await selectEventRows(pool, { key });
+  return { rows };
+}
+
+/**
+ * `PUT /api/internal/transcript/:key/folds`：写一条折叠行（erix-agent 0.44 折叠通道，可选能力）。
+ * 与 messages/events 不同：`seq` 由 store 分配 ⇒ **返回落账整行**（含分配 `seq`），不是 `{inserted}`
+ *（对齐上游 `appendFold`）。`seq` 分配要「读已存 folds + 读轮记录 foldedFacts 播种 + 幂等判据 + 落行」
+ * 全在**一个事务/锁内**（advisory_xact_lock 串行化同 key 并发）⇒ 本端点自管一条事务连接。
+ * 非法形状 ⇒ 400 `validation_failed`；轮记录读不动 ⇒ fail-closed 5xx（上层可重试，不扮 409）。
+ */
+export async function putSessionFold(pool, { container, user, key, claimToken, writerRunId, body }) {
+  await assertChannelWriteFencing(pool, { container, user, key, claimToken, writerRunId, body, field: 'fold row' });
+  const problem = foldRowWriteProblem(body);
+  if (problem) {
+    throw new InternalError(400, 'validation_failed', `appendFold: ${problem}`, {
+      details: { reason: problem },
+      en: `appendFold: ${problem}`,
+    });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const row = await insertFoldRow(client, { runId: writerRunId, key, fold: body });
+    await client.query('COMMIT');
+    return row; // 落账整行（12 列，含 store 分配的 seq）
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败，原错上招 */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** `GET /api/internal/transcript/:key/folds`：只回 folds 通道的行，按 `seq` 升序；空 = `{rows:[]}`，不 204。 */
+export async function getSessionFolds(pool, { container, user, key, claimToken, writerRunId }) {
+  await fetchSession(pool, key, user.id);
+  await fetchWriterRun(pool, writerRunId, user.id, key);
+  await assertClaimToken(pool, writerRunId, claimToken);
+  const rows = await selectFoldRows(pool, { key });
   return { rows };
 }
 

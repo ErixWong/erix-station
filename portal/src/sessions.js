@@ -28,6 +28,9 @@ import { deriveCoachState, effectiveIntervalMs, COACH_DEFAULT_INTERVAL_MS } from
 // issue #596 片 A：手工改名的 system 从 `platform_prompts` 取（每次现读、无缓存 ⇒ 保存后下一次改名就生效）。
 import { resolveEffectiveTitlePrompt } from './platform-prompts.js';
 import { appendUserInputTurn } from './transcript-store.js';
+// issue #1347 切片 C（erix-agent 0.44）：折叠事实停写轮记录后只在 `folds` 通道一份 ⇒ 展示面读回后
+// 把折叠行投影回轮记录的 `foldedFacts`（否则新账本的折叠横幅 summary 消失）。读侧投影与 store 层同一份。
+import { selectFoldRows, projectFoldFactsOntoRoundRecords } from './transcript-folds.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20：保险丝拒绝文案要报真值（与写入口同一个常量）
 import { allocSeq } from './seq.js';
 import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
@@ -671,6 +674,16 @@ export async function getSession(
       .map((row) => row?.run_id)
       .filter((runId) => typeof runId === 'string' && runId !== ''),
   );
+  // issue #1347 切片 C（erix-agent 0.44）：轮记录那份 `foldedFacts` 已停写 ⇒ 新账本的折叠事实只在 `folds`
+  // 通道一份。展示横幅（`collectTranscriptFacts` 读 `record.foldedFacts`）要先把它投影回切点那一轮，
+  // 否则新会话的折叠横幅 summary 消失。读不动通道 ⇒ 退回未投影（旧账本逐字不变，不因投影而报错）。
+  if (transcript.rows.length > 0) {
+    const foldRows = await selectFoldRows(pool, { key: sessionId }).catch(() => []);
+    if (foldRows.length > 0) {
+      const projected = projectFoldFactsOntoRoundRecords(transcript.rows.map((row) => row.record ?? {}), foldRows);
+      transcript.rows.forEach((row, i) => { row.record = projected[i]; });
+    }
+  }
   // #451：`transcript.rows` 只扫这一次——折叠事实与压缩层聚合同源（不另发 SQL）。
   const facts = collectTranscriptFacts(transcript.rows);
   const projection = projectSessionMessages({

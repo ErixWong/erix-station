@@ -10,6 +10,7 @@ import { createSessionTextHandler } from './fake-session-text.js';
 // issue #1347 切片 A：`transcript_messages` / `transcript_events` 两条通道的共用仿真（与
 // `portal/test/transcript-store.test.js` 的 fakeClient 共用一份，判据不两处抄）。
 import { createChannelTables, handleTranscriptChannelSql } from './fake-transcript-channels.js';
+import { createFoldTables, handleTranscriptFoldSql } from './fake-transcript-folds.js';
 
 export class FakeInternalPool {
   constructor(seed = {}) {
@@ -32,6 +33,8 @@ export class FakeInternalPool {
     //（`this._claim`）——真库是同一个序列（迁移 0016/0076），不共用就测不到「跨通道入档时序」。
     this.channelTables = seed.channelTables
       ?? createChannelTables({ nextSeq: () => ++this._claim, messages: seed.transcriptMessages ?? [], events: seed.transcriptEvents ?? [] });
+    // issue #1347 切片 C：折叠通道表（seq 由 store 分配；本 fake 只扮表与两把唯一键）。
+    this.foldTables = createFoldTables({ folds: seed.transcriptFolds ?? [] });
     // ⚠ 快照表相关的桩（`checkpoints` 数组 + 四条 SQL 分支）已随 issue #640 删除；
     //   表由迁移 `0041` DROP，四个 /checkpoint* 端点也不再路由 ⇒ 这里没有可留的语义。
     this.approvals = seed.approvals ?? [];
@@ -625,6 +628,11 @@ export class FakeInternalPool {
     // 命中即返回（两张通道表的读写面；合并已移到 JS 侧，这里不再需要轮腿回调）。
     const channelHit = handleTranscriptChannelSql(this.channelTables, sql, params);
     if (channelHit) return channelHit;
+    // issue #1347 切片 C：折叠通道（loadFolds SELECT / appendFold INSERT+advisory+seed 读轮记录）。
+    const foldHit = handleTranscriptFoldSql(this.foldTables, sql, params, {
+      readRoundRecords: ({ key }) => this.rounds.filter((x) => x.transcript_key === key),
+    });
+    if (foldHit) return foldHit;
 
     // ---- session transcript rounds（issue #81 P2：键 = transcript_key，唯一性 = (key, dedup_key)）----
     if (sql.includes('INSERT INTO transcript_rounds') && sql.includes('transcript_key')) {

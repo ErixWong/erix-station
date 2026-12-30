@@ -73,6 +73,9 @@ function wire({ recoveryRows = [], respond = {} } = {}) {
           rows.length = 0;
           return { data: { cleared } };
         }
+        // issue #1347 切片 C：agentd 路由已接 folds ⇒ 内层 HTTP 要答得上（否则 store 拿 {} ⇒ malformed）。
+        if (method === 'loadFolds') return { data: { rows: [] } };
+        if (method === 'appendFold') return { data: { runId: KEY, seq: 1, ...(opts.body ?? {}) } };
         return { data: {} };
       } },
     );
@@ -187,6 +190,7 @@ function fullWire() {
   const eventsSeen = new Set();
   const seen = new Map();
   const recoveryRows = [];    // transcript_recovery_rows（数组序 = append_seq）
+  const folds = [];           // transcript_folds（#1347 切片 C：seq 由本 peer 分配）
   const httpCalls = [];
   const request = async (method, args = {}) => handleStoreRequest(
     { runId: 'run-500', sessionId: KEY, claimToken: 'ct-500' }, method, args,
@@ -243,6 +247,15 @@ function fullWire() {
         const cleared = recoveryRows.length > 0;
         recoveryRows.length = 0;
         return { data: { cleared } };
+      }
+      // issue #1347 切片 C：折叠通道两法的内层 HTTP 应答（同 store 语义）。
+      if (method === 'loadFolds') return { data: { rows: structuredClone(folds) } };
+      if (method === 'appendFold') {
+        const f = structuredClone(opts.body ?? {});
+        const seq = folds.reduce((m, x) => Math.max(m, Number(x.seq) || 0), 0) + 1;
+        const stored = { ...f, runId: KEY, seq };
+        folds.push(stored);
+        return { data: stored };
       }
       return { data: {} };
     } },

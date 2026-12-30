@@ -65,6 +65,10 @@ export const OPTIONAL_CAPABILITY_METHODS = Object.freeze({
  */
 export const ENGINE_LOCAL_STORE_METHODS = Object.freeze([
   'appendRecoveryRow', 'listRecoveryRows', 'clearRecoveryRows',
+  // issue #1347 切片 C（erix-agent 0.44）：折叠事实**独立通道**两法。上游 0.44 的
+  // `OPTIONAL_CAPABILITIES` 只有 rawRows/fastPathProbes 两组，**没有 folds 组**（折叠只在有
+  // file-store 那层时才归为可选能力）⇒ 与恢复行同族：实现但在能力申报之外 ⇒ 算进申报面。
+  'appendFold', 'loadFolds',
 ]);
 
 /** 申报面推导出的「应当存在的方法集合」（判据 3 的一侧；逐项相等才算声明 = 实现）。 */

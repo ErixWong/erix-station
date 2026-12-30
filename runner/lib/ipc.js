@@ -144,6 +144,11 @@ export const STORE_METHODS = new Set([
   'loadMessages',
   'appendEvent',
   'loadEvents',
+  // issue #1347 切片 C（erix-agent 0.44）：折叠事实**独立通道**两法（上游 `appendFold`/`loadFolds`，
+  // `OPTIONAL_CAPABILITIES.foldsChannel` 可选能力）。本仓无 file-store 那层 ⇒ 归此白名单；
+  // 与 agentd 两个 case 同步加（判据②：白名单每一项都要有 agentd case；判据③：申报面 = 实现面）。
+  'appendFold',
+  'loadFolds',
   // legacy（0.8.0 recall 退役，非 0.9.0 契约方法）：
   'recall',
 ]);

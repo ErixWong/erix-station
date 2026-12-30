@@ -30,6 +30,8 @@
 //   loadMessages         → GET /transcript/:key/messages               （session，#1347；返回**数组**）
 //   appendEvent          → PUT /transcript/:key/events                （session，#1347；`{inserted}` → boolean）
 //   loadEvents           → GET /transcript/:key/events                 （session，#1347；返回**数组**）
+//   appendFold           → PUT /transcript/:key/folds                 （session，#1347 切片 C；**落账整行**（含分配 seq），非布尔）
+//   loadFolds            → GET /transcript/:key/folds                  （session，#1347 切片 C；`{rows}` 按 seq 升序）
 //   （旧 run 作用域 U5–U9 端点保留不动，供旧 runner/旧 agentd 兼容——本 adapter 自 P2 起只走 session 端点；
 //   旧 run 作用域的 /runstate 两条已随 #1347 切片 B 与 session 侧同批退役，落到统一 404。
 //   恢复行**没有** run 作用域旧端点可回退：那张新表只有一个键列，agentd 侧 sessionKey 缺失就是抛错。）
@@ -246,6 +248,30 @@ export function makeStore(key, { request, runId }) {
       const rows = res?.rows;
       if (!Array.isArray(rows)) {
         throw new Error(`malformed loadEvents response for ${String(r)}`
+          + ` (expected {rows:array}, got ${res === null ? 'null' : typeof rows})`);
+      }
+      return rows;
+    },
+    /**
+     * 可选折叠通道（issue #1347 切片 C，erix-agent 0.44）：写一条折叠行，`seq` 由 store 分配。
+     * 应答**必须是对象且 `seq` 为安全整数**（否则当场报 malformed）——返回**落账整行**（含分配 `seq`），
+     * 不是布尔（对齐上游 `appendFold`）。
+     */
+    async appendFold(r, fold) {
+      const res = await requestWithRetry('appendFold', { runId: r, record: fold });
+      if (res === null || typeof res !== 'object' || !Number.isSafeInteger(res.seq)) {
+        throw new Error(`malformed appendFold response for ${String(r)}`
+          + ` (expected fold row object with integer seq, got ${res === null ? 'null'
+            : (typeof res === 'object' ? `{seq:${res?.seq === null ? 'null' : typeof res?.seq}}` : typeof res)})`);
+      }
+      return res; // 落账整行（12 列，含 store 分配的 seq）
+    },
+    /** 读该 key 的全部折叠行（按 seq 升序）；同 `loadEvents` 的「非数组 ⇒ 抛」纪律。 */
+    async loadFolds(r) {
+      const res = await requestWithRetry('loadFolds', { runId: r });
+      const rows = res?.rows;
+      if (!Array.isArray(rows)) {
+        throw new Error(`malformed loadFolds response for ${String(r)}`
           + ` (expected {rows:array}, got ${res === null ? 'null' : typeof rows})`);
       }
       return rows;
