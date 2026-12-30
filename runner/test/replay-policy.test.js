@@ -109,10 +109,12 @@ function workerReplayPolicy() {
 /**
  * 内存 store。两种形态，差别**只有一处**：是否带账本恢复行三件套。
  *
- * · `recoveryRows: false` = **#500 之前的本站**（历史形态对照）：只有 `appendRound` / `load` /
- *   `saveRunState` / `loadRunState` / `markRunState` 这 5 个。
+ * · `recoveryRows: false` = **#500 之前的本站**（历史形态对照）：只有 `appendRound` / `load`。
  *   0.33.0 起引擎不再调快照方法 ⇒ **这里不再实现 `saveRunSnapshot` / `loadLatestRunSnapshot`**
- *   （实现了也没人调，留着只会让人以为恢复还靠快照）。主用例全部跑在这个形态上。
+ *   （实现了也没人调，留着只会让人以为恢复还靠快照）；run-state 三方法（`saveRunState` /
+ *   `loadRunState` / `markRunState`）也已随 **#1347 切片 B** 从夹具里拿掉（erix-agent 0.42 起引擎
+ *   不再调它们；若还有代码调它就当场 TypeError，而不是静默依赖一个没人实现的旧格）。
+ *   主用例全部跑在这个形态上。
  *
  * · `recoveryRows: true` = **现况（#500 已接）+ 反面对照**。三件套在 `runner/lib/store.js`
  *   里是真的（生产代码），这里给的是同一格的内存版。
@@ -141,9 +143,7 @@ function makeStore({ recoveryRows = false } = {}) {
       // `portal/src/transcript-channels.js#mergeChannelRows`，夹具里不另抄第二把尺。
       return mergeChannelRows([...(records.get(key) ?? [])], channels.messageChannelRows(key), key);
     },
-    async saveRunState() {},
-    async loadRunState() { return undefined; },
-    async markRunState() {},
+    // run-state 三方法（saveRunState/loadRunState/markRunState）已随 #1347 切片 B 退役，不在夹具里实现。
     // ── 仅夹具：账本恢复行通道（0.33.0 `src/store/recovery-rows.js`）──
     ...(recoveryRows ? {
       async appendRecoveryRow(key, record) { rows.push(record); },

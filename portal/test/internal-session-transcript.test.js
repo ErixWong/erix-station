@@ -292,68 +292,11 @@ test('session transcript：fencing——writer run 属主/租约校验、缺 run
 //   但 **0006 的字节不许改**（已应用的迁移，sha256 冻结）⇒ `migrations.test.js:49` 那条历史断言保留。
 //   退役形状本身（有效认证 ⇒ 404，不是 500/405）由 `portal/test/http-runstate.test.js` 的 #640 用例钉。
 
-test('session runstate：快照与终态 status 分离，status API 回退 legacy state', async () => {
-  const { pool, token, runId, sessionId } = seedClaimable();
-  const s = await startServer(pool);
-  try {
-    const ticket = await claimTicket(s, token);
-    const h = {
-      Authorization: `Bearer ${token}`,
-      'X-Claim-Token': ticket.claim_token,
-      'Content-Type': 'application/json',
-    };
-    const qs = `?run_id=${runId}`;
-
-    // 未落库 → 204
-    const empty = await fetch(`${s.base}/api/internal/transcript/${sessionId}/runstate${qs}`, { headers: h });
-    assert.equal(empty.status, 204);
-
-    // saveRunState（引擎形态）
-    const put = await fetch(`${s.base}/api/internal/transcript/${sessionId}/runstate${qs}`, {
-      method: 'PUT', headers: h, body: JSON.stringify({ run_state: { state: 'must-not-be-saved', stateVersion: 3, deterministic: { rounds: 2 } } }),
-    });
-    assert.equal(put.status, 200);
-
-    // markRunState 终态标记（引擎形态）
-    const mark = await fetch(`${s.base}/api/internal/transcript/${sessionId}/runstate${qs}`, {
-      method: 'PUT', headers: h, body: JSON.stringify({ state: 'succeeded' }),
-    });
-    assert.equal(mark.status, 200);
-
-    const got = await fetch(`${s.base}/api/internal/transcript/${sessionId}/runstate${qs}`, { headers: h });
-    assert.equal(got.status, 200);
-    const body = await got.json();
-    assert.equal(Object.hasOwn(body.run_state, 'state'), false);
-    assert.equal(body.run_state.stateVersion, 3);
-    assert.deepEqual(body.run_state.deterministic, { rounds: 2 });
-    assert.equal(body.run_state.runId, sessionId, 'blob runId = transcript key（引擎契约）');
-    const statusResponse = await fetch(`${s.base}/api/internal/transcript/${sessionId}/runstate/status${qs}`, { headers: h });
-    assert.equal(statusResponse.status, 200);
-    assert.equal((await statusResponse.json()).status.status, 'succeeded');
-    // 不动 runs 表（U2 仍是宿主终态唯一权威）
-    assert.equal(pool.runs[0].status, 'queued');
-
-    // session 快照与状态分别存储，runs 表仍不被写入。
-    assert.equal(pool.runs[0].run_state, undefined);
-    assert.equal(Object.hasOwn(pool.sessions[0].engine_run_state, 'state'), false);
-    assert.equal(pool.sessions[0].engine_run_state_status.status, 'succeeded');
-
-    // 无新 status 列值时兼容旧 JSONB 内嵌 state。
-    pool.sessions[0].engine_run_state_status = null;
-    pool.sessions[0].engine_run_state.state = 'legacy-succeeded';
-    const legacyStatus = await fetch(`${s.base}/api/internal/transcript/${sessionId}/runstate/status${qs}`, { headers: h });
-    assert.equal(legacyStatus.status, 200);
-    assert.equal((await legacyStatus.json()).status.status, 'legacy-succeeded');
-
-    // 新 status 列格式损坏要显式报错，不静默回退 legacy state。
-    pool.sessions[0].engine_run_state_status = { status: 7 };
-    const corruptStatus = await fetch(`${s.base}/api/internal/transcript/${sessionId}/runstate/status${qs}`, { headers: h });
-    assert.equal(corruptStatus.status, 500);
-    assert.equal((await corruptStatus.json()).error.code, 'run_state_status_corrupt');
-  } finally {
-    await s.close();
-  }
-});
+// ⚠ `/transcript/:key/runstate*` 三条端点（S 侧 run-state 快照与终态 status）已随 **issue #1347 切片 B**
+//   删除（erix-agent 0.42 起引擎不再读写 run-state；`chat_sessions.engine_run_state` /
+//   `engine_run_state_status` 两列由迁移 `0077` DROP）。原先钉在这里的「快照与 status 分离 / status API
+//   回退 legacy state / 损坏 status 显式 500」随函数一起消失，**退役形状**（有效认证 ⇒ 404 not_found）
+//   与 #640 一起由 `portal/test/http-runstate.test.js` 统一钉。
 
 test('session transcript：旧 run 作用域端点不受影响（向后兼容旧 runner）', async () => {
   const { pool, token, runId } = seedClaimable();

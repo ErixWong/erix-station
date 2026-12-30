@@ -1,8 +1,10 @@
-// agentd store_request 路由单测（issue #81 P2）：session 维度端点映射 + markRunState 双路拆分。
+// agentd store_request 路由单测（issue #81 P2）：session 维度端点映射。
 // 注入 request 桩捕获 (method, path, opts)，不断言 portal 行为（portal 侧有独立单测），
 // 只锁 agentd 的接线契约：store 方法走 /transcript/:key（?run_id= writer fencing）、
-// markRunState('running') 走 U2 真 runId、状态写入走 status 通道、键一致性自检、
-// 旧 portal（ctx.sessionId = null）回退 run 作用域旧端点。
+// 键一致性自检、旧 portal（ctx.sessionId = null）回退 run 作用域旧端点。
+// ⚠ 旧「markRunState 双路拆分」用例已随 **#1347 切片 B** 改写：那四个 store 方法（含 'running' 那一支）
+//   整条删除，agentd 只剩下方反向自证用例；run 生命周期的 U2 `PUT /runs/:id/state` 由 agentd 自己发，
+//   不经 store method（因此不在本文件的 switch 路由面里）。
 // 隔离约定：agentd 经 direct-run 守卫被 import（不启动主循环）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,7 +37,7 @@ function makeStub() {
   return { calls, request };
 }
 
-test('appendRound/load/run-state/snapshot 方法走 session 端点（键 + writer run_id 透传）', async () => {
+test('appendRound/load/loadRawRows 走 session 端点（键 + writer run_id 透传）', async () => {
   const { calls, request } = makeStub();
   const ctx = makeCtx();
 
@@ -49,20 +51,11 @@ test('appendRound/load/run-state/snapshot 方法走 session 端点（键 + write
   assert.equal(calls.at(-1).method, 'GET');
   assert.equal(calls.at(-1).p, '/transcript/sess-1?limit=10000&run_id=run-1');
 
-  await handleStoreRequest(ctx, 'saveRunState', { runId: 'sess-1', runState: { stateVersion: 1 } }, { request });
-  assert.equal(calls.at(-1).p, '/transcript/sess-1/runstate?run_id=run-1');
-  assert.deepEqual(calls.at(-1).opts.body, { run_state: { stateVersion: 1 } });
-
-  await handleStoreRequest(ctx, 'loadRunState', { runId: 'sess-1' }, { request });
-  assert.equal(calls.at(-1).p, '/transcript/sess-1/runstate?run_id=run-1');
-
   // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot`（session 端点 `/transcript/:key/checkpoint{,/latest}`）
-  //   已随 issue #640 整条删除 ⇒ 反向断言在末尾那条用例里（方法不存在 ⇒ 不发请求 + 报 unknown）。
+  //   已随 issue #640 整条删除；run-state 四面（`/transcript/:key/runstate*`）已随 #1347 切片 B 删除
+  //   ⇒ 反向断言在下面两条退役用例里（方法不存在 ⇒ 不发请求 + 报 unknown）。
 
-  await handleStoreRequest(ctx, 'loadRunStateStatus', { runId: 'sess-1' }, { request });
-  assert.equal(calls.at(-1).p, '/transcript/sess-1/runstate/status?run_id=run-1');
-
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 2);
 });
 
 test('快照两面已退役（#640）：saveRunSnapshot / loadLatestRunSnapshot 不得再被转发（0.33.0 引擎不再调）', async () => {
@@ -78,21 +71,25 @@ test('快照两面已退役（#640）：saveRunSnapshot / loadLatestRunSnapshot 
   assert.equal(calls.length, 0, '退役方法不得发出任何 HTTP 请求');
 });
 
-test("markRunState 双路拆分：'running' → U2 真 runId；终态标记 → session status 通道", async () => {
+test('run-state 四面已退役（#1347 切片 B）：markRunState/saveRunState/loadRunState/loadRunStateStatus 不得再被转发', async () => {
+  // 旧口径下这里断的是「双路拆分」（'running' → U2 真 runId，终态 → session status 通道）；
+  // erix-agent 0.42 起引擎不再发这四个 method ⇒ 拆分本身没了意义，现在钉的是「不得再现」。
   const { calls, request } = makeStub();
   const ctx = makeCtx();
-
-  await handleStoreRequest(ctx, 'markRunState', { runId: 'sess-1', state: 'running' }, { request });
-  assert.equal(calls.at(-1).method, 'PUT');
-  assert.equal(calls.at(-1).p, '/runs/run-1/state', "'running' 必须真 runId（runs 表生命周期）");
-  assert.deepEqual(calls.at(-1).opts.body, { state: 'running' });
-
-  await handleStoreRequest(ctx, 'markRunState', { runId: 'sess-1', state: 'succeeded' }, { request });
-  assert.equal(calls.at(-1).p, '/transcript/sess-1/runstate?run_id=run-1', '状态标记走 session status 通道');
-  assert.deepEqual(calls.at(-1).opts.body, { state: 'succeeded' });
-
-  await handleStoreRequest(ctx, 'markRunState', { runId: 'sess-1', state: 'unverified_error' }, { request });
-  assert.equal(calls.at(-1).p, '/transcript/sess-1/runstate?run_id=run-1');
+  for (const method of ['markRunState', 'saveRunState', 'loadRunState', 'loadRunStateStatus']) {
+    await assert.rejects(
+      () => handleStoreRequest(ctx, method, { runId: 'sess-1', state: 'succeeded', runState: {} }, { request }),
+      new RegExp(`unknown store method: ${method}`),
+      `${method} 必须当场报 unknown（旧 portal 404 不如 here fail fast）`,
+    );
+    // 旧 portal（无 session key，回退 run 作用域）同样不得再发出请求。
+    await assert.rejects(
+      () => handleStoreRequest(makeCtx({ sessionId: null }), method, { runId: 'run-1' }, { request }),
+      new RegExp(`unknown store method: ${method}`),
+      `${method} 的 run 作用域旧路也已退役`,
+    );
+  }
+  assert.equal(calls.length, 0, '退役方法不得发出任何 HTTP 请求（U2 /state 由 agentd 自己发，不经这里）');
 });
 
 test('键一致性自检：worker 传来的引擎 key ≠ RUN_START sessionId → 抛错（fencing 防串会话）', async () => {
@@ -103,11 +100,11 @@ test('键一致性自检：worker 传来的引擎 key ≠ RUN_START sessionId �
     /transcript key mismatch/,
   );
   await assert.rejects(
-    () => handleStoreRequest(ctx, 'saveRunState', { runId: 'run-1', runState: {} }, { request }),
+    () => handleStoreRequest(ctx, 'appendRound', { runId: 'run-1', record: { round: 0, dedupKey: 'd', messages: [] } }, { request }),
     /transcript key mismatch/,
   );
   await assert.rejects(
-    () => handleStoreRequest(ctx, 'loadRunStateStatus', { runId: 'run-1' }, { request }),
+    () => handleStoreRequest(ctx, 'loadRawRows', { runId: 'run-1' }, { request }),
     /transcript key mismatch/,
   );
   assert.equal(calls.length, 0, '自检失败不得发出任何请求');
@@ -123,11 +120,10 @@ test('旧 portal 回退（ctx.sessionId = null）：全部走 run 作用域旧�
   await handleStoreRequest(ctx, 'load', { runId: 'run-1' }, { request });
   assert.equal(calls.at(-1).p, '/runs/run-1/transcript?limit=10000');
 
-  await handleStoreRequest(ctx, 'markRunState', { runId: 'run-1', state: 'succeeded' }, { request });
-  assert.equal(calls.at(-1).p, '/runs/run-1/runstate');
-
-  await handleStoreRequest(ctx, 'loadRunStateStatus', { runId: 'run-1' }, { request });
-  assert.equal(calls.at(-1).p, '/runs/run-1/runstate/status');
+  await handleStoreRequest(ctx, 'recall', { runId: 'run-1', pattern: 'x' }, { request });
+  assert.equal(calls.at(-1).p, '/runs/run-1/transcript/recall?pattern=x');
+  // ⚠ 旧 run 作用域的 markRunState → `/runs/run-1/runstate`、loadRunStateStatus →
+  //   `/runs/run-1/runstate/status` 两条回退已随 #1347 切片 B 退役（见上面那条反向自证用例）。
 });
 
 // ---------------------------------------------------------------------------
@@ -424,9 +420,10 @@ test('#501 判据②：STORE_METHODS 每一项在 agentd 的 store switch 里都
     `IPC 白名单放行了却没有 agentd case：${missing.join(', ')} ⇒ 请求会落到 default 抛 `
     + 'unknown store method（引擎 resume 会调 loadRawRows 找 partOf 锚点 ⇒ 抛比缺席更糟）');
 
-  // 反向两面：退役方法不得回流；legacy 两侧都得在（今天 recall 白名单与路由都还留着）。
+  // 反向两面：退役方法不得回流（#640 快照两面 + #1347 切片 B run-state 四面）；legacy 两侧都得在
+  // （今天 recall 白名单与路由都还留着）。
   for (const retired of RETIRED_STORE_METHODS) {
-    assert.equal(caseSet.has(retired), false, `${retired} 已随 #640 退役，agentd 不得再留 case`);
+    assert.equal(caseSet.has(retired), false, `${retired} 已退役（#640 / #1347 切片 B），agentd 不得再留 case`);
   }
   assert.ok(caseSet.has('recall'), 'legacy recall 的路由还在（白名单也在，见 store-contract.test.js）');
   // 镜像空档：有 case 但白名单没放行 = 死路由（worker 发不出），同样得红。
@@ -446,6 +443,6 @@ test('#501 判据③：store 实际暴露的方法集合 = 契约申报的能力
     'store 方法面与申报面逐项相等：多报（申报了没实现 = 引擎按名探测后落空）与少报（实现了没申报 = '
     + '上游套件静默跳过，删实现无人知）都红');
   for (const retired of RETIRED_STORE_METHODS) {
-    assert.equal(store[retired], undefined, `${retired} 已随 #640 退役，adapter 不得再暴露`);
+    assert.equal(store[retired], undefined, `${retired} 已退役（#640 / #1347 切片 B），adapter 不得再暴露`);
   }
 });

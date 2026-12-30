@@ -573,7 +573,8 @@ function resolveRunCwd(run) {
 // transcript key = ctx.sessionId（引擎 store key，worker 以它调用 TranscriptStore 方法并自检）。
 // P2 起 transcript、快照、run-state/status 方法走新 session 端点 `/transcript/:key/...`；writer fencing = 真 runId 经
 // ?run_id= query 参数 + X-Claim-Token（portal 校验 writer run 属于该 session 且持有效租约）。
-// markRunState('running') 仍走 U2 真 runId（runs 表生命周期，sessionId 绝不进 U2）。
+// U2 真 runId 的 `PUT /runs/:id/state`（markRunning / 终态）保留（runs 表生命周期，sessionId 绝不进 U2）；
+// store 侧的 markRunState/saveRunState/loadRunState/loadRunStateStatus 已随 #1347 切片 B 删除。
 // 旧 portal（ctx.sessionId = null）→ 全部回退 run 作用域旧端点（向后兼容，语义 = main 现状）。
 
 /** session 键一致性自检：worker 传来的引擎 key 必须等于 RUN_START 下行的 sessionId。 */
@@ -1292,7 +1293,7 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
  *     **在而失败** = 承诺过而这次的「已清理」是假话 ⇒ 下一次续跑会把**上一代**的 `tool-executed`
  *     当本代证据 ⇒ 跳过本该发生的副作用。无限重试就是把这句假话撑下去。
  *   · **写**（`appendRecoveryRow`）：本站不特殊（仍走 `withRetry` 缺省无限），与其余账本写
- *     （`appendRound` / `saveRunState`）同口径 —— 引擎自己那一层
+ *     （`appendRound`；旧同名账本写 `saveRunState` 已随 #1347 切片 B 退役）同口径 —— 引擎自己那一层
  *     （`persistClassified` 的 `retryAttempts` + 退避）已给「写坏了的账本」定了终局 `phase: transcript`，
  *     本站不在中间加第二层重试预算（两层各重试一轮 = 排障时看不出是谁在等）。
  *
@@ -1443,78 +1444,14 @@ async function handleStoreRequest(ctx, method, args, deps = {}, writer = null) {
       );
       return r.data;
     }
-    case 'markRunState': {
-      // 双路语义（issue #81 P2，容易错）：
-      // 'running' → U2 /runs/:真runId/state（runs 表生命周期，sessionId 绝不进 U2）；
-      // 引擎状态（含终态）→ session run-state status 通道（键 = args.runId = sessionId）。
-      const state = args?.state ?? 'running';
-      if (state === 'running' || !sessionKey) {
-        const endpoint = state === 'running' ? 'state' : 'runstate';
-        const r = await withRetry(
-          () => request('PUT', `/runs/${runId}/${endpoint}`, { body: { state }, claimToken: w.claimToken }),
-          { what: `markRunState run=${runId} state=${state}` },
-        );
-        return r.data;
-      }
-      const key = assertSessionKey(w, args);
-      const r = await withRetry(
-        () => request('PUT', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { body: { state }, claimToken: w.claimToken }),
-        { what: `markRunState key=${key} state=${state}` },
-      );
-      return r.data;
-    }
-    case 'saveRunState': {
-      // run-state 快照与终态 status 分通道；快照方法属于可选的 TranscriptStore 分层能力。
-      const runState = args?.runState ?? {};
-      if (sessionKey) {
-        const key = assertSessionKey(w, args);
-        const r = await withRetry(
-          () => request('PUT', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { body: { run_state: runState }, claimToken: w.claimToken }),
-          { what: `saveRunState key=${key}` },
-        );
-        return r.data;
-      }
-      const r = await withRetry(
-        () => request('PUT', `/runs/${runId}/runstate`, { body: { run_state: runState }, claimToken: w.claimToken }),
-        { what: `saveRunState run=${runId}` },
-      );
-      return r.data;
-    }
-    case 'loadRunState': {
-      if (sessionKey) {
-        const key = assertSessionKey(w, args);
-        const r = await withRetry(
-          () => request('GET', `/transcript/${encodeURIComponent(key)}/runstate${writerQs}`, { claimToken: w.claimToken }),
-          { what: `loadRunState key=${key}` },
-        );
-        log('info', 'store loadRunState', { session_key: key, restored: r?.data?.run_state != null });
-        return r.data; // {run_state} 或 204 → null
-      }
-      const r = await withRetry(
-        () => request('GET', `/runs/${runId}/runstate`, { claimToken: w.claimToken }),
-        { what: `loadRunState run=${runId}` },
-      );
-      // F3（issue #43 评审）：loadRunState 仅引擎 resume 路径调用（attempt ≥ 2 的 re-claim）。
-      // 留痕 = 「恢复读」请求痕迹：wp3b-e2e 用它区分 attempt2 真的经 loadRunState 恢复
-      // （vs 只靠 attempt2 自己的 saveRunState 也能通过的假绿）。每 resume 仅 1 次，低量。
-      log('info', 'store loadRunState', { run_id: runId, restored: r?.data?.run_state != null });
-      return r.data; // {run_state} 或 204 → null
-    }
-    case 'loadRunStateStatus': {
-      if (sessionKey) {
-        const key = assertSessionKey(w, args);
-        const r = await withRetry(
-          () => request('GET', `/transcript/${encodeURIComponent(key)}/runstate/status${writerQs}`, { claimToken: w.claimToken }),
-          { what: `loadRunStateStatus key=${key}` },
-        );
-        return r.data; // {status:{status,...}}；无状态时 204 → null
-      }
-      const r = await withRetry(
-        () => request('GET', `/runs/${runId}/runstate/status`, { claimToken: w.claimToken }),
-        { what: `loadRunStateStatus run=${runId}` },
-      );
-      return r.data;
-    }
+    // ⚠ `markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四个 case（各两条转发：
+    //   session 与 run 作用域）已随 **issue #1347 切片 B** 删除：erix-agent 0.42 起引擎不再调它们
+    //   （上游 #1261 阶段 2-d 把 run-state 从契约面移出）⇒ IPC 白名单、portal 的 `/transcript/:key/runstate*`
+    //   与 `/runs/:runId/runstate*` 六个端点、`chat_sessions.engine_run_state` / `engine_run_state_status`
+    //   两列（迁移 `0077` DROP）同批退役。未知 method 会由下面的 `default` 抛 `unknown store method: …`
+    //   （引擎已不会发出这四个 method ⇒ 真抛出来就是回退，该红）。
+    //   **保留**：run 生命周期 U2 通道（`run_finished` → `PUT /runs/:id/state`、markRunning / 终态）——
+    //   那不是 store 快照，本文件自己发，不经 store method。
     // ⚠ `saveRunSnapshot` / `loadLatestRunSnapshot` 两个 case（各两条转发：session 与 run 作用域）已随
     //   issue #640 删除：erix-agent 0.33.0 起引擎不再调它们 ⇒ agentd 的转发、portal 的四个
     //   `/checkpoint*` 端点与快照表（迁移 `0041`）同批退役。未知 method 会由下面的
@@ -2816,7 +2753,8 @@ async function handleTicket(ticket) {
     }
   }
 
-  // 先 PUT running（§6.1：准备就绪后）。worker 内部 runToolLoop 也会 markRunState('running')，幂等。
+  // 先 PUT running（§6.1：准备就绪后）。erix-agent 0.42 起引擎不再发 `markRunState('running')`
+  // （#1347 切片 B 删了那四个 store 方法）⇒ 本行是本 run 唯一的 running 上报点。
   try {
     await internalRequest('PUT', `/runs/${runId}/state`, { body: { state: 'running' }, claimToken: ctx.claimToken });
   } catch (err) {

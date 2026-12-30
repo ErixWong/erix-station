@@ -32,14 +32,13 @@ import { createChannelStub } from '../../portal/test/fake-transcript-channels.js
 
 /**
  * 交给上游套件的**契约视图**（issue #1347 切片 A / erix-agent 0.44）：run-state 四方法已从契约面移出
- * 并被上游正向钉住「不得再现」⇒ 视图里必须看不到。本站实现本切片不删，只喂给上游时剔掉；
- * 剔除名单直接读 `store-contract-surface.js` 的 `LEGACY_STORE_METHODS`（`recall` 除外，它仍是本站代理）。
+ * 并被上游正向钉住「不得再现」。切片 B 已把实现整条删除 ⇒ 本视图只需防御性地剔掉退役名单
+ * （`RETIRED_STORE_METHODS`，含快照两面与 run-state 四面）：名字真的不在时 delete 是无操作，
+ * 一旦有人加回来，下面的反向自证用例会红而不是静默多一个方法。`recall` 仍作本站 legacy 代理保留。
  */
 function contractContractView(store) {
   const view = { ...store };
-  for (const method of LEGACY_STORE_METHODS) {
-    if (method !== 'recall') delete view[method];
-  }
+  for (const method of RETIRED_STORE_METHODS) delete view[method];
   return view;
 }
 
@@ -50,8 +49,9 @@ const jsonClone = (value) => (value === undefined ? undefined : JSON.parse(JSON.
 
 function createFakeAgentdPeer() {
   const transcripts = new Map(); // runId -> round records[]
-  const runStates = new Map();   // runId -> object
-  const runStateStatuses = new Map(); // runId -> {status}
+  // ⚠ run-state 两面（快照 + 独立 status）已随 **issue #1347 切片 B** 退役 ⇒ 本 peer **不实现**
+  //   `markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus`：任何代码或上游套件
+  //   重新调这四个名字，就会得到下面 `default` 的 `unknown method` ⇒ 当场红（末尾有反向自证）。
   const recoveryRows = new Map(); // runId -> 恢复行 [{dedupKey, record}]（数组序 = append_seq）
   // issue #1347 切片 A：两条必需通道。幂等/冲突/守卫复用站内共用件（判据从 `portal/src/transcript-channels.js`
   // 导），不在 runner 侧另抄一把尺——那正是 #501 的老病。
@@ -121,24 +121,8 @@ function createFakeAgentdPeer() {
           return { inserted: await channels.appendEvent(runId, jsonClone(args.record)) };
         case 'loadEvents':
           return { rows: await channels.loadEvents(runId) };
-        case 'markRunState': {
-          runStateStatuses.set(runId, { status: args.state, runId });
-          return { ok: true };
-        }
-        case 'saveRunState': {
-          runStates.set(runId, { ...(runStates.get(runId) ?? {}), ...structuredClone(args.runState), runId });
-          return { ok: true };
-        }
-        case 'loadRunState': {
-          const state = runStates.get(runId);
-          return state === undefined ? null : { run_state: structuredClone(state) };
-        }
-        case 'loadRunStateStatus': {
-          const status = runStateStatuses.get(runId);
-          if (status) return { status: structuredClone(status) };
-          const legacy = runStates.get(runId)?.state;
-          return typeof legacy === 'string' ? { status: { status: legacy } } : null;
-        }
+        // ⚠ run-state 四条路由（markRunState / saveRunState / loadRunState / loadRunStateStatus）已随
+        //   issue #1347 切片 B 删除（session 两列由迁移 `0077` DROP）⇒ 不在此实现，落 `default` 报 unknown。
         // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 两条路由已随 issue #640 删除（表也 DROP 了）。
         // 本 peer **不实现它们**：任何代码或上游套件重新调这两个名字，就会得到下面 `default` 的
         // `unknown method` ⇒ 当场红，而不是静默「看起来能用」（末尾有显式反向自证）。
@@ -196,7 +180,7 @@ function createFakeAgentdPeer() {
   return peer;
 }
 
-test('STORE_METHODS：必需/可选契约与 status 读接口在 IPC 白名单内；recall 为 legacy 兼容项；快照两面已退役', async () => {
+test('STORE_METHODS：必需/可选契约在 IPC 白名单内；recall 为 legacy 兼容项；快照两面与 run-state 四面已退役', async () => {
   const upstreamContract = UPSTREAM_CONTRACT_METHODS;
   for (const m of upstreamContract) {
     assert.ok(STORE_METHODS.has(m), `STORE_METHODS 缺 ${m}`);
@@ -209,25 +193,30 @@ test('STORE_METHODS：必需/可选契约与 status 读接口在 IPC 白名单�
   }
   assert.equal(typeof store.saveCheckpoint, 'undefined', '旧快照方法名不得暴露给引擎');
   assert.equal(typeof store.loadLatestCheckpoint, 'undefined', '旧快照方法名不得暴露给引擎');
-  // **反向自证（issue #640）**：快照本体也已退役——不是「换了个名字」，而是整条竖切（IPC 白名单 /
-  // agentd 路由 / portal 端点 / 快照表）都没了。名字一旦回来（引擎回退或有人
+  // **反向自证（issue #640 与 #1347 切片 B）**：快照本体与 run-state 四方法都已退役——不是「换了个名字」，
+  // 而是整条竖切（IPC 白名单 / agentd 路由 / portal 端点 / 存储列）都没了。名字一旦回来（引擎回退或有人
   // 「顺手补上」），本用例会红，而不是默默多一个没人调的方法。
   for (const retired of RETIRED_STORE_METHODS) {
-    assert.equal(typeof store[retired], 'undefined', `快照方法 ${retired} 已随 #640 退役，不得再现`);
+    assert.equal(typeof store[retired], 'undefined', `${retired} 已退役（#640 / #1347 切片 B），不得再现`);
     assert.equal(STORE_METHODS.has(retired), false, `IPC 白名单不得再包 ${retired}`);
   }
   // recall：legacy（0.8.0 退役），保留但标注为非契约方法。
   assert.ok(STORE_METHODS.has('recall'), 'recall 保留（legacy 只读兼容）');
-  assert.ok(!upstreamContract.includes('recall'), 'recall 不属于 0.14.0 TranscriptStore 能力');
+  assert.ok(!upstreamContract.includes('recall'), 'recall 不属于 0.44 TranscriptStore 能力');
+  // legacy 清单本身也是闸的一部分：切片 B 后只剩 recall，run-state 四面已迁到退役面。
+  assert.deepEqual([...LEGACY_STORE_METHODS], ['recall'],
+    'legacy 面只应剩 recall（run-state 四面已进 RETIRED_STORE_METHODS）');
+  // run-state 四面也不能再出现在上游契约视图里（上游 #1261 正向钉住）：上面
+  // `RETIRED_STORE_METHODS` 逐项 `typeof === 'undefined'` 已覆盖（实现已删，无需再剔）。
 });
 
 // 上游契约套件（transcriptStoreContract 会注册多个 node:test 用例）。
 // 第三个参数是**诚实申报**（erix-agent 0.30.0 上游 #739 把「可选」做实，#499 升级片把本站的申报补齐；
 // 名单自 #501 起住在 `./store-contract-surface.js` 的 `DECLARED_OPTIONAL_CAPABILITIES`，
 // 与 `agentd-store-route.test.js` 的 #501 判据 3 共用一份 ⇒ 只改一边必红）：
-//   · `runState`（`saveRunState` + `loadRunState` + `markRunState`）、`runStateStatus`（`loadRunStateStatus`）
-//     ——本站这两组**真实现**（`runner/lib/store.js` + peer 桩后的 portal internal 端点），所以申报出来：
-//     实现被删时套件当场红，而不是被成对守卫当「宿主本来就没选这个能力」静默跳过；
+//   · `runState`（`saveRunState` + `loadRunState` + `markRunState`）与 `runStateStatus`（`loadRunStateStatus`）
+//     两组已随 **erix-agent 0.42/0.44 + 上游 #1261** 从上游名单消失，本站实现也已随 **#1347 切片 B** 删除
+//     ⇒ 不再申报（继续申报会被判「申报了未知能力」）；
 //   · `rawRows`（`loadRawRows`）**本站已有**（#501：portal `createSessionTranscriptStore` 与
 //     `runner/lib/store.js` 都补了这根探针，且与 `load()` 共用**同一条读路径** ⇒ `foldMessageRows(loadRawRows(id))`
 //     逐字等于 `load(id)`）⇒ **整组报出来**（报半组会被「声明了却没整组实现」当场判红）；
@@ -240,6 +229,10 @@ test('STORE_METHODS：必需/可选契约与 status 读接口在 IPC 白名单�
 //   方法本体连同 IPC 白名单 / agentd 路由 / portal 端点 / 快照表一起留给了另单——
 //   **那个另单已落地：issue #640 把整条竖切删干净了**（表由迁移 `0041` DROP）。
 //   ⇒ 本文件的 peer 桩不再实现快照方法，上面的反向自证钉住「不得再加回来」。
+// ⚠ **erix-agent 0.42/0.44（上游 #1261 阶段 2-d，本站 #1347）：`runState` / `runStateStatus` 两组也从上游
+//   名单里删除**，且上游正向钉住「契约面上不得再出现这四个方法」。与快照不同的是：本站当时还留着实现
+//   （切片 A 只改契约面），**#1347 切片 B** 把整条竖切（adapter 方法 / IPC 白名单 / agentd case / portal
+//   `/runstate*` 端点 / `chat_sessions` 两列，迁移 `0077` DROP）删到与快照同一口径。
 transcriptStoreContract('station-ipc-store', async () => {
   const peer = createFakeAgentdPeer();
   return contractContractView(makeStore('contract-run', { request: (method, args) => peer.handle(method, args) }));
@@ -270,18 +263,15 @@ test('station-ipc-store：agentd 写入失败向上抛（IPC error 透传，fail
   assert.equal(calls, 2);
 });
 
-test('run-state status reader：读 status?.status、legacy fallback、malformed response 抛错', async () => {
-  const statusPeer = {
-    async handle(method) {
-      if (method === 'loadRunStateStatus') return { status: { status: 'succeeded' } };
-      throw new Error(`unexpected method ${method}`);
-    },
-  };
-  const store = makeStore('run-status', { request: (method, args) => statusPeer.handle(method, args) });
-  assert.equal(await store.loadRunStateStatus('run-status'), 'succeeded');
-
-  const malformedStore = makeStore('run-status', {
-    request: async () => ({ status: { status: 7 } }),
-  });
-  await assert.rejects(() => malformedStore.loadRunStateStatus('run-status'), /malformed run-state status/);
+test('run-state 四面已退役（#1347 切片 B）：adapter 不暴露、peer 调到就报 unknown', async () => {
+  const peer = createFakeAgentdPeer();
+  const store = makeStore('run-status', { request: (method, args) => peer.handle(method, args) });
+  for (const method of ['markRunState', 'saveRunState', 'loadRunState', 'loadRunStateStatus']) {
+    assert.equal(typeof store[method], 'undefined', `adapter 不得再暴露 ${method}`);
+    await assert.rejects(
+      () => peer.handle(method, { runId: 'run-status' }),
+      new RegExp(`unknown method: ${method}`),
+      `${method} 已在 peer（= portal internal 端点位置）退役 ⇒ 发出就红`,
+    );
+  }
 });

@@ -34,9 +34,8 @@ function makeLedgerStore(ledger) {
     async appendRound(r, record) { rows.push(record); return { inserted: true }; },
     // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
     ...createChannelStub(),
-    async loadRunState() { return null; },
-    async saveRunState() { return {}; },
-    async markRunState() { return {}; },
+    // run-state 三方法（loadRunState/saveRunState/markRunState）已随 #1347 切片 B 退役：引擎不再调，
+    // 夹具也不实现（有人重新调它就当场 TypeError，而不是静默走旧快照通道）。
     async loadFolds() { return []; },
     async appendFold() { return {}; },
     async listRecoveryRows() { return []; },

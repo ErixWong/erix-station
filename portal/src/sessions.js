@@ -1394,8 +1394,10 @@ export async function postMessage(pool, {
     //   拍板：**写进 run 行**（本行），再让 claim 把它随 ticket 下行，agentd 以 per-run
     //   `ERIX_MAX_ROUNDS` 起 worker——worker 已经读这个 env，一行不用改，语义与容器默认同一口径。
     //   存在 `runs.run_state` 的 **`host_max_rounds`** 键上而不是新增列：加列要动迁移（#626/#627
-    //   硬要求：不动迁移，代价是 19 处 head 断言）。`run_state` 本列由引擎 `saveRunState` 服务端
-    //   `||` 合并写，它的键集里没有 `host_max_rounds` ⇒ 宿主的键不会被引擎覆盖（引擎也不读它）。
+    //   硬要求：不动迁移，代价是 19 处 head 断言）。引擎的 run-state 快照通道已于 0.42 退役
+    //   （本站 #1347 切片 B 删 `saveRunState`/`loadRunState`/`markRunState`/`loadRunStateStatus`）
+    //   ⇒ `runs.run_state` 现只承载宿主旋钮（`host_max_rounds` / `host_review_only` / `host_coach`），
+    //   没有引擎写者会覆盖宿主的键。
     const mr = Number(maxRounds);
     const safeMaxRounds = Number.isInteger(mr) && mr >= 1 && mr <= 100 ? mr : null;
     // 区间与 `shared/macro-kinds.js` KIND_SCHEMA['scheduled-task'].maxRounds（min 1 / max 100）同口径；
@@ -1502,9 +1504,9 @@ export async function postMessage(pool, {
  * ⚠ 竞态（不得吞）：run 在第 1 步之前刚被领走并写了 `running` ⇒ queued 分支 0 行，第 2 步接住它。
  *
  * ⚠ 已领走但尚未写 `running`（#277-A2 的守卫，见第 1 步 SQL）：**不能**直接终态，理由三条——
- *   ① 落到 `cancelling` 后，worker 那次**正常**的 `markRunState('running')` 由 internal.js setRunState
- *      的 issue #220 ack 分支接住（无副作用 2xx，不会炸成 `persistence_failed`，也**不会**把状态改回
- *      `running`）；
+ *   ① 落到 `cancelling` 后，worker 那次**正常**的 `running` 信号（U2 `/state`，不是已退役的引擎
+ *      store 方法 `markRunState`）由 internal.js setRunState 的 issue #220 ack 分支接住（无副作用
+ *      2xx，不会炸成 `persistence_failed`，也**不会**把状态改回 `running`）；
  *   ② 心跳 `stop_run_ids` 的谓词要求 `status='cancelling'` 且 run 在 worker 上报列表里
  *      （internal.js heartbeat）⇒ 中止信号能送到**活着的** worker；
  *   ③ worker abort 后经 U2 报终态（`cancelling → finished|failed` 合法，且我们**没清**租约 ⇒
@@ -1560,7 +1562,7 @@ async function stopSessionOnce(pool, { userId, sessionId, notify }) {
     // 的 `queued → finished|failed` 边（portal.md §9.6）。
     // #277-A2 守卫：`status='queued'` **不足以**判定「从未开始」——认领只写 `run_queue`
     // （`status='claimed'` + `claim_token` + `owner_container_id` + `lease_until`，见 schema.sql §8），
-    // `runs.status` 要等 worker 的 markRunState 才变 `running`，所以「已领走、还没来得及写 running」的
+    // `runs.status` 要等 worker 上报 U2 `/state`（`running`）才变 `running`，所以「已领走、还没来得及写 running」的
     // run 这里仍是 `queued`。把它直接终态会 ①写下说谎的 detail='cancelled_before_start'（它其实已开始）、
     // ②清掉租约 ⇒ worker 随后写终态被 fencing 拒（lease_lost）⇒ **那一次 attempt 的 usage 丢掉**。
     // 故用租约事实（已领走 = `q.status='claimed'` 且 `lease_until > now()`）把它排除，让它落到第 2 步

@@ -5516,7 +5516,7 @@ data: {"seq":null,"ts":"2026-09-12T09:00:02.130Z","session_id":"s_3kd9","run_id"
 | 17 | `queue_update` | **portal 合成（issue #370）**：入队 / 整队取回 / 终态出队（含被闸门挡下）三处推 |`steering: [{id, content}]`、`follow_up: [{id, content}]`（**恒为全量快照，不是增量**）、`blocked: string \| null`（暂停投递原因。**会出现在帧上的值域恰好三个**：`not_deliverable_at_terminal`（#805 起也发：用户必须看得见「这句为什么没发」）/ `container_not_running` / `deliver_failed`；界面按它出本地化文案，**服务端只发码不发话**，#294。**另两条不上的路径故意不发**（见本节尾注：认领 CAS 被别处终态抢先 ⇒ 内部返回 `claimed_by_other` 但不推帧；会话已归档或没了 ⇒ `drainAfterRunTerminal` 直接 `return null`，连码都没有，所以**不存在** `session_gone` / `session_archived` 这类上屏的码））、`delivered_run_id: string \| null`（**本帧存在的原因是一条队列输入被投出去了** ⇒ 这个 run 刚被建起来；前端只有在「本机没有活跃 run」时接管它，见下）、`delivered: object \| null`（**恒在场**：这一帧存在的原因若是「刚投出去一条」⇒ 它就是那句话当场变成的那条普通 user 消息（`postMessage` 的 user 消息回显体，含 `id` / `role:'user'` / `content` / `seq` / `run_id` 等）；非投递帧（入队 / 取回 / 失败）为 `null`。前端据此当场把它画成实时 user 气泡——队列是**状态**、投递后的那句话是**历史**，所以展示落点在**对话流**而非队列条（issue #799））。**信封 `seq` 与 `run_id` 均为 `null`**：它不是历史事件而是**状态**，真相在 `queued_inputs`，可由会话详情全量重建 ⇒ **不落 `run_events`、不进历史白名单、不参与回放**（同第 16 类之外的 `session_updated` 那一支）。 |
 | 18 | `compaction_strategy_fallback` | **引擎 `onEvent`**（additive `LoopEvent`，erix-agent 0.25.0 上游 #464-A；发射点 `orchestrator.js:3193`） | `round: number`、`detail: string`（首句是**固定原文**，宿主可直接断言）、`runId`（= 引擎 store key = transcriptKey = sessionId，**不是** station run id，#81 老坑）。语义：**你配在 `context.strategy` 上的折叠策略没生效，实跑的是引擎库层默认的 `sliding-window`**（整轮丢头、不摘要）。条件：仅当 `context.strategy` **未配置**时发，每 run 恰好一条 ⇒ 本站恒配 `fold-llm`（#438 切片 B 起），**这条一响就意味着本站的配置没送到引擎**（#392 那个回归的机读信号）。界面：中性分隔行（`stream.event.strategyFallback`）；runner 另落一条 `warn` LOG（`runner/lib/engine-notices.js`）。 |
 | 19 | `model_metadata_missing` | **引擎 `onEvent`**（erix-agent 0.18.0 上游 #182；发射点 `orchestrator.js:1040`） | `runId`（同上口径）、`detail: string`。**注意：本事件没有 `round`**（引擎不给，文案也不许编）。语义：模型上下文元数据取不到 ⇒ **本 run 的压缩闸门与聚合输出预算整条关闭**。本站 #309/#316 的行为级测早拿它当判据（「压缩关掉必须是可观测的」），但今天只有测试看得见——#421 之后实时 / 刷新 / LOG 三条路都看得到。界面：中性分隔行（`stream.event.metadataMissing`）。 |
-| 20 | `persistence_capability_degraded` | **引擎 `onEvent`**（erix-agent 0.20.0 上游 #173 PR-B；发射点 `orchestrator.js:1011`） | `runId`、`method: string`（缺的那个 store 能力名）、`detail: string`。语义：宿主 store 没实现某个持久化能力 ⇒ **那一步整个 run 跳过（中途崩溃不可恢复）**，每 run 每个方法最多一条。本站**曾经**实现 `saveRunSnapshot`（旧名 `saveCheckpoint`/`appendCheckpoint` 只是引擎兼容别名），**2026-11-17 起已随 run snapshot 退役删除（issue #640）**：erix-agent 0.33.0 不再调用它（上游 `host-upgrade-guide-0.33.0.md` §2.2 已把它从能力面摘掉）⇒ 这个码对本仓**已不可能再因它而响**；一响就说明是别的 store 能力缺失（如 `saveRunState` / `appendRound`）。界面：中性分隔行（`stream.event.capabilityDegraded`）。 |
+| 20 | `persistence_capability_degraded` | **引擎 `onEvent`**（erix-agent 0.20.0 上游 #173 PR-B；发射点 `orchestrator.js:1011`） | `runId`、`method: string`（缺的那个 store 能力名）、`detail: string`。语义：宿主 store 没实现某个持久化能力 ⇒ **那一步整个 run 跳过（中途崩溃不可恢复）**，每 run 每个方法最多一条。本站**曾经**实现 `saveRunSnapshot`（旧名 `saveCheckpoint`/`appendCheckpoint` 只是引擎兼容别名），**2026-11-17 起已随 run snapshot 退役删除（issue #640）**：erix-agent 0.33.0 不再调用它（上游 `host-upgrade-guide-0.33.0.md` §2.2 已把它从能力面摘掉）⇒ 这个码对本仓**已不可能再因它而响**；一响就说明是别的 store 能力缺失（如 `appendRound` / `appendMessage` / `appendEvent`）。界面：中性分隔行（`stream.event.capabilityDegraded`）。 |
 | 21 | `resume_journal_skipped` | **引擎 `onEvent`**（erix-agent 0.24.0 上游 #420/#421；发射点 `orchestrator.js:2525`） | `runId`、`round: number`、`reason: string`（当前实测值 `crash_round_assistant_not_in_ledger`）、`count: number`。语义：**崩溃那一轮的助手消息不在账上 ⇒ 那批工具结果本次没入账**，下一次恢复仍靠快照兜住。本站天天在恢复会话 ⇒ 可达。界面：中性分隔行（`stream.event.resumeJournalSkipped`，`count` 缺 ⇒ 「若干」，`round` 缺 ⇒ `?`，绝不拿 0 冒充，#283）。 |
 | 22 | `run_outcome` | **引擎 `onEvent`**（erix-agent 0.21.0 上游 #165；记录体 `judge-record.js:105`，正常终局走 `termination.js:700`、抛错终局走 `orchestrator.js:1197`） | `runId?`、`model?`、`judgeModel?`、`rounds?`、`judgeRecordCount?`、`termination?`、`verification?`（全是条件写入，没给就**没这个键**）。语义：**每 run 恰好一条**的 run 级终局汇总（`runOutcomeEmitted` 去重）。**本站今天不展示它**：它与第 10 类 `run_end` 语义重叠（rounds / 终局）且无读者，故**不进 §4.4a 历史白名单也不进 `HISTORY_REPLAY_TYPES`**（订得到：水位线与 `hooks.onEvent` 观察面拿得到；runner 落一条 `info` LOG）。豁免理由钉在 `portal/test/event-surface-contract.test.js`——等 §12 台账 / 结算面板真用它时再接。 |
 | 23 | `compaction_deferred` | **引擎 `onEvent`**（erix-agent 0.29.0 的 `LoopEvent` 联合类型新增；发射点 `orchestrator.js:4884`） | `round: number`、`reason: string`（当前实测值 `pending_tool_use`）、`detail: string`。语义：**本轮没折**——请求尾部是「有 `tool_use`、没 `tool_result`」的未结清回合（`max_tokens` 续写还在飞），折了就会把半截工具调用写成摘要或破坏 `tool_use`/`tool_result` 配对；下一轮对完整回合再折。界面：中性分隔行（`stream.event.compactionDeferred`，`round`/`reason` 缺 ⇒ `?`，绝不拿 0 冒充）；runner 另落一条 **`info`** LOG（每轮最多一条的正常推迟，不占 warn 面）。 |
@@ -5717,7 +5717,7 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | # | 方法 + 路径 | 用途 | 幂等 |
 |---|---|---|---|
 | U1 | `POST /api/internal/claim` | 领任务（长轮询，§9.3） | lease + `claim_token` |
-| U2 | `PUT /api/internal/runs/:id/state` | run 状态收敛（markRunState + 终态，§9.6） | 终态不可变，重复提交返回首次结果 |
+| U2 | `PUT /api/internal/runs/:id/state` | worker 上报的 run 生命周期信号（`running`）+ worker 结束后的宿主终态收敛（§9.6）；**不是**已退役的 store 快照方法（那些已随 #1347 切片 B 删除） | 终态不可变，重复提交返回首次结果 |
 | U3 | `POST /api/internal/runs/:id/events` | 事件批量上报（§9.4） | `client_event_id` 唯一 |
 | U4 | `POST /api/internal/heartbeat` | 心跳 + 租约续期 + stop 兜底轮询（§9.5） | 天然幂等（覆盖写） |
 | U5 | `PUT /api/internal/runs/:id/transcript/rounds/:round` | store：`appendRound`（§9.7） | `UNIQUE(run_id, round)` + `dedupKey` |
@@ -5725,8 +5725,8 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | U7 | `GET /api/internal/runs/:id/transcript/recall` | store：`recall`（§9.7；P1 可 501） | 只读 |
 | ~~U8~~ | ~~`PUT /api/internal/runs/:id/checkpoint`~~ | **已退役（#640）** | 任何方法都 `404 not_found`（见 §9.8） |
 | ~~U9~~ | ~~`GET /api/internal/runs/:id/checkpoint/latest`~~ | **已退役（#640）** | 同上 |
-| — | `PUT /api/internal/runs/:id/runstate` | store：`saveRunState` / markRunState 终态标记（§9.8a，0.9.0 八方法契约，issue #43） | `runs.run_state` jsonb 合并写 |
-| — | `GET /api/internal/runs/:id/runstate` | store：`loadRunState`（§9.8a） | 只读；无 → 204 |
+| — | `PUT /api/internal/runs/:id/runstate` | store：`saveRunState` / markRunState 终态标记（§9.8a，0.9.0 八方法契约，issue #43） | `runs.run_state` jsonb 合并写 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
+| — | `GET /api/internal/runs/:id/runstate` | store：`loadRunState`（§9.8a） | 只读；无 → 204 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
 | U10 | `POST /api/internal/runs/:id/approvals` | 创建审批单（§9.10） | 一个工具调用至多一单 |
 | U11 | `GET /api/internal/approvals/:id` | 审批决定轮询兜底（§9.10） | 只读 |
 | U12 | `POST /api/internal/runs/:id/release` | 主动放弃已领任务（§9.11） | 重复 release 返回首次结果 |
@@ -5738,10 +5738,10 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | S2 | `PUT /api/internal/transcript/:key/rounds/:round` | store：`appendRound`（§9.8b） | `(transcript_key, dedup_key)` 部分唯一索引 |
 | ~~S3~~ | ~~`PUT /api/internal/transcript/:key/checkpoint`~~ | **已退役（#640）** | 任何方法都 `404 not_found`（见 §9.8b） |
 | ~~S4~~ | ~~`GET /api/internal/transcript/:key/checkpoint/latest`~~ | **已退役（#640）** | 同上 |
-| S5 | `PUT /api/internal/transcript/:key/runstate` | store：`saveRunState` / markRunState 终态标记（§9.8b） | `chat_sessions.engine_run_state` jsonb 合并写 |
-| S6 | `GET /api/internal/transcript/:key/runstate` | store：`loadRunState`（§9.8b） | 只读；无 → 204 |
-| — | `GET /api/internal/runs/:id/runstate/status` | store：`loadRunStateStatus`——引擎 run-state **终态标记**的只读通道（§9.8c）| 只读；无 → 204 |
-| — | `GET /api/internal/transcript/:key/runstate/status` | 同上，session 作用域（§9.8c）| 只读；无 → 204 |
+| S5 | `PUT /api/internal/transcript/:key/runstate` | store：`saveRunState` / markRunState 终态标记（§9.8b） | `chat_sessions.engine_run_state` jsonb 合并写 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
+| S6 | `GET /api/internal/transcript/:key/runstate` | store：`loadRunState`（§9.8b） | 只读；无 → 204 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
+| — | `GET /api/internal/runs/:id/runstate/status` | store：`loadRunStateStatus`——引擎 run-state **终态标记**的只读通道（§9.8c）| 只读；无 → 204 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
+| — | `GET /api/internal/transcript/:key/runstate/status` | 同上，session 作用域（§9.8c）| 只读；无 → 204 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
 | R1 | `GET /api/internal/transcript/:key/recovery-rows` | store：`listRecoveryRows`（账本恢复行，#500，§9.8c）| 只读；**空 = `{rows:[]}`，永不 204** |
 | R2 | `PUT /api/internal/transcript/:key/recovery-rows` | store：`appendRecoveryRow`（§9.8c）| `PRIMARY KEY (transcript_key, dedup_key)` + payload 指纹 |
 | R3 | `DELETE /api/internal/transcript/:key/recovery-rows` | store：`clearRecoveryRows`（fresh start 前清台，§9.8c）| 天然幂等（`{cleared:false}` = 本来就没有）|
@@ -6002,7 +6002,7 @@ LiteLLM 侧带外改名（管理员在网关 UI 改 `model_name`）后，`fde_ll
 
 ### 9.6 `PUT /api/internal/runs/:id/state`（U2：run 状态收敛）
 
-同一端点覆盖 store `markRunState`（非终态）与 run 终态收敛（runner §4.2 / §9.1）。**所有转换都要求 `X-Claim-Token` 匹配当前有效租约**（不匹配 → `409 lease_lost`；**唯一例外**：`cancelling` 期间的 `{state:"running"}` 幂等 ack 不校验租约，见下「停止期间的 `running` 写入」）；转换用**条件更新（CAS）**实现——`UPDATE runs SET ... WHERE id=$1 AND status = <期望当前状态>`，0 行受影响即按非法转换处理。
+同一端点覆盖 store `markRunState`（非终态）与 run 终态收敛（runner §4.2 / §9.1）。**所有转换都要求 `X-Claim-Token` 匹配当前有效租约**（不匹配 → `409 lease_lost`；**唯一例外**：`cancelling` 期间的 `{state:"running"}` 幂等 ack 不校验租约，见下「停止期间的 `running` 写入」）；转换用**条件更新（CAS）**实现——`UPDATE runs SET ... WHERE id=$1 AND status = <期望当前状态>`，0 行受影响即按非法转换处理。（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 
 **合法状态转换表（U2 可执行的转换）**：
 
@@ -6021,14 +6021,14 @@ LiteLLM 侧带外改名（管理员在网关 UI 改 `model_name`）后，`fde_ll
 
 **非法转换 → `409 invalid_transition`**（details 附 `{from, to}`）：`running/queued → queued`（回退）；`queued → cancelling`（未开始不得进「等 worker 报终态」态，#277）；`cancelling → running`（停止后不得回 running；**例外：该情形返回幂等 ack，不归 `invalid_transition`，见下**）。**终态 run 的任何写（非终态/终态）统一走 `409 run_terminal`，不归 `invalid_transition`**（见下「重复终态」）。
 
-**停止期间的 `running` 写入（issue #220）**：用户 `POST /sessions/:id/stop` 先把 `runs.status` 置 `cancelling`，而停止信号抵达 worker 有延迟；引擎那次**正常**的 `markRunState('running')` 落盘不得被拒（否则会被引擎渲染成 `reason=persistence_failed` 的落盘失败，掩盖真正的取消）。口径：
+**停止期间的 `running` 写入（issue #220）**：用户 `POST /sessions/:id/stop` 先把 `runs.status` 置 `cancelling`，而停止信号抵达 worker 有延迟；引擎那次**正常**的 `markRunState('running')` 落盘不得被拒（否则会被引擎渲染成 `reason=persistence_failed` 的落盘失败，掩盖真正的取消）。口径：（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 
 - `cancelling` + `{state:"running"}` → `200 {"state": "cancelling", "idempotent": true}`（**不伪造成 `running`**）；
 - **`runs.status` 保持 `cancelling`**（§9.6/A2：停止后不回 running；`started_at` 不再前移），`run_queue` 行零改动、不合成 `run_events`——该分支**不改任何仓库状态**；
 - **不校验 `X-Claim-Token`**：本分支**零写入**，没有需要 fence 的写（旧 agentd 重放只会得到同一个 ack）；反而若断言租约，就把一个无副作用的 ack 绑上了与它无关的租约竞态——停止/收敛路径会在**任意时刻**清空 `run_queue.claim_token`（#220 取证：停止后 0ms 租约仍在，终态收敛之后才为 NULL），写入稍晚一步就只是把 `409 invalid_transition` 换成 `409 lease_lost`；
 - 终态之后的 `{state:"running"}` 写入语义**不变**（仍 `409 run_terminal`）；`queued` + `{state:"running"}` 仍走 CAS（租约失效 → `409 lease_lost`）。
 
-**非终态（markRunState）**——请求：
+**非终态（markRunState）**——请求：（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 
 ```json
 { "state": "running" }
@@ -6209,11 +6209,11 @@ agentd 的四条转发、portal 侧四个路由与四个存储函数、以及承
 `checkpoint_before_tool` / `checkpoint_after_tool` 仍要能在旧事件/旧终态里显示；
 事件流里的 `checkpoint` 事件类型、run-state 里恒为 0 的 `deterministic.errors.checkpoint` 与这张表无关。
 
-### 9.8a runstate（saveRunState / loadRunState，0.9.0 八方法契约，issue #43）
+### 9.8a runstate（saveRunState / loadRunState，0.9.0 八方法契约，issue #43）（已退役：issue #1347 切片 B ⇒ 端点删除，打过来 404 `not_found`）
 
-0.6.0 起引擎 `TranscriptStore` 契约要求 8 方法（run 前 fail-closed 校验，缺即 TypeError，host-upgrade-guide §2）；`saveRunState`/`loadRunState` 持久化/恢复引擎确定性 run state（resume 依赖），落 `runs.run_state jsonb`（schema.sql；不变式 3「DB 是状态真相」）。
+0.6.0 起引擎 `TranscriptStore` 契约要求 8 方法（run 前 fail-closed 校验，缺即 TypeError，host-upgrade-guide §2）；`saveRunState`/`loadRunState` 持久化/恢复引擎确定性 run state（resume 依赖），落 `runs.run_state jsonb`（schema.sql；不变式 3「DB 是状态真相」）。（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 
-#### `PUT /api/internal/runs/:id/runstate`（saveRunState / markRunState 终态标记）
+#### `PUT /api/internal/runs/:id/runstate`（saveRunState / markRunState 终态标记）（已退役：issue #1347 切片 B ⇒ 端点删除，打过来 404 `not_found`）
 
 请求两种形态（合并写语义，`run_state = COALESCE(run_state,'{}') || patch`，并并入 `runId`）：
 
@@ -6222,12 +6222,12 @@ agentd 的四条转发、portal 侧四个路由与四个存储函数、以及承
 { "state": "succeeded" }
 ```
 
-- `{run_state}`：引擎 saveRunState 全量合并（deterministic + semantic）。
+- `{run_state}`：引擎 saveRunState 全量合并（deterministic + semantic）。（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 - `{state}`：**引擎终态标记**（succeeded / unverified_error / guard_error / failed / aborted，0.9.0 `termination.js finish()`）——只合并 `state` 字段，**不触碰 `runs.status`**（宿主终态唯一权威仍是 §9.6 U2，runner §6.3-9）。
 
 响应 `200 {ok:true}`。错误：`400 validation_failed`（run_state 非对象 / 两种形态都缺）；`401/403/404` 同其余 run 作用域写端点；`409 lease_lost`；`409 run_terminal`（终态 barrier，写不再接受）；`429`；5xx 退避重试（§9.13）。
 
-#### `GET /api/internal/runs/:id/runstate`（loadRunState）
+#### `GET /api/internal/runs/:id/runstate`（loadRunState）（已退役：issue #1347 切片 B ⇒ 端点删除，打过来 404 `not_found`）
 
 响应 `200 { "run_state": { ... } }`；从未写入 → `204`（adapter 返回 `undefined`，resume 按「无状态」正常继续）。**终态 run 仍可读**（~~读语义同 U9~~；U9 已随 #640 退役）。错误：`401/403/404`；非终态时 `409 lease_lost`；`429`；5xx 退避重试（§9.13）。
 
@@ -6237,10 +6237,10 @@ agentd 的四条转发、portal 侧四个路由与四个存储函数、以及承
 > 依据 `docs/design/conversation-state.md` §4.1：transcript key 从 runId 切到 **sessionId**（= `:key`），
 > 照抄 erix-agent CLI「预写入 + resume」模式（引擎零改动）。`runId` 退回纯运维身份。
 
-**与 run 作用域端点（U5–U7/runstate）并存**：这些端点不动，旧 runner 继续可用（向后兼容）；**U8/U9（run snapshot）已于 2026-11-17 退役（#640）**，不在这些端点之列；
+**与 run 作用域端点（U5–U7/runstate）并存**：这些端点不动，旧 runner 继续可用（向后兼容）；**U8/U9（run snapshot）已于 2026-11-17 退役（#640）**，不在这些端点之列；（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 S 系列端点是 P2 起 runner 的默认路径。存储 = 既有表加列 + 部分唯一索引（评估记录见迁移文件头注释）：
 `transcript_rounds.transcript_key/dedup_key`（生成列，`record->>'dedupKey'`）、
-`chat_sessions.engine_run_state`。（0006 还给快照表加过 `transcript_key` + 部分唯一索引 —— 那张表已随
+`chat_sessions.engine_run_state`。（0006 还给快照表加过 `transcript_key` + 部分唯一索引 —— 那张表已随（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 #640 被 `0041` 撤掉，但 **0006 的字节是冻结的**，不改写历史。）
 
 **鉴权三层**（对齐 §9.1 per-container token）：① `Authorization: Bearer`；② session 属主校验
@@ -6263,8 +6263,8 @@ query 参数 + `X-Claim-Token` 头——writer run 必须属于该 session（否
 | `PUT /api/internal/transcript/:key/rounds/:round` | appendRound（body = RoundRecord 全量，dedupKey 必填 ≤256 字符，body ≤1MB） |
 | ~~`PUT /api/internal/transcript/:key/checkpoint`~~ | **已退役（#640）**：⇒ `404 not_found`，见 §9.8 |
 | ~~`GET /api/internal/transcript/:key/checkpoint/latest`~~ | **已退役（#640）**：同上 |
-| `PUT /api/internal/transcript/:key/runstate` | saveRunState `{run_state}` / markRunState 终态标记 `{state}`（合并写，blob 并入 `runId = :key`，引擎契约 `loadRunState(key).runId === key`）；不动 `runs.status` |
-| `GET /api/internal/transcript/:key/runstate` | loadRunState；无 → 204 |
+| `PUT /api/internal/transcript/:key/runstate` | saveRunState `{run_state}` / markRunState 终态标记 `{state}`（合并写，blob 并入 `runId = :key`，引擎契约 `loadRunState(key).runId === key`）；不动 `runs.status` **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
+| `GET /api/internal/transcript/:key/runstate` | loadRunState；无 → 204 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
 
 **S1 分页（`GET /api/internal/transcript/:key`，issue #338）**：
 
@@ -6290,7 +6290,7 @@ query 参数 + `X-Claim-Token` 头——writer run 必须属于该 session（否
   `docs/design/conversation-state.md` §6「逐行投影的载体口径与 #339 定性更正」。
   **本端点只负责按 `(round, append_seq)` 原样给行**，不做任何折叠、合并或去重。
 
-**runner 侧接线**：`markRunState('running')` 仍走 U2 真 runId（runs 表生命周期，sessionId 绝不进 U2）；
+**runner 侧接线**：`markRunState('running')` 仍走 U2 真 runId（runs 表生命周期，sessionId 绝不进 U2）；（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 宿主预写 dedupKey = `<key>:input:<messageId>`（`messageId` 经 U1 ticket `run.message_id` 下行）；
 resume=true 时不传 initialMessages/initialUserMessage（引擎恢复记录即完整上文）；**P3 PR③ 起两侧都永不传 `initialMessages`**
 （issue #69 的「文本注入」链路已整体退役：ticket `run.history`、`RUN_START.history`、`runner/lib/history.js`
@@ -6307,26 +6307,26 @@ resume=true 时不传 initialMessages/initialUserMessage（引擎恢复记录即
 
 | 端点 | 响应 | 幂等 / 只读 |
 |---|---|---|
-| `GET /api/internal/runs/:id/runstate/status` | `200 {status:{…}}` 或 `204`（无体）| 只读 |
-| `GET /api/internal/transcript/:key/runstate/status` | 同上 | 只读 |
+| `GET /api/internal/runs/:id/runstate/status` | `200 {status:{…}}` 或 `204`（无体）| 只读 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
+| `GET /api/internal/transcript/:key/runstate/status` | 同上 | 只读 **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
 | `GET /api/internal/transcript/:key/recovery-rows` | `200 {rows:[…]}`；**空 = `{rows:[]}`，永不 `204`** | 只读 |
 | `PUT /api/internal/transcript/:key/recovery-rows` | `200 {added:true\|false}` | 幂等（同 `dedupKey` 同 payload ⇒ `false`）|
 | `DELETE /api/internal/transcript/:key/recovery-rows` | `200 {cleared:true\|false}` | 天然幂等 |
 
-#### 终态标记通道：`/api/internal/runs/:id/runstate/status` 与 `/api/internal/transcript/:key/runstate/status`
+#### 终态标记通道：`/api/internal/runs/:id/runstate/status` 与 `/api/internal/transcript/:key/runstate/status`（已退役：issue #1347 切片 B ⇒ 端点删除，打过来 404 `not_found`）
 
-这是 §9.8a / §9.8b 两个 `…/runstate` 写端点的**只读对应面**（引擎 `loadRunStateStatus`）。
+这是 §9.8a / §9.8b 两个 `…/runstate` 写端点的**只读对应面**（引擎 `loadRunStateStatus`）。（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 
 - **读的是独立列，不是 blob**：run 作用域读 `runs.run_state_status`，session 作用域读
-  `chat_sessions.engine_run_state_status`（列 = 迁移 `0014-run-state-status.sql`）。列有值时它**就是响应**，
+  `chat_sessions.engine_run_state_status`（列 = 迁移 `0014-run-state-status.sql`）。列有值时它**就是响应**，（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
   本站不重写、不补充：`200 { "status": <那一列的原文> }`——所以 `status` 里有什么由写侧决定
   （§9.8a 写的 `{status, runId, ts}`，`http.js` 不加工）。
-- **旧形态回退（兼容面，不是第二个真相源）**：状态列为 `NULL` 时才去看旧 `run_state` / `engine_run_state` 里的
+- **旧形态回退（兼容面，不是第二个真相源）**：状态列为 `NULL` 时才去看旧 `run_state` / `engine_run_state` 里的（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
   `state` 字符串，回 `200 {status:{status:"<那个串>"}}`；两者都没 ⇒ **`204` 无体**（不是 `200 null`）。
   实现：`internal.js:1933-1951`（回退与抛错都在这一处，两条共用）。
 - **形状不合是 `500`，不是 `204`**：有状态列但它不是带非空 `status` 字符串的对象，或旧 blob 不合法 ⇒
   `500 run_state_status_corrupt`（`internal.js:1933-1951`）。区别是故意的：「没终态」与「账坏了」必须分开。
-- **`X-Claim-Token` 只在非终态时校**（与 §9.8a 的 `GET …/runstate` 同口径）：`loadRunStateStatus` 先判
+- **`X-Claim-Token` 只在非终态时校**（与 §9.8a 的 `GET …/runstate` 同口径）：`loadRunStateStatus` 先判（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
   `isTerminal`，非终态才 `assertClaimToken`（session 那条：`internal.js:2009-2010`；run 那条：`internal.js:2206-2207`）
   ⇒ **终态后仍可读**（这是它与下面三条恢复行端点的**关键差异**）。
 - **session 那条额外要求 `?run_id=<writer runId>`**：与 §9.8b 整个分支共用一道闸（缺失 ⇒ `400 validation_failed`，

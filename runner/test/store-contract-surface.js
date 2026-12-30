@@ -11,27 +11,33 @@
 /** 上游 TranscriptStore 契约点名的**必需**方法（erix-agent 0.44，上游 #1261/#1270）。
  * 0.44 起 events / messages 两条通道不再是可选能力 ⇒ `appendEvent/loadEvents/appendMessage/loadMessages`
  * 与 `appendRound/load` 同属必需面（缺一个 ⇒ 上游套件开场就红）。
- * ⚠ run-state 四方法已从契约面移出（上游 #1261 阶段 2-d，并正向钉住「契约面上不得再出现这四个」）
- * ⇒ 它们现在在 `LEGACY_STORE_METHODS` 里挂着，随 **#1347 切片 B** 删。 */
+ * ⚠ run-state 四方法已从契约面移出（上游 #1261 阶段 2-d，并正向钉住「契约面上不得再出现这四个」），
+ * 且本站实现已随 **#1347 切片 B** 整条删除 ⇒ 它们现在在 `RETIRED_STORE_METHODS` 里做反向自证。 */
 export const UPSTREAM_CONTRACT_METHODS = Object.freeze([
   'appendRound', 'load',
   'appendEvent', 'loadEvents',
   'appendMessage', 'loadMessages',
 ]);
 
-/** issue #640：整条退役（IPC 白名单 / agentd 路由 / portal 端点 / 快照表都删了），不得再出现在任何一面。 */
-export const RETIRED_STORE_METHODS = Object.freeze(['saveRunSnapshot', 'loadLatestRunSnapshot']);
-
-/** legacy 兼容项：
- *   · `recall` 不属于 0.14.0 契约方法（0.8.0 退役），U7 端点保留只读兼容（issue #43）；
- *   · run-state 四方法是 erix-agent 0.44 从契约面上拿掉的一族（#1261 阶段 2-d）——本站实现（IPC 白名单 /
- *     agentd 路由 / portal 端点）还在，但**不得再向上游申报**，也不得出现在契约视图里。
- *     ⚠ **#1347 切片 B** 删除这四个方法与它们的端点（切片 A 不动，只改契约面）。 */
-export const LEGACY_STORE_METHODS = Object.freeze([
-  'recall',
-  // ⚠ #1347 切片 B 删除：0.44 已从契约面移出这四方法，本站实现待删。
+/**
+ * 整条退役（IPC 白名单 / agentd 路由 / portal 端点 / 存储列都删了），不得再出现在任何一面：
+ *   · `saveRunSnapshot` / `loadLatestRunSnapshot`：issue #640（快照表由迁移 `0041` DROP）；
+ *   · `markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus`：**issue #1347 切片 B**
+ *     （erix-agent 0.42 起引擎不再调、上游 #1261 阶段 2-d 从契约面移出）⇒ `/transcript/:key/runstate*`
+ *     与 `/runs/:runId/runstate*` 六个端点、`chat_sessions.engine_run_state` / `engine_run_state_status`
+ *     两列（迁移 `0077` DROP）同批退役。反向自证消费者：`store-contract.test.js`（adapter 面 + IPC
+ *     白名单）与 `agentd-store-route.test.js`（agentd case 面）。
+ */
+export const RETIRED_STORE_METHODS = Object.freeze([
+  'saveRunSnapshot', 'loadLatestRunSnapshot',
   'markRunState', 'saveRunState', 'loadRunState', 'loadRunStateStatus',
 ]);
+
+/** legacy 兼容项：
+ *   · `recall` 不属于 0.9.0/0.44 契约方法（0.8.0 退役），U7 端点保留只读兼容（issue #43）。
+ * ⚠ run-state 四方法以前挂在这里（切片 A 只改契约面），已随 **#1347 切片 B** 迁到
+ *   `RETIRED_STORE_METHODS` —— 实现已删，不再属于「本站还在代理的 legacy 面」。 */
+export const LEGACY_STORE_METHODS = Object.freeze(['recall']);
 
 /**
  * 本站向上游契约套件**申报**的可选能力（报半组会被判红：申报了却没整组实现 ⇒ 收尾用例红）。
@@ -44,7 +50,8 @@ export const DECLARED_OPTIONAL_CAPABILITIES = Object.freeze(['rawRows']);
 
 /** 能力名 → 该方法组覆盖的 store 方法名（上游 `OPTIONAL_CAPABILITIES` 同值，见文件头为何要照抄）。 */
 export const OPTIONAL_CAPABILITY_METHODS = Object.freeze({
-  // runState / runStateStatus 两组：erix-agent 0.44 已从上游名单移除（#1261），映射留着只为读得懂旧申报。
+  // runState / runStateStatus 两组：erix-agent 0.44 已从上游名单移除（#1261），本站实现也已随
+  // #1347 切片 B 删除（四个方法名现在住在 `RETIRED_STORE_METHODS`）；映射留着只为读得懂旧申报。
   runState: Object.freeze(['saveRunState', 'loadRunState', 'markRunState']),
   runStateStatus: Object.freeze(['loadRunStateStatus']),
   rawRows: Object.freeze(['loadRawRows']),

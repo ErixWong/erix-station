@@ -102,7 +102,7 @@ n8n 的一个节点是**一次 API 调用**。本平台的一个动作是：
 | 类别 | 数量 | 例 |
 |---|---|---|
 | **真·通用运行时** | **25** | `authenticateContainer` `claimRun` `releaseUndeliveredClaim` `releaseRun` `heartbeat` `reapExpiredRuns` `startReaperLoop` `setRunState` `broadcastStopRequest` `broadcastSteerRequest` `broadcastRevoke` `registerSseClient` … |
-| **引擎形状** | **23** | `putRound` `getTranscript` `recallTranscript` `putCheckpoint` `getLatestCheckpoint` `putSessionRound` `getSessionTranscript` `saveRunState` `loadRunState` `canonicalHash` `validateEventPayload` … |
+| **引擎形状** | **23** | `putRound` `getTranscript` `recallTranscript` `putCheckpoint` `getLatestCheckpoint` `putSessionRound` `getSessionTranscript` `saveRunState` `loadRunState` `canonicalHash` `validateEventPayload` … **已退役（issue #1347 切片 B）**：端点/方法已删 ⇒ 有效内部认证打过去是 404 `not_found`（不是 405/500）；`runs.run_state` 列仍在（宿主旋钮载体） |
 | **产品形状** | **4** | `assembleTicket` `createApproval` `getApproval` `drainQueueAfterRun` |
 
 关键事实：**那 23 个不是「通用存储」，它们是 erix-agent 自己的形状**——其中 15 个

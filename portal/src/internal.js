@@ -2096,7 +2096,9 @@ function collectRoundText(row) {
 //
 // transcript key = sessionId（引擎 runToolLoop 的 store key）；宿主（worker）以
 // dedupKey=`<key>:input:<messageId>` 预写入用户消息后 resume=true，跨 run 在同一会话键上累积。
-// 与 run 作用域端点（U5–U9/runstate）并存：旧 runner 继续走旧端点，互不干扰（迁移 0006）。
+// 与 run 作用域端点（U5–U9）并存：旧 runner 继续走旧端点，互不干扰（迁移 0006）。
+// （旧 run 作用域的 `/runs/:runId/runstate*` 与这里的 `/transcript/:key/runstate*` 已同批随
+//   issue #1347 切片 B 退役，不再是并存面的一部分。）
 // 鉴权三层：① per-container token（authenticateContainer，http.js 统一）；
 // ② session 属主校验（fetchSession）；③ writer run  fencing——请求必带 `?run_id=<writer runId>`
 // query 参数 + X-Claim-Token 头：writer run 必须属于该 session 且持有当前有效租约
@@ -2422,97 +2424,16 @@ export async function getSessionEvents(pool, { container, user, key, claimToken,
   return { rows };
 }
 
-function runStateStatusRecord(statusRecord, hasStatusRecord, runState, key) {
-  if (hasStatusRecord) {
-    if (!statusRecord || typeof statusRecord !== 'object' || Array.isArray(statusRecord)
-        || typeof statusRecord.status !== 'string' || statusRecord.status.length === 0) {
-      throw new InternalError(500, 'run_state_status_corrupt', `run-state status record is malformed (${key})`);
-    }
-    return statusRecord;
-  }
-  if (runState != null && (typeof runState !== 'object' || Array.isArray(runState))) {
-    throw new InternalError(500, 'run_state_status_corrupt', `legacy run-state snapshot is malformed (${key})`);
-  }
-  if (runState && Object.hasOwn(runState, 'state')) {
-    if (typeof runState.state !== 'string' || runState.state.length === 0) {
-      throw new InternalError(500, 'run_state_status_corrupt', `legacy run-state status is malformed (${key})`);
-    }
-    return { status: runState.state };
-  }
-  return null;
-}
-
-/** session 引擎 run state 快照合并写；markRunState 的状态落独立 status 列。
- *  blob 并入 runId = transcript key（reference 语义 = 上游 file store 的 {...state, runId}，
- *  引擎契约 loadRunState(key).runId === key）。不动 runs.status（宿主终态唯一权威仍是 U2，不变式 3）。 */
-export async function saveSessionRunState(pool, { container, user, key, claimToken, writerRunId, body }) {
-  let patch;
-  let statusRecord;
-  if (body?.run_state !== undefined) {
-    if (!body.run_state || typeof body.run_state !== 'object' || Array.isArray(body.run_state)) {
-      throw new InternalError(400, 'validation_failed', 'run_state 必须为对象', { details: { field: 'run_state' }, en: 'run_state must be an object' });
-    }
-    patch = Object.fromEntries(Object.entries(body.run_state).filter(([name]) => name !== 'state'));
-  } else if (typeof body?.state === 'string' && body.state) {
-    statusRecord = { status: body.state, runId: key, ts: new Date().toISOString() };
-  } else {
-    throw new InternalError(400, 'validation_failed', 'body 需含 run_state 对象或 state 字符串', { details: { field: 'body' }, en: 'the body must contain a run_state object or a state string' });
-  }
-
-  await fetchSession(pool, key, user.id);
-  const writerRun = await fetchWriterRun(pool, writerRunId, user.id, key);
-  await assertClaimToken(pool, writerRunId, claimToken);
-
-  const column = statusRecord ? 'engine_run_state_status' : 'engine_run_state';
-  const value = statusRecord ?? { ...patch, runId: key };
-  const result = await pool.query(
-    `UPDATE chat_sessions s
-        SET ${column} = ${statusRecord ? '$2::jsonb' : "COALESCE(s.engine_run_state, '{}'::jsonb) || $2::jsonb"}
-       FROM runs r, run_queue q
-      WHERE s.id = $1 AND s.user_id = $3
-        AND r.id = $4 AND r.session_id = s.id
-        AND q.run_id = r.id AND q.claim_token = $5 AND q.lease_until > now()
-        AND r.status IN ('queued','running','cancelling')
-      RETURNING s.id`,
-    [key, JSON.stringify(value), user.id, writerRunId, claimToken],
-  );
-  if (result.rowCount === 0) {
-    if (isTerminal(writerRun.status)) throw new InternalError(409, 'run_terminal', 'run already terminal');
-    throw new InternalError(409, 'lease_lost', 'claim token mismatch or lease expired (run reclaimed)');
-  }
-  return { ok: true };
-}
-
-/** session 引擎 run state 读取；无 → null（HTTP 204）。 */
-export async function loadSessionRunState(pool, { container, user, key, claimToken, writerRunId }) {
-  await fetchSession(pool, key, user.id);
-  await fetchWriterRun(pool, writerRunId, user.id, key);
-  await assertClaimToken(pool, writerRunId, claimToken);
-
-  const res = await pool.query(`SELECT engine_run_state FROM chat_sessions WHERE id = $1`, [key]);
-  const row = res.rows?.[0];
-  if (!row || row.engine_run_state == null) return null;
-  return { run_state: row.engine_run_state };
-}
-
-/** session 引擎 run-state 终态状态通道；兼容读取旧 engine_run_state.state。 */
-export async function loadSessionRunStateStatus(pool, { container, user, key, claimToken, writerRunId }) {
-  await fetchSession(pool, key, user.id);
-  const writerRun = await fetchWriterRun(pool, writerRunId, user.id, key);
-  if (!isTerminal(writerRun.status)) await assertClaimToken(pool, writerRunId, claimToken);
-
-  const res = await pool.query(
-    `SELECT engine_run_state, engine_run_state_status,
-            engine_run_state_status IS NOT NULL AS has_engine_run_state_status
-       FROM chat_sessions WHERE id = $1`,
-    [key],
-  );
-  const row = res.rows?.[0];
-  const status = runStateStatusRecord(
-    row?.engine_run_state_status, row?.has_engine_run_state_status === true, row?.engine_run_state, key,
-  );
-  return status === null ? null : { status };
-}
+// session 引擎 run-state（`/transcript/:key/runstate*`）——已退役，issue #1347 切片 B
+//
+// erix-agent 0.42（上游 #1261 阶段 2-d 把 run-state 四方法从契约面移出）起引擎不再读写 run-state
+// 快照与状态通道 ⇒ `runStateStatusRecord` / `saveSessionRunState` / `loadSessionRunState` /
+// `loadSessionRunStateStatus` 四个函数、三条 session 端点（PUT/GET `/transcript/:key/runstate`、
+// GET `/transcript/:key/runstate/status`）、agentd 的四条 store case 与 `chat_sessions.engine_run_state`
+// / `engine_run_state_status` 两列（迁移 `0077` DROP）同批删除。
+// 旧 agentd 若还在打这些路径，拿到的是 **404 `not_found`**（见 http.js 的分支注释）。
+// **保留**：run 生命周期 U2 `setRunState`（`PUT /runs/:id/state`，markRunning / 终态）——那是 runs.status
+// 的唯一权威写入口，不是 store 快照。
 
 // ---------------------------------------------------------------------------
 // session 账本恢复行（issue #500，erix-agent 0.33.0 可选能力面；迁移 0036）
@@ -2631,84 +2552,16 @@ export async function clearSessionRecoveryRows(pool, { container, user, key, cla
 }
 
 // ---------------------------------------------------------------------------
-// runstate（run-state snapshot 与终态 status 独立存储）
+// runstate（run 作用域，`/runs/:runId/runstate*`）——已退役，issue #1347 切片 B
+//
+// 与 session 侧同一批：`saveRunState` / `loadRunState` / `loadRunStateStatus` 三个函数与三条端点
+// （PUT/GET `/runs/:runId/runstate`、GET `/runs/:runId/runstate/status`）已删，旧 agentd 打过来拿
+// **404 `not_found`**（见 http.js 的分支注释）。
+// ⚠ **`runs.run_state` / `runs.run_state_status` 两列本身不删**：前者仍是宿主给 run 递旋钮的载体
+//   （`host_max_rounds` / `host_review_only` / `host_coach`，见上方 claim ticket 的 `run_state ->>` 与
+//   `coach-loop.js` 的合并写）；后者随引擎侧写入者消失而不再有人写，留待后续单（本单只 DROP
+//   `chat_sessions.engine_run_state` / `engine_run_state_status`）。
 // ---------------------------------------------------------------------------
-
-/**
- * body 两种形态：① {run_state: <object>}——saveRunState 快照合并写（不写 state）；
- * ② {state: <string>}——markRunState 写入 run_state_status 独立列，不触碰 runs.status。
- */
-export async function saveRunState(pool, { container, user, runId, claimToken, body }) {
-  let patch;
-  let statusRecord;
-  if (body?.run_state !== undefined) {
-    if (!body.run_state || typeof body.run_state !== 'object' || Array.isArray(body.run_state)) {
-      throw new InternalError(400, 'validation_failed', 'run_state 必须为对象', { details: { field: 'run_state' }, en: 'run_state must be an object' });
-    }
-    patch = Object.fromEntries(Object.entries(body.run_state).filter(([name]) => name !== 'state'));
-  } else if (typeof body?.state === 'string' && body.state) {
-    statusRecord = { status: body.state, runId, ts: new Date().toISOString() };
-  } else {
-    throw new InternalError(400, 'validation_failed', 'body 需含 run_state 对象或 state 字符串', { details: { field: 'body' }, en: 'the body must contain a run_state object or a state string' });
-  }
-
-  // runId 并入快照；status 记录由 markRunState 单独写入。
-  // F2（issue #43 评审）：单条条件 UPDATE、写本身原子——非终态 + 属主 + 有效租约/claim 全部进
-  // WHERE（口径同 setRunState markRunning 的 CAS），0 行才二次分类错误（fetchRun 补 404/403，
-  // 终态 → run_terminal，否则 lease_lost）。杜绝 check-then-update 竞态：租约过期/re-claim 后
-  // 旧 worker 的迟到写不可能覆盖新 worker 的 run_state。
-  const assignment = statusRecord
-    ? 'run_state_status = $4::jsonb'
-    : "run_state = COALESCE(r.run_state, '{}'::jsonb) || $4::jsonb";
-  const value = statusRecord ?? { ...patch, runId };
-  const res = await pool.query(
-    `UPDATE runs r
-        SET ${assignment}
-       FROM run_queue q, chat_sessions s
-      WHERE r.id = $1
-        AND r.session_id = s.id
-        AND s.user_id = $3
-        AND q.run_id = r.id
-        AND q.claim_token = $2
-        AND q.lease_until > now()
-        AND r.status IN ('queued','running','cancelling')`,
-    [runId, claimToken, user.id, JSON.stringify(value)],
-  );
-  if (res.rowCount === 0) {
-    const run = await fetchRun(pool, runId, user.id); // 404/403 在此抛
-    if (isTerminal(run.status)) throw new InternalError(409, 'run_terminal', 'run already terminal');
-    throw new InternalError(409, 'lease_lost', 'claim token mismatch or lease expired (run reclaimed)');
-  }
-  return { ok: true };
-}
-
-/** 读取引擎 run state；无 → null（HTTP 204）。读语义同 U9：终态 run 仍可读。 */
-export async function loadRunState(pool, { container, user, runId, claimToken }) {
-  const run = await fetchRun(pool, runId, user.id);
-  if (!isTerminal(run.status)) await assertClaimToken(pool, runId, claimToken);
-
-  const res = await pool.query(`SELECT run_state FROM runs WHERE id = $1`, [runId]);
-  const row = res.rows?.[0];
-  if (!row || row.run_state == null) return null;
-  return { run_state: row.run_state };
-}
-
-/** 读取引擎 run-state status；兼容回退到旧 run_state.state。 */
-export async function loadRunStateStatus(pool, { container, user, runId, claimToken }) {
-  const run = await fetchRun(pool, runId, user.id);
-  if (!isTerminal(run.status)) await assertClaimToken(pool, runId, claimToken);
-
-  const res = await pool.query(
-    `SELECT run_state, run_state_status, run_state_status IS NOT NULL AS has_run_state_status
-       FROM runs WHERE id = $1`,
-    [runId],
-  );
-  const row = res.rows?.[0];
-  const status = runStateStatusRecord(
-    row?.run_state_status, row?.has_run_state_status === true, row?.run_state, runId,
-  );
-  return status === null ? null : { status };
-}
 
 // ---------------------------------------------------------------------------
 // U10/U11 approvals
