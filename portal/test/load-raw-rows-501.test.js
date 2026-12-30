@@ -26,7 +26,9 @@ const norm = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 // 这个共用入口」这条硬约束的机器证明：若把过滤只加到 `load()` 上，判据②（同一条 SQL）当场红；
 // 若只加到 `loadRawRows()` 上同理；若另开一条 SQL，判据②（恰好一条）当场红。
 const FULL_LOAD_SQL = norm(
-  `SELECT round, dedup_key, record FROM transcript_rounds WHERE transcript_key = $1
+  // #1347 切片 A：全量读多 select 一列 `append_seq`（非可枚举元数据，合并腿定跨通道时序用），
+  // 本判据的口径一字未动：恰好一条查询 + 两者同一条 SQL + 参数只有 `[KEY]`。
+  `SELECT round, dedup_key, record, append_seq FROM transcript_rounds WHERE transcript_key = $1
      AND NOT EXISTS ( SELECT 1 FROM messages m WHERE m.cancelled_at IS NOT NULL
        AND m.id::text = split_part(transcript_rounds.dedup_key, ':input:', 2) )
    ORDER BY round, append_seq`,

@@ -7820,6 +7820,37 @@ async function handleInternal(req, res, ctx, url) {
       }
       throw methodNotAllowed();
     }
+    // issue #1347 切片 A（erix-agent 0.42–0.44 必需通道）：messages / events 两条通道各一对
+    // `PUT`/`GET`。fencing 与轮通道同源（`?run_id=` + `X-Claim-Token`，已在上面解进 `base`）；
+    // 体积上限与轮记录同一档（message 行的正文量级与轮行相当：一条 assistant 正文或一个工具结果）。
+    // 写 ⇒ 200 `{inserted}`（幂等命中 = `false`，不是 2xx 空体）；读 ⇒ 200 `{rows}`，空 = `{rows:[]}`
+    // ⇒ **永不 204**（runner 侧 `store.js` 对读方法只认 `{rows:[…]}` 形状，形状不对当场报，不翻成空）。
+    if (sub === '/messages') {
+      if (req.method === 'GET') {
+        const result = await internal.getSessionMessages(ctx.pool, base);
+        return sendJson(res, 200, result); // {rows:[…]}，只回 messages 通道的行
+      }
+      if (req.method === 'PUT') {
+        requireJson(req);
+        const body = await readJsonBody(req, INTERNAL_ROUND_LIMIT);
+        const result = await internal.putSessionMessage(ctx.pool, { ...base, body });
+        return sendJson(res, 200, result); // {inserted:true|false}
+      }
+      throw methodNotAllowed();
+    }
+    if (sub === '/events') {
+      if (req.method === 'GET') {
+        const result = await internal.getSessionEvents(ctx.pool, base);
+        return sendJson(res, 200, result); // {rows:[…]}，只回 events 通道的行
+      }
+      if (req.method === 'PUT') {
+        requireJson(req);
+        const body = await readJsonBody(req, INTERNAL_ROUND_LIMIT);
+        const result = await internal.putSessionEvent(ctx.pool, { ...base, body });
+        return sendJson(res, 200, result); // {inserted:true|false}
+      }
+      throw methodNotAllowed();
+    }
     if (sub === '/runstate') {
       if (req.method === 'PUT') {
         requireJson(req);

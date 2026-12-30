@@ -11,6 +11,8 @@
 //   （`orchestrator.js:2634-2646`），文案固定包一层「（附评审意见：…）」（`reflection.js:44-52`）。
 //   ⚠ 它是 **user 角色**——所以读侧不按 `meta.source` 排掉的话，界面上会显示成「用户说了这句话」。
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
+import { createChannelStub } from '../../portal/test/fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,6 +38,8 @@ function workerAdvisoryFlag() {
 function makeStore(records) {
   return {
     async appendRound(key, record) { (records[key] ??= []).push(record); },
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    ...createChannelStub(),
     async load(key) { return [...(records[key] ?? [])]; },
     // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 桩已随 issue #640 删（0.33.0 引擎不再调）。
     async saveRunState() {},

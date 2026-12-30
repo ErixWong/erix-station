@@ -22,6 +22,13 @@ import { foldLedgerRecords } from './transcript-fold.js'; // 0.25.0 契约判据
 import {
   payloadFingerprint, samePayload, dedupPayloadConflict, transcriptRecordKey,
 } from './transcript-payload.js';
+// issue #1347 切片 A：events / messages 两条必需通道的**共用件**（守卫 + 幂等 SQL + 读侧投影）。
+// 跨进程腿（`internal.js` 的四个端点）与本适配器共用同一份，不在两边各写一把尺。
+import {
+  messageRowWriteProblem, eventRowWriteProblem,
+  insertMessageRow, selectMessageRows, insertEventRow, selectEventRows,
+  mergeChannelRows,
+} from './transcript-channels.js';
 // issue #261123-20：体积保险丝的上限。来路是叶子模块 `./transcript-limits.js`，**不是 `internal.js`**
 // ——`internal.js` 本来就 import 本文件，反向 import 会成环；两处校验（internal 传输层 400 与
 // 本处写入口抛错）共用同一个常量、同一把尺。
@@ -96,7 +103,7 @@ async function readRoundRows(client, key) {
     //     并把上一轮引擎的回复错位接到新 run 上）——那是用 #346 的皮换一个 #333 M2 的回归，不干净。
     //     取舍：幂等面照旧可见，只有**交给引擎的上文**看不见 ⇒ 既不会重做，也不会重复插行。
     //   · `loadMaxRound()` 同理不过滤（它只给「下一个 round 从几号起」，多一个空号比复用旧号安全）。
-    `SELECT round, dedup_key, record
+    `SELECT round, dedup_key, record, append_seq
        FROM transcript_rounds
       WHERE transcript_key = $1
         ${CANCELLED_INPUT_ENGINE_EXCLUSION}
@@ -105,13 +112,37 @@ async function readRoundRows(client, key) {
   );
   return (res.rows ?? []).map((row) => {
     const base = row.record && typeof row.record === 'object' ? row.record : {};
-    return {
+    const mapped = {
       ...base,
       round: Number(row.round),
       // appendUserTurn 幂等判据读 dedupKey ?? roundKey；列缺失时回退 record 内字段。
       dedupKey: row.dedup_key ?? base.dedupKey ?? base.roundKey ?? null,
     };
+    // issue #1347 切片 A：把 `append_seq` 作为**非可枚举**元数据带出来，合并腿才能按跨通道入档时序
+    // 归并（`transcript-channels.js#mergeChannelRows` 与 `internal.js#getSessionTranscript` 同口径；
+    // 不带 ⇒ 通道行只会接尾，同轮混写时与内部端点那条 SQL 的 `(round, append_seq)` 顺不同）。
+    // 非可枚举 ⇒ 不进 `deepEqual` / `JSON.stringify` / 折叠层 ⇒ **旧账本逐字不变**这条硬保证不破。
+    if (row.append_seq !== undefined && row.append_seq !== null) {
+      Object.defineProperty(mapped, 'append_seq', { value: row.append_seq, enumerable: false });
+    }
+    return mapped;
   });
+}
+
+/**
+ * 交给引擎的**整本账**（轮通道 + messages 通道的合并视图，issue #1347 切片 A）。
+ *
+ * `load()` 与 `loadRawRows()` 都必须过本函数（#501 那条不变式跟着上推：两者仍看到同一本账，
+ * `foldLedgerRecords(loadRawRows(k)) === load(k)` 依旧逐字同源）。
+ *
+ * 合并口径与旧账本的不变量都在 `./transcript-channels.js#mergeChannelRows`（照上游
+ * `mergeMessageChannelRows`）：messages 表空 ⇒ 返回 `readRoundRows` 的数组**本身** ⇒ 旧账本逐字不变。
+ * events 通道**绝不参与**：契约明写 event 行不进 `load()` / `loadRawRows()` / `listRecoveryRows()`。
+ */
+async function readLedgerRows(client, key) {
+  const roundRows = await readRoundRows(client, key);
+  const messageRows = await selectMessageRows(client, { key });
+  return mergeChannelRows(roundRows, messageRows, key);
 }
 
 /**
@@ -134,8 +165,9 @@ export function createSessionTranscriptStore(client) {
      *  `loadMaxRound` 同样不折（成对探针只认原始行）。 */
     async load(key) {
       // 单一真相源：与 `loadRawRows` 共用同一条 SELECT + 同一份行→record 映射（`readRoundRows`，#501），
-      // 再折叠（与展示面 / runner 镜像同一份 `planFold`，口径漂移会同时被三处用例抓到）。
-      return foldLedgerRecords(await readRoundRows(client, key));
+      // 再叠加 messages 通道的投影（`readLedgerRows`，#1347 切片 A），最后折叠（与展示面 / runner 镜像
+      // 同一份 `planFold`，口径漂移会同时被三处用例抓到）。
+      return foldLedgerRecords(await readLedgerRows(client, key));
     },
     /**
      * 可选原始行锚点探针（issue #501 / erix-agent #714；0.33.0 #765 起是 `appendUserTurn` 快路径
@@ -149,7 +181,47 @@ export function createSessionTranscriptStore(client) {
      * 本站补上即自愈（读侧静默，不 emit `persistence_capability_degraded`）。
      */
     async loadRawRows(key) {
-      return readRoundRows(client, key);
+      return readLedgerRows(client, key);
+    },
+    /**
+     * 必需 events 通道（issue #1347 切片 A，上游 #1255）：写一条事件行，幂等键 `eventKey`。
+     *   · 形状非法 ⇒ `TypeError`，消息以 `appendEvent: ` 开头（引擎只把 `TypeError` 当调用方错）；
+     *   · 同键同载荷 ⇒ `false`（幂等 no-op，不新增行）；同键异载荷 ⇒ 抛 `code === 'dedup_payload_conflict'`
+     *     （既不覆盖也不静默丢弃）；
+     *   · 与轮通道同一个 `client`（红线）：判冲突的 SELECT 必须与 INSERT 同事务。
+     * @param {string} key transcript key（session id）
+     * @param {object} event `{eventKey, kind, round?, payload?, invocationId?, ts?}`
+     * @returns {Promise<boolean>} 是否真落了一条
+     */
+    async appendEvent(key, event) {
+      const problem = eventRowWriteProblem(event);
+      if (problem) throw new TypeError(`appendEvent: ${problem}`);
+      const result = await insertEventRow(client, { runId: key, key, event });
+      if (result.conflict) throw result.conflict;
+      return result.inserted === true;
+    },
+    /** 必需 events 通道读口：**只**回 events 表的行，按 `append_seq` 升序（不污染其余通道）。 */
+    async loadEvents(key) {
+      return selectEventRows(client, { key });
+    },
+    /**
+     * 必需 messages 通道（issue #1347 切片 A，上游 #1270）：写一条消息行，幂等键 `(round, seq)`，
+     * `extId` 是第二唯一键（同 extId 同载荷 ⇒ `false`，异载荷 ⇒ 同一把尺报冲突）。守卫与冲突处置与
+     * `appendEvent` 逐字同纪律。并发不靠 check-then-act：唯一性由迁移 0076 的两把唯一索引兜住。
+     * @param {string} key transcript key（session id）
+     * @param {object} row `{round, seq, role, origin, message, extId?, ts?}`
+     * @returns {Promise<boolean>}
+     */
+    async appendMessage(key, row) {
+      const problem = messageRowWriteProblem(row);
+      if (problem) throw new TypeError(`appendMessage: ${problem}`);
+      const result = await insertMessageRow(client, { runId: key, key, row });
+      if (result.conflict) throw result.conflict;
+      return result.inserted === true;
+    },
+    /** 必需 messages 通道读口：**只**回 messages 表的行（不合成轮行、不折叠），按 `append_seq` 升序。 */
+    async loadMessages(key) {
+      return selectMessageRows(client, { key });
     },
     /**
      * 追加一轮：会话预写行恒为 run_id=NULL / folded=false / folded_payload=NULL（同 PR②a 形态）。

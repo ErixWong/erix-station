@@ -136,6 +136,14 @@ export const STORE_METHODS = new Set([
   'appendRecoveryRow',
   'listRecoveryRows',
   'clearRecoveryRows',
+  // issue #1347 切片 A（erix-agent 0.42/0.44）：messages / events 两条**必需**通道（上游
+  // `REQUIRED_TRANSCRIPT_METHODS` 的四个方法）。**四个必须同进同出**：必需面缺一格，引擎装配期就
+  // TypeError；只放行写不放行读 = 「写了读不回」。闸：`runner/test/agentd-store-route.test.js` 判据②
+  //（白名单每一项都要有 agentd case）与判据③（申报面 = 实现面）。
+  'appendMessage',
+  'loadMessages',
+  'appendEvent',
+  'loadEvents',
   // legacy（0.8.0 recall 退役，非 0.9.0 契约方法）：
   'recall',
 ]);

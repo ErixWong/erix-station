@@ -2,6 +2,8 @@
 // 直接驱动真 `runToolLoop`（erix-agent），store 用最小内存实现（load 返回种子账本；折叠对
 // 纯 user 文本行是恒等操作，与 runner/lib/store.js 的 `load()` 语义一致）。
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
+import { createChannelStub } from '../../portal/test/fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -30,6 +32,8 @@ function makeLedgerStore(ledger) {
     async load() { return structuredClone(rows); },
     async loadRawRows() { return structuredClone(rows); },
     async appendRound(r, record) { rows.push(record); return { inserted: true }; },
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    ...createChannelStub(),
     async loadRunState() { return null; },
     async saveRunState() { return {}; },
     async markRunState() { return {}; },

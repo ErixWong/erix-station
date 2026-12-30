@@ -1,4 +1,6 @@
 import test from 'node:test';
+// #1347 切片 A：不碰通道 ⇒ 账本读多出的那一句 `transcript_messages` 回落成空表。
+import { emptyChannelBranch } from './fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { getSession } from '../src/sessions.js';
@@ -143,6 +145,9 @@ class SessionViewPool {
       const runIds = new Set(params[0] ?? []);
       return { rows: this.textualizedRunIds.filter((runId) => runIds.has(runId)).map((run_id) => ({ run_id })) };
     }
+    // #1347 切片 A：账本读现在多一条 messages 腿（本文件不碰通道 ⇒ 空表）。
+    const channelBranch = emptyChannelBranch(sql);
+    if (channelBranch) return channelBranch;
     throw new Error(`Unexpected SQL: ${sql}`);
   }
 }

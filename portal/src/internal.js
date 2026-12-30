@@ -33,6 +33,13 @@ import {
   recordSubagentTerminalNotification, deliverPendingNotifications, listPendingParentSessions,
 } from './subagent-notify.js';
 import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transcript-payload.js';
+// issue #1347 切片 A：events / messages 两条必需通道的共用件（守卫 + 幂等 SQL + 读回形状）。
+// 与进程内适配器 `transcript-store.js` 同一份 ⇒ 不会出现「store 幂等、端点不幂等」这种单侧可观测行为
+//（先例：恢复行三个端点也是复用 store 层的 SQL）。
+import {
+  messageRowWriteProblem, eventRowWriteProblem,
+  insertMessageRow, selectMessageRows, insertEventRow, selectEventRows,
+} from './transcript-channels.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20 M1：常量下沉叶子模块（§9.7 算术契约注释就在那边）
 // issue #346：引擎侧隐藏「起跑前就被取消」的用户输入——谓词与 `transcript-store.js#readRoundRows` **共用同一份文本**，
 // 本端点是第二个读面（理由与两面都漏一半的现验后果写在那边的 `CANCELLED_INPUT_ENGINE_EXCLUSION` 注释里）。
@@ -2232,11 +2239,36 @@ export async function getSessionTranscript(pool, { container, user, key, claimTo
     // issue #346：引擎 resume 取上文的**真路径**就是本端点（runner 在 FDE 容器里经 `agentd` 打过来，
     // 不经过站内 store 适配器）⇒ 被取消的那句输入必须在这里就滤掉，否则下一个 run 会把它当待办重做。
     // 谓词只从 `transcript-store.js` 导入，不在这里重写（两个读面必须同一本账）。
-    `SELECT round, record, append_seq FROM transcript_rounds
-      WHERE transcript_key = $1 AND (round, append_seq) > ($2::int, $3::bigint)
-        ${CANCELLED_INPUT_ENGINE_EXCLUSION}
-      ORDER BY round ASC, append_seq ASC
-      LIMIT $4`,
+    //
+    // issue #1347 切片 A：**messages 通道的行在本端点就投影成旧 `kind:"message"` 账本行**（口径照上游
+    // `src/store/message-rows.js` 的 `materializeMessageChannelRow`：`dedupKey = <key>:msg:<round>:<seq>`、
+    // `roundKey = <key>:round:<round>`、`messages` 是单元素数组、`ts`/`origin` 缺席就不写键
+    // ⇒ `jsonb_strip_nulls`）。两条硬保证：
+    //   · 旧账本（只有轮行）逐字不变——messages 表空时 UNION 不产生任何行，返回集与改造前同一形状；
+    //   · keyset 游标天然兼容——两张表的 `append_seq` 取同一条全局序列（迁移 0076），
+    //     `(round, append_seq)` 仍是合并后的**全序**，`"<round>:<append_seq>"` 游标不用换格式。
+    // events 通道**不进**这里：契约明写「event 行绝不污染其余通道」。
+    `SELECT round, record, append_seq FROM (
+         SELECT round, append_seq, record FROM transcript_rounds
+          WHERE transcript_key = $1 AND (round, append_seq) > ($2::int, $3::bigint)
+            ${CANCELLED_INPUT_ENGINE_EXCLUSION}
+         UNION ALL
+         SELECT round, append_seq,
+                jsonb_strip_nulls(jsonb_build_object(
+                  'round', round,
+                  'roundKey', transcript_key || ':round:' || round::text,
+                  'dedupKey', transcript_key || ':msg:' || round::text || ':' || seq::text,
+                  'kind', 'message',
+                  'seq', seq,
+                  'messages', jsonb_build_array(message),
+                  'ts', NULLIF(ts, ''),
+                  'origin', NULLIF(origin, '')
+                )) AS record
+           FROM transcript_messages
+          WHERE transcript_key = $1 AND (round, append_seq) > ($2::int, $3::bigint)
+       ) ledger
+       ORDER BY round ASC, append_seq ASC
+       LIMIT $4`,
     [key, curRound, curSeq, lim],
   );
   // 先算游标、再剥 append_seq：`append_seq` 是分页内部列，**绝不进返回集**（0.23 契约：
@@ -2246,6 +2278,105 @@ export async function getSessionTranscript(pool, { container, user, key, claimTo
   const nextCursor = last ? `${Number(last.round)}:${String(last.append_seq)}` : null;
   const records = res.rows.map((r) => ({ round: Number(r.round), ...r.record }));
   return { records, next_cursor: nextCursor };
+}
+
+// ---------------------------------------------------------------------------
+// events / messages 两条必需通道（issue #1347 切片 A，erix-agent 0.42–0.44）。
+//
+// fencing 三件套与轮通道逐字同款（`fetchSession` + `fetchWriterRun` + `assertClaimToken`）；
+// 守卫/幂等/SQL 全在 `./transcript-channels.js`（与进程内适配器 `transcript-store.js` 同一把尺，
+// 不在这里重写）。形状非法 ⇒ 400 `validation_failed`（引擎侧对应的是 `appendMessage`/`appendEvent`
+// 抛 `TypeError`：同一道闸的两个面，判定内容同源）；同键异载荷 ⇒ 409，**零新错误码**：沿用载荷
+// 冲突码 `dedup_payload_conflict` 本身（与恢复行那格的处置同口径——那格另起了
+// `recovery_row_conflict`，本格不必再造一个只在本机存在的码）。
+// ---------------------------------------------------------------------------
+
+/** 通道写入的共同前置：fencing + 体积上限（与轮记录同一个 `MAX_ROUND_BYTES`）。 */
+async function assertChannelWriteFencing(pool, { container, user, key, claimToken, writerRunId, body, field }) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new InternalError(400, 'validation_failed', `${field} 必须是对象`, { en: `${field} must be an object` });
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+  if (bytes > MAX_ROUND_BYTES) {
+    throw new InternalError(400, 'validation_failed', `${field} 请求体超过 ${MAX_ROUND_BYTES} 字节上限`, { en: `${field} request body exceeds the ${MAX_ROUND_BYTES}-byte limit` });
+  }
+  await fetchSession(pool, key, user.id);
+  await fetchWriterRun(pool, writerRunId, user.id, key);
+  await assertClaimToken(pool, writerRunId, claimToken);
+}
+
+/** 把通道件抛出的载荷冲突翻成 HTTP 面（details 带 key + 两份指纹 + 差异顶层字段）。 */
+function channelConflictError(err) {
+  if (err?.code !== DEDUP_CONFLICT_CODE) throw err;
+  throw new InternalError(409, DEDUP_CONFLICT_CODE,
+    `同幂等键已存在且载荷不同（${err.key ?? ''}）`, {
+      details: {
+        key: err.key ?? null,
+        existingFingerprint: err.existingFingerprint ?? null,
+        incomingFingerprint: err.incomingFingerprint ?? null,
+        differingFields: err.differingFields ?? [],
+      },
+      en: 'the same idempotency key already exists with a different payload',
+    });
+}
+
+/** `PUT /api/internal/transcript/:key/messages`：写一条 messages 通道行（幂等键 `(round, seq)`，
+ *  `extId` 是第二唯一键）。同键同载荷 ⇒ `{inserted:false}`；同键异载荷 ⇒ 409。 */
+export async function putSessionMessage(pool, { container, user, key, claimToken, writerRunId, body }) {
+  await assertChannelWriteFencing(pool, { container, user, key, claimToken, writerRunId, body, field: 'message row' });
+  const problem = messageRowWriteProblem(body);
+  if (problem) {
+    throw new InternalError(400, 'validation_failed', `appendMessage: ${problem}`, {
+      details: { reason: problem },
+      en: `appendMessage: ${problem}`,
+    });
+  }
+  let result;
+  try {
+    result = await insertMessageRow(pool, { runId: writerRunId, key, row: body });
+  } catch (err) {
+    return channelConflictError(err);
+  }
+  if (result.conflict) return channelConflictError(result.conflict);
+  return { inserted: result.inserted === true };
+}
+
+/** `GET /api/internal/transcript/:key/messages`：只回 messages 通道的行，按 `append_seq` 升序。 */
+export async function getSessionMessages(pool, { container, user, key, claimToken, writerRunId }) {
+  await fetchSession(pool, key, user.id);
+  await fetchWriterRun(pool, writerRunId, user.id, key);
+  await assertClaimToken(pool, writerRunId, claimToken);
+  const rows = await selectMessageRows(pool, { key });
+  return { rows };
+}
+
+/** `PUT /api/internal/transcript/:key/events`：写一条 events 通道行（幂等键 `eventKey`）。 */
+export async function putSessionEvent(pool, { container, user, key, claimToken, writerRunId, body }) {
+  await assertChannelWriteFencing(pool, { container, user, key, claimToken, writerRunId, body, field: 'event row' });
+  const problem = eventRowWriteProblem(body);
+  if (problem) {
+    throw new InternalError(400, 'validation_failed', `appendEvent: ${problem}`, {
+      details: { reason: problem },
+      en: `appendEvent: ${problem}`,
+    });
+  }
+  let result;
+  try {
+    result = await insertEventRow(pool, { runId: writerRunId, key, event: body });
+  } catch (err) {
+    return channelConflictError(err);
+  }
+  if (result.conflict) return channelConflictError(result.conflict);
+  return { inserted: result.inserted === true };
+}
+
+/** `GET /api/internal/transcript/:key/events`：只回 events 通道的行，按 `append_seq` 升序。 */
+export async function getSessionEvents(pool, { container, user, key, claimToken, writerRunId }) {
+  await fetchSession(pool, key, user.id);
+  await fetchWriterRun(pool, writerRunId, user.id, key);
+  await assertClaimToken(pool, writerRunId, claimToken);
+  const rows = await selectEventRows(pool, { key });
+  return { rows };
 }
 
 function runStateStatusRecord(statusRecord, hasStatusRecord, runState, key) {

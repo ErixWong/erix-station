@@ -17,6 +17,8 @@
 //   ② **不新增重复条目**：`toolCalls.length` 与 0.22 形状一致（生产本来就不重复，别把「去重」当卖点）；
 //   ③ **旧 0.22 账本（无消息行）走折叠后输出逐字节不变**（防误折 / 防过度归一）。
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
+import { createChannelStub } from './fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 
 import { runToolLoop } from 'erix-agent';
@@ -44,6 +46,8 @@ const text = (value) => [{ type: 'text', text: value }];
 function makeStore(records) {
   return {
     async appendRound(key, record) { (records[key] ??= []).push(record); },
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    ...createChannelStub(),
     async load(key) { return [...(records[key] ?? [])]; },
     async saveRunSnapshot() {},
     async loadLatestRunSnapshot() { return undefined; },

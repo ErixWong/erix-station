@@ -7,6 +7,9 @@ import { deriveSessionBoundModelColumn } from './fake-session-model-derive.js'; 
 import { SESSION_BOUND_MODEL_COLUMN } from '../src/llm.js'; // #1088：claim 的 UPDATE…RETURNING 桩需写 runs.model
 
 import { createSessionTextHandler } from './fake-session-text.js';
+// issue #1347 切片 A：`transcript_messages` / `transcript_events` 两条通道的共用仿真（与
+// `portal/test/transcript-store.test.js` 的 fakeClient 共用一份，判据不两处抄）。
+import { createChannelTables, handleTranscriptChannelSql } from './fake-transcript-channels.js';
 
 export class FakeInternalPool {
   constructor(seed = {}) {
@@ -25,6 +28,10 @@ export class FakeInternalPool {
     this.messages = seed.messages ?? [];
     this.events = seed.events ?? [];
     this.rounds = seed.rounds ?? [];
+    // issue #1347 切片 A：两条必需通道（迁移 0076）。`append_seq` 与轮记录**共用一个计数器**
+    //（`this._claim`）——真库是同一个序列（迁移 0016/0076），不共用就测不到「跨通道入档时序」。
+    this.channelTables = seed.channelTables
+      ?? createChannelTables({ nextSeq: () => ++this._claim, messages: seed.transcriptMessages ?? [], events: seed.transcriptEvents ?? [] });
     // ⚠ 快照表相关的桩（`checkpoints` 数组 + 四条 SQL 分支）已随 issue #640 删除；
     //   表由迁移 `0041` DROP，四个 /checkpoint* 端点也不再路由 ⇒ 这里没有可留的语义。
     this.approvals = seed.approvals ?? [];
@@ -613,6 +620,13 @@ export class FakeInternalPool {
       }
       return { rows: [] };
     }
+
+    // ---- issue #1347 切片 A：messages / events 两条通道（transcript_messages / transcript_events）----
+    // 命中即返回；合并读面（`getSessionTranscript` 的 UNION ALL）需要轮记录那一腿 ⇒ 递 readRoundRows。
+    const channelHit = handleTranscriptChannelSql(this.channelTables, sql, params, {
+      readRoundRows: ({ key }) => this.rounds.filter((x) => x.transcript_key === key),
+    });
+    if (channelHit) return channelHit;
 
     // ---- session transcript rounds（issue #81 P2：键 = transcript_key，唯一性 = (key, dedup_key)）----
     if (sql.includes('INSERT INTO transcript_rounds') && sql.includes('transcript_key')) {

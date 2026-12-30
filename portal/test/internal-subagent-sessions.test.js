@@ -11,6 +11,8 @@ import assert from 'node:assert/strict';
 import { createSubagentSession, heartbeat, InternalError } from '../src/internal.js';
 import { getSession } from '../src/sessions.js';
 import { seedClaimable } from './fake-internal-pool.js';
+// #1347 切片 A：本文件不碰 messages/events 通道 ⇒ 那两条 SQL 回落成空表（判据在 transcript-store.test.js）。
+import { emptyChannelBranch } from './fake-transcript-channels.js';
 
 const USER = '11111111-1111-4111-8111-111111111111';
 const OTHER_USER = '22222222-2222-4222-8222-222222222222';
@@ -354,7 +356,7 @@ class Pool {
       const rounds = this.transcript.filter((t) => t.transcript_key === params[0]).map((t) => t.round);
       return { rows: [{ max_round: rounds.length > 0 ? Math.max(...rounds) : null }] };
     }
-    if (q.includes('SELECT round, dedup_key, record FROM transcript_rounds')) {
+    if (q.includes('SELECT round, dedup_key, record') && q.includes('FROM transcript_rounds')) {
       return {
         rows: this.transcript.filter((t) => t.transcript_key === params[0])
           .map((t) => ({ round: t.round, dedup_key: t.dedup_key, record: t.record })),
@@ -431,6 +433,9 @@ class Pool {
     if (/\bFROM users u\b[\s\S]*\bfde_git_accounts\b/i.test(q)) {
       return { rows: this.fdeGitHost ? [{ base_url: this.fdeGitHost }] : [] };
     }
+    // #1347 切片 A：账本读现在多一条 messages 腿（本文件不碰通道 ⇒ 空表）。
+    const channelBranch = emptyChannelBranch(q);
+    if (channelBranch) return channelBranch;
     throw new Error(`假池未登记的语句：${sql.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
   }
 

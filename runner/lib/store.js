@@ -24,6 +24,10 @@
 //   appendRecoveryRow    → PUT /transcript/:key/recovery-rows         （session，issue #500；true/false）
 //   listRecoveryRows     → GET /transcript/:key/recovery-rows          （session，#500；返回**数组**）
 //   clearRecoveryRows    → DELETE /transcript/:key/recovery-rows       （session，#500；true/false 原样透出）
+//   appendMessage        → PUT /transcript/:key/messages              （session，#1347 切片 A；`{inserted}` → boolean）
+//   loadMessages         → GET /transcript/:key/messages               （session，#1347；返回**数组**）
+//   appendEvent          → PUT /transcript/:key/events                （session，#1347；`{inserted}` → boolean）
+//   loadEvents           → GET /transcript/:key/events                 （session，#1347；返回**数组**）
 //   （旧 run 作用域 U5–U9/runstate 端点保留不动，供旧 runner/旧 agentd 兼容——本 adapter 自 P2 起只走 session 端点。
 //   恢复行**没有** run 作用域旧端点可回退：那张新表只有一个键列，agentd 侧 sessionKey 缺失就是抛错。）
 //
@@ -198,6 +202,53 @@ export function makeStore(key, { request, runId }) {
     async clearRecoveryRows(r) {
       const res = await requestWithRetry('clearRecoveryRows', { runId: r });
       return readFlag(res, 'cleared', 'clearRecoveryRows', r);
+    },
+    // ── issue #1347 切片 A：messages / events 两条**必需**通道（erix-agent 0.42 / 0.44）──
+    //
+    // 与恢复行同一套纪律，但**不是同一个重试档**：这两条是账本写（引擎装配期就要求方法在场），
+    // 重试沿用 `withRetry` 缺省的无限退避（agentd 侧同口径）。纪律上逐字沿用 #500 那三行：
+    //   · **不吞错**：同键异 payload 的 `dedup_payload_conflict` 原样往上抛（portal 409 透上来的错对象），
+    //     本层不把它翻译成 `false`——「幂等跳过」与「冲突」在契约里是两个结局；
+    //   · **不把畸形应答翻译成「空」**：读方法只认 `{rows:[…]}`，空数组是合法回答，形状不对当场报；
+    //   · 写方法返回 boolean：`true` = 落了一行，`false` = 重放命中既有行（两个都是成功）。
+    /**
+     * 追加一条 messages 通道行（引擎侧幂等键 = `(round, seq)`；`extId` 另走 UNIQUE）。
+     * @returns {Promise<boolean>} `true` = 写入；`false` = 同键同 payload 的幂等跳过。
+     */
+    async appendMessage(r, record) {
+      const res = await requestWithRetry('appendMessage', { runId: r, record });
+      return readFlag(res, 'inserted', 'appendMessage', r);
+    },
+    /**
+     * 读该 key 的全部 messages 通道行（按**追加顺序**，不排序不折叠——折叠是引擎的事）。
+     * @returns {Promise<object[]>} 数组；空数组 = 该通道没有行。形状不合 ⇒ **抛出去**。
+     */
+    async loadMessages(r) {
+      const res = await requestWithRetry('loadMessages', { runId: r });
+      const rows = res?.rows;
+      if (!Array.isArray(rows)) {
+        throw new Error(`malformed loadMessages response for ${String(r)}`
+          + ` (expected {rows:array}, got ${res === null ? 'null' : typeof rows})`);
+      }
+      return rows;
+    },
+    /**
+     * 追加一条 events 通道行（引擎侧幂等键 = `eventKey`；`ts`/`invocationId` 是墙钟信封，不算差异）。
+     * @returns {Promise<boolean>} `true` = 写入；`false` = 同 eventKey 同 payload 的幂等跳过。
+     */
+    async appendEvent(r, record) {
+      const res = await requestWithRetry('appendEvent', { runId: r, record });
+      return readFlag(res, 'inserted', 'appendEvent', r);
+    },
+    /** 读该 key 的全部 events 通道行（按落盘顺序）；同 `loadMessages` 的「形状不对 ⇒ 抛」纪律。 */
+    async loadEvents(r) {
+      const res = await requestWithRetry('loadEvents', { runId: r });
+      const rows = res?.rows;
+      if (!Array.isArray(rows)) {
+        throw new Error(`malformed loadEvents response for ${String(r)}`
+          + ` (expected {rows:array}, got ${res === null ? 'null' : typeof rows})`);
+      }
+      return rows;
     },
   };
 }

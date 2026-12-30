@@ -37,7 +37,7 @@
 //   `ctx.resumePendingTools = pendingTools.filter((t) => replayableToolUses.has(t))`，
 // 而 `replayableToolUses` 只有在**同批更早的一个 `tool_use` 被判定为已完成**时才纳入后面缺失的那些；
 // 那个判定读的是 `ctx.resumeExecutedToolIds`，它的唯一来源是账本的 `tool-executed` **恢复行**
-// （`readExecutedToolIdRecoveryRows`）。**#500 之前**本站没有恢复行，而 0.33.0 起**不再回落快照**
+// （`readToolResultToolUseIds`）。**#500 之前**本站没有恢复行，而 0.33.0 起**不再回落快照**
 // ⇒ `resumeExecutedToolIds` 恒空 ⇒ `resumePendingTools` 恒空 ⇒ `orchestrator.js:5208` 里那个读
 // `replayPolicy` 的分支根本进不去。——**这一段现在是历史**（三件套已在 `runner/lib/store.js`），
 // 它解释的是「为什么当年那组断言恒绿」，不是今天的现场；今天的现场见
@@ -70,6 +70,8 @@
 //   ⇒ **未标注同样落 `"unsafe"`**。所以下面用 `test('…显式声明…')` 单独钉「声明必须在」，
 //   并用 `test('…replay:"safe"…')` 钉住真正能红的方向（改成 safe ⇒ 真的重放 ⇒ 主口径变红）。
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
+import { createChannelStub } from '../../portal/test/fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -122,6 +124,8 @@ function makeStore({ recoveryRows = false } = {}) {
   const store = {
     // 轮记录**按到场顺序**保存：引擎读侧靠 `foldLedgerMessages` 按到场顺序折消息，
     // 这里只回原序（同轮多条消息的分片行有自己的 kind/seq，不能按 round 重排）。
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    ...createChannelStub(),
     async appendRound(key, record) {
       if (!records.has(key)) records.set(key, []);
       records.get(key).push(record);

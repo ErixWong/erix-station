@@ -31,15 +31,18 @@ const ORDERED_READS = [
   ['internal.js', 'WHERE run_id = $1 AND round > $2', /ORDER BY round ASC, append_seq ASC LIMIT \$3/],
   // issue #338：session 读路径改成 `(round, append_seq)` 真 keyset——断点两列都得进谓词，
   // 否则页边界切在一轮肚子里就会丢行（旧锚点 `AND round > $2` 已随该修复退役）。
-  ['internal.js', 'WHERE transcript_key = \$1 AND (round, append_seq) > (\$2::int, \$3::bigint)', /ORDER BY round ASC, append_seq ASC/],
+  // ⚠ #1347 切片 A：这一条读面改成了 `transcript_rounds ⊕ transcript_messages` 的 UNION ALL ⇒ 锚点到
+  //   `ORDER BY round ASC, append_seq ASC` 之间隔着投影那一腿（>400 字符）⇒ 本条单独放宽窗口。
+  //   放宽的是**距离**，不是判据：两张表的行都必须汇到同一条 `(round, append_seq)` 排序上。
+  ['internal.js', 'WHERE transcript_key = \$1 AND (round, append_seq) > (\$2::int, \$3::bigint)', /ORDER BY round ASC, append_seq ASC/, 1400],
 ];
 
 test('0.16.0 同 round 保序：所有 transcript_rounds 多行读 SQL 按 append_seq 排序', () => {
-  for (const [file, anchor, expected] of ORDERED_READS) {
+  for (const [file, anchor, expected, windowChars] of ORDERED_READS) {
     const src = read(file);
     const idx = src.indexOf(anchor);
     assert.ok(idx >= 0, `${file} 应包含读取点「${anchor}」`);
-    const window = src.slice(idx, idx + 400);
+    const window = src.slice(idx, idx + (windowChars ?? 400));
     assert.match(window, expected, `${file} 的读取点「${anchor}」必须按 append_seq 保序`);
   }
 });

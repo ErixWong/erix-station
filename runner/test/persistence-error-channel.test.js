@@ -13,6 +13,8 @@
 //   ③ worker.js 源码哨兵 ⇒ 钉「接线还在」：删掉 `diagnostics` 那一段 ⇒ 事件又变回 0 行，本格变红。
 //      （行为格①**不会**因为摘掉本站接线而变红——它自己传了 diagnostics，所以必须有③。）
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
+import { createChannelStub } from '../../portal/test/fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,6 +30,8 @@ const TRANSCRIPT_KEY = 'sess-persistence-error-1'; // 引擎 store key = transcr
 function brokenStore() {
   return {
     async appendRound() { throw new Error('fake: host rejected the round (1MB cap)'); },
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    ...createChannelStub(),
     async load() { return null; },
     // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 桩已随 issue #640 删（0.33.0 引擎不再调）。
   };

@@ -7,6 +7,8 @@
 // 每个子键「取不到就不写」、非对象 ⇒ 整个 `facts` 不出现，同时既有三键 `summaryText`/`summarySource`/
 // `truncated` 与 `hasSummary` 一字不动。
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（判据与产品同源）。
+import { createChannelStub } from './fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 
 import { runToolLoop } from 'erix-agent';
@@ -26,6 +28,8 @@ const text = (value) => [{ type: 'text', text: value }];
 function makeStore(records) {
   return {
     async appendRound(key, record) { (records[key] ??= []).push(record); },
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    ...createChannelStub(),
     async load(key) { return [...(records[key] ?? [])]; },
     async saveRunSnapshot() {},
     async loadLatestRunSnapshot() { return undefined; },

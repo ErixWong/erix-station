@@ -25,14 +25,37 @@ import { STORE_METHODS } from '../lib/ipc.js';
 // `./store-contract-surface.js`（唯一一份），`agentd-store-route.test.js` 的 #501 判据 2/3 复用同一份。
 import {
   UPSTREAM_CONTRACT_METHODS, RETIRED_STORE_METHODS, DECLARED_OPTIONAL_CAPABILITIES,
+  LEGACY_STORE_METHODS,
 } from './store-contract-surface.js';
+// issue #1347 切片 A：messages / events 两条必需通道的共用桩（与站内同一把尺）。
+import { createChannelStub } from '../../portal/test/fake-transcript-channels.js';
+
+/**
+ * 交给上游套件的**契约视图**（issue #1347 切片 A / erix-agent 0.44）：run-state 四方法已从契约面移出
+ * 并被上游正向钉住「不得再现」⇒ 视图里必须看不到。本站实现本切片不删，只喂给上游时剔掉；
+ * 剔除名单直接读 `store-contract-surface.js` 的 `LEGACY_STORE_METHODS`（`recall` 除外，它仍是本站代理）。
+ */
+function contractContractView(store) {
+  const view = { ...store };
+  for (const method of LEGACY_STORE_METHODS) {
+    if (method !== 'recall') delete view[method];
+  }
+  return view;
+}
 
 /** 内存 IPC peer 桩：模拟 agentd → portal internal 端点的 store 语义。 */
+/** 入库前拍一次 JSON 往返：真 portal 落的是 jsonb 列（`JSON.stringify`），`undefined` 成员自然消失；
+ * `structuredClone` 会把它们留下 ⇒ 两份本应相等的正文被指纹判成不等（上游 #1251 就钉这个）。 */
+const jsonClone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value ?? null)));
+
 function createFakeAgentdPeer() {
   const transcripts = new Map(); // runId -> round records[]
   const runStates = new Map();   // runId -> object
   const runStateStatuses = new Map(); // runId -> {status}
   const recoveryRows = new Map(); // runId -> 恢复行 [{dedupKey, record}]（数组序 = append_seq）
+  // issue #1347 切片 A：两条必需通道。幂等/冲突/守卫复用站内共用件（判据从 `portal/src/transcript-channels.js`
+  // 导），不在 runner 侧另抄一把尺——那正是 #501 的老病。
+  const channels = createChannelStub();
 
   const peer = {
     calls: [],
@@ -45,7 +68,7 @@ function createFakeAgentdPeer() {
           // 幂等判据 = dedupKey（同 dedupKey 同内容 → no-op；folded false→true → UPDATE；
           // 同 dedupKey 不同 body → round_conflict）。无 dedupKey 的契约记录（ROUND_1 等）视为唯一追加。
           const list = transcripts.get(runId) ?? [];
-          const record = structuredClone(args.record);
+          const record = jsonClone(args.record);
           // 键的取法 = 上游 recordKey / runner lib/ipc.js normalizeRoundRecord 同式
           // （dedupKey ?? roundKey ?? `<key>:round:<n>`；原先的 `__auto:<n>` 自造哨兵会让契约
           // 第 22 条的隐式键断言与「同 payload 重放幂等」双双失效）。
@@ -88,6 +111,16 @@ function createFakeAgentdPeer() {
         }
         case 'recall':
           return { text: '' };
+        // issue #1347 切片 A：四条必需通道方法（= agentd 四个 case 打的那两个端点）。
+        // 写回 `{inserted}`、读回 `{rows}`：与 portal `internal.js` 逐字同形（store 层只认这两个键）。
+        case 'appendMessage':
+          return { inserted: await channels.appendMessage(runId, jsonClone(args.record)) };
+        case 'loadMessages':
+          return { rows: await channels.loadMessages(runId) };
+        case 'appendEvent':
+          return { inserted: await channels.appendEvent(runId, jsonClone(args.record)) };
+        case 'loadEvents':
+          return { rows: await channels.loadEvents(runId) };
         case 'markRunState': {
           runStateStatuses.set(runId, { status: args.state, runId });
           return { ok: true };
@@ -209,7 +242,7 @@ test('STORE_METHODS：必需/可选契约与 status 读接口在 IPC 白名单�
 //   ⇒ 本文件的 peer 桩不再实现快照方法，上面的反向自证钉住「不得再加回来」。
 transcriptStoreContract('station-ipc-store', async () => {
   const peer = createFakeAgentdPeer();
-  return makeStore('contract-run', { request: (method, args) => peer.handle(method, args) });
+  return contractContractView(makeStore('contract-run', { request: (method, args) => peer.handle(method, args) }));
 }, { optionalCapabilities: DECLARED_OPTIONAL_CAPABILITIES });
 
 test('station-ipc-store：agentd 写入失败向上抛（IPC error 透传，fail-closed 语义）', async () => {

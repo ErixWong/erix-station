@@ -29,7 +29,7 @@ import { handleStoreRequest, InternalError } from '../agentd.js';
 
 const KEY = 'sess-500-adapter';
 
-/** 引擎 `buildToolExecutedRecoveryRow` 的产物形状（`src/store/recovery-rows.js`）。 */
+/** 引擎 `buildUnledgeredToolResultRecoveryRow` 的产物形状（`src/store/recovery-rows.js`）。 */
 const executedRow = (round, toolUseId, ts = '2026-11-16T00:00:00.000Z') => ({
   round,
   roundKey: `${KEY}:round:${round}`,
@@ -279,10 +279,10 @@ test('#500 ④ 真机文案（有执行证据）：账本里躺着 tool-executed
 
   // 同一种挂起形状，但账本里**有**该调用的 `tool-executed` 行（= 执行器返回过、结果行没写成）。
   // 直接用引擎的 builder 造那一行（本站不自己拼 dedupKey）。
-  const { buildToolExecutedRecoveryRow } = await import(
+  const { buildUnledgeredToolResultRecoveryRow } = await import(
     new URL('../../node_modules/erix-agent/src/store/recovery-rows.js', import.meta.url)
   );
-  await store.appendRecoveryRow(KEY, buildToolExecutedRecoveryRow({ runId: KEY, round: 1, toolUseId: 'call-crash' }));
+  await store.appendRecoveryRow(KEY, buildUnledgeredToolResultRecoveryRow({ runId: KEY, round: 1, toolUseId: 'call-crash' }));
   await store.appendRound(KEY, {
     round: 1, dedupKey: `${KEY}:msg:1:0`, kind: 'message', seq: 0,
     messages: [{ role: 'assistant', content: [{ type: 'text', text: '我去跑个长命令' }, { type: 'tool_use', id: 'call-crash', name: 'shell', input: { command: 'sleep 240' } }] }],

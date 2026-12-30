@@ -29,6 +29,8 @@ import assert from 'node:assert/strict';
 import { createRecoveryRowStore, createSessionTranscriptStore } from '../src/transcript-store.js';
 import { DEDUP_CONFLICT_CODE } from '../src/transcript-payload.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
+// #1347 切片 A：本文件的用例不碰通道，但产品每次账本读都会多问一句 `transcript_messages` ⇒ 回落成空表。
+import { emptyChannelBranch } from './fake-transcript-channels.js';
 
 const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
 const pgFixture = URL_VALUE ? createPgFixture(URL_VALUE, { prefix: 'w500' }) : null;
@@ -36,7 +38,7 @@ const pgFixture = URL_VALUE ? createPgFixture(URL_VALUE, { prefix: 'w500' }) : n
 const KEY = 'sess-500-1';
 const OTHER_KEY = 'sess-500-2';
 
-/** 引擎 `buildToolExecutedRecoveryRow` 的形状（`src/store/recovery-rows.js`，逐字段照抄）。 */
+/** 引擎 `buildUnledgeredToolResultRecoveryRow` 的形状（`src/store/recovery-rows.js`，逐字段照抄）。 */
 const executedRow = (runId, { round = 3, toolUseId = 'call-7f', ts = '2026-11-16T00:00:00.000Z' } = {}) => ({
   round,
   roundKey: `${runId}:round:${round}`,
@@ -132,6 +134,9 @@ function fakeRecoveryClient() {
         rows.push(...keep);
         return { rows: Array.from({ length: removed }, () => ({ 1: 1 })), rowCount: removed };
       }
+      // #1347 切片 A：通道两表在本文件是用不到的空表（账本读现在多一条 messages 腿）。
+      const channelBranch = emptyChannelBranch(s);
+      if (channelBranch) return channelBranch;
       // 轮记录表被碰了就要看得见（红线④的负向半边：恢复行的任何一条 SQL 都不许打到 transcript_rounds）
       if (/transcript_rounds/i.test(s)) throw new Error(`恢复行路径不该碰 transcript_rounds：${s.slice(0, 90)}`);
       throw new Error(`fake 不认识的 SQL（产品新加了读点，请同步 fake）：${s.slice(0, 110)}`);
@@ -309,10 +314,10 @@ function roundsHandler(rows) {
       });
       return { rows: [{ id: `tr${seq}` }], rowCount: 1 };
     }
-    if (/^SELECT round, dedup_key, record FROM transcript_rounds\b/i.test(s)) {
+    if (/^SELECT round, dedup_key, record(, append_seq)? FROM transcript_rounds\b/i.test(s)) {
       const list = rows.filter((r) => r.transcript_key === params[0])
         .sort((a, b) => a.append_seq - b.append_seq)
-        .map((r) => ({ round: r.round, dedup_key: r.dedup_key, record: r.record }));
+        .map((r) => ({ round: r.round, dedup_key: r.dedup_key, record: r.record, append_seq: r.append_seq }));
       return { rows: list, rowCount: list.length };
     }
     if (/^SELECT MAX\(round\) AS max_round FROM transcript_rounds\b/i.test(s)) {
@@ -338,7 +343,7 @@ try {
 
 test('#500 对拍：上游三个 builder 造出来的行，本站写侧一律收（本站不是第二把尺）', async () => {
   const built = [
-    upstream.buildToolExecutedRecoveryRow({ runId: KEY, round: 3, toolUseId: 'call-7f' }),
+    upstream.buildUnledgeredToolResultRecoveryRow({ runId: KEY, round: 3, toolUseId: 'call-7f' }),
     upstream.buildUnledgeredToolResultRecoveryRow({
       runId: KEY, round: 3, toolUseId: 'call-7f',
       toolResult: { type: 'tool_result', tool_use_id: 'call-7f', content: 'ok' },
@@ -352,7 +357,7 @@ test('#500 对拍：上游三个 builder 造出来的行，本站写侧一律收
   }
   // 引擎读侧也认这批行（本站存的形状 = 引擎读得回的形状）。
   const rows = await store(client).listRecoveryRows(KEY);
-  assert.deepEqual([...upstream.readExecutedToolIdRecoveryRows(rows)], ['call-7f']);
+  assert.deepEqual([...upstream.readToolResultToolUseIds(rows)], ['call-7f']);
   assert.deepEqual(upstream.readPartialTextRecoveryRounds(rows), [4]);
 });
 
@@ -365,7 +370,7 @@ test('#500 对拍：上游读侧守卫会抛的行，本站写侧也拒（两道
   for (const { label, row } of malformed) {
     // 上游：读侧抛（不是静默跳过 —— 那是本切片要防的那个错）。
     assert.throws(
-      () => upstream.readExecutedToolIdRecoveryRows([row]),
+      () => upstream.readToolResultToolUseIds([row]),
       /malformed on field/,
       `${label}：上游读侧守卫必须抛（本站若静默收下就和引擎各说各话）`,
     );
@@ -384,7 +389,7 @@ test('#500 红线：本站读面把畸形行原样交出去，由引擎抛 recov
   });
   const rows = await store(client).listRecoveryRows(KEY);
   assert.equal(rows.length, 1, '本站一个都不滤（滤掉 = 把唯一的执行证据当没有）');
-  assert.throws(() => upstream.readExecutedToolIdRecoveryRows(rows), /malformed on field "toolUseId"/,
+  assert.throws(() => upstream.readToolResultToolUseIds(rows), /malformed on field "toolUseId"/,
     '抛错发生在引擎那一侧（它包成 recovery_rows_unreadable），不是被本站吞掉');
 });
 
@@ -393,7 +398,7 @@ test('#500 未认识的 recoveryEvent 原样透传（前向兼容：新事件不
   const future = { ...executedRow(KEY), recoveryEvent: 'tool-reaped-by-something-new' };
   assert.equal(await store(client).appendRecoveryRow(KEY, future), true, '本站不收字段清单，只认 kind');
   const rows = await store(client).listRecoveryRows(KEY);
-  assert.deepEqual([...upstream.readExecutedToolIdRecoveryRows(rows)], [],
+  assert.deepEqual([...upstream.readToolResultToolUseIds(rows)], [],
     '引擎侧忽略未知事件（契约里唯一那条前向兼容承诺），本站也不替它挑行');
 });
 

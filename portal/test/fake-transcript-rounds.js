@@ -136,13 +136,14 @@ export function fakeTranscriptRounds({ rows = [], clock = null, cancelledMessage
     }
 
     // ---- 全量 load（0.16.0 起必须按 append_seq 出序）----
-    if (/^SELECT round, dedup_key, record FROM transcript_rounds\b/i.test(s)
+    if (/^SELECT round, dedup_key, record(, append_seq)? FROM transcript_rounds\b/i.test(s)
       && /WHERE transcript_key = \$1/i.test(s)) {
       const rows = state.rows
         .filter((r) => r.transcript_key === params[0])
         .sort((a, b) => (Number(a.round) - Number(b.round))
           || (Number(a.append_seq ?? a.created_at ?? 0) - Number(b.append_seq ?? b.created_at ?? 0)))
-        .map((r) => ({ round: r.round, dedup_key: r.dedup_key, record: r.record }));
+        // #1347 切片 A：全量读现在 select `append_seq`（合并腿要靠它定跨通道时序）⇒ fake 把这一列也给回去。
+        .map((r) => ({ round: r.round, dedup_key: r.dedup_key, record: r.record, append_seq: r.append_seq }));
       // issue #346 引擎侧过滤的仿真。谓词从 SQL 文本里读（变异支点）：产品没写 `NOT EXISTS`/`split_part`
       // 就不仿真 ⇒ 「被取消的那轮不得交给引擎」那条断言会红，而不是「fake 永远替产品过滤」的假绿。
       const filtersCancelled = /NOT EXISTS/i.test(s) && /FROM messages\b/i.test(s)
