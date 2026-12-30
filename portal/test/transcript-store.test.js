@@ -19,11 +19,12 @@ import { transcriptRecordKey, payloadFingerprint } from '../src/transcript-paylo
 import { splitPart } from './fake-transcript-rounds.js';
 // issue #1347 切片 A：两条必需通道的共用仿真（与 `fake-internal-pool.js` 共用一份）。
 import { createChannelTables, handleTranscriptChannelSql, channelFacts } from './fake-transcript-channels.js';
+import { createFoldTables, handleTranscriptFoldSql } from './fake-transcript-folds.js';
 import { transcriptStoreContract } from 'erix-agent/contract-tests';
 
 /** 记录 SQL 流水的内存 client；transcriptRows 模拟部分唯一索引 (transcript_key, dedup_key)。 */
 function fakeClient(rows = [], { cancelledMessageIds = [], channels = createChannelTables() } = {}) {
-  const state = { rows, insertAttempts: 0, channels };
+  const state = { rows, insertAttempts: 0, channels, folds: createFoldTables() };
   const cancelled = new Set(cancelledMessageIds);
   const order = [];
   const client = {
@@ -79,6 +80,13 @@ function fakeClient(rows = [], { cancelledMessageIds = [], channels = createChan
       {
         const hit = handleTranscriptChannelSql(channels, sql, params, {
           readRoundRows: ({ key }) => state.rows.filter((r) => r.transcript_key === key),
+        });
+        if (hit) return hit;
+      }
+      // issue #1347 切片 C：折叠通道（loadFolds 的 SELECT / appendFold 的 INSERT+seed 播种读；乐观重试无锁）。
+      {
+        const hit = handleTranscriptFoldSql(state.folds, sql, params, {
+          readRoundRecords: ({ key }) => state.rows.filter((r) => r.transcript_key === key),
         });
         if (hit) return hit;
       }
@@ -193,6 +201,8 @@ const sqlTrace = (order) => order.map((entry) => {
   // 也不许被归进轮记录那条腿（两者是不同的表）。
   if (s.startsWith('SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra FROM transcript_messages')) return 'messagesChannelRead';
   if (s.startsWith('SELECT event_key, kind, round, payload, invocation_id, ts, append_seq, extra FROM transcript_events')) return 'eventsChannelRead';
+  // issue #1347 切片 C：`load`/`loadRawRows` 又多一条折叠通道读腿（读侧投影，`transcript-folds.js#selectFoldRows`）。
+  if (s.startsWith('SELECT transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds, title, description, tokens_before, tokens_after, created_at, extra FROM transcript_folds')) return 'foldsChannelRead';
   if (s.startsWith('INSERT INTO transcript_messages')) return 'appendMessage';
   if (s.startsWith('INSERT INTO transcript_events')) return 'appendEvent';
   return `other:${s.slice(0, 24)}`;
@@ -214,7 +224,7 @@ test('探针（a）：全新预写走点查快路径，全程不调 store.load�
   // **共用同一条 SELECT**，故在本流水里被 `sqlTrace` 认作一个 `load` 形状。这里是**恰好一条**（探针），
   // 不是引擎退回去 `store.load`；无多余读取的防护意图与旧版一致。
   assert.deepEqual(
-    sqlTrace(order), ['loadByDedupKey', 'loadMaxRound', 'load', 'messagesChannelRead', 'appendRound'],
+    sqlTrace(order), ['loadByDedupKey', 'loadMaxRound', 'load', 'messagesChannelRead', 'foldsChannelRead', 'appendRound'],
     `点查未命中 → MAX(round) → loadRawRows 探针（#501）→ appendRound；实际 SQL 流水：${sqlTrace(order).join(' → ')}`,
   );
   // #1347 切片 A：那一条 `messagesChannelRead` 是探针读账本时的**合并投影腿**（与轮记录同一次读）。
@@ -290,13 +300,13 @@ test('探针（e）：两探针与 load/appendRound 同经**传入的事务 clie
   await store.appendRound(KEY, { round: 3, dedupKey: 'dk', messages: [] });
   assert.deepEqual(
     sqlTrace(seen),
-    ['loadByDedupKey', 'loadMaxRound', 'load', 'messagesChannelRead', 'appendRound'],
+    ['loadByDedupKey', 'loadMaxRound', 'load', 'messagesChannelRead', 'foldsChannelRead', 'appendRound'],
     '四次读写（+#1347 的合并投影腿）全部落在注入 client 上',
   );
   assert.deepEqual(seen.map((entry) => entry.params), [
     [KEY, 'dk'], [KEY], [KEY],
-    // #1347 切片 A：合并投影的通道读腿（只带 key，与轮记录同经这个注入 client ⇒ 事务红线不变）。
-    [KEY],
+    // #1347 切片 A：合并投影的 messages 通道读腿（只带 key）；#1347 切片 C：再加一条折叠通道读腿。
+    [KEY], [KEY],
     [KEY, 'dk', 3, JSON.stringify({ round: 3, dedupKey: 'dk', messages: [] }), JSON.stringify([])],
   ]);
 });

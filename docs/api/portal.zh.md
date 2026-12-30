@@ -5749,6 +5749,8 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | S8 | `PUT /api/internal/transcript/:key/messages` | store：`appendMessage`（#1347 切片 A）| `UNIQUE (transcript_key, round, seq)` + 部分唯一 `(transcript_key, ext_id)` + payload 指纹 |
 | S9 | `GET /api/internal/transcript/:key/events` | store：`loadEvents`（events 通道，#1347 切片 A）| 只读；空 = `{rows:[]}`，永不 204 |
 | S10 | `PUT /api/internal/transcript/:key/events` | store：`appendEvent`（#1347 切片 A）| `UNIQUE (transcript_key, event_key)` + payload 指纹 |
+| S11 | `GET /api/internal/transcript/:key/folds` | store：`loadFolds`（折叠事实通道，#1347 切片 C，可选能力）| 只读；空 = `{rows:[]}`，永不 204 |
+| S12 | `PUT /api/internal/transcript/:key/folds` | store：`appendFold`（#1347 切片 C，可选能力）| 返回落账整行（含 store 分配 `seq`）；`seq` 从「本通道 ∪ 轮记录 foldedFacts」分配；`UNIQUE (transcript_key, seq)` + 部分唯一 `(transcript_key, fold_id)` |
 | — | `GET /api/internal/stream` | SSE 下行通道（§9.12） | — |
 
 > usage **不单设端点**：随 U2 终态载荷上报（§9.9）。

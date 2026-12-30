@@ -1311,6 +1311,18 @@ erix-agent 0.42–0.44 把 `events` 与 `messages` 两条通道升成 `Transcrip
 
 **写入方 / 读取方**：写 = `portal/src/internal.js`（`putSessionMessage` / `putSessionEvent`），由 runner `agentd` 打 `/api/internal/transcript/:key/messages` / `/events`（与轮通道同一套 writer fencing）；进程内 = `portal/src/transcript-store.js`。读 = 引擎（`loadMessages` / `loadEvents` / 合并后的 `load`）与会话展示投影。
 
+### 1.57 `transcript_folds` —— 折叠事实独立通道（issue #1347 切片 C，迁移 `0078`）
+
+> 来源：增量迁移 [`deploy/migrations/0078-transcript-folds.sql`](../../deploy/migrations/0078-transcript-folds.sql) —— 唯一来源；baseline `docs/data/schema.sql` 已冻结、不含本表。
+
+erix-agent 0.44 不再把 `foldedFacts` 写进轮记录（上游 #1284 phase 3-d）；一条折叠现在是本表里的一条事实（上游 `appendFold` / `loadFolds`，**可选** `TranscriptStore` 能力——两法必须齐备，否则引擎退回轮记录老路并报 `store_folds_channel_absent`）。
+
+- `id uuid PK`、`transcript_key text NOT NULL`（= store 键 / sessionId）、`seq int NOT NULL CHECK (seq > 0)`（store 分配）、`fold_id text`（可空，幂等键）、`cut_round int`、`cut_msg_seq int`、`from_round int`、`rounds int`、`title text`、`description text`（正文原样；旧机械折叠的哨兵首行在读取时剥掉）、`tokens_before int`、`tokens_after int`、`created_at text`（ISO 串原样保留）、`extra jsonb NOT NULL DEFAULT '{}'::jsonb`（未知顶层键，与 messages/events 同纪律）。按上游 `FOLD_RECORD_COLUMNS` 十二列——**无 `origin` / `source` / `strategy` 列**。
+- **`seq`** 由 store 乐观重试分配（无 advisory 锁；调用方是否持有事务都成立）：每轮从合并集「本通道 ∪ 轮记录 `foldedFacts`」播种，按 `foldId` 幂等（同 `foldId` 已落账 ⇒ 返回既有行、不新增），否则取合并最大 `seq + 1`（严格递增）并 `INSERT ... ON CONFLICT DO NOTHING RETURNING`；撞唯一键（并发同 `seq` / 同 `foldId`）⇒ 重读后再试（有界次数）。**不参与跨通道 `append_seq`**（那个只有 rounds/messages/events 共用）——`loadFolds` 按本表 `seq ASC` 排序。
+- 幂等：`UNIQUE (transcript_key, seq)`（严格递增的 DB 兜底）+ 部分唯一 `(transcript_key, fold_id) WHERE fold_id IS NOT NULL`。写用 `ON CONFLICT DO NOTHING` + 重读裁决（绝不把裸 `23505` 抛进调用方事务）；读轮记录失败 ⇒ fail-closed 抛错（绝不只从通道播种 `seq`）。
+- **读侧投影**（`portal/src/transcript-folds.js#projectFoldFactsOntoRoundRecords`）：折叠行投回切点轮记录上的 `foldedFacts = {text, title?, from, to, rounds, bytes, foldId, seq}`（description 空 ⇒ 不写 `text` 键；旧记录已带 `foldedFacts`（旧账本）⇒ 一个字节不覆盖；无折叠行 ⇒ 返回入参数组同一引用）。在 `readLedgerRows` 内应用，故 `load` / `loadRawRows` / `getSessionTranscript` 与会话展示读同一本账；events 不参与。
+- **写入方 / 读取方**：写 = `portal/src/internal.js#putSessionFold` → `PUT /api/internal/transcript/:key/folds`（返回落账整行，含 store 分配的 `seq`），经 runner `agentd` `appendFold`；读 = `getSessionFolds` / `loadFolds` 加上面的投影。
+
 ---
 
 ## 2. 状态机

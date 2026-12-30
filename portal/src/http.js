@@ -7849,6 +7849,23 @@ async function handleInternal(req, res, ctx, url) {
       }
       throw methodNotAllowed();
     }
+    // issue #1347 切片 C（erix-agent 0.44 折叠通道，可选能力）：`appendFold`/`loadFolds` 各一对。
+    // 与 messages/events 同 fencing（`?run_id=` + `X-Claim-Token`）与同体积上限（一条折叠行量级与轮行相当）。
+    // 写 ⇒ 200 **落账整行**（含 store 分配的 `seq`），**不是** `{inserted}`（对齐上游 `appendFold`）；
+    // 读 ⇒ 200 `{rows}`，空 = `{rows:[]}` ⇒ **永不 204**（runner 侧只认 `{rows:[…]}`，空与读坏分开）。
+    if (sub === '/folds') {
+      if (req.method === 'GET') {
+        const result = await internal.getSessionFolds(ctx.pool, base);
+        return sendJson(res, 200, result); // {rows:[…]}，按 seq 升序
+      }
+      if (req.method === 'PUT') {
+        requireJson(req);
+        const body = await readJsonBody(req, INTERNAL_ROUND_LIMIT);
+        const result = await internal.putSessionFold(ctx.pool, { ...base, body });
+        return sendJson(res, 200, result); // 落账整行（含 seq）
+      }
+      throw methodNotAllowed();
+    }
     // （旧 `/transcript/:key/runstate` 的 PUT/GET 两面已随 issue #1347 切片 B 删除，见上面注释。）
     // #1031 第5片：`/api/internal/sessions/*` 未匹配子路径的兜底 404。
     return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));

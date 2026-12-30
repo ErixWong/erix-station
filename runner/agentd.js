@@ -1540,6 +1540,28 @@ async function handleStoreRequest(ctx, method, args, deps = {}, writer = null) {
       });
       return r.data; // {rows:[…]}
     }
+    // issue #1347 切片 C（erix-agent 0.44）：折叠事实**独立通道**（session 作用域，同四方法模式）。
+    // appendFold 返回**落账整行**（含 store 分配的 `seq`）透传；loadFolds 透传 `{rows}`（空 = 空数组）。
+    case 'appendFold': {
+      const key = assertSessionKey(w, args);
+      const row = args?.record ?? null;
+      const r = await withRetry(
+        () => request('PUT', `/transcript/${encodeURIComponent(key)}/folds${writerQs}`, { body: row, claimToken: w.claimToken }),
+        { what: `appendFold key=${key} fold=${String(row?.foldId)}` },
+      );
+      return r.data; // 落账整行（含 seq）
+    }
+    case 'loadFolds': {
+      const key = assertSessionKey(w, args);
+      const r = await withRetry(
+        () => request('GET', `/transcript/${encodeURIComponent(key)}/folds${writerQs}`, { claimToken: w.claimToken }),
+        { what: `loadFolds key=${key}` },
+      );
+      log('info', 'store loadFolds', {
+        session_key: key, rows: Array.isArray(r?.data?.rows) ? r.data.rows.length : null,
+      });
+      return r.data; // {rows:[…]}
+    }
     default:
       throw new Error(`unknown store method: ${method}`);
   }

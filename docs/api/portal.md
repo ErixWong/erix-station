@@ -5773,6 +5773,8 @@ Three key points:
 | S8 | `PUT /api/internal/transcript/:key/messages` | store: `appendMessage` (#1347 slice A) | `UNIQUE (transcript_key, round, seq)` + partial unique `(transcript_key, ext_id)` + payload fingerprint |
 | S9 | `GET /api/internal/transcript/:key/events` | store: `loadEvents` (events channel, #1347 slice A) | read-only; empty = `{rows:[]}`, never 204 |
 | S10 | `PUT /api/internal/transcript/:key/events` | store: `appendEvent` (#1347 slice A) | `UNIQUE (transcript_key, event_key)` + payload fingerprint |
+| S11 | `GET /api/internal/transcript/:key/folds` | store: `loadFolds` (fold-facts channel, #1347 slice C, optional) | read-only; empty = `{rows:[]}`, never 204 |
+| S12 | `PUT /api/internal/transcript/:key/folds` | store: `appendFold` (#1347 slice C, optional) | returns the booked row incl. store-assigned `seq`; `seq` allocated from "channel ∪ round foldedFacts"; `UNIQUE (transcript_key, seq)` + partial unique `(transcript_key, fold_id)` |
 | — | `GET /api/internal/stream` | the SSE downstream channel (§9.12) | — |
 
 > usage **gets no endpoint of its own**: it is reported with the U2 terminal payload (§9.9).

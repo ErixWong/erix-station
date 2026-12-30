@@ -29,6 +29,10 @@ import {
   insertMessageRow, selectMessageRows, insertEventRow, selectEventRows,
   mergeChannelRows,
 } from './transcript-channels.js';
+// issue #1347 切片 C（erix-agent 0.44）：折叠事实独立通道（十二列、无 origin）的写读件 + 读侧投影。
+import {
+  foldRowWriteProblem, insertFoldRow, selectFoldRows, projectFoldFactsOntoRoundRecords,
+} from './transcript-folds.js';
 // issue #261123-20：体积保险丝的上限。来路是叶子模块 `./transcript-limits.js`，**不是 `internal.js`**
 // ——`internal.js` 本来就 import 本文件，反向 import 会成环；两处校验（internal 传输层 400 与
 // 本处写入口抛错）共用同一个常量、同一把尺。
@@ -143,7 +147,16 @@ async function readRoundRows(client, key) {
 export async function readLedgerRows(client, key) {
   const roundRows = await readRoundRows(client, key);
   const messageRows = await selectMessageRows(client, { key });
-  return mergeChannelRows(roundRows, messageRows, key);
+  const merged = mergeChannelRows(roundRows, messageRows, key);
+  // issue #1347 切片 C（erix-agent 0.44）：把 `folds` 通道的行投影回轮记录的 `foldedFacts`。
+  // 引擎 0.44 起轮记录那份 foldedFacts **停写**，事实只在通道一份 ⇒ 读侧补到切点那一轮，宿主读出形状不变。
+  // 与 messages 腿同一口径放在这里 ⇒ `load()` / `loadRawRows()` / `getSessionTranscript` 三条读路都看到同一本账
+  // （保住 `foldLedgerRecords(loadRawRows(k)) === load(k)` 的不变式）。读不动通道 ⇒ 退回未投影，绝不因投影而抛。
+  try {
+    return projectFoldFactsOntoRoundRecords(merged, await selectFoldRows(client, { key }));
+  } catch {
+    return merged;
+  }
 }
 
 /**
@@ -223,6 +236,28 @@ export function createSessionTranscriptStore(client) {
     /** 必需 messages 通道读口：**只**回 messages 表的行（不合成轮行、不折叠），按 `append_seq` 升序。 */
     async loadMessages(key) {
       return selectMessageRows(client, { key });
+    },
+    /**
+     * 可选折叠通道（issue #1347 切片 C，erix-agent 0.44）：写一条折叠行，`seq` 由 store 在事务临界区内
+     * 按「通道 ∪ 轮记录 foldedFacts」合并集分配（同 `foldId` 幂等返回既有行、不新增）。
+     *   · 形状非法 ⇒ `TypeError`（消息以 `appendFold: ` 开头）；
+     *   · 返回**落账整行**（12 列、含分配 `seq`），不是布尔（对齐上游 `appendFold`）；
+     *   · 轮记录读不动 ⇒ fail-closed 抛（宁可不落也不发可能已占用的 `seq`）。
+     * 与轮通道同一个 `client`（红线）。**不依赖事务所有权**：`insertFoldRow` 走乐观重试
+     * （唯一键兜底 + 有界重读），在调用方事务里或自动提交下都成立，也不自管 BEGIN/COMMIT
+     * （`createSessionTranscriptStore` 的 client 由调用方事务绑定，不能替它提交）。
+     * @param {string} key transcript key（session id）
+     * @param {object} fold 十二列折叠行（`seq` 由 store 覆盖）
+     * @returns {Promise<object>} 落账的折叠行
+     */
+    async appendFold(key, fold) {
+      const problem = foldRowWriteProblem(fold);
+      if (problem) throw new TypeError(`appendFold: ${problem}`);
+      return insertFoldRow(client, { runId: key, key, fold });
+    },
+    /** 可选折叠通道读口：**只**回 folds 表的行，按 `seq` 升序（12 列形状）。 */
+    async loadFolds(key) {
+      return selectFoldRows(client, { key });
     },
     /**
      * 追加一轮：会话预写行恒为 run_id=NULL / folded=false / folded_payload=NULL（同 PR②a 形态）。

@@ -215,6 +215,7 @@ test('#351 真 runToolLoop 贯通：崩溃→追问→resume→**再 resume**，
   const events = [];
   const eventSeen = new Set();
   const recoveryRows = [];   // issue #500：恢复行（数组序 = 真库的 append_seq）
+  const folds = [];           // issue #1347 切片 C：折叠行（seq 由本 peer 分配）
   let conflicts = 0;
   const peer = {
     async handle(method, args = {}) {
@@ -256,6 +257,21 @@ test('#351 真 runToolLoop 贯通：崩溃→追问→resume→**再 resume**，
         return { inserted };
       }
       if (method === 'loadEvents') return { rows: structuredClone(events) };
+      // issue #1347 切片 C：折叠通道两法（引擎 0.44 两法齐备就会走）。同 store 语义：
+      // loadFolds 回数组、appendFold 回落账整行（含分配 seq）。
+      if (method === 'loadFolds') return { rows: structuredClone(folds) };
+      if (method === 'appendFold') {
+        const f = structuredClone(args.record ?? {});
+        const fid = typeof f.foldId === 'string' && f.foldId !== '' ? f.foldId : undefined;
+        if (fid !== undefined) {
+          const hit = folds.find((x) => x.foldId === fid);
+          if (hit) return structuredClone(hit);
+        }
+        const seq = folds.reduce((m, x) => Math.max(m, Number(x.seq) || 0), 0) + 1;
+        const stored = { ...f, runId: KEY, seq };
+        folds.push(stored);
+        return structuredClone(stored);
+      }
       // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 两条桩已随 issue #640 删（引擎 0.33.0 不再调，
       //   adapter 也没这两个方法了）——本 peer 对未知 method 直接报 `unknown method`，不会静默兑错。
       // issue #500：`makeStore()` 自本单起**带着**恢复行三方法 ⇒ 引擎每趟 fresh start 都会

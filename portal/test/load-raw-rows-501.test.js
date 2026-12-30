@@ -142,8 +142,8 @@ test('#501 判据②：loadRawRows 与 load 发**同一串**查询（轮腿 + me
   //     · 两条 SELECT 跑在**同一个事务**里 ⇒ 同一快照，不会有「两条腿看到不同的账」。
   //   原判据的力气**一分没少**：「只加到一条读路上」仍红（两路的 SQL 串必须逐字相等），
   //   「另开一份 SQL」也仍红（每条读路恰好两条，多一条就红），只是把「一」改成了「同一串」。
-  assert.equal(rawQueries.length, 2, `loadRawRows 应只发轮腿 + messages 腿两条查询，实发 ${rawQueries.length} 条`);
-  assert.equal(loadQueries.length, 2, `load 应只发轮腿 + messages 腿两条查询，实发 ${loadQueries.length} 条`);
+  assert.equal(rawQueries.length, 3, `loadRawRows 应只发轮腿 + messages 腿 + 折叠腿三条查询，实发 ${rawQueries.length} 条`);
+  assert.equal(loadQueries.length, 3, `load 应只发轮腿 + messages 腿 + 折叠腿三条查询，实发 ${loadQueries.length} 条`);
   // 两路发出的查询串**逐字相等**（同一条 SQL + 同一份参数）：探针与 load 看到的是同一本账。
   assert.deepEqual(rawQueries.map((q) => q.sql), loadQueries.map((q) => q.sql),
     'loadRawRows 与 load 必须共用同一串 SQL（任何一侧单独改读面都会在这里红）');
