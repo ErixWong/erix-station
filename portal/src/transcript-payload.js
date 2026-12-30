@@ -34,9 +34,35 @@ export const DEDUP_CONFLICT_CODE = 'dedup_payload_conflict';
 /**
  * 顶层「身份 / 派生 / 墙钟」键：它们说明这条记录是谁、什么时候写的，**不**属于 payload。
  * 只剥顶层同名键，嵌套层级照常参与摘要。变异测试 ①/② 就是在动这张表。
+ *
+ * issue #1279（上游 store v2 3-c，随 erix-agent 0.44 落地）：`append_seq` 是**账本级追加序信封**——
+ * 重放 / 回填都可能换号，不是内容身份。本站的读口（`readRoundRows`）本来就把 `append_seq` 以
+ * **非可枚举**属性挂上，`Object.entries` 看不见它 ⇒ 加不加都判同一结果；但上游把它列进了公开名单，
+ * 而 `portal/test/transcript-payload.test.js` 的对拍是**逐字比这张表** ⇒ 必须同步（漂移即红）。
  */
-export const PAYLOAD_VOLATILE_FIELDS = Object.freeze(['dedupKey', 'roundKey', 'round', 'ts']);
+export const PAYLOAD_VOLATILE_FIELDS = Object.freeze(['dedupKey', 'roundKey', 'round', 'ts', 'append_seq']);
 const VOLATILE = new Set(PAYLOAD_VOLATILE_FIELDS);
+
+/**
+ * **events 通道**（上游 issue #1255）的额外信封键：`eventKey` 就是这条行的幂等键本身、
+ * `invocationId` 是每次重发都会换的调用关联号 ⇒ 都不进载荷指纹。
+ * 口径逐字照上游 `EVENT_PAYLOAD_VOLATILE_FIELDS`（`src/store/transcript-dedup.js`）。
+ */
+export const EVENT_PAYLOAD_VOLATILE_FIELDS = Object.freeze([...PAYLOAD_VOLATILE_FIELDS, 'eventKey', 'invocationId']);
+const EVENT_VOLATILE = new Set(EVENT_PAYLOAD_VOLATILE_FIELDS);
+
+/**
+ * **messages 通道**（上游 issue #1270）的额外信封键：`seq` 与 `round`（已在基础表里）共同构成这条行的
+ * 幂等键，故 `seq` 不进载荷指纹；`ts` 同样在基础表里。
+ * 口径逐字照上游 `MESSAGE_PAYLOAD_VOLATILE_FIELDS`。
+ */
+export const MESSAGE_PAYLOAD_VOLATILE_FIELDS = Object.freeze([...PAYLOAD_VOLATILE_FIELDS, 'seq']);
+const MESSAGE_VOLATILE = new Set(MESSAGE_PAYLOAD_VOLATILE_FIELDS);
+
+/** 三张表选一张（与上游 `payloadOf(record, {eventChannel, messageChannel})` 同优先级）。 */
+function volatileSetFor({ eventChannel = false, messageChannel = false } = {}) {
+  return messageChannel ? MESSAGE_VOLATILE : eventChannel ? EVENT_VOLATILE : VOLATILE;
+}
 
 /** 规范化 JSON（键逐层排序、数组保序、非 JSON 叶子确定性兜底）。 */
 function canonicalJson(value, seen) {
@@ -65,11 +91,12 @@ function canonicalJson(value, seen) {
 }
 
 /** 参与摘要的那一份：顶层身份/派生字段剥掉，其余原样（非对象原样返回，与上游同）。 */
-export function payloadOf(record) {
+export function payloadOf(record, options = {}) {
   if (record === null || typeof record !== 'object' || Array.isArray(record)) return record;
+  const volatile = volatileSetFor(options);
   const kept = {};
   for (const [field, value] of Object.entries(record)) {
-    if (VOLATILE.has(field)) continue;
+    if (volatile.has(field)) continue;
     kept[field] = value;
   }
   return kept;
@@ -80,25 +107,25 @@ function digest(value) {
   return `sha256:${crypto.createHash('sha256').update(canonicalJson(value, new WeakSet())).digest('hex').slice(0, 24)}`;
 }
 
-/** payload 指纹（幂等/冲突的唯一判据）。 */
-export function payloadFingerprint(record) {
-  return digest(payloadOf(record));
+/** payload 指纹（幂等/冲突的唯一判据）。`{eventChannel|messageChannel}` 选通道那一张信封表。 */
+export function payloadFingerprint(record, options = {}) {
+  return digest(payloadOf(record, options));
 }
 
 /** 同 key 的两份记录是否同一份 payload（internal 端点幂等命中的判据）。 */
-export function samePayload(existing, incoming) {
-  return payloadFingerprint(existing) === payloadFingerprint(incoming);
+export function samePayload(existing, incoming, options = {}) {
+  return payloadFingerprint(existing, options) === payloadFingerprint(incoming, options);
 }
 
 /**
  * 诊断用：两份记录的顶层差异字段名（含只在一侧出现的字段）；取不到正文时返回空数组。
  * 排序后取前 8 个，避免一条错误消息把整个字段表抄完（与上游同口径）。
  */
-export function differingTopLevelFields(existing, incoming) {
+export function differingTopLevelFields(existing, incoming, options = {}) {
   const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
   if (!plain(existing) || !plain(incoming)) return [];
-  const ex = payloadOf(existing);
-  const inc = payloadOf(incoming);
+  const ex = payloadOf(existing, options);
+  const inc = payloadOf(incoming, options);
   const differing = [];
   for (const name of [...new Set([...Object.keys(ex), ...Object.keys(inc)])].sort()) {
     if (digest(ex[name]) !== digest(inc[name])) differing.push(name);
@@ -127,19 +154,26 @@ export class TranscriptPayloadConflictError extends Error {
  * 造冲突错误（消息形状与上游 `dedupConflictError` 对齐：runId、key、两份指纹、差异字段、
  * 以及「既不覆盖也不静默丢弃」的语义声明）。`existing` 传 undefined = 既有正文取不到，只能比指纹。
  */
-export function dedupPayloadConflict({ runId, key, existing, incoming, existingFingerprint, incomingFingerprint }) {
-  const differingFields = differingTopLevelFields(existing, incoming);
+export function dedupPayloadConflict({ runId, key, existing, incoming, existingFingerprint, incomingFingerprint, eventChannel = false, messageChannel = false }) {
+  const options = { eventChannel, messageChannel };
+  const differingFields = differingTopLevelFields(existing, incoming, options);
+  const volatileList = messageChannel
+    ? MESSAGE_PAYLOAD_VOLATILE_FIELDS
+    : eventChannel ? EVENT_PAYLOAD_VOLATILE_FIELDS : PAYLOAD_VOLATILE_FIELDS;
+  // 冲突消息点名真实入口（上游评审 P3 同口径）：messages 说 `appendMessage`、events 说 `appendEvent`，
+  // 轮记录 / 恢复行仍说 `appendRound`。
+  const entryWord = eventChannel ? 'appendEvent' : messageChannel ? 'appendMessage' : 'appendRound';
   const where = differingFields.length > 0
     ? ` differing top-level fields: ${differingFields.join(', ')}.`
     : '';
   return new TranscriptPayloadConflictError(
-    `transcript appendRound dedup conflict (runId=${runId}, key=${key}):`
+    `transcript ${entryWord} dedup conflict (runId=${runId}, key=${key}):`
       + ` a record with this key is already persisted but its payload differs`
       + ` (existingFingerprint=${existingFingerprint}, incomingFingerprint=${incomingFingerprint}).`
       + ` Same-key append with a different payload is rejected — no overwrite, no silent drop;`
       + ` the stored record stays as-is.${where}`
       + ` Payload fingerprint = sha256 over the canonical JSON of the record with the top-level`
-      + ` identity/volatile fields (${PAYLOAD_VOLATILE_FIELDS.join(', ')}) removed;`
+      + ` identity/volatile fields (${volatileList.join(', ')}) removed;`
       + ` object keys are sorted, array order is kept.`,
     { runId, key, existingFingerprint, incomingFingerprint, differingFields },
   );
