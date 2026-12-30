@@ -104,8 +104,8 @@ test('鉴权失败：坏 token ⇒ token_invalid（英文，locale 不变）', a
   } finally { await s.close(); }
 });
 
-// ── 2. run 不存在：终态之外的 markRunState 找不到 run ⇒ 404 `run_not_found`（本无中文，两腿英文）──
-test('run 不存在：markRunState 找不到 run ⇒ run_not_found（英文，locale 不变）', async () => {
+// ── 2. run 不存在：U2 `setRunState`（PUT /state）找不到 run ⇒ 404 `run_not_found`（本无中文，两腿英文）──
+test('run 不存在：U2 setRunState 找不到 run ⇒ run_not_found（英文，locale 不变）', async () => {
   const { pool, token } = seedClaimable();
   const s = await startServer(pool);
   try {
@@ -120,7 +120,9 @@ test('run 不存在：markRunState 找不到 run ⇒ run_not_found（英文，lo
   } finally { await s.close(); }
 });
 
-// ── 3. 参数形状错：markRunState 的 state 非法 ⇒ 中文原文，en 腿出英文（本次新增 en 的对照）──
+// ── 3. 参数形状错：U2 `setRunState` 的 state 非法 ⇒ 中文原文，en 腿出英文（本次新增 en 的对照）──
+// ⚠ 这整块钉的都是 U2 `PUT /runs/:id/state`（runs.status 的唯一权威写入口），**不是**已随 issue #1347
+//   切片 B 退役的 store 快照通道（旧 `markRunState` 同名物）。
 test('参数形状错：state 非法 ⇒ 双语（state must be running/finished/failed）', async () => {
   const { pool, token } = seedClaimable();
   const s = await startServer(pool);

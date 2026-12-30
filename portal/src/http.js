@@ -7553,12 +7553,9 @@ const INTERNAL_ROUND_LIMIT = 1.5 * 1024 * 1024; // transcript round 1MB + 信封
 // **宽**：反过来了 oversized 的 body 会先被这里 413 掉，报信里就只剩「太大」，没有 internal 那条
 // `details.bytes/limit` 可指认。今天本站不开 `partialPersistence`（#301）⇒ 真走到这个量级就是上游开了开关。
 const INTERNAL_RECOVERY_ROW_LIMIT = 640 * 1024;
-// **内部大 body 上限**（不是哪个端点专属）：今天只有两个 `/runstate` PUT 用它——
-// run-state 快照随会话长度增长（上下文压缩摘要 / 折叠事实 / 工具清单都能撑进去），量级远超轮记录。
-// 名字由来：它原本叫 `INTERNAL_CHECKPOINT_LIMIT`（给快照表的 body 用，
-// issue #640 已连同四个 `/checkpoint*` 端点一起删），**常量本身活了下来** ⇒ 改名成按语义自解释。
-// 新加大 body 的内部端点若量级相当，复用它是故意的（不是历史残留）。
-const INTERNAL_LARGE_BODY_LIMIT = 2 * 1024 * 1024;
+// ⚠ 旧的 `INTERNAL_LARGE_BODY_LIMIT`（原名 `INTERNAL_CHECKPOINT_LIMIT`，2 MiB）已随 **issue #1347 切片 B**
+//   删除：它最后两个使用者（`PUT /transcript/:key/runstate` 与 `PUT /runs/:runId/runstate`）同批退役。
+//   新加大 body 的内部端点若量级相当，照上面 `INTERNAL_RECOVERY_ROW_LIMIT` 的写法新开一个自解释常量。
 
 function bearerToken(req) {
   const header = req.headers.authorization || '';
@@ -7786,16 +7783,11 @@ async function handleInternal(req, res, ctx, url) {
     // ⚠ 旧 S4/S5（`PUT /transcript/:key/checkpoint` 与 `GET /transcript/:key/checkpoint/latest`）已随
     //   issue #640 删除：erix-agent 0.33.0 不再读写 run snapshot ⇒ 落到本分支末尾的 **404 `not_found`**
     //   （不是 405：路径本身已不存在，旧 agentd 打过来要当「端点没了」而非「方法不对」）。
-    if (sub === '/runstate/status') {
-      if (req.method !== 'GET') throw methodNotAllowed();
-      const result = await internal.loadSessionRunStateStatus(ctx.pool, base);
-      if (result === null) {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-      return sendJson(res, 200, result);
-    }
+    // ⚠ 旧 run-state 三条（`PUT|GET /transcript/:key/runstate` 与 `GET /transcript/:key/runstate/status`）
+    //   已随 **issue #1347 切片 B** 同批删除：erix-agent 0.42 起引擎不再读写 run-state 快照/状态通道
+    //   （`saveSessionRunState` / `loadSessionRunState` / `loadSessionRunStateStatus` 三个函数与
+    //   `chat_sessions.engine_run_state` / `engine_run_state_status` 两列一起消失，迁移 `0077` DROP）
+    //   ⇒ 这三个路径现在同样落到本分支末尾的 **404 `not_found`**，不是 405/500。
     // issue #500：账本恢复行三件套（引擎 0.33.0 的可选能力面）。writer fencing 与上面每一个 S 端点
     // **完全一致**（`?run_id=` 已在进入本分支前强制校验 + `X-Claim-Token`）：恢复行只有 session 语义，
     // 本站**没有**为它编 run 作用域兼容面。
@@ -7851,24 +7843,7 @@ async function handleInternal(req, res, ctx, url) {
       }
       throw methodNotAllowed();
     }
-    if (sub === '/runstate') {
-      if (req.method === 'PUT') {
-        requireJson(req);
-        const body = await readJsonBody(req, INTERNAL_LARGE_BODY_LIMIT);
-        const result = await internal.saveSessionRunState(ctx.pool, { ...base, body });
-        return sendJson(res, 200, result);
-      }
-      if (req.method === 'GET') {
-        const result = await internal.loadSessionRunState(ctx.pool, base);
-        if (result === null) {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        return sendJson(res, 200, result);
-      }
-      throw methodNotAllowed();
-    }
+    // （旧 `/transcript/:key/runstate` 的 PUT/GET 两面已随 issue #1347 切片 B 删除，见上面注释。）
     // #1031 第5片：`/api/internal/sessions/*` 未匹配子路径的兜底 404。
     return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
@@ -7905,34 +7880,10 @@ async function handleInternal(req, res, ctx, url) {
     }
     // ⚠ 旧 U8/U9（`PUT /runs/:id/checkpoint` 与 `GET /runs/:id/checkpoint/latest`）已随 issue #640 删除
     //   （run snapshot 整条竖切退役）⇒ 两个路径现在落到本函数末尾的 **404 `not_found`**，不是 405/500。
-    if (sub === '/runstate/status') {
-      if (req.method !== 'GET') throw methodNotAllowed();
-      const result = await internal.loadRunStateStatus(ctx.pool, { container, user, runId, claimToken });
-      if (result === null) {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-      return sendJson(res, 200, result);
-    }
-    if (sub === '/runstate') {
-      if (req.method === 'PUT') {
-        requireJson(req);
-        const body = await readJsonBody(req, INTERNAL_LARGE_BODY_LIMIT);
-        const result = await internal.saveRunState(ctx.pool, { container, user, runId, claimToken, body });
-        return sendJson(res, 200, result);
-      }
-      if (req.method === 'GET') {
-        const result = await internal.loadRunState(ctx.pool, { container, user, runId, claimToken });
-        if (result === null) {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        return sendJson(res, 200, result);
-      }
-      throw methodNotAllowed();
-    }
+    // ⚠ 旧 run-state 三条（`PUT|GET /runs/:runId/runstate` 与 `GET /runs/:runId/runstate/status`）已随
+    //   **issue #1347 切片 B** 同批删除（`saveRunState` / `loadRunState` / `loadRunStateStatus` 三个函数
+    //   已删；`runs.run_state` 列本身保留，它还是宿主递 `host_max_rounds`/`host_review_only`/`host_coach`
+    //   旋钮的载体）⇒ 同样落到末尾的 404 `not_found`。
     if (sub === '/transcript') {
       if (req.method !== 'GET') throw methodNotAllowed();
       const limit = Number(url.searchParams.get('limit') || 10000);

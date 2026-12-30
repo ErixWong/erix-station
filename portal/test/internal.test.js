@@ -20,9 +20,6 @@ import {
   putRound,
   putSessionRound,
   recallTranscript,
-  saveRunState,
-  loadRunState,
-  loadRunStateStatus,
   registerSseClient,
   unregisterSseClient,
   broadcastStopRequest,
@@ -683,116 +680,14 @@ test('#1088 attempt>1 重新 claim ⇒ runs.model 覆盖为最近一次的绑定
 //   它的值域与可重试分类保留，见 runner/lib/termination.js）。
 //   端点层面的退役判据在 `portal/test/http-runstate.test.js`（有效认证打过去 ⇒ 404 not_found）。
 
-test('saveRunState/loadRunStateStatus：快照与终态 status 分离，legacy state 可读', async () => {
-  const { pool, userId, containerId, runId } = seedClaimable();
-  const container = { id: containerId, user_id: userId };
-  const user = { id: userId, login: 'alice' };
-  const ticket = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
-  const claimToken = ticket.claim_token;
-  await setRunState(pool, { container, user, runId, claimToken, body: { state: 'running' } });
-
-  // loadRunState：无 → null
-  assert.equal(await loadRunState(pool, { container, user, runId, claimToken }), null);
-
-  // saveRunState 合并快照但不写 state。
-  await saveRunState(pool, { container, user, runId, claimToken, body: { run_state: { state: 'must-not-be-saved', stateVersion: 3, deterministic: { rounds: 2 } } } });
-  await saveRunState(pool, { container, user, runId, claimToken, body: { run_state: { semantic: { text: 'summary', version: 1 } } } });
-
-  // markRunState 终态状态写入独立列，不动 runs.status。
-  await saveRunState(pool, { container, user, runId, claimToken, body: { state: 'succeeded' } });
-
-  const state = await loadRunState(pool, { container, user, runId, claimToken });
-  assert.equal(Object.hasOwn(state.run_state, 'state'), false);
-  assert.equal(state.run_state.stateVersion, 3);
-  assert.deepEqual(state.run_state.deterministic, { rounds: 2 });
-  assert.deepEqual(state.run_state.semantic, { text: 'summary', version: 1 });
-  assert.equal((await loadRunStateStatus(pool, { container, user, runId, claimToken })).status.status, 'succeeded');
-  assert.equal(pool.runs[0].status, 'running', 'mark 不触碰 runs.status');
-
-  // 校验失败：非对象 run_state / 空 body
-  await assert.rejects(
-    () => saveRunState(pool, { container, user, runId, claimToken, body: { run_state: 'nope' } }),
-    (e) => e.code === 'validation_failed',
-  );
-  await assert.rejects(
-    () => saveRunState(pool, { container, user, runId, claimToken, body: {} }),
-    (e) => e.code === 'validation_failed',
-  );
-
-  // 终态后写 409 run_terminal；终态后读仍放宽可读
-  await setRunState(pool, {
-    container, user, runId, claimToken,
-    body: { state: 'finished', termination: { reason: 'end_turn' }, usage: { input_tokens: 1, output_tokens: 2 }, rounds: 1, final_text: 'ok' },
-  });
-  await assert.rejects(
-    () => saveRunState(pool, { container, user, runId, claimToken: null, body: { run_state: { stateVersion: 4 } } }),
-    (e) => e.code === 'run_terminal',
-  );
-  const after = await loadRunState(pool, { container, user, runId, claimToken: null });
-  assert.equal(after.run_state.stateVersion, 3, '终态后快照仍可读');
-  assert.equal((await loadRunStateStatus(pool, { container, user, runId, claimToken: null })).status.status, 'succeeded');
-});
-
-test('loadRunStateStatus：旧快照的内嵌 state 可回退；损坏的新 status 不回退', async () => {
-  const { pool, userId, containerId, runId } = seedClaimable();
-  const container = { id: containerId, user_id: userId };
-  const user = { id: userId, login: 'alice' };
-  const ticket = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
-  const claimToken = ticket.claim_token;
-
-  pool.runs[0].run_state = { state: 'succeeded', stateVersion: 2 };
-  assert.deepEqual(
-    (await loadRunStateStatus(pool, { container, user, runId, claimToken })).status,
-    { status: 'succeeded' },
-  );
-
-  pool.runs[0].run_state_status = { status: 7 };
-  await assert.rejects(
-    () => loadRunStateStatus(pool, { container, user, runId, claimToken }),
-    (error) => error.code === 'run_state_status_corrupt',
-  );
-
-  pool.runs[0].run_state_status = null;
-  pool.runs[0].run_state = 'malformed legacy snapshot';
-  await assert.rejects(
-    () => loadRunStateStatus(pool, { container, user, runId, claimToken }),
-    (error) => error.code === 'run_state_status_corrupt',
-  );
-});
-
-test('saveRunState：F2 原子写——租约过期/re-claim 后旧 worker 的迟到写被 fencing（409 lease_lost，状态不被覆盖）', async () => {
-  const { pool, userId, containerId, runId } = seedClaimable();
-  const container = { id: containerId, user_id: userId };
-  const user = { id: userId, login: 'alice' };
-  const t1 = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
-  await setRunState(pool, { container, user, runId, claimToken: t1.claim_token, body: { state: 'running' } });
-
-  // 旧 worker（token t1）正常写一次
-  await saveRunState(pool, { container, user, runId, claimToken: t1.claim_token, body: { run_state: { stateVersion: 1, sentinel: 'attempt1' } } });
-
-  // ① 租约过期（未 re-claim）：t1 再写 → 409 lease_lost，已落库状态不被覆盖
-  pool.queue[0].lease_until = Date.now() - 1000;
-  await assert.rejects(
-    () => saveRunState(pool, { container, user, runId, claimToken: t1.claim_token, body: { run_state: { sentinel: 'stale-write' } } }),
-    (e) => e.code === 'lease_lost',
-  );
-  // 读端点在此场景同样要求有效租约（run 未终态），直接查 fake 行验证「写未生效」。
-  assert.equal(pool.runs[0].run_state.sentinel, 'attempt1', '过期租约的写未生效');
-
-  // ② re-claim（attempt 2，新 token t2）：旧 token t1 的迟到写被 fencing；新 token 可写
-  const t2 = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
-  assert.equal(t2.run.attempt, 2);
-  await assert.rejects(
-    () => saveRunState(pool, { container, user, runId, claimToken: t1.claim_token, body: { run_state: { sentinel: 'old-owner-overwrite' } } }),
-    (e) => e.code === 'lease_lost',
-  );
-  assert.equal(pool.runs[0].run_state.sentinel, 'attempt1', 're-claim 后旧 token 写未生效');
-
-  await saveRunState(pool, { container, user, runId, claimToken: t2.claim_token, body: { run_state: { sentinel: 'attempt2' } } });
-  const state = await loadRunState(pool, { container, user, runId, claimToken: t2.claim_token });
-  assert.equal(state.run_state.sentinel, 'attempt2', '新租约持有者可写');
-  assert.equal(state.run_state.stateVersion, 1, '合并语义保留（jsonb || patch）');
-});
+// ⚠ run-state 快照通道（`saveRunState` / `loadRunState` / `loadRunStateStatus`）与它上面的三个用例（快照与
+//   status 分离、legacy `run_state.state` 回退、损坏 status 不回退、F2 单条条件 UPDATE 的租约 fencing）
+//   已随 **issue #1347 切片 B** 删除：erix-agent 0.42（上游 #1261 阶段 2-d）把 run-state 四方法移出
+//   TranscriptStore 契约面 ⇒ portal 侧七个函数、`/runs/:runId/runstate*` 与 `/transcript/:key/runstate*`
+//   六条端点、`chat_sessions.engine_run_state` / `engine_run_state_status` 两列（迁移 `0077` DROP）同批消失。
+//   **退役形状**（有效认证 ⇒ 404 not_found，不是 500/405）连同「U2 `PUT /runs/:id/state` 仍活着」的反向
+//   自证，一起由 `portal/test/http-runstate.test.js` 钉。U2 `setRunState` 的 markRunning / 终态与 #220
+//   cancelling ack **不随本单退役**（那是 runs.status 的唯一权威写入口，agentd 自己发，不经 store 方法）。
 
 test('SSE hub：register/broadcast/run_assigned/stop_request/unregister', async () => {
   const res = { written: [], destroyed: false, writableEnded: false, write(s) { this.written.push(s); } };

@@ -311,7 +311,8 @@ test('#677 防回潮哨兵：http.js 不许引用已删的 config.maxBodyBytes�
   // ② readJsonBody 的第二实参只允许：无实参 / 白名单常量。函数定义行 `function readJsonBody(req, limit = ...)` 单独放行。
   const ALLOWED = new Set([
     'MESSAGE_BODY_LIMIT', 'TLS_UPLOAD_BODY_LIMIT', 'market.BUNDLE_MAX_BODY_BYTES',
-    'INTERNAL_EVENTS_LIMIT', 'INTERNAL_ROUND_LIMIT', 'INTERNAL_RECOVERY_ROW_LIMIT', 'INTERNAL_LARGE_BODY_LIMIT',
+    'INTERNAL_EVENTS_LIMIT', 'INTERNAL_ROUND_LIMIT', 'INTERNAL_RECOVERY_ROW_LIMIT',
+    // ⚠ `INTERNAL_LARGE_BODY_LIMIT` 已随 issue #1347 切片 B 删（两个 `/runstate` PUT 是它仅有的使用者）。
   ]);
   const re = /(function\s+)?readJsonBody\(\s*req\s*,\s*([A-Za-z0-9_.]+)/g;
   const tokens = [...src.matchAll(re)].filter((m) => !m[1]).map((m) => m[2]); // 排除定义行

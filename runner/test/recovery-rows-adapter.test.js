@@ -233,8 +233,6 @@ function fullWire() {
         return { data: { inserted } };
       }
       if (method === 'loadEvents') return { data: { rows: structuredClone(events) } };
-      if (method === 'markRunState' || method === 'saveRunState') return { data: {} };
-      if (method === 'loadRunState') return { data: null };
       if (method === 'appendRecoveryRow') {
         const exists = recoveryRows.some((r) => r.dedupKey === opts.body?.dedupKey);
         if (!exists) recoveryRows.push(structuredClone(opts.body));

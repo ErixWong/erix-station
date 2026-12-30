@@ -89,10 +89,8 @@ function makeStore() {
       records.get(key).push(record);
     },
     async load(key) { return [...(records.get(key) ?? [])]; },
-    // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 桩已随 issue #640 删（0.33.0 引擎不再调）。
-    async saveRunState() {},
-    async loadRunState() { return undefined; },
-    async markRunState() {},
+    // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 桩已随 issue #640 删（0.33.0 引擎不再调）；
+    //   run-state 三桩（saveRunState/loadRunState/markRunState）已随 #1347 切片 B 同口径删除。
   };
 }
 

@@ -757,33 +757,11 @@ export class FakeInternalPool {
       return { rows: s ? [{ id: s.id, user_id: s.user_id }] : [] };
     }
 
-    // ---- session 引擎 run state / status（issue #81 P2 + erix-agent 0.14.0）----
-    if (sql.includes('UPDATE chat_sessions') && sql.includes('engine_run_state')) {
-      const [key, patchJson, userId, writerRunId, claimToken] = params;
-      const s = this._session(key);
-      const r = this._run(writerRunId);
-      const q = this._queue(writerRunId);
-      if (!s || s.user_id !== userId || !r || r.session_id !== key || !q
-          || q.claim_token !== claimToken || q.lease_until == null || q.lease_until <= Date.now()
-          || !['queued', 'running', 'cancelling'].includes(r.status)) {
-        return { rows: [] };
-      }
-      if (sql.includes('SET engine_run_state_status')) {
-        s.engine_run_state_status = JSON.parse(patchJson);
-      } else {
-        s.engine_run_state = { ...(s.engine_run_state ?? {}), ...JSON.parse(patchJson) };
-      }
-      return { rows: [{ id: key }] };
-    }
-    if (sql.includes('SELECT engine_run_state') && sql.includes('FROM chat_sessions WHERE id')) {
-      const key = params[0];
-      const s = this._session(key);
-      return { rows: s ? [{
-        engine_run_state: s.engine_run_state ?? null,
-        engine_run_state_status: s.engine_run_state_status ?? null,
-        has_engine_run_state_status: s.engine_run_state_status != null,
-      }] : [] };
-    }
+    // ---- session 引擎 run state / status：已退役（issue #1347 切片 B）----
+    // `saveSessionRunState` / `loadSessionRunState` / `loadSessionRunStateStatus` 已从
+    // `portal/src/internal.js` 删除（erix-agent 0.42 起引擎不再读写 run-state）⇒ 它们那两条
+    // `chat_sessions.engine_run_state{,_status}` 的 fake 分支同批撤；列本身由迁移 `0077` DROP。
+    // 退役形状（有效认证 ⇒ 404 not_found）由 `portal/test/http-runstate.test.js` 钉。
 
     // ---- transcript rounds ----
     if (sql.includes('INSERT INTO transcript_rounds')) {
@@ -798,32 +776,13 @@ export class FakeInternalPool {
       return { rows: r ? [{ record: r.record, folded: r.folded }] : [] };
     }
 
-    // ---- runstate snapshot/status（F2：条件 UPDATE 包含非终态+属主+有效租约）----
-    if (sql.includes('UPDATE runs r') && sql.includes('SET run_state')) {
-      const [runId, claimToken, userId, patchJson] = params;
-      const r = this._run(runId);
-      const q = this._queue(runId);
-      const s = r ? this._session(r.session_id) : null;
-      if (!r || !q || !s || s.user_id !== userId) return { rows: [] };
-      if (q.claim_token !== claimToken) return { rows: [] };
-      if (q.lease_until == null || q.lease_until <= Date.now()) return { rows: [] };
-      if (!['queued', 'running', 'cancelling'].includes(r.status)) return { rows: [] };
-      if (sql.includes('SET run_state_status')) {
-        r.run_state_status = JSON.parse(patchJson);
-      } else {
-        r.run_state = { ...(r.run_state ?? {}), ...JSON.parse(patchJson) };
-      }
-      return { rows: [{ id: runId }] };
-    }
-    if (sql.includes('SELECT run_state') && sql.includes('FROM runs WHERE id')) {
-      const runId = params[0];
-      const r = this._run(runId);
-      return { rows: r ? [{
-        run_state: r.run_state ?? null,
-        run_state_status: r.run_state_status ?? null,
-        has_run_state_status: r.run_state_status != null,
-      }] : [] };
-    }
+    // ---- runstate snapshot/status（旧 U8′/U9′）：已退役（issue #1347 切片 B）----
+    // `saveRunState` / `loadRunState` / `loadRunStateStatus` 已从 `portal/src/internal.js` 删除
+    // （erix-agent 0.42 起引擎不再读写 run-state）⇒ 这两条 fake 分支（F2 的单条条件 UPDATE 与
+    // `SELECT run_state` 读侧）同批撤。
+    // ⚠ **`runs.run_state` 列本身仍在**：claim ticket 分支还在读 `host_max_rounds` /
+    //   `host_review_only`（上面那段），`coach-loop.js` 还在写 `host_coach`；U2 `setRunState` 的
+    //   markRunning / 终态走的是 `UPDATE runs ... SET status` 那一支，与本段无关。
 
     // ---- approvals ----
     if (sql.includes('INSERT INTO approvals')) {

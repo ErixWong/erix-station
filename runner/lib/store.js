@@ -9,18 +9,20 @@
 // ⚠️ run 状态与终态记录分离：
 //   - 'running'：runs 表生命周期信号（U2 /runs/:id/state）——按 **真 runId**（worker IPC 下行），
 //     transcript key（sessionId）绝不进 U2。runId 缺省（旧调用/契约测试）→ 回退引擎传入的 key。
-//   - markRunState 的状态写入独立 status 通道；saveRunState 只写 run-state 快照。
+//   - run-state 快照与状态通道（`markRunState` / `saveRunState` / `loadRunState` /
+//     `loadRunStateStatus`）已随 **issue #1347 切片 B** 整条退役（erix-agent 0.42 起引擎不再调这四方法，
+//     上游 #1261 阶段 2-d 把它们从契约面移出）：本 adapter 的同名方法、agentd 的四条转发、portal 的
+//     `/transcript/:key/runstate*` 与 `/runs/:runId/runstate*` 端点、以及 `chat_sessions.engine_run_state`
+//     / `engine_run_state_status` 两列（迁移 `0077` DROP）一并删——恢复只靠账本（轮记录 + 恢复行）。
 //
 // 方法 → IPC method → internal 端点（§9.1 映射表）：
 //   appendRound          → PUT /transcript/:key/rounds/:round        （session，P2 新增）
 //   load                 → GET /transcript/:key                      （session，P2 新增；agentd 分页拉齐全量后**本层折叠**）
 //   loadRawRows          → GET /transcript/:key                      （session，#501；**与 load 同一支** agentd 分页读，不折叠）
 //   recall               → GET /runs/:id/transcript/recall          （U7 legacy，保持 run 作用域不动）
-//   markRunState         → PUT /runs/:id/state（'running'，真 runId） （U2）
-//                          → PUT /transcript/:key/runstate {state}（状态通道，session）
-//   saveRunState         → PUT /transcript/:key/runstate {run_state} （session）
-//   loadRunState         → GET /transcript/:key/runstate              （session；无 → undefined）
-//   loadRunStateStatus   → GET /transcript/:key/runstate/status       （session；返回 status?.status）
+//   markRunState / saveRunState / loadRunState / loadRunStateStatus → **已退役**（#1347 切片 B：
+//                          原 PUT/GET /transcript/:key/runstate[/status] 与 PUT /runs/:id/state 的
+//                          引擎侧调用者一并消失；U2 /runs/:id/state 由 agentd 自己发，不经本 adapter）
 //   appendRecoveryRow    → PUT /transcript/:key/recovery-rows         （session，issue #500；true/false）
 //   listRecoveryRows     → GET /transcript/:key/recovery-rows          （session，#500；返回**数组**）
 //   clearRecoveryRows    → DELETE /transcript/:key/recovery-rows       （session，#500；true/false 原样透出）
@@ -28,7 +30,8 @@
 //   loadMessages         → GET /transcript/:key/messages               （session，#1347；返回**数组**）
 //   appendEvent          → PUT /transcript/:key/events                （session，#1347；`{inserted}` → boolean）
 //   loadEvents           → GET /transcript/:key/events                 （session，#1347；返回**数组**）
-//   （旧 run 作用域 U5–U9/runstate 端点保留不动，供旧 runner/旧 agentd 兼容——本 adapter 自 P2 起只走 session 端点。
+//   （旧 run 作用域 U5–U9 端点保留不动，供旧 runner/旧 agentd 兼容——本 adapter 自 P2 起只走 session 端点；
+//   旧 run 作用域的 /runstate 两条已随 #1347 切片 B 与 session 侧同批退役，落到统一 404。
 //   恢复行**没有** run 作用域旧端点可回退：那张新表只有一个键列，agentd 侧 sessionKey 缺失就是抛错。）
 //
 // ⚠ **run snapshot 已整条退役（issue #640）**：erix-agent 0.33.0（上游 #838 S2，本站 #530）起引擎不再调
@@ -155,35 +158,10 @@ export function makeStore(key, { request, runId }) {
       const res = await requestWithRetry('recall', { runId: r, fromRound, toRound, pattern });
       return typeof res?.text === 'string' ? res.text : '';
     },
-    async markRunState(r, state) {
-      if (state === 'running') {
-        // 'running' 是 runs 表生命周期信号：按真 runId 走 U2（见头注释双路语义拆分）。
-        // erix-agent 在 start 调 'running'；终态（runs.status）由 worker 在 runToolLoop
-        // resolve/reject 后经 run_finished → agentd U2 上报（§6.3-9），不经此处。
-        await requestWithRetry('markRunState', { runId: runId ?? r, state });
-        return;
-      }
-      // 引擎终态标记走独立 status 通道；不合并进 run-state 快照，也不触碰 runs.status。
-      await requestWithRetry('markRunState', { runId: r, state });
-    },
-    async saveRunState(r, runState) {
-      const snapshot = { ...(runState ?? {}) };
-      delete snapshot.state;
-      await requestWithRetry('saveRunState', { runId: r, runState: snapshot });
-    },
-    async loadRunState(r) {
-      const res = await requestWithRetry('loadRunState', { runId: r });
-      return res?.run_state ?? undefined;
-    },
-    async loadRunStateStatus(r) {
-      const res = await requestWithRetry('loadRunStateStatus', { runId: r });
-      if (res?.status == null) return undefined;
-      if (typeof res.status !== 'object' || Array.isArray(res.status)
-          || typeof res.status.status !== 'string' || res.status.status.length === 0) {
-        throw new Error(`malformed run-state status response for ${String(r)}`);
-      }
-      return res.status.status;
-    },
+    // run-state 四方法（markRunState / saveRunState / loadRunState / loadRunStateStatus）已随
+    // **issue #1347 切片 B** 删除：erix-agent 0.42 起引擎不再调它们 ⇒ 本层方法、`lib/ipc.js` 的
+    // `STORE_METHODS` 四项、agentd 的四条 case、portal 的 `/runstate*` 端点与两列（迁移 `0077`）同批退役。
+    // 反向自证闸：`runner/test/store-contract-surface.js` 的 `RETIRED_STORE_METHODS`。
     // ── issue #500：账本恢复行三件套（erix-agent 0.32/0.33 的可选能力面，本站全实现）──
     //
     // 三个都**可选**，但本站不允许「在而做错」：引擎按方法名单独探测，名字就是契约。

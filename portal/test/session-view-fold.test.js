@@ -63,9 +63,7 @@ function makeStore(records) {
     },
     async saveRunSnapshot() {},
     async loadLatestRunSnapshot() { return undefined; },
-    async saveRunState() {},
-    async loadRunState() { return undefined; },
-    async markRunState() {},
+    // run-state 三桩（saveRunState / loadRunState / markRunState）已随 issue #1347 切片 B 删。
   };
 }
 

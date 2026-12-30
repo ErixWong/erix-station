@@ -109,8 +109,11 @@ export const MSG = {
 
 /**
  * store_request 支持的 method（runner §9.1 映射表）。
- * 0.14.0 TranscriptStore 必需 appendRound/load；run-state 是可选能力。
- * `loadRunStateStatus` 是 station 的宿主读接口，不属于引擎能力校验。
+ * 0.14.0 TranscriptStore 必需 appendRound/load。
+ * ⚠ **`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 已随 issue #1347 切片 B
+ * 整条删除**（erix-agent 0.42 起引擎不再调它们，上游 #1261 阶段 2-d 把它们从契约面移出）——不是「暂时
+ * 摘申报」，是 IPC 白名单 / agentd 路由 / portal `/runstate*` 端点 / `chat_sessions` 两列（迁移 `0077`）
+ * 一起退役。run 生命周期 U2 `setRunState`（`/state`）不是 store 快照，保留。
  * `recall` 为 **legacy 兼容项**（0.8.0 recall 退役：引擎不再调用、worker 不注册 recall 工具；
  * U7 端点保留只读兼容，见 issue #43 拍板）——不属于 TranscriptStore 契约。
  *
@@ -128,10 +131,7 @@ export const STORE_METHODS = new Set([
   'load',
   // issue #501：runner 侧的调用者 = 引擎 **resume** 的锚点探针（`resume-manager.js:889-892`，在落盘行上找 `partOf` 首片行）；与 `load` 同源、不折叠。
   'loadRawRows',
-  'markRunState',
-  'saveRunState',
-  'loadRunState',
-  'loadRunStateStatus',
+  // run-state 四方法（markRunState/saveRunState/loadRunState/loadRunStateStatus）已随 **#1347 切片 B** 删除。
   // issue #500：账本恢复行（引擎 0.32+/0.33.0 的可选能力，#530 之后没有快照兜底）。
   'appendRecoveryRow',
   'listRecoveryRows',
