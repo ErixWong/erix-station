@@ -1293,7 +1293,7 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 - `chat_sessions.subject_type` / `subject_id` / `mode` — **landed** as nullable expand columns in `0075-chat-sessions-subject.sql` (constraints/backfill stay in the application-shelf slice 2 contract phase; `agent_api` sessions will use `subject_type='agent_api'`, `subject_id=api_tokens.id`, `origin='agent_api'`).
 - ~~`api_tokens.kind` / `container_id` / `name` nullable + partial unique index~~ — **landed** in `0074` (see §1.3).
 - `git_light_snapshots.facts.repos[].head_sha` (planned whitelist addition; the `idea → project` local-HEAD pin source, checklist-gate §3.3).
-- `users.supervisor_id`, service-account fields (`users.account_type`), `application_*` migration columns (application-shelf §13 slice 2).
+- `users.supervisor_id`, service-account fields (`users.account_type` = `human` | `service`, immutable after creation; container presence stays orthogonal via `containers` / `fde_name` — application-shelf §3.5), `application_*` migration columns (application-shelf §13 slice 2).
 ---
 
 ## 2. State machines
