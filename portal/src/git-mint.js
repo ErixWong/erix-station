@@ -302,14 +302,15 @@ async function mintGitea({
       // config): tea pulls create failed with "token does not have at least one of
       // required scope(s), required=[read:issue], token scope=write:repository,write:user".
       // `read:issue` supports PR/issue reads and PR creation; both read:issue and
-      // write:issue variants created a PR in acceptance, so grant the minimum.
-      // Do not grant write:issue: issue creation/comments are out of scope pending
-      // a future decision. write:user allows repo creation under the FDE account;
-      // write:repository allows repository access and push. `--owner <org>` instead
-      // requires write:organization, intentionally not granted pending a decision.
+      // write:issue variants created a PR in acceptance, so grant the minimum read
+      // scope for that. write:issue is granted so the FDE can create/reply to/close
+      // issues (write operations on issues require it). write:user allows repo
+      // creation under the FDE account; write:repository allows repository access
+      // and push. `--owner <org>` instead requires write:organization, intentionally
+      // not granted pending a decision.
       body: {
         name: `erix-station-${crypto.randomBytes(8).toString('hex')}`,
-        scopes: ['write:user', 'write:repository', 'read:issue'],
+        scopes: ['write:user', 'write:repository', 'read:issue', 'write:issue'],
       },
     });
     const { tokenRef, tokenPlaintext } = tokenResult('gitea', token);

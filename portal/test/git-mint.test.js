@@ -48,7 +48,7 @@ test('Gitea creates FDE user and a repository-creation/push/PR token using the g
     }
     if (req.url === '/api/v1/users/alice/tokens' && req.method === 'POST') {
       assert.match(calls[1].auth, /^Basic /);
-      assert.deepEqual(calls[1].body.scopes, ['write:user', 'write:repository', 'read:issue']);
+      assert.deepEqual(calls[1].body.scopes, ['write:user', 'write:repository', 'read:issue', 'write:issue']);
       const credentials = Buffer.from(calls[1].auth.slice('Basic '.length), 'base64').toString();
       assert.equal(credentials.split(':')[0], 'alice');
       return json(res, 201, { id: 42, sha1: 'gitea-token-secret' });
@@ -105,7 +105,7 @@ async function assertGiteaReuse(loginName, expectedLoginName) {
     if (call.method === 'POST' && call.path === '/api/v1/users/alice/tokens') {
       const credentials = Buffer.from(call.auth.slice('Basic '.length), 'base64').toString();
       assert.equal(credentials, `alice:${calls[2].body.password}`);
-      assert.deepEqual(call.body.scopes, ['write:user', 'write:repository', 'read:issue']);
+      assert.deepEqual(call.body.scopes, ['write:user', 'write:repository', 'read:issue', 'write:issue']);
       return jsonResponse(201, { id: 43, sha1: 'reused-user-token' });
     }
     assert.fail(`unexpected request: ${call.method} ${call.path}`);
