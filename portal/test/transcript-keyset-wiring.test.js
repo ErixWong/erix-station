@@ -46,7 +46,7 @@ test('#338 ①（#1350 finding 1 改口径）：`getSessionTranscript` 走共用
     '端点里不得再开第二条通道 SQL 或第二份物化投影（递归剥 null 会碎 `message` 内嵌的 null）');
   assert.doesNotMatch(body, /AND round > \$2\b/, '旧谓词 `AND round > $2` 已退役（严格大于 ⇒ 丢同 round 后继行）');
   // 评审 #1350 复审新增 should-fix：两条通道读必须在同一个只读快照里（两条 autocommit SELECT 会读到混合快照）。
-  assert.match(body, /BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY/,
+  assert.match(body, /BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY/,
     'getSessionTranscript 必须在单一 REPEATABLE READ 只读事务里读轮通道与 messages 通道');
   assert.match(body, /client\.release\?\.\(\)/, '连接必须归还（finally release）');
 });

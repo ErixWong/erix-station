@@ -2229,7 +2229,8 @@ function ledgerRowCursor(row) {
  * 在**合并后的有序账本**上切一页（评审 #1350 finding 1：合并不在 SQL 里做，分页就在 JS 里做）。
  *
  * `cursor` 是上次返回的最后一行的行身份：命中 ⇒ 从它的下一行起切 `limit` 行；游标行已不在账本里
- * （被折叠收走 / 并发事务回滚）⇒ 退回旧 keyset 语义（第一个 `(round, append_seq)` 严格大于它的行），
+ * （被折叠收走 / 并发事务回滚）⇒ 按**合并后的顺序**找第一条 `append_seq` 严格大于游标 seq 的行
+ * （BigInt 比较；不再退回 `(round, append_seq)` keyset —— 合并顺序不是该序单调），
  * 找不到就是空页 ⇒ `next_cursor: null` ⇒ 调用方（`runner/agentd.js` 的翻页循环）照旧终止。
  * 终止性与旧实现同构：只要本页取了行就给游标（允许一轮跨页），空页才 null。
  */
@@ -2304,7 +2305,7 @@ export async function getSessionTranscript(pool, { container, user, key, claimTo
   if (typeof pool?.connect === 'function') {
     const client = await pool.connect();
     try {
-      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
       ledger = await readLedgerRows(client, key);
       await client.query('COMMIT');
     } catch (err) {
