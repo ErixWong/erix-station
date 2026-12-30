@@ -109,6 +109,18 @@ test('#1347 切片 B 退役回归：六个 /runstate* 路径带有效内部认�
       const payload = await res.json().catch(() => null);
       assert.equal(payload?.error?.code, 'not_found', `${label} 的 404 必须是通用 not_found，不是发明新错误码（如 run_state_retired）`);
     }
+    // 评审 #1351 should-fix：退役路径的 404 必须**先于** writer 参数校验（缺 run_id / 坏 run_id 都不得变成 400）。
+    const noWriterShots = [
+      ['S-旧 session /runstate 缺 run_id', 'GET', `/api/internal/transcript/${sessionId}/runstate`, null],
+      ['S-旧 session /runstate/status 坏 run_id', 'GET', `/api/internal/transcript/${sessionId}/runstate/status?run_id=not-a-uuid`, null],
+      ['U-旧 run /runstate 坏 run id', 'GET', '/api/internal/runs/not-a-uuid/runstate', null],
+    ];
+    for (const [label, method, p, body] of noWriterShots) {
+      const res = await fetch(`${s.base}${p}`, { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+      assert.equal(res.status, 404, `${label} 必须 404（路径不存在优先于参数校验），得 ${res.status}`);
+      const payload = await res.json().catch(() => null);
+      assert.equal(payload?.error?.code, 'not_found', `${label} 的 404 必须是 not_found`);
+    }
 
     // 反向自证（同一作用域各一条仍活着的端点）：
     //   · run 作用域：GET /runs/:id/transcript（U-读侧，仍在）
@@ -144,8 +156,12 @@ test('#1347 切片 B 源码级：portal/src 不得再导出 run-state 快照函�
     assert.ok(!new RegExp(`export\\s+async\\s+function\\s+${name}\\b`).test(internalSrc),
       `portal/src/internal.js 不得再 export ${name}（写者已随 erix-agent 0.42 消失）`);
   }
-  assert.ok(!/sub === '\/runstate/.test(httpSrc), 'http.js 不得再为 `/runstate` 留路由分支');
-  assert.ok(!/sub === '\/runstate\/status'/.test(httpSrc), 'http.js 不得再为 `/runstate/status` 留路由分支');
+  // 退役子路径只允许出现「早于 writer 参数校验的显式 404 守卫」（评审 #1351 should-fix），不得再调
+  // 任何 run-state 快照函数（半修回去的形态）。
+  assert.match(httpSrc, /sub === '\/runstate' \|\| sub === '\/runstate\/status'/,
+    'http.js 必须保留退役子路径的显式 404 守卫（先于 run_id 校验）');
+  assert.ok(!/internal\.(saveSessionRunState|loadSessionRunState|loadSessionRunStateStatus|saveRunState|loadRunState|loadRunStateStatus)\b/.test(httpSrc),
+    'http.js 不得再调用已删除的 run-state 快照函数');
   assert.match(internalSrc, /已退役，issue #1347 切片 B/, 'internal.js 必须留下退役注释（照 #640 checkpoint 先例）');
   assert.equal((httpSrc.match(/issue #1347 切片 B/g) ?? []).length >= 2, true,
     'http.js 的两个作用域都要写明退役口径与 404 落点');

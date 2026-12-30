@@ -7750,6 +7750,12 @@ async function handleInternal(req, res, ctx, url) {
   if (sessionTranscriptMatch) {
     const key = decodeURIComponent(sessionTranscriptMatch[1]);
     const sub = sessionTranscriptMatch[2] || '';
+    // 退役路径优先判 404（issue #1347 切片 B / 评审 #1351 should-fix）：旧 `/runstate` 与
+    // `/runstate/status` 已删，若先走下面 `run_id` 必填校验，旧客户端不带/带坏 run_id 会拿到
+    // 400 validation_failed 而不是契约承诺的 404 not_found。路径不存在优先于参数校验。
+    if (sub === '/runstate' || sub === '/runstate/status') {
+      return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
+    }
     const claimToken = claimTokenHeader(req);
     const writerRunIdParam = url.searchParams.get('run_id');
     const writerRunId = writerRunIdParam ? decodeUuid(writerRunIdParam) : null;
@@ -7851,8 +7857,13 @@ async function handleInternal(req, res, ctx, url) {
   // runs/:id/*
   const runMatch = pathname.match(/^\/api\/internal\/runs\/([^/]+)(\/.*)?$/);
   if (runMatch) {
+    const runSubRaw = runMatch[2] || '';
+    // 退役路径优先 404（同 session 侧；不先 decodeUuid，坏/旧 id 也统一 404 not_found）。
+    if (runSubRaw === '/runstate' || runSubRaw === '/runstate/status') {
+      return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
+    }
     const runId = decodeUuid(runMatch[1]);
-    const sub = runMatch[2] || '';
+    const sub = runSubRaw;
     const claimToken = claimTokenHeader(req);
 
     if (sub === '/state') {
