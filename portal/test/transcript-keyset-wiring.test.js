@@ -4,8 +4,9 @@
 // 三种回退分散在三个文件里（SQL 谓词 / http 透传 / agentd 回传）——改任何一处都只有**跨文件**
 // 的端到端用例才红，本地跑单文件时看不见。所以照 `transcript-fold-wiring.test.js` 的先例，
 // 对源码本身下断言：
-//   ① `internal.js#getSessionTranscript`：SQL 必须是 `(round, append_seq)` 真 keyset（谓词两列），
-//      `next_cursor` 必须由 **两段** 拼成（`<round>:<append_seq>`），且 `append_seq` 不得漏进返回集；
+//   ① `internal.js#getSessionTranscript`：必须走与引擎 `load()` **同一条**合并读面
+//      （`readLedgerRows`），游标由 **两段** 拼成（`<round>:<append_seq>`，= 行身份），
+//      且 `append_seq` 不得漏进返回集；
 //   ② `http.js`：游标必须**原样字符串透传** + 形态校验（`Number(...)` = NaN = 第二页从头重读 = 死循环）；
 //   ③ `agentd.js`：回传必须 `encodeURIComponent`，且分页循环不能被改成单页。
 import test from 'node:test';
@@ -28,38 +29,43 @@ function functionBody(src, header, file) {
   return nextExport < 0 ? rest : rest.slice(0, nextExport);
 }
 
-test('#338 ①：`getSessionTranscript` 的 SQL 是 (round, append_seq) 真 keyset（零 DDL，吃既有索引）', () => {
+test('#338 ①（#1350 finding 1 改口径）：`getSessionTranscript` 走共用合并读面，分页在 JS 侧按行身份切', () => {
   const body = functionBody(readSrc('internal.js'), 'export async function getSessionTranscript(', 'internal.js');
 
-  assert.match(body, /SELECT round, record, append_seq FROM \(/,
-    '读 SQL 必须把 append_seq 取出来（游标第二段 + 保序都靠它）——issue #1347 切片 A 后它是 UNION 子查询的外层投影');
-  assert.match(body, /SELECT round, append_seq, record FROM transcript_rounds/,
-    '轮腿必须仍在读 transcript_rounds 并带出 append_seq（合并面的轮半边不能停）');
-  assert.match(body, /FROM transcript_messages/,
-    '#1347 切片 A：messages 通道的行必须在本端点就投影进账本（否则引擎 resume 看不到正文）');
-  assert.equal((body.match(/WHERE transcript_key = \$1 AND \(round, append_seq\) > \(\$2::int, \$3::bigint\)/g) ?? []).length, 2,
-    '两条腿都要吃同一个 keyset 谓词（只给轮腿加 ⇒ messages 行每页从头重读 + 游标丢行）');
-  assert.match(body, /WHERE transcript_key = \$1 AND \(round, append_seq\) > \(\$2::int, \$3::bigint\)/,
-    '谓词必须是行值比较 `(round, append_seq) > ($2,$3)`——退回 `AND round > $2` 就会丢同 round 的后继行');
-  assert.match(body, /ORDER BY round ASC, append_seq ASC/,
-    '行序仍须 append_seq 保序（0.16.0 契约）');
-  assert.match(body, /LIMIT \$4/, 'LIMIT 的量纲是**行**（参数位随 append_seq 列后移一位）');
-  // 反方向：不许出现「只比 round」的旧谓词。
-  assert.doesNotMatch(body, /AND round > \$2\b/,
-    '旧谓词 `AND round > $2` 已退役（严格大于 ⇒ 页边界切在一轮肚子里时丢行）');
+  // 旧口径（一条 `UNION ALL … ORDER BY round, append_seq`）已退役：按 `(round, append_seq)` 排序在
+  // **崩溃窗口里与上游 0.44 不一致**（崩溃轮的正文行落盘最早、但宿主随后补写的 `:input:`/`:settle:`
+  // /cancel 行轮号更小 ⇒ 排到正文之前 ⇒ 引擎看到尾部悬空 `tool_use` 会重跑）。
+  // 现在两个读面共用 `transcript-store.js#readLedgerRows`（= `readRoundRows` + `selectMessageRows`
+  // + `transcript-channels.js#mergeChannelRows` 的上游插值口径）。
+  assert.match(body, /await readLedgerRows\(pool, key\)/,
+    '本端点必须走与引擎 `load()` 同一条合并读面（自己写一份 UNION = 第二把尺，#1350 finding 1）');
+  assert.match(body, /paginateLedgerRows\(ledger, \{ limit: lim, cursor \}\)/,
+    '分页必须合并在**同一件**里（`paginateLedgerRows`）：合并后的行序不是 `(round, append_seq)` 单调');
+  // 反方向：本端点不许再自己开一份读面 / 投影（评审 finding 3 把 `jsonb_strip_nulls` 一并带掉了）。
+  assert.doesNotMatch(body, /UNION ALL|FROM transcript_messages|jsonb_strip_nulls|ORDER BY round ASC/,
+    '端点里不得再开第二条通道 SQL 或第二份物化投影（递归剥 null 会碎 `message` 内嵌的 null）');
+  assert.doesNotMatch(body, /AND round > \$2\b/, '旧谓词 `AND round > $2` 已退役（严格大于 ⇒ 丢同 round 后继行）');
 });
 
-test('#338 ①：`next_cursor` 由 round 与 append_seq 两段拼成，且 append_seq 不进返回集', () => {
+test('#338 ①：`next_cursor` 由 round 与 append_seq 两段拼成（游标 = 行身份），且 append_seq 不进返回集', () => {
+  const cursorBody = functionBody(readSrc('internal.js'), 'function ledgerRowCursor(row) {', 'internal.js');
   const body = functionBody(readSrc('internal.js'), 'export async function getSessionTranscript(', 'internal.js');
 
-  // 两段拼接：模板串里 `${…round…}:${…append_seq…}`（形态 `<round>:<append_seq>`）。
-  assert.match(body, /`\$\{[^`]*round[^`]*\}:\$\{[^`]*append_seq[^`]*\}`/,
-    'next_cursor 必须由 (round, append_seq) 两段拼成——只回 round 会让同 round 行被重读');
-  // 终止性：只有「本页没取到行」才 null。
-  assert.match(body, /[Nn]ext_?[Cc]ursor\s*=\s*last\s*\?/, '取到行就必须给游标（末页非空也要给），空页才 null');
-  // 0.23 契约：append_seq 是分页内部列，绝不进 record。
-  assert.doesNotMatch(body, /\.\.\.r\.append_seq/, 'records 不得展开 append_seq（宿主/引擎可见形状不能变）');
-  assert.doesNotMatch(body, /append_seq:.*record/, 'records 不得附 append_seq 字段');
+  // 两段拼接：模板串 `${round}:${String(seq)}`（形态 `<round>:<append_seq>`，http.js 的正则与
+  // agentd 的翻页循环都不靠这个形状）。
+  assert.match(cursorBody, /`\$\{round\}:\$\{String\(seq\)\}`/,
+    '游标必须由 (round, append_seq) 两段拼成——只回 round 会让同 round 行被重读');
+  // 行定位 + 退回旧 keyset（游标行已不在账本里 ⇒ 第一个二元组严格大于它的行，都没有 ⇒ 空页）。
+  const pageBody = functionBody(readSrc('internal.js'), 'function paginateLedgerRows(rows,', 'internal.js');
+  assert.match(pageBody, /ledgerRowCursor\(row\) === needle/, '游标命中行身份 ⇒ 从下一行接着切（不重行）');
+  assert.match(pageBody, /round > roundC \|\| \(round === roundC && seq > seqC\)/,
+    '游标行不在账本里时必须退回 `(round, append_seq)` 严格大于的旧 keyset 语义（不静默从头）');
+  // 终止性：只有「本页没取到行」才 null（取到行就给游标，允许一轮跳页）。
+  assert.match(pageBody, /nextCursor: page\.length === 0 \? null : ledgerRowCursor\(last\)/,
+    '空页才 null；非空页必须给游标');
+  // 0.23 契约：append_seq 是分页内部列（非可枚举挂在行上），绝不进 record。
+  assert.match(body, /return \{ records: page, next_cursor: nextCursor \};/, '返回集就是分页后的行');
+  assert.doesNotMatch(body, /\.\.\.r\.append_seq|append_seq:.*record/, 'records 不得展开/附上 append_seq');
 });
 
 test('#338 ②：`http.js` 原样透传游标 + 形态校验（绝不 Number()）', () => {

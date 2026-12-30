@@ -69,6 +69,28 @@ function readFlag(res, field, method, key) {
   return res[field] === true;
 }
 
+/**
+ * `appendMessage` / `appendEvent` 的布尔读法（评审 #1350 finding 6）：应答里那个 `inserted`
+ * **必须是显式 boolean**，否则当场报 malformed。
+ *
+ * 为什么不能共用 `readFlag`：它对「应答是对象但缺那个布尔」读成 `false`——对恢复行那是保守方向
+ * （「没写成 / 没删动」），而对这两条**账本写**恰好相反：`false` 在契约里是**已经确认的幂等重复**
+ * ⇒ 「portal 少回一个字段」会被误读成「对端说这行早就在了」⇒ 引擎以为落账成功而盘上其实没行。
+ * ⇒ 与 `listRecoveryRows` 的「非数组 ⇒ 抛」同一纪律（畸形的写应答不许被翻译成任何一种合法结局）。
+ */
+function readRequiredFlag(res, field, method, key) {
+  if (res === null || typeof res !== 'object') {
+    throw new Error(`malformed ${method} response for ${String(key)}`
+      + ` (expected object with {${field}:boolean}, got ${res === null ? 'null' : typeof res})`);
+  }
+  if (typeof res[field] !== 'boolean') {
+    throw new Error(`malformed ${method} response for ${String(key)}`
+      + ` (expected object with {${field}:boolean}, got {${field}:`
+      + `${res[field] === null ? 'null' : typeof res[field]}})`);
+  }
+  return res[field];
+}
+
 
 export function makeStore(key, { request, runId }) {
   async function requestWithRetry(method, args) {
@@ -217,7 +239,7 @@ export function makeStore(key, { request, runId }) {
      */
     async appendMessage(r, record) {
       const res = await requestWithRetry('appendMessage', { runId: r, record });
-      return readFlag(res, 'inserted', 'appendMessage', r);
+      return readRequiredFlag(res, 'inserted', 'appendMessage', r);
     },
     /**
      * 读该 key 的全部 messages 通道行（按**追加顺序**，不排序不折叠——折叠是引擎的事）。
@@ -238,7 +260,7 @@ export function makeStore(key, { request, runId }) {
      */
     async appendEvent(r, record) {
       const res = await requestWithRetry('appendEvent', { runId: r, record });
-      return readFlag(res, 'inserted', 'appendEvent', r);
+      return readRequiredFlag(res, 'inserted', 'appendEvent', r);
     },
     /** 读该 key 的全部 events 通道行（按落盘顺序）；同 `loadMessages` 的「形状不对 ⇒ 抛」纪律。 */
     async loadEvents(r) {

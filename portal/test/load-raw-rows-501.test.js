@@ -35,10 +35,11 @@ const FULL_LOAD_SQL = norm(
 );
 
 // messages 腿（`transcript-channels.js#selectMessageRows`）规范化后的形状：整通道按 `append_seq`
-// 升序（两张表共用同一条序列，迁移 0076 ⇒ 它就是跨通道的落盘全序）。判据② 拿它钉「messages 腿只有一条、
-// 形状不许漂」。
+// 升序（两张表共用同一条序列，迁移 0076 ⇒ `append_seq` 仍随行带出，但**不再当排序真相**：
+// 合并口径已改成上游 0.44 的插值口径，#1350 finding 1）。`extra` 是未知顶层字段列（#1350 finding 4）。
+// 判据② 拿它钉「messages 腿只有一条、形状不许漂」。
 const MESSAGES_LOAD_SQL = norm(
-  `SELECT round, seq, role, origin, message, ext_id, ts, append_seq FROM transcript_messages
+  `SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra FROM transcript_messages
      WHERE transcript_key = $1 ORDER BY append_seq ASC`,
 );
 
@@ -130,12 +131,14 @@ test('#501 判据②：loadRawRows 与 load 发**同一串**查询（轮腿 + me
   const loadQueries = client.log.slice();
 
   // 各自**恰好两条**：轮腿（`readRoundRows`）+ messages 腿（`selectMessageRows`）。
-  // ⚠ 为什么从「恰好一条」改成「恰好两条、但两路逐字同串」（issue #1347 切片 A 换了口径）：
+  // ⚠ 为什么是「恰好两条、但两路逐字同串」（issue #1347 切片 A 换了口径，评审 #1350 finding 1 又换了合并）：
   //   正文行从 0.42 起走 `transcript_messages`，交给引擎的整本账 = 两张表的合并投影。
   //   合并留在 JS 侧（`transcript-channels.js#mergeChannelRows`）而不是改写成一条 UNION：
+  //     · 上游 0.44 的口径是**插值**而不是按号排序（崩溃轮的正文行必须插在宿主补写的低轮号
+  //       `:input:`/`:settle:`/cancel 行之前），那条启发式在 SQL 里写不出来；
   //     · `partOf` 归并锚点（同轮第二条起的 `tool_result` 指回链头）与 `dedup_key` **以列为权威**
-  //       这两件都只能在 JS 做；把它铙进 SQL 就是在本仓开**第二份物化投影**（`internal.js
-  //       #getSessionTranscript` 已经有一份），正是本判据当初要防的「第二把尺」；
+  //       这两件都只能在 JS 做；现在连 `internal.js#getSessionTranscript` 也走同一份合并
+  //       （#1350 finding 1/3）⇒ 全仓只剩**一份**物化投影，本判据防的「第二把尺」真的没了；
   //     · 两条 SELECT 跑在**同一个事务**里 ⇒ 同一快照，不会有「两条腿看到不同的账」。
   //   原判据的力气**一分没少**：「只加到一条读路上」仍红（两路的 SQL 串必须逐字相等），
   //   「另开一份 SQL」也仍红（每条读路恰好两条，多一条就红），只是把「一」改成了「同一串」。

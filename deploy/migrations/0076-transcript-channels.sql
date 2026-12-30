@@ -31,7 +31,10 @@
 --     第二唯一键（宿主给自己的 user 行开幂等锚点）。载荷指纹排除信封字段 `seq` 与 `ts`。
 --   · events：`{eventKey, kind, round?, payload?, invocationId?, ts?}`；幂等键 `event_key`；载荷指纹
 --     排除 `ts` 与 `invocationId`。
---   · 两张表都只存**原样** JSON（`message` / `payload` 不剥字段、不合成列字段），未知字段逐字保留。
+--   · 两张表都只存**原样** JSON（`message` / `payload` 不剥字段、不合成列字段）；行上的**未知顶层字段**
+--     存进两表的 `extra jsonb NOT NULL DEFAULT '{}'::jsonb`（评审 #1350 finding 4）：守卫接受它们、
+--     载荷指纹也算它们，没地方存 ⇒ 重放时读回少键 ⇒ 假冲突。上游 file 介质存整行 JSON、本来就把它们
+--     往返下来 ⇒ `extra` 是本站列式存储与上游保真口径对齐的做法（读回时摊平回行对象）。
 --   · `role` / `origin` **不在 DB 上开 CHECK**：那是上游写侧的闭集守卫（越界 ⇒ `appendMessage` 抛
 --     `TypeError`），写读都只走本站 writer；把闭集钉进 DB 会让上游日后加一个 kind 就欠一条迁移。
 --   · `round` 在 events 表可空（契约明写「没有轮次上下文的事件可以不带」），CHECK 只管「给了就得 ≥ 0」，
@@ -71,10 +74,15 @@ CREATE TABLE IF NOT EXISTS transcript_messages (
   origin         text        NOT NULL,
   -- 宿主侧 provider message 对象本体（role 之外还可带 content/toolCalls/modelId/ts，原样落盘）。
   message        jsonb       NOT NULL,
-  -- 宿主幂等辅助键（可空）：同 extId 同载荷 ⇒ 幂等跳过，异载荷 ⇒ 冲突。列长口径同 0038 的
-  -- `dedup_key`（宿主自造的 key 上界 255）；越界是形状问题，让它当场失败而不是静默截断。
-  ext_id         text        CHECK (ext_id IS NULL OR length(ext_id) <= 255),
+  -- 宿主幂等辅助键（可空）：同 extId 同载荷 ⇒ 幂等跳过，异载荷 ⇒ 冲突。
+  -- 长度**不设上限**（评审 #1350 finding 5）：上游契约（`assertMessageRow`）只要求「非空字符串」，
+  -- 旧的 `length(ext_id) <= 255` 比契约严 ⇒ 合法写会在 DB 腿被拒 ⇒ 去掉（0076 未合并，直接改）；
+  -- 形状（非空串）由写侧守卫当场拒，这里不再叠一重更严的闸。
+  ext_id         text,
   ts             text,
+  -- 未知顶层字段（写侧交进来、但不是上面任何一列的那些键）：写入时存这里，读回时摊平回行对象
+  -- （与守卫/指纹两头一致，#1350 finding 4）。
+  extra          jsonb       NOT NULL DEFAULT '{}'::jsonb,
   -- 跨通道单调的持久化追加序：默认值取 0016 那条**全局**序列（见文件头）。
   append_seq     bigint      NOT NULL DEFAULT nextval('transcript_rounds_append_seq_seq'),
   created_at     timestamptz NOT NULL DEFAULT now(),
@@ -100,11 +108,14 @@ CREATE TABLE IF NOT EXISTS transcript_events (
   -- 事件键由写者给出（非空字符串），长度上界与 `dedup_key` 同口径。
   event_key      text        NOT NULL CHECK (event_key <> ''),
   kind           text        NOT NULL,
-  -- 可空：契约明写「没有轮次上下文的事件可以不带」。
+  -- 可空：契约明写「没有轮次上下文的事件可以不带」。给了就得是非负安全整数（写侧守卫同尺，
+  -- #1350 finding 5：守卫与这里的 CHECK 不许一头松一头紧）；`kind` 是 NOT NULL ⇒ 写侧要求非空串。
   round          integer     CHECK (round IS NULL OR round >= 0),
   payload        jsonb,
   invocation_id  text,
   ts             text,
+  -- 未知顶层字段（同 messages 的 `extra`：守卫收、指纹算、读回必须还在）。
+  extra          jsonb       NOT NULL DEFAULT '{}'::jsonb,
   append_seq     bigint      NOT NULL DEFAULT nextval('transcript_rounds_append_seq_seq'),
   created_at     timestamptz NOT NULL DEFAULT now(),
   UNIQUE (transcript_key, event_key)

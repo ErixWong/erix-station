@@ -191,8 +191,8 @@ const sqlTrace = (order) => order.map((entry) => {
   // issue #1347 切片 A：`load`/`loadRawRows` 现在多一条**通道读**（合并投影的 messages 腿，
   // `transcript-channels.js#selectMessageRows`）⇒ 单独一个标签，既不许被当成「又一次全量 load」，
   // 也不许被归进轮记录那条腿（两者是不同的表）。
-  if (s.startsWith('SELECT round, seq, role, origin, message, ext_id, ts, append_seq FROM transcript_messages')) return 'messagesChannelRead';
-  if (s.startsWith('SELECT event_key, kind, round, payload, invocation_id, ts, append_seq FROM transcript_events')) return 'eventsChannelRead';
+  if (s.startsWith('SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra FROM transcript_messages')) return 'messagesChannelRead';
+  if (s.startsWith('SELECT event_key, kind, round, payload, invocation_id, ts, append_seq, extra FROM transcript_events')) return 'eventsChannelRead';
   if (s.startsWith('INSERT INTO transcript_messages')) return 'appendMessage';
   if (s.startsWith('INSERT INTO transcript_events')) return 'appendEvent';
   return `other:${s.slice(0, 24)}`;

@@ -41,9 +41,11 @@ import {
   insertMessageRow, selectMessageRows, insertEventRow, selectEventRows,
 } from './transcript-channels.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20 M1：常量下沉叶子模块（§9.7 算术契约注释就在那边）
-// issue #346：引擎侧隐藏「起跑前就被取消」的用户输入——谓词与 `transcript-store.js#readRoundRows` **共用同一份文本**，
-// 本端点是第二个读面（理由与两面都漏一半的现验后果写在那边的 `CANCELLED_INPUT_ENGINE_EXCLUSION` 注释里）。
-import { CANCELLED_INPUT_ENGINE_EXCLUSION } from './transcript-store.js';
+// issue #346 / #1347：引擎侧隐藏「起跑前就被取消」的用户输入——谓词只存在一份（在
+// `transcript-store.js#readRoundRows` 里）。本端点是第二个读面，现在直接走**同一条合并读面**
+// `readLedgerRows`（轮腿 + messages 腿 + 插值合并，评审 #1350 finding 1）⇒ 这里既不会漏接过滤，
+// 也不会漂出第二把尺。
+import { readLedgerRows } from './transcript-store.js';
 // issue #500：恢复行三个端点复用 store 层的同一套 SQL + 幂等判据（**不在这里重写一份**）：
 // 写路径 / 读路径 / 清盘各只有一处实现，否则会出现「store 适配器幂等、端点不幂等」这种单侧可观测的行为。
 import { createRecoveryRowStore, appendUserInputTurn } from './transcript-store.js';
@@ -2208,76 +2210,95 @@ export async function putSessionRound(pool, { container, user, key, round, claim
   });
 }
 
-/** session transcript 全量读取（load 分页；行序 = round ASC, append_seq ASC——行号可复用，
- *  同 round 多行按**持久化追加序**（迁移 0016 的 append_seq），恢复后的消息顺序才正确；
- *  erix-agent 0.16.0 起引擎不再二次排序，故宿主必须显式保序，不得依赖 created_at/执行计划）。
+/**
+ * 合并后账本行的**游标身份**：`"<round>:<append_seq>"`。那个二元组在合并结果里**唯一**
+ * （两张表与轮通道共用同一条全局序列，迁移 0016/0076），但合并后的行序**不是**
+ * `(round, append_seq)` 单调（插值口径会把崩溃轮的正文行插到低轮号的宿主边界行之前）
+ * ⇒ 游标只作行身份，不再当全序断点（issue #1347 评审 #1350 finding 1）。行上没有 `append_seq` ⇒ `null`。
+ */
+function ledgerRowCursor(row) {
+  const seq = row?.append_seq;
+  if (seq === undefined || seq === null || seq === '') return null;
+  const round = Number(row?.round);
+  if (!Number.isSafeInteger(round)) return null;
+  return `${round}:${String(seq)}`;
+}
+
+/**
+ * 在**合并后的有序账本**上切一页（评审 #1350 finding 1：合并不在 SQL 里做，分页就在 JS 里做）。
  *
- *  **容量口径（#338 更正）**：`LIMIT` 的量纲是**行**，不是轮——0.23 账本一轮是多行（1 条载体
+ * `cursor` 是上次返回的最后一行的行身份：命中 ⇒ 从它的下一行起切 `limit` 行；游标行已不在账本里
+ * （被折叠收走 / 并发事务回滚）⇒ 退回旧 keyset 语义（第一个 `(round, append_seq)` 严格大于它的行），
+ * 找不到就是空页 ⇒ `next_cursor: null` ⇒ 调用方（`runner/agentd.js` 的翻页循环）照旧终止。
+ * 终止性与旧实现同构：只要本页取了行就给游标（允许一轮跨页），空页才 null。
+ */
+function paginateLedgerRows(rows, { limit, cursor }) {
+  const lim = Math.max(1, Number(limit) || 1);
+  let start = 0;
+  if (cursor !== undefined && cursor !== null) {
+    const needle = String(cursor);
+    const found = rows.findIndex((row) => ledgerRowCursor(row) === needle);
+    if (found >= 0) {
+      start = found + 1;
+    } else {
+      const [curRound, curSeq] = needle.split(':');
+      const roundC = Number(curRound);
+      const seqC = Number(curSeq);
+      const after = rows.findIndex((row) => {
+        const round = Number(row?.round);
+        const seq = Number(row?.append_seq);
+        if (!Number.isFinite(round) || !Number.isFinite(seq)) return false;
+        return round > roundC || (round === roundC && seq > seqC);
+      });
+      start = after < 0 ? rows.length : after;
+    }
+  }
+  const page = rows.slice(start, start + lim);
+  const last = page[page.length - 1];
+  return { page, nextCursor: page.length === 0 ? null : ledgerRowCursor(last) };
+}
+
+/** session transcript 全量读取（load 分页）。
+ *
+ *  **行序 = `readLedgerRows` 的合并口径**（评审 #1350 finding 1，BLOCKING 那条的修法）：轮通道 +
+ *  messages 通道在 JS 侧走**同一份**合并（`transcript-channels.js#mergeChannelRows`，逐字照上游 0.44
+ *  `mergeMessageChannelRows` 的**插值**口径）⇒ 崩溃轮的正文行落在宿主 `round:0` 的 `:input:` /
+ *  `:settle:` / cancel 行**之前**，引擎不会把尾部悬空 `tool_use` 当成要重跑的调用。旧实现在这里用一条
+ *  `UNION ALL … ORDER BY round, append_seq` 定序：那是「按号排序」，在崩溃窗口里与上游不一致（宿主
+ *  随后补写的低轮号宿主行会排到崩溃轮正文之前）。现在引擎 `load()` / `loadRawRows()` 与本端点是
+ *  **同一本账、同一个序**（#501 那条不变式的第三个消费者）。
+ *
+ *  同一份合并顺带修掉投影的两处偏差（评审 finding 3）：SQL 里的 `jsonb_strip_nulls` 会**递归**剥掉
+ *  `message` 内嵌的 null（上游 `materializeMessageChannelRow` 只在**顶层**按有无可选键决定写不写键、
+ *  正文逐字存），`ts` / `origin` 缺席不写键现在由 JS 物化件保证 ⇒ 与上游逐字同形。
+ *
+ *  **容量口径（#338 更正）**：`limit` 的量纲是**行**，不是轮——0.23 账本一轮是多行（1 条载体
  *  `:engine:round:<n>` + 1 条 assistant `:msg:<n>:0` + 每个工具调用 1 条 `:msg:`），实测约 2–3.3 行/轮
  *  ⇒ 一页 10000 行 ≈ 3000–5000 轮（旧注释写「10000 轮」高估了 2–3 倍）。
  *
- *  **游标（#338）**：`cursor` 是**不透明串** `"<round>:<append_seq>"`，即**全序断点**——按
- *  `(round, append_seq)` 做真 keyset（`(round, append_seq) > ($2,$3)`，被索引
- *  `transcript_rounds_session_append_idx (transcript_key, round, append_seq)` 吃成 Index Cond，零 DDL）。
- *  旧实现只带 round 且过滤 `round > cursor`（严格大于）⇒ 页边界切在一轮肚子里时该轮剩余行被
- *  **永久跳过** ⇒ 引擎 `foldLedgerMessages` 建出的消息序列里 `tool_use` 没结清 ⇒ `validateMessages`
- *  抛 `invalid_messages`（切点稳定、重试无效）。故：**允许一轮跨页，绝不跳行**。
+ *  **游标（#338 → 评审 #1350 finding 1）**：仍是不透明串 `"<round>:<append_seq>"`（http.js 的
+ *  `^[0-9]+:[0-9]+$` 校验与 `runner/agentd.js` 的翻页循环都不动），但语义从「全序断点」改成**行身份**
+ *  ——合并后的顺序不是 `(round, append_seq)` 单调，而该二元组在合并结果里仍唯一 ⇒ 拿它定位上次返回的
+ *  最后一行再往后切（`paginateLedgerRows`）。允许一轮跨页，绝不跳行、绝不重行。
  *
  *  issue #337：**故意不折**——这是引擎 resume 取上下文的面，引擎自己会 `foldLedgerMessages`
- *  （`resume-manager.js`），站内再折是多余一遍；且 `LIMIT` 按**行**在 SQL 侧生效，折在后面
- *  对容量无益。 */
+ *  （`resume-manager.js`），站内再折是多余一遍。 */
 export async function getSessionTranscript(pool, { container, user, key, claimToken, writerRunId, limit = 10000, cursor = null }) {
   await fetchSession(pool, key, user.id);
   await fetchWriterRun(pool, writerRunId, user.id, key);
   await assertClaimToken(pool, writerRunId, claimToken);
 
   const lim = Math.min(Math.max(1, Number(limit) || 10000), 10000);
-  // 首屏（无 cursor）= 从头：`(-1, -1)` 严格小于任何真实行（round ≥ 0，append_seq 由 nextval 起恒 ≥ 1）。
-  // append_seq 是 bigint ⇒ **JS 侧全程字符串**（可能超 Number.MAX_SAFE_INTEGER），只在 SQL 侧 ::bigint。
-  const [curRound, curSeq] = cursor == null ? ['-1', '-1'] : String(cursor).split(':');
-  const res = await pool.query(
-    // issue #346：引擎 resume 取上文的**真路径**就是本端点（runner 在 FDE 容器里经 `agentd` 打过来，
-    // 不经过站内 store 适配器）⇒ 被取消的那句输入必须在这里就滤掉，否则下一个 run 会把它当待办重做。
-    // 谓词只从 `transcript-store.js` 导入，不在这里重写（两个读面必须同一本账）。
-    //
-    // issue #1347 切片 A：**messages 通道的行在本端点就投影成旧 `kind:"message"` 账本行**（口径照上游
-    // `src/store/message-rows.js` 的 `materializeMessageChannelRow`：`dedupKey = <key>:msg:<round>:<seq>`、
-    // `roundKey = <key>:round:<round>`、`messages` 是单元素数组、`ts`/`origin` 缺席就不写键
-    // ⇒ `jsonb_strip_nulls`）。两条硬保证：
-    //   · 旧账本（只有轮行）逐字不变——messages 表空时 UNION 不产生任何行，返回集与改造前同一形状；
-    //   · keyset 游标天然兼容——两张表的 `append_seq` 取同一条全局序列（迁移 0076），
-    //     `(round, append_seq)` 仍是合并后的**全序**，`"<round>:<append_seq>"` 游标不用换格式。
-    // events 通道**不进**这里：契约明写「event 行绝不污染其余通道」。
-    `SELECT round, record, append_seq FROM (
-         SELECT round, append_seq, record FROM transcript_rounds
-          WHERE transcript_key = $1 AND (round, append_seq) > ($2::int, $3::bigint)
-            ${CANCELLED_INPUT_ENGINE_EXCLUSION}
-         UNION ALL
-         SELECT round, append_seq,
-                jsonb_strip_nulls(jsonb_build_object(
-                  'round', round,
-                  'roundKey', transcript_key || ':round:' || round::text,
-                  'dedupKey', transcript_key || ':msg:' || round::text || ':' || seq::text,
-                  'kind', 'message',
-                  'seq', seq,
-                  'messages', jsonb_build_array(message),
-                  'ts', NULLIF(ts, ''),
-                  'origin', NULLIF(origin, '')
-                )) AS record
-           FROM transcript_messages
-          WHERE transcript_key = $1 AND (round, append_seq) > ($2::int, $3::bigint)
-       ) ledger
-       ORDER BY round ASC, append_seq ASC
-       LIMIT $4`,
-    [key, curRound, curSeq, lim],
-  );
-  // 先算游标、再剥 append_seq：`append_seq` 是分页内部列，**绝不进返回集**（0.23 契约：
-  // 宿主/引擎可见的 record 形状不变）。终止性：只有「本页没取到行」才 null——取到行就必须给游标，
-  // 哪怕正好切在一轮中间（否则最后一页非空 + next_cursor=null 之外的任何「提前收工」都会丢行）。
-  const last = res.rows[res.rows.length - 1];
-  const nextCursor = last ? `${Number(last.round)}:${String(last.append_seq)}` : null;
-  const records = res.rows.map((r) => ({ round: Number(r.round), ...r.record }));
-  return { records, next_cursor: nextCursor };
+  // issue #346：引擎 resume 取上文的**真路径**就是本端点（runner 在 FDE 容器里经 `agentd` 打过来，
+  // 不经过站内 store 适配器）⇒ 被取消的那句输入必须在这里就滤掉，否则下一个 run 会把它当待办重做。
+  // 谓词、行→record 映射与跨通道合并**都不在这里重写**：整条读面就是 `transcript-store.js#readLedgerRows`
+  // （含 #346 的取消谓词与迁移 0016 的 `append_seq` 定序）⇒ 两个读面从此同一本账。
+  // events 通道**不进**这里：契约明写「event 行绝不污染其余通道」。
+  const ledger = await readLedgerRows(pool, key);
+  const { page, nextCursor } = paginateLedgerRows(ledger, { limit: lim, cursor });
+  // `append_seq` 是分页内部列（以**非可枚举**属性挂在行上），绝不进返回集（0.23 契约：宿主/引擎可见的
+  // record 形状不变）；游标在剥号之前算完（`paginateLedgerRows` 里）。
+  return { records: page, next_cursor: nextCursor };
 }
 
 // ---------------------------------------------------------------------------

@@ -3,33 +3,57 @@
 // 为什么是一份而不是两份：这条通道的判据在 `portal/src/transcript-channels.js`（幂等键、冲突、
 // 合并投影、`append_seq` 保序），而消费它的读口有**三个**——`transcript-store.js`（runner 侧 store 契约套件）、
 // `internal.js` 的 `getSessionMessages/getSessionEvents`（端点单测）、`internal.js#getSessionTranscript`
-// （合并投影）。各写一份 fake 就会各抄一遍判据 ⇒ 判据改了 fake 不变，测试照样绿（本站踩过这坑，
+// （合并读面）。各写一份 fake 就会各抄一遍判据 ⇒ 判据改了 fake 不变，测试照样绿（本站踩过这坑，
 // 见 `transcript-store.test.js` 的「判据从 SQL 文本里读」注释）。
 //
 // 用法（两个 fake pool 里各插一段，命中即返回，未命中交回调用方继续自己的分支）：
 //   const tables = createChannelTables({ nextSeq: () => ++this._claim });   // 与轮记录共享一条 append_seq
-//   const hit = handleTranscriptChannelSql(tables, sql, params, { readRoundRows });
+//   const hit = handleTranscriptChannelSql(tables, sql, params);
 //   if (hit) return hit;
 //
 // ⚠ 这里**不重做**幂等判据：写侧的 SELECT 只负责把既存行原样交回，幂等/冲突判定仍由产品代码
 // （`insertMessageRow` / `insertEventRow`）用同一把尺（payload 指纹）做。fake 只做「表 + 唯一索引」。
-import { materializeMessageChannelRow, mergeChannelRows, messageRowWriteProblem, eventRowWriteProblem,
-  messageChannelKey, messageExtChannelKey, messagePayloadFingerprint, eventPayloadFingerprint } from '../src/transcript-channels.js';
+//
+// 评审 #1350 的两条 fake 纪律（finding 7 / finding 4）：
+//   · `nextSeq` **默认是单调递增**的计数器（旧默认恒返 1 ⇒ 「跨通道入档时序」这条判据在 fake 上恒真，
+//     判别力为零）；从既有行的最大 `append_seq` 起继续发号，重放/拼接表都不会撞号。
+//   · 两张表的唯一约束**必须真强制**：messages 的 `(transcript_key, round, seq)`（表级 UNIQUE）与
+//     `(transcript_key, ext_id) WHERE ext_id IS NOT NULL`（部分唯一索引）、events 的
+//     `(transcript_key, event_key)`。写了仲裁（`ON CONFLICT DO NOTHING`）⇒ 撞键**返回 0 行**（真库语义，
+//     事务不中止）；没写仲裁 ⇒ 抛 `23505`。⇒ 「同键异载荷走冲突路径」在单测里是真的发生，
+//     而不是「fake 允许多行、产品恰好读到了第一行」。
+//   · `extra` 列（未知顶层字段）也仿真：未知键写进 `extra`、读回时由产品摊平 ⇒ 契约的保真口径在
+//     fake 上同样成立（否则「带未知字段的重放」会变成假冲突而测不出来）。
+import { mergeChannelRows, messageRowWriteProblem, eventRowWriteProblem,
+  messageChannelKey, messageExtChannelKey, messagePayloadFingerprint, eventPayloadFingerprint,
+  MESSAGE_ROW_COLUMNS, EVENT_ROW_COLUMNS, unknownTopLevelFields } from '../src/transcript-channels.js';
 import { dedupPayloadConflict, samePayload } from '../src/transcript-payload.js';
 
-/** `23505` = unique_violation：与真库同形，产品的 `isUniqueViolation` 据此走「重读一次按同一把尺判」。 */
+/** `23505` = unique_violation：与真库同形（只有**没写仲裁**的 INSERT 才会撞出来）。 */
 function uniqueViolation(constraint) {
   const err = new Error(`duplicate key value violates unique constraint "${constraint}"`);
   err.code = '23505';
   return err;
 }
 
+/** 默认号源：从既有行的最大 `append_seq` 起**单调递增**（finding 7：恒返 1 等于没有判据）。 */
+function defaultSeq(tables) {
+  let last = 0;
+  for (const row of [...tables.messages, ...tables.events]) {
+    last = Math.max(last, Number(row.append_seq ?? row.created_at ?? 0));
+  }
+  return () => { last += 1; return last; };
+}
+
 /**
- * @param {{nextSeq?:()=>number}} options `nextSeq` = 跨通道单调序列（真库是 `append_seq` 序列，
- *   迁移 0076；测试里必须与轮记录共用一个计数器，否则「跨通道入档时序」这条判据在 fake 上是假的）
+ * @param {{nextSeq?:()=>number, messages?:any[], events?:any[]}} options `nextSeq` = 跨通道单调序列
+ *   （真库是 `append_seq` 序列，迁移 0076；测试里必须与轮记录共用一个计数器，否则「跨通道入档时序」
+ *   这条判据在 fake 上是假的）。缺省 ⇒ 本表自己的单调计数器。
  */
-export function createChannelTables({ nextSeq = () => 1, messages = [], events = [] } = {}) {
-  return { messages, events, nextSeq };
+export function createChannelTables({ nextSeq = null, messages = [], events = [] } = {}) {
+  const tables = { messages, events, nextSeq: null };
+  tables.nextSeq = nextSeq ?? defaultSeq(tables);
+  return tables;
 }
 
 /** 表行 → 读口列（jsonb 列回对象；缺席列回 `null`，不是「没有这个键」）。 */
@@ -37,6 +61,7 @@ function messageColumns(row) {
   return {
     round: row.round, seq: row.seq, role: row.role, origin: row.origin, message: row.message,
     ext_id: row.ext_id ?? null, ts: row.ts ?? null, append_seq: row.append_seq,
+    extra: row.extra ?? {},
   };
 }
 
@@ -45,158 +70,133 @@ function eventColumns(row) {
     event_key: row.event_key, kind: row.kind ?? null, round: row.round ?? null,
     payload: row.payload ?? null, invocation_id: row.invocation_id ?? null,
     ts: row.ts ?? null, append_seq: row.append_seq,
+    extra: row.extra ?? {},
   };
 }
 
 const seqOf = (row) => Number(row.append_seq ?? row.created_at ?? 0);
 
+/** messages 的两把唯一键：主键 `(transcript_key, round, seq)` 与部分唯一 `(transcript_key, ext_id)`。 */
+function messageConflict(tables, candidate) {
+  const pair = tables.messages.find((x) => x.transcript_key === candidate.transcript_key
+    && Number(x.round) === Number(candidate.round) && Number(x.seq) === Number(candidate.seq));
+  if (pair) return 'transcript_messages_transcript_key_round_seq_key';
+  if (candidate.ext_id !== null && candidate.ext_id !== undefined) {
+    const ext = tables.messages.find((x) => x.transcript_key === candidate.transcript_key
+      && x.ext_id === candidate.ext_id);
+    if (ext) return 'transcript_messages_key_ext_id_uq';
+  }
+  return null;
+}
+
+function eventConflict(tables, candidate) {
+  const hit = tables.events.find((x) => x.transcript_key === candidate.transcript_key
+    && x.event_key === candidate.event_key);
+  return hit ? 'transcript_events_transcript_key_event_key_key' : null;
+}
+
 /**
  * 命中通道 SQL ⇒ `{rows, rowCount}`；不是通道 SQL ⇒ `null`（调用方继续自己的分支）。
- * @param {{readRoundRows?:({key:string})=>any[]}} options 合并读面（getSessionTranscript 的 UNION ALL）
- *   需要轮记录那一腿时传入；不传 ⇒ UNION 那一支不接（让调用方的 fake 当场报「unexpected SQL」，
- *   而不是悄悄给一个「只有通道行」的假投影）。
+ * @param {object} tables `createChannelTables` 的表
+ * @param {string} sql 产品发来的 SQL
+ * @param {any[]} params 参数
+ * @param {{readRoundRows?:({key:string})=>any[]}} [_options] 兼容旧调用点：合并读面已改成
+ *   「轮腿 = `readRoundRows` 那条 SELECT + messages 腿 = 本文件的读口 + JS 侧 `mergeChannelRows`」
+ *   ⇒ 这里不再需要轮腿（第三参保留是为了两个 fake pool 的调用点不必同批改）。
  */
-export function handleTranscriptChannelSql(tables, sql, params = [], { readRoundRows = null } = {}) {
+export function handleTranscriptChannelSql(tables, sql, params = [], _options = {}) {
   const s = String(sql).replace(/\s+/g, ' ').trim();
+  const key = params[0];
 
-  // ── 合并读面：internal.js#getSessionTranscript 的 UNION ALL（轮记录 ⊕ messages 通道投影）──
-  if (s.startsWith('SELECT round, record, append_seq FROM (') && s.includes('transcript_messages')) {
-    if (typeof readRoundRows !== 'function') return null;
-    const key = params[0];
-    const limit = params.at(-1);
-    const cursor = params.slice(1, -1); // [cursorRound, cursorSeq] 或 []
-    const rounds = readRoundRows({ key })
-      .map((x) => ({ round: x.round, record: x.record, append_seq: seqOf(x) }));
-    const projected = tables.messages
-      .filter((x) => x.transcript_key === key)
-      .map((x) => ({
-        round: x.round,
-        record: materializeMessageChannelRow(messageColumns(x), key),
-        append_seq: x.append_seq,
-      }));
-    let rows = [...rounds, ...projected].sort((a, b) => (a.round - b.round) || (a.append_seq - b.append_seq));
-    if (cursor.length >= 2) {
-      // 真 SQL 是 `(round, append_seq) > ($2::int, $3::bigint)` ⇒ 游标两个位都是**字符串**
-      //（`append_seq` 是 bigint，可能超 MAX_SAFE_INTEGER）⇒ 比较前各自转回数值，
-      // 不许拿 `===` 比 number 与 string（那样同轮的后续行会全部静悄悄丢）。数与字都是故意的。
-      const cursorRound = Number(cursor[0]);
-      const cursorSeq = BigInt(String(cursor[1]));
-      rows = rows.filter((x) => Number(x.round) > cursorRound
-        || (Number(x.round) === cursorRound && BigInt(String(x.append_seq)) > cursorSeq));
-    }
-    return {
-      rows: rows.slice(0, limit).map((x) => ({ round: x.round, record: x.record, append_seq: String(x.append_seq) })),
-      rowCount: Math.min(limit, rows.length),
-    };
-  }
-
-  // ── messages：主键点查 (round, seq) ──
-  if (s.includes('FROM transcript_messages') && s.includes('round = $2')) {
-    const [key, round, seq] = params;
-    const rows = tables.messages
-      .filter((x) => x.transcript_key === key && x.round === round && x.seq === seq)
-      .map(messageColumns);
+  // 点查（幂等判据的第一腿）：主键 `(round, seq)`。
+  if (/^SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra FROM transcript_messages WHERE transcript_key = \$1 AND round = \$2 AND seq = \$3$/i.test(s)) {
+    const [, round, seq] = params;
+    const hit = tables.messages.find((x) => x.transcript_key === key
+      && Number(x.round) === Number(round) && Number(x.seq) === Number(seq));
+    const rows = hit ? [messageColumns(hit)] : [];
     return { rows, rowCount: rows.length };
   }
-  // ── messages：第二唯一键点查 (key, ext_id) ──
-  if (s.includes('FROM transcript_messages') && s.includes('ext_id = $2')) {
-    const [key, extId] = params;
-    const rows = tables.messages
-      .filter((x) => x.transcript_key === key && x.ext_id === extId)
-      .map(messageColumns);
+  // 点查（第二唯一键）：`ext_id`。
+  if (/^SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra FROM transcript_messages WHERE transcript_key = \$1 AND ext_id = \$2$/i.test(s)) {
+    const [, extId] = params;
+    const hit = tables.messages.find((x) => x.transcript_key === key && x.ext_id === extId);
+    const rows = hit ? [messageColumns(hit)] : [];
     return { rows, rowCount: rows.length };
   }
-  // ── messages：整通道读（按 append_seq，= 追加顺序）──
-  if (s.includes('FROM transcript_messages') && s.includes('ORDER BY append_seq ASC')) {
-    const rows = tables.messages
-      .filter((x) => x.transcript_key === params[0])
-      .sort((a, b) => a.append_seq - b.append_seq)
-      .map(messageColumns);
+  // `loadMessages` 的整通道读：按 `append_seq` 升序。
+  if (/^SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra FROM transcript_messages WHERE transcript_key = \$1 ORDER BY append_seq ASC$/i.test(s)) {
+    const rows = tables.messages.filter((x) => x.transcript_key === key)
+      .sort((a, b) => seqOf(a) - seqOf(b)).map(messageColumns);
     return { rows, rowCount: rows.length };
   }
-  // ── messages：写 ──
-  if (s.includes('INSERT INTO transcript_messages')) {
-    const [transcript_key, round, seq, role, origin, message, ext_id, ts] = params;
-    if (ext_id !== null && ext_id !== undefined
-      && tables.messages.some((x) => x.transcript_key === transcript_key && x.ext_id === ext_id)) {
-      throw uniqueViolation('transcript_messages_key_ext_idx');
-    }
-    const row = {
-      transcript_key, round, seq, role, origin,
+  // 写侧（messages）：`extra` 是第九参（未知顶层字段）；仲裁 = `ON CONFLICT DO NOTHING`（可选写出：
+  // **没写仲裁 ⇒ 本函数照真库抛 23505**，于是「产品删掉仲裁」在单测里会直接撞出来，而不是静默多行）。
+  if (/^INSERT INTO transcript_messages \(transcript_key, round, seq, role, origin, message, ext_id, ts, extra\) VALUES \(\$1, \$2, \$3, \$4, \$5, \$6::jsonb, \$7, \$8, \$9::jsonb\)(?: ON CONFLICT DO NOTHING)? RETURNING id$/i.test(s)) {
+    const [transcriptKey, round, seq, role, origin, message, ext_id, ts, extra] = params;
+    const candidate = { transcript_key: transcriptKey, round, seq, role, origin,
       message: JSON.parse(message), ext_id: ext_id ?? null, ts: ts ?? null,
-      append_seq: tables.nextSeq(),
-    };
-    tables.messages.push(row);
-    return { rows: [{ id: `tm${tables.messages.length}` }], rowCount: 1 };
+      extra: extra ? JSON.parse(extra) : {}, append_seq: tables.nextSeq() };
+    const constraint = messageConflict(tables, candidate);
+    if (constraint) {
+      if (!/ON CONFLICT DO NOTHING/i.test(s)) throw uniqueViolation(constraint);
+      return { rows: [], rowCount: 0 };   // 真库：跳过这一行，**事务不中止**
+    }
+    tables.messages.push(candidate);
+    return { rows: [{ id: `tm-${tables.messages.length}` }], rowCount: 1 };
   }
 
-  // ── events：幂等键点查 ──
-  if (s.includes('FROM transcript_events') && s.includes('event_key = $2')) {
-    const rows = tables.events
-      .filter((x) => x.transcript_key === params[0] && x.event_key === params[1])
-      .map(eventColumns);
+  if (/^SELECT event_key, kind, round, payload, invocation_id, ts, append_seq, extra FROM transcript_events WHERE transcript_key = \$1 AND event_key = \$2$/i.test(s)) {
+    const [, eventKey] = params;
+    const hit = tables.events.find((x) => x.transcript_key === key && x.event_key === eventKey);
+    const rows = hit ? [eventColumns(hit)] : [];
     return { rows, rowCount: rows.length };
   }
-  // ── events：整通道读 ──
-  if (s.includes('FROM transcript_events') && s.includes('ORDER BY append_seq ASC')) {
-    const rows = tables.events
-      .filter((x) => x.transcript_key === params[0])
-      .sort((a, b) => a.append_seq - b.append_seq)
-      .map(eventColumns);
+  if (/^SELECT event_key, kind, round, payload, invocation_id, ts, append_seq, extra FROM transcript_events WHERE transcript_key = \$1 ORDER BY append_seq ASC$/i.test(s)) {
+    const rows = tables.events.filter((x) => x.transcript_key === key)
+      .sort((a, b) => seqOf(a) - seqOf(b)).map(eventColumns);
     return { rows, rowCount: rows.length };
   }
-  // ── events：写 ──
-  if (s.includes('INSERT INTO transcript_events')) {
-    const [transcript_key, event_key, kind, round, payload, invocation_id, ts] = params;
-    if (tables.events.some((x) => x.transcript_key === transcript_key && x.event_key === event_key)) {
-      throw uniqueViolation('transcript_events_key_event_idx');
-    }
-    tables.events.push({
-      transcript_key, event_key, kind: kind ?? null, round: round ?? null,
-      payload: payload === null || payload === undefined ? null : JSON.parse(payload),
+  if (/^INSERT INTO transcript_events \(transcript_key, event_key, kind, round, payload, invocation_id, ts, extra\) VALUES \(\$1, \$2, \$3, \$4, \$5::jsonb, \$6, \$7, \$8::jsonb\)(?: ON CONFLICT DO NOTHING)? RETURNING id$/i.test(s)) {
+    const [transcriptKey, event_key, kind, round, payload, invocation_id, ts, extra] = params;
+    const candidate = { transcript_key: transcriptKey, event_key, kind: kind ?? null,
+      round: round ?? null, payload: payload === null || payload === undefined ? null : JSON.parse(payload),
       invocation_id: invocation_id ?? null, ts: ts ?? null,
-      append_seq: tables.nextSeq(),
-    });
-    return { rows: [{ id: `te${tables.events.length}` }], rowCount: 1 };
+      extra: extra ? JSON.parse(extra) : {}, append_seq: tables.nextSeq() };
+    const constraint = eventConflict(tables, candidate);
+    if (constraint) {
+      if (!/ON CONFLICT DO NOTHING/i.test(s)) throw uniqueViolation(constraint);
+      return { rows: [], rowCount: 0 };
+    }
+    tables.events.push(candidate);
+    return { rows: [{ id: `te-${tables.events.length}` }], rowCount: 1 };
   }
 
   return null;
 }
 
-// ── 引擎侧 store 桩（不是 SQL 仿真）────────────────────────────────────────────────
-//
-// erix-agent 0.44 的 `runToolLoop` 开场就检查 `appendEvent/loadEvents/appendMessage/loadMessages`
-// 四方法在场（缺一个 ⇒ `TypeError: required persistence store is missing methods: …`）。
-// 任何“真跑一次引擎”的测试（站内折叠、runner 侧回放/评审/模型元数据用例）都得给齐这四个。
-// 桩带**真幂等/冲突语义**，判据从 `portal/src/transcript-channels.js` + `transcript-payload.js` 导，
-// 不在测试里另抄一把尺；需要比对落盘内容时读 `.tables.messages` / `.tables.events`。
-/** @returns {{appendEvent:Function,loadEvents:Function,appendMessage:Function,loadMessages:Function,tables:any}} */
-export function createChannelStub() {
-  let seq = 0;
-  const tables = createChannelTables({ nextSeq: () => (seq += 1) });
-  const keyOf = (k) => String(k ?? 'default');
-  const rowsFor = (list, key) => list.filter((x) => x.transcript_key === keyOf(key));
+/**
+ * 两张通道表的**内存桩**（同一份判据的第三种用法：扮 store 的测试只要「表 + 幂等判据」，
+ * 不必经过 SQL 文本）。判据与 `transcript-channels.js` 同源：守卫、幂等键、载荷指纹。
+ */
+export function createChannelStub(tables = createChannelTables()) {
+  const keyOf = (key) => String(key ?? 'default');
+  const rowsFor = (rows, key) => rows.filter((x) => x.transcript_key === keyOf(key));
   return {
     tables,
-    /**
-     * 该 key 的 messages 通道**列形行**（未物料化）：`mergeChannelRows` 要吃的就是这一形
-     * （它自己会 `materializeMessageChannelRow`）。给「只记账、但要交合并投影」的 store 桩用：
-     * `mergeChannelRows(roundRows, stub.messageChannelRows(key), key)`。
+    /** 该 key 的 messages 通道**列形行**（未物料化）：`mergeChannelRows` 要吃的就是这一形
+     * （`mergeChannelRows(roundRows, stub.messageChannelRows(key), key)`）。
      * ⚠ 不要把 `loadMessages()` 的产物再喂给 `mergeChannelRows` —— 那是**已物料化**的行，
-     *   再过一次 `materializeMessageChannelRow` 会因为 `row.message` 已是 `undefined` 而被滤光。
-     */
+     * 没有 `message` 格，二次物料化会被整批丢掉（`materializeMessageChannelRow` 判 `null`）。 */
     messageChannelRows(key) {
-      return rowsFor(tables.messages, key);
+      return rowsFor(tables.messages, key).slice().sort((a, b) => seqOf(a) - seqOf(b));
     },
     async appendEvent(key, event) {
       const problem = eventRowWriteProblem(event);
       if (problem) throw new TypeError(`appendEvent: ${problem}`);
-      const hit = rowsFor(tables.events, key).find((x) => x.event_key === event.eventKey);
+      const rows = rowsFor(tables.events, key);
+      const hit = rows.find((x) => x.event_key === event.eventKey);
       if (hit) {
-        const existing = {
-          eventKey: hit.event_key, kind: hit.kind ?? undefined, round: hit.round ?? undefined,
-          payload: hit.payload ?? undefined, invocationId: hit.invocation_id ?? undefined, ts: hit.ts ?? undefined,
-        };
+        const existing = eventFromColumns(hit);
         if (samePayload(existing, event, { eventChannel: true })) return false;
         throw dedupPayloadConflict({
           runId: keyOf(key), key: event.eventKey, existing, incoming: event,
@@ -205,35 +205,26 @@ export function createChannelStub() {
         });
       }
       tables.events.push({
-        transcript_key: keyOf(key), event_key: event.eventKey, kind: event.kind ?? null,
+        transcript_key: keyOf(key), event_key: event.eventKey, kind: event.kind,
         round: event.round ?? null, payload: event.payload ?? null,
-        invocation_id: event.invocationId ?? null, ts: event.ts ?? null, append_seq: tables.nextSeq(),
+        invocation_id: event.invocationId ?? null, ts: event.ts ?? null,
+        extra: unknownTopLevelFields(event, EVENT_ROW_COLUMNS), append_seq: tables.nextSeq(),
       });
       return true;
     },
     async loadEvents(key) {
       return rowsFor(tables.events, key)
-        .sort((a, b) => a.append_seq - b.append_seq)
-        .map((x) => {
-          const event = { eventKey: x.event_key, kind: x.kind };
-          if (x.round !== null) event.round = x.round;
-          if (x.payload !== null) event.payload = x.payload;
-          if (x.invocation_id !== null) event.invocationId = x.invocation_id;
-          if (x.ts !== null) event.ts = x.ts;
-          return event;
-        });
+        .sort((a, b) => seqOf(a) - seqOf(b))
+        .map((x) => eventFromColumns(x));
     },
     async appendMessage(key, row) {
       const problem = messageRowWriteProblem(row);
       if (problem) throw new TypeError(`appendMessage: ${problem}`);
       const rows = rowsFor(tables.messages, key);
-      const byPair = rows.find((x) => x.round === row.round && x.seq === row.seq);
+      const byPair = rows.find((x) => Number(x.round) === Number(row.round) && Number(x.seq) === Number(row.seq));
       const hit = byPair ?? (row.extId ? rows.find((x) => x.ext_id === row.extId) : undefined);
       if (hit) {
-        const existing = {
-          round: hit.round, seq: hit.seq, role: hit.role, origin: hit.origin, message: hit.message,
-          extId: hit.ext_id ?? undefined, ts: hit.ts ?? undefined,
-        };
+        const existing = messageFromColumns(hit);
         if (samePayload(existing, row, { messageChannel: true })) return false;
         const conflictKey = byPair ? messageChannelKey(row) : messageExtChannelKey(row);
         throw dedupPayloadConflict({
@@ -244,21 +235,34 @@ export function createChannelStub() {
       }
       tables.messages.push({
         transcript_key: keyOf(key), round: row.round, seq: row.seq, role: row.role, origin: row.origin,
-        message: row.message, ext_id: row.extId ?? null, ts: row.ts ?? null, append_seq: tables.nextSeq(),
+        message: row.message, ext_id: row.extId ?? null, ts: row.ts ?? null,
+        extra: unknownTopLevelFields(row, MESSAGE_ROW_COLUMNS), append_seq: tables.nextSeq(),
       });
       return true;
     },
     async loadMessages(key) {
       return rowsFor(tables.messages, key)
-        .sort((a, b) => a.append_seq - b.append_seq)
-        .map((x) => {
-          const row = { round: x.round, seq: x.seq, role: x.role, origin: x.origin, message: x.message };
-          if (x.ext_id !== null) row.extId = x.ext_id;
-          if (x.ts !== null) row.ts = x.ts;
-          return row;
-        });
+        .sort((a, b) => seqOf(a) - seqOf(b))
+        .map((x) => messageFromColumns(x));
     },
   };
+}
+
+/** 列形 → 写侧形状（`extra` 摊平，与产品 `mapMessageRow` / `mapEventRow` 同口径）。 */
+function messageFromColumns(x) {
+  const row = { ...(x.extra ?? {}), round: x.round, seq: x.seq, role: x.role, origin: x.origin, message: x.message };
+  if (x.ext_id !== null && x.ext_id !== undefined) row.extId = x.ext_id;
+  if (x.ts !== null && x.ts !== undefined) row.ts = x.ts;
+  return row;
+}
+
+function eventFromColumns(x) {
+  const event = { ...(x.extra ?? {}), eventKey: x.event_key, kind: x.kind };
+  if (x.round !== null && x.round !== undefined) event.round = x.round;
+  if (x.payload !== null && x.payload !== undefined) event.payload = x.payload;
+  if (x.invocation_id !== null && x.invocation_id !== undefined) event.invocationId = x.invocation_id;
+  if (x.ts !== null && x.ts !== undefined) event.ts = x.ts;
+  return event;
 }
 
 /**
@@ -293,12 +297,13 @@ export function channelFacts(tables) {
   return {
     messages: tables.messages.map((x) => ({
       key: x.transcript_key, round: x.round, seq: x.seq, role: x.role, origin: x.origin,
-      message: x.message, extId: x.ext_id ?? null, ts: x.ts ?? null, appendSeq: x.append_seq,
+      message: x.message, extId: x.ext_id ?? null, ts: x.ts ?? null,
+      extra: x.extra ?? {}, appendSeq: x.append_seq,
     })),
     events: tables.events.map((x) => ({
       key: x.transcript_key, eventKey: x.event_key, kind: x.kind ?? null, round: x.round ?? null,
       payload: x.payload ?? null, invocationId: x.invocation_id ?? null, ts: x.ts ?? null,
-      appendSeq: x.append_seq,
+      extra: x.extra ?? {}, appendSeq: x.append_seq,
     })),
   };
 }

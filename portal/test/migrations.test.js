@@ -3376,6 +3376,14 @@ test('迁移 0076-transcript-channels：transcript_messages / transcript_events 
   assert.match(sql, /seq\s+integer\s+NOT NULL CHECK \(seq >= 0\)/, 'seq 非负（轮内 0 起）');
   assert.match(sql, /message\s+jsonb\s+NOT NULL/, 'message 是 jsonb 且必填（正文逐字存）');
   assert.match(sql, /origin\s+text\s+NOT NULL/, 'origin 是写入方声明的必填来源');
+  // ②′ 评审 #1350 finding 5：**写侧守卫与这里的 CHECK 必须同尺** —— `ext_id` 的长度闸已拆
+  //（上游契约只要求非空字符串，旧的 `length(ext_id) <= 255` 比契约严 ⇒ 合法写会在 DB 腿被拒）。
+  assert.match(noComment, /ext_id\s+text,/, 'ext_id 只要求可空 text（形状由写侧守卫拒，不在 DB 叠更严的闸）');
+  assert.doesNotMatch(noComment, /length\s*\(\s*ext_id\s*\)/, '不得恢复 `length(ext_id) <= 255`（契约没上限）');
+  // ②″ 评审 #1350 finding 4：**未知顶层字段两头一致**靠这一列实现（守卫收、指纹算、读回摊平）。
+  const extraColumns = noComment.match(/extra\s+jsonb\s+NOT NULL DEFAULT '\{\}'::jsonb/g) ?? [];
+  assert.equal(extraColumns.length, 2, '两张表都必须有 `extra jsonb NOT NULL DEFAULT \'{}\'::jsonb`（未知顶层字段的家）');
+  assert.match(noComment, /kind\s+text\s+NOT NULL/, 'events 的 kind 是 NOT NULL ⇒ 写侧守卫必须要求非空串（#1350 finding 5）');
   // ③ events 的幂等键 + 读侧索引
   assert.match(noComment, /UNIQUE \(transcript_key, event_key\)/, 'events 幂等键 = (transcript_key, event_key)');
   assert.match(noComment, /CREATE INDEX IF NOT EXISTS transcript_events_key_append_seq_idx\s+ON transcript_events \(transcript_key, append_seq\)/s,

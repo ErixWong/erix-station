@@ -93,7 +93,8 @@ async function readRoundRows(client, key) {
     // 追加序返回，引擎不再二次排序 → 用 append_seq（迁移 0016，恒非空），不再依赖 created_at。
     //
     // issue #346：**引擎侧隐藏「起跑前就被取消」的那句用户输入**——谓词是导出常量
-    //   `CANCELLED_INPUT_ENGINE_EXCLUSION`（与 `internal.js#getSessionTranscript` 共用，理由写在那边）。
+    //   `CANCELLED_INPUT_ENGINE_EXCLUSION`（**只存在这一份**；第二个读面 `internal.js#getSessionTranscript`
+    //   自评审 #1350 finding 1 起直接走下面的 `readLedgerRows`，不再自己写一份 SQL）。
     // ⚠ 为什么只这一处、为什么 `loadByDedupKey()` **故意不加同一过滤**（一个取舍，不是漏接）：
     //   · 本函数是 `load()` 与 `loadRawRows()` 的**唯一** SELECT（上面 #501 的不变式：两者必须看到
     //     同一本账，否则上游 `foldMessageRows(loadRawRows()) === load()` 当场失效）——多一处 SQL 就漂一处。
@@ -118,10 +119,10 @@ async function readRoundRows(client, key) {
       // appendUserTurn 幂等判据读 dedupKey ?? roundKey；列缺失时回退 record 内字段。
       dedupKey: row.dedup_key ?? base.dedupKey ?? base.roundKey ?? null,
     };
-    // issue #1347 切片 A：把 `append_seq` 作为**非可枚举**元数据带出来，合并腿才能按跨通道入档时序
-    // 归并（`transcript-channels.js#mergeChannelRows` 与 `internal.js#getSessionTranscript` 同口径；
-    // 不带 ⇒ 通道行只会接尾，同轮混写时与内部端点那条 SQL 的 `(round, append_seq)` 顺不同）。
-    // 非可枚举 ⇒ 不进 `deepEqual` / `JSON.stringify` / 折叠层 ⇒ **旧账本逐字不变**这条硬保证不破。
+    // issue #1347 切片 A：把 `append_seq` 作为**非可枚举**元数据带出来。自评审 #1350 finding 1 起它
+    // **不再是合并的排序真相**（合并口径 = 上游 0.44 的插值口径），只剩一个用途：分页游标的行身份
+    // （`internal.js#ledgerRowCursor`）。非可枚举 ⇒ 不进 `deepEqual` / `JSON.stringify` / 折叠层
+    // ⇒ 「旧账本逐字不变」这条硬保证不破。
     if (row.append_seq !== undefined && row.append_seq !== null) {
       Object.defineProperty(mapped, 'append_seq', { value: row.append_seq, enumerable: false });
     }
@@ -139,7 +140,7 @@ async function readRoundRows(client, key) {
  * `mergeMessageChannelRows`）：messages 表空 ⇒ 返回 `readRoundRows` 的数组**本身** ⇒ 旧账本逐字不变。
  * events 通道**绝不参与**：契约明写 event 行不进 `load()` / `loadRawRows()` / `listRecoveryRows()`。
  */
-async function readLedgerRows(client, key) {
+export async function readLedgerRows(client, key) {
   const roundRows = await readRoundRows(client, key);
   const messageRows = await selectMessageRows(client, { key });
   return mergeChannelRows(roundRows, messageRows, key);
