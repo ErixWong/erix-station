@@ -345,11 +345,11 @@ agent API 会话里模型能看到的只有：
 ## 10. 未决问题
 
 - ~~无容器令牌属主路径~~ —— 已定：v1 不做无容器人类账号（没有场景）；属主是非 admin 用户（有无容器都可），以后服务账号（`account_type='service'`）落地后作为无容器属主（application-shelf §3.5）。
-- v1 是否需要会话列表端点（`GET /api/agent/sessions`）。
-- 调用方能否自选模型（默认：属主 LLM 绑定里的主模型）。
-- 以后是否开放 `recall_ask`（需要 fold 槽 provider）。
-- `Idempotency-Key`：v1 在建会话/发消息上必填（建议；`idempotency_keys` 账本已有）还是可选。
-- `agent_tool_calls` 行的保留期与结果大小上限的确切数值（提议：同 MCP 工具结果的 20 KiB 裁剪）。
+- ~~v1 是否需要会话列表端点（`GET /api/agent/sessions`）~~ —— 已定：**v1 不加**（创建/续聊用已知 session id；无列表端点）。
+- ~~调用方能否自选模型~~ —— 已定：**v1 不能**；模型固定为属主 LLM 绑定里的主模型。
+- ~~以后是否开放 `recall_ask`~~ —— 已定：**不暴露**（锁定工具面保持「调用方工具 + `recall_read`」；`recall_ask` 需要 fold 槽 provider，不属于 v1）。
+- ~~`Idempotency-Key` 强制还是可选~~ —— 已定：建会话/发消息上**强制**（`idempotency_keys` 账本已有）。
+- ~~`agent_tool_calls` 行的保留期与结果大小上限~~ —— 已定：结果按 **20 KiB** 裁剪（同 MCP 工具结果：头 12 KiB + 尾 8 KiB）；`agent_tool_calls` 行跟现有 session 保留策略走。
 - ~~`agent_api` 令牌是否加可选 `expires_at`~~ —— #1324 已定：v1 不过期。
 - 以后是否把 `agent_tool_calls` 与现有 `tool_calls` 表合并。
 - 指标/可观测性面（活跃 run、时长、工具等待时长）。
