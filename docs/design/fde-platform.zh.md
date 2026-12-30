@@ -588,12 +588,12 @@ hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57：<BASE_DOMAIN> �
 
 ### 9.3 store 适配器（接 erix-agent）
 
-实现 erix-agent 0.14.0 的 `TranscriptStore`：必需 `appendRound / load`；配对的 `saveRunState / loadRunState`、`markRunState` 是可选能力。Station adapter 通过 `erix-agent/contract-tests` 校验；详见 runner-integration §9。
+实现 erix-agent 0.14.0 的 `TranscriptStore`：必需 `appendRound / load`；配对的 `saveRunState / loadRunState`、`markRunState` 是可选能力。Station adapter 通过 `erix-agent/contract-tests` 校验；详见 runner-integration §9。（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 
 四条注意：
 
 1. ~~**run snapshot 能力须成对**（`saveRunSnapshot` + `loadLatestRunSnapshot`）……~~ **已作废（issue #640）**：erix-agent 0.33.0 把 run snapshot 整个退役，本站已删这两个方法、agentd 转发、四个 internal 端点与承载表（迁移 `0041`）。恢复只靠账本（轮记录 + `transcript_recovery_rows`）。`checkpoint_failed` 作为**旧档案错误码**仍留在可重试值域里（理由见 `runner/lib/termination.js`），但新 run 不再产出它。
-2. **store adapter 必须包 retry**（这条不变，只是对象换成**账本写**：`appendRound` / `saveRunState` / 恢复行）。adapter = 调 portal internal 端点的 HTTP adapter（不直连 DB，D1'/D2'），重试参数见 [runner-integration.md](runner-integration.md) §9.2。
+2. **store adapter 必须包 retry**（这条不变，只是对象换成**账本写**：`appendRound` / `saveRunState` / 恢复行）。adapter = 调 portal internal 端点的 HTTP adapter（不直连 DB，D1'/D2'），重试参数见 [runner-integration.md](runner-integration.md) §9.2。（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 3. **runId 用 UUID**，不要用 cwd 派生（多用户下会撞）。
 4. `run_events` / 用量 / session 状态**不属于** `TranscriptStore` 契约 → 由 portal 在 internal 端点侧补齐（事件落库与 seq 分配、`last_seq` 推进、`usage_ledger` 记账；agentd 只负责上报，runner-integration §4.2/§7）。
 

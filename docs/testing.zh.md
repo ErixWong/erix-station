@@ -672,6 +672,7 @@ SQL
 | R4 重复批次（同一 `client_event_id`） | 重发同一个 U3 批次 | `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`，响应是 `stored < requested count`、`200`，不产生重复事件（schema.sql §5 + portal §9.4） | `run_events` 里那条 `client_event_id` 恰好一行 |
 | R5 乱序批次 | 把 attempt N 与 N+1 的批次乱序重发 | 逐事件幂等去重；`seq` 按到达顺序赋值且**单调递增**（自 #502 起**允许空洞**：流层记录不占号 + 重复投递会烧号）；run 内的逻辑顺序由 `client_event_id` 的 `(attempt,count)` 编码（runner §7.3） | 没有重复行 + `seq` 单调递增（**不要求连续**） |
 | ~~R6 旧 revision 的检查点被拒（CAS）~~ | **已退役（issue #640）**：U8/U9 端点被删 ⇒ 打它们返回 `404 not_found`（回归断言在 `portal/test/http-runstate.test.js`） | ~~`409 checkpoint_stale`~~ | — |
+| ~~U-旧 `saveRunState`/`loadRunState` + S-旧 `saveSessionRunState`/`loadSessionRunState`（`/runstate*`）~~ | **已退役（issue #1347 切片 B）**：六个 `/runstate*` 端点，带合法内部鉴权去打，必须返回 `404 not_found`（**不是 500/405**）；判据在 `portal/test/http-runstate.test.js`；四个 store 方法 `markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 已从 runner 契约面移除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP | ~~`204` / `409 lease_lost` / `run_state_status_corrupt`~~ | — |
 | R7 过期 lease 回收 + `claim_token` 围栏 | 让 lease 过期（不续期）→ 另一个 agentd 重新认领 → 旧 agentd 来写 | reaper 回收 lease；带旧 `claim_token` 的任何写入 → `409 lease_lost` / 心跳 `lease_lost`（runner §4.2/§6.4） | 旧写入被拒且不污染 DB |
 | R8 spool 满 | 把 spool 配额填满（每 run 256MB / 每容器 1GB ⚠️）并把内存队列也填满 | 事件不被静默丢弃，run 显式变成 `spool_full`（可重试）（runner §7.5 + portal §6.4） | run 的失败 code = `spool_full` |
 | R9 spool 损坏（撕裂写） | 把最后一行弄成不完整 | 扫描截断到最后一个完整换行，丢掉不完整的尾行并告警（runner §7.5） | 不崩、不重传半截行、记一条告警 |
@@ -723,6 +724,7 @@ SQL
 | U5 transcript | 同轮同 body `200 {inserted:false}` / 不同 body `409 round_conflict` / 不同 dedupKey `409 round_conflict`（portal §9.7） |
 | U6/U7 load/recall | 分页 `next_cursor`（U6 的 run 作用域 = 轮号；S1 的 session 作用域 = 不透明串 `<round>:<append_seq>`，portal §9.8b），U7 的 `501 not_implemented` 降级（P1 可以返回 501，portal §9.7）。⚠ 旧文案里列的 `400 response_too_large` **并不存在**（`grep -rn response_too_large portal/src` 零命中；读侧没有大小闸，见 portal §9.7 的更正） |
 | ~~U8/U9 checkpoint~~ | **已退役（#640）**：四个 `/checkpoint*` 端点，带合法内部鉴权去打，必须返回 `404 not_found`（**不是 500/405**）；判据在 `portal/test/http-runstate.test.js`；表被迁移 `0041` 删除，真库用例在 `portal/test/migrate-fresh-db.test.js` |
+| ~~U8′/U9′ `/runs/:runId/runstate*` + S5/S6 `/transcript/:key/runstate*`~~ | **已退役（issue #1347 切片 B）**：erix-agent ≥ 0.42 不再读写 run-state ⇒ 端点删除并返回 `404 not_found`；**U2 `PUT /runs/:id/state`（`setRunState`）保留**——它是 `runs.status` 的唯一权威写入口，且 `runs.run_state` 继续承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach` | ~~`204` / `400 validation_failed`~~ | — |
 | U10/U11 approvals | 重复创建返回原 ticket `200`、迟到的决策 `409 approval_expired`、U11 轮询（portal §9.10） |
 | U12 release | `requeued`/`failed_max_attempts`/`cancelled` 三个分支 + 重复 release 幂等 + `409 lease_lost`（portal §9.11） |
 

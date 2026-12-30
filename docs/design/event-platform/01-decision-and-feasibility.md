@@ -102,7 +102,7 @@ The export surface of `portal/src/internal.js` = the container↔portal runtime 
 | Category | Count | Examples |
 |---|---|---|
 | **genuinely general runtime** | **25** | `authenticateContainer` `claimRun` `releaseUndeliveredClaim` `releaseRun` `heartbeat` `reapExpiredRuns` `startReaperLoop` `setRunState` `broadcastStopRequest` `broadcastSteerRequest` `broadcastRevoke` `registerSseClient` … |
-| **engine shape** | **23** | `putRound` `getTranscript` `recallTranscript` `putCheckpoint` `getLatestCheckpoint` `putSessionRound` `getSessionTranscript` `saveRunState` `loadRunState` `canonicalHash` `validateEventPayload` … |
+| **engine shape** | **23** | `putRound` `getTranscript` `recallTranscript` `putCheckpoint` `getLatestCheckpoint` `putSessionRound` `getSessionTranscript` `saveRunState` `loadRunState` `canonicalHash` `validateEventPayload` … **retired (issue #1347 slice B)**: endpoint/method deleted ⇒ valid internal auth gets 404 `not_found` (not 405/500); the `runs.run_state` column remains (host knob carrier) |
 | **product shape** | **4** | `assembleTicket` `createApproval` `getApproval` `drainQueueAfterRun` |
 
 The key fact: **those 23 are not "general storage", they are the shape of erix-agent itself** — of which 15

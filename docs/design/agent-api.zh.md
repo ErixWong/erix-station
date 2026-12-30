@@ -228,7 +228,7 @@ run 循环以**库**的形式在 **portal 进程**里跑：
 - `agent-store.js` 实现与 `runner/lib/store.js` 相同的契约（`appendRound`、带读侧折叠的 `load`、`loadRawRows`、runstate 方法、恢复行），直接打 DB，不走 agentd IPC 链。
 - 契约测试：以 `erix-agent` 的 transcript-store 契约测试为准，适配器必须过（与 runner 适配器同口径）。
 - `recall_read` 经该 store 读会话 transcript（来自 DB）。
-- ⚠ **上游依赖 —— store v2**：`erix-llm-kit` 正在起草 store v2（`docs/design/2026-12-27-store-v2-shape.md`，issue #1238）：引擎 store 变 5 张表（`messages` / `rounds` / `events` / `folds` / `notes`），`checkpoint`/`run_state`、`partial`、`markRunState` 退役，宿主预写改「方案 C」（宿主只收件 `ext_id` + 正文 + ts；引擎物化 `(round, seq)`）。`agent-store.js` 适配器、历史投影（§4.5）与预写路径（§5.3 第 1 条）要在 v2 的 P1–P12 拍板**之后**对齐；不碰 `messages`/`rounds` 的切片可以先做。
+- ⚠ **上游依赖 —— store v2**：`erix-llm-kit` 正在起草 store v2（`docs/design/2026-12-27-store-v2-shape.md`，issue #1238）：引擎 store 变 5 张表（`messages` / `rounds` / `events` / `folds` / `notes`），`checkpoint`/`run_state`、`partial`、`markRunState` 退役，宿主预写改「方案 C」（宿主只收件 `ext_id` + 正文 + ts；引擎物化 `(round, seq)`）。`agent-store.js` 适配器、历史投影（§4.5）与预写路径（§5.3 第 1 条）要在 v2 的 P1–P12 拍板**之后**对齐；不碰 `messages`/`rounds` 的切片可以先做。（**已随 issue #1347 切片 B 退役**：erix-agent 0.42（上游 #1261 阶段 2-d）起引擎不再读写 run-state，`markRunState` / `saveRunState` / `loadRunState` / `loadRunStateStatus` 四方法与六个 `/runstate*` 端点同批删除，`chat_sessions.engine_run_state` / `engine_run_state_status` 两列由迁移 `0077` DROP；`runs.run_state` 本身保留，只承载宿主旋钮 `host_max_rounds` / `host_review_only` / `host_coach`。）
 
 ### 5.6 事件
 
