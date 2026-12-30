@@ -181,7 +181,7 @@ sequenceDiagram
         G->>U: 转发上游
         U-->>R: 补全流式返回
         R->>R: 执行工具：改码 / 跑测试 / 起 dev server :4000<br/>（绑 0.0.0.0，端口取自 ports.json）
-        AG->>T: POST /api/internal/*（transcript / 事件 / checkpoint）
+        AG->>T: POST /api/internal/*（transcript / messages / 事件 / folds）
         T->>P: ipAllowList 限源（FDE 子网）→ 回环 portal
         P->>DB: 事件落库 + seq 分配 + 记账 usage_ledger
     end

@@ -49,7 +49,8 @@ function foldConflict(tables, candidate) {
 const SELECT_FOLDS = /^SELECT transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds, title, description, tokens_before, tokens_after, created_at, extra FROM transcript_folds WHERE transcript_key = \$1 ORDER BY seq ASC$/i;
 const INSERT_FOLD = /^INSERT INTO transcript_folds \(transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds, title, description, tokens_before, tokens_after, created_at, extra\) VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9, \$10, \$11, \$12, \$13::jsonb\)(?: ON CONFLICT DO NOTHING)? RETURNING .+$/i;
 const ROUND_SEED = /^SELECT record FROM transcript_rounds WHERE transcript_key = \$1$/i;
-const ADVISORY = /^SELECT pg_advisory_xact_lock\(hashtext\(\$1\)\)$/i;
+const ADVISORY = /^SELECT pg_advisory_(?:xact_)?lock\(hashtext\(\$1\)\)$/i;
+const ADVISORY_UNLOCK = /^SELECT pg_advisory_unlock\(hashtext\(\$1\)\)$/i;
 
 /**
  * @param {{folds:any[]}} tables
@@ -61,6 +62,7 @@ const ADVISORY = /^SELECT pg_advisory_xact_lock\(hashtext\(\$1\)\)$/i;
 export function handleTranscriptFoldSql(tables, sql, params = [], options = {}) {
   const s = String(sql).replace(/\s+/g, ' ').trim();
   if (ADVISORY.test(s)) return { rows: [], rowCount: 1 };
+  if (ADVISORY_UNLOCK.test(s)) return { rows: [{ pg_advisory_unlock: true }], rowCount: 1 };
   const key = params[0];
 
   if (SELECT_FOLDS.test(s)) {

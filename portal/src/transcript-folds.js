@@ -110,11 +110,14 @@ const _assignedSym = Symbol('assigned');
 
 /** 折叠行的内容身份（无 foldId 时登记 `seq` 用；有 foldId 时以 foldId 为键，不走这里）。 */
 function foldIdentityKey(fold) {
-  const stable = JSON.stringify([
-    fold?.foldId ?? null, fold?.cutRound ?? null, fold?.fromRound ?? null,
-    fold?.rounds ?? null, fold?.description ?? null, fold?.title ?? null,
-  ]);
-  return `h:${createHash('sha256').update(stable, 'utf8').digest('hex').slice(0, 16)}`;
+  if (typeof fold?.foldId === 'string' && fold.foldId !== '') return `id:${fold.foldId}`;
+  if (typeof fold?.fingerprint === 'string' && fold.fingerprint !== '') return `fp:${fold.fingerprint}`;
+  const identity = [fold?.from ?? null, fold?.to ?? null, fold?.text ?? ''];
+  if (identity[0] === null && identity[1] === null && identity[2] === '') {
+    identity.push(fold?.seq ?? null, fold?.round ?? fold?.cutRound ?? null, fold?.rounds ?? null,
+      fold?.description ?? '');
+  }
+  return `h:${createHash('sha256').update(JSON.stringify(identity), 'utf8').digest('hex').slice(0, 16)}`;
 }
 
 // 轮记录 foldedFacts 播种口径见 factsFromRoundRecords + createSeqAllocatorWithAssigned.seed（下方）。
@@ -141,15 +144,28 @@ class FoldSeedUnavailableError extends Error {
 }
 
 /**
- * 写一条折叠行（`appendFold` 的实现）。**必须在事务里调用**（advisory 锁 + 读播种 + 落行同临界区）。
+ * 写一条折叠行（`appendFold` 的实现）。自持**会话级** advisory 锁（不要求调用方已开事务；同事务里调用也成立），
+ * 读播种 + 落行同临界区。
  * 返回落账的整行（12 列形状，含分配 `seq`）。同 `foldId` 已入账 ⇒ 返回既有行、不新增。
  * @param {{query:(sql:string,params?:any[])=>Promise<any>}} client 事务绑定的 client / 连接
  * @param {{runId?:string, key:string, fold:object}} input
  * @returns {Promise<object>}
  */
 export async function insertFoldRow(client, { key, fold }) {
-  // 同 key 并发串行化：advisory 事务锁（须已在事务里，锁才覆盖到 COMMIT）。
-  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
+  // 同 key 并发串行化：**会话级** advisory 锁 + finally 解锁。
+  // 为什么不用 `pg_advisory_xact_lock`：进程内 store 适配器（`createSessionTranscriptStore`）拿到的
+  // client 不一定在事务里（`appendUserTurn` 的预写 client 在事务里，但 `appendFold` 的调用方未必），
+  // 非事务下 xact 锁随单条 SELECT 立即释放、并发窗口照旧。会话级锁两种调用面都成立，解锁放 finally。
+  await client.query('SELECT pg_advisory_lock(hashtext($1))', [key]);
+  try {
+    return await insertFoldRowLocked(client, { key, fold });
+  } finally {
+    try { await client.query('SELECT pg_advisory_unlock(hashtext($1))', [key]); } catch { /* 连接已断时锁自动释放 */ }
+  }
+}
+
+/** `insertFoldRow` 的持锁段（调用方已拿到该 key 的会话级 advisory 锁）。 */
+async function insertFoldRowLocked(client, { key, fold }) {
 
   const selectFolds = () => client.query(
     `SELECT transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
@@ -207,8 +223,9 @@ export async function insertFoldRow(client, { key, fold }) {
     if (byId !== undefined) return byId;
   }
   const retryAllocator = createSeqAllocatorWithAssigned();
-  retryAllocator.seed(retryRows);
-  const retrySeq = allocateFoldSeq(retryAllocator, retryRows, fold);
+  const retryMerged = [...retryRows, ...roundFacts];
+  retryAllocator.seed(retryMerged);
+  const retrySeq = allocateFoldSeq(retryAllocator, retryMerged, fold);
   const retry = await client.query(
     `INSERT INTO transcript_folds
        (transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
@@ -300,11 +317,12 @@ export function decodeFoldTextSentinel(value) {
   return { mechanical: true, body };
 }
 
-// ── 读侧投影（`projectFoldFactsOntoRoundRecords` 的等价件）─────────────────────────────────────
+// ── 读侧投影（上游 `src/store/folds.js#projectFoldFactsOntoRoundRecords` 的移植件）─────────────
 // 把 folds 通道的行投影回**切点那一轮**的轮记录 `foldedFacts`（引擎 0.44 停写轮记录那份 ⇒ 盘上只剩通道，
-// 但宿主/展示仍读 record.foldedFacts）。三条硬口径：
-//   ① 旧账本优先：记录已带 foldedFacts ⇒ 一个字节不改；② 无 fold 行 ⇒ **逐字返回入参数组**；
-//   ③ 同一轮多折 ⇒ 取 seq 最大那一条（当前水位线）。载体 = 带 `foldedRoundRange` 的那一行（按行下标认）。
+// 但宿主/展示仍读 record.foldedFacts）。口径与上游逐字对齐：
+//   ① 旧账本优先：记录已带 foldedFacts ⇒ 一个字节不改（除非「无处可放」的折被迫并入，见 forced）；
+//   ② 无 fold 行 ⇒ **逐字返回入参数组**；③ 同一轮多折 ⇒ 合成一条（正文取最后一折、区间取并、
+//      `rounds` 取各折之和）；④ 载体 = 带 `foldedRoundRange` 的那一行（按行下标认，不按轮号）。
 
 const intOf = (v) => (Number.isSafeInteger(v) ? v : undefined);
 
@@ -319,8 +337,8 @@ function foldRowToFacts(row) {
   if (row.foldId !== undefined && row.foldId !== null) facts.foldId = row.foldId;
   const seq = intOf(row.seq);
   if (seq !== undefined) facts.seq = seq;
-  const rangeFrom = intOf(row.fromRound);
-  const rangeTo = intOf(row.cutRound);
+  const rangeFrom = intOf(row.fromRound) ?? intOf(row.from);
+  const rangeTo = intOf(row.cutRound) ?? intOf(row.toRound) ?? intOf(row.to);
   if (rangeFrom !== undefined) facts.from = rangeFrom;
   if (rangeTo !== undefined) facts.to = rangeTo;
   if (rangeFrom !== undefined && rangeTo !== undefined) {
@@ -340,14 +358,6 @@ function foldRowToFacts(row) {
   return facts;
 }
 
-/** 一条 fold 行的对号区间（from/to），无 fold 行/非对象 ⇒ null。 */
-function foldEntryRange(row) {
-  return {
-    from: intOf(row.fromRound) ?? intOf(row.from),
-    to: intOf(row.cutRound) ?? intOf(row.toRound) ?? intOf(row.to),
-  };
-}
-
 /** 拆出轮记录上的折叠区间（对象 / 数组 / `{ranges:[]}` 三种落盘形状都收）。 */
 function rangesOf(record) {
   const raw = record?.foldedRoundRange;
@@ -361,6 +371,30 @@ function rangesOf(record) {
 }
 
 /**
+ * 同一轮上落到多条折（一轮里折两次）⇒ 合成一条（上游 `mergeSameRoundFacts` 逐字移植）：
+ * 正文/身份取**最后一折**，区间取并（min from / max to），`rounds` 取各折之和（缺任一条拼不出 ⇒ 不写）。
+ */
+function mergeSameRoundFacts(list) {
+  if (list.length === 1) return list[0];
+  const last = { ...list[list.length - 1] };
+  const froms = list.map((facts) => intOf(facts.from)).filter((v) => v !== undefined);
+  const tos = list.map((facts) => intOf(facts.to)).filter((v) => v !== undefined);
+  if (froms.length > 0) last.from = Math.min(...froms);
+  if (tos.length > 0) last.to = Math.max(...tos);
+  const perFold = list.map((facts) => intOf(facts.rounds) ?? (() => {
+    const from = intOf(facts.from);
+    const to = intOf(facts.to);
+    return from !== undefined && to !== undefined && to >= from ? to - from + 1 : undefined;
+  })());
+  if (perFold.every((v) => v !== undefined)) {
+    last.rounds = perFold.reduce((total, v) => total + (v ?? 0), 0);
+  } else {
+    delete last.rounds;
+  }
+  return last;
+}
+
+/**
  * @param {object[]} records `load()` 已折叠的轮记录
  * @param {object[]} foldRows `folds` 通道的行（12 列形状，或已经是旧形状 foldedFacts）
  * @returns {object[]} 需要补键的记录被**浅拷贝**替换，其余保持原引用；无 fold 行 ⇒ 返回 `records` 同一引用
@@ -371,63 +405,104 @@ export function projectFoldFactsOntoRoundRecords(records, foldRows) {
   if (rows.length === 0 || !Array.isArray(records) || records.length === 0) return records;
   const sorted = sortFoldsBySeq(rows);
 
-  // 每折算出 facts 与区间。
+  const isNineCol = (row) => ('description' in row || 'cutRound' in row) && !('text' in row);
   const entries = sorted.map((row) => {
-    const facts = ('description' in row || 'cutRound' in row) && !('text' in row)
-      ? foldRowToFacts(row)
-      : row; // 已经是旧形状的行原样
-    return { facts, ...foldEntryRange(row), rounds: intOf(row.rounds), assigned: false };
-  });
+    const facts = isNineCol(row) ? foldRowToFacts(row) : (typeof row.text === 'string' ? row : undefined);
+    return {
+      facts,
+      from: intOf(row.fromRound) ?? intOf(row.from),
+      to: intOf(row.cutRound) ?? intOf(row.toRound) ?? intOf(row.to),
+      rounds: intOf(row.rounds),
+    };
+  }).filter((entry) => entry.facts !== undefined);
 
   // 载体 = 带 foldedRoundRange 的行（按行下标认）。
-  /** @type {Array<{index:number, ranges:{from:number,to:number}[]}>} */
   const carriers = [];
   records.forEach((record, index) => {
     const ranges = rangesOf(record);
     if (ranges.length > 0) carriers.push({ index, ranges });
   });
-
-  /** @type {Map<number, object[]>} 行下标 → 落到该行的折 */
+  const taken = new Set();
+  const forced = new Set();
+  /** @type {Map<number, object[]>} */
   const byIndex = new Map();
   const push = (index, facts) => {
     const list = byIndex.get(index) ?? [];
     list.push(facts);
     byIndex.set(index, list);
   };
-  const carrierHit = (entry, predicate) => carriers.find((c) => c.ranges.some(predicate));
+  const assigned = (facts) => {
+    for (const list of byIndex.values()) if (list.includes(facts)) return true;
+    return false;
+  };
 
-  // 三遍对号（依次放宽）：exact → cut（只按切点 to）→ contain（区间被包住）→ order（按 seq 配剩余）→ loose。
+  // 依次放宽：exact → cut → contain → order → loose（与上游同序、同口径）。
   for (const pass of ['exact', 'cut', 'contain', 'order', 'loose']) {
     for (const entry of entries) {
-      if (entry.assigned) continue;
-      /** @type {any} */
+      if (assigned(entry.facts)) continue;
       let hit;
+      // ①②③ 不看 `taken`：一个载体行可以带多个区间（一轮连折两次），两折都必须落在这条行上。
       if (pass === 'exact' && entry.from !== undefined && entry.to !== undefined) {
-        hit = carrierHit(entry, (r) => r.from === entry.from && r.to === entry.to);
+        hit = carriers.find((c) => c.ranges.some((r) => r.from === entry.from && r.to === entry.to));
       } else if (pass === 'cut' && entry.to !== undefined) {
-        hit = carrierHit(entry, (r) => r.to === entry.to);
+        hit = carriers.find((c) => c.ranges.some((r) => r.to === entry.to));
       } else if (pass === 'contain' && entry.from !== undefined && entry.to !== undefined) {
-        hit = carrierHit(entry, (r) => r.from <= entry.from && r.to >= entry.to);
+        hit = carriers.find((c) => c.ranges.some((r) => r.from <= entry.from && r.to >= entry.to));
       } else if (pass === 'order') {
-        hit = carriers.find((c) => ![...byIndex.keys()].includes(c.index));
+        hit = carriers.find((c) => !taken.has(c.index));
       } else if (pass === 'loose') {
-        // 无处可放：挂最后一条载体；连载体都没有 ⇒ 挂最后一行（不丢事实）。
-        hit = carriers[carriers.length - 1] ?? (records.length > 0 ? { index: records.length - 1 } : undefined);
+        // 兜底挑一条能接住这一折的行：没被本次投影占过、且没带旧 foldedFacts（否则收尾会整行跳过 ⇒ 折静默消失）。
+        const receptive = (index) => !taken.has(index)
+          && records[index] !== null && typeof records[index] === 'object' && !Array.isArray(records[index])
+          && records[index].foldedFacts === undefined;
+        let index = records.findIndex((record, i) => receptive(i)
+          && entry.to !== undefined && intOf(record?.round) !== undefined && record.round > entry.to);
+        for (let i = records.length - 1; index < 0 && i >= 0; i -= 1) {
+          if (receptive(i)) index = i;
+        }
+        if (index < 0) continue;
+        hit = { index };
       }
-      if (hit !== undefined) {
-        push(hit.index, entry.facts);
-        entry.assigned = true;
-      }
+      if (hit === undefined) continue;
+      taken.add(hit.index);
+      push(hit.index, entry.facts);
     }
   }
+  // 无处可放的折兜底：并进最后一行（`forced`），与旧 foldedFacts 合并也不让新折消失。
+  for (const entry of entries) {
+    if (assigned(entry.facts)) continue;
+    const index = records.length - 1;
+    forced.add(index);
+    push(index, entry.facts);
+  }
+  if (byIndex.size === 0) return records;
 
-  // 收尾：逐行放 facts；旧记录已有 foldedFacts ⇒ 不覆盖（除非该行的折是「无处可放」被迫并入，仍不覆盖旧账本）。
   return records.map((record, index) => {
+    if (record === null || typeof record !== 'object') return record;
+    if (record.foldedFacts !== undefined && !forced.has(index)) return record; // 旧账本原样
     const list = byIndex.get(index);
     if (list === undefined || list.length === 0) return record;
-    if (record?.foldedFacts !== undefined && record.foldedFacts !== null) return record; // 旧账本优先
-    // 同一行多折 ⇒ 取 seq 最大那一条（当前水位线）。
-    const chosen = list.reduce((best, f) => ((Number(f?.seq) || 0) >= (Number(best?.seq) || 0) ? f : best), list[0]);
-    return { ...record, foldedFacts: chosen };
+    const ordered = [...list].sort((left, right) => {
+      const leftSeq = Number.isSafeInteger(left?.seq) ? left.seq : Number.MAX_SAFE_INTEGER;
+      const rightSeq = Number.isSafeInteger(right?.seq) ? right.seq : Number.MAX_SAFE_INTEGER;
+      if (leftSeq !== rightSeq) return leftSeq - rightSeq;
+      const leftFrom = Number.isSafeInteger(left?.from) ? left.from : 0;
+      const rightFrom = Number.isSafeInteger(right?.from) ? right.from : 0;
+      return leftFrom - rightFrom;
+    });
+    if (forced.has(index) && record.foldedFacts !== undefined) {
+      const prior = record.foldedFacts;
+      const orderedKeys = new Set(ordered.map((fold) => foldIdentityKey(fold)));
+      const combined = orderedKeys.has(foldIdentityKey(prior)) ? [...ordered] : [prior, ...ordered];
+      const mergedForced = mergeSameRoundFacts(combined);
+      const texts = combined.map((fold) => fold?.text)
+        .filter((value) => typeof value === 'string' && value.trim() !== '');
+      if (texts.length > 0) {
+        mergedForced.text = texts.join('\n');
+        mergedForced.bytes = Buffer.byteLength(mergedForced.text, 'utf8');
+      }
+      return { ...record, foldedFacts: mergedForced };
+    }
+    return { ...record, foldedFacts: mergeSameRoundFacts(ordered) };
   });
 }
