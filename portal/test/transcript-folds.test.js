@@ -104,14 +104,27 @@ test('未知顶层键进 extra、读回摊平，runId 键以 transcript_key 为�
 });
 
 test('ON CONFLICT DO NOTHING：并发抢先占同 seq 时重读裁决、不裸抛 23505', async () => {
-  // 手动把通道里塞一条 seq=1，模拟「读时没看见、INSERT 时已被抢先」。
-  const tables = createFoldTables({ folds: [{ transcript_key: KEY, seq: 1, fold_id: 'other', description: '抢先', extra: {} }] });
-  const { client } = foldClient([], tables);
+  // 真并发窗口：读播种时通道为空（分配 seq=1），**在 INSERT 前**另一写抢先落了一条 seq=1。
+  // 首次 INSERT 撞 (transcript_key, seq) → ON CONFLICT DO NOTHING 不抛 23505 → 重读后按 max seq+1
+  // 再落一次（seq=2），两条都在。
+  const tables = createFoldTables();
+  const base = foldClient([], tables);
+  let injected = false;
+  const client = {
+    async query(sql, params = []) {
+      const s = String(sql).replace(/\s+/g, ' ').trim();
+      if (!injected && /^INSERT INTO transcript_folds/i.test(s)) {
+        injected = true;
+        tables.folds.push({ transcript_key: KEY, seq: 1, fold_id: 'other', description: '抢先', extra: {} });
+      }
+      return base.client.query(sql, params);
+    },
+  };
   const store = createSessionTranscriptStore(client);
   const w = await store.appendFold(KEY, { foldId: 'me', description: '我的' });
-  // 播种看到通道最大 seq=1 → 分配 2 → 不撞 → 落行成功。
-  assert.equal(w.seq, 2);
-  assert.equal(tables.folds.length, 2);
+  assert.equal(injected, true, '确实在 INSERT 前注入了抢先行（真走到冲突重读路径）');
+  assert.equal(w.seq, 2, '撞 seq=1 后重算为 2');
+  assert.equal(tables.folds.length, 2, '抢先行 + 本次行都在，没重复也没吞');
 });
 
 test('mapFoldRow：NULL 列不造键、extra 摊平、seq 数值化', () => {

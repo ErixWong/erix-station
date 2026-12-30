@@ -144,7 +144,8 @@ class FoldSeedUnavailableError extends Error {
 }
 
 /**
- * 写一条折叠行（`appendFold` 的实现）。自持**会话级** advisory 锁（不要求调用方已开事务；同事务里调用也成立），
+ * 写一条折叠行（`appendFold` 的实现）。**必须在事务里调用**（调用方负责 BEGIN/COMMIT/ROLLBACK）：
+ * `pg_advisory_xact_lock` 随事务结束（提交或回滚）自动释放，失败路径不会把锁泄漏回连接池。
  * 读播种 + 落行同临界区。
  * 返回落账的整行（12 列形状，含分配 `seq`）。同 `foldId` 已入账 ⇒ 返回既有行、不新增。
  * @param {{query:(sql:string,params?:any[])=>Promise<any>}} client 事务绑定的 client / 连接
@@ -152,20 +153,9 @@ class FoldSeedUnavailableError extends Error {
  * @returns {Promise<object>}
  */
 export async function insertFoldRow(client, { key, fold }) {
-  // 同 key 并发串行化：**会话级** advisory 锁 + finally 解锁。
-  // 为什么不用 `pg_advisory_xact_lock`：进程内 store 适配器（`createSessionTranscriptStore`）拿到的
-  // client 不一定在事务里（`appendUserTurn` 的预写 client 在事务里，但 `appendFold` 的调用方未必），
-  // 非事务下 xact 锁随单条 SELECT 立即释放、并发窗口照旧。会话级锁两种调用面都成立，解锁放 finally。
-  await client.query('SELECT pg_advisory_lock(hashtext($1))', [key]);
-  try {
-    return await insertFoldRowLocked(client, { key, fold });
-  } finally {
-    try { await client.query('SELECT pg_advisory_unlock(hashtext($1))', [key]); } catch { /* 连接已断时锁自动释放 */ }
-  }
-}
-
-/** `insertFoldRow` 的持锁段（调用方已拿到该 key 的会话级 advisory 锁）。 */
-async function insertFoldRowLocked(client, { key, fold }) {
+  // 同 key 并发串行化：advisory 事务锁（事务回滚/提交自动释放；不得改成会话级锁——事务 abort 后
+  // 解锁语句本身会失败，锁会随连接回池泄漏）。
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
 
   const selectFolds = () => client.query(
     `SELECT transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,

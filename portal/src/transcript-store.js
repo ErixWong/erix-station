@@ -243,7 +243,9 @@ export function createSessionTranscriptStore(client) {
      *   · 形状非法 ⇒ `TypeError`（消息以 `appendFold: ` 开头）；
      *   · 返回**落账整行**（12 列、含分配 `seq`），不是布尔（对齐上游 `appendFold`）；
      *   · 轮记录读不动 ⇒ fail-closed 抛（宁可不落也不发可能已占用的 `seq`）。
-     * 与轮通道同一个 `client`（红线）：advisory 锁与 INSERT 必须同事务。
+     * 与轮通道同一个 `client`（红线）：advisory 锁与 INSERT 必须同事务。本方法自管一笔事务
+     * （BEGIN/COMMIT/ROLLBACK）——**不得在已开启事务的 client 上调用**（当前唯一调用面是直接
+     * 调用本方法的适配器/测试；`appendUserTurn` 的预写事务不调 `appendFold`）。
      * @param {string} key transcript key（session id）
      * @param {object} fold 十二列折叠行（`seq` 由 store 覆盖）
      * @returns {Promise<object>} 落账的折叠行
@@ -251,7 +253,15 @@ export function createSessionTranscriptStore(client) {
     async appendFold(key, fold) {
       const problem = foldRowWriteProblem(fold);
       if (problem) throw new TypeError(`appendFold: ${problem}`);
-      return insertFoldRow(client, { runId: key, key, fold });
+      await client.query('BEGIN');
+      try {
+        const row = await insertFoldRow(client, { runId: key, key, fold });
+        await client.query('COMMIT');
+        return row;
+      } catch (err) {
+        try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败，原错上抛 */ }
+        throw err;
+      }
     },
     /** 可选折叠通道读口：**只**回 folds 表的行，按 `seq` 升序（12 列形状）。 */
     async loadFolds(key) {
