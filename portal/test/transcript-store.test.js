@@ -83,7 +83,7 @@ function fakeClient(rows = [], { cancelledMessageIds = [], channels = createChan
         });
         if (hit) return hit;
       }
-      // issue #1347 切片 C：折叠通道（loadFolds 的 SELECT / appendFold 的 INSERT+advisory 锁+seed 播种读）。
+      // issue #1347 切片 C：折叠通道（loadFolds 的 SELECT / appendFold 的 INSERT+seed 播种读；乐观重试无锁）。
       {
         const hit = handleTranscriptFoldSql(state.folds, sql, params, {
           readRoundRecords: ({ key }) => state.rows.filter((r) => r.transcript_key === key),

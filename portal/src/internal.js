@@ -2431,8 +2431,8 @@ export async function getSessionEvents(pool, { container, user, key, claimToken,
 /**
  * `PUT /api/internal/transcript/:key/folds`：写一条折叠行（erix-agent 0.44 折叠通道，可选能力）。
  * 与 messages/events 不同：`seq` 由 store 分配 ⇒ **返回落账整行**（含分配 `seq`），不是 `{inserted}`
- *（对齐上游 `appendFold`）。`seq` 分配要「读已存 folds + 读轮记录 foldedFacts 播种 + 幂等判据 + 落行」
- * 全在**一个事务/锁内**（advisory_xact_lock 串行化同 key 并发）⇒ 本端点自管一条事务连接。
+ *（对齐上游 `appendFold`）。`seq` 分配是乐观重试（唯一键兜底 + 重读，无 advisory 锁）；本端点仍自管
+ * 一条事务连接（BEGIN/COMMIT/ROLLBACK），让重试读到的通道状态与写入同一事务边界。
  * 非法形状 ⇒ 400 `validation_failed`；轮记录读不动 ⇒ fail-closed 5xx（上层可重试，不扮 409）。
  */
 export async function putSessionFold(pool, { container, user, key, claimToken, writerRunId, body }) {

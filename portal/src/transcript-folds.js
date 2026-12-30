@@ -3,9 +3,11 @@
 //
 // 与 `transcript-channels.js`（messages / events）同纪律：形状守卫 + 幂等 SQL + 读回 12 列形状 +
 // 未知顶层键进 `extra`（缺席不造键）。两点不同：
-//   ① `seq` 由 store 分配（调用方给了也不信），分配跑在**同一临界区**里（advisory 锁 + 单事务）：
-//      读「通道 ∪ 轮记录 foldedFacts」合并集播种 → 同 `foldId` 已入账 ⇒ 返回既有行不新增 → 否则
-//      合并集最大 `seq + 1` 严格递增。轮记录读不动 ⇒ **fail-closed** 抛错（宁可不落也不发可能已占用的号）。
+//   ① `seq` 由 store 分配（调用方给了也不信）：乐观重试——读「通道 ∪ 轮记录 foldedFacts」合并集播种 →
+//      同 `foldId` 已入账 ⇒ 返回既有行不新增 → 否则合并集最大 `seq + 1` 严格递增 → `INSERT ... ON CONFLICT
+//      DO NOTHING RETURNING`；撞唯一键（同 seq 并发 / 同 foldId 并发）⇒ 重读再试（有界次数），不靠 advisory 锁
+//      （锁对调用方是否在事务里有要求，in-process 适配器拿到的 client 可能是、也可能不是事务绑定的）。
+//      轮记录读不动 ⇒ **fail-closed** 抛错（宁可不落也不发可能已占用的号）。
 //   ② 返回形状是**落账整行**（含分配 `seq`），不是 `{inserted}`（对齐上游 `appendFold`）。
 //
 // 列集合 = 上游 `src/store/folds.js#FOLD_RECORD_COLUMNS` 的**十二列**，**无 origin/source/strategy**
@@ -19,6 +21,7 @@ export const FOLD_ROW_COLUMNS = Object.freeze(
 );
 
 const PG_INT_MAX = 2147483647; // 有界整数列的上界（PG integer）
+const MAX_FOLD_INSERT_ATTEMPTS = 8; // 乐观重试上限（并发抢同 seq 时每轮重读重算）
 
 function describeValue(value) {
   if (value === null) return 'null';
@@ -144,94 +147,67 @@ class FoldSeedUnavailableError extends Error {
 }
 
 /**
- * 写一条折叠行（`appendFold` 的实现）。**必须在事务里调用**（调用方负责 BEGIN/COMMIT/ROLLBACK）：
- * `pg_advisory_xact_lock` 随事务结束（提交或回滚）自动释放，失败路径不会把锁泄漏回连接池。
- * 读播种 + 落行同临界区。
+ * 写一条折叠行（`appendFold` 的实现）。**不依赖事务**：每次尝试读「通道 ∪ 轮记录 foldedFacts」合并集播种 →
+ * 同 `foldId` 已入账返回既有行 → 否则分配合并最大 `seq + 1` → `INSERT ... ON CONFLICT DO NOTHING RETURNING`；
+ * 撞唯一键（并发抢同 seq / 同 foldId）⇒ 重读再试（有界次数，`fold_seq_conflict` 收尾）。
+ * 无 advisory 锁 ⇒ 对调用方是否在事务里无要求（in-process 适配器与 HTTP 端点都成立，且失败不泄漏锁）。
  * 返回落账的整行（12 列形状，含分配 `seq`）。同 `foldId` 已入账 ⇒ 返回既有行、不新增。
- * @param {{query:(sql:string,params?:any[])=>Promise<any>}} client 事务绑定的 client / 连接
+ * @param {{query:(sql:string,params?:any[])=>Promise<any>}} client 事务绑定的 client / 连接（任意）
  * @param {{runId?:string, key:string, fold:object}} input
  * @returns {Promise<object>}
  */
 export async function insertFoldRow(client, { key, fold }) {
-  // 同 key 并发串行化：advisory 事务锁（事务回滚/提交自动释放；不得改成会话级锁——事务 abort 后
-  // 解锁语句本身会失败，锁会随连接回池泄漏）。
-  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
-
   const selectFolds = () => client.query(
     `SELECT transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
             title, description, tokens_before, tokens_after, created_at, extra
        FROM transcript_folds WHERE transcript_key = $1 ORDER BY seq ASC`,
     [key],
   );
-  const channelRows = (await selectFolds()).rows.map((r) => mapFoldRow(r));
-
-  // 合并播种：通道行 ∪ 轮记录 foldedFacts（旧账本轮记录可能带 foldedFacts.seq / foldId）。
-  let roundFacts;
-  try {
-    const roundsRes = await client.query(
-      `SELECT record FROM transcript_rounds WHERE transcript_key = $1`,
-      [key],
-    );
-    roundFacts = factsFromRoundRecords(roundsRes.rows);
-  } catch (err) {
-    throw new FoldSeedUnavailableError(key, err);
-  }
-  const merged = [...channelRows, ...roundFacts];
-
-  // 幂等（同 foldId 已在**通道**入账 ⇒ 返回既有行、不新增）：先按 foldId 挡重（不靠 ON CONFLICT 吞冲突）。
   const foldId = typeof fold?.foldId === 'string' && fold.foldId !== '' ? fold.foldId : undefined;
-  if (foldId !== undefined) {
-    const existing = channelRows.find((row) => row.foldId === foldId);
-    if (existing !== undefined) return existing;
+  for (let attempt = 0; attempt < MAX_FOLD_INSERT_ATTEMPTS; attempt += 1) {
+    const channelRows = (await selectFolds()).rows.map((r) => mapFoldRow(r));
+
+    // 合并播种：通道行 ∪ 轮记录 foldedFacts（旧账本轮记录可能带 foldedFacts.seq / foldId）。
+    let roundFacts;
+    try {
+      const roundsRes = await client.query(
+        `SELECT record FROM transcript_rounds WHERE transcript_key = $1`,
+        [key],
+      );
+      roundFacts = factsFromRoundRecords(roundsRes.rows);
+    } catch (err) {
+      throw new FoldSeedUnavailableError(key, err);
+    }
+
+    // 幂等（同 foldId 已在**通道**入账 ⇒ 返回既有行、不新增）：先按 foldId 挡重（不靠 ON CONFLICT 吞冲突）。
+    if (foldId !== undefined) {
+      const existing = channelRows.find((row) => row.foldId === foldId);
+      if (existing !== undefined) return existing;
+    }
+
+    // 分配 seq。
+    const merged = [...channelRows, ...roundFacts];
+    const allocator = createSeqAllocatorWithAssigned();
+    allocator.seed(merged);
+    const seq = allocateFoldSeq(allocator, merged, fold);
+
+    // 落行：撞键（并发抢先占同 seq / 同 foldId）⇒ ON CONFLICT DO NOTHING 不抛 23505、返回空 ⇒ 下一轮重读。
+    const insertRes = await client.query(
+      `INSERT INTO transcript_folds
+         (transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
+          title, description, tokens_before, tokens_after, created_at, extra)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
+       ON CONFLICT DO NOTHING
+       RETURNING transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
+                 title, description, tokens_before, tokens_after, created_at, extra`,
+      [key, seq, fold.foldId ?? null, fold.cutRound ?? null, fold.cutMsgSeq ?? null,
+        fold.fromRound ?? null, fold.rounds ?? null, fold.title ?? null, fold.description ?? null,
+        fold.tokensBefore ?? null, fold.tokensAfter ?? null, fold.createdAt ?? null,
+        JSON.stringify(unknownFoldTopLevelFields(fold))],
+    );
+    if ((insertRes.rows?.length ?? 0) > 0) return mapFoldRow(insertRes.rows[0]);
   }
-
-  // 分配 seq。
-  const allocator = createSeqAllocatorWithAssigned();
-  allocator.seed(merged);
-  const seq = allocateFoldSeq(allocator, merged, fold);
-
-  // 落行（并发窗口：上面读没看见、别的写抢先 ⇒ ON CONFLICT DO NOTHING 不抛 23505，再重读按同尺判）。
-  const insertRes = await client.query(
-    `INSERT INTO transcript_folds
-       (transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
-        title, description, tokens_before, tokens_after, created_at, extra)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
-     ON CONFLICT DO NOTHING
-     RETURNING transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
-               title, description, tokens_before, tokens_after, created_at, extra`,
-    [key, seq, fold.foldId ?? null, fold.cutRound ?? null, fold.cutMsgSeq ?? null,
-      fold.fromRound ?? null, fold.rounds ?? null, fold.title ?? null, fold.description ?? null,
-      fold.tokensBefore ?? null, fold.tokensAfter ?? null, fold.createdAt ?? null,
-      JSON.stringify(unknownFoldTopLevelFields(fold))],
-  );
-  if ((insertRes.rows?.length ?? 0) > 0) return mapFoldRow(insertRes.rows[0]);
-
-  // 撞键重读：同 foldId ⇒ 返回既有行；否则同 seq 被占（并发新折）⇒ 重算 seq 再落一次（最多一次）。
-  const retryRows = (await selectFolds()).rows.map((r) => mapFoldRow(r));
-  if (foldId !== undefined) {
-    const byId = retryRows.find((row) => row.foldId === foldId);
-    if (byId !== undefined) return byId;
-  }
-  const retryAllocator = createSeqAllocatorWithAssigned();
-  const retryMerged = [...retryRows, ...roundFacts];
-  retryAllocator.seed(retryMerged);
-  const retrySeq = allocateFoldSeq(retryAllocator, retryMerged, fold);
-  const retry = await client.query(
-    `INSERT INTO transcript_folds
-       (transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
-        title, description, tokens_before, tokens_after, created_at, extra)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
-     ON CONFLICT DO NOTHING
-     RETURNING transcript_key, seq, fold_id, cut_round, cut_msg_seq, from_round, rounds,
-               title, description, tokens_before, tokens_after, created_at, extra`,
-    [key, retrySeq, fold.foldId ?? null, fold.cutRound ?? null, fold.cutMsgSeq ?? null,
-      fold.fromRound ?? null, fold.rounds ?? null, fold.title ?? null, fold.description ?? null,
-      fold.tokensBefore ?? null, fold.tokensAfter ?? null, fold.createdAt ?? null,
-      JSON.stringify(unknownFoldTopLevelFields(fold))],
-  );
-  if ((retry.rows?.length ?? 0) > 0) return mapFoldRow(retry.rows[0]);
-  // 二次仍撞（极端并发）：抛错让上层重试整笔事务，绝不在这里返回一个没落账的 seq。
-  throw Object.assign(new Error(`appendFold(${String(key)}): seq 分配连续撞键，请重试本事务`),
+  throw Object.assign(new Error(`appendFold(${String(key)}): seq 分配连续撞键（重试 ${MAX_FOLD_INSERT_ATTEMPTS} 次），请重试`),
     { code: 'fold_seq_conflict' });
 }
 

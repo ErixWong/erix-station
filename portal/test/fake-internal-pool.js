@@ -628,7 +628,7 @@ export class FakeInternalPool {
     // 命中即返回（两张通道表的读写面；合并已移到 JS 侧，这里不再需要轮腿回调）。
     const channelHit = handleTranscriptChannelSql(this.channelTables, sql, params);
     if (channelHit) return channelHit;
-    // issue #1347 切片 C：折叠通道（loadFolds SELECT / appendFold INSERT+advisory+seed 读轮记录）。
+    // issue #1347 切片 C：折叠通道（loadFolds SELECT / appendFold INSERT+seed 读轮记录；乐观重试无锁）。
     const foldHit = handleTranscriptFoldSql(this.foldTables, sql, params, {
       readRoundRecords: ({ key }) => this.rounds.filter((x) => x.transcript_key === key),
     });
