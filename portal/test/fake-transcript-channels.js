@@ -13,7 +13,7 @@
 //
 // ⚠ 这里**不重做**幂等判据：写侧的 SELECT 只负责把既存行原样交回，幂等/冲突判定仍由产品代码
 // （`insertMessageRow` / `insertEventRow`）用同一把尺（payload 指纹）做。fake 只做「表 + 唯一索引」。
-import { materializeMessageChannelRow, messageRowWriteProblem, eventRowWriteProblem,
+import { materializeMessageChannelRow, mergeChannelRows, messageRowWriteProblem, eventRowWriteProblem,
   messageChannelKey, messageExtChannelKey, messagePayloadFingerprint, eventPayloadFingerprint } from '../src/transcript-channels.js';
 import { dedupPayloadConflict, samePayload } from '../src/transcript-payload.js';
 
@@ -264,6 +264,16 @@ export function emptyChannelBranch(sql) {
     return { rows: [], rowCount: 0 };
   }
   return null;
+}
+
+/**
+ * 把桩里的 messages 通道行**投影成旧 `kind:"message"` 账本行**（口径与产品同一个件：
+ * `transcript-channels.js#mergeChannelRows`）。引擎 0.44「换道」（#1270/#1274 §12.2）后，
+ * 正文行走 `store.appendMessage` 而不是 `appendRound`，所以「只记账」的 store 桩必须把
+ * 通道行合进 `load()`——否则引擎自己读回去的账本就没有正文行（折叠/回放用例当场假红）。
+ */
+export function projectMessageRows(stub, key) {
+  return mergeChannelRows([], stub.tables.messages.filter((x) => x.transcript_key === String(key ?? 'default')), key ?? 'default');
 }
 
 /** 断言辅助：把表里的行摊成可比较的扁平事实（测试里比逐条挖列方便）。 */
