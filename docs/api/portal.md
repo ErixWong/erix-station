@@ -5769,6 +5769,10 @@ Three key points:
 | R1 | `GET /api/internal/transcript/:key/recovery-rows` | store: `listRecoveryRows` (ledger recovery rows, #500, §9.8c)| read-only; **empty = `{rows:[]}`, never 204** |
 | R2 | `PUT /api/internal/transcript/:key/recovery-rows` | store: `appendRecoveryRow` (§9.8c)| `PRIMARY KEY (transcript_key, dedup_key)` + the payload fingerprint |
 | R3 | `DELETE /api/internal/transcript/:key/recovery-rows` | store: `clearRecoveryRows` (clearing the stage before a fresh start, §9.8c)| naturally idempotent (`{cleared:false}` = there was nothing) |
+| S7 | `GET /api/internal/transcript/:key/messages` | store: `loadMessages` (messages channel, #1347 slice A) | read-only; empty = `{rows:[]}`, never 204 |
+| S8 | `PUT /api/internal/transcript/:key/messages` | store: `appendMessage` (#1347 slice A) | `UNIQUE (transcript_key, round, seq)` + partial unique `(transcript_key, ext_id)` + payload fingerprint |
+| S9 | `GET /api/internal/transcript/:key/events` | store: `loadEvents` (events channel, #1347 slice A) | read-only; empty = `{rows:[]}`, never 204 |
+| S10 | `PUT /api/internal/transcript/:key/events` | store: `appendEvent` (#1347 slice A) | `UNIQUE (transcript_key, event_key)` + payload fingerprint |
 | — | `GET /api/internal/stream` | the SSE downstream channel (§9.12) | — |
 
 > usage **gets no endpoint of its own**: it is reported with the U2 terminal payload (§9.9).

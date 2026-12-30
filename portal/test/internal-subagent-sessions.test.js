@@ -356,17 +356,18 @@ class Pool {
       const rounds = this.transcript.filter((t) => t.transcript_key === params[0]).map((t) => t.round);
       return { rows: [{ max_round: rounds.length > 0 ? Math.max(...rounds) : null }] };
     }
+    // `fetchInputTextByMessageId` 的点查（带 `folded` 列，与下面那根幂等探针分得开）——必须排在
+    // 通用 `SELECT round, dedup_key, record` 分支之前，否则 `inputTextReadFails` 永远不被走到（N16）。
+    if (q.includes('SELECT round, dedup_key, record, folded, created_at FROM transcript_rounds')) {
+      if (this.inputTextReadFails === true) return { rows: [] }; // 小项①：锚点在、取文读不到
+      const row = this.transcript.find((t) => t.transcript_key === params[0] && t.dedup_key === params[1]);
+      return { rows: row ? [{ round: row.round, dedup_key: row.dedup_key, record: row.record, folded: false, created_at: new Date() }] : [] };
+    }
     if (q.includes('SELECT round, dedup_key, record') && q.includes('FROM transcript_rounds')) {
       return {
         rows: this.transcript.filter((t) => t.transcript_key === params[0])
           .map((t) => ({ round: t.round, dedup_key: t.dedup_key, record: t.record })),
       };
-    }
-    // `fetchInputTextByMessageId` 的点查（带 `folded` 列，与上面那根幂等探针分得开）
-    if (q.includes('SELECT round, dedup_key, record, folded, created_at FROM transcript_rounds')) {
-      if (this.inputTextReadFails === true) return { rows: [] }; // 小项①：锚点在、取文读不到
-      const row = this.transcript.find((t) => t.transcript_key === params[0] && t.dedup_key === params[1]);
-      return { rows: row ? [{ round: row.round, dedup_key: row.dedup_key, record: row.record, folded: false, created_at: new Date() }] : [] };
     }
     if (q.includes('INSERT INTO transcript_rounds')) {
       const record = JSON.parse(params[3]);

@@ -72,6 +72,7 @@
 import test from 'node:test';
 // erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
 import { createChannelStub } from '../../portal/test/fake-transcript-channels.js';
+import { mergeChannelRows } from '../../portal/src/transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -114,24 +115,31 @@ function workerReplayPolicy() {
  *   （实现了也没人调，留着只会让人以为恢复还靠快照）。主用例全部跑在这个形态上。
  *
  * · `recoveryRows: true` = **现况（#500 已接）+ 反面对照**。三件套在 `runner/lib/store.js`
- *   里是真的（生产代码），这里给的是同一格的内存版，作用是「给引擎它做重放判定所需要的证据」
- *   （`resume-manager.js` 读 `tool-executed` 行才认「同批前一条已完成」，缺失项一律按「无证据」
- *   不重放）。没有这份证据，「重放」在这套 harness 里根本不可能发生，反面对照会退化成恒绿空断言。
+ *   里是真的（生产代码），这里给的是同一格的内存版。
+ *   ⚠ erix-agent 0.42–0.44（#1272/#1273）：引擎**不再写 `tool-executed`**，正向进度证据改读
+ *   「消息账本里的 `tool_result` 行 ∪ `tool-result-unledgered` 兑底行」⇒ 本夹具的重放证据来自
+ *   **messages 通道**（见 `load()` 的合并投影），恢复行只是「引擎真写了什么我们就记什么」的观测口。
+ *   没有这份证据，「重放」在这套 harness 里根本不可能发生，反面对照会退化成恒绿空断言。
  */
 function makeStore({ recoveryRows = false } = {}) {
   const records = new Map();
   const rows = [];
+  const channels = createChannelStub();
   const store = {
     // 轮记录**按到场顺序**保存：引擎读侧靠 `foldLedgerMessages` 按到场顺序折消息，
     // 这里只回原序（同轮多条消息的分片行有自己的 kind/seq，不能按 round 重排）。
     // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
-    ...createChannelStub(),
+    ...channels,
     async appendRound(key, record) {
       if (!records.has(key)) records.set(key, []);
       records.get(key).push(record);
     },
     async load(key) {
-      return [...(records.get(key) ?? [])];
+      // erix-agent 0.42+ 换道（#1270/#1274）：assistant 正文与 `tool_result` 走 `appendMessage`，
+      // 不再进 `appendRound` ⇒ 宿主的 `load()` 必须交**两张表的合并投影**（否则引擎读回去的账本
+      // 没有正文，挂起的 `tool_use` 根本看不见）。口径与产品同一个件：
+      // `portal/src/transcript-channels.js#mergeChannelRows`，夹具里不另抄第二把尺。
+      return mergeChannelRows([...(records.get(key) ?? [])], channels.messageChannelRows(key), key);
     },
     async saveRunState() {},
     async loadRunState() { return undefined; },
@@ -153,8 +161,8 @@ function makeStore({ recoveryRows = false } = {}) {
  * @param {string} replayPolicy       真值来自 `workerReplayPolicy()`（变异敏感性所在）
  * @param {string} toolName           批次里每条 `tool_use` 用哪个工具
  * @param {string[]} callIds          批次里的 `tool_use` id，**按执行顺序**；最后一个是要挂起的那条。
- *                                    主用例给 1 个（本站现场）；反面对照夹具给 2 个（前一条真的跑完并
- *                                    留下 `tool-executed` 证据，后一条缺失 ⇒ 这是 0.33.0 上唯一能让
+ *                                    主用例给 1 个（本站现场）；反面对照夹具给 2 个（前一条真的跑完并在
+ *                                    messages 通道留下 `tool_result` 证据，后一条缺失 ⇒ 这是 0.44 上唯一能让
  *                                    `resumePendingTools` 非空的形状）。
  * @param {boolean} recoveryRows      见 `makeStore`：只有夹具才带恢复行。
  */
@@ -372,8 +380,20 @@ test('#288/#530 反面对照：策略回到 always-replay ⇒ 有证据的挂起
     tools: [shellSchema()], replayPolicy: 'always-replay', toolName: 'shell',
     callIds: [DONE_CALL_ID, PENDING_CALL_ID], recoveryRows: true,
   });
-  assert.ok(recoveryRowsWritten.some((r) => r?.toolUseId === DONE_CALL_ID),
-    '夹具前提：先完成那条必须真留下 tool-executed 恢复行（没证据就没有「可重放」，本条会假绿）');
+  // 夹具前提（0.42+ 换了证据来源）：先完成那条必须真的在**账本**里留下 `tool_result`。
+  // erix-agent #1272/#1273：`tool-executed` 恢复行已删（它恒是「消息账本 tool_result ∪ unledgered
+  // 兑底行」的子集），`resume-manager` 的正向进度证据改读那两路 ⇒ 前提不再能拿恢复行校。
+  const crashLedger = await store.load(TRANSCRIPT_KEY);
+  const resultIds = crashLedger
+    .flatMap((record) => (record?.messages ?? []))
+    .flatMap((message) => (Array.isArray(message?.content) ? message.content : []))
+    .filter((block) => block?.type === 'tool_result')
+    .map((block) => block.tool_use_id);
+  assert.ok(resultIds.includes(DONE_CALL_ID),
+    `夹具前提：先完成那条必须在账本里留下 tool_result（没证据就没有「可重放」，本条会假绿）。实得 ${JSON.stringify(resultIds)}`);
+  // 反向哨兵：上游真的不再写 `tool-executed` 恢复行（哪天加回来 ⇒ 这里红，前提要重新评）。
+  assert.deepEqual(recoveryRowsWritten.filter((r) => r?.recoveryEvent === 'tool-executed'), [],
+    'erix-agent 0.42 删了 `tool-executed` 恢复行：现在又写了 ⇒ 重评本文件的证据面与主口径');
   const resumed = await resumeFromPending({
     store, tools: [shellSchema()], replayPolicy: 'always-replay',
   });

@@ -19,6 +19,7 @@
 import test from 'node:test';
 // erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
 import { createChannelStub } from './fake-transcript-channels.js';
+import { mergeChannelRows } from '../src/transcript-channels.js';
 import assert from 'node:assert/strict';
 
 import { runToolLoop } from 'erix-agent';
@@ -42,13 +43,24 @@ const ASSISTANT_MSG = '40000000-0000-4000-8000-000000000001';
 const at = (second) => new Date(Date.UTC(2026, 9, 21, 0, 0, second));
 const text = (value) => [{ type: 'text', text: value }];
 
-/** 生产 store 桩：只记账，不折叠（与 `runner/lib/ipc.js` 的 `appendRound` 转发同语义）。 */
+/**
+ * 生产 store 桩：只记账，不折叠（与 `runner/lib/ipc.js` 的 `appendRound` 转发同语义）。
+ *
+ * ⚠ erix-agent 0.42–0.44（#1270/#1274）：assistant 正文与 `tool_result` 走 `appendMessage`
+ * （`transcript_messages`）而不是 `appendRound` ⇒ 本桩的 `load()` 必须交**两张表的合并投影**
+ * （口径用产品同一个件 `session-view`/`transcript-store` 都在用的 `mergeChannelRows`），
+ * 否则引擎写出去的正文行在下游全部看不见。`channelStub` 暴露出去，让取账本的夹具也能拿同一口径合。
+ */
 function makeStore(records) {
+  const channels = createChannelStub();
   return {
+    channelStub: channels,
     async appendRound(key, record) { (records[key] ??= []).push(record); },
     // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
-    ...createChannelStub(),
-    async load(key) { return [...(records[key] ?? [])]; },
+    ...channels,
+    async load(key) {
+      return mergeChannelRows([...(records[key] ?? [])], channels.messageChannelRows(key), key);
+    },
     async saveRunSnapshot() {},
     async loadLatestRunSnapshot() { return undefined; },
     async saveRunState() {},
@@ -84,9 +96,10 @@ const TOOLS = [{
   parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
 }];
 
-/** 真跑一次 0.23 `runToolLoop`，返回引擎经 `appendRound` 落下的原始行（= 生产 `record` 列）。 */
+/** 真跑一次引擎，返回引擎落下的**合并账本**（轮行 + messages 通道物料化行 = 生产 `load()` 那一形）。 */
 async function runRealLedger() {
   const records = {};
+  const store = makeStore(records);
   await runToolLoop({
     provider: stubProvider(),
     tools: TOOLS,
@@ -94,7 +107,7 @@ async function runRealLedger() {
       if (input.path === 'missing.txt') throw new Error('ENOENT: no such file');
       return 'file body line1\nline2';
     },
-    store: makeStore(records),
+    store,
     // erix-agent 0.28.0：数据只能写进 `config.<组>.<叶>`（扁平 `initialUserMessage` /
     // `completion` / `maxRounds` / `runId` 现在启动期就抛）；观察者/端口仍是顶层。
     config: {
@@ -102,13 +115,15 @@ async function runRealLedger() {
       run: { runId: SESSION_ID, maxRounds: 4, completion: false },
     },
   });
-  const rows = records[SESSION_ID] ?? [];
-  assert.ok(rows.some((row) => row.kind === 'message'), '前置条件：0.23 必须真的落出 kind:"message" 行');
+  const rows = await store.load(SESSION_ID);
+  assert.ok(rows.some((row) => row.kind === 'message'),
+    '前置条件：账本里必须有 `kind:"message"` 行（0.42+ 它来自 messages 通道的物料化；\n'
+    + `  实得分布：${JSON.stringify(rows.map((r) => ({ round: r.round, kind: r.kind, seq: r.seq })))}）`);
   const carrierRows = rows.filter((row) => row.kind !== 'message' && /:round:\d+$/.test(row.dedupKey ?? ''));
   assert.ok(carrierRows.length > 0, '前置条件：账本里必须有轮行（折叠载体）');
   assert.ok(
     carrierRows.every((row) => (row.messages ?? []).length === 0),
-    '前置条件：0.23 的轮行必须真的不再带正文（messages 为空/缺失）',
+    '前置条件：轮行必须真的不再带正文（messages 为空/缺失；0.42 起正文整行换道，比 0.23 分得更彻底）',
   );
   return rows;
 }
@@ -375,6 +390,7 @@ function stubThreeToolProvider() {
  */
 async function runRealEngineLedger() {
   const records = {};
+  const store = makeStore(records);
   await runToolLoop({
     provider: stubThreeToolProvider(),
     tools: TOOLS,
@@ -382,15 +398,17 @@ async function runRealEngineLedger() {
       if (input.path === 'missing.txt') throw new Error('ENOENT: no such file');
       return `body of ${input.path}`;
     },
-    store: makeStore(records),
+    store,
     config: {
       input: { initialUserMessage: '读文件' },
       run: { runId: SESSION_ID, maxRounds: 4, completion: false },
     },
   });
-  const rows = records[SESSION_ID] ?? [];
+  // 合并投影（与生产 `load()` 同口径）：`partOf` 就在这一层由 `mergeChannelRows` 钉上
+  //（同轮 `tool_result` 归并到 seq 最小的那条锚点）。
+  const rows = await store.load(SESSION_ID);
   const shards = rows.filter((row) => typeof row.partOf === 'string');
-  assert.equal(shards.length, 2, '前置条件：3 个工具结果里后两条必须带 partOf');
+  assert.equal(shards.length, 2, `前置条件：3 个工具结果里后两条必须带 partOf（实得 ${JSON.stringify(rows.map((r) => ({ round: r.round, seq: r.seq, partOf: r.partOf })))}）`);
   // 0.25.0 的真形状：两片都指向**同一条**（聚合首片 `msg:<round>:1`），不是前一片。
   assert.equal(shards[1].partOf, shards[0].partOf,
     'erix-agent 0.25.0 写侧已修 #415：后一片必须与前一片指向同一个链头。'
@@ -534,7 +552,10 @@ test('#438-B4 DTO：fold-llm 真折叠 ⇒ folded.foldedRoundRange 是整数区�
   // 前置：真折叠的账本形状（引擎写侧，`orchestrator.js:5401`）
   assert.ok(Number.isSafeInteger(foldRow.foldedRoundRange?.from) && Number.isSafeInteger(foldRow.foldedRoundRange?.to),
     `折叠轮的 foldedRoundRange 必须是两个整数（实得 ${JSON.stringify(foldRow.foldedRoundRange)}）`);
-  assert.ok(Array.isArray(foldRow.foldedPayload) && foldRow.foldedPayload.length > 0);
+  // erix-agent 0.43（#1281）起轮记录不再写 `foldedPayload`（派生副本）；本格的真账本来自
+  // `makeStore`（无 folds 通道）⇒ 0.44 回落把 `foldedFacts` 写回轮记录（正文来自 LLM 摘要）。
+  assert.ok(typeof foldRow.foldedFacts?.text === 'string' && foldRow.foldedFacts.text.length > 0,
+    `折叠轮的 foldedFacts.text 必须有料（实得 ${JSON.stringify(foldRow.foldedFacts)}）`);
 
   const transcriptRows = [inputRow(), ...toTranscriptRows(rows)];
   const dto = project(transcriptRows);

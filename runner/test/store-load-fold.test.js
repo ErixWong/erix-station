@@ -25,6 +25,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeStore } from '../lib/store.js';
 import { foldLedgerRecords } from '../lib/transcript-fold.js';
+// 0.42+ 换道（#1270/#1274）：portal 的 `load` 交的是 rounds + messages 的**合并投影**；
+// 本 peer 必须同口径（拿产品同一个件，不在桩里另抄一把尺）。
+import { mergeChannelRows } from '../../portal/src/transcript-channels.js';
 
 const RUNNER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = path.join(RUNNER_DIR, '..');
@@ -205,6 +208,12 @@ test('#351 真 runToolLoop 贯通：崩溃→追问→resume→**再 resume**，
   // 真账本语义的行存储：同 dedupKey 不同正文 ⇒ 抛冲突（= portal 的 409 round_conflict）
   const rows = [];
   const seen = new Map();
+  // erix-agent 0.42+：assistant 正文与 `tool_result` 走 `appendMessage`（transcript_messages），
+  // 不再进 `appendRound` ⇒ 本 peer 必须有这两张表，否则崩溃现场的正文行根本不存在。
+  const messages = [];
+  const messageSeen = new Map();   // `round:seq` → 正文指纹（同 payload 幂等跳过、异 payload 抛冲突）
+  const events = [];
+  const eventSeen = new Set();
   const recoveryRows = [];   // issue #500：恢复行（数组序 = 真库的 append_seq）
   let conflicts = 0;
   const peer = {
@@ -221,7 +230,32 @@ test('#351 真 runToolLoop 贯通：崩溃→追问→resume→**再 resume**，
         seen.set(key, body);
         return { inserted: true };
       }
-      if (method === 'load') return { records: structuredClone(rows) }; // **原始行**，折叠由 adapter 做
+      if (method === 'load') {
+        // **原始行**（未折叠，折叠由 adapter 做），但必须是 rounds + messages 的合并投影：
+        // 只回 rounds 的话 0.42+ 的 assistant 正文行在引擎眼里等于没写过。
+        return { records: mergeChannelRows(structuredClone(rows), structuredClone(messages), KEY) };
+      }
+      if (method === 'appendMessage') {
+        const record = structuredClone(args.record);
+        const pair = `${String(record.round)}:${String(record.seq)}`;
+        const body = JSON.stringify(record.message ?? null);
+        if (messageSeen.has(pair) && messageSeen.get(pair) !== body) {
+          conflicts += 1;
+          throw Object.assign(new Error(`dedup_payload_conflict: ${pair}`), { code: 'dedup_payload_conflict', retryable: false });
+        }
+        const inserted = !messageSeen.has(pair);
+        if (inserted) messages.push(record);
+        messageSeen.set(pair, body);
+        return { inserted };
+      }
+      if (method === 'loadMessages') return { rows: structuredClone(messages) };
+      if (method === 'appendEvent') {
+        const record = structuredClone(args.record);
+        const inserted = !eventSeen.has(record.eventKey);
+        if (inserted) { eventSeen.add(record.eventKey); events.push(record); }
+        return { inserted };
+      }
+      if (method === 'loadEvents') return { rows: structuredClone(events) };
       // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 两条桩已随 issue #640 删（引擎 0.33.0 不再调，
       //   adapter 也没这两个方法了）——本 peer 对未知 method 直接报 `unknown method`，不会静默兑错。
       // issue #500：`makeStore()` 自本单起**带着**恢复行三方法 ⇒ 引擎每趟 fresh start 都会
@@ -262,9 +296,11 @@ test('#351 真 runToolLoop 贯通：崩溃→追问→resume→**再 resume**，
     },
   }).catch(() => {});
 
-  const crashRound = Math.max(...rows.map((r) => r.round ?? 0));
-  assert.ok(rows.some((r) => r.kind === 'message' && r.round === crashRound),
-    '前提自证：崩溃轮的 assistant 正文必须已按「一条消息一落盘」入账（否则现场是假的）');
+  const crashLedger = await store.load(KEY);
+  const crashRound = Math.max(...crashLedger.map((r) => r.round ?? 0));
+  assert.ok(crashLedger.some((r) => r.kind === 'message' && r.round === crashRound),
+    '前提自证：崩溃轮的 assistant 正文必须已按「一条消息一落盘」入账（0.42+ 它在 messages 通道；\n'
+    + `  实得分布：${JSON.stringify(crashLedger.map((r) => ({ round: r.round, kind: r.kind })))}）`);
 
   // 用户再发一条：宿主 appendUserTurn 当场预写 `:input:` 行（排在迟到结果之前 = 真机那个插队形状）
   rows.push({ round: crashRound, dedupKey: `${KEY}:input:m2`, roundKey: `${KEY}:input:m2`,

@@ -18,9 +18,11 @@ test('算术余量：上游默认归档上限 + 非归档部分 + 满预算 mess
   assert.ok(peak < MAX_ROUND_BYTES, `单条记录峰值 ${peak} 必须 < 契约闸 ${MAX_ROUND_BYTES}（余量 ${MAX_ROUND_BYTES - peak} 字节）`);
 });
 
-test('源码级哨兵：两处校验都走同一个常量，且文案报真值不再写死「1MB」', () => {
+test('源码级哨兵：各处体积校验都走同一个常量，且文案报真值不再写死「1MB」', () => {
   const src = readFileSync(new URL('../src/internal.js', import.meta.url), 'utf8');
-  assert.equal(src.match(/if \(bytes > MAX_ROUND_BYTES\)/g).length, 2, 'run 版与 session 版两处校验必须同闸');
+  // 三处同闸：run 版轮通道 / session 版轮通道 / （#1347 切片 A）messages 与 events 两条通道的
+  // 写入 fencing 前置 `assertChannelWriteFencing`——同一个常量、同一个闸，不许给新通道另开一把尺。
+  assert.equal(src.match(/if \(bytes > MAX_ROUND_BYTES\)/g).length, 3, 'run 版、session 版与通道写入三处校验必须同闸');
   assert.ok(!src.includes("'round 请求体超过 1MB 上限'"), '写死「1MB」的文案就是说假话（真值在 `transcript-limits.js`，文案必须插值）');
   assert.match(src.match(/`round 请求体超过 \$\{MAX_ROUND_BYTES\} 字节上限`/g).length === 2 ? 'ok' : '', /ok/);
 });

@@ -1288,6 +1288,29 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 - ~~`api_tokens.kind` / `container_id` / `name` 可空 + 部分唯一索引~~ —— **已落地**（`0074`，见 §1.3）。
 - `git_light_snapshots.facts.repos[].head_sha`（计划中的白名单新增；`idea → project` 本地 HEAD 钉死来源，checklist-gate §3.3）。
 - `users.supervisor_id`、服务账号字段（`users.account_type` = `human` | `service`，创建后不可改；有没有容器仍由 `containers` / `fde_name` 正交表达——application-shelf §3.5）、`application_*` 迁移列（application-shelf §13 切片 2）。
+
+---
+
+### 1.56 `transcript_messages` / `transcript_events` —— events / messages 两条必需通道（issue #1347 切片 A，迁移 `0076`）
+
+> **来源：增量迁移 [`deploy/migrations/0076-transcript-channels.sql`](../../deploy/migrations/0076-transcript-channels.sql) —— 唯一真值。** baseline `docs/data/schema.sql` 已冻结，**不含这两张表**。
+
+erix-agent 0.42–0.44 把 `events` 与 `messages` 两条通道升成 `TranscriptStore` 的**必需**面（阶段 2-d / 3-a）；portal 每条通道各落一张表（通道隔离是结构性的，不靠读侧谓词）。
+
+**`transcript_messages`**（messages 通道；上游 `appendMessage` / `loadMessages`）：
+- `id uuid PK`、`transcript_key text NOT NULL`（session 作用域，= store key / sessionId）、`round int NOT NULL CHECK (round >= 0)`、`seq int NOT NULL CHECK (seq >= 0)`、`role text NOT NULL`（`system` | `user` | `assistant`，写侧守卫）、`origin text NOT NULL`（`host` | `model` | `tool` | `engine` | `judge`，写侧守卫）、`message jsonb NOT NULL`（provider message 对象原样落盘）、`ext_id text`（可空、≤255；第二幂等键）、`ts text`、`append_seq bigint NOT NULL DEFAULT nextval('transcript_rounds_append_seq_seq')`、`created_at timestamptz NOT NULL DEFAULT now()`。
+- 幂等：`UNIQUE (transcript_key, round, seq)`（载荷指纹排除信封 `seq`/`ts`）；第二唯一键是部分唯一索引 `(transcript_key, ext_id) WHERE ext_id IS NOT NULL`。同键同载荷 ⇒ `inserted:false`；异载荷 ⇒ `dedup_payload_conflict`。
+- 读侧：`loadMessages(key)` 只回本表行、按 `append_seq` 升序；`load()` / `loadRawRows()` / `getSessionTranscript` 把它们投影成旧 `kind:"message"` 行（`dedupKey = <key>:msg:<round>:<seq>`、`roundKey = <key>:round:<round>`）再与 `transcript_rounds` 合并（旧账本逐字不变）；events 行绝不进其余通道。
+
+**`transcript_events`**（events 通道；上游 `appendEvent` / `loadEvents`）：
+- `id uuid PK`、`transcript_key text NOT NULL`、`event_key text NOT NULL`（幂等键，`<kind>:<natural key>`）、`kind text NOT NULL`（闭集归引擎、DB 不校验）、`round int`（可空；`CHECK (round IS NULL OR round >= 0)`）、`payload jsonb`、`invocation_id text`、`ts text`、`append_seq bigint NOT NULL DEFAULT nextval('transcript_rounds_append_seq_seq')`、`created_at timestamptz NOT NULL DEFAULT now()`。
+- 幂等：`UNIQUE (transcript_key, event_key)`（载荷指纹排除信封 `ts`/`invocationId`）；同键同载荷 ⇒ `inserted:false`；异载荷 ⇒ `dedup_payload_conflict`。`loadEvents(key)` 只回本表行、按 `append_seq` 升序。
+- **events 行不许删**（对可能续跑的 run）：它是白板、todo、semantic 槽、一次性配额、折叠通道降级等不可重算事实的唯一 durable 归宿。
+
+**`append_seq`**：两张新表共用全局序列 `transcript_rounds_append_seq_seq`（`0016` 为 `transcript_rounds` 创建）⇒ rounds/messages/events 三通道同一个单调序；排序真相一律是 `append_seq`（绝不碰 `created_at`）。
+
+**写入方 / 读取方**：写 = `portal/src/internal.js`（`putSessionMessage` / `putSessionEvent`），由 runner `agentd` 打 `/api/internal/transcript/:key/messages` / `/events`（与轮通道同一套 writer fencing）；进程内 = `portal/src/transcript-store.js`。读 = 引擎（`loadMessages` / `loadEvents` / 合并后的 `load`）与会话展示投影。
+
 ---
 
 ## 2. 状态机

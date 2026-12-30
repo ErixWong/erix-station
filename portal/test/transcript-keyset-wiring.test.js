@@ -31,8 +31,14 @@ function functionBody(src, header, file) {
 test('#338 ①：`getSessionTranscript` 的 SQL 是 (round, append_seq) 真 keyset（零 DDL，吃既有索引）', () => {
   const body = functionBody(readSrc('internal.js'), 'export async function getSessionTranscript(', 'internal.js');
 
-  assert.match(body, /SELECT round, record, append_seq FROM transcript_rounds/,
-    '读 SQL 必须把 append_seq 取出来（游标第二段 + 保序都靠它）');
+  assert.match(body, /SELECT round, record, append_seq FROM \(/,
+    '读 SQL 必须把 append_seq 取出来（游标第二段 + 保序都靠它）——issue #1347 切片 A 后它是 UNION 子查询的外层投影');
+  assert.match(body, /SELECT round, append_seq, record FROM transcript_rounds/,
+    '轮腿必须仍在读 transcript_rounds 并带出 append_seq（合并面的轮半边不能停）');
+  assert.match(body, /FROM transcript_messages/,
+    '#1347 切片 A：messages 通道的行必须在本端点就投影进账本（否则引擎 resume 看不到正文）');
+  assert.equal((body.match(/WHERE transcript_key = \$1 AND \(round, append_seq\) > \(\$2::int, \$3::bigint\)/g) ?? []).length, 2,
+    '两条腿都要吃同一个 keyset 谓词（只给轮腿加 ⇒ messages 行每页从头重读 + 游标丢行）');
   assert.match(body, /WHERE transcript_key = \$1 AND \(round, append_seq\) > \(\$2::int, \$3::bigint\)/,
     '谓词必须是行值比较 `(round, append_seq) > ($2,$3)`——退回 `AND round > $2` 就会丢同 round 的后继行');
   assert.match(body, /ORDER BY round ASC, append_seq ASC/,

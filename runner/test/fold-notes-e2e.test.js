@@ -220,7 +220,12 @@ async function runFoldingScene({
   const sessionId = 'sess-e2e-1';
   const noteTools = await createNotesTools({ scopeRef: sessionId, notesDir });
   const deliveries = [];
+  const foldPayloads = [];
   const sink = createFoldNoteSink({ noteTools, runId: 'run-e2e', onDeliveryError: (e) => deliveries.push(e) });
+  const onFoldSummary = async (payload) => {
+    foldPayloads.push(payload);
+    return sink.onFoldSummary(payload);
+  };
   const provider = recordingProvider({ summarizer, summarizerText });
   const store = createMemoryTranscriptStore();
   const semantic = { calls: 0, returns: [] };
@@ -241,7 +246,7 @@ async function runFoldingScene({
     ...(semanticEnabled ? { semanticStateProvider } : {}),
     // ⚠ **顶层**选项：引擎从 options 解构 `onFoldSummary`，折叠壳（`config.folding.context`）
     // 里只认数据键。塞错一层就是本文件头注释里那条死光纤。
-    onFoldSummary: sink.onFoldSummary,
+    onFoldSummary,
     // 真 `onEvent`（与 worker.js 同一条通道）：M3.2/M3.3 的判据吃的是引擎真发的形状。
     onEvent: (event) => { events.push(event); },
     // 引擎的错账户（与 worker.js:1371 同一条钩子）：历史装不下时「响不响」只看这里。
@@ -274,7 +279,7 @@ async function runFoldingScene({
   const records = await store.load(sessionId);
   const compactionEvents = events.filter((e) => e?.type === 'compaction');
   return {
-    result, requestsText, notesFiles, deliveries, sink, notesDir, records, sessionId, semantic,
+    result, requestsText, notesFiles, deliveries, sink, notesDir, records, sessionId, semantic, foldPayloads,
     events, compactionEvents, provider, observerErrors,
   };
 }
@@ -453,20 +458,23 @@ test('E5 不接 semanticStateProvider 时注仍在盘上、但进不了模型输
 });
 
 // ── E6 折叠事实同时进轮记录（引擎 #470-B/#470-D 两路都得在），且 origin 是 semantic ──
-test('E6 轮记录里的 foldedFacts：text 有料，且 origin 从 mechanical 变成 semantic（llm 形态）', async () => {
-  const { records } = await runFoldingScene();
+test('E6 轮记录里的 foldedFacts：text 有料（LLM 摘要），且 onFoldSummary 载荷 origin=semantic / strategy=fold-llm', async () => {
+  const { records, foldPayloads } = await runFoldingScene();
   const withFacts = records.filter((r) => r?.foldedFacts?.text);
   assert.ok(withFacts.length >= 1,
     '轮记录里没有任何 foldedFacts ⇒ 账本又变回"折了但说不出折了什么"（#470-B 的回退）');
   const facts = withFacts[0].foldedFacts;
-  // `resolveFactsOrigin`：`source: "llm"` ⇒ `semantic`（`ORIGIN_BY_SOURCE`，0.29.0
-  // `src/compact/fold-summary-journal.js`）。**不是**字面量 "llm"——本片要钉的是"不再是 mechanical"。
-  assert.equal(facts.origin, 'semantic',
-    `foldedFacts.origin 应为 semantic（实得 ${JSON.stringify(facts.origin)}）⇒ `
-    + '说明折叠仍走 mechanical（fold-statistical）那条路，本片的三处「死代码」也就没变活');
   assert.match(facts.text, /【LLM 摘要】/,
     '事实正文必须来自 LLM 摘要（降级时才会变成机械替代物）');
-  assert.equal(facts.strategy, 'fold-llm');
+  // erix-agent 0.44（#1284/#1289）：内置 memory store 接了 folds 通道 ⇒ 新账本不再把
+  // origin/strategy 写到轮记录的 foldedFacts 上（`load()` 只重挂 {text,title?,from,to,rounds,bytes,foldId,seq}）；
+  // origin/strategy 只在折叠定稿时的 `onFoldSummary` 载荷里。判据因此改钉载荷（语义不变：
+  // LLM 摘要 ⇒ origin=semantic，策略=fold-llm，不再是 mechanical）。
+  const payload = foldPayloads.find((p) => typeof p?.text === 'string' && p.text.includes('【LLM 摘要】'));
+  assert.ok(payload, `onFoldSummary 没收到 LLM 摘要载荷（实得 ${JSON.stringify(foldPayloads.map((p) => p?.source))}）`);
+  assert.equal(payload.origin, 'semantic',
+    `onFoldSummary 载荷 origin 应为 semantic（实得 ${JSON.stringify(payload.origin)}）⇒ 说明折叠仍走 mechanical 那条路`);
+  assert.equal(payload.strategy, 'fold-llm');
 });
 
 // ── E7（M3.2 runner 半边）：真 compaction 事件里的策略名与摘要诊断面 ─────────────────

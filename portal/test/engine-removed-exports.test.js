@@ -12,7 +12,7 @@
 //      「写进注释里提醒自己」是文档，不是依赖——本文件自己的注释里就写着 `createAnthropicProvider`。
 //      ⚠ **上游删了也不许撤这一条**：将来上游把某个名字加回来时，Z1 是第一道（也是唯一一道）防线。
 //   ② **导出面硬判据**（0.31.0 起）：这 16 个名字在 `.` 与 `./tools` 两个入口上**必须一个都不在**。
-//      快照常量 `SURFACE_SNAPSHOT_0_40_1` 两个入口都是 `[]`（0.31.0 实测，0.32.0 / 0.33.0 / 0.34.0 / 0.35.0 / 0.36.0 / 0.38.0 / 0.38.1 / 0.38.2 / 0.38.3 / 0.38.4 / 0.39.0 / 0.39.1 / 0.39.2 / 0.40.0 / 0.40.1 各重量一次，**十六次都是两个 `[]`**），
+//      快照常量 `SURFACE_SNAPSHOT_0_44_0` 两个入口都是 `[]`（0.31.0 实测，0.32.0 / 0.33.0 / 0.34.0 / 0.35.0 / 0.36.0 / 0.38.0 / 0.38.1 / 0.38.2 / 0.38.3 / 0.38.4 / 0.39.0 / 0.39.1 / 0.39.2 / 0.40.0 / 0.40.1 / 0.44.0 各重量一次，**十七次都是两个 `[]`**），
 //      现算结果与它逐名相等；
 //      `ENGINE_VERSION_MEASURED` 给快照盖版本章，升 pin 时强制重新量一遍。
 //
@@ -273,7 +273,28 @@
 //       `…('erix-agent/tools')` = **61** 两口径**逐数相同**；
 //     · **16 个已删名字逐条重新决定（0.40.1 现算）**：97 个与 61 个导出名里**没有一个**在 16 名单上
 //       （两口径两入口的在场集合都是 `[]`）⇒ 十六行全部**继续钉不在场** ⇒ Z1 结论不变。
-//   故 `SURFACE_SNAPSHOT_0_40_1` 仍 = 两个 `[]`（**第十六次同形**）；常量名按命名口径改成本次依据的版本号。
+//   故 `SURFACE_SNAPSHOT_0_44_0` 仍 = 两个 `[]`（**第十六次同形**）；常量名按命名口径改成本次依据的版本号。
+//   ⇒ **只追版本号 + 重新量一遍，不放宽/不删除任何断言**（§8.27 / §8.65 先例）。
+//
+// **0.44.0 重量（工单 261231-01 / issue #1347 切片 A；重量日期 2026-12-31，依据版本 erix-agent 0.44.0）**
+//   0.40.1 → 0.44.0 跳了四个 minor（0.42 删 `tool-executed` 恢复行 + 正文换道、0.43 停写
+//   `textPreview`/`l0facts`/`foldedPayload`、0.44 删机械折），`src/` 整目录对 0.40.1 发布包
+//   （`npm pack erix-agent@0.40.1`，tarball `shasum` = `b2afe6f339401e9e33e1d0377866e79eea427f3b`）
+//   `diff -rq` = **71 处 differ**（新增/删除计数未逐条分类：本张单只关心导出面上的在场集合）。
+//   本 worktree 在**装着的 0.44.0** 上以同一个 `exportedNames()` 现量，并与真运行时 import 互证：
+//     · `.`（包根）**97 → 108**（增 13：`INPUT_PENDING_EVENT_KIND` / `appendUserInputPending` /
+//       `collectMaterializedExtIds` / `collectUnmaterializedPending` / `decodeInputPendingEvent` /
+//       `encodeInputPendingEvent` / `inputPendingEventKey` / `isInputPendingEvent` /
+//       `materializeMessageChannelRow` / `materializePendingInputs` / `mergeMessageChannelRows` /
+//       `planPendingMaterialization` / `projectPendingInputs`，都是 store v2 messages 通道那一族；
+//       **删 2**：`buildFoldNavigationRecord` / `mergeFoldNavigationRecords`（机械折随 0.44 退场），
+//       本站 `portal/src` + `runner/lib` + `runner/agentd.js` + `portal/frontend/src` grep **零引用** ⇒ 本站不断）；
+//     · `./tools` **61 → 61**（零增零删）；
+//     · 两口径逐数相同：源码解析 **108 / 61** == `Object.keys(await import('erix-agent'))` **108** /
+//       `…('erix-agent/tools')` **61** ⇒ 解析姿势没坏；
+//     · **16 个已删名字逐条重新决定（0.44.0 现算）**：108 与 61 个导出名里**没有一个**在 16 名单上
+//       （两口径两入口的在场集合都是 `[]`）⇒ 十六行全部**继续钉不在场** ⇒ Z1 结论不变。
+//   故 `SURFACE_SNAPSHOT_0_44_0` 仍 = 两个 `[]`（**第十七次同形**）；常量名按命名口径改成本次依据的版本号。
 //   ⇒ **只追版本号 + 重新量一遍，不放宽/不删除任何断言**（§8.27 / §8.65 先例）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -375,10 +396,14 @@ const ZERO_CONSUMER_EXPORTS = [
 // `./tools` 入口加一个导出 `recordChildTerminal`（60 → 61），`.` 入口 97 → 97（`src/index.js` 对 0.40.0
 // 发布包 `diff -q` rc=0），`src/` 整目录 diff = 8 differ + 0 新增 + 0 删除（`tools/delegation/{capacity,roster,tool}.{js,d.ts}`、
 // `tools/index.{js,d.ts}`），16 个零消费者名两口径仍全部不在场 ⇒ 快照仍两个空数组（第十六次同形）。
-const ENGINE_VERSION_MEASURED = '0.40.1';
+// 工单 261231-01 / issue #1347 切片 A：0.44.0 重量（2026-12-31）—— 0.42–0.44 是「messages 换道 +
+// 删机械折」那一串：`.` 入口 97 → 108（增 13 个 pending/messages 通道名，删 2 个 fold-navigation 名，
+// 本站零引用），`./tools` 61 → 61（零增零删）；源码解析与真运行时 import 两口径同数（108 / 61），
+// 16 个零消费者名两口径仍全部不在场 ⇒ 快照仍两个空数组（第十七次同形）。见文件头 0.44.0 重量那节。
+const ENGINE_VERSION_MEASURED = '0.44.0';
 
 /**
- * **0.40.1 实测快照**：这 16 个名字里，哪些真的出现在导出面上（按入口分组）。
+ * **0.44.0 实测快照**：这 16 个名字里，哪些真的出现在导出面上（按入口分组）。
  * 0.31.0 起**两个入口都是空数组**（删除真落地），0.32.0（#499）、0.33.0（#530）、0.34.0（#895）与
  * 0.35.0（工单 261204-05）、0.36.0（261204-07）各在本 worktree 重新量过，**六次都是两个空数组**。
  * 0.38.0 重量（日期 2026-12-14，工单 feat-261214-16）：`.` **97** / `./tools` **60** 个导出名里
@@ -430,7 +455,7 @@ const ENGINE_VERSION_MEASURED = '0.40.1';
  * **上游把名字加回来了**，那时本站在这些名字上的「零消费者」结论要重新评估（Z1 是闸门）。
  * 改这一格 = 重新评估，不是「修测试」（常量名里的版本号 = 重量依据的版本，下次升 pin 重量时同步改名）。
  */
-const SURFACE_SNAPSHOT_0_40_1 = {
+const SURFACE_SNAPSHOT_0_44_0 = {
   '.': [],
   './tools': [],
 };
@@ -598,7 +623,7 @@ test('Z1 这 16 个零消费者导出：本站源码里一个都不 import / 不
 test('Z2 导出面快照盖的是**当前装着的**引擎版本（升 pin 后必须重新量一遍）', () => {
   assert.equal(engineVersion, ENGINE_VERSION_MEASURED,
     `引擎已从 ${ENGINE_VERSION_MEASURED} 升到 ${engineVersion}：`
-    + '`SURFACE_SNAPSHOT_0_40_1` 与 `ENGINE_VERSION_MEASURED` 必须在新版本上**重新量**，'
+    + '`SURFACE_SNAPSHOT_0_44_0` 与 `ENGINE_VERSION_MEASURED` 必须在新版本上**重新量**，'
     + '并重新决定这 16 个名字是「仍然已删（继续钉不在场）」还是「被加回来了（重评 Z1）」。');
 });
 
@@ -614,10 +639,10 @@ test('Z3 这 16 个名字必须**一个都不在**导出面上（0.31.0 起是�
       .filter((item) => item.entries.includes(entry))
       .map((item) => item.name);
     const measured = names.filter((name) => surface[entry].has(name)).sort();
-    assert.deepEqual(measured, SURFACE_SNAPSHOT_0_40_1[entry],
-      `${entry} 入口上这 16 个名字的**在场情况**与 0.40.1 实测快照（应为空）不一致：\n`
+    assert.deepEqual(measured, SURFACE_SNAPSHOT_0_44_0[entry],
+      `${entry} 入口上这 16 个名字的**在场情况**与 0.44.0 实测快照（应为空）不一致：\n`
       + `  现算 = ${JSON.stringify(measured)}\n`
-      + `  快照 = ${JSON.stringify(SURFACE_SNAPSHOT_0_40_1[entry])}\n`
+      + `  快照 = ${JSON.stringify(SURFACE_SNAPSHOT_0_44_0[entry])}\n`
       + '上游把名字加回来了 ⇒ 本站在这些名字上的「零消费者」结论要重新评估（Z1 是闸门）：\n'
       + '要么把新用途登记进 AGENTS.md 并重开一张工单，要么把调用点改掉；\n'
       + '⚠ 不许为了让它变绿把 Z3 改回去/删掉——它是「这 16 个名字不许出现在导出面」的唯一可执行断言。');
@@ -642,7 +667,7 @@ test('Z4 名单自身自洽：16 个名字、无重复、入口只有 `.` / `./t
   assert.deepEqual(twoEntry.map((item) => item.name), ['NOTE_VALUE_MAX_CHARS'],
     '两入口名字有且只有 NOTE_VALUE_MAX_CHARS 一个');
   assert.deepEqual(twoEntry[0].entries, ['.', './tools']);
-  assert.deepEqual(Object.keys(SURFACE_SNAPSHOT_0_40_1).sort(), ['.', './tools']);
-  assert.deepEqual(SURFACE_SNAPSHOT_0_40_1['.'], []);
-  assert.deepEqual(SURFACE_SNAPSHOT_0_40_1['./tools'], []);
+  assert.deepEqual(Object.keys(SURFACE_SNAPSHOT_0_44_0).sort(), ['.', './tools']);
+  assert.deepEqual(SURFACE_SNAPSHOT_0_44_0['.'], []);
+  assert.deepEqual(SURFACE_SNAPSHOT_0_44_0['./tools'], []);
 });

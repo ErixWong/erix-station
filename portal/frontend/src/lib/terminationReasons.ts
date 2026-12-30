@@ -336,8 +336,21 @@
 //        **脱离式后台子 + 跨进程终态上报**（上游 #1227 / PR #1228：`recordChildTerminal` 新导出、
 //        `detachedBackground` / `isRunAlive` / `cancelChild` 三个可选端口），不在 reason 值域 / 可重试码面上。
 //     ⇒ 本族零变化，同样**只追版本号、不放宽任何断言**。
+//
+// 工单 261231-01 / issue #1347 切片 A：0.44.0 重量（2026-12-31，对 0.40.1 发布包现重跑防漂移测试）：
+//   ① `src/loop/termination.js`：只有 `finish()` 里「把终态写进状态槽」那一句随快照通道退场
+//      （上游 #1261），reason 字面值两侧 `grep -oE … | sort -u` **逐字相同**（九值）；
+//   ② `src/loop/orchestrator.js` 的 typedef 从九值变**十一值**：新增 `run_id_not_fresh` /
+//      `run_id_occupancy_unknown`（上游 #1263 run-start-guard：runId 不新鲜 / 占用读不准），
+//      `persistence_failed` 定值三元、`const reason = signal?.aborted`、`operation: persistenceFailure.operation`
+//      三句均仍在 ⇒ 本族**值域有新增**（已在防漂移测试里按名字钉住，未静默放宽）；
+//      本站值域**本片不收录这两个**：接进来要同时动双语标签表 `RUN_END_LABEL_REASONS` + i18n 两份文案 +
+//      `docs/data/model.md` §1.7 与 `docs/api/portal.md` §4.1/§5.3 共 6 处 DRIFT 枚举 + `runner/lib/termination.js`
+//      镜像 ⇒ 另开一张单（未接期间 UI 文案回落 reason 原文，不崩）。
+//   ③ `diff -rq <0.40.1>/src/providers <装着的 0.44.0>/src/providers` **无输出**（逐字节相同）
+//      ⇒ `RETRYABLE_CODES` 仍四码 `timeout` / `rate_limited` / `server` / `disconnect`。
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.40.1';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.44.0';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。

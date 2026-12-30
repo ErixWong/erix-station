@@ -26,6 +26,9 @@ import assert from 'node:assert/strict';
 
 import { makeStore } from '../lib/store.js';
 import { handleStoreRequest, InternalError } from '../agentd.js';
+// 0.42+ 换道（#1270/#1274）：portal 的 `GET /transcript/:key` 交的是**两张表的合并投影**，
+// 本桩的 `load` 必须同口径（口径用产品同一个件，不在桩里另抄一把尺）。
+import { mergeChannelRows } from '../../portal/src/transcript-channels.js';
 
 const KEY = 'sess-500-adapter';
 
@@ -178,6 +181,10 @@ test('#500 ③ 写/清两格只在「完全没有应答」时 fail-closed，缺�
 /** 真引擎 + 真 adapter + 真 agentd 路由；只有 HTTP 那一格是桩（模拟 portal 端点语义）。 */
 function fullWire() {
   const ledger = [];          // transcript_rounds 的 session 半边（引擎轮记录）
+  const messages = [];        // transcript_messages 的 session 半边（0.42+ 引擎正文走这一道）
+  const messagesSeen = new Map();   // `round:seq` → payload 指纹（幂等判据同形：同 payload 跳过、异 payload 冲突）
+  const events = [];          // transcript_events
+  const eventsSeen = new Set();
   const seen = new Map();
   const recoveryRows = [];    // transcript_recovery_rows（数组序 = append_seq）
   const httpCalls = [];
@@ -196,7 +203,36 @@ function fullWire() {
         seen.set(dedup, body);
         return { data: { inserted: true } };
       }
-      if (method === 'load') return { data: { records: structuredClone(ledger) } };
+      // 真 portal 这一格返的是 rounds + messages 的**合并投影**（宿主侧 `readLedgerRows`）：
+      // 桩只回 rounds 的话，引擎在 resume 时看不见 0.42+ 走 messages 通道的 assistant 行，
+      // 「挂起的 tool_use」当场变成了「从未发生」⇒ 下面的文案判据就无从谈起。
+      if (method === 'load') {
+        return { data: { records: mergeChannelRows(structuredClone(ledger), structuredClone(messages), KEY) } };
+      }
+      // ── erix-agent 0.42–0.44 必需通道（#1270/#1274）：引擎 resume 时会真的调
+      // `loadMessages` / `loadEvents`（`runner/lib/store.js` 对两者有「不是数组 ⇒ 抛」的形状闸，
+      // 所以桩必须给**数组**而不是默认的空 `{}`）；这里按「收到的行就存、没收到就是空表」如实答，
+      // 不替产品兜底。
+      if (method === 'appendMessage') {
+        const record = structuredClone(args.record);
+        const pair = `${String(record.round)}:${String(record.seq)}`;
+        const body = JSON.stringify(record.message ?? null);
+        if (messagesSeen.has(pair) && messagesSeen.get(pair) !== body) {
+          throw new InternalError(409, 'dedup_payload_conflict', `message channel conflict: ${pair}`, false);
+        }
+        const inserted = !messagesSeen.has(pair);
+        if (inserted) messages.push(record);
+        messagesSeen.set(pair, body);
+        return { data: { inserted } };
+      }
+      if (method === 'loadMessages') return { data: { rows: structuredClone(messages) } };
+      if (method === 'appendEvent') {
+        const record = structuredClone(args.record);
+        const inserted = !eventsSeen.has(record.eventKey);
+        if (inserted) { eventsSeen.add(record.eventKey); events.push(record); }
+        return { data: { inserted } };
+      }
+      if (method === 'loadEvents') return { data: { rows: structuredClone(events) } };
       if (method === 'markRunState' || method === 'saveRunState') return { data: {} };
       if (method === 'loadRunState') return { data: null };
       if (method === 'appendRecoveryRow') {
@@ -213,7 +249,7 @@ function fullWire() {
       return { data: {} };
     } },
   );
-  return { store: makeStore(KEY, { request, runId: 'run-500' }), ledger, recoveryRows, httpCalls };
+  return { store: makeStore(KEY, { request, runId: 'run-500' }), ledger, messages, events, recoveryRows, httpCalls };
 }
 
 /** 把「挂起的 shell」推到 resume：返回送给模型的那条 tool_result。 */
@@ -271,18 +307,23 @@ test('#500 ④ 真机文案（无执行证据）：引擎明说「没有证据�
   NO_EVIDENCE_TEXT = text;
 });
 
-test('#500 ④ 真机文案（有执行证据）：账本里躺着 tool-executed ⇒ 文案说「执行过了，结果没落盘」', async () => {
+test('#500 ④ 真机文案（有兜底证据）：unledgered 行带着结果 ⇒ resume 把那份没落盘的正文原样交回模型', async () => {
   const { runToolLoop } = await import('erix-agent');
   const { createShellTools } = await import('../lib/shell-tools.js');
   const shell = createShellTools({ worktreeRoot: process.cwd() }).schemas[0];
   const { store, recoveryRows, ledger } = fullWire();
 
-  // 同一种挂起形状，但账本里**有**该调用的 `tool-executed` 行（= 执行器返回过、结果行没写成）。
-  // 直接用引擎的 builder 造那一行（本站不自己拼 dedupKey）。
+  // 同一种挂起形状，但账本里**有**该调用的 `tool-result-unledgered` 行（= 执行器返回过、结果行没写成，
+  // 但引擎把结果正文抢进了兜底行）。直接用引擎的 builder 造那一行（本站不自己拼 dedupKey）。
   const { buildUnledgeredToolResultRecoveryRow } = await import(
     new URL('../../node_modules/erix-agent/src/store/recovery-rows.js', import.meta.url)
   );
-  await store.appendRecoveryRow(KEY, buildUnledgeredToolResultRecoveryRow({ runId: KEY, round: 1, toolUseId: 'call-crash' }));
+  await store.appendRecoveryRow(KEY, buildUnledgeredToolResultRecoveryRow({
+    runId: KEY, round: 1, toolUseId: 'call-crash',
+    // 0.44 的读侧守卫（`readUnledgeredToolResultRecoveryRows`）要求 `toolResult.type === 'tool_result'`
+    // 且 `tool_use_id` 与 `toolUseId` 同人，否则整本账抛 `malformed on field "toolResult"`。
+    toolResult: { type: 'tool_result', tool_use_id: 'call-crash', content: 'ran but the row never landed' },
+  }));
   await store.appendRound(KEY, {
     round: 1, dedupKey: `${KEY}:msg:1:0`, kind: 'message', seq: 0,
     messages: [{ role: 'assistant', content: [{ type: 'text', text: '我去跑个长命令' }, { type: 'tool_use', id: 'call-crash', name: 'shell', input: { command: 'sleep 240' } }] }],
@@ -293,14 +334,25 @@ test('#500 ④ 真机文案（有执行证据）：账本里躺着 tool-executed
   const { toolResult } = await resumeAndReadToolResult({ store, tools: [shell], toolCallId: 'call-crash' });
   const text = typeof toolResult.content === 'string' ? toolResult.content
     : (toolResult.content ?? []).map((b) => b?.text ?? '').join('');
-  assert.match(text, /the call was made, but its tool_result was never persisted/,
-    `账本里有 tool-executed ⇒ 文案必须是「执行过了但结果没落盘」这一种含义，实得：${text.slice(0, 200)}`);
-  assert.equal(toolResult.is_error, true);
+  // 0.44 口径（#1272/#1273 后本格的**真行为**，2026-12-31 本 worktree 现跑量得）：
+  //   · 0.40.1 这一格给的是 `tool-executed`（只有身份、没有正文）⇒ 引擎只能说那句
+  //     「the call was made, but its tool_result was never persisted」并且 `is_error: true`；
+  //   · 0.42 删了 `tool-executed`，继任证据是 `tool-result-unledgered` 行**自带结果正文** ⇒
+  //     引擎直接把那份「没落盘的结果」当**真结果**交回模型，不再补错误桩。
+  // 本单要钉的那一格一字未改：**证据必须进判定**（没进判定 = 通道是假接线）。
+  assert.ok(toolResult, '有兜底行 ⇒ resume 必须把那条结果补回模型（悬空 tool_use 会让下一趟请求 400）');
+  assert.equal(text, 'ran but the row never landed',
+    `兜底行里的正文必须逐字回到模型手里（没回来 = 通道读回来了但没人用），实得：${text.slice(0, 200)}`);
+  assert.notEqual(toolResult.is_error, true,
+    '0.44：带着正文的兜底行被当成真结果交回（不再是错误桩）。变了 ⇒ 重评本单对「证据进判定」的口径');
   // ★ #500 的牙（本文件真正要钉的那一格）：同一份挂起现场，唯一差别就是账本里多了一条
-  // `tool-executed` ⇒ 文案必须**换**。不换 = 恢复行读回来没进判定 = 通道是假接线
+  // 带正文的兜底行 ⇒ 文案必须**换**。不换 = 恢复行读回来没进判定 = 通道是假接线
   //（「方法在而什么都不存」的镜像形状：方法在、行也在，但读侧没人用它）。
   assert.ok(NO_EVIDENCE_TEXT && text !== NO_EVIDENCE_TEXT,
     '有证据与无证据两条文案逐字相同 ⇒ 恢复行根本没参与判定（本单接线是假的）');
   assert.doesNotMatch(text, /holds no evidence either way/,
     '有正向证据时不许仍说「没有证据」——那等于把唯一的执行证据又丢了一次');
+  // 反向哨兵：上游若回到「有证据也只说 unpersisted、不交回正文」，这两句就会又用得上。
+  assert.doesNotMatch(text, /was never persisted/,
+    '0.44 不再在有正文的兜底行上用「结果没落盘」桩文案；又用上了 ⇒ 重评本格与上面那条 is_error');
 });

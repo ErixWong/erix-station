@@ -11,10 +11,13 @@
 //      这条是「新建表而不是给 `transcript_rounds` 加 `kind` 列」的全部理由，必须有断言指着它。
 //
 // 另有一条**防漂移**判据（不在四条里，但它是这个文件存在的一半理由）：本站写侧的 `tool-executed`
-// 形状闸与**上游真件** `erix-agent/src/store/recovery-rows.js#toolExecutedRecoveryRowShapeProblem`
-// 逐格对拍。上游那个文件不在包 `exports` 面里（只有 `.` / `./tools` / `./contract-tests`），
-// 所以按**文件路径**深路径 import —— 与 `portal/test/transcript-payload.test.js` ↔
+// 形状闸与上游恢复行件逐格对拍。上游那个文件不在包 `exports` 面里（只有 `.` / `./tools` /
+// `./contract-tests`），所以按**文件路径**深路径 import —— 与 `portal/test/transcript-payload.test.js` ↔
 // 上游 `transcript-dedup.js` 完全同一手法：上游改形状 ⇒ 本文件红，而不是两把尺各自漂移。
+// ⚠ 0.42–0.44 换了口径（切片 A 重写的三格）：上游 `toolExecutedRecoveryRowShapeProblem` 与
+// `tool-executed` / `partial-text` 两个事件已随 #1272 / partialPersistence 退场删除，现存守卫搬到
+// 读侧 `readUnledgeredToolResultRecoveryRows`（逐字段抛）。于是两把尺各管一段：`tool-result-unledgered`
+// 的畸形行本站透传、由引擎报；历史 `tool-executed` 的畸形行只剩本站写侧这一把尺。
 //
 // 两支形态：
 //   · 主用例跑在**内存 fake**上（不碰 PG，`npm test` 里恒跑）：fake 的规矩与
@@ -341,55 +344,119 @@ try {
     + ' —— 上游可能挪动/改名了 src/store/recovery-rows.js，请重新核对本站写侧闸是否还该存在');
 }
 
-test('#500 对拍：上游三个 builder 造出来的行，本站写侧一律收（本站不是第二把尺）', async () => {
+test('#500 对拍：上游 builder 造出来的行本站一律收（0.42–0.44 后只剩 unledgered 一支）', async () => {
+  // 0.40.1 这里有三支 builder（`tool-executed` / `tool-result-unledgered` / `partial-text`）；
+  // 0.42 上游删了 `tool-executed` 恢复行（#1272 等价性证明：执行证据 = 消息账本的 `tool_result`
+  // 行 ∪ 本事件的兜底行，旧事件恒是它的子集），0.43/0.44 随 partialPersistence 退场又删了
+  // `partial-text` ⇒ **现存 builder 只剩 `buildUnledgeredToolResultRecoveryRow`**。
+  // 反向哨兵：那两支的 builder 与事件名必须真的不在（上游哪天加回来 ⇒ 这里红，而不是本站
+  // 写侧/读侧口径漂了还没人知道）。
+  assert.equal(typeof upstream.buildUnledgeredToolResultRecoveryRow, 'function');
+  assert.equal(upstream.buildToolExecutedRecoveryRow, undefined,
+    '上游把 `tool-executed` 的 builder 加回来了：重开 issue 重评本站写侧那把形状闸');
+  assert.equal(upstream.buildPartialTextRecoveryRow, undefined, '同上：`partial-text`');
+  assert.deepEqual([...upstream.RECOVERY_EVENTS], [upstream.RECOVERY_EVENT_TOOL_RESULT_UNLEDGERED],
+    '上游认识的事件集不再是单支：重开 issue 重评恢复行面');
+
   const built = [
-    upstream.buildUnledgeredToolResultRecoveryRow({ runId: KEY, round: 3, toolUseId: 'call-7f' }),
     upstream.buildUnledgeredToolResultRecoveryRow({
       runId: KEY, round: 3, toolUseId: 'call-7f',
       toolResult: { type: 'tool_result', tool_use_id: 'call-7f', content: 'ok' },
     }),
-    upstream.buildPartialTextRecoveryRow({ runId: KEY, round: 4, text: '跑到一半的正文' }),
+    upstream.buildUnledgeredToolResultRecoveryRow({
+      runId: KEY, round: 4, toolUseId: 'call-8a',
+      toolResult: { type: 'tool_result', tool_use_id: 'call-8a', content: 'later' },
+    }),
   ];
   const client = fakeRecoveryClient();
   for (const row of built) {
     assert.equal(await store(client).appendRecoveryRow(KEY, row), true,
       `上游 builder 的产物必须收（${row.recoveryEvent}）`);
   }
+  // 历史形状（`tool-executed`）仍收：库里旧行与旧引擎还在写，本站不因上游删了事件就拒收历史证据。
+  assert.equal(await store(client).appendRecoveryRow(KEY, executedRow(KEY)), true,
+    '历史 `tool-executed` 行必须仍收（旧账本里的执行证据不能丢）');
   // 引擎读侧也认这批行（本站存的形状 = 引擎读得回的形状）。
   const rows = await store(client).listRecoveryRows(KEY);
-  assert.deepEqual([...upstream.readToolResultToolUseIds(rows)], ['call-7f']);
-  assert.deepEqual(upstream.readPartialTextRecoveryRounds(rows), [4]);
+  assert.deepEqual(upstream.readUnledgeredToolResultRecoveryRows(rows), built.map((r) => ({
+    round: r.round, toolUseId: r.toolUseId, toolResult: r.toolResult,
+  })), '读回的兜底行必须与上游 builder 的产物逐项同形');
+  // 上游对不认识的 `tool-executed` 行**忽略不抛**（#1272：它不再是证据来源，但也不许拉崩读侧）。
+  assert.doesNotThrow(() => upstream.readUnledgeredToolResultRecoveryRows(rows),
+    '库里残留的 tool-executed 行不许把引擎读侧拉崩');
+  assert.equal(upstream.readUnledgeredToolResultRecoveryRows(rows).length, built.length,
+    '它也不能被当成兜底结果计进来（只有 unledgered 那两支算）');
 });
 
-test('#500 对拍：上游读侧守卫会抛的行，本站写侧也拒（两道闸同一把尺，不各说各话）', async () => {
-  const malformed = [
+test('#500 对拍：上游读侧守卫会抛的行，本站写侧要么同向拒收、要么原样交出去（两道闸不各说各话）', async () => {
+  // 0.44 的两把尺各管一段（与 0.40.1 不同，但**两边都不静默**）：
+  //   · `tool-result-unledgered`：守卫在**上游读侧**（`readUnledgeredToolResultRecoveryRows` 逐字段抛）
+  //     ⇒ 本站写侧不越权（原样透传），畸形行到引擎手里当场报（见下面「红线」那一格）；
+  //   · `tool-executed`（历史事件，上游已不再产出也不再读）：守卫只剩**本站写侧**那一份
+  //     （`transcript-store.js#recoveryRowShapeProblem`，0.40.1 上游同名件的本仓副本）⇒ 畸形的历史行
+  //     在入库前就被拒，不会拖到读侧才发现（而那时上游已不会再报错）。
+  const malformedUnledgered = [
+    { label: '缺 notYetLedgered', row: { ...unledgeredRow(KEY), notYetLedgered: undefined }, field: 'notYetLedgered' },
+    { label: '缺 toolUseId', row: { ...unledgeredRow(KEY), toolUseId: undefined }, field: 'toolUseId' },
+    { label: 'toolResult 与 toolUseId 不同人', row: { ...unledgeredRow(KEY), toolResult: { type: 'tool_result', tool_use_id: 'other', content: 'ok' } }, field: 'toolResult.tool_use_id' },
+  ];
+  for (const { label, row, field } of malformedUnledgered) {
+    // 上游：读侧逐字段抛（不是静默跳过 —— 那是本切片要防的那个错）。
+    assert.throws(
+      () => upstream.readUnledgeredToolResultRecoveryRows([row]),
+      new RegExp(`malformed on field "${field}"`),
+      `${label}：上游读侧守卫必须抛（本站若静默收下就和引擎各说各话）`,
+    );
+    // 本站：写侧不越权 ⇒ 原样收下来，把判定的权力留给引擎（不在这里改成第二把尺）。
+    const c = fakeRecoveryClient();
+    assert.equal(await store(c).appendRecoveryRow(KEY, row), true,
+      `${label}：本站写侧不该抢上游的闸（透传 + 引擎报错才是 0.44 口径）`);
+  }
+  // 历史 `tool-executed` 那一支：上游忽略不抛，本站写侧仍拒。
+  const malformedExecuted = [
     { label: '缺 toolUseId', row: { ...executedRow(KEY), toolUseId: undefined } },
     { label: 'round 是 NaN', row: { ...executedRow(KEY), round: NaN } },
     { label: '缺 dedupKey', row: { ...executedRow(KEY), dedupKey: undefined } },
   ];
-  for (const { label, row } of malformed) {
-    // 上游：读侧抛（不是静默跳过 —— 那是本切片要防的那个错）。
-    assert.throws(
-      () => upstream.readToolResultToolUseIds([row]),
-      /malformed on field/,
-      `${label}：上游读侧守卫必须抛（本站若静默收下就和引擎各说各话）`,
-    );
-    // 本站：写侧同向拒收。
+  for (const { label, row } of malformedExecuted) {
+    assert.doesNotThrow(() => upstream.readUnledgeredToolResultRecoveryRows([row]),
+      `${label}：上游已不再读 tool-executed（不抛也不计）`);
     await assert.rejects(() => store(fakeRecoveryClient()).appendRecoveryRow(KEY, row), /recovery row rejected/, label);
+  }
+  // 第三类：**列级**畸形（主键列 / 轮号）——两把尺同向，本站先拦（不进库）。
+  // 不是「第二把尺」：这一档本站不校事件语义，只校「这行能不能进这张表」（列与主键），
+  // `round: NaN` 进 jsonb 会变 null，拖到读侧就说不清是谁的错。
+  const malformedColumns = [
+    { label: 'unledgered 行缺 dedupKey', row: { ...unledgeredRow(KEY), dedupKey: undefined }, field: 'dedupKey' },
+    { label: 'unledgered 行 round 是 NaN', row: { ...unledgeredRow(KEY), round: NaN }, field: 'round' },
+  ];
+  for (const { label, row, field } of malformedColumns) {
+    assert.throws(() => upstream.readUnledgeredToolResultRecoveryRows([row]),
+      new RegExp(`malformed on field "${field}"`), `${label}：上游读侧仍抱这一格`);
+    await assert.rejects(() => store(fakeRecoveryClient()).appendRecoveryRow(KEY, row),
+      /recovery row rejected/, `${label}：本站列级闸先拦`);
   }
 });
 
 test('#500 红线：本站读面把畸形行原样交出去，由引擎抛 recovery_rows_unreadable（本站不静默跳过）', async () => {
-  // 手工种一条**没有 toolUseId** 的 tool-executed 行（真库里可能来自手修/半截修复/截断）。
+  // 手工种一条**没有 toolUseId** 的 unledgered 兑底行（真库里可能来自手修/半截修复/截断）。
+  // ⚠ 0.40.1 这一格种的是 `tool-executed` 行（当时它就是执行证据）；0.42 起那行不再是证据、
+  //   引擎也不再看它 ⇒ 同一条「畸形行不许被宿主吐掉」的红线改种**现存事件**，判据强度不变。
   const client = fakeRecoveryClient();
   client.rows.push({
-    transcript_key: KEY, dedup_key: `${KEY}:engine:round:3:recovery:tool-executed:`, round: 3,
-    record: { round: 3, kind: 'recovery', recoveryEvent: 'tool-executed', messages: [], ts: 'T' },
+    transcript_key: KEY, dedup_key: `${KEY}:engine:round:3:recovery:tool-result-unledgered:`, round: 3,
+    record: {
+      round: 3, roundKey: `${KEY}:round:3`,
+      dedupKey: `${KEY}:engine:round:3:recovery:tool-result-unledgered:`,
+      kind: 'recovery', recoveryEvent: 'tool-result-unledgered', notYetLedgered: true,
+      toolResult: { type: 'tool_result', tool_use_id: 'call-7f', content: 'ok' },
+      messages: [], ts: 'T',
+    },
     append_seq: 1,
   });
   const rows = await store(client).listRecoveryRows(KEY);
   assert.equal(rows.length, 1, '本站一个都不滤（滤掉 = 把唯一的执行证据当没有）');
-  assert.throws(() => upstream.readToolResultToolUseIds(rows), /malformed on field "toolUseId"/,
+  assert.throws(() => upstream.readUnledgeredToolResultRecoveryRows(rows), /malformed on field "toolUseId"/,
     '抛错发生在引擎那一侧（它包成 recovery_rows_unreadable），不是被本站吞掉');
 });
 

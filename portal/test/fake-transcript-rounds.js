@@ -25,6 +25,8 @@
 // 用法：`const t = fakeTranscriptRounds({ rows }); ` 在 fake 的 query 派发里
 // `const hit = t.query(sql, params); if (hit) return hit;`（不认的 SQL 返回 `null`，交回调用方）。
 
+import { createChannelTables, handleTranscriptChannelSql } from './fake-transcript-channels.js';
+
 /** 把多空白压成单空格：SQL 匹配只看规范化后的文本（各 fake 的既有惯例）。 */
 const norm = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 
@@ -48,6 +50,10 @@ export function fakeTranscriptRounds({ rows = [], clock = null, cancelledMessage
   // issue #346：`messages.cancelled_at` 非空的那批 messageId（引擎侧过滤的输入集）。
   // 缺省为空 ⇒ 既有调用方一字不改、行为逐字不变。
   const cancelledMessages = new Set(cancelledMessageIds);
+  // issue #1347 切片 A：`transcript_messages` / `transcript_events` 两条通道的仿真**复用**
+  // `fake-transcript-channels.js`（判据不在这里重写）。两张表**共用同一条 append_seq 序列**
+  // （真库迁移 0076 就是同一序列）⇒ 这里把同一个计数器递过去，合并读面的落盘全序在假库里也成立。
+  const channels = createChannelTables({ nextSeq: () => next() });
   const state = {
     rows,
     /** `INSERT` 语句被执行的次数（含被 ON CONFLICT 跳过的）——「有没有发第二笔写」的断言面。 */
@@ -79,8 +85,20 @@ export function fakeTranscriptRounds({ rows = [], clock = null, cancelledMessage
     throw new Error('duplicate key value violates unique constraint "transcript_rounds_session_dedup_uidx"');
   }
 
+  /** 合并读面（UNION 版，`internal.js#getSessionTranscript` 同口径）的**轮腿**行：
+   *  按 `(round, append_seq)` 出序，只给 `round`/`record`/`append_seq` 三列（与那条 SQL 的投影一致）。 */
+  const readRoundRowsForUnion = (key) => state.rows
+    .filter((r) => r.transcript_key === key)
+    .sort((a, b) => (Number(a.round) - Number(b.round))
+      || (Number(a.append_seq ?? a.created_at ?? 0) - Number(b.append_seq ?? b.created_at ?? 0)))
+    .map((r) => ({ round: r.round, record: r.record, append_seq: r.append_seq }));
+
   function query(sql, params = []) {
     const s = norm(sql);
+
+    // ---- issue #1347 切片 A：messages / events 两条通道（含合并读面的 UNION SQL）----
+    const channelHit = handleTranscriptChannelSql(channels, sql, params, { readRoundRows: readRoundRowsForUnion });
+    if (channelHit) return channelHit;
 
     // ---- INSERT（session 作用域：带 transcript_key/dedup_key 列）----
     if (/^INSERT INTO transcript_rounds\b/i.test(s) && /\btranscript_key\b/i.test(s)) {
@@ -174,7 +192,7 @@ export function fakeTranscriptRounds({ rows = [], clock = null, cancelledMessage
     return null;  // 不是本文件的 SQL 面，交回调用方派发
   }
 
-  return { query, state, rowKey };
+  return { query, state, rowKey, channels };
 }
 
 /** 0.22 引擎控制行的真实形状（`orchestrator.js:2123` `appendEngineMessagesToTranscript`）。 */

@@ -178,6 +178,16 @@ export function createChannelStub() {
   const rowsFor = (list, key) => list.filter((x) => x.transcript_key === keyOf(key));
   return {
     tables,
+    /**
+     * 该 key 的 messages 通道**列形行**（未物料化）：`mergeChannelRows` 要吃的就是这一形
+     * （它自己会 `materializeMessageChannelRow`）。给「只记账、但要交合并投影」的 store 桩用：
+     * `mergeChannelRows(roundRows, stub.messageChannelRows(key), key)`。
+     * ⚠ 不要把 `loadMessages()` 的产物再喂给 `mergeChannelRows` —— 那是**已物料化**的行，
+     *   再过一次 `materializeMessageChannelRow` 会因为 `row.message` 已是 `undefined` 而被滤光。
+     */
+    messageChannelRows(key) {
+      return rowsFor(tables.messages, key);
+    },
     async appendEvent(key, event) {
       const problem = eventRowWriteProblem(event);
       if (problem) throw new TypeError(`appendEvent: ${problem}`);
@@ -271,6 +281,8 @@ export function emptyChannelBranch(sql) {
  * `transcript-channels.js#mergeChannelRows`）。引擎 0.44「换道」（#1270/#1274 §12.2）后，
  * 正文行走 `store.appendMessage` 而不是 `appendRound`，所以「只记账」的 store 桩必须把
  * 通道行合进 `load()`——否则引擎自己读回去的账本就没有正文行（折叠/回放用例当场假红）。
+ * 只适用「轮腿为空」的桩；轮腿不空时用 `stub.messageChannelRows(key)` + `mergeChannelRows`
+ * （否则已物料化的行会被二次物料化滤光）。
  */
 export function projectMessageRows(stub, key) {
   return mergeChannelRows([], stub.tables.messages.filter((x) => x.transcript_key === String(key ?? 'default')), key ?? 'default');
