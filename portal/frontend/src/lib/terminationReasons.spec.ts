@@ -106,7 +106,7 @@ describe('termination reason 单一常量（issue #212）', () => {
     // ⚠ 为什么必须**重核**而不是只改字面量：这个常量唯一的用途就是逼人重读一遍 reason 全集——
     // 只改字面量等于把 tripwire 拆了：它会一直绿，哪怕上游哪天多产一个 reason，前端就会拿**没有
     // 文案的 reason** 上屏（#236 那条「任何 reason 都不许裸英文上屏」的红线随之破）。
-    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.40.1'); // 工单 chore-261227-02：0.40.1 追号（已重核 reason 全集与 RETRYABLE_CODES；0.40.0 → 0.40.1 整目录 diff = 8 differ + 0 新增 + 0 删除（`tools/delegation/{capacity,roster,tool}.{js,d.ts}`、`tools/index.{js,d.ts}`），全在**脱离式后台子**（上游 #1227 / PR #1228：`./tools` 新增导出 `recordChildTerminal`，60 → 61；`.` 入口 97 → 97）；`src/loop/termination.js`、`src/loop/orchestrator.{js,d.ts}`、`src/providers/{errors,payload,timeout}.js` 对 0.40.0 `diff -q` 均 rc=0 ⇒ reason 值域与 `RETRYABLE_CODES` 零变化；装着的 src 对 0.40.1 发布包（shasum `b2afe6f339401e9e33e1d0377866e79eea427f3b`）`diff -rq` 无输出）
+    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.44.0'); // 工单 261231-01 / issue #1347 切片 A：0.44.0 追号（已重核：`src/providers/` 整目录对 0.40.1 `diff -rq` **无输出** ⇒ `RETRYABLE_CODES` 零变化；`src/loop/termination.js` 的 reason 字面值两侧逐字相同（九值），只有 `finish()` 里写状态槽那一句随快照通道退场（上游 #1261）；**但 `orchestrator.js` 的 typedef 从九值变十一值**：新增 `run_id_not_fresh` / `run_id_occupancy_unknown`（上游 #1263 run-start-guard）。本站值域本片**不收录这两个**（接进来要同时动本表的双语标签、i18n 两份文案、`docs/data/model.md` §1.7 与 `docs/api/portal.md` §4.1/§5.3 共 6 处 DRIFT 枚举、`runner/lib/termination.js` 镜像 ⇒ 另开一张单；未接期间 UI 文案回落 reason 原文，不崩），那两值已在 `portal/test/termination-contract.test.js` 按名字钉住，第三个新值必红）
     for (const legacy of LEGACY_TERMINATION_REASONS) expect(TERMINATION_REASON_SET.has(legacy)).toBe(false);
   });
 

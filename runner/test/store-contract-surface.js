@@ -8,28 +8,43 @@
 //   的 `OPTIONAL_CAPABILITIES`，该常量未 export ⇒ 这里只能照抄一份；上游改名/加组时上游套件那条
 //   「申报的能力名不在名单里」会先红，本表跟着改）。
 
-/** 上游 TranscriptStore 契约点名的方法（必需 + 已申报的 run-state 一族）。 */
+/** 上游 TranscriptStore 契约点名的**必需**方法（erix-agent 0.44，上游 #1261/#1270）。
+ * 0.44 起 events / messages 两条通道不再是可选能力 ⇒ `appendEvent/loadEvents/appendMessage/loadMessages`
+ * 与 `appendRound/load` 同属必需面（缺一个 ⇒ 上游套件开场就红）。
+ * ⚠ run-state 四方法已从契约面移出（上游 #1261 阶段 2-d，并正向钉住「契约面上不得再出现这四个」）
+ * ⇒ 它们现在在 `LEGACY_STORE_METHODS` 里挂着，随 **#1347 切片 B** 删。 */
 export const UPSTREAM_CONTRACT_METHODS = Object.freeze([
   'appendRound', 'load',
-  'saveRunState', 'loadRunState', 'markRunState',
-  'loadRunStateStatus',
+  'appendEvent', 'loadEvents',
+  'appendMessage', 'loadMessages',
 ]);
 
 /** issue #640：整条退役（IPC 白名单 / agentd 路由 / portal 端点 / 快照表都删了），不得再出现在任何一面。 */
 export const RETIRED_STORE_METHODS = Object.freeze(['saveRunSnapshot', 'loadLatestRunSnapshot']);
 
-/** legacy 兼容项：`recall` 不属于 0.14.0 契约方法（0.8.0 退役），U7 端点保留只读兼容（issue #43）。 */
-export const LEGACY_STORE_METHODS = Object.freeze(['recall']);
+/** legacy 兼容项：
+ *   · `recall` 不属于 0.14.0 契约方法（0.8.0 退役），U7 端点保留只读兼容（issue #43）；
+ *   · run-state 四方法是 erix-agent 0.44 从契约面上拿掉的一族（#1261 阶段 2-d）——本站实现（IPC 白名单 /
+ *     agentd 路由 / portal 端点）还在，但**不得再向上游申报**，也不得出现在契约视图里。
+ *     ⚠ **#1347 切片 B** 删除这四个方法与它们的端点（切片 A 不动，只改契约面）。 */
+export const LEGACY_STORE_METHODS = Object.freeze([
+  'recall',
+  // ⚠ #1347 切片 B 删除：0.44 已从契约面移出这四方法，本站实现待删。
+  'markRunState', 'saveRunState', 'loadRunState', 'loadRunStateStatus',
+]);
 
 /**
  * 本站向上游契约套件**申报**的可选能力（报半组会被判红：申报了却没整组实现 ⇒ 收尾用例红）。
  * 这里是「申报面」的唯一真相源：`store-contract.test.js` 把它直接交给 `transcriptStoreContract`，
  * #501 判据 3 拿它推导「应该存在的方法集合」⇒ 只摘申报不摘实现（或反之）当场就红。
  */
-export const DECLARED_OPTIONAL_CAPABILITIES = Object.freeze(['runState', 'runStateStatus', 'rawRows']);
+// erix-agent 0.44：`runState` / `runStateStatus` 两组已从上游 `OPTIONAL_CAPABILITIES` 移除（#1261）
+// ⇒ 继续申报会被判「申报了未知能力」。只留 `rawRows`（`fastPathProbes` 本就没申报，理由见下）。
+export const DECLARED_OPTIONAL_CAPABILITIES = Object.freeze(['rawRows']);
 
 /** 能力名 → 该方法组覆盖的 store 方法名（上游 `OPTIONAL_CAPABILITIES` 同值，见文件头为何要照抄）。 */
 export const OPTIONAL_CAPABILITY_METHODS = Object.freeze({
+  // runState / runStateStatus 两组：erix-agent 0.44 已从上游名单移除（#1261），映射留着只为读得懂旧申报。
   runState: Object.freeze(['saveRunState', 'loadRunState', 'markRunState']),
   runStateStatus: Object.freeze(['loadRunStateStatus']),
   rawRows: Object.freeze(['loadRawRows']),

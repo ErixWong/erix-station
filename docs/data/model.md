@@ -1294,6 +1294,29 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 - ~~`api_tokens.kind` / `container_id` / `name` nullable + partial unique index~~ — **landed** in `0074` (see §1.3).
 - `git_light_snapshots.facts.repos[].head_sha` (planned whitelist addition; the `idea → project` local-HEAD pin source, checklist-gate §3.3).
 - `users.supervisor_id`, service-account fields (`users.account_type` = `human` | `service`, immutable after creation; container presence stays orthogonal via `containers` / `fde_name` — application-shelf §3.5), `application_*` migration columns (application-shelf §13 slice 2).
+
+---
+
+### 1.56 `transcript_messages` / `transcript_events` — events / messages channels (issue #1347 slice A, migration `0076`)
+
+> **Source: the incremental migration [`deploy/migrations/0076-transcript-channels.sql`](../../deploy/migrations/0076-transcript-channels.sql) — the only source.** The baseline `docs/data/schema.sql` is frozen and does **not** contain these tables.
+
+erix-agent 0.42–0.44 turned the `events` and `messages` channels into **required** `TranscriptStore` surfaces (phase 2-d / 3-a); the portal stores each channel in its own table (channel isolation is structural, not a read-side predicate).
+
+**`transcript_messages`** (the messages channel; upstream `appendMessage` / `loadMessages`):
+- `id uuid PK`, `transcript_key text NOT NULL` (session scope, = store key / sessionId), `round int NOT NULL CHECK (round >= 0)`, `seq int NOT NULL CHECK (seq >= 0)`, `role text NOT NULL` (`system` | `user` | `assistant`, write-side guard), `origin text NOT NULL` (`host` | `model` | `tool` | `engine` | `judge`, write-side guard), `message jsonb NOT NULL` (provider message object, stored verbatim), `ext_id text` (nullable, ≤255; second idempotency key), `ts text`, `append_seq bigint NOT NULL DEFAULT nextval('transcript_rounds_append_seq_seq')`, `created_at timestamptz NOT NULL DEFAULT now()`.
+- Idempotency: `UNIQUE (transcript_key, round, seq)` (payload fingerprint excludes envelope `seq`/`ts`); second unique key is the partial index `(transcript_key, ext_id) WHERE ext_id IS NOT NULL`. Same key + same payload ⇒ `inserted:false`; different payload ⇒ `dedup_payload_conflict`.
+- Read side: `loadMessages(key)` returns only these rows ordered by `append_seq`; `load()` / `loadRawRows()` / `getSessionTranscript` project them into legacy `kind:"message"` rows (`dedupKey = <key>:msg:<round>:<seq>`, `roundKey = <key>:round:<round>`) and merge with `transcript_rounds` (old ledgers are byte-identical); events never appear in the other channels.
+
+**`transcript_events`** (the events channel; upstream `appendEvent` / `loadEvents`):
+- `id uuid PK`, `transcript_key text NOT NULL`, `event_key text NOT NULL` (idempotency key, `<kind>:<natural key>`), `kind text NOT NULL` (closed set owned by the engine, not checked by the DB), `round int` (nullable; `CHECK (round IS NULL OR round >= 0)`), `payload jsonb`, `invocation_id text`, `ts text`, `append_seq bigint NOT NULL DEFAULT nextval('transcript_rounds_append_seq_seq')`, `created_at timestamptz NOT NULL DEFAULT now()`.
+- Idempotency: `UNIQUE (transcript_key, event_key)` (payload fingerprint excludes envelope `ts`/`invocationId`); same key + same payload ⇒ `inserted:false`; different payload ⇒ `dedup_payload_conflict`. `loadEvents(key)` returns only these rows ordered by `append_seq`.
+- **Events rows must not be deleted** for resumable runs: they are the only durable home of the non-recomputable facts (whiteboard, todo, semantic slot, one-shot quotas, fold-channel degradations).
+
+**`append_seq`**: both tables share the global sequence `transcript_rounds_append_seq_seq` (created in `0016` for `transcript_rounds`) ⇒ one monotonic order across the rounds/messages/events channels; ordering truth is always `append_seq` (never `created_at`).
+
+**Who writes / reads**: write = `portal/src/internal.js` (`putSessionMessage` / `putSessionEvent`) via the runner's `agentd` → `/api/internal/transcript/:key/messages` / `/events` (same writer fencing as rounds); in-process = `portal/src/transcript-store.js`. Read = the engine (`loadMessages` / `loadEvents` / merged `load`) and the session display projection.
+
 ---
 
 ## 2. State machines

@@ -5745,6 +5745,10 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | R1 | `GET /api/internal/transcript/:key/recovery-rows` | store：`listRecoveryRows`（账本恢复行，#500，§9.8c）| 只读；**空 = `{rows:[]}`，永不 204** |
 | R2 | `PUT /api/internal/transcript/:key/recovery-rows` | store：`appendRecoveryRow`（§9.8c）| `PRIMARY KEY (transcript_key, dedup_key)` + payload 指纹 |
 | R3 | `DELETE /api/internal/transcript/:key/recovery-rows` | store：`clearRecoveryRows`（fresh start 前清台，§9.8c）| 天然幂等（`{cleared:false}` = 本来就没有）|
+| S7 | `GET /api/internal/transcript/:key/messages` | store：`loadMessages`（messages 通道，#1347 切片 A）| 只读；空 = `{rows:[]}`，永不 204 |
+| S8 | `PUT /api/internal/transcript/:key/messages` | store：`appendMessage`（#1347 切片 A）| `UNIQUE (transcript_key, round, seq)` + 部分唯一 `(transcript_key, ext_id)` + payload 指纹 |
+| S9 | `GET /api/internal/transcript/:key/events` | store：`loadEvents`（events 通道，#1347 切片 A）| 只读；空 = `{rows:[]}`，永不 204 |
+| S10 | `PUT /api/internal/transcript/:key/events` | store：`appendEvent`（#1347 切片 A）| `UNIQUE (transcript_key, event_key)` + payload 指纹 |
 | — | `GET /api/internal/stream` | SSE 下行通道（§9.12） | — |
 
 > usage **不单设端点**：随 U2 终态载荷上报（§9.9）。

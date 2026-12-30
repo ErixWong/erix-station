@@ -8,6 +8,8 @@
 // `sessions.js#getSession` 的**恒在**挂载：恒在（无折叠 `[]`）、排序（from 升序）、去重（同 (from,to) 留
 // round 最大）、缺区间剔除、字段口径复用 `foldedFactsFields`。会话级 `compaction` 的缺席语义一并钉住不变。
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（判据与产品同源）。
+import { createChannelStub } from './fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 
 import { runToolLoop } from 'erix-agent';
@@ -28,6 +30,9 @@ const text = (value) => [{ type: 'text', text: value }];
 function makeStore(records) {
   return {
     async appendRound(key, record) { (records[key] ??= []).push(record); },
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    // 本文件只跑折叠，不比对通道内容 ⇒ 用共用桩（幂等/冲突判据与产品同源）。
+    ...createChannelStub(),
     async load(key) { return [...(records[key] ?? [])]; },
     async saveRunSnapshot() {},
     async loadLatestRunSnapshot() { return undefined; },

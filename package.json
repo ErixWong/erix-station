@@ -3,7 +3,7 @@
   "version": "0.1.102",
   "private": true,
   "type": "module",
-  "description": "FDE Station \u2014 the host platform that runs FDE workstations (one container per FDE; the agent engine itself lives upstream)",
+  "description": "FDE Station — the host platform that runs FDE workstations (one container per FDE; the agent engine itself lives upstream)",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=22"
@@ -46,7 +46,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.6.0",
-    "erix-agent": "0.40.1",
+    "erix-agent": "0.44.0",
     "nodemailer": "10.3.1",
     "pg": "^8.23.0",
     "yaml": "2.9.1"

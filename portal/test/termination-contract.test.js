@@ -204,6 +204,19 @@ test('引擎源码交叉核对（升级 erix-agent 时的 tripwire）', async ()
   // ⇒ 本文件引用的**文档锚全部无需改动**：`docs/data/model.md` §1.7 与 `docs/api/portal.md` §4.1/§5.3
   //   的 `<!-- DRIFT:termination-reason -->` 枚举（十值）、§6.4 的 `run-retryable-error-code` 枚举（五值）
   //   在 0.33.0 上逐项仍与常量一致（同样由上面两条文档断言当场跑绿，不是口头承诺）。
+  // 0.40.1 → **0.44.0**（工单 261231-01 / issue #1347 切片 A）抬号时的复核现场（2026-12-31 本 worktree 现跑，
+  // 对照面 = `npm pack erix-agent@0.40.1` 解包的 `/tmp/ea0401/package`，tarball `shasum` =
+  // `b2afe6f339401e9e33e1d0377866e79eea427f3b`）：
+  //   · `diff -u <0.40.1>/src/loop/termination.js <装着的 0.44.0>/src/loop/termination.js` 只有
+  //     `finish()` 删「把终态写进状态槽」那一句（上游 #1261 随快照通道退场）⇒ **reason 字面值零变化**
+  //     （同一 grep 口径两侧都是九值：`aborted`/`continuation_exhausted`/`end_turn`/`failed`/
+  //     `final_guard_unverified`/`judge_done`/`max_rounds_cap`/`no_tool`/`stall`）；
+  //   · 同一 typedef 抽取正则现跑：0.40.1 = 九值，0.44.0 = **十一值**（多 `run_id_not_fresh` /
+  //     `run_id_occupancy_unknown`，上游 #1263 `run-start-guard.js` 真产出）⇒ 下面不再要求「恰好 9」，
+  //     而是**逐名**钉：已登记九值同序 + 多出的恰好是这两个（第三个新值仍红）；
+  //   · `diff -rq <0.40.1>/src/providers <装着的>/src/providers` **无输出** ⇒ `RETRYABLE_CODES` 零变化。
+  // ⇒ 文档锚（model.md §1.7 / portal.md §4.1・§5.3 的十值枚举与 §6.4 的五值枚举）**本片不动**：本站
+  //   `TERMINATION_REASONS` 仍是十值（未收录上述两个），上面两条文档断言当场跑绿。
   const engineEntry = import.meta.resolve('erix-agent'); // …/erix-agent/src/index.js
   const engineRoot = path.resolve(fileURLToPath(engineEntry), '..', '..');
   const pkg = JSON.parse(fs.readFileSync(path.join(engineRoot, 'package.json'), 'utf8'));
@@ -216,15 +229,25 @@ test('引擎源码交叉核对（升级 erix-agent 时的 tripwire）', async ()
   }
 
   const orchestrator = fs.readFileSync(path.join(engineRoot, 'src/loop/orchestrator.js'), 'utf8');
-  // typedef 的 9 值必须全部落在常量里。⚠ 0.19.0 起 typedef 从单行（0.18.0 `:511`）改成了多行块
+  // typedef 的值必须全部落在常量里。⚠ 0.19.0 起 typedef 从单行（0.18.0 `:511`）改成了多行块
   // （`termination:{` 换行 `* reason:"end_turn"|…`，0.19.0 `:443-444`），所以这里的正则必须容忍
-  // `termination:{` 与 `reason:` 之间的换行与 JSDoc 前导 `*`。**断言强度未变**：仍要求恰好 9 值、
-  // 逐值落在常量里（见下），只是从两个形状都能取到值。
+  // `termination:{` 与 `reason:` 之间的换行与 JSDoc 前导 `*`。**断言强度未变**：仍要求逐值落在常量里。
   const typedef = /termination:\{\s*(?:\*\s*)?reason:((?:"[a-z_]+"?\|?)+)/.exec(orchestrator);
   assert.ok(typedef, '引擎 termination typedef 形状变了：重开 issue 复核 reason 全集');
   const jsDocValues = [...typedef[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
-  assert.equal(jsDocValues.length, 9, `typedef 值数与预期不符：${jsDocValues.join(',')}`);
-  for (const v of jsDocValues) assert.ok(TERMINATION_REASONS.includes(v), `typedef 值 ${v} 不在常量里`);
+  // 0.40.1 上是 9 值；**0.41–0.44 上游 #1263 加了 run-start-guard 的两个拒绝 reason**（现量 11 值）。
+  // 本站值域本片**不收录这两个**（接进来要同时动前端双语标签表 + 6 处 DRIFT 文档枚举 + runner 镜像
+  // ⇒ 另开一张单），但此处**逐名钉住** ⇒ 出现第三个新值照样红（不靠「放宽到 ≥ 9」糊过去）。
+  const STATION_REGISTERED = jsDocValues.filter((v) => TERMINATION_REASONS.includes(v));
+  assert.deepEqual(STATION_REGISTERED, [
+    'end_turn', 'no_tool', 'stall', 'max_rounds_cap', 'judge_done',
+    'continuation_exhausted', 'final_guard_unverified', 'aborted', 'failed',
+  ], `typedef 里已登记的那批值与常量/顺序不符：${jsDocValues.join(',')}`);
+  assert.deepEqual(jsDocValues.filter((v) => !TERMINATION_REASONS.includes(v)),
+    ['run_id_not_fresh', 'run_id_occupancy_unknown'],
+    `typedef 多出的 reason 不再是已知那两个（上游 #1263）：${jsDocValues.join(',')}\n`
+    + '要么把它们接进本站值域（同时改双语标签 + `docs/data/model.md` §1.7 + `docs/api/portal.md` §4.1/§5.3 + `runner/lib/termination.js`），要么重开 issue 拿掉本行豁免——两种都要写清楚，不许默默放宽。');
+  for (const v of STATION_REGISTERED) assert.ok(TERMINATION_REASONS.includes(v), `typedef 值 ${v} 不在常量里`);
   // 未写进 typedef 但会实际产出的 persistence_failed（fail() 里定值 + 挂落盘细节）
   // fail() 里的定值三元：signal.aborted ? "aborted" : persistenceFailure === undefined ? "failed" : "persistence_failed"
   assert.match(orchestrator, /\?\s*"failed"\s*:\s*"persistence_failed"/, '引擎不再产出 persistence_failed？复核常量');

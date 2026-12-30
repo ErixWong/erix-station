@@ -29,17 +29,19 @@ const ORDERED_READS = [
   ['internal.js', 'SELECT round, record, folded_payload FROM transcript_rounds', /ORDER BY round ASC, append_seq ASC LIMIT 2000/],
   // 上游 worker 已改的引擎读路径一并上锁，防止后续回退。
   ['internal.js', 'WHERE run_id = $1 AND round > $2', /ORDER BY round ASC, append_seq ASC LIMIT \$3/],
-  // issue #338：session 读路径改成 `(round, append_seq)` 真 keyset——断点两列都得进谓词，
-  // 否则页边界切在一轮肚子里就会丢行（旧锚点 `AND round > $2` 已随该修复退役）。
-  ['internal.js', 'WHERE transcript_key = \$1 AND (round, append_seq) > (\$2::int, \$3::bigint)', /ORDER BY round ASC, append_seq ASC/],
+  // issue #338 → 评审 #1350 finding 1：session 读路径以前是自己一条 `(round, append_seq)` 真 keyset
+  // 的 UNION SQL（所以下面那个锚点曾钉着它的谓词 + `ORDER BY`）。现在它走
+  // `transcript-store.js#readLedgerRows`——就是上面第一条锚点 ⇒ 定序判据全仓只剩一处，
+  // 本条锚点因此改成「必须复用那一条读面 + 分页在同一件里」（旧 UNION 锚点随该 SQL 一起退役）。
+  ['internal.js', 'await readLedgerRows(pool, key)', /next_cursor: nextCursor/],
 ];
 
 test('0.16.0 同 round 保序：所有 transcript_rounds 多行读 SQL 按 append_seq 排序', () => {
-  for (const [file, anchor, expected] of ORDERED_READS) {
+  for (const [file, anchor, expected, windowChars] of ORDERED_READS) {
     const src = read(file);
     const idx = src.indexOf(anchor);
     assert.ok(idx >= 0, `${file} 应包含读取点「${anchor}」`);
-    const window = src.slice(idx, idx + 400);
+    const window = src.slice(idx, idx + (windowChars ?? 400));
     assert.match(window, expected, `${file} 的读取点「${anchor}」必须按 append_seq 保序`);
   }
 });

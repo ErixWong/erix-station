@@ -110,7 +110,11 @@ const RESERVED_MIGRATION_NUMS = new Set([]);
 // 现势（issue #1340 / #1324 切片 0b）：本单追加 `0075-chat-sessions-subject.sql`（chat_sessions 主体列 expand：
 //   加三个可空列 subject_type/subject_id/mode（text）；本段**不写** NOT NULL/CHECK（值域留 application-shelf
 //   slice 2 的 contract 段），不回填、不动存量、baseline 不回写 ⇒ head 74 → 75。
-const MIGRATION_HEAD = 75;
+// 现势（issue #1347 切片 A）：本单追加 `0076-transcript-channels.sql`（erix-agent 0.42–0.44 升成必需的
+//   两条 transcript 通道：`transcript_messages`（幂等键 (transcript_key,round,seq) + `ext_id` 第二唯一键）
+//   与 `transcript_events`（幂等键 (transcript_key,event_key)）；两表 `append_seq` 共用 0016 那条全局序列
+//   ⇒ 跨三通道单调；纯新建表、不动 `transcript_rounds` 一个字节、baseline 不回写 ⇒ head 75 → 76。
+const MIGRATION_HEAD = 76;
 const MIGRATION_NUMS = Array.from({ length: MIGRATION_HEAD }, (_, i) => i + 1)
   .filter((n) => !RESERVED_MIGRATION_NUMS.has(n));
 
@@ -1219,7 +1223,7 @@ test('迁移 0033-delta-events-not-persisted：形态 M 是纯清理（零 DDL�
   // 0035（`macro-platform`，issue #524）追加之后本行退一支；0037（`notifications-and-origin`，
   // issue #526）再退一支 —— 口径不变：靠**绝对位置**钉住。
   // 而不是「0033 必须永远排末位」——后者已经被上面那 19 处 head 断言接管（它们现在钉 0037）。
-  assert.equal(files[files.length - 43], file, '0033 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0034..0042 + 0043-platform-prompts + 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at … 0069-retire-delegate-child-rounds 追加在它后面，不许回头插队）');
+  assert.equal(files[files.length - 44], file, '0033 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0034..0042 + 0043-platform-prompts + 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at … 0069-retire-delegate-child-rounds 追加在它后面，不许回头插队）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 只看**去掉整行注释之后**的语句区（头注释里"索引""VACUUM"这些词都会出现，整文件 indexOf 会假绿）。
@@ -1279,7 +1283,7 @@ test('迁移 0034-prune-stale-run-checkpoints：纯清理（零 DDL）、cutoff 
   const file = '0034-prune-stale-run-checkpoints.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0034 存在');
-  assert.equal(files[files.length - 42], file, '0034 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：新迁移只能追加，不回改已应用的编号）；0035..0045 以及 0050（… 直到 0069）之后它不再是末位');
+  assert.equal(files[files.length - 43], file, '0034 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：新迁移只能追加，不回改已应用的编号）；0035..0045 以及 0050（… 直到 0069）之后它不再是末位');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 只看**去掉整行注释之后**的语句区（头注释里 "VACUUM""索引""DELETE" 这些词都会出现，整文件判会假绿/假红）。
@@ -1353,7 +1357,7 @@ test('迁移 0035-macro-platform：三表齐全、两条唯一键在、FK 的 ON
   const file = '0035-macro-platform.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0035 存在');
-  assert.equal(files[files.length - 41], file, '0035 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0036..0045 与 0050（… 直到 0069）追加在它后面；新迁移只能追加，不回改已应用的编号）');
+  assert.equal(files[files.length - 42], file, '0035 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0036..0045 与 0050（… 直到 0069）追加在它后面；新迁移只能追加，不回改已应用的编号）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 去掉**整行注释**（保留 `$$ ... $$` 内部语句），否则「注释里提到 DROP TABLE」会被误判。
@@ -1429,7 +1433,7 @@ test('迁移 0038-transcript-recovery-rows：幂等键/append_seq 排序/只新�
   const file = '0038-transcript-recovery-rows.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0038 存在');
-  assert.equal(files[files.length - 38], file, '0038 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0039-capability-market / 0040-mcp-channel / 0041 / 0042 / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面）');
+  assert.equal(files[files.length - 39], file, '0038 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0039-capability-market / 0040-mcp-channel / 0041 / 0042 / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面）');
   assert.deepEqual(
     files.map((f) => Number(f.slice(0, 4))),
     MIGRATION_NUMS,
@@ -1510,7 +1514,7 @@ test('迁移 0039-capability-market：三表齐全、包内容按 (item,version)
   const file = '0039-capability-market.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0039 存在');
-  assert.equal(files[files.length - 37], file, '0039 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0040-mcp-channel / 0041-retire / 0042-mcp-plaintext-values / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面；新迁移只能追加）');
+  assert.equal(files[files.length - 38], file, '0039 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0040-mcp-channel / 0041-retire / 0042-mcp-plaintext-values / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面；新迁移只能追加）');
   assert.deepEqual(
     files.map((f) => Number(f.slice(0, 4))),
     MIGRATION_NUMS,
@@ -1635,7 +1639,7 @@ test('迁移 0041-retire-run-checkpoints：DROP 形状四 constraint（IF EXISTS
   const file = '0041-retire-run-checkpoints.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0041 存在');
-  assert.equal(files[files.length - 35], file, '0041 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0042-mcp-plaintext-values / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面）');
+  assert.equal(files[files.length - 36], file, '0041 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号）：0042-mcp-plaintext-values / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 只看**语句区**（整行注释剥掉）：头注释里 DROP / VACUUM / BEGIN / CASCADE 这些词都要出现，
@@ -1729,7 +1733,7 @@ test('迁移 0043-platform-prompts：种首行（让 FOR UPDATE 有行可锁）+
   // 本单让号到 0043 后它就是当前末位（0040→#608 mcp-channel、0041→#640 retire、0042→#670 mcp-plaintext 都排在它之前）。
   // #650 追加 `0044-system-metrics.sql` 之后 0043 不再是末位 ⇒ 判据改成「位置固定 + 只能往后追加」
   // （形状同 0033..0041 那几支的位次断言：钉的是「不许回头插队」，不是「永远是最后一支」）。
-  assert.equal(files[files.length - 33], file,
+  assert.equal(files[files.length - 34], file,
     '0043 之后只许追加新迁移（绝对位置钉住，不回改已应用的编号；0044-system-metrics / 0050 / 0051 在它之后）');
   assert.deepEqual(
     files.map((f) => Number(f.slice(0, 4))),
@@ -2018,7 +2022,7 @@ test('迁移 0048-users-locale：users.locale 可空 + 值域不写 DB CHECK + �
   const file = '0048-users-locale.sql';
   assert.ok(files.includes(file), '0048-users-locale 存在');
   // #850 追加 0049、…、#1011 追加 0053 后，0048 不再是末位；这里的语义是「0048 号位没被人插走」。
-  assert.ok(files.indexOf(file) === files.length - 28, '0048 号位没被插走（0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0056 … 0069 在它之后）');
+  assert.ok(files.indexOf(file) === files.length - 29, '0048 号位没被插走（0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0056 … 0069 在它之后）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, 'head=0049（连续无空洞）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2055,7 +2059,7 @@ test('迁移 0049-notifications-title-key：两列可空 + title NOT NULL 不动
   const file = '0049-notifications-title-key.sql';
   assert.ok(files.includes(file), '0049-notifications-title-key 存在');
   // #346 追加 0050、…、#1011 追加 0053 后，0049 不再是末位；这里的语义是「0049 号位没被人插走，且紧接 0048」。
-  assert.ok(files.indexOf(file) === files.length - 27, '0049 号位没被插走（0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0056 … 0069 在它之后）');
+  assert.ok(files.indexOf(file) === files.length - 28, '0049 号位没被插走（0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0056 … 0069 在它之后）');
   assert.equal(files[files.indexOf(file) - 1], '0048-users-locale.sql', '0049 紧接在 0048 之后（连续无空洞）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 55）');
 
@@ -2097,7 +2101,7 @@ test('迁移 0050-messages-cancelled-at：messages.cancelled_at 可空 + 不写 
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0050-messages-cancelled-at.sql';
   assert.ok(files.includes(file), '0050-messages-cancelled-at 存在');
-  assert.equal(files[files.length - 26], file, '0050 号位没被插走（0051 / 0052 / 0053 … 0069 在它之后，连续无空洞）');
+  assert.equal(files[files.length - 27], file, '0050 号位没被插走（0051 / 0052 / 0053 … 0069 在它之后，连续无空洞）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, 'head=0050');
   assert.deepEqual(
     files.map((f) => Number(f.slice(0, 4))),
@@ -2138,7 +2142,7 @@ test('迁移 0052-audit-indexes：action/target 两条前缀索引 + text_patter
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0052-audit-indexes.sql';
   assert.ok(files.includes(file), '0052-audit-indexes 存在');
-  assert.equal(files[files.length - 24], file, '0052 不是末位（0053 及其后的 0054 / 0055 / 0056 … 0069 追加在其后，绝对位置钉住）');
+  assert.equal(files[files.length - 25], file, '0052 不是末位（0053 及其后的 0054 / 0055 / 0056 … 0069 追加在其后，绝对位置钉住）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位是 0053，其号 = MIGRATION_HEAD（现势 53，连续无空洞）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2182,7 +2186,7 @@ test('迁移 0053-users-login-email-lower-ux：DO 预检 + 换约束为两条表
   const file = '0053-users-login-email-lower-ux.sql';
   assert.ok(files.includes(file), '0053-users-login-email-lower-ux 存在');
   // #1034 追加 0054 后 0053 不再是末位；语义不变：**0053 号位没被插走**，它后面只许追加。
-  assert.equal(files[files.length - 23], file, '0053 号位没被插走（0054 / 0055 / 0056 … 0069 追加在它后面）');
+  assert.equal(files[files.length - 24], file, '0053 号位没被插走（0054 / 0055 / 0056 … 0069 追加在它后面）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 54，连续无空洞）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2234,10 +2238,10 @@ test('迁移 0055-users-auth-epoch：users 加 auth_epoch 版本号列（幂等 
   const file = '0055-users-auth-epoch.sql';
   assert.ok(files.includes(file), '0055-users-auth-epoch 存在');
   // 0055 不再是末位（#1087 追加了 0056）；语义不变：**号位没被插走**，它后面只许追加。
-  assert.ok(files.indexOf(file) === files.length - 21, '0055 号位没被插走（0056-session-auth-epoch … 0069 追加在它后面）');
+  assert.ok(files.indexOf(file) === files.length - 22, '0055 号位没被插走（0056-session-auth-epoch … 0069 追加在它后面）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 56，连续无空洞）');
   // 上一支 0054 从「倒数第二」退为「倒数第三」：号位没被插走。
-  assert.equal(files[files.length - 22], '0054-password-reset-codes.sql', '0054 号位没被插走（0055 / 0056 … 0069 追加在它后面）');
+  assert.equal(files[files.length - 23], '0054-password-reset-codes.sql', '0054 号位没被插走（0055 / 0056 … 0069 追加在它后面）');
   assert.deepEqual(files.map((f) => Number(f.slice(0, 4))), MIGRATION_NUMS, '迁移编号连续无空洞（head=56）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2283,10 +2287,10 @@ test('迁移 0056-session-auth-epoch：login_pending / login_sessions 各加 aut
   const file = '0056-session-auth-epoch.sql';
   assert.ok(files.includes(file), '0056-session-auth-epoch 存在');
   // 0056 是当前末位（新头号）；绝对位置钉住：它后面只许追加。
-  assert.ok(files.indexOf(file) === files.length - 20, '0056 号位没被插走（0057 / 0058 / 0059-coach / 0060-users-internet-access … 0069 追加在它后面）');
+  assert.ok(files.indexOf(file) === files.length - 21, '0056 号位没被插走（0057 / 0058 / 0059-coach / 0060-users-internet-access … 0069 追加在它后面）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 56，连续无空洞）');
   // 上一支 0055 从「末位」退为「倒数第二」：号位没被插走。
-  assert.equal(files[files.length - 21], '0055-users-auth-epoch.sql', '0055 号位没被插走（0056 … 0069 追加在它后面）');
+  assert.equal(files[files.length - 22], '0055-users-auth-epoch.sql', '0055 号位没被插走（0056 … 0069 追加在它后面）');
   assert.deepEqual(files.map((f) => Number(f.slice(0, 4))), MIGRATION_NUMS, '迁移编号连续无空洞（head=56）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2435,7 +2439,7 @@ test('迁移 0058-users-locale-required：存量 NULL 落成 zh-CN + 列 NOT NUL
   assert.ok(files.includes(file), '0058-users-locale-required 存在');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 62：0062 已在末尾，本单只钉「序列仍在进位」）');
   assert.equal(Number(file.slice(0, 4)), 58, '0058 自己是 58（已应用 ⇒ 号不可改；head 由上一行钉）');
-  assert.notEqual(files[files.length - 1], file, '0059-coach / 0060-users-internet-access 已追加 ⇒ 0058 不再是末位（head 进位到 63）');
+  assert.notEqual(files[files.length - 2], file, '0059-coach / 0060-users-internet-access 已追加 ⇒ 0058 不再是末位（head 进位到 63）');
   assert.ok(Number(file.slice(0, 4)) < MIGRATION_HEAD, '0058 号 < MIGRATION_HEAD（head 已进位到 63）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2471,7 +2475,7 @@ test('迁移 0060-users-internet-access：幂等加列 + 默认 true（零回填
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0060-users-internet-access.sql';
   assert.ok(files.includes(file), '0060-users-internet-access 存在');
-  assert.equal(files[files.length - 16], file, '0060 在倒数第十（0061-engine-prompts / 0062-coach-rearm-degraded … 0069-retire-delegate-child-rounds 追加在它之后，连续无空洞）');
+  assert.equal(files[files.length - 17], file, '0060 在倒数第十（0061-engine-prompts / 0062-coach-rearm-degraded … 0069-retire-delegate-child-rounds 追加在它之后，连续无空洞）');
   assert.equal(Number(file.slice(0, 4)), 60, '0060 号 = 60（已应用 ⇒ 号不可改，不再是末位）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2517,7 +2521,7 @@ test('迁移 0059-coach-judge-prompt：platform_prompts 加 coach_judge_prompt�
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0059-coach-judge-prompt.sql';
   assert.ok(files.includes(file), '0059-coach-judge-prompt 存在');
-  assert.equal(files[files.length - 17], file, '0059-coach 在倒数第十一（0060-users-internet-access / 0061-engine-prompts / 0062-coach-rearm-degraded … 0069 追加在它之后，连续无空洞）');
+  assert.equal(files[files.length - 18], file, '0059-coach 在倒数第十一（0060-users-internet-access / 0061-engine-prompts / 0062-coach-rearm-degraded … 0069 追加在它之后，连续无空洞）');
   assert.ok(Number(file.slice(0, 4)) < MIGRATION_HEAD, '0059-coach 号 < MIGRATION_HEAD（head 已进位到 63）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2561,7 +2565,7 @@ test('迁移 0062-coach-rearm-degraded：一次性重开 degraded 存量行（�
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0062-coach-rearm-degraded.sql';
   assert.ok(files.includes(file), '0062-coach-rearm-degraded 存在');
-  assert.notEqual(files[files.length - 1], file, '0063-login-auth-methods 已追加 ⇒ 0062 不再是末位（head 进位到 63）');
+  assert.notEqual(files[files.length - 2], file, '0063-login-auth-methods 已追加 ⇒ 0062 不再是末位（head 进位到 63）');
   assert.ok(Number(file.slice(0, 4)) < MIGRATION_HEAD, '0062 号 < MIGRATION_HEAD（head 已进位到 63）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2637,7 +2641,7 @@ test('迁移 0063-login-auth-methods：四条幂等加列（零回填、不写 B
   const file = '0063-login-auth-methods.sql';
   assert.ok(files.includes(file), '0063-login-auth-methods 存在');
   // 0064-mcp-platform.sql 已追加 ⇒ 0063 不再是末位（空口无凭：末位号仍是 MIGRATION_HEAD）
-  assert.notEqual(files[files.length - 1], file, '0064-mcp-platform 已追加 ⇒ 0063 不再是末位（head 进位到 64）');
+  assert.notEqual(files[files.length - 2], file, '0064-mcp-platform 已追加 ⇒ 0063 不再是末位（head 进位到 64）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 64）');
   assert.equal(Number(file.slice(0, 4)), 63, '0063 号固定为 63（不再跟随 MIGRATION_HEAD）');
 
@@ -2696,8 +2700,8 @@ test('迁移 0064-mcp-platform：roles 表 + users.role_id 换列 + MCP 四张�
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0064-mcp-platform.sql';
   assert.ok(files.includes(file), '0064-mcp-platform 存在');
-  assert.equal(files[files.length - 12], file, '0064 不在末位（0065 / 0066 / 0067 / 0068 / 0069 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 11, '0064 号 = MIGRATION_HEAD - 11（64 = 75 - 11）');
+  assert.equal(files[files.length - 13], file, '0064 不在末位（0065 / 0066 / 0067 / 0068 / 0069 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 12, '0064 号 = MIGRATION_HEAD - 12（64 = 76 - 12）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
@@ -2751,8 +2755,8 @@ test('迁移 0065-retire-legacy-mcp：删旧 kind=\'mcp\' 条目（纯数据、�
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0065-retire-legacy-mcp.sql';
   assert.ok(files.includes(file), '0065-retire-legacy-mcp 存在');
-  assert.equal(files[files.length - 11], file, '0065 不在末位（0066 / 0067 / 0068 / 0069 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 10, '0065 号 = MIGRATION_HEAD - 10（65 = 75 - 10）');
+  assert.equal(files[files.length - 12], file, '0065 不在末位（0066 / 0067 / 0068 / 0069 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 11, '0065 号 = MIGRATION_HEAD - 11（65 = 76 - 11）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
@@ -2779,8 +2783,8 @@ test('迁移 0066-mcp-config-version：ADD COLUMN IF NOT EXISTS config_version b
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0066-mcp-config-version.sql';
   assert.ok(files.includes(file), '0066-mcp-config-version 存在');
-  assert.equal(files[files.length - 10], file, '0066 在倒数第四（0067 / 0068 / 0069 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 9, '0066 号 = MIGRATION_HEAD - 9（66 = 75 - 9）');
+  assert.equal(files[files.length - 11], file, '0066 在倒数第四（0067 / 0068 / 0069 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 10, '0066 号 = MIGRATION_HEAD - 10（66 = 76 - 10）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
@@ -2811,8 +2815,8 @@ test('迁移 0067-mcp-credential-id：RENAME name→id + 回填 mcpc_<16hex>（�
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0067-mcp-credential-id.sql';
   assert.ok(files.includes(file), '0067-mcp-credential-id 存在');
-  assert.equal(files[files.length - 9], file, '0067 在倒数第三（0068 / 0069 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 8, '0067 号 = MIGRATION_HEAD - 8（67 = 75 - 8）');
+  assert.equal(files[files.length - 10], file, '0067 在倒数第三（0068 / 0069 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 9, '0067 号 = MIGRATION_HEAD - 9（67 = 76 - 9）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
@@ -2847,8 +2851,8 @@ test('迁移 0068-mcp-server-headers：新表 mcp_server_headers + 搬 mcp_serve
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0068-mcp-server-headers.sql';
   assert.ok(files.includes(file), '0068-mcp-server-headers 存在');
-  assert.equal(files[files.length - 8], file, '0068 不在末位（0069-retire-delegate-child-rounds 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 7, '0068 号 = MIGRATION_HEAD - 7（68 = 75 - 7）');
+  assert.equal(files[files.length - 9], file, '0068 不在末位（0069-retire-delegate-child-rounds 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 8, '0068 号 = MIGRATION_HEAD - 8（68 = 76 - 8）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
@@ -2892,8 +2896,8 @@ test('迁移 0069-retire-delegate-child-rounds：删 delegate.child_rounds 设�
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0069-retire-delegate-child-rounds.sql';
   assert.ok(files.includes(file), '0069-retire-delegate-child-rounds 存在');
-  assert.equal(files[files.length - 7], file, '0069 不再是末位（0070-subagent-sessions 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 6, '0069 号 = MIGRATION_HEAD - 6（69 = 75 - 6）');
+  assert.equal(files[files.length - 8], file, '0069 不再是末位（0070-subagent-sessions 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 7, '0069 号 = MIGRATION_HEAD - 7（69 = 76 - 7）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
@@ -2928,8 +2932,8 @@ test('迁移 0070-subagent-sessions：会话 kind/父指针 + trigger_kind 五�
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0070-subagent-sessions.sql';
   assert.ok(files.includes(file), '0070-subagent-sessions 存在');
-  assert.equal(files[files.length - 6], file, '0070 不再是末位（0071-git-light-snapshots 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 5, '0070 号 = MIGRATION_HEAD - 5（70 = 75 - 5）');
+  assert.equal(files[files.length - 7], file, '0070 不再是末位（0071-git-light-snapshots 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 6, '0070 号 = MIGRATION_HEAD - 6（70 = 76 - 6）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
@@ -2999,8 +3003,8 @@ test('迁移 0071-git-light-snapshots：git_light_snapshots 建表（CAS 版本 
   const file = '0071-git-light-snapshots.sql';
   assert.ok(files.includes(file), '0071-git-light-snapshots 存在');
   // #1295 追加 0072、#1303 追加 0073 后 0071 更不是末位；语义不变：**0071 号位没被插走**，它后面只许追加。
-  assert.equal(files[files.length - 5], file, '0071 号位没被插走（0072/0073 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 4, '0071 号 = MIGRATION_HEAD - 4（71 = 75 - 4）');
+  assert.equal(files[files.length - 6], file, '0071 号位没被插走（0072/0073 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 5, '0071 号 = MIGRATION_HEAD - 5（71 = 76 - 5）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   const noComment = sql.replace(/^\s*--.*$/gm, '');
@@ -3057,7 +3061,7 @@ test('迁移 0072-login-charset：DO 预检 + ADD CONSTRAINT users_login_charset
   const file = '0072-login-charset.sql';
   assert.ok(files.includes(file), '0072-login-charset.sql 存在');
   // #1303 追加 0073 后 0072 不再是末位；语义不变：**0072 号位没被插走**，它后面只许追加。
-  assert.equal(files[files.length - 4], file, '0072 号位没被插走（0073 / 0074-api-tokens-kind 追加在它后面，连续无空洞）');
+  assert.equal(files[files.length - 5], file, '0072 号位没被插走（0073 / 0074-api-tokens-kind 追加在它后面，连续无空洞）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // ① DO 预检块（fail closed）
@@ -3103,8 +3107,8 @@ test('迁移 0073-subagent-notify-outbox：subagent_run_notifications（主键 =
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0073-subagent-notify-outbox.sql';
   assert.ok(files.includes(file), '0073-subagent-notify-outbox.sql 存在');
-  assert.equal(files[files.length - 3], file, '0073 不再是末位（0074-api-tokens-kind 追加在它后面，连续无空洞）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 2, '0073 号 = MIGRATION_HEAD - 2（head 已进位到 75）');
+  assert.equal(files[files.length - 4], file, '0073 不再是末位（0074-api-tokens-kind 追加在它后面，连续无空洞）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 3, '0073 号 = MIGRATION_HEAD - 3（head 已进位到 76）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // ① 建表 + 主键 = 子 run id（幂等来源）
@@ -3294,8 +3298,9 @@ test('迁移 0075-chat-sessions-subject：chat_sessions 加三个可空列（sub
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0075-chat-sessions-subject.sql';
   assert.ok(files.includes(file), '0075-chat-sessions-subject.sql 存在');
-  assert.equal(files[files.length - 1], file, '0075 是当前末位迁移（新迁移一律追加在其后）');
-  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD, '0075 号 = MIGRATION_HEAD');
+  assert.equal(files[files.length - 2], file, '0075 不再是末位（0076-transcript-channels 追加在它后面，连续无空洞）');
+  // #1347 追加 0076 后 0075 不再是 head ⇒ head 断言随最新迁移走（与 0073/0074 块同形）。
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD - 1, '0075 号 = MIGRATION_HEAD - 1（head 已进位到 76）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // #1340 评审 should-fix：先剥整行注释——正向 additive / 可执行语句 / 负向 NOT NULL・CHECK 断言
@@ -3332,4 +3337,77 @@ test('迁移 0075-chat-sessions-subject：chat_sessions 加三个可空列（sub
   assert.ok(!/subject_type/.test(csBlock), 'baseline chat_sessions 不得回写 subject_type（只走增量）');
   assert.ok(!/subject_id/.test(csBlock), 'baseline chat_sessions 不得回写 subject_id（只走增量）');
   assert.ok(!/\bmode\b/.test(csBlock), 'baseline chat_sessions 不得回写 mode（只走增量）');
+});
+
+// ---------------------------------------------------------------------------
+// 迁移 0076-transcript-channels（issue #1347 切片 A）：erix-agent 0.42–0.44 升成**必需**的两条
+// transcript 通道落盘。只做 expand——两张新表 + 一条共享序列的第二/第三个消费者；`transcript_rounds`
+// 一个字节都不动（不重编号、不换号源、不回填）。判据：
+//   ① 两张表都 `CREATE TABLE IF NOT EXISTS`（幂等可重放）；
+//   ② messages 的幂等键 `UNIQUE (transcript_key, round, seq)` + `ext_id` **部分**唯一索引
+//      （没带 extId 的行必须能共存）+ `(transcript_key, append_seq)` 读侧索引；
+//   ③ events 的幂等键 `UNIQUE (transcript_key, event_key)` + `(transcript_key, append_seq)` 索引；
+//   ④ 两表 `append_seq` 都默认取 **0016 那条全局序列** `transcript_rounds_append_seq_seq` ⇒ 跨三通道
+//      单调（读侧合并的定序真相）；轮通道自己仍取同一条 ⇒ 号源没被「另起一条」；
+//   ⑤ 零数据变更、不动 `transcript_rounds`、不写 BEGIN/COMMIT、超时用 `SET LOCAL`；
+//   ⑥ 末尾守卫（DO + RAISE EXCEPTION，键与定序漂了当场失败）+ 重放证据块；
+//   ⑦ baseline 冻结：`docs/data/schema.sql` 不含两张新表的任何痕迹；头注引用 #1347。
+// ---------------------------------------------------------------------------
+test('迁移 0076-transcript-channels：transcript_messages / transcript_events 两张新表 + 共享 append_seq 号源（expand，存量轮账本零改动）', () => {
+  const dir = path.join(HERE, '../../deploy/migrations');
+  const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
+  const file = '0076-transcript-channels.sql';
+  assert.ok(files.includes(file), '0076-transcript-channels.sql 存在');
+  assert.equal(files[files.length - 1], file, '0076 是当前末位迁移（新迁移一律追加在其后）');
+  assert.equal(Number(file.slice(0, 4)), MIGRATION_HEAD, '0076 号 = MIGRATION_HEAD');
+
+  const sql = fs.readFileSync(path.join(dir, file), 'utf8');
+  const noComment = sql.replace(/^\s*--.*$/gm, '');
+  // ① 幂等建表
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS transcript_messages/, 'messages 通道幂等建表（IF NOT EXISTS）');
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS transcript_events/, 'events 通道幂等建表（IF NOT EXISTS）');
+  // ② messages 的两把唯一键 + 读侧索引
+  assert.match(noComment, /UNIQUE \(transcript_key, round, seq\)/, 'messages 幂等键 = (transcript_key, round, seq)');
+  assert.match(noComment, /CREATE UNIQUE INDEX IF NOT EXISTS transcript_messages_key_ext_id_uq\s+ON transcript_messages \(transcript_key, ext_id\)\s+WHERE ext_id IS NOT NULL/s,
+    'ext_id 是第二唯一键，且必须是**部分**索引（没带 extId 的行要能共存）');
+  assert.match(noComment, /CREATE INDEX IF NOT EXISTS transcript_messages_key_append_seq_idx\s+ON transcript_messages \(transcript_key, append_seq\)/s,
+    'loadMessages 的谓词 + 排序要有走得了的索引（按 append_seq，不按时间）');
+  assert.match(sql, /round\s+integer\s+NOT NULL CHECK \(round >= 0\)/, 'round 非负（与轮通道同口径）');
+  assert.match(sql, /seq\s+integer\s+NOT NULL CHECK \(seq >= 0\)/, 'seq 非负（轮内 0 起）');
+  assert.match(sql, /message\s+jsonb\s+NOT NULL/, 'message 是 jsonb 且必填（正文逐字存）');
+  assert.match(sql, /origin\s+text\s+NOT NULL/, 'origin 是写入方声明的必填来源');
+  // ②′ 评审 #1350 finding 5：**写侧守卫与这里的 CHECK 必须同尺** —— `ext_id` 的长度闸已拆
+  //（上游契约只要求非空字符串，旧的 `length(ext_id) <= 255` 比契约严 ⇒ 合法写会在 DB 腿被拒）。
+  assert.match(noComment, /ext_id\s+text,/, 'ext_id 只要求可空 text（形状由写侧守卫拒，不在 DB 叠更严的闸）');
+  assert.doesNotMatch(noComment, /length\s*\(\s*ext_id\s*\)/, '不得恢复 `length(ext_id) <= 255`（契约没上限）');
+  // ②″ 评审 #1350 finding 4：**未知顶层字段两头一致**靠这一列实现（守卫收、指纹算、读回摊平）。
+  const extraColumns = noComment.match(/extra\s+jsonb\s+NOT NULL DEFAULT '\{\}'::jsonb/g) ?? [];
+  assert.equal(extraColumns.length, 2, '两张表都必须有 `extra jsonb NOT NULL DEFAULT \'{}\'::jsonb`（未知顶层字段的家）');
+  assert.match(noComment, /kind\s+text\s+NOT NULL/, 'events 的 kind 是 NOT NULL ⇒ 写侧守卫必须要求非空串（#1350 finding 5）');
+  // ③ events 的幂等键 + 读侧索引
+  assert.match(noComment, /UNIQUE \(transcript_key, event_key\)/, 'events 幂等键 = (transcript_key, event_key)');
+  assert.match(noComment, /CREATE INDEX IF NOT EXISTS transcript_events_key_append_seq_idx\s+ON transcript_events \(transcript_key, append_seq\)/s,
+    'loadEvents 的谓词 + 排序要有走得了的索引');
+  assert.match(sql, /round\s+integer\s+CHECK \(round IS NULL OR round >= 0\)/, 'events 的 round 可空（契约：没有轮次上下文的事件可以不带）');
+  assert.match(sql, /payload\s+jsonb,/, 'payload 可空且原样存（不剥字段）');
+  // ④ 跨通道单调：两张新表都取 0016 那条全局序列，轮通道自己仍是同一条（号源没被另起）
+  const sharedDefaults = sql.match(/append_seq\s+bigint\s+NOT NULL DEFAULT nextval\('transcript_rounds_append_seq_seq'\)/g) ?? [];
+  assert.equal(sharedDefaults.length, 2, '两张新表的 append_seq 都必须默认 nextval(共享序列)（跨三通道单调）');
+  assert.doesNotMatch(noComment, /CREATE SEQUENCE/i, '不许另起一条序列——两条通道与轮通道必须同源取号');
+  assert.doesNotMatch(noComment, /ALTER TABLE transcript_rounds/i, '存量轮账本零改动（不加列、不换默认值、不重编号）');
+  // ⑤ 零数据变更 + 事务边界归 runner + 超时用 SET LOCAL
+  assert.doesNotMatch(noComment, /\b(INSERT|UPDATE|DELETE)\b/i, '本段不得含 INSERT/UPDATE/DELETE（零回填、零数据变更）');
+  assert.doesNotMatch(noComment, /^\s*BEGIN\s*;/im, '不写顶层 BEGIN');
+  assert.doesNotMatch(noComment, /^\s*COMMIT\s*;/im, '不写顶层 COMMIT');
+  assert.match(sql, /SET LOCAL lock_timeout/, 'lock_timeout 用 SET LOCAL（迁移 runner 单事务，不漏给后续语句）');
+  assert.match(sql, /SET LOCAL statement_timeout/, 'statement_timeout 用 SET LOCAL');
+  // ⑥ 守卫 + 重放证据（都是纯读）
+  assert.match(sql, /DO\s+\$\$/i, '必须有守卫块（键与定序漂了当场失败）');
+  assert.match(sql, /RAISE EXCEPTION/, '守卫必须 RAISE EXCEPTION 中止');
+  assert.match(sql, /RAISE NOTICE/, '末尾有重放证据块（纯读）');
+  // ⑦ 头注 + baseline 冻结
+  assert.match(sql, /#1347/, '头注释引用 issue #1347');
+  const baseline = fs.readFileSync(path.join(HERE, '../../docs/data/schema.sql'), 'utf8');
+  assert.ok(!/transcript_messages/.test(baseline), 'baseline 不得回写 transcript_messages（只走增量）');
+  assert.ok(!/transcript_events/.test(baseline), 'baseline 不得回写 transcript_events（只走增量）');
 });

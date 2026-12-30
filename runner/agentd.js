@@ -1555,6 +1555,54 @@ async function handleStoreRequest(ctx, method, args, deps = {}, writer = null) {
       log('info', 'store clearRecoveryRows', { session_key: key, cleared: r?.data?.cleared === true });
       return r.data; // {cleared:true|false}
     }
+    // ── issue #1347 切片 A：messages / events 两条**必需**通道（erix-agent 0.42/0.44）──
+    // 写者身份与轮通道完全同源（`assertSessionKey` + `writerQs` + `X-Claim-Token`），**只走 session 端点**：
+    // 这两张新表只有 transcript key 一列，没有 run 作用域兼容面（同恢复行的处置，别自己编一条旧路）。
+    // 返回体**原样透传**（写 `{inserted}` / 读 `{rows}`）：幂等判据、「非数组 ⇒ 抛」与冲突码的解读都在
+    // `runner/lib/store.js` 那一层，本层不拆包也不兜底（这里改形状 = 两层对形状各有理解）。
+    // 重试沿用 `withRetry` 缺省（无限退避）：这两条是**账本写**，与 `appendRound` 同档，
+    // 不是恢复行那种「写不上就换下一种降级」的辅助证据（那才有 `RECOVERY_ROWS_MAX_RETRIES`）。
+    case 'appendMessage': {
+      const key = assertSessionKey(w, args);
+      // 线上传输名与 `appendRecoveryRow` 一致（`args.record`），只有一个名字，不写 `?? args.row`。
+      const row = args?.record ?? null;
+      const r = await withRetry(
+        () => request('PUT', `/transcript/${encodeURIComponent(key)}/messages${writerQs}`, { body: row, claimToken: w.claimToken }),
+        { what: `appendMessage key=${key} pos=${String(row?.round)}:${String(row?.seq)}` },
+      );
+      return r.data; // {inserted:true|false}（幂等命中 = false，不是 2xx 空体）
+    }
+    case 'loadMessages': {
+      const key = assertSessionKey(w, args);
+      const r = await withRetry(
+        () => request('GET', `/transcript/${encodeURIComponent(key)}/messages${writerQs}`, { claimToken: w.claimToken }),
+        { what: `loadMessages key=${key}` },
+      );
+      log('info', 'store loadMessages', {
+        session_key: key, rows: Array.isArray(r?.data?.rows) ? r.data.rows.length : null,
+      });
+      return r.data; // {rows:[…]}；空 = {rows:[]}（**不是** 204/null，本站端点永不返 204）
+    }
+    case 'appendEvent': {
+      const key = assertSessionKey(w, args);
+      const row = args?.record ?? null;
+      const r = await withRetry(
+        () => request('PUT', `/transcript/${encodeURIComponent(key)}/events${writerQs}`, { body: row, claimToken: w.claimToken }),
+        { what: `appendEvent key=${key} event=${String(row?.eventKey)}` },
+      );
+      return r.data; // {inserted:true|false}
+    }
+    case 'loadEvents': {
+      const key = assertSessionKey(w, args);
+      const r = await withRetry(
+        () => request('GET', `/transcript/${encodeURIComponent(key)}/events${writerQs}`, { claimToken: w.claimToken }),
+        { what: `loadEvents key=${key}` },
+      );
+      log('info', 'store loadEvents', {
+        session_key: key, rows: Array.isArray(r?.data?.rows) ? r.data.rows.length : null,
+      });
+      return r.data; // {rows:[…]}
+    }
     default:
       throw new Error(`unknown store method: ${method}`);
   }

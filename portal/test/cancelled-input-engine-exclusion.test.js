@@ -41,17 +41,21 @@ test('#346 ②：站内 store 适配器 `readRoundRows` 引用常量（`load()` 
   assert.doesNotMatch(body, /AND NOT EXISTS \(/, 'SQL 里不许再出现第二份硬编码 NOT EXISTS');
 });
 
-test('#346 ③：第二个读面 `internal.js#getSessionTranscript` 也引用同一常量（引擎 resume 的真路径）', () => {
+test('#346 ③（#1350 finding 1 改口径）：第二个读面 `getSessionTranscript` 直接复用 `readLedgerRows`（不重写谓词）', () => {
   const src = readSrc('internal.js');
   const body = functionBody(src, 'export async function getSessionTranscript(', 'internal.js');
-  assert.match(src, /import \{ CANCELLED_INPUT_ENGINE_EXCLUSION \} from '\.\/transcript-store\.js'/,
-    'internal.js 必须从 transcript-store 导入谓词（不许本地重写）');
-  assert.match(body, /\$\{CANCELLED_INPUT_ENGINE_EXCLUSION\}/,
-    'getSessionTranscript 必须插值引用同一谓词——漏了它，真机第二个 run 会重做被取消的输入');
-  // 排除子句不许破坏 #338 的真 keyset 分页（该护栏自己钉着，这里只保证没被挤掉）。
-  assert.match(body, /WHERE transcript_key = \$1 AND \(round, append_seq\) > \(\$2::int, \$3::bigint\)/,
-    '(round, append_seq) 真 keyset 谓词必须原样保留');
-  assert.match(body, /LIMIT \$4/, 'LIMIT 参数位不得因插入谓词而漂移');
+  // 旧口径：本端点自己写一条 UNION SQL 并插值 `${CANCELLED_INPUT_ENGINE_EXCLUSION}`。
+  // 新口径：整个读面（轮腿 + messages 腿 + 合并）就是 `transcript-store.js#readLedgerRows`，
+  // 谓词只存在一处（`readRoundRows` 里）⇒ 本端点连「忘记插谓词」这个可能性都没了，
+  // 也不可能这里插了、那里没插（两面同一本账，#501 的不变式多了一个消费者）。
+  assert.match(src, /import \{ readLedgerRows \} from '\.\/transcript-store\.js'/,
+    'internal.js 必须从 transcript-store 导入共用合并读面（不许本地重写一份）');
+  assert.match(body, /await readLedgerRows\(pool, key\)/,
+    'getSessionTranscript 必须走那一条读面——漏了它，真机第二个 run 会重做被取消的输入');
+  // 反方向：这里不得出现第二份硬编码谓词，也不得回到旧的那条 UNION SQL。
+  assert.doesNotMatch(body, /AND NOT EXISTS \(|CANCELLED_INPUT_ENGINE_EXCLUSION/,
+    '端点里不许出现第二份取消谓词（无论是硬编码还是插常量）');
+  assert.doesNotMatch(body, /LIMIT \$4/, '分页已移到 JS 侧，不得遗留旧 SQL 的 LIMIT 参数位');
 });
 
 test('#346 ④：界面投影面**故意不过滤**（人要看得见自己说过什么，删除线由 DTO 的 cancelled 承载）', () => {

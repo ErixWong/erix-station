@@ -7,6 +7,9 @@ import { deriveSessionBoundModelColumn } from './fake-session-model-derive.js'; 
 import { SESSION_BOUND_MODEL_COLUMN } from '../src/llm.js'; // #1088：claim 的 UPDATE…RETURNING 桩需写 runs.model
 
 import { createSessionTextHandler } from './fake-session-text.js';
+// issue #1347 切片 A：`transcript_messages` / `transcript_events` 两条通道的共用仿真（与
+// `portal/test/transcript-store.test.js` 的 fakeClient 共用一份，判据不两处抄）。
+import { createChannelTables, handleTranscriptChannelSql } from './fake-transcript-channels.js';
 
 export class FakeInternalPool {
   constructor(seed = {}) {
@@ -25,6 +28,10 @@ export class FakeInternalPool {
     this.messages = seed.messages ?? [];
     this.events = seed.events ?? [];
     this.rounds = seed.rounds ?? [];
+    // issue #1347 切片 A：两条必需通道（迁移 0076）。`append_seq` 与轮记录**共用一个计数器**
+    //（`this._claim`）——真库是同一个序列（迁移 0016/0076），不共用就测不到「跨通道入档时序」。
+    this.channelTables = seed.channelTables
+      ?? createChannelTables({ nextSeq: () => ++this._claim, messages: seed.transcriptMessages ?? [], events: seed.transcriptEvents ?? [] });
     // ⚠ 快照表相关的桩（`checkpoints` 数组 + 四条 SQL 分支）已随 issue #640 删除；
     //   表由迁移 `0041` DROP，四个 /checkpoint* 端点也不再路由 ⇒ 这里没有可留的语义。
     this.approvals = seed.approvals ?? [];
@@ -614,6 +621,11 @@ export class FakeInternalPool {
       return { rows: [] };
     }
 
+    // ---- issue #1347 切片 A：messages / events 两条通道（transcript_messages / transcript_events）----
+    // 命中即返回（两张通道表的读写面；合并已移到 JS 侧，这里不再需要轮腿回调）。
+    const channelHit = handleTranscriptChannelSql(this.channelTables, sql, params);
+    if (channelHit) return channelHit;
+
     // ---- session transcript rounds（issue #81 P2：键 = transcript_key，唯一性 = (key, dedup_key)）----
     if (sql.includes('INSERT INTO transcript_rounds') && sql.includes('transcript_key')) {
       // 两条 INSERT 共用同一列清单，但参数个数不同：
@@ -669,6 +681,31 @@ export class FakeInternalPool {
         .map((x) => ({ round: x.round, record: x.record, folded_payload: x.folded_payload ?? null }));
       return { rows };
     }
+    // ---- 评审 #1350 finding 1：`getSessionTranscript` 改走 `transcript-store.js#readLedgerRows` ----
+    // 轮腿的 SQL 与引擎 `load()` **同一条**（`SELECT round, dedup_key, record, append_seq`，无 LIMIT、
+    // 无 keyset 谓词：跨通道合并后的行序不再是 `(round, append_seq)` 单调，分页在 JS 侧按**行身份**切）。
+    // 照 SQL 文本裁决：只有 SQL 里真写了 `NOT EXISTS` + `split_part` 才仿真 #346 的取消过滤——
+    // 产品漏写谓词时 fake **不替它兜底**，相应断言当场红。
+    // append_seq 是 bigint：真 pg 驱动当**字符串**返回，fake 同口径。
+    if (sql.includes('SELECT round, dedup_key, record, append_seq') && sql.includes('FROM transcript_rounds')) {
+      const seqOf = (x) => Number(x.append_seq ?? x.created_at ?? 0);
+      const cancelledIds = new Set(this.messages
+        .filter((m) => m.cancelled_at !== null && m.cancelled_at !== undefined)
+        .map((m) => String(m.id)));
+      let rows = this.rounds
+        .filter((x) => x.transcript_key === params[0])
+        .sort((a, b) => (a.round - b.round) || (seqOf(a) - seqOf(b)))
+        .map((x) => ({ round: x.round, dedup_key: x.dedup_key, record: x.record, append_seq: String(seqOf(x)) }));
+      if (/NOT EXISTS/i.test(sql) && /split_part/i.test(sql) && sql.includes("':input:'")) {
+        rows = rows.filter((r) => {
+          const dk = String(r.dedup_key ?? '');
+          if (!dk.includes(':input:')) return true;
+          return !cancelledIds.has(dk.split(':input:')[1] ?? '');
+        });
+      }
+      return { rows, rowCount: rows.length };
+    }
+
     // issue #338：session transcript 读面是**按行**的 `(round, append_seq)` 真 keyset。
     // 规矩：**照 SQL 文本裁决**——谓词写的是行值比较还是只比 round，由 SQL 自己说了算，
     // 不替产品兜底。旧语义分支留着不是「宽容」：恰恰相反，若 fake 只有 keyset 一支，

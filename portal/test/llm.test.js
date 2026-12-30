@@ -10,6 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+// #1347 切片 A：不碰通道 ⇒ 账本读多出的那一句 `transcript_messages` 回落成空表。
+import { emptyChannelBranch } from './fake-transcript-channels.js';
 import { createServer as createUpstreamStubServer } from 'node:http';
 import {
   maskKey,
@@ -900,6 +902,9 @@ test('postMessage lock order remains chat_sessions → llm-binding → container
       if (activityHit) return activityHit;
       // issue #1303 T10 评审 P1-3：用户发消息时清「父已被停住」的阻塞标记（同事务，不断言它）
       if (s.includes('notify_blocked_at')) return { rows: [], rowCount: 0 };
+      // #1347 切片 A：账本读现在多一条 messages 腿（本文件不碰通道 ⇒ 空表）。
+      const channelBranch = emptyChannelBranch(sql);
+      if (channelBranch) return channelBranch;
       throw new Error(`unexpected SQL: ${sql}`);
     },
     release() {},

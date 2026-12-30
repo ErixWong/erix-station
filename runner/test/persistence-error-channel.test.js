@@ -13,6 +13,8 @@
 //   ③ worker.js 源码哨兵 ⇒ 钉「接线还在」：删掉 `diagnostics` 那一段 ⇒ 事件又变回 0 行，本格变红。
 //      （行为格①**不会**因为摘掉本站接线而变红——它自己传了 diagnostics，所以必须有③。）
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
+import { createChannelStub } from '../../portal/test/fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,10 +27,14 @@ const read = (rel) => fs.readFileSync(path.join(RUNNER_DIR, rel), 'utf8');
 const TRANSCRIPT_KEY = 'sess-persistence-error-1'; // 引擎 store key = transcriptKey = sessionId（#81 P2）
 
 /** 引擎要求的最小 store：写必炸，其余空转（本用例只关心 appendRound 失败之后的事）。 */
-function brokenStore() {
+function brokenStore(loadImpl = () => []) {
   return {
     async appendRound() { throw new Error('fake: host rejected the round (1MB cap)'); },
-    async load() { return null; },
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    ...createChannelStub(),
+    // ⚠ 0.41+（上游 #1263 run-start-guard）：`load()` 必须是**数组**。回 `null` 不再被当成
+    //   「没有账本」，而是「占用读不准」⇒ run 在起跑前就被拒（见下面那一格 ①b）。
+    async load() { return loadImpl(); },
     // ⚠ 旧 `saveRunSnapshot` / `loadLatestRunSnapshot` 桩已随 issue #640 删（0.33.0 引擎不再调）。
   };
 }
@@ -73,6 +79,31 @@ test('① 真引擎在 store 写失败时经 diagnostics.error 上抛 persistenc
   assert.equal(event.operation, 'appendRound', 'operation 必须是失败的方法名——前端与排障都靠它分流');
   assert.equal(event.port, 'transcript', 'port 默认 transcript（引擎 `persistenceErrorEvent` 的默认值）');
   assert.equal(typeof event.error?.message, 'string');
+});
+
+// ①b 同一件桩的另一格（切片 A 随 0.44 补）：**读账本失败不许被吞成「空账本」**。
+// 上游 #1263 的 run-start-guard 在起跑前先探一次占用：`store.load()` 给不出数组 ⇒ 直接拒跑，
+// 连 `appendRound` 都没走到 ⇒ `diagnostics.error` 一次也不会响。本站的 store 真面（
+// `runner/lib/store.js`）对读面是 fail-closed 的（非数组 ⇒ 抛），所以这一格在真面不会命中；
+// 它钉的是「桩把 null 当空表」这个骗人写法：一旦有人这么写，run 会在起跑前死掉，
+// 本文件下面几格就全部变成假红。
+test('①b 0.44 run-start guard：store.load() 回 null ⇒ 起跑前就被拒（一次 diagnostics 都不响）', async () => {
+  const seen = [];
+  const outcome = await runToolLoop({
+    provider: textProvider(),
+    tools: [],
+    store: brokenStore(() => null),
+    executeTool: async () => 'ok',
+    diagnostics: { error: (event) => seen.push(event) },
+    config: {
+      input: { initialUserMessage: 'go' },
+      run: { runId: TRANSCRIPT_KEY, maxRounds: 2, completion: false },
+      timing: { retry: { attempts: 1, backoffBaseMs: 0, backoffMaxMs: 0 } },
+    },
+  }).catch((error) => ({ message: error?.message }));
+  assert.match(outcome?.message ?? '', /Ledger occupancy could not be read/,
+    `load() 回 null 必须被当成「占用读不准」而不是空账本，实得：${JSON.stringify(outcome)}`);
+  assert.deepEqual(seen, [], '这一路连 persistence_error 都不发（run 没起跑）——不要把本文件当成「通道消失了」');
 });
 
 // ---------------------------------------------------------------------------

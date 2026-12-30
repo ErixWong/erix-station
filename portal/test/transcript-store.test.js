@@ -17,11 +17,13 @@ import assert from 'node:assert/strict';
 import { createSessionTranscriptStore, appendUserInputTurn } from '../src/transcript-store.js';
 import { transcriptRecordKey, payloadFingerprint } from '../src/transcript-payload.js';
 import { splitPart } from './fake-transcript-rounds.js';
+// issue #1347 切片 A：两条必需通道的共用仿真（与 `fake-internal-pool.js` 共用一份）。
+import { createChannelTables, handleTranscriptChannelSql, channelFacts } from './fake-transcript-channels.js';
 import { transcriptStoreContract } from 'erix-agent/contract-tests';
 
 /** 记录 SQL 流水的内存 client；transcriptRows 模拟部分唯一索引 (transcript_key, dedup_key)。 */
-function fakeClient(rows = [], { cancelledMessageIds = [] } = {}) {
-  const state = { rows, insertAttempts: 0 };
+function fakeClient(rows = [], { cancelledMessageIds = [], channels = createChannelTables() } = {}) {
+  const state = { rows, insertAttempts: 0, channels };
   const cancelled = new Set(cancelledMessageIds);
   const order = [];
   const client = {
@@ -72,10 +74,18 @@ function fakeClient(rows = [], { cancelledMessageIds = [] } = {}) {
         });
         return { rows: [{ id: state.rows.length }], rowCount: 1 };
       }
+      // issue #1347 切片 A：messages / events 两条通道的表（本轮 fake 不扮轮记录的 append_seq，
+      // 需要「两侧都有 append_seq 的归并」时直接在种子里给 row 填 append_seq）。
+      {
+        const hit = handleTranscriptChannelSql(channels, sql, params, {
+          readRoundRows: ({ key }) => state.rows.filter((r) => r.transcript_key === key),
+        });
+        if (hit) return hit;
+      }
       throw new Error(`unexpected SQL: ${sql}`);
     },
   };
-  return { client, order, state };
+  return { client, order, state, channels, facts: () => channelFacts(channels) };
 }
 
 const KEY = 'session-uuid-1';
@@ -178,6 +188,13 @@ const sqlTrace = (order) => order.map((entry) => {
   if (s.startsWith('SELECT record FROM transcript_rounds')) return 'loadByDedupKey';
   if (s.startsWith('SELECT MAX(round)')) return 'loadMaxRound';
   if (s.startsWith('INSERT INTO transcript_rounds')) return 'appendRound';
+  // issue #1347 切片 A：`load`/`loadRawRows` 现在多一条**通道读**（合并投影的 messages 腿，
+  // `transcript-channels.js#selectMessageRows`）⇒ 单独一个标签，既不许被当成「又一次全量 load」，
+  // 也不许被归进轮记录那条腿（两者是不同的表）。
+  if (s.startsWith('SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra FROM transcript_messages')) return 'messagesChannelRead';
+  if (s.startsWith('SELECT event_key, kind, round, payload, invocation_id, ts, append_seq, extra FROM transcript_events')) return 'eventsChannelRead';
+  if (s.startsWith('INSERT INTO transcript_messages')) return 'appendMessage';
+  if (s.startsWith('INSERT INTO transcript_events')) return 'appendEvent';
   return `other:${s.slice(0, 24)}`;
 });
 
@@ -197,9 +214,12 @@ test('探针（a）：全新预写走点查快路径，全程不调 store.load�
   // **共用同一条 SELECT**，故在本流水里被 `sqlTrace` 认作一个 `load` 形状。这里是**恰好一条**（探针），
   // 不是引擎退回去 `store.load`；无多余读取的防护意图与旧版一致。
   assert.deepEqual(
-    sqlTrace(order), ['loadByDedupKey', 'loadMaxRound', 'load', 'appendRound'],
+    sqlTrace(order), ['loadByDedupKey', 'loadMaxRound', 'load', 'messagesChannelRead', 'appendRound'],
     `点查未命中 → MAX(round) → loadRawRows 探针（#501）→ appendRound；实际 SQL 流水：${sqlTrace(order).join(' → ')}`,
   );
+  // #1347 切片 A：那一条 `messagesChannelRead` 是探针读账本时的**合并投影腿**（与轮记录同一次读）。
+  // 它不是「引擎退回全量 load」：轮记录那条 SELECT 全程只有一条（上面那条 `load` 形状）。
+  assert.equal(sqlTrace(order).filter((t) => t === 'load').length, 1, '轮记录全量读恰好一条（探针）');
   assert.equal(state.rows.length, 1);
 });
 
@@ -270,11 +290,13 @@ test('探针（e）：两探针与 load/appendRound 同经**传入的事务 clie
   await store.appendRound(KEY, { round: 3, dedupKey: 'dk', messages: [] });
   assert.deepEqual(
     sqlTrace(seen),
-    ['loadByDedupKey', 'loadMaxRound', 'load', 'appendRound'],
-    '四次读写全部落在注入 client 上',
+    ['loadByDedupKey', 'loadMaxRound', 'load', 'messagesChannelRead', 'appendRound'],
+    '四次读写（+#1347 的合并投影腿）全部落在注入 client 上',
   );
   assert.deepEqual(seen.map((entry) => entry.params), [
     [KEY, 'dk'], [KEY], [KEY],
+    // #1347 切片 A：合并投影的通道读腿（只带 key，与轮记录同经这个注入 client ⇒ 事务红线不变）。
+    [KEY],
     [KEY, 'dk', 3, JSON.stringify({ round: 3, dedupKey: 'dk', messages: [] }), JSON.stringify([])],
   ]);
 });
@@ -435,12 +457,18 @@ function contractShapeFixture() {
     // 探针：产品实现直接引用（#157 契约断言逐条对真实适配器执行）。
     loadByDedupKey: store.loadByDedupKey,
     loadMaxRound: store.loadMaxRound,
+    // issue #1347 切片 A（erix-agent 0.42/0.44）：**必需面**的另四个方法——产品实现直接引用，
+    // 不另桩：幂等/冲突/守卫都是产品代码做的（`transcript-channels.js`），fake 只扮两张表。
+    appendMessage: (key, row) => store.appendMessage(key, row),
+    loadMessages: (key) => store.loadMessages(key),
+    appendEvent: (key, event) => store.appendEvent(key, event),
+    loadEvents: (key) => store.loadEvents(key),
     saveRunSnapshot: async (runId, snapshot) => { snapshots.set(runId, structuredClone(snapshot)); },
     loadLatestRunSnapshot: async (runId) => (snapshots.has(runId) ? structuredClone(snapshots.get(runId)) : undefined),
-    saveRunState: async (runId, state) => { runStates.set(runId, { ...structuredClone(state), runId }); },
-    loadRunState: async (runId) => (runStates.has(runId) ? structuredClone(runStates.get(runId)) : undefined),
-    markRunState: async (runId, status) => { statuses.set(runId, status); },
-    loadRunStateStatus: async (runId) => statuses.get(runId),
+    // ⚠ run-state 四个桩（saveRunState/loadRunState/markRunState/loadRunStateStatus）**已从夹具拿掉**：
+    //   erix-agent 0.44（上游 #1261 阶段 2-d）把这一族移出契约面，并正向钉住「契约面上不得再出现这四
+    //   个方法」⇒ 这里留着就是红。本站方法本体（`transcript-store.js` / IPC / 端点）仍在，
+    //   随 **#1347 切片 B** 一并删（删之前它们不属于契约面，不得在夹具里代理）。
   };
 }
 

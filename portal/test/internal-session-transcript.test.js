@@ -595,12 +595,76 @@ test('#338：cursor 形态非法 → 400 validation_failed + details.field=curso
     const big = await fetch(`${s.base}/api/internal/transcript/${key}?cursor=${encodeURIComponent('2:9007199254740993')}${qs.replace('?', '&')}`, { headers: h });
     assert.equal(big.status, 200, 'append_seq 超 MAX_SAFE_INTEGER 也不得报错（bigint 走字符串）');
     assert.deepEqual(seqOf((await big.json()).records), [], '该断点之后没有行 ⇒ 空页 + next_cursor=null');
-    // 对照：同 round、断点略靠前（2:1）⇒ 该 round 的行还在（证明不是「round > 2」语义）。
-    const mid = await (await fetch(`${s.base}/api/internal/transcript/${key}?cursor=${encodeURIComponent('2:1')}${qs.replace('?', '&')}`, { headers: h })).json();
+    // 对照：游标行不在账本里时按**合并后顺序**取第一条 append_seq 严格大于游标 seq 的行
+    // （评审 #1350 复审：不再退回 `(round, seq)` keyset；本现场 round 1 行 seq 2..5、round 2 行 seq 6..7
+    // ⇒ 游标 `2:5` 的后继正好是 round 2 两行）。
+    const mid = await (await fetch(`${s.base}/api/internal/transcript/${key}?cursor=${encodeURIComponent('2:5')}${qs.replace('?', '&')}`, { headers: h })).json();
     assert.deepEqual(seqOf(mid.records), [
       [2, `${key}:msg:2:0`],
       [2, `${key}:engine:round:2`],
-    ], '同 round 的后继行按 append_seq 断点续读');
+    ], '游标行缺席时按合并顺序的 append_seq > 游标 seq 续读（BigInt 比较）');
+  } finally {
+    await s.close();
+  }
+});
+
+// ── 评审 #1350 finding 1（BLOCKING 那条）：读侧合并顺序 = 上游 0.44 的**插值**口径 ──────────
+// 崩溃发生在轮 1：引擎只有 messages 通道的正文行落盘（轮 1 **没有**载体行）。宿主在崩溃之后补写
+// 轮边界行时盖的是那一刻的轮号（实测 `round: 0` 的 `:input:` 行）⇒ 按 `(round, append_seq)` 排序会把
+// 这条宿主行排在崩溃轮正文**之前** ⇒ 引擎看到尾部悬空 `tool_use` ⇒ 盲目重跑那个工具调用。
+// 判据：合并后轮 1 的正文行必须在 `round:0` 的宿主边界行之前；且这条顺序在**分页后仍然成立**
+// （不丢、不重、顺序与单页全等）。
+test('#1350 finding 1：崩溃轮的 messages 行排在宿主随后补写的 `round:0` `:input:` 行之前（跨页同序）', async () => {
+  const { pool, token, runId, sessionId } = seedClaimable();
+  const s = await startServer(pool);
+  try {
+    const ticket = await claimTicket(s, token);
+    const h = {
+      Authorization: `Bearer ${token}`,
+      'X-Claim-Token': ticket.claim_token,
+      'Content-Type': 'application/json',
+    };
+    const qs = `?run_id=${runId}`;
+    const key = sessionId;
+
+    // ① 先落盘：崩溃轮（轮 1）的正文行，带一个**没结清**的 `tool_use`。
+    const crashRow = {
+      round: 1, seq: 0, role: 'assistant', origin: 'model',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'shell', input: {} }] },
+      ts: '2026-12-30T00:00:00.000Z',
+    };
+    const putMsg = await fetch(`${s.base}/api/internal/transcript/${key}/messages${qs}`, {
+      method: 'PUT', headers: h, body: JSON.stringify(crashRow),
+    });
+    assert.equal(putMsg.status, 200);
+    assert.deepEqual(await putMsg.json(), { inserted: true });
+
+    // ② 后落盘：宿主的轮边界行（`:input:`，轮号 0 < 1，`append_seq` 却更大）。
+    const boundary = {
+      round: 0, roundKey: INPUT(key, 'm1'), dedupKey: INPUT(key, 'm1'),
+      messages: [{ role: 'user', content: [{ type: 'text', text: '那句被打断的输入' }] }],
+      ts: '2026-12-30T00:01:00.000Z',
+    };
+    const putRound = await fetch(`${s.base}/api/internal/transcript/${key}/rounds/0${qs}`, {
+      method: 'PUT', headers: h, body: JSON.stringify(boundary),
+    });
+    assert.equal(putRound.status, 200);
+
+    const single = await (await fetch(`${s.base}/api/internal/transcript/${key}${qs}`, { headers: h })).json();
+    assert.deepEqual(seqOf(single.records), [
+      [1, `${key}:msg:1:0`],
+      [0, INPUT(key, 'm1')],
+    ], '崩溃轮正文在前（旧实现按 `(round, append_seq)` 排序会给出相反顺序 ⇒ 引擎重跑悬空工具调用）');
+    assert.equal(single.records[0].messages[0].content[0].type, 'tool_use', '正文逐字回落到 `messages:[message]`');
+    assert.match(String(single.next_cursor), /^[0-9]+:[0-9]+$/, '游标形态仍是 `<round>:<append_seq>`');
+
+    // 分页：`limit=1` 逐页翻（与 `runner/agentd.js` 的循环同构），并集必须与单页**逐项全等**。
+    const pages = await readAllPages(s, h, key, qs, 1);
+    assert.deepEqual(seqOf(pages.flatMap((p) => p.records)), seqOf(single.records),
+      '跨页不丢不重、顺序与单页一致（游标只作行身份，不是全序断点）');
+    assert.equal(pages.length, 3, '两行 + 一个终止用的空页');
+    assert.notEqual(pages[0].next_cursor, pages[1].next_cursor, '每页游标必须前进（同一游标 = 死循环）');
+    assert.equal(pages.at(-1).next_cursor, null, '空页才 null');
   } finally {
     await s.close();
   }

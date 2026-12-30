@@ -16,6 +16,8 @@
 //
 // ⚠ 不要 import worker.js：它顶层有 fork / process.on 副作用（工单 §4-4 明令）。
 import test from 'node:test';
+// erix-agent 0.44 必需面：messages / events 两条通道的共用桩（与产品共用一把尺）。
+import { createChannelStub } from '../../portal/test/fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -80,6 +82,8 @@ function modelParamsOf(params) {
 function makeStore() {
   const records = new Map();
   return {
+    // erix-agent 0.44：messages / events 两条**必需**通道（缺一个引擎开场就拒）。
+    ...createChannelStub(),
     async appendRound(key, record) {
       if (!records.has(key)) records.set(key, []);
       records.get(key).push(record);
