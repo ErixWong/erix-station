@@ -61,8 +61,9 @@ test('extractNotOkBlocks：2 个 not ok ⇒ 切出 2 段，每段含 expected', 
 test('extractNotOkBlocks：not ok 块尾随行数受 contextLines 约束', () => {
   const text = ['not ok 1 - x', ...Array.from({ length: 40 }, (_, i) => `x${i}`)].join('\n');
   assert.equal(extractNotOkBlocks(text, 5).length, 1);
-  // 只带命中行 + 其后 5 行 = 6 行。
-  assert.equal(extractNotOkBlocks(text, 5)[0].length, 6);
+  // 只带命中行 + 其后 5 行 = 6 行，再加一行「块内已截断」标记（否则 diff 断在半截看不出来）。
+  assert.equal(extractNotOkBlocks(text, 5)[0].length, 7);
+  assert.match(extractNotOkBlocks(text, 5)[0][6], /块内已截断/);
 });
 
 test('extractNotOkBlocks：无 not ok ⇒ 空数组', () => {

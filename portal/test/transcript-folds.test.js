@@ -1,9 +1,9 @@
-// issue #1347 切片 C：`transcript_folds` 折叠通道的单测（纯内存，无 TEST_DATABASE_URL）。
+// issue #1347 切片 C：`transcript_folds` 折叠通道的单测（内存桩）+ 一条真库腿（TEST_DATABASE_URL）。
 // 覆盖：12 列往返保真（无 origin 键）· 同 foldId 幂等返回既有行/同 seq/不新增 · seq 从
 // 「通道 ∪ 轮记录 foldedFacts」播种不撞号 · 无 foldId 严格递增 · ON CONFLICT DO NOTHING 重读裁决 ·
 // 读侧投影（新行→foldedFacts、旧记录已有 foldedFacts 不覆盖、无 folds 行返回同一引用、
 // description 空不写 text、旧机械哨兵剥首行）。真库腿见文末（TEST_DATABASE_URL 缺则 skip）。
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createSessionTranscriptStore } from '../src/transcript-store.js';
@@ -11,6 +11,7 @@ import {
   foldRowWriteProblem, projectFoldFactsOntoRoundRecords, decodeFoldTextSentinel, mapFoldRow,
 } from '../src/transcript-folds.js';
 import { createFoldTables, handleTranscriptFoldSql } from './fake-transcript-folds.js';
+import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 
 const KEY = 'session-fold-1';
 
@@ -185,14 +186,17 @@ test('读侧投影：旧机械哨兵行的 text 剥掉哨兵首行', () => {
 
 function require_node_crypto_unused() { /* 已改顶层 import，保留占位删除 */ }
 
-// 真库腿（TEST_DATABASE_URL 缺则 skip）：真实 PG 上 appendFold 幂等 + seq 递增 + 唯一键。
-const DB = process.env.TEST_DATABASE_URL;
-test('真库：appendFold 幂等 + seq 递增（TEST_DATABASE_URL）', { skip: DB ? false : '无 TEST_DATABASE_URL' }, async () => {
-  const { Pool } = await import('pg');
-  const pool = new Pool({ connectionString: DB });
-  const key = `fold-real-${Date.now()}`;
-  const run = async (fn) => { const c = await pool.connect(); try { await c.query('BEGIN'); const r = await fn(c); await c.query('COMMIT'); return r; } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); } };
-  try {
+// 真库腿（TEST_DATABASE_URL 缺则 skip）：真实 PG（一次性库 + 全量迁移，与 api-tokens-db 同夹具）上
+// appendFold 幂等 + seq 递增。
+const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
+const SKIP_DB = URL_VALUE ? false : SKIP_WITHOUT_PG;
+const fixture = URL_VALUE ? createPgFixture(URL_VALUE, { prefix: 'wfold' }) : null;
+// 退出收台：夹具的 adminPool 不关就会把 `node --test` 子进程钉住直到 pg 的 idle 超时（实测多出 ~10s）。
+after(async () => { if (fixture?.adminPool) await fixture.adminPool.end(); });
+test('真库：appendFold 幂等 + seq 递增（TEST_DATABASE_URL）', { skip: SKIP_DB }, async () => {
+  await fixture.withFreshDatabase(async ({ pool }) => {
+    const key = `fold-real-${Date.now()}`;
+    const run = async (fn) => { const c = await pool.connect(); try { await c.query('BEGIN'); const r = await fn(c); await c.query('COMMIT'); return r; } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); } };
     const { insertFoldRow, selectFoldRows } = await import('../src/transcript-folds.js');
     const a = await run((c) => insertFoldRow(c, { key, fold: { foldId: 'r1', cutRound: 3, description: 'x' } }));
     const b = await run((c) => insertFoldRow(c, { key, fold: { foldId: 'r1', cutRound: 3, description: 'x' } }));
@@ -201,8 +205,5 @@ test('真库：appendFold 幂等 + seq 递增（TEST_DATABASE_URL）', { skip: D
     assert.equal(c2.seq, a.seq + 1, '不同 foldId 递增');
     const rows = await run((c) => selectFoldRows(c, { key }));
     assert.equal(rows.length, 2);
-  } finally {
-    await pool.query('DELETE FROM transcript_folds WHERE transcript_key = $1', [key]);
-    await pool.end();
-  }
+  }, { log: () => {} });
 });

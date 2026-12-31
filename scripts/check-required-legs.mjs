@@ -45,6 +45,14 @@ const REQUIRED_LEGS = [
     minPass: 6,
     retryOnFailure: 1,
   },
+  {
+    id: 'portal/test/transcript-folds.test.js',
+    why: '#1347 切片 C folds 通道真库腿：appendFold 幂等 + seq 递增 + 唯一键 '
+      + '（假库只按 SQL 文本裁决，真 PG 上才能钉住）',
+    argv: ['node', '--test', 'portal/test/transcript-folds.test.js'],
+    minPass: 12,
+    retryOnFailure: 1,
+  },
 ];
 
 /** 从一段 TAP 文本里取最后出现的 `# <kind> <n>` 汇总数字。 */

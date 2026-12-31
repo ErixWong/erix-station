@@ -377,7 +377,7 @@ instead run `npm run check:ci-legs` by hand locally or before a release (require
 It still really runs every entry of the "must really run" list and asserts `# skipped == 0` and that `pass` reaches the expected count;
 when `TEST_DATABASE_URL` is absent it names explicitly "these legs did not run this time" and exits rc=1 (never silently).
 
-The **three** currently wired in (only add a service; no new job, no matrix, no Playwright):
+The **four** currently wired in (only add a service; no new job, no matrix, no Playwright):
 
 - `portal/test/migrate-fresh-db.test.js` — empty database → baseline → bootstrap → all incremental migrations, 5 cases;
   bootstrap performs a `CREATE ROLE` and pg-fixture performs a `CREATE DATABASE` ⇒ the service account must be a superuser.
@@ -385,6 +385,9 @@ The **three** currently wired in (only add a service; no new job, no matrix, no 
   the SQL and seeds rows (`FOR UPDATE` can only lock rows that already exist), 7 cases; runs `CREATE SCHEMA` inside the injected database.
 - `portal/test/api-tokens-db.test.js` — #736's real-database leg for API tokens (the `revoked` predicate, the `last_used_at` window,
   `ON CONFLICT`). This document previously listed only two legs ⇒ the third was caught by `check:doc-impl`'s leg-name comparison (the exemption ledger entry was cancelled accordingly).
+- `portal/test/transcript-folds.test.js` — #1347 slice C's real-database leg for the folds channel (`appendFold` idempotence
+  by `foldId`, seq allocation, the unique keys), 12 cases; it builds its own fresh migrated database through `pg-fixture`
+  (previously it only had a skip-only `TEST_DATABASE_URL` branch) ⇒ the fourth was caught by `check:doc-impl`'s leg-name comparison too.
 
 **The fourth one that used to be here and is not anymore (#777 A6 deregistration / retirement note)**: `prune-checkpoints-db` — the real-database leg
  originally configured for `0034-prune-stale-run-checkpoints.sql`. Its **judgement target is gone as a whole**: the `run_checkpoints` table was dropped by migration
@@ -408,8 +411,8 @@ The standing "**a skip does not count as green**" gate: `scripts/check-required-
   while the "list ↔ workflow" leg has no machine comparison to this day.
 - **The criterion (if you build it, build it this way; **what this section writes is a tool proposal — today it must not be switched on as a gate**)**: parse from `.github/workflows/ci.yml` the set of **direct commands** appearing in all `run:` steps (recognise at least three shapes: `npm run test:integration:*`, `node --test <path>`, `npm run check:ci-legs`), normalise them against the `id`/`argv` of `REQUIRED_LEGS`, then compare; **if any single "direct command" of a target leg is missing, rc=1**, naming which entry is missing and on which side.
   - **Two things must be nailed down first, otherwise it is all false red the moment it ships**: ① **does indirect execution count** — `npm test` transitively runs many tests, but those do **not** count as a target leg's direct command; ② **where the "legitimately absent list" lives** — it must be a **named list carrying reasons, inside the same file** (for example add `absentInCi: <one-sentence reason>` on `REQUIRED_LEGS`); wording like "somewhere the document says it is not in CI", which needs human alignment, is not allowed.
-- **What running this criterion today would give** (do not misread a red as a regression): `REQUIRED_LEGS` has 3 entries, and the `run:` steps of `ci.yml` contain **none of them**
-  (verified right now via two routes: `grep -n 'npm run\|node --test' .github/workflows/ci.yml` ⇒ only comment lines and `npm test`; **an independent YAML parse as the second route** ⇒ the workflow has **7 `run:` steps**, `REQUIRED_LEGS` has **3 entries**, and the three target legs' **direct commands hit 0** (the missing ones are exactly `migrate-fresh-db`, `test:integration:prompts`, `api-tokens-db`); the gate itself has been out of CI since 261125)
+- **What running this criterion today would give** (do not misread a red as a regression): `REQUIRED_LEGS` has 4 entries, and the `run:` steps of `ci.yml` contain **none of them**
+  (verified right now via two routes: `grep -n 'npm run\|node --test' .github/workflows/ci.yml` ⇒ only comment lines and `npm test`; **an independent YAML parse as the second route** ⇒ the workflow has **7 `run:` steps**, `REQUIRED_LEGS` has **4 entries**, and the four target legs' **direct commands hit 0** (the missing ones are exactly `migrate-fresh-db`, `test:integration:prompts`, `api-tokens-db`, `transcript-folds`); the gate itself has been out of CI since 261125)
   ⇒ **a non-empty difference is expected**, which is why the parser must ship with a "legitimately absent list" (every leg that §4.1 of this document already declares as "not in CI" must be written into that list),
   otherwise it is all false red the moment it ships. This is also why it is a **tool** rather than a gate that can simply be switched on today.
 - **This ticket deliberately left it alone**: that thing is a parser (it must read YAML and settle the normalisation rules), not the gate itself; mixing it into this ticket would make a chunk of tool code jump out of a diff whose job is document correction.
