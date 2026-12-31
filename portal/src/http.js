@@ -4778,7 +4778,8 @@ async function handleSessionStream(req, res, ctx, sessionId) {
  * `opts.pendingToolCalls=true` 时，在历史补发之后额外回放本会话仍 `pending` 的 caller 工具调用
  * （§3.4「每次连接都补发 pending，caller 绝不漏答」），且**只发本次补发没覆盖到的**——见块内注释。
  */
-async function streamSessionEvents(req, res, ctx, sessionId, lastEventId, opts = {}) {
+// （`export` 仅为单测可直接驱动传输核心，避免真 HTTP + 定时器挂起；生产路径仍走内部调用。）
+export async function streamSessionEvents(req, res, ctx, sessionId, lastEventId, opts = {}) {
   const pendingToolCalls = opts.pendingToolCalls === true;
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
