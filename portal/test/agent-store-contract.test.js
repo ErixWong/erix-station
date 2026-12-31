@@ -189,9 +189,14 @@ test('recall：按轮区间与 pattern 过滤原始轮账本，返回匹配行�
   const { client } = fakeClient([]);
   const store = createAgentStore(client);
   const KEY = 'run-recall-1';
-  await store.appendRound(KEY, { round: 1, dedupKey: `${KEY}:r1`, text: 'alpha needle one' });
-  await store.appendRound(KEY, { round: 2, dedupKey: `${KEY}:r2`, text: 'beta needle two' });
-  await store.appendRound(KEY, { round: 3, dedupKey: `${KEY}:r3`, text: 'gamma no match' });
+  const row = (round, text) => ({
+    round,
+    dedupKey: `${KEY}:r${round}`,
+    messages: [{ role: 'assistant', content: [{ type: 'text', text }] }],
+  });
+  await store.appendRound(KEY, row(1, 'alpha needle one'));
+  await store.appendRound(KEY, row(2, 'beta needle two'));
+  await store.appendRound(KEY, row(3, 'gamma no match'));
 
   const all = await store.recall(KEY, 0, null, null);
   assert.match(all, /alpha needle one/);

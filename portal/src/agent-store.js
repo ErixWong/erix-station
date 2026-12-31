@@ -7,7 +7,7 @@
 // 组合口径（全部复用既有实现，不重造轮子、不复制 SQL 判据）：
 //   · 轮账本 + messages/events 两通道 + folds 通道 + dedup 点读 + max round —— `createSessionTranscriptStore(client)`
 //     （portal/src/transcript-store.js，与 runner 同一套引擎契约、同一份读法投影）。
-//   · 恢复行三件套 —— `createRecoveryRowStore(client)`（portal/src/recovery-rows.js，引擎同款幂等 upsert）。
+//   · 恢复行三件套 —— `createRecoveryRowStore(client)`（portal/src/transcript-store.js 导出，引擎同款幂等 upsert）。
 //   · recall —— 见下方 `recall`（直连 DB 简单版）。
 //
 // 方法面 = erix-agent 0.44 契约面（见 `runner/test/store-contract-surface.js`）：
@@ -15,19 +15,39 @@
 //   可选 rawRows 组 loadRawRows、fastPathProbes 组 loadByDedupKey / loadMaxRound、
 //   可选 folds 组 appendFold / loadFolds、recovery 三件套；外加 recall。
 //   **不含已退役的快照四方法**（markRunState / saveRunState / loadRunState / loadRunStateStatus，
-//   #1347 切片 D 起引擎不再调用、契约退役）。
+//   #1347 切片 B 起引擎不再调用、契约退役）。
 import { createSessionTranscriptStore, createRecoveryRowStore } from './transcript-store.js';
 
-// recall 的读法口径：与 runner `recall(r, fromRound, toRound, pattern)` 同形状。
-// portal 的端点级 recall（`portal/src/recall.js` 的 `recallTranscript`）是**重型的**——要 container /
-// user / claimToken 上下文并起一个回忆子代理，签名 `(r, fromRound, toRound, pattern)` 对不上，也不该
+// recall 的读法口径：与 runner `recall(r, fromRound, toRound, pattern)` 同形状（返回文本字符串）。
+// portal 的端点级 recall（`portal/src/internal.js#recallTranscript`）是**重型的**——要 container /
+// user / claimToken 上下文并查 run 作用域行，签名 `(r, fromRound, toRound, pattern)` 对不上，也不该
 // 在直连 store 里拉起子进程。这里按 runner 的语义实现**简单直连版**：读折叠前的原始轮账本
 // （复用 `loadRawRows` 的读法，同一份 SQL、不新造判据），按轮区间 `[fromRound, toRound]` 过滤、
-// 按 `pattern`（子串）过滤每行 JSON，返回**文本正文**（runner 侧返回的也是 `res.text` 字符串）。
+// 按 `pattern`（子串）过滤每行的正文文本，返回命中文本拼接串（与 runner 侧 `res.text` 同型）。
 function toIntOrNull(value) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
+}
+
+/** 从一条轮记录里抽正文文本：message.content 可以是字符串或 block 数组（只取 text 块）。 */
+function roundRecordText(record) {
+  const parts = [];
+  const pushContent = (content) => {
+    if (typeof content === 'string') {
+      if (content !== '') parts.push(content);
+      return;
+    }
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      if (block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
+        parts.push(block.text);
+      }
+    }
+  };
+  const messages = Array.isArray(record?.messages) ? record.messages : [];
+  for (const message of messages) pushContent(message?.content);
+  return parts.join('\n');
 }
 
 /**
@@ -71,7 +91,8 @@ export function createAgentStore(client) {
           if (to !== null && round > to) return false;
           return true;
         })
-        .map((record) => JSON.stringify(record))
+        .map((record) => roundRecordText(record))
+        .filter((text) => text !== '')
         .filter((text) => needle === null || needle === '' || text.includes(needle))
         .join('\n');
     },

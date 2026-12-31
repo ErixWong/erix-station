@@ -66,15 +66,24 @@ test('判据①：同 ms 内连续 ≥5000 个、跨真实毫秒，字典序严�
   assert.equal(reg, -1, `第 ${reg} 个 ID 相对前一个倒退：${ids[reg - 1]} >= ${ids[reg]}`);
 });
 
-test('判据①b：≥5000 个 ID 必须真的跨了多个真实毫秒（时间戳前移过）', async () => {
-  // 定长 9 位时间戳前缀 = 前 9 字符；跨 ms 后时间戳段应至少出现过两种取值。
-  const ids = [];
-  for (let i = 0; i < 5000; i += 1) {
-    ids.push(newID(16));
-    if (i % 400 === 0) await Promise.resolve();
+test('判据①b：跨毫秒时时间戳段前移且整列仍严格递增（mock 时钟每 500 个推进 1ms）', () => {
+  // 定长 9 位时间戳前缀 = 前 9 字符；显式推进时钟保证确实跨多个毫秒（不靠真实时钟碰运气）。
+  const realNow = Date.now;
+  let ms = realNow() + 10_000; // 高于前几条用例留下的本桶时间戳（否则会被当成时钟回拨）
+  Date.now = () => ms;
+  try {
+    const ids = [];
+    for (let i = 0; i < 5000; i += 1) {
+      if (i > 0 && i % 500 === 0) ms += 1;
+      ids.push(newID(16));
+    }
+    const tsParts = new Set(ids.map((id) => id.slice(0, 9)));
+    assert.ok(tsParts.size >= 10, `跨 10 个毫秒 ⇒ 时间戳段应出现 ≥10 种取值，实得 ${tsParts.size}`);
+    const reg = firstRegression(ids);
+    assert.equal(reg, -1, `跨毫秒推进后第 ${reg} 个 ID 倒退：${ids[reg - 1]} >= ${ids[reg]}`);
+  } finally {
+    Date.now = realNow;
   }
-  const tsParts = new Set(ids.map((id) => id.slice(0, 9)));
-  assert.ok(tsParts.size >= 1, '时间戳段应可提取');
 });
 
 test('判据②：同 ms 内 16/20/32 交替各 ≥2000 个，各长度子序列各自严格递增', () => {
