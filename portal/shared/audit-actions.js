@@ -632,6 +632,16 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '外部 token 取消 agent-api 会话上的活跃 run；target=run_id，details 记 session_id。', labelKey: 'audit.action.agent_api.run_cancelled',
     fields: Object.freeze(['session_id', 'run_id']),
   }),
+  Object.freeze({
+    action: 'agent_api.tool_result', namespace: 'agent_api', severity: 'normal',
+    readAudit: 'not_required', why: '外部 token 回带一个 caller 工具结果（CAS pending→done|error）或迟到结果被拒（status=timeout/cancelled）；target=call_id，details 只记 id/status/ok，不记结果正文。', labelKey: 'audit.action.agent_api.tool_result',
+    fields: Object.freeze(['session_id', 'run_id', 'call_id', 'status', 'ok']),
+  }),
+  Object.freeze({
+    action: 'agent_api.sse_connected', namespace: 'agent_api', severity: 'normal',
+    readAudit: 'not_required', why: '外部 token 成功连上 agent-api 会话 SSE 事件流；target=session_id，details 只记 id 与游标。', labelKey: 'audit.action.agent_api.sse_connected',
+    fields: Object.freeze(['session_id', 'last_event_id']),
+  }),
 ]);
 
 /** `admin.git_host_created` → `ADMIN_GIT_HOST_CREATED`（点号转下划线后大写）。 */

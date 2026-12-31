@@ -20,6 +20,8 @@ import { allocSeq } from './seq.js';
 import * as idempotency from './idempotency.js';
 import * as llm from './llm.js';
 import * as auth from './auth.js';
+import { notifySessionEvents } from './internal.js'; // #1359 评审：工具结果落库后推给在线 SSE 客户端
+import { clipToolResultPayload } from '../shared/tool-result-truncate.js'; // #1359 切片 2：caller 工具结果 20KiB 截断（§6.4）
 
 // ── 常量（设计 §6.1 / §6.4）─────────────────────────────────────────────────────
 // 引擎保留名：caller 工具不得与之冲突。切片 1 可枚举的保留名只有 `recall_read`（工具面白名单里
@@ -100,6 +102,23 @@ function badRequest(field, zh, en, details) {
 function notFound() {
   // 跨 token / 跨用户 / 不存在一律同一形状，不泄露存在性（§7.2）。
   return new SessionError('session_not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
+}
+// ── 工具结果端点的错误形状（§6.3 / §6.6，#1359）────────────────────────
+/** call_id 不存在或不属于该会话 ⇒ 404（不泄露存在性：不存在与跨会话同形）。 */
+function toolCallNotFound() {
+  return new SessionError('tool_call_not_found', '工具调用不存在', { httpStatus: 404, en: 'tool call not found' });
+}
+/** 已终态（done/error）且本次结果与已记录不一致 ⇒ 409（first-write-wins，§6.3）。 */
+function toolCallAlreadyResolved() {
+  return new SessionError('tool_call_already_resolved', '工具调用已终结且结果不同', {
+    httpStatus: 409, en: 'tool call already resolved',
+  });
+}
+/** timeout / cancelled ⇒ 迟到的结果一律拒收 409（§6.6 崩溃恢复口径）。 */
+function toolCallExpired() {
+  return new SessionError('tool_call_expired', '工具调用已过期（超时/取消）', {
+    httpStatus: 409, en: 'tool call expired',
+  });
 }
 
 /** 稳定序列化（对象键递归排序）——键序不同的等价请求体得到同一幂等 hash。 */
@@ -592,6 +611,161 @@ function clipTitle(text) {
   return t.length > 30 ? `${t.slice(0, 29)}…` : t;
 }
 
+// ── 工具结果端点（§6.3 / §6.6，#1359 切片 2）───────────────────────────────
+/**
+ * 比对已记录的终态结果与本次提交结果是否一致（幂等判定）。`storedRow.status` 反推 ok
+ * （done ⇒ ok:true、error ⇒ ok:false）；ok 不同直接判不一致。同 ok 比规范化 payload（
+ * stableStringify，键序无关）——写入时已经 clipToolResultPayload 同尺处理 ⇒ 同请求必得到同值。
+ */
+function resultPayloadMatches(storedRow, ok, clippedValue) {
+  const storedOk = storedRow.status === 'done';
+  if (storedOk !== ok) return false;
+  const storedVal = ok ? storedRow.result : storedRow.error;
+  return stableStringify(storedVal ?? null) === stableStringify(clippedValue ?? null);
+}
+
+/** call_id 形状（`atc_` ordered ID，varchar(32)）：非法形状→null⇒404（不让脏字符串进 DB）。 */
+function decodeToolCallId(raw) {
+  let id;
+  try { id = decodeURIComponent(raw || ''); } catch { return null; }
+  return /^atc_[A-Za-z0-9_-]{1,28}$/.test(id) ? id : null;
+}
+
+/**
+ * POST /api/agent/sessions/:id/tool-calls/:call_id/result —— 属主 token 回带一个 caller 工具结果。
+ *
+ * CAS `pending → done|error`（§6.3）：`UPDATE ... WHERE status='pending' RETURNING` 的 rowCount 裁决
+ * 并发（胜者写事件/审计；败者重读按幂等/409）。同事务写 `agent_tool_result` run_event（run_id=行的，
+ * seq 由 allocSeq 发号，client_event_id 稳定 `${call_id}:result`）与 `audit_log`（details 只放 id/status/ok）。
+ * 结果正文进模型上下文前按 §6.4 裁剪 20KiB。重复同结果幂等 200（不新增事件/审计）、异结果 409；
+ * timeout/cancelled 409 不改行；call_id 不存在/跨会话 404。
+ */
+async function submitToolCallResult(pool, { userId, subjectId, sessionId, callId, body }) {
+  await assertAgentSession(pool, { userId, subjectId, sessionId }); // 跨 token → 404 session_not_found
+  if (typeof body.ok !== 'boolean') {
+    throw badRequest('ok', 'ok 必须为布尔值', 'ok must be a boolean', { field: 'ok' });
+  }
+  const rawPayload = body.ok ? body.content : body.error;
+  if (!body.ok && rawPayload === undefined) {
+    throw badRequest('error', 'ok=false 时 error 必填', 'error is required when ok is false', { field: 'error' });
+  }
+  const clipped = clipToolResultPayload(body.ok, rawPayload); // §6.4 安全裁剪
+  const newStatus = body.ok ? 'done' : 'error';
+  // jsonb 列：done 写 result（error=null）、error 写 error（result=null）。
+  const resultCol = body.ok ? JSON.stringify(clipped.value ?? null) : null;
+  const errorCol = body.ok ? null : JSON.stringify(clipped.value ?? null);
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const upd = await client.query(
+      `UPDATE agent_tool_calls
+          SET status = $3, result = $4, error = $5, completed_at = now()
+        WHERE call_id = $1 AND session_id = $2 AND status = 'pending'
+        RETURNING id, run_id, session_id, status`,
+      [callId, sessionId, newStatus, resultCol, errorCol],
+    );
+    const won = upd.rows?.[0];
+    if (won) {
+      const evSeq = await allocSeq(client, sessionId);
+      const eventPayload = { call_id: callId, status: newStatus, ok: body.ok };
+      const evIns = await client.query(
+        `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
+         VALUES ($1, $2, $3, $4, 'agent_tool_result', $5, now())
+         ON CONFLICT (run_id, client_event_id) DO NOTHING
+         RETURNING ts`,
+        [won.run_id, sessionId, evSeq, `${callId}:result`, JSON.stringify(eventPayload)],
+      );
+      await auth.audit(client, {
+        actorId: userId, action: 'agent_api.tool_result', target: callId,
+        details: { session_id: sessionId, run_id: won.run_id, call_id: callId, status: newStatus, ok: body.ok },
+      });
+      await client.query('COMMIT');
+      // 落库后推给在线 SSE 客户端（#1359 评审）：只推胜出写入；幂等/冲突不推。
+      // 推送是 best-effort：已 COMMIT 的业务结果不因内存 hub 写失败而回报错误。
+      try {
+        notifySessionEvents(sessionId, [{
+          seq: evSeq, ts: evIns.rows?.[0]?.ts ?? new Date().toISOString(),
+          run_id: won.run_id, type: 'agent_tool_result', payload: eventPayload,
+        }]);
+      } catch { /* 在线连接断开等：持久事件已落库，客户端重连可补发 */ }
+      return { status: 200, body: { call_id: callId, status: newStatus } };
+    }
+    // rowCount=0：重读现有行裁决（并发败者 / 重复 / 过期 / 不存在）。
+    const cur = await client.query(
+      `SELECT status, result, error, run_id FROM agent_tool_calls WHERE call_id = $1 AND session_id = $2`,
+      [callId, sessionId],
+    );
+    const row = cur.rows?.[0];
+    if (!row) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw toolCallNotFound();
+    }
+    if (row.status === 'timeout' || row.status === 'cancelled') {
+      // §6.3：迟到结果拒收但必须审计（不改 agent_tool_calls 行、不写事件）；审计提交后再抛 409。
+      await auth.audit(client, {
+        actorId: userId, action: 'agent_api.tool_result', target: callId,
+        details: { session_id: sessionId, run_id: row.run_id, call_id: callId, status: row.status, ok: body.ok },
+      });
+      await client.query('COMMIT');
+      throw toolCallExpired();
+    }
+    await client.query('ROLLBACK').catch(() => {});
+    if (resultPayloadMatches(row, body.ok, clipped.value)) {
+      return { status: 200, body: { call_id: callId, status: row.status } }; // 幂等
+    }
+    throw toolCallAlreadyResolved();
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release?.();
+  }
+}
+
+// ── SSE 端点访问校验（§2.18.5 / §3.4，#1359）───────────────────────────
+// agent-api.js 不 import http.js（单向依赖）：本模块只做「路径判定 + 会话归属 + 游标校验」，
+// 真正的 `text/event-stream` 传输由 http.js `streamSessionEvents` 承担。
+/** `/api/agent/sessions/:id/events` 形状判定：命中返回解码后的 sessionId（非法 id→null），否则 null。 */
+export function isAgentSsePath(pathname) {
+  const m = /^\/api\/agent\/sessions\/([^/]+)\/events$/.exec(pathname);
+  return m ? decodeId(m[1]) : null;
+}
+/**
+ * SSE 访问校验：解码 id + assertAgentSession（跨 token 404）+ 每 token 限流 + Last-Event-ID
+ * 游标解析/越界。非 SSE 路径或非 GET 返回 null（调用方回落 routeAgentApi）。错误一律抛 SessionError
+ * （http.js 在写 SSE 头之前捕获 ⇒ 正常 JSON 错误）。返回 `{ sessionId, lastEventId }`。
+ */
+export async function assertAgentSseAccess({ method, pathname, query, headers, pool, session }) {
+  if (method !== 'GET') return null;
+  const sessionId = isAgentSsePath(pathname);
+  if (sessionId == null) return null;
+  const userId = session.user.id;
+  const subjectId = session.token.id;
+  assertTokenRateLimit(subjectId); // 与其余端点同口径限流（先于归属校验）
+  const s = await assertAgentSession(pool, { userId, subjectId, sessionId }); // 跨 token 404
+  const raw = headers?.['last-event-id'] ?? query?.get?.('last_event_id');
+  let lastEventId = null;
+  if (raw !== undefined && raw !== null && raw !== '') {
+    lastEventId = Number(raw);
+    if (!Number.isInteger(lastEventId) || lastEventId < 0) {
+      throw badRequest('Last-Event-ID', 'Last-Event-ID 必须为非负整数',
+        'Last-Event-ID must be a non-negative integer', { field: 'Last-Event-ID' });
+    }
+    if (lastEventId > Number(s.last_seq)) {
+      throw new SessionError('not_found', 'last_event_id 超出该会话范围', {
+        httpStatus: 404, en: 'last_event_id beyond session',
+      });
+    }
+  }
+  // §7.3：SSE 连接成功（校验通过、即将开流）写一条审计；失败连接不写。
+  await auth.audit(pool, {
+    actorId: userId, action: 'agent_api.sse_connected', target: sessionId,
+    details: { session_id: sessionId, last_event_id: lastEventId },
+  });
+  return { sessionId, lastEventId };
+}
+
 // ── 路由分发（§3.1，路径匹配 + 方法校验）──────────────────────────────────────────
 function methodNotAllowed() {
   return new SessionError('method_not_allowed', '请求方法不被允许', {
@@ -635,6 +809,22 @@ export async function routeAgentApi({ method, pathname, query, headers, body, po
     return createAgentSession(pool, { userId, subjectId, body: reqBody, headers, ctx });
   }
 
+  // GET /api/agent/sessions/:id/events —— SSE 事件流（#1359）。
+  // 正常 GET 已在 http.js 认证缝里由 `assertAgentSseAccess` + `streamSessionEvents` 流式接管（不走 sendJson）；
+  // 能落到这里的只有**非 GET** 方法（http.js 只在 method==='GET' 时拦），一律 405。
+  if (isAgentSsePath(pathname) !== null) throw methodNotAllowed();
+
+  // POST /api/agent/sessions/:id/tool-calls/:call_id/result —— 回带 caller 工具结果（#1359）。
+  const tcr = /^\/api\/agent\/sessions\/([^/]+)\/tool-calls\/([^/]+)\/result$/.exec(pathname);
+  if (tcr) {
+    if (method !== 'POST') throw methodNotAllowed();
+    const tcSessionId = decodeId(tcr[1]);
+    if (!tcSessionId) throw notFound();
+    const callId = decodeToolCallId(tcr[2]);
+    if (!callId) throw toolCallNotFound();
+    return submitToolCallResult(pool, { userId, subjectId, sessionId: tcSessionId, callId, body: reqBody });
+  }
+
   // /api/agent/sessions/:id[/sub]
   const m = /^\/api\/agent\/sessions\/([^/]+)(?:\/(messages|cancel))?$/.exec(pathname);
   if (!m) throw notFound(); // 命名空间内未知子路径 → 404
@@ -675,6 +865,6 @@ export function __resetAgentRateLimitsForTests() {
 
 export const __internals = {
   createAgentSession, continueAgentSession, getAgentSession, getAgentHistory, cancelAgentRun,
-  validateTools, validateText, deriveState, agentRequestHash, assertAgentSession,
-  AGENT_REQUEST_LIMIT, AGENT_MAX_ACTIVE_RUNS_PER_OWNER,
+  submitToolCallResult, validateTools, validateText, deriveState, agentRequestHash, assertAgentSession,
+  isAgentSsePath, assertAgentSseAccess, AGENT_REQUEST_LIMIT, AGENT_MAX_ACTIVE_RUNS_PER_OWNER,
 };

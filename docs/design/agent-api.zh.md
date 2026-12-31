@@ -120,7 +120,7 @@ GET /api/agent/sessions/:id/messages?after_seq=0
   - `agent_tool_call` —— 落 `run_events` 并带 `seq`；载荷 `{call_id, tool, args}`；
   - `agent_tool_result` —— 结果记录时落库；载荷 `{call_id, status, ok}`。
 - **待回传工具调用的重放**：每次连接（包括不带游标的首连）在历史重放之后都会发该会话 `pending` 的 `agent_tool_call` 事件，保证调用方不会漏掉还没回传的调用。`GET /api/agent/sessions/:id` 也返回 `pending_tool_calls[]` 作为读取兜底。
-- run 到终态时流**关闭**（同一会话起新 run 就是新流；调用方带游标重连）。
+- 流沿用现有会话传输生命周期（`docs/api/portal.md` §5）：15s 心跳、客户端断开前保持打开；run 到终态时**不**自动关闭（与浏览器会话流一致）。
 
 ### 3.5 错误码
 
@@ -275,8 +275,8 @@ agent API 会话里模型能看到的只有：
 
 - 每个工具调用有超时（默认 60s，可配）。超时：该调用置 `timeout`（CAS），模型收到一个工具错误结果（「工具超时」）以便改道——run **不**因工具超时判失败。
 - 等待期间 run 存活（这条路径没有 watchdog——定时跑的存活检查器；按 run 的墙钟超时仍生效）。
-- 超时/取消之后才到的结果：`409 tool_call_expired`，审计，不改状态。
-- 同一 `call_id` 重复回传：先到先得（对 `pending` 的 CAS），后来的 `409 tool_call_already_resolved`。
+- 超时/取消之后才到的结果：`409 tool_call_expired`，审计（`agent_api.tool_result`，`status` = `timeout`/`cancelled`），不改状态。
+- 同一 `call_id` 重复回传：先到先得（对 `pending` 的 CAS）；同一规范化结果幂等 `200`（不新增事件/审计），不同结果 `409 tool_call_already_resolved`。
 - 取消：该会话所有 `pending` 调用置 `cancelled`；run 中止。
 - 调用方断线：带 `Last-Event-ID` 重连 SSE 即重放 `agent_tool_call` 事件；首连也会收到 pending 的那些（§3.4）。
 
@@ -297,7 +297,7 @@ agent API 会话里模型能看到的只有：
 
 - **portal 执行器是 `agent_tool_calls`、`run_events`、`transcript_rounds` 的唯一写者**；Worker 只上报。
 - 单次工具调用的时序：(1) 一个事务插 `agent_tool_calls`（`status='pending'`，`seq` 来自 `chat_sessions.last_seq`）和 `agent_tool_call` 的 `run_events` 行；(2) 结果到达 → CAS `pending → done|error` + `agent_tool_result` 事件；(3) 该轮结束时引擎调 `appendRound` 写 transcript 账本——transcript 是对话正文唯一真相，`agent_tool_calls` 只是中转状态。
-- **崩溃恢复**：Worker 崩溃 / portal 重启时，该 run 所有 `pending` 调用置 `cancelled`，run 标 `failed`（不自动续跑）；迟到结果被拒（`409 tool_call_expired`）；重复结果幂等（首次写入后再来 ⇒ `409 tool_call_already_resolved`）。
+- **崩溃恢复**：Worker 崩溃 / portal 重启时，该 run 所有 `pending` 调用置 `cancelled`，run 标 `failed`（不自动续跑）；迟到结果被拒（`409 tool_call_expired`）并审计；同一规范化结果的重复回传幂等（`200`，不新增事件/审计），不同结果 `409 tool_call_already_resolved`。
 - **历史投影**：锚点 `seq` + transcript 投影正文 + `agent_tool_calls` 行按 `seq` 合并；`call_id` 唯一，所以模型可以并行两次调同一个工具。
 
 ## 7. 鉴权、隔离与审计
@@ -326,7 +326,7 @@ agent API 会话里模型能看到的只有：
 - **限流**：按令牌（请求/分）与按属主（portal 侧并发 run 数）；每会话同时一个活跃 run 由 `runs_one_active_per_session` 保证；请求体与 `tools` 声明有大小上限。
   - **v1 默认值（issue #1356 切片 1）**：进程内计数、单副本假设，**不新增 env 旋钮**——**每令牌每 60 秒窗口 60 次请求**（五个端点均适用，在路由入口按 `api_tokens.id` 计），以及**每属主最多 4 个并发 portal run**（`POST /api/agent/sessions` 带 `text` 与 `POST .../messages` 在建 run 前检查）。任一超限即 `429 rate_limited`（`retryable: true`）。
   - `tools` 声明大小**不在入口拒绝**（§6.4 clip、§6.1）：超长的 `description` / `input_schema` 原样存入 `runs.tool_snapshot`，由执行器构造 prompt 时裁剪。
-- **审计**：写操作（`POST /api/agent/sessions`、`.../messages`、`.../cancel`、`.../tool-calls/:id/result`）、SSE 连接、以及每次工具调用/回传写 `audit_log`（`action='agent_api.*'`，actor = 令牌属主，target = 会话 id）。切片 1 已落 `agent_api.session_created` / `agent_api.message_posted` / `agent_api.run_cancelled`，与业务写入**同一事务**（审计写失败即整个变更回滚）；`details` 只放 id 与计数——不放令牌值、不放工具参数、不放会话正文。**只读轮询（`GET` 会话/历史）不按请求逐条审计**（免得刷爆审计日志）；它们仍会节流更新 `api_tokens.last_used_at`。
+- **审计**：写操作（`POST /api/agent/sessions`、`.../messages`、`.../cancel`、`.../tool-calls/:id/result`）、SSE 连接（`agent_api.sse_connected`）、以及每次工具调用/回传写 `audit_log`（`action='agent_api.*'`，actor = 令牌属主；target 按动作：`session_created`/`message_posted`/`sse_connected` 为会话 id、`run_cancelled` 为 run id、`tool_result` 为 call id）。切片 1 已落 `agent_api.session_created` / `agent_api.message_posted` / `agent_api.run_cancelled`，与业务写入**同一事务**（审计写失败即整个变更回滚）；切片 2 落 `agent_api.tool_result`（迟到被拒的结果也记此动作，`status=timeout|cancelled`）与 `agent_api.sse_connected`（校验通过后、开流前写）；`details` 只放 id 与计数——不放令牌值、不放工具参数、不放会话正文。**只读轮询（`GET` 会话/历史）不按请求逐条审计**（免得刷爆审计日志）；它们仍会节流更新 `api_tokens.last_used_at`。
 - **日志与错误文本不含密钥**：令牌值、provider key、工具参数一律不出现在错误信封里。
 - **指标**（未决，§10）：活跃 portal run 数、run 时长、工具调用等待时长、令牌请求计数。
 
@@ -346,7 +346,7 @@ agent API 会话里模型能看到的只有：
 3. **调用方工具中转**：`agent_tool_calls` 表 + `agent_tool_call` / `agent_tool_result` SSE 事件 + pending 重放 + 结果端点 + 超时 / 取消 / 重复结果 CAS。
 4. **硬化**：并发上限、按令牌限流、吊销语义、prompt 注入包裹、真机 e2e（建会话 → 续跑 → 取历史 → SSE → 工具调用 → 取消）。
 
-> **实现状态** —— 认证缝 + `subject_type` 列（切片 0 前置）与**切片 2 的第一部分**已落地（issue #1356）：`portal/src/agent-api.js` 服务五个端点（建会话 / 续会话 / 查状态 / 取历史 / 取消），带幂等、§4.5 历史投影、§3.3 状态映射、§6.1 tools 校验、§7.2 跨令牌隔离，以及现有建 run 路径的 `agent_api` 拒绝闸。创建的 run 为 `executor='portal'`、`status='queued'`、带 `tool_snapshot`，且**不排入 `run_queue`**（切片 1 的 run 尚无执行器）。run 执行器（切片 1）、SSE 流（§2.18.5）与调用方工具中转（切片 3，含工具结果端点 §2.18.7）**尚未**实现。
+> **实现状态** —— 认证缝 + `subject_type` 列（切片 0 前置）、切片 1（5 个 REST 端点）与**切片 2（issue #1359：SSE 事件流 §2.18.5 与工具结果端点 §2.18.7）**已落地。`portal/src/agent-api.js` 服务五个 REST 端点（建会话 / 续会话 / 查状态 / 取历史 / 取消），带幂等、§4.5 历史投影、§3.3 状态映射、§6.1 tools 校验、§7.2 跨令牌隔离，以及现有建 run 路径的 `agent_api` 拒绝闸；创建的 run 为 `executor='portal'`、`status='queued'`、带 `tool_snapshot`，且**不排入 `run_queue`**。切片 2 新增 `GET .../events`（复用 §5 会话 SSE 传输、属主令牌限定，额外补发 pending `agent_tool_call` 并写 `agent_api.sse_connected` 审计）与 `POST .../tool-calls/:call_id/result`（CAS `pending → done|error` + `agent_tool_result` 事件 + `agent_api.tool_result` 审计同事务，结果按 §6.4 裁 20 KiB，事件落库后推送在线 SSE 客户端，迟到 timeout/cancelled 结果也审计）。**尚未**实现：portal run 执行器 / Worker / `runToolLoop`、取消实际 abort，以及**写** pending `agent_tool_calls` 行并发首条 `agent_tool_call` 事件的调用方工具中转（切片 3）。
 
 ## 10. 未决问题
 

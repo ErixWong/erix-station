@@ -247,3 +247,149 @@ test('#8 真库：INSERT INTO runs 抛错 ⇒ 会话/锚点/transcript/审计全
     }
   });
 });
+
+// ── ④ 切片 2 工具结果端点真库腿：CAS/幂等/JSONB/事务回滚/迟到审计 ─────────────────────
+async function seedAgentSession(pool, login) {
+  const { userId, tokenId } = await seedStack(pool, { login });
+  __resetAgentRateLimitsForTests();
+  const created = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: new URLSearchParams(),
+    headers: { 'idempotency-key': `k-${login}` }, body: { text: '跑一下工具', tools: [{ name: 'grep' }] },
+    pool, session: { user: { id: userId }, token: { id: tokenId } }, ctx: {},
+  });
+  assert.equal(created.status, 202);
+  return { userId, tokenId, sessionId: created.body.session_id, runId: created.body.run_id };
+}
+
+async function seedToolCall(pool, { sessionId, runId, status = 'pending' }) {
+  const lastSeq = Number((await rowsOf(pool, 'SELECT last_seq FROM chat_sessions WHERE id = $1', [sessionId]))[0].last_seq);
+  const seq = lastSeq + 1;
+  await pool.query('UPDATE chat_sessions SET last_seq = $2 WHERE id = $1', [sessionId, seq]);
+  const callId = `atc_${crypto.randomBytes(6).toString('hex')}`;
+  await pool.query(
+    `INSERT INTO agent_tool_calls
+       (id, call_id, session_id, run_id, seq, tool_name, args, status, created_at)
+     VALUES ($1, $2, $3, $4, $5, 'grep', '{"p":1}'::jsonb, $6, now())`,
+    [callId, callId, sessionId, runId, seq, status],
+  );
+  return callId;
+}
+
+const submitResult = (pool, { userId, tokenId, sessionId, callId, body }) => routeAgentApi({
+  method: 'POST', pathname: `/api/agent/sessions/${sessionId}/tool-calls/${callId}/result`,
+  query: new URLSearchParams(), headers: {}, body, pool,
+  session: { user: { id: userId }, token: { id: tokenId } }, ctx: {},
+});
+
+test('#1359 真库：工具结果 CAS 写 jsonb + run_event + 审计；同规范化结果幂等 200，异结果 409', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const st = await seedAgentSession(pool, 'ag-tool-ok');
+    const callId = await seedToolCall(pool, st);
+    const first = await submitResult(pool, { ...st, callId, body: { ok: true, content: { a: 1, b: 'x' } } });
+    assert.equal(first.status, 200);
+    assert.equal(first.body.status, 'done');
+    const row = (await rowsOf(pool, 'SELECT status, result, error, completed_at FROM agent_tool_calls WHERE call_id = $1', [callId]))[0];
+    assert.equal(row.status, 'done');
+    assert.deepEqual(row.result, { a: 1, b: 'x' }, 'jsonb 对象结构保留');
+    assert.equal(row.error, null);
+    assert.ok(row.completed_at, 'completed_at 已写');
+    const ev = await rowsOf(pool, "SELECT seq, client_event_id, payload FROM run_events WHERE type = 'agent_tool_result'");
+    assert.equal(ev.length, 1);
+    assert.equal(ev[0].client_event_id, `${callId}:result`);
+    const au = await rowsOf(pool, "SELECT actor_id, target, details FROM audit_log WHERE action = 'agent_api.tool_result'");
+    assert.equal(au.length, 1);
+    assert.equal(au[0].actor_id, st.userId);
+    assert.equal(au[0].target, callId);
+    const details = typeof au[0].details === 'string' ? JSON.parse(au[0].details) : au[0].details;
+    assert.equal(details.status, 'done');
+    assert.ok(!JSON.stringify(details).includes('"x"'), '审计不含结果正文');
+
+    // 同规范化结果（键序不同）⇒ 幂等 200，不新增事件/审计。
+    const dup = await submitResult(pool, { ...st, callId, body: { ok: true, content: { b: 'x', a: 1 } } });
+    assert.equal(dup.status, 200);
+    assert.equal((await rowsOf(pool, "SELECT count(*)::int AS n FROM run_events WHERE type = 'agent_tool_result'"))[0].n, 1);
+    assert.equal((await rowsOf(pool, "SELECT count(*)::int AS n FROM audit_log WHERE action = 'agent_api.tool_result'"))[0].n, 1);
+    // 异结果 ⇒ 409。
+    await assert.rejects(
+      () => submitResult(pool, { ...st, callId, body: { ok: true, content: 'different' } }),
+      (e) => e.code === 'tool_call_already_resolved' && e.httpStatus === 409);
+  });
+});
+
+test('#1359 真库：并发两个不同结果 ⇒ 一胜一 409，唯一事件/审计与胜者一致', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const st = await seedAgentSession(pool, 'ag-tool-race');
+    const callId = await seedToolCall(pool, st);
+    const results = await Promise.allSettled([
+      submitResult(pool, { ...st, callId, body: { ok: true, content: 'winner-a' } }),
+      submitResult(pool, { ...st, callId, body: { ok: false, error: 'winner-b' } }),
+    ]);
+    const ok = results.filter((r) => r.status === 'fulfilled');
+    const bad = results.filter((r) => r.status === 'rejected');
+    assert.equal(ok.length, 1, '恰好一个胜者');
+    assert.equal(bad.length, 1, '恰好一个败者');
+    assert.equal(bad[0].reason.code, 'tool_call_already_resolved');
+    assert.equal(bad[0].reason.httpStatus, 409);
+    const row = (await rowsOf(pool, 'SELECT status, result, error FROM agent_tool_calls WHERE call_id = $1', [callId]))[0];
+    assert.equal(row.status, ok[0].value.body.status);
+    const ev = await rowsOf(pool, "SELECT payload FROM run_events WHERE type = 'agent_tool_result'");
+    assert.equal(ev.length, 1);
+    const au = await rowsOf(pool, "SELECT details FROM audit_log WHERE action = 'agent_api.tool_result'");
+    assert.equal(au.length, 1);
+    const details = typeof au[0].details === 'string' ? JSON.parse(au[0].details) : au[0].details;
+    assert.equal(details.status, row.status);
+  });
+});
+
+test('#1359 真库：审计写失败 ⇒ 工具结果整笔回滚（行仍 pending、无事件/审计残留）', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const st = await seedAgentSession(pool, 'ag-tool-rb');
+    const callId = await seedToolCall(pool, st);
+    let armed = true;
+    const failingPool = {
+      query: (sql, params) => pool.query(sql, params),
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: async (sql, params) => {
+            if (armed && /INSERT INTO audit_log/.test(String(sql))) {
+              armed = false;
+              throw new Error('boom: audit insert failed');
+            }
+            return client.query(sql, params);
+          },
+          release: () => client.release(),
+        };
+      },
+    };
+    await assert.rejects(
+      () => submitResult(failingPool, { ...st, callId, body: { ok: true, content: 'will rollback' } }),
+      /boom: audit insert failed/);
+    const row = (await rowsOf(pool, 'SELECT status, result, error FROM agent_tool_calls WHERE call_id = $1', [callId]))[0];
+    assert.equal(row.status, 'pending', 'CAS UPDATE 必须回滚');
+    assert.equal(row.result, null);
+    assert.equal((await rowsOf(pool, "SELECT count(*)::int AS n FROM run_events WHERE type = 'agent_tool_result'"))[0].n, 0);
+    assert.equal((await rowsOf(pool, "SELECT count(*)::int AS n FROM audit_log WHERE action = 'agent_api.tool_result'"))[0].n, 0);
+  });
+});
+
+test('#1359 真库：timeout/cancelled 迟到结果 409 tool_call_expired + 审计，不改行不写事件', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const st = await seedAgentSession(pool, 'ag-tool-exp');
+    for (const status of ['timeout', 'cancelled']) {
+      const callId = await seedToolCall(pool, { ...st, status });
+      await assert.rejects(
+        () => submitResult(pool, { ...st, callId, body: { ok: true, content: 'late' } }),
+        (e) => e.code === 'tool_call_expired' && e.httpStatus === 409);
+      const row = (await rowsOf(pool, 'SELECT status, result FROM agent_tool_calls WHERE call_id = $1', [callId]))[0];
+      assert.equal(row.status, status, '不改行');
+      assert.equal(row.result, null);
+      const au = await rowsOf(pool, "SELECT target, details FROM audit_log WHERE action = 'agent_api.tool_result' AND target = $1", [callId]);
+      assert.equal(au.length, 1, '迟到结果必须审计');
+      const details = typeof au[0].details === 'string' ? JSON.parse(au[0].details) : au[0].details;
+      assert.equal(details.status, status);
+      assert.ok(!JSON.stringify(details).includes('late'), '审计不含结果正文');
+    }
+    assert.equal((await rowsOf(pool, "SELECT count(*)::int AS n FROM run_events WHERE type = 'agent_tool_result'"))[0].n, 0);
+  });
+});

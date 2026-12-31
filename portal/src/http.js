@@ -2020,6 +2020,17 @@ async function routeApi(req, res, ctx, url) {
     // cookie+Bearer ⇒ resolveSession 抛 400 ambiguous_credential；二者皆无 ⇒ 401；
     // container 令牌 ⇒ resolveSession 抛 403；未知/吊销/停用 ⇒ 401；agent_api ⇒ 认证通过。
     const agentSession = await requireSession(req, ctx);
+    // #1359 切片 2：`GET /api/agent/sessions/:id/events`（SSE）不能走 `sendJson`——交给会话 SSE 传输
+    // 核心 `streamSessionEvents`（与浏览器会话流共用一套传输，不另写第二套）。会话归属（跨 token 404）
+    // 与游标校验在 `agent-api.assertAgentSseAccess` 里做（agent-api.js 不 import http.js）；错误在写
+    // SSE 头之前抛 SessionError ⇒ 外层按普通 JSON 错误处理。非 SSE 路径返回 null ⇒ 回落下面的分发。
+    const agentSse = await agentApi.assertAgentSseAccess({
+      method: req.method, pathname, query: url.searchParams, headers: req.headers,
+      pool: ctx.pool, session: agentSession,
+    });
+    if (agentSse) {
+      return streamSessionEvents(req, res, ctx, agentSse.sessionId, agentSse.lastEventId, { pendingToolCalls: true });
+    }
     // 读体：仅写方法读 JSON（GET 无体）；方法校验在 agent-api 内做（405 与 400 的先后由分发层决定）。
     let agentBody = null;
     if (req.method === 'POST' || req.method === 'PUT') {
@@ -4751,6 +4762,25 @@ async function handleSessionStream(req, res, ctx, sessionId) {
     }
   }
 
+  return streamSessionEvents(req, res, ctx, sessionId, lastEventId, { pendingToolCalls: false });
+}
+
+/**
+ * 会话 SSE 传输核心（portal.md §5，issue #502/#1340 既有语义）：先注册（缓冲）→ DB 补发
+ * （Last-Event-ID / ?last_event_id）→ flush 后转 live → 快照帧 → 15s 心跳。
+ *
+ * 抽成独立函数供两条入口共用（#1359 切片 2，agent-api §3.4 / §2.18.5）：
+ *   - 浏览器 `GET /api/sessions/:id/events`（`handleSessionStream`，`pendingToolCalls:false`）；
+ *   - 对外 `GET /api/agent/sessions/:id/events`（`handleAgentSessionStream`，`pendingToolCalls:true`）。
+ * 认证/会话归属/游标越界校验由**调用方**先行完成（浏览器用 cookie 会话、agent 用 `assertAgentSession`
+ * 的跨 token 隔离），本函数只做「已知 sessionId + 已校验 lastEventId」之上的传输，不重复鉴权。
+ *
+ * `opts.pendingToolCalls=true` 时，在历史补发之后额外回放本会话仍 `pending` 的 caller 工具调用
+ * （§3.4「每次连接都补发 pending，caller 绝不漏答」），且**只发本次补发没覆盖到的**——见块内注释。
+ */
+// （`export` 仅为单测可直接驱动传输核心，避免真 HTTP + 定时器挂起；生产路径仍走内部调用。）
+export async function streamSessionEvents(req, res, ctx, sessionId, lastEventId, opts = {}) {
+  const pendingToolCalls = opts.pendingToolCalls === true;
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -4821,6 +4851,30 @@ async function handleSessionStream(req, res, ctx, sessionId) {
     snapshotFrames = rec.resync || cleaned ? [] : buildPartialSnapshotFrames({ sessionId });
   } else {
     internal.writeSseComment(res, 'connected'); // 首连不补发历史（§5.2.3 红线不变 ⇒ 也不发快照）
+  }
+  // §3.4（#1359）：pending caller 工具调用补发（仅 agent-api 流）。**只发本次补发没覆盖到的**：
+  // 已持久化的 `agent_tool_call` run_event 与 `agent_tool_calls.seq` 同 seq（§6.6 一事务写两行），
+  // 若其 seq > lastEventId，上面的历史补发已经发过它 ⇒ 再发就重复（评审盯「不要重复发已持久化的同一事件」）。
+  // 于是规则：首连（lastEventId=null，什么都没补发）⇒ 全部 pending 都发；重连 ⇒ 只发 seq ≤ lastEventId 的
+  //（那些上次连接见过、但 caller 仍未答，需再给它一次答题机会）。pending 行没有对应 run_event 的（relay
+  // 尚未写事件）seq 恒 > lastEventId，按首连口径也覆盖不到——那是「事件还没落库」的窗口，由 live hub 兜。
+  if (pendingToolCalls && !rec.resync && !cleaned) {
+    const pend = await ctx.pool.query(
+      `SELECT call_id, seq, tool_name, args FROM agent_tool_calls
+        WHERE session_id = $1 AND status = 'pending' ORDER BY seq ASC`,
+      [sessionId],
+    );
+    for (const row of pend.rows ?? []) {
+      if (rec.resync) break;
+      if (cleaned) return;
+      const seq = row.seq == null ? null : Number(row.seq);
+      if (lastEventId != null && seq != null && seq > lastEventId) continue; // 本次补发已发过
+      const data = JSON.stringify({
+        seq, session_id: sessionId, call_id: row.call_id, tool: row.tool_name, args: row.args ?? null,
+      });
+      internal.writeSseEvent(res, 'agent_tool_call', data, seq);
+      internal.markSessionClientSeq(rec, seq); // #1359 评审：防 goLive / live hub 双写同一 seq
+    }
   }
   if (cleaned) return; // 补发期间断开：连接已关，不再 goLive（rec 已摘除）/不再起心跳
   internal.sessionClientGoLive(sessionId, rec, replayedSeq);

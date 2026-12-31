@@ -825,9 +825,18 @@ export function registerSessionClient(sessionId, res) {
     set = new Set();
     sessionClients.set(sessionId, set);
   }
-  const rec = { res, buffer: [], live: false, resync: false, lastSeq: null };
+  const rec = { res, buffer: [], live: false, resync: false, lastSeq: null, emittedSeqs: new Set() };
   set.add(rec);
   return rec;
+}
+
+/**
+ * 记下「本连接已经直接写过」的 seq（#1359 评审：pending 工具调用补发 + live hub 双写竞态）。
+ * pending 回放绕过 hub 直接写 res；若同一事件在注册后的窗口里也进了 rec.buffer（或已转 live 后
+ * 又被 notify），goLive / notify 会再写一次。调用方写完后调本函数登记，两条写路径都跳过已登记 seq。
+ */
+export function markSessionClientSeq(rec, seq) {
+  if (rec && seq != null && rec.emittedSeqs) rec.emittedSeqs.add(Number(seq));
 }
 
 /**
@@ -850,6 +859,7 @@ export function sessionClientGoLive(sessionId, rec, sinceSeq = null) {
   for (const ev of events) {
     // `ev.seq != null` 是前提（#502 D-2 ①）：seq-less 碎片不参与「补发已含」判定，它必须发出去。
     if (sinceSeq != null && ev.seq != null && ev.seq <= sinceSeq) continue; // 补发已含
+    if (ev.seq != null && rec.emittedSeqs?.has(Number(ev.seq))) continue; // pending 回放已直接发过
     writeSessionEvent(rec.res, ev, sessionId);
     advanceLastSeq(rec, ev); // #502 D-2 ②：碎片不动水位线
   }
@@ -908,6 +918,7 @@ export function notifySessionEvents(sessionId, events) {
         resyncSessionClient(sessionId, rec);
         continue;
       }
+      if (ev.seq != null && rec.emittedSeqs?.has(Number(ev.seq))) continue; // pending 回放已直接发过
       writeSessionEvent(rec.res, ev, sessionId);
       advanceLastSeq(rec, ev); // #502 D-2 ②：碎片不动水位线
     }
