@@ -111,39 +111,30 @@ function fakeClient(seedRows = []) {
   return { client, state };
 }
 
-// 形状夹具：上游契约的 ROUND_1/2 **不带 dedupKey**，而产品 appendRound 必需 dedupKey ⇒ 写侧用
-// 权威 `transcriptRecordKey` 合成、读侧（load）剥回，其余方法直通真实适配器（探针/通道/恢复都是产品行为）。
+// 形状夹具（与 `portal/test/transcript-store.test.js` 同一取舍，station 既有的读侧形状）：
+//   · 上游契约的 ROUND_1/2 **不带 dedupKey** —— 产品 `agent-store.appendRound` 已真能接（按 runner
+//     `normalizeRoundRecord` 同口径推导幂等键落列、record 原样落盘）⇒ 夹具**不再**改写入参；
+//   · 但 station `load()` 以权威列把 `dedupKey` 合成进 record（0.15.0 契约①幂等判据依赖的 shape），
+//     与上游保真用例的 keyless 记录不一致 ⇒ 仅对「入参本来无键」的记录在读出时剥掉合成键。
 function agentStoreShapeFixture() {
   const { client } = fakeClient();
   const store = createAgentStore(client);
   const synthetic = new Set();
   return {
+    ...store,
     appendRound: async (key, record) => {
-      const dk = record?.dedupKey ?? record?.roundKey;
-      if (typeof dk === 'string' && dk !== '') return store.appendRound(key, record);
-      const made = transcriptRecordKey(key, record);
-      synthetic.add(made);
-      return store.appendRound(key, { ...record, dedupKey: made });
+      const hasOwnKey = (typeof record?.dedupKey === 'string' && record.dedupKey !== '')
+        || (typeof record?.roundKey === 'string' && record.roundKey !== '');
+      if (!hasOwnKey) {
+        synthetic.add(`${String(key)}:round:${Number.isInteger(record?.round) ? record.round : 0}`);
+      }
+      return store.appendRound(key, record);
     },
     load: async (key) => (await store.load(key)).map((record) => {
       if (!synthetic.has(record.dedupKey)) return record;
       const { dedupKey, ...rest } = record;
       return rest;
     }),
-    // 其余方法直通真实适配器（loadRawRows / 探针 / 两通道 / folds / 恢复 / recall）。
-    loadRawRows: (key) => store.loadRawRows(key),
-    appendEvent: (key, event) => store.appendEvent(key, event),
-    loadEvents: (key) => store.loadEvents(key),
-    appendMessage: (key, record) => store.appendMessage(key, record),
-    loadMessages: (key) => store.loadMessages(key),
-    appendFold: (key, fold) => store.appendFold(key, fold),
-    loadFolds: (key) => store.loadFolds(key),
-    loadByDedupKey: (key, dedupKey) => store.loadByDedupKey(key, dedupKey),
-    loadMaxRound: (key) => store.loadMaxRound(key),
-    appendRecoveryRow: (key, row) => store.appendRecoveryRow(key, row),
-    listRecoveryRows: (key) => store.listRecoveryRows(key),
-    clearRecoveryRows: (key) => store.clearRecoveryRows(key),
-    recall: (key, from, to, pattern) => store.recall(key, from, to, pattern),
   };
 }
 

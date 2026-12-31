@@ -47,6 +47,9 @@ function roundRecordText(record) {
   };
   const messages = Array.isArray(record?.messages) ? record.messages : [];
   for (const message of messages) pushContent(message?.content);
+  // 折叠原文（与 portal recall 的 collectRoundText 同口径）：foldedPayload 的 Message[] 也纳入检索面。
+  const folded = Array.isArray(record?.foldedPayload) ? record.foldedPayload : [];
+  for (const message of folded) pushContent(message?.content);
   return parts.join('\n');
 }
 
@@ -60,7 +63,21 @@ export function createAgentStore(client) {
 
   return {
     // ── 轮账本 + 两通道 + folds（直连 transcript-store，引擎同款契约）────────────────
-    appendRound: (key, record) => transcript.appendRound(key, record),
+    /**
+     * 追加一轮。与 runner 路径的 `normalizeRoundRecord`（runner/lib/ipc.js）同口径推导幂等键：
+     * 引擎契约记录可无 `dedupKey`/`roundKey`（ROUND_1 等），而 portal `appendRound` 以 dedupKey 为幂等键
+     * ⇒ 这里按 `dedupKey ?? roundKey ?? <key>:round:<round>` 算出键，经 `options.dedupKey` 落列；
+     * record 本体原样保真（契约往返逐字一致）。
+     */
+    appendRound(key, record) {
+      const dedupKey = typeof record?.dedupKey === 'string' && record.dedupKey !== ''
+        ? record.dedupKey
+        : (typeof record?.roundKey === 'string' && record.roundKey !== ''
+          ? record.roundKey
+          : `${String(key)}:round:${String(Number.isInteger(record?.round) ? record.round : 0)}`);
+      // 幂等键交给 appendRound 的 options 落 dedup_key 列，record 原样落盘（不污染记录形状）。
+      return transcript.appendRound(key, record, { dedupKey });
+    },
     load: (key) => transcript.load(key),
     loadRawRows: (key) => transcript.loadRawRows(key),
     appendEvent: (key, event) => transcript.appendEvent(key, event),

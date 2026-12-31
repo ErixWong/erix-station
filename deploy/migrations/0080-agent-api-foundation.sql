@@ -81,5 +81,5 @@ CREATE INDEX IF NOT EXISTS agent_tool_calls_run_status_idx
 
 COMMENT ON TABLE agent_tool_calls IS
     'agent-api §4.3：portal 执行体下 caller 提供工具的中继执行记录（#1354 切片 0）。'
-    || '主键 atc_ ordered ID（portal/src/id.js），call_id UNIQUE，seq 由 last_seq 分配器发号参与历史游标；'
-    || '与事件流镜像表 tool_calls 不重叠。created_at 由应用侧写、DDL 无 DB 时间戳默认。';
+    '主键 atc_ ordered ID（portal/src/id.js），call_id UNIQUE，seq 由 last_seq 分配器发号参与历史游标；'
+    '与事件流镜像表 tool_calls 不重叠。created_at 由应用侧写、DDL 无 DB 时间戳默认。';

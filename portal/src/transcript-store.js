@@ -273,8 +273,10 @@ export function createSessionTranscriptStore(client) {
      * ⚠ 继续复用**调用方事务里的同一个 client**（红线，勿换成 pool）：判冲突的那笔 SELECT 也必须
      *   落在同一事务里，否则「查既有 → 比对」与 INSERT 会跨事务撕裂。
      */
-    async appendRound(key, record) {
-      const dedupKey = record?.dedupKey ?? record?.roundKey;
+    async appendRound(key, record, options = {}) {
+      // options.dedupKey（issue #1354）：调用方（agent-store）可为引擎契约里**不带 dedupKey** 的记录
+      // 显式指定幂等键列值；落盘 record 原样保真（不把宿主合成的键塞回记录，契约往返逐字一致）。
+      const dedupKey = options?.dedupKey ?? record?.dedupKey ?? record?.roundKey;
       if (typeof dedupKey !== 'string' || dedupKey === '') {
         throw new Error('transcript store: record.dedupKey is required');
       }

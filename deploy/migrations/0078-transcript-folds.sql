@@ -63,5 +63,5 @@ CREATE INDEX IF NOT EXISTS transcript_folds_key_seq_idx
 
 COMMENT ON TABLE transcript_folds IS
     'erix-agent 0.44 折叠事实独立通道（issue #1347 切片 C）：十二列（无来源三键），'
-    || 'seq 由 store 在通道∪轮记录 foldedFacts 合并集上按 foldId 幂等 + 最大 seq+1 严格递增分配；'
-    || '不参与跨三表落盘序（自成一序），loadFolds 按本表 seq 升序。';
+    'seq 由 store 在通道∪轮记录 foldedFacts 合并集上按 foldId 幂等 + 最大 seq+1 严格递增分配；'
+    '不参与跨三表落盘序（自成一序），loadFolds 按本表 seq 升序。';
