@@ -53,6 +53,12 @@ function rateLimited(zh, en, details) {
 /** 每 token 固定窗口计数（超限 ⇒ 429）。入口级：不区分端点。 */
 function assertTokenRateLimit(tokenId) {
   const now = Date.now();
+  // 顺手清掉已过期窗口（评审 NIT #4）：否则吊销/不再使用的 token 条目会随进程寿命无限累积。
+  if (tokenRequestWindows.size > 512) {
+    for (const [id, entry] of tokenRequestWindows) {
+      if (now - entry.windowStart >= AGENT_REQUEST_WINDOW_MS) tokenRequestWindows.delete(id);
+    }
+  }
   const w = tokenRequestWindows.get(tokenId);
   if (!w || now - w.windowStart >= AGENT_REQUEST_WINDOW_MS) {
     tokenRequestWindows.set(tokenId, { windowStart: now, count: 1 });
@@ -66,9 +72,12 @@ function assertTokenRateLimit(tokenId) {
 }
 const tokenRequestWindows = new Map(); // tokenId → { windowStart, count }
 
-/** 每 owner 并发 portal run 上限：超限 ⇒ 429（建 run 前查，不占事务）。 */
-async function assertOwnerRunQuota(pool, userId) {
-  const res = await pool.query(
+/**
+ * 每 owner 并发 portal run 上限：超限 ⇒ 429。**必须在业务事务内、持有 owner advisory 锁之后调用**
+ * （评审 BLOCKING）：计数与建 run 之间不能有并发窗口，否则 N 个并发请求都读到 <4 然后各自建 run。
+ */
+async function assertOwnerRunQuota(client, userId) {
+  const res = await client.query(
     `SELECT count(*)::int AS n
        FROM runs r JOIN chat_sessions s ON s.id = r.session_id
       WHERE s.user_id = $1 AND r.executor = 'portal'
@@ -292,13 +301,17 @@ async function createAgentSession(pool, { userId, subjectId, body, headers, ctx 
       // LLM，没绑定的用户也该能先建好会话稍后再 continue（continue 自己会预检）。
       if (hasText) {
         await llm.assertFdeLlmReady(pool, userId, { gateway: ctx?.llmGateway ?? null });
-        // 评审 #5：真要起 run 前查每 owner 并发上限（超限 429 rate_limited，不建会话不建 run）。
-        await assertOwnerRunQuota(pool, userId);
       }
 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        // 评审 BLOCKING（cp-2612311035-fr282m #1）：每 owner 并发上限必须与「建 run」同临界区。
+        // 同 owner 的建 run 事务用 advisory 事务锁串行化，再在事务内计数 ⇒ 并发请求不会都读到 <4。
+        if (hasText) {
+          await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`agent_api_owner:${userId}`]);
+          await assertOwnerRunQuota(client, userId);
+        }
         const title = hasText && typeof text === 'string' ? clipTitle(text) : '';
         const ins = await client.query(
           `INSERT INTO chat_sessions
@@ -354,14 +367,13 @@ async function continueAgentSession(pool, { userId, subjectId, sessionId, body, 
     pool, { userId, endpoint, key, requestHash, log: ctx?.log ?? console },
     async (record) => {
       await llm.assertFdeLlmReady(pool, userId, { gateway: ctx?.llmGateway ?? null });
-      await assertOwnerRunQuota(pool, userId); // 评审 #5：同建会话，超限 429
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
         // 同会话续写串行化：先锁 session 行（同 postMessage 口径），再查活跃 run，避免并发双写撞
         // `runs_one_active_per_session` 唯一索引变成 500。
         await client.query('SELECT id FROM chat_sessions WHERE id = $1 FOR UPDATE', [sessionId]);
-        // 同会话已有活跃 run → 409 run_in_progress。
+        // 同会话已有活跃 run → 409 run_in_progress（先于 owner 配额，语义更准）。
         const active = await client.query(
           `SELECT id FROM runs WHERE session_id = $1 AND status IN ${ACTIVE_RUN_STATES} LIMIT 1`,
           [sessionId],
@@ -371,6 +383,9 @@ async function continueAgentSession(pool, { userId, subjectId, sessionId, body, 
             httpStatus: 409, en: 'a run is already active on this session',
           });
         }
+        // 评审 BLOCKING #1：owner 并发上限与建 run 同临界区（owner advisory 事务锁 + 事务内计数）。
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`agent_api_owner:${userId}`]);
+        await assertOwnerRunQuota(client, userId);
         const started = await startAgentRun(client, { sessionId, text, toolSnapshot: tools });
         // 评审 #6：发消息（起新 run）同事务留审计。
         await auth.audit(client, {
@@ -587,7 +602,8 @@ function decodeId(raw) {
   // 只解 UUID 形态（与会话主键同型）；非法 id → 404（不泄露存在性，路径不存在与非法同形）。
   // 评审 NIT（#9）：旧正则宽到 `[0-9a-fA-F-]{36}` ⇒ 36 个连字符也算合法 id（白一次 DB 往返）。
   // 换成与 sessions.js#UUID_RE 逐字同款的严格 UUID：形状不过 ⇒ null ⇒ 404。
-  const id = decodeURIComponent(raw || '');
+  let id;
+  try { id = decodeURIComponent(raw || ''); } catch { return null; } // 畸形 %xx ⇒ 404，不是 500
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : null;
 }
 function parseNonNegInt(v) {

@@ -54,23 +54,13 @@ async function seedStack(pool, { login }) {
      VALUES ($1, $2, $3, 'active', $4, NULL, false, true, false, false)`,
     [userId, login, await passwordHash(), roleId],
   );
-  const providerId = crypto.randomUUID();
-  await pool.query(
-    `INSERT INTO llm_providers (id, name, base_url, api_format, enabled)
-     VALUES ($1, $2, 'http://litellm.invalid:4000', 'openai', true)`,
-    [providerId, `prov-${login}`],
-  );
-  const modelId = crypto.randomUUID();
-  await pool.query(
-    `INSERT INTO llm_models (id, provider_id, model_id, name, type, tool_calling, enabled)
-     VALUES ($1, $2, 'gpt-test-main', 'GPT Test Main', 'text', true, true)`,
-    [modelId, providerId],
-  );
+  // 0010 起 llm_providers / llm_models 已改名为 *_retired，模型目录真相在 LiteLLM；
+  // fde_llm_bindings.provider_id / main_model_id 已改为 text（无本地 FK）⇒ 只种绑定行即可。
   await pool.query(
     `INSERT INTO fde_llm_bindings
        (fde_id, gateway, key_id, key_alias, state, generation, provider_id, api_key, main_model_id)
-     VALUES ($1, 'litellm', 'key-1', $2, 'active', 1, $3, 'sk-test-virtual-key', $4)`,
-    [userId, `alias-${login}`, providerId, modelId],
+     VALUES ($1, 'litellm', 'key-1', $2, 'active', 1, 'litellm-cred', 'sk-test-virtual-key', 'gpt-test-main')`,
+    [userId, `alias-${login}`],
   );
   const tokenRow = await mintToken(pool, {
     userId, name: `ci-${login}`, tokenHash: hashApiToken(generateApiToken()),

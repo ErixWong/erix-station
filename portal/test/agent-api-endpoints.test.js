@@ -94,6 +94,8 @@ class FakeAgentPool {
       return { rows: this.llmOk ? [{ ok: 1 }] : [] };
     }
 
+    // ── 每 owner 并发上限的 advisory 事务锁（`SELECT pg_advisory_xact_lock(hashtext($1))`）──
+    if (sql.includes('pg_advisory_xact_lock')) return { rows: [], rowCount: 1 };
     // ── 续会话事务内 session 行锁（`SELECT id FROM chat_sessions WHERE id = $1 FOR UPDATE`）──
     if (sql.includes('FROM chat_sessions WHERE id = $1 FOR UPDATE')) {
       const [id] = params;

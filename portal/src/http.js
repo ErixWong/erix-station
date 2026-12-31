@@ -1150,7 +1150,9 @@ export function createServer({
         return;
       }
       if (err instanceof sessions.SessionError) {
-        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        // issue #1356 评审 SHOULD-FIX：SessionError 默认不带 retryable（既有行为恒 false）；
+        // 显式挂 `retryable === true` 的（如 agent-api 的 429 rate_limited）必须透传，否则客户端读不到可重试。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), err.retryable === true, err.details));
         return;
       }
       if (err instanceof dirs.DirError) {

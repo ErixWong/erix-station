@@ -140,7 +140,7 @@ Envelope follows `docs/api/portal.md` §1.1 (`{code, message, retryable, details
 | 409 | `tool_call_expired` | The tool call already timed out / was cancelled |
 | 409 | `idempotency_key_reuse` | Same `Idempotency-Key` already **completed** with a different body (existing code, §1.4) |
 | 409 | `idempotency_conflict` | Concurrent requests with the same `Idempotency-Key` did not converge — the first execution is still in progress (`retryable: true`; retrying shortly returns its result) |
-| 429 | `rate_limited` | Per-token / per-session rate limit (existing code) |
+| 429 | `rate_limited` | Per-token request limit or per-owner concurrent portal-run cap exceeded (`retryable: true`; v1 defaults in §7.3) |
 
 Model/upstream failures happen **after** the `202` response: they surface as a `run_end` event with `error` (`llm_upstream_failed` etc.) and in the run record — never as a synchronous 502 on the `202` endpoint.
 

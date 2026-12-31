@@ -140,7 +140,7 @@ GET /api/agent/sessions/:id/messages?after_seq=0
 | 409 | `tool_call_expired` | 该工具调用已超时 / 已取消 |
 | 409 | `idempotency_key_reuse` | 同 `Idempotency-Key` 已完成但请求体不同（现有码，§1.4） |
 | 409 | `idempotency_conflict` | 同一 `Idempotency-Key` 的并发请求未收敛——首次执行仍在进行（`retryable: true`，稍后重试即拿首次结果） |
-| 429 | `rate_limited` | 按令牌 / 按会话限流（现有码） |
+| 429 | `rate_limited` | 超过每令牌请求限流或每属主并发 portal run 上限（`retryable: true`；v1 默认值见 §7.3） |
 
 模型/上游失败发生在 **`202` 之后**：它们以带 `error` 的 `run_end` 事件（`llm_upstream_failed` 等）和 run 记录呈现——不会在 `202` 端点上同步回 502。
 
