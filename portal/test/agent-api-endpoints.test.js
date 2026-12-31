@@ -190,7 +190,35 @@ class FakeAgentPool {
       this.runEvents.push({ run_id: runId, session_id: sessionId, seq: Number(seq), client_event_id: clientEventId, type, payload });
       return { rows: [], rowCount: 1 };
     }
-    if (sql.includes('FROM run_events')) return { rows: [] };
+    if (sql.includes('FROM run_events')) {
+      // 回放读（SSE streamSessionEvents）：params [sessionId, lastEventId]，seq > lastEventId、排除 partial_output。
+      // 写入测（INSERT）不读回；现有 5 端点不读 run_events ⇒ 仅影响显式 seed runEvents 的用例。
+      const sessionId = params[0];
+      const after = Number(params[1] ?? -1);
+      const rows = this.runEvents
+        .filter((e) => e.session_id === sessionId && Number(e.seq) > after && e.type !== 'partial_output')
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+      return { rows: rows.map((e) => ({ seq: e.seq, ts: e.ts, run_id: e.run_id, type: e.type, payload: e.payload })) };
+    }
+    // ── agent_tool_calls CAS UPDATE（#1359 工具结果端点）：params [callId, sessionId, status, result, error] ──
+    // result/error 入参是 JSON 字符串（jsonb 列写侧），存时 parse 回值模拟 jsonb 读侧。仅改仍 pending 的行。
+    if (sql.includes('UPDATE agent_tool_calls') && sql.includes("status = 'pending'") && sql.includes('RETURNING')) {
+      const [callId, sessionId, status, resultCol, errorCol] = params;
+      const r = this.agentToolCalls.find(
+        (x) => x.call_id === callId && x.session_id === sessionId && x.status === 'pending');
+      if (!r) return { rows: [], rowCount: 0 };
+      r.status = status;
+      r.result = resultCol == null ? null : JSON.parse(resultCol);
+      r.error = errorCol == null ? null : JSON.parse(errorCol);
+      r.completed_at = new Date().toISOString();
+      return { rows: [{ id: r.id, run_id: r.run_id, session_id: r.session_id, status }], rowCount: 1 };
+    }
+    // ── agent_tool_calls 重读（CAS rowCount 0 后裁决）：params [callId, sessionId]，按 call_id 定位 ──
+    if (sql.includes('FROM agent_tool_calls') && sql.includes('call_id = $1 AND session_id = $2')) {
+      const [callId, sessionId] = params;
+      const r = this.agentToolCalls.find((x) => x.call_id === callId && x.session_id === sessionId);
+      return { rows: r ? [{ status: r.status, result: r.result ?? null, error: r.error ?? null }] : [] };
+    }
     // ── agent_tool_calls pending / 历史（历史腿带 LIMIT $3，与锚点同窗）──
     if (sql.includes('FROM agent_tool_calls')) {
       const sessionId = params[0];
@@ -754,4 +782,179 @@ test('审计：create / continue / cancel 各写一条 audit_log，actor=userId�
   assert.equal(JSON.parse(byAction['agent_api.session_created'].details).tools_count, 1);
   assert.equal(byAction['agent_api.session_created'].target, created.body.session_id);
   assert.equal(byAction['agent_api.run_cancelled'].target, cancelled.body.run_id);
+});
+
+// ── #1359 切片 2：工具结果端点 POST /api/agent/sessions/:id/tool-calls/:call_id/result ──
+const TOOL_CALL_PATH = `/api/agent/sessions/${SESSION_ID}/tool-calls/atc_0001/result`;
+const toolCall = (o = {}) => ({
+  id: 'atc_0001', call_id: 'atc_0001', session_id: SESSION_ID, run_id: RUN_ID, seq: 5,
+  tool_name: 'grep', args: { p: 1 }, status: 'pending', result: null, error: null,
+  created_at: at(1), completed_at: null, ...o,
+});
+// 属主会话（subject_id=TOKEN_ID）+ 一个 pending 工具调用。
+const toolPool = (o = {}) => new FakeAgentPool({
+  sessions: [agentSessionRow({ last_seq: o.lastSeq ?? 10 })],
+  agentToolCalls: [o.toolCall ?? toolCall()],
+});
+const submit = (pool, body, path = TOOL_CALL_PATH, token = TOKEN_ID) => routeAgentApi({
+  method: 'POST', pathname: path, query: q(), headers: {}, body, pool, session: session(token), ctx: {},
+});
+
+test('工具结果 pending→done：200 {call_id,status} + 同事务写 agent_tool_result 事件与审计', async () => {
+  const pool = toolPool();
+  const out = await submit(pool, { ok: true, content: 'file matched 3 lines' });
+  assert.equal(out.status, 200);
+  assert.deepEqual(out.body, { call_id: 'atc_0001', status: 'done' });
+  const row = pool.agentToolCalls[0];
+  assert.equal(row.status, 'done');
+  assert.equal(row.result, 'file matched 3 lines');
+  assert.equal(row.error, null);
+  assert.ok(row.completed_at, 'completed_at 已写');
+  // run_event agent_tool_result：run_id=行的、payload 带 call_id/status/ok、client_event_id 稳定。
+  const ev = pool.runEvents.find((e) => e.type === 'agent_tool_result');
+  assert.ok(ev, '写入了 agent_tool_result 事件');
+  assert.equal(ev.run_id, RUN_ID);
+  assert.equal(ev.client_event_id, 'atc_0001:result');
+  assert.deepEqual(JSON.parse(ev.payload), { call_id: 'atc_0001', status: 'done', ok: true });
+  // audit_log：action agent_api.tool_result，details 只放 id/status/ok（不放结果正文）。
+  const au = pool.auditRows.find((a) => a.action === 'agent_api.tool_result');
+  assert.ok(au, '写入了审计');
+  const details = typeof au.details === 'string' ? JSON.parse(au.details) : au.details;
+  assert.deepEqual(details, { session_id: SESSION_ID, run_id: RUN_ID, call_id: 'atc_0001', status: 'done', ok: true });
+  assert.ok(!JSON.stringify(details).includes('file matched'), 'details 不含结果正文');
+});
+
+test('工具结果 pending→error（ok:false）：200 status:error，error 入 error 列', async () => {
+  const pool = toolPool();
+  const out = await submit(pool, { ok: false, error: 'ENOENT: no such file' });
+  assert.equal(out.status, 200);
+  assert.equal(out.body.status, 'error');
+  const row = pool.agentToolCalls[0];
+  assert.equal(row.status, 'error');
+  assert.equal(row.result, null);
+  assert.equal(row.error, 'ENOENT: no such file');
+  const ev = pool.runEvents.find((e) => e.type === 'agent_tool_result');
+  assert.deepEqual(JSON.parse(ev.payload), { call_id: 'atc_0001', status: 'error', ok: false });
+});
+
+test('重复同结果 ⇒ 幂等 200（不新增事件/审计）；异结果 ⇒ 409 tool_call_already_resolved', async () => {
+  const pool = toolPool();
+  await submit(pool, { ok: true, content: 'same' });
+  const evN = pool.runEvents.filter((e) => e.type === 'agent_tool_result').length;
+  const auN = pool.auditRows.filter((a) => a.action === 'agent_api.tool_result').length;
+  // 同结果重投 → CAS rowCount 0 → 重读 status=done 且 payload 一致 → 幂等 200。
+  const dup = await submit(pool, { ok: true, content: 'same' });
+  assert.equal(dup.status, 200);
+  assert.equal(dup.body.status, 'done');
+  assert.equal(pool.runEvents.filter((e) => e.type === 'agent_tool_result').length, evN, '幂等不新增事件');
+  assert.equal(pool.auditRows.filter((a) => a.action === 'agent_api.tool_result').length, auN, '幂等不新增审计');
+  // 异结果 → 409。
+  await assert.rejects(() => submit(pool, { ok: true, content: 'different' }),
+    (e) => e.code === 'tool_call_already_resolved' && e.httpStatus === 409);
+  // ok 翻转也算异结果。
+  await assert.rejects(() => submit(pool, { ok: false, error: 'same' }),
+    (e) => e.code === 'tool_call_already_resolved');
+});
+
+test('timeout / cancelled ⇒ 409 tool_call_expired（不改行、不写事件/审计）', async () => {
+  for (const st of ['timeout', 'cancelled']) {
+    const pool = toolPool({ toolCall: toolCall({ status: st }) });
+    await assert.rejects(() => submit(pool, { ok: true, content: 'late' }),
+      (e) => e.code === 'tool_call_expired' && e.httpStatus === 409, `${st} 应 409 expired`);
+    assert.equal(pool.agentToolCalls[0].status, st, `${st} 不改行`);
+    assert.equal(pool.runEvents.filter((e) => e.type === 'agent_tool_result').length, 0);
+    assert.equal(pool.auditRows.filter((a) => a.action === 'agent_api.tool_result').length, 0);
+  }
+});
+
+test('call_id 不属于该会话 ⇒ 404 tool_call_not_found；非法 call_id 形状 ⇒ 404', async () => {
+  const pool = toolPool();
+  // 同会话 id 但工具调用不存在（call_id 指向别的）。
+  await assert.rejects(
+    () => submit(pool, { ok: true, content: 'x' }, `/api/agent/sessions/${SESSION_ID}/tool-calls/atc_zzzz/result`),
+    (e) => e.code === 'tool_call_not_found' && e.httpStatus === 404);
+  // 非法形状（不是 atc_ 前缀）。
+  await assert.rejects(
+    () => submit(pool, { ok: true, content: 'x' }, `/api/agent/sessions/${SESSION_ID}/tool-calls/boom/result`),
+    (e) => e.code === 'tool_call_not_found' && e.httpStatus === 404);
+});
+
+test('跨 token 的会话 ⇒ 404 session_not_found（assertAgentSession 先于工具调用查询）', async () => {
+  // 会话归属 OTHER_TOKEN，用 TOKEN 去投结果 → assertAgentSession 失败。
+  const pool = new FakeAgentPool({
+    sessions: [agentSessionRow({ subject_id: OTHER_TOKEN_ID })],
+    agentToolCalls: [toolCall()],
+  });
+  await assert.rejects(() => submit(pool, { ok: true, content: 'x' }),
+    (e) => e.code === 'session_not_found' && e.httpStatus === 404);
+});
+
+test('结果正文 >20KiB ⇒ 入库前裁到 20KiB（头12+尾8，带省略标记）', async () => {
+  const pool = toolPool();
+  const big = 'H'.repeat(12288) + 'M'.repeat(20000) + 'T'.repeat(8192); // 40480 字节
+  await submit(pool, { ok: true, content: big });
+  const stored = pool.agentToolCalls[0].result;
+  assert.ok(stored.includes('[truncated'), '含截断标记');
+  assert.ok(Buffer.byteLength(stored.replace(/\n\n…\[truncated: \d+ bytes elided\]…\n\n/, ''), 'utf8') <= 20480, '保留内容 ≤ 20KiB');
+  assert.ok(stored.startsWith('H'.repeat(100)), '保留头部');
+  assert.ok(stored.endsWith('T'.repeat(100)), '保留尾部');
+});
+
+test('入参校验：ok 非布尔 400；ok:false 缺 error 400', async () => {
+  await assert.rejects(() => submit(toolPool(), { content: 'x' }),
+    (e) => e.code === 'validation_failed' && e.httpStatus === 400);
+  await assert.rejects(() => submit(toolPool(), { ok: false }),
+    (e) => e.code === 'validation_failed' && e.httpStatus === 400);
+});
+
+test('工具结果端点非 POST ⇒ 405 method_not_allowed', async () => {
+  const pool = toolPool();
+  await assert.rejects(() => routeAgentApi({
+    method: 'GET', pathname: TOOL_CALL_PATH, query: q(), headers: {}, body: null, pool, session: session(), ctx: {},
+  }), (e) => e.code === 'method_not_allowed' && e.httpStatus === 405);
+});
+
+// ── #1359 切片 2：SSE 端点路由/访问校验（routeAgentApi 侧；传输在 http.js streamSessionEvents）──
+test('GET /api/agent/sessions/:id/events 在 routeAgentApi 侧只有非 GET → 405（GET 由 http.js 流式接管）', async () => {
+  const pool = toolPool();
+  const evPath = `/api/agent/sessions/${SESSION_ID}/events`;
+  // POST /events 落到 routeAgentApi（http.js 只在 GET 时拦）→ 405。
+  await assert.rejects(() => routeAgentApi({
+    method: 'POST', pathname: evPath, query: q(), headers: {}, body: {}, pool, session: session(), ctx: {},
+  }), (e) => e.code === 'method_not_allowed' && e.httpStatus === 405);
+});
+
+test('assertAgentSseAccess：跨 token 404、非法游标 400、越界 404、首连 null、合法游标回传', async () => {
+  const { assertAgentSseAccess } = __internals;
+  const mk = (pool, token, extra = {}) => assertAgentSseAccess({
+    method: 'GET', pathname: `/api/agent/sessions/${SESSION_ID}/events`,
+    query: q(extra.query || {}), headers: extra.headers || {}, pool, session: session(token),
+  });
+  // 跨 token 404。
+  const cross = new FakeAgentPool({ sessions: [agentSessionRow({ subject_id: OTHER_TOKEN_ID, last_seq: 5 })] });
+  await assert.rejects(() => mk(cross, TOKEN_ID), (e) => e.code === 'session_not_found' && e.httpStatus === 404);
+  // 属主会话 last_seq=5。
+  const ok = () => new FakeAgentPool({ sessions: [agentSessionRow({ last_seq: 5 })] });
+  // 非法游标 400。
+  await assert.rejects(() => mk(ok(), TOKEN_ID, { query: { last_event_id: 'x' } }),
+    (e) => e.code === 'validation_failed' && e.httpStatus === 400);
+  // 越界 404。
+  await assert.rejects(() => mk(ok(), TOKEN_ID, { query: { last_event_id: '999' } }),
+    (e) => e.code === 'not_found' && e.httpStatus === 404);
+  // 首连无游标 → lastEventId null。
+  assert.deepEqual(await mk(ok(), TOKEN_ID), { sessionId: SESSION_ID, lastEventId: null });
+  // header 游标合法。
+  assert.deepEqual(await mk(ok(), TOKEN_ID, { headers: { 'last-event-id': '3' } }),
+    { sessionId: SESSION_ID, lastEventId: 3 });
+  // 非 events 路径 → null（回落分发）。
+  assert.equal(await assertAgentSseAccess({
+    method: 'GET', pathname: `/api/agent/sessions/${SESSION_ID}`, query: q(), headers: {}, pool: ok(), session: session(),
+  }), null);
+});
+
+test('isAgentSsePath：命中回 sessionId、非法 id→null、非 events→null', () => {
+  const { isAgentSsePath } = __internals;
+  assert.equal(isAgentSsePath(`/api/agent/sessions/${SESSION_ID}/events`), SESSION_ID);
+  assert.equal(isAgentSsePath('/api/agent/sessions/not-a-uuid/events'), null);
+  assert.equal(isAgentSsePath(`/api/agent/sessions/${SESSION_ID}/messages`), null);
 });
