@@ -290,7 +290,7 @@ Kept open continuously; on disconnect, reconnect with exponential backoff (1s→
 ### 4.4 Authentication, authorization, and audit
 
 - token generation: when the container is created, portal generates the plaintext (`crypto.randomBytes(32)` base64url), **stores only the hash** in `api_tokens` (`kind='container'`, `container_id`, `token_hash`) and **injects it into the container env `ERIX_STATION_TOKEN`** (D1'); rotation revokes the old `api_tokens` row and inserts a new one, and a revoked/mismatched token → `401 token_revoked` (issue #12). The legacy `containers.runner_token_hash` / `token_generation` / `rotated_at` columns were dropped by migration `0079` (issue #1345).
-- portal only **verifies** the hash and never again presents the plaintext to the container (direction reversed, outbound model); `revoked_at` / `rotated_at` record the revocation / rotation moments (schema.sql / model.md §1.4).
+- portal only **verifies** the hash and never again presents the plaintext to the container (direction reversed, outbound model); revocation is recorded by `api_tokens.revoked_at` / `containers.revoked_at`, and rotation is expressed by revoking the old `api_tokens` row and inserting a new one (model.md §1.4).
 - every internal request: portal validates the token → resolves the container → validates that the `:id` (run/approval) belongs to that container's user → the action is written to `audit_log` (`actor_id` is the container's owner; the key actions are approval creation / state convergence / heartbeat revocation responses and the like).
 - token leak handling: offboarding/revocation invalidates it at once (`401 token_revoked`); a rebuilt container gets a new token (§12).
 

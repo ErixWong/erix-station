@@ -290,7 +290,7 @@ agentd                          portal
 ### 4.4 认证、授权与审计
 
 - token 生成：建容器时 portal 生成原文（`crypto.randomBytes(32)` base64url），**仅存哈希**于 `api_tokens`（`kind='container'`、`container_id`、`token_hash`）并**注入容器 env `ERIX_STATION_TOKEN`**（D1'）；轮换 = 吊销旧 `api_tokens` 行 + 插新行，吊销/失配 → `401 token_revoked`（issue #12）。旧列 `containers.runner_token_hash` / `token_generation` / `rotated_at` 已由迁移 `0079` 删除（issue #1345）。
-- portal 只**校验**哈希、不再向容器出示原文（方向反转，出站模型）；`revoked_at` / `rotated_at` 记录吊销/轮换时刻（schema.sql / model.md §1.4）。
+- portal 只**校验**哈希、不再向容器出示原文（方向反转，出站模型）；吊销由 `api_tokens.revoked_at` / `containers.revoked_at` 记录，轮换由「吊销旧 `api_tokens` 行 + 插新行」表达（model.md §1.4）。
 - 每个 internal 请求：portal 校验 token → 解出容器 → 校验 `:id`（run/approval）归属该容器的用户 → 动作落 `audit_log`（`actor_id` 为容器属主；审批创建/状态收敛/心跳吊销响应等关键动作）。
 - token 泄漏处置：offboarding/吊销即失效（`401 token_revoked`）；容器重建时换新 token（§12）。
 
