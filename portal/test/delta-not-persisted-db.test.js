@@ -59,7 +59,7 @@ const withFreshDb = (fn) => fixture.withFreshDatabase(
  * 必填集合从 `docs/data/schema.sql` **现查**（不是凭印象）：
  *   `users` 只有 `login` 必填；`projects` 要 `user_id/name/repo_url/root_path/slot`
  *   （`name` 有 `^[a-z0-9][a-z0-9-]*$` 的 CHECK ⇒ tag 必须先 lowercase）；
- *   `containers` 要 `user_id/runner_token_hash/image/agent_version`；
+ *   `containers` 要 `user_id/image/agent_version`；
  *   `chat_sessions` 要 `user_id/project_id`；`run_queue` 要 `run_id/container_id`。
  * id 全部 uuid（`ids()` 的注释里记着第一版栽的跟头）。
  */
@@ -74,8 +74,8 @@ async function seedRunScene(pool, scene) {
     [scene.projectId, scene.userId, `p${scene.login}`, '~/projects/x'],
   );
   await pool.query(
-    `INSERT INTO containers (id, user_id, runner_token_hash, image, agent_version, status, fde_name, container_name)
-     VALUES ($1, $2, $3, 'img', '0.32.0', 'running', $4, $5)`,
+    `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
+     VALUES ($1, $2, 'img', '0.32.0', 'running', $4, $5)`,
     [scene.containerId, scene.userId, hashToken(TOKEN), scene.login, `fde-${scene.login}`],
   );
   await pool.query(

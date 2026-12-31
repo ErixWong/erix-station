@@ -1,10 +1,12 @@
-// issue #1339 / #1324 切片 0a：`authenticateContainer` 的「双认」（expand 期新旧两条认证路都通）。
+// issue #1339/#1345 / #1324 切片 0a→ 0c：`authenticateContainer` 的认证面。
+// 0c（#1345 contract）后旧列 containers.runner_token_hash 已由迁移 0079 删除 ⇒ 双认结束，只认 api_tokens。
 // 判据：
 //   ① api_tokens 命中（kind='container'）→ 成功，返回形状逐字段不变；
-//   ② 旧列回落（只种子 containers.runner_token_hash、api_tokens 无行）→ 仍成功；
+//   ② #1345：只种容器旧列数据、api_tokens 无行 → 401 token_invalid（旧列回落已结束，只有 api_tokens 能认证）；
 //   ③ api_tokens 令牌已吊销 / 容器 revoked_at / 容器 removed / 用户停用 ⇒ 401 token_revoked；
 //   ④ 未知 token / 空 token ⇒ 401 token_invalid；
 //   ⑤ kind='agent_api' 的 api_tokens 行**不**被容器通道认（#1340：hash 命中 agent_api 行 ⇒ 不是容器令牌 ⇒ 403 forbidden）。
+// #1345 旧列回落已删 ⇒ fake 不再扮旧列回落分支，无 api_tokens 行即认不了（另有一条去注释源码锁钉死）。
 // 隔离：注入 FakeInternalPool，不碰真实 DB。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,7 +20,7 @@ import { FakeInternalPool } from './fake-internal-pool.js';
 const TOKEN = 'tok_container_plain';
 const TH = hashToken(TOKEN);
 
-/** 一套最小现场：容器 + 用户 + 可选 api_tokens/roles；apiTokens 默认空（走回落）。 */
+/** 一套最小现场：容器 + 用户 + 可选 api_tokens/roles；apiTokens 默认空（旧列已退役 ⇒ 无行即认证不了）。 */
 function seed({ apiTokens = [], container = {}, user = {} } = {}) {
   const userId = 'u1';
   const containerId = 'c1';
@@ -29,8 +31,8 @@ function seed({ apiTokens = [], container = {}, user = {} } = {}) {
     }],
     roles: [{ id: 'r1', name: 'fde', description: 'FDE 角色' }],
     containers: [{
-      id: containerId, user_id: userId, runner_token_hash: 'legacy-unused-hash',
-      status: 'running', fde_name: 'alice', container_name: 'fde-alice', token_generation: 1,
+      id: containerId, user_id: userId,
+      status: 'running', fde_name: 'alice', container_name: 'fde-alice',
       ...container,
     }],
     apiTokens,
@@ -60,13 +62,14 @@ test('authenticateContainer：api_tokens(kind=container) 命中 → 成功，返
   assert.equal(ok.user.role_description, 'FDE 角色');
 });
 
-test('authenticateContainer：旧列回落（api_tokens 无行、只有 containers.runner_token_hash）→ 成功', async () => {
-  const { pool, userId, containerId } = seed({
-    container: { runner_token_hash: TH }, // 只有旧列命中，api_tokens 空 ⇒ 走回落分支
-  });
-  const ok = await authenticateContainer(pool, TOKEN);
-  assert.equal(ok.container.id, containerId);
-  assert.equal(ok.user.id, userId);
+test('authenticateContainer（#1345）：旧列已退役——只有容器行、api_tokens 无行 → 401 token_invalid（无回落，只有 api_tokens 能认证）', async () => {
+  // 旧列 containers.runner_token_hash 已由迁移 0079 删除 ⇒ 即使容器行在、令牌 hash 对得上旧列，
+  // 只要 api_tokens 无 kind='container' 行就认不了（旧回落结束）。
+  const { pool } = seed({ apiTokens: [] }); // 容器存在但没有任何 api_tokens 行
+  await assert.rejects(
+    () => authenticateContainer(pool, TOKEN),
+    (e) => e instanceof InternalError && e.status === 401 && e.code === 'token_invalid',
+  );
 });
 
 test('authenticateContainer：api_tokens 令牌已吊销（容器未吊销）→ 401 token_revoked', async () => {
@@ -92,7 +95,7 @@ test('authenticateContainer：用户非 active（api_tokens 命中）→ 401 tok
   await assert.rejects(() => authenticateContainer(pool, TOKEN), (e) => e.code === 'token_revoked');
 });
 
-test('authenticateContainer：未知 token（api_tokens 与旧列都不命中）→ 401 token_invalid', async () => {
+test('authenticateContainer：未知 token（api_tokens 无行）→ 401 token_invalid', async () => {
   const { pool } = seed({ apiTokens: [containerTokenRow()] }); // api_tokens 装的是 TH，但用别的 token 去认证
   await assert.rejects(
     () => authenticateContainer(pool, 'totally_unknown'),
@@ -167,6 +170,22 @@ test('#1339 阻断项3：源码锁——authenticateContainer 统一查询必含
   assert.match(block, /FROM api_tokens t/, '统一查询仍从 api_tokens 取行');
   assert.match(block, /kind\s*=\s*'container'/, "生产 WHERE 必须限定 kind = 'container'（否则假库不再筛 kind ⇒ 泄露）");
   assert.match(block, /COALESCE\(\s*t\.revoked_at\s*,\s*c\.revoked_at\s*\)/, '生产必须 COALESCE 合并令牌/容器吊销标记');
+});
+
+test('#1345 contract：源码锁——authenticateContainer 去注释后不再引用旧列/不查 containers（旧回落结束，只有 api_tokens 能认证）', async () => {
+  const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'internal.js'), 'utf8');
+  const start = src.indexOf('export async function authenticateContainer');
+  assert.ok(start > 0, '找到 authenticateContainer');
+  const end = src.indexOf('\nexport ', start + 1);
+  const block = src.slice(start, end > 0 ? end : undefined);
+  // 去掉行注释与块注释，只留下可执行代码（旧列名只应出现在注释里，不应出现在任何 SQL/代码里）。
+  const codeOnly = block
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  assert.doesNotMatch(codeOnly, /runner_token_hash/, 'authenticateContainer 可执行代码不得再引用旧列 runner_token_hash（已由迁移 0079 删）');
+  assert.doesNotMatch(codeOnly, /token_generation|rotated_at/, '不得再引用 token_generation / rotated_at');
+  assert.doesNotMatch(codeOnly, /FROM\s+containers\s+c/, '不得再直接 FROM containers c 认证（回落查询已删）');
+  assert.match(codeOnly, /FROM api_tokens t/, '唯一认证源仍是 api_tokens');
 });
 
 test('#1340：源码锁——agent_api 探测必须排除已吊销/属主停用（否则已吊销令牌被错判 403）', async () => {

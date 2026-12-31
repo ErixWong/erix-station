@@ -1,9 +1,10 @@
-// issue #1339 / #1324 切片 0a：`onboardFde` 生成/轮换容器令牌时**双写** api_tokens（kind='container'）。
+// issue #1339 / #1345 / #1324：`onboardFde` 生成/轮换容器令牌时写 api_tokens（kind='container'）。
+// #1345（切片 0c contract）后旧列 containers.runner_token_hash / token_generation / rotated_at 已随迁移 0079 删除
+//   ⇒ 容器令牌唯一真值就是 api_tokens：轮换 = 按 container_id 吊销旧行 + 插新行（不再“双写旧列”）。
 // 判据：
-//   · 新建（库里没有 containers 行）→ 旧列 INSERT 之后，插一条 kind='container' 的 api_tokens 行；
+//   · 新建（库里没有 containers 行）→ INSERT containers 行（身份/状态）之后，插一条 kind='container' 的 api_tokens 行；
 //   · 轮换（库里有行、需重建）→ 先按 container_id 吊销旧容器令牌，再插新行；
-//   · 容器令牌 name=NULL（不参与 agent_api 的重名唯一约束）；container_id = 本次容器号；
-//   · 旧列 containers.runner_token_hash / token_generation / rotated_at 的写入保持不变（双写）。
+//   · 容器令牌 name=NULL（不参与 agent_api 的重名唯一约束）；container_id = 本次容器号。
 // 夹具沿用 provisioner-proxy-stale-960 的 onboardFde 全链假 pool（够跑到成功返回）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -54,7 +55,7 @@ function makePool({ dbRow = null, seedApiTokens = [], failMintOnce = false } = {
       return { rows: [{ id: 'u-alice', fde_name: 'alice', login: 'alice', status: 'active' }] };
     }
     if (s.startsWith('SELECT id, fde_name, status')) return { rows: [] };
-    // onboardFde 的 dbRow 探测：`SELECT id, runner_token_hash, revoked_at FROM containers WHERE user_id = $1`
+    // onboardFde 的 dbRow 探测：`SELECT id, revoked_at, (子查询) AS active_token_hash FROM containers WHERE user_id = $1`
     if (s.includes('FROM containers WHERE user_id')) return { rows: dbRow ? [{ ...dbRow }] : [] };
     if (s.includes("FROM fde_networks WHERE fde_id = $1 AND state IN ('allocated', 'active')")) return { rows: [] };
     if (s.startsWith('SELECT subnet FROM fde_networks')) return { rows: [] };
@@ -64,7 +65,7 @@ function makePool({ dbRow = null, seedApiTokens = [], failMintOnce = false } = {
       const [fdeId, networkName, subnet, prefixLen, gateway, poolName] = params;
       return { rows: [{ fde_id: fdeId, network_name: networkName, subnet, prefix_len: prefixLen, gateway, pool: poolName, state: 'allocated', revision: 0, released_at: null }] };
     }
-    // 旧列 containers 写入（双写要保留）：INSERT ... RETURNING id / UPDATE ...
+    // containers 行写入（身份/状态；令牌真值另在 api_tokens）：INSERT ... RETURNING id / UPDATE ...
     if (s.startsWith('INSERT INTO containers')) {
       containerWrites.push({ kind: 'insert', s });
       return { rows: [{ id: 'ctr-alice' }] };
@@ -125,11 +126,11 @@ function makeDocker() {
   };
 }
 
-test('onboardFde 新建：旧列 INSERT 之后双写一条 kind=container 的 api_tokens（name=NULL、container_id=容器号）', async () => {
+test('onboardFde 新建：containers INSERT 之后写一条 kind=container 的 api_tokens（name=NULL、container_id=容器号）', async () => {
   const f = makePool({ dbRow: null }); // 库里没有 containers 行 ⇒ INSERT ... RETURNING id
   await onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() });
 
-  assert.equal(f.containerWrites.some((w) => w.kind === 'insert'), true, '旧列 containers INSERT 必须仍写（双写不替代旧列）');
+  assert.equal(f.containerWrites.some((w) => w.kind === 'insert'), true, 'containers INSERT 必须仍写（行身份/状态；令牌真值在 api_tokens）');
   assert.equal(f.apiTokenInserts.length, 1, '应恰插入一条 api_tokens 容器令牌');
   const ins = f.apiTokenInserts[0];
   assert.equal(ins.kind, 'container', 'kind 必须是 container');
@@ -144,10 +145,10 @@ test('onboardFde 新建：旧列 INSERT 之后双写一条 kind=container 的 ap
 
 test('onboardFde 轮换：库里有行需重建 → 先按 container_id 吊销旧容器令牌，再插 kind=container 新行', async () => {
   // dbRow 存在但容器 env 对不上（inspect 404）⇒ 走轮换 UPDATE containers 分支。
-  const f = makePool({ dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null } });
+  const f = makePool({ dbRow: { id: 'c-old', active_token_hash: 'stale-hash', revoked_at: null } });
   await onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() });
 
-  assert.equal(f.containerWrites.some((w) => w.kind === 'update'), true, '轮换必须仍写旧列 UPDATE（token_generation+1/rotated_at 等，双写不替代旧列）');
+  assert.equal(f.containerWrites.some((w) => w.kind === 'update'), true, '轮换必须写 containers UPDATE（置 status/revoked_at/image；#1345 后不再写旧列）');
   assert.equal(f.apiTokenRevs.length, 1, '轮换应先吊销旧容器令牌');
   assert.equal(f.apiTokenRevs[0].containerId, 'c-old', '吊销按 dbRow 的 container_id');
   assert.equal(f.apiTokenInserts.length, 1, '轮换后应插一条新容器令牌');
@@ -170,7 +171,7 @@ function txWindow(calls, revokeIdx, insertIdx) {
 
 test('#1339 阻断项2：轮换在一个事务内完成——旧令牌立即失效、新行已插、且 BEGIN…COMMIT 包裹', async () => {
   const f = makePool({
-    dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null },
+    dbRow: { id: 'c-old', active_token_hash: 'stale-hash', revoked_at: null },
     seedApiTokens: [{ id: 'at-old', user_id: 'u-alice', token_hash: 'old-container-hash', kind: 'container', container_id: 'c-old' }],
   });
   await onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker: makeDocker(), log: quietLog() });
@@ -192,7 +193,7 @@ test('#1339 阻断项2：轮换在一个事务内完成——旧令牌立即失�
 
 test('#1339 阻断项2：轮换中途 mint 失败 ⇒ ROLLBACK，旧令牌仍有效、不留半写', async () => {
   const f = makePool({
-    dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null },
+    dbRow: { id: 'c-old', active_token_hash: 'stale-hash', revoked_at: null },
     seedApiTokens: [{ id: 'at-old', user_id: 'u-alice', token_hash: 'old-container-hash', kind: 'container', container_id: 'c-old' }],
     failMintOnce: true,
   });
@@ -210,7 +211,7 @@ test('#1339 阻断项2：轮换中途 mint 失败 ⇒ ROLLBACK，旧令牌仍有
 });
 
 test('#1339 复审阻断项：runInTx 的 pool.connect 报错必须原样抛出、绝不退化成非事务写', async () => {
-  const f = makePool({ dbRow: { id: 'c-old', runner_token_hash: 'stale-hash', revoked_at: null } });
+  const f = makePool({ dbRow: { id: 'c-old', active_token_hash: 'stale-hash', revoked_at: null } });
   // 前两次 connect 属 withFdeLock 与 IPAM allocateNetwork（正常放行），第 3 次起是 runInTx 的 connect：
   // 让它报错（池耗尽 / DB 不可达）。若 runInTx 吞错退化，就会继续用 pool.query 写 containers + 插
   // api_tokens ⇒ 下面的 0 断言变红（用例有判别力）。

@@ -344,18 +344,18 @@ export function validateEventPayload(payload) {
 
 /**
  * 由 token 解出容器与属主。失配 → 401 token_invalid；吊销/已移除/用户禁用 → 401 token_revoked。
- * DB 只存 runner_token_hash（D1'），不存原文。
+ * DB 只存 `api_tokens.token_hash`（kind='container'，D1'），不存原文。
  */
 export async function authenticateContainer(pool, token, { now = new Date() } = {}) {
   if (typeof token !== 'string' || token.length === 0) {
     throw new InternalError(401, 'token_invalid', 'missing or invalid bearer token');
   }
   const tokenHash = hashToken(token);
-  // #1339 切片 0a（凭证统一 expand ⇒ 双认）：先查统一后的 `api_tokens`（kind='container'），
+  // #1339 切片 0a → #1345 切片 0c（contract）：容器令牌唯一真值是统一后的 `api_tokens`（kind='container'），
   // JOIN containers/users/roles，取与旧查询同形的列。WHERE 不筛 t.revoked_at（吊销行也返回，
   // 由下面统一的 `revoked_at != null` 转 token_revoked）；COALESCE(t.revoked_at, c.revoked_at) 把
-  // 「令牌已吊销」与「容器已吊销」归一到同一列，保持既有校验顺序不变。查不到行 ⇒ 回落到
-  // 旧列 `containers.runner_token_hash`（双认；旧列留给后续 contract 迁移删）。
+  // 「令牌已吊销」与「容器已吊销」归一到同一列，保持既有校验顺序不变。#1345 起旧列
+  // `containers.runner_token_hash` 已由迁移 0079 删除 ⇒ 不再回落双认，查不到行即无效。
   const unified = await pool.query(
     `SELECT c.id AS container_id, c.user_id, COALESCE(t.revoked_at, c.revoked_at) AS revoked_at,
             c.status AS container_status, c.fde_name, c.container_name,
@@ -385,19 +385,9 @@ export async function authenticateContainer(pool, token, { now = new Date() } = 
     if (agentProbe.rows?.length) {
       throw new InternalError(403, 'forbidden', 'this token is not a container token', { en: 'this token is not a container token' });
     }
-    // 回落：旧列双认（expand 期间旧 token 仍在 containers.runner_token_hash 上）。
-    const legacy = await pool.query(
-      `SELECT c.id AS container_id, c.user_id, c.revoked_at, c.status AS container_status,
-              c.fde_name, c.container_name, c.token_generation,
-              u.login, u.display_name, u.email, u.status AS user_status, u.locale,
-              r.name AS role_name, r.description AS role_description
-         FROM containers c
-         JOIN users u ON u.id = c.user_id
-         LEFT JOIN roles r ON r.id = u.role_id
-        WHERE c.runner_token_hash = $1`,
-      [tokenHash],
-    );
-    row = legacy.rows?.[0];
+    // #1345 切片 0c（contract）：旧列 `containers.runner_token_hash` 已由迁移 0079 删除，
+    // 回落双认结束 ⇒ 统一查询 miss 且非有效 agent_api 令牌即视为无效令牌。
+    row = undefined;
   }
   if (!row) throw new InternalError(401, 'token_invalid', 'invalid token');
   if (row.revoked_at != null || row.container_status === 'removed' || row.user_status !== 'active') {

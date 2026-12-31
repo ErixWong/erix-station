@@ -465,7 +465,7 @@ test('① onboardFde（真实函数）开户即写一整块 10 行 scope=fde 预
       client.seq.push(s.split(' ').slice(0, 3).join(' '));
       if (s.includes('FROM users WHERE fde_name')) return { rows: [{ id: 'u-alice', fde_name: 'alice', login: 'alice', status: 'active' }] };
       if (s.includes('FROM containers WHERE user_id')) {
-        return { rows: [{ id: 'c-1', runner_token_hash: hashToken('tok-alice'), revoked_at: null }] };
+        return { rows: [{ id: 'c-1', revoked_at: null }] };
       }
       return { rows: [] };
     },

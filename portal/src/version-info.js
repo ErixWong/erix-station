@@ -208,7 +208,7 @@ export function healthVersionBlock(read = readStationVersion) {
  * 面板必须把它标成快照（判据 C），否则管理员会拿它当实时事实与 portal 那一格对比。
  */
 export const FDE_VERSION_SQL = `
-  SELECT fde_name, agent_version, image, created_at, rotated_at, last_heartbeat, revoked_at
+  SELECT fde_name, agent_version, image, created_at, last_heartbeat, revoked_at
     FROM containers
    ORDER BY fde_name, id
    LIMIT $1 OFFSET $2`;

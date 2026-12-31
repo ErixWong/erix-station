@@ -51,8 +51,8 @@ async function seedScene(pool, s, { kind, params }) {
     [s.projectId, s.userId, `p${s.login}`],
   );
   await pool.query(
-    `INSERT INTO containers (id, user_id, runner_token_hash, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,$3,'img','0.33.0','running',$4,$5)`,
+    `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
+     VALUES ($1,$2,'img','0.33.0','running',$4,$5)`,
     [s.containerId, s.userId, hashToken(TOKEN), s.login, `fde-${s.login}`],
   );
   await pool.query(

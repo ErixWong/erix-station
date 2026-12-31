@@ -271,14 +271,16 @@ async function stopContainer(pool, row, docker, log) {
 }
 
 async function revokeRunnerToken(pool, fdeId) {
+  // #1345 切片 0c（contract）：旧列 runner_token_hash/token_generation/rotated_at 已由迁移 0079 删除，
+  // 不再写它们。这里只保留容器吊销时间戳（authenticateContainer 的 COALESCE(t.revoked_at, c.revoked_at)
+  // 仍依赖 c.revoked_at）；幂等：仅对尚未标吊销的行写一次 now()。
   await pool.query(
     `UPDATE containers
-        SET runner_token_hash = NULL, token_generation = token_generation + 1,
-            revoked_at = COALESCE(revoked_at, now()), updated_at = now()
-      WHERE user_id = $1 AND runner_token_hash IS NOT NULL`,
+        SET revoked_at = COALESCE(revoked_at, now()), updated_at = now()
+      WHERE user_id = $1 AND revoked_at IS NULL`,
     [fdeId],
   );
-  // #1339 切片 0a（双写）：统一的 api_tokens 也要同批吊销该用户全部未吊销的容器令牌（kind='container'）。
+  // #1339 切片 0a → #1345：api_tokens 是容器令牌唯一真值——吊销该用户全部未吊销的容器令牌（kind='container'）。
   await pool.query(
     `UPDATE api_tokens SET revoked_at = now()
       WHERE kind = 'container' AND user_id = $1 AND revoked_at IS NULL`,

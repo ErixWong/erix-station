@@ -359,7 +359,7 @@ prompt，永远投不出去。所以这条上限是按**拼完实测**来保证�
 `GROUP BY parent_session_id` 时 `MIN(created_at)` 是「先聚合再排序」，所以那条索引服务的是谓词而不是排序），
 并跳过「此刻容器接不了 run」的会话：`LIMIT 20` 而没有排序时，
 投不出去的那些会话可以每一拍都占满候选集，把别人饿死。容器口径**故意**用投递闸那一条（`status = 'running' AND
-runner_token_hash IS NOT NULL`），不用队列那条用户面的宽口径（`status <> 'removed' AND revoked_at IS NULL`）：
+EXISTS` 一条活的 `api_tokens` 容器令牌——`kind='container'`、`revoked_at IS NULL`），不用队列那条用户面的宽口径（`status <> 'removed' AND revoked_at IS NULL`）：
 还在启动中的容器之后会领走用户亲手发的消息，但对通知来说它意味着「这一拍投不出去」，就不该占 `LIMIT` 的名额。
 两处拼的是同一个谓词（`containerReadySql`），不会再各写一份漂开——漂开正是本轮报上来的形状。
 

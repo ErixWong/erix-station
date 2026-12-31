@@ -88,7 +88,7 @@ class SurfacePool extends FakePool {
         rows: [{
           fde_name: 'eric', agent_version: CONTAINER_AGENT_VERSION,
           image: 'ghcr.io/erixwong/erix-station-fde@sha256:abc',
-          created_at: new Date('2026-11-16T02:00:00Z'), rotated_at: null,
+          created_at: new Date('2026-11-16T02:00:00Z'),
           last_heartbeat: null, revoked_at: null,
         }],
       };

@@ -394,7 +394,7 @@ test('#958-G: 旧容器在、token 一致、但换段重试成功 ⇒ 旧容器�
   const f = makeFakePool({
     dbContainers: [{
       id: 'ctr-old', user_id: 'u-alice', fde_name: 'alice', container_name: 'fde-alice',
-      runner_token_hash: hashToken(TOKEN), token_generation: 1, status: 'running', revoked_at: null,
+      status: 'running', revoked_at: null,
     }],
     dbNetworks: [{
       fde_id: 'u-alice', network_name: 'fde-alice', subnet: POOL_FIRST, prefix_len: 29,

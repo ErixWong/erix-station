@@ -16,8 +16,8 @@ export class FakeInternalPool {
   constructor(seed = {}) {
     this.users = seed.users ?? [];
     this.containers = seed.containers ?? [];
-    // #1339 切片 0a：authenticateContainer 现在先查 api_tokens（kind='container'）再回落旧列。
-    //   种子行形状：{ id, user_id, container_id, token_hash, kind, revoked_at }。默认空 ⇒ 旧测试仍走回落。
+    // #1345 切片 0c（contract）：authenticateContainer 只认 api_tokens（kind='container'）——旧列回落已随迁移 0079 结束。
+    //   种子行形状：{ id, user_id, container_id, token_hash, kind, revoked_at }。默认空 ⇒ 只有种了 api_tokens 行的用例能过认证。
     this.apiTokens = seed.apiTokens ?? [];
     // roles 可选（authenticateContainer 的 LEFT JOIN roles r 取 name/description）：
     //   [{ id, name, description }]，用户行带 role_id 时才能 JOIN 到。默认空 ⇒ role 字段回 null。
@@ -167,33 +167,8 @@ export class FakeInternalPool {
       return { rows: hit ? [{ hit: 1 }] : [], rowCount: hit ? 1 : 0 };
     }
 
-    // ---- authenticateContainer ----
-    if (sql.includes('FROM containers c') && sql.includes('JOIN users u')) {
-      const tokenHash = params[0];
-      const c = this.containers.find((x) => x.runner_token_hash === tokenHash);
-      if (!c) return { rows: [] };
-      const u = this._user(c.user_id);
-      return {
-        rows: [
-          {
-            container_id: c.id,
-            user_id: c.user_id,
-            revoked_at: c.revoked_at ?? null,
-            container_status: c.status ?? 'running',
-            fde_name: c.fde_name,
-            container_name: c.container_name,
-            token_generation: c.token_generation ?? 1,
-            login: u?.login ?? '',
-            display_name: u?.display_name ?? null,
-            email: u?.email ?? null,
-            user_status: u?.status ?? 'active',
-            // #845：真库只会返回 SELECT 里真的写了的列——故从 SQL 文本里读 `u.locale`：
-            // SELECT 不取这列时本行根本没有 `locale` 键（与真库同形），否则「忘加列」在单测里不可能被发现。
-            ...( /\bu\.locale\b/.test(sql) ? { locale: u?.locale ?? null } : {} ),
-          },
-        ],
-      };
-    }
+    // #1345 切片 0c：旧列回落分支已删（authenticateContainer 不再查 containers.runner_token_hash）；
+    //   旧列已由迁移 0079 DROP ⇒ 本 fake 不再扮 `FROM containers c JOIN users u ... WHERE c.runner_token_hash = $1`。
 
     // ---- claim（原子：同步无 await）----
     if (sql.includes('UPDATE run_queue') && sql.includes('FOR UPDATE SKIP LOCKED')) {
@@ -894,7 +869,9 @@ export class FakeInternalPool {
 export function seedClaimable({ userId = 'u1', containerId = 'c1', runId = 'run1', sessionId = 's1', projectId = 'p1', token = 'tok_plain', bindings = [] } = {}) {
   const pool = new FakeInternalPool({
     users: [{ id: userId, login: 'alice', display_name: 'Alice', email: 'alice@example.test', status: 'active' }],
-    containers: [{ id: containerId, user_id: userId, runner_token_hash: hashToken(token), status: 'running', fde_name: 'alice', container_name: 'fde-alice', token_generation: 1 }],
+    containers: [{ id: containerId, user_id: userId, status: 'running', fde_name: 'alice', container_name: 'fde-alice' }],
+    // #1345：容器令牌唯一真值 = api_tokens(kind='container')——种一条使 authenticateContainer 能认。
+    apiTokens: [{ id: 'at-claim', user_id: userId, container_id: containerId, token_hash: hashToken(token), kind: 'container', revoked_at: null }],
     projects: [{ id: projectId, name: 'proj1', root_path: '~/projects/proj1' }],
     // #1081：会话不再带 `model` 列（派生自下面的绑定行）⇒ 种子行不再放 `model`，免人误读。
     sessions: [{ id: sessionId, user_id: userId, project_id: projectId, cwd: '~/projects/proj1', last_seq: 0 }],

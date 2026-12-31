@@ -425,11 +425,12 @@ test('#289 B1 端到端：POST /api/internal/heartbeat ⇒ http 层透传 ctx.ll
     async query(sql, params = []) {
       const text = sql.replace(/\s+/g, ' ').trim();
       if (/^UPDATE containers\b/i.test(text)) return { rows: [], rowCount: 1 };
-      if (/FROM containers c/i.test(text)) {
+      if (/FROM api_tokens t.*JOIN containers c/i.test(text)) {
+        // #1345：authenticateContainer 只认 api_tokens(kind='container')（旧列回落已随迁移 0079 删）。
         return {
           rows: [{
             container_id: 'c-1', user_id: 'u1', revoked_at: null, container_status: 'running',
-            fde_name: 'alice', container_name: 'erix_fde_alice', token_generation: 1,
+            fde_name: 'alice', container_name: 'erix_fde_alice',
             login: 'alice', display_name: 'Alice', email: 'a@a.test', user_status: 'active',
           }],
         };

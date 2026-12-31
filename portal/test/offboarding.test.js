@@ -46,7 +46,7 @@ class OffboardingPool {
     this.sessions = [{ user_id: FDE_ID }];
     this.pending = [{ user_id: FDE_ID }];
     this.runs = [{ user_id: FDE_ID, status: 'running' }];
-    this.containers = [{ user_id: FDE_ID, runner_token_hash: 'old-hash', status: 'running' }];
+    this.containers = [{ user_id: FDE_ID, status: 'running' }];
     // #1339 切片 0a：统一的 api_tokens 也要随 offboarding 同批吊销 kind='container' 行。
     //   种子：一条未吊销的容器令牌（应被吊销）、一条已吊销的容器令牌（幂等）、一条 agent_api（不得被误伤）。
     this.apiTokens = [
@@ -196,10 +196,12 @@ class OffboardingPool {
       this.containers.forEach((container) => { container.status = 'removed'; });
       return { rows: [] };
     }
-    if (normalized.startsWith('UPDATE containers') && normalized.includes('runner_token_hash = NULL')) {
+    if (normalized.startsWith('UPDATE containers') && normalized.includes('SET revoked_at = COALESCE(revoked_at, now())')) {
+      // #1345：revokeRunnerToken 不再写旧列（runner_token_hash/token_generation 已随迁移 0079 删），
+      //   只置容器吊销时间戳；WHERE revoked_at IS NULL ⇒ 幂等，只对尚未标吊销的行写一次。
+      const [userId] = params;
       this.containers.forEach((container) => {
-        container.runner_token_hash = null;
-        container.token_generation = (container.token_generation ?? 1) + 1;
+        if (container.user_id === userId && container.revoked_at == null) container.revoked_at = new Date();
       });
       return { rows: [] };
     }
@@ -356,7 +358,7 @@ test('offboarding runs every step idempotently when external resources are alrea
   assert.deepEqual(pool.sessions, []);
   assert.deepEqual(pool.pending, []);
   assert.equal(pool.runs[0].status, 'cancelling');
-  assert.equal(pool.containers[0].runner_token_hash, null);
+  assert.ok(pool.containers[0].revoked_at, '容器吊销时间戳必须被置（#1345：revokeRunnerToken 只置 revoked_at，不再写旧列）');
   assert.equal(pool.containers[0].status, 'removed');
   // #1339 切片 0a（双写）：offboarding 同批吊销该用户未吊销的 kind='container' 令牌；
   // agent_api 不得被误伤（revokeRunnerToken 只按 kind='container'）。

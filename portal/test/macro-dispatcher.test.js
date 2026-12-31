@@ -51,8 +51,8 @@ async function seedScene(pool, scene, { cwd = '~/projects/w616demo', params = '{
   await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1,$2,'x','active')`,
     [scene.userId, scene.login]);
   await pool.query(
-    `INSERT INTO containers (id, user_id, runner_token_hash, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,$3,'img','0.32.0','running',$4,$5)`,
+    `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
+     VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
     [scene.containerId, scene.userId, hashToken(`tok-${scene.login}`), scene.login, `fde-${scene.login}`]);
   await pool.query(
     `INSERT INTO macro_templates (id, kind, name, params, audience, scope)
@@ -541,8 +541,8 @@ async function seedReviewScene(pool, scene) {
     [scene.userId, scene.login],
   );
   await pool.query(
-    `INSERT INTO containers (id, user_id, runner_token_hash, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,$3,'img','0.32.0','running',$4,$5)`,
+    `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
+     VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
     [scene.containerId, scene.userId, hashToken('tok-662'), scene.login, `fde-${scene.login}`],
   );
   await pool.query(

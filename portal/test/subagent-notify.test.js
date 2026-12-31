@@ -584,11 +584,11 @@ test('取待投与周期扫都能选到过期认领（评审 P1-2：否则崩在
   assert.match(sweepSql, /ORDER BY MIN\(n\.created_at\)/, sweepSql);
   // 三轮 MEDIUM-6：候选筛必须用**投递侧那一条**「现在真能被领走」的判据；用队列那条宽口径会把
   // stopped/exited/creating/无 token 的容器选进候选，每拍占满 LIMIT 把能投的会话饿死。
-  assert.match(sweepSql, /EXISTS \(SELECT 1 FROM containers c WHERE c\.user_id = s\.user_id AND c\.status = 'running' AND c\.runner_token_hash IS NOT NULL\)/, sweepSql);
+  assert.match(sweepSql, /EXISTS \(SELECT 1 FROM containers c WHERE c\.user_id = s\.user_id AND c\.status = 'running' AND EXISTS \(SELECT 1 FROM api_tokens t WHERE t\.container_id = c\.id AND t\.kind = 'container' AND t\.revoked_at IS NULL\)\)/, sweepSql);
   assert.ok(!/c\.status <> 'removed'/.test(sweepSql), '周期扫不得用队列的宽口径：' + sweepSql);
   // 两处必须是**同一个谓词**（抄两遍迟早漂开；这条把「同一条、只差表别名」钉成判据）
-  const gate = calls.find((c) => /SELECT 1 FROM containers/.test(c.sql) && !/EXISTS/.test(c.sql)).sql.replace(/\s+/g, ' ');
-  const pred = (sql) => (sql.match(/(?:\w+\.)?status = 'running' AND (?:\w+\.)?runner_token_hash IS NOT NULL/g) ?? []).length;
+  const gate = calls.map((c) => c.sql.replace(/\s+/g, ' ')).find((s) => /SELECT 1 FROM containers WHERE/.test(s));
+  const pred = (sql) => (sql.match(/status = 'running' AND EXISTS \(SELECT 1 FROM api_tokens t WHERE t\.container_id = \w+\.id AND t\.kind = 'container' AND t\.revoked_at IS NULL\)/g) ?? []).length;
   assert.equal(pred(sweepSql), 1, sweepSql);
   assert.equal(pred(gate), 1, gate);
   assert.equal(sweepSql.match(/(\w+)\.status = 'running'/)[1], 'c', '候选侧要带容器表别名：' + sweepSql);

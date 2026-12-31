@@ -443,7 +443,7 @@ const RECONCILE_CONFIG = {
  * 两个假必顶得住真实的契约校验（否则 `reconcileOnce` 会在 `assertNetworkContract` 那里
  * 抱一条 warn 就跳过本 FDE，`stats` 永远全 0 ⇒ 用例在**假绿**）：
  *   · 网络 inspect 必须带 `station.managed` / `fde.name` / IPAM 的 subnet+gateway；
- *   · 容器 inspect 的 `ERIX_STATION_TOKEN` 必须与 `runner_token_hash` 对得上（#404 的 F6：
+ *   · 容器 inspect 的 `ERIX_STATION_TOKEN` 必须与当前令牌真值（api_tokens kind='container'）对得上（#404 的 F6：
  *     对不上会被当成漂移重建）⇒ 这里两边同源算（`hashToken(TOKEN)`）。
  *   · `State.Status = 'running'`（不跑 ⇒ `started=true` ⇒ `statusUpdates++` ⇒ 本单判为「动手」）。
  */
@@ -457,7 +457,7 @@ function makeReconcileFakes({ containerExists }) {
         return { rows: [{
           user_id: 'u1', fde_name: 'alice', subnet: '10.200.1.0/29', gateway: '10.200.1.1',
           network_name: 'fde-alice', container_id: 'c1', container_name: 'fde-alice',
-          container_status: 'running', runner_token_hash: hashToken(TOKEN),
+          container_status: 'running',
         }] };
       }
       if (sql.includes('SELECT 1 FROM fde_networks')) return { rows: [{ '?column?': 1 }] };

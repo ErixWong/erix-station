@@ -576,8 +576,8 @@ function provUsersPool(users, { gitMode = 'shared' } = {}) {
     }
     // fde_git_accounts：无 → gitAccount=null（走 else 分支的 !gitAccount → 插一条 null 账户 → 落到我的护栏块）
     if (sql.includes('FROM fde_git_accounts WHERE fde_id = $1')) return { rows: [] };
-    // containers 主查询：无 dbRow → INSERT 分支
-    if (sql.includes('SELECT id, runner_token_hash, revoked_at FROM containers WHERE user_id = $1')) return { rows: [] };
+    // containers 主查询（dbRow 探测）：无行 → INSERT 分支
+    if (sql.includes('FROM containers WHERE user_id = $1')) return { rows: [] };
     if (sql.includes('INSERT INTO containers') && sql.includes('RETURNING id')) return { rows: [containerInserted] };
     // IPAM：allocateNetwork 内层事务——existing/taken/released 全空 → 走 INSERT 一条活跃行
     if (sql.includes('SELECT fde_id, network_name, subnet, prefix_len, gateway, pool, state')) return { rows: [] };

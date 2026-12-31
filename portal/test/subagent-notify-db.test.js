@@ -72,12 +72,20 @@ async function seedFamily(pool, { background = true, childStatus = 'finished', b
                   UNION ALL SELECT id FROM roles WHERE name = 'fde' LIMIT 1))
      RETURNING id`,
     [`t10n${Math.random().toString(36).slice(2, 10)}`])).rows[0].id;
-  await pool.query(
-    `INSERT INTO containers (user_id, fde_name, container_name, image, agent_version, status, runner_token_hash)
-     VALUES ($1, $2, $3, $4, 'v1', $5, $6)`,
+  const containerId = (await pool.query(
+    `INSERT INTO containers (user_id, fde_name, container_name, image, agent_version, status)
+     VALUES ($1, $2, $3, $4, 'v1', $5) RETURNING id`,
     [uid, `fde-${Math.random().toString(36).slice(2, 9)}`, `c-${Math.random().toString(36).slice(2, 9)}`,
-      `img-${Math.random().toString(36).slice(2, 8)}`, container.status, container.token],
-  );
+      `img-${Math.random().toString(36).slice(2, 8)}`, container.status],
+  )).rows[0].id;
+  // #1345：投递就绪判据的“有令牌”那半 = api_tokens(kind='container', 未吊销)。token 为 null ⇒ 不插（不算就绪）。
+  if (container.token != null) {
+    await pool.query(
+      `INSERT INTO api_tokens (user_id, name, token_hash, kind, container_id)
+       VALUES ($1, NULL, $2, 'container', $3)`,
+      [uid, crypto.randomUUID(), containerId],
+    );
+  }
   const parent = (await pool.query(
     `INSERT INTO chat_sessions (user_id, kind, status, title, notify_blocked_at)
      VALUES ($1, 'main', 'active', '父会话', $2) RETURNING id`, [uid, blockedAt])).rows[0].id;
@@ -92,7 +100,7 @@ async function seedFamily(pool, { background = true, childStatus = 'finished', b
     `INSERT INTO runs (id, session_id, status, trigger_kind, background)
      VALUES (gen_random_uuid(), $1, $2, 'subagent', $3) RETURNING id`,
     [child, childStatus, background])).rows[0].id;
-  return { uid, parent, parentRun, child, childRun };
+  return { uid, containerId, parent, parentRun, child, childRun };
 }
 
 const noticeRow = async (pool, childRunId) => (await pool.query(
@@ -227,9 +235,9 @@ test('真库：候选 SQL 按「容器现在能被领走」筛；停父丢弃后
     // 无 token 的容器同样不算就绪（谓词的两半都要真生效）
     const noTok = await seedFamily(pool, { container: { status: 'running', token: null } });
     await recordSubagentTerminalNotification(pool, noTok.childRun);
-    // stopped 那条已经投递完（不再是开放态），noTok 这条因为容器没有 runner_token_hash 也不算就绪
+    // stopped 那条已经投递完（不再是开放态），noTok 这条因为容器没有有效 api_tokens 容器令牌也不算就绪
     const after = await listPendingParentSessions(pool, 20);
-    assert.ok(!after.includes(noTok.parent), 'runner_token_hash 为空的容器不算就绪：' + JSON.stringify(after));
+    assert.ok(!after.includes(noTok.parent), '无有效容器令牌的容器不算就绪：' + JSON.stringify(after));
     assert.deepEqual(after, [], JSON.stringify(after));
 
     // 停父 ⇒ 丢弃；此后即便条件全好也零新 run
@@ -239,7 +247,13 @@ test('真库：候选 SQL 按「容器现在能被领走」筛；停父丢弃后
     assert.equal(n.rows[0].c, 1);
     const discarded = await discardPendingNotifications(pool, [noTok.parent]);
     assert.equal(discarded.length, 1, JSON.stringify(discarded));   // 返回被丢弃的 child_run_id 列表
-    await pool.query(`UPDATE containers SET status = 'running', runner_token_hash = 'tok-3' WHERE user_id = $1`, [noTok.uid]);
+    await pool.query(`UPDATE containers SET status = 'running' WHERE user_id = $1`, [noTok.uid]);
+    // #1345：补一条有效容器令牌 ⇒ 条件全好（但已停父/丢弃 ⇒ 仍零新 run）。
+    await pool.query(
+      `INSERT INTO api_tokens (user_id, name, token_hash, kind, container_id)
+       VALUES ($1, NULL, $2, 'container', $3)`,
+      [noTok.uid, crypto.randomUUID(), noTok.containerId],
+    );
     const d2 = okDeps();
     const out2 = await deliverPendingNotifications(pool, { sessionId: noTok.parent, deps: d2.deps, log });
     assert.ok(out2 === null || out2?.blocked, '丢弃后没有可投的了：' + JSON.stringify(out2));

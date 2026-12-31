@@ -1293,7 +1293,7 @@ station-portal user enable  --login <login>
 
 ### 2.13 API 令牌（#736：脚本 / agent 不再走登录、不再寄邮件）
 
-> **当前状态（#1324 切片 0a #1339 + 0b #1340 之后）**：三个管理台端点（签发/列表/吊销）**已启用**（`TOKEN_ROUTES_ENABLED=true`，`portal/src/http.js`）；`api_tokens` 表已与容器 per-container token 统一（`kind` = `container` | `agent_api`、`container_id`、`name` 可空）；Bearer 认证缝按 `kind` 路由 + 路由白名单（见下文「凭据统一」）。容器通道（`/api/internal/*`）仍走 `authenticateContainer`（现在读 `api_tokens`，带旧列 `containers.runner_token_hash` 回落，直到 contract 迁移）。
+> **当前状态（#1324 切片 0a #1339 + 0b #1340 之后）**：三个管理台端点（签发/列表/吊销）**已启用**（`TOKEN_ROUTES_ENABLED=true`，`portal/src/http.js`）；`api_tokens` 表已与容器 per-container token 统一（`kind` = `container` | `agent_api`、`container_id`、`name` 可空）；Bearer 认证缝按 `kind` 路由 + 路由白名单（见下文「凭据统一」）。容器通道（`/api/internal/*`）走 `authenticateContainer`，**只**读 `api_tokens`（kind=`container`）；旧列 `containers.runner_token_hash` 回落已由 contract 迁移（0079）移除。
 
 长期 runner、脚本、agent 要调 portal API，以前只能「登录换会话 cookie」；开了邮箱
 验证码的账号每次口令步都寄一封真邮件且永远拿不到会话。`api_tokens` 表早已存在（DDL
@@ -1325,7 +1325,7 @@ station-portal user enable  --login <login>
 - CSRF/Origin 闸不改逻辑：Bearer 请求不带 cookie ⇒ 不构成 CSRF 面（无 Origin 的 curl 照旧放行）。
 
 **凭据统一（issue #1324；切片 0a #1339 + 0b #1340 —— 已实现）** —— #1324 上已拍板的结论：
-- `api_tokens` 有 **`kind`**，CHECK 写死 `('container', 'agent_api')`（以后要 `user` 再加加法 CHECK 迁移）与 **`container_id`**（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）。迁移 `0074-api-tokens-kind.sql`；旧列 `containers.runner_token_hash` / `token_generation` / `rotated_at` 仍双写双认，留给后续 contract 迁移删。
+- `api_tokens` 有 **`kind`**，CHECK 写死 `('container', 'agent_api')`（以后要 `user` 再加加法 CHECK 迁移）与 **`container_id`**（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）。迁移 `0074-api-tokens-kind.sql`；contract 迁移 `0079` 已把旧列 `containers.runner_token_hash` / `token_generation` / `rotated_at` **删除**——`api_tokens` 是容器凭据的唯一真值（不再有双写双认回落）。
 - **`name`**：`api_tokens.name` **可空**；容器令牌**没有名字**（`NULL`）——管理台列表靠容器 + `created_at`/`last_used_at`/`revoked_at` 识别。`UNIQUE(user_id, name)` 换成**只约束 `kind='agent_api'` 的部分唯一索引**（重名 ⇒ `409 token_name_taken`，吊销不释放标签）。
 - **`scopes`** 原样保留、v1 继续不用（不删；作用域机制是下面的路由白名单）。
 - **不过期**：容器令牌靠容器生命周期/轮换/吊销；`agent_api` 令牌 v1 不加 `expires_at`。
