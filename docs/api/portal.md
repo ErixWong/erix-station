@@ -1461,9 +1461,9 @@ The same handler as `/healthz` (`http.js:1218-1237`): non-`GET` ⇒ `405 method_
 not ready ⇒ `503` + the standard error envelope `migration_failed`. **No authentication needed** (it sits before route dispatch), and the health check only looks at `res.ok`,
 and does not parse the body. When none of the three `version` fields can be read they are all `unknown` (#586); this endpoint does **not** report the engine version (that is in §4.16).
 
-### 2.18 Agent API surface: `/api/agent/*` (implemented — slice 1: 5 endpoints; SSE §2.18.5 and tool-result §2.18.7 are follow-up slices; contract in `docs/design/agent-api.md`)
+### 2.18 Agent API surface: `/api/agent/*` (implemented — slices 1 + 2: 5 endpoints + SSE §2.18.5 + tool-result §2.18.7; the portal executor / Worker and cancel-abort remain follow-up; contract in `docs/design/agent-api.md`)
 
-> A dedicated external HTTP surface for callers (Bearer `api_tokens` with `kind='agent_api'` + SSE; **no cookie auth**; **no container execution** — the run executes in the portal process via the engine library). **Slice 1 (`portal/src/agent-api.js`) implements §2.18.1–§2.18.4 and §2.18.6 (create / continue / state / history / cancel): a run is created with `executor='portal'`, `status='queued'` and a `tool_snapshot`, and is **not** enqueued to `run_queue` (no executor yet — the portal executor / Worker / `runToolLoop`, the SSE stream §2.18.5, the cancel abort, and the tool-result endpoint §2.18.7 land in the follow-up slices listed in `docs/design/agent-api.md` §9).** The existing session routes reject `agent_api` sessions (`origin='agent_api'`, `subject_type='agent_api'`) and session lists exclude them by default. `GET /api/agent/sessions/:id/events` (§2.18.5) and `POST .../tool-calls/:call_id/result` (§2.18.7) currently return `404`.
+> A dedicated external HTTP surface for callers (Bearer `api_tokens` with `kind='agent_api'` + SSE; **no cookie auth**; **no container execution** — the run executes in the portal process via the engine library). **Slice 1 (`portal/src/agent-api.js`) implements §2.18.1–§2.18.4 and §2.18.6 (create / continue / state / history / cancel): a run is created with `executor='portal'`, `status='queued'` and a `tool_snapshot`, and is **not** enqueued to `run_queue` (no executor yet). Slice 2 (#1359) adds §2.18.5 (SSE event stream — reuses the §5 session SSE transport, owner-token scoped, plus pending `agent_tool_call` replay) and §2.18.7 (tool-result endpoint — CAS `pending → done|error` + `agent_tool_result` event + audit, in the same transaction). The portal run executor / Worker / `runToolLoop`, the cancel abort, and the caller-tool relay that *writes* the pending `agent_tool_calls` rows are still follow-up (see `docs/design/agent-api.md` §9).** The existing session routes reject `agent_api` sessions (`origin='agent_api'`, `subject_type='agent_api'`) and session lists exclude them by default.
 
 #### 2.18.1 `POST /api/agent/sessions` — create a session (optionally start the first run)
 
@@ -1487,18 +1487,22 @@ and does not parse the body. When none of the three `version` fields can be read
 - Query `?after_seq=&limit=`. `content` is derived from the transcript projection (`transcript_rounds`), not from `messages.content`.
 - ⇒ `200 {messages[], tool_calls[], last_seq}`; `tool_calls[]` merges `agent_tool_calls` rows by `seq`.
 
-#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE event stream *(follow-up slice; currently `404`)*
+#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE event stream *(implemented — slice 2)*
 
-- Cursor: `Last-Event-ID` header or `?last_event_id=` query (same transport semantics as §5). No cursor ⇒ no durable history replay.
-- Event types are the existing `run_events` types plus `agent_tool_call` (`{call_id, tool, args}`) and `agent_tool_result` (`{call_id, status, ok}`). Pending `agent_tool_call` events are replayed on every connection. Stream-tier fragments carry `seq: null` and are not persisted. The stream closes when the active run reaches a terminal state.
+- Owner token only (`user_id` + `subject_type='agent_api'` + `subject_id=token.id`); a foreign token ⇒ `404 session_not_found` (no existence leak).
+- Cursor: `Last-Event-ID` header or `?last_event_id=` query (same transport semantics as §5 — a shared transport, not a second implementation). No cursor ⇒ no durable history replay; a cursor beyond the session's `last_seq` ⇒ `404 not_found`.
+- Event types are the existing `run_events` types plus `agent_tool_call` (`{call_id, tool, args}`) and `agent_tool_result` (`{call_id, status, ok}`). Pending `agent_tool_calls` rows are replayed as `agent_tool_call` events on every connection (including a cursor-less first connection) so a caller never misses a call it still has to answer; a pending event already covered by this connection's durable replay (`seq > last_event_id`) is not sent twice. Stream-tier fragments carry `seq: null` and are not persisted. The stream follows the §5 session-transport lifecycle (15s heartbeats; kept open until the client disconnects — same as the browser session stream).
 
 #### 2.18.6 `POST /api/agent/sessions/:id/cancel` — cancel the active run
 
 - ⇒ `202 {run_id, state}`; no active run ⇒ `409 no_active_run`.
 
-#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — return a caller tool result *(follow-up slice; currently `404`)*
+#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — return a caller tool result *(implemented — slice 2)*
 
-- Body `{ok, content, error?}` ⇒ `200 {call_id, status}`. Idempotent on the same result; a second result for an already-resolved call ⇒ `409 tool_call_already_resolved`; expired/cancelled call ⇒ `409 tool_call_expired`.
+- Body `{ok, content, error?}` (`ok` is a required boolean; `error` required when `ok:false`) ⇒ `200 {call_id, status}`. Owner token only; a foreign token ⇒ `404 session_not_found`; a `call_id` that does not belong to the session ⇒ `404 tool_call_not_found`.
+- CAS `pending → done|error` (the concurrent loser re-reads and follows the same rules). On the winning write, the `agent_tool_result` `run_events` row (`seq` from the shared allocator, stable `client_event_id`) and the `agent_api.tool_result` audit are written **in the same transaction** (audit `details` carry only ids/status/ok, never the result body).
+- Idempotent on the same normalized result ⇒ `200` (no new event/audit); a different result for an already-resolved call ⇒ `409 tool_call_already_resolved`; an expired/cancelled call ⇒ `409 tool_call_expired` (row unchanged).
+- Result body is clipped to 20 KiB (head 12 KiB + tail 8 KiB, UTF-8 byte-safe) before it enters the model context (§6.4).
 
 > Error envelope and common codes follow §1.1/§1.2; the surface-specific codes (`session_not_found`, `tool_call_not_found`, `run_in_progress`, `no_active_run`, `tool_call_already_resolved`, `tool_call_expired`) and the full shapes are in `docs/design/agent-api.md` §3. No session list endpoint in v1.
 

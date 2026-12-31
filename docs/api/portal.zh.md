@@ -1454,9 +1454,9 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 不就绪 ⇒ `503` + 标准错误信封 `migration_failed`。**无需鉴权**（它就在路由分派之前），健康检查只看 `res.ok`、
 不解析 body。`version` 三格读不到时全是 `unknown`（#586）；本端点**不**报引擎版本（那在 §4.16）。
 
-### 2.18 Agent API 面：`/api/agent/*`（已实现——切片 1：5 个端点；SSE §2.18.5 与工具结果 §2.18.7 属后续切片；契约见 `docs/design/agent-api.md`）
+### 2.18 Agent API 面：`/api/agent/*`（已实现——切片 1 + 2：5 个端点 + SSE §2.18.5 + 工具结果 §2.18.7；portal 执行器 / Worker 与取消实际 abort 仍属后续切片；契约见 `docs/design/agent-api.md`）
 
-> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。**切片 1（`portal/src/agent-api.js`）实现 §2.18.1–§2.18.4 与 §2.18.6（建会话 / 续会话 / 查状态 / 历史 / 取消）：run 以 `executor='portal'`、`status='queued'` 与 `tool_snapshot` 创建，**不排入 `run_queue`**（尚无执行器——portal 执行器 / Worker / `runToolLoop`、SSE 流 §2.18.5、取消实际 abort、工具结果端点 §2.18.7 均落 `docs/design/agent-api.md` §9 的后续切片）。** 现有 session 路由拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。`GET /api/agent/sessions/:id/events`（§2.18.5）与 `POST .../tool-calls/:call_id/result`（§2.18.7）当前返回 `404`。
+> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。**切片 1（`portal/src/agent-api.js`）实现 §2.18.1–§2.18.4 与 §2.18.6（建会话 / 续会话 / 查状态 / 历史 / 取消）：run 以 `executor='portal'`、`status='queued'` 与 `tool_snapshot` 创建，**不排入 `run_queue`**（尚无执行器）。切片 2（#1359）补上 §2.18.5（SSE 事件流——复用 §5 会话 SSE 传输、属主 token 限定，额外补发 pending `agent_tool_call`）与 §2.18.7（工具结果端点——CAS `pending → done|error` + `agent_tool_result` 事件 + 审计，同事务）。portal run 执行器 / Worker / `runToolLoop`、取消实际 abort，以及**写** pending `agent_tool_calls` 行的调用方工具中继仍是后续切片（见 `docs/design/agent-api.md` §9）。** 现有 session 路由拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。
 
 #### 2.18.1 `POST /api/agent/sessions` — 创建 session（可选启动首个 run）
 
@@ -1480,18 +1480,22 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 - Query `?after_seq=&limit=`。`content` 从 transcript 投影（`transcript_rounds`）得来，不是 `messages.content`。
 - ⇒ `200 {messages[], tool_calls[], last_seq}`；`tool_calls[]` 按 `seq` 合并 `agent_tool_calls` 行。
 
-#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE 事件流 *（后续切片；当前 `404`）*
+#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE 事件流 *（已实现——切片 2）*
 
-- 游标：`Last-Event-ID` 头或 `?last_event_id=` query（传输语义同 §5）。无游标 ⇒ 不重放持久历史。
-- 事件类型是现有 `run_events` 类型加 `agent_tool_call`（`{call_id, tool, args}`）与 `agent_tool_result`（`{call_id, status, ok}`）。每次连接都重放 pending 的 `agent_tool_call`。流式档片段 `seq: null` 不落库。活跃 run 进入终态后流关闭。
+- 仅属主 token（`user_id` + `subject_type='agent_api'` + `subject_id=token.id`）；跨 token ⇒ `404 session_not_found`（不泄露存在性）。
+- 游标：`Last-Event-ID` 头或 `?last_event_id=` query（传输语义同 §5——共享一套传输，不是第二套实现）。无游标 ⇒ 不重放持久历史；游标超出会话 `last_seq` ⇒ `404 not_found`。
+- 事件类型是现有 `run_events` 类型加 `agent_tool_call`（`{call_id, tool, args}`）与 `agent_tool_result`（`{call_id, status, ok}`）。每次连接（含无游标首连）都把本会话仍 pending 的 `agent_tool_calls` 行作为 `agent_tool_call` 事件补发，保证调用方绝不漏答尚未回答的调用；若某 pending 事件已被本次持久补发覆盖（`seq > last_event_id`）则不重发。流式档片段 `seq: null` 不落库。流跟 §5 会话传输生命周期（15s 心跳；客户端断开前一直开着——与浏览器会话流一致）。
 
 #### 2.18.6 `POST /api/agent/sessions/:id/cancel` — 取消活跃 run
 
 - ⇒ `202 {run_id, state}`；无活跃 run ⇒ `409 no_active_run`。
 
-#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — 回传调用方工具结果 *（后续切片；当前 `404`）*
+#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — 回传调用方工具结果 *（已实现——切片 2）*
 
-- Body `{ok, content, error?}` ⇒ `200 {call_id, status}`。同一结果幂等；对已解决的 call 再回传 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`。
+- Body `{ok, content, error?}`（`ok` 必为布尔；`ok:false` 时 `error` 必给）⇒ `200 {call_id, status}`。仅属主 token；跨 token ⇒ `404 session_not_found`；`call_id` 不属于该会话 ⇒ `404 tool_call_not_found`。
+- CAS `pending → done|error`（并发败者重读按同规则裁决）。胜出那次写时，`agent_tool_result` 的 `run_events` 行（seq 由共享分配器发号、`client_event_id` 稳定）与 `agent_api.tool_result` 审计**同事务**写入（审计 `details` 只放 id/status/ok，绝不放结果正文）。
+- 同一规范化结果幂等 ⇒ `200`（不新增事件/审计）；对已解决的 call 回传不同结果 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`（不改行）。
+- 结果正文入模型上下文前裁到 20 KiB（头 12 KiB + 尾 8 KiB，UTF-8 字节边界安全）（§6.4）。
 
 > 错误信封与通用码见 §1.1/§1.2；本面专属码（`session_not_found`、`tool_call_not_found`、`run_in_progress`、`no_active_run`、`tool_call_already_resolved`、`tool_call_expired`）与完整形状见 `docs/design/agent-api.md` §3。v1 没有 session 列表端点。
 
