@@ -33,7 +33,7 @@ const SCHEDULED_PARAMS = Object.freeze({ at: '09:00', cwd: '/p', task: 't' });
 /** 真 `users` 行（audit_log.actor_id 是 FK ⇒ 假池里随便编的 uuid 在这里过不了）。 */
 async function seedUser(pool, tag, role = 'admin') {
   const res = await pool.query(
-    `INSERT INTO users (login, role) VALUES ($1, $2) RETURNING id`,
+    `INSERT INTO users (login, role_id) VALUES ($1, (SELECT id FROM roles WHERE name = $2)) RETURNING id`,
     [`a986${tag}`, role],
   );
   return res.rows[0].id;

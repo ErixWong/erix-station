@@ -32,7 +32,7 @@ const withFreshDb = (fn) => fixture.withFreshDatabase(({ pool }) => fn(pool), { 
 async function seedUser(pool, tag, role = 'fde') {
   const userId = randomUUID();
   await pool.query(
-    `INSERT INTO users (id, login, password_hash, status, role) VALUES ($1, $2, 'x', 'active', $3)`,
+    `INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1, $2, 'x', 'active', (SELECT id FROM roles WHERE name = $3::text))`,
     [userId, `n526${tag}`, role],
   );
   return userId;

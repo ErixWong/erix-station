@@ -7,7 +7,6 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { validateRunCwd, validateSessionCwd, postMessage, SessionError } from '../src/sessions.js';
-import { hashToken } from '../src/auth.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 
 const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
@@ -149,17 +148,23 @@ test('#676-1 postMessage 越界 cwd ⇒ validation_failed、会话 cwd 不变、
     const login = `w676${userId.slice(0, 6)}`;
     const sessionId = crypto.randomUUID();
     await pool.query(
-      `INSERT INTO users (id, login, password_hash, status, fde_name) VALUES ($1,$2,'x','active',$2)`,
+      `INSERT INTO users (id, login, password_hash, status, fde_name, role_id) VALUES ($1,$2,'x','active',$2,(SELECT id FROM roles WHERE name = 'fde'))`,
       [userId, login],
     );
     await pool.query(
-      `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
-       VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
-      [crypto.randomUUID(), userId, hashToken('tok-w676'), login, `fde-${login}`],
+      `INSERT INTO fde_llm_bindings
+         (fde_id, gateway, key_id, key_alias, state, generation, provider_id, api_key, main_model_id)
+       VALUES ($1, 'litellm', 'key-1', $2, 'active', 1, 'litellm-cred', 'sk-test-virtual-key', 'gpt-test-main')`,
+      [userId, `alias-${login}`],
     );
     await pool.query(
-      `INSERT INTO chat_sessions (id, user_id, project_id, title, model, cwd, status, last_seq)
-       VALUES ($1,$2,NULL,'t','mock-model','~/projects/orig','active',0)`,
+      `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
+       VALUES ($1,$2,'img','0.32.0','running',$3,$4)`,
+      [crypto.randomUUID(), userId, login, `fde-${login}`],
+    );
+    await pool.query(
+      `INSERT INTO chat_sessions (id, user_id, project_id, title, cwd, status, last_seq)
+       VALUES ($1,$2,NULL,'t','~/projects/orig','active',0)`,
       [sessionId, userId],
     );
     const rqBefore = await pool.query(`SELECT count(*)::int AS c FROM run_queue`);

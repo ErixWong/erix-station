@@ -67,7 +67,7 @@ async function seedScene(pool, tag) {
   const projectId = randomUUID();
   const sessionId = randomUUID();
   await pool.query(
-    `INSERT INTO users (id, login, password_hash, status) VALUES ($1, $2, 'x', 'active')`,
+    `INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1, $2, 'x', 'active', (SELECT id FROM roles WHERE name = 'fde'))`,
     [userId, `m524${tag}`],
   );
   await pool.query(

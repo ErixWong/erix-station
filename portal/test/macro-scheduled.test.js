@@ -16,7 +16,6 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 
-import { hashToken } from '../src/auth.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 import { claimMacroRun } from '../src/macros.js';
 import { claimRun } from '../src/internal.js';
@@ -114,12 +113,18 @@ test('#919-B 宏会话：cwd=null / 空串(\'\') / 纯空格 ⇒ INSERT 落 NULL
 
 /** 一套可跑 scheduled-task 的现场：用户 / 容器 / scheduled-task 模板 + 订阅（无 session：user scope）。 */
 async function seedScene(pool, scene, { cwd = '~/projects/w7demo' } = {}) {
-  await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1,$2,'x','active')`,
+  await pool.query(`INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1,$2,'x','active',(SELECT id FROM roles WHERE name = 'fde'))`,
     [scene.userId, scene.login]);
   await pool.query(
+    `INSERT INTO fde_llm_bindings
+       (fde_id, gateway, key_id, key_alias, state, generation, provider_id, api_key, main_model_id)
+     VALUES ($1, 'litellm', 'key-1', $2, 'active', 1, 'litellm-cred', 'sk-test-virtual-key', 'gpt-test-main')`,
+    [scene.userId, `alias-${scene.login}`],
+  );
+  await pool.query(
     `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
-    [scene.containerId, scene.userId, hashToken('tok-w7'), scene.login, `fde-${scene.login}`]);
+     VALUES ($1,$2,'img','0.32.0','running',$3,$4)`,
+    [scene.containerId, scene.userId, scene.login, `fde-${scene.login}`]);
   await pool.query(
     `INSERT INTO macro_templates (id, kind, name, params, audience, scope)
      VALUES ($1,'scheduled-task',$2,'{"at":"09:00","maxRounds":16}','all','user')`,
@@ -442,9 +447,11 @@ test('#637②-7 产物根缺省 = config.userSpaceRoot + users.fde_name（不是
     // ⚠ 上面那条走的是**注入** userSpaceRoot 的路径，钉不到「缺省值」本身。
     //   生产走的是缺省（没人给 config.userSpaceRoot 时就靠它）⇒ 缺省必须单独钉一次。
     //   主 agent 复验时把缺省改成 os.homedir() 跑测试：**全绿**（因为注入把它遮住了）⇒ 补这条。
-    assert.ok(defaultReportsRoot('eric').startsWith('/srv/erix/users/'),
-      `缺省产物根必须是用户可见的 RW 挂载 /srv/erix/users/<fde>：${defaultReportsRoot('eric')}`);
-    assert.equal(defaultReportsRoot('eric'), '/srv/erix/users/eric/reports');
+    // #1216 起缺省根换成 /docker/fde-station/users（宿主与 portal 容器内同路径的 RW 挂载）；
+    // 旧断言还钉在 /srv/erix/users（#637 当时的路径）⇒ 按现行缺省更新。
+    assert.ok(defaultReportsRoot('eric').startsWith('/docker/fde-station/users/'),
+      `缺省产物根必须是用户可见的 RW 挂载 /docker/fde-station/users/<fde>：${defaultReportsRoot('eric')}`);
+    assert.equal(defaultReportsRoot('eric'), '/docker/fde-station/users/eric/reports');
     assert.equal(await fs.readFile(out.artifactPath, 'utf8'), '产物正文', '产物仍由平台落盘、非空');
     await fs.rm(home, { recursive: true, force: true });
   });

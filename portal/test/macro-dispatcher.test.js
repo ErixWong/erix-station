@@ -20,7 +20,6 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 
-import { hashToken } from '../src/auth.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 import { claimMacroRun, finishMacroRun } from '../src/macros.js';
 import { startMacroEvalLoop } from '../src/macro-eval.js';
@@ -48,12 +47,18 @@ const QUIET = { info() {}, warn() {}, error() {} }; // issue #662：静默日志
 
 /** 造一套可跑 scheduled-task 的现场（#623：user scope 无 HTTP 入口 ⇒ 直接 INSERT；until 留 NULL 避开 #624）。 */
 async function seedScene(pool, scene, { cwd = '~/projects/w616demo', params = '{"at":"09:00","cwd":"~/projects/w616demo","task":"整理今日变更","maxRounds":16}' } = {}) {
-  await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1,$2,'x','active')`,
+  await pool.query(`INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1,$2,'x','active',(SELECT id FROM roles WHERE name = 'fde'))`,
     [scene.userId, scene.login]);
   await pool.query(
+    `INSERT INTO fde_llm_bindings
+       (fde_id, gateway, key_id, key_alias, state, generation, provider_id, api_key, main_model_id)
+     VALUES ($1, 'litellm', 'key-1', $2, 'active', 1, 'litellm-cred', 'sk-test-virtual-key', 'gpt-test-main')`,
+    [scene.userId, `alias-${scene.login}`],
+  );
+  await pool.query(
     `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
-    [scene.containerId, scene.userId, hashToken(`tok-${scene.login}`), scene.login, `fde-${scene.login}`]);
+     VALUES ($1,$2,'img','0.32.0','running',$3,$4)`,
+    [scene.containerId, scene.userId, scene.login, `fde-${scene.login}`]);
   await pool.query(
     `INSERT INTO macro_templates (id, kind, name, params, audience, scope)
      VALUES ($1,'scheduled-task',$2,$3::jsonb,'all','user')`,
@@ -537,17 +542,23 @@ async function seedReviewScene(pool, scene) {
   const sessionId = crypto.randomUUID();
   const runId = crypto.randomUUID();
   await pool.query(
-    `INSERT INTO users (id, login, password_hash, status, fde_name) VALUES ($1,$2,'x','active',$2)`,
+    `INSERT INTO users (id, login, password_hash, status, fde_name, role_id) VALUES ($1,$2,'x','active',$2,(SELECT id FROM roles WHERE name = 'fde'))`,
     [scene.userId, scene.login],
   );
   await pool.query(
-    `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
-    [scene.containerId, scene.userId, hashToken('tok-662'), scene.login, `fde-${scene.login}`],
+    `INSERT INTO fde_llm_bindings
+       (fde_id, gateway, key_id, key_alias, state, generation, provider_id, api_key, main_model_id)
+     VALUES ($1, 'litellm', 'key-1', $2, 'active', 1, 'litellm-cred', 'sk-test-virtual-key', 'gpt-test-main')`,
+    [scene.userId, `alias-${scene.login}`],
   );
   await pool.query(
-    `INSERT INTO chat_sessions (id, user_id, project_id, title, model, cwd, status, last_seq)
-     VALUES ($1,$2,NULL,'被审会话','mock-model','~/projects/rv','active',2)`,
+    `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
+     VALUES ($1,$2,'img','0.32.0','running',$3,$4)`,
+    [scene.containerId, scene.userId, scene.login, `fde-${scene.login}`],
+  );
+  await pool.query(
+    `INSERT INTO chat_sessions (id, user_id, project_id, title, cwd, status, last_seq)
+     VALUES ($1,$2,NULL,'被审会话','~/projects/rv','active',2)`,
     [sessionId, scene.userId],
   );
   await pool.query(

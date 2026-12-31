@@ -14,7 +14,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
-import { hashToken } from '../src/auth.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 import { claimMacroRun } from '../src/macros.js';
 import { getSession, postMessage } from '../src/sessions.js';
@@ -40,19 +39,25 @@ const ids = (tag) => ({
 
 /** 一套可回灌的现场：用户/项目/容器/会话 + 原任务与原 run（终态）+ run-review 订阅。 */
 async function seedScene(pool, scene, { until = null } = {}) {
-  await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1,$2,'x','active')`,
+  await pool.query(`INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1,$2,'x','active',(SELECT id FROM roles WHERE name = 'fde'))`,
     [scene.userId, scene.login]);
+  await pool.query(
+    `INSERT INTO fde_llm_bindings
+       (fde_id, gateway, key_id, key_alias, state, generation, provider_id, api_key, main_model_id)
+     VALUES ($1, 'litellm', 'key-1', $2, 'active', 1, 'litellm-cred', 'sk-test-virtual-key', 'gpt-test-main')`,
+    [scene.userId, `alias-${scene.login}`],
+  );
   await pool.query(
     `INSERT INTO projects (id, user_id, name, repo_url, root_path, slot)
      VALUES ($1,$2,$3,'git@x:y/z.git','~/projects/x',0)`,
     [scene.projectId, scene.userId, `p${scene.login}`]);
   await pool.query(
     `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
-    [scene.containerId, scene.userId, hashToken('tok-w4b'), scene.login, `fde-${scene.login}`]);
+     VALUES ($1,$2,'img','0.32.0','running',$3,$4)`,
+    [scene.containerId, scene.userId, scene.login, `fde-${scene.login}`]);
   await pool.query(
-    `INSERT INTO chat_sessions (id, user_id, project_id, title, model, cwd, status, last_seq)
-     VALUES ($1,$2,$3,'被审会话','mock-model','~/projects/x','active',2)`,
+    `INSERT INTO chat_sessions (id, user_id, project_id, title, cwd, status, last_seq)
+     VALUES ($1,$2,$3,'被审会话','~/projects/x','active',2)`,
     [scene.sessionId, scene.userId, scene.projectId]);
   await pool.query(
     `INSERT INTO runs (id, session_id, status, termination, rounds, usage, error)

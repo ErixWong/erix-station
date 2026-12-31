@@ -22,7 +22,6 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-import { hashToken } from '../src/auth.js'; // createPool/migrate 已随夹具搬进 pg-fixture.js
 // issue #502 F-1：夹具从本文件**搬进** `pg-fixture.js`（与 `migrate-fresh-db.test.js` 共用一份）。
 // 原副本的毛病：两个文件各跑一遍 `bootstrap.sql` 的集群级 `ALTER ROLE`（bootstrap.sql:37-38 写
 // `pg_authid` 同一行），而 `migrate.js` 的 advisory lock 作用域带 database OID ⇒ 两个新建库
@@ -65,7 +64,7 @@ const withFreshDb = (fn) => fixture.withFreshDatabase(
  */
 async function seedRunScene(pool, scene) {
   await pool.query(
-    `INSERT INTO users (id, login, password_hash, status) VALUES ($1, $2, 'x', 'active')`,
+    `INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1, $2, 'x', 'active', (SELECT id FROM roles WHERE name = 'fde'))`,
     [scene.userId, scene.login],
   );
   await pool.query(
@@ -75,12 +74,12 @@ async function seedRunScene(pool, scene) {
   );
   await pool.query(
     `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
-     VALUES ($1, $2, 'img', '0.32.0', 'running', $4, $5)`,
-    [scene.containerId, scene.userId, hashToken(TOKEN), scene.login, `fde-${scene.login}`],
+     VALUES ($1, $2, 'img', '0.32.0', 'running', $3, $4)`,
+    [scene.containerId, scene.userId, scene.login, `fde-${scene.login}`],
   );
   await pool.query(
-    `INSERT INTO chat_sessions (id, user_id, project_id, title, model, cwd, status)
-     VALUES ($1, $2, $3, 't', 'mock-model', '~/projects/x', 'active')`,
+    `INSERT INTO chat_sessions (id, user_id, project_id, title, cwd, status)
+     VALUES ($1, $2, $3, 't', '~/projects/x', 'active')`,
     [scene.sessionId, scene.userId, scene.projectId],
   );
   await pool.query(`INSERT INTO runs (id, session_id, status) VALUES ($1, $2, 'queued')`, [scene.runId, scene.sessionId]);

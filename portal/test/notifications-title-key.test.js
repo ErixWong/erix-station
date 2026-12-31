@@ -113,7 +113,7 @@ test('#850 真库：带键的行两列落库、无键的行两列 NULL，列表�
   await withFreshDb(async (pool) => {
     const userId = randomUUID();
     await pool.query(
-      `INSERT INTO users (id, login, password_hash, status, role) VALUES ($1,$2,'x','active','fde')`,
+      `INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1,$2,'x','active',(SELECT id FROM roles WHERE name = 'fde'))`,
       [userId, `n850${userId.slice(0, 6)}`],
     );
     await createNotification(pool, {
