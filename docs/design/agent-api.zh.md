@@ -346,7 +346,7 @@ agent API 会话里模型能看到的只有：
 3. **调用方工具中转**：`agent_tool_calls` 表 + `agent_tool_call` / `agent_tool_result` SSE 事件 + pending 重放 + 结果端点 + 超时 / 取消 / 重复结果 CAS。
 4. **硬化**：并发上限、按令牌限流、吊销语义、prompt 注入包裹、真机 e2e（建会话 → 续跑 → 取历史 → SSE → 工具调用 → 取消）。
 
-> **实现状态** —— 认证缝 + `subject_type` 列（切片 0 前置）、切片 1（5 个 REST 端点）与**切片 2（issue #1359：SSE 事件流 §2.18.5 与工具结果端点 §2.18.7）**已落地。`portal/src/agent-api.js` 服务五个 REST 端点（建会话 / 续会话 / 查状态 / 取历史 / 取消），带幂等、§4.5 历史投影、§3.3 状态映射、§6.1 tools 校验、§7.2 跨令牌隔离，以及现有建 run 路径的 `agent_api` 拒绝闸；创建的 run 为 `executor='portal'`、`status='queued'`、带 `tool_snapshot`，且**不排入 `run_queue`**。切片 2 新增 `GET .../events`（复用 §5 会话 SSE 传输、属主令牌限定，额外补发 pending `agent_tool_call`）与 `POST .../tool-calls/:call_id/result`（CAS `pending → done|error` + `agent_tool_result` 事件 + `agent_api.tool_result` 审计同事务，结果按 §6.4 裁 20 KiB）。**尚未**实现：portal run 执行器 / Worker / `runToolLoop`、取消实际 abort，以及**写** pending `agent_tool_calls` 行并发首条 `agent_tool_call` 事件的调用方工具中转（切片 3）。
+> **实现状态** —— 认证缝 + `subject_type` 列（切片 0 前置）、切片 1（5 个 REST 端点）与**切片 2（issue #1359：SSE 事件流 §2.18.5 与工具结果端点 §2.18.7）**已落地。`portal/src/agent-api.js` 服务五个 REST 端点（建会话 / 续会话 / 查状态 / 取历史 / 取消），带幂等、§4.5 历史投影、§3.3 状态映射、§6.1 tools 校验、§7.2 跨令牌隔离，以及现有建 run 路径的 `agent_api` 拒绝闸；创建的 run 为 `executor='portal'`、`status='queued'`、带 `tool_snapshot`，且**不排入 `run_queue`**。切片 2 新增 `GET .../events`（复用 §5 会话 SSE 传输、属主令牌限定，额外补发 pending `agent_tool_call` 并写 `agent_api.sse_connected` 审计）与 `POST .../tool-calls/:call_id/result`（CAS `pending → done|error` + `agent_tool_result` 事件 + `agent_api.tool_result` 审计同事务，结果按 §6.4 裁 20 KiB，事件落库后推送在线 SSE 客户端，迟到 timeout/cancelled 结果也审计）。**尚未**实现：portal run 执行器 / Worker / `runToolLoop`、取消实际 abort，以及**写** pending `agent_tool_calls` 行并发首条 `agent_tool_call` 事件的调用方工具中转（切片 3）。
 
 ## 10. 未决问题
 

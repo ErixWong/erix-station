@@ -8,6 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { streamSessionEvents } from '../src/http.js';
+import * as internal from '../src/internal.js';
 
 const SESSION_ID = '50000000-0000-4000-8000-0000000000c1';
 
@@ -116,4 +117,40 @@ test('浏览器流（pendingToolCalls:false）不补发 pending 工具调用', a
     res.emit('close');
   }
   assert.ok(!res.text().includes('atc_a'), '浏览器流不注入 pending 工具调用');
+});
+
+test('pending 回放与注册窗口内到达的同一 seq 事件不双写（goLive 跳过已直接发过的 seq）', async () => {
+  const pendingRow = { call_id: 'atc_a', seq: 5, tool_name: 'grep', args: { p: 1 }, session_id: SESSION_ID };
+  const pool = new MiniPool({ pending: [pendingRow] });
+  const orig = pool.query.bind(pool);
+  pool.query = async (sql, params) => {
+    if (String(sql).includes('FROM agent_tool_calls')) {
+      // pending 查询窗口内同一事件经 live hub 到达（注册在先 ⇒ 进 rec.buffer）。
+      internal.notifySessionEvents(SESSION_ID, [{
+        seq: 5, ts: '2026-01-01T00:00:00.000Z', run_id: 'r1', type: 'agent_tool_call',
+        payload: { call_id: 'atc_a', tool: 'grep', args: { p: 1 } },
+      }]);
+    }
+    return orig(sql, params);
+  };
+  const out = await drive(pool, null);
+  assert.equal((out.match(/"call_id":"atc_a"/g) || []).length, 1, '同一 pending 调用只能发一次');
+});
+
+test('转 live 后同一 seq 再经 hub 到达也不双写（notifySessionEvents 跳过已登记 seq）', async () => {
+  const pendingRow = { call_id: 'atc_live', seq: 7, tool_name: 'read', args: null, session_id: SESSION_ID };
+  const pool = new MiniPool({ pending: [pendingRow] });
+  const req = new FakeReq();
+  const res = new FakeRes();
+  try {
+    await streamSessionEvents(req, res, { pool }, SESSION_ID, null, { pendingToolCalls: true });
+    internal.notifySessionEvents(SESSION_ID, [{
+      seq: 7, ts: '2026-01-01T00:00:00.000Z', run_id: 'r1', type: 'agent_tool_call',
+      payload: { call_id: 'atc_live', tool: 'read', args: null },
+    }]);
+  } finally {
+    req.emit('close');
+    res.emit('close');
+  }
+  assert.equal((res.text().match(/"call_id":"atc_live"/g) || []).length, 1, 'live hub 不得重发 pending 回放已发过的 seq');
 });

@@ -4873,6 +4873,7 @@ export async function streamSessionEvents(req, res, ctx, sessionId, lastEventId,
         seq, session_id: sessionId, call_id: row.call_id, tool: row.tool_name, args: row.args ?? null,
       });
       internal.writeSseEvent(res, 'agent_tool_call', data, seq);
+      internal.markSessionClientSeq(rec, seq); // #1359 评审：防 goLive / live hub 双写同一 seq
     }
   }
   if (cleaned) return; // 补发期间断开：连接已关，不再 goLive（rec 已摘除）/不再起心跳

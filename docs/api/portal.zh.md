@@ -1483,7 +1483,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 #### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE 事件流 *（已实现——切片 2）*
 
 - 仅属主 token（`user_id` + `subject_type='agent_api'` + `subject_id=token.id`）；跨 token ⇒ `404 session_not_found`（不泄露存在性）。
-- 游标：`Last-Event-ID` 头或 `?last_event_id=` query（传输语义同 §5——共享一套传输，不是第二套实现）。无游标 ⇒ 不重放持久历史；游标超出会话 `last_seq` ⇒ `404 not_found`。
+- 游标：`Last-Event-ID` 头或 `?last_event_id=` query（传输语义同 §5——共享一套传输，不是第二套实现）。无游标 ⇒ 不重放持久历史；游标超出会话 `last_seq` ⇒ `404 not_found`。成功连接写 `agent_api.sse_connected` 审计（失败连接不写）。
 - 事件类型是现有 `run_events` 类型加 `agent_tool_call`（`{call_id, tool, args}`）与 `agent_tool_result`（`{call_id, status, ok}`）。每次连接（含无游标首连）都把本会话仍 pending 的 `agent_tool_calls` 行作为 `agent_tool_call` 事件补发，保证调用方绝不漏答尚未回答的调用；若某 pending 事件已被本次持久补发覆盖（`seq > last_event_id`）则不重发。流式档片段 `seq: null` 不落库。流跟 §5 会话传输生命周期（15s 心跳；客户端断开前一直开着——与浏览器会话流一致）。
 
 #### 2.18.6 `POST /api/agent/sessions/:id/cancel` — 取消活跃 run
@@ -1494,7 +1494,8 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 - Body `{ok, content, error?}`（`ok` 必为布尔；`ok:false` 时 `error` 必给）⇒ `200 {call_id, status}`。仅属主 token；跨 token ⇒ `404 session_not_found`；`call_id` 不属于该会话 ⇒ `404 tool_call_not_found`。
 - CAS `pending → done|error`（并发败者重读按同规则裁决）。胜出那次写时，`agent_tool_result` 的 `run_events` 行（seq 由共享分配器发号、`client_event_id` 稳定）与 `agent_api.tool_result` 审计**同事务**写入（审计 `details` 只放 id/status/ok，绝不放结果正文）。
-- 同一规范化结果幂等 ⇒ `200`（不新增事件/审计）；对已解决的 call 回传不同结果 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`（不改行）。
+- 胜出写入的 `agent_tool_result` 事件会推送在线 SSE 客户端（提交后 best-effort；漏推靠重连补发覆盖）。
+- 同一规范化结果幂等 ⇒ `200`（不新增事件/审计）；对已解决的 call 回传不同结果 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`（不改行，迟到结果记 `agent_api.tool_result` 审计，`status=timeout|cancelled`）。
 - 结果正文入模型上下文前裁到 20 KiB（头 12 KiB + 尾 8 KiB，UTF-8 字节边界安全）（§6.4）。
 
 > 错误信封与通用码见 §1.1/§1.2；本面专属码（`session_not_found`、`tool_call_not_found`、`run_in_progress`、`no_active_run`、`tool_call_already_resolved`、`tool_call_expired`）与完整形状见 `docs/design/agent-api.md` §3。v1 没有 session 列表端点。

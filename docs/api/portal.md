@@ -1490,7 +1490,7 @@ and does not parse the body. When none of the three `version` fields can be read
 #### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE event stream *(implemented — slice 2)*
 
 - Owner token only (`user_id` + `subject_type='agent_api'` + `subject_id=token.id`); a foreign token ⇒ `404 session_not_found` (no existence leak).
-- Cursor: `Last-Event-ID` header or `?last_event_id=` query (same transport semantics as §5 — a shared transport, not a second implementation). No cursor ⇒ no durable history replay; a cursor beyond the session's `last_seq` ⇒ `404 not_found`.
+- Cursor: `Last-Event-ID` header or `?last_event_id=` query (same transport semantics as §5 — a shared transport, not a second implementation). No cursor ⇒ no durable history replay; a cursor beyond the session's `last_seq` ⇒ `404 not_found`. A successful connection writes `agent_api.sse_connected` audit (failed connections do not).
 - Event types are the existing `run_events` types plus `agent_tool_call` (`{call_id, tool, args}`) and `agent_tool_result` (`{call_id, status, ok}`). Pending `agent_tool_calls` rows are replayed as `agent_tool_call` events on every connection (including a cursor-less first connection) so a caller never misses a call it still has to answer; a pending event already covered by this connection's durable replay (`seq > last_event_id`) is not sent twice. Stream-tier fragments carry `seq: null` and are not persisted. The stream follows the §5 session-transport lifecycle (15s heartbeats; kept open until the client disconnects — same as the browser session stream).
 
 #### 2.18.6 `POST /api/agent/sessions/:id/cancel` — cancel the active run
@@ -1501,7 +1501,8 @@ and does not parse the body. When none of the three `version` fields can be read
 
 - Body `{ok, content, error?}` (`ok` is a required boolean; `error` required when `ok:false`) ⇒ `200 {call_id, status}`. Owner token only; a foreign token ⇒ `404 session_not_found`; a `call_id` that does not belong to the session ⇒ `404 tool_call_not_found`.
 - CAS `pending → done|error` (the concurrent loser re-reads and follows the same rules). On the winning write, the `agent_tool_result` `run_events` row (`seq` from the shared allocator, stable `client_event_id`) and the `agent_api.tool_result` audit are written **in the same transaction** (audit `details` carry only ids/status/ok, never the result body).
-- Idempotent on the same normalized result ⇒ `200` (no new event/audit); a different result for an already-resolved call ⇒ `409 tool_call_already_resolved`; an expired/cancelled call ⇒ `409 tool_call_expired` (row unchanged).
+- The winning write pushes the `agent_tool_result` event to connected SSE clients (best-effort after commit; reconnect replay covers missed pushes).
+- Idempotent on the same normalized result ⇒ `200` (no new event/audit); a different result for an already-resolved call ⇒ `409 tool_call_already_resolved`; an expired/cancelled call ⇒ `409 tool_call_expired` (row unchanged, late result audited as `agent_api.tool_result` with `status=timeout|cancelled`).
 - Result body is clipped to 20 KiB (head 12 KiB + tail 8 KiB, UTF-8 byte-safe) before it enters the model context (§6.4).
 
 > Error envelope and common codes follow §1.1/§1.2; the surface-specific codes (`session_not_found`, `tool_call_not_found`, `run_in_progress`, `no_active_run`, `tool_call_already_resolved`, `tool_call_expired`) and the full shapes are in `docs/design/agent-api.md` §3. No session list endpoint in v1.

@@ -11,6 +11,7 @@ import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { routeAgentApi, __internals, __resetAgentRateLimitsForTests } from '../src/agent-api.js';
 import { listSessions, postMessage, fetchSession, getSession, stopSession } from '../src/sessions.js';
+import * as internal from '../src/internal.js';
 
 // 评审 #5：每 token 请求限流是进程内状态——本文件所有用例共用同一个 TOKEN_ID，
 // 不重置就会第 61 个请求起假 429。每个用例前清空窗口（用例内部自己测限流时再单独重置）。
@@ -217,7 +218,7 @@ class FakeAgentPool {
     if (sql.includes('FROM agent_tool_calls') && sql.includes('call_id = $1 AND session_id = $2')) {
       const [callId, sessionId] = params;
       const r = this.agentToolCalls.find((x) => x.call_id === callId && x.session_id === sessionId);
-      return { rows: r ? [{ status: r.status, result: r.result ?? null, error: r.error ?? null }] : [] };
+      return { rows: r ? [{ status: r.status, result: r.result ?? null, error: r.error ?? null, run_id: r.run_id }] : [] };
     }
     // ── agent_tool_calls pending / 历史（历史腿带 LIMIT $3，与锚点同窗）──
     if (sql.includes('FROM agent_tool_calls')) {
@@ -824,6 +825,26 @@ test('工具结果 pending→done：200 {call_id,status} + 同事务写 agent_to
   assert.ok(!JSON.stringify(details).includes('file matched'), 'details 不含结果正文');
 });
 
+test('工具结果落库后推给在线 SSE 客户端（agent_tool_result），幂等重投不再推', async () => {
+  const pool = toolPool();
+  const res = {
+    chunks: [], writableEnded: false, destroyed: false,
+    write(c) { this.chunks.push(String(c)); return true; }, end() { this.writableEnded = true; },
+  };
+  const rec = internal.registerSessionClient(SESSION_ID, res);
+  internal.sessionClientGoLive(SESSION_ID, rec, null);
+  try {
+    await submit(pool, { ok: true, content: 'pushed' });
+    await submit(pool, { ok: true, content: 'pushed' }); // 幂等重投不推
+  } finally {
+    internal.unregisterSessionClient(SESSION_ID, rec);
+  }
+  const out = res.chunks.join('');
+  assert.match(out, /event: agent_tool_result/, '在线客户端收到 agent_tool_result');
+  assert.match(out, /"call_id":"atc_0001"/);
+  assert.equal((out.match(/event: agent_tool_result/g) || []).length, 1, '只推一次');
+});
+
 test('工具结果 pending→error（ok:false）：200 status:error，error 入 error 列', async () => {
   const pool = toolPool();
   const out = await submit(pool, { ok: false, error: 'ENOENT: no such file' });
@@ -856,14 +877,19 @@ test('重复同结果 ⇒ 幂等 200（不新增事件/审计）；异结果 ⇒
     (e) => e.code === 'tool_call_already_resolved');
 });
 
-test('timeout / cancelled ⇒ 409 tool_call_expired（不改行、不写事件/审计）', async () => {
+test('timeout / cancelled ⇒ 409 tool_call_expired（不改行、不写事件，但迟到结果必须审计）', async () => {
   for (const st of ['timeout', 'cancelled']) {
     const pool = toolPool({ toolCall: toolCall({ status: st }) });
     await assert.rejects(() => submit(pool, { ok: true, content: 'late' }),
       (e) => e.code === 'tool_call_expired' && e.httpStatus === 409, `${st} 应 409 expired`);
     assert.equal(pool.agentToolCalls[0].status, st, `${st} 不改行`);
     assert.equal(pool.runEvents.filter((e) => e.type === 'agent_tool_result').length, 0);
-    assert.equal(pool.auditRows.filter((a) => a.action === 'agent_api.tool_result').length, 0);
+    const audits = pool.auditRows.filter((a) => a.action === 'agent_api.tool_result');
+    assert.equal(audits.length, 1, `${st} 迟到结果写一条审计`);
+    const details = typeof audits[0].details === 'string' ? JSON.parse(audits[0].details) : audits[0].details;
+    assert.equal(details.status, st);
+    assert.equal(details.ok, true);
+    assert.ok(!JSON.stringify(details).includes('late'), '迟到结果审计不含结果正文');
   }
 });
 
@@ -941,8 +967,13 @@ test('assertAgentSseAccess：跨 token 404、非法游标 400、越界 404、首
   // 越界 404。
   await assert.rejects(() => mk(ok(), TOKEN_ID, { query: { last_event_id: '999' } }),
     (e) => e.code === 'not_found' && e.httpStatus === 404);
-  // 首连无游标 → lastEventId null。
-  assert.deepEqual(await mk(ok(), TOKEN_ID), { sessionId: SESSION_ID, lastEventId: null });
+  // 首连无游标 → lastEventId null；成功连接写 agent_api.sse_connected 审计。
+  const okPool = ok();
+  assert.deepEqual(await mk(okPool, TOKEN_ID), { sessionId: SESSION_ID, lastEventId: null });
+  const sseAudits = okPool.auditRows.filter((a) => a.action === 'agent_api.sse_connected');
+  assert.equal(sseAudits.length, 1);
+  assert.equal(sseAudits[0].target, SESSION_ID);
+  assert.equal(sseAudits[0].actor_id, USER_ID);
   // header 游标合法。
   assert.deepEqual(await mk(ok(), TOKEN_ID, { headers: { 'last-event-id': '3' } }),
     { sessionId: SESSION_ID, lastEventId: 3 });

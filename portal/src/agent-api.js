@@ -20,6 +20,7 @@ import { allocSeq } from './seq.js';
 import * as idempotency from './idempotency.js';
 import * as llm from './llm.js';
 import * as auth from './auth.js';
+import { notifySessionEvents } from './internal.js'; // #1359 评审：工具结果落库后推给在线 SSE 客户端
 import { clipToolResultPayload } from '../shared/tool-result-truncate.js'; // #1359 切片 2：caller 工具结果 20KiB 截断（§6.4）
 
 // ── 常量（设计 §6.1 / §6.4）─────────────────────────────────────────────────────
@@ -667,29 +668,49 @@ async function submitToolCallResult(pool, { userId, subjectId, sessionId, callId
     const won = upd.rows?.[0];
     if (won) {
       const evSeq = await allocSeq(client, sessionId);
-      await client.query(
+      const eventPayload = { call_id: callId, status: newStatus, ok: body.ok };
+      const evIns = await client.query(
         `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
          VALUES ($1, $2, $3, $4, 'agent_tool_result', $5, now())
-         ON CONFLICT (run_id, client_event_id) DO NOTHING`,
-        [won.run_id, sessionId, evSeq, `${callId}:result`,
-         JSON.stringify({ call_id: callId, status: newStatus, ok: body.ok })],
+         ON CONFLICT (run_id, client_event_id) DO NOTHING
+         RETURNING ts`,
+        [won.run_id, sessionId, evSeq, `${callId}:result`, JSON.stringify(eventPayload)],
       );
       await auth.audit(client, {
         actorId: userId, action: 'agent_api.tool_result', target: callId,
         details: { session_id: sessionId, run_id: won.run_id, call_id: callId, status: newStatus, ok: body.ok },
       });
       await client.query('COMMIT');
+      // 落库后推给在线 SSE 客户端（#1359 评审）：只推胜出写入；幂等/冲突不推。
+      // 推送是 best-effort：已 COMMIT 的业务结果不因内存 hub 写失败而回报错误。
+      try {
+        notifySessionEvents(sessionId, [{
+          seq: evSeq, ts: evIns.rows?.[0]?.ts ?? new Date().toISOString(),
+          run_id: won.run_id, type: 'agent_tool_result', payload: eventPayload,
+        }]);
+      } catch { /* 在线连接断开等：持久事件已落库，客户端重连可补发 */ }
       return { status: 200, body: { call_id: callId, status: newStatus } };
     }
     // rowCount=0：重读现有行裁决（并发败者 / 重复 / 过期 / 不存在）。
     const cur = await client.query(
-      `SELECT status, result, error FROM agent_tool_calls WHERE call_id = $1 AND session_id = $2`,
+      `SELECT status, result, error, run_id FROM agent_tool_calls WHERE call_id = $1 AND session_id = $2`,
       [callId, sessionId],
     );
     const row = cur.rows?.[0];
+    if (!row) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw toolCallNotFound();
+    }
+    if (row.status === 'timeout' || row.status === 'cancelled') {
+      // §6.3：迟到结果拒收但必须审计（不改 agent_tool_calls 行、不写事件）；审计提交后再抛 409。
+      await auth.audit(client, {
+        actorId: userId, action: 'agent_api.tool_result', target: callId,
+        details: { session_id: sessionId, run_id: row.run_id, call_id: callId, status: row.status, ok: body.ok },
+      });
+      await client.query('COMMIT');
+      throw toolCallExpired();
+    }
     await client.query('ROLLBACK').catch(() => {});
-    if (!row) throw toolCallNotFound();
-    if (row.status === 'timeout' || row.status === 'cancelled') throw toolCallExpired();
     if (resultPayloadMatches(row, body.ok, clipped.value)) {
       return { status: 200, body: { call_id: callId, status: row.status } }; // 幂等
     }
@@ -737,6 +758,11 @@ export async function assertAgentSseAccess({ method, pathname, query, headers, p
       });
     }
   }
+  // §7.3：SSE 连接成功（校验通过、即将开流）写一条审计；失败连接不写。
+  await auth.audit(pool, {
+    actorId: userId, action: 'agent_api.sse_connected', target: sessionId,
+    details: { session_id: sessionId, last_event_id: lastEventId },
+  });
   return { sessionId, lastEventId };
 }
 
