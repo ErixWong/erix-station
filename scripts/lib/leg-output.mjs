@@ -23,7 +23,16 @@ export function extractNotOkBlocks(text, contextLines = 20) {
   const blocks = [];
   for (let i = 0; i < lines.length; i++) {
     if (NOT_OK_RE.test(lines[i])) {
-      blocks.push(lines.slice(i, i + 1 + contextLines));
+      const end = i + 1 + contextLines;
+      let nextNotOk = lines.length;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (NOT_OK_RE.test(lines[j])) { nextNotOk = j; break; }
+      }
+      const block = lines.slice(i, Math.min(end, nextNotOk));
+      // 块内截断要说出来（此前静默切在 contextLines 处，assertion diff 会断在半截、
+      // 看日志的人以为 diff 就到这里为止）。块真正的终点（下一个 not ok 或文本尾）超过窗口才标。
+      if (nextNotOk > end) block.push('…（块内已截断）');
+      blocks.push(block);
     }
   }
   return blocks;

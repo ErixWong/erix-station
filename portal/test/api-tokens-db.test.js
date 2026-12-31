@@ -222,8 +222,10 @@ test('#736 真库④ findApiTokenUser 折的 user 与 cookie 全等，session.id
         // #828 给两条认证路径都加了 `locale`（`api-tokens.js` 的 token DTO / `auth.js` 的会话 SELECT），
         // 这张键表当时只改了 fake 那两支（`api-tokens.test.js`），**真库这一支漏了** —— 它在本机默认
         // 门禁与 CI 里永远是 skip（`TEST_DATABASE_URL` 未设），所以漏了也没人看见（issue #873 的现场）。
-        ['auth_source', 'display_name', 'fde_name', 'file_upload_enabled', 'id', 'locale', 'login',
-          'must_change_password', 'role'].sort());
+        // 57a58114（roles 表改造）又加了 `role_id` / `role_name` / `is_admin` 三键，fake 那支改了、
+        // 这一支同样漏了 —— 键表以 fake 那支（`api-tokens.test.js`「令牌路径的 user 键集」）为准。
+        ['auth_source', 'display_name', 'fde_name', 'file_upload_enabled', 'id', 'is_admin', 'locale',
+          'login', 'must_change_password', 'role', 'role_id', 'role_name'].sort());
       assert.deepEqual(viaToken.user, viaCookie.user,
         '两条路径 user 逐字段相等（列面/秘密列/布尔化一致）');
       assert.equal(viaToken.user.id, user.id);
@@ -305,7 +307,7 @@ async function req(base, { method = 'GET', pathname = '/api/me', body, cookie, a
   };
 }
 
-test('#736 真库 HTTP Bearer 200 无 Set-Cookie，吊销后 401', { skip: SKIP }, async () => {
+test('#736 真库 HTTP Bearer 认证通过（/api/agent/* 404）无 Set-Cookie，吊销后 401', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
     const eric = await seedUser(pool, { login: 'eric736', role: 'fde' });
     const { base, close } = await startServer(pool);
@@ -315,17 +317,23 @@ test('#736 真库 HTTP Bearer 200 无 Set-Cookie，吊销后 401', { skip: SKIP 
       assert.ok(row, '直调 mintToken 应在真库落一行');
       const bearer = `Bearer ${token}`;
 
+      // #1340 kind 路由白名单：agent_api 令牌只允许打 `/api/agent/*`，打 `/api/me` ⇒ 403 forbidden
+      // （契约见 docs/api/portal.md「Credential unification」；假库腿 api-tokens.test.js ②/⑭ 同口径）。
       const me = await req(base, { authz: bearer });
-      assert.equal(me.status, 200, `Bearer GET /api/me 应 200：${me.text}`);
-      assert.equal(me.json.user.login, 'eric736');
-      assert.equal(me.setCookie, null, '令牌路径绝不吐 Set-Cookie');
-      assert.equal(me.headers.get('x-auth-method'), 'api_token', '令牌路径发 X-Auth-Method');
+      assert.equal(me.status, 403, `agent_api Bearer 打 /api/me 应 403：${me.text}`);
+      assert.equal(me.json.error.code, 'forbidden');
+
+      // 认证通过的那一面走白名单路由 `/api/agent/*`：无 handler ⇒ 404，且发 X-Auth-Method、不吐 Set-Cookie。
+      const onAgent = await req(base, { pathname: '/api/agent/ping', authz: bearer });
+      assert.equal(onAgent.status, 404, `agent_api Bearer 打 /api/agent/* 应认证通过落 404：${onAgent.text}`);
+      assert.equal(onAgent.setCookie, null, '令牌路径绝不吐 Set-Cookie');
+      assert.equal(onAgent.headers.get('x-auth-method'), 'api_token', '认证通过的令牌路径发 X-Auth-Method');
 
       // 吊销端点停用 ⇒ 直调 revokeToken；吊销后同一令牌仍走 HTTP ⇒ 401（M1 红点）。
       const rev = await revokeToken(pool, { userId: eric.id, tokenId: row.id });
       assert.equal(rev.outcome, 'revoked', '直调吊销应置 revoked');
 
-      const dead = await req(base, { authz: bearer });
+      const dead = await req(base, { pathname: '/api/agent/ping', authz: bearer });
       assert.equal(dead.status, 401, '吊销后同一令牌应 401（M1 会让它仍查回）');
       assert.equal(dead.json.error.code, 'unauthorized');
     } finally {
@@ -393,7 +401,7 @@ const GUARDED = [
   '#736 真库② touchToken 窗内第二次 0 行，拨回后 1 行',
   '#736 真库③ 同名第二次 mintToken 空 rows（ON CONFLICT）',
   '#736 真库④ findApiTokenUser 折的 user 与 cookie 全等，session.id 为 null',
-  '#736 真库 HTTP Bearer 200 无 Set-Cookie，吊销后 401',
+  '#736 真库 HTTP Bearer 认证通过（/api/agent/* 404）无 Set-Cookie，吊销后 401',
   '#1340 真库 findActiveTokenForRouting 吊销/停用返 null、活跃返含 kind+is_admin；listTokens 按 kind 过滤',
 ];
 

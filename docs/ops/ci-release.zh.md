@@ -267,7 +267,7 @@ docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # 能拉过 = 登�
 它仍然对「必须真跑清单」逐条真跑并断言 `# skipped == 0` 且 `pass` 达到期望；
 没有 `TEST_DATABASE_URL` 时明确点名「这几条腿这次没跑」并 rc=1（不静默）。
 
-当前接进来的**三条**（只加 service，不新开 job、不用 matrix、不加 Playwright）：
+当前接进来的**四条**（只加 service，不新开 job、不用 matrix、不加 Playwright）：
 
 - `portal/test/migrate-fresh-db.test.js`——空库 → baseline → bootstrap → 全部增量迁移，5 条；
   bootstrap 会 `CREATE ROLE`、pg-fixture 会 `CREATE DATABASE` ⇒ service 账号必须超级用户。
@@ -275,6 +275,9 @@ docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # 能拉过 = 登�
   SQL 执行 + 种行（`FOR UPDATE` 只能锁已存在的行），7 条；在注入库里 `CREATE SCHEMA`。
 - `portal/test/api-tokens-db.test.js`——#736 的 API 令牌真库腿（`revoked` 谓词、`last_used_at` 窗、
   `ON CONFLICT`）。本文此前只列两条 ⇒ 是 `check:doc-impl` 的腿名比对抓出来的（豁免账随之注销）。
+- `portal/test/transcript-folds.test.js`——#1347 切片 C 的 folds 通道真库腿（`appendFold` 按 `foldId` 幂等、
+  seq 分配、唯一键），12 条；经 `pg-fixture` 自建一次性迁移库（此前只有一条 skip-only 的 `TEST_DATABASE_URL` 分支）
+  ⇒ 第四条也是 `check:doc-impl` 的腿名比对抓出来的。
 
 **曾经在这里、现在不在的第四条（#777 A6 注销退役标注）**：`prune-checkpoints-db` —— `0034-prune-stale-run-checkpoints.sql`
 当初配的真库腿。它的**判据对象已经整体没了**：`run_checkpoints` 表由迁移 `0041-retire-run-checkpoints.sql:49` 一句
@@ -298,8 +301,8 @@ docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # 能拉过 = 登�
   而「清单↔workflow」那一腿至今没有机器比对。
 - **判据（要做就按这个做；**本节写的是工具提案，今天还不能当闸开**）**：从 `.github/workflows/ci.yml` 解析出全部 `run:` 步骤里出现的**直接命令**集合（至少认三种形态：`npm run test:integration:*`、`node --test <路径>`、`npm run check:ci-legs`），与 `REQUIRED_LEGS` 的 `id`/`argv` 归一后比对；**目标腿的「直接命令」缺任意一条即 rc=1** 并点名缺哪条、在哪一边。
   - **口径必须先定死两件事，否则一上就满屏假红**：① **算不算间接执行**——`npm test` 会间接跑到许多测试，但**不算**目标腿的直接命令；② **「合法缺席清单」放在哪**——必须是**同一个文件里带理由的具名清单**（例如 `REQUIRED_LEGS` 上加 `absentInCi: <一句话理由>`），不许用「文档里某处说过它不在 CI」这种要人肉对齐的说法。
-- **今天跑这条判据会得什么**（别把「红」误读成回归）：`REQUIRED_LEGS` 3 条，`ci.yml` 的 `run:` 步骤里**一条都没有**
-  （现验两路：`grep -n 'npm run\|node --test' .github/workflows/ci.yml` ⇒ 只有注释行与 `npm test`；**另一路独立 YAML 解析** ⇒ workflow 里 **7 条 `run:` 步骤**、`REQUIRED_LEGS` **3 条**、三条目标腿的**直接命令命中 0 条**（缺的正是 `migrate-fresh-db`、`test:integration:prompts`、`api-tokens-db`）；闸本体 261125 起就不进 CI）
+- **今天跑这条判据会得什么**（别把「红」误读成回归）：`REQUIRED_LEGS` 4 条，`ci.yml` 的 `run:` 步骤里**一条都没有**
+  （现验两路：`grep -n 'npm run\|node --test' .github/workflows/ci.yml` ⇒ 只有注释行与 `npm test`；**另一路独立 YAML 解析** ⇒ workflow 里 **7 条 `run:` 步骤**、`REQUIRED_LEGS` **4 条**、四条目标腿的**直接命令命中 0 条**（缺的正是 `migrate-fresh-db`、`test:integration:prompts`、`api-tokens-db`、`transcript-folds`）；闸本体 261125 起就不进 CI）
   ⇒ **差集非空是预期**，所以解析器要带「合法缺席清单」（本文 §4.1 已声明「本腿不在 CI」的那些腿必须写进那份清单），
   否则一上就满屏假红。这也是为什么它是**工具**而不是今天能直接开的闸。
 - **本单刻意没动它**：那是个解析器（要读 YAML、要定归一口径），不是闸本体；混进本单会让「文档纠偏」的 diff 里跳出一段工具代码。
