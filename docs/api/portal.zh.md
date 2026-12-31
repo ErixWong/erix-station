@@ -338,14 +338,14 @@
 
 `POST` 端点接受可选 `Idempotency-Key` 请求头；同 key 重复提交返回首次结果（尤其 `POST .../messages`，防断网重发产生两条用户消息）。
 
-**当前生效范围**：本轮仅 `POST /api/sessions/:id/messages` 实现幂等（也是 `idempotency_keys` 台账的**唯一写入方**）；其余 `POST` 端点收到 `Idempotency-Key` 时**忽略**该头（无幂等语义、不落台账）——后续端点复用时沿用本节语义（尤其「先占位后执行」与 409 码）。
+**当前生效范围**：`POST /api/sessions/:id/messages` 与 agent API 的 `POST /api/agent/sessions`、`POST /api/agent/sessions/:id/messages` 实现幂等（它们是 `idempotency_keys` 台账的写入方；agent API 这两个端点强制要求该头——§2.18）；其余 `POST` 端点收到 `Idempotency-Key` 时**忽略**该头（无幂等语义、不落台账）——后续端点复用时沿用本节语义（尤其「先占位后执行」与 409 码）。
 
 **实现口径**（本轮实现，P1）：
 
 - **台账落库**：`idempotency_keys`（`PRIMARY KEY (user_id, endpoint, key)`；由增量迁移 `deploy/migrations/0001-idempotency-keys.sql` 提供，baseline `schema.sql` 自 P1 冻结、不含本表）。`endpoint` 为**具体端点含路径参数**（如 `POST /api/sessions/<id>/messages`）——同 key 跨 session 不串号；`request_hash` = 规范化请求体（`content` + `attachments` 的 `{kind,path,name}` 子集）的 `sha256`；`claim_token` = 占位持有者标识（`crypto.randomUUID()`，占位/抢回时写入，`done` 行保留最后一次的值）。
 - **先占位后执行 + 记账并入业务事务**（`state` 列）：① `state='done'` 且未过期（TTL 24h）→ 直接回放；② 否则先 `INSERT ... state='in_progress'` **占位**（并发同 key 只有一个请求能占到，故副作用**至多执行一次**）；③ 占到占位 → 执行 `fn(record)`：fn **在自己的业务事务内**调 `record(client, statusCode, response)` 把台账行转 `done`（**同 client 同事务**）——业务写入（user 消息 + run + 队列）与记账**同一次 COMMIT**，故**同 key 至多一次副作用（记账与业务写入同事务）**；执行抛错 → **删除占位行**后原样报错（释放 key，客户端可原样重试，不把瞬时错误钉成永久结果）。
 - **owner fencing（`claim_token`）**：`record` / 补记 / 释占位一律带 `AND claim_token = $` 条件。占位持有者崩溃超 5 分钟被后续请求抢回时会**改写 token**，故迟到的旧持有者的记账/释放全部 0 行——旧持有者 `record` 命中 0 行即抛 `409 idempotency_conflict`（`retryable: true`），其业务事务随之回滚，**不会提交第二次副作用**。
-- **不绝对化的残余窗口**：若 `fn` **未**调用 `record`（未接入同事务记账的调用方），退回「业务提交后由幂等层补记」的旧路径，该路径仍存在「业务已提交、记账未提交」的极窄崩溃窗口（补记命中 0 行时告警但不报错）。**当前唯一使用者 `POST /api/sessions/<id>/messages` 已接入 `record`，故该端点无此窗口**——后续端点接入幂等时必须一并接入 `record`，否则退回有窗口的路径。
+- **不绝对化的残余窗口**：若 `fn` **未**调用 `record`（未接入同事务记账的调用方），退回「业务提交后由幂等层补记」的旧路径，该路径仍存在「业务已提交、记账未提交」的极窄崩溃窗口（补记命中 0 行时告警但不报错）。**当前已接入 `record` 的调用方：`POST /api/sessions/<id>/messages` 以及 agent API 的 `POST /api/agent/sessions`、`POST /api/agent/sessions/:id/messages`**（三者都在各自业务事务内把台账行转 `done`）——后续端点接入幂等时必须一并接入 `record`，否则退回有窗口的路径。
 - **TTL 24h**：只有 `created_at > now() - interval '24 hours'` 的完成行参与命中；过期行语义上等同不存在（重发时由占位语句的条件 upsert 原子覆盖），物理清理由 portal reaper 低频（≈1h）`DELETE`（`idempotency.js` `purgeExpired`）。
 - **命中回放**：`request_hash` 一致 → 按首次 `status_code`（`POST .../messages` = `202`）与首次响应体**原样返回**，且**不重复副作用**（不重复唤醒 runner、不产生第二条 user 消息/第二个 run）。
 - **同 key 不同载荷**：`request_hash` 不一致 → `409 idempotency_key_reuse`（不执行首次副作用的第二遍）。
@@ -1330,7 +1330,7 @@ station-portal user enable  --login <login>
 - **`scopes`** 原样保留、v1 继续不用（不删；作用域机制是下面的路由白名单）。
 - **不过期**：容器令牌靠容器生命周期/轮换/吊销；`agent_api` 令牌 v1 不加 `expires_at`。
 - Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`；未知/已吊销/过期令牌 ⇒ `401 unauthorized`（容器路径吊销行沿用 `401 token_revoked`；有效的 `agent_api` 令牌打到内部缝 ⇒ `403 forbidden`，已吊销或属主停用的 ⇒ `401`）；一枚有效的 `agent_api` 令牌若其属主**本就是 admin 或事后被提为 admin**，在认证时同样被拒 ⇒ `403 forbidden`（签发时的 admin 属主拒签不是唯一的闸；属主经认证查表的 `r.is_admin` 读出，且拒绝发生在写 `last_used_at` 之前）。`X-Claim-Token` 仍只是租约 fencing，不是身份。
-- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）——**且 cookie 凭证类型检查先于受限会话门**，所以一个仍欠改密的会话发 cookie-only 请求是 `401 unauthorized`，绝不会是 `403 password_change_required`（Bearer-only 的 `agent_api` 令牌若属主欠改密仍走那道门 ⇒ `403`，该语义不变）。`/api/agent/*` 路由本身尚未实现：合法的 `agent_api` Bearer 通过认证守卫后落 `404`。
+- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）——**且 cookie 凭证类型检查先于受限会话门**，所以一个仍欠改密的会话发 cookie-only 请求是 `401 unauthorized`，绝不会是 `403 password_change_required`（Bearer-only 的 `agent_api` 令牌若属主欠改密仍走那道门 ⇒ `403`，该语义不变）。合法的 `agent_api` Bearer 通过认证守卫后交给 `agent_api` 路由分发（§2.18）；它不认识的路径（如未知子路径）仍落 `404`。
 - 轮换 = 吊销旧行 + 插新行（替代 `token_generation` 式自增）；吊销永不删行。`api_tokens.id` 保持 baseline 的 `uuid` PK。
 - 管理台列表（§2.13.2）加 `kind` 过滤，并展示容器令牌（字段：`kind`、`container_id`、`container`、`name`、`created_at`、`last_used_at`、`revoked_at`；不含 hash/明文）。
 
@@ -1379,9 +1379,9 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -b /tmp/adm.jar -X POST \
   -H 'Content-Type: application/json' -H "Origin: https://admin.fde.erix.vip:9443" \
   -d '{"name":"ci-probe"}'      # ⇒ {id, name, scopes:[], created_at, token:"st_…"}
 # 3) 用令牌调 API（不登录、不带 cookie、不发邮件）——agent_api 令牌只在 `/api/agent/*` 被接受
-#    （路由尚未实现 ⇒ 认证通过后 404）；拿它打 `/api/me` 之类其它路由 ⇒ 403 forbidden
+#    （切片 1：agent_api Bearer 交给 agent 路由分发；未知子路径 ⇒ 404）；拿它打 `/api/me` 之类其它路由 ⇒ 403 forbidden
 curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer st_…' \
-  https://admin.fde.erix.vip:9443/api/agent/sessions   # 认证通过（当前 404）
+  https://admin.fde.erix.vip:9443/api/agent/sessions   # 认证通过（切片 1：交给 agent 路由分发）
 ```
 
 > 令牌存哪：本机约定进凭据目录（600，不入库不提交，路径见冷层 `~/projects/docs/station-dev-machine.md`）。丢了只能重签——
@@ -1454,15 +1454,15 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 不就绪 ⇒ `503` + 标准错误信封 `migration_failed`。**无需鉴权**（它就在路由分派之前），健康检查只看 `res.ok`、
 不解析 body。`version` 三格读不到时全是 `unknown`（#586）；本端点**不**报引擎版本（那在 §4.16）。
 
-### 2.18 Agent API 面：`/api/agent/*`（设计草案，`docs/design/agent-api.md`；尚未实现）
+### 2.18 Agent API 面：`/api/agent/*`（已实现——切片 1：5 个端点；SSE §2.18.5 与工具结果 §2.18.7 属后续切片；契约见 `docs/design/agent-api.md`）
 
-> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。下面是设计草案契约形状；实现切片见 `docs/design/agent-api.md` §9。现有 session 路由必须拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。
+> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。**切片 1（`portal/src/agent-api.js`）实现 §2.18.1–§2.18.4 与 §2.18.6（建会话 / 续会话 / 查状态 / 历史 / 取消）：run 以 `executor='portal'`、`status='queued'` 与 `tool_snapshot` 创建，**不排入 `run_queue`**（尚无执行器——portal 执行器 / Worker / `runToolLoop`、SSE 流 §2.18.5、取消实际 abort、工具结果端点 §2.18.7 均落 `docs/design/agent-api.md` §9 的后续切片）。** 现有 session 路由拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。`GET /api/agent/sessions/:id/events`（§2.18.5）与 `POST .../tool-calls/:call_id/result`（§2.18.7）当前返回 `404`。
 
 #### 2.18.1 `POST /api/agent/sessions` — 创建 session（可选启动首个 run）
 
 - Body `{text?, tools?}`；**只要带了 `text`，`tools` 必传**（每次 run 的调用方工具声明，见设计草案 §6.1）。必须带 `Idempotency-Key` 头（走现有 `idempotency_keys` 账本）。
 - ⇒ `202 {session_id, run_id?, state}`。
-- 错误：`400 validation_failed`、`401 unauthorized`、`403 forbidden`、`409 llm_not_configured`、`409 llm_model_not_found`、`409 idempotency_conflict`、`429 rate_limited`。
+- 错误：`400 validation_failed`、`401 unauthorized`、`403 forbidden`、`409 llm_not_configured`、`409 llm_model_not_found`、`409 idempotency_key_reuse`（同 key 已完成但请求体不同，§1.4）、`409 idempotency_conflict`（并发同 key 未收敛，`retryable: true`）、`429 rate_limited`。
 
 #### 2.18.2 `POST /api/agent/sessions/:id/messages` — 继续 session
 
@@ -1480,7 +1480,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 - Query `?after_seq=&limit=`。`content` 从 transcript 投影（`transcript_rounds`）得来，不是 `messages.content`。
 - ⇒ `200 {messages[], tool_calls[], last_seq}`；`tool_calls[]` 按 `seq` 合并 `agent_tool_calls` 行。
 
-#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE 事件流
+#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE 事件流 *（后续切片；当前 `404`）*
 
 - 游标：`Last-Event-ID` 头或 `?last_event_id=` query（传输语义同 §5）。无游标 ⇒ 不重放持久历史。
 - 事件类型是现有 `run_events` 类型加 `agent_tool_call`（`{call_id, tool, args}`）与 `agent_tool_result`（`{call_id, status, ok}`）。每次连接都重放 pending 的 `agent_tool_call`。流式档片段 `seq: null` 不落库。活跃 run 进入终态后流关闭。
@@ -1489,7 +1489,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 - ⇒ `202 {run_id, state}`；无活跃 run ⇒ `409 no_active_run`。
 
-#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — 回传调用方工具结果
+#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — 回传调用方工具结果 *（后续切片；当前 `404`）*
 
 - Body `{ok, content, error?}` ⇒ `200 {call_id, status}`。同一结果幂等；对已解决的 call 再回传 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`。
 
@@ -5078,7 +5078,7 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   uuid 列那两面（§4.24.4 的 `:id`、§4.24.3 body 里的 `templateId`）还多一类落点：形状非法的 UUID 串进 `uuid` 列
   比较 ⇒ PG `22P02` ⇒ 按 `http.js:1155` 推成 `500`（端到端未实测），逐条见 §4.24.4。
 - **请求形状**：**不读请求体**（这条不经过 §1.5 那道 `Content-Type` 闸，带什么 body 都不影响结果；
-  前端发的是 `body: '{}'`）。也**没有** `Idempotency-Key` 台账（§1.4：台账唯一写入方仍是发消息）。
+  前端发的是 `body: '{}'`）。这里也**没有** `Idempotency-Key` 台账（台账的写入方见 §1.4：会话发消息端点与 agent API 建会话/发消息端点；本已读端点不落台账）。
 - **响应键名（逐字）**：`{ "notification": { …与 §4.24.5 的条目同形… } }`。
 - **幂等**：**是，且是天然幂等**（不靠台账）——已读过的再点一次返回**既有的** `read_at`，
   不刷新时刻、不报错（「已读」是事件不是时长）。

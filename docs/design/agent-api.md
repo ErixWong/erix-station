@@ -138,8 +138,9 @@ Envelope follows `docs/api/portal.md` §1.1 (`{code, message, retryable, details
 | 409 | `llm_model_not_found` | The configured model id is missing from the gateway catalog (existing code, checked before creating the run) |
 | 409 | `tool_call_already_resolved` | A result for this `call_id` was already recorded |
 | 409 | `tool_call_expired` | The tool call already timed out / was cancelled |
-| 409 | `idempotency_conflict` | Same `Idempotency-Key` with a different body (existing code) |
-| 429 | `rate_limited` | Per-token / per-session rate limit (existing code) |
+| 409 | `idempotency_key_reuse` | Same `Idempotency-Key` already **completed** with a different body (existing code, §1.4) |
+| 409 | `idempotency_conflict` | Concurrent requests with the same `Idempotency-Key` did not converge — the first execution is still in progress (`retryable: true`; retrying shortly returns its result) |
+| 429 | `rate_limited` | Per-token request limit or per-owner concurrent portal-run cap exceeded (`retryable: true`; v1 defaults in §7.3) |
 
 Model/upstream failures happen **after** the `202` response: they surface as a `run_end` event with `error` (`llm_upstream_failed` etc.) and in the run record — never as a synchronous 502 on the `202` endpoint.
 
@@ -256,6 +257,7 @@ Nothing else. Explicitly absent: `readFile` / `searchText` / `tree` / `edit` / `
 
 - `tools` is declared **per run** (required on every request that starts a run; optional only when creating a session without `text`); it is the capability declaration for that run, not a persistent session attribute. An empty array means no caller tools.
 - Tool names must not collide with the built-in reserved names (`recall_read` and the engine's reserved names); a collision is `400 validation_failed` with the conflicting name in `details`.
+- Declaration size (§6.4): the entry validates **types and names only** — an oversized `description` or `input_schema` is **not** a `400`. `tool_snapshot` stores the declaration verbatim; clipping to the §6.4 budgets happens when the executor builds the prompt (rejecting at the entry would make the snapshot a different declaration than the caller sent).
 - There is **no** `disable_builtin_tools` switch: the built-in surface is already fixed and container-free.
 
 ### 6.2 Relay sequence (one caller tool call)
@@ -322,7 +324,9 @@ The platform never executes caller tools and never holds caller credentials.
 ### 7.3 Rate limits, audit, observability
 
 - **Rate limits**: per token (requests/min) and per owner (concurrent portal-side runs); one active run per session via `runs_one_active_per_session`; request body and `tools` declaration size caps.
-- **Audit**: mutations (`POST /api/agent/sessions`, `.../messages`, `.../cancel`, `.../tool-calls/:id/result`), SSE connects, and every tool call/result write `audit_log` (`action='agent_api.*'`, actor = token owner, target = session id). **Read-only polls (`GET` session / history) are not audited per request** (avoids flooding the audit log); they still update `api_tokens.last_used_at` (throttled).
+  - **v1 defaults (issue #1356 slice 1)**: in-process counters under a single-replica assumption, **no env knob** — **60 requests per token per 60 s window** (all five endpoints, counted at the route entry by `api_tokens.id`) and **at most 4 concurrent portal runs per owner** (checked before a run is created by `POST /api/agent/sessions` with `text` and by `POST .../messages`). Exceeding either returns `429 rate_limited` with `retryable: true`.
+  - The `tools` declaration size is **not** rejected at the entry (§6.4 clip, §6.1): oversized `description` / `input_schema` values are stored verbatim in `runs.tool_snapshot` and clipped by the executor when the prompt is built.
+- **Audit**: mutations (`POST /api/agent/sessions`, `.../messages`, `.../cancel`, `.../tool-calls/:id/result`), SSE connects, and every tool call/result write `audit_log` (`action='agent_api.*'`, actor = token owner, target = session id). Slice 1 lands `agent_api.session_created` / `agent_api.message_posted` / `agent_api.run_cancelled`, written **in the same transaction** as the business write (an audit failure rolls the mutation back); `details` carries ids and counts only — no token value, no tool args, no message text. **Read-only polls (`GET` session / history) are not audited per request** (avoids flooding the audit log); they still update `api_tokens.last_used_at` (throttled).
 - **No secrets in logs or error text**: token values, provider keys, and tool args are never echoed in error envelopes.
 - **Metrics** (open question, §10): active portal runs, run duration, tool-call wait time, token request counts.
 
@@ -341,6 +345,8 @@ The platform never executes caller tools and never holds caller credentials.
 2. **Agent API endpoints + SSE + auth**: the seven endpoints of §3.1; history projection (§4.5); idempotency on create/messages; audit; rate limits; permission matrix tests.
 3. **Caller tool relay**: `agent_tool_calls` table + `agent_tool_call` / `agent_tool_result` SSE events + pending replay + result endpoint + timeout / cancel / duplicate-result CAS.
 4. **Hardening**: concurrency cap, per-token limits, revocation semantics, prompt-injection wrapping, real-machine e2e (create → continue → history → SSE → tool call → cancel).
+
+> **Implementation status** — the auth seam + `subject_type` columns (slice 0 prerequisites) and the **first part of slice 2** are landed (issue #1356): `portal/src/agent-api.js` serves five endpoints (`POST /api/agent/sessions`, `POST .../messages`, `GET .../`, `GET .../messages`, `POST .../cancel`) with idempotency, the §4.5 history projection, the §3.3 state mapping, the §6.1 tools validation, the §7.2 cross-token isolation, and the `agent_api` rejection guard in the existing run-creation paths. A created run is `executor='portal'`, `status='queued'`, carries `tool_snapshot`, and is **not** enqueued to `run_queue` (the slice-1 run has no executor yet). The run executor (slice 1), the SSE stream (§2.18.5 / part of slice 2) and the caller-tool relay (slice 3, incl. the tool-result endpoint §2.18.7) are **not** yet implemented.
 
 ## 10. Open questions
 

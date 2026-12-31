@@ -138,8 +138,9 @@ GET /api/agent/sessions/:id/messages?after_seq=0
 | 409 | `llm_model_not_found` | 配置的模型 id 在网关目录里找不到（现有码，建 run 前检查） |
 | 409 | `tool_call_already_resolved` | 该 `call_id` 的结果已记录过 |
 | 409 | `tool_call_expired` | 该工具调用已超时 / 已取消 |
-| 409 | `idempotency_conflict` | 同 `Idempotency-Key` 但请求体不同（现有码） |
-| 429 | `rate_limited` | 按令牌 / 按会话限流（现有码） |
+| 409 | `idempotency_key_reuse` | 同 `Idempotency-Key` 已完成但请求体不同（现有码，§1.4） |
+| 409 | `idempotency_conflict` | 同一 `Idempotency-Key` 的并发请求未收敛——首次执行仍在进行（`retryable: true`，稍后重试即拿首次结果） |
+| 429 | `rate_limited` | 超过每令牌请求限流或每属主并发 portal run 上限（`retryable: true`；v1 默认值见 §7.3） |
 
 模型/上游失败发生在 **`202` 之后**：它们以带 `error` 的 `run_end` 事件（`llm_upstream_failed` 等）和 run 记录呈现——不会在 `202` 端点上同步回 502。
 
@@ -256,6 +257,7 @@ agent API 会话里模型能看到的只有：
 
 - `tools` **按 run 声明**（每次起 run 必传；只有建会话不带 `text` 时可省）；它是这一次 run 的能力声明，不是会话的持久属性。空数组表示没有调用方工具。
 - 工具名不得与内置保留名冲突（`recall_read` 以及引擎保留名）；冲突即 `400 validation_failed`，`details` 带冲突名。
+- 声明大小（§6.4）：入口**只校类型与名字**——超长的 `description` 或 `input_schema`**不是** `400`。`tool_snapshot` 原样保存声明；按 §6.4 预算的裁剪发生在执行器构造 prompt 时（入口就拒绝会让快照不再是调用方发来的那份声明）。
 - **没有** `disable_builtin_tools` 开关：内置面本来就固定且无容器依赖。
 
 ### 6.2 中转时序（一次调用方工具调用）
@@ -322,7 +324,9 @@ agent API 会话里模型能看到的只有：
 ### 7.3 限流、审计与可观测性
 
 - **限流**：按令牌（请求/分）与按属主（portal 侧并发 run 数）；每会话同时一个活跃 run 由 `runs_one_active_per_session` 保证；请求体与 `tools` 声明有大小上限。
-- **审计**：写操作（`POST /api/agent/sessions`、`.../messages`、`.../cancel`、`.../tool-calls/:id/result`）、SSE 连接、以及每次工具调用/回传写 `audit_log`（`action='agent_api.*'`，actor = 令牌属主，target = 会话 id）。**只读轮询（`GET` 会话/历史）不按请求逐条审计**（免得刷爆审计日志）；它们仍会节流更新 `api_tokens.last_used_at`。
+  - **v1 默认值（issue #1356 切片 1）**：进程内计数、单副本假设，**不新增 env 旋钮**——**每令牌每 60 秒窗口 60 次请求**（五个端点均适用，在路由入口按 `api_tokens.id` 计），以及**每属主最多 4 个并发 portal run**（`POST /api/agent/sessions` 带 `text` 与 `POST .../messages` 在建 run 前检查）。任一超限即 `429 rate_limited`（`retryable: true`）。
+  - `tools` 声明大小**不在入口拒绝**（§6.4 clip、§6.1）：超长的 `description` / `input_schema` 原样存入 `runs.tool_snapshot`，由执行器构造 prompt 时裁剪。
+- **审计**：写操作（`POST /api/agent/sessions`、`.../messages`、`.../cancel`、`.../tool-calls/:id/result`）、SSE 连接、以及每次工具调用/回传写 `audit_log`（`action='agent_api.*'`，actor = 令牌属主，target = 会话 id）。切片 1 已落 `agent_api.session_created` / `agent_api.message_posted` / `agent_api.run_cancelled`，与业务写入**同一事务**（审计写失败即整个变更回滚）；`details` 只放 id 与计数——不放令牌值、不放工具参数、不放会话正文。**只读轮询（`GET` 会话/历史）不按请求逐条审计**（免得刷爆审计日志）；它们仍会节流更新 `api_tokens.last_used_at`。
 - **日志与错误文本不含密钥**：令牌值、provider key、工具参数一律不出现在错误信封里。
 - **指标**（未决，§10）：活跃 portal run 数、run 时长、工具调用等待时长、令牌请求计数。
 
@@ -341,6 +345,8 @@ agent API 会话里模型能看到的只有：
 2. **agent API 端点 + SSE + 鉴权**：§3.1 的七个端点；历史投影（§4.5）；建会话/发消息的幂等；审计；限流；权限矩阵测试。
 3. **调用方工具中转**：`agent_tool_calls` 表 + `agent_tool_call` / `agent_tool_result` SSE 事件 + pending 重放 + 结果端点 + 超时 / 取消 / 重复结果 CAS。
 4. **硬化**：并发上限、按令牌限流、吊销语义、prompt 注入包裹、真机 e2e（建会话 → 续跑 → 取历史 → SSE → 工具调用 → 取消）。
+
+> **实现状态** —— 认证缝 + `subject_type` 列（切片 0 前置）与**切片 2 的第一部分**已落地（issue #1356）：`portal/src/agent-api.js` 服务五个端点（建会话 / 续会话 / 查状态 / 取历史 / 取消），带幂等、§4.5 历史投影、§3.3 状态映射、§6.1 tools 校验、§7.2 跨令牌隔离，以及现有建 run 路径的 `agent_api` 拒绝闸。创建的 run 为 `executor='portal'`、`status='queued'`、带 `tool_snapshot`，且**不排入 `run_queue`**（切片 1 的 run 尚无执行器）。run 执行器（切片 1）、SSE 流（§2.18.5）与调用方工具中转（切片 3，含工具结果端点 §2.18.7）**尚未**实现。
 
 ## 10. 未决问题
 
