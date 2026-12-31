@@ -253,6 +253,14 @@ export async function fetchSession(
   if (!row || row.user_id !== userId) {
     throw new SessionError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
+  // issue #1356 评审 cp-2612310958-m6d9g5（BLOCKING）：agent-api 会话（`origin='agent_api'` 或
+  // `subject_type='agent_api'`）不属于既有人机面。人机侧所有走本函数的路径（GET /api/sessions/:id、
+  // stop、archive、coach、macro、queued-inputs、delegation、折叠原文……）一律 404，
+  // 错误形状与「会话不存在」逐字相同（不泄露存在性）。agent-api 自己的读侧在 `agent-api.js`
+  // 的 `assertAgentSession`（按 token 归属），不经这里；`internal.js#fetchSession` 是另一份，不动。
+  if (row.origin === 'agent_api' || row.subject_type === 'agent_api') {
+    throw new SessionError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
+  }
   if (includeArchived !== true && row.status !== 'active') {
     throw new SessionError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }

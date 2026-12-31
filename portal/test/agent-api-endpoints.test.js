@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { routeAgentApi, __internals } from '../src/agent-api.js';
-import { listSessions, postMessage } from '../src/sessions.js';
+import { listSessions, postMessage, fetchSession, getSession, stopSession } from '../src/sessions.js';
 
 const USER_ID = '30000000-0000-4000-8000-000000000001';
 const TOKEN_ID = '40000000-0000-4000-8000-0000000000aa';
@@ -463,12 +463,40 @@ test('sessionListFilters 默认排除 origin/subject_type=agent_api', async () =
   assert.match(sql, /s\.subject_type IS NULL OR s\.subject_type <> 'agent_api'/);
 });
 
-test('postMessage 对 agent_api 会话拒绝建 run（409 session_read_only）', async () => {
-  // 会话行 subject_type='agent_api' ⇒ 走人机发消息路径应被拒（否则给无容器会话排容器 run）。
+test('postMessage 对 agent_api 会话拒绝（会话已先被 fetchSession 挡为 404，不泄露存在性）', async () => {
+  // issue #1356 评审 cp-2612310958-m6d9g5（BLOCKING）：agent-api 会话在既有人机面一律 404。
+  // postMessage 内那条 `session_read_only` 守卫保留作防御（直调/调用序变了也不会漏），
+  // 但实际命中顺序是 fetchSession 先抛 404 ⇒ 断言 404。
   const pool = new FakeAgentPool({ llmOk: true });
   pool.sessions = [agentSessionRow({ id: SESSION_ID })];
   await assert.rejects(
     () => postMessage(pool, { userId: USER_ID, sessionId: SESSION_ID, content: 'hi' }),
-    (e) => e.httpStatus === 409 && e.code === 'session_read_only',
+    (e) => e.httpStatus === 404 && e.code === 'not_found',
   );
+});
+
+// 评审 BLOCKING 补测：owner cookie 侧（人机面）读写 agent_api 会话一律 404（不泄露存在性）。
+test('owner 人机面读/停 agent_api 会话 → 404（fetchSession / getSession / stopSession）', async () => {
+  for (const row of [
+    agentSessionRow({ id: SESSION_ID }),
+    agentSessionRow({ id: SESSION_ID, subject_type: 'human', origin: 'agent_api' }),
+  ]) {
+    const pool = new FakeAgentPool({ llmOk: true });
+    pool.sessions = [{ ...row }];
+    await assert.rejects(
+      () => fetchSession(pool, SESSION_ID, USER_ID),
+      (e) => e.httpStatus === 404 && e.code === 'not_found',
+      'fetchSession 404',
+    );
+    await assert.rejects(
+      () => getSession(pool, { userId: USER_ID, sessionId: SESSION_ID }),
+      (e) => e.httpStatus === 404 && e.code === 'not_found',
+      'getSession 404',
+    );
+    await assert.rejects(
+      () => stopSession(pool, { userId: USER_ID, sessionId: SESSION_ID }),
+      (e) => e.httpStatus === 404 && e.code === 'not_found',
+      'stopSession 404',
+    );
+  }
 });
