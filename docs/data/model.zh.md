@@ -1270,7 +1270,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 > 形状与理由的真值：`docs/design/application-shelf.md` §3.2/§3.6、`docs/design/checklist-gate.md` §4、`docs/design/agent-api.md` §4。本节**列出的未落地项**尚未进入 `schema.sql` 或 `deploy/migrations/`；各自切片开工时通过自己的编号迁移落地，已落地项已在文中就地标注（见 §1.3 / 对应章节）。（已落地项：`api_tokens.kind/container_id/name` 走 `0074` —— 见 §1.3；`chat_sessions.subject_type/subject_id/mode` expand 可空列走 `0075` —— 约束待后续。）
 
-**有序 ID 前缀（计划）**：`app` applications、`atr` application transitions、`rel` application releases、`apc` application port claims、`doc` application docs、`dcr` application doc revisions、`ais` application issues、`evl` checklist evaluations、`ckl` checklists、`cln` checklist lines、`clr` checklist results、`atc` agent tool calls、`evt` platform events。
+**有序 ID 前缀（计划）**：`app` applications、`atr` application transitions、`rel` application releases、`apc` application port claims、`doc` application docs、`dcr` application doc revisions、`ais` application issues、`evl` checklist evaluations、`ckl` checklists、`cln` checklist lines、`clr` checklist results、`atc` agent tool calls、`evt` platform events。**`atc` 已实现**（issue #1354 切片 0）：生成器是 `portal/src/id.js`（`newID` / `newId('atc')` ⇒ `atc_` + 16 = 总长 20），依据全局 §3.4 / 冷层 `id-convention.md` 参考实现；上面其余前缀仍是计划态（生成器未接）。
 
 **计划新增的表**：
 - `applications` —— application 注册表（application-shelf §3.2）。
@@ -1280,10 +1280,10 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 - `application_port_claims` —— 每 FDE 端口 claim 注册表（application-shelf §10）。
 - `checklists` / `checklist_lines` / `checklist_evaluations` / `checklist_results` —— checklist 定义（master-detail）与运行时评估/结果（master-detail），`UNIQUE(evaluation_id, line_key)`、`UNIQUE(scope, applies_to, version)`、`UNIQUE(checklist_id, line_key)`（checklist-gate §4）。
 - `platform_events` —— 管理员 inbox 的高级平台事件（application-shelf §3.6）。
-- `agent_tool_calls` —— `atc_` 有序 ID，portal 执行器 run 的调用方工具中转行（`agent-api` §4.3）；与现有 `tool_calls` 表不重叠。
+- `agent_tool_calls` —— **已落地**（issue #1354 切片 0，迁移 `0080`）：`atc_` 有序 ID，portal 执行器 run 的调用方工具中转行（`agent-api` §4.3）；与现有 `tool_calls` 表不重叠。落地形状见 §1.58。
 
 **计划新增的既有表列**：
-- `runs.executor`（`container` | `portal`，默认 `container`）与 `runs.tool_snapshot` jsonb（agent-api §4.2）。
+- `runs.executor`（`container` | `portal`，默认 `container`）与 `runs.tool_snapshot` jsonb（agent-api §4.2）—— **已落地**（issue #1354 切片 0，迁移 `0080`），见 §1.58。`executor` 由 CHECK 限定为 `container` / `portal`（用 `pg_constraint` 守卫的 `DO` 块幂等加约束），默认 `container` 使存量 run 保持容器执行语义；`tool_snapshot` 可空。
 - `chat_sessions.subject_type` / `subject_id` / `mode` —— **已落地**（`0075-chat-sessions-subject.sql` 可空 expand 列；约束/回填留给 application-shelf 切片 2 的 contract 段；`agent_api` session 将用 `subject_type='agent_api'`、`subject_id=api_tokens.id`、`origin='agent_api'`）。
 - ~~`api_tokens.kind` / `container_id` / `name` 可空 + 部分唯一索引~~ —— **已落地**（`0074`，见 §1.3）。
 - `git_light_snapshots.facts.repos[].head_sha`（计划中的白名单新增；`idea → project` 本地 HEAD 钉死来源，checklist-gate §3.3）。
@@ -1322,6 +1322,27 @@ erix-agent 0.44 不再把 `foldedFacts` 写进轮记录（上游 #1284 phase 3-d
 - 幂等：`UNIQUE (transcript_key, seq)`（严格递增的 DB 兜底）+ 部分唯一 `(transcript_key, fold_id) WHERE fold_id IS NOT NULL`。写用 `ON CONFLICT DO NOTHING` + 重读裁决（绝不把裸 `23505` 抛进调用方事务）；读轮记录失败 ⇒ fail-closed 抛错（绝不只从通道播种 `seq`）。
 - **读侧投影**（`portal/src/transcript-folds.js#projectFoldFactsOntoRoundRecords`）：折叠行投回切点轮记录上的 `foldedFacts = {text, title?, from, to, rounds, bytes, foldId, seq}`（description 空 ⇒ 不写 `text` 键；旧记录已带 `foldedFacts`（旧账本）⇒ 一个字节不覆盖；无折叠行 ⇒ 返回入参数组同一引用）。在 `readLedgerRows` 内应用，故 `load` / `loadRawRows` / `getSessionTranscript` 与会话展示读同一本账；events 不参与。
 - **写入方 / 读取方**：写 = `portal/src/internal.js#putSessionFold` → `PUT /api/internal/transcript/:key/folds`（返回落账整行，含 store 分配的 `seq`），经 runner `agentd` `appendFold`；读 = `getSessionFolds` / `loadFolds` 加上面的投影。
+
+### 1.58 `agent_tool_calls` —— 调用方工具中转行（issue #1354 切片 0，迁移 `0080`）
+
+> 来源：增量迁移 [`deploy/migrations/0080-agent-api-foundation.sql`](../../deploy/migrations/0080-agent-api-foundation.sql) —— 唯一来源；baseline `docs/data/schema.sql` 冻结、不含本表。设计：`docs/design/agent-api.md` §4.3 / §6.6。
+
+portal 执行器的 run 路径（agent-api 切片 ≥1）会调用*调用方提供*的工具；每次调用都持久化到这里，以供崩溃恢复（派发前先落 `pending`，执行完回写 `result`/`error` + 终态）。**与 `tool_calls`（§1.19）不重叠**：`tool_calls` 是容器执行工具的事件流**镜像**（uuid 主键，由 U3 `tool_use` 事件 upsert，供 approvals/tool_outputs 复合外键）；`agent_tool_calls` 是 portal 执行体下调用方工具的**中继执行记录**（ordered ID 主键，参与 `last_seq` 历史游标）。两者形状各自独立、不共享行、不做互指外键。
+
+- `id varchar(32) PRIMARY KEY` —— `atc_` 有序 ID，来自 `portal/src/id.js`（`newId('atc')`，总长 20）；字符串单层主键，不再需要 `bigNumberStrings`。
+- `call_id varchar(32) NOT NULL UNIQUE` —— 调用方 relay 回带的凭据（初值同 `id`）；UNIQUE 只落在 `call_id`（§4.3，无 `(run_id, call_id)`）。
+- `session_id uuid NOT NULL REFERENCES chat_sessions (id)` —— 类型照现有 `chat_sessions.id` 主键；普通引用（不设 `ON DELETE CASCADE`，站内约定）。
+- `run_id uuid NOT NULL REFERENCES runs (id)` —— 类型照 `runs.id`；普通引用。
+- `seq bigint NOT NULL` —— 与 `chat_sessions.last_seq` 同型，由该分配器发号，参与历史游标（§4.5）。
+- `tool_name text NOT NULL` —— 被调用的调用方工具（白名单在应用侧校验，§6.1）。
+- `args jsonb` / `result jsonb` / `error jsonb` —— 可空。
+- `status text NOT NULL CHECK (status IN ('pending', 'done', 'error', 'timeout', 'cancelled'))` —— 中继生命周期（§6.3/§6.6）；`pending` = 已落账待执行；`done` / `error` / `timeout` / `cancelled` 为终态。
+- `created_at timestamptz NOT NULL` —— 由**应用侧写入**，DDL **不写** `DEFAULT CURRENT_TIMESTAMP`（避免 DB 与应用时区混用，ID 约定 §5）；`completed_at timestamptz` —— 可空（未完成）。
+- 索引：`(session_id, seq)`（历史游标读口，§4.5）与 `(run_id, status)`（未终态恢复扫描，§6.6）。
+
+**`runs.executor` / `runs.tool_snapshot`**（同一迁移 `0080`）：`runs.executor text NOT NULL DEFAULT 'container'` 带 CHECK `executor IN ('container', 'portal')`（约束用 `pg_constraint` 守卫的 `DO` 块幂等加 —— Postgres 无 `ADD CONSTRAINT IF NOT EXISTS`）；`runs.tool_snapshot jsonb`（可空）在创建时冻结本 run 的工具清单（§4.4）。默认 `container` 使每一个存量 run 保持容器执行（纯 expand）。
+
+**切片 0 边界**：迁移 `0080` 只铺设 DDL；尚无 `/api/agent/*` 路由、Worker 执行器、`agent_tool_calls` 写入逻辑与 `appendUserTurn(mode:"pending")` 切换（均为后续切片）。
 
 ---
 

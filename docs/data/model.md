@@ -1276,7 +1276,7 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 
 > Source of truth for shapes and rationale: `docs/design/application-shelf.md` §3.2/§3.6, `docs/design/checklist-gate.md` §4, `docs/design/agent-api.md` §4. The items listed in this section that are **not yet landed** are not in `schema.sql` or `deploy/migrations/` yet; each lands through its own numbered migration when its slice starts, and items already landed are flagged inline (see §1.3 / the corresponding section). (Already landed elsewhere: `api_tokens.kind/container_id/name` via `0074` — see §1.3; `chat_sessions.subject_type/subject_id/mode` expand columns via `0075` — nullable, constraints pending.)
 
-**Ordered-ID prefixes (planned)**: `app` applications, `atr` application transitions, `rel` application releases, `apc` application port claims, `doc` application docs, `dcr` application doc revisions, `ais` application issues, `evl` checklist evaluations, `ckl` checklists, `cln` checklist lines, `clr` checklist results, `atc` agent tool calls, `evt` platform events.
+**Ordered-ID prefixes (planned)**: `app` applications, `atr` application transitions, `rel` application releases, `apc` application port claims, `doc` application docs, `dcr` application doc revisions, `ais` application issues, `evl` checklist evaluations, `ckl` checklists, `cln` checklist lines, `clr` checklist results, `atc` agent tool calls, `evt` platform events. **`atc` is implemented** (issue #1354 slice 0): the generator is `portal/src/id.js` (`newID` / `newId('atc')` ⇒ `atc_` + 16 = 20 chars), backed by the global §3.4 / cold-layer `id-convention.md` reference implementation; the other prefixes above remain planned (generator not yet wired).
 
 **Planned tables**:
 - `applications` — application registry (application-shelf §3.2).
@@ -1286,10 +1286,10 @@ Producers: `admin.js` role CRUD (`createRole` / `updateRole` / `deleteRole`, aud
 - `application_port_claims` — per-FDE port claim registry (application-shelf §10).
 - `checklists` / `checklist_lines` / `checklist_evaluations` / `checklist_results` — checklist definitions (master-detail) and run-time evaluations/results (master-detail), `UNIQUE(evaluation_id, line_key)`, `UNIQUE(scope, applies_to, version)`, `UNIQUE(checklist_id, line_key)` (checklist-gate §4).
 - `platform_events` — high-level platform events for the admin inbox (application-shelf §3.6).
-- `agent_tool_calls` — `atc_` ordered ID, caller-side tool relay rows for portal-executor runs (`agent-api` §4.3); does not overlap with the existing `tool_calls` table.
+- `agent_tool_calls` — **landed** (issue #1354 slice 0, migration `0080`): `atc_` ordered ID, caller-side tool relay rows for portal-executor runs (`agent-api` §4.3); does not overlap with the existing `tool_calls` table. See §1.58 for the landed shape.
 
 **Planned columns on existing tables**:
-- `runs.executor` (`container` | `portal`, default `container`) and `runs.tool_snapshot` jsonb (agent-api §4.2).
+- `runs.executor` (`container` | `portal`, default `container`) and `runs.tool_snapshot` jsonb (agent-api §4.2) — **landed** (issue #1354 slice 0, migration `0080`); see §1.58. `executor` is confined by a CHECK to `container` / `portal` (added idempotently via a `pg_constraint`-guarded `DO` block), default `container` so existing runs keep their container-executed semantics; `tool_snapshot` is nullable.
 - `chat_sessions.subject_type` / `subject_id` / `mode` — **landed** as nullable expand columns in `0075-chat-sessions-subject.sql` (constraints/backfill stay in the application-shelf slice 2 contract phase; `agent_api` sessions will use `subject_type='agent_api'`, `subject_id=api_tokens.id`, `origin='agent_api'`).
 - ~~`api_tokens.kind` / `container_id` / `name` nullable + partial unique index~~ — **landed** in `0074` (see §1.3).
 - `git_light_snapshots.facts.repos[].head_sha` (planned whitelist addition; the `idea → project` local-HEAD pin source, checklist-gate §3.3).
@@ -1328,6 +1328,27 @@ erix-agent 0.44 stopped writing `foldedFacts` into round records (upstream #1284
 - Idempotency: `UNIQUE (transcript_key, seq)` (the DB backstop for strict-increasing) + partial unique `(transcript_key, fold_id) WHERE fold_id IS NOT NULL`. The write uses `ON CONFLICT DO NOTHING` + re-read (never a raw `23505` thrown into the caller's transaction); reading the round records fails ⇒ fail-closed throw (never seed the `seq` from the channel alone).
 - **Read-side projection** (`portal/src/transcript-folds.js#projectFoldFactsOntoRoundRecords`): folds rows are projected back onto the cut round's record as `foldedFacts = {text, title?, from, to, rounds, bytes, foldId, seq}` (empty description ⇒ no `text` key; a record that already carries `foldedFacts` — old ledger — is never overwritten; no fold rows ⇒ the input array is returned by the same reference). Applied inside `readLedgerRows`, so `load` / `loadRawRows` / `getSessionTranscript` and the session display all read one ledger; events never participate.
 - **Who writes / reads**: write = `portal/src/internal.js#putSessionFold` → `PUT /api/internal/transcript/:key/folds` (returns the booked row including the store-assigned `seq`) via the runner's `agentd` `appendFold`; read = `getSessionFolds` / `loadFolds` plus the projection above.
+
+### 1.58 `agent_tool_calls` — caller-side tool relay rows (issue #1354 slice 0, migration `0080`)
+
+> Source: the incremental migration [`deploy/migrations/0080-agent-api-foundation.sql`](../../deploy/migrations/0080-agent-api-foundation.sql) — the only source; the baseline `docs/data/schema.sql` is frozen and does not contain this table. Design: `docs/design/agent-api.md` §4.3 / §6.6.
+
+The portal-executor run path (agent-api slice ≥1) calls *caller-provided* tools; each call is persisted here so a crash can be recovered (persist `pending` before dispatch, write `result`/`error` + a terminal status on completion). **Does not overlap with `tool_calls`** (§1.19): `tool_calls` is the *event-stream mirror* of container-executed tools (uuid PK, upserted from U3 `tool_use` events, feeding the approvals/tool_outputs composite FK); `agent_tool_calls` is the *relay execution record* of caller-provided tools under the portal executor (ordered-ID PK, participates in the `last_seq` history cursor). Independent shapes, no shared rows, no cross FK.
+
+- `id varchar(32) PRIMARY KEY` — `atc_` ordered ID from `portal/src/id.js` (`newId('atc')`, 20 chars); string single-layer PK, no `bigNumberStrings`.
+- `call_id varchar(32) NOT NULL UNIQUE` — the credential handed back by the caller relay (initially equal to `id`); uniqueness is on `call_id` alone (§4.3, no `(run_id, call_id)`).
+- `session_id uuid NOT NULL REFERENCES chat_sessions (id)` — type follows the existing `chat_sessions.id` PK; plain reference (no `ON DELETE CASCADE`, the house convention).
+- `run_id uuid NOT NULL REFERENCES runs (id)` — type follows `runs.id`; plain reference.
+- `seq bigint NOT NULL` — same type as `chat_sessions.last_seq`, allocated by that allocator, participates in the history cursor (§4.5).
+- `tool_name text NOT NULL` — the caller tool invoked (whitelist validated application-side, §6.1).
+- `args jsonb` / `result jsonb` / `error jsonb` — nullable.
+- `status text NOT NULL CHECK (status IN ('pending', 'done', 'error', 'timeout', 'cancelled'))` — the relay lifecycle (§6.3/§6.6); `pending` = booked, awaiting execution; `done` / `error` / `timeout` / `cancelled` are terminal states.
+- `created_at timestamptz NOT NULL` — **written by the application**, the DDL does NOT set a `DEFAULT CURRENT_TIMESTAMP` (avoids DB/app timezone mixing, §5 of the ID convention); `completed_at timestamptz` — nullable (unfinished).
+- Indexes: `(session_id, seq)` (history-cursor read, §4.5) and `(run_id, status)` (recovery scan of non-terminal rows, §6.6).
+
+**`runs.executor` / `runs.tool_snapshot`** (same migration `0080`): `runs.executor text NOT NULL DEFAULT 'container'` with CHECK `executor IN ('container', 'portal')` (constraint added idempotently via a `DO` block guarded on `pg_constraint` — Postgres has no `ADD CONSTRAINT IF NOT EXISTS`); `runs.tool_snapshot jsonb` (nullable) freezes the run's tool list at creation (§4.4). Default `container` keeps every existing run container-executed (pure expand).
+
+**Slice-0 boundary**: migration `0080` only lays the DDL; there is no `/api/agent/*` route, no Worker executor, no `agent_tool_calls` write logic, and no `appendUserTurn(mode:"pending")` switch yet (each is a later slice).
 
 ---
 
