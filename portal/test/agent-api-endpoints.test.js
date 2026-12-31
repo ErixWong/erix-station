@@ -7,10 +7,14 @@
 //   跨 token 404；无 LLM 绑定 409 llm_not_configured；活跃 run 续写 409 run_in_progress；
 //   tools 与 recall_read 冲突 400；sessionListFilters 排除 agent_api；postMessage 拒绝 agent_api 会话。
 // 隔离约定（docs/testing.md §2.1）：注入内存 fake pool，直调 `routeAgentApi` / 领域函数，不碰真实 DB、不起 HTTP。
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { routeAgentApi, __internals } from '../src/agent-api.js';
+import { routeAgentApi, __internals, __resetAgentRateLimitsForTests } from '../src/agent-api.js';
 import { listSessions, postMessage, fetchSession, getSession, stopSession } from '../src/sessions.js';
+
+// 评审 #5：每 token 请求限流是进程内状态——本文件所有用例共用同一个 TOKEN_ID，
+// 不重置就会第 61 个请求起假 429。每个用例前清空窗口（用例内部自己测限流时再单独重置）。
+beforeEach(() => __resetAgentRateLimitsForTests());
 
 const USER_ID = '30000000-0000-4000-8000-000000000001';
 const TOKEN_ID = '40000000-0000-4000-8000-0000000000aa';
@@ -33,6 +37,8 @@ class FakeAgentPool {
     this.agentToolCalls = seed.agentToolCalls ?? [];
     this.transcriptRows = seed.transcriptRows ?? []; // transcript_rounds 行
     this.llmOk = seed.llmOk ?? true;
+    this.auditRows = seed.auditRows ?? [];            // audit_log 行（action/target/actor_id/details）
+    this.activePortalRuns = seed.activePortalRuns ?? 0; // 每 owner 并发 portal run 计数预置（限流测试用）
     this.idem = new Map();
     this.seq = seed.seq ?? 0;
     this.connects = 0;
@@ -150,6 +156,18 @@ class FakeAgentPool {
       const windowed = Number.isFinite(limit) && limit > 0 ? rows.slice(0, limit) : rows;
       return { rows: windowed.map((m) => ({ id: m.id, run_id: m.run_id ?? null, seq: Number(m.seq), role: m.role, content: m.synthetic ? (m.content ?? '') : null, synthetic: !!m.synthetic, attachments: m.attachments ?? [], cancelled_at: m.cancelled_at ?? null, created_at: m.created_at })) };
     }
+    // ── 审计写入（评审 SHOULD-FIX #6：`auth.audit` 同事务 INSERT INTO audit_log）──
+    if (sql.includes('INSERT INTO audit_log')) {
+      const [actorId, action, target, details] = params;
+      this.auditRows.push({ actor_id: actorId, action, target, details });
+      return { rows: [], rowCount: 1 };
+    }
+
+    // ── 每 owner 并发 portal run 计数（评审 SHOULD-FIX #5：建 run 前的上限查面）──
+    if (sql.includes('FROM runs r JOIN chat_sessions s')) {
+      return { rows: [{ n: this.activePortalRuns }] };
+    }
+
     // ── runs INSERT / active / last / cancel UPDATE ──
     if (sql.includes('INSERT INTO runs')) {
       const [id, sessionId, toolSnapshot] = params;
@@ -171,13 +189,15 @@ class FakeAgentPool {
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes('FROM run_events')) return { rows: [] };
-    // ── agent_tool_calls pending / 历史 ──
+    // ── agent_tool_calls pending / 历史（历史腿带 LIMIT $3，与锚点同窗）──
     if (sql.includes('FROM agent_tool_calls')) {
       const sessionId = params[0];
       const rows = this.agentToolCalls.filter((r) => r.session_id === sessionId);
       if (sql.includes("status = 'pending'")) return { rows: rows.filter((r) => r.status === 'pending') };
       const after = Number(params[1] ?? 0);
-      return { rows: rows.filter((r) => Number(r.seq) > after) };
+      const scoped = rows.filter((r) => Number(r.seq) > after).sort((a, b) => Number(a.seq) - Number(b.seq));
+      const limit = Number(params[2]);
+      return { rows: Number.isFinite(limit) && limit > 0 ? scoped.slice(0, limit) : scoped };
     }
     // ── runs 读：active（IN ACTIVE_RUN_STATES）与 last（finished/failed）——靠 SQL 文本分岔 ──
     if (sql.includes('FROM runs') && sql.includes('ORDER BY queued_at DESC LIMIT 1')) {
@@ -272,7 +292,7 @@ test('POST /api/agent/sessions（缺 Idempotency-Key）→ 400 validation_failed
   );
 });
 
-test('Idempotency 同键同 body 重放 → 回放同一响应、不再建 run；异 body → 409 idempotency_conflict', async () => {
+test('Idempotency 同键同 body 重放 → 回放同一响应、不再建 run；异 body → 409 idempotency_key_reuse', async () => {
   const pool = new FakeAgentPool();
   const args = (body, key = 'k1') => ({ method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': key }, body, pool, session: session(), ctx: {} });
   const first = await routeAgentApi(args({ text: 'hi', tools: [] }));
@@ -281,7 +301,9 @@ test('Idempotency 同键同 body 重放 → 回放同一响应、不再建 run�
   assert.equal(pool.runs.length, 1); // 重放不产生第二次副作用
   await assert.rejects(
     () => routeAgentApi(args({ text: 'different', tools: [] })),
-    (e) => e.httpStatus === 409,
+    // 评审 #7：同 key 已完成但 body 不同是 `idempotency_key_reuse`（`idempotency_conflict` 只用于
+    // 并发未收敛）——`idempotency.js` 一直就是这个形状，文档与本断言对齐到实现。
+    (e) => e.httpStatus === 409 && e.code === 'idempotency_key_reuse',
   );
 });
 
@@ -499,4 +521,235 @@ test('owner 人机面读/停 agent_api 会话 → 404（fetchSession / getSessio
       'stopSession 404',
     );
   }
+});
+
+// ── 评审 cp-2612310958-m6d9g5 补测 ────────────────────────────────────────────────
+
+// #2 create 幂等键按 token 作用域隔离
+test('create 幂等键按 token 隔离：同用户两 token 同 key 同 body 各建自己的会话（互不回放）', async () => {
+  const pool = new FakeAgentPool();
+  const args = (token, key = 'same-key') => ({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': key },
+    body: { text: 'hi', tools: [{ name: 'sql_query' }] }, pool, session: session(token), ctx: {},
+  });
+  const a = await routeAgentApi(args(TOKEN_ID));
+  const b = await routeAgentApi(args(OTHER_TOKEN_ID));
+  assert.ok(a.body.session_id && b.body.session_id);
+  assert.notEqual(a.body.session_id, b.body.session_id, '第二个 token 不得回放第一个 token 的会话');
+  assert.equal(pool.sessions.length, 2, '两个 token 各建一条会话');
+  assert.equal(pool.runs.length, 2, '两个 token 各起一个 run');
+  // 同 token 同 key 仍是重放（不建第三条会话）
+  const replay = await routeAgentApi(args(TOKEN_ID));
+  assert.deepEqual(replay.body, a.body);
+  assert.equal(pool.sessions.length, 2);
+});
+
+// #3 空会话不跑 LLM 预检
+test('create 空会话不跑 LLM 预检：无绑定 + 无 text → 202 idle；有 text → 409 llm_not_configured', async () => {
+  const pool = new FakeAgentPool({ llmOk: false });
+  const out = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-no-llm' },
+    body: {}, pool, session: session(), ctx: {},
+  });
+  assert.equal(out.status, 202);
+  assert.equal(out.body.state, 'idle');
+  assert.equal(pool.runs.length, 0);
+  assert.ok(
+    !pool.sqlLog.some((s) => s.sql.includes('FROM fde_llm_bindings')),
+    '空会话不得触发 LLM 预检 SQL',
+  );
+  await assert.rejects(
+    () => routeAgentApi({
+      method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-no-llm-2' },
+      body: { text: 'x', tools: [] }, pool, session: session(), ctx: {},
+    }),
+    (e) => (e.httpStatus ?? e.status) === 409 && e.code === 'llm_not_configured',
+  );
+});
+
+// #4 历史 tool_calls 受 limit 约束
+test('GET .../messages：limit 同时约束 tool_calls（与锚点同窗，不再全量投）', async () => {
+  const pool = new FakeAgentPool({
+    sessions: [agentSessionRow({ last_seq: 3 })],
+    agentToolCalls: [
+      { session_id: SESSION_ID, call_id: 'atc_1', seq: 1, tool_name: 'a', status: 'done', result: null, error: null, created_at: at(1), completed_at: at(1) },
+      { session_id: SESSION_ID, call_id: 'atc_2', seq: 2, tool_name: 'b', status: 'done', result: null, error: null, created_at: at(2), completed_at: at(2) },
+      { session_id: SESSION_ID, call_id: 'atc_3', seq: 3, tool_name: 'c', status: 'done', result: null, error: null, created_at: at(3), completed_at: at(3) },
+    ],
+  });
+  const out = await routeAgentApi({
+    method: 'GET', pathname: `/api/agent/sessions/${SESSION_ID}/messages`, query: q({ limit: '1' }),
+    headers: {}, body: null, pool, session: session(), ctx: {},
+  });
+  assert.equal(out.body.tool_calls.length, 1);
+  assert.equal(out.body.tool_calls[0].call_id, 'atc_1');
+});
+
+// #9 严格 UUID 形状
+test(':id 非 UUID 形态（含 36 个连字符）→ 404 session_not_found，且不问 DB', async () => {
+  const pool = new FakeAgentPool();
+  for (const raw of ['-'.repeat(36), 'not-a-uuid', '50000000-0000-4000-8000-0000000000c', '%2050000000-0000-4000-8000-0000000000c1']) {
+    await assert.rejects(
+      () => routeAgentApi({ method: 'GET', pathname: `/api/agent/sessions/${raw}`, query: q(), headers: {}, body: null, pool, session: session(), ctx: {} }),
+      (e) => e.httpStatus === 404 && e.code === 'session_not_found',
+      `非法 id ${raw} 应 404`,
+    );
+  }
+  assert.equal(pool.sqlLog.length, 0, '形状校验不过就不该发 SQL');
+});
+
+// #10 非对象 JSON body
+test('非对象 JSON body（[] / "x" / 3 / true）→ 400 validation_failed details.field=body', async () => {
+  const pool = new FakeAgentPool({ sessions: [agentSessionRow()] });
+  for (const b of [[], 'x', 3, true]) {
+    await assert.rejects(
+      () => routeAgentApi({
+        method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-body' },
+        body: b, pool, session: session(), ctx: {},
+      }),
+      (e) => e.httpStatus === 400 && e.code === 'validation_failed' && e.details?.field === 'body',
+      `body=${JSON.stringify(b)} 应 400`,
+    );
+  }
+  // 合法形态仍通过：数组里的 tools 元素不受影响
+  const out = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-body-ok' },
+    body: { tools: [] }, pool, session: session(), ctx: {},
+  });
+  assert.equal(out.status, 202);
+});
+
+// #11 超大工具声明按 §6.4 clip 口径：入口不拒绝，快照存原声明
+test('超大工具声明：入口不 400，tool_snapshot 原样保存（裁剪留给执行器 §6.4）', async () => {
+  const pool = new FakeAgentPool();
+  const bigDescription = 'x'.repeat(5000);
+  const bigSchema = { type: 'object', properties: { blob: { type: 'string', description: 'y'.repeat(3000) } } };
+  const out = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-big-tools' },
+    body: { text: 'hi', tools: [{ name: 'big_tool', description: bigDescription, input_schema: bigSchema }] },
+    pool, session: session(), ctx: {},
+  });
+  assert.equal(out.status, 202);
+  const snap = JSON.parse(pool.runs[0].tool_snapshot);
+  assert.equal(snap[0].description, bigDescription, 'description 原样入快照（不裁剪、不拒绝）');
+  assert.equal(JSON.stringify(snap[0].input_schema), JSON.stringify(bigSchema), 'input_schema 原样入快照');
+  // 类型仍校验：非字符串 description / 非对象 input_schema 一律 400
+  await assert.rejects(
+    () => routeAgentApi({
+      method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-bad-tools' },
+      body: { text: 'hi', tools: [{ name: 't', description: 42 }] }, pool, session: session(), ctx: {},
+    }),
+    (e) => e.httpStatus === 400 && e.code === 'validation_failed',
+  );
+  await assert.rejects(
+    () => routeAgentApi({
+      method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-bad-schema' },
+      body: { text: 'hi', tools: [{ name: 't', input_schema: 'nope' }] }, pool, session: session(), ctx: {},
+    }),
+    (e) => e.httpStatus === 400 && e.code === 'validation_failed',
+  );
+});
+
+// #5a 每 owner 并发 portal run 上限
+test('每 owner 并发 portal run 上限（4）→ 429 rate_limited(retryable)；上限内放行', async () => {
+  const limit = __internals.AGENT_MAX_ACTIVE_RUNS_PER_OWNER;
+  const full = new FakeAgentPool({ sessions: [agentSessionRow()], activePortalRuns: limit });
+  await assert.rejects(
+    () => routeAgentApi({
+      method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-quota-1' },
+      body: { text: 'hi', tools: [] }, pool: full, session: session(), ctx: {},
+    }),
+    (e) => e.httpStatus === 429 && e.code === 'rate_limited' && e.retryable === true,
+    'create 建 run 前撞并发上限',
+  );
+  assert.equal(full.runs.length, 0, '超限不建 run');
+  await assert.rejects(
+    () => routeAgentApi({
+      method: 'POST', pathname: `/api/agent/sessions/${SESSION_ID}/messages`, query: q(),
+      headers: { 'idempotency-key': 'k-quota-2' }, body: { text: 'hi', tools: [] }, pool: full, session: session(), ctx: {},
+    }),
+    (e) => e.httpStatus === 429 && e.code === 'rate_limited' && e.retryable === true,
+    'continue 建 run 前撞并发上限',
+  );
+  // 上限之下照常起 run
+  const ok = new FakeAgentPool({ activePortalRuns: limit - 1 });
+  const out = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-quota-ok' },
+    body: { text: 'hi', tools: [] }, pool: ok, session: session(), ctx: {},
+  });
+  assert.equal(out.status, 202);
+  assert.equal(out.body.state, 'busy');
+  // 空会话（不建 run）不受该上限影响
+  const idleOut = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-quota-idle' },
+    body: {}, pool: full, session: session(), ctx: {},
+  });
+  assert.equal(idleOut.status, 202);
+  assert.equal(idleOut.body.state, 'idle');
+});
+
+// #5b 每 token 请求限流
+test('每 token 请求限流：窗口内第 61 个请求 429 rate_limited(retryable)，别的 token 不受影响', async () => {
+  const pool = new FakeAgentPool({ sessions: [agentSessionRow()] });
+  __resetAgentRateLimitsForTests();
+  const call = (token = TOKEN_ID) => routeAgentApi({
+    method: 'GET', pathname: `/api/agent/sessions/${SESSION_ID}`, query: q(), headers: {}, body: null,
+    pool, session: session(token), ctx: {},
+  });
+  for (let i = 0; i < __internals.AGENT_REQUEST_LIMIT; i += 1) await call();
+  await assert.rejects(
+    call,
+    (e) => e.httpStatus === 429 && e.code === 'rate_limited' && e.retryable === true,
+  );
+  // 另一个 token 有独立窗口：它的请求能走到业务层（会话不属于它 ⇒ 404，而不是 429）。
+  await assert.rejects(
+    call(OTHER_TOKEN_ID),
+    (e) => e.httpStatus === 404 && e.code === 'session_not_found',
+    '跳 token 不受本 token 的窗口影响',
+  );
+  // 读端点同样计数：限流对该 token 的写端点同样生效
+  await assert.rejects(
+    () => routeAgentApi({
+      method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-rl-write' },
+      body: {}, pool, session: session(), ctx: {},
+    }),
+    (e) => e.httpStatus === 429 && e.code === 'rate_limited',
+  );
+  __resetAgentRateLimitsForTests();
+});
+
+// #6 三个写操作各留一条审计
+test('审计：create / continue / cancel 各写一条 audit_log，actor=userId，details 不含正文', async () => {
+  const pool = new FakeAgentPool({ sessions: [agentSessionRow()] });
+  const created = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-audit-1' },
+    body: { text: '正文不外泄', tools: [{ name: 'sql_query' }] }, pool, session: session(), ctx: {},
+  });
+  assert.equal(created.status, 202);
+  const continued = await routeAgentApi({
+    method: 'POST', pathname: `/api/agent/sessions/${SESSION_ID}/messages`, query: q(),
+    headers: { 'idempotency-key': 'k-audit-2' }, body: { text: '正文不外泄2', tools: [] }, pool, session: session(), ctx: {},
+  });
+  assert.equal(continued.status, 202);
+  // 取消：新建的会话带活跃 run，直接对既有会话取消
+  const cancelled = await routeAgentApi({
+    method: 'POST', pathname: `/api/agent/sessions/${SESSION_ID}/cancel`, query: q(), headers: {}, body: null,
+    pool, session: session(), ctx: {},
+  });
+  assert.equal(cancelled.status, 202);
+
+  const byAction = Object.fromEntries(pool.auditRows.map((r) => [r.action, r]));
+  assert.deepEqual(
+    pool.auditRows.map((r) => r.action).sort(),
+    ['agent_api.message_posted', 'agent_api.run_cancelled', 'agent_api.session_created'],
+  );
+  for (const action of Object.keys(byAction)) {
+    assert.equal(byAction[action].actor_id, USER_ID, `${action} actor_id=userId`);
+    const details = JSON.parse(byAction[action].details);
+    assert.ok(!JSON.stringify(details).includes('正文不外泄'), `${action} details 不含会话正文`);
+    assert.ok(details.session_id, `${action} details 记 session_id`);
+  }
+  assert.equal(JSON.parse(byAction['agent_api.session_created'].details).tools_count, 1);
+  assert.equal(byAction['agent_api.session_created'].target, created.body.session_id);
+  assert.equal(byAction['agent_api.run_cancelled'].target, cancelled.body.run_id);
 });

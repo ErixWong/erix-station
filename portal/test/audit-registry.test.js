@@ -11,6 +11,8 @@ import {
 
 const NAMESPACE_ENUM = new Set([
   'admin', 'auth', 'user', 'llm', 'run', 'container', 'network', 'internal', 'approval', 'fde',
+  // issue #1356 评审 cp-2612310958-m6d9g5 #6：`/api/agent/*` 写侧三个动作的命名空间。
+  'agent_api',
 ]);
 const SEVERITY_ENUM = new Set(['high', 'normal']);
 const READ_AUDIT_ENUM = new Set(['required', 'not_required']);

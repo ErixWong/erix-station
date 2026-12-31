@@ -613,6 +613,25 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: 'MCP 平台调用被策略拒绝的 403 留痕；只记 fde/mark/tool/reason，不记 args、不记凭据值。', labelKey: 'audit.action.mcp_policy_denied',
     fields: Object.freeze(['fde', 'mark', 'tool', 'reason']),
   }),
+
+  // ── agent_api 命名空间：对外 Agent 能力面（`/api/agent/*`，issue #1356 / 评审 cp-2612310958-m6d9g5 #6）。
+  // 三个写侧变更（建会话 / 发消息起 run / 取消 run）必须在各自业务事务内同事务记账；
+  // ⚠ details 只放 id 与计数——**绝不放 API token 明文、工具入参/结果与会话正文**（审计是管理员可读的长期留存面）。
+  Object.freeze({
+    action: 'agent_api.session_created', namespace: 'agent_api', severity: 'normal',
+    readAudit: 'not_required', why: '外部 token 建 agent-api 会话；target=session_id，details 只记 id 与工具条数，不记正文/凭据。', labelKey: 'audit.action.agent_api.session_created',
+    fields: Object.freeze(['session_id', 'run_id', 'tools_count']),
+  }),
+  Object.freeze({
+    action: 'agent_api.message_posted', namespace: 'agent_api', severity: 'normal',
+    readAudit: 'not_required', why: '外部 token 向 agent-api 会话发消息并起新 run；只记 id 与工具条数。', labelKey: 'audit.action.agent_api.message_posted',
+    fields: Object.freeze(['session_id', 'run_id', 'tools_count']),
+  }),
+  Object.freeze({
+    action: 'agent_api.run_cancelled', namespace: 'agent_api', severity: 'normal',
+    readAudit: 'not_required', why: '外部 token 取消 agent-api 会话上的活跃 run；target=run_id，details 记 session_id。', labelKey: 'audit.action.agent_api.run_cancelled',
+    fields: Object.freeze(['session_id', 'run_id']),
+  }),
 ]);
 
 /** `admin.git_host_created` → `ADMIN_GIT_HOST_CREATED`（点号转下划线后大写）。 */

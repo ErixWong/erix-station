@@ -19,20 +19,68 @@ import { appendUserInputTurn } from './transcript-store.js';
 import { allocSeq } from './seq.js';
 import * as idempotency from './idempotency.js';
 import * as llm from './llm.js';
+import * as auth from './auth.js';
 
 // ── 常量（设计 §6.1 / §6.4）─────────────────────────────────────────────────────
 // 引擎保留名：caller 工具不得与之冲突。切片 1 可枚举的保留名只有 `recall_read`（工具面白名单里
 // 平台内置的唯一工具）；其余引擎保留名随执行器切片（#1357）落地时再补进本集合。
 const RESERVED_TOOL_NAMES = new Set(['recall_read']);
-// 声明大小上限（§6.4：description 300 / schema 600）。切片 1 在**声明入口硬校验**（超限即 400），
-// 与「`tool_snapshot` 存原声明」一致——若在此截断，快照就不再是原声明。
-const MAX_TOOL_DESCRIPTION_CHARS = 300;
-const MAX_TOOL_SCHEMA_CHARS = 600;
+// 声明大小（§6.4：description 300 / schema 600）：**入口不拒绝**（评审 NIT #11）—— §6.4 的口径是
+// 「clip」而不是「reject」：`tool_snapshot` 负保存原声明，长度治理留给执行器构造 prompt 时裁剪。
+// 入口只做类型/名字形状校验（畸形声明是调用方 bug，必须 400；超长只是体积问题，不是错误）。
 // 单条用户输入长度上限：与既有发消息路径同尺（sessions.MAX_MESSAGE_CONTENT_LENGTH）。
 const MAX_TEXT_LENGTH = 100_000;
 // 历史分页默认 / 上限（§3.2 `?after_seq=&limit=`）。
 const DEFAULT_HISTORY_LIMIT = 200;
 const MAX_HISTORY_LIMIT = 1000;
+// ── 限流（评审 SHOULD-FIX cp-2612310958-m6d9g5 #5）───────────────────────────────────
+// v1 口径：**进程内计数、单副本假设**（多副本部署时要换成共享存储，那是执行器/部署切片的事）。
+// 故意**不新增 env 旋钮**（env-knob 台账零改动）：阈值是常量，测试用
+// `__resetAgentRateLimitsForTests()` 重置。两条防线：
+//   ① 每 token 请求限流（所有 5 个端点，在 `routeAgentApi` 入口按 `session.token.id` 计）；
+//   ② 每 owner 并发 portal run 上限（只卡真要建 run 的两个写端点）。
+const AGENT_REQUEST_LIMIT = 60;                     // 每 token 每窗口最多请求数
+const AGENT_REQUEST_WINDOW_MS = 60_000;             // 固定窗口长度（1 分钟）
+const AGENT_MAX_ACTIVE_RUNS_PER_OWNER = 4;          // 每 owner 最多同时在跑的 portal run
+
+/** 429 统一定形：`rate_limited` + retryable（与 `idempotency_conflict` 同口径的「稍后重试」）。 */
+function rateLimited(zh, en, details) {
+  const err = new SessionError('rate_limited', zh, { httpStatus: 429, details, en });
+  err.retryable = true; // SessionError 不认这个选项，显式挂上（http.js 透传用）。
+  return err;
+}
+
+/** 每 token 固定窗口计数（超限 ⇒ 429）。入口级：不区分端点。 */
+function assertTokenRateLimit(tokenId) {
+  const now = Date.now();
+  const w = tokenRequestWindows.get(tokenId);
+  if (!w || now - w.windowStart >= AGENT_REQUEST_WINDOW_MS) {
+    tokenRequestWindows.set(tokenId, { windowStart: now, count: 1 });
+    return;
+  }
+  w.count += 1;
+  if (w.count > AGENT_REQUEST_LIMIT) {
+    throw rateLimited('请求过于频繁，请稍后重试', 'too many requests, please retry later',
+      { limit: AGENT_REQUEST_LIMIT, window_ms: AGENT_REQUEST_WINDOW_MS });
+  }
+}
+const tokenRequestWindows = new Map(); // tokenId → { windowStart, count }
+
+/** 每 owner 并发 portal run 上限：超限 ⇒ 429（建 run 前查，不占事务）。 */
+async function assertOwnerRunQuota(pool, userId) {
+  const res = await pool.query(
+    `SELECT count(*)::int AS n
+       FROM runs r JOIN chat_sessions s ON s.id = r.session_id
+      WHERE s.user_id = $1 AND r.executor = 'portal'
+        AND r.status IN ('queued', 'running', 'cancelling')`,
+    [userId],
+  );
+  const active = Number(res.rows?.[0]?.n ?? 0);
+  if (active >= AGENT_MAX_ACTIVE_RUNS_PER_OWNER) {
+    throw rateLimited('并发运行的会话数已达上限，请等待已有 run 结束', 'too many active runs for this owner',
+      { limit: AGENT_MAX_ACTIVE_RUNS_PER_OWNER, active });
+  }
+}
 
 // ── 通用小工具 ──────────────────────────────────────────────────────────────────
 function badRequest(field, zh, en, details) {
@@ -113,24 +161,14 @@ function validateTools(tools, { required }) {
     }
     seen.add(name);
     if (t.description !== undefined && t.description !== null) {
+      // 只校类型；长度不在入口拒绝（§6.4 clip 口径，见上面常量区注释）。
       if (typeof t.description !== 'string') {
         throw badRequest(`tools[${i}].description`, '工具 description 必须为字符串', 'tool description must be a string');
-      }
-      if (t.description.length > MAX_TOOL_DESCRIPTION_CHARS) {
-        throw badRequest(`tools[${i}].description`, `工具 description 超过 ${MAX_TOOL_DESCRIPTION_CHARS} 字符上限`,
-          `tool description exceeds the ${MAX_TOOL_DESCRIPTION_CHARS}-character limit`,
-          { field: 'tools', limit: MAX_TOOL_DESCRIPTION_CHARS });
       }
     }
     if (t.input_schema !== undefined && t.input_schema !== null) {
       if (typeof t.input_schema !== 'object' || Array.isArray(t.input_schema)) {
         throw badRequest(`tools[${i}].input_schema`, '工具 input_schema 必须为对象', 'tool input_schema must be an object');
-      }
-      const schemaJson = JSON.stringify(t.input_schema) ?? '';
-      if (schemaJson.length > MAX_TOOL_SCHEMA_CHARS) {
-        throw badRequest(`tools[${i}].input_schema`, `工具 input_schema 超过 ${MAX_TOOL_SCHEMA_CHARS} 字符上限`,
-          `tool input_schema exceeds the ${MAX_TOOL_SCHEMA_CHARS}-character limit`,
-          { field: 'tools', limit: MAX_TOOL_SCHEMA_CHARS });
       }
     }
   }
@@ -237,7 +275,11 @@ async function createAgentSession(pool, { userId, subjectId, body, headers, ctx 
     throw badRequest('Idempotency-Key', 'Idempotency-Key 必填', 'the Idempotency-Key header is required',
       { field: 'Idempotency-Key' });
   }
-  const endpoint = 'POST /api/agent/sessions';
+  // 评审 SHOULD-FIX（cp-2612310958-m6d9g5 #2）：幂等台账按 (user_id, endpoint, key) 去重，而 endpoint
+  // 是 v1 固定串 ⇒ 同一用户手投两个 token 用同一 key + 同 body 会互相回放（第二个 token 拿到第一个
+  // token 建的会话）。建会话端点没有路径参数可隔离 ⇒ 把 token 作用域编进 endpoint。
+  // continue 端点无需改：endpoint 已含 sessionId，而 session 本身按 token 归属（跳 token 早就是 404）。
+  const endpoint = `POST /api/agent/sessions#${subjectId}`;
   const payload = { text: hasText ? text : null, tools };
   const requestHash = agentRequestHash(payload);
 
@@ -246,7 +288,13 @@ async function createAgentSession(pool, { userId, subjectId, body, headers, ctx 
     async (record) => {
       // LLM 上游预检（§5.4）：无绑定 → 409 llm_not_configured；模型缺失 → 409 llm_model_not_found。
       // 位置：幂等 fn 内、开业务事务与写 transcript 之前（失败不进台账、不建会话/不建 run）。
-      await llm.assertFdeLlmReady(pool, userId, { gateway: ctx?.llmGateway ?? null });
+      // 评审 SHOULD-FIX（#3）：只在**真的要起 run**（`hasText`）时预检——空会话（不带 text）不跑任何
+      // LLM，没绑定的用户也该能先建好会话稍后再 continue（continue 自己会预检）。
+      if (hasText) {
+        await llm.assertFdeLlmReady(pool, userId, { gateway: ctx?.llmGateway ?? null });
+        // 评审 #5：真要起 run 前查每 owner 并发上限（超限 429 rate_limited，不建会话不建 run）。
+        await assertOwnerRunQuota(pool, userId);
+      }
 
       const client = await pool.connect();
       try {
@@ -268,6 +316,12 @@ async function createAgentSession(pool, { userId, subjectId, body, headers, ctx 
           state = 'busy'; // 有活跃 run
         }
         const responseBody = runId ? { session_id: sessionId, run_id: runId, state } : { session_id: sessionId, state };
+        // 评审 #6：变更必须同事务留审计（审计写失败即抛 ⇒ 随业务事务一起回滚，不会出现「有变更无审计」）。
+        // details 只放 id/计数，**不放密钥与全文**（audit_log 是管理员可读的）。
+        await auth.audit(client, {
+          actorId: userId, action: 'agent_api.session_created', target: sessionId,
+          details: { session_id: sessionId, run_id: runId, tools_count: tools.length },
+        });
         await record(client, 202, responseBody);
         await client.query('COMMIT');
         return { statusCode: 202, response: responseBody };
@@ -300,6 +354,7 @@ async function continueAgentSession(pool, { userId, subjectId, sessionId, body, 
     pool, { userId, endpoint, key, requestHash, log: ctx?.log ?? console },
     async (record) => {
       await llm.assertFdeLlmReady(pool, userId, { gateway: ctx?.llmGateway ?? null });
+      await assertOwnerRunQuota(pool, userId); // 评审 #5：同建会话，超限 429
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -317,6 +372,11 @@ async function continueAgentSession(pool, { userId, subjectId, sessionId, body, 
           });
         }
         const started = await startAgentRun(client, { sessionId, text, toolSnapshot: tools });
+        // 评审 #6：发消息（起新 run）同事务留审计。
+        await auth.audit(client, {
+          actorId: userId, action: 'agent_api.message_posted', target: sessionId,
+          details: { session_id: sessionId, run_id: started.runId, tools_count: tools.length },
+        });
         const responseBody = { run_id: started.runId, state: 'busy' };
         await record(client, 202, responseBody);
         await client.query('COMMIT');
@@ -418,9 +478,11 @@ async function getAgentHistory(pool, { userId, subjectId, sessionId, afterSeq, l
   }));
 
   const toolCalls = await pool.query(
+    // 评审 SHOULD-FIX（#4）：与锚点同一个 `lim`——锚点有 LIMIT 而 tool_calls 没有 ⇒ 长会话每次拉历史
+    // 都全表投该会话的工具调用，窗口游标失去意义（响应体可达性取决于工具量，不受 limit 约束）。
     `SELECT call_id, seq, tool_name, args, status, result, error, created_at, completed_at
-       FROM agent_tool_calls WHERE session_id = $1 AND seq > $2 ORDER BY seq ASC`,
-    [sessionId, after],
+       FROM agent_tool_calls WHERE session_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3`,
+    [sessionId, after, lim],
   );
   const tool_calls = (toolCalls.rows ?? []).map((r) => ({
     call_id: r.call_id, seq: Number(r.seq), tool: r.tool_name, args: r.args ?? null,
@@ -453,6 +515,11 @@ async function cancelAgentRun(pool, { userId, subjectId, sessionId }) {
         WHERE id = $1`,
       [run.id],
     );
+    // 评审 #6：取消（变更 run 状态）同事务留审计；target=runId，session_id 入 details。
+    await auth.audit(client, {
+      actorId: userId, action: 'agent_api.run_cancelled', target: run.id,
+      details: { session_id: sessionId, run_id: run.id },
+    });
     await client.query('COMMIT');
     return { status: 202, body: { run_id: run.id, state: 'busy' } };
   } catch (err) {
@@ -518,8 +585,10 @@ function methodNotAllowed() {
 }
 function decodeId(raw) {
   // 只解 UUID 形态（与会话主键同型）；非法 id → 404（不泄露存在性，路径不存在与非法同形）。
-  const m = /^(?:[0-9a-fA-F-]{36}|[0-9a-fA-F]{8}-[0-9a-fA-F-]+)$/.exec(raw || '');
-  return m ? decodeURIComponent(raw) : null;
+  // 评审 NIT（#9）：旧正则宽到 `[0-9a-fA-F-]{36}` ⇒ 36 个连字符也算合法 id（白一次 DB 往返）。
+  // 换成与 sessions.js#UUID_RE 逐字同款的严格 UUID：形状不过 ⇒ null ⇒ 404。
+  const id = decodeURIComponent(raw || '');
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : null;
 }
 function parseNonNegInt(v) {
   if (v === undefined || v === null || v === '') return undefined;
@@ -534,7 +603,15 @@ function parseNonNegInt(v) {
 export async function routeAgentApi({ method, pathname, query, headers, body, pool, session, ctx }) {
   const userId = session.user.id;
   const subjectId = session.token.id;
-  const reqBody = body && typeof body === 'object' ? body : {};
+  // 评审 #5：每 token 请求限流（五个端点均适用，含读端点）——先于入参校验，挡住只打空请求的滥用。
+  assertTokenRateLimit(subjectId);
+  // 评审 NIT（#10）：非对象 JSON 体（`[]` / `"x"` / `3`）不是合法请求体——旧写法把它静默当成 `{}`，
+  // 报错点漂到后面的字段校验（说「text 必填」而不是「你发的不是对象」）。一律 400 validation_failed。
+  // 缺省（null/undefined，GET 或不带体）仍是 `{}`。
+  if (body !== undefined && body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+    throw badRequest('body', '请求体必须是 JSON 对象', 'request body must be a JSON object', { field: 'body' });
+  }
+  const reqBody = body ?? {};
 
   // POST /api/agent/sessions
   if (pathname === '/api/agent/sessions') {
@@ -575,7 +652,13 @@ export async function routeAgentApi({ method, pathname, query, headers, body, po
 }
 
 // 导出业务实现供单测直接调用（不经 http.js）。
+/** 测试钩子：清空每 token 请求限流窗口（单测互不串扰）。 */
+export function __resetAgentRateLimitsForTests() {
+  tokenRequestWindows.clear();
+}
+
 export const __internals = {
   createAgentSession, continueAgentSession, getAgentSession, getAgentHistory, cancelAgentRun,
   validateTools, validateText, deriveState, agentRequestHash, assertAgentSession,
+  AGENT_REQUEST_LIMIT, AGENT_MAX_ACTIVE_RUNS_PER_OWNER,
 };
