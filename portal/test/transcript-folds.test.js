@@ -3,7 +3,7 @@
 // 「通道 ∪ 轮记录 foldedFacts」播种不撞号 · 无 foldId 严格递增 · ON CONFLICT DO NOTHING 重读裁决 ·
 // 读侧投影（新行→foldedFacts、旧记录已有 foldedFacts 不覆盖、无 folds 行返回同一引用、
 // description 空不写 text、旧机械哨兵剥首行）。真库腿见文末（TEST_DATABASE_URL 缺则 skip）。
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createSessionTranscriptStore } from '../src/transcript-store.js';
@@ -191,6 +191,8 @@ function require_node_crypto_unused() { /* 已改顶层 import，保留占位删
 const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
 const SKIP_DB = URL_VALUE ? false : SKIP_WITHOUT_PG;
 const fixture = URL_VALUE ? createPgFixture(URL_VALUE, { prefix: 'wfold' }) : null;
+// 退出收台：夹具的 adminPool 不关就会把 `node --test` 子进程钉住直到 pg 的 idle 超时（实测多出 ~10s）。
+after(async () => { if (fixture?.adminPool) await fixture.adminPool.end(); });
 test('真库：appendFold 幂等 + seq 递增（TEST_DATABASE_URL）', { skip: SKIP_DB }, async () => {
   await fixture.withFreshDatabase(async ({ pool }) => {
     const key = `fold-real-${Date.now()}`;

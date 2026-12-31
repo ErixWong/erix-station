@@ -13,7 +13,7 @@
 // `TEST_DATABASE_URL` 未设 ⇒ 整文件 skip；每条用例自建自删库，
 // 绝不碰真库 station-db。
 
-import test, { afterEach } from 'node:test';
+import test, { after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -56,6 +56,8 @@ afterEach(() => {
 const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
 const SKIP = URL_VALUE ? false : SKIP_WITHOUT_PG;
 const fixture = URL_VALUE ? createPgFixture(URL_VALUE, { prefix: 'w736' }) : null;
+// 退出收台：夹具的 adminPool 不关就会把 `node --test` 子进程钉住直到 pg 的 idle 超时（实测多出 ~24s）。
+after(async () => { if (fixture?.adminPool) await fixture.adminPool.end(); });
 
 const PASSWORD = 'correct horse battery staple';
 let passwordHashCache = null;
