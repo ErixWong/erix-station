@@ -1469,7 +1469,7 @@ and does not parse the body. When none of the three `version` fields can be read
 
 - Body `{text?, tools?}`; `tools` is **required whenever `text` is given** (per-run caller tool declaration, §6.1 of the design draft). `Idempotency-Key` header required (existing `idempotency_keys` ledger).
 - ⇒ `202 {session_id, run_id?, state}`.
-- Errors: `400 validation_failed`, `401 unauthorized`, `403 forbidden`, `409 llm_not_configured`, `409 llm_model_not_found`, `409 idempotency_conflict`, `429 rate_limited`.
+- Errors: `400 validation_failed`, `401 unauthorized`, `403 forbidden`, `409 llm_not_configured`, `409 llm_model_not_found`, `409 idempotency_key_reuse` (same key already completed with a different body, §1.4), `409 idempotency_conflict` (concurrent same key not yet converged, `retryable: true`), `429 rate_limited`.
 
 #### 2.18.2 `POST /api/agent/sessions/:id/messages` — continue a session
 
