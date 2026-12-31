@@ -5102,7 +5102,7 @@ and reading and writing the data is in `portal/src/macros.js` and `portal/src/no
   The two faces with a uuid column (§4.24.4's `:id`, the `templateId` in §4.24.3's body) have one more landing point: an ill-shaped UUID string entering a `uuid` column
   comparison ⇒ PG `22P02` ⇒ inferred as `500` via `http.js:1155` (end-to-end not [measured]); item by item in §4.24.4.
 - **Request shape**: **the request body is not read** (this one does not pass through §1.5's `Content-Type` gate, and whatever body is sent changes no result;
-  the front-end sends `body: '{}'`). There is also **no** `Idempotency-Key` ledger (§1.4: the ledger's only writer is still sending messages).
+  the front-end sends `body: '{}'`). There is also **no** `Idempotency-Key` ledger here (see §1.4 for the ledger's writers: the sessions messages endpoint plus the agent API create/messages endpoints; this notification-read endpoint does not use the ledger).
 - **Response key names (verbatim)**: `{ "notification": { …same shape as an item of §4.24.5… } }`.
 - **Idempotent**: **yes, and idempotent by nature** (no ledger involved) —— clicking one that is already read returns the **existing** `read_at`,
   the moment is not refreshed and nothing is raised ("read" is an event, not a duration).
