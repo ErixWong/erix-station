@@ -88,6 +88,12 @@ class FakeAgentPool {
       return { rows: this.llmOk ? [{ ok: 1 }] : [] };
     }
 
+    // ── 续会话事务内 session 行锁（`SELECT id FROM chat_sessions WHERE id = $1 FOR UPDATE`）──
+    if (sql.includes('FROM chat_sessions WHERE id = $1 FOR UPDATE')) {
+      const [id] = params;
+      const row = this.sessions.find((s) => s.id === id);
+      return { rows: row ? [{ id: row.id }] : [] };
+    }
     // ── assertAgentSession（:id 归属）──
     if (sql.includes('FROM chat_sessions') && sql.includes("subject_type = 'agent_api'") && sql.includes('AND subject_id = $3')) {
       const [id, userId, subjectId] = params;
@@ -277,6 +283,15 @@ test('Idempotency 同键同 body 重放 → 回放同一响应、不再建 run�
     () => routeAgentApi(args({ text: 'different', tools: [] })),
     (e) => e.httpStatus === 409,
   );
+});
+
+test('create：text 给了空串 → 400 validation_failed（不落到下游 appendUserInputTurn 的 TypeError/500）', async () => {
+  const pool = new FakeAgentPool();
+  await assert.rejects(
+    () => routeAgentApi({ method: 'POST', pathname: '/api/agent/sessions', query: q(), headers: { 'idempotency-key': 'k-empty' }, body: { text: '  ', tools: [] }, pool, session: session(), ctx: {} }),
+    (e) => e.httpStatus === 400 && e.code === 'validation_failed' && e.details.field === 'text',
+  );
+  assert.equal(pool.sessions.length, 0);
 });
 
 test('tools 名与 recall_read 冲突 → 400 validation_failed details.conflicting', async () => {

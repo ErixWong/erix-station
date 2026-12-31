@@ -226,7 +226,9 @@ async function startAgentRun(client, { sessionId, text, toolSnapshot }) {
 /** POST /api/agent/sessions —— 建会话（`text` 给时同事务起首个 run）。 */
 async function createAgentSession(pool, { userId, subjectId, body, headers, ctx }) {
   const hasText = body.text !== undefined && body.text !== null;
-  const text = validateText(body.text, { required: false });
+  // `text` 一旦给了就必须是非空字符串（空串会让下游 `appendUserInputTurn` 抛 TypeError ⇒ 500）；
+  // 完全不给（undefined/null）才是「建空会话」。
+  const text = validateText(body.text, { required: hasText });
   // `text` 给 ⇒ tools 必填（§6.1）；无 text ⇒ tools 可选（空会话首个 run 前没有工具面）。
   const tools = validateTools(body.tools, { required: hasText });
 
@@ -301,7 +303,10 @@ async function continueAgentSession(pool, { userId, subjectId, sessionId, body, 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        // 同会话已有活跃 run → 409 run_in_progress（FOR UPDATE 串行化同会话续写）。
+        // 同会话续写串行化：先锁 session 行（同 postMessage 口径），再查活跃 run，避免并发双写撞
+        // `runs_one_active_per_session` 唯一索引变成 500。
+        await client.query('SELECT id FROM chat_sessions WHERE id = $1 FOR UPDATE', [sessionId]);
+        // 同会话已有活跃 run → 409 run_in_progress。
         const active = await client.query(
           `SELECT id FROM runs WHERE session_id = $1 AND status IN ${ACTIVE_RUN_STATES} LIMIT 1`,
           [sessionId],
