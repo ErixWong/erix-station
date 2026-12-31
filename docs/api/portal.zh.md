@@ -1330,7 +1330,7 @@ station-portal user enable  --login <login>
 - **`scopes`** 原样保留、v1 继续不用（不删；作用域机制是下面的路由白名单）。
 - **不过期**：容器令牌靠容器生命周期/轮换/吊销；`agent_api` 令牌 v1 不加 `expires_at`。
 - Bearer 认证缝按 `kind` 路由 + **路由白名单**：`container` 令牌只在 `/api/internal/*` 有效；`agent_api` 令牌只在 `/api/agent/*` 有效（且属主必须非 admin）。令牌 kind 与路由不匹配 ⇒ `403 forbidden`；未知/已吊销/过期令牌 ⇒ `401 unauthorized`（容器路径吊销行沿用 `401 token_revoked`；有效的 `agent_api` 令牌打到内部缝 ⇒ `403 forbidden`，已吊销或属主停用的 ⇒ `401`）；一枚有效的 `agent_api` 令牌若其属主**本就是 admin 或事后被提为 admin**，在认证时同样被拒 ⇒ `403 forbidden`（签发时的 admin 属主拒签不是唯一的闸；属主经认证查表的 `r.is_admin` 读出，且拒绝发生在写 `last_used_at` 之前）。`X-Claim-Token` 仍只是租约 fencing，不是身份。
-- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）——**且 cookie 凭证类型检查先于受限会话门**，所以一个仍欠改密的会话发 cookie-only 请求是 `401 unauthorized`，绝不会是 `403 password_change_required`（Bearer-only 的 `agent_api` 令牌若属主欠改密仍走那道门 ⇒ `403`，该语义不变）。`/api/agent/*` 路由本身尚未实现：合法的 `agent_api` Bearer 通过认证守卫后落 `404`。
+- `/api/agent/*` **不收会话 cookie**（cookie + Bearer 同时出现 ⇒ 同上 `400 ambiguous_credential`；只带 cookie ⇒ `401 unauthorized`）——**且 cookie 凭证类型检查先于受限会话门**，所以一个仍欠改密的会话发 cookie-only 请求是 `401 unauthorized`，绝不会是 `403 password_change_required`（Bearer-only 的 `agent_api` 令牌若属主欠改密仍走那道门 ⇒ `403`，该语义不变）。合法的 `agent_api` Bearer 通过认证守卫后交给 `agent_api` 路由分发（§2.18）；它不认识的路径（如未知子路径）仍落 `404`。
 - 轮换 = 吊销旧行 + 插新行（替代 `token_generation` 式自增）；吊销永不删行。`api_tokens.id` 保持 baseline 的 `uuid` PK。
 - 管理台列表（§2.13.2）加 `kind` 过滤，并展示容器令牌（字段：`kind`、`container_id`、`container`、`name`、`created_at`、`last_used_at`、`revoked_at`；不含 hash/明文）。
 
@@ -1379,9 +1379,9 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -b /tmp/adm.jar -X POST \
   -H 'Content-Type: application/json' -H "Origin: https://admin.fde.erix.vip:9443" \
   -d '{"name":"ci-probe"}'      # ⇒ {id, name, scopes:[], created_at, token:"st_…"}
 # 3) 用令牌调 API（不登录、不带 cookie、不发邮件）——agent_api 令牌只在 `/api/agent/*` 被接受
-#    （路由尚未实现 ⇒ 认证通过后 404）；拿它打 `/api/me` 之类其它路由 ⇒ 403 forbidden
+#    （切片 1：agent_api Bearer 交给 agent 路由分发；未知子路径 ⇒ 404）；拿它打 `/api/me` 之类其它路由 ⇒ 403 forbidden
 curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer st_…' \
-  https://admin.fde.erix.vip:9443/api/agent/sessions   # 认证通过（当前 404）
+  https://admin.fde.erix.vip:9443/api/agent/sessions   # 认证通过（切片 1：交给 agent 路由分发）
 ```
 
 > 令牌存哪：本机约定进凭据目录（600，不入库不提交，路径见冷层 `~/projects/docs/station-dev-machine.md`）。丢了只能重签——
@@ -1454,9 +1454,9 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 不就绪 ⇒ `503` + 标准错误信封 `migration_failed`。**无需鉴权**（它就在路由分派之前），健康检查只看 `res.ok`、
 不解析 body。`version` 三格读不到时全是 `unknown`（#586）；本端点**不**报引擎版本（那在 §4.16）。
 
-### 2.18 Agent API 面：`/api/agent/*`（设计草案，`docs/design/agent-api.md`；尚未实现）
+### 2.18 Agent API 面：`/api/agent/*`（已实现——切片 1：5 个端点；SSE §2.18.5 与工具结果 §2.18.7 属后续切片；契约见 `docs/design/agent-api.md`）
 
-> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。下面是设计草案契约形状；实现切片见 `docs/design/agent-api.md` §9。现有 session 路由必须拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。
+> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。**切片 1（`portal/src/agent-api.js`）实现 §2.18.1–§2.18.4 与 §2.18.6（建会话 / 续会话 / 查状态 / 历史 / 取消）：run 以 `executor='portal'`、`status='queued'` 与 `tool_snapshot` 创建，**不排入 `run_queue`**（尚无执行器——portal 执行器 / Worker / `runToolLoop`、SSE 流 §2.18.5、取消实际 abort、工具结果端点 §2.18.7 均落 `docs/design/agent-api.md` §9 的后续切片）。** 现有 session 路由拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。`GET /api/agent/sessions/:id/events`（§2.18.5）与 `POST .../tool-calls/:call_id/result`（§2.18.7）当前返回 `404`。
 
 #### 2.18.1 `POST /api/agent/sessions` — 创建 session（可选启动首个 run）
 
@@ -1480,7 +1480,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 - Query `?after_seq=&limit=`。`content` 从 transcript 投影（`transcript_rounds`）得来，不是 `messages.content`。
 - ⇒ `200 {messages[], tool_calls[], last_seq}`；`tool_calls[]` 按 `seq` 合并 `agent_tool_calls` 行。
 
-#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE 事件流
+#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE 事件流 *（后续切片；当前 `404`）*
 
 - 游标：`Last-Event-ID` 头或 `?last_event_id=` query（传输语义同 §5）。无游标 ⇒ 不重放持久历史。
 - 事件类型是现有 `run_events` 类型加 `agent_tool_call`（`{call_id, tool, args}`）与 `agent_tool_result`（`{call_id, status, ok}`）。每次连接都重放 pending 的 `agent_tool_call`。流式档片段 `seq: null` 不落库。活跃 run 进入终态后流关闭。
@@ -1489,7 +1489,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 - ⇒ `202 {run_id, state}`；无活跃 run ⇒ `409 no_active_run`。
 
-#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — 回传调用方工具结果
+#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — 回传调用方工具结果 *（后续切片；当前 `404`）*
 
 - Body `{ok, content, error?}` ⇒ `200 {call_id, status}`。同一结果幂等；对已解决的 call 再回传 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`。
 

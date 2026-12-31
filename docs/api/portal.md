@@ -1337,7 +1337,7 @@ with the email verification code turned on sends a real email at every password 
 - **`scopes`** is kept as-is and stays unused in v1 (not dropped; the route allowlist below is the scope mechanism).
 - **No expiry**: container tokens rely on container lifecycle/rotation/revocation; `agent_api` tokens have no `expires_at` in v1.
 - The Bearer authentication seam routes by `kind` with a **route whitelist**: `container` tokens are accepted only on `/api/internal/*`; `agent_api` tokens are accepted only on `/api/agent/*` (and their owner must be a non-admin account). A token of the wrong kind on a route ⇒ `403 forbidden`; unknown/revoked/expired tokens ⇒ `401 unauthorized` (the container path keeps `401 token_revoked` for a revoked row; a live `agent_api` token presented to the internal seam ⇒ `403 forbidden`, while a revoked one or one whose owner is disabled ⇒ `401`); a live `agent_api` token whose owner **is or has been promoted to** an admin is likewise refused at authentication time ⇒ `403 forbidden` (the mint-time admin-owner rejection is not the only gate; the owner is read via `r.is_admin` on the auth lookup, and the refusal happens before `last_used_at` is touched). `X-Claim-Token` stays a lease fencing token, not an identity.
-- `/api/agent/*` never accepts a session cookie (`400 ambiguous_credential` as in the seam above; a cookie-only request ⇒ `401 unauthorized`) — **and the cookie credential-type check runs before the restricted-session gate**, so a cookie-only request from a session that still owes a password change is `401 unauthorized`, never `403 password_change_required` (a Bearer-only `agent_api` token whose owner owes a password change still hits that gate ⇒ `403`, that meaning is unchanged). The `/api/agent/*` routes themselves are not implemented yet: a valid `agent_api` Bearer passes the auth guard and then gets `404`.
+- `/api/agent/*` never accepts a session cookie (`400 ambiguous_credential` as in the seam above; a cookie-only request ⇒ `401 unauthorized`) — **and the cookie credential-type check runs before the restricted-session gate**, so a cookie-only request from a session that still owes a password change is `401 unauthorized`, never `403 password_change_required` (a Bearer-only `agent_api` token whose owner owes a password change still hits that gate ⇒ `403`, that meaning is unchanged). A valid `agent_api` Bearer passes the auth guard and is dispatched to the `agent_api` router (§2.18); a path it does not recognize (e.g. an unknown sub-path) still gets `404`.
 - Rotation = revoke the old row and insert a new row (replaces the `token_generation`-style increment); revoking never deletes the row. `api_tokens.id` keeps the baseline `uuid` PK.
 - The admin list (§2.13.2) gains a `kind` filter and shows container tokens too (fields: `kind`, `container_id`, `container`, `name`, `created_at`, `last_used_at`, `revoked_at`; no hash/plaintext).
 
@@ -1386,9 +1386,9 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -b /tmp/adm.jar -X POST \
   -H 'Content-Type: application/json' -H "Origin: https://admin.fde.erix.vip:9443" \
   -d '{"name":"ci-probe"}'      # ⇒ {id, name, scopes:[], created_at, token:"st_…"}
 # 3) call the API with the token (no login, no cookie, no email sent) — an agent_api token is accepted only on `/api/agent/*`
-#    (routes are not implemented yet ⇒ 404 after auth); presenting it on `/api/me` or any other route ⇒ 403 forbidden
+#    (slice 1: an agent_api Bearer is dispatched to the agent router; an unknown sub-path ⇒ 404); presenting it on `/api/me` or any other route ⇒ 403 forbidden
 curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer st_…' \
-  https://admin.fde.erix.vip:9443/api/agent/sessions   # auth passes (currently 404)
+  https://admin.fde.erix.vip:9443/api/agent/sessions   # auth passes (slice 1: dispatches to the agent router)
 ```
 
 > Where to keep the token: the local convention puts it in the credentials directory (600, never in the database, never committed; the path is in the cold layer `~/projects/docs/station-dev-machine.md`). If it is lost, re-minting is the only way ——
@@ -1461,9 +1461,9 @@ The same handler as `/healthz` (`http.js:1218-1237`): non-`GET` ⇒ `405 method_
 not ready ⇒ `503` + the standard error envelope `migration_failed`. **No authentication needed** (it sits before route dispatch), and the health check only looks at `res.ok`,
 and does not parse the body. When none of the three `version` fields can be read they are all `unknown` (#586); this endpoint does **not** report the engine version (that is in §4.16).
 
-### 2.18 Agent API surface: `/api/agent/*` (design draft, `docs/design/agent-api.md`; not implemented yet)
+### 2.18 Agent API surface: `/api/agent/*` (implemented — slice 1: 5 endpoints; SSE §2.18.5 and tool-result §2.18.7 are follow-up slices; contract in `docs/design/agent-api.md`)
 
-> A dedicated external HTTP surface for callers (Bearer `api_tokens` with `kind='agent_api'` + SSE; **no cookie auth**; **no container execution** — the run executes in the portal process via the engine library). Contract shapes below are the design-draft contract; implementation slices are listed in `docs/design/agent-api.md` §9. The existing session routes must reject `agent_api` sessions (`origin='agent_api'`, `subject_type='agent_api'`) and session lists exclude them by default.
+> A dedicated external HTTP surface for callers (Bearer `api_tokens` with `kind='agent_api'` + SSE; **no cookie auth**; **no container execution** — the run executes in the portal process via the engine library). **Slice 1 (`portal/src/agent-api.js`) implements §2.18.1–§2.18.4 and §2.18.6 (create / continue / state / history / cancel): a run is created with `executor='portal'`, `status='queued'` and a `tool_snapshot`, and is **not** enqueued to `run_queue` (no executor yet — the portal executor / Worker / `runToolLoop`, the SSE stream §2.18.5, the cancel abort, and the tool-result endpoint §2.18.7 land in the follow-up slices listed in `docs/design/agent-api.md` §9).** The existing session routes reject `agent_api` sessions (`origin='agent_api'`, `subject_type='agent_api'`) and session lists exclude them by default. `GET /api/agent/sessions/:id/events` (§2.18.5) and `POST .../tool-calls/:call_id/result` (§2.18.7) currently return `404`.
 
 #### 2.18.1 `POST /api/agent/sessions` — create a session (optionally start the first run)
 
@@ -1487,7 +1487,7 @@ and does not parse the body. When none of the three `version` fields can be read
 - Query `?after_seq=&limit=`. `content` is derived from the transcript projection (`transcript_rounds`), not from `messages.content`.
 - ⇒ `200 {messages[], tool_calls[], last_seq}`; `tool_calls[]` merges `agent_tool_calls` rows by `seq`.
 
-#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE event stream
+#### 2.18.5 `GET /api/agent/sessions/:id/events` — SSE event stream *(follow-up slice; currently `404`)*
 
 - Cursor: `Last-Event-ID` header or `?last_event_id=` query (same transport semantics as §5). No cursor ⇒ no durable history replay.
 - Event types are the existing `run_events` types plus `agent_tool_call` (`{call_id, tool, args}`) and `agent_tool_result` (`{call_id, status, ok}`). Pending `agent_tool_call` events are replayed on every connection. Stream-tier fragments carry `seq: null` and are not persisted. The stream closes when the active run reaches a terminal state.
@@ -1496,7 +1496,7 @@ and does not parse the body. When none of the three `version` fields can be read
 
 - ⇒ `202 {run_id, state}`; no active run ⇒ `409 no_active_run`.
 
-#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — return a caller tool result
+#### 2.18.7 `POST /api/agent/sessions/:id/tool-calls/:call_id/result` — return a caller tool result *(follow-up slice; currently `404`)*
 
 - Body `{ok, content, error?}` ⇒ `200 {call_id, status}`. Idempotent on the same result; a second result for an already-resolved call ⇒ `409 tool_call_already_resolved`; expired/cancelled call ⇒ `409 tool_call_expired`.
 

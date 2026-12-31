@@ -244,7 +244,7 @@ export async function fetchSession(
     ? `,\n            (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count`
     : '';
   const res = await pool.query(
-    `SELECT s.id, s.user_id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.status, s.last_seq, s.origin, s.kind, s.parent_session_id, s.parent_run_id${countCol}
+    `SELECT s.id, s.user_id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.status, s.last_seq, s.origin, s.subject_type, s.kind, s.parent_session_id, s.parent_run_id${countCol}
        FROM chat_sessions s
       WHERE s.id = $1${lock}`,
     [sessionId],
@@ -319,6 +319,12 @@ function sessionListFilters({ userId, projectId, cwd, includeArchived = false, q
       details: { field: 'kind' },
     });
   }
+  // issue #1356（agent-api §5.3 item 11）：agent-api 会话（`origin='agent_api'` / `subject_type='agent_api'`）
+  // 只属于 `/api/agent/*` 面，v1 不给人机面列表/导出可见（且 agent-api 自身无会话列表端点）。
+  // ⚠ NULL 不误排：`origin` 有 `NOT NULL DEFAULT 'human'`，`subject_type` 可空（迁移 0075）⇒ 存量人机行
+  // 两列都不是 'agent_api'，用 `IS NULL OR <> 'agent_api'` 精确只排 agent_api 行。
+  where += ` AND (s.origin IS NULL OR s.origin <> 'agent_api')`;
+  where += ` AND (s.subject_type IS NULL OR s.subject_type <> 'agent_api')`;
   if (projectId) {
     params.push(projectId);
     where += ` AND project_id = $${params.length}`;
@@ -1199,6 +1205,14 @@ export async function postMessage(pool, {
     // 教练 / 宏 等走 postMessage 的路径一并被挡。409 + SessionError 信封，形状照同文件 run_in_progress。
     if (s.kind === 'subagent') {
       throw new SessionError('session_read_only', '子会话为只读，不接受用户输入', { httpStatus: 409, en: 'subagent sessions are read-only and do not accept user input' });
+    }
+
+    // issue #1356（agent-api §5.3 item 11）：`subject_type='agent_api'`（或 `origin='agent_api'`）的会话是
+    // 容器无关的 agent-api 会话，只能走 `/api/agent/*`；既有人机发消息 / 队列投递 / 教练 / 宏 等经
+    // postMessage 建**容器 run** 的路径一律拒绝（否则会给无容器的 agent 会话排一个永远无人领的容器 run）。
+    // 409 + `session_read_only` 信封，口径照上面子会话只读（同一“不接受这类输入”语义）。
+    if (s.subject_type === 'agent_api' || s.origin === 'agent_api') {
+      throw new SessionError('session_read_only', 'agent-api 会话不接受人机面发消息', { httpStatus: 409, en: 'agent-api sessions do not accept human-surface messages' });
     }
 
     const active = await client.query(

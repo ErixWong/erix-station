@@ -342,6 +342,8 @@ agent API 会话里模型能看到的只有：
 3. **调用方工具中转**：`agent_tool_calls` 表 + `agent_tool_call` / `agent_tool_result` SSE 事件 + pending 重放 + 结果端点 + 超时 / 取消 / 重复结果 CAS。
 4. **硬化**：并发上限、按令牌限流、吊销语义、prompt 注入包裹、真机 e2e（建会话 → 续跑 → 取历史 → SSE → 工具调用 → 取消）。
 
+> **实现状态** —— 认证缝 + `subject_type` 列（切片 0 前置）与**切片 2 的第一部分**已落地（issue #1356）：`portal/src/agent-api.js` 服务五个端点（建会话 / 续会话 / 查状态 / 取历史 / 取消），带幂等、§4.5 历史投影、§3.3 状态映射、§6.1 tools 校验、§7.2 跨令牌隔离，以及现有建 run 路径的 `agent_api` 拒绝闸。创建的 run 为 `executor='portal'`、`status='queued'`、带 `tool_snapshot`，且**不排入 `run_queue`**（切片 1 的 run 尚无执行器）。run 执行器（切片 1）、SSE 流（§2.18.5）与调用方工具中转（切片 3，含工具结果端点 §2.18.7）**尚未**实现。
+
 ## 10. 未决问题
 
 - ~~无容器令牌属主路径~~ —— 已定：v1 不做无容器人类账号（没有场景）；属主是非 admin 用户（有无容器都可），以后服务账号（`account_type='service'`）落地后作为无容器属主（application-shelf §3.5）。

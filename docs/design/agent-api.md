@@ -342,6 +342,8 @@ The platform never executes caller tools and never holds caller credentials.
 3. **Caller tool relay**: `agent_tool_calls` table + `agent_tool_call` / `agent_tool_result` SSE events + pending replay + result endpoint + timeout / cancel / duplicate-result CAS.
 4. **Hardening**: concurrency cap, per-token limits, revocation semantics, prompt-injection wrapping, real-machine e2e (create → continue → history → SSE → tool call → cancel).
 
+> **Implementation status** — the auth seam + `subject_type` columns (slice 0 prerequisites) and the **first part of slice 2** are landed (issue #1356): `portal/src/agent-api.js` serves five endpoints (`POST /api/agent/sessions`, `POST .../messages`, `GET .../`, `GET .../messages`, `POST .../cancel`) with idempotency, the §4.5 history projection, the §3.3 state mapping, the §6.1 tools validation, the §7.2 cross-token isolation, and the `agent_api` rejection guard in the existing run-creation paths. A created run is `executor='portal'`, `status='queued'`, carries `tool_snapshot`, and is **not** enqueued to `run_queue` (the slice-1 run has no executor yet). The run executor (slice 1), the SSE stream (§2.18.5 / part of slice 2) and the caller-tool relay (slice 3, incl. the tool-result endpoint §2.18.7) are **not** yet implemented.
+
 ## 10. Open questions
 
 - ~~No-container token owner path~~ — decided: no no-container human accounts in v1 (no scenario); the owner is a non-admin user (with or without a container), and a service account (`account_type='service'`) is the future no-container owner when service accounts land (application-shelf §3.5).

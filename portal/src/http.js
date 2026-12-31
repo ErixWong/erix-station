@@ -62,6 +62,7 @@ import * as delegation from './delegation.js'; // 子 run（delegation）读侧�
 import * as macroRoutes from './macro-routes.js'; // #526：宏平台 HTTP 业务层（if 链只做「匹配+鉴权+转发」，不再撑大本文件）
 import { MacroError } from './macros.js'; // #526：宏域错误载体（httpStatus 自带在错误上，一处映射）
 import * as coachRoutes from './coach-routes.js'; // coach S3（工单 §5）：进度教练三端点的 HTTP 业务层（本文件只「匹配+鉴权+转发」，零 SQL）
+import * as agentApi from './agent-api.js'; // #1356 切片 1：`/api/agent/*` 核心端点的业务/路由层（本文件只保留认证缝 + 分发）
 import * as market from './market.js'; // #595：能力市场（校验/安装面），本文件只做「匹配+鉴权+转发+审计」
 import * as mcpPlatform from './mcp-platform.js'; // #1237 切片 2a-1：MCP 平台后端核心（服务器/凭据/授权矩阵/调用历史）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
@@ -2005,9 +2006,9 @@ async function routeApi(req, res, ctx, url) {
   }
 
   // #1340：`/api/agent/*` 命名空间的认证缝——只认 agent_api Bearer，**不收 cookie**。
-  // 路由本身尚未实现（本单只落认证/守卫），故认证通过后落 404；但坏凭证（cookie-only /
-  // 二者皆无 / 未知 / 吊销 / 停用 / 容器令牌 / 坏 scheme / cookie+Bearer）必须在守卫处就被拒，
-  // 不许落到 404（尤其 cookie-only 必须 401，不能退化成 404）。
+  // 坏凭证（cookie-only / 二者皆无 / 未知 / 吊销 / 停用 / 容器令牌 / 坏 scheme / cookie+Bearer）必须在
+  // 守卫处就被拒，不许落到业务 404（尤其 cookie-only 必须 401，不能退化成 404）。
+  // #1356 切片 1：认证通过后交给 `agent-api.js` 的路由分发（路径匹配 + 方法校验 + 幂等 + 业务）。
   if (pathname.startsWith('/api/agent/')) {
     const agentBearer = getBearerToken(req);
     const agentCookie = getCookie(req, ctx.config.cookie.name);
@@ -2016,8 +2017,23 @@ async function routeApi(req, res, ctx, url) {
     }
     // cookie+Bearer ⇒ resolveSession 抛 400 ambiguous_credential；二者皆无 ⇒ 401；
     // container 令牌 ⇒ resolveSession 抛 403；未知/吊销/停用 ⇒ 401；agent_api ⇒ 认证通过。
-    await requireSession(req, ctx);
-    return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
+    const agentSession = await requireSession(req, ctx);
+    // 读体：仅写方法读 JSON（GET 无体）；方法校验在 agent-api 内做（405 与 400 的先后由分发层决定）。
+    let agentBody = null;
+    if (req.method === 'POST' || req.method === 'PUT') {
+      agentBody = await readJsonBody(req);
+    }
+    const out = await agentApi.routeAgentApi({
+      method: req.method,
+      pathname,
+      query: url.searchParams,
+      headers: req.headers,
+      body: agentBody,
+      pool: ctx.pool,
+      session: agentSession,
+      ctx,
+    });
+    return sendJson(res, out.status, out.body);
   }
 
   // #1031 第5片：未知 API 路由的兜底 404——旧书签 / 前端写错路径都会撞上来，是**用户看得见**的文案。
