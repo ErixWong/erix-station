@@ -346,7 +346,7 @@ and continues with an `after` / `next_after` cursor (the same shape as `GET /api
 
 `POST` endpoints accept an optional `Idempotency-Key` header; a resubmission with the same key returns the first result (especially `POST .../messages`, to keep a resend after a dropped connection from producing two user messages).
 
-**Currently in force**: this round only `POST /api/sessions/:id/messages` implements idempotency (it is also the **only writer** of the `idempotency_keys` ledger); the other `POST` endpoints **ignore** the header when they receive `Idempotency-Key` (no idempotency semantics, nothing written to the ledger) — later endpoints reusing it follow the semantics of this section (in particular "claim the placeholder first, then execute" and the 409 codes).
+**Currently in force**: `POST /api/sessions/:id/messages` and the agent API's `POST /api/agent/sessions` and `POST /api/agent/sessions/:id/messages` implement idempotency (they are the writers of the `idempotency_keys` ledger; the agent API requires the header on those two endpoints — §2.18); the other `POST` endpoints **ignore** the header when they receive `Idempotency-Key` (no idempotency semantics, nothing written to the ledger) — later endpoints reusing it follow the semantics of this section (in particular "claim the placeholder first, then execute" and the 409 codes).
 
 **Implementation terms** (implemented this round, P1):
 

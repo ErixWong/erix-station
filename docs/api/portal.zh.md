@@ -338,7 +338,7 @@
 
 `POST` 端点接受可选 `Idempotency-Key` 请求头；同 key 重复提交返回首次结果（尤其 `POST .../messages`，防断网重发产生两条用户消息）。
 
-**当前生效范围**：本轮仅 `POST /api/sessions/:id/messages` 实现幂等（也是 `idempotency_keys` 台账的**唯一写入方**）；其余 `POST` 端点收到 `Idempotency-Key` 时**忽略**该头（无幂等语义、不落台账）——后续端点复用时沿用本节语义（尤其「先占位后执行」与 409 码）。
+**当前生效范围**：`POST /api/sessions/:id/messages` 与 agent API 的 `POST /api/agent/sessions`、`POST /api/agent/sessions/:id/messages` 实现幂等（它们是 `idempotency_keys` 台账的写入方；agent API 这两个端点强制要求该头——§2.18）；其余 `POST` 端点收到 `Idempotency-Key` 时**忽略**该头（无幂等语义、不落台账）——后续端点复用时沿用本节语义（尤其「先占位后执行」与 409 码）。
 
 **实现口径**（本轮实现，P1）：
 
