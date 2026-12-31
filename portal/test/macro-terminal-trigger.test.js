@@ -17,7 +17,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
-import { hashToken } from '../src/auth.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 import { claimRun, setRunState, emitTerminalMacroIntents, macroStateOfTermination, TERMINATION_REASON_TO_MACRO_STATE, REVIEWABLE_MACRO_STATES } from '../src/internal.js';
 import { claimMacroRun } from '../src/macros.js';
@@ -42,7 +41,7 @@ const ids = (tag) => ({
 // 一套可认领的真库现场 + 一条会话上的宏订阅（kind/params 由调用方给）。
 async function seedScene(pool, s, { kind, params }) {
   await pool.query(
-    `INSERT INTO users (id, login, password_hash, status) VALUES ($1,$2,'x','active')`,
+    `INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1,$2,'x','active',(SELECT id FROM roles WHERE name = 'fde'))`,
     [s.userId, s.login],
   );
   await pool.query(
@@ -52,12 +51,12 @@ async function seedScene(pool, s, { kind, params }) {
   );
   await pool.query(
     `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,'img','0.33.0','running',$4,$5)`,
-    [s.containerId, s.userId, hashToken(TOKEN), s.login, `fde-${s.login}`],
+     VALUES ($1,$2,'img','0.33.0','running',$3,$4)`,
+    [s.containerId, s.userId, s.login, `fde-${s.login}`],
   );
   await pool.query(
-    `INSERT INTO chat_sessions (id, user_id, project_id, title, model, cwd, status)
-     VALUES ($1,$2,$3,'t','mock-model','~/projects/x','active')`,
+    `INSERT INTO chat_sessions (id, user_id, project_id, title, cwd, status)
+     VALUES ($1,$2,$3,'t','~/projects/x','active')`,
     [s.sessionId, s.userId, s.projectId],
   );
   await pool.query(`INSERT INTO runs (id, session_id, status) VALUES ($1,$2,'queued')`, [s.runId, s.sessionId]);

@@ -26,7 +26,7 @@ const withFreshDb = (fn) => fixture.withFreshDatabase(({ pool }) => fn(pool), { 
 /** 真 `users` 行（audit_log.actor_id 是 FK ⇒ 假池里随便编的 uuid 在这里过不了）。 */
 async function seedUser(pool, tag, role = 'admin') {
   const res = await pool.query(
-    `INSERT INTO users (login, role) VALUES ($1, $2) RETURNING id`,
+    `INSERT INTO users (login, role_id) VALUES ($1, (SELECT id FROM roles WHERE name = $2)) RETURNING id`,
     [`au986${tag}`, role],
   );
   return res.rows[0].id;
@@ -48,7 +48,7 @@ test('真库：updateUser 改 mail_otp_enabled ⇒ audit_log 里 changes.mail_ot
       // 目标用户：显式把 mail_otp_enabled 落成 false（不靠 DEFAULT），from 侧才是铁板钉钉的 false；
       // 带 email ⇒ 通过 updateUser「开开关须先有邮箱」的交叉校验（admin.js:567 那条守卫）。
       const targetId = (await pool.query(
-        `INSERT INTO users (login, role, email, mail_otp_enabled) VALUES ($1, 'fde', $2, false) RETURNING id`,
+        `INSERT INTO users (login, role_id, email, mail_otp_enabled) VALUES ($1, (SELECT id FROM roles WHERE name = 'fde'), $2, false) RETURNING id`,
         ['au986tgt', 'tgt@erix.test'],
       )).rows[0].id;
 
@@ -117,7 +117,7 @@ test('真库：updateUser 审计 INSERT 失败 ⇒ ROLLBACK ⇒ mail_otp_enabled
       // 目标用户：显式把 mail_otp_enabled 落成 false（不靠 DEFAULT），旧值铁板钉钉；
       // 带 email ⇒ 通过 updateUser「开开关须先有邮箱」的交叉校验。
       const targetId = (await pool.query(
-        `INSERT INTO users (login, role, email, mail_otp_enabled) VALUES ($1, 'fde', $2, false) RETURNING id`,
+        `INSERT INTO users (login, role_id, email, mail_otp_enabled) VALUES ($1, (SELECT id FROM roles WHERE name = 'fde'), $2, false) RETURNING id`,
         ['au986rbtgt', 'rbtgt@erix.test'],
       )).rows[0].id;
 
@@ -151,7 +151,7 @@ test('真库（#986 片 A4 四轮评审必修3）：deleteUser 审计 INSERT 失
       const actorId = await seedUser(pool, 'delf', 'fde');
       // 目标：fde、无 fde_name、无资源 ⇒ deleteUser 走「立即禁用」分支（非 offboarding），写 admin.user_disabled。
       const targetId = (await pool.query(
-        `INSERT INTO users (login, role, status) VALUES ($1, 'fde', 'active') RETURNING id`,
+        `INSERT INTO users (login, role_id, status) VALUES ($1, (SELECT id FROM roles WHERE name = 'fde'), 'active') RETURNING id`,
         ['au986deltgt'],
       )).rows[0].id;
 
@@ -188,7 +188,7 @@ test('真库（#986 A4 必修2）：两名 active admin 被并发各降级一个
       // 集合**恰好**锁成下面要并发降级的那两名。
       const actorId = await seedUser(pool, 'adv', 'fde');
       // 仅剩的两名 active admin（显式写 status='active'，不靠 DEFAULT）。
-      const adminCols = `INSERT INTO users (login, role, status) VALUES ($1, 'admin', 'active') RETURNING id`;
+      const adminCols = `INSERT INTO users (login, role_id, status) VALUES ($1, (SELECT id FROM roles WHERE name = 'admin'), 'active') RETURNING id`;
       const admin1 = (await pool.query(adminCols, ['au986ad1'])).rows[0].id;
       const admin2 = (await pool.query(adminCols, ['au986ad2'])).rows[0].id;
 
@@ -216,7 +216,7 @@ test('真库（#986 A4 必修2）：两名 active admin 被并发各降级一个
 
       // 不变量的终极判据：库里 active admin 至少还剩一名。
       const stillAdmin = await pool.query(
-        `SELECT count(*)::int AS n FROM users WHERE role = 'admin' AND status = 'active'`,
+        `SELECT count(*)::int AS n FROM users WHERE role_id = (SELECT id FROM roles WHERE name = 'admin') AND status = 'active'`,
       );
       assert.ok(stillAdmin.rows[0].n >= 1,
         `active admin 集合不得被并发清空（最后一名 admin 不变量），实剩 ${stillAdmin.rows[0].n}`);
@@ -229,7 +229,7 @@ test('真库（#986 A4 必修）：两名 active admin 被并发各 deleteUser �
       // actor 必须是**非 admin**（否则 actor 自己也是 active admin ⇒ 库里剩三人、两条都合法成功）。
       const actorId = await seedUser(pool, 'dlv', 'fde');
       // 仅剩的两名 active admin：无 fde_name / 无资源 ⇒ deleteUser 走直接停用分支（非 offboarding）。
-      const adminCols = `INSERT INTO users (login, role, status) VALUES ($1, 'admin', 'active') RETURNING id`;
+      const adminCols = `INSERT INTO users (login, role_id, status) VALUES ($1, (SELECT id FROM roles WHERE name = 'admin'), 'active') RETURNING id`;
       const admin1 = (await pool.query(adminCols, ['au986dl1'])).rows[0].id;
       const admin2 = (await pool.query(adminCols, ['au986dl2'])).rows[0].id;
 
@@ -257,7 +257,7 @@ test('真库（#986 A4 必修）：两名 active admin 被并发各 deleteUser �
       assert.equal(rejected[0].reason?.httpStatus, 409, 'last_admin 应是 409');
 
       const stillAdmin = await pool.query(
-        `SELECT count(*)::int AS n FROM users WHERE role = 'admin' AND status = 'active'`,
+        `SELECT count(*)::int AS n FROM users WHERE role_id = (SELECT id FROM roles WHERE name = 'admin') AND status = 'active'`,
       );
       assert.ok(stillAdmin.rows[0].n >= 1,
         `active admin 集合不得被并发清空（deleteUser 侧），实剩 ${stillAdmin.rows[0].n}`);

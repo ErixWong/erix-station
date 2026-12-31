@@ -79,7 +79,7 @@ const pidOf = async (pool) => (await pool.query('SELECT pg_backend_pid() AS pid'
 // ---------------------------------------------------------------------------
 test('#698 首写（表里没行）：保存不抛、值落库、审计恰好 1 行且 previous_* 是当时真正在用的兜底值', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
-    await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1, 'u698', 'x', 'active')`,
+    await pool.query(`INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1, 'u698', 'x', 'active', (SELECT id FROM roles WHERE name = 'fde'))`,
       [ACTOR]);
     const res = await save(pool, 20 * MIB); // 旧形状在这里抛 500（rowCount=0 ⇒ 读回不可用）
     assert.equal(res.settings.maxFileBytes, 20 * MIB, '响应里的生效值必须来自 RETURNING（= 落库值）');
@@ -106,7 +106,7 @@ test('#698 首写（表里没行）：保存不抛、值落库、审计恰好 1 
 
 test('#698 二写：previous_max_bytes 是首写那个值、审计 2 行（串成一条链）', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
-    await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1, 'u698', 'x', 'active')`,
+    await pool.query(`INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1, 'u698', 'x', 'active', (SELECT id FROM roles WHERE name = 'fde'))`,
       [ACTOR]);
     await save(pool, 20 * MIB);
     const res = await save(pool, 40 * MIB);
@@ -125,7 +125,7 @@ test('#698 二写：previous_max_bytes 是首写那个值、审计 2 行（串�
 
 test('#698 区间外旧值那一档：previous_source 回落 env/default（不是 db）', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
-    await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1, 'u698', 'x', 'active')`,
+    await pool.query(`INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1, 'u698', 'x', 'active', (SELECT id FROM roles WHERE name = 'fde'))`,
       [ACTOR]);
     await save(pool, 20 * MIB);
     // 手工造一个「绕过写侧进来」的旧值：8 TiB，远超管理台天花板 1 GiB（DB 只有 CHECK > 0，挡不住它）。
@@ -165,7 +165,7 @@ test('#698 区间外旧值那一档：previous_source 回落 env/default（不�
 test('#698b 并发链（真并发：两个连接）：两条审计串成链 —— previous 是 {20 MiB, 另一个写入值}，不是 {20, 20}',
   { skip: SKIP, timeout: 120_000 }, async () => {
     await withFreshDb(async (pool, { url }) => {
-      await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1, 'u698', 'x', 'active')`,
+      await pool.query(`INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1, 'u698', 'x', 'active', (SELECT id FROM roles WHERE name = 'fde'))`,
         [ACTOR]);
       await save(pool, 20 * MIB);                    // 起点：库里已有 20 MiB（审计第 1 行）
       assert.equal((await dbValue(pool)).rows[0].v, String(20 * MIB), '起点必须是 20 MiB');

@@ -178,7 +178,7 @@ test('#525 时钟口径：at/clock 都按 UTC+8，免打扰 22–08 也按 UTC+8
 // ── 真库夹具：seed ─────────────────────────────────────────────────────────────
 async function seedScene(pool, tag) {
   const userId = randomUUID(); const projectId = randomUUID(); const sessionId = randomUUID();
-  await pool.query(`INSERT INTO users (id, login, password_hash, status) VALUES ($1,$2,'x','active')`, [userId, `m525${tag}`]);
+  await pool.query(`INSERT INTO users (id, login, password_hash, status, role_id) VALUES ($1,$2,'x','active',(SELECT id FROM roles WHERE name = 'fde'))`, [userId, `m525${tag}`]);
   await pool.query(
     `INSERT INTO projects (id, user_id, name, repo_url, root_path, slot) VALUES ($1,$2,$3,'git@x:y/z.git',$4,0)`,
     [projectId, userId, `p525${tag}`, `~/projects/p525${tag}`]);
