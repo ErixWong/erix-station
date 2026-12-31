@@ -636,7 +636,7 @@ to a phase name.
 |---|---|---|---|
 | C1 no token | `curl -s -o /dev/null -w '%{http_code}' -X POST https://station.<base>/api/internal/claim` | `401` (`token_invalid`) | 401 |
 | C2 wrong token | `-H 'Authorization: Bearer WRONG'` | `401` (`token_invalid`) | 401 |
-| C3 revoked token | use an old `token_generation` generation | `401` (`token_revoked`) | 401 |
+| C3 revoked token | use a revoked / already-replaced `api_tokens` container token | `401` (`token_revoked`) | 401 |
 | C4 source not in `ipAllowList` | access the internal API from a **non-FDE exact subnet** (e.g. the host's external network / another bridge, or a container in the same /16 but a different /29) | Traefik `403` (blocked by ipAllowList, **does not reach portal**) | 403, and nothing lands in `audit_log` (portal did not receive it) |
 | C5 spoofed/duplicated `X-Forwarded-For` does not affect source determination | `-H 'X-Forwarded-For: 10.200.1.2'` accessing the internal API from outside the allowlist | still 403 (source is judged by remote address, topology §5 common conventions) | 403 (XFF does not change the determination) |
 | C6 out-of-scope run (correct token, but the run is not this FDE's) | use alice's token to write bob's run | `403` (`run_ownership_mismatch`) or `404` (does not leak existence) | 403/404 (portal §9.13) |

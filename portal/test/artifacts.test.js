@@ -175,22 +175,23 @@ function makeSessionPool({ userId = 'u1', role = 'fde', ownerId = 'u1', rows = [
       if (sql.includes('FROM login_sessions s') && sql.includes('JOIN users')) {
         return { rows: [user] };
       }
-      // #1339 切片 0a：authenticateContainer 现在先查统一的 api_tokens（kind='container'）再回落旧列。
-      //   本夹具只种子旧列 ⇒ 主查询一律回空行，触发上层回落（旧列命中仍走下面那条分支）。
+      // #1345：authenticateContainer 只认 api_tokens(kind='container')——旧列回落已随迁移 0079 删，
+      //   本夹具把容器令牌真值就放在统一查询这里（hashToken('tok') 命中）。agent 探测无行 ⇒ 不命中。
       if (sql.includes('FROM api_tokens t') && sql.includes('JOIN containers c')) {
-        return { rows: [] };
+        const hit = params[0] === hashToken('tok');
+        return {
+          rows: hit
+            ? [{
+              container_id: 'c1', user_id: ownerId, revoked_at: null, container_status: 'running',
+              fde_name: 'fde1', container_name: 'fde1', login: 'fde1', user_status: 'active',
+            }]
+            : [],
+        };
       }
       // #1340：统一查询 miss 后 authenticateContainer 会探测 hash 是否命中 kind='agent_api' 行。
-      //   本夹具只有旧列容器令牌（无 agent_api 行）⇒ 回空行 ⇒ 继续回落旧列（下面那条分支）。
+      //   本夹具无 agent_api 行 ⇒ 回空行 ⇒ 上层回 401 token_invalid。
       if (sql.includes('FROM api_tokens t') && /kind\s*=\s*'agent_api'/.test(sql)) {
         return { rows: [] };
-      }
-      if (sql.includes('FROM containers c') && sql.includes('JOIN users u')) {
-        const c = params[0] === hashToken('tok')
-          ? { id: 'c1', user_id: ownerId, revoked_at: null, container_status: 'running', fde_name: 'fde1', container_name: 'fde1', token_generation: 1 }
-          : null;
-        const u = c && { login: 'fde1', status: 'active' };
-        return { rows: c ? [{ ...c, login: u.login, user_status: u.status }] : [] };
       }
       return art.query(sql, params);
     },

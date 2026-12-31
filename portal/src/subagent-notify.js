@@ -46,12 +46,19 @@ const NOTIFY_OPEN_STATES_SQL = `('pending', 'delivering')`;
  * 所以候选集与投递的容器闸共用下面这一条「现在真能被领走」的谓词，两处从同一个常量拼出来（不是抄两遍，
  * 抄两遍就会在下一轮改动里漂开——这正是本轮报上来的形状）。
  */
-const CONTAINER_READY_CONDITIONS = ["status = 'running'", 'runner_token_hash IS NOT NULL'];
+// #1345 切片 0c（contract）：旧列 `containers.runner_token_hash` 已由迁移 0079 删除；「容器有没有可用
+// runner token」不再看旧列，改由下方 containerTokenReadySql 从 api_tokens（kind='container' 且未吊销）判。
+const CONTAINER_READY_CONDITIONS = ["status = 'running'"];
+
+function containerTokenReadySql(outerKey) {
+  return `EXISTS (SELECT 1 FROM api_tokens t WHERE t.container_id = ${outerKey}.id AND t.kind = 'container' AND t.revoked_at IS NULL)`;
+}
 
 /** 同一判据的带别名写法：两处 SQL 用的必须是同一串条件（抄两遍迟早漂开，本轮报上来的正是漂开后的形状）。 */
 function containerReadySql(alias) {
   const p = alias ? `${alias}.` : '';
-  return CONTAINER_READY_CONDITIONS.map((c) => p + c).join(' AND ');
+  const outerKey = alias || 'containers';
+  return [...CONTAINER_READY_CONDITIONS.map((c) => p + c), containerTokenReadySql(outerKey)].join(' AND ');
 }
 
 /**

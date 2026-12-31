@@ -47,12 +47,12 @@ const INJECTED = {
 const CONTAINERS = [
   {
     fde_name: 'eric', agent_version: '0.910.7-fde-side', image: 'ghcr.io/erixwong/erix-station-fde@sha256:aaa',
-    created_at: new Date('2026-11-16T02:00:00Z'), rotated_at: null,
+    created_at: new Date('2026-11-16T02:00:00Z'),
     last_heartbeat: new Date('2026-11-16T04:00:00Z'), revoked_at: null,
   },
   {
     fde_name: 'bob', agent_version: '0.910.6-fde-old', image: 'ghcr.io/erixwong/erix-station-fde@sha256:bbb',
-    created_at: new Date('2026-10-01T02:00:00Z'), rotated_at: null,
+    created_at: new Date('2026-10-01T02:00:00Z'),
     last_heartbeat: null, revoked_at: new Date('2026-11-01T02:00:00Z'),
   },
 ];
@@ -301,7 +301,7 @@ test('#1213 版本面板页码式分页：items + pagination、翻页不重不�
   const containers = Array.from({ length: 12 }, (_, i) => ({
     fde_name: `fde-${String(i).padStart(2, '0')}`, agent_version: `0.910.${i}`,
     image: `ghcr.io/erixwong/erix-station-fde@sha256:${String(i).padStart(3, '0')}`,
-    created_at: new Date('2026-11-16T02:00:00Z'), rotated_at: null,
+    created_at: new Date('2026-11-16T02:00:00Z'),
     last_heartbeat: null, revoked_at: null,
   }));
   const { dir, file } = injectBuildInfo();

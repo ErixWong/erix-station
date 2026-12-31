@@ -368,8 +368,8 @@ test('#1340 真库 findActiveTokenForRouting 吊销/停用返 null、活跃返�
     await mintFor(pool, owner3, 'ci3'); // agent_api
     // 插一枚真容器（api_tokens.container_id 有 FK ⇒ 不能塞假 id）。
     const ctr = await pool.query(
-      `INSERT INTO containers (user_id, fde_name, container_name, runner_token_hash, image, agent_version)
-       VALUES ($1, $2, $3, 'hash-x', 'img:1', 'v1') RETURNING id`,
+      `INSERT INTO containers (user_id, fde_name, container_name, image, agent_version)
+       VALUES ($1, $2, $3, 'img:1', 'v1') RETURNING id`,
       [owner3.id, `fde-${owner3.login}`, `fde-${owner3.login}`],
     );
     await mintToken(pool, {

@@ -293,7 +293,7 @@ test('reconcileOnce：DB 说该有而 Docker 没有 → 重建；孤儿容器 �
               container_id: null,
               container_name: 'fde-alice',
               container_status: null,
-              runner_token_hash: null,
+              active_token_hash: null,
             },
           ],
         };
@@ -304,7 +304,7 @@ test('reconcileOnce：DB 说该有而 Docker 没有 → 重建；孤儿容器 �
       }
       // F8：对账创建容器时同步 upsert containers 行（含 token hash）
       if (sql.includes('INSERT INTO containers') && sql.includes('ON CONFLICT (fde_name)')) {
-        this.containerUpserts.push({ user_id: params[0], fde_name: params[1], token_hash: params[3] });
+        this.containerUpserts.push({ user_id: params[0], fde_name: params[1] });
         // #1339 评审阻断项 2：RETURNING id,user_id ⇒ 双写拿得到容器号（旧 fake 回空行 ⇒ 跳过双写）。
         return { rows: [{ id: 'c1', user_id: params[0] }] };
       }
@@ -417,7 +417,7 @@ test('reconcileOnce：DB 说该有而 Docker 没有 → 重建；孤儿容器 �
     '孤儿网络清理必须写审计日志');
   // F8：重建时同步 upsert containers 行（含 token hash）
   assert.equal(pool.containerUpserts.length, 1);
-  assert.ok(pool.containerUpserts[0].token_hash, 'upsert 含 runner_token_hash');
+  assert.ok(pool.apiTokenInserts[0]?.tokenHash, '重建的容器令牌真值写入 api_tokens（#1345：旧列已退役）');
   assert.equal(pool.containerUpserts[0].fde_name, 'alice');
   // #1339 评审阻断项 2：reconcile 重建也必须双写统一令牌（kind='container'）、挂本次 RETURNING 的容器号，且走事务。
   assert.equal(pool.apiTokenInserts.length, 1, 'reconcile 重建必须双写一条 kind=container 统一令牌');
@@ -459,7 +459,7 @@ test('reconcileOnce adopt（未重建）：缺统一令牌则补插、已有则�
         const head = String(sql).trim().toUpperCase();
         if (head === 'BEGIN' || head === 'COMMIT' || head === 'ROLLBACK') { state.txnHeads.push(head); return { rows: [] }; }
         if (sql.includes('FROM users u') && sql.includes('JOIN fde_networks n')) {
-          return { rows: [{ user_id: 'u1', fde_name: 'alice', subnet: '10.200.1.0/29', gateway: '10.200.1.1', network_name: 'fde-alice', container_id: 'c1', container_name: 'fde-alice', container_status: 'running', runner_token_hash: H }] };
+          return { rows: [{ user_id: 'u1', fde_name: 'alice', subnet: '10.200.1.0/29', gateway: '10.200.1.1', network_name: 'fde-alice', container_id: 'c1', container_name: 'fde-alice', container_status: 'running', active_token_hash: H }] };
         }
         if (sql.includes('SELECT 1 FROM fde_networks WHERE fde_id')) return { rows: [{ '?column?': 1 }] };
         // ensureContainerToken 存在探测：由 tokenPresent 控制“当前令牌的活跃统一行”有无。
@@ -507,7 +507,7 @@ test('DOCKER_ALLOWED_PATHS 白名单表只含 containers/networks 生命周期�
 });
 
 test('F6：create 成功 + DB update 失败 → 重试重建后容器 env token 与 DB hash 一致', async () => {
-  let dbTokenHash = null; // 模拟 containers.runner_token_hash（DB 真相）
+  let dbTokenHash = null; // 模拟当前容器令牌真值（现来自 api_tokens kind='container'）
   let upsertFailures = 1; // 首次 upsert 抛错（模拟 create 成功后 DB 写失败）
   const pool = {
     async query(sql, params = []) {
@@ -516,16 +516,17 @@ test('F6：create 成功 + DB update 失败 → 重试重建后容器 env token 
           rows: [{
             user_id: 'u1', fde_name: 'alice', subnet: '10.200.1.0/29', gateway: '10.200.1.1',
             network_name: 'fde-alice', container_id: dbTokenHash ? 'c1' : null,
-            container_name: 'fde-alice', container_status: 'running', runner_token_hash: dbTokenHash,
+            container_name: 'fde-alice', container_status: 'running', active_token_hash: dbTokenHash,
           }],
         };
       }
       if (sql.includes('SELECT 1 FROM fde_networks WHERE fde_id')) return { rows: [{ '?column?': 1 }] };
       if (sql.includes('INSERT INTO containers') && sql.includes('ON CONFLICT (fde_name)')) {
         if (upsertFailures > 0) { upsertFailures -= 1; throw new Error('simulated DB update failure after create'); }
-        dbTokenHash = params[3];
-        return { rows: [] };
+        return { rows: [{ id: 'c1', user_id: params[0] }] };  // RETURNING id,user_id ⇒ 事务内可插 api_tokens
       }
+      // #1345：容器令牌真值 = api_tokens(kind='container')——轮换后新 hash 落在 mintToken 的 $3。
+      if (sql.includes('INSERT INTO api_tokens')) { dbTokenHash = params[2]; return { rows: [{ id: 'at1' }] }; }
       return { rows: [] };
     },
     async connect() { return { query: (sql, params) => pool.query(sql, params), release() {} }; },
@@ -563,7 +564,7 @@ test('F6：create 成功 + DB update 失败 → 重试重建后容器 env token 
   const s1 = await reconcileOnce(pool, config, { docker });
   assert.equal(s1.rebuilt, 0, '第 1 轮 upsert 失败不应计入 rebuilt（异常被捕获）');
   assert.notEqual(containerEnvToken, null);
-  assert.equal(dbTokenHash, null, '模拟 DB 写失败后 runner_token_hash 仍未写入');
+  assert.equal(dbTokenHash, null, '模拟 DB 写失败后令牌仍未写入 api_tokens');
 
   // 第 2 轮：检测到 DB token 缺失/失配 → 重建，upsert 成功 → env token 与 DB hash 一致。
   const s2 = await reconcileOnce(pool, config, { docker });
@@ -581,15 +582,16 @@ test('F7：reconcile 幂等——两轮后第二轮不重建（同一容器）',
           rows: [{
             user_id: 'u1', fde_name: 'alice', subnet: '10.200.1.0/29', gateway: '10.200.1.1',
             network_name: 'fde-alice', container_id: dbTokenHash ? 'c1' : null,
-            container_name: 'fde-alice', container_status: 'running', runner_token_hash: dbTokenHash,
+            container_name: 'fde-alice', container_status: 'running', active_token_hash: dbTokenHash,
           }],
         };
       }
       if (sql.includes('SELECT 1 FROM fde_networks WHERE fde_id')) return { rows: [{ '?column?': 1 }] };
       if (sql.includes('INSERT INTO containers') && sql.includes('ON CONFLICT (fde_name)')) {
-        dbTokenHash = params[3];
-        return { rows: [] };
+        return { rows: [{ id: 'c1', user_id: params[0] }] };  // RETURNING ⇒ 事务内可插 api_tokens
       }
+      // #1345：容器令牌真值 = api_tokens(kind='container')——hash 落在 mintToken 的 $3。
+      if (sql.includes('INSERT INTO api_tokens')) { dbTokenHash = params[2]; return { rows: [{ id: 'at1' }] }; }
       return { rows: [] };
     },
     async connect() { return { query: (sql, params) => pool.query(sql, params), release() {} }; },
@@ -917,8 +919,8 @@ test('offboarding 凭据路径不安全时拒绝标记 removed，避免误删用
 test('issue #22 评审 F1：重新 provision 的两条 UPDATE 必须重置 revoked_at = NULL', async () => {
   const src = await import('node:fs').then((fs) => fs.promises.readFile(
     new URL('../src/provisioner.js', import.meta.url), 'utf8'));
-  // SQL 模板串（反引号内）为块：含 token_generation 递增的块 = token 轮换 UPDATE
-  const blocks = src.split('`').filter((b) => b.includes('token_generation') && (b.includes('DO UPDATE SET') || b.includes('UPDATE containers')));
+  // SQL 模板串（反引号内）为块：重置 revoked_at=NULL 且是 DO UPDATE / UPDATE containers 的块 = 重新 provision 的写。
+  const blocks = src.split('`').filter((b) => b.includes('revoked_at = NULL') && (b.includes('DO UPDATE SET') || b.includes('UPDATE containers')));
   assert.ok(blocks.length >= 2, `应有 ≥2 处 token 轮换 UPDATE（upsert DO UPDATE + onboard 轮换），实际 ${blocks.length}`);
   for (const b of blocks) {
     assert.ok(b.includes('revoked_at = NULL'), `token 轮换 UPDATE 必须重置 revoked_at：\n${b}`);
@@ -1296,7 +1298,7 @@ function statusFilterPool185({ userStatus }) {
         rows: [{
           user_id: 'u1', fde_name: 'alice', subnet: '10.200.1.0/29', gateway: '10.200.1.1',
           network_name: 'fde-alice', container_id: 'cid-existing', container_name: 'fde-alice',
-          container_status: 'running', runner_token_hash: hashToken(FDE185_TOKEN),
+          container_status: 'running', active_token_hash: hashToken(FDE185_TOKEN),
         }],
       };
     }
@@ -1516,12 +1518,11 @@ test('#404 写面：三条容器写路径都必须更新 image（复用写实际
   const reuseWithActual = src.includes('existing.data?.Config?.Image');
   assert.ok(reuseWithActual, '复用路径必须写**容器实际**镜像（写期望值在 adopt 场景里可能是假话）');
 
-  // ② onboardFde 重建路径：token 轮换那条 UPDATE 必须同时带 image（它紧接着就是 create(config.fdeImage)）。
-  const rotate = blocks.filter((b) => b.includes('UPDATE containers SET runner_token_hash') && b.includes('token_generation'));
-  assert.ok(rotate.length >= 1);
-  assert.ok(rotate.some((b) => b.includes('image = COALESCE($3, image)')),
-    '重建路径的 token 轮换 UPDATE 必须同时更新 image：#404 的账实不一致就是从"这条只动 token"来的');
-  assert.ok(rotate.every((b) => b.includes('revoked_at = NULL')), '不得回退 #22 F1（复用时必须清吊销）');
+  // ② onboardFde 重建路径：那写 containers 行的 UPDATE 必须同时带 image（它紧接着就是 create(config.fdeImage)）。
+  // #1345：旧列已删 ⇒ 轮换不再写 runner_token_hash/token_generation；该 UPDATE 现只置 status/revoked_at/image/updated_at。
+  const rotate = blocks.filter((b) => b.includes("UPDATE containers SET status = 'creating'") && b.includes('image = COALESCE($2, image)'));
+  assert.ok(rotate.length >= 1, '重建路径写 containers 的 UPDATE 必须同时更新 image（#404 账实一致）');
+  assert.ok(rotate.every((b) => b.includes('revoked_at = NULL')), '不得回退 #22 F1（重建时必须清吊销）');
 
   // ③ reconcile adopt 分支：不能只在 created / started 时写，未创建的 adopt 也要跟实际对齐。
   const adopt = blocks.filter((b) => b.includes('UPDATE containers SET image = COALESCE($2, image)') && b.includes('user_id = $1'));

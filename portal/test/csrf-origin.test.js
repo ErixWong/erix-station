@@ -636,12 +636,13 @@ test('#234 用例⑦/⑧：/api/internal/* 与 /api/forward-auth 不受影响（
         this.audit.push({ actor_id: params[0], action: params[1], target: params[2], details: params[3] });
         return { rows: [] };
       }
-      if (sql.includes('FROM containers c')) {
+      if (sql.includes('FROM api_tokens t') && sql.includes('JOIN containers c')) {
+        // #1345：authenticateContainer 只认 api_tokens(kind='container')（旧列回落已随迁移 0079 删）。
         internalCalls.push(params[0]);
         return {
           rows: [{
             container_id: 'c1', user_id: 'u1', revoked_at: null, container_status: 'running',
-            fde_name: 'alice', container_name: 'erix_fde_alice', token_generation: 1,
+            fde_name: 'alice', container_name: 'erix_fde_alice',
             login: 'alice', display_name: 'Alice', email: 'a@a.test', user_status: 'active',
           }],
         };

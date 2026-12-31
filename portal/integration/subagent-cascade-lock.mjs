@@ -159,8 +159,8 @@ async function seed({ childStatus, lease, parentRun = null }) {
   // `run_queue.container_id` 有外键指向 `containers` ⇒ 夹具必须有这一行（`image`/`agent_version` 无默认值）。
   await db.query(
     `INSERT INTO containers (id, user_id, fde_name, container_name, image, agent_version,
-                             token_generation, status, created_at, updated_at)
-     VALUES ($1, $2, 'ci_fde', 'ci-1302', 'erix/agentd:ci', 'v-ci', 1, 'running', ${now}, ${now})`,
+                             status, created_at, updated_at)
+     VALUES ($1, $2, 'ci_fde', 'ci-1302', 'erix/agentd:ci', 'v-ci', 'running', ${now}, ${now})`,
     [CID, UID]);
   await db.query(
     `INSERT INTO chat_sessions (id, user_id, title, status, last_seq, created_at, updated_at,

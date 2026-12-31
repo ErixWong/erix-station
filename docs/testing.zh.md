@@ -636,7 +636,7 @@ SQL
 |---|---|---|---|
 | C1 没有 token | `curl -s -o /dev/null -w '%{http_code}' -X POST https://station.<base>/api/internal/claim` | `401`（`token_invalid`） | 401 |
 | C2 token 不对 | `-H 'Authorization: Bearer WRONG'` | `401`（`token_invalid`） | 401 |
-| C3 token 被吊销 | 用旧的 `token_generation` 那一代 | `401`（`token_revoked`） | 401 |
+| C3 token 被吊销 | 用已吊销 / 已被替换的 `api_tokens` 容器令牌 | `401`（`token_revoked`） | 401 |
 | C4 来源不在 `ipAllowList` | 从**非 FDE 精确子网**访问内部 API（例如宿主的外部网络 / 另一个 bridge，或同一 /16 但不同 /29 里的容器） | Traefik `403`（被 ipAllowList 拦，**到不了 portal**） | 403，且 `audit_log` 里什么都没落（portal 没收到它） |
 | C5 伪造/重复的 `X-Forwarded-For` 不影响来源判定 | 从白名单外 `-H 'X-Forwarded-For: 10.200.1.2'` 访问内部 API | 仍是 403（来源按 remote address 判，topology §5 通用约定） | 403（XFF 改变不了判定） |
 | C6 越界 run（token 对，但 run 不属于这个 FDE） | 拿 alice 的 token 写 bob 的 run | `403`（`run_ownership_mismatch`）或 `404`（不泄露存在性） | 403/404（portal §9.13） |

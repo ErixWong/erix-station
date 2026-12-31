@@ -153,8 +153,8 @@ test('#676-1 postMessage 越界 cwd ⇒ validation_failed、会话 cwd 不变、
       [userId, login],
     );
     await pool.query(
-      `INSERT INTO containers (id, user_id, runner_token_hash, image, agent_version, status, fde_name, container_name)
-       VALUES ($1,$2,$3,'img','0.32.0','running',$4,$5)`,
+      `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
+       VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
       [crypto.randomUUID(), userId, hashToken('tok-w676'), login, `fde-${login}`],
     );
     await pool.query(

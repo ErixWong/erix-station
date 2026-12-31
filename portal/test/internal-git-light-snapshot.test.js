@@ -406,9 +406,11 @@ test('authenticateContainer：无效 token / 缺头 / 已吊销 ⇒ 401（本端
   const revoked = new FakeInternalPool({
     users: [{ id: 'u1', login: 'alice', status: 'active' }],
     containers: [{
-      id: 'c1', user_id: 'u1', runner_token_hash: hashToken(token), status: 'running',
+      id: 'c1', user_id: 'u1', status: 'running',
       revoked_at: new Date(), fde_name: 'alice', container_name: 'fde-alice',
     }],
+    // #1345：容器令牌真值 = api_tokens(kind='container')；容器 revoked_at 经 COALESCE 合并 ⇒ token_revoked。
+    apiTokens: [{ id: 'at-revoked', user_id: 'u1', container_id: 'c1', token_hash: hashToken(token), kind: 'container', revoked_at: null }],
   });
   await expectHttp(() => authenticateContainer(revoked, token), 401, 'token_revoked');
 });
@@ -525,9 +527,11 @@ test('路由面：已吊销的容器 token 被拒（复用 authenticateContainer
   const pool = withGitLightTable(new FakeInternalPool({
     users: [{ id: FDE, login: 'alice', display_name: 'Alice', status: 'active' }],
     containers: [{
-      id: 'c1', user_id: FDE, runner_token_hash: hashToken(token), status: 'running',
+      id: 'c1', user_id: FDE, status: 'running',
       revoked_at: new Date(), fde_name: 'alice', container_name: 'fde-alice',
     }],
+    // #1345：容器令牌真值 = api_tokens(kind='container')；容器 revoked_at 经 COALESCE 合并 ⇒ token_revoked。
+    apiTokens: [{ id: 'at-revoked', user_id: FDE, container_id: 'c1', token_hash: hashToken(token), kind: 'container', revoked_at: null }],
   }));
   const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-light-route-revoked-'));
   const config = { ...BASE_CONFIG, cookie: cookieSettings('dev-git-light-rv', 604800), staticDir };

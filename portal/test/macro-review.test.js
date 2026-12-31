@@ -47,8 +47,8 @@ async function seedScene(pool, scene, { until = null } = {}) {
      VALUES ($1,$2,$3,'git@x:y/z.git','~/projects/x',0)`,
     [scene.projectId, scene.userId, `p${scene.login}`]);
   await pool.query(
-    `INSERT INTO containers (id, user_id, runner_token_hash, image, agent_version, status, fde_name, container_name)
-     VALUES ($1,$2,$3,'img','0.32.0','running',$4,$5)`,
+    `INSERT INTO containers (id, user_id, image, agent_version, status, fde_name, container_name)
+     VALUES ($1,$2,'img','0.32.0','running',$4,$5)`,
     [scene.containerId, scene.userId, hashToken('tok-w4b'), scene.login, `fde-${scene.login}`]);
   await pool.query(
     `INSERT INTO chat_sessions (id, user_id, project_id, title, model, cwd, status, last_seq)

@@ -86,7 +86,7 @@ test('#953-D: reconcileOnce 建网络失败 → 写审计 fde.network_create_fai
   const pool = {
     async query(sql, params = []) {
       if (sql.includes('FROM users u') && sql.includes('JOIN fde_networks n')) {
-        return { rows: [{ user_id: 'u1', fde_name: 'alice', subnet: '10.200.94.0/29', gateway: '10.200.94.1', network_name: 'fde-alice', container_id: null, container_name: 'fde-alice', container_status: null, runner_token_hash: null }] };
+        return { rows: [{ user_id: 'u1', fde_name: 'alice', subnet: '10.200.94.0/29', gateway: '10.200.94.1', network_name: 'fde-alice', container_id: null, container_name: 'fde-alice', container_status: null, active_token_hash: null }] };
       }
       if (sql.includes('SELECT 1 FROM fde_networks WHERE fde_id')) {
         return { rows: [{ '?column?': 1 }] };

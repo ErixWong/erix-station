@@ -40,7 +40,9 @@ function seedWithChildren({
   }
   const pool = new FakeInternalPool({
     users: [{ id: userId, login: 'alice', status: 'active' }],
-    containers: [{ id: containerId, user_id: userId, runner_token_hash: hashToken(TOKEN), status: 'running', fde_name: 'alice', container_name: 'fde-alice' }],
+    containers: [{ id: containerId, user_id: userId, status: 'running', fde_name: 'alice', container_name: 'fde-alice' }],
+    // #1345：容器令牌真值 = api_tokens(kind='container')。
+    apiTokens: [{ id: 'at-snap', user_id: userId, container_id: containerId, token_hash: hashToken(TOKEN), kind: 'container', revoked_at: null }],
     projects: [{ id: 'p1', name: 'proj1', root_path: '~/projects/proj1' }],
     sessions,
     runs,

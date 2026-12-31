@@ -1293,7 +1293,7 @@ station-portal user enable  --login <login>
 
 ### 2.13 API 令牌（#736：脚本 / agent 不再走登录、不再寄邮件）
 
-> **当前状态（#1324 切片 0a #1339 + 0b #1340 之后）**：三个管理台端点（签发/列表/吊销）**已启用**（`TOKEN_ROUTES_ENABLED=true`，`portal/src/http.js`）；`api_tokens` 表已与容器 per-container token 统一（`kind` = `container` | `agent_api`、`container_id`、`name` 可空）；Bearer 认证缝按 `kind` 路由 + 路由白名单（见下文「凭据统一」）。容器通道（`/api/internal/*`）仍走 `authenticateContainer`（现在读 `api_tokens`，带旧列 `containers.runner_token_hash` 回落，直到 contract 迁移）。
+> **当前状态（#1324 切片 0a #1339 + 0b #1340 之后）**：三个管理台端点（签发/列表/吊销）**已启用**（`TOKEN_ROUTES_ENABLED=true`，`portal/src/http.js`）；`api_tokens` 表已与容器 per-container token 统一（`kind` = `container` | `agent_api`、`container_id`、`name` 可空）；Bearer 认证缝按 `kind` 路由 + 路由白名单（见下文「凭据统一」）。容器通道（`/api/internal/*`）走 `authenticateContainer`，**只**读 `api_tokens`（kind=`container`）；旧列 `containers.runner_token_hash` 回落已由 contract 迁移（0079）移除。
 
 长期 runner、脚本、agent 要调 portal API，以前只能「登录换会话 cookie」；开了邮箱
 验证码的账号每次口令步都寄一封真邮件且永远拿不到会话。`api_tokens` 表早已存在（DDL
@@ -1325,7 +1325,7 @@ station-portal user enable  --login <login>
 - CSRF/Origin 闸不改逻辑：Bearer 请求不带 cookie ⇒ 不构成 CSRF 面（无 Origin 的 curl 照旧放行）。
 
 **凭据统一（issue #1324；切片 0a #1339 + 0b #1340 —— 已实现）** —— #1324 上已拍板的结论：
-- `api_tokens` 有 **`kind`**，CHECK 写死 `('container', 'agent_api')`（以后要 `user` 再加加法 CHECK 迁移）与 **`container_id`**（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）。迁移 `0074-api-tokens-kind.sql`；旧列 `containers.runner_token_hash` / `token_generation` / `rotated_at` 仍双写双认，留给后续 contract 迁移删。
+- `api_tokens` 有 **`kind`**，CHECK 写死 `('container', 'agent_api')`（以后要 `user` 再加加法 CHECK 迁移）与 **`container_id`**（`kind='container'` ⇒ NOT NULL，`REFERENCES containers(id)` 默认 `NO ACTION`；`agent_api` ⇒ NULL）。迁移 `0074-api-tokens-kind.sql`；contract 迁移 `0079` 已把旧列 `containers.runner_token_hash` / `token_generation` / `rotated_at` **删除**——`api_tokens` 是容器凭据的唯一真值（不再有双写双认回落）。
 - **`name`**：`api_tokens.name` **可空**；容器令牌**没有名字**（`NULL`）——管理台列表靠容器 + `created_at`/`last_used_at`/`revoked_at` 识别。`UNIQUE(user_id, name)` 换成**只约束 `kind='agent_api'` 的部分唯一索引**（重名 ⇒ `409 token_name_taken`，吊销不释放标签）。
 - **`scopes`** 原样保留、v1 继续不用（不删；作用域机制是下面的路由白名单）。
 - **不过期**：容器令牌靠容器生命周期/轮换/吊销；`agent_api` 令牌 v1 不加 `expires_at`。
@@ -5697,7 +5697,7 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 三条要点：
 
 - **经 Traefik 暴露给容器（H-B D-5，issue #5）**：本节端点经 `https://station.<base>/api/internal/*` 可达——容器内把 `station.<base>` 解析到本 FDE 的 bridge 网关 IP（`--add-host`），Traefik(host:443) 以 `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条 `/29` 或 `/28`，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`（topology.md §4-L3/§5）。portal 对 `/api/internal` 前缀不做 forwardAuth（鉴权靠 per-container token，审计由端点自身写 `audit_log` 关键动作）。调用方只有 FDE 容器内的 `station-agentd`（runner §4.1）。
-- **认证**：每个请求 `Authorization: Bearer <per-container token>`。完整生命周期（schema.sql `containers` / model.md §1.4）：portal 在建容器或轮换时**生成原文**，原文**仅用于注入容器 env `ERIX_STATION_TOKEN`**、**仅 agentd 持有**（fork worker 时从 env 剔除，runner §3）；DB **只存哈希**（`runner_token_hash`）+ 代次（`token_generation`），并记录吊销/轮换时刻（`revoked_at` / `rotated_at`）——portal **永不从 DB 取回原文**。轮换（新代次 `token_generation + 1`）或吊销（`revoked_at` 置位 / `state` 停用）后，旧 token 立即失效（校验时按代次比对哈希，失配 → `401 token_revoked`）。portal 由 token 解出 `container_id` / `user_id`，后续所有 `:id` 资源校验归属该容器——**token 只能操作本 FDE 的资源，越权一律 404/403**（与 §1.2 同口径：不泄露存在性）。
+- **认证**：每个请求 `Authorization: Bearer <per-container token>`。完整生命周期（model.md §1.4 / `api_tokens`）：portal 在建容器或轮换时**生成原文**，原文**仅用于注入容器 env `ERIX_STATION_TOKEN`**、**仅 agentd 持有**（fork worker 时从 env 剔除，runner §3）；DB **只存哈希**于 `api_tokens`（`kind='container'`、`container_id`、`token_hash`），吊销由 `api_tokens.revoked_at` / `containers.revoked_at` 记录——portal **永不从 DB 取回原文**。旧列 `containers.runner_token_hash` / `token_generation` / `rotated_at` 已由迁移 `0079` 删除（issue #1345）。轮换（吊销旧 `api_tokens` 行 + 插新行）或吊销（`revoked_at` 置位 / 容器移除 / 用户停用）后，旧 token 立即失效（→ `401 token_revoked`）。portal 由 token 解出 `container_id` / `user_id`，后续所有 `:id` 资源校验归属该容器——**token 只能操作本 FDE 的资源，越权一律 404/403**（与 §1.2 同口径：不泄露存在性）。
 - **背景**：容器**不直连 DB**——所有平台状态写入（事件 / transcript / checkpoint / 用量 / 审批 / 状态收敛）都经本节端点由 portal 落库，Postgres 的业务写方只有 portal（决策者 2026-09，issue #3 评论，D1'/D2'）。本设计取代原「容器写 DB + portal 推容器 :3000」方案（runner §11.2：容器零监听、零入站）。
 
 **与公开端点章节的关系**：§0.1 清单的公开端点面向**浏览器 + session cookie**（§2.5）；本节 internal 端点面向**容器 + per-container token**——两套认证不互通，session cookie 不能调 internal 端点，per-container token 也不能调公开端点。

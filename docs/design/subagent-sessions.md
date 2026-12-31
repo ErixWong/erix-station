@@ -466,7 +466,7 @@ inside the open states, but it does **not** hand over that order — with `GROUP
 skips parents
 whose container cannot take a run **right now**: under `LIMIT 20` with no order, parents that cannot be
 delivered to occupy the whole candidate set every round and starve everyone else. The container test is
-deliberately the *delivery gate's own* (`status = 'running' AND runner_token_hash IS NOT NULL`), not the
+deliberately the *delivery gate's own* (`status = 'running' AND EXISTS` a live `api_tokens` container token — `kind='container'`, `revoked_at IS NULL`), not the
 queue's looser user-facing one (`status <> 'removed' AND revoked_at IS NULL`): a container that is still
 starting will pick up the user's own message later, but for a notification it means "this candidate cannot be
 delivered this round", so it must not spend a `LIMIT` slot. Both places interpolate one shared predicate
