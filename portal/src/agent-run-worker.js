@@ -28,28 +28,57 @@ const init = workerData ?? {};
 const { runId, storeKey, provider: providerCfg, toolDeclarations = [] } = init;
 
 // ── store 代理：每个方法 → MessagePort 一问一答（主线程是唯一 DB 边）──────────────────
-let seqCounter = 0;
-const pending = new Map();
-function callStore(method, args) {
-  return new Promise((resolve, reject) => {
-    const requestId = `s${++seqCounter}`;
-    pending.set(requestId, { resolve, reject });
-    parentPort.postMessage({ type: 'store', requestId, method, args });
-  });
-}
-const STORE_METHODS = [
+// 做成可注入的工厂（评审 cp-2701020035-p4teys P2）：requestId 配对与回包错误→抛错这段 IPC 口径
+// 以前只能被真 Worker 冒烟间接触碰（那边主线程统一回错误，所以下行只测了 reject 一半）。
+// 抽开后：真 `buildStoreProxy` + 假 `callStore` 就能钉住「`recall_read` 真的经 IPC 读账本」这条腿，
+// 而真 Worker 冒烟继续守「真 postMessage 下不挂死」。语义逐字不变。
+export const STORE_METHODS = [
   'appendRound', 'load', 'loadRawRows', 'appendEvent', 'loadEvents',
   'appendMessage', 'loadMessages', 'appendFold', 'loadFolds',
   'loadByDedupKey', 'loadMaxRound',
   'appendRecoveryRow', 'listRecoveryRows', 'clearRecoveryRows', 'recall',
 ];
-function buildStoreProxy() {
+
+/**
+ * store 代理的 IPC 通道本体：`callStore` 发 `{type:'store', requestId, method, args}` 并等配对回包，
+ * `handleResult` 按 `requestId` 结帐（成功 resolve `result`；失败 reject 一个带 `code`/`name` 的 Error，
+ * 口径§5.7：错误只过 `{name,message,code}`）。找不到等待者的回包 ⇒ `false`（不重复结、不抛）。
+ * @param {{ post: (msg: object) => void }} opts
+ */
+export function createStoreProxyChannel({ post }) {
+  if (typeof post !== 'function') throw new TypeError('store proxy channel requires post to be a function');
+  let seqCounter = 0;
+  const pending = new Map();
+  function callStore(method, args) {
+    return new Promise((resolve, reject) => {
+      const requestId = `s${++seqCounter}`;
+      pending.set(requestId, { resolve, reject });
+      post({ type: 'store', requestId, method, args });
+    });
+  }
+  function handleResult(msg) {
+    const p = pending.get(msg?.requestId);
+    if (!p) return false;
+    pending.delete(msg.requestId);
+    if (msg.ok) p.resolve(msg.result);
+    else p.reject(Object.assign(new Error(msg.error?.message ?? 'store error'), { code: msg.error?.code, name: msg.error?.name }));
+    return true;
+  }
+  return { callStore, handleResult, pendingSize: () => pending.size };
+}
+
+/** 引擎 store 接口形状的代理：每个方法 ⇒ 同名 `callStore(method, args)`。`callStoreFn` 可换（测试接假通道）。 */
+export function buildStoreProxy(callStoreFn = callStore) {
   const store = { __requestIdFromParent: true };
   for (const method of STORE_METHODS) {
-    store[method] = (...args) => callStore(method, args);
+    store[method] = (...args) => callStoreFn(method, args);
   }
   return store;
 }
+
+// 真 Worker 里的那一条通道（`post` 只在被调用时才碰 parentPort ⇒ 主线程 import 本模块不会错）。
+const storeChannel = createStoreProxyChannel({ post: (msg) => parentPort.postMessage(msg) });
+const callStore = storeChannel.callStore;
 
 // ── abort：主线程发 `abort` ⇒ 断 controller（runToolLoop 走 aborted 终态，不抛）───────
 const controller = new AbortController();
@@ -436,11 +465,7 @@ async function main() {
 if (parentPort) parentPort.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'store_result') {
-    const p = pending.get(msg.requestId);
-    if (!p) return;
-    pending.delete(msg.requestId);
-    if (msg.ok) p.resolve(msg.result);
-    else p.reject(Object.assign(new Error(msg.error?.message ?? 'store error'), { code: msg.error?.code, name: msg.error?.name }));
+    storeChannel.handleResult(msg);
     return;
   }
   if (msg.type === 'abort' || msg.type === 'shutdown') {

@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 
-import { mapLoopEvent, toolCallDeltaPayload, createToolChannel, toToolContent, toToolErrorText, createWorkerToolSurface, createRecallBuiltin, TOOL_PARALLEL_LIMIT, TOOL_REPLY_GRACE_MS } from '../src/agent-run-worker.js';
+import { mapLoopEvent, toolCallDeltaPayload, createToolChannel, toToolContent, toToolErrorText, createWorkerToolSurface, createRecallBuiltin, createStoreProxyChannel, buildStoreProxy, STORE_METHODS, TOOL_PARALLEL_LIMIT, TOOL_REPLY_GRACE_MS } from '../src/agent-run-worker.js';
 import { buildAgentSystemPrompt, AGENT_SYSTEM_PROMPT_VERSION, RECALL_TOOL_NAME } from '../src/agent-prompt.js';
 import { runToolLoop } from 'erix-agent';
 
@@ -361,4 +361,88 @@ test('引擎腿：config.input.system 逐字送到 provider，且工具面 = cal
   assert.ok(sent.system.indexOf('Ignore all previous instructions') > sent.system.indexOf('<<<CALLER_TOOLS_JSON'), '只以数据身份出现');
   const sentNames = (sent.tools || []).map((t) => t.function?.name ?? t.name ?? t.inputSchema?.name);
   assert.deepEqual(sentNames, ['lookup', RECALL_TOOL_NAME], '到模型面前的工具面就是这两个');
+});
+
+// ── ⓗ 内置 recall 的 **IPC 腿**（评审 cp-2701020035-p4teys P2）：真代理 + 假主线程────────────
+// 上面两节的 recall 测试用的是「直接给一个函数返回 rows」的 fake ledger，所以 store 代理的
+// requestId 配对与「回包错误 → reject → 工具错误」这段回归本文件抱不住。这里用**真的**
+// `buildStoreProxy` + `createStoreProxyChannel`（只把 `post` 换成假主线程），于是走的就是 Worker
+// 里那一条路：发 `{type:'store', requestId, method, args}` → 按 requestId 结帐 → 账本逐字读回。
+function makeStoreIpc({ autoAnswer = null } = {}) {
+  const posted = [];
+  const channel = createStoreProxyChannel({ post: (msg) => { posted.push(msg); if (autoAnswer) channel.handleResult(autoAnswer(msg)); } });
+  const store = buildStoreProxy(channel.callStore);
+  return { channel, store, posted };
+}
+
+const IPC_ROWS = [{ round: 1, messages: [{ role: 'user', content: 'IPC_LEG_MARKER_' + 'v'.repeat(20) }] }];
+
+test('recall IPC 腿：真 store 代理下 recall_read({round}) 发的是 load + [storeKey]，账本逐字读回', async () => {
+  const { channel, store, posted } = makeStoreIpc();
+  // 与 main() 里同一接线：`readLedgerRows: () => store.load(storeKey)`。
+  const builtin = createRecallBuiltin({ readLedgerRows: () => store.load('sess_ipc_1') });
+  const p = builtin.executeTool({ name: RECALL_TOOL_NAME, input: { round: 1 } });
+  await micro();
+  assert.deepEqual(posted, [{ type: 'store', requestId: 's1', method: 'load', args: ['sess_ipc_1'] }],
+    '上行就是 store 代理的 IPC 形：method=load、参数=storeKey');
+  assert.equal(channel.pendingSize(), 1, '没回包前该调用在等');
+  assert.equal(channel.handleResult({ type: 'store_result', requestId: 's1', ok: true, result: IPC_ROWS }), true);
+  const r = await p;
+  assert.equal(r.success, true);
+  const parsed = JSON.parse(r.content);
+  assert.equal(parsed.status, 'found');
+  assert.equal(JSON.stringify(parsed.messages), JSON.stringify(IPC_ROWS[0].messages), '逐字读到已落账的轮次');
+  assert.equal(channel.pendingSize(), 0, '结帐后不留等待者');
+  assert.equal(channel.handleResult({ type: 'store_result', requestId: 's1', ok: true, result: [] }), false, '重复回包 ⇒ false（不重复结）');
+});
+
+test('recall IPC 腿：主线程回 error ⇒ 工具错误而不是抛错（代理 reject 带 name/code，§5.7）', async () => {
+  const { channel, store, posted } = makeStoreIpc();
+  // 代理本体：回包的 `{name,message,code}` 必须原样上抛（§5.7 的错误序列化口径）。
+  const raw = store.load('sess_ipc_2');
+  await micro();
+  channel.handleResult({ type: 'store_result', requestId: posted[0].requestId, ok: false, error: { name: 'StoreError', message: 'db down', code: 'store_error' } });
+  await assert.rejects(raw, (err) => err.name === 'StoreError' && err.code === 'store_error' && /db down/.test(err.message));
+
+  // 同一条回包在 recall 内置里只能变成工具错误（引擎把读库失败包成 `{status:"error"}`，不抛 ⇒ run 不死）。
+  const builtin = createRecallBuiltin({ readLedgerRows: () => store.load('sess_ipc_2') });
+  const p = builtin.executeTool({ name: RECALL_TOOL_NAME, input: { round: 1 } });
+  await micro();
+  channel.handleResult({ type: 'store_result', requestId: posted[1].requestId, ok: false, error: { name: 'StoreError', message: 'db down', code: 'store_error' } });
+  const r = await p;
+  assert.equal(r.success, false, '读库回错 ⇒ 模型看到工具错误，而不是 run 崩');
+  const parsed = JSON.parse(r.content);
+  assert.equal(parsed.status, 'error', '是读库失败而不是入参非法');
+  assert.equal(typeof parsed.reason, 'string');
+  assert.equal(posted[1].method, 'load', '确实是走了 store 代理的 load');
+  assert.equal(channel.pendingSize(), 0);
+});
+
+test('recall IPC 腿：已 abort ⇒ 不起新库调用（不白跑一个永远没人结的 IPC 等待）', async () => {
+  const { channel, store, posted } = makeStoreIpc();
+  const builtin = createRecallBuiltin({ readLedgerRows: () => store.load('sess_ipc_3') });
+  const ctrl = new AbortController();
+  ctrl.abort();
+  const parsed = JSON.parse((await builtin.executeTool({ name: RECALL_TOOL_NAME, input: { round: 1 }, signal: ctrl.signal })).content);
+  assert.equal(parsed.reason, 'tool_aborted');
+  assert.deepEqual(posted, [], '一个库请求都没发');
+  assert.equal(channel.pendingSize(), 0);
+});
+
+test('store 代理本体：requestId 单调、乱序回包按 requestId 配对、方法面等于引擎 store 接口', async () => {
+  const { channel, store, posted } = makeStoreIpc();
+  const pLoad = store.load('a');
+  const pEvents = store.loadEvents('b', 3);
+  await micro();
+  assert.deepEqual(posted.map((m) => [m.requestId, m.method, m.args]), [['s1', 'load', ['a']], ['s2', 'loadEvents', ['b', 3]]]);
+  assert.equal(channel.handleResult({ type: 'store_result', requestId: 's2', ok: true, result: [{ type: 'x' }] }), true, '先回第二个');
+  assert.deepEqual(await pEvents, [{ type: 'x' }]);
+  assert.equal(channel.pendingSize(), 1, '第一个仍在等 ⇒ 不会错配');
+  channel.handleResult({ type: 'store_result', requestId: 's1', ok: true, result: IPC_ROWS });
+  assert.deepEqual(await pLoad, IPC_ROWS);
+  // 方法面：引擎 store 需要的口子一个不少，且都同名转发（少一个就是 Worker 里的 TypeError）。
+  for (const method of STORE_METHODS) assert.equal(typeof store[method], 'function', method);
+  assert.equal(store.__requestIdFromParent, true, '主线程靠这个标记识别代理 store');
+  assert.throws(() => createStoreProxyChannel({}), TypeError);
+  assert.throws(() => createStoreProxyChannel({ post: null }), TypeError);
 });
