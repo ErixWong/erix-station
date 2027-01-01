@@ -144,8 +144,13 @@ class FakeAgentPool {
       // 无既有同 dedup_key 行⇒插入成功（返一行=无冲突）；ON CONFLICT DO NOTHING 未命中不报错。
       return { rows: [{ id: `tr-${this.sqlLog.length}` }], rowCount: 1 };
     }
-    // 预写用户轮后的读回（transcript_messages / transcript_rounds 空⇒无既有行）。
-    if (sql.includes('FROM transcript_messages')) return { rows: [] };
+    // 预写用户轮后的读回（按 ext_id）与已物化 host-input 的整会话读（selectMessageRows）都走真通道腿：
+    // 空表⇒两读都空（与旧逐字不变）；有 seed⇒selectMessageRows 能看到物化行（#261231-09 评审 P1）。
+    if (sql.includes('FROM transcript_messages')) {
+      const chan = this._channel.handle(sql, params);
+      if (chan) return chan;
+      return { rows: [] };
+    }
     if (sql.includes('FROM transcript_rounds')) {
       return { rows: [...this.transcriptRows] };
     }
@@ -483,6 +488,22 @@ test('GET .../messages：run 未执行前（正文只在 input-pending 事件）
   const user = out.body.messages.find((m) => m.role === 'user');
   assert.ok(user, '有 user 消息');
   assert.match(user.content, /查一下上月订单/, 'run 未执行前正文来自 pending 事件（不丢）');
+});
+
+test('GET .../messages：已物化 host-input（messages 通道行 + 空 rounds）仍显示用户正文（#261231-09 评审 P1）', async () => {
+  const pool = new FakeAgentPool({ sessions: [agentSessionRow({ last_seq: 1 })] });
+  pool.messages = [{ id: 'u1', session_id: SESSION_ID, run_id: null, seq: 1, role: 'user', content: null, synthetic: false, attachments: [], cancelled_at: null, created_at: at(1) }];
+  // 引擎已物化：正文在 transcript_messages 通道行（ext_id=u1、role=user、meta.source=host-input），transcript_rounds 空。
+  pool._channel.tables.messages.push({
+    transcript_key: SESSION_ID, ext_id: 'u1', role: 'user', origin: 'host', round: 1, seq: 0,
+    message: { role: 'user', meta: { source: 'host-input', extId: 'u1' }, content: text('已物化的订单查询') },
+    ts: at(1), append_seq: 1, extra: {},
+  });
+  const out = await routeAgentApi({ method: 'GET', pathname: `/api/agent/sessions/${SESSION_ID}/messages`, query: q(), headers: {}, body: null, pool, session: session(), ctx: {} });
+  assert.equal(out.status, 200);
+  const user = out.body.messages.find((m) => m.role === 'user');
+  assert.ok(user, '有 user 消息');
+  assert.match(user.content, /已物化的订单查询/, '物化后正文不丢（从 messages 通道投影）');
 });
 
 test('GET .../messages：after_seq 游标只回更新的消息/工具调用', async () => {

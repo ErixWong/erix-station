@@ -16,7 +16,8 @@
 // 例外：`synthetic = true` 的锚点行（judge/wrapup 等宿主注入）在 transcript 里没有对应轮次，
 // 其**正文本就应写在 `messages.content`**（故 SQL 用 `CASE WHEN synthetic THEN content END`），不参与兜底语义。
 import { projectTranscriptForDisplay } from './display-projection.js';
-import { projectSessionMessages, recordForProjection, userTurnTexts } from './session-view.js';
+import { projectSessionMessages, recordForProjection, userTurnTexts, collectTranscriptFacts } from './session-view.js';
+import { collectPendingInputRows } from './pending-input-display.js';
 
 /** 锚点列集：展示元数据取自 `messages`，正文取自投影；`legacy_content` 只服务于 legacy 兜底
  * （P3 PR②b B2 后新行恒为空串，故只对迁移 0015 之前的老行有意义）。 */
@@ -50,10 +51,20 @@ export async function loadTextContext(executor, { sessionId } = {}) {
     executor.query(USER_ANCHOR_SQL, [sessionId]),
     executor.query(TRANSCRIPT_SQL, [sessionId]),
   ]);
+  const transcriptRows = transcript.rows ?? [];
+  // issue #261231-09（方案 C）：与展示面同口径——把未物化 pending / 已物化 host-input 造回伪行并入
+  // 投影输入（否则标题/coach 上下文在 pending 或已物化窗口取不到用户正文）。
+  // `transcriptRows`（原始）不变 ⇒ facts 不污染；`displayTranscriptRows` 只供投影。零待办/读不动 ⇒ 逐字不变。
+  let displayTranscriptRows = transcriptRows;
+  try {
+    const extra = await collectPendingInputRows(executor, { sessionId, transcriptRows });
+    if (Array.isArray(extra) && extra.length > 0) displayTranscriptRows = [...transcriptRows, ...extra];
+  } catch { /* 读不动 ⇒ 退回原始行 */ }
   return {
     sessionId,
     userAnchors: userAnchors.rows ?? [],
-    transcriptRows: transcript.rows ?? [],
+    transcriptRows,
+    displayTranscriptRows,
   };
 }
 
@@ -76,7 +87,9 @@ async function projectAnchors(executor, { sessionId, context, anchorSql, params 
     sessionId: ctx.sessionId,
     anchors,
     userAnchors: ctx.userAnchors,
-    transcriptRows: ctx.transcriptRows,
+    // #261231-09：投影用展示行（含 pending/已物化伪行）；facts 只用原始行（伪行不污染折叠/压缩事实）。
+    transcriptRows: ctx.displayTranscriptRows ?? ctx.transcriptRows,
+    facts: collectTranscriptFacts(ctx.transcriptRows),
   });
   // projectSessionMessages 按 anchors 原序输出 → 逐位对应。
   return projected.map((row, index) => ({ row, anchor: anchors[index] }));

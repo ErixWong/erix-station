@@ -499,7 +499,9 @@ async function getAgentHistory(pool, { userId, subjectId, sessionId, afterSeq, l
   // issue #261231-09（方案 C）：预写走 pending 后，用户刚发、run 未执行时正文只在 events 通道的
   // `input-pending` 行。与 `sessions.js#getSession` 同口径：造伪行**只喂展示投影**（`facts` 已用原始行算好，
   // 伪行不污染折叠/压缩事实）。零待办/读不动 ⇒ 空 ⇒ 逐字不变。引擎物化后真行已在轮行/messages ⇒ 不重复。
-  const pendingRows = anchorRows.length > 0 ? await collectPendingInputRows(pool, { sessionId }).catch(() => []) : [];
+  const pendingRows = anchorRows.length > 0
+    ? await collectPendingInputRows(pool, { sessionId, transcriptRows }).catch(() => [])
+    : [];
   const projection = projectSessionMessages({
     sessionId,
     anchors: anchorRows,

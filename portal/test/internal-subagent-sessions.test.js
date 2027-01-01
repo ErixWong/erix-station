@@ -209,8 +209,10 @@ class Pool {
           // #261231-09（方案 C）：无 `:input:` 轮行时，从 events 通道的 pending 行取 messageId（与真 SQL 同口径）。
           let taskMessageId = input ? String(input.dedup_key).split(':input:')[1] : null;
           if (taskMessageId == null) {
-            const ev = this._channel.tables.events.find((e) => e.transcript_key === String(params[0])
-              && e.kind === 'input-pending');
+            // 忠实建模修好的 SQL（#261231-09 评审 cp-2701011020）：`ORDER BY e.append_seq ASC LIMIT 1` = 取最早 pending。
+            const ev = this._channel.tables.events
+              .filter((e) => e.transcript_key === String(params[0]) && e.kind === 'input-pending')
+              .sort((a, b) => (a.append_seq ?? 0) - (b.append_seq ?? 0))[0];
             if (ev) taskMessageId = String(ev.event_key).replace(/^input-pending:/, '');
           }
           return {
@@ -1429,4 +1431,27 @@ test('#1303 T10 background 非布尔 ⇒ 400 validation_failed(field=background)
     assert.equal(pool.insertedRuns.length, 0, `${JSON.stringify(bad)} 必须在任何写入之前被拒`);
     assert.equal(pool.sessionsWritten ?? 0, 0);
   }
+});
+
+// #261231-09 评审 cp-2701011020 item4：子会话被多次续发（多条 pending）时，task_message_id
+test('多条 input-pending 事件 ⇒ task_message_id 取 append_seq 最早那条（首次 task，非最新）', async () => {
+  const pool = basePool();
+  await callTask(pool); // 建子：写 1 条 pending（首次 task），并落子 run + 队列行
+  const origPend = pool._channel.tables.events.find((e) => e.kind === 'input-pending');
+  assert.ok(origPend, '前提：callTask 已落一条 pending');
+  const earliestExt = 'earliest-task-000';
+  // 注入一条 append_seq 更小、但**数组顺序排在最后**的 pending（模拟真正的首次 task）。
+  // 若实现取最新（DESC）或取数组首（未排序）⇒ 都会选 origPend 的 extId；只有按 append_seq ASC 才选到它。
+  pool._channel.tables.events.push({
+    transcript_key: CHILD_UUID, event_key: `input-pending:${earliestExt}`, kind: 'input-pending', round: null,
+    payload: { extId: earliestExt, message: { role: 'user', meta: { source: 'host-input', extId: earliestExt }, content: [{ type: 'text', text: '首次任务' }] } },
+    ts: '2020-01-01T00:00:00.000Z', append_seq: 0, extra: {},
+  });
+  assert.equal(pool._channel.tables.events[pool._channel.tables.events.length - 1].event_key, `input-pending:${earliestExt}`,
+    '夹具前提：最早 pending 在数组末尾（区分“取数组首”与“取 append_seq 最早”）');
+  const existingSql = 'FROM runs r JOIN run_queue q ON q.run_id = r.id WHERE r.session_id = $1';
+  const out = await pool.query(existingSql, [CHILD_UUID]);
+  const row = out.rows?.[0];
+  assert.ok(row, 'existing 查询返回子 run 行');
+  assert.equal(row.task_message_id, earliestExt, '多条 pending ⇒ 取 append_seq 最早那条（首次 task）');
 });

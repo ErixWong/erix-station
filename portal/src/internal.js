@@ -3681,7 +3681,10 @@ export async function createSubagentSession(pool, {
                   (SELECT split_part(e.event_key, 'input-pending:', 2)
                      FROM transcript_events e
                     WHERE e.transcript_key = r.session_id::text AND e.kind = 'input-pending'
-                    ORDER BY e.append_seq DESC LIMIT 1)
+                    -- #261231-09 评审 cp-2701011020：取最早 pending（= 首次 task），与上面 legacy
+                    -- :input: 子查询的 ORDER BY t.round, t.append_seq LIMIT 1（最早）同口径；
+                    -- 子会话被多次续发（多条 pending）时不能错取到最新那句。
+                    ORDER BY e.append_seq ASC LIMIT 1)
                 ) AS task_message_id
            FROM runs r JOIN run_queue q ON q.run_id = r.id
           WHERE r.session_id = $1

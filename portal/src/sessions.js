@@ -703,7 +703,9 @@ export async function getSession(
   const facts = collectTranscriptFacts(transcript.rows);
   // issue #261231-09（方案 C）：未物化的 pending 输入造伪行，**只喂展示投影**（`facts` 已用原始行算好，
   // 伪行不污染折叠/压缩事实）。零待办/读不动 ⇒ 空 ⇒ 逐字不变。引擎刚物化后真行已在 messages/轮行 ⇒ 不重复。
-  const pendingRows = msgs.rows.length > 0 ? await collectPendingInputRows(pool, { sessionId }).catch(() => []) : [];
+  const pendingRows = msgs.rows.length > 0
+    ? await collectPendingInputRows(pool, { sessionId, transcriptRows: transcript.rows }).catch(() => [])
+    : [];
   const projection = projectSessionMessages({
     sessionId,
     anchors: msgs.rows,
