@@ -520,3 +520,101 @@ test('#1244-P10 复审建议 2（口径对齐）：PATCH awaiting_credential→d
     assert.ok(!fs.existsSync(path.join(root, 'bossold', 'projects_ro', TARGET)), '主管手里的拷贝已移除');
   } finally { cleanup(root); }
 });
+
+// ---------------------------------------------------------------------------
+// ⑦ PR #1396 复审建议 3：revokePair 的空值守卫与「逐条不互相拖累」
+// ---------------------------------------------------------------------------
+
+const BOB = 'd4000000-0000-4000-8000-000000000007'; // TARGET 的直属下级（bob）
+
+test('#1244-P10 复审建议 3：主管（被停用的目标）无 fde_name ⇒ revokePair 直接跳过（不再 400 冒泡、不产生半截撤销），同轮其余撤销照常', async () => {
+  const root = mkRoot(); // bossold（TARGET 的上级）此刻持有 TARGET 的拷贝
+  try {
+    const d = recordingDispatch();
+    // TARGET 是「没工位的主管」：fde_name NULL（未注册），fdeOf(TARGET)=null。
+    const FDE = { [TARGET]: null, [SUP_OLD]: 'bossold' };
+    const CURRENT = {
+      id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false,
+      file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true,
+      must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false,
+      role_id: 'role-fde', role_name: 'fde', is_admin: false, fde_name: null, status: 'active',
+      locale: 'zh-CN', supervisor_id: SUP_OLD,
+    };
+    const truth = { ownerStatus: 'active', supStatus: 'active' };
+    const audits = [];
+    const warnings = [];
+    const auth = statusAwareAuthHandler(truth, { application_id: APP, report_user_id: TARGET, owner_fde_name: 'x', supervisor_fde_name: 'bossold', kind: 'playground', updated_at: 'x' });
+    d.handler = (sql, params) => {
+      if (/FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(sql)) return { rows: [{ ...CURRENT }] };
+      if (/WITH updated AS/.test(sql) && /UPDATE users SET/.test(sql)) {
+        truth.ownerStatus = 'disabled'; truth.supStatus = 'disabled';
+        return { rows: [{ ...CURRENT, status: 'disabled', created_at: new Date(), last_activity_at: null, totp_enabled: false }] };
+      }
+      if (/INSERT INTO audit_log/.test(sql)) { audits.push({ actor: params[0], action: params[1], details: JSON.parse(params[3]) }); return { rows: [] }; }
+      if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: FDE[params[0]] ?? null }] };
+      if (/SELECT id FROM users WHERE supervisor_id = \$1/.test(sql)) return { rows: params[0] === TARGET ? [{ id: BOB }] : [] };
+      const hit = auth(sql);
+      if (hit) return hit;
+      if (/FROM runs r/.test(sql)) return { rows: [] };
+      return { rows: [] };
+    };
+    const pool = { query: d.run, async connect() { return { query: d.run, release() {} }; } };
+    await updateUser(pool, TARGET, { status: 'disabled' }, { actorId: 'admin-1', config: { userSpaceRoot: root }, log: { warn: (m) => warnings.push(String(m)) } });
+    // 上级的撤销照常走通（report_disabled）；以无工位主管为轴的 supervisor_disabled 整对跳过：
+    // 修复前 revoke ③ 对 fde_name=null 拼路径抛 validation_failed 400，从 reconcile 冒出来只会留
+    // 一条降级告警（本用例钉「无告警、无半截撤销查询」——旧形状在这里先查了 ①② 再炸 ③）。
+    assert.ok(audits.some((a) => a.action === 'projects_ro.revoke' && a.details.reason === 'report_disabled'), '上级手里的拷贝撤销照常');
+    assert.ok(!fs.existsSync(path.join(root, 'bossold', 'projects_ro', TARGET)));
+    const iCommit = idxOf(d.calls, /^COMMIT$/);
+    assert.ok(!d.calls.some((c, i) => i > iCommit && /FROM applications a/.test(c.sql) && c.params?.[0] === TARGET),
+      '无工位主管 ⇒ 这一对连撤销 ① 都不该发起（syncSupervisor 同形的早返回，而不是查了半截再抛）');
+    assert.deepEqual(warnings, [], `reconcile 不许有任何降级/告警：${JSON.stringify(warnings)}`);
+  } finally { cleanup(root); }
+});
+
+test('#1244-P10 复审建议 3：disabledNow 逐条 try/catch——第一条撤销（report_disabled）失败不拖死后续下级的 supervisor_disabled 撤销', async () => {
+  const root = mkRoot(); // bossold 持有 TARGET 的拷贝；再给 TARGET（作为主管）挂上 bob 的拷贝
+  fs.mkdirSync(path.join(root, 'alice', 'projects_ro', BOB, 'app_zzzzzzzzzzzzzzqr'), { recursive: true });
+  try {
+    const d = recordingDispatch();
+    const FDE = { [TARGET]: 'alice', [SUP_OLD]: 'bossold', [BOB]: 'bob' };
+    const CURRENT = {
+      id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false,
+      file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true,
+      must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false,
+      role_id: 'role-fde', role_name: 'fde', is_admin: false, fde_name: 'alice', status: 'active',
+      locale: 'zh-CN', supervisor_id: SUP_OLD,
+    };
+    const truth = { ownerStatus: 'disabled', supStatus: 'disabled' }; // COMMIT 即撤销（两侧视角都是 disabled=alice）
+    const audits = [];
+    const warnings = [];
+    const auth = statusAwareAuthHandler(truth, { application_id: APP, report_user_id: TARGET, owner_fde_name: 'alice', supervisor_fde_name: 'bossold', kind: 'playground', updated_at: 'x' });
+    d.handler = (sql, params) => {
+      if (/FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(sql)) return { rows: [{ ...CURRENT }] };
+      if (/WITH updated AS/.test(sql) && /UPDATE users SET/.test(sql)) {
+        return { rows: [{ ...CURRENT, status: 'disabled', created_at: new Date(), last_activity_at: null, totp_enabled: false }] };
+      }
+      if (/INSERT INTO audit_log/.test(sql)) { audits.push({ actor: params[0], action: params[1], details: JSON.parse(params[3]) }); return { rows: [] }; }
+      if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: FDE[params[0]] ?? null }] };
+      if (/SELECT id FROM users WHERE supervisor_id = \$1/.test(sql)) return { rows: params[0] === TARGET ? [{ id: BOB }] : [] };
+      const hit = auth(sql);
+      if (hit) return hit;
+      if (/FROM runs r/.test(sql)) {
+        if (params?.[0] === SUP_OLD) { const e = new Error('db down'); throw e; } // 第一条撤销死在 ②（模拟真盘/DB 抖）
+        return { rows: [] };
+      }
+      return { rows: [] };
+    };
+    const pool = { query: d.run, async connect() { return { query: d.run, release() {} }; } };
+    await updateUser(pool, TARGET, { status: 'disabled' }, { actorId: 'admin-1', config: { userSpaceRoot: root }, log: { warn: (m) => warnings.push(String(m)) } });
+    // ① 第一条失败 ⇒ 只留一条告警（旧形状在这里整段冒泡 ⇒ 后面的 for 全不执行 ⇒ ② 必红）。
+    assert.ok(warnings.some((w) => /revoke failed \(report_disabled/.test(w)), `第一条撤销失败要留痕：${JSON.stringify(warnings)}`);
+    // ② 后续下级照常收敛：bob 在停用主管（alice）手里的拷贝被移除，且撤销审计落账。
+    assert.ok(!fs.existsSync(path.join(root, 'alice', 'projects_ro', BOB)), '后续下级的拷贝必须移除（不被第一条的失败拖死）');
+    assert.ok(audits.some((a) => a.action === 'projects_ro.revoke' && a.details.reason === 'supervisor_disabled'), 'supervisor_disabled 审计必须落账');
+    // ③ 失败那条 fail-closed：② 没成 ⇒ 不碰拷贝（bossold 手里的 TARGET 拷贝原样留着），也不许把整轮
+    // 升格成 reconcile 级告警（逐条 catch 后 reconcile 自身不再抛）。
+    assert.ok(fs.existsSync(path.join(root, 'bossold', 'projects_ro', TARGET)), '② 失败的撤销不碰拷贝（fail-closed 序不回退）');
+    assert.ok(!warnings.some((w) => /reconcile after user update failed/.test(w)), '逐条 catch 后 reconcile 不再整段冒泡');
+  } finally { cleanup(root); }
+});

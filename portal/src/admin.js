@@ -364,7 +364,13 @@ async function reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log = cons
     await syncAuthorizedCopies({ pool, fs: fsx, userSpaceRoot, supervisorUserId: supervisorId, supervisorFdeName, state: projectsRoSyncStates.get(supervisorId) });
   };
   const revokePair = async (supervisorId, reportUserId, reason) => {
-    const supervisorFdeName = await fdeOf(supervisorId); // 无工位名时 revoke 内部删拷贝会跳过拼接域（fde 缺失 ⇒ 无目录可删）
+    const supervisorFdeName = await fdeOf(supervisorId);
+    // PR #1396 复审建议 3：**无工位名 ⇒ 直接返回**（与 syncSupervisor 同形）。旧注释说「无工位名时
+    // revoke 内部删拷贝会跳过拼接域」是错的：revoke ③ 的 projectsRoCopyPath 对非字符串 fde 名
+    // 当场抛 validation_failed 400（userSpaceDir 段名判据），冒到 reconcile 外只会留一条降级告警，
+    // 还把同轮后面每一条 revokePair 全带死（for 循环不再执行）。拷贝域根本不存在（挂载源也没有）
+    // ⇒ 无目录可删、无新 run 可拦（④/⑤ 复验对无工位主管本就 fail-closed），早返回才是真话。
+    if (!supervisorFdeName) return;
     // PR #1396 评审 S2：撤销台账的 actor 是**操作的管理员**（调用方透传），不再把旧主管本人记成撤销人。
     await revokeReadonlyAccess({ pool, fs: fsx, userSpaceRoot, supervisorUserId: supervisorId, supervisorFdeName, reportUserId, reason, actorId, audit: auditFn, log });
   };
@@ -383,8 +389,15 @@ async function reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log = cons
     if (supNew) await syncSupervisor(supNew);
   }
   if (disabledNow) {
-    if (supNew) await revokePair(supNew, targetUserId, 'report_disabled');
-    for (const reportId of await reportsOf(targetUserId)) await revokePair(targetUserId, reportId, 'supervisor_disabled');
+    // PR #1396 复审建议 3：停用收口是**多条独立撤销**（目标在下级手里的拷贝 + 下级在目标手里的拷贝），
+    // 逐条 try/catch 不互相拖累：一条失败（rm EIO / 假盘/真盘抖）只告警，后面的下级照常收敛——
+    // 拷贝面是幂等派生物，生命周期各点复验 fail-closed 兑底，一条残拷贝不是权限逃逸。
+    const safeRevokePair = async (supervisorId, reportUserId, reason) => {
+      try { await revokePair(supervisorId, reportUserId, reason); }
+      catch (err) { log.warn?.(`[admin] projects_ro revoke failed (${reason}: supervisor=${supervisorId} report=${reportUserId}): ${String(err?.message ?? err)}`); }
+    };
+    if (supNew) await safeRevokePair(supNew, targetUserId, 'report_disabled');
+    for (const reportId of await reportsOf(targetUserId)) await safeRevokePair(targetUserId, reportId, 'supervisor_disabled');
   } else if (enabledNow) {
     if (supNew) await syncSupervisor(supNew);
     if ((await reportsOf(targetUserId)).length > 0) await syncSupervisor(targetUserId);
