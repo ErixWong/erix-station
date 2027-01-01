@@ -20,7 +20,7 @@
 //     （`<dir>/<safeRunId(runId)>.jsonl`；`sub-<uuid>` 过 `safeRunId` 恒等）。
 import path from 'node:path';
 
-import { createDelegateTool } from 'erix-agent/tools';
+import { createDelegateTool, recordChildTerminal } from 'erix-agent/tools';
 
 /**
  * 子 run 的轮数上限哨兵（worker 子 profile 用；轮数不再设硬闸，唯一硬闸是 agentd 的 deadline）。
@@ -31,6 +31,22 @@ export const CHILD_ROUNDS_UNBOUNDED = 100_000;
 export const DEFAULT_CHILD_DEADLINE_MS = 240_000;
 /** 缺省每 FDE 子 run 并发上限（env `ERIX_DELEGATE_MAX`；租约目录每 FDE 共享 ⇒ 跨进程生效）。 */
 export const DEFAULT_MAX_CONCURRENT = 2;
+/**
+ * issue #1369 M1：**后台派发的同步受理屏障**超时（ms）。`execute` 对 `action==='run'` 拿到上游
+ * detached `ok:true` 后，**等该子首次派发 IPC 落定**最多这么久：
+ *   · 落定是**精确 detached ack** ⇒ 原样回 `ok:true`（后台语义不变）；
+ *   · 落定是**明确拒绝**（`SUBAGENT_RUN_RESPONSE ok:false`）⇒ 回模型可见 tool error（不再谎报已派发）；
+ *   · **超时** ⇒ 结果不确定 ⇒ `dispatch_unconfirmed`（不判死、不重派）。
+ * 导出供单测注入短值 / 钉值。
+ */
+export const DISPATCH_ACK_TIMEOUT_MS = 15_000;
+/**
+ * issue #1369 M2.1：**不确定**的派发 IPC 错误码——子**可能已经 spawn**，不能当确定失败：
+ * `ipc_timeout`（agentd 没在期限内回包）/ `aborted`（父被中止 / IPC 断）/ `ipc_closed`（通道关闭）。
+ * 其余 `ok:false` 的 code（`child_capacity_full` / `invalid_cwd` / `parent_gone` / `fork_failed` …）是
+ * **明确拒绝**（子确定没起）。屏障与 `runChild` 的 catch 都按这张表分流。
+ */
+export const UNCERTAIN_DISPATCH_CODES = Object.freeze(['ipc_timeout', 'aborted', 'ipc_closed']);
 /** 保活的最小间隔（保留导出：worker 侧的子保活节流仍引用这个口径）。 */
 export const LIVENESS_MIN_INTERVAL_MS = 15_000;
 
@@ -256,6 +272,8 @@ export function createStationDelegation(o = {}) {
     // 不传 ⇒ 回落上游 `tool.executeTool`（现有单测行为不变，向后兼容）。
     submitControlRequest,
     clock = () => Date.now(),
+    // issue #1369 M1：受理屏障超时，缺省用导出的常量；单测可注入短值验证超时/晚到 ack。
+    dispatchAckTimeoutMs = DISPATCH_ACK_TIMEOUT_MS,
   } = o;
 
   if (typeof parentRunId !== 'string' || parentRunId === '') {
@@ -292,22 +310,150 @@ export function createStationDelegation(o = {}) {
    */
   const detachedLive = new Set();
 
-  /** 透传给 `createDelegateTool` 的同步存活谓词（0.40.1）：后台子在本进程派发生过 ⇒ 活着。 */
-  const isRunAlive = ({ runId }) => detachedLive.has(runId);
+  /**
+   * issue #1369 M2.4：本进程**已确知死**的后台子 runId（明确拒绝清理后 / 收到终态通知后）。
+   * 与 `detachedLive` 互斥：集内的 id `isRunAlive` 答 `false`（可回收）。
+   */
+  const detachedKnownDead = new Set();
+
+  /**
+   * issue #1369 M2.4：**三态**同步存活谓词（0.40.1 `capacity.js` 的 `reclaimReason`）：
+   *   · 本进程刚派发且未终态（`detachedLive`）⇒ `true`（保留）；
+   *   · 本进程已确知死（`detachedKnownDead`：明确拒绝已清理 / 已报终态）⇒ `false`（可回收）；
+   *   · **其余一律 `undefined`**（本进程从未派过、也不在已知死集 ⇒ 多半是**别的父 run 的活子**，
+   *     它的租约在同一共享 `leaseDir` 里）。上游 `reclaimReason` 把 `isRunAlive` 的返回值 `=== false`
+   *     当 `run-dead`（优先于 pid），**非 false（含 `undefined` / 抛错）一律保留**（fail-safe）。
+   * 旧实现返回布尔 `detachedLive.has(...)`，对别的父的活子答 `false` ⇒ 被本地容量 sweep 误回收。
+   * 改成三态后「不确定」不回收 ⇒ 别的父的活租约不被误判死（M2.4 核心修复）。
+   */
+  const isRunAlive = ({ runId }) => {
+    if (detachedLive.has(runId)) return true;
+    if (detachedKnownDead.has(runId)) return false;
+    return undefined; // 未知（别的父的活子 / 本进程没派过）⇒ fail-safe 保留
+  };
 
   /**
    * issue #1303（评审 #1322）：收到 agentd 的 detached 子终态通知时，把该 runId 从存活集删。
    * worker 顶层 IPC 处理器收到 `SUBAGENT_CHILD_TERMINAL` 后调（经 worker.js 的 `detachedTerminalSink` 桥接）。
    * best-effort：删不删都不得影响终态（roster/租约已由 agentd 落盘）；只为了让 `isRunAlive` 不长期谎报“活”。
    */
-  const markChildTerminal = (runId) => { detachedLive.delete(runId); };
+  const markChildTerminal = (runId) => {
+    detachedLive.delete(runId);
+    if (typeof runId === 'string' && runId !== '') detachedKnownDead.add(runId);
+  };
 
   /**
    * issue #1303（评审 #1322 P1-3）：启动时播种一个仍在跑的 detached 子到存活集（父崩溃重排后新 worker 的
    * `detachedLive` 为空 ⇒ 首个 reconcile 会误判子 `interrupted`）。worker 顶层 IPC 处理器收到
    * `SUBAGENT_LIVE_CHILDREN`（经 `detachedSeedSink` 桥接）后逐个调。同步入集，确保首个 reconcile 前已在集。
    */
-  const markChildLive = (runId) => { if (typeof runId === 'string' && runId !== '') detachedLive.add(runId); };
+  const markChildLive = (runId) => {
+    if (typeof runId === 'string' && runId !== '') {
+      detachedLive.add(runId);
+      detachedKnownDead.delete(runId); // 重播种：从已知死集拉回（否则 crash-resume 后仍答 false）
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // issue #1369 M1/M2：后台派发的**同步受理屏障**。
+  //   · `runChild` 把原始派发 IPC 的**落定**按 childRunId 留存（不一 settle 就删），
+  //   · `execute` 拿到上游 detached `ok:true` 后 await 该落定，把明确拒绝 / 不确定转成模型可见结果。
+  // -------------------------------------------------------------------------
+  /** childRunId → { settled: Promise<{kind:'ok'|'err', value?, error?}>, createdAt }。 */
+  const dispatchOutcomes = new Map();
+
+  /**
+   * 留存一次原始派发 IPC 的落定。用一个**与 `runChild` 自己 `await` 不同的观察者**（
+   * `Promise.resolve(ipcPromise).then(ok, err)`）把结果归一成永不 reject 的 `{kind,value|error}`，
+   * 这样屏障拿到的是一个只会兑现的 promise（不会因无人 catch 而 unhandled）。要覆盖「IPC 先于
+   * `execute` 取值就已 settle」：无论 settle 早晚，观察者都是同步挂上、结果存进 `settled`。
+   */
+  function recordDispatchOutcome(childRunId, ipcPromise) {
+    if (typeof childRunId !== 'string' || childRunId === '') return;
+    // 防泄漏：录入前顺手掉掉超过 2×超时仍未被消费的陈旧项（正常路径屏障会立即消费）。
+    const now = clock();
+    for (const [id, ent] of dispatchOutcomes) {
+      if (now - ent.createdAt > dispatchAckTimeoutMs * 2) dispatchOutcomes.delete(id);
+    }
+    dispatchOutcomes.set(childRunId, {
+      createdAt: now,
+      settled: Promise.resolve(ipcPromise).then(
+        (value) => ({ kind: 'ok', value }),
+        (error) => ({ kind: 'err', error }),
+      ),
+    });
+  }
+
+  /** 限时等一个**永不 reject** 的 promise；超时 ⇒ resolve `{kind:'timeout'}`（不抛）。 */
+  function withAckTimeout(settledPromise, ms) {
+    return new Promise((resolve) => {
+      // 不 `unref`：屏障期间父 run 本就阻塞在本次工具调用上，定时器必须能到点触发把屏障推开；
+      // 落定一到就 `clearTimeout`，不泄漏。
+      const timer = setTimeout(() => resolve({ kind: 'timeout' }), ms);
+      settledPromise.then((v) => { clearTimeout(timer); resolve(v); }, () => { clearTimeout(timer); resolve({ kind: 'err', error: new Error('dispatch outcome observer rejected') }); });
+    });
+  }
+
+  /** 不确定结果的统一出口文案（对齐双语工具错误口径；不判死、不重派）。 */
+  const dispatchUnconfirmed = (runId) => ({
+    ok: false,
+    runId,
+    reason: 'dispatch_unconfirmed',
+    error: `派发结果未确认，请用 delegate status ${runId} 确认，不要直接重派同任务`,
+  });
+
+  /**
+   * 明确拒绝时的本地清理：用上游 `recordChildTerminal`（与 agentd 同口径）把本地名册标终态
+   * （`ok:false` ⇒ state `failed`）+ 释放租约；**best-effort**，失败只 warn、不掩盖 tool error。
+   * 不写 portal（ticket 之后失败 agentd 已有 `failChildRowBestEffort` 兑底）。
+   */
+  function cleanupRejectedDispatch(childRunId, message) {
+    try {
+      recordChildTerminal({
+        rosterDir, leaseDir, maxConcurrent, clock,
+        runId: childRunId,
+        outcome: { ok: false, error: message },
+      });
+    } catch (err) {
+      logger('warn', 'delegate reject roster cleanup failed (best-effort)', { childRunId, err: String(err?.message ?? err) });
+    } finally {
+      detachedLive.delete(childRunId);
+      if (childRunId) detachedKnownDead.add(childRunId);
+    }
+  }
+
+  /**
+   * 屏障主体：`execute` 拿到上游 detached `ok:true` 后调。只接受**精确 detached ack**；
+   * 明确拒绝⇒`{ok:false,runId,reason:<code>,error,retryable}`+清理；超时/不确定⇒`dispatch_unconfirmed`。
+   * 返回的 `runId` 保留，便于模型/日志定位。
+   */
+  async function awaitDispatchAck(runId, upstreamResult) {
+    const entry = dispatchOutcomes.get(runId);
+    // 没留存到落定（不应发生：任何 detached 派发都在 runChild 里录了）⇒ 当作不确定，不判死。
+    const settled = entry
+      ? await withAckTimeout(entry.settled, dispatchAckTimeoutMs)
+      : { kind: 'timeout' };
+    // 消费后删除（不泄露）；detachedLive / knownDead 按下面分支分别处置。
+    dispatchOutcomes.delete(runId);
+    if (settled.kind === 'timeout') return dispatchUnconfirmed(runId); // 超时：保留 detachedLive、不判死、不重派
+    if (settled.kind === 'ok') {
+      const v = settled.value;
+      const isDetachedAck = !!v && v.state === 'running' && v.background === true && v.detached === true && v.childRunId === runId;
+      // 精确 ack ⇒ 原样返回上游结果（后台语义不变）；非 ack 的兑现（不应发生在真 detached 链路）⇒ 保守当不确定。
+      return isDetachedAck ? upstreamResult : dispatchUnconfirmed(runId);
+    }
+    // kind === 'err'：agentd 明确回了 `SUBAGENT_RUN_RESPONSE ok:false`（或 IPC 错）。
+    const err = settled.error;
+    const code = err?.code ?? 'dispatch_failed';
+    if (UNCERTAIN_DISPATCH_CODES.includes(code)) {
+      // 不确定（ipc_timeout / aborted / ipc_closed）：保留 detachedLive（避免 isRunAlive 误判死），不写 portal。
+      return dispatchUnconfirmed(runId);
+    }
+    // 明确拒绝：模型可见 tool error + 本地名册/租约清理。
+    const message = String(err?.message ?? code);
+    cleanupRejectedDispatch(runId, message);
+    return { ok: false, runId, reason: code, error: message, retryable: err?.retryable === true };
+  }
 
   /**
    * 透传给 `createDelegateTool` 的取消口子（0.40.1）：不在本进程 owned 的 runId 的 cancel 转交这里。
@@ -353,7 +499,10 @@ export function createStationDelegation(o = {}) {
 
     logger('info', 'delegate child dispatched (remote worker)', { childRunId, budgetMs });
     try {
-      const res = await submitRunRequest({
+      // issue #1369 M1：先拿住**原始派发 IPC 的 promise**并按 childRunId 留存它的落定（不一 settle
+      // 就删），再自己 `await`。这个 promise 与屏障用的是同一个 IPC；两边各自有 catch/观察者，
+      // 不会 unhandled。要在 `await` **之前**录入，才能覆盖「IPC 先于 execute 取值就已 settle」。
+      const ipcPromise = submitRunRequest({
         childRunId,
         task: typeof request.task === 'string' ? request.task : String(request.task ?? ''),
         cwd: childCwd,
@@ -362,6 +511,8 @@ export function createStationDelegation(o = {}) {
         // issue #1303 T9：后台 ⇒ worker 侧把 `background:true` 带上，agentd 会**立即**回 detached ack（不等终态）。
         ...(isBackground ? { background: true } : {}),
       });
+      recordDispatchOutcome(childRunId, ipcPromise);
+      const res = await ipcPromise;
       // res = 子 worker 的终态结果（agentd 在收到子 `RUN_FINISHED` 时回包）：{ text, termination, usage, rounds }。
       const rawReason = terminationReasonOf(res?.termination);
       const reason = normalizeChildTermination(res?.termination) ?? 'end_turn';
@@ -386,9 +537,19 @@ export function createStationDelegation(o = {}) {
         rounds: res?.rounds,
       };
     } catch (err) {
-      // issue #1303 T9：后台子派发就报错 ⇒ 它根本没在 agentd 跑起来 ⇒ 从存活集出集（isRunAlive 不再谎报「活」）。
-      // 前台路径不碰这个集，逐字不变。
-      if (isBackground) detachedLive.delete(childRunId);
+      // issue #1303 T9：后台子派发就报错 ⇒ 从存活集出集（isRunAlive 不再谎报「活」）。
+      // issue #1369 M2.1：但**不确定**类错误（ipc_timeout / aborted / ipc_closed）子**可能已 spawn** ⇒
+      //   **保留** detachedLive（不标死，三态下也只会答 true，避免本地容量 sweep 误回收）；
+      //   只有**明确拒绝**（其余 code）才出集并标已知死。前台子不碰这个集。
+      // 注：父自己 aborted 时父 worker 即将退出，存活集意义不大；为保守仍按不确定处理（不标死）。
+      if (isBackground) {
+        if (UNCERTAIN_DISPATCH_CODES.includes(err?.code)) {
+          // 不确定：保留在 detachedLive（子可能已起），不标死。
+        } else {
+          detachedLive.delete(childRunId);
+          if (childRunId) detachedKnownDead.add(childRunId);
+        }
+      }
       // item 4/8：IPC 请求被中止 / 有界超时 ⇒ 归一成子的结局（aborted / timeout / failed），绝不上抛。
       // 父取消优先：父 signal aborted ⇒ 'aborted'；否则 abort 类（aborted/ipc_timeout）⇒ 'timeout'。
       const abortedByParent = parentAborted();
@@ -509,7 +670,15 @@ export function createStationDelegation(o = {}) {
       }
       // 只给 `run` 补 background：其余 action（status/result/list/cancel/tail）没有这个字段，不该被添脏。
       const effective = input?.action === 'run' ? { ...input, background: true } : input;
-      return tool.executeTool('delegate', effective, context ?? {});
+      const result = await tool.executeTool('delegate', effective, context ?? {});
+      // issue #1369 M1：**同步受理屏障**。上游 detached 分支不 await `runChild`，无论 agentd 最终接受还是
+      // 拒绝都会先回一个 `ok:true,detached:true` ⇒ 旧行为下所有派发期拒绝都被隐藏（模型收到假 ok）。
+      // 只对**成功形态**（`ok:true` 且带 `runId` 的 detached）上屏障；上游自己给的本地拒绝
+      // （capacity_full / invalid_input 等 `ok:false`）无 runId/detached ⇒ 原样透出，不进屏障。
+      if (input?.action === 'run' && result && result.ok === true && result.detached === true && typeof result.runId === 'string') {
+        return await awaitDispatchAck(result.runId, result);
+      }
+      return result;
     },
     /** 取走并清零子的 usage（worker 在 `RUN_FINISHED` 之前调一次；远程子恒零，纯运维日志）。 */
     takeChildUsage() {

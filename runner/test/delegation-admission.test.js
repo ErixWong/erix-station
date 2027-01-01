@@ -1,0 +1,177 @@
+// issue #1369（里程碑 1/2）——后台派发的**同步受理屏障**判据。
+//
+// 上游 `createDelegateTool` 的 detachedBackground 分支**不 await** `runChild`，无论 agentd 最终接受
+// 还是拒绝都先回一个 `{ok:true,detached:true}`（`tool.js:611-613`）⇒ 旧行为下所有派发期明确拒绝
+// （child_capacity_full / invalid_cwd / portal 4xx / fork_failed …）被隐藏，模型收到假 `ok:true` +
+// 一个「幽灵 runId」，之后 status/tail 恒 `not_found`、永远无通知。
+//
+// 本站在 `execute` 里加了屏障：拿到上游 detached `ok:true` 后 **await 原始派发 IPC 的落定**
+// （`runChild` 按 childRunId 留存、不一 settle 就删），据此把「明确拒绝 / 不确定 / 成功」分流。
+// 这些测试**真钉行为**：回退旧实现（屏障不检查落定、直接回 ok:true）必红。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  createStationDelegation, DISPATCH_ACK_TIMEOUT_MS, UNCERTAIN_DISPATCH_CODES,
+} from '../lib/delegation.js';
+import { readRecord, list, acquire, sweep } from 'erix-agent/tools';
+import { buildDelegateContext } from '../worker.js';
+
+const PARENT = 'parent-admission-01';
+
+/** 可控 submitRunRequest：按 handler 决定 resolve(ack) / reject(code)。 */
+function mk(overrides = {}) {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'admission-'));
+  const rosterDir = path.join(delegationDir, 'roster', PARENT);
+  const leaseDir = path.join(delegationDir, 'leases');
+  const calls = [];
+  const handler = overrides.handler ?? (async (req) => ({ state: 'running', background: true, detached: true, childRunId: req.childRunId }));
+  const submitRunRequest = async (req) => { calls.push(req); return handler(req); };
+  const del = createStationDelegation({
+    parentRunId: PARENT,
+    parentCwd: os.tmpdir(),
+    delegationDir,
+    submitRunRequest,
+    ...(overrides.dispatchAckTimeoutMs !== undefined ? { dispatchAckTimeoutMs: overrides.dispatchAckTimeoutMs } : {}),
+    clock: overrides.clock ?? (() => Date.now()),
+    logger: overrides.logger ?? (() => {}),
+  });
+  const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
+  return { del, calls, rosterDir, leaseDir, ctx };
+}
+
+/** 抛一个带 code 的 IPC 错误（模拟 worker.js SUBAGENT_RUN_RESPONSE ok:false 的 reject）。 */
+function ipcErr(code, message = `boom:${code}`, retryable = false) {
+  return Object.assign(new Error(message), { code, retryable });
+}
+
+// ---------------------------------------------------------------------------
+// 里程碑 1：明确拒绝 ⇒ 模型可见 tool error（不是 ok:true）+ 本地名册/租约清理
+// ---------------------------------------------------------------------------
+test('#1369-M1 child_capacity_full ⇒ ok:false+reason、名册 failed、租约释放、无 detached 成功', async () => {
+  const { del, calls, rosterDir, leaseDir, ctx } = mk({ handler: async () => { throw ipcErr('child_capacity_full', '并发子 run 已达上限 2'); } });
+  const out = await del.execute({ action: 'run', task: '第三个子', cwd: os.tmpdir() }, ctx);
+  assert.equal(calls.length, 1, '确实尝试了派发 IPC');
+  assert.equal(out.ok, false, '明确拒绝**不得**回 ok:true（旧实现就在这里谎报成功）');
+  assert.equal(out.reason, 'child_capacity_full');
+  assert.equal(out.retryable, false);
+  assert.ok(typeof out.runId === 'string' && out.runId.startsWith('sub-'), '保留 runId 便于模型/日志定位');
+  assert.ok(typeof out.error === 'string' && out.error.includes('已达上限'));
+  // 本地名册被标终态（failed），租约被释放（recordChildTerminal 同口径）。
+  const row = readRecord(rosterDir, out.runId);
+  assert.ok(row, '名册有该子记录');
+  assert.equal(row.state, 'failed', '明确拒绝 ⇒ 名册标终态 failed（不再是谎报的 running）');
+  const { leases } = list(leaseDir, { maxConcurrent: 2 });
+  assert.ok(!leases.some((l) => l.runId === out.runId), '明确拒绝 ⇒ 释放该子的租约槽');
+});
+
+for (const code of ['invalid_cwd', 'cwd_out_of_project', 'parent_gone', 'parent_run_not_active', 'lease_lost', 'fork_failed', 'run_data_failed', 'child_already_running', 'validation_failed']) {
+  test(`#1369-M1 明确拒绝同类（${code}）⇒ ok:false+reason、名册 failed、租约释放`, async () => {
+    const { del, rosterDir, leaseDir, ctx } = mk({ handler: async () => { throw ipcErr(code, `reject:${code}`); } });
+    const out = await del.execute({ action: 'run', task: 't', cwd: os.tmpdir() }, ctx);
+    assert.equal(out.ok, false, `${code} 不得回 ok:true`);
+    assert.equal(out.reason, code);
+    assert.equal(out.runId && readRecord(rosterDir, out.runId)?.state, 'failed', `${code} 名册标 failed`);
+    assert.ok(!list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), `${code} 释放租约`);
+  });
+}
+
+test('#1369-M1 retryable:true 的明确拒绝原样透传 retryable', async () => {
+  const { del, ctx } = mk({ handler: async () => { throw ipcErr('fork_failed', 'spawn 失败', true); } });
+  const out = await del.execute({ action: 'run', task: 't', cwd: os.tmpdir() }, ctx);
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, 'fork_failed');
+  assert.equal(out.retryable, true, 'agentd 标 retryable=true ⇒ 透传给模型');
+});
+
+// 成功路径：精确 detached ack ⇒ ok:true 不变、名册停在 running、租约保留。
+test('#1369-M1 成功 detached ack ⇒ ok:true 不变、名册停 running、租约保留', async () => {
+  const { del, calls, rosterDir, leaseDir, ctx } = mk();
+  const out = await del.execute({ action: 'run', task: '正常后台子', cwd: os.tmpdir() }, ctx);
+  assert.equal(out.ok, true);
+  assert.equal(out.detached, true);
+  assert.equal(out.background, true);
+  assert.equal(out.state, 'running');
+  assert.equal(calls[0].background, true, '强制 background 未变');
+  assert.equal(readRecord(rosterDir, out.runId).state, 'running', '成功后台子名册停在 running');
+  assert.ok(list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), '成功后台子租约保留（终态由 agentd 报）');
+});
+
+// ---------------------------------------------------------------------------
+// 里程碑 2.1：超时 / 不确定 ⇒ dispatch_unconfirmed，不清理、不判死、不重派
+// ---------------------------------------------------------------------------
+test('#1369-M2.1 常量 DISPATCH_ACK_TIMEOUT_MS=15000、不确定码集合就位', () => {
+  assert.equal(DISPATCH_ACK_TIMEOUT_MS, 15_000);
+  assert.deepEqual([...UNCERTAIN_DISPATCH_CODES].sort(), ['aborted', 'ipc_closed', 'ipc_timeout']);
+});
+
+test('#1369-M2.1 ack 超时 ⇒ dispatch_unconfirmed、名册仍 running、租约保留、不判死', async () => {
+  // handler 永不落定（>屏障超时）：模拟 agentd 卡住没回包。
+  const { del, rosterDir, leaseDir, ctx } = mk({ dispatchAckTimeoutMs: 20, handler: () => new Promise(() => {}) });
+  const out = await del.execute({ action: 'run', task: '卡住的子', cwd: os.tmpdir() }, ctx);
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, 'dispatch_unconfirmed');
+  assert.ok(out.runId, '保留 runId 供 delegate status 查询');
+  assert.ok(out.error.includes('delegate status'), '文案指向 delegate status');
+  assert.equal(readRecord(rosterDir, out.runId).state, 'running', '不确定 ⇒ 名册不判死（仍 running，等 agentd 收敛）');
+  assert.ok(list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), '不确定 ⇒ 保留租约（子可能在跑）');
+  assert.equal(del.isRunAlive({ runId: out.runId }), true, '不确定 ⇒ isRunAlive 保留为活');
+});
+
+for (const code of ['ipc_timeout', 'aborted', 'ipc_closed']) {
+  test(`#1369-M2.1 不确定 IPC（${code}）⇒ dispatch_unconfirmed、不清理、不标死`, async () => {
+    const { del, rosterDir, leaseDir, ctx } = mk({ handler: async () => { throw ipcErr(code, `ipc:${code}`, code === 'ipc_closed'); } });
+    const out = await del.execute({ action: 'run', task: 't', cwd: os.tmpdir() }, ctx);
+    assert.equal(out.ok, false);
+    assert.equal(out.reason, 'dispatch_unconfirmed', `${code} 是不确定，不是明确拒绝`);
+    assert.equal(readRecord(rosterDir, out.runId).state, 'running', `${code} ⇒ 名册不判死`);
+    assert.ok(list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), `${code} ⇒ 保留租约`);
+    assert.equal(del.isRunAlive({ runId: out.runId }), true, `${code} ⇒ isRunAlive 保留为活（子可能已 spawn）`);
+  });
+}
+
+test('#1369-M2.1 晚到的 ack 不改变已返回的 dispatch_unconfirmed，但名册仍 running（status 可见）', async () => {
+  // handler 在屏障超时**之后**才回 ack：屏障已按超时返回 unconfirmed，晚到的 ack 不回改结果。
+  const lateMs = 40;
+  let resolveAck;
+  const gate = new Promise((r) => { resolveAck = r; });
+  const { del, rosterDir, ctx } = mk({
+    dispatchAckTimeoutMs: 10,
+    handler: async (req) => { await gate; return { state: 'running', background: true, detached: true, childRunId: req.childRunId }; },
+  });
+  const p = del.execute({ action: 'run', task: '晚 ack', cwd: os.tmpdir() }, ctx);
+  setTimeout(() => resolveAck(undefined), lateMs);
+  const out = await p;
+  assert.equal(out.reason, 'dispatch_unconfirmed', '超时已定，晚到的 ack 不回改结果');
+  assert.equal(out.ok, false);
+  assert.equal(readRecord(rosterDir, out.runId).state, 'running', '晚到 ack 后子仍 running ⇒ delegate status 查得到（无幽灵 id）');
+  assert.equal(del.isRunAlive({ runId: out.runId }), true, '晚到 ack ⇒ 仍视为活（不误判死）');
+});
+
+// ---------------------------------------------------------------------------
+// 里程碑 2.4：isRunAlive 三态 ⇒ 别的父的活租约不被本地容量 sweep 误回收；明确拒绝的被清理
+// ---------------------------------------------------------------------------
+test('#1369-M2.4 sweep：别的父的活子（isRunAlive=undefined）保留、已知死（isRunAlive=false）被回收', async () => {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'admission-sweep-'));
+  const leaseDir = path.join(delegationDir, 'leases');
+  const now = 1_000_000;
+  // 直接在共享 leaseDir 里植两份租约：一份属「别的父」（本进程不认识），一份将被标已知死。
+  assert.equal(acquire(leaseDir, { runId: 'sub-foreign', pid: 999_999, now, maxConcurrent: 2 }).ok, true);
+  assert.equal(acquire(leaseDir, { runId: 'sub-dead', pid: 999_998, now, maxConcurrent: 2 }).ok, true);
+  const del = createStationDelegation({
+    parentRunId: PARENT, delegationDir, submitRunRequest: async () => ({ state: 'running', background: true, detached: true, childRunId: 'x' }),
+    clock: () => now + 60_000, // 远超 30min 兜底之外也可；这里靠 isRunAlive 谓词优先判定
+  });
+  // 别的父的活子：本进程从没派过它 ⇒ isRunAlive=undefined（未知）⇒ sweep 不得回收（run-dead 只在 ===false）。
+  assert.equal(del.isRunAlive({ runId: 'sub-foreign' }), undefined, '别的父的活子本进程未知 ⇒ undefined');
+  // 明确拒绝/终态过的子：标已知死 ⇒ isRunAlive=false ⇒ sweep 按 run-dead 回收。
+  del.markChildTerminal('sub-dead');
+  assert.equal(del.isRunAlive({ runId: 'sub-dead' }), false, '已知死 ⇒ false');
+  const swept = sweep(leaseDir, { now: now + 60_000, maxConcurrent: 2, isRunAlive: del.isRunAlive });
+  const sweptIds = swept.swept.map((s) => s.runId);
+  assert.ok(sweptIds.includes('sub-dead'), '已知死的租约被回收');
+  assert.ok(!sweptIds.includes('sub-foreign'), '别的父的活租约**不被**本地容量 sweep 误回收（三态核心修复）');
+});
