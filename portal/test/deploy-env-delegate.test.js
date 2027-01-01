@@ -5086,6 +5086,29 @@ test('#579-依赖：ERIX_HEARTBEAT_MS 是 HB_INIT 缺省推导的基数 ⇒ 两�
   }
 });
 
+// issue #1244 切片 8（端口 claim + 非法监听清扫）：五根 runner 旋钮，三腿同口径（与 #579 那 11 键
+// 同一条纪律，但**不进 PASSTHROUGH_579**——那张账与工单 #579 的 11 个读点一一对应）。
+const PORT_SWEEP_KEYS = [
+  'ERIX_PORT_SWEEP_MS',
+  'ERIX_PORT_SWEEP_ENFORCE',
+  'ERIX_PORT_SWEEP_GRACE_MS',
+  'ERIX_PORT_SWEEP_CLAIMS_STALE_MS',
+  'ERIX_PORT_SWEEP_EVENT_DEDUPE_MS',
+];
+
+for (const key of PORT_SWEEP_KEYS) {
+  test(`#1244-三腿齐-${key}：compose / provisioner Env / ENV_KEY_ALLOW 三处都在 + 默认段为空 + 例外表没停泊`, () => {
+    const missing = missingLegsOf(key, LEGS);
+    assert.deepEqual(missing, [], describeMissing(key, missing));
+    const raw = composePortalEnv()[key];
+    assert.match(String(raw), new RegExp(`^\\$\\{${key}:-\\}$`),
+      `${key} 在 compose 里必须是 \`\${${key}:-}\`（默认段空：默认值唯一来源是 runner 代码）；实际 ${JSON.stringify(raw)}`);
+    const { entries } = loadEnvLegExceptions();
+    assert.ok(!entries.some((e) => e.key === key),
+      `${key} 三腿已齐却还挂在例外表 ⇒ 停泊条目（例外表只减不增）`);
+  });
+}
+
 test('#579-全量闸：11 键全接齐且例外表恰好剩约定 17 条（A 族回潮、B/C/LLM/build-info 被顺手删，都要在这里红）', () => {
   // 工单 #579 列的 11 个读取点 = PASSTHROUGH_579 全集；将来再加键必须同批接满三腿并同步这张账。
   const WO = ['ERIX_SHELL_LIVENESS_MS', 'ERIX_AGENTD_WATCHDOG_MS', 'ERIX_HEARTBEAT_MS', 'ERIX_AGENTD_HB_INIT_MAX_WAIT_MS',

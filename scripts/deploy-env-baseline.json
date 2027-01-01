@@ -1,7 +1,7 @@
 {
   "note": "issue #677 P5 防回潮闸的存量基线：station-portal.environment 里**非启动期必需**的键（迁移目标：减到 0）。keys 只许删、floor 只许降。",
-  "floor": 72,
-  "floorReason": "#579 接三腿分三批抬线：里程碑②批量/背压/TTL 五键 + 里程碑③ watchdog/liveness 两键（floor 62→67→69）。这七个是 FDE 容器内 agentd/worker 的运行旋钮（消费者在 runner，不是 portal）⇒ 不能走 runtime_settings：portal 不在那个读取面上，两个 TTL 的 0=禁用语义与 watchdog/shell 超时的启动不变式都需要部署面可直透。默认段全空（默认唯一真值在 runner/agentd.js 与 runner/lib/shell-tools.js），三腿齐的机器判据在 portal/test/deploy-env-delegate.test.js 的「#579-…」格。 #1163 Milestone B 抬线（floor 69→72）：新增 FIREWALL_ENABLED / FIREWALL_RULES_DIR / FIREWALL_INTRANET_CIDRS 三键。这三根是 portal 侧防火墙规则 reconciler 的宿主集成 + 安全边界配置：reconciler 循环一启动就照着写 rules.v4（0600），FIREWALL_RULES_DIR 决定写哪个宿主挂载目录、FIREWALL_ENABLED 是应急刹车、FIREWALL_INTRANET_CIDRS 是受限用户的放行面——都属「容器起来之前就得知道」的启动期配置，不能进 DB（写进 DB 会先有 reconciler 读不到、或读到的循环依赖，同 ADMIN_IP_ALLOWLIST 留 env 是 break-glass）。容器内目录固定 /etc/traefik/firewall，宿主路径经 FIREWALL_RULES_DIR_HOST 注入。",
+  "floor": 76,
+  "floorReason": "#579 接三腿分三批抬线：里程碑②批量/背压/TTL 五键 + 里程碑③ watchdog/liveness 两键（floor 62→67→69）。这七个是 FDE 容器内 agentd/worker 的运行旋钮（消费者在 runner，不是 portal）⇒ 不能走 runtime_settings：portal 不在那个读取面上，两个 TTL 的 0=禁用语义与 watchdog/shell 超时的启动不变式都需要部署面可直透。默认段全空（默认唯一真值在 runner/agentd.js 与 runner/lib/shell-tools.js），三腿齐的机器判据在 portal/test/deploy-env-delegate.test.js 的「#579-…」格。 #1163 Milestone B 抬线（floor 69→72）：新增 FIREWALL_ENABLED / FIREWALL_RULES_DIR / FIREWALL_INTRANET_CIDRS 三键。这三根是 portal 侧防火墙规则 reconciler 的宿主集成 + 安全边界配置：reconciler 循环一启动就照着写 rules.v4（0600），FIREWALL_RULES_DIR 决定写哪个宿主挂载目录、FIREWALL_ENABLED 是应急刹车、FIREWALL_INTRANET_CIDRS 是受限用户的放行面——都属「容器起来之前就得知道」的启动期配置，不能进 DB（写进 DB 会先有 reconciler 读不到、或读到的循环依赖，同 ADMIN_IP_ALLOWLIST 留 env 是 break-glass）。容器内目录固定 /etc/traefik/firewall，宿主路径经 FIREWALL_RULES_DIR_HOST 注入。 #1244 切片 8 抬线（floor 72→76）：端口 claim + 非法监听清扫的五个旋钮 ERIX_PORT_SWEEP_{MS,ENFORCE,GRACE_MS,CLAIMS_STALE_MS,EVENT_DEDUPE_MS}。消费者在 runner（FDE 容器内 agentd），不是 portal 启动期配置 ⇒ 不能走 runtime_settings；默认段全空（默认唯一真值在 runner/agentd.js），三腿齐的机器判据在 portal/test/deploy-env-delegate.test.js。",
   "measuredTotal": 82,
   "measuredBootstrap": 10,
   "keys": [
@@ -27,6 +27,11 @@
     "ERIX_MAX_PENDING_EVENTS",
     "ERIX_MAX_ROUNDS",
     "ERIX_MCP_CONFIG_TIMEOUT_MS",
+    "ERIX_PORT_SWEEP_CLAIMS_STALE_MS",
+    "ERIX_PORT_SWEEP_ENFORCE",
+    "ERIX_PORT_SWEEP_EVENT_DEDUPE_MS",
+    "ERIX_PORT_SWEEP_GRACE_MS",
+    "ERIX_PORT_SWEEP_MS",
     "ERIX_PROC_PATH",
     "ERIX_RUN_DATA_TTL_HOURS",
     "ERIX_SESSION_AUTO_TITLE",

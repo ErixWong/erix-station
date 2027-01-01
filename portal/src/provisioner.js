@@ -390,6 +390,18 @@ export function buildContainerConfig({
         ? [] : [`ERIX_AGENTD_WATCHDOG_MS=${passthroughRunnerEnvValue('ERIX_AGENTD_WATCHDOG_MS')}`]),
       ...(passthroughRunnerEnvValue('ERIX_SHELL_LIVENESS_MS') === undefined
         ? [] : [`ERIX_SHELL_LIVENESS_MS=${passthroughRunnerEnvValue('ERIX_SHELL_LIVENESS_MS')}`]),
+      // issue #1244 切片 8（端口 claim + 非法监听清扫）腿②：同口径透传五个旋钮（默认值唯一真值在
+      // `runner/agentd.js`；`ENFORCE` 默认关 = warn-only，不改值直透）。
+      ...(passthroughRunnerEnvValue('ERIX_PORT_SWEEP_MS') === undefined
+        ? [] : [`ERIX_PORT_SWEEP_MS=${passthroughRunnerEnvValue('ERIX_PORT_SWEEP_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_PORT_SWEEP_ENFORCE') === undefined
+        ? [] : [`ERIX_PORT_SWEEP_ENFORCE=${passthroughRunnerEnvValue('ERIX_PORT_SWEEP_ENFORCE')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_PORT_SWEEP_GRACE_MS') === undefined
+        ? [] : [`ERIX_PORT_SWEEP_GRACE_MS=${passthroughRunnerEnvValue('ERIX_PORT_SWEEP_GRACE_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_PORT_SWEEP_CLAIMS_STALE_MS') === undefined
+        ? [] : [`ERIX_PORT_SWEEP_CLAIMS_STALE_MS=${passthroughRunnerEnvValue('ERIX_PORT_SWEEP_CLAIMS_STALE_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_PORT_SWEEP_EVENT_DEDUPE_MS') === undefined
+        ? [] : [`ERIX_PORT_SWEEP_EVENT_DEDUPE_MS=${passthroughRunnerEnvValue('ERIX_PORT_SWEEP_EVENT_DEDUPE_MS')}`]),
       // issue #1253：CA 环境变量注入——覆盖那些**不读系统默认库、只认 env** 的运行时（node/python/pip/curl/git/openssl）。
       // 值一律指向**镜像内的标准路径**（不是挂载点 /run/station/ca）：entrypoint 已在 drop 之前把宿主 CA 合并进这些库，
       // 所以 env 指标准路径即可。常量注入、不设宿主旋钮 ⇒ 不进三腿下发面（只需注入方⊆放行方，判据见 deploy-env-delegate）。
