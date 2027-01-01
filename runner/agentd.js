@@ -717,7 +717,7 @@ function sendDetachedAck(childCtx) {
     // issue #1369（评审 BLOCKER-1）：ack 载荷只给父侧 `runChild` 消费，必须用**引擎 id**（`sub-<uuid>`
     //   = `childKey`），不是 DB run id（`ticket.run.id`）——否则宿主屏障 `childRunId===runId` 恒不等 ⇒ 每次
     //   成功派发都退化成 dispatch_unconfirmed。回退到 runId 只为兼容无 childKey 的旧形状。
-    result: { state: 'running', background: true, detached: true, childRunId: childCtx.childKey || childCtx.runId },
+    result: { state: 'running', background: true, detached: true, childRunId: childCtx.childKey ?? childCtx.runId },
   });
 }
 
@@ -784,7 +784,7 @@ function notifyDetachedChildTerminal(childCtx) {
   const target = childCtx.parentWorker;
   if (!target || !target.connected) return;
   // issue #1369（评审 BLOCKER-2）：宿主 `markChildTerminal` 按引擎 id 从 `detachedLive` 删 ⇒ 发 `childKey`（引擎 `sub-<uuid>`），不是 DB run id。
-  try { sendIpc(target, { type: MSG.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx.childKey || childCtx.runId }); } catch { /* best-effort */ }
+  try { sendIpc(target, { type: MSG.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx.childKey ?? childCtx.runId }); } catch { /* best-effort */ }
 }
 
 /**
@@ -804,7 +804,7 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
   // issue #1369（评审 BLOCKER-2）：父名册/租约/pending 的键是**引擎 id**（`sub-<uuid>` = `childKey`），不是 DB run id
   //   （`ticket.run.id`）。用 `childKey` 调 `recordChildTerminal` / 登记 pending / 日志 ⇒ 记录命中、槽位真还。
   //   （面向 portal DB 的 U2/行状态/claimToken 仍用 `childCtx.runId`，在别的函数里，不在此处。）
-  const runId = childCtx.childKey || childCtx.runId;
+  const runId = childCtx.childKey ?? childCtx.runId;
   if (typeof delegationDir !== 'string' || delegationDir === '' || typeof parentRunId !== 'string' || parentRunId === '') {
     log('warn', 'detached child terminal report skipped (no roster path)', { run_id: runId, parent_run_id: parentRunId ?? null });
     return undefined;
@@ -2377,11 +2377,11 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
       const liveDetached = new Set();
       for (const c of state.runs.values()) {
         if (c.sessionKind === 'subagent' && c.detachedBackground === true && c.parentRunId === ctx.runId
-          && c.dropped !== true && c.finishing !== true && c.childResultSent !== true) liveDetached.add(c.childKey || c.runId);
+          && c.dropped !== true && c.finishing !== true && c.childResultSent !== true) liveDetached.add(c.childKey ?? c.runId);
       }
       // issue #1369（评审 BLOCKER-2）：播种发引擎 id（childKey）——宿主 `markChildLive`/`detachedLive` 按引擎 id 记账。
       for (const c of state.detachedPendingTerminal.values()) {
-        if (c.sessionKind === 'subagent' && c.parentRunId === ctx.runId) liveDetached.add(c.childKey || c.runId);
+        if (c.sessionKind === 'subagent' && c.parentRunId === ctx.runId) liveDetached.add(c.childKey ?? c.runId);
       }
       const liveIds = [...liveDetached];
       if (liveIds.length > 0) sendIpc(ctx.worker, { type: MSG.SUBAGENT_LIVE_CHILDREN, child_run_ids: liveIds });
