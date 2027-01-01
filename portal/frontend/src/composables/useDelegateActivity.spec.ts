@@ -288,10 +288,9 @@ describe('轮询四条纪律', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('E1 + F2：父 run 结束 ⇒ 名册**保留**，但轮询当场停（`shouldPoll=false`、timer 归零）', async () => {
-    // 评审给的形状：名册里那条子还是 running，工具卡也未决（`run_end` 不会把它变成已决）。
-    // 旧契约「run 结束 ⇒ 清空名册」被 E1 推翻；上一轮 E1 的「继续轮询」又被 F2 推翻
-    //（父结束后 stale 行永不判终态 + pending 卡 ⇒ `shouldPoll` 恒真 ⇒ interval 永不停）。
+  it('E1 + F2 + #270101-01：父 run 结束但名册还有活态子 ⇒ 轮询不停（后台子随父结束后继续跟）', async () => {
+    // #270101-01：旧 F2 契约「父结束就当场停」被全后台子现实推翻——父 run 结束是常态，子可能还在跑。
+    // 名册里那条子还是 running（无 live_count 字段 ⇒ 回退当前页现算，活态数 >0）。
     queueResponses(ok(rosterBody(rosterItem())));
     const { activeRunId, handle } = setup({ cards: [delegateCard()] });
     await tick(0);
@@ -303,12 +302,12 @@ describe('轮询四条纪律', () => {
 
     expect(handle.items.value, '父结束了但儿子还挂在名册里 ⇒ 一项都不许清').toHaveLength(1);
     expect(handle.rosterParentRunId.value, '保留的父 run id 还在（查看/停子/刷新都要用）').toBe(PARENT);
-    expect(handle.shouldPoll.value, '父已经不在了 ⇒ 轮询必须当场判停').toBe(false);
-    expect(vi.getTimerCount(), '轮询 timer 与 1s 时钟都被真的拆掉（不是只在 poll 里早退）').toBe(0);
+    expect(handle.hasLive.value, '新口径：还有活态子 ⇒ 徽标说有活态').toBe(true);
+    expect(handle.shouldPoll.value, '#270101-01：父结束了但儿子还在跑 ⇒ 必须继续轮询，不能判停').toBe(true);
+    expect(vi.getTimerCount(), '轮询 timer 与 1s 时钟都还在（没被拆）').toBeGreaterThanOrEqual(1);
     const at = fetchMock.mock.calls.length;
-    await tick(DELEGATE_POLL_MS * 4);
-    expect(fetchMock.mock.calls.length, '空闲后不留隐形轮询（F1 的一次性补拉最多一发）')
-      .toBeLessThanOrEqual(at + 1);
+    await tick(DELEGATE_POLL_MS * 2);
+    expect(fetchMock.mock.calls.length, '父结束后定时器仍在拉名册（后台子要跟到终态）').toBeGreaterThan(at);
     expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain(`runId=${PARENT}`);
 
     // 手动刷新（停子/翻页走的同一条路）照样用**保留的** runId 拉
@@ -316,6 +315,26 @@ describe('轮询四条纪律', () => {
     await tick(0);
     expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0])).toContain(`runId=${PARENT}`);
     expect(handle.items.value).toHaveLength(1);
+  });
+
+  it('#270101-01：父结束后活子还在⇒仍轮询；下一拍响应转全终态（live_count=0）⇒ shouldPoll 变 false、interval 拆掉', async () => {
+    // 首拍：子 running（活态）；次拍：全终态且 live_count=0（reaper 收敛完了）。卡上的子报 running ⇒ 是触发卡。
+    queueResponses(
+      ok(rosterBody(rosterItem())),
+      ok({ ...rosterBody(rosterItem({ state: 'completed', endedAt: 1_700_000_001_000 })), live_count: 0 }),
+    );
+    const { activeRunId, handle } = setup({ cards: [delegateCard({ ok: true, resultPreview: JSON.stringify({ childRunId: 'sub-aaaa', state: 'running', action: 'dispatch' }) })] });
+    await tick(0);
+    activeRunId.value = null; // 父结束，但名册此刻仍是活子
+    await nextTick();
+    expect(handle.hasLive.value, '父刚结束、名册仍活态 ⇒ 有活态').toBe(true);
+    expect(handle.shouldPoll.value, '父刚结束、还有活子 ⇒ 仍轮询').toBe(true);
+
+    await tick(DELEGATE_POLL_MS); // 定时器拉第二拍：全终态 + live_count=0
+    await nextTick();
+    expect(handle.hasLive.value, '下一拍 live_count=0 ⇒ 无活态').toBe(false);
+    expect(handle.shouldPoll.value, '全终态 + 无 pending 卡 ⇒ 判停').toBe(false);
+    expect(vi.getTimerCount(), '判停后轮询 interval 真的被拆').toBe(0);
   });
 
   it('F1：`stale_count` 进聚合（父终态时 `live_count=0` 也数得到孤儿）；缺字段回退当前页现算', async () => {

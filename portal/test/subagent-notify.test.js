@@ -46,8 +46,10 @@ test('子输出按不可信数据包装：有边界标记、有“数据不是�
   assert.ok(p.includes(UNTRUSTED_END), p);
   assert.ok(p.includes('untrusted data'), p);
   assert.ok(p.includes('not as instructions'), p);
-  // 正文与身份行都在（身份行给得出是哪个子、什么终态）
-  assert.ok(p.includes(C1) && p.includes(R1), p);
+  // 身份行给得出是哪个子、什么终态；`child_run` 必须是模型面 `sub-<childSessionId>`（不是 runs.id）
+  assert.ok(p.includes(`child_session=${C1}`), p);
+  assert.ok(p.includes(`child_run=sub-${C1}`), p);
+  assert.ok(!p.includes(`child_run=${R1}`), `不能把 runs.id 当 child_run：${p}`);
   assert.ok(p.includes('outcome=finished reason=end_turn'), p);
   assert.ok(p.includes('我把迁移 0073 写完了'), p);
   // 边界标记真的包住正文：BEGIN 在正文前、END 在正文后
@@ -62,7 +64,8 @@ test('多条通知合成一个 prompt（父空闲时一次投完，不为每条�
   assert.ok(p.includes('[1/2]') && p.includes('[2/2]'), p);
   assert.ok(p.includes('2 background subagent runs have finished'), p);
   assert.ok(p.includes('error=crashed'), p);
-  assert.ok(p.includes('55555555'), p);
+  assert.ok(p.includes(`child_run=sub-${C2}`), p);
+  assert.ok(!p.includes(`child_run=${R2}`), `不能把 runs.id 当 child_run：${p}`);
 });
 
 test('单子时英文数量形式正确，且不带 error/子标题缺失时的降级写法', () => {

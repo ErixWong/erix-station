@@ -252,7 +252,7 @@ Why keep the file at all, since it is now derived data:
   right now") because the storage moved, and this ticket does not touch upstream;
 - `GET /api/sessions/:id/delegates/:childRunId` reads that same file, so the existing read side keeps working **with no
   behaviour change**, including for children created before this ticket (their ledgers are files and nothing rewrites them).
- - **The sentence above covers only the portal UI `GET`.** Since #1304 T11a, the delegate **tool's own** `list`/`status`/`result`/`tail`/`cancel` read side has moved from that file to the DB (`POST /api/internal/subagent-control`, see §16); the roster file now serves only the UI `GET` and the engine's own bookkeeping.
+ - **The sentence above covered only the portal UI `GET`.** Since #1304 T11a, the delegate **tool's own** `list`/`status`/`result`/`tail`/`cancel` read side moved from that file to the DB (`POST /api/internal/subagent-control`, see §16). **As of #270101-01 the UI `GET` moved to the DB too**, so the roster file now serves **only the engine's own bookkeeping**, and even that write (`withLedgerMirror`) is a mirror kept pending a follow-up ticket.
 
 Why not keep pointing at a path that no longer exists: the field is not decorative — the engine and portal both open it.
 A path to a file that never appears would report "the child produced nothing", which is a lie about a child whose rounds are
@@ -297,6 +297,11 @@ and is written verbatim into `runs.termination` — the same `{reason, detail?}`
   mirror is still written). Their responses gain `sessionId`: the child session id, read from `chat_sessions` by
   `parent_run_id` (one query per page, not one per item). `null` means "this child predates the ticket, it has no session" —
   not an error, and not a filter: such items keep appearing.
+  **UPDATE (#270101-01): this bullet is superseded.** These two GETs now read the **DB** (child identity + `state` from
+  `chat_sessions` `kind='subagent'` scoped by `parent_session_id` × `runs`; ledger from `transcript_rounds`) — the same
+  source #1304 T11a's control plane uses. `sessionId` is therefore always a uuid (children are keyed by it); legacy
+  children without a `chat_sessions` row now `not_found` (the §16 mixed-version gap). The runner still *writes* the file
+  mirror (`withLedgerMirror`), but these endpoints no longer *read* it.
 - `kind='subagent'` rows do not appear in the sidebar's macro group either (`origin` stays `human`): the discriminator for
   children is `kind`, and `origin` keeps answering the question it already answered.
 
@@ -443,7 +448,10 @@ model-written session name that may contain newlines, and `outcome.reason` / `er
 own `termination` / `error` — left outside, one newline in a title fabricates a line in the platform's own
 voice. Those values are collapsed to a single line (`sanitizeInline`: control characters including zero-width
 ones, whitespace collapse, a length cap) and, like the body, pass `escapeUntrusted`, so the string
-`UNTRUSTED SUBAGENT REPORT` appears exactly twice per block and nowhere else. Text is read at delivery time (`session-text.fetchRunAssistantText`), truncated per item at
+`UNTRUSTED SUBAGENT REPORT` appears exactly twice per block and nowhere else. The `child_run` value on this fact
+line is the **model-facing** `sub-<childSessionId>` (the same literal as `delegate list`'s `runId`, §17) — **not**
+`runs.id` — because the model feeds it straight back into `delegate status/tail/cancel`, which rejects a `runs.id`
+with `invalid_input`. Text is read at delivery time (`session-text.fetchRunAssistantText`), truncated per item at
 `SUBAGENT_NOTIFY_TEXT_MAX_CHARS` with the dropped character count written into the text; every cut is made by
 `cutUnits`, which steps back off a split surrogate pair (a lone high surrogate would otherwise be hidden by the
 ellipsis and then break JSON), and the fact line uses the same helper rather than its own `slice`; the whole prompt is

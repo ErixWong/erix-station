@@ -1,25 +1,29 @@
-// 子 run（delegation）读侧（契约 `docs/api/portal.md` §4.4c、宿主侧 `docs/design/runner-integration.md` §18、工单 `P2-WORKORDER.md`）。
+// 子 run（delegation）读侧（契约 `docs/api/portal.md` §4.4c、设计 `docs/design/subagent-sessions.md` §16、工单 `P2-WORKORDER.md`）。
 // **只读**：本模块一个写盘动作都没有。
 //
-// 数据源是 **FDE 家目录里的两份文件**，不是 DB（设计 §1：子 run 不是本站 `runs` 表的一行——
-// `runs.session_id NOT NULL` + `runs_one_active_per_session` 唯一索引两条 DDL 硬约束挡死了
-// 「子 = 真 run」；而名册的归档/清理本来就是宿主责任，`removeRecord` 已从引擎删除）：
+// 数据源是 **DB**（issue #270101-01，本单）：与 delegate 工具控制面（`subagent-control.js`，#1304 T11a）对齐。
+//   · 子身份与归属：`chat_sessions`（`kind='subagent'` 且 `parent_session_id = <本会话>`）× `runs`；
+//     作用域按**父会话**而非父 run ⇒ 同会话的后续 run 能跨 run 看到本会话派出的全部子。
+//   · 账本/正文：`transcript_rounds`（`transcript_key = 子会话 uuid`，`ORDER BY round, append_seq`）。
+//   · 名册 state / resultTruncated / termination：走共享叶子模块 `subagent-roster.js` 的 `stateFromDb` /
+//     `rosterRecordFromDb`（与工具控制面逐字同一映射）。
 //
-//   <userSpaceRoot>/<fde>/home/delegation/roster/<parentRunId>/<childRunId>.json    引擎写（P1 宿主给目录）
-//   <userSpaceRoot>/<fde>/home/delegation/transcripts/<childRunId>.jsonl            引擎文件 store 写
+// ⚠ 引擎侧 `withLedgerMirror` 的**文件镜像写**暂留（runner 未改，另单再删）；本模块从此**不再读那些文件**。
+// 旧的 `delegationRoot` / `rosterDir` / `transcriptPath` / `nodeFs` 等文件路径 helper 仍导出（供旧断言/其他面），
+// 但两个 GET 端点已不碰盘。旧数据（本单之前出生、无 `chat_sessions` 子会话行的子）在 DB 版直接 `not_found`
+// ——与 T11a 同口径的已知缺口（文档 §4.4c 已记）。
 //
-// （容器内同一棵树挂在 `/home/erix/delegation/`，`provisioner.js` 把 `<userSpaceRoot>/<fde>/home` bind 过去。）
+// 红线（`portal/test/delegation.test.js`）：
+//   1. **归属不泄露存在性**：session 属主 / 父 run 属于该 session 的校验仍走 `resolveScope` 一族，
+//      404 先于 400；子会话必须 `kind='subagent' AND parent_session_id = sessionId`，跨会话子不可见。
+//   2. **成本**：`hasTranscript` 用一条 `= ANY(page 子会话)` 的存在性聚合（不读正文）；activity 只为本页
+//      **活态**子读 `transcript_rounds`；终态子 activity 零账本读；账本 > 8 MiB ⇒ 抽屉 413 / 面板降级不 500；
+//      切尾必须在**投影之后**（先折再切）。
 //
-// 三条红线，全部有判据（`portal/test/delegation.test.js`）：
-//   1. **路径只能由两个 id 拼**：`parentRunId` 必须是 uuid、`childRunId` 必须是 `sub-<uuid>`，
-//      两个 id 用正则锁死后再 `path.resolve` + 前缀断言。**绝不接受**调用方传路径片段。
-//      ⚠ 不复用 `dirs.js#resolveJailedFile`：它的 jail 根是 `<userSpaceRoot>/<fde>/projects/<name>`，
-//      与本单的 `home/delegation/` **不是同一棵树**，借它等于把「文件必须落在项目目录里」这条
-//      不属于本单的约束塞进来，而本单真正要的那条（必须落在 `delegation/` 之下）它反而不校。
-//   2. **归属**：`sessionId` 属主、`parentRunId` 属于该会话、`childRunId` 必须**出现在该 parent 的
-//      名册里**——形状合法不等于存在，不查名册就读账本等于把「猜一个 id」变成一次磁盘读。
-//   3. **成本**：`hasTranscript` 只用 `existsSync`（不读内容）；名册目录不存在 ⇒ 零 transcript 读；
-//      账本先 `stat` 判大小（> 8 MiB ⇒ 413）再读，不许无上限 `readFileSync`；切尾必须在**投影之后**。
+// 红线补充（与上面两条同族）：
+//   3. **形状闸仍在**：`parentRunId` 必为 uuid（`PARENT_RUN_ID_RE`）、`childRunId` 必为 `sub-<uuid>`
+//      （`CHILD_RUN_ID_RE`）——即使不再拼路径，这两个闸仍是 400 口径与剥前缀取子会话 uuid 的依据。
+//      旧的 `delegationRoot`/`rosterDir`/`transcriptPath` 路径 helper 保留导出（A1/A2/A3 钉它们），但端点已不用。
 //
 // 投影与主对话同形（§5.1）：`portal/src/transcript-fold.js#foldLedgerRecords`（0.23「一条消息一落盘」
 // 的读侧折叠，`runner/lib/store.js#load` 用的同一份口径）→ 本仓 `portal/src/display-projection.js`（来源见文件头）的
@@ -38,6 +42,12 @@ import { validateFdeName } from './projects.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
 import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 import { DELEGATE_LIVE_STATES, DELEGATE_ROSTER_STATES } from '../shared/delegate-states.js';
+// 子 run 的 DB 行→名册映射与查询常量：与 delegate 控制面 `subagent-control.js` 共用同一份（#270101-01），
+// 不再各拄一份⇒ UI 与工具不会漂移。`subagent-roster.js` 不依赖本模块/internal，无环。
+import {
+  LIST_CHILDREN_SQL, SINGLE_CHILD_SQL, normalizeChildRow, rosterRecordFromDb, stateFromDb,
+} from './subagent-roster.js';
+// #270101-01 评审：listDelegates 不再下发 resultTruncated ⇒ 不再 import fetchRunAssistantText。
 
 /** 与 `SessionError` / `DirError` 同形的错误载体（`http.js` 顶层统一映射到标准错误信封）。 */
 export class DelegationError extends Error {
@@ -98,6 +108,33 @@ export const ACTIVITY_SNIPPET_MAX_CHARS = 120;
 
 /** 会话 id 的形状（与 `sessions.js#UUID_RE` 同一条尺，那边没导出 ⇒ 这里第二份，由 `J5` 钉行为）。 */
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// ── DB 读侧 SQL（#270101-01） ──────────────────────────────────────────
+// 子身份与 `state` 用共享模块的 `LIST_CHILDREN_SQL` / `SINGLE_CHILD_SQL`（作用域 = parent_session_id）。
+// 下面三条是 UI 读侧专用的 `transcript_rounds` 查询（与 `subagent-control.js` 的 tail 窗口 SQL 不同：
+// UI 要全量（抽屉可翻到顶）与存在性/字节探针）。
+
+// 存在性（`hasTranscript`）：一条 `= ANY(...)` 聚合回本页哪些子会话有账本行，**不读正文**。
+const TRANSCRIPT_EXISTS_SQL = `
+  SELECT DISTINCT transcript_key
+    FROM transcript_rounds
+   WHERE transcript_key = ANY($1::text[])`;
+
+// 一个子会话账本的字节/行数/最近写入时间探针（不拉 record 本体）：`no_transcript` vs `payload_too_large`
+// 的分流、以及 activity 的 `at` 都靠它（`MAX(created_at)` 忽略 NULL 行）。
+const LEDGER_PROBE_SQL = `
+  SELECT COUNT(*)::int AS rows,
+         COALESCE(SUM(octet_length(record::text)), 0)::bigint AS bytes,
+         MAX(created_at) AS max_at
+    FROM transcript_rounds
+   WHERE transcript_key = $1::text`;
+
+// 一个子会话的全量账本行（正序），给折叠→投影→切尾。抽屉与 activity 摘要共用。
+const LEDGER_FOR_CHILD_SQL = `
+  SELECT round, record, append_seq
+    FROM transcript_rounds
+   WHERE transcript_key = $1::text
+   ORDER BY round ASC, append_seq ASC`;
 
 function assertShape(value, re, field, label) {
   if (typeof value !== 'string' || !re.test(value)) {
@@ -320,8 +357,8 @@ function toMs(value) {
  * 名册记录 → 下发 DTO（**逐字段白名单**，不许把整条 record 原样下发：里面还有 `resultText`
  * 一整段子 run 终稿、`pid`、`statusPath`、`verification`、`taskDigest` 这些内部字段，
  * 下发它们等于把 UI 没要的东西变成契约）。
- * `childRunId` 取**文件名**而不是 `record.runId`（引擎自己的 `parseRosterFile` 也这么裁定：
- * 记录里的 runId 与文件名不符 = 损坏件），调用方已校验过文件名形状。
+ * `childRunId` = `sub-<childSessionId>`（#270101-01 DB 版：由 `rosterRecordFromDb` 算出，不再来自文件名）。
+ * ⚠ **不下发 `resultTruncated`**（#270101-01 评审）：算它要拉子终稿全文，违 8 MiB 红线且前端零消费者。
  */
 function rosterItem(record, childRunId, hasTranscript) {
   return {
@@ -336,7 +373,6 @@ function rosterItem(record, childRunId, hasTranscript) {
     // ⇒ 名册 `completed`）。对象形态的 termination 一律 null：那是 P1 判据 2 要挡的缺陷形状。
     termination: typeof record.termination === 'string' ? record.termination : null,
     errorMessage: typeof record.errorMessage === 'string' ? record.errorMessage : null,
-    resultTruncated: record.resultTruncated === true,
     hasTranscript,
   };
 }
@@ -366,35 +402,29 @@ function projectLedgerRecords(records) {
 }
 
 /**
- * 会话属主 + `fde_name` + 父 run 归属（三个入口共用的一条前置）。
+ * 会话属主 + 父 run 归属（两个入口共用的一条前置）。
  * 属主校验直接复用 `sessions.js#fetchSession`：非属主与不存在**抛的就是同一个 404**，
  * 响应体因此与 `GET /api/sessions/:id` 的「session 不存在」逐字相同（判据 1）。
+ * #270101-01 评审：端点已不碰盘 ⇒ 去掉 `users.fde_name` 查询与 400 `fde_name` 闸；
+ * 错误顺序：会话 404 → `runId` 形状 400 → 父 run 404。
  */
-async function resolveScope({ pool, sessionId, userId, parentRunId, userSpaceRoot }) {
-  assertShape(parentRunId, PARENT_RUN_ID_RE, 'runId', 'runId');
+async function resolveScope({ pool, sessionId, userId, parentRunId }) {
   await fetchSession(pool, sessionId, userId);
-  const fde = await pool.query(
-    `SELECT fde_name FROM users WHERE id = $1 AND status = 'active'`,
-    [userId],
-  );
-  const fdeName = fde.rows?.[0]?.fde_name;
-  const root = { userSpaceRoot, fdeName };
-  // 先 validate 过 fdeName 再拼路径（delegationRoot 会拒非法形状），但**归属查询必须先跑完**：
-  // 越权的人不该从错误码里读出「这个 session 存在」——所以 404 永远先于 400 抛出。
-  delegationRoot(root);
+  assertShape(parentRunId, PARENT_RUN_ID_RE, 'runId', 'runId'); // 形状 400（会话 404 之后，不泄存在性）
   const owned = await pool.query(
-    // 取 `status`（而非旧日的 `SELECT 1`）：同一个查询、同一个行数，只是多一列。它是
-    // 响应里 `live_count` 聚合的 `stale` 判据（父 run 终态 ⇒ 名册里写着活态的子全是 stale ⇒ 不算活）。
+    // 取 `status`（而非旧日的 `SELECT 1`）：同一个查询、同一个行数，只是多一列；保留它是为了与
+    // `resolveScopeWithRunStatus` 的返回形状一致（`parentRunStatus`）。#270101-01 起 `live_count` /
+    // `stale_count` / `activity.stale` 都不再读父 run 状态（全后台子下父终态是常态）。
     `SELECT status FROM runs WHERE id = $1 AND session_id = $2`,
     [parentRunId, sessionId],
   );
   if (!owned.rows?.length) {
     throw new DelegationError('not_found', '子 run 不存在', { httpStatus: 404, en: 'delegate not found' });
   }
-  // 与 `resolveScopeWithRunStatus` 逐字段同形：两个入口的 scope 必须能互换（`listDelegates` 两种
+  // 与 `resolveScopeWithRunStatus` 同口径：两个入口的 scope 必须能互换（`listDelegates` 两种
   // `activity` 取值共用一条 `live_count` 计算，不许因为走了哪条前置而口径不一）。
   const rawStatus = owned.rows[0].status;
-  return { fdeName, parentRunId, userSpaceRoot, parentRunStatus: typeof rawStatus === 'string' ? rawStatus : null };
+  return { parentRunId, parentRunStatus: typeof rawStatus === 'string' ? rawStatus : null };
 }
 
 /**
@@ -403,22 +433,20 @@ async function resolveScope({ pool, sessionId, userId, parentRunId, userSpaceRoo
  * 为什么不是「复用 `resolveScope` 再加一条查父状态」：那是 4 条 SQL，而抽屉 2s 一轮。
  * `chat_sessions` × `users` × `runs` 一条 join，顺带取回父 run 的 `status`（算 `stale`）。
  *
- * 两个 LEFT JOIN 而不是 INNER：`users` 行缺失/非 active 要退到与今天同一句 400 `fde_name`
- * （不是被 join 兼平成 404）；`runs` 行缺失要退到 `delegate not found` 404。
- * 顺序（判据 5）：会话 404 → `runId` 形状 400 → `fde_name` 400 → 父 run 404。
+ * #270101-01 评审：不再 LEFT JOIN `users`（端点不碰盘 ⇒ 不取 `fde_name`）；`runs` 行缺失退到 `delegate not found` 404。
+ * 顺序（判据 5）：会话 404 → `runId` 形状 400 → 父 run 404。
  * ⚠ `parentRunId` 形状**先判再送进 SQL**：uuid 列与一个非 uuid 串比较会让 PG 直接 22P02（= 500），
  *   而那是客户端输入；形状合法才作为参数传，否则送 `null`（join 不命中，下一步立刻 400）。
  */
-async function resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId, userSpaceRoot }) {
+async function resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId }) {
   // sessionId 的形状只能 404（与 `fetchSession` 逐字同口径）：形状不对也**不能**泄存在性。
   if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
     throw new DelegationError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   const shapeOk = typeof parentRunId === 'string' && PARENT_RUN_ID_RE.test(parentRunId);
   const res = await pool.query(
-    `SELECT s.id, s.user_id, s.status, u.fde_name, r.id AS run_id, r.status AS run_status
+    `SELECT s.id, s.user_id, s.status, r.id AS run_id, r.status AS run_status
        FROM chat_sessions s
-       LEFT JOIN users u ON u.id = s.user_id AND u.status = 'active'
        LEFT JOIN runs r ON r.session_id = s.id AND r.id = $2
       WHERE s.id = $1`,
     [sessionId, shapeOk ? parentRunId : null],
@@ -428,67 +456,50 @@ async function resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId,
     throw new DelegationError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   assertShape(parentRunId, PARENT_RUN_ID_RE, 'runId', 'runId');
-  const fdeName = row.fde_name;
-  const scope = { fdeName, parentRunId, userSpaceRoot };
-  delegationRoot(scope); // 同上：fde_name 非法 ⇒ 与 sessions.js 同一句 400（在会话 404 之后）
   if (row.run_id == null) {
     throw new DelegationError('not_found', '子 run 不存在', { httpStatus: 404, en: 'delegate not found' });
   }
-  return { ...scope, parentRunStatus: typeof row.run_status === 'string' ? row.run_status : null };
+  return { parentRunId, parentRunStatus: typeof row.run_status === 'string' ? row.run_status : null };
 }
 
 /**
- * `#593`：一个子的 `activity` 对象（设计 §4.1 + §4.4 ③）。**本函数是本模块唯一的账本内容读点**（除抽屉）。
+ * `#270101-01`：一个子的 `activity` 对象（DB 读侧）。**本函数与抽屉是本模块仅有的账本内容读点**。
  *
- * 三道成本闸（全部有判据）：
- *   1. **非活态 ⇒ 零文件动作**（连 `stat` 都不发）：终子的终稿在名册 `resultText` 里，抽屉已能看全文。
- *      所以它的 `activity` 只有 `{ kind:'none', turns:null, stale:false }`（**不写 `at`**：没 `stat` 就没写盘证据）。
- *   2. `stat` 说没变 ⇒ 用缓存，**零内容读**（稳态成本 ≈ N 次 `stat`）。
- *   3. `size > 8 MiB` ⇒ 不读，`{ at, turns:null, kind:'none', stale }`——**不 413 也不 500**：
- *      面板不是正文读取面，降级比报错合理（与抽屉的 413 口径故意不同，那边用户主动要看正文）。
- *      ⚠ 上限由**两道**闸兑现：`stat` 那条只是省一次读的便宜路径，**真闸是 `fsImpl.readBounded`**：
- *      账本正被引擎追加写，stat-then-read 之间它可以涨过上限（#593 独立验收 BLOCK 的竞态），
- *      所以进内存的字节数只能由「读」本身限制，不能由「之前那次 stat」保证。
+ * 成本闸（全部有判据）：
+ *   1. **非活态 ⇒ 零账本查询**（连探针都不发）：终子的终稿走抽屉，面板摘要不需要。
+ *      所以它的 `activity` 只有 `{ kind:'none', turns:null, stale:false }`（**不写 `at`**：没读账本就没写入证据）。
+ *   2. 活态子先跑一条**探针**（COUNT + octet_length + MAX(created_at)，不拉 record 本体）：
+ *      · 无行 ⇒ `{kind:'none', turns:null, stale:false}`（镜像旧版文件 ENOENT，不写 `at`）；
+ *      · 字节 > 8 MiB ⇒ 不读正文，`{ at, kind:'none', turns:null, stale:false }`（**降级不 413/500**）。
+ *   3. 否则读全量账本行 → `foldLedgerRecords` → `projectTranscriptForDisplay` → `summarizeActivity`；
+ *      缓存按 `childSessionId|行数`（行数不变 ⇒ 摘要不变），命中 ⇒ 零全量读（只有探针）。
+ *
+ * `at` = 该子最近一条账本行的 `created_at`（ms）；拿不到（旧数据无时间戳）⇒ `at:null`。
+ * **`stale` 恒 false**：#1327 全后台 + #1304 T11a 后，父 run 终态是常态，不再是 stale 判据；
+ * 子终态由 portal reaper/agentd 收敛，DB 里没有「名册文件永久停在 running」那种孤儿 ⇒ `stale_count` 也恒 0。
  */
-async function buildActivity({ scope, childRunId, state, parentRunStatus, fsImpl }) {
-  // 设计 §4.4 ③：父 run 已终态**而**子仍写着活态 ⇒ stale。后台子的真实形状：父跑完 ⇒ worker 200ms
-  // 后 process.exit(0)（runner/worker.js:1287）⇒ 嵌套的子 runLoop 随进程消失 ⇒ 引擎的 finishRun
-  // 永不执行 ⇒ 名册**永久**停在 running。门户不判死、不改写名册，也不拿名册 `pid` 判活（那是容器内 PID）。
+async function buildActivity({ pool, childSessionId, state }) {
   const live = LIVE_ROSTER_STATES.has(state);
-  const stale = live === true && TERMINAL_RUN_STATUSES.has(parentRunStatus) === true;
+  const stale = false;
   if (!live) return { kind: 'none', turns: null, stale };
 
-  const file = transcriptPath({ ...scope, childRunId });
-  let st;
-  try {
-    st = await fsImpl.stat(file);
-  } catch (err) {
-    if (err?.code === 'ENOENT') return { kind: 'none', turns: null, stale }; // 账本还没落盘：没得读
-    throw err;
-  }
-  const at = Number.isFinite(st?.mtimeMs) ? Math.floor(st.mtimeMs) : null;
-  if (!Number.isFinite(st?.size) || st.size > DELEGATE_TRANSCRIPT_MAX_BYTES) {
-    return { at, kind: 'none', turns: null, stale };
-  }
-  // 缓存键里放**绝对路径**而不是裸 childRunId：路径 = fde_name + childRunId，比设计里那条 (childRunId,size,mtime)
-  // 更严（不同 FDE 的同名账本不会互相打脏），而「(size,mtime) 变 ⇒ 换键」一条不少。
-  const key = `${file}|${st.size}|${st.mtimeMs}`;
+  const probe = await pool.query(LEDGER_PROBE_SQL, [childSessionId]);
+  const prow = probe.rows?.[0] ?? {};
+  const rowCount = Number(prow.rows ?? 0);
+  const bytes = Number(prow.bytes ?? 0);
+  if (!(rowCount > 0)) return { kind: 'none', turns: null, stale }; // 无账本行：没得读，不写 at
+  const at = prow.max_at instanceof Date ? prow.max_at.getTime() : (prow.max_at == null ? null : Number(prow.max_at));
+  if (!(bytes <= DELEGATE_TRANSCRIPT_MAX_BYTES)) return { at, kind: 'none', turns: null, stale }; // 8 MiB 降级
+
+  const key = `${childSessionId}|${rowCount}|${bytes}`; // #270101-01 评审：含 bytes ⇒ 原地 UPDATE（行数不变、内容变长）也会失效
   let core = activityCacheGet(key);
   if (core === undefined) {
-    // 有界读：进内存的字节数本身就被 `maxBytes` 锁住，不依赖 stat 那一瞬间的准确性。
-    // ENOENT（stat 后被人扫掉）与 tooLarge（stat 后长过了上限）走同一支降级。
-    let read;
-    try {
-      read = await fsImpl.readBounded(file, DELEGATE_TRANSCRIPT_MAX_BYTES);
-    } catch (err) {
-      if (err?.code === 'ENOENT') return { at, kind: 'none', turns: null, stale };
-      throw err;
-    }
-    if (read?.tooLarge === true) return { at, kind: 'none', turns: null, stale };
-    core = summarizeActivity(projectLedgerRecords(parseLedgerRecords(read?.text ?? '')));
+    const res = await pool.query(LEDGER_FOR_CHILD_SQL, [childSessionId]);
+    const records = (res.rows ?? []).map((r) => r.record);
+    core = summarizeActivity(projectLedgerRecords(records));
     activityCacheSet(key, core);
   }
-  // 键序 = 契约序；`stale` **必须**每次现算（它在 DB 里，不在缓存里）。
+  // 键序 = 契约序。
   return {
     at,
     turns: core.turns,
@@ -501,210 +512,129 @@ async function buildActivity({ scope, childRunId, state, parentRunStatus, fsImpl
 }
 
 /**
- * 全名册「在跑」子 run 数（`#1213` 切片 4 独立评审 MAJOR ① 的**服务端聚合**）。
+ * 本会话全部 subagent 子的**活态数**（`live_count`，服务端聚合）。
  *
- * 口径与前端徒标 `useDelegateActivity.ts#liveCount` 逐条同尺：
- *   · 活态集合 = **共享**的 `DELEGATE_LIVE_STATES`（`portal/shared/delegate-states.js`），不在这边另写；
- *   · **排除 stale**（父 run 已终态而名册还写着活态 ⇒ 「状态未知」而不是在跑）：按两者均同的
- *     判据（`TERMINAL_RUN_STATUSES`）直接置 0，不逐条展开。
- *
- * 为什么要在服务端算：前端只有当前页那几条，第 1 页全终态、活态子在第 2 页时，
- * 徒标不出、面板自动收起、停轮询判据也会错 ⇒ “翻到下一页”的入口不可达。
+ * #270101-01（DB 读侧）口径变化：所有子都是后台子（#1327），父 run 终态是常态，**不能**再用
+ * 「父 run 终态 ⇒ 子 stale ⇒ 归零」。DB 版：`live_count` = 本会话里 state 属于活态
+ * （`DELEGATE_LIVE_STATES`，即 queued/running）的子数，**不再按父 run status 归零**。
+ * 活态集合取共享的 `portal/shared/delegate-states.js`，与前端徒标同尺。为什么服务端算：前端只有本页，活子可能在别的页。
  */
-function countLiveChildren(roster, parentRunStatus) {
-  if (TERMINAL_RUN_STATUSES.has(parentRunStatus) === true) return 0;
+function countLiveChildren(entries) {
   let n = 0;
-  for (const entry of roster) {
+  for (const entry of entries) {
     if (LIVE_ROSTER_STATES.has(entry.state)) n += 1;
   }
   return n;
 }
 
 /**
- * issue #1302 F1（评审 cp-2612262331）：**全名册的 `stale_count`**（additive）——父 run 已终态时，
- * 名册里仍写着活态（`LIVE_ROSTER_STATES`）的子数；父非终态恒为 0。
+ * `stale_count`（DB 版恒 0，键保留兼容前端）。
  *
- * 为什么需要它（`live_count` 不够）：`countLiveChildren` 把 stale 排掉是**对的**（它不是「在跑」而是
- * 「状态未知」），但前台因此得到 `live_count: 0` ⇒ 徽标隐藏 + 面板自动收起 ⇒「父空闲、子还卡在
- * running」这个**唯一需要停子**的状态下入口不可达。`stale_count` 就是专门给入口用的那个数：
- * 它不改 `live_count` 的既有语义（旧客户端与既有测试照旧），只多一个键。
- *
- * 口径与 `buildActivity` 的 `stale` 逐字同一判据（`LIVE_ROSTER_STATES` × `TERMINAL_RUN_STATUSES`），
- * 不另造一个「什么算孤儿」。
- *
- * G5（评审 cp-2612270002）修正上一版注释的事实错误：**两条入口都会取父 run 的 `status`**——
- * `resolveScope`（本文件 `SELECT status FROM runs …`，见其上方的 #593 说明）与
- * `resolveScopeWithRunStatus` 逐字段同形，不是「只有 `activity` 路径才查状态」。因此正常路径
- * 总有值；`parentRunStatus` 真的缺席（旧调用方 / 测试桩没给）时返 0——宁可不报，不猜父已终态。
+ * #270101-01：文件读侧时代父终态 + 名册仍写 running = 永不收敛的孤儿，需要 stale_count 让入口可见。
+ * DB 读侧没有那种孤儿——子终态由 portal reaper / agentd 心跳收敛（#1304 T11a、#1327），DB 里活态子就是真活。
+ * 保留键只为兼容既有前端（它读 `stale_count` 决定是否显示「停止」），恒 0。
  */
-function countStaleChildren(roster, parentRunStatus) {
-  if (TERMINAL_RUN_STATUSES.has(parentRunStatus) !== true) return 0;
-  let n = 0;
-  for (const entry of roster) {
-    if (LIVE_ROSTER_STATES.has(entry.state)) n += 1;
-  }
-  return n;
+function countStaleChildren() {
+  return 0;
 }
 
 /**
- * 子 run id → 子会话 id 的映射（issue #1288，设计 §9）。
+ * `GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1]` —— 本**会话**全部 subagent 子的名册（DB 读侧）。
  *
- * **一次查询按父 run 取全部**，不是每条一次——这条与 #593 的「`activity` 只为本页读账本」是同一类
- * 成本红线：名册面板一页最多 100 条，按条查会把一个只读面板打成 101 条 SQL。
- * 靠的是迁移 0070 的 `chat_sessions.parent_run_id`（就是为这一跳建的）。
+ * 作用域 = 父会话（`chat_sessions.parent_session_id = sessionId`），跨 run（#1304 T11a 同口径）：仍接 `parentRunId`
+ * 做原有形状/归属校验（`PARENT_RUN_ID_RE` + 该 run 属于本 session + session 属主，404 口径不变），但返回的 children
+ * 是本会话全部子。子会话必须 `kind='subagent'`。
  *
- * 为什么在库里把映射搭好而不是现算：`sub-` 剥前缀只是**候选主键**；真正说「这个子有会话」的是
- * `chat_sessions` 那一行。本单之前出生的子没有那一行 ⇒ 映射里没有它（呷 `null`，而不是编一个 uuid）。
- */
-async function childSessionIdByChildRunId(pool, parentRunId) {
-  const map = new Map();
-  if (!pool) return map;
-  const res = await pool.query(
-    `SELECT id FROM chat_sessions WHERE kind = 'subagent' AND parent_run_id = $1`,
-    [parentRunId],
-  );
-  for (const row of res.rows ?? []) {
-    const id = typeof row.id === 'string' ? row.id.toLowerCase() : row.id;
-    if (typeof id !== 'string' || id === '') continue;
-    map.set(`sub-${id}`, id); // 名册身份带 `sub-`，会话主键不带（设计 §3）
-  }
-  return map;
-}
-
-/**
- * `GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1]` —— 某个父 run 的子 run 名册。
+ * 无子 ⇒ `{ items: [], skipped: 0 }`（200 语义，不是 404）。`skipped` 恒 0（DB 无坏文件）。
+ * DTO 白名单（#270101-01 评审）：不下发 `transcriptPath`/`pid`/`statusPath`/`verification`/`taskDigest`/`resultText`，
+ * 也**不再下发 `resultTruncated`**（前端零消费者；算它要拉子终稿全文，与 8 MiB 红线冲突）。`activity` 是 `activity=1` 时新加的一个键。
  *
- * 名册目录不存在 ⇒ `{ items: [], skipped: 0 }`（**不是 404**：还没派过子 run 是正常态，
- * 而抽屉/工具卡每 2s 轮询一次，404 会让「刚点下 delegate、文件还没落」看起来像错误）。
- * 坏文件（JSON 解析失败、runId 与文件名不符、非对象）跳过并计数，**不 500**。
- *
- * `activity: true`（`#593`，上游 query 只认字符串 `1`）：给每条 item 追加一个 `activity` 对象，
- * 并改走一条 join。**不带（或带 `activity=0`/`activity=xyz`）时除分页与 `live_count` 外的字段与今天相同**：
- * 一个键不多、一个键不少，也不读任何账本（判据 1）。DTO 白名单不变：`transcriptPath`/`pid`/`statusPath`/
- * `verification` 仍不下发，`activity` 是**新加的一个键**，不是把 record 摊开。
- *
- * `#1213` 切片 4 独立评审 MAJOR ①：响应除了当前页的 `items`，还回**全名册**的 `live_count`（整数）——
- * 名册里处于活态且父 run 非终态（即排除 stale）的子 run 数。口径与前端徒标/停轮询同尺，活态集合
- * 取共享的 `portal/shared/delegate-states.js#DELEGATE_LIVE_STATES`。**越界页/空名册也照回**（它不是本页的聚合）。
- *
- * issue #1302 F1（评审 cp-2612262331）：另回一个 additive 的 `stale_count`（全名册里「父已结束但名册还写着
- * 活态」的子数；父非终态为 0）。前端徒标/面板靠它在该状态下仍然可见，才能停那些孤儿。
+ * 分页：createdAt 升序、同 createdAt 用 childRunId 字符串全序；越界页回 `items:[]` + 真实元数据 + `live_count`。
+ * `live_count` = 本会话活态子数（不按父归零）；`stale_count` = 0。见上面两个函数注释。
  */
 export async function listDelegates({
-  pool, sessionId, userId, parentRunId, userSpaceRoot, fsImpl = nodeFs, activity = false,
+  pool, sessionId, userId, parentRunId, userSpaceRoot, activity = false,
   page = 1, pageSize = 10,
 } = {}) {
   const wantActivity = activity === true;
   const safePage = parsePageNumber(page);
   const safePageSize = parsePageSize(pageSize);
-  const scope = wantActivity
-    // eslint-disable-next-line no-await-in-loop
-    ? await resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId, userSpaceRoot })
-    : await resolveScope({ pool, sessionId, userId, parentRunId, userSpaceRoot });
-  const dir = rosterDir({ ...scope });
-
-  let names;
-  try {
-    names = await fsImpl.readdir(dir);
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      // 从未派生子 run：正常空态（分页元数据照出，page / page_size 回显生效值）。
-      return {
-        items: [], skipped: 0, pagination: paginationOf({ page: safePage, pageSize: safePageSize, total: 0 }),
-        live_count: 0,
-        stale_count: 0,
-      };
-    }
-    throw err;
+  // 归属/形状校验不变：activity 走单条 join 版前置，否则两条查询版；两条都取回父 run status（现仅用于校存在）。
+  if (wantActivity) {
+    await resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId });
+  } else {
+    await resolveScope({ pool, sessionId, userId, parentRunId });
   }
 
-  // 先把名册扫完、排好序（序列只看 createdAt，与 activity 无关）—— `total` 要的是**全部**子 run 数，
-  // 不拿本页条数当分母；`activity` 的账本读则只为本页那几条做（成本红线）。
-  // issue #1288：子会话映射整页**一次**查询（不是每条一次）；零子 run 的会话在上面 ENOENT 分支已返回，走不到这里。
-  const sessionIds = await childSessionIdByChildRunId(pool, scope.parentRunId);
-  const roster = [];
-  let skipped = 0;
-  for (const name of names) {
-    const m = ROSTER_FILE_RE.exec(name);
-    if (!m) continue; // 不是候选文件（原子写的临时件等）⇒ 不计入 skipped，它本来就不该被读
-    const childRunId = m[1];
-    if (!CHILD_RUN_ID_RE.test(childRunId)) {
-      skipped += 1; // 名字就不是子 run id ⇒ 损坏件，与引擎 `assertSafeRunId` 同一条路
-      continue;
-    }
-    let record;
-    try {
-      const raw = await fsImpl.readFile(path.join(dir, name));
-      record = JSON.parse(raw);
-    } catch {
-      skipped += 1; // 解析失败：跳过并计数，不让一个坏文件把整个列表打成 500
-      continue;
-    }
-    if (record === null || typeof record !== 'object' || Array.isArray(record)) {
-      skipped += 1;
-      continue;
-    }
-    // **文件名是身份**（引擎 roster.js:200 的同一判据）：两者不符 ⇒ 损坏件。这条同时挡掉
-    // 「记录里的 runId 是 `../../x` 之类，被拿去拼 transcript 路径」那类越界。
-    if (record.runId !== childRunId) {
-      skipped += 1;
-      continue;
-    }
-    // `state` 非字符串 ⇒ 损坏件（引擎 `roster.js:205-208` 同一条判据）。但在 7 值**之外**的字符串
-    // 照原样下发：词汇表的封闭性是写侧（引擎 `writeRecord`）的不变量，读侧不拿它当过滤器 ——
-    // 否则引擎哪天加一个状态，就会把真子 run 静默藏掉。`S1` 钉住「非字符串 ⇒ skipped」。
-    if (typeof record.state !== 'string') {
-      skipped += 1;
-      continue;
-    }
-    const file = transcriptPath({ ...scope, childRunId });
-    // 成本红线：填这个字段只许 `existsSync`，**不许**为了它读文件内容（判据 10）。
-    const item = rosterItem(record, childRunId, fsImpl.existsSync(file) === true);
-    // issue #1288：子会话 id（这个子有 `chat_sessions` 行时）；旧子为 `null`——不是错误，也不是过滤条件：
-    // 这些条目照旧出现在名册里，只是还没有可跳过去的会话。
-    item.sessionId = sessionIds.get(childRunId) ?? null;
-    roster.push({ item, state: record.state });
+  // 本会话全部 subagent 子（跨 run）。去重按 child_session_id 保后到（max_attempts=1 理论只一行）。
+  const res = await pool.query(LIST_CHILDREN_SQL, [sessionId]);
+  const byChild = new Map();
+  for (const raw of res.rows ?? []) {
+    const child = normalizeChildRow(raw);
+    byChild.set(child.childSessionId, child);
+  }
+  // 每个子先算 state + createdAt（不碰账本）；DTO 稍后按页构建。
+  const entries = [];
+  for (const child of byChild.values()) {
+    const record = rosterRecordFromDb(child);   // #270101-01 评审：不喂 resultText（DTO 不再下发 resultTruncated）
+    entries.push({
+      child,
+      childSessionId: child.childSessionId,
+      childRunId: record.runId,          // = sub-<childSessionId>
+      state: record.state,
+      createdAt: record.createdAt,
+      record,
+    });
   }
 
-  // 稳定全序（§1.3，独立评审 MAJOR ②）：`createdAt` 相同（同一毫秒派两个子）或缺失（旧记录）
-  // 是真存在的形态，单比时间会让次序退回 `readdir` 顺序（文件系统任意）⇒ 跨页取时同一条
-  // 可能在第 1 页和第 2 页各出现一次，另一条永不可见。补一条**唯一**的次序：`childRunId`
-  // 字符串比较（文件名互异 ⇒ 排序是全序）。不用减法：`Infinity - Infinity` 是 `NaN`。
-  roster.sort((a, b) => {
-    const ta = a.item.createdAt ?? Number.POSITIVE_INFINITY;
-    const tb = b.item.createdAt ?? Number.POSITIVE_INFINITY;
+  // 稳定全序：createdAt 升序（缺失落 +∞），同值用 childRunId 字符串（互异 ⇒ 全序）。不用减法（Infinity-Infinity=NaN）。
+  entries.sort((a, b) => {
+    const ta = a.createdAt ?? Number.POSITIVE_INFINITY;
+    const tb = b.createdAt ?? Number.POSITIVE_INFINITY;
     if (ta !== tb) return ta < tb ? -1 : 1;
-    if (a.item.childRunId === b.item.childRunId) return 0;
-    return a.item.childRunId < b.item.childRunId ? -1 : 1;
+    if (a.childRunId === b.childRunId) return 0;
+    return a.childRunId < b.childRunId ? -1 : 1;
   });
 
-  // 全名册的「在跑」数（独立评审 MAJOR ①）：徽标/停轮询判据不能只数当前页——
-  // 第 1 页全终态、活态子在第 2 页时，面板入口和“再翻一页”的路就都没了。
-  const liveCount = countLiveChildren(roster, scope.parentRunStatus);
-  // issue #1302 F1：同一个名册、同一轮循环里多算一个「停在那里的孤儿」数（不改 `live_count`）。
-  const staleCount = countStaleChildren(roster, scope.parentRunStatus);
-
-  const total = roster.length;
+  const liveCount = countLiveChildren(entries);
+  const staleCount = countStaleChildren();
+  const total = entries.length;
   const pagination = paginationOf({ page: safePage, pageSize: safePageSize, total });
-  // 越界页（含 total === 0，极大 `page` 也算）：不读任何账本、不调 activity，直接回空 items + 真实元数据。
-  // ⚠ `live_count` 照回（它不是本页的聚合，越界页上也得真话）。
+  // 越界页（含 total===0）：不读任何账本、不调 activity / hasTranscript，直接空 items + 真实元数据（live_count 照回）。
   if (pagination.total_pages === 0 || safePage > pagination.total_pages) {
-    return { items: [], skipped, pagination, live_count: liveCount, stale_count: staleCount };
+    return { items: [], skipped: 0, pagination, live_count: liveCount, stale_count: staleCount };
   }
 
-  const pageEntries = roster.slice((safePage - 1) * safePageSize, safePage * safePageSize);
-  const items = pageEntries.map((entry) => entry.item);
+  const pageEntries = entries.slice((safePage - 1) * safePageSize, safePage * safePageSize);
+  // hasTranscript：一条 = ANY(本页子会话) 存在性聚合，不读正文。
+  const transcriptSet = await queryTranscriptExists(pool, pageEntries.map((e) => e.childSessionId));
+  // #270101-01 评审：本页只碰账本一次（存在性聚合）；不再逐终态子拉终稿算 resultTruncated。activity 只给活子另算。
+  const built = [];
+  for (const entry of pageEntries) {
+    const item = rosterItem(entry.record, entry.childRunId, transcriptSet.has(entry.childSessionId));
+    item.sessionId = entry.childSessionId;   // DB 坐实的子会话 uuid（不再有 null）
+    built.push({ item, state: entry.state, childSessionId: entry.childSessionId });
+  }
+  const items = built.map((x) => x.item);
   if (wantActivity) {
-    for (const [i, entry] of pageEntries.entries()) {
-      // 串行而不是 `Promise.all`：子 run 个位数（并发缺省 2），而串行让「最多读几个账本」可人数
-      // （判据 2/3 靠 spy 计数），并发会把读面搅成不可断言。
+    for (const [i, e] of built.entries()) {
       // eslint-disable-next-line no-await-in-loop
-      items[i].activity = await buildActivity({
-        scope, childRunId: items[i].childRunId, state: entry.state, parentRunStatus: scope.parentRunStatus, fsImpl,
-      });
+      items[i].activity = await buildActivity({ pool, childSessionId: e.childSessionId, state: e.state });
     }
   }
-  return { items, skipped, pagination, live_count: liveCount, stale_count: staleCount };
+  return { items, skipped: 0, pagination, live_count: liveCount, stale_count: staleCount };
+}
+
+/** `hasTranscript` 聚合：回本页哪些子会话有账本行（一条 SQL，空页不查）。 */
+async function queryTranscriptExists(pool, sessionIds) {
+  const set = new Set();
+  if (!pool || sessionIds.length === 0) return set;
+  const res = await pool.query(TRANSCRIPT_EXISTS_SQL, [sessionIds]);
+  for (const row of res.rows ?? []) {
+    const key = typeof row.transcript_key === 'string' ? row.transcript_key.toLowerCase() : row.transcript_key;
+    if (key != null) set.add(String(key));
+  }
+  return set;
 }
 
 /**
@@ -717,9 +647,9 @@ export async function listDelegates({
  */
 export async function getDelegateTranscript({
   pool, sessionId, userId, parentRunId, childRunId, tail = DELEGATE_TAIL_DEFAULT,
-  userSpaceRoot, fsImpl = nodeFs,
+  userSpaceRoot,
 } = {}) {
-  const scope = await resolveScope({ pool, sessionId, userId, parentRunId, userSpaceRoot });
+  await resolveScope({ pool, sessionId, userId, parentRunId }); // 校存在/归属；#270101-01 评审：不碰盘，返回值不再需要
   assertShape(childRunId, CHILD_RUN_ID_RE, 'childRunId', 'childRunId');
   if (!Number.isInteger(tail) || tail < 1 || tail > DELEGATE_TAIL_MAX) {
     throw new DelegationError('validation_failed', `tail 必须是 1..${DELEGATE_TAIL_MAX} 的整数`, {
@@ -728,45 +658,40 @@ export async function getDelegateTranscript({
     });
   }
 
-  // 名册存在性（判据 3）：形状合法**不等于**这个子 run 属于这个父 run。不查名册就读账本，
-  // 等于任何拿到会话的人都能用 id 猜着读别人家目录里的文件。
-  let state = null;
-  try {
-    const raw = await fsImpl.readFile(path.join(rosterDir({ ...scope }), `${childRunId}.json`));
-    const record = JSON.parse(raw);
-    state = typeof record?.state === 'string' ? record.state : null;
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      throw new DelegationError('not_found', '子 run 不存在', { en: 'delegate not found',
-        httpStatus: 404, details: { reason: 'not_in_roster' },
-      });
-    }
-    // 名册在但读不出 state（脏 JSON）：不给 state 也不 500——账本才是正文来源。
+  // 子会话身份（DB 坐实，#270101-01）：`sub-` 剥前缀得候选 uuid（CHILD_RUN_ID_RE 只收小写 ⇒ 已是小写），
+  // 必须 `kind='subagent' AND parent_session_id = sessionId` 才算本会话的子。不存在/跨会话 ⇒ 404 not_in_roster
+  //（旧数据无子会话行也走这条，见文档 §4.4c）。同时用共享 `stateFromDb` 出 state（不再是文件里的脏值）。
+  const childSessionId = childRunId.slice('sub-'.length);
+  const childRes = await pool.query(SINGLE_CHILD_SQL, [childSessionId, sessionId]);
+  const childRaw = childRes.rows?.[0];
+  if (!childRaw) {
+    throw new DelegationError('not_found', '子 run 不存在', { en: 'delegate not found',
+      httpStatus: 404, details: { reason: 'not_in_roster' },
+    });
   }
+  const state = stateFromDb(normalizeChildRow(childRaw));
 
-  const file = transcriptPath({ ...scope, childRunId });
-  let st;
-  try {
-    st = await fsImpl.stat(file);
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      // 账本还没落盘（子 run 刚起、或 TTL 清理过）。与「没有这个子 run」区分开，
-      // 前端的空态文案要靠它（设计 §6.2：`starting` / `no_transcript` / 错误三态）。
-      throw new DelegationError('not_found', '子 run 账本不存在', { en: 'delegate transcript not found',
-        httpStatus: 404, details: { reason: 'no_transcript' },
-      });
-    }
-    throw err;
+  // 探针分流 `no_transcript` vs `payload_too_large`（不拉 record 本体）。
+  const probe = await pool.query(LEDGER_PROBE_SQL, [childSessionId]);
+  const prow = probe.rows?.[0] ?? {};
+  const rowCount = Number(prow.rows ?? 0);
+  const bytes = Number(prow.bytes ?? 0);
+  if (!(rowCount > 0)) {
+    // 账本还没落盘（子刚起、或 TTL 清过）。与「没有这个子」区分开，前端空态文案靠它（§6.2）。
+    throw new DelegationError('not_found', '子 run 账本不存在', { en: 'delegate transcript not found',
+      httpStatus: 404, details: { reason: 'no_transcript' },
+    });
   }
-  if (st.size > DELEGATE_TRANSCRIPT_MAX_BYTES) {
+  if (bytes > DELEGATE_TRANSCRIPT_MAX_BYTES) {
     throw new DelegationError('payload_too_large', '子 run 账本超过读取上限', {
-      httpStatus: 413, details: { size: st.size, max_bytes: DELEGATE_TRANSCRIPT_MAX_BYTES },
+      httpStatus: 413, details: { size: bytes, max_bytes: DELEGATE_TRANSCRIPT_MAX_BYTES },
       en: 'child run ledger exceeds the read limit',
     });
   }
 
-  const raw = await fsImpl.readFile(file);
-  const projected = projectLedgerRecords(parseLedgerRecords(raw));
+  // 顺序红线：读全量行 → foldLedgerRecords → projectTranscriptForDisplay → **才** slice(-tail)。
+  const ledgerRes = await pool.query(LEDGER_FOR_CHILD_SQL, [childSessionId]);
+  const projected = projectLedgerRecords((ledgerRes.rows ?? []).map((r) => r.record));
   const totalTurns = projected.length;
   const start = Math.max(0, totalTurns - tail);
   const messages = projected.slice(start).map((turn, offset) => {
@@ -782,18 +707,10 @@ export async function getDelegateTranscript({
     };
   });
 
-  // issue #1288：子会话 id——`child_run_id` 剥 `sub-` 只是候选主键，**必须现查 DB 坐实**，而且按
-  // `parent_run_id` 验归届（拿另一个父 run 的子 id 过来，不能报成这个父的子）。
-  // 查不到 ⇒ `null` = 本单之前出生的子（它的账本仍是文件，本端点照旧读得到）。
-  const derivedSessionId = childRunId.slice('sub-'.length).toLowerCase();
-  const sessionRow = await pool.query(
-    `SELECT id FROM chat_sessions WHERE id = $1 AND kind = 'subagent' AND parent_run_id = $2`,
-    [derivedSessionId, scope.parentRunId],
-  );
-
+  // sessionId = DB 坐实的子会话 uuid（不再有 null：没有子会话行的旧数据已在上面 not_found）。
   return {
     childRunId,
-    sessionId: sessionRow.rows?.[0]?.id ?? null,
+    sessionId: childSessionId,
     state,
     messages,
     truncated: totalTurns > tail,

@@ -434,7 +434,10 @@ function renderNoticeItem(item, { nonce, index, total, allowance }) {
   const raw = typeof item.text === 'string' ? item.text : '';
   const { text, truncatedChars } = truncateNoticeText(raw, allowance);
   const outcome = item.outcome ?? {};
-  const facts = [`[${index}/${total}]`, `child_session=${item.child_session_id}`, `child_run=${item.child_run_id}`];
+  // `child_run` 的值必须是模型面 id（`sub-<childSessionId>`），因为 `delegate status/tail/cancel`
+  // 只认它（`subagent-control.js` 的 `runId: sub-${childSessionId}`，T12 快照同字面值）。
+  // 这里若写 `runs.id`（`item.child_run_id`），模型拿它去调 delegate 会得 `invalid_input`。
+  const facts = [`[${index}/${total}]`, `child_session=${item.child_session_id}`, `child_run=sub-${item.child_session_id}`];
   const title = sanitizeInline(item.title ?? '', 200);
   if (title !== '') facts.push(`title=${title}`);
   facts.push(`outcome=${sanitizeInline(outcome.status ?? 'unknown', 40)}`);

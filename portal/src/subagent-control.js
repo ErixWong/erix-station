@@ -16,19 +16,24 @@ import { InternalError } from './internal.js';
 import { CHILD_RUN_ID_RE } from './delegation.js';
 import { fetchRunAssistantText } from './session-text.js';
 import { foldLedgerRecords } from './transcript-fold.js';
+// 纯映射 + 查询常量下沉到共享叶子模块（#270101-01）：`subagent-control.js` 与 UI 读侧
+// `delegation.js` 共用同一份，不再各拄一份。这里从它 import 并原样 re-export，保持对外导出名不变。
+import {
+  RESULT_TEXT_LIMIT, ERROR_MESSAGE_LIMIT, STATION_OK_REASONS, ACTIVE_STATUSES,
+  stateFromDb, rosterRecordFromDb, normalizeChildRow,
+  LIST_CHILDREN_SQL, SINGLE_CHILD_SQL,
+} from './subagent-roster.js';
+
+export {
+  RESULT_TEXT_LIMIT, ERROR_MESSAGE_LIMIT, STATION_OK_REASONS, ACTIVE_STATUSES,
+  stateFromDb, rosterRecordFromDb,
+};
 
 // ── 与上游逐字同值的常量（写侧由 `tool.js` 定，这里读侧对齐） ────────────────────
-export const RESULT_TEXT_LIMIT = 4000;   // = 上游 roster 的 RESULT_TEXT_LIMIT
-export const ERROR_MESSAGE_LIMIT = 1000; // = 上游 roster 的 ERROR_MESSAGE_LIMIT
 export const TAIL_LIMIT_DEFAULT = 8;     // = 上游 tail.js 的 TAIL_LIMIT_DEFAULT
 export const TAIL_LIMIT_MAX = 20;        // = 上游 tail.js 的 TAIL_LIMIT_MAX
 export const TAIL_TEXT_DEFAULT = 300;    // = 上游 tail.js 的 TAIL_TEXT_LIMIT_DEFAULT
 export const TAIL_TEXT_MAX = 1000;       // = 上游 tail.js 的 TAIL_TEXT_LIMIT_MAX
-
-/** 站内「正常收尾」的 termination.reason 集合（对齐 runner 的 STATION_OK_BUT_ENGINE_FAILED 反向 + 引擎收尾）。 */
-export const STATION_OK_REASONS = new Set(['end_turn', 'judge_done', 'no_tool', 'continuation_exhausted']);
-/** DB 里仍算「活着」的 run 状态（其余皆终态）。 */
-export const ACTIVE_STATUSES = new Set(['queued', 'running', 'cancelling']);
 
 /** 控制面支持的读/写动作（`run` 不经这里——runner 的 `execute` 包装让 `run` 走上游 executeTool）。 */
 export const CONTROL_ACTIONS = new Set(['list', 'status', 'result', 'tail', 'cancel']);
@@ -42,64 +47,12 @@ const reasonOf = (termination) => {
   return typeof r === 'string' ? r : undefined;
 };
 
-/**
- * DB 行（经 `normalizeChildRow` 归一后的 camel 形状：`status` / `termination` / `startedAt`）→ 名册 `state`。
- *
- * · 活跃（queued / running / cancelling）⇒ `started_at` 有值 = `running`，否则 = `queued`；
- * · 终态且 `termination.reason === 'aborted'` ⇒ `aborted`（不论 status 是 finished 还是 failed：
- *   被心跳停下来的子会以 aborted 收尾，这是本站唯一能把「人为停」读出来的信号）；
- * · `status === 'finished'` 且 reason ∈ 正常收尾集合 ⇒ `completed`；
- * · 其余（`failed`、`max_rounds_cap`、`stall`、以及站内被归一为 `failed` 的超时家族）⇒ `failed`。
- *
- * 与上游 `TERMINATION_TO_STATE` 的差异是**有意**的：站内没有 `timeout` state（超时在 `rosterTerminationForCode`
- * 已归成 aborted/failed），且 `no_tool`/`continuation_exhausted` 在站内是正常收尾（上游表里缺省落 failed）。
- */
-export function stateFromDb(row = {}) {
-  const status = row.status;
-  if (ACTIVE_STATUSES.has(status)) return row.startedAt ? 'running' : 'queued';
-  const reason = reasonOf(row.termination);
-  if (reason === 'aborted') return 'aborted';
-  if (status === 'finished' && STATION_OK_REASONS.has(reason)) return 'completed';
-  return 'failed';
-}
-
 const toMs = (d) => (d instanceof Date ? d.getTime() : (d == null ? null : Number(d)));
 /** 截断：返回 `{ text, truncated }`，未截断时 `truncated=false`（调用方据此决定写不写 `resultTruncated` 键）。 */
 function clip(text, limit) {
   const s = typeof text === 'string' ? text : '';
   if (s.length <= limit) return { text: s, truncated: false };
   return { text: s.slice(0, limit), truncated: true };
-}
-
-/**
- * 单条 DB 行 + 已取到的 `resultText`（终稿原文，未截）→ 上游 RosterRecord 形状（只写有值的键）。
- *
- * `resultText` 由调用方喂（DB 版从 `fetchRunAssistantText` 取），这里只负责**截断 + 键裁剪**，
- * 因此可脱离 DB 直接单测。`deadlineAt` 站内不存 ⇒ 省略；`transcriptPath` 不给假路径（DB 版 tail 不需要）⇒ 省略。
- */
-export function rosterRecordFromDb(row = {}, { resultText } = {}) {
-  const record = {
-    runId: `sub-${row.childSessionId}`,
-    state: stateFromDb(row),
-    // createdAt / updatedAt 是名册的水位字段（库只比较不解释）：createdAt=queued_at、updatedAt=ended_at??started_at??queued_at。
-    createdAt: toMs(row.queuedAt),
-    updatedAt: toMs(row.endedAt ?? row.startedAt ?? row.queuedAt),
-  };
-  if (row.parentRunId) record.parentRunId = row.parentRunId;
-  if (row.cwd) record.cwd = row.cwd;
-  if (row.model) record.model = row.model;
-  const termReason = reasonOf(row.termination);
-  if (termReason !== undefined) record.termination = termReason;
-  if (row.endedAt != null) record.endedAt = toMs(row.endedAt);
-  // 活跃子没有终稿：`resultText` 传 null/undefined ⇒ 不写这两个键。
-  if (typeof resultText === 'string') {
-    const { text, truncated } = clip(resultText, RESULT_TEXT_LIMIT);
-    record.resultText = text;
-    if (truncated) record.resultTruncated = true;
-  }
-  const errMessage = typeof row.error?.message === 'string' ? row.error.message : null;
-  if (errMessage) record.errorMessage = clip(errMessage, ERROR_MESSAGE_LIMIT).text;
-  return record;
 }
 
 /** 上游 `tail.js#bound`：超长时末位换 `…`（长度恒 ≤ limit；limit ≤ 1 时只回省略号）。 */
@@ -222,29 +175,8 @@ export function projectTailRows(foldedRecords = [], { limit = TAIL_LIMIT_DEFAULT
 
 // ── DB 作用域取数 ───────────────────────────────────────────────────────────────
 
-/** 归一化后的单条子行（`chat_sessions` × `runs` 联表）→ 本模块内部 snake→camel 形状，喂给纯映射函数。 */
-function normalizeChildRow(raw) {
-  return {
-    childSessionId: raw.child_session_id,
-    parentRunId: raw.parent_run_id ?? undefined,
-    cwd: raw.cwd ?? undefined,
-    runId: raw.run_id,
-    model: raw.model ?? undefined,
-    termination: raw.termination ?? null,
-    status: raw.status,
-    error: raw.error ?? null,
-    queuedAt: raw.queued_at,
-    startedAt: raw.started_at,
-    endedAt: raw.ended_at,
-  };
-}
-
-// SELECT 口径：联 `chat_sessions`（作用域 = parent_session_id + kind='subagent'）与 `runs`
-// （子 max_attempts=1 ⇒ 每子会话恰一行；仍 `ORDER BY queued_at DESC LIMIT 1` 兜底）。
-const CHILD_SELECT_COLUMNS = `
-       s.id AS child_session_id, s.parent_run_id, s.cwd,
-       r.id AS run_id, r.model, r.termination, r.status, r.error,
-       r.queued_at, r.started_at, r.ended_at`;
+// `normalizeChildRow` / `CHILD_SELECT_COLUMNS` / `LIST_CHILDREN_SQL` / `SINGLE_CHILD_SQL` 已从
+// `./subagent-roster.js` import（#270101-01，与 UI 读侧 `delegation.js` 共用）。以下仅留控制面专用 SQL。
 
 // 一条语句同时拿「父是否本容器当前有效认领」+ 父会话 id：claim 谓词逐字同 internal.js#assertClaimToken
 // （`lease_until > now()`），只是把父 run 的 session / 属主 / 属主容器一并带出，省两次往返。
@@ -254,21 +186,6 @@ const PARENT_GATE_SQL = `
     JOIN chat_sessions s ON s.id = r.session_id
     JOIN run_queue q ON q.run_id = r.id
    WHERE r.id = $1 AND q.lease_until > now()
-   LIMIT 1`;
-
-const LIST_CHILDREN_SQL = `
-  SELECT ${CHILD_SELECT_COLUMNS}
-    FROM chat_sessions s
-    JOIN runs r ON r.session_id = s.id
-   WHERE s.parent_session_id = $1 AND s.kind = 'subagent'
-   ORDER BY r.queued_at ASC`;
-
-const SINGLE_CHILD_SQL = `
-  SELECT ${CHILD_SELECT_COLUMNS}
-    FROM chat_sessions s
-    JOIN runs r ON r.session_id = s.id
-   WHERE s.id = $1 AND s.kind = 'subagent' AND s.parent_session_id = $2
-   ORDER BY r.queued_at DESC
    LIMIT 1`;
 
 // 行数上限窗口（#1304 T11a 评审 P2-7）：长子账本可能上千行，全量读会拖过 worker 的 15s ipcRequest 超时。

@@ -1051,7 +1051,7 @@ jail 根 ≠ cwd」的调用方兜底的附加闸，不是安全边界；见 §6
 > worker 的真 run：父 worker 的 `runChild` 现在是**远程薄壳**——经 IPC 发 `subagent_run_request`、等
 > `subagent_run_response`（§5、§18.7）。下面凡描述「同进程 `runToolLoop` 重入、父侧 `CHILD_SYSTEM_PROMPT`/`childTools`
 > 装配、父内 deadline 定时器、`onChildLiveness` 保活、每子 `writer` 覆盖、`SUBAGENT_ABORT`」的陈述，均**被 §18.7 取代**。
-> 引擎契约（§18.2）与字节布局（§18.3）仍成立：子 worker 写的是**同一份**账本镜像，`withLedgerMirror` 保留到 #1304/T11 改读 DB。
+> 引擎契约（§18.2）与字节布局（§18.3）仍成立：子 worker 写的是**同一份**账本镜像。#1304/T11 已把 delegate 工具读侧、**#270101-01 已把 portal UI 的 `GET`** 都改读 DB；`withLedgerMirror` 写侧保留，待后续另单撤除（读侧均不再读这份文件）。
 
 > 来源：2026-11-08 那份带日期设计稿（v0.1.57 于 2026-11-09 落地并真机验收），已消化进本节并删除（2026-12-13）。那张单剩下的内容住在哪：**读侧**（两个端点、`activity` 投影、成本红线、前端消费口径）在 **portal.md §4.4c**；四个 env 开关在 **env.md**；住在**这里**的是宿主侧——子为什么长成这样、引擎强制宿主做什么、字节落在哪、哪几条边界不许当 bug 修。
 
@@ -1176,7 +1176,7 @@ usage 与保活（M1 后）：子是**自己的一条 run**，其 usage 落在**
 名册文件。本站把 delegate 的**读侧真相改成 DB**：宿主 `runner/lib/delegation.js` 的 `execute` 包装拦下这五个 action
 （`run` 不变），转 `subagent_control_request`（§5 IPC 表）→ agentd `subagentControlRequest` 代父发
 `POST /api/internal/subagent-control` → portal `controlSubagent` 读 DB。**判据**：删名册文件后五个 action 仍回答正确。
-名册文件此后只是引擎自身簿记（reconcile/租约）与 portal UI `GET /api/sessions/:id/delegates` 的数据源（§18.3）。
+名册文件此后只是引擎自身簿记（reconcile/租约）；**#270101-01 起 portal UI 的 `GET /api/sessions/:id/delegates` 也已改读 DB**（portal.md §4.4c），名册文件不再是任何端点的数据源（`withLedgerMirror` 写侧保留待后续另单撤除）。
 
 - 作用域按**父会话**（`chat_sessions.parent_session_id`），不按父 run ⇒ 修了文件读侧的跨 run 盲点。
 - `state` 封闭 5 值映射（不发明 `timeout`/`interrupted`）；`cancel` 是唯一写（置 `cancelling`，不直写 finished）。
