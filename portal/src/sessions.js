@@ -504,12 +504,14 @@ export async function listSessionsPaged(
  *   ——一次性切换与旧端点退役归迁移切片（§8.5），不在本单；agent_api 的创建路径（agent-api.js 自带
  *   INSERT）也不经过这里，行为逐字不变。
  */
-export async function createSession(pool, { userId, projectId, title, config, subjectType, subjectId, mode, subjectDeps }) {
+export async function createSession(pool, { userId, projectId, title, config, subjectType, subjectId, mode, subjectDeps, log = console }) {
   // 判空口径（#1379 评审）：统一 `String(...).trim()`——**空串与纯空白串一律当「没带」**⇒ 走既有 cwd 路径
   //   （与旧客户端 '' 字段的既有行为逐字一致，不给空白串开第二把尺）；非空但类型不对（数字/布尔等）
   //   原样交给解析器，由它的 typeof 判据当场 400 `validation_failed`（field=subject_type，fail-loud）。
+  // PR #1396 复审 nit 2：`log` 入参必须透传给 createSubjectSession——它里面的只读票复验拒答审计
+  //（auditRevalidateRejection）是 best-effort 告警面，不透传则告警绕过调用方的 ctx.log 默默走 console。
   if (subjectType != null && String(subjectType).trim() !== '') {
-    return createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps, config });
+    return createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps, config, log });
   }
   const cwd = validateSessionCwd(projectId);
   const name = CWD_RE.exec(cwd)[1];
@@ -1291,6 +1293,10 @@ export async function postMessage(pool, {
   //  没被 notify_blocked_at 挡住、属主用户 active」在**本事务**里复核（会话行已 FOR UPDATE）。
   //  默认 false ⇒ 用户面发消息与教练/宏的既有行为逐字不变（不多问一句、不多一条 409）。
   requireAcceptingNotifications = false,
+  //  PR #1396 复审 nit 2：`log` = 调用方的结构化日志（http 侧 ctx.log 形状）。只服务入队点只读票
+  //  复验拒答的 best-effort 审计告警（auditRevalidateRejection）：不透传则失败告警绕过 ctx.log
+  //  默默走 console，生产上「拒了什么」无声无息。缺省 console ⇒ 既有调用方行为逐字不变。
+  log = console,
 }) {
   // 体校验（与 handlePostMessage 的前置校验同一函数；此处兜底，保证直接调用者也拿不到非法数据）
   const valid = validateMessageBody({ content, attachments });
@@ -1427,7 +1433,7 @@ export async function postMessage(pool, {
         });
       } catch (err) {
         if (err?.name !== 'ProjectsRoError') throw err;
-        await auditRevalidateRejection({ pool, actorId: userId, point: 'enqueue', applicationId: roParts.applicationId, reportUserId: roParts.reportUserId, code: err.code });
+        await auditRevalidateRejection({ pool, actorId: userId, point: 'enqueue', applicationId: roParts.applicationId, reportUserId: roParts.reportUserId, code: err.code, log });
         throw new SessionError(err.code, err.message, { httpStatus: err.httpStatus, details: err.details, en: err.en });
       }
     }

@@ -162,7 +162,7 @@ test('application：间接主管（隔一级）无会话——supervisor 判定�
   );
 });
 
-test('application：停用即撤销（PR #1396 B1）——owner 停用后主管只读会话与本人可写会话都拒；陌生人仍先撞 403 不泄露状态', async () => {
+test('application：停用即撤销（PR #1396 B1）——owner 停用后主管只读会话与本人可写会话都拒；陌生人仍先撞 403 不泄露状态；awaiting_credential 是活状态不拒（复审建议 2）', async () => {
   // 报告人（owner）停用 ⇒ 主管新建只读会话被拒（fail-closed，与 listAuthorizedCopies/authorizedReadonlySubject 同源）。
   await assert.rejects(
     () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, mode: 'readonly', actorId: SUP, deps: appDeps({ ownerStatus: 'disabled' }) }),
@@ -173,10 +173,13 @@ test('application：停用即撤销（PR #1396 B1）——owner 停用后主管�
     () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, actorId: OWNER, deps: appDeps({ ownerStatus: 'disabled' }) }),
     (e) => e.code === 'user_disabled' && e.httpStatus === 403,
   );
-  // awaiting_credential（未注册完成）同样拒：判据只认 active，缺 status 也拒（fail-closed）。
-  await assert.rejects(
-    () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, mode: 'readonly', actorId: SUP, deps: appDeps({ ownerStatus: 'awaiting_credential' }) }),
-    (e) => e.code === 'user_disabled');
+  // PR #1396 复审建议 2：awaiting_credential 与全仓「活状态」口径同源（#183/#185：工位/容器/工作区
+  // 都在，只待补 Git 凭据）⇒ **不是撤销态**，主管只读支与本人可写支都照常放行（旧口径只认 active，
+  // 会在删/换凭据时误拒会话、误删拷贝）。缺 status 仍拒（fail-closed，见下一断言）。
+  const roAwait = await resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, mode: 'readonly', actorId: SUP, deps: appDeps({ ownerStatus: 'awaiting_credential' }) });
+  assert.equal(roAwait.mode, 'readonly', '复审 2：owner awaiting_credential ⇒ 主管只读会话仍授权');
+  const rwAwait = await resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, actorId: OWNER, deps: appDeps({ ownerStatus: 'awaiting_credential' }) });
+  assert.equal(rwAwait.mode, 'writable', '复审 2：owner awaiting_credential ⇒ 本人可写会话仍授权');
   await assert.rejects(
     () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, mode: 'readonly', actorId: SUP, deps: { async getApplication() { return { id: APP_ID, owner_user_id: OWNER, kind: 'playground', status: 'active' }; }, async getUser() { return { id: OWNER, supervisor_id: SUP }; } } }),
     (e) => e.code === 'user_disabled', '假注入不建模 status ⇒ 未知真相也拒（fail-closed）');

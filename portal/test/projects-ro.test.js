@@ -20,7 +20,7 @@ import { validateRunCwd } from '../src/sessions.js';
 import {
   publishApplicationCopy, removeApplicationCopy, syncAuthorizedCopies, revokeReadonlyAccess,
   revalidateReadonlyRunTicket, projectsRoHostRoot, projectsRoCopyPath, PROJECTS_RO_MOUNT_KEY,
-  ProjectsRoError,
+  listAuthorizedCopies, authorizedReadonlySubject, ProjectsRoError,
 } from '../src/projects-ro.js';
 import { PROJECTS_RO_ROOT, parseProjectsRoRunCwd, createJail, JailError } from '../../runner/lib/file-tools.js';
 import { PROJECTS_RO_ROOT as SUBJECT_RESOLVER_RO_ROOT } from '../src/subject-resolver.js';
@@ -216,10 +216,11 @@ test('#1244 同步：非直属不拷贝（判据即查询，只认直属等值�
     assert.match(q.sql, /o\.supervisor_id = \$1/);
     assert.doesNotMatch(q.sql, /WITH RECURSIVE/i);
     assert.match(q.sql, /a\.status <> 'archived'/);
-    // PR #1396 评审 B1：授权集合判据必须含两侧 users.status——停用即撤销（报告人或主管任一停用，
-    // 拷贝面都不再授权）。删掉谓词 ⇒ 本钉死红，停用者的旧拷贝永不清除（revocation_not_persisted）。
-    assert.match(q.sql, /o\.status = 'active'/, 'B1：授权集合必须筛报告人 active');
-    assert.match(q.sql, /v\.status = 'active'/, 'B1：授权集合必须筛主管 active');
+    // PR #1396 评审 B1 + 复审建议 2：授权集合判据必须含两侧 users.status——停用即撤销（报告人或
+    // 主管任一进 disabled，拷贝面都不再授权）；「活状态」与全仓同口径 IN ('active','awaiting_credential')
+    //（issue #183/#185：awaiting_credential 只待补 Git 凭据，不是撤销态）。删谓词/改回 = 'active' ⇒ 本钉死红。
+    assert.match(q.sql, /o\.status IN \('active', 'awaiting_credential'\)/, 'B1/复审 2：授权集合必须筛报告人活状态口径');
+    assert.match(q.sql, /v\.status IN \('active', 'awaiting_credential'\)/, 'B1/复审 2：授权集合必须筛主管活状态口径');
 
     // 源内容变化 ⇒ 再同步计 refreshed（签名变化，重发布）。计数收紧（PR #1387 N5）：
     // state 里已有该 key ⇒ 只能记 refreshed === 1，published 必须回零（幂等重拷不充数）。
@@ -360,17 +361,86 @@ test('#1244 run 生命周期复验：放行态 / 撤销 403 / 拷贝缺失 410 /
     };
     assert.deepEqual(await revalidateReadonlyRunTicket({ ...base, pool: fakePool({ direct: true }) }),
       { allowed: true, cwd: base.cwd, reportUserId: RU });
-    // PR #1396 评审 B1：单主体复验判据同源于授权集合：报告人（o）停用 ⇒ 不命中 ⇒ subject_forbidden。
-    // （假池不建模谓词 ⇒ 这里钉 SQL 形状；停用真相驱动的拒答在 projects-ro-wiring.test.js ⑤ 按语义钉。）
+    // PR #1396 评审 B1 + 复审建议 1/2：单主体复验判据同源于授权集合（共用同一段 SQL）：两侧都按
+    // 活状态口径筛，**主管停用同样不命中**（旧形只筛 o.status ⇒ 主管 disabled + 报告人 active 时
+    // 单应用形撤销照撞 409、④ 也不拒停用主管）。假池不建模谓词 ⇒ 这里钉 SQL 形状；停用真相驱动的
+    // 拒答在下方语义用例与 projects-ro-wiring.test.js ⑤ 按语义钉。
     const poolShape = fakePool({ direct: true });
     await revalidateReadonlyRunTicket({ ...base, pool: poolShape });
-    assert.match(poolShape.calls.find((c) => /FROM applications a/.test(c.sql)).sql, /o\.status = 'active'/,
-      'B1：复验判据必须筛报告人 active');
+    const singleSql = poolShape.calls.find((c) => /FROM applications a/.test(c.sql)).sql;
+    assert.match(singleSql, /o\.status IN \('active', 'awaiting_credential'\)/, 'B1/复审 2：复验判据必须筛报告人活状态口径');
+    assert.match(singleSql, /JOIN users v ON v\.id = o\.supervisor_id/, '复审 1：单条形必须 JOIN 主管行（与集合形共用同一段判据 SQL）');
+    assert.match(singleSql, /v\.status IN \('active', 'awaiting_credential'\)/, '复审 1/2：单条形必须筛主管活状态口径');
     await assert.rejects(revalidateReadonlyRunTicket({ ...base, pool: fakePool({ direct: false }) }), (e) => e.code === 'subject_forbidden');
     await assert.rejects(revalidateReadonlyRunTicket({ ...base, cwd: `/run/erix/projects_ro/${RU}/app_other`, pool: fakePool({ direct: true }) }), (e) => e.code === 'cwd_mismatch');
     await assert.rejects(revalidateReadonlyRunTicket({ ...base, mode: 'writable', pool: fakePool({ direct: true }) }), (e) => e.code === 'mode_not_allowed');
     fs.rmSync(path.join(w.sup, 'projects_ro', RU), { recursive: true });
     await assert.rejects(revalidateReadonlyRunTicket({ ...base, pool: fakePool({ direct: true }) }), (e) => e.code === 'copy_missing');
+  } finally { cleanup(w.root); }
+});
+
+// PR #1396 复审建议 1/2（判据语义面）：两条授权查询共用同一段 SQL 后，假池按 users.status 语义建模
+// （同 projects-ro-wiring.test.js ⑤ 的手法）：SQL 带活状态谓词 ⇒ 按 truth 过滤；不带（或漂回只认
+// active 的旧口径）⇒ 行恒命中 ⇒ 下面「停用 ⇒ null / 撤销走通 / 拷贝移除」的断言必红，过滤不掩盖回归。
+test('PR #1396 复审建议 1/2（语义）：主管停用 ⇒ 单条形 null（复验 403、单应用形撤销走通）；awaiting_credential ⇒ 两侧仍授权', async () => {
+  const w = mkWorld();
+  try {
+    const LIVE = ['active', 'awaiting_credential'];
+    const truth = { ownerStatus: 'active', supStatus: 'active' };
+    const q = async (sql) => {
+      const text = String(sql).replace(/\s+/g, ' ');
+      if (/FROM applications a/.test(text)) {
+        const keepOwner = !/o\.status IN \('active', 'awaiting_credential'\)/.test(text) || LIVE.includes(truth.ownerStatus);
+        const keepSup = !/v\.status IN \('active', 'awaiting_credential'\)/.test(text) || LIVE.includes(truth.supStatus);
+        return { rows: keepOwner && keepSup
+          ? [{ application_id: APP, report_user_id: RU, owner_fde_name: 'alice', supervisor_fde_name: 'boss', kind: 'playground', updated_at: 'x' }]
+          : [] };
+      }
+      return { rows: [] };
+    };
+    const mk = () => ({ query: q, async connect() { return { query: q, release() {} }; } });
+    const base = {
+      userSpaceRoot: w.root, supervisorFdeName: 'boss', supervisorUserId: SU,
+      subjectType: 'application', subjectId: APP, mode: 'readonly',
+      cwd: `/run/erix/projects_ro/${RU}/${APP}`,
+    };
+    publishApplicationCopy({ userSpaceRoot: w.root, supervisorFdeName: 'boss', ownerFdeName: 'alice', reportUserId: RU, applicationId: APP });
+
+    // 两侧 active ⇒ 命中（现状不回退）。
+    assert.ok(await authorizedReadonlySubject({ pool: mk(), supervisorUserId: SU, applicationId: APP }));
+    // 两侧 awaiting_credential（活状态）⇒ 单条形仍命中、复验 ④ 过、同步不把拷贝当孤儿删（复审建议 2：
+    // 旧口径下 provisioner 删/换凭据会误删拷贝，翻回 active 又无人补）。
+    truth.ownerStatus = 'awaiting_credential'; truth.supStatus = 'awaiting_credential';
+    assert.ok(await authorizedReadonlySubject({ pool: mk(), supervisorUserId: SU, applicationId: APP }), '复审 2：报告人 awaiting_credential ⇒ 仍授权');
+    assert.deepEqual(await revalidateReadonlyRunTicket({ ...base, pool: mk() }), { allowed: true, cwd: base.cwd, reportUserId: RU },
+      '复审 2：复验 ④ 对活状态口径放行');
+    const state = {};
+    const rKeep = await syncAuthorizedCopies({ pool: mk(), userSpaceRoot: w.root, supervisorUserId: SU, supervisorFdeName: 'boss', state, log: { warn() {} } });
+    assert.equal(rKeep.removed, 0, `复审 2：awaiting_credential 不是孤儿（removed=${JSON.stringify(rKeep)}）`);
+    assert.ok(fs.existsSync(path.join(w.sup, 'projects_ro', RU, APP)), '复审 2：主管 awaiting_credential ⇒ 拷贝仍在盘');
+
+    // 主管 disabled（报告人活）⇒ 单条形必须 null（旧形缺 v 谓词 ⇒ 这里曾 HIT）。
+    truth.ownerStatus = 'active'; truth.supStatus = 'disabled';
+    assert.equal(await authorizedReadonlySubject({ pool: mk(), supervisorUserId: SU, applicationId: APP }), null,
+      '复审 1：主管停用 ⇒ 单条形判据 null');
+    assert.equal(await listAuthorizedCopies({ pool: mk(), supervisorUserId: SU }).then((r) => r.length), 0);
+    // 复验 ④ 拒停用主管；单应用形撤销不再撞 409 revocation_not_persisted，四步序走通到审计。
+    await assert.rejects(revalidateReadonlyRunTicket({ ...base, pool: mk() }), (e) => e.code === 'subject_forbidden', '复审 1：④ 必须按 status 拒停用主管');
+    publishApplicationCopy({ userSpaceRoot: w.root, supervisorFdeName: 'boss', ownerFdeName: 'alice', reportUserId: RU, applicationId: APP });
+    const audits = [];
+    const r = await revokeReadonlyAccess({
+      pool: mk(), userSpaceRoot: w.root, supervisorFdeName: 'boss', supervisorUserId: SU,
+      reportUserId: RU, applicationId: APP, reason: 'supervisor_disabled', actorId: 'admin-1',
+      audit: async (row) => { audits.push(row); }, log: { warn() {}, info() {} },
+    });
+    assert.deepEqual(r.steps, ['reject_new', 'cancel_runs', 'remove_copy', 'audit'], '复审 1：单应用形撤销 ① 现查主管 status，不再死在第一步');
+    assert.equal(audits[0].actorId, 'admin-1', 'S2：撤销审计 actor = 操作管理员（注入 audit 收到的是 actorId 形状）');
+    assert.ok(!fs.existsSync(path.join(w.sup, 'projects_ro', RU, APP)), '③ 拷贝已移除');
+    // 仅 disabled 才撤销：主管恢复活状态 ⇒ 同步重新发布（与上方「awaiting 不删」同一条收口的两面）。
+    truth.supStatus = 'awaiting_credential';
+    const rBack = await syncAuthorizedCopies({ pool: mk(), userSpaceRoot: w.root, supervisorUserId: SU, supervisorFdeName: 'boss', state: {}, log: { warn() {} } });
+    assert.equal(rBack.published, 1, `恢复活状态 ⇒ 重新发布：${JSON.stringify(rBack)}`);
+    assert.ok(fs.existsSync(path.join(w.sup, 'projects_ro', RU, APP)));
   } finally { cleanup(w.root); }
 });
 

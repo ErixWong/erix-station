@@ -364,22 +364,40 @@ async function reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log = cons
     await syncAuthorizedCopies({ pool, fs: fsx, userSpaceRoot, supervisorUserId: supervisorId, supervisorFdeName, state: projectsRoSyncStates.get(supervisorId) });
   };
   const revokePair = async (supervisorId, reportUserId, reason) => {
-    const supervisorFdeName = await fdeOf(supervisorId); // 无工位名时 revoke 内部删拷贝会跳过拼接域（fde 缺失 ⇒ 无目录可删）
+    const supervisorFdeName = await fdeOf(supervisorId);
+    // PR #1396 复审建议 3：**无工位名 ⇒ 直接返回**（与 syncSupervisor 同形）。旧注释说「无工位名时
+    // revoke 内部删拷贝会跳过拼接域」是错的：revoke ③ 的 projectsRoCopyPath 对非字符串 fde 名
+    // 当场抛 validation_failed 400（userSpaceDir 段名判据），冒到 reconcile 外只会留一条降级告警，
+    // 还把同轮后面每一条 revokePair 全带死（for 循环不再执行）。拷贝域根本不存在（挂载源也没有）
+    // ⇒ 无目录可删、无新 run 可拦（④/⑤ 复验对无工位主管本就 fail-closed），早返回才是真话。
+    if (!supervisorFdeName) return;
     // PR #1396 评审 S2：撤销台账的 actor 是**操作的管理员**（调用方透传），不再把旧主管本人记成撤销人。
     await revokeReadonlyAccess({ pool, fs: fsx, userSpaceRoot, supervisorUserId: supervisorId, supervisorFdeName, reportUserId, reason, actorId, audit: auditFn, log });
   };
   const reportsOf = async (supervisorId) => (await pool.query(`SELECT id FROM users WHERE supervisor_id = $1`, [supervisorId])).rows.map((r) => r.id);
   const supChanged = String(supOld ?? '') !== String(supNew ?? '');
-  const disabledNow = b.status === 'active' && after.status === 'disabled';
-  const enabledNow = b.status === 'disabled' && after.status === 'active';
+  // PR #1396 复审建议 2（口径对齐）：「活状态」全仓口径是 users.status ∈ {active, awaiting_credential}
+  //（issue #183/#185；projects-ro 授权 SQL 与 subject-resolver 的 owner 判据同源）。PATCH 只能写
+  // active/disabled（awaiting_credential 只由 provisioner/git-credential 翻），故对 reconcile 而言：
+  // 「进 disabled」= 撤销（**不论 from 是 active 还是 awaiting_credential**——旧写法只认 from active，
+  // 停用一名 awaiting_credential 的用户会漏撤其拷贝）；「出 disabled」= 恢复授权。
+  const disabledNow = b.status !== 'disabled' && after.status === 'disabled';
+  const enabledNow = b.status === 'disabled' && after.status !== 'disabled';
   const fdeRenamed = typeof b.fde_name === 'string' && b.fde_name !== after.fde_name;
   if (supChanged) {
     if (supOld) await revokePair(supOld, targetUserId, 'supervisor_id_revoked');
     if (supNew) await syncSupervisor(supNew);
   }
   if (disabledNow) {
-    if (supNew) await revokePair(supNew, targetUserId, 'report_disabled');
-    for (const reportId of await reportsOf(targetUserId)) await revokePair(targetUserId, reportId, 'supervisor_disabled');
+    // PR #1396 复审建议 3：停用收口是**多条独立撤销**（目标在下级手里的拷贝 + 下级在目标手里的拷贝），
+    // 逐条 try/catch 不互相拖累：一条失败（rm EIO / 假盘/真盘抖）只告警，后面的下级照常收敛——
+    // 拷贝面是幂等派生物，生命周期各点复验 fail-closed 兑底，一条残拷贝不是权限逃逸。
+    const safeRevokePair = async (supervisorId, reportUserId, reason) => {
+      try { await revokePair(supervisorId, reportUserId, reason); }
+      catch (err) { log.warn?.(`[admin] projects_ro revoke failed (${reason}: supervisor=${supervisorId} report=${reportUserId}): ${String(err?.message ?? err)}`); }
+    };
+    if (supNew) await safeRevokePair(supNew, targetUserId, 'report_disabled');
+    for (const reportId of await reportsOf(targetUserId)) await safeRevokePair(targetUserId, reportId, 'supervisor_disabled');
   } else if (enabledNow) {
     if (supNew) await syncSupervisor(supNew);
     if ((await reportsOf(targetUserId)).length > 0) await syncSupervisor(targetUserId);
@@ -1125,8 +1143,19 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
       if (nextSupervisorId != null) {
         // PR #1396 评审 N1：成环判据必须**在锁内**——不加 FOR UPDATE 时，两个并发 PATCH（A 挂 B、B 挂 A）
         // 各自读到「对方无上级」双双通过，落库成二元环（目标行已锁串行不了对方的目标=我的上级）。
-        // 锁序固定「目标 → 新上级」，与成环的另一次 PATCH 互斥；真死锁交给 PG 抱错回滚（重试即可）。
-        const supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1 FOR UPDATE`, [nextSupervisorId]);
+        // 锁序固定「目标 → 新上级」；并发互挂（A→B × B→A）时这是真死锁形态（PG 40P01）：死锁方
+        // 整体回滚，输的那次 PATCH 的结局与「串行执行」相同——对方已先落库，自己再落就是二元成环，
+        // 所以把锁获取点的 40P01 翻成同一条 supervisor_cycle 409（PR #1396 复审 nit 1：不再暴 500）。
+        // 只在这一句兜：它是本路径已知的唯一互挂点，其余死锁照旧上抛（长度 ≥3 的环不在本单范围）。
+        let supRow;
+        try {
+          supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1 FOR UPDATE`, [nextSupervisorId]);
+        } catch (err) {
+          if (err?.code === '40P01') {
+            throw new AdminError('supervisor_cycle', '并发互挂：A 的上级是 B 时，B 的上级不能再是 A（事务已回滚，未写入）', { en: 'concurrent mutual supervision (deadlock detected, rolled back): two users cannot supervise each other', httpStatus: 409, details: { field: 'supervisor_id' } });
+          }
+          throw err;
+        }
         if (!supRow.rows[0]) {
           throw new AdminError('validation_failed', `supervisor_id ${nextSupervisorId} 对应的用户不存在`, { en: `user ${nextSupervisorId} does not exist to be a supervisor`, httpStatus: 400, details: { field: 'supervisor_id' } });
         }

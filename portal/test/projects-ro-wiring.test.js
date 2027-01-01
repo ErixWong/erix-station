@@ -285,15 +285,19 @@ test('#1244-P10 建会话点（createSession mode=readonly）：授权已撤/拷
 // ---------------------------------------------------------------------------
 
 /**
- * 假池按 **users.status 语义**建模授权查询：只有 SQL 带了 `o.status = 'active'` / `v.status = 'active'`
- * 谓词，停用侧才被过滤掉。这样若判据漏掉 status 谓词（回归），停用者的授权行照样命中 ⇒
- * 撤销 ① 抛 revocation_not_persisted / claim 票照发 ⇒ 下面的用例失败——过滤不掩盖真失败。
+ * 假池按 **users.status 语义**建模授权查询：只有 SQL 带了活状态谓词
+ * `o.status IN ('active','awaiting_credential')` / `v.status IN (...)`（PR #1396 复审建议 1/2：
+ * 两条判据同源共一段 SQL，口径与全仓对齐 #183/#185），停用侧（disabled）才被过滤掉。这样若判据
+ * 漏掉 status 谓词或漂回只认 active 的旧口径（回归），停用者的授权行照样命中 ⇒ 撤销 ① 抛
+ * revocation_not_persisted / claim 票照发 / 断言必红——过滤不掩盖真失败；awaiting_credential 侧
+ * 命中与否同样受真值控制（建议 2：它是活状态，误删拷贝的用例在这里钉）。
  */
+const LIVE_STATUSES = ['active', 'awaiting_credential'];
 function statusAwareAuthHandler(truth, row) {
   return (sql) => {
     if (/FROM applications a/.test(sql)) {
-      const keepOwner = !/o\.status = 'active'/.test(sql) || truth.ownerStatus === 'active';
-      const keepSup = !/v\.status = 'active'/.test(sql) || truth.supStatus === 'active';
+      const keepOwner = !/o\.status IN \('active', 'awaiting_credential'\)/.test(sql) || LIVE_STATUSES.includes(truth.ownerStatus);
+      const keepSup = !/v\.status IN \('active', 'awaiting_credential'\)/.test(sql) || LIVE_STATUSES.includes(truth.supStatus);
       return { rows: keepOwner && keepSup ? [{ ...row }] : [] };
     }
     return null; // 未命中：交回调用方兜底
@@ -343,8 +347,8 @@ test('#1244-P10 B1（PR #1396）：报告人停用 ⇒ reconcile 撤销四步序
     // 撤销四步序：①授权现查 → ②停活跃 run → ④审计（③删拷贝看盘）；任何一环缺 status 谓词都会让 ① 抛、后面全没。
     assert.ok(iCommit >= 0 && iApp >= 0 && iApp < iCancel && iCancel < iRevokeAudit,
       `停用路径必须走通 revoke ①→②→④：${[iCommit, iApp, iCancel, iRevokeAudit]}`);
-    assert.match(c[iApp].sql, /o\.status = 'active'/, '授权集合判据必须带报告人 status 谓词');
-    assert.match(c[iApp].sql, /v\.status = 'active'/, '授权集合判据必须带主管 status 谓词');
+    assert.match(c[iApp].sql, /o\.status IN \('active', 'awaiting_credential'\)/, '授权集合判据必须带报告人活状态谓词（复审建议 2 口径）');
+    assert.match(c[iApp].sql, /v\.status IN \('active', 'awaiting_credential'\)/, '授权集合判据必须带主管活状态谓词（复审建议 2 口径）');
     const revokeAudit = audits.find((a) => a.action === 'projects_ro.revoke');
     assert.equal(revokeAudit.details.reason, 'report_disabled');
     assert.equal(revokeAudit.actor, 'admin-1', 'S2：撤销审计 actor = 操作管理员');
@@ -417,8 +421,8 @@ test('#1244-P10 B1（PR #1396）：报告人停用 ⇒ 新只读 run 在 claim �
     if (/UPDATE run_queue q/.test(sql) && /FOR UPDATE SKIP LOCKED/.test(sql)) return { rows: [{ ...CLAIMED }] };
     if (/^UPDATE runs r SET model/.test(sql)) return { rows: [{ ...RUN_ROW }] };
     if (/FROM applications a/.test(sql)) {
-      // 报告人停用：带谓词 ⇒ 空集（授权已撤）；不带谓词（回归）⇒ 行返回、票照发。
-      const honorsOwnerStatus = /o\.status = 'active'/.test(sql);
+      // 报告人停用：带活状态谓词 ⇒ 空集（授权已撤）；不带谓词（回归）⇒ 行返回、票照发。
+      const honorsOwnerStatus = /o\.status IN \('active', 'awaiting_credential'\)/.test(sql);
       return { rows: honorsOwnerStatus ? [] : [{ application_id: APP, report_user_id: TARGET, owner_fde_name: 'alice' }] };
     }
     if (/UPDATE chat_sessions SET last_seq/.test(sql)) return { rows: [{ last_seq: 3 }] };
@@ -432,4 +436,250 @@ test('#1244-P10 B1（PR #1396）：报告人停用 ⇒ 新只读 run 在 claim �
   assert.equal(ticket, null, '停用报告人的授权真值已撤 ⇒ 票不许送达（若判据漏 status，此处会拿到票）');
   assert.ok(idxOf(d.calls, /UPDATE runs SET status='finished'/) >= 0, '被拒 ⇒ 就地终态化');
   assert.ok(d.calls.some((c) => /INSERT INTO audit_log/.test(c.sql) && /revalidate_rejected@claim:subject_forbidden/.test(String(c.params?.[3]))));
+});
+
+// ---------------------------------------------------------------------------
+// ⑥ PR #1396 复审建议 1/2：主管侧 status 谓词与「活状态」口径在生产调用点的语义钉死
+// ---------------------------------------------------------------------------
+
+test('#1244-P10 复审建议 1：主管停用（报告人 active）⇒ 单条形判据不命中，claim 点拒票 + 就地终态（修复前单条形缺 v 谓词，此处会照发）', async () => {
+  const truth = { ownerStatus: 'active', supStatus: 'disabled' };
+  const auth = statusAwareAuthHandler(truth, { application_id: APP, report_user_id: TARGET, owner_fde_name: 'alice' });
+  const { pool, d } = claimPool((sql) => {
+    if (/UPDATE run_queue q/.test(sql) && /FOR UPDATE SKIP LOCKED/.test(sql)) return { rows: [{ ...CLAIMED }] };
+    if (/^UPDATE runs r SET model/.test(sql)) return { rows: [{ ...RUN_ROW }] };
+    const hit = auth(sql);
+    if (hit) return hit;
+    if (/UPDATE chat_sessions SET last_seq/.test(sql)) return { rows: [{ last_seq: 3 }] };
+    return { rows: [] };
+  });
+  const ticket = await claimRun(pool, {
+    container: { id: 'c1', fde_name: 'bossnew' }, user: { id: SUP_NEW },
+    signal: { aborted: true }, log: { warn() {} },
+  });
+  assert.equal(ticket, null, '主管停用 ⇒ 授权真值已撤，票不许送达（单条形判据必须带 v.status 谓词）');
+  assert.ok(idxOf(d.calls, /UPDATE runs SET status='finished'/) >= 0, '被拒 ⇒ 就地终态化');
+  assert.ok(d.calls.some((c) => /INSERT INTO audit_log/.test(c.sql) && /revalidate_rejected@claim:subject_forbidden/.test(String(c.params?.[3]))));
+});
+
+test('#1244-P10 复审建议 2：两侧 awaiting_credential（活状态，#183/#185）⇒ 授权仍命中，claim 票照发（判据漂回只认 active 时此处误撤）', async () => {
+  const truth = { ownerStatus: 'awaiting_credential', supStatus: 'awaiting_credential' };
+  const auth = statusAwareAuthHandler(truth, { application_id: APP, report_user_id: TARGET, owner_fde_name: 'alice' });
+  const { pool, d } = claimPool((sql) => {
+    if (/UPDATE run_queue q/.test(sql) && /FOR UPDATE SKIP LOCKED/.test(sql)) return { rows: [{ ...CLAIMED }] };
+    if (/^UPDATE runs r SET model/.test(sql)) return { rows: [{ ...RUN_ROW }] };
+    const hit = auth(sql);
+    if (hit) return hit;
+    if (/UPDATE chat_sessions SET last_seq/.test(sql)) return { rows: [{ last_seq: 3 }] };
+    return { rows: [] };
+  });
+  const ticket = await claimRun(pool, {
+    container: { id: 'c1', fde_name: 'bossnew' }, user: { id: SUP_NEW },
+    signal: { aborted: true }, log: { warn() {} },
+  });
+  assert.notEqual(ticket, null, 'awaiting_credential 是活状态 ⇒ 票必须送达（缺凭据 ≠ 撤销）');
+  assert.ok(idxOf(d.calls, /UPDATE runs SET status='finished'/) === -1, '活状态不得触发就地终态');
+  assert.ok(!d.calls.some((c) => /INSERT INTO audit_log/.test(c.sql) && /revalidate_rejected/.test(String(c.params?.[3]))), '活状态不记撤销审计');
+});
+
+test('#1244-P10 复审建议 2（口径对齐）：PATCH awaiting_credential→disabled ⇒ disabledNow 按「非 disabled → disabled」触发，撤销四步序走通（旧口径 from 只认 active 会漏撤）', async () => {
+  const root = mkRoot(); // bossold（直属主管）此刻持有 TARGET 的拷贝
+  try {
+    const d = recordingDispatch();
+    const FDE = { [TARGET]: 'alice', [SUP_OLD]: 'bossold' };
+    const CURRENT = {
+      id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false,
+      file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true,
+      must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false,
+      role_id: 'role-fde', role_name: 'fde', is_admin: false, fde_name: 'alice', status: 'awaiting_credential',
+      locale: 'zh-CN', supervisor_id: SUP_OLD,
+    };
+    const truth = { ownerStatus: 'awaiting_credential', supStatus: 'active' };
+    const audits = [];
+    const auth = statusAwareAuthHandler(truth, { application_id: APP, report_user_id: TARGET, owner_fde_name: 'alice', supervisor_fde_name: 'bossold', kind: 'playground', updated_at: 'x' });
+    d.handler = (sql, params) => {
+      if (/FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(sql)) return { rows: [{ ...CURRENT }] };
+      if (/WITH updated AS/.test(sql) && /UPDATE users SET/.test(sql)) {
+        truth.ownerStatus = 'disabled';
+        return { rows: [{ ...CURRENT, status: 'disabled', created_at: new Date(), last_activity_at: null, totp_enabled: false }] };
+      }
+      if (/INSERT INTO audit_log/.test(sql)) { audits.push({ actor: params[0], action: params[1], details: JSON.parse(params[3]) }); return { rows: [] }; }
+      if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: FDE[params[0]] ?? null }] };
+      if (/SELECT id FROM users WHERE supervisor_id = \$1/.test(sql)) return { rows: [] };
+      const hit = auth(sql);
+      if (hit) return hit;
+      if (/FROM runs r/.test(sql)) return { rows: [{ id: 'run-ro-1', session_id: 'sess-ro', run_status: 'running', queue_status: 'claimed', claimed_at: 'ts', attempts: 1 }] };
+      if (/UPDATE chat_sessions SET last_seq/.test(sql)) return { rows: [{ last_seq: 9 }] };
+      return { rows: [] };
+    };
+    const pool = { query: d.run, async connect() { return { query: d.run, release() {} }; } };
+    await updateUser(pool, TARGET, { status: 'disabled' }, { actorId: 'admin-1', config: { userSpaceRoot: root }, log: { warn() {} } });
+    const revokeAudit = audits.find((a) => a.action === 'projects_ro.revoke');
+    assert.ok(revokeAudit, 'from=awaiting_credential 的停用也是撤销：四步序审计必须落账（旧 disabledNow 只认 from active ⇒ 漏撤）');
+    assert.equal(revokeAudit.details.reason, 'report_disabled');
+    assert.ok(!fs.existsSync(path.join(root, 'bossold', 'projects_ro', TARGET)), '主管手里的拷贝已移除');
+  } finally { cleanup(root); }
+});
+
+// ---------------------------------------------------------------------------
+// ⑦ PR #1396 复审建议 3：revokePair 的空值守卫与「逐条不互相拖累」
+// ---------------------------------------------------------------------------
+
+const BOB = 'd4000000-0000-4000-8000-000000000007'; // TARGET 的直属下级（bob）
+
+test('#1244-P10 复审建议 3：主管（被停用的目标）无 fde_name ⇒ revokePair 直接跳过（不再 400 冒泡、不产生半截撤销），同轮其余撤销照常', async () => {
+  const root = mkRoot(); // bossold（TARGET 的上级）此刻持有 TARGET 的拷贝
+  try {
+    const d = recordingDispatch();
+    // TARGET 是「没工位的主管」：fde_name NULL（未注册），fdeOf(TARGET)=null。
+    const FDE = { [TARGET]: null, [SUP_OLD]: 'bossold' };
+    const CURRENT = {
+      id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false,
+      file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true,
+      must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false,
+      role_id: 'role-fde', role_name: 'fde', is_admin: false, fde_name: null, status: 'active',
+      locale: 'zh-CN', supervisor_id: SUP_OLD,
+    };
+    const truth = { ownerStatus: 'active', supStatus: 'active' };
+    const audits = [];
+    const warnings = [];
+    const auth = statusAwareAuthHandler(truth, { application_id: APP, report_user_id: TARGET, owner_fde_name: 'x', supervisor_fde_name: 'bossold', kind: 'playground', updated_at: 'x' });
+    d.handler = (sql, params) => {
+      if (/FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(sql)) return { rows: [{ ...CURRENT }] };
+      if (/WITH updated AS/.test(sql) && /UPDATE users SET/.test(sql)) {
+        truth.ownerStatus = 'disabled'; truth.supStatus = 'disabled';
+        return { rows: [{ ...CURRENT, status: 'disabled', created_at: new Date(), last_activity_at: null, totp_enabled: false }] };
+      }
+      if (/INSERT INTO audit_log/.test(sql)) { audits.push({ actor: params[0], action: params[1], details: JSON.parse(params[3]) }); return { rows: [] }; }
+      if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: FDE[params[0]] ?? null }] };
+      if (/SELECT id FROM users WHERE supervisor_id = \$1/.test(sql)) return { rows: params[0] === TARGET ? [{ id: BOB }] : [] };
+      const hit = auth(sql);
+      if (hit) return hit;
+      if (/FROM runs r/.test(sql)) return { rows: [] };
+      return { rows: [] };
+    };
+    const pool = { query: d.run, async connect() { return { query: d.run, release() {} }; } };
+    await updateUser(pool, TARGET, { status: 'disabled' }, { actorId: 'admin-1', config: { userSpaceRoot: root }, log: { warn: (m) => warnings.push(String(m)) } });
+    // 上级的撤销照常走通（report_disabled）；以无工位主管为轴的 supervisor_disabled 整对跳过：
+    // 修复前 revoke ③ 对 fde_name=null 拼路径抛 validation_failed 400，从 reconcile 冒出来只会留
+    // 一条降级告警（本用例钉「无告警、无半截撤销查询」——旧形状在这里先查了 ①② 再炸 ③）。
+    assert.ok(audits.some((a) => a.action === 'projects_ro.revoke' && a.details.reason === 'report_disabled'), '上级手里的拷贝撤销照常');
+    assert.ok(!fs.existsSync(path.join(root, 'bossold', 'projects_ro', TARGET)));
+    const iCommit = idxOf(d.calls, /^COMMIT$/);
+    assert.ok(!d.calls.some((c, i) => i > iCommit && /FROM applications a/.test(c.sql) && c.params?.[0] === TARGET),
+      '无工位主管 ⇒ 这一对连撤销 ① 都不该发起（syncSupervisor 同形的早返回，而不是查了半截再抛）');
+    assert.deepEqual(warnings, [], `reconcile 不许有任何降级/告警：${JSON.stringify(warnings)}`);
+  } finally { cleanup(root); }
+});
+
+test('#1244-P10 复审建议 3：disabledNow 逐条 try/catch——第一条撤销（report_disabled）失败不拖死后续下级的 supervisor_disabled 撤销', async () => {
+  const root = mkRoot(); // bossold 持有 TARGET 的拷贝；再给 TARGET（作为主管）挂上 bob 的拷贝
+  fs.mkdirSync(path.join(root, 'alice', 'projects_ro', BOB, 'app_zzzzzzzzzzzzzzqr'), { recursive: true });
+  try {
+    const d = recordingDispatch();
+    const FDE = { [TARGET]: 'alice', [SUP_OLD]: 'bossold', [BOB]: 'bob' };
+    const CURRENT = {
+      id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false,
+      file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true,
+      must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false,
+      role_id: 'role-fde', role_name: 'fde', is_admin: false, fde_name: 'alice', status: 'active',
+      locale: 'zh-CN', supervisor_id: SUP_OLD,
+    };
+    const truth = { ownerStatus: 'disabled', supStatus: 'disabled' }; // COMMIT 即撤销（两侧视角都是 disabled=alice）
+    const audits = [];
+    const warnings = [];
+    const auth = statusAwareAuthHandler(truth, { application_id: APP, report_user_id: TARGET, owner_fde_name: 'alice', supervisor_fde_name: 'bossold', kind: 'playground', updated_at: 'x' });
+    d.handler = (sql, params) => {
+      if (/FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(sql)) return { rows: [{ ...CURRENT }] };
+      if (/WITH updated AS/.test(sql) && /UPDATE users SET/.test(sql)) {
+        return { rows: [{ ...CURRENT, status: 'disabled', created_at: new Date(), last_activity_at: null, totp_enabled: false }] };
+      }
+      if (/INSERT INTO audit_log/.test(sql)) { audits.push({ actor: params[0], action: params[1], details: JSON.parse(params[3]) }); return { rows: [] }; }
+      if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: FDE[params[0]] ?? null }] };
+      if (/SELECT id FROM users WHERE supervisor_id = \$1/.test(sql)) return { rows: params[0] === TARGET ? [{ id: BOB }] : [] };
+      const hit = auth(sql);
+      if (hit) return hit;
+      if (/FROM runs r/.test(sql)) {
+        if (params?.[0] === SUP_OLD) { const e = new Error('db down'); throw e; } // 第一条撤销死在 ②（模拟真盘/DB 抖）
+        return { rows: [] };
+      }
+      return { rows: [] };
+    };
+    const pool = { query: d.run, async connect() { return { query: d.run, release() {} }; } };
+    await updateUser(pool, TARGET, { status: 'disabled' }, { actorId: 'admin-1', config: { userSpaceRoot: root }, log: { warn: (m) => warnings.push(String(m)) } });
+    // ① 第一条失败 ⇒ 只留一条告警（旧形状在这里整段冒泡 ⇒ 后面的 for 全不执行 ⇒ ② 必红）。
+    assert.ok(warnings.some((w) => /revoke failed \(report_disabled/.test(w)), `第一条撤销失败要留痕：${JSON.stringify(warnings)}`);
+    // ② 后续下级照常收敛：bob 在停用主管（alice）手里的拷贝被移除，且撤销审计落账。
+    assert.ok(!fs.existsSync(path.join(root, 'alice', 'projects_ro', BOB)), '后续下级的拷贝必须移除（不被第一条的失败拖死）');
+    assert.ok(audits.some((a) => a.action === 'projects_ro.revoke' && a.details.reason === 'supervisor_disabled'), 'supervisor_disabled 审计必须落账');
+    // ③ 失败那条 fail-closed：② 没成 ⇒ 不碰拷贝（bossold 手里的 TARGET 拷贝原样留着），也不许把整轮
+    // 升格成 reconcile 级告警（逐条 catch 后 reconcile 自身不再抛）。
+    assert.ok(fs.existsSync(path.join(root, 'bossold', 'projects_ro', TARGET)), '② 失败的撤销不碰拷贝（fail-closed 序不回退）');
+    assert.ok(!warnings.some((w) => /reconcile after user update failed/.test(w)), '逐条 catch 后 reconcile 不再整段冒泡');
+  } finally { cleanup(root); }
+});
+
+// PR #1396 复审 nit 1：锁序「目标行 FOR UPDATE → 新上级行 FOR UPDATE」在并发互挂（A→B × B→A）时是
+// 真死锁形态（PG 40P01）。死锁方整体回滚后，它的结局与串行执行相同（对方已先落库 ⇒ 自己再落就是
+// 二元成环），所以锁获取点的 40P01 必须翻成 supervisor_cycle 409，不再暴 500。
+test('#1244-P10 复审 nit 1：并发互挂 deadlock 40P01 ⇒ supervisor_cycle 409（回滚干净，无 COMMIT/审计）', async () => {
+  const d = recordingDispatch();
+  d.handler = (sql) => {
+    if (/FOR UPDATE OF users/.test(sql)) return { rows: [{ id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false, file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true, must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false, role_id: 'r', role_name: 'fde', is_admin: false, fde_name: 'alice', status: 'active', locale: 'zh-CN', supervisor_id: null }] };
+    if (/SELECT id, supervisor_id FROM users WHERE id = \$1/.test(sql)) { const e = new Error('deadlock detected'); e.code = '40P01'; throw e; }
+    return { rows: [] };
+  };
+  const pool = { query: d.run, async connect() { return { query: d.run, release() {} }; } };
+  await assert.rejects(
+    updateUser(pool, TARGET, { supervisor_id: SUP_NEW }, { config: {}, log: { warn() {} } }),
+    (e) => e instanceof AdminError && e.code === 'supervisor_cycle' && e.httpStatus === 409 && e.details?.field === 'supervisor_id',
+  );
+  assert.ok(idxOf(d.calls, /^ROLLBACK$/) >= 0 && idxOf(d.calls, /^COMMIT$/) === -1, '死锁后整笔回滚，不得带半截提交');
+  assert.ok(!d.calls.some((c) => /INSERT INTO audit_log/.test(c.sql)), '失败路径零审计');
+});
+
+// PR #1396 复审 nit 2：复验拒答的 best-effort 审计告警必须走**注入的 log**（http 侧接 ctx.log 的缝）：
+// 透传断链时，auditRevalidateRejection 的告默默默走 console，注入的 spy 什么都收不到 ⇒ 本用例红。
+test('#1244-P10 复审 nit 2：入队点/建会话点拒答且审计写失败 ⇒ 降级告警落在注入 log（不经 console）', async () => {
+  // 入队点（postMessage）：授权撤 ⇒ subject_forbidden；audit INSERT 抛 ⇒ best-effort 告警进注入 log。
+  const d1 = recordingDispatch();
+  d1.handler = (sql) => {
+    if (/FROM chat_sessions s/.test(sql) && /WHERE s\.id = \$1/.test(sql)) {
+      return { rows: [{ id: 'sess-1', user_id: SUP_NEW, project_id: null, cwd: RO_CWD, title: 't', title_source: 'manual', status: 'active', last_seq: 5, origin: 'human', subject_type: 'application', kind: 'main', parent_session_id: null, parent_run_id: null, message_count: 1 }] };
+    }
+    if (/FROM fde_llm_bindings b/.test(sql)) return { rows: [{ '?column?': 1 }] };
+    if (/SELECT id FROM runs WHERE session_id/.test(sql)) return { rows: [] };
+    if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: 'bossnew' }] };
+    if (/FROM containers/.test(sql)) return { rows: [{ id: 'c1' }] };
+    if (/UPDATE chat_sessions SET last_seq/.test(sql)) return { rows: [{ last_seq: 6 }] };
+    if (/SELECT subject_type, subject_id, mode FROM chat_sessions/.test(sql)) return { rows: [{ subject_type: 'application', subject_id: APP, mode: 'readonly' }] };
+    if (/FROM applications a/.test(sql)) return { rows: [] }; // 授权已撤
+    if (/INSERT INTO audit_log/.test(sql)) throw new Error('audit down');
+    return { rows: [] };
+  };
+  const pool1 = { query: d1.run, async connect() { return { query: d1.run, release() {} }; } };
+  const w1 = [];
+  await assert.rejects(
+    postMessage(pool1, { userId: SUP_NEW, sessionId: SESS_UUID, content: 'x', config: { userSpaceRoot: '/srv/erix/users' }, log: { warn: (m) => w1.push(String(m)) } }),
+    (e) => e instanceof SessionError && e.code === 'subject_forbidden',
+  );
+  assert.ok(w1.some((m) => /revalidate rejection audit failed \(point enqueue/.test(m)), `审计写失败的告警必须走注入 log：${JSON.stringify(w1)}`);
+
+  // 建会话点（createSession → createSubjectSession）：同一条缝的另一头。
+  const d2 = recordingDispatch();
+  d2.handler = (sql, params) => {
+    if (/FROM applications WHERE id = \$1/.test(sql)) return { rows: [{ id: APP, owner_user_id: TARGET, kind: 'playground', status: 'active' }] };
+    if (/SELECT id, supervisor_id, status FROM users WHERE id = \$1/.test(sql)) return { rows: [{ id: params[0], supervisor_id: params[0] === TARGET ? SUP_NEW : null, status: 'active' }] };
+    if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: 'bossnew' }] };
+    if (/FROM applications a/.test(sql)) return { rows: [] }; // 复验时刻授权已撤
+    if (/INSERT INTO audit_log/.test(sql)) throw new Error('audit down');
+    return { rows: [] };
+  };
+  const pool2 = { query: d2.run, async connect() { return { query: d2.run, release() {} }; } };
+  const w2 = [];
+  await assert.rejects(
+    createSession(pool2, { userId: SUP_NEW, subjectType: 'application', subjectId: APP, mode: 'readonly', config: {}, log: { warn: (m) => w2.push(String(m)) } }),
+    (e) => e instanceof SessionError && e.code === 'subject_forbidden',
+  );
+  assert.ok(w2.some((m) => /revalidate rejection audit failed \(point create_session/.test(m)), `建会话点的告警同样必须走注入 log：${JSON.stringify(w2)}`);
 });

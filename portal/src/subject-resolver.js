@@ -96,10 +96,21 @@ function applicationLifecycleOpen(subject) {
 }
 
 /**
- * PR #1396 评审 B1：停用是授权真值的撤销。application 的 owner（报告人）users.status 非 active
+ * PR #1396 评审 B1：停用是授权真值的撤销。application 的 owner（报告人）users.status 处于撤销态
  * ⇒ 本人可写会话与直属主管只读会话都不再授权（fail-closed）。闸序：关系确认后、在分支内才判
- * （陌生人先撞 forbidden，不泄露 owner 状态）。缺 status（旧注入未返回）按非 active 拒（fail-closed）。
+ * （陌生人先撞 forbidden，不泄露 owner 状态）。缺 status（旧注入未返回）按撤销态拒（fail-closed）。
+ *
+ * PR #1396 复审建议 2：「活状态」口径与全仓同源（provisioner.js / materializer.js，issue #183/#185）：
+ * `awaiting_credential` 工位/容器/工作区都在，只是 Git 凭据待补 ⇒ 是活状态，不得误拒（旧口径只认
+ * active：主管被 provisioner 翻成 awaiting_credential 时，拷贝被当孤儿删、本人新会话被拒在门外，
+ * 翻回 active 又无人补）。`disabled`（含未知/缺失 status）才是撤销态。与 `projects-ro.js` 授权 SQL
+ * 的 `IN ('active', 'awaiting_credential')`、`admin.js#reconcileProjectsRoAfterCommit` 的
+ * disabledNow/enabledNow 同一口径，改这里必须同改那两处。
  */
+function ownerUserActive(ownerUser) {
+  return ownerUser?.status === 'active' || ownerUser?.status === 'awaiting_credential';
+}
+
 function ownerUserDisabled(subject, ownerUser) {
   return new SubjectError('user_disabled', `application 的 owner 已停用（status=${String(ownerUser?.status ?? null)}），拒绝新会话：${String(subject?.id ?? subject?.owner_user_id ?? '')}`, {
     httpStatus: 403,
@@ -127,12 +138,13 @@ const RESOLVERS = {
     newRunAllowed: applicationLifecycleOpen,
     fetchSubject: ({ subjectId, deps }) => deps.getApplication(subjectId),
     async authorize({ subjectId, mode, actorId, subject, deps }) {
-      // PR #1396 评审 B1：授权真值含 owner 的 users.status。owner 停用（disabled/awaiting_credential）
-      // ⇒ 无论本人可写支还是主管只读支，都不再授权（fail-closed：查无 status 也拒）。
+      // PR #1396 评审 B1：授权真值含 owner 的 users.status。owner 停用（disabled）或查无 status
+      // ⇒ 无论本人可写支还是主管只读支，都不再授权（fail-closed；awaiting_credential 是活状态，
+      // 与全仓口径对齐，PR #1396 复审建议 2）。
       const ownerUser = await deps.getUser(subject.owner_user_id);
       if (subject.owner_user_id === actorId) {
         if (mode !== undefined && mode !== 'writable') throw modeNotAllowed(mode, ['writable'], 'application');
-        if (ownerUser?.status !== 'active') throw ownerUserDisabled(subject, ownerUser);
+        if (!ownerUserActive(ownerUser)) throw ownerUserDisabled(subject, ownerUser);
         const dir = safeSegment(subject.id ?? subjectId, { subjectType: 'application', field: 'subject_id' });
         return { mode: 'writable', cwd: `~/projects/${dir}`, allowed_roots: [`~/projects/${dir}`] };
       }
@@ -140,7 +152,7 @@ const RESOLVERS = {
       // 停用报告人（owner）= 授权真值撤销 ⇒ 主管不得新建只读会话（fail-closed，PR #1396 B1）。
       if (ownerUser?.supervisor_id === actorId) {
         if (mode !== undefined && mode !== 'readonly') throw modeNotAllowed(mode, ['readonly'], 'application');
-        if (ownerUser.status !== 'active') throw ownerUserDisabled(subject, ownerUser);
+        if (!ownerUserActive(ownerUser)) throw ownerUserDisabled(subject, ownerUser);
         const dir = safeSegment(subject.id ?? subjectId, { subjectType: 'application', field: 'subject_id' });
         const report = safeSegment(subject.owner_user_id, { subjectType: 'application', field: 'owner_user_id' });
         const cwd = `${PROJECTS_RO_ROOT}/${report}/${dir}`;
