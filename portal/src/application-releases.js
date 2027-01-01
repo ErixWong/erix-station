@@ -446,10 +446,11 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
    */
   async function enqueuePrecheckReviewRun(client, { row, releaseId, seat }) {
     const sessionId = randomUUID();
+    // id 由 portal 显式给（口径同 `runs.id`「禁止派生」）：后面 allocSeq/messages 要用它，不能靠回读。
     await client.query(
-      `INSERT INTO chat_sessions (user_id, project_id, title, status, cwd, origin, subject_type, subject_id, mode)
-       VALUES ($1, NULL, $2, 'active', $3, 'reviewer', 'application', $4, 'review')`,
-      [seat.reviewer_user_id, `发布评审 ${releaseId}`, precheckReviewCwd(row.application_id), row.application_id],
+      `INSERT INTO chat_sessions (id, user_id, project_id, title, status, cwd, origin, subject_type, subject_id, mode)
+       VALUES ($1, $2, NULL, $3, 'active', $4, 'reviewer', 'application', $5, 'review')`,
+      [sessionId, seat.reviewer_user_id, `发布评审 ${releaseId}`, precheckReviewCwd(row.application_id), row.application_id],
     );
     const runId = randomUUID();
     await client.query(
@@ -767,7 +768,7 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
     // 也没有「COMMIT 后又走 catch 的 ROLLBACK」这种伪回滚。预检在自己的事务里迁移状态并记自己的审计。
     log.log?.(`[releases] app=${applicationId} release=${releaseId} 受理：commit ${pinnedSha.slice(0, 12)}… @ ${branch}（钉死）`);
     const checked = await runPlatformPrecheck({ releaseId, actorId });
-    return { release: checked.release, precheck: { outcome: checked.outcome, note: checked.note ?? null, issue_id: checked.issue_id ?? null } };
+    return { release: checked.release, precheck: { outcome: checked.outcome, note: checked.note ?? null, issue_id: checked.issue_id ?? null, review_run_id: checked.review_run_id ?? null } };
   }
 
   async function loadReleaseForUpdate(client, releaseId) {

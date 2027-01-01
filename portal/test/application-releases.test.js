@@ -29,6 +29,7 @@ import path from 'node:path';
 import {
   createApplicationReleases, createGitHostReader,
   evaluatePreconditions, checkDocsGate, RELEASE_DEFAULT_BRANCH, RELEASE_PRECHECK_RERUN,
+  settlePrecheckRunOutcome, PRECHECK_REVIEW_RUN_KIND,
 } from '../src/application-releases.js';
 import { getPlatformCredentialPath } from '../src/git-credential.js';
 
@@ -70,6 +71,11 @@ function makeStore(over = {}) {
       repo_host: 'git.example', repo_org: 'acme', repo_name: 'widget', repo_branch: 'main',
     }],
     releases: [], docs: [], issues: [], audit: [],
+    // M2：评审工位的种子（`account_type='service'` + reviewer 角色 + running 容器）。`seatAbsent: true`
+    // 扮演「平台上还没起 reviewer 容器」⇒ 预检过了但入不了队（停在 pending_precheck）。
+    reviewerSeat: { reviewer_user_id: 'u-reviewer', fde_name: 'reviewer-1', container_id: 'c-reviewer' },
+    seatAbsent: false,
+    sessions: [], runs: [], queue: [], msgs: [],
     hideInflight: false,   // 模拟「预检看不见、INSERT 撞 23505」的并发窗口
     failNoOnce: false,     // 模拟 approved UPDATE 第一次撞 (app, release_no) 23505
     failNoConstraint: null, // 发号 UPDATE 撞的约束名（缺省 app_no_uq；注入异名验证「不重试不翻码」）
@@ -90,7 +96,7 @@ function makeFakePool(store) {
   let clock = Date.parse('2026-01-01T00:00:00Z');
   const handlers = [
     [(s) => s === 'BEGIN' || s === 'COMMIT' || s === 'ROLLBACK', (s, snapshot, restore) => {
-      if (s === 'BEGIN') store.__snap = JSON.parse(JSON.stringify({ apps: store.apps, releases: store.releases, docs: store.docs, issues: store.issues, audit: store.audit }));
+      if (s === 'BEGIN') store.__snap = JSON.parse(JSON.stringify({ apps: store.apps, releases: store.releases, docs: store.docs, issues: store.issues, audit: store.audit, sessions: store.sessions, runs: store.runs, queue: store.queue, msgs: store.msgs }));
       if (s === 'COMMIT') store.__snap = null;
       if (s === 'ROLLBACK' && store.__snap) { Object.assign(store, JSON.parse(JSON.stringify(store.__snap))); store.__snap = null; }
       return { rows: [] };
@@ -169,6 +175,69 @@ function makeFakePool(store) {
     [(s) => s.includes('FROM application_releases WHERE id = $1 FOR UPDATE'), (s, p) => {
       const r = store.releases.find((x) => x.id === p[0]);
       return { rows: r ? [releaseView(r)] : [] };
+    }],
+    // ---- M2：评审作业入队（reviewer 工位 + session/run/message/queue）与终态回写 ----
+    [(s) => s.includes('JOIN containers c ON c.user_id = u.id'), () => ({ rows: store.seatAbsent ? [] : [store.reviewerSeat] })],
+    [(s) => s.startsWith('INSERT INTO chat_sessions'), (s, p) => {
+      // 参数就四个（title/cwd/origin/subject_type/mode 与 'active'/'reviewer'/'application'/'review' 都是 SQL 字面量）
+      const row = { id: p[0], user_id: p[1], project_id: null, title: p[2], status: 'active', cwd: p[3], origin: 'reviewer', subject_type: 'application', subject_id: p[4], mode: 'review', last_seq: 0 };
+      if (store.sessions.some((x) => x.id === row.id)) throw sqlErr('23505', 'chat_sessions_pkey');
+      store.sessions.push(row);
+      return { rows: [{ id: row.id }] };
+    }],
+    [(s) => s.startsWith('UPDATE chat_sessions SET last_seq'), (s, p) => {
+      const ses = store.sessions.find((x) => x.id === p[0]);
+      if (!ses) return { rows: [] };
+      ses.last_seq += 1;
+      return { rows: [{ last_seq: ses.last_seq }] };
+    }],
+    [(s) => s.startsWith('INSERT INTO runs'), (s, p) => {
+      store.runs.push({ id: p[0], session_id: p[1], status: 'queued', trigger_kind: 'synthetic', run_state: JSON.parse(p[2]) });
+      return { rows: [{ id: p[0] }] };
+    }],
+    [(s) => s.startsWith('INSERT INTO messages'), (s, p) => {
+      store.msgs.push({ id: `msg_${store.msgs.length + 1}`, session_id: p[0], run_id: p[1], seq: p[2], role: 'user', content: p[3] });
+      return { rows: [] };
+    }],
+    [(s) => s.startsWith('INSERT INTO run_queue'), (s, p) => {
+      store.queue.push({ run_id: p[0], container_id: p[1], status: p[2], attempts: 0, max_attempts: 3, claim_token: null, lease_until: null, owner_container_id: null });
+      return { rows: [] };
+    }],
+    [(s) => s.startsWith('SELECT s.user_id AS reviewer_user_id FROM runs r JOIN chat_sessions s'), (s, p) => {
+      const run = store.runs.find((x) => x.id === p[0]);
+      const ses = store.sessions.find((x) => x.id === run?.session_id);
+      return { rows: ses ? [{ reviewer_user_id: ses.user_id }] : [] };
+    }],
+    // 入队腿的迁移（状态守卫）：`precheck_run_id = $2` 带上 + 停在 pending_precheck。
+    [(s) => s.includes("SET status = 'pending_precheck', precheck_note = NULL, precheck_run_id = $2"), (s, p) => {
+      const r = store.releases.find((x) => x.id === p[0]);
+      if (store.raceApprovedOnUpdate) { // REPRO-3b：重读之后、UPDATE 之前被并发批准 ⇒ 守卫落空
+        store.raceApprovedOnUpdate = false;
+        Object.assign(r, { status: 'approved', release_no: 1, decided_by: ADMIN });
+      }
+      if (r.status !== p[2]) return { rows: [] };
+      r.status = 'pending_precheck'; r.precheck_note = null; r.precheck_run_id = p[1]; r.precheck_attempts += 1;
+      return { rows: [releaseView(r)] };
+    }],
+    // 无 reviewer 工位腿：原地不动，只留原因。
+    [(s) => s.includes("SET status = 'pending_precheck', precheck_note = $2"), (s, p) => {
+      const r = store.releases.find((x) => x.id === p[0]);
+      if (r.status !== p[2]) return { rows: [] };
+      r.status = 'pending_precheck'; r.precheck_note = p[1]; r.precheck_attempts += 1; r.precheck_run_id = null;
+      return { rows: [releaseView(r)] };
+    }],
+    // 终态回写（settlePrecheckRunOutcome）：按 `precheck_run_id` 命中且仍 pending_precheck 才动。
+    [(s) => s.includes("SET status = 'pending_approval', precheck_note = NULL") && s.includes('precheck_run_id = $1'), (s, p) => {
+      const r = store.releases.find((x) => x.precheck_run_id === p[0] && x.status === 'pending_precheck');
+      if (!r) return { rows: [] };
+      r.status = 'pending_approval'; r.precheck_note = null;
+      return { rows: [{ id: r.id, application_id: r.application_id, commit_sha: r.commit_sha, precheck_attempts: r.precheck_attempts }] };
+    }],
+    [(s) => s.includes("SET status = 'precheck_failed', precheck_note = $2") && s.includes('precheck_run_id = $1'), (s, p) => {
+      const r = store.releases.find((x) => x.precheck_run_id === p[0] && x.status === 'pending_precheck');
+      if (!r) return { rows: [] };
+      r.status = 'precheck_failed'; r.precheck_note = p[1];
+      return { rows: [{ id: r.id, application_id: r.application_id, commit_sha: r.commit_sha, precheck_attempts: r.precheck_attempts }] };
     }],
     [(s) => s.includes("SET status = 'precheck_failed'"), (s, p) => {
       const r = store.releases.find((x) => x.id === p[0]);
@@ -285,10 +354,17 @@ async function rejects(promise) {
   throw new Error('expected rejection but resolved');
 }
 
-// 帮助函数：走完「申请 + 内联预检」到 pending_approval。
-async function toPendingApproval(svcObj, { actorId = OWNER, releaseId } = {}) {
-  const out = await svcObj.service.requestRelease({ applicationId: APP_ID, actorId, releaseId });
-  return out;
+// 帮助函数：走完「申请 + 内联预检 + 评审作业入队 + 评审通过回写」到 pending_approval（M2）。
+// 评审通过不再发生在预检自己那一枪里，而是评审 run 终态 ⇒ 本 helper 代跑「评审通过」那一步。
+async function toPendingApproval(svcObj, { actorId = OWNER, passed = true, note = null } = {}) {
+  const out = await svcObj.service.requestRelease({ applicationId: APP_ID, actorId });
+  if (out.precheck?.outcome !== 'queued') return out;
+  await settlePrecheckRunOutcome(svcObj.pool, {
+    runId: out.precheck.review_run_id, passed, note, reviewerUserId: svcObj.store.reviewerSeat?.reviewer_user_id ?? null,
+    log: { log() {}, warn() {} },
+  });
+  const reread = await svcObj.service.getRelease({ releaseId: out.release.id, actorId });
+  return { ...out, release: reread.release };
 }
 
 // ---------------------------------------------------------------------------
@@ -383,8 +459,10 @@ test('happy path：钉死远端头落 pending_precheck→预检通过 pending_ap
   const s = svc();
   s.store.docs = makeDocs(HEAD);
   const out = await toPendingApproval(s);
-  assert.equal(out.precheck.outcome, 'passed');
-  assert.equal(out.release.status, 'pending_approval');
+  assert.equal(out.precheck.outcome, 'queued'); // M2：预检过了 ⇒ 排评审作业（不再直跳 pending_approval）
+  assert.ok(out.precheck.review_run_id, '评审作业的 run id 必须随回体下发');
+  assert.equal(s.store.releases[0].precheck_run_id, out.precheck.review_run_id); // 关联落库
+  assert.equal(out.release.status, 'pending_approval'); // helper 已代跑「评审通过」那一腿
   assert.equal(out.release.commit_sha, HEAD);
   assert.equal(out.release.release_no, null);
   assert.equal(out.release.precheck_attempts, 1);
@@ -394,11 +472,11 @@ test('happy path：钉死远端头落 pending_precheck→预检通过 pending_ap
   assert.deepEqual(s.calls.pin.map((c) => [c.application.repo_host, c.branch]),
     [['git.example', RELEASE_DEFAULT_BRANCH], ['git.example', RELEASE_DEFAULT_BRANCH]]);
   assert.equal(s.calls.pin[0].fdeName, 'alice');
-  assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_requested', 'user.release_precheck_ran']);
+  assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_requested', 'user.release_precheck_ran', 'user.release_precheck_ran']);
   assert.deepEqual(s.store.audit[0].details, {
     application_id: APP_ID, release_id: out.release.id, source_branch: 'main', commit_sha: HEAD, notes: null,
   });
-  assert.equal(s.store.audit[1].details.outcome, 'passed');
+  assert.equal(s.store.audit[1].details.outcome, 'queued'); // M2：预检那一枪的产出是「评审作业已入队」
   assert.equal(s.store.issues.length, 0);
 });
 
@@ -463,7 +541,7 @@ test('在飞唯一：pending_precheck/pending_approval 占坑 409；precheck_fai
   await s.service.decideRelease({ releaseId: s.store.releases[0].id, decision: 'rejected', actorId: ADMIN });
   s.store.docs = makeDocs(HEAD);
   const out = await s.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
-  assert.equal(out.release.status, 'pending_approval');
+  assert.equal(out.release.status, 'pending_precheck'); // M2：预检过了也停在 pending_precheck（等评审）
   assert.equal(s.store.releases.length, 2);
 });
 
@@ -578,10 +656,10 @@ test('release_no：批准时 COALESCE(MAX,0)+1 单调递增；被拒不耗号；
 
   // 被拒一条（不占号）
   pinned();
-  const r2 = (await s.service.requestRelease({ applicationId: APP_ID, actorId: OWNER })).release;
+  const r2 = (await toPendingApproval(s)).release;
   await s.service.decideRelease({ releaseId: r2.id, decision: 'rejected', actorId: ADMIN });
   pinned();
-  const r3 = (await s.service.requestRelease({ applicationId: APP_ID, actorId: OWNER })).release;
+  const r3 = (await toPendingApproval(s)).release;
   const a3 = await s.service.decideRelease({ releaseId: r3.id, decision: 'approved', actorId: ADMIN });
   assert.equal(a3.release_no, 2); // rejected 没有把 2 让出去 ⇒ MAX+1=2
   assert.deepEqual(s.store.audit.filter((x) => x.action.startsWith('admin.release')).map((x) => [x.action, x.details.release_no]),
@@ -589,7 +667,7 @@ test('release_no：批准时 COALESCE(MAX,0)+1 单调递增；被拒不耗号；
 
   // 23505 重试：第一次 UPDATE approved 撞号（并发窗口），重读 MAX 后成功
   pinned();
-  const r4 = (await s.service.requestRelease({ applicationId: APP_ID, actorId: OWNER })).release;
+  const r4 = (await toPendingApproval(s)).release;
   s.store.failNoOnce = true;
   const a4 = await s.service.decideRelease({ releaseId: r4.id, decision: 'approved', actorId: ADMIN });
   assert.equal(a4.release_no, 3);
@@ -693,10 +771,11 @@ test('REPRO-1：precheck_failed 不是 409 死路——owner 修好后重跑得�
   assert.equal(release.status, 'precheck_failed');
   s.store.docs = makeDocs(HEAD); // owner 更新文档后重跑（旧代码这里永远 409）
   const out = await s.service.runPlatformPrecheck({ releaseId: release.id, actorId: OWNER });
-  assert.equal(out.outcome, 'passed');
-  assert.equal(out.release.status, 'pending_approval');
+  assert.equal(out.outcome, 'queued'); // M2：跑通了 = 评审作业已入队（评审通过才进 pending_approval）
+  assert.equal(out.release.status, 'pending_precheck');
   assert.equal(out.release.precheck_attempts, 2);
-  assert.equal(s.store.releases[0].status, 'pending_approval');
+  assert.equal(s.store.releases[0].status, 'pending_precheck');
+  assert.equal(s.store.queue.length, 1); // 既有 run_queue 里多了一条 pending 作业
 });
 
 test('REPRO-2：owner 重跑不再把 pending_approval 打回（409）；admin 可复检（§9.2 重排队，记审计）', async () => {
@@ -705,12 +784,12 @@ test('REPRO-2：owner 重跑不再把 pending_approval 打回（409）；admin �
   const err = await rejects(s.service.runPlatformPrecheck({ releaseId: release.id, actorId: OWNER }));
   assert.equal(err.code, 'release_bad_status'); assert.equal(err.httpStatus, 409);
   assert.equal(s.store.releases[0].status, 'pending_approval'); // 单子原地不动，没被打回
-  const out = await s.service.runPlatformPrecheck({ releaseId: release.id, actorId: ADMIN }); // admin 复检
-  assert.equal(out.outcome, 'passed');
-  assert.equal(out.release.status, 'pending_approval');
-  assert.equal(out.release.precheck_attempts, 2);
-  assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_requested', 'user.release_precheck_ran', 'user.release_precheck_ran']);
-  assert.equal(s.store.audit[2].actor_id, ADMIN);
+  const out = await s.service.runPlatformPrecheck({ releaseId: release.id, actorId: ADMIN }); // admin 复检（重新排队）
+  assert.equal(out.outcome, 'queued');
+  assert.equal(out.release.status, 'pending_precheck'); // 复检 ⇒ 单子回到 pending_precheck 等新一轮评审（§9.2 重排队）
+  assert.equal(out.release.precheck_attempts, 2); // 受理 1 + admin 复检 1（终态回写不动 attempts）
+  assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_requested', 'user.release_precheck_ran', 'user.release_precheck_ran', 'user.release_precheck_ran']);
+  assert.equal(s.store.audit[3].actor_id, ADMIN);
 });
 
 // ---------------------------------------------------------------------------
@@ -738,7 +817,7 @@ test('REPRO-3b：重读之后、UPDATE 之前被批准 ⇒ 状态守卫 0 行 �
   assert.equal(err.code, 'release_bad_status'); assert.equal(err.httpStatus, 409);
   const row = s.store.releases[0]; // 守卫落空 ⇒ 整笔回滚，绝不出现「在飞但已耗号」的组合
   assert.ok(!(row.status === 'pending_approval' && row.release_no != null), `脏行：${row.status}/${row.release_no}`);
-  assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_requested', 'user.release_precheck_ran']); // 本次预检审计随事务回滚
+  assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_requested', 'user.release_precheck_ran', 'user.release_precheck_ran']); // 本次预检审计随事务回滚
 });
 
 // ---------------------------------------------------------------------------
@@ -760,7 +839,7 @@ test('issue 语义：机械预检开 system 单（created_by=NULL）；同 line_
   assert.equal(s.store.issues.filter((i) => i.status === 'open' && i.line_key === 'precheck:docs_gate').length, 1);
   s.store.docs = makeDocs(HEAD); // 修好后重跑通过 ⇒ open 单全关（带 note）
   const passed = await s.service.runPlatformPrecheck({ releaseId: release.id, actorId: OWNER });
-  assert.equal(passed.outcome, 'passed');
+  assert.equal(passed.outcome, 'queued');
   assert.equal(s.store.issues.filter((i) => i.status === 'open').length, 0);
   const latest = s.store.issues[1];
   assert.equal(latest.status, 'closed');
@@ -799,7 +878,7 @@ test('listApprovedReleases：任何登录用户可读 approved 行（§4.3）；
   const s = svc(); s.store.docs = makeDocs(HEAD);
   const r1 = (await toPendingApproval(s)).release;
   const approved = await s.service.decideRelease({ releaseId: r1.id, decision: 'approved', actorId: ADMIN });
-  const r2 = (await s.service.requestRelease({ applicationId: APP_ID, actorId: OWNER })).release; // 同 HEAD 钉死，预检仍过
+  const r2 = (await toPendingApproval(s)).release; // 同 HEAD 钉死，预检仍过
   await s.service.decideRelease({ releaseId: r2.id, decision: 'rejected', actorId: ADMIN });
   const out = await s.service.listApprovedReleases({ actorId: PEER }); // 同事（读侧本来 403 的人）也能读
   assert.deepEqual(out.items.map((i) => i.id), [approved.id]);
