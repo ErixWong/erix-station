@@ -29,6 +29,9 @@ import * as admin from './admin.js';
 import * as seatContent from './admin-seat-content.js'; // #727：管理台按 FDE 只读浏览会话/文件
 import * as dirs from './dirs.js';
 import * as applications from './applications.js'; // #1244 切片 3：应用注册表 API（书架列表/详情/创建/改/归档/恢复/硬删；纯逻辑在 applications.js）
+import * as platformEvents from './platform-events.js'; // #1244 切片 9：平台事件与 admin 收件箱（§3.6；upsert 去重/处置/列表）
+import * as dashboard from './dashboard.js'; // #1244 切片 9：平台级业务看板（§4.3；GET /api/dashboard，只读无排名）
+import * as opsView from './ops-view.js'; // #1244 切片 9：admin 运维视图（§4.4；探针/扫描器全注入，请求里不跑 du/docker）
 import * as previewmiss from './previewmiss.js';
 import { userSpaceDir } from '../shared/user-space-dir.js'; // #1272：收工灯 fail-closed 后，本文件只做「只读文件系统」的 cwd 落点校验（不再 spawn git）
 import { readGitLightSnapshot } from './gitlight-snapshot.js'; // #1276：收工灯改读容器上报的快照（判定在容器内，这里只投影；仍零子进程）
@@ -1169,6 +1172,16 @@ export function createServer({
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
+      if (err instanceof platformEvents.PlatformEventError) {
+        // #1244 切片 9：平台事件域错误载体（四格同形，映射分支与上面并排）。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        return;
+      }
+      if (err instanceof dashboard.DashboardError) {
+        // #1244 切片 9：看板过滤参数的域错误载体（四格同形）。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        return;
+      }
       if (err instanceof idempotency.IdempotencyError) {
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), err.retryable, err.details));
         return;
@@ -1765,6 +1778,12 @@ async function routeApi(req, res, ctx, url) {
     const applicationId = decodeApplicationId(applicationLifecycleMatch[1]);
     if (applicationLifecycleMatch[2] === 'archive') return handleArchiveApplication(req, res, ctx, applicationId);
     return handleRestoreApplication(req, res, ctx, applicationId);
+  }
+  // ---- 平台级业务看板（#1244 切片 9，§4.3）：摘要计数 + 按 kind 分组卡片 + 搜索/过滤/排序/分页 + 最近批准发布。
+  // 只含公开 idea/project（playground 与 archived 由 SQL 谓词单点排除）；**无排名**（§4.3 红线）。
+  // 只读零审计（读的本就是公开面，与 GET /api/applications 同口径）；受限会话门不放行（与货架同口径）。
+  if (pathname === '/api/dashboard' && req.method === 'GET') {
+    return handleDashboard(req, res, ctx, url);
   }
   if (pathname === '/api/files/tree' && req.method === 'GET') {
     return handleFileTree(req, res, ctx, url);
@@ -2414,6 +2433,57 @@ async function handleAdminApi(req, res, ctx, url) {
   // 只读、**零审计**（每次挂载都发，同 GET /api/admin/prompts 口径）；直接由 AUDIT_ACTIONS 投影，不另拄一份清单。
   if (pathname === '/api/admin/audit/actions' && req.method === 'GET') {
     return handleAdminAuditActions(req, res);
+  }
+
+  // ---- #1244 切片 9（application-shelf §3.6/§4.4）：平台事件收件箱 + 运维视图（全 admin only）。
+  // 鉴权继承 handleAdminApi 入口的 requireAdmin（非 admin 已在入口 403，不重复加）。
+  // 事件 id 不做形状预判：非 `evt_…` 形态的串在表里必无行，模块自然 404（口径同 /api/applications/:id）。
+  if (pathname === '/api/admin/events' && req.method === 'GET') {
+    return sendJson(res, 200, await platformEvents.listEvents({
+      pool: ctx.pool, actorId: session.user.id,
+      status: url.searchParams.get('status'),
+      severity: url.searchParams.get('severity'),
+      source: url.searchParams.get('source'),
+      page: url.searchParams.get('page'),
+      page_size: url.searchParams.get('page_size'),
+      log: ctx.log,
+    }));
+  }
+  const adminEventDispositionMatch = pathname.match(/^\/api\/admin\/events\/([^/]+)\/(acknowledge|resolve|dismiss)$/);
+  if (adminEventDispositionMatch) {
+    const eventId = decodeURIComponent(adminEventDispositionMatch[1]);
+    if (req.method === 'POST') {
+      // audit: 状态变更与审计在 platform-events.js 内同事务完成（口径同 applications 硬删腿），本层只做鉴权透传。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      const data = await platformEvents.decideEvent({
+        pool: ctx.pool, actorId: session.user.id, actorIsAdmin: true,
+        eventId, action: adminEventDispositionMatch[2], note: body?.note ?? null, log: ctx.log,
+      });
+      return sendJson(res, 200, data);
+    }
+    throw methodNotAllowed();
+  }
+  // 运维视图三条读口（§4.4）：探针/扫描器全部是注入点（ctx 递；缺 ⇒ 相应字段 null，不编值）——
+  // 请求路径里不发 HTTP、不跑 du、不碰 docker。只读；鉴权继承入口 requireAdmin。
+  if (pathname === '/api/admin/ops/health' && req.method === 'GET') {
+    return sendJson(res, 200, await opsView.opsHealth({
+      pool: ctx.pool, actorId: session.user.id,
+      giteaProbe: ctx.giteaProbe ?? null, dockerInspector: ctx.dockerInspector ?? null, log: ctx.log,
+    }));
+  }
+  if (pathname === '/api/admin/ops/fdes' && req.method === 'GET') {
+    return sendJson(res, 200, await opsView.opsFdes({
+      pool: ctx.pool, actorId: session.user.id,
+      page: url.searchParams.get('page'), page_size: url.searchParams.get('page_size'),
+      diskScanner: ctx.opsDiskScanner ?? null, containerInspector: ctx.dockerInspector ?? null, log: ctx.log,
+    }));
+  }
+  if (pathname === '/api/admin/ops/warnings' && req.method === 'GET') {
+    return sendJson(res, 200, await opsView.opsWarnings({
+      pool: ctx.pool, actorId: session.user.id,
+      giteaProbe: ctx.giteaProbe ?? null, roScanner: ctx.opsRoScanner ?? null, log: ctx.log,
+    }));
   }
 
   // ---- #526 宏平台管理台（契约 10 篇 §3.3；业务在 macro-routes.js，本处只转发）----
@@ -7575,6 +7645,21 @@ async function handleCreateApplication(req, res, ctx) {
     log: ctx.log,
   });
   return sendJson(res, 201, data);
+}
+
+/** GET /api/dashboard（#1244 切片 9，§4.3）：摘要计数 + 分组卡片 + 过滤/排序/分页 + 最近批准发布；无排名。 */
+async function handleDashboard(req, res, ctx, url) {
+  await requireSession(req, ctx); // 登录即可读（公开面数据）；受限会话不放行（与货架同口径）
+  const data = await dashboard.getDashboard({
+    pool: ctx.pool,
+    kind: url.searchParams.get('kind'),
+    owner: url.searchParams.get('owner'),
+    q: url.searchParams.get('q'),
+    sort: url.searchParams.get('sort'),
+    page: url.searchParams.get('page'),
+    page_size: url.searchParams.get('page_size'),
+  });
+  return sendJson(res, 200, data);
 }
 
 /** GET /api/applications/:id → 详情（含 repo 四键）；有行无目录 ⇒ 409 `directory_missing`。 */
