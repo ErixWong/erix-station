@@ -7002,6 +7002,7 @@ key 不得出现两次（大小写不敏感）——一次请求的列表里如�
 | `kind` | `playground` \| `idea` \| `project`——只有已裁决的跃迁（§4.28）能改它 |
 | `status` | `initializing` \| `active` \| `archived`——`active` 只在 runner 确认 git 后成立；恢复落在 `initializing` 而非 `active` |
 | `owner_user_id` | 属主 |
+| `owner_login` / `owner_display_name` | 属主显示名，由 `LEFT JOIN users owner` 读出——**三条读腿（列表 / FDE 列表 / 详情）都带这条 join**；join 不到用户行 ⇒ 两键均 `null`（不编值，前端按 `owner_display_name ?? owner_login` 退化；消费方是审批队列「属主」列与详情面板） |
 | `repo_host` / `repo_org` / `repo_name` / `repo_branch` / `repo_verified_at` | 仓库绑定四元组 + 核验时刻；创建时全 `null`（绑定写侧归 git 事侧面） |
 | `created_at` / `updated_at` / `archived_at` / `archived_by` | 时间戳；未归档时 `archived_*` 为 `null` |
 | `cwd` | **派生值** `~/projects/<id>`（§5.3：不接受任意 cwd） |

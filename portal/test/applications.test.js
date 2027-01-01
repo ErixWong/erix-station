@@ -185,10 +185,13 @@ test('列表 DTO：每格含契约键集 + repo 四键 + 派生 cwd（字面）'
 
 test('S1：三条读腿的 SELECT 都带 owner_login/owner_display_name 列（APP_COLUMNS 引用 owner.* ⇒ 每条腿都得有 join）', async () => {
   // 列表腿（listApplicationsForActor）：列缺 ⇒ DTO 恒 null ⇒ 审批队列「属主」列恒 `—`。
+  // join 也逐腿钉死（PR #1392 评审 nit 4：只靠列名断言，join 被人从某条腿挪走同样能绿）：
+  // APP_COLUMNS 引用 owner.* 别名，任何一条腿缺 join = 整条 SQL 引用不存在的别名。
   const listPool = makePool({});
   await listApplicationsForActor(listPool, { actorId: OWNER });
   assert.ok(listPool.calls[0].sql.includes('owner.login AS owner_login'), '列表 SELECT 必带 owner_login');
   assert.ok(listPool.calls[0].sql.includes('owner.display_name AS owner_display_name'), '列表 SELECT 必带 owner_display_name');
+  assert.ok(listPool.calls[0].sql.includes('LEFT JOIN users owner ON owner.id = a.owner_user_id'), '列表腿必带 owner join');
 
   // 详情腿（fetchApplicationRow）。
   const detailPool = makePool(fetchRowHandler(appRow()));
@@ -196,6 +199,7 @@ test('S1：三条读腿的 SELECT 都带 owner_login/owner_display_name 列（AP
   const detailSql = sqlCalls(detailPool, 'AS owner_supervisor_id').at(-1).sql;
   assert.ok(detailSql.includes('owner.login AS owner_login'), '详情 SELECT 必带 owner_login');
   assert.ok(detailSql.includes('owner.display_name AS owner_display_name'), '详情 SELECT 必带 owner_display_name');
+  assert.ok(detailSql.includes('LEFT JOIN users owner ON owner.id = a.owner_user_id'), '详情腿必带 owner join');
 
   // FDE 列表腿：APP_COLUMNS 引用了 owner 别名，此腿必须同带 join（否则整条 SQL 引用不存在的别名）。
   const fdePool = makePool({
