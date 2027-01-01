@@ -325,7 +325,7 @@ function runGitStatus(repoAbs, {
 
 /**
  * 单仓库判定 → 一条事实。判据与旧 `inspectRepo` 逐条同语义，只换了「怎么把结论说出口」：
- * 旧 `{light, reason, shell, detached, truncated}` → 新 `{check_state, push_state, nested_count, has_content, status_truncated}`。
+ * 旧 `{light, reason, shell, detached, truncated}` → 新 `{check_state, push_state, nested_count, has_content, status_truncated, head_sha}`。
  * 映射表（**没有丢信息**，读侧 #1276 可以完整还原旧的 light/reason）：
  *   - `.git` 读不动 / HEAD 形态不认识      → `check_state:'unreadable'`
  *   - `.git/index.lock` 存在                → `check_state:'busy'`
@@ -335,6 +335,8 @@ function runGitStatus(repoAbs, {
  *                                            一条都没读到却被早停剔掉 ⇒ `status_truncated` 且回 `unchecked_partial`）
  *   - 未推送四步（纯文本）：`synced` / `unpushed_or_diverged`，其余旧值
  *     （detached / no_upstream / no_remote / never_fetched）一律 `unknown`（脏仓库也一样：没判推送就是没判）。
+ * `head_sha`（PR #1385 评审补的格位，#1244 切片 5 的文档门禁要钉本地 HEAD）：纯文本读 HEAD/ref 得到，
+ * 与旧 `no_commits` 同一份事实的两个说法：0 提交/detached 以外的 HEAD 不可读 ⇒ null（缺是事实）。
  */
 async function inspectRepo({ rel, abs, remainingMs, now, ...gitOpts }) {
   const fact = {
@@ -348,6 +350,7 @@ async function inspectRepo({ rel, abs, remainingMs, now, ...gitOpts }) {
     status_truncated: false,
     check_state: 'unreadable',
     push_state: 'unknown',
+    head_sha: null,
   };
   const dirs = resolveGitDirs(abs);
   if (!dirs) return fact;
@@ -367,6 +370,9 @@ async function inspectRepo({ rel, abs, remainingMs, now, ...gitOpts }) {
   } else {
     return fact; // HEAD 读不动/形态不认识 ⇒ 不猜
   }
+  // HEAD 判到了就如实报 head_sha（PR #1385 评审补格；0 提交 ⇒ null，与 no_commits=true 同义同源于
+  // 同一份纯文本事实，不跑 git 命令）。
+  fact.head_sha = headSha;
 
   if (remainingMs <= 0) { fact.check_state = 'unchecked_partial'; return fact; }
   const st = await runGitStatus(abs, {
@@ -451,11 +457,12 @@ function discoverRepos(rootAbs, { budgetMs, maxDirs, now }) {
 // 入口
 // ---------------------------------------------------------------------------
 
-/** 事实 DTO 的键集（与 #1274 `GIT_LIGHT_FACT_FIELDS` 逐字对齐；单测逐一比对）。 */
+/** 事实 DTO 的键集（与 #1274 `GIT_LIGHT_FACT_FIELDS` 逐字对齐；单测逐一比对。`head_sha` 为
+ *  PR #1385 评审补的格位，portal 侧白名单在 `internal.js#GIT_LIGHT_REPO_FIELDS` 同步落）。 */
 export const GIT_LIGHT_FACT_FIELDS = Object.freeze(['partial', 'git_available', 'outer_repo_covered', 'truncated_repos', 'repos']);
 export const GIT_LIGHT_REPO_FIELDS = Object.freeze([
   'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
-  'status_truncated', 'check_state', 'push_state',
+  'status_truncated', 'check_state', 'push_state', 'head_sha',
 ]);
 
 /**

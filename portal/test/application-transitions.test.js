@@ -110,7 +110,7 @@ function freshFacts(over = {}) {
   };
 }
 
-/** 现行上报契约（无 head_sha 格位）的快照：门禁必须 fail-closed。 */
+/** 历史快照（PR #1385 评审补格前上报，未含 head_sha 格）：门禁必须 fail-closed。 */
 const factsNoHead = {
   facts: { repos: [{ rel: '', check_state: 'ok', no_commits: false, tracked_count: 0, untracked_count: 0 }] },
   received_at: NOW_MS,
@@ -155,13 +155,9 @@ async function rejectWith(promise, { code, httpStatus }) {
 
 /** requestTransition 的通用底装：应用行 + 新鲜快照 + 目录在。 */
 function requestKit({ row = appRow(), facts = freshFacts(), dirs = [APP_DIR], extra = {} } = {}) {
-  const pool = makePool(fetchRowHandler(row));
-  pool.calls.length = 0;
+  // 插入序：fetch 行在前，快照次之，extra 最后可覆盖。
   const merged = { [GIT_SNAP]: () => ({ rows: [facts], rowCount: 1 }), ...extra };
-  // 合并到既有 handler 表（保持插入序：fetch 行在前，快照次之，extra 最后可覆盖）。
-  for (const [k, v] of Object.entries(merged)) pool.calls.push; // no-op，保持可读
-  const full = makePool({ ...fetchRowHandler(row), ...merged });
-  return { pool: full, fs: makeFs({ dirs }) };
+  return { pool: makePool({ ...fetchRowHandler(row), ...merged }), fs: makeFs({ dirs }) };
 }
 
 // ── 有序 ID 形态 ─────────────────────────────────────────────────────────────
@@ -251,7 +247,7 @@ test('确定性检查：git 事实的四种「没证据」各自点名（缺快�
   }
 });
 
-test('readLocalGitFacts：查询走 git_light_snapshots 的 (fde_id, cwd) 键，cwd 是派生的 ~/projects/<短ID>；portal 零 git 命令（D9）', async () => {
+test('readLocalGitFacts：查询走 git_light_snapshots 的 (fde_id, cwd) 键，cwd 是派生的 ~/projects/<短ID>；portal 零 git 命令（D9/#359）', async () => {
   const pool = makePool({ [GIT_SNAP]: { rows: [freshFacts()] } });
   const out = await readLocalGitFacts({ pool, fdeId: OWNER, cwd: applicationCwd(APP_ID), nowMs: NOW_MS });
   assert.deepEqual(pool.calls[0].params, [OWNER, `~/projects/${APP_ID}`]);
@@ -326,7 +322,7 @@ test('申请成功落账（playground→idea）：pending 行 + 同事务审计�
   assert.deepEqual(JSON.parse(aud[0].params[3]), {
     application_id: APP_ID, kind: 'playground_to_idea',
     pinned_commit_sha: null, docs_gate: 'not_applicable', docs_gate_failures: [],
-    duplicate_check: 'unavailable', duplicate_override: null,
+    duplicate_check: 'unavailable',
   });
   assert.equal(committed(pool), 1);
   assert.equal(rolledBack(pool), 0);
@@ -338,7 +334,7 @@ test('申请成功落账（playground→idea）：pending 行 + 同事务审计�
   assert.deepEqual(out.duplicate_check, { status: 'unavailable', pending_evaluation: true }, 'v1 查重：agent 评估缺位 = 待评估，不许拿关键词冒充');
 });
 
-test('申请 idea→project：现行上报契约没有 head_sha ⇒ commit 钉不住，门禁 fail-closed：四类全开 blocking issue，但 pending 行照落（§8.2.1 挡批准不挡申请）', async () => {
+test('申请 idea→project：历史快照未含 head_sha 格（PR #1385 补格前的旧版上报）⇒ commit 钉不住，门禁 fail-closed：四类全开 blocking issue，但 pending 行照落（§8.2.1 挡批准不挡申请）', async () => {
   const { pool, fs } = requestKit({ row: ideaAppRow(), facts: factsNoHead });
   const out = await requestTransition({
     pool, fsImpl: fs, userSpaceRoot: ROOT, now, actorId: OWNER, applicationId: APP_ID, kind: 'idea_to_project',
@@ -350,9 +346,11 @@ test('申请 idea→project：现行上报契约没有 head_sha ⇒ commit 钉�
     assert.equal(c.params[1], APP_ID);
     assert.equal(c.params[2], 'transition');
     assert.ok(c.sql.includes("'open', 'blocking'"), 'severity blocking + status open 是字面');
-    assert.equal(c.params[6], OWNER, 'created_by = 触发人（created_by_kind=system 在 SQL 字面里）');
-    assert.ok(c.sql.includes("'system'"));
-    assert.equal(c.params[7], NOW);
+    // PR #1385 评审第 9 条：created_by 恒 NULL 配 created_by_kind='system'（系统判定开张，不是触发人开的；
+    // 触发人归申请/审批的审计账），两格语义不再打架。
+    assert.ok(c.sql.includes("NULL, 'system'"), 'created_by=NULL 配 kind=system（SQL 字面里）');
+    assert.equal(c.params.length, 7, 'created_by 不再是参数（只剩 7 个参数）');
+    assert.equal(c.params[6], NOW);
   }
   assert.equal(out.pinned_commit_sha, null);
   assert.equal(out.docs_gate.status, 'failed');
@@ -360,7 +358,30 @@ test('申请 idea→project：现行上报契约没有 head_sha ⇒ commit 钉�
     ['overview:no_commit', 'requirements:no_commit', 'design:no_commit', 'operations:no_commit']);
   assert.equal(sqlCalls(pool, TRANS_INSERT).length, 1, '门禁失败不挡申请');
   const aud = auditCalls(pool)[0];
-  assert.equal(JSON.parse(aud[0] ?? aud.params[3]).docs_gate, 'failed');
+  assert.equal(JSON.parse(aud.params[3]).docs_gate, 'failed');
+});
+
+test('申请失败零副作用（PR #1385 评审第 10 条）：门禁与 pending 落账同事务，撞 23505 回 409 时开的 issue 一并回滚', async () => {
+  const { pool, fs } = requestKit({
+    row: ideaAppRow(),
+    facts: factsNoHead, // 钉不住 commit ⇒ 门禁失败，每条都想开 issue
+    extra: {
+      [TRANS_INSERT]: () => { const e = new Error('dup'); e.code = '23505'; e.constraint = 'application_transitions_pending_uq'; throw e; },
+    },
+  });
+  await rejectWith(requestTransition({
+    pool, fsImpl: fs, userSpaceRoot: ROOT, now, actorId: OWNER, applicationId: APP_ID, kind: 'idea_to_project',
+  }), { code: 'transition_pending_exists', httpStatus: 409 });
+  // 假池不真回滚，但它按调用序记账：issue 的 INSERT 必须落在 BEGIN 与 ROLLBACK 之间（同事务），
+  // 且全程无 COMMIT——真 PG 下这就是「失败请求不留已提交的 issue」；门禁在事务外跑时本断言会红。
+  const seq = pool.calls.map((c) => c.sql);
+  const iIssue = seq.findIndex((s) => s.includes(ISSUE_INSERT));
+  const iBegin = seq.findIndex((s) => s === 'BEGIN');
+  const iRoll = seq.findIndex((s) => s === 'ROLLBACK');
+  assert.ok(iIssue >= 0, '门禁确实尝试过开 issue');
+  assert.ok(iBegin >= 0 && iIssue > iBegin && iIssue < iRoll, 'issue 的开张在事务内（BEGIN…ROLLBACK 之间），随回滚一并抹掉');
+  assert.equal(committed(pool), 0);
+  assert.equal(rolledBack(pool), 1);
 });
 
 // ── 文档门禁（§8.2.1）：缺 / 空 / stale 各一例 + issue 开与关 ─────────────────
@@ -475,6 +496,7 @@ test('审批矩阵：直属主管批 playground→idea（kind 翻到 idea + 审�
     application_id: APP_ID, kind: 'playground_to_idea', decision: 'approved',
     kind_after: 'idea', approver_kind: 'supervisor', pinned_commit_sha: null,
     docs_gate: 'not_applicable', duplicate_check: 'unavailable',
+    duplicate_override: null, duplicate_override_reason: null,
   });
 
   // admin 不是直属主管 ⇒ 不能批 playground→idea（主管专属，§4.2）。
@@ -650,53 +672,96 @@ test('裁决的机械校验：decision 枚举 400；note 超长 400；跃迁查�
   }), { code: 'transition_stale_kind', httpStatus: 409 });
 });
 
-// ── 查重钩子（§8.3 边界）─────────────────────────────────────────────────────
+// ── 查重钩子（§8.3 边界；PR #1385 评审裁决：硬拦与 IT override 在批准侧）────────────────────
 
-test('查重钩子：duplicate 硬拦 409 duplicate_found（不落行）；override 只有 admin 能用且进审计；脏返回按待评估处理', async () => {
+test('查重·申请侧不拦：duplicate 结论不拒申请（落 pending + 进审计 + 响应 surface 给审批人）；脏返回按待评估', async () => {
   const dupHook = async () => ({ status: 'duplicate', reason: '与 app_x 同题', matched: ['app_x'] });
-  const kit = requestKit({ extra: {} });
-  let caught = null;
-  await requestTransition({
+  const kit = requestKit();
+  const out = await requestTransition({
     pool: kit.pool, fsImpl: kit.fs, userSpaceRoot: ROOT, now,
     actorId: OWNER, applicationId: APP_ID, kind: 'playground_to_idea', duplicateCheck: dupHook,
-  }).then(() => {}, (e) => { caught = e; });
-  assert.equal(caught.code, 'duplicate_found');
-  assert.equal(caught.httpStatus, 409);
-  assert.deepEqual(caught.details, { reason: '与 app_x 同题', matched: ['app_x'] });
-  assert.equal(sqlCalls(kit.pool, TRANS_INSERT).length, 0);
-
-  // override：非 admin 申请人事先不可能既是 owner 又非 admin —— 用 owner=ADMIN 的应用（§4.1 注册表允许）。
-  const adminOwned = requestKit({ row: appRow({ owner_user_id: ADMIN, owner_supervisor_id: SUP }) });
-  adminOwned.pool.calls.length = 0;
-  const kitAdm = makePool({
-    ...fetchRowHandler(appRow({ owner_user_id: ADMIN, owner_supervisor_id: SUP })),
-    [GIT_SNAP]: { rows: [freshFacts()] },
-    [ACTOR]: [actorRow({ id: ADMIN, is_admin: true })],
   });
-  await requestTransition({
-    pool: kitAdm, fsImpl: makeFs({ dirs: [APP_DIR] }), userSpaceRoot: ROOT, now,
-    actorId: ADMIN, applicationId: APP_ID, kind: 'playground_to_idea',
-    body: { duplicate_override_reason: '场景不同，放行' }, duplicateCheck: dupHook,
-  });
-  const aud = auditCalls(kitAdm)[0];
-  assert.equal(JSON.parse(aud.params[3]).duplicate_override, true);
-  assert.equal(JSON.parse(aud.params[3]).duplicate_check, 'duplicate');
+  assert.equal(sqlCalls(kit.pool, TRANS_INSERT).length, 1, 'duplicate 结论不拦申请（申请侧只有 owner，拦了就没有任何 override 通道可达）');
+  assert.deepEqual(out.duplicate_check, { status: 'duplicate', reason: '与 app_x 同题', matched: ['app_x'] });
+  assert.equal(JSON.parse(auditCalls(kit.pool)[0].params[3]).duplicate_check, 'duplicate');
 
-  const nonAdminOverride = requestKit();
-  await rejectWith(requestTransition({
-    pool: (function () { const p = makePool({ ...fetchRowHandler(appRow()), [GIT_SNAP]: { rows: [freshFacts()] }, [ACTOR]: [actorRow({ id: OWNER, is_admin: false })] }); return p; })(),
-    fsImpl: makeFs({ dirs: [APP_DIR] }), userSpaceRoot: ROOT, now,
-    actorId: OWNER, applicationId: APP_ID, kind: 'playground_to_idea',
-    body: { duplicate_override_reason: '我以为我能_override' }, duplicateCheck: dupHook,
-  }), { code: 'forbidden', httpStatus: 403 });
-
+  // 钩子给脏形状 ⇒ 按待评估（不拿脏值放行也不拿脏值硬拦）；申请体的 duplicate_override_reason 不再被消费。
   const junkHook = async () => ({ status: 'definitely_duplicate_maybe' });
   const kitJunk = requestKit();
-  const out = await requestTransition({
+  const out2 = await requestTransition({
     pool: kitJunk.pool, fsImpl: kitJunk.fs, userSpaceRoot: ROOT, now,
-    actorId: OWNER, applicationId: APP_ID, kind: 'playground_to_idea', duplicateCheck: junkHook,
+    actorId: OWNER, applicationId: APP_ID, kind: 'playground_to_idea',
+    body: { duplicate_override_reason: '申请侧不消费这格' }, duplicateCheck: junkHook,
   });
-  assert.deepEqual(out.duplicate_check, { status: 'unavailable', pending_evaluation: true }, '钩子给脏形状 ⇒ 按待评估，不拿脏值放行也不拿脏值硬拦');
+  assert.deepEqual(out2.duplicate_check, { status: 'unavailable', pending_evaluation: true });
+});
+
+test('查重·批准侧硬拦 + IT override（PR #1385 评审的裁决口径进测试）：无理由 409 duplicate_found；只 admin 能带理由代批且理由进审计；主管只能拒；拒绝腿不挡', async () => {
+  const dupHook = async () => ({ status: 'duplicate', reason: '与 app_x 同题', matched: ['app_x'] });
+  // 主管批 playground→idea，重评仍 duplicate，没带理由 ⇒ 409（裁决 UPDATE 没发生）。
+  const kit = decideKit({ extra: {
+    [GIT_SNAP]: { rows: [freshFacts()] },
+    [ACTOR]: [actorRow({ id: SUP })],
+  } });
+  const err = await rejectWith(decideTransition({
+    pool: kit, fsImpl: makeFs({ dirs: [APP_DIR] }), userSpaceRoot: ROOT, now,
+    actorId: SUP, transitionId: 'atr_2abcdefg3hjkmnpq', decision: 'approved', duplicateCheck: dupHook,
+  }), { code: 'duplicate_found', httpStatus: 409 });
+  assert.deepEqual(err.details, { reason: '与 app_x 同题', matched: ['app_x'] });
+  assert.equal(sqlCalls(kit, TRANS_UPDATE).length, 0, '硬拦必须挡在落裁决之前');
+  assert.equal(sqlCalls(kit, GIT_SNAP).length, 0, '被重复判定挡住的批准不去跑门禁/事实（失败请求零副作用，拦在门禁之前）');
+
+  // 主管带理由也不行：IT override 是管理员的动作 ⇒ 403。
+  await rejectWith(decideTransition({
+    pool: kit, fsImpl: makeFs({ dirs: [APP_DIR] }), userSpaceRoot: ROOT, now,
+    actorId: SUP, transitionId: 'atr_2abcdefg3hjkmnpq', decision: 'approved',
+    body: { duplicate_override_reason: '我以为主管也能抬' }, duplicateCheck: dupHook,
+  }), { code: 'forbidden', httpStatus: 403 });
+
+  // duplicate 结论不挡拒绝（放行是审批人的权利）。
+  const kitRej = decideKit({ extra: {
+    [ACTOR]: [actorRow({ id: SUP })],
+    [TRANS_UPDATE]: { rows: [{ ...transitionRow(), status: 'rejected', decided_by: SUP, decided_at: NOW, decision_note: '重复' }], rowCount: 1 },
+  } });
+  await decideTransition({
+    pool: kitRej, fsImpl: makeFs({ dirs: [APP_DIR] }), userSpaceRoot: ROOT, now,
+    actorId: SUP, transitionId: 'atr_2abcdefg3hjkmnpq', decision: 'rejected', note: '重复', duplicateCheck: dupHook,
+  });
+  assert.equal(sqlCalls(kitRej, AUDIT).length, 1, '拒绝照落账');
+
+  // admin 批 idea→project，带理由 ⇒ 放行；override 与理由进审计（§8.3「reason + audit」）。
+  const tRow = transitionRow({ kind: 'idea_to_project', app_kind: 'idea',
+    repo_host: 'git.example.test', repo_org: 'acme', repo_name: 'w', repo_branch: 'main', repo_verified_at: NOW });
+  const kitAdm = decideKit({ tRow, extra: {
+    [ACTOR]: [actorRow({ id: ADMIN, is_admin: true })],
+    [GIT_SNAP]: { rows: [freshFacts()] },
+    [DOC_GATE_READ]: allGatedDocs(),
+    [TRANS_UPDATE]: { rows: [{ ...tRow, status: 'approved', decided_by: ADMIN, decided_at: NOW, decision_note: null }], rowCount: 1 },
+  } });
+  const out = await decideTransition({
+    pool: kitAdm, fsImpl: makeFs({ dirs: [APP_DIR] }), userSpaceRoot: ROOT, now,
+    actorId: ADMIN, transitionId: 'atr_2abcdefg3hjkmnpq', decision: 'approved',
+    body: { duplicate_override_reason: '场景不同，放行' }, duplicateCheck: dupHook,
+  });
+  assert.equal(out.duplicate_override, true);
+  assert.equal(out.application_kind, 'project');
+  const audAdm = JSON.parse(auditCalls(kitAdm)[0].params[3]);
+  assert.equal(audAdm.duplicate_check, 'duplicate');
+  assert.equal(audAdm.duplicate_override, true);
+  assert.equal(audAdm.duplicate_override_reason, '场景不同，放行');
+
+  // 形状闸：空串理由 400；拒绝腿带理由 400（悄悄收下比响亮拒绝更坑）。
+  const kitShapes = decideKit({ extra: { [ACTOR]: [actorRow({ id: SUP })] } });
+  await rejectWith(decideTransition({
+    pool: kitShapes, fsImpl: makeFs({ dirs: [APP_DIR] }), userSpaceRoot: ROOT, now,
+    actorId: SUP, transitionId: 'atr_2abcdefg3hjkmnpq', decision: 'approved',
+    body: { duplicate_override_reason: '   ' }, duplicateCheck: dupHook,
+  }), { code: 'validation_failed', httpStatus: 400 });
+  await rejectWith(decideTransition({
+    pool: kitShapes, fsImpl: makeFs({ dirs: [APP_DIR] }), userSpaceRoot: ROOT, now,
+    actorId: SUP, transitionId: 'atr_2abcdefg3hjkmnpq', decision: 'rejected',
+    body: { duplicate_override_reason: '拒绝不收' }, duplicateCheck: dupHook,
+  }), { code: 'validation_failed', httpStatus: 400 });
 });
 
 // ── 文档写侧（乐观并发 + 提案修订 + 审计）────────────────────────────────────
@@ -790,18 +855,45 @@ test('乐观并发冲突（base 不符）：现行行不动，新内容存为提
   assert.equal(rolledBack(kit.pool), 0);
 });
 
-test('乐观并发的窄竞态（SELECT 与 UPDATE 之间被人抢先）⇒ 同一冲突交账形状（提案修订 + 账 + COMMIT 后 409）', async () => {
+test('乐观并发的窄竞态（SELECT 与 UPDATE 之间被人抢先）⇒ 重读现行 sha 再交账（PR #1385 评审第 3 条：409/审计不许报过期基线）+ 同一冲突交账形状', async () => {
+  let selectN = 0;
   const kit = requestKit({ extra: {
-    [DOC_SELECT]: { rows: [{ id: 'doc_exist0000000000', content_sha256: SHA_HELLO }], rowCount: 1 },
+    // 第一次读：基线相符；重读：已被并行改写成 SHA_UPDATED——交账必须拿重读值。
+    [DOC_SELECT]: () => ({ rows: [{ id: 'doc_exist0000000000', content_sha256: selectN++ === 0 ? SHA_HELLO : SHA_UPDATED }], rowCount: 1 }),
     [DOC_UPDATE]: { rows: [], rowCount: 0 },
   } });
   const err = await rejectWith(upsertApplicationDoc({
     pool: kit.pool, actorId: OWNER, applicationId: APP_ID, docType: 'design',
     body: { content_md: 'hello', base_sha256: SHA_HELLO }, now,
   }), { code: 'doc_conflict', httpStatus: 409 });
+  assert.equal(sqlCalls(kit.pool, DOC_SELECT).length, 2, '冲突分支必须重读一次现行 sha');
+  assert.equal(err.details.current_sha256, SHA_UPDATED, '409 报的是「现在」的 sha，不是 SELECT 时的过期值');
   assert.equal(sqlCalls(kit.pool, REV_INSERT).length, 1);
   assert.equal(committed(kit.pool), 1);
   assert.equal(err.details.doc_id, 'doc_exist0000000000');
+  const aud = auditCalls(kit.pool)[0];
+  assert.equal(JSON.parse(aud.params[3]).current_sha256, SHA_UPDATED, '审计同口径报现行 sha');
+});
+
+test('新建文档并发撞 application_docs_app_type_uq（23505）⇒ 翻 409 doc_exists，不泄漏 500（PR #1385 评审第 5 条）；别的约束不翻译', async () => {
+  const kit = requestKit({ extra: {
+    [DOC_INSERT]: () => { const e = new Error('dup'); e.code = '23505'; e.constraint = 'application_docs_app_type_uq'; throw e; },
+  } });
+  const err = await rejectWith(upsertApplicationDoc({
+    pool: kit.pool, actorId: OWNER, applicationId: APP_ID, docType: 'overview', body: { content_md: 'hello' }, now,
+  }), { code: 'doc_exists', httpStatus: 409 });
+  assert.deepEqual(err.details, { application_id: APP_ID, doc_type: 'overview' });
+  assert.equal(committed(kit.pool), 0, '事务已回滚');
+  assert.equal(rolledBack(kit.pool), 1, '不留半截账（修订/审计随回滚一并消失）');
+
+  const other = requestKit({ extra: {
+    [DOC_INSERT]: () => { const e = new Error('dup'); e.code = '23505'; e.constraint = 'application_docs_pkey'; throw e; },
+  } });
+  let caught = null;
+  await upsertApplicationDoc({ pool: other.pool, actorId: OWNER, applicationId: APP_ID, docType: 'overview', body: { content_md: 'hello' }, now })
+    .then(() => {}, (e) => { caught = e; });
+  assert.ok(!(caught instanceof TransitionError), '非 docs_app_type_uq 的 23505 不许被翻译');
+  assert.equal(caught.constraint, 'application_docs_pkey');
 });
 
 test('既有文档必须带 base_sha256 才能更新；新建不许带基线', async () => {
@@ -815,14 +907,18 @@ test('既有文档必须带 base_sha256 才能更新；新建不许带基线', a
 
 // ── 读侧与列表（可见性 + 参数）──────────────────────────────────────────────
 
-test('文档读侧可见性随应用（§4.1 三档）：playground 对外 403，直属主管可进（只认直属），公开 idea 人人可读', async () => {
+test('文档读侧可见性随应用（§4.1 三档；PR #1385 评审第 1 条：他人的 playground 与 applications.js 同口径回 404，不留存在性探测面）；直属主管可进（只认直属），公开 idea 人人可读', async () => {
   const pgKit = makePool({ ...fetchRowHandler(appRow()), 'FROM application_docs WHERE application_id = $1 ORDER BY doc_type': [] });
-  await rejectWith(listApplicationDocs({ pool: pgKit, actorId: OTHER, applicationId: APP_ID }), { code: 'forbidden', httpStatus: 403 });
+  await rejectWith(listApplicationDocs({ pool: pgKit, actorId: OTHER, applicationId: APP_ID }), { code: 'not_found', httpStatus: 404 },
+    '他人的 playground：对外按「查无此行」（403 会把存在性泄露给无权看见它的人）');
   await listApplicationDocs({ pool: makePool({ ...fetchRowHandler(appRow()), 'FROM application_docs WHERE application_id = $1 ORDER BY doc_type': [] }), actorId: SUP, applicationId: APP_ID });
   await rejectWith(listApplicationDocs({ pool: makePool(fetchRowHandler(appRow({ status: 'archived' }))), actorId: SUP, applicationId: APP_ID }), { code: 'not_found', httpStatus: 404 }, 'archived 从主管视野消失（四隐同口径）');
   const pubPool = makePool({ ...fetchRowHandler(ideaAppRow()), 'FROM application_docs WHERE application_id = $1 ORDER BY doc_type': [] });
   const out = await listApplicationDocs({ pool: pubPool, actorId: OTHER, applicationId: APP_ID });
   assert.deepEqual(out, { items: [] });
+  // 单篇同判据：他人的 playground 也是 404（镜像与 assertDetailVisible 只有一份真值）。
+  await rejectWith(getApplicationDoc({ pool: makePool(fetchRowHandler(appRow())), actorId: OTHER, applicationId: APP_ID, docType: 'overview' }),
+    { code: 'not_found', httpStatus: 404 });
   await rejectWith(getApplicationDoc({ pool: makePool(fetchRowHandler(ideaAppRow())), actorId: OTHER, applicationId: APP_ID, docType: 'nope' }),
     { code: 'validation_failed', httpStatus: 400 });
   await rejectWith(getApplicationDoc({ pool: makePool({ ...fetchRowHandler(ideaAppRow()), 'WHERE application_id = $1 AND doc_type = $2': { rows: [], rowCount: 0 } }), actorId: OTHER, applicationId: APP_ID, docType: 'overview' }),
@@ -863,6 +959,9 @@ test('审批工作台：SQL 谓词钉死「主管=直属下级的 playground_to_
   assert.ok(q.sql.includes(`($2::boolean AND t.kind = 'idea_to_project')`), 'admin 支路必须是 is_admin 参数化');
   assert.ok(q.sql.includes(`(t.kind = 'playground_to_idea' AND owner.supervisor_id = $1)`), '主管支路只认直属（等值，不递归）');
   assert.ok(q.sql.includes(`($3 = 'all' OR ($3 = 'pending' AND t.status = 'pending')`));
+  // PR #1385 评审第 8 条：展示层不摆按不动的卡——自己发起的（自批必 403）与已归档应用的（裁决必 409）不进队列。
+  assert.ok(q.sql.includes('t.requested_by <> $1'), '自己发起的不进自己的队列');
+  assert.ok(q.sql.includes(`a.status <> 'archived'`), '已归档应用不进队列');
   const out = await listApprovalQueue({ pool: makePool({ [ACTOR]: [actorRow({ id: SVC, account_type: 'service' })] }) , actorId: SVC });
   assert.deepEqual(out, { items: [], duplicate_check: { status: 'unavailable', pending_evaluation: true } }, '服务账号没有审批工作台');
   await rejectWith(listApprovalQueue({ pool: makePool({ [ACTOR]: [actorRow({ id: SUP })] }), actorId: SUP, status: 'zzz' }), { code: 'validation_failed', httpStatus: 400 });

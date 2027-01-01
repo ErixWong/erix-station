@@ -29,12 +29,13 @@ after(() => {
   for (const p of tmpRoots) fs.rmSync(p, { recursive: true, force: true });
 });
 
-/** 一条 `facts.repos[]` 的**完整**形状（与 `internal.js` 的白名单逐键对齐：缺键 = 契约没长这样）。 */
+/** 一条 `facts.repos[]` 的**完整**形状（与 `internal.js` 的白名单逐键对齐：缺键 = 契约没长这样；
+ *  `head_sha` 为 PR #1385 评审补的格位，同步跟上）。 */
 export function repoFact(over = {}) {
   return {
     rel: '', branch: 'main', no_commits: false, has_content: false, nested_count: 0,
     tracked_count: 0, untracked_count: 0, status_truncated: false,
-    check_state: 'ok', push_state: 'unknown',
+    check_state: 'ok', push_state: 'unknown', head_sha: 'a'.repeat(40),
     ...over,
   };
 }

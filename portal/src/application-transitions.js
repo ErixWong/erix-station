@@ -4,7 +4,7 @@
 //   · 查询与写侧全部走注入的 pool（假库单测零 PG）；时间列由应用侧写入（0081 的 DDL 无 DEFAULT，照 0080 口径）；
 //   · 文件系统只做一个动作（lstat 判目录在否），实现经 `fsImpl` 注入（缺省 `node:fs`）——口径同 `applications.js`；
 //   · 「本地 git 仓库/提交存在」的事实只读 `git_light_snapshots`（容器侧上报，#1275/#1276），
-//     **portal 零 git 命令、零 `.git` 文件读**（AGENTS §7 D9；§8.2.1 明文「the portal runs no git command and reads no `.git` file」）。
+//     **portal 零 git 命令、零 `.git` 文件读**（AGENTS §7 D9/#359；§8.2.1 明文「the portal runs no git command and reads no `.git` file」）。
 //
 // 跃迁（§8.1/§8.2，检查硬编码在代码，v1 无 checklist 表）：
 //   · `playground_to_idea`：仅 owner 可提；owner 必须有直属主管（`users.supervisor_id` 非空——`NULL` = 无上级 = 无审批通道，
@@ -20,9 +20,10 @@
 //     已决的跃迁不可再决（409）。
 //
 // 提交钉死（§8.2.1）：`idea → project` 的「目标 commit」= 申请/批准时点从**新鲜容器扫描事实**里取的本地 HEAD
-// （git-light `facts.repos[]` 的 `head_sha`）。⚠ 现行 git-light facts 契约（`internal.js#GIT_LIGHT_REPO_FIELDS`）
-// **还没有 `head_sha` 这一格**——缺它时门禁按 fail-closed 处理（`docs_gate_failed` + 开 blocking issue，不猜、不降级放行）；
-// 事实格位的补齐归扫描侧后续切片，本模块**不**跑 git 命令去造一个 HEAD。
+// （git-light `facts.repos[]` 的 `head_sha`）。该格位是 PR #1385 评审补进的契约（`internal.js#GIT_LIGHT_REPO_FIELDS`
+// 与 runner 采集侧 `runner/lib/git-light.js` 同步落）；库里没有该格的历史快照（补格前上报的）⇒ 门禁按
+// fail-closed 处理（`docs_gate_failed` + 开 blocking issue，不猜、不降级放行），等一轮新鲜上报即自愈；
+// 本模块**不**跑 git 命令去造一个 HEAD（D9/#359：portal 零 git）。
 //
 // 文档门禁（§8.2.1）：`idea → project` 要求 `overview`/`requirements`/`design`/`operations` 四类文档
 // 存在、非空、`source_commit` == 钉住的 commit。不满足 ⇒ 写 `application_issues`（`source='transition'`，
@@ -33,8 +34,11 @@
 // 查重（§8.3）：v1 平台内查重是 **agent 语义评估**（评审服务账号，属切片 7），本模块**不做** agent 调用，
 // 也不许用关键词/字符串匹配冒充语义查重（设计明文）。只留可注入的 `duplicateCheck` 钩子：
 // 未注入 ⇒ 结果恒 `{ status: 'unavailable', pending_evaluation: true }`（审批界面据此标「待评估」）；
-// 注入后返回 `{status:'ok'|'duplicate'|'unavailable', ...}`，`duplicate` 默认硬拦（409 `duplicate_found`），
-// admin 可在申请体里带 `duplicate_override_reason` 走 IT override（硬拦必须留 override 通道，§8.3；override 进审计）。
+// 注入后返回 `{status:'ok'|'duplicate'|'unavailable', ...}`。**硬拦与 IT override 在批准侧**（decideTransition，
+// PR #1385 评审裁决）：duplicate 结论**不挡申请**（结果 surface 给审批人，§8.3「surfaced to the approver」，
+// 进申请审计），但**挡批准**——管理员批准时必须带 `duplicate_override_reason`（理由进审计；硬拦必须留
+// override 通道，§8.3）。override 不放申请侧的理由：申请侧只有 owner 能提，override 又只属于管理员，
+// 挂在申请侧就只对「管理员自己拥有的应用」可达（非 admin 属主永远用不上这条通道）。
 //
 // 文档写侧（§8.2.1，只 owner 可写）：`upsertApplicationDoc` 带乐观并发 `base_sha256`——
 // 与现行 `content_sha256` 不一致 ⇒ **存一条提案修订**（追加 `application_doc_revisions`，现行行不动）并回 409 `doc_conflict`；
@@ -222,17 +226,23 @@ function withTx(pool, fn) {
   })();
 }
 
-/** 23505 的点名（部分唯一索引兜底翻译）：约束名以 0081 的 `application_transitions_pending_uq` 为准。 */
+/** 23505 的点名（部分唯一索引兜底翻译）：约束名以 0081 的 `application_transitions_pending_uq` 为准。
+ *  ⚠ 只认**点名约束**（PR #1385 评审：原来的 `constraint === undefined` 兜底会把别人的 23505 也翻成
+ *  「已有待决跃迁」——PG 的唯一冲突必带约束名，拿不到名字就不是我们的约束，宁可原样上抛当 500 响）。 */
 function isPendingUniqueViolation(err) {
-  return err?.code === '23505'
-    && (err.constraint === 'application_transitions_pending_uq' || err.constraint === undefined);
+  return err?.code === '23505' && err.constraint === 'application_transitions_pending_uq';
 }
 
-// ── 确定性检查：本地 git 事实（只读 `git_light_snapshots`，portal 零 git 命令，D9/#1272）──
+/** 同上口径的通用版：文档写侧要认 `application_docs_app_type_uq`（PR #1385 评审第 5 条）。 */
+function isUniqueViolationOn(err, constraint) {
+  return err?.code === '23505' && err.constraint === constraint;
+}
+
+// ── 确定性检查：本地 git 事实（只读 `git_light_snapshots`，portal 零 git 命令，D9/#359）──
 
 /**
  * 读一份新鲜快照并投影跃迁要用的三格事实：仓库在否（`check_state='ok'`）、有提交否（`no_commits=false`）、
- * HEAD sha（`head_sha`，40 位小写 hex；**现行上报契约还没有这格** ⇒ null，门禁按 fail-closed 处理）。
+ * HEAD sha（`head_sha`，40 位小写 hex；契约已含该格，缺格/形状不对的历史快照 ⇒ null，门禁按 fail-closed 处理）。
  * 根仓库 = `rel === ''`（git-light 的根仓库约定，同 `gitlight.js#repoName`）；子仓库不参与（§494 扫描深度另论，跃迁只认应用根）。
  * `nowMs` 由调用方给（时间源注入）；`freshMs` 缺省 `GIT_LIGHT_FRESH_MS`（与灯共用同一份新鲜度口径，#1276）。
  */
@@ -261,7 +271,7 @@ export async function readLocalGitFacts({ pool, fdeId, cwd, nowMs, freshMs = GIT
 async function assertDeterministicChecks({ pool, row, userSpaceRoot, fsImpl, nowMs, kind }) {
   // 1. 目录存在（§2.1：有行无目录 ⇒ 不可进入）。
   assertDirectoryPresent({ row, userSpaceRoot, fsImpl });
-  // 2. 本地 git 仓库/提交存在（新鲜容器扫描事实，D9：不跑 git、不读 .git）。
+  // 2. 本地 git 仓库/提交存在（新鲜容器扫描事实，D9/#359：不跑 git、不读 .git）。
   const facts = await readLocalGitFacts({
     pool, fdeId: row.owner_user_id, cwd: applicationCwd(row.id), nowMs,
   });
@@ -330,7 +340,7 @@ const GATE_REASON_TEXT = Object.freeze({
   missing: (t) => `缺少 ${t} 文档（idea → project 门禁要求 overview/requirements/design/operations 四类齐）`,
   empty: (t) => `${t} 文档为空（门禁要求非空正文）`,
   stale: (t) => `${t} 文档的 source_commit 与钉住的 commit 不一致（文档不许悄悄描述旧提交）`,
-  no_commit: () => '钉住的 commit 不可得（现行 git-light 事实还没有 head_sha；门禁 fail-closed，不猜 commit）',
+  no_commit: () => '钉住的 commit 不可得（快照里没有 head_sha 格或形状不对——历史上报未含该格；门禁 fail-closed，不猜 commit）',
 });
 
 function docDto(row) {
@@ -352,8 +362,10 @@ function docDto(row) {
 const DOC_COLUMNS = `id, application_id, doc_type, title, content_md, content_sha256, source_commit,
        updated_by, updated_by_kind, created_at, updated_at`;
 
-/** 门禁失败 → 开 blocking issue（同 `line_key` 已有 open issue 就复用，不重开第二张）。 */
-async function openGateIssue(db, { applicationId, docType, reason, commitSha, actorId, now }) {
+/** 门禁失败 → 开 blocking issue（同 `line_key` 已有 open issue 就复用，不重开第二张）。
+ *  ⚠ `created_by` 恒 NULL 配 `created_by_kind='system'`（PR #1385 评审第 9 条：原来是「created_by=触发人
+ *  但 kind=system」两格语义打架——这是系统判定开张的 issue，不是那个人开的；触发人归申请/审批的审计账）。 */
+async function openGateIssue(db, { applicationId, docType, reason, commitSha, now }) {
   const title = `文档门禁未通过：${docType}`;
   const dup = await db.query(
     `SELECT id FROM application_issues
@@ -372,9 +384,9 @@ async function openGateIssue(db, { applicationId, docType, reason, commitSha, ac
   await db.query(
     `INSERT INTO application_issues (id, application_id, source, title, body_md, status, severity,
                                      line_key, created_by, created_by_kind, created_at)
-     VALUES ($1, $2, $3, $4, $5, 'open', 'blocking', $6, $7, 'system', $8)`,
+     VALUES ($1, $2, $3, $4, $5, 'open', 'blocking', $6, NULL, 'system', $7)`,
     [id, applicationId, 'transition', title.slice(0, ISSUE_TITLE_MAX), bodyMd.slice(0, ISSUE_BODY_MAX),
-      gateLineKey(docType), actorId ?? null, now],
+      gateLineKey(docType), now],
   );
   return { id, reused: false };
 }
@@ -434,7 +446,7 @@ export async function checkDocsGate({ pool, applicationId, commitSha, actorId = 
     const opened = [];
     for (const f of failures) {
       const issue = await openGateIssue(dbOrPool, {
-        applicationId, docType: f.doc_type, reason: f.reason, commitSha, actorId, now: ts,
+        applicationId, docType: f.doc_type, reason: f.reason, commitSha, now: ts,
       });
       opened.push({ ...f, issue_id: issue.id, issue_reused: issue.reused });
     }
@@ -481,10 +493,13 @@ async function evaluateDuplicate(hook, ctx) {
  * 申请跃迁（`POST /api/applications/:id/transitions`，仅 owner）。
  * 确定性检查全部在落行**之前**（检查即判据，不先落行再补救）；23505（同应用同类型已有 pending）由部分唯一索引兜底翻 409。
  * `idea → project` 在申请时点跑一次文档门禁：失败**不挡申请**（pending 落账 + blocking issue 开张，
- * 「blocks admin approval」发生在审批时点）；通过则关闭历史 doc issues。
- * 查重钩子判 `duplicate` ⇒ 硬拦 409（IT override：actor 必须是 admin 且带 `duplicate_override_reason`，进审计）。
+ * 「blocks admin approval」发生在审批时点）；通过则关闭历史 doc issues。门禁与落账**同事务**：
+ * 撞 pending 唯一索引回 409 的失败请求不留「issue 已开张」副作用（PR #1385 评审第 10 条）。
+ * 查重钩子判 `duplicate` **不拦申请**：结果进审计与响应 surface 给审批人；硬拦与 IT override 在批准侧
+ * （decideTransition，PR #1385 评审裁决：申请侧只有 owner，override 又只属管理员，放申请侧对非 admin
+ * 属主不可达）。申请体的 `duplicate_override_reason` 在这里不再消费（旧口径遗留，真行使在批准体）。
  */
-export async function requestTransition({ pool, actorId, applicationId, kind, body = {},
+export async function requestTransition({ pool, actorId, applicationId, kind, body = {}, // body 暂不消费（override 已移批准侧），保留形参不动路由透传
   userSpaceRoot, fsImpl = fs, now = () => new Date(), duplicateCheck = null } = {}) {
   if (typeof actorId !== 'string' || actorId === '') throw actorRequired();
   if (!TRANSITION_KINDS.includes(kind)) {
@@ -520,32 +535,22 @@ export async function requestTransition({ pool, actorId, applicationId, kind, bo
   const nowMs = ts.getTime();
   const facts = await assertDeterministicChecks({ pool, row, userSpaceRoot, fsImpl, nowMs, kind });
 
-  // 查重（§8.3）：agent 语义评估的注入点；v1 缺省不跑。
+  // 查重（§8.3）：agent 语义评估的注入点；v1 缺省不跑。duplicate 结论**不拦申请**（裁决口径见函数头：
+  // 结果进审计与响应，surface 给审批人；硬拦 + IT override 归批准侧，PR #1385 评审）。
   const duplicate = await evaluateDuplicate(duplicateCheck, { pool, application: row, transitionKind: kind, actorId });
-  const overrideReason = typeof body?.duplicate_override_reason === 'string' ? body.duplicate_override_reason.trim() : '';
-  if (duplicate.status === 'duplicate') {
-    if (!overrideReason) {
-      throw new TransitionError('duplicate_found', '平台查重判定为重复应用（硬拦；admin 可带 override 理由走 IT override）', {
-        httpStatus: 409,
-        details: { reason: duplicate.reason ?? null, matched: duplicate.matched ?? null },
-        en: 'the platform duplicate assessment concluded duplicate (hard block; an IT override channel exists)',
-      });
-    }
-    const actorRow = await fetchApproverActorRow(pool, actorId);
-    if (actorRow?.is_admin !== true) {
-      throw forbidden('IT override 只有管理员能行使', 'only an admin may exercise the IT override');
-    }
-  }
 
   // 门禁（idea → project）：commit 钉在「本次申请时点的新鲜 HEAD」；钉不住 ⇒ fail-closed。
   const commitSha = kind === 'idea_to_project' ? facts.head_sha : null;
-  const gate = kind === 'idea_to_project'
-    ? await checkDocsGate({ pool, applicationId: row.id, commitSha, actorId, now })
-    : null;
 
   const id = newId('atr');
+  let gate = null; // 结果需在事务外回给调用方；**执行**在事务内（见下注）
   try {
     await withTx(pool, async (client) => {
+      // 门禁跑在落账事务**内**（PR #1385 评审第 10 条）：开/关 issue 与 pending 行同命运——
+      // 撞 23505 回 409 时 ROLLBACK 一并抹掉本次开的 issue，失败请求零副作用。
+      gate = kind === 'idea_to_project'
+        ? await checkDocsGate({ pool, db: client, applicationId: row.id, commitSha, actorId, now })
+        : null;
       await client.query(
         `INSERT INTO application_transitions (id, application_id, kind, status, requested_by, created_at)
          VALUES ($1, $2, $3, 'pending', $4, $5)`,
@@ -562,7 +567,6 @@ export async function requestTransition({ pool, actorId, applicationId, kind, bo
           docs_gate_failures: gate && gate.status === 'failed'
             ? gate.failures.map((f) => `${f.doc_type}:${f.reason}`) : [],
           duplicate_check: duplicate.status,
-          duplicate_override: duplicate.status === 'duplicate' && overrideReason ? true : null,
         },
       });
     });
@@ -595,6 +599,9 @@ export async function requestTransition({ pool, actorId, applicationId, kind, bo
  * 批准 ⇒ `applications.kind` CAS 翻到目标态（`WHERE kind = 源态`，行被并行改过 ⇒ 409 `transition_stale_kind`）；
  * 拒绝保留原 kind。`idea → project` 批准前**重跑**确定性检查 + 门禁（新鲜事实重读，fail-closed：
  * 「blocks admin approval until fixed/resubmitted」）；申请后 HEAD 动了 ⇒ 文档要重钉，门禁会挡下来。
+ * 查重（§8.3）：**硬拦与 IT override 都在这里行使**（PR #1385 评审裁决）：批准时点重评，判 duplicate ⇒
+ * 批准被挡（409 `duplicate_found`）；管理员可带 `duplicate_override_reason`（非空、进审计）代批——
+ * 非 admin 的直属主管遇 duplicate 只能拒（override 是 IT/管理员的动作；v1 钩子缺省不注入 ⇒ 永不触发）。
  * ⚠ 0081 的 transitions 表没有 commit 列（§3.2 明文无 evidence 列），钉住的 commit 只能逐次从新鲜事实重取并记进审计。
  */
 export async function decideTransition({ pool, actorId, transitionId, decision, note, body = {},
@@ -609,6 +616,25 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
   const decisionNote = rawNote === undefined || rawNote === null ? null : String(rawNote).trim();
   if (decisionNote !== null && decisionNote.length > NOTE_MAX) {
     throw validation('note', `note 超过 ${NOTE_MAX} 字符`, `note exceeds ${NOTE_MAX} characters`, { max: NOTE_MAX });
+  }
+  // IT override 理由（PR #1385 评审：通道从申请侧搬到批准侧）。形状闸：给了就必须是非空字符串且不超长；
+  // 拒绝腿不接受（override 只在批准 duplicate 判定时有意义，悄悄收下比响亮拒绝好不了多少）。
+  const rawOverride = body?.duplicate_override_reason;
+  let overrideReason = null;
+  if (rawOverride !== undefined && rawOverride !== null) {
+    if (typeof rawOverride !== 'string' || rawOverride.trim() === '') {
+      throw validation('duplicate_override_reason', 'duplicate_override_reason 必须是非空字符串（IT override 要把理由写清楚）',
+        'duplicate_override_reason must be a non-empty string (the IT override reason must be explicit)');
+    }
+    if (decisionValue === 'rejected') {
+      throw validation('duplicate_override_reason', '拒绝不接受 duplicate_override_reason（override 只在批准重复判定时行使）',
+        'duplicate_override_reason is only meaningful when approving a duplicate conclusion');
+    }
+    overrideReason = rawOverride.trim();
+    if (overrideReason.length > NOTE_MAX) {
+      throw validation('duplicate_override_reason', `duplicate_override_reason 超过 ${NOTE_MAX} 字符`,
+        `duplicate_override_reason exceeds ${NOTE_MAX} characters`, { max: NOTE_MAX });
+    }
   }
 
   const tRes = await pool.query(
@@ -672,11 +698,32 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
   const targetKind = TRANSITION_TARGET_KIND[t.kind];
 
   const approveGateChecks = decisionValue === 'approved';
+  // 查重重评（§8.3，批准侧）：duplicate 硬拦在这里生效，IT override 也由这里行使。
+  // 拦在门禁**之前**：被重复判定挡住的批准不该去开文档门禁的 issue（失败请求零副作用，同申请侧口径）。
+  const duplicate = typeof duplicateCheck === 'function'
+    ? await evaluateDuplicate(duplicateCheck, { pool, application: appRow, transitionKind: t.kind, actorId })
+    : unavailableDuplicateCheck();
+  let duplicateOverride = null; // 进审计/响应：true = 本次批准是带 override 的代批；null = 没发生过 override
+  if (approveGateChecks && duplicate.status === 'duplicate') {
+    if (!overrideReason) {
+      throw new TransitionError('duplicate_found', '平台查重判定为重复应用，批准被挡（修复后重新申请，或由管理员带 duplicate_override_reason 代批）', {
+        httpStatus: 409,
+        details: { reason: duplicate.reason ?? null, matched: duplicate.matched ?? null },
+        en: 'the platform duplicate assessment concluded duplicate; approval is blocked until resubmission or an admin override',
+      });
+    }
+    if (actor.is_admin !== true) {
+      throw forbidden('IT override 只有管理员能行使（直属主管遇 duplicate 判定只能拒，不能代批）',
+        'only an admin may exercise the IT override at approval time');
+    }
+    duplicateOverride = true;
+  }
   const facts = approveGateChecks
     ? await assertDeterministicChecks({ pool, row: appRow, userSpaceRoot, fsImpl, nowMs: ts.getTime(), kind: t.kind })
     : null;
   const commitSha = t.kind === 'idea_to_project' && approveGateChecks ? facts.head_sha : null;
-  // 批准前探（独立事务写 issue，保证「挡批准时也把理由落成 issue」不会随回滚蒸发）。
+  // 批准前探（在裁决事务**外**跑，这是有意为之：挡批准时开的 issue 不能随裁决回滚蒸发——
+  // 「挡批准的理由必须落成 issue」；门禁通过时它不开 issue，失败请求也就无副作用可言）。
   let gate = null;
   if (t.kind === 'idea_to_project' && approveGateChecks) {
     gate = await checkDocsGate({ pool, applicationId: t.application_id, commitSha, actorId, now, closeOnPass: false });
@@ -688,10 +735,6 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
       });
     }
   }
-
-  const duplicate = typeof duplicateCheck === 'function'
-    ? await evaluateDuplicate(duplicateCheck, { pool, application: appRow, transitionKind: t.kind, actorId })
-    : unavailableDuplicateCheck();
 
   const out = await withTx(pool, async (client) => {
     // CAS 裁决：只认 pending（并发双批赢在先到，输家拿 409）。
@@ -738,6 +781,8 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
           pinned_commit_sha: commitSha,
           docs_gate: gate ? gate.status : 'not_applicable',
           duplicate_check: duplicate.status,
+          duplicate_override: duplicateOverride,
+          duplicate_override_reason: duplicateOverride ? overrideReason : null,
         },
       });
       return { decided, kindAfter, gateClosedIssueIds };
@@ -752,6 +797,8 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
         pinned_commit_sha: null,
         docs_gate: 'not_applicable',
         duplicate_check: duplicate.status,
+        duplicate_override: null,
+        duplicate_override_reason: null,
       },
     });
     return { decided, kindAfter, gateClosedIssueIds: [] };
@@ -762,18 +809,24 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
     pinned_commit_sha: commitSha,
     docs_gate: gate ? { ...gate, closed_issue_ids: out.gateClosedIssueIds } : null,
     duplicate_check: duplicate,
+    duplicate_override: duplicateOverride,
   };
 }
 
-// ── 读侧可见性（§4.1 三档；与 `applications.js#assertDetailVisible` 同判据——那边不可 import，这一份是镜像）──
+// ── 读侧可见性（§4.1 三档；与 `applications.js#assertDetailVisible` 同判据——那边不可 import，这一份是镜像；
+// PR #1385 评审第 1 条：两处必须同口径，这一份已照那边补齐后的实现对齐）──
 
-/** §4.1 详情可见性：owner（任何状态）/ 直属主管（非 archived）/ 登录用户（非 archived 的 idea|project）。 */
+/** §4.1 详情可见性：owner（任何状态）/ 直属主管（非 archived）/ 登录用户（非 archived 的 idea|project）。
+ *  三档之外一律按「不存在」处理（含他人的 playground 与任何人的 archived）：不给存在性留探测面。 */
 function assertDetailVisible(row, actorId) {
   if (row.owner_user_id === actorId) return; // owner 任何状态可见（含 archived 的恢复入口）
   if (row.status === 'archived') throw notFound('应用', 'application not found'); // archived 对外按「不存在」处理
   if (row.kind === 'idea' || row.kind === 'project') return; // 公开只读（playground 永不公开）
   if (row.owner_supervisor_id != null && row.owner_supervisor_id === actorId) return; // 只认直属，不递归
-  throw forbidden('无权访问该应用', 'no access to this application');
+  // 他人的 playground（PR #1385 评审第 1 条：原 403 与 applications.js 补正后的 404 口径分叉）：
+  // 与 archived 同口径回 404——§4.1 没给 playground 设第三方只读入口，403 会把「这一行存在」
+  // 泄露给本来无权看见它的人；这一行对他就该是「查无此行」。
+  throw notFound('应用', 'application not found');
 }
 
 // ── 应用文档写侧（§8.2.1，只 owner 可写）────────────────────────────────────
@@ -861,9 +914,11 @@ export async function upsertApplicationDoc({ pool, actorId, applicationId, docTy
   }
   const ts = now();
   const contentSha = sha256Hex(fields.content);
-  const out = await withTx(pool, async (client) => {
-    const cur = await client.query(
-      `SELECT id, content_sha256 FROM application_docs
+  let out;
+  try {
+    out = await withTx(pool, async (client) => {
+      const cur = await client.query(
+        `SELECT id, content_sha256 FROM application_docs
         WHERE application_id = $1 AND doc_type = $2`,
       [applicationId, docType],
     );
@@ -928,7 +983,16 @@ export async function upsertApplicationDoc({ pool, actorId, applicationId, docTy
     if (!row) {
       // 基线在 SELECT 与 UPDATE 之间被并行改动 ⇒ 同一冲突语义（CAS 带基线，UPDATE 没命中就是被人抢先；
       // 交账形状与主冲突分支逐字同形：提案修订 + 审计，提交后翻 409）。
-      return recordDocConflict(client, { applicationId, docType, existing, fields, contentSha, actorId, updatedByKind, ts });
+      // ⚠ 先**重读一次现行 sha**（PR #1385 评审第 3 条）：SELECT 时拿的 `existing.content_sha256` 到这里
+      // 已可能是旧值——409 的 `details.current_sha256` 与审计必须报「现在」的 sha，否则调用方拿着
+      // 过期基线重试会永远对不上。
+      const re = await client.query(
+        `SELECT id, content_sha256 FROM application_docs
+          WHERE application_id = $1 AND doc_type = $2`,
+        [applicationId, docType],
+      );
+      const current = re.rows?.[0] ?? existing; // 极端情形下行不见了就退回 SELECT 时那份（本域无删行路径，不报空即可）
+      return recordDocConflict(client, { applicationId, docType, existing: current, fields, contentSha, actorId, updatedByKind, ts });
     }
     await client.query(
       `INSERT INTO application_doc_revisions (id, doc_id, content_md, content_sha256, source_commit,
@@ -943,7 +1007,20 @@ export async function upsertApplicationDoc({ pool, actorId, applicationId, docTy
         content_sha256: contentSha, source_commit: fields.source_commit, updated_by_kind: updatedByKind },
     });
     return { doc: docDto(row), revision_id: revId, created: false };
-  });
+    });
+  } catch (err) {
+    // 并发「同类型新建」撞 `application_docs_app_type_uq`（(application_id, doc_type) 部分唯一索引，0081）
+    // ⇒ 翻 409（PR #1385 评审第 5 条：不翻就是 500；事务已回滚，无半截账）。语义是「有人已建」：
+    // GET 拿现行 content_sha256 后带基线重 PUT 走更新腿。别的 23505 不翻译（同 pending 索引入选口径）。
+    if (isUniqueViolationOn(err, 'application_docs_app_type_uq')) {
+      throw new TransitionError('doc_exists', '该类型已有现行文档（并发新建先落行）；先 GET 取 content_sha256 再带 base_sha256 重 PUT', {
+        httpStatus: 409,
+        details: { application_id: applicationId, doc_type: docType },
+        en: 'a current doc of this type was created concurrently; fetch its content_sha256 and retry the update with base_sha256',
+      });
+    }
+    throw err;
+  }
   // 冲突结果在 COMMIT 之后才翻成 409（提案修订与审计已落盘；见冲突分支的注）。
   if (out?.conflict) {
     throw new TransitionError('doc_conflict', '乐观并发冲突：现行文档已被更新，本次内容已存为提案修订待属复核', {
@@ -1052,6 +1129,8 @@ export async function listApplicationIssues({ pool, actorId, applicationId, stat
  * 审批工作台（§4.2「审批属于业务面」：`GET /api/approvals/transitions`，不依赖容器）。
  * 只回当前 actor **有权审批**的：直属主管看直属下级的 `playground_to_idea`；admin 看所有 `idea_to_project`。
  * 一格都不多给：主管看不到别人的申请，非 admin 主管也不接 `idea_to_project`。
+ * 也不摆按不动的卡（PR #1385 评审第 8 条）：**自己发起的**不进自己的队列（自批本就 403，
+ * `decideTransition` 会拦；摆出来只是展示层噪音）；**已归档应用**的不进队列（裁决会 409，先恢复再说）。
  * `status` 可筛 `pending`（缺省）/ `decided` / `all`。
  */
 export async function listApprovalQueue({ pool, actorId, status = 'pending' } = {}) {
@@ -1075,6 +1154,8 @@ export async function listApprovalQueue({ pool, actorId, status = 'pending' } = 
               OR (t.kind = 'playground_to_idea' AND owner.supervisor_id = $1))
         AND ($3 = 'all' OR ($3 = 'pending' AND t.status = 'pending')
              OR ($3 = 'decided' AND t.status IN ('approved', 'rejected')))
+        AND t.requested_by <> $1
+        AND a.status <> 'archived'
       ORDER BY t.created_at ASC, t.id ASC`,
     [actorId, isAdmin, status],
   );
