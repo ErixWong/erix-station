@@ -184,28 +184,43 @@ export function createPortalRunExecutor(opts = {}) {
   }
 
   // ── Worker 消息分发 ───────────────────────────────────────────────────────────────
+  // 每 run 一条串行 promise 链：Worker postMessage 先 event 后 terminal，若各自 async 并发，
+  // `handleEvent`（DB 写）与 `onWorkerTerminal`（终态事务/run_end）可能乱序 ⇒ run_end 先于前面的事件
+  // 落库。所有消息与 exit 都排到 `entry.chain` 后，按到达顺序逐条处理（不依赖调用方 await）。
+  function enqueue(runId, task) {
+    const entry = live.get(runId);
+    if (!entry) return Promise.resolve(); // 已 settle ⇒ 迟到消息丢弃（终态幂等另由 finalize 兜）
+    entry.chain = entry.chain.then(task).catch(() => {});
+    return entry.chain; // 返回新链尾：真实 Worker 忽略，单测 `await emit(...)` 可等队列排空。
+  }
+
   function makeMessageHandler(runId) {
-    return async (msg) => {
-      const entry = live.get(runId);
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.type === MSG.STORE) {
-        await replyStore(runId, msg);
-        return;
-      }
-      if (msg.type === MSG.EVENT) {
-        if (entry) await handleEvent(runId, entry.sessionId, msg.event);
-        return;
-      }
-      if (msg.type === MSG.TOOL_CALL) {
-        // 3b 预留：本片无 caller 工具，直接回结构化错误，绝不让 Worker 悬挂。
-        entry?.handle?.postMessage?.({ type: MSG.TOOL_RESULT, callId: msg.callId, ok: false, error: { name: 'ToolUnavailable', message: 'caller tools not wired (3a)', code: 'tool_not_available', retryable: false } });
-        return;
-      }
-      if (msg.type === MSG.TERMINAL) {
-        await onWorkerTerminal(runId, msg);
-        return;
-      }
+    return (msg) => {
+      if (!msg || typeof msg !== 'object') return Promise.resolve();
+      return enqueue(runId, () => dispatchMessage(runId, msg));
     };
+  }
+
+  async function dispatchMessage(runId, msg) {
+    const entry = live.get(runId);
+    if (!entry) return;
+    if (msg.type === MSG.STORE) {
+      await replyStore(runId, msg);
+      return;
+    }
+    if (msg.type === MSG.EVENT) {
+      await handleEvent(runId, entry.sessionId, msg.event);
+      return;
+    }
+    if (msg.type === MSG.TOOL_CALL) {
+      // 3b 预留：本片无 caller 工具，直接回结构化错误，绝不让 Worker 悬挂。
+      entry.handle?.postMessage?.({ type: MSG.TOOL_RESULT, callId: msg.callId, ok: false, error: { name: 'ToolUnavailable', message: 'caller tools not wired (3a)', code: 'tool_not_available', retryable: false } });
+      return;
+    }
+    if (msg.type === MSG.TERMINAL) {
+      await onWorkerTerminal(runId, msg);
+      return;
+    }
   }
 
   async function replyStore(runId, msg) {
@@ -356,8 +371,8 @@ export function createPortalRunExecutor(opts = {}) {
       return;
     }
     const init = { runId, sessionId, storeKey: sessionId, provider: providerCfg, toolDeclarations: [], timeouts: opts.providerTimeouts, resourceLimits: { maxOldGenerationSizeMb } };
-    const handle = spawnWorker(init, { onMessage: makeMessageHandler(runId), onExit: (info) => onWorkerExit(runId, info) });
-    live.set(runId, { sessionId, userId, handle, abortSent: false, finalizing: false, timer: null, finalized: false });
+    const handle = spawnWorker(init, { onMessage: makeMessageHandler(runId), onExit: (info) => enqueue(runId, () => onWorkerExit(runId, info)) });
+    live.set(runId, { sessionId, userId, handle, abortSent: false, finalizing: false, timer: null, finalized: false, chain: Promise.resolve() });
     armWallTimer(runId);
   }
 

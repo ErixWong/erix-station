@@ -215,7 +215,57 @@ function immediateTimers() {
 
 const NO_LOG = { warn() {}, info() {}, error() {} };
 
-test('无绑定：拾取到 llm_not_configured 时标 failed（不启 Worker）', async () => {
+test('串行化：先 event 后 terminal ⇒ round_end 落库 seq < run_end seq（不乱序/不竞态）', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  const h = registry.get(runId);
+  // 不 await 中间：连发两条 durable event + 一条 stream + 一条 terminal，全靠串行链定序。
+  // 若各自 async 并发，terminal（run_end）可能抢到 event 前面落库。
+  const p1 = h.emit({ type: 'round_start', payload: { round: 1 } });
+  const p2 = h.emit({ type: 'round_end', payload: { final_text: 'r1' } });
+  const p3 = h.emit({ type: 'assistant_delta', payload: { text: 'hi' } });
+  const pt = h.emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: null, rounds: 1, finalText: 'x' });
+  await Promise.all([p1, p2, p3, pt]);
+  const evs = fp.state.events.filter((e) => e.run_id === runId);
+  const types = evs.map((e) => e.type);
+  assert.ok(types.includes('round_start'), 'durable round_start 落库');
+  assert.ok(types.includes('round_end'), 'durable round_end 落库');
+  assert.ok(!types.includes('assistant_delta'), 'stream 不落库');
+  assert.ok(types.includes('run_end'), 'run_end 落库');
+  // run_end 必须排最后（seq 最大）：证明终态没抢到前面事件。
+  const bySeq = [...evs].sort((a, b) => a.seq - b.seq);
+  assert.equal(bySeq[bySeq.length - 1].type, 'run_end', 'run_end seq 最大（事件全部先于它）');
+  // 且两条 durable 事件 seq 递增且 < run_end.seq。
+  const rs = evs.find((e) => e.type === 'round_start').seq;
+  const re = evs.find((e) => e.type === 'round_end').seq;
+  const end = evs.find((e) => e.type === 'run_end').seq;
+  assert.ok(rs < re && re < end, 'seq 严格递增：round_start < round_end < run_end');
+  assert.equal(fp.state.runs.get(runId).status, 'finished');
+});
+
+test('串行化：exit 排在 event/terminal 之后 ⇒ terminal 已处理时不误记 worker_crashed', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  const h = registry.get(runId);
+  // terminal 与 exit 几乎同时到（都入队）：terminal 先到→finished；随后 exit 看到已 finalize ⇒ 不崩溃。
+  const pt = h.emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: null, rounds: 1, finalText: 'ok' });
+  const pe = h.crash(1);
+  await Promise.all([pt, pe]);
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'finished', '终态以 terminal 为准，不被 exit 误判崩溃');
+  assert.equal(r.termination.reason, 'end_turn');
+  assert.equal(fp.state.events.filter((e) => e.type === 'run_end' && e.run_id === runId).length, 1, 'run_end 恰一条');
+});
+
+test('无绑定：provider 解析失败时标 failed（不启 Worker）', async () => {
   const fp = makeFakePool({ bindings: new Map() }); // 无任何绑定
   const { spawnWorker, registry } = makeFakeSpawn();
   const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
