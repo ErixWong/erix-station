@@ -10,6 +10,7 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { routeAgentApi, __internals, __resetAgentRateLimitsForTests } from '../src/agent-api.js';
+import { AGENT_SYSTEM_PROMPT_VERSION } from '../src/agent-prompt.js'; // #1362 3c-1：run_start 记账的 prompt 版本
 import { listSessions, postMessage, fetchSession, getSession, stopSession } from '../src/sessions.js';
 import * as internal from '../src/internal.js';
 
@@ -316,6 +317,11 @@ test('POST /api/agent/sessions（有 text+tools）→ 202 busy，写锚点 + run
   assert.equal(pool.messages[0].role, 'user');
   assert.equal(pool.messages[0].run_id, out.body.run_id); // 锚点已关联 run
   assert.ok(pool.runEvents.some((e) => e.type === 'run_start'));
+  // §6.5：system prompt 版本随 run 记账（`run_start` payload，additive）。
+  const start = pool.runEvents.find((e) => e.type === 'run_start');
+  const startPayload = typeof start.payload === 'string' ? JSON.parse(start.payload) : start.payload;
+  assert.equal(startPayload.prompt_version, AGENT_SYSTEM_PROMPT_VERSION);
+  assert.ok(Array.isArray(startPayload.tool_snapshot), '既有 payload 形状不变（tool_snapshot 仍在）');
 });
 
 test('POST /api/agent/sessions（有 text 缺 tools）→ 400 validation_failed', async () => {

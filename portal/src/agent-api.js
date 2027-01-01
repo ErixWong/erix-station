@@ -24,12 +24,13 @@ import * as llm from './llm.js';
 import * as auth from './auth.js';
 import { notifySessionEvents } from './internal.js'; // #1359 评审：工具结果落库后推给在线 SSE 客户端
 import { notifyToolResultSettled } from './agent-tools.js'; // #1362 切片 3b：同进程的结果唤醒（等结果的中继不必等轮询）
+import { AGENT_SYSTEM_PROMPT_VERSION, RECALL_TOOL_NAME } from './agent-prompt.js'; // #1362 切片 3c-1：prompt 版本记账 + 内置名单一来源
 import { clipToolResultPayload } from '../shared/tool-result-truncate.js'; // #1359 切片 2：caller 工具结果 20KiB 截断（§6.4）
 
 // ── 常量（设计 §6.1 / §6.4）─────────────────────────────────────────────────────
 // 引擎保留名：caller 工具不得与之冲突。切片 1 可枚举的保留名只有 `recall_read`（工具面白名单里
 // 平台内置的唯一工具）；其余引擎保留名随执行器切片（#1357）落地时再补进本集合。
-const RESERVED_TOOL_NAMES = new Set(['recall_read']);
+const RESERVED_TOOL_NAMES = new Set([RECALL_TOOL_NAME]);
 // 声明大小（§6.4：description 300 / schema 600）：**入口不拒绝**（评审 NIT #11）—— §6.4 的口径是
 // 「clip」而不是「reject」：`tool_snapshot` 负保存原声明，长度治理留给执行器构造 prompt 时裁剪。
 // 入口只做类型/名字形状校验（畸形声明是调用方 bug，必须 400；超长只是体积问题，不是错误）。
@@ -251,6 +252,8 @@ async function assertAgentSession(pool, { userId, subjectId, sessionId }) {
  * 在**给定 client / 事务**内创建 run：预写用户轮到 transcript（`appendUserInputTurn`）、插 `messages`
  * 锚点（`content=''`）、插 `runs` 行（`executor='portal'`、`status='queued'`、`tool_snapshot`，**不插
  * `run_queue`**）、关联锚点 `run_id`、写 `run_events` 的 `run_start`（`allocSeq` 发号）。
+ * `run_start` payload 带 `prompt_version`（§6.5：system prompt 版本记在 run 上，供审计与复现；
+ * 落点选 `run_events` 而不是加列：additive、不动 `runs` 表结构、不破坏既有 payload 断言）。
  * 与既有 `POST /api/sessions/:id/messages` 同一落点模式。
  */
 async function startAgentRun(client, { sessionId, text, toolSnapshot }) {
@@ -285,7 +288,7 @@ async function startAgentRun(client, { sessionId, text, toolSnapshot }) {
     `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
      VALUES ($1, $2, $3, $4, 'run_start', $5, now())
      ON CONFLICT (run_id, client_event_id) DO NOTHING`,
-    [runId, sessionId, evSeq, `${runId}:run_start`, JSON.stringify({ tool_snapshot: toolSnapshot })],
+    [runId, sessionId, evSeq, `${runId}:run_start`, JSON.stringify({ tool_snapshot: toolSnapshot, prompt_version: AGENT_SYSTEM_PROMPT_VERSION })],
   );
   return { runId, seq: msgSeq };
 }

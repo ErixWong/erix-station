@@ -12,37 +12,73 @@
 //
 // 3a 范围已补上 3b：`tools: toolDeclarations`（portal 把 `tool_snapshot` 裁剪后随 init 下发），
 // `executeTool` 经 `tool_call`/`tool_result` 消息中继到主线程（§6.2），并行上限 4（§5.7）。
+//
+// 3c-1 补上工具面的**第二项与 system prompt**（§6.1/§6.5）：
+//   · 工具面 = caller 声明 + 内置 `recall_read`，**白名单在代码里**（`createWorkerToolSurface`）：
+//     没有 readFile/shell/tree/edit/writeFile、没有 note_*、没有 recall_ask、没有 MCP/场景工具/delegate，
+//     容器能力一律不进（`recall_read` 的账本读取经 store 代理 IPC，主线程仍是唯一 DB 边，§6.6）；
+//   · `config.input.system` = `buildAgentSystemPrompt(...)`（platform-fixed，caller 声明只作数据，§6.5）。
 
 import { parentPort, workerData } from 'node:worker_threads';
-import { runToolLoop } from 'erix-agent';
+import { runToolLoop, createBuiltinRecallTools } from 'erix-agent';
 import { createAgentProvider } from './agent-provider.js';
+import { buildAgentSystemPrompt, RECALL_TOOL_NAME } from './agent-prompt.js';
 
 const init = workerData ?? {};
 const { runId, storeKey, provider: providerCfg, toolDeclarations = [] } = init;
 
 // ── store 代理：每个方法 → MessagePort 一问一答（主线程是唯一 DB 边）──────────────────
-let seqCounter = 0;
-const pending = new Map();
-function callStore(method, args) {
-  return new Promise((resolve, reject) => {
-    const requestId = `s${++seqCounter}`;
-    pending.set(requestId, { resolve, reject });
-    parentPort.postMessage({ type: 'store', requestId, method, args });
-  });
-}
-const STORE_METHODS = [
+// 做成可注入的工厂（评审 cp-2701020035-p4teys P2）：requestId 配对与回包错误→抛错这段 IPC 口径
+// 以前只能被真 Worker 冒烟间接触碰（那边主线程统一回错误，所以下行只测了 reject 一半）。
+// 抽开后：真 `buildStoreProxy` + 假 `callStore` 就能钉住「`recall_read` 真的经 IPC 读账本」这条腿，
+// 而真 Worker 冒烟继续守「真 postMessage 下不挂死」。语义逐字不变。
+export const STORE_METHODS = [
   'appendRound', 'load', 'loadRawRows', 'appendEvent', 'loadEvents',
   'appendMessage', 'loadMessages', 'appendFold', 'loadFolds',
   'loadByDedupKey', 'loadMaxRound',
   'appendRecoveryRow', 'listRecoveryRows', 'clearRecoveryRows', 'recall',
 ];
-function buildStoreProxy() {
+
+/**
+ * store 代理的 IPC 通道本体：`callStore` 发 `{type:'store', requestId, method, args}` 并等配对回包，
+ * `handleResult` 按 `requestId` 结帐（成功 resolve `result`；失败 reject 一个带 `code`/`name` 的 Error，
+ * 口径§5.7：错误只过 `{name,message,code}`）。找不到等待者的回包 ⇒ `false`（不重复结、不抛）。
+ * @param {{ post: (msg: object) => void }} opts
+ */
+export function createStoreProxyChannel({ post }) {
+  if (typeof post !== 'function') throw new TypeError('store proxy channel requires post to be a function');
+  let seqCounter = 0;
+  const pending = new Map();
+  function callStore(method, args) {
+    return new Promise((resolve, reject) => {
+      const requestId = `s${++seqCounter}`;
+      pending.set(requestId, { resolve, reject });
+      post({ type: 'store', requestId, method, args });
+    });
+  }
+  function handleResult(msg) {
+    const p = pending.get(msg?.requestId);
+    if (!p) return false;
+    pending.delete(msg.requestId);
+    if (msg.ok) p.resolve(msg.result);
+    else p.reject(Object.assign(new Error(msg.error?.message ?? 'store error'), { code: msg.error?.code, name: msg.error?.name }));
+    return true;
+  }
+  return { callStore, handleResult, pendingSize: () => pending.size };
+}
+
+/** 引擎 store 接口形状的代理：每个方法 ⇒ 同名 `callStore(method, args)`。`callStoreFn` 可换（测试接假通道）。 */
+export function buildStoreProxy(callStoreFn = callStore) {
   const store = { __requestIdFromParent: true };
   for (const method of STORE_METHODS) {
-    store[method] = (...args) => callStore(method, args);
+    store[method] = (...args) => callStoreFn(method, args);
   }
   return store;
 }
+
+// 真 Worker 里的那一条通道（`post` 只在被调用时才碰 parentPort ⇒ 主线程 import 本模块不会错）。
+const storeChannel = createStoreProxyChannel({ post: (msg) => parentPort.postMessage(msg) });
+const callStore = storeChannel.callStore;
 
 // ── abort：主线程发 `abort` ⇒ 断 controller（runToolLoop 走 aborted 终态，不抛）───────
 const controller = new AbortController();
@@ -173,7 +209,92 @@ export function createToolChannel({ post, runId = null, toolTimeoutMs = 60_000, 
 }
 
 const toolChannel = createToolChannel({ post: (msg) => parentPort.postMessage(msg), runId, toolTimeoutMs: init.toolTimeoutMs });
-const executeTool = toolChannel.executeTool;
+
+// ── 内置 `recall_read`（§6.1 白名单第二项，切片 3c-1）────────────────────────────────
+// 引擎工厂 `createBuiltinRecallTools({ readLedgerRows })` 只要一个「读本 run 账本行」的访问器；
+// 我们给的是 `() => store.load(storeKey)`（store 代理 ⇒ 经 IPC 回主线程查库，Worker 不碰 pg）。
+// **失败不许弄死 run**（§6.3 同一条纪律）：工厂构造抛（访问器不是函数等编程错）或 `store.load`
+// 被主线程回成错误（DB 抖动、run 已终态后代理被拒）都折成一条**工具错误**给模型看，而不是抛出去
+// 让 `runToolLoop` 崩成 failed。工厂构造失败时定义集为空 ⇒ 模型看不到这个工具，错误仍可从
+// 其它内置路径（此处没有）传出，所以同时把原因留在 executeTool 的返回里，模型会照实上报。
+function recallErrorContent(reason, message, code) {
+  return JSON.stringify({ status: 'error', reason, message: String(message ?? ''), ...(code ? { code: String(code) } : {}) });
+}
+
+// recall 回包里的**失败态**：这些要让模型看到 is_error（`success:false`），因为它们意味着「这次没拿到
+// 答案且不可归为正常空结果」。`found`/`no_match`/`empty`/`not_folded`/`truncated` 是**正常答案**，
+// 不得误标成错误（否则模型会把「账本里没这个」当成工具挂了）。
+const RECALL_FAILURE_STATUSES = new Set(['error', 'invalid', 'unrecoverable', 'stale', 'timeout', 'budget_exhausted']);
+
+/** 把 recall 的 JSON 回包翻成引擎规范结果：失败态带 `success:false`，正常答案带 `success:true`。 */
+function toRecallResult(out) {
+  const content = typeof out === 'string' ? out : JSON.stringify(out ?? null);
+  let success = true;
+  try {
+    const parsed = JSON.parse(content);
+    if (parsed && typeof parsed === 'object' && RECALL_FAILURE_STATUSES.has(parsed.status)) success = false;
+  } catch { /* 不是 JSON ⇒ 当正文透，不改 success */ }
+  return { content, success };
+}
+
+/**
+ * 包一层引擎的 recall 场景：规范结果形（`{content, success}`）+ 结构化失败。
+ * @param {{ readLedgerRows: () => Promise<any[]>|any[], factory?: Function }} opts
+ */
+export function createRecallBuiltin({ readLedgerRows, factory = createBuiltinRecallTools }) {
+  let state;
+  try {
+    const scene = factory({ readLedgerRows });
+    state = { ok: true, definitions: Array.isArray(scene?.definitions) ? scene.definitions : [], execute: scene?.executeTool };
+  } catch (err) {
+    state = { ok: false, definitions: [], message: String(err?.message ?? err), code: err?.code ?? 'recall_tool_unavailable' };
+  }
+  async function executeTool(req) {
+    if (!state.ok) return { content: recallErrorContent('recall_tool_unavailable', state.message, state.code), success: false };
+    // 已 abort ⇒ 不必再问主线程查库（caller 侧同一口径：abort 只断等待，不起新调用）。
+    if (req?.signal?.aborted === true) return { content: recallErrorContent('tool_aborted', 'run aborted before recall_read'), success: false };
+    try {
+      return toRecallResult(await state.execute(req));
+    } catch (err) {
+      return { content: recallErrorContent('recall_read_failed', err?.message ?? err, err?.code), success: false };
+    }
+  }
+  return { definitions: state.definitions, executeTool };
+}
+
+/**
+ * 本 run 的工具面（§6.1 白名单的唯一实现处）：caller 声明 + `recall_read`，**没有第三样**。
+ * 未声明的名字走不到这里（引擎按声明发调用），但仍兜一条工具错误：一旦有 replay/装配路径递来
+ * 别的名字，也绝不会静默落到 caller 中继上「当作 caller 的工具跑」。
+ * @param {{ toolDeclarations?: any[], recall: {definitions: any[], executeTool: Function}, toolChannel: {executeTool: Function} }} opts
+ */
+export function createWorkerToolSurface({ toolDeclarations, recall, toolChannel }) {
+  const seen = new Set();
+  const callerTools = [];
+  for (const decl of Array.isArray(toolDeclarations) ? toolDeclarations : []) {
+    const name = decl?.name;
+    // 名字非法或与内置撞名 ⇒ 丢条目（入口本会 400；这里是执行侧的兜底，保证内置名只有一份定义）。
+    if (typeof name !== 'string' || name === '' || seen.has(name) || name === RECALL_TOOL_NAME) continue;
+    seen.add(name);
+    callerTools.push(decl);
+  }
+  const tools = [...callerTools, ...((recall && recall.definitions) || [])];
+  async function executeTool(req) {
+    const name = req?.name;
+    if (name === RECALL_TOOL_NAME) {
+      if (!recall || typeof recall.executeTool !== 'function') {
+        return { content: recallErrorContent('recall_tool_unavailable', 'recall_read is not wired'), success: false };
+      }
+      return recall.executeTool(req);
+    }
+    if (!seen.has(name)) {
+      return { content: recallErrorContent('tool_not_declared', `tool ${String(name)} is not on this run's tool surface`), success: false };
+    }
+    return toolChannel.executeTool(req);
+  }
+  return { tools, executeTool, callerTools };
+}
+
 function postTerminal(msg) {
   parentPort.postMessage({ type: 'terminal', runId, ...msg });
 }
@@ -283,15 +404,24 @@ async function main() {
   }
 
   const store = buildStoreProxy();
+  // §6.1：工具面 = caller 声明 + 内置 `recall_read`（账本经 store 代理 IPC 读，Worker 侧无库边）。
+  const recallBuiltin = createRecallBuiltin({ readLedgerRows: () => store.load(storeKey) });
+  const toolSurface = createWorkerToolSurface({ toolDeclarations, recall: recallBuiltin, toolChannel });
+  // §6.5：system prompt 由平台固定，caller 只以数据身份出现在里面（裁剪后的引擎声明）。
+  const systemPrompt = buildAgentSystemPrompt({ toolDeclarations: toolSurface.callerTools });
   try {
     const result = await runToolLoop({
       provider,
       store,
       // 引擎 store key = transcript key = sessionId（#81 P2，口径照 runner/worker.js 的 config.run）；
       // stream 必须为布尔 true，否则 onDelta/onReasoningDelta 不出。runId 用 storeKey（已解构）。
-      config: { run: { runId: storeKey, stream: true } },
-      tools: toolDeclarations,
-      executeTool,
+      // `input.system` 是命名空间的合法叶子（`config-namespace.js` 的 `input.system` → `options.system`，
+      // 平铺的 `system` 已被引擎拒收），这是 system 的正解落点：caller 的原文一句话都不进系统段（§6.5）。
+      // `wrapup: false`：引擎的收尾段会追加「只输出 {"done":true,"summary":..,"output":..} JSON」的指令，
+      // 与 §6.5 第四段（终稿是给 caller 的简短自然语言摘要）直接相左；照 runner/worker.js:1627 的先例关掉。
+      config: { run: { runId: storeKey, stream: true }, input: { system: systemPrompt, wrapup: false } },
+      tools: toolSurface.tools,
+      executeTool: toolSurface.executeTool,
       signal: controller.signal,
       // 所有引擎事实都经 emit 上报（不带 seq）；主线程按 tier 分流。照 runner/worker.js 接线。
       // onEvent：round_start/round_end/usage/tool_use/tool_result/judge/compaction/run_outcome/... 全量转发。
@@ -335,11 +465,7 @@ async function main() {
 if (parentPort) parentPort.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'store_result') {
-    const p = pending.get(msg.requestId);
-    if (!p) return;
-    pending.delete(msg.requestId);
-    if (msg.ok) p.resolve(msg.result);
-    else p.reject(Object.assign(new Error(msg.error?.message ?? 'store error'), { code: msg.error?.code, name: msg.error?.name }));
+    storeChannel.handleResult(msg);
     return;
   }
   if (msg.type === 'abort' || msg.type === 'shutdown') {
