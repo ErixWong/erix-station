@@ -228,17 +228,17 @@ test('详情：owner 可见自己的 playground（含 archived——恢复入口
   }
 });
 
-test('详情：直属主管可见下级的 playground；隔级（supervisor 字段不等于我）⇒ 403', async () => {
+test('详情：直属主管可见下级的 playground；隔级/无上级/第三方 ⇒ 404（PR #1382 评审：与 archived 同口径，不用 403 泄露存在性）', async () => {
   const pool = makePool(fetchRowHandler(appRow()));
   const dto = await GET(pool, makeFs({ dirs: [APP_DIR] }), SUP);
   assert.equal(dto.id, APP_ID);
 
   const notSup = makePool(fetchRowHandler(appRow({ owner_supervisor_id: '99999999-9999-9999-9999-999999999999' })));
-  await rejectWith(GET(notSup, makeFs({ dirs: [APP_DIR] }), SUP), { code: 'forbidden', httpStatus: 403 });
+  await rejectWith(GET(notSup, makeFs({ dirs: [APP_DIR] }), SUP), { code: 'not_found', httpStatus: 404 });
 
-  // 无上级（NULL）：主管支路关闭，非 owner 的第三方看不到 playground。
+  // 无上级（NULL）：主管支路关闭，非 owner 的第三方看不到 playground——按「查无此行」回 404。
   const noSup = makePool(fetchRowHandler(appRow({ owner_supervisor_id: null })));
-  await rejectWith(GET(noSup, makeFs({ dirs: [APP_DIR] }), OTHER), { code: 'forbidden', httpStatus: 403 });
+  await rejectWith(GET(noSup, makeFs({ dirs: [APP_DIR] }), OTHER), { code: 'not_found', httpStatus: 404 });
 });
 
 test('详情：公开只读只给非 archived 的 idea|project；playground 不公开；archived 公开件按不存在', async () => {
@@ -256,8 +256,9 @@ test('详情：公开只读只给非 archived 的 idea|project；playground 不�
   );
   assert.equal(pdto.repo_verified_at, T1);
 
+  // 他人的 playground：与 archived 同口径回 404（403 会把「这一行存在」泄露给本来看不见它的人）。
   const pg = makePool(fetchRowHandler(appRow({ kind: 'playground' })));
-  await rejectWith(GET(pg, makeFs({ dirs: [APP_DIR] }), OTHER), { code: 'forbidden', httpStatus: 403 });
+  await rejectWith(GET(pg, makeFs({ dirs: [APP_DIR] }), OTHER), { code: 'not_found', httpStatus: 404 });
 
   const archivedPublic = makePool(fetchRowHandler(appRow({ kind: 'idea', status: 'archived' })));
   await rejectWith(GET(archivedPublic, makeFs({ dirs: [APP_DIR] }), OTHER), { code: 'not_found', httpStatus: 404 });
@@ -385,14 +386,16 @@ test('创建：display_name 必填/超限 400；kind 传 playground 以外 400�
   assert.deepEqual(fsImpl.ops, []);
 });
 
-test('创建：DB 失败 ⇒ 响亮上抛 + 回滚（不留半截账）；目录先于行，残留是「有目录无行」的正常态', async () => {
+test('创建：DB 失败 ⇒ 响亮上抛 + 回滚（不留半截账）+ 顺手清掉刚建目录（不留 §12 遗留目录）；rm 失败只告警不掩盖原错', async () => {
   const pool = makePool({
     'INSERT INTO applications': () => { throw new Error('db down'); },
   });
+  const fsImpl = makeFs();
+  const warns = [];
   let caught = null;
   await createApplication({
-    pool, fsImpl: makeFs(), userSpaceRoot: ROOT, actorId: OWNER, fdeName: 'alice',
-    body: { display_name: 'a' }, now: () => NOW,
+    pool, fsImpl, userSpaceRoot: ROOT, actorId: OWNER, fdeName: 'alice',
+    body: { display_name: 'a' }, now: () => NOW, log: { warn: (m) => warns.push(m) },
   }).catch((err) => { caught = err; });
   assert.equal(caught?.message, 'db down', '内部错误原样上抛（不包成 ApplicationError，不静默）');
   const order = pool.calls.map((c) => c.sql);
@@ -400,6 +403,24 @@ test('创建：DB 失败 ⇒ 响亮上抛 + 回滚（不留半截账）；目录
   assert.ok(order.some((s) => s.includes('INSERT INTO applications')));
   assert.ok(order.some((s) => s.includes('ROLLBACK')));
   assert.ok(!order.some((s) => s.startsWith('COMMIT')));
+  // 孤儿目录就地清掉：重试换新 ID、旧目录不会被复用，留着只会被 §12 迁移收编；rm 失败只告警。
+  assert.deepEqual(fsImpl.ops.map((o) => o[0]), ['mkdir', 'chmod', 'rm']);
+  assert.deepEqual(fsImpl.ops[2], ['rm', fsImpl.ops[0][1], { recursive: true, force: true }]);
+  assert.deepEqual(warns, [], 'rm 成功时不告警');
+
+  // rm 自己失败：只告警，原错（db down）仍原样上抛——残留即「有目录无行」，可事后清理。
+  const leakyFs = makeFs();
+  leakyFs.rmSync = () => { throw new Error('rm denied'); };
+  const leakyWarns = [];
+  let caught2 = null;
+  await createApplication({
+    pool: makePool({ 'INSERT INTO applications': () => { throw new Error('db down'); } }),
+    fsImpl: leakyFs, userSpaceRoot: ROOT, actorId: OWNER, fdeName: 'alice',
+    body: { display_name: 'a' }, now: () => NOW, log: { warn: (m) => leakyWarns.push(m) },
+  }).catch((err) => { caught2 = err; });
+  assert.equal(caught2?.message, 'db down', '清理失败不掩盖原错');
+  assert.equal(leakyWarns.length, 1);
+  assert.match(leakyWarns[0], /清理目录失败/);
 });
 
 // ── PATCH ────────────────────────────────────────────────────────────────────
@@ -514,19 +535,19 @@ test('归档：行与文件保留（不碰 fs）；非 owner ⇒ 403；重复归
   assert.equal(dup.calls.length, 1, '重复归档只读不写');
 });
 
-test('恢复：archived → active（archived_at/by 清空）+ 审计 to_status；非 archived ⇒ 409 not_archived；非 owner ⇒ 403', async () => {
+test('恢复：archived → initializing（PR #1382 评审：§3.1 的 active 只在 runner 确认 git 后成立，确认路径幂等推回）；archived_at/by 清空 + 审计 to_status；非 archived ⇒ 409 not_archived；非 owner ⇒ 403', async () => {
   const pool = makePool(fetchRowHandler(appRow({
     status: 'archived', archived_at: T1, archived_by: OWNER,
   })));
   const res = await restoreApplication({ pool, actorId: OWNER, applicationId: APP_ID, now: () => NOW });
-  assert.equal(res.status, 'active');
+  assert.equal(res.status, 'initializing');
   assert.equal(res.archived_at, null);
   assert.equal(res.archived_by, null);
-  const upd = sqlCalls(pool, "UPDATE applications SET status = 'active'")[0];
+  const upd = sqlCalls(pool, "UPDATE applications SET status = 'initializing'")[0];
   assert.deepEqual(upd.params, [APP_ID, NOW]);
   const audit = sqlCalls(pool, 'INSERT INTO audit_log')[0];
   assert.deepEqual(audit.params.slice(0, 3), [OWNER, 'user.application_restored', APP_ID]);
-  assert.deepEqual(JSON.parse(audit.params[3]), { to_status: 'active' });
+  assert.deepEqual(JSON.parse(audit.params[3]), { to_status: 'initializing' });
 
   await rejectWith(restoreApplication({ pool: makePool(fetchRowHandler(appRow({ status: 'active' }))), actorId: OWNER, applicationId: APP_ID, now: () => NOW }),
     { code: 'not_archived', httpStatus: 409 });
@@ -543,12 +564,16 @@ test('硬删：非 admin ⇒ 403 insufficient_role（模块内闸，权限不只
   assert.equal(pool.calls.length, 0);
 });
 
-test('硬删：先删目录后删行；子表按 FK 反向清干净；会话保留计数；审计记处置形状', async () => {
+test('硬删：先提交删行后删目录（rm 必须在 COMMIT 后）；子表按 FK 反向清干净；会话保留计数；审计记提交时点目录事实', async () => {
   const pool = makePool({
     ...fetchRowHandler(appRow({ kind: 'project' })),
     'FROM chat_sessions s WHERE': { rows: [{ n: 2 }], rowCount: 1 },
   });
   const fsImpl = makeFs({ dirs: [APP_DIR] });
+  // 钉住新顺序：rm 发生时刻的 pool 调用历史必须已含 COMMIT（审计失败回滚不许碰目录）。
+  let callsAtRm = -1;
+  const origRm = fsImpl.rmSync;
+  fsImpl.rmSync = (p, opts) => { callsAtRm = pool.calls.length; return origRm(p, opts); };
   const res = await hardDeleteApplication({
     pool, fsImpl, userSpaceRoot: ROOT, actorId: 'u-admin', actorIsAdmin: true, applicationId: APP_ID, log: { info() {} },
   });
@@ -556,11 +581,13 @@ test('硬删：先删目录后删行；子表按 FK 反向清干净；会话保�
     id: APP_ID, deleted: true, directory: 'removed', sessions_retained: 2,
     purged: { doc_revisions: 1, docs: 1, transitions: 1, releases: 1, issues: 1, port_claims: 1 },
   });
-  // fs：lstat 判在否 → rm（recursive+force）。
+  // fs：lstat 判在否 →（提交后）rm（recursive+force）。
   assert.deepEqual(fsImpl.ops, [
     ['lstat', APP_DIR],
     ['rm', APP_DIR, { recursive: true, force: true }],
   ]);
+  const commitIdx = pool.calls.findIndex((c) => c.sql === 'COMMIT');
+  assert.ok(commitIdx >= 0 && callsAtRm > commitIdx, 'rm 必须发生在 COMMIT 之后（不可逆文件删除不得先于可回滚步骤）');
   // 删除顺序即 FK 约束的解：revisions（靶是 docs）→ docs → 其余子表 → 主行。
   const deletes = pool.calls.filter((c) => c.sql.startsWith('DELETE FROM')).map((c) => c.sql.split(' ')[2]);
   assert.deepEqual(deletes, [
@@ -569,10 +596,43 @@ test('硬删：先删目录后删行；子表按 FK 反向清干净；会话保�
   ]);
   const audit = sqlCalls(pool, 'INSERT INTO audit_log')[0];
   assert.deepEqual(audit.params.slice(0, 3), ['u-admin', 'admin.application_hard_deleted', APP_ID]);
+  // 审计的 directory 记**提交时点**事实（rm 在提交后，事务内无法预知结果）：present = 待提交后清理。
   assert.deepEqual(JSON.parse(audit.params[3]), {
-    kind: 'project', owner_user_id: OWNER, fde_name: 'alice', directory: 'removed', sessions: 2,
+    kind: 'project', owner_user_id: OWNER, fde_name: 'alice', directory: 'present', sessions: 2,
     purged: { doc_revisions: 1, docs: 1, transitions: 1, releases: 1, issues: 1, port_claims: 1 },
   });
+});
+
+test('硬删：审计失败 ⇒ 整体回滚且目录未动（新顺序的立足点：完全可重试，不会留下不可逆的文件删除）', async () => {
+  const pool = makePool({
+    ...fetchRowHandler(appRow()),
+    'INSERT INTO audit_log': () => { throw new Error('audit down'); },
+  });
+  const fsImpl = makeFs({ dirs: [APP_DIR] });
+  let caught = null;
+  await hardDeleteApplication({
+    pool, fsImpl, userSpaceRoot: ROOT, actorId: 'u-admin', actorIsAdmin: true, applicationId: APP_ID, log: { info() {} },
+  }).catch((err) => { caught = err; });
+  assert.equal(caught?.message, 'audit down', '审计失败原样上抛');
+  assert.ok(pool.calls.some((c) => c.sql === 'ROLLBACK'));
+  assert.ok(!pool.calls.some((c) => c.sql === 'COMMIT'), '未提交');
+  // 关键差异（旧顺序的反例）：目录一次 rm 都不许发生——只有 lstat 判在。
+  assert.deepEqual(fsImpl.ops, [['lstat', APP_DIR]]);
+});
+
+test('硬删：提交后 rm 失败 ⇒ directory=orphaned + 告警，行已删仍算成功（残留 = §2.1「有目录无行」正常态）', async () => {
+  const pool = makePool(fetchRowHandler(appRow()));
+  const fsImpl = makeFs({ dirs: [APP_DIR] });
+  fsImpl.rmSync = () => { throw new Error('rm denied'); };
+  const warns = [];
+  const res = await hardDeleteApplication({
+    pool, fsImpl, userSpaceRoot: ROOT, actorId: 'u-admin', actorIsAdmin: true, applicationId: APP_ID,
+    log: { info() {}, warn: (m) => warns.push(m) },
+  });
+  assert.equal(res.deleted, true);
+  assert.equal(res.directory, 'orphaned');
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /目录清理失败/);
 });
 
 test('硬删：目录已不在 ⇒ directory=absent（不算失败）；属主无工位 ⇒ no_seat 且不碰 fs；查无 ⇒ 404', async () => {
@@ -599,7 +659,7 @@ test('硬删：目录已不在 ⇒ directory=absent（不算失败）；属主�
 
 // ── HTTP 腿冒烟（真起 server，无 cookie）──────────────────────────────────────
 // 判据不是业务（业务在上面的模块层钉），而是**路由确实接上了**：
-// 四条新入口未认证 ⇒ 401 `unauthorized`（requireSession 先于任何 pool 查询），
+// 本族全部入口（含 PATCH）未认证 ⇒ 401 `unauthorized`（requireSession 先于任何 pool 查询），
 // 而不是落进末尾的 404 not_found 兜底（那才是「路由没接」的形状）。
 
 test('HTTP 腿冒烟：/api/applications 族与 admin 列表路由已接线（未认证 ⇒ 401，不落 404 兜底；零 pool 查询）', async () => {
@@ -630,13 +690,14 @@ test('HTTP 腿冒烟：/api/applications 族与 admin 列表路由已接线（�
       ['GET', '/api/applications'],
       ['POST', '/api/applications'],
       ['GET', `/api/applications/${APP_ID}`],
+      ['PATCH', `/api/applications/${APP_ID}`],
       ['POST', `/api/applications/${APP_ID}/archive`],
       ['POST', `/api/applications/${APP_ID}/restore`],
       ['DELETE', `/api/applications/${APP_ID}`],
       ['GET', '/api/admin/fdes/alice/applications'],
     ];
     for (const [method, path] of probes) {
-      const res = await fetch(base + path, { method, headers: method === 'POST' ? { 'content-type': 'application/json' } : {} });
+      const res = await fetch(base + path, { method, headers: method === 'POST' || method === 'PATCH' ? { 'content-type': 'application/json' } : {} });
       assert.equal(res.status, 401, `${method} ${path} 应 401（路由已接），实得 ${res.status}`);
       const body = await res.json();
       assert.equal(body.error.code, 'unauthorized', `${method} ${path} 错误码应为 unauthorized，实得 ${body.error?.code}`);

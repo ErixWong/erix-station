@@ -7520,7 +7520,7 @@ async function handleArchiveApplication(req, res, ctx, applicationId) {
   return sendJson(res, 200, data);
 }
 
-/** POST /api/applications/:id/restore（archived → active）。 */
+/** POST /api/applications/:id/restore（archived → initializing，§3.1：active 只在 runner 确认 git 后成立，确认路径幂等推回）。 */
 async function handleRestoreApplication(req, res, ctx, applicationId) {
   const session = await requireSession(req, ctx);
   const data = await applications.restoreApplication({
@@ -7529,7 +7529,7 @@ async function handleRestoreApplication(req, res, ctx, applicationId) {
   return sendJson(res, 200, data);
 }
 
-/** DELETE /api/applications/:id（仅 admin：删注册行 + 目录，依赖记录显式处置；audit 同事务）。 */
+/** DELETE /api/applications/:id（仅 admin：先提交删行+审计（同事务）再清目录，依赖记录显式处置；取舍见 applications.js 模块头）。 */
 async function handleHardDeleteApplication(req, res, ctx, applicationId) {
   const session = await requireAdmin(req, ctx);
   const data = await applications.hardDeleteApplication({

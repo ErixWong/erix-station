@@ -13,6 +13,8 @@
 //   · 直属主管：`users.supervisor_id = 我` 的下级的应用（含 playground），archived 同样隐藏
 //     （§3.1：archived 从「自己的书架、公开看板、主管页签、应用入口」四处同时消失）。
 //   · 详情入口（§4.1）：owner（任何状态）/ 直属主管（非 archived）/ 任何登录用户（非 archived 的 idea|project）。
+//     三档之外的第三方看不到 playground——详情面对外统一回 404（与 archived 同口径：403 会把
+//     「这一行存在」泄露给本来无权看见它的人；§4.1 没有给 playground 设第三方只读入口）。
 //
 // 有行无目录 ⇒ 响亮报错（§2.1「the application cannot be entered」）：详情入口以 `directory_missing`
 // 拒绝进入，不静默给一个进不去的 DTO。有目录无行 ⇒ 注册表里查无此行，天然不上货架（无需代码）。
@@ -30,6 +32,11 @@
 // docs/revisions/transitions/releases/issues/port_claims 同事务删除（FK 无 CASCADE，不删即 23503）；
 // 绑定的会话**保留**（transcript 是历史事实，硬删不毁历史账），其悬空主体由 resolver 的 fail-closed
 // 判据兜住（查无应用 ⇒ 拒新会话）。处置计数全部进审计 details。
+// 顺序取舍（PR #1382 评审，选「先提交、后删目录」）：**删行 + 审计在同一事务先提交，成功之后才
+// rmSync 目录**。审计失败 ⇒ 整体回滚且目录未动 = 完全可重试；rmSync 失败 ⇒ 留下「有目录无行」的
+// 孤儿目录——这是 §2.1 明文认可的正常态（不上货架、不可进入），可事后清理，也会被 §12 迁移脚本收编；
+// 反过来（先删目录后提交）失败会留下「有行无目录」的必错入口，且不可逆的文件删除发生在可回滚
+// 步骤**之前**，与「审计失败即回滚」的叙事对不上（回滚了行却回不回目录）。
 //
 // 写侧全部落 `audit_log`：动作名从 `shared/audit-actions.js` 的 registry 常量取（不拼字符串，#986 必修3）；
 // 事务内的账走「审计失败即回滚」的严格腿（口径同 `admin.writeAuditOrThrow`），admin 列表的读反记账
@@ -227,6 +234,7 @@ async function fetchApplicationRow(pool, applicationId) {
  *   owner（任何状态，含 archived——恢复入口要先看得见）/
  *   直属主管（非 archived——archived 从主管页签消失）/
  *   任何登录用户（非 archived 的 idea|project，只读）。
+ * 三档之外一律按「不存在」处理（含他人的 playground 与任何人的 archived）：不给存在性留探测面。
  * 命中可见性后再过目录闸：**有行无目录 ⇒ 409 `directory_missing`**（§2.1，不可进入；不静默）。
  */
 export async function getApplication({ pool, fsImpl = fs, userSpaceRoot, actorId, applicationId } = {}) {
@@ -241,17 +249,14 @@ export async function getApplication({ pool, fsImpl = fs, userSpaceRoot, actorId
 /** §4.1 可见性判据（详情面唯一的一份；list 的 SQL 谓词与本函数的每一格一一对应，测试同表钉）。 */
 function assertDetailVisible(row, actorId) {
   if (row.owner_user_id === actorId) return; // owner 任何状态可进（含 archived 的恢复入口）
-  if (row.status === 'archived') throw appNotFoundLikeArchived();
+  if (row.status === 'archived') throw appNotFound(); // archived 从入口消失：按不存在处理，不留探测面
   // 公开只读：idea|project（playground 永不公开）。
   if (row.kind === 'idea' || row.kind === 'project') return;
   // 直属主管：只认 owner 这一行的 supervisor_id 字段（一次等值比较，不递归）。
   if (row.owner_supervisor_id != null && row.owner_supervisor_id === actorId) return;
-  throw appForbidden();
-}
-
-/** archived 的非 owner：列表四隐同口径，详情按「不存在」处理（不给 archived 留探测面）。 */
-function appNotFoundLikeArchived() {
-  return appNotFound();
+  // 他人的 playground（PR #1382 评审：原 403 与 archived 分支的 404 口径不一致且泄露存在性）：
+  // 与 archived 同口径回 404——§4.1 没给 playground 设第三方只读入口，这一行对他就该是「查无此行」。
+  throw appNotFound();
 }
 
 /** 有行无目录的判定（§2.1）：目录不存在、或被换成 symlink/文件 ⇒ 一律「不可进入」。 */
@@ -328,7 +333,9 @@ function assertCreateBody(body) {
 
 /**
  * POST /api/applications（§3.1）：注册行 + 目录两步，顺序即判据——**先目录后注册行**：
- *   · 目录建了、行没落 ⇒「有目录无行」，不上货架、可进可删（§2.1 的正常态），重试即可；
+ *   · 目录建了、行没落 ⇒「有目录无行」（§2.1 的正常态）；但**重试会 `newId('app')` 换新 ID，旧目录不会被复用**，
+ *     留着只会被 §12 迁移脚本当成遗留目录收编——所以落行/审计失败时在 catch 里顺手 `rmSync` 刚建的目录
+ *     （rm 失败只告警不掩盖原错：那才真正残留「有目录无行」，属 §2.1 正常态，可事后清理）；
  *   · 反过来（先行后目录）失败会留下「有行无目录」的必错入口。
  * 目录属主 chown 给 fdeUid/fdeGid（agent 必须能写；两个都给，`-1` 留 root 组的坑见 fsutil 长注）；
  * 失败只告警不阻断（非 root 开发环境无 chown 权限，生产 root 必成——口径同 `ensureDirSafe`）。
@@ -361,18 +368,27 @@ export async function createApplication({
     }
   }
   const ts = now();
-  await withTx(pool, async (client) => {
-    await client.query(
-      `INSERT INTO applications (id, display_name, icon, owner_user_id, kind, status, summary, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [id, fields.display_name, fields.icon, actorId, 'playground', 'initializing', fields.summary, ts, ts],
-    );
-    await auditOrThrow(client, actorId, {
-      action: ACTIONS.USER_APPLICATION_CREATED,
-      target: id,
-      details: { kind: 'playground', display_name: fields.display_name, status: 'initializing' },
+  try {
+    await withTx(pool, async (client) => {
+      await client.query(
+        `INSERT INTO applications (id, display_name, icon, owner_user_id, kind, status, summary, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [id, fields.display_name, fields.icon, actorId, 'playground', 'initializing', fields.summary, ts, ts],
+      );
+      await auditOrThrow(client, actorId, {
+        action: ACTIONS.USER_APPLICATION_CREATED,
+        target: id,
+        details: { kind: 'playground', display_name: fields.display_name, status: 'initializing' },
+      });
     });
-  });
+  } catch (err) {
+    // 落行/审计失败：本次新建的目录不会被重试复用（重试换新 ID），就地清掉，免得给 §12 迁移留遗留目录。
+    // rm 失败只告警：不掩盖原错（那笔账必须原样上抛），残留即「有目录无行」的正常态，可事后清理。
+    try { fsImpl.rmSync(dir, { recursive: true, force: true }); } catch (rmErr) {
+      log.warn?.(`[applications] 创建失败后清理目录失败（留「有目录无行」残留，可事后清理） ${dir}: ${String(rmErr?.message ?? rmErr)}`);
+    }
+    throw err;
+  }
   return {
     id, display_name: fields.display_name, icon: fields.icon, kind: 'playground', status: 'initializing',
     summary: fields.summary, owner_user_id: actorId,
@@ -573,10 +589,12 @@ export async function archiveApplication({ pool, actorId, applicationId, now = (
 }
 
 /**
- * POST /api/applications/:id/restore：archived → `active`。
- * 裁决注记：DDL 没有「归档前状态」列，§3.1 的状态链是 `initializing → active → archived`（archived
- * 排在 active 之后），恢复一律回 `active`；从未被 runner 确认过 git 的初始化件，由确认路径的
- * 幂等写 `active` 承接，不会倒退。`from_status` 的真值只进审计（details.to_status）。
+ * POST /api/applications/:id/restore：archived → `initializing`（PR #1382 评审改口径，§3.1）。
+ * 裁决注记：§3.1 的 `active` **只在 runner 确认本地 git 仓库后成立**；DDL 没有「归档前状态」列，
+ * 恢复能保守回到的唯一目标是 `initializing`：确认路径是幂等写 `active`（与首次确认同一条路，
+ * 已确认件会被立刻推回 active，不倒退）。若直接回 `active`，从未被确认过 git 的初始化件会绕过
+ * 确认假装可用。前端对 `initializing` 已有「初始化中」徽标并挡住进入（ShelfDetailPanel）。
+ * 审计记 `to_status`（恒 initializing）；恢复前恒 archived，无需另记 from_status。
  */
 export async function restoreApplication({ pool, actorId, applicationId, now = () => new Date() } = {}) {
   const row = await fetchOwnedMutable(pool, { actorId, applicationId });
@@ -588,24 +606,29 @@ export async function restoreApplication({ pool, actorId, applicationId, now = (
   const ts = now();
   await withTx(pool, async (client) => {
     await client.query(
-      `UPDATE applications SET status = 'active', archived_at = NULL, archived_by = NULL, updated_at = $2
+      `UPDATE applications SET status = 'initializing', archived_at = NULL, archived_by = NULL, updated_at = $2
         WHERE id = $1 AND status = 'archived'`,
       [row.id, ts],
     );
     await auditOrThrow(client, actorId, {
-      action: ACTIONS.USER_APPLICATION_RESTORED, target: row.id, details: { to_status: 'active' },
+      action: ACTIONS.USER_APPLICATION_RESTORED, target: row.id, details: { to_status: 'initializing' },
     });
   });
-  return { ...applicationDto(row), status: 'active', archived_at: null, archived_by: null, updated_at: ts };
+  return { ...applicationDto(row), status: 'initializing', archived_at: null, archived_by: null, updated_at: ts };
 }
 
 /**
  * DELETE /api/applications/:id（§3.1 硬删，仅 admin；`roles.is_admin` 判定在 http.js 的 requireAdmin，
  * 本函数再守一道——模块可被非 HTTP 调用方复用，权限不许只长在外层）：
- *   ① 先删目录再删行：中途失败留下「有目录无行」（正常态，可重试）；反序会留下「有行无目录」的必错入口。
+ *   ① 先提交删行再删目录（PR #1382 评审改顺序，取舍见模块头「硬删」长注）：删行 + 依赖处置 + 审计
+ *      同一事务先提交；审计失败整体回滚且目录未动 = 完全可重试。提交后才 rmSync：rm 失败只告警，
+ *      留下「有目录无行」的孤儿目录 = §2.1 明文认可的正常态（不上货架、可事后清理）；
+ *      反序则是不可逆文件删除先于可回滚步骤，失败后留「有行无目录」的必错入口。
  *   ② 依赖记录的显式处置（同事务）：注册表族六张子表按 FK 反向删除（不删即 23503）；
  *      绑定会话保留（历史账），悬空主体由 resolver 的 fail-closed 兜住；计数入审计。
- *   ③ 目录不存在（已被清走）不算失败，审计记 `directory: 'absent'`；属主无工位记 `'no_seat'`。
+ *   ③ 目录处置的记法：审计 `directory` 记**提交时点**的事实 `present|absent|no_seat`（rm 发生在提交后，
+ *      事务内无法预知结果）；响应 `directory` 记最终处置 `removed|orphaned|absent|no_seat`
+ *      （orphaned = rm 失败留孤儿目录，已告警，不算删除失败）；属主无工位记 `no_seat` 且不碰 fs。
  */
 export async function hardDeleteApplication({
   pool, fsImpl = fs, userSpaceRoot, actorId, actorIsAdmin = false, applicationId, now = () => new Date(), log = console,
@@ -619,23 +642,19 @@ export async function hardDeleteApplication({
   const row = await fetchApplicationRow(pool, applicationId);
   if (!row) throw appNotFound();
 
-  // ① 目录（行还指着它时删，重试路径永远收敛）。
+  // ① 目录判在（lstat 在事务外——fs 不可回滚，它只决定审计记的「提交时点目录事实」；rm 推到提交之后）。
   let directory = 'no_seat';
+  let dir = null;
   if (row.owner_fde_name) {
-    const dir = applicationDir({ userSpaceRoot, fdeName: row.owner_fde_name, applicationId: row.id });
+    dir = applicationDir({ userSpaceRoot, fdeName: row.owner_fde_name, applicationId: row.id });
     let present = false;
     try { fsImpl.lstatSync(dir); present = true; } catch (err) {
       if (err?.code !== 'ENOENT') throw err;
     }
-    if (present) {
-      fsImpl.rmSync(dir, { recursive: true, force: true });
-      directory = 'removed';
-    } else {
-      directory = 'absent';
-    }
+    directory = present ? 'present' : 'absent';
   }
 
-  // ② 行与依赖（同事务 + 同事务审计，审计失败整体回滚 = 目录先删的重试安全前提）。
+  // ② 行与依赖（同事务 + 同事务审计；审计失败整体回滚且目录未动 = 完全可重试，这是新顺序的立足点）。
   const outcome = await withTx(pool, async (client) => {
     const del = async (sql, params = [row.id]) => {
       const res = await client.query(sql, params);
@@ -673,6 +692,19 @@ export async function hardDeleteApplication({
   });
 
   const { purged, sessions } = outcome;
+
+  // ③ 提交成功后才清目录：失败只告警——残留是「有目录无行」（§2.1 正常态，不上货架、可事后清理），
+  //    比反序的「有行无目录」必错入口便宜；行已删，本次请求仍算成功（孤儿目录不阻断事后清理）。
+  if (directory === 'present') {
+    try {
+      fsImpl.rmSync(dir, { recursive: true, force: true });
+      directory = 'removed';
+    } catch (err) {
+      directory = 'orphaned';
+      log.warn?.(`[applications] 硬删已提交但目录清理失败（留「有目录无行」孤儿，可事后清理） ${dir}: ${String(err?.message ?? err)}`);
+    }
+  }
+
   log.info?.(`[applications] 硬删应用 ${row.id}（目录处置=${directory}，保留绑定会话=${sessions}）`);
   return { id: row.id, deleted: true, directory, sessions_retained: sessions, purged };
 }
