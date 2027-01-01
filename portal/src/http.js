@@ -2968,12 +2968,19 @@ async function handleAdminApi(req, res, ctx, url) {
       // 服务账号无容器形态 ⇒ 不开户，于是 LLM 绑定与 git host 都无事可做（llmSelection 只喂
       // `enqueueOnboarding`）——跳过校验，否则「给机器账号建号」会被「必须选一个 LLM」卡住。
       const llmSelection = isServiceCreate ? null : await llm.validateFdeLlmSelection(ctx.llmGateway, body?.llm);
+      // PR #1401 BLOCKER 2：`git_host_id` 从「恒必填」改成「human 必填、service 可选」。
+      // ⚠ **形状判据对两类主体都成立**：service 传了一个畸形 UUID 也要 400，而不是让它一路走到
+      // 下面那条 `WHERE id = $1 FOR SHARE`（PG 会报 22P02 ⇒ 500）。
       const rawGitHostId = body?.git_host_id;
-      if (!isServiceCreate && (typeof rawGitHostId !== 'string'
+      const providedGitHost = rawGitHostId !== undefined && rawGitHostId !== null && rawGitHostId !== '';
+      if (providedGitHost && (typeof rawGitHostId !== 'string'
           || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(rawGitHostId))) {
         throw new HttpError(400, 'validation_failed', 'git_host_id 必须是有效 UUID', { en: 'git_host_id must be a valid UUID', details: { field: 'git_host_id' } });
       }
-      const gitHostId = typeof rawGitHostId === 'string' ? rawGitHostId.toLowerCase() : null;
+      if (!isServiceCreate && !providedGitHost) {
+        throw new HttpError(400, 'validation_failed', 'git_host_id 必须是有效 UUID', { en: 'git_host_id must be a valid UUID', details: { field: 'git_host_id' } });
+      }
+      const gitHostId = providedGitHost ? String(rawGitHostId).toLowerCase() : null;
       const client = await ctx.pool.connect();
       let created;
       let onboardingStatus;

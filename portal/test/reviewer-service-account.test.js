@@ -450,6 +450,15 @@ test('POST /api/admin/users account_type=service ⇒ createUser 收到 service�
     assert.equal(human.status, 400);
     assert.equal((await human.json()).error.details.field, 'git_host_id');
 
+    // service **不给** git_host_id ⇒ 不查；但给了就必须形状合法且真实存在（默默咽掉笔误 = 半个洞）。
+    const svcBadHost = await fetch(`${base}/api/admin/users`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: 'fde_session_dev=svc-create-token' },
+      body: JSON.stringify({ login: 'bot-3', email: 'b3@example.test', account_type: 'service', git_host_id: 'not-a-uuid' }),
+    });
+    assert.equal(svcBadHost.status, 400);
+    assert.equal((await svcBadHost.json()).error.details.field, 'git_host_id', 'service 也不能把畸形 UUID 送到 SQL 里（PG 会 22P02 ⇒ 500）');
+
     // 非法 account_type ⇒ 400 且点名 account_type（不静默降级成 human）。
     const bad = await fetch(`${base}/api/admin/users`, {
       method: 'POST',
