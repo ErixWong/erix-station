@@ -7,8 +7,11 @@
 //   ② owner 跃迁入钮按当前 kind 出；申请发 POST body `{kind}`；失败的服务端 message 原样上屏
 //   ③ 提交发布仅 project 且 active；POST body 带 notes；预检失败时 reason 上屏
 //   ④ 文档保存的乐观并发：更新 ⇒ PUT body 带 base_sha256（GET 回来的 content_sha256）；
-//      新建 ⇒ 不带；409 doc_conflict ⇒ 服务端 message 原样上屏并重读列表换新基线
-//   ⑤ 发布记录区显示状态/v 号/短 commit/notes/决定备注；issue 区显示 open 项 + severity
+//      新建 ⇒ 不带；409 doc_conflict ⇒ 服务端 message 原样上屏并重读列表换新基线；
+//      发布失败只重读 issue 不动 docs，打开中的编辑器基线不被静默刷新（PR #1392 建议 1）；
+//      新建撞 doc_exists 重读后，二次保存的 title/基线取新读到的现行行（PR #1392 建议 2）；
+//   ⑤ 发布记录区显示状态/v 号/短 commit/notes/决定备注；issue 区显示 open 项 + severity；
+//      issues 请求 URL 字面钉死（PR #1392 nit 3：防 path 常量与实现同源假绿）。
 //   ⑥ appOps.* 双语成对（zh 真中文、en 真英文）
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
@@ -265,8 +268,7 @@ describe('③ 提交发布', () => {
     const NEW_ISSUE = {
       id: 'ais_precheck00000001', application_id: APP_ID, source: 'precheck',
       title: '发布预检未通过：wrong_branch', status: 'open', severity: 'blocking', created_at: '2026-02-05T00:00:00Z',
-    };
-    let issuesReads = 0;
+    };    let issuesReads = 0;
     const { wrapper } = await mountPanel(
       { app: app({ kind: 'project', status: 'active' }), isOwner: true },
       (call) => {
@@ -291,6 +293,43 @@ describe('③ 提交发布', () => {
     expect(issuesReads).toBeGreaterThanOrEqual(2);
     expect(wrapper.get('[data-test="app-ops-issue-ais_precheck00000001"]').text())
       .toContain('发布预检未通过：wrong_branch');
+  });
+
+  it('发布失败只重读 issue，不重读 docs（PR #1392 建议 1）：打开中的编辑器基线不被静默刷新', async () => {
+    let docsReads = 0;
+    const { wrapper, calls } = await mountPanel(
+      { app: app({ kind: 'project', status: 'active' }), isOwner: true },
+      (call) => {
+        if (call.method === 'GET' && call.url === applicationDocsPath(APP_ID)) {
+          docsReads += 1;
+          // 第二读若发生（旧行为整表 load(true) 的症状），回的是被人改过的新版（sha 'f'）：
+          // 基线若被静默刷新，后续保存会拿 'f' 当 base ⇒ 旧编辑内容静默盖掉并发写。
+          const sha = docsReads === 1 ? 'a'.repeat(64) : 'f'.repeat(64);
+          return json(200, { items: [{ ...DOC_OVERVIEW, content_sha256: sha }] });
+        }
+        if (call.method === 'POST' && call.url === applicationReleasesPath(APP_ID)) {
+          return fail(409, 'release_precondition_failed', '工作树有未提交修改：commit 后重新申请');
+        }
+        if (call.method === 'PUT') {
+          return json(200, { doc: { ...DOC_OVERVIEW, content_md: '# 我的改动' } });
+        }
+        return baseHandler()(call);
+      },
+    );
+    // 先开编辑器（基线 = 首读的 'a'*64），再让发布失败——失败腿只该补 issue 账，不该动 docs。
+    await wrapper.get('[data-test="app-ops-doc-edit-overview"]').trigger('click');
+    await wrapper.get('[data-test="app-ops-release-submit"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="app-ops-release-error"]').text())
+      .toBe('工作树有未提交修改：commit 后重新申请');
+    // 旧行为：发布失败整表 load(true) ⇒ docs 第二读发生、docsByType 被刷成 'f'。
+    expect(docsReads).toBe(1);
+    // 保存的基线仍是开编辑时的 'a'*64 ⇒ 并发写过的文档会撞 doc_conflict，而不是被旧内容静默盖掉。
+    await wrapper.get('[data-test="app-ops-doc-editor"]').setValue('# 我的改动');
+    await wrapper.get('[data-test="app-ops-doc-save"]').trigger('click');
+    await flushPromises();
+    const put = calls.find((c) => c.method === 'PUT');
+    expect(put?.body?.base_sha256).toBe('a'.repeat(64));
   });
 });
 
@@ -374,6 +413,46 @@ describe('④ 文档保存的乐观并发', () => {
     const puts = calls.filter((c) => c.method === 'PUT');
     expect(puts[1]?.body?.base_sha256).toBe('f'.repeat(64));
   });
+
+  it('新建保存撞 409 doc_exists ⇒ 重读出抢先创建的文档后，二次保存的 title/基线取新读到的现行行（PR #1392 建议 2）', async () => {
+    // 抢先创建的文档：title 与 doc_type 不同——旧代码的 editTitle 快照在开编辑时是 null，
+    // 二次保存不带 title ⇒ 后端把自定义标题洗成 doc_type。新代码从保存时点的 existing 现取。
+    const PREEMPT = { ...DOC_OVERVIEW, doc_type: 'design', title: '别人抢先建的自定义标题', content_sha256: 'c'.repeat(64) };
+    let docsReads = 0;
+    let putCount = 0;
+    const { wrapper, calls } = await mountPanel(
+      { app: app(), isOwner: true },
+      (call) => {
+        if (call.method === 'GET' && call.url === applicationDocsPath(APP_ID)) {
+          docsReads += 1;
+          // 首读：design 不存在（走新建腿）；冲突后的重读：抢先创建的现行文档出现了。
+          return json(200, { items: docsReads === 1 ? [] : [PREEMPT] });
+        }
+        if (call.method === 'PUT') {
+          putCount += 1;
+          return putCount === 1
+            ? fail(409, 'doc_exists', '并发新建冲突：该类型文档已被创建')
+            : json(200, { doc: { ...PREEMPT, content_md: '# 我的设计' } });
+        }
+        return baseHandler()(call);
+      },
+    );
+    await wrapper.get('[data-test="app-ops-doc-edit-design"]').trigger('click');
+    await wrapper.get('[data-test="app-ops-doc-editor"]').setValue('# 我的设计');
+    await wrapper.get('[data-test="app-ops-doc-save"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="app-ops-doc-error"]').text())
+      .toBe('并发新建冲突：该类型文档已被创建');
+    expect(docsReads).toBeGreaterThanOrEqual(2);
+    // 二次保存走更新腿：title 与 base_sha256 都取自重读到的现行行（同一时点）。
+    await wrapper.get('[data-test="app-ops-doc-save"]').trigger('click');
+    await flushPromises();
+    const puts = calls.filter((c) => c.method === 'PUT');
+    expect(puts.length).toBe(2);
+    expect(puts[0]?.body && 'title' in puts[0].body).toBe(false); // 新建腿不带 title（旧行为不变）
+    expect(puts[1]?.body?.title).toBe('别人抢先建的自定义标题');
+    expect(puts[1]?.body?.base_sha256).toBe('c'.repeat(64));
+  });
 });
 
 describe('⑤ 发布记录与 issue 区', () => {
@@ -416,9 +495,13 @@ describe('⑤ 发布记录与 issue 区', () => {
   });
 
   it('空 release / 空 issue 各给空态文案', async () => {
-    const { wrapper } = await mountPanel({ app: app(), isOwner: false }, baseHandler());
+    const { wrapper, calls } = await mountPanel({ app: app(), isOwner: false }, baseHandler());
     expect(wrapper.get('[data-test="app-ops-releases-empty"]').text()).toBe('还没有发布记录。');
     expect(wrapper.get('[data-test="app-ops-issues-empty"]').text()).toBe('没有未关闭的 issue。');
+    // nit 3：字面 URL 钉死——本文件其余断言的 ISSUES_URL 由实现常量拼出（与实现同源），
+    // 若 path/query 拼法漂移会跟着一起变（假绿）；这里逐字面写死，漂了就红。
+    expect(calls.some((c) => c.method === 'GET'
+      && c.url === '/api/applications/app_play0000000000001/issues?status=open')).toBe(true);
   });
 
   it('发布面 403（非 owner/主管/admin 的普通登录用户看公开 project）⇒ 中性灰字说明，不是红色错误态（PR #1391 评审 nit）', async () => {

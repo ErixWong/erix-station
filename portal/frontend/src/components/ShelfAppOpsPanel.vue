@@ -5,13 +5,16 @@
 //   · owner 动作区：申请 `playground → idea` / `idea → project`（按当前 kind 出钮；「有没有直属主管」
 //     前端不知道——服务端按 §8.1 拒 `no_supervisor_route`，message 原样上屏）；提交发布（project 且 active）；
 //   · 文档区：六类文档（§3.2 的枚举）固定成行；owner 可编辑/新建，保存走 PUT 乐观并发——
-//     已有现行文档 ⇒ 必带 `base_sha256`（GET 回来的 content_sha256）；新建 ⇒ 不带（服务端拒「新建带基线」）；
-//     409 `doc_conflict`/`doc_exists` ⇒ 服务端 message 原样上屏 + 重读列表拿新基线；
+//     已有现行文档 ⇒ 必带 `base_sha256` 与现行 `title`（两者都取**保存时点** docsByType 的现值，同一行同一时点）；
+//     新建 ⇒ 都不带（服务端拒「新建带基线」，title 缺省派生 doc_type 是「创建」不是「改写」）；
+//     409 `doc_conflict`/`doc_exists` ⇒ 服务端 message 原样上屏 + 重读列表拿新基线（显式冲突才换基线，
+//     编辑器开着期间没有别的路径会动 docs——发布失败腿只重读 issue，见 `refreshIssues`）；
 //   · 发布记录区：该应用的 release（状态/编号/commit/notes/决定备注）；
 //   · issue 区：open 的 `application_issues`（§8.2.1：门禁开的 blocking 单显示在应用页）。
 //
 // 非 owner **只读**（§4.1）：写入口整段不渲染（不是禁用）——与 ShelfDetailPanel 的只读口径一致。
-// 发布列表的可见性（owner/直属主管/admin）前端判不出「直属主管」，交给服务端：403 时 message 原样上屏。
+// 发布列表的可见性（owner/直属主管/admin）前端判不出「直属主管」，交给服务端：403 是可见性设计 ⇒
+// 中性灰字说明（`releasesHidden`）；只有真故障（5xx/网络）才红色错误态、message 原样上屏（PR #1391 评审 nit）。
 // 加载/错误态照站内惯例（role=status / role=alert / syserr）；请求代次防迟到回包盖新账（MarketView 同款）。
 import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -90,6 +93,31 @@ async function load(keepEditor = false): Promise<void> {
 onMounted(() => { void load(); });
 watch(() => props.app.id, () => { void load(); });
 
+/**
+ * 只重读 issue 腿（PR #1392 评审建议 1）：发布预置条件失败时服务端已把 blocking issue 随事务
+ * COMMIT（§9.2），issue 区必须当场补上（PR #1391 评审 S3）；但这条失败腿过去整表 `load(true)`，
+ * 会顺手把 docs 也重读——打开中的文档编辑器的乐观并发基线是保存时才从 `docsByType` 现取
+ * `content_sha256` 的，中途被静默刷成新值 ⇒ 并发写过的文档会被用户的旧编辑内容盖掉且不再出
+ * `doc_conflict`。预置条件失败不落 release 行、docs 也没动 ⇒ 失败腿只补 issue 账，不动 docs/releases。
+ * 请求代次与整表 `load` 共用 `loadSeq`（迟到回包不许盖新账）。
+ */
+async function refreshIssues(): Promise<void> {
+  const seq = ++loadSeq;
+  try {
+    const items = await fetchApplicationIssues(props.app.id);
+    if (seq !== loadSeq) return;
+    issues.value = items;
+    issuesError.value = null;
+    // 本腿是最新代次 ⇒ 没有更晚的整表 load 在飞；补上被它抢了 seq 而早退的 load 欠的 loading 收尾。
+    loading.value = false;
+  } catch (e) {
+    if (seq !== loadSeq) return;
+    issues.value = [];
+    issuesError.value = errorText(e);
+    loading.value = false;
+  }
+}
+
 // ── owner 动作：kind 跃迁申请（§8.1；判据全在服务端，这里只管出钮与上屏）──────
 const transitioning = ref<TransitionKind | null>(null);
 const transitionMsg = ref<string | null>(null);
@@ -164,9 +192,11 @@ async function onSubmitRelease(): Promise<void> {
   } catch (e) {
     // 预置条件失败（409 release_precondition_failed）等的服务端 message 原样上屏（里面就是修复步骤）。
     // 后端失败时已把 blocking issue 随事务 COMMIT（§9.2「stored reason + issue」）⇒ 必须重读，
-    // 否则这条 issue 要刷新页面才看得见（PR #1391 评审 S3）。keepEditor=true：发布腿不涉文档编辑器，留着无副作用。
+    // 否则这条 issue 要刷新页面才看得见（PR #1391 评审 S3）。
+    // 只重读 issue（`refreshIssues`，PR #1392 评审建议 1）：不许整表 load(true)——那会把打开中的
+    // 文档编辑器的乐观并发基线静默刷新，并发写过的文档会被旧编辑内容盖掉且不再撞 409。
     releaseError.value = errorText(e);
-    await load(true);
+    await refreshIssues();
   } finally {
     releasing.value = false;
   }
@@ -185,9 +215,7 @@ const docRows = computed(() =>
 const editingType = ref<DocType | null>(null);
 const editContent = ref('');
 const editSourceCommit = ref('');
-// 开编辑时记下现行 title（PR #1391 评审 S4）：后端 assertDocBody 对缺省 title 派生 `title = doc_type`，
-// 保存不带 ⇒ 每次 UI 保存都把自定义标题静默洗成枚举码。
-const editTitle = ref<string | null>(null);
+// title 不在这里快照：保存时与 base_sha256 同点从 docsByType 现取（见 onSaveDoc 注释；PR #1392 评审建议 2）。
 const docSaving = ref(false);
 const docMsg = ref<string | null>(null);
 const docError = ref<string | null>(null);
@@ -197,7 +225,6 @@ function startEdit(docType: DocType): void {
   editingType.value = docType;
   editContent.value = existing?.contentMd ?? '';
   editSourceCommit.value = existing?.sourceCommit ?? '';
-  editTitle.value = existing?.title ?? null;
   docMsg.value = null;
   docError.value = null;
 }
@@ -206,7 +233,6 @@ function closeEditor(): void {
   editingType.value = null;
   editContent.value = '';
   editSourceCommit.value = '';
-  editTitle.value = null;
 }
 
 async function onSaveDoc(): Promise<void> {
@@ -219,12 +245,16 @@ async function onSaveDoc(): Promise<void> {
   const body: { content_md: string; title?: string; base_sha256?: string; source_commit?: string } = {
     content_md: editContent.value,
   };
-  // 更新腿把开编辑时记下的现行 title 带上（S4，见 editTitle 注释）；新建腿没历史 title ⇒ 不带键，
-  // 服务端派生 doc_type 作首标题（那是「创建」不是「静默改写」）。
-  if (existing !== undefined && editTitle.value !== null && editTitle.value.trim() !== '') {
-    body.title = editTitle.value;
+  // title 与 base_sha256 都从**保存时点**的 `existing` 这一行现取（同一行、同一时点）：
+  // ① title：后端 assertDocBody 对缺省 title 派生 `title = doc_type`，更新腿不带 ⇒ 自定义标题被静默
+  //    洗成枚举码（PR #1391 评审 S4）。但也不能在 startEdit 快照：新建保存撞 409 `doc_exists` → 冲突腿
+  //    重读出抢先创建的文档后，快照仍是 null ⇒ 二次保存走更新腿不带 title ⇒ 把刚读到的自定义标题洗成
+  //    doc_type（PR #1392 评审建议 2）。编辑器开着期间 docs 只会在显式 409 后被重读（发布失败腿只走
+  //    refreshIssues），所以 `existing` 是唯一不会落后于冲突重读的源。
+  // ② base_sha256：乐观并发基线只属于「更新」腿（服务端对「新建带基线」直接 400；对「更新缺基线」也 400）。
+  if (existing !== undefined && existing.title !== null && existing.title.trim() !== '') {
+    body.title = existing.title;
   }
-  // 乐观并发基线只属于「更新」腿（服务端对「新建带基线」直接 400；对「更新缺基线」也 400）。
   if (existing !== undefined && existing.contentSha256 !== null) body.base_sha256 = existing.contentSha256;
   const commit = editSourceCommit.value.trim();
   if (commit !== '') body.source_commit = commit;
@@ -235,7 +265,8 @@ async function onSaveDoc(): Promise<void> {
     await load();
   } catch (e) {
     // 409 doc_conflict / doc_exists：服务端 message 原样上屏（冲突提示），并立即重读列表换新基线，
-    // 编辑器留着让用户改完重试。
+    // 编辑器留着让用户改完重试——这是「显式冲突后换基线」，也是编辑器开着期间唯一会重读 docs 的路径
+    // （PR #1392 评审建议 1 之后，发布失败腿不再动 docs）。
     docError.value = errorText(e);
     await load(true);
   } finally {

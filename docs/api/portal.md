@@ -7057,6 +7057,7 @@ Notes:
 | `kind` | `playground` \| `idea` \| `project` — only a decided transition (§4.28) moves it |
 | `status` | `initializing` \| `active` \| `archived` — `active` only holds once the runner confirms git; restore lands on `initializing`, not `active` |
 | `owner_user_id` | the owner |
+| `owner_login` / `owner_display_name` | owner display names, read out by the `LEFT JOIN users owner` present on **all three read legs** (list / FDE list / detail); a missing user row ⇒ both `null` (never fabricated — the UI falls back to `owner_display_name ?? owner_login`; the approval queue's "owner" column and the detail panel are their consumers) |
 | `repo_host` / `repo_org` / `repo_name` / `repo_branch` / `repo_verified_at` | repository binding quartet + verification time; all `null` at creation (binding writes belong to the git-facts surface) |
 | `created_at` / `updated_at` / `archived_at` / `archived_by` | timestamps; `archived_*` are `null` unless archived |
 | `cwd` | **derived** `~/projects/<id>` (§5.3: no arbitrary cwd) |
