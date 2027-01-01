@@ -237,8 +237,8 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
       sha = await gitHost.readBranchHead({ application, branch, fdeName });
     } catch (err) {
       if (err instanceof ReleaseError) throw err;
-      throw new ReleaseError('release_git_host_unreachable', 'Git host 只读 API 不可达：commit 钉死 fail-closed 拒绝申请（§9.2，绝不猜 SHA）', {
-        httpStatus: 502, en: 'the git host read-only API is unreachable: commit pinning fails closed and the request is refused (§9.2, never guess a SHA)',
+      throw new ReleaseError('release_git_host_unreachable', 'Git host 只读 API 不可达（§9.2 fail-closed，绝不猜 SHA）', {
+        httpStatus: 502, en: 'the git host read-only API is unreachable (§9.2 fail-closed, never guess a SHA)',
       });
     }
     if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
@@ -278,17 +278,18 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
       await lockApplication(client, head.application_id);
       const row = head;
 
-      if (!RELEASE_INFLIGHT.includes(row.status)) {
-        throw new ReleaseError('release_bad_status', `发布当前状态是 ${row.status}，只有 pending_precheck/precheck_failed 可跑（重跑）预检`, {
-          httpStatus: 409, en: `release status is ${row.status}; only pending_precheck/precheck_failed can run (or rerun) the precheck`,
-        });
-      }
-      // 权限：requestRelease 内联腿的 actor 就是 owner；endpoint 重跑腿允许 owner 或 admin。
+      // 鉴权先于状态机（403 不被 409 遮蔽）：requestRelease 内联腿的 actor 就是 owner；
+      // endpoint 重跑腿允许 owner 或 admin（§9.2「管理员可重排队/重触发预检」）。
       const actor = await loadUserFacts(client, actorId);
       const isAdmin = actor?.is_admin === true;
       if (!isAdmin && row.requested_by !== actorId && row.owner_user_id !== actorId) {
         throw new ReleaseError('release_forbidden', '只有应用 owner 或管理员能跑（重跑）预检', {
           httpStatus: 403, en: 'only the application owner or an admin can run (or rerun) the precheck',
+        });
+      }
+      if (!RELEASE_INFLIGHT.includes(row.status)) {
+        throw new ReleaseError('release_bad_status', `发布当前状态是 ${row.status}，只有 pending_precheck/precheck_failed 可跑（重跑）预检`, {
+          httpStatus: 409, en: `release status is ${row.status}; only pending_precheck/precheck_failed can run (or rerun) the precheck`,
         });
       }
 
@@ -391,10 +392,6 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
 
     const client = await pool.connect();
     let releaseId = null;
-    let pinnedSha = null;
-    let appOwnerId = null;
-    let appOwnerFdeName = null;
-    let appRepo = null;
     try {
       await client.query('BEGIN');
       await lockApplication(client, applicationId);
@@ -450,10 +447,7 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
 
       // commit 钉死：远端 source_branch 头（只读 API；不可达 ⇒ fail-closed 拒绝，不落行）。
       const ownerFacts = await loadUserFacts(client, app.owner_user_id);
-      pinnedSha = await readPinnedHead({ application: app, branch, fdeName: ownerFacts?.fde_name ?? null });
-      appOwnerId = app.owner_user_id;
-      appOwnerFdeName = ownerFacts?.fde_name ?? null;
-      appRepo = { repo_host: app.repo_host, repo_org: app.repo_org, repo_name: app.repo_name };
+      const pinnedSha = await readPinnedHead({ application: app, branch, fdeName: ownerFacts?.fde_name ?? null });
 
       releaseId = newId('rel');
       const inserted = await client.query(
