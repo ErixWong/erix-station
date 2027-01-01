@@ -1179,18 +1179,36 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
     // #986 片 A3：这条 SELECT 是**审计 before 的唯一来源**（不为审计再查一次库），故把可审计列全读齐；
     // fde_name 兼作改名判据、login 兼作 target。`FOR UPDATE` 是行锁：并发 PATCH 在此串行，读到的
     // before 与本事务即将改的行一致 ⇒ changes 的 from 不再过期（评审必修的第一半）。
+    // PR #1401 评审 BLOCKER 1：`users.account_type` 必须进这条锁内 SELECT——下方「有效因素集合不能为空」
+    // 的闸要按主体类别放行（service 三开关恒 false ⇒ 集合恒空，与 PATCH 哪个字段无关，不给它开口子
+    // 就连停用/改名都改不动），反向闸（service 不得开登录开关）同样吃这一列。
     const existing = await client.query(
       `SELECT users.id, users.login, users.display_name, users.email, users.mail_otp_enabled, users.file_upload_enabled, users.totp_login_enabled,
               users.password_login_enabled, users.must_change_password,
               (NULLIF(users.totp_secret, '') IS NOT NULL) AS has_totp_enrollment,
               users.internet_access_enabled,
-              users.role_id, r.name AS role_name, r.is_admin, users.fde_name, users.status, users.locale, users.supervisor_id
+              users.role_id, r.name AS role_name, r.is_admin, users.fde_name, users.status, users.locale, users.supervisor_id,
+              users.account_type
          FROM users JOIN roles r ON r.id = users.role_id
         WHERE users.id = $1 FOR UPDATE OF users`,
       [userId],
     );
     if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
     const current = existing.rows[0];
+    // PR #1401 评审 BLOCKER 1（反向闸）：本模块自述的不变量是「service 账号三个登录开关恒 false」（
+    // `createUser` 写死 false，登录侧 `auth.js` 按 `account_type` 恒拒）。PATCH 把任一开关置 true 就在
+    // 制造「看着能登、实际永远登不进」的假开关 ⇒ service 账号一律 400（置 false 是无害幂等写，不拦）。
+    // 读的是锁内 `current`：主体类别建后不可变，但判据一律吃锁内快照（与邮箱×开关同法）。
+    if (current.account_type === 'service') {
+      const turnedOn = ['password_login_enabled', 'totp_login_enabled', 'mail_otp_enabled']
+        .find((k) => Object.hasOwn(updates, k) && updates[k] === true);
+      if (turnedOn) {
+        throw new AdminError('validation_failed', '服务账号不能登录，不得开启登录认证方式（口令 / 邮件验证码 / TOTP）', {
+          en: 'a service account cannot log in, so no login method (password / email code / TOTP) may be enabled',
+          details: { field: turnedOn, account_type: 'service' },
+        });
+      }
+    }
     const roleField = hasRoleId ? 'role_id' : 'role';
     const nextRole = hasRoleId
       ? await resolveRoleByIdOrName(client, updates.role_id, { field: 'role_id' })
@@ -1339,7 +1357,10 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
       mailOtpEnabled: nextMailOtpEnabled,
       email: nextEmail,
     }).factors;
-    if (nextFactors.length === 0) {
+    if (nextFactors.length === 0 && current.account_type !== 'service') {
+      // PR #1401 评审 BLOCKER 1：这条闸的语义是「**人类**账号不能把自己锁在门外」；service 账号三开关
+      // 恒 false ⇒ 集合恒空是它的常态（拒登靠 `account_type`，不靠开关），所以整条闸只对 human 生效。
+      // 上面的反向闸已挡掉「给 service 打开某一位」；两者合起来才守住不变量（缺前者 ⇒ 连停用都要 400）。
       // `details.field` 指到「本次关掉的那一位」（真正触发的那一格），都没关（例如只清了邮箱）则回落到
       // `password_login_enabled`（合取模型的默认落点）。
       const turnedOff = ['password_login_enabled', 'totp_login_enabled', 'mail_otp_enabled']
