@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { createPortalRunExecutor, recoverPortalRuns } from '../src/agent-run.js';
+import { partialOutputs } from '../src/run-partial-buffer.js';
 
 function uuid() { return crypto.randomUUID(); }
 
@@ -75,11 +76,11 @@ function makeFakePool(initial = {}) {
       return out;
     }
 
-    // ── cancel 轮询 ──
-    if (s.includes("AND status = 'cancelling' AND id = ANY")) {
+    // ── status 轮询（tick 对 live run 查当前状态：终态⇒停 Worker、cancelling⇒abort）──
+    if (s.includes("executor = 'portal' AND id = ANY($1::uuid[])")) {
       const ids = params[0] ?? [];
       const out = [];
-      for (const id of ids) { const r = state.runs.get(id); if (r && r.status === 'cancelling') out.push({ id }); }
+      for (const id of ids) { const r = state.runs.get(id); if (r) out.push({ id: r.id, status: r.status }); }
       return out;
     }
 
@@ -492,4 +493,108 @@ test('无绑定：provider 解析失败 ⇒ failed(llm_not_configured)，仍写 
   assert.equal(r.status, 'failed');
   assert.equal(r.error.code, 'llm_not_configured');
   assert.equal(fp.state.events.filter((e) => e.type === 'run_end').length, 1);
+});
+
+// ── 评审返修新测（#2/#3/#5/#4）─────────────────────────────────────────────────
+test('缺口#2：DB 被外部标 finished 后，下一拍停掉 live Worker（abort+terminate，不双写 run_end）', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, shutdownGraceMs: 0 });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  const h = registry.get(runId);
+  assert.ok(h, 'worker 已起');
+  // 模拟 provisioner/offboard：直接把 DB 置 finished + 写了 run_end。
+  const run = fp.state.runs.get(runId);
+  run.status = 'finished'; run.termination = { reason: 'aborted' };
+  fp.state.events.push({ run_id: runId, session_id: run.session_id, seq: 99, client_event_id: 'prov:run_end', type: 'run_end', payload: {} });
+  await ex.tick();
+  assert.equal(h.terminated, true, '下一拍 terminate Worker');
+  assert.equal(h.sentAbort, true, '发了 abort');
+  assert.equal(ex.activeCount(), 0, 'live 已清');
+  assert.equal(fp.state.events.filter((e) => e.type === 'run_end' && e.run_id === runId).length, 1, 'run_end 恰一条（stopLiveRun 不 finalize）');
+  assert.equal(fp.state.runs.get(runId).status, 'finished');
+});
+
+test('缺口#3：provider resolve 挂起时占位计入 live（重叠 tick 不误标 portal_restarted）；shutdown 能收敛 starting 占位', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  let release;
+  const providerGate = new Promise((r) => { release = r; });
+  const resolveProvider = async () => { await providerGate; return { baseUrl: 'http://gw', apiKey: 'k', model: 'gpt' }; };
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, resolveProvider, shutdownGraceMs: 0 });
+  const { runId } = seedRun(fp, { userId });
+  const t1 = ex.tick(); // 不 await：拾取后卡在 provider resolve（starting 占位已 live.set）
+  await new Promise((r) => setImmediate(r)); // 让 t1 跑到 await resolveProvider
+  assert.equal(ex.activeCount(), 1, 'provider 挂起期间占位计入 live（计并发）');
+  assert.ok(ex.__live.get(runId)?.starting === true, '处于 starting 占位');
+  // 重叠 tick：backstop 不能把这条无 handle 的 starting run 误标 portal_restarted。
+  await ex.tick();
+  assert.equal(fp.state.runs.get(runId).status, 'running', '重叠 tick 未误标');
+  // shutdown 要能收敛 starting 占位（grace=0 立即）：标 portal_restarted 并清 live。
+  await ex.stop();
+  assert.equal(fp.state.runs.get(runId).status, 'failed', 'starting 占位被 stop 收敛');
+  assert.equal(fp.state.runs.get(runId).error.code, 'portal_restarted');
+  assert.equal(ex.activeCount(), 0);
+  assert.ok(!registry.get(runId), '从未 spawn 过 Worker（resolve 未释放）');
+  release(); await t1; // 收尾挂起的 t1
+});
+
+test('缺口#5：provider 查询抛异常 ⇒ failed(llm_binding_lookup_failed, 可重试)，不伪装 llm_not_configured', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker } = makeFakeSpawn();
+  const resolveProvider = async () => { throw new Error('connection reset'); };
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, resolveProvider });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.error.code, 'llm_binding_lookup_failed');
+  assert.equal(r.error.retryable, true, 'DB 查询异常可重试');
+  assert.equal(fp.state.events.filter((e) => e.type === 'run_end').length, 1);
+});
+
+test('缺口#5：provider 解析为 null ⇒ 仍 llm_not_configured（与查询异常区分）', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map() });
+  const { spawnWorker } = makeFakeSpawn();
+  const resolveProvider = async () => null;
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, resolveProvider });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  assert.equal(fp.state.runs.get(runId).error.code, 'llm_not_configured');
+});
+
+test('缺口#4：stream 碎片后取消 ⇒ run_end 含 partial_text；round_end 后不再重复写 partial_text', async () => {
+  partialOutputs.clear();
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  const h = registry.get(runId);
+  await h.emit({ type: 'round_start', payload: { round: 1 } });
+  await h.emit({ type: 'assistant_delta', payload: { text: '半截正文' } });
+  // round_end 前取消 ⇒ run_end 从缓冲拿 partial_text。
+  await h.emitTerminal({ status: 'terminal', termination: { reason: 'aborted' }, usage: null, rounds: 1, finalText: '' });
+  const runEnd = fp.state.events.find((e) => e.type === 'run_end' && e.run_id === runId).payload;
+  assert.equal(runEnd.partial_text, '半截正文', '取消在 round_end 前 ⇒ run_end 带已流出的半截正文');
+  assert.equal(ex.activeCount(), 0, 'settleRun 已 drop 缓冲');
+  assert.equal(partialOutputs.snapshot(runId), null, '缓冲已回收');
+
+  // 第二轮：round_end 后缓冲正文已 closeRound 清 ⇒ run_end 不再重复写 partial_text。
+  partialOutputs.clear();
+  const { runId: runId2 } = seedRun(fp, { userId });
+  await ex.tick();
+  const h2 = registry.get(runId2);
+  await h2.emit({ type: 'round_start', payload: { round: 1 } });
+  await h2.emit({ type: 'assistant_delta', payload: { text: '已完成一轮' } });
+  await h2.emit({ type: 'round_end', payload: { final_text: '已完成一轮' } }); // durable closeRound 清正文槽
+  await h2.emitTerminal({ status: 'terminal', termination: { reason: 'aborted' }, usage: null, rounds: 1, finalText: '' });
+  const runEnd2 = fp.state.events.find((e) => e.type === 'run_end' && e.run_id === runId2).payload;
+  assert.ok(runEnd2.partial_text === undefined, 'round_end 后不再重复写 partial_text');
 });

@@ -32,6 +32,7 @@ import { createAgentStore } from './agent-store.js';
 import { resolveAgentProviderConfig } from './agent-provider.js';
 import { allocSeq } from './seq.js';
 import { convergeTerminalState, notifySessionEvents } from './internal.js';
+import { partialOutputs } from './run-partial-buffer.js'; // 缺口#4：stream 档正文的进程内缓冲（与容器 finishRun 同口径）
 
 const WORKER_URL = new URL('./agent-run-worker.js', import.meta.url);
 
@@ -155,9 +156,15 @@ export function createPortalRunExecutor(opts = {}) {
   async function handleEvent(runId, sessionId, event) {
     if (!event || typeof event.type !== 'string') return;
     if (eventTierOf(event.type) === EVENT_TIER_STREAM) {
-      try {
-        notify(sessionId, [{ seq: null, ts: new Date().toISOString(), run_id: runId, type: event.type, payload: event.payload ?? {} }]);
-      } catch { /* 尽力 */ }
+      // 喂 partial-output 缓冲（口径照 internal.js U3）：observe 返回真 = 该碎片确实计入正文/推理（按重投去重）
+      // ⇒ 才转发 SSE；取消/崩溃在 round_end 前也能从缓冲拿已流出的半截正文写进 run_end.partial_text。
+      let applied = false;
+      try { applied = partialOutputs.observe(runId, { type: event.type, payload: event.payload ?? {}, session_id: sessionId }); } catch { /* 尽力 */ }
+      if (applied) {
+        try {
+          notify(sessionId, [{ seq: null, ts: new Date().toISOString(), run_id: runId, type: event.type, payload: event.payload ?? {} }]);
+        } catch { /* 尽力 */ }
+      }
       return;
     }
     const seqNo = (durableCounter.get(runId) ?? 0) + 1;
@@ -175,6 +182,12 @@ export function createPortalRunExecutor(opts = {}) {
       );
       if (ins.rows.length > 0) {
         try { notify(sessionId, [{ seq, ts: (event.ts ?? new Date().toISOString()), run_id: runId, type: event.type, payload: event.payload ?? {} }]); } catch { /* 尽力 */ }
+        // partial 缓冲轮边界（口径照 internal.js:1707/1714）：durable round_start 带 seq 建轮起点、
+        // round_end 清正文槽（防已完成轮正文再被 runEndPartialKeys 重写一遍 ⇒ 界面重复一轮）。
+        try {
+          if (event.type === 'round_start') partialOutputs.observe(runId, { type: 'round_start', payload: event.payload ?? {}, seq, session_id: sessionId });
+          else if (event.type === 'round_end') partialOutputs.closeRound(runId);
+        } catch { /* 尽力 */ }
       }
     } catch (err) {
       log.warn?.(`[agent-run] durable event ${runId}/${event.type} 失败：${err?.message ?? err}`);
@@ -285,6 +298,7 @@ export function createPortalRunExecutor(opts = {}) {
     entry.finalized = true;
     live.delete(runId);
     durableCounter.delete(runId);
+    try { partialOutputs.drop(runId); } catch { /* 尽力：内存缓冲回收 */ } // 缺口#4：finalize 已读过缓冲 ⇒ 此处统一释放（所有终态路径共用）
     if (terminateWorker) { Promise.resolve(entry.handle?.terminate?.()).catch(() => {}); }
     maybeResolveDone();
   }
@@ -321,6 +335,17 @@ export function createPortalRunExecutor(opts = {}) {
     try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
   }
 
+  // 缺口#2：DB 已被外部（offboardUser/provisioner）标为终态，但本进程还有 live Worker ⇒ 停掉它：
+  // 发 abort + terminate + settleRun（**不再 finalize**——run_end 已由 provisioner 写过，不能双写）。
+  function stopLiveRun(runId) {
+    const entry = live.get(runId);
+    if (!entry || entry.finalizing || entry.finalized) return;
+    entry.finalizing = true;
+    clearWallTimer(entry);
+    try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
+    settleRun(runId, { terminateWorker: true }); // settleRun 内 drop partial 缓冲
+  }
+
   // ── 拾取 queued run ────────────────────────────────────────────────────────────────
   async function pickup() {
     const capacity = concurrency - live.size;
@@ -352,27 +377,46 @@ export function createPortalRunExecutor(opts = {}) {
   }
 
   async function startWorker({ runId, sessionId, userId }) {
-    let providerCfg;
+    // 缺口#3：CAS 已成功 ⇒ **立刻占位**（handle 待挂），使其计入 live.size/并发上限/backstop 的
+    // 「live 持有」与 shutdown 的 drain——否则 provider resolve 期间的重叠 tick 会把它误标 portal_restarted。
+    live.set(runId, { sessionId, userId, handle: null, starting: true, abortSent: false, finalizing: false, timer: null, finalized: false, chain: Promise.resolve() });
+
+    const resolveProvider = opts.resolveProvider ?? resolveAgentProviderConfig;
+    let providerCfg = null;
+    let lookupFailed = false;
     try {
-      providerCfg = await resolveAgentProviderConfig(pool, userId, { gatewayUrl });
+      providerCfg = await resolveProvider(pool, userId, { gatewayUrl });
     } catch (err) {
-      log.warn?.(`[agent-run] provider 解析失败 ${runId}：${err?.message ?? err}`);
-      providerCfg = null;
+      lookupFailed = true; // 缺口#5：DB/查询异常 ≠ 未配置 ⇒ 独立错误码（可重试）
+      log.warn?.(`[agent-run] provider 查询异常 ${runId}：${err?.message ?? err}`);
     }
-    if (!providerCfg) {
-      // 无活绑定 ⇒ 起不来：failed(llm_not_configured)，仍走终态收敛（写 run_end）。
+
+    // resolve 期间可能被 stop()/offboard/取消处理掉或已终态 ⇒ 不再起 Worker（占位已被清则直接返回）。
+    const entry = live.get(runId);
+    if (!entry || entry.finalized) return;
+
+    // 缺口#5：区分「未配置」（null）与「DB 查询异常」（throw）；两者都起不来但是两个不同的错误码。
+    const fail = lookupFailed
+      ? { code: 'llm_binding_lookup_failed', message: 'failed to read owner LLM binding', retryable: true }
+      : (providerCfg ? null : { code: 'llm_not_configured', message: 'owner has no active LLM binding', retryable: false });
+    if (fail || stopping) {
+      entry.finalizing = true;
+      const spec = fail
+        ? { state: 'failed', termination: { reason: 'failed' }, error: fail }
+        : { state: 'failed', termination: { reason: 'portal_restarted' }, error: { code: 'portal_restarted', message: 'portal shutting down before worker start', retryable: false } };
       await finalizeTerminal(runId, {
-        sessionId, userId, state: 'failed',
-        termination: { reason: 'failed' },
-        usage: null, rounds: 0,
-        error: { code: 'llm_not_configured', message: 'owner has no active LLM binding', retryable: false },
+        sessionId, userId, state: spec.state,
+        termination: spec.termination, usage: null, rounds: 0, error: spec.error,
         finalText: '', finalTextFallback: false, textualizedToolCall: false,
       });
+      settleRun(runId);
       return;
     }
+
     const init = { runId, sessionId, storeKey: sessionId, provider: providerCfg, toolDeclarations: [], timeouts: opts.providerTimeouts, resourceLimits: { maxOldGenerationSizeMb } };
     const handle = spawnWorker(init, { onMessage: makeMessageHandler(runId), onExit: (info) => enqueue(runId, () => onWorkerExit(runId, info)) });
-    live.set(runId, { sessionId, userId, handle, abortSent: false, finalizing: false, timer: null, finalized: false, chain: Promise.resolve() });
+    entry.handle = handle;
+    entry.starting = false;
     armWallTimer(runId);
   }
 
@@ -407,15 +451,19 @@ export function createPortalRunExecutor(opts = {}) {
 
   // ── 一拍：取消信号下发 + 拾取 + backstop ─────────────────────────────────────────────
   async function tick() {
-    // 取消下发：live 里 run 的 DB 状态若为 cancelling ⇒ 发 abort。
+    // 缺口#2：查 live run 的 DB 当前状态——终态（finished/failed）⇒ 已被 provisioner/offboard 终态化但
+    // Worker 还活着 ⇒ 停 Worker；cancelling ⇒ 发 abort。不再只盯 cancelling（否则 offboard 后 Worker 继续调 LLM/写事件）。
     if (live.size > 0) {
       try {
         const res = await pool.query(
-          `SELECT id FROM runs WHERE executor = 'portal' AND status = 'cancelling' AND id = ANY($1::uuid[])`,
+          `SELECT id, status FROM runs WHERE executor = 'portal' AND id = ANY($1::uuid[])`,
           [[...live.keys()]],
         );
-        for (const row of res.rows) requestCancel(row.id);
-      } catch (err) { log.warn?.(`[agent-run] cancel poll 失败：${err?.message ?? err}`); }
+        for (const row of res.rows) {
+          if (isTerminalStatus(row.status)) stopLiveRun(row.id);
+          else if (row.status === 'cancelling') requestCancel(row.id);
+        }
+      } catch (err) { log.warn?.(`[agent-run] status poll 失败：${err?.message ?? err}`); }
     }
     await backstopSweep();
     if (!stopping) {

@@ -74,7 +74,7 @@ function postTerminal(msg) {
 // 其余落 `run_events`（portal 是唯一 seq 分配者）。引擎给的事件名与本站事件名一致（round_start/round_end/
 // usage/tool_use/tool_result/judge/compaction/run_outcome/...），只是 payload 需从引擎事件对象洗成契约形。
 function str(v) { return typeof v === 'string' && v !== '' ? v : null; }
-function mapLoopEvent(event, meta = {}) {
+export function mapLoopEvent(event, meta = {}) {
   switch (event?.type) {
     case 'round_start':
       return { round: event.round };
@@ -147,7 +147,7 @@ function mapLoopEvent(event, meta = {}) {
 
 // tool_call_delta 规范化（镜像 runner `toolCallDeltaPayload`，#1206）：引擎 fragment 是 camelCase，
 // 必须洗成契约三键再发（原样转发 ⇒ 前端 `d.tool_call_id` 恒 undefined）。无 id 的片 ⇒ null（不发）。
-function toolCallDeltaPayload(fragment) {
+export function toolCallDeltaPayload(fragment) {
   if (typeof fragment !== 'object' || fragment === null || Array.isArray(fragment)) return null;
   if (typeof fragment.id !== 'string' || fragment.id === '') return null;
   const payload = {
@@ -177,6 +177,9 @@ async function main() {
     const result = await runToolLoop({
       provider,
       store,
+      // 引擎 store key = transcript key = sessionId（#81 P2，口径照 runner/worker.js 的 config.run）；
+      // stream 必须为布尔 true，否则 onDelta/onReasoningDelta 不出。runId 用 storeKey（已解构）。
+      config: { run: { runId: storeKey, stream: true } },
       tools: toolDeclarations,
       executeTool,
       signal: controller.signal,
@@ -218,7 +221,8 @@ async function main() {
   }
 }
 
-parentPort.on('message', (msg) => {
+// bootstrap 只在真 Worker 里跑（主线程 import 只为取导出的纯函数 mapLoopEvent/toolCallDeltaPayload）。
+if (parentPort) parentPort.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'store_result') {
     const p = pending.get(msg.requestId);
@@ -235,7 +239,7 @@ parentPort.on('message', (msg) => {
   // 3b 预留：tool_result（caller 工具回带）——3a 不产生 tool_call，收到先忽略。
 });
 
-main().catch((err) => {
+if (parentPort) main().catch((err) => {
   postTerminal({
     status: 'failed',
     termination: { reason: 'failed' },

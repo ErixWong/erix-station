@@ -94,3 +94,9 @@ test('resolveAgentProviderConfig：无绑定行 ⇒ null', async () => {
   const cfg = await resolveAgentProviderConfig(bindingPool(null), 'user-1', { gatewayUrl: 'http://gw' });
   assert.equal(cfg, null);
 });
+
+test('resolveAgentProviderConfig：DB/查询异常 ⇒ 抛出（不吞成 null，不伪装未配置）', async () => {
+  const dbErr = Object.assign(new Error('connection terminated'), { code: '08006' });
+  const pool = { query: async () => { throw dbErr; } };
+  await assert.rejects(() => resolveAgentProviderConfig(pool, 'user-1', { gatewayUrl: 'http://gw' }), (err) => err === dbErr);
+});

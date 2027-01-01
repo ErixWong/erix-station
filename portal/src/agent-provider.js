@@ -81,14 +81,18 @@ export function createAgentProvider(config, deps = {}) {
  * @param {{gatewayUrl?:string}} [opts] 数据面 base URL（缺省用网关默认数据面地址）
  */
 export async function resolveAgentProviderConfig(pool, userId, { gatewayUrl = 'http://station-litellm:4000' } = {}) {
-  const { getFdeLlmConfig } = await import('./llm.js');
-  // `getFdeLlmConfig` 在「主模型名为空」时会经 slot() **抛**（不是返回空 name）——对执行器来说
-  // 这等价于「没有可用绑定」：捕获成 null，由调用方 fail run（llm_not_configured），绝不让解析本身打死拾取。
+  const { getFdeLlmConfig, LlmGatewayError } = await import('./llm.js');
+  // 区分两类失败（不伪装）：
+  //   · 「确实未配置」（无 active 绑定行 / 缺 key / 缺主模型名）⇒ 返回 null（调用方记 llm_not_configured，不可重试）；
+  //     其中「缺主模型名」在 `getFdeLlmConfig` 里经 slot() 抛 `LlmGatewayError`，getFdeLlmConfig 是纯 DB 读，
+  //     所以 `LlmGatewayError` 只可能来自这个「绑定存在但不完整」分支 ⇒ 归入未配置。
+  //   · DB/查询异常（pg 报错/连接断）⇒ **原样抛**，由调用方记 `llm_binding_lookup_failed`（可重试），不伪装未配置。
   let cfg = null;
   try {
     cfg = await getFdeLlmConfig(pool, userId);
-  } catch {
-    return null;
+  } catch (err) {
+    if (err instanceof LlmGatewayError) return null;
+    throw err;
   }
   const model = cfg?.main?.name;
   const apiKey = cfg?.api_key;
