@@ -17,7 +17,7 @@ import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js
 //   由 `portal/test/idle-backoff-520.test.js`（真进 internal.js）与 `system-metrics.test.js` 两侧单测兼面。
 import { purgeSystemMetrics } from './system-metrics.js';
 import { allocSeq } from './seq.js';
-import { snapshotQueuedInputs, drainAfterRunTerminal } from './queued-inputs.js'; // #370
+import { snapshotQueuedInputs, drainAfterRunTerminal, NORMAL_END_REASONS } from './queued-inputs.js'; // #370
 import { getFdeLlmHeartbeatModels, sessionBoundModelSelectSql, fdeActiveBindingModelNameSql, SESSION_BOUND_MODEL_COLUMN } from './llm.js'; // #1081：会话 model 的派生片段与心跳同源（#1088：claim 写 runs.model 复用同一份谓词）
 import { scheduleAutoTitle } from './session-title.js';
 import { fetchInputTextByMessageId, fetchRunAssistantText } from './session-text.js';
@@ -1459,21 +1459,32 @@ export async function emitTerminalMacroIntents(pool, {
 }
 
 /**
- * M2：评审 run 终态 ⇒ 回写 release（只住一个入口，容器 / portal 执行器 / reaper 共用）。
+ * M2：评审 run 终态 ⇒ 回写 release（只住一个入口，容器 / portal 执行器 / reaper / releaseRun 终态腿共用）。
  *
  * 裁决载体（M2 口径，结构化裁决通道属 M3）：`state === 'finished'` 且 `termination.reason` 是
- * 「正常收尾」那一档（`end_turn` / 缺省）⇒ 通过；其余（`failed` / `aborted` / `no_tool` / `stall` /
- * `max_rounds_cap` / 租约过期被回收…）⇒ 不通过（fail-closed：说不清「过了」就是没过）。
- * best-effort：失败只 warn（宁可变回「owner/管理员重跑预检可恢复」，也不拖垮 run 自己的收尾）。
+ * 「正常收尾」那一档 ⇒ 通过；其余（`failed` / `aborted` / `stall` / `max_rounds_cap` / 租约过期被回收…）
+ * ⇒ 不通过（fail-closed：说不清「过了」就是没过）。
+ *
+ * 建议 1（PR #1403）：「正常收尾」的尺**全站只一把**——直接用 `queued-inputs.js#NORMAL_END_REASONS`
+ * （`end_turn` / `no_tool` / `judge_done`；旧写法只认 `end_turn`/缺省，会把 `no_tool`（agent 没再调
+ * 工具而自然结束，站内同口径下是正常终态）误判成 `precheck_failed`）。**不加**
+ * `subagent-roster.js#STATION_OK_REASONS` 多出的 `continuation_exhausted`：那一档的语义是「续跑额度
+ * 用完了」——引擎被迫收手，而不是给出了终稿；把它当「评审通过」是 fail-open（一个还在干的 run 被
+ * 当成已给出结论），而评审门禁宁可回到「owner 重跑预检」的可恢复态。
+ *
+ * 建议 3（PR #1403）：本函数**跑在终态事务内** ⇒ catch 里只 warn 会污染事务（PG 事务一旦 aborted，
+ * 后面的 `COMMIT` 静默变 ROLLBACK，run 终态本体也连带丢了 yet 调用方以为成了）⇒ **显式重抛**：
+ * 让容器 `finishRun` / reaper / releaseRun 的既有 catch 去回滚与重试，而不是静默丢数据。
  */
 async function settlePrecheckOutcome(client, { runId, state, storedTermination, error, reviewerUserId, log }) {
   try {
     const reason = storedTermination?.reason ?? null;
-    const passed = state === 'finished' && (reason === null || reason === 'end_turn');
+    const passed = state === 'finished' && (reason === null || NORMAL_END_REASONS.has(reason));
     const note = passed ? null : `评审 agent 未通过（state=${state}，termination.reason=${reason ?? 'null'}${error?.message ? `：${error.message}` : ''}）`;
     await settlePrecheckRunOutcome(client, { runId, passed, note, reviewerUserId, log });
   } catch (err) {
-    (log ?? console).warn?.(`[internal] 评审终态回写失败（run ${runId}，release 停在 pending_precheck，重跑预检可重新入队）：${err?.message ?? err}`);
+    (log ?? console).warn?.(`[internal] 评审终态回写失败（run ${runId}，事务整笔回滚后由调用方重试；release 停在 pending_precheck，重跑预检可重新入队）：${err?.message ?? err}`);
+    throw err; // 事务已被 PG 判 aborted，静默吞下只会把 COMMIT 骗成 ROLLBACK（建议 3）
   }
 }
 
@@ -2965,6 +2976,12 @@ export async function releaseRun(pool, { container, user, runId, claimToken, bod
     if (qrow.status === 'cancelled' || r.status === 'cancelling') {
       await client.query(`UPDATE run_queue SET status='cancelled', owner_container_id=NULL, lease_until=NULL, claimed_at=NULL WHERE run_id=$1`, [runId]);
       await client.query(`UPDATE runs SET status='finished', termination='{"reason":"aborted"}'::jsonb, ended_at=now() WHERE id=$1`, [runId]);
+      // BLOCKER-2（PR #1403）：本分支同样把 run 终态化（`finished` + `aborted`），不回写 release 就会把
+      // release 永久留在 `pending_precheck`。`runner/agentd.js#releaseAndRequeue()` 在 worker 崩溃 /
+      // `prepare_cwd_failed` / `run_data_failed` 时就走这条（与下面耗尽分支同一条死路：第 3 次 attempts
+      // 耗尽 ⇒ 队列行已 `done` ⇒ reaper 也扫不到）。`aborted` 不在「正常收尾」集 ⇒ fail-closed 回写
+      // `precheck_failed`（与 reaper 分支 ① 同一口径、同一入口，不抄第二份逻辑）。
+      await settlePrecheckOutcome(client, { runId, state: 'finished', storedTermination: { reason: 'aborted' }, reviewerUserId: r.user_id ?? null });
       await recordSubagentTerminalNotification(client, runId); // #1303 T10：同一事务落通知（release 取消支）
       outcome = 'cancelled';
       runStatus = 'finished';
@@ -3028,6 +3045,14 @@ export async function releaseRun(pool, { container, user, runId, claimToken, bod
         `UPDATE runs SET status='failed', error='{"code":"max_attempts_exceeded","message":"attempts exhausted","retryable":false}'::jsonb, ended_at=now() WHERE id=$1`,
         [runId],
       );
+      // BLOCKER-2（PR #1403）：attempts 耗尽（`run_queue='done'` + `runs.status='failed'`）也是**终态腿**。
+      // 不接回写 ⇒ 评审 run 耗完额度后 release 永追在 `pending_precheck`、`precheck_note` 空、无 issue，
+      // 且队列行已 `done` ⇒ reaper 的租约过期扫描根本不命中它（#1403 评审点名的永久卡死）。
+      await settlePrecheckOutcome(client, {
+        runId, state: 'failed', storedTermination: null,
+        error: { code: 'max_attempts_exceeded', message: 'attempts exhausted', retryable: false },
+        reviewerUserId: r.user_id ?? null,
+      });
       await recordSubagentTerminalNotification(client, runId); // #1303 T10：同一事务落通知（release 额度耗尽支）
       outcome = 'failed_max_attempts';
       runStatus = 'failed';
@@ -3170,7 +3195,10 @@ export async function reapExpiredRuns(pool) {
         await client.query(`UPDATE run_queue SET status='cancelled', claim_token=NULL, owner_container_id=NULL, lease_until=NULL, claimed_at=NULL WHERE run_id=$1`, [runId]);
         await client.query(`UPDATE runs SET status='finished', termination='{"reason":"aborted"}'::jsonb, ended_at=now() WHERE id=$1`, [runId]);
         // M2：被停掉的评审 run = 没给出通过结论 ⇒ fail-closed 回写 `precheck_failed`。
-        await settlePrecheckOutcome(client, { runId, state: 'finished', storedTermination: { reason: 'aborted' }, reviewerUserId: r.user_id ?? null });
+        // nit（PR #1403）：不传 `reviewerUserId`——reaper 锁后重读的 SELECT 没选 `user_id`（不动它的锁序），
+        // 传 `r.user_id ?? null` 永远只是 `null`，不如不传，让 `settlePrecheckRunOutcome` 自己顺着
+        // run→session→属主查真 reviewer。
+        await settlePrecheckOutcome(client, { runId, state: 'finished', storedTermination: { reason: 'aborted' } });
         await recordSubagentTerminalNotification(client, runId); // #1303 T10：reaper 分支 ①（cancelling + 租约过期）同事务落通知
         const runEndSeq = await allocSeq(client, r.session_id);
         // issue #502 D-3（形态 M）：回收路径同样无锚点 ⇒ 半截正文并进既有的 `run_end` 行。
@@ -3209,8 +3237,9 @@ export async function reapExpiredRuns(pool) {
           [runId, JSON.stringify(terminalError)],
         );
         // M2：崩溃循环耗尽/租约过期的评审 run ⇒ 「超时」⇒ 回写 `precheck_failed` + 开 issue。
+        // nit（PR #1403）：同上，不传永远为 `null` 的 `r.user_id`（reaper 重读 SQL 不选该列）。
         await settlePrecheckOutcome(client, {
-          runId, state: 'failed', storedTermination: { reason: 'lease_expired' }, error: terminalError, reviewerUserId: r.user_id ?? null,
+          runId, state: 'failed', storedTermination: { reason: 'lease_expired' }, error: terminalError,
         });
         await recordSubagentTerminalNotification(client, runId); // #1303 T10：reaper 分支 ②（lease_expired 子收敛）同事务落通知
         const runEndSeq = await allocSeq(client, r.session_id);

@@ -49,6 +49,10 @@ import { userSpaceDir } from '../shared/user-space-dir.js';
 import { ACTIONS, changes } from '../shared/audit-actions.js';
 // ACTIVE_RUN_STATES 是「什么算活跃 run」的单一真源（sessions.js 导出）；这里只借常量字符串，不碰其行为。
 import { ACTIVE_RUN_STATES } from './sessions.js';
+// BLOCKER-2 同族漏点（PR #1403）：归档/硬删会把绑定会话里的**评审 run** 一起终态化
+// （`APP_SESSION_MATCH_SQL` 含 `subject_type='application'` ⇒ 评审会话命中），不回写 release
+// 就把 release 永久留在 `pending_precheck`（队列行已 cancelled/done ⇒ reaper 扫不到）。
+import { settlePrecheckRunOutcome } from './application-releases.js';
 
 /** 应用域错误载体：形状与 `DirError`/`SessionError` 一致（code/httpStatus/details/en），http.js 边界翻成 HTTP。 */
 export class ApplicationError extends Error {
@@ -535,6 +539,13 @@ async function cancelActiveRunsForApplication(client, { applicationId, log }) {
       );
     }
     cancelled += 1;
+    // BLOCKER-2 同族漏点：被本次终态化的 run 如果是评审作业（`precheck_run_id` 命中）⇒ fail-closed
+    // 回写 `precheck_failed`（自守卫 SQL ⇒ 非评审 run 恒 0 行空操作）。**不包 try/catch**：它在归档
+    // 事务内，吞下异常只会让 PG aborted 后的 `COMMIT` 静默变 ROLLBACK（PR #1403 建议 3 同口径）。
+    await settlePrecheckRunOutcome(client, {
+      runId: run.id, passed: false,
+      note: '评审 run 已随应用归档/硬删被终止（未给出通过结论）：重新上架后重跑预检可重新入队',
+    });
   }
   // portal 执行体的 run（无 run_queue 行）：同事务收敛为 finished + aborted（幂等，终态不重复动）。
   const portalActive = await client.query(
@@ -553,6 +564,11 @@ async function cancelActiveRunsForApplication(client, { applicationId, log }) {
       [run.id],
     );
     cancelled += 1;
+    // 同上：portal 执行体的评审 run（若有）也要 fail-closed 回写 release。
+    await settlePrecheckRunOutcome(client, {
+      runId: run.id, passed: false,
+      note: '评审 run 已随应用归档/硬删被终止（未给出通过结论）：重新上架后重跑预检可重新入队',
+    });
   }
   if (cancelled > 0) log.info?.(`[applications] 归档取消活跃 run：application=${applicationId} count=${cancelled}`);
   return cancelled;

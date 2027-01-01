@@ -44,6 +44,11 @@ import { newId } from './id.js';
 import { ACTIONS } from '../shared/audit-actions.js';
 import { allocSeq } from './seq.js'; // 评审会话的输入消息要按 §7.3 同一口径发号
 import { readGitLightSnapshot } from './gitlight-snapshot.js';
+// BLOCKER-1（PR #1403 评审）：评审会话的 cwd 形态**必须**是 runner 认得了的那一种，所以复用
+// `projects-ro.js` 的唯一拼法（`projectsRoContainerCwd`），绝不在本模块再拼一遍字面。
+// 循环引用（application-releases → projects-ro → internal → application-releases）安全：
+// 只在函数体里取用（模块顶层取会踩 ESM 部分初始化的 TDZ）。
+import { projectsRoContainerCwd } from './projects-ro.js';
 // PR #1388 评审 N3：per_fde_pat 凭据路径/读取复用 git-credential 的同一条路（逃逸检查 + O_NOFOLLOW）。
 import { getPlatformCredentialPath, readCredentialFile } from './git-credential.js';
 
@@ -132,9 +137,26 @@ function cleanOptionalText(value, field, max) {
 export const PRECHECK_REVIEW_RUN_KEY = 'review_kind';
 export const PRECHECK_REVIEW_RUN_KIND = 'release_precheck';
 
-/** 评审会话的 cwd（**故意不带 `~/projects/` 前缀**：那条前缀是「只读共享工位」的判据，别踩）。 */
-export function precheckReviewCwd(applicationId) {
-  return `~/reviews/${applicationId}`;
+/** 「无 reviewer 工位」腿的 `precheck_attempts` 上限（nit，PR #1403）：那条腿是平台基础设施等待，
+ *  不是 owner 的真实尝试次数；封顶只为不让 admin 反复点把计数顶天。失败腿不封顶。 */
+export const RELEASE_PRECHECK_ATTEMPTS_CAP = 20;
+
+/**
+ * 评审会话的 cwd（BLOCKER-1，PR #1403 评审）：**必须是 runner `resolveRunCwd` 认得的形态**。
+ *
+ * `runner/agentd.js#resolveRunCwd` 只认两种：`/run/erix/projects_ro/<uid>/<app>`（只读工位形态，
+ * 走 `PROJECTS_RO_DEST`）与 `^~/projects/([^/]+)$`。旧实现返回 `~/reviews/<app>` 两条都不匹配 ⇒
+ * 静默回落 `prepareProjectCwd(run.project.name)`，而 ticket 的 `project.name` 由
+ * `internal.js` 的 `cwd.replace(/^~\/projects\//,'')` 推导，对 `~/reviews/...` 原样返回 ⇒ 评审 agent
+ * 在 `~/projects/~/reviews/<app>` **空目录**里跑（零实质评审也「正常收尾 = 通过」），还在 `~/projects/`
+ * 下留下名为 `~` 的垃圾目录被 git-light 扫描收进快照。故改走与主管只读 run **同一套** projects_ro
+ * 只读形态，拼法复用 `projectsRoContainerCwd`（唯一真值，不在此再抄一份字面）。
+ *
+ * ⚠ runner 对该形态做 `existsSync`：拷贝不在盘 ⇒ 抛错 ⇒ `prepare_cwd_failed` 重排队（fail-closed，
+ * 正是想要的行为，**别在这里兜**）。为 reviewer 发布该拷贝属后续切片（见交付报告「未做」）。
+ */
+export function precheckReviewCwd(reportUserId, applicationId) {
+  return projectsRoContainerCwd(reportUserId, applicationId);
 }
 
 /**
@@ -424,7 +446,7 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
          FROM users u
          JOIN roles r ON r.id = u.role_id
          JOIN containers c ON c.user_id = u.id
-        WHERE u.account_type = 'service' AND r.name = 'reviewer' AND u.status = 'active'
+        WHERE u.account_type = 'service' AND r.name = 'reviewer' AND u.status IN ('active', 'awaiting_credential')
           AND c.status = 'running' AND c.revoked_at IS NULL
         ORDER BY c.last_heartbeat DESC NULLS LAST, c.id
         LIMIT 1`,
@@ -436,7 +458,7 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
    * **入队一条评审作业**（M2，§9.2「reviewer 的 run 排队」）——全部用既有列/既有队列语义：
    *   · `chat_sessions`：属主=reviewer 服务账号（`s.user_id` 是 claim 的天然作用域）；
    *     `subject_type/subject_id`（0075）挂应用、`origin='reviewer'`、`mode='review'`、
-   *     `cwd=~/reviews/<app>`（**不踩 `~/projects/` 前缀**：那是只读共享工位的判据）；
+   *     `cwd=projects_ro` 只读形态（BLOCKER-1：与主管只读 run 同一套，拼法走 `precheckReviewCwd`）；
    *   · `runs`：`status='queued'` + `trigger_kind='synthetic'`（0024 值域里的「审查」那一档）+ 作业上下文
    *     写既有 jsonb 列 `run_state`（`review_kind`/`release_id`/`commit_sha`/`source_branch`/应用）；
    *   · `run_queue`：`INSERT … ('pending')` 与 `sessions.js#postMessage` 逐字同形状 ⇒ lease/attempts/reaper
@@ -450,7 +472,7 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
     await client.query(
       `INSERT INTO chat_sessions (id, user_id, project_id, title, status, cwd, origin, subject_type, subject_id, mode)
        VALUES ($1, $2, NULL, $3, 'active', $4, 'reviewer', 'application', $5, 'review')`,
-      [sessionId, seat.reviewer_user_id, `发布评审 ${releaseId}`, precheckReviewCwd(row.application_id), row.application_id],
+      [sessionId, seat.reviewer_user_id, `发布评审 ${releaseId}`, precheckReviewCwd(seat.reviewer_user_id, row.application_id), row.application_id],
     );
     const runId = randomUUID();
     await client.query(
@@ -601,11 +623,15 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
         const waitingNote = '确定性预检已过，但平台上没有可用的 reviewer 工位（account_type=service + reviewer 角色 + running 容器）：release 停在 pending_precheck，等工位上线后重跑预检即可入队';
         const waiting = await client.query(
           `UPDATE application_releases
-              SET status = 'pending_precheck', precheck_note = $2, precheck_attempts = precheck_attempts + 1,
+              SET status = 'pending_precheck', precheck_note = $2,
+                  precheck_attempts = LEAST(precheck_attempts + 1, $4::int),
                   precheck_run_id = NULL
             WHERE id = $1 AND status = $3
             RETURNING ${RELEASE_COLUMNS}`,
-          [releaseId, waitingNote, guardStatus],
+          // nit（PR #1403）：无工位是**平台基础设施**状态，不是 owner 的尝试次数——admin 反复点预检
+          // 会让 `precheck_attempts` 无限涨（那列的口径是「平台侧预检跑了几次」）。封顶在
+          // `RELEASE_PRECHECK_ATTEMPTS_CAP`：只封顶「无工位」这条腿（失败腿照旧递增，那是真尝试）。
+          [releaseId, waitingNote, guardStatus, RELEASE_PRECHECK_ATTEMPTS_CAP],
         );
         if (waiting.rows?.length !== 1) throw lostStatusRace(releaseId, guardStatus);
         await insertAudit(client, {
