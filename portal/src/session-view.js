@@ -29,6 +29,7 @@
 //      「内容精确相等」认领尚未认领的 user 锚点（seq 升序、单调游标、一条锚点只被认领一次）。
 //      带 `<sessionId>:input:<messageId>` 的行**一律走 meta.dedupKey 精确映射**，不再参与内容匹配。
 import { projectTranscriptForDisplay } from './display-projection.js';
+import { compareAppendSeq } from './transcript-channels.js';
 import { foldTranscriptRows } from './transcript-fold.js';
 
 // 归属用的键名：DB `dedup_key` 列（宿主自有的幂等键）+ 投影带出的 `meta.dedupKey`。
@@ -96,6 +97,10 @@ function timestamp(value) {
 export function compareTranscriptRows(a, b) {
   const roundDiff = Number(a.round) - Number(b.round);
   if (Number.isFinite(roundDiff) && roundDiff !== 0) return roundDiff;
+  // 同 round：先按共享持久化追加序（append_seq，迁移 0016）决胜——created_at 存在同值/缺失，
+  // 不能可靠还原同轮内顺序。两行都有可比较的 append_seq 才用它；否则（缺一方）回退 created_at。
+  const seqCmp = compareAppendSeq(a.append_seq, b.append_seq);
+  if (seqCmp !== null && seqCmp !== 0) return seqCmp;
   const aTime = timestamp(a.created_at);
   const bTime = timestamp(b.created_at);
   if (aTime !== null && bTime !== null && aTime !== bTime) return aTime - bTime;

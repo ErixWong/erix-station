@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import { SessionError, ACTIVE_RUN_STATES } from './sessions.js';
 import { projectSessionMessages, collectTranscriptFacts } from './session-view.js';
 import { collectPendingInputRows } from './pending-input-display.js';
+import { stampAppendSeqNonEnumerable } from './transcript-channels.js';
 import { appendUserInputTurn } from './transcript-store.js';
 import { allocSeq } from './seq.js';
 import * as idempotency from './idempotency.js';
@@ -490,11 +491,11 @@ async function getAgentHistory(pool, { userId, subjectId, sessionId, afterSeq, l
   );
   // transcript 全量（投影需要跨轮取证正文，不受 seq 窗口限制）。
   const transcript = await pool.query(
-    `SELECT run_id, round, dedup_key, record, created_at FROM transcript_rounds
+    `SELECT run_id, round, dedup_key, record, created_at, append_seq FROM transcript_rounds
       WHERE transcript_key = $1 ORDER BY round ASC, append_seq ASC`,
     [sessionId],
   );
-  const transcriptRows = transcript.rows ?? [];
+  const transcriptRows = stampAppendSeqNonEnumerable(transcript.rows ?? []);
   const facts = collectTranscriptFacts(transcriptRows);
   // issue #261231-09（方案 C）：预写走 pending 后，用户刚发、run 未执行时正文只在 events 通道的
   // `input-pending` 行。与 `sessions.js#getSession` 同口径：造伪行**只喂展示投影**（`facts` 已用原始行算好，
@@ -588,11 +589,11 @@ async function projectLastAnswer(pool, sessionId) {
     [sessionId],
   );
   const transcript = await pool.query(
-    `SELECT run_id, round, dedup_key, record, created_at FROM transcript_rounds
+    `SELECT run_id, round, dedup_key, record, created_at, append_seq FROM transcript_rounds
       WHERE transcript_key = $1 ORDER BY round ASC, append_seq ASC`,
     [sessionId],
   );
-  const transcriptRows = transcript.rows ?? [];
+  const transcriptRows = stampAppendSeqNonEnumerable(transcript.rows ?? []);
   const projection = projectSessionMessages({
     sessionId,
     anchors: anchorRows,

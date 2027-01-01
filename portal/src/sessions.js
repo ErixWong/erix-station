@@ -18,6 +18,7 @@ import {
 import { collectTranscriptFacts, projectSessionMessages } from './session-view.js';
 import { collectPendingInputRows } from './pending-input-display.js';
 import { projectTranscriptForDisplay } from './display-projection.js';
+import { stampAppendSeqNonEnumerable } from './transcript-channels.js';
 import { fetchUserTextTurns } from './session-text.js';
 // issue #1303 T10：后台子 run 终态通知 outbox（迁移 0073）。`subagent-notify.js` 是**叶子**（不 import
 // 本文件），所以本文件可以直接用它而不构成环；本文件只需用到**同事务写入**的两件（落通知 / 丢弃），
@@ -658,12 +659,14 @@ export async function getSession(
     ? await pool.query(
       // 0.16.0 同 round 保序：同 (transcript_key, round) 多行按持久化追加序（append_seq，迁移 0016）
       // 排列，created_at 存在完全相同的行、无法确定性还原 → 对话流 DTO 行序才可复现。
-      `SELECT run_id, round, dedup_key, record, created_at
+      `SELECT run_id, round, dedup_key, record, created_at, append_seq
          FROM transcript_rounds WHERE transcript_key = $1
          ORDER BY round ASC, append_seq ASC`,
       [sessionId],
     )
     : { rows: [] };
+  // 把 append_seq 降级为非可枚举（同轮展示排序读得到、DTO/deepEqual 看不见）；cp-2701011054 P2。
+  stampAppendSeqNonEnumerable(transcript.rows);
   const active = await pool.query(
     `SELECT id, status FROM runs WHERE session_id = $1 AND status IN ${ACTIVE_RUN_STATES} ORDER BY queued_at DESC LIMIT 1`,
     [sessionId],

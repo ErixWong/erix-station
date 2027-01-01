@@ -18,6 +18,7 @@
 import { projectTranscriptForDisplay } from './display-projection.js';
 import { projectSessionMessages, recordForProjection, userTurnTexts, collectTranscriptFacts } from './session-view.js';
 import { collectPendingInputRows } from './pending-input-display.js';
+import { stampAppendSeqNonEnumerable } from './transcript-channels.js';
 
 /** 锚点列集：展示元数据取自 `messages`，正文取自投影；`legacy_content` 只服务于 legacy 兜底
  * （P3 PR②b B2 后新行恒为空串，故只对迁移 0015 之前的老行有意义）。 */
@@ -33,7 +34,7 @@ const USER_ANCHOR_SQL = `SELECT id, run_id, seq, synthetic, content AS anchor_te
 /** session transcript 行（行序 = round/append_seq，与 store.load / getSession 同口径；
  *  0.16.0 同 round 保序契约：append_seq 为持久化追加序（迁移 0016，恒非空），
  *  created_at 存在同值行、无法确定性还原同轮顺序，故不再作排序键）。 */
-const TRANSCRIPT_SQL = `SELECT run_id, round, dedup_key, record, created_at
+const TRANSCRIPT_SQL = `SELECT run_id, round, dedup_key, record, created_at, append_seq
      FROM transcript_rounds WHERE transcript_key = $1
      ORDER BY round ASC, append_seq ASC`;
 
@@ -51,7 +52,7 @@ export async function loadTextContext(executor, { sessionId } = {}) {
     executor.query(USER_ANCHOR_SQL, [sessionId]),
     executor.query(TRANSCRIPT_SQL, [sessionId]),
   ]);
-  const transcriptRows = transcript.rows ?? [];
+  const transcriptRows = stampAppendSeqNonEnumerable(transcript.rows ?? []);
   // issue #261231-09（方案 C）：与展示面同口径——把未物化 pending / 已物化 host-input 造回伪行并入
   // 投影输入（否则标题/coach 上下文在 pending 或已物化窗口取不到用户正文）。
   // `transcriptRows`（原始）不变 ⇒ facts 不污染；`displayTranscriptRows` 只供投影。零待办/读不动 ⇒ 逐字不变。

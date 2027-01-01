@@ -1281,6 +1281,41 @@ test('issue #188: host-owned anchor metadata is untouched and user anchors carry
   assert.deepEqual(assistant.attachments, []);
 });
 
+// cp-2701011054 P2：同 round、created_at 相等时，靠共享 append_seq 让未物化/已物化输入行在投影里
+// 先于同轮 assistant 引擎行被处理 ⇒ currentRunId 先被输入行更新，assistant 正文归到它自己的 run，
+// 而不是落到前一个 run（也不丢）。夹具把 assistant 引擎行排在数组前面（created_at 又相等），
+// 若无 append_seq 决胜就会先处理 assistant（此时 currentRunId 仍是上一轮 RUN_0）。
+test('同 round + created_at 相等：靠 append_seq 让输入行先于 assistant 行，assistant 归正确 run（cp-2701011054 P2）', () => {
+  const RUN_0 = '20000000-0000-4000-8000-000000000000';
+  const anchors = [
+    message('u0', 1, 'user', '', RUN_0, { createdAt: at(1) }),
+    message('a0', 2, 'assistant', 'stale a0', RUN_0, { createdAt: at(2) }),
+    message('m1', 3, 'user', '', RUN_1, { createdAt: at(3) }),
+    message('a1', 4, 'assistant', 'stale a1', RUN_1, { createdAt: at(3) }),
+  ];
+  const userAnchors = [
+    { id: 'u0', run_id: RUN_0, seq: 1, synthetic: false, anchor_text: '' },
+    { id: 'm1', run_id: RUN_1, seq: 3, synthetic: false, anchor_text: '' },
+  ];
+  const stamp = (row, seq) => { Object.defineProperty(row, 'append_seq', { value: seq, enumerable: false, writable: true, configurable: true }); return row; };
+  const transcriptRows = [
+    // 上一轮 RUN_0（已完成）：输入 + 引擎轮（显式 run_id）。
+    stamp(transcript(0, `${SESSION_ID}:input:u0`, { dedupKey: `${SESSION_ID}:input:u0`, messages: [{ role: 'user', content: text('A 问') }] }, at(1)), 1),
+    stamp(transcript(0, `${RUN_0}:engine:round:0`, { dedupKey: `${RUN_0}:engine:round:0`, response: { content: text('A 答'), stopReason: 'end_turn' } }, at(2), RUN_0), 2),
+    // 本轮 RUN_1：同 round=1、同 created_at=at(3)。assistant 引擎行（session-scoped，run_id null）排在数组前面，append_seq 高；
+    // 输入伪行 append_seq 低 ⇒ 靠决胜排到前面。
+    stamp(transcript(1, `${SESSION_ID}:engine:round:1`, { dedupKey: `${SESSION_ID}:engine:round:1`, response: { content: text('B 答'), stopReason: 'end_turn' } }, at(3), null), 5),
+    stamp(transcript(1, `${SESSION_ID}:input:m1`, { dedupKey: `${SESSION_ID}:input:m1`, messages: [{ role: 'user', content: text('B 问') }], pending: true }, at(3), null), 2),
+  ];
+
+  const projection = projectSessionMessages({ sessionId: SESSION_ID, anchors, userAnchors, transcriptRows });
+  const byId = Object.fromEntries(anchors.map((a, i) => [a.id, projection[i]]));
+
+  assert.equal(byId.m1.content, 'B 问', '输入行正文映射到自己的锚点');
+  assert.equal(byId.a1.content, 'B 答', '同轮 assistant 归到 RUN_1（靠 append_seq 让输入行先更新 currentRunId）');
+  assert.equal(byId.a0.content, 'A 答', '上一轮 RUN_0 的 assistant 不被误覆盖');
+});
+
 // ---------------------------------------------------------------------------
 // issue #189：折叠轮的 DTO 折叠标记（上游三元组逐字透传；正文行为不变）。
 // ---------------------------------------------------------------------------

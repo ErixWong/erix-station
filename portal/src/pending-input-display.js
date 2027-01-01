@@ -24,18 +24,25 @@
 import { selectEventRows, selectMessageRows } from './transcript-channels.js';
 import { isInputPendingEvent, collectMaterializedExtIds } from 'erix-agent';
 
-/** 伪行：`<session>:input:<extId>` 命名空间 + 去 meta 的 user 消息 + 数值 round。 */
-function makeInputRow(sessionId, extId, message, round, createdAt) {
+/** 伪行：`<session>:input:<extId>` 命名空间 + 去 meta 的 user 消息 + 数值 round + 非可枚举 append_seq。 */
+function makeInputRow(sessionId, extId, message, round, createdAt, appendSeq) {
   const dedupKey = `${sessionId}:input:${extId}`;
   // 只留 role + content：去掉 `meta`（含 `source:'host-input'`），否则投影标 synthetic ⇒ userTurnTexts 跳过。
   const shown = { role: 'user', content: message.content };
-  return {
+  const row = {
     run_id: null,
     round,
     dedup_key: dedupKey,
     record: { round, dedupKey, messages: [shown] },
     created_at: createdAt ?? null,
   };
+  // 保留权威追加序（cp-2701011054 P2）：同 round 时让输入行在投影里排在同轮 assistant 轮行之前
+  //（输入行 append_seq 天然更低）⇒ currentRunId 先被输入行更新、assistant 正文归对 run。
+  // 非可枚举挂上（同上游 materializeMessageChannelRow）⇒ compareTranscriptRows 读得到、deepEqual/DTO 看不见。
+  if (appendSeq !== undefined && appendSeq !== null) {
+    Object.defineProperty(row, 'append_seq', { value: appendSeq, enumerable: false, writable: true, configurable: true });
+  }
+  return row;
 }
 
 /**
@@ -89,7 +96,7 @@ export async function collectPendingInputRows(client, { sessionId, transcriptRow
     if (materialized.has(key) || coveredInRounds.has(key)) continue;
     const message = ev?.payload?.message;
     if (!message || !Array.isArray(message.content)) continue;
-    rows.push(makeInputRow(sessionId, key, message, maxRound + 1, ev.ts ?? null));
+    rows.push(makeInputRow(sessionId, key, message, maxRound + 1, ev.ts ?? null, ev.append_seq));
   }
 
   // ② 已物化 host-input（messages 通道行）：用真实 round，保留插值顺序；legacy `:input:` 已在 rounds ⇒ 跳过。
@@ -103,7 +110,7 @@ export async function collectPendingInputRows(client, { sessionId, transcriptRow
     if (coveredInRounds.has(key)) continue;
     if (!Array.isArray(message.content)) continue;
     const round = Number.isSafeInteger(mr.round) ? mr.round : maxRound + 1;
-    rows.push(makeInputRow(sessionId, key, message, round, mr.ts ?? null));
+    rows.push(makeInputRow(sessionId, key, message, round, mr.ts ?? null, mr.append_seq));
   }
 
   return rows;
