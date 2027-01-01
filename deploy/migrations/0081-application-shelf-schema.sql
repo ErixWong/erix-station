@@ -228,11 +228,13 @@ CREATE TABLE IF NOT EXISTS application_port_claims (
   port                integer NOT NULL,
   launch_command      text NOT NULL,                   -- 期望启动命令（扫描器比对 cmdline 的依据，§10.2）
   status              text NOT NULL CHECK (status IN ('pending', 'active', 'rejected', 'revoked')),
-  -- 审计时间戳（§3.4）：created/updated 必填（应用侧写）；批准/拒绝与撤销各留一对可空痕迹
+  -- 审计痕迹（§3.4）：申请人 + 时间戳必填（应用侧写）；裁决人/裁决备注与撤销时刻可空
+  requested_by        uuid NOT NULL REFERENCES users (id),  -- 发起 claim 的属主（切片 8 claimPort 写入）
   created_at          timestamptz NOT NULL,
   updated_at          timestamptz NOT NULL,
   decided_by          uuid REFERENCES users (id),      -- 超额 pending → active/rejected 的 admin 动作
   decided_at          timestamptz,
+  decision_note       text,                            -- 批准/驳回/撤销的原因（切片 8 写）
   revoked_at          timestamptz,
   -- §10.1 跨表一致性的两条复合 FK（claim ↔ allocation 同 (fde,port)；claim 的 fde == 应用属主）
   CONSTRAINT application_port_claims_alloc_fde_port_fkey
