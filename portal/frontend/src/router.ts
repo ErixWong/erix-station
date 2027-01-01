@@ -35,6 +35,9 @@ export const routes: RouteRecordRaw[] = [
     meta: { public: true },
   },
   { path: '/', name: 'workbench', component: () => import('./views/WorkbenchView.vue') },
+  // issue #1244 切片 4：应用书架（设计 §6）`#/shelf`。与 `/` 同属用户面（登录即可，无 requiresRole）。
+  // ⚠ 本片**不改** `/` 的落点、**不撤**顶栏目录下拉：书架成为唯一入口要等后端注册表/迁移（切片 2-3）落地。
+  { path: '/shelf', name: 'shelf', component: () => import('./views/ShelfView.vue') },
   // issue #595 M1：能力市场用户面（`#/market`）。与 `/` 同属用户面（登录即可，无 requiresRole）。
   // issue #1051：顶栏入口已撤（用户面不再有入口），深链仍可达；页面自带「← 返回工作台」。
   { path: '/market', name: 'market', component: () => import('./views/MarketView.vue') },

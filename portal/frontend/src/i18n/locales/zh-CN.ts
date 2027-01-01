@@ -909,6 +909,31 @@ export const zhCN = {
       occupancyUnknown: '不知道这一段空不空：它不在最近一次总览的空闲列表里（那份列表是截断的），以服务端校验为准。',
     },
   },
+  // 应用书架·用户面（views/ShelfView.vue，issue #1244 切片 4；设计 docs/design/application-shelf.md §6）。
+  // 口径：kind 三组在中文里带上代码术语（设计稿未给三种 kind 定中文名，§14 术语问题未决，不自创译名）。
+  shelf: {
+    title: '应用书架',
+    backToWorkbench: '← 返回工作台',
+    reload: '刷新',
+    loading: '正在读取应用列表…',
+    empty: '书架还是空的：还没有已注册的应用。',
+    intro: '已注册的应用都在这里：点图标看详情，属主可以从详情面板进入对话；归档的应用不在架上。',
+    group: {
+      playground: '试验场（playground）',
+      idea: '想法（idea）',
+      project: '项目（project）',
+    },
+    detail: {
+      placeholder: '点左侧的应用图标查看详情。',
+      initializing: '初始化中：目录与本地仓库尚未就绪，就绪前无法进入对话。',
+      summary: '简介',
+      owner: '属主',
+      updated: '更新于',
+      repo: '代码仓库',
+    },
+    enterConversation: '进入对话',
+    readonlyHint: '只读详情：你不是这个应用的属主。',
+  },
   // 能力市场·用户面（views/MarketView.vue，issue #595；契约 docs/design/capability-market.md §8）。
   // 口径（§8）：红黄绿不引入——「已安装但未启用」是中性灰字，不是告警。
   market: {
