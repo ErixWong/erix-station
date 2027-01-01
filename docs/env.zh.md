@@ -387,6 +387,11 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `ERIX_SHELL_LIVENESS_MS` | **（issue #288 新增）**shell 子进程执行期间的**保活心跳间隔**（worker → agentd 的 `shell_liveness` IPC）。shell 工具执行期引擎侧零 IPC，agentd 的 F6 watchdog 只看「有没有 IPC」⇒ 会误杀真在跑的长命令（requeue = **同一条命令再跑一遍**）；本间隔就是那条防线。合法区间 `1000–60000`，**上限外一律回落默认**（语义上就不允许 >60s）；非法值（垃圾串/0/负数）同样回落默认。**#579 已接三腿**（钳制在 runner 侧 `parseIntEnv`，透传链不改值不提前判） | `30000`（30s） |
 | `ERIX_AGENTD_WATCHDOG_MS` | agentd F6 watchdog：worker 超过此时间无任何 IPC → SIGKILL 整组 + release requeue。**与 `ERIX_SHELL_MAX_TIMEOUT_MS` 有配置关系，见下方 ⚠ 注**。**#579 已接三腿**（配置关系仍由 runner 启动不变式把关，透传链不改值） | `300000`（5min） |
 | `ERIX_FILE_READ_MAX_BYTES` | agent `readFile` 单次返回的字节上限（上游 erix-agent 0.18.0 有界读，钳 1024–4194304；issue #228 迁上游后取代旧 fork 的无上限 `readFileSync`）。**本站不注入**（工单 D3 §3.2）：跟随上游默认值，改值只需在容器 env 里加该变量（下发光纤同 `ERIX_MAX_ROUNDS`），无需重建镜像 | `262144`（256KB，上游默认） |
+| `ERIX_PORT_SWEEP_MS` | **（#1244 切片 8，application-shelf §2.2/§10）** agentd 端口扫周期（毫秒）——每 FDE 独立端口空间的「认领 vs 实况」对账。**三条腿已接线**（`deploy/docker-compose.yml` `station-portal.environment` `${VAR:-}` → `portal/src/provisioner.js` `buildContainerConfig` → `deploy/fde-proxy/server.js` `ENV_KEY_ALLOW`；判据 `portal/test/deploy-env-delegate.test.js`）。默认值唯一真相在 runner 代码 | `45000` |
+| `ERIX_PORT_SWEEP_ENFORCE` | 扫描的强制开关：**只有字面 `'1'` 才强制**（对无认领端口上的外来监听执行 kill）；其余一切取值（含垃圾串）都是**只告警**（告警落 `admin.port_sweep_warned`，在管理台运维告警视图可见，PR #1381 S4；未知/不完整观测永不 kill） | 未设 ⇒ 只告警 |
+| `ERIX_PORT_SWEEP_GRACE_MS` | kill 进程组时 SIGTERM 与 SIGKILL 之间的宽限（毫秒；唯一真相 `runner/lib/port-sweep.js` 的 `SWEEP_GRACE_MS_DEFAULT`） | `5000` |
+| `ERIX_PORT_SWEEP_CLAIMS_STALE_MS` | 认领记录视为「新鲜」的窗口（毫秒），扫描与运维视图共用；**过期认领的含义是容器停了上报，不是端口在用** | `60000` |
+| `ERIX_PORT_SWEEP_EVENT_DEDUPE_MS` | 同 `event_key` 平台事件的冷却窗口（毫秒）：窗口内的重复只在未决行上累加 `occurrence_count`/`last_seen_at`，不新增 `platform_events` 行（PR #1381 S4 的审计增长闸门） | `600000` |
 
 > ⚠ **`ERIX_AGENTD_WATCHDOG_MS` 与 `ERIX_SHELL_MAX_TIMEOUT_MS` 的配置关系（issue #288，必须知道的一条）**
 >
