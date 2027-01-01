@@ -204,7 +204,7 @@ export async function settlePrecheckRunOutcome(clientOrPool, {
     await insertAudit(clientOrPool, {
       actorId: reviewer ?? actorId ?? null,
       action: ACTIONS.USER_RELEASE_PRECHECK_RAN, target: row.id,
-      details: { application_id: row.application_id, release_id: row.id, outcome: 'review_passed', run_id: runId, attempts: Number(row.precheck_attempts) },
+      details: { application_id: row.application_id, release_id: row.id, outcome: 'review_passed', run_id: runId, reviewer_user_id: reviewer, attempts: Number(row.precheck_attempts) },
     });
     log?.log?.(`[releases] 评审 run=${runId} 通过 → release ${row.id} pending_approval`);
     return { settled: true, outcome: 'review_passed', release: row };
@@ -227,7 +227,7 @@ export async function settlePrecheckRunOutcome(clientOrPool, {
   await insertAudit(clientOrPool, {
     actorId: reviewer ?? actorId ?? null,
     action: ACTIONS.USER_RELEASE_PRECHECK_RAN, target: row.id,
-    details: { application_id: row.application_id, release_id: row.id, outcome: 'review_failed', run_id: runId, note: failNote.slice(0, 400), issue_id: issueId },
+    details: { application_id: row.application_id, release_id: row.id, outcome: 'review_failed', run_id: runId, reviewer_user_id: reviewer, note: failNote.slice(0, 400), issue_id: issueId },
   });
   log?.warn?.(`[releases] 评审 run=${runId} 未通过 → release ${row.id} precheck_failed`);
   return { settled: true, outcome: 'review_failed', release: row, issue_id: issueId };
