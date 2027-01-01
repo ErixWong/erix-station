@@ -23,6 +23,8 @@ import { startCoachLoop } from './coach-loop.js';
 // issue #616：意图消费者（dispatcher）与超时回收 loop——评估循环只产意图，执行/收尾在这里接线。
 import { createIntentDispatcher, startPendingSweepLoop } from './macro-dispatcher.js';
 import { startReaperLoop, notifySessionEvents } from './internal.js';
+// #1244 切片 10：确定性看门狗（platform_events 的事件产出方，§3.5/§3.6；非 LLM，只产事件不改业务状态）。
+import { startPlatformWatchdogLoop } from './platform-watchdog.js';
 // issue #1362 切片 3a：外部 Agent 能力的 portal 执行器（消费 `runs.executor='portal'` 的 queued run）。
 import { createPortalRunExecutor, recoverPortalRuns } from './agent-run.js';
 // issue #650：宿主资源采样器。**只在 `serve` 里启动**（`createServer` 不启动它）——否则每一个
@@ -111,10 +113,12 @@ async function serve() {
   // docker 客户端在探针内**懒建**（缺 DOCKER_HOST 只让该探针报 null，不拖垮 serve 启动）。
   // 欠账（显式，详 ops-probes.js 文件头）：per-FDE CPU/内存需 docker stats 端点，它在 socket-proxy
   // 12 条契约白名单外 ⇒ 真机上该两格仍 null；evaluation workspace 精确孤儿判定等 checklist_evaluations。
+  // 切片 10：Gitea 探针**一份实例两处用**（运维视图注入 + 看门狗探测器），复用同一实现不复制逻辑。
+  const giteaProbe = createGiteaProbe({ log: console });
   const server = createServer({
     pool,
     config: effectiveConfig,
-    giteaProbe: createGiteaProbe({ log: console }),
+    giteaProbe,
     dockerInspector: createDockerInspector({ dockerHost: effectiveConfig.dockerHost }),
     opsDiskScanner: createDiskScanner({ userSpaceRoot: effectiveConfig.userSpaceRoot, log: console }),
     opsRoScanner: createRoScanner({ pool, userSpaceRoot: effectiveConfig.userSpaceRoot }),
@@ -169,6 +173,10 @@ async function serve() {
   // `GET /api/admin/system/metrics` 需要一个存在的 `latest()`（它回 `null`，不是 500）。
   // 拍本身不读未注环境的真实环境：`/proc` + `statfs` + docker socket 都是容器里就有的宿主读数（issue #650 实测）。
   const metricsSampler = startMetricsSampler({ pool, config: effectiveConfig, log: console });
+  // #1244 切片 10：确定性看门狗循环（§3.5/§3.6）。形状照 reaper：可中断 sleep、单拍异常只 warn
+  // （绝不把服务带崩）、Gitea 探针复用上面的同一实例。节拍缺省 60s，旋钮 `PLATFORM_WATCHDOG_INTERVAL_MS`。
+  // manager agent 的升级面在循环内部由确定性腿兜住（platform-manager.js；LLM/nudge 归后续切片）。
+  const platformWatchdogLoop = startPlatformWatchdogLoop(pool, effectiveConfig, { giteaProbe, log: console });
   // `GET /api/admin/system/metrics` 的 `latest` 格要读它（口径：`latest` 与 `series` 是**同一个**采样器的
   // 两份读数，不是两份真相）。递送方式照 #616 的 `onMacroIntents` 同一条通道：`ctx.config` 与这里
   // 的 `effectiveConfig` 是**同一个对象引用**，而 `serve` 同步跑完这一行才 `listen` ⇒ 不可能有请求早于它。
@@ -215,6 +223,8 @@ async function serve() {
     // `gracefulShutdown` 对缺 `done` 的循环直接跳过，不会多等）。写失败只 warn 的口径下，
     // 停机时丢掉在途那一拍是可接受的（下一拍 `ON CONFLICT DO NOTHING` 重放，不丢正确性）。
     { name: 'system-metrics', ...metricsSampler },
+    // #1244 切片 10：看门狗循环（有 done：gracefulShutdown 会等在途那一拍收尾）。
+    { name: 'platform-watchdog', ...platformWatchdogLoop },
   ];
   let shuttingDown = false;
   const shutdown = async () => {
