@@ -445,7 +445,14 @@ export function createPortalRunExecutor(opts = {}) {
       `SELECT r.id, r.session_id, cs.user_id, r.tool_snapshot
          FROM runs r
          JOIN chat_sessions cs ON cs.id = r.session_id
+         -- #1362 3c-2（评审 cp-2701020232-tmy58q）：**拾取这一侧自己安全**——已吊销（或令牌行已失踪）
+         -- 的 agent_api 会话不拾取。不能只靠兜底扫：它每拍有 LIMIT（默认 100），超出额度的、以及
+         -- 取消事务与兜底置 cancelling 都失败的 queued run，都会在**同一拍**被拾起来白跑一轮 Worker。
+         -- 类型：chat_sessions.subject_id 是 text、api_tokens.id 是 uuid ⇒ 只把 uuid 侧 cast 成 text
+         --（反向 cast 会被非-uuid 的历史值炸成 22P02）。失踪令牌也算已失效 ⇒ fail-closed 不拾。
+         LEFT JOIN api_tokens t ON cs.subject_type = 'agent_api' AND t.id::text = cs.subject_id
         WHERE r.executor = 'portal' AND r.status = 'queued'
+          AND NOT (cs.subject_type = 'agent_api' AND (t.id IS NULL OR t.revoked_at IS NOT NULL))
         ORDER BY r.queued_at ASC
         LIMIT $1`,
       [capacity * 3],
