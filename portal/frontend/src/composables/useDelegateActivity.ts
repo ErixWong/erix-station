@@ -685,8 +685,9 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
    * 一发请求都不会发 ⇒ `stale_count` 永远不知道 ⇒ 徽标不出、面板开不了（又是一个「入口不可达」）。
    * 也不拿它当轮询：定时器一个不挖，只留一条**待办**；`idleFetchedFor` 只记「真的采纳过响应」的
    * 那个 run（G1），所以单飞冲突 / abort / 隐藏 / 5xx 都不会把机会偷走。
-   * 父刚结束的那一刻也会走到这里 ⇒ 那一发把服务端的新口径（`live_count` 归 0、`stale_count` 归真）
-   * 拉回来，前端才能从「N 个在跑」改成「N 个状态未知」（不拿旧的活态数继续谎报）。
+   * 父刚结束的那一刻也会走到这里 ⇒ 那一发把最新名册拉回来；#270101-01 起父结束而子仍活态时
+   * `live_count` 保持 >0（不再归 0、`stale_count` 恒 0），`shouldPoll` 靠 `hasLive` 把轮询续住，
+   * 直到全终态（`live_count=0`）才停表。
    */
   function pumpIdleFetch(): void {
     const rid = idleFetchPending;

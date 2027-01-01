@@ -412,8 +412,9 @@ async function resolveScope({ pool, sessionId, userId, parentRunId }) {
   await fetchSession(pool, sessionId, userId);
   assertShape(parentRunId, PARENT_RUN_ID_RE, 'runId', 'runId'); // 形状 400（会话 404 之后，不泄存在性）
   const owned = await pool.query(
-    // 取 `status`（而非旧日的 `SELECT 1`）：同一个查询、同一个行数，只是多一列。它是
-    // 响应里 `live_count` 聚合的 `stale` 判据（父 run 终态 ⇒ 名册里写着活态的子全是 stale ⇒ 不算活）。
+    // 取 `status`（而非旧日的 `SELECT 1`）：同一个查询、同一个行数，只是多一列；保留它是为了与
+    // `resolveScopeWithRunStatus` 的返回形状一致（`parentRunStatus`）。#270101-01 起 `live_count` /
+    // `stale_count` / `activity.stale` 都不再读父 run 状态（全后台子下父终态是常态）。
     `SELECT status FROM runs WHERE id = $1 AND session_id = $2`,
     [parentRunId, sessionId],
   );

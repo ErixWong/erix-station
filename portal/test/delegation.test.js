@@ -19,7 +19,6 @@ import {
   summarizeActivity, clearActivityCache, DelegationError,
   PARENT_RUN_ID_RE, CHILD_RUN_ID_RE, DELEGATE_TRANSCRIPT_MAX_BYTES,
 } from '../src/delegation.js';
-import { RESULT_TEXT_LIMIT } from '../src/subagent-roster.js';
 import { projectTranscriptForDisplay } from '../src/display-projection.js';
 import { foldLedgerRecords } from '../src/transcript-fold.js';
 import { SessionError } from '../src/sessions.js';

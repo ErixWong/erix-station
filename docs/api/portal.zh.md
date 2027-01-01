@@ -2315,8 +2315,8 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | 情况 | 结果 |
 |---|---|
 | `runId` 缺席/空串 | `400 validation_failed`，`details.field='runId'` |
-| `runId` 不是 uuid（含 `runId=../../etc`） | `400 validation_failed`，`details.field='runId'`，**零 SQL**（id 形状在任何查询之前检查） |
-| `childRunId` 不是 `sub-<uuid>` | `400 validation_failed`，`details.field='childRunId'`，零 SQL |
+| `runId` 不是 uuid（含 `runId=../../etc`） | `400 validation_failed`，`details.field='runId'`，不发子/账本查询（会话归属查询先跑；id 形状在任何名册或账本查询之前检查） |
+| `childRunId` 不是 `sub-<uuid>` | `400 validation_failed`，`details.field='childRunId'`，不发子/账本查询 |
 | `tail` 非 1..500 的整数（缺省 100） | `400 validation_failed`，`details.field='tail'` |
 | 会话不存在 / 不属本人 / 已归档 | `404 not_found`（`session not found`，与 §4.2 逐字相同） |
 | `runId` 不属于该会话 | `404 not_found`（`delegate not found`，不泄露 run 的存在性） |
@@ -2329,7 +2329,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 > **红线：`state` 是名册词汇（7 值：`queued` / `running` / `completed` / `failed` / `aborted` / `timeout` / `interrupted`），`termination` 才是引擎 reason。**
 > 引擎的 `TERMINATION_TO_STATE` 把未列出的一切判成 `failed`，而 P1 已把本站当正常收尾的 `no_tool` / `continuation_exhausted` 归一成 `end_turn` ⇒ 这类子在名册里是 `completed`。所以 **UI 分级以 `termination` 为准、过 `portal/frontend/src/lib/terminationReasons.ts`（`RUN_TERMINATION_SYSERR_REASONS`），不要只看 `state`**——只看 `state` 会把 `persistence_failed` / `final_guard_unverified` 这些该红的终态染成绿色。本模块只透传不归一（写侧的词汇封闭性是引擎的不变量，读侧拿它当过滤器只会藏掉真子 run）。
 
-另两条已知边界（不是 bug，边界清单见 `docs/design/runner-integration.md` §18.5）：`transcript_rounds` 行无 TTL，会累积（清理是后续期——引擎的 `withLedgerMirror` 文件镜像也仍在写，待后续单撤）；子共用父 cwd ⇒ 写并行会互踩，对外只说「上下文隔离 + 读密集并行」。
+另两条已知边界（不是 bug，边界清单见 `docs/design/runner-integration.md` §18.5）：`transcript_rounds` 行无 TTL，会累积（清理是后续期——引擎的 `withLedgerMirror` 文件镜像也仍在写，待后续单撤）；子共用父 cwd ⇒ 写并行会互踩，对外只说「上下文隔离 + 读密集并行」。 全后台 + DB 口径还有一条代价：若某个子因故永久停在 `running`（reaper / agentd 心跳没收敛），`live_count` 恒 >0 且 `stale_count=0`，前端会持续每 2 s 轮询而没有 ⚪ 兜底——这是去掉旧「父终态⇒stale」闸的必然代价（缓存键里的 `bytes` 是长度不是哈希，原地 UPDATE 若恰好字节数不变仍会命中旧摘要；实际 fold 重写基本都会改长度）。
 
 **`activity=1` 的前端消费口径（issue #593，已实现）**——决定它成本的几条纪律，下面每一格都从它点名的文件里现读 [measured]：
 

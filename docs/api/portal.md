@@ -2322,8 +2322,8 @@ Cost and degradation (every item below has a criterion):
 | Situation | Result |
 |---|---|
 | `runId` absent / empty string | `400 validation_failed`, `details.field='runId'` |
-| `runId` is not a uuid (including `runId=../../etc`) | `400 validation_failed`, `details.field='runId'`, **zero SQL** (the id shape is checked before any query) |
-| `childRunId` is not `sub-<uuid>` | `400 validation_failed`, `details.field='childRunId'`, zero SQL |
+| `runId` is not a uuid (including `runId=../../etc`) | `400 validation_failed`, `details.field='runId'`, no child/ledger queries (the session ownership lookup runs first; the id shape is checked before any roster or ledger query) |
+| `childRunId` is not `sub-<uuid>` | `400 validation_failed`, `details.field='childRunId'`, no child/ledger queries |
 | `tail` is not an integer in 1..500 (default 100) | `400 validation_failed`, `details.field='tail'` |
 | session missing / not owned by the caller / archived | `404 not_found` (`session not found`, verbatim identical to §4.2) |
 | `runId` does not belong to that session | `404 not_found` (`delegate not found`, does not leak the run's existence) |
@@ -2336,7 +2336,7 @@ Cost red line: `hasTranscript` reads no ledger body (one `= ANY(…)` existence 
 > **Red line: `state` is roster vocabulary (7 values: `queued` / `running` / `completed` / `failed` / `aborted` / `timeout` / `interrupted`), and only `termination` is an engine reason.**
 > The engine's `TERMINATION_TO_STATE` rules everything it does not list as `failed`, and P1 has already normalised `no_tool` / `continuation_exhausted` —— which this site treats as a normal wrap-up —— into `end_turn` ⇒ such children read as `completed` in the roster. So **the UI's severity grading takes `termination` as the authority and goes through `portal/frontend/src/lib/terminationReasons.ts` (`RUN_TERMINATION_SYSERR_REASONS`); do not look only at `state`** —— looking only at `state` would tint as green the terminal states that should be red, such as `persistence_failed` / `final_guard_unverified`. This module only passes through and never normalises (closedness of the write-side vocabulary is an engine invariant; using it as a filter on the read side would only hide real child runs).
 
-Two further known boundaries (not bugs, boundary list: `docs/design/runner-integration.md` §18.5): `transcript_rounds` rows have no TTL and accumulate (cleanup belongs to a later phase — the engine's `withLedgerMirror` file mirror also still writes, pending its own follow-up ticket); children share the parent's cwd ⇒ parallel writes trample each other, so externally say only "context isolation + read-heavy parallelism".
+Two further known boundaries (not bugs, boundary list: `docs/design/runner-integration.md` §18.5): `transcript_rounds` rows have no TTL and accumulate (cleanup belongs to a later phase — the engine's `withLedgerMirror` file mirror also still writes, pending its own follow-up ticket); children share the parent's cwd ⇒ parallel writes trample each other, so externally say only "context isolation + read-heavy parallelism". One more consequence of the all-background + DB semantics: if a child somehow stays `running` forever (reaper / agentd heartbeat fails to converge it), `live_count` stays > 0 and `stale_count` is `0`, so the front end keeps polling every 2 s with no ⚪ fallback — the necessary price of dropping the old "parent terminal ⇒ stale" guard (the cache's `bytes` component is a length, not a hash, so an in-place UPDATE that keeps the exact same byte length would still hit the old digest; fold rewrites change length in practice).
 
 **Front-end consumption of `activity=1` (issue #593, implemented)** — the disciplines that decide its cost; every row below was read out of the file it names [measured]:
 
