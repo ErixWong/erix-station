@@ -1091,6 +1091,10 @@ export const en = {
       repo: 'Repository',
       branch: 'Branch {branch}',
       latestRelease: 'Latest approved release',
+      // §4.3 read-only detail's public-docs section: six fixed rows by type (labels reuse appOps.docType.*,
+      // one copy not two); missing types show a dash, read-only (no edit affordance).
+      docsTitle: 'Public documents',
+      docsLoading: 'Loading public documents…',
       readonly: 'Read-only details: the dashboard offers no edit/approval/session actions.',
     },
     releases: {

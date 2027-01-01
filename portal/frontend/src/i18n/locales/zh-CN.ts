@@ -1090,6 +1090,10 @@ export const zhCN = {
       repo: '代码仓库',
       branch: '分支 {branch}',
       latestRelease: '最新已批准发布',
+      // §4.3 只读详情的公开文档区：六类按类固定成行（类名走 appOps.docType.*，不各写一份）；
+      // 缺类显示 —，只读（没有编辑入口）。
+      docsTitle: '公开文档',
+      docsLoading: '正在读取公开文档…',
       readonly: '只读详情：总览不提供编辑/审批/进入会话的动作。',
     },
     releases: {
