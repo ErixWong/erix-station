@@ -130,6 +130,8 @@ test('buildContainerConfig：不 publish 端口 / bind mount 只允许本 FDE / 
     '/srv/erix/users/alice/cache:/home/erix/cache',
     '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
     '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
+    // #1244 切片 6：主管只读副本的稳定 ro 挂载（宿主平台所有，容器内 /run/erix/projects_ro 只读）。
+    '/srv/erix/users/alice/projects_ro:/run/erix/projects_ro:ro',
     // #1253：第三条平台固定 ro 挂载——宿主 CA 库（全局绝对源，不在用户空间下）。
     '/etc/ssl/certs:/run/station/ca:ro',
   ]);
@@ -1433,6 +1435,11 @@ test('#399 ensureUserSpaceMountDirs 建出 platform/git（portal 属主 0755，�
     const skillsDir = path.join(root, 'bob', 'platform', 'skills');
     assert.ok(fs.statSync(skillsDir).isDirectory(), 'platform/skills 必须创建');
     assert.equal(fs.statSync(skillsDir).mode & 0o777, 0o755, 'platform/skills 宿主侧 0755（容器内 worker 穿越+读）');
+    // #1244 切片 6：projects_ro 也要建出（主管只读副本的宿主目录，同 git/skills：平台属主 0755，
+    // 容器内经 :ro bind 穿越+读；宿主侧只有平台（projects-ro.js）写）。
+    const roDir = path.join(root, 'bob', 'projects_ro');
+    assert.ok(fs.statSync(roDir).isDirectory(), 'projects_ro 必须创建');
+    assert.equal(fs.statSync(roDir).mode & 0o777, 0o755, 'projects_ro 宿主侧 0755（ro bind 不改权限，只拦写）');
     // 重跑幂等
     ensureUserSpaceMountDirs({ userSpaceRoot: root, fdeName: 'bob', uid: SELF_UID, gid: SELF_GID, log: { warn() {} } });
   } finally {

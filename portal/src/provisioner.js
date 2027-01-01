@@ -467,6 +467,12 @@ export function ensureUserSpaceMountDirs({ userSpaceRoot, fdeName, uid, gid, log
   // /run/erix/skills）。属主同 git：跟 portal 进程（root），不给 FDE uid——容器内 worker(1002) 只需穿越+读
   // （ro bind 不改权限，只拦写），宿主侧也不该让 FDE 可写（用户不能再自己放技能，#946 裁决）。
   ensureDirSafe(root, path.join(fdeRoot, 'platform', 'skills'), { mode: 0o755, uid: null, gid: null, log });
+  // #1244 切片 6：主管只读副本的宿主目录（ro bind 进容器 /run/erix/projects_ro）。属主同 git/skills：
+  // 跟 portal 进程（root），不给 FDE uid —— 宿主侧只有平台（projects-ro.js）写，容器内经 :ro bind
+  // 穿越+读（0755）。⚠ 迁移面：这条挂载只在**新建/recreate** 时下发（ensureFdeContainer 的复用分支
+  // 不比较 mounts），存量 FDE 上线本条后需一次性销毁重建才能看到挂载（判据/步骤见
+  // `shared/jail-mounts.js` 的 PROJECTS_RO_DEST 注记）；重建之外的授权/内容变化全部是宿主侧文件操作。
+  ensureDirSafe(root, path.join(fdeRoot, 'projects_ro'), { mode: 0o755, uid: null, gid: null, log });
   return fdeRoot;
 }
 

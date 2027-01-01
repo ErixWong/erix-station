@@ -30,6 +30,18 @@ export const HOST_CA_SOURCE = '/etc/ssl/certs';
 export const HOST_CA_DEST = '/run/station/ca';
 
 /**
+ * issue #1244（application-shelf 切片 6）：主管只读副本的容器内固定挂载根 `/run/erix/projects_ro`。
+ * 宿主源 = `<userSpaceRoot>/<fde>/projects_ro`（每 FDE 一条稳定 ro bind，像 git/skills 一样在容器
+ * 创建时建好；内容全由平台在宿主侧拷贝/移除 ⇒ 授权变化**不再需要重建容器**）。
+ *
+ * ⚠ **既有容器需要一次性升级**（本单不做真机重建，记在这里当迁移指南注释）：`projects_ro` 这条
+ * bind 只在新建/recreate 时下发（`ensureFdeContainer` 的复用分支不比较 mounts）。上线本条后，存量
+ * FDE 容器要各做一次「销毁重建」（容器是 cattle，DB+卷可恢复，不变式 3），否则容器内看不到
+ * `/run/erix/projects_ro`（表现：主管只读 run 的 cwd 不存在，runner 响亮失败，不是静默错跑）。
+ */
+export const PROJECTS_RO_DEST = '/run/erix/projects_ro';
+
+/**
  * 挂载点清单。
  * - `hostSuffix`：相对 `<userSpaceRoot>/<fde>/` 的宿主子目录（jail 校验用它判「在不在 jail 内」）。
  * - `containerFromHome`：相对容器内家目录 `/home/<homeUser>` 的目标路径（`''` = 家目录本身）；
@@ -47,6 +59,11 @@ export const JAIL_MOUNTS = Object.freeze([
   // 语义与 git 一样独立于用户空间：portal 独占写、ro bind 进容器；worker 把 loader 的 skillsDir
   // 指到这里（关掉 ~/.erix/skills 与项目 .erix/skills 两条用户可写通道）。
   { key: 'skills', hostSuffix: 'platform/skills', containerFixed: '/run/erix/skills', runCwdAllowed: false, readOnly: true },
+  // #1244 切片 6：主管只读副本的稳定挂载。宿主 `<fde>/projects_ro` **平台所有**（provisioner 建目录
+  // 0755、不给 FDE uid），容器内 `:ro` 看得到写不进；内容由 portal 侧 `projects-ro.js` 原子发布。
+  // runCwdAllowed=false：run 的 cwd 走**容器内**字面路径（`validateRunCwd` 另有专支），宿主侧这个
+  // 目录不许当 run cwd（它不在 jail 可写面里）。
+  { key: 'projects_ro', hostSuffix: 'projects_ro', containerFixed: PROJECTS_RO_DEST, runCwdAllowed: false, readOnly: true },
   // #1253：宿主证书库只读挂载进容器（容器内命令信任企业根 CA）。宿主源是**全局绝对路径**（不在用户空间下），
   // 故走 `hostAbsolute` 而非 `hostSuffix`；挂目录不挂文件，容器目标 `/run/station/ca`（不覆盖镜像自带 /etc/ssl/certs）。
   { key: 'ca', hostAbsolute: HOST_CA_SOURCE, containerFixed: HOST_CA_DEST, runCwdAllowed: false, readOnly: true },
