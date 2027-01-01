@@ -216,26 +216,33 @@ CREATE INDEX IF NOT EXISTS application_issues_open_idx
 -- ── ⑦ application_port_claims：按应用注册/预留端口（§3.4/§10.1）─────────────────────
 -- 「注册即预留」：pending+active 都占坑（部分唯一索引），revoked/rejected 历史保留且端口可复用。
 -- ≤10 active/FDE 自动放行、超额入 pending 待 admin 批（配额判定在事务 + per-FDE 锁里做，写侧）。
--- `port` 不再叠范围 CHECK：复合 FK 已钉 port == 所引用 allocations 行的 port，
--- 号段（22000–29999 活行 / 历史保留）由 0019 的 allocations 状态分段 CHECK 单点承载。
+-- `port` 不再叠范围 CHECK：复合 FK 已钉 port == 所引用 allocations 行的 port。
+-- ⚠ 号段（活行 22000–29999）由 0019 在 allocations 的状态分段 CHECK 承载，但复合 FK 不校验 allocation 的
+-- state：claim 指向一条 state='released' 的历史 allocation 时 DB 不拦号段 ⇒ 号段白名单由写侧
+-- `isPreviewPortInPool()` 兜底（现状如此）。
 CREATE UNIQUE INDEX IF NOT EXISTS port_allocations_id_fde_port_uq
   ON port_allocations (id, fde_id, port);         -- 复合 FK 的靶（id 已唯一；§10.1 明示形状）
 CREATE TABLE IF NOT EXISTS application_port_claims (
   id                  varchar(32) PRIMARY KEY CHECK (id ~ '^apc_[23456789abcdefghjkmnpqrstuvwxyz]{16}$'),
   fde_id              uuid NOT NULL REFERENCES users (id),
   application_id      varchar(32) NOT NULL REFERENCES applications (id),
-  port_allocation_id  uuid NOT NULL REFERENCES port_allocations (id),
+  -- ⚠ 可空：pending 的 claim 还没拿 allocation（未批准不生成路由/URL，批准时才落），只有 active 必有
+  --（见下面 CHECK）。MATCH SIMPLE 语义：任一列 NULL 时复合 FK 不校验 ⇒ pending/rejected/revoked 行
+  -- 不参与 §10.1 跨表一致性的那条 FK，这是有意的口径。
+  port_allocation_id  uuid REFERENCES port_allocations (id),
   port                integer NOT NULL,
   launch_command      text NOT NULL,                   -- 期望启动命令（扫描器比对 cmdline 的依据，§10.2）
   status              text NOT NULL CHECK (status IN ('pending', 'active', 'rejected', 'revoked')),
-  -- 审计痕迹（§3.4）：申请人 + 时间戳必填（应用侧写）；裁决人/裁决备注与撤销时刻可空
+  -- 审计痕迹（§3.4）：申请人 + 时间戳必填（应用侧写，调用方必须传 actor）；裁决人/裁决备注可空
   requested_by        uuid NOT NULL REFERENCES users (id),  -- 发起 claim 的属主（切片 8 claimPort 写入）
   created_at          timestamptz NOT NULL,
   updated_at          timestamptz NOT NULL,
   decided_by          uuid REFERENCES users (id),      -- 超额 pending → active/rejected 的 admin 动作
   decided_at          timestamptz,
   decision_note       text,                            -- 批准/驳回/撤销的原因（切片 8 写）
-  revoked_at          timestamptz,
+  -- active 必有 allocation（pending 期尚无）——这条形状 CHECK 是「active 必已预留」的 DB 闸
+  CONSTRAINT application_port_claims_active_alloc_ck
+    CHECK (port_allocation_id IS NOT NULL OR status <> 'active'),
   -- §10.1 跨表一致性的两条复合 FK（claim ↔ allocation 同 (fde,port)；claim 的 fde == 应用属主）
   CONSTRAINT application_port_claims_alloc_fde_port_fkey
     FOREIGN KEY (port_allocation_id, fde_id, port)

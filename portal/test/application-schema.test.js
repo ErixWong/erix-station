@@ -110,7 +110,8 @@ test('0081 八张 ordered-ID 新表齐全，关键列（属主/枚举值域/乐�
 
   // application_port_claims：注册即预留（§3.4 / §10.1）
   const claims = tableBlock('application_port_claims');
-  assert.match(claims, /port_allocation_id\s+uuid NOT NULL REFERENCES port_allocations \(id\)/, '指向 allocations 行（uuid）');
+  assert.match(claims, /port_allocation_id\s+uuid REFERENCES port_allocations \(id\)/, '指向 allocations 行（uuid）；可空——pending 期尚无 allocation');
+  assert.match(claims, /CHECK \(port_allocation_id IS NOT NULL OR status <> 'active'\)/, 'active 必有 allocation（pending 期可空）');
   assert.match(claims, /port\s+integer NOT NULL/, 'port integer NOT NULL');
   assert.doesNotMatch(claims, /port\s+integer NOT NULL CHECK|CHECK \(port IN|port BETWEEN/,
     'port 不再叠范围 CHECK（号段由 0019 的 allocations 分段 CHECK 单点承载）');
@@ -233,7 +234,7 @@ test('0081 users 两列 + port_observations 两列 + last_accessed_at + 摘全�
     'users.supervisor_id', 'users.account_type', 'port_observations.listen_addr', 'port_observations.is_loopback',
     'port_allocations.last_accessed_at', 'application_port_claims_alloc_fde_port_fkey',
     'application_port_claims_app_owner_fkey']) {
-    assert.ok(SQL.includes(`'${probe}'`) || SQL.includes(probe), `守卫必须点名 ${probe}`);
+    assert.ok(EXE.includes(`'${probe}'`), `守卫必须在语句区（非注释）点名 ${probe}`);
   }
   assert.match(SQL, /RAISE EXCEPTION/, '守卫缺件必须 RAISE EXCEPTION 中止');
   assert.match(SQL, /RAISE NOTICE/, '末尾有重放证据块（纯读）');
