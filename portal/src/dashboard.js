@@ -36,6 +36,11 @@ export class DashboardError extends Error {
 export const DASHBOARD_KINDS = Object.freeze(['idea', 'project']);
 export const DASHBOARD_SORTS = Object.freeze(['updated_at', 'name']);
 
+/** 标准 UUID 字符形状（与 `http.js` 的 `UUID_RE` 同口径：小写带连字符；入参先小写化再判）。
+ *  `owner` 过滤参数比较的是 `applications.owner_user_id`（uuid 列）：畸形串直接交给 PG 会 22P02（500），
+ *  而这是客户端输入 ⇒ 先判形状（PR #1386 评审；与请求体 id 数组的既有口径同条）。 */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 /** 「最近已批准发布」列表的缺省条数上限（列表是摘要不是账本，翻页归后续切片再说）。 */
 export const RECENT_RELEASES_LIMIT = 10;
 
@@ -104,7 +109,19 @@ export async function getDashboard({
 } = {}) {
   assertFilters({ kind, sort });
   const keyword = typeof q === 'string' && q.trim() !== '' ? q.trim() : null;
-  const ownerFilter = typeof owner === 'string' && owner.trim() !== '' ? owner.trim() : null;
+  // `owner` 过滤参数是**用户 UUID（`owner_user_id`），不是 login**（§4.3 的属主过滤按用户 id 比较；
+  // PR #1386 评审：`?owner=alice` 过去会把非 UUID 串直送 uuid 列 ⇒ PG 22P02 ⇒ 500）。
+  // 小写归一后过 `UUID_RE` 形状；不合 ⇒ 400 `details.field=owner`（报错前零 pool 调用）。
+  let ownerFilter = typeof owner === 'string' && owner.trim() !== '' ? owner.trim() : null;
+  if (ownerFilter !== null) {
+    ownerFilter = ownerFilter.toLowerCase();
+    if (!UUID_RE.test(ownerFilter)) {
+      throw new DashboardError('validation_failed', 'owner 必须是用户 UUID（owner_user_id，不是 login）', {
+        details: { field: 'owner' },
+        en: 'owner must be a user uuid (owner_user_id), not a login',
+      });
+    }
+  }
 
   // ── 过滤集（卡片查询与 total 共用同一条 WHERE 与同一组参数）──
   const where = [PUBLIC_WHERE];
@@ -147,7 +164,7 @@ export async function getDashboard({
          LEFT JOIN LATERAL (
            SELECT release_no FROM application_releases r
             WHERE r.application_id = a.id AND r.status = 'approved'
-            ORDER BY r.release_no DESC LIMIT 1
+            ORDER BY r.release_no DESC NULLS LAST LIMIT 1
          ) latest ON TRUE
         WHERE ${whereSql}
         ORDER BY ${orderSql}

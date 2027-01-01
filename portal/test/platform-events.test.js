@@ -65,6 +65,13 @@ function makeEventStore(initial = []) {
       const id = params[0];
       const row = store.find((r) => r.id === id);
       if (!row) return { rows: [], rowCount: 0 };
+      // 守卫谓词 `AND status = ANY($n)` 照 SQL 执行：行现状态不在允许集 ⇒ 不写、rowCount 0
+      //（PR #1386 评审：并发落空的真相必须能在假库里表示，否则 rowCount 闸在单测里永远绿）。
+      const guard = /WHERE id = \$1 AND status = ANY\(\$(\d+)\)/.exec(flat);
+      if (guard) {
+        const allowed = params[Number(guard[1]) - 1];
+        if (Array.isArray(allowed) && !allowed.includes(row.status)) return { rows: [], rowCount: 0 };
+      }
       for (const m of flat.matchAll(/(\w+) = \$(\d+)/g)) {
         const col = m[1];
         if (col === 'status' || col === 'updated_at' || col === 'acknowledged_by' || col === 'acknowledged_at'
@@ -273,7 +280,7 @@ test('listEvents：status 过滤 + §1.3 页码式分页形状', async () => {
     await recordEvent({ pool, now: () => new Date(T0.getTime() + i * 1000), eventKey: `k${i}`, type: 'no_submission', severity: 'warning', title: `t${i}`, source: 'watchdog' });
   }
   await acknowledgeEvent({ pool, eventId: pool.store[2].id, actorId: ADMIN, actorIsAdmin: true });
-  const res = await listEvents({ pool, actorId: ADMIN, status: 'open', page: '1', page_size: '2' });
+  const res = await listEvents({ pool, actorId: ADMIN, actorIsAdmin: true, status: 'open', page: '1', page_size: '2' });
   assert.equal(res.pagination.page, 1);
   assert.equal(res.pagination.page_size, 2);
   assert.equal(res.pagination.total, 2); // 第 3 条已 acknowledged
@@ -289,14 +296,14 @@ test('listEvents：status 过滤 + §1.3 页码式分页形状', async () => {
 
 test('listEvents：非法过滤值 ⇒ 400 details.field（不静默忽略）；page_size 默认 10 / 上限 100', async () => {
   const pool = makeEventStore();
-  await assert.rejects(listEvents({ pool, status: 'pending' }),
+  await assert.rejects(listEvents({ pool, actorIsAdmin: true, status: 'pending' }),
     (err) => err.code === 'validation_failed' && err.details.field === 'status');
-  await assert.rejects(listEvents({ pool, severity: 'fatal' }),
+  await assert.rejects(listEvents({ pool, actorIsAdmin: true, severity: 'fatal' }),
     (err) => err.code === 'validation_failed' && err.details.field === 'severity');
-  await assert.rejects(listEvents({ pool, source: 'cron' }),
+  await assert.rejects(listEvents({ pool, actorIsAdmin: true, source: 'cron' }),
     (err) => err.code === 'validation_failed' && err.details.field === 'source');
   assert.equal(pool.calls.length, 0);
-  const res = await listEvents({ pool, page: '3', page_size: '999' });
+  const res = await listEvents({ pool, actorIsAdmin: true, page: '3', page_size: '999' });
   assert.equal(res.pagination.page, 3);
   assert.equal(res.pagination.page_size, 100);
   assert.equal(res.pagination.total_pages, 0);
@@ -310,6 +317,37 @@ test('listEvents：读反记账失败被吞（台账不是事务参与者）', a
     if (String(sql).includes('INSERT INTO audit_log')) throw new Error('audit down');
     return orig(sql, params);
   };
-  const res = await listEvents({ pool, actorId: ADMIN });
+  const res = await listEvents({ pool, actorId: ADMIN, actorIsAdmin: true });
   assert.equal(res.pagination.total, 0);
+});
+
+test('listEvents 模块级 admin 闸（PR #1386 评审：口径不许只长在 http 外层）：非 admin ⇒ 403，报错前零 pool 调用', async () => {
+  const pool = makeEventStore();
+  await assert.rejects(listEvents({ pool, actorId: ADMIN, actorIsAdmin: false }),
+    (err) => err.code === 'insufficient_role' && err.httpStatus === 403);
+  await assert.rejects(listEvents({ pool }), // 缺省 actorIsAdmin=false ⇒ 同样拒（漏传不会默默放行）
+    (err) => err.code === 'insufficient_role' && err.httpStatus === 403);
+  assert.equal(pool.calls.length, 0);
+});
+
+test('处置并发落空：前置读后行被并发终态化 ⇒ UPDATE rowCount 0 ⇒ 409，审计不记（事务内拦，不留假账）', async () => {
+  const pool = makeEventStore();
+  await recordEvent({ pool, now: () => T0, ...baseInput() });
+  const id = pool.store[0].id;
+  const origConnect = pool.connect.bind(pool);
+  pool.connect = async () => {
+    const client = await origConnect();
+    const q = client.query;
+    client.query = async (sql, params) => {
+      // 模拟竞态窗口：前置 SELECT 已过、UPDATE 抵达前，另一个 admin 已把该行 resolve。
+      if (/UPDATE platform_events SET/.test(String(sql).replace(/\s+/g, ' '))) pool.store[0].status = 'resolved';
+      return q(sql, params);
+    };
+    return client;
+  };
+  await assert.rejects(acknowledgeEvent({ pool, eventId: id, actorId: ADMIN, actorIsAdmin: true, now: () => T1 }),
+    (err) => err.code === 'invalid_status' && err.httpStatus === 409 && err.details.expected_statuses.includes('open'));
+  // 「处置落空但审计照记」被拦：审计一条不记，且 UPDATE 腿带了守卫谓词（状态守卫逐字钉）。
+  assert.equal(pool.audits.length, 0);
+  assert.ok(pool.calls.some((c) => /UPDATE platform_events SET.*WHERE id = \$1 AND status = ANY\(\$\d+\)/.test(c.sql)));
 });

@@ -111,13 +111,18 @@ export async function opsHealth({
     ),
   ]);
 
-  // 平台库大小：查询本身既是「DB 可用」的探活，也是尺寸事实。失败 ⇒ status down（如实报，不猜 up）。
+  // 平台库大小：这一条腿**只是尺寸读数**，不是全库探活。语义边界（PR #1386 评审 nit）：
+  // 连接级全库故障会先被上面的 `Promise.all` 接住 reject ⇒ 整页 500，根本走不到这里；
+  // `'down'` 只会在「其余查询都成功、唯独 `pg_database_size` 自身失败」（如函数权限被撤、
+  // 语句级报错）时点亮——失败如实报（不猜 up），但别把它读成「数据库挂了」。
   let db = { status: 'up', size_bytes: null };
   try {
     const sizeRes = await pool.query(`SELECT pg_database_size(current_database()) AS size_bytes`);
-    db = { status: 'up', size_bytes: Number(sizeRes.rows?.[0]?.size_bytes ?? null) };
+    const rawSize = sizeRes.rows?.[0]?.size_bytes;
+    // 缺数据 ⇒ null：`Number(null)` 是 0（bigint 有值时以字符串回来，才需要换算）——「0 字节库」是编值。
+    db = { status: 'up', size_bytes: rawSize == null ? null : Number(rawSize) };
   } catch (err) {
-    log.warn?.(`[ops-view] DB 探活失败: ${String(err?.message ?? err)}`);
+    log.warn?.(`[ops-view] pg_database_size 探活失败（连接本身可用，见上注语义）: ${String(err?.message ?? err)}`);
     db = { status: 'down', size_bytes: null };
   }
 
@@ -304,12 +309,15 @@ export async function opsFdes({
     });
   }
 
+  // 平台库总大小：失败（上面 .catch 成空 rows）与缺值都是 null——`Number(null)` 是 0，
+  // 「0 字节平台库」是编出来的读数（PR #1386 评审：与 health 腿同口径，缺数据 null 不编值）。
+  const rawDbSize = dbSizeRes.rows?.[0]?.size_bytes;
   await recordReadAudit({
     pool, actorId, action: ACTIONS.ADMIN_FDE_RESOURCES_VIEWED, target: 'ops:fdes',
     details: { fde_count: items.length },
   }, log);
   return {
-    platform_db_size_bytes: Number(dbSizeRes.rows?.[0]?.size_bytes ?? null),
+    platform_db_size_bytes: rawDbSize == null ? null : Number(rawDbSize),
     items,
     pagination: paginationOf({
       page: safePage,

@@ -269,10 +269,20 @@ async function disposition({
     sets.push(`resolution_note = $${params.length}`);
   }
   await withTx(pool, async (client) => {
-    await client.query(
+    const upd = await client.query(
       `UPDATE platform_events SET ${sets.join(', ')} WHERE id = $1 AND status = ANY($${params.length + 1})`,
       [...params, from],
     );
+    // 并发闸（PR #1386 评审）：前置读与 UPDATE 之间行被并发处置/终态化 ⇒ 守卫谓词接住（rowCount 0）。
+    // 必须在**事务内**响亮 409：审计就在下一句，不拦则「处置落空但审计照记」（假台账）；
+    // 抛错后 withTx 回滚，UPDATE 与审计一起消失。
+    if ((upd?.rowCount ?? 0) === 0) {
+      throw new PlatformEventError('invalid_status', '事件状态已被并发修改，本次处置未生效', {
+        httpStatus: 409,
+        details: { event_id: row.id, expected_statuses: from },
+        en: 'the event status changed concurrently; the disposition did not apply',
+      });
+    }
     await auditOrThrow(client, actorId, {
       action,
       target: row.id,
@@ -323,10 +333,13 @@ export async function decideEvent({ action, ...rest } = {}) {
  * 排序 `last_seen_at DESC, id DESC`（收件箱按「最近出现」优先；id 兜底成全序，翻页稳定）。
  * 读反记账：事件行是平台自身的运维账（非某个他人的私域），动作登记为 `readAudit: not_required`，
  * 但照 `admin.preview_ports_usage_listed` 的先例在 GET 处理内主动记一行（吞错腿）。
+ * admin 闸（PR #1386 评审）：与处置腿同口径——权限不许只长在外层（本模块可被非 HTTP 调用方复用），
+ * 故读腿同样 `assertAdmin`；http 侧传 `actorIsAdmin: true`（入口 requireAdmin 已判，不重复查库）。
  */
 export async function listEvents({
-  pool, actorId = null, status, severity, source, page, page_size, log = console,
+  pool, actorId = null, actorIsAdmin = false, status, severity, source, page, page_size, log = console,
 } = {}) {
+  assertAdmin(actorIsAdmin);
   const where = [];
   const params = [];
   const push = (clause, value) => { params.push(value); where.push(clause.replace('?', `$${params.length}`)); };

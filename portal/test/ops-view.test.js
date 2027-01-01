@@ -108,9 +108,9 @@ test('opsHealth：注入 docker 巡检器才给 unhealthy；巡检器给不出�
   assert.equal(res2.containers.unhealthy, null);
 });
 
-test('opsHealth：DB 探活失败 ⇒ status down + size null（失败如实报，不猜 up）', async () => {
+test('opsHealth：pg_database_size 自身失败 ⇒ status down + size null（不猜 up）；连接级全库故障先被 Promise.all 接住成整页 500，不落在这一腿（PR #1386 评审语义注记）', async () => {
   const pool = healthPool({
-    'pg_database_size(current_database())': () => { throw new Error('connection terminated'); },
+    'pg_database_size(current_database())': () => { throw new Error('permission denied for function pg_database_size'); },
   });
   const res = await opsHealth({ pool, actorId: ADMIN, now: () => NOW });
   assert.deepEqual(res.db, { status: 'down', size_bytes: null });
@@ -137,6 +137,12 @@ function fdesPool(over = {}) {
     ...over,
   });
 }
+
+test('opsFdes：pg_database_size 抛错 ⇒ platform_db_size_bytes 是 null 不是 0（PR #1386 评审：Number(null)=0 就是编值）', async () => {
+  const pool = fdesPool({ 'pg_database_size(current_database())': () => { throw new Error('connection terminated'); } });
+  const res = await opsFdes({ pool, actorId: ADMIN });
+  assert.equal(res.platform_db_size_bytes, null);
+});
 
 test('opsFdes：无扫描器时磁盘/CPU/内存/仓库大小全 null（不编值）；claim 计数与仓库链接如实投影；分页形状', async () => {
   const pool = fdesPool();
@@ -240,6 +246,91 @@ test('opsWarnings：探针不可达 ⇒ fail-closed 横幅点亮；可达 ⇒ �
   });
   assert.deepEqual(scanned.projects_ro.stale_copies, ['app_2abcdefg3hjkmnpq']);
   assert.equal(scanned.projects_ro.scanned, true);
+});
+
+// ── 四注入点接线（PR #1386 评审：createServer 不收、cli.js 不传 ⇒ 真机恒 null）─────────
+// 判据两层：① `createServer` 收四个键并原样上 ctx（路由逐字读这四个键）；
+// ② admin 真请求三条 ops 路由 ⇒ 注入件**真被叫到**且读数进响应（端到端透传，不是只挂在 ctx 上）。
+test('createServer 收 giteaProbe/dockerInspector/opsDiskScanner/opsRoScanner 四键并透传到 ops 路由（admin 真请求 ⇒ 探针/扫描器被调用）', async () => {
+  const { createServer } = await import('../src/http.js');
+  const { cookieSettings } = await import('../src/config.js');
+  const { FakePool } = await import('./fake-pool.js');
+  const auth = await import('../src/auth.js');
+  const fsp = await import('node:fs/promises');
+  const os = await import('node:os');
+  const staticDir = await fsp.mkdtemp(`${os.tmpdir()}/station-ops-inject-`);
+  const ADMIN_UID = 'b0000000-0000-4000-8000-00000000000b';
+  const TOKEN = 'tok-ops-inject';
+  class OpsPool extends FakePool {
+    constructor() {
+      super({ users: [{ id: ADMIN_UID, login: 'root', display_name: 'Root', role: 'admin', auth_source: 'local', status: 'active' }] });
+      this.sessions.push({
+        id: 'ls-ops', user_id: ADMIN_UID, token_hash: auth.hashToken(TOKEN),
+        created_at: new Date(), expires_at: new Date(Date.now() + 86_400_000), last_seen_at: new Date(), revoked_at: null,
+      });
+    }
+
+    async query(sql, params = []) {
+      const s = String(sql).replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM users u LEFT JOIN containers c')) {
+        return { rows: [{ id: ADMIN_UID, fde_name: 'alice', login: 'root', display_name: 'Root', account_type: 'human', status: 'active', container_status: 'running', last_heartbeat: null }], rowCount: 1 };
+      }
+      if (s.includes('count(*)::int AS total FROM users WHERE fde_name IS NOT NULL')) {
+        return { rows: [{ total: 1 }], rowCount: 1 };
+      }
+      return super.query(sql, params);
+    }
+  }
+  const pool = new OpsPool();
+  const calls = { gitea: [], docker: [], disk: [], ro: 0 };
+  const giteaProbe = async (args) => { calls.gitea.push(args); return { reachable: true, checked_at: NOW }; };
+  const dockerInspector = async (args) => {
+    calls.docker.push(args);
+    return args && args.fdeName ? { health: 'healthy' } : { unhealthy: 7 };
+  };
+  const opsDiskScanner = async (args) => { calls.disk.push(args); return { projects_bytes: 42 }; };
+  const opsRoScanner = async () => { calls.ro += 1; return { stale_copies: ['stale-1'], orphan_review_workspaces: [] }; };
+  const config = {
+    cookie: cookieSettings('dev-http', 604800),
+    sessionTtlSeconds: 604800, sessionRenewIntervalSeconds: 3600, pendingTokenTtlSeconds: 120,
+    totp: { issuer: 'FDE Station', digits: 6, period: 30, window: 1 },
+    loginRateLimit: { maxFailures: 5, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 5, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, perTokenMaxFailures: 5, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    userSpaceRoot: '/users-root', staticDir,
+  };
+  const server = createServer({ pool, config, giteaProbe, dockerInspector, opsDiskScanner, opsRoScanner, log: { warn() {}, info() {}, error() {}, debug() {} } });
+  // ① 四个键原样上 ctx（ops 路由逐字读这四个键）。
+  assert.equal(server.ctx.giteaProbe, giteaProbe);
+  assert.equal(server.ctx.dockerInspector, dockerInspector);
+  assert.equal(server.ctx.opsDiskScanner, opsDiskScanner);
+  assert.equal(server.ctx.opsRoScanner, opsRoScanner);
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const cookie = `${config.cookie.name}=${TOKEN}`;
+    // ②-1 health：giteaProbe/dockerInspector 被真叫到，读数进响应（不是缺数据的 null）。
+    const health = await (await fetch(`${base}/api/admin/ops/health`, { headers: { cookie } })).json();
+    assert.equal(health.gitea.reachable, true, `探针未被透传：${JSON.stringify(health.gitea)}`);
+    assert.equal(health.containers.unhealthy, 7);
+    assert.deepEqual(calls.gitea, [{ hosts: [] }]); // 入参形状照 ops-view 口径（{hosts}，假池无 gitea host 行）
+    assert.deepEqual(calls.docker, [{}]);
+    // ②-2 fdes：diskScanner 逐 FDE 被叫；dockerInspector 同一支以 {fdeName} 分流（containerInspector 腿）。
+    const fdes = await (await fetch(`${base}/api/admin/ops/fdes`, { headers: { cookie } })).json();
+    assert.deepEqual(calls.disk, [{ fdeName: 'alice' }]);
+    assert.deepEqual(calls.docker.at(-1), { fdeName: 'alice' });
+    assert.equal(fdes.items[0].disk.projects_bytes, 42);
+    assert.equal(fdes.items[0].container.health, 'healthy');
+    // ②-3 warnings：roScanner 被真叫到。
+    const warnings = await (await fetch(`${base}/api/admin/ops/warnings`, { headers: { cookie } })).json();
+    assert.equal(calls.ro, 1);
+    assert.deepEqual(warnings.projects_ro.stale_copies, ['stale-1']);
+    assert.equal(warnings.projects_ro.scanned, true);
+  } finally {
+    await new Promise((res) => server.close(res));
+    await fsp.rm(staticDir, { recursive: true, force: true });
+  }
 });
 
 // ── HTTP 腿冒烟（真起 server，无 cookie）────────────────────────────────────

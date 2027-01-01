@@ -49,7 +49,7 @@ function defaultPool(over = {}) {
     "FILTER (WHERE a.kind = 'idea')": () => ({ rows: [{ total: 5, idea_count: 2, project_count: 3 }], rowCount: 1 }),
     'released_project_count': () => ({ rows: [{ released_project_count: 2 }], rowCount: 1 }),
     'LEFT JOIN LATERAL': () => ({ rows: [IDEA_CARD, PROJECT_CARD], rowCount: 2 }),
-    'NULLS LAST': () => ({ rows: [RECENT_ROW], rowCount: 1 }),
+    'decided_at DESC NULLS LAST': () => ({ rows: [RECENT_ROW], rowCount: 1 }),
     ...over,
   });
 }
@@ -103,7 +103,7 @@ test('无排名（§4.3 红线）：响应与 SQL 里都不存在 rank/leaderboa
 test('最近已批准发布：只查 status=approved（pending/rejected 不进）；应用名 + release_no + 批准时刻 + 短 SHA（7 位）', async () => {
   const pool = defaultPool();
   const res = await getDashboard({ pool });
-  const recentSql = pool.calls.find((c) => c.sql.includes('NULLS LAST')).sql;
+  const recentSql = pool.calls.find((c) => c.sql.includes('decided_at DESC NULLS LAST')).sql;
   assert.match(recentSql, /ar\.status = 'approved'/);
   assert.equal(res.recent_releases.length, 1);
   assert.deepEqual(res.recent_releases[0], {
@@ -143,6 +143,24 @@ test('排序：缺省 updated_at DESC（id 兜底全序）；sort=name ⇒ displ
     /ORDER BY a\.display_name COLLATE "C" ASC, a\.id ASC/);
   await assert.rejects(getDashboard({ pool, sort: 'visits' }),
     (err) => err.code === 'validation_failed' && err.details.field === 'sort');
+});
+
+test('最新已批准 release_no 的 LATERAL：PG DESC 缺省 NULLS FIRST ⇒ 显式 NULLS LAST（与最近发布同口径，PR #1386 评审 nit）', async () => {
+  const pool = defaultPool();
+  await getDashboard({ pool });
+  const cardSql = pool.calls.find((c) => c.sql.includes('LEFT JOIN LATERAL')).sql;
+  assert.match(cardSql, /ORDER BY r\.release_no DESC NULLS LAST LIMIT 1/);
+});
+
+test('owner 过滤参数 = 用户 UUID（owner_user_id，不是 login）：`alice` ⇒ 400 details.field=owner 且零 pool 调用；大写 UUID 归一小写后下库', async () => {
+  const pool = defaultPool();
+  await assert.rejects(getDashboard({ pool, owner: 'alice' }),
+    (err) => err instanceof DashboardError && err.code === 'validation_failed' && err.httpStatus === 400 && err.details.field === 'owner');
+  assert.equal(pool.calls.length, 0); // 报错前零库访问（畸形串不得送到 PG 吃 22P02）
+  const p2 = makePool({ 'LEFT JOIN LATERAL': () => ({ rows: [], rowCount: 0 }) });
+  await getDashboard({ pool: p2, owner: ' AABBCCDD-1111-4111-8111-111111111111 ' });
+  const cardCall = p2.calls.find((c) => c.sql.includes('LEFT JOIN LATERAL'));
+  assert.deepEqual(cardCall.params, ['aabbccdd-1111-4111-8111-111111111111']); // trim + 小写归一（uuid 列大小写无关，归一后下库）
 });
 
 test('分页（§1.3 页码式）：total 来自与列表同 WHERE 的独立计数；page_size 缺省 10、上限 100；越界页 ⇒ 空 items 真元数据', async () => {

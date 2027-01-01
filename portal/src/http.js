@@ -930,13 +930,20 @@ export function partialBufferHealth(buffer = partialOutputs) {
 
 /**
  * @param {{pool: object, config: object, log?: Console, docker?: object, llmGateway?: object,
- *          mailerProvider?: object, tlsConnect?: Function, tlsRoutePath?: string}} opts
+ *          mailerProvider?: object, tlsConnect?: Function, tlsRoutePath?: string,
+ *          giteaProbe?: Function, dockerInspector?: Function,
+ *          opsDiskScanner?: Function, opsRoScanner?: Function}} opts
  *   `tlsConnect` / `tlsRoutePath` 仅供测试注入（#456 的真机校验探针）：前者换掉 `tls.connect`，
  *   后者换掉 `/proc/net/route`。生产形态两者都不传（走真 socket + 真路由表）。
+ *   `giteaProbe`/`dockerInspector`/`opsDiskScanner`/`opsRoScanner` 是运维视图（#1244 切片 9，§4.4）
+ *   的四个注入点（PR #1386 评审接线：`ops-view.js` 请求路径零真副作用，探针/扫描器全部由外层递）：
+ *   经 `ctx` 透传给 `handleAdminApi` 的 ops 路由；缺省 null ⇒ 响应里相应字段 null（不编值）。
+ *   生产实现在 `cli.js serve`（`ops-probes.js` 工厂），测试可逐个注入假件。
  */
 export function createServer({
   pool, config, log = console, docker = null, llmGateway = null, mailerProvider = null,
   tlsConnect = null, tlsRoutePath = '/proc/net/route',
+  giteaProbe = null, dockerInspector = null, opsDiskScanner = null, opsRoScanner = null,
 }) {
   const loginLimiter = createRateLimiter(config.loginRateLimit);
   // #1220 片 1：preflight（identifier-first 预检）限流。两把键共用同一把闸、阈值同 `loginRateLimit`：
@@ -1108,6 +1115,10 @@ export function createServer({
     passwordResetSends: new Set(),
     // #456：真机校验的注入点（生产 = `tls.connect` + `/proc/net/route`；单测换成假 socket / 假路由表）。
     tlsConnect, tlsRoutePath,
+    // #1244 切片 9（PR #1386 评审接线）：运维视图 §4.4 的四个注入点，ops 路由逐字读这四个键
+    // （`handleAdminApi` 的 /api/admin/ops/{health,fdes,warnings} 与 events 族）；缺省 null ⇒
+    // 相应字段 null（「没查」≠「没有问题」，不编值）。生产实现在 `cli.js serve`（ops-probes.js）。
+    giteaProbe, dockerInspector, opsDiskScanner, opsRoScanner,
     // #456：最近一次**真机校验**结果（内存态，单实例）。GET 只回缓存，绝不主动连（那是 verify 端点的事）。
     // 上传/回滚成功后会被重置成 `unknown`——旧结果对应的是上一张证书，留着就是撒谎。
     tlsLive: { status: 'unknown', checkedAt: null },
@@ -2440,7 +2451,7 @@ async function handleAdminApi(req, res, ctx, url) {
   // 事件 id 不做形状预判：非 `evt_…` 形态的串在表里必无行，模块自然 404（口径同 /api/applications/:id）。
   if (pathname === '/api/admin/events' && req.method === 'GET') {
     return sendJson(res, 200, await platformEvents.listEvents({
-      pool: ctx.pool, actorId: session.user.id,
+      pool: ctx.pool, actorId: session.user.id, actorIsAdmin: true,
       status: url.searchParams.get('status'),
       severity: url.searchParams.get('severity'),
       source: url.searchParams.get('source'),
