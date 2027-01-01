@@ -695,6 +695,8 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
 
   const out = await withTx(pool, async (client) => {
     // CAS 裁决：只认 pending（并发双批赢在先到，输家拿 409）。
+    // ⚠ 两种竞态都**在事务内 throw**（throw 穿过 withTx 会 ROLLBACK）——若改成 return 标记，
+    // 半截的裁决 UPDATE 会被 COMMIT，留下「跃迁已决但 kind 没翻」的裂缝。
     const upd = await client.query(
       `UPDATE application_transitions
           SET status = $2, decided_by = $3, decided_at = $4, decision_note = $5
@@ -704,7 +706,9 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
     );
     const decided = upd.rows?.[0];
     if (!decided) {
-      return { race: true, gateClosedIssueIds: [] };
+      throw new TransitionError('transition_already_decided', '该跃迁已经裁决过，不可再决', {
+        httpStatus: 409, en: 'the transition has already been decided',
+      });
     }
     let kindAfter = t.app_kind;
     if (decisionValue === 'approved') {
@@ -715,7 +719,10 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
         [t.application_id, targetKind, ts, TRANSITION_SOURCE_KIND[t.kind]],
       );
       if ((kindUpd.rowCount ?? 0) !== 1) {
-        return { race: true, staleKind: true, gateClosedIssueIds: [] };
+        throw new TransitionError('transition_stale_kind', '应用 kind 已被并行改动，本次批准作废（重新申请）', {
+          httpStatus: 409, details: { application_id: t.application_id },
+          en: 'the application kind changed concurrently; this approval was discarded',
+        });
       }
       kindAfter = targetKind;
       // 门禁通过才走到这里：关账（doc issues 的关闭与 kind 翻转同事务——§8.2.1「issue closes when the gate passes」）。
@@ -733,7 +740,7 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
           duplicate_check: duplicate.status,
         },
       });
-      return { race: false, decided, kindAfter, gateClosedIssueIds };
+      return { decided, kindAfter, gateClosedIssueIds };
     }
     // 拒绝：保留原 kind，只落账。
     await auditOrThrow(client, actorId, {
@@ -747,19 +754,8 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
         duplicate_check: duplicate.status,
       },
     });
-    return { race: false, decided, kindAfter, gateClosedIssueIds: [] };
+    return { decided, kindAfter, gateClosedIssueIds: [] };
   });
-  if (out.race) {
-    if (out.staleKind) {
-      throw new TransitionError('transition_stale_kind', '应用 kind 已被并行改动，本次批准作废（重新申请）', {
-        httpStatus: 409, details: { application_id: t.application_id },
-        en: 'the application kind changed concurrently; this approval was discarded',
-      });
-    }
-    throw new TransitionError('transition_already_decided', '该跃迁已经裁决过，不可再决', {
-      httpStatus: 409, en: 'the transition has already been decided',
-    });
-  }
   return {
     transition: transitionDto(out.decided),
     application_kind: out.kindAfter,
