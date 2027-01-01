@@ -392,6 +392,7 @@ Note for the ops session: if the ops/agent session on the target environment is 
 | `ERIX_PORT_SWEEP_GRACE_MS` | Grace (ms) between SIGTERM and SIGKILL of a killed process group (single source `SWEEP_GRACE_MS_DEFAULT` in `runner/lib/port-sweep.js`) | `5000` |
 | `ERIX_PORT_SWEEP_CLAIMS_STALE_MS` | Freshness window (ms) below which port claims count as current in the sweep and in the ops views; a **stale claim means the container stopped reporting, not that the port is in use** | `60000` |
 | `ERIX_PORT_SWEEP_EVENT_DEDUPE_MS` | Cooldown (ms) of same-`event_key` platform events: repeats inside the window bump `occurrence_count`/`last_seen_at` on the open row instead of stacking new `platform_events` rows (the audit/event growth brake of PR #1381 S4) | `600000` |
+| `PLATFORM_WATCHDOG_INTERVAL_MS` | **(#1244 slice 10, application-shelf §3.6)** Period (ms) of the portal-side deterministic platform watchdog loop (`portal/src/platform-watchdog.js` — the single source of truth for the default). **Not a compose key**: the portal env key list in `deploy/docker-compose.yml` is explicit and gated (#677 P5), so under compose the loop always runs at the default; the knob is only reachable from a bare process / troubleshooting. See the docblock of `startPlatformWatchdogLoop` for that trade-off | `60000` |
 
 > ⚠ **The configuration relationship between `ERIX_AGENTD_WATCHDOG_MS` and `ERIX_SHELL_MAX_TIMEOUT_MS` (issue #288, one thing you must know)**
 >
