@@ -316,6 +316,21 @@ export function createStationDelegation(o = {}) {
    */
   const detachedKnownDead = new Set();
 
+  // 评审 nit 8：已知死集上限（FIFO 淘汰）——worker 是短命兵，但防长命 worker 无限增长；
+  //   Set 保持插入序 ⇒ 满时删最旧。上限远大于单 run 生命期的派发数，正常量不影响行为。
+  const KNOWN_DEAD_CAP = 4096;
+  const addKnownDead = (id) => {
+    if (typeof id !== 'string' || id === '') return;
+    if (!detachedKnownDead.has(id)) {
+      while (detachedKnownDead.size >= KNOWN_DEAD_CAP) {
+        const oldest = detachedKnownDead.values().next().value;
+        if (oldest === undefined) break;
+        detachedKnownDead.delete(oldest);
+      }
+    }
+    detachedKnownDead.add(id);
+  };
+
   /**
    * issue #1369 M2.4：**三态**同步存活谓词（0.40.1 `capacity.js` 的 `reclaimReason`）：
    *   · 本进程刚派发且未终态（`detachedLive`）⇒ `true`（保留）；
@@ -339,7 +354,7 @@ export function createStationDelegation(o = {}) {
    */
   const markChildTerminal = (runId) => {
     detachedLive.delete(runId);
-    if (typeof runId === 'string' && runId !== '') detachedKnownDead.add(runId);
+    addKnownDead(runId);
   };
 
   /**
@@ -409,16 +424,20 @@ export function createStationDelegation(o = {}) {
    */
   function cleanupRejectedDispatch(childRunId, message) {
     try {
-      recordChildTerminal({
+      const res = recordChildTerminal({
         rosterDir, leaseDir, maxConcurrent, clock,
         runId: childRunId,
         outcome: { ok: false, error: message },
       });
+      // 评审 nit 3：`recordChildTerminal` 未接受（如 `not_found`——名册无此记录）不静默，warn 出来便于定位。
+      if (!res || res.ok !== true) {
+        logger('warn', 'delegate reject roster cleanup not accepted (best-effort)', { childRunId, reason: res?.reason ?? 'unknown' });
+      }
     } catch (err) {
       logger('warn', 'delegate reject roster cleanup failed (best-effort)', { childRunId, err: String(err?.message ?? err) });
     } finally {
       detachedLive.delete(childRunId);
-      if (childRunId) detachedKnownDead.add(childRunId);
+      addKnownDead(childRunId);
     }
   }
 
@@ -449,9 +468,10 @@ export function createStationDelegation(o = {}) {
       // 不确定（ipc_timeout / aborted / ipc_closed）：保留 detachedLive（避免 isRunAlive 误判死），不写 portal。
       return dispatchUnconfirmed(runId);
     }
-    // 明确拒绝：模型可见 tool error + 本地名册/租约清理。
+    // 明确拒绝：模型可见 tool error。清理本地名册/租约（best-effort）——但 `child_already_running`
+    //   跳过：那是另一次派发留下的同名（同 childKey）活子，不能把它标 failed / 还它的租约（评审 nit 7）。
     const message = String(err?.message ?? code);
-    cleanupRejectedDispatch(runId, message);
+    if (code !== 'child_already_running') cleanupRejectedDispatch(runId, message);
     return { ok: false, runId, reason: code, error: message, retryable: err?.retryable === true };
   }
 
@@ -502,16 +522,25 @@ export function createStationDelegation(o = {}) {
       // issue #1369 M1：先拿住**原始派发 IPC 的 promise**并按 childRunId 留存它的落定（不一 settle
       // 就删），再自己 `await`。这个 promise 与屏障用的是同一个 IPC；两边各自有 catch/观察者，
       // 不会 unhandled。要在 `await` **之前**录入，才能覆盖「IPC 先于 execute 取值就已 settle」。
-      const ipcPromise = submitRunRequest({
-        childRunId,
-        task: typeof request.task === 'string' ? request.task : String(request.task ?? ''),
-        cwd: childCwd,
-        deadlineMs: budgetMs,
-        signal,
-        // issue #1303 T9：后台 ⇒ worker 侧把 `background:true` 带上，agentd 会**立即**回 detached ack（不等终态）。
-        ...(isBackground ? { background: true } : {}),
-      });
-      recordDispatchOutcome(childRunId, ipcPromise);
+      // 评审 nit 2：`submitRunRequest` 若**同步抛**，旧代码发生在录入之前 ⇒ 屏障无条目当 timeout（unconfirmed）、
+      //   而 catch 已标 knownDead（明确拒绝）⇒ 口径打架。用 try/catch 把同步抛转成 rejected promise 再录入，
+      //   让两边看到同一个**明确拒绝**（IPC 仍同步发出，只是把同步抛纳入 promise 链）。
+      // 评审 nit 1：只有 **后台** 派发需要留存（前台不走屏障、永不消费，录了只能靠淘汰）。
+      let ipcPromise;
+      try {
+        ipcPromise = submitRunRequest({
+          childRunId,
+          task: typeof request.task === 'string' ? request.task : String(request.task ?? ''),
+          cwd: childCwd,
+          deadlineMs: budgetMs,
+          signal,
+          // issue #1303 T9：后台 ⇒ worker 侧把 `background:true` 带上，agentd 会**立即**回 detached ack（不等终态）。
+          ...(isBackground ? { background: true } : {}),
+        });
+      } catch (syncErr) {
+        ipcPromise = Promise.reject(syncErr);
+      }
+      if (isBackground) recordDispatchOutcome(childRunId, ipcPromise);
       const res = await ipcPromise;
       // res = 子 worker 的终态结果（agentd 在收到子 `RUN_FINISHED` 时回包）：{ text, termination, usage, rounds }。
       const rawReason = terminationReasonOf(res?.termination);
@@ -545,9 +574,13 @@ export function createStationDelegation(o = {}) {
       if (isBackground) {
         if (UNCERTAIN_DISPATCH_CODES.includes(err?.code)) {
           // 不确定：保留在 detachedLive（子可能已起），不标死。
+        } else if (err?.code === 'child_already_running') {
+          // 评审 nit 7：同名（同 childKey）另一次派发的子还在跑 ⇒ 不标 failed、不还它租约、不标 knownDead、
+          //   保留 detachedLive（isRunAlive 答 true 是对的）。
         } else {
-          detachedLive.delete(childRunId);
-          if (childRunId) detachedKnownDead.add(childRunId);
+          // 评审 nit 4：明确拒绝（含屏障已超时后**晚到**的拒绝）也走 cleanupRejectedDispatch：标名册 failed
+          //   + 还租约 + 出 detachedLive + 标 knownDead（recordChildTerminal 幂等，与屏障那次清理不冲突）。
+          cleanupRejectedDispatch(childRunId, String(err?.message ?? err?.code ?? 'dispatch_failed'));
         }
       }
       // item 4/8：IPC 请求被中止 / 有界超时 ⇒ 归一成子的结局（aborted / timeout / failed），绝不上抛。

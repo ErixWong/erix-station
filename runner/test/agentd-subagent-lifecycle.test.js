@@ -1000,13 +1000,14 @@ test('T9-CANCEL-FOUND 取消在跑的子 ⇒ abortRun(child_cancel) + 回 ok:tru
   state.runs.set(PARENT_RUN, parent);
   const child = makeRunCtx(CHILD_DB_RUN);
   child.sessionKind = 'subagent';
+  child.childKey = CHILD_KEY; // 引擎 id（生产里所有子 ctx 都有；#1369 评审 BLOCKER-2：cancel 按 childKey 找）
   child.parentRunId = PARENT_RUN;
   child.detachedBackground = true; // 评审 #1322：cancel 路只服务 detached 子
   child.worker = { connected: false, send: () => {} }; // 断连 ⇒ abortRun 不走 5s SIGKILL 定时
   child.workerPid = null;
   state.runs.set(CHILD_DB_RUN, child);
   try {
-    subagentCancelRequest(parent, { req_id: 9, child_run_id: CHILD_DB_RUN });
+    subagentCancelRequest(parent, { req_id: 9, child_run_id: CHILD_KEY });
     const resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE);
     assert.ok(resp, '应回一条 SUBAGENT_CANCEL_RESPONSE');
     assert.equal(resp.req_id, 9);
@@ -1066,11 +1067,11 @@ test('T9-CANCEL-CROSSPARENT 跨父取消被拒（别的父知道子 runId 也停
   attacker.worker = worker;
   state.runs.set('parent-attacker-0001', attacker);
   const child = makeRunCtx(CHILD_DB_RUN);
-  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.sessionKind = 'subagent'; child.childKey = CHILD_KEY; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
   child.worker = { connected: false, send: () => {} }; child.workerPid = null;
   state.runs.set(CHILD_DB_RUN, child);
   try {
-    subagentCancelRequest(attacker, { req_id: 20, child_run_id: CHILD_DB_RUN });
+    subagentCancelRequest(attacker, { req_id: 20, child_run_id: CHILD_KEY });
     const resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE);
     assert.equal(resp.ok, false);
     assert.equal(resp.reason, 'not_found');
@@ -1083,12 +1084,12 @@ test('T9-CANCEL-TERMINAL 已进终态收敛（childResultSent）的子取消被�
   const parent = parentCtx(); parent.worker = worker;
   state.runs.set(PARENT_RUN, parent);
   const child = makeRunCtx(CHILD_DB_RUN);
-  child.sessionKind = 'subagent'; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
+  child.sessionKind = 'subagent'; child.childKey = CHILD_KEY; child.parentRunId = PARENT_RUN; child.detachedBackground = true;
   child.childResultSent = true;
   child.worker = { connected: false, send: () => {} }; child.workerPid = null;
   state.runs.set(CHILD_DB_RUN, child);
   try {
-    subagentCancelRequest(parent, { req_id: 21, child_run_id: CHILD_DB_RUN });
+    subagentCancelRequest(parent, { req_id: 21, child_run_id: CHILD_KEY });
     const resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE);
     assert.equal(resp.ok, false);
     assert.equal(resp.reason, 'not_found');
@@ -1407,9 +1408,9 @@ test('T9-CONSIST-TIMEOUT-EXIT deadline 到点后 detached 子被强杀（真实 
   const dir = tmpDir();
   const rosterDir = path.join(dir, 'roster', PARENT_RUN);
   fs.mkdirSync(rosterDir, { recursive: true });
-  writeRecord(rosterDir, { runId: CHILD_DB_RUN, state: 'running', updatedAt: 1 });
+  writeRecord(rosterDir, { runId: CHILD_KEY, state: 'running', updatedAt: 1 });
   const parent = parentCtx(); const { worker } = captureWorker(); parent.worker = worker;
-  const child = childInFlight(parent); // 有 claimToken
+  const child = childInFlight(parent); // 有 claimToken；childKey=CHILD_KEY
   child.detachedBackground = true; child.detachedAckSent = true; child.delegationDir = dir; child.delegateMaxConcurrent = 2;
   child.worker = { connected: false, send: () => {} }; child.workerPid = null;
   child.dropReason = 'child_timeout'; // deadline 到点 → 宿主权威 timeout
@@ -1422,7 +1423,7 @@ test('T9-CONSIST-TIMEOUT-EXIT deadline 到点后 detached 子被强杀（真实 
     assert.equal(put.body.termination.reason, 'failed', 'portal termination.reason=failed（引擎合法值；timeout 不归 aborted）');
     assert.equal(put.body.error.code, 'timeout', '事实保留：error.code=timeout');
     assert.equal(put.body.state, 'failed', 'timeout → state failed');
-    const rosterRec = readRecord(rosterDir, CHILD_DB_RUN);
+    const rosterRec = readRecord(rosterDir, CHILD_KEY); // #1369 BLOCKER-2：roster 落在引擎 childKey上
     assert.equal(rosterRec.state, 'failed', 'roster 终态同为 failed（与 portal 逐字同值）');
   } finally { http.restore(); state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); fs.rmSync(dir, { recursive: true, force: true }); }
 });
@@ -1625,7 +1626,7 @@ test('#1369-M2.2 PUT running 返回 cancelling ⇒ 不 spawn、摧 ctx、回父 
     assert.equal(ret, null, 'cancelling ⇒ 不 spawn（返回 null；spawn 路径会返回 ctx）');
     assert.equal(state.runs.has(CHILD_DB_RUN), false, '子 ctx 已摧除（无孤儿 worker）');
     const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
-    assert.ok(resp && resp.ok === false && resp.error.code === 'aborted', '回父一条失败（runChild 不必等兵超时）');
+    assert.ok(resp && resp.ok === false && resp.error.code === 'cancelled_before_start', '回父一条明确拒绝（cancelled_before_start，走宿主明确失败分支，非 unconfirmed）');
     // portal 行保持 cancelling（由 reaper 收敛）⇒ agentd 不再写 failed/finished 终态。
     assert.ok(!http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path) && (c.body?.state === 'failed' || c.body?.state === 'finished')), '不重复写终态');
   } finally { http.restore(); state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
@@ -1671,4 +1672,66 @@ test('#1369-M2.3 慢 PUT 并发不双算：A 入 state.runs 后 reserved 归零�
   await pA; await pB;
   http.restore();
   for (const rid of [RUNA, RUNB, PARENT_RUN]) state.runs.delete(rid);
+});
+
+// ---------------------------------------------------------------------------
+// issue #1369 评审（PR #1371）跨 id 空间契约钉：引擎 childKey(sub-<uuid>) vs DB run id。
+// 旧 mock 回声同 id 会掩盖 bug ⇒ 下列用 CHILD_KEY≠CHILD_DB_RUN 的真实形状直接钉 ①②③。
+// ---------------------------------------------------------------------------
+test('#1369-REVIEW ③ sendDetachedAck 的 ack.childRunId 用引擎 childKey（≠ DB runId）', () => {
+  const { sent, worker } = captureWorker();
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.childKey = CHILD_KEY; child.parentRunId = PARENT_RUN;
+  child.parentWorker = worker; child.parentReqId = 7; child.detachedBackground = true;
+  sendDetachedAck(child);
+  const ack = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
+  assert.equal(ack.result.childRunId, CHILD_KEY, 'ack 回引擎 childKey');
+  assert.notEqual(ack.result.childRunId, CHILD_DB_RUN, '不能是 DB runId（否则宿主屏障 childRunId===runId 恒不等）');
+});
+
+test('#1369-REVIEW ① reportDetachedChildTerminal：childKey≠DB runId ⇒ 名册/租约/通知/pending 都落在 childKey', () => {
+  const dir = tmpDir();
+  const rosterDir = path.join(dir, 'roster', PARENT_RUN);
+  const leaseDir = path.join(dir, 'leases');
+  fs.mkdirSync(rosterDir, { recursive: true }); fs.mkdirSync(leaseDir, { recursive: true });
+  writeRecord(rosterDir, { runId: CHILD_KEY, state: 'running', updatedAt: 1, parentRunId: PARENT_RUN });
+  assert.equal(acquire(leaseDir, { runId: CHILD_KEY, maxConcurrent: 2, now: Date.now() }).ok, true, '预置：按 childKey 抢到槽');
+  const { sent, worker } = captureWorker();
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.childKey = CHILD_KEY; child.parentRunId = PARENT_RUN;
+  child.parentWorker = worker; child.parentReqId = 7; child.detachedBackground = true; child.detachedAckSent = true;
+  child.delegationDir = dir; child.delegateMaxConcurrent = 2;
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } });
+  assert.equal(readRecord(rosterDir, CHILD_KEY).state, 'completed', '名册落在 childKey');
+  assert.ok(!readRecord(rosterDir, CHILD_DB_RUN), 'DB runId 处无名册记录（不误写 DB 键）');
+  assert.equal(release(leaseDir, { runId: CHILD_KEY, maxConcurrent: 2 }).released, false, 'childKey 租约已被 recordChildTerminal 归还');
+  const term = sent.find((m) => m.type === MSG.SUBAGENT_CHILD_TERMINAL);
+  assert.ok(term && term.child_run_id === CHILD_KEY, '终态通知发 childKey（非 DB runId）');
+  // 写失败路径：pending 以 childKey 为键。
+  const pending2 = new Map();
+  reportDetachedChildTerminal(child, { ok: true, result: { text: 'x', termination: 'end_turn' } }, {
+    recordFn: () => ({ ok: false, reason: 'not_found' }),
+    pendingRegistry: pending2, scheduleRetry: () => null, retryDelays: [], scheduleSlow: () => null, onRecorded: () => {},
+  });
+  assert.ok(pending2.has(CHILD_KEY), 'pending 以 childKey 为键');
+  assert.ok(!pending2.has(CHILD_DB_RUN), 'pending 不以 DB runId 为键');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('#1369-REVIEW ② subagentCancelRequest 按 childKey 找到 detached；传 DB runId ⇒ not_found', () => {
+  const { sent, worker } = captureWorker();
+  const parent = parentCtx(); parent.worker = worker; state.runs.set(PARENT_RUN, parent);
+  const child = makeRunCtx(CHILD_DB_RUN);
+  child.sessionKind = 'subagent'; child.childKey = CHILD_KEY; child.parentRunId = PARENT_RUN;
+  child.detachedBackground = true; child.worker = { connected: false, send: () => {} }; child.workerPid = null;
+  state.runs.set(CHILD_DB_RUN, child);
+  try {
+    subagentCancelRequest(parent, { req_id: 90, child_run_id: CHILD_DB_RUN });
+    let resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE && m.req_id === 90);
+    assert.ok(resp && resp.ok === false && resp.reason === 'not_found', '传 DB runId 找不回 detached（生产引擎只知 childKey）');
+    subagentCancelRequest(parent, { req_id: 91, child_run_id: CHILD_KEY });
+    resp = sent.find((m) => m.type === MSG.SUBAGENT_CANCEL_RESPONSE && m.req_id === 91);
+    assert.ok(resp && resp.ok === true && resp.aborted === true, '传 childKey 找到 detached 并 abort');
+    assert.equal(child.dropReason, 'child_cancel');
+  } finally { state.runs.delete(CHILD_DB_RUN); state.runs.delete(PARENT_RUN); }
 });

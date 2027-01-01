@@ -68,7 +68,7 @@ test('#1369-M1 child_capacity_full ⇒ ok:false+reason、名册 failed、租约�
   assert.ok(!leases.some((l) => l.runId === out.runId), '明确拒绝 ⇒ 释放该子的租约槽');
 });
 
-for (const code of ['invalid_cwd', 'cwd_out_of_project', 'parent_gone', 'parent_run_not_active', 'lease_lost', 'fork_failed', 'run_data_failed', 'child_already_running', 'validation_failed']) {
+for (const code of ['invalid_cwd', 'cwd_out_of_project', 'parent_gone', 'parent_run_not_active', 'lease_lost', 'fork_failed', 'run_data_failed', 'validation_failed']) {
   test(`#1369-M1 明确拒绝同类（${code}）⇒ ok:false+reason、名册 failed、租约释放`, async () => {
     const { del, rosterDir, leaseDir, ctx } = mk({ handler: async () => { throw ipcErr(code, `reject:${code}`); } });
     const out = await del.execute({ action: 'run', task: 't', cwd: os.tmpdir() }, ctx);
@@ -78,6 +78,36 @@ for (const code of ['invalid_cwd', 'cwd_out_of_project', 'parent_gone', 'parent_
     assert.ok(!list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), `${code} 释放租约`);
   });
 }
+
+// 评审 nit 7：child_already_running 是另一次派发留下的同名（同 childKey）活子 ⇒ 仍回 ok:false，
+//   但**不能**把它标 failed / 还它的租约（那个子还在跑）。
+test('#1369-M1 child_already_running ⇒ ok:false+reason、但**不**清名册/不还租约（同名活子保留）', async () => {
+  const { del, rosterDir, leaseDir, ctx } = mk({ handler: async () => { throw ipcErr('child_already_running', '子已在跑'); } });
+  const out = await del.execute({ action: 'run', task: 't', cwd: os.tmpdir() }, ctx);
+  assert.equal(out.ok, false, 'child_already_running 仍回 ok:false');
+  assert.equal(out.reason, 'child_already_running');
+  const row = out.runId && readRecord(rosterDir, out.runId);
+  assert.equal(row?.state, 'running', 'nit 7：不清名册（同名子还在跑，停 running 不能被标 failed）');
+  assert.ok(list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), 'nit 7：不还它的租约（还活着）');
+});
+
+test('#1369-M1 跨边界（评审 BLOCKER-1）：ack 的 childRunId 是 DB uuid（≠引擎 runId）⇒ 不走成功，dispatch_unconfirmed', async () => {
+  // 真机形状：agentd 若回退到 `childCtx.runId`（DB uuid），ack.childRunId 与引擎 runId（sub-<uuid>）永不相等。
+  //   旧 mock 回声同 id 会掩盖这个 bug——这里 handler 故意回一个**不同**的 id（模拟 DB uuid）。
+  const { del, ctx } = mk({ handler: async () => ({ state: 'running', background: true, detached: true, childRunId: 'db-uuid-9999-not-engine-id' }) });
+  const out = await del.execute({ action: 'run', task: 't', cwd: os.tmpdir() }, ctx);
+  assert.equal(out.ok, false, 'ack.childRunId 与引擎 runId 不符 ⇒ 不得 ok:true');
+  assert.equal(out.reason, 'dispatch_unconfirmed');
+});
+
+test('#1369-M1 跨边界（评审 BLOCKER-1）：ack 用引擎 id（与 DB id 不同但 === 引擎 runId）⇒ ok:true', async () => {
+  // 修复后形状：agentd 回 childKey（引擎 sub-<uuid>）。宿主只知道引擎 runId，因此 ack.childRunId 只要
+  //   等于引擎 runId 就算匹配（与真实 DB uuid 无关）——上面默认 handler 已用回声证明成功，这里用显式断言钉住契约。
+  const { del, ctx } = mk({ handler: async (req) => ({ state: 'running', background: true, detached: true, childRunId: req.childRunId }) });
+  const out = await del.execute({ action: 'run', task: 't', cwd: os.tmpdir() }, ctx);
+  assert.equal(out.ok, true, 'ack.childRunId === 引擎 runId ⇒ 受理成功');
+  assert.equal(out.detached, true);
+});
 
 test('#1369-M1 retryable:true 的明确拒绝原样透传 retryable', async () => {
   const { del, ctx } = mk({ handler: async () => { throw ipcErr('fork_failed', 'spawn 失败', true); } });
@@ -101,6 +131,17 @@ test('#1369-M1 成功 detached ack ⇒ ok:true 不变、名册停 running、租�
 });
 
 // ---------------------------------------------------------------------------
+// 评审 nit 6：M2.2 取消竞争现在回明确拒绝码 cancelled_before_start ⇒ 宿主屏障走明确失败分支（非 unconfirmed）、
+//   标名册 failed + 还租约；模型得到确定答复。portal 行保持 cancelling 由 reaper 收敛。
+test('#1369-M1 明确拒绝 cancelled_before_start ⇒ ok:false reason=cancelled_before_start、名册 failed、租约释放（非 unconfirmed）', async () => {
+  const { del, rosterDir, leaseDir, ctx } = mk({ handler: async () => { throw ipcErr('cancelled_before_start', '子起用前已取消'); } });
+  const out = await del.execute({ action: 'run', task: 't', cwd: os.tmpdir() }, ctx);
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, 'cancelled_before_start', '明确拒绝码，不是 dispatch_unconfirmed');
+  assert.equal(readRecord(rosterDir, out.runId).state, 'failed', '走明确失败分支标名册 failed');
+  assert.ok(!list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), '释放租约');
+});
+
 // 里程碑 2.1：超时 / 不确定 ⇒ dispatch_unconfirmed，不清理、不判死、不重派
 // ---------------------------------------------------------------------------
 test('#1369-M2.1 常量 DISPATCH_ACK_TIMEOUT_MS=15000、不确定码集合就位', () => {

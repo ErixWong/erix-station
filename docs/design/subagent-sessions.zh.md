@@ -311,6 +311,7 @@ detached ack 只代表“已 fork”，**不代表“agentd 已受理”**。#13
 - **模型可见的受理**：明确拒绝返 `{ok:false, runId, reason:<code>, error, retryable}`（如 `child_capacity_full`）并清本地名册/租约——绝不假 `ok:true`。
 - **不确定是诚实而非致命**：屏障超时或 `ipc_timeout`/`aborted`/`ipc_closed` 返 `reason:'dispatch_unconfirmed'`，保留租约/名册，并告诉模型用 `delegate status <runId>` 确认而不是盲目重派。
 - **成功路径无幽灵 id**：精确 ack `{state:'running',background:true,detached:true,childRunId}` 原样返上游 `{ok:true,…}`；后台语义（父可立即结束、经 outbox 通知）不变。
+- **两个 id 空间、一套契约**（PR #1371 BLOCKER）：一个子有**引擎 id** `sub-<uuid>`（`createDelegateTool` 的 `acquire` id = 宿主 `runId`；存为 `childCtx.childKey`）与 **DB run id**（`ticket.run.id`），二者永不相等。ack 的 `childRunId` 与一切面向父的信号（`SUBAGENT_CHILD_TERMINAL` / `SUBAGENT_LIVE_CHILDREN`、`recordChildTerminal` 的名册/租约键、待报终态的键、`subagentCancelRequest` 的查找）都用**引擎 `childKey`**；portal DB 操作保留 DB run id。屏障的“ack 匹配”判据是 `childRunId === runId`，其中 **`runId` 是引擎 id**——所以 agentd 必须回 `childKey`、而不是 DB uuid（回 DB uuid 会使每次派发都退化成 `dispatch_unconfirmed`；`#1369-REVIEW ①②③` 用 `childKey ≠ runId` 钉住）。详见 `runner-integration` §18.9 第 6 点。
 - **取消竞争 / 容量**：mark-running `PUT` 回 `cancelling` 不 spawn（§18.9 M2.2），导致提前 `child_capacity_full` 的预留/计数双算窗口已关闭（§18.9 M2.3）。
 
 ## 14. 后台子做完了，怎么告诉父（issue #1303，T10）

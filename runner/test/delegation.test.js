@@ -575,7 +575,7 @@ test('T9-TERMINAL-WIRING worker 处理 SUBAGENT_CHILD_TERMINAL→detachedTermina
   assert.match(WORKER_SRC, /detachedTerminalSink\(\s*msg\.child_run_id\s*\)/, '分支把 child_run_id 交给 sink');
   assert.match(WORKER_SRC, /detachedTerminalSink = \(rid\) => \{ delegation\?\.markChildTerminal\(rid\); \}/, 'sink 接到 markChildTerminal');
   const agentdSrc = fs.readFileSync(path.join(RUNNER_DIR, 'agentd.js'), 'utf8');
-  assert.match(agentdSrc, /type: MSG\.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx\.runId/, 'agentd 在 detached 终态尽力发通知');
+  assert.match(agentdSrc, /type: MSG\.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx\.childKey \?\? childCtx\.runId/, 'agentd 在 detached 终态尽力发通知（引擎 childKey，非 DB runId——#1369 BLOCKER-2）');
 });
 
 test('T9-SEED-DELEGATION markChildLive 播种使 isRunAlive 为 true（父崩溃重排后新 worker 不再误判 interrupted）', () => {
