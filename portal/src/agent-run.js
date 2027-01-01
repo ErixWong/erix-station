@@ -278,7 +278,7 @@ export function createPortalRunExecutor(opts = {}) {
   function armWallTimer(runId) {
     const entry = live.get(runId);
     if (!entry || !Number.isFinite(wallTimeoutMs) || wallTimeoutMs <= 0) return;
-    entry.timer = timers.setTimeout(() => { onWallTimeout(runId); }, wallTimeoutMs);
+    entry.timer = timers.setTimeout(() => onWallTimeout(runId), wallTimeoutMs);
     if (typeof entry.timer?.unref === 'function') entry.timer.unref();
   }
 

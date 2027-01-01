@@ -1,0 +1,445 @@
+// portal/test/agent-run.test.js —— portal 执行器**核心编排**的单测（issue #1362 切片 3a）。
+//
+// 分工（docs/testing.md §2.1）：本文件用**内存 fake pool + fake spawnWorker**测「执行器怎么编排」——
+// 拾取 / 并发上限 / 单会话不重复 / 取消 / 超时 / 崩溃 / 启动回收 / 关闭 drain / 事件 tier 分流。
+// SQL 层的真执行与落库真相（usage_ledger/run_end/锚点）由真库腿 `agent-run-db.test.js` 覆盖。
+//
+// fake pool 是一个**按 SQL 关键字分派**的迷你 DB：只服务执行器实际发出的那几条语句（pickup / CAS /
+// provider / backstop / cancel / finalize / converge 写 / allocSeq / run_events / usage_ledger / messages），
+// 语义按语句意图记账，不追求通用 SQL。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+
+import { createPortalRunExecutor, recoverPortalRuns } from '../src/agent-run.js';
+
+function uuid() { return crypto.randomUUID(); }
+
+/** 迷你 fake pool：按 SQL 关键字分派，记账到 state。 */
+function makeFakePool(initial = {}) {
+  const state = {
+    runs: new Map(initial.runs ?? []),           // id → {id,session_id,user_id,status,executor,started_at,ended_at,termination,usage,rounds,error}
+    sessions: new Map(initial.sessions ?? []),   // sessionId → {id,user_id,last_seq,project_id}
+    events: [],                                   // {run_id,session_id,seq,client_event_id,type,payload}
+    usage: [],                                    // {user_id,run_id,input_tokens,output_tokens}
+    messages: [],                                 // {session_id,run_id,role,seq,content}
+    queries: [],
+  };
+  function rows(sql, params = []) {
+    state.queries.push(sql.replace(/\s+/g, ' ').trim());
+    const s = sql.replace(/\s+/g, ' ').trim();
+
+    // ── provider：getFdeLlmConfig 的绑定读 ──
+    if (s.includes('FROM fde_llm_bindings')) {
+      const userId = params[0];
+      const binding = initial.bindings?.get(userId);
+      if (!binding) return [];
+      return [{ provider_id: 'litellm-cred', api_key: binding.api_key, gateway: 'litellm', gateway_user_id: null, key_id: null, key_alias: 'a', state: 'active', main_model_id: binding.main_model_id, main_model_name: binding.main_model_name, embedding_model_id: null, embedding_model_name: null, vision_model_id: null, vision_model_name: null, budget_usd: null, budget_period: null }];
+    }
+
+    // ── pickup：queued 候选 ──
+    if (s.includes("r.executor = 'portal' AND r.status = 'queued'")) {
+      const out = [];
+      for (const r of state.runs.values()) {
+        if (r.executor === 'portal' && r.status === 'queued') out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id });
+      }
+      return out;
+    }
+
+    // ── CAS：queued → running ──
+    if (s.includes("SET status = 'running', started_at = now()")) {
+      const r = state.runs.get(params[0]);
+      if (r && r.executor === 'portal' && r.status === 'queued') {
+        r.status = 'running'; r.started_at = new Date();
+        return [{ id: r.id }];
+      }
+      return [];
+    }
+
+    // ── finalize：当前状态 FOR UPDATE ──
+    if (s.includes('SELECT id, status FROM runs WHERE id = $1 FOR UPDATE')) {
+      const r = state.runs.get(params[0]);
+      return r ? [{ id: r.id, status: r.status }] : [];
+    }
+    if (s.includes('SELECT status FROM runs WHERE id = $1 FOR UPDATE')) {
+      const r = state.runs.get(params[0]);
+      return r ? [{ status: r.status }] : [];
+    }
+
+    // ── backstop：running/cancelling ──
+    if (s.includes("r.executor = 'portal' AND r.status IN ('running', 'cancelling')")) {
+      const out = [];
+      for (const r of state.runs.values()) {
+        if (r.executor === 'portal' && (r.status === 'running' || r.status === 'cancelling')) out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id, status: r.status });
+      }
+      return out;
+    }
+
+    // ── cancel 轮询 ──
+    if (s.includes("AND status = 'cancelling' AND id = ANY")) {
+      const ids = params[0] ?? [];
+      const out = [];
+      for (const id of ids) { const r = state.runs.get(id); if (r && r.status === 'cancelling') out.push({ id }); }
+      return out;
+    }
+
+    // ── recover：queued/running/cancelling 全扫 ──
+    if (s.includes("r.executor = 'portal' AND r.status IN ('queued', 'running', 'cancelling')")) {
+      const out = [];
+      for (const r of state.runs.values()) {
+        if (r.executor === 'portal' && ['queued', 'running', 'cancelling'].includes(r.status)) out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id });
+      }
+      return out;
+    }
+
+    // ── converge：UPDATE runs 终态 ──
+    if (s.includes('UPDATE runs SET status = $2, termination = $3')) {
+      const [runId, stateVal, termJson, usageJson, rounds, errJson] = params;
+      const r = state.runs.get(runId);
+      if (r) {
+        r.status = stateVal; r.termination = JSON.parse(termJson);
+        r.usage = JSON.parse(usageJson); r.rounds = rounds;
+        r.error = errJson ? JSON.parse(errJson) : null; r.ended_at = new Date();
+      }
+      return [];
+    }
+
+    // ── allocSeq ──
+    if (s.includes('SET last_seq = last_seq + 1')) {
+      const sess = state.sessions.get(params[0]);
+      if (!sess) throw new Error(`allocSeq: 会话不存在 ${params[0]}`);
+      sess.last_seq += 1;
+      return [{ last_seq: sess.last_seq }];
+    }
+
+    // ── assistant 锚点 ──
+    if (s.includes("INSERT INTO messages (session_id, run_id, seq, role, content, synthetic)")) {
+      state.messages.push({ session_id: params[0], run_id: params[1], seq: params[2], role: 'assistant', content: params[3] });
+      return [];
+    }
+
+    // ── usage_ledger ──
+    if (s.includes('INSERT INTO usage_ledger')) {
+      state.usage.push({ user_id: params[0], run_id: params[2], input_tokens: params[3], output_tokens: params[4] });
+      return [];
+    }
+
+    // ── recordSubagentTerminalNotification：普通 run ⇒ 0 行 ──
+    if (s.includes("trigger_kind = 'subagent'")) return [];
+
+    // ── run_events / durable 事件 INSERT ──
+    if (s.includes('INSERT INTO run_events')) {
+      // converge 的 run_end / textualized：type 是 SQL 字面量、payload = $5（params[4]）；
+      // durable 事件（handleEvent）：type = $5（params[4]）、payload = $6（params[5]）。两种形状分开解。
+      let run_id, session_id, seq, client_event_id, type, payloadJson;
+      if (s.includes("'run_end'")) {
+        [run_id, session_id, seq, client_event_id, payloadJson] = params; type = 'run_end';
+      } else if (s.includes("'textualized_tool_call'")) {
+        [run_id, session_id, seq, client_event_id, payloadJson] = params; type = 'textualized_tool_call';
+      } else {
+        [run_id, session_id, seq, client_event_id, type, payloadJson] = params;
+      }
+      // ON CONFLICT (run_id, client_event_id) DO NOTHING；插入成功 ⇒ 回带一行（RETURNING id），
+      // 与真库一致（durable 事件推送守卫 `ins.rows.length > 0` 靠它）。
+      if (!state.events.some((e) => e.run_id === run_id && e.client_event_id === client_event_id)) {
+        state.events.push({ run_id, session_id, seq, client_event_id, type, payload: JSON.parse(payloadJson) });
+        return [{ id: state.events.length }];
+      }
+      return [];
+    }
+
+    // ── 事务控制 / 其它 SELECT ──
+    if (s.startsWith('BEGIN') || s.startsWith('COMMIT') || s.startsWith('ROLLBACK')) return [];
+
+    return [];
+  }
+
+  const client = {
+    query: async (sql, params = []) => ({ rows: rows(sql, params), rowCount: 0 }),
+    release() {},
+  };
+  return {
+    state,
+    client,
+    pool: {
+      query: async (sql, params = []) => ({ rows: rows(sql, params), rowCount: 0 }),
+      connect: async () => client,
+    },
+  };
+}
+
+/** fake spawnWorker：每个 run 一个可控 handle，测试手动驱动事件/终态/崩溃。 */
+function makeFakeSpawn() {
+  const registry = new Map();
+  const spawnWorker = (init, { onMessage, onExit }) => {
+    const posted = [];
+    const handle = {
+      init,
+      posted,
+      sentAbort: false,
+      postMessage(m) {
+        posted.push(m);
+        if (m.type === 'abort' || m.type === 'shutdown') handle.sentAbort = true;
+      },
+      async terminate() { handle.terminated = true; },
+      // 测试驱动：
+      emit(event) { return onMessage({ type: 'event', runId: init.runId, event }); },
+      emitTerminal(msg) { return onMessage({ type: 'terminal', runId: init.runId, ...msg }); },
+      emitStore(method, args) { return onMessage({ type: 'store', requestId: 'r', method, args }); },
+      crash(code = 1) { return onExit({ code }); },
+    };
+    registry.set(init.runId, handle);
+    return handle;
+  };
+  return { spawnWorker, registry };
+}
+
+/** 建一个已 queued 的 portal run + 会话（fake state）。 */
+function seedRun(fp, { status = 'queued', executor = 'portal', sessionId, userId } = {}) {
+  const runId = uuid();
+  sessionId = sessionId ?? uuid();
+  userId = userId ?? uuid();
+  fp.state.sessions.set(sessionId, { id: sessionId, user_id: userId, last_seq: 0, project_id: null });
+  fp.state.runs.set(runId, { id: runId, session_id: sessionId, user_id: userId, status, executor, started_at: null, ended_at: null, termination: null, usage: null, rounds: 0, error: null });
+  return { runId, sessionId, userId };
+}
+
+// 快测用真实全局定时器：默认 wall timeout 30min ⇒ 快测内 wall timer 不触发；
+// 显式超时测另注入一个能捕获回调的 timers。interval 仅在 start() 才建（本文件直接调 tick()，不起 interval）。
+function immediateTimers() {
+  return {
+    setInterval: (fn, ms) => setInterval(fn, ms), clearInterval: (id) => clearInterval(id),
+    setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id),
+  };
+}
+
+const NO_LOG = { warn() {}, info() {}, error() {} };
+
+test('无绑定：拾取到 llm_not_configured 时标 failed（不启 Worker）', async () => {
+  const fp = makeFakePool({ bindings: new Map() }); // 无任何绑定
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+
+  const { runId } = seedRun(fp, { userId: uuid() });
+  await ex.tick();
+  assert.equal(fp.state.runs.get(runId).status, 'failed');
+  assert.equal(fp.state.runs.get(runId).error.code, 'llm_not_configured');
+  assert.equal(ex.activeCount(), 0, '无绑定不占 live');
+  void registry;
+});
+
+test('有绑定：拾取→running→Worker 报终态→finished + usage_ledger + run_end + 锚点', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'sk-secret', main_model_id: 'm1', main_model_name: 'gpt-main' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+
+  const { runId, sessionId } = seedRun(fp, { userId });
+  await ex.tick();
+  assert.equal(fp.state.runs.get(runId).status, 'running', '拾取后应标 running');
+  assert.equal(ex.activeCount(), 1);
+  const handle = registry.get(runId);
+  assert.equal(handle.init.provider.baseUrl, 'http://gw');
+  assert.equal(handle.init.provider.model, 'gpt-main');
+  assert.equal(handle.init.provider.apiKey, 'sk-secret');
+
+  await handle.emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: { input_tokens: 3, output_tokens: 7 }, rounds: 2, finalText: 'hello world' });
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'finished');
+  assert.deepEqual(r.termination, { reason: 'end_turn' });
+  assert.deepEqual(r.usage, { input_tokens: 3, output_tokens: 7 });
+  assert.equal(r.rounds, 2);
+  assert.equal(ex.activeCount(), 0, '终态后从 live 移除');
+  // usage_ledger 一条
+  assert.equal(fp.state.usage.length, 1);
+  assert.deepEqual({ i: fp.state.usage[0].input_tokens, o: fp.state.usage[0].output_tokens }, { i: 3, o: 7 });
+  // assistant 锚点一条（finalText 非空）
+  assert.equal(fp.state.messages.length, 1);
+  assert.equal(fp.state.messages[0].role, 'assistant');
+  // run_end 恰好一条
+  const runEnds = fp.state.events.filter((e) => e.type === 'run_end');
+  assert.equal(runEnds.length, 1);
+  assert.equal(runEnds[0].client_event_id, `${runId}:final:run_end`);
+  void sessionId;
+});
+
+test('取消：Worker 报 aborted 终态 ⇒ finished + termination.reason=aborted', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  // 模拟取消端点：DB 置 cancelling（fake：直接改 state），下一拍下发 abort。
+  fp.state.runs.get(runId).status = 'cancelling';
+  await ex.tick();
+  assert.equal(registry.get(runId).sentAbort, true, 'cancel 应下发 abort');
+  // Worker 走 aborted 终态
+  await registry.get(runId).emitTerminal({ status: 'terminal', termination: { reason: 'aborted' }, usage: { input_tokens: 1, output_tokens: 1 }, rounds: 1, finalText: '' });
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'finished');
+  assert.equal(r.termination.reason, 'aborted');
+});
+
+test('requestCancel 直连：不等轮询即发 abort', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  ex.requestCancel(runId);
+  assert.equal(registry.get(runId).sentAbort, true);
+});
+
+test('超时：wallTimeout 触发 ⇒ failed + timeout error + abort 下发', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  let wallCb = null;
+  const timers = {
+    setInterval: () => ({}), clearInterval: () => {},
+    setTimeout: (fn) => { wallCb = fn; return { unref() {} }; }, clearTimeout: () => {},
+  };
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers, wallTimeoutMs: 1000, log: NO_LOG });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  assert.ok(wallCb, '应挂了 wall timer');
+  await wallCb();
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.error.code, 'timeout');
+  assert.equal(r.termination.reason, 'timeout');
+  assert.equal(registry.get(runId).sentAbort, true);
+  assert.ok(registry.get(runId).terminated, '超时后应 terminate worker');
+});
+
+test('崩溃：Worker exit 非 0 且未收到 terminal ⇒ failed + worker_crashed', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  await registry.get(runId).crash(1);
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.termination.reason, 'worker_crashed');
+  assert.equal(ex.activeCount(), 0);
+});
+
+test('启动孤儿回收：queued/running/cancelling 遗留全标 failed(portal_restarted) + run_end', async () => {
+  const fp = makeFakePool({ bindings: new Map() });
+  const a = seedRun(fp, { status: 'queued' });
+  const b = seedRun(fp, { status: 'running' });
+  const c = seedRun(fp, { status: 'cancelling' });
+  const n = await recoverPortalRuns(fp.pool, { log: NO_LOG });
+  assert.equal(n, 3);
+  for (const { runId } of [a, b, c]) {
+    const r = fp.state.runs.get(runId);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.termination.reason, 'portal_restarted');
+    assert.equal(fp.state.events.filter((e) => e.type === 'run_end' && e.run_id === runId).length, 1);
+  }
+});
+
+test('backstop：running 但不在 live（进程重启后遗留）⇒ failed(portal_restarted)', async () => {
+  const fp = makeFakePool({ bindings: new Map() });
+  const orphan = seedRun(fp, { status: 'running' }); // 不在 live map
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker: makeFakeSpawn().spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  await ex.tick();
+  assert.equal(fp.state.runs.get(orphan.runId).status, 'failed');
+  assert.equal(fp.state.runs.get(orphan.runId).termination.reason, 'portal_restarted');
+});
+
+test('关闭 drain：stop() abort 在途 run，宽限期内收敛 + done resolve', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, shutdownGraceMs: 120 });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  const stopP = ex.stop();
+  // Worker 收到 shutdown/abort 后自行报 aborted（模拟 drain 内收敛）
+  await new Promise((r) => setImmediate(r));
+  await registry.get(runId).emitTerminal({ status: 'terminal', termination: { reason: 'aborted' }, usage: null, rounds: 0, finalText: '' });
+  await stopP;
+  const r = fp.state.runs.get(runId);
+  assert.ok(r.status === 'finished' || r.status === 'failed');
+  assert.equal(ex.activeCount(), 0);
+});
+
+test('关闭 drain 到点强收敛：Worker 不回终态 ⇒ stop 兜底 failed(portal_restarted)', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, shutdownGraceMs: 60 });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  await ex.stop(); // worker 不回终态 ⇒ 到点兜底
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.termination.reason, 'portal_restarted');
+  assert.ok(registry.get(runId).terminated);
+});
+
+test('并发上限：超限不拾取，终态后补位', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, concurrency: 2 });
+  const runs = [seedRun(fp, { userId }), seedRun(fp, { userId }), seedRun(fp, { userId }), seedRun(fp, { userId }), seedRun(fp, { userId })];
+  await ex.tick();
+  assert.equal(ex.activeCount(), 2, '并发上限 2');
+  // 释放一个
+  await registry.get(runs[0].runId).emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: null, rounds: 0, finalText: 'x' });
+  await ex.tick();
+  assert.equal(ex.activeCount(), 2, '补位后仍 2（第 3 个被拾起）');
+  assert.equal(fp.state.runs.get(runs[0].runId).status, 'finished');
+});
+
+test('单会话不重复：同会话两个 queued 只拾一个', async () => {
+  const userId = uuid();
+  const sessionId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, concurrency: 4 });
+  const r1 = seedRun(fp, { userId, sessionId });
+  const r2 = seedRun(fp, { userId, sessionId });
+  await ex.tick();
+  assert.equal(ex.activeCount(), 1, '同会话只起一个');
+  assert.equal(fp.state.runs.get(r1.runId).status, 'running');
+  assert.equal(fp.state.runs.get(r2.runId).status, 'queued', '第二个不动');
+});
+
+test('事件 tier 分流：assistant_delta 不落库（stream），round_end 落 run_events（durable）', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const pushed = [];
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, notify: (sid, evs) => pushed.push(...evs) });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  const h = registry.get(runId);
+  await h.emit({ type: 'assistant_delta', payload: { text: 'hi' } });
+  await h.emit({ type: 'round_end', payload: { final_text: 'r1' } });
+  // stream：不落 run_events，但推了 SSE 帧（seq=null）
+  assert.ok(!fp.state.events.some((e) => e.type === 'assistant_delta'), 'assistant_delta 不落库');
+  assert.ok(pushed.some((e) => e.type === 'assistant_delta' && e.seq === null));
+  // durable：落 run_events，带真实 seq
+  assert.ok(fp.state.events.some((e) => e.type === 'round_end' && e.run_id === runId), 'round_end 落库');
+  const durablePushed = pushed.find((e) => e.type === 'round_end');
+  assert.ok(durablePushed.seq > 0, 'durable 帧带真实 seq');
+});
+
+test('无绑定：provider 解析失败 ⇒ failed(llm_not_configured)，仍写 run_end', async () => {
+  const fp = makeFakePool({ bindings: new Map() }); // 无任何 binding
+  const { spawnWorker } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  const { runId } = seedRun(fp, { userId: uuid() });
+  await ex.tick();
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.error.code, 'llm_not_configured');
+  assert.equal(fp.state.events.filter((e) => e.type === 'run_end').length, 1);
+});

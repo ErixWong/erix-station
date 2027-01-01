@@ -82,7 +82,14 @@ export function createAgentProvider(config, deps = {}) {
  */
 export async function resolveAgentProviderConfig(pool, userId, { gatewayUrl = 'http://station-litellm:4000' } = {}) {
   const { getFdeLlmConfig } = await import('./llm.js');
-  const cfg = await getFdeLlmConfig(pool, userId);
+  // `getFdeLlmConfig` 在「主模型名为空」时会经 slot() **抛**（不是返回空 name）——对执行器来说
+  // 这等价于「没有可用绑定」：捕获成 null，由调用方 fail run（llm_not_configured），绝不让解析本身打死拾取。
+  let cfg = null;
+  try {
+    cfg = await getFdeLlmConfig(pool, userId);
+  } catch {
+    return null;
+  }
   const model = cfg?.main?.name;
   const apiKey = cfg?.api_key;
   if (!apiKey || !model) return null;
