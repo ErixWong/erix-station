@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 
-import { mapLoopEvent, toolCallDeltaPayload } from '../src/agent-run-worker.js';
+import { mapLoopEvent, toolCallDeltaPayload, createToolChannel, toToolContent, toToolErrorText, TOOL_PARALLEL_LIMIT, TOOL_REPLY_GRACE_MS } from '../src/agent-run-worker.js';
 
 // ── ① 纯函数映射口径 ────────────────────────────────────────────────────────────────
 test('mapLoopEvent：round_start/round_end/usage 契约字段与缺值口径', () => {
@@ -90,4 +90,114 @@ test('真 worker_threads 冒烟：provider 非法 ⇒ 脚本报 failed terminal 
   // 退出码：报完终态后退出即为成功（真实 agent-run 的 onWorkerExit 对「已 finalize 后 exit≠0」按已终态
   // 处理，不误判 worker_crashed）；此处只验「不挂死、报出终态」。0=正常退出，1=并发 store 拒绝。
   assert.ok(exitCode === 0 || exitCode === 1, `worker 应报完终态后退出（实得 exitCode=${exitCode}）`);
+});
+
+// ── ③ 工具通道（createToolChannel）：Worker 侧中继本体（评审 cp-2701011744-5p9h4c P2②）──────
+// 之前这段只被 fake Worker 的执行器测试间接触碰：并行配对、abort 断等、回包丢了兜工具错误
+// 这些分支没被直接钉过。工厂可注入 post/timers ⇒ 不起真 Worker、不碰 DB、不调 LLM 就能跑。
+const micro = async (n = 8) => { for (let i = 0; i < n; i += 1) await Promise.resolve(); };
+
+function makeChannel(opts = {}) {
+  const posted = [];
+  const timers = { setTimeout: (fn, ms) => { timers.fired.push(fn); return { ms, unref() {} }; }, clearTimeout: () => {}, fired: [] };
+  const channel = createToolChannel({ post: (m) => posted.push(m), runId: 'run_x', toolTimeoutMs: 60_000, timers, ...opts });
+  return { channel, posted, timers };
+}
+
+test('toolChannel：成功回包 ⇒ {content, success:true}；消息带 runId 与引擎的 callId', async () => {
+  const { channel, posted } = makeChannel();
+  const p = channel.executeTool({ id: 'tu_1', name: 'lookup', input: { q: 'a' } });
+  await micro();
+  assert.deepEqual(posted[0], { type: 'tool_call', runId: 'run_x', callId: 'tu_1', name: 'lookup', args: { q: 'a' } });
+  assert.equal(channel.handleResult({ callId: 'tu_1', ok: true, content: { text: 'hi' } }), true);
+  assert.deepEqual(await p, { content: '{"text":"hi"}', success: true }, '对象正文按 JSON 进 content（引擎只认字符串）');
+  assert.equal(channel.pendingSize(), 0);
+  assert.equal(channel.handleResult({ callId: 'tu_1', ok: true, content: 'again' }), false, '重复回包找不到等待者 ⇒ false（不重复结）');
+});
+
+test('toolChannel：error 回包 ⇒ 工具错误而不是抛错（run 不能因工具失败而死，§6.3）', async () => {
+  const { channel } = makeChannel();
+  const p = channel.executeTool({ id: 'tu_e', name: 'boom', input: {} });
+  await micro();
+  channel.handleResult({ callId: 'tu_e', ok: false, error: { name: 'CallerError', message: 'nope', code: 'caller_error' }, status: 'error' });
+  const r = await p;
+  assert.equal(r.success, false);
+  assert.match(r.content, /nope/);
+  assert.match(r.content, /caller_error/, 'code 要留在正文里给模型看');
+  assert.equal(toToolErrorText('plain'), 'plain');
+  assert.equal(toToolErrorText(null), 'caller tool call failed');
+  assert.equal(toToolContent(null), '');
+});
+
+test('toolChannel：abort ⇒ 在途等待被拒（code=tool_aborted），已 abort 的 signal 不再发消息', async () => {
+  const { channel, posted } = makeChannel();
+  const c1 = new AbortController();
+  const p = channel.executeTool({ id: 'tu_a', name: 't', input: {}, signal: c1.signal });
+  await micro();
+  assert.equal(posted.length, 1);
+  c1.abort();
+  await assert.rejects(p, (e) => e.code === 'tool_aborted');
+  assert.equal(channel.pendingSize(), 0);
+
+  const c2 = new AbortController();
+  c2.abort();
+  await assert.rejects(channel.executeTool({ id: 'tu_b', name: 't', input: {}, signal: c2.signal }), (e) => e.code === 'tool_aborted');
+  assert.equal(posted.length, 1, '已中止 ⇒ 不该再往主线程发一条没人收的调用');
+
+  const q = channel.executeTool({ id: 'tu_c', name: 't', input: {} });
+  await micro();
+  channel.rejectAll();
+  await assert.rejects(q, (e) => e.code === 'tool_aborted');
+});
+
+test('toolChannel：并行按 callId 配对且同时在飞 ≤4；结掉一个才放下一个', async () => {
+  const { channel, posted } = makeChannel();
+  const ids = ['c1', 'c2', 'c3', 'c4', 'c5'];
+  const results = new Map();
+  const ps = ids.map((id) => channel.executeTool({ id, name: 't', input: { n: id } }).then((r) => results.set(id, r)));
+  await micro();
+  assert.equal(posted.length, TOOL_PARALLEL_LIMIT, '第 5 条要排队（闸门在 Worker 侧）');
+  assert.deepEqual(posted.map((m) => m.callId), ['c1', 'c2', 'c3', 'c4']);
+
+  channel.handleResult({ callId: 'c3', ok: true, content: 'third' }); // 先答中间的
+  channel.handleResult({ callId: 'c1', ok: true, content: 'first' });
+  await micro();
+  assert.equal(results.get('c3').content, 'third');
+  assert.equal(results.get('c1').content, 'first');
+  assert.equal(results.has('c2'), false);
+  assert.deepEqual(posted.map((m) => m.callId), ['c1', 'c2', 'c3', 'c4', 'c5'], '腾出的额度给排队的调用');
+
+  for (const id of ['c2', 'c4', 'c5']) channel.handleResult({ callId: id, ok: true, content: id });
+  await Promise.all(ps);
+  assert.deepEqual([...results.entries()].map(([k, v]) => [k, v.content]), [['c3', 'third'], ['c1', 'first'], ['c2', 'c2'], ['c4', 'c4'], ['c5', 'c5']]);
+});
+
+test('toolChannel：回包一直不来 ⇒ 兜底成 tool_relay_lost 工具错误（不挂死），并释放额度', async () => {
+  const { channel, timers } = makeChannel();
+  const p = channel.executeTool({ id: 'tu_lost', name: 't', input: {} });
+  await micro();
+  assert.equal(timers.fired.length, 1);
+  timers.fired[0]();
+  const r = await p;
+  assert.equal(r.success, false);
+  assert.match(r.content, /tool_relay_lost/);
+  assert.equal(channel.replyCeilingMs, 60_000 + TOOL_REPLY_GRACE_MS);
+  assert.equal(channel.freeSlots(), TOOL_PARALLEL_LIMIT, '兜底结清后额度还回来');
+});
+
+test('toolChannel：缺 callId 用本地序号；limit 可注入（下限 1）；post 非函数 ⇒ 建通道即错', async () => {
+  const { channel, posted } = makeChannel({ limit: 1 });
+  const p = channel.executeTool({ name: 't', input: undefined });
+  await micro();
+  assert.equal(posted[0].callId, 'local-1');
+  assert.deepEqual(posted[0].args, {});
+  assert.equal(channel.freeSlots(), 0);
+  const p2 = channel.executeTool({ id: 'x' });
+  await micro();
+  assert.equal(posted.length, 1);
+  channel.handleResult({ callId: 'local-1', ok: true, content: 'ok' });
+  assert.equal((await p).content, 'ok');
+  channel.handleResult({ callId: 'x', ok: true, content: 'ok2' });
+  assert.equal((await p2).content, 'ok2');
+  assert.throws(() => createToolChannel({}), TypeError);
 });
