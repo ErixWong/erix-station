@@ -823,20 +823,24 @@ test('N1 新模式：task 落成子的首条用户消息（锚点行 + transcrip
   assert.equal(anchor.seq, 1, 'seq 走 allocSeq（last_seq +1），从 1 起');
   assert.equal(anchor.run_id, res.run_id, '锚点行挂到子 run 上（读侧要拿它做 run 归属）');
 
-  assert.equal(pool.transcript.length, 1, 'transcript 输入行写了（claim 取 task 文本读的就是它）');
-  const input = pool.transcript[0];
+  // #261231-09（方案 C）：预写不再落 `transcript_rounds`，而是 events 通道的 `input-pending` 行。
+  assert.equal(pool.transcript.length, 0, '预写不写 transcript_rounds 轮行（pending 语义）');
+  const pend = pool._channel.tables.events.filter((e) => e.kind === 'input-pending');
+  assert.equal(pend.length, 1, 'task 落为一条 input-pending 事件（claim 取 task 文本读的就是它）');
+  const input = pend[0];
   assert.equal(input.transcript_key, CHILD_UUID, 'transcript key = 子会话 id');
-  assert.equal(input.dedup_key, `${CHILD_UUID}:input:${anchor.id}`,
-    'dedupKey 形如 <子会话 id>:input:<messageId>（fetchInputTextByMessageId / getSession 投影都按这个键映射）');
-  assert.equal(input.record.messages[0].role, 'user');
-  assert.equal(input.record.messages[0].content[0].text, TASK, 'task 正文逐字进了输入行');
+  assert.equal(input.event_key, `input-pending:${anchor.id}`,
+    'eventKey 形如 input-pending:<messageId>（fetchInputTextByMessageId / getSession 投影都按这个键映射）');
+  assert.equal(input.payload.extId, anchor.id, 'payload.extId = 锁定的 messageId');
+  assert.equal(input.payload.message.role, 'user');
+  assert.equal(input.payload.message.content[0].text, TASK, 'task 正文逐字进了 pending 事件');
 
   // 顺序：task 的写发生在同一个事务里（不是「先提交会话再补消息」那种半途形状）
   assert.deepEqual(pool.txLog, ['BEGIN', 'COMMIT']);
   const sqlOf = (needle) => pool.sqlLog.findIndex((s) => s.includes(needle));
   assert.ok(sqlOf('INSERT INTO messages') > sqlOf('BEGIN'), '消息行在事务内');
-  assert.ok(sqlOf('INSERT INTO transcript_rounds') > sqlOf('INSERT INTO messages'), '先锚点再输入行（postMessage 的顺序）');
-  assert.ok(sqlOf('INSERT INTO transcript_rounds') < sqlOf('INSERT INTO run_queue'), '输入行在入队之前（同一父类红线）');
+  assert.ok(sqlOf('INSERT INTO transcript_events') > sqlOf('INSERT INTO messages'), '先锚点再 pending 事件（postMessage 的顺序）');
+  assert.ok(sqlOf('INSERT INTO transcript_events') < sqlOf('INSERT INTO run_queue'), 'pending 事件在入队之前（同一父类红线）');
 });
 
 test('N2 新模式：回完整子 ticket（子自己的 message_id / resume=false / attachments=[] / model 非空 / session_kind）', async () => {
@@ -1136,7 +1140,10 @@ test('N14b P1 第二道防线：谓词挡下后（撞主键之外的 0 行），
 test('N15 幂等①的第二支：既有子会话没有 transcript 输入行 ⇒ reason=task_anchor_missing', async () => {
   const pool = basePool();
   await callTask(pool);
-  pool.transcript.length = 0; // 锚点行在、transcript 输入行不在（历史数据/手工删过）
+  pool.transcript.length = 0; // 锚点行在、输入源都不在（历史数据/手工删过）
+  // #261231-09（方案 C）：pending 下「输入源」是 events 通道的 pending 行；要测「取不到 messageId ⇒ anchor_missing」
+  // 必须连 pending 事件一并抹掉（否则 messageId 仍能从 pending 行推出 ⇒ 变成 unreadable 而非 anchor_missing）。
+  pool._channel.tables.events.length = 0;
   const err = await expectError(callTask(pool), { status: 409, code: 'idempotency_conflict' });
   assert.equal(err.details.reason, 'task_anchor_missing',
     '取不到 message id 就说「锚点缺」，不要谎报成「内容不一致」');

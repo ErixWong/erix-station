@@ -129,7 +129,10 @@ export async function fetchInputTextByMessageId(executor, { sessionId, messageId
 async function fetchInputTextFromChannels(executor, sessionId, messageId) {
   const textOfMessage = (message) => {
     if (message === null || typeof message !== 'object') return null;
-    const texts = userTurnTexts(projectTranscriptForDisplay([{ round: 0, messages: [message] }]));
+    // 去 `meta`：宿主预写的 pending/物化消息带 `meta.source:'host-input'`，会让投影标 synthetic:true
+    // ⇒ `userTurnTexts` 排除它。这里取的是某个 messageId 的**真实用户输入**，不该被当合成跳过。
+    const plain = { role: message.role ?? 'user', content: message.content };
+    const texts = userTurnTexts(projectTranscriptForDisplay([{ round: 0, messages: [plain] }]));
     return texts.at(-1) ?? null;
   };
   // ① 已物化：messages 通道行按 `ext_id`（引擎写下的权威行）。
