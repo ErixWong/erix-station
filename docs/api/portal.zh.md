@@ -73,7 +73,7 @@
 | 管理 | `POST /api/admin/users/:id/totp-enroll` | 补绑/重绑 TOTP；新种子只在本次响应下发并强制重新登录 |
 | 管理 | `POST /api/admin/users/:login/tokens` | **签发 API 令牌**（#736 + #1324/#1340，§2.13）：代 FDE 签，`{name, scopes?, kind?}`⇒`201`（`kind` 默认 `agent_api`；其它值 ⇒ `400 validation_failed`；属主是 admin ⇒ `403 forbidden`），明文**仅此一次**；非 admin⇒`403 insufficient_role`，重名⇒`409 token_name_taken`，非空 scopes⇒`400 scopes_unsupported` |
 | 管理 | `GET /api/admin/users/:login/tokens` | **列出令牌**（#736 + #1324/#1340，§2.13）：可选 `?kind=container|agent_api` 过滤（非法 ⇒ `400 validation_failed`）；`{tokens:[{id,kind,container_id,container,name,scopes,created_at,last_used_at,revoked_at}]}`，**不返 hash**，含已吊销，按创建时间升序；不传 `kind` ⇒ 全列（含容器令牌） |
-| 管理 | `DELETE /api/admin/users/:login/tokens/:id` | **吊销令牌**（#736，§2.13）：幂等 `{status:"revoked", already_revoked}`；跨账号/查无⇒`404` |
+| 管理 | `DELETE /api/admin/users/:login/tokens/:id` | **吊销令牌**（#736 + #1362 切片 3c-2，§2.13）：幂等 `{status:"revoked", already_revoked, runs_cancelled}`；吊销同时**取消这把令牌的在飞 agent-api run**（#1362，§2.13.3）；跨账号/查无⇒`404` |
 | 管理 | `GET /api/admin/mail/settings` | **邮件通道配置：读**（#449，§4.12）。**永不返回口令**：只给 `hasPassword` 布尔；无行（未配置）也回 `200` + 默认 DTO |
 | 管理 | `PUT /api/admin/mail/settings` | **邮件通道配置：写**（#449，§4.12）。口令**只写**：键缺席 = 不修改、`null`/`""` = 清除；落库后缓存**立刻**失效（不等 60s TTL） |
 | 管理 | `POST /api/admin/mail/test` | **用已保存的配置发一封测试信**（#449，§4.12）。未启用 ⇒ `409 mail_not_configured`；每管理员 5 次/小时 |
@@ -1347,7 +1347,7 @@ station-portal user enable  --login <login>
   旋钮在 `config.authTokenMintRateLimit`（env `AUTH_TOKEN_MINT_RATE_LIMIT_MAX` /
   `_WINDOW_MS` / `_BLOCK_MS`，条目上限沿用共用的 `RATE_LIMIT_MAX_ENTRIES`）。
 - 成功 ⇒ `201 {id, name, scopes: [], created_at, token: "<明文，仅此一次>"}`。
-- 审计 `auth.token_created`，`details` 只 `{token_id, name, user}`（**不含 hash/明文**；审计动作原文 portal/src/http.js:2067）。
+- 审计 `auth.token_created`，`details` 只 `{token_id, name, user}`（**不含 hash/明文**；审计动作原文 portal/src/http.js:2187）。
 
 #### 2.13.2 `GET /api/admin/users/:login/tokens`（列表）
 - 可选 `?kind=container|agent_api` 过滤；其它值——**包括空串 `?kind=`**——⇒ `400 validation_failed`（`details.field='kind'`）；`kind` 缺省（不是空串）⇒ 全列（含容器令牌）。
@@ -1355,9 +1355,10 @@ station-portal user enable  --login <login>
   含已吊销，按创建时间升序；容器令牌 `container` = `{id, fde_name, container_name}`，否则 `null`；容器令牌 `name` 为 `null`）。**不审计**。
 
 #### 2.13.3 `DELETE /api/admin/users/:login/tokens/:id`（吊销）
-- 幂等：重复吊销返 `200 {status: "revoked", already_revoked: <bool>}`（第二次 `true`）。
+- 幂等：重复吊销返 `200 {status: "revoked", already_revoked: <bool>, runs_cancelled: <int>}`（第二次 `true`）。
+- **吊销会取消这把令牌的在飞 agent-api run**（#1362 切片 3c-2，`docs/design/agent-api.md` §7.1）：`revoked_at` 提交后（新请求已被认证缝拒绝，fail-closed），`portal/src/agent-run.js#cancelPortalRunsForToken` 把「`subject_type='agent_api'` 且 `subject_id` **等于这把令牌 id**」的会话上、`executor='portal'` 且处于 `queued`/`running`/`cancelling` 的 run 逐个收敛：该 run 的 pending 调用方工具调用置 `cancelled`（每条补一条排在 `run_end` 之前的 `agent_tool_result` 事件），run 转 `finished` 且 `termination.reason='aborted'`，`run_end` 恰写一条，并记一条 `agent_api.run_cancelled` 审计（`details` = `{session_id, run_id, token_id}`）。响应里的 `runs_cancelled` 就是这些 run 的条数。**作用域是令牌不是用户**：`kind='container'` 令牌没有这种会话（吊销它在这里什么都不取消，容器 run 仍归自己的租约/offboard 那套管），而 disable / offboard **用户**仍走 `provisioner#terminateActiveRuns`。`already` 分支同样调用（幂等：没有活跃 run 就零动作）；取消失败只告警——吊销本身已经提交（之后回带工具结果得 `409 tool_call_expired`，§2.18.7）。
 - 按 user 维度过滤：跨账号/查无该账号下这个令牌 ⇒ `404`（防横向吊销）。
-- 真吊销时审计 `auth.token_revoked`，`details` 同 2.13.1（审计动作原文 portal/src/http.js:2094）。
+- 真吊销时审计 `auth.token_revoked`，`details` 同 2.13.1（审计动作原文 portal/src/http.js:2242）。被取消的在飞 run 另记一条 `agent_api.run_cancelled`（见 §2.18 审计命名空间）。
 
 **实现**：业务在 `portal/src/api-tokens.js`（`mintToken` / `findActiveByToken` /
 `findActiveTokenForRouting` / `findApiTokenUser` / `touchToken` / `listTokens` / `revokeToken` / `revokeContainerTokens` / `ensureContainerToken`）；认证缝在 `http.js`
@@ -1454,9 +1455,9 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 不就绪 ⇒ `503` + 标准错误信封 `migration_failed`。**无需鉴权**（它就在路由分派之前），健康检查只看 `res.ok`、
 不解析 body。`version` 三格读不到时全是 `unknown`（#586）；本端点**不**报引擎版本（那在 §4.16）。
 
-### 2.18 Agent API 面：`/api/agent/*`（已实现——切片 1 + 2 + 3a + 3b：5 个端点 + SSE §2.18.5 + 工具结果 §2.18.7 + portal 执行器/Worker 与取消实际 abort + 调用方工具中继 + 工具面上的内置 `recall_read` 与 platform-fixed system prompt（切片 3c-1）；契约见 `docs/design/agent-api.md`）
+### 2.18 Agent API 面：`/api/agent/*`（已实现——切片 1 + 2 + 3a + 3b：5 个端点 + SSE §2.18.5 + 工具结果 §2.18.7 + portal 执行器/Worker 与取消实际 abort + 调用方工具中继 + 工具面上的内置 `recall_read` 与 platform-fixed system prompt（切片 3c-1）+ 令牌吊销取消在飞 run（切片 3c-2，§2.13.3）；契约见 `docs/design/agent-api.md`）
 
-> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。**切片 1（`portal/src/agent-api.js`）实现 §2.18.1–§2.18.4 与 §2.18.6（建会话 / 续会话 / 查状态 / 历史 / 取消）：run 以 `executor='portal'`、`status='queued'` 与 `tool_snapshot` 创建，**不排入 `run_queue`**（尚无执行器）。切片 2（#1359）补上 §2.18.5（SSE 事件流——复用 §5 会话 SSE 传输、属主 token 限定，额外补发 pending `agent_tool_call`）与 §2.18.7（工具结果端点——CAS `pending → done|error` + `agent_tool_result` 事件 + 审计，同事务）。切片 3a 已落地 portal run 执行器 / Worker / `runToolLoop` 与取消实际 abort（`portal/src/agent-run.js` + `portal/src/agent-run-worker.js`；见 `docs/design/agent-api.md` §9）。切片 3b 已落地调用方工具中继（`portal/src/agent-tools.js`）：模型发起的每一次工具调用会被写成一行 pending 的 `agent_tool_calls`，加**同 seq** 的 `agent_tool_call` 事件，加 `agent_api.tool_call` 审计——全部在同一个事务里——然后这个 run 就等下面的 §2.18.7。** **切片 3c-1 已落地剩下的「模型面前」部**：引擎工具面就是 caller 声明 + 内置 `recall_read`，没有第三样（`portal/src/agent-run-worker.js#createWorkerToolSurface`；它经 portal 的 store 读会话账本，**完全不经过 caller 中继**，因此不产生 `agent_tool_calls` 行也不写审计），system prompt 则是平台固定的版本化常量（`portal/src/agent-prompt.js`；caller 声明只以数据身份进入）。版本逐 run 记账：`run_start` 的 `run_events` payload 现在在 `tool_snapshot` 旁边带 `prompt_version`——**是一个不在 SSE 白名单的事件上的 additive 字段**，所以响应形状与流式契约都不变。 现有 session 路由拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。
+> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。**切片 1（`portal/src/agent-api.js`）实现 §2.18.1–§2.18.4 与 §2.18.6（建会话 / 续会话 / 查状态 / 历史 / 取消）：run 以 `executor='portal'`、`status='queued'` 与 `tool_snapshot` 创建，**不排入 `run_queue`**（尚无执行器）。切片 2（#1359）补上 §2.18.5（SSE 事件流——复用 §5 会话 SSE 传输、属主 token 限定，额外补发 pending `agent_tool_call`）与 §2.18.7（工具结果端点——CAS `pending → done|error` + `agent_tool_result` 事件 + 审计，同事务）。切片 3a 已落地 portal run 执行器 / Worker / `runToolLoop` 与取消实际 abort（`portal/src/agent-run.js` + `portal/src/agent-run-worker.js`；见 `docs/design/agent-api.md` §9）。切片 3b 已落地调用方工具中继（`portal/src/agent-tools.js`）：模型发起的每一次工具调用会被写成一行 pending 的 `agent_tool_calls`，加**同 seq** 的 `agent_tool_call` 事件，加 `agent_api.tool_call` 审计——全部在同一个事务里——然后这个 run 就等下面的 §2.18.7。** **切片 3c-1 已落地剩下的「模型面前」部**：引擎工具面就是 caller 声明 + 内置 `recall_read`，没有第三样（`portal/src/agent-run-worker.js#createWorkerToolSurface`；它经 portal 的 store 读会话账本，**完全不经过 caller 中继**，因此不产生 `agent_tool_calls` 行也不写审计），system prompt 则是平台固定的版本化常量（`portal/src/agent-prompt.js`；caller 声明只以数据身份进入）。版本逐 run 记账：`run_start` 的 `run_events` payload 现在在 `tool_snapshot` 旁边带 `prompt_version`——**是一个不在 SSE 白名单的事件上的 additive 字段**，所以响应形状与流式契约都不变。**切片 3c-2 落地了 §7.1 的「吊销」那一半**：吊销拥有某个 `agent_api` session 的令牌，就取消那个 session 的在飞 run（pending 工具调用 → `cancelled`，run → `finished` + `aborted`）——见 §2.13.3；调用方不需要改任何东西，只需知道被吊销的令牌到处都拿不到 `200` 了（对这样被取消的调用，§2.18.7 回 `409 tool_call_expired`）。 现有 session 路由拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。
 
 #### 2.18.1 `POST /api/agent/sessions` — 创建 session（可选启动首个 run）
 
@@ -1497,7 +1498,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 - 胜出写入的 `agent_tool_result` 事件会推送在线 SSE 客户端（提交后 best-effort；漏推靠重连补发覆盖）。它同时会叫醒同进程里等这一次调用的中继（`portal/src/agent-tools.js`），所以模型立即拿到结果，不必等兜底轮询（切片 3b）。
 - 同一规范化结果幂等 ⇒ `200`（不新增事件/审计）；对已解决的 call 回传不同结果 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`（不改行，迟到结果记 `agent_api.tool_result` 审计，`status=timeout|cancelled`）。
 - 结果正文入模型上下文前裁到 20 KiB（头 12 KiB + 尾 8 KiB，UTF-8 字节边界安全）（§6.4）。
-- 谁在这里等（切片 3b）：portal 执行器会中继模型发的每一次调用方工具调用——它写那行 pending（§2.18.5 的 `agent_tool_call` 事件就是同一个事务产出的），默认最多等 60s，拿不到回答就给模型一条**工具错误**（run 继续跑）。run 因任何原因收尾（取消、超时、崩溃、关闭、offboard）时，它仍 pending 的调用会被置 `cancelled`，之后回传到本端点会被拒 `409 tool_call_expired`。
+- 谁在这里等（切片 3b）：portal 执行器会中继模型发的每一次调用方工具调用——它写那行 pending（§2.18.5 的 `agent_tool_call` 事件就是同一个事务产出的），默认最多等 60s，拿不到回答就给模型一条**工具错误**（run 继续跑）。run 因任何原因收尾（取消、超时、崩溃、关闭、offboard，**或属主的令牌被吊销**——§2.13.3）时，它仍 pending 的调用会被置 `cancelled`，之后回传到本端点会被拒 `409 tool_call_expired`。
 
 > 错误信封与通用码见 §1.1/§1.2；本面专属码（`session_not_found`、`tool_call_not_found`、`run_in_progress`、`no_active_run`、`tool_call_already_resolved`、`tool_call_expired`）与完整形状见 `docs/design/agent-api.md` §3。v1 没有 session 列表端点。
 
