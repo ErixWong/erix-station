@@ -363,3 +363,75 @@ test('真库：offboard 真跑 terminateActiveRuns ⇒ portal run 终态 + pendi
     assert.equal(err?.code, 'tool_call_expired', 'offboard 后 caller 的回带被拒（§6.6）');
   });
 });
+
+// ── ③ 竞态腿（评审 cp-2701011809-6yze8f P1）：beginCall 与终态化必须二选一 ──────────────────
+// fake pool 里两条语句的顺序是假的；只有真 PG 的行锁能钉住「谁先提交谁说话」：
+//   · 终态化先持 runs 锁并提交 ⇒ beginCall 醒来看见终态 ⇒ 一行都不写（不会在 run_end 之后冒出 pending）；
+//   · beginCall 先提交 ⇒ 终态化的 `pending → cancelled` 一定扫到它（run_end 之后不留 pending、不留新事件）。
+
+test('真库竞态：终态化先占 runs 锁 ⇒ beginCall 阻塞后看见终态，一行都不写', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const { userId, sessionId, runId } = await seed(pool, { login: 'atcdb-race-refuse' });
+    const seqBefore = (await pool.query('SELECT last_seq FROM chat_sessions WHERE id = $1', [sessionId])).rows[0].last_seq;
+    const relay = makeRelay(pool);
+
+    // 另一个写者：拿住 runs 锁并把 run 终态化（等价 finalizeTerminal / terminateActiveRuns 抢先提交）。
+    const holder = await pool.connect();
+    await holder.query('BEGIN');
+    await holder.query('SELECT status FROM runs WHERE id = $1 FOR UPDATE', [runId]);
+    await holder.query(
+      `UPDATE runs SET status = 'finished', termination = '{"reason":"aborted"}'::jsonb, ended_at = now() WHERE id = $1`,
+      [runId],
+    );
+
+    const begun = relay.beginCall({ sessionId, runId, actorId: userId, toolName: 'late', args: { q: 1 } });
+    await new Promise((r) => setTimeout(r, 250)); // 这段时间里 beginCall 必须卡在 runs 锁上
+    // ⚠ 夹具池 max=2（holder + 被锁住的 beginCall 各占一条）：断言走 holder 这条连接，别向池再要第三条。
+    assert.equal((await holder.query('SELECT count(*)::int AS n FROM agent_tool_calls WHERE run_id = $1', [runId])).rows[0].n, 0,
+      '阻塞期间不插行');
+    assert.equal(Number((await holder.query('SELECT last_seq FROM chat_sessions WHERE id = $1', [sessionId])).rows[0].last_seq), Number(seqBefore),
+      '阻塞期间连号都没发（锁在 allocSeq 之前）');
+
+    await holder.query('COMMIT');
+    holder.release();
+    const res = await begun;
+    assert.equal(res.callId, null);
+    assert.equal(res.outcome.ok, false);
+    assert.equal(res.outcome.error.code, 'tool_run_finished');
+    assert.equal(res.outcome.status, 'error');
+    assert.equal((await pool.query('SELECT count(*)::int AS n FROM agent_tool_calls WHERE run_id = $1', [runId])).rows[0].n, 0,
+      '终态之后不写 pending ⇒ 没有漏取消的行、没有 run_end 之后冒出的事件');
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM run_events WHERE run_id = $1 AND type = 'agent_tool_call'`, [runId])).rows[0].n, 0);
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM audit_log WHERE action = 'agent_api.tool_call'`, [])).rows[0].n, 0);
+    assert.equal(Number((await pool.query('SELECT last_seq FROM chat_sessions WHERE id = $1', [sessionId])).rows[0].last_seq), Number(seqBefore),
+      '被拒的调用不发号');
+  });
+});
+
+test('真库竞态：beginCall 先提交 ⇒ 并发跑的 terminateActiveRuns 一定把它 cancelled（run_end 后无 pending/无新事件）', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const { userId, sessionId, runId } = await seed(pool, { login: 'atcdb-race-win' });
+    const relay = makeRelay(pool);
+    // 故意不 await 两者：谁先提交都行，判据是「事后既无 pending，也无排在 run_end 之后的事件」。
+    const begun = relay.beginCall({ sessionId, runId, actorId: userId, toolName: 'race', args: {} });
+    const ending = terminateActiveRuns(pool, { userId, log: NO_LOG });
+    const { callId } = await begun;
+    const runEnds = await ending;
+
+    assert.equal(runEnds.length, 1);
+    assert.equal((await readCall(pool, callId)).status, 'cancelled', '先落账的行被终态事务扫到');
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM agent_tool_calls WHERE run_id = $1 AND status = 'pending'`, [runId])).rows[0].n, 0,
+      'run 结束后不留 pending');
+    const ends = await eventsOf(pool, runId, 'run_end');
+    assert.equal(ends.length, 1);
+    const later = (await pool.query(`SELECT count(*)::int AS n FROM run_events WHERE run_id = $1 AND seq > $2`, [runId, ends[0].seq])).rows[0].n;
+    assert.equal(later, 0, 'run_end 之后没有事件（包括不会晚到一步的取消事件）');
+    assert.equal((await eventsOf(pool, runId, 'agent_tool_result')).length, 1);
+
+    let err = null;
+    try {
+      await __internals.submitToolCallResult(pool, { userId, subjectId: `subject-atcdb-race-win`, sessionId, callId, body: { ok: true, content: 'late' } });
+    } catch (e) { err = e; }
+    assert.equal(err?.code, 'tool_call_expired', '被取消的行不再接受迟到结果');
+  });
+});

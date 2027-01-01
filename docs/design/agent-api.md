@@ -241,7 +241,7 @@ The run loop executes **in the portal process** as a library:
 
 - **Portal → Worker**: one `init` message `{runId, sessionId, provider: {baseUrl, apiKey, model, headers}, toolDeclarations (sanitized), limits}`; abort is delivered through a `MessagePort`/`SharedArrayBuffer` signal (or an `abort` message). The API key travels only in the `init` message, stays in Worker memory, and is never logged or written to disk.
 - **Worker → portal**: `event` (durable/stream events; `seq` is allocated by the portal, never by the Worker), `tool_call` `{runId, callId, name, args}` (`callId` is the engine's `tool_use` id, so the reply pairs by it), `terminal` `{status, termination, usage, error}`.
-- **Portal → Worker**: `tool_result` `{callId, ok, content}` on success, `{callId, ok:false, error: {name, message, code, retryable}, status}` on failure; `abort`; `shutdown`. The Worker maps these onto the engine's canonical shapes — `{content, success: true}` / `{content, success: false}` — so a failed tool is a **tool error the model sees**, never a crashed run (§6.3).
+- **Portal → Worker**: `tool_result` `{callId, ok, content}` on success, `{callId, ok:false, error: {name, message, code, retryable}, status}` on failure; `abort`; `shutdown`. `status` is **always present on failures** and uses the row's word list (`timeout` | `cancelled` | `error`). The Worker maps these onto the engine's canonical shapes — `{content, success: true}` / `{content, success: false}` — so a failed tool is a **tool error the model sees**, never a crashed run (§6.3).
 - **Errors**: serialized as `{name, message, code}` only (no stack with secrets/paths); the portal watches the Worker `exit` event and marks the run `failed` with a `worker_crashed`-style error. Tool calls pair by `callId`; at most **4** are in flight at once (the gate sits on the Worker, because the main thread holds no slot while it waits), and a reply that never arrives becomes `tool_relay_lost` after `toolTimeoutMs + 15 s`. `abort` / `shutdown` reject the in-flight waits (`tool_aborted`).
 
 ## 6. Caller-provided tools
@@ -264,7 +264,7 @@ Nothing else. Explicitly absent: `readFile` / `searchText` / `tree` / `edit` / `
 
 1. The model emits a tool call for a caller tool.
 2. The Worker's tool executor routes it to `agent-tools.js` (in-process; the Worker reports the call to the portal executor — the **portal executor is the single writer** of `agent_tool_calls` and `run_events`).
-3. The portal inserts an `agent_tool_calls` row (`status='pending'`, `seq` allocated) and emits an `agent_tool_call` event (`call_id`, `tool`, `args`) persisted in `run_events`.
+3. The portal inserts an `agent_tool_calls` row (`status='pending'`, `seq` allocated) and emits an `agent_tool_call` event (`call_id`, `tool`, `args`) persisted in `run_events`. **Same transaction, run row locked first** (`SELECT status FROM runs … FOR UPDATE`): only an active run (`queued` / `running`) gets a row, and a run that is already terminal (or `cancelling`) makes this step write nothing at all — the Worker just gets a structured tool error. With the lock order `runs → … → chat_sessions` (the one every terminal-convergence path uses), “insert a pending call” and “terminate the run and sweep its pending calls” are mutually exclusive, so a call can never slip in after `run_end`.
 4. The **caller executes** the tool in its own environment (its database, its internal system) and calls `POST /api/agent/sessions/:id/tool-calls/:call_id/result` with `{ok, content}` or `{ok:false, error}`.
 5. The portal records the result (`status='done'` / `'error'`, CAS on `status='pending'`), assigns a `seq`, emits `agent_tool_result`, and wakes the waiting run.
 6. The Worker receives the result and continues `runToolLoop`; the tool call and its result are part of the session history.
@@ -278,6 +278,7 @@ The platform never executes caller tools and never holds caller credentials.
 - A result arriving after timeout/cancel: `409 tool_call_expired`, audited (`agent_api.tool_result`, `status` = `timeout`/`cancelled`), no state change.
 - Duplicate results for the same `call_id`: first write wins (CAS on `pending`); a later identical normalized result is idempotent `200` (no new event/audit), a different result gets `409 tool_call_already_resolved`.
 - Cancel: all `pending` calls on the session become `cancelled`; the run aborts.
+- A call that races its own run's termination loses cleanly: `beginCall` waits on the run row, sees the terminal status, and returns a tool error (`tool_run_finished`, `status='error'`) without writing a row, an event or an audit — while a call that committed first is always swept to `cancelled` by the terminating transaction. No `pending` row and no event can outlive `run_end`.
 - Caller disconnect: reconnecting the SSE stream with `Last-Event-ID` replays the `agent_tool_call` events; a first connection also receives the pending ones (§3.4).
 
 ### 6.4 Result handling and safety

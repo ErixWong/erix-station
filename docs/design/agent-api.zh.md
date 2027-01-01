@@ -241,7 +241,7 @@ run 循环以**库**的形式在 **portal 进程**里跑：
 
 - **portal → Worker**：一条 `init` 消息 `{runId, sessionId, provider: {baseUrl, apiKey, model, headers}, toolDeclarations（已清洗）, limits}`；中止经 `MessagePort`/`SharedArrayBuffer` 信号（或 `abort` 消息）送达。apiKey 只经 `init` 传入，只留在 Worker 内存，永不写日志/落盘。
 - **Worker → portal**：`event`（持久/流式事件；`seq` 由 portal 分配，不由 Worker 分配）、`tool_call` `{runId, callId, name, args}`（`callId` 就是引擎的 `tool_use` id，回包靠它配对）、`terminal` `{status, termination, usage, error}`。
-- **portal → Worker**：`tool_result` 成功时 `{callId, ok, content}`、失败时 `{callId, ok:false, error: {name, message, code, retryable}, status}`；`abort`；`shutdown`。Worker 把它们接成引擎认的规范形——`{content, success: true}` / `{content, success: false}`——所以失败的工具是模型看得懂的一条**工具错误**，不是挂掉的 run（§6.3）。
+- **portal → Worker**：`tool_result` 成功时 `{callId, ok, content}`、失败时 `{callId, ok:false, error: {name, message, code, retryable}, status}`；`abort`；`shutdown`。Worker 把它们接成引擎认的规范形——`{content, success: true}` / `{content, success: false}`——所以失败的工具是模型看得懂的一条**工具错误**，不是挂掉的 run（§6.3）。两者都带 `status`：**失败时必有**，且用行的那套词表（`timeout` | `cancelled` | `error`）。
 - **错误**：只序列化 `{name, message, code}`（不带密钥/路径的 stack）；portal 监听 Worker `exit` 事件，把 run 标 `failed` + `worker_crashed` 类错误。工具调用按 `callId` 配对；同时在飞的**最多 4 个**（闸门设在 Worker 侧，因为主线程等结果时不占额度），回包一直不来则在 `toolTimeoutMs + 15s` 后变成 `tool_relay_lost`。`abort` / `shutdown` 会拒掉在途的等待（`tool_aborted`）。
 
 ## 6. 调用方自带工具
@@ -264,7 +264,7 @@ agent API 会话里模型能看到的只有：
 
 1. 模型发起某个调用方工具的 tool call。
 2. Worker 的工具执行器把它路由给 `agent-tools.js`（进程内；Worker 把调用报给 portal 执行器——`agent_tool_calls` 与 `run_events` 的**唯一写方是 portal 执行器**）。
-3. portal 插一行 `agent_tool_calls`（`status='pending'`，分配 `seq`），并发 `agent_tool_call` 事件（`call_id`、`tool`、`args`）落 `run_events`。
+3. portal 插一行 `agent_tool_calls`（`status='pending'`，分配 `seq`），并发 `agent_tool_call` 事件（`call_id`、`tool`、`args`）落 `run_events`。**同一个事务里先锁 run 行**（`SELECT status FROM runs … FOR UPDATE`）：只有活跃的 run（`queued` / `running`）才有资格插这一行，已终态（或已在 `cancelling`）的 run 一律不写——Worker 只拿到一条结构化工具错误。锁序 `runs → … → chat_sessions`（与所有终态化路径同序）把「插 pending」与「终态化并扫 pending」变成互斥，于是谁都不能在 `run_end` 之后再插进来一条调用。
 4. **调用方自己执行**该工具（它自己的数据库、内部系统），然后 `POST /api/agent/sessions/:id/tool-calls/:call_id/result`，体为 `{ok, content}` 或 `{ok:false, error}`。
 5. portal 落结果（`status='done'` / `'error'`，对 `status='pending'` 做 CAS）、分配 `seq`、发 `agent_tool_result`、唤醒等待中的 run。
 6. Worker 收到结果继续 `runToolLoop`；该工具调用及其结果成为会话历史的一部分。
@@ -278,6 +278,7 @@ agent API 会话里模型能看到的只有：
 - 超时/取消之后才到的结果：`409 tool_call_expired`，审计（`agent_api.tool_result`，`status` = `timeout`/`cancelled`），不改状态。
 - 同一 `call_id` 重复回传：先到先得（对 `pending` 的 CAS）；同一规范化结果幂等 `200`（不新增事件/审计），不同结果 `409 tool_call_already_resolved`。
 - 取消：该会话所有 `pending` 调用置 `cancelled`；run 中止。
+- 一条调用与自己 run 的终态化撞车时输得很干净：`beginCall` 在 run 行上等待，醒来看见终态就直接返回工具错误（`tool_run_finished`，`status='error'`），行 / 事件 / 审计一律不写；而先提交的那一条一定会被终态事务扫成 `cancelled`。于是 `run_end` 之后既不会留 pending 行，也不会再冒出事件。
 - 调用方断线：带 `Last-Event-ID` 重连 SSE 即重放 `agent_tool_call` 事件；首连也会收到 pending 的那些（§3.4）。
 
 ### 6.4 结果处理与安全

@@ -241,12 +241,28 @@ export function createToolRelay(opts = {}) {
     try { notify(sessionId, [event]); } catch { /* 在线连接断开等 */ }
   }
 
-  /** ① 落账：pending 行 + 同 seq 事件 + 审计（一事务），COMMIT 后推 SSE。 */
+  /**
+   * ① 落账：先锁 run 行判活跃态 → pending 行 + 同 seq 事件 + 审计（一事务），COMMIT 后推 SSE。
+   * @returns {Promise<{callId:string|null, seq:number|null, outcome:object|null}>}
+   *   run 不在 `queued`/`running` ⇒ `{callId:null, outcome:结构化工具错误}`（什么都不写，不用去等）。
+   */
   async function beginCall({ sessionId, runId, toolName, args, actorId = null }) {
     const callId = newId('atc');
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      // **先锁 run 行**（与 `finalizeTerminal` / `terminateActiveRuns` 同锁序：runs → … → chat_sessions）。
+      // 这一步把「插 pending」与「终态化 + 扫 pending」在数据库里做成二选一：
+      //   · 我们先到 ⇒ 提交后终态事务拿不到 runs 锁时会等我们，随后它的 `pending → cancelled` 一定扫到这一行；
+      //   · 它先到 ⇒ 我们拿到锁时看见的已是终态 ⇒ 不插行、不写事件/审计（直接拒）。
+      // 不锁就会漏：fire-and-forget 的中继可能在 run_end 之后才提交 pending ⇒ 行永久 pending、
+      // SSE 每次重连都补发一条死调用、迟到结果还能被接走。
+      const runRow = await client.query(`SELECT status FROM runs WHERE id = $1 FOR UPDATE`, [runId]);
+      const runStatus = runRow.rows?.[0]?.status ?? null;
+      if (!ACTIVE_RUN_STATUSES.has(runStatus)) {
+        await client.query('COMMIT');
+        return { callId: null, seq: null, outcome: refusedOutcome(runStatus) };
+      }
       const seq = await allocSeq(client, sessionId);
       await client.query(
         `INSERT INTO agent_tool_calls (id, call_id, session_id, run_id, seq, tool_name, args, status, created_at)
@@ -256,7 +272,7 @@ export function createToolRelay(opts = {}) {
       const ledger = await insertToolCallLedgerTx(client, { sessionId, runId, callId, toolName, args, seq, actorId });
       await client.query('COMMIT');
       pushNotify(sessionId, { seq: ledger.seq, ts: ledger.ts, run_id: runId, type: 'agent_tool_call', payload: ledger.payload });
-      return { callId, seq };
+      return { callId, seq, outcome: null };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       throw err;
@@ -378,8 +394,10 @@ export function createToolRelay(opts = {}) {
    * @returns {Promise<{ok:boolean, content?:any, error?:object, status:string}>}
    */
   async function relayCall({ sessionId, runId, actorId = null, name, args, signal }) {
-    const { callId } = await beginCall({ sessionId, runId, toolName: name, args, actorId });
-    return await waitForResult({ sessionId, runId, callId, signal });
+    const begun = await beginCall({ sessionId, runId, toolName: name, args, actorId });
+    // run 已不在活跃态 ⇒ beginCall 一律不写，直接拿它的结构化结果（不去等一个不存在的行）。
+    if (begun.outcome) return begun.outcome;
+    return await waitForResult({ sessionId, runId, callId: begun.callId, signal });
   }
 
   /**
@@ -414,9 +432,32 @@ export function createToolRelay(opts = {}) {
   return { relayCall, cancelPending, beginCall, waitForResult, timeoutMs, pollMs };
 }
 
-/** 引擎侧的「工具错误结果」：`{content, success:false}` 是规范形状（`is_error` 由引擎推导），run 继续。 */
-function toolErrorResult(message, code) {
-  return { ok: false, error: { name: code === 'tool_cancelled' ? 'ToolCancelled' : 'ToolError', message, code, retryable: code === 'tool_timeout' } };
+/** 失败结果的 `status`：跟 `agent_tool_calls.status` 同一套词表（timeout | cancelled | error，§5.7）。 */
+export function statusForToolError(code) {
+  if (code === 'tool_timeout') return 'timeout';
+  if (code === 'tool_cancelled') return 'cancelled';
+  return 'error';
+}
+
+/** 引擎侧的「工具错误结果」：`{content, success:false}` 是规范形状（`is_error` 由引擎推导），run 继续。**任何**失败结果都带 `status`（Worker/文档都按它判成因，不留 `undefined`）。 */
+function toolErrorResult(message, code, status = statusForToolError(code)) {
+  return {
+    ok: false,
+    error: { name: code === 'tool_cancelled' ? 'ToolCancelled' : 'ToolError', message, code, retryable: code === 'tool_timeout' },
+    status,
+  };
+}
+
+// 只有这两种状态可以插 pending（`cancelling` 不算：abort 已发出，再插一行只是多一个要收的尾）。
+const ACTIVE_RUN_STATUSES = new Set(['queued', 'running']);
+
+/**
+ * run 不在活跃态时 `beginCall` 的拒收结果（不插行、不写事件/审计）。
+ * `status`：cancelling → `cancelled`；已终态/run 不在 → `error`（按上面的词表：既不是超时也不是本次被取消）。
+ */
+function refusedOutcome(runStatus) {
+  if (runStatus === 'cancelling') return toolErrorResult('run is being cancelled', 'tool_cancelled');
+  return toolErrorResult(`run is no longer active (status: ${runStatus ?? 'not found'})`, 'tool_run_finished');
 }
 
 /** DB 行 → 回给 Worker 的结果（`result`/`error` 已被结果端点按 §6.4 裁到 20KiB，这里不再裁）。 */

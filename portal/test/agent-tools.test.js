@@ -27,6 +27,7 @@ function makeFakePool() {
     events: [],               // {run_id,session_id,seq,client_event_id,type,payload}
     auditRows: [],            // {actor_id, action, target, details}
     queries: [],
+    runStatuses: new Map(),   // runId → 状态（缺省 'running'；显式 null ⇒ run 行不存在）
   };
 
   function rows(sql, params = []) {
@@ -34,6 +35,13 @@ function makeFakePool() {
     state.queries.push(s);
 
     if (s.startsWith('BEGIN') || s.startsWith('COMMIT') || s.startsWith('ROLLBACK')) return [];
+
+    // run 状态：beginCall 先锁 run 行（与终态化同锁序），不在 queued/running 就不插 pending
+    if (s.includes('SELECT status FROM runs WHERE id = $1 FOR UPDATE')) {
+      const st = state.runStatuses.get(params[0]);
+      if (st === undefined) return [{ status: 'running' }];
+      return st === null ? [] : [{ status: st }];
+    }
 
     // allocSeq
     if (s.includes('SET last_seq = last_seq + 1')) {
@@ -367,3 +375,83 @@ test('已终态的行不再等待：done 行直接回结果（取消/超时后�
 });
 
 function callIdSeq(fp, callId) { return fp.state.toolCalls.get(callId).seq; }
+
+// ── ⑤ beginCall 与 run 终态化的串行（评审 cp-2701011809-6yze8f P1）───────────────────────
+// 中继是 fire-and-forget，而终态化会「扫 pending」——两者必须二选一，否则在 run_end 之后提交的
+// pending 行永远没人取消（SSE 每次重连补发死调用、迟到结果还能被接走）。手段：beginCall 在同一
+// 事务里先 `SELECT status FROM runs … FOR UPDATE`（与 finalizeTerminal/terminateActiveRuns 同锁序）。
+// 这里的 fake pool 不阻塞，钉的是「看见非活跃态就一律不写」；真锁的先后由 `agent-tools-db.test.js` 钉。
+
+test('beginCall：run 已终态 ⇒ 一律不写（行/事件/审计都零），回 tool_run_finished', async () => {
+  const fp = makeFakePool();
+  const sessionId = seedSession(fp);
+  const runId = uuid();
+  fp.state.runStatuses.set(runId, 'finished');
+  const { relay } = makeRelay(fp);
+
+  const out = await relay.relayCall({ sessionId, runId, toolName: 'lookup', args: { q: 1 } });
+  assert.equal(out.ok, false);
+  assert.equal(out.error.code, 'tool_run_finished');
+  assert.equal(out.status, 'error', '§5.7 词表：既不是超时也不是本次被取消 ⇒ error');
+  assert.equal(fp.state.toolCalls.size, 0, '不插 pending 行');
+  assert.equal(fp.state.events.length, 0, '不写 agent_tool_call 事件（也就没有 run_end 之后冒出来的事件）');
+  assert.equal(fp.state.auditRows.length, 0, '不写审计');
+  assert.deepEqual(fp.state.sessions.get(sessionId).last_seq, 7, '没发号（不占会话游标）');
+});
+
+test('beginCall：run 正在 cancelling ⇒ 拒收为 cancelled；run 行不存在同样拒（不插孤儿行）', async () => {
+  const fp = makeFakePool();
+  const sessionId = seedSession(fp);
+  const { relay } = makeRelay(fp);
+  fp.state.runStatuses.set('run_cancelling', 'cancelling');
+  const a = await relay.relayCall({ sessionId, runId: 'run_cancelling', toolName: 't', args: {} });
+  assert.equal(a.error.code, 'tool_cancelled');
+  assert.equal(a.status, 'cancelled');
+
+  fp.state.runStatuses.set('run_missing', null);
+  const b = await relay.relayCall({ sessionId, runId: 'run_missing', toolName: 't', args: {} });
+  assert.equal(b.error.code, 'tool_run_finished');
+  assert.match(b.error.message, /not found/);
+  assert.equal(fp.state.toolCalls.size, 0);
+
+  fp.state.runStatuses.set('run_failed', 'failed');
+  assert.equal((await relay.relayCall({ sessionId, runId: 'run_failed', toolName: 't', args: {} })).error.code, 'tool_run_finished');
+  assert.equal(fp.state.toolCalls.size, 0);
+});
+
+test('beginCall：queued 也算活跃（拾取前的一瞬也要能落账），running 正常落账', async () => {
+  const fp = makeFakePool();
+  const sessionId = seedSession(fp);
+  const { relay } = makeRelay(fp);
+  fp.state.runStatuses.set('run_queued', 'queued');
+  const r = await relay.beginCall({ sessionId, runId: 'run_queued', toolName: 't', args: {} });
+  assert.ok(r.callId, 'queued 时照旧插 pending');
+  assert.equal(r.outcome, null);
+  assert.equal(fp.state.toolCalls.size, 1);
+});
+
+test('失败结果一律带 status：timeout / cancelled / error 三档（不留 undefined）', async () => {
+  const fp = makeFakePool();
+  const sessionId = seedSession(fp);
+  const runId = uuid();
+  const { relay } = makeRelay(fp, { toolTimeoutMs: 5 });
+  const timed = await relay.relayCall({ sessionId, runId, toolName: 'slow', args: {} });
+  assert.equal(timed.error.code, 'tool_timeout');
+  assert.equal(timed.status, 'timeout');
+  assert.equal(fp.state.toolCalls.get([...fp.state.toolCalls.keys()][0]).status, 'timeout');
+
+  const fp2 = makeFakePool();
+  const s2 = seedSession(fp2);
+  const r2 = uuid();
+  const { relay: relay2 } = makeRelay(fp2);
+  const begun = await relay2.beginCall({ sessionId: s2, runId: r2, toolName: 'x', args: {} });
+  const waiting = relay2.waitForResult({ sessionId: s2, runId: r2, callId: begun.callId });
+  await relay2.cancelPending({ sessionId: s2, runId: r2 });
+  const cancelled = await waiting;
+  assert.equal(cancelled.error.code, 'tool_cancelled');
+  assert.equal(cancelled.status, 'cancelled');
+
+  const missing = await relay2.waitForResult({ sessionId: s2, runId: r2, callId: 'atc_nosuchcall' });
+  assert.equal(missing.error.code, 'tool_call_not_found');
+  assert.equal(missing.status, 'error', '行没了也算 error（既非超时也非本次取消）');
+});

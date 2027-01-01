@@ -298,6 +298,8 @@ export function createPortalRunExecutor(opts = {}) {
       result = {
         ok: false,
         error: { name: err?.name ?? 'Error', message: String(err?.message ?? err), code: err?.code ?? 'tool_relay_failed', retryable: false },
+        // §5.7：失败回包必带 `status`（中继自己抛错 = 工具错误，不是超时也不是本次被取消）。
+        status: 'error',
       };
     }
     // 回带时 run 可能已 settle（终态已收敛）——那时 `live` 里没有 entry，结果就丢掉（账已落，
