@@ -377,7 +377,7 @@ export function createStationDelegation(o = {}) {
    * issue #1369 M2.4 + #1373：**三态**同步存活谓词（0.40.1 `capacity.js` 的 `reclaimReason`）：
    *   1. 本进程刚派发且未终态（`detachedLive`）⇒ `true`（保留；**即使租约超龄也不得回收，活就是活**）；
    *   2. 本进程已确知死（`detachedKnownDead`：明确拒绝已清理 / 已报终态）⇒ `false`（可回收）；
-   *   3. 其余（本进程从未派过 ⇒ 多半是**别的父 run 的子**或旧残留）：查盘上租约的 `acquiredAt`（#1373 兑底）：
+   *   3. 其余（本进程从未派过 ⇒ 多半是**别的父 run 的子**或旧残留）：查盘上租约的 `acquiredAt`（#1373 兜底）：
    *      · 找到且 `clock() - acquiredAt > UNKNOWN_LEASE_MAX_AGE_MS`（300s）⇒ `false`（可回收）；
    *      · 否则 `undefined`（未知且未超龄 ⇒ fail-safe 保留）。
    *   上游 `reclaimReason` 把 `isRunAlive` 的返回值 `=== false` 当 `run-dead`（优先于 pid），
@@ -470,7 +470,7 @@ export function createStationDelegation(o = {}) {
   /**
    * 明确拒绝时的本地清理：用上游 `recordChildTerminal`（与 agentd 同口径）把本地名册标终态
    * （`ok:false` ⇒ state `failed`）+ 释放租约；**best-effort**，失败只 warn、不掩盖 tool error。
-   * 不写 portal（ticket 之后失败 agentd 已有 `failChildRowBestEffort` 兑底）。
+   * 不写 portal（ticket 之后失败 agentd 已有 `failChildRowBestEffort` 兜底）。
    */
   function cleanupRejectedDispatch(childRunId, message) {
     try {

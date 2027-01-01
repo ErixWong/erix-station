@@ -265,15 +265,16 @@ test('#1373 未知租约未超龄（age = 阈值-1ms）⇒ isRunAlive=undefined�
 });
 
 test('#1373 已知活（detachedLive）即使租约超龄 ⇒ isRunAlive=true、sweep 不回收（活就是活）', async () => {
-  // 真链路形状：后台派发成功 ⇒ 子进 detachedLive，引擎写的租约 acquiredAt = 注入 clock（故意设成超龄）。
-  const now = 4_000_000;
-  const { del, leaseDir } = mk({ clock: () => now - UNKNOWN_LEASE_MAX_AGE_MS - 1_000 }); // 派发时刻超龄
+  // 真链路形状：后台派发成功 ⇒ 子进 detachedLive；派发后把时钟拨过阈值，使盘上租约确实超龄。
+  let clockNow = 4_000_000;
+  const { del, leaseDir } = mk({ clock: () => clockNow });
   const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
   const out = await del.execute({ action: 'run', task: '活着但租约超龄的后台子', cwd: os.tmpdir() }, ctx);
   assert.equal(out.ok, true, '派发成功（精确 detached ack）');
-  assert.ok(list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), '盘上确有该子的超龄租约');
+  assert.ok(list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), '盘上确有该子的租约');
+  clockNow += UNKNOWN_LEASE_MAX_AGE_MS + 1_000; // 断言时租约年龄已超过阈值
   assert.equal(del.isRunAlive({ runId: out.runId }), true, 'detachedLive 优先于盘上年龄 ⇒ 活就是活');
-  const swept = sweep(leaseDir, { now, maxConcurrent: 2, isRunAlive: del.isRunAlive });
+  const swept = sweep(leaseDir, { now: clockNow, maxConcurrent: 2, isRunAlive: del.isRunAlive });
   assert.ok(!swept.swept.map((s) => s.runId).includes(out.runId), '活子的超龄租约**不得**被 sweep 回收');
   assert.ok(fs.existsSync(path.join(leaseDir, 'slot-0.lock')), '它的槽位仍在盘上');
 });
