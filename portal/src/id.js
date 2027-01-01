@@ -86,10 +86,46 @@ export function newID(length = 16) {
 /**
  * 生成带业务前缀的有序 ID：`<prefix>_<newID(length)>`。
  * `newId('atc')` ⇒ `atc_` + 16 位 = 总长 20（`agent_tool_calls.id`）。
- * @param {string} prefix
+ * **前缀必须在下方 `ID_PREFIXES` 登记表内，未登记前缀抛错**（application-shelf §2.2：
+ * 「unregistered prefix throws」——拼错前缀必须当场炸，不能让脏前缀 ID 落进表里再考古）。
+ * @param {string} prefix 已登记前缀
  * @param {number} [length=16]
  * @returns {string}
  */
 export function newId(prefix, length = 16) {
+  if (!Object.hasOwn(ID_PREFIXES, prefix)) {
+    throw new Error(
+      `unknown ID prefix "${prefix}" (registered: ${Object.keys(ID_PREFIXES).sort().join(', ')})`,
+    );
+  }
   return `${prefix}_${newID(length)}`;
 }
+
+// ── 前缀登记表与 DDL 模式（application-shelf §2.2 / 全局 AGENTS §3.4）──────────────
+//
+// 每个走 ordered-ID 的新表都必须在这里登记前缀（`newId()` 拒未登记前缀），DDL 的 id 列
+// CHECK 用下面导出的 `ID_BODY_PATTERN_SOURCE` 拼出，**与生成器同一把尺**：
+// CHECK 若比生成器严会当场拒真实写入，比生成器松则失去兜底 ⇒ 一致性由 `portal/test/id.test.js`
+// 与 `portal/test/application-schema.test.js` 两头钉死（迁移文件里的字面正则必须逐字等于
+// `'^' + prefix + '_' + ID_BODY_PATTERN_SOURCE + '$'`）。
+//
+// 形状说明：body = 定长 9 位时间戳 + 7 位随机段（同 ms 单调进位，见本文件头注四条红线）。
+// 设计草案 §2.2 提到的「1 位跨进程槽位」是 fde-workshop `ids.js` 的变体；本站实现是冷层
+// `id-convention.md` 参考实现（本文件），跨进程唯一性由随机段承担——DDL 只钉「前缀 + 31 字符集 +
+// 定长 16」这一可机械判定的形状，槽位/计数器语义归生成器。
+export const ID_PREFIXES = Object.freeze({
+  atc: 'agent_tool_calls.id / call_id（迁移 0080，issue #1354；先于登记表存在，收编进表以免既有调用方被拒）',
+  app: 'applications.id（迁移 0081，application-shelf §3.1）',
+  doc: 'application_docs.id（迁移 0081，§3.2）',
+  dcr: 'application_doc_revisions.id（迁移 0081，§3.2）',
+  atr: 'application_transitions.id（迁移 0081，§3.2）',
+  rel: 'application_releases.id（迁移 0081，§3.2）',
+  ais: 'application_issues.id（迁移 0081，§3.2）',
+  apc: 'application_port_claims.id（迁移 0081，§3.4/§10.1）',
+  evt: 'platform_events.id（迁移 0081，§3.6）',
+  // 规划中、未落表的前缀（checklist-gate 草案：evl/ckl/cln/clr）随各自迁移落地时再登记。
+});
+
+// DDL CHECK 的 body 段模式源（PostgreSQL POSIX `~` 与 JS RegExp 双兼容）：
+// 31 安全字符集（剔除 0/o/1/i/l）恰好 16 位。拼法：`id ~ '^<prefix>_' + ID_BODY_PATTERN_SOURCE + '$'`。
+export const ID_BODY_PATTERN_SOURCE = `[${SAFE_CHARS}]{16}`;

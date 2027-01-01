@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { newID, newId } from '../src/id.js';
+import { newID, newId, ID_PREFIXES, ID_BODY_PATTERN_SOURCE } from '../src/id.js';
 
 const SAFE_CHARS = '23456789abcdefghjkmnpqrstuvwxyz'; // 31 字符
 const SAFE_SET = new Set(SAFE_CHARS);
@@ -51,6 +51,47 @@ test('前缀：newId("atc") 产 atc_ + 16 位 = 总长 20；newId 透传 length'
   assert.ok(onlySafeChars(id.slice(4)), '前缀之后仍须全落在安全字符集');
   assert.equal(newId('atc', 32).length, 'atc_'.length + 32, 'newId 透传 length');
   assert.ok(newId('ais').startsWith('ais_'));
+});
+
+// 前缀登记表（application-shelf §2.2「unregistered prefix throws」+ 全局 §3.4 DDL CHECK 同源）：
+// 登记表内容、未登记拒抛、DDL 模式源与生成器输出同一把尺。
+test('前缀登记表：八个 application-shelf 前缀 + 既有 atc 收编；未登记前缀招 newId 拒抛', () => {
+  // ① 登记表必须含迁移 0081 的八张表前缀 + 既有调用方的 atc（agent-tools.js 在跑，漏收编 = 线上抛错）。
+  for (const p of ['app', 'doc', 'dcr', 'atr', 'rel', 'ais', 'apc', 'evt', 'atc']) {
+    assert.ok(Object.hasOwn(ID_PREFIXES, p), `登记表缺前缀：${p}`);
+    assert.ok(typeof ID_PREFIXES[p] === 'string' && ID_PREFIXES[p].length > 0, `前缀 ${p} 必须有表归属注释`);
+  }
+  // 规划中未落表的前缀不得提前登记（登记 = 有表在用；checklist-gate 随自己迁移再加）。
+  for (const p of ['evl', 'ckl', 'cln', 'clr']) {
+    assert.ok(!Object.hasOwn(ID_PREFIXES, p), `规划前缀 ${p} 不得提前登记（表尚未落地）`);
+  }
+  // ② 未登记前缀必须抛（拼错/漏登当场炸，不产脏 ID）；undefined/空串同样拒。
+  for (const bad of ['zzz', 'app ', 'APP', 'applications', '', undefined]) {
+    assert.throws(() => newId(bad), /unknown ID prefix/, `未登记前缀 ${String(bad)} 必须招 newId 拒抛`);
+  }
+  // ③ 登记表冻结：不得运行时被改（写侧表归属是文档事实，不是可变量）。
+  assert.throws(() => { ID_PREFIXES.hack = 'x'; }, TypeError, 'ID_PREFIXES 必须 Object.freeze');
+});
+
+test('DDL 模式源：ID_BODY_PATTERN_SOURCE 与生成器输出逐字匹配，且可拼进 PostgreSQL CHECK', () => {
+  // ① 形状：31 安全字符集字符类 + 恰好 16 位（与 newID(16) 的定长 body 同尺）。
+  assert.match(ID_BODY_PATTERN_SOURCE, /^\[23456789abcdefghjkmnpqrstuvwxyz\]\{16\}$/);
+  const bodyRe = new RegExp(`^${ID_BODY_PATTERN_SOURCE}$`);
+  // ② 每个已登记前缀：真实生成的默认长度 ID 必须命中 `^<prefix>_<source>$`（CHECK 不得比生成器严）。
+  for (const prefix of Object.keys(ID_PREFIXES)) {
+    for (let i = 0; i < 50; i += 1) {
+      const id = newId(prefix);
+      assert.match(id, new RegExp(`^${prefix}_${ID_BODY_PATTERN_SOURCE}$`),
+        `newId('${prefix}') 产 ${id} 必须命中 DDL 模式（CHECK 与生成器同一把尺）`);
+      assert.match(id.slice(prefix.length + 1), bodyRe);
+    }
+  }
+  // ③ 反例：短一位 / 长一位 / 含混淆字符 0o1il 的 body 都不得命中（CHECK 不得比生成器松）。
+  for (const bad of ['abcdefghjkmnpqrstuvwxy', 'abcdefghjkmnpqrstuvwxyz0', 'abcdefghjkmnpqrstuvwxy0', 'A23456789abcdefghjkmnpqrstu']) {
+    assert.ok(!bodyRe.test(bad), `反例应被拒：${bad}`);
+  }
+  // ④ 正则本身不含反斜杠简写（`\d`/`\w` 之类）：纯 POSIX 字符类 + 区间，PostgreSQL `~` 与 JS 双能解。
+  assert.ok(!ID_BODY_PATTERN_SOURCE.includes('\\'), '模式源只许纯 POSIX 字符类 + 区间，不得含反斜杠简写');
 });
 
 test('判据①：同 ms 内连续 ≥5000 个、跨真实毫秒，字典序严格递增', async () => {
