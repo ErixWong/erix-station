@@ -27,6 +27,10 @@ import crypto from 'node:crypto';
 
 import { jailHostDir, PROJECTS_RO_DEST } from '../shared/jail-mounts.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
+import { ACTIONS } from '../shared/audit-actions.js';
+import { allocSeq } from './seq.js';
+// 终态事件合成面与 reaper/provisioner 同源（§7.3 seq 统一分配口径、#502 半截正文、SSE 推送）。
+import { runEndPartialKeys, retirePartialBuffer, notifySessionEvents } from './internal.js';
 
 /** 容器内只读挂载根（单一真值在 jail-mounts；此处转口给 runner 边界与 http 层用同一颗常量）。 */
 export { PROJECTS_RO_DEST };
@@ -151,6 +155,15 @@ export function publishApplicationCopy({
 
   const parent = path.dirname(dest);
   fsImpl.mkdirSync(parent, { recursive: true });
+  // PR #1387 评审 N6：落点父目录（报告目录）也过「符号链换根」判——ro 根自身合法不代表它的子目录
+  // 合法：报告目录若被换成指向别处的符号链，mkdirSync 已把它当目录用、tmp+rename 会顺着链落到根外。
+  // 新建路径 realpath = 词法 ⇒ 正常发布零成本通过；与 roRoot/src 同一口径（real ≠ resolve 即拒）。
+  {
+    const realParent = fsImpl.realpathSync(parent);
+    if (realParent !== path.resolve(parent)) {
+      throw new ProjectsRoError('projects_ro_dest_invalid', `拷贝落点父目录被符号链换根：${parent} -> ${realParent}`);
+    }
+  }
   const tmp = path.join(parent, `.tmp-${path.basename(dest)}-${crypto.randomBytes(6).toString('hex')}`);
   let movedAside = null;
   try {
@@ -277,7 +290,7 @@ export async function syncAuthorizedCopies({
       const prev = state[key];
       if (prev === undefined) result.published += 1;
       else if (prev !== sig) result.refreshed += 1;
-      else result.refreshed += 0; // 内容没变：重拷一次也无害（幂等），计数不充数
+      // 内容没变：重拷一次也无害（幂等），计数不充数（PR #1387 N2：删死代码 `+= 0`）。
       state[key] = sig;
       void published;
     } catch (err) {
@@ -328,9 +341,9 @@ export async function syncAuthorizedCopies({
  * 撤销一个主管对**整个下级**（或单个应用）的只读访问。步骤顺序即交付判据，测试按调用序列钉：
  *   1. `reject_new`   —— 复验判据即刻生效：调用方已把授权真值从 DB 撤掉（supervisor_id 改挂 /
  *      archived / 解绑），本步**现查一次**确认；仍查得到授权 ⇒ 响亮抛（撤销没落账就不许往下走）。
- *   2. `cancel_runs`  —— 取消/停止该主管会话里、该下级目标上的活跃只读 run（queued 直接终态
- *      finished/aborted + 出队；running/cancelling 置 cancelling 交收敛面）。DB 失败 ⇒ 停在这里，
- *      **不碰拷贝**（宁可多留一份没人能读的目录，不可留着能跑的 run 把拷贝删了）。
+ *   2. `cancel_runs`  —— 取消/停止该主管会话里、cwd 落在该下级拷贝子树里的活跃 run（queued/running/
+ *      cancelling 一律直接终态 finished/aborted + 出队；判据与补齐面详见下方 ② 的 S1/S3/S4 注记）。
+ *      DB 失败 ⇒ 停在这里，**不碰拷贝**（宁可多留一份没人能读的目录，不可留着能跑的 run 把拷贝删了）。
  *   3. `remove_copy`  —— 移除宿主侧拷贝。
  *   4. `audit`        —— 记审计（撤了哪些、停了哪些 run）。
  */
@@ -350,19 +363,43 @@ export async function revokeReadonlyAccess({
   }
   steps.push('reject_new');
 
-  // ② 取消/停止活跃只读 run：主管的、mode=readonly 的、cwd 落在该下级拷贝子树里的 run。
+  // ② 取消/停止活跃只读 run：主管会话里、cwd 落在该下级拷贝子树里的活跃 run。
+  // ⚠ PR #1387 评审 S1/S3/S4（判据重写）：
+  //   · **不带 `s.mode` 谓词**（S1）：`chat_sessions.mode` 当下没有写者（只有迁移 0075 加列，接线归
+  //     后续切片），拿 mode 过滤是 **fail-open** —— `mode IS NULL` 的行全漏，取消 0 条却照进 ③ 删拷贝。
+  //     判据改成 **cwd 精确前缀**：`/run/erix/projects_ro/<report>/` 这个形态只能由只读主体派生
+  //     （`projectsRoContainerCwd` 是唯一拼法，`validateRunCwd` 只读支原样返回），可写 run 的 cwd 折叠成
+  //     `~/projects/…` 或落 jail 支路，永不命中该前缀 ⇒ cwd 前缀本身就是精确判据。
+  //   · **LIKE 通配符显式转义**（S3）：`safeSegment` 允许 `_`（LIKE 单字符通配），不转义则 `a_b` 会误
+  //     取消 `aXb`；`\\`/`%`/`_` 逐个反斜线转义后 `ESCAPE '\\'`，pattern 仍是绑定参数（不内插）。
+  //   · **口径对齐 `provisioner#terminateActiveRuns` 的 reaper A2 形状**（S4）：`LEFT JOIN run_queue` 一次
+  //     拿全队列事实 ⇒ `executor='portal'` 的 run（无队列行）同路终态化（run_queue UPDATE 0 行自然
+  //     空转）；「从未被领走」（queued + queue pending + claimed_at IS NULL，#346 租约事实判据）的输入打
+  //     `messages.cancelled_at` 未执行标记；终态提交后另起小事务合成 `run_end`（只碰 chat_sessions 单行，
+  //     不成环的理据同 provisioner 拆事务 A/B 注记；§7.3 统一口径 allocSeq + `<runId>:final:run_end` +
+  //     ON CONFLICT，#502 M-2 半截正文并进 payload），best-effort：失败只告警、不回滚已提交终态。
+  //     未接：`markPendingCallsCancelledTx`（agent-api caller 工具调用的 CAS 账属 agent_api 主体的 run；
+  //     只读 run 的主体是 application，§8.6 判据下不会有 caller in flight，与 applications.js 归档同取舍）。
+  const reportSeg = safeSegment(reportUserId, 'report_user_id');
+  const cwdPrefix = `${PROJECTS_RO_DEST}/${reportSeg}/`;
+  // 转义只作用于**用户可变段**：`PROJECTS_RO_DEST` 是平台单一真值（含 `_`，但那是逐字前缀，
+  // 不是通配来源）；只把 safeSegment 允许的 `_`（LIKE 单字符通配）与 `%`/`\` 反斜线转义。
+  const cwdLike = `${PROJECTS_RO_DEST}/${reportSeg.replace(/[\\%_]/g, (c) => `\\${c}`)}/%`;
   const client = await pool.connect();
   const stoppedRuns = [];
+  const runEnds = [];
   try {
     await client.query('BEGIN');
-    const cwdPrefix = `${PROJECTS_RO_DEST}/${safeSegment(reportUserId, 'report_user_id')}/`;
     const active = await client.query(
-      `SELECT r.id, r.status FROM runs r
+      `SELECT r.id, r.session_id, r.status AS run_status, q.status AS queue_status,
+              q.claimed_at, q.attempts
+         FROM runs r
          JOIN chat_sessions s ON s.id = r.session_id
-        WHERE s.user_id = $1 AND s.mode = 'readonly' AND s.cwd LIKE $2
+         LEFT JOIN run_queue q ON q.run_id = r.id
+        WHERE s.user_id = $1 AND s.cwd LIKE $2 ESCAPE '\\'
           AND r.status IN ('queued', 'running', 'cancelling')
         FOR UPDATE OF r`,
-      [supervisorUserId, `${cwdPrefix}%`],
+      [supervisorUserId, cwdLike],
     );
     for (const row of active.rows ?? []) {
       await client.query(
@@ -376,7 +413,16 @@ export async function revokeReadonlyAccess({
           WHERE id=$1 AND status IN ('queued','running','cancelling')`,
         [row.id],
       );
+      // #346 同源判据：只有「从未被领走」的输入才打未执行标记（租约事实，不是 run 状态）。
+      if (row.run_status === 'queued' && row.queue_status === 'pending' && row.claimed_at == null) {
+        await client.query(
+          `UPDATE messages SET cancelled_at = now()
+            WHERE run_id = $1 AND role = 'user' AND cancelled_at IS NULL`,
+          [row.id],
+        );
+      }
       stoppedRuns.push(row.id);
+      runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: Number(row.attempts ?? 1) });
     }
     await client.query('COMMIT');
   } catch (err) {
@@ -387,7 +433,44 @@ export async function revokeReadonlyAccess({
   }
   steps.push('cancel_runs');
 
-  // ③ 移除宿主侧拷贝（单应用撤一个；整下级撤整个报告目录，仍受 realpath 出根保护）。
+  // 事务 B：逐 run 合成 run_end（小事务只碰 chat_sessions 单行 + run_events；失败不回滚已提交终态，
+  // 口径同 provisioner 的事务 B；缓冲收尾只能在 COMMIT 之后，#502 审计 B-4）。
+  for (const e of runEnds) {
+    let c2 = null;
+    try {
+      c2 = await pool.connect();
+      await c2.query('BEGIN');
+      const seq = await allocSeq(c2, e.session_id);
+      const payload = {
+        termination: { reason: 'aborted' },
+        usage: { input_tokens: 0, output_tokens: 0 },
+        rounds: 0,
+        attempt: e.attempt,
+        ...runEndPartialKeys(e.run_id),
+      };
+      await c2.query(
+        `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
+         VALUES ($1, $2, $3, $4, 'run_end', $5, now())
+         ON CONFLICT (run_id, client_event_id) DO NOTHING`,
+        [e.run_id, e.session_id, seq, `${e.run_id}:final:run_end`, JSON.stringify(payload)],
+      );
+      await c2.query('COMMIT');
+      retirePartialBuffer(e.run_id);
+      try {
+        notifySessionEvents(e.session_id, [{ seq, ts: new Date().toISOString(), run_id: e.run_id, type: 'run_end', payload }]);
+      } catch { /* SSE 推送 best-effort（口径同 internal） */ }
+    } catch (err) {
+      await c2?.query('ROLLBACK').catch(() => {});
+      log.warn?.(`[projects-ro] revoke run_end synthesis failed (run ${e.run_id}): ${err.message}`);
+    } finally {
+      c2?.release?.();
+    }
+  }
+
+  // ③ 移除宿主侧拷贝（单应用撤一个；整下级撤整个报告目录）。出根安全来自两点（PR #1387 N1：
+  // 注释与实现对齐，不另加 realpath 判）：目标路径全由 safeSegment 过的段拼出（无 `..`/`/`/控制
+  // 字符的穿越面）；`rmSync` 默认 dereference=false，碰符号链只摘链本身、不顺着链吃宿主别处的树
+  //（显式 realpath/链判在 `removeApplicationCopy`，发布路径另有 N6 换根判，撤销这里不重复）。
   const targets = applicationId
     ? [projectsRoCopyPath(userSpaceRoot, supervisorFdeName, reportUserId, applicationId)]
     : [projectsRoReportDir(userSpaceRoot, supervisorFdeName, reportUserId)];
@@ -399,7 +482,7 @@ export async function revokeReadonlyAccess({
 
   // ④ 审计（audit 注入；缺省 best-effort 打日志，形状与 auth.audit 一致）。
   const detail = { reason, report_user_id: reportUserId, application_id: applicationId, stopped_runs: stoppedRuns, steps };
-  if (typeof audit === 'function') await audit({ actorId: supervisorUserId, action: 'projects_ro.revoke', target: reportUserId, details: detail });
+  if (typeof audit === 'function') await audit({ actorId: supervisorUserId, action: ACTIONS.PROJECTS_RO_REVOKE, target: reportUserId, details: detail });
   else log.info?.(`[projects-ro] projects_ro.revoke ${JSON.stringify(detail)}`);
   steps.push('audit');
   return { steps, stoppedRuns };

@@ -2554,6 +2554,11 @@ export const en = {
         mcp_logs_cleared: 'Cleared MCP call history',
       },
       mcp_policy_denied: 'MCP policy denied the call',
+      // PR #1387 review fix #2: #1244 slice 6 supervisor read-only copy (projects_ro) action names,
+      // one entry per labelKey in portal/shared/audit-actions.js (key sets aligned with zh-CN).
+      projects_ro: {
+        revoke: 'Revoked subordinate read-only access',
+      },
       auth: {
         login_failed: 'Login failed',
       },

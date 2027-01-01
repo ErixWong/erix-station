@@ -163,7 +163,8 @@ export function validateRunCwd(cwd, { userSpaceRoot, fdeName } = {}) {
   //   · 命中原样返回（容器内路径不折叠成 `~/projects/`，runner `resolveRunCwd` 认这条字面形态）；
   //   · 根本身/单段/更深子目录/非法段名，和其它任意绝对路径，照旧落回下方 jail 支路（越界即拒）。
   if (value === PROJECTS_RO_DEST || value.startsWith(`${PROJECTS_RO_DEST}/`)) {
-    const ro = /^\/run\/erix\/projects_ro\/([^/]+)\/([^/]+)$/.exec(value);
+    // PR #1387 评审 S5：根不再手抄字面，由 `PROJECTS_RO_DEST`（shared/jail-mounts 单一真值）派生。
+    const ro = new RegExp(`^${PROJECTS_RO_DEST.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/([^/]+)/([^/]+)$`).exec(value);
     const safeRoSegment = (seg) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(seg) && !/[\x00-\x1f\x7f]/.test(seg);
     if (!ro || !safeRoSegment(ro[1]) || !safeRoSegment(ro[2])) {
       throw new SessionError('validation_failed', `只读 run 的 cwd 必须是 ${PROJECTS_RO_DEST}/<report_user_id>/<application_id> 两段安全段（根本身、单段、更深子目录与其它绝对路径一律拒）：${value}`, {

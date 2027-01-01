@@ -50,7 +50,10 @@ export const PROJECTS_RO_ROOT = '/run/erix/projects_ro';
 
 /** 只读允许根清单（jail 的 `readOnlyRoots` 入参）：平台侧固定白名单，不经模型传参。 */
 export function projectsRoReadOnlyRoots({ root = PROJECTS_RO_ROOT } = {}) {
-  return Object.freeze(typeof root === 'string' && root !== '' ? [root] : []);
+  // PR #1387 评审 N3：空根/非串**回退到固定根**而不是返回 []——空清单会让 jail 的只读写闸整个消失
+  //（fail-open），与上方「拿不到就是这根，写边界永远拒」的 fail-closed 注记矛盾。
+  const value = typeof root === 'string' && root.trim() !== '' ? root : PROJECTS_RO_ROOT;
+  return Object.freeze([value]);
 }
 
 /**

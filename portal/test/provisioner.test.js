@@ -1,6 +1,7 @@
 // 单测：provisioner.js —— 代码层 Docker API 白名单 / 容器创建 body（不 publish / bind mount / 网络）/
 //       Docker API 调用序列（fake server）/ 对账逻辑（重建 + 孤儿清理）。
 import test from 'node:test';
+import { PROJECTS_RO_DEST } from '../shared/jail-mounts.js';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -17,6 +18,7 @@ import {
   ensureFdeContainer,
   ensureUserSpaceMountDirs,
   containerHasPlatformGitBind,
+  containerHasProjectsRoBind,
   fdeContainerIp,
   reconcileOnce,
   deprovisionFde,
@@ -1617,4 +1619,44 @@ test('交叉核对：buildContainerConfig 能注入的每个 Env 键，都必须
 
   const missing = injected.filter((k) => !allowed.has(k));
   assert.deepEqual(missing, [], `provisioner 会注入但 proxy 不放行的键：${missing.join(', ')} ⇒ 现网 create_policy_denied，容器建不出来`);
+});
+
+// PR #1387 评审 S6：projects_ro 挂载判据（inspect 两形态都认；dest 从单一真值派生）+ 复用分支 warn。
+test('#1244/#1387 containerHasProjectsRoBind：Binds/Mounts 两形态认判，dest 用 PROJECTS_RO_DEST', () => {
+  assert.ok(containerHasProjectsRoBind({ HostConfig: { Binds: ['/u/alice/home:/home/alice', '/u/alice/projects_ro:/run/erix/projects_ro:ro'] } }),
+    'Binds 字符串形态必须认（ro 后缀在值尾部）');
+  assert.ok(containerHasProjectsRoBind({ Mounts: [{ Destination: PROJECTS_RO_DEST }] }), 'Mounts 形态必须认');
+  assert.ok(!containerHasProjectsRoBind({ HostConfig: { Binds: ['/u/alice/home:/home/alice'] }, Mounts: [] }), '缺它必须判 false（触发 warn）');
+  assert.ok(!containerHasProjectsRoBind(null), 'inspect 缺字段不许抛');
+});
+
+test('#1244/#1387 ensureFdeContainer 复用缺 projects_ro bind 的存量容器 ⇒ 响亮 warn（不静默）', async () => {
+  const calls = [];
+  const warns = [];
+  const docker = {
+    async inspectContainer(name) {
+      calls.push(`inspect:${name}`);
+      return { status: 200, data: { Name: '/fde-alice', State: { Status: 'running', Running: true }, HostConfig: { Binds: ['/u/alice/home:/home/alice:rw'] } } };
+    },
+    async startContainer(name) { calls.push(`start:${name}`); return { status: 204 }; },
+  };
+  const res = await ensureFdeContainer(docker, { containerName: 'fde-alice' },
+    { log: { warn: (m) => warns.push(m), info: () => {}, log: () => {} } });
+  assert.equal(res.created, false, '复用分支（adopt）');
+  assert.ok(warns.some((w) => w.includes(PROJECTS_RO_DEST) && w.includes('ro bind')),
+    `复用缺挂载的存量容器必须 warn（实际 warns=${JSON.stringify(warns)}）`);
+});
+
+test('#1244/#1387 ensureFdeContainer 复用带 projects_ro bind 的容器 ⇒ 不 warn（判据真认）', async () => {
+  const warns = [];
+  const docker = {
+    async inspectContainer() {
+      return { status: 200, data: { Name: '/fde-alice', State: { Status: 'running', Running: true }, HostConfig: { Binds: [`/u/alice/projects_ro:${PROJECTS_RO_DEST}:ro`] } } };
+    },
+    async startContainer() { return { status: 204 }; },
+  };
+  const res = await ensureFdeContainer(docker, { containerName: 'fde-alice' },
+    { log: { warn: (m) => warns.push(m), info: () => {}, log: () => {} } });
+  assert.equal(res.created, false);
+  assert.ok(!warns.some((w) => w.includes(PROJECTS_RO_DEST)), `带挂载不应 warn（实际 ${JSON.stringify(warns)}）`);
 });

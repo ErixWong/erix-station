@@ -23,6 +23,7 @@ import {
   ProjectsRoError,
 } from '../src/projects-ro.js';
 import { PROJECTS_RO_ROOT, parseProjectsRoRunCwd, createJail, JailError } from '../../runner/lib/file-tools.js';
+import { PROJECTS_RO_ROOT as SUBJECT_RESOLVER_RO_ROOT } from '../src/subject-resolver.js';
 
 const SU = '3f2a71c0-0000-4000-8000-000000000001'; // supervisor user id
 const RU = '9be4d220-0000-4000-8000-000000000002'; // report (direct report) user id
@@ -57,8 +58,16 @@ test('#1244 fde-proxy 白名单：projects_ro 只收 ro + 固定 dest，跨 FDE/
   assert.equal(PLATFORM_RO_MOUNTS['/run/erix/projects_ro'].hostSuffix, 'projects_ro');
 });
 
-test('#1244 常量对拍：portal 与 runner 的只读根字面相等，runner cwd 解析器与 validateRunCwd 只读支同口径', () => {
+test('#1244 常量对拍：portal / runner / subject-resolver 的只读根字面相等，runner cwd 解析器与 validateRunCwd 只读支同口径', () => {
   assert.equal(PROJECTS_RO_ROOT, PROJECTS_RO_DEST, '两份手抄常量必须逐字相等（改一边不改另一边 = runner 静默回退）');
+  // PR #1244/#1387 评审 S5：第三份手抄（subject-resolver 的 PROJECTS_RO_ROOT，纯模块纪律不许 import
+  // jail-mounts，只能手抄）也纳入同一道字面相等闸——三处同口径从此三处同钉。
+  assert.equal(SUBJECT_RESOLVER_RO_ROOT, PROJECTS_RO_DEST, 'subject-resolver 的手抄常量必须与 jail-mounts 单一真值逐字相等');
+  // 且 validateRunCwd 的只读支正则不再内嵌第二份字面（由 PROJECTS_RO_DEST 派生）。
+  const sessionsSrc = fs.readFileSync(new URL('../src/sessions.js', import.meta.url), 'utf8');
+  // 剥掉行注释后，代码面不许出现第二份字面（注释里讲事实允许，代码里再抄一份 = 第四本账）。
+  const sessionsCode = sessionsSrc.split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n');
+  assert.ok(!sessionsCode.includes('/run/erix/projects_ro'), 'sessions.js 代码面不许再出现第二份只读根字面（正则须由 PROJECTS_RO_DEST 派生）');
   assert.equal(parseProjectsRoRunCwd(`/run/erix/projects_ro/${RU}/${APP}`), `/run/erix/projects_ro/${RU}/${APP}`);
   for (const bad of [
     '/run/erix/projects_ro',
@@ -125,7 +134,10 @@ function fakePool({ direct = true, activeRuns = [] } = {}) {
   const client = {
     async query(sql, params) {
       calls.push({ where: 'client', sql: String(sql).replace(/\s+/g, ' ').trim(), params });
-      if (/SELECT r.id, r.status FROM runs/.test(sql)) return { rows: activeRuns.map((id) => ({ id, status: 'running' })) };
+      if (/FROM runs r/.test(sql)) {
+        return { rows: activeRuns.map((id) => ({ id, session_id: `sess-${id}`, run_status: 'running', queue_status: 'claimed', claimed_at: 'ts', attempts: 1 })) };
+      }
+      if (/UPDATE chat_sessions SET last_seq/.test(sql)) return { rows: [{ last_seq: 42 }] }; // allocSeq（§7.3 统一分配器）
       return { rows: [] };
     },
     release() { calls.push({ where: 'client', sql: 'RELEASE' }); },
@@ -205,11 +217,13 @@ test('#1244 同步：非直属不拷贝（判据即查询，只认直属等值�
     assert.doesNotMatch(q.sql, /WITH RECURSIVE/i);
     assert.match(q.sql, /a\.status <> 'archived'/);
 
-    // 源内容变化 ⇒ 再同步计 refreshed（签名变化，重发布）
+    // 源内容变化 ⇒ 再同步计 refreshed（签名变化，重发布）。计数收紧（PR #1387 N5）：
+    // state 里已有该 key ⇒ 只能记 refreshed === 1，published 必须回零（幂等重拷不充数）。
     // 源内容变化 = 源目录条目变化（新增文件 ⇒ 目录 mtime/size 变 ⇒ 签名变）
     fs.writeFileSync(path.join(w.rep, 'projects', APP, 'NEW.md'), 'v2-more-bytes');
     const r2 = await syncAuthorizedCopies({ pool, userSpaceRoot: w.root, supervisorUserId: SU, state });
-    assert.ok(r2.refreshed >= 1 || r2.published >= 1, JSON.stringify(r2));
+    assert.equal(r2.published, 0, JSON.stringify(r2));
+    assert.equal(r2.refreshed, 1, JSON.stringify(r2));
     assert.equal(fs.readFileSync(path.join(w.sup, 'projects_ro', RU, APP, 'NEW.md'), 'utf8'), 'v2-more-bytes');
 
     // 授权撤了（fake pool 变非直属/归档后的空集）⇒ 再同步移除；盘上手工孤儿也移除
@@ -245,6 +259,22 @@ test('#1244 撤销：fail-closed 顺序 = 拒新 → 取消 run → 移拷贝 �
     const idxAuth = pool.calls.findIndex((c) => /FROM applications a/.test(c.sql));
     assert.ok(idxAuth >= 0 && idxCancel > idxAuth, '先复验授权、再取消 run');
 
+    // PR #1387 S1/S3/S4 的 SQL 形状闸：不带 s.mode 谓词；LIKE 前缀带 ESCAPE 且 pattern 是绑定参数；
+    // LEFT JOIN run_queue 拿队列事实；合成 run_end（allocSeq + `<runId>:final:run_end`）。
+    const sel = pool.calls.find((c) => /FROM runs r/.test(c.sql));
+    assert.ok(sel, '缺活跃 run 查询');
+    assert.doesNotMatch(sel.sql, /s\.mode/, 'S1：判据不得再带 s.mode 谓词（mode 无写者，IS NULL 会 fail-open）');
+    assert.match(sel.sql, /LIKE \$2 ESCAPE/, 'S3：LIKE 必须显式 ESCAPE');
+    assert.match(sel.sql, /LEFT JOIN run_queue/, 'S4：口径对齐 terminateActiveRuns（portal run 同路终态化）');
+    assert.deepEqual(sel.params[1], `/run/erix/projects_ro/${RU}/%`, '前缀判据逐字 = 派生挂载根 + 报告段');
+    assert.ok(pool.calls.some((c) => /INSERT INTO run_events/.test(c.sql)
+      && (c.params ?? []).some((v) => typeof v === 'string' && v.endsWith(':final:run_end'))),
+      'S4：必须合成 run_end（§7.3 统一口径，client_event_id 是绑定参数不在 SQL 文本里）');
+    assert.ok(pool.calls.some((c) => /UPDATE chat_sessions SET last_seq/.test(c.sql)), 'S4：run_end 的 seq 走 allocSeq');
+    // 这些 run 都是 running（已被领走）⇒ 不该打 messages.cancelled_at
+    assert.ok(!pool.calls.some((c) => /UPDATE messages SET cancelled_at/.test(c.sql)),
+      'running run 的输入不许标未执行（#346 判据）');
+
     // fail-closed：授权还查得到（撤销没落账）⇒ 响亮拒绝，一步都不做
     const poolStill = fakePool({ direct: true });
     publishApplicationCopy({ userSpaceRoot: w.root, supervisorFdeName: 'boss', ownerFdeName: 'alice', reportUserId: RU, applicationId: APP });
@@ -255,6 +285,63 @@ test('#1244 撤销：fail-closed 顺序 = 拒新 → 取消 run → 移拷贝 �
     assert.equal(audits.length, 1, '拒绝分支不记审计');
     assert.ok(fs.existsSync(path.join(w.sup, 'projects_ro', RU, APP)), '拒绝分支不动拷贝');
     assert.ok(!poolStill.calls.some((c) => /UPDATE runs/.test(c.sql)), '拒绝分支不碰 run');
+  } finally { cleanup(w.root); }
+});
+
+test('#1244 撤销 fail-closed：②DB 失败不碰拷贝不记审计；③删失败不记审计（PR #1387 N5）', async () => {
+  const w = mkWorld();
+  try {
+    publishApplicationCopy({ userSpaceRoot: w.root, supervisorFdeName: 'boss', ownerFdeName: 'alice', reportUserId: RU, applicationId: APP });
+    const audits = [];
+    // ② UPDATE runs 抛 ⇒ 停在 cancel_runs 前：拷贝在盘、审计没记
+    const poolBoom = fakePool({ direct: false, activeRuns: ['run-x'] });
+    const baseArgs = { userSpaceRoot: w.root, supervisorFdeName: 'boss', supervisorUserId: SU, reportUserId: RU, audit: async (r) => { audits.push(r); }, log: { warn() {}, info() {} } };
+    poolBoom.calls.length = 0;
+    // 直接换掉 client 的 query：让 UPDATE runs 抛
+    const boomClient = await poolBoom.connect();
+    boomClient.__orig = boomClient.query;
+    boomClient.query = async (sql, params) => {
+      if (/UPDATE runs SET status='finished'/.test(sql)) throw new Error('db down');
+      return boomClient.__orig(sql, params);
+    };
+    await assert.rejects(revokeReadonlyAccess({ ...baseArgs, pool: poolBoom }), /db down/);
+    assert.ok(fs.existsSync(path.join(w.sup, 'projects_ro', RU, APP)), '②失败必须原样留着拷贝');
+    assert.equal(audits.length, 0, '②失败不记审计');
+
+    // ③ rmSync 抛 ⇒ 停在 remove_copy 前：不记「已完成」审计
+    const fsBoom = {
+      lstatSync: fs.lstatSync.bind(fs),
+      rmSync() { throw new Error('rm EIO'); },
+    };
+    await assert.rejects(revokeReadonlyAccess({ ...baseArgs, pool: fakePool({ direct: false }), fs: fsBoom }), /rm EIO/);
+    assert.equal(audits.length, 0, '③失败不记审计（不许「没删干净却记了完成」）');
+  } finally { cleanup(w.root); }
+});
+
+test('#1244 撤销：reportUserId 含 _ 不做 LIKE 通配；「从未被领走」的 queued 输入打 cancelled_at（S3/S4）', async () => {
+  const w = mkWorld();
+  try {
+    const RU2 = 'a_b-c'; // safeSegment 允许 _（LIKE 单字符通配）
+    const pool = fakePool({ direct: false });
+    // fakePool 的 client 固定回 running；这里手工改写为 queued+pending+未领取，验 cancelled_at 腿
+    const client = await pool.connect();
+    const orig = client.query;
+    const seen = [];
+    client.query = async (sql, params) => {
+      seen.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params });
+      if (/FROM runs r/.test(sql)) {
+        return { rows: [{ id: 'run-q1', session_id: 'sess-q1', run_status: 'queued', queue_status: 'pending', claimed_at: null, attempts: 1 }] };
+      }
+      return orig(sql, params);
+    };
+    await revokeReadonlyAccess({
+      pool, userSpaceRoot: w.root, supervisorFdeName: 'boss', supervisorUserId: SU,
+      reportUserId: RU2, applicationId: APP, audit: async () => {}, log: { warn() {}, info() {} },
+    });
+    const sel = seen.find((c) => /FROM runs r/.test(c.sql));
+    assert.ok(sel, '缺活跃 run 查询');
+    assert.deepEqual(sel.params[1], '/run/erix/projects_ro/a\\_b-c/%', '可变段里的下划线必须被反斜线转义（ESCAPE 语义下不再是通配）');
+    assert.ok(seen.some((c) => /UPDATE messages SET cancelled_at/.test(c.sql)), '从未被领走的 queued run 要打未执行标记');
   } finally { cleanup(w.root); }
 });
 

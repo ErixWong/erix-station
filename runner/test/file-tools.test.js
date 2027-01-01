@@ -16,7 +16,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createJail, createStationFileTools, JailError, platformReadExceptions } from '../lib/file-tools.js';
+import { createJail, createStationFileTools, JailError, platformReadExceptions, projectsRoReadOnlyRoots } from '../lib/file-tools.js';
+
+// PR #1387 评审 N3：projects_ro 写根的取根函数必须 fail-closed —— 空根/非串**回退固定根**，
+// 不许返回 []（空清单 = jail 的只读写闸整个消失，主管挂载变可写）。
+test('#1244/#1387 projectsRoReadOnlyRoots：缺省/空根/非串都落固定根，绝不给空清单', () => {
+  assert.deepEqual(projectsRoReadOnlyRoots({}), ['/run/erix/projects_ro']);
+  assert.deepEqual(projectsRoReadOnlyRoots({ root: '' }), ['/run/erix/projects_ro'],
+    '空根回退固定根（空清单会让写闸 fail-open）');
+  assert.deepEqual(projectsRoReadOnlyRoots({ root: null }), ['/run/erix/projects_ro']);
+  assert.deepEqual(projectsRoReadOnlyRoots({ root: '   ' }), ['/run/erix/projects_ro'], '纯空白不算根');
+  assert.deepEqual(projectsRoReadOnlyRoots({ root: '/custom/ro' }), ['/custom/ro']);
+});
 
 // ---- 夹具生命周期：mkdtemp 与注册 rm 必须在同一条用例内闭环（#880）----
 // 本文件只在 #259 夹具（erix-259-）上补注册；erix-jail-test- / -outside- 那批各自 finally 已 rm。
