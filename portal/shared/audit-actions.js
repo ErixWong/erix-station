@@ -638,6 +638,35 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'required', labelKey: 'audit.action.admin.fde_applications_listed',
     fields: Object.freeze(['fde_name', 'item_count']),
   }),
+  // ── application-shelf kind 跃迁 + 审批 + 文档门禁/应用文档（#1244 切片 5，docs/design/application-shelf.md §8.1–§8.2.1）。
+  // 写侧全在 `portal/src/application-transitions.js`：事务内的变更与账同生共死（审计失败即回滚）；
+  // details 只记形状与 id/sha（不记文档正文、不记目录绝对路径——坐标红线）。
+  // 审批动作归 `user` 命名空间的理由（§4.2）：「审批是业务逻辑，不是系统配置」——主管/管理员在**业务面**行使裁决，
+  // 不是管理台配置动作；approver_kind 区分两格资格，读侧可读。
+  Object.freeze({
+    action: 'user.application_transition_requested', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '属主申请 kind 跃迁（确定性检查 + 钉 commit + 门禁评估都在这一步落账）；actor 是属主本人，非读他人私域。', labelKey: 'audit.action.user.application_transition_requested',
+    // `docs_gate` 三态：passed / failed / not_applicable（playground→idea 无门禁）；`docs_gate_failures` 是
+    // `"<doc_type>:<reason>"` 的形状串（reason ∈ missing|empty|stale|no_commit），**不记文档正文**。
+    fields: Object.freeze(['application_id', 'kind', 'pinned_commit_sha', 'docs_gate', 'docs_gate_failures', 'duplicate_check', 'duplicate_override']),
+  }),
+  Object.freeze({
+    action: 'user.application_transition_decided', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '主管/管理员在业务面裁决跃迁（批准翻 applications.kind，拒绝保留原 kind；禁止自批在写侧挡）；actor 是裁决人本人，非读他人私域。', labelKey: 'audit.action.user.application_transition_decided',
+    // `approver_kind`：supervisor | admin（两格资格在写侧各自验过）；`kind_after` = 裁决后的应用 kind（拒绝=原 kind）。
+    fields: Object.freeze(['application_id', 'kind', 'decision', 'kind_after', 'approver_kind', 'pinned_commit_sha', 'docs_gate', 'duplicate_check']),
+  }),
+  Object.freeze({
+    action: 'user.application_doc_updated', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '属主写自己的应用文档（UI 或 owner-agent 工具；每次更新另追追加式修订行）；actor 是属主本人，非读他人私域。', labelKey: 'audit.action.user.application_doc_updated',
+    // `action` 子字段：created | updated；只记 `content_sha256`（形状），**不记正文**。
+    fields: Object.freeze(['application_id', 'doc_type', 'action', 'content_sha256', 'source_commit', 'updated_by_kind']),
+  }),
+  Object.freeze({
+    action: 'user.application_doc_conflict', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '乐观并发冲突（base_sha256 与现行不符）：新内容存为提案修订、现行行不动，留痕供属主复核；非读他人私域。', labelKey: 'audit.action.user.application_doc_conflict',
+    fields: Object.freeze(['application_id', 'doc_type', 'base_sha256', 'current_sha256', 'proposal_revision_id']),
+  }),
 
   // ── internal 命名空间：MCP 平台调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
   // 旧 MCP hub 的 `internal.mcp_servers_resolved` / `internal.mcp_hub_call` 已随切片 5 退役删除。
