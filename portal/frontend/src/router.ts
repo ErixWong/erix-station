@@ -38,6 +38,9 @@ export const routes: RouteRecordRaw[] = [
   // issue #1244 切片 4：应用书架（设计 §6）`#/shelf`。与 `/` 同属用户面（登录即可，无 requiresRole）。
   // ⚠ 本片**不改** `/` 的落点、**不撤**顶栏目录下拉：书架成为唯一入口要等后端注册表/迁移（切片 2-3）落地。
   { path: '/shelf', name: 'shelf', component: () => import('./views/ShelfView.vue') },
+  // issue #1244 切片 9：平台级业务看板（设计 §4.3）`#/dashboard`。与 `/` / `/shelf` 同属用户面
+  //（登录即可，无 requiresRole）；只读展示公开 idea/project，无排名。
+  { path: '/dashboard', name: 'dashboard', component: () => import('./views/DashboardView.vue') },
   // issue #595 M1：能力市场用户面（`#/market`）。与 `/` 同属用户面（登录即可，无 requiresRole）。
   // issue #1051：顶栏入口已撤（用户面不再有入口），深链仍可达；页面自带「← 返回工作台」。
   { path: '/market', name: 'market', component: () => import('./views/MarketView.vue') },
@@ -172,6 +175,14 @@ export const routes: RouteRecordRaw[] = [
         path: 'macro-runs',
         name: 'admin-macro-runs',
         component: () => import('./views/AdminMacroRunsView.vue'),
+        meta: { requiresRole: 'admin' },
+      },
+      // issue #1244 切片 9：运维视图（设计 §4.4/§3.6；GET /api/admin/ops/* + /api/admin/events）。
+      // 懒加载 + requiresRole 照邻居；请求只在本视图挂载时发（onMounted 是唯一触发点）。
+      {
+        path: 'ops',
+        name: 'admin-ops',
+        component: () => import('./views/AdminOpsView.vue'),
         meta: { requiresRole: 'admin' },
       },
       // issue #1237 切片 4：MCP 平台管理（服务器 / 授权矩阵 / 调用历史，设计 §6、契约 §4.26）。
