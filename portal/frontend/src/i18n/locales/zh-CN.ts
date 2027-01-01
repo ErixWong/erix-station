@@ -1390,6 +1390,8 @@ export const zhCN = {
       noMatch: '没有匹配项',
       collapse: '收起侧栏（只留图标）',
       expand: '展开侧栏',
+      // 切片 9 挂账（§3.6「and a nav badge」）：「运维」项的 open 事件计数角标；计数为 0 或请求失败都不画。
+      opsBadge: '未处理事件 {count}',
     },
     // issue #727 片 2：「工位内容」页（views/AdminSeatContentView.vue + components/AdminTranscript.vue，
     // 契约 §4.22）。只读页：文案里不得出现「发送/停止/上传」这类写侧动词。
