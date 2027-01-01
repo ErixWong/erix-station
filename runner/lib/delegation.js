@@ -18,6 +18,7 @@
 //     ⇒ 本站判「正常收尾」的 `no_tool` / `continuation_exhausted` 必须在交给库之前归一成 `end_turn`；
 //   · `transcriptPathFor` 的返回值必须由宿主提供（库不猜路径），且必须与引擎文件 store 的命名口径一致
 //     （`<dir>/<safeRunId(runId)>.jsonl`；`sub-<uuid>` 过 `safeRunId` 恒等）。
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { createDelegateTool, recordChildTerminal } from 'erix-agent/tools';
@@ -49,6 +50,18 @@ export const DISPATCH_ACK_TIMEOUT_MS = 15_000;
 export const UNCERTAIN_DISPATCH_CODES = Object.freeze(['ipc_timeout', 'aborted', 'ipc_closed']);
 /** 保活的最小间隔（保留导出：worker 侧的子保活节流仍引用这个口径）。 */
 export const LIVENESS_MIN_INTERVAL_MS = 15_000;
+
+/**
+ * issue #1373：**未知租约**（本进程既不认识其活、也不认识其死）被判死的超龄阈值（ms）。
+ * 取值依据：子 run 的最大 deadline 240s（`DEFAULT_CHILD_DEADLINE_MS`）+ 60s 余量 = 300_000。
+ * 一个**真在干活**的子，其租约年龄不会超过「子最大寿命 + 调度余量」；而旧 worker 崩溃 / 权限 bug
+ *（本单修的 0700 子目录使 agentd 写不进终态）留下的残留租约会一直变老。因此：
+ *   · 未知租约年龄 **超过** 该阈值 ⇒ 判死（`isRunAlive` 答 `false`，可被本地容量 sweep 回收）；
+ *   · **未超龄** ⇒ 继续保守保留（答 `undefined`，与 #1369 M2.4 的三态口径一致）。
+ * 这解决真机现象：两个子结束后再派第三个子被本地容量闸拒 `capacity_full`，必须手工删 lease。
+ * 导出供单测钉值 / 计算超龄时刻。
+ */
+export const UNKNOWN_LEASE_MAX_AGE_MS = 300_000;
 
 /**
  * 模型面描述里「可选后台」那句的替换（issue #261227-08）：本站只有后台一种形态，
@@ -332,19 +345,56 @@ export function createStationDelegation(o = {}) {
   };
 
   /**
-   * issue #1369 M2.4：**三态**同步存活谓词（0.40.1 `capacity.js` 的 `reclaimReason`）：
-   *   · 本进程刚派发且未终态（`detachedLive`）⇒ `true`（保留）；
-   *   · 本进程已确知死（`detachedKnownDead`：明确拒绝已清理 / 已报终态）⇒ `false`（可回收）；
-   *   · **其余一律 `undefined`**（本进程从未派过、也不在已知死集 ⇒ 多半是**别的父 run 的活子**，
-   *     它的租约在同一共享 `leaseDir` 里）。上游 `reclaimReason` 把 `isRunAlive` 的返回值 `=== false`
-   *     当 `run-dead`（优先于 pid），**非 false（含 `undefined` / 抛错）一律保留**（fail-safe）。
-   * 旧实现返回布尔 `detachedLive.has(...)`，对别的父的活子答 `false` ⇒ 被本地容量 sweep 误回收。
-   * 改成三态后「不确定」不回收 ⇒ 别的父的活租约不被误判死（M2.4 核心修复）。
+   * issue #1373：在共享 `leaseDir` 里找 `runId` 的租约获取时刻（`acquiredAt`）。
+   * 只认合法槽位文件（`/^slot-(0|[1-9][0-9]*)\.lock$/`，与 capacity.js 的 `SLOT_FILE_PATTERN` 同形状；
+   * `.tmp-*` 与其他文件一律忽略），解析 JSON，取 `holder.runId === runId` 且 `acquiredAt` 为数字的那份。
+   * 目录不存在 / 读取失败 / JSON 解析失败 / 无匹配 ⇒ 一律 `undefined`（保守，不抛）。
+   */
+  const SLOT_LEASE_FILE_PATTERN = /^slot-(0|[1-9][0-9]*)\.lock$/u;
+  const findLeaseAcquiredAt = (runId) => {
+    let names;
+    try {
+      names = fs.readdirSync(leaseDir);
+    } catch {
+      return undefined; // 目录不存在 / 读不了 ⇒ 未知（保守）
+    }
+    for (const name of names) {
+      if (!SLOT_LEASE_FILE_PATTERN.test(name)) continue;
+      let holder;
+      try {
+        holder = JSON.parse(fs.readFileSync(path.join(leaseDir, name), 'utf8'));
+      } catch {
+        continue; // 半写 / 损坏 / 读不了：跳过（保守），不影响继续找其他槽
+      }
+      if (holder && typeof holder === 'object' && holder.runId === runId && typeof holder.acquiredAt === 'number') {
+        return holder.acquiredAt;
+      }
+    }
+    return undefined;
+  };
+
+  /**
+   * issue #1369 M2.4 + #1373：**三态**同步存活谓词（0.40.1 `capacity.js` 的 `reclaimReason`）：
+   *   1. 本进程刚派发且未终态（`detachedLive`）⇒ `true`（保留；**即使租约超龄也不得回收，活就是活**）；
+   *   2. 本进程已确知死（`detachedKnownDead`：明确拒绝已清理 / 已报终态）⇒ `false`（可回收）；
+   *   3. 其余（本进程从未派过 ⇒ 多半是**别的父 run 的子**或旧残留）：查盘上租约的 `acquiredAt`（#1373 兑底）：
+   *      · 找到且 `clock() - acquiredAt > UNKNOWN_LEASE_MAX_AGE_MS`（300s）⇒ `false`（可回收）；
+   *      · 否则 `undefined`（未知且未超龄 ⇒ fail-safe 保留）。
+   *   上游 `reclaimReason` 把 `isRunAlive` 的返回值 `=== false` 当 `run-dead`（优先于 pid），
+   *   **非 false（含 `undefined` / 抛错）一律保留**（fail-safe）。
+   * 旧实现（#1369 M2.4）对一切未知一律 `undefined` ⇒ 旧残留 / 崩溃 / 权限 bug（#1373 的 0700 子目录
+   *   使 agentd 写不进终态）留下的租约**永久**占满 `delegate` 配额（真机：必须手工删 lease）。
+   * 为何不会误收别的父 run 的正常活子：子 run 的唯一硬闸是 agentd deadline（现配 ≤ 240s，
+   *   `DEFAULT_CHILD_DEADLINE_MS`），**子最大寿命 240s < 300s 阈值** ⇒ 活子的租约年龄在阈值内，
+   *   答 `undefined` 保留；本进程自己派过的活子走分支 1（`detachedLive` 优先，超龄也不收）。
+   * 仍不用布尔：对「未知但未超龄」答 `undefined`，别的父的活租约照常不被误判死（M2.4 核心修复保留）。
    */
   const isRunAlive = ({ runId }) => {
     if (detachedLive.has(runId)) return true;
     if (detachedKnownDead.has(runId)) return false;
-    return undefined; // 未知（别的父的活子 / 本进程没派过）⇒ fail-safe 保留
+    const acquiredAt = findLeaseAcquiredAt(runId);
+    if (acquiredAt !== undefined && clock() - acquiredAt > UNKNOWN_LEASE_MAX_AGE_MS) return false; // 未知且超龄 ⇒ 判死可回收
+    return undefined; // 未知且未超龄（或盘上根本没有）⇒ fail-safe 保留
   };
 
   /**

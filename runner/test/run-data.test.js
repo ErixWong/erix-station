@@ -368,11 +368,15 @@ test('runAsWorker env（端到端）：非法 NODE_OPTIONS 不被 helper 继承�
 });
 
 
-test('prepareDelegationDirs：根目录保持 agentd 的 0775（helper 不得 chmod 根），三个子目录由 worker 建为 0700', () => {
-  // 真机 e2e 实测缺陷：DELEGATION_DIR_HELPER 曾对**根目录**也 `chmod 0700`，而根属主是 agentd(1001)、
-  // helper 跑在 worker(1002) ⇒ EPERM ⇒ `delegation dirs prep failed` ⇒ agentd 的 `ctx.delegationDir`
-  // 保持 null ⇒ 子 run 拿不到 `delegation_dir` ⇒ 子 worker 的账本镜像不接线 ⇒ `delegate tail` 404。
-  // 同 UID 的宿主单测里不会 EPERM，但能钉住「根目录模式不被 helper 改」：旧 helper 会把根变 0700。
+test('prepareDelegationDirs：根目录保持 agentd 的 0775（helper 不得 chmod 根），三个子目录由 worker 建为 0770', () => {
+  // 真机 e2e 实测两个缺陷：
+  // ① DELEGATION_DIR_HELPER 曾对**根目录**也 `chmod 0700`，而根属主是 agentd(1001)、
+  //    helper 跑在 worker(1002) ⇒ EPERM ⇒ `delegation dirs prep failed` ⇒ agentd 的 `ctx.delegationDir`
+  //    保持 null ⇒ 子 run 拿不到 `delegation_dir` ⇒ 子 worker 的账本镜像不接线 ⇒ `delegate tail` 404。
+  //    同 UID 的宿主单测里不会 EPERM，但能钉住「根目录模式不被 helper 改」：旧 helper 会把根变 0700。
+  // ② 三个**子**目录曾建为 0700（issue #1373）：子目录属主 worker(1002)，agentd 以 erix-agentd(1001)
+  //    运行、与 worker 同组 eric(gid 1000)；0700 无组权限 ⇒ agentd 无法读/写/删名册与租约文件 ⇒
+  //    detached 子终态写不进名册、租约永不释放。0770（组 rwx）才是 user-space.md §6.2 的规定口径。
   const { home, env, cleanup } = makeEnv();
   const originalUmask = process.umask(0o002);
   try {
@@ -381,7 +385,7 @@ test('prepareDelegationDirs：根目录保持 agentd 的 0775（helper 不得 ch
     assert.equal(rootMode, 0o775, `根目录必须保持 agentd 的 0775（被 helper chmod 成 0700 就是旧缺陷），实际 ${rootMode.toString(8)}`);
     for (const sub of ['roster', 'leases', 'transcripts']) {
       const mode = fs.statSync(path.join(dir, sub)).mode & 0o777;
-      assert.equal(mode, 0o700, `${sub} 必须由 worker 建为 0700，实际 ${mode.toString(8)}`);
+      assert.equal(mode, 0o770, `${sub} 必须由 worker 建为 0770（组可读写让 agentd 访问，#1373），实际 ${mode.toString(8)}`);
     }
   } finally {
     process.umask(originalUmask);

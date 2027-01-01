@@ -109,7 +109,13 @@ export const DELEGATION_SUBDIRS = Object.freeze(['roster', 'leases', 'transcript
 //   `chmod(root, 0700)` 属主不是自己 ⇒ **EPERM**（真机 e2e 实测：每次 run 都
 //   `delegation dirs prep failed … worker-uid helper exit code 1` ⇒ agentd 的 `ctx.delegationDir`
 //   保持 null ⇒ 子 run 拿不到 `delegation_dir` ⇒ 子 worker 的账本镜像不接线 ⇒ `delegate tail` 404）。
-//   所以 helper 只**确认** root 是目录（不 chmod，不换属主），只对三个**子**目录 mkdir + chmod 0700。
+//   所以 helper 只**确认** root 是目录（不 chmod，不换属主），只对三个**子**目录 mkdir + chmod。
+// ⚠ 子目录模式是 **0770** 而不是 0700（issue #1373，真机 e2e 实测）：三个子目录属主是 worker(1002)，
+//   而 agentd 以 erix-agentd(1001) 运行、与 worker 同组 eric(gid 1000)；0700 没有组权限 ⇒ agentd
+//   读/写/删不了名册与租约文件 ⇒ `reportDetachedChildTerminal` 的 `recordChildTerminal` 恒
+//   `not_found`、detached 子终态永不落名册、租约永不释放（真机手工 `chmod 0770` 后下一次重试立刻
+//   `detached child terminal recorded state=completed`）。`docs/design/user-space.md` §6.2 本来就
+//   规定工作区目录 0770（组 rwx 让 agentd/worker 都能读写），这里对齐同一口径。
 const DELEGATION_DIR_HELPER = `
 const fs = require('node:fs');
 const path = require('node:path');
@@ -126,14 +132,15 @@ const assertDirectory = (directory, { allowMissing = false } = {}) => {
 if (assertDirectory(root) === null) throw new Error('delegation root missing');
 const ensure = (directory) => {
   assertDirectory(directory, { allowMissing: true });
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  fs.chmodSync(directory, 0o700);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o770 });
+  fs.chmodSync(directory, 0o770);
 };
 for (const sub of JSON.parse(subs)) ensure(path.join(root, sub));
 `;
 
 /**
- * 备好 delegation 三个子目录（根目录 agentd 所有 775、叶子 worker 所有 700），返回下行的 delegation_dir。
+ * 备好 delegation 三个子目录（根目录保持 agentd 的 0775、不被 helper chmod；三个子目录 worker 属主
+ * 0770，组可读写以让 agentd(1001) 访问——issue #1373），返回下行的 delegation_dir。
  * 抛错由调用方处置：delegation 是加分项，**只 warn 不 requeue**（同 notes 的降级口径）。
  */
 export function prepareDelegationDirs(home, { workerUid, workerGid }) {
