@@ -26,6 +26,9 @@ import { drainRuns } from './lib/drain.js';
 import { parseHeartbeatModels } from './lib/llm-models.js';
 // delegation P1：开关的**唯一解析口径**与 worker 侧同源（两面各自 `=== '1'` 就会分叉）。
 import { isDelegateEnabled } from './lib/config.js';
+// issue #1244 切片 6：主管只读 run 的 cwd 白名单（`/run/erix/projects_ro/<report>/<app>` 字面两段，
+// 平台已物化的 ro 副本目录）——与 portal `validateRunCwd` 只读支同口径（常量单一来源在 lib/file-tools）。
+import { parseProjectsRoRunCwd } from './lib/file-tools.js';
 // issue #243 返工（PR #555 MED-2）：marker 片段的长度上界与 runner 侧同一个常量、与 portal 同名同值。
 // 这里**必须**用它：agentd 是 worker → U2 的最后一道宿主关口，超长 marker 若在 portal 侧被 400，
 // 被打回的是**整条终态**（终态不写、不重试），一个显示片段不该有那种权力。
@@ -673,6 +676,16 @@ function prepareProjectCwd(projectName) {
 function resolveRunCwd(run) {
   const raw = run?.cwd;
   if (typeof raw === 'string' && raw.length > 0) {
+    // issue #1244 切片 6：主管只读 run 的 cwd = 容器内稳定 ro 挂载根下的两段安全段（portal 已校验并
+    // 原子发布拷贝）。**不 mkdir**（ro 挂载上 mkdir 必 EROFS）；目录不在（撤销已生效/未发布）⇒ 响亮
+    // 失败交 handleTicket 的 prepare_cwd_failed 重排队，绝不静默回退 project name（#890 的三层不一致）。
+    const projectsRo = parseProjectsRoRunCwd(raw);
+    if (projectsRo !== null) {
+      if (!fs.existsSync(projectsRo) || !fs.statSync(projectsRo).isDirectory()) {
+        throw new Error(`readonly run cwd missing on ro mount (stale copy / not published): ${projectsRo}`);
+      }
+      return projectsRo;
+    }
     const m = /^~\/projects\/([^/]+)$/.exec(raw);
     // 形态防线：只认 ~/projects/<name> 一级目录（含 . / .. 拒收），绝不接受任意绝对路径。
     if (m && m[1] !== '.' && m[1] !== '..') {

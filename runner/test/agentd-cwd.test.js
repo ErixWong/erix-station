@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 // #890 跨侧钉子：portal 侧的归一器（纯函数）——拿它与 runner 的 resolveRunCwd 对拍同一项目。
 import { validateRunCwd } from '../../portal/src/sessions.js';
+// #1244 切片 6：只读 cwd 解析器（resolveRunCwd 的只读支与它同源）。
+import { parseProjectsRoRunCwd } from '../lib/file-tools.js';
 
 process.env.ERIX_STATION_TOKEN = 'test-token';
 process.env.FDE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-agentd-cwd-'));
@@ -93,4 +95,35 @@ test('buildWorkerEnv：git identity 覆盖继承值，旧 portal 未下发时保
   assert.equal(legacy.GIT_AUTHOR_EMAIL, inherited.GIT_AUTHOR_EMAIL);
   assert.equal(legacy.GIT_COMMITTER_NAME, inherited.GIT_COMMITTER_NAME);
   assert.equal(legacy.GIT_COMMITTER_EMAIL, inherited.GIT_COMMITTER_EMAIL);
+});
+
+// ---------------------------------------------------------------------------
+// issue #1244 切片 6：主管只读 run 的 cwd（容器内 ro 挂载根下两段安全段）。
+// 判据：命中原样返回（不 mkdir——ro 挂载上 mkdir 必 EROFS）；目录不在 ⇒ **响亮抛**（交
+// prepare_cwd_failed 重排队），绝不静默回退 project name（过期拷贝不背信任，#890 教训）；
+// 形态不合法（单段/更深/..）不走此支 ⇒ 落回既有 warn+回退防线。
+// ---------------------------------------------------------------------------
+const RO_ROOT = '/run/erix/projects_ro';
+
+test('#1244 resolveRunCwd：projects_ro 两段路径 = 存在则原样、缺失则响亮抛（不回退）', (t) => {
+  // 在本机造一个「像挂载根」的目录树来走通「存在」支：agentd 认的是字面根，用 bind/tmp 挂载不现实，
+  // 直接验证解析支与缺失支的行为（存在支用 /run/erix 若本机不存在则跳过语义一致断言）。
+  const missing = `${RO_ROOT}/9be4d220-0000-4000-8000-000000000002/app_abcdefghijklmnpq`;
+  assert.throws(
+    () => resolveRunCwd({ id: 'r-ro', cwd: missing, project: { name: 'WRONG_SENTINEL' } }),
+    (err) => /readonly run cwd missing/.test(String(err?.message ?? err)),
+    '缺失必须响亮抛（静默回退 = 在错误目录空转的 #890 三层不一致复发）',
+  );
+  if (fs.existsSync(missing) && fs.statSync(missing).isDirectory()) {
+    assert.equal(resolveRunCwd({ id: 'r-ro2', cwd: missing }), missing);
+  } else {
+    // 本机没有该挂载根：负向行为（响亮抛）已钉；正向解析器本身在 portal/test/projects-ro.test.js
+    // 与 runner/lib/file-tools.js 的 parseProjectsRoRunCwd 上钉（同一实现）。
+    assert.equal(parseProjectsRoRunCwd(missing), missing, '解析支与 resolveRunCwd 同源');
+  }
+  // 形态不合法 ⇒ 不进取向，照旧回退（防线不回退）
+  for (const bad of [`${RO_ROOT}/only-one-seg`, `${RO_ROOT}/a/b/deep`, `${RO_ROOT}/a/../b`]) {
+    const cwd = resolveRunCwd({ id: 'r-bad', cwd: bad, project: { name: 'proj1' } });
+    assert.equal(cwd, path.join(process.env.FDE_HOME, 'projects', 'proj1'), `${bad} 应回退`);
+  }
 });

@@ -44,7 +44,7 @@ import {
 import { createStationDelegation, CHILD_SYSTEM_PROMPT, CHILD_ROUNDS_UNBOUNDED, withLedgerMirror } from './lib/delegation.js';
 import { resolveRunModel, resolveModelMetadata } from './lib/llm-models.js';
 import { resolveLlmTimeouts } from './lib/llm-timeouts.js';
-import { createJail, createStationFileTools, STATION_MASKED_PATHS, platformReadExceptions } from './lib/file-tools.js';
+import { createJail, createStationFileTools, STATION_MASKED_PATHS, platformReadExceptions, projectsRoReadOnlyRoots } from './lib/file-tools.js';
 import { createShellTools } from './lib/shell-tools.js';
 // issue #537 / #662（审查 run 只读隔离）：审查 run 只读工具装配（纯函数、只 import node: 内建，
 // 故能被 portal 侧测试跨目录 import 同一份口径）。#690：只读面与快照是两件事，快照删了、这里留。
@@ -1053,7 +1053,7 @@ async function startRun(msg) {
   //   undefined ⇒ 对应 config 键不出现（与「旧 portal / 未配置」同形）；非空纯对象的判定也收进同一函数。
   const engineJudgePrompt = pruneBlankPromptKeys(enginePromptsIn?.judge);
   const engineSummarizerPrompt = pruneBlankPromptKeys(enginePromptsIn?.summarizer);
-  const jail = createJail({ root: cwd, writable: [cwd], maskedPaths: STATION_MASKED_PATHS, readExceptions: platformReadExceptions() });
+  const jail = createJail({ root: cwd, writable: [cwd], maskedPaths: STATION_MASKED_PATHS, readExceptions: platformReadExceptions(), readOnlyRoots: projectsRoReadOnlyRoots() });
   const fileTools = createStationFileTools({ jail, cwd, maskedPaths: STATION_MASKED_PATHS });
   // 一次性 info 记账（与 #451 的 AGENTS.md 注入记账同形态，走现成 MSG.LOG、**不新增事件类型**）：
   // 运维遇到「agent 说读不到 .env」时，这条能直接区分「遮蔽生效」与「jail 越界」。
