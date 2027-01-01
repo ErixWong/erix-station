@@ -34,7 +34,8 @@ import { resolveAgentProviderConfig } from './agent-provider.js';
 import { allocSeq } from './seq.js';
 import { convergeTerminalState, notifySessionEvents } from './internal.js';
 import { partialOutputs } from './run-partial-buffer.js'; // 缺口#4：stream 档正文的进程内缓冲（与容器 finishRun 同口径）
-import { sanitizeToolDeclarations, createToolRelay, markPendingCallsCancelledTx, insertToolResultLedgerTx, DEFAULT_TOOL_TIMEOUT_MS } from './agent-tools.js'; // #1362 切片 3b：caller 工具中继
+import { sanitizeToolDeclarations, createToolRelay, markPendingCallsCancelledTx, insertToolResultLedgerTx, notifyToolResultSettled, DEFAULT_TOOL_TIMEOUT_MS } from './agent-tools.js'; // #1362 切片 3b：caller 工具中继（3c-2 另用它的唤醒入口）
+import { audit as auditLog } from './auth.js'; // #1362 3c-2：取消在途 run 的审计（站内口径：变更与账同事务）
 
 const WORKER_URL = new URL('./agent-run-worker.js', import.meta.url);
 
@@ -687,6 +688,106 @@ export async function recoverPortalRuns(pool, { log = console } = {}) {
   }
   executor.stop().catch(() => {}); // executor 未 start（无 interval），stop 只是收尾
   return n;
+}
+
+/**
+ * #1362 切片 3c-2（§7.1）：**token 吊销 ⇒ 取消这把令牌名下仍在跑的 portal run**。
+ *
+ * 为什么必须有它：吊销只是把 `api_tokens.revoked_at` 写上，认证缝按 `revoked_at IS NULL` 查表 ⇒
+ * 它挡得住**下一个**请求，挡不住**已经起来**的 run——那个 run 是 portal 进程里的 Worker，不再拿这把
+ * 钥匙敲门，于是出现「令牌已吊销、run 还在替它烧 LLM、还在等 caller 回带工具结果」的悬空态。
+ * §7.1 要的语义是「立即挡新请求**并**取消在途 run，pending 工具调用置 cancelled」。
+ *
+ * 作用域精确到**这把令牌**：`chat_sessions.subject_type='agent_api' AND subject_id=$tokenId`（会话就是
+ * 按 `session.token.id` 建起来的，§5.2）。容器令牌（`kind='container'`）从不建这种会话 ⇒ 天然不误伤；
+ * 用户 disable/offboard 走 `provisioner.js#terminateActiveRuns`（按 user 的另一条路径），两者不重叠。
+ *
+ * 每 run 一个事务，锁序 `runs → agent_tool_calls/run_events → chat_sessions`（与
+ * `finalizeTerminal` / `terminateActiveRuns` / `beginCall` 同序，3b 的真库腿已钉住）：
+ *   ① `SELECT ... FOR UPDATE` 锁 run 行——与「正在插 pending」或「正在 finalize」的写者二选一；
+ *   ② `markPendingCallsCancelledTx`（CAS pending→cancelled + 审计）+ 每条补一条 `agent_tool_result`
+ *      事件（`audit:false`：账已在 ② 记过）。写在 ③ **之前** ⇒ 取消事件的 seq 天然排在 `run_end` 前；
+ *   ③ `convergeTerminalState` 落 `finished` + `termination.reason='aborted'`（与 offboard 同一形态，
+ *      §5.3 item 5），`run_end` 的 `client_event_id=${runId}:final:run_end` + ON CONFLICT ⇒ 恰一条；
+ *   ④ 一条 `agent_api.run_cancelled` 审计（details 只放 id）。
+ *
+ * **不碰进程内状态**：live Worker 由执行器 tick 的「DB 已终态」检测 `stopLiveRun` 停掉（3a 已有），
+ * 所以本函数可以被任意调用方（HTTP handler / 脚本 / 另一个进程）安全调用。
+ *
+ * 幂等：查不到活跃 run 就什么都不做；重复调用时第二次拿锁看见的已是终态 ⇒ 跳过（`run_end` 另有
+ * ON CONFLICT 兜）。单个 run 收敛失败只告警并继续下一个——「已吊销」这个安全事实已经提交，
+ * 不能因为收尾失败被反向推翻（口径同 `terminateActiveRuns`）。
+ *
+ * @param {object} pool pg 池
+ * @param {object} opts
+ * @param {string} opts.tokenId 被吊销的 api_tokens.id（agent_api 会话的 subject_id）
+ * @param {string|null} [opts.actorId] 审计 actor（管理员吊销时传管理员 id）；缺省回落 run 属主
+ * @param {object} [opts.log]
+ * @param {(sessionId:string, events:Array)=>void} [opts.notify] SSE 推送（默认 `notifySessionEvents`）
+ * @returns {Promise<Array<{runId:string, sessionId:string, cancelledToolCalls:number}>>} 本次收敛的 run
+ */
+export async function cancelPortalRunsForToken(pool, { tokenId, actorId = null, log = console, notify = notifySessionEvents } = {}) {
+  if (!tokenId) return [];
+  // `subject_id` 是 text 列（migration 0075），令牌 id 按字符串比对。
+  const found = await pool.query(
+    `SELECT r.id, r.session_id, cs.user_id
+       FROM runs r
+       JOIN chat_sessions cs ON cs.id = r.session_id
+      WHERE cs.subject_type = 'agent_api'
+        AND cs.subject_id = $1
+        AND r.executor = 'portal'
+        AND r.status IN ('queued', 'running', 'cancelling')
+      ORDER BY r.queued_at ASC`,
+    [String(tokenId)],
+  );
+  const settled = [];
+  for (const row of found.rows ?? []) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const cur = await client.query(`SELECT status FROM runs WHERE id = $1 FOR UPDATE`, [row.id]);
+      if (!cur.rows?.[0] || isTerminalStatus(cur.rows[0].status)) { await client.query('COMMIT'); continue; }
+      // ② 先收敛 pending（②→③ 的先后就是事件顺序：取消结果在 run_end 之前）。
+      const cancelledCalls = await markPendingCallsCancelledTx(client, {
+        sessionId: row.session_id,
+        runId: row.id,
+        actorId: actorId ?? row.user_id,
+        detail: 'token was revoked while a caller tool call was in flight',
+      });
+      const toolEvents = [];
+      for (const call of cancelledCalls) {
+        const t = await insertToolResultLedgerTx(client, { sessionId: row.session_id, runId: row.id, callId: call.call_id, status: 'cancelled', ok: false, audit: false });
+        toolEvents.push({ seq: t.seq, ts: t.ts, run_id: row.id, type: 'agent_tool_result', payload: t.payload });
+      }
+      // ③ 终态：与 offboard 同形态（`finished` + aborted；无 usage/rounds 可取，Worker 侧的用量随
+      // 它的终止一起丢，不编数）。live Worker 稍后由 tick 的 terminal 检测停掉。
+      const { runEndSeq, runEndPayload } = await convergeTerminalState(client, {
+        runId: row.id, sessionId: row.session_id, userId: row.user_id, state: 'finished',
+        storedTermination: { reason: 'aborted' }, usage: null, rounds: 0, error: null,
+        attempt: 1, runQueueStatus: null, finalText: '', textualizedToolCall: false, rawToolCallMarker: null,
+      });
+      // ④ 变更与账同事务（details 只放 id，口径同 `agent_api.run_cancelled` 的既有调用点）。
+      await auditLog(client, {
+        actorId: actorId ?? row.user_id,
+        action: 'agent_api.run_cancelled',
+        target: row.id,
+        details: { session_id: row.session_id, run_id: row.id, token_id: String(tokenId) },
+      });
+      await client.query('COMMIT');
+      const events = [...toolEvents, { seq: runEndSeq, ts: new Date().toISOString(), run_id: row.id, type: 'run_end', payload: runEndPayload }];
+      try { notify(row.session_id, events); } catch { /* 尽力推送：账已落，重连由 SSE 补发兜 */ }
+      // 同进程的等待者也要叫醒（否则它只能等兜底轮询下一轮才发现行已终态；DB 仍是真相，
+      // 唤醒只是加速器，口径同 `agent-tools.js#createToolRelay().cancelPending`）。跨进程的等待者没人能推，靠它自己轮询。
+      for (const call of cancelledCalls) { try { notifyToolResultSettled(call.call_id); } catch { /* 尽力 */ } }
+      settled.push({ runId: row.id, sessionId: row.session_id, cancelledToolCalls: cancelledCalls.length });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      log.warn?.(`[agent-run] revoke-cancel ${row.id} 失败：${err?.message ?? err}`);
+    } finally {
+      client.release?.();
+    }
+  }
+  return settled;
 }
 
 /** 默认 Worker 起法：node:worker_threads + resourceLimits heap 上限（§5.1/§5.2）。 */
