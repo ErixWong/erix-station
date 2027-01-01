@@ -4439,6 +4439,11 @@ async function handleCreateSession(req, res, ctx) {
   const created = await sessions.createSession(ctx.pool, {
     userId: session.user.id,
     projectId: body?.cwd ?? body?.project_id, // P5：cwd 为准；project_id 为过渡别名（并行 worker 契约漂移兼容，issue #84）
+    // #1244 切片 3（application-shelf §5.3）：带 subject_type ⇒ 一律走主体解析器（未注册/未授权当场拒）；
+    //   不带 ⇒ 既有 cwd 路径逐字不变（一次性切换与旧端点退役归迁移切片 §8.5，不在本单）。
+    subjectType: body?.subject_type,
+    subjectId: body?.subject_id,
+    mode: body?.mode,
     title: body?.title,
     // issue #1081：body.model 已退役（会话 `model` = 读时派生自 FDE active 绑定，只读），
     // 所以这里**不再**把入参往下传：传了也没人读，列也不再写。
