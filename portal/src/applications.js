@@ -99,7 +99,7 @@ export function applicationDir({ userSpaceRoot, fdeName, applicationId }) {
   }
 }
 
-/** 注册行 → DTO（响应契约：货架卡片 + 详情共用的最小键集 + repo 四键 + 派生 cwd）。 */
+/** 注册行 → DTO（响应契约：货架卡片 + 详情共用的最小键集 + repo 四键 + 派生 cwd + 属主名两键）。 */
 function applicationDto(row) {
   return {
     id: row.id,
@@ -109,6 +109,11 @@ function applicationDto(row) {
     status: row.status,
     summary: row.summary ?? null,
     owner_user_id: row.owner_user_id,
+    // 属主名两键（PR #1391 评审 S1：审批队列「属主」列与详情面板都读 `owner_display_name ?? owner_login`，
+    // 而 GET /api/applications 此前从不下发 ⇒ 恒 `—`。口径逐字照 `dashboard.js` 的 cardDto/CARD_COLUMNS：
+    // join 不到用户行 ⇒ null，不编值）。
+    owner_login: row.owner_login ?? null,
+    owner_display_name: row.owner_display_name ?? null,
     repo_host: row.repo_host ?? null,
     repo_org: row.repo_org ?? null,
     repo_name: row.repo_name ?? null,
@@ -123,8 +128,12 @@ function applicationDto(row) {
 }
 
 const APP_COLUMNS = `a.id, a.display_name, a.icon, a.kind, a.status, a.summary, a.owner_user_id,
+       owner.login AS owner_login, owner.display_name AS owner_display_name,
        a.repo_host, a.repo_org, a.repo_name, a.repo_branch, a.repo_verified_at,
        a.created_at, a.updated_at, a.archived_at, a.archived_by`;
+
+// ⚠ APP_COLUMNS 引用了 `owner.*` 别名 ⇒ 用到它的每条查询都必须带 `LEFT JOIN users owner ON owner.id =
+// a.owner_user_id`（list 两条 + fetchApplicationRow 一条，PR #1391 评审 S1 时逐条对过）。
 
 /**
  * GET /api/applications → `{ items: [...] }`（§4.1 可见性过滤，SQL 单点承载；不给归档件留后门：
@@ -156,6 +165,7 @@ export async function listApplicationsForFde({ pool, fdeName, actorId = null, lo
   const res = await pool.query(
     `SELECT ${APP_COLUMNS}
        FROM applications a
+       LEFT JOIN users owner ON owner.id = a.owner_user_id
       WHERE a.owner_user_id = $1
       ORDER BY a.updated_at DESC, a.id`,
     [fde.id],

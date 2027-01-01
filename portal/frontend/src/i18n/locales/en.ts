@@ -957,8 +957,9 @@ export const en = {
     pinnedCommit: 'Pinned commit',
     fieldBranch: 'Branch',
     fieldNotes: 'Release notes',
-    precheckLabel: 'Precheck',
-    precheckPassed: 'passed',
+    // PR #1391 review nit: dropped the unconditional "Precheck: passed" constant (the queue only returns
+    // pending_approval rows and the row carries no precheck field — hardcoded copy mistook a queue-wide
+    // invariant for row data; the status badge already says "Pending approval"). precheckLabel/precheckPassed removed.
     direction: {
       playground_to_idea: 'playground → idea',
       idea_to_project: 'idea → project',
@@ -1001,6 +1002,16 @@ export const en = {
     docCancel: 'Cancel',
     docSaved: 'Saved.',
     sourceCommitPlaceholder: 'source_commit (40-hex, optional)',
+    // Neutral visibility note for the release section's 403 (PR #1391 review nit: any signed-in user
+    // browsing a public project hits it by design — this is not an error state).
+    releasesHidden: 'Release records are visible only to the owner, the direct supervisor, and admins; this face is read-only for you.',
+    // Docs-gate failure reasons (backend enum codes -> human copy; mirrors GATE_REASON_TEXT in application-transitions.js).
+    gateReason: {
+      missing: 'the document is missing (the gate requires overview/requirements/design/operations)',
+      empty: 'the document body is empty (the gate requires non-empty content)',
+      stale: 'the document source_commit does not match the pinned commit (docs must not silently describe an older commit)',
+      no_commit: 'the pinned commit is unavailable, so the gate cannot decide (fail-closed; no commit is guessed)',
+    },
     docType: {
       overview: 'Overview',
       requirements: 'Requirements',

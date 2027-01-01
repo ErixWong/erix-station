@@ -91,7 +91,9 @@ export function normalizeApplication(raw: unknown): ShelfApplication | null {
     status,
     summary: strOrNull(v.summary),
     ownerId: strOrNull(v.owner_user_id ?? v.ownerId) ?? '',
-    ownerName: strOrNull(v.owner_display_name ?? v.owner_login ?? v.ownerName),
+    // 取法对齐 `api/dashboard.ts` 的同一口径：先 strOrNull 再退化（PR #1391 评审 S1 后后端真的下发两键；
+    // 旧写法 `strOrNull(a ?? b)` 会把「display_name 是空串」当成命中 ⇒ 丢 login 退化腿，这里一并修正）。
+    ownerName: strOrNull(v.owner_display_name) ?? strOrNull(v.owner_login) ?? strOrNull(v.ownerName),
     updated_at: strOrNull(v.updated_at ?? v.updatedAt),
     repo,
   };

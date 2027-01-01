@@ -50,8 +50,10 @@ export function applicationDocPath(applicationId: string, docType: string): stri
   return `${applicationDocsPath(applicationId)}/${encodeURIComponent(docType)}`;
 }
 export function applicationIssuesPath(applicationId: string): string {
-  return `/api/applications/${encodeURIComponent(applicationId)}/issues?status=open`;
+  return `/api/applications/${encodeURIComponent(applicationId)}/issues`;
 }
+/** 名字是 path 就只是 path（PR #1391 评审 nit）：`?status=open` 属于查询，拼在 `fetchApplicationIssues` 里。 */
+export const OPEN_ISSUES_QUERY = '?status=open';
 
 // ── 枚举（逐字照后端 `application-transitions.js` / `application-releases.js` 与迁移 0081 的 CHECK）──
 
@@ -74,6 +76,12 @@ export type DocType = (typeof DOC_TYPES)[number];
 
 export const ISSUE_STATUSES = ['open', 'closed'] as const;
 export const ISSUE_SEVERITIES = ['blocking', 'advisory'] as const;
+
+/**
+ * 文档门禁失败原因枚举（逐字照后端 `application-transitions.js` 的 failures.reason：
+ * missing / empty / stale / no_commit 四值，超出表外的新值不猜 ⇒ 界面原样显码，见 gateLine）。
+ */
+export const GATE_FAILURE_REASONS = ['missing', 'empty', 'stale', 'no_commit'] as const;
 
 // ── 收窄后的 DTO（视图只吃这一份）────────────────────────────────────────────
 
@@ -379,13 +387,20 @@ export async function requestTransitionApi(
   };
 }
 
-/** `POST /api/applications/:id/releases` body `{notes?}`（owner / project / active 的判据在服务端）。 */
+/**
+ * `POST /api/applications/:id/releases` body `{notes?, source_branch?}`（owner / project / active 的判据在服务端）。
+ * `source_branch`（PR #1391 评审 S2）：仓库绑定分支不是 `main` 的 project 必须把绑定分支递上去，
+ * 否则服务端永远拿 `main` 去对 ⇒ 预置条件恒 `wrong_branch`。空/缺 ⇒ 不带键（服务端回落 `main`，旧行为不变）。
+ */
 export async function requestReleaseApi(
   applicationId: string,
   notes: string | null,
+  sourceBranch?: string | null,
 ): Promise<ReleaseRequestResult> {
   const body: Record<string, unknown> = {};
   if (notes !== null && notes.trim() !== '') body.notes = notes.trim();
+  const branch = typeof sourceBranch === 'string' ? sourceBranch.trim() : '';
+  if (branch !== '') body.source_branch = branch;
   const raw = await api<unknown>(applicationReleasesPath(applicationId), {
     method: 'POST',
     body: JSON.stringify(body),
@@ -419,13 +434,15 @@ export async function fetchApplicationDocs(applicationId: string): Promise<Appli
  * `PUT /api/applications/:id/docs/:docType`：
  *   · 已有现行文档 ⇒ 必带 `base_sha256`（乐观并发基线，取自 GET 回来的 content_sha256）；
  *   · 新建 ⇒ 不带（服务端对「新建带基线」直接 400 validation_failed）；
- *   · `source_commit` 编辑态给了什么就交什么（缺省 ⇒ 不带键，服务端把缺省记成 null）。
+ *   · `source_commit` 编辑态给了什么就交什么（缺省 ⇒ 不带键，服务端把缺省记成 null）；
+ *   · `title`（PR #1391 评审 S4）：更新已有文档必须把现行 title 带上——后端 `assertDocBody` 对缺省
+ *     title 派生 `title = doc_type`，不带 ⇒ 每次 UI 保存都把用户自定义标题悄悄洗成枚举码。
  * 冲突 409 `doc_conflict` / 并发新建 409 `doc_exists` 都抛 ApiError（服务端 message 是文案的唯一来源）。
  */
 export async function putApplicationDoc(
   applicationId: string,
   docType: DocType,
-  body: { content_md: string; base_sha256?: string; source_commit?: string },
+  body: { content_md: string; title?: string; base_sha256?: string; source_commit?: string },
 ): Promise<ApplicationDoc | null> {
   const raw = await api<unknown>(applicationDocPath(applicationId, docType), {
     method: 'PUT',
@@ -434,16 +451,13 @@ export async function putApplicationDoc(
   const v = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
     ? (raw as Record<string, unknown>)
     : {};
-  return normalizeReleaseDocOk(v.doc);
-}
-
-/** PUT 成功回的是 `{doc: <现行行>}`（形状同 docDto）；不认识 ⇒ null（调用方重读列表为准）。 */
-function normalizeReleaseDocOk(raw: unknown): ApplicationDoc | null {
-  return normalizeDoc(raw);
+  // PUT 成功回的是 `{doc: <现行行>}`（形状同 docDto）；不认识 ⇒ null（调用方重读列表为准）。
+  // （PR #1391 评审 nit：原 `normalizeReleaseDocOk` 包装名与语义无关，去掉——这里就是 normalizeDoc。）
+  return normalizeDoc(v.doc);
 }
 
 /** `GET /api/applications/:id/issues?status=open`（open 未决项；可见性随应用详情）。 */
 export async function fetchApplicationIssues(applicationId: string): Promise<ApplicationIssue[]> {
-  const raw = await api<unknown>(applicationIssuesPath(applicationId));
+  const raw = await api<unknown>(`${applicationIssuesPath(applicationId)}${OPEN_ISSUES_QUERY}`);
   return mapItems<ApplicationIssue>(raw, normalizeIssue);
 }

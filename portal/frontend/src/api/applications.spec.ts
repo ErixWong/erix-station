@@ -179,6 +179,23 @@ describe('⑤ 未知 kind 整行剔除 + 下限与永不抛', () => {
   });
 });
 
+describe('⑥ ownerName 取法（PR #1391 评审 S1：后端自此下发 owner_login/owner_display_name 两键）', () => {
+  it('owner_display_name 优先；null/空串/空白 ⇒ 退 owner_login（dashboard 同口径，先收形再退化）', () => {
+    expect(one(row({ owner_display_name: '爱丽丝', owner_login: 'alice' })).ownerName).toBe('爱丽丝');
+    // 旧写法 `strOrNull(display ?? login)` 在这三格都会退成 null（空串不是 nullish，`??` 不跳），
+    // 与 `api/dashboard.ts` 的 `strOrNull(a) ?? strOrNull(b)` 对不齐——这两格就是分叉点。
+    expect(one(row({ owner_display_name: null, owner_login: 'alice' })).ownerName).toBe('alice');
+    expect(one(row({ owner_display_name: '   ', owner_login: 'alice' })).ownerName).toBe('alice');
+    expect(one(row({ owner_display_name: '', owner_login: 'alice' })).ownerName).toBe('alice');
+  });
+
+  it('两键都没说 ⇒ null（面板显 `—`，不编名字）；只有 login 也照用', () => {
+    expect(one(row({})).ownerName).toBeNull();
+    expect(one(row({ owner_login: 'bob' })).ownerName).toBe('bob');
+    expect(one(row({ owner_login: '', owner_display_name: null })).ownerName).toBeNull();
+  });
+});
+
 // ── 小工具：fetch 桩（照 `views/MarketView.spec.ts` 的口径，不发真请求）────────
 function stubFetch(seen: string[], body: unknown): void {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

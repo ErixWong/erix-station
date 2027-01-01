@@ -84,6 +84,9 @@ function appRow(over = {}) {
     status: 'active',
     summary: '一句话简介',
     owner_user_id: OWNER,
+    // owner 名两键（LEFT JOIN users owner 的两列；PR #1391 评审 S1：DTO 从此下发）。
+    owner_login: 'alice',
+    owner_display_name: '爱丽丝',
     repo_host: null, repo_org: null, repo_name: null, repo_branch: null, repo_verified_at: null,
     created_at: T0, updated_at: T1, archived_at: null, archived_by: null,
     owner_supervisor_id: SUP,
@@ -162,20 +165,67 @@ test('列表 DTO：每格含契约键集 + repo 四键 + 派生 cwd（字面）'
     items: [
       {
         id: APP_ID, display_name: '我的试验田', icon: '🧪', kind: 'playground', status: 'active',
-        summary: '一句话简介', owner_user_id: OWNER,
+        summary: '一句话简介', owner_user_id: OWNER, owner_login: 'alice', owner_display_name: '爱丽丝',
         repo_host: null, repo_org: null, repo_name: null, repo_branch: null, repo_verified_at: null,
         created_at: T0, updated_at: T1, archived_at: null, archived_by: null,
         cwd: `~/projects/${APP_ID}`,
       },
       {
         id: 'app_3bcdefgh4jkmnpqr', display_name: '正式项目', icon: '🧪', kind: 'project', status: 'active',
-        summary: '一句话简介', owner_user_id: OWNER,
+        summary: '一句话简介', owner_user_id: OWNER, owner_login: 'alice', owner_display_name: '爱丽丝',
         repo_host: 'git.example.test', repo_org: 'acme', repo_name: 'widget', repo_branch: 'main', repo_verified_at: T1,
         created_at: T0, updated_at: T1, archived_at: null, archived_by: null,
         cwd: '~/projects/app_3bcdefgh4jkmnpqr',
       },
     ],
   });
+});
+
+// ── PR #1391 评审 S1：owner 名两键（审批队列「属主」列与详情面板的数据源）───────────
+
+test('S1：三条读腿的 SELECT 都带 owner_login/owner_display_name 列（APP_COLUMNS 引用 owner.* ⇒ 每条腿都得有 join）', async () => {
+  // 列表腿（listApplicationsForActor）：列缺 ⇒ DTO 恒 null ⇒ 审批队列「属主」列恒 `—`。
+  const listPool = makePool({});
+  await listApplicationsForActor(listPool, { actorId: OWNER });
+  assert.ok(listPool.calls[0].sql.includes('owner.login AS owner_login'), '列表 SELECT 必带 owner_login');
+  assert.ok(listPool.calls[0].sql.includes('owner.display_name AS owner_display_name'), '列表 SELECT 必带 owner_display_name');
+
+  // 详情腿（fetchApplicationRow）。
+  const detailPool = makePool(fetchRowHandler(appRow()));
+  await GET(detailPool, makeFs({ dirs: [APP_DIR] }), OWNER);
+  const detailSql = sqlCalls(detailPool, 'AS owner_supervisor_id').at(-1).sql;
+  assert.ok(detailSql.includes('owner.login AS owner_login'), '详情 SELECT 必带 owner_login');
+  assert.ok(detailSql.includes('owner.display_name AS owner_display_name'), '详情 SELECT 必带 owner_display_name');
+
+  // FDE 列表腿：APP_COLUMNS 引用了 owner 别名，此腿必须同带 join（否则整条 SQL 引用不存在的别名）。
+  const fdePool = makePool({
+    'FROM users WHERE fde_name = $1': [{ id: OWNER, fde_name: 'alice', status: 'active' }],
+  });
+  await listApplicationsForFde({ pool: fdePool, fdeName: 'alice', actorId: OTHER });
+  const fdeSql = fdePool.calls.find((c) => c.sql.includes('FROM applications a')).sql;
+  assert.ok(fdeSql.includes('LEFT JOIN users owner ON owner.id = a.owner_user_id'),
+    'FDE 列表腿必带 owner join（dashboard.js CARD_COLUMNS 同口径）');
+});
+
+test('S1：列表/详情行带 owner_login 与 owner_display_name；join 不到用户 ⇒ 键在且为 null（前端 `??` 退化依赖键存在）', async () => {
+  const pool = makePool({ 'FROM applications a': [appRow()] });
+  const [row] = (await listApplicationsForActor(pool, { actorId: OWNER })).items;
+  assert.equal(row.owner_login, 'alice');
+  assert.equal(row.owner_display_name, '爱丽丝');
+
+  const dto = await GET(makePool(fetchRowHandler(appRow())), makeFs({ dirs: [APP_DIR] }), OWNER);
+  assert.equal(dto.owner_login, 'alice');
+  assert.equal(dto.owner_display_name, '爱丽丝');
+
+  // LEFT JOIN 空腿（用户行不在 / 列 NULL）：两键必须在且为 null——照 dashboard cardDto 的 `?? null` 口径，
+  // 不编值也不删键（前端 ownerName 读 `owner_display_name ?? owner_login`，键缺席同样退 null，但契约键集不能缩）。
+  const bare = { ...appRow() };
+  delete bare.owner_login;
+  delete bare.owner_display_name;
+  const [noUser] = (await listApplicationsForActor(makePool({ 'FROM applications a': [bare] }), { actorId: OWNER })).items;
+  assert.ok('owner_login' in noUser && 'owner_display_name' in noUser, 'join 不到时两键仍在');
+  assert.equal(noUser.owner_login, null);
+  assert.equal(noUser.owner_display_name, null);
 });
 
 // ── admin 列表（§13 切片 3：按 FDE 看注册表，含 archived + 读反记账）─────────

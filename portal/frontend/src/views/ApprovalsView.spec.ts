@@ -62,13 +62,24 @@ const FDE_USER = {
 } as AuthUser;
 const ADMIN_USER = { ...FDE_USER, login: 'root', is_admin: true } as AuthUser;
 
+/**
+ * `GET /api/applications` 的行夹具：逐键照 `portal/src/applications.js#applicationDto` 的**真实响应形状**
+ *（PR #1391 评审 S1：旧夹具只写了个当时从没下发的 `owner_login` ⇒ 后端不下发名字时「属主」列照样假绿；
+ * 自此夹具带齐 DTO 全键（含 owner_login/owner_display_name），后端漏列时这里会变红而不是默认绿）。
+ */
 const MY_APP = {
-  id: 'app_play0000000000001', display_name: '我的试验场', kind: 'playground', status: 'active',
-  owner_user_id: ME, owner_login: 'alice',
+  id: 'app_play0000000000001', display_name: '我的试验场', icon: '🧪', kind: 'playground', status: 'active',
+  summary: null, owner_user_id: ME, owner_login: 'alice', owner_display_name: '爱丽丝',
+  repo_host: null, repo_org: null, repo_name: null, repo_branch: null, repo_verified_at: null,
+  created_at: '2026-01-30T08:00:00Z', updated_at: '2026-02-01T07:00:00Z',
+  archived_at: null, archived_by: null, cwd: '~/projects/app_play0000000000001',
 };
 const REPORT_APP = {
-  id: 'app_play0000000000002', display_name: '下属的试验场', kind: 'playground', status: 'active',
-  owner_user_id: 'u-report', owner_login: 'bob',
+  id: 'app_play0000000000002', display_name: '下属的试验场', icon: null, kind: 'playground', status: 'active',
+  summary: null, owner_user_id: 'u-report', owner_login: 'bob', owner_display_name: 'Bob 下属',
+  repo_host: null, repo_org: null, repo_name: null, repo_branch: null, repo_verified_at: null,
+  created_at: '2026-01-31T08:00:00Z', updated_at: '2026-02-01T07:30:00Z',
+  archived_at: null, archived_by: null, cwd: '~/projects/app_play0000000000002',
 };
 /** 主管队列里的一条：直属下级的 playground_to_idea（后端已滤自批/归档，前端照单渲染）。 */
 const P2I_ROW = {
@@ -162,7 +173,8 @@ describe('① kind 跃迁队列呈现', () => {
     expect(card.get('[data-test="approval-transition-app"]').text()).toBe('下属的试验场');
     expect(card.get(`[data-test="approval-transition-direction-${P2I_ROW.id}"]`).text())
       .toBe('试验场 → 想法（playground → idea）');
-    expect(card.text()).toContain('bob');
+    // 属主名：夹具自此是真实响应形状（S1 后后端真的下发两键），ownerName 读 display_name 优先于 login。
+    expect(card.text()).toContain('Bob 下属');
     expect(card.text()).toContain('2026-02-01T08:00:00Z');
     // §8.3 v1：平台查重恒「待评估」，徽标上队列头。
     expect(wrapper.get('[data-test="approvals-duplicate-pending"]').text()).toBe('平台查重：待评估');
@@ -208,7 +220,10 @@ describe('② 发布队列仅 admin', () => {
     expect(card.text()).toContain('a1b2c3d4');
     expect(card.text()).not.toContain('a1b2c3d4e5f6');
     expect(card.text()).toContain('首个正式版');
-    expect(card.get('[data-test="approval-release-status"]')?.text() ?? card.text()).toContain('待审批');
+    expect(card.get('[data-test="approval-release-status"]').text()).toContain('待审批');
+    // PR #1391 评审 nit：「预检: 已通过」是无条件常量（行里根本没预检字段）⇒ 已删；
+    // 这里钉「不再拿常量冒充行数据」（两个 i18n 键也随删，残留会在这里变红）。
+    expect(card.text()).not.toContain('预检');
   });
 
   it('非 admin：队列二整段不渲染，且对发布队列零请求', async () => {

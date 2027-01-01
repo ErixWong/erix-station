@@ -16,11 +16,13 @@ import ShelfAppOpsPanel from './ShelfAppOpsPanel.vue';
 import { i18n, setLocale } from '../i18n';
 import { zhCN } from '../i18n/locales/zh-CN';
 import { en } from '../i18n/locales/en';
-import { applicationDocsPath, applicationReleasesPath, applicationIssuesPath } from '../api/approvals';
+import { applicationDocsPath, applicationIssuesPath, applicationReleasesPath, OPEN_ISSUES_QUERY } from '../api/approvals';
 import type { ShelfApplication } from '../api/applications';
 
 const CJK = /[\u4e00-\u9fff]/;
 const APP_ID = 'app_play0000000000001';
+/** issues 腿的真实请求 URL（PR #1391 评审 nit：path 与 query 拆开后的拼法仍必须逐字不变）。 */
+const ISSUES_URL = `${applicationIssuesPath(APP_ID)}${OPEN_ISSUES_QUERY}`;
 
 // ── fetch 桩 ─────────────────────────────────────────────────────────────────
 interface Recorded { url: string; method: string; body: Record<string, unknown> | null }
@@ -56,7 +58,10 @@ function app(over: Partial<ShelfApplication> = {}): ShelfApplication {
 }
 
 const DOC_OVERVIEW = {
-  id: 'doc_00000000000000001', application_id: APP_ID, doc_type: 'overview', title: 'overview',
+  id: 'doc_00000000000000001', application_id: APP_ID, doc_type: 'overview',
+  // title 故意与 doc_type 不同：保存时不带 title ⇒ 后端把自定义标题静默洗成 doc_type（PR #1391 评审 S4），
+  // 同名字就验不出这个差。
+  title: '概览·项目一',
   content_md: '# 旧正文', content_sha256: 'a'.repeat(64), source_commit: 'b'.repeat(40),
   updated_by: 'u-mine', updated_by_kind: 'user', created_at: '2026-02-01T00:00:00Z', updated_at: '2026-02-02T00:00:00Z',
 };
@@ -81,7 +86,7 @@ function baseHandler(overrides: Partial<Record<string, Response | ((c: Recorded)
     }
     if (call.url === applicationDocsPath(APP_ID)) return json(200, { items: [] });
     if (call.url === applicationReleasesPath(APP_ID)) return json(200, { items: [] });
-    if (call.url === `${applicationIssuesPath(APP_ID)}`) return json(200, { items: [] });
+    if (call.url === ISSUES_URL) return json(200, { items: [] });
     return undefined;
   };
 }
@@ -152,6 +157,33 @@ describe('② owner 跃迁申请', () => {
     expect(wrapper.get('[data-test="app-ops-transition-error"]').text())
       .toBe('没有直属主管，playground → idea 没有审批通道（§8.1）');
   });
+
+  it('门禁失败行本地化（PR #1391 评审 nit）：枚举码 design: stale ⇒ 人话；表外新码原样显', async () => {
+    const { wrapper } = await mountPanel(
+      { app: app({ kind: 'idea' }), isOwner: true },
+      (call) => {
+        if (call.method === 'POST' && call.url === `/api/applications/${APP_ID}/transitions`) {
+          return json(201, {
+            transition: {},
+            docs_gate: { status: 'failed', failures: [
+              { doc_type: 'design', reason: 'stale' },
+              { doc_type: 'operations', reason: 'brand_new_code' },
+            ] },
+            duplicate_check: { status: 'unavailable', pending_evaluation: true },
+          });
+        }
+        return baseHandler()(call);
+      },
+    );
+    await wrapper.get('[data-test="app-ops-request-i2p"]').trigger('click');
+    await flushPromises();
+    const gate = wrapper.get('[data-test="app-ops-transition-gate"]').text();
+    // 已知码：docType 走 `appOps.docType.*`、reason 走 `appOps.gateReason.*`，不再是裸枚举码。
+    expect(gate).toContain('设计: 文档的 source_commit 与钉住的提交不一致（文档不许悄悄描述旧提交）');
+    expect(gate).not.toContain('design: stale');
+    // 表外的新 reason 不猜 ⇒ 原样显码（docType 同理：这里 operations 已知 ⇒ 「运维」）。
+    expect(gate).toContain('运维: brand_new_code');
+  });
 });
 
 describe('③ 提交发布', () => {
@@ -185,6 +217,81 @@ describe('③ 提交发布', () => {
     expect(wrapper.get('[data-test="app-ops-release-precheck-note"]').text())
       .toBe('工作树有 2 个未提交修改：commit 后重新申请');
   });
+
+  it('仓库绑定分支跟着请求走（PR #1391 评审 S2）：有 branch ⇒ body 带 source_branch；无仓库/无 branch ⇒ 不带键', async () => {
+    const bound = await mountPanel(
+      {
+        app: app({
+          kind: 'project', status: 'active',
+          repo: { host: 'git.test', org: 'acme', name: 'widget', branch: 'release/1.2' },
+        }),
+        isOwner: true,
+      },
+      (call) => {
+        if (call.method === 'POST' && call.url === applicationReleasesPath(APP_ID)) {
+          return json(201, {
+            release: { id: 'rel_00000000000000001', application_id: APP_ID, status: 'pending_approval', requested_by: 'u-mine' },
+            precheck: { outcome: 'passed' },
+          });
+        }
+        return baseHandler()(call);
+      },
+    );
+    await bound.wrapper.get('[data-test="app-ops-release-notes"]').setValue('绑分支发版');
+    await bound.wrapper.get('[data-test="app-ops-release-submit"]').trigger('click');
+    await flushPromises();
+    const post = bound.calls.find((c) => c.method === 'POST');
+    // 不是 `main` 的绑定分支不递上去 ⇒ 服务端拿 `main` 去对 ⇒ 恒 wrong_branch（评审指出的死路）。
+    expect(post?.body).toEqual({ notes: '绑分支发版', source_branch: 'release/1.2' });
+
+    // 仓库在但没分支格 / 整段无仓库：都不带键，服务端回落 `main`（旧行为不变）。
+    vi.unstubAllGlobals();
+    const unbound = await mountPanel(
+      { app: app({ kind: 'project', status: 'active', repo: { host: 'git.test', org: null, name: 'w', branch: null } }), isOwner: true },
+      baseHandler({
+        [applicationReleasesPath(APP_ID)]: (call) => call.method === 'POST'
+          ? json(201, { release: { id: 'rel_00000000000000002', application_id: APP_ID, status: 'pending_approval', requested_by: 'u-mine' }, precheck: { outcome: 'passed' } })
+          : json(200, { items: [] }),
+      }),
+    );
+    await unbound.wrapper.get('[data-test="app-ops-release-submit"]').trigger('click');
+    await flushPromises();
+    const post2 = unbound.calls.find((c) => c.method === 'POST');
+    expect(post2?.body).toEqual({});
+    expect(post2?.body && 'source_branch' in post2.body).toBe(false);
+  });
+
+  it('预置条件 409（服务端已开 blocking issue 并 COMMIT）⇒ message 上屏 + issue 区当场重读可见（PR #1391 评审 S3）', async () => {
+    const NEW_ISSUE = {
+      id: 'ais_precheck00000001', application_id: APP_ID, source: 'precheck',
+      title: '发布预检未通过：wrong_branch', status: 'open', severity: 'blocking', created_at: '2026-02-05T00:00:00Z',
+    };
+    let issuesReads = 0;
+    const { wrapper } = await mountPanel(
+      { app: app({ kind: 'project', status: 'active' }), isOwner: true },
+      (call) => {
+        if (call.method === 'POST' && call.url === applicationReleasesPath(APP_ID)) {
+          return fail(409, 'release_precondition_failed', '当前分支是 main，不是申请的目标分支 release/1.2：请切回后重新申请');
+        }
+        if (call.url === ISSUES_URL) {
+          issuesReads += 1;
+          return json(200, { items: issuesReads === 1 ? [] : [NEW_ISSUE] });
+        }
+        return baseHandler()(call);
+      },
+    );
+    // 首读：issue 区还是空的（失败还没发生）。
+    expect(exists(wrapper, 'app-ops-issue-ais_precheck00000001')).toBe(false);
+    await wrapper.get('[data-test="app-ops-release-submit"]').trigger('click');
+    await flushPromises();
+    // message 原样上屏（旧行为不变）…
+    expect(wrapper.get('[data-test="app-ops-release-error"]').text())
+      .toBe('当前分支是 main，不是申请的目标分支 release/1.2：请切回后重新申请');
+    // …且 issue 区不必刷新页面就能看见服务端刚开的那张单（旧行为：要刷新才见）。
+    expect(issuesReads).toBeGreaterThanOrEqual(2);
+    expect(wrapper.get('[data-test="app-ops-issue-ais_precheck00000001"]').text())
+      .toContain('发布预检未通过：wrong_branch');
+  });
 });
 
 describe('④ 文档保存的乐观并发', () => {
@@ -207,7 +314,11 @@ describe('④ 文档保存的乐观并发', () => {
     await flushPromises();
     const put = calls.find((c) => c.method === 'PUT');
     expect(put?.url).toBe(`/api/applications/${APP_ID}/docs/overview`);
-    expect(put?.body).toEqual({ content_md: '# 新正文', base_sha256: 'a'.repeat(64), source_commit: 'b'.repeat(40) });
+    // title 必带（PR #1391 评审 S4）：后端对缺省 title 派生 `title = doc_type`，不带 ⇒ 自定义标题
+    // 「概览·项目一」每次保存都被静默洗成 'overview'。
+    expect(put?.body).toEqual({
+      content_md: '# 新正文', title: '概览·项目一', base_sha256: 'a'.repeat(64), source_commit: 'b'.repeat(40),
+    });
   });
 
   it('新建文档 ⇒ PUT body 不带 base_sha256（服务端对「新建带基线」400）', async () => {
@@ -226,8 +337,10 @@ describe('④ 文档保存的乐观并发', () => {
     await flushPromises();
     const put = calls.find((c) => c.method === 'PUT');
     expect(put?.url).toBe(`/api/applications/${APP_ID}/docs/design`);
+    // 新建腿没有历史 title ⇒ 不带 title 键（服务端派生 doc_type 作首标题，那是创建不是静默改写）。
     expect(put?.body).toEqual({ content_md: '# 设计' });
     expect(put?.body && 'base_sha256' in put.body).toBe(false);
+    expect(put?.body && 'title' in put.body).toBe(false);
   });
 
   it('409 doc_conflict ⇒ 服务端 message 原样上屏，并重读文档列表换新基线（编辑内容留着）', async () => {
@@ -278,7 +391,7 @@ describe('⑤ 发布记录与 issue 区', () => {
             }],
           });
         }
-        if (call.url === applicationIssuesPath(APP_ID)) {
+        if (call.url === ISSUES_URL) {
           return json(200, {
             items: [{
               id: 'ais_00000000000000001', application_id: APP_ID, source: 'transition',
@@ -308,7 +421,7 @@ describe('⑤ 发布记录与 issue 区', () => {
     expect(wrapper.get('[data-test="app-ops-issues-empty"]').text()).toBe('没有未关闭的 issue。');
   });
 
-  it('release 403（非 owner/主管/admin）⇒ 服务端 message 原样上屏，不影响文档/issue 区', async () => {
+  it('发布面 403（非 owner/主管/admin 的普通登录用户看公开 project）⇒ 中性灰字说明，不是红色错误态（PR #1391 评审 nit）', async () => {
     const { wrapper } = await mountPanel(
       { app: app({ kind: 'project' }), isOwner: false },
       (call) => {
@@ -318,9 +431,31 @@ describe('⑤ 发布记录与 issue 区', () => {
         return baseHandler()(call);
       },
     );
-    expect(wrapper.get('[data-test="app-ops-releases-error"]').text())
-      .toContain('发布仅对 owner、直属主管与管理员可见');
+    // 可见性 403 是设计不是故障：syserr/role=alert 的 `app-ops-releases-error` 不出，
+    // 改出中性说明（不带 syserr 类、不带 role=alert，也不叠「还没有发布记录」的假空态）。
+    expect(exists(wrapper, 'app-ops-releases-error')).toBe(false);
+    const note = wrapper.get('[data-test="app-ops-releases-hidden"]');
+    expect(note.text()).toContain('发布记录仅对属主、直属主管与管理员可见');
+    expect(note.classes().join(' ')).not.toContain('syserr');
+    expect(note.attributes('role') ?? '').not.toBe('alert');
+    expect(exists(wrapper, 'app-ops-releases-empty')).toBe(false);
+    // 不牵连其它区：issue 区照常出空态。
     expect(exists(wrapper, 'app-ops-issues-empty')).toBe(true);
+  });
+
+  it('发布面非 403 的失败（500）仍是红色错误态：syserr + role=alert + 服务端 message 原样', async () => {
+    const { wrapper } = await mountPanel(
+      { app: app({ kind: 'project' }), isOwner: false },
+      (call) => {
+        if (call.url === applicationReleasesPath(APP_ID)) return fail(500, 'db_down', '数据库不可用');
+        return baseHandler()(call);
+      },
+    );
+    expect(exists(wrapper, 'app-ops-releases-hidden')).toBe(false);
+    const err = wrapper.get('[data-test="app-ops-releases-error"]');
+    expect(err.text()).toContain('数据库不可用');
+    expect(err.classes().join(' ')).toContain('syserr');
+    expect(err.attributes('role')).toBe('alert');
   });
 });
 

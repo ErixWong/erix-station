@@ -960,8 +960,8 @@ export const zhCN = {
     pinnedCommit: '钉住提交',
     fieldBranch: '分支',
     fieldNotes: '发布说明',
-    precheckLabel: '预检',
-    precheckPassed: '已通过',
+    // PR #1391 评审 nit：删「预检: 已通过」无条件常量（队列只回 pending_approval，行里没有预检字段，
+    // 写死的「已通过」是拿行集判据冒充行数据；状态徽标已写「待审批」）——precheckLabel/precheckPassed 随删。
     direction: {
       playground_to_idea: '试验场 → 想法（playground → idea）',
       idea_to_project: '想法 → 项目（idea → project）',
@@ -1003,6 +1003,15 @@ export const zhCN = {
     docCancel: '取消',
     docSaved: '已保存。',
     sourceCommitPlaceholder: 'source_commit（40 位十六进制，可留空）',
+    // 发布区可见性 403 的中性说明（PR #1391 评审 nit：不是错误态，普通登录用户看公开 project 必然撞这条）。
+    releasesHidden: '发布记录仅对属主、直属主管与管理员可见，你对这一面只读。',
+    // 文档门禁失败原因（后端枚举码 → 人话；口径照 `application-transitions.js` 的 GATE_REASON_TEXT）。
+    gateReason: {
+      missing: '缺少该文档（门禁要求概览/需求/设计/运维四类齐）',
+      empty: '文档正文为空（门禁要求非空）',
+      stale: '文档的 source_commit 与钉住的提交不一致（文档不许悄悄描述旧提交）',
+      no_commit: '钉住的提交不可得，门禁无法判定（fail-closed，不猜提交）',
+    },
     docType: {
       overview: '概览',
       requirements: '需求',
