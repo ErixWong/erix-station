@@ -132,6 +132,8 @@ test('#1369-M1 成功 detached ack ⇒ ok:true 不变、名册停 running、租�
 
 // ---------------------------------------------------------------------------
 // 评审 nit 6：M2.2 取消竞争现在回明确拒绝码 cancelled_before_start ⇒ 宿主屏障走明确失败分支（非 unconfirmed）、
+// ⚠ 真实链路里 agentd 的 replyToParent 已先写名册 aborted + 还租约，宿主这次 cleanup 只看到 alreadyTerminal；
+//   本用例宿主单独跑（无 agentd）故名册为 failed —— 两边都不谎报成功即可。
 //   标名册 failed + 还租约；模型得到确定答复。portal 行保持 cancelling 由 reaper 收敛。
 test('#1369-M1 明确拒绝 cancelled_before_start ⇒ ok:false reason=cancelled_before_start、名册 failed、租约释放（非 unconfirmed）', async () => {
   const { del, rosterDir, leaseDir, ctx } = mk({ handler: async () => { throw ipcErr('cancelled_before_start', '子起用前已取消'); } });
