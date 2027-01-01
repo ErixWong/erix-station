@@ -29,8 +29,11 @@ const session = (token = TOKEN_ID) => ({ user: { id: USER_ID }, token: { id: tok
 const q = (params = {}) => new URLSearchParams(params);
 
 /** 内存 fake pool：扮 agent-api + idempotency + postMessage/listSessions 用到的核心 SQL。 */
+import { createChannelHandler } from './fake-transcript-channels.js';
+
 class FakeAgentPool {
   constructor(seed = {}) {
+    this._channel = createChannelHandler();   // #261231-09：真通道腿（预写走 pending ⇒ 写 events 行）
     this.sessions = seed.sessions ?? [];           // chat_sessions 行（含 subject_type/subject_id/origin/last_seq/title）
     this.runs = seed.runs ?? [];                   // runs 行（含 status/termination/executor/tool_snapshot/queued_at）
     this.messages = seed.messages ?? [];
@@ -141,8 +144,13 @@ class FakeAgentPool {
       // 无既有同 dedup_key 行⇒插入成功（返一行=无冲突）；ON CONFLICT DO NOTHING 未命中不报错。
       return { rows: [{ id: `tr-${this.sqlLog.length}` }], rowCount: 1 };
     }
-    // 预写用户轮后的读回（transcript_messages / transcript_rounds 空⇒无既有行）。
-    if (sql.includes('FROM transcript_messages')) return { rows: [] };
+    // 预写用户轮后的读回（按 ext_id）与已物化 host-input 的整会话读（selectMessageRows）都走真通道腿：
+    // 空表⇒两读都空（与旧逐字不变）；有 seed⇒selectMessageRows 能看到物化行（#261231-09 评审 P1）。
+    if (sql.includes('FROM transcript_messages')) {
+      const chan = this._channel.handle(sql, params);
+      if (chan) return chan;
+      return { rows: [] };
+    }
     if (sql.includes('FROM transcript_rounds')) {
       return { rows: [...this.transcriptRows] };
     }
@@ -257,6 +265,9 @@ class FakeAgentPool {
       return { rows: [] };
     }
     if (sql.includes('COUNT')) return { rows: [{ total: 0 }] };
+    // #261231-09（方案 C）：messages / events 两条通道走真仿真（与产品同一把尺）。
+    const channelBranch = this._channel.handle(sqlRaw, params);
+    if (channelBranch) return channelBranch;
     throw new Error(`FakeAgentPool: 未识别的 SQL: ${sql.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
   }
 
@@ -460,6 +471,39 @@ test('GET .../messages：正文来自 transcript 投影（不读 messages.conten
   // tool_calls 按 seq 合并
   assert.deepEqual(out.body.tool_calls.map((t) => t.call_id), ['atc_9']);
   assert.equal(out.body.tool_calls[0].seq, 3);
+});
+
+test('GET .../messages：run 未执行前（正文只在 input-pending 事件）仍显示用户输入（#261231-09 方案 C）', async () => {
+  const pool = new FakeAgentPool({ sessions: [agentSessionRow({ last_seq: 1 })] });
+  // 预写走 pending：用户锚点 content 为空（仅锚点），transcript_rounds 还没有任何轮行；
+  // 正文只在 events 通道的 `input-pending` 行——getAgentHistory 必须把它投影回来。
+  pool.messages = [{ id: 'u1', session_id: SESSION_ID, run_id: null, seq: 1, role: 'user', content: null, synthetic: false, attachments: [], cancelled_at: null, created_at: at(1) }];
+  pool._channel.tables.events.push({
+    transcript_key: SESSION_ID, event_key: 'input-pending:u1', kind: 'input-pending', round: null,
+    payload: { extId: 'u1', message: { role: 'user', meta: { source: 'host-input', extId: 'u1' }, content: text('查一下上月订单') } },
+    invocation_id: null, ts: at(1), append_seq: 1, extra: {},
+  });
+  const out = await routeAgentApi({ method: 'GET', pathname: `/api/agent/sessions/${SESSION_ID}/messages`, query: q(), headers: {}, body: null, pool, session: session(), ctx: {} });
+  assert.equal(out.status, 200);
+  const user = out.body.messages.find((m) => m.role === 'user');
+  assert.ok(user, '有 user 消息');
+  assert.match(user.content, /查一下上月订单/, 'run 未执行前正文来自 pending 事件（不丢）');
+});
+
+test('GET .../messages：已物化 host-input（messages 通道行 + 空 rounds）仍显示用户正文（#261231-09 评审 P1）', async () => {
+  const pool = new FakeAgentPool({ sessions: [agentSessionRow({ last_seq: 1 })] });
+  pool.messages = [{ id: 'u1', session_id: SESSION_ID, run_id: null, seq: 1, role: 'user', content: null, synthetic: false, attachments: [], cancelled_at: null, created_at: at(1) }];
+  // 引擎已物化：正文在 transcript_messages 通道行（ext_id=u1、role=user、meta.source=host-input），transcript_rounds 空。
+  pool._channel.tables.messages.push({
+    transcript_key: SESSION_ID, ext_id: 'u1', role: 'user', origin: 'host', round: 1, seq: 0,
+    message: { role: 'user', meta: { source: 'host-input', extId: 'u1' }, content: text('已物化的订单查询') },
+    ts: at(1), append_seq: 1, extra: {},
+  });
+  const out = await routeAgentApi({ method: 'GET', pathname: `/api/agent/sessions/${SESSION_ID}/messages`, query: q(), headers: {}, body: null, pool, session: session(), ctx: {} });
+  assert.equal(out.status, 200);
+  const user = out.body.messages.find((m) => m.role === 'user');
+  assert.ok(user, '有 user 消息');
+  assert.match(user.content, /已物化的订单查询/, '物化后正文不丢（从 messages 通道投影）');
 });
 
 test('GET .../messages：after_seq 游标只回更新的消息/工具调用', async () => {

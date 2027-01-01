@@ -135,7 +135,10 @@ class PrecheckPool extends FakePool {
     if (sql.includes('FROM containers')) return { rows: [{ id: 'c1' }] };
     if (sql.includes('UPDATE chat_sessions SET last_seq')) return { rows: [{ last_seq: 6 }] };
     if (sql.includes('INSERT INTO messages')) {
-      return { rows: [{ id: 'm1', seq: 6, content: params[2], created_at: new Date('2026-10-14T00:00:00Z') }] };
+      // #261231-09（方案 C）：messageId 必须每次唯一——预写走 pending 后 eventKey=input-pending:<messageId>，
+      // 恒用 'm1' 会让同一 pool 的第二次发消息撞上同 eventKey 异 payload ⇒ dedup 冲突→500。
+      this._msgSeq = (this._msgSeq || 0) + 1;
+      return { rows: [{ id: `m${this._msgSeq}`, seq: 6, content: params[2], created_at: new Date('2026-10-14T00:00:00Z') }] };
     }
     // #333 M2：`transcript_rounds` 走共用仿真件（真库约束行为，不是一律空行）——
     // 旧写法首次预写就伪报冲突（见 fake-transcript-rounds.js 头注释）。

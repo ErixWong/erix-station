@@ -16,7 +16,9 @@ import {
   TITLE_CONTEXT_MESSAGES, TITLE_CONTEXT_MAX_LEN, TITLE_LLM_MAX_TOKENS, TITLE_LLM_TIMEOUT_MS, TITLE_SYSTEM_PROMPT,
 } from './title-llm.js';
 import { collectTranscriptFacts, projectSessionMessages } from './session-view.js';
+import { collectPendingInputRows } from './pending-input-display.js';
 import { projectTranscriptForDisplay } from './display-projection.js';
+import { stampAppendSeqNonEnumerable } from './transcript-channels.js';
 import { fetchUserTextTurns } from './session-text.js';
 // issue #1303 T10：后台子 run 终态通知 outbox（迁移 0073）。`subagent-notify.js` 是**叶子**（不 import
 // 本文件），所以本文件可以直接用它而不构成环；本文件只需用到**同事务写入**的两件（落通知 / 丢弃），
@@ -657,12 +659,14 @@ export async function getSession(
     ? await pool.query(
       // 0.16.0 同 round 保序：同 (transcript_key, round) 多行按持久化追加序（append_seq，迁移 0016）
       // 排列，created_at 存在完全相同的行、无法确定性还原 → 对话流 DTO 行序才可复现。
-      `SELECT run_id, round, dedup_key, record, created_at
+      `SELECT run_id, round, dedup_key, record, created_at, append_seq
          FROM transcript_rounds WHERE transcript_key = $1
          ORDER BY round ASC, append_seq ASC`,
       [sessionId],
     )
     : { rows: [] };
+  // 把 append_seq 降级为非可枚举（同轮展示排序读得到、DTO/deepEqual 看不见）；cp-2701011054 P2。
+  stampAppendSeqNonEnumerable(transcript.rows);
   const active = await pool.query(
     `SELECT id, status FROM runs WHERE session_id = $1 AND status IN ${ACTIVE_RUN_STATES} ORDER BY queued_at DESC LIMIT 1`,
     [sessionId],
@@ -700,11 +704,16 @@ export async function getSession(
   }
   // #451：`transcript.rows` 只扫这一次——折叠事实与压缩层聚合同源（不另发 SQL）。
   const facts = collectTranscriptFacts(transcript.rows);
+  // issue #261231-09（方案 C）：未物化的 pending 输入造伪行，**只喂展示投影**（`facts` 已用原始行算好，
+  // 伪行不污染折叠/压缩事实）。零待办/读不动 ⇒ 空 ⇒ 逐字不变。引擎刚物化后真行已在 messages/轮行 ⇒ 不重复。
+  const pendingRows = msgs.rows.length > 0
+    ? await collectPendingInputRows(pool, { sessionId, transcriptRows: transcript.rows }).catch(() => [])
+    : [];
   const projection = projectSessionMessages({
     sessionId,
     anchors: msgs.rows,
     userAnchors: userAnchors.rows,
-    transcriptRows: transcript.rows,
+    transcriptRows: pendingRows.length > 0 ? [...transcript.rows, ...pendingRows] : transcript.rows,
     // issue #243：带 `textualized_tool_call` 诊断的 run 集合 ⇒ 投影给对应助手气泡挂中性状态标记。
     textualizedRunIds,
     // #451：**同一趟扫描**的产物既喂投影（折叠摘要/折叠替代物），又喂下面的

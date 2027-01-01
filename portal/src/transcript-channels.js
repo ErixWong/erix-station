@@ -485,6 +485,23 @@ export function compareAppendSeq(left, right) {
   return x === y ? 0 : (x > y ? 1 : -1);
 }
 
+/**
+ * 把查询返回的 `append_seq` 列降级为**非可枚举**属性（与上游 `materializeMessageChannelRow` 同款）。
+ * 目的：展示排序（`compareTranscriptRows`）能 `row.append_seq` 读到持久化追加序作同轮决胜，
+ * 但 `deepEqual` / `JSON` / `Object.keys` / DTO 看不见它 ⇒ 不破现有形状与深相等断言。
+ * 就地改（不复制），无 `append_seq` 键的行原样返回。
+ */
+export function stampAppendSeqNonEnumerable(rows) {
+  if (!Array.isArray(rows)) return rows;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    if (!('append_seq' in row)) continue;
+    const v = row.append_seq;
+    Object.defineProperty(row, 'append_seq', { value: v, enumerable: false, writable: true, configurable: true });
+  }
+  return rows;
+}
+
 /** 上游 `inferLegacyMessageOrigin`（#1285 gap 2）：通道行自带 `origin` 时走不到这里，只作兜底。 */
 function inferLegacyMessageOrigin(record) {
   if (record?.kind !== 'message') return undefined;

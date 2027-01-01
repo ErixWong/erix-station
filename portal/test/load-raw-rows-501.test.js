@@ -143,20 +143,25 @@ test('#501 判据②：loadRawRows 与 load 发**同一串**查询（轮腿 + me
   //   原判据的力气**一分没少**：「只加到一条读路上」仍红（两路的 SQL 串必须逐字相等），
   //   「另开一份 SQL」也仍红（每条读路恰好两条，多一条就红），只是把「一」改成了「同一串」。
   assert.equal(rawQueries.length, 3, `loadRawRows 应只发轮腿 + messages 腿 + 折叠腿三条查询，实发 ${rawQueries.length} 条`);
-  assert.equal(loadQueries.length, 3, `load 应只发轮腿 + messages 腿 + 折叠腿三条查询，实发 ${loadQueries.length} 条`);
-  // 两路发出的查询串**逐字相等**（同一条 SQL + 同一份参数）：探针与 load 看到的是同一本账。
-  assert.deepEqual(rawQueries.map((q) => q.sql), loadQueries.map((q) => q.sql),
-    'loadRawRows 与 load 必须共用同一串 SQL（任何一侧单独改读面都会在这里红）');
+  // #261231-09（方案 C）：`load()` 现在多一条 events 通道守卫读（未物化待办投影：先读 events，
+  // 零 pending 则逐字返回、不再补读 messages）⇒ load 比 loadRawRows 多这一条。前三条两路逐字相等。
+  assert.equal(loadQueries.length, 4, `load 应发轮腿 + messages 腿 + 折叠腿 + events 守卫读四条，实发 ${loadQueries.length} 条`);
+  // 前三条（轮腿/messages/折叠）两路**逐字相等**（同一条 SQL + 同一份参数）；第四条是 load 独有的 events 守卫读。
+  assert.deepEqual(rawQueries.map((q) => q.sql), loadQueries.slice(0, 3).map((q) => q.sql),
+    'loadRawRows 与 load 的前三条必须共用同一串 SQL（任何一侧单独改读面都会在这里红）');
+  assert.match(loadQueries[3].sql, /FROM transcript_events/, 'load 第四条是 events 守卫读');
   assert.equal(rawQueries[0].sql, FULL_LOAD_SQL, '轮腿必须是 `readRoundRows` 那一条（含 #346 的取消谓词与 append_seq 列）');
   assert.equal(rawQueries[1].sql, MESSAGES_LOAD_SQL, 'messages 腿必须是整通道按 append_seq 升序那一条');
   for (const q of rawQueries) assert.deepEqual(q.params, [KEY], '两条腿的参数都只能是 [KEY]');
   for (const q of loadQueries) assert.deepEqual(q.params, [KEY], '两条腿的参数都只能是 [KEY]');
-  // 反向：一条读路里 `transcript_messages` 只被读**一次**（不许「合并完又自己再读一遍」），
-  // events 通道**绝不参与**整本账（契约：event 行不污染其余通道）。
+  // 反向：一条读路里 `transcript_messages` 只被读**一次**（零 pending 不补读）；
+  // events 守卫读只进 `load()`、**不进** `loadRawRows()`（契约 C3：原始形状不投 pending）。
   assert.equal(rawQueries.filter((q) => /FROM transcript_messages/.test(q.sql)).length, 1);
   assert.equal(loadQueries.filter((q) => /FROM transcript_messages/.test(q.sql)).length, 1);
-  assert.equal(rawQueries.concat(loadQueries).filter((q) => /transcript_events/.test(q.sql)).length, 0,
-    'events 通道不得进 load()/loadRawRows()');
+  assert.equal(rawQueries.filter((q) => /transcript_events/.test(q.sql)).length, 0,
+    'events 通道不得进 loadRawRows()');
+  assert.equal(loadQueries.filter((q) => /FROM transcript_events/.test(q.sql)).length, 1,
+    'events 守卫读恰好一条且只进 load()');
 });
 
 // ---------- 判据 ③：结清真悬空的 tool_use（探针存在即不再 ledger_probe_absent） ----------

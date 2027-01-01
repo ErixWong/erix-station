@@ -12,7 +12,7 @@ import { createSubagentSession, heartbeat, InternalError } from '../src/internal
 import { getSession } from '../src/sessions.js';
 import { seedClaimable } from './fake-internal-pool.js';
 // #1347 切片 A：本文件不碰 messages/events 通道 ⇒ 那两条 SQL 回落成空表（判据在 transcript-store.test.js）。
-import { emptyChannelBranch } from './fake-transcript-channels.js';
+import { emptyChannelBranch, createChannelHandler } from './fake-transcript-channels.js';
 
 const USER = '11111111-1111-4111-8111-111111111111';
 const OTHER_USER = '22222222-2222-4222-8222-222222222222';
@@ -29,6 +29,7 @@ class Pool {
     platformPromptRow, platformPromptThrows, fdeGitHost, parentRunStatus, inputTextReadFails,
     compensationThrows, compensationNoRow, compensateWhileCancelling, connectThrowsAt } = {}) {
     this.parentSessionMissing = parentSessionMissing;
+    this._channel = createChannelHandler();   // #261231-09：真通道腿（pending 写 events 行）
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
     this.leases = leases;       // run_queue 行（父租约）
@@ -205,6 +206,15 @@ class Pool {
           if (!queue) return null;
           const input = this.transcript.find((t) => t.transcript_key === params[0]
             && String(t.dedup_key).includes(':input:'));
+          // #261231-09（方案 C）：无 `:input:` 轮行时，从 events 通道的 pending 行取 messageId（与真 SQL 同口径）。
+          let taskMessageId = input ? String(input.dedup_key).split(':input:')[1] : null;
+          if (taskMessageId == null) {
+            // 忠实建模修好的 SQL（#261231-09 评审 cp-2701011020）：`ORDER BY e.append_seq ASC LIMIT 1` = 取最早 pending。
+            const ev = this._channel.tables.events
+              .filter((e) => e.transcript_key === String(params[0]) && e.kind === 'input-pending')
+              .sort((a, b) => (a.append_seq ?? 0) - (b.append_seq ?? 0))[0];
+            if (ev) taskMessageId = String(ev.event_key).replace(/^input-pending:/, '');
+          }
           return {
             run_id: r.id,
             run_status: r.status ?? 'running',
@@ -212,7 +222,7 @@ class Pool {
             queue_id: queue.id ?? 'queue-row-1',
             claim_token: queue.claim_token,
             lease_until: queue.lease_until,
-            task_message_id: input ? String(input.dedup_key).split(':input:')[1] : null,
+            task_message_id: taskMessageId,
           };
         })
         .filter(Boolean);
@@ -420,6 +430,10 @@ class Pool {
           .map((r) => ({ id: r.id, status: r.status ?? 'running' }));
         return { rows };
       }
+      // #261231-09（方案 C）：messages / events 两条通道先走真仿真（不能被下面的「旁路读空集」
+      // 默认吞掉——那会让 pending 写入被误读成 vanishing 冲突）。run_events 等非通道旁路才回空集。
+      const chanInner = this._channel.handle(sql, params);
+      if (chanInner) return chanInner;
       // 其余都是诊断/事件类的旁路读（run_events 等）：空集就是它们的合法答案。
       return { rows: [] };
     }
@@ -434,8 +448,13 @@ class Pool {
     if (/\bFROM users u\b[\s\S]*\bfde_git_accounts\b/i.test(q)) {
       return { rows: this.fdeGitHost ? [{ base_url: this.fdeGitHost }] : [] };
     }
-    // #1347 切片 A：账本读现在多一条 messages 腿（本文件不碰通道 ⇒ 空表）。
-    const channelBranch = emptyChannelBranch(q);
+    // #261231-09（方案 C）：小项①——取文读不到时，**连 events pending 兑底也屏蔽**（否则 N16 会从 pending 行读到正文）。
+    if (this.inputTextReadFails === true && /FROM transcript_events WHERE transcript_key = \$1 AND event_key = \$2/i.test(q)) {
+      return { rows: [] };
+    }
+    // #1347 切片 A / #261231-09：messages / events 两条通道走真仿真（预写走 pending ⇒ 写 events 行，
+    // emptyChannelBranch 会把一次正常写入误读成 vanishing 冲突）。
+    const channelBranch = this._channel.handle(sql, params);
     if (channelBranch) return channelBranch;
     throw new Error(`假池未登记的语句：${sql.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
   }
@@ -806,20 +825,24 @@ test('N1 新模式：task 落成子的首条用户消息（锚点行 + transcrip
   assert.equal(anchor.seq, 1, 'seq 走 allocSeq（last_seq +1），从 1 起');
   assert.equal(anchor.run_id, res.run_id, '锚点行挂到子 run 上（读侧要拿它做 run 归属）');
 
-  assert.equal(pool.transcript.length, 1, 'transcript 输入行写了（claim 取 task 文本读的就是它）');
-  const input = pool.transcript[0];
+  // #261231-09（方案 C）：预写不再落 `transcript_rounds`，而是 events 通道的 `input-pending` 行。
+  assert.equal(pool.transcript.length, 0, '预写不写 transcript_rounds 轮行（pending 语义）');
+  const pend = pool._channel.tables.events.filter((e) => e.kind === 'input-pending');
+  assert.equal(pend.length, 1, 'task 落为一条 input-pending 事件（claim 取 task 文本读的就是它）');
+  const input = pend[0];
   assert.equal(input.transcript_key, CHILD_UUID, 'transcript key = 子会话 id');
-  assert.equal(input.dedup_key, `${CHILD_UUID}:input:${anchor.id}`,
-    'dedupKey 形如 <子会话 id>:input:<messageId>（fetchInputTextByMessageId / getSession 投影都按这个键映射）');
-  assert.equal(input.record.messages[0].role, 'user');
-  assert.equal(input.record.messages[0].content[0].text, TASK, 'task 正文逐字进了输入行');
+  assert.equal(input.event_key, `input-pending:${anchor.id}`,
+    'eventKey 形如 input-pending:<messageId>（fetchInputTextByMessageId / getSession 投影都按这个键映射）');
+  assert.equal(input.payload.extId, anchor.id, 'payload.extId = 锁定的 messageId');
+  assert.equal(input.payload.message.role, 'user');
+  assert.equal(input.payload.message.content[0].text, TASK, 'task 正文逐字进了 pending 事件');
 
   // 顺序：task 的写发生在同一个事务里（不是「先提交会话再补消息」那种半途形状）
   assert.deepEqual(pool.txLog, ['BEGIN', 'COMMIT']);
   const sqlOf = (needle) => pool.sqlLog.findIndex((s) => s.includes(needle));
   assert.ok(sqlOf('INSERT INTO messages') > sqlOf('BEGIN'), '消息行在事务内');
-  assert.ok(sqlOf('INSERT INTO transcript_rounds') > sqlOf('INSERT INTO messages'), '先锚点再输入行（postMessage 的顺序）');
-  assert.ok(sqlOf('INSERT INTO transcript_rounds') < sqlOf('INSERT INTO run_queue'), '输入行在入队之前（同一父类红线）');
+  assert.ok(sqlOf('INSERT INTO transcript_events') > sqlOf('INSERT INTO messages'), '先锚点再 pending 事件（postMessage 的顺序）');
+  assert.ok(sqlOf('INSERT INTO transcript_events') < sqlOf('INSERT INTO run_queue'), 'pending 事件在入队之前（同一父类红线）');
 });
 
 test('N2 新模式：回完整子 ticket（子自己的 message_id / resume=false / attachments=[] / model 非空 / session_kind）', async () => {
@@ -1119,7 +1142,10 @@ test('N14b P1 第二道防线：谓词挡下后（撞主键之外的 0 行），
 test('N15 幂等①的第二支：既有子会话没有 transcript 输入行 ⇒ reason=task_anchor_missing', async () => {
   const pool = basePool();
   await callTask(pool);
-  pool.transcript.length = 0; // 锚点行在、transcript 输入行不在（历史数据/手工删过）
+  pool.transcript.length = 0; // 锚点行在、输入源都不在（历史数据/手工删过）
+  // #261231-09（方案 C）：pending 下「输入源」是 events 通道的 pending 行；要测「取不到 messageId ⇒ anchor_missing」
+  // 必须连 pending 事件一并抹掉（否则 messageId 仍能从 pending 行推出 ⇒ 变成 unreadable 而非 anchor_missing）。
+  pool._channel.tables.events.length = 0;
   const err = await expectError(callTask(pool), { status: 409, code: 'idempotency_conflict' });
   assert.equal(err.details.reason, 'task_anchor_missing',
     '取不到 message id 就说「锚点缺」，不要谎报成「内容不一致」');
@@ -1405,4 +1431,27 @@ test('#1303 T10 background 非布尔 ⇒ 400 validation_failed(field=background)
     assert.equal(pool.insertedRuns.length, 0, `${JSON.stringify(bad)} 必须在任何写入之前被拒`);
     assert.equal(pool.sessionsWritten ?? 0, 0);
   }
+});
+
+// #261231-09 评审 cp-2701011020 item4：子会话被多次续发（多条 pending）时，task_message_id
+test('多条 input-pending 事件 ⇒ task_message_id 取 append_seq 最早那条（首次 task，非最新）', async () => {
+  const pool = basePool();
+  await callTask(pool); // 建子：写 1 条 pending（首次 task），并落子 run + 队列行
+  const origPend = pool._channel.tables.events.find((e) => e.kind === 'input-pending');
+  assert.ok(origPend, '前提：callTask 已落一条 pending');
+  const earliestExt = 'earliest-task-000';
+  // 注入一条 append_seq 更小、但**数组顺序排在最后**的 pending（模拟真正的首次 task）。
+  // 若实现取最新（DESC）或取数组首（未排序）⇒ 都会选 origPend 的 extId；只有按 append_seq ASC 才选到它。
+  pool._channel.tables.events.push({
+    transcript_key: CHILD_UUID, event_key: `input-pending:${earliestExt}`, kind: 'input-pending', round: null,
+    payload: { extId: earliestExt, message: { role: 'user', meta: { source: 'host-input', extId: earliestExt }, content: [{ type: 'text', text: '首次任务' }] } },
+    ts: '2020-01-01T00:00:00.000Z', append_seq: 0, extra: {},
+  });
+  assert.equal(pool._channel.tables.events[pool._channel.tables.events.length - 1].event_key, `input-pending:${earliestExt}`,
+    '夹具前提：最早 pending 在数组末尾（区分“取数组首”与“取 append_seq 最早”）');
+  const existingSql = 'FROM runs r JOIN run_queue q ON q.run_id = r.id WHERE r.session_id = $1';
+  const out = await pool.query(existingSql, [CHILD_UUID]);
+  const row = out.rows?.[0];
+  assert.ok(row, 'existing 查询返回子 run 行');
+  assert.equal(row.task_message_id, earliestExt, '多条 pending ⇒ 取 append_seq 最早那条（首次 task）');
 });

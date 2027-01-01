@@ -111,10 +111,18 @@ test('#8 真库：create(text+tools) 落齐会话/锚点/transcript/run/run_star
     assert.equal(messages[0].run_id, runId, '锚点已回填 run_id');
     assert.equal(messages[0].synthetic, false);
 
-    // transcript 预写：用户轮必须进 store（否则下一个 run 会吃掉用户的话）
-    const rounds = await rowsOf(pool, 'SELECT round, record FROM transcript_rounds WHERE transcript_key = $1 ORDER BY round', [sessionId]);
-    assert.ok(rounds.length >= 1, 'transcript_rounds 有预写轮');
-    assert.ok(JSON.stringify(rounds[0].record).includes('查上月订单量'), '预写轮含用户原文');
+    // transcript 预写：用户轮必须进 store（否则下一个 run 会吃掉用户的话）。
+    // #261231-09（方案 C）：预写走 `mode:'pending'` ⇒ 落 `transcript_events` 的 `input-pending` 行，
+    // 不再写 `transcript_rounds` 轮行；引擎开新轮前才物化成 `messages` 通道行。
+    const pendEvents = await rowsOf(pool,
+      'SELECT event_key, kind, payload FROM transcript_events WHERE transcript_key = $1 AND kind = $2 ORDER BY append_seq',
+      [sessionId, 'input-pending']);
+    assert.ok(pendEvents.length >= 1, 'transcript_events 有 input-pending 预写行');
+    assert.equal(pendEvents[0].event_key, `input-pending:${messages[0].id}`, 'eventKey = input-pending:<锚点 messageId>');
+    const pendingPayload = typeof pendEvents[0].payload === 'string' ? JSON.parse(pendEvents[0].payload) : pendEvents[0].payload;
+    assert.ok(JSON.stringify(pendingPayload).includes('查上月订单量'), 'pending 事件含用户原文');
+    const rounds = await rowsOf(pool, 'SELECT round FROM transcript_rounds WHERE transcript_key = $1', [sessionId]);
+    assert.equal(rounds.length, 0, '预写不写 transcript_rounds 轮行（pending 语义）');
 
     // run 行：容器无关（executor=portal）、queued、带 tool_snapshot
     const run = (await rowsOf(pool, 'SELECT executor, status, trigger_kind, tool_snapshot FROM runs WHERE id = $1', [runId]))[0];

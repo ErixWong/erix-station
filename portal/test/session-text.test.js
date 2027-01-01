@@ -156,3 +156,32 @@ test('#346 session-text：user 锚点查询排除 cancelled_at 非空的行', as
   const transcriptSql = seen.map((q) => q.sql).find((sql) => /transcript_rounds/.test(sql));
   assert.ok(transcriptSql, '前提：账本面也读到了（本格只管锚点面）');
 });
+
+// issue #261231-09 评审 cp-2701011020 item3：loadTextContext 走展示行组装 ⇒ 取文面（AI 改名上文 /
+// 自动标题 / 宏审查原任务）在 pending 与已物化两态都能取到用户正文（transcript_rounds 为空）。
+test('loadTextContext/fetchUserTextTurns：pending 与已物化两态都取到用户正文（#261231-09）', async () => {
+  const { createChannelTables, handleTranscriptChannelSql } = await import('./fake-transcript-channels.js');
+  const at = () => new Date('2026-01-01T00:00:00.000Z');
+  const anchor = { id: 'u1', session_id: SESSION_ID, run_id: RUN_1, seq: 1, role: 'user', synthetic: false, content: '', legacy_content: '', attachments: [], created_at: at(), cancelled_at: null };
+  const mkPool = ({ events = [], messages = [] }) => {
+    const tables = createChannelTables({ events, messages });
+    return {
+      async query(sql, params = []) {
+        const s = String(sql).replace(/\s+/g, ' ').trim();
+        if (s.includes('FROM transcript_events') || s.includes('FROM transcript_messages')) {
+          const h = handleTranscriptChannelSql(tables, sql, params, { readRoundRows: () => [] });
+          if (h) return h;
+        }
+        if (s.includes('FROM transcript_rounds')) return { rows: [] };
+        if (s.includes('FROM messages')) return { rows: [anchor] };
+        return { rows: [] };
+      },
+    };
+  };
+  const pendEv = { transcript_key: SESSION_ID, event_key: 'input-pending:u1', kind: 'input-pending', round: null, payload: { extId: 'u1', message: { role: 'user', meta: { source: 'host-input', extId: 'u1' }, content: [{ type: 'text', text: '待办正文' }] } }, ts: '2026-01-01T00:00:00.000Z', append_seq: 1, extra: {} };
+  const matRow = { transcript_key: SESSION_ID, ext_id: 'u1', role: 'user', origin: 'host', round: 1, seq: 0, message: { role: 'user', meta: { source: 'host-input', extId: 'u1' }, content: [{ type: 'text', text: '物化正文' }] }, ts: '2026-01-01T00:00:00.000Z', append_seq: 1, extra: {} };
+  const pendingTurns = await fetchUserTextTurns(mkPool({ events: [pendEv] }), { sessionId: SESSION_ID });
+  assert.ok(pendingTurns.some((t) => /待办正文/.test(t.text)), 'pending 态取到用户正文');
+  const matTurns = await fetchUserTextTurns(mkPool({ messages: [matRow] }), { sessionId: SESSION_ID });
+  assert.ok(matTurns.some((t) => /物化正文/.test(t.text)), '已物化态取到用户正文');
+});

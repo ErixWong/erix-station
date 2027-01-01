@@ -177,7 +177,7 @@ GET /api/agent/sessions/:id/messages?after_seq=0
 - `messages` 行只是**锚点行**（`seq` / `role` / `run_id` / `attachments` / `synthetic` / `created_at`）；新行 `content` 列写 `''`（conversation-state.md P3 PR②b B2，`docs/data/model.md` §1.8）。
 - **正文**来自 **transcript 账本**（`transcript_rounds`，`docs/data/model.md` §1.10），经现有展示投影（`portal/src/session-view.js` `projectSessionMessages` + `portal/src/display-projection.js`）派生——与现有 `GET /api/sessions/:id` 同一条读路径。
 - `GET /api/agent/sessions/:id/messages` 合并：锚点 `seq` + 投影出的正文（messages）+ 按 `seq` 排序的 `agent_tool_calls`；`last_seq` 就是 `chat_sessions.last_seq`。
-- **写路径**：在创建 run 的同一个事务里，portal 先经 `appendUserTurn` / `appendUserInputTurn` 把用户轮预写进 transcript（与现有 `POST /api/sessions/:id/messages` 同契约，`portal/src/sessions.js:1271`），再插 `messages` 锚点与 `runs` 行。引擎从 `store.load(sessionId)` 重建上下文，漏了预写下一轮就会缺用户那句话。
+- **写路径**：在创建 run 的同一个事务里，portal 先经 `appendUserTurn` / `appendUserInputTurn` 把用户轮预写进 transcript（与现有 `POST /api/sessions/:id/messages` 同契约，`portal/src/sessions.js:1271`），再插 `messages` 锚点与 `runs` 行。引擎从 `store.load(sessionId)` 重建上下文，漏了预写下一轮就会缺用户那句话。erix-agent 0.44 切换（issue #1347 方案 C）后，预写走 `mode:'pending'`：落 `transcript_events` 的 `input-pending` 行（不分配 `(round, seq)`、不写轮行）；引擎开新轮前把它物化进 `messages` 通道（`ext_id = messageId`），宿主 `load()` 把仍未物化的 pending 投到尾部，使这句在引擎认领前一直可见。
 
 ## 5. 执行：无容器 run
 

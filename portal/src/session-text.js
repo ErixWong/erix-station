@@ -16,7 +16,9 @@
 // 例外：`synthetic = true` 的锚点行（judge/wrapup 等宿主注入）在 transcript 里没有对应轮次，
 // 其**正文本就应写在 `messages.content`**（故 SQL 用 `CASE WHEN synthetic THEN content END`），不参与兜底语义。
 import { projectTranscriptForDisplay } from './display-projection.js';
-import { projectSessionMessages, recordForProjection, userTurnTexts } from './session-view.js';
+import { projectSessionMessages, recordForProjection, userTurnTexts, collectTranscriptFacts } from './session-view.js';
+import { collectPendingInputRows } from './pending-input-display.js';
+import { stampAppendSeqNonEnumerable } from './transcript-channels.js';
 
 /** 锚点列集：展示元数据取自 `messages`，正文取自投影；`legacy_content` 只服务于 legacy 兜底
  * （P3 PR②b B2 后新行恒为空串，故只对迁移 0015 之前的老行有意义）。 */
@@ -32,7 +34,7 @@ const USER_ANCHOR_SQL = `SELECT id, run_id, seq, synthetic, content AS anchor_te
 /** session transcript 行（行序 = round/append_seq，与 store.load / getSession 同口径；
  *  0.16.0 同 round 保序契约：append_seq 为持久化追加序（迁移 0016，恒非空），
  *  created_at 存在同值行、无法确定性还原同轮顺序，故不再作排序键）。 */
-const TRANSCRIPT_SQL = `SELECT run_id, round, dedup_key, record, created_at
+const TRANSCRIPT_SQL = `SELECT run_id, round, dedup_key, record, created_at, append_seq
      FROM transcript_rounds WHERE transcript_key = $1
      ORDER BY round ASC, append_seq ASC`;
 
@@ -50,10 +52,20 @@ export async function loadTextContext(executor, { sessionId } = {}) {
     executor.query(USER_ANCHOR_SQL, [sessionId]),
     executor.query(TRANSCRIPT_SQL, [sessionId]),
   ]);
+  const transcriptRows = stampAppendSeqNonEnumerable(transcript.rows ?? []);
+  // issue #261231-09（方案 C）：与展示面同口径——把未物化 pending / 已物化 host-input 造回伪行并入
+  // 投影输入（否则标题/coach 上下文在 pending 或已物化窗口取不到用户正文）。
+  // `transcriptRows`（原始）不变 ⇒ facts 不污染；`displayTranscriptRows` 只供投影。零待办/读不动 ⇒ 逐字不变。
+  let displayTranscriptRows = transcriptRows;
+  try {
+    const extra = await collectPendingInputRows(executor, { sessionId, transcriptRows });
+    if (Array.isArray(extra) && extra.length > 0) displayTranscriptRows = [...transcriptRows, ...extra];
+  } catch { /* 读不动 ⇒ 退回原始行 */ }
   return {
     sessionId,
     userAnchors: userAnchors.rows ?? [],
-    transcriptRows: transcript.rows ?? [],
+    transcriptRows,
+    displayTranscriptRows,
   };
 }
 
@@ -76,7 +88,9 @@ async function projectAnchors(executor, { sessionId, context, anchorSql, params 
     sessionId: ctx.sessionId,
     anchors,
     userAnchors: ctx.userAnchors,
-    transcriptRows: ctx.transcriptRows,
+    // #261231-09：投影用展示行（含 pending/已物化伪行）；facts 只用原始行（伪行不污染折叠/压缩事实）。
+    transcriptRows: ctx.displayTranscriptRows ?? ctx.transcriptRows,
+    facts: collectTranscriptFacts(ctx.transcriptRows),
   });
   // projectSessionMessages 按 anchors 原序输出 → 逐位对应。
   return projected.map((row, index) => ({ row, anchor: anchors[index] }));
@@ -104,10 +118,60 @@ export async function fetchInputTextByMessageId(executor, { sessionId, messageId
     [sessionId, `${sessionId}:input:${messageId}`],
   );
   const row = res.rows?.[0];
-  if (!row) return null;
-  const { record } = recordForProjection(row);
-  const texts = userTurnTexts(projectTranscriptForDisplay([record]));
-  return texts.at(-1) ?? null;
+  if (row) {
+    const { record } = recordForProjection(row);
+    const texts = userTurnTexts(projectTranscriptForDisplay([record]));
+    const text = texts.at(-1) ?? null;
+    if (text) return text;
+  }
+  // issue #261231-09（方案 C）：`:input:` 轮行缺席（pending 未物化 / 已物化成 messages 通道行）
+  // ⇒ 从 messages 通道（已物化）/ events 通道（pending）取同一 messageId 的正文。
+  return fetchInputTextFromChannels(executor, sessionId, messageId);
+}
+
+/**
+ * issue #261231-09（erix-agent 0.44 方案 C）：从**未物化的 pending 事件**或**已物化的 messages 通道行**
+ * 取用户输入正文（点查，与 `extId = String(messageId)` 对齐）。
+ *
+ * 为什么需要：切 `mode: "pending"` 后用户输入**不再写** `transcript_rounds` 的 `:input:<messageId>` 轮行；
+ * 引擎物化时写的是 `transcript_messages` 通道行（`ext_id = messageId`），未物化时只在
+ * `transcript_events` 躺一条 `input-pending`（`event_key = input-pending:<messageId>`）。两条都不在
+ * `transcript_rounds` ⇒ 旧的 `:input:` 点查永不会命中。本函数是 run claim ticket 的 `task` 与自动标题的
+ * 取文路径⇒必须能从这两条通道取到正文（否则 task/标题变空）。
+ * @returns {Promise<string|null>} 取到正文或 null（调用方再走 legacy `messages.content` 回退）。
+ */
+async function fetchInputTextFromChannels(executor, sessionId, messageId) {
+  const textOfMessage = (message) => {
+    if (message === null || typeof message !== 'object') return null;
+    // 去 `meta`：宿主预写的 pending/物化消息带 `meta.source:'host-input'`，会让投影标 synthetic:true
+    // ⇒ `userTurnTexts` 排除它。这里取的是某个 messageId 的**真实用户输入**，不该被当合成跳过。
+    const plain = { role: message.role ?? 'user', content: message.content };
+    const texts = userTurnTexts(projectTranscriptForDisplay([{ round: 0, messages: [plain] }]));
+    return texts.at(-1) ?? null;
+  };
+  // ① 已物化：messages 通道行按 `ext_id`（引擎写下的权威行）。
+  try {
+    const mres = await executor.query(
+      `SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra
+         FROM transcript_messages
+        WHERE transcript_key = $1 AND ext_id = $2`,
+      [sessionId, messageId],
+    );
+    const text = textOfMessage(mres.rows?.[0]?.message);
+    if (text) return text;
+  } catch { /* 通道读不动⇒退回下一条 */ }
+  // ② 未物化：events 通道 `input-pending` 按 `event_key = input-pending:<messageId>`。
+  try {
+    const eres = await executor.query(
+      `SELECT event_key, kind, round, payload, invocation_id, ts, append_seq, extra
+         FROM transcript_events
+        WHERE transcript_key = $1 AND event_key = $2`,
+      [sessionId, `input-pending:${messageId}`],
+    );
+    const text = textOfMessage(eres.rows?.[0]?.payload?.message);
+    if (text) return text;
+  } catch { /* 通道读不动⇒退回 null，调用方走 legacy 回退 */ }
+  return null;
 }
 
 /**

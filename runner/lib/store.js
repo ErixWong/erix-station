@@ -43,6 +43,10 @@
 //   `persistence_error.phase` 的 `checkpoint_before_tool` / `checkpoint_after_tool`（旧档案读侧）、
 //   事件流里的 `checkpoint` 事件类型、run-state 里恒为 0 的 `deterministic.errors.checkpoint`。
 import { foldLedgerRecords } from './transcript-fold.js';
+// issue #261231-09（erix-agent 0.44 方案 C）：与 portal 侧 `transcript-store.js#load()` 同口径的
+// 未物化输入待办**尾部投影**（IPC 行形状与 portal 侧同构：event `{kind,payload:{extId,message}}`、
+// message `{extId}`），供引擎/宿主从 runner 这侧 `load()` 也看见「还有一句在等」。
+import { projectPendingInputs, collectMaterializedExtIds, isInputPendingEvent } from 'erix-agent';
 
 const RETRY_DELAYS = [1000, 2000, 5000];
 
@@ -133,7 +137,21 @@ export function makeStore(key, { request, runId }) {
       // ⇒ 会话永久 `invalid_messages`。
       // 折在全量拉齐之后（agentd `case 'load'` 已把游标翻页聚合成一个数组）；无消息行的账本（≤ 0.22）
       // 由 `foldLedgerRecords` 原样返回**入参本身**，一个字节不改。
-      return foldLedgerRecords(records);
+      const folded = foldLedgerRecords(records);
+      // issue #261231-09（erix-agent 0.44 方案 C）：未物化输入待办尾部投影，与 portal 侧 `load()` 同一把尺。
+      // 零待办（events 无 input-pending）⇒ 逐字返回 `folded`（既有 golden / 旧账本零回归）；有待办才多取
+      // 一次 messages 算已物化集。取 events/messages 经既有 IPC（与 loadEvents/loadMessages 同一支）。
+      // 引擎读口（resume）自己剥 `pending:true`；任何取数异常都退回未投影，绝不因投影而拖垮 `load()`。
+      try {
+        const evRes = await requestWithRetry('loadEvents', { runId: r });
+        const eventRows = Array.isArray(evRes?.rows) ? evRes.rows : [];
+        if (!eventRows.some(isInputPendingEvent)) return folded;
+        const msgRes = await requestWithRetry('loadMessages', { runId: r });
+        const messageRows = Array.isArray(msgRes?.rows) ? msgRes.rows : [];
+        return projectPendingInputs(folded, eventRows, collectMaterializedExtIds(messageRows));
+      } catch {
+        return folded;
+      }
     },
     /**
      * issue #501：与 `load()` 共用 peer（= portal internal 端点）的同一条读路径，只是**不过

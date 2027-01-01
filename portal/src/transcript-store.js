@@ -17,7 +17,11 @@
 // 引擎的幂等判据是按 dedupKey 查既有记录（顺序重放语义：0.17.0 起走 loadByDedupKey 点查，
 // 两探针缺任一才回退全量 load）；同 key 并发由 postMessage 的 session FOR UPDATE 串行化，
 // ON CONFLICT 是本事务之外的最后防线。
-import { appendUserTurn } from 'erix-agent';
+// issue #261231-09（erix-agent 0.44 方案 C）：未物化输入待办的**读侧尾部投影**（与上游
+// `store/transcript-core.js#load()` 同一把尺）：`projectPendingInputs` 造尾部伪行、
+// `collectMaterializedExtIds` 判「已物化」（只认 messages 通道行的 top-level `extId`）、
+// `isInputPendingEvent` 判 events 里有没有待办（零待办 ⇒ load() 逐字返回，保 golden/旧账本零回归）。
+import { appendUserTurn, projectPendingInputs, collectMaterializedExtIds, isInputPendingEvent } from 'erix-agent';
 import { foldLedgerRecords } from './transcript-fold.js'; // 0.25.0 契约判据：load() 必须返回折叠后形状
 import {
   payloadFingerprint, samePayload, dedupPayloadConflict, transcriptRecordKey,
@@ -181,7 +185,24 @@ export function createSessionTranscriptStore(client) {
       // 单一真相源：与 `loadRawRows` 共用同一条 SELECT + 同一份行→record 映射（`readRoundRows`，#501），
       // 再叠加 messages 通道的投影（`readLedgerRows`，#1347 切片 A），最后折叠（与展示面 / runner 镜像
       // 同一份 `planFold`，口径漂移会同时被三处用例抓到）。
-      return foldLedgerRecords(await readLedgerRows(client, key));
+      const records = foldLedgerRecords(await readLedgerRows(client, key));
+      // issue #261231-09（erix-agent 0.44 方案 C）：未物化输入待办投影在**尾部**（宿主/显示仍看得见
+      // 「还有一句在等」），与上游 `store/transcript-core.js#load()` 逐字同口径：
+      //   · 零待办（events 里无 input-pending）⇒ **逐字返回 `records`**（既有宿主 / golden / 旧账本零回归）；
+      //   · 已物化判据只取 `messages` 通道行的 top-level `extId`（不取折叠视图/伪行，否则伪行 extId 自认已物化）；
+      //   · `loadRawRows()` **不投影**（保持原始行，契约 C3）：`foldLedgerRecords(loadRawRows(k))===load(k)`
+      //     仅在无未物化待办时逐字相等，有未物化待办时 load 多一条尾伪行（与上游同款例外）；
+      //   · 引擎读口（resume）自己剥 `pending:true`；任何读 events/messages 异常都退回未投影，绝不因投影而抛。
+      try {
+        const eventRows = await selectEventRows(client, { key });
+        if (!Array.isArray(eventRows) || !eventRows.some(isInputPendingEvent)) return records;
+        const messageRows = await selectMessageRows(client, { key });
+        return projectPendingInputs(records, eventRows, collectMaterializedExtIds(
+          Array.isArray(messageRows) ? messageRows : [],
+        ));
+      } catch {
+        return records;
+      }
     },
     /**
      * 可选原始行锚点探针（issue #501 / erix-agent #714；0.33.0 #765 起是 `appendUserTurn` 快路径
@@ -569,10 +590,21 @@ export function createRecoveryRowStore(client) {
 
 /**
  * POST 消息事务内的用户输入预写入（引擎 API 的唯一调用点）。
- * @returns {Promise<{key:string, dedupKey:string, round:number, written:boolean, record?:object}>}
+ *
+ * issue #261231-09（erix-agent 0.44 方案 C）：本站**默认走 `mode: "pending"`**——宿主只「收件」：
+ * 不分配 `(round, seq)`、不写轮记录/消息行、不结算悬空 `tool_use`，只通过 `store.appendEvent`
+ * 落一条 `events` 通道的 `kind: "input-pending"` 行（`eventKey = input-pending:<extId>` 幂等）；
+ * 引擎在开新轮前把它物化成 `messages` 行（`round=新轮, seq=0, origin:"host"`，`extId` 幂等）。
+ * `extId = String(messageId)`。调用方可传 `mode: "row"` 退回预-3-b 旧行为（测试/兵库用）。
+ *
+ * 返回（pending 腿）：`{ key, dedupKey:"input-pending:<extId>", extId, pending:true, round:null, written, record }`
+ * ——`round` 为 `null`（收件不分配轮号）；三个调用点均不读 `round`。
+ * @param {{ query: Function }} client 调用方事务内的 PoolClient
+ * @param {{key:string, text:string, messageId?:string, mode?:"pending"|"row"}} args
+ * @returns {Promise<{key:string, dedupKey:string, extId?:string, pending?:boolean, round:number|null, written:boolean, record?:object}>}
  */
-export function appendUserInputTurn(client, { key, text, messageId }) {
-  return appendUserTurn(createSessionTranscriptStore(client), { key, text, messageId });
+export function appendUserInputTurn(client, { key, text, messageId, mode = 'pending' }) {
+  return appendUserTurn(createSessionTranscriptStore(client), { key, text, messageId, mode });
 }
 
 /**

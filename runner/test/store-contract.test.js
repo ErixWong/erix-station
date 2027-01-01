@@ -283,7 +283,10 @@ test('station-ipc-store：agentd 写入失败向上抛（IPC error 透传，fail
   const flakyStore = makeStore('run-x', { request: (method, args) => flakyPeer.handle(method, args) });
   const loaded = await flakyStore.load('run-x');
   assert.equal(loaded.length, 1);
-  assert.equal(calls, 2);
+  // #261231-09（方案 C）：`load()` 现在发两条 IPC——messages 腿 + events 守卫读（未物化 pending 投影）。
+  // 第 1 次（messages 腿）遇 5xx 可重试 ⇒ 重试成功 = 2 次，再叠上 events 守卫腿 1 次 ⇒ 共 3 次。
+  // 重试对调用方仍透明（loaded 正确）；这条只把「一次逻辑 load」的腿数从 1 更新为 2。
+  assert.equal(calls, 3);
 });
 
 test('run-state 四面已退役（#1347 切片 B）：adapter 不暴露、peer 调到就报 unknown', async () => {
