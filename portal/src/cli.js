@@ -23,6 +23,8 @@ import { startCoachLoop } from './coach-loop.js';
 // issue #616：意图消费者（dispatcher）与超时回收 loop——评估循环只产意图，执行/收尾在这里接线。
 import { createIntentDispatcher, startPendingSweepLoop } from './macro-dispatcher.js';
 import { startReaperLoop, notifySessionEvents } from './internal.js';
+// issue #1362 切片 3a：外部 Agent 能力的 portal 执行器（消费 `runs.executor='portal'` 的 queued run）。
+import { createPortalRunExecutor, recoverPortalRuns } from './agent-run.js';
 // issue #650：宿主资源采样器。**只在 `serve` 里启动**（`createServer` 不启动它）——否则每一个
 // 拿 `createServer` 的单测都会被一个 unref 定时器拖住（拍里还会读真实 `/proc` 与 DB）。
 import { startMetricsSampler } from './system-metrics.js';
@@ -141,6 +143,17 @@ async function serve() {
     systemMetricsRetentionDays: effectiveConfig.systemMetrics?.retentionDays ?? null,
     mcpLogRetentionDays: effectiveConfig.mcpLogRetentionDays ?? 30,
   });
+  // issue #1362 切片 3a：portal 执行器。**启动顺序刻意**：先 await 把进程重启前遗留的 portal run 标 failed
+  // （无 live Worker，§5.3 item 9），**再** start() 拾取轮询——否则轮询可能在回收前抢先拾起遗留 run。
+  // gateway base URL 走数据面（与 `title-llm.js` / `coach-loop.js` 同口径）。
+  await recoverPortalRuns(pool, { log: console });
+  const agentRunExecutor = createPortalRunExecutor({
+    pool,
+    gatewayUrl: effectiveConfig.llmGatewayAdminUrl ?? effectiveConfig.llmGatewayUrl,
+    log: console,
+    recoverOnBoot: false,
+  });
+  agentRunExecutor.start();
   // issue #650：宿主资源采样器（CPU/内存/磁盘/容器数）。与其余 reconciler 同形：只在 `serve` 里起、
   // 挂进 `loops` 走关停路径。`SYSTEM_METRICS_ENABLED=0` 时 `startMetricsSampler` **不建定时器**（它
   // 自己看 `config.systemMetrics.enabled`），因此那一支既不写库也不拖住退出；但句柄仍然要起，因为
@@ -186,6 +199,9 @@ async function serve() {
     { name: 'macro-sweep', ...macroSweepLoop },
     { name: 'provisioner', ...provisionerLoop },
     { name: 'reaper', ...reaperLoop },
+    // issue #1362 切片 3a：portal 执行器。`stop()` abort + 宽限期 settle 在途 run，`done` 在其排空后 resolve
+    // （gracefulShutdown 对有 `done` 的 loop 会等）。
+    { name: 'agent-run', ...agentRunExecutor },
     // issue #650：采样器只供 `stop()`（它的定时器已 `unref()`，且拍内没有可 await 的 `done`——
     // `gracefulShutdown` 对缺 `done` 的循环直接跳过，不会多等）。写失败只 warn 的口径下，
     // 停机时丢掉在途那一拍是可接受的（下一拍 `ON CONFLICT DO NOTHING` 重放，不丢正确性）。
