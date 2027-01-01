@@ -5,6 +5,14 @@
 > Status: final (2026-09-24, ruled by the decision-maker). Upstream decision chain: the D8 revision (cwd reaches the project directory directly, AGENTS.md §7)
 > taken to its logical end — after the worktree was torn down, "project registration" was left with nothing but one dropdown, and this design removes that too.
 > Reference frame: pi web (session = the binding of a cwd; a project is a derived grouping view; zero registration).
+>
+> **⚠ Superseded as the application-entity model (docs pass, #1244 slice 11)**: [`application-shelf.md`](application-shelf.md) replaces the
+> "directory **is** the application" stance with a **registry**: `applications` rows own `~/projects/<application short id>`, visibility/kind/lifecycle
+> are registry facts, and the user-visible entity is the **application** (#1146 terminology; Chinese 应用). Until the one-shot §12 migration
+> (`docs/guides/legacy-directory-migration.md`) runs, pre-registry legacy directories keep working through the legacy cwd path — that window is the
+> design's living tail, not a contradiction. **The P5 conclusions below are kept as written history and are not rewritten here**; the file name stays
+> for the same reason (renaming a finalized design doc would break its references for zero semantic gain). §14 of application-shelf still carries the
+> open question about the preview-ports panel's remaining "project" wording.
 
 ## 1. Background and motivation
 

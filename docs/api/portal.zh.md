@@ -124,8 +124,8 @@
 | 文件 | `POST /api/files/upload?cwd=&path=&name=[&overwrite=1]` | **入向通道：上传一个文件**（#472 片 B，§4.14：**请求体是原始字节，不是 multipart**；per-user 能力位 `file_upload_enabled` 在**收 body 之前**判 ⇒ 未授权 `403 upload_disabled`；流式落盘不读进内存；同名 `409 file_exists`，`overwrite=1` 才替换）|
 | 文件 | `GET /api/file?mode=json\|stream\|download` | 单文件预览（缺省 `json` 行为不变）；`stream` 带 Range/MIME/Disposition，`download` 附件（#366 P0，§4.11） |
 | 文件 | `GET /api/admin/preview-misses` | 415/413 预览未命中日聚合（#366 P1，§4.11；管理员） |
-| 审批 | `GET /api/approvals` | 待审批工具调用列表——⚠ **未交付**（无路由，实测 `404`；能力已裁决不交付，见 principles §3 / #249）|
-| 审批 | `POST /api/approvals/:id` | 审批决定——⚠ **未交付**（同上；internal 面 U10/U11 保留作协议留档）|
+| 审批 | `GET /api/approvals` | 待审批工具调用列表——⚠ **未交付**（无路由，实测 `404`；能力已裁决不交付，见 principles §3 / #249）。别与 **#1244 业务审批队列**混淆：那是今天已存在的另两组 GET-only 端点 `GET /api/approvals/transitions`（§4.28）与 `GET /api/approvals/releases`（§4.29） |
+| 审批 | `POST /api/approvals/:id` | 审批决定——⚠ **未交付**（同上；internal 面 U10/U11 保留作协议留档）。业务侧的裁决口是 `POST /api/applications/transitions/:transitionId/decide`（§4.28）与 `POST /api/releases/:id/decide`（§4.29），不在这里 |
 | LLM 管理 | `GET /api/admin/llm/providers` | 供应商 + 模型列表（模型对象的两个名字见 §4.9） |
 | LLM 管理 | `POST /api/admin/llm/providers` | **新建 credential**（一个供应商 = 一条 LiteLLM credential）：`{(credential_name\|name), base_url?, api_key?, description?, credential_info?, credential_values?}` ⇒ **`201`** `{provider}`，响应里 `models` **恒为 `[]`**（§4.9-1）|
 | LLM 管理 | `PATCH /api/admin/llm/providers/:id` | **改 credential**：`{base_url?, api_key?, credential_info?, credential_values?}`；⚠ **带 `enabled` 就 `400`**——credential **没有启停**语义（§4.9-1）|
@@ -163,6 +163,37 @@
 | 宏（管理台） | `GET /api/admin/macro-runs` | 全局执行账（**页码式分页，#1213 §1.3**）：`?templateId=&status=&verdict=&userId=&from=&to=&page=&page_size=` ⇒ `{items, pagination: {page, page_size, total, total_pages}}`；行内**不含** `sessionId`/`childSessionId`（§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/:id` | 单条执行账详情（与列表行同形，同一个白名单；查无 ⇒ `404`，§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/summary` | 判决汇总（**跟着同一组筛选变**）：`{triggered, done, skipped, failed, byVerdict, usage}`；`byVerdict` 的分母是 `done`，不是 `triggered`（§4.24.12）|
+| 应用 | `GET /api/applications` | **#1244 应用注册表列表（§4.27）**：`{items:[application]}`；未归档的本人件（含 playground）/ 公开 `idea|project` / 直属下级件，加 `?include_archived=1|true` 才带**自己的**归档件；`updated_at DESC, id` 稳定全序。只读零审计 |
+| 应用 | `POST /api/applications` | **#1244 建应用（唯一创建入口，§4.27）**：`{display_name ≤200 必填, icon? ≤512, summary? ≤2000, kind?（v1 只收 `playground`）}`；写注册行 + `mkdir ~/projects/<app_…>`（**目录名就是短 ID**），不碰 git；`201` + DTO；无工位 ⇒ `400 fde_name_required`；审计 `user.application_created` |
+| 应用 | `GET /api/applications/:id` | **#1244 详情（§4.27）**：三档可见性（owner 含归档 / 直属主管非归档 / 任何人读公开 `idea|project`）；其余一律 `404`（他人的 playground 与任何人的归档件不留探测面）；有行无目录 ⇒ `409 directory_missing` |
+| 应用 | `PATCH /api/applications/:id` | **#1244 改元数据（owner，§4.27）**：白名单 `{display_name,icon,summary}`；空体/陌生字段 ⇒ `400 validation_failed`；归档 ⇒ `409 application_archived`；无变化不写不记账；审计 `user.application_updated` |
+| 应用 | `POST /api/applications/:id/archive` | **#1244 软归档（owner，§4.27）**：行与文件全保留，主体解析器随后对新会话报 `409 subject_archived`；活跃 run 连带取消（响应带 `runs_cancelled`）；`409 already_archived`；审计 `user.application_archived` |
+| 应用 | `POST /api/applications/:id/restore` | **#1244 恢复（owner，§4.27）**：`archived → initializing`（不冒充 `active`——那要 runner 确认 git）；`409 not_archived`；审计 `user.application_restored` |
+| 应用 | `DELETE /api/applications/:id` | **#1244 硬删（仅 admin，§4.27）**：与归档相异；同事务删行+依赖记录，事后尽力清目录；`{deleted:true, directory: removed|orphaned|absent|no_seat, sessions_retained, purged:{…}}`；`chat_sessions` 保留；审计 `admin.application_hard_deleted`（severity high） |
+| 应用 | `GET /api/admin/fdes/:fdeName/applications` | **#1244 按 FDE 列注册表（含归档，§4.27；admin）**：接替旧 `…/dirs` 派生视图的注册表读法（旧视图本体归 §12 迁移退役）；读反记账 `admin.fde_applications_listed`；未知 FDE ⇒ `404` |
+| 应用 | `POST /api/applications/:id/transitions` | **#1244 申请 kind 跃迁（owner，§4.28）**：`{kind:'playground_to_idea'|'idea_to_project'}`；确定性检查 + 钉 commit +（idea→project）文档门禁在申请时点跑——门禁失败开 blocking issue 但**不拦申请**（`201 {transition, pinned_commit_sha, docs_gate, duplicate_check}`）；同类 pending ⇒ `409 transition_pending_exists`；无主管通道 ⇒ `409 no_supervisor_route`；审计 `user.application_transition_requested` |
+| 应用 | `GET /api/applications/:id/transitions` | **#1244 跃迁历史（owner/直属主管/admin，§4.28）**：`{items:[transition]}` |
+| 应用 | `POST /api/applications/transitions/:transitionId/decide` | **#1244 裁决跃迁（§4.28）**：`{decision:'approved'|'rejected', note? ≤2000, duplicate_override_reason?}`；`playground_to_idea` = 直属主管、`idea_to_project` = admin；自批 `403`；`409 transition_already_decided` / `transition_stale_kind` / `duplicate_found`（admin 可带理由代批）/ `docs_gate_failed`；批准翻 `applications.kind`；审计 `user.application_transition_decided` |
+| 应用 | `GET /api/applications/:id/docs` | **#1244 应用文档列表（可见性随应用，§4.28）**：`{items:[doc]}`；六类 `overview|requirements|design|operations|decisions|links` |
+| 应用 | `GET /api/applications/:id/docs/:docType` | **#1244 单篇文档（同上，§4.28）**：含 `content_md` 与 `content_sha256`（后者就是 PUT 的乐观并发基线）；未知类型 `400`；无行 `404` |
+| 应用 | `PUT /api/applications/:id/docs/:docType` | **#1244 写文档（owner，§4.28）**：`{content_md ≤262144 必填, title? ≤200, source_commit? 40hex, base_sha256? 64hex}`；新建免基线，更新必须带现行 `content_sha256`（不带 `400`，不符 `409 doc_conflict`——本次内容存为**提案修订**，现行行不动）；响应 `{doc, revision_id, created}`；审计 `user.application_doc_updated` / `user.application_doc_conflict` |
+| 应用 | `GET /api/applications/:id/issues` | **#1244 应用 issues（可见性随应用，§4.28）**：`?status=open|closed|all`（缺省 open，其余 `400`）；机器开的行按 `line_key` 幂等去重（门禁 `docs_gate:<doc_type>`、预检 `precheck:<reason>`）；`{items:[issue]}` |
+| 审批 | `GET /api/approvals/transitions` | **#1244 业务审批队列·跃迁（§4.28）**：`?status=pending|decided|all`（缺省 pending）；只回当前人有权批的格子（主管看直属下级的 `playground_to_idea`，admin 看全部 `idea_to_project`）；自己的申请与归档件排除；`{items, duplicate_check:{status:'unavailable', pending_evaluation:true}}` |
+| 应用 | `POST /api/applications/:id/releases` | **#1244 申请发布（owner，仅 `kind=project`，§4.29）**：`{notes? ≤2000, source_branch? 缺省 main}`；commit 在申请时点钉死为 **Git host 远端** `source_branch` 头，之后全程只认这个 sha（漂移 fail-closed `502`，绝不悄悄换）；`201 {release, precheck:{outcome, note, issue_id}}`（同调用内跑一次平台侧预检）；错误码登记见 §4.29 |
+| 应用 | `GET /api/applications/:id/releases` | **#1244 发布历史（owner/直属主管/admin，§4.29）**：`{items:[release]}`；外人 `403 release_forbidden` |
+| 发布 | `GET /api/releases/approved` | **#1244 最近批准发布（任何登录用户，§4.29）**：`?application_id=&limit=`（缺省 20 上限 100）；批准后的行是平台事实；`{items:[release + display_name]}` |
+| 发布 | `GET /api/releases/:id` | **#1244 单条发布（可见性同列表，§4.29）**：`{release}`；未知 `404 release_not_found` |
+| 发布 | `POST /api/releases/:id/precheck` | **#1244 重跑平台预检（§4.29）**：owner 限 `pending_precheck|precheck_failed`，admin 可复查 `pending_approval`；鉴权先于状态机（`403` 先于 `409`）；门禁失败答 `200 {outcome:'failed', note, issue_id}`（判定不是 HTTP 错误）；审计 `user.release_precheck_ran` |
+| 发布 | `POST /api/releases/:id/decide` | **#1244 裁决发布（仅 admin，§4.29）**：`{decision:'approved'|'rejected', note?}`；自请 `403 release_self_approval_forbidden`；`403 release_not_admin`（与通用 `forbidden` 有意不同码）；批准时每应用单调发 `release_no`（拒了不耗号）；`409 release_bad_status`；审计 `admin.release_approved` / `admin.release_rejected` |
+| 审批 | `GET /api/approvals/releases` | **#1244 业务审批队列·发布（admin，§4.29）**：`?status=`（缺省 `pending_approval`；必须是发布态）；`{items:[release + display_name + owner_user_id]}`；读审计 `admin.release_approvals_viewed` |
+| 会话 | `GET /api/dashboard` | **#1244 平台业务看板（§4.30）**：登录即可；**只含公开 `idea|project`**（playground 与归档由 SQL 谓词单点排除）；`?kind=idea|project&owner=<uuid>&q=&sort=updated_at|name&page=&page_size=`（非法枚举/UUID ⇒ `400 validation_failed` + `details.field`）；`{summary, groups, pagination, recent_releases}`——**无排名**（§4.3 红线）；只读零审计 |
+| 管理 | `GET /api/admin/events` | **#1244 平台事件收件箱（§4.31）**：机器事件（今天来自 U4 agentd 端口扫；未来看门狗共用收件箱）；`?status=open|acknowledged|resolved|dismissed&severity=critical|warning|info&source=watchdog|manager_agent|service&page=&page_size=`（非法枚举 `400`）；同 `event_key` 去重累加 `occurrence_count`；`{items, pagination}`；读审计 `admin.events_listed` |
+| 管理 | `POST /api/admin/events/:id/acknowledge` | **#1244 事件处置（open → acknowledged，§4.31）**：`{note? ≤2000}`；`404 not_found`；`409 invalid_status`（并发 CAS 守卫）；审计 `admin.event_acknowledged` |
+| 管理 | `POST /api/admin/events/:id/resolve` | **#1244 事件处置（open|acknowledged → resolved，§4.31）**：`note` **必填**；审计 `admin.event_resolved` |
+| 管理 | `POST /api/admin/events/:id/dismiss` | **#1244 事件处置（open|acknowledged → dismissed，§4.31）**：`note` 必填；dismissed 复用终态列 `resolved_*`（DDL 只有一对终态列，§3.6）；审计 `admin.event_dismissed` |
+| 管理 | `GET /api/admin/ops/health` | **#1244 运维健康总览（§4.31）**：七段键全在——`gitea` / `db` / `containers` / `agentd` / `review_queue` / `port_sweep`；探针未注入（切片 10 接线）⇒ 显式 `null`，**绝不拿 `0` 撒谎**；读审计 `admin.ops_health_viewed` |
+| 管理 | `GET /api/admin/ops/fdes` | **#1244 按 FDE 资源视图（§4.31）**：`{platform_db_size_bytes, items:[…工位/应用/存储/资源/projects_ro…], pagination}`；磁盘/容器扫描器为注入件（未接线 ⇒ `null`）；读审计 `admin.fde_resources_viewed` |
+| 管理 | `GET /api/admin/ops/warnings` | **#1244 运维告警总览（§4.31）**：`projects_ro`（缺挂载）/ `offboarding_exceptions` / `gitea_fail_closed` / `sweep_warnings` / `failed_prechecks` / `checklist_evaluations`（未接线 ⇒ `null`）；读审计 `admin.ops_warnings_viewed` |
 | 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964 + #986 片 B + #1213，§4.25/§4.25a：**页码式分页** `?page=&page_size=&action=&actor=&target=&from=&to=&format=csv`；`action`/`target` 前缀匹配、`page` 从 1 开始（非法 ⇒ 1）、`page_size` 缺省 10 上限 100、非法回落默认；响应 `{items, pagination: {page, page_size, total, total_pages}}`；`format=csv` 不看分页参数，导出当前筛选（上限 10000、超限带 `X-Audit-Truncated: 1`、防公式注入、导出记 `admin.audit_exported`）；管理员） |
 | 审计 | `GET /api/admin/audit/actions` | **审计动作 registry 只读投影**（#986 片 B，§4.25a：返回 `AUDIT_ACTIONS` 全量 `[{action,labelKey,severity,fields}]`；只读、**零审计**；管理员） |
 
@@ -1506,6 +1537,8 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 项目 = FDE 容器内的一个工作目录 `~/projects/<project>`（若关联仓库则可作为仓库目录；规格 §2 术语）。所有项目端点只返回/操作**当前登录用户**的项目。
 
+> **#1244 术语与实体切换**：对用户的平台实体现在是 **application**（`applications` 注册表 + `/api/applications*`，§4.27）——新的 `~/projects/` 一级目录由注册表创建、以应用短 ID 命名；P5「目录即项目」的说法已被取代（`docs/design/application-shelf.md` §2.1/§13）。在一次性 §12 迁移（`docs/guides/legacy-directory-migration.md`）执行前，存量旧目录仍走下面的旧 cwd 路径；本节描述的是 **退役留档只读** 的 `projects` 表，其全部写端点回 `410 project_api_retired`。
+
 ### 3.1 Project 对象
 
 ```json
@@ -1671,7 +1704,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | 端点 | 请求 | 响应 |
 |---|---|---|
 | `GET /api/sessions?project_id=<id> [&page=&page_size=&exclude_macro=1&kind=main|subagent]` | 可选按项目过滤，分页（双形态：**带 `page`** ⇒ 页码式，`page_size` 缺省 10 / 上限 100；`exclude_macro=1` 在服务端滤宏会话；**不带 `page`** ⇒ 游标式） | 带 `page` 时 `200 {items, pagination}`，否则 `200 {items, next_cursor}` |
-| `POST /api/sessions` | `{ "cwd": "~/projects/<目录名>", "title": "可选" }`（`project_id` 为 P5 过渡别名，语义就是 cwd；**`model` 入参已删**（issue #1081）——会话模型改为读时派生自 FDE 绑定，写了也没人读） | `201 { "session": ChatSession }` |
+| `POST /api/sessions` | `{ "cwd": "~/projects/<目录名>", "title": "可选" }`（`project_id` 为 P5 过渡别名，语义就是 cwd；**`model` 入参已删**（issue #1081）——会话模型改为读时派生自 FDE 绑定，写了也没人读）。**#1244 切片 3**：请求体也可改带 `{ "subject_type": "application", "subject_id": "<app_…>", "mode": "writable" }`（外加 `title`）——主体路径的 cwd 由注册表派生、不再 mkdir；解析器错误全表见 §4.27.3；旧 `cwd`/`project_id` 路径在 §12 迁移前逐字不变 | `201 { "session": ChatSession }` |
 | `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...]（按 seq 升序、分页参数同 §1.3）, "last_seq": 128 }` |
 | `PATCH /api/sessions/:id` | `{ "title": "新标题" }` | `200 ChatSession` |
 | `DELETE /api/sessions/:id` | — | `204`（归档，`status → archived`；有进行中 run 时 `409 run_in_progress`） |
@@ -2846,6 +2879,8 @@ COMMIT
 > **前端已接入（#246 交付② 单 B）**；#247 的批量端点也已接入：工作台左侧栏的预览端口面板有「打开全部预览 / Open all previews」，一次点击 = 签 + 开 N 个标签页（**不做二次确认**——票默认 60 秒过期，有效期可在管理台改 `1..3600`、下一次签票生效）；弹窗被拦时面板给出带票的可点链接列表兜底。批量签票**同样只在点击时发生**（挂载/折叠/刷新都不签）。
 
 ### 4.8 工具审批（Approvals）
+
+> **同名要分清（#1244）**：本节的「审批」指**工具调用审批**面（U10/U11 协议，仍未交付——见 §0.1）。#1244 的**业务审批队列**是今天已存在的另两组端点：`GET /api/approvals/transitions`（§4.28）与 `GET /api/approvals/releases`（§4.29）；它们的裁决口是 `POST /api/applications/transitions/:transitionId/decide` 与 `POST /api/releases/:id/decide`，绝不是 `POST /api/approvals/:id`。
 
 > ⚠ **实现状态（#242 端点全量自检，2026-10-11 实测）**：**用户面审批 API 未实现**。
 > 存在的是 **internal 面**（`POST /api/internal/runs/:id/approvals` 创建、`GET /api/internal/approvals/:id` 轮询，见 §9）；
@@ -6948,3 +6983,126 @@ key 不得出现两次（大小写不敏感）——一次请求的列表里如�
   参数现在是请求头，随上面的 `POST` / `PUT …/servers/:id` 一起读写，路径与模型都不同。
 - 保留期（设计契约 §8）是后台职责而非端点：`purgeOldLogs` 按配置的保留天数**分批**（`batchSize` 默认 1000）
   删除更早的 `created_at` 行，由小时级 reaper 槽位驱动。
+
+---
+
+### 4.27 应用注册表与货架（`/api/applications*` —— issue #1244 切片 1–4）
+
+> 总纲设计：`docs/design/application-shelf.md`（术语 §2、可见性 §4.1、生命周期 §3、主体绑定 §5）。DDL：`docs/data/model.md` §2.29（迁移 `0081`）。实现：`portal/src/applications.js`（全部查询与校验；`http.js` 只做匹配+鉴权）。
+> **受限会话门（#255）**：本族端点都不在放行名单——欠改密的会话碰不到货架（与 `/api/dirs` 同规）。
+> **id 形态**：`app_` + 定长 16、31 安全字符集（迁移 `0081` 的 CHECK）；URL 段里畸形 `%` ⇒ 触库前就 `400 validation_failed`（`details.field='application_id'`）。
+> **术语**：对用户的实体叫 **application**（#1146）；仍在说 "project" 的旧代码标识符（`project_id`、`projects_ro`、`project_api_retired`）不改名。
+
+#### 4.27.1 Application 对象（`applicationDto`）
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 短 ID（`app_…`）；**目录名就是 id**——cwd 由派生，从不接受输入 |
+| `display_name` / `icon` / `summary` | 任意文本，上限 200 / 512 / 2000（超限 `400 validation_failed` + `details.field`，绝不静默截断） |
+| `kind` | `playground` \| `idea` \| `project`——只有已裁决的跃迁（§4.28）能改它 |
+| `status` | `initializing` \| `active` \| `archived`——`active` 只在 runner 确认 git 后成立；恢复落在 `initializing` 而非 `active` |
+| `owner_user_id` | 属主 |
+| `repo_host` / `repo_org` / `repo_name` / `repo_branch` / `repo_verified_at` | 仓库绑定四元组 + 核验时刻；创建时全 `null`（绑定写侧归 git 事侧面） |
+| `created_at` / `updated_at` / `archived_at` / `archived_by` | 时间戳；未归档时 `archived_*` 为 `null` |
+| `cwd` | **派生值** `~/projects/<id>`（§5.3：不接受任意 cwd） |
+
+**可见性（§4.1 三档，详情面一份判据 `assertDetailVisible`；列表 SQL 谓词逐格对应）**：① owner（任何状态，含归档——恢复入口必须看得见）；② owner 的**直属**主管（`users.supervisor_id` 等值比较、不递归；归档件对主管不可见）；③ 任何登录用户对**非归档 `idea|project`**（公开只读）。三档之外一律 `404 not_found`——他人的 playground 与任何人的 archived 不留存在性探测面（PR #1382 评审：那里的 `403` 泄露存在性）。
+
+#### 4.27.2 端点（真值在 `portal/src/applications.js`）
+
+| 端点 | 语义 |
+|---|---|
+| `GET /api/applications?include_archived=` | `{items:[application]}`，`updated_at DESC, id`。未归档：本人件（含 playground）∪ 公开 idea/project ∪ 直属下级件；`include_archived=1|true` 只加**自己的**归档（别人无后门）。只读零审计 |
+| `POST /api/applications` | **唯一创建入口**（§3.1）：`{display_name（必填 ≤200）, icon?, summary?, kind?（v1 只收 playground，其余 `400`，`details.field='kind'`；带 `status` 同样 `400`）}` ⇒ `201` + DTO。副作用：注册行（`status='initializing'`）+ `mkdir <用户空间>/projects/<app_id>`（`0750`，属主 `fdeUid:fdeGid`）——**不做任何 git 操作**、无仓库绑定。无工位 ⇒ `400 fde_name_required`。审计 `user.application_created`（同事务） |
+| `GET /api/applications/:id` | DTO；按上三档可见；有行而目录缺失（或被换成软链/文件）⇒ `409 directory_missing`（`details.application_id`）——「不可进入」，绝不静默修复 |
+| `PATCH /api/applications/:id` | 仅 owner（`403 forbidden`）。白名单 `{display_name, icon, summary}`；空体 ⇒ `400 validation_failed`；陌生键 ⇒ `400`（`details.field`、`details.allowed`）；归档 ⇒ `409 application_archived`；无变化不写不记账。审计 `user.application_updated` 带 `{changes:{字段:{from,to}}}` |
+| `POST /api/applications/:id/archive` | 仅 owner；`409 already_archived`。置 `status='archived'` + `archived_at/archived_by`，行与文件全保留；**连带取消该应用的活跃 run**（与 §4.2 取消同一套 CAS：`active → cancelling`、`queued → finished`、排队输入结算）；响应 `{...dto, status:'archived', archived_at, archived_by, updated_at, runs_cancelled:<n>}`。主体解析器随后对新会话答 `409 subject_archived`（§4.27.3）。审计 `user.application_archived` |
+| `POST /api/applications/:id/restore` | 仅 owner；`409 not_archived`。`archived → initializing`（绝不冒充 `active`——要 runner 确认 git 后才幂等推上去）；`archived_at/archived_by → null`。审计 `user.application_restored` |
+| `DELETE /api/applications/:id` | **仅 admin**（入口 `requireAdmin` ⇒ 通用 `403 forbidden`；模块自查那格报 `403 insufficient_role`）。与归档相异的硬删：一个事务里**显式**删依赖记录（先 `application_doc_revisions`——它的 FK 不带 CASCADE——再删 `applications` 行，级联带走 docs/transitions/releases/issues/port_claims），事后尽力删目录，**且仅当目录恰是** `<用户空间>/projects/<id>`（缺失 ⇒ `absent`；非空/不可寻址/无工位 ⇒ `orphaned`，不硬来）。`chat_sessions` 行**保留**（保留已悬空的派生 `cwd`；其主体归 §12 迁移）。响应 `{id, deleted:true, directory:'removed'|'orphaned'|'absent'|'no_seat', sessions_retained:<n>, purged:{doc_revisions,docs,transitions,releases,issues,port_claims}}`。审计 `admin.application_hard_deleted`（severity high） |
+| `GET /api/admin/fdes/:fdeName/applications` | admin；某 FDE 的注册表行**含归档**（`{items}`）。未知 `fdeName` ⇒ `404 not_found`（`details.field='fde_name'`；disabled 的 FDE 仍可解析——离职者的注册表仍是可读对象）。读反记账 `admin.fde_applications_listed`（吞错腿，口径同 `admin.fde_dirs_listed`）。旧 `…/dirs` 派生视图在 §12 迁移退役前照常服务 |
+
+#### 4.27.3 主体绑定的建会话（`POST /api/sessions`，#1244 切片 3）
+
+`POST /api/sessions` 新增主体路径：`{subject_type, subject_id, mode?, title?}`（实现 `portal/src/subject-resolver.js`；**只要带 `subject_type` 就走解析器**；旧 `cwd`/`project_id` 路径在 §12 迁移前逐字不变）。设计使然的差异（§5.1/§5.3）：cwd 由解析器**派生**（不 mkdir——「＋新建目录」语义随旧路径在 §12 退役）；部分主体 cwd 合法地为 `NULL`（无 workspace），不查工位、不需要 userSpaceRoot。
+
+解析器登记（主体类型）：`application`（owner ⇒ `writable`，cwd `~/projects/<id>`；owner 的**直属**主管 ⇒ `readonly`，cwd `/run/erix/projects_ro/<owner_user_id>/<app_id>`；其他人无会话——公开 idea/project 只给只读**详情**，不给会话）、`macro`（属主/admin，仅 `writable`，复用既有 workspace）、`evaluation`（受派 reviewer/admin，`writable`，cwd `~/review/<evaluationId>`），另有 `system|documentation|agent_api|legacy` 占位。未接线类型（`evaluation`、`system`）在公开端点报 **`501 subject_type_unavailable`**（「没接线」≠ 服务器坏了）。
+
+| HTTP | code | 触发（全部带 `details`；不泄露主体的 kind/status） |
+|---|---|---|
+| 400 | `validation_failed` | `subject_type`/`subject_id` 非非空字符串（`details.field`） |
+| 400 | `unknown_subject_type` | 类型不在登记册（`details.subject_type`、`details.available`） |
+| 403 | `subject_forbidden` | 无权对该主体开会话（details 只 `{code, subject_type, subject_id}`） |
+| 403 | `mode_not_allowed` | 请求的 `mode` 该主体没开（`details.allowed_modes`；如主管要 `writable`、macro 要 `readonly`） |
+| 404 | `subject_not_found` | 主体行不存在 |
+| 409 | `subject_archived` | 应用已归档：禁新会话与新 run（§3.1） |
+| 409 | `subject_new_session_not_allowed` | 主体声明不许新会话（如终态 evaluation） |
+| 501 | `subject_type_unavailable` | 已登记但依赖未接线（§2.2） |
+| 500 | `subject_source_invalid` | 主体行自身数据不守约（如 macro 没有 cwd） |
+
+响应仍是 §4.1 的 ChatSession 对象（主体绑定**不**投影进响应形状；绑定事实在 `chat_sessions.subject_type / subject_id / mode`，model.md，迁移 `0075`）。`GET /api/sessions` 照旧排除 `agent_api` 会话（#1356）。
+
+### 4.28 应用 kind 跃迁、业务审批队列、应用文档与 issues（#1244 切片 2/5）
+
+> 设计：application-shelf.md §8.1–§8.3（跃迁与门禁）、§6（文档）、§4.2（审批工作台）。实现：`portal/src/application-transitions.js`。审计：`user.application_transition_requested / _decided`、`user.application_doc_updated / _conflict`（`portal/shared/audit-actions.js`）。
+
+**transition 对象**：`{id, application_id, kind, status, requested_by, decided_by, decided_at, decision_note, created_at}`；`kind ∈ {playground_to_idea, idea_to_project}`；`status ∈ {pending, approved, rejected}`。
+
+**申请**（`POST /api/applications/:id/transitions`，仅 owner）：体 `{kind}`（否则 `400 validation_failed`，`details.field='kind'`）。确定性检查全部在落行**之前**：当前 kind 必须等于跃迁源态（`409 transition_kind_mismatch`）；归档 ⇒ `409 application_archived`；`playground_to_idea` 要求有直属主管（`409 no_supervisor_route`）；本地 git 事实取容器心跳快照（`409 git_facts_missing` / `git_facts_stale`（超新鲜窗口）/ `no_local_git_repo` / `git_facts_unchecked` / `git_no_commit`）；`idea_to_project` 另要求仓库绑定核验完整（`409 repo_not_verified`）与工作区干净（`409 working_tree_dirty`，`details.reason='uncommitted_or_untracked'`）。**申请时点钉住的 commit** 写进跃迁行（`pinned_commit_sha`）。`idea_to_project` 的**文档门禁**在申请时点跑且**不拦申请**（门禁失败仍 201）：每条失败线（`overview|requirements|design|operations`——缺失 / 空 / 相对钉住的 commit 过期）开或复用一条 `application_issues`（`source='transition'`、severity blocking、`line_key='docs_gate:<doc_type>'`）；通过则关掉历史门禁线。查重（§8.3）是钩子；未接线 ⇒ `{status:'unavailable', pending_evaluation:true}` 且**从不拦申请**——硬拦在批准侧。部分唯一索引兜底：同类第二个 pending ⇒ `409 transition_pending_exists`。响应 `201 {transition, pinned_commit_sha, docs_gate, duplicate_check}`。审计 `user.application_transition_requested`。
+
+**裁决**（`POST /api/applications/transitions/:transitionId/decide`；注意 `transitions` 是保留首段，先于 `:id/transitions` 匹配）：体 `{decision:'approved'|'rejected', note?（≤2000）, duplicate_override_reason?}`。资格：自批 ⇒ `403 forbidden`；服务账号 ⇒ `403`；`playground_to_idea` ⇒ 仅 owner 的**直属主管**（admin 不是隐含主管）；`idea_to_project` ⇒ **仅 admin**。裁决前守卫：非 pending ⇒ `409 transition_already_decided`（`details.status`）；归档 ⇒ `409 application_archived`；kind 漂移 ⇒ `409 transition_stale_kind`（`details.current_kind/requires_kind`）。批准时检查重跑（同申请侧 409 族），外加：查重判 duplicate ⇒ 无 `duplicate_override_reason` 时 `409 duplicate_found`（`details.reason/matched`），**admin** 带非空理由可代批（理由进审计；主管遇到 duplicate 只能拒）；门禁失败 ⇒ `409 docs_gate_failed`（`details.failures=['<doc_type>:<reason>']`、`details.issue_ids`——挡批准开的 issue 有意开在裁决事务**之外**，被挡的批准照样留下理由）。裁决 CAS（`status='pending'`）与 kind CAS（`WHERE kind=<源态>`）同事务——并发双批的输家拿 `409`，绝不留「已决但 kind 没翻」的裂缝。响应 `{transition, application_id, pinned_commit_sha, docs_gate, duplicate_check, duplicate_override, duplicate_override_reason}`（rejected：`pinned_commit_sha:null`、`docs_gate:'not_applicable'`）。审计 `user.application_transition_decided`。
+
+**历史与队列**：`GET /api/applications/:id/transitions`（owner / 直属主管 / admin ⇒ `{items:[transition]}`；外人 `403 forbidden`；应用不存在 `404`）。`GET /api/approvals/transitions?status=pending|decided|all`（缺省 `pending`）——§4.2 工作台：只回当前人有权批的格子（主管看直属下级的 `playground_to_idea`，admin 看全部 `idea_to_project`），排除自己的申请（自批不该排进队）、排除归档件；响应 `{items, duplicate_check:{status:'unavailable', pending_evaluation:true}}`（钩子契约与申请侧一致；未接线就诚实「待评估」，绝不拿关键词匹配冒充）。服务账号得空 `items`。
+
+**应用文档**（§6；六类 `overview|requirements|design|operations|decisions|links`）：`GET /api/applications/:id/docs` ⇒ `{items:[doc]}`，doc = `{id, application_id, doc_type, title, content_md, content_sha256, source_commit, updated_by, updated_by_kind, created_at, updated_at}`；可见性随应用（同判据）⇒ 外人 `403 forbidden`、应用缺失 `404`。`GET /api/applications/:id/docs/:docType` ⇒ 单篇；类型不合法 `400 validation_failed`（`details.field='doc_type'`）；无行 `404 not_found`。`PUT /api/applications/:id/docs/:docType`（**owner**；归档 ⇒ `409 application_archived`）：`{content_md（必填，≤262144，允许空串）, title?（≤200，缺省取 doc_type）, source_commit?（小写 40hex 或 null）, base_sha256?（64hex）}`。并发新建撞已有行 ⇒ `409 doc_exists`；**更新必须带 `base_sha256`** 且等于现行 `content_sha256`（不带 `400 validation_failed`，`details.field='base_sha256'`）；不符 ⇒ **`409 doc_conflict`**：现行行不动，本次内容追加为**提案修订**（`application_doc_revisions`）供属主复核，`details={base_sha256, current_sha256（现读新值）, proposal_revision_id}`；SELECT 与 UPDATE 之间被抢先的 CAS 落空走同一冲突形状。成功 ⇒ upsert + 追加修订 + `200 {doc, revision_id, created:true|false}`；审计 `user.application_doc_updated`（`details.action='created'|'updated'`）/ `user.application_doc_conflict`。`updated_by_kind` 区分 owner-agent 与人类；经本 HTTP 口恒为 `user`。
+
+**应用 issues**：`GET /api/applications/:id/issues?status=open|closed|all`（缺省 `open`；其余 `400 validation_failed`，`details.field='status'`）。issue = `{id, application_id, source, title, body_md, status, severity, evaluation_id, line_key, created_by, created_by_kind, created_at, closed_by, closed_at, closed_note}`；机器来源（`transition` / `release` 等）按 `line_key` 幂等开行（同线一条 open，复用不堆叠）；门禁通过自动关行（写 `closed_by/closed_at/closed_note`）。
+
+### 4.29 应用发布（#1244 切片 7）
+
+> 设计：application-shelf.md §9.1–§9.2。实现：`portal/src/application-releases.js`（状态机与 `ReleaseError` 登记表在模块头；`http.js` 只匹配+转发）。只有 `kind='project'` 的应用进入发布生命周期（§9.1）。
+
+**release 对象**：`{id, application_id, release_no（批准前恒 null）, source_branch, commit_sha, notes, status, precheck_run_id, precheck_attempts, precheck_note, requested_by, decided_by, decided_at, decision_note, created_at}`。状态机：`pending_precheck → precheck_failed | pending_approval → approved | rejected`。
+
+**commit 只钉一次**：申请时点经 **Git host 只读 API**（优先属主 PAT，回落平台 key）取分支头并冻结进 `commit_sha`；整个生命周期（预检、审批、批准事实）只认这个 sha。不可达/畸形应答 ⇒ `502 release_git_host_unreachable` / `release_git_response_invalid`——fail-closed 不猜 sha；申请后的分支漂移永远不可能悄悄换掉被审的 commit。
+
+| 端点 | 语义（错误码登记 = 模块头，PR #1388 评审 N2） |
+|---|---|
+| `POST /api/applications/:id/releases` | 仅 owner（`403 release_not_owner`）；体 `{notes?（≤2000）, source_branch?（缺省 main，须合 git ref 形状）}`（`400 release_invalid_args`）。守卫：应用缺失 `404 release_application_not_found`；kind≠project `409 release_not_project`；归档/初始化中 `409 release_application_not_active`；在飞发布（`pending_precheck`/`pending_approval`）`409 release_inflight_exists`（`details.inflight_release_id`，部分唯一索引兜底）；绑定不完整 `409 release_repo_unbound`；host 不在登记 `409 release_repo_host_unregistered`；工位/PAT/key 缺失 ⇒ `502 release_owner_seat_missing` / `release_owner_pat_missing` / `release_admin_key_missing`；provider 非 gitlab `502 release_provider_unsupported`。行以 `pending_precheck`、`release_no=NULL` 落账（审计 `user.release_requested`），随后**同调用内跑一次平台侧预检** ⇒ `201 {release, precheck:{outcome, note, issue_id}}`。预检判定不是 HTTP 错误（失败仍 201 + `outcome:'failed'`） |
+| `GET /api/applications/:id/releases` | owner / 直属主管 / admin（`403 release_forbidden`；应用缺失 `404 release_application_not_found`）⇒ `{items}` |
+| `GET /api/releases/:id` | 同上可见性 ⇒ `{release}`；未知 `404 release_not_found` |
+| `GET /api/releases/approved?application_id=&limit=` | **任何登录用户**：批准后的行是平台事实。`limit` 缺省 20 上限 100（`400 release_invalid_args`）⇒ `{items:[release + display_name]}` |
+| `POST /api/releases/:id/precheck` | owner 限 `pending_precheck|precheck_failed`；admin **还可以**复查 `pending_approval`。鉴权先于状态机（`403 release_forbidden` 优先于 `409 release_bad_status`）。门禁 = 四类文档（缺失/空/相对钉住的 sha 过期）+ 工作区干净（**读已存的 git 事实快照**；快照缺失/过期 fail-closed `409 git_facts_*`）。判定 ⇒ `200 {outcome, release, note?, issue_id?}`：失败按失败线各保留/新开恰一条 open `application_issues`（`line_key='precheck:<reason>'`）、置 `precheck_failed`、`precheck_attempts` 递增；通过清 `precheck_note`、关闭本应用 open 的 `source='precheck'` issue、进 `pending_approval`。锁窗口内被并发裁决抢先 ⇒ `409 release_bad_status`（本次作废，不写半截）。审计 `user.release_precheck_ran` |
+| `POST /api/releases/:id/decide` | 体 `{decision:'approved'|'rejected', note?}`。**仅 admin**（`403 release_not_admin`——与管理台入口的通用 `forbidden` 有意不同码）；自请 ⇒ `403 release_self_approval_forbidden`（§13.1）；只有 `pending_approval` 可裁 ⇒ `409 release_bad_status`。`approved` 在裁决事务内、每应用 advisory lock 下发 `release_no = COALESCE(MAX,0)+1`（单调、不留洞；被拒永远不耗号）。⇒ `200 {release}`；审计 `admin.release_approved` / `admin.release_rejected` |
+| `GET /api/approvals/releases?status=` | admin（`403 release_not_admin`）；缺省 `pending_approval`；取值必须是发布态 ⇒ `400 release_invalid_args`；`{items:[release + display_name + owner_user_id]}`；读审计 `admin.release_approvals_viewed` |
+
+### 4.30 业务看板（`GET /api/dashboard` —— #1244 切片 9）
+
+> 设计：application-shelf.md §4.3（**无排名红线**）。实现：`portal/src/dashboard.js`（`DashboardError` 走同一错误信封；`http.js` 原样透传参数）。登录即可读、只读零审计；受限会话不放行。
+
+- 查询参数：`kind ∈ {idea, project}`（其余含 **playground** ⇒ `400 validation_failed` `details.field='kind'`——playground 没有公开业务货架）；`owner` = 用户 UUID（其余形状 `400`，`details.field='owner'`）；`q` = 纯子串、ILIKE 已转义（无通配注入）；`sort ∈ {updated_at, name}`（`details.field='sort'`）；`page`/`page_size` 按 §1.3（page < 1 夹回 1，size 上限 100）。
+- 可见性：单条 SQL 谓词——只含**非归档的公开 `idea|project`**；任何人的私有 playground 永不漏上业务看板。
+- 响应：`{summary:{total, idea_count, project_count, released_project_count}, groups:[{kind:'idea', items:[卡片]}, {kind:'project', items:[卡片]}], pagination:{page, page_size, total, total_pages}, recent_releases:[{release_id, application_id, application_name, release_no, approved_at, commit_short_sha（前 8 位）}]}`；卡片 = `{id, kind, display_name, icon, summary, owner_user_id, owner_login, owner_display_name, updated_at, repo_url（由 repo_host/org/name 拼装，未绑定 ⇒ null）, latest_release_no}`。
+- **无排名**（§4.3）：排名需要先定指标，设计没定——这里不装。
+
+### 4.31 平台事件收件箱与运维只读视图（#1244 切片 9，admin）
+
+> 设计：application-shelf.md §3.6（事件）、§4.4（运维视图）。实现：`portal/src/platform-events.js`、`portal/src/ops-view.js`。全部 admin（`handleAdminApi` 的 `requireAdmin` ⇒ 非 admin 在 portal 边缘就通用 `403 forbidden`；被直接调用时模块自查报 `403 insufficient_role`）。所有读都自记一行审计（吞错）。
+
+**事件对象**：`{id, event_key, type, severity, status, title, body, detail, source, subject_type, subject_id, first_seen_at, last_seen_at, occurrence_count, acknowledged_by, acknowledged_at, resolved_by, resolved_at, resolution_note, created_at, updated_at}`。`severity ∈ {critical, warning, info}`；`source ∈ {watchdog, manager_agent, service}`；`status ∈ {open, acknowledged, resolved, dismissed}`。今天的生产者是 U4 agentd 端口扫（`runner/lib/port-sweep.js` → `POST /api/internal/port-sweep/events`，§9）；收件箱与未来看门狗共用——**按 `event_key` 去重**：未决/已确认期间的重复只更新 `last_seen_at` + `occurrence_count`（冷却 `ERIX_PORT_SWEEP_EVENT_DEDUPE_MS`，缺省 600000 ms——PR #1381 S4 的增长闸门），不堆新行。
+
+| 端点 | 语义 |
+|---|---|
+| `GET /api/admin/events?status=&severity=&source=&page=&page_size=` | 过滤全可选；给了值就必须合枚举 ⇒ 否则 `400 validation_failed`（`details.field`）；排序 `last_seen_at DESC, id DESC`；`{items, pagination:{page,page_size,total,total_pages}}`（§1.3）；审计 `admin.events_listed` |
+| `POST /api/admin/events/:id/acknowledge` | 体 `{note?}`（≤2000，超长 `400`）；open → acknowledged ⇒ `200` + 事件；`404 not_found`；`409 invalid_status`（`details.current_status`；UPDATE 带 `WHERE status='open'`，并发有胜者就干净落败）；审计 `admin.event_acknowledged` |
+| `POST /api/admin/events/:id/resolve` | 体 `{note}`——**必填**（缺 ⇒ `400 validation_failed` `details.field='note'`）；open|acknowledged → resolved；审计 `admin.event_resolved` |
+| `POST /api/admin/events/:id/dismiss` | 同形状，落 `dismissed`；DDL 只有一对终态列，dismissed 复用 `resolved_by/resolved_at` + `resolution_note`（§3.6） |
+
+**运维视图**（`ops-view.js`；每段键恒在——探针是注入依赖，未接线的探针答显式 `null`，**绝不拿 `0`/空值撒谎**）：
+
+| 端点 | 载荷 |
+|---|---|
+| `GET /api/admin/ops/health` | `{gitea:{reachable,duration_ms,error}|null, db:{reachable,duration_ms}, containers:{total,running,unhealthy,agentd_total,agentd_running,error}, agentd:{total,unhealthy,error}, review_queue:{pending,running,error}|null, port_sweep:{claims_total,claims_recent_60s,claims_stale_60s}|null}`；`gitea`/`containers`/`review_queue` 探针是切片 10 的注入（接线 ⇒ 非 null；未接线 ⇒ `null`）；`port_sweep.claims_stale_60s` 按 `max(2×ERIX_PORT_SWEEP_MS, ERIX_PORT_SWEEP_CLAIMS_STALE_MS)` 计陈旧认领（陈旧 = 容器停了上报，不是端口在用）。审计 `admin.ops_health_viewed` |
+| `GET /api/admin/ops/fdes?page=&page_size=` | `{platform_db_size_bytes, items:[{user_id, login, fde_name, fde_proxy_name, status, last_seen_at, is_admin, sessions_total, sessions_active, applications:{total,idea,project,archived}, storage:{home_size_bytes, home_size_error, db_size_bytes, db_size_error, containers:{count,running,names,total_size_bytes,total_shared_size_bytes,unique_size_bytes,error}, errors[]}, resources:{containers,volumes,networks,error}|null, projects_ro:{mounted, missing_applications:[{application_id}], error}|null}], pagination:{page,page_size,total,total_pages}}`；`storage.*` 来自注入的磁盘/容器扫描器（逐用户错误带原因）；`projects_ro.missing_applications` 列出只读挂载丢失的 idea/project 应用；审计 `admin.fde_resources_viewed` |
+| `GET /api/admin/ops/warnings` | `{projects_ro:{mounts_total,missing_count,missing[]}, offboarding_exceptions:{count,items:[{user_id,login,fde_name,fde_proxy_name,exception_kind,reason,created_at,expires_at}]}, gitea_fail_closed:{enabled,blocked_user_ids[]}, sweep_warnings:{count,recent[]}, failed_prechecks:{count,items:[{id,application_id,release_no,notes,precheck_note,requested_by,requested_login,requested_display_name,created_at,open_issue_id}]}, checklist_evaluations:null}`；`sweep_warnings.recent` = 7 天内的 `admin.port_sweep_warned` 审计行（PR #1381 S4「先告警不 kill」在此可见）；`checklist_evaluations` 是切片 10 的 TODO ⇒ `null`；审计 `admin.ops_warnings_viewed` |
+
+> **预览端口面板的措辞（#1146 开放问题）**：预览端口面板仍按「当前项目/未知项目」分组（§4.7a）。这些标签是否改成「应用」，是**开放问题**（application-shelf.md §14）——本文不擅自定。
