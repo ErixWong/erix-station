@@ -2281,7 +2281,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | `createdAt` / `endedAt` / `updatedAt` | number \| null | 毫秒 epoch（引擎 `updatedAt` 是单调水位） |
 | `termination` | string \| null | **引擎 reason 字符串**（见下方红线）；对象形态一律 `null` |
 | `errorMessage` | string \| null | 子 run 抛错时的错误文本（引擎侧截到 1000 字符） |
-| `resultTruncated` | boolean | `resultText` 被截断过（不下发正文本身，只要它） |
+| ~~`resultTruncated`~~ | — | **已从 DTO 摘除（#270101-01 评审）**：不再是 `DelegateItem` 的键——算它要逐子拉终稿全文，远违 8 MiB 红线且前端零消费者（抽屉从 `transcript_rounds` 直接展示全文） |
 | `hasTranscript` | boolean | 子有没有 `transcript_rounds` 行——**用本页子会话的一次 `= ANY(…)` 存在性聚合填**，不为此读正文（#270101-01，替掉旧的 `existsSync`） |
 
 `skipped` = 被跳过的坏名册件数（JSON 解析失败 / 非对象 / `runId` 与文件名不符 / `state` 非字符串）。**一个坏文件不打成 500**：名册是普通 JSON 文件，而抽屉每 2s 轮询一次。名册目录不存在 ⇒ `{ "items": [], "skipped": 0, "live_count": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }`（**不是 404**：「还没派过子 run」与「刚点下 delegate、文件还没落」都是正常态）。原子写的临时件 `<id>.json.tmp-<pid>-<n>` 不算候选，也不计进 `skipped`。**#270101-01 更新**：改读 DB 后 `skipped` 恒为 `0`（DB 行不会是坏件），也不再有“一个坏文件打成 500”这回事（已无文件）；空会话回 `{ items: [], skipped: 0, live_count: 0, stale_count: 0, pagination: … }`。
@@ -2295,16 +2295,16 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | `kind` | `'tool' \| 'text' \| 'tool_result' \| 'none'` | 最近一个可定性的动作：投影后**从后往前**扫，第一条能定性为动作的消息 |
 | `tool` / `args` | string | 仅 `kind='tool'`：工具名 / 参数摘要（各 ≤120 **码点**，超长末位 `…`） |
 | `text` | string | 仅 `kind ∈ {'text','tool_result'}`：正文片段（≤120 码点） |
-| `stale` | boolean | 父 run 已终态**而**子仍是活态 ⇒ `true`（语义见下） |
+| `stale` | boolean | **恒 `false`（#270101-01）**：改读 DB 后子的终态由门户 reaper / agentd 心跳收敛，不再有「名册永久停在 `running`」的孤儿（旧「父终态⇒true」成因已作废，见下） |
 
 成本与降级（每条都有判据）：
 
-- **只对活态子读账本**（`queued` / `running`）：终态子的终稿在名册 `resultText` 里，抽屉已能看全文 ⇒ 零文件动作。
-- **缓存键 = `(子会话 uuid, 账本行数)`**（#270101-01 替掉旧的 `(绝对路径, size, mtimeMs)` `stat` 缓存）：活子先跑一条 `COUNT + octet_length + MAX(created_at)` 探针；行数没变就复用上次摘要，**零全量行读**。子 run 逐消息追加 ⇒ 2s 一轮里绝大多数命中缓存，稳态成本 ≈ 每个活子一条廉价探针。进程内 LRU（256 条 / TTL 5 min），丢失只意味着多读一次行。
+- **只对活态子读账本**（`queued` / `running`）：终态子的 activity 是零账本读（不探针、不读全量行）；它的终稿只有抽屉（`getDelegateTranscript`）会读，列表从不取文——`resultTruncated` 摘除后列表彻底不取终稿（#270101-01 评审）。
+- **缓存键 = `(子会话 uuid, 账本行数, 账本字节数)`**（#270101-01 评审：加字节数 ⇒ 原地 `UPDATE` 不改行数但内容变长也会失效；替掉旧的 `(绝对路径, size, mtimeMs)` `stat` 缓存）：活子先跑一条 `COUNT + octet_length + MAX(created_at)` 探针；行数**和**字节数都没变才复用上次摘要，**零全量行读**。子 run 逐消息追加 ⇒ 2s 一轮里绝大多数命中缓存，稳态成本 ≈ 每个活子一条廉价探针。进程内 LRU（256 条 / TTL 5 min），丢失只意味着多读一次行。
 - 账本 **> 8 MiB ⇒ 不读、不 413**：`{kind:'none', turns:null}`（与账本端点故意的差异：面板不是正文读取面，降级优于报错）。
-- **一条 SQL**：`activity=1` 走 `chat_sessions` × `users` × `runs` 一条 join（顺带取父 run 的 `status` 算 `stale`），不叠加 `resolveScope` 的三条查询。错误顺序仍是 **会话 404 → `runId` 形状 400 → `fde_name` 400 → 父 run 404**（越权的人不该从错误码读出「这个 session 存在」）。
+- **一条 SQL + 每个活子一条探针**：`activity=1` 走 `chat_sessions` × `runs` 一条 join（按 `parent_session_id`）加一条存在性聚合，再给本页每个活子一条廉价探针；父 run 的 `status` 不再用来算 `stale`（#270101-01）。错误顺序现为 **会话 404 → `runId` 形状 400 → 父 run 404**（#270101-01 评审：`fde_name` 400 闸已去掉——DB 读侧不需要家目录，有会话但没 `fde_name` 的用户照样拿到名册）。归属先判（越权的人不该从错误码读出「这个 session 存在」）。
 
-**`stale` 不是「门户判死」**：门户在宿主、名册里的 `pid` 在容器（两个 PID namespace），所以门户**不判死活、不改写名册**。`stale:true` 的真实成因是**后台子**：父 run 终态后 worker 200 ms 就 `process.exit(0)`（`runner/worker.js:1287`），嵌套的子 `runLoop` 随进程消失 ⇒ 引擎的 `finishRun` 永不执行 ⇒ 名册**永久**停在 `running`。前端据此画 ⚪ 且**不计入**活态数（D9 的「⚪ 不得渲染成绿」）。
+**为什么 `stale` 现在恒 `false`（#270101-01）**：#1304 之前的文件设计预期后台子会比它的父 worker 活得久（worker 200 ms 就 `process.exit(0)`，嵌套的子 `runLoop` 随进程消失，`finishRun` 永不跑，名册文件永久停在 `running`），而门户活在宿主、名册 `pid` 在容器，只能标「父终态⇒stale」而不改写引擎的文件。#1304 把子挪进 `chat_sessions` 里的后台 run、本单又把 UI 挪到 DB 之后，子的终态由门户 reaper / agentd 心跳收敛（#1304 T11a、#1327）——「文件卡在 `running`」的孤儿不复存在。于是每个子 `stale` 都是 `false`、`stale_count` 都是 `0`（两个键都为旧前端保留）；前端仍不得把真活态子（`state` = `queued` / `running`）画成绿（D9）。
 
 > 为什么要有这个参数而不是让前端自己读账本：面板每 2 s 一轮，前端逐个拉账本端点 = N 个请求 × 每次全量折叠投影（`foldLedgerRecords` → `projectTranscriptForDisplay`）；服务端一次 join + `stat` 缓存能把稳态成本压到「N 次 `stat` + 每 2 s 一条 SQL」。
 
@@ -2338,11 +2338,11 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | 纪律 | 形状 | 为什么是这个形状 |
 |---|---|---|
 | 什么唤醒轮询 | 「本轮存在 `delegate` 工具卡」——**不是**「本轮有工具调用」（`portal/frontend/src/composables/useDelegateActivity.ts`） | 一轮一发名册请求就够；后台的子不该让主线替它付钱 |
-| 轮询**何时停** | `shouldPoll` 要求 `parentRunId.value !== ''` **且** 存在 `delegate` 触发卡 **且** `!(allChildrenTerminal && !hasPendingCard)`（`useDelegateActivity.ts:274-278`）：名册里**全部**子都终态、**且**没有任何 `delegate` 卡还没有结果（`card.ok === null`，`useDelegateActivity.ts:259-266`）⇒ 停；一条都没拉到的空名册**不算**「全部终态」（`useDelegateActivity.ts:269-271`），因为名册目录可能只是还没出现——从未派生子 run 的目录返回空名册，那是正常空态（`portal/src/delegation.js:509-516`） | 第一个子终态就停，会在「还有 pending 卡可能再生子」时把面板冻住；空名册就停，会把「还没写」说成「没得看」 |
+| 轮询**何时停** | `shouldPoll` 要求 **(`activeRunKey !== ''` 或 `hasLive`)** **且** `parentRunId !== ''` **且** 存在 `delegate` 触发卡 **且** `!(allChildrenTerminal && !hasPendingCard)`（`useDelegateActivity.ts` 的 `shouldPoll`）：父 run 活跃**不再是唯一前提**——全后台子现实下（#1327、#270101-01），后台子靠 `hasLive`（`live_count > 0`）在 `run_end` 之后仍把轮询续住；只有「父空闲**且**无活子」，**或**「名册全部子终态**且**没有任何 `delegate` 卡还没结果（`card.ok === null`）」才停；空名册**不算**「全部终态」——从未派生子 run 返回空名册，那是正常空态（`portal/src/delegation.js`） | 全后台子下父终态是常态，只按父停会在父一退出就把面板冻住而子还在跑；空名册就停会把「还没写」说成「没得看」 |
 | 间隔 | 固定 `setInterval`，`DELEGATE_POLL_MS` = 2000ms（`portal/frontend/src/lib/delegate.ts:55`，**复用**抽屉那个常量，不另开第二个数）+ `inFlight` 单飞守卫（`useDelegateActivity.ts:328`、`:365`） | **故意不用**抽屉那种链式 `setTimeout`：链式之下「单飞」不可证伪（永远可以说「下一发还没发出去」） |
 | 标签页隐藏 | `document.visibilityState !== 'visible'` ⇒ 不发请求，interval 继续跑（`useDelegateActivity.ts:332`） | 后台标签页不许占着连接 |
 | 失败 | 连续失败到 `failThreshold` 之前一律静默，之后那条降级成安静态（`useDelegateActivity.ts:349`）——徽标是状态面，既不是倒计时也不是警报 | 会喊的状态面比安静的更糟 |
-| 活数怎么算 | `stale`（⚪）照样画出来，但**不计**进「在跑」 | D9「⚪ 不得画成绿」：父已终态而名册还留 `running` 的后台子是「未知」，不是「在跑」 |
+| 活数怎么算 | 优先用服务端全名册聚合 `live_count`（#270101-01：不再按父 run 终态归零），缺字段才回退当前页现算（活态集合 = `lib/delegate.ts#DELEGATE_LIVE_STATES`；`stale` 现恒 false 不影响） | D9「⚪ 不得画成绿」：真活态（`state` = `queued` / `running`）才算「在跑」；DB 版已无「父终态但名册留 running」的 stale 行 |
 | 徽标与面板 | 徽标挂在 run 状态条里（`RunStatusBar.vue:218`），N=0 时什么都不渲染——空徽标不许占一行；面板只有一个挂载点（`WorkbenchView.vue:669`），开关态在 store 里（`stores/workbench.ts:651`、`delegatePanelOpen`），这正是「徽标与面板各一个挂载点」的落点 | 两个挂载点会让每一发请求都翻倍 |
 | 入口 | 面板一行点开**既有的**只读抽屉（`DelegateChildDrawer.vue`）：`activity` 是摘要层，抽屉是详情层，两者不互相替换 | 抽屉答「它说了什么」，徽标答「它还在不在跑」 |
 | 颜色 | 徽标与行的颜色来自本站分级尺规（`lib/delegate.ts` 架在 `lib/terminationReasons.ts` 上；红色集合的唯一来源是 `RUN_TERMINATION_SYSERR_REASONS`，`lib/delegate.ts:13`） | 名册 `state` 是引擎词汇，拿它上色会把 `persistence_failed` 画成绿 |
