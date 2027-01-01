@@ -668,6 +668,53 @@ export const AUDIT_ACTIONS = Object.freeze([
     fields: Object.freeze(['application_id', 'doc_type', 'base_sha256', 'current_sha256', 'proposal_revision_id']),
   }),
 
+  // ── application-shelf 切片 9（#1244：业务 dashboard + 运维视图 + 平台事件收件箱，§3.6/§4.3/§4.4）。
+  // 事件收件箱的列表读的是**平台自身的运维账**（非某个他人的私域）：照 `admin.preview_ports_usage_listed`
+  // 先例登记为 not_required，但 GET 处理内仍主动记一行（吞错腿，`platform-events.listEvents`）。
+  Object.freeze({
+    action: 'admin.events_listed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '事件收件箱读的是平台自身的事件账（非某个他人的私域内容）；已在 GET 处理内主动记一行。', labelKey: 'audit.action.admin.events_listed',
+    // details 只记过滤形状与条数，不记事件正文。
+    fields: Object.freeze(['item_count', 'status', 'severity', 'source']),
+  }),
+  // 事件处置三条是 POST 写操作（写侧在 `platform-events.js`，状态变更与账同事务，审计失败即回滚）。
+  // §3.6 明文 Resolution/dismissal is audited；ack 也记（它是收件箱归属人的变更）。
+  // details 只记 id/形状与处置备注（note 是 admin 写的处置说明，与 release 的 decision_note 同类，可入账）。
+  Object.freeze({
+    action: 'admin.event_acknowledged', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '管理员确认事件是 POST 写操作（记 acknowledged_by/at）；非读他人私域，写侧同事务记审计。', labelKey: 'audit.action.admin.event_acknowledged',
+    fields: Object.freeze(['event_id', 'type', 'severity', 'note']),
+  }),
+  Object.freeze({
+    action: 'admin.event_resolved', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '管理员解决事件是 POST 写操作（§3.6：处置必须留审计）；非读他人私域，写侧同事务记审计。', labelKey: 'audit.action.admin.event_resolved',
+    fields: Object.freeze(['event_id', 'type', 'severity', 'note']),
+  }),
+  Object.freeze({
+    action: 'admin.event_dismissed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '管理员驳回/忽略事件是 POST 写操作（§3.6：处置必须留审计）；非读他人私域，写侧同事务记审计。', labelKey: 'audit.action.admin.event_dismissed',
+    fields: Object.freeze(['event_id', 'type', 'severity', 'note']),
+  }),
+  // 运维视图三条读口（§4.4）：健康/告警读平台全局运维账 ⇒ not_required 但处理内主动记一行；
+  // 按 FDE 的资源视图读的是**他人资源**（磁盘用量/仓库/端口/容器）⇒ 与 `admin.fde_ports_listed` 同口径
+  // 登记 required（读反记账在 `ops-view.opsFdes`，details 只记条数，不记路径）。
+  Object.freeze({
+    action: 'admin.ops_health_viewed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '读的是平台全局健康快照（非某个他人的私域内容）；已在 GET 处理内主动记一行。', labelKey: 'audit.action.admin.ops_health_viewed',
+    fields: Object.freeze([]),
+  }),
+  Object.freeze({
+    action: 'admin.ops_warnings_viewed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '读的是平台全局运维告警快照（非某个他人的私域内容）；已在 GET 处理内主动记一行。', labelKey: 'audit.action.admin.ops_warnings_viewed',
+    fields: Object.freeze(['item_count']),
+  }),
+  Object.freeze({
+    action: 'admin.fde_resources_viewed', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_resources_viewed',
+    // 读每 FDE 的资源用量 = 读他人资源（与 admin.fde_ports_listed 同口径）；只记条数，不记路径/字节值。
+    fields: Object.freeze(['fde_count']),
+  }),
+
   // ── internal 命名空间：MCP 平台调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
   // 旧 MCP hub 的 `internal.mcp_servers_resolved` / `internal.mcp_hub_call` 已随切片 5 退役删除。
   // 旧 MCP hub 的 `capability_policy_denied`（无点号裸名）也已随切片 5 退役删除。
