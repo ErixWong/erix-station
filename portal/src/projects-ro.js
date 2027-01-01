@@ -242,27 +242,45 @@ export function removeApplicationCopy({
 // ---------------------------------------------------------------------------
 
 /**
+ * 授权判据单一真值（共享 SQL 片段，`listAuthorizedCopies` / `authorizedReadonlySubject` 两条查询共用——
+ * PR #1396 复审建议 1：两条判据曾各写各的，已经漂过一次移（单条形缺主管侧 status 谓词）；收敛成一份
+ * 片段后「改一处两边同变」，漂移结构上不可能再发生。参数约定：$1 = 主管用户 id，调用方自行追加各自
+ * 的附加条件（单条形 `a.id = $2`；集合形再补 `fde_name IS NOT NULL` 两条——只有发布/移除需要名字，
+ * 单条复验的拷贝在盘判在 ⑤ 兜住，不给它新增「主管未注册 ⇒ ④ 拒」的行为变化）。
+ *
+ * 「活状态」口径（PR #1396 复审建议 2）：`users.status IN ('active','awaiting_credential')`——与全仓
+ * 口径同源（`provisioner.js#expectedContainers`、`materializer.js#readFdeDesiredState`，issue #183/#185：
+ * `awaiting_credential` 工位/容器/工作区都在，只是 Git 凭据待补）。缺凭据不是撤销授权：旧口径只认
+ * active，provisioner 删/换凭据把主管翻成 awaiting_credential 会把既有拷贝当孤儿删掉，翻回 active
+ * 又无人补发。`disabled` 才是撤销态。⚠ `admin.js#reconcileProjectsRoAfterCommit` 的 disabledNow/
+ * enabledNow 与 `subject-resolver.js` 的 owner 判据与本口径同向，改这里必须同改那两处。
+ */
+const AUTH_RO_COPIES_FROM_WHERE = /* SQL */ `
+   FROM applications a
+   JOIN users o ON o.id = a.owner_user_id
+   JOIN users v ON v.id = o.supervisor_id
+  WHERE o.supervisor_id = $1
+    AND a.status <> 'archived'
+    AND o.status IN ('active', 'awaiting_credential')
+    AND v.status IN ('active', 'awaiting_credential')`;
+
+/**
  * 某主管当前应持有拷贝的集合（每直属下级的每个非 archived 应用；kind 全部可见——playground 对
  * 直属主管可见是 §4.1 的明文，非直属的公开 idea/project 只给详情不给会话，不进拷贝面）。
  * `applications` 表由迁移 0081（切片 2）落地；表未迁移时查询响亮抛错（fail-closed：查不到真相就
  * 不产拷贝，不静默空转）。
  *
- * PR #1396 评审 B1：**停用即撤销授权真值**——两侧 users 行都必须 `status = 'active'`（o=报告人、
- * v=主管）。停用不改 supervisor_id、也不归档应用，若判据不看 users.status，停用者的授权行会永远
- * 留在集合里：撤销 ① 的「现查确认已撤」必抛 `revocation_not_persisted`（撤销整段死在第一步），
- * 且停用后主管还能新建只读会话/跑 run。判据写在这里，create/enqueue/claim/execute/撤销 ① 共用。
+ * PR #1396 评审 B1：停用即撤销授权真值——两侧 users 行都必须活（o=报告人、v=主管；活口径见上方
+ * 共享片段注记，复审建议 2 起含 awaiting_credential）。停用不改 supervisor_id、也不归档应用，若判据
+ * 不看 users.status，停用者的授权行会永远留在集合里：撤销 ① 的「现查确认已撤」必抛
+ * `revocation_not_persisted`（撤销整段死在第一步），且停用后主管还能新建只读会话/跑 run。
+ * 判据写在共享片段里，create/enqueue/claim/execute/撤销 ① 共用（复审建议 1：单条形自此同源）。
  */
 export async function listAuthorizedCopies({ pool, supervisorUserId }) {
   const res = await pool.query(
     `SELECT a.id AS application_id, a.owner_user_id AS report_user_id,
             o.fde_name AS owner_fde_name, v.fde_name AS supervisor_fde_name, a.kind, a.updated_at
-       FROM applications a
-       JOIN users o ON o.id = a.owner_user_id
-       JOIN users v ON v.id = o.supervisor_id
-      WHERE o.supervisor_id = $1
-        AND a.status <> 'archived'
-        AND o.status = 'active'
-        AND v.status = 'active'
+   ${AUTH_RO_COPIES_FROM_WHERE}
         AND o.fde_name IS NOT NULL AND v.fde_name IS NOT NULL
       ORDER BY a.owner_user_id, a.id`,
     [supervisorUserId],
@@ -274,14 +292,16 @@ export async function listAuthorizedCopies({ pool, supervisorUserId }) {
  * 单条授权判据（复验用）：该 application 此刻是否仍以 readonly 授权给该主管。命中返回行，否则 null。
  * PR #1396 B1：同 `listAuthorizedCopies` 的口径，报告人（o）停用 ⇒ 不再命中（create/enqueue/claim/
  * execute 复验与撤销 ①（单应用形）共用这一条判据，停用后新只读 run 一律 fail-closed 被拒）。
+ * PR #1396 复审建议 1：本查询曾缺主管侧（v）的 status 谓词——主管停用 + 报告人 active 时单应用形
+ * 撤销照旧撞 409 `revocation_not_persisted`、复验 ④ 也不按 status 拒停用主管；现与集合形共用同一段
+ * SQL（`AUTH_RO_COPIES_FROM_WHERE`），两侧谓词不再可能漂移。
  */
 export async function authorizedReadonlySubject({ pool, supervisorUserId, applicationId }) {
   safeSegment(applicationId, 'application_id');
   const res = await pool.query(
     `SELECT a.id AS application_id, a.owner_user_id AS report_user_id, o.fde_name AS owner_fde_name
-       FROM applications a
-       JOIN users o ON o.id = a.owner_user_id
-      WHERE a.id = $2 AND a.status <> 'archived' AND o.supervisor_id = $1 AND o.status = 'active'`,
+   ${AUTH_RO_COPIES_FROM_WHERE}
+        AND a.id = $2`,
     [supervisorUserId, applicationId],
   );
   return res.rows?.[0] ?? null;
@@ -584,7 +604,8 @@ export async function revokeReadonlyAccess({
 /**
  * run 生命周期复验（§8.6：create / enqueue / claim / execute 各点调用，判据同源不复造）：
  * 只读 run 的会话行必须 ① mode=readonly、② subject 是 application、③ cwd **逐字等于**该主体的
- * 派生只读路径、④ 此刻授权查询仍命中（直属 × 注册 × 非 archived × 报告人 active，一次查询）、
+ * 派生只读路径、④ 此刻授权查询仍命中（直属 × 注册 × 非 archived × **两侧活状态**（复审建议 1/2：
+ * 单条形与集合形共用同一段 SQL，主管停用同样不命中；活口径含 awaiting_credential），一次查询）、
  * ⑤ 宿主侧拷贝此刻在盘且不是符号链。一个不满足 ⇒ fail-closed 抛（撤销生效的那一刻起，任何后续点都进不来；
  * 过期拷贝不背信任）。
  */

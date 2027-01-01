@@ -370,8 +370,13 @@ async function reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log = cons
   };
   const reportsOf = async (supervisorId) => (await pool.query(`SELECT id FROM users WHERE supervisor_id = $1`, [supervisorId])).rows.map((r) => r.id);
   const supChanged = String(supOld ?? '') !== String(supNew ?? '');
-  const disabledNow = b.status === 'active' && after.status === 'disabled';
-  const enabledNow = b.status === 'disabled' && after.status === 'active';
+  // PR #1396 复审建议 2（口径对齐）：「活状态」全仓口径是 users.status ∈ {active, awaiting_credential}
+  //（issue #183/#185；projects-ro 授权 SQL 与 subject-resolver 的 owner 判据同源）。PATCH 只能写
+  // active/disabled（awaiting_credential 只由 provisioner/git-credential 翻），故对 reconcile 而言：
+  // 「进 disabled」= 撤销（**不论 from 是 active 还是 awaiting_credential**——旧写法只认 from active，
+  // 停用一名 awaiting_credential 的用户会漏撤其拷贝）；「出 disabled」= 恢复授权。
+  const disabledNow = b.status !== 'disabled' && after.status === 'disabled';
+  const enabledNow = b.status === 'disabled' && after.status !== 'disabled';
   const fdeRenamed = typeof b.fde_name === 'string' && b.fde_name !== after.fde_name;
   if (supChanged) {
     if (supOld) await revokePair(supOld, targetUserId, 'supervisor_id_revoked');
