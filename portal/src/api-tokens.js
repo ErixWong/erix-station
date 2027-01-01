@@ -69,7 +69,8 @@ export async function findActiveByToken(pool, token) {
       WHERE t.token_hash = $1
         AND t.revoked_at IS NULL
         AND t.kind = 'agent_api'
-        AND u.status = 'active'`,
+        AND u.status = 'active'
+        AND u.account_type = 'human'`,
     [tokenHash],
   );
   return res.rows?.[0] ?? null;
@@ -81,6 +82,12 @@ export async function findActiveByToken(pool, token) {
  * 仍保留 `revoked_at IS NULL` 与 `u.status = 'active'`（⇒ 未知 / 已吊销 / 用户停用一律 null，
  * 由调用方折成 401），差别只在**活跃令牌的 kind 照实返回**（container / agent_api），
  * 好让 `resolveSession` 区分「令牌有效但 kind 不允许打当前路由 ⇒ 403」与「不存在/吊销/停用 ⇒ 401」。
+ *
+ * PR #1401 评审建议 5（与 `findActiveByToken` 同一条决定）：两个查表都加 `u.account_type = 'human'`。
+ * **决定**：服务账号（评审容器/manager）的令牌**不得在 `resolveSession` 这条缝上**被折成普通用户
+ * 会话——评审容器的 API 面只限 `/api/internal/*`（那条缝走 `internal.js` 自己的 `kind='container'`
+ * 查表，与本文件无关，不受本谓词影响）。代价：服务账号的活跃令牌在 requireSession 路由上得到的是
+ * 401（而不是「kind 不允许」的 403）——选 fail-closed：不向服体身份旁证它的存在性。
  * @returns {Promise<object|null>} 活跃令牌行（含 kind/container_id/用户列），或 null。
  */
 export async function findActiveTokenForRouting(pool, token) {
@@ -95,7 +102,8 @@ export async function findActiveTokenForRouting(pool, token) {
        JOIN roles r ON r.id = u.role_id
       WHERE t.token_hash = $1
         AND t.revoked_at IS NULL
-        AND u.status = 'active'`,
+        AND u.status = 'active'
+        AND u.account_type = 'human'`,
     [tokenHash],
   );
   return res.rows?.[0] ?? null;

@@ -189,6 +189,86 @@ export async function resolveBootstrapAdminRole(client, value = null) {
   return row;
 }
 
+/**
+ * 主体类别（`users.account_type`，迁移 0081）：`human` | `service`，**建后不可变**（无转换路径）。
+ * 本常量是写侧的取值域（DB 的 CHECK 是兵）；`service` 的语义（不可登录、不可当主管/审批人、
+ * 不进人类组织选择器）在 `auth.js` / `admin.js` / `application-transitions.js` 各自落判据。
+ */
+export const ACCOUNT_TYPES = Object.freeze(['human', 'service']);
+
+/**
+ * `reviewer` 专用角色（application-shelf.md §3.5）：**非管理员**，只授权平台评审/预检工具面。
+ * docs 对 reviewer 只读（无 `docs.update`——缺文档由评审开 `application_issues`，owner 修）。
+ * 角色行是数据（`roles` 表，管理员建），这里的常量是「角色 → 工具面」的**唯一代码事实源**。
+ * ⚠ **尚未接线**（PR #1401 评审建议 1）：claim/工具分派路径上**没有任何调用点**消费下面三个符号，
+ * 它们目前只是事实源 + 单测钉子，**不声称已有强制力**（待 claim/工具分派落地时消费）。
+ */
+export const REVIEWER_ROLE_NAME = 'reviewer';
+export const REVIEWER_TOOL_SURFACE = Object.freeze([
+  'evaluation.submit', 'repo.verify', 'checklist.get', 'application.get', 'issue.create',
+]);
+
+/** 某角色是否只能使用评审/预检工具面（`reviewer` 之外恒 false ⇒ 调用方不改行为）。**尚未接线**，见上方注释。 */
+export function isReviewerOnlyRole(roleName) {
+  return String(roleName ?? '') === REVIEWER_ROLE_NAME;
+}
+
+/** 工具面判据（纯函数）：reviewer 角色只准调评审/预检工具；其他角色不受本判据限制。**尚未接线**。 */
+export function reviewerToolAllowed(roleName, toolName) {
+  if (!isReviewerOnlyRole(roleName)) return true;
+  return REVIEWER_TOOL_SURFACE.includes(String(toolName ?? ''));
+}
+
+/**
+ * `reviewer` 角色行的幂等建档（§3.5：管理员建/维护账号与角色）。
+ * 只建不返：`is_admin=false` 恒建立（评审红线：服务账号不得拿到管理台）；已存在 ⇒ 原样返回（不覆盖管理员的改名/描述）。
+ * PR #1401 评审建议 2：
+ *   · **两条分支都要过 `is_admin === true` 红线**——`ON CONFLICT (name) DO NOTHING` 后回落的那条
+ *     `SELECT ... WHERE name=$1` 拿到的是**别人已经建好的同名行**，不看它就把服务账号绑上去，等于
+ *     「同名 admin 角色」静默升权（入口那条 SELECT 只看得见并发窗口外的现状）；
+ *   · 真的建了行 ⇒ 同事务记 `admin.role_created`（与 `createRole` 同口径：复用已登记动作，不另登记）。
+ *     没建（已存在）就不记：本函数对存量行零写入，无事可记。
+ */
+export async function ensureReviewerRole(client, { actorId = null } = {}) {
+  const rejectAdminRole = (row) => {
+    if (row && row.is_admin === true) {
+      throw new AdminError('role_admin_not_allowed', `角色 ${REVIEWER_ROLE_NAME} 已是管理员角色，不能当评审专用角色`, {
+        en: `role ${REVIEWER_ROLE_NAME} is an administrator role and cannot serve as the review-only role`,
+        details: { field: 'role', role: REVIEWER_ROLE_NAME },
+      });
+    }
+    return row;
+  };
+  const existing = (await client.query(
+    `SELECT id, name, is_admin FROM roles WHERE name = $1`,
+    [REVIEWER_ROLE_NAME],
+  )).rows[0];
+  if (existing) return rejectAdminRole(existing);
+  const inserted = (await client.query(
+    `INSERT INTO roles (name, display_name, description, is_admin)
+     VALUES ($1, $2, $3, false)
+     ON CONFLICT (name) DO NOTHING
+     RETURNING id, name, is_admin`,
+    [REVIEWER_ROLE_NAME, '平台评审', `application-shelf §3.5 评审/预检专用角色，工具面：${REVIEWER_TOOL_SURFACE.join(' / ')}`],
+  )).rows[0];
+  if (inserted) {
+    // 与 `createRole` 同一个已登记动作（`admin.role_created`）、同一 `writeAuditOrThrow` 口径：
+    // 审计写失败就连带回滚（不吞错），消灭「角色建了而账缺」。
+    await writeAuditOrThrow(client, actorId, 'admin.role_created', inserted.name, {
+      name: inserted.name,
+      display_name: '平台评审',
+      description: `application-shelf §3.5 评审/预检专用角色，工具面：${REVIEWER_TOOL_SURFACE.join(' / ')}`,
+      is_admin: inserted.is_admin === true,
+    });
+    return inserted;
+  }
+  // 并发窗口：同名行刚被别人建下 ⇒ 那行我们没见过，**必须重新过一遍红线**才能当评审角色用。
+  return rejectAdminRole((await client.query(
+    `SELECT id, name, is_admin FROM roles WHERE name = $1`,
+    [REVIEWER_ROLE_NAME],
+  )).rows[0]);
+}
+
 /** 给只含 `role_id` 的行补水 `role_name` / `is_admin`（safeUser 的 role 字段需要）。 */
 async function attachRole(client, row) {
   if (!row) return row;
@@ -724,12 +804,39 @@ export const LOGIN_CHARSET_MESSAGE_EN = 'login may only contain ASCII letters, d
 
 /**
  * 建 FDE 用户，或复用同名 disabled 用户行重新激活；默认不启用 TOTP，见 issue #139。
+ *
+ * **服务账号（application-shelf.md §3.5，`accountType='service'`）**：同一入口的另一种主体形态——
+ *   · `account_type` 写进 INSERT（建后不可变，见 `updateUser` 的同一名字护栏）；
+ *   · 不可登录：`password_hash` 可缺（写 NULL）、`must_change_password=false`、三个登录开关（口令 / TOTP /
+ *     邮件码）全部写 false，且登录路径在 `auth.js` 按 `account_type` 直接拒；
+ *   · `totp_enabled` 对服务账号永远为 false（传 true ⇒ 400，不开「设了种子但永远登不进」这种静默坑）；
+ *   · `fde_name` 可空（§3.5：manager 无容器；reviewer 才有工位），非空时校验照旧；
+ *   · 默认角色 = `reviewer`（非 admin）；给了 `role`/`roleId` 则必须解析到 `is_admin=false` 的角色
+ *     （服务账号拿不到管理台，§3.5「do not get admin console access」）。
  * @returns { { user, reactivated } | { user, reactivated, totp_secret, totp_uri } }
  * —— 启用时种子仅此一次下发（调用方不得再读/再显）。
  */
-export async function createUser(pool, { actorId = null, login, display_name, password, email, fde_name, totp_enabled = false, totpIssuer = 'erix-station', limits = {}, baseDomain = null, deferAudit = false } = {}) {
+export async function createUser(pool, {
+  actorId = null, login, display_name, password, email, fde_name, totp_enabled = false, totpIssuer = 'erix-station',
+  limits = {}, baseDomain = null, deferAudit = false,
+  accountType = 'human', role = null, roleId = null,
+} = {}) {
   const maxLogin = limits.maxLoginLength ?? 128;
   const maxPassword = limits.maxPasswordLength ?? 256;
+  // 主体类别：只认两个值（DB 的 CHECK 是兵，这里是报错形状的人话）。缺省 `human` ⇒ 存量调用方零变化。
+  if (!ACCOUNT_TYPES.includes(accountType)) {
+    throw new AdminError('validation_failed', `account_type 只允许 ${ACCOUNT_TYPES.join(' | ')}`, {
+      en: `account_type must be one of ${ACCOUNT_TYPES.join(' | ')}`,
+      details: { field: 'account_type', allowed: [...ACCOUNT_TYPES] },
+    });
+  }
+  const isServiceAccount = accountType === 'service';
+  if (isServiceAccount && totp_enabled === true) {
+    throw new AdminError('validation_failed', '服务账号不能登录，不得绑定 TOTP', {
+      en: 'a service account cannot log in, so it cannot have a TOTP enrollment',
+      details: { field: 'totp_enabled' },
+    });
+  }
   if (typeof login !== 'string' || login.trim() === '') {
     throw new AdminError('validation_failed', 'login 为必填字段', { en: 'login is required', details: { field: 'login' } });
   }
@@ -740,13 +847,25 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   if (!LOGIN_CHARSET_RE.test(trimmedLogin)) {
     throw new AdminError('validation_failed', LOGIN_CHARSET_MESSAGE_ZH, { en: LOGIN_CHARSET_MESSAGE_EN, details: { field: 'login' } });
   }
-  validatePassword(password, { maxPasswordLength: maxPassword });
+  // 服务账号无口令可验（§3.5：no password/TOTP/OIDC/login sessions）⇒ 口令可以缺；传了口令也照旧存（不拒，
+  // 管理员可能拿同一张表单走两条路径），但登录路径永远先按 `account_type` 拦下。
+  if (!isServiceAccount || password !== null && password !== undefined) {
+    validatePassword(password, { maxPasswordLength: maxPassword });
+  }
   if (typeof email !== 'string' || email.trim() === '' || email.trim().length > 320
       || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
     throw new AdminError('validation_failed', 'email 必须是有效邮箱地址', { en: 'email must be a valid email address', details: { field: 'email' } });
   }
   const trimmedEmail = email.trim();
-  if (typeof fde_name !== 'string' || !projects.validateFdeName(fde_name).ok) {
+  // §3.5：service 账号可带工位（reviewer，带容器）也可不带（manager：`fde_name NULL`）。
+  // `fde_name` 为空时不参与开户查重/预览域名校验（没工位就没域名可拼），其余校验逐字不变。
+  // PR #1401 评审 nit 3：`''` 与 `null` 同处理——空串就是「无工位」（不显式写 `fde_name: null` 的表单
+  // 交上来的是空串，旧写法会拿它去过 `validateFdeName` ⇒ 400「fde_name 非法」，与不填不一致）。
+  // 只放宽 service 分支：人类账号的 `''` 照旧 400（开户必须带工位，这是存量契约）。
+  const seatName = isServiceAccount && (fde_name === null || fde_name === undefined || fde_name === '')
+    ? null
+    : fde_name;
+  if (seatName !== null && (!projects.validateFdeName(seatName).ok)) {
     throw new AdminError('validation_failed', 'fde_name 非法（小写字母/数字/连字符，≤63）', { en: 'invalid fde_name (lowercase letters, digits, hyphens, ≤63)', details: { field: 'fde_name' } });
   }
   // #202：开户口径提前到与路由生成（routes.js isValidHostname）同源——按 buildHostname 语法拼出
@@ -757,7 +876,8 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   // portal/src/previewpool.js 的池边界推导，不在这里写死，理由详见 projects.js #202 注释）。
   // 56..63 字符的名字过去要等到路由生成阶段才爆（用户只见「预览打不开」），现在开户即 400，文案可操作。
   // baseDomain 缺省时退化为只校验首标签（预算与 base 无关）。
-  const hostnameCheck = projects.validateFdeNameForHostname(fde_name, { baseDomain });
+  const hostnameCheck = seatName === null ? { ok: true }
+    : projects.validateFdeNameForHostname(seatName, { baseDomain });
   if (!hostnameCheck.ok) {
     // #803 返修①：`validateFdeNameForHostname` 是 **return** 一个 `{ok,message,en}`，不是 throw；
     // 早先按 `throw new XError` 扫的批次看不见它 ⇒ 这里没给 `en` ⇒ `locale=en` 直出中文。
@@ -765,13 +885,21 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
     throw new AdminError('validation_failed', hostnameCheck.message, { en: hostnameCheck.en, details: { field: 'fde_name' } });
   }
 
-  const existingResult = await pool.query(
+  const existingResult = seatName === null ? { rows: [] } : await pool.query(
     `SELECT id, status FROM users WHERE fde_name = $1 FOR UPDATE`,
-    [fde_name],
+    [seatName],
   );
   const existing = existingResult.rows[0] ?? null;
   if (existing && existing.status !== 'disabled') {
-    throw new AdminError('fde_name_conflict', `fde_name ${fde_name} 已被占用`, { en: `fde_name ${fde_name} is already taken`, httpStatus: 409 });
+    throw new AdminError('fde_name_conflict', `fde_name ${seatName} 已被占用`, { en: `fde_name ${seatName} is already taken`, httpStatus: 409 });
+  }
+  // 服务账号不走「复用停用行重激活」那条路：那条腿的语义是把一个**人**重新开户（它写 `must_change_password=true`
+  // 等口令开关），而 `account_type` 建后不可变 ⇒ 拿服务账号去顶一个曾是人类物的行就是一个静默主体转换。
+  if (existing && isServiceAccount) {
+    throw new AdminError('account_type_immutable', `fde_name ${seatName} 是一个已存在的账号（已停用），服务账号不复用停用行重激活`, {
+      en: `fde_name ${seatName} belongs to an existing (disabled) account; a service account never reactivates a retired row`,
+      httpStatus: 409, details: { field: 'account_type' },
+    });
   }
   let previousGitAccount = null;
   if (existing) {
@@ -812,7 +940,10 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
     throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
   }
 
-  const passwordHash = await auth.hashPassword(password); // 与 bootstrap-admin 同口径（scrypt 自描述）
+  // 服务账号可以不带口令（§3.5 无口令概）⇒ `password_hash` 写 NULL（与 oidc 账号同形状）；人类账号必非空。
+  const passwordHash = isServiceAccount && (password === null || password === undefined || password === '')
+    ? null
+    : await auth.hashPassword(password); // 与 bootstrap-admin 同口径（scrypt 自描述）
   const totpSecret = totp_enabled === true ? totp.generateSecret(20) : null;
   // #255（首登强制改密）：**两条分支都写 must_change_password = true**，且写成 SQL 字面量而不是参数
   //（这条语句永远代表「管理员代设初始口令」，不该由调用方选择要不要置）。新建与「同名 disabled 行
@@ -834,7 +965,26 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   // `internet_access_enabled` 入参：只有 `PATCH /api/admin/users/:id` 能改。
   // 切片 1（迁移 0064）：新建用户的默认角色（name='fde' 且 is_admin=false，否则第一个非管理员角色，
   // 否则建一个；**绝不落到 is_admin=true 的角色**。口径与 cli.js create-user 共用 admin.resolveDefaultRole）。
-  const defaultRole = await resolveDefaultRole(pool);
+  // 服务账号走另一条默认（§3.5）：缺省角色 = `reviewer`（不存在则建，恒 is_admin=false）；显式给了
+  // `role`/`roleId` 则解析它，但 **service 账号不得拿 is_admin=true 的角色**（服务账号无管理台访问面）。
+  let defaultRole;
+  // PR #1401 评审 nit 2：`&&` 优先于 `||`，混用不补括号就是「靠读者记住优先级」——补上（语义一字不动）。
+  const hasRoleId = (roleId !== null && roleId !== undefined);
+  const hasRoleName = (role !== null && role !== undefined);
+  if (hasRoleId || hasRoleName) {
+    defaultRole = await resolveRoleByIdOrName(pool, roleId ?? role, { field: hasRoleId ? 'role_id' : 'role' });
+    if (isServiceAccount && defaultRole.is_admin === true) {
+      throw new AdminError('role_admin_not_allowed', `服务账号不能指派管理员角色 ${defaultRole.name}（服务账号不开管理台）`, {
+        en: `a service account cannot be assigned the administrator role ${defaultRole.name} (service accounts get no admin console access)`,
+        details: { field: hasRoleId ? 'role_id' : 'role', role: defaultRole.name },
+      });
+    }
+  } else {
+    // 评审建议 2：把审计责任人也透下去（建了 reviewer 角色行就要留痕）。
+    defaultRole = isServiceAccount
+      ? await ensureReviewerRole(pool, { actorId })
+      : await resolveDefaultRole(pool);
+  }
   let r;
   try {
     if (existing) {
@@ -869,15 +1019,32 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
         [existing.id],
       );
     } else {
-      r = await pool.query(
-        `INSERT INTO users (login, email, display_name, role_id, auth_source, status, password_hash, totp_secret, fde_name, must_change_password)
-         VALUES ($1, $2, $3, $4, 'local', 'active', $5, $6, $7, true)
-         RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, internet_access_enabled, totp_login_enabled, password_login_enabled, role_id, fde_name, auth_source, status, created_at, last_activity_at,
+      // 服务账号的登录三面（口令 / TOTP / 邮件码）全部写 false：列默认值都是 true，不显式写就会
+      // 留下「看起来能登、实际被 `account_type` 拒」的不一致（登录拒它是事实，开关位得跟着事实走）。
+      // `account_type` 末位追加（存量假池按列清单前缀匹配，补在后面才不扰它）。
+      r = isServiceAccount
+        ? await pool.query(
+            `INSERT INTO users (login, email, display_name, role_id, auth_source, status, password_hash, totp_secret, fde_name, must_change_password,
+                                account_type, password_login_enabled, totp_login_enabled, mail_otp_enabled)
+             VALUES ($1, $2, $3, $4, 'local', 'active', $5, $6, $7, false,
+                     'service', false, false, false)
+             RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, internet_access_enabled, totp_login_enabled, password_login_enabled, role_id, fde_name, auth_source, status, created_at, last_activity_at, account_type,
+                       (totp_secret IS NOT NULL) AS totp_enabled`,
+            [
+              trimmedLogin, trimmedEmail,
+              typeof display_name === 'string' && display_name.trim() !== '' ? display_name.trim() : trimmedLogin,
+              defaultRole.id, passwordHash, totpSecret, seatName,
+            ],
+          )
+        : await pool.query(
+        `INSERT INTO users (login, email, display_name, role_id, auth_source, status, password_hash, totp_secret, fde_name, must_change_password, account_type)
+         VALUES ($1, $2, $3, $4, 'local', 'active', $5, $6, $7, true, 'human')
+         RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, internet_access_enabled, totp_login_enabled, password_login_enabled, role_id, fde_name, auth_source, status, created_at, last_activity_at, account_type,
                    (totp_secret IS NOT NULL) AS totp_enabled`,
         [
           trimmedLogin, trimmedEmail,
           typeof display_name === 'string' && display_name.trim() !== '' ? display_name.trim() : trimmedLogin,
-          defaultRole.id, passwordHash, totpSecret, fde_name,
+          defaultRole.id, passwordHash, totpSecret, seatName,
         ],
       );
     }
@@ -1046,18 +1213,36 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
     // #986 片 A3：这条 SELECT 是**审计 before 的唯一来源**（不为审计再查一次库），故把可审计列全读齐；
     // fde_name 兼作改名判据、login 兼作 target。`FOR UPDATE` 是行锁：并发 PATCH 在此串行，读到的
     // before 与本事务即将改的行一致 ⇒ changes 的 from 不再过期（评审必修的第一半）。
+    // PR #1401 评审 BLOCKER 1：`users.account_type` 必须进这条锁内 SELECT——下方「有效因素集合不能为空」
+    // 的闸要按主体类别放行（service 三开关恒 false ⇒ 集合恒空，与 PATCH 哪个字段无关，不给它开口子
+    // 就连停用/改名都改不动），反向闸（service 不得开登录开关）同样吃这一列。
     const existing = await client.query(
       `SELECT users.id, users.login, users.display_name, users.email, users.mail_otp_enabled, users.file_upload_enabled, users.totp_login_enabled,
               users.password_login_enabled, users.must_change_password,
               (NULLIF(users.totp_secret, '') IS NOT NULL) AS has_totp_enrollment,
               users.internet_access_enabled,
-              users.role_id, r.name AS role_name, r.is_admin, users.fde_name, users.status, users.locale, users.supervisor_id
+              users.role_id, r.name AS role_name, r.is_admin, users.fde_name, users.status, users.locale, users.supervisor_id,
+              users.account_type
          FROM users JOIN roles r ON r.id = users.role_id
         WHERE users.id = $1 FOR UPDATE OF users`,
       [userId],
     );
     if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
     const current = existing.rows[0];
+    // PR #1401 评审 BLOCKER 1（反向闸）：本模块自述的不变量是「service 账号三个登录开关恒 false」（
+    // `createUser` 写死 false，登录侧 `auth.js` 按 `account_type` 恒拒）。PATCH 把任一开关置 true 就在
+    // 制造「看着能登、实际永远登不进」的假开关 ⇒ service 账号一律 400（置 false 是无害幂等写，不拦）。
+    // 读的是锁内 `current`：主体类别建后不可变，但判据一律吃锁内快照（与邮箱×开关同法）。
+    if (current.account_type === 'service') {
+      const turnedOn = ['password_login_enabled', 'totp_login_enabled', 'mail_otp_enabled']
+        .find((k) => Object.hasOwn(updates, k) && updates[k] === true);
+      if (turnedOn) {
+        throw new AdminError('validation_failed', '服务账号不能登录，不得开启登录认证方式（口令 / 邮件验证码 / TOTP）', {
+          en: 'a service account cannot log in, so no login method (password / email code / TOTP) may be enabled',
+          details: { field: turnedOn, account_type: 'service' },
+        });
+      }
+    }
     const roleField = hasRoleId ? 'role_id' : 'role';
     const nextRole = hasRoleId
       ? await resolveRoleByIdOrName(client, updates.role_id, { field: 'role_id' })
@@ -1147,9 +1332,13 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
         // 整体回滚，输的那次 PATCH 的结局与「串行执行」相同——对方已先落库，自己再落就是二元成环，
         // 所以把锁获取点的 40P01 翻成同一条 supervisor_cycle 409（PR #1396 复审 nit 1：不再暴 500）。
         // 只在这一句兜：它是本路径已知的唯一互挂点，其余死锁照旧上抛（长度 ≥3 的环不在本单范围）。
+        // 服务账号不可当主管（application-shelf §3.5）。PR #1401 评审 nit：不再用 SQL 谓词把 service 行
+        // 滤成「用户不存在」（报错与真因不同），而是把 `account_type` **一并 SELECT 出来**（不加谓词），
+        // 命中后报「…不是人类账号，不能作为上级」（400，`details.field='supervisor_id'`）。
+        // ⚠ 锁（`FOR UPDATE`）与 `40P01 → supervisor_cycle 409` 的翻译一字不动（那是死锁形状的处理）。
         let supRow;
         try {
-          supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1 FOR UPDATE`, [nextSupervisorId]);
+          supRow = await client.query(`SELECT id, supervisor_id, account_type FROM users WHERE id = $1 FOR UPDATE`, [nextSupervisorId]);
         } catch (err) {
           if (err?.code === '40P01') {
             throw new AdminError('supervisor_cycle', '并发互挂：A 的上级是 B 时，B 的上级不能再是 A（事务已回滚，未写入）', { en: 'concurrent mutual supervision (deadlock detected, rolled back): two users cannot supervise each other', httpStatus: 409, details: { field: 'supervisor_id' } });
@@ -1158,6 +1347,14 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
         }
         if (!supRow.rows[0]) {
           throw new AdminError('validation_failed', `supervisor_id ${nextSupervisorId} 对应的用户不存在`, { en: `user ${nextSupervisorId} does not exist to be a supervisor`, httpStatus: 400, details: { field: 'supervisor_id' } });
+        }
+        // `account_type` 缺列（旧假池/旧视图补水不到位）时不拦：宁可用 DB 的 FK/CHECK 兑底，也不因
+        // 观测面缺列而误拒存量人类上级（与「观测不承重」同口径）。
+        if (supRow.rows[0].account_type != null && supRow.rows[0].account_type !== 'human') {
+          throw new AdminError('validation_failed', `supervisor_id ${nextSupervisorId} 是服务账号（不能登录），不是人类账号，不能作为上级`, {
+            en: `user ${nextSupervisorId} is a service account (it cannot log in), not a human account, so it cannot be a supervisor`,
+            httpStatus: 400, details: { field: 'supervisor_id', account_type: supRow.rows[0].account_type },
+          });
         }
         if (supRow.rows[0].supervisor_id != null && String(supRow.rows[0].supervisor_id) === String(userId)) {
           throw new AdminError('supervisor_cycle', '不能互为上级（A 的上级是 B 时，B 的上级不能再是 A）', { en: 'two users cannot supervise each other (a two-node cycle)', httpStatus: 409, details: { field: 'supervisor_id' } });
@@ -1203,7 +1400,10 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
       mailOtpEnabled: nextMailOtpEnabled,
       email: nextEmail,
     }).factors;
-    if (nextFactors.length === 0) {
+    if (nextFactors.length === 0 && current.account_type !== 'service') {
+      // PR #1401 评审 BLOCKER 1：这条闸的语义是「**人类**账号不能把自己锁在门外」；service 账号三开关
+      // 恒 false ⇒ 集合恒空是它的常态（拒登靠 `account_type`，不靠开关），所以整条闸只对 human 生效。
+      // 上面的反向闸已挡掉「给 service 打开某一位」；两者合起来才守住不变量（缺前者 ⇒ 连停用都要 400）。
       // `details.field` 指到「本次关掉的那一位」（真正触发的那一格），都没关（例如只清了邮箱）则回落到
       // `password_login_enabled`（合取模型的默认落点）。
       const turnedOff = ['password_login_enabled', 'totp_login_enabled', 'mail_otp_enabled']
@@ -1602,6 +1802,22 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
 }
 
 /**
+ * PR #1401 评审建议 4：service 账号不得再拿登录凭据（否则口令重置会把 `password_login_enabled`
+ * 打开、TOTP 绑定会留下「有种子但永远登不进」的静默坑）。
+ * 只读 `account_type` 一列（不拼入现有 SQL：那些语句的列清单/文案被存量假池钉着）。
+ * fail-open 口径：查不到行/缺列 ⇒ 不拦（后面的写语句自己会 404）——本闸只针对**已知是 service** 的行，
+ * 不因观测面缺列而误拒存量人类账号。
+ */
+async function rejectServiceAccount(pool, userId, what) {
+  const { rows } = await pool.query(`SELECT account_type FROM users WHERE id = $1`, [userId]);
+  if (rows?.[0]?.account_type === 'service') {
+    throw new AdminError('validation_failed', `服务账号不能登录，无需${what}`,
+      { en: `a service account cannot log in, so ${what} does not apply`,
+        details: { field: 'account_type', account_type: 'service' } });
+  }
+}
+
+/**
  * 重置口令并吊销全部现存登录会话。
  * #255：同时置 `must_change_password = true`——管理员重置的口令是「管理员选一个、转告本人」的，
  * 不经过本人之手 ⇒ 重置后仍欠一次改密（清旗标的唯一出口是 `POST /api/me/password`，portal.md §2.6a）。
@@ -1615,6 +1831,7 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
  */
 export async function resetUserPassword(pool, userId, password, { actorId = null, limits = {} } = {}) {
   validatePassword(password, limits);
+  await rejectServiceAccount(pool, userId, '重置口令（它不开口令登录）');
   const existing = await pool.query(`SELECT id, login FROM users WHERE id = $1`, [userId]);
   if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
   const passwordHash = await auth.hashPassword(password);
@@ -1779,6 +1996,8 @@ export async function changeOwnPassword(pool, userId, currentPassword, newPasswo
 
 /** 铸造新的 TOTP 绑定并吊销全部现存登录会话；种子仅在本次响应下发。 */
 export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer = 'erix-station' } = {}) {
+  // 建议 4：给一个永远登不进的账号绑二因子 = 埋一个「有种子、无登录面」的静默坑 ⇒ 当场 400。
+  await rejectServiceAccount(pool, userId, '绑定 TOTP');
   const totpSecret = totp.generateSecret(20);
   const result = await pool.query(
     `WITH target AS (
@@ -1814,6 +2033,8 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
 
 /** 清除 TOTP 绑定并吊销全部现存登录会话，不返回种子。 */
 export async function resetUserTotp(pool, userId, { actorId = null } = {}) {
+  // 建议 4：与 `enrollUserTotp` 同闸（service 账号根本不该有 TOTP 可清）。
+  await rejectServiceAccount(pool, userId, '清除 TOTP');
   const result = await pool.query(
     `WITH target AS (
        UPDATE users SET totp_secret = NULL, last_totp_step = NULL,

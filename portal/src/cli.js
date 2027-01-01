@@ -47,9 +47,22 @@ import {
   lockLastAdminGuard,
   resolveDefaultRole,
   resolveBootstrapAdminRole,
+  ensureReviewerRole,
+  ACCOUNT_TYPES,
   LOGIN_CHARSET_RE,
   LOGIN_CHARSET_MESSAGE_ZH,
 } from './admin.js';
+
+/**
+ * PR #1401 评审 BLOCKER 2：`create-user --account-type human|service` 的**解析**（纯函数，可单测）。
+ * 缺省 `human` ⇒ 存量脚本零变化；非法值（包括 `Service` 这种大小写陷阱）一律 null，由调用方
+ * 当场报错退出（与 `--login` 字符集同口径：宁可不建，不静默降级）。
+ */
+export function normalizeCliAccountType(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return 'human';
+  const text = String(value).trim();
+  return ACCOUNT_TYPES.includes(text) ? text : null;
+}
 
 function usage() {
   // eslint-disable-next-line no-console
@@ -58,7 +71,7 @@ function usage() {
       '  cli.js serve\n' +
       '  cli.js migrate\n' +
       '  cli.js bootstrap-admin --login <name> [--password <pw>] [--display-name <name>] [--role <name|id>] [--allow-extra] [--print-secret]\n' +
-      '  cli.js create-user --login <name> [--password <pw>] [--display-name <name>] [--email <email>] [--fde-name <name>] [--role <name|id>]\n' +
+      '  cli.js create-user --login <name> [--password <pw>] [--display-name <name>] [--email <email>] [--fde-name <name>] [--role <name|id>] [--account-type human|service]\n' +
       '  cli.js provision-fde --fde-name <name>\n' +
       '  cli.js deprovision-fde --fde-name <name>\n' +
       '  cli.js migrate-git-credentials [--fde-name <name>]\n' +
@@ -439,6 +452,14 @@ async function createUser(values) {
     console.error(LOGIN_CHARSET_MESSAGE_ZH);
     process.exit(2);
   }
+  // PR #1401 BLOCKER 2：主体类别。此前 CLI 建的号永远是 human ⇒ service 账号连脚本路径也没有。
+  const accountType = normalizeCliAccountType(values['account-type']);
+  if (accountType === null) {
+    // eslint-disable-next-line no-console
+    console.error(`--account-type 只允许 ${ACCOUNT_TYPES.join(' | ')}`);
+    process.exit(2);
+  }
+  const isServiceAccount = accountType === 'service';
   const config = loadConfig();
   const pool = createPool(config.bootstrapDatabaseUrl);
   try {
@@ -462,7 +483,10 @@ async function createUser(values) {
     if (values.role) {
       roleId = await resolveRoleForCli(pool, values.role, { field: '--role' });
     } else {
-      roleId = (await resolveDefaultRole(pool)).id;
+      // §3.5：服务账号缺省角色 = `reviewer`（非 admin，与 admin.createUser 同源），而不是 `fde`。
+      roleId = isServiceAccount
+        ? (await ensureReviewerRole(pool)).id
+        : (await resolveDefaultRole(pool)).id;
     }
     let password = values.password;
     let generated = false;
@@ -470,21 +494,33 @@ async function createUser(values) {
       password = crypto.randomBytes(12).toString('base64url');
       generated = true;
     }
-    const passwordHash = await auth.hashPassword(password);
-    const totpSecret = totp.generateSecret(20);
+    // 服务账号（§3.5：无口令 / 无 TOTP / 无 login_sessions）：`password_hash` 写 NULL、不绑种子、
+    // 不置 `must_change_password`，三个登录开关一律写 false（不显式写就会吃到列默认值 true ⇒
+    // 留下「开关看着开着、登录路径永远按 account_type 拒」的假开关）。
+    const passwordHash = isServiceAccount ? null : await auth.hashPassword(password);
+    const totpSecret = isServiceAccount ? null : totp.generateSecret(20);
     const displayName = values['display-name'] || login;
     const fdeName = values['fde-name'] || null;
     const email = values.email || null;
     await pool.query(
-      `INSERT INTO users (login, email, display_name, role_id, fde_name, auth_source, status, password_hash, totp_secret, must_change_password)
-       VALUES ($1, $2, $3, $4, $5, 'local', 'active', $6, $7, true)`,
-      [login, email, displayName, roleId, fdeName, passwordHash, totpSecret],
+      `INSERT INTO users (login, email, display_name, role_id, fde_name, auth_source, status, password_hash, totp_secret, must_change_password,
+                          account_type, password_login_enabled, totp_login_enabled, mail_otp_enabled)
+       VALUES ($1, $2, $3, $4, $5, 'local', 'active', $6, $7, $8, $9, $10, $11, $12)`,
+      // human 腿逐字保持旧行为：`must_change_password=true`，三个开关写**各自列的 DEFAULT**
+      // （`password_login_enabled`/`totp_login_enabled` = true，迁移 0063/0030；`mail_otp_enabled` = **false**，
+      // 迁移 0028）——显式写默认值与「不写这一列」等价，同时让 service 腿能写 false。
+      [login, email, displayName, roleId, fdeName, passwordHash, totpSecret,
+        isServiceAccount ? false : true,
+        accountType,
+        !isServiceAccount, !isServiceAccount, false],
     );
     // eslint-disable-next-line no-console
-    console.log(`created user login=${login} display_name=${displayName} role_id=${roleId}`);
-    // eslint-disable-next-line no-console
-    console.log(`${generated ? 'generated password' : 'password'}: ${password}`);
-    printTotpProvisioning(totpSecret, login, config.totp.issuer);
+    console.log(`created user login=${login} display_name=${displayName} role_id=${roleId} account_type=${accountType}`);
+    if (!isServiceAccount) {
+      // eslint-disable-next-line no-console
+      console.log(`${generated ? 'generated password' : 'password'}: ${password}`);
+      printTotpProvisioning(totpSecret, login, config.totp.issuer);
+    }
   } finally {
     await pool.end().catch(() => {});
   }
@@ -646,6 +682,7 @@ async function main() {
       'fde-name': { type: 'string' },
       role: { type: 'string' },
       email: { type: 'string' },
+      'account-type': { type: 'string' },
     },
   });
   const [command] = positionals;

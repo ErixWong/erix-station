@@ -2950,31 +2950,59 @@ async function handleAdminApi(req, res, ctx, url) {
     if (req.method === 'POST') {
       requireJson(req);
       const body = await readJsonBody(req);
-      const llmSelection = await llm.validateFdeLlmSelection(ctx.llmGateway, body?.llm);
+      // PR #1401 评审 BLOCKER 2：建号端点此前逐字段手写参数 ⇒ `account_type` / `role` 透不进去，
+      // service 账号在**生产里建不出来**（`ensureReviewerRole` 永远不可达）。现在透传两者。
+      // 缺省 `human` ⇒ 存量调用方零变化；非法值交给 `admin.createUser` 当场 400（field='account_type'）。
+      const requestedAccountType = body?.account_type === undefined || body?.account_type === null
+        ? 'human'
+        : body.account_type;
+      // 取值域先在这里判掉（而不是等到 `admin.createUser`）：否则非法值会先撞上「人类腿必须带
+      // git_host_id / llm」那两道闸，报错指到无关字段，调用方看不出是自己写错了主体类别。
+      if (!admin.ACCOUNT_TYPES.includes(requestedAccountType)) {
+        throw new HttpError(400, 'validation_failed', `account_type 只允许 ${admin.ACCOUNT_TYPES.join(' | ')}`, {
+          en: `account_type must be one of ${admin.ACCOUNT_TYPES.join(' | ')}`,
+          details: { field: 'account_type', allowed: [...admin.ACCOUNT_TYPES] },
+        });
+      }
+      const isServiceCreate = requestedAccountType === 'service';
+      // 服务账号无容器形态 ⇒ 不开户，于是 LLM 绑定与 git host 都无事可做（llmSelection 只喂
+      // `enqueueOnboarding`）——跳过校验，否则「给机器账号建号」会被「必须选一个 LLM」卡住。
+      const llmSelection = isServiceCreate ? null : await llm.validateFdeLlmSelection(ctx.llmGateway, body?.llm);
+      // PR #1401 BLOCKER 2：`git_host_id` 从「恒必填」改成「human 必填、service 可选」。
+      // ⚠ **形状判据对两类主体都成立**：service 传了一个畸形 UUID 也要 400，而不是让它一路走到
+      // 下面那条 `WHERE id = $1 FOR SHARE`（PG 会报 22P02 ⇒ 500）。
       const rawGitHostId = body?.git_host_id;
-      if (typeof rawGitHostId !== 'string'
-          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(rawGitHostId)) {
+      const providedGitHost = rawGitHostId !== undefined && rawGitHostId !== null && rawGitHostId !== '';
+      if (providedGitHost && (typeof rawGitHostId !== 'string'
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(rawGitHostId))) {
         throw new HttpError(400, 'validation_failed', 'git_host_id 必须是有效 UUID', { en: 'git_host_id must be a valid UUID', details: { field: 'git_host_id' } });
       }
-      const gitHostId = rawGitHostId.toLowerCase();
+      if (!isServiceCreate && !providedGitHost) {
+        throw new HttpError(400, 'validation_failed', 'git_host_id 必须是有效 UUID', { en: 'git_host_id must be a valid UUID', details: { field: 'git_host_id' } });
+      }
+      const gitHostId = providedGitHost ? String(rawGitHostId).toLowerCase() : null;
       const client = await ctx.pool.connect();
       let created;
       let onboardingStatus;
       try {
         await client.query('BEGIN');
-        const hostResult = await client.query(
-          `SELECT id, provider, enabled FROM git_hosts WHERE id = $1 FOR SHARE`,
-          [gitHostId],
-        );
-        const gitHost = hostResult.rows[0];
-        if (!gitHost) {
-          throw new admin.AdminError('validation_failed', 'git_host_id 不存在', { details: { field: 'git_host_id' }, en: 'git_host_id does not exist' });
-        }
-        if (!gitHost.enabled) {
-          throw new admin.AdminError('validation_failed', 'git host 已停用', { details: { field: 'git_host_id' }, en: 'the git host is disabled' });
-        }
-        if (gitHost.provider === 'azure') {
-          throw new admin.AdminError('validation_failed', 'azure provider 尚不支持开户', { details: { field: 'git_host_id' }, en: 'the azure provider does not yet support onboarding' });
+        // 服务账号分支：不查 git host（无容器 ⇒ 无开户）、不强制 `git_host_id`。给了就必须存在且启用
+        // （人类路径一字不动；service 带了带错的也不能默默忽略）。
+        if (!isServiceCreate || gitHostId !== null) {
+          const hostResult = await client.query(
+            `SELECT id, provider, enabled FROM git_hosts WHERE id = $1 FOR SHARE`,
+            [gitHostId],
+          );
+          const gitHost = hostResult.rows[0];
+          if (!gitHost) {
+            throw new admin.AdminError('validation_failed', 'git_host_id 不存在', { details: { field: 'git_host_id' }, en: 'git_host_id does not exist' });
+          }
+          if (!gitHost.enabled) {
+            throw new admin.AdminError('validation_failed', 'git host 已停用', { details: { field: 'git_host_id' }, en: 'the git host is disabled' });
+          }
+          if (gitHost.provider === 'azure') {
+            throw new admin.AdminError('validation_failed', 'azure provider 尚不支持开户', { details: { field: 'git_host_id' }, en: 'the azure provider does not yet support onboarding' });
+          }
         }
 
         // #677 Tier 2A：登录/口令长度上限是热读旋钮 ⇒ 建用户前各现读一次，喂进 admin.createUser。
@@ -2999,13 +3027,19 @@ async function handleAdminApi(req, res, ctx, url) {
           },
           // #202：用真实 base 域拼最终预览 hostname 做整体校验（逐标签 ≤63 + 总长 ≤253）。
           baseDomain: ctx.config.baseDomain,
+          // PR #1401 BLOCKER 2：主体类别与角色透传给 service 层（缺省 human + reviewer 缺省角色）。
+          accountType: requestedAccountType,
+          role: body?.role ?? null,
+          roleId: body?.role_id ?? null,
           deferAudit: true,
         });
         const previousTokenRef = created.previousTokenRef;
         const previousGitHostId = created.previousGitHostId;
         delete created.previousTokenRef;
         delete created.previousGitHostId;
-        onboardingStatus = await onboarding.enqueueOnboarding(client, {
+        // 服务账号（application-shelf §3.5）无容器形态 ⇒ **不入开户队列**（`onboarding` 为 null）；
+        // 人类账号逐字照旧。
+        onboardingStatus = isServiceCreate ? null : await onboarding.enqueueOnboarding(client, {
           fdeId: created.user.id,
           gitHostId,
           llm: llmSelection,

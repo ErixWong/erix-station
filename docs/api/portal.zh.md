@@ -6808,6 +6808,8 @@ Returns `{ "items": [...], "pagination": { "page", "page_size", "total", "total_
 
 Creates a local FDE user. Request fields: `login`, `password`, `email`, `fde_name`, and `git_host_id` are required; `display_name` is optional.
 
+**`account_type`（PR #1401；`users.account_type`，迁移 `0081`）**：可选，`human`（缺省）| `service`；其它值 ⇒ `400 validation_failed` + `details.field='account_type'`（这一判在 `git_host_id` / `llm` 两道闸**之前**，写错类别时报的是那一格）。`service` 账号**没有容器形态**：本端点因此**不强制** `git_host_id`（不给就完全不查 `git_hosts`；给了则照旧校验形状与「存在且启用」——畸形值 ⇒ `400` + `details.field='git_host_id'`，不会漏进 SQL 变 500）、不入开户队列（响应里 `"onboarding": null`），也不校验 `llm`。它的三个登录开关（`password_login_enabled` / `totp_login_enabled` / `mail_otp_enabled`）写死 `false` 且**恒为** `false` —— `PATCH /api/admin/users/:id` 拒任何一位被打开（`400` + `details.account_type='service'`），其余字段（改名、`status`、`role`…）照旧可改。`role` / `role_id` 也在本端点透传；`service` 账号不得指派 `is_admin` 角色，缺省角色是非管理员的 `reviewer`（不存在则自动建档，并落一行 `admin.role_created` 审计）。CLI 同形：`cli.js create-user --account-type human|service`。
+
 **`email` 必填只对新增生效，存量不追（用户决策 2026-12-12）**：建号（含同名 `disabled` 行重新激活）**必须**带一个格式合法的 `email`
 （`admin.createUser` 拒空串 / 拒格式错，`400 validation_failed` + `details.field = "email"`，§`POST /api/admin/users` 的必填清单同口径）。
 **存量 `email IS NULL` 的账号不回填、不强制**——回填需要一个管理员手上未必有的值，强制则会把「升级后还能不能登录」绑到一次数据清洗上。

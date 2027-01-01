@@ -60,9 +60,14 @@ function assignsMustChange(sql, literal) {
 /** INSERT 是否把 must_change_password 显式写成 true（列清单里有它 **且** VALUES 对应位是 true）。 */
 function insertSetsMustChange(sql) {
   const [columnsPart, valuesPart = ''] = sql.split(/VALUES/i);
-  const columns = columnsPart.slice(columnsPart.lastIndexOf('(') + 1);
+  const columns = columnsPart.slice(columnsPart.lastIndexOf('(') + 1).replace(/\)\s*$/, '');
   if (!/must_change_password/.test(columns)) return false;
-  return /,\s*true\s*\)/.test(valuesPart);
+  // **按位对位**（PR #1401 起 VALUES 末尾还跟着 `account_type` 字面量，旧的「结尾恰是 `, true)`」
+  // 形状判据会把「值没错、只是后面多了一列」误判成假）。列清单与 VALUES 一一对位，取本列那一位。
+  const cols = columns.split(',').map((c) => c.trim());
+  const valuesPartBody = valuesPart.slice(valuesPart.indexOf('(') + 1).replace(/\)\s*$/, '');
+  const values = valuesPartBody.split(',').map((v) => v.trim());
+  return values[cols.indexOf('must_change_password')] === 'true';
 }
 
 /**
@@ -291,7 +296,9 @@ test('#255① 管理员开户（createUser 新建分支）置 must_change_passwo
   // SQL 侧也钉住：写成参数或漏列都会让上面那条变红，这里再钉住「按字面量 true 写」这一形状。
   const insert = pool.sqlLog.find(({ sql }) => sql.includes('INSERT INTO users (login, email'));
   assert.ok(insert, '走的是 INSERT 分支');
-  assert.match(insert.sql, /must_change_password[\s\S]*VALUES[^\n]*,\s*true\)/);
+  // `must_change_password` 之后还跟着 `account_type` 字面量（PR #1401），所以结尾允许 `'human'`——
+  // 真值本身按位对位由 `insertSetsMustChange` 钉，这里只钉「不是参数、是字面量」这一形状。
+  assert.match(insert.sql, /must_change_password[\s\S]*VALUES[^\n]*,\s*true(?:,\s*'human')?\)/);
 });
 
 test('#255① 同名 disabled 行重新激活也置 true（漏这条 = 离职回来的人逃过改密）', async () => {
@@ -346,7 +353,9 @@ test('#255① bootstrap-admin 不置 true：INSERT 不写这一列（吃 DEFAULT
   const adminSrc = SRC('admin.js').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   assert.equal((adminSrc.match(/must_change_password\s*=\s*true/g) ?? []).length, 2,
     'admin.js 里要恰有两处 `must_change_password = true`（重新激活 UPDATE + 管理员重置 CTE）');
-  assert.match(adminSrc, /INSERT INTO users \([^)]*must_change_password\)\s*VALUES[^\n]*,\s*true\)/,
+  // 列清单尾部允许再跟别的列（PR #1401 追加了 `account_type`），但 `must_change_password` 那一位
+  // 必须仍是字面量 `true`（对位判据由上面的 `insertSetsMustChange` 负责，这里是源码形状的钉）。
+  assert.match(adminSrc, /INSERT INTO users \([^)]*must_change_password[^)]*\)\s*VALUES[^\n]*,\s*true(?:,\s*'human')?\)/,
     'admin.js 的新建分支要在 INSERT 列清单里写这一列并给字面量 true');
 });
 
