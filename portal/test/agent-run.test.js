@@ -878,3 +878,34 @@ test('3b：中继写账抛错 ⇒ 回结构化 tool-error，run 不因此失败'
   await h.emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: null, rounds: 1, finalText: 'ok' });
   assert.equal(t.fp.state.runs.get(t.runId).status, 'finished');
 });
+
+test('3b：backstop 收敛遗留 run 时一并收敛它的 pending 中继（收敛写在 finalize 里 ⇒ 漏不掉）', async () => {
+  const fp = makeFakePool({ bindings: new Map() });
+  const { runId, sessionId } = seedRun(fp, { status: 'running' }); // 不在 live：backstop 会捞它
+  fp.state.toolCalls.set('atc_backstop12345678', {
+    id: 'atc_backstop12345678', call_id: 'atc_backstop12345678', session_id: sessionId, run_id: runId,
+    seq: 1, tool_name: 'orphan', args: {}, status: 'pending', result: null, error: null,
+  });
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker: makeFakeSpawn().spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  await ex.tick();
+  assert.equal(fp.state.runs.get(runId).status, 'failed');
+  assert.equal(fp.state.toolCalls.get('atc_backstop12345678').status, 'cancelled', '遗留 run 的 pending 不能留在 pending');
+  const ev = fp.state.events.find((e) => e.type === 'agent_tool_result');
+  const runEnd = fp.state.events.find((e) => e.type === 'run_end');
+  assert.ok(ev && runEnd && ev.seq < runEnd.seq, '取消事件排在 run_end 之前');
+  assert.equal(fp.state.auditRows.filter((a) => a.action === 'agent_api.tool_result' && a.details.status === 'cancelled').length, 1);
+});
+
+test('3b：recoverPortalRuns（启动回收）也收敛遗留 pending 中继', async () => {
+  const fp = makeFakePool({ bindings: new Map() });
+  const { runId, sessionId } = seedRun(fp, { status: 'running' });
+  fp.state.toolCalls.set('atc_recover1234567', {
+    id: 'atc_recover1234567', call_id: 'atc_recover1234567', session_id: sessionId, run_id: runId,
+    seq: 1, tool_name: 'orphan', args: {}, status: 'pending', result: null, error: null,
+  });
+  const n = await recoverPortalRuns(fp.pool, { log: NO_LOG });
+  assert.equal(n, 1);
+  assert.equal(fp.state.toolCalls.get('atc_recover1234567').status, 'cancelled');
+  assert.ok(fp.state.events.some((e) => e.type === 'agent_tool_result' && e.client_event_id === 'atc_recover1234567:result'));
+  assert.equal(fp.state.auditRows.filter((a) => a.action === 'agent_api.tool_result').length, 1);
+});

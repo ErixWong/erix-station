@@ -34,7 +34,7 @@ import { resolveAgentProviderConfig } from './agent-provider.js';
 import { allocSeq } from './seq.js';
 import { convergeTerminalState, notifySessionEvents } from './internal.js';
 import { partialOutputs } from './run-partial-buffer.js'; // 缺口#4：stream 档正文的进程内缓冲（与容器 finishRun 同口径）
-import { sanitizeToolDeclarations, createToolRelay, DEFAULT_TOOL_TIMEOUT_MS } from './agent-tools.js'; // #1362 切片 3b：caller 工具中继
+import { sanitizeToolDeclarations, createToolRelay, markPendingCallsCancelledTx, insertToolResultLedgerTx, DEFAULT_TOOL_TIMEOUT_MS } from './agent-tools.js'; // #1362 切片 3b：caller 工具中继
 
 const WORKER_URL = new URL('./agent-run-worker.js', import.meta.url);
 
@@ -136,6 +136,13 @@ export function createPortalRunExecutor(opts = {}) {
       const storedTermination = finalTextFallback && termination && typeof termination === 'object'
         ? { ...termination, finalTextFallback: true }
         : termination;
+      // §6.3/§6.6：任何经本函数写下的终态都顺手收敛该 run 的 pending caller 工具调用。
+      // 位置在三件事之间，每一件都是有意的：
+      //   ① 已持有 runs 锁 ⇒ 锁序仍是 runs → chat_sessions（与容器路径/reaper 同序，不新增死锁面）；
+      //   ② 在 converge 之前 ⇒ 取消事件的 seq 天然排在 `run_end` 之前；
+      //   ③ 写在收敛里而不是各调用点 ⇒ backstop 扫到、Worker 崩了、优雅关闭这几条**没有别的挂钩点**
+      //      的路径也一定覆盖；漏一次就是行永久 pending + SSE 每次重连都补发一条死调用。
+      const { toolEvents } = await cancelPendingCallsInTx(client, { sessionId, runId, userId });
       const { runEndSeq, runEndPayload, textualizedEvent } = await convergeTerminalState(client, {
         runId, sessionId, userId, state,
         storedTermination,
@@ -150,6 +157,8 @@ export function createPortalRunExecutor(opts = {}) {
       });
       await client.query('COMMIT');
       const events = [];
+      // 工具取消事件先推（seq 比 run_end 小 ⇒ 与账本同序）。
+      events.push(...toolEvents);
       if (textualizedEvent) events.push(textualizedEvent);
       events.push({ seq: runEndSeq, ts: new Date().toISOString(), run_id: runId, type: 'run_end', payload: runEndPayload });
       try { notify(sessionId, events); } catch { /* 尽力推送 */ }
@@ -161,6 +170,21 @@ export function createPortalRunExecutor(opts = {}) {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * 在**调用方的事务里**收敛该 run 的 pending 中继：CAS `pending → cancelled` + 审计（行变更在哪、
+   * 账就记在哪）+ 每条补一条 `agent_tool_result` 事件（`audit:false`，不重记）。
+   * 调用方必须已持 runs 锁（锁序 runs → chat_sessions）。@returns {Promise<{cancelled:Array,toolEvents:Array}>}
+   */
+  async function cancelPendingCallsInTx(client, { sessionId, runId, userId, detail = 'run reached its terminal state before the caller answered' }) {
+    const cancelled = await markPendingCallsCancelledTx(client, { sessionId, runId, actorId: userId, detail });
+    const toolEvents = [];
+    for (const call of cancelled) {
+      const t = await insertToolResultLedgerTx(client, { sessionId, runId, callId: call.call_id, status: 'cancelled', ok: false, audit: false });
+      toolEvents.push({ seq: t.seq, ts: t.ts, run_id: runId, type: 'agent_tool_result', payload: t.payload });
+    }
+    return { cancelled, toolEvents };
   }
 
   // ── 事件 sink：stream 只推 SSE、durable 写 run_events（portal 是唯一 seq 分配者）──────
@@ -284,8 +308,9 @@ export function createPortalRunExecutor(opts = {}) {
   }
 
   /**
-   * run 终态/停掉前收敛该 run 的 pending 中继（§6.3/§6.6）：**必须在 finalize 之前**调，否则
-   * `agent_tool_result` 事件的 seq 会排在 `run_end` 后面（事件流里「run 结束后又多出工具终态」）。
+   * 仅供 `stopLiveRun` 用（那条路径的终态是**别人**写的，本进程的 finalizeTerminal 不会跑）：经中继
+   * 自己开事务收敛 pending（fire-and-forget：那边 DB 已终态，本进程不等它）。其余终态路径的收敛已
+   * 内置在 finalizeTerminal 的事务里（那处才能把取消事件的 seq 排在 run_end 之前）。
    */
   async function cancelPendingToolCalls(runId, entry, detail) {
     try {
@@ -321,7 +346,6 @@ export function createPortalRunExecutor(opts = {}) {
       ? (msg.error ?? { code: 'run_failed', message: 'run failed', retryable: false })
       : (msg.error ?? null);
     entry.finalizing = true;
-    await cancelPendingToolCalls(runId, entry, 'run reached its terminal state before the caller answered');
     await finalizeTerminal(runId, {
       sessionId: entry.sessionId, userId: entry.userId, state,
       termination: msg.termination ?? { reason: 'end_turn' },
@@ -337,7 +361,6 @@ export function createPortalRunExecutor(opts = {}) {
     clearWallTimer(entry);
     // 崩溃：未收到 terminal 就退出 ⇒ failed(worker_crashed)。
     entry.finalizing = true;
-    await cancelPendingToolCalls(runId, entry, 'portal executor lost the worker before the caller answered');
     await finalizeTerminal(runId, {
       sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
       termination: { reason: 'worker_crashed' },
@@ -377,7 +400,6 @@ export function createPortalRunExecutor(opts = {}) {
     if (!entry || entry.finalizing || entry.finalized) return;
     entry.abortSent = true;
     entry.finalizing = true;
-    await cancelPendingToolCalls(runId, entry, 'run exceeded its wall timeout before the caller answered');
     try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
     await finalizeTerminal(runId, {
       sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
@@ -584,7 +606,6 @@ export function createPortalRunExecutor(opts = {}) {
     for (const id of [...live.keys()]) {
       const entry = live.get(id);
       clearWallTimer(entry);
-      await cancelPendingToolCalls(id, entry, 'portal is shutting down with an in-flight tool call');
       await finalizeTerminal(id, {
         sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
         termination: { reason: 'portal_restarted' }, usage: null, rounds: 0,
@@ -635,6 +656,18 @@ export async function recoverPortalRuns(pool, { log = console } = {}) {
       await client.query('BEGIN');
       const cur = await client.query(`SELECT status FROM runs WHERE id = $1 FOR UPDATE`, [row.id]);
       if (!cur.rows[0] || isTerminalStatus(cur.rows[0].status)) { await client.query('COMMIT'); continue; }
+      // §6.6（#1362 3b）：崩溃恢复也要收敛遗留的 pending 中继——那一行若留在 pending，caller 永远
+      // 能回带、SSE 每次重连都会补发一条死调用。已持 runs 锁 ⇒ 锁序仍是 runs → chat_sessions；在
+      // converge 之前做 ⇒ 取消事件排在 run_end 之前。启动期没人连着 SSE ⇒ 只落账不推。
+      const cancelledCalls = await markPendingCallsCancelledTx(client, {
+        sessionId: row.session_id,
+        runId: row.id,
+        actorId: row.user_id,
+        detail: 'portal restarted while a caller tool call was in flight',
+      });
+      for (const call of cancelledCalls) {
+        await insertToolResultLedgerTx(client, { sessionId: row.session_id, runId: row.id, callId: call.call_id, status: 'cancelled', ok: false, audit: false });
+      }
       await convergeTerminalState(client, {
         runId: row.id, sessionId: row.session_id, userId: row.user_id, state: 'failed',
         storedTermination: { reason: 'portal_restarted' }, usage: null, rounds: 0,
