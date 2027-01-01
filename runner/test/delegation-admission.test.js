@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  createStationDelegation, DISPATCH_ACK_TIMEOUT_MS, UNCERTAIN_DISPATCH_CODES,
+  createStationDelegation, DISPATCH_ACK_TIMEOUT_MS, UNCERTAIN_DISPATCH_CODES, UNKNOWN_LEASE_MAX_AGE_MS,
 } from '../lib/delegation.js';
 import { readRecord, list, acquire, sweep } from 'erix-agent/tools';
 import { buildDelegateContext } from '../worker.js';
@@ -217,4 +217,101 @@ test('#1369-M2.4 sweep：别的父的活子（isRunAlive=undefined）保留、�
   const sweptIds = swept.swept.map((s) => s.runId);
   assert.ok(sweptIds.includes('sub-dead'), '已知死的租约被回收');
   assert.ok(!sweptIds.includes('sub-foreign'), '别的父的活租约**不被**本地容量 sweep 误回收（三态核心修复）');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1373：未知租约的**超龄兑底** —— 旧残留/崩溃/权限 bug 留下的未知租约不得永久占满配额。
+// 阈值 UNKNOWN_LEASE_MAX_AGE_MS = 300_000（子最大 deadline 240s + 60s 余量）：超龄的未知租约判死，
+// 未超龄继续保守保留（M2.4 口径不变）；detachedLive 的活子即使租约超龄也不得被回收。
+// ---------------------------------------------------------------------------
+test('#1373 导出常量 UNKNOWN_LEASE_MAX_AGE_MS === 300_000（子最大 deadline 240s + 60s 余量）', () => {
+  assert.equal(UNKNOWN_LEASE_MAX_AGE_MS, 300_000);
+});
+
+test('#1373 未知租约超龄（age = 阈值+1ms）⇒ isRunAlive=false、sweep 确实回收该槽', () => {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stale-lease-'));
+  const leaseDir = path.join(delegationDir, 'leases');
+  const now = 2_000_000;
+  // 盘上已有两份租约（模拟旧 worker 留下的残留）：一份超龄（age = 阈值 + 1ms），一份未超龄。
+  assert.equal(acquire(leaseDir, { runId: 'sub-stale-orphan', pid: 999_999, now: now - UNKNOWN_LEASE_MAX_AGE_MS - 1, maxConcurrent: 2 }).ok, true);
+  assert.equal(acquire(leaseDir, { runId: 'sub-fresh-other-parent', pid: 999_998, now: now - (UNKNOWN_LEASE_MAX_AGE_MS - 1), maxConcurrent: 2 }).ok, true);
+  const del = createStationDelegation({
+    parentRunId: PARENT, delegationDir, submitRunRequest: async () => { throw new Error('不该被派子'); },
+    clock: () => now,
+  });
+  // 超龄未知租约 ⇒ 判死（旧行为：永远 undefined ⇒ 永久占额，真机必须手工删 lease）。
+  assert.equal(del.isRunAlive({ runId: 'sub-stale-orphan' }), false, '未知且 age > 300_000 ⇒ false（可回收）');
+  const swept = sweep(leaseDir, { now, maxConcurrent: 2, isRunAlive: del.isRunAlive });
+  const sweptIds = swept.swept.map((s) => s.runId);
+  assert.ok(sweptIds.includes('sub-stale-orphan'), '超龄未知租约被 sweep 回收');
+  assert.ok(!sweptIds.includes('sub-fresh-other-parent'), '未超龄的未知租约不被回收');
+  assert.equal(fs.existsSync(path.join(leaseDir, 'slot-0.lock')), false, '被收槽位已从盘上删除');
+  assert.ok(fs.existsSync(path.join(leaseDir, 'slot-1.lock')), '未超龄槽位仍在盘上');
+});
+
+test('#1373 未知租约恰好等于阈值（age = 阈值）⇒ 严格大于才回收，等号仍 undefined', () => {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-lease-'));
+  const leaseDir = path.join(delegationDir, 'leases');
+  const now = 2_500_000;
+  assert.equal(acquire(leaseDir, { runId: 'sub-edge-lease', pid: 999_996, now: now - UNKNOWN_LEASE_MAX_AGE_MS, maxConcurrent: 2 }).ok, true);
+  const del = createStationDelegation({
+    parentRunId: PARENT, delegationDir, submitRunRequest: async () => { throw new Error('不该被派子'); },
+    clock: () => now,
+  });
+  assert.equal(del.isRunAlive({ runId: 'sub-edge-lease' }), undefined, 'age === 300_000 不满足 > ⇒ undefined');
+  const swept = sweep(leaseDir, { now, maxConcurrent: 2, isRunAlive: del.isRunAlive });
+  assert.deepEqual(swept.swept.map((s) => s.runId), [], '等号不回收');
+});
+
+test('#1373 未知租约未超龄（age = 阈值-1ms）⇒ isRunAlive=undefined、sweep 不回收', () => {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fresh-lease-'));
+  const leaseDir = path.join(delegationDir, 'leases');
+  const now = 3_000_000;
+  assert.equal(acquire(leaseDir, { runId: 'sub-young-other-parent', pid: 999_997, now: now - (UNKNOWN_LEASE_MAX_AGE_MS - 1), maxConcurrent: 2 }).ok, true);
+  const del = createStationDelegation({
+    parentRunId: PARENT, delegationDir, submitRunRequest: async () => { throw new Error('不该被派子'); },
+    clock: () => now,
+  });
+  assert.equal(del.isRunAlive({ runId: 'sub-young-other-parent' }), undefined, '未知且 age < 300_000 ⇒ undefined（保守保留，M2.4 口径不变）');
+  const swept = sweep(leaseDir, { now, maxConcurrent: 2, isRunAlive: del.isRunAlive });
+  assert.deepEqual(swept.swept.map((s) => s.runId), [], '未超龄未知租约不被回收');
+  assert.ok(fs.existsSync(path.join(leaseDir, 'slot-0.lock')), '槽位仍在盘上');
+});
+
+test('#1373 已知活（detachedLive）即使租约超龄 ⇒ isRunAlive=true、sweep 不回收（活就是活）', async () => {
+  // 真链路形状：后台派发成功 ⇒ 子进 detachedLive；派发后把时钟拨过阈值，使盘上租约确实超龄。
+  let clockNow = 4_000_000;
+  const { del, leaseDir } = mk({ clock: () => clockNow });
+  const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
+  const out = await del.execute({ action: 'run', task: '活着但租约超龄的后台子', cwd: os.tmpdir() }, ctx);
+  assert.equal(out.ok, true, '派发成功（精确 detached ack）');
+  assert.ok(list(leaseDir, { maxConcurrent: 2 }).leases.some((l) => l.runId === out.runId), '盘上确有该子的租约');
+  clockNow += UNKNOWN_LEASE_MAX_AGE_MS + 1_000; // 断言时租约年龄已超过阈值
+  assert.equal(del.isRunAlive({ runId: out.runId }), true, 'detachedLive 优先于盘上年龄 ⇒ 活就是活');
+  const swept = sweep(leaseDir, { now: clockNow, maxConcurrent: 2, isRunAlive: del.isRunAlive });
+  assert.ok(!swept.swept.map((s) => s.runId).includes(out.runId), '活子的超龄租约**不得**被 sweep 回收');
+  assert.ok(fs.existsSync(path.join(leaseDir, 'slot-0.lock')), '它的槽位仍在盘上');
+});
+
+test('#1373 盘上无该 runId 的槽位 / 槽位 JSON 损坏 / `.tmp-*` 残留 ⇒ 一律保守 undefined（不抛）', () => {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'corrupt-lease-'));
+  const leaseDir = path.join(delegationDir, 'leases');
+  fs.mkdirSync(leaseDir, { recursive: true });
+  // 损坏的槽位内容（runId 匹配但 JSON 解析不了）与 `.tmp-*` 残留（名字带匹配 runId 的完整 JSON）。
+  fs.writeFileSync(path.join(leaseDir, 'slot-0.lock'), '{not-json');
+  fs.writeFileSync(path.join(leaseDir, 'slot-1.lock.tmp-4242-1-abc'), JSON.stringify({ runId: 'sub-in-temp', acquiredAt: 0, slot: 1 }));
+  const del = createStationDelegation({
+    parentRunId: PARENT, delegationDir, submitRunRequest: async () => { throw new Error('不该被派子'); },
+    clock: () => 10_000_000,
+  });
+  assert.equal(del.isRunAlive({ runId: 'sub-no-such-slot' }), undefined, '目录里没有该 runId 的槽位 ⇒ undefined');
+  assert.equal(del.isRunAlive({ runId: 'sub-unknown-anyway' }), undefined, '槽位 JSON 损坏 ⇒ 保守 undefined（不抛）');
+  assert.equal(del.isRunAlive({ runId: 'sub-in-temp' }), undefined, '`.tmp-*` 残留不是槽位 ⇒ 忽略（即使 runId 匹配且超龄）');
+  // 目录根本不存在（新 FDE 首次派子前）也不得抛。
+  const missingDir = path.join(delegationDir, 'never-created', 'leases');
+  const del2 = createStationDelegation({
+    parentRunId: PARENT, delegationDir: path.join(delegationDir, 'never-created'), submitRunRequest: async () => ({ state: 'running', background: true, detached: true, childRunId: 'x' }),
+    clock: () => 10_000_000,
+  });
+  assert.equal(del2.isRunAlive({ runId: 'sub-anything' }), undefined, `租约目录不存在（${missingDir}）⇒ undefined（不抛）`);
 });

@@ -270,7 +270,7 @@ M1 让子成为真会话。这一改动把三句原本只关于「一行没人�
 
 - **detached ack（立即回，不等终态）**：后台子 fork 成功后 agentd **立刻**回一条 `subagent_run_response`（`ok:true`，`result` 带 `state:"running"`/`background:true`/`detached:true`），父 worker 的这条 IPC 请求随即 resolve、可提前退出。ack **不**置 `childResultSent`（那是终态去重旗）——子的终态之后仍要能落。
 - **跨进程终态上报**：子跑完后，由**看得见父 `delegationDir` 的那个进程**（agentd）调 `recordChildTerminal({ rosterDir, leaseDir, maxConcurrent, runId, outcome })` 写父名册终态并归还租约槽（roster 分片 `<parentRunId>`、leases 与 worker 侧同布局）。`maxConcurrent` 由 `subagent_run_request` 从父侧带下来（`release` 只扫 `[0,maxConcurrent)` 的槽，必须与 `acquire` 同值，否则漏还）。`outcome` 忠实镜像父侧 `runChild` 会给库的那份：真被停（用户/级联）的子走 `{ok:true, termination:'aborted'}`；timeout 与真失败走 `{ok:false, error}` ⇒ 名册 `failed`（引擎 reason 枚举无 `timeout`，`aborted` 只留给用户/级联停止）；记录不在 ⇒ `not_found`，不凭空造记。幂等：多路径（`onWorkerFinished` / deadline / 崩溃退出）并发收敛也只写一次、只还一次槽。
-- **isRunAlive（同步谓词）**：库在 reconcile/capacity 里**同步**调用它（不 `await`），而 worker↔agentd 只有异步 IPC ⇒ worker 侧用**本进程已派发且未见终态的后台子集合**自答（`runChild` 派发时同步入集、**明确拒绝**时出集并标已知死）。**issue #1369 改三态**：本进程派发生过⇒`true`、确知死（明确拒绝已清理 / 已报终态）⇒`false`、**其余一律 `undefined`**（如别的父的活子）——上游 `capacity.js` 只把 `=== false` 当 `run-dead`，故未知不回收（旧布尔对别的父的活子答 `false` 会误回收其活租约）。**不探任何 pid**，尤其不探已退出的父进程。
+- **isRunAlive（同步谓词）**：库在 reconcile/capacity 里**同步**调用它（不 `await`），而 worker↔agentd 只有异步 IPC ⇒ worker 侧用**本进程已派发且未见终态的后台子集合**自答（`runChild` 派发时同步入集、**明确拒绝**时出集并标已知死）。**issue #1369 改三态**：本进程派发生过⇒`true`（即使租约超龄）、确知死（明确拒绝已清理 / 已报终态）⇒`false`、其余（如别的父的活子）仅当盘上租约 `acquiredAt` 超过 `UNKNOWN_LEASE_MAX_AGE_MS = 300_000` ms（#1373；子最大 deadline 240s + 60s 余量）时⇒`false`（可回收），否则⇒`undefined`（fail-safe 保留）——上游 `capacity.js` 只把 `=== false` 当 `run-dead`，故未超龄未知不回收（旧布尔对别的父的活子答 `false` 会误回收其活租约）。**不探任何 pid**，尤其不探已退出的父进程。
 - **cancelChild（跨进程取消）**：脱离式后台子不在父的 `owned` 表里，`cancel` 经新增的 `subagent_cancel_request`/`subagent_cancel_response` IPC 转交 agentd；agentd 在 `state.runs` 找到在跑的子就 `abortRun(child,'child_cancel')` 后回 `{ok:true,aborted:true}`，找不到回 `{ok:false,reason:'not_found'}`（父侧 `cancelChild` 抛错 ⇒ 库归一成 `cancel_failed`，不谎称取消成功）。
 - **不被父退出级联杀**：`cascadeAbortForegroundChildren` **跳过** `detachedBackground` 的子——父自然退出或被 stop 都不动它；取消只能由父显式发起。#261227-08（见 §15）之后模型面只产生 detached 子，这条级联已成了「本站不再造那个形状」的兵；而**用户主动停止**走的是另一条路（`stop_run_ids`，见 §15）去停 detached 子，不经这里。
 
@@ -288,7 +288,7 @@ M2 的后台完成**唤醒**由 portal outbox 负责（#1303 T10）；T9 只保�
 | 行为 | 测试 |
 | --- | --- |
 | `background:true` ⇒ 立刻返回 detached ack、`submitRunRequest` 带 `background`、名册停在 `running` | `runner/test/delegation.test.js` `T9-DETACHED` |
-| `isRunAlive` 三态（#1369）：未知（如别的父的活子）`undefined`（fail-safe 保留，不被本地容量 sweep 回收）、后台派发后 true、**明确拒绝**后 false；**不确定** IPC（`ipc_closed`）保持 true | `runner/test/delegation.test.js` `T9-ISALIVE`、`runner/test/delegation-admission.test.js`（sweep） |
+| `isRunAlive` 三态（#1369）+ 超龄未知兜底（#1373）：后台派发后 true（即使超龄）、**明确拒绝**后 false、未超龄未知（如别的父的活子）`undefined`（fail-safe 保留，不被本地容量 sweep 回收）、未知且盘上租约 `acquiredAt` 超过 `UNKNOWN_LEASE_MAX_AGE_MS = 300_000` ms 时 false（可回收）；**不确定** IPC（`ipc_closed`）保持 true | `runner/test/delegation.test.js` `T9-ISALIVE`、`runner/test/delegation-admission.test.js`（`#1369-M2.4` sweep、`#1373` 用例） |
 | 非 owned 的 `cancel` 转交 `cancelChild`；成功展开、拒绝 ⇒ `cancel_failed`、未接线 ⇒ `not_owned` | `runner/test/delegation.test.js` `T9-CANCEL` |
 | detached ack 立即回且**不**置 `childResultSent` | `runner/test/agentd-subagent-lifecycle.test.js` `T9-ACK` |
 | `replyToParent`(detached) ⇒ `recordChildTerminal` 写名册终态 + 还槽、不再发 IPC；`aborted` 不谎报 `failed`；无记录 ⇒ `not_found` | 同上 `T9-RECORD-OK` / `T9-RECORD-ABORT` / `T9-RECORD-NOTFOUND` |
