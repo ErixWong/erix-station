@@ -108,7 +108,7 @@
 | 对话 | `POST /api/sessions/:id/messages` | 发消息（创建 run） |
 | 对话 | `GET /api/sessions/:id/events` | **SSE 事件流**（§5） |
 | 对话 | `GET /api/sessions/:id/folded/:round` | 折叠段「查看原文」（§4.4b，#189；**#375 改口径**：有 `foldedRoundRange` 就从账本重建） |
-| 子 run | `GET /api/sessions/:id/delegates?runId=` | **子 run 名册**（§4.4c，delegation P2：读 FDE 家目录的名册文件，零 DDL） |
+| 子 run | `GET /api/sessions/:id/delegates?runId=` | **子 run 名册**（§4.4c，delegation P2：**#270101-01 起改读 DB**——`chat_sessions`×`runs` 按 `parent_session_id`、账本读 `transcript_rounds`） |
 | 子 run | `GET /api/sessions/:id/delegates/:childRunId?runId=&tail=` | **子 run 账本投影**（§4.4c，与主对话同形的只读消息流） |
 | 对话 | `GET /api/sessions/:id/events/history` | run_events 展示类事件历史（§4.4a，刷新后重建卡片/面板；另含两类**响应期合成项** `partial_output` §4.4a-1 / `run_termination` §4.4a-2） |
 | 对话 | `POST /api/sessions/:id/stop` | 停止当前 run |
@@ -2255,7 +2255,7 @@ WHERE 仍是 `round BETWEEN from AND to`，范围外的结果行不会被搬进�
 
 子 run 在界面上**不是会话**（`docs/design/runner-integration.md` §18.1：`runs.session_id NOT NULL` + `runs_one_active_per_session` 两条 DDL 挡死了「子 = 真 run」），所以上下文靠这两个只读端点从**文件**里读。零 DDL、零新事件类型、零新错误码、零审计（与 `GET /api/sessions/:id` 同口径）。
 
-数据源是 FDE 家目录里引擎自己写的两份文件（`<userSpaceRoot>/<fde>/home/delegation/`，容器内同一棵树挂在 `/home/erix/delegation/`）：名册 `roster/<parentRunId>/<childRunId>.json`（每父 run 一个目录）、账本 `transcripts/<childRunId>.jsonl`。⚠ **「每 run 一个账本文件」从 erix-agent 0.32.0 起不再是事实**（#499）：子账本用的就是引擎入口导出的 `createFileTranscriptStore`（`runner/lib/delegation.js:229`），而该 store 从 0.32.0（上游 #769）起**每 run 写两个文件**——`<runId>.jsonl`（轮记录，本站读的就是这一份）+ `<runId>.recovery.jsonl`（**恢复行通道**，`src/store/file.js:75` 的 `recoveryRowsPath()`，工具执行 / 部分正文落盘时由引擎 `appendRecoveryRow` 写，fresh start 时 `clearRecoveryRows` 直接删文件）。本站口径不变：**只读 `.jsonl` 那一份**（`portal/src/delegation.js` 的路径构造只拼 `<childRunId>.jsonl`，§4.4c 的 `hasTranscript` / 8 MiB 上限 / 坏行跳过全部只管它），恢复行文件**不认识也不读**（本站 #301 不开 `partialPersistence` ⇒ 今天子 run 写不写它都不影响界面）；但列目录 / 算磁盘空 / 写清理脚本的人要知道它存在，**一个子 run 不再只对应一个文件**。**路径只能由两个 id 拼**：`runId` 必须是 uuid、`childRunId` 必须是 `sub-<uuid>`，两个正则锁死后 `path.resolve` + 前缀断言；调用方传不了任何路径片段（`portal/src/delegation.js`，不复用 `dirs.js#resolveJailedFile`——它的 jail 根是 `projects/<name>`，与本单不是同一棵树）。
+数据源是 FDE 家目录里引擎自己写的两份文件（`<userSpaceRoot>/<fde>/home/delegation/`，容器内同一棵树挂在 `/home/erix/delegation/`）：名册 `roster/<parentRunId>/<childRunId>.json`（每父 run 一个目录）、账本 `transcripts/<childRunId>.jsonl`。⚠ **「每 run 一个账本文件」从 erix-agent 0.32.0 起不再是事实**（#499）：子账本用的就是引擎入口导出的 `createFileTranscriptStore`（`runner/lib/delegation.js:229`），而该 store 从 0.32.0（上游 #769）起**每 run 写两个文件**——`<runId>.jsonl`（轮记录，本站读的就是这一份）+ `<runId>.recovery.jsonl`（**恢复行通道**，`src/store/file.js:75` 的 `recoveryRowsPath()`，工具执行 / 部分正文落盘时由引擎 `appendRecoveryRow` 写，fresh start 时 `clearRecoveryRows` 直接删文件）。本站口径不变：**只读 `.jsonl` 那一份**（`portal/src/delegation.js` 的路径构造只拼 `<childRunId>.jsonl`，§4.4c 的 `hasTranscript` / 8 MiB 上限 / 坏行跳过全部只管它），恢复行文件**不认识也不读**（本站 #301 不开 `partialPersistence` ⇒ 今天子 run 写不写它都不影响界面）；但列目录 / 算磁盘空 / 写清理脚本的人要知道它存在，**一个子 run 不再只对应一个文件**。**路径只能由两个 id 拼**：`runId` 必须是 uuid、`childRunId` 必须是 `sub-<uuid>`，两个正则锁死后 `path.resolve` + 前缀断言；调用方传不了任何路径片段（`portal/src/delegation.js`，不复用 `dirs.js#resolveJailedFile`——它的 jail 根是 `projects/<name>`，与本单不是同一棵树）。**#270101-01 更新：这两个 GET 已改读 DB。**子身份 + `state` 来自 `chat_sessions`（`kind='subagent'`、`parent_session_id = 本会话`）× `runs`，账本/终稿来自 `transcript_rounds`（`transcript_key = 子会话 uuid`，按 `round, append_seq`）；作用域按**父会话**而非父 run ⇒ 同会话后一个 run 能看见本会话跨 run 派的所有子（与 #1304 T11a 同口径）。`state`/`resultTruncated`/`termination` 映射走与工具控制面同一片叶子模块 `portal/src/subagent-roster.js`（`stateFromDb`/`rosterRecordFromDb`）。上述家目录文件与 `withLedgerMirror` 镜像写侧**保留但不再被读**（待后续另单撤除）；旧子（无 `chat_sessions` 子行）现直接 `not_found`（同 T11a 的混版缺口）。
 
 鉴权同 `GET /api/sessions/:id`（`fetchSession` 同一个 404，不泄露存在性），再叠两层：**`runId` 必须属于该会话**（查 `runs` 表）、**`childRunId` 必须出现在该 parent 的名册里**（形状合法不等于存在）。`runId` 是**必填** query 参数（名册按父 run 分片，没有父身份就不知道该读哪个目录）。
 
@@ -2267,8 +2267,8 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
   → { "childRunId": "sub-…", "sessionId": "<uuid> | null", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
 ```
 
-**页码式分页（#1213，§1.3）**：名册在服务端分页（`page` 从 1 起、`page_size` 缺省 10 上限 100，非法值回落）；`total` = 有效名册条目数，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界 `page` 回空 `items` + 真实 `pagination` 元数据。`runId` / `activity` 不变，与分页参数叠用。`activity` 的账本**只为本页那几条读**，越界页一条不读；`skipped` 仍数整个名册目录里的坏件（不是每页的数）。`live_count` 是**全名册**聚合：处于活态（`queued` / `running`）**且父 run 非终态**的子 run 数；父 run 已终态而名册仍写着活态就是 `stale` 情形，那时 `live_count` 为 `0`（与徒标数字、停轮询判据同一条尺）；越界页也照样返回它。
-**`sessionId`（issue #1288）**：迁移 `0070` 之后出生的子在 `chat_sessions` 有一行，两个响应都会给出它——这就是从名册条目跳到子会话自己的对话视图（`GET /api/sessions/:id`）的那一跳。旧子报 `null`，名册照旧列它：本端点仍是引擎账本文件的唯一读者。映射按**整页一次**查询解析（`chat_sessions.parent_run_id`），绝不按条查；账本端点在回会话 id 前会再验一次 `parent_run_id`——只剥 `sub-` 前缀会把别人家的子报成这个父的。
+**页码式分页（#1213，§1.3）**：名册在服务端分页（`page` 从 1 起、`page_size` 缺省 10 上限 100，非法值回落）；`total` = 有效名册条目数，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界 `page` 回空 `items` + 真实 `pagination` 元数据。`runId` / `activity` 不变，与分页参数叠用。`activity` 的账本**只为本页那几条读**，越界页一条不读；`skipped` 仍数整个名册目录里的坏件（不是每页的数）。`live_count` 是**全名册**聚合：处于活态（`queued` / `running`）**且父 run 非终态**的子 run 数；父 run 已终态而名册仍写着活态就是 `stale` 情形，那时 `live_count` 为 `0`（与徒标数字、停轮询判据同一条尺）；越界页也照样返回它。**#270101-01 更新（`live_count`/`stale_count` 新口径）**：`live_count` 是**全名册**处于活态（`queued`/`running`）的子数，**不再按父 run 是否终态归零**（后台子本就活得比父 run 长，父终态是常态）；`stale_count` 恒为 `0`（键保留供旧前端解析）——DB 里子的终态由门户回收器 / agentd 心跳收敛（#1304 T11a、#1327），不再有名册文件“永久卡在 running”的孤儿可数；`skipped` 恒为 `0`（DB 行不会是多坏的件）；`hasTranscript` 改用本页子会话的一次 `= ANY(…)` 存在性聚合，不读账本正文。
+**`sessionId`（issue #1288）**：迁移 `0070` 之后出生的子在 `chat_sessions` 有一行，两个响应都会给出它——这就是从名册条目跳到子会话自己的对话视图（`GET /api/sessions/:id`）的那一跳。旧子报 `null`，名册照旧列它：本端点仍是引擎账本文件的唯一读者。映射按**整页一次**查询解析（`chat_sessions.parent_run_id`），绝不按条查；账本端点在回会话 id 前会再验一次 `parent_run_id`——只剥 `sub-` 前缀会把别人家的子报成这个父的。**#270101-01 更新**：既然每个子都有 `chat_sessions` 行，`sessionId` 恒为子会话 uuid、**不再为 `null`**（无子会话行的旧子现 `not_found`，同 §16）；账本端点剥 `sub-` 后改验 `parent_session_id`。
 
 
 **`items[]`（`DelegateItem`）是逐字段白名单**，不是名册记录原样下发（里面还有 `resultText` 整段子 run 终稿、`pid`、`statusPath`、`verification`、`taskDigest`、`budgetSource`，下发它们等于把 UI 没要的东西变成契约）：
@@ -2282,15 +2282,15 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | `termination` | string \| null | **引擎 reason 字符串**（见下方红线）；对象形态一律 `null` |
 | `errorMessage` | string \| null | 子 run 抛错时的错误文本（引擎侧截到 1000 字符） |
 | `resultTruncated` | boolean | `resultText` 被截断过（不下发正文本身，只要它） |
-| `hasTranscript` | boolean | 账本在不在——**只用 `existsSync` 填**，不为此读文件内容 |
+| `hasTranscript` | boolean | 子有没有 `transcript_rounds` 行——**用本页子会话的一次 `= ANY(…)` 存在性聚合填**，不为此读正文（#270101-01，替掉旧的 `existsSync`） |
 
-`skipped` = 被跳过的坏名册件数（JSON 解析失败 / 非对象 / `runId` 与文件名不符 / `state` 非字符串）。**一个坏文件不打成 500**：名册是普通 JSON 文件，而抽屉每 2s 轮询一次。名册目录不存在 ⇒ `{ "items": [], "skipped": 0, "live_count": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }`（**不是 404**：「还没派过子 run」与「刚点下 delegate、文件还没落」都是正常态）。原子写的临时件 `<id>.json.tmp-<pid>-<n>` 不算候选，也不计进 `skipped`。
+`skipped` = 被跳过的坏名册件数（JSON 解析失败 / 非对象 / `runId` 与文件名不符 / `state` 非字符串）。**一个坏文件不打成 500**：名册是普通 JSON 文件，而抽屉每 2s 轮询一次。名册目录不存在 ⇒ `{ "items": [], "skipped": 0, "live_count": 0, "pagination": { "page": 1, "page_size": 10, "total": 0, "total_pages": 0 } }`（**不是 404**：「还没派过子 run」与「刚点下 delegate、文件还没落」都是正常态）。原子写的临时件 `<id>.json.tmp-<pid>-<n>` 不算候选，也不计进 `skipped`。**#270101-01 更新**：改读 DB 后 `skipped` 恒为 `0`（DB 行不会是坏件），也不再有“一个坏文件打成 500”这回事（已无文件）；空会话回 `{ items: [], skipped: 0, live_count: 0, stale_count: 0, pagination: … }`。
 
 **`activity=1`（#593，可选）**：给每条 item 追加一个 `activity` 对象，回答「这个子 run **现在**在干啥」。**不带（或带 `0` / `true` / 其它任何值）时响应与上表逐字段相同**——`activity` 键根本不出现，也不读任何账本（判据：形状不变）。
 
 | 字段 | 类型 | 口径 |
 |---|---|---|
-| `at` | number \| null | 账本文件 `mtimeMs`（**写盘证据**，不是消息自己的 `ts`）。非活态子 / 账本还没落 ⇒ **不写这个键** |
+| `at` | number \| null | 子最近一条 `transcript_rounds` 行的 `created_at`（ms，**最后一次写盘证据**，不是消息自己的 `ts`）。非活态子 / 无账本行 ⇒ **不写这个键** |
 | `turns` | number \| null | 投影后的逻辑消息数；账本超上限或没落盘 ⇒ `null` |
 | `kind` | `'tool' \| 'text' \| 'tool_result' \| 'none'` | 最近一个可定性的动作：投影后**从后往前**扫，第一条能定性为动作的消息 |
 | `tool` / `args` | string | 仅 `kind='tool'`：工具名 / 参数摘要（各 ≤120 **码点**，超长末位 `…`） |
@@ -2300,7 +2300,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 成本与降级（每条都有判据）：
 
 - **只对活态子读账本**（`queued` / `running`）：终态子的终稿在名册 `resultText` 里，抽屉已能看全文 ⇒ 零文件动作。
-- **缓存键 = `(账本绝对路径, size, mtimeMs)`**：`stat` 没变就复用上次摘要，**零 `readFile`**。子 run 是逐消息追加（0.23「一条消息一落盘」）⇒ 2s 一轮里绝大多数命中缓存，稳态成本 ≈ N 次 `stat`。进程内 LRU（256 条 / TTL 5 min），丢失只意味着多读一次盘。
+- **缓存键 = `(子会话 uuid, 账本行数)`**（#270101-01 替掉旧的 `(绝对路径, size, mtimeMs)` `stat` 缓存）：活子先跑一条 `COUNT + octet_length + MAX(created_at)` 探针；行数没变就复用上次摘要，**零全量行读**。子 run 逐消息追加 ⇒ 2s 一轮里绝大多数命中缓存，稳态成本 ≈ 每个活子一条廉价探针。进程内 LRU（256 条 / TTL 5 min），丢失只意味着多读一次行。
 - 账本 **> 8 MiB ⇒ 不读、不 413**：`{kind:'none', turns:null}`（与账本端点故意的差异：面板不是正文读取面，降级优于报错）。
 - **一条 SQL**：`activity=1` 走 `chat_sessions` × `users` × `runs` 一条 join（顺带取父 run 的 `status` 算 `stale`），不叠加 `resolveScope` 的三条查询。错误顺序仍是 **会话 404 → `runId` 形状 400 → `fde_name` 400 → 父 run 404**（越权的人不该从错误码读出「这个 session 存在」）。
 

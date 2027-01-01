@@ -176,8 +176,16 @@ async function startMarketServer() {
 
 // ── 委派：补三条查询（会话属主 / fde_name / 父 run 归属），登录会话仍交 FakePool ─────────────
 class DelegationPool extends FakePool {
-  constructor() {
+  constructor({ withTranscript = false } = {}) {
     super({ users: [ADMIN, UFDE] });
+    this.withTranscript = withTranscript;
+    this.childSessionId = CHILD.slice('sub-'.length); // DB 读侧：子会话 uuid = 剥掉 `sub-`
+    this.childRow = {
+      child_session_id: this.childSessionId, parent_run_id: PARENT_RUN, cwd: '/w', run_id: 'rc', model: 'm',
+      termination: { reason: 'end_turn' }, status: 'finished', error: null,
+      queued_at: new Date(1000), started_at: new Date(1100), ended_at: new Date(2000),
+      parent_session_id: SESSION_A,
+    };
     for (const [id, token] of [['ls-admin', ADMIN_TOKEN], ['ls-ufde', UFDE_TOKEN]]) {
       const uid = id === 'ls-admin' ? ADMIN.id : UFDE.id;
       this.sessions.push({
@@ -204,6 +212,24 @@ class DelegationPool extends FakePool {
       const run = params[1] == null ? null : this.runs.find((r) => r.id === params[1] && r.session_id === sess.id);
       return { rows: [{ id: sess.id, user_id: sess.user_id, status: sess.status, fde_name: u ? u.fde_name : null, run_id: run ? run.id : null, run_status: run ? run.status : null }] };
     }
+    // ── DB 读侧子联表 + 账本（必须抢在 fetchSession 之前：子 SELECT 也含 `FROM chat_sessions s`）。
+    if (s.includes('AS child_session_id') && s.includes('parent_session_id = $1')) {
+      return { rows: params[0] === SESSION_A ? [this.childRow] : [] };
+    }
+    if (s.includes('AS child_session_id') && s.includes('parent_session_id = $2')) {
+      const [cid, sid] = params;
+      return { rows: cid === this.childSessionId && sid === SESSION_A ? [this.childRow] : [] };
+    }
+    if (s.includes('transcript_key = ANY')) {
+      return { rows: this.withTranscript ? [{ transcript_key: this.childSessionId }] : [] };
+    }
+    if (s.includes('octet_length')) {
+      const bytes = this.withTranscript ? delegation.DELEGATE_TRANSCRIPT_MAX_BYTES + 1 : 0;
+      return { rows: [{ rows: this.withTranscript ? 1 : 0, bytes: String(bytes), max_at: this.withTranscript ? new Date(2000) : null }] };
+    }
+    if (s.includes('round, record, append_seq')) {
+      return { rows: this.withTranscript ? [{ round: 1, record: { round: 1, kind: 'message', dedupKey: 'd1', roundKey: 'd1', messages: [] }, append_seq: 0, created_at: new Date(2000) }] : [] };
+    }
     if (s.includes('FROM chat_sessions s')) {
       const row = this.chatSessions.find((x) => x.id === params[0]);
       return { rows: row ? [{ ...row, project_id: null, cwd: '~/projects/p', title: '', title_source: 'auto', model: null, last_seq: 0 }] : [] };
@@ -221,16 +247,8 @@ class DelegationPool extends FakePool {
 
 async function startDelegationServer({ withTranscript } = {}) {
   const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'station-s2g-deleg-'));
-  if (withTranscript) {
-    // 名册 + 一份超 8 MiB 的账本，命中 `getDelegateTranscript` 的 413（在解析账本**之前**抛出）。
-    const roster = path.join(userspace, 'alice', 'home', 'delegation', 'roster', PARENT_RUN);
-    const transcripts = path.join(userspace, 'alice', 'home', 'delegation', 'transcripts');
-    fs.mkdirSync(roster, { recursive: true });
-    fs.mkdirSync(transcripts, { recursive: true });
-    fs.writeFileSync(path.join(roster, `${CHILD}.json`), JSON.stringify({ state: 'done' }));
-    fs.writeFileSync(path.join(transcripts, `${CHILD}.jsonl`), Buffer.alloc(delegation.DELEGATE_TRANSCRIPT_MAX_BYTES + 1));
-  }
-  return serve(new DelegationPool(), userspace);
+  // DB 读侧：名册/账本文件不再被读（`withLedgerMirror` 只写不读）；子身份与账本超与否由 DelegationPool 的 DB 路由决定。
+  return serve(new DelegationPool({ withTranscript }), userspace);
 }
 
 // ── 市场 8 类中的 4 类，各两腿 ─────────────────────────────────────────────────

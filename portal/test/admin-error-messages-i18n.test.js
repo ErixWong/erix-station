@@ -38,6 +38,8 @@ const SESSION_GONE = '90000000-0000-4000-8000-0000000000ff';
 const PARENT_RUN = '20000000-0000-4000-8000-00000000000a';
 const RUN_NOT_IN_SESSION = '20000000-0000-4000-8000-00000000000b';
 const CHILD = 'sub-30000000-0000-4000-8000-00000000000c';
+/** 名册里没有的子：`FdePool` 对它（非 CHILD 的子会话 uuid）SINGLE_CHILD 返回空行 → not_in_roster。 */
+const CHILD_NOT_ROSTERED = 'sub-90000000-0000-4000-8000-000000000009';
 /** `FdePool` 的父 run 行：`runId` 归属会话 `SESSION_A`。 */
 const PARENT_RUN_ROW = { id: PARENT_RUN, session_id: SESSION_A, status: 'running' };
 
@@ -125,6 +127,20 @@ class FdePool extends FakePool {
           run_id: run ? run.id : null, run_status: run ? run.status : null,
         }],
       };
+    }
+    // ── DB 读侧子联表 + 探针（抢在 fetchSession 前：子 SELECT 也含 `FROM chat_sessions s`）。
+    // 本文件不写文件；名册缺件用 CHILD_NOT_ROSTERED、账本缺件用 CHILD（SINGLE 命中、探针 0 行）。
+    if (s.includes('AS child_session_id') && s.includes('parent_session_id = $2')) {
+      const childSessionId = CHILD.slice('sub-'.length);
+      const [cid, sid] = params;
+      return { rows: cid === childSessionId && sid === SESSION_A
+        ? [{ child_session_id: childSessionId, parent_run_id: PARENT_RUN, cwd: '/w', run_id: 'rc', model: 'm', termination: { reason: 'end_turn' }, status: 'finished', error: null, queued_at: new Date(1000), started_at: new Date(1100), ended_at: new Date(2000), parent_session_id: SESSION_A }] : [] };
+    }
+    if (s.includes('AS child_session_id') && s.includes('parent_session_id = $1')) {
+      return { rows: [] };
+    }
+    if (s.includes('octet_length') || s.includes('transcript_key')) {
+      return { rows: [] }; // 账本不存在 → no_transcript
     }
     // 委派：属主校验（`delegation.js` 直接复用 `sessions.js#fetchSession`）。
     if (s.includes('FROM chat_sessions s')) {
@@ -227,7 +243,7 @@ test('#1031·委派·名册缺件（父 run 在、名册文件没有这个子 ru
   const s = await startServer({ runs: [PARENT_RUN_ROW] });
   try {
     const req = {
-      p: `/api/sessions/${SESSION_A}/delegates/${CHILD}?runId=${PARENT_RUN}`, cookie: s.adminCookie, ct: null,
+      p: `/api/sessions/${SESSION_A}/delegates/${CHILD_NOT_ROSTERED}?runId=${PARENT_RUN}`, cookie: s.adminCookie, ct: null,
     };
     const { en } = await twoLeg(s, req, {
       code: 'not_found', http: 404, enMsg: 'delegate not found', zhMsg: '子 run 不存在',

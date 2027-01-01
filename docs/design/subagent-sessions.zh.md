@@ -173,7 +173,7 @@ agentd 把某个 worker 名下每个活着的子 run 连同它自己的 `claim_t
   `no_transcript_path`——那等于因为存储搬了家，就把一个在用的能力（父问「子现在在干什么」）删掉，而本单不改上游；
 - `GET /api/sessions/:id/delegates/:childRunId` 读的也是这份文件，于是既有读侧**行为逐字不变**地继续可用，包括本单之前
   出生的子（它们的账本就是文件，没有任何东西会去改写它们）。
- - **上面这句只适用于 portal UI 的 `GET`**。自 #1304 T11a 起，delegate **工具自身**的 `list`/`status`/`result`/`tail`/`cancel` 读侧已从这份文件改走 DB（`POST /api/internal/subagent-control`，见 §16）；名册文件此后只服务 UI `GET` 与引擎自身簿记。
+ - **上面这句只适用于 portal UI 的 `GET`**。自 #1304 T11a 起，delegate **工具自身**的 `list`/`status`/`result`/`tail`/`cancel` 读侧已从这份文件改走 DB（`POST /api/internal/subagent-control`，见 §16）。**自 #270101-01 起，portal UI 的 `GET` 也已改读 DB**（`chat_sessions` `kind='subagent'` 按 `parent_session_id` × `runs`，账本读 `transcript_rounds`）；名册文件此后只服务**引擎自身簿记**，连 `withLedgerMirror` 写侧也只是待后续另单撤除的镜像。
 
 为什么不再指一条已经不存在的路径：这个字段不是装饰——引擎和 portal 都会真的去 open 它。指向一个永不到来的文件，报出来
 是「这个子什么都没产出」，而那对一个轮次就在 DB 里的子来说是谎。要么字节真在那儿，要么这个字段不存在；**悬空路径是唯一
@@ -209,7 +209,7 @@ agentd 把某个 worker 名下每个活着的子 run 连同它自己的 `claim_t
   游标式与页码式不可能漂开，`total` / `page_count` 数的也是同一个过滤集。
 - `GET /api/sessions/:id` 对子会话**不需要任何特判**就能用：它就是一行会话，消息来自 transcript 投影，事件来自
   `run_events`。这正是本单的全部意义——子从此可被那套已经存在的机器读到（消费它的 UI 是下一单）。
-- `GET /api/sessions/:id/delegates[/:childRunId]` **保留**（名册文件仍是名册的家，transcript 镜像也仍在写）。它们的响应
+- `GET /api/sessions/:id/delegates[/:childRunId]` **保留**（**#270101-01 更新：这两个 GET 已改读 DB**——子身份+`state` 来自 `chat_sessions`（`kind='subagent'`、`parent_session_id=本会话`）× `runs`，账本来自 `transcript_rounds`；`withLedgerMirror` 仍**写**镜像但端点不再**读**文件）。它们的响应
   新增 `sessionId`：子的会话 id，按 `parent_run_id` 从 `chat_sessions` 读（**每页一次查询**，不是每条一次）。`null` 的含义
   是「这个子出生在本单之前，它没有会话」——不是错误，也不是过滤条件：这些条目照旧出现。
 - `kind='subagent'` 的行也不进侧栏的「自动化」分组（`origin` 保持 `human`）：子的判别式是 `kind`，`origin` 继续只回答它
@@ -424,7 +424,7 @@ EXISTS` 一条活的 `api_tokens` 容器令牌——`kind='container'`、`revoke
 
 ## 16. delegate 控制面读 DB（issue #1304，T11a）
 
-§7/§9 立的「文件镜像」只管两件事：引擎自身簿记、portal UI 的 `GET /api/sessions/:id/delegates`。
+§7/§9 立的「文件镜像」自 #270101-01 起只管引擎自身簿记（portal UI 的 `GET /api/sessions/:id/delegates` 已改读 DB）；镜像写侧保留待后续另单撤除。
 **delegate 工具自己的读侧**（`list` / `status` / `result` / `tail` / `cancel`）此前也读那份名册文件，于是继承了一整套
 文件副作用的病：名册分片是父 run 作用域（跨 run 取不到上一 run 派的子）、租约靠 mtime 猜、`tail` 靠文件路径读盘。
 上游 `erix-agent@0.40.1` 的 `createDelegateTool` **没有可注入的名册读口**（`rosterDir` 文件读死在库里），
