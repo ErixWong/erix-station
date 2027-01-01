@@ -1602,3 +1602,73 @@ test('T9-PENDING-HARD-CAP-EVICT 待报终态表硬上限：满时淘汰最旧、
   assert.ok(!pending.has('old-1'), '最旧的 old-1 被淘汰');
   assert.ok(pending.has('mid-2') && pending.has('new-3'), '较新的 mid-2/new-3 保留');
 });
+
+// ---------------------------------------------------------------------------
+// issue #1369 M2.2 / M2.3：取消竞争不得 spawn + 预留与计数不双算
+// ---------------------------------------------------------------------------
+test('#1369-M2.2 PUT running 返回 cancelling ⇒ 不 spawn、摧 ctx、回父 aborted、不重复写终态（撤实现即红）', async () => {
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker; parent.workerPid = null; state.runs.set(PARENT_RUN, parent);
+  const http = controllableFetch((rec) => {
+    if (rec.method === 'PUT' && /\/state$/.test(rec.path) && rec.body?.state === 'running') {
+      // portal 对用户 stop 已置 cancelling 的行，这次 markRunning 回 200 + {state:'cancelling'}（不抛）。
+      return Promise.resolve({ status: 200, text: async () => JSON.stringify({ state: 'cancelling', idempotent: true }) });
+    }
+    return ok200();
+  });
+  try {
+    const ret = await startSubagentWorker(
+      { run: { id: CHILD_DB_RUN, session_id: CHILD_SESSION }, claim_token: CHILD_TOKEN },
+      { parentCtx: parent, childKey: CHILD_KEY, task: 't', cwd: os.tmpdir(), deadlineMs: 100000, deadlineAt: null, reqId: 41, background: true },
+    );
+    assert.equal(ret, null, 'cancelling ⇒ 不 spawn（返回 null；spawn 路径会返回 ctx）');
+    assert.equal(state.runs.has(CHILD_DB_RUN), false, '子 ctx 已摧除（无孤儿 worker）');
+    const resp = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE);
+    assert.ok(resp && resp.ok === false && resp.error.code === 'aborted', '回父一条失败（runChild 不必等兵超时）');
+    // portal 行保持 cancelling（由 reaper 收敛）⇒ agentd 不再写 failed/finished 终态。
+    assert.ok(!http.calls.find((c) => c.method === 'PUT' && /\/state$/.test(c.path) && (c.body?.state === 'failed' || c.body?.state === 'finished')), '不重复写终态');
+  } finally { http.restore(); state.runs.delete(PARENT_RUN); state.runs.delete(CHILD_DB_RUN); }
+});
+
+test('#1369-M2.3 慢 PUT 并发不双算：A 入 state.runs 后 reserved 归零、B 被受理、C 才真满（旧 finally-decrement ⇒ B 提前满会红）', async () => {
+  const RUNA = 'aaaaaaaa-0000-4000-8000-000000000001';
+  const RUNB = 'bbbbbbbb-0000-4000-8000-000000000002';
+  const map = { subA: RUNA, subB: RUNB };
+  const hangResolvers = {};
+  const http = controllableFetch((rec) => {
+    if (rec.method === 'POST' && /subagent-sessions/.test(rec.path)) {
+      const rid = map[rec.body?.child_run_id] || RUNA;
+      return Promise.resolve({ status: 200, text: async () => JSON.stringify({
+        session_id: 's', run_id: rid, claim_token: 'tk-' + rid, replayed: false,
+        ticket: { queue_id: 'q', claim_token: 'tk-' + rid, session_kind: 'subagent', run: { id: rid, session_id: 's', attempt: 1 } },
+      }) });
+    }
+    if (rec.method === 'PUT' && /\/state$/.test(rec.path) && rec.body?.state === 'running') {
+      return new Promise((r) => { hangResolvers[rec.path] = r; }); // 挂在 PUT running（慢 PUT）
+    }
+    return ok200();
+  });
+  const parent = parentCtx();
+  const { sent, worker } = captureWorker();
+  parent.worker = worker; parent.workerPid = null;
+  parent.projectDir = fs.realpathSync(os.tmpdir()); // 越界校验需可解析的项目目录
+  state.runs.set(PARENT_RUN, parent);
+  const pA = subagentRunRequest(parent, { req_id: 101, child_run_id: 'subA', task: 't', cwd: os.tmpdir(), background: true });
+  for (let i = 0; i < 10; i++) await settle();
+  assert.equal(state.runs.has(RUNA), true, 'A 已进入 state.runs（挂在 PUT running）');
+  assert.equal(state.reservedSubagents, 0, 'M2.3：A 交付后预留归零（旧 finally-decrement 会残留 1 ⇒ 双算）');
+  const pB = subagentRunRequest(parent, { req_id: 102, child_run_id: 'subB', task: 't', cwd: os.tmpdir(), background: true });
+  for (let i = 0; i < 10; i++) await settle();
+  assert.equal(state.runs.has(RUNB), true, 'B 被受理（未因双算被 child_capacity_full 误拒）');
+  assert.equal(sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE && m.req_id === 102 && m.error?.code === 'child_capacity_full'), undefined, 'B 没收到 capacity_full');
+  const pC = subagentRunRequest(parent, { req_id: 103, child_run_id: 'subC', task: 't', cwd: os.tmpdir(), background: true });
+  await pC;
+  const fullC = sent.find((m) => m.type === MSG.SUBAGENT_RUN_RESPONSE && m.req_id === 103);
+  assert.ok(fullC && fullC.ok === false && fullC.error.code === 'child_capacity_full', 'C ⇒ child_capacity_full（真满，非提前）');
+  // 清理：让 A/B 挂起的 PUT 回 cancelling ⇒ 走 M2.2 不 spawn 分支干净退出。
+  for (const r of Object.values(hangResolvers)) r({ status: 200, text: async () => JSON.stringify({ state: 'cancelling' }) });
+  await pA; await pB;
+  http.restore();
+  for (const rid of [RUNA, RUNB, PARENT_RUN]) state.runs.delete(rid);
+});
