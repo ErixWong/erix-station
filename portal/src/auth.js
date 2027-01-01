@@ -176,7 +176,8 @@ export async function authenticate(pool, login, password, { log } = {}) {
             u.status, u.password_hash, u.must_change_password, u.email, u.mail_otp_enabled, u.file_upload_enabled,
             u.totp_login_enabled, u.locale, u.auth_epoch, u.password_login_enabled, u.auth_policy_epoch
        FROM users u JOIN roles r ON r.id = u.role_id
-      WHERE lower(u.login) = lower($1) AND u.status = 'active'`,
+      WHERE lower(u.login) = lower($1) AND u.status = 'active'
+        AND u.account_type = 'human' /* application-shelf §3.5：service 账号不可登录 */`,
     [login],
   );
   const row = res.rows?.[0];
@@ -253,7 +254,8 @@ export async function loadLoginCandidate(pool, login) {
             u.mail_otp_enabled, u.file_upload_enabled, u.totp_login_enabled, u.locale, u.auth_epoch,
             u.password_login_enabled, u.auth_policy_epoch
        FROM users u JOIN roles r ON r.id = u.role_id
-      WHERE lower(u.login) = lower($1) AND u.status = 'active'`,
+      WHERE lower(u.login) = lower($1) AND u.status = 'active'
+        AND u.account_type = 'human' /* application-shelf §3.5：service 账号不可登录 */`,
     [login],
   );
   const row = res.rows?.[0];
@@ -273,7 +275,8 @@ export async function loadLoginPolicyState(client, userId) {
   const res = await client.query(
     `SELECT email, mail_otp_enabled, totp_login_enabled, password_login_enabled, auth_policy_epoch,
             (NULLIF(totp_secret, '') IS NOT NULL) AS has_totp_enrollment
-       FROM users WHERE id = $1 AND status = 'active'`,
+       FROM users WHERE id = $1 AND status = 'active'
+         AND account_type = 'human' /* §3.5：service 不可登录（与 authenticate 同闸） */`,
     [userId],
   );
   const row = res.rows?.[0];
@@ -440,7 +443,8 @@ export async function verifyTotpForUser(
   const res = await pool.query(
     `SELECT u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source, u.totp_secret, u.last_totp_step, u.must_change_password, u.file_upload_enabled, u.locale
        FROM users u JOIN roles r ON r.id = u.role_id
-      WHERE u.id = $1 AND u.status = 'active'`,
+      WHERE u.id = $1 AND u.status = 'active'
+        AND u.account_type = 'human' /* §3.5：service 不可登录 */`,
     [userId],
   );
   const row = res.rows?.[0];
@@ -501,7 +505,8 @@ export async function loadActiveUser(pool, userId) {
   const res = await pool.query(
     `SELECT u.id, u.login, u.display_name, u.role_id, r.name AS role_name, r.is_admin, u.fde_name, u.auth_source, u.email, u.must_change_password, u.file_upload_enabled, u.locale
        FROM users u JOIN roles r ON r.id = u.role_id
-      WHERE u.id = $1 AND u.status = 'active'`,
+      WHERE u.id = $1 AND u.status = 'active'
+        AND u.account_type = 'human' /* §3.5：service 不可登录（会话读表同闸） */`,
     [userId],
   );
   const row = res.rows?.[0];
@@ -607,7 +612,8 @@ export async function findSessionUser(pool, token, { now = new Date() } = {}) {
         AND s.revoked_at IS NULL
         AND s.expires_at > $2
         AND s.auth_epoch = u.auth_epoch
-        AND u.status = 'active'`,
+        AND u.status = 'active'
+        AND u.account_type = 'human' /* §3.5：service 无会话面，读表同闸 */`,
     [tokenHash, now],
   );
   const row = res.rows?.[0];
