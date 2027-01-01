@@ -28,6 +28,7 @@ import { createLlmGatewayClient, LlmGatewayError } from './llm-gateway.js';
 import * as admin from './admin.js';
 import * as seatContent from './admin-seat-content.js'; // #727：管理台按 FDE 只读浏览会话/文件
 import * as dirs from './dirs.js';
+import * as applications from './applications.js'; // #1244 切片 3：应用注册表 API（书架列表/详情/创建/改/归档/恢复/硬删；纯逻辑在 applications.js）
 import * as previewmiss from './previewmiss.js';
 import { userSpaceDir } from '../shared/user-space-dir.js'; // #1272：收工灯 fail-closed 后，本文件只做「只读文件系统」的 cwd 落点校验（不再 spawn git）
 import { readGitLightSnapshot } from './gitlight-snapshot.js'; // #1276：收工灯改读容器上报的快照（判定在容器内，这里只投影；仍零子进程）
@@ -1161,6 +1162,11 @@ export function createServer({
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), err.retryable === true, err.details));
         return;
       }
+      if (err instanceof applications.ApplicationError) {
+        // #1244 切片 3：应用注册域的错误载体（code/httpStatus/details/en 四格与上面各族同形）。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        return;
+      }
       if (err instanceof idempotency.IdempotencyError) {
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), err.retryable, err.details));
         return;
@@ -1284,6 +1290,15 @@ export function createServer({
  */
 function decodeUuid(raw) {
   return decodeURIComponent(raw).toLowerCase();
+}
+
+/** #1244 切片 3：应用短 ID 路径段解码（非法百分号编码 ⇒ 400，不落通用 500；形状不预判，查无自然 404）。 */
+function decodeApplicationId(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, 'validation_failed', '应用 ID 非法', { en: 'invalid application id', details: { field: 'application_id' } });
+  }
 }
 
 /**
@@ -1706,6 +1721,27 @@ async function routeApi(req, res, ctx, url) {
   // ---- 目录视图（P5 directory-as-project §4：目录下拉 + 目录树，portal 直读 bind mount） ----
   if (pathname === '/api/dirs' && req.method === 'GET') {
     return handleListDirs(req, res, ctx, url);
+  }
+  // ---- 应用注册表（#1244 切片 3，application-shelf.md §2.1/§4.1/§13）：注册行是真值，`/api/dirs` 的目录派生视图保留不动。
+  // id 不做形状预判：非 `app_…` 形态的串在注册表里必无行，落进模块自然 404（口径同 sessions 面的 UUID 段）。
+  if (pathname === '/api/applications' && req.method === 'GET') {
+    return handleListApplications(req, res, ctx, url);
+  }
+  if (pathname === '/api/applications' && req.method === 'POST') {
+    return handleCreateApplication(req, res, ctx);
+  }
+  const applicationMatch = pathname.match(/^\/api\/applications\/([^/]+)$/);
+  if (applicationMatch) {
+    const applicationId = decodeApplicationId(applicationMatch[1]);
+    if (req.method === 'GET') return handleGetApplication(req, res, ctx, applicationId);
+    if (req.method === 'PATCH') return handlePatchApplication(req, res, ctx, applicationId);
+    if (req.method === 'DELETE') return handleHardDeleteApplication(req, res, ctx, applicationId); // 仅 admin（requireAdmin 在 handler 内）
+  }
+  const applicationLifecycleMatch = pathname.match(/^\/api\/applications\/([^/]+)\/(archive|restore)$/);
+  if (applicationLifecycleMatch && req.method === 'POST') {
+    const applicationId = decodeApplicationId(applicationLifecycleMatch[1]);
+    if (applicationLifecycleMatch[2] === 'archive') return handleArchiveApplication(req, res, ctx, applicationId);
+    return handleRestoreApplication(req, res, ctx, applicationId);
   }
   if (pathname === '/api/files/tree' && req.method === 'GET') {
     return handleFileTree(req, res, ctx, url);
@@ -3572,6 +3608,17 @@ async function handleAdminApi(req, res, ctx, url) {
     const data = await seatContent.listFdeApplications({
       pool: ctx.pool, ctx, fdeName, actorId: session.user.id,
       query: url.searchParams, log: ctx.log,
+    });
+    return sendJson(res, 200, data);
+  }
+  // #1244 切片 3：按 FDE 列**注册表**应用（含 archived；目标 FDE 解析与读反记账在 applications.js）。
+  // 旧 `/dirs` 派生视图保留：路由改名与旧端点退役归 §12 迁移切片。
+  const adminFdeApplicationsMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/applications$/);
+  if (adminFdeApplicationsMatch) {
+    const fdeName = decodeAdminFdeName(adminFdeApplicationsMatch[1]);
+    requireAdminReadMethod(req);
+    const data = await applications.listApplicationsForFde({
+      pool: ctx.pool, fdeName, actorId: session.user.id, log: ctx.log,
     });
     return sendJson(res, 200, data);
   }
@@ -7406,6 +7453,94 @@ async function handleListDirs(req, res, ctx, url) {
     page_size: url?.searchParams?.get('page_size') ?? undefined,
     log: ctx.log,
   }));
+}
+
+// ---- #1244 切片 3：应用注册表端点（业务全在 applications.js，本文件只做鉴权与透传）----
+// 受限会话门：这族端点**不进** RESTRICTED_SESSION_ALLOWLIST（与 /api/dirs 同口径：欠改密的会话
+// 不该能读写货架与磁盘）。
+
+/** GET /api/applications → `{ items: [...] }`（§4.1 可见性过滤；`?include_archived=1|true` 才带自己的归档件）。 */
+async function handleListApplications(req, res, ctx, url) {
+  const session = await requireSession(req, ctx);
+  const flag = url.searchParams.get('include_archived');
+  const data = await applications.listApplicationsForActor(ctx.pool, {
+    actorId: session.user.id,
+    includeArchived: flag === '1' || flag === 'true',
+  });
+  return sendJson(res, 200, data);
+}
+
+/** POST /api/applications → 201（§3.1：只建注册行 + 目录，无 git 写、无数量上限；工位缺失 400）。 */
+async function handleCreateApplication(req, res, ctx) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const data = await applications.createApplication({
+    pool: ctx.pool,
+    userSpaceRoot: ctx.config.userSpaceRoot,
+    actorId: session.user.id,
+    fdeName: session.user.fde_name,
+    uid: ctx.config.fdeUid,
+    gid: ctx.config.fdeGid,
+    body,
+    log: ctx.log,
+  });
+  return sendJson(res, 201, data);
+}
+
+/** GET /api/applications/:id → 详情（含 repo 四键）；有行无目录 ⇒ 409 `directory_missing`。 */
+async function handleGetApplication(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  const data = await applications.getApplication({
+    pool: ctx.pool,
+    userSpaceRoot: ctx.config.userSpaceRoot,
+    actorId: session.user.id,
+    applicationId,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** PATCH /api/applications/:id（owner 才能改 display_name/icon/summary）。 */
+async function handlePatchApplication(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const data = await applications.updateApplication({
+    pool: ctx.pool, actorId: session.user.id, applicationId, body,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** POST /api/applications/:id/archive（软隐藏 + 取消活跃 run；行与文件全保留）。 */
+async function handleArchiveApplication(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  const data = await applications.archiveApplication({
+    pool: ctx.pool, actorId: session.user.id, applicationId, log: ctx.log,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** POST /api/applications/:id/restore（archived → initializing，§3.1：active 只在 runner 确认 git 后成立，确认路径幂等推回）。 */
+async function handleRestoreApplication(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  const data = await applications.restoreApplication({
+    pool: ctx.pool, actorId: session.user.id, applicationId,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** DELETE /api/applications/:id（仅 admin：先提交删行+审计（同事务）再清目录，依赖记录显式处置；取舍见 applications.js 模块头）。 */
+async function handleHardDeleteApplication(req, res, ctx, applicationId) {
+  const session = await requireAdmin(req, ctx);
+  const data = await applications.hardDeleteApplication({
+    pool: ctx.pool,
+    userSpaceRoot: ctx.config.userSpaceRoot,
+    actorId: session.user.id,
+    actorIsAdmin: true,
+    applicationId,
+    log: ctx.log,
+  });
+  return sendJson(res, 200, data);
 }
 
 /** 目录树懒展开（单层只读）：?cwd=<相对cwd>&path=<相对路径>（path 默认 '.'）。 */
