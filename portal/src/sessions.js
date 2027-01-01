@@ -48,7 +48,7 @@ import * as llm from './llm.js';
 // 一并删了（API 契约回归：既有测试只钉了 code 与 details.field 所以没红）。故把 jail 子目录白名单
 // `JAIL_RUN_CWD_HOST_SUFFIXES` 引回，供越狱检查之后「第一段子目录不可作 run 目录」（platform/git 等，
 // home/cache 之外的 jail 子目录）这一支照旧带 `allowed` 报出。`provisioner.js` 也仍是它的消费者。
-import { JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
+import { JAIL_RUN_CWD_HOST_SUFFIXES, PROJECTS_RO_DEST } from '../shared/jail-mounts.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
 // #1244 切片 3：会话主体解析器（application-shelf §5.3）。方向单向：sessions.js → subject-resolver.js
 // （后者零 import，错误载体 SubjectError 在这里翻成 SessionError，HTTP 形状零新映射分支）。
@@ -155,6 +155,24 @@ export function validateRunCwd(cwd, { userSpaceRoot, fdeName } = {}) {
   }
 
   // 形态 2：绝对路径 ⇒ 归一为 `~/projects/<name>`。判前一律 `path.resolve` 吃掉 `..`。
+  // issue #1244 切片 6（application-shelf.md §5.2/§8.5）：先走**只读挂载专支** —— 主管只读 run 的 cwd 是
+  // 容器内固定根 `/run/erix/projects_ro` 下的**两段安全段** `<reportUserId>/<applicationId>`（= subject
+  // resolver 对 mode=readonly 派生的拷贝路径，§8.5「runner cwd 白名单只扩到派生主体路径」的只读一支）：
+  //   · 逐字命中字面根 + 恰好两段；段名与 subject-resolver `safeSegment` 同口径（首字符字母数字、
+  //     只含 [A-Za-z0-9._-]，天然排掉 `.`/`..`/`/`/控制字符 ⇒ 无穿越）；
+  //   · 命中原样返回（容器内路径不折叠成 `~/projects/`，runner `resolveRunCwd` 认这条字面形态）；
+  //   · 根本身/单段/更深子目录/非法段名，和其它任意绝对路径，照旧落回下方 jail 支路（越界即拒）。
+  if (value === PROJECTS_RO_DEST || value.startsWith(`${PROJECTS_RO_DEST}/`)) {
+    const ro = /^\/run\/erix\/projects_ro\/([^/]+)\/([^/]+)$/.exec(value);
+    const safeRoSegment = (seg) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(seg) && !/[\x00-\x1f\x7f]/.test(seg);
+    if (!ro || !safeRoSegment(ro[1]) || !safeRoSegment(ro[2])) {
+      throw new SessionError('validation_failed', `只读 run 的 cwd 必须是 ${PROJECTS_RO_DEST}/<report_user_id>/<application_id> 两段安全段（根本身、单段、更深子目录与其它绝对路径一律拒）：${value}`, {
+        en: `a readonly run cwd must be exactly ${PROJECTS_RO_DEST}/<report_user_id>/<application_id> with two safe segments (the root itself, single segments, deeper subdirectories and other absolute paths stay rejected): ${value}`,
+        details: { field: 'cwd', root: PROJECTS_RO_DEST },
+      });
+    }
+    return `${PROJECTS_RO_DEST}/${ro[1]}/${ro[2]}`;
+  }
   const root = typeof userSpaceRoot === 'string' && userSpaceRoot.trim() !== '' ? userSpaceRoot : null;
   const fde = typeof fdeName === 'string' && fdeName.trim() !== '' ? fdeName.trim() : null;
   if (!root || !fde) {
