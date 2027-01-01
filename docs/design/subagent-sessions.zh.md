@@ -342,7 +342,9 @@ nonce 与块序号。事实行（`child_session` / `child_run` / `title` / `outc
 起的会话名、可以含换行，`outcome.reason` / `error_code` 来自子自己写的 `termination` / `error`——把它们放在边界
 之外，标题里一个换行就能凭空造出一行「平台口气」的话。这些值先被压成一行（`sanitizeInline`：控制字符含零宽、
 折叠空白、限长），再与正文一样过 `escapeUntrusted`，于是 `UNTRUSTED SUBAGENT REPORT` 这个字符串在每个块里恰好
-出现两次、别处一次都没有。正文在投递时现读
+出现两次、别处一次都没有。这条事实行上的 `child_run` 值是**模型面**的 `sub-<childSessionId>`（与 `delegate list`
+的 `runId` 同字面值，见 §17），**不是** `runs.id`——因为模型会把它直接喂回 `delegate status/tail/cancel`，而后者
+对一个 `runs.id` 会答 `invalid_input`。正文在投递时现读
 （`session-text.fetchRunAssistantText`），逐条按 `SUBAGENT_NOTIFY_TEXT_MAX_CHARS` 截断且把截掉的字符数写进正文；
 所有截断都走 `cutUnits`：切在代理对中间时退一格（孤立高代理项会被省略号盖住、进而弄坏 JSON），事实行也用同一个
 函数而不是各写一份 `slice`。

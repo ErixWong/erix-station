@@ -443,7 +443,10 @@ model-written session name that may contain newlines, and `outcome.reason` / `er
 own `termination` / `error` — left outside, one newline in a title fabricates a line in the platform's own
 voice. Those values are collapsed to a single line (`sanitizeInline`: control characters including zero-width
 ones, whitespace collapse, a length cap) and, like the body, pass `escapeUntrusted`, so the string
-`UNTRUSTED SUBAGENT REPORT` appears exactly twice per block and nowhere else. Text is read at delivery time (`session-text.fetchRunAssistantText`), truncated per item at
+`UNTRUSTED SUBAGENT REPORT` appears exactly twice per block and nowhere else. The `child_run` value on this fact
+line is the **model-facing** `sub-<childSessionId>` (the same literal as `delegate list`'s `runId`, §17) — **not**
+`runs.id` — because the model feeds it straight back into `delegate status/tail/cancel`, which rejects a `runs.id`
+with `invalid_input`. Text is read at delivery time (`session-text.fetchRunAssistantText`), truncated per item at
 `SUBAGENT_NOTIFY_TEXT_MAX_CHARS` with the dropped character count written into the text; every cut is made by
 `cutUnits`, which steps back off a split surrogate pair (a lone high surrogate would otherwise be hidden by the
 ellipsis and then break JSON), and the fact line uses the same helper rather than its own `slice`; the whole prompt is
