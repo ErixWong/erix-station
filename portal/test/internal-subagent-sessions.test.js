@@ -206,6 +206,13 @@ class Pool {
           if (!queue) return null;
           const input = this.transcript.find((t) => t.transcript_key === params[0]
             && String(t.dedup_key).includes(':input:'));
+          // #261231-09（方案 C）：无 `:input:` 轮行时，从 events 通道的 pending 行取 messageId（与真 SQL 同口径）。
+          let taskMessageId = input ? String(input.dedup_key).split(':input:')[1] : null;
+          if (taskMessageId == null) {
+            const ev = this._channel.tables.events.find((e) => e.transcript_key === String(params[0])
+              && e.kind === 'input-pending');
+            if (ev) taskMessageId = String(ev.event_key).replace(/^input-pending:/, '');
+          }
           return {
             run_id: r.id,
             run_status: r.status ?? 'running',
@@ -213,7 +220,7 @@ class Pool {
             queue_id: queue.id ?? 'queue-row-1',
             claim_token: queue.claim_token,
             lease_until: queue.lease_until,
-            task_message_id: input ? String(input.dedup_key).split(':input:')[1] : null,
+            task_message_id: taskMessageId,
           };
         })
         .filter(Boolean);
@@ -421,6 +428,10 @@ class Pool {
           .map((r) => ({ id: r.id, status: r.status ?? 'running' }));
         return { rows };
       }
+      // #261231-09（方案 C）：messages / events 两条通道先走真仿真（不能被下面的「旁路读空集」
+      // 默认吞掉——那会让 pending 写入被误读成 vanishing 冲突）。run_events 等非通道旁路才回空集。
+      const chanInner = this._channel.handle(sql, params);
+      if (chanInner) return chanInner;
       // 其余都是诊断/事件类的旁路读（run_events 等）：空集就是它们的合法答案。
       return { rows: [] };
     }
@@ -434,6 +445,10 @@ class Pool {
     }
     if (/\bFROM users u\b[\s\S]*\bfde_git_accounts\b/i.test(q)) {
       return { rows: this.fdeGitHost ? [{ base_url: this.fdeGitHost }] : [] };
+    }
+    // #261231-09（方案 C）：小项①——取文读不到时，**连 events pending 兑底也屏蔽**（否则 N16 会从 pending 行读到正文）。
+    if (this.inputTextReadFails === true && /FROM transcript_events WHERE transcript_key = \$1 AND event_key = \$2/i.test(q)) {
+      return { rows: [] };
     }
     // #1347 切片 A / #261231-09：messages / events 两条通道走真仿真（预写走 pending ⇒ 写 events 行，
     // emptyChannelBranch 会把一次正常写入误读成 vanishing 冲突）。

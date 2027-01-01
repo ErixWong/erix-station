@@ -3670,11 +3670,19 @@ export async function createSubagentSession(pool, {
       const existing = await client.query(
         `SELECT r.id AS run_id, r.status AS run_status, r.model, q.id AS queue_id,
                 q.claim_token, q.lease_until,
-                (SELECT split_part(t.dedup_key, ':input:', 2)
-                   FROM transcript_rounds t
-                  WHERE t.transcript_key = r.session_id::text AND t.dedup_key LIKE $2
-                  ORDER BY t.round, t.append_seq
-                  LIMIT 1) AS task_message_id
+                -- issue #261231-09（方案 C）：预写改 pending 后，子刚建、引擎尚未物化时没有 :input: 轮行；
+                -- task 句的 messageId 此刻躺在 events 通道的 input-pending:<messageId> 行（取 event_key 后缀）。
+                -- 已物化后 :input:/messages 通道在，COALESCE 优先取前者；两者都无 ⇒ NULL（task_anchor_missing）。
+                COALESCE(
+                  (SELECT split_part(t.dedup_key, ':input:', 2)
+                     FROM transcript_rounds t
+                    WHERE t.transcript_key = r.session_id::text AND t.dedup_key LIKE $2
+                    ORDER BY t.round, t.append_seq LIMIT 1),
+                  (SELECT split_part(e.event_key, 'input-pending:', 2)
+                     FROM transcript_events e
+                    WHERE e.transcript_key = r.session_id::text AND e.kind = 'input-pending'
+                    ORDER BY e.append_seq DESC LIMIT 1)
+                ) AS task_message_id
            FROM runs r JOIN run_queue q ON q.run_id = r.id
           WHERE r.session_id = $1
           ORDER BY q.created_at
