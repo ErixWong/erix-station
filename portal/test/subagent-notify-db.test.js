@@ -193,7 +193,7 @@ test('真库：定批 → 认领 → 记账四条语句真能执行；过期认�
     const out2 = await deliverPendingNotifications(pool, { sessionId: f2.parent, deps: d2.deps, log });
     assert.deepEqual(warns, [], warns.join(' | '));
     assert.equal(out2?.delivered, 1, JSON.stringify(out2), '过期认领要能被重投');
-    assert.ok(d2.posted[0].content.includes(String(f2.childRun)), '重投的正文里要有这条子');
+    assert.ok(d2.posted[0].content.includes(`sub-${f2.child}`), '重投的正文里要有这条子（模型面 id = sub-<childSessionId>）');
 
     // ③ 可重试失败：退回 pending 且**批次保留**（重投才谈得上逐字复现）
     const f3 = await seedFamily(pool);
