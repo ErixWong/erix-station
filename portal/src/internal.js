@@ -4137,6 +4137,10 @@ function gitLightRepo(item, prefix) {
   }
   gitLightRejectUnknown(item, GIT_LIGHT_REPO_FIELDS, prefix);
   for (const key of GIT_LIGHT_REPO_FIELDS) {
+    // `head_sha` 例外（PR #1385 评审）：它是后补的格位，旧版 agentd/worker 报不了 ⇒ 缺键按 null 收
+    //（升级顺序上 portal 先于存量 FDE 容器换像，缺键 400 会把旧容器的整份 git-light 上报拒掉）；
+    // 其余格位继续要求「全部出现」。
+    if (key === 'head_sha') continue;
     if (item[key] === undefined) gitLightInvalid(`${prefix}.${key}`, `缺少 ${prefix}.${key}`, `missing ${prefix}.${key}`);
   }
   return {
@@ -4155,7 +4159,10 @@ function gitLightRepo(item, prefix) {
     status_truncated: gitLightBool(item, 'status_truncated', `${prefix}.status_truncated`),
     check_state: gitLightEnum(item, 'check_state', `${prefix}.check_state`, GIT_LIGHT_CHECK_STATES),
     push_state: gitLightEnum(item, 'push_state', `${prefix}.push_state`, GIT_LIGHT_PUSH_STATES),
-    head_sha: item.head_sha === null ? null : (() => {
+    // `head_sha`：**缺键（旧版 agentd/worker 还没采这一格）按 null 收** —— 升级顺序上 portal 会先于存量 FDE
+    // 容器换像，若缺键 400 会让旧容器的整份 git-light 上报被拒（灯直接熄）。键**在场**时形状不对（大写/短串/
+    // 非 hex/数字）就是说谎 ⇒ 400（与白名单「拒绝而不是丢弃」同口径）。
+    head_sha: item.head_sha === undefined || item.head_sha === null ? null : (() => {
       if (typeof item.head_sha !== 'string' || !GIT_LIGHT_HEAD_SHA_RE.test(item.head_sha)) {
         gitLightInvalid(`${prefix}.head_sha`, `${prefix}.head_sha 必须为 40 位小写十六进制或 null`,
           `${prefix}.head_sha must be a 40-character lowercase hex string or null`);
