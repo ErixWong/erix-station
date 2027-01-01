@@ -11,7 +11,8 @@
 //     `application-releases.js`，容器状态在 `provisioner`）。看门狗是「看得见」的那一层，不是「动手」的那一层。
 //   · **不新造超时阈值**——`job_timeout` 照既有 lease/attempt 口径（`q.status='claimed' AND q.lease_until < now()`
 //     逐字同 `reapExpiredRuns` 的候选谓词；attempt 耗尽 = `error.code='max_attempts_exceeded'` 的既有终态事实）；
-//     `agent_dead` 复用 `ops-view.HEARTBEAT_STALE_MS` 同一把心跳新鲜度尺（单一真值 import，不复制数字）。
+//     `agent_dead` 复用 `ops-view.HEARTBEAT_STALE_MS` 同一把心跳新鲜度尺（单一真值 import，不复制数字）；
+//     其「刚置 running」的启动宽限也用**同一个 cutoff（$1）**判 `updated_at`，不引入第二个阈值（PR #1393 评审②）。
 //
 // 表未落地/接线未落地的类型**如实跳过**（不编谓词，§3.2/切片 7 注记同口径），跳过的理由进每拍摘要：
 //   · `no_submission`：判据 = 「预检 run 已到终态但发布单还挂 `pending_precheck`」（全在已落地表上）；
@@ -51,30 +52,49 @@ export const WATCHDOG_EVENT_TYPES = Object.freeze([
  * `job_timeout`：租约过期（`claimed` 且 `lease_until < now()`，逐字同 reaper 候选谓词）或
  * attempt 耗尽的终态事实（`run_queue.done` + `runs.failed` + `error.code='max_attempts_exceeded'`）。
  * 状态迁移归 reaper，本探测器只把「这个 run 超时了」记进收件箱。
+ *
+ * 两处 PR #1393 评审跟进的形状：
+ *   · **两支各自一条查询**（评审 nit）：原单查询 `ORDER BY r.ended_at DESC NULLS LAST` 把仍在跑的租约过期行
+ *     （`ended_at` 恒 NULL）钉在排序末尾 ⇒ 终态支路一填满 LIMIT，租约支路整拍饿死。拆开后各用各的
+ *     LIMIT 与「不饿死」排序（各自从最老的吃起），互不挤占。
+ *   · **event_key 带事实维度 `:lease` / `:exhausted`**（评审③）：同一 run 先后命中两类事实时不挤进同一
+ *     upsert 行——recordEvent 只刷 `last_seen_at`/occurrence，不刷 title/body/detail，同键会让台账停在旧文案。
  */
 export async function detectJobTimeouts({
   pool, now = () => new Date(), log = console,
   scanLimit = WATCHDOG_SCAN_LIMIT, lookbackMs = WATCHDOG_LOOKBACK_MS,
 } = {}) {
-  const res = await pool.query(
+  // 租约过期支：候选谓词逐字同 internal.reapExpiredRuns（本探测器不动状态机）；无回看窗（当下事实）。
+  const leaseRes = await pool.query(
     `SELECT q.run_id, q.attempts, q.max_attempts, q.lease_until, q.status AS queue_status,
             r.session_id, r.status AS run_status, r.error
        FROM run_queue q
        JOIN runs r ON r.id = q.run_id
-      WHERE (q.status = 'claimed' AND q.lease_until < now())
-         OR (q.status = 'done' AND r.status = 'failed'
-             AND r.error ->> 'code' = 'max_attempts_exceeded'
-             AND r.ended_at >= $1)
-      ORDER BY r.ended_at DESC NULLS LAST
+      WHERE q.status = 'claimed' AND q.lease_until < now()
+      ORDER BY q.lease_until ASC
+      LIMIT $1`,
+    [scanLimit],
+  );
+  // attempts 耗尽终态支：历史事实（ended_at 落回看窗内）；`ORDER BY r.ended_at ASC` 从最老的吃起，
+  // 已转过的事实靠 event_key 幂等去重（原 DESC 会让窗内更老的行被 LIMIT 静默挤掉，同 sweep 评审④口径）。
+  const exhaustedRes = await pool.query(
+    `SELECT q.run_id, q.attempts, q.max_attempts, q.lease_until, q.status AS queue_status,
+            r.session_id, r.status AS run_status, r.error
+       FROM run_queue q
+       JOIN runs r ON r.id = q.run_id
+      WHERE q.status = 'done' AND r.status = 'failed'
+        AND r.error ->> 'code' = 'max_attempts_exceeded'
+        AND r.ended_at >= $1
+      ORDER BY r.ended_at ASC
       LIMIT $2`,
     [new Date(now().getTime() - lookbackMs), scanLimit],
   );
   const events = [];
-  for (const row of res.rows ?? []) {
-    const leaseExpired = row.queue_status === 'claimed';
+  const record = async (row, leaseExpired) => {
+    const eventKey = `job_timeout:${row.run_id}:${leaseExpired ? 'lease' : 'exhausted'}`;
     const { created } = await recordEvent({
       pool, now,
-      eventKey: `job_timeout:${row.run_id}`,
+      eventKey,
       type: 'job_timeout',
       severity: 'warning',
       title: `run ${leaseExpired ? '租约超时（回收中）' : '重试耗尽终态失败'}`,
@@ -95,8 +115,10 @@ export async function detectJobTimeouts({
       subjectType: 'run',
       subjectId: String(row.run_id),
     });
-    events.push({ type: 'job_timeout', event_key: `job_timeout:${row.run_id}`, created });
-  }
+    events.push({ type: 'job_timeout', event_key: eventKey, created });
+  };
+  for (const row of leaseRes.rows ?? []) await record(row, true);
+  for (const row of exhaustedRes.rows ?? []) await record(row, false);
   log.debug?.(`[platform-watchdog] job_timeout 产 ${events.length} 条`);
   return events;
 }
@@ -104,6 +126,12 @@ export async function detectJobTimeouts({
 /**
  * `agent_dead`：running 容器的 agentd 心跳失联（NULL 或早于 `now - heartbeatStaleMs`，
  * 判据与 ops-view `agentd.fresh/stale` 同一把尺——阈值 import 自 `ops-view.js`，不复制数字）。
+ *
+ * 启动宽限（PR #1393 评审②）：provisioner 把 `status` 置 `running` 到 agentd 首次心跳之间有一个
+ * `last_heartbeat IS NULL` 的窗口，原谓词会对每个**刚起**容器持久误报。修法：同一把 cutoff（$1，
+ * 即 `now - heartbeatStaleMs`）再多判一条 `updated_at`——置 running / 每次心跳都会刷 `updated_at`，
+ * 「这行刚被动过」= 还在宽限内 ⇒ 不产事件；不新造第二个阈值。**保守回落**：`updated_at IS NULL`
+ * 视为「无宽限证据」，照常产事件（真库该列 NOT NULL DEFAULT now()，NULL 只可能是数据异常形态）。
  */
 export async function detectDeadAgents({
   pool, now = () => new Date(), log = console,
@@ -115,6 +143,7 @@ export async function detectDeadAgents({
        FROM containers
       WHERE status = 'running'
         AND (last_heartbeat IS NULL OR last_heartbeat < $1)
+        AND (updated_at IS NULL OR updated_at < $1)
       ORDER BY last_heartbeat NULLS FIRST
       LIMIT $2`,
     [cutoff, scanLimit],
@@ -233,6 +262,11 @@ export async function detectPrecheckFailures({
  * `sweep_warning`：从 `audit_log` 的 `internal.port_sweep_warned` 近期记录产出（切片 8 裁决：执法
  * 事件落 audit_log，§3.6 事件表是后续切片——这一条就是「后续切片」把留痕搬进收件箱的那一步）。
  * 一条审计行 = 一次告警事实 ⇒ `event_key` 带审计行 id（跨拍稳定去重：同一行不重复开事件）。
+ *
+ * 窗口截断两处口径（PR #1393 评审④）：24h 窗口 + LIMIT 下，原 `ORDER BY ts DESC` 永远取**最新**一批，
+ * 窗内更老的审计行会被静默漏掉（它们只会滑出窗口，永远排不进 LIMIT）。改为 `ORDER BY ts ASC`——
+ * 先转最老的，已转过的靠 event_key 幂等 upsert；再多取一行做**截断探针**（LIMIT+1）：命中即在摘要面
+ * warn「窗内还有没轮到的审计行」，积压可观测而不是静默。
  */
 export async function detectSweepWarnings({
   pool, now = () => new Date(), log = console,
@@ -241,12 +275,18 @@ export async function detectSweepWarnings({
   const res = await pool.query(
     `SELECT id, target, details, ts FROM audit_log
       WHERE action = $1 AND ts >= $2
-      ORDER BY ts DESC
+      ORDER BY ts ASC
       LIMIT $3`,
-    [ACTIONS.INTERNAL_PORT_SWEEP_WARNED, new Date(now().getTime() - lookbackMs), scanLimit],
+    [ACTIONS.INTERNAL_PORT_SWEEP_WARNED, new Date(now().getTime() - lookbackMs), scanLimit + 1],
   );
+  let rows = res.rows ?? [];
+  if (rows.length > scanLimit) {
+    // LIMIT+1 探针：多取的那行说明窗内还有没轮到的（本拍已按 ASC 转最老的 scanLimit 条）。
+    log.warn?.(`[platform-watchdog] sweep_warning 窗内审计行超扫描上限 ${scanLimit}（最老优先已转，其余顺延下一拍；持续出现=积压超吞吐）`);
+    rows = rows.slice(0, scanLimit);
+  }
   const events = [];
-  for (const row of res.rows ?? []) {
+  for (const row of rows) {
     let details = row.details;
     if (typeof details === 'string') {
       try { details = JSON.parse(details); } catch { details = {}; }
@@ -374,7 +414,13 @@ export async function runWatchdogTick({
 /**
  * 常驻循环（cli serve 接线；形状照 `startReaperLoop`：#506 可中断 sleep + 就地接住拒绝 + done/settled）。
  * 启动跑一次、此后每 `intervalMs` 一次；`stop()` 立刻中断在眠的 sleep。单拍异常已在 tick 内接住，
- * 循环层再兜一道（tick 自身抛也不带崩循环）。节拍旋钮：`PLATFORM_WATCHDOG_INTERVAL_MS`（env，正整数毫秒）。
+ * 循环层再兜一道（tick 自身抛也不带崩循环）。
+ *
+ * 节拍旋钮 `PLATFORM_WATCHDOG_INTERVAL_MS`（env，正整数毫秒，越界回落缺省 + warn）：
+ * ⚠ **compose 部署不传该键**——compose 的 environment 是显式键列表，且 #677 P5 闸禁止新键进 compose，
+ * 所以 compose 下恒为缺省 60s；该 env 仅对**非 compose 路径**（裸 node / dev / 单测）可调。
+ * 保留 env 而非像 `startReaperLoop` 那样硬编码常量：envInt 自带「回落缺省 + warn」护栏，对 compose
+ * 是零成本；硬编码会没收掉裸进程部署 / 排障时现成的节拍调节面（PR #1393 评审①，择「保留 + 注记」）。
  */
 export function startPlatformWatchdogLoop(pool, _config = {}, {
   log = console,

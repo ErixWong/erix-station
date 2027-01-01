@@ -89,14 +89,28 @@ function makeWatchdogPool(tables = {}, initialEvents = []) {
     if (flat.includes('INSERT INTO platform_events')) { writes.push(flat); return eventsUpsert(params); }
     if (/^(UPDATE|DELETE)/i.test(flat)) writes.push(flat);
     if (flat.includes('INSERT INTO audit_log')) writes.push(flat);
-    if (flat.includes('FROM run_queue q JOIN runs r')) return { rows: tables.jobTimeouts ?? [] };
+    if (flat.includes('FROM run_queue q JOIN runs r')) {
+      // detectJobTimeouts 拆两支后按谓词路由（同一条假表不会重复喂给两支）。
+      return { rows: flat.includes("r.error ->> 'code' = 'max_attempts_exceeded'") ? (tables.jobTimeoutsExhausted ?? []) : (tables.jobTimeoutsLease ?? []) };
+    }
     // ⚠ 顺序敏感：findPlatformManager 的 EXISTS 子查询里也有 `FROM containers`，users/roles 必须先判。
     if (flat.includes('FROM users u JOIN roles r')) return { rows: tables.managerRow ? [tables.managerRow] : [] };
-    if (flat.includes('FROM containers')) return { rows: tables.deadAgents ?? [] };
+    if (flat.includes('FROM containers')) {
+      // 按真 SQL 的谓词语义筛：心跳失联 AND 启动/行活动宽限已过（updated_at 不早于 cutoff ⇒ 还在宽限）。
+      // 夹具缺省不带 updated_at ⇒ 视为 NULL（无宽限证据）⇒ 照常入选，与真库 NOT NULL 列的 IS NULL 保守口径一致。
+      const cutoff = params[0] == null ? null : new Date(params[0]).getTime();
+      const stale = (v) => v == null || new Date(v).getTime() < cutoff;
+      return { rows: (tables.deadAgents ?? []).filter((r) => stale(r.last_heartbeat) && stale(r.updated_at)) };
+    }
     if (flat.includes('FROM git_hosts')) return { rows: tables.giteaHosts ?? [] };
     if (flat.includes('FROM application_releases r JOIN run_queue q')) return { rows: tables.noSubmission ?? [] };
     if (flat.includes("FROM application_releases WHERE status = 'precheck_failed'")) return { rows: tables.precheckFailed ?? [] };
-    if (flat.includes('FROM audit_log')) return { rows: tables.sweepWarnings ?? [] };
+    if (flat.includes('FROM audit_log')) {
+      // 镜像真 SQL 形状：ORDER BY ts ASC + LIMIT（评审④：旧 DESC 会静默漏窗内更老的行）。
+      const limit = Number(params[2]);
+      const rows = [...(tables.sweepWarnings ?? [])].sort((a, b) => new Date(a.ts) - new Date(b.ts));
+      return { rows: Number.isFinite(limit) && limit > 0 ? rows.slice(0, limit) : rows };
+    }
     if (flat.includes('FROM platform_events')) return { rows: escalationScan(params) };
     return { rows: [], rowCount: 0 };
   };
@@ -109,10 +123,11 @@ function makeWatchdogPool(tables = {}, initialEvents = []) {
 
 /** 探测器夹具：每类一行「异常态」事实。 */
 const allAbnormal = () => ({
-  jobTimeouts: [{
+  jobTimeoutsLease: [{
     run_id: 'run-1', attempts: 2, max_attempts: 3, lease_until: new Date(T0.getTime() - 60_000),
     queue_status: 'claimed', session_id: 'sess-1', run_status: 'running', error: null,
   }],
+  jobTimeoutsExhausted: [],
   deadAgents: [{ id: 'c-1', fde_name: 'alice', container_name: 'fde-alice', last_heartbeat: new Date(T0.getTime() - 300_000) }],
   giteaHosts: [{ name: 'gitea-1', base_url: 'https://gitea.example.invalid', mode: 'minted', enabled: true }],
   precheckFailed: [{ id: 'rel-1', application_id: 'app-1', release_no: 3, precheck_attempts: 1, precheck_note: 'docs missing' }],
@@ -123,7 +138,8 @@ const allAbnormal = () => ({
 
 /** 全正常态：每类返回空行。 */
 const allNormal = {
-  jobTimeouts: [], deadAgents: [], giteaHosts: [], precheckFailed: [], sweepWarnings: [], noSubmission: [], managerRow: null,
+  jobTimeoutsLease: [], jobTimeoutsExhausted: [],
+  deadAgents: [], giteaHosts: [], precheckFailed: [], sweepWarnings: [], noSubmission: [], managerRow: null,
 };
 
 const giteaDown = async () => ({ reachable: false, checked_at: T0 });
@@ -140,7 +156,7 @@ const byKey = (pool, key) => pool.store.find((r) => r.event_key === key);
 test('job_timeout：租约过期事实产事件（event_key/severity/source/subject 钉字面量；谓词逐字照 reaper 口径）', async () => {
   const pool = makeWatchdogPool(allAbnormal());
   const summary = await tickAll(pool);
-  const row = byKey(pool, 'job_timeout:run-1');
+  const row = byKey(pool, 'job_timeout:run-1:lease');
   assert.ok(row, 'job_timeout 事件未产出');
   assert.equal(row.type, 'job_timeout');
   assert.equal(row.severity, 'warning');
@@ -151,10 +167,11 @@ test('job_timeout：租约过期事实产事件（event_key/severity/source/subj
   assert.equal(row.detail.attempts, 2);
   assert.equal(row.detail.lease_expired, true);
   assert.ok(summary.events.some((e) => e.type === 'job_timeout' && e.created === true));
-  // 「照现有 lease/attempt 超时口径」钉死：候选谓词逐字同 internal.reapExpiredRuns。
-  const sql = pool.calls.find((c) => c.sql.includes('FROM run_queue q JOIN runs r')).sql;
-  assert.ok(sql.includes("q.status = 'claimed' AND q.lease_until < now()"));
-  assert.ok(sql.includes("r.error ->> 'code' = 'max_attempts_exceeded'"));
+  // 「照现有 lease/attempt 超时口径」钉死：候选谓词逐字同 internal.reapExpiredRuns（拆两支后各自成句）。
+  const sqls = pool.calls.filter((c) => c.sql.includes('FROM run_queue q JOIN runs r')).map((c) => c.sql);
+  assert.equal(sqls.length, 2, '评审 nit：两支各自一条查询（单查询共 LIMIT 会饿死租约支）');
+  assert.ok(sqls.some((s) => s.includes("q.status = 'claimed' AND q.lease_until < now()")));
+  assert.ok(sqls.some((s) => s.includes("r.error ->> 'code' = 'max_attempts_exceeded'") && s.includes('r.ended_at >= $1')));
 });
 
 test('agent_dead：running 容器心跳过期产 critical 事件；新鲜度阈值复用 ops-view 的同一把尺（参数钉死）', async () => {
@@ -177,6 +194,32 @@ test('agent_dead 新鲜度可注入覆盖（heartbeatStaleMs 注入值同时进 
   const call = pool.calls.find((c) => c.sql.includes('FROM containers'));
   assert.equal(new Date(call.params[0]).getTime(), T0.getTime() - 5000);
   assert.equal(byKey(pool, 'agent_dead:alice').detail.stale_after_ms, 5000);
+});
+
+test('agent_dead 启动宽限（评审②）：刚置 running 且尚无心跳（updated_at 在宽限内）⇒ 不产事件', async () => {
+  // provisioner 把 status 置 running（刷 updated_at）到首次心跳之间，last_heartbeat IS NULL 不是失联证据。
+  const pool = makeWatchdogPool({ ...allNormal, deadAgents: [
+    { id: 'c-2', fde_name: 'newbie', container_name: 'fde-newbie', last_heartbeat: null, updated_at: new Date(T0.getTime() - 10_000) },
+  ] });
+  await tickAll(pool, { now: () => T0 });
+  assert.equal(byKey(pool, 'agent_dead:newbie'), undefined, '刚 running 且无心跳不得被当失联');
+  assert.equal(pool.store.filter((r) => r.type === 'agent_dead').length, 0);
+});
+
+test('agent_dead 超宽限仍无心跳 ⇒ 产事件；宽限用同一把 cutoff（$1）判 updated_at，不新造阈值', async () => {
+  const pool = makeWatchdogPool({ ...allNormal, deadAgents: [
+    { id: 'c-3', fde_name: 'ghost', container_name: 'fde-ghost', last_heartbeat: null, updated_at: new Date(T0.getTime() - HEARTBEAT_STALE_MS - 1) },
+    { id: 'c-4', fde_name: 'nullupd', container_name: 'fde-nullupd', last_heartbeat: null, updated_at: null }, // 无宽限证据 ⇒ 保守照常产
+  ] });
+  await tickAll(pool, { now: () => T0 });
+  const ghost = byKey(pool, 'agent_dead:ghost');
+  assert.ok(ghost, '超宽限仍无心跳必须产事件');
+  assert.equal(ghost.detail.last_heartbeat, null);
+  assert.ok(byKey(pool, 'agent_dead:nullupd'), 'updated_at IS NULL ⇒ 保守回落产事件');
+  const call = pool.calls.find((c) => c.sql.includes('FROM containers'));
+  assert.ok(call.sql.includes('AND (updated_at IS NULL OR updated_at < $1)'), '宽限谓词必须复用同一个 $1 cutoff');
+  assert.equal(call.params.length, 2, '参数面仍是 [cutoff, limit]：没有第二个阈值参数');
+  assert.equal(new Date(call.params[0]).getTime(), T0.getTime() - HEARTBEAT_STALE_MS);
 });
 
 test('gitea_unreachable：探针判不可达 ⇒ critical 事件 + §8.4 显著告警日志（log.error）', async () => {
@@ -242,6 +285,25 @@ test('sweep_warning：从 audit_log 的 internal.port_sweep_warned 产出；even
   const call = pool.calls.find((c) => c.sql.includes('FROM audit_log'));
   assert.equal(call.params[0], ACTIONS.INTERNAL_PORT_SWEEP_WARNED);
   assert.equal(new Date(call.params[1]).getTime(), T0.getTime() - WATCHDOG_LOOKBACK_MS); // 回看窗口 = 扫描范围，不是阈值
+  assert.ok(call.sql.includes('ORDER BY ts ASC'), '评审④：DESC+LIMIT 会静默漏窗内更老的审计行');
+});
+
+test('sweep_warning 窗口截断（评审④）：ASC 先转最老的；LIMIT+1 探针命中 ⇒ warn + 只转最老的 scanLimit 条', async () => {
+  const rows = (n) => Array.from({ length: n }, (_, i) => ({
+    id: 100 + i, target: `fde:u${i}:1`, details: {}, ts: new Date(T0.getTime() - (n - i) * 60_000), // id 越大越新
+  }));
+  const pool = makeWatchdogPool({ sweepWarnings: rows(4) });
+  const log = makeLog();
+  const events = await detectSweepWarnings({ pool, now: () => T0, log, scanLimit: 3 });
+  assert.equal(events.length, 3);
+  assert.deepEqual(events.map((e) => e.event_key), ['sweep_warning:100', 'sweep_warning:101', 'sweep_warning:102'], '先转最老的（ASC）');
+  assert.equal(byKey(pool, 'sweep_warning:103'), undefined, '探针行不进台账');
+  assert.ok(log.lines.warn.some((m) => m.includes('超扫描上限')), '截断必须可观测，不静默');
+  // 未超限时不报截断。
+  const ok = makeWatchdogPool({ sweepWarnings: rows(2) });
+  const okLog = makeLog();
+  await detectSweepWarnings({ pool: ok, now: () => T0, log: okLog, scanLimit: 3 });
+  assert.equal(okLog.lines.warn.filter((m) => m.includes('超扫描上限')).length, 0);
 });
 
 test('no_submission：预检 run 已终态但发布单仍 pending_precheck ⇒ 产事件（谓词全在已落地表；precheck_run_id 未接线时自然零产出）', async () => {
@@ -285,8 +347,8 @@ test('event_key 去重 + occurrence_count 递增：三拍同事实 = 一行三�
   await tickAll(pool, { now: () => T0 });
   await tickAll(pool, { now: () => T1 });
   await tickAll(pool, { now: () => T2 });
-  const row = byKey(pool, 'job_timeout:run-1');
-  assert.equal(pool.store.filter((r) => r.event_key === 'job_timeout:run-1').length, 1);
+  const row = byKey(pool, 'job_timeout:run-1:lease');
+  assert.equal(pool.store.filter((r) => r.event_key === 'job_timeout:run-1:lease').length, 1);
   assert.equal(row.occurrence_count, 3);
   assert.equal(row.first_seen_at, T0);
   assert.equal(row.last_seen_at, T2);
@@ -297,7 +359,7 @@ test('manager 升级面：未解决（occurrence ≥ 阈值）的开放事件升
   // 前几拍累积 occurrence 到阈值（缺省 3）；升级事件自身不再自我升级（type 过滤）。
   for (const ts of [T0, T1, T2, T3]) await tickAll(pool, { now: () => ts });
   assert.equal(MANAGER_ESCALATION_OCCURRENCE_THRESHOLD, 3);
-  const src = byKey(pool, 'job_timeout:run-1');
+  const src = byKey(pool, 'job_timeout:run-1:lease');
   assert.ok(src.occurrence_count >= 3);
   const esc = byKey(pool, `manager_escalation:${src.id}`);
   assert.ok(esc, '升级事件未产出');
@@ -306,7 +368,7 @@ test('manager 升级面：未解决（occurrence ≥ 阈值）的开放事件升
   assert.equal(esc.source, 'watchdog');
   assert.equal(esc.subject_type, 'platform_event');
   assert.equal(esc.subject_id, src.id);
-  assert.equal(esc.detail.escalated_event_key, 'job_timeout:run-1');
+  assert.equal(esc.detail.escalated_event_key, 'job_timeout:run-1:lease');
   // 第四拍：同键升级走 upsert（occurrence+1，不重复开行）。
   await tickAll(pool, { now: () => T3 });
   assert.equal(pool.store.filter((r) => r.event_key === `manager_escalation:${src.id}`).length, 1);
@@ -388,7 +450,7 @@ test('runWatchdogTick 摘要带 manager 在场事实（present 与否都如实�
   const summary = await tickAll(pool);
   assert.deepEqual(summary.manager, { present: true });
   // manager 在场不代表 LLM worker 在线（本切片未接）——升级由确定性腿兜，事件照常产。
-  assert.ok(byKey(pool, 'job_timeout:run-1'));
+  assert.ok(byKey(pool, 'job_timeout:run-1:lease'));
 });
 
 // ── 只产事件、不改业务状态（语句级事实）─────────────────────────────────────────
@@ -414,7 +476,7 @@ test('探测器隔离：agent_dead 打库失败 ⇒ 该计入 errors，其余照
   const log = makeLog();
   const summary = await tickAll(pool, { log });
   assert.match(summary.errors.agent_dead, /boom/);
-  assert.ok(byKey(pool, 'job_timeout:run-1'), '其余探测器必须照常');
+  assert.ok(byKey(pool, 'job_timeout:run-1:lease'), '其余探测器必须照常');
   assert.ok(byKey(pool, 'precheck_failed:rel-1'));
   assert.ok(log.lines.warn.some((m) => m.includes('探测器 agent_dead 异常')));
 });
@@ -424,7 +486,7 @@ test('manager 升级面失败被隔离（errors.manager，tick 仍 resolve）', 
   pool.failOn.add('FROM platform_events'); // 升级扫描腿炸
   const summary = await tickAll(pool, { log: makeLog() });
   assert.match(summary.errors.manager, /boom/);
-  assert.ok(byKey(pool, 'job_timeout:run-1'));
+  assert.ok(byKey(pool, 'job_timeout:run-1:lease'));
 });
 
 // ── 循环：不外抛、可停、可注入节拍 ─────────────────────────────────────────────
@@ -463,9 +525,9 @@ test('循环句柄形状：stop/done/settled/tick 齐备；手动 tick 走同一
   assert.equal(typeof loop.tick, 'function');
   assert.ok(loop.done instanceof Promise && loop.settled instanceof Promise);
   await loop.settled; // sleep 立即 false ⇒ 循环自然收束（首拍已跑过）
-  assert.ok(byKey(pool, 'job_timeout:run-1'), '启动即跑一拍（既有循环惯例）');
+  assert.ok(byKey(pool, 'job_timeout:run-1:lease'), '启动即跑一拍（既有循环惯例）');
   const s2 = await loop.tick();
-  assert.equal(byKey(pool, 'job_timeout:run-1').occurrence_count, 2, '手动 tick 与自动拍同实现');
+  assert.equal(byKey(pool, 'job_timeout:run-1:lease').occurrence_count, 2, '手动 tick 与自动拍同实现');
   assert.ok(s2.events.length >= 1);
 });
 
@@ -491,16 +553,56 @@ test('detectPrecheckFailures/detectNoSubmission/detectDeadAgents 的扫描上限
   assert.equal(pool.calls.find((c) => c.sql.includes('FROM containers')).params.at(-1), 9);
 });
 
-test('detectJobTimeouts：attempts 耗尽支路的 detail 记 error_code 且 lease_expired=false', async () => {
-  const pool = makeWatchdogPool({ jobTimeouts: [{
+test('detectJobTimeouts：attempts 耗尽支路的 detail 记 error_code 且 lease_expired=false；event_key 带 :exhausted 维度', async () => {
+  const pool = makeWatchdogPool({ jobTimeoutsExhausted: [{
     run_id: 'run-2', attempts: 3, max_attempts: 3, lease_until: null,
     queue_status: 'done', session_id: 'sess-2', run_status: 'failed', error: { code: 'max_attempts_exceeded' },
   }] });
   await detectJobTimeouts({ pool, now: () => T0, log: makeLog() });
-  const row = byKey(pool, 'job_timeout:run-2');
+  const row = byKey(pool, 'job_timeout:run-2:exhausted');
   assert.equal(row.detail.lease_expired, false);
   assert.equal(row.detail.error_code, 'max_attempts_exceeded');
   assert.match(row.title, /重试耗尽终态失败/);
+});
+
+test('job_timeout 两支不串键（评审③）：同一 run 租约过期与耗尽终态各自成行，台账文案不互盖', async () => {
+  // 旧形状同键 upsert 只刷 last_seen/occurrence、不刷 title/body ⇒ 后到的事实停在旧文案。
+  const pool = makeWatchdogPool({
+    jobTimeoutsLease: [{
+      run_id: 'run-9', attempts: 1, max_attempts: 3, lease_until: new Date(T0.getTime() - 60_000),
+      queue_status: 'claimed', session_id: 'sess-9', run_status: 'running', error: null,
+    }],
+    jobTimeoutsExhausted: [{
+      run_id: 'run-9', attempts: 3, max_attempts: 3, lease_until: null,
+      queue_status: 'done', session_id: 'sess-9', run_status: 'failed', error: { code: 'max_attempts_exceeded' },
+    }],
+  });
+  await detectJobTimeouts({ pool, now: () => T0, log: makeLog() });
+  const lease = byKey(pool, 'job_timeout:run-9:lease');
+  const exhausted = byKey(pool, 'job_timeout:run-9:exhausted');
+  assert.ok(lease && exhausted, '两支事实必须各自成行');
+  assert.match(lease.title, /租约超时/);
+  assert.match(exhausted.title, /重试耗尽终态失败/);
+  assert.equal(lease.detail.lease_expired, true);
+  assert.equal(exhausted.detail.error_code, 'max_attempts_exceeded');
+});
+
+test('job_timeout 不饿死（评审 nit）：租约支排序不再共用 ended_at DESC NULLS LAST，两支各带自己的 LIMIT 参数', async () => {
+  const pool = makeWatchdogPool({
+    jobTimeoutsLease: [{ run_id: 'run-1', attempts: 1, max_attempts: 2, lease_until: new Date(T0.getTime() - 60_000), queue_status: 'claimed', session_id: null, run_status: 'running', error: null }],
+    jobTimeoutsExhausted: [],
+  });
+  await detectJobTimeouts({ pool, now: () => T0, log: makeLog(), scanLimit: 13 });
+  const calls = pool.calls.filter((c) => c.sql.includes('FROM run_queue q JOIN runs r'));
+  assert.equal(calls.length, 2);
+  for (const c of calls) {
+    assert.ok(!c.sql.includes('NULLS LAST'), '共用 LIMIT 的 NULLS LAST 排序会饿死 ended_at 恒 NULL 的租约行');
+    assert.equal(c.params.at(-1), 13, '两支各自吃满 scanLimit');
+  }
+  const leaseCall = calls.find((c) => c.sql.includes("q.status = 'claimed'"));
+  const exhCall = calls.find((c) => c.sql.includes("q.status = 'done'"));
+  assert.ok(/ORDER BY q\.lease_until ASC/.test(leaseCall.sql), '租约支从最早过期的吃起（不被 LIMIT 挤尾）');
+  assert.ok(/ORDER BY r\.ended_at ASC/.test(exhCall.sql), '终态支从窗内最老吃起，不被 LIMIT 静默挤掉');
 });
 
 test('WATCHDOG_EVENT_TYPES 与 §3.6 举例类型逐字对表（§3.6 加 manager_escalation 由 platform-manager 产出）', async () => {
