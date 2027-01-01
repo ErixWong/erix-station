@@ -408,15 +408,16 @@ test('真库竞态：终态化先占 runs 锁 ⇒ beginCall 阻塞后看见终�
   });
 });
 
-test('真库竞态：beginCall 先提交 ⇒ 并发跑的 terminateActiveRuns 一定把它 cancelled（run_end 后无 pending/无新事件）', { skip: SKIP }, async () => {
+test('真库：beginCall 先提交 ⇒ terminateActiveRuns 一定把它 cancelled（run_end 后无 pending/无新事件）', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
     const { userId, sessionId, runId } = await seed(pool, { login: 'atcdb-race-win' });
     const relay = makeRelay(pool);
-    // 故意不 await 两者：谁先提交都行，判据是「事后既无 pending，也无排在 run_end 之后的事件」。
-    const begun = relay.beginCall({ sessionId, runId, actorId: userId, toolName: 'race', args: {} });
-    const ending = terminateActiveRuns(pool, { userId, log: NO_LOG });
-    const { callId } = await begun;
-    const runEnds = await ending;
+    // 确定性顺序（评审 cp-2701011857 非阻断项：并发起跑时若 terminate 先拿锁，beginCall 会走拒插分支，
+    // 旧写法 await begun 拿不到 callId 会假红）。这里先等 beginCall 提交完 pending，再跑 terminate；
+    // 「终态先占锁」那一半由上面的真库竞态用例（holder FOR UPDATE 阻塞 beginCall）单独钉住。
+    const { callId } = await relay.beginCall({ sessionId, runId, actorId: userId, toolName: 'race', args: {} });
+    assert.ok(callId, 'beginCall 已提交 pending 行');
+    const runEnds = await terminateActiveRuns(pool, { userId, log: NO_LOG });
 
     assert.equal(runEnds.length, 1);
     assert.equal((await readCall(pool, callId)).status, 'cancelled', '先落账的行被终态事务扫到');
