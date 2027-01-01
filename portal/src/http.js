@@ -61,6 +61,7 @@ import * as loginEmailCode from './login-email-code.js'; // #449：登录第二�
 import * as passwordReset from './password-reset.js'; // #1034：自助重设口令（忘记口令）的码与事务（本文件只管 HTTP 与发信）
 import { passwordResetCodeMessage } from './mail-templates.js'; // #1034：重设口令验证码邮件（第三套单语模板，与登录码/测试信同口径）
 import * as apiTokens from './api-tokens.js'; // #736：API 令牌（Bearer 认证缝 + 管理台签发/吊销）
+import { cancelPortalRunsForToken } from './agent-run.js'; // #1362 3c-2（§7.1）：吊销时取消该令牌会话的在途 portal run
 import * as tlsCert from './tls-cert.js'; // #456：管理台证书生命周期（上传/校验/回滚）
 import * as delegation from './delegation.js'; // 子 run（delegation）读侧：名册 + 账本两个只读端点
 import * as macroRoutes from './macro-routes.js'; // #526：宏平台 HTTP 业务层（if 链只做「匹配+鉴权+转发」，不再撑大本文件）
@@ -2386,6 +2387,8 @@ async function handleUserApiTokens(req, res, ctx, match) {
   // DELETE /api/admin/users/<login>/tokens/<id> ⇒ 吊销（幂等）。
   if (rawId && method === 'DELETE') {
     const tokenId = decodeAdminUserUuid(rawId);
+    // 顺序就是安全口径：先提交 `revoked_at`（下一个请求立刻被认证缝挡住，fail-closed），
+    // 再取消这把令牌的在途 run（§7.1）——反序会出现「run 已停但新请求还能进来」的窗口。
     const result = await apiTokens.revokeToken(pool, { userId: targetUserId, tokenId });
     if (result.outcome === 'missing') throw new HttpError(404, 'not_found', '令牌不存在', { en: 'Token does not exist' });
     if (result.outcome === 'revoked') {
@@ -2396,7 +2399,20 @@ async function handleUserApiTokens(req, res, ctx, match) {
         details: { token_id: tokenId, name: result.name, user: login },
       }).catch(() => {});
     }
-    return sendJson(res, 200, { status: 'revoked', already_revoked: result.outcome === 'already' });
+    // #1362 3c-2：吊销必须同时取消这把令牌的在途 agent-api run（queued/running/cancelling）与其
+    // pending 工具调用（§7.1）。`already` 也调：幂等重删不应留下「先前那次取消失败」的残腿。
+    // 失败只告警不冒 500：吊销这个安全事实已提交，不能因收尾失败被反向推翻（口径同 offboard 的
+    // `terminateActiveRuns`）。残余**有人接手**：helper 内每 run 先重试一次、仍失败置 `cancelling`，
+    // 而执行器每拍调 `cancelRunsOfRevokedTokens` 扫所有「属主令牌已吊销」的活跃 run ⇒ 最迟下一拍收敛。
+    let runsCancelled = 0;
+    try {
+      runsCancelled = (await cancelPortalRunsForToken(pool, {
+        tokenId, actorId: actor.user.id, log: ctx.log ?? console,
+      })).length;
+    } catch (err) {
+      (ctx.log ?? console).warn?.(`[http] 吊销后取消在途 run 失败（token ${tokenId}）：${err?.message ?? err}`);
+    }
+    return sendJson(res, 200, { status: 'revoked', already_revoked: result.outcome === 'already', runs_cancelled: runsCancelled });
   }
 
   throw methodNotAllowed();

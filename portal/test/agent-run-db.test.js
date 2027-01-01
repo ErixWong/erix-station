@@ -28,7 +28,7 @@ async function withFreshDb(fn) {
   return fixture.withFreshDatabase((ctx) => fn(ctx.pool, ctx), { log: () => {}, poolMax: 6 });
 }
 
-/** 种子：fde 账号 + 活绑定（litellm + api_key + main_model_name）+ 一个 agent_api 会话。 */
+/** 种子：fde 账号 + 活绑定 + 一个 agent_api 会话（subject_id = **真活令牌 id**）。 */
 async function seed(pool, { login }) {
   const roleRow = await pool.query('SELECT id FROM roles WHERE name = $1', ['fde']);
   const roleId = roleRow.rows[0]?.id;
@@ -44,13 +44,17 @@ async function seed(pool, { login }) {
      VALUES ($1, 'litellm', 'key-1', $2, 'active', 1, 'litellm-cred', 'sk-test-virtual-key', 'gpt-test-main', 'gpt-test-main')`,
     [userId, `alias-${login}`],
   );
+  // #1362 3c-2（评审 cp-2701020232-tmy58q）：agent_api 会话的 `subject_id` 在现实里**就是** api_tokens.id；
+  // 而拾取现在按「令牌已吊销 / 已失踪 ⇒ 不拾」筛（fail-closed）。早期夹具写的 `subject-<login>` 是个
+  // 不存在的令牌 ⇒ 会被新谓词正当挡掉。所以这里真插一枚活令牌并拿它的 id 当 subject。
+  const tokenId = await insertToken(pool, { userId, name: `t-${login}` });
   const sess = await pool.query(
     `INSERT INTO chat_sessions (user_id, title, title_source, status, origin, subject_type, subject_id, mode, cwd, project_id, kind)
      VALUES ($1, '', 'auto', 'active', 'agent_api', 'agent_api', $2, 'writable', NULL, NULL, 'main')
      RETURNING id, last_seq`,
-    [userId, `subject-${login}`],
+    [userId, String(tokenId)],
   );
-  return { userId, sessionId: sess.rows[0].id };
+  return { userId, sessionId: sess.rows[0].id, tokenId };
 }
 
 async function seedQueuedRun(pool, { userId, sessionId, status = 'queued' }) {
@@ -81,6 +85,21 @@ function makeFakeSpawn() {
   return { spawnWorker, registry };
 }
 const NO_LOG = { warn() {}, info() {}, error() {} };
+
+/** 真插一行 api_tokens（只给必填列，其余走默认）；返回令牌 id。 */
+async function insertToken(pool, { userId, name, revoked = false }) {
+  const r = await pool.query(
+    `INSERT INTO api_tokens (user_id, name, token_hash, revoked_at)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id`,
+    [userId, name, `hash-${name}-${crypto.randomUUID()}`, revoked ? new Date() : null],
+  );
+  return r.rows[0].id;
+}
+
+async function statusOf(pool, runId) {
+  return (await pool.query(`SELECT status FROM runs WHERE id = $1`, [runId])).rows[0]?.status;
+}
 const immediateTimers = () => ({
   setInterval: (f, m) => setInterval(f, m), clearInterval: (i) => clearInterval(i),
   setTimeout: (f, m) => setTimeout(f, m), clearTimeout: (i) => clearTimeout(i),
@@ -201,5 +220,40 @@ test('真库：durable round_end 落 run_events、assistant_delta 不落库（�
     assert.ok(types.includes('round_end'), 'durable round_end 应落 run_events');
     assert.ok(!types.includes('assistant_delta'), 'assistant_delta 不落库');
     assert.ok(types.includes('run_end'), 'run_end 落库');
+  });
+});
+
+// #1362 3c-2（评审 cp-2701020232-tmy58q）：拾取谓词在**真 PG** 上确实排除「已吊销 / 令牌已失踪」的
+// agent_api 会话。顺带钉住类型口径：`chat_sessions.subject_id` 是 text（`seed()` 写的就是非-uuid 的
+// `subject-<login>`，真库里跑通即证明 SQL 没有把 text 反向 cast 成 uuid 而炸 22P02）。
+test('真库：拾取跳过已吊销令牌与失踪令牌的会话，未吊销的照常起 Worker', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const gone = await seed(pool, { login: 'pickgone' });
+    const alive = await seed(pool, { login: 'pickalive' });
+    const missing = await seed(pool, { login: 'pickmissing' });
+    const tokGone = await insertToken(pool, { userId: gone.userId, name: 't-gone', revoked: true });
+    const tokAlive = await insertToken(pool, { userId: alive.userId, name: 't-alive' });
+    await pool.query(`UPDATE chat_sessions SET subject_id = $2 WHERE id = $1`, [gone.sessionId, String(tokGone)]);
+    await pool.query(`UPDATE chat_sessions SET subject_id = $2 WHERE id = $1`, [alive.sessionId, String(tokAlive)]);
+    await pool.query(`UPDATE chat_sessions SET subject_id = $2 WHERE id = $1`, [missing.sessionId, crypto.randomUUID()]);
+    const runGone = await seedQueuedRun(pool, { userId: gone.userId, sessionId: gone.sessionId });
+    const runAlive = await seedQueuedRun(pool, { userId: alive.userId, sessionId: alive.sessionId });
+    const runMissing = await seedQueuedRun(pool, { userId: missing.userId, sessionId: missing.sessionId });
+
+    const { spawnWorker, registry } = makeFakeSpawn();
+    const ex = createPortalRunExecutor({ pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+    try {
+      await ex.tick();
+      // 已吊销：拾取不拾它，同一拍兜底扫直接把它收敛（两者都不该起 Worker）。
+      const goneRow = (await pool.query(`SELECT status, termination FROM runs WHERE id = $1`, [runGone])).rows[0];
+      assert.equal(goneRow.status, 'finished', '已吊销令牌的 queued run 不拾取，而是被兜底扫收敛');
+      assert.equal(goneRow.termination?.reason, 'aborted');
+      assert.equal(await statusOf(pool, runMissing), 'queued', '令牌行已失踪 ⇒ fail-closed 同样不拾（兜底扫也看不见它）');
+      assert.equal(await statusOf(pool, runAlive), 'running', '未吊销令牌的照常拾取（没有过度排除）');
+      assert.ok(!registry.has(runGone) && !registry.has(runMissing), '绝不能给它们起 Worker（拾了就会起）');
+      assert.ok(registry.has(runAlive), '拾取到的才起 Worker');
+    } finally {
+      await ex.stop();
+    }
   });
 });
