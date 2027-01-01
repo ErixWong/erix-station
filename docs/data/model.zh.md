@@ -46,6 +46,8 @@ DDL 全局约定（schema.sql 头部亦有注）：
 | 用户下线 | `fde_offboarding`（migration 0013） | 规格 §7.3 / issue #110 |
 | 用户空间物化 | `materialize_outbox` / `materialize_revisions` | user-space.md §7.1（A7 定稿） |
 | 事件平台（宏） | `macro_templates` / `macro_assignments` / `macro_runs`（migration 0035） | issue #524（W1 数据层）/ 09-observability.md §7 / 07-surfaces-and-panel.md §2.3 |
+| 应用货架（注册表、文档、工作流、端口认领） | `applications` / `application_docs` / `application_doc_revisions` / `application_transitions` / `application_releases` / `application_issues` / `application_port_claims`（迁移 `0081`） | issue #1244 切片 2 / application-shelf.md §2.2–§3.4 |
+| 平台事件收件箱 | `platform_events`（迁移 `0081`） | issue #1244 切片 2 / application-shelf.md §3.6 |
 | 迁移台账 | `schema_migrations` | deploy-contract.md §3（A6 定稿） |
 
 ---
@@ -74,6 +76,8 @@ DDL 全局约定（schema.sql 头部亦有注）：
 | `internet_access_enabled` | boolean `NOT NULL DEFAULT true`（迁移 `0060`，issue #1163）：按用户的「外网访问」开关。`true` = 允许该用户访问外网（= **今天的现状**），`false` = 只允许内网——**执行已落地**：portal reconciler 生成 `rules.v4`，宿主 `deploy/firewall/` 的 systemd 单元按该用户 FDE 子网应用（前提是宿主已装该单元，见 `deploy/firewall/README.md`）；把用户翻成受限即立即断开其既有出站连接。**默认 `true` ⇒ 零行为变化、零回填**（存量行靠 DEFAULT 得到 `true`，迁移 `0060` 不写 `UPDATE`）。谁能改：只有 `PATCH /api/admin/users/:id`；`createUser` **不接受**该入参（新建吃默认值），且**重新开户（同名 `disabled` 行重新激活）显式置回 `true`**——权限不跨任期继承，这一位回到默认值（与 `file_upload_enabled` 的显式清零同一理由，只因默认值是 `true` 而方向相反）。消费方：管理台用户 DTO（`admin.js#safeUser`，portal.md §2.6 / §12），以及 portal reconciler 据这一位生成的宿主防火墙规则 |
 | `locale` | per-user 账号级语言偏好（迁移 `0048` 建列 `VARCHAR(8)`，**迁移 `0058` 起 `NOT NULL DEFAULT 'zh-CN'`**，issue #828 P1）：存量 `NULL` 由 `0058` 回填成 `'zh-CN'` 并把列设成非空 ⇒ **「没设过」/「跟随浏览器」这一状态在库里已不存在**；合法值只收 `zh-CN` / `en` 两档。**值域不写 DB CHECK**（同 `0036`/`0046` 分层：写进 CHECK，「DB 值非法 ⇒ 读侧归一为 `null`」那条判据在真机上就进不去），归一化交写侧白名单 `db.js#normalizeUserLocale`（`en-US`/`en-GB`→`en`、`zh`/`zh-Hans`/`zh_CN`→`zh-CN`；`null`/空串/非字符串一律**拒收** `{ok:false}`）。优先级（前后端同序）：账号值 > cookie > localStorage > 浏览器语言 > `zh-CN`——`0058` 后账号值必填，后几档只剩界面语言的 cookie/localStorage 回退。谁能改：本人 `PATCH /api/me/locale` 或管理员 `PATCH /api/admin/users/:id`（`createUser` 不接受该入参，新用户取列默认 `'zh-CN'`）。**服务端不查库定语言**（库是跨设备真相、cookie 是每请求载体，登录后由前端把前者灌进后者）。消费方：登录响应与 `GET /api/me` 的 user DTO 带 `locale`（`'zh-CN'` \| `'en'`；DTO 原样透传库列原文 `row.locale ?? null`、不做归一——列无 DB CHECK，手工写进脏值会原样透出；P2 前端据此落 cookie；portal.md §2.6） |
 | `auth_epoch` | bigint `NOT NULL DEFAULT 0`（迁移 `0055` + `0056`，issue #1082 / #1087）：per-user 的**认证版本号**。**所有**改口令路径都在「换 `password_hash` 的同一个事务」里 bump 它（`auth_epoch = auth_epoch + 1`）**并作废该用户全部未消费的 `login_pending`** —— 三条路径：`passwordReset.completePasswordReset`（§2.3c 自助重设）、`admin.resetUserPassword`（§12 管理员重置）、`admin.changeOwnPassword`（§2.6a 本人改密），共用入口是 `auth.bumpAuthEpoch(client, userId)`。#1087 之前只有自助重设会 bump ⇒ 被盗账号被管理员重设后，攻击者手上那枚已建 pending、未完成二因素的半程登录照样能换出会话。版本号在**凭据验证那一刻**取得：口令步从 `authenticate` 同一行读回，二因素步经 `login_pending.auth_epoch` 携带、由 `consumePendingToken` 原样带回；`createSession` 以 `INSERT … SELECT … WHERE u.auth_epoch = $n` 条件插入，同时把该值写进 `login_sessions.auth_epoch`。凭据验证之后的任一时刻被 bump（三步 `校验 / 消费 / 建会话` **不共事务**，所以重设那条 `UPDATE login_pending SET used_at WHERE used_at IS NULL` 既命中不到已消费的 pending，也碰不到尚未创建的）⇒ INSERT 命中 0 行 ⇒ `createSession` 返回 `null` ⇒ 登录路径 401 且**不发会话 cookie**，而不是用一纸过期的凭据证明铸出会话。读取会话也被卡（`findSessionUser` 比 `s.auth_epoch = u.auth_epoch`）：这挡的是**写偏斜**——READ COMMITTED 下那条 INSERT 的快照可能取在重设提交**之前**（看到旧值 ⇒ 插得进去），而重设的 `UPDATE login_sessions … WHERE revoked_at IS NULL` 又看不见这笔未提交的行 ⇒ 会话活得比重设还久；读取时的比对把它变成 401。读取时那道**不替代**插入时那条（第一道挡正常竞态，第二道挡偏斜）。选型上**不用行锁**（行锁会把锁放到登录热路径上、把同账号的并发登录串起来）。`0` = 从未重设（存量行的 DEFAULT，存量账号不受影响） |
+| `supervisor_id` | uuid 可空，**自引用 FK `REFERENCES users (id) ON DELETE RESTRICT`，带 `CHECK (supervisor_id IS NULL OR supervisor_id <> id)`**（迁移 `0081`，application-shelf §3.2）：本账号的**直属上级**（主管页签与审批路由走的那条上级森林边）。`NULL` = **无上级**——内置 admin 居顶层是惯例，**不是**存出来的「root 标志」也不是角色，本列无默认值。只算**直属**下级（`WHERE supervisor_id = me`），不做递归闭包（多级树不在 SQL 里展开）。`ON DELETE RESTRICT` 是有意选型：删/退账号必须**先显式改挂其下级**（DB 拒绝静默孤儿化）。自环以外的成环检测（长度 ≥2）归**应用侧**——DB 只钉住廉价可机械判定的形状。读路径：`GET /api/me/reports` 类列表（切片 4+）；**切片 2 无消费方**（本迁移只落列，UI/工作流是后续切片）。背面是部分索引 `users_supervisor_idx (supervisor_id) WHERE supervisor_id IS NOT NULL`（NULL 行不入索引）。 |
+| `account_type` | text `NOT NULL DEFAULT 'human'`，带 `CHECK (account_type IN ('human', 'service'))`（迁移 `0081`，application-shelf §3.5）：这一行是**哪类主体**——会登录、可当审批人/可挂上级边的自然人（`human`），还是服务账号（runner / 自动化身份，`service`）。DEFAULT 意味着**存量行全部是 `human`，零回填**（迁移不写 `UPDATE`）。它只承载主体**类别**（登录资格、上级/审批人资格、组织选择器、审计角色语义）；**容器存在性是正交事实**（`containers` / `fde_name`——服务账号也可以拥有 FDE 容器，人类也可以没有）。**建号时固定、此后不变**（无转换路径、无更新路由 ⇒ 「不可变」是应用侧约束，无 DB 触发器）；**只两类**，第三类已被明确否掉。消费方随 application-shelf 各切片到来（审批人资格、组织选择）；**切片 2 零消费者** |
 
 **状态机**：常规账号 `active → disabled`；Git 开户 `active → awaiting_credential → active`（必须写入指定 host 的 PAT）；offboarding 可从任一态转为 `disabled`。
 产生方：onboarding workflow / Git credential 管理 / 对账任务；消费方：登录、forward-auth、容器调度（仅 `active` 可运行）。
@@ -194,14 +198,16 @@ cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`r
 | `port` | 容器内 dev 端口，baseline 的 `CHECK (port BETWEEN 4000 AND 4999)` **已被迁移 0019 换成按状态分支**：活行 `BETWEEN 22000 AND 29999`（全局号池，#246），`state='released'` 行放宽到 `BETWEEN 4000 AND 29999` 以保留历史号码；原 3001 code-server / 3000 runner 内部 API 容器固定端口角色均已取消（规格 §12.3，issue #71 / issue #3 评论，决策者 2026-09）——容器平台通道零监听，不入表 |
 | `hostname` / `url` | 由 portal **与 Traefik 路由同源生成**（规格 §8.1）；前端只展示/跳转 `url`，永不拼接（portal.md §8-4） |
 | `exposure` | `private`（默认）/ `org-visible` / `public`（规格 §6.5；非 admin 申请 `public` 被拒，portal.md §4.7） |
+| `last_accessed_at` | `timestamptz` 可空（**迁移 `0081` 新增**，application-shelf §10.3）：本条分配**上一次被 forwardAuth 放行的预览 HTTP 访问**的时刻——`NULL` = 从未经平台入口被访问过。它**只覆盖经 Traefik 进来的流量**（容器内直连不算），所以是预览使用信号，**不是**网络审计。写侧自节流（同一分配两次写 ≥ 60s），busy 的预览不会把每个请求变成一句 `UPDATE`。无默认值、零回填（存量行保持 `NULL`）；切片 2 零消费方——预定消费方是 `application_port_claims` 的闲置端口报表（application-shelf §10.3，后续切片）。 |
 | `state` | 状态机见 §2.2 |
 
 **唯一性设计（本表核心）**：
 
-- `port_allocations_live_port_key`：部分唯一索引 `(fde_id, port) WHERE state <> 'released'`——同一 FDE 容器内一个端口同一时刻至多一条未释放分配；**并发申请靠它 + 事务兜底**（规格 §8.1），释放后端口可复用。
-- `port_allocations_live_global_port_key`（**迁移 0019 新增**，#246）：部分唯一索引 `(port) WHERE state <> 'released'`——端口在**全部活行范围内**唯一（跨 FDE 不重叠是硬不变式，由 DB 而非应用层保证）；`released` 行不占位 ⇒ 号码可回收复用。写侧 `ON CONFLICT` 仍需带谓词指向 `(fde_id, port)` 那条（同 FDE 幂等），跨 FDE 撞号则由本索引抛 `23505`。
+- `port_allocations_live_port_key`：部分唯一索引 `(fde_id, port) WHERE state <> 'released'`——同一 FDE 容器内一个端口同一时刻至多一条未释放分配；**并发申请靠它 + 事务兜底**（规格 §8.1），释放后端口可复用。**这就是终形口径**（application-shelf §10.1）：端口**按 FDE 唯一**，因为端口活在 FDE 自己的 network namespace 里、从不 publish 到宿主（不变式 1 / 决策 D4）。
+- ~~`port_allocations_live_global_port_key`~~（**迁移 0019 为 #246 新增**，**已由迁移 `0081` 摘除**）：它曾是部分唯一索引 `(port) WHERE state <> 'released'`，让端口**在全部活行范围内**唯一。application-shelf §10.1 把「按 FDE 唯一」定为终形（「the old global unique port index … superseded and removed」），所以 `0081` 跑 `DROP INDEX IF EXISTS port_allocations_live_global_port_key`。**要记住的后果**：摘索引后跨 FDE 撞同号**不再是** `23505`——路由安全仍成立，因为 hostname 依旧全局唯一（`port_allocations_live_hostname_key`），而块分配器的应用侧规则（`portalloc.js` 的 `preview_port_block_taken` 翻译路径）归切片 8。baseline 的 `port_allocations_live_port_key` **原样保留**（它是 0018 的幂等冲突目标）；`0081` 的守卫双向自证（全局那把已没、按 FDE 那把仍在）。
+- `port_allocations_id_fde_port_uq`（**迁移 `0081` 新增**）：`UNIQUE (id, fde_id, port)`——`id` 本身已唯一，这把索引**只**为支撑 `application_port_claims` 的复合 FK 而存在（见 §1.59），对本表自己的行不添新约束。
 - `port_allocations_live_hostname_key`：活跃 hostname 全局唯一——forward-auth 按 hostname 精确查（portal.md §2.7 第 1 步），「路由表里没有 = 不可达」（原理二）。
-- `port_allocations_reaper_idx`：支撑 reaper 回收 `released_at` 过期项（规格 §8.2）。
+- `port_allocations_reaper_idx`：支撑 reaper 回收 `released_at` 过期项（规格 §8.2）。⚠️ `0081` 之后，reaper 将来那句硬删多了**前置条件**：`application_port_claims.port_allocation_id`（加两条复合 FK）引用这些行，被 claim 引用的 released 行**删不掉**（`23505`）——见 §4。
 
 ### 1.10 `transcript_rounds` — 第②层：canonical 消息
 
@@ -839,10 +845,12 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 | `proc_started_at` | `timestamptz` | 可空 | 进程启动时刻（`/proc/<pid>/stat` 换算） |
 | `observed_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 最后一次采样到它的时刻（新鲜度窗口读侧判定） |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建行时刻 |
+| `listen_addr` | `text` | 可空（**迁移 `0081` 新增**，application-shelf §3.4/§10.2） | 从 `/proc` 原样看到的 socket 监听地址——故意用 `text` 而**不是** `inet`：观测表存原始事实，而 `inet` 会拒/改写野外见到的形态（IPv6 zone id 最典型）。归一与判定归读侧 |
+| `is_loopback` | `boolean` | 可空（**迁移 `0081` 新增**） | 采样侧的结论（`127.0.0.0/8` / `::1` → `true`），随原始地址一起报。**两列都故意可空**：`NULL` = 未采样/不完整，而扫描器的 **kill 安全闸**要求观测完整才允许杀——不完整的行只能告警不能杀 |
 
-**值域 / 状态机**：`port ∈ [1, 65535]`；无状态机（观测流，新鲜度由读侧按 `observed_at` 判）。
+**值域 / 状态机**：`port ∈ [1, 65535]`；无状态机（观测流，新鲜度由读侧按 `observed_at` 判）。`0081` 之后 `listen_addr` / `is_loopback` 这一对将「听回环」与「对外放」分开（application-shelf §10.2），`NULL` 的语义是「不知道」而不是「不是回环」。
 
-**谁写谁读**：写 = `portal/src/portalloc.js` / `portal/src/materializer.js`（心跳落观测）；读 = `portal/src/routesdrift.js`（路由漂移对账）。
+**谁写谁读**：写 = `portal/src/portalloc.js` / `portal/src/materializer.js`（心跳落观测）；读 = `portal/src/routesdrift.js`（路由漂移对账）。两个新列在切片 2 **尚未有人产、尚无人消费**——扫描器侧的上报与对外放判定归后续接线的那个切片（§10.2）。
 
 ### 1.38 `preview_miss_stats` — 预览未命中的按天计数（issue #366，migration 0023）
 
@@ -1268,18 +1276,18 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 ### 1.55 设计草案表与列（未落地项尚未实现）
 
-> 形状与理由的真值：`docs/design/application-shelf.md` §3.2/§3.6、`docs/design/checklist-gate.md` §4、`docs/design/agent-api.md` §4。本节**列出的未落地项**尚未进入 `schema.sql` 或 `deploy/migrations/`；各自切片开工时通过自己的编号迁移落地，已落地项已在文中就地标注（见 §1.3 / 对应章节）。（已落地项：`api_tokens.kind/container_id/name` 走 `0074` —— 见 §1.3；`chat_sessions.subject_type/subject_id/mode` expand 可空列走 `0075` —— 约束待后续。）
+> 形状与理由的真值：`docs/design/application-shelf.md` §3.2/§3.6、`docs/design/checklist-gate.md` §4、`docs/design/agent-api.md` §4。本节**列出的未落地项**尚未进入 `schema.sql` 或 `deploy/migrations/`；各自切片开工时通过自己的编号迁移落地，已落地项已在文中就地标注（见 §1.3 / 对应章节）。（已落地项：`api_tokens.kind/container_id/name` 走 `0074` —— 见 §1.3；`chat_sessions.subject_type/subject_id/mode` expand 可空列走 `0075` —— 约束待后续；**八张 `application_*` / `platform_events` 新表 + `users.supervisor_id` / `users.account_type` + `port_observations` / `port_allocations` 的列走 `0081` —— 见 §1.59、§1.1、§1.9 与 §1.37**。）
 
-**有序 ID 前缀（计划）**：`app` applications、`atr` application transitions、`rel` application releases、`apc` application port claims、`doc` application docs、`dcr` application doc revisions、`ais` application issues、`evl` checklist evaluations、`ckl` checklists、`cln` checklist lines、`clr` checklist results、`atc` agent tool calls、`evt` platform events。**`atc` 已实现**（issue #1354 切片 0）：生成器是 `portal/src/id.js`（`newID` / `newId('atc')` ⇒ `atc_` + 16 = 总长 20），依据全局 §3.4 / 冷层 `id-convention.md` 参考实现；上面其余前缀仍是计划态（生成器未接）。
+**有序 ID 前缀**：~~`app` applications、`atr` application transitions、`rel` application releases、`apc` application port claims、`doc` application docs、`dcr` application doc revisions、`ais` application issues、`evt` platform events~~ —— **八个均已实现**（issue #1244 切片 2，迁移 `0081`），`atc`（issue #1354 切片 0）也已实现。生成器是 `portal/src/id.js`（`newID` / `newId(prefix)` ⇒ `<prefix>_` + 16 = 总长 20），依据全局 §3.4 / 冷层 `id-convention.md` 参考实现；**已落地前缀全部登记在 `ID_PREFIXES`，未登记前缀抛错**（拼错前缀必须在调用当场炸，而不是让脏前缀 ID 落进表里再考古）。每张已落表的 `id` 列 DDL CHECK 都由同一模块导出的 `ID_BODY_PATTERN_SOURCE` 拼出，`portal/test/application-schema.test.js` 逐字回验——**DDL 与生成器是同一把尺，不是两份手抄**（比生成器严会当场拒真实写入，比它松则失去兜底）。**剩下的计划前缀是 `evl` / `ckl` / `cln` / `clr`**（checklist-gate 草案；各自迁移落地时再登记）。
 
 **计划新增的表**：
-- `applications` —— application 注册表（application-shelf §3.2）。
-- `application_docs` / `application_doc_revisions` —— owner 拥有的文档 + append-only 修订（application-shelf §3.2/§8.2.1）。
-- `application_transitions` / `application_releases` —— 流转与发版流程；`application_releases` 带 `precheck_run_id`、`precheck_attempts`、`precheck_note`（无 `doc_refresh_run_id`），无 checklist 列（application-shelf §9.2）。
-- `application_issues` —— `ais_` 有序 ID；`severity`（`blocking` | `advisory`）、`evaluation_id`、`line_key`，部分 `UNIQUE(evaluation_id, line_key)`（application-shelf §3.2）。
-- `application_port_claims` —— 每 FDE 端口 claim 注册表（application-shelf §10）。
-- `checklists` / `checklist_lines` / `checklist_evaluations` / `checklist_results` —— checklist 定义（master-detail）与运行时评估/结果（master-detail），`UNIQUE(evaluation_id, line_key)`、`UNIQUE(scope, applies_to, version)`、`UNIQUE(checklist_id, line_key)`（checklist-gate §4）。
-- `platform_events` —— 管理员 inbox 的高级平台事件（application-shelf §3.6）。
+- ~~`applications` —— application 注册表（application-shelf §3.2）。~~ —— **已落地**（迁移 `0081`），见 §1.59。
+- ~~`application_docs` / `application_doc_revisions` —— owner 拥有的文档 + append-only 修订（application-shelf §3.2/§8.2.1）。~~ —— **已落地**（迁移 `0081`），见 §1.59。
+- ~~`application_transitions` / `application_releases` —— 流转与发版流程；`application_releases` 带 `precheck_run_id`、`precheck_attempts`、`precheck_note`（无 `doc_refresh_run_id`），无 checklist 列（application-shelf §9.2）。~~ —— **已落地**（迁移 `0081`），见 §1.59。
+- ~~`application_issues` —— `ais_` 有序 ID；`severity`（`blocking` | `advisory`）、`evaluation_id`、`line_key`，部分 `UNIQUE(evaluation_id, line_key)`（application-shelf §3.2）。~~ —— **已落地**（迁移 `0081`），见 §1.59（`evaluation_id` **故意无 FK**——`checklist_evaluations` 未落地）。
+- ~~`application_port_claims` —— 每 FDE 端口 claim 注册表（application-shelf §10）。~~ —— **已落地**（迁移 `0081`），见 §1.59（分配器 / 配额 / 审批流程归切片 8）。
+- `checklists` / `checklist_lines` / `checklist_evaluations` / `checklist_results` —— checklist 定义（master-detail）与运行时评估/结果（master-detail），`UNIQUE(evaluation_id, line_key)`、`UNIQUE(scope, applies_to, version)`、`UNIQUE(checklist_id, line_key)`（checklist-gate §4）。**仍未落地（无迁移）**。
+- ~~`platform_events` —— 管理员 inbox 的高级平台事件（application-shelf §3.6）。~~ —— **已落地**（迁移 `0081`），见 §1.59（生产者 / 收件箱 UI 是后续切片）。
 - `agent_tool_calls` —— **已落地**（issue #1354 切片 0，迁移 `0080`）：`atc_` 有序 ID，portal 执行器 run 的调用方工具中转行（`agent-api` §4.3）；与现有 `tool_calls` 表不重叠。落地形状见 §1.58。
 
 **计划新增的既有表列**：
@@ -1287,7 +1295,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 - `chat_sessions.subject_type` / `subject_id` / `mode` —— **已落地**（`0075-chat-sessions-subject.sql` 可空 expand 列；约束/回填留给 application-shelf 切片 2 的 contract 段；`agent_api` session 将用 `subject_type='agent_api'`、`subject_id=api_tokens.id`、`origin='agent_api'`）。
 - ~~`api_tokens.kind` / `container_id` / `name` 可空 + 部分唯一索引~~ —— **已落地**（`0074`，见 §1.3）。
 - `git_light_snapshots.facts.repos[].head_sha`（计划中的白名单新增；`idea → project` 本地 HEAD 钉死来源，checklist-gate §3.3）。
-- `users.supervisor_id`、服务账号字段（`users.account_type` = `human` | `service`，创建后不可改；有没有容器仍由 `containers` / `fde_name` 正交表达——application-shelf §3.5）、`application_*` 迁移列（application-shelf §13 切片 2）。
+- ~~`users.supervisor_id`、服务账号字段（`users.account_type` = `human` | `service`，创建后不可改；有没有容器仍由 `containers` / `fde_name` 正交表达——application-shelf §3.5）、`application_*` 迁移列（application-shelf §13 切片 2）。~~ —— **全部已落地**于 `0081`：两列 `users` 列见 §1.1，`port_observations.listen_addr` / `is_loopback` 见 §1.37，`port_allocations.last_accessed_at` 与**已摘除**的 `port_allocations_live_global_port_key` 见 §1.9，八张新表见 §1.59。既有表上仍未落地的只剩上面那条 checklist-gate 项。
 
 ---
 
@@ -1343,6 +1351,30 @@ portal 执行器的 run 路径（agent-api 切片 ≥1）会调用*调用方提�
 **`runs.executor` / `runs.tool_snapshot`**（同一迁移 `0080`）：`runs.executor text NOT NULL DEFAULT 'container'` 带 CHECK `executor IN ('container', 'portal')`（约束用 `pg_constraint` 守卫的 `DO` 块幂等加 —— Postgres 无 `ADD CONSTRAINT IF NOT EXISTS`）；`runs.tool_snapshot jsonb`（可空）在创建时冻结本 run 的工具清单（§4.4）。默认 `container` 使每一个存量 run 保持容器执行（纯 expand）。
 
 **切片 0 边界**：迁移 `0080` 只铺设 DDL；尚无 `/api/agent/*` 路由、Worker 执行器、`agent_tool_calls` 写入逻辑与 `appendUserTurn(mode:"pending")` 切换（均为后续切片）。
+
+### 1.59 应用货架的表（issue #1244 切片 2，迁移 `0081`）
+
+> 来源：增量迁移 [`deploy/migrations/0081-application-shelf-schema.sql`](../../deploy/migrations/0081-application-shelf-schema.sql) —— 唯一来源；baseline `docs/data/schema.sql` 冻结，**不含**本节的任何表与列。设计：`docs/design/application-shelf.md` §2.2 / §3.1–§3.6 / §10.1（这份 DDL 的唯一依据）。
+
+八张表在此落地，主键一律 **有序 ID**（`varchar(32)`，取值 = `<prefix>_` + 16 字符，出自 `portal/src/id.js`；每列的 CHECK 由该模块导出的 `ID_BODY_PATTERN_SOURCE` 拼出，被 `portal/test/application-schema.test.js` 逐字钉住）。这些列的时间戳全部**由应用侧写入** —— DDL 不给任何一列写 `DEFAULT CURRENT_TIMESTAMP` / `now()`（与 `0080` 同一裁决）。FK 动作照站内约定（**普通引用、无 `CASCADE`**），唯一有意的例外是 `users.supervisor_id … ON DELETE RESTRICT`（§1.1）。切片 2 **只落 schema**：无路由、无写路径、无 UI，也没有数据迁移（application-shelf §12 那份一次性改名/回填/路由重生成指南是切片 2 的另一半运行时动作，随切片 8 落地）。
+
+**`applications`**（`app_`）—— 注册表**就是**真值（§3.1）：有行无目录 = 报错，有目录无行 = 不上货架。`display_name text NOT NULL`（任意文本，短 ID 保持 ASCII）、`icon`（可空：预设键/emoji 或平台托管上传件引用）、`owner_user_id uuid NOT NULL REFERENCES users (id)`、`kind` ∈ `playground` | `idea` | `project`、`status` ∈ `initializing` | `active` | `archived`（**无默认值** ⇒ 写侧必须显式表态；建行即 `initializing`，应用侧 runner 确认本地 git 后推 `active`；`archived` 是可逆的软隐藏，硬删是 admin 的显式动作）、`summary`（可空一句话，公开卡片用）、仓库绑定四件套 `repo_host` / `repo_org` / `repo_name` / `repo_branch` 加 `repo_verified_at`（可空——两态 host mode 的验证归应用侧，§8.4）、`created_at` / `updated_at`（均必填）、`archived_at` 与 `archived_by`（可空 → `users`）。索引：`applications_id_owner_uq (id, owner_user_id)` —— 它是**复合 FK 的靶**（`id` 本身已唯一），另有 `applications_owner_idx (owner_user_id)`（自己的货架）与 `applications_public_idx (kind, updated_at) WHERE kind IN ('idea','project') AND status <> 'archived'`（公开看板，§4.3：playground 永不上看板）。
+
+**`application_docs`**（`doc_`）/ **`application_doc_revisions`**（`dcr_`）—— owner 拥有的文档 + 追加式修订账（§3.2 / §8.2.1）。每 `(application_id, doc_type)` 恰一行现行文档（`application_docs_app_type_uq`，完整唯一索引——两列皆 `NOT NULL`）；`doc_type` ∈ `overview` | `requirements` | `design` | `operations` | `decisions` | `links`；`title`/`content_md` 均 `NOT NULL`（**允许空内容**——「文档是空的」由门禁判，不由 `NULL` 承载）、`content_sha256`（`CHECK ~ '^[0-9a-f]{64}$'`，乐观并发基线）、`source_commit`（可空，`~ '^[0-9a-f]{40}$'`）、`updated_by` → `users` 与 `updated_by_kind` ∈ `user` | `agent`。修订表 = 同一套审计四列 + `doc_id` → `application_docs` + `created_at`，**没有 `updated_at`**：行不改不删（revert = 追加）。内容长度/消毒/无秘钥属内容治理（§3.2），不进 DDL；可见性随应用，本表无逐文档可见性列。
+
+**`application_transitions`**（`atr_`）—— `kind` 跃迁审批（§3.2 / §8.1）：`kind` ∈ `playground_to_idea` | `idea_to_project`（只两两相邻 ⇒ 无 `from_kind`/`to_kind` 列）、`status` ∈ `pending` | `approved` | `rejected`、`requested_by` → `users`，加可空决策三件套 `decided_by` / `decided_at` / `decision_note`。`application_transitions_pending_uq (application_id, kind) WHERE status = 'pending'` 是 §3.2 明文的部分唯一索引——**每应用每类跃迁至多一条 pending**（它同时是写侧 `ON CONFLICT` 的冲突目标）。v1 不带 `checklist_version` / evidence 列：检查硬编码在代码，动作本身进 `audit_log`（§3.2）；审批人资格（主管、且不得自批）归应用侧。
+
+**`application_releases`**（`rel_`）—— `project` 发版 + 预检与审批（§3.2 / §9.2）：`release_no integer`（**可空——批准那一刻才原子发放**，被拒/预检失败不耗号；PG 唯一索引 `NULLS DISTINCT` ⇒ 多条 pending 在同一把完整唯一索引 `application_releases_app_no_uq (application_id, release_no)` 下不互撞）、`source_branch NOT NULL DEFAULT 'main'`（§3.2 明文的唯一默认值，无 tag / `git_ref` 输入）、`commit_sha`（`~ '^[0-9a-f]{40}$'`，收请求即钉死远端枝头，此后不再回读动枝）、`notes`（release notes 留在本表，不进 `application_docs`）、`status` ∈ `pending_precheck` | `precheck_failed` | `pending_approval` | `approved` | `rejected`、`precheck_run_id` → `runs`（评审服务账号的 run）、`precheck_attempts NOT NULL DEFAULT 0`、`precheck_note`（含 docs 门禁失败原因），外加请求人/决策人与时间戳四件套。`application_releases_inflight_uq (application_id) WHERE status IN ('pending_precheck','pending_approval')` 保证**每应用至多一条在飞发布**，终态行不挡新请求；`application_releases_approved_idx (decided_at) WHERE status = 'approved'` 撑公开看板的「最近批准发布」。
+
+**`application_issues`**（`ais_`）—— 评审/预检/评估开出的应用侧工单（§3.2）：`source` ∈ `evaluation` | `precheck` | `transition` | `user`、`status` ∈ `open` | `closed`、`severity` ∈ `blocking` | `advisory`、`title`/`body_md`、`evaluation_id uuid`（指向 `checklist_evaluations`——**该表未落地 ⇒ 无 FK**，但类型照设计）、`line_key`（命中的检查项键，可空）、`created_by`（可空——`system` 来源无用户行）配 `created_by_kind` ∈ `agent` | `user` | `system`，以及收尾三件套 `closed_by` / `closed_at` / `closed_note`。`application_issues_eval_line_uq (evaluation_id, line_key) WHERE evaluation_id IS NOT NULL AND line_key IS NOT NULL` 让重试幂等（同一评估同一检查项只一条），且不让非评估来源互撞；`application_issues_open_idx (application_id) WHERE status = 'open'` 撑 open 项面板。评审者对 docs **只读**：缺文档 → 开 issue，页面预填会话动作而非自动发出（决策 D9）。
+
+**`application_port_claims`**（`apc_`）—— 「注册即预留」（§3.4 / §10.1）：`fde_id` → `users`、`application_id` → `applications`、`port_allocation_id` → `port_allocations`（**可空**：`pending` 的 claim 还没拿 allocation——未批准的端口不生成路由/URL，批准时才落；`CHECK (port_allocation_id IS NOT NULL OR status <> 'active')` 保住「`active` 必有 allocation」；MATCH SIMPLE 语义 ⇒ pending/rejected/revoked 行不参与下面那条复合 FK，这是有意的口径）、`port integer NOT NULL`（**本表不叠范围 CHECK**——有 allocation 时复合 FK 把 `port` 钉成所引用分配行的 port，活行号段 `22000–29999` 由 0019 在彼表的状态分段 CHECK 承载，§1.9；但复合 FK **不校验 allocation 的 state**，claim 指向历史 `released` 行时号段只由写侧白名单 `isPreviewPortInPool` 兜底）、`launch_command text NOT NULL`（扫描器比对 `cmdline` 的依据）、`status` ∈ `pending` | `active` | `rejected` | `revoked`、`requested_by` → `users`（必填，发起 claim 的属主）、`created_at` / `updated_at` 必填，加可空审计痕迹 `decided_by` / `decided_at`（超额 pending → admin 裁决）与 `decision_note`（批准/驳回/撤销原因；撤销时刻记在 `decided_at`，无单独的 `revoked_at` 列）。`application_port_claims_live_uq (fde_id, port) WHERE status IN ('pending','active')` 就是预留本身——**pending 与 active 都占坑**，`revoked` / `rejected` 的历史保留备审并释放号码；`application_port_claims_app_idx (application_id) WHERE status IN ('pending','active')` 是 UI 与心跳下发 claim 集的读口。每 FDE ≤ 10 自动放行与超额审批流在事务 + per-FDE 锁里判定——归**应用侧**（切片 8）。⚠️ **跨表一致性交给两条复合 FK**（§10.1）：`(port_allocation_id, fde_id, port) → port_allocations (id, fde_id, port)` 意味着 claim 的端口*就是*所引用分配行在同 FDE 上的端口，`(application_id, fde_id) → applications (id, owner_user_id)` 意味着 claim 的 FDE *就是*应用属主。**对归档的副作用**：`port_allocations` 的行从此被引用，reaper 将来硬删过期 `released` 行之前必须先处置指向它的 claims——见 §4（另注：§10.1 的终形口径本就是「历史行保留备审」，而 reaper 的硬删现状代码尚未实现）。
+
+**`platform_events`**（`evt_`）—— 管理员收件箱（§3.6）：`event_key text NOT NULL`（去重键，如 `job_timeout:<run_id>`）、`type text NOT NULL`（**开放集**——§3.6 的取值是举例，所以**故意无 CHECK**，值域由写侧白名单持有，同 `0036`/`0046`）、`severity` ∈ `critical` | `warning` | `info`、`status` ∈ `open` | `acknowledged` | `resolved` | `dismissed`、`title`/`body`、`detail jsonb`（`CHECK (detail IS NULL OR jsonb_typeof(detail) = 'object')`——证据快照，且只有查询门面真需要的字段才进列，§2.3）、`source` ∈ `watchdog` | `manager_agent` | `service`、`subject_type` / `subject_id`（可空的跨表指向，设计上**无 FK**——§5.3 主体词汇表）、`first_seen_at` / `last_seen_at` / `occurrence_count NOT NULL DEFAULT 1`、确认与解决的两对痕迹加 `resolution_note`，以及 `created_at` / `updated_at`。`platform_events_open_uq (event_key) WHERE status IN ('open','acknowledged')` 正是「未决事件不许重复开行」的机制——写侧在该键上更新 `last_seen_at` / `occurrence_count`（这个部分唯一索引**就是** `ON CONFLICT` 目标），而 `resolved` / `dismissed` 释放键位，让真正的新一次发生可以另开一行；`platform_events_inbox_idx (status, last_seen_at)` 撑列表。**事件不因时间自动消失**——离开收件箱必须显式表态。
+
+**按设计留在写侧的值域**（§3.5 / §14 的分层惯例：DB 钉可机械判定的形状，语义归代码）：`platform_events.type` 开放集、`supervisor_id` 除自环以外的成环检测、`account_type` 建后不可变、docs 内容长度/消毒，以及 `kind='project' ⇒ 仓库绑定必填`（§8.2「required columns present」是服务端机械检查）。
+
+**切片 2 边界**：迁移 `0081` 只落 schema 与 `port_allocations` 上的两处索引变更。目前**没有任何代码读写这些表**；一次性数据指南（目录改名、会话主体回填、释放既有全局端口分配、路由重生成——application-shelf §12）与分配器改造随切片 8 落地。
 
 ---
 
@@ -1441,6 +1473,12 @@ portal 执行器的 run 路径（agent-api 切片 ≥1）会调用*调用方提�
 | `preview_grants.state` | `active / used / revoked / expired` | `active` 由 portal 签发（ticket）/ forwardAuth 换取（session）产生；`used` 由 forwardAuth 首次校验 ticket 同事务置位；`revoked` 由显式吊销 / allocation released / 用户 disabled 置位；`expired` 由 reaper 按 `expires_at` 懒打标 |
 | `macro_runs.status` | `pending / running / done / skipped / failed / superseded` | **生命周期轴**（`criterion` 是另一轴：判据五值，写完不变、进幂等键，不是状态机 ⇒ 见 §1.33）。`pending` 由 `macros.js#claimMacroRun` 产生（`INSERT … ON CONFLICT DO NOTHING`，抢不到返回 `null`）；`running`/`done`/`failed` 由 W2 执行器经 `finishMacroRun` 推进（进终态补 `finished_at`）；`skipped` = 被门禁挡下，**必带 `skipped_reason`**（九种穷举：`budget_exhausted` / `quiet_hours` / `human_present` / `run_in_progress` / `deferred` / `deferred_timeout` / `active_run_in_cwd` / `cancelled_by_user` / `review_unavailable`（审查暂不可用，迁移 `0045` 追加，`verdict` 保持 NULL 不冒充 done）——「为什么没跑」是面板要分组的维度，不留自由文本）；`superseded` = 同桶被更新的一次取代。**W1 只有 `pending` 与手工收口，没有主动执行** |
 | `macro_runs.verdict` | `pass / red / no-op-claim / needs-human / unclassified` | **结果判定轴**（不是生命周期：`status` 是另一行，两轴不得合一列）。单一真源 = `portal/shared/macro-kinds.js` 的 `VERDICT`（`macros.js` 的 `MACRO_VERDICTS` 只是它的导出别名）；DB 侧 `CHECK` 允许 `NULL`（只有 `done` 才该有判决）。产生方：`macro-review.js` 把模型**首行**判决映射成归一化口径（`VERDICT_BY_LABEL`：`通过→pass`、`整改→red`、`未证实有改动→no-op-claim`、`需人工→needs-human`；正则锚定首行、**fail closed**——缺行 / BOM / Markdown / 大小写或空格变化 / 未知值 ⇒ `unclassified` 且原话进 `verdict_raw` + `review_unclassified` 通知）。`macros.js#finishMacroRun` 另有一条语义闸：`status='done'` 而 `verdict` 没给 ⇒ **补 `unclassified`**（宁可显式承认没分类，也不留 NULL 让面板把「没判过」与「判不了」混成一个数）；`skipped`（含 `review_unavailable`，迁移 `0045`）时 `verdict` **保持 NULL**，不冒充 done。**消费口径**：只有 `red` 触发回灌整改 run（`needs-human` 转人工 + 通知，`pass`/`no-op-claim` 都不回灌）；`verdict` 与 `verdict_raw` 分存两列，就是为了口径改了以后能从原话重算 |
+| `platform_events.status` | `open / acknowledged / resolved / dismissed` | （§1.59，迁移 `0081`）`open` 由任意生产者（`watchdog` / `manager_agent` / `service`）在 `event_key` 上 upsert 产出——部分唯一索引 `platform_events_open_uq` **就是**冲突目标，所以未决事件的重复出现只更新 `last_seen_at` / `occurrence_count`，不会开第二行；`acknowledged` / `resolved` / `dismissed` 是 admin 的显式表态（`acknowledged_by` / `resolved_by` + 时间戳，解决带 `resolution_note`）。⚠️ **事件永不自己消失**——无时间过期；`resolved` / `dismissed` 释放 `event_key` 给真正的新一次发生。消费方：管理台收件箱列表（`platform_events_inbox_idx`）；生产者是后续切片 |
+| `applications.status` | `initializing / active / archived` | （§1.59，迁移 `0081`）`initializing` = 建行即此态（**列无默认值** ⇒ 写侧必须显式表态），应用侧 runner 确认本地 git 后推 `active`；`archived` 是**可逆的软隐藏**（`archived_at` / `archived_by`），硬删是另一个 admin 显式动作。消费方随货架 UI 切片到来（§4.3 看板过滤排除 `archived`）；切片 2 零读取 |
+| `application_transitions.status` | `pending / approved / rejected` | （§1.59）`pending` 由 owner 申请 `kind` 跃迁产出；每 `(application_id, kind)` 至多一条 pending——部分唯一索引 `application_transitions_pending_uq` 就是写侧 `ON CONFLICT` 目标。审批人资格（主管、不得自批）归应用侧；`decided_by` / `decided_at` / `decision_note` 记裁决 |
+| `application_releases.status` | `pending_precheck / precheck_failed / pending_approval / approved / rejected` | （§1.59）`pending_precheck` 是请求态（commit 已钉、`release_no` 仍 NULL——号只在**批准时**发放，被拒不耗号）；预检失败落 `precheck_failed` 并带 `precheck_attempts` + `precheck_note`；`pending_approval` 是第二队；`approved` / `rejected` 为终态（`decided_at` 供看板索引）。`application_releases_inflight_uq` 保证每应用在两个 `pending_*` 态里至多一条；`precheck_run_id` 关联预检的 `runs` 行 |
+| `application_issues.status` | `open / closed` | （§1.59）`open` 由评审/预检/评估（`source`、`severity`、`evaluation_id` + `line_key` 配重试幂等的部分唯一索引）或用户开出；`closed` 发生在 owner 修复后门禁通过，或带 `closed_note` 手关。消费方：应用页 open 项面板（`application_issues_open_idx`）并预填会话动作（绝不代发，决策 D9） |
+| `application_port_claims.status` | `pending / active / rejected / revoked` | （§1.59）本 FDE 超出自动放行配额时注册产出 `pending`（≤ 10 在同一事务 + per-FDE 锁里直接进 `active`——切片 8），`rejected` 是 admin 裁决，`revoked` 释放预留。**`pending` 与 `active` 都占 (fde_id, port) 坑**（`application_port_claims_live_uq`）；`rejected` / `revoked` 行保留备审并释放号码。⚠️ claim 行经两条复合 FK 钉住 `port_allocations`——见 §1.9 / §4 |
 
 ### 2.5 `route_outbox.state`
 
@@ -1622,7 +1660,7 @@ portal 执行器的 run 路径（agent-api 切片 ≥1）会调用*调用方提�
 | ~~快照表~~ | **表已撤**（迁移 `0041`，issue #640）——不再是归档对象 | 曾经：每 transcript key 单行覆盖写，无积累；0.33.0 起引擎不再读写，恢复改由 `transcript_rounds` + `transcript_recovery_rows` 承担 |
 | `messages` | 永久保留 | 人读层，行小（content + 摘要），是 FDE「关掉明天再打开会话还在」期待的承载（原理三） |
 | `usage_ledger` / `audit_log` | 永久保留，只追加 | 记账与审计语义（规格 §14 看板/对账）；量小（每 run 数行 / 每请求一行） |
-| `port_allocations`（released） | reaper 定期硬删 `released_at` 过期的记录（规格 §8.2） | 历史归属信息已由 `audit_log`（`port.allocate` / `port.release` 动作）承载 |
+| `port_allocations`（released） | reaper 定期硬删 `released_at` 过期的记录（规格 §8.2）。⚠️ **自迁移 `0081` 起这条硬删多了前置条件**：`application_port_claims.port_allocation_id`（加 §1.59 的两条复合 FK）引用这些行，被 claim 引用的 released 行**硬删不掉**（`23505`）——reaper 必须先处置指向它的 claims（revoke / 改挂，或把 claim 行当审计历史留着）。另注：reaper 的硬删**现状代码仍未实现**，而 application-shelf §10.1 的终形口径本就是「历史行保留备审」，方向一致 | 历史归属信息已由 `audit_log`（`port.allocate` / `port.release` 动作）承载；claim 行是必须排在删除之前的**前向**记录 |
 | `tool_outputs` | 随 run 生命周期保留（`run_id` 归属）；`body` 靠 TOAST 压缩吸收 | 阈值另存本就是为把大 payload 移出 `run_events`；行数 = 超阈值的工具调用数（topology.md §9） |
 
 **运维注记**：
