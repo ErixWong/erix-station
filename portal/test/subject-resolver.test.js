@@ -21,7 +21,7 @@ const OWNER = '11111111-1111-1111-1111-111111111111';
 const SUP = '22222222-2222-2222-2222-222222222222';
 const STRANGER = '33333333-3333-3333-3333-333333333333';
 
-function appDeps({ status = 'active', kind = 'playground', supervisorOfOwner = SUP } = {}) {
+function appDeps({ status = 'active', kind = 'playground', supervisorOfOwner = SUP, ownerStatus = 'active' } = {}) {
   return {
     calls: [],
     async getApplication(id) {
@@ -31,8 +31,9 @@ function appDeps({ status = 'active', kind = 'playground', supervisorOfOwner = S
     },
     async getUser(id) {
       this.calls.push(['getUser', id]);
-      if (id === OWNER) return { id: OWNER, supervisor_id: supervisorOfOwner };
-      return { id, supervisor_id: null };
+      // PR #1396 B1：status 进 application 授权判据（停用=撤销），假注入默认两侧都 active。
+      if (id === OWNER) return { id: OWNER, supervisor_id: supervisorOfOwner, status: ownerStatus };
+      return { id, supervisor_id: null, status: 'active' };
     },
   };
 }
@@ -151,12 +152,37 @@ test('application：间接主管（隔一级）无会话——supervisor 判定�
   // 请求者是「owner 的主管的主管」：owner.supervisor_id = SUP，而 deps.getUser(SUP).supervisor_id = STRANGER。
   const deps = appDeps();
   deps.getUser = async (id) => {
-    if (id === OWNER) return { id: OWNER, supervisor_id: SUP };
-    if (id === SUP) return { id: SUP, supervisor_id: STRANGER };
-    return { id, supervisor_id: null };
+    if (id === OWNER) return { id: OWNER, supervisor_id: SUP, status: 'active' };
+    if (id === SUP) return { id: SUP, supervisor_id: STRANGER, status: 'active' };
+    return { id, supervisor_id: null, status: 'active' };
   };
   await assert.rejects(
     () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, actorId: STRANGER, deps }),
+    (e) => e.code === 'subject_forbidden' && e.httpStatus === 403,
+  );
+});
+
+test('application：停用即撤销（PR #1396 B1）——owner 停用后主管只读会话与本人可写会话都拒；陌生人仍先撞 403 不泄露状态', async () => {
+  // 报告人（owner）停用 ⇒ 主管新建只读会话被拒（fail-closed，与 listAuthorizedCopies/authorizedReadonlySubject 同源）。
+  await assert.rejects(
+    () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, mode: 'readonly', actorId: SUP, deps: appDeps({ ownerStatus: 'disabled' }) }),
+    (e) => e.code === 'user_disabled' && e.httpStatus === 403 && e.details.field === 'owner_status' && e.details.status === 'disabled',
+  );
+  // owner 本人停用 ⇒ 本人的可写新会话也拒（停用者不再持有任何新会话授权）。
+  await assert.rejects(
+    () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, actorId: OWNER, deps: appDeps({ ownerStatus: 'disabled' }) }),
+    (e) => e.code === 'user_disabled' && e.httpStatus === 403,
+  );
+  // awaiting_credential（未注册完成）同样拒：判据只认 active，缺 status 也拒（fail-closed）。
+  await assert.rejects(
+    () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, mode: 'readonly', actorId: SUP, deps: appDeps({ ownerStatus: 'awaiting_credential' }) }),
+    (e) => e.code === 'user_disabled');
+  await assert.rejects(
+    () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, mode: 'readonly', actorId: SUP, deps: { async getApplication() { return { id: APP_ID, owner_user_id: OWNER, kind: 'playground', status: 'active' }; }, async getUser() { return { id: OWNER, supervisor_id: SUP }; } } }),
+    (e) => e.code === 'user_disabled', '假注入不建模 status ⇒ 未知真相也拒（fail-closed）');
+  // 闸序：陌生人对停用 owner 的主体仍先撞通用 forbidden（不因停用分支泄露「owner 存在且停用」）。
+  await assert.rejects(
+    () => resolveSessionSubject({ subjectType: 'application', subjectId: APP_ID, actorId: STRANGER, deps: appDeps({ ownerStatus: 'disabled' }) }),
     (e) => e.code === 'subject_forbidden' && e.httpStatus === 403,
   );
 });
@@ -332,6 +358,15 @@ function insertPool() {
     queries,
     async query(sql, params = []) {
       queries.push({ sql, params });
+      // 应用货架片 10（建会话点复验）：readonly 的 application 主体会话建前会复验只读票（授权仍在）。
+      // 这条接线用例在 HEAD 就是红的（假池未建模该查询，空集 ⇒ subject_forbidden）：按 resolver 同侧
+      // 真值建模——owner=OWNER、其直属主管=SUP、两侧都 active ⇒ 命中一行；requireCopy 降为 false（无 config）。
+      if (/FROM applications a[\s\S]*JOIN users o/.test(sql)) {
+        return { rows: [{ application_id: APP_ID, report_user_id: OWNER, owner_fde_name: 'alice' }] };
+      }
+      if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) {
+        return { rows: [{ fde_name: 'boss' }] };
+      }
       if (sql.startsWith('INSERT INTO chat_sessions')) {
         return {
           rows: [{
@@ -480,6 +515,10 @@ class SubjectHttpPool extends FakePool {
   async query(sql, params = []) {
     if (/FROM applications WHERE id = \$1/.test(sql)) {
       return { rows: this.app && this.app.id === params[0] ? [{ ...this.app }] : [] };
+    }
+    if (/SELECT id, supervisor_id, status FROM users WHERE id = \$1/.test(sql)) {
+      // PR #1396 B1：resolver 的 getUser 现在带 status（停用=撤销）；冒烟主体是 active。
+      return { rows: [{ id: params[0], supervisor_id: null, status: 'active' }] };
     }
     if (/^\s*INSERT INTO chat_sessions/.test(sql)) {
       this.inserts.push({ sql, params });

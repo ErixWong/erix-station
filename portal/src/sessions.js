@@ -53,6 +53,9 @@ import { userSpaceDir } from '../shared/user-space-dir.js';
 // #1244 切片 3：会话主体解析器（application-shelf §5.3）。方向单向：sessions.js → subject-resolver.js
 // （后者零 import，错误载体 SubjectError 在这里翻成 SessionError，HTTP 形状零新映射分支）。
 import { resolveSessionSubject, defaultSubjectDeps, SubjectError } from './subject-resolver.js';
+// 应用货架片 10（§8.6 生命周期点）：只读 run 在 create session / enqueue（postMessage）两点的复验闸。
+// 不成环：projects-ro 不 import sessions；本文件单向引入它（projects-ro → internal 的既有依赖与本文件无关）。
+import { revalidateReadonlyRunTicket, projectsRoRunCwdParts, auditRevalidateRejection } from './projects-ro.js';
 
 export class SessionError extends Error {
   constructor(code, message, { httpStatus = 400, details, en } = {}) {
@@ -506,7 +509,7 @@ export async function createSession(pool, { userId, projectId, title, config, su
   //   （与旧客户端 '' 字段的既有行为逐字一致，不给空白串开第二把尺）；非空但类型不对（数字/布尔等）
   //   原样交给解析器，由它的 typeof 判据当场 400 `validation_failed`（field=subject_type，fail-loud）。
   if (subjectType != null && String(subjectType).trim() !== '') {
-    return createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps });
+    return createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps, config });
   }
   const cwd = validateSessionCwd(projectId);
   const name = CWD_RE.exec(cwd)[1];
@@ -561,7 +564,7 @@ export async function createSession(pool, { userId, projectId, title, config, su
  *   ③ title 规则与旧路径逐字同款（显式传 = 'manual'，缺省 'auto'，≤200 字符）。
  * SubjectError → SessionError：同 code/httpStatus/details/en，http.js 既有 SessionError 映射零改动。
  */
-async function createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps }) {
+async function createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps, config, log = console }) {
   if (title !== undefined && (typeof title !== 'string' || title.length > 200)) {
     throw new SessionError('validation_failed', 'title 必须为 ≤200 字符的字符串', { en: 'title must be a string of at most 200 characters', details: { field: 'title' } });
   }
@@ -577,6 +580,28 @@ async function createSubjectSession(pool, { userId, subjectType, subjectId, mode
     throw err;
   }
   const titleSource = title === undefined ? 'auto' : 'manual';
+  // 应用货架片 10（§8.6 建会话点）：mode=readonly 的 application 主体会话——建之前先复验一次只读票
+  // （授权仍在 + 宿主侧拷贝仍在盘）。resolver 已校过「此刻授权」，这里多钉的是「拷贝真在盘」（拷未发
+  // /已被撤 ⇒ 不能建一个进去发现空目录的会话）。复验不过 ⇒ 翻成 SessionError（与 SubjectError 同形状，
+  // http 映射零新增）；config.userSpaceRoot 拿不到 ⇒ requireCopy=false（降级只查授权，不阻断建会话）。
+  if (resolved.mode === 'readonly' && resolved.subject_type === 'application') {
+    const sup = await pool.query(`SELECT fde_name FROM users WHERE id = $1`, [userId]);
+    try {
+      await revalidateReadonlyRunTicket({
+        pool, userSpaceRoot: config?.userSpaceRoot,
+        requireCopy: Boolean(config?.userSpaceRoot),
+        supervisorUserId: userId, supervisorFdeName: sup.rows?.[0]?.fde_name ?? null,
+        subjectType: resolved.subject_type, subjectId: resolved.subject_id,
+        mode: resolved.mode, cwd: resolved.cwd,
+      });
+    } catch (err) {
+      if (err?.name === 'ProjectsRoError') {
+        await auditRevalidateRejection({ pool, actorId: userId, point: 'create_session', applicationId: resolved.subject_id, code: err.code, log });
+        throw new SessionError(err.code, err.message, { httpStatus: err.httpStatus, details: err.details, en: err.en });
+      }
+      throw err;
+    }
+  }
   // issue #1081 口径同上：不写 `model` 列，DTO 由派生子查询给；origin 按解析器声明（agent_api 主体 =
   // 'agent_api'，其余 = 缺省 'human'，与列 DEFAULT 同值 ⇒ 人机主体行为与列默认逐字一致）。
   const res = await pool.query(
@@ -1379,6 +1404,32 @@ export async function postMessage(pool, {
     );
     if (!container.rows?.[0]) {
       throw new SessionError('no_active_container', '当前用户没有运行中的 FDE 容器', { httpStatus: 409, en: 'no active FDE container for user' });
+    }
+
+    // 应用货架片 10（§8.6 入队点）：只读 run 的复验闸——授权真值/主体/mode/cwd 在**本事务内**现查
+    // （与稍后才跑的 claim 点同一套判据），撤销已生效 ⇒ 拒（SessionError ⇒ 本事务 ROLLBACK，不留消息/run/
+    // 队列行的半截账），审计在**另外的连接**上写（audit_log 不碰本事务锁着的行；失败 best-effort）。
+    // 拷盘在盘判：config.userSpaceRoot 在手就查；拿不到（队列投递腿不传 config）⇒ 降级由 claim 点兜住。
+    const roCwd = nextCwd ?? s.cwd;
+    const roParts = projectsRoRunCwdParts(roCwd);
+    if (roParts) {
+      const subj = await client.query(`SELECT subject_type, subject_id, mode FROM chat_sessions WHERE id = $1`, [s.id]);
+      try {
+        await revalidateReadonlyRunTicket({
+          pool: client,
+          userSpaceRoot: config?.userSpaceRoot,
+          requireCopy: Boolean(config?.userSpaceRoot),
+          supervisorUserId: userId,
+          supervisorFdeName: fde.rows?.[0]?.fde_name ?? null,
+          subjectType: subj.rows?.[0]?.subject_type ?? 'application',
+          subjectId: subj.rows?.[0]?.subject_id ?? roParts.applicationId,
+          mode: subj.rows?.[0]?.mode ?? 'readonly', cwd: roCwd,
+        });
+      } catch (err) {
+        if (err?.name !== 'ProjectsRoError') throw err;
+        await auditRevalidateRejection({ pool, actorId: userId, point: 'enqueue', applicationId: roParts.applicationId, reportUserId: roParts.reportUserId, code: err.code });
+        throw new SessionError(err.code, err.message, { httpStatus: err.httpStatus, details: err.details, en: err.en });
+      }
     }
 
     // seq 原子分配（§9.3）+ user 消息

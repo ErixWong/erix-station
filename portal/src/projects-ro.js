@@ -28,6 +28,7 @@ import crypto from 'node:crypto';
 import { jailHostDir, PROJECTS_RO_DEST } from '../shared/jail-mounts.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
 import { ACTIONS } from '../shared/audit-actions.js';
+import { audit } from './auth.js';
 import { allocSeq } from './seq.js';
 // 终态事件合成面与 reaper/provisioner 同源（§7.3 seq 统一分配口径、#502 半截正文、SSE 推送）。
 import { runEndPartialKeys, retirePartialBuffer, notifySessionEvents } from './internal.js';
@@ -40,6 +41,23 @@ export const PROJECTS_RO_MOUNT_KEY = 'projects_ro';
 
 /** 段名口径：subject-resolver `safeSegment` 同一条正则（首字符字母数字、只含 [A-Za-z0-9._-]）。 */
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** `PROJECTS_RO_DEST` 的字面根正则片段（转义后；两处只读支共用，不再各抄一份字面）。 */
+const RO_DEST_RE_SRC = PROJECTS_RO_DEST.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const RO_CWD_RE = new RegExp(`^${RO_DEST_RE_SRC}/([^/]+)/([^/]+)$`);
+const safeSegmentShallow = (seg) => typeof seg === 'string' && SAFE_SEGMENT_RE.test(seg) && !/[\x00-\x1f\x7f]/.test(seg);
+
+/**
+ * 「只读 run cwd 形状」判据（挂接切片各点的触发谓词；与 `sessions.js#validateRunCwd` 只读支、
+ * 撤销 ② 的 cwd 前缀 LIKE 同一个口径：字面根 + 两段安全段，只能由 mode=readonly 的主体派生）。
+ * 命中 ⇒ `{ reportUserId, applicationId }`；否则 null（可写 run 的 cwd 折叠成 `~/projects/…`，永不命中）。
+ */
+export function projectsRoRunCwdParts(cwd) {
+  if (typeof cwd !== 'string') return null;
+  const m = RO_CWD_RE.exec(cwd);
+  if (!m || !safeSegmentShallow(m[1]) || !safeSegmentShallow(m[2])) return null;
+  return { reportUserId: m[1], applicationId: m[2] };
+}
 
 export class ProjectsRoError extends Error {
   constructor(code, message, { httpStatus = 400, details } = {}) {
@@ -228,6 +246,11 @@ export function removeApplicationCopy({
  * 直属主管可见是 §4.1 的明文，非直属的公开 idea/project 只给详情不给会话，不进拷贝面）。
  * `applications` 表由迁移 0081（切片 2）落地；表未迁移时查询响亮抛错（fail-closed：查不到真相就
  * 不产拷贝，不静默空转）。
+ *
+ * PR #1396 评审 B1：**停用即撤销授权真值**——两侧 users 行都必须 `status = 'active'`（o=报告人、
+ * v=主管）。停用不改 supervisor_id、也不归档应用，若判据不看 users.status，停用者的授权行会永远
+ * 留在集合里：撤销 ① 的「现查确认已撤」必抛 `revocation_not_persisted`（撤销整段死在第一步），
+ * 且停用后主管还能新建只读会话/跑 run。判据写在这里，create/enqueue/claim/execute/撤销 ① 共用。
  */
 export async function listAuthorizedCopies({ pool, supervisorUserId }) {
   const res = await pool.query(
@@ -238,6 +261,8 @@ export async function listAuthorizedCopies({ pool, supervisorUserId }) {
        JOIN users v ON v.id = o.supervisor_id
       WHERE o.supervisor_id = $1
         AND a.status <> 'archived'
+        AND o.status = 'active'
+        AND v.status = 'active'
         AND o.fde_name IS NOT NULL AND v.fde_name IS NOT NULL
       ORDER BY a.owner_user_id, a.id`,
     [supervisorUserId],
@@ -245,14 +270,18 @@ export async function listAuthorizedCopies({ pool, supervisorUserId }) {
   return res.rows ?? [];
 }
 
-/** 单条授权判据（复验用）：该 application 此刻是否仍以 readonly 授权给该主管。命中返回行，否则 null。 */
+/**
+ * 单条授权判据（复验用）：该 application 此刻是否仍以 readonly 授权给该主管。命中返回行，否则 null。
+ * PR #1396 B1：同 `listAuthorizedCopies` 的口径，报告人（o）停用 ⇒ 不再命中（create/enqueue/claim/
+ * execute 复验与撤销 ①（单应用形）共用这一条判据，停用后新只读 run 一律 fail-closed 被拒）。
+ */
 export async function authorizedReadonlySubject({ pool, supervisorUserId, applicationId }) {
   safeSegment(applicationId, 'application_id');
   const res = await pool.query(
     `SELECT a.id AS application_id, a.owner_user_id AS report_user_id, o.fde_name AS owner_fde_name
        FROM applications a
        JOIN users o ON o.id = a.owner_user_id
-      WHERE a.id = $2 AND a.status <> 'archived' AND o.supervisor_id = $1`,
+      WHERE a.id = $2 AND a.status <> 'archived' AND o.supervisor_id = $1 AND o.status = 'active'`,
     [supervisorUserId, applicationId],
   );
   return res.rows?.[0] ?? null;
@@ -338,9 +367,120 @@ export async function syncAuthorizedCopies({
 // ---------------------------------------------------------------------------
 
 /**
+ * 单 run 终态化（事务 A 内的逐行段，从 `revokeReadonlyAccess` ② 抽出，SQL 逐字不变）。
+ * 入参 `row` 来自撤销 ② 的 SELECT 形状（run_status/queue_status/claimed_at/attempts）。
+ * 口径同 `provisioner#terminateActiveRuns` 的 reaper A2（S4）：LEFT JOIN 已拿全队列事实 ⇒
+ * 无队列行的 portal run 同路终态化（run_queue UPDATE 0 行自然空转）；「从未被领走」（queued +
+ * queue pending + claimed_at IS NULL，#346 租约事实判据）的输入才打 `messages.cancelled_at` 未执行标记。
+ */
+async function terminateReadonlyRunTx(client, row) {
+  await client.query(
+    `UPDATE run_queue SET status='cancelled', claim_token=NULL, owner_container_id=NULL,
+                          lease_until=NULL, claimed_at=NULL WHERE run_id=$1`,
+    [row.id],
+  );
+  await client.query(
+    `UPDATE runs SET status='finished', termination='{"reason":"aborted"}'::jsonb,
+                     cancel_requested_at=COALESCE(cancel_requested_at, now()), ended_at=now()
+      WHERE id=$1 AND status IN ('queued','running','cancelling')`,
+    [row.id],
+  );
+  // #346 同源判据：只有「从未被领走」的输入才打未执行标记（租约事实，不是 run 状态）。
+  if (row.run_status === 'queued' && row.queue_status === 'pending' && row.claimed_at == null) {
+    await client.query(
+      `UPDATE messages SET cancelled_at = now()
+        WHERE run_id = $1 AND role = 'user' AND cancelled_at IS NULL`,
+      [row.id],
+    );
+  }
+}
+
+/**
+ * 事务 B：逐 run 合成 `run_end`（小事务只碰 chat_sessions 单行 + run_events；失败不回滚已提交终态，
+ * 口径同 provisioner 的事务 B；缓冲收尾只能在 COMMIT 之后，#502 审计 B-4）。
+ * §7.3 统一口径：allocSeq + `<runId>:final:run_end` + ON CONFLICT；#502 M-2 半截正文进 payload。
+ * best-effort：失败只告警（SSE 推送同口径）。
+ */
+async function synthesizeReadonlyRunEnds(pool, runEnds, log = console) {
+  for (const e of runEnds) {
+    let c2 = null;
+    try {
+      c2 = await pool.connect();
+      await c2.query('BEGIN');
+      const seq = await allocSeq(c2, e.session_id);
+      const payload = {
+        termination: { reason: 'aborted' },
+        usage: { input_tokens: 0, output_tokens: 0 },
+        rounds: 0,
+        attempt: e.attempt,
+        ...runEndPartialKeys(e.run_id),
+      };
+      await c2.query(
+        `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
+         VALUES ($1, $2, $3, $4, 'run_end', $5, now())
+         ON CONFLICT (run_id, client_event_id) DO NOTHING`,
+        [e.run_id, e.session_id, seq, `${e.run_id}:final:run_end`, JSON.stringify(payload)],
+      );
+      await c2.query('COMMIT');
+      retirePartialBuffer(e.run_id);
+      try {
+        notifySessionEvents(e.session_id, [{ seq, ts: new Date().toISOString(), run_id: e.run_id, type: 'run_end', payload }]);
+      } catch { /* SSE 推送 best-effort（口径同 internal） */ }
+    } catch (err) {
+      await c2?.query('ROLLBACK').catch(() => {});
+      log.warn?.(`[projects-ro] revoke run_end synthesis failed (run ${e.run_id}): ${err.message}`);
+    } finally {
+      c2?.release?.();
+    }
+  }
+}
+
+/**
+ * 单条只读 run 的「撤销已生效 ⇒ 就地终态化」（§8.6 的 claim/execute 复验点用；判据与撤销 ② 同源：
+ * 同一条终态 SQL + 同一个事务 B run_end 合成，不新造第二套取消机制）。
+ * 与撤销 ② 的差别只在范围：调用点已经锁定了具体 run（刚被领走 / 正要开跑），所以按 id 终态；
+ * 「从未被领走」的输入标记由调用方按**租约事实**给 `markInputCancelled`（claim 点票未送达 ⇒ true，
+ * execute 点 worker 已持票 ⇒ false）。
+ * 返回 stoppedRuns；失败上抛（调用方决定降级口径）。
+ */
+export async function cancelActiveReadonlyRun({
+  pool, run, markInputCancelled = false, log = console,
+} = {}) {
+  const row = {
+    id: run.id,
+    session_id: run.session_id,
+    run_status: run.runStatus ?? run.run_status ?? 'queued',
+    queue_status: run.queueStatus ?? run.queue_status ?? 'claimed',
+    claimed_at: run.claimedAt ?? run.claimed_at ?? null,
+    attempts: run.attempts ?? 1,
+  };
+  if (markInputCancelled) {
+    // 强制走「从未被领走」分支（claim 点 ticket 从未送达 worker，输入确实没执行；#346 的租约事实在
+    // 这里被 claim 动作自己污染了——claimed_at 是本次 claim 刚写的）。
+    row.run_status = 'queued';
+    row.queue_status = 'pending';
+    row.claimed_at = null;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await terminateReadonlyRunTx(client, row);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release?.();
+  }
+  await synthesizeReadonlyRunEnds(pool, [{ session_id: row.session_id, run_id: row.id, attempt: Number(row.attempts ?? 1) }], log);
+  return { stoppedRuns: [row.id] };
+}
+
+/**
  * 撤销一个主管对**整个下级**（或单个应用）的只读访问。步骤顺序即交付判据，测试按调用序列钉：
  *   1. `reject_new`   —— 复验判据即刻生效：调用方已把授权真值从 DB 撤掉（supervisor_id 改挂 /
- *      archived / 解绑），本步**现查一次**确认；仍查得到授权 ⇒ 响亮抛（撤销没落账就不许往下走）。
+ *      archived / 解绑 / **任一侧 users.status 停用**，PR #1396 B1），本步**现查一次**确认；仍查得到
+ *      授权 ⇒ 响亮抛（撤销没落账就不许往下走）。
  *   2. `cancel_runs`  —— 取消/停止该主管会话里、cwd 落在该下级拷贝子树里的活跃 run（queued/running/
  *      cancelling 一律直接终态 finished/aborted + 出队；判据与补齐面详见下方 ② 的 S1/S3/S4 注记）。
  *      DB 失败 ⇒ 停在这里，**不碰拷贝**（宁可多留一份没人能读的目录，不可留着能跑的 run 把拷贝删了）。
@@ -349,7 +489,7 @@ export async function syncAuthorizedCopies({
  */
 export async function revokeReadonlyAccess({
   pool, fs: fsImpl = fs, audit, userSpaceRoot, supervisorUserId, supervisorFdeName, reportUserId,
-  applicationId = null, reason = 'revoked', log = console,
+  applicationId = null, reason = 'revoked', actorId = null, log = console,
 } = {}) {
   const steps = [];
   // ① 拒新：授权真值必须已经不在（复用它就是 create/enqueue/claim/execute 共用的判据）。
@@ -402,25 +542,7 @@ export async function revokeReadonlyAccess({
       [supervisorUserId, cwdLike],
     );
     for (const row of active.rows ?? []) {
-      await client.query(
-        `UPDATE run_queue SET status='cancelled', claim_token=NULL, owner_container_id=NULL,
-                              lease_until=NULL, claimed_at=NULL WHERE run_id=$1`,
-        [row.id],
-      );
-      await client.query(
-        `UPDATE runs SET status='finished', termination='{"reason":"aborted"}'::jsonb,
-                         cancel_requested_at=COALESCE(cancel_requested_at, now()), ended_at=now()
-          WHERE id=$1 AND status IN ('queued','running','cancelling')`,
-        [row.id],
-      );
-      // #346 同源判据：只有「从未被领走」的输入才打未执行标记（租约事实，不是 run 状态）。
-      if (row.run_status === 'queued' && row.queue_status === 'pending' && row.claimed_at == null) {
-        await client.query(
-          `UPDATE messages SET cancelled_at = now()
-            WHERE run_id = $1 AND role = 'user' AND cancelled_at IS NULL`,
-          [row.id],
-        );
-      }
+      await terminateReadonlyRunTx(client, row);
       stoppedRuns.push(row.id);
       runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: Number(row.attempts ?? 1) });
     }
@@ -433,39 +555,8 @@ export async function revokeReadonlyAccess({
   }
   steps.push('cancel_runs');
 
-  // 事务 B：逐 run 合成 run_end（小事务只碰 chat_sessions 单行 + run_events；失败不回滚已提交终态，
-  // 口径同 provisioner 的事务 B；缓冲收尾只能在 COMMIT 之后，#502 审计 B-4）。
-  for (const e of runEnds) {
-    let c2 = null;
-    try {
-      c2 = await pool.connect();
-      await c2.query('BEGIN');
-      const seq = await allocSeq(c2, e.session_id);
-      const payload = {
-        termination: { reason: 'aborted' },
-        usage: { input_tokens: 0, output_tokens: 0 },
-        rounds: 0,
-        attempt: e.attempt,
-        ...runEndPartialKeys(e.run_id),
-      };
-      await c2.query(
-        `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
-         VALUES ($1, $2, $3, $4, 'run_end', $5, now())
-         ON CONFLICT (run_id, client_event_id) DO NOTHING`,
-        [e.run_id, e.session_id, seq, `${e.run_id}:final:run_end`, JSON.stringify(payload)],
-      );
-      await c2.query('COMMIT');
-      retirePartialBuffer(e.run_id);
-      try {
-        notifySessionEvents(e.session_id, [{ seq, ts: new Date().toISOString(), run_id: e.run_id, type: 'run_end', payload }]);
-      } catch { /* SSE 推送 best-effort（口径同 internal） */ }
-    } catch (err) {
-      await c2?.query('ROLLBACK').catch(() => {});
-      log.warn?.(`[projects-ro] revoke run_end synthesis failed (run ${e.run_id}): ${err.message}`);
-    } finally {
-      c2?.release?.();
-    }
-  }
+  // 事务 B：逐 run 合成 run_end（只碰 chat_sessions 单行 + run_events；失败不回滚已提交终态）。
+  await synthesizeReadonlyRunEnds(pool, runEnds, log);
 
   // ③ 移除宿主侧拷贝（单应用撤一个；整下级撤整个报告目录）。出根安全来自两点（PR #1387 N1：
   // 注释与实现对齐，不另加 realpath 判）：目标路径全由 safeSegment 过的段拼出（无 `..`/`/`/控制
@@ -481,8 +572,10 @@ export async function revokeReadonlyAccess({
   steps.push('remove_copy');
 
   // ④ 审计（audit 注入；缺省 best-effort 打日志，形状与 auth.audit 一致）。
+  // PR #1396 评审 S2：actor 是**操作的管理员**（调用方透传 actorId）；缺省回退主管是旧形状
+  //（无操作者可得的调用面，如内部触发），不再让撤销台账把「谁撤的」记成被撤关系里的人。
   const detail = { reason, report_user_id: reportUserId, application_id: applicationId, stopped_runs: stoppedRuns, steps };
-  if (typeof audit === 'function') await audit({ actorId: supervisorUserId, action: ACTIONS.PROJECTS_RO_REVOKE, target: reportUserId, details: detail });
+  if (typeof audit === 'function') await audit({ actorId: actorId ?? supervisorUserId, action: ACTIONS.PROJECTS_RO_REVOKE, target: reportUserId, details: detail });
   else log.info?.(`[projects-ro] projects_ro.revoke ${JSON.stringify(detail)}`);
   steps.push('audit');
   return { steps, stoppedRuns };
@@ -491,13 +584,14 @@ export async function revokeReadonlyAccess({
 /**
  * run 生命周期复验（§8.6：create / enqueue / claim / execute 各点调用，判据同源不复造）：
  * 只读 run 的会话行必须 ① mode=readonly、② subject 是 application、③ cwd **逐字等于**该主体的
- * 派生只读路径、④ 此刻授权查询仍命中（直属 × 注册 × 非 archived，一次查询）、⑤ 宿主侧拷贝此刻在盘
- * 且不是符号链。一个不满足 ⇒ fail-closed 抛（撤销生效的那一刻起，任何后续点都进不来；
+ * 派生只读路径、④ 此刻授权查询仍命中（直属 × 注册 × 非 archived × 报告人 active，一次查询）、
+ * ⑤ 宿主侧拷贝此刻在盘且不是符号链。一个不满足 ⇒ fail-closed 抛（撤销生效的那一刻起，任何后续点都进不来；
  * 过期拷贝不背信任）。
  */
 export async function revalidateReadonlyRunTicket({
   pool, fs: fsImpl = fs, userSpaceRoot,
   supervisorUserId, supervisorFdeName, subjectType, subjectId, mode, cwd,
+  requireCopy = true,
 } = {}) {
   if (mode !== 'readonly') {
     throw new ProjectsRoError('mode_not_allowed', `只读 run 复验要求 mode=readonly，实际：${String(mode)}`, { httpStatus: 403, details: { field: 'mode' } });
@@ -515,7 +609,13 @@ export async function revalidateReadonlyRunTicket({
   if (cwd !== expectedCwd) {
     throw new ProjectsRoError('cwd_mismatch', `只读 run 的 cwd 与派生路径不一致：${String(cwd)} ≠ ${expectedCwd}`, { httpStatus: 403, details: { field: 'cwd' } });
   }
-  // ⑤宿主侧拷贝在盘且形态合法
+  // ⑤宿主侧拷贝在盘且形态合法。`requireCopy=false`（调用方拿不到 userSpaceRoot，如队列投递腿）⇒
+  // 只跑 ①②③④（授权/主体/mode/cwd 全查），拷贝在盘判由后续 claim/execute 全量复验兜住（fail-closed 链不断）。
+  if (!requireCopy) return { allowed: true, cwd: expectedCwd, reportUserId: row.report_user_id, copyCheck: 'skipped' };
+  if (typeof userSpaceRoot !== 'string' || userSpaceRoot === '' || typeof supervisorFdeName !== 'string' || supervisorFdeName === '') {
+    // 无法定位拷贝根（主管无工位 / userSpaceRoot 未配）：拷贝不可能在盘 ⇒ fail-closed。
+    throw new ProjectsRoError('copy_missing', `无法核验宿主侧拷贝（缺 userSpaceRoot 或主管 fde_name），过期拷贝不背信任：${subjectId}`, { httpStatus: 410, details: { field: 'cwd' } });
+  }
   const hostCopy = projectsRoCopyPath(userSpaceRoot, supervisorFdeName, row.report_user_id, subjectId);
   let st;
   try { st = fsImpl.lstatSync(hostCopy); } catch {
@@ -525,4 +625,28 @@ export async function revalidateReadonlyRunTicket({
     throw new ProjectsRoError('copy_invalid', `宿主侧拷贝形态非法（符号链/非目录）：${hostCopy}`, { httpStatus: 410 });
   }
   return { allowed: true, cwd: expectedCwd, reportUserId: row.report_user_id };
+}
+
+/**
+ * 生命周期复验被拒的审计留痕（§8.6「各点被撤销 ⇒ 拒/取消并记审计」）。复用已登记的
+ * `projects_ro.revoke` 动作（共享 audit-actions.js 不在本单红线内，不新造动作；reason 里点名
+ * 被拒的点与错误码）；best-effort（失败只告警，不把 4xx 拒答升格成 5xx）。
+ */
+export async function auditRevalidateRejection({
+  pool, actorId = null, point, applicationId = null, reportUserId = null, code = null, stoppedRuns = [], log = console,
+} = {}) {
+  try {
+    await audit(pool, {
+      actorId,
+      action: ACTIONS.PROJECTS_RO_REVOKE,
+      target: reportUserId ?? applicationId ?? '',
+      details: {
+        reason: `revalidate_rejected@${point}:${String(code ?? 'unknown')}`,
+        report_user_id: reportUserId, application_id: applicationId,
+        stopped_runs: stoppedRuns, steps: [`gate:${point}`],
+      },
+    });
+  } catch (err) {
+    log.warn?.(`[projects-ro] revalidate rejection audit failed (point ${point}): ${err?.message ?? err}`);
+  }
 }

@@ -33,6 +33,10 @@ import {
   recordSubagentTerminalNotification, deliverPendingNotifications, listPendingParentSessions,
 } from './subagent-notify.js';
 import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transcript-payload.js';
+// 应用货架片 10（§8.6 生命周期点）：只读 run 在 claim / execute（markRunState('running')）两点的复验。
+// 环说明：本模块 → projects-ro → 本模块是**既有**依赖（projects-ro 的撤销 ② 本来就从这里拿 run_end 合成件）
+// 加上新边的直环；两边的导入引用都只在函数体内用（无顶层求值）⇒ ESM 活绑定安全（http.js 的 import 冒烟验证）。
+import { revalidateReadonlyRunTicket, projectsRoRunCwdParts, cancelActiveReadonlyRun, auditRevalidateRejection } from './projects-ro.js';
 // issue #1347 切片 A：events / messages 两条必需通道的共用件（守卫 + 幂等 SQL + 读回形状）。
 // 与进程内适配器 `transcript-store.js` 同一份 ⇒ 不会出现「store 幂等、端点不幂等」这种单侧可观测行为
 //（先例：恢复行三个端点也是复用 store 层的 SQL）。
@@ -425,7 +429,7 @@ async function fetchRun(pool, runId, userId, { forUpdate = false } = {}) {
   const lock = forUpdate ? ' FOR UPDATE' : '';
   const res = await pool.query(
     `SELECT r.id, r.session_id, r.status, r.cancel_requested_at, r.rounds, r.usage, r.error, r.termination,
-            s.user_id, s.project_id
+            s.user_id, s.project_id, s.cwd, s.subject_type, s.subject_id, s.mode
        FROM runs r
        JOIN chat_sessions s ON s.id = r.session_id
       WHERE r.id = $1${lock}`,
@@ -462,7 +466,7 @@ function isTerminal(status) {
 // ---------------------------------------------------------------------------
 
 /** 单次原子认领（FOR UPDATE SKIP LOCKED，schema.sql §8 认领 SQL）。返回 ticket 或 null。 */
-async function tryClaim(pool, { container, user, capacity, now = new Date(), baseDomain, log } = {}) {
+async function tryClaim(pool, { container, user, capacity, now = new Date(), baseDomain, log, userSpaceRoot } = {}) {
   const claimToken = crypto.randomBytes(24).toString('base64url');
   const claimed = await pool.query(
     `UPDATE run_queue q
@@ -508,6 +512,7 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
        FROM chat_sessions s
       WHERE r.id = $1 AND s.id = r.session_id
       RETURNING r.id, r.session_id, ${sessionBoundModelSelectSql('s.user_id')}, s.cwd,
+                s.subject_type, s.subject_id, s.mode,
                 r.trigger_kind,
                 (r.run_state ->> 'host_max_rounds')::int AS max_rounds,
                 (r.run_state ->> 'host_review_only')::boolean AS review_only`,
@@ -521,6 +526,37 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     //   而**会话已被删**（run 行成了孤儿）；不留痕就只能从「reaper 看到租约到期」反推。
     log?.warn?.(`[internal] claimed queue row but run row not found (session likely deleted, claim wasted): run_id=${row.run_id} queue_id=${row.queue_id} attempts=${row.attempts}`);
     return null;
+  }
+
+  // 应用货架片 10（§8.6 claim 点）：只读 run 在「入队之后、票送达之前」被撤销（换上级/停用/归档/删拷贝）
+  // ⇒ 这张票不许送达 worker。判据复用 `revalidateReadonlyRunTicket`（与 create/enqueue/execute 同一套，
+  // 不新造第二套）；被拒 ⇒ 就地终态化该 run（与撤销 ② 同一条终态 SQL；首次领取 ⇒ 票从未送达、输入打
+  // 未执行标记；attempts≥2 不打，见 N3 注记）+ 记审计，本程领空而归（return null；长轮询下一程再捞）。
+  // attempts 已 +1：撤销是低频管理动作，不值得为它回退租约账（max_attempts 默认远大于 1）。
+  const roParts = projectsRoRunCwdParts(runRow.cwd);
+  if (roParts) {
+    try {
+      await revalidateReadonlyRunTicket({
+        pool,
+        userSpaceRoot,
+        requireCopy: Boolean(userSpaceRoot), // 拿不到宿主根（旧调用方/测试缝）时拷盘判降级，由 execute 点全量复验兜住
+        supervisorUserId: user.id,
+        supervisorFdeName: user.fde_name ?? container?.fde_name ?? null,
+        subjectType: runRow.subject_type, subjectId: runRow.subject_id ?? roParts.applicationId,
+        mode: runRow.mode ?? 'readonly', cwd: runRow.cwd,
+      });
+    } catch (err) {
+      if (!err?.code || err.name !== 'ProjectsRoError') throw err;
+      try {
+        // N3（PR #1396 评审）：「从未被领走」的未执行标记只在首次领取（attempts=1，本次票是输入的
+        // 首次送达）才打；attempt≥2 的输入在上一程已送达过 worker，再打 cancelled_at 是误标。
+        await cancelActiveReadonlyRun({ pool, run: { id: runRow.id, session_id: runRow.session_id, attempts: row.attempts }, markInputCancelled: Number(row.attempts ?? 1) <= 1, log });
+      } catch (cancelErr) {
+        log?.warn?.(`[internal] readonly revoke cancel failed at claim (run ${runRow.id}): ${String(cancelErr?.message ?? cancelErr)}`);
+      }
+      await auditRevalidateRejection({ pool, actorId: user.id, point: 'claim', applicationId: roParts.applicationId, reportUserId: roParts.reportUserId, code: err.code, stoppedRuns: [runRow.id], log });
+      return null;
+    }
   }
 
   // P5：cwd 为权威绑定；run.project 快照（目录名/根路径）供旧 agentd 过渡兼容。
@@ -972,7 +1008,7 @@ export function hubStats() {
 // ---------------------------------------------------------------------------
 
 export async function claimRun(pool, {
-  container, user, capacity = 1, holdMs = HOLD_MS_MAX, now = new Date(), baseDomain, log = console, signal,
+  container, user, capacity = 1, holdMs = HOLD_MS_MAX, now = new Date(), baseDomain, log = console, signal, userSpaceRoot,
 } = {}) {
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 64) {
     throw new InternalError(400, 'validation_failed', 'capacity 越界（1..64）', { details: { field: 'capacity' }, en: 'capacity out of range (1..64)' });
@@ -981,7 +1017,7 @@ export async function claimRun(pool, {
     throw new InternalError(400, 'validation_failed', `hold_ms 越界（1..${HOLD_MS_MAX}）`, { details: { field: 'hold_ms' }, en: `hold_ms out of range (1..${HOLD_MS_MAX})` });
   }
 
-  const ticket = await tryClaim(pool, { container, user, capacity, now, baseDomain, log });
+  const ticket = await tryClaim(pool, { container, user, capacity, now, baseDomain, log, userSpaceRoot });
   if (ticket) {
     await audit(pool, { actorId: user.id, action: 'run.claim', target: ticket.run.id, details: { attempt: ticket.run.attempt } }).catch(() => {});
     return ticket;
@@ -993,7 +1029,7 @@ export async function claimRun(pool, {
   await waitForWakeup(user.id, deadline, signal);
   // 等待被 abort 中断（客户端断开）→ 不 tryClaim（否则 attempts+1、占租约，响应却写向死连接）。
   if (signal?.aborted) return null;
-  const retry = await tryClaim(pool, { container, user, capacity, now, baseDomain, log });
+  const retry = await tryClaim(pool, { container, user, capacity, now, baseDomain, log, userSpaceRoot });
   if (retry) {
     await audit(pool, { actorId: user.id, action: 'run.claim', target: retry.run.id, details: { attempt: retry.run.attempt } }).catch(() => {});
     return retry;
@@ -1067,6 +1103,45 @@ export async function setRunState(pool, { container, user, runId, claimToken, bo
     //   还会因此置 ctx.dropped 直接丢租约），等于白修。
     if (run.status === 'cancelling') {
       return { state: 'cancelling', idempotent: true };
+    }
+    // 应用货架片 10（§8.6 execute 点）：只读 run 正要开跑（worker 已持票）⇒ 最后一次全量复验（含拷盘在盘，
+    // config.userSpaceRoot 在手）。被撤销 ⇒ 就地终态化（票已送达 ⇒ 输入已被处理，不打未执行标记）+ 审计。
+    // ⚠ 回体 `{state:'finished', readonly_revoked:true}` 对**顶层 run 当下并不生效**（PR #1396 评审 S1）：
+    //   顶层的 mark-running PUT 不消费回体（runner/agentd.js:2958 发完即丢；只有子 run 分支 #1369 M2.2
+    //   会读 putRes.data.state 判不 spawn）——runner 侧「消费回体、见非 running 即收场」的契约待补单
+    //  （红线：本单不改 runner）。真正的止血是另两条既有通道：撤销 ②/就地终态已清空 run_queue 的
+    //   claim_token/lease_until ⇒ worker 下次心跳拿到逐条目 lease_lost → abortRun；迟到的终态 PUT 拿
+    //   409 `run_terminal`（载荷与被合成终态不一致，**不是** F4 幂等命中，runner 对 4xx 不重试、只留痕）。
+    const roParts = projectsRoRunCwdParts(run.cwd);
+    if (roParts) {
+      try {
+        await revalidateReadonlyRunTicket({
+          pool,
+          userSpaceRoot: config?.userSpaceRoot,
+          requireCopy: Boolean(config?.userSpaceRoot),
+          supervisorUserId: user.id,
+          supervisorFdeName: user.fde_name ?? container?.fde_name ?? null,
+          subjectType: run.subject_type, subjectId: run.subject_id ?? roParts.applicationId,
+          mode: run.mode ?? 'readonly', cwd: run.cwd,
+        });
+      } catch (err) {
+        if (!err?.code || err.name !== 'ProjectsRoError') throw err;
+        try {
+          // N2（PR #1396 评审）：合成 run_end 的 attempt 必须与撤销 ② 同源（Number(row.attempts ?? 1)）——
+          // execute 点 worker 已持票，attempts 的真值在 run_queue；best-effort 读一次，读不到（无队列行
+          // 的 portal run / 查询失败）才回退 1。
+          let roAttempts = 1;
+          try {
+            const q = await pool.query(`SELECT attempts FROM run_queue WHERE run_id = $1`, [run.id]);
+            roAttempts = Number(q.rows?.[0]?.attempts ?? 1);
+          } catch { /* 队列事实读不到 ⇒ 同撤销 ② 的 ?? 1 口径 */ }
+          await cancelActiveReadonlyRun({ pool, run: { id: run.id, session_id: run.session_id, attempts: roAttempts }, markInputCancelled: false, log: console });
+        } catch (cancelErr) {
+          console.warn?.(`[internal] readonly revoke cancel failed at execute (run ${run.id}): ${String(cancelErr?.message ?? cancelErr)}`);
+        }
+        await auditRevalidateRejection({ pool, actorId: user.id, point: 'execute', applicationId: roParts.applicationId, reportUserId: roParts.reportUserId, code: err.code, stoppedRuns: [run.id], log: console });
+        return { state: 'finished', readonly_revoked: true };
+      }
     }
     if (!validateTransition(run.status, 'running')) {
       throw new InternalError(409, 'invalid_transition', `invalid transition ${run.status} -> running`, {
