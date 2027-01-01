@@ -129,7 +129,7 @@ class DbPool extends FakePool {
     if (q.includes('FROM chat_sessions s') && q.includes('s.parent_run_id') && !q.includes('child_session_id')) {
       const s = this.chatSessions.find((x) => x.id === params[0]);
       if (!s) return { rows: [] };
-      return { rows: [{ id: s.id, user_id: s.user_id, status: s.status, project_id: null, cwd: '~/p', title: '', title_source: 'auto', model: null, last_seq: 0, origin: 'portal', subject_type: 'user', kind: 'chat', parent_session_id: null, parent_run_id: null }] };
+      return { rows: [{ id: s.id, user_id: s.user_id, status: s.status, project_id: null, cwd: '~/p', title: '', title_source: 'auto', model: null, last_seq: 0, origin: 'portal', subject_type: 'user', kind: 'main', parent_session_id: null, parent_run_id: null }] };
     }
     if (q.includes('fde_name FROM users')) {
       const u = this.users.find((x) => x.id === params[0] && x.status === 'active');
@@ -290,7 +290,7 @@ test('B5 DTO 白名单：不下发 transcriptPath/pid/resultText/verification/ta
   assert.equal(it.updatedAt, 2000);
   assert.equal(it.termination, 'end_turn');
   assert.equal(it.hasTranscript, true);
-  assert.equal(it.resultTruncated, false);
+  assert.ok(!('resultTruncated' in it), '不得下发 resultTruncated（#270101-01 从 listDelegates DTO 摘除）');
   for (const bad of ['transcriptPath', 'pid', 'resultText', 'verification', 'taskDigest', 'statusPath', 'deadlineAt']) {
     assert.ok(!(bad in it), `不得下发 ${bad}`);
   }
@@ -311,29 +311,41 @@ test('B6 hasTranscript 用一条 = ANY 存在性聚合，不读账本正文（�
   assert.ok(!existsSql.includes('uuid[]'), '不得把 text 列与 uuid[] 比较');
 });
 
-test('B7 resultTruncated：终态子终稿 > 4000 ⇒ true；取文失败 ⇒ false（不挂列表）', async () => {
-  const poolBig = new DbPool({ children: [childRow()] });
-  const r = await callList(poolBig, { fetchResultText: async () => ({ text: 'x'.repeat(RESULT_TEXT_LIMIT + 5) }) });
-  assert.equal(r.items[0].resultTruncated, true);
-  const poolFail = new DbPool({ children: [childRow()] });
-  const r2 = await callList(poolFail, { fetchResultText: async () => { throw new Error('db down'); } });
-  assert.equal(r2.items[0].resultTruncated, false);
-  assert.equal(r2.items.length, 1, '取文失败不影响列表');
+test('B7 成本红线（#270101-01）：10 个终态子 listDelegates 不取终稿全文（无 FROM messages）、不读全量账本、SQL 条数与 N 无关', async () => {
+  const children = [];
+  for (let i = 0; i < 10; i += 1) {
+    children.push(childRow({ child_session_id: `10000000-0000-4000-8000-00000000000${i}`, run_id: `r${i}`, queued_at: new Date(1000 + i) }));
+  }
+  // 带 activity：scope join + 子联表 + 存在性（无活子 ⇒ 零探针/零全量），无 resultText 取文。
+  const pool = new DbPool({ children });
+  const r = await callList(pool, { activity: true });
+  assert.equal(r.items.length, 10);
+  const sqls = pool.calls.map((c) => c.sql).join('\n');
+  assert.ok(!/FROM messages/.test(sqls), '不得取终稿全文（FROM messages）');
+  assert.equal(pool.countLedgerFull(), 0, '终态子 activity 不得读全量账本');
+  assert.ok(pool.calls.length <= 6, `SQL 条数应恒定与 N 无关、≤ 6（实际 ${pool.calls.length}）`);
+  // 不带 activity：scope 两条（fetchSession + 归属）+ 子联表 + 存在性，仍无取文、零全量。
+  const pool2 = new DbPool({ children });
+  await callList(pool2);
+  assert.ok(!/FROM messages/.test(pool2.calls.map((c) => c.sql).join('\n')), '不带 activity 也不得取终稿全文');
+  assert.equal(pool2.countLedgerFull(), 0, '不带 activity 零全量读');
+  assert.ok(pool2.calls.length <= 4, `不带 activity SQL 条数应 ≤ 4（实际 ${pool2.calls.length}）`);
 });
 
-test('B8 只对终态子取终稿（活态子不取文，无 resultTruncated 读取）', async () => {
-  let textCalls = 0;
+test('B8 混合页不取终稿（#270101-01）：活子+终子混页仍无 FROM messages，只有活子一条探针+一条全量', async () => {
+  clearActivityCache();
   const pool = new DbPool({
     children: [
       childRow({ child_session_id: CS1, run_id: 'r1' }),
       childRow({ child_session_id: CS2, run_id: 'r2', status: 'running', started_at: new Date(1), ended_at: null, termination: null, queued_at: new Date(2000) }),
     ],
+    ledgers: { [CS1]: [asstLed(1, '终')], [CS2]: [asstLed(1, '活')] },
   });
-  const r = await callList(pool, { fetchResultText: async () => { textCalls += 1; return { text: 'x'.repeat(5000) }; } });
-  assert.equal(textCalls, 1, '只有一个终态子取了文');
-  const running = r.items.find((i) => i.childRunId === CHILD_2);
-  assert.equal(running.state, 'running');
-  assert.equal(running.resultTruncated, false, '活态子不写 resultTruncated=true');
+  const r = await callList(pool, { activity: true });
+  assert.ok(!/FROM messages/.test(pool.calls.map((c) => c.sql).join('\n')), '任何情况都不得取终稿全文');
+  assert.equal(pool.countProbe(), 1, '只有活子一条探针');
+  assert.equal(pool.countLedgerFull(), 1, '只有活子一条全量账本');
+  assert.equal(r.items.find((i) => i.childRunId === CHILD_2).state, 'running');
 });
 
 // ---------------------------------------------------------------------------
@@ -406,7 +418,9 @@ test('C7 账本 > 8 MiB ⇒ 413 payload_too_large（带 details.size/max_bytes�
 test('C8 runId=../../etc ⇒ 400 validation_failed（早于任何账本读）', async () => {
   const pool = new DbPool({ children: [childRow()], ledgers: { [CS1]: [asstLed(1, 'x')] } });
   await expectDelegationError(callTranscript(pool, CHILD_1, { parentRunId: '../../etc' }), { code: 'validation_failed', httpStatus: 400, details: { field: 'runId' } });
-  assert.equal(pool.calls.length, 0, '路径非法 ⇒ 一条 SQL 都不发');
+  // #270101-01 错误顺序：会话归属校验（fetchSession 一条）先跑，再校 runId 形状 ⇒ 400 前只发会话那一条，不碰子/账本。
+  assert.equal(pool.calls.length, 1, '非法 runId ⇒ 仅会话归属一条 SQL，不发子/账本查询');
+  assert.equal(pool.countLedgerFull(), 0, '形状非法不得读账本');
 });
 
 test('C13 tail 边界：0 / 501 / 非整数 ⇒ 400 validation_failed（details.field=tail）', async () => {
@@ -596,6 +610,30 @@ test('I2 只对活态子读账本：终态子零账本查询（撤掉 state 闸 
   assert.equal(pool.countLedgerFull(), 1, '只有活态那条读了账本');
   const done = r.items.find((i) => i.childRunId === CHILD_2);
   assert.deepEqual(done.activity, { kind: 'none', turns: null, stale: false });
+});
+
+test('I3 activity 缓存键含 bytes（#270101-01）：行数不变但字节数变 ⇒ 重读全量并刷新摘要；字节不变 ⇒ 命中不读全量', async () => {
+  clearActivityCache();
+  const pool = new DbPool({
+    children: [childRow({ status: 'running', started_at: new Date(1), ended_at: null, termination: null })],
+    ledgers: { [CS1]: [asstLed(1, '短')] },
+  });
+  const r1 = await callList(pool, { activity: true });
+  assert.equal(pool.countLedgerFull(), 1, '首读必走全量');
+  assert.equal(pool.countProbe(), 1, '首读一条探针');
+  const t1 = JSON.stringify(r1.items[0].activity?.turns ?? null);
+
+  // 第二次：行数不变（仍 1 行）、字节不变 ⇒ 命中缓存，探针再发但零全量读。
+  const r2 = await callList(pool, { activity: true });
+  assert.equal(pool.countProbe(), 2, '第二次仍发探针（拿 bytes）');
+  assert.equal(pool.countLedgerFull(), 1, '字节未变 ⇒ 命中缓存，不再读全量');
+  assert.equal(JSON.stringify(r2.items[0].activity?.turns ?? null), t1, '命中缓存摘要不变');
+
+  // 第三次：把同一行账本变长（行数不变、bytes 变）⇒ 键含 bytes ⇒ 缓存失效、重读全量并刷新摘要。
+  pool.ledgers[CS1] = [asstLed(1, '长'.repeat(500))];
+  const r3 = await callList(pool, { activity: true });
+  assert.equal(pool.countLedgerFull(), 2, '字节变化 ⇒ 缓存失效、重读全量（原地 UPDATE 行数不变也能失效）');
+  assert.equal(pool.countProbe(), 3, '第三次也发探针（拿新 bytes 作键）');
 });
 
 test('I4 活子账本 > 8 MiB ⇒ 不读全量、kind none、不 413 不 500（面板降级 ≠ 抽屉 413）', async () => {

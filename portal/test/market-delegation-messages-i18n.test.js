@@ -308,14 +308,14 @@ test('委派·runId 形态非法（delegates 缺省查询带坏 runId → 400 va
   } finally { await s.close(); }
 });
 
-test('委派·fde_name 缺失（属主会话有、无 fde_name → 400 validation_failed，与 sessions.js 同口径）', async () => {
+test('委派·fde_name 缺失不再拦（#270101-01：DB 读侧不需家目录 ⇒ 属主会话正常 200 空名册）', async () => {
   const s = await startDelegationServer();
   try {
-    await twoLeg(s, { method: 'GET', p: `/api/sessions/${SESSION_B}/delegates?runId=${PARENT_RUN_B}`, cookie: s.ufdeCookie, ct: null }, {
-      code: 'validation_failed', http: 400,
-      enMsg: 'the current user has no fde_name configured, cannot determine the home directory',
-      zhMsg: '当前用户未配置 fde_name，无法确定家目录',
-    });
+    // UFDE 有会话 SESSION_B（fde_name=null），runId=PARENT_RUN_B 归属该会话。旧版会 400 fde_name；
+    // DB 读侧去掉 fde_name 闸后应正常 200（本会话无子 ⇒ items 空），无错误信封。
+    const res = await hit(s.base, { method: 'GET', p: `/api/sessions/${SESSION_B}/delegates?runId=${PARENT_RUN_B}`, cookie: s.ufdeCookie, ct: null });
+    assert.equal(res.status, 200, `fde_name 缺失不应再是 400（实际 ${res.status}：${JSON.stringify(res.error)}）`);
+    assert.equal(res.error ?? null, null, '无错误信封');
   } finally { await s.close(); }
 });
 
