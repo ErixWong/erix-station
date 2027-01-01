@@ -737,6 +737,36 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '管理员驳回超额 pending claim 是写操作；非读他人私域。', labelKey: 'audit.action.admin.port_claim_rejected',
     fields: Object.freeze(['application_id', 'port', 'note']),
   }),
+
+  // ── application-shelf 切片 7（发布流，docs/design/application-shelf.md §9.2）。
+  // 生命周期五条：申请受理（钉死 commit）、预置条件拒绝（开了 issue 没落 release 行）、平台预检
+  // （通过/失败都记，failed 带 note 与 issue）、admin 批准（记发放的 release_no）、admin 驳回（不耗号）。
+  // details 只记形状：notes/note 是用户输入，入账前截断（写侧 ≤200/400）；commit_sha/branch 非凭据。
+  Object.freeze({
+    action: 'user.release_requested', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: 'owner 提交发布申请（钉死远端 commit_sha 落 pending_precheck 行），写操作非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.user.release_requested',
+    fields: Object.freeze(['application_id', 'release_id', 'source_branch', 'commit_sha', 'notes']),
+  }),
+  Object.freeze({
+    action: 'user.release_precondition_failed', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '申请受理前的预置条件（分支/干净/已推送，来自容器侧新鲜事实）失败 ⇒ 拒绝请求并开 application_issues；原因必须可审。', labelKey: 'audit.action.user.release_precondition_failed',
+    fields: Object.freeze(['application_id', 'reason', 'issue_id', 'source_branch']),
+  }),
+  Object.freeze({
+    action: 'user.release_precheck_ran', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '平台侧预检执行（钉死 commit 远端核对 + 文档门禁），owner/admin 均可触发重跑；结果（passed/failed+原因）是审批依据，必须可审。', labelKey: 'audit.action.user.release_precheck_ran',
+    fields: Object.freeze(['application_id', 'release_id', 'outcome', 'attempts', 'note', 'issue_id', 'commit_sha']),
+  }),
+  Object.freeze({
+    action: 'admin.release_approved', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '管理员批准发布并原子发放 release_no（每应用单调，同事务）；写操作非读他人私域。', labelKey: 'audit.action.admin.release_approved',
+    fields: Object.freeze(['application_id', 'release_id', 'release_no', 'commit_sha', 'note']),
+  }),
+  Object.freeze({
+    action: 'admin.release_rejected', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '管理员驳回发布（不耗版本号）；驳回原因是 owner 可见的业务记录，必须可审。', labelKey: 'audit.action.admin.release_rejected',
+    fields: Object.freeze(['application_id', 'release_id', 'release_no', 'commit_sha', 'note']),
+  }),
   // 清扫执法事件（§10.2 未决项取 audit_log：`platform_events` 是后续切片的表、今日无表可落；
   // 执法事件本质是「平台在谁的容器里处置了谁的进程」的运维留痕，与 `container.orphan_removed` 同类，
   // 且 audit_log 已有覆盖闸与管理员读面。将来 §3.6 事件表落地时可迁移归家）。
