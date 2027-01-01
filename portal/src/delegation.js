@@ -9,7 +9,7 @@
 //     `rosterRecordFromDb`（与工具控制面逐字同一映射）。
 //
 // ⚠ 引擎侧 `withLedgerMirror` 的**文件镜像写**暂留（runner 未改，另单再删）；本模块从此**不再读那些文件**。
-// 旧的 `delegationRoot` / `rosterDir` / `transcriptPath` / `nodeFs` 等文件路径 helper 仍导出（供旧断言/其他面），
+// 旧的 `delegationRoot` / `rosterDir` / `transcriptPath` 等文件路径 helper 仍导出（供旧断言/其他面），
 // 但两个 GET 端点已不碰盘。旧数据（本单之前出生、无 `chat_sessions` 子会话行的子）在 DB 版直接 `not_found`
 // ——与 T11a 同口径的已知缺口（文档 §4.4c 已记）。
 //
@@ -32,8 +32,6 @@
 // 深引被 `exports` 挡）⇒ 只能用本站镜像；那正好也是  那份「两份 SHARED-FOLD-CORE 逐字节
 // 对拍」的既有保证在本入口的复验。顺序反过来（先切原始行再折）会把一轮切成半轮：`:msg:` 分片行与
 // 它的载体行分散在切界两侧，折叠拿到缺片的一轮。
-import fsSync from 'node:fs';
-import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { projectTranscriptForDisplay } from './display-projection.js';
 import { foldLedgerRecords } from './transcript-fold.js';
@@ -95,13 +93,6 @@ export const ROSTER_STATES = DELEGATE_ROSTER_STATES;
  * 哪天新增一个*活态*，这边会先给一版 `activity.kind:'none'`（不是错数据，只是没有摘要）。
  */
 export const LIVE_ROSTER_STATES = DELEGATE_LIVE_STATES;
-
-/**
- * `#593`：`runs.status` 的**终态**集（`docs/data/schema.sql:206` 的 CHECK 六值减去
- * `sessions.js#ACTIVE_RUN_STATES` 那三个活态值）。只用来算 `activity.stale`（§4.4 ③），
- * **不**用来判子 run 死活（门户在宿主、名册 `pid` 在容器，两个 PID namespace）。
- */
-export const TERMINAL_RUN_STATUSES = Object.freeze(new Set(['finished', 'failed']));
 
 /** `#593`：`activity.args` / `activity.text` 的**正文**上限（码点数；被截断时另加末位 `…` ⇒ 总长最多 121）。 */
 export const ACTIVITY_SNIPPET_MAX_CHARS = 120;
@@ -223,15 +214,15 @@ export function summarizeActivity(messages) {
 // ---------------------------------------------------------------------------
 
 /**
- * 键 = `childRunId|size|mtimeMs`（设计口径），值 = **不含 `at` / `stale`** 的摘要核心：
- * `at` 每次现取（它就是这条键的一部分，重取零成本），`stale` 来自 DB 的父 run 状态，
- * **不能**进缓存（父终态那一瞬间要立刻反映，缓存里没有）。
+ * 键 = `childSessionId|rowCount|bytes`（#270101-01 DB 读侧；字节数让原地 UPDATE 行数不变也能失效），
+ * 值 = **不含 `at` / `stale`** 的摘要核心：`at` 每次从探针现取（重取零成本），`stale` 恒 `false`
+ * （全后台 + DB 读侧后父 run 终态不再是 stale 判据）。
  *
- * 为什么必须有上限（不写成永不清的 Map）：键里带 `(size,mtime)` ⇒ 子每写一行就多一个新键，
- * 一个长 run 能造出上百条，而**旧键永远不会再命中**（mtime 只往前走）。两道闸：
+ * 为什么必须有上限（不写成永不清的 Map）：键里带 `(rowCount, bytes)` ⇒ 子每写一行就多一个新键，
+ * 一个长 run 能造出上百条，而**旧键永远不会再命中**（行数/字节数只往前走）。两道闸：
  *   · LRU 上限 `ACTIVITY_CACHE_MAX_ENTRIES`（Map 保留插入序 ⇒ 淘汰第一个就是最久未用）；
  *   · TTL `ACTIVITY_CACHE_TTL_MS`：子 run 终态后再没人轮它，靠 TTL 把那些死键收掉。
- * 缓存丢失只意味着「多读一次盘」，不改变任何返回值 ⇒ 测试用 `clearActivityCache()` 保证隔离。
+ * 缓存丢失只意味着「多读一次账本行」，不改变任何返回值 ⇒ 测试用 `clearActivityCache()` 保证隔离。
  */
 export const ACTIVITY_CACHE_MAX_ENTRIES = 256;
 export const ACTIVITY_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -313,42 +304,6 @@ export function transcriptPath({ childRunId, ...root } = {}) {
   return assertUnderRoot(base, path.resolve(base, 'transcripts', `${childRunId}.jsonl`), 'childRunId');
 }
 
-// ---------------------------------------------------------------------------
-// 依赖注入缝：判据要数「有没有读盘」，所以 fs 必须可换（默认 = node:fs）。
-// 只暴露本模块真正用到的四个动作，测试里的 spy 因此能穷举读面。
-// ---------------------------------------------------------------------------
-export const nodeFs = {
-  readdir: (dir) => fsp.readdir(dir),
-  readFile: (file) => fsp.readFile(file, 'utf8'),
-  stat: (file) => fsp.stat(file),
-  existsSync: (file) => fsSync.existsSync(file),
-  /**
-   * `#593`：**有界读** —— 至多取 `maxBytes + 1` 个字节，读满了就不继续。
-   * 返回 `{ text, tooLarge }`：`tooLarge === true` ⇒ 文件比 `maxBytes` 大（此时 `text` 无意义，丢弃）。
-   *
-   * 为什么不是 `stat` 判完再 `readFile`：子 run 的账本是**正在被引擎追加写**的文件，`stat` 与
-   * `readFile` 之间它可以涨过上限，而无上限 `readFile` 会把**实际字节数**全部拉进内存
-   * ⇒ 那个 8 MiB 闸在并发追加下只是建议（#593 独立验收 BLOCK 里那条竞态）。本方法把上限从
-   * 「事后断言语」变成「读取本身的约束」：无论文件多大，进内存的不超过 `maxBytes + 1`。
-   * ⚠ 有意的口径差异：`getDelegateTranscript`（抽屉）**不用**它 —— 那边契约是 413 带 `details.size`，
-   *   尺寸语义要给用户看，不属本单范围（一字未动）。
-   */
-  readBounded: async (file, maxBytes) => {
-    const handle = await fsp.open(file, 'r');
-    try {
-      const buf = Buffer.alloc(maxBytes + 1);
-      const { bytesRead } = await handle.read(buf, 0, maxBytes + 1, 0);
-      if (bytesRead > maxBytes) return { text: '', tooLarge: true };
-      return { text: buf.toString('utf8', 0, bytesRead), tooLarge: false };
-    } finally {
-      await handle.close();
-    }
-  },
-};
-
-/** 名册目录里一个候选文件（其它名字一律不算候选：引擎原子写的临时件叫 `<id>.json.tmp-<pid>-<n>`）。 */
-const ROSTER_FILE_RE = /^(.+)\.json$/;
-
 function toMs(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -377,22 +332,6 @@ function rosterItem(record, childRunId, hasTranscript) {
   };
 }
 
-/** 账本 JSONL → 能解析的记录数组（坏行/空行跳过）。两个入口共用（`#593` 抽出的共享段）。 */
-function parseLedgerRecords(raw) {
-  const records = [];
-  for (const line of String(raw).split('\n')) {
-    const text = line.endsWith('\r') ? line.slice(0, -1) : line;
-    if (text.trim() === '') continue; // 空行/末行残缺：跳过，不 500（与引擎 file store 的尾碎片口径一致）
-    try {
-      const record = JSON.parse(text);
-      if (record !== null && typeof record === 'object') records.push(record);
-    } catch {
-      // 坏行跳过：账本是**追加写**的文件，崩溃留下的最后一行残缺是常态而不是异常。
-    }
-  }
-  return records;
-}
-
 /**
  * 账本记录 → 展示消息（**唯一**一条链：`foldLedgerRecords` → `projectTranscriptForDisplay`）。
  * 名册列表的 `activity` 与账本抽屉都走它 ⇒ 「最近一个动作」与抽屉看到的不会漂移。
@@ -412,9 +351,8 @@ async function resolveScope({ pool, sessionId, userId, parentRunId }) {
   await fetchSession(pool, sessionId, userId);
   assertShape(parentRunId, PARENT_RUN_ID_RE, 'runId', 'runId'); // 形状 400（会话 404 之后，不泄存在性）
   const owned = await pool.query(
-    // 取 `status`（而非旧日的 `SELECT 1`）：同一个查询、同一个行数，只是多一列；保留它是为了与
-    // `resolveScopeWithRunStatus` 的返回形状一致（`parentRunStatus`）。#270101-01 起 `live_count` /
-    // `stale_count` / `activity.stale` 都不再读父 run 状态（全后台子下父终态是常态）。
+    // 仍取 `status` 仅为与 `resolveScopeWithRunStatus` 的返回形状一致（`parentRunStatus`）；#270101-01 起
+    // `live_count` / `stale_count` / `activity.stale` 都不再读父 run 状态（全后台子下父终态是常态）。
     `SELECT status FROM runs WHERE id = $1 AND session_id = $2`,
     [parentRunId, sessionId],
   );
@@ -431,7 +369,7 @@ async function resolveScope({ pool, sessionId, userId, parentRunId }) {
  * `#593`：`activity=1` 专属的前置——与 `resolveScope` **同语义**但**只一条 SQL**（设计 §4.1 纪律 4）。
  *
  * 为什么不是「复用 `resolveScope` 再加一条查父状态」：那是 4 条 SQL，而抽屉 2s 一轮。
- * `chat_sessions` × `users` × `runs` 一条 join，顺带取回父 run 的 `status`（算 `stale`）。
+ * `chat_sessions` × `runs` 一条 join（只判父 run 是否存在/归属；父 run 状态不再参与 stale 计算）。
  *
  * #270101-01 评审：不再 LEFT JOIN `users`（端点不碰盘 ⇒ 不取 `fde_name`）；`runs` 行缺失退到 `delegate not found` 404。
  * 顺序（判据 5）：会话 404 → `runId` 形状 400 → 父 run 404。
@@ -472,7 +410,7 @@ async function resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId 
  *      · 无行 ⇒ `{kind:'none', turns:null, stale:false}`（镜像旧版文件 ENOENT，不写 `at`）；
  *      · 字节 > 8 MiB ⇒ 不读正文，`{ at, kind:'none', turns:null, stale:false }`（**降级不 413/500**）。
  *   3. 否则读全量账本行 → `foldLedgerRecords` → `projectTranscriptForDisplay` → `summarizeActivity`；
- *      缓存按 `childSessionId|行数`（行数不变 ⇒ 摘要不变），命中 ⇒ 零全量读（只有探针）。
+ *      缓存按 `childSessionId|行数|字节数`（#270101-01 评审：原地 UPDATE 行数不变但字节变也会失效），命中 ⇒ 零全量读（只有探针）。
  *
  * `at` = 该子最近一条账本行的 `created_at`（ms）；拿不到（旧数据无时间戳）⇒ `at:null`。
  * **`stale` 恒 false**：#1327 全后台 + #1304 T11a 后，父 run 终态是常态，不再是 stale 判据；
