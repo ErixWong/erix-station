@@ -4040,10 +4040,14 @@ export const GIT_LIGHT_PUSH_STATES = Object.freeze(['synced', 'unpushed_or_diver
 const GIT_LIGHT_BODY_FIELDS = Object.freeze(['cwd', 'base_version', 'facts']);
 /** `facts` 白名单。 */
 const GIT_LIGHT_FACT_FIELDS = Object.freeze(['partial', 'git_available', 'outer_repo_covered', 'truncated_repos', 'repos']);
-/** `facts.repos[]` 白名单（逐字对齐工单契约；**没有**文件名列表/diff/remote URL/stderr 的位置）。 */
+/** `facts.repos[]` 白名单（逐字对齐工单契约；**没有**文件名列表/diff/remote URL/stderr 的位置）。
+ *  `head_sha` 是 PR #1385 评审补进的格位（#1244 切片 5 的文档门禁要把「目标 commit」钉在扫描侧的
+ *  本地 HEAD，缺格时门禁只能永远 fail-closed）：采集侧 `runner/lib/git-light.js` 同步补采（纯文本读
+ *  HEAD/ref，不跑 git 命令）；旧版采集端报不了这格 ⇒ 按未知键/缺键 400，错位第一天暴露（拒绝策略的
+ *  理由见 `gitLightRejectUnknown`），下一轮新鲜上报即自愈。 */
 const GIT_LIGHT_REPO_FIELDS = Object.freeze([
   'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
-  'status_truncated', 'check_state', 'push_state',
+  'status_truncated', 'check_state', 'push_state', 'head_sha',
 ]);
 /**
  * 客户端**不许**自己报的字段（评审口径：出现即 400，且要在白名单之前点名——白名单只会说「未知键」，
@@ -4052,6 +4056,10 @@ const GIT_LIGHT_REPO_FIELDS = Object.freeze([
 const GIT_LIGHT_SERVER_OWNED_FIELDS = Object.freeze(['fde_id', 'user_id', 'container_id', 'received_at', 'checked_at']);
 /** `rel` 的长度上限：路径来自磁盘，`PATH_MAX` 量级；这里取 1024 只为兜住「异常长名」，不是产品规则。 */
 const GIT_LIGHT_REL_MAX_LEN = 1024;
+/** `repos[].head_sha` 的形状：git 对象名（40 位小写十六进制），与文档门禁钉 commit 同一把尺
+ *  （`application-transitions.js#COMMIT_SHA_RE`）。`null` = 「没有 HEAD 可读」（0 提交仓库、HEAD 形态
+ *  不认识）——缺是事实不是漏报；形状不对（大写/短串/数字）就是说谎，400。 */
+const GIT_LIGHT_HEAD_SHA_RE = /^[0-9a-f]{40}$/;
 
 /** 400 `validation_failed` 的统一出口（`details.field` 点名，口径同其它 internal 端点）。 */
 function gitLightInvalid(field, message, en) {
@@ -4129,6 +4137,10 @@ function gitLightRepo(item, prefix) {
   }
   gitLightRejectUnknown(item, GIT_LIGHT_REPO_FIELDS, prefix);
   for (const key of GIT_LIGHT_REPO_FIELDS) {
+    // `head_sha` 例外（PR #1385 评审）：它是后补的格位，旧版 agentd/worker 报不了 ⇒ 缺键按 null 收
+    //（升级顺序上 portal 先于存量 FDE 容器换像，缺键 400 会把旧容器的整份 git-light 上报拒掉）；
+    // 其余格位继续要求「全部出现」。
+    if (key === 'head_sha') continue;
     if (item[key] === undefined) gitLightInvalid(`${prefix}.${key}`, `缺少 ${prefix}.${key}`, `missing ${prefix}.${key}`);
   }
   return {
@@ -4147,6 +4159,16 @@ function gitLightRepo(item, prefix) {
     status_truncated: gitLightBool(item, 'status_truncated', `${prefix}.status_truncated`),
     check_state: gitLightEnum(item, 'check_state', `${prefix}.check_state`, GIT_LIGHT_CHECK_STATES),
     push_state: gitLightEnum(item, 'push_state', `${prefix}.push_state`, GIT_LIGHT_PUSH_STATES),
+    // `head_sha`：**缺键（旧版 agentd/worker 还没采这一格）按 null 收** —— 升级顺序上 portal 会先于存量 FDE
+    // 容器换像，若缺键 400 会让旧容器的整份 git-light 上报被拒（灯直接熄）。键**在场**时形状不对（大写/短串/
+    // 非 hex/数字）就是说谎 ⇒ 400（与白名单「拒绝而不是丢弃」同口径）。
+    head_sha: item.head_sha === undefined || item.head_sha === null ? null : (() => {
+      if (typeof item.head_sha !== 'string' || !GIT_LIGHT_HEAD_SHA_RE.test(item.head_sha)) {
+        gitLightInvalid(`${prefix}.head_sha`, `${prefix}.head_sha 必须为 40 位小写十六进制或 null`,
+          `${prefix}.head_sha must be a 40-character lowercase hex string or null`);
+      }
+      return item.head_sha;
+    })(),
   };
 }
 

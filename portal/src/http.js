@@ -67,6 +67,7 @@ import * as agentApi from './agent-api.js'; // #1356 切片 1：`/api/agent/*` �
 import * as market from './market.js'; // #595：能力市场（校验/安装面），本文件只做「匹配+鉴权+转发+审计」
 import * as mcpPlatform from './mcp-platform.js'; // #1237 切片 2a-1：MCP 平台后端核心（服务器/凭据/授权矩阵/调用历史）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
+import * as applicationTransitions from './application-transitions.js'; // #1244 切片 5：kind 跃迁/审批/文档门禁/应用文档（业务全在该模块，本文件只鉴权与透传）
 // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）。
 // #1031 第 1 片：`resolveMailLocale`（发信只发单语：账号 locale 优先，NULL 才谈判请求）+ `DEFAULT_LOCALE`（模板表落回键）。
 import { DEFAULT_LOCALE, resolveMailLocale, resolveRequestLocale } from './locale.js';
@@ -1268,6 +1269,12 @@ export function createServer({
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
+      if (err instanceof applicationTransitions.TransitionError) {
+        // #1244 切片 5：应用跃迁/审批/文档门禁域的错误载体（application-transitions.js）：
+        // httpStatus/code/details/en 自带 ⇒ 与 MacroError 同形映射，零新映射规则。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        return;
+      }
       log.error?.('[portal] unhandled:', err);
       // #803：兜底文案原来只有英文一种 ⇒ 中文用户看到的 500 是英文。
       if (!res.headersSent) sendJson(res, 500, errorBody('internal', locale === 'en' ? 'internal error' : '服务器内部错误'));
@@ -1757,6 +1764,41 @@ async function routeApi(req, res, ctx, url) {
   // issue #359 P0a：目录 git「收工灯」（决策见 AGENTS.md §7 D9）——同一作用域、同一条直读通道。
   if (pathname === '/api/git-light' && req.method === 'GET') {
     return handleGitLight(req, res, ctx, url);
+  }
+
+  // ---- 应用 kind 跃迁 / 审批 / 文档门禁（#1244 切片 5，application-shelf.md §8.1–§8.2.1/§4.2）----
+  // 审批属业务面（§4.2），不是管理台；路由层只鉴权与透传，业务全在 `application-transitions.js`。
+  // 受限会话门：这族端点**不进** RESTRICTED_SESSION_ALLOWLIST（与 /api/dirs 同口径：欠改密的会话不该能碰跃迁与文档）。
+  // id 不做形状预判：非法形态的串在表里必无行，落进模块自然 404（口径同应用注册表）。
+  // ⚠ `transitions/<tid>/decide` 先于 `([^/]+)/transitions` 匹配（首段 `transitions` 是保留字，不是应用 id）。
+  const transitionDecideMatch = pathname.match(/^\/api\/applications\/transitions\/([^/]+)\/decide$/);
+  if (transitionDecideMatch && req.method === 'POST') {
+    return handleDecideTransition(req, res, ctx, decodePathSegment(transitionDecideMatch[1], 'transition_id'));
+  }
+  const applicationTransitionsMatch = pathname.match(/^\/api\/applications\/([^/]+)\/transitions$/);
+  if (applicationTransitionsMatch) {
+    const applicationId = decodePathSegment(applicationTransitionsMatch[1], 'application_id');
+    if (req.method === 'GET') return handleListApplicationTransitions(req, res, ctx, applicationId);
+    if (req.method === 'POST') return handleRequestTransition(req, res, ctx, applicationId);
+  }
+  const applicationDocsListMatch = pathname.match(/^\/api\/applications\/([^/]+)\/docs$/);
+  if (applicationDocsListMatch && req.method === 'GET') {
+    return handleListApplicationDocs(req, res, ctx, decodePathSegment(applicationDocsListMatch[1], 'application_id'));
+  }
+  const applicationDocMatch = pathname.match(/^\/api\/applications\/([^/]+)\/docs\/([^/]+)$/);
+  if (applicationDocMatch) {
+    const applicationId = decodePathSegment(applicationDocMatch[1], 'application_id');
+    const docType = decodePathSegment(applicationDocMatch[2], 'doc_type');
+    if (req.method === 'GET') return handleGetApplicationDoc(req, res, ctx, applicationId, docType);
+    if (req.method === 'PUT') return handlePutApplicationDoc(req, res, ctx, applicationId, docType);
+  }
+  const applicationIssuesMatch = pathname.match(/^\/api\/applications\/([^/]+)\/issues$/);
+  if (applicationIssuesMatch && req.method === 'GET') {
+    return handleListApplicationIssues(req, res, ctx, decodePathSegment(applicationIssuesMatch[1], 'application_id'), url);
+  }
+  // 审批工作台（§4.2 业务面）：只回当前 actor 有权审批的（主管看直属下级的 playground_to_idea；admin 看所有 idea_to_project）。
+  if (pathname === '/api/approvals/transitions' && req.method === 'GET') {
+    return handleApprovalTransitions(req, res, ctx, url);
   }
 
   // ---- 项目与端口（portal.md §3；P5：写路径退役，projects 表留档只读） ----
@@ -8249,4 +8291,117 @@ function sendStaticFile(res, filePath, locale) {
   } catch {
     return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
+}
+
+// ---------------------------------------------------------------------------
+// ---- #1244 切片 5：应用 kind 跃迁 / 审批 / 文档门禁 / 应用文档端点 ----
+// 业务全在 `application-transitions.js`，本文件只做「鉴权 + 透传 + 错误形状」（路由分派见 routeApi 的同名注释块）。
+// ---------------------------------------------------------------------------
+
+/** 路径段解码（非 UUID 的 ordered-ID/枚举段：不做形状预判，非法串在表里必无行 ⇒ 模块自然 404；口径同应用注册表）。 */
+function decodePathSegment(raw, field) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, 'validation_failed', `${field} 不是合法的 URL 编码段`,
+      { details: { field }, en: `${field} is not a valid URL-encoded path segment` });
+  }
+}
+
+/** POST /api/applications/:id/transitions → 201（仅 owner；确定性检查 + 门禁在申请时点跑；pending 落账同事务审计）。 */
+async function handleRequestTransition(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const data = await applicationTransitions.requestTransition({
+    pool: ctx.pool,
+    actorId: session.user.id,
+    applicationId,
+    kind: body?.kind,
+    body,
+    userSpaceRoot: ctx.config.userSpaceRoot,
+  });
+  return sendJson(res, 201, data);
+}
+
+/** GET /api/applications/:id/transitions → 跃迁历史（owner / 直属主管 / admin 可见；资格判定在模块）。 */
+async function handleListApplicationTransitions(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  const data = await applicationTransitions.listTransitions({
+    pool: ctx.pool, actorId: session.user.id, applicationId,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** POST /api/applications/transitions/:transitionId/decide（主管批 playground_to_idea / admin 批 idea_to_project；禁自批）。 */
+async function handleDecideTransition(req, res, ctx, transitionId) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const data = await applicationTransitions.decideTransition({
+    pool: ctx.pool,
+    actorId: session.user.id,
+    transitionId,
+    body,
+    userSpaceRoot: ctx.config.userSpaceRoot,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** GET /api/applications/:id/docs → 文档列表（可见性随应用，§4.1 三档）。 */
+async function handleListApplicationDocs(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  const data = await applicationTransitions.listApplicationDocs({
+    pool: ctx.pool, actorId: session.user.id, applicationId,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** GET /api/applications/:id/docs/:docType → 单篇（可见性同上）。 */
+async function handleGetApplicationDoc(req, res, ctx, applicationId, docType) {
+  const session = await requireSession(req, ctx);
+  const data = await applicationTransitions.getApplicationDoc({
+    pool: ctx.pool, actorId: session.user.id, applicationId, docType,
+  });
+  return sendJson(res, 200, data);
+}
+
+/**
+ * PUT /api/applications/:id/docs/:docType（upsert，只 owner；乐观并发 base_sha256，冲突 ⇒ 提案修订 + 409）。
+ * 本 HTTP 面是**人**的写口（UI）⇒ `updated_by_kind` 恒 `user`；owner-agent 工具面（`docs.update`，§8.2.1）
+ * 是 runner/agent-api 侧的另一个写口（归后续切片），那条腿才传 `agent`。
+ */
+async function handlePutApplicationDoc(req, res, ctx, applicationId, docType) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const data = await applicationTransitions.upsertApplicationDoc({
+    pool: ctx.pool,
+    actorId: session.user.id,
+    applicationId,
+    docType,
+    body,
+    updatedByKind: 'user',
+  });
+  return sendJson(res, 200, data);
+}
+
+/** GET /api/applications/:id/issues?status=open|closed|all（缺省 open；可见性随应用）。 */
+async function handleListApplicationIssues(req, res, ctx, applicationId, url) {
+  const session = await requireSession(req, ctx);
+  const status = url.searchParams.get('status') ?? 'open';
+  const data = await applicationTransitions.listApplicationIssues({
+    pool: ctx.pool, actorId: session.user.id, applicationId, status,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** GET /api/approvals/transitions?status=pending|decided|all（§4.2 业务面审批工作台；只回有权审批的格子）。 */
+async function handleApprovalTransitions(req, res, ctx, url) {
+  const session = await requireSession(req, ctx);
+  const status = url.searchParams.get('status') ?? 'pending';
+  const data = await applicationTransitions.listApprovalQueue({
+    pool: ctx.pool, actorId: session.user.id, status,
+  });
+  return sendJson(res, 200, data);
 }

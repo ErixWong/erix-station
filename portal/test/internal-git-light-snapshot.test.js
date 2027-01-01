@@ -46,6 +46,7 @@ function repo(overrides = {}) {
     status_truncated: false,
     check_state: 'ok',
     push_state: 'synced',
+    head_sha: 'a'.repeat(40),
     ...overrides,
   };
 }
@@ -324,6 +325,11 @@ test('facts 畸形 ⇒ 400：布尔档位、负整数、非整数、超条数、
     ['check_state 非法枚举', () => body({ facts: facts({ repos: [repo({ check_state: 'fine' })] }) })],
     ['check_state 大小写不作数', () => body({ facts: facts({ repos: [repo({ check_state: 'OK' })] }) })],
     ['push_state 非法枚举', () => body({ facts: facts({ repos: [repo({ push_state: 'ahead' })] }) })],
+    // head_sha 缺键不在这里（旧版 agentd 兼容 ⇒ 按 null 收，正向用例在下面）。
+    ['head_sha 大写（git 对象名是小写 hex）', () => body({ facts: facts({ repos: [repo({ head_sha: 'A'.repeat(40) })] }) })],
+    ['head_sha 短串', () => body({ facts: facts({ repos: [repo({ head_sha: 'abc' })] }) })],
+    ['head_sha 非 hex（40 长但含 g）', () => body({ facts: facts({ repos: [repo({ head_sha: 'g'.repeat(40) })] }) })],
+    ['head_sha 是数字', () => body({ facts: facts({ repos: [repo({ head_sha: 7 })] }) })],
     ['repo 未知键（文件名列表）', () => body({ facts: facts({ repos: [repo({ files: ['a.js'] })] }) })],
     ['repo 未知键（diff）', () => body({ facts: facts({ repos: [repo({ diff: '@@' })] }) })],
     ['repo 未知键（remote URL）', () => body({ facts: facts({ repos: [repo({ remote_url: 'git@x:y.git' })] }) })],
@@ -377,12 +383,32 @@ test('值域逐字钉住：check_state 五档 / push_state 三档（unknown 必�
   assert.equal(GIT_LIGHT_MAX_REPOS, 20, '与旧 GIT_LIGHT_MAX_REPOS 同值');
 });
 
+test('head_sha 白名单接受（PR #1385 评审补格：#1244 切片 5 文档门禁钉 commit 的事实源）：40 位小写 hex 逐字透传，null = 没有 HEAD 可读（如实缺格）', () => {
+  const sha = 'd'.repeat(40);
+  assert.equal(validateGitLightFacts(facts({ repos: [repo({ head_sha: sha })] })).repos[0].head_sha, sha);
+  // null + no_commits 是 0 提交仓库的真实形状（采集侧同一份 HEAD 事实的两个说法）。
+  const f = validateGitLightFacts(facts({ repos: [repo({ head_sha: null, no_commits: true, has_content: true, branch: null, check_state: 'ok', push_state: 'unknown' })] }));
+  assert.equal(f.repos[0].head_sha, null, 'null 合法：缺格是事实不是漏报');
+  // 缺键（旧版 agentd/worker 还没采这一格）⇒ 按 null 收（升级顺序：portal 先于存量 FDE 容器换像；
+  // 若缺键 400 会把旧容器的整份 git-light 上报拒掉）。
+  const missing = repo();
+  delete missing.head_sha;
+  assert.equal(validateGitLightFacts(facts({ repos: [missing] })).repos[0].head_sha, null,
+    '缺键 ⇒ null（旧版采集端兼容）');
+  // 形状不对 ⇒ 400 且点名（与邻居字段同一把尺：宁可拒，不静默兼容）。
+  assert.throws(() => validateGitLightFacts(facts({ repos: [repo({ head_sha: 'deadbeef' })] })), (err) => {
+    assert.equal(err.status, 400);
+    assert.equal(err.details.field, 'facts.repos[0].head_sha');
+    return true;
+  });
+});
+
 test('规范化返回：只含白名单键、键序固定；branch=null 合法（无 commit 的仓库没有分支）', () => {
   const f = validateGitLightFacts(facts({ repos: [repo({ branch: null, no_commits: true, has_content: false })] }));
   assert.deepEqual(Object.keys(f), ['partial', 'git_available', 'outer_repo_covered', 'truncated_repos', 'repos']);
   assert.deepEqual(Object.keys(f.repos[0]), [
     'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
-    'status_truncated', 'check_state', 'push_state',
+    'status_truncated', 'check_state', 'push_state', 'head_sha',
   ]);
   assert.equal(f.repos[0].branch, null);
   assert.equal(f.repos[0].rel, '', "rel='' = 外层仓库本身（合法且是主用例）");

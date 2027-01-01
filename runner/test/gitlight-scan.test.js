@@ -126,7 +126,7 @@ test('facts 键集与 #1274 白名单逐字相等（键一个不多一个不少�
   assert.deepEqual([...GIT_LIGHT_FACT_FIELDS], ['partial', 'git_available', 'outer_repo_covered', 'truncated_repos', 'repos']);
   assert.deepEqual([...GIT_LIGHT_REPO_FIELDS], [
     'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
-    'status_truncated', 'check_state', 'push_state',
+    'status_truncated', 'check_state', 'push_state', 'head_sha',
   ]);
   assert.deepEqual([...GIT_LIGHT_CHECK_STATES], ['ok', 'busy', 'unreadable', 'unchecked_partial', 'git_unavailable']);
   assert.deepEqual([...GIT_LIGHT_PUSH_STATES], ['synced', 'unpushed_or_diverged', 'unknown']);
@@ -144,12 +144,37 @@ test('facts 键集与 #1274 白名单逐字相等（键一个不多一个不少�
     assert.ok(GIT_LIGHT_CHECK_STATES.includes(r.check_state));
     assert.ok(GIT_LIGHT_PUSH_STATES.includes(r.push_state));
     assert.ok(typeof r.branch === 'string' || r.branch === null);
+    // head_sha（PR #1385 评审补格）：形状在采集侧就不产出非法值（portal 侧 400 的判据同尺）。
+    assert.ok(r.head_sha === null || /^[0-9a-f]{40}$/.test(r.head_sha), 'head_sha 只能是 null 或 40 位小写 hex');
+    if (r.no_commits) assert.equal(r.head_sha, null, 'no_commits ⇒ head_sha 必为 null（同一份 HEAD 事实的两个说法）');
     // rel 的约束（portal 侧 400 的判据，采集侧就不该产出非法值）
     assert.ok(!r.rel.startsWith('/'), 'rel 不许 / 开头');
     assert.ok(!r.rel.split('/').includes('..'), 'rel 不许 ..');
     assert.ok(r.rel.length <= 1024);
     assert.ok(!/[\x00-\x1f\x7f]/.test(r.rel));
   }
+});
+
+test('head_sha（PR #1385 评审补格，#1244 切片 5 文档门禁钉 commit 的事实源）：有提交 ⇒ 逐字 HEAD sha；0 提交 ⇒ null；detached ⇒ HEAD 内容 sha', async () => {
+  const { projects } = tmpProjects();
+  const dir = makeRepo(projects, 'p1', { commits: 2 });
+  const realHead = git(['rev-parse', 'HEAD'], dir).trim();
+  const facts = await scan(projects);
+  assert.equal(repoOf(facts, '').head_sha, realHead, '纯文本读 HEAD/ref 得到的 sha 必须与 git rev-parse 逐字相等');
+
+  // 0 提交：没有 HEAD 可读 ⇒ null（缺是事实，与 no_commits=true 同源同义）。
+  const p2 = tmpProjects().projects;
+  makeRepo(p2, 'empty', { commits: 0 });
+  const f2 = await scan(p2, 'empty');
+  assert.equal(repoOf(f2, '').no_commits, true);
+  assert.equal(repoOf(f2, '').head_sha, null);
+
+  // detached HEAD：branch 不猜（null），但 head_sha 照报（HEAD 文件本身就是 sha）。
+  git(['checkout', '-q', '--detach'], dir);
+  const f3 = await scan(projects);
+  const r3 = repoOf(f3, '');
+  assert.equal(r3.branch, null);
+  assert.equal(r3.head_sha, realHead);
 });
 
 test('SCAN_EXCLUDE_DIRS 与 runner/lib/artifacts.js 的 EXCLUDE_DIRS 逐字同步（跨包不 import，靠哨兵钉）', () => {
