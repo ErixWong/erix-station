@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { createToolRelay, markPendingCallsCancelledTx, insertToolResultLedgerTx, sanitizeToolDeclarations } from '../src/agent-tools.js';
 import { __internals } from '../src/agent-api.js';
 import { allocSeq } from '../src/seq.js';
+import { terminateActiveRuns } from '../src/provisioner.js'; // 3b 评审 P2③：offboard 分支要真调这个函数，不是手写模拟事务
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 
 const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
@@ -313,5 +314,52 @@ test('真库：快照裁剪与引擎形状映射在真数据上同样成立（�
     assert.equal(decl.inputSchema.type, 'object');
     assert.ok(decl.inputSchema.description.length <= 600, '超限降级为合法 schema + 原文头部');
     assert.ok(!('replay' in decl));
+  });
+});
+
+test('真库：offboard 真跑 terminateActiveRuns ⇒ portal run 终态 + pending 中继 cancelled + 取消事件排在 run_end 之前', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const { userId, sessionId, subjectId, runId } = await seed(pool, { login: 'atcdb-offboard' });
+    const relay = makeRelay(pool);
+    const a = await relay.beginCall({ sessionId, runId, actorId: userId, toolName: 'a', args: {} });
+    const b = await relay.beginCall({ sessionId, runId, actorId: userId, toolName: 'b', args: {} });
+    // 等待者由轮询兜底叫醒（provisioner 是**另一个写者**，没有同进程唤醒可依赖）。
+    const wa = relay.waitForResult({ sessionId, runId, callId: a.callId });
+    const wb = relay.waitForResult({ sessionId, runId, callId: b.callId });
+
+    const runEnds = await terminateActiveRuns(pool, { userId, log: NO_LOG });
+    assert.equal(runEnds.length, 1, '该用户的 portal run 被收敛（无 run_queue 行也管）');
+    assert.equal(runEnds[0].run_id, runId);
+    assert.equal(runEnds[0].toolEvents.length, 2, '两条 pending 各补一条事件');
+    assert.ok(Math.max(...runEnds[0].toolEvents.map((e) => Number(e.seq))) < Number(runEnds[0].seq),
+      '取消事件 seq 恒早于 run_end');
+
+    const run = (await pool.query('SELECT status, termination, ended_at FROM runs WHERE id = $1', [runId])).rows[0];
+    assert.equal(run.status, 'finished');
+    assert.equal(run.termination.reason, 'aborted');
+    assert.ok(run.ended_at);
+
+    assert.equal((await readCall(pool, a.callId)).status, 'cancelled');
+    assert.equal((await readCall(pool, b.callId)).status, 'cancelled');
+    const results = await eventsOf(pool, runId, 'agent_tool_result');
+    assert.equal(results.length, 2);
+    assert.deepEqual(results.map((e) => e.client_event_id).sort(), [`${a.callId}:result`, `${b.callId}:result`].sort());
+    const ends = await eventsOf(pool, runId, 'run_end');
+    assert.equal(ends.length, 1, 'run_end 只写一次');
+    assert.ok(Number(results[0].seq) < Number(ends[0].seq));
+    assert.ok(Number(results[1].seq) < Number(ends[0].seq));
+
+    assert.equal((await auditsOf(pool, 'agent_api.tool_call')).length, 2);
+    const cancels = (await auditsOf(pool, 'agent_api.tool_result')).filter((x) => x.details.status === 'cancelled');
+    assert.equal(cancels.length, 2, '一次取消一条账（事件补写不重记审计）');
+
+    assert.deepEqual((await wa).error.code, 'tool_cancelled', '另一进程写的取消也要叫醒等待者（轮询兜底）');
+    assert.equal((await wb).ok, false);
+
+    let err = null;
+    try {
+      await __internals.submitToolCallResult(pool, { userId, subjectId, sessionId, callId: a.callId, body: { ok: true, content: 'late' } });
+    } catch (e) { err = e; }
+    assert.equal(err?.code, 'tool_call_expired', 'offboard 后 caller 的回带被拒（§6.6）');
   });
 });

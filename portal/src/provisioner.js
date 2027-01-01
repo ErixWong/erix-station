@@ -1558,7 +1558,7 @@ export async function onboardFde(pool, config, {
  * 代价：A 与 B 之间存在「runs 已 finished 但 run_end 未合成」的毫秒级窗口——进程恰好死在中间则
  * run_end 缺失（DB 状态仍是 finished，前端刷新可见；offboard 场景罕见，记 #36 残余）。
  */
-async function terminateActiveRuns(pool, { userId, log = console } = {}) {
+export async function terminateActiveRuns(pool, { userId, log = console } = {}) {
   // 事务 A：终态化（锁序 runs → run_queue，与 reaper 完全同序；不碰 chat_sessions）
   const runEnds = [];
   let client;
