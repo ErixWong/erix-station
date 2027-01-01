@@ -396,16 +396,17 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   });
 
   /**
-   * 轮询开关（纪律 3）+ **F2（评审 cp-2612262331）：只对「父 run 还活着」的轮询负责**。
+   * 轮询开关（纪律 3）+ **#270101-01（#1327 全后台子 + #1304 T11a）**：后台子活得比父 run 长，
+   * 父 run 结束后子可能仍在跑，故轮询不能再以「父 run 活跃」为唯一前提。
    *
-   * 为什么要把判据换回 `activeRunKey` 而不是 `parentRunId`（含保留的那个）：`run_end` 不会把一张
-   * 未决的 delegate 工具卡变成已决，而名册里的 stale 行又永远不判「终态」⇒ 以保留 id 为判据时
-   * `shouldPoll` 在父结束后恒为 true，那个 2s 的 interval 会**永不停**（定时器挖在那儿一直打端点）。
-   * 父结束后名册不再自动拉：保留的数据照旧画（F1 的 `stale_count` 就是为这个状态服务的），
-   * 用户按「停止」/翻页/重开会话都会走一次性 `refresh()`（那里用的是 `parentRunId`，含保留值）。
+   * 新口径：只要「父 run 还活跃 `activeRunKey`」**或**「全名册还有活态子 `hasLive`（`live_count>0`）」，
+   * 就继续轮询；停表条件是「两者都没有」**或**「名册已全终态且无 pending 卡」（`allChildrenTerminal && !hasPendingCard`）。
+   * DB 读侧的 `live_count` 不再按父 run 终态归零（父终态是常态），`stale_count` 恒 0（子终态由门户 reaper / agentd 心跳收敛），
+   * 所以「父已结束但子还在跑」这一状态由 `hasLive` 接住——它正是过去被 `activeRunKey` 单独卡死、⚪ 分支成死代码的场景。
+   * 定时器拆掉的条件不变（watch `shouldPoll`）：当最后一个活子转终态 ⇒ `live_count=0` 且全终态 ⇒ `shouldPoll` 转假 ⇒ 拆 interval。
    */
   const shouldPoll = computed(
-    () => activeRunKey.value !== ''
+    () => (activeRunKey.value !== '' || hasLive.value)
       && parentRunId.value !== ''
       && hasTriggerCard.value
       && !(allChildrenTerminal.value && !hasPendingCard.value),
