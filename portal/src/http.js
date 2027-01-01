@@ -2965,9 +2965,11 @@ async function handleAdminApi(req, res, ctx, url) {
         });
       }
       const isServiceCreate = requestedAccountType === 'service';
-      // 服务账号无容器形态 ⇒ 不开户，于是 LLM 绑定与 git host 都无事可做（llmSelection 只喂
-      // `enqueueOnboarding`）——跳过校验，否则「给机器账号建号」会被「必须选一个 LLM」卡住。
-      const llmSelection = isServiceCreate ? null : await llm.validateFdeLlmSelection(ctx.llmGateway, body?.llm);
+      // #20721 service account container：「service 一律跳过 LLM 校验」的一刀切按用户裁决改成按 `fde_name` 分岔——
+      // **只有 service 且无 `fde_name`（manager 形态：无容器 ⇒ 无 per-FDE LLM binding）才跳过**；
+      // reviewer（`account_type='service'` + `fde_name` 有值）与 human 同路：必须校验并拿 `llmSelection`。
+      const isManagerShape = isServiceCreate && !body?.fde_name;
+      const llmSelection = isManagerShape ? null : await llm.validateFdeLlmSelection(ctx.llmGateway, body?.llm);
       // PR #1401 BLOCKER 2：`git_host_id` 从「恒必填」改成「human 必填、service 可选」。
       // ⚠ **形状判据对两类主体都成立**：service 传了一个畸形 UUID 也要 400，而不是让它一路走到
       // 下面那条 `WHERE id = $1 FOR SHARE`（PG 会报 22P02 ⇒ 500）。
@@ -2986,7 +2988,7 @@ async function handleAdminApi(req, res, ctx, url) {
       let onboardingStatus;
       try {
         await client.query('BEGIN');
-        // 服务账号分支：不查 git host（无容器 ⇒ 无开户）、不强制 `git_host_id`。给了就必须存在且启用
+        // service 且未传 `git_host_id` ⇒ 不查 `git_hosts`、不强制 `git_host_id`（manager 无容器；reviewer 的容器由 onboarding 收敛，provision 侧不建 git 账号）。给了就必须存在且启用
         // （人类路径一字不动；service 带了带错的也不能默默忽略）。
         if (!isServiceCreate || gitHostId !== null) {
           const hostResult = await client.query(
@@ -3037,9 +3039,12 @@ async function handleAdminApi(req, res, ctx, url) {
         const previousGitHostId = created.previousGitHostId;
         delete created.previousTokenRef;
         delete created.previousGitHostId;
-        // 服务账号（application-shelf §3.5）无容器形态 ⇒ **不入开户队列**（`onboarding` 为 null）；
-        // 人类账号逐字照旧。
-        onboardingStatus = isServiceCreate ? null : await onboarding.enqueueOnboarding(client, {
+        // #20721 service account container：建账号即入队——入不入队**按 `fde_name` 分岔，不按 `account_type` 一刀切**：
+        // · human（必有 fde_name）与 **reviewer**（`service` + `fde_name` 有值）都入队，由既有 onboarding
+        //   + provisioner reconcile 异步收敛出容器（带 llm 绑定）；
+        // · **manager**（`service` + `fde_name IS NULL`）无容器形态 ⇒ 不入队（保持 null，与现状一致）。
+        // 建号响应语义不变（onboarding 是 pending 初始态，不阻塞）。
+        onboardingStatus = isManagerShape ? null : await onboarding.enqueueOnboarding(client, {
           fdeId: created.user.id,
           gitHostId,
           llm: llmSelection,

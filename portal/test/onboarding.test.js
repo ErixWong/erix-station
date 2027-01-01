@@ -62,13 +62,15 @@ class OnboardingPool {
       this.gitAccount.git_host_id = params[1];
       return { rows: [] };
     }
-    if (sql.includes('SELECT o.fde_id, o.steps, u.fde_name, a.git_host_id')) {
+    // #20721：claimOne 现在选 `u.account_type` 并 `LEFT JOIN fde_git_accounts` ⇒ 匹配器改用新前缀，行里补 account_type。
+    if (sql.includes('SELECT o.fde_id, o.steps, u.fde_name, u.account_type, a.git_host_id')) {
       return this.onboarding.state === 'pending'
         && !['pending', 'running'].includes(this.offboardingState)
         ? { rows: [{
           fde_id: FDE_ID,
           steps: structuredClone(this.onboarding.steps),
           fde_name: this.user.fde_name,
+          account_type: this.user.account_type ?? 'human',
           git_host_id: this.gitAccount.git_host_id,
         }] }
         : { rows: [] };
