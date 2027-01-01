@@ -387,6 +387,15 @@ test('prepareDelegationDirs：根目录保持 agentd 的 0775（helper 不得 ch
       const mode = fs.statSync(path.join(dir, sub)).mode & 0o777;
       assert.equal(mode, 0o770, `${sub} 必须由 worker 建为 0770（组可读写让 agentd 访问，#1373），实际 ${mode.toString(8)}`);
     }
+    // 升级路径（真机现场）：存量 0700 子目录必须被 helper 的 chmod 抬到 0770，且重复调用幂等、根仍 0775。
+    for (const sub of ['roster', 'leases', 'transcripts']) fs.chmodSync(path.join(dir, sub), 0o700);
+    assert.equal(fs.statSync(path.join(dir, 'roster')).mode & 0o777, 0o700, '夹具预置 0700');
+    const dir2 = prepareDelegationDirs(home, { workerUid: env.workerUid, workerGid: env.workerGid });
+    assert.equal(dir2, dir, '重复调用返回同一 delegationDir');
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o775, '重复调用后根目录仍 0775');
+    for (const sub of ['roster', 'leases', 'transcripts']) {
+      assert.equal(fs.statSync(path.join(dir, sub)).mode & 0o777, 0o770, `存量 ${sub} 0700 被 helper 幂等抬到 0770（#1373）`);
+    }
   } finally {
     process.umask(originalUmask);
     cleanup();

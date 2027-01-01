@@ -103,8 +103,8 @@ export function delegationDir(home) {
 /** 需要预建的三个子目录（与 `lib/delegation.js` 的布局逐字一致，改一处两边都要改）。 */
 export const DELEGATION_SUBDIRS = Object.freeze(['roster', 'leases', 'transcripts']);
 
-// 以 worker UID/GID 建三个子目录（存在则只 chmod，幂等）。属主不对的遗留目录走「复制 → 换名」
-// 而非 `chown`：容器里 worker 没 CAP_CHOWN 把自己建的目录转过来，notes 先例同口径。
+// 以 worker UID/GID 建三个子目录（存在则只 chmod，幂等）。这里不做属主迁移（只有 mkdir + chmod，
+// 没有 notes 那套「复制 → 换名」）：遗留子目录若属主不是 worker，chmod 会 EPERM ⇒ 抛给调用方只 warn 降级。
 // ⚠ 根目录 `root` 由 **agentd** 建（1001 所有、0775），helper 跑在 **worker uid**（1002）下：
 //   `chmod(root, 0700)` 属主不是自己 ⇒ **EPERM**（真机 e2e 实测：每次 run 都
 //   `delegation dirs prep failed … worker-uid helper exit code 1` ⇒ agentd 的 `ctx.delegationDir`

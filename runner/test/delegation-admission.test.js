@@ -249,6 +249,20 @@ test('#1373 未知租约超龄（age = 阈值+1ms）⇒ isRunAlive=false、sweep
   assert.ok(fs.existsSync(path.join(leaseDir, 'slot-1.lock')), '未超龄槽位仍在盘上');
 });
 
+test('#1373 未知租约恰好等于阈值（age = 阈值）⇒ 严格大于才回收，等号仍 undefined', () => {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-lease-'));
+  const leaseDir = path.join(delegationDir, 'leases');
+  const now = 2_500_000;
+  assert.equal(acquire(leaseDir, { runId: 'sub-edge-lease', pid: 999_996, now: now - UNKNOWN_LEASE_MAX_AGE_MS, maxConcurrent: 2 }).ok, true);
+  const del = createStationDelegation({
+    parentRunId: PARENT, delegationDir, submitRunRequest: async () => { throw new Error('不该被派子'); },
+    clock: () => now,
+  });
+  assert.equal(del.isRunAlive({ runId: 'sub-edge-lease' }), undefined, 'age === 300_000 不满足 > ⇒ undefined');
+  const swept = sweep(leaseDir, { now, maxConcurrent: 2, isRunAlive: del.isRunAlive });
+  assert.deepEqual(swept.swept.map((s) => s.runId), [], '等号不回收');
+});
+
 test('#1373 未知租约未超龄（age = 阈值-1ms）⇒ isRunAlive=undefined、sweep 不回收', () => {
   const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fresh-lease-'));
   const leaseDir = path.join(delegationDir, 'leases');

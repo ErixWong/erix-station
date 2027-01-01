@@ -388,6 +388,8 @@ export function createStationDelegation(o = {}) {
    *   `DEFAULT_CHILD_DEADLINE_MS`），**子最大寿命 240s < 300s 阈值** ⇒ 活子的租约年龄在阈值内，
    *   答 `undefined` 保留；本进程自己派过的活子走分支 1（`detachedLive` 优先，超龄也不收）。
    * 仍不用布尔：对「未知但未超龄」答 `undefined`，别的父的活租约照常不被误判死（M2.4 核心修复保留）。
+   * 同一谓词也被上游 `roster.reconcile` 使用：超龄未知的 running 记录会被判 `interrupted`（自愈方向；
+   *   读侧已走 DB，见 #1304/T11a）。
    */
   const isRunAlive = ({ runId }) => {
     if (detachedLive.has(runId)) return true;
