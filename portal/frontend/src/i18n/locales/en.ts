@@ -941,7 +941,7 @@ export const en = {
     reload: 'Reload',
     loading: 'Loading the dashboard…',
     empty: 'No public applications on the dashboard yet (idea and project).',
-    intro: 'All public ideas and projects across the platform, read-only. Playgrounds never appear here, and there are no rankings of any kind.',
+    intro: 'All public ideas and projects across the platform, read-only. Playgrounds never appear on this board.',
     footnote: 'This dashboard is read-only: open the detail panel from a card; repository links only show for projects bound to a Git repository.',
     summary: {
       total: 'Public applications',

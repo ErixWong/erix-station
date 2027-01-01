@@ -944,7 +944,7 @@ export const zhCN = {
     reload: '刷新',
     loading: '正在读取业务总览…',
     empty: '看板上还没有公开的应用（idea 与 project）。',
-    intro: '全平台公开的「想法（idea）」与「项目（project）」都在这里：只读浏览，试验场（playground）不上板，也没有任何排名。',
+    intro: '全平台公开的「想法（idea）」与「项目（project）」都在这里：只读浏览，试验场（playground）不上这块板。',
     footnote: '这里是只读的业务总览：看别人的应用请从卡片上点「详情」；仓库链接只对已绑定 Git 仓库的项目出现。',
     summary: {
       total: '公开应用总数',
@@ -1186,7 +1186,7 @@ export const zhCN = {
       platformDbSize: '平台库总大小',
       platformDbSizeNote: '只作平台容量指标，不按应用归因/排名',
       fdesEmpty: '没有带工位（fde_name）的账号。',
-      colFde: 'FDE',
+      colFde: 'FDE 工位',
       colContainer: '容器状态',
       colCpuMem: 'CPU / 内存',
       colHeartbeat: '最后心跳',
@@ -1233,7 +1233,7 @@ export const zhCN = {
         dismissed: '已驳回',
       },
       source: {
-        watchdog: 'watchdog',
+        watchdog: '看门狗（watchdog）',
         manager_agent: '平台管理员 agent',
         service: '平台服务',
       },
