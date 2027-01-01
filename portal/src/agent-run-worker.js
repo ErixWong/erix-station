@@ -10,7 +10,8 @@
 //   · 收到 `abort` 消息 ⇒ `signal.abort()`：`runToolLoop` 不抛，resolve `termination.reason='aborted'`；
 //   · 终态经 `{type:'terminal', ...}` 上报；异常经 `{type:'terminal', status:'failed', ...}` 上报后退出。
 //
-// 3a 范围：`tools: []`（caller 工具中继是 3b），`executeTool` 留结构化 tool_error 桩不崩。
+// 3a 范围已补上 3b：`tools: toolDeclarations`（portal 把 `tool_snapshot` 裁剪后随 init 下发），
+// `executeTool` 经 `tool_call`/`tool_result` 消息中继到主线程（§6.2），并行上限 4（§5.7）。
 
 import { parentPort, workerData } from 'node:worker_threads';
 import { runToolLoop } from 'erix-agent';
@@ -51,17 +52,95 @@ function emit(event) {
   parentPort.postMessage({ type: 'event', runId, event });
 }
 
-// ── executeTool（3a 桩）：caller 工具中继是 3b，这里只回结构化 tool_error 不崩 ─────────
-async function executeTool() {
-  return {
-    ok: false,
-    error: {
-      name: 'ToolUnavailable',
-      message: 'caller-provided tools are not wired in this slice (3a)',
-      code: 'tool_not_available',
-      retryable: false,
-    },
-  };
+// ── executeTool：caller 工具中继（§5.7/§6.2，切片 3b）─────────────────────────────────────
+// 引擎调用形状 `{ id, name, input, context, signal }`，结果只认三种规范形：`string` /
+// `{ content, metadata?, success? }` / 抛错。本函数只做三件事：把调用经 IPC 转给主线程（那边
+// 落账 + 等 caller）、按 callId 等回包、把回包翻成引擎认识的形（失败用 `success:false` 而不是
+// 抛错——工具错误不能弄死 run，§6.3）。
+//
+// 并行上限 4（§5.7）：闸门在 Worker 侧。主线程不为「等」占任何额度（中继不占 live/并发），
+// 所以不限并发就是「多少个远端调用同时挂着」的真相——上限留在发起侧才限得住。
+const TOOL_PARALLEL_LIMIT = 4;
+// 等主线程回包的兜底上限：portal 自己的工具超时（`init.toolTimeoutMs`）+ 一段宽限。
+// 超过它就是「回包丢了 / 主线程忘了发」这种 bug 面：给模型一条工具错误比让 run 挂死好。
+const TOOL_REPLY_GRACE_MS = 15_000;
+const toolReplyCeilingMs = Math.max(1, Number(init.toolTimeoutMs) || 60_000) + TOOL_REPLY_GRACE_MS;
+
+/** callId → { resolve, reject }（callId = 引擎的 tool_use id，缺省时用本地序号）。 */
+const pendingToolCalls = new Map();
+let toolSlotFree = TOOL_PARALLEL_LIMIT;
+const toolSlotQueue = [];
+let localCallSeq = 0;
+
+function acquireToolSlot() {
+  if (toolSlotFree > 0) { toolSlotFree -= 1; return Promise.resolve(); }
+  return new Promise((resolve) => { toolSlotQueue.push(resolve); });
+}
+function releaseToolSlot() {
+  const next = toolSlotQueue.shift();
+  if (next) next(); else toolSlotFree += 1;
+}
+
+function rejectPendingToolCall(callId, message) {
+  const waiter = pendingToolCalls.get(callId);
+  if (!waiter) return;
+  pendingToolCalls.delete(callId);
+  waiter.reject(Object.assign(new Error(message), { code: 'tool_aborted' }));
+}
+
+/** abort/shutdown：在途的等待全部拒掉（引擎在 signal 已 abort 时把它当 aborted 终态，不报工具错误）。 */
+function rejectAllPendingToolCalls(message = 'tool call aborted') {
+  for (const callId of [...pendingToolCalls.keys()]) rejectPendingToolCall(callId, message);
+}
+
+/** 结果正文（已被结果端点按 §6.4 裁到 20KiB）→ 引擎要的 `content`（字符串）。 */
+function toToolContent(value) {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  try { return JSON.stringify(value); } catch { return String(value); }
+}
+
+/** 工具错误 → 模型看得懂的正文（保留 code，不拼 stack）。 */
+function toToolErrorText(err) {
+  if (typeof err === 'string' && err !== '') return err;
+  if (err && typeof err === 'object') {
+    const message = typeof err.message === 'string' && err.message !== '' ? err.message : 'caller tool call failed';
+    const code = typeof err.code === 'string' && err.code !== '' ? err.code : 'tool_error';
+    return `${message} (code: ${code})`;
+  }
+  return err === null || err === undefined ? 'caller tool call failed' : String(err);
+}
+
+async function executeTool(options = {}) {
+  const { id, name, input, signal } = options;
+  const callId = typeof id === 'string' && id !== '' ? id : `local-${++localCallSeq}`;
+  await acquireToolSlot();
+  try {
+    if (signal?.aborted) throw Object.assign(new Error('tool call aborted'), { code: 'tool_aborted' });
+    const reply = new Promise((resolve, reject) => { pendingToolCalls.set(callId, { resolve, reject }); });
+    const onAbort = () => rejectPendingToolCall(callId, 'tool call aborted');
+    let ceilingTimer = null;
+    const ceiling = new Promise((resolve) => {
+      ceilingTimer = setTimeout(() => resolve({
+        ok: false,
+        error: { name: 'ToolRelayLost', message: 'portal relay did not answer in time', code: 'tool_relay_lost', retryable: false },
+      }), toolReplyCeilingMs);
+      if (typeof ceilingTimer?.unref === 'function') ceilingTimer.unref();
+    });
+    if (signal) signal.addEventListener?.('abort', onAbort, { once: true });
+    try {
+      parentPort.postMessage({ type: 'tool_call', runId, callId, name, args: input ?? {} });
+      const msg = await Promise.race([reply, ceiling]);
+      if (msg?.ok) return { content: toToolContent(msg.content), success: true };
+      return { content: toToolErrorText(msg?.error), success: false };
+    } finally {
+      if (ceilingTimer) clearTimeout(ceilingTimer);
+      if (signal) signal.removeEventListener?.('abort', onAbort);
+      pendingToolCalls.delete(callId);
+    }
+  } finally {
+    releaseToolSlot();
+  }
 }
 
 function postTerminal(msg) {
@@ -234,9 +313,18 @@ if (parentPort) parentPort.on('message', (msg) => {
   }
   if (msg.type === 'abort' || msg.type === 'shutdown') {
     controller.abort();
+    // 在途的工具调用也要断掉：否则 Worker 会停在 `executeTool` 里等一个永远不会来的回包。
+    rejectAllPendingToolCalls();
     return;
   }
-  // 3b 预留：tool_result（caller 工具回带）——3a 不产生 tool_call，收到先忽略。
+  if (msg.type === 'tool_result') {
+    // 按 callId 配对（§5.7：并行调用也靠它）。回包找不到等待者 = 那次调用已被 abort/兜底超时
+    // 结清 ⇒ 丢掉即可（账已在主线程落好，不重复结）。
+    const waiter = pendingToolCalls.get(msg.callId);
+    if (!waiter) return;
+    pendingToolCalls.delete(msg.callId);
+    waiter.resolve(msg);
+  }
 });
 
 if (parentPort) main().catch((err) => {

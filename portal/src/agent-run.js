@@ -23,8 +23,9 @@
 //   · 崩溃：Worker `exit` 非 0 且未收到 terminal ⇒ `failed` + `worker_crashed`。
 //   · 恢复：启动 `recoverPortalRuns` 把无 live Worker 的遗留 run 标 `failed(portal_restarted)`；周期 backstop
 //     sweep 兜 running 崩溃 / cancel 已完成；优雅关闭 abort + settle in-flight（§5.3 item 8–9）。
-//   · 3b 预留：caller 工具中继（`agent_tool_calls` / `agent_tool_call` 事件）不在本片；`tools:[]` + 结构化
-//     tool_error 桩保证空快照/非空快照都不崩，接口（Worker 的 tool_call/tool_result 消息）留好。
+//   · 3b（本片）：caller 工具中继——`pickup` 取 `runs.tool_snapshot`，裁剪后随 init 下发给 Worker；
+//     Worker 的 `tool_call` 由 `agent-tools.js` 落「pending 行 + 同 seq 事件 + 审计」并等 §2.18.7 的结果，
+//     回带成 `tool_result`。超时/取消/崩溃 ⇒ 该 run 的 pending 一律收敛 `cancelled`（§6.3/§6.6）。
 import { Worker } from 'node:worker_threads';
 import { EVENT_TIER_STREAM, eventTierOf } from 'erix-agent';
 
@@ -33,6 +34,7 @@ import { resolveAgentProviderConfig } from './agent-provider.js';
 import { allocSeq } from './seq.js';
 import { convergeTerminalState, notifySessionEvents } from './internal.js';
 import { partialOutputs } from './run-partial-buffer.js'; // 缺口#4：stream 档正文的进程内缓冲（与容器 finishRun 同口径）
+import { sanitizeToolDeclarations, createToolRelay, DEFAULT_TOOL_TIMEOUT_MS } from './agent-tools.js'; // #1362 切片 3b：caller 工具中继
 
 const WORKER_URL = new URL('./agent-run-worker.js', import.meta.url);
 
@@ -77,6 +79,9 @@ function decideOutcome(termination, reportedStatus) {
  * @param {number} [opts.pollIntervalMs] 拾取/取消/backstop 轮询间隔
  * @param {number} [opts.wallTimeoutMs] per-run wall timeout
  * @param {number} [opts.maxOldGenerationSizeMb] Worker heap 上限
+ * @param {number} [opts.toolTimeoutMs] 单次 caller 工具调用等结果上限（默认 60s，§6.3；**不是** env 旋钮）
+ * @param {number} [opts.toolPollMs] 等结果的兜底轮询间隔（测试用）
+ * @param {object} [opts.toolRelay] 中继实例（测试注入；缺省由本执行器用同一 pool 建）
  * @param {boolean} [opts.recoverOnBoot] start() 内是否先跑一次 recoverPortalRuns（生产 true、单测 false）
  * @param {object} [opts.timers] 可注入 {setInterval,clearInterval,setTimeout,clearTimeout}
  * @param {Function} [opts.notify] 事件推送（默认 notifySessionEvents）
@@ -101,6 +106,13 @@ export function createPortalRunExecutor(opts = {}) {
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: (id) => clearTimeout(id),
   };
+  // caller 工具中继（3b）：等待中的调用不占 live/并发额度，但**必须**在 run 终态前收敛（见 cancelPendingToolCalls）。
+  // `timers` 复用执行器同一个注入时钟（假时钟测试里 abort/超时的调度口径与 run 一致）。
+  const toolRelay = opts.toolRelay ?? createToolRelay({
+    pool, log, notify, timers,
+    toolTimeoutMs: opts.toolTimeoutMs,
+    pollMs: opts.toolPollMs,
+  });
 
   const store = createAgentStore(pool); // 主线程唯一 store（key=sessionId 每次调用传）
   /** @type {Map<string,{sessionId:string,userId:string,handle:object,abortSent:boolean,finalizing:boolean,timer:object|null,finalized:boolean}>} */
@@ -226,13 +238,59 @@ export function createPortalRunExecutor(opts = {}) {
       return;
     }
     if (msg.type === MSG.TOOL_CALL) {
-      // 3b 预留：本片无 caller 工具，直接回结构化错误，绝不让 Worker 悬挂。
-      entry.handle?.postMessage?.({ type: MSG.TOOL_RESULT, callId: msg.callId, ok: false, error: { name: 'ToolUnavailable', message: 'caller tools not wired (3a)', code: 'tool_not_available', retryable: false } });
+      // 3b：caller 工具中继（见 handleToolCall）——不排队，因为等结果最长 60s，不能顶住串行链上的 store 通道。旧 3a 桩绝不让 Worker 悬挂。
+      handleToolCall(runId, msg);
       return;
     }
     if (msg.type === MSG.TERMINAL) {
       await onWorkerTerminal(runId, msg);
       return;
+    }
+  }
+
+  /**
+   * 一次 caller 工具调用的中继（§6.2）：落账 → 等结果 → 按 callId 回带 Worker。
+   *
+   * 两个故意：
+   *   · **不进 `entry.chain` 串行链**（见 dispatchMessage）：结果按 callId 配对，不依赖频道顺序。
+   *   · **中继抛错不弄死 run**：回一条结构化 tool-error，模型下一轮自己处理（§6.3 与工具超时同口径）。
+   */
+  async function handleToolCall(runId, msg) {
+    const entry = live.get(runId);
+    if (!entry) return;
+    const callId = typeof msg?.callId === 'string' ? msg.callId : '';
+    let result;
+    try {
+      result = await toolRelay.relayCall({
+        sessionId: entry.sessionId,
+        runId,
+        actorId: entry.userId, // 审计 actor：工具是替会话属主调的（中继自 Worker 上报，无 token 请求体可取）
+        name: typeof msg?.name === 'string' ? msg.name : '',
+        args: msg?.args ?? {},
+      });
+    } catch (err) {
+      log.warn?.(`[agent-run] 工具中继异常 ${runId}/${callId}：${err?.message ?? err}`);
+      result = {
+        ok: false,
+        error: { name: err?.name ?? 'Error', message: String(err?.message ?? err), code: err?.code ?? 'tool_relay_failed', retryable: false },
+      };
+    }
+    // 回带时 run 可能已 settle（终态已收敛）——那时 `live` 里没有 entry，结果就丢掉（账已落，
+    // caller 的回带仍会被结果端点正常接住；不往已 terminate 的 Worker 发）。
+    try {
+      live.get(runId)?.handle?.postMessage?.({ type: MSG.TOOL_RESULT, callId, ...result });
+    } catch { /* Worker 已终止：结果没人收 */ }
+  }
+
+  /**
+   * run 终态/停掉前收敛该 run 的 pending 中继（§6.3/§6.6）：**必须在 finalize 之前**调，否则
+   * `agent_tool_result` 事件的 seq 会排在 `run_end` 后面（事件流里「run 结束后又多出工具终态」）。
+   */
+  async function cancelPendingToolCalls(runId, entry, detail) {
+    try {
+      await toolRelay.cancelPending({ sessionId: entry.sessionId, runId, actorId: entry.userId, detail });
+    } catch (err) {
+      log.warn?.(`[agent-run] 取消 pending 工具调用失败 ${runId}：${err?.message ?? err}`);
     }
   }
 
@@ -262,6 +320,7 @@ export function createPortalRunExecutor(opts = {}) {
       ? (msg.error ?? { code: 'run_failed', message: 'run failed', retryable: false })
       : (msg.error ?? null);
     entry.finalizing = true;
+    await cancelPendingToolCalls(runId, entry, 'run reached its terminal state before the caller answered');
     await finalizeTerminal(runId, {
       sessionId: entry.sessionId, userId: entry.userId, state,
       termination: msg.termination ?? { reason: 'end_turn' },
@@ -277,6 +336,7 @@ export function createPortalRunExecutor(opts = {}) {
     clearWallTimer(entry);
     // 崩溃：未收到 terminal 就退出 ⇒ failed(worker_crashed)。
     entry.finalizing = true;
+    await cancelPendingToolCalls(runId, entry, 'portal executor lost the worker before the caller answered');
     await finalizeTerminal(runId, {
       sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
       termination: { reason: 'worker_crashed' },
@@ -316,6 +376,7 @@ export function createPortalRunExecutor(opts = {}) {
     if (!entry || entry.finalizing || entry.finalized) return;
     entry.abortSent = true;
     entry.finalizing = true;
+    await cancelPendingToolCalls(runId, entry, 'run exceeded its wall timeout before the caller answered');
     try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
     await finalizeTerminal(runId, {
       sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
@@ -342,6 +403,10 @@ export function createPortalRunExecutor(opts = {}) {
     if (!entry || entry.finalizing || entry.finalized) return;
     entry.finalizing = true;
     clearWallTimer(entry);
+    // 不等：本函数是 tick 里的 fire-and-forget，而 DB 已终态（offboard/reaper 写过 run_end）。
+    // pending 中继仍要收敛（否则行永远好不了、caller 永远能回带），只是它的 `agent_tool_result`
+    // 事件 seq 会落在别人写的 run_end 之后 —— 可接受：那边本来就不是本进程写的终态。
+    cancelPendingToolCalls(runId, entry, 'run was terminated by another writer (offboard / reaper)');
     try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
     settleRun(runId, { terminateWorker: true }); // settleRun 内 drop partial 缓冲
   }
@@ -351,7 +416,7 @@ export function createPortalRunExecutor(opts = {}) {
     const capacity = concurrency - live.size;
     if (capacity <= 0) return;
     const res = await pool.query(
-      `SELECT r.id, r.session_id, cs.user_id
+      `SELECT r.id, r.session_id, cs.user_id, r.tool_snapshot
          FROM runs r
          JOIN chat_sessions cs ON cs.id = r.session_id
         WHERE r.executor = 'portal' AND r.status = 'queued'
@@ -372,11 +437,11 @@ export function createPortalRunExecutor(opts = {}) {
         [row.id],
       );
       if (cas.rows.length === 0) continue;
-      await startWorker({ runId: row.id, sessionId: row.session_id, userId: row.user_id });
+      await startWorker({ runId: row.id, sessionId: row.session_id, userId: row.user_id, toolSnapshot: row.tool_snapshot });
     }
   }
 
-  async function startWorker({ runId, sessionId, userId }) {
+  async function startWorker({ runId, sessionId, userId, toolSnapshot }) {
     // 缺口#3：CAS 已成功 ⇒ **立刻占位**（handle 待挂），使其计入 live.size/并发上限/backstop 的
     // 「live 持有」与 shutdown 的 drain——否则 provider resolve 期间的重叠 tick 会把它误标 portal_restarted。
     live.set(runId, { sessionId, userId, handle: null, starting: true, abortSent: false, finalizing: false, timer: null, finalized: false, chain: Promise.resolve() });
@@ -413,7 +478,8 @@ export function createPortalRunExecutor(opts = {}) {
       return;
     }
 
-    const init = { runId, sessionId, storeKey: sessionId, provider: providerCfg, toolDeclarations: [], timeouts: opts.providerTimeouts, resourceLimits: { maxOldGenerationSizeMb } };
+    // §6.1/§6.4（3b）：工具面 = 本 run 冻结的 `tool_snapshot` 经裁剪后的引擎声明（空快照 ⇒ 空数组）。
+    const init = { runId, sessionId, storeKey: sessionId, provider: providerCfg, toolDeclarations: sanitizeToolDeclarations(toolSnapshot), toolTimeoutMs: Number(toolRelay?.timeoutMs) || DEFAULT_TOOL_TIMEOUT_MS, timeouts: opts.providerTimeouts, resourceLimits: { maxOldGenerationSizeMb } };
     // 缺口(P2)：spawnWorker 同步抛（真 Worker 构造/选项非法）⇒ 不能把 starting 占位留在 live
     // （否则 tick 只 warn、backstop 因在 live 而跳过 ⇒ 永久 running 占并发）。catch 后终态 + 清占位。
     let handle;
@@ -517,6 +583,7 @@ export function createPortalRunExecutor(opts = {}) {
     for (const id of [...live.keys()]) {
       const entry = live.get(id);
       clearWallTimer(entry);
+      await cancelPendingToolCalls(id, entry, 'portal is shutting down with an in-flight tool call');
       await finalizeTerminal(id, {
         sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
         termination: { reason: 'portal_restarted' }, usage: null, rounds: 0,
@@ -542,6 +609,7 @@ export function createPortalRunExecutor(opts = {}) {
 
   return {
     start, stop, done, tick, requestCancel, activeCount,
+    __toolRelay: toolRelay,
     __live: live, // 测试内省
   };
 }

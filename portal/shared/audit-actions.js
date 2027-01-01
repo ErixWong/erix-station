@@ -633,6 +633,11 @@ export const AUDIT_ACTIONS = Object.freeze([
     fields: Object.freeze(['session_id', 'run_id']),
   }),
   Object.freeze({
+    action: 'agent_api.tool_call', namespace: 'agent_api', severity: 'normal',
+    readAudit: 'not_required', why: 'portal 执行体把一次 caller 工具调用落成中继账（pending 行 + 同 seq 事件）；target=call_id，details 只记 id 与工具名，**不记 args 正文**（§6.4：审计是长期留存面）。', labelKey: 'audit.action.agent_api.tool_call',
+    fields: Object.freeze(['session_id', 'run_id', 'call_id', 'tool']),
+  }),
+  Object.freeze({
     action: 'agent_api.tool_result', namespace: 'agent_api', severity: 'normal',
     readAudit: 'not_required', why: '外部 token 回带一个 caller 工具结果（CAS pending→done|error）或迟到结果被拒（status=timeout/cancelled）；target=call_id，details 只记 id/status/ok，不记结果正文。', labelKey: 'audit.action.agent_api.tool_result',
     fields: Object.freeze(['session_id', 'run_id', 'call_id', 'status', 'ok']),
