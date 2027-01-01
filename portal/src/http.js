@@ -68,6 +68,7 @@ import * as market from './market.js'; // #595：能力市场（校验/安装面
 import * as mcpPlatform from './mcp-platform.js'; // #1237 切片 2a-1：MCP 平台后端核心（服务器/凭据/授权矩阵/调用历史）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
 import * as applicationTransitions from './application-transitions.js'; // #1244 切片 5：kind 跃迁/审批/文档门禁/应用文档（业务全在该模块，本文件只鉴权与透传）
+import * as appReleases from './application-releases.js'; // #1244 切片 7：发布流（申请/预检/审批/发号），本文件只「匹配+鉴权+转发」
 // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）。
 // #1031 第 1 片：`resolveMailLocale`（发信只发单语：账号 locale 优先，NULL 才谈判请求）+ `DEFAULT_LOCALE`（模板表落回键）。
 import { DEFAULT_LOCALE, resolveMailLocale, resolveRequestLocale } from './locale.js';
@@ -1275,6 +1276,12 @@ export function createServer({
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
+      if (err instanceof appReleases.ReleaseError) {
+        // #1244 切片 7 发布域（application-releases.js）：httpStatus/code/details/en 自带 ⇒
+        // 与 MacroError 同形映射，零新映射规则。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        return;
+      }
       log.error?.('[portal] unhandled:', err);
       // #803：兜底文案原来只有英文一种 ⇒ 中文用户看到的 500 是英文。
       if (!res.headersSent) sendJson(res, 500, errorBody('internal', locale === 'en' ? 'internal error' : '服务器内部错误'));
@@ -1835,6 +1842,31 @@ async function routeApi(req, res, ctx, url) {
   if (portTicketMatch) {
     const portId = decodeURIComponent(portTicketMatch[1]);
     if (req.method === 'POST') return handlePreviewTicket(req, res, ctx, portId);
+  }
+
+  // ---- application 发布流（#1244 切片 7，application-shelf.md §9.2；业务面，审批队列也在业务面）----
+  // 本文件零 SQL：匹配 + requireSession + 转发；权限/状态机全在 application-releases.js。
+  const appReleasesMatch = pathname.match(/^\/api\/applications\/([^/]+)\/releases$/);
+  if (appReleasesMatch) {
+    const applicationId = decodeURIComponent(appReleasesMatch[1]);
+    // audit: 委托 — handleApplicationReleases（同文件下方）→ 模块 requestRelease 同事务记
+    // user.release_requested / user.release_precondition_failed。
+    if (req.method === 'POST') return handleApplicationReleases(req, res, ctx, applicationId); // audit: delegated — handleApplicationReleases（同文件下方，体内调 requestRelease/runPlatformPrecheck，两者各自同事务审计）
+    if (req.method === 'GET') return handleListApplicationReleases(req, res, ctx, applicationId);
+  }
+  const releaseMatch = pathname.match(/^\/api\/releases\/([^/]+)$/);
+  if (releaseMatch) {
+    const releaseId = decodeURIComponent(releaseMatch[1]);
+    if (req.method === 'GET') return handleGetRelease(req, res, ctx, releaseId);
+  }
+  const releaseActionMatch = pathname.match(/^\/api\/releases\/([^/]+)\/(precheck|decide)$/);
+  if (releaseActionMatch) {
+    const releaseId = decodeURIComponent(releaseActionMatch[1]);
+    // audit: 委托 — handleReleaseAction（同文件下方）→ 模块 runPlatformPrecheck/decideRelease 各自同事务审计。
+    if (req.method === 'POST') return handleReleaseAction(req, res, ctx, releaseId, releaseActionMatch[2]); // audit: delegated — handleReleaseAction（同文件下方，体内调 runPlatformPrecheck/decideRelease，两者各自同事务审计）
+  }
+  if (pathname === '/api/approvals/releases' && req.method === 'GET') {
+    return handleReleaseApprovals(req, res, ctx, url);
   }
 
   // ---- 会话与对话（portal.md §4/§5）----
@@ -7784,6 +7816,82 @@ async function handleListProjects(req, res, ctx) {
   const limit = Number(url.searchParams.get('limit') || 20);
   const result = await projects.listProjects(ctx.pool, { userId: session.user.id, cursor, limit });
   return sendJson(res, 200, result);
+}
+
+// ---------------------------------------------------------------------------
+// application 发布流（#1244 切片 7，application-shelf.md §9.2）。
+// 本文件零 SQL：鉴权 + 转发；权限/状态机/审计全在 application-releases.js。
+// ---------------------------------------------------------------------------
+
+/** 懒建服务（每进程一份）：缺省依赖 = 真 pool + 只读 Git host 客户端（两种 mode）+ 真时间源。 */
+function releaseServiceFor(ctx) {
+  if (!ctx.applicationReleases) {
+    ctx.applicationReleases = appReleases.createApplicationReleases({
+      pool: ctx.pool,
+      gitHost: appReleases.createGitHostReader({ pool: ctx.pool, config: ctx.config, log: ctx.log }),
+      log: ctx.log,
+    });
+  }
+  return ctx.applicationReleases;
+}
+
+/** POST /api/applications/:id/releases ⇒ 申请发布（仅 owner；受理后同调用内跑平台侧预检）。 */
+async function handleApplicationReleases(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const out = await releaseServiceFor(ctx).requestRelease({
+    applicationId,
+    actorId: session.user.id,
+    notes: body?.notes,
+    sourceBranch: body?.source_branch,
+  });
+  return sendJson(res, 201, out);
+}
+
+/** GET /api/applications/:id/releases ⇒ 列表（owner/直属主管/admin 可见）。 */
+async function handleListApplicationReleases(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  const out = await releaseServiceFor(ctx).listReleasesForApplication({ applicationId, actorId: session.user.id });
+  return sendJson(res, 200, out);
+}
+
+/** GET /api/releases/:id ⇒ 单条（同可见性）。 */
+async function handleGetRelease(req, res, ctx, releaseId) {
+  const session = await requireSession(req, ctx);
+  const out = await releaseServiceFor(ctx).getRelease({ releaseId, actorId: session.user.id });
+  return sendJson(res, 200, out);
+}
+
+/**
+ * POST /api/releases/:id/precheck ⇒ 重跑平台侧预检（owner/admin，审计）；
+ * POST /api/releases/:id/decide ⇒ 审批裁决（body `{decision:'approved'|'rejected', note?}`；
+ * 仅 admin、禁自批、仅 pending_approval 可批——全在模块里判）。
+ */
+async function handleReleaseAction(req, res, ctx, releaseId, action) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const service = releaseServiceFor(ctx);
+  if (action === 'precheck') {
+    const out = await service.runPlatformPrecheck({ releaseId, actorId: session.user.id });
+    return sendJson(res, 200, out);
+  }
+  const release = await service.decideRelease({
+    releaseId,
+    decision: body?.decision,
+    actorId: session.user.id,
+    note: body?.note,
+  });
+  return sendJson(res, 200, { release });
+}
+
+/** GET /api/approvals/releases?status=pending_approval ⇒ admin 审批队列（业务面，§4.2）。 */
+async function handleReleaseApprovals(req, res, ctx, url) {
+  const session = await requireSession(req, ctx);
+  const status = url.searchParams.get('status') || 'pending_approval';
+  const out = await releaseServiceFor(ctx).listPendingApprovals({ actorId: session.user.id, status });
+  return sendJson(res, 200, out);
 }
 
 async function handleGetProject(req, res, ctx, projectId) {
