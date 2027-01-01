@@ -618,3 +618,68 @@ test('#1244-P10 复审建议 3：disabledNow 逐条 try/catch——第一条撤�
     assert.ok(!warnings.some((w) => /reconcile after user update failed/.test(w)), '逐条 catch 后 reconcile 不再整段冒泡');
   } finally { cleanup(root); }
 });
+
+// PR #1396 复审 nit 1：锁序「目标行 FOR UPDATE → 新上级行 FOR UPDATE」在并发互挂（A→B × B→A）时是
+// 真死锁形态（PG 40P01）。死锁方整体回滚后，它的结局与串行执行相同（对方已先落库 ⇒ 自己再落就是
+// 二元成环），所以锁获取点的 40P01 必须翻成 supervisor_cycle 409，不再暴 500。
+test('#1244-P10 复审 nit 1：并发互挂 deadlock 40P01 ⇒ supervisor_cycle 409（回滚干净，无 COMMIT/审计）', async () => {
+  const d = recordingDispatch();
+  d.handler = (sql) => {
+    if (/FOR UPDATE OF users/.test(sql)) return { rows: [{ id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false, file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true, must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false, role_id: 'r', role_name: 'fde', is_admin: false, fde_name: 'alice', status: 'active', locale: 'zh-CN', supervisor_id: null }] };
+    if (/SELECT id, supervisor_id FROM users WHERE id = \$1/.test(sql)) { const e = new Error('deadlock detected'); e.code = '40P01'; throw e; }
+    return { rows: [] };
+  };
+  const pool = { query: d.run, async connect() { return { query: d.run, release() {} }; } };
+  await assert.rejects(
+    updateUser(pool, TARGET, { supervisor_id: SUP_NEW }, { config: {}, log: { warn() {} } }),
+    (e) => e instanceof AdminError && e.code === 'supervisor_cycle' && e.httpStatus === 409 && e.details?.field === 'supervisor_id',
+  );
+  assert.ok(idxOf(d.calls, /^ROLLBACK$/) >= 0 && idxOf(d.calls, /^COMMIT$/) === -1, '死锁后整笔回滚，不得带半截提交');
+  assert.ok(!d.calls.some((c) => /INSERT INTO audit_log/.test(c.sql)), '失败路径零审计');
+});
+
+// PR #1396 复审 nit 2：复验拒答的 best-effort 审计告警必须走**注入的 log**（http 侧接 ctx.log 的缝）：
+// 透传断链时，auditRevalidateRejection 的告默默默走 console，注入的 spy 什么都收不到 ⇒ 本用例红。
+test('#1244-P10 复审 nit 2：入队点/建会话点拒答且审计写失败 ⇒ 降级告警落在注入 log（不经 console）', async () => {
+  // 入队点（postMessage）：授权撤 ⇒ subject_forbidden；audit INSERT 抛 ⇒ best-effort 告警进注入 log。
+  const d1 = recordingDispatch();
+  d1.handler = (sql) => {
+    if (/FROM chat_sessions s/.test(sql) && /WHERE s\.id = \$1/.test(sql)) {
+      return { rows: [{ id: 'sess-1', user_id: SUP_NEW, project_id: null, cwd: RO_CWD, title: 't', title_source: 'manual', status: 'active', last_seq: 5, origin: 'human', subject_type: 'application', kind: 'main', parent_session_id: null, parent_run_id: null, message_count: 1 }] };
+    }
+    if (/FROM fde_llm_bindings b/.test(sql)) return { rows: [{ '?column?': 1 }] };
+    if (/SELECT id FROM runs WHERE session_id/.test(sql)) return { rows: [] };
+    if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: 'bossnew' }] };
+    if (/FROM containers/.test(sql)) return { rows: [{ id: 'c1' }] };
+    if (/UPDATE chat_sessions SET last_seq/.test(sql)) return { rows: [{ last_seq: 6 }] };
+    if (/SELECT subject_type, subject_id, mode FROM chat_sessions/.test(sql)) return { rows: [{ subject_type: 'application', subject_id: APP, mode: 'readonly' }] };
+    if (/FROM applications a/.test(sql)) return { rows: [] }; // 授权已撤
+    if (/INSERT INTO audit_log/.test(sql)) throw new Error('audit down');
+    return { rows: [] };
+  };
+  const pool1 = { query: d1.run, async connect() { return { query: d1.run, release() {} }; } };
+  const w1 = [];
+  await assert.rejects(
+    postMessage(pool1, { userId: SUP_NEW, sessionId: SESS_UUID, content: 'x', config: { userSpaceRoot: '/srv/erix/users' }, log: { warn: (m) => w1.push(String(m)) } }),
+    (e) => e instanceof SessionError && e.code === 'subject_forbidden',
+  );
+  assert.ok(w1.some((m) => /revalidate rejection audit failed \(point enqueue/.test(m)), `审计写失败的告警必须走注入 log：${JSON.stringify(w1)}`);
+
+  // 建会话点（createSession → createSubjectSession）：同一条缝的另一头。
+  const d2 = recordingDispatch();
+  d2.handler = (sql, params) => {
+    if (/FROM applications WHERE id = \$1/.test(sql)) return { rows: [{ id: APP, owner_user_id: TARGET, kind: 'playground', status: 'active' }] };
+    if (/SELECT id, supervisor_id, status FROM users WHERE id = \$1/.test(sql)) return { rows: [{ id: params[0], supervisor_id: params[0] === TARGET ? SUP_NEW : null, status: 'active' }] };
+    if (/SELECT fde_name FROM users WHERE id = \$1/.test(sql)) return { rows: [{ fde_name: 'bossnew' }] };
+    if (/FROM applications a/.test(sql)) return { rows: [] }; // 复验时刻授权已撤
+    if (/INSERT INTO audit_log/.test(sql)) throw new Error('audit down');
+    return { rows: [] };
+  };
+  const pool2 = { query: d2.run, async connect() { return { query: d2.run, release() {} }; } };
+  const w2 = [];
+  await assert.rejects(
+    createSession(pool2, { userId: SUP_NEW, subjectType: 'application', subjectId: APP, mode: 'readonly', config: {}, log: { warn: (m) => w2.push(String(m)) } }),
+    (e) => e instanceof SessionError && e.code === 'subject_forbidden',
+  );
+  assert.ok(w2.some((m) => /revalidate rejection audit failed \(point create_session/.test(m)), `建会话点的告警同样必须走注入 log：${JSON.stringify(w2)}`);
+});

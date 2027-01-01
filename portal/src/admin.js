@@ -1143,8 +1143,19 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
       if (nextSupervisorId != null) {
         // PR #1396 评审 N1：成环判据必须**在锁内**——不加 FOR UPDATE 时，两个并发 PATCH（A 挂 B、B 挂 A）
         // 各自读到「对方无上级」双双通过，落库成二元环（目标行已锁串行不了对方的目标=我的上级）。
-        // 锁序固定「目标 → 新上级」，与成环的另一次 PATCH 互斥；真死锁交给 PG 抱错回滚（重试即可）。
-        const supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1 FOR UPDATE`, [nextSupervisorId]);
+        // 锁序固定「目标 → 新上级」；并发互挂（A→B × B→A）时这是真死锁形态（PG 40P01）：死锁方
+        // 整体回滚，输的那次 PATCH 的结局与「串行执行」相同——对方已先落库，自己再落就是二元成环，
+        // 所以把锁获取点的 40P01 翻成同一条 supervisor_cycle 409（PR #1396 复审 nit 1：不再暴 500）。
+        // 只在这一句兜：它是本路径已知的唯一互挂点，其余死锁照旧上抛（长度 ≥3 的环不在本单范围）。
+        let supRow;
+        try {
+          supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1 FOR UPDATE`, [nextSupervisorId]);
+        } catch (err) {
+          if (err?.code === '40P01') {
+            throw new AdminError('supervisor_cycle', '并发互挂：A 的上级是 B 时，B 的上级不能再是 A（事务已回滚，未写入）', { en: 'concurrent mutual supervision (deadlock detected, rolled back): two users cannot supervise each other', httpStatus: 409, details: { field: 'supervisor_id' } });
+          }
+          throw err;
+        }
         if (!supRow.rows[0]) {
           throw new AdminError('validation_failed', `supervisor_id ${nextSupervisorId} 对应的用户不存在`, { en: `user ${nextSupervisorId} does not exist to be a supervisor`, httpStatus: 400, details: { field: 'supervisor_id' } });
         }
