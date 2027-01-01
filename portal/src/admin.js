@@ -199,20 +199,21 @@ export const ACCOUNT_TYPES = Object.freeze(['human', 'service']);
 /**
  * `reviewer` 专用角色（application-shelf.md §3.5）：**非管理员**，只授权平台评审/预检工具面。
  * docs 对 reviewer 只读（无 `docs.update`——缺文档由评审开 `application_issues`，owner 修）。
- * 角色行是数据（`roles` 表，管理员建），这里的常量是「角色 → 工具面」的**唯一代码事实源**，
- * 供 claim 侧与单测对账（角色本身不携带权限列，见 0064 的 roles 形状）。
+ * 角色行是数据（`roles` 表，管理员建），这里的常量是「角色 → 工具面」的**唯一代码事实源**。
+ * ⚠ **尚未接线**（PR #1401 评审建议 1）：claim/工具分派路径上**没有任何调用点**消费下面三个符号，
+ * 它们目前只是事实源 + 单测钉子，**不声称已有强制力**（待 claim/工具分派落地时消费）。
  */
 export const REVIEWER_ROLE_NAME = 'reviewer';
 export const REVIEWER_TOOL_SURFACE = Object.freeze([
   'evaluation.submit', 'repo.verify', 'checklist.get', 'application.get', 'issue.create',
 ]);
 
-/** 某角色是否只能使用评审/预检工具面（`reviewer` 之外恒 false ⇒ 调用方不改行为）。 */
+/** 某角色是否只能使用评审/预检工具面（`reviewer` 之外恒 false ⇒ 调用方不改行为）。**尚未接线**，见上方注释。 */
 export function isReviewerOnlyRole(roleName) {
   return String(roleName ?? '') === REVIEWER_ROLE_NAME;
 }
 
-/** 工具面判据（纯函数）：reviewer 角色只准调评审/预检工具；其他角色不受本判据限制。 */
+/** 工具面判据（纯函数）：reviewer 角色只准调评审/预检工具；其他角色不受本判据限制。**尚未接线**。 */
 export function reviewerToolAllowed(roleName, toolName) {
   if (!isReviewerOnlyRole(roleName)) return true;
   return REVIEWER_TOOL_SURFACE.includes(String(toolName ?? ''));
@@ -221,29 +222,51 @@ export function reviewerToolAllowed(roleName, toolName) {
 /**
  * `reviewer` 角色行的幂等建档（§3.5：管理员建/维护账号与角色）。
  * 只建不返：`is_admin=false` 恒建立（评审红线：服务账号不得拿到管理台）；已存在 ⇒ 原样返回（不覆盖管理员的改名/描述）。
+ * PR #1401 评审建议 2：
+ *   · **两条分支都要过 `is_admin === true` 红线**——`ON CONFLICT (name) DO NOTHING` 后回落的那条
+ *     `SELECT ... WHERE name=$1` 拿到的是**别人已经建好的同名行**，不看它就把服务账号绑上去，等于
+ *     「同名 admin 角色」静默升权（入口那条 SELECT 只看得见并发窗口外的现状）；
+ *   · 真的建了行 ⇒ 同事务记 `admin.role_created`（与 `createRole` 同口径：复用已登记动作，不另登记）。
+ *     没建（已存在）就不记：本函数对存量行零写入，无事可记。
  */
-export async function ensureReviewerRole(client) {
-  const existing = (await client.query(
-    `SELECT id, name, is_admin FROM roles WHERE name = $1`,
-    [REVIEWER_ROLE_NAME],
-  )).rows[0];
-  if (existing) {
-    if (existing.is_admin === true) {
+export async function ensureReviewerRole(client, { actorId = null } = {}) {
+  const rejectAdminRole = (row) => {
+    if (row && row.is_admin === true) {
       throw new AdminError('role_admin_not_allowed', `角色 ${REVIEWER_ROLE_NAME} 已是管理员角色，不能当评审专用角色`, {
         en: `role ${REVIEWER_ROLE_NAME} is an administrator role and cannot serve as the review-only role`,
         details: { field: 'role', role: REVIEWER_ROLE_NAME },
       });
     }
-    return existing;
-  }
-  return (await client.query(
+    return row;
+  };
+  const existing = (await client.query(
+    `SELECT id, name, is_admin FROM roles WHERE name = $1`,
+    [REVIEWER_ROLE_NAME],
+  )).rows[0];
+  if (existing) return rejectAdminRole(existing);
+  const inserted = (await client.query(
     `INSERT INTO roles (name, display_name, description, is_admin)
      VALUES ($1, $2, $3, false)
      ON CONFLICT (name) DO NOTHING
      RETURNING id, name, is_admin`,
     [REVIEWER_ROLE_NAME, '平台评审', `application-shelf §3.5 评审/预检专用角色，工具面：${REVIEWER_TOOL_SURFACE.join(' / ')}`],
-  )).rows[0]
-    ?? (await client.query(`SELECT id, name, is_admin FROM roles WHERE name = $1`, [REVIEWER_ROLE_NAME])).rows[0];
+  )).rows[0];
+  if (inserted) {
+    // 与 `createRole` 同一个已登记动作（`admin.role_created`）、同一 `writeAuditOrThrow` 口径：
+    // 审计写失败就连带回滚（不吞错），消灭「角色建了而账缺」。
+    await writeAuditOrThrow(client, actorId, 'admin.role_created', inserted.name, {
+      name: inserted.name,
+      display_name: '平台评审',
+      description: `application-shelf §3.5 评审/预检专用角色，工具面：${REVIEWER_TOOL_SURFACE.join(' / ')}`,
+      is_admin: inserted.is_admin === true,
+    });
+    return inserted;
+  }
+  // 并发窗口：同名行刚被别人建下 ⇒ 那行我们没见过，**必须重新过一遍红线**才能当评审角色用。
+  return rejectAdminRole((await client.query(
+    `SELECT id, name, is_admin FROM roles WHERE name = $1`,
+    [REVIEWER_ROLE_NAME],
+  )).rows[0]);
 }
 
 /** 给只含 `role_id` 的行补水 `role_name` / `is_admin`（safeUser 的 role 字段需要）。 */
@@ -836,7 +859,12 @@ export async function createUser(pool, {
   const trimmedEmail = email.trim();
   // §3.5：service 账号可带工位（reviewer，带容器）也可不带（manager：`fde_name NULL`）。
   // `fde_name` 为空时不参与开户查重/预览域名校验（没工位就没域名可拼），其余校验逐字不变。
-  const seatName = isServiceAccount && (fde_name === null || fde_name === undefined) ? null : fde_name;
+  // PR #1401 评审 nit 3：`''` 与 `null` 同处理——空串就是「无工位」（不显式写 `fde_name: null` 的表单
+  // 交上来的是空串，旧写法会拿它去过 `validateFdeName` ⇒ 400「fde_name 非法」，与不填不一致）。
+  // 只放宽 service 分支：人类账号的 `''` 照旧 400（开户必须带工位，这是存量契约）。
+  const seatName = isServiceAccount && (fde_name === null || fde_name === undefined || fde_name === '')
+    ? null
+    : fde_name;
   if (seatName !== null && (!projects.validateFdeName(seatName).ok)) {
     throw new AdminError('validation_failed', 'fde_name 非法（小写字母/数字/连字符，≤63）', { en: 'invalid fde_name (lowercase letters, digits, hyphens, ≤63)', details: { field: 'fde_name' } });
   }
@@ -940,16 +968,22 @@ export async function createUser(pool, {
   // 服务账号走另一条默认（§3.5）：缺省角色 = `reviewer`（不存在则建，恒 is_admin=false）；显式给了
   // `role`/`roleId` 则解析它，但 **service 账号不得拿 is_admin=true 的角色**（服务账号无管理台访问面）。
   let defaultRole;
-  if (roleId !== null && roleId !== undefined || role !== null && role !== undefined) {
-    defaultRole = await resolveRoleByIdOrName(pool, roleId ?? role, { field: roleId !== null && roleId !== undefined ? 'role_id' : 'role' });
+  // PR #1401 评审 nit 2：`&&` 优先于 `||`，混用不补括号就是「靠读者记住优先级」——补上（语义一字不动）。
+  const hasRoleId = (roleId !== null && roleId !== undefined);
+  const hasRoleName = (role !== null && role !== undefined);
+  if (hasRoleId || hasRoleName) {
+    defaultRole = await resolveRoleByIdOrName(pool, roleId ?? role, { field: hasRoleId ? 'role_id' : 'role' });
     if (isServiceAccount && defaultRole.is_admin === true) {
       throw new AdminError('role_admin_not_allowed', `服务账号不能指派管理员角色 ${defaultRole.name}（服务账号不开管理台）`, {
         en: `a service account cannot be assigned the administrator role ${defaultRole.name} (service accounts get no admin console access)`,
-        details: { field: roleId !== null && roleId !== undefined ? 'role_id' : 'role', role: defaultRole.name },
+        details: { field: hasRoleId ? 'role_id' : 'role', role: defaultRole.name },
       });
     }
   } else {
-    defaultRole = isServiceAccount ? await ensureReviewerRole(pool) : await resolveDefaultRole(pool);
+    // 评审建议 2：把审计责任人也透下去（建了 reviewer 角色行就要留痕）。
+    defaultRole = isServiceAccount
+      ? await ensureReviewerRole(pool, { actorId })
+      : await resolveDefaultRole(pool);
   }
   let r;
   try {
@@ -1298,12 +1332,13 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
         // 整体回滚，输的那次 PATCH 的结局与「串行执行」相同——对方已先落库，自己再落就是二元成环，
         // 所以把锁获取点的 40P01 翻成同一条 supervisor_cycle 409（PR #1396 复审 nit 1：不再暴 500）。
         // 只在这一句兜：它是本路径已知的唯一互挂点，其余死锁照旧上抛（长度 ≥3 的环不在本单范围）。
-        // 服务账号不可当主管（application-shelf §3.5）：SQL 里 `account_type = 'human'` 把 service 行挡在
-        // 结果外 ⇒ 落到下面「用户不存在」同一条 400（对调用方来说「查无此人可当上级」与「此人不能当上级」
-        // 的处置动作相同——换一个）。
+        // 服务账号不可当主管（application-shelf §3.5）。PR #1401 评审 nit：不再用 SQL 谓词把 service 行
+        // 滤成「用户不存在」（报错与真因不同），而是把 `account_type` **一并 SELECT 出来**（不加谓词），
+        // 命中后报「…不是人类账号，不能作为上级」（400，`details.field='supervisor_id'`）。
+        // ⚠ 锁（`FOR UPDATE`）与 `40P01 → supervisor_cycle 409` 的翻译一字不动（那是死锁形状的处理）。
         let supRow;
         try {
-          supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1 AND account_type = 'human' FOR UPDATE`, [nextSupervisorId]);
+          supRow = await client.query(`SELECT id, supervisor_id, account_type FROM users WHERE id = $1 FOR UPDATE`, [nextSupervisorId]);
         } catch (err) {
           if (err?.code === '40P01') {
             throw new AdminError('supervisor_cycle', '并发互挂：A 的上级是 B 时，B 的上级不能再是 A（事务已回滚，未写入）', { en: 'concurrent mutual supervision (deadlock detected, rolled back): two users cannot supervise each other', httpStatus: 409, details: { field: 'supervisor_id' } });
@@ -1312,6 +1347,14 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
         }
         if (!supRow.rows[0]) {
           throw new AdminError('validation_failed', `supervisor_id ${nextSupervisorId} 对应的用户不存在`, { en: `user ${nextSupervisorId} does not exist to be a supervisor`, httpStatus: 400, details: { field: 'supervisor_id' } });
+        }
+        // `account_type` 缺列（旧假池/旧视图补水不到位）时不拦：宁可用 DB 的 FK/CHECK 兑底，也不因
+        // 观测面缺列而误拒存量人类上级（与「观测不承重」同口径）。
+        if (supRow.rows[0].account_type != null && supRow.rows[0].account_type !== 'human') {
+          throw new AdminError('validation_failed', `supervisor_id ${nextSupervisorId} 是服务账号（不能登录），不是人类账号，不能作为上级`, {
+            en: `user ${nextSupervisorId} is a service account (it cannot log in), not a human account, so it cannot be a supervisor`,
+            httpStatus: 400, details: { field: 'supervisor_id', account_type: supRow.rows[0].account_type },
+          });
         }
         if (supRow.rows[0].supervisor_id != null && String(supRow.rows[0].supervisor_id) === String(userId)) {
           throw new AdminError('supervisor_cycle', '不能互为上级（A 的上级是 B 时，B 的上级不能再是 A）', { en: 'two users cannot supervise each other (a two-node cycle)', httpStatus: 409, details: { field: 'supervisor_id' } });
@@ -1759,6 +1802,22 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
 }
 
 /**
+ * PR #1401 评审建议 4：service 账号不得再拿登录凭据（否则口令重置会把 `password_login_enabled`
+ * 打开、TOTP 绑定会留下「有种子但永远登不进」的静默坑）。
+ * 只读 `account_type` 一列（不拼入现有 SQL：那些语句的列清单/文案被存量假池钉着）。
+ * fail-open 口径：查不到行/缺列 ⇒ 不拦（后面的写语句自己会 404）——本闸只针对**已知是 service** 的行，
+ * 不因观测面缺列而误拒存量人类账号。
+ */
+async function rejectServiceAccount(pool, userId, what) {
+  const { rows } = await pool.query(`SELECT account_type FROM users WHERE id = $1`, [userId]);
+  if (rows?.[0]?.account_type === 'service') {
+    throw new AdminError('validation_failed', `服务账号不能登录，无需${what}`,
+      { en: `a service account cannot log in, so ${what} does not apply`,
+        details: { field: 'account_type', account_type: 'service' } });
+  }
+}
+
+/**
  * 重置口令并吊销全部现存登录会话。
  * #255：同时置 `must_change_password = true`——管理员重置的口令是「管理员选一个、转告本人」的，
  * 不经过本人之手 ⇒ 重置后仍欠一次改密（清旗标的唯一出口是 `POST /api/me/password`，portal.md §2.6a）。
@@ -1772,6 +1831,7 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
  */
 export async function resetUserPassword(pool, userId, password, { actorId = null, limits = {} } = {}) {
   validatePassword(password, limits);
+  await rejectServiceAccount(pool, userId, '重置口令（它不开口令登录）');
   const existing = await pool.query(`SELECT id, login FROM users WHERE id = $1`, [userId]);
   if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
   const passwordHash = await auth.hashPassword(password);
@@ -1936,6 +1996,8 @@ export async function changeOwnPassword(pool, userId, currentPassword, newPasswo
 
 /** 铸造新的 TOTP 绑定并吊销全部现存登录会话；种子仅在本次响应下发。 */
 export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer = 'erix-station' } = {}) {
+  // 建议 4：给一个永远登不进的账号绑二因子 = 埋一个「有种子、无登录面」的静默坑 ⇒ 当场 400。
+  await rejectServiceAccount(pool, userId, '绑定 TOTP');
   const totpSecret = totp.generateSecret(20);
   const result = await pool.query(
     `WITH target AS (
@@ -1971,6 +2033,8 @@ export async function enrollUserTotp(pool, userId, { actorId = null, totpIssuer 
 
 /** 清除 TOTP 绑定并吊销全部现存登录会话，不返回种子。 */
 export async function resetUserTotp(pool, userId, { actorId = null } = {}) {
+  // 建议 4：与 `enrollUserTotp` 同闸（service 账号根本不该有 TOTP 可清）。
+  await rejectServiceAccount(pool, userId, '清除 TOTP');
   const result = await pool.query(
     `WITH target AS (
        UPDATE users SET totp_secret = NULL, last_totp_step = NULL,

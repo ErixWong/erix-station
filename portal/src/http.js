@@ -2956,6 +2956,14 @@ async function handleAdminApi(req, res, ctx, url) {
       const requestedAccountType = body?.account_type === undefined || body?.account_type === null
         ? 'human'
         : body.account_type;
+      // 取值域先在这里判掉（而不是等到 `admin.createUser`）：否则非法值会先撞上「人类腿必须带
+      // git_host_id / llm」那两道闸，报错指到无关字段，调用方看不出是自己写错了主体类别。
+      if (!admin.ACCOUNT_TYPES.includes(requestedAccountType)) {
+        throw new HttpError(400, 'validation_failed', `account_type 只允许 ${admin.ACCOUNT_TYPES.join(' | ')}`, {
+          en: `account_type must be one of ${admin.ACCOUNT_TYPES.join(' | ')}`,
+          details: { field: 'account_type', allowed: [...admin.ACCOUNT_TYPES] },
+        });
+      }
       const isServiceCreate = requestedAccountType === 'service';
       // 服务账号无容器形态 ⇒ 不开户，于是 LLM 绑定与 git host 都无事可做（llmSelection 只喂
       // `enqueueOnboarding`）——跳过校验，否则「给机器账号建号」会被「必须选一个 LLM」卡住。

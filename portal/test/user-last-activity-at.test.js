@@ -658,6 +658,12 @@ class AdminActivityPool {
       const hit = ROLES.find((r) => r.name === params[0]);
       return { rows: hit ? [hit] : [] };
     }
+    // PR #1401 评审建议 4：`resetUserPassword` / `enrollUserTotp` / `resetUserTotp` 开头的 service 闸查行。
+    // 假池仍「按 SQL 说的做」：只有 SQL 点了 `account_type` 才回这一列；缺省按存量形状回 `human`。
+    if (/^SELECT account_type FROM users WHERE id = \$1\b/.test(sql.trimStart())) {
+      const hit = this.find(params[0]);
+      return { rows: hit ? [{ account_type: hit.account_type ?? 'human' }] : [] };
+    }
     throw new Error(`AdminActivityPool：未预期的 SQL\n${sql.replace(/\s+/g, ' ').slice(0, 160)}`);
   }
 }

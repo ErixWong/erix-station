@@ -72,7 +72,7 @@ test('#1244-P10 改 supervisor_id：UPDATE+审计同事务先提交，提交后�
     const audits = [];
     d.handler = (sql, params) => {
       if (/FROM users JOIN roles r ON r\.id = users\.role_id\s+WHERE users\.id = \$1 FOR UPDATE OF users/.test(sql)) return { rows: [{ ...CURRENT }] };
-      if (/SELECT id, supervisor_id FROM users WHERE id = \$1/.test(sql)) return { rows: [{ id: params[0], supervisor_id: null }] };
+      if (/SELECT id, supervisor_id, account_type FROM users WHERE id = \$1/.test(sql)) return { rows: [{ id: params[0], supervisor_id: null, account_type: 'human' }] };
       if (/WITH updated AS/.test(sql) && /UPDATE users SET/.test(sql)) {
         return { rows: [{ ...CURRENT, supervisor_id: SUP_NEW, created_at: new Date(), last_activity_at: null, totp_enabled: false }] };
       }
@@ -131,7 +131,7 @@ test('#1244-P10 上级判据：自指 400 / 上级不存在 400 / 二元成环 4
     const d = recordingDispatch();
     d.handler = (sql, params) => {
       if (/FOR UPDATE OF users/.test(sql)) return { rows: [{ id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false, file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true, must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false, role_id: 'r', role_name: 'fde', is_admin: false, fde_name: 'alice', status: 'active', locale: 'zh-CN', supervisor_id: null }] };
-      if (/SELECT id, supervisor_id FROM users WHERE id = \$1/.test(sql)) return { rows: supRow ? [{ ...supRow }] : [] };
+      if (/SELECT id, supervisor_id, account_type FROM users WHERE id = \$1/.test(sql)) return { rows: supRow ? [{ account_type: 'human', ...supRow }] : [] };
       return { rows: [] };
     };
     return { pool: { query: d.run, async connect() { return { query: d.run, release() {} }; } }, d };
@@ -626,7 +626,7 @@ test('#1244-P10 复审 nit 1：并发互挂 deadlock 40P01 ⇒ supervisor_cycle 
   const d = recordingDispatch();
   d.handler = (sql) => {
     if (/FOR UPDATE OF users/.test(sql)) return { rows: [{ id: TARGET, login: 'alice', display_name: null, email: null, mail_otp_enabled: false, file_upload_enabled: false, totp_login_enabled: false, password_login_enabled: true, must_change_password: false, has_totp_enrollment: false, internet_access_enabled: false, role_id: 'r', role_name: 'fde', is_admin: false, fde_name: 'alice', status: 'active', locale: 'zh-CN', supervisor_id: null }] };
-    if (/SELECT id, supervisor_id FROM users WHERE id = \$1/.test(sql)) { const e = new Error('deadlock detected'); e.code = '40P01'; throw e; }
+    if (/SELECT id, supervisor_id, account_type FROM users WHERE id = \$1/.test(sql)) { const e = new Error('deadlock detected'); e.code = '40P01'; throw e; }
     return { rows: [] };
   };
   const pool = { query: d.run, async connect() { return { query: d.run, release() {} }; } };
