@@ -105,12 +105,12 @@ test('① postMessage(synthetic:true)：messages 行写正文+synthetic、响应
   // 用户活动位语义是「用户按下发送那一刻」⇒ 平台替说的话不写
   assert.equal(userActivity.writes.length, 0, 'synthetic 不回写 users.last_activity_at');
 
-  // run 仍要能看见这条输入 ⇒ appendUserInputTurn 照旧写 transcript 输入行
-  assert.ok(rounds.state.insertAttempts >= 1, 'transcript 写入被发起');
-  assert.ok(
-    rounds.state.rows.some((r) => r.dedup_key === `${SESSION_ID}:input:m1`),
-    '合成行仍落 transcript 输入轮（:input:m1）',
-  );
+  // run 仍要能看见这条输入：#261231-09（方案 C）预写改 pending ⇒ 输入落 events 通道的
+  // `input-pending` 行（不再是 transcript_rounds 的 `:input:` 轮）；claim ticket 取文读的就是它。
+  const pending = rounds.channels.events.filter((e) => e.kind === 'input-pending');
+  assert.equal(pending.length, 1, '合成输入落为一条 input-pending 事件（transcript 写入被发起）');
+  assert.equal(pending[0].event_key, 'input-pending:m1', 'eventKey = input-pending:<messageId>');
+  assert.equal(pending[0].payload.message.content[0].text, NUDGE, 'pending 事件正文 = 合成正文');
 });
 
 test('① postMessage（不传 synthetic）：synthetic=false、content 空串、回写用户活动位（现状逐字不变）', async () => {
