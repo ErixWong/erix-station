@@ -3139,7 +3139,7 @@ async function handleAdminApi(req, res, ctx, url) {
             { en: 'The mail channel is not configured or unavailable, so mail verification codes cannot be enabled for this user (configure and test it under "Mail channel" first)', details: { field: 'mail_otp_enabled' } });
         }
       }
-      return sendJson(res, 200, await admin.updateUser(ctx.pool, userId, body, { actorId: session.user.id }));
+      return sendJson(res, 200, await admin.updateUser(ctx.pool, userId, body, { actorId: session.user.id, config: ctx.config, log: ctx.log }));
     }
     if (action === null && req.method === 'DELETE') {
       // audit: 委托 — admin.deleteUser（admin.js）事务内记 admin.user_disabled（或触发下线时 admin.user_offboarding_started）。

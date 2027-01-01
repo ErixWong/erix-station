@@ -13,6 +13,8 @@ import { removeGitCredentialFile } from './git-credential.js';
 import { normalizeUserLocale } from './db.js'; // #828 P1：语言偏好写侧归一化（纯函数，db.js 只依 pg，无环）
 import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 import { changes } from '../shared/audit-actions.js'; // #986 片 A3：admin.user_updated 的新旧值差分唯一口径（纯函数、零 IO）
+import fs from 'node:fs';
+import { revokeReadonlyAccess, syncAuthorizedCopies } from './projects-ro.js'; // 应用货架片 10：supervisor_id/停用变更后的只读拷贝面同步/撤销（§5.2/§8.6）
 import { requiredFactors } from './login-email-code.js'; // #1214 片 1c：管理台写侧前置闸复用登录同源的合取判据（纯函数，无环）
 import {
   DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, parsePageNumber, parsePageSize, paginationOf,
@@ -330,6 +332,63 @@ export async function writeAuditOrThrow(db, actorId, action, target, details = {
     `INSERT INTO audit_log (actor_id, action, target, details) VALUES ($1, $2, $3, $4)`,
     [actorId, action, target, JSON.stringify(details)],
   );
+}
+
+// ---------------------------------------------------------------------------
+// 应用货架片 10：直属关系/状态变更后的 projects_ro 收敛（提交后执行，§5.2/§8.6）
+// ---------------------------------------------------------------------------
+
+// `syncAuthorizedCopies` 的签名缓存（supervisor id → state）：跨请求复用，避免每次 PATCH 都全量重发；
+// 孤儿扫描不依赖它（每轮都读盘），缓存只省签名比对。
+const projectsRoSyncStates = new Map();
+
+/**
+ * DB 真相提交后把文件系统面收敛到真相：换上级 ⇒ 旧上级撤拷贝（revoke 四步序在其内部）、新上级补拷贝；
+ * 停用 ⇒ 目标在下级手里的拷贝 + 下级在目标手里的拷贝全撤；启用/改名 ⇒ 重跑 sync 收敛。
+ * 调用约束：只能在 COMMIT 之后跑；失败只 log.warn（不回滚已提交的真相；run 生命周期各点的复验会
+ * fail-closed 拦住过期拷贝面，不会因这里的失败变成权限逃逸）。测试缝：`fsImpl` 注入假盘。
+ */
+async function reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log = console } = {}, before, after, { targetUserId }) {
+  const userSpaceRoot = config?.userSpaceRoot;
+  if (!userSpaceRoot || !after) return;
+  const fsx = fsImpl ?? fs;
+  const auditFn = (row) => auth.audit(pool, row);
+  const fdeOf = async (uid) => (await pool.query(`SELECT fde_name FROM users WHERE id = $1`, [uid])).rows?.[0]?.fde_name ?? null;
+  const b = before ?? {};
+  const supOld = b.supervisor_id ?? null;
+  const supNew = after.supervisor_id ?? null;
+  const syncSupervisor = async (supervisorId) => {
+    const supervisorFdeName = await fdeOf(supervisorId);
+    if (!supervisorFdeName) return; // 无工位 ⇒ 拷贝域根本不存在（挂载源也没有），无同步面
+    if (!projectsRoSyncStates.has(supervisorId)) projectsRoSyncStates.set(supervisorId, {});
+    await syncAuthorizedCopies({ pool, fs: fsx, userSpaceRoot, supervisorUserId: supervisorId, supervisorFdeName, state: projectsRoSyncStates.get(supervisorId) });
+  };
+  const revokePair = async (supervisorId, reportUserId, reason) => {
+    const supervisorFdeName = await fdeOf(supervisorId); // 无工位名时 revoke 内部删拷贝会跳过拼接域（fde 缺失 ⇒ 无目录可删）
+    await revokeReadonlyAccess({ pool, fs: fsx, userSpaceRoot, supervisorUserId: supervisorId, supervisorFdeName, reportUserId, reason, audit: auditFn, log });
+  };
+  const reportsOf = async (supervisorId) => (await pool.query(`SELECT id FROM users WHERE supervisor_id = $1`, [supervisorId])).rows.map((r) => r.id);
+  const supChanged = String(supOld ?? '') !== String(supNew ?? '');
+  const disabledNow = b.status === 'active' && after.status === 'disabled';
+  const enabledNow = b.status === 'disabled' && after.status === 'active';
+  const fdeRenamed = typeof b.fde_name === 'string' && b.fde_name !== after.fde_name;
+  if (supChanged) {
+    if (supOld) await revokePair(supOld, targetUserId, 'supervisor_id_revoked');
+    if (supNew) await syncSupervisor(supNew);
+  }
+  if (disabledNow) {
+    if (supNew) await revokePair(supNew, targetUserId, 'report_disabled');
+    for (const reportId of await reportsOf(targetUserId)) await revokePair(targetUserId, reportId, 'supervisor_disabled');
+  } else if (enabledNow) {
+    if (supNew) await syncSupervisor(supNew);
+    if ((await reportsOf(targetUserId)).length > 0) await syncSupervisor(targetUserId);
+  }
+  // 改名只能在未实体化时发生（#648 A），路径根随之变 ⇒ 重跑 sync 收敛（新名重发、旧名目录由运维/下线收；
+  // 旧名残留拷贝无人能进：挂载源按新名拼）。
+  if (fdeRenamed) {
+    if (supNew) await syncSupervisor(supNew);
+    if ((await reportsOf(targetUserId)).length > 0) await syncSupervisor(targetUserId);
+  }
 }
 
 /**
@@ -842,7 +901,7 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
 }
 
 /** 更新管理员允许编辑的用户字段；禁用时原子吊销已有登录会话。 */
-export async function updateUser(pool, userId, updates, { actorId = null } = {}) {
+export async function updateUser(pool, userId, updates, { actorId = null, config = {}, fsImpl, log = console } = {}) {
   if (updates === null || typeof updates !== 'object' || Array.isArray(updates)) {
     throw new AdminError('validation_failed', '请求体必须是对象', { en: 'the request body must be an object' });
   }
@@ -858,7 +917,8 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     throw new AdminError('validation_failed', '至少提供一个可更新字段', { en: 'provide at least one updatable field' });
   }
   const allowed = new Set(['display_name', 'email', 'mail_otp_enabled', 'file_upload_enabled',
-    'password_login_enabled', 'totp_login_enabled', 'internet_access_enabled', 'role', 'role_id', 'fde_name', 'status', 'locale']);
+    'password_login_enabled', 'totp_login_enabled', 'internet_access_enabled', 'role', 'role_id', 'fde_name', 'status', 'locale',
+    'supervisor_id']);
   for (const field of fields) {
     if (field === 'login') {
       throw new AdminError('validation_failed', 'login 不可修改', { en: 'login cannot be modified', details: { field: 'login' } });
@@ -921,6 +981,15 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     }
     nextLocale = norm.value;
   }
+  // 应用货架片 10：`supervisor_id`（迁移 0081）进 PATCH 面。纯形状校验在事务外（uuid 或 null/''=清除；
+  // '' 当清除处理，同 email）；自指/存在性/二元成环这三条依赖存量行值的判据下移到锁内（与邮箱×开关同法）。
+  let nextSupervisorId; // undefined = 本次不改；null = 清除
+  if (Object.hasOwn(updates, 'supervisor_id')) {
+    const v = updates.supervisor_id;
+    if (v === null || (typeof v === 'string' && v.trim() === '')) nextSupervisorId = null;
+    else if (typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.trim())) nextSupervisorId = v.trim();
+    else throw new AdminError('validation_failed', 'supervisor_id 必须是用户 uuid 或 null（清除直属关系）', { en: 'supervisor_id must be a user uuid or null (to clear the reporting relationship)', details: { field: 'supervisor_id' } });
+  }
   // 两条交叉防护（都在写库之前）：开了开关却没邮箱 / 清空邮箱却还开着开关 ⇒ 都会让人**登不进去**
   // （开了开关却没邮箱时 `email_code` 在合取模型下不算有效因素）。这里拒绝保存，而不是让它在登录时才炸。
   // #986 片 A3（第三方评审 MERGE_NO 必修）：updateUser 过去完全不在事务里——SELECT 与 UPDATE 之间没有
@@ -963,7 +1032,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
               users.password_login_enabled, users.must_change_password,
               (NULLIF(users.totp_secret, '') IS NOT NULL) AS has_totp_enrollment,
               users.internet_access_enabled,
-              users.role_id, r.name AS role_name, r.is_admin, users.fde_name, users.status, users.locale
+              users.role_id, r.name AS role_name, r.is_admin, users.fde_name, users.status, users.locale, users.supervisor_id
          FROM users JOIN roles r ON r.id = users.role_id
         WHERE users.id = $1 FOR UPDATE OF users`,
       [userId],
@@ -1044,6 +1113,25 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
       auditAfter.role = nextRole.name;
     }
     if (Object.hasOwn(updates, 'fde_name')) setField('fde_name', updates.fde_name);
+    // 应用货架片 10：直属上级写侧（锁内判据，与邮箱×开关同法）：
+    //   · 自指（supervisor_id = 自己）⇒ 400（DB 有 CHECK 兑底，这里给是人话错误）；
+    //   · 新上级必须存在（FK 23503 兑底成 400，这里先查给清楚文案）；
+    //   · 二元成环（新上级的上级正是目标）⇒ 400（§5.2 只允许直属一层；多节点环不在本单范围）。
+    if (Object.hasOwn(updates, 'supervisor_id')) {
+      if (nextSupervisorId != null && String(nextSupervisorId) === String(userId)) {
+        throw new AdminError('validation_failed', 'supervisor_id 不能是用户自己', { en: 'supervisor_id cannot be the user themselves', httpStatus: 400, details: { field: 'supervisor_id' } });
+      }
+      if (nextSupervisorId != null) {
+        const supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1`, [nextSupervisorId]);
+        if (!supRow.rows[0]) {
+          throw new AdminError('validation_failed', `supervisor_id ${nextSupervisorId} 对应的用户不存在`, { en: `user ${nextSupervisorId} does not exist to be a supervisor`, httpStatus: 400, details: { field: 'supervisor_id' } });
+        }
+        if (supRow.rows[0].supervisor_id != null && String(supRow.rows[0].supervisor_id) === String(userId)) {
+          throw new AdminError('supervisor_cycle', '不能互为上级（A 的上级是 B 时，B 的上级不能再是 A）', { en: 'two users cannot supervise each other (a two-node cycle)', httpStatus: 409, details: { field: 'supervisor_id' } });
+        }
+      }
+      setField('supervisor_id', nextSupervisorId);
+    }
     if (Object.hasOwn(updates, 'status')) {
       params.push(updates.status);
       assignments.push(`status = $${params.length}`);
@@ -1179,7 +1267,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
         `WITH updated AS (
            UPDATE users SET ${assignments.join(', ')}
             WHERE id = $1 ${offboardingGuard} ${immutableGuard} ${lastAdminGuard}
-            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, password_login_enabled, internet_access_enabled, role_id, fde_name, auth_source, status, created_at, last_activity_at, locale,
+            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, password_login_enabled, internet_access_enabled, role_id, fde_name, auth_source, status, created_at, last_activity_at, locale, supervisor_id,
                       (totp_secret IS NOT NULL) AS totp_enabled
          ), revoked AS (
            UPDATE login_sessions SET revoked_at = now()
@@ -1299,6 +1387,13 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
       }
     }
     await client.query('COMMIT');
+    // 应用货架片 10：库里真相（写+审计）已同事务提交 ⇒ 提交后才动文件系统（硬删货架同法：fs 在 commit
+    // 后，失败不回滚已提交真相、只告警）。revoke 的 fail-closed 序（拒新→停活跃→删拷贝→审计）在
+    // `projects-ro.js#revokeReadonlyAccess` 内部；走到这里时授权真相已撤/已换，它只执行收尾。
+    // fs 面收敛失败 ≠ 权限逃逸（run 生命周期各点复验 fail-closed 拦新 run），但绝不静默：log.warn 留痕。
+    await reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log }, current, result.rows[0], { actorId, targetUserId: userId }).catch((err) => {
+      log.warn?.(`[admin] projects_ro reconcile after user update failed (copy surface may be stale; lifecycle gates stay fail-closed): ${String(err?.message ?? err)}`);
+    });
     const updatedRow = { ...result.rows[0], role_name: resultingRole.name, is_admin: resultingRole.is_admin === true };
     return { user: safeUser(updatedRow) };
   } catch (err) {
@@ -1319,13 +1414,15 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
 
   let userLogin;
   let fdeName;
+  let supervisorIdOfTarget = null;
+  let targetStatus = 'active';
   let offboarding = null;
   let client;
   try {
     client = await pool.connect();
     await client.query('BEGIN');
     const target = await client.query(
-      `SELECT u.id, u.login, u.fde_name, u.role_id, r.is_admin, u.status
+      `SELECT u.id, u.login, u.fde_name, u.role_id, r.is_admin, u.status, u.supervisor_id
          FROM users u JOIN roles r ON r.id = u.role_id
         WHERE u.id = $1 FOR UPDATE OF u`,
       [userId],
@@ -1333,6 +1430,8 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
     if (!target.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
     userLogin = target.rows[0].login;
     fdeName = target.rows[0].fde_name;
+    supervisorIdOfTarget = target.rows[0].supervisor_id ?? null;
+    targetStatus = target.rows[0].status ?? 'active';
 
     // #986 片 A4（三轮评审 MERGE_NO 必修）：`deleteUser` 与 `updateUser` 共用同一把 advisory lock。
     // 为什么必须共用：`deleteUser` 把目标置 `status = 'disabled'`——一名 active admin 被停用就是从
@@ -1450,6 +1549,14 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
   } finally {
     client?.release();
   }
+  // 应用货架片 10：停用真相已提交 ⇒ 只读拷贝面在提交后收（与 updateUser 同一条 reconcile：目标在下级
+  // 手里的拷贝、下级在目标手里的拷贝全走 revoke 四步序；失败只告警，生命周期闸口仍 fail-closed）。
+  await reconcileProjectsRoAfterCommit(pool, { config, log },
+    { status: targetStatus, supervisor_id: supervisorIdOfTarget, fde_name: fdeName },
+    { status: 'disabled', supervisor_id: supervisorIdOfTarget, fde_name: fdeName },
+    { targetUserId: userId }).catch((err) => {
+    log.warn?.(`[admin] projects_ro reconcile after user disable failed (copy surface may be stale; lifecycle gates stay fail-closed): ${String(err?.message ?? err)}`);
+  });
   if (offboarding) return { ok: true, offboarding };
   if (fdeName) {
     try {
