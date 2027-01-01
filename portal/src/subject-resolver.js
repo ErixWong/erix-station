@@ -17,7 +17,7 @@
 //
 // 依赖注入契约（各 resolver 需要的 deps 函数，见每个类型的 `requiredDeps`）：
 //   getApplication(id) → { id, owner_user_id, kind, status } | null     status ∈ initializing|active|archived（§3.1）
-//   getUser(id)        → { id, supervisor_id } | null                  supervisor_id = 直属主管 id（§3.2，只认直属）
+//   getUser(id)        → { id, supervisor_id, status } | null           supervisor_id = 直属主管 id（§3.2，只认直属）；status 进 application 授权判据（停用=撤销，PR #1396 B1）
 //   getToken(id)       → { id, user_id, kind, revoked_at } | null      api_tokens 行（kind='agent_api'）
 //   getEvaluation(id)  → { id, assigned_to } | null                    评审任务归属（checklist-gate 切片注入）
 //   getMacroRun(id)    → { id, user_id, cwd } | null                   宏执行账 + 其派生会话的既有 workspace
@@ -88,9 +88,24 @@ function forbidden(subjectType) {
   });
 }
 
-/** 生命周期钩子（§3.1/§5.3/§8.6）：archived 的 application 拒绝新会话与新 run。 */
+/**
+ * 生命周期钩子（§3.1/§5.3/§8.6）：archived 的 application 拒绝新会话与新 run。
+ */
 function applicationLifecycleOpen(subject) {
   return subject?.status !== 'archived';
+}
+
+/**
+ * PR #1396 评审 B1：停用是授权真值的撤销。application 的 owner（报告人）users.status 非 active
+ * ⇒ 本人可写会话与直属主管只读会话都不再授权（fail-closed）。闸序：关系确认后、在分支内才判
+ * （陌生人先撞 forbidden，不泄露 owner 状态）。缺 status（旧注入未返回）按非 active 拒（fail-closed）。
+ */
+function ownerUserDisabled(subject, ownerUser) {
+  return new SubjectError('user_disabled', `application 的 owner 已停用（status=${String(ownerUser?.status ?? null)}），拒绝新会话：${String(subject?.id ?? subject?.owner_user_id ?? '')}`, {
+    httpStatus: 403,
+    details: { subject_type: 'application', field: 'owner_status', owner_user_id: subject?.owner_user_id ?? null, status: ownerUser?.status ?? null },
+    en: 'the application owner user is disabled: new sessions are rejected',
+  });
 }
 
 // ── 注册表 ──────────────────────────────────────────────────────────────────────
@@ -112,15 +127,20 @@ const RESOLVERS = {
     newRunAllowed: applicationLifecycleOpen,
     fetchSubject: ({ subjectId, deps }) => deps.getApplication(subjectId),
     async authorize({ subjectId, mode, actorId, subject, deps }) {
+      // PR #1396 评审 B1：授权真值含 owner 的 users.status。owner 停用（disabled/awaiting_credential）
+      // ⇒ 无论本人可写支还是主管只读支，都不再授权（fail-closed：查无 status 也拒）。
+      const ownerUser = await deps.getUser(subject.owner_user_id);
       if (subject.owner_user_id === actorId) {
         if (mode !== undefined && mode !== 'writable') throw modeNotAllowed(mode, ['writable'], 'application');
+        if (ownerUser?.status !== 'active') throw ownerUserDisabled(subject, ownerUser);
         const dir = safeSegment(subject.id ?? subjectId, { subjectType: 'application', field: 'subject_id' });
         return { mode: 'writable', cwd: `~/projects/${dir}`, allowed_roots: [`~/projects/${dir}`] };
       }
       // 直属主管：只看 owner 这一行的 supervisor_id 字段（一次等值比较；**不调用任何递归/祖先查询**）。
-      const owner = await deps.getUser(subject.owner_user_id);
-      if (owner?.supervisor_id === actorId) {
+      // 停用报告人（owner）= 授权真值撤销 ⇒ 主管不得新建只读会话（fail-closed，PR #1396 B1）。
+      if (ownerUser?.supervisor_id === actorId) {
         if (mode !== undefined && mode !== 'readonly') throw modeNotAllowed(mode, ['readonly'], 'application');
+        if (ownerUser.status !== 'active') throw ownerUserDisabled(subject, ownerUser);
         const dir = safeSegment(subject.id ?? subjectId, { subjectType: 'application', field: 'subject_id' });
         const report = safeSegment(subject.owner_user_id, { subjectType: 'application', field: 'owner_user_id' });
         const cwd = `${PROJECTS_RO_ROOT}/${report}/${dir}`;
@@ -396,7 +416,7 @@ export function defaultSubjectDeps(pool) {
   const one = async (sql, params) => (await pool.query(sql, params)).rows?.[0] ?? null;
   return {
     getApplication: (id) => one('SELECT id, owner_user_id, kind, status FROM applications WHERE id = $1', [id]),
-    getUser: (id) => one('SELECT id, supervisor_id FROM users WHERE id = $1', [id]),
+    getUser: (id) => one('SELECT id, supervisor_id, status FROM users WHERE id = $1', [id]),
     getToken: (id) => one("SELECT id, user_id, kind, revoked_at FROM api_tokens WHERE id = $1 AND kind = 'agent_api'", [id]),
     getMacroRun: (id) => one(
       `SELECT r.id, a.user_id, s.cwd

@@ -246,6 +246,11 @@ export function removeApplicationCopy({
  * 直属主管可见是 §4.1 的明文，非直属的公开 idea/project 只给详情不给会话，不进拷贝面）。
  * `applications` 表由迁移 0081（切片 2）落地；表未迁移时查询响亮抛错（fail-closed：查不到真相就
  * 不产拷贝，不静默空转）。
+ *
+ * PR #1396 评审 B1：**停用即撤销授权真值**——两侧 users 行都必须 `status = 'active'`（o=报告人、
+ * v=主管）。停用不改 supervisor_id、也不归档应用，若判据不看 users.status，停用者的授权行会永远
+ * 留在集合里：撤销 ① 的「现查确认已撤」必抛 `revocation_not_persisted`（撤销整段死在第一步），
+ * 且停用后主管还能新建只读会话/跑 run。判据写在这里，create/enqueue/claim/execute/撤销 ① 共用。
  */
 export async function listAuthorizedCopies({ pool, supervisorUserId }) {
   const res = await pool.query(
@@ -256,6 +261,8 @@ export async function listAuthorizedCopies({ pool, supervisorUserId }) {
        JOIN users v ON v.id = o.supervisor_id
       WHERE o.supervisor_id = $1
         AND a.status <> 'archived'
+        AND o.status = 'active'
+        AND v.status = 'active'
         AND o.fde_name IS NOT NULL AND v.fde_name IS NOT NULL
       ORDER BY a.owner_user_id, a.id`,
     [supervisorUserId],
@@ -263,14 +270,18 @@ export async function listAuthorizedCopies({ pool, supervisorUserId }) {
   return res.rows ?? [];
 }
 
-/** 单条授权判据（复验用）：该 application 此刻是否仍以 readonly 授权给该主管。命中返回行，否则 null。 */
+/**
+ * 单条授权判据（复验用）：该 application 此刻是否仍以 readonly 授权给该主管。命中返回行，否则 null。
+ * PR #1396 B1：同 `listAuthorizedCopies` 的口径，报告人（o）停用 ⇒ 不再命中（create/enqueue/claim/
+ * execute 复验与撤销 ①（单应用形）共用这一条判据，停用后新只读 run 一律 fail-closed 被拒）。
+ */
 export async function authorizedReadonlySubject({ pool, supervisorUserId, applicationId }) {
   safeSegment(applicationId, 'application_id');
   const res = await pool.query(
     `SELECT a.id AS application_id, a.owner_user_id AS report_user_id, o.fde_name AS owner_fde_name
        FROM applications a
        JOIN users o ON o.id = a.owner_user_id
-      WHERE a.id = $2 AND a.status <> 'archived' AND o.supervisor_id = $1`,
+      WHERE a.id = $2 AND a.status <> 'archived' AND o.supervisor_id = $1 AND o.status = 'active'`,
     [supervisorUserId, applicationId],
   );
   return res.rows?.[0] ?? null;
@@ -468,7 +479,8 @@ export async function cancelActiveReadonlyRun({
 /**
  * 撤销一个主管对**整个下级**（或单个应用）的只读访问。步骤顺序即交付判据，测试按调用序列钉：
  *   1. `reject_new`   —— 复验判据即刻生效：调用方已把授权真值从 DB 撤掉（supervisor_id 改挂 /
- *      archived / 解绑），本步**现查一次**确认；仍查得到授权 ⇒ 响亮抛（撤销没落账就不许往下走）。
+ *      archived / 解绑 / **任一侧 users.status 停用**，PR #1396 B1），本步**现查一次**确认；仍查得到
+ *      授权 ⇒ 响亮抛（撤销没落账就不许往下走）。
  *   2. `cancel_runs`  —— 取消/停止该主管会话里、cwd 落在该下级拷贝子树里的活跃 run（queued/running/
  *      cancelling 一律直接终态 finished/aborted + 出队；判据与补齐面详见下方 ② 的 S1/S3/S4 注记）。
  *      DB 失败 ⇒ 停在这里，**不碰拷贝**（宁可多留一份没人能读的目录，不可留着能跑的 run 把拷贝删了）。
@@ -477,7 +489,7 @@ export async function cancelActiveReadonlyRun({
  */
 export async function revokeReadonlyAccess({
   pool, fs: fsImpl = fs, audit, userSpaceRoot, supervisorUserId, supervisorFdeName, reportUserId,
-  applicationId = null, reason = 'revoked', log = console,
+  applicationId = null, reason = 'revoked', actorId = null, log = console,
 } = {}) {
   const steps = [];
   // ① 拒新：授权真值必须已经不在（复用它就是 create/enqueue/claim/execute 共用的判据）。
@@ -560,8 +572,10 @@ export async function revokeReadonlyAccess({
   steps.push('remove_copy');
 
   // ④ 审计（audit 注入；缺省 best-effort 打日志，形状与 auth.audit 一致）。
+  // PR #1396 评审 S2：actor 是**操作的管理员**（调用方透传 actorId）；缺省回退主管是旧形状
+  //（无操作者可得的调用面，如内部触发），不再让撤销台账把「谁撤的」记成被撤关系里的人。
   const detail = { reason, report_user_id: reportUserId, application_id: applicationId, stopped_runs: stoppedRuns, steps };
-  if (typeof audit === 'function') await audit({ actorId: supervisorUserId, action: ACTIONS.PROJECTS_RO_REVOKE, target: reportUserId, details: detail });
+  if (typeof audit === 'function') await audit({ actorId: actorId ?? supervisorUserId, action: ACTIONS.PROJECTS_RO_REVOKE, target: reportUserId, details: detail });
   else log.info?.(`[projects-ro] projects_ro.revoke ${JSON.stringify(detail)}`);
   steps.push('audit');
   return { steps, stoppedRuns };
@@ -570,8 +584,8 @@ export async function revokeReadonlyAccess({
 /**
  * run 生命周期复验（§8.6：create / enqueue / claim / execute 各点调用，判据同源不复造）：
  * 只读 run 的会话行必须 ① mode=readonly、② subject 是 application、③ cwd **逐字等于**该主体的
- * 派生只读路径、④ 此刻授权查询仍命中（直属 × 注册 × 非 archived，一次查询）、⑤ 宿主侧拷贝此刻在盘
- * 且不是符号链。一个不满足 ⇒ fail-closed 抛（撤销生效的那一刻起，任何后续点都进不来；
+ * 派生只读路径、④ 此刻授权查询仍命中（直属 × 注册 × 非 archived × 报告人 active，一次查询）、
+ * ⑤ 宿主侧拷贝此刻在盘且不是符号链。一个不满足 ⇒ fail-closed 抛（撤销生效的那一刻起，任何后续点都进不来；
  * 过期拷贝不背信任）。
  */
 export async function revalidateReadonlyRunTicket({

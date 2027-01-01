@@ -348,7 +348,7 @@ const projectsRoSyncStates = new Map();
  * 调用约束：只能在 COMMIT 之后跑；失败只 log.warn（不回滚已提交的真相；run 生命周期各点的复验会
  * fail-closed 拦住过期拷贝面，不会因这里的失败变成权限逃逸）。测试缝：`fsImpl` 注入假盘。
  */
-async function reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log = console } = {}, before, after, { targetUserId }) {
+async function reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log = console } = {}, before, after, { targetUserId, actorId = null }) {
   const userSpaceRoot = config?.userSpaceRoot;
   if (!userSpaceRoot || !after) return;
   const fsx = fsImpl ?? fs;
@@ -365,7 +365,8 @@ async function reconcileProjectsRoAfterCommit(pool, { config, fsImpl, log = cons
   };
   const revokePair = async (supervisorId, reportUserId, reason) => {
     const supervisorFdeName = await fdeOf(supervisorId); // 无工位名时 revoke 内部删拷贝会跳过拼接域（fde 缺失 ⇒ 无目录可删）
-    await revokeReadonlyAccess({ pool, fs: fsx, userSpaceRoot, supervisorUserId: supervisorId, supervisorFdeName, reportUserId, reason, audit: auditFn, log });
+    // PR #1396 评审 S2：撤销台账的 actor 是**操作的管理员**（调用方透传），不再把旧主管本人记成撤销人。
+    await revokeReadonlyAccess({ pool, fs: fsx, userSpaceRoot, supervisorUserId: supervisorId, supervisorFdeName, reportUserId, reason, actorId, audit: auditFn, log });
   };
   const reportsOf = async (supervisorId) => (await pool.query(`SELECT id FROM users WHERE supervisor_id = $1`, [supervisorId])).rows.map((r) => r.id);
   const supChanged = String(supOld ?? '') !== String(supNew ?? '');
@@ -1122,7 +1123,10 @@ export async function updateUser(pool, userId, updates, { actorId = null, config
         throw new AdminError('validation_failed', 'supervisor_id 不能是用户自己', { en: 'supervisor_id cannot be the user themselves', httpStatus: 400, details: { field: 'supervisor_id' } });
       }
       if (nextSupervisorId != null) {
-        const supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1`, [nextSupervisorId]);
+        // PR #1396 评审 N1：成环判据必须**在锁内**——不加 FOR UPDATE 时，两个并发 PATCH（A 挂 B、B 挂 A）
+        // 各自读到「对方无上级」双双通过，落库成二元环（目标行已锁串行不了对方的目标=我的上级）。
+        // 锁序固定「目标 → 新上级」，与成环的另一次 PATCH 互斥；真死锁交给 PG 抱错回滚（重试即可）。
+        const supRow = await client.query(`SELECT id, supervisor_id FROM users WHERE id = $1 FOR UPDATE`, [nextSupervisorId]);
         if (!supRow.rows[0]) {
           throw new AdminError('validation_failed', `supervisor_id ${nextSupervisorId} 对应的用户不存在`, { en: `user ${nextSupervisorId} does not exist to be a supervisor`, httpStatus: 400, details: { field: 'supervisor_id' } });
         }
@@ -1554,7 +1558,7 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
   await reconcileProjectsRoAfterCommit(pool, { config, log },
     { status: targetStatus, supervisor_id: supervisorIdOfTarget, fde_name: fdeName },
     { status: 'disabled', supervisor_id: supervisorIdOfTarget, fde_name: fdeName },
-    { targetUserId: userId }).catch((err) => {
+    { targetUserId: userId, actorId }).catch((err) => {
     log.warn?.(`[admin] projects_ro reconcile after user disable failed (copy surface may be stale; lifecycle gates stay fail-closed): ${String(err?.message ?? err)}`);
   });
   if (offboarding) return { ok: true, offboarding };

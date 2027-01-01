@@ -216,6 +216,10 @@ test('#1244 同步：非直属不拷贝（判据即查询，只认直属等值�
     assert.match(q.sql, /o\.supervisor_id = \$1/);
     assert.doesNotMatch(q.sql, /WITH RECURSIVE/i);
     assert.match(q.sql, /a\.status <> 'archived'/);
+    // PR #1396 评审 B1：授权集合判据必须含两侧 users.status——停用即撤销（报告人或主管任一停用，
+    // 拷贝面都不再授权）。删掉谓词 ⇒ 本钉死红，停用者的旧拷贝永不清除（revocation_not_persisted）。
+    assert.match(q.sql, /o\.status = 'active'/, 'B1：授权集合必须筛报告人 active');
+    assert.match(q.sql, /v\.status = 'active'/, 'B1：授权集合必须筛主管 active');
 
     // 源内容变化 ⇒ 再同步计 refreshed（签名变化，重发布）。计数收紧（PR #1387 N5）：
     // state 里已有该 key ⇒ 只能记 refreshed === 1，published 必须回零（幂等重拷不充数）。
@@ -356,6 +360,12 @@ test('#1244 run 生命周期复验：放行态 / 撤销 403 / 拷贝缺失 410 /
     };
     assert.deepEqual(await revalidateReadonlyRunTicket({ ...base, pool: fakePool({ direct: true }) }),
       { allowed: true, cwd: base.cwd, reportUserId: RU });
+    // PR #1396 评审 B1：单主体复验判据同源于授权集合：报告人（o）停用 ⇒ 不命中 ⇒ subject_forbidden。
+    // （假池不建模谓词 ⇒ 这里钉 SQL 形状；停用真相驱动的拒答在 projects-ro-wiring.test.js ⑤ 按语义钉。）
+    const poolShape = fakePool({ direct: true });
+    await revalidateReadonlyRunTicket({ ...base, pool: poolShape });
+    assert.match(poolShape.calls.find((c) => /FROM applications a/.test(c.sql)).sql, /o\.status = 'active'/,
+      'B1：复验判据必须筛报告人 active');
     await assert.rejects(revalidateReadonlyRunTicket({ ...base, pool: fakePool({ direct: false }) }), (e) => e.code === 'subject_forbidden');
     await assert.rejects(revalidateReadonlyRunTicket({ ...base, cwd: `/run/erix/projects_ro/${RU}/app_other`, pool: fakePool({ direct: true }) }), (e) => e.code === 'cwd_mismatch');
     await assert.rejects(revalidateReadonlyRunTicket({ ...base, mode: 'writable', pool: fakePool({ direct: true }) }), (e) => e.code === 'mode_not_allowed');

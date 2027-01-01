@@ -530,9 +530,9 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
 
   // 应用货架片 10（§8.6 claim 点）：只读 run 在「入队之后、票送达之前」被撤销（换上级/停用/归档/删拷贝）
   // ⇒ 这张票不许送达 worker。判据复用 `revalidateReadonlyRunTicket`（与 create/enqueue/execute 同一套，
-  // 不新造第二套）；被拒 ⇒ 就地终态化该 run（与撤销 ② 同一条终态 SQL；票从未送达 ⇒ 输入打未执行标记）
-  // + 记审计，本程领空而归（return null；长轮询下一程再捞）。attempts 已 +1：撤销是低频管理动作，
-  // 不值得为它回退租约账（max_attempts 默认远大于 1）。
+  // 不新造第二套）；被拒 ⇒ 就地终态化该 run（与撤销 ② 同一条终态 SQL；首次领取 ⇒ 票从未送达、输入打
+  // 未执行标记；attempts≥2 不打，见 N3 注记）+ 记审计，本程领空而归（return null；长轮询下一程再捞）。
+  // attempts 已 +1：撤销是低频管理动作，不值得为它回退租约账（max_attempts 默认远大于 1）。
   const roParts = projectsRoRunCwdParts(runRow.cwd);
   if (roParts) {
     try {
@@ -548,7 +548,9 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     } catch (err) {
       if (!err?.code || err.name !== 'ProjectsRoError') throw err;
       try {
-        await cancelActiveReadonlyRun({ pool, run: { id: runRow.id, session_id: runRow.session_id, attempts: row.attempts }, markInputCancelled: true, log });
+        // N3（PR #1396 评审）：「从未被领走」的未执行标记只在首次领取（attempts=1，本次票是输入的
+        // 首次送达）才打；attempt≥2 的输入在上一程已送达过 worker，再打 cancelled_at 是误标。
+        await cancelActiveReadonlyRun({ pool, run: { id: runRow.id, session_id: runRow.session_id, attempts: row.attempts }, markInputCancelled: Number(row.attempts ?? 1) <= 1, log });
       } catch (cancelErr) {
         log?.warn?.(`[internal] readonly revoke cancel failed at claim (run ${runRow.id}): ${String(cancelErr?.message ?? cancelErr)}`);
       }
@@ -1103,8 +1105,13 @@ export async function setRunState(pool, { container, user, runId, claimToken, bo
       return { state: 'cancelling', idempotent: true };
     }
     // 应用货架片 10（§8.6 execute 点）：只读 run 正要开跑（worker 已持票）⇒ 最后一次全量复验（含拷盘在盘，
-    // config.userSpaceRoot 在手）。被撤销 ⇒ 就地终态化（票已送达 ⇒ 输入已被处理，不打未执行标记）+ 审计，
-    // 回 `{state:'finished'}`：worker 下次心跳/终态 PUT 撞上已终态走既有幂等收口。
+    // config.userSpaceRoot 在手）。被撤销 ⇒ 就地终态化（票已送达 ⇒ 输入已被处理，不打未执行标记）+ 审计。
+    // ⚠ 回体 `{state:'finished', readonly_revoked:true}` 对**顶层 run 当下并不生效**（PR #1396 评审 S1）：
+    //   顶层的 mark-running PUT 不消费回体（runner/agentd.js:2958 发完即丢；只有子 run 分支 #1369 M2.2
+    //   会读 putRes.data.state 判不 spawn）——runner 侧「消费回体、见非 running 即收场」的契约待补单
+    //  （红线：本单不改 runner）。真正的止血是另两条既有通道：撤销 ②/就地终态已清空 run_queue 的
+    //   claim_token/lease_until ⇒ worker 下次心跳拿到逐条目 lease_lost → abortRun；迟到的终态 PUT 拿
+    //   409 `run_terminal`（载荷与被合成终态不一致，**不是** F4 幂等命中，runner 对 4xx 不重试、只留痕）。
     const roParts = projectsRoRunCwdParts(run.cwd);
     if (roParts) {
       try {
@@ -1120,7 +1127,15 @@ export async function setRunState(pool, { container, user, runId, claimToken, bo
       } catch (err) {
         if (!err?.code || err.name !== 'ProjectsRoError') throw err;
         try {
-          await cancelActiveReadonlyRun({ pool, run: { id: run.id, session_id: run.session_id }, markInputCancelled: false, log: console });
+          // N2（PR #1396 评审）：合成 run_end 的 attempt 必须与撤销 ② 同源（Number(row.attempts ?? 1)）——
+          // execute 点 worker 已持票，attempts 的真值在 run_queue；best-effort 读一次，读不到（无队列行
+          // 的 portal run / 查询失败）才回退 1。
+          let roAttempts = 1;
+          try {
+            const q = await pool.query(`SELECT attempts FROM run_queue WHERE run_id = $1`, [run.id]);
+            roAttempts = Number(q.rows?.[0]?.attempts ?? 1);
+          } catch { /* 队列事实读不到 ⇒ 同撤销 ② 的 ?? 1 口径 */ }
+          await cancelActiveReadonlyRun({ pool, run: { id: run.id, session_id: run.session_id, attempts: roAttempts }, markInputCancelled: false, log: console });
         } catch (cancelErr) {
           console.warn?.(`[internal] readonly revoke cancel failed at execute (run ${run.id}): ${String(cancelErr?.message ?? cancelErr)}`);
         }
