@@ -715,6 +715,15 @@ export const AUDIT_ACTIONS = Object.freeze([
     fields: Object.freeze(['fde_count']),
   }),
 
+  // ── application-shelf 切片 6（#1244/#1387，docs/design/application-shelf.md §5.2/§8.6）：主管只读副本撤销。
+  // 写侧 = `portal/src/projects-ro.js#revokeReadonlyAccess` 的第④步（撤了哪些、停了哪些 run）。
+  // ⚠ details 只记形状与计数（reason / 两个 id / run 计数 / 步骤序列），无路径、无正文、无凭据。
+  Object.freeze({
+    action: 'projects_ro.revoke', namespace: 'projects_ro', severity: 'normal',
+    readAudit: 'not_required', why: '主管撤销对整个下级（或单应用）的只读访问（写侧动作：取消活跃 run + 移除拷贝）；actor 是主管本人，details 只记撤销形状与计数，非读他人私域。', labelKey: 'audit.action.projects_ro.revoke',
+    fields: Object.freeze(['reason', 'report_user_id', 'application_id', 'stopped_runs', 'steps']),
+  }),
+
   // ── internal 命名空间：MCP 平台调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
   // 旧 MCP hub 的 `internal.mcp_servers_resolved` / `internal.mcp_hub_call` 已随切片 5 退役删除。
   // 旧 MCP hub 的 `capability_policy_denied`（无点号裸名）也已随切片 5 退役删除。

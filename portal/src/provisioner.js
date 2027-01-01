@@ -24,7 +24,7 @@ import { provisionFdePreviewPorts } from './portalloc.js';
 import { allocSeq } from './seq.js';
 import { broadcastRevoke, drainQueueAfterRun, runEndPartialKeys, retirePartialBuffer } from './internal.js';
 // issue #676：bind mount 表（含宿主子目录 / 容器目标）的单一真值——不再在本文件拄一遍。
-import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE, HOST_CA_DEST } from '../shared/jail-mounts.js';
+import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE, HOST_CA_DEST, PROJECTS_RO_DEST } from '../shared/jail-mounts.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
 import { revokeFdeLlmConfigTx, syncFdeLlmBindingOnOnboard } from './llm.js';
 import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential, assertNotLastActiveAdminOnDeactivate } from './git-credential.js';
@@ -176,6 +176,21 @@ export function containerHasPlatformGitBind(inspectData) {
   if (binds.some((b) => typeof b === 'string' && b.includes(':/run/erix/git'))) return true;
   const mounts = inspectData?.Mounts ?? [];
   return mounts.some((m) => m?.Destination === '/run/erix/git');
+}
+
+/**
+ * PR #1387 评审 S6：判断 inspect 返回的容器是否已带主管只读副本的稳定 ro bind
+ *（`<fde>/projects_ro` → `/run/erix/projects_ro`，#1244 切片 6）。判据形状照 `containerHasPlatformGitBind`：
+ * Binds 字符串与 Mounts 两种 inspect 形态都认；dest 从单一真值 `PROJECTS_RO_DEST` 取，不再手抄字面。
+ * ⚠ 这条挂载只在新建/recreate 时下发（复用分支不比较 mounts、不改容器）——存量容器缺它时，
+ * 主管只读 run 会在容器内因 cwd 不存在而响亮失败；一次性销毁重建的步骤见 `jail-mounts.js` 的
+ * `PROJECTS_RO_DEST` 注记。这里只把「缺挂载」从静默变成每轮 reconcile 一条 warn。
+ */
+export function containerHasProjectsRoBind(inspectData) {
+  const binds = inspectData?.HostConfig?.Binds ?? [];
+  if (binds.some((b) => typeof b === 'string' && b.includes(`:${PROJECTS_RO_DEST}`))) return true;
+  const mounts = inspectData?.Mounts ?? [];
+  return mounts.some((m) => m?.Destination === PROJECTS_RO_DEST);
 }
 
 /**
@@ -467,6 +482,12 @@ export function ensureUserSpaceMountDirs({ userSpaceRoot, fdeName, uid, gid, log
   // /run/erix/skills）。属主同 git：跟 portal 进程（root），不给 FDE uid——容器内 worker(1002) 只需穿越+读
   // （ro bind 不改权限，只拦写），宿主侧也不该让 FDE 可写（用户不能再自己放技能，#946 裁决）。
   ensureDirSafe(root, path.join(fdeRoot, 'platform', 'skills'), { mode: 0o755, uid: null, gid: null, log });
+  // #1244 切片 6：主管只读副本的宿主目录（ro bind 进容器 /run/erix/projects_ro）。属主同 git/skills：
+  // 跟 portal 进程（root），不给 FDE uid —— 宿主侧只有平台（projects-ro.js）写，容器内经 :ro bind
+  // 穿越+读（0755）。⚠ 迁移面：这条挂载只在**新建/recreate** 时下发（ensureFdeContainer 的复用分支
+  // 不比较 mounts），存量 FDE 上线本条后需一次性销毁重建才能看到挂载（判据/步骤见
+  // `shared/jail-mounts.js` 的 PROJECTS_RO_DEST 注记）；重建之外的授权/内容变化全部是宿主侧文件操作。
+  ensureDirSafe(root, path.join(fdeRoot, 'projects_ro'), { mode: 0o755, uid: null, gid: null, log });
   return fdeRoot;
 }
 
@@ -736,6 +757,11 @@ export async function ensureFdeContainer(docker, opts, {
     }
     // issue #404：adopt 路径必须把容器**实际**在跑的镜像引用带出去，供调用方把账写对
     //（写"期望值"是另一种说谎：容器可能是上一个版本遗留的）。
+    // PR #1387 评审 S6：存量容器（早于 #1244 切片 6 建立）缺 projects_ro ro bind 时不再静默——
+    // 每轮 adopt 一条 warn，把「主管只读 run 会在容器内响亮失败」提前落到日志面。
+    if (!containerHasProjectsRoBind(existing.data)) {
+      log.warn?.(`[provisioner] ${containerName} 缺 ${PROJECTS_RO_DEST} ro bind（存量容器未重建）：主管只读 run 会在容器内因 cwd 不存在而响亮失败，一次性销毁重建步骤见 shared/jail-mounts.js 的 PROJECTS_RO_DEST 注记`);
+    }
     return {
       created: false,
       started,

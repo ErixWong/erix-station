@@ -13,6 +13,9 @@ const NAMESPACE_ENUM = new Set([
   'admin', 'auth', 'user', 'llm', 'run', 'container', 'network', 'internal', 'approval', 'fde',
   // issue #1356 评审 cp-2612310958-m6d9g5 #6：`/api/agent/*` 写侧三个动作的命名空间。
   'agent_api',
+  // PR #1387 评审必修2：`projects_ro.revoke`（#1244 切片 6 主管只读副本撤销）——namespace 必须等于
+  // action 点号前缀（上面的机械一致性判据），动作登记即新增一个合法命名空间。
+  'projects_ro',
 ]);
 const SEVERITY_ENUM = new Set(['high', 'normal']);
 const READ_AUDIT_ENUM = new Set(['required', 'not_required']);

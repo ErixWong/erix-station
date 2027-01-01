@@ -2538,6 +2538,11 @@ export const zhCN = {
         mcp_logs_cleared: '清理 MCP 调用历史',
       },
       mcp_policy_denied: 'MCP 策略拒绝调用',
+      // PR #1387 评审必修2：#1244 切片 6 主管只读副本（projects_ro）的动作名，与
+      // portal/shared/audit-actions.js 的 labelKey 逐条对应（两语言键集对齐，见 localeParity）。
+      projects_ro: {
+        revoke: '撤销下级只读访问',
+      },
       auth: {
         login_failed: '登录失败',
       },

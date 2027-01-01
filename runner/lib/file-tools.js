@@ -41,6 +41,34 @@ import { classifyFileToolResult } from 'erix-agent/tools';
 import { createFileTools as createUpstreamFileTools } from './vendor/erix-file-tools-0.34.0.js';
 import { throwIfAborted } from './abort.js';
 
+/**
+ * issue #1244 切片 6：主管只读副本的容器内挂载根（= portal `shared/jail-mounts.js` 的
+ * `PROJECTS_RO_DEST`，两份手抄由 `portal/test/projects-ro.test.js` 的字面相等闸钉住）。
+ * 固定绝对路径（不含运行期事实），fail-closed：拿不到就是这根，写边界永远拒。
+ */
+export const PROJECTS_RO_ROOT = '/run/erix/projects_ro';
+
+/** 只读允许根清单（jail 的 `readOnlyRoots` 入参）：平台侧固定白名单，不经模型传参。 */
+export function projectsRoReadOnlyRoots({ root = PROJECTS_RO_ROOT } = {}) {
+  // PR #1387 评审 N3：空根/非串**回退到固定根**而不是返回 []——空清单会让 jail 的只读写闸整个消失
+  //（fail-open），与上方「拿不到就是这根，写边界永远拒」的 fail-closed 注记矛盾。
+  const value = typeof root === 'string' && root.trim() !== '' ? root : PROJECTS_RO_ROOT;
+  return Object.freeze([value]);
+}
+
+/**
+ * 解析主管只读 run 的 cwd（与 portal `sessions.js#validateRunCwd` 只读支同口径）：
+ * 逐字命中 `<root>/<seg>/<seg>` 两段安全段 ⇒ 返回规范化绝对路径；否则 null（调用方拒/回退）。
+ */
+export function parseProjectsRoRunCwd(value) {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  const m = new RegExp(`^${PROJECTS_RO_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/([^/]+)/([^/]+)$`).exec(value);
+  if (!m) return null;
+  const safe = (seg) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(seg) && !/[\x00-\x1f\x7f]/.test(seg);
+  if (!safe(m[1]) || !safe(m[2])) return null;
+  return `${PROJECTS_RO_ROOT}/${m[1]}/${m[2]}`;
+}
+
 function isWithin(root, target) {
   const relative = path.relative(root, target);
   return relative === ''
@@ -206,12 +234,12 @@ function resolveReadExceptionRoots(readExceptions, rootPath, warn) {
  *   * `maskedPaths` 在例外之内**继续生效**（遮蔽是收窄读，与例外正交）；因此遮蔽条目允许落在
  *     例外子树里（此前会被当成越界而在装配期抛 `JailError`）。
  *
- * @param {{root:string, writable?:string[], maskedPaths?:string[], readExceptions?:string[], warn?:(message:string)=>void}} options
- * @returns {{root:string, readExceptions:readonly string[], droppedReadExceptions:readonly object[], resolve:(p:string)=>string, resolveForWrite:(p:string)=>string, assertReadable:(p:string)=>string}}
+ * @param {{root:string, writable?:string[], maskedPaths?:string[], readExceptions?:string[], readOnlyRoots?:string[], warn?:(message:string)=>void}} options
+ * @returns {{root:string, readExceptions:readonly string[], readOnlyRoots:readonly string[], droppedReadExceptions:readonly object[], resolve:(p:string)=>string, resolveForWrite:(p:string)=>string, assertReadable:(p:string)=>string}}
  *   root 为已 realpath 的绝对根路径，供调用方做「解析结果 == 根」判定；readExceptions 为**通过归属检查**的
  *   例外清单（realpath 后，只读事实，供日志/测试复核）；droppedReadExceptions 为被归属检查丢弃的条目。
  */
-export function createJail({ root, writable = [], maskedPaths = [], readExceptions = [], warn = defaultJailWarn }) {
+export function createJail({ root, writable = [], maskedPaths = [], readExceptions = [], readOnlyRoots = [], warn = defaultJailWarn }) {
   const rootPath = fs.realpathSync(path.resolve(root));
 
   // 严格解析：只认根之内（写侧与历史 `resolve` 语义的唯一实现，#259 一个字节都没动它）。
@@ -229,8 +257,15 @@ export function createJail({ root, writable = [], maskedPaths = [], readExceptio
   // 但 realpath 之后必须仍在声明它的目录之内——归属检查与丢弃见 `resolveReadExceptionRoots`。
   const [exceptionRoots, droppedReadExceptions] = resolveReadExceptionRoots(readExceptions, rootPath, warn);
 
+  // issue #1244 切片 6：**只读允许根**（`readOnlyRoots`）——读侧并入可读面（与 #259 例外同机制、同归属
+  // 检查，被丢弃条同 fail-closed），写侧则比例外更强：**无论 jail root / writable 怎么配**（包括 cwd 就
+  // 落在该根之下，即主管只读 run 的情形），落在此类根内的写一律 `path_read_only`。这是 §5.2「只读在
+  // 文件系统挂载级」之外的第二道工具级闸（挂载坏了也不升格为可写）。
+  const [readOnlyAllowedRoots, droppedReadOnlyRoots] = resolveReadExceptionRoots(readOnlyRoots, rootPath, warn);
+
   const withinReadableRoots = (target) => isWithin(rootPath, target)
-    || exceptionRoots.some((exceptionRoot) => isWithin(exceptionRoot, target));
+    || exceptionRoots.some((exceptionRoot) => isWithin(exceptionRoot, target))
+    || readOnlyAllowedRoots.some((roRoot) => isWithin(roRoot, target));
 
   // 读侧解析：根之内 ∪ 例外之内。越界错误码/文案与严格解析逐字相同（工具面拿到的是同一句
   // 「错误：读取被宿主边界拒绝」，模型看不出「越界」与「不在例外清单」的差别）。
@@ -270,6 +305,10 @@ export function createJail({ root, writable = [], maskedPaths = [], readExceptio
     //   * 其余根外 → `path_escapes_root`（逐字同 0.3.5）
     // **写判定本身一点没放宽**：三条都是拒，例外只是把其中一条说得准一点。
     const resolvedPath = realpathWithMissing(path.resolve(rootPath, value));
+    // #1244 只读允许根先判（在越界/可写判定之前）：无论它相对 root 在哪，写都拒。
+    if (readOnlyAllowedRoots.some((roRoot) => isWithin(roRoot, resolvedPath))) {
+      throw new JailError('path_read_only', `Path is under a read-only allowed root (never writable): ${value}`);
+    }
     if (!isWithin(rootPath, resolvedPath)) {
       if (exceptionRoots.some((exceptionRoot) => isWithin(exceptionRoot, resolvedPath))) {
         throw new JailError('path_read_only', `Path is a read-only exception (readable, never writable): ${value}`);
@@ -300,6 +339,8 @@ export function createJail({ root, writable = [], maskedPaths = [], readExceptio
   return {
     root: rootPath,
     readExceptions: Object.freeze([...exceptionRoots]),
+    readOnlyRoots: Object.freeze([...readOnlyAllowedRoots]),
+    droppedReadOnlyRoots,
     droppedReadExceptions,
     resolve,
     resolveForWrite,

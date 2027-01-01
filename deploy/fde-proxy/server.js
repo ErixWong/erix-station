@@ -24,7 +24,7 @@ import { pathToFileURL } from 'node:url';
 // #1197 里程碑 2B：FDE 目录名与 jail 子目录集合的**单一真值**都来自 portal/shared。
 // 不在 proxy 里再写一份 `'fde-'` 字面量 / 再写一份段名校验（见 deploy/fde-proxy/Dockerfile 已 COPY portal/shared）。
 import { userSpaceDir, CONTAINER_NAME_PREFIX } from '../../portal/shared/user-space-dir.js';
-import { JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE, HOST_CA_DEST } from '../../portal/shared/jail-mounts.js';
+import { JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES, HOST_CA_SOURCE, HOST_CA_DEST } from '../../portal/shared/jail-mounts.js';
 
 const NAME_SEG = '[^/]+';
 
@@ -80,16 +80,21 @@ const PLATFORM_SKILLS_DEST = '/run/erix/skills';
 // #1253：第三条平台固定 ro 挂载——宿主 CA 库（`/etc/ssl/certs`）→ 容器 `/run/station/ca`（只读）。
 // 它作为 `globalSource` 条目进了下面的 PLATFORM_RO_MOUNTS（单一真值）：宿主源是**全局绝对路径**
 // （不在用户空间下），不参与 `<fde>/platform/...` 拼接；dest / mode / 源三条均**全等**判定。
-// 平台固定 ro 挂载点白名单：dest → { hostSuffix, label, matchSrc }。新增一条平台 ro 挂载 = 这里加一行。
-// issue #960：**导出**是为了让「proxy 白名单 vs portal 的 `jail-mounts.js`」有一道
-// 集合相等的闸（两份手抄常量，改一处不改另一处就红）。别把它变回私有——那样闸只能
-// 靠正则去抠源码，正是这个 bug 的来源。
-export const PLATFORM_RO_MOUNTS = Object.freeze({
-  [PLATFORM_GIT_DEST]: { hostSuffix: 'platform/git', label: 'git', suffix: `platform${path.sep}git` },
-  [PLATFORM_SKILLS_DEST]: { hostSuffix: 'platform/skills', label: 'skills', suffix: `platform${path.sep}skills` },
-  // #1253：宿主 CA 库——**全局宿主源**（带 `globalSource`，不走 `<fde>/platform/...` 拼接），源固定 /etc/ssl/certs。
-  [HOST_CA_DEST]: { globalSource: true, hostAbsolute: HOST_CA_SOURCE, label: 'ca' },
-});
+// 平台固定 ro 挂载点白名单：dest → { hostSuffix, label, suffix } ｜ { globalSource, hostAbsolute, label }。
+// issue #1244 切片 6 起：这张表**直接从 `jail-mounts.js` 派生**（只读 + 固定容器目标那些条目），
+// 不再是第二份手抄常量 —— #960 那类「代码里加了、proxy 里忘了加 ⇒ 真开户 create_policy_denied」
+// 的病根从结构上消除（provisioner 挂得出的 ro 固定挂载，proxy 白名单必然同步放行）。
+// 条目形状照旧：`hostSuffix` = 相对 `<fde>/` 的宿主源后缀；`globalSource` = 全局绝对源（CA 库，
+// 不走 `<fde>/` 拼接、dest/mode/源三条全等判定）；`label` = 拒因文案里的挂载名；`suffix` = 非 create
+// 路径的反查源后缀（path.sep 形态）。issue #960：**保留导出**，`portal/test/jail-mounts-parity.test.js`
+// 的集合相等闸继续跑（派生后它是结构性恒绿的回归哨兵；反向格钉条目真在两处语义面都在）。
+export const PLATFORM_RO_MOUNTS = Object.freeze(Object.fromEntries(
+  JAIL_MOUNTS
+    .filter((m) => m.readOnly === true && typeof m.containerFixed === 'string')
+    .map((m) => [m.containerFixed, m.hostAbsolute != null
+      ? { globalSource: true, hostAbsolute: m.hostAbsolute, label: m.key }
+      : { hostSuffix: m.hostSuffix, label: m.key, suffix: m.hostSuffix.split('/').join(path.sep) }]),
+));
 const NETWORK_NAME_RE = /^fde-[a-z0-9-]+$/;
 const CONTAINER_NAME_RE = /^\/fde-[a-z0-9-]+$/;
 const FDE_NAME_RE = /^[a-z0-9-]+$/;
