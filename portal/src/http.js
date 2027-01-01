@@ -1315,6 +1315,15 @@ function decodeApplicationId(raw) {
   }
 }
 
+/** #1244 切片 7 / PR #1388 评审 N1：发布 id 路径段解码（同 decodeApplicationId 的形状：畸形 `%` ⇒ 400 不是裸 500）。 */
+function decodeReleaseId(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, 'validation_failed', '发布 ID 非法', { en: 'invalid release id', details: { field: 'release_id' } });
+  }
+}
+
 /**
  * 标准 UUID 的字符形状（小写、带连字符）。用于**请求体里的** id 数组（路径参数另有各自的解码路径）：
  * 必须先判形状再交给 `= ANY($1::uuid[])`——畸形串会让 PG 直接 22P02（500），而这是客户端输入。
@@ -1848,20 +1857,26 @@ async function routeApi(req, res, ctx, url) {
   // 本文件零 SQL：匹配 + requireSession + 转发；权限/状态机全在 application-releases.js。
   const appReleasesMatch = pathname.match(/^\/api\/applications\/([^/]+)\/releases$/);
   if (appReleasesMatch) {
-    const applicationId = decodeURIComponent(appReleasesMatch[1]);
+    const applicationId = decodeApplicationId(appReleasesMatch[1]); // N1：畸形 `%` ⇒ 400，不落裸 500
     // audit: 委托 — handleApplicationReleases（同文件下方）→ 模块 requestRelease 同事务记
     // user.release_requested / user.release_precondition_failed。
     if (req.method === 'POST') return handleApplicationReleases(req, res, ctx, applicationId); // audit: delegated — handleApplicationReleases（同文件下方，体内调 requestRelease/runPlatformPrecheck，两者各自同事务审计）
     if (req.method === 'GET') return handleListApplicationReleases(req, res, ctx, applicationId);
   }
+  // §4.3「最近批准发布」（PR #1388 评审第 7 条）：approved 行对**任何登录用户**开放（应用名/release_no/
+  // 批准时间/commit 是批准后的平台事实）；pending/rejected 仍走 owner/主管/admin 可见性。
+  // **必须排在 `/api/releases/:id` 之前**，否则 `approved` 会被当成发布 id。
+  if (pathname === '/api/releases/approved' && req.method === 'GET') {
+    return handleListApprovedReleases(req, res, ctx, url);
+  }
   const releaseMatch = pathname.match(/^\/api\/releases\/([^/]+)$/);
   if (releaseMatch) {
-    const releaseId = decodeURIComponent(releaseMatch[1]);
+    const releaseId = decodeReleaseId(releaseMatch[1]);
     if (req.method === 'GET') return handleGetRelease(req, res, ctx, releaseId);
   }
   const releaseActionMatch = pathname.match(/^\/api\/releases\/([^/]+)\/(precheck|decide)$/);
   if (releaseActionMatch) {
-    const releaseId = decodeURIComponent(releaseActionMatch[1]);
+    const releaseId = decodeReleaseId(releaseActionMatch[1]);
     // audit: 委托 — handleReleaseAction（同文件下方）→ 模块 runPlatformPrecheck/decideRelease 各自同事务审计。
     if (req.method === 'POST') return handleReleaseAction(req, res, ctx, releaseId, releaseActionMatch[2]); // audit: delegated — handleReleaseAction（同文件下方，体内调 runPlatformPrecheck/decideRelease，两者各自同事务审计）
   }
@@ -7864,7 +7879,8 @@ async function handleGetRelease(req, res, ctx, releaseId) {
 }
 
 /**
- * POST /api/releases/:id/precheck ⇒ 重跑平台侧预检（owner/admin，审计）；
+ * POST /api/releases/:id/precheck ⇒ 重跑平台侧预检（owner 仅限 pending_precheck/precheck_failed；
+ * admin 额外可在 pending_approval 复检，§9.2；审计）；
  * POST /api/releases/:id/decide ⇒ 审批裁决（body `{decision:'approved'|'rejected', note?}`；
  * 仅 admin、禁自批、仅 pending_approval 可批——全在模块里判）。
  */
@@ -7891,6 +7907,18 @@ async function handleReleaseApprovals(req, res, ctx, url) {
   const session = await requireSession(req, ctx);
   const status = url.searchParams.get('status') || 'pending_approval';
   const out = await releaseServiceFor(ctx).listPendingApprovals({ actorId: session.user.id, status });
+  return sendJson(res, 200, out);
+}
+
+/**
+ * GET /api/releases/approved?application_id=&limit= ⇒ 最近批准发布（§4.3：任何登录用户；
+ * 模块只读 status='approved' 行，零新审计：只读无状态变更，同其它业务 GET）。
+ */
+async function handleListApprovedReleases(req, res, ctx, url) {
+  const session = await requireSession(req, ctx);
+  const applicationId = url.searchParams.get('application_id') || null;
+  const limit = url.searchParams.get('limit');
+  const out = await releaseServiceFor(ctx).listApprovedReleases({ actorId: session.user.id, applicationId, limit });
   return sendJson(res, 200, out);
 }
 

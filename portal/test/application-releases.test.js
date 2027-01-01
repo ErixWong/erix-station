@@ -14,15 +14,23 @@
 //   ④ commit 钉死 fail-closed（不可达 / 非 40-hex / 绑定缺失 ⇒ 502/409，零残留）；
 //   ⑤ 文档门禁失败 ⇒ precheck_failed + note + 开 issue；远端头漂移/重跑不可达同样留原因；
 //   ⑥ release_no 批准时 COALESCE(MAX,0)+1 原子递增；被拒不耗号；23505 冲突重试成功；
-//   ⑦ 在飞唯一预检 409 + 部分唯一索引 23505 兜底翻明确错误码；
+//   ⑦ 在飞唯一预检 409 + 部分唯一索引 23505 兜底翻明确错误码（**按约束名**，非在飞约束不翻）；
 //   ⑧ 审计动作与顺序（requested → precheck_ran；approved/rejected；precondition_failed）；
-//   ⑨ createGitHostReader 两种 mode（minted admin_key / per_fde_pat 属主凭据文件）+ 全部 fail-closed 分支。
+//   ⑨ createGitHostReader 两种 mode（minted admin_key / per_fde_pat 属主凭据文件）+ 全部 fail-closed 分支；
+//      per_fde_pat 路径复用 git-credential#getPlatformCredentialPath（PR #1388 N3）；Gitea 实形 commit.id（BLOCKER-2）；
+//   ⑩ PR #1388 评审回归：重跑集 REPRO-1/REPRO-2（precheck_failed 可重跑；owner 不能打回 pending_approval，
+//      admin 可复检）；TOCTOU REPRO-3/3b（锁后重读 + 状态守卫，绝不覆盖已批准行）；issue 语义（system 开单/
+//      同检查项不堆 open/通过即关）；已批准发布公开读口（§4.3）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   createApplicationReleases, createGitHostReader,
-  evaluatePreconditions, checkDocsGate, RELEASE_DEFAULT_BRANCH,
+  evaluatePreconditions, checkDocsGate, RELEASE_DEFAULT_BRANCH, RELEASE_PRECHECK_RERUN,
 } from '../src/application-releases.js';
+import { getPlatformCredentialPath } from '../src/git-credential.js';
 
 const OWNER = 'u-owner';
 const ADMIN = 'u-admin';
@@ -32,7 +40,7 @@ const APP_ID = 'app_aaaaaaaaaaaaaaaa';
 const HEAD = 'a'.repeat(39) + '1';
 const HEAD2 = 'b'.repeat(39) + '2';
 
-function sqlErr(code, msg) { const e = new Error(msg); e.code = code; return e; }
+function sqlErr(code, constraint) { const e = new Error(constraint); e.code = code; e.constraint = constraint; return e; }
 
 function cleanFacts(overrides = {}) {
   return {
@@ -62,8 +70,12 @@ function makeStore(over = {}) {
       repo_host: 'git.example', repo_org: 'acme', repo_name: 'widget', repo_branch: 'main',
     }],
     releases: [], docs: [], issues: [], audit: [],
-    hideInflight: false,  // 模拟「预检看不见、INSERT 撞 23505」的并发窗口
-    failNoOnce: false,    // 模拟 approved UPDATE 第一次撞 (app, release_no) 23505
+    hideInflight: false,   // 模拟「预检看不见、INSERT 撞 23505」的并发窗口
+    failNoOnce: false,     // 模拟 approved UPDATE 第一次撞 (app, release_no) 23505
+    failNoConstraint: null, // 发号 UPDATE 撞的约束名（缺省 app_no_uq；注入异名验证「不重试不翻码」）
+    failOtherUq: false,    // INSERT release 撞异约束 23505（验证不按「任意 23505」翻在飞码）
+    raceApprovedOnReread: false, // 预检锁后重读时：并发批准已落账（REPRO-3）
+    raceApprovedOnUpdate: false, // 预检锁后重读之后、UPDATE 之前：并发批准抢先（REPRO-3b，验状态守卫 0 行）
     failAudit: false,
     ...over,
   };
@@ -94,6 +106,7 @@ function makeFakePool(store) {
     })],
     [(s) => s.startsWith('INSERT INTO application_releases'), (s, p) => {
       const [id, application_id, source_branch, commit_sha, notes, requested_by, created_at] = p;
+      if (store.failOtherUq) throw sqlErr('23505', 'application_docs_app_type_uq'); // 异约束 23505：不得被翻成在飞码
       if (!/^[0-9a-f]{40}$/.test(commit_sha)) throw sqlErr('23514', 'commit_sha CHECK');
       if (store.releases.some((r) => r.application_id === application_id && ['pending_precheck', 'pending_approval'].includes(r.status))) {
         throw sqlErr('23505', 'application_releases_inflight_uq');
@@ -114,10 +127,22 @@ function makeFakePool(store) {
       const owner = store.users.find((u) => u.id === a?.owner_user_id);
       return { rows: [{ ...releaseView(r), owner_user_id: a?.owner_user_id ?? null, owner_supervisor_id: owner?.supervisor_id ?? null }] };
     }],
-    // 预检的 JOIN（特征：select 列里带 a.repo_host）
-    [(s) => s.includes('FROM application_releases r JOIN applications a ON a.id = r.application_id') && s.includes('a.repo_host'), (s, p) => {
+    // 预检探针（只为拿锁键；特征：SELECT id, application_id 两列，无 JOIN、无 FOR UPDATE）
+    [(s) => s.startsWith('SELECT id, application_id FROM application_releases WHERE id = $1'), (s, p) => {
+      const r = store.releases.find((x) => x.id === p[0]);
+      return { rows: r ? [{ id: r.id, application_id: r.application_id }] : [] };
+    }],
+    // 预检的锁后重读（特征：FOR UPDATE OF r）。raceApprovedOnReread：模拟「并发批准已在探针与重读之间
+    // 落账」（REPRO-3）；同步改快照 ⇒ ROLLBACK 也不会抹掉那条**外部已提交**的事实（真语义）。
+    [(s) => s.includes('FOR UPDATE OF r'), (s, p) => {
       const r = store.releases.find((x) => x.id === p[0]);
       if (!r) return { rows: [] };
+      if (store.raceApprovedOnReread) {
+        store.raceApprovedOnReread = false;
+        Object.assign(r, { status: 'approved', release_no: 1, decided_by: ADMIN, decided_at: new Date('2026-01-02T00:00:00Z') });
+        const snap = store.__snap?.releases?.find((x) => x.id === r.id);
+        if (snap) Object.assign(snap, { status: 'approved', release_no: 1, decided_by: ADMIN });
+      }
       const a = store.apps.find((x) => x.id === r.application_id);
       return { rows: [{ ...releaseView(r), owner_user_id: a?.owner_user_id ?? null, repo_host: a?.repo_host ?? null, repo_org: a?.repo_org ?? null, repo_name: a?.repo_name ?? null }] };
     }],
@@ -147,18 +172,24 @@ function makeFakePool(store) {
     }],
     [(s) => s.includes("SET status = 'precheck_failed'"), (s, p) => {
       const r = store.releases.find((x) => x.id === p[0]);
+      if (r.status !== p[2]) return { rows: [] }; // `AND status = $3` 状态守卫：行已被并发裁决挪走 ⇒ 0 行（影响行数 0 ⇒ 上层 409）
       r.status = 'precheck_failed'; r.precheck_note = p[1]; r.precheck_attempts += 1;
       return { rows: [releaseView(r)] };
     }],
     [(s) => s.includes("SET status = 'pending_approval'"), (s, p) => {
       const r = store.releases.find((x) => x.id === p[0]);
+      if (store.raceApprovedOnUpdate) { // REPRO-3b：重读之后、UPDATE 之前被并发批准 ⇒ 守卫落空
+        store.raceApprovedOnUpdate = false;
+        Object.assign(r, { status: 'approved', release_no: 1, decided_by: ADMIN });
+      }
+      if (r.status !== p[1]) return { rows: [] }; // `AND status = $2` 状态守卫
       r.status = 'pending_approval'; r.precheck_note = null; r.precheck_attempts += 1;
       return { rows: [releaseView(r)] };
     }],
     [(s) => s.includes("SET status = 'approved'"), (s, p) => {
       const r = store.releases.find((x) => x.id === p[0]);
       const nextNo = Number(p[1]);
-      if (store.failNoOnce) { store.failNoOnce = false; throw sqlErr('23505', 'application_releases_app_no_uq'); }
+      if (store.failNoOnce) { store.failNoOnce = false; throw sqlErr('23505', store.failNoConstraint ?? 'application_releases_app_no_uq'); }
       if (store.releases.some((x) => x.id !== r.id && x.application_id === r.application_id && x.release_no === nextNo)) {
         throw sqlErr('23505', 'application_releases_app_no_uq');
       }
@@ -170,9 +201,22 @@ function makeFakePool(store) {
       r.status = 'rejected'; r.decided_by = p[1]; r.decided_at = p[2]; r.decision_note = p[3];
       return { rows: [releaseView(r)] };
     }],
+    // issue 关闭（预检通过后关全部 / 同 line_key 去重先关旧；5 参 = 带去重过滤）
+    [(s) => s.startsWith('UPDATE application_issues'), (s, p) => {
+      const [applicationId, closedBy, closedAt, closedNote] = p;
+      const lineKey = p.length > 4 ? p[4] : null;
+      for (const i of store.issues) {
+        if (i.application_id === applicationId && i.source === 'precheck' && i.status === 'open'
+            && (lineKey === null || i.line_key === lineKey)) {
+          i.status = 'closed'; i.closed_by = closedBy ?? null; i.closed_at = closedAt; i.closed_note = closedNote;
+        }
+      }
+      return { rows: [] };
+    }],
     [(s) => s.startsWith('INSERT INTO application_issues'), (s, p) => {
-      const [id, application_id, title, body_md, line_key, created_by, created_at] = p;
-      store.issues.push({ id, application_id, source: 'precheck', title, body_md, status: 'open', severity: 'blocking', line_key, created_by, created_by_kind: 'agent', created_at });
+      const [id, application_id, title, body_md, line_key, created_at] = p;
+      // 机械预检是平台侧 ⇒ created_by NULL + kind system（PR #1388 评审第 4 条）
+      store.issues.push({ id, application_id, source: 'precheck', title, body_md, status: 'open', severity: 'blocking', line_key, created_by: null, created_by_kind: 'system', created_at });
       return { rows: [] };
     }],
     [(s) => s.startsWith('INSERT INTO audit_log'), (s, p) => {
@@ -183,6 +227,20 @@ function makeFakePool(store) {
     [(s) => s.includes('FROM application_releases') && s.includes('WHERE application_id = $1 ORDER BY created_at DESC'), (s, p) => ({
       rows: store.releases.filter((r) => r.application_id === p[0]).map(releaseView),
     })],
+    // 已批准发布公开读口（§4.3：status 字面量 + LIMIT；排在通用 `WHERE r.status = $1` 前）
+    [(s) => s.includes("WHERE r.status = 'approved'"), (s, p) => {
+      const [applicationId, limit] = p;
+      const rows = store.releases
+        .filter((r) => r.status === 'approved' && (applicationId == null || r.application_id === applicationId))
+        .slice()
+        .sort((x, y) => Number(y.decided_at ?? 0) - Number(x.decided_at ?? 0))
+        .slice(0, Number(limit))
+        .map((r) => {
+          const a = store.apps.find((x) => x.id === r.application_id);
+          return { ...releaseView(r), display_name: a?.display_name ?? null };
+        });
+      return { rows };
+    }],
     [(s) => s.includes('WHERE r.status = $1'), (s, p) => ({
       rows: store.releases.filter((r) => r.status === p[0]).map((r) => {
         const a = store.apps.find((x) => x.id === r.application_id);
@@ -381,6 +439,7 @@ test('预置条件失败：拒绝 409 + application_issues(source=precheck, bloc
     assert.equal(s.store.issues.length, 1, reason);
     const issue = s.store.issues[0];
     assert.equal(issue.source, 'precheck'); assert.equal(issue.status, 'open');
+    assert.equal(issue.created_by_kind, 'system'); assert.equal(issue.created_by, null); // 机械预检不是 agent（PR #1388 评审第 4 条）
     assert.equal(issue.severity, 'blocking'); assert.equal(issue.line_key, `precheck:${reason}`);
     assert.match(issue.id, /^ais_[23456789abcdefghjkmnpqrstuvwxyz]{16}$/);
     assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_precondition_failed']);
@@ -540,11 +599,18 @@ test('release_no：批准时 COALESCE(MAX,0)+1 单调递增；被拒不耗号；
 // createGitHostReader（两种 mode + fail-closed 面）
 // ---------------------------------------------------------------------------
 
+// per_fde_pat 的凭据路径现在走 git-credential#getPlatformCredentialPath 的**真路**（内含 realpath
+// 逃逸检查）⇒ harness 必须给真目录：在 tmp 里造出 <root>/alice/platform/git/ 树；读注入仍在
+// readFileImpl 层面（只验路径与内容），路径字面值由 getPlatformCredentialPath 亲算钉死（N3）。
+const CRED_ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rel-cred-')));
+fs.mkdirSync(path.join(CRED_ROOT, 'alice', 'platform', 'git'), { recursive: true });
+const CRED_PATH = path.join(CRED_ROOT, 'alice', 'platform', 'git', 'credentials');
+
 function readerHarness({ hostRow, credentialFile = '', fetchImpl }) {
   const pool = { async query() { return { rows: [hostRow] }; } };
   return createGitHostReader({
-    pool, config: { userSpaceRoot: '/userspace' }, fetchImpl,
-    readFileImpl: (p) => { if (p !== '/userspace/alice/platform/git/credentials') throw new Error('unexpected path'); if (credentialFile === null) throw new Error('ENOENT'); return credentialFile; },
+    pool, config: { userSpaceRoot: CRED_ROOT }, fetchImpl,
+    readFileImpl: (p) => { if (p !== CRED_PATH) throw new Error(`unexpected path: ${p}`); if (credentialFile === null) throw new Error('ENOENT'); return credentialFile; },
     log: { log() {}, warn() {} },
   });
 }
@@ -613,6 +679,172 @@ test('createGitHostReader：全链 fail-closed（host 未注册 / PAT 缺失 / m
 
   // 上游错误文本不外泄（可能带凭据）
   assert.ok(!String(err.message).includes('socket hang up'));
+});
+
+// ---------------------------------------------------------------------------
+// PR #1388 评审回归：重跑状态集（REPRO-1/REPRO-2）
+// ---------------------------------------------------------------------------
+
+test('REPRO-1：precheck_failed 不是 409 死路——owner 修好后重跑得通（重跑集 = pending_precheck/precheck_failed）', async () => {
+  assert.deepEqual(RELEASE_PRECHECK_RERUN, ['pending_precheck', 'precheck_failed']);
+  const s = svc();
+  s.store.docs = makeDocs('f'.repeat(40)); // 陈旧文档 ⇒ 内联预检失败
+  const { release } = await toPendingApproval(s);
+  assert.equal(release.status, 'precheck_failed');
+  s.store.docs = makeDocs(HEAD); // owner 更新文档后重跑（旧代码这里永远 409）
+  const out = await s.service.runPlatformPrecheck({ releaseId: release.id, actorId: OWNER });
+  assert.equal(out.outcome, 'passed');
+  assert.equal(out.release.status, 'pending_approval');
+  assert.equal(out.release.precheck_attempts, 2);
+  assert.equal(s.store.releases[0].status, 'pending_approval');
+});
+
+test('REPRO-2：owner 重跑不再把 pending_approval 打回（409）；admin 可复检（§9.2 重排队，记审计）', async () => {
+  const s = svc(); s.store.docs = makeDocs(HEAD);
+  const { release } = await toPendingApproval(s);
+  const err = await rejects(s.service.runPlatformPrecheck({ releaseId: release.id, actorId: OWNER }));
+  assert.equal(err.code, 'release_bad_status'); assert.equal(err.httpStatus, 409);
+  assert.equal(s.store.releases[0].status, 'pending_approval'); // 单子原地不动，没被打回
+  const out = await s.service.runPlatformPrecheck({ releaseId: release.id, actorId: ADMIN }); // admin 复检
+  assert.equal(out.outcome, 'passed');
+  assert.equal(out.release.status, 'pending_approval');
+  assert.equal(out.release.precheck_attempts, 2);
+  assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_requested', 'user.release_precheck_ran', 'user.release_precheck_ran']);
+  assert.equal(s.store.audit[2].actor_id, ADMIN);
+});
+
+// ---------------------------------------------------------------------------
+// PR #1388 评审回归：TOCTOU（REPRO-3：拿锁后重读 + UPDATE 状态守卫）
+// ---------------------------------------------------------------------------
+
+test('REPRO-3：预检探针与锁后重读之间被并发批准 ⇒ 重读看到 approved ⇒ 409，批准事实（含 release_no）不被覆盖', async () => {
+  const s = svc(); s.store.docs = makeDocs(HEAD);
+  const { release } = await toPendingApproval(s);
+  s.store.raceApprovedOnReread = true; // admin 复检：探针看到 pending_approval，但重读时并发裁决已落账（release_no=1 已耗）
+  const err = await rejects(s.service.runPlatformPrecheck({ releaseId: release.id, actorId: ADMIN }));
+  assert.equal(err.code, 'release_bad_status'); assert.equal(err.httpStatus, 409);
+  const row = s.store.releases[0];
+  assert.equal(row.status, 'approved'); // 旧代码在这里会把 approved 覆盖回 pending_approval（「在飞但已耗号」脏行）
+  assert.equal(row.release_no, 1);
+  assert.equal(row.precheck_attempts, 1); // 本次预检什么都没写
+});
+
+test('REPRO-3b：重读之后、UPDATE 之前被批准 ⇒ 状态守卫 0 行 ⇒ 409；不留下「pending_approval 且已耗号」脏行', async () => {
+  const s = svc(); s.store.docs = makeDocs(HEAD);
+  const { release } = await toPendingApproval(s);
+  s.store.releases[0].status = 'pending_precheck'; // 手工退回，让 owner 进入重跑腿
+  s.store.raceApprovedOnUpdate = true;
+  const err = await rejects(s.service.runPlatformPrecheck({ releaseId: release.id, actorId: OWNER }));
+  assert.equal(err.code, 'release_bad_status'); assert.equal(err.httpStatus, 409);
+  const row = s.store.releases[0]; // 守卫落空 ⇒ 整笔回滚，绝不出现「在飞但已耗号」的组合
+  assert.ok(!(row.status === 'pending_approval' && row.release_no != null), `脏行：${row.status}/${row.release_no}`);
+  assert.deepEqual(s.store.audit.map((a) => a.action), ['user.release_requested', 'user.release_precheck_ran']); // 本次预检审计随事务回滚
+});
+
+// ---------------------------------------------------------------------------
+// PR #1388 评审回归：issue 语义（system 开单 / 同检查项不堆 open / 通过即关）
+// ---------------------------------------------------------------------------
+
+test('issue 语义：机械预检开 system 单（created_by=NULL）；同 line_key 重复失败不堆 open；预检通过关闭全部 open precheck 单', async () => {
+  const s = svc();
+  s.store.docs = makeDocs('f'.repeat(40));
+  const { release } = await toPendingApproval(s); // 第一次失败：docs 门禁
+  assert.equal(s.store.issues.length, 1);
+  assert.equal(s.store.issues[0].created_by_kind, 'system'); // 机械预检 ≠ agent；人类 actor 不进 created_by
+  assert.equal(s.store.issues[0].created_by, null);
+  await s.service.runPlatformPrecheck({ releaseId: release.id, actorId: OWNER }); // 同样原因再失败
+  const first = s.store.issues[0];
+  assert.equal(first.status, 'closed'); // 同检查项旧单被带 note 关闭，不堆 open
+  assert.match(first.closed_note, /取代/);
+  assert.equal(first.closed_by, OWNER);
+  assert.equal(s.store.issues.filter((i) => i.status === 'open' && i.line_key === 'precheck:docs_gate').length, 1);
+  s.store.docs = makeDocs(HEAD); // 修好后重跑通过 ⇒ open 单全关（带 note）
+  const passed = await s.service.runPlatformPrecheck({ releaseId: release.id, actorId: OWNER });
+  assert.equal(passed.outcome, 'passed');
+  assert.equal(s.store.issues.filter((i) => i.status === 'open').length, 0);
+  const latest = s.store.issues[1];
+  assert.equal(latest.status, 'closed');
+  assert.match(latest.closed_note, /预检已通过/);
+  assert.equal(latest.closed_by, OWNER);
+});
+
+// ---------------------------------------------------------------------------
+// PR #1388 评审回归：23505 按约束名翻码 / 重试
+// ---------------------------------------------------------------------------
+
+test('23505 按约束名：异约束不翻 release_inflight_exists（原样 500），发号重试也只认 app_no_uq', async () => {
+  // ① requestRelease 撞异约束 23505 ⇒ 不伪装成在飞 409
+  const s1 = svc({ store: makeStore({ failOtherUq: true }) }); s1.store.docs = makeDocs(HEAD);
+  const err1 = await rejects(s1.service.requestRelease({ applicationId: APP_ID, actorId: OWNER }));
+  assert.equal(err1.code, '23505');
+  assert.equal(err1.constraint, 'application_docs_app_type_uq');
+  assert.equal(err1.httpStatus, undefined); // 裸库错⇒边界 500，不是业务 409
+  assert.equal(s1.store.releases.length, 0); // 事务已回滚
+
+  // ② decideRelease：异约束 23505 不触发发号重试（不拖成多次往返，也不当「发号冲突」）
+  const s2 = svc(); s2.store.docs = makeDocs(HEAD);
+  const r = (await toPendingApproval(s2)).release;
+  s2.store.failNoOnce = true; s2.store.failNoConstraint = 'application_public_idx';
+  const err2 = await rejects(s2.service.decideRelease({ releaseId: r.id, decision: 'approved', actorId: ADMIN }));
+  assert.equal(err2.code, '23505');
+  assert.equal(err2.constraint, 'application_public_idx');
+  assert.equal(s2.store.releases[0].status, 'pending_approval'); // 裁决回滚，行未动
+});
+
+// ---------------------------------------------------------------------------
+// PR #1388 评审回归：已批准发布公开读口（§4.3）
+// ---------------------------------------------------------------------------
+
+test('listApprovedReleases：任何登录用户可读 approved 行（§4.3）；pending/rejected 不外泄；可选按应用过滤', async () => {
+  const s = svc(); s.store.docs = makeDocs(HEAD);
+  const r1 = (await toPendingApproval(s)).release;
+  const approved = await s.service.decideRelease({ releaseId: r1.id, decision: 'approved', actorId: ADMIN });
+  const r2 = (await s.service.requestRelease({ applicationId: APP_ID, actorId: OWNER })).release; // 同 HEAD 钉死，预检仍过
+  await s.service.decideRelease({ releaseId: r2.id, decision: 'rejected', actorId: ADMIN });
+  const out = await s.service.listApprovedReleases({ actorId: PEER }); // 同事（读侧本来 403 的人）也能读
+  assert.deepEqual(out.items.map((i) => i.id), [approved.id]);
+  assert.equal(out.items[0].display_name, 'Widget');
+  assert.equal(out.items[0].release_no, 1);
+  assert.equal(out.items[0].status, 'approved');
+  assert.deepEqual((await s.service.listApprovedReleases({ actorId: PEER, applicationId: 'app_missing' })).items, []);
+  let err = await rejects(s.service.listApprovedReleases({}));
+  assert.equal(err.code, 'release_invalid_args');
+  err = await rejects(s.service.listApprovedReleases({ actorId: PEER, limit: '0' }));
+  assert.equal(err.code, 'release_invalid_args');
+  err = await rejects(s.service.listApprovedReleases({ actorId: PEER, applicationId: 42 }));
+  assert.equal(err.code, 'release_invalid_args');
+});
+
+// ---------------------------------------------------------------------------
+// PR #1388 评审回归：Gitea 实形（commit.id）与 readOwnerPat 路径复用（N3）
+// ---------------------------------------------------------------------------
+
+test('createGitHostReader：Gitea/Forgejo 实形 PayloadCommit 给的是 commit.id（只读 commit.sha 永远 502 是旧 bug）', async () => {
+  const app = { repo_host: 'git.example', repo_org: 'acme', repo_name: 'widget' };
+  const hostRow = { base_url: 'https://git.example', provider: 'gitea', admin_key: 'AK', mode: 'minted' };
+  // Gitea API 实形：branches 返回 { name, commit: { id, message, ... } }（无 sha 字段）
+  const gitea = readerHarness({ hostRow, fetchImpl: okFetch({ name: 'main', commit: { id: HEAD, message: 'x' } }) });
+  assert.equal(await gitea.readBranchHead({ application: app, branch: 'main', fdeName: 'alice' }), HEAD);
+  // 自造的 commit.sha 形状仍兼容（前向优先读 sha）
+  const legacy = readerHarness({ hostRow, fetchImpl: okFetch({ commit: { sha: HEAD2 } }) });
+  assert.equal(await legacy.readBranchHead({ application: app, branch: 'main', fdeName: 'alice' }), HEAD2);
+  // 两者都没有 ⇒ 仍是形状不合 502（校验门不松）
+  const err = await rejects(readerHarness({ hostRow, fetchImpl: okFetch({ commit: { message: 'x' } }) })
+    .readBranchHead({ application: app, branch: 'main', fdeName: 'alice' }));
+  assert.equal(err.code, 'release_git_response_invalid');
+});
+
+test('readOwnerPat 的路径字面复用 git-credential#getPlatformCredentialPath（N3：不自己拼路径）', async () => {
+  const seenPaths = [];
+  const pool = { async query() { return { rows: [{ base_url: 'https://git.example', provider: 'gitea', admin_key: null, mode: 'per_fde_pat' }] }; } };
+  const reader = createGitHostReader({
+    pool, config: { userSpaceRoot: CRED_ROOT },
+    fetchImpl: okFetch({ commit: { id: HEAD } }),
+    readFileImpl: (p) => { seenPaths.push(p); return 'https://alice:tok@git.example\n'; },
+    log: { log() {}, warn() {} },
+  });
+  assert.equal(await reader.readBranchHead({ application: { repo_host: 'git.example', repo_org: 'o', repo_name: 'n' }, branch: 'main', fdeName: 'alice' }), HEAD);
+  assert.deepEqual(seenPaths, [getPlatformCredentialPath({ userSpaceRoot: CRED_ROOT }, 'alice').target]);
 });
 
 test('工厂入参 fail-fast：缺 pool / 缺 gitHost.readBranchHead 当场抛', () => {

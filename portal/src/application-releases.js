@@ -16,7 +16,13 @@
 //     （唯一索引冲突重试）；被拒不耗号。
 //
 // 每应用至多一条在飞（`pending_precheck`/`pending_approval`）：预检 + 部分唯一索引
-// `application_releases_inflight_uq` 兜底（23505 ⇒ `release_inflight_exists`）。
+// `application_releases_inflight_uq` 兜底（23505 按**约束名**翻 `release_inflight_exists`，别把任意 23505 当在飞）。
+//
+// **预检重跑判据集合（PR #1388 评审 BLOCKER-1）**：`RELEASE_PRECHECK_RERUN = [pending_precheck, precheck_failed]`。
+// `precheck_failed` 必须可重跑（否则 409 死路）；`pending_approval` **不在**重跑集（owner 重跑会把审批队列的
+// 单子打回 pending）。owner 只能对重跑集两态触发；admin 额外可在 `pending_approval` 复检（§9.2「管理员可
+// 重排队/重触发预检」，记审计）。预检通过时同事务关闭本应用 `source='precheck'` 的 open issue；同检查项
+// （line_key）重复失败不堆 open（先关旧再开新；`application_issues_eval_line_uq` 只在 evaluation_id 非空时生效，不可依赖）。
 //
 // 依赖注入（假库单测零 PG/零网络）：pool / gitHost（只读分支头客户端）/ now（时间源，0081 的
 // 时间列由应用侧写）/ readSnapshot（缺省 `gitlight-snapshot.js#readGitLightSnapshot`）/ log。
@@ -26,10 +32,11 @@
 //
 // ⚠ 文档门禁：切片 5（`application-transitions.js` 的 checkDocsGate）在并发分支上、本分支不可
 // import；本模块自带最小判据 `checkDocsGate`，**合流后可改为复用切片 5 的实现**。
-import fs from 'node:fs';
 import { newId } from './id.js';
 import { ACTIONS } from '../shared/audit-actions.js';
 import { readGitLightSnapshot } from './gitlight-snapshot.js';
+// PR #1388 评审 N3：per_fde_pat 凭据路径/读取复用 git-credential 的同一条路（逃逸检查 + O_NOFOLLOW）。
+import { getPlatformCredentialPath, readCredentialFile } from './git-credential.js';
 
 /** 发布域错误载体：形状与 `SessionError`/`DirError` 一致（code/httpStatus/details/en），http.js 边界翻成 HTTP。 */
 export class ReleaseError extends Error {
@@ -42,9 +49,30 @@ export class ReleaseError extends Error {
   }
 }
 
+/**
+ * 发布域错误码登记（PR #1388 评审 N2「登记新码」；http.js 边界按 ReleaseError 自带 httpStatus 翻 HTTP，
+ * 形状同 MacroError/DelegationError 域内码惯例）：
+ *   · 400 `release_invalid_args`；404 `release_not_found` / `release_application_not_found`；
+ *   · 403 `release_not_owner` / `release_forbidden` / `release_not_admin` / `release_self_approval_forbidden`；
+ *   · 409 `release_bad_status` / `release_inflight_exists` / `release_not_project` / `release_application_not_active`
+ *     / `release_precondition_failed` / `release_repo_unbound` / `release_repo_host_unregistered`；
+ *   · 502 `release_owner_seat_missing` / `release_owner_pat_missing` / `release_admin_key_missing`
+ *     / `release_git_host_unreachable` / `release_git_response_invalid` / `release_git_request_failed`
+ *     / `release_provider_unsupported`。
+ * ⚠ `release_not_admin`（admin-only 接口）与 http.js `requireAdmin` 的通用 `forbidden` **不同码是有意的**：
+ * UI 要能区分「不是管理员」与其它 403（同 macro/delegation 域先例）；新增域码必须同步登记在本清单。
+ */
+
 /** 状态机（0081 CHECK 逐字同集）：在飞 = 两个 pending 态；终态 = precheck_failed/approved/rejected。 */
 export const RELEASE_STATUSES = Object.freeze(['pending_precheck', 'precheck_failed', 'pending_approval', 'approved', 'rejected']);
+/** 在飞占坑集（与 0081 部分唯一索引 `application_releases_inflight_uq` 同口径）：只用于**新申请受理**的在飞闸。 */
 export const RELEASE_INFLIGHT = Object.freeze(['pending_precheck', 'pending_approval']);
+/**
+ * 预检可跑/可重跑判据集合（PR #1388 评审 BLOCKER-1）：`precheck_failed` 必须能重跑（修好文档/推送后），
+ * `pending_approval` 不属于重跑集（否则 owner 重跑会把审批队列里的单子打回）。owner 只能对这两态触发；
+ * admin 额外可在 `pending_approval` 复检（§9.2「管理员可重排队/重触发预检」，记审计）。
+ */
+export const RELEASE_PRECHECK_RERUN = Object.freeze(['pending_precheck', 'precheck_failed']);
 /** 文档门禁必查的四类（§8.2.1「required docs」逐字；decisions/links 不在门禁内）。 */
 export const RELEASE_DOCS_REQUIRED = Object.freeze(['overview', 'requirements', 'design', 'operations']);
 /** `source_branch` 默认值（0081 DDL DEFAULT 同值；无 tag/git_ref 输入，§3.2）。 */
@@ -53,6 +81,13 @@ export const RELEASE_NOTES_MAX = 2000;
 
 function badInput(message, en, field) {
   return new ReleaseError('release_invalid_args', `releases: ${message}`, { en: `releases: ${en}`, details: { field } });
+}
+
+/** 状态守卫 UPDATE 影响行数 0：拿锁重读后又被并发裁决抢先 ⇒ 409（事务回滚，不写脏行）。 */
+function lostStatusRace(releaseId, guardStatus) {
+  return new ReleaseError('release_bad_status', `发布 ${releaseId} 在本次预检写入前状态已离开 ${guardStatus}（并发裁决抢先）：本次预检作废，请重读后重试`, {
+    httpStatus: 409, en: `the release left status ${guardStatus} before this precheck wrote (a concurrent decision won): this precheck attempt is void`,
+  });
 }
 
 /** `source_branch` 的机械形态：git ref 保守子集（拒绝空白/控制字符与 git 保留字面）。 */
@@ -212,15 +247,30 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`application-releases:${applicationId}`]);
   }
 
+  /**
+   * 开预检失败 issue（`source='precheck'`，§9.2）。平台侧机械预检不是评审 agent ⇒
+   * `created_by_kind='system'` + `created_by=NULL`（PR #1388 评审：`agent` 配人类 actor id 是错的；
+   * 将来真跑评审 agent 的 run 时再写 agent）。
+   * 同检查项重复失败不堆 open（PR #1388 评审：`application_issues_eval_line_uq` 只在
+   * `evaluation_id IS NOT NULL` 时生效，指望不上）：先把同 `(application_id, line_key)` 的 open 旧单带
+   * note 关掉再开新 ⇒ 每检查项至多一条 open。actorId（触发人）只当 `closed_by`，不当 `created_by`。
+   */
   async function openPrecheckIssue(client, { applicationId, note, reason, actorId }) {
+    const lineKey = `precheck:${reason}`;
+    await client.query(
+      `UPDATE application_issues
+          SET status = 'closed', closed_by = $2, closed_at = $3, closed_note = $4
+        WHERE application_id = $1 AND source = 'precheck' AND status = 'open' AND line_key = $5`,
+      [applicationId, actorId ?? null, now(), '已由同一检查项新一轮预检结果取代', lineKey],
+    );
     const issueId = newId('ais');
     await client.query(
       `INSERT INTO application_issues
          (id, application_id, source, title, body_md, status, severity, line_key, created_by, created_by_kind, created_at)
-       VALUES ($1, $2, 'precheck', $3, $4, 'open', 'blocking', $5, $6, 'agent', $7)`,
+       VALUES ($1, $2, 'precheck', $3, $4, 'open', 'blocking', $5, NULL, 'system', $6)`,
       [issueId, applicationId, `发布预检未通过：${reason}`,
         `${note}\n\n处置顺序（§9.2）：commit → 清理未跟踪 → push → 重新申请发布。平台不跑 git、不猜状态（D9）。`,
-        `precheck:${reason}`, actorId ?? null, now()],
+        lineKey, now()],
     );
     return issueId;
   }
@@ -249,11 +299,23 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
     return sha;
   }
 
+  /** 锁后全量重读（`FOR UPDATE`）：行 + 应用绑定事实。写入腿只准用这行（口径同 loadReleaseForUpdate）。 */
+  const RELEASE_LOCKED_REREAD_SQL = `SELECT r.id, r.application_id, r.release_no, r.source_branch, r.commit_sha, r.notes, r.status,
+         r.precheck_run_id, r.precheck_attempts, r.precheck_note, r.requested_by, r.decided_by, r.decided_at, r.decision_note, r.created_at,
+         a.owner_user_id, a.repo_host, a.repo_org, a.repo_name
+    FROM application_releases r JOIN applications a ON a.id = r.application_id
+   WHERE r.id = $1 FOR UPDATE OF r`;
+
   /**
    * **平台侧预检**（§9.2）：Git host API 核对钉死的 `commit_sha` 仍等于远端 `source_branch` 头、
-   * 仓库可达 + 文档门禁。通过 ⇒ `pending_approval`；失败 ⇒ `precheck_failed` + `precheck_note` +
-   * `application_issues`；`precheck_attempts` 递增；同事务审计（`user.release_precheck_ran`）。
-   * endpoint 腿（重跑）权限：owner 或 admin（§9.2「管理员可重排队/重触发预检，记审计」）。
+   * 仓库可达 + 文档门禁。通过 ⇒ `pending_approval`，并同事务关闭本应用 `source='precheck'` 的 open
+   * issue（带 note，PR #1388 评审）；失败 ⇒ `precheck_failed` + `precheck_note` + `application_issues`
+   * （同 line_key 不堆 open）；`precheck_attempts` 递增；同事务审计（`user.release_precheck_ran`）。
+   * 状态判据（PR #1388 评审 BLOCKER-1）：owner 只能对 `RELEASE_PRECHECK_RERUN`（pending_precheck/
+   * precheck_failed）触发；admin 额外可在 `pending_approval` 复检（§9.2「管理员可重排队/重触发预检」）。
+   * **TOCTOU（PR #1388 评审 BLOCKER-3，照 decideRelease 口径）**：先探针拿 application_id → 每应用
+   * advisory lock → `SELECT … FOR UPDATE` 重读，鉴权/判据/写入全用锁后行；两条 UPDATE 都带
+   * `AND status = $n` 状态守卫，影响行数 0 ⇒ 409（绝不把已批准的行覆盖回 pending_approval）。
    * Git host 不可达按「失败并留下原因」处理（fail-closed；§9.2「基础设施失败不得绕过门禁」——
    * 状态落成 precheck_failed、原因入 precheck_note，修好后重跑，不静默放行）。
    * @returns {Promise<{outcome:'passed'|'failed', release:object, note?:string, issue_id?:string}>}
@@ -264,22 +326,21 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const first = await client.query(
-        `SELECT r.id, r.application_id, r.release_no, r.source_branch, r.commit_sha, r.notes, r.status,
-                r.precheck_run_id, r.precheck_attempts, r.precheck_note, r.requested_by,
-                r.decided_by, r.decided_at, r.decision_note, r.created_at,
-                a.owner_user_id, a.repo_host, a.repo_org, a.repo_name
-           FROM application_releases r JOIN applications a ON a.id = r.application_id
-          WHERE r.id = $1`,
+      // 探针只为拿锁键（application_id）；**锁前的行不得参与写入判断**（并发 decideRelease 可能在
+      // 读与拿锁之间把单子批准掉，PR #1388 评审 REPRO-3）。
+      const probe = await client.query(
+        'SELECT id, application_id FROM application_releases WHERE id = $1',
         [releaseId],
       );
-      const head = first.rows?.[0];
-      if (!head) throw new ReleaseError('release_not_found', `发布 ${releaseId} 不存在`, { httpStatus: 404, en: `release ${releaseId} does not exist` });
-      await lockApplication(client, head.application_id);
-      const row = head;
+      const probeRow = probe.rows?.[0];
+      if (!probeRow) throw new ReleaseError('release_not_found', `发布 ${releaseId} 不存在`, { httpStatus: 404, en: `release ${releaseId} does not exist` });
+      await lockApplication(client, probeRow.application_id);
+      const locked = await client.query(RELEASE_LOCKED_REREAD_SQL, [releaseId]);
+      const row = locked.rows?.[0];
+      if (!row) throw new ReleaseError('release_not_found', `发布 ${releaseId} 在锁窗口内被删除`, { httpStatus: 404, en: `release ${releaseId} vanished inside the lock window` });
 
-      // 鉴权先于状态机（403 不被 409 遮蔽）：requestRelease 内联腿的 actor 就是 owner；
-      // endpoint 重跑腿允许 owner 或 admin（§9.2「管理员可重排队/重触发预检」）。
+      // 鉴权先于状态机（403 不被 409 遮蔽）：requestRelease 内联腿的 actor 就是 owner；endpoint
+      // 重跑腿允许 owner 或 admin（§9.2「管理员可重排队/重触发预检」）。全用锁后行判。
       const actor = await loadUserFacts(client, actorId);
       const isAdmin = actor?.is_admin === true;
       if (!isAdmin && row.requested_by !== actorId && row.owner_user_id !== actorId) {
@@ -287,11 +348,13 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
           httpStatus: 403, en: 'only the application owner or an admin can run (or rerun) the precheck',
         });
       }
-      if (!RELEASE_INFLIGHT.includes(row.status)) {
-        throw new ReleaseError('release_bad_status', `发布当前状态是 ${row.status}，只有 pending_precheck/precheck_failed 可跑（重跑）预检`, {
-          httpStatus: 409, en: `release status is ${row.status}; only pending_precheck/precheck_failed can run (or rerun) the precheck`,
+      if (!RELEASE_PRECHECK_RERUN.includes(row.status) && !(isAdmin && row.status === 'pending_approval')) {
+        throw new ReleaseError('release_bad_status', `发布当前状态是 ${row.status}，只有 pending_precheck/precheck_failed 可跑（重跑）预检（pending_approval 仅管理员可复检）`, {
+          httpStatus: 409, en: `release status is ${row.status}; only pending_precheck/precheck_failed can run (or rerun) the precheck (admins may also re-check pending_approval)`,
         });
       }
+      /** 锁后状态快照：两条 UPDATE 都带 `AND status = $` 守卫，被并发裁决抢先 ⇒ 0 行 ⇒ 409。 */
+      const guardStatus = row.status;
 
       // ① 钉死 commit 的远端核对（不可达 ⇒ fail-closed 的「失败并留原因」；仓库不可达同理）。
       let failNote = null;
@@ -335,10 +398,13 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
         const updated = await client.query(
           `UPDATE application_releases
               SET status = 'precheck_failed', precheck_note = $2, precheck_attempts = precheck_attempts + 1
-            WHERE id = $1
+            WHERE id = $1 AND status = $3
             RETURNING ${RELEASE_COLUMNS}`,
-          [releaseId, failNote],
+          [releaseId, failNote, guardStatus],
         );
+        // 守卫落空 = 拿锁重读后被并发裁决抢先（理论上 advisory lock + FOR UPDATE 已排他，兜底）：
+        // 整笔回滚（issue/审计都不留），绝不把已批准的行覆盖回 precheck_failed。
+        if (updated.rows?.length !== 1) throw lostStatusRace(releaseId, guardStatus);
         await insertAudit(client, {
           actorId, action: ACTIONS.USER_RELEASE_PRECHECK_RAN, target: releaseId,
           details: {
@@ -353,9 +419,18 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
       const updated = await client.query(
         `UPDATE application_releases
             SET status = 'pending_approval', precheck_note = NULL, precheck_attempts = precheck_attempts + 1
-          WHERE id = $1
+          WHERE id = $1 AND status = $2
           RETURNING ${RELEASE_COLUMNS}`,
-        [releaseId],
+        [releaseId, guardStatus],
+      );
+      if (updated.rows?.length !== 1) throw lostStatusRace(releaseId, guardStatus);
+      // 预检通过 ⇒ 同事务关闭本应用 `source='precheck'` 的 open issue（带 note，PR #1388 评审：
+      // 失败原因修好后不许永久挂着；owner 页面只该看到还欠的）。
+      await client.query(
+        `UPDATE application_issues
+            SET status = 'closed', closed_by = $2, closed_at = $3, closed_note = $4
+          WHERE application_id = $1 AND source = 'precheck' AND status = 'open'`,
+        [row.application_id, actorId, now(), `平台侧预检已通过（release ${releaseId}，commit ${String(row.commit_sha).slice(0, 12)}…），历史失败原因随本次通过关闭`],
       );
       await insertAudit(client, {
         actorId, action: ACTIONS.USER_RELEASE_PRECHECK_RAN, target: releaseId,
@@ -392,6 +467,8 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
 
     const client = await pool.connect();
     let releaseId = null;
+    let pinnedSha = null;
+    let committed = false;
     try {
       await client.query('BEGIN');
       await lockApplication(client, applicationId);
@@ -447,7 +524,7 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
 
       // commit 钉死：远端 source_branch 头（只读 API；不可达 ⇒ fail-closed 拒绝，不落行）。
       const ownerFacts = await loadUserFacts(client, app.owner_user_id);
-      const pinnedSha = await readPinnedHead({ application: app, branch, fdeName: ownerFacts?.fde_name ?? null });
+      pinnedSha = await readPinnedHead({ application: app, branch, fdeName: ownerFacts?.fde_name ?? null });
 
       releaseId = newId('rel');
       const inserted = await client.query(
@@ -465,23 +542,29 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
         },
       });
       await client.query('COMMIT');
-      log.log?.(`[releases] app=${applicationId} release=${releaseId} 受理：commit ${pinnedSha.slice(0, 12)}… @ ${branch}（钉死）`);
-
-      // 平台侧预检（同一次申请内跑完；它在自己的事务里迁移状态并记自己的审计）。
-      const checked = await runPlatformPrecheck({ releaseId, actorId });
-      return { release: checked.release, precheck: { outcome: checked.outcome, note: checked.note ?? null, issue_id: checked.issue_id ?? null } };
+      committed = true;
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
-      // COMMIT 之后的腿（预检）出错时 ROLLBACK 是无害空转；在飞唯一 23505 兜底翻明确错误码。
-      if (err?.code === '23505' && err.httpStatus === undefined) {
+      // COMMIT 已成 ⇒ **不再补 ROLLBACK**（PR #1388 评审 N5：预置条件腿「COMMIT 后照常抛 409」曾走
+      // catch 打一次伪回滚）；只回滚真没提交的事务。
+      if (!committed) await client.query('ROLLBACK').catch(() => {});
+      // 23505 按**约束名**翻码（PR #1388 评审）：只有在飞部分唯一索引翻 `release_inflight_exists`；
+      // 其它约束名的 23505（外键/其它唯一）是程序/数据问题，原样上抛（边界 500），不伪装成业务 409。
+      if (err?.code === '23505' && err?.constraint === 'application_releases_inflight_uq' && err.httpStatus === undefined) {
         throw new ReleaseError('release_inflight_exists', '在飞唯一被部分唯一索引兜住（并发申请撞车）：整笔事务已回滚', {
           httpStatus: 409, en: 'the in-flight partial unique index caught a concurrent request: the transaction rolled back',
         });
       }
       throw err;
     } finally {
+      // 预检**不占这条连接**（PR #1388 评审 N5）：事务腿结束就归还，runPlatformPrecheck 自己另拿一条，
+      // 同一请求不再同时持两条连接。
       client.release();
     }
+    // COMMIT 之后的腿（日志 + 预检）在事务 try/catch **外面**：预检出错不再碰这条已归还的连接，
+    // 也没有「COMMIT 后又走 catch 的 ROLLBACK」这种伪回滚。预检在自己的事务里迁移状态并记自己的审计。
+    log.log?.(`[releases] app=${applicationId} release=${releaseId} 受理：commit ${pinnedSha.slice(0, 12)}… @ ${branch}（钉死）`);
+    const checked = await runPlatformPrecheck({ releaseId, actorId });
+    return { release: checked.release, precheck: { outcome: checked.outcome, note: checked.note ?? null, issue_id: checked.issue_id ?? null } };
   }
 
   async function loadReleaseForUpdate(client, releaseId) {
@@ -581,7 +664,10 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
         } catch (err) {
           await client.query('ROLLBACK').catch(() => {});
           // (application_id, release_no) 唯一索引冲突 ⇒ 重读 MAX 重试（advisory lock 下理论不该发生，兜底）。
-          if (err?.code === '23505' && decision === 'approved' && attempt < MAX_NO_RETRIES) continue;
+          // **只认约束名 `application_releases_app_no_uq`**（PR #1388 评审）：其它 23505 不是发号冲突，
+          // 不重试也不翻码，原样上抛（重试只会把真冲突拖成多次往返）。
+          if (err?.code === '23505' && err?.constraint === 'application_releases_app_no_uq'
+              && decision === 'approved' && attempt < MAX_NO_RETRIES) continue;
           throw err;
         }
       }
@@ -658,7 +744,39 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
     return { items: (res.rows ?? []).map((row) => ({ ...toReleaseDto(row), display_name: row.display_name, owner_user_id: row.owner_user_id })) };
   }
 
-  return { requestRelease, runPlatformPrecheck, decideRelease, listReleasesForApplication, getRelease, listPendingApprovals };
+  /**
+   * 读侧：**最近批准发布**列表（§4.3「recent approved releases」，即 0081 `application_releases_approved_idx`
+   * 的读腿；PR #1388 评审第 7 条）。只有 `status='approved'` 的行对**任何登录用户**开放（应用名 /
+   * release_no / 批准时间 / commit 是批准后的平台事实）；pending / rejected / precheck_failed 不外泄
+   * （仍走 listReleasesForApplication / getRelease 的 owner/主管/admin 可见性）。
+   * `actorId` 仅要求存在（鉴权到「已登录」在 http.js requireSession 边界）；可选按应用过滤；缺省 20 条、上限 100。
+   */
+  async function listApprovedReleases({ actorId, applicationId = null, limit } = {}) {
+    if (!actorId || typeof actorId !== 'string') throw badInput('actorId 必填', 'actorId is required', 'actor_id');
+    if (applicationId !== null && typeof applicationId !== 'string') {
+      throw badInput('applicationId 若提供必须是字符串', 'applicationId, when provided, must be a string', 'application_id');
+    }
+    let capped = 20;
+    if (limit !== undefined && limit !== null && limit !== '') {
+      const n = Number(limit);
+      if (!Number.isInteger(n) || n < 1) throw badInput('limit 必须是正整数', 'limit must be a positive integer', 'limit');
+      capped = Math.min(n, 100);
+    }
+    const res = await pool.query(
+      `SELECT r.id, r.application_id, r.release_no, r.source_branch, r.commit_sha, r.notes, r.status,
+              r.precheck_run_id, r.precheck_attempts, r.precheck_note, r.requested_by,
+              r.decided_by, r.decided_at, r.decision_note, r.created_at,
+              a.display_name
+         FROM application_releases r JOIN applications a ON a.id = r.application_id
+        WHERE r.status = 'approved' AND ($1::text IS NULL OR r.application_id = $1)
+        ORDER BY r.decided_at DESC NULLS LAST, r.id DESC
+        LIMIT $2`,
+      [applicationId, capped],
+    );
+    return { items: (res.rows ?? []).map((row) => ({ ...toReleaseDto(row), display_name: row.display_name ?? null })) };
+  }
+
+  return { requestRelease, runPlatformPrecheck, decideRelease, listReleasesForApplication, getRelease, listPendingApprovals, listApprovedReleases };
 }
 
 // ---------------------------------------------------------------------------
@@ -669,14 +787,15 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
  * 只读分支头客户端：`readBranchHead({ application, branch, fdeName }) → 40-hex sha`。
  *   · `mode='minted'`：用 `git_hosts.admin_key` 走管理 API 的**读**路径（gitea `token` 头 /
  *     gitlab `private-token` 头，形状同 git-mint.js 的写侧请求）；
- *   · `mode='per_fde_pat'`：用**应用属主自己的 PAT**——从平台独占凭据文件
- *     （`<userSpaceRoot>/<fde>/platform/git/credentials`，#399）里取该 host 那一行的 token；
+ *   · `mode='per_fde_pat'`：用**应用属主自己的 PAT**——从平台独占凭据文件取该 host 那一行的 token；
+ *     路径解析与读取复用 `git-credential.js#getPlatformCredentialPath` / `readCredentialFile`
+ *     （PR #1388 评审 N3：逃逸检查与 `O_NOFOLLOW` 只在那边有，本模块不自己拼路径；#399）；
  *     属主没配凭据 ⇒ 抛错（fail-closed，绝不回退到 admin key，也不跑 git）。
  * 任何网络/超时/非 2xx/形状不合 ⇒ 抛 ReleaseError（调用方 fail-closed）。凭据值绝不进错误消息。
  */
 export function createGitHostReader({
   pool, config = {}, fetchImpl = fetch, timeoutMs = 10_000,
-  readFileImpl = (p) => fs.readFileSync(p, 'utf8'), log = console,
+  readFileImpl = (p) => readCredentialFile(p), log = console,
 } = {}) {
   async function findHostRow(repoHost) {
     const res = await pool.query('SELECT id, base_url, provider, admin_key, mode FROM git_hosts');
@@ -691,15 +810,22 @@ export function createGitHostReader({
     });
   }
 
-  /** per_fde_pat：从属主的平台凭据文件里取该 host 行的 token（`scheme://user:token@host`）。 */
+  /**
+   * per_fde_pat：从属主的平台凭据文件里取该 host 行的 token（`scheme://user:token@host`）。
+   * 路径/读取复用 git-credential（N3）：`getPlatformCredentialPath` 做逃逸检查，`readCredentialFile`
+   * 带 `O_NOFOLLOW`（缺省 readFileImpl；测试可注入）。路径解析/读取的一切失败（根未配置、fde_name
+   * 非法、目录被篡改、文件不存在）都按「没有可用 PAT」处理（fail-closed；路径与凭据值不进错误消息）。
+   */
   function readOwnerPat({ fdeName, host }) {
     if (!fdeName) {
       throw new ReleaseError('release_owner_seat_missing', '应用属主没有 fde_name，无法定位其 Git 凭据（per_fde_pat 模式）', {
         httpStatus: 502, en: 'the application owner has no fde_name, so their git credential cannot be located (per_fde_pat mode)',
       });
     }
-    const root = String(config.userSpaceRoot ?? '').replace(/\/+$/, '');
-    const contents = root === '' ? '' : (() => { try { return readFileImpl(`${root}/${fdeName}/platform/git/credentials`); } catch { return ''; } })();
+    let contents = '';
+    try {
+      contents = readFileImpl(getPlatformCredentialPath(config, fdeName).target);
+    } catch { contents = ''; }
     for (const line of String(contents).split('\n')) {
       const m = /^[a-z][a-z0-9+.-]*:\/\/([^:@/]+):([^@/]+)@(.+)$/i.exec(line.trim());
       if (!m) continue;
@@ -727,7 +853,9 @@ export function createGitHostReader({
       if (hostRow.provider === 'gitea') {
         url = `${base}/api/v1/repos/${application.repo_org}/${application.repo_name}/branches/${branchSeg}`;
         headers = { authorization: `token ${token}` };
-        shaFrom = (data) => data?.commit?.sha;
+        // Gitea/Forgejo 的分支对象里是 `PayloadCommit`，字段叫 **`id`**（没有 `commit.sha`；PR #1388
+        // 评审 BLOCKER-2：只读 `commit.sha` 对真 Gitea 永远 502）；`sha` 放前面兼容自造变体。
+        shaFrom = (data) => data?.commit?.sha ?? data?.commit?.id;
       } else if (hostRow.provider === 'gitlab') {
         url = `${base}/api/v4/projects/${encodeURIComponent(`${application.repo_org}/${application.repo_name}`)}/repository/branches/${branchSeg}`;
         headers = { 'private-token': token };
