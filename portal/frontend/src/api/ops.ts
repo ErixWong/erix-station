@@ -279,11 +279,37 @@ export interface FailedPrecheckRow {
   precheckNote: string | null;
 }
 
+/**
+ * projects_ro 陈旧拷贝一行。生产扫描器 `portal/src/ops-probes.js` `createRoScanner` 给的是**对象**
+ * `{fde_name, report_user_id, application_id, reason}`（`application_id` 可为 null = 整个 report 目录
+ * 陈旧，supervisor_relation_missing）；旧字符串形状（`ops-view.test.js` 桩那类）也收——原文进
+ * `text`，四个字段全 null（PR #1389 BLOCKER：旧实现只认字符串，对象行被丢光 ⇒ 视图恒显示 0 是编值）。
+ */
+export interface StaleCopyRow {
+  /** v-for 稳定键（内容由字段拼出，目录唯一性保证不撞；不许拿对象当 key）。 */
+  key: string;
+  fdeName: string | null;
+  reportUserId: string | null;
+  applicationId: string | null;
+  reason: string | null;
+  /** 字符串行的原文（对象行 ⇒ null）。 */
+  text: string | null;
+}
+
+/** projects_ro 孤儿评审工作区一行：生产形状 `{fde_name, entry, age_ms}`；字符串行同上进 `text`。 */
+export interface OrphanWorkspaceRow {
+  key: string;
+  fdeName: string | null;
+  entry: string | null;
+  ageMs: number | null;
+  text: string | null;
+}
+
 export interface OpsWarnings {
   projectsRo: {
-    /** 宿主 fs 事实：扫描器未注入 ⇒ null（「没查」）；注入了就照抄它的清单。 */
-    staleCopies: string[] | null;
-    orphanReviewWorkspaces: string[] | null;
+    /** 宿主 fs 事实：扫描器未注入 ⇒ null（「没查」）；注入了就照抄它的清单（形状见 `StaleCopyRow`）。 */
+    staleCopies: StaleCopyRow[] | null;
+    orphanReviewWorkspaces: OrphanWorkspaceRow[] | null;
     scanned: boolean;
   };
   offboardingExceptions: OffboardingRow[];
@@ -293,13 +319,53 @@ export interface OpsWarnings {
   checklistEvaluations: unknown;
 }
 
-/** 扫描器给的是字符串清单（fde 名/工作区名）：非字符串条目整条丢掉（不认识的不画）。 */
-function stringList(value: unknown): string[] | null {
+/** 陈旧拷贝一行：字符串行原样收（进 `text`）；对象行按字段投影；一个字段都没读出来 ⇒ null（这行不认识，不画）。 */
+function staleCopyRow(value: unknown): StaleCopyRow | null {
+  const raw = strOrNull(value);
+  if (raw !== null) return { key: `stale-text:${raw}`, fdeName: null, reportUserId: null, applicationId: null, reason: null, text: raw };
+  const v = record(value);
+  const fdeName = strOrNull(v.fde_name);
+  const reportUserId = strOrNull(v.report_user_id);
+  const applicationId = strOrNull(v.application_id);
+  const reason = strOrNull(v.reason);
+  if (fdeName === null && reportUserId === null && applicationId === null && reason === null) return null;
+  return {
+    key: `stale:${[fdeName, reportUserId, applicationId, reason].map((part) => part ?? '').join('/')}`,
+    fdeName, reportUserId, applicationId, reason, text: null,
+  };
+}
+
+/** 孤儿工作区一行：同上；至少要认出「是谁家的哪个工作区」（fde_name/entry 二选一），光有个 age_ms 不算认出来。 */
+function orphanWorkspaceRow(value: unknown): OrphanWorkspaceRow | null {
+  const raw = strOrNull(value);
+  if (raw !== null) return { key: `orphan-text:${raw}`, fdeName: null, entry: null, ageMs: null, text: raw };
+  const v = record(value);
+  const fdeName = strOrNull(v.fde_name);
+  const entry = strOrNull(v.entry);
+  const ageMs = typeof v.age_ms === 'number' && Number.isFinite(v.age_ms) && v.age_ms >= 0 ? v.age_ms : null;
+  if (fdeName === null && entry === null) return null;
+  return {
+    key: `orphan:${[fdeName, entry].map((part) => part ?? '').join('/')}`,
+    fdeName, entry, ageMs, text: null,
+  };
+}
+
+/**
+ * projects_ro 清单投影：**两种形状都收**——对象行 = 生产扫描器 `createRoScanner` 的输出，
+ * 字符串行 = 旧形状原样保留。三档结果严格分开：
+ *   · 非数组 ⇒ null（扫描器没给这项，「不知道」）；
+ *   · 空数组 ⇒ []（扫过了，真·没有）；
+ *   · 数组非空但一行都没认出来 ⇒ null（形状对不上是「读不懂」，不是「没有」——旧实现
+ *     把对象行全部丢掉只剩 []，视图于是恒报「陈旧拷贝：0」，把「读不懂」编成了「没问题」）。
+ */
+function roRows<T>(value: unknown, project: (entry: unknown) => T | null): T[] | null {
   if (!Array.isArray(value)) return null;
-  return value.flatMap((entry): string[] => {
-    const s = strOrNull(entry);
-    return s === null ? [] : [s];
-  });
+  const out: T[] = [];
+  for (const entry of value) {
+    const row = project(entry);
+    if (row !== null) out.push(row);
+  }
+  return value.length > 0 && out.length === 0 ? null : out;
 }
 
 export function normalizeOpsWarnings(raw: unknown): OpsWarnings {
@@ -308,8 +374,8 @@ export function normalizeOpsWarnings(raw: unknown): OpsWarnings {
   const failClosed = record(v.gitea_fail_closed);
   return {
     projectsRo: {
-      staleCopies: stringList(ro.stale_copies),
-      orphanReviewWorkspaces: stringList(ro.orphan_review_workspaces),
+      staleCopies: roRows(ro.stale_copies, staleCopyRow),
+      orphanReviewWorkspaces: roRows(ro.orphan_review_workspaces, orphanWorkspaceRow),
       scanned: ro.scanned === true,
     },
     offboardingExceptions: rows(v.offboarding_exceptions).map((entry): OffboardingRow => {
@@ -419,6 +485,12 @@ export function eventActionsFor(status: string | null): EventDisposition[] {
   return [];
 }
 
+/** 真终态（后端 `platform-events.js` 的处置禁入前置）：视图用它区分「状态没读出来」和「已终态」——
+ *  `eventActionsFor` 对两者都给 `[]`（不给动作是对的），但对 null 说「已终态」是编语义（PR #1389 nit）。 */
+export function eventStatusIsTerminal(status: string | null): boolean {
+  return status === 'resolved' || status === 'dismissed';
+}
+
 /** resolve/dismiss 必填备注（后端 noteRequired；前端先拦，400 只是兜底）。 */
 export function dispositionRequiresNote(action: EventDisposition): boolean {
   return action !== 'acknowledge';
@@ -449,12 +521,12 @@ export async function fetchEvents(filters: EventsFilters = {}, page = 1, pageSiz
   return normalizeEvents(await api<unknown>(`${ADMIN_EVENTS_PATH}?${q.toString()}`), { page, pageSize });
 }
 
-/** 一次处置（note 空白 ⇒ 不带 note 字段；acknowledge 可空，resolve/dismiss 由视图先行拦截必填）。 */
-export async function dispositionEvent(eventId: string, action: EventDisposition, note: string | null): Promise<PlatformEvent> {
+/** 一次处置（note 空白 ⇒ 不带 note 字段；acknowledge 可空，resolve/dismiss 由视图先行拦截必填）。
+ *  返回后端处置后的整行 event；**形状不认识 ⇒ null**（不再 `as PlatformEvent` 硬说它是整行——
+ *  normalizeEvent 会返回 null，撒谎的类型比 null 更危险）。调用方随后重读列表，界面以服务端为准。 */
+export async function dispositionEvent(eventId: string, action: EventDisposition, note: string | null): Promise<PlatformEvent | null> {
   const trimmed = note !== null && note.trim() !== '' ? note.trim() : null;
   const body = trimmed === null ? '{}' : JSON.stringify({ note: trimmed });
   const res = await api<unknown>(eventDispositionPath(eventId, action), { method: 'POST', body });
-  const event = normalizeEvent(res);
-  // 后端处置成功恒回整行 event DTO；形状不认识时回 null——调用方随后重读列表，界面以服务端为准。
-  return event as PlatformEvent;
+  return normalizeEvent(res);
 }

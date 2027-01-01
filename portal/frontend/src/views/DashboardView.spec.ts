@@ -7,7 +7,8 @@
 //   ① 摘要计数：四个数逐键对上（total/idea/project/released），缺键 ⇒ — 而不是 0
 //   ② 分组卡片：只含 idea/project（playground 行即便混进响应也不画）；卡片字段逐键（icon/名/owner/summary/updated_at/仓库链接/最新 release_no），缺值 ⇒ —
 //   ③ **无排名红线**：整页（zh/en 两语）都不许出现 排名/排行/榜/rank；归一化产物同样无 rank 键
-//   ④ 搜索/过滤/排序/分页：kind/owner/q/sort 变成 query 参数、翻页带 page；过滤变化页码归 1
+//   ④ 搜索/过滤/排序/分页：kind/owner/q/sort 变成 query 参数、翻页带 page；过滤变化页码归 1；
+//      owner 候选项标签走 i18n（zh 全角/en 半角，不写死全角进 en 界面）
 //   ⑤ 只读详情：点「详情」恰好 1 次 GET /api/applications/<id>（走既有接口，不新造）；面板无进入/编辑/审批动作
 //   ⑥ 最近批准发布：应用名/release_no/批准时刻/短 SHA 逐条渲染；缺值 ⇒ —
 //   ⑦ 双语成对：`dashboard.*` 叶子键 zh/en 一致，zh 真中文、en 真英文
@@ -310,6 +311,17 @@ describe('④ 搜索/过滤/排序/分页（判据全在请求桩的 URL 上）'
     expect(params.get('q')).toBe('git 快照');
     expect(params.get('owner')).toBe('u-bob');
     expect(params.get('sort')).toBe('name');
+  });
+
+  it('owner 候选项标签走 i18n：zh 全角括号、en 半角（写死全角会让 en 界面出现全角标点，PR #1389 nit）', async () => {
+    const zh = await mountWith(defaultHandler());
+    expect(zh.wrapper.get('[data-test="dashboard-filter-owner"]').text()).toContain('Alice（用户 u-alice）');
+
+    await setLocale('en');
+    const enMount = await mountWith(defaultHandler());
+    const enLabel = enMount.wrapper.get('[data-test="dashboard-filter-owner"]').text();
+    expect(enLabel).toContain('Alice (user u-alice)');
+    expect(enLabel).not.toContain('（');
   });
 
   it('翻页：total 超一页时点第 2 页 ⇒ page=2', async () => {

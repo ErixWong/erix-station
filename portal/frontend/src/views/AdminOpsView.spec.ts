@@ -8,8 +8,11 @@
 //   ① 挂载：四块各恰好 1 次请求（health/fdes/warnings/events）
 //   ② 平台健康：逐键字面期望；探针未接入 ⇒ 三态文案「未知」+「没查」旁注，**不拿 false 冒充不可达、不拿 0 冒充不健康数**
 //   ③ 每 FDE 资源表：缺值 ⇒ —（CPU/内存/磁盘/心跳）；扫描器未接 ⇒ 「未扫描」而非 0 字节；平台库总大小只出现一次（平台指标，不是按应用排名）
-//   ④ 告警：Gitea fail-closed 三态横幅；failed precheck 的 note 原文露面
+//   ④ 告警：Gitea fail-closed 三态横幅；failed precheck 的 note 原文露面；
+//      projects_ro 以生产扫描器 `createRoScanner` 的**对象行**为夹具：计数如实、明细逐条拼字段；
+//      数组非空但一行认不出 ⇒ `—`（读不懂≠没有）；空数组才报 0；字符串旧形状仍原样收
 //   ⑤ 事件收件箱：open 行三个动作、acknowledged 行只余两个、终态行零动作 + 处置备注展示；
+//      状态 null/值域外 ⇒ 零动作但不说「已终态」；处置响应不认识 ⇒ 不崩、照常重读；
 //      acknowledge 空备注可发（body 不带 note）；resolve/dismiss **备注必填**——空备注点击零请求，填了才发且 body 带 note；成功后重读列表
 //   ⑥ admin 路由权限：`/admin` 的 children 里 `ops` → `admin-ops`，meta {requiresRole:'admin'}，懒加载
 //   ⑦ 双语成对：`admin.ops.*` 叶子键 zh/en 一致（zh 真中文、en 真英文）
@@ -98,7 +101,16 @@ function fdesBody(over: Record<string, unknown> = {}): Record<string, unknown> {
 
 function warningsBody(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    projects_ro: { stale_copies: ['alice/billing'], orphan_review_workspaces: [], scanned: true },
+    // projects_ro 行以**生产扫描器 `createRoScanner`（`portal/src/ops-probes.js:241-258`）的对象输出**为准
+    //（同 `portal/test/ops-probes.test.js:220` 钉住的形状）；别照抄 `ops-view.test.js` 的字符串桩——那是后端测的简化入参，不是生产形状。
+    projects_ro: {
+      stale_copies: [
+        { fde_name: 'boss', report_user_id: 'b0000000-0000-4000-8000-00000000000b', application_id: 'app_arch000000000000', reason: 'application_archived' },
+        { fde_name: 'boss', report_user_id: 'c0000000-0000-4000-8000-00000000000c', application_id: null, reason: 'supervisor_relation_missing' },
+      ],
+      orphan_review_workspaces: [{ fde_name: 'reviewer', entry: 'evl_old000000000000000', age_ms: 216000000 }],
+      scanned: true,
+    },
     offboarding_exceptions: [{
       fde_id: 'u-bob', fde_name: 'bob', state: 'failed', last_error: 'workspace busy',
       attempt: 3, workspace_purge_after: '2026-10-01T00:00:00Z', updated_at: '2026-09-26T22:00:00Z',
@@ -309,6 +321,63 @@ describe('④ 告警与 Gitea fail-closed 横幅（三态）', () => {
     expect(exists(wrapper, 'ops-projects-ro-stale')).toBe(false);
     expect(text(wrapper, 'ops-precheck-rel_1')).toContain('pinned commit not on remote branch');
   });
+
+  it('projects_ro 对象行（`createRoScanner` 真实形状）⇒ 计数为 2 且明细逐条渲染（字段拼，不拿对象 toString）', async () => {
+    const { wrapper } = await mountWith(defaultHandler());
+    expect(text(wrapper, 'ops-projects-ro-stale')).toContain('陈旧拷贝：2');
+    const staleItems = wrapper.findAll('[data-test="ops-projects-ro-stale-item"]');
+    expect(staleItems).toHaveLength(2);
+    // 字段逐条拼进文案（fde / report 用户 / 应用 / 原因）；缺的应用 id 不占位、不编词。
+    expect(staleItems[0].text()).toContain('boss');
+    expect(staleItems[0].text()).toContain('b0000000-0000-4000-8000-00000000000b');
+    expect(staleItems[0].text()).toContain('app_arch000000000000');
+    expect(staleItems[0].text()).toContain('application_archived');
+    expect(staleItems[1].text()).toContain('supervisor_relation_missing');
+    // 不是 `[object Object]`，也不是 JSON 原样抛面：只拼认出的字段。
+    for (const item of staleItems) {
+      expect(item.text()).not.toContain('[object Object]');
+      expect(item.text()).not.toContain('{');
+    }
+    expect(text(wrapper, 'ops-projects-ro-orphans')).toContain('孤儿评审工作区：1');
+    const orphanItems = wrapper.findAll('[data-test="ops-projects-ro-orphan-item"]');
+    expect(orphanItems).toHaveLength(1);
+    expect(orphanItems[0].text()).toContain('reviewer');
+    expect(orphanItems[0].text()).toContain('evl_old000000000000000');
+    expect(orphanItems[0].text()).toContain('216000000ms');
+    expect(orphanItems[0].text()).not.toContain('[object Object]');
+  });
+
+  it('projects_ro 数组非空但一行都认不出 ⇒ 计数 `—`（读不懂≠没有，不拿空投影冒充 0）；真·空数组才报 0', async () => {
+    const { wrapper } = await mountWith((call) => {
+      if (call.url.startsWith(OPS_WARNINGS_PATH)) {
+        return json(200, warningsBody({
+          projects_ro: {
+            // 形状全不认识：无已知键的对象 / 数字 / 空对象——一行都认不出。
+            stale_copies: [{ nope: 1 }, 42, {}],
+            // 旧字符串形状仍收：原样显示。
+            orphan_review_workspaces: ['evl_legacy'],
+            scanned: true,
+          },
+        }));
+      }
+      return undefined;
+    });
+    expect(text(wrapper, 'ops-projects-ro-stale')).toContain('—');
+    expect(wrapper.findAll('[data-test="ops-projects-ro-stale-item"]')).toHaveLength(0);
+    expect(text(wrapper, 'ops-projects-ro-orphans')).toContain('1');
+    expect(text(wrapper, 'ops-projects-ro-orphan-item')).toContain('evl_legacy');
+  });
+
+  it('projects_ro 空数组 ⇒ 如实报 0（扫描器说「没有」，与「读不懂/没查」三态分明）', async () => {
+    const { wrapper } = await mountWith((call) => {
+      if (call.url.startsWith(OPS_WARNINGS_PATH)) {
+        return json(200, warningsBody({ projects_ro: { stale_copies: [], orphan_review_workspaces: [], scanned: true } }));
+      }
+      return undefined;
+    });
+    expect(text(wrapper, 'ops-projects-ro-stale')).toContain('0');
+    expect(text(wrapper, 'ops-projects-ro-orphans')).toContain('0');
+  });
 });
 
 describe('⑤ 事件收件箱（动作集合按前置状态；备注必填；处置后重读）', () => {
@@ -387,6 +456,46 @@ describe('⑤ 事件收件箱（动作集合按前置状态；备注必填；处
     expect(posts).toHaveLength(1);
     expect(posts[0].url).toBe('/api/admin/events/evt_bbbbbbbbbbbbbbbb/dismiss');
     expect(text(wrapper, 'ops-event-action-error')).toContain('并发修改');
+  });
+
+  it('状态没读出来（null）/ 值域外的状态 ⇒ 零动作但不说「已终态」（那是编语义）', async () => {
+    const { wrapper } = await mountWith((call) => {
+      if (call.url.startsWith(`${ADMIN_EVENTS_PATH}?`)) {
+        return json(200, eventsBody({
+          items: [
+            eventRow({ id: 'evt_dddddddddddddddd', status: null }),
+            eventRow({ id: 'evt_eeeeeeeeeeeeeeee', status: 'archived' }),
+          ],
+          pagination: { page: 1, page_size: 10, total: 2, total_pages: 1 },
+        }));
+      }
+      return undefined;
+    });
+    for (const id of ['evt_dddddddddddddddd', 'evt_eeeeeeeeeeeeeeee']) {
+      const row = get(wrapper, `ops-event-${id}`);
+      expect(row.findAll('button')).toHaveLength(0);
+      expect(row.find('[data-test="ops-event-terminal"]').exists()).toBe(false);
+    }
+    // null ⇒ 状态显示 `—`；值域外 ⇒ 原文露面（不猜语义也不藏）；两行都指到「状态不认识」文案。
+    expect(text(wrapper, 'ops-event-status-evt_dddddddddddddddd')).toBe('—');
+    expect(text(wrapper, 'ops-event-status-evt_eeeeeeeeeeeeeeee')).toBe('archived');
+    expect(exists(wrapper, 'ops-event-status-unknown-evt_dddddddddddddddd')).toBe(true);
+    expect(exists(wrapper, 'ops-event-status-unknown-evt_eeeeeeeeeeeeeeee')).toBe(true);
+  });
+
+  it('处置 POST 返回形状不认识（null 行）⇒ 不崩、照常重读列表（界面以服务端为准）', async () => {
+    const { wrapper, calls } = await mountWith(defaultHandler((call) => {
+      if (call.method === 'POST' && call.url.startsWith(`${ADMIN_EVENTS_PATH}/`)) {
+        return json(200, { unexpected: 'shape' });
+      }
+      return undefined;
+    }));
+    await get(wrapper, 'ops-event-acknowledge-evt_aaaaaaaaaaaaaaaa').trigger('click');
+    await flushPromises();
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(exists(wrapper, 'ops-event-action-error')).toBe(false);
+    const lists = calls.filter((c) => c.url.startsWith(`${ADMIN_EVENTS_PATH}?`));
+    expect(lists).toHaveLength(2); // 初次 + 处置后重读
   });
 
   it('状态过滤：选 open ⇒ 重发带 status=open 且 page=1', async () => {

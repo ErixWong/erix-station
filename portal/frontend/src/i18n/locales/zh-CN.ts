@@ -961,6 +961,7 @@ export const zhCN = {
       kindAll: '全部种类',
       owner: '属主',
       ownerAll: '全部属主',
+      ownerOption: '{owner}（用户 {id}）',
       sortLabel: '排序',
       sortUpdated: '最近更新',
       qPlaceholder: '按名称/简介关键词搜索',
@@ -1221,6 +1222,7 @@ export const zhCN = {
       notePlaceholder: '处置备注（解决/驳回必填）',
       noteRequired: '解决与驳回必须填写处置备注（§3.6：with a note）。',
       eventTerminal: '已终态：不再提供处置动作。',
+      eventStatusUnknown: '状态读数：{status}（读不出或不认识）——不给处置动作，也不说「已终态」。',
       severity: {
         critical: '严重',
         warning: '警告',

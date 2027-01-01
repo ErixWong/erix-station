@@ -58,17 +58,19 @@ const pageNo = ref(1);
 const pageSize = ref(10);
 let loadSeq = 0;
 
-/** owner 下拉的候选：**从已加载过的卡片里累积**（没有「列 owner」端点，不新造接口；显示名 + id 双写以免同名）。 */
-const ownerChoices = ref<Array<{ id: string; label: string }>>([]);
+/** owner 下拉的候选：**从已加载过的卡片里累积**（没有「列 owner」端点，不新造接口；显示名 + id 双写以免同名）。
+ *  只存原始数据不存拼好的文案：括号形状是文案的一部分，写死全角会让 en 界面出现全角括号（PR #1389 nit），
+ *  改由 `dashboard.filter.ownerOption` 双语各自给；在模板里现拼，切语言后选项文案也跟着切。 */
+const ownerChoices = ref<Array<{ id: string; name: string | null }>>([]);
 
 function rememberOwners(cards: DashboardCard[]): void {
-  const known = new Map(ownerChoices.value.map((c) => [c.id, c.label]));
+  const known = new Map(ownerChoices.value.map((c) => [c.id, c.name]));
   for (const card of cards) {
     if (card.ownerId !== '' && !known.has(card.ownerId)) {
-      known.set(card.ownerId, card.ownerName === null ? card.ownerId : `${card.ownerName}（${card.ownerId}）`);
+      known.set(card.ownerId, card.ownerName);
     }
   }
-  ownerChoices.value = [...known.entries()].map(([id, label]) => ({ id, label }));
+  ownerChoices.value = [...known.entries()].map(([id, name]) => ({ id, name }));
 }
 
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -243,7 +245,9 @@ const isEmpty = computed(() => !loading.value && loadError.value === null && all
         <span class="text-xs text-black/55">{{ t('dashboard.filter.owner') }}</span>
         <select v-model="owner" data-test="dashboard-filter-owner" class="max-w-56 rounded-md border border-black/20 px-1.5 py-1" @change="applyFilters()">
           <option value="">{{ t('dashboard.filter.ownerAll') }}</option>
-          <option v-for="choice in ownerChoices" :key="choice.id" :value="choice.id">{{ choice.label }}</option>
+          <option v-for="choice in ownerChoices" :key="choice.id" :value="choice.id">
+            {{ choice.name === null ? choice.id : t('dashboard.filter.ownerOption', { owner: choice.name, id: choice.id }) }}
+          </option>
         </select>
       </label>
       <label class="flex items-center gap-1">

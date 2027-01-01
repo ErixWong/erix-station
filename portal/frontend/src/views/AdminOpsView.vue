@@ -25,6 +25,7 @@ import {
   dispositionEvent,
   dispositionRequiresNote,
   eventActionsFor,
+  eventStatusIsTerminal,
   EVENT_SEVERITIES,
   EVENT_SOURCES,
   EVENT_STATUSES,
@@ -37,7 +38,9 @@ import {
   type OpsFdesPage,
   type OpsHealth,
   type OpsWarnings,
+  type OrphanWorkspaceRow,
   type PlatformEvent,
+  type StaleCopyRow,
 } from '../api/ops';
 
 const PAGE_SIZE_DEFAULT = 10;
@@ -252,6 +255,22 @@ function sourceText(source: string | null): string {
 function subjectText(event: PlatformEvent): string {
   if (event.subjectType === null && event.subjectId === null) return DASH;
   return [event.subjectType, event.subjectId].filter((part): part is string => part !== null).join(' / ');
+}
+
+/** 陈旧拷贝一行的文案：字符串行原样；对象行按字段拼（缺的字段不进文案，不编占位词）。
+ *  拼接是机械的「读数罗列」不是语义改写，无需 i18n；键用归一化层算好的稳定 `key`。 */
+function staleCopyText(row: StaleCopyRow): string {
+  if (row.text !== null) return row.text;
+  const parts = [row.fdeName, row.reportUserId, row.applicationId, row.reason]
+    .filter((part): part is string => part !== null);
+  return parts.length > 0 ? parts.join(' / ') : DASH;
+}
+
+function orphanWorkspaceText(row: OrphanWorkspaceRow): string {
+  if (row.text !== null) return row.text;
+  const parts = [row.fdeName, row.entry].filter((part): part is string => part !== null);
+  if (row.ageMs !== null) parts.push(`${row.ageMs}ms`);
+  return parts.length > 0 ? parts.join(' / ') : DASH;
 }
 
 const cpuText = (value: number | null): string => (value === null ? DASH : `${value}%`);
@@ -475,13 +494,13 @@ const cpuText = (value: number | null): string => (value === null ? DASH : `${va
               {{ t('admin.ops.projectsRoStale', { count: warnings.projectsRo.staleCopies === null ? DASH : warnings.projectsRo.staleCopies.length }) }}
             </p>
             <ul v-if="warnings.projectsRo.staleCopies !== null && warnings.projectsRo.staleCopies.length" class="ml-4 list-disc text-xs text-black/60">
-              <li v-for="copy in warnings.projectsRo.staleCopies" :key="copy" data-test="ops-projects-ro-stale-item" class="break-all">{{ copy }}</li>
+              <li v-for="copy in warnings.projectsRo.staleCopies" :key="copy.key" data-test="ops-projects-ro-stale-item" class="break-all">{{ staleCopyText(copy) }}</li>
             </ul>
             <p data-test="ops-projects-ro-orphans">
               {{ t('admin.ops.projectsRoOrphans', { count: warnings.projectsRo.orphanReviewWorkspaces === null ? DASH : warnings.projectsRo.orphanReviewWorkspaces.length }) }}
             </p>
             <ul v-if="warnings.projectsRo.orphanReviewWorkspaces !== null && warnings.projectsRo.orphanReviewWorkspaces.length" class="ml-4 list-disc text-xs text-black/60">
-              <li v-for="orphan in warnings.projectsRo.orphanReviewWorkspaces" :key="orphan" data-test="ops-projects-ro-orphan-item" class="break-all">{{ orphan }}</li>
+              <li v-for="orphan in warnings.projectsRo.orphanReviewWorkspaces" :key="orphan.key" data-test="ops-projects-ro-orphan-item" class="break-all">{{ orphanWorkspaceText(orphan) }}</li>
             </ul>
           </template>
         </div>
@@ -607,7 +626,8 @@ const cpuText = (value: number | null): string => (value === null ? DASH : `${va
               class="w-full text-xs text-red-700"
             >{{ t('admin.ops.noteRequired') }}</p>
           </div>
-          <p v-else data-test="ops-event-terminal" class="text-xs text-black/40">{{ t('admin.ops.eventTerminal') }}</p>
+          <p v-else-if="eventStatusIsTerminal(event.status)" data-test="ops-event-terminal" class="text-xs text-black/40">{{ t('admin.ops.eventTerminal') }}</p>
+          <p v-else :data-test="`ops-event-status-unknown-${event.id}`" class="text-xs text-black/40">{{ t('admin.ops.eventStatusUnknown', { status: statusText(event.status) }) }}</p>
         </li>
       </ul>
       <Pagination

@@ -958,6 +958,7 @@ export const en = {
       kindAll: 'All kinds',
       owner: 'Owner',
       ownerAll: 'All owners',
+      ownerOption: '{owner} (user {id})',
       sortLabel: 'Sort',
       sortUpdated: 'Recently updated',
       qPlaceholder: 'Search by name or summary keyword',
@@ -1223,6 +1224,7 @@ export const en = {
       notePlaceholder: 'Disposition note (required for resolve/dismiss)',
       noteRequired: 'Resolve and dismiss require a disposition note (§3.6: with a note).',
       eventTerminal: 'Terminal: no further dispositions.',
+      eventStatusUnknown: 'Status readout: {status} (unreadable or unrecognized) — no disposition actions, and not claimed "terminal".',
       severity: {
         critical: 'critical',
         warning: 'warning',
