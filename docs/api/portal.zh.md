@@ -1454,9 +1454,9 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 不就绪 ⇒ `503` + 标准错误信封 `migration_failed`。**无需鉴权**（它就在路由分派之前），健康检查只看 `res.ok`、
 不解析 body。`version` 三格读不到时全是 `unknown`（#586）；本端点**不**报引擎版本（那在 §4.16）。
 
-### 2.18 Agent API 面：`/api/agent/*`（已实现——切片 1 + 2：5 个端点 + SSE §2.18.5 + 工具结果 §2.18.7；portal 执行器 / Worker 与取消实际 abort 仍属后续切片；契约见 `docs/design/agent-api.md`）
+### 2.18 Agent API 面：`/api/agent/*`（已实现——切片 1 + 2 + 3a + 3b：5 个端点 + SSE §2.18.5 + 工具结果 §2.18.7 + portal 执行器/Worker 与取消实际 abort + 调用方工具中继；契约见 `docs/design/agent-api.md`）
 
-> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。**切片 1（`portal/src/agent-api.js`）实现 §2.18.1–§2.18.4 与 §2.18.6（建会话 / 续会话 / 查状态 / 历史 / 取消）：run 以 `executor='portal'`、`status='queued'` 与 `tool_snapshot` 创建，**不排入 `run_queue`**（尚无执行器）。切片 2（#1359）补上 §2.18.5（SSE 事件流——复用 §5 会话 SSE 传输、属主 token 限定，额外补发 pending `agent_tool_call`）与 §2.18.7（工具结果端点——CAS `pending → done|error` + `agent_tool_result` 事件 + 审计，同事务）。portal run 执行器 / Worker / `runToolLoop`、取消实际 abort，以及**写** pending `agent_tool_calls` 行的调用方工具中继仍是后续切片（见 `docs/design/agent-api.md` §9）。** 现有 session 路由拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。
+> 给调用方的独立对外 HTTP 面（Bearer `api_tokens` 且 `kind='agent_api'` + SSE；**不收 cookie**；**无容器执行**——run 在 portal 进程内用引擎库执行）。**切片 1（`portal/src/agent-api.js`）实现 §2.18.1–§2.18.4 与 §2.18.6（建会话 / 续会话 / 查状态 / 历史 / 取消）：run 以 `executor='portal'`、`status='queued'` 与 `tool_snapshot` 创建，**不排入 `run_queue`**（尚无执行器）。切片 2（#1359）补上 §2.18.5（SSE 事件流——复用 §5 会话 SSE 传输、属主 token 限定，额外补发 pending `agent_tool_call`）与 §2.18.7（工具结果端点——CAS `pending → done|error` + `agent_tool_result` 事件 + 审计，同事务）。切片 3a 已落地 portal run 执行器 / Worker / `runToolLoop` 与取消实际 abort（`portal/src/agent-run.js` + `portal/src/agent-run-worker.js`；见 `docs/design/agent-api.md` §9）。切片 3b 已落地调用方工具中继（`portal/src/agent-tools.js`）：模型发起的每一次工具调用会被写成一行 pending 的 `agent_tool_calls`，加**同 seq** 的 `agent_tool_call` 事件，加 `agent_api.tool_call` 审计——全部在同一个事务里——然后这个 run 就等下面的 §2.18.7。** 现有 session 路由拒绝 `agent_api` session（`origin='agent_api'`、`subject_type='agent_api'`），session 列表默认排除。
 
 #### 2.18.1 `POST /api/agent/sessions` — 创建 session（可选启动首个 run）
 
@@ -1494,9 +1494,10 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 - Body `{ok, content, error?}`（`ok` 必为布尔；`ok:false` 时 `error` 必给）⇒ `200 {call_id, status}`。仅属主 token；跨 token ⇒ `404 session_not_found`；`call_id` 不属于该会话 ⇒ `404 tool_call_not_found`。
 - CAS `pending → done|error`（并发败者重读按同规则裁决）。胜出那次写时，`agent_tool_result` 的 `run_events` 行（seq 由共享分配器发号、`client_event_id` 稳定）与 `agent_api.tool_result` 审计**同事务**写入（审计 `details` 只放 id/status/ok，绝不放结果正文）。
-- 胜出写入的 `agent_tool_result` 事件会推送在线 SSE 客户端（提交后 best-effort；漏推靠重连补发覆盖）。
+- 胜出写入的 `agent_tool_result` 事件会推送在线 SSE 客户端（提交后 best-effort；漏推靠重连补发覆盖）。它同时会叫醒同进程里等这一次调用的中继（`portal/src/agent-tools.js`），所以模型立即拿到结果，不必等兜底轮询（切片 3b）。
 - 同一规范化结果幂等 ⇒ `200`（不新增事件/审计）；对已解决的 call 回传不同结果 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`（不改行，迟到结果记 `agent_api.tool_result` 审计，`status=timeout|cancelled`）。
 - 结果正文入模型上下文前裁到 20 KiB（头 12 KiB + 尾 8 KiB，UTF-8 字节边界安全）（§6.4）。
+- 谁在这里等（切片 3b）：portal 执行器会中继模型发的每一次调用方工具调用——它写那行 pending（§2.18.5 的 `agent_tool_call` 事件就是同一个事务产出的），默认最多等 60s，拿不到回答就给模型一条**工具错误**（run 继续跑）。run 因任何原因收尾（取消、超时、崩溃、关闭、offboard）时，它仍 pending 的调用会被置 `cancelled`，之后回传到本端点会被拒 `409 tool_call_expired`。
 
 > 错误信封与通用码见 §1.1/§1.2；本面专属码（`session_not_found`、`tool_call_not_found`、`run_in_progress`、`no_active_run`、`tool_call_already_resolved`、`tool_call_expired`）与完整形状见 `docs/design/agent-api.md` §3。v1 没有 session 列表端点。
 
