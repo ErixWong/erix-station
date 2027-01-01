@@ -2988,7 +2988,7 @@ async function handleAdminApi(req, res, ctx, url) {
       let onboardingStatus;
       try {
         await client.query('BEGIN');
-        // 服务账号分支：不查 git host（无容器 ⇒ 无开户）、不强制 `git_host_id`。给了就必须存在且启用
+        // service 且未传 `git_host_id` ⇒ 不查 `git_hosts`、不强制 `git_host_id`（manager 无容器；reviewer 的容器由 onboarding 收敛，provision 侧不建 git 账号）。给了就必须存在且启用
         // （人类路径一字不动；service 带了带错的也不能默默忽略）。
         if (!isServiceCreate || gitHostId !== null) {
           const hostResult = await client.query(

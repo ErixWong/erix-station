@@ -1873,7 +1873,7 @@ function onboardingPoolForLlm(llmPool) {
     },
   };
   const dispatch = (sql, params = []) => {
-    if (sql.includes('SELECT o.fde_id, o.steps, u.fde_name, a.git_host_id')) {
+    if (sql.includes('SELECT o.fde_id, o.steps, u.fde_name, u.account_type, a.git_host_id')) {
       return onboarding.state === 'pending'
         ? { rows: [{ fde_id: 'u1', steps: structuredClone(onboarding.steps), fde_name: 'alice', git_host_id: 'git1' }] }
         : { rows: [] };
