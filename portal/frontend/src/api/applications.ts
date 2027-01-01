@@ -8,9 +8,9 @@
 // 三条硬口径：
 //   1. **归档不进书架**（§3.1「archived 对书架隐藏」）：归一化层直接把 `status === 'archived'` 的行剔掉，
 //      视图不判——判据只此一处，测试钉的是「卡片不存在」这个界面事实。
-//   2. **不认识的值不猜**（coach/market 同一条纪律）：`kind` 不在三值表 ⇒ 该行整行不进分组
-//      （画不出分组头就不进，比编一个分组诚实）；`status` 只认 archived 剔除，其余（含未知值）留在架上，
-//      因为「藏一行」比「多显一行」破坏性大。
+//   2. **不认识的值不猜**（coach/market 同一条纪律）：`kind` / `status` 不在表内 ⇒ 该行整行不进架
+//      （画不出分组头就不进，比编一个分组诚实；状态说不清就多显一行「能进」的入口，比藏一行危险）。
+//      只有一种退让：**`status` 键缺席**（旧后端还没这列）按 `active` 收——见 `normalizeApplication` 里的注释。
 //   3. **网络值全过归一化**：视图只吃 {@link ShelfApplication}，不碰 snake_case 原始键。
 import { api } from '../api';
 
@@ -65,10 +65,14 @@ export function normalizeApplication(raw: unknown): ShelfApplication | null {
   const id = strOrNull(v.id);
   const kind = oneOf(v.kind, APPLICATION_KINDS);
   if (id === null || kind === null) return null;
-  // status 缺键按 `active` 收（后端切片 3 落地前该列还不存在；「没说」的含义是「没归档」，
-  // 而不是「初始化中」——藏掉可见的应用比多显示一个状态字破坏性小）。
-  const status = oneOf(v.status, APPLICATION_STATUSES) ?? 'active';
-  if (status === 'archived') return null;
+  // `status` 的两种「没说」要分开（PR #1377 评审 ②）：
+  //   · **键缺席**（`undefined`，切片 3 落地前该列还不存在）⇒ 按 `active` 收——「没说这列」的含义是「没归档」，
+  //     而不是「初始化中」，藏掉一个可见的应用比多显一个状态字破坏性小；
+  //   · **键存在但值不在三值表内**（含 `null` / 空串 / `paused` 这类新值）⇒ **整行不进架**：
+  //     服务端明明说了，但说的这个值我们不认得——按 `active` 收会把「其实不可进入」的应用
+  //     当成可直接进入对话的样子，与 kind 同一条纪律（不猜）。
+  const status = v.status === undefined ? 'active' : oneOf(v.status, APPLICATION_STATUSES);
+  if (status === null || status === 'archived') return null;
   const displayName = strOrNull(v.display_name ?? v.displayName) ?? id;
   const repo =
     typeof v.repo_name === 'string' || typeof v.repoName === 'string'

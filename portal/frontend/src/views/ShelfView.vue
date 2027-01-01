@@ -34,6 +34,10 @@ const auth = useAuthStore();
 const apps = ref<ShelfApplication[]>([]);
 const loading = ref(false);
 const loadError = ref<string | null>(null);
+// 选中项的声明**必须在 `load()` 之前**（PR #1377 评审 ⑥ nit）：`load()` 里读 `selectedId.value`，
+// 现在靠「onMounted 晚于整段 setup」这个调用时序才不踩 TDZ；把正确性建在时序上，下一个
+// 在 `load()` 与 `onMounted` 之间插一行「顺手 await 一下」的人就会拿到 ReferenceError。
+const selectedId = ref<string | null>(null);
 /** 请求代次（MarketView 同款）：↻ 连点/登出后迟到回包不许盖新账。 */
 let loadSeq = 0;
 
@@ -73,7 +77,6 @@ const groups = computed(() =>
 );
 
 // ── 选中与详情 ────────────────────────────────────────────────────────────────
-const selectedId = ref<string | null>(null);
 const selected = computed<ShelfApplication | null>(
   () => apps.value.find((a) => a.id === selectedId.value) ?? null,
 );

@@ -928,6 +928,8 @@ export const en = {
       repo: 'Repository',
     },
     enterConversation: 'Enter conversation',
+    // Owner while `initializing`: no entry action, just why there is none (same wording line as `detail.initializing`).
+    enterUnavailable: 'Conversation entry unlocks once initialization completes.',
     readonlyHint: 'Read-only details: you are not the owner of this application.',
   },
   // Capability market, user side (views/MarketView.vue, issue #595;

@@ -12,8 +12,8 @@
 //   ⑤ 归档不进架：`status=archived` 的行不出卡片；整批都是归档 ⇒ 空态
 //   ⑥ 空态：空列表给空态文案（不是空白页）
 //   ⑦ 错误态：500 信封的服务端 message 原样上屏（role=alert）
-//   ⑧ 细节钉：加载恰好一次 GET；不认识的值不猜（未知 kind 不进架）；initializing 在详情标注；
-//      自定义 icon 按字形渲染
+//   ⑧ 细节钉：加载恰好一次 GET；不认识的值不猜（未知 kind / 未知 status 都不进架，缺键才按 active）；
+//      initializing 在详情标注且**不出**「进入对话」（评审 ④）；icon 三选一（预设键走 SVG / emoji 走字形 / 认不出回退 kind，评审 ①）
 //   ⑨ 双语成对：`shelf.*` 叶子键两边一致，zh 真中文、en 真英文
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
@@ -160,13 +160,33 @@ describe('② caption 在 icon 下方', () => {
       .toBeLessThan(cardHtml.indexOf(`shelf-caption-${MINE_PLAYGROUND.id}`));
   });
 
-  it('自定义 icon 按字形渲染；没给 icon 回退 kind 的站内 SVG（⑧ 同族判据）', async () => {
-    const { wrapper } = await mountShelf(json(200, { applications: ALL_APPS }));
+  it('自定义 icon 按字形渲染；预设键走站内 SVG；没给 icon 回退 kind 的图标（⑧ 同族判据）', async () => {
+    const preset = { ...MINE_PLAYGROUND, id: 'app_pres0000000000007', icon: 'flask' };
+    const { wrapper } = await mountShelf(json(200, { applications: [...ALL_APPS, preset] }));
+    // emoji ⇒ 文本字形（原样下发，不换成图）。
     expect(wrapper.get(`[data-test="shelf-icon-${MINE_PLAYGROUND.id}"]`).text()).toBe('🧪');
+    expect(wrapper.get(`[data-test="shelf-card-${MINE_PLAYGROUND.id}"]`).find('[data-test="app-icon"]').exists()).toBe(false);
+    // 预设键 ⇒ 走 `AppIcon`，**不许把键名当字形打印**（PR #1377 评审 ①：旧写法卡上写的是 `flask` 这个单词）。
+    const presetCard = wrapper.get(`[data-test="shelf-card-${preset.id}"]`);
+    expect(presetCard.get('[data-test="app-icon"]').attributes('data-icon')).toBe('flask');
+    expect(wrapper.get(`[data-test="shelf-icon-${preset.id}"]`).text()).not.toContain('flask');
     // MINE_IDEA 没有 icon ⇒ 卡片里是 AppIcon 的 svg（data-icon 按 kind 回退）。
     const ideaCard = wrapper.get(`[data-test="shelf-card-${MINE_IDEA.id}"]`);
     expect(ideaCard.find('[data-test="app-icon"]').exists()).toBe(true);
     expect(ideaCard.get('[data-test="app-icon"]').attributes('data-icon')).toBe('bulb');
+  });
+
+  it('认不出的 icon（托管图引用 / 未知键名）回退 kind 图标，不打印原文（评审 ①）', async () => {
+    const hosted = { ...MINE_IDEA, id: 'app_host0000000000008', icon: 'appicons/ab12cd34.png' };
+    const unknown = { ...MINE_IDEA, id: 'app_unkn0000000000009', icon: 'widget' };
+    const proto = { ...MINE_IDEA, id: 'app_prot0000000000010', icon: 'constructor' };
+    const { wrapper } = await mountShelf(json(200, { applications: [hosted, unknown, proto] }));
+    for (const app of [hosted, unknown, proto]) {
+      const iconSlot = wrapper.get(`[data-test="shelf-icon-${app.id}"]`);
+      // 三种认不出的值 ⇒ 全部回退 idea 的 kind 图标（bulb），且 icon 位不出现原文。
+      expect(iconSlot.get('[data-test="app-icon"]').attributes('data-icon'), app.icon).toBe('bulb');
+      expect(iconSlot.text(), app.icon).toBe('');
+    }
   });
 });
 
@@ -194,11 +214,27 @@ describe('③ owner 的 writable 入口', () => {
   it('详情面板渲染 owner 名/仓库/更新时间（下发什么显什么）', async () => {
     const { wrapper } = await mountShelf(json(200, { applications: ALL_APPS }));
     await select(wrapper, MINE_IDEA.id);
-    expect(wrapper.get('[data-test="shelf-detail-repo"]').text()).toBe('acme/one');
+    // 仓库行是 `host/org/name` 三段（评审 ③：旧写法只拼了 org/name，丢了 host）。
+    expect(wrapper.get('[data-test="shelf-detail-repo"]').text()).toBe('git.test/acme/one');
     await select(wrapper, OTHER_PROJECT.id);
     expect(wrapper.get('[data-test="shelf-detail-owner"]').text()).toBe('bob');
     // 缺 updated_at ⇒ 「—」而不是空（不编值）。
     expect(wrapper.get('[data-test="shelf-detail-updated"]').text()).toBe('—');
+  });
+
+  it('仓库缺段就跳段：没 host ⇒ `org/name`；name 为空 ⇒ `host/org`；只剩 branch ⇒ 整段不出', async () => {
+    const noHost = { ...MINE_IDEA, id: 'app_nojs0000000000012', repo_host: undefined };
+    // `repo_name: ''` 仍是「说了」⇒ 成段，但 name 段收为 null ⇒ 只拼 host/org（不拖一个空尾斜杠）。
+    const emptyName = { ...MINE_IDEA, id: 'app_nonm0000000000013', repo_name: '', repo_branch: undefined };
+    // 只有 branch 不算「绑定了仓库」（`normalizeApplication` 要求至少有个 repo_name）⇒ 整段不出。
+    const onlyBranch = { ...MINE_IDEA, id: 'app_br000000000000014', repo_org: undefined, repo_name: undefined };
+    const { wrapper } = await mountShelf(json(200, { applications: [noHost, emptyName, onlyBranch] }));
+    await select(wrapper, noHost.id);
+    expect(wrapper.get('[data-test="shelf-detail-repo"]').text()).toBe('acme/one');
+    await select(wrapper, emptyName.id);
+    expect(wrapper.get('[data-test="shelf-detail-repo"]').text()).toBe('git.test/acme');
+    await select(wrapper, onlyBranch.id);
+    expect(exists(wrapper, 'shelf-detail-repo')).toBe(false);
   });
 
   it('initializing 的应用在详情标注初始化中（⑧）', async () => {
@@ -206,6 +242,39 @@ describe('③ owner 的 writable 入口', () => {
     const { wrapper } = await mountShelf(json(200, { applications: [initializing] }));
     await select(wrapper, initializing.id);
     expect(wrapper.get('[data-test="shelf-detail-initializing"]').text()).toContain('初始化中');
+  });
+
+  it('initializing 的 owner 也不出「进入对话」（文案与入口不矛盾，评审 ④）', async () => {
+    const initializing = { ...MINE_PLAYGROUND, id: 'app_init0000000000005', status: 'initializing' };
+    const { wrapper } = await mountShelf(json(200, { applications: [initializing] }));
+    await select(wrapper, initializing.id);
+    // 按钮整段不出（不是 disabled）：点下去只会是一跳不存在的会话。
+    expect(exists(wrapper, 'shelf-enter')).toBe(false);
+    // 但要说人话：为什么没有入口。
+    expect(wrapper.get('[data-test="shelf-enter-unavailable"]').text())
+      .toBe('初始化完成后才能进入对话。');
+    // 也不拿「你不是属主」的只读说明冒充（他是属主）。
+    expect(exists(wrapper, 'shelf-readonly-hint')).toBe(false);
+    // 状态文案与上面那句共存且不打架（同一件事只说一遍口径，不互相矛盾）。
+    expect(wrapper.get('[data-test="shelf-detail-initializing"]').text()).toContain('初始化中');
+  });
+
+  it('就绪（active）的 owner 照旧出「进入对话」：初始化门不改正常路径', async () => {
+    const { wrapper } = await mountShelf(json(200, { applications: [MINE_PLAYGROUND] }));
+    await select(wrapper, MINE_PLAYGROUND.id);
+    expect(wrapper.get('[data-test="shelf-enter"]').text()).toBe('进入对话');
+    expect(exists(wrapper, 'shelf-enter-unavailable')).toBe(false);
+  });
+
+  it('initializing 且非 owner ⇒ 只给只读说明，不叠加「初始化」那句（两种缺席原因不串）', async () => {
+    const initializingOther = {
+      ...OTHER_PROJECT, id: 'app_init0000000000011', kind: 'idea', status: 'initializing', owner_user_id: 'u-other',
+    };
+    const { wrapper } = await mountShelf(json(200, { applications: [initializingOther] }));
+    await select(wrapper, initializingOther.id);
+    expect(exists(wrapper, 'shelf-enter')).toBe(false);
+    expect(exists(wrapper, 'shelf-readonly-hint')).toBe(true);
+    expect(exists(wrapper, 'shelf-enter-unavailable')).toBe(false);
   });
 });
 
@@ -264,6 +333,18 @@ describe('⑧ 请求与不认识的值', () => {
     const { wrapper } = await mountShelf(json(200, { applications: [weird] }));
     expect(exists(wrapper, `shelf-card-${weird.id}`)).toBe(false);
     expect(exists(wrapper, 'shelf-empty')).toBe(true);
+  });
+
+  it('未知 status 的行也不进架（与 kind 同一条纪律，评审 ②：旧写法把它洗成 active）', async () => {
+    const paused = { ...MINE_PLAYGROUND, id: 'app_paus0000000000015', status: 'paused', display_name: 'Paused D' };
+    const legacy = { ...MINE_IDEA, id: 'app_lega0000000000016', display_name: 'Legacy E', status: undefined };
+    // 夹具经 `JSON.stringify` 上桩 ⇒ `status: undefined` 在报文里就是**没这个键**（真·旧后端形状），
+    // 归一化层那边的缺键行为另在 `api/applications.spec.ts` 用 `Object.hasOwn` 自证过。
+    const { wrapper } = await mountShelf(json(200, { applications: [paused, legacy] }));
+    expect(exists(wrapper, `shelf-card-${paused.id}`)).toBe(false);
+    expect(wrapper.html()).not.toContain('Paused D');
+    // 缺键的那条照旧在架上（不退化成「看不见」）。
+    expect(exists(wrapper, `shelf-card-${legacy.id}`)).toBe(true);
   });
 });
 

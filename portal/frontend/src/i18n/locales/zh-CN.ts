@@ -932,6 +932,8 @@ export const zhCN = {
       repo: '代码仓库',
     },
     enterConversation: '进入对话',
+    // 初始化中的 owner：不给入口，只说为什么没有入口（与 `detail.initializing` 同口径，不重复一遍完整描述）。
+    enterUnavailable: '初始化完成后才能进入对话。',
     readonlyHint: '只读详情：你不是这个应用的属主。',
   },
   // 能力市场·用户面（views/MarketView.vue，issue #595；契约 docs/design/capability-market.md §8）。
