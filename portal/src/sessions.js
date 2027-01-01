@@ -50,6 +50,9 @@ import * as llm from './llm.js';
 // home/cache 之外的 jail 子目录）这一支照旧带 `allowed` 报出。`provisioner.js` 也仍是它的消费者。
 import { JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
+// #1244 切片 3：会话主体解析器（application-shelf §5.3）。方向单向：sessions.js → subject-resolver.js
+// （后者零 import，错误载体 SubjectError 在这里翻成 SessionError，HTTP 形状零新映射分支）。
+import { resolveSessionSubject, defaultSubjectDeps, SubjectError } from './subject-resolver.js';
 
 export class SessionError extends Error {
   constructor(code, message, { httpStatus = 400, details, en } = {}) {
@@ -472,8 +475,20 @@ export async function listSessionsPaged(
  * 校验 `~/projects/<name>` 形态（validateSessionCwd）→ 目录存在性确保（不存在则 mkdir，
  * 「＋新建目录」语义；直写 FDE 家目录 bind mount <userSpaceRoot>/<fde>/projects/<name>）。
  * projects 表写入路径已退役：不再要求/不再写 project_id（列留档，迁移 0008 解除 NOT NULL）。
+ *
+ * #1244 切片 3（application-shelf §5.3）：入参带 `subjectType`（+`subjectId`/`mode`）⇒ **一律走主体解析器**
+ *   校验授权并派生 cwd（不接受任意 cwd；不认识/未授权/已归档的主体当场拒）；落库写
+ *   `subject_type/subject_id/mode`（列见迁移 0075）。**不带 subjectType 的既有 cwd 路径逐字不变**
+ *   ——一次性切换与旧端点退役归迁移切片（§8.5），不在本单；agent_api 的创建路径（agent-api.js 自带
+ *   INSERT）也不经过这里，行为逐字不变。
  */
-export async function createSession(pool, { userId, projectId, title, config }) {
+export async function createSession(pool, { userId, projectId, title, config, subjectType, subjectId, mode, subjectDeps }) {
+  // 判空口径（#1379 评审）：统一 `String(...).trim()`——**空串与纯空白串一律当「没带」**⇒ 走既有 cwd 路径
+  //   （与旧客户端 '' 字段的既有行为逐字一致，不给空白串开第二把尺）；非空但类型不对（数字/布尔等）
+  //   原样交给解析器，由它的 typeof 判据当场 400 `validation_failed`（field=subject_type，fail-loud）。
+  if (subjectType != null && String(subjectType).trim() !== '') {
+    return createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps });
+  }
   const cwd = validateSessionCwd(projectId);
   const name = CWD_RE.exec(cwd)[1];
   if (title !== undefined && (typeof title !== 'string' || title.length > 200)) {
@@ -514,6 +529,42 @@ export async function createSession(pool, { userId, projectId, title, config }) 
      VALUES ($1, $2, $3, $4)
      RETURNING id, user_id, project_id, cwd, title, title_source, ${llm.sessionBoundModelSelectSql('chat_sessions.user_id')}, status, last_seq, created_at, updated_at`,
     [userId, cwd, title ?? '', titleSource],
+  );
+  return rowToSession(res.rows[0]);
+}
+
+/**
+ * #1244 切片 3：主体驱动建会话（application-shelf §5.1/§5.3）。
+ * 与旧 cwd 路径的差异都是设计而非疏漏：
+ *   ① cwd 由解析器派生（§5.3「arbitrary cwd is not accepted」），**不再 mkdir**——「＋新建目录」语义随旧端点退役
+ *      （§8.5 一次性切换；应用目录的创建归注册表 API 切片）。
+ *   ② agent_api/legacy 等主体 cwd 合法地为 NULL（无 workspace），所以不查 fde_name、不需要 userSpaceRoot。
+ *   ③ title 规则与旧路径逐字同款（显式传 = 'manual'，缺省 'auto'，≤200 字符）。
+ * SubjectError → SessionError：同 code/httpStatus/details/en，http.js 既有 SessionError 映射零改动。
+ */
+async function createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps }) {
+  if (title !== undefined && (typeof title !== 'string' || title.length > 200)) {
+    throw new SessionError('validation_failed', 'title 必须为 ≤200 字符的字符串', { en: 'title must be a string of at most 200 characters', details: { field: 'title' } });
+  }
+  let resolved;
+  try {
+    resolved = await resolveSessionSubject({
+      subjectType, subjectId, mode, actorId: userId, deps: subjectDeps ?? defaultSubjectDeps(pool),
+    });
+  } catch (err) {
+    if (err instanceof SubjectError) {
+      throw new SessionError(err.code, err.message, { httpStatus: err.httpStatus, details: err.details, en: err.en });
+    }
+    throw err;
+  }
+  const titleSource = title === undefined ? 'auto' : 'manual';
+  // issue #1081 口径同上：不写 `model` 列，DTO 由派生子查询给；origin 按解析器声明（agent_api 主体 =
+  // 'agent_api'，其余 = 缺省 'human'，与列 DEFAULT 同值 ⇒ 人机主体行为与列默认逐字一致）。
+  const res = await pool.query(
+    `INSERT INTO chat_sessions (user_id, cwd, title, title_source, subject_type, subject_id, mode, origin)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     RETURNING id, user_id, project_id, cwd, title, title_source, ${llm.sessionBoundModelSelectSql('chat_sessions.user_id')}, status, last_seq, created_at, updated_at`,
+    [userId, resolved.cwd, title ?? '', titleSource, resolved.subject_type, resolved.subject_id, resolved.mode, resolved.origin ?? 'human'],
   );
   return rowToSession(res.rows[0]);
 }
