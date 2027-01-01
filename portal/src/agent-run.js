@@ -238,7 +238,8 @@ export function createPortalRunExecutor(opts = {}) {
       return;
     }
     if (msg.type === MSG.TOOL_CALL) {
-      // 3b：caller 工具中继（见 handleToolCall）——不排队，因为等结果最长 60s，不能顶住串行链上的 store 通道。旧 3a 桩绝不让 Worker 悬挂。
+      // 3b：caller 工具中继（见 handleToolCall）——故意不进 entry.chain 串行链：
+      // 等结果最长 60s，排在链上会把 Worker 的主线程 DB 通道（store 代理）与事件上报全顶住。
       handleToolCall(runId, msg);
       return;
     }
