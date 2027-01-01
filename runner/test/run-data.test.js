@@ -377,6 +377,8 @@ test('prepareDelegationDirs：根目录保持 agentd 的 0775（helper 不得 ch
   // ② 三个**子**目录曾建为 0700（issue #1373）：子目录属主 worker(1002)，agentd 以 erix-agentd(1001)
   //    运行、与 worker 同组 eric(gid 1000)；0700 无组权限 ⇒ agentd 无法读/写/删名册与租约文件 ⇒
   //    detached 子终态写不进名册、租约永不释放。0770（组 rwx）才是 user-space.md §6.2 的规定口径。
+  // ⚠ 本单测与测试进程同 uid/gid，无法模拟 agentd(1001) 的真实访问（同 uid 下 0700 也不会 EPERM）；
+  //    真实 uid 差异由真机 e2e 覆盖；异属主遗留目录不迁移已在 run-data.js 注释写明（#1375 复评提醒）。
   const { home, env, cleanup } = makeEnv();
   const originalUmask = process.umask(0o002);
   try {

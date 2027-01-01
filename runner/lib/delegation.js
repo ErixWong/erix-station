@@ -347,8 +347,15 @@ export function createStationDelegation(o = {}) {
   /**
    * issue #1373：在共享 `leaseDir` 里找 `runId` 的租约获取时刻（`acquiredAt`）。
    * 只认合法槽位文件（`/^slot-(0|[1-9][0-9]*)\.lock$/`，与 capacity.js 的 `SLOT_FILE_PATTERN` 同形状；
-   * `.tmp-*` 与其他文件一律忽略），解析 JSON，取 `holder.runId === runId` 且 `acquiredAt` 为数字的那份。
+   * `.tmp-*` 与其他文件一律忽略），解析 JSON，取 `holder.runId === runId` 且 `acquiredAt` 为**有限**数字的那份。
    * 目录不存在 / 读取失败 / JSON 解析失败 / 无匹配 ⇒ 一律 `undefined`（保守，不抛）。
+   *
+   * issue #1375（PR #1374 复评 P3）：`acquiredAt` 必须再过 `Number.isFinite`——槽位文件是盘上 JSON，
+   * `JSON.parse('-1e400')` 会得到 `-Infinity`（`1e400` ⇒ `+Infinity`，同理 NaN），它们 typeof 仍是
+   * `number`。这类**非有限时间戳**与「读不懂」同类：上游 capacity 谓词对非有限 `now`/时间戳一律拒绝
+   * （roster `parseRosterFile` 对 `updatedAt` 同样要求有限），这里若放行，`-Infinity` 会被算成
+   * `clock() - (-Infinity) = +Infinity > 阈值` ⇒ 一个时间戳不可信的租约被**误判超龄判死**并回收。
+   * 保守忽略（答 `undefined` ⇒ fail-safe 保留）与「半写/损坏跳过」口径一致：不可信 ≠ 超龄。
    */
   const SLOT_LEASE_FILE_PATTERN = /^slot-(0|[1-9][0-9]*)\.lock$/u;
   const findLeaseAcquiredAt = (runId) => {
@@ -366,7 +373,9 @@ export function createStationDelegation(o = {}) {
       } catch {
         continue; // 半写 / 损坏 / 读不了：跳过（保守），不影响继续找其他槽
       }
-      if (holder && typeof holder === 'object' && holder.runId === runId && typeof holder.acquiredAt === 'number') {
+      if (holder && typeof holder === 'object' && holder.runId === runId
+        && typeof holder.acquiredAt === 'number' && Number.isFinite(holder.acquiredAt)) {
+        // issue #1375：非有限（-Infinity/+Infinity/NaN，JSON 字面量 `-1e400`/`1e400` 可产出）一律保守忽略。
         return holder.acquiredAt;
       }
     }
