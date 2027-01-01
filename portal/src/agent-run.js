@@ -331,7 +331,7 @@ export function createPortalRunExecutor(opts = {}) {
   function requestCancel(runId) {
     const entry = live.get(runId);
     if (!entry || entry.abortSent) return;
-    entry.abortSent = true;
+    entry.abortSent = true; // 占位阶段 handle 可能为 null：先标记待发，`startWorker` 挂上 handle 后会补发 abort（评审 P1）。
     try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
   }
 
@@ -414,9 +414,27 @@ export function createPortalRunExecutor(opts = {}) {
     }
 
     const init = { runId, sessionId, storeKey: sessionId, provider: providerCfg, toolDeclarations: [], timeouts: opts.providerTimeouts, resourceLimits: { maxOldGenerationSizeMb } };
-    const handle = spawnWorker(init, { onMessage: makeMessageHandler(runId), onExit: (info) => enqueue(runId, () => onWorkerExit(runId, info)) });
+    // 缺口(P2)：spawnWorker 同步抛（真 Worker 构造/选项非法）⇒ 不能把 starting 占位留在 live
+    // （否则 tick 只 warn、backstop 因在 live 而跳过 ⇒ 永久 running 占并发）。catch 后终态 + 清占位。
+    let handle;
+    try {
+      handle = spawnWorker(init, { onMessage: makeMessageHandler(runId), onExit: (info) => enqueue(runId, () => onWorkerExit(runId, info)) });
+    } catch (err) {
+      entry.finalizing = true;
+      log.warn?.(`[agent-run] spawnWorker 抛 ${runId}：${err?.message ?? err}`);
+      await finalizeTerminal(runId, {
+        sessionId, userId, state: 'failed', termination: { reason: 'failed' }, usage: null, rounds: 0,
+        error: { code: 'worker_spawn_failed', message: String(err?.message ?? err), retryable: false },
+        finalText: '', finalTextFallback: false, textualizedToolCall: false,
+      });
+      settleRun(runId);
+      return;
+    }
     entry.handle = handle;
     entry.starting = false;
+    // 缺口(P1)：resolve 期间取消已到（requestCancel 置了 abortSent 但当时 handle 为 null、abort 没送达），
+    // 挂上 handle 后必须立刻补发——否则新 Worker 会跑到底/超时，而后续轮询因 abortSent 已 true 提前 return。
+    if (entry.abortSent) { try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ } }
     armWallTimer(runId);
   }
 

@@ -598,3 +598,50 @@ test('缺口#4：stream 碎片后取消 ⇒ run_end 含 partial_text；round_end
   const runEnd2 = fp.state.events.find((e) => e.type === 'run_end' && e.run_id === runId2).payload;
   assert.ok(runEnd2.partial_text === undefined, 'round_end 后不再重复写 partial_text');
 });
+
+test('缺口(P1)：resolve 挂起期间取消 ⇒ resolve 后新 Worker 立刻收到 abort（取消不丢、不跑到底）', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const resolveProvider = async () => { await gate; return { baseUrl: 'http://gw', apiKey: 'k', model: 'gpt' }; };
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG, resolveProvider });
+  const { runId } = seedRun(fp, { userId });
+  const t1 = ex.tick(); // 拾取→占位→卡在 resolve
+  await new Promise((r) => setImmediate(r));
+  assert.ok(ex.__live.get(runId)?.starting === true, '处于 starting 占位');
+  // 用户在 resolve 期间取消：DB 置 cancelling，下一拍 tick → requestCancel（handle 仍 null，只能标记）。
+  fp.state.runs.get(runId).status = 'cancelling';
+  await ex.tick();
+  assert.ok(ex.__live.get(runId)?.abortSent === true, '占位阶段已记 abortSent');
+  assert.ok(!registry.get(runId), 'resolve 未释放前 Worker 未起');
+  release(); await t1; // resolve 完成 → 起 Worker → 立刻补发 abort
+  const h = registry.get(runId);
+  assert.ok(h, 'Worker 起了');
+  assert.equal(h.sentAbort, true, 'resolve 后立刻补发了 abort（取消没丢）');
+  // 按 abort 终态收敛（finished + aborted）。
+  await h.emitTerminal({ status: 'terminal', termination: { reason: 'aborted' }, usage: null, rounds: 1, finalText: '' });
+  assert.equal(fp.state.runs.get(runId).status, 'finished');
+  assert.equal(fp.state.runs.get(runId).termination.reason, 'aborted');
+});
+
+test('缺口(P2)：spawnWorker 同步抛 ⇒ run failed(worker_spawn_failed)，live 归零、后续可拾取', async () => {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const spawnThrow = () => { throw new Error('spawn boom'); };
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker: spawnThrow, timers: immediateTimers(), log: NO_LOG });
+  const { runId } = seedRun(fp, { userId });
+  await ex.tick();
+  const r = fp.state.runs.get(runId);
+  assert.equal(r.status, 'failed', '起 Worker 抛 ⇒ 终态 failed，不留永久 running');
+  assert.equal(r.error.code, 'worker_spawn_failed');
+  assert.equal(ex.activeCount(), 0, '占位已清，释放并发');
+  assert.equal(fp.state.events.filter((e) => e.type === 'run_end' && e.run_id === runId).length, 1);
+  // 并发未被永久占用：再种一条 queued，用正常 spawn 的新执行器能拾起。
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex2 = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  const { runId: runId2 } = seedRun(fp, { userId });
+  await ex2.tick();
+  assert.ok(registry.get(runId2), '后续 queued 能被拾取（并发没被永久占）');
+});
