@@ -4916,6 +4916,7 @@ async function handlePostMessage(req, res, ctx, sessionId) {
         content,
         attachments,
         record,
+        config: ctx.config, // 应用货架片 10：入队点复验的拷盘在盘判需要 userSpaceRoot（人机发送腿传全量）
         // issue #905：第二道预检（绑定的模型 id 还在不在网关里）要的网关 client **本体**：llm.js 的
         // `model_info.id → model_name` TTL 缓存按 client 对象身份分槽（同 §9.5 心跳对账的接线红线）
         // ⇒ 只许原样透传 `ctx.llmGateway`，包一层缓存就失效。网关不可达一律放行（fail-open）。
@@ -8109,6 +8110,7 @@ async function handleInternal(req, res, ctx, url) {
     try {
       const ticket = await internal.claimRun(ctx.pool, {
         container, user, capacity, holdMs, baseDomain: ctx.config.baseDomain, signal: ac.signal, log: ctx.log,
+        userSpaceRoot: ctx.config.userSpaceRoot, // 应用货架片 10：claim 点的只读复验需要宿主根才能查拷盘在盘（缺则降级）
       });
       if (!ticket) {
         res.writeHead(204);
