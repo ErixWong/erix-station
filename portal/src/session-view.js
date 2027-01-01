@@ -97,13 +97,14 @@ function timestamp(value) {
 export function compareTranscriptRows(a, b) {
   const roundDiff = Number(a.round) - Number(b.round);
   if (Number.isFinite(roundDiff) && roundDiff !== 0) return roundDiff;
-  // 同 round：先按共享持久化追加序（append_seq，迁移 0016）决胜——created_at 存在同值/缺失，
-  // 不能可靠还原同轮内顺序。两行都有可比较的 append_seq 才用它；否则（缺一方）回退 created_at。
-  const seqCmp = compareAppendSeq(a.append_seq, b.append_seq);
-  if (seqCmp !== null && seqCmp !== 0) return seqCmp;
+  // 同 round：二级键 = created_at（#339 契约：时钟回拨等 created_at 与 append_seq 不一致时以时间为准）。
   const aTime = timestamp(a.created_at);
   const bTime = timestamp(b.created_at);
   if (aTime !== null && bTime !== null && aTime !== bTime) return aTime - bTime;
+  // created_at 相等或缺失/无法比较 ⇒ 用共享持久化追加序 append_seq（迁移 0016）作 tie-break。
+  // 这是 cp-2701011054 P2：同 round、ts 相等/缺失时，靠 append_seq 让输入行先于同轮 assistant 行。
+  const seqCmp = compareAppendSeq(a.append_seq, b.append_seq);
+  if (seqCmp !== null && seqCmp !== 0) return seqCmp;
   return 0;
 }
 
