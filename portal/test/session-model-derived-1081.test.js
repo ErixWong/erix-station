@@ -175,12 +175,13 @@ test('#1081① 有 active 绑定：getSession / listSessions / createSession / u
   }
 });
 
-test('#1081①b 源层面钉「五处共用片段常量」：sessions.js 五处 + internal.js 一处，零手写 SQL 副本', () => {
+test('#1081①b 源层面钉「六处共用片段常量」：sessions.js 六处 + internal.js 一处，零手写 SQL 副本', () => {
   const sessionsSrc = fs.readFileSync(new URL('../src/sessions.js', import.meta.url), 'utf8');
   const internalSrc = fs.readFileSync(new URL('../src/internal.js', import.meta.url), 'utf8');
   const calls = (src) => (src.match(/sessionBoundModelSelectSql\(/g) ?? []).length;
-  // sessions.js：fetchSession / listSessions / INSERT RETURNING / updateSession / ai-title UPDATE
-  assert.equal(calls(sessionsSrc), 5, 'sessions.js 恰好五处引用片段工厂');
+  // sessions.js：fetchSession / listSessions / 旧 cwd 路径 INSERT RETURNING / createSubjectSession INSERT RETURNING
+  //   （#1244 切片 3 新增：主体建会话路径照旧复用片段工厂 ⇒ 计数 5→6，不是手写 SQL 副本）/ updateSession / ai-title UPDATE
+  assert.equal(calls(sessionsSrc), 6, 'sessions.js 恰好六处引用片段工厂');
   assert.equal(calls(internalSrc), 1, 'internal.js claim 的 run SELECT 用同一片段');
   // rowToSession 取派生列走常量；且写入侧的 `model !== undefined` 校验已整块删掉（判据 3）
   assert.ok(sessionsSrc.includes('r[llm.SESSION_BOUND_MODEL_COLUMN]'), 'rowToSession 取派生列常量');

@@ -483,7 +483,10 @@ export async function listSessionsPaged(
  *   INSERT）也不经过这里，行为逐字不变。
  */
 export async function createSession(pool, { userId, projectId, title, config, subjectType, subjectId, mode, subjectDeps }) {
-  if (subjectType !== undefined && subjectType !== null && subjectType !== '') {
+  // 判空口径（#1379 评审）：统一 `String(...).trim()`——**空串与纯空白串一律当「没带」**⇒ 走既有 cwd 路径
+  //   （与旧客户端 '' 字段的既有行为逐字一致，不给空白串开第二把尺）；非空但类型不对（数字/布尔等）
+  //   原样交给解析器，由它的 typeof 判据当场 400 `validation_failed`（field=subject_type，fail-loud）。
+  if (subjectType != null && String(subjectType).trim() !== '') {
     return createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps });
   }
   const cwd = validateSessionCwd(projectId);

@@ -24,7 +24,12 @@
 //   getSystemSubject(id) → { id, owner_user_id, cwd? } | null          平台内部系统对象（§5.3）
 //   getLegacySubject(id) → { id, user_id } | null                      legacy 主体（旧 cwd 或旧会话 id）
 //   isPlatformAdmin(id) → boolean                                       （可选）管理员判定
-// 行查询失败（表未迁移等）⇒ 500 `subject_source_invalid`，fail-closed：查不到真相就不建会话。
+// 两类「查不到真相」的响亮拒绝分开定口径（#1379 评审，都 fail-closed，绝不静默放行）：
+//   ① resolver 标了 `defaultDepsWired: false`（查询实现属后续切片，`defaultSubjectDeps` 未接线）
+//     且缺注入 ⇒ **501 `subject_type_unavailable`**（与 documentation 同形：该类型在现部署上不可用，
+//     不是服务器坏了）；evaluation / system / legacy 属这类。
+//   ② 已接线类型（application/macro/agent_api）缺注入，或行查询自身抛错（表未迁移等）
+//     ⇒ **500 `subject_source_invalid`**（部署/接线配置错）。
 
 /** 主体类型注册表的键集合（§5.3 的 v1 类型清单；future 见文件尾注）。 */
 export const SUBJECT_TYPES = Object.freeze(['application', 'evaluation', 'macro', 'system', 'documentation', 'agent_api', 'legacy']);
@@ -101,6 +106,7 @@ const RESOLVERS = {
     availableInV1: true,
     modes: ['writable', 'readonly'],
     requiredDeps: ['getApplication', 'getUser'],
+    defaultDepsWired: true,
     visibility: 'owner_and_direct_supervisor_readonly',
     newSessionAllowed: applicationLifecycleOpen,
     newRunAllowed: applicationLifecycleOpen,
@@ -126,10 +132,13 @@ const RESOLVERS = {
 
   // evaluation（§5.3/§9.2）：评审/checker agent 的任务主体；解析器给评审 workspace（可写副本）+ 只读 projects_ro 根；
   //   可见性 reviewer/admin；**没有 application-owner 会话语义**（申请人对该主体无会话）。
+  //   `defaultDepsWired: false` —— 查询实现属后续切片（checklist-gate），`defaultSubjectDeps` 未接线 ⇒
+  //   公开端点上 deps 缺失报 **501 `subject_type_unavailable`**（未接线 ≠ 服务器坏了 500），fail-closed 不变。
   evaluation: {
     availableInV1: true,
     modes: ['writable'],
     requiredDeps: ['getEvaluation'],
+    defaultDepsWired: false,
     visibility: 'reviewer_and_admin',
     newSessionAllowed: (subject) => subject != null,
     newRunAllowed: (subject) => subject != null,
@@ -146,15 +155,19 @@ const RESOLVERS = {
 
   // macro（§5.3）：宏会话与 review:<macroRunId> 审查会话都映射到这里；
   //   解析器给**既有** cwd/workspace（不新造路径），可见性限属主（宏审查会话不静默并入属主应用会话）。
+  //   mode（§5.1 硬边界）：`readonly` = 挂载级只读**副本**（projects_ro）——macro 复用既有可写 workspace、
+  //   没有 ro 副本 ⇒ 只开放 `writable`；请求 readonly → 403 `mode_not_allowed`（#1379 评审）。
   macro: {
     availableInV1: true,
-    modes: ['writable', 'readonly'],
+    modes: ['writable'],
     requiredDeps: ['getMacroRun'],
+    defaultDepsWired: true,
     visibility: 'owner_only',
     newSessionAllowed: (subject) => subject != null,
     newRunAllowed: (subject) => subject != null,
     fetchSubject: ({ subjectId, deps }) => deps.getMacroRun(subjectId),
     async authorize({ mode, actorId, subject, deps }) {
+      if (mode !== undefined && mode !== 'writable') throw modeNotAllowed(mode, ['writable'], 'macro');
       if (subject.user_id !== actorId && !(deps.isPlatformAdmin ? await deps.isPlatformAdmin(actorId) : false)) {
         throw forbidden('macro');
       }
@@ -164,24 +177,28 @@ const RESOLVERS = {
           en: 'macro subject carries no existing workspace cwd',
         });
       }
-      return { mode: mode ?? 'writable', cwd: subject.cwd, allowed_roots: [subject.cwd] };
+      return { mode: 'writable', cwd: subject.cwd, allowed_roots: [subject.cwd] };
     },
   },
 
   // system（§5.3）：平台/系统工作会话（非 macro/evaluation/application）；user_id 仍是真实属主/服务账号；
   //   可见性收紧到平台内部，**永不上 bookshelf**。
+  //   mode 同 macro 口径（§5.1：readonly = 挂载级只读副本，system 没有 ro 副本）⇒ 只开放 `writable`，
+  //   请求 readonly → 403 `mode_not_allowed`（#1379 评审）。
   system: {
     availableInV1: true,
-    modes: ['writable', 'readonly'],
+    modes: ['writable'],
     requiredDeps: ['getSystemSubject'],
+    defaultDepsWired: false, // 表属后续切片；未接线 ⇒ 501（见 evaluation 同款注释）
     visibility: 'internal_only',
     newSessionAllowed: (subject) => subject != null,
     newRunAllowed: (subject) => subject != null,
     fetchSubject: ({ subjectId, deps }) => deps.getSystemSubject(subjectId),
     async authorize({ mode, actorId, subject, deps }) {
+      if (mode !== undefined && mode !== 'writable') throw modeNotAllowed(mode, ['writable'], 'system');
       const admin = deps.isPlatformAdmin ? await deps.isPlatformAdmin(actorId) : false;
       if (subject.owner_user_id !== actorId && !admin) throw forbidden('system');
-      return { mode: mode ?? 'writable', cwd: subject.cwd ?? null, allowed_roots: subject.cwd ? [subject.cwd] : [] };
+      return { mode: 'writable', cwd: subject.cwd ?? null, allowed_roots: subject.cwd ? [subject.cwd] : [] };
     },
   },
 
@@ -192,6 +209,7 @@ const RESOLVERS = {
     availableInV1: false,
     modes: ['writable', 'readonly'],
     requiredDeps: ['getApplication', 'isPlatformAdmin'],
+    defaultDepsWired: false, // v1 不开（availableInV1=false 先拦），接线状态也如实标未接线
     visibility: 'reviewer_and_admin',
     newSessionAllowed: () => false,
     newRunAllowed: () => false,
@@ -209,6 +227,7 @@ const RESOLVERS = {
     availableInV1: true,
     modes: ['writable'],
     requiredDeps: ['getToken'],
+    defaultDepsWired: true,
     visibility: 'token_owner_only',
     newSessionAllowed: (subject) => subject != null,
     newRunAllowed: (subject) => subject != null && subject.revoked_at == null,
@@ -223,13 +242,16 @@ const RESOLVERS = {
   },
 
   // legacy（§3.3/§5.3/§12）：迁移映射不到主体的旧会话；subject_id = 旧 cwd 或旧会话 id；
-  //   **只读/审计面**：writable 一律拒，不给工作区（cwd = null，未知/隐藏 cwd 不进新会话）。
+  //   **只读/审计面**：`newSessionAllowed` 恒 false ⇒ **不允许新建会话**（§5.3：新会话一律经真实主体；
+  //   legacy 只是既有旧会话的读侧投影，#1379 评审）。既有 legacy 会话**仍可继续起 run**：
+  //   `newRunAllowed` 只认既有行（subject != null），mode 的 writable 拒绝由 authorize 把关。
   legacy: {
     availableInV1: true,
     modes: ['readonly'],
     requiredDeps: ['getLegacySubject'],
+    defaultDepsWired: false, // 迁移映射属 §12 后续切片；未接线 ⇒ 501（见 evaluation 同款注释）
     visibility: 'audit_readonly',
-    newSessionAllowed: (subject) => subject != null,
+    newSessionAllowed: () => false,
     newRunAllowed: (subject) => subject != null,
     fetchSubject: ({ subjectId, deps }) => deps.getLegacySubject(subjectId),
     async authorize({ mode, actorId, subject }) {
@@ -258,6 +280,7 @@ export const SUBJECT_RESOLVERS = RESOLVERS;
 
 /**
  * 主入口：校验「谁能对该主体建会话」并派生 cwd。返回绑定四元组 + 派生物；拒绝即 throw SubjectError。
+ * 闸序：参数校验 → 未注册/未开放 → deps → 查行（404）→ authorize（403）→ 生命周期闸（409）。
  * @param {object} input
  * @param {string} input.subjectType 主体类型（未知/未注册 ⇒ 400 unknown_subject_type）
  * @param {string} input.subjectId   主体标识（各类型自有形状；应用类 = ordered id / 凭证 id / 宏 run id…）
@@ -305,6 +328,15 @@ export async function resolveSessionSubject({ subjectType, subjectId, mode, acto
   const ctx = { subjectId, mode: effMode, actorId, deps };
   for (const dep of resolver.requiredDeps) {
     if (typeof deps[dep] !== 'function') {
+      // 未接线的类型（查询实现属后续切片）⇒ 501「该类型暂不可用」（与 documentation 同形），不是 500；
+      // 已接线类型缺注入才是配置错 ⇒ 500。两条都 fail-closed：查不到真相就不建会话（#1379 评审）。
+      if (resolver.defaultDepsWired === false) {
+        throw new SubjectError('subject_type_unavailable', `${subjectType} 主体的查询实现尚未接线（属后续切片）：缺 ${dep}`, {
+          httpStatus: 501,
+          details: { subject_type: subjectType, dep },
+          en: `${subjectType} subject queries are not wired yet (later slice); missing dep: ${dep}`,
+        });
+      }
       throw new SubjectError('subject_source_invalid', `${subjectType} 主体缺少注入查询：${dep}`, {
         httpStatus: 500,
         details: { subject_type: subjectType, dep },
@@ -314,14 +346,24 @@ export async function resolveSessionSubject({ subjectType, subjectId, mode, acto
   }
   const subject = await resolver.fetchSubject(ctx);
   if (subject == null) throw notFound(subjectType);
+  // 闸序（#1379 评审 nit）：**先授权、后生命周期**——陌生人对 archived 主体不得先拿 409（否则归档态可被
+  //   未授权者枚举）；先过 authorize（无权限 → 403），过了授权再看生命周期闸（不可新建 → 409）。
+  const decided = await resolver.authorize({ ...ctx, subject });
   if (resolver.newSessionAllowed(subject) === false) {
-    throw new SubjectError('subject_archived', `主体已归档，拒绝新会话：${subjectType}`, {
+    // 两种不可新建共用 409，但 code/文案分开：「归档」与「只读投影面从不新建」（legacy）不是同一件事。
+    if (subject?.status === 'archived') {
+      throw new SubjectError('subject_archived', `主体已归档，拒绝新会话：${subjectType}`, {
+        httpStatus: 409,
+        details: { subject_type: subjectType, subject_id: subjectId, status: subject.status },
+        en: 'subject is archived: new sessions are rejected',
+      });
+    }
+    throw new SubjectError('subject_new_session_not_allowed', `${subjectType} 主体是只读/审计投影面，不允许新建会话`, {
       httpStatus: 409,
       details: { subject_type: subjectType, subject_id: subjectId, status: subject?.status ?? null },
-      en: 'subject is archived: new sessions are rejected',
+      en: `${subjectType} subjects are read-only/audit projections: new sessions are never created`,
     });
   }
-  const decided = await resolver.authorize({ ...ctx, subject });
   return {
     subject_type: subjectType,
     subject_id: subjectId,
@@ -346,7 +388,8 @@ export function subjectAllowsNewRun(subjectType, subject) {
 
 /**
  * 默认 deps 工厂（便利件，不是唯一入口）：给**已迁移到对应表**的部署用；
- * evaluation/system/legacy 三类主体的表属后续切片，由那些切片注入。
+ * evaluation/system/legacy 三类主体的表属后续切片（resolver 上标了 `defaultDepsWired: false`），
+ * 由那些切片注入——现部署上这三类打到公开端点 ⇒ 501 `subject_type_unavailable`（不是 500）。
  * 查询抛错（如 applications/supervisor_id 未迁移）原样上抛 ⇒ 500 响亮，绝不静默放行。
  */
 export function defaultSubjectDeps(pool) {
