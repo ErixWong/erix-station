@@ -101,7 +101,7 @@
     {
       "key": "ERIX_AGENTD_CHILD_CAPACITY",
       "where": "runner/agentd.js 读侧（agentd 自己的子 run 容量闸；行号由闸按 key 现算）",
-      "reason": "**issue #1301 M1 新增、agentd 进程内部旋钮、本站不接宿主→容器三腿链**：它是 agentd 侧「前台子 run 并发上限」的准入闸（`CFG.childCapacity`），读形是 `Number(process.env.ERIX_AGENTD_CHILD_CAPACITY || process.env.ERIX_DELEGATE_MAX || 2)`。它不是独立可投旋钮——缺省值回落到已在三腿上的 `ERIX_DELEGATE_MAX`，所以容器里 agentd 即使没被注入这个 key 也拿到合法值。M1 把它做成「随镜像默认、运维真要改它要重建镜像」的内部闸（前台子串行，2 足够），不接 compose/provisioner/fde-proxy 三腿：接一条腿（尤其给 provisioner 加一条 `buildContainerConfig` Env）等于把它投进 runtime_settings 面、多一条会漂的配置面，而 M1 没有管理台改它的诉求。真要接三腿，与 `ERIX_DELEGATE_MAX` 同批接并删掉本条。"
+      "reason": "**issue #1301 M1 新增、agentd 进程内部旋钮、本站不接宿主→容器三腿链**：它是 agentd 侧子 run 并发准入闸（`CFG.childCapacity`），读形是 `Number(process.env.ERIX_AGENTD_CHILD_CAPACITY || process.env.ERIX_DELEGATE_MAX || 2)`。它不是独立可投旋钮——缺省回落到已在三腿上的 `ERIX_DELEGATE_MAX`（provisioner 建容器时现读 `runtime_settings.delegate.max` 注入，1..8、默认 2、`applyMode=restart`，管理台改后重建 FDE 生效），所以全后台子（#1327）之后实际生效的子并发旋钮就是 `delegate.max`；容器里不注入本 key，agentd 照样拿到合法值。保留它只为镜像/单测可覆盖，不接 compose/provisioner/fde-proxy 三腿：接一条腿等于把它投进 runtime_settings 面、与 `delegate.max` 重复且多一条会漂的配置面。"
     }
   ],
   "unsupported": [
