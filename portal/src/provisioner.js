@@ -33,6 +33,7 @@ import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, m
 import { lockLastAdminGuard, lastAdminGuardSql } from './admin.js';
 import { mintGitAccount } from './git-mint.js';
 import { attachLoopWatch, envInt, idleDelayMs, MAX_BACKOFF_MS_SAFE, sleepCancellable } from './loop-timing.js';
+import { markPendingCallsCancelledTx, insertToolResultLedgerTx } from './agent-tools.js'; // #1362 切片 3b：offboard 时收敛该用户 portal run 的 pending caller 工具调用
 // #677 P3 第六批：对账的空闲退避上限是**现读**的（不是启动快照）。
 // #677 P3 第七批：delegate 子 run 的三个数值旋钮也从「启动期 env 快照」改成**建容器时现读**：
 // DB > env（过闸）> registry 默认。它们进的是**容器**的 env（容器内的 worker 读），所以
@@ -1557,7 +1558,7 @@ export async function onboardFde(pool, config, {
  * 代价：A 与 B 之间存在「runs 已 finished 但 run_end 未合成」的毫秒级窗口——进程恰好死在中间则
  * run_end 缺失（DB 状态仍是 finished，前端刷新可见；offboard 场景罕见，记 #36 残余）。
  */
-async function terminateActiveRuns(pool, { userId, log = console } = {}) {
+export async function terminateActiveRuns(pool, { userId, log = console } = {}) {
   // 事务 A：终态化（锁序 runs → run_queue，与 reaper 完全同序；不碰 chat_sessions）
   const runEnds = [];
   let client;
@@ -1625,7 +1626,17 @@ async function terminateActiveRuns(pool, { userId, log = console } = {}) {
           WHERE id = $1 AND status IN ('queued', 'running', 'cancelling')`,
         [row.id],
       );
-      runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: 1 });
+      // §6.3/§6.6（#1362 3b）：offboard = 系统发起的 stop ⇒ 这个 run 在途的 caller 工具调用已经
+      // 没有应答者了（token 刚被吊销，caller 再也拿不到 200）。CAS `pending → cancelled` + 审计与
+      // 终态化**同事务**（行变更在哪、账就记在哪）；事件行留给事务 B——
+      // `markPendingCallsCancelledTx` 故意不发号，才能待进这个「只锁 runs、不碰 chat_sessions」的事务。
+      const cancelledCalls = await markPendingCallsCancelledTx(client, {
+        sessionId: row.session_id,
+        runId: row.id,
+        actorId: userId,
+        detail: 'user was disabled or offboarded while a caller tool call was in flight',
+      });
+      runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: 1, cancelledCalls });
     }
     await client.query('COMMIT');
   } catch (err) {
@@ -1645,6 +1656,16 @@ async function terminateActiveRuns(pool, { userId, log = console } = {}) {
     try {
       c2 = await pool.connect();
       await c2.query('BEGIN');
+      // 取消事件的号在**这里**发（事务 A 只锁 runs，不能碰 chat_sessions）⇒ 天然排在同事务的 run_end 之前。
+      // `audit:false`：取消的账已在事务 A 记过，这里只补事件。
+      const toolEvents = [];
+      for (const call of e.cancelledCalls ?? []) {
+        const t = await insertToolResultLedgerTx(c2, {
+          sessionId: e.session_id, runId: e.run_id, callId: call.call_id,
+          status: 'cancelled', ok: false, audit: false,
+        });
+        toolEvents.push({ seq: t.seq, ts: t.ts, run_id: e.run_id, type: 'agent_tool_result', payload: t.payload });
+      }
       const seq = await allocSeq(c2, e.session_id);
       // issue #502 形态 M（M-2）：offboard 的 run 完全可能已经流式过一段正文（用户拔容器 /
       // 管理员吊销时它正在回答），而这条路径**从不写 assistant 锚点** ⇒ 不把那半截落下来，
@@ -1669,7 +1690,7 @@ async function terminateActiveRuns(pool, { userId, log = console } = {}) {
       await c2.query('COMMIT');
       // 缓冲的变更（标终态 + 丢弃）只能在 COMMIT 之后（审计 B-4）：提交失败 ⇒ 一个字节都不改。
       retirePartialBuffer(e.run_id);
-      events.push({ session_id: e.session_id, run_id: e.run_id, seq, payload });
+      events.push({ session_id: e.session_id, run_id: e.run_id, seq, payload, toolEvents });
     } catch (err) {
       await c2?.query('ROLLBACK').catch(() => {});
       // run_end 缺失不回滚终态（runs 已 finished 是真相）；记告警。
@@ -1744,6 +1765,8 @@ export async function deprovisionFde(pool, config, { fdeName, docker, log = cons
       if (typeof notify === 'function') {
         for (const e of runEnds) {
           try {
+            // 先推工具取消事件（seq 更小 ⇒ 与账本同序），再推 run_end。
+            if (e.toolEvents?.length) notify(e.session_id, e.toolEvents);
             notify(e.session_id, [{ seq: e.seq, ts: new Date().toISOString(), run_id: e.run_id, type: 'run_end', payload: e.payload }]);
           } catch { /* 尽力推送；跨进程时 hub 为空，live SSE 不实时（重连/刷新后由 backlog 补发） */ }
         }

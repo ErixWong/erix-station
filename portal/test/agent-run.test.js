@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { createPortalRunExecutor, recoverPortalRuns } from '../src/agent-run.js';
+import { notifyToolResultSettled } from '../src/agent-tools.js'; // 3b：模拟结果端点提交后的同进程唤醒
 import { partialOutputs } from '../src/run-partial-buffer.js';
 
 function uuid() { return crypto.randomUUID(); }
@@ -24,6 +25,8 @@ function makeFakePool(initial = {}) {
     events: [],                                   // {run_id,session_id,seq,client_event_id,type,payload}
     usage: [],                                    // {user_id,run_id,input_tokens,output_tokens}
     messages: [],                                 // {session_id,run_id,role,seq,content}
+    toolCalls: new Map(),                         // call_id → 中继行（#1362 3b：agent_tool_calls）
+    auditRows: [],                                // {actor_id, action, target, details}
     queries: [],
   };
   function rows(sql, params = []) {
@@ -42,7 +45,7 @@ function makeFakePool(initial = {}) {
     if (s.includes("r.executor = 'portal' AND r.status = 'queued'")) {
       const out = [];
       for (const r of state.runs.values()) {
-        if (r.executor === 'portal' && r.status === 'queued') out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id });
+        if (r.executor === 'portal' && r.status === 'queued') out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id, tool_snapshot: r.tool_snapshot ?? null });
       }
       return out;
     }
@@ -137,6 +140,10 @@ function makeFakePool(initial = {}) {
         [run_id, session_id, seq, client_event_id, payloadJson] = params; type = 'run_end';
       } else if (s.includes("'textualized_tool_call'")) {
         [run_id, session_id, seq, client_event_id, payloadJson] = params; type = 'textualized_tool_call';
+      } else if (s.includes("'agent_tool_call'")) {
+        [run_id, session_id, seq, client_event_id, payloadJson] = params; type = 'agent_tool_call';
+      } else if (s.includes("'agent_tool_result'")) {
+        [run_id, session_id, seq, client_event_id, payloadJson] = params; type = 'agent_tool_result';
       } else {
         [run_id, session_id, seq, client_event_id, type, payloadJson] = params;
       }
@@ -146,6 +153,51 @@ function makeFakePool(initial = {}) {
         state.events.push({ run_id, session_id, seq, client_event_id, type, payload: JSON.parse(payloadJson) });
         return [{ id: state.events.length }];
       }
+      return [];
+    }
+
+    // ── caller 工具中继（#1362 3b）：agent_tool_calls 行与它的 CAS ──
+    if (s.includes('INSERT INTO agent_tool_calls')) {
+      const [id, sessionId, runId, seq, toolName, argsJson] = params;
+      state.toolCalls.set(id, {
+        id, call_id: id, session_id: sessionId, run_id: runId, seq: Number(seq),
+        tool_name: toolName, args: JSON.parse(argsJson ?? 'null'), status: 'pending', result: null, error: null,
+      });
+      return [];
+    }
+    if (s.includes('SELECT call_id, run_id, session_id, status, result, error FROM agent_tool_calls')) {
+      const row = state.toolCalls.get(params[0]);
+      return row ? [row] : [];
+    }
+    if (s.includes("SET status = 'timeout'")) {
+      const row = state.toolCalls.get(params[0]);
+      if (row && row.status === 'pending') {
+        row.status = 'timeout'; row.error = JSON.parse(params[2]); row.completed_at = new Date();
+        return [{ run_id: row.run_id }];
+      }
+      return [];
+    }
+    if (s.includes("SET status = 'cancelled'")) {
+      if (s.includes('WHERE run_id = $1')) {
+        const [runId, sessionId] = params;
+        const out = [];
+        for (const row of state.toolCalls.values()) {
+          if (row.run_id === runId && row.session_id === sessionId && row.status === 'pending') {
+            row.status = 'cancelled'; row.error = JSON.parse(params[2]);
+            out.push({ call_id: row.call_id, tool_name: row.tool_name });
+          }
+        }
+        return out;
+      }
+      const row = state.toolCalls.get(params[0]);
+      if (row && row.status === 'pending') {
+        row.status = 'cancelled'; row.error = JSON.parse(params[2]);
+        return [{ run_id: row.run_id }];
+      }
+      return [];
+    }
+    if (s.includes('INSERT INTO audit_log')) {
+      state.auditRows.push({ actor_id: params[0], action: params[1], target: params[2], details: JSON.parse(params[3]) });
       return [];
     }
 
@@ -187,6 +239,7 @@ function makeFakeSpawn() {
       emit(event) { return onMessage({ type: 'event', runId: init.runId, event }); },
       emitTerminal(msg) { return onMessage({ type: 'terminal', runId: init.runId, ...msg }); },
       emitStore(method, args) { return onMessage({ type: 'store', requestId: 'r', method, args }); },
+      emitToolCall(m) { return onMessage({ type: 'tool_call', runId: init.runId, ...m }); },
       crash(code = 1) { return onExit({ code }); },
     };
     registry.set(init.runId, handle);
@@ -196,12 +249,12 @@ function makeFakeSpawn() {
 }
 
 /** 建一个已 queued 的 portal run + 会话（fake state）。 */
-function seedRun(fp, { status = 'queued', executor = 'portal', sessionId, userId } = {}) {
+function seedRun(fp, { status = 'queued', executor = 'portal', sessionId, userId, toolSnapshot = null } = {}) {
   const runId = uuid();
   sessionId = sessionId ?? uuid();
   userId = userId ?? uuid();
   fp.state.sessions.set(sessionId, { id: sessionId, user_id: userId, last_seq: 0, project_id: null });
-  fp.state.runs.set(runId, { id: runId, session_id: sessionId, user_id: userId, status, executor, started_at: null, ended_at: null, termination: null, usage: null, rounds: 0, error: null });
+  fp.state.runs.set(runId, { id: runId, session_id: sessionId, user_id: userId, status, executor, tool_snapshot: toolSnapshot, started_at: null, ended_at: null, termination: null, usage: null, rounds: 0, error: null });
   return { runId, sessionId, userId };
 }
 
@@ -644,4 +697,215 @@ test('缺口(P2)：spawnWorker 同步抛 ⇒ run failed(worker_spawn_failed)，l
   const { runId: runId2 } = seedRun(fp, { userId });
   await ex2.tick();
   assert.ok(registry.get(runId2), '后续 queued 能被拾取（并发没被永久占）');
+});
+
+// ── 3b：caller 工具中继接线（issue #1362 切片 3b，§6.1–§6.4/§6.6）───────────────────────
+// 中继本体（写账/等待/超时/取消的语义）由 `agent-tools.test.js` 钉；这里只钉**执行器怎么用它**：
+// 快照→工具面、tool_call→落账→回带、并行配对、不顶住 store 通道、终态收敛 pending、中继炸了不弄死 run。
+
+async function waitFor(cond, what = '条件', timeoutMs = 3000) {
+  const started = Date.now();
+  for (;;) {
+    if (cond()) return;
+    if (Date.now() - started > timeoutMs) throw new Error(`等待超时：${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+/** 带工具面的执行器夹具（provider 直接给，不起真 Worker）。 */
+function toolFixture({ toolSnapshot = null, toolTimeoutMs, extraOpts = {} } = {}) {
+  const userId = uuid();
+  const fp = makeFakePool({ bindings: new Map([[userId, { api_key: 'k', main_model_id: 'm', main_model_name: 'gpt' }]]) });
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({
+    pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG,
+    toolPollMs: 5, toolTimeoutMs, ...extraOpts,
+  });
+  const seeded = seedRun(fp, { userId, toolSnapshot });
+  return { fp, ex, registry, ...seeded };
+}
+
+/** 模拟 §2.18.7 结果端点的胜出写入（CAS 已由端点做，这里只落终态 + 唤醒同进程等待者）。 */
+function resolveToolCall(fp, callId, { ok = true, value = 'answer' } = {}) {
+  const row = fp.state.toolCalls.get(callId);
+  row.status = ok ? 'done' : 'error';
+  if (ok) row.result = value; else row.error = value;
+  notifyToolResultSettled(callId);
+  return row;
+}
+
+test('3b：tool_snapshot 裁剪后进 init.toolDeclarations（引擎形状 + 工具超时随 init 下发）', async () => {
+  const snapshot = [
+    { name: 'lookup', description: '查一下', input_schema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe' },
+    { name: 'bare' },
+  ];
+  const t = toolFixture({ toolSnapshot: snapshot });
+  await t.ex.tick();
+  const init = t.registry.get(t.runId).init;
+  assert.deepEqual(init.toolDeclarations.map((d) => d.name), ['lookup', 'bare']);
+  assert.deepEqual(init.toolDeclarations[0].inputSchema, { type: 'object', properties: { q: { type: 'string' } } }, '键名是引擎的 inputSchema');
+  assert.ok(!('replay' in init.toolDeclarations[0]), 'caller 的 replay 不下发（宿主事实）');
+  assert.equal(init.toolTimeoutMs, 60000, 'Worker 的回包兜底知道 portal 的超时');
+
+  const empty = toolFixture(); // 无快照
+  await empty.ex.tick();
+  assert.deepEqual(empty.registry.get(empty.runId).init.toolDeclarations, [], '空快照 ⇒ 空工具面');
+});
+
+test('3b：tool_call → pending 账（行+同 seq 事件+审计）→ 结果端点写入 → tool_result 回 Worker → run 正常完成', async () => {
+  const t = toolFixture();
+  await t.ex.tick();
+  const h = t.registry.get(t.runId);
+  h.emitToolCall({ callId: 'tu_1', name: 'lookup', args: { q: 'hello-caller' } });
+  await waitFor(() => t.fp.state.toolCalls.size === 1, 'pending 行落库');
+
+  const [callId, row] = [...t.fp.state.toolCalls.entries()][0];
+  assert.equal(row.status, 'pending');
+  assert.equal(row.tool_name, 'lookup');
+  assert.deepEqual(row.args, { q: 'hello-caller' });
+  assert.equal(row.run_id, t.runId);
+  assert.equal(row.session_id, t.sessionId);
+
+  const call = t.fp.state.events.find((e) => e.type === 'agent_tool_call');
+  assert.equal(call.seq, row.seq, '事件与行共用同一个 seq（§6.6）');
+  assert.equal(call.client_event_id, `${callId}:call`);
+  assert.deepEqual(call.payload, { call_id: callId, tool: 'lookup', args: { q: 'hello-caller' } });
+
+  const au = t.fp.state.auditRows.find((a) => a.action === 'agent_api.tool_call');
+  assert.equal(au.target, callId);
+  assert.equal(au.details.tool, 'lookup');
+  assert.ok(!JSON.stringify(au.details).includes('hello-caller'), 'args 正文不进审计（§6.4）');
+
+  // caller 回带结果 ⇒ 回包给 Worker（引擎 id 配对，不是 atc id）
+  resolveToolCall(t.fp, callId, { value: 'the answer' });
+  await waitFor(() => h.posted.some((m) => m.type === 'tool_result'), 'tool_result 回带');
+  const tr = h.posted.find((m) => m.type === 'tool_result');
+  assert.equal(tr.callId, 'tu_1', '按 Worker 发来的 callId 配对');
+  assert.equal(tr.ok, true);
+  assert.equal(tr.content, 'the answer');
+
+  await h.emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: null, rounds: 2, finalText: 'done' });
+  assert.equal(t.fp.state.runs.get(t.runId).status, 'finished', '工具调用不影响 run 终态');
+});
+
+test('3b：并行两次 tool_call 按 callId 配对（先答的后答也不串台）', async () => {
+  const t = toolFixture();
+  await t.ex.tick();
+  const h = t.registry.get(t.runId);
+  h.emitToolCall({ callId: 'tu_a', name: 'a', args: { n: 1 } });
+  h.emitToolCall({ callId: 'tu_b', name: 'b', args: { n: 2 } });
+  await waitFor(() => t.fp.state.toolCalls.size === 2, '两条 pending 落库');
+
+  const rows = [...t.fp.state.toolCalls.values()];
+  const rowA = rows.find((r) => r.tool_name === 'a');
+  const rowB = rows.find((r) => r.tool_name === 'b');
+
+  resolveToolCall(t.fp, rowB.call_id, { value: 'B-first' });
+  await waitFor(() => h.posted.some((m) => m.type === 'tool_result' && m.callId === 'tu_b'), 'B 的回包');
+  assert.ok(!h.posted.some((m) => m.type === 'tool_result' && m.callId === 'tu_a'), 'A 未答 ⇒ 不能被 B 的回包顶掉');
+
+  resolveToolCall(t.fp, rowA.call_id, { ok: false, value: { name: 'CallerError', message: 'boom', code: 'caller_error' } });
+  await waitFor(() => h.posted.some((m) => m.type === 'tool_result' && m.callId === 'tu_a'), 'A 的回包');
+  const ra = h.posted.find((m) => m.type === 'tool_result' && m.callId === 'tu_a');
+  assert.equal(ra.ok, false, 'error 行 ⇒ ok:false（工具错误，不是 run 失败）');
+  assert.equal(ra.error.code, 'caller_error');
+});
+
+test('3b：tool_call 在途时 store 通道不被顶住（中继不进串行链）', async () => {
+  const t = toolFixture();
+  await t.ex.tick();
+  const h = t.registry.get(t.runId);
+  h.emitToolCall({ callId: 'tu_slow', name: 'slow', args: {} });
+  await waitFor(() => t.fp.state.toolCalls.size === 1, 'pending 落库');
+  // 工具还挂着：Worker 的另一路 store 问一答必须还能过（否则 60s 等待会冻住整个 run）
+  h.emitStore('load', [t.sessionId]);
+  await waitFor(() => h.posted.some((m) => m.type === 'store_result'), 'store 回包');
+  assert.equal(t.fp.state.toolCalls.size, 1, '工具调用仍在途');
+});
+
+test('3b：run 终态时 pending 工具调用被 cancelled，事件 seq 排在 run_end 之前', async () => {
+  const t = toolFixture();
+  await t.ex.tick();
+  const h = t.registry.get(t.runId);
+  h.emitToolCall({ callId: 'tu_x', name: 'x', args: {} });
+  await waitFor(() => t.fp.state.toolCalls.size === 1, 'pending 落库');
+  const callId = [...t.fp.state.toolCalls.keys()][0];
+
+  await h.emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: null, rounds: 1, finalText: 'ok' });
+  assert.equal(t.fp.state.toolCalls.get(callId).status, 'cancelled', 'caller 没答 ⇒ 随 run 终态收敛（§6.3）');
+  const resEv = t.fp.state.events.find((e) => e.type === 'agent_tool_result');
+  const runEnd = t.fp.state.events.find((e) => e.type === 'run_end');
+  assert.ok(resEv && runEnd, '两条事件都在');
+  assert.ok(resEv.seq < runEnd.seq, '取消事件排在 run_end 之前（不把终态写到事件流末尾之后）');
+  assert.equal(resEv.payload.status, 'cancelled');
+  assert.equal(
+    t.fp.state.auditRows.filter((a) => a.action === 'agent_api.tool_result' && a.details.status === 'cancelled').length,
+    1, '一次取消恰好一条账（不重记）',
+  );
+  assert.equal(t.fp.state.runs.get(t.runId).status, 'finished');
+});
+
+test('3b：工具超时（注入 toolTimeoutMs）⇒ 行 timeout + 回 tool-error，run 继续到终态', async () => {
+  const t = toolFixture({ toolTimeoutMs: 40 });
+  await t.ex.tick();
+  const h = t.registry.get(t.runId);
+  h.emitToolCall({ callId: 'tu_slow', name: 'slow', args: {} });
+  await waitFor(() => h.posted.some((m) => m.type === 'tool_result'), '超时回包');
+  const tr = h.posted.find((m) => m.type === 'tool_result');
+  assert.equal(tr.ok, false);
+  assert.equal(tr.error.code, 'tool_timeout');
+  const row = [...t.fp.state.toolCalls.values()][0];
+  assert.equal(row.status, 'timeout');
+
+  await h.emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: null, rounds: 3, finalText: 'still fine' });
+  assert.equal(t.fp.state.runs.get(t.runId).status, 'finished', '§6.3：工具超时不失败整个 run');
+});
+
+test('3b：中继写账抛错 ⇒ 回结构化 tool-error，run 不因此失败', async () => {
+  const failing = {
+    relayCall: async () => { throw new Error('db is down'); },
+    cancelPending: async () => 0,
+    timeoutMs: 60000,
+  };
+  const t = toolFixture({ extraOpts: { toolRelay: failing } });
+  await t.ex.tick();
+  const h = t.registry.get(t.runId);
+  h.emitToolCall({ callId: 'tu_fail', name: 'x', args: {} });
+  await waitFor(() => h.posted.some((m) => m.type === 'tool_result'), '失败回包');
+  const tr = h.posted.find((m) => m.type === 'tool_result');
+  assert.equal(tr.ok, false);
+  assert.equal(tr.error.code, 'tool_relay_failed');
+  await h.emitTerminal({ status: 'terminal', termination: { reason: 'end_turn' }, usage: null, rounds: 1, finalText: 'ok' });
+  assert.equal(t.fp.state.runs.get(t.runId).status, 'finished');
+});
+
+test('3b：backstop 收敛遗留 run 时一并收敛它的 pending 中继（收敛写在 finalize 里 ⇒ 漏不掉）', async () => {
+  const fp = makeFakePool({ bindings: new Map() });
+  const { runId, sessionId } = seedRun(fp, { status: 'running' }); // 不在 live：backstop 会捞它
+  fp.state.toolCalls.set('atc_backstop12345678', {
+    id: 'atc_backstop12345678', call_id: 'atc_backstop12345678', session_id: sessionId, run_id: runId,
+    seq: 1, tool_name: 'orphan', args: {}, status: 'pending', result: null, error: null,
+  });
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker: makeFakeSpawn().spawnWorker, timers: immediateTimers(), log: NO_LOG });
+  await ex.tick();
+  assert.equal(fp.state.runs.get(runId).status, 'failed');
+  assert.equal(fp.state.toolCalls.get('atc_backstop12345678').status, 'cancelled', '遗留 run 的 pending 不能留在 pending');
+  const ev = fp.state.events.find((e) => e.type === 'agent_tool_result');
+  const runEnd = fp.state.events.find((e) => e.type === 'run_end');
+  assert.ok(ev && runEnd && ev.seq < runEnd.seq, '取消事件排在 run_end 之前');
+  assert.equal(fp.state.auditRows.filter((a) => a.action === 'agent_api.tool_result' && a.details.status === 'cancelled').length, 1);
+});
+
+test('3b：recoverPortalRuns（启动回收）也收敛遗留 pending 中继', async () => {
+  const fp = makeFakePool({ bindings: new Map() });
+  const { runId, sessionId } = seedRun(fp, { status: 'running' });
+  fp.state.toolCalls.set('atc_recover1234567', {
+    id: 'atc_recover1234567', call_id: 'atc_recover1234567', session_id: sessionId, run_id: runId,
+    seq: 1, tool_name: 'orphan', args: {}, status: 'pending', result: null, error: null,
+  });
+  const n = await recoverPortalRuns(fp.pool, { log: NO_LOG });
+  assert.equal(n, 1);
+  assert.equal(fp.state.toolCalls.get('atc_recover1234567').status, 'cancelled');
+  assert.ok(fp.state.events.some((e) => e.type === 'agent_tool_result' && e.client_event_id === 'atc_recover1234567:result'));
+  assert.equal(fp.state.auditRows.filter((a) => a.action === 'agent_api.tool_result').length, 1);
 });

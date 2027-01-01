@@ -23,6 +23,7 @@ import * as idempotency from './idempotency.js';
 import * as llm from './llm.js';
 import * as auth from './auth.js';
 import { notifySessionEvents } from './internal.js'; // #1359 评审：工具结果落库后推给在线 SSE 客户端
+import { notifyToolResultSettled } from './agent-tools.js'; // #1362 切片 3b：同进程的结果唤醒（等结果的中继不必等轮询）
 import { clipToolResultPayload } from '../shared/tool-result-truncate.js'; // #1359 切片 2：caller 工具结果 20KiB 截断（§6.4）
 
 // ── 常量（设计 §6.1 / §6.4）─────────────────────────────────────────────────────
@@ -697,6 +698,9 @@ async function submitToolCallResult(pool, { userId, subjectId, sessionId, callId
           run_id: won.run_id, type: 'agent_tool_result', payload: eventPayload,
         }]);
       } catch { /* 在线连接断开等：持久事件已落库，客户端重连可补发 */ }
+      // §6.3（#1362 3b）：叫醒同进程里等这一次调用的中继。与 SSE 同理放在 COMMIT 之后——
+      // 唤醒了但行还没落库 = 让等待者读到一个假 pending。丢唤醒不致命（中继有轮询兜底）。
+      try { notifyToolResultSettled(callId); } catch { /* 唤醒只加速，不改业务结果 */ }
       return { status: 200, body: { call_id: callId, status: newStatus } };
     }
     // rowCount=0：重读现有行裁决（并发败者 / 重复 / 过期 / 不存在）。
