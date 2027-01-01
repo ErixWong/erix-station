@@ -603,6 +603,42 @@ export const AUDIT_ACTIONS = Object.freeze([
     fields: Object.freeze(['fde', 'network', 'subnet', 'status', 'docker_message']),
   }),
 
+  // ── application-shelf 应用注册表（#1244 切片 3，docs/design/application-shelf.md §3.1/§13）。
+  // 写侧全在 `portal/src/applications.js`：事务内的变更与账同生共死（审计失败即回滚）；
+  // details 只记形状与计数，**不记目录绝对路径**（坐标红线）与正文。
+  Object.freeze({
+    action: 'user.application_created', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: 'FDE 建自己的应用（注册行 + 目录）；actor 是本人，非读他人私域。', labelKey: 'audit.action.user.application_created',
+    fields: Object.freeze(['kind', 'display_name', 'status']),
+  }),
+  Object.freeze({
+    action: 'user.application_updated', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '属主改自己的应用元数据（display_name/icon/summary）；actor 是本人，非读他人私域。', labelKey: 'audit.action.user.application_updated',
+    // `changes` = `shared/audit-actions.js#changes` 的新旧差分（只收变化键；无变化不记账）。
+    fields: Object.freeze(['changes']),
+  }),
+  Object.freeze({
+    action: 'user.application_archived', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '属主软归档自己的应用（保留行与文件）；actor 是本人，非读他人私域。', labelKey: 'audit.action.user.application_archived',
+    // `from_status` = 归档前状态（真值只在这一处留，恢复不回读它）；`runs_cancelled` = 归档时取消的活跃 run 数。
+    fields: Object.freeze(['from_status', 'runs_cancelled']),
+  }),
+  Object.freeze({
+    action: 'user.application_restored', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '属主从归档恢复自己的应用；actor 是本人，非读他人私域。', labelKey: 'audit.action.user.application_restored',
+    fields: Object.freeze(['to_status']),
+  }),
+  Object.freeze({
+    action: 'admin.application_hard_deleted', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '管理员硬删（写侧破坏性动作，severity=high）；details 只记形状与处置计数（目录处置/会话数/子表条数），非读他人私域。', labelKey: 'audit.action.admin.application_hard_deleted',
+    fields: Object.freeze(['kind', 'owner_user_id', 'fde_name', 'directory', 'sessions', 'purged']),
+  }),
+  Object.freeze({
+    action: 'admin.fde_applications_listed', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_applications_listed',
+    fields: Object.freeze(['fde_name', 'item_count']),
+  }),
+
   // ── internal 命名空间：MCP 平台调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
   // 旧 MCP hub 的 `internal.mcp_servers_resolved` / `internal.mcp_hub_call` 已随切片 5 退役删除。
   // 旧 MCP hub 的 `capability_policy_denied`（无点号裸名）也已随切片 5 退役删除。
