@@ -97,12 +97,19 @@ function timestamp(value) {
 export function compareTranscriptRows(a, b) {
   const roundDiff = Number(a.round) - Number(b.round);
   if (Number.isFinite(roundDiff) && roundDiff !== 0) return roundDiff;
-  // 同 round：二级键 = created_at（#339 契约：时钟回拨等 created_at 与 append_seq 不一致时以时间为准）。
+  // 同 round：以下构成一个**传递的字典全序**（键 = round → ts存在位 → ts值 → append_seq）。
+  // 旧写法（ts 不同则比 ts，否则回退 append_seq）在「一行缺 ts + 两行有效 ts 且与 append_seq 矛盾」
+  // 时会成环（(seq2,time9) vs (seq3,missing) vs (seq4,time2)）⇒ 不是传递关系，`sort` 结果不稳定。
   const aTime = timestamp(a.created_at);
   const bTime = timestamp(b.created_at);
-  if (aTime !== null && bTime !== null && aTime !== bTime) return aTime - bTime;
-  // created_at 相等或缺失/无法比较 ⇒ 用共享持久化追加序 append_seq（迁移 0016）作 tie-break。
-  // 这是 cp-2701011054 P2：同 round、ts 相等/缺失时，靠 append_seq 让输入行先于同轮 assistant 行。
+  const aHas = aTime !== null;
+  const bHas = bTime !== null;
+  // 只有一方 ts 缺失 ⇒ **缺 ts 的行一律排在有效 ts 之前**（与对方 ts/append_seq 无关 ⇒ 与同轮
+  // 内其它行也一致，传递）；且让无 ts 的物化 host-input 行先于同轮 round 行。
+  if (aHas !== bHas) return aHas ? 1 : -1;
+  // 双方都有有效 ts 且不同 ⇒ 按 ts（#339：时钟回拨等 created_at 与 append_seq 不一致时以时间为准）。
+  if (aHas && bHas && aTime !== bTime) return aTime - bTime;
+  // ts 相等或双方都缺失 ⇒ 用共享持久化追加序 append_seq（迁移 0016）作 tie-break；缺一方/相等 ⇒ 0。
   const seqCmp = compareAppendSeq(a.append_seq, b.append_seq);
   if (seqCmp !== null && seqCmp !== 0) return seqCmp;
   return 0;

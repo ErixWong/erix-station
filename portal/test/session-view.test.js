@@ -4,7 +4,7 @@ import { emptyChannelBranch } from './fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { getSession } from '../src/sessions.js';
-import { projectSessionMessages, recordForProjection } from '../src/session-view.js';
+import { projectSessionMessages, recordForProjection, compareTranscriptRows } from '../src/session-view.js';
 import { projectTranscriptForDisplay } from '../src/display-projection.js';
 
 const SESSION_ID = '10000000-0000-4000-8000-000000000001';
@@ -1314,6 +1314,57 @@ test('同 round + created_at 相等：靠 append_seq 让输入行先于 assistan
   assert.equal(byId.m1.content, 'B 问', '输入行正文映射到自己的锚点');
   assert.equal(byId.a1.content, 'B 答', '同轮 assistant 归到 RUN_1（靠 append_seq 让输入行先更新 currentRunId）');
   assert.equal(byId.a0.content, 'A 答', '上一轮 RUN_0 的 assistant 不被误覆盖');
+});
+
+// cp-2701011121 P2：同 round、一行缺 ts + 两行有效 ts 且与 append_seq 矛盾时，旧比较器非传递
+// （(seq2,time9) vs (seq3,missing) vs (seq4,time2) 成环）⇒ `sort` 不稳定。现定义传递全序：
+// 缺 ts 一律排在有效 ts 前，两有效 ts 按 ts ⇒ 全排列都得同一顺序。
+test('compareTranscriptRows 传递全序：缺 ts + 时间/append_seq 矛盾的三行，任意排列都排得同一顺序（cp-2701011121 P2）', () => {
+  const row = (seq, createdAt) => ({ round: 1, dedup_key: `r:engine:round:1:${seq}`, record: { round: 1, dedupKey: `r:engine:round:1:${seq}`, messages: [] }, run_id: null, created_at: createdAt, append_seq: seq });
+  const X = row(2, at(9)); // append_seq 小、ts 晚
+  const Y = row(3, null);  // 缺 ts
+  const Z = row(4, at(2)); // append_seq 大、ts 早
+  // 确定性全序：缺 ts 的 Y 先；两个有效 ts 按 ts ⇒ Z(at2) 先于 X(at9)。
+  const expected = [Y, Z, X].map((r) => r.dedup_key);
+  const perms = [[X, Y, Z], [X, Z, Y], [Y, X, Z], [Y, Z, X], [Z, X, Y], [Z, Y, X]];
+  for (const perm of perms) {
+    const sorted = [...perm].sort(compareTranscriptRows).map((r) => r.dedup_key);
+    assert.deepEqual(sorted, expected, `排列 ${perm.map((r) => r.append_seq).join('')} 排序应稳定为 [Y(seq3缺ts), Z(seq4,at2), X(seq2,at9)]`);
+  }
+  // 传递性直接校：对任三元组，sign(cmp(a,b)) 与 sign(cmp(b,c)) 同为正 ⇒ sign(cmp(a,c)) 必为正。
+  for (const a of perms[0]) for (const b of perms[0]) for (const c of perms[0]) {
+    if (a === b || b === c || a === c) continue;
+    if (compareTranscriptRows(a, b) < 0 && compareTranscriptRows(b, c) < 0) {
+      assert.ok(compareTranscriptRows(a, c) < 0, `传递性：${a.append_seq}<${b.append_seq}<${c.append_seq} 应得 ${a.append_seq}<${c.append_seq}`);
+    }
+  }
+});
+
+test('缺 ts 的物化输入行先于同轮 assistant 行 ⇒ assistant 归正确 run（cp-2701011121 P2）', () => {
+  const RUN_0 = '20000000-0000-4000-8000-000000000000';
+  const anchors = [
+    message('u0', 1, 'user', '', RUN_0, { createdAt: at(1) }),
+    message('a0', 2, 'assistant', 'stale a0', RUN_0, { createdAt: at(2) }),
+    message('m1', 3, 'user', '', RUN_1, { createdAt: at(3) }),
+    message('a1', 4, 'assistant', 'stale a1', RUN_1, { createdAt: at(9) }),
+  ];
+  const userAnchors = [
+    { id: 'u0', run_id: RUN_0, seq: 1, synthetic: false, anchor_text: '' },
+    { id: 'm1', run_id: RUN_1, seq: 3, synthetic: false, anchor_text: '' },
+  ];
+  const stamp = (r, seq) => { Object.defineProperty(r, 'append_seq', { value: seq, enumerable: false, writable: true, configurable: true }); return r; };
+  const transcriptRows = [
+    stamp(transcript(0, `${SESSION_ID}:input:u0`, { dedupKey: `${SESSION_ID}:input:u0`, messages: [{ role: 'user', content: text('A 问') }] }, at(1)), 1),
+    stamp(transcript(0, `${RUN_0}:engine:round:0`, { dedupKey: `${RUN_0}:engine:round:0`, response: { content: text('A 答'), stopReason: 'end_turn' } }, at(2), RUN_0), 2),
+    // 本轮 RUN_1：缺 ts 的物化输入行（无 ts）+ 有效 ts 的 assistant 引擎行（ts 更晚、排在数组前面）。
+    stamp(transcript(1, `${SESSION_ID}:engine:round:1`, { dedupKey: `${SESSION_ID}:engine:round:1`, response: { content: text('B 答'), stopReason: 'end_turn' } }, at(9), null), 5),
+    stamp(transcript(1, `${SESSION_ID}:input:m1`, { dedupKey: `${SESSION_ID}:input:m1`, messages: [{ role: 'user', content: text('B 问') }], pending: true }, null, null), 3),
+  ];
+  const projection = projectSessionMessages({ sessionId: SESSION_ID, anchors, userAnchors, transcriptRows });
+  const byId = Object.fromEntries(anchors.map((a, i) => [a.id, projection[i]]));
+  assert.equal(byId.m1.content, 'B 问', '缺 ts 输入行正文映射到自己锚点');
+  assert.equal(byId.a1.content, 'B 答', '缺 ts 输入行排先 ⇒ currentRunId 先更新，assistant 归 RUN_1');
+  assert.equal(byId.a0.content, 'A 答', '上一轮 RUN_0 assistant 不被误覆盖');
 });
 
 // ---------------------------------------------------------------------------
