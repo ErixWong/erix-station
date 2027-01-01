@@ -596,3 +596,55 @@ test('硬删：目录已不在 ⇒ directory=absent（不算失败）；属主�
     actorId: 'u-admin', actorIsAdmin: true, applicationId: APP_ID,
   }), { code: 'not_found', httpStatus: 404 });
 });
+
+// ── HTTP 腿冒烟（真起 server，无 cookie）──────────────────────────────────────
+// 判据不是业务（业务在上面的模块层钉），而是**路由确实接上了**：
+// 四条新入口未认证 ⇒ 401 `unauthorized`（requireSession 先于任何 pool 查询），
+// 而不是落进末尾的 404 not_found 兜底（那才是「路由没接」的形状）。
+
+test('HTTP 腿冒烟：/api/applications 族与 admin 列表路由已接线（未认证 ⇒ 401，不落 404 兜底；零 pool 查询）', async () => {
+  const { createServer } = await import('../src/http.js');
+  const { cookieSettings } = await import('../src/config.js');
+  const os = await import('node:os');
+  const fsp = await import('node:fs/promises');
+  const staticDir = await fsp.mkdtemp(`${os.tmpdir()}/station-applications-smoke-`);
+  const config = {
+    cookie: cookieSettings('dev-http', 604800),
+    sessionTtlSeconds: 604800,
+    sessionRenewIntervalSeconds: 3600,
+    pendingTokenTtlSeconds: 120,
+    totp: { issuer: 'FDE Station', digits: 6, period: 30, window: 1 },
+    loginRateLimit: { maxFailures: 5, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 5, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, perTokenMaxFailures: 5, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    userSpaceRoot: ROOT,
+    staticDir,
+  };
+  const pool = makePool({});
+  const server = createServer({ pool, config });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const probes = [
+      ['GET', '/api/applications'],
+      ['POST', '/api/applications'],
+      ['GET', `/api/applications/${APP_ID}`],
+      ['POST', `/api/applications/${APP_ID}/archive`],
+      ['POST', `/api/applications/${APP_ID}/restore`],
+      ['DELETE', `/api/applications/${APP_ID}`],
+      ['GET', '/api/admin/fdes/alice/applications'],
+    ];
+    for (const [method, path] of probes) {
+      const res = await fetch(base + path, { method, headers: method === 'POST' ? { 'content-type': 'application/json' } : {} });
+      assert.equal(res.status, 401, `${method} ${path} 应 401（路由已接），实得 ${res.status}`);
+      const body = await res.json();
+      assert.equal(body.error.code, 'unauthorized', `${method} ${path} 错误码应为 unauthorized，实得 ${body.error?.code}`);
+    }
+    // 未认证路径一次 DB 查询都不该发生（requireSession 先于 handler）。
+    assert.equal(pool.calls.length, 0);
+  } finally {
+    await new Promise((res) => server.close(res));
+    await fsp.rm(staticDir, { recursive: true, force: true });
+  }
+});
