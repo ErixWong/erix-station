@@ -647,6 +647,47 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '外部 token 成功连上 agent-api 会话 SSE 事件流；target=session_id，details 只记 id 与游标。', labelKey: 'audit.action.agent_api.sse_connected',
     fields: Object.freeze(['session_id', 'last_event_id']),
   }),
+
+  // ── application-shelf 切片 8（端口 claim 模型 + 非法监听清扫，docs/design/application-shelf.md §10）。
+  // claim 生命周期四条：登记/撤销走用户面或 agent runner tool（`user.*`，actor=本人），
+  // 超额裁决走管理员（`admin.*`）。⚠ details 只记形状：`launch_command` 是用户输入，可能含 token 类参数，
+  //   记账前截断（写侧 `port-claims.js` 统一 ≤512）；除此之外无凭据。
+  Object.freeze({
+    action: 'user.port_claim_created', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '端口 claim 登记是写操作（≤10 自动 active、超额 pending），非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.user.port_claim_created',
+    fields: Object.freeze(['application_id', 'port', 'status', 'launch_command', 'allocation_id']),
+  }),
+  Object.freeze({
+    action: 'user.port_claim_revoked', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '撤销端口 claim 是写操作（active+pending 均可撤，撤后号码可再 claim）；非读他人私域。', labelKey: 'audit.action.user.port_claim_revoked',
+    fields: Object.freeze(['application_id', 'port', 'from_status']),
+  }),
+  Object.freeze({
+    action: 'admin.port_claim_approved', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '管理员批准超额 pending claim 是写操作（批准后可超 10 上限）；非读他人私域。', labelKey: 'audit.action.admin.port_claim_approved',
+    fields: Object.freeze(['application_id', 'port', 'note']),
+  }),
+  Object.freeze({
+    action: 'admin.port_claim_rejected', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '管理员驳回超额 pending claim 是写操作；非读他人私域。', labelKey: 'audit.action.admin.port_claim_rejected',
+    fields: Object.freeze(['application_id', 'port', 'note']),
+  }),
+  // 清扫执法事件（§10.2 未决项取 audit_log：`platform_events` 是后续切片的表、今日无表可落；
+  // 执法事件本质是「平台在谁的容器里处置了谁的进程」的运维留痕，与 `container.orphan_removed` 同类，
+  // 且 audit_log 已有覆盖闸与管理员读面。将来 §3.6 事件表落地时可迁移归家）。
+  // actor NULL = 系统动作（agentd 经 U4 心跳上报，portal 落账）。
+  Object.freeze({
+    action: 'internal.port_sweep_killed', namespace: 'internal', severity: 'high',
+    readAudit: 'not_required', why: '端口清扫击杀非法监听是平台执法信号（high）；只记观测形状（port/pid/cwd/cmd/reason），不记进程内容。', labelKey: 'audit.action.internal.port_sweep_killed',
+    fields: Object.freeze(['fde', 'port', 'listen_addr', 'pid', 'cwd', 'cmd', 'reason', 'signals', 'at']),
+  }),
+  Object.freeze({
+    action: 'internal.port_sweep_warned', namespace: 'internal', severity: 'normal',
+    readAudit: 'not_required', why: '端口清扫告警（warn-only / 观测不完整 / claim 集合缺失过期时不杀只报）；只记观测形状。', labelKey: 'audit.action.internal.port_sweep_warned',
+    // PR #1381 评审 N3：与写侧（internal.js recordSweepEvents）的 details 键对齐——warn 事件的 `signals`
+    // 当前恒 null，但上行消毒面（sanitizeSweepEvents）允许 warn 带 signals，字段集与 killed 同形。
+    fields: Object.freeze(['fde', 'port', 'listen_addr', 'pid', 'cwd', 'cmd', 'reason', 'signals', 'at']),
+  }),
 ]);
 
 /** `admin.git_host_created` → `ADMIN_GIT_HOST_CREATED`（点号转下划线后大写）。 */

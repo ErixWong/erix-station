@@ -41,6 +41,9 @@ import { captureAndUploadArtifact } from './lib/artifacts.js';
 // 端口呈现优化·观测层 MVP（迁移 0022）：/proc 采样当前真实监听，随 U4 heartbeat 捐带 `listeners`。
 // 只读展示用途，不做管控（#246 不变式）；采样失败只报空数组，绝不拖死心跳。
 import { collectListeners } from './lib/listeners.js';
+// application-shelf 切片 8（§10.2）：非法监听周期清扫。采样复用同一套 /proc 口径，执法（SIGTERM→SIGKILL）
+// 在本模块；claim 集经 U4 心跳下行（agentd 无 DB），默认 warn-only，ERIX_PORT_SWEEP_ENFORCE=1 才杀。
+import { collectListenerSample, sweepOnce, SWEEP_GRACE_MS_DEFAULT } from './lib/port-sweep.js';
 // issue #288 启动不变式：只取 shell 超时上限的**解析口径**（与 worker 侧同源），不引入 shell 执行本身。
 import { resolveShellMaxTimeoutMs } from './lib/shell-tools.js';
 
@@ -73,6 +76,15 @@ const CFG = {
   heartbeatMs: Number(process.env.ERIX_HEARTBEAT_MS || 15000),
   // /proc 采样根目录（测试可注入 fixture；非 Linux / /proc 不可读 ⇒ listeners 恒空，不影响其余心跳语义）。
   procPath: process.env.ERIX_PROC_PATH || '/proc',
+  // application-shelf 切片 8（§10.2）：端口清扫周期与执法开关。**默认 warn-only**（迁移后旧监听全属
+  // 「未 claim」，先告警给用户重 claim 窗口）；claim 集超过 staleMs 未随心跳刷新 ⇒ 也只告警不杀。
+  portSweepMs: Number(process.env.ERIX_PORT_SWEEP_MS || 45000) || 45000,
+  portSweepEnforce: process.env.ERIX_PORT_SWEEP_ENFORCE === '1',
+  portSweepGraceMs: Number(process.env.ERIX_PORT_SWEEP_GRACE_MS || SWEEP_GRACE_MS_DEFAULT) || SWEEP_GRACE_MS_DEFAULT,
+  portClaimsStaleMs: Number(process.env.ERIX_PORT_SWEEP_CLAIMS_STALE_MS || 60000) || 60000,
+  // PR #1381 评审 S4：warn-only 下同一个非法监听每个周期（45s）都会产生一条同形事件 ⇒ audit_log 无界增长。
+  // 同 {event,port,pid,reason} 在冷却窗内只上报一次（默认 10min）；状态跳变（reason/pid/事件型变了）照常上报。
+  portSweepEventDedupeMs: Number(process.env.ERIX_PORT_SWEEP_EVENT_DEDUPE_MS || 600000) || 600000,
   // issue #79：冷启动 gate 的最长等待——最多 2 个心跳周期（默认 30s）。超时后放行 claim
   // 并 warn「llmModels 未就绪，run 将回退 config 占位模型」，防心跳故障时永久卡死。
   hbInitMaxWaitMs: Number(process.env.ERIX_AGENTD_HB_INIT_MAX_WAIT_MS || 2 * (Number(process.env.ERIX_HEARTBEAT_MS || 15000))),
@@ -130,6 +142,13 @@ const state = {
   // issue #38 Phase B2：心跳下行的模型集（{main,embedding,vision} 或 null）。仅 IPC 内存传递，
   // **不落文件/日志**。每次心跳刷新；进行中的 run 不受影响（run 边界生效，见 spawnWorker 快照）。
   llmModels: null,
+  // application-shelf 切片 8（§10.2）：端口 claim 集（portal 经 U4 心跳下行）与清扫事件上行队列。
+  // claims=null ⇒ 「claim 集合缺失」（旧 portal / 下行失败）⇒ 清扫只告警不杀；receivedAt 驱动过期判定。
+  portClaims: { claims: null, receivedAt: 0 },
+  // 清扫执法留痕（warn/killed 事件）：agentd 无 DB，经下一次心跳 `sweep_events` 上行转 portal 落 audit_log。
+  portSweepEvents: [],
+  // S4 去重窗：`event|port|pid|reason` → 上次入队时刻（ms）；同键在 portSweepEventDedupeMs 内不重复入队。
+  portSweepEventSeen: new Map(),
 };
 
 /** RunCtx：单个活跃 run 的本地上下文。 */
@@ -530,9 +549,110 @@ async function heartbeatOnce() {
       build_revision: CFG.buildRevision,
       runs,
       listeners,
+      // 切片 8：清扫执法留痕上行（取走即清；心跳失败丢事件 = best-effort，留痕层不重发）。
+      sweep_events: drainPortSweepEvents(),
     },
   });
   return r.data;
+}
+
+// ---------------------------------------------------------------------------
+// application-shelf 切片 8（§10.2）：端口 claim 集下行与清扫循环（均为单测可见面，非对外契约）。
+// ---------------------------------------------------------------------------
+
+/**
+ * 心跳回包里的 claim 集（`port_claims`，切片 8，可注入单测直接驱动）。区分两态：
+ * · `claims` 是数组（含空数组）⇒ 「claim 已知」：空数组 = 该 FDE 确实一个 claim 都没有 ⇒ 执法可杀；
+ * · 字段缺失/null（旧 portal 或 portal 下行失败时置 null）⇒ 「claim 集缺失」⇒ 只告警不杀（§10.2 红线）。
+ */
+export function applyHeartbeatPortClaims(data) {
+  const pc = data?.port_claims;
+  if (pc && Array.isArray(pc.claims)) {
+    state.portClaims = { claims: pc.claims, receivedAt: Date.now(), at: pc.at ?? null };
+  } else {
+    state.portClaims = { claims: null, receivedAt: 0, at: null };
+  }
+}
+
+/** 清扫事件上行取走（封顶 16/批，与 portal sanitizeSweepEvents 同口径；溢出丢最旧，留痕层宁缺不堵）。 */
+export function drainPortSweepEvents(max = 16) {
+  return state.portSweepEvents.splice(0, max);
+}
+
+/** 去重键（S4）：同 {事件型,端口,pid,原因} 视为同一件事的重复上报；任一键变（状态跳变）即重新上报。 */
+export function sweepEventDedupeKey(ev) {
+  return `${ev?.event}|${ev?.port}|${ev?.pid ?? ''}|${ev?.reason ?? ''}`;
+}
+
+/**
+ * 入队（带 S4 去重冷却）：同键在 cooldownMs 内只留第一条；溢出丢最旧。
+ * 代价（故意）：冷却窗内同一非法监听的重复事实不再重复记账——留痕层要的是「发生过+还在发生」的
+ * 信号，周期重复对审计零增量信息；真状态变化（换了 pid/原因/从 warn 转 killed）键不同，照常上报。
+ * 可注入 now/cooldownMs（单测直接钉），默认走 CFG 旋钮与 Date.now。
+ */
+export function queuePortSweepEvents(events, { now = Date.now(), cooldownMs = CFG.portSweepEventDedupeMs } = {}) {
+  const seen = state.portSweepEventSeen;
+  for (const ev of events) {
+    const key = sweepEventDedupeKey(ev);
+    const last = seen.get(key);
+    if (last !== undefined && now - last < cooldownMs) continue;
+    seen.set(key, now);
+    // 防 Map 无界：超 64 键时清掉已过窗的条目（存活键 = 还在重复的那批，量级自然很小）。
+    if (seen.size > 64) {
+      for (const [k, t] of seen) { if (now - t >= cooldownMs) seen.delete(k); }
+    }
+    state.portSweepEvents.push(ev);
+    if (state.portSweepEvents.length > 48) state.portSweepEvents.shift();
+  }
+}
+
+/** claim 集视图（缺失/过期都在此判定；过期 = 距上次心跳下发超 CFG.portClaimsStaleMs）。 */
+export function portClaimsView(now = Date.now()) {
+  const { claims, receivedAt } = state.portClaims;
+  if (!Array.isArray(claims)) return { present: false, stale: true, claims: null };
+  return { present: true, stale: now - receivedAt > CFG.portClaimsStaleMs, claims };
+}
+
+/** 单轮清扫（循环体与单测共用的入口；依赖可注入，默认接真 /proc 与真信号）。 */
+export async function portSweepOnce(deps = {}) {
+  const view = portClaimsView(deps.now ? deps.now() : Date.now());
+  const events = await sweepOnce({
+    sample: deps.sample ?? (() => collectListenerSample({ procPath: CFG.procPath, home: CFG.home })),
+    claims: view.claims,
+    claimsPresent: view.present,
+    claimsStale: view.stale,
+    warnOnly: deps.warnOnly ?? !CFG.portSweepEnforce,
+    graceMs: deps.graceMs ?? CFG.portSweepGraceMs,
+    selfPid: process.pid,
+    home: CFG.home,
+    // S7：把采样根目录透传给击杀前的启动时刻复核（ERIX_PROC_PATH 注入 fixture 时不再错配真 /proc）。
+    procPath: CFG.procPath,
+    signal: deps.signal ?? ((pid, sig) => { try { process.kill(pid, sig); return true; } catch { return false; } }),
+    sleep: deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
+    ...(deps.procStartMs ? { procStartMs: deps.procStartMs } : {}),
+  });
+  if (events.length > 0) {
+    queuePortSweepEvents(events);
+    log('info', 'port sweep produced events', { count: events.length, warn_only: deps.warnOnly ?? !CFG.portSweepEnforce });
+  }
+  return events;
+}
+
+/** 清扫周期循环（照 gitLightLoop 的切片刻睡：shutdown/revoke 即返，不拖退出）。 */
+async function portSweepLoop({ intervalMs = CFG.portSweepMs, sliceMs = 1000, sweepOnceImpl = portSweepOnce } = {}) {
+  for (;;) {
+    if (state.shutdown || state.revokeReason) return;
+    for (let waited = 0; waited < intervalMs; waited += sliceMs) {
+      await sleep(Math.min(sliceMs, intervalMs - waited));
+      if (state.shutdown || state.revokeReason) return;
+    }
+    try {
+      await sweepOnceImpl();
+    } catch (err) {
+      // sweepOnce 内部已吃掉采样/击杀的逐项失败；这里只防结构性异常打断循环。
+      log('warn', 'port-sweep loop iteration failed', { msg: String(err?.message ?? err) });
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2952,6 +3072,7 @@ async function heartbeatLoop() {
       }
       applyHeartbeatStopRunIds(data);
       applyHeartbeatLeaseLost(data);
+      applyHeartbeatPortClaims(data); // 切片 8：claim 集随每次心跳刷新（下行缺失 ⇒ null ⇒ 清扫只告警）
     } catch (err) {
       if (err instanceof InternalError && err.code === 'token_revoked') {
         // issue #22 方案②：token_revoked 即显式 revoke 信号——心跳路径不能像 claim 那样吞成
@@ -3276,7 +3397,7 @@ async function main() {
   // issue #79：冷启动 gate——首次心跳成功（models 下行就位）后才放行 claimLoop；
   // 心跳持续故障按 hbInitMaxWaitMs 超时兜底放行（warn，走占位回退），不阻塞启动。
   await initialHeartbeatGate();
-  await Promise.all([claimLoop(), heartbeatLoop(), gitLightLoop()]);
+  await Promise.all([claimLoop(), heartbeatLoop(), gitLightLoop(), portSweepLoop()]);
   // 两个决策循环返回（正常退出/revoke/token_revoked）即收敛退出，残留流由 process.exit 关断。
   sse.stop();
   void sseTask;
@@ -3354,6 +3475,9 @@ export {
   // issue #1275：git-light 采集侧的单测可见面（非对外契约）。函数本身就地 `export function`，
   // 这里只补三个模块内常量（不上对外契约，只是让单测能钉“超时/上限不是随手写的数”）。
   GIT_LIGHT_PATH, GIT_LIGHT_SCAN_TIMEOUT_MS, GIT_LIGHT_SCAN_MAX_STDOUT_BYTES, GIT_LIGHT_INTERVAL_MS, gitLightLoop,
+  // application-shelf 切片 8：端口清扫的单测可见面已在就地 `export function`（applyHeartbeatPortClaims /
+  // drainPortSweepEvents / portClaimsView / portSweepOnce），这里只需补内部循环名供注入。
+  portSweepLoop,
   // issue #500：`withRetry` 的重试判据是 `err instanceof InternalError && err.retryable`，
   // 所以「有限重试」那条用例必须能造**真**实例（造一个只长得像的错误对象会被判成不可重试 ⇒ 假绿）。
   InternalError,
