@@ -197,7 +197,12 @@ export function removeGitCredentialFile({ config, fdeName } = {}) {
   return Boolean(stat) || removedPlatform;
 }
 
-function readCredentialFile(target) {
+/**
+ * 读凭据文件（PR #1388 评审 N3 起导出复用：`application-releases.js` 的 per_fde_pat 腿不再自己拼路径
+ * + 裸 `readFileSync`）：`O_NOFOLLOW` + 必须是普通文件；路径逃逸检查在 `getPlatformCredentialPath` 里做。
+ * 文件不存在 ⇒ ''（读方按「没有凭据」处理）；symlink 逃逸/被篡改 ⇒ `credential_path_unsafe`。
+ */
+export function readCredentialFile(target) {
   let fd;
   try {
     fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
