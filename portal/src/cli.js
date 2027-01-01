@@ -29,13 +29,10 @@ import { createPortalRunExecutor, recoverPortalRuns } from './agent-run.js';
 // 拿 `createServer` 的单测都会被一个 unref 定时器拖住（拍里还会读真实 `/proc` 与 DB）。
 import { startMetricsSampler } from './system-metrics.js';
 import { gracefulShutdown, SHUTDOWN_LOOPS_MS_DEFAULT } from './shutdown.js';
-import {
-  createDockerClient,
-  onboardFde,
-  deprovisionFde,
-  reconcileOnce,
-  startProvisionerLoop,
-} from './provisioner.js';
+import { createDockerClient, onboardFde, deprovisionFde, reconcileOnce, startProvisionerLoop } from './provisioner.js';
+// PR #1386 评审接线：运维视图（§4.4）四个注入点的生产实现（gitea 探针 / docker 巡检 / 磁盘扫描 /
+// projects_ro 扫描）。副作用全收在本模块，ops-view 的请求路径仍零真副作用（实现在 ops-probes.js）。
+import { createGiteaProbe, createDockerInspector, createDiskScanner, createRoScanner } from './ops-probes.js';
 import { migrateLegacyCredential } from './git-credential.js';
 // issue #643 B：本地构建自曝（`revision=unknown` ⇒ 启动日志里一条 `local-build`）。
 import { warnIfLocalBuild } from './version-info.js';
@@ -109,7 +106,19 @@ async function serve() {
   // reconciler 还在用 env 那份旧值（这正是 P3 逐批迁旋钮时会踩的坑，所以本轮一次接完）。
   // ⚠ `applyRuntimeOverrides` 自己**永不抛**（读侧口径），所以它不会把启动路径弄挂。
   const effectiveConfig = await applyRuntimeOverrides(config, { pool, log: console });
-  const server = createServer({ pool, config: effectiveConfig });
+  // #1244 切片 9（PR #1386 评审「四个注入点没有生产接线」）：运维视图的四件真实现。
+  // 磁盘扫描用 `userSpaceRoot`（portal 容器内同路径可见，user-space-dir 单一真值的同路径裁决）；
+  // docker 客户端在探针内**懒建**（缺 DOCKER_HOST 只让该探针报 null，不拖垮 serve 启动）。
+  // 欠账（显式，详 ops-probes.js 文件头）：per-FDE CPU/内存需 docker stats 端点，它在 socket-proxy
+  // 12 条契约白名单外 ⇒ 真机上该两格仍 null；evaluation workspace 精确孤儿判定等 checklist_evaluations。
+  const server = createServer({
+    pool,
+    config: effectiveConfig,
+    giteaProbe: createGiteaProbe({ log: console }),
+    dockerInspector: createDockerInspector({ dockerHost: effectiveConfig.dockerHost }),
+    opsDiskScanner: createDiskScanner({ userSpaceRoot: effectiveConfig.userSpaceRoot, log: console }),
+    opsRoScanner: createRoScanner({ pool, userSpaceRoot: effectiveConfig.userSpaceRoot }),
+  });
   // 启动物化、开户、路由与容器对账循环；开户与 reconcile 独立避免慢 provision 阻塞对账。
   const materializerLoop = startMaterializerLoop(pool, effectiveConfig);
   const onboardingLoop = startOnboardingLoop(pool, effectiveConfig);

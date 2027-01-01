@@ -862,7 +862,9 @@ test('RS-9 serve() 接线：覆盖层在 migrate 之后、createServer 之前，
   };
   const iMigrate = at(/await migrate\(migratePool/);
   const iOverlay = at(/await applyRuntimeOverrides\(config,\s*\{[^}]*pool/);
-  const iCreate = at(/createServer\(\{\s*pool,\s*config:\s*effectiveConfig\s*\}\)/);
+  // RS-9 钉的是「pool + config:effectiveConfig 这对必现且顺序对」；createServer 的其余键是后接的
+  // 注入点（#456 tlsConnect、#1244 切片 9 的 ops 四探针等），不在此单的字面形状闸职责范围 ⇒ 允许尾随键。
+  const iCreate = at(/createServer\(\{\s*pool,\s*config:\s*effectiveConfig[,\s}]/);
   assert.ok(iMigrate < iOverlay, '覆盖层必须在 migrate() **之后**（表得先存在，否则每次启动都回落一次）');
   assert.ok(iOverlay < iCreate, '覆盖层必须在 createServer **之前**');
 
