@@ -17,9 +17,9 @@ import path from 'node:path';
 import {
   collectListenerSample, listenSocketsWithAddr, decideSweep, sweepOnce,
   launchCommandMatches, cwdInsideAppDir, observationComplete, isPlatformProcess,
-  SWEEP_GRACE_MS_DEFAULT,
+  isV6LoopbackBytes, SWEEP_GRACE_MS_DEFAULT,
 } from '../lib/port-sweep.js';
-import { applyHeartbeatPortClaims, drainPortSweepEvents, portClaimsView, state as agentdState } from '../agentd.js';
+import { applyHeartbeatPortClaims, drainPortSweepEvents, portClaimsView, portSweepOnce, queuePortSweepEvents, state as agentdState } from '../agentd.js';
 
 const NOOP_SETUID = () => {};
 const BTIME = 1_700_000_000;
@@ -314,4 +314,125 @@ test('agentd 上行队列：drain 取走即清、封顶 16；queue 溢出丢最�
   assert.equal(first[0].port, 22000);
   assert.equal(drainPortSweepEvents().length, 4);
   assert.equal(drainPortSweepEvents().length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// S8（PR #1381 评审）：IPv4-mapped 回环段 `::ffff:127.0.0.0/8` 也判回环
+// ---------------------------------------------------------------------------
+test('S8 IPv4-mapped 回环（::ffff:127/8）判回环；mapped 非 127 段仍参与执法；纯判据 + 采样面双层钉', (t) => {
+  // 判据函数：::ffff:127.0.0.11（Docker DNS 的 v6-mapped 形态）与 ::ffff:127.0.0.1 ⇒ 回环。
+  const mapped = (b3, b2, b1, b0) => [...Array(10).fill(0), 0xff, 0xff, b3, b2, b1, b0];
+  assert.ok(isV6LoopbackBytes(mapped(127, 0, 0, 1)));
+  assert.ok(isV6LoopbackBytes(mapped(127, 0, 0, 11)));
+  assert.ok(!isV6LoopbackBytes(mapped(10, 0, 0, 1)), '::ffff:10.0.0.1 不是回环');
+  assert.ok(isV6LoopbackBytes([...Array(15).fill(0), 1]), '::1 仍是回环');
+  // 采样面：/proc/net/tcp6 的地址段是 4 个 32bit 小端字 ⇒ ::ffff:127.0.0.1 = ...ffff0000|0100007f。
+  const { root } = makeProc(t, {
+    entries: [
+      { port: 3010, inode: 31, family: 'tcp6', addr: '0000000000000000ffff00000100007f' }, // ::ffff:127.0.0.1
+      { port: 3011, inode: 32, family: 'tcp6', addr: '0000000000000000ffff00000a000001' }, // ::ffff:1.0.0.10（非回环）
+    ],
+  });
+  const socks = listenSocketsWithAddr(root);
+  assert.deepEqual(socks.map((s) => [s.port, s.is_loopback]), [[3010, true], [3011, false]]);
+});
+
+test('S8b 判定面：mapped 回环监听即使未 claim 也 ignore（不杀不告）', () => {
+  const mappedLoop = { ...completeObs(), listen_addr: '::ffff:127.0.0.1', is_loopback: true };
+  const out = decideSweep({ sample: [mappedLoop], claims: [] });
+  assert.deepEqual(out.map((d) => [d.verdict, d.reason]), [['ignore', 'loopback']]);
+});
+
+// ---------------------------------------------------------------------------
+// S5（PR #1381 评审）：claimsPresent 缺省由 Array.isArray(claims) 派生（fail-closed）
+// ---------------------------------------------------------------------------
+test('S5 claimsPresent 派生：claims 缺失/非数组 ⇒ 只告警不杀（显式 true 也翻不响）；空数组仍是「确实没有」⇒ 可杀', () => {
+  // 缺省（旧默认 true 是 fail-open：claims undefined 时拿空集合去判 kill）
+  const undef = decideSweep({ sample: [completeObs()] });
+  assert.deepEqual(undef.map((d) => [d.verdict, d.reason]), [['warn', 'unclaimed_port:claims_missing']]);
+  // 显式 claimsPresent: true 但 claims 非数组 ⇒ 事实面压过声明面 ⇒ 仍 missing
+  const lying = decideSweep(baseInput({ claims: null, claimsPresent: true }));
+  assert.deepEqual(lying.map((d) => [d.verdict, d.reason]), [['warn', 'unclaimed_port:claims_missing']]);
+  const garbage = decideSweep(baseInput({ claims: { port: 3000 } }));
+  assert.equal(garbage[0].reason, 'unclaimed_port:claims_missing', '非数组（对象）⇒ 同按缺失');
+  // 空数组 = 「确实一个 claim 都没有」⇒ 照旧可杀（不得被派生误伤）
+  const empty = decideSweep(baseInput({ claims: [] }));
+  assert.deepEqual(empty.map((d) => [d.verdict, d.reason]), [['kill', 'unclaimed_port']]);
+});
+
+test('S5b sweepOnce 同口径：claims 缺省（undefined）⇒ enforce 开着也只 warn，零信号', async () => {
+  const rec = [];
+  const events = await sweepOnce({
+    sample: [completeObs()], warnOnly: false,
+    signal: (pid, sig) => { rec.push(sig); return true; }, sleep: NO_SLEEP, procStartMs: () => EXPECTED_START_MS,
+  });
+  assert.deepEqual(rec, [], 'claims 缺失时击杀闸关闭');
+  assert.equal(events[0].event, 'warn');
+  assert.ok(events[0].reason.includes('claims_missing'));
+});
+
+// ---------------------------------------------------------------------------
+// S7（PR #1381 评审）：击杀前的启动时刻复核必须认 procPath（ERIX_PROC_PATH 注入时不再恒判 pid_reuse_or_gone）
+// ---------------------------------------------------------------------------
+test('S7 默认 procStartMs 走注入的 procPath：fixture 里 btime+starttime 对得上 ⇒ 复核通过照杀；不传 procPath 才回落真 /proc', async (t) => {
+  const { root, homeDir } = makeProc(t, {
+    entries: [{ port: 39999, inode: 41, addr: '00000000', pid: 4242, cwd: 'projects/app-a', cmd: 'node rogue.js' }],
+  });
+  const sample = collectListenerSample({ procPath: root, home: homeDir, setuid: NOOP_SETUID });
+  const rec = [];
+  const events = await sweepOnce({
+    sample, claims: [], warnOnly: false, home: homeDir, procPath: root, // 不注入 procStartMs：走默认实现 + 注入根
+    signal: (pid, sig) => { rec.push(sig); return true; }, sleep: NO_SLEEP,
+  });
+  assert.equal(events[0].event, 'killed', 'fixture 树复核通过 ⇒ 不再恒判 pid_reuse_or_gone');
+  assert.deepEqual(rec, ['SIGTERM', 'SIGKILL']);
+  // 对照：pid 不在该 proc 树下（默认复核读不到启动时刻）⇒ 保守只 warn。
+  const rec2 = [];
+  const ghost = [{ ...completeObs(), pid: 999999 }];
+  const events2 = await sweepOnce({
+    sample: ghost, claims: [], warnOnly: false, procPath: root,
+    signal: (pid, sig) => { rec2.push(sig); return true; }, sleep: NO_SLEEP,
+  });
+  assert.equal(events2[0].event, 'warn');
+  assert.ok(events2[0].reason.endsWith('pid_reuse_or_gone'), '读不到 ⇒ 宁可不杀');
+  assert.deepEqual(rec2, []);
+});
+
+// ---------------------------------------------------------------------------
+// S4（PR #1381 评审）：agentd 侧 sweep 事件去重冷却（warn-only 下 audit_log 不再无界增长）
+// ---------------------------------------------------------------------------
+test('S4 queuePortSweepEvents：同 {event,port,pid,reason} 冷却窗内只入队一次；窗过重来；任一键变（状态跳变）照常入队', () => {
+  agentdState.portSweepEvents.length = 0;
+  agentdState.portSweepEventSeen.clear();
+  const ev = { event: 'warn', port: 22005, pid: 4242, reason: 'unclaimed_port:warn_only' };
+  const t0 = 1_000_000;
+  queuePortSweepEvents([ev], { now: t0 });
+  queuePortSweepEvents([ev], { now: t0 + 45_000 });   // 下一周期同形事件 ⇒ 抑制
+  queuePortSweepEvents([ev], { now: t0 + 599_999 });  // 窗内最后一拍 ⇒ 抑制
+  assert.equal(agentdState.portSweepEvents.length, 1, '45s 周期 × 10min 窗 ⇒ 同形事件只留 1 条');
+  queuePortSweepEvents([ev], { now: t0 + 600_000 });  // 窗过 ⇒ 重新上报（「还在发生」的信号）
+  assert.equal(agentdState.portSweepEvents.length, 2);
+  queuePortSweepEvents([
+    { ...ev, event: 'killed' },                        // warn→killed 跳变
+    { ...ev, pid: 4243 },                              // 换进程
+    { ...ev, reason: 'unclaimed_port:pid_reuse_or_gone' }, // 换原因
+    { ...ev, port: 22006 },                            // 换端口
+  ], { now: t0 + 600_001 });
+  assert.equal(agentdState.portSweepEvents.length, 6, '状态跳变不被去重误伤');
+  agentdState.portSweepEventSeen.clear();
+});
+
+test('S4b 去重默认窗走 CFG 旋钮（600000ms），portSweepOnce 的入队也过闸', async () => {
+  agentdState.portSweepEvents.length = 0;
+  agentdState.portSweepEventSeen.clear();
+  applyHeartbeatPortClaims({ port_claims: { at: 'x', claims: [] } });
+  const deps = {
+    sample: [completeObs({ port: 22345 })], warnOnly: true,
+    signal: () => true, sleep: NO_SLEEP, procStartMs: () => EXPECTED_START_MS,
+  };
+  const e1 = await portSweepOnce(deps);
+  await portSweepOnce(deps);
+  assert.equal(e1.length, 1, 'sweepOnce 每轮都产事件（判定层无状态）');
+  assert.equal(drainPortSweepEvents().length, 1, '入队层去重：同形事件只上行一次');
+  agentdState.portSweepEventSeen.clear();
 });

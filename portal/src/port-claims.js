@@ -15,11 +15,15 @@
 //     `owner_user_id`。active claim 在**同一事务**里落 allocation 行并入队 route/ports.json 派生链，
 //     claim/allocation/route 不允许分叉。
 //
-// ⚠ **表结构假设（真库腿待 0081 合入后补）**：`application_port_claims`（迁移 0081，另一 worker）本模块假定列：
-//   `id`(apc_ 有序 ID) / `fde_id` / `application_id` / `port_allocation_id` / `port` / `launch_command`
-//   / `status`('pending'|'active'|'rejected'|'revoked') / `requested_by` / `decided_by` / `decided_at`
-//   / `decision_note` / `created_at` / `updated_at` + 部分唯一索引 `UNIQUE(fde_id, port) WHERE status IN ('pending','active')`。
-//   `applications` 表（同族迁移）假定含 `owner_user_id` / `status`。单测用注入式假 pool 钉语义，不碰真库。
+// 表结构（迁移 0081，已随 PR #1380 落地）：`application_port_claims` 列：
+//   `id`(apc_ 有序 ID) / `fde_id` / `application_id` / `port_allocation_id`（**可空**）/ `port` / `launch_command`
+//   / `status`('pending'|'active'|'rejected'|'revoked') / `requested_by`（**NOT NULL** ⇒ claimPort 必填，评审 S1）
+//   / `decided_by` / `decided_at` / `decision_note` / `created_at` / `updated_at`
+//   + 部分唯一索引 `application_port_claims_live_uq`：`UNIQUE(fde_id, port) WHERE status IN ('pending','active')`
+//   + CHECK：`port_allocation_id IS NOT NULL OR status <> 'active'`（评审 B1：**active 必有 allocation** 是
+//     schema 级保证，「pending 不落 allocation、批准时才落」的本分支口径由此成立；假 pool 同语义建模）。
+//   ⚠ 无 `revoked_at` 列（#1380 删）：撤销时刻只记 `decided_at`（评审 S2）。
+//   `applications` 表（同族迁移）含 `owner_user_id` / `status`。单测用注入式假 pool 钉语义，不碰真库。
 import { newId } from './id.js';
 import { isPreviewPortInPool, PREVIEW_PORT_POOL_START, PREVIEW_PORT_POOL_END } from './previewpool.js';
 import { buildHostname, previewUrl } from './projects.js';
@@ -68,9 +72,16 @@ async function insertAudit(client, { actorId = null, action, target = '', detail
   );
 }
 
-/** 纯校验（400 类零 SQL 返回）：端口必须落在安全高端号池；launch_command 必填且限长。 */
-function assertClaimInput({ fdeId, applicationId, port, launchCommand, baseDomain }) {
+/** 纯校验（400 类零 SQL 返回）：端口必须落在安全高端号池；launch_command 必填且限长；requestedBy 必填（PR #1381 评审 S1：0081 `requested_by uuid NOT NULL`，形参默认不再是 null 的 fail-open）。 */
+function assertClaimInput({ fdeId, applicationId, port, launchCommand, requestedBy, baseDomain }) {
   if (!fdeId || !applicationId) throw invalidArgs('fdeId/applicationId required', 'fdeId/applicationId are required');
+  // S1：申请人在 0081 是 NOT NULL 列——缺失/空白必须在这里以 400 挡下，而不是让 INSERT 撞 23502。
+  if (typeof requestedBy !== 'string' || requestedBy.trim() === '') {
+    throw invalidArgs(
+      'requestedBy 必填（0081 requested_by uuid NOT NULL：claim 必须可归因到申请人）',
+      'requestedBy is required (0081 declares requested_by uuid NOT NULL: every claim must attribute to a requester)',
+    );
+  }
   if (!Number.isInteger(port) || !isPreviewPortInPool(port)) {
     throw invalidArgs(
       `port 必须是安全高端号池 ${PORT_CLAIM_PORT_MIN}–${PORT_CLAIM_PORT_MAX} 内的整数（§10.1）`,
@@ -147,14 +158,15 @@ async function enqueueAllocationDerivation(client, { allocationId, hostname, fde
  * 事务序：BEGIN → 每 FDE 锁 → application owner 校验 → 预留预检 → 配额计数 → [active 时落 allocation + 派生链]
  *        → INSERT claim → 审计 → COMMIT。任一步失败整笔回滚（零残留由调用方的 ROLLBACK 保证）。
  * @param pool pg 连接池（本函数自管事务；照 portalloc.provisionFdePreviewPorts 的形状）
- * @param {{fdeId:string, applicationId:string, port:number, launchCommand:string, requestedBy?:string|null,
+ * @param {{fdeId:string, applicationId:string, port:number, launchCommand:string, requestedBy:string,
  *          baseDomain:string, publicBaseUrl?:string|null, fdeName?:string|null, log?:object}} opts
+ *          （requestedBy 必填：0081 `requested_by uuid NOT NULL`，缺失/空白 ⇒ 400 `port_claim_invalid_args` 零 SQL）
  */
 export async function claimPort(pool, {
-  fdeId, applicationId, port, launchCommand, requestedBy = null,
+  fdeId, applicationId, port, launchCommand, requestedBy,
   baseDomain, publicBaseUrl = null, fdeName = null, log = console,
 } = {}) {
-  const cmd = assertClaimInput({ fdeId, applicationId, port, launchCommand, baseDomain });
+  const cmd = assertClaimInput({ fdeId, applicationId, port, launchCommand, requestedBy, baseDomain });
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -179,15 +191,29 @@ export async function claimPort(pool, {
 
     // 预留唯一（active+pending）：同 FDE 该端口已被别的应用占用 ⇒ 冲突；同应用重登同端口 ⇒ 幂等回现状。
     const live = await client.query(
-      `SELECT id, application_id, status, launch_command FROM application_port_claims
+      `SELECT id, application_id, port_allocation_id, status, launch_command FROM application_port_claims
         WHERE fde_id = $1 AND port = $2 AND status IN ('pending','active')`,
       [fdeId, port],
     );
     const holder = live.rows?.[0];
     if (holder && holder.application_id === applicationId) {
+      // S6（PR #1381 评审）：launch_command 漂移**不再静默忽略**。判据是择「显式 409 类错误码」而非「原地更新 + 审计」，理由：
+      //   ① launch_command 是清扫执法判据（§10.2 cmdline 匹配）——幂等重放路径（agent 每次起应用的 claimPort）
+      //      只应**确认**既有 claim，不该顺手改写执法判据；调用方每次带不同命令（含时间戳/pid 类参数）会把
+      //      执法判据漂成不可审的东西，且漂移本身（谁换了启动方式）恰恰是需要人看见的事。
+      //   ② 换启动方式的正确生命周期是**显式** revoke → re-claim（留两条审计、allocation 语义跟着走），
+      //      而不是靠重放悄悄覆盖。错误码带当前值，调用方可据此提示。
+      if (typeof holder.launch_command === 'string' && holder.launch_command !== cmd) {
+        throw claimError(
+          'port_claim_launch_command_drift',
+          `应用 ${applicationId} 在端口 ${port} 已有 claim（${holder.id}，launch_command=${JSON.stringify(holder.launch_command)}），本次登记命令 ${JSON.stringify(cmd)} 与之漂移：换启动方式请先撤销再重新 claim（执法判据以 claim 为准，§10.2）`,
+          `application ${applicationId} already claims port ${port} (claim ${holder.id}, launch_command=${JSON.stringify(holder.launch_command)}) with a different launch command ${JSON.stringify(cmd)}: revoke and re-claim to change the launch command (the sweep enforces what the claim records)`,
+        );
+      }
       await client.query('COMMIT');
       log.log?.(`[port-claims] fde=${fdeId} application=${applicationId} 端口 ${port} 已有 ${holder.status} claim（幂等重登，零写入）`);
-      return { ...holder, fde_id: fdeId, port, idempotent: true };
+      // DTO 形状与非幂等分支一致（S6 附带：补 port_allocation_id 键——pending 期为 null 也要「有键」，读端不必猜形状）。
+      return { ...toClaimDto({ ...holder, fde_id: fdeId, port }), idempotent: true };
     }
     if (holder) {
       throw claimError(
@@ -371,6 +397,10 @@ export async function rejectClaim(pool, { claimId, decidedBy = null, note = null
  * **撤销** active|pending → revoked（owner 或管理员；权限判定在调用方，本函数只管状态机）。
  * 撤销即释放预留；若该 claim 挂着活 allocation，同事务释放（`state='released'` + 撤 active preview_grants，
  * 照 `moveFdePreviewBlock` 的既有写法）并入队派生链——claim/allocation/route 不分叉（§10.1）。
+ * 审计口径（PR #1381 评审 N2）：**撤销统一走 `user.port_claim_revoked` 命名空间**——撤销在语义上是
+ * 「owner 域的撤回动作」，管理员代撤也是替 owner 撤（不是管理员自己的配置变更），所以不另开
+ * `admin.port_claim_revoked`；actor 身份由审计行的 `actor_id` 区分，`details.from_status` 记源状态。
+ * 撤销时刻只记 `decided_at`（0081 无 `revoked_at` 列，PR #1380 已删；本函数不写也不读该列）。
  */
 export async function revokeClaim(pool, { claimId, actorId = null, reason = null, log = console } = {}) {
   if (!claimId) throw invalidArgs('claimId required', 'claimId is required');

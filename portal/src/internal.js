@@ -1889,7 +1889,7 @@ export async function heartbeat(pool, { container, user, body, llmGateway = null
   // 选 audit_log 而非事件表：§3.6 的 platform_events 是后续切片、今日无表可落；执法事件本质是
   // 「平台在谁的容器里处置了谁的进程」的运维留痕，与 container.orphan_removed 同类，audit_log 已有
   // 覆盖闸与管理员读面（§10.2 未决项在此定标，将来事件表落地可归家）。best-effort：失败只警告。
-  await recordSweepEvents(pool, { user, events: body?.sweep_events, log });
+  await recordSweepEvents(pool, { container, user, events: body?.sweep_events, log });
 
   // application-shelf 切片 8（§10.2）：claim 集合下行 —— agentd 无 DB 访问，claim 集只能经心跳载荷下发；
   // 每次心跳现查 = 「claims change 即刷新」的最简实现。**best-effort**：表缺失（0081 未合入）/读失败
@@ -1978,8 +1978,11 @@ async function recordPortObservations(pool, { container, user, listeners, log = 
  * heartbeat() 内注释）。actor=NULL（系统动作，照 container.orphan_removed 同族）；target 只记
  * `fde:<id>:<port>` 形状。消毒（sanitizeSweepEvents）在前、逐条 best-effort：审计写失败只警告，
  * 不阻断其余事件与心跳语义（观测/执法留痕层都不许把心跳打成 500）。
+ * ⚠ `details.fde` 取 **container** 上的 `fde_name`（PR #1381 评审 S3：`user` 对象没有 fde_name，
+ *   旧写法 `user?.fde_name` 恒 null）；`container.fde_name` 在某些注入下是会抛的 getter（同 ticket
+ *   组装处的既有注释），访问留在 try 内。
  */
-async function recordSweepEvents(pool, { user, events, log = console }) {
+async function recordSweepEvents(pool, { container, user, events, log = console }) {
   const rows = sanitizeSweepEvents(events);
   if (rows.length === 0) return;
   const SWEEP_AUDIT_ACTION = {
@@ -1988,12 +1991,14 @@ async function recordSweepEvents(pool, { user, events, log = console }) {
   };
   for (const ev of rows) {
     try {
+      // fde_name 只在 container 上（S3）；抛 getter ⇒ 进 catch 只警告，不致心跳 500。
+      const fdeName = typeof container?.fde_name === 'string' ? container.fde_name : null;
       await audit(pool, {
         actorId: null,
         action: SWEEP_AUDIT_ACTION[ev.event],
         target: `fde:${user?.id ?? ''}:${ev.port}`,
         details: {
-          fde: user?.fde_name ?? null,
+          fde: fdeName,
           port: ev.port,
           listen_addr: ev.listen_addr,
           pid: ev.pid,

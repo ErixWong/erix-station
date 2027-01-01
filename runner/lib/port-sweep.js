@@ -69,8 +69,19 @@ function formatV6(bytes) {
 }
 
 /**
+ * 回环 v6 判据（PR #1381 评审 S8）：`::1`，或 IPv4-mapped 回环段 `::ffff:127.0.0.0/8`——
+ * 前 10 字节全 0 + 第 11/12 字节 `ff ff` + 第 13 字节 127（末 4 字节首字节）。双栈监听（v6 上
+ * bind `[::]` 后对端走 v4）在内核里常以 ::ffff:x 形态出现，漏判会把回环服务误判成非法监听。
+ */
+export function isV6LoopbackBytes(bytes) {
+  if (bytes.length !== 16) return false;
+  if (bytes.slice(0, 15).every((b) => b === 0) && bytes[15] === 1) return true; // ::1
+  return bytes.slice(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff && bytes[12] === 127;
+}
+
+/**
  * 从 /proc/net/tcp{,6} 读 LISTEN 行 → [{port, listen_addr, is_loopback, uid}]。
- * 回环判据：v4 首字节 127（覆盖 127.0.0.1 与 127.0.0.11）；v6 恰为 `::1`。
+ * 回环判据：v4 首字节 127（覆盖 127.0.0.1 与 127.0.0.11）；v6 `::1` 与 IPv4-mapped `::ffff:127/8`（S8）。
  * 通配 `0.0.0.0` / `::` 是「可被外部到达」的监听 ⇒ is_loopback=false，参与执法（§10.2 wild listener）。
  */
 export function listenSocketsWithAddr(procPath) {
@@ -93,7 +104,7 @@ export function listenSocketsWithAddr(procPath) {
       } else {
         const bytes = decodeV6Bytes(addrHex || '');
         if (!bytes) continue;
-        const isLoop = bytes.slice(0, 15).every((b) => b === 0) && bytes[15] === 1;
+        const isLoop = isV6LoopbackBytes(bytes);
         out.push({ port, listen_addr: formatV6(bytes), is_loopback: isLoop, uid: Number.isFinite(uid) ? uid : null });
       }
     }
@@ -202,12 +213,17 @@ export function isPlatformProcess(obs, platformDir = PLATFORM_CODE_DIR) {
 
 /**
  * 纯判定：给观测样本 + claim 集合，逐端口出裁决（不执行任何副作用，单测直接钉）。
+ * ⚠ claimsPresent 的默认值是**派生**的（PR #1381 评审 S5，fail-closed）：缺省 = `Array.isArray(claims)`；
+ *   且无论调用方传什么，`claims` 非数组一律按「缺失」处理（只告警不杀）——旧默认 `true` 在 claims
+ *   缺失时是 fail-open 的（拿空 claim 集去杀进程）。
  * @param {{sample:object[], claims:object[]|null, claimsPresent?:boolean, claimsStale?:boolean,
  *          selfPid?:number, platformDir?:string, home?:string|null}} input
  * @returns {{obs:object, verdict:'ignore'|'ok'|'warn'|'kill', reason:string}[]}
  */
-export function decideSweep({ sample, claims, claimsPresent = true, claimsStale = false, selfPid = null, platformDir = PLATFORM_CODE_DIR, home = null }) {
-  const claimsByPort = new Map((claims ?? []).map((c) => [Number(c.port), c]));
+export function decideSweep({ sample, claims, claimsPresent = Array.isArray(claims), claimsStale = false, selfPid = null, platformDir = PLATFORM_CODE_DIR, home = null }) {
+  // S5：「claim 已知」的事实判据只能来自 claims 本身是数组；显式 claimsPresent=true 也翻不响这个事实。
+  const claimsKnown = Array.isArray(claims) && claimsPresent !== false;
+  const claimsByPort = new Map((Array.isArray(claims) ? claims : []).map((c) => [Number(c.port), c]));
   const out = [];
   for (const obs of sample ?? []) {
     if (obs.is_loopback) { out.push({ obs, verdict: 'ignore', reason: 'loopback' }); continue; }
@@ -223,7 +239,7 @@ export function decideSweep({ sample, claims, claimsPresent = true, claimsStale 
     if (illegal === null) { out.push({ obs, verdict: 'ok', reason: 'claimed_match' }); continue; }
     // 击杀闸（任一不满足 ⇒ warn）：claim 集缺失/过期、观测不完整、受保护进程、claim 数据不完整。
     let gate = null;
-    if (!claimsPresent) gate = 'claims_missing';
+    if (!claimsKnown) gate = 'claims_missing';
     else if (claimsStale) gate = 'claims_stale';
     else if (!observationComplete(obs)) gate = obs.ambiguous === true ? 'ambiguous_owner' : 'observation_incomplete';
     else if (obs.pid === 1 || (selfPid !== null && obs.pid === selfPid) || isPlatformProcess(obs, platformDir)) gate = 'protected_process';
@@ -275,17 +291,19 @@ function sweepEvent(d, { action, reason, signals = null }) {
 
 /**
  * 一轮清扫：采样 → 判定 → 执行（SIGTERM → 宽限 → 复核启动时刻防 PID 复用 → SIGKILL）。
- * 全依赖可注入（sample/claims/signal/sleep/procStartMs/warnOnly/graceMs），单测不碰真 /proc 与真信号。
+ * 全依赖可注入（sample/claims/signal/sleep/procStartMs/procPath/warnOnly/graceMs），单测不碰真 /proc 与真信号。
+ * claimsPresent 缺省由 `Array.isArray(claims)` 派生（S5，同 decideSweep）；procPath 透传给默认的启动时刻
+ * 复核（S7：`ERIX_PROC_PATH` 注入 fixture 时不再拿真 /proc 复核 ⇒ 不会恒判 `pid_reuse_or_gone`）。
  * @returns 事件数组（agentd 攒进心跳上行队列）：`{event:'warn'|'killed', port, listen_addr, pid, cwd, cmd, reason, signals, at}`
  */
 export async function sweepOnce({
-  sample, claims = null, claimsPresent = true, claimsStale = false,
+  sample, claims = null, claimsPresent = Array.isArray(claims), claimsStale = false,
   warnOnly = true, graceMs = SWEEP_GRACE_MS_DEFAULT, selfPid = null, home = null, platformDir = PLATFORM_CODE_DIR,
   signal = defaultSignal, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-  procStartMs = null, now = () => new Date(),
+  procStartMs = null, procPath = '/proc', now = () => new Date(),
 } = {}) {
   const listeners = typeof sample === 'function' ? (() => { try { return sample() ?? []; } catch { return []; } })() : (sample ?? []);
-  const procMs = procStartMs ?? ((pid) => defaultProcStartMs('/proc', pid));
+  const procMs = procStartMs ?? ((pid) => defaultProcStartMs(procPath, pid));
   void now;
   const decisions = decideSweep({ sample: listeners, claims, claimsPresent, claimsStale, selfPid, platformDir, home });
   const events = [];

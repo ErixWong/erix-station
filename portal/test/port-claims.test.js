@@ -2,8 +2,12 @@
 //
 // 为什么是注入式假 pool 而不是真库（AGENTS.md §4 + 工单口径）：`application_port_claims` 由并发
 // worker 的迁移 **0081** 建表，本分支不落迁移 ⇒ 真库腿待 0081 合入后补（见交付报告遗留项）。
-// fake 按 §10.1 的 DB 保证建模：部分唯一索引 `(fde_id, port) WHERE status IN ('pending','active')`
-// 真校验（撞位抛 23505）、`port_allocations` 的 `(fde_id, port) WHERE state <> 'released'` 活行唯一、
+// fake 按 §10.1 的 DB 保证建模：部分唯一索引 `application_port_claims_live_uq`
+// `(fde_id, port) WHERE status IN ('pending','active')` 真校验（撞位抛 23505）、
+// **0081 的 CHECK `port_allocation_id IS NOT NULL OR status <> 'active'`（active 必有 allocation ⇒
+// 违例抛 23514）与 `requested_by NOT NULL`（23502）**（PR #1381 评审 B1：假库必须建模 #1380 放宽后的
+// 约束语义，「pending 可空、active 必有 allocation」不靠代码自觉）、
+// `port_allocations` 的 `(fde_id, port) WHERE state <> 'released'` 活行唯一、
 // BEGIN/ROLLBACK 有**快照撤销**（「审计失败整笔回滚零残留」才是真判据）。
 //
 // 覆盖（工单第「测试」节）：
@@ -119,9 +123,19 @@ function makeClient(store, { failOn = null } = {}) {
       }
       if (s.startsWith('INSERT INTO application_port_claims')) {
         const [id, fdeId, applicationId, allocationId, port, launchCommand, status, requestedBy] = params;
+        // 0081 CHECK（PR #1380）：`port_allocation_id IS NOT NULL OR status <> 'active'`——
+        // 「active 必有 allocation」是 schema 级保证，假库同语义拒绝（防代码漂移写出不一致的 active）。
+        if (status === 'active' && (allocationId === null || allocationId === undefined)) {
+          throw sqlError('23514', 'new row violates check constraint "application_port_claims_active_has_allocation"');
+        }
+        // 0081 的 `requested_by uuid NOT NULL`（S1 的库侧兜底：代码层已在 assertClaimInput 以 400 挡下）。
+        if (requestedBy === null || requestedBy === undefined) {
+          throw sqlError('23502', 'null value in column "requested_by" violates not-null constraint');
+        }
         // 部分唯一索引（迁移 0081 的同名同谓词）：撞位 ⇒ 23505（预检被 suppress 时兜底就靠它）。
+        // N1（PR #1381 评审）：约束名用真名 `application_port_claims_live_uq`（旧文案抄的 _key 是 PG 默认名风格，非真名）。
         if (isLiveClaim({ status }) && store.claims.some((c) => isLiveClaim(c) && c.fde_id === fdeId && c.port === port)) {
-          throw sqlError('23505', 'duplicate key value violates unique constraint "application_port_claims_live_key"');
+          throw sqlError('23505', 'duplicate key value violates unique constraint "application_port_claims_live_uq"');
         }
         const row = {
           id, fde_id: fdeId, application_id: applicationId, port_allocation_id: allocationId,
@@ -136,6 +150,10 @@ function makeClient(store, { failOn = null } = {}) {
         const row = store.claims.find((c) => c.id === params[0]);
         if (!row) return { rows: [] };
         const set = /SET status = '(\w+)'/.exec(s)?.[1];
+        // 同一条 0081 CHECK 也约束 UPDATE（approve pending→active 时必须带 allocation id）。
+        if (set === 'active' && (params[1] === null || params[1] === undefined)) {
+          throw sqlError('23514', 'new row violates check constraint "application_port_claims_active_has_allocation"');
+        }
         row.status = set;
         if (set === 'active') row.port_allocation_id = params[1];
         row.decided_by = params[set === 'active' ? 2 : 1];
@@ -223,6 +241,7 @@ test('① 首个 claim：≤10 自动 active，事务序=锁→owner 校验→�
   assert.equal(claim.port, 22005);
   assert.equal(claim.idempotent, false);
   assert.ok(claim.port_allocation_id, 'active claim 必须带 allocation id');
+  assert.equal(store.claims[0].port_allocation_id, store.allocations[0].id, '落库行同口径：active ⇒ port_allocation_id 非空（0081 CHECK 的另一半）');
   // 事务序（§10.1：锁在前、审计在 COMMIT 前，同一事务）
   const seq = store.seq;
   assert.ok(seq[0] === 'BEGIN' && seq[1].startsWith('SELECT pg_advisory_xact_lock'), 'BEGIN 后先取每 FDE 锁');
@@ -246,11 +265,16 @@ test('① 首个 claim：≤10 自动 active，事务序=锁→owner 校验→�
 // 幂等重登
 // ---------------------------------------------------------------------------
 test('①b 同应用重登同端口：幂等回现状，零 INSERT/零审计（注册重放不双记账）', async () => {
-  const store = makeStore({ apps: [{ id: APP_A, owner_user_id: FDE }], claims: [{ fde_id: FDE, application_id: APP_A, port: 22005, status: 'active', launch_command: 'npm run dev' }] });
+  const store = makeStore({ apps: [{ id: APP_A, owner_user_id: FDE }], claims: [{ fde_id: FDE, application_id: APP_A, port: 22005, status: 'active', launch_command: 'npm run dev', port_allocation_id: 'alloc-9' }] });
   const { pool } = makeClient(store);
   const out = await claimPort(pool, claimArgs());
   assert.equal(out.idempotent, true);
   assert.equal(out.status, 'active');
+  // S6（PR #1381 评审）附带：幂等返回也带齐 DTO 键（旧形状缺 port_allocation_id，读端要猜）。
+  assert.equal(out.port_allocation_id, 'alloc-9', '幂等分支的 DTO 与非幂等分支同形（port_allocation_id 有键）');
+  assert.equal(out.launch_command, 'npm run dev');
+  assert.equal(out.application_id, APP_A);
+  assert.equal(out.fde_id, FDE);
   assert.equal(store.claims.length, 1);
   assert.equal(store.audit.length, 0);
   assert.ok(!store.seq.some((x) => x.startsWith('INSERT INTO application_port_claims')));
@@ -304,7 +328,8 @@ test(`② 已有 ${PORT_CLAIM_ACTIVE_AUTO_LIMIT} 个 active ⇒ 新 claim 进 pe
   const { pool } = makeClient(store);
   const out = await claimPort(pool, claimArgs());
   assert.equal(out.status, 'pending');
-  assert.equal(out.port_allocation_id, null, 'pending 不占 allocation 行（未批准不生成路由/URL）');
+  assert.equal(out.port_allocation_id, null, 'pending 可空：不占 allocation 行（未批准不生成路由/URL，0081 CHECK 只约束 active）');
+  assert.equal(store.claims.find((c) => c.application_id === APP_A).port_allocation_id, null, '落库行同口径：pending ⇒ port_allocation_id IS NULL');
   assert.ok(!store.seq.some((x) => x.startsWith('INSERT INTO port_allocations')), 'pending 不写 port_allocations');
   assert.equal(store.routeOutbox.length, 0);
   assert.equal(store.matOutbox.length, 0);
@@ -464,6 +489,10 @@ test('参数校验先于 BEGIN：池外端口 / launch_command 缺失 / 缺 id �
   await assert.rejects(claimPort(pool, claimArgs({ port: 8080 })), (err) => err.code === 'port_claim_invalid_args');
   await assert.rejects(claimPort(pool, claimArgs({ launchCommand: '   ' })), (err) => err.code === 'port_claim_invalid_args');
   await assert.rejects(claimPort(pool, claimArgs({ applicationId: null })), (err) => err.code === 'port_claim_invalid_args');
+  // S1（PR #1381 评审）：requestedBy 必填——0081 `requested_by uuid NOT NULL`，缺失/空白走 400，不是 INSERT 撞 23502。
+  await assert.rejects(claimPort(pool, claimArgs({ requestedBy: undefined })), (err) => err.code === 'port_claim_invalid_args');
+  await assert.rejects(claimPort(pool, claimArgs({ requestedBy: null })), (err) => err.code === 'port_claim_invalid_args');
+  await assert.rejects(claimPort(pool, claimArgs({ requestedBy: '   ' })), (err) => err.code === 'port_claim_invalid_args');
   assert.deepEqual(store.seq, [], '校验失败不许打开事务');
 });
 
@@ -501,4 +530,47 @@ test('⑧b sanitizeSweepEvents：非法条目丢弃、字符串截断、signals 
   assert.equal(out[1].cmd.length, 200, 'cmd 截断到 200');
   assert.deepEqual(sanitizeSweepEvents(undefined), []);
   assert.deepEqual(sanitizeSweepEvents({}), []);
+});
+
+// ---------------------------------------------------------------------------
+// S6（PR #1381 评审）：launch_command 漂移不再静默忽略
+// ---------------------------------------------------------------------------
+test('S6 同应用重登但 launch_command 漂移 ⇒ port_claim_launch_command_drift（零写入，执法判据不被重放悄悄改写）', async () => {
+  const store = makeStore({ apps: [{ id: APP_A, owner_user_id: FDE }], claims: [{ fde_id: FDE, application_id: APP_A, port: 22005, status: 'active', launch_command: 'npm run dev', port_allocation_id: 'alloc-9' }] });
+  const { pool } = makeClient(store);
+  await assert.rejects(claimPort(pool, claimArgs({ launchCommand: 'node server.js' })), (err) => err.code === 'port_claim_launch_command_drift');
+  assert.equal(store.claims[0].launch_command, 'npm run dev', '不原地覆盖执法判据（换启动方式的正路是 revoke → re-claim，留显式审计）');
+  assert.equal(store.audit.length, 0);
+  assert.ok(!store.seq.some((x) => x.startsWith('INSERT INTO application_port_claims')));
+  // 幂等仍成立：同命令重放照旧零写入回现状。
+  const again = await claimPort(pool, claimArgs());
+  assert.equal(again.idempotent, true);
+});
+
+// ---------------------------------------------------------------------------
+// B1（PR #1381 评审）：假库必须建模 0081 的 schema 约束（「pending 可空、active 必有 allocation」）
+// ---------------------------------------------------------------------------
+const CLAIM_INSERT_SQL = `
+  INSERT INTO application_port_claims
+    (id, fde_id, application_id, port_allocation_id, port, launch_command, status, requested_by, created_at, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
+  RETURNING id, fde_id, application_id, port_allocation_id, port, launch_command, status`;
+
+test('B1 假库建模 0081 CHECK：active + port_allocation_id IS NULL ⇒ 23514 拒写；pending 可空；active 带 allocation ⇒ 可写', async () => {
+  const store = makeStore();
+  const { pool } = makeClient(store);
+  await assert.rejects(pool.query(CLAIM_INSERT_SQL, ['apc-c1', FDE, APP_A, null, 22400, 'node s.js', 'active', FDE]),
+    (err) => err.code === '23514', 'active 无 allocation ⇒ CHECK 违例（模拟 application_port_claims_active_has_allocation）');
+  assert.equal(store.claims.length, 0, 'CHECK 违例不落行');
+  const pend = await pool.query(CLAIM_INSERT_SQL, ['apc-c2', FDE, APP_A, null, 22401, 'node s.js', 'pending', FDE]);
+  assert.equal(pend.rows[0].port_allocation_id, null, 'pending 可空（本分支口径：pending 期不落 allocation）');
+  const act = await pool.query(CLAIM_INSERT_SQL, ['apc-c3', FDE, APP_A, 'alloc-7', 22402, 'node s.js', 'active', FDE]);
+  assert.equal(act.rows[0].port_allocation_id, 'alloc-7', 'active + allocation ⇒ 满足 CHECK');
+});
+
+test('B1b 假库建模 0081 requested_by NOT NULL：直写 NULL ⇒ 23502（S1 代码层 400 之外的库侧兜底）', async () => {
+  const store = makeStore();
+  const { pool } = makeClient(store);
+  await assert.rejects(pool.query(CLAIM_INSERT_SQL, ['apc-c4', FDE, APP_A, null, 22403, 'node s.js', 'pending', null]),
+    (err) => err.code === '23502');
 });

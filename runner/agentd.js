@@ -82,6 +82,9 @@ const CFG = {
   portSweepEnforce: process.env.ERIX_PORT_SWEEP_ENFORCE === '1',
   portSweepGraceMs: Number(process.env.ERIX_PORT_SWEEP_GRACE_MS || SWEEP_GRACE_MS_DEFAULT) || SWEEP_GRACE_MS_DEFAULT,
   portClaimsStaleMs: Number(process.env.ERIX_PORT_SWEEP_CLAIMS_STALE_MS || 60000) || 60000,
+  // PR #1381 评审 S4：warn-only 下同一个非法监听每个周期（45s）都会产生一条同形事件 ⇒ audit_log 无界增长。
+  // 同 {event,port,pid,reason} 在冷却窗内只上报一次（默认 10min）；状态跳变（reason/pid/事件型变了）照常上报。
+  portSweepEventDedupeMs: Number(process.env.ERIX_PORT_SWEEP_EVENT_DEDUPE_MS || 600000) || 600000,
   // issue #79：冷启动 gate 的最长等待——最多 2 个心跳周期（默认 30s）。超时后放行 claim
   // 并 warn「llmModels 未就绪，run 将回退 config 占位模型」，防心跳故障时永久卡死。
   hbInitMaxWaitMs: Number(process.env.ERIX_AGENTD_HB_INIT_MAX_WAIT_MS || 2 * (Number(process.env.ERIX_HEARTBEAT_MS || 15000))),
@@ -144,6 +147,8 @@ const state = {
   portClaims: { claims: null, receivedAt: 0 },
   // 清扫执法留痕（warn/killed 事件）：agentd 无 DB，经下一次心跳 `sweep_events` 上行转 portal 落 audit_log。
   portSweepEvents: [],
+  // S4 去重窗：`event|port|pid|reason` → 上次入队时刻（ms）；同键在 portSweepEventDedupeMs 内不重复入队。
+  portSweepEventSeen: new Map(),
 };
 
 /** RunCtx：单个活跃 run 的本地上下文。 */
@@ -574,8 +579,28 @@ export function drainPortSweepEvents(max = 16) {
   return state.portSweepEvents.splice(0, max);
 }
 
-function queuePortSweepEvents(events) {
+/** 去重键（S4）：同 {事件型,端口,pid,原因} 视为同一件事的重复上报；任一键变（状态跳变）即重新上报。 */
+export function sweepEventDedupeKey(ev) {
+  return `${ev?.event}|${ev?.port}|${ev?.pid ?? ''}|${ev?.reason ?? ''}`;
+}
+
+/**
+ * 入队（带 S4 去重冷却）：同键在 cooldownMs 内只留第一条；溢出丢最旧。
+ * 代价（故意）：冷却窗内同一非法监听的重复事实不再重复记账——留痕层要的是「发生过+还在发生」的
+ * 信号，周期重复对审计零增量信息；真状态变化（换了 pid/原因/从 warn 转 killed）键不同，照常上报。
+ * 可注入 now/cooldownMs（单测直接钉），默认走 CFG 旋钮与 Date.now。
+ */
+export function queuePortSweepEvents(events, { now = Date.now(), cooldownMs = CFG.portSweepEventDedupeMs } = {}) {
+  const seen = state.portSweepEventSeen;
   for (const ev of events) {
+    const key = sweepEventDedupeKey(ev);
+    const last = seen.get(key);
+    if (last !== undefined && now - last < cooldownMs) continue;
+    seen.set(key, now);
+    // 防 Map 无界：超 64 键时清掉已过窗的条目（存活键 = 还在重复的那批，量级自然很小）。
+    if (seen.size > 64) {
+      for (const [k, t] of seen) { if (now - t >= cooldownMs) seen.delete(k); }
+    }
     state.portSweepEvents.push(ev);
     if (state.portSweepEvents.length > 48) state.portSweepEvents.shift();
   }
@@ -600,6 +625,8 @@ export async function portSweepOnce(deps = {}) {
     graceMs: deps.graceMs ?? CFG.portSweepGraceMs,
     selfPid: process.pid,
     home: CFG.home,
+    // S7：把采样根目录透传给击杀前的启动时刻复核（ERIX_PROC_PATH 注入 fixture 时不再错配真 /proc）。
+    procPath: CFG.procPath,
     signal: deps.signal ?? ((pid, sig) => { try { process.kill(pid, sig); return true; } catch { return false; } }),
     sleep: deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
     ...(deps.procStartMs ? { procStartMs: deps.procStartMs } : {}),

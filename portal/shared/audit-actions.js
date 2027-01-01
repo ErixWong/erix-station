@@ -684,7 +684,9 @@ export const AUDIT_ACTIONS = Object.freeze([
   Object.freeze({
     action: 'internal.port_sweep_warned', namespace: 'internal', severity: 'normal',
     readAudit: 'not_required', why: '端口清扫告警（warn-only / 观测不完整 / claim 集合缺失过期时不杀只报）；只记观测形状。', labelKey: 'audit.action.internal.port_sweep_warned',
-    fields: Object.freeze(['fde', 'port', 'listen_addr', 'pid', 'cwd', 'cmd', 'reason', 'at']),
+    // PR #1381 评审 N3：与写侧（internal.js recordSweepEvents）的 details 键对齐——warn 事件的 `signals`
+    // 当前恒 null，但上行消毒面（sanitizeSweepEvents）允许 warn 带 signals，字段集与 killed 同形。
+    fields: Object.freeze(['fde', 'port', 'listen_addr', 'pid', 'cwd', 'cmd', 'reason', 'signals', 'at']),
   }),
 ]);
 
