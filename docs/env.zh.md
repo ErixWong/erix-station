@@ -392,6 +392,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `ERIX_PORT_SWEEP_GRACE_MS` | kill 进程组时 SIGTERM 与 SIGKILL 之间的宽限（毫秒；唯一真相 `runner/lib/port-sweep.js` 的 `SWEEP_GRACE_MS_DEFAULT`） | `5000` |
 | `ERIX_PORT_SWEEP_CLAIMS_STALE_MS` | 认领记录视为「新鲜」的窗口（毫秒），扫描与运维视图共用；**过期认领的含义是容器停了上报，不是端口在用** | `60000` |
 | `ERIX_PORT_SWEEP_EVENT_DEDUPE_MS` | 同 `event_key` 平台事件的冷却窗口（毫秒）：窗口内的重复只在未决行上累加 `occurrence_count`/`last_seen_at`，不新增 `platform_events` 行（PR #1381 S4 的审计增长闸门） | `600000` |
+| `PLATFORM_WATCHDOG_INTERVAL_MS` | **（#1244 切片 10，application-shelf §3.6）** portal 侧确定性平台看门狗循环的周期（毫秒；默认值唯一真相在 `portal/src/platform-watchdog.js`）。**不是 compose 键**：`deploy/docker-compose.yml` 的 portal env 键列表是显式的且有闸（#677 P5），因此 compose 下循环恒按缺省节拍跑；该旋钮只在裸进程 / 排障路径可达。取舍理由见 `startPlatformWatchdogLoop` 的 docblock | `60000` |
 
 > ⚠ **`ERIX_AGENTD_WATCHDOG_MS` 与 `ERIX_SHELL_MAX_TIMEOUT_MS` 的配置关系（issue #288，必须知道的一条）**
 >
