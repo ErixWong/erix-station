@@ -57,6 +57,17 @@ async function seed(pool, { login }) {
   return { userId, sessionId, subjectId: `subject-${login}`, runId: run.rows[0].id };
 }
 
+/** 同属主的第二个会话（`runs_one_active_per_session` 只允许一个活 run ⇒ 多 run 的用例得分会话）。 */
+async function addSession(pool, userId, subject) {
+  const r = await pool.query(
+    `INSERT INTO chat_sessions (user_id, title, title_source, status, origin, subject_type, subject_id, mode, cwd, project_id, kind)
+     VALUES ($1, '', 'auto', 'active', 'agent_api', 'agent_api', $2, 'writable', NULL, NULL, 'main')
+     RETURNING id`,
+    [userId, subject],
+  );
+  return r.rows[0].id;
+}
+
 const NO_LOG = { warn() {}, info() {}, error() {} };
 
 function makeRelay(pool, opts = {}) {
@@ -192,15 +203,18 @@ test('真库：超时 ⇒ 行 timeout + 事件 + 审计；迟到结果 409 tool_
 test('真库：取消 ⇒ 该 run 的 pending 全 cancelled（一条账一次取消）；别的 run 不动；迟到结果 409', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
     const { userId, sessionId, subjectId, runId } = await seed(pool, { login: 'atcdb-cancel' });
+    // 另一条 run 开在**另一个会话**（一个会话只允许一个活 run，见 `runs_one_active_per_session`），
+    // 才能测出「按 run+会话收敛」而不是「按会话收敛」的 WHERE 形状。
+    const otherSession = await addSession(pool, userId, 'subject-atcdb-cancel-other');
     const otherRun = (await pool.query(
       `INSERT INTO runs (id, session_id, status, trigger_kind, executor, tool_snapshot)
        VALUES ($1, $2, 'running', 'user_send', 'portal', '[]'::jsonb) RETURNING id`,
-      [crypto.randomUUID(), sessionId],
+      [crypto.randomUUID(), otherSession],
     )).rows[0].id;
     const relay = makeRelay(pool);
     const a = await relay.beginCall({ sessionId, runId, actorId: userId, toolName: 'a', args: {} });
     const b = await relay.beginCall({ sessionId, runId, actorId: userId, toolName: 'b', args: {} });
-    const c = await relay.beginCall({ sessionId, runId: otherRun, actorId: userId, toolName: 'c', args: {} });
+    const c = await relay.beginCall({ sessionId: otherSession, runId: otherRun, actorId: userId, toolName: 'c', args: {} });
 
     const wa = relay.waitForResult({ sessionId, runId, callId: a.callId });
     const wb = relay.waitForResult({ sessionId, runId, callId: b.callId });
@@ -282,8 +296,10 @@ test('真库：快照裁剪与引擎形状映射在真数据上同样成立（�
     const snapshot = [
       { name: 'big', description: 'd'.repeat(400), input_schema: { type: 'object', properties: { a: { type: 'string', description: 'x'.repeat(700) } } } },
     ];
-    // 快照按原样存进 runs.tool_snapshot（入口不裁），裁剪只发生在下发给模型之前
-    const { sessionId } = await seed(pool, { login: 'atcdb-clip' });
+    // 快照按原样存进 runs.tool_snapshot（入口不裁），裁剪只发生在下发给模型之前。
+    // 另开会话建这条 run：属主的一个会话只能有一个活 run（`runs_one_active_per_session`）。
+    const { userId } = await seed(pool, { login: 'atcdb-clip' });
+    const sessionId = await addSession(pool, userId, 'subject-atcdb-clip-2');
     const runId = (await pool.query(
       `INSERT INTO runs (id, session_id, status, trigger_kind, executor, tool_snapshot)
        VALUES ($1, $2, 'running', 'user_send', 'portal', $3::jsonb) RETURNING id`,
