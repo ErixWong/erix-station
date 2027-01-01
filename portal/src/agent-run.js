@@ -1,0 +1,602 @@
+// portal/src/agent-run.js —— 外部 Agent 能力的 **portal 执行器核心**（issue #1362 切片 3a，§5.1–§5.7）。
+//
+// 消费 `runs.executor='portal'` 的 queued run：in-process 队列 + 并发上限拾取（DB 是真相，单副本），
+// 标 `running`，用 `node:worker_threads` Worker（`resourceLimits` heap 上限）跑 `runToolLoop`。
+//
+// ── store 落主线程、经 IPC 驱动（§5.5/§5.7/§6.6，取舍写清）─────────────────────────────
+// pg client 不能跨 Worker 结构化克隆共享。两条可选路线：
+//   (A) Worker 自开一个 pg 池当 store —— 每 run 多一条连接、且 heap 上限的隔离意义被 pg 池削弱；
+//   (B) **store 落主线程、Worker 经 MessagePort 异步 RPC 驱动**（本实现）。
+// 选 B 的理由：① §6.6「单写者 = portal 执行器」——所有 DB 写收敛到主线程一处（seq 分配、run_end、
+// usage_ledger、终态全在主线程）；② 单 pg 池，不在 Worker 里每 run 开新连接（heap 上限才真正约束
+// LLM/tool-loop 的内存，而不是被连接池稀释）；③ portal 是唯一 seq 分配者。代价：store 调用是
+// MessagePort 异步往返——但 store 面本就是异步契约（`agent-store.js` 全 async），往返不改变语义。
+//
+// ── 与其它模块的边界 ──────────────────────────────────────────────────────────────────
+//   · 事件 sink：durable 事件写 `run_events`（`allocSeq` 发号，portal 是唯一 seq 分配者、唯一 run_end
+//     写者）；stream 碎片（`eventTierOf === EVENT_TIER_STREAM`）只经 `notifySessionEvents` 推 SSE、不落库。
+//   · 终态收敛：复用 `internal.js#convergeTerminalState`（与容器路径共享同一份 runs/usage_ledger/
+//     run_end/锚点实现），容器专属的 run_queue/claim 逻辑由 `runQueueStatus:null` 跳过。
+//   · 取消：轮询/直连发现 `status='cancelling'` ⇒ 向 Worker 发 `abort`；`runToolLoop` 走
+//     `termination.reason='aborted'` ⇒ 终态记 `finished` + aborted（§5.3 item 5）。
+//   · 超时：per-run wall timeout（`options.wallTimeoutMs`，无新 env 旋钮）⇒ abort + `failed` + timeout error。
+//   · 崩溃：Worker `exit` 非 0 且未收到 terminal ⇒ `failed` + `worker_crashed`。
+//   · 恢复：启动 `recoverPortalRuns` 把无 live Worker 的遗留 run 标 `failed(portal_restarted)`；周期 backstop
+//     sweep 兜 running 崩溃 / cancel 已完成；优雅关闭 abort + settle in-flight（§5.3 item 8–9）。
+//   · 3b 预留：caller 工具中继（`agent_tool_calls` / `agent_tool_call` 事件）不在本片；`tools:[]` + 结构化
+//     tool_error 桩保证空快照/非空快照都不崩，接口（Worker 的 tool_call/tool_result 消息）留好。
+import { Worker } from 'node:worker_threads';
+import { EVENT_TIER_STREAM, eventTierOf } from 'erix-agent';
+
+import { createAgentStore } from './agent-store.js';
+import { resolveAgentProviderConfig } from './agent-provider.js';
+import { allocSeq } from './seq.js';
+import { convergeTerminalState, notifySessionEvents } from './internal.js';
+import { partialOutputs } from './run-partial-buffer.js'; // 缺口#4：stream 档正文的进程内缓冲（与容器 finishRun 同口径）
+
+const WORKER_URL = new URL('./agent-run-worker.js', import.meta.url);
+
+// 合理默认（无新 env 旋钮；测试经 options 注入覆盖）。并发上限是进程内、单副本假设。
+const DEFAULT_MAX_CONCURRENCY = 4;
+const DEFAULT_POLL_INTERVAL_MS = 2000;
+const DEFAULT_WALL_TIMEOUT_MS = 30 * 60 * 1000;          // 30min wall timeout（长 run 兜底）
+const DEFAULT_MAX_OLD_GEN_MB = 512;                       // Worker heap 上限
+const SHUTDOWN_GRACE_MS = 3000;
+
+// Worker → portal 消息 type / portal → Worker 消息 type（§5.7）。
+const MSG = Object.freeze({
+  STORE: 'store', STORE_RESULT: 'store_result', EVENT: 'event',
+  TOOL_CALL: 'tool_call', TOOL_RESULT: 'tool_result',
+  TERMINAL: 'terminal', ABORT: 'abort', SHUTDOWN: 'shutdown',
+});
+
+const TERMINAL_RUN_STATES = new Set(['finished', 'failed']);
+
+/** run 是否已终态（status 落在 finished/failed）。 */
+function isTerminalStatus(status) {
+  return TERMINAL_RUN_STATES.has(status);
+}
+
+/** 从引擎 termination/状态裁决 portal 终态：failed 类 ⇒ failed，其余（含 aborted）⇒ finished（§5.3 item 5）。 */
+function decideOutcome(termination, reportedStatus) {
+  if (reportedStatus === 'failed') return 'failed';
+  const reason = termination && typeof termination === 'object' ? termination.reason : undefined;
+  if (reason === 'failed') return 'failed';
+  return 'finished';
+}
+
+/**
+ * 建一个 portal 执行器。返回 `{ start, stop, done, tick, requestCancel, activeCount, recoverOnStart }`，
+ * 其中 `stop()` + `done` 对齐 `cli.js` 的 loop 关停约定（缺 `done` 者被 gracefulShutdown 跳过）。
+ *
+ * @param {object} opts
+ * @param {{connect:Function,query:Function}} opts.pool pg 池（真相）
+ * @param {string} [opts.gatewayUrl] LLM 数据面 base URL（provider init 用；缺省回落默认数据面地址）
+ * @param {(init:object, h:{onMessage:Function,onExit:Function})=>{postMessage:Function,terminate:Function}} [opts.spawnWorker] Worker 起法（测试注入 fake）
+ * @param {number} [opts.concurrency] 并发上限
+ * @param {number} [opts.pollIntervalMs] 拾取/取消/backstop 轮询间隔
+ * @param {number} [opts.wallTimeoutMs] per-run wall timeout
+ * @param {number} [opts.maxOldGenerationSizeMb] Worker heap 上限
+ * @param {boolean} [opts.recoverOnBoot] start() 内是否先跑一次 recoverPortalRuns（生产 true、单测 false）
+ * @param {object} [opts.timers] 可注入 {setInterval,clearInterval,setTimeout,clearTimeout}
+ * @param {Function} [opts.notify] 事件推送（默认 notifySessionEvents）
+ * @param {object} [opts.log]
+ */
+export function createPortalRunExecutor(opts = {}) {
+  const {
+    pool,
+    gatewayUrl,
+    concurrency = DEFAULT_MAX_CONCURRENCY,
+    pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+    wallTimeoutMs = DEFAULT_WALL_TIMEOUT_MS,
+    maxOldGenerationSizeMb = DEFAULT_MAX_OLD_GEN_MB,
+    recoverOnBoot = false,
+    log = console,
+  } = opts;
+  const spawnWorker = opts.spawnWorker ?? defaultSpawnWorker;
+  const notify = opts.notify ?? notifySessionEvents;
+  const timers = opts.timers ?? {
+    setInterval: (fn, ms) => setInterval(fn, ms),
+    clearInterval: (id) => clearInterval(id),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+  };
+
+  const store = createAgentStore(pool); // 主线程唯一 store（key=sessionId 每次调用传）
+  /** @type {Map<string,{sessionId:string,userId:string,handle:object,abortSent:boolean,finalizing:boolean,timer:object|null,finalized:boolean}>} */
+  const live = new Map();
+  let stopping = false;
+  let intervalId = null;
+  let resolveDone = null;
+  const done = new Promise((resolve) => { resolveDone = resolve; });
+
+  // ── 终态收敛（复用共享事务；portal 无 run_queue）──────────────────────────────────
+  async function finalizeTerminal(runId, { sessionId, userId, state, termination, usage, rounds, error, finalText, finalTextFallback, textualizedToolCall }) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const cur = await client.query(`SELECT id, status FROM runs WHERE id = $1 FOR UPDATE`, [runId]);
+      const row = cur.rows[0];
+      if (!row || isTerminalStatus(row.status)) {
+        await client.query('COMMIT');
+        return null; // 幂等：已终态/不存在 ⇒ 迟到上报丢弃
+      }
+      const storedTermination = finalTextFallback && termination && typeof termination === 'object'
+        ? { ...termination, finalTextFallback: true }
+        : termination;
+      const { runEndSeq, runEndPayload, textualizedEvent } = await convergeTerminalState(client, {
+        runId, sessionId, userId, state,
+        storedTermination,
+        usage: usage ?? null,
+        rounds: rounds ?? 0,
+        error: error ?? null,
+        attempt: 1,                 // portal 无 run_queue：单 attempt
+        runQueueStatus: null,       // 跳 run_queue 收敛
+        finalText: typeof finalText === 'string' ? finalText : '',
+        textualizedToolCall: textualizedToolCall === true,
+        rawToolCallMarker: null,
+      });
+      await client.query('COMMIT');
+      const events = [];
+      if (textualizedEvent) events.push(textualizedEvent);
+      events.push({ seq: runEndSeq, ts: new Date().toISOString(), run_id: runId, type: 'run_end', payload: runEndPayload });
+      try { notify(sessionId, events); } catch { /* 尽力推送 */ }
+      return { runEndSeq, runEndPayload };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      log.warn?.(`[agent-run] finalize ${runId} 失败：${err?.message ?? err}`);
+      return null;
+    } finally {
+      client.release();
+    }
+  }
+
+  // ── 事件 sink：stream 只推 SSE、durable 写 run_events（portal 是唯一 seq 分配者）──────
+  const durableCounter = new Map(); // runId → seq for client_event_id
+  async function handleEvent(runId, sessionId, event) {
+    if (!event || typeof event.type !== 'string') return;
+    if (eventTierOf(event.type) === EVENT_TIER_STREAM) {
+      // 喂 partial-output 缓冲（口径照 internal.js U3）：observe 返回真 = 该碎片确实计入正文/推理（按重投去重）
+      // ⇒ 才转发 SSE；取消/崩溃在 round_end 前也能从缓冲拿已流出的半截正文写进 run_end.partial_text。
+      let applied = false;
+      try { applied = partialOutputs.observe(runId, { type: event.type, payload: event.payload ?? {}, session_id: sessionId }); } catch { /* 尽力 */ }
+      if (applied) {
+        try {
+          notify(sessionId, [{ seq: null, ts: new Date().toISOString(), run_id: runId, type: event.type, payload: event.payload ?? {} }]);
+        } catch { /* 尽力 */ }
+      }
+      return;
+    }
+    const seqNo = (durableCounter.get(runId) ?? 0) + 1;
+    durableCounter.set(runId, seqNo);
+    const clientEventId = event.client_event_id ?? `${runId}:ev:${seqNo}`;
+    const client = await pool.connect();
+    try {
+      const seq = await allocSeq(client, sessionId);
+      const ins = await client.query(
+        `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
+         VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now()))
+         ON CONFLICT (run_id, client_event_id) DO NOTHING
+         RETURNING id`,
+        [runId, sessionId, seq, clientEventId, event.type, JSON.stringify(event.payload ?? {}), event.ts ?? null],
+      );
+      if (ins.rows.length > 0) {
+        try { notify(sessionId, [{ seq, ts: (event.ts ?? new Date().toISOString()), run_id: runId, type: event.type, payload: event.payload ?? {} }]); } catch { /* 尽力 */ }
+        // partial 缓冲轮边界（口径照 internal.js:1707/1714）：durable round_start 带 seq 建轮起点、
+        // round_end 清正文槽（防已完成轮正文再被 runEndPartialKeys 重写一遍 ⇒ 界面重复一轮）。
+        try {
+          if (event.type === 'round_start') partialOutputs.observe(runId, { type: 'round_start', payload: event.payload ?? {}, seq, session_id: sessionId });
+          else if (event.type === 'round_end') partialOutputs.closeRound(runId);
+        } catch { /* 尽力 */ }
+      }
+    } catch (err) {
+      log.warn?.(`[agent-run] durable event ${runId}/${event.type} 失败：${err?.message ?? err}`);
+    } finally {
+      client.release();
+    }
+  }
+
+  // ── Worker 消息分发 ───────────────────────────────────────────────────────────────
+  // 每 run 一条串行 promise 链：Worker postMessage 先 event 后 terminal，若各自 async 并发，
+  // `handleEvent`（DB 写）与 `onWorkerTerminal`（终态事务/run_end）可能乱序 ⇒ run_end 先于前面的事件
+  // 落库。所有消息与 exit 都排到 `entry.chain` 后，按到达顺序逐条处理（不依赖调用方 await）。
+  function enqueue(runId, task) {
+    const entry = live.get(runId);
+    if (!entry) return Promise.resolve(); // 已 settle ⇒ 迟到消息丢弃（终态幂等另由 finalize 兜）
+    entry.chain = entry.chain.then(task).catch(() => {});
+    return entry.chain; // 返回新链尾：真实 Worker 忽略，单测 `await emit(...)` 可等队列排空。
+  }
+
+  function makeMessageHandler(runId) {
+    return (msg) => {
+      if (!msg || typeof msg !== 'object') return Promise.resolve();
+      return enqueue(runId, () => dispatchMessage(runId, msg));
+    };
+  }
+
+  async function dispatchMessage(runId, msg) {
+    const entry = live.get(runId);
+    if (!entry) return;
+    if (msg.type === MSG.STORE) {
+      await replyStore(runId, msg);
+      return;
+    }
+    if (msg.type === MSG.EVENT) {
+      await handleEvent(runId, entry.sessionId, msg.event);
+      return;
+    }
+    if (msg.type === MSG.TOOL_CALL) {
+      // 3b 预留：本片无 caller 工具，直接回结构化错误，绝不让 Worker 悬挂。
+      entry.handle?.postMessage?.({ type: MSG.TOOL_RESULT, callId: msg.callId, ok: false, error: { name: 'ToolUnavailable', message: 'caller tools not wired (3a)', code: 'tool_not_available', retryable: false } });
+      return;
+    }
+    if (msg.type === MSG.TERMINAL) {
+      await onWorkerTerminal(runId, msg);
+      return;
+    }
+  }
+
+  async function replyStore(runId, msg) {
+    const entry = live.get(runId);
+    const handle = entry?.handle;
+    try {
+      const method = msg.method;
+      const fn = store[method];
+      if (typeof fn !== 'function') throw Object.assign(new Error(`unknown store method: ${method}`), { code: 'store_method' });
+      const result = await fn.apply(store, msg.args ?? []);
+      handle?.postMessage?.({ type: MSG.STORE_RESULT, requestId: msg.requestId, ok: true, result });
+    } catch (err) {
+      handle?.postMessage?.({
+        type: MSG.STORE_RESULT, requestId: msg.requestId, ok: false,
+        error: { name: err?.name ?? 'Error', message: String(err?.message ?? err), code: err?.code ?? 'store_error' },
+      });
+    }
+  }
+
+  async function onWorkerTerminal(runId, msg) {
+    const entry = live.get(runId);
+    if (!entry) return;
+    clearWallTimer(entry);
+    const state = decideOutcome(msg.termination, msg.status);
+    const error = state === 'failed'
+      ? (msg.error ?? { code: 'run_failed', message: 'run failed', retryable: false })
+      : (msg.error ?? null);
+    entry.finalizing = true;
+    await finalizeTerminal(runId, {
+      sessionId: entry.sessionId, userId: entry.userId, state,
+      termination: msg.termination ?? { reason: 'end_turn' },
+      usage: msg.usage, rounds: msg.rounds, error,
+      finalText: msg.finalText, finalTextFallback: msg.finalTextFallback, textualizedToolCall: msg.textualizedToolCall,
+    });
+    settleRun(runId, { terminateWorker: true });
+  }
+
+  async function onWorkerExit(runId, { code }) {
+    const entry = live.get(runId);
+    if (!entry || entry.finalizing || entry.finalized) { settleRun(runId); return; }
+    clearWallTimer(entry);
+    // 崩溃：未收到 terminal 就退出 ⇒ failed(worker_crashed)。
+    entry.finalizing = true;
+    await finalizeTerminal(runId, {
+      sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
+      termination: { reason: 'worker_crashed' },
+      usage: null, rounds: 0,
+      error: { code: 'worker_crashed', message: `worker exited (code ${code})`, retryable: false },
+      finalText: '', finalTextFallback: false, textualizedToolCall: false,
+    });
+    settleRun(runId);
+  }
+
+  function clearWallTimer(entry) {
+    if (entry.timer) { timers.clearTimeout(entry.timer); entry.timer = null; }
+  }
+
+  function settleRun(runId, { terminateWorker = false } = {}) {
+    const entry = live.get(runId);
+    if (!entry) return;
+    clearWallTimer(entry);
+    entry.finalized = true;
+    live.delete(runId);
+    durableCounter.delete(runId);
+    try { partialOutputs.drop(runId); } catch { /* 尽力：内存缓冲回收 */ } // 缺口#4：finalize 已读过缓冲 ⇒ 此处统一释放（所有终态路径共用）
+    if (terminateWorker) { Promise.resolve(entry.handle?.terminate?.()).catch(() => {}); }
+    maybeResolveDone();
+  }
+
+  // ── per-run wall timeout ──────────────────────────────────────────────────────────
+  function armWallTimer(runId) {
+    const entry = live.get(runId);
+    if (!entry || !Number.isFinite(wallTimeoutMs) || wallTimeoutMs <= 0) return;
+    entry.timer = timers.setTimeout(() => onWallTimeout(runId), wallTimeoutMs);
+    if (typeof entry.timer?.unref === 'function') entry.timer.unref();
+  }
+
+  async function onWallTimeout(runId) {
+    const entry = live.get(runId);
+    if (!entry || entry.finalizing || entry.finalized) return;
+    entry.abortSent = true;
+    entry.finalizing = true;
+    try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
+    await finalizeTerminal(runId, {
+      sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
+      termination: { reason: 'timeout' },
+      usage: null, rounds: 0,
+      error: { code: 'timeout', message: `run exceeded wall timeout (${wallTimeoutMs}ms)`, retryable: false },
+      finalText: '', finalTextFallback: false, textualizedToolCall: false,
+    });
+    settleRun(runId, { terminateWorker: true });
+  }
+
+  // ── 取消 ───────────────────────────────────────────────────────────────────────────
+  function requestCancel(runId) {
+    const entry = live.get(runId);
+    if (!entry || entry.abortSent) return;
+    entry.abortSent = true; // 占位阶段 handle 可能为 null：先标记待发，`startWorker` 挂上 handle 后会补发 abort（评审 P1）。
+    try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
+  }
+
+  // 缺口#2：DB 已被外部（offboardUser/provisioner）标为终态，但本进程还有 live Worker ⇒ 停掉它：
+  // 发 abort + terminate + settleRun（**不再 finalize**——run_end 已由 provisioner 写过，不能双写）。
+  function stopLiveRun(runId) {
+    const entry = live.get(runId);
+    if (!entry || entry.finalizing || entry.finalized) return;
+    entry.finalizing = true;
+    clearWallTimer(entry);
+    try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
+    settleRun(runId, { terminateWorker: true }); // settleRun 内 drop partial 缓冲
+  }
+
+  // ── 拾取 queued run ────────────────────────────────────────────────────────────────
+  async function pickup() {
+    const capacity = concurrency - live.size;
+    if (capacity <= 0) return;
+    const res = await pool.query(
+      `SELECT r.id, r.session_id, cs.user_id
+         FROM runs r
+         JOIN chat_sessions cs ON cs.id = r.session_id
+        WHERE r.executor = 'portal' AND r.status = 'queued'
+        ORDER BY r.queued_at ASC
+        LIMIT $1`,
+      [capacity * 3],
+    );
+    for (const row of res.rows) {
+      if (live.size >= concurrency) break;
+      if (stopping) break;
+      // 单会话不重复：同会话已有 live run ⇒ 跳过（DB 里它排 queued 也先不动）。
+      if ([...live.values()].some((e) => e.sessionId === row.session_id)) continue;
+      // CAS：queued → running（并发/重入下只有一个赢家）。
+      const cas = await pool.query(
+        `UPDATE runs SET status = 'running', started_at = now()
+          WHERE id = $1 AND executor = 'portal' AND status = 'queued'
+          RETURNING id`,
+        [row.id],
+      );
+      if (cas.rows.length === 0) continue;
+      await startWorker({ runId: row.id, sessionId: row.session_id, userId: row.user_id });
+    }
+  }
+
+  async function startWorker({ runId, sessionId, userId }) {
+    // 缺口#3：CAS 已成功 ⇒ **立刻占位**（handle 待挂），使其计入 live.size/并发上限/backstop 的
+    // 「live 持有」与 shutdown 的 drain——否则 provider resolve 期间的重叠 tick 会把它误标 portal_restarted。
+    live.set(runId, { sessionId, userId, handle: null, starting: true, abortSent: false, finalizing: false, timer: null, finalized: false, chain: Promise.resolve() });
+
+    const resolveProvider = opts.resolveProvider ?? resolveAgentProviderConfig;
+    let providerCfg = null;
+    let lookupFailed = false;
+    try {
+      providerCfg = await resolveProvider(pool, userId, { gatewayUrl });
+    } catch (err) {
+      lookupFailed = true; // 缺口#5：DB/查询异常 ≠ 未配置 ⇒ 独立错误码（可重试）
+      log.warn?.(`[agent-run] provider 查询异常 ${runId}：${err?.message ?? err}`);
+    }
+
+    // resolve 期间可能被 stop()/offboard/取消处理掉或已终态 ⇒ 不再起 Worker（占位已被清则直接返回）。
+    const entry = live.get(runId);
+    if (!entry || entry.finalized) return;
+
+    // 缺口#5：区分「未配置」（null）与「DB 查询异常」（throw）；两者都起不来但是两个不同的错误码。
+    const fail = lookupFailed
+      ? { code: 'llm_binding_lookup_failed', message: 'failed to read owner LLM binding', retryable: true }
+      : (providerCfg ? null : { code: 'llm_not_configured', message: 'owner has no active LLM binding', retryable: false });
+    if (fail || stopping) {
+      entry.finalizing = true;
+      const spec = fail
+        ? { state: 'failed', termination: { reason: 'failed' }, error: fail }
+        : { state: 'failed', termination: { reason: 'portal_restarted' }, error: { code: 'portal_restarted', message: 'portal shutting down before worker start', retryable: false } };
+      await finalizeTerminal(runId, {
+        sessionId, userId, state: spec.state,
+        termination: spec.termination, usage: null, rounds: 0, error: spec.error,
+        finalText: '', finalTextFallback: false, textualizedToolCall: false,
+      });
+      settleRun(runId);
+      return;
+    }
+
+    const init = { runId, sessionId, storeKey: sessionId, provider: providerCfg, toolDeclarations: [], timeouts: opts.providerTimeouts, resourceLimits: { maxOldGenerationSizeMb } };
+    // 缺口(P2)：spawnWorker 同步抛（真 Worker 构造/选项非法）⇒ 不能把 starting 占位留在 live
+    // （否则 tick 只 warn、backstop 因在 live 而跳过 ⇒ 永久 running 占并发）。catch 后终态 + 清占位。
+    let handle;
+    try {
+      handle = spawnWorker(init, { onMessage: makeMessageHandler(runId), onExit: (info) => enqueue(runId, () => onWorkerExit(runId, info)) });
+    } catch (err) {
+      entry.finalizing = true;
+      log.warn?.(`[agent-run] spawnWorker 抛 ${runId}：${err?.message ?? err}`);
+      await finalizeTerminal(runId, {
+        sessionId, userId, state: 'failed', termination: { reason: 'failed' }, usage: null, rounds: 0,
+        error: { code: 'worker_spawn_failed', message: String(err?.message ?? err), retryable: false },
+        finalText: '', finalTextFallback: false, textualizedToolCall: false,
+      });
+      settleRun(runId);
+      return;
+    }
+    entry.handle = handle;
+    entry.starting = false;
+    // 缺口(P1)：resolve 期间取消已到（requestCancel 置了 abortSent 但当时 handle 为 null、abort 没送达），
+    // 挂上 handle 后必须立刻补发——否则新 Worker 会跑到底/超时，而后续轮询因 abortSent 已 true 提前 return。
+    if (entry.abortSent) { try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ } }
+    armWallTimer(runId);
+  }
+
+  // ── backstop sweep：running 崩溃 / cancel 已完成（不在 live map）─────────────────────
+  async function backstopSweep() {
+    const liveIds = [...live.keys()];
+    const res = await pool.query(
+      `SELECT r.id, r.session_id, cs.user_id, r.status
+         FROM runs r
+         JOIN chat_sessions cs ON cs.id = r.session_id
+        WHERE r.executor = 'portal' AND r.status IN ('running', 'cancelling')`,
+    );
+    for (const row of res.rows) {
+      if (liveIds.includes(row.id)) continue;
+      if (row.status === 'cancelling') {
+        // 用户已取消但没有（或已失去）Worker ⇒ finished + aborted（§5.3 item 5）。
+        await finalizeTerminal(row.id, {
+          sessionId: row.session_id, userId: row.user_id, state: 'finished',
+          termination: { reason: 'aborted' }, usage: null, rounds: 0, error: null,
+          finalText: '', finalTextFallback: false, textualizedToolCall: false,
+        });
+      } else {
+        await finalizeTerminal(row.id, {
+          sessionId: row.session_id, userId: row.user_id, state: 'failed',
+          termination: { reason: 'portal_restarted' }, usage: null, rounds: 0,
+          error: { code: 'portal_restarted', message: 'portal executor lost this run (no live worker)', retryable: false },
+          finalText: '', finalTextFallback: false, textualizedToolCall: false,
+        });
+      }
+    }
+  }
+
+  // ── 一拍：取消信号下发 + 拾取 + backstop ─────────────────────────────────────────────
+  async function tick() {
+    // 缺口#2：查 live run 的 DB 当前状态——终态（finished/failed）⇒ 已被 provisioner/offboard 终态化但
+    // Worker 还活着 ⇒ 停 Worker；cancelling ⇒ 发 abort。不再只盯 cancelling（否则 offboard 后 Worker 继续调 LLM/写事件）。
+    if (live.size > 0) {
+      try {
+        const res = await pool.query(
+          `SELECT id, status FROM runs WHERE executor = 'portal' AND id = ANY($1::uuid[])`,
+          [[...live.keys()]],
+        );
+        for (const row of res.rows) {
+          if (isTerminalStatus(row.status)) stopLiveRun(row.id);
+          else if (row.status === 'cancelling') requestCancel(row.id);
+        }
+      } catch (err) { log.warn?.(`[agent-run] status poll 失败：${err?.message ?? err}`); }
+    }
+    await backstopSweep();
+    if (!stopping) {
+      try { await pickup(); } catch (err) { log.warn?.(`[agent-run] pickup 失败：${err?.message ?? err}`); }
+    }
+  }
+
+  function maybeResolveDone() {
+    if (stopping && live.size === 0 && resolveDone) { const r = resolveDone; resolveDone = null; r(); }
+  }
+
+  function start() {
+    if (intervalId == null) {
+      intervalId = timers.setInterval(() => { tick().catch(() => {}); }, pollIntervalMs);
+      if (typeof intervalId?.unref === 'function') intervalId.unref();
+    }
+    return { stop, done, tick, requestCancel, activeCount: () => live.size };
+  }
+
+  async function stop() {
+    stopping = true;
+    if (intervalId != null) { timers.clearInterval(intervalId); intervalId = null; }
+    // abort + settle 在途 run：给每个 Worker 发 abort/shutdown，宽限期内等其 terminal/exit；到点强终态 + terminate。
+    const runIds = [...live.keys()];
+    for (const id of runIds) {
+      const entry = live.get(id);
+      if (!entry) continue;
+      try { entry.handle?.postMessage?.({ type: MSG.SHUTDOWN }); } catch { /* 忽略 */ }
+      try { entry.handle?.postMessage?.({ type: MSG.ABORT }); } catch { /* 忽略 */ }
+    }
+    // 有界等待：最多 SHUTDOWN_GRACE_MS 让在途 run 收敛；到点仍 live ⇒ 逐条标 portal_restarted。
+    await drainWithGrace(runIds);
+    for (const id of [...live.keys()]) {
+      const entry = live.get(id);
+      clearWallTimer(entry);
+      await finalizeTerminal(id, {
+        sessionId: entry.sessionId, userId: entry.userId, state: 'failed',
+        termination: { reason: 'portal_restarted' }, usage: null, rounds: 0,
+        error: { code: 'portal_restarted', message: 'portal shutting down with in-flight run', retryable: false },
+        finalText: '', finalTextFallback: false, textualizedToolCall: false,
+      });
+      try { entry.handle?.terminate?.(); } catch { /* 忽略 */ }
+      settleRun(id);
+    }
+    maybeResolveDone();
+  }
+
+  async function drainWithGrace(runIds) {
+    const grace = Math.max(0, opts.shutdownGraceMs ?? SHUTDOWN_GRACE_MS);
+    const startMs = Date.now();
+    // 轮询等 live 清空（Worker 处理 abort/shutdown 后经 terminal/exit 触发 settleRun）。
+    while (live.size > 0 && Date.now() - startMs < grace) {
+      await new Promise((r) => timers.setTimeout(r, 25));
+    }
+  }
+
+  function activeCount() { return live.size; }
+
+  return {
+    start, stop, done, tick, requestCancel, activeCount,
+    __live: live, // 测试内省
+  };
+}
+
+/**
+ * 启动孤儿回收：把无 live Worker 的遗留 portal run（进程重启前的 queued/running/cancelling）标
+ * `failed(portal_restarted)` + 合成 `run_end`（§5.3 item 9）。在 poll 启动**之前**跑一次。
+ * @returns {Promise<number>} 收敛掉的 run 数
+ */
+export async function recoverPortalRuns(pool, { log = console } = {}) {
+  const executor = createPortalRunExecutor({ pool, log });
+  const res = await pool.query(
+    `SELECT r.id, r.session_id, cs.user_id
+       FROM runs r
+       JOIN chat_sessions cs ON cs.id = r.session_id
+      WHERE r.executor = 'portal' AND r.status IN ('queued', 'running', 'cancelling')`,
+  );
+  let n = 0;
+  for (const row of res.rows) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const cur = await client.query(`SELECT status FROM runs WHERE id = $1 FOR UPDATE`, [row.id]);
+      if (!cur.rows[0] || isTerminalStatus(cur.rows[0].status)) { await client.query('COMMIT'); continue; }
+      await convergeTerminalState(client, {
+        runId: row.id, sessionId: row.session_id, userId: row.user_id, state: 'failed',
+        storedTermination: { reason: 'portal_restarted' }, usage: null, rounds: 0,
+        error: { code: 'portal_restarted', message: 'portal restarted; in-flight portal run dropped', retryable: false },
+        attempt: 1, runQueueStatus: null, finalText: '', textualizedToolCall: false, rawToolCallMarker: null,
+      });
+      await client.query('COMMIT');
+      n += 1;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      log.warn?.(`[agent-run] recover ${row.id} 失败：${err?.message ?? err}`);
+    } finally {
+      client.release();
+    }
+  }
+  executor.stop().catch(() => {}); // executor 未 start（无 interval），stop 只是收尾
+  return n;
+}
+
+/** 默认 Worker 起法：node:worker_threads + resourceLimits heap 上限（§5.1/§5.2）。 */
+function defaultSpawnWorker(init, { onMessage, onExit }) {
+  const worker = new Worker(WORKER_URL, {
+    workerData: init,
+    resourceLimits: { maxOldGenerationSizeMb: init?.resourceLimits?.maxOldGenerationSizeMb ?? DEFAULT_MAX_OLD_GEN_MB },
+  });
+  worker.on('message', onMessage);
+  worker.on('error', () => { /* exit 里统一记 worker_crashed */ });
+  let onExitCb = onExit;
+  worker.on('exit', (code) => { onExitCb?.({ code }); });
+  return {
+    postMessage: (m) => worker.postMessage(m),
+    terminate: async () => { await worker.terminate(); },
+  };
+}

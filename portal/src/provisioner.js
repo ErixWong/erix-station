@@ -1604,6 +1604,29 @@ async function terminateActiveRuns(pool, { userId, log = console } = {}) {
       }
       runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: Number(row.attempts ?? 1) });
     }
+    // issue #1362 切片 3a：`terminateActiveRuns` 的上面的查询 JOIN `run_queue` ⇒ 天然漏掉
+    // `executor='portal'` 的 run（无 run_queue 行）。用户 disable/offboard 时 portal run 不能泄漏（§5.3
+    // item 10）：这里补一道 portal 分支，在**同一事务**里把它们收敛为 finished + aborted（无 run_queue ⇒
+    // 只改 runs）。live Worker 的 abort 是尽力而为（executor 后续 finalize 幂等，run_end 靠
+    // `${runId}:final:run_end` 的 ON CONFLICT 保证只一条）。
+    const portalActive = await client.query(
+      `SELECT r.id, r.session_id
+         FROM runs r
+        WHERE r.executor = 'portal'
+          AND r.status IN ('queued', 'running', 'cancelling')
+          AND r.session_id IN (SELECT id FROM chat_sessions WHERE user_id = $1)
+        FOR UPDATE OF r`,
+      [userId],
+    );
+    for (const row of portalActive.rows ?? []) {
+      await client.query(
+        `UPDATE runs SET status = 'finished', termination = '{"reason":"aborted"}'::jsonb,
+                         cancel_requested_at = COALESCE(cancel_requested_at, now()), ended_at = now()
+          WHERE id = $1 AND status IN ('queued', 'running', 'cancelling')`,
+        [row.id],
+      );
+      runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: 1 });
+    }
     await client.query('COMMIT');
   } catch (err) {
     await client?.query('ROLLBACK').catch(() => {});

@@ -1340,6 +1340,97 @@ export async function emitTerminalMacroIntents(pool, {
   return { intents: intents.length };
 }
 
+/**
+ * 终态收敛事务的**共享核心**（issue #1362 切片 3a 抽出：容器 `finishRun` 与 portal 执行器共用）。
+ *
+ * 只做与执行体无关的一组写：`runs` 终态 + `run_queue` 收敛（可选）+ 子 run 待投通知 + assistant 锚点 +
+ * `usage_ledger` +（可选）`textualized_tool_call` + `run_end`。**容器专属的「claim 校验 / 租约」与
+ * 「runs 状态合法性判定」由调用方（`finishRun`）负责**，portal 执行器没有 `run_queue` 行：
+ *   · `runQueueStatus` 非 null ⇒ 同步收敛 `run_queue`（容器路径），portal 传 `null`（跳这一枪）；
+ *   · `attempt` 由调用方给定（容器取 `run_queue.attempts`，portal 无队列恒 1）。
+ * 锁序与容器逐字一致：`runs` →（`run_queue`）→ `chat_sessions`(`allocSeq`)。调用方须已 `BEGIN` 且持 `runs` 行锁。
+ *
+ * @returns {{runEndSeq:number, runEndPayload:object, textualizedEvent:object|null}} COMMIT 后 SSE 推送要用的三份。
+ */
+export async function convergeTerminalState(client, {
+  runId, sessionId, userId, state,
+  storedTermination, usage, rounds, error, attempt, runQueueStatus,
+  finalText, textualizedToolCall, rawToolCallMarker,
+}) {
+  const payload = {
+    termination: storedTermination,
+    usage: usage ?? { input_tokens: 0, output_tokens: 0 },
+    rounds: rounds ?? 0,
+    attempt,
+  };
+  if (error) payload.error = error;
+  if (state === 'failed') payload.error = error ?? { code: 'internal', message: 'run failed', retryable: false };
+
+  await client.query(
+    `UPDATE runs SET status = $2, termination = $3, usage = $4, rounds = $5, error = $6, ended_at = now()
+      WHERE id = $1`,
+    [runId, state, JSON.stringify(storedTermination), JSON.stringify(usage ?? { input_tokens: 0, output_tokens: 0 }), rounds ?? 0, error ? JSON.stringify(error) : null],
+  );
+  if (runQueueStatus) {
+    await client.query(
+      `UPDATE run_queue SET status = $2, claim_token = NULL, owner_container_id = NULL, lease_until = NULL, claimed_at = NULL
+        WHERE run_id = $1`,
+      [runId, runQueueStatus],
+    );
+  }
+  // issue #1303 T10：**子 run 终态 ⇒ 同一事务**落一条待投通知（后台子的终态产出点之一）。
+  // 幂等：主键就是 `child_run_id` ⇒ reaper 与迟到的终态撞车时第二条落不下去（正确答案）。
+  await recordSubagentTerminalNotification(client, runId);
+
+  // 回写 assistant 消息锚点（人看的对话层）：`content` 恒空串，正文真相在 transcript（P3 PR②b B2）。
+  if (typeof finalText === 'string' && finalText.length > 0) {
+    const seq = await allocSeq(client, sessionId);
+    await client.query(
+      `INSERT INTO messages (session_id, run_id, seq, role, content, synthetic)
+       VALUES ($1, $2, $3, 'assistant', '', false)`,
+      [sessionId, runId, seq],
+    );
+  }
+
+  // 用量台账（source='erix'，一 run 一条，§9.9）。
+  if (usage) {
+    await client.query(
+      `INSERT INTO usage_ledger (user_id, project_id, run_id, source, input_tokens, output_tokens, day)
+       VALUES ($1, (SELECT project_id FROM chat_sessions WHERE id = $2), $3, 'erix', $4, $5, (now() AT TIME ZONE 'utc')::date)
+       ON CONFLICT DO NOTHING`,
+      [userId, sessionId, runId, Number(usage.input_tokens ?? 0) || 0, Number(usage.output_tokens ?? 0) || 0],
+    );
+  }
+
+  // issue #243：命中的话，**同一个终态事务内**先合成一条 `textualized_tool_call` 诊断事件（幂等：client_event_id + DO NOTHING）。
+  let textualizedEvent = null;
+  if (textualizedToolCall) {
+    const seq = await allocSeq(client, sessionId);
+    const tPayload = { chars: typeof finalText === 'string' ? finalText.length : 0 };
+    if (typeof rawToolCallMarker === 'string' && rawToolCallMarker !== '') tPayload.marker = rawToolCallMarker;
+    await client.query(
+      `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
+       VALUES ($1, $2, $3, $4, 'textualized_tool_call', $5, now())
+       ON CONFLICT (run_id, client_event_id) DO NOTHING`,
+      [runId, sessionId, seq, `${runId}:final:textualized_tool_call`, JSON.stringify(tPayload)],
+    );
+    textualizedEvent = { seq, ts: new Date().toISOString(), run_id: runId, type: 'textualized_tool_call', payload: tPayload };
+  }
+
+  // 合成 run_end（run 内最后一条，§7.6）；锚点判据与建锚点用同一条表达式，抄两份会漂。
+  const hasAssistantAnchor = typeof finalText === 'string' && finalText.length > 0;
+  const runEndPayload = withPartialRunEnd(runId, payload, { hasAssistantAnchor });
+  const runEndSeq = await allocSeq(client, sessionId);
+  await client.query(
+    `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
+     VALUES ($1, $2, $3, $4, 'run_end', $5, now())
+     ON CONFLICT (run_id, client_event_id) DO NOTHING`,
+    [runId, sessionId, runEndSeq, `${runId}:final:run_end`, JSON.stringify(runEndPayload)],
+  );
+
+  return { runEndSeq, runEndPayload, textualizedEvent };
+}
+
 async function finishRun(pool, { user, runId, claimToken, state, body, config, log = console, onMacroIntents }) {
   const termination = body.termination;
   const usage = body.usage;
@@ -1423,95 +1514,24 @@ async function finishRun(pool, { user, runId, claimToken, state, body, config, l
     //     宿主 additive 键，**不改 reason、不改引擎语义**）；
     //   * **只在 true 时写**：不是兜底 ⇒ 落库的 termination 与引擎给的那份逐字相同（旧行为零变化）。
     const storedTermination = finalTextFallback ? { ...termination, finalTextFallback: true } : termination;
-    const payload = {
-      termination: storedTermination,
-      usage: usage ?? { input_tokens: 0, output_tokens: 0 },
-      rounds: rounds ?? 0,
-      attempt: Number(q.rows[0].attempts),
-    };
-    if (error) payload.error = error;
-    if (state === 'failed') payload.error = error ?? { code: 'internal', message: 'run failed', retryable: false };
-
     const queueStatus = r.status === 'cancelling' ? 'cancelled' : 'done';
-    await client.query(
-      `UPDATE runs SET status = $2, termination = $3, usage = $4, rounds = $5, error = $6, ended_at = now()
-        WHERE id = $1`,
-      [runId, state, JSON.stringify(storedTermination), JSON.stringify(usage ?? { input_tokens: 0, output_tokens: 0 }), rounds ?? 0, error ? JSON.stringify(error) : null],
-    );
-    await client.query(
-      `UPDATE run_queue SET status = $2, claim_token = NULL, owner_container_id = NULL, lease_until = NULL, claimed_at = NULL
-        WHERE run_id = $1`,
-      [runId, queueStatus],
-    );
-    // issue #1303 T10：**子 run 终态 ⇒ 同一事务**落一条待投通知（后台子的终态产出点之一）。
-    // 为什么必须在事务内且不 `try/catch`：终态提交了而通知没写 = 父会话永远不知道子做完了（无声丢），
-    // 而“投退出错 ⇒ 整个终态 500”比无声丢好：worker 会重报 U2，重放走 `ON CONFLICT DO NOTHING`。
-    // 幂等：主键就是 `child_run_id` ⇒ reaper 与迟到的 U2 撞车时第二条落不下去（正确答案）。
-    await recordSubagentTerminalNotification(client, runId);
-
-    // 回写 assistant 消息（人看的对话层，§9.6）。
-    // P3 PR②b B2（docs/design/conversation-state.md §6）：**停止正文双写**——`messages` 降级为纯锚点行。
-    // `finalText` 的前置条件保持不变（它决定「是否产生一条 assistant 锚点」，无终态文本就不建行），
-    // 但写入的 `content` 恒为空串：终态正文的真相在 `transcript_rounds`（引擎落树），读侧
-    // （`session-view.js` / `session-text.fetchRunAssistantText`）由投影派生，新行不再依赖本列。
-    // 列是 `text NOT NULL`（不改 DDL），故写 `''`。
-    // 前瞻性例外（当前无此类写入点，约束先钉住）：**合成行（`synthetic = true`，judge/wrapup 等宿主
-    // 注入）必须继续写正文**——它在 transcript 里没有对应轮次，读侧只能取锚点自身文本
-    // （`session-view.js` 的 `anchor.synthetic === true` 分支）。本路径写的恒是 `synthetic = false`。
-    if (typeof finalText === 'string' && finalText.length > 0) {
-      const seq = await allocSeq(client, r.session_id);
-      await client.query(
-        `INSERT INTO messages (session_id, run_id, seq, role, content, synthetic)
-         VALUES ($1, $2, $3, 'assistant', '', false)`,
-        [r.session_id, runId, seq],
-      );
-    }
-
-    // 用量台账（source='erix'，一 run 一条，§9.9）。
-    if (usage) {
-      await client.query(
-        `INSERT INTO usage_ledger (user_id, project_id, run_id, source, input_tokens, output_tokens, day)
-         VALUES ($1, (SELECT project_id FROM chat_sessions WHERE id = $2), $3, 'erix', $4, $5, (now() AT TIME ZONE 'utc')::date)
-         ON CONFLICT DO NOTHING`,
-        [user.id, r.session_id, runId, Number(usage.input_tokens ?? 0) || 0, Number(usage.output_tokens ?? 0) || 0],
-      );
-    }
-
-    // issue #243：命中的话，**同一个终态事务内**先合成一条 `textualized_tool_call` 诊断事件。
-    // 为什么排在这一刻（而不是 runner 经 U3 自己发）：
-    //   * U3 的写入闸是「**租约有效**」（`lease_until > now()`），而 run 收尾时租约随时被清
-    //     （`finishRun` / `drainQueueAfterRun` 都会清空 `claim_token`，#220 现查取证），
-    //     「run 已经跑完、租约已经没了」正是常态 ⇒ 容器自己发会被 409 `lease_lost` 挡掉；
-    //     终态事务里由 portal 写才是**必然成功**的那一侧（`attempt_killed` 的 reaper 分支同构）。
-    //   * 幂等：`client_event_id` + `ON CONFLICT DO NOTHING`（#277 先例）⇒ U2 重放不会写第二条。
-    // `chars` 由 portal 自己从收到的 `final_text` 算，不取容器报的数（外来数字不进 payload）。
-    let textualizedEvent = null;
-    if (textualizedToolCall) {
-      const seq = await allocSeq(client, r.session_id);
-      const payload = { chars: typeof finalText === 'string' ? finalText.length : 0 };
-      if (typeof rawToolCallMarker === 'string' && rawToolCallMarker !== '') payload.marker = rawToolCallMarker;
-      await client.query(
-        `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
-         VALUES ($1, $2, $3, $4, 'textualized_tool_call', $5, now())
-         ON CONFLICT (run_id, client_event_id) DO NOTHING`,
-        [runId, r.session_id, seq, `${runId}:final:textualized_tool_call`, JSON.stringify(payload)],
-      );
-      textualizedEvent = { seq, ts: new Date().toISOString(), run_id: runId, type: 'textualized_tool_call', payload };
-    }
-
-    // 合成 run_end 事件（run 内最后一条，§7.6）。client_event_id 与 worker 事件命名空间不碰撞。
-    // issue #502 D-3（形态 M）：**终态那半截正文就并在本行的 payload 里**（`partial_text`/`partial_round`，
-    // 见 `runEndPartialKeys`）——不另开事件行，也**不在这里改缓冲**（缓冲变更一律留到 COMMIT 之后）。
-    // 锚点判据与上面建锚点用的是**同一条表达式**，抄成两份就会漂。
-    const hasAssistantAnchor = typeof finalText === 'string' && finalText.length > 0;
-    const runEndPayload = withPartialRunEnd(runId, payload, { hasAssistantAnchor });
-    const runEndSeq = await allocSeq(client, r.session_id);
-    await client.query(
-      `INSERT INTO run_events (run_id, session_id, seq, client_event_id, type, payload, ts)
-       VALUES ($1, $2, $3, $4, 'run_end', $5, now())
-       ON CONFLICT (run_id, client_event_id) DO NOTHING`,
-      [runId, r.session_id, runEndSeq, `${runId}:final:run_end`, JSON.stringify(runEndPayload)],
-    );
+    // issue #1362 切片 3a：终态收敛的一组写（runs/run_queue/子通知/锚点/usage/textualized/run_end）
+    // 已抽进 `convergeTerminalState`，与 portal 执行器共用同一份实现（行为逐字不变）。
+    const { runEndSeq, runEndPayload, textualizedEvent } = await convergeTerminalState(client, {
+      runId,
+      sessionId: r.session_id,
+      userId: user.id,
+      state,
+      storedTermination,
+      usage,
+      rounds,
+      error,
+      attempt: Number(q.rows[0].attempts),
+      runQueueStatus: queueStatus,
+      finalText,
+      textualizedToolCall,
+      rawToolCallMarker,
+    });
 
     await client.query('COMMIT');
     // issue #502 D-4（审计 B-4）：缓冲的**收尾动作在 COMMIT 之后**（提交失败 ⇒ 一个字节都不改，
