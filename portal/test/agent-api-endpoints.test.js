@@ -468,6 +468,23 @@ test('GET .../messages：正文来自 transcript 投影（不读 messages.conten
   assert.equal(out.body.tool_calls[0].seq, 3);
 });
 
+test('GET .../messages：run 未执行前（正文只在 input-pending 事件）仍显示用户输入（#261231-09 方案 C）', async () => {
+  const pool = new FakeAgentPool({ sessions: [agentSessionRow({ last_seq: 1 })] });
+  // 预写走 pending：用户锚点 content 为空（仅锚点），transcript_rounds 还没有任何轮行；
+  // 正文只在 events 通道的 `input-pending` 行——getAgentHistory 必须把它投影回来。
+  pool.messages = [{ id: 'u1', session_id: SESSION_ID, run_id: null, seq: 1, role: 'user', content: null, synthetic: false, attachments: [], cancelled_at: null, created_at: at(1) }];
+  pool._channel.tables.events.push({
+    transcript_key: SESSION_ID, event_key: 'input-pending:u1', kind: 'input-pending', round: null,
+    payload: { extId: 'u1', message: { role: 'user', meta: { source: 'host-input', extId: 'u1' }, content: text('查一下上月订单') } },
+    invocation_id: null, ts: at(1), append_seq: 1, extra: {},
+  });
+  const out = await routeAgentApi({ method: 'GET', pathname: `/api/agent/sessions/${SESSION_ID}/messages`, query: q(), headers: {}, body: null, pool, session: session(), ctx: {} });
+  assert.equal(out.status, 200);
+  const user = out.body.messages.find((m) => m.role === 'user');
+  assert.ok(user, '有 user 消息');
+  assert.match(user.content, /查一下上月订单/, 'run 未执行前正文来自 pending 事件（不丢）');
+});
+
 test('GET .../messages：after_seq 游标只回更新的消息/工具调用', async () => {
   const pool = new FakeAgentPool({
     sessions: [agentSessionRow({ last_seq: 4 })],
