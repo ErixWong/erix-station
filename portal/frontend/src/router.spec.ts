@@ -177,6 +177,23 @@ describe('全局路由守卫', () => {
     expect(router.currentRoute.value.name).toBe('session');
     expect(router.currentRoute.value.params.id).toBe('abc');
   });
+
+  // issue #1244 切片 4：书架 `#/shelf` 与 `/` 同属用户面（登录即可，无 requiresRole）。
+  it('#/shelf 存在且登录即可达（不要求 admin）', { timeout: 20_000 }, async () => {
+    fetchMe(200, { user: FDE_USER });
+    const router = await freshRouter();
+    await router.push('/shelf');
+    expect(router.currentRoute.value.path).toBe('/shelf');
+    expect(router.currentRoute.value.name).toBe('shelf');
+  });
+
+  it('未登录访问 #/shelf → /login 且带 redirect=/shelf 回跳', { timeout: 20_000 }, async () => {
+    fetchMe(401, { error: { code: 'unauthorized', message: 'unauthorized' } });
+    const router = await freshRouter();
+    await router.push('/shelf');
+    expect(router.currentRoute.value.path).toBe('/login');
+    expect(router.currentRoute.value.query.redirect).toBe('/shelf');
+  });
 });
 
 // feat-261202-01：用户面「无工位一律在登录闸拦下」的守卫接线。与 lib/seat.ts + lib/hostGate.spec.ts

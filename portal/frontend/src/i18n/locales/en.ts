@@ -904,6 +904,34 @@ export const en = {
       occupancyUnknown: 'unknown whether this block is free: it is not in the latest snapshot’s free list (that list is truncated), so the server check decides.',
     },
   },
+  // Application bookshelf, user side (views/ShelfView.vue, issue #1244 slice 4;
+  // design docs/design/application-shelf.md §6). Kind group labels keep the code terms in zh too
+  // (the draft gives no Chinese names for the three kinds -- see open question §14).
+  shelf: {
+    title: 'Application bookshelf',
+    backToWorkbench: '← Back to workbench',
+    reload: 'Reload',
+    loading: 'Loading applications…',
+    empty: 'The bookshelf is empty: no registered applications yet.',
+    intro: 'All registered applications live here. Click an icon for details; the owner can enter a conversation from the detail panel. Archived applications are off the shelf.',
+    group: {
+      playground: 'Playground',
+      idea: 'Idea',
+      project: 'Project',
+    },
+    detail: {
+      placeholder: 'Select an application icon on the left to see its details.',
+      initializing: 'Initializing: the directory and local repository are not ready yet; conversation entry is unavailable until they are.',
+      summary: 'Summary',
+      owner: 'Owner',
+      updated: 'Updated',
+      repo: 'Repository',
+    },
+    enterConversation: 'Enter conversation',
+    // Owner while `initializing`: no entry action, just why there is none (same wording line as `detail.initializing`).
+    enterUnavailable: 'Conversation entry unlocks once initialization completes.',
+    readonlyHint: 'Read-only details: you are not the owner of this application.',
+  },
   // Capability market, user side (views/MarketView.vue, issue #595;
   // contract docs/design/capability-market.md §8). Copy rule (§8): no red/yellow/green --
   // "installed but disabled" is neutral grey text, not a warning.

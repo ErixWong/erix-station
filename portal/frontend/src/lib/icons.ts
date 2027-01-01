@@ -75,4 +75,17 @@ export const ICON_PATHS: Record<string, string[]> = {
   // AppIcon 用 fill="none" + stroke ⇒ 矩形的 `z` 闭合会画成描边方框（与 Lucide 一致），不是实心块。
   pause: ['M6 4h4v16H6z', 'M14 4h4v16H14z'],
   play: ['M6 3l14 9-14 9z'],
+  // issue #1244 切片 4：书架 kind 回退图标（`icon` 列没给时按 kind 画，见 ShelfAppCard.vue）。
+  // Lucide `flask-conical`（ISC）= playground（试验/探索）。原生就是纯 path。
+  flask: [
+    'M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2',
+    'M8.5 2h7',
+    'M7 16h10',
+  ],
+  // Lucide `lightbulb`（ISC）= idea。原生的三条 path（灯泡 + 灯座两横）。
+  bulb: [
+    'M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5',
+    'M9 18h6',
+    'M10 22h4',
+  ],
 };
