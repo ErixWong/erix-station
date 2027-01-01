@@ -98,28 +98,36 @@ export async function enqueueOnboarding(client, { fdeId, gitHostId, llm, previou
        SET state = 'pending', steps = EXCLUDED.steps, last_error = NULL, attempt = 0, updated_at = now()`,
     [fdeId, JSON.stringify(steps)],
   );
-  await client.query(
-    `INSERT INTO fde_git_accounts (fde_id, git_host_id)
-     VALUES ($1, $2)
-     ON CONFLICT (fde_id) DO UPDATE
-       SET git_host_id = EXCLUDED.git_host_id,
-           remote_login = CASE WHEN fde_git_accounts.git_host_id = EXCLUDED.git_host_id
-                               THEN fde_git_accounts.remote_login ELSE NULL END,
-           token_ref = CASE WHEN fde_git_accounts.git_host_id = EXCLUDED.git_host_id
-                            THEN fde_git_accounts.token_ref ELSE NULL END,
-           updated_at = now()`,
-    [fdeId, gitHostId],
-  );
+  // #20721 service account container：reviewer（`service` + `fde_name`）可以不传 git host（合法形态，
+  // http.js：service 的 `git_host_id` 可选）。`fde_git_accounts.git_host_id` 是 **NOT NULL**
+  // （deploy/migrations/0011-git-hosts.sql:19）⇒ 无 git host 时**跳过这条 INSERT**（别插 null）。
+  // human 恒带 git host（建号闸已拦）⇒ 行为一字不变；gitHostId 给了才写（含换 host 时清凭证的 CASE）。
+  if (gitHostId != null) {
+    await client.query(
+      `INSERT INTO fde_git_accounts (fde_id, git_host_id)
+       VALUES ($1, $2)
+       ON CONFLICT (fde_id) DO UPDATE
+         SET git_host_id = EXCLUDED.git_host_id,
+             remote_login = CASE WHEN fde_git_accounts.git_host_id = EXCLUDED.git_host_id
+                                 THEN fde_git_accounts.remote_login ELSE NULL END,
+             token_ref = CASE WHEN fde_git_accounts.git_host_id = EXCLUDED.git_host_id
+                              THEN fde_git_accounts.token_ref ELSE NULL END,
+             updated_at = now()`,
+      [fdeId, gitHostId],
+    );
+  }
   return onboardingStatus({ state: 'pending', steps, last_error: null });
 }
 
 async function claimOne(pool) {
   return withTransaction(pool, async (client) => {
     const selected = await client.query(
-      `SELECT o.fde_id, o.steps, u.fde_name, a.git_host_id
+      // #20721 service account container：无 git host 的 reviewer 在队列里 ⇒ `LEFT JOIN fde_git_accounts`
+      // （INNER 会把它们整行筛掉，永远开不了户）；多选 `u.account_type` 供 provision 步守卫按主体类别分岗。
+      `SELECT o.fde_id, o.steps, u.fde_name, u.account_type, a.git_host_id
          FROM fde_onboarding o
          JOIN users u ON u.id = o.fde_id
-         JOIN fde_git_accounts a ON a.fde_id = o.fde_id
+         LEFT JOIN fde_git_accounts a ON a.fde_id = o.fde_id
         WHERE o.state = 'pending'
           AND u.status = 'active'
           AND NOT EXISTS (
@@ -227,8 +235,14 @@ export async function runOnboardingOnce(pool, config, {
       await saveStep(pool, row.fde_id, step, stepValue);
 
       if (step === 'provision') {
-        if (!row.fde_name || !row.git_host_id) {
-          throw new Error('onboarding requires fde_name and git host assignment');
+        if (!row.fde_name) {
+          throw new Error('onboarding requires fde_name');
+        }
+        // #20721 service account container：git host 不再是入队不变量（service 可选），改在这里按主体类别把关：
+        // · `account_type='service'`（reviewer）无 git host 是合法形态 ⇒ 放行（provision 侧不建 git 账号/token）；
+        // · 其余（human 及读不到 account_type 的旧 fake 池行，falsy）无 git host 仍 fail-closed，与现状一致。
+        if (!row.git_host_id && row.account_type !== 'service') {
+          throw new Error('onboarding requires git host assignment');
         }
         // Keep provision's LLM sync: it republishes active routes after container recreation.
         // With no binding it is a no-op; this later step enqueues an upsert when it creates/restores the selection.
