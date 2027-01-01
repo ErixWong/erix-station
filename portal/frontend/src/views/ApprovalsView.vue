@@ -317,7 +317,6 @@ const rejectRelease = (row: ApplicationRelease) =>
             {{ t('approvals.fieldOwner') }}: {{ ownerDisplay(row.applicationId) }}
             · {{ t('approvals.pinnedCommit') }}: {{ shortSha(row.commitSha) ?? '—' }}
             · {{ t('approvals.fieldBranch') }}: {{ row.sourceBranch ?? '—' }}
-            · {{ t('approvals.precheckLabel') }}: {{ t('approvals.precheckPassed') }}
           </p>
           <p class="text-xs text-black/55">
             {{ t('approvals.fieldNotes') }}: {{ row.notes ?? '—' }}

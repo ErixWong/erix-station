@@ -19,6 +19,7 @@ import { ApiError, toDisplayText } from '../api';
 import type { ShelfApplication } from '../api/applications';
 import {
   DOC_TYPES,
+  GATE_FAILURE_REASONS,
   fetchApplicationDocs,
   fetchApplicationIssues,
   fetchApplicationReleases,
@@ -42,6 +43,9 @@ const docs = ref<ApplicationDoc[]>([]);
 const docsError = ref<string | null>(null);
 const releases = ref<ApplicationRelease[]>([]);
 const releasesError = ref<string | null>(null);
+// 发布区可见性 403（PR #1391 评审 nit）：普通登录用户看公开 project 时这是可见性设计不是故障，
+// 用中性灰字说明（syserr/role=alert 只留给真错误）。
+const releasesHidden = ref(false);
 const issues = ref<ApplicationIssue[]>([]);
 const issuesError = ref<string | null>(null);
 const loading = ref(false);
@@ -71,7 +75,13 @@ async function load(keepEditor = false): Promise<void> {
   docs.value = docsRes.status === 'fulfilled' ? docsRes.value : [];
   docsError.value = docsRes.status === 'rejected' ? errorText(docsRes.reason) : null;
   releases.value = releasesRes.status === 'fulfilled' ? releasesRes.value : [];
-  releasesError.value = releasesRes.status === 'rejected' ? errorText(releasesRes.reason) : null;
+  // 403 = 「这条面对你本来就不开」（服务端可见性判据，非 owner/主管/admin 必然撞 403）⇒ 中性说明；
+  // 其余失败（5xx/网络）仍是红色错误态，口径不变。
+  const releasesReason = releasesRes.status === 'rejected' ? releasesRes.reason : null;
+  releasesHidden.value = releasesReason instanceof ApiError && releasesReason.status === 403;
+  releasesError.value = releasesReason === null || releasesHidden.value
+    ? null
+    : errorText(releasesReason);
   issues.value = issuesRes.status === 'fulfilled' ? issuesRes.value : [];
   issuesError.value = issuesRes.status === 'rejected' ? errorText(issuesRes.reason) : null;
   loading.value = false;
@@ -90,6 +100,19 @@ const transitionGate = ref<string[] | null>(null);
 const canRequestP2I = computed(() => props.isOwner && props.app.kind === 'playground');
 const canRequestI2P = computed(() => props.isOwner && props.app.kind === 'idea');
 
+/**
+ * 门禁失败行（PR #1391 评审 nit）：后端回的是枚举码（`design: stale`）⇒ 本地化成人话：
+ * docType 走 `appOps.docType.*`，reason 走 `appOps.gateReason.*`；表外的新值不猜 ⇒ 原样显码
+ * （新枚举冒出来时显码比编一个错文案诚实，与归一化层同一条纪律）。
+ */
+function gateLine(f: { docType: string; reason: string }): string {
+  const doc = (DOC_TYPES as readonly string[]).includes(f.docType) ? t(`appOps.docType.${f.docType}`) : f.docType;
+  const reason = (GATE_FAILURE_REASONS as readonly string[]).includes(f.reason)
+    ? t(`appOps.gateReason.${f.reason}`)
+    : f.reason;
+  return `${doc}: ${reason}`;
+}
+
 async function onRequest(kind: TransitionKind): Promise<void> {
   if (transitioning.value !== null) return;
   transitioning.value = kind;
@@ -101,7 +124,7 @@ async function onRequest(kind: TransitionKind): Promise<void> {
     transitionMsg.value = t('appOps.requested');
     // 申请不挡门禁，但门禁开的 issue 要立刻在 issue 区看见（§8.2.1）。
     if (out.docsGateStatus === 'failed' && out.gateFailures.length > 0) {
-      transitionGate.value = out.gateFailures.map((f) => `${f.docType}: ${f.reason}`);
+      transitionGate.value = out.gateFailures.map(gateLine);
     }
     await load();
   } catch (e) {
@@ -129,7 +152,9 @@ async function onSubmitRelease(): Promise<void> {
   releaseError.value = null;
   releasePrecheckNote.value = null;
   try {
-    const out = await requestReleaseApi(props.app.id, releaseNotes.value);
+    // 仓库绑定分支跟着请求走（PR #1391 评审 S2）：不是 `main` 的绑定分支不递上去 ⇒ 服务端永远拿
+    // `main` 去对 ⇒ 预置条件恒 `wrong_branch`。没绑仓库/无分支 ⇒ 传 null ⇒ 不带键，服务端回落 `main`。
+    const out = await requestReleaseApi(props.app.id, releaseNotes.value, props.app.repo?.branch ?? null);
     releaseMsg.value = out.precheckOutcome === 'failed'
       ? t('appOps.releasePrecheckFailed')
       : t('appOps.releaseAccepted');
@@ -138,7 +163,10 @@ async function onSubmitRelease(): Promise<void> {
     await load();
   } catch (e) {
     // 预置条件失败（409 release_precondition_failed）等的服务端 message 原样上屏（里面就是修复步骤）。
+    // 后端失败时已把 blocking issue 随事务 COMMIT（§9.2「stored reason + issue」）⇒ 必须重读，
+    // 否则这条 issue 要刷新页面才看得见（PR #1391 评审 S3）。keepEditor=true：发布腿不涉文档编辑器，留着无副作用。
     releaseError.value = errorText(e);
+    await load(true);
   } finally {
     releasing.value = false;
   }
@@ -157,6 +185,9 @@ const docRows = computed(() =>
 const editingType = ref<DocType | null>(null);
 const editContent = ref('');
 const editSourceCommit = ref('');
+// 开编辑时记下现行 title（PR #1391 评审 S4）：后端 assertDocBody 对缺省 title 派生 `title = doc_type`，
+// 保存不带 ⇒ 每次 UI 保存都把自定义标题静默洗成枚举码。
+const editTitle = ref<string | null>(null);
 const docSaving = ref(false);
 const docMsg = ref<string | null>(null);
 const docError = ref<string | null>(null);
@@ -166,6 +197,7 @@ function startEdit(docType: DocType): void {
   editingType.value = docType;
   editContent.value = existing?.contentMd ?? '';
   editSourceCommit.value = existing?.sourceCommit ?? '';
+  editTitle.value = existing?.title ?? null;
   docMsg.value = null;
   docError.value = null;
 }
@@ -174,6 +206,7 @@ function closeEditor(): void {
   editingType.value = null;
   editContent.value = '';
   editSourceCommit.value = '';
+  editTitle.value = null;
 }
 
 async function onSaveDoc(): Promise<void> {
@@ -183,9 +216,14 @@ async function onSaveDoc(): Promise<void> {
   docMsg.value = null;
   docError.value = null;
   const existing = docsByType.value.get(docType);
-  const body: { content_md: string; base_sha256?: string; source_commit?: string } = {
+  const body: { content_md: string; title?: string; base_sha256?: string; source_commit?: string } = {
     content_md: editContent.value,
   };
+  // 更新腿把开编辑时记下的现行 title 带上（S4，见 editTitle 注释）；新建腿没历史 title ⇒ 不带键，
+  // 服务端派生 doc_type 作首标题（那是「创建」不是「静默改写」）。
+  if (existing !== undefined && editTitle.value !== null && editTitle.value.trim() !== '') {
+    body.title = editTitle.value;
+  }
   // 乐观并发基线只属于「更新」腿（服务端对「新建带基线」直接 400；对「更新缺基线」也 400）。
   if (existing !== undefined && existing.contentSha256 !== null) body.base_sha256 = existing.contentSha256;
   const commit = editSourceCommit.value.trim();
@@ -349,7 +387,10 @@ const releaseNoText = (no: number | null): string => (no === null ? '—' : `v${
     <!-- 发布记录区 -->
     <section class="grid gap-1.5">
       <h4 class="text-xs font-semibold text-black/55">{{ t('appOps.releasesTitle') }}</h4>
-      <p v-if="releasesError" data-test="app-ops-releases-error" class="syserr text-xs" role="alert">{{ releasesError }}</p>
+      <p v-if="releasesHidden" data-test="app-ops-releases-hidden" class="text-xs text-black/45">
+        {{ t('appOps.releasesHidden') }}
+      </p>
+      <p v-else-if="releasesError" data-test="app-ops-releases-error" class="syserr text-xs" role="alert">{{ releasesError }}</p>
       <p v-else-if="releases.length === 0 && !loading" data-test="app-ops-releases-empty" class="text-xs text-black/45">
         {{ t('appOps.releasesEmpty') }}
       </p>
