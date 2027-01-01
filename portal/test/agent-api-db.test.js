@@ -19,6 +19,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { routeAgentApi, __resetAgentRateLimitsForTests } from '../src/agent-api.js';
+import { AGENT_SYSTEM_PROMPT_VERSION } from '../src/agent-prompt.js'; // #1362 3c-1：run_start 记账的 prompt 版本
 import { generateApiToken, hashApiToken, mintToken } from '../src/api-tokens.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 
@@ -133,10 +134,12 @@ test('#8 真库：create(text+tools) 落齐会话/锚点/transcript/run/run_star
     const snapshot = typeof run.tool_snapshot === 'string' ? JSON.parse(run.tool_snapshot) : run.tool_snapshot;
     assert.ok(Array.isArray(snapshot) && snapshot[0].name === 'sql_query', 'tool_snapshot 存调用方原声明');
 
-    // run_events：run_start 一条，client_event_id 稳定
-    const events = await rowsOf(pool, 'SELECT type, seq, client_event_id FROM run_events WHERE run_id = $1 ORDER BY seq', [runId]);
+    // run_events：run_start 一条，client_event_id 稳定；payload 带 prompt_version（§6.5 版本记在 run 上）
+    const events = await rowsOf(pool, 'SELECT type, seq, client_event_id, payload FROM run_events WHERE run_id = $1 ORDER BY seq', [runId]);
     assert.deepEqual(events.map((e) => e.type), ['run_start']);
     assert.equal(events[0].client_event_id, `${runId}:run_start`);
+    const startPayload = typeof events[0].payload === 'string' ? JSON.parse(events[0].payload) : events[0].payload;
+    assert.equal(startPayload.prompt_version, AGENT_SYSTEM_PROMPT_VERSION, '真库腿：run_start.payload.prompt_version');
 
     // 审计：actor = 令牌属主，details 只有 id 与计数（不含正文）
     const audit = await rowsOf(pool, 'SELECT actor_id, action, target, details FROM audit_log WHERE action = $1', ['agent_api.session_created']);
