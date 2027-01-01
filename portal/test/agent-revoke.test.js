@@ -3,13 +3,15 @@
 // 分工（docs/testing.md §2.1）：本文件用内存 fake pool 钉「吊销之后动了谁、记了什么账」——
 // 该令牌会话的 queued/running/cancelling portal run 收敛 `finished`+aborted / pending 工具调用置
 // cancelled 且取消事件 seq 早于 `run_end` / `run_end` 恰一条 / 审计只放 id / 别人的 run 不误伤 /
-// 重复调用幂等 / 单 run 失败不牵连别的 run。SQL 真执行与约束真在 ⇒ 真库腿 `agent-revoke-db.test.js`；
-// 整条链（建会话→起 run→工具调用→结果→历史→吊销）⇒ 同文件的端到端组合腿。
+// 重复调用幂等 / 单 run 失败不牵连别的 run / 失败先重试一次、仍失败兜底置 `cancelling`（评审
+// cp-2701020150-hps6de #1）/ `pool.connect()` 抛不跳出循环（同评审 #3）/ 兜底扫
+// `cancelRunsOfRevokedTokens`。SQL 真执行与约束真在 ⇒ 真库腿 `agent-revoke-db.test.js`；
+// 整条链（建会话→起 run→工具调用→结果→历史→吊销）与 DELETE 路由本身 ⇒ 同文件的端到端组合腿与 HTTP 腿。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
-import { cancelPortalRunsForToken } from '../src/agent-run.js';
+import { cancelPortalRunsForToken, cancelRunsOfRevokedTokens } from '../src/agent-run.js';
 
 const NO_LOG = { warn() {}, info() {}, error() {} };
 function uuid() { return crypto.randomUUID(); }
@@ -39,6 +41,21 @@ function makeFakePool({ sessions = [], runs = [], toolCalls = [] } = {}) {
 
     if (s.startsWith('BEGIN') || s.startsWith('COMMIT') || s.startsWith('ROLLBACK')) return [];
 
+    // ── 兜底扫（`cancelRunsOfRevokedTokens`）：不分令牌，扫「属主令牌已吊销」的活跃 run ──
+    // ⚠ 必须排在下面的按令牌 find **之前**：这条 SQL 也含 `cs.subject_type = 'agent_api'`，
+    //   而且它的 params[0] 是 limit 而不是令牌 id（抢错了会按「令牌 id = 100」去查 ⇒ 零行假绿）。
+    if (s.includes('JOIN api_tokens t ON t.id::text = cs.subject_id')) {
+      const revoked = state.revokedTokenIds ?? new Set();
+      const out = [];
+      for (const r of state.runs.values()) {
+        if (r.executor !== 'portal' || !['queued', 'running', 'cancelling'].includes(r.status)) continue;
+        const sess = state.sessions.get(r.session_id);
+        if (!sess || sess.subject_type !== 'agent_api' || !revoked.has(sess.subject_id)) continue;
+        out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id, token_id: sess.subject_id });
+      }
+      return out.slice(0, params[0] ?? 100);
+    }
+
     // ── find：按令牌作用域找活跃 portal run（本 helper 唯一的「读谁」语句）──
     if (s.includes("cs.subject_type = 'agent_api'")) {
       const subjectId = params[0];
@@ -48,7 +65,7 @@ function makeFakePool({ sessions = [], runs = [], toolCalls = [] } = {}) {
         if (!sess || sess.subject_type !== 'agent_api' || sess.subject_id !== subjectId) continue;
         if (r.executor !== 'portal') continue;
         if (!['queued', 'running', 'cancelling'].includes(r.status)) continue;
-        out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id });
+        out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id, token_id: sess.subject_id });
       }
       return out;
     }
@@ -80,6 +97,18 @@ function makeFakePool({ sessions = [], runs = [], toolCalls = [] } = {}) {
         }
       }
       return out;
+    }
+
+    // ── 取消事务两次都失败后的兜底：置 cancelling（评审 #1）──
+    if (s.includes("SET status = 'cancelling', cancel_requested_at = COALESCE(cancel_requested_at, now())")) {
+      const r = state.runs.get(params[0]);
+      if (r && ['queued', 'running', 'cancelling'].includes(r.status)) {
+        r.status = 'cancelling';
+        r.cancel_requested_at = r.cancel_requested_at ?? new Date();
+        state.fallbackCancelling = (state.fallbackCancelling ?? 0) + 1;
+        return [{ rowCount: 1 }];
+      }
+      return [];
     }
 
     // ── converge：UPDATE runs 终态 ──
@@ -132,7 +161,7 @@ function makeFakePool({ sessions = [], runs = [], toolCalls = [] } = {}) {
     connect: async () => client,
   };
   const notify = (sessionId, events) => { state.notified.push([sessionId, events]); };
-  return { state, pool, notify };
+  return { state, pool, notify, rows };
 }
 
 /** 一套现场：一把 agent_api 令牌 + 它的会话 + 会话上的 run（可多把令牌/多种 run 并存）。 */
@@ -311,8 +340,8 @@ test('#1362 3c-2 ⑤ 审计 actor：显式 actorId 优先，缺省回落 run 属
   assert.equal(scene3.fp.state.queries.length, 0, 'tokenId 缺失时连查询都不该发');
 });
 
-// ── ⑥ 单 run 失败不牵连别的 run（吊销的安全事实已提交，收尾尽力）──────────────────────
-test('#1362 3c-2 ⑥ 一个 run 收敛失败只告警并继续下一个，返回值只含成功的', async () => {
+// ── ⑥ 取消事务两次都失败 ⇒ 兜底置 `cancelling` 交给执行器接手（评审 #1）───────────────
+test('#1362 3c-2 ⑥ 一个 run 收敛失败：重试一次仍失败 ⇒ 置 cancelling 交给执行器，不牵连下一个 run', async () => {
   const userId = uuid();
   const tokenId = uuid();
   const sessA = uuid();
@@ -345,8 +374,137 @@ test('#1362 3c-2 ⑥ 一个 run 收敛失败只告警并继续下一个，返回
 
   const settled = await cancelPortalRunsForToken(fp.pool, { tokenId, log: { warn: (m) => warns.push(m) }, notify: fp.notify });
 
-  assert.deepEqual(settled.map((s) => s.runId), [runB], '失败的那条不进结果');
+  assert.deepEqual(settled.map((s) => s.runId), [runB], '没收敛的那条不进结果');
   assert.equal(fp.state.runs.get(runB).status, 'finished', '另一条照常收敛（不整批回滚）');
-  assert.equal(warns.length, 1, '失败留一条告警（不静默）');
-  assert.ok(warns[0].includes(runA));
+  // P1：失败的 run 不能停在 `running` 等一个永远不会来的重试——它必须进到执行器能接手的形状。
+  assert.equal(fp.state.runs.get(runA).status, 'cancelling', '两次失败 ⇒ 兜底置 cancelling');
+  assert.ok(fp.state.runs.get(runA).cancel_requested_at, 'cancel_requested_at 一并落（COALESCE 不覆盖旧值）');
+  assert.equal(fp.state.fallbackCancelling, 1, '兜底 UPDATE 只发一次');
+  assert.equal(warns.length, 3, '两次尝试各一条 + 兜底一条（不静默）');
+  assert.ok(warns[0].includes('第 1 次失败') && warns[1].includes('第 2 次失败'), `尝试次数进日志：${warns[0]} / ${warns[1]}`);
+  assert.ok(warns[2].includes('已置 cancelling') && warns[2].includes(runA), `兜底也要留痕：${warns[2]}`);
+  // 兜底不造双账：它没写 run_end、没写审计。
+  assert.equal(fp.state.events.filter((e) => e.run_id === runA && e.type === 'run_end').length, 0, '兜底不写 run_end（否则接手时会双写）');
+  assert.equal(fp.state.auditRows.filter((a) => a.action === 'agent_api.run_cancelled' && a.target === runA).length, 0);
+});
+
+// ── ⑦ 重试成功 ⇒ 不触发兜底（评审 #1：「先重试一次」得真被测到）───────────────────
+test('#1362 3c-2 ⑦ 取消事务第一次失败、重试第二次成功 ⇒ 该 run 照常收敛且不触发兜底 UPDATE', async () => {
+  const userId = uuid();
+  const tokenId = uuid();
+  const sess = uuid();
+  const runId = uuid();
+  const fp = makeFakePool({
+    sessions: [{ id: sess, user_id: userId, subject_type: 'agent_api', subject_id: tokenId }],
+    runs: [{ id: runId, session_id: sess, user_id: userId, status: 'running', executor: 'portal' }],
+  });
+  const warns = [];
+  let failNext = true;
+  fp.pool.connect = async () => ({
+    query: async (sql, params = []) => {
+      if (failNext && String(sql).includes('UPDATE runs SET status = $2') && params[0] === runId) {
+        failNext = false;
+        throw new Error('一次阵发（事务已 ROLLBACK）');
+      }
+      return { rows: fp.rows(sql, params), rowCount: 0 };
+    },
+    release() {},
+  });
+
+  const settled = await cancelPortalRunsForToken(fp.pool, { tokenId, log: { warn: (m) => warns.push(m) }, notify: fp.notify });
+
+  assert.deepEqual(settled.map((s) => s.runId), [runId], '重试把这条救回来了');
+  assert.equal(fp.state.runs.get(runId).status, 'finished');
+  assert.equal(fp.state.runs.get(runId).termination.reason, 'aborted');
+  assert.equal(fp.state.events.filter((e) => e.run_id === runId && e.type === 'run_end').length, 1, '第一次已 ROLLBACK ⇒ 重试不会双写 run_end');
+  assert.equal(fp.state.auditRows.filter((a) => a.action === 'agent_api.run_cancelled').length, 1, '账也不翻倍');
+  assert.equal(fp.state.fallbackCancelling ?? 0, 0, '重试成功 ⇒ 不该发兜底 UPDATE');
+  assert.equal(warns.length, 1, '只留第一次失败那一条告警');
+});
+
+// ── ⑧ `pool.connect()` 抛：不跳出循环（评审 #3）─────────────────────────────
+test('#1362 3c-2 ⑧ pool.connect() 抛 ⇒ 只影响那一个 run：后一个 run 照常收敛（旧实现会整批逸出）', async () => {
+  const userId = uuid();
+  const tokenId = uuid();
+  const sessA = uuid();
+  const sessB = uuid();
+  const runA = uuid();
+  const runB = uuid();
+  const fp = makeFakePool({
+    sessions: [
+      { id: sessA, user_id: userId, subject_type: 'agent_api', subject_id: tokenId },
+      { id: sessB, user_id: userId, subject_type: 'agent_api', subject_id: tokenId },
+    ],
+    runs: [
+      { id: runA, session_id: sessA, user_id: userId, status: 'running', executor: 'portal' },
+      { id: runB, session_id: sessB, user_id: userId, status: 'running', executor: 'portal' },
+    ],
+  });
+  const warns = [];
+  // 前两次 connect 抛（属于 runA 的两次尝试）；之后的 connect 正常。
+  let connects = 0;
+  const realConnect = fp.pool.connect;
+  fp.pool.connect = async () => {
+    connects += 1;
+    if (connects <= 2) throw new Error('connection pool exhausted');
+    return realConnect();
+  };
+
+  const settled = await cancelPortalRunsForToken(fp.pool, { tokenId, log: { warn: (m) => warns.push(m) }, notify: fp.notify });
+
+  assert.deepEqual(settled.map((s) => s.runId), [runB], 'connect 抛不拖死循环：runB 仍被处理');
+  assert.equal(fp.state.runs.get(runB).status, 'finished');
+  assert.equal(fp.state.runs.get(runA).status, 'cancelling', 'connect 两次都抛 ⇒ 仍进兜底 cancelling');
+  assert.equal(warns.filter((m) => m.includes('第 1 次失败') || m.includes('第 2 次失败')).length, 2, '两次 connect 失败各留一条');
+  assert.ok(warns.some((m) => m.includes('已置 cancelling') && m.includes(runA)), '兜底也留痕');
+});
+
+// ── ⑨ 兜底扫：不分令牌，只扫「属主令牌已吊销」的活跃 run ───────────────────────
+test('#1362 3c-2 ⑨ cancelRunsOfRevokedTokens ⇒ 已吊销令牌的 queued/running run 全收敛，未吊销与容器 run 不动', async () => {
+  const userId = uuid();
+  const tokGone = uuid();
+  const tokAlive = uuid();
+  const sessGone1 = uuid();
+  const sessGone2 = uuid();
+  const sessAlive = uuid();
+  const sessContainer = uuid();
+  const runQueued = uuid();
+  const runRunning = uuid();
+  const runAlive = uuid();
+  const runContainer = uuid();
+  const fp = makeFakePool({
+    sessions: [
+      { id: sessGone1, user_id: userId, subject_type: 'agent_api', subject_id: tokGone },
+      { id: sessGone2, user_id: userId, subject_type: 'agent_api', subject_id: tokGone },
+      { id: sessAlive, user_id: userId, subject_type: 'agent_api', subject_id: tokAlive },
+      { id: sessContainer, user_id: userId, subject_type: 'agent_api', subject_id: tokGone },
+    ],
+    runs: [
+      { id: runQueued, session_id: sessGone1, user_id: userId, status: 'queued', executor: 'portal' },
+      { id: runRunning, session_id: sessGone2, user_id: userId, status: 'running', executor: 'portal' },
+      { id: runAlive, session_id: sessAlive, user_id: userId, status: 'running', executor: 'portal' },
+      { id: runContainer, session_id: sessContainer, user_id: userId, status: 'running', executor: 'container' },
+    ],
+  });
+  fp.state.revokedTokenIds = new Set([tokGone]);
+
+  const settled = await cancelRunsOfRevokedTokens(fp.pool, { actorId: userId, log: NO_LOG, notify: fp.notify });
+  assert.deepEqual(settled.map((s) => s.runId).sort(), [runQueued, runRunning].sort(), 'queued 与 running 都收（执行器每拍调的就是它）');
+
+  for (const runId of [runQueued, runRunning]) {
+    assert.equal(fp.state.runs.get(runId).status, 'finished');
+    assert.equal(fp.state.runs.get(runId).termination.reason, 'aborted');
+    assert.equal(fp.state.events.filter((e) => e.run_id === runId && e.type === 'run_end').length, 1);
+  }
+  assert.equal(fp.state.runs.get(runAlive).status, 'running', '未吊销令牌的 run 不动');
+  assert.equal(fp.state.runs.get(runContainer).status, 'running', '容器执行体的 run 不动');
+  // 兜底扫背后没有管理员 ⇒ actor 回落 run 属主；details 的 token_id 取自行而不是调用参数。
+  const audits = fp.state.auditRows.filter((a) => a.action === 'agent_api.run_cancelled');
+  assert.equal(audits.length, 2);
+  for (const a of audits) {
+    assert.equal(a.actor_id, userId);
+    assert.equal(a.details.token_id, tokGone, 'token_id 逐行取自会话而不是入参');
+  }
+  // 幂等：再扫一遍零动作。
+  assert.deepEqual(await cancelRunsOfRevokedTokens(fp.pool, { log: NO_LOG, notify: fp.notify }), []);
 });

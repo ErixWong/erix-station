@@ -2246,8 +2246,9 @@ async function handleUserApiTokens(req, res, ctx, match) {
     }
     // #1362 3c-2：吊销必须同时取消这把令牌的在途 agent-api run（queued/running/cancelling）与其
     // pending 工具调用（§7.1）。`already` 也调：幂等重删不应留下「先前那次取消失败」的残腿。
-    // 失败只告警不冒 500：吊销这个安全事实已提交，不能因收尾失败被反向推翻（残余交给
-    // backstop / `recoverPortalRuns`，口径同 offboard 的 `terminateActiveRuns`）。
+    // 失败只告警不冒 500：吊销这个安全事实已提交，不能因收尾失败被反向推翻（口径同 offboard 的
+    // `terminateActiveRuns`）。残余**有人接手**：helper 内每 run 先重试一次、仍失败置 `cancelling`，
+    // 而执行器每拍调 `cancelRunsOfRevokedTokens` 扫所有「属主令牌已吊销」的活跃 run ⇒ 最迟下一拍收敛。
     let runsCancelled = 0;
     try {
       runsCancelled = (await cancelPortalRunsForToken(pool, {

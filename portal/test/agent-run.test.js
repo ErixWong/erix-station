@@ -87,6 +87,34 @@ function makeFakePool(initial = {}) {
       return out;
     }
 
+    // ── 吊销兜底扫（#1362 3c-2 评审 cp-2701020150-hps6de #1）──
+    // ⚠ 必须排在下面的 recover 分支**之前**：这条 SQL 里含 recover 的同一段状态列表子串，
+    //   谁在前谁抢走（抢错了会把**全部**活跃 run 当被吊销的处理，整文件测试一起红）。
+    //   「哪些令牌算已吊销」由用例给：`fp.state.revokedTokens = new Set([tokenId])`（没给 ⇒ 零行，
+    //   其余用例不受这一扫影响）。
+    if (s.includes('JOIN api_tokens t ON t.id::text = cs.subject_id')) {
+      const revoked = state.revokedTokens ?? new Set();
+      const out = [];
+      for (const r of state.runs.values()) {
+        if (r.executor !== 'portal' || !['queued', 'running', 'cancelling'].includes(r.status)) continue;
+        const sess = state.sessions.get(r.session_id);
+        if (!sess || sess.subject_type !== 'agent_api' || !revoked.has(sess.subject_id)) continue;
+        out.push({ id: r.id, session_id: r.session_id, user_id: r.user_id, token_id: sess.subject_id });
+      }
+      return out.slice(0, params[0] ?? 100);
+    }
+
+    // ── 取消事务两次都失败后的兜底：置 cancelling（评审 #1）──
+    if (s.includes("SET status = 'cancelling', cancel_requested_at = COALESCE(cancel_requested_at, now())")) {
+      const r = state.runs.get(params[0]);
+      if (r && ['queued', 'running', 'cancelling'].includes(r.status)) {
+        r.status = 'cancelling';
+        r.cancel_requested_at = r.cancel_requested_at ?? new Date();
+        return [{ rowCount: 1 }];
+      }
+      return [];
+    }
+
     // ── recover：queued/running/cancelling 全扫 ──
     if (s.includes("r.executor = 'portal' AND r.status IN ('queued', 'running', 'cancelling')")) {
       const out = [];
@@ -908,4 +936,30 @@ test('3b：recoverPortalRuns（启动回收）也收敛遗留 pending 中继', a
   assert.equal(fp.state.toolCalls.get('atc_recover1234567').status, 'cancelled');
   assert.ok(fp.state.events.some((e) => e.type === 'agent_tool_result' && e.client_event_id === 'atc_recover1234567:result'));
   assert.equal(fp.state.auditRows.filter((a) => a.action === 'agent_api.tool_result').length, 1);
+});
+
+// #1362 3c-2（评审 cp-2701020150-hps6de #1）：执行器每拍的**吊销兜底扫**。
+// 钉三件事：① HTTP 侧没人调用时它自己能把被吊销令牌的 run 收敛掉；② 排在拾取之前 ⇒ queued run
+// 不会被白拾起来跑一轮；③ 幂等 ⇒ 下一拍零动作，不双写 run_end。
+test('吊销兜底扫：属主令牌已吊销的 queued run 不被拾取，同一拍直接收敛 finished+aborted', async () => {
+  const fp = makeFakePool({ bindings: new Map() });
+  const tokenId = uuid();
+  const { runId, sessionId } = seedRun(fp, { status: 'queued' });
+  // seedRun 不写 subject 列（其余用例不需要）⇒ 这里把会话补成 agent_api 会话，subject 就是令牌 id。
+  Object.assign(fp.state.sessions.get(sessionId), { subject_type: 'agent_api', subject_id: tokenId });
+  fp.state.revokedTokens = new Set([tokenId]);
+  const { spawnWorker, registry } = makeFakeSpawn();
+  const ex = createPortalRunExecutor({ pool: fp.pool, gatewayUrl: 'http://gw', spawnWorker, timers: immediateTimers(), log: NO_LOG });
+
+  await ex.tick();
+  const run = fp.state.runs.get(runId);
+  assert.equal(run.status, 'finished', '兜底扫在拾取之前把它收敛了（不是先拾后杀）');
+  assert.equal(run.termination.reason, 'aborted');
+  assert.equal(ex.activeCount(), 0, '根本没起 Worker');
+  assert.equal(registry.size, 0, 'spawnWorker 没被调用');
+  assert.equal(fp.state.events.filter((e) => e.run_id === runId && e.type === 'run_end').length, 1);
+
+  await ex.tick();   // 幂等：已终态 ⇒ 扫不到行 ⇒ 零动作
+  assert.equal(fp.state.events.filter((e) => e.run_id === runId && e.type === 'run_end').length, 1, '不双写 run_end');
+  await ex.stop();
 });

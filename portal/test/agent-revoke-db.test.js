@@ -12,10 +12,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-import { cancelPortalRunsForToken, createPortalRunExecutor } from '../src/agent-run.js';
+import { cancelPortalRunsForToken, cancelRunsOfRevokedTokens, createPortalRunExecutor } from '../src/agent-run.js';
 import { createToolRelay } from '../src/agent-tools.js';
 import { generateApiToken, hashApiToken, mintToken, revokeToken } from '../src/api-tokens.js';
+import { createSession } from '../src/auth.js';
+import { createServer } from '../src/http.js';
+import { cookieSettings } from '../src/config.js';
 import { __internals } from '../src/agent-api.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
 
@@ -345,5 +351,193 @@ test('端到端（真 DB + 真 route + fake spawnWorker）：建会话起 run �
     } catch (e) { late = e; }
     assert.equal(late?.code, 'tool_call_expired');
     assert.equal(late?.httpStatus, 409);
+  });
+});
+
+// ── ⑤⑥ HTTP 腿：真 DELETE 路由（评审 cp-2701020150-hps6de #2）──────────────────────
+// 上面两条直调 `revokeToken` + helper，钉的是「逻辑对不对」；这两条钉**接线**：
+// 真的 `createServer` + 真的管理员会话 cookie + 真的 `DELETE /api/admin/users/:login/tokens/:id`。
+// 顺序（fail-closed）用一双眼睛钉：包装池在 helper 的 find **真执行那一刻**回库读一次
+// `api_tokens.revoked_at`——非空 ⇒ 吊销事务先提交了，取消在后（反序则这一格必红）。
+const HTTP_LOG = { warn() {}, info() {}, error() {}, debug() {}, trace() {} };
+
+/** 把真池包一层：认得「取消 helper 的 find」，可观察/可注入失败；其余语句逐字转发。 */
+function watchingPool(pool, { onFind = null, failFind = false } = {}) {
+  const isCancelFind = (sql) => {
+    const s = String(sql).replace(/\s+/g, ' ');
+    return s.includes("cs.subject_type = 'agent_api'") && s.includes('AND cs.subject_id = $1') && s.includes("r.executor = 'portal'");
+  };
+  const self = new Proxy(pool, {
+    get(t, prop, recv) {
+      if (prop === 'query') {
+        return async (sql, params) => {
+          if (isCancelFind(sql)) {
+            if (failFind) throw new Error('cancel scan is down');
+            if (onFind) await onFind(params?.[0]);
+          }
+          return t.query(sql, params);
+        };
+      }
+      const v = Reflect.get(t, prop, t);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+  });
+  return self;
+}
+
+async function startHttp(pool, log = HTTP_LOG) {
+  const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arevk-http-'));
+  fs.writeFileSync(path.join(staticDir, 'index.html'), 'AREVK');
+  const cookie = cookieSettings('dev-http', 604800);
+  const config = {
+    cookie,
+    sessionTtlSeconds: 604800,
+    sessionRenewIntervalSeconds: 3600,
+    pendingTokenTtlSeconds: 120,
+    totp: { issuer: 'FDE Station', digits: 6, period: 30, window: 1 },
+    loginRateLimit: { maxFailures: 5, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 5, windowMs: 15 * 60 * 1000, blockMs: 60 * 1000, perTokenMaxFailures: 5, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    staticDir,
+    mail: { killSwitch: false },
+    loginEmailCode: { ttlSeconds: 600, maxAttempts: 5, resendCooldownSeconds: 60, maxResends: 3 },
+  };
+  const server = createServer({ pool, config, log });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const close = async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(staticDir, { recursive: true, force: true });
+  };
+  return { base, close, cookieName: cookie.name };
+}
+
+async function req(base, { method = 'GET', pathname = '/api/me', body, cookie, authz } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (cookie) headers.cookie = cookie;
+  if (authz) headers.authorization = authz;
+  const res = await fetch(base + pathname, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* 非 JSON */ }
+  return { status: res.status, json, text };
+}
+
+/** 真插一行管理员会话 ⇒ 拿到路由认的会话 cookie（不走登录：KDF/限流与本题无关）。 */
+async function adminCookie(pool, adminId, cookieName) {
+  const s = await createSession(pool, adminId, { ttlSeconds: 3600, expectedAuthEpoch: 0, expectedAuthPolicyEpoch: 0 });
+  return `${cookieName}=${s.token}`;
+}
+
+test('真库 HTTP：DELETE 令牌路由 ⇒ 先提交 revoked_at 再取消、响应带 already_revoked/runs_cancelled、吊销后新请求 401、别的令牌不误伤', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const { userId } = await seedUser(pool, { login: 'arevk-http', binding: true });
+    const { userId: adminId } = await seedUser(pool, { login: 'arevk-http-admin', role: 'admin' });
+    const { tokenId: tokA, plain: plainA } = await mintAgentToken(pool, { userId, name: 'tok-a' });
+    const { tokenId: tokB } = await mintAgentToken(pool, { userId, name: 'tok-b' });
+    const sessA = await addSession(pool, { userId, subjectId: tokA });
+    const runA = await addRun(pool, { sessionId: sessA, status: 'running' });
+    const sessB = await addSession(pool, { userId, subjectId: tokB });
+    const runB = await addRun(pool, { sessionId: sessB, status: 'running' });
+    const relay = createToolRelay({ pool, log: NO_LOG, pollMs: 10 });
+    const { callId } = await relay.beginCall({ sessionId: sessA, runId: runA, actorId: userId, toolName: 'lookup', args: {} });
+
+    // 顺序眼睛：find 真执行那一刻回库读 `revoked_at`（走真池，不走包层，免递归）。
+    const seen = [];
+    const spy = watchingPool(pool, {
+      onFind: async (subjectId) => {
+        const r = await pool.query(`SELECT revoked_at FROM api_tokens WHERE id = $1`, [subjectId]);
+        seen.push({ subjectId, revokedAt: r.rows[0]?.revoked_at ?? null });
+      },
+    });
+    const { base, close, cookieName } = await startHttp(spy);
+    try {
+      const cookie = await adminCookie(pool, adminId, cookieName);
+      const del = await req(base, { method: 'DELETE', pathname: `/api/admin/users/arevk-http/tokens/${tokA}`, cookie });
+      assert.equal(del.status, 200, `吊销路由该 200，实际 ${del.status}：${del.text}`);
+      assert.equal(del.json.status, 'revoked');
+      assert.equal(del.json.already_revoked, false);
+      assert.equal(del.json.runs_cancelled, 1, '响应如实报出取消了几个 run');
+
+      assert.equal(seen.length, 1, '路由真的把取消 helper 调到了（不是只改了 `revoked_at`）');
+      assert.equal(seen[0].subjectId, String(tokA), '作用域是按这把令牌 id（不是用户）');
+      assert.ok(seen[0].revokedAt, 'fail-closed 顺序：取消开跑时 `revoked_at` 已提交（反序 ⇒ 这一格红）');
+
+      const runARow = await readRun(pool, runA);
+      assert.equal(runARow.status, 'finished');
+      assert.equal(runARow.termination.reason, 'aborted');
+      assert.equal((await readCall(pool, callId)).status, 'cancelled', '路由同样收掉在飞的工具调用');
+      assert.equal((await eventsOf(pool, runA, 'run_end')).length, 1);
+      assert.equal((await readRun(pool, runB)).status, 'running', '同一属主的另一把令牌不误伤（作域按令牌）');
+
+      // 吊销后的新请求：走真认证缝，任何入口都进不来（这里是工具结果端点）。
+      const lateHttp = await req(base, {
+        method: 'POST', pathname: `/api/agent/sessions/${sessA}/tool-calls/${callId}/result`,
+        body: { ok: true, content: '晚了' }, authz: `Bearer ${plainA}`,
+      });
+      assert.equal(lateHttp.status, 401, '被吊销的令牌在新请求上立刻失效');
+      assert.equal(lateHttp.json?.error?.code, 'unauthorized', '错误体是 `{error:{code}}` 形状');
+
+      // 幂等：再删一次 ⇒ 200 + already_revoked=true + 零取消（账不翻倍）。
+      const del2 = await req(base, { method: 'DELETE', pathname: `/api/admin/users/arevk-http/tokens/${tokA}`, cookie });
+      assert.equal(del2.status, 200);
+      assert.equal(del2.json.already_revoked, true);
+      assert.equal(del2.json.runs_cancelled, 0);
+      assert.equal((await eventsOf(pool, runA, 'run_end')).length, 1, '幂等重删不补第二条 run_end');
+
+      const revokeAudits = await auditsOf(pool, 'auth.token_revoked');
+      assert.equal(revokeAudits.length, 1);
+      assert.equal(revokeAudits[0].actor_id, adminId, '吊销的 actor 是管理员');
+      const cancelAudits = await auditsOf(pool, 'agent_api.run_cancelled');
+      assert.equal(cancelAudits.length, 1);
+      assert.equal(cancelAudits[0].actor_id, adminId);
+      assert.deepEqual(Object.keys(cancelAudits[0].details).sort(), ['run_id', 'session_id', 'token_id']);
+    } finally {
+      await close();
+    }
+  });
+});
+
+test('真库 HTTP：取消扫描报错 ⇒ DELETE 仍 200（吊销是已提交的安全事实）只留告警；兜底扫下一拍把 run 收掉', { skip: SKIP }, async () => {
+  await withFreshDb(async (pool) => {
+    const { userId } = await seedUser(pool, { login: 'arevk-httpfail', binding: true });
+    const { userId: adminId } = await seedUser(pool, { login: 'arevk-httpfail-admin', role: 'admin' });
+    const { tokenId, plain } = await mintAgentToken(pool, { userId, name: 'tok-fail' });
+    const sessionId = await addSession(pool, { userId, subjectId: tokenId });
+    const runId = await addRun(pool, { sessionId, status: 'running' });
+
+    const warns = [];
+    const log = { warn: (m) => warns.push(String(m)), info() {}, error() {}, debug() {}, trace() {} };
+    // 池包层让取消 helper 的 find 直接抛（模拟 DB 抖/连接池满）；http.js 那一层必须接住。
+    const spy = watchingPool(pool, { failFind: true });
+    const { base, close, cookieName } = await startHttp(spy, log);
+    try {
+      const cookie = await adminCookie(pool, adminId, cookieName);
+      const del = await req(base, { method: 'DELETE', pathname: `/api/admin/users/arevk-httpfail/tokens/${tokenId}`, cookie });
+      assert.equal(del.status, 200, `取消失败不能把已提交的吊销翻成 500，实际 ${del.status}：${del.text}`);
+      assert.equal(del.json.runs_cancelled, 0, '如实报 0：没取消成就不虚报');
+      assert.ok(warns.some((m) => m.includes('取消在途 run 失败') && m.includes(tokenId)), `失败要留痕：${JSON.stringify(warns)}`);
+      assert.ok((await pool.query(`SELECT revoked_at FROM api_tokens WHERE id = $1`, [tokenId])).rows[0].revoked_at, '吊销仍在');
+      assert.equal((await readRun(pool, runId)).status, 'running', '这一刻 run 还活着（这就是旧实现里没人管的坑）');
+
+      // 兜底：执行器每拍调的就是这个入口 ⇒ 最迟下一拍收敛（不需要人再删一次令牌）。
+      const settled = await cancelRunsOfRevokedTokens(pool, { log: NO_LOG });
+      assert.deepEqual(settled.map((s) => s.runId), [runId], '兜底扫把被吊销令牌的在飞 run 接住了');
+      assert.equal((await readRun(pool, runId)).status, 'finished');
+      assert.equal((await readRun(pool, runId)).termination.reason, 'aborted');
+      assert.equal((await eventsOf(pool, runId, 'run_end')).length, 1);
+      assert.equal((await auditsOf(pool, 'agent_api.run_cancelled')).length, 1, '兜底扫的 actor 回落 run 属主，账只一条');
+
+      // 新请求仍被挡（吊销与兜底两件事各自成立，互不遮挡）。
+      const blocked = await req(base, { method: 'GET', pathname: `/api/agent/sessions/${sessionId}`, authz: `Bearer ${plain}` });
+      assert.equal(blocked.status, 401);
+    } finally {
+      await close();
+    }
   });
 });
