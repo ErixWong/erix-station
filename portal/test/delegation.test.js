@@ -305,6 +305,10 @@ test('B6 hasTranscript 用一条 = ANY 存在性聚合，不读账本正文（�
   assert.equal(r.items.find((i) => i.childRunId === CHILD_1).hasTranscript, true);
   assert.equal(r.items.find((i) => i.childRunId === CHILD_2).hasTranscript, false);
   assert.equal(pool.countLedgerFull(), 0, '非 activity 不得读全量账本');
+  // transcript_key 在库里是 text（迁移 0006）⇒ 必须 `::text[]`；`::uuid[]` 会让真 PG 直接 22P02/42883（text = uuid 无操作符）。
+  const existsSql = pool.calls.find((c) => /transcript_key = ANY/.test(c.sql))?.sql ?? '';
+  assert.ok(existsSql.includes('ANY($1::text[])'), `存在性聚合必须把参数投成 text[]（真 PG 口径），实际：${existsSql}`);
+  assert.ok(!existsSql.includes('uuid[]'), '不得把 text 列与 uuid[] 比较');
 });
 
 test('B7 resultTruncated：终态子终稿 > 4000 ⇒ true；取文失败 ⇒ false（不挂列表）', async () => {

@@ -118,7 +118,7 @@ const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 const TRANSCRIPT_EXISTS_SQL = `
   SELECT DISTINCT transcript_key
     FROM transcript_rounds
-   WHERE transcript_key = ANY($1::uuid[])`;
+   WHERE transcript_key = ANY($1::text[])`;
 
 // 一个子会话账本的字节/行数/最近写入时间探针（不拉 record 本体）：`no_transcript` vs `payload_too_large`
 // 的分流、以及 activity 的 `at` 都靠它（`MAX(created_at)` 忽略 NULL 行）。
@@ -127,13 +127,13 @@ const LEDGER_PROBE_SQL = `
          COALESCE(SUM(octet_length(record::text)), 0)::bigint AS bytes,
          MAX(created_at) AS max_at
     FROM transcript_rounds
-   WHERE transcript_key = $1`;
+   WHERE transcript_key = $1::text`;
 
 // 一个子会话的全量账本行（正序），给折叠→投影→切尾。抽屉与 activity 摘要共用。
 const LEDGER_FOR_CHILD_SQL = `
   SELECT round, record, append_seq
     FROM transcript_rounds
-   WHERE transcript_key = $1
+   WHERE transcript_key = $1::text
    ORDER BY round ASC, append_seq ASC`;
 
 function assertShape(value, re, field, label) {
