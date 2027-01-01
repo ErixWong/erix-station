@@ -495,7 +495,8 @@ async function createUser(values) {
       generated = true;
     }
     // 服务账号（§3.5：无口令 / 无 TOTP / 无 login_sessions）：`password_hash` 写 NULL、不绑种子、
-    // 不置 `must_change_password`，三个登录开关写死 false（列默认值都是 true，不显式写就是假开关）。
+    // 不置 `must_change_password`，三个登录开关一律写 false（不显式写就会吃到列默认值 true ⇒
+    // 留下「开关看着开着、登录路径永远按 account_type 拒」的假开关）。
     const passwordHash = isServiceAccount ? null : await auth.hashPassword(password);
     const totpSecret = isServiceAccount ? null : totp.generateSecret(20);
     const displayName = values['display-name'] || login;
@@ -505,11 +506,13 @@ async function createUser(values) {
       `INSERT INTO users (login, email, display_name, role_id, fde_name, auth_source, status, password_hash, totp_secret, must_change_password,
                           account_type, password_login_enabled, totp_login_enabled, mail_otp_enabled)
        VALUES ($1, $2, $3, $4, $5, 'local', 'active', $6, $7, $8, $9, $10, $11, $12)`,
-      // human 腿逐字保持旧行为（must_change_password=true、开关吃列默认值 ⇒ 传 true）。
+      // human 腿逐字保持旧行为：`must_change_password=true`，三个开关写**各自列的 DEFAULT**
+      // （`password_login_enabled`/`totp_login_enabled` = true，迁移 0063/0030；`mail_otp_enabled` = **false**，
+      // 迁移 0028）——显式写默认值与「不写这一列」等价，同时让 service 腿能写 false。
       [login, email, displayName, roleId, fdeName, passwordHash, totpSecret,
         isServiceAccount ? false : true,
         accountType,
-        isServiceAccount ? false : true, isServiceAccount ? false : true, isServiceAccount ? false : true],
+        !isServiceAccount, !isServiceAccount, false],
     );
     // eslint-disable-next-line no-console
     console.log(`created user login=${login} display_name=${displayName} role_id=${roleId} account_type=${accountType}`);
