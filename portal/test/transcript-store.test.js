@@ -140,42 +140,57 @@ test('appendRound：逐列形态与手搓时代等价（NULL run_id / folded=fal
   );
 });
 
-test('appendUserInputTurn：首轮预写 round=0，落库 dedupKey=<key>:input:<messageId>，record 形态即引擎 RoundRecord', async () => {
-  const { client, state } = fakeClient();
+test('appendUserInputTurn（默认 mode:pending / 方案 C）：只落 events 通道 input-pending 行，不写轮记录、round=null', async () => {
+  const { client, state, facts } = fakeClient();
   const result = await appendUserInputTurn(client, { key: KEY, text: '你好，引擎', messageId: 'm1' });
   assert.deepEqual(
-    { key: result.key, dedupKey: result.dedupKey, round: result.round, written: result.written },
-    { key: KEY, dedupKey: `${KEY}:input:m1`, round: 0, written: true },
+    { key: result.key, dedupKey: result.dedupKey, extId: result.extId, pending: result.pending, round: result.round, written: result.written },
+    { key: KEY, dedupKey: 'input-pending:m1', extId: 'm1', pending: true, round: null, written: true },
   );
-  assert.deepEqual(state.rows[0].record, {
-    round: 0,
-    messages: [{ role: 'user', content: [{ type: 'text', text: '你好，引擎' }] }],
-    dedupKey: `${KEY}:input:m1`,
-    roundKey: `${KEY}:input:m1`,
-    ts: state.rows[0].record.ts,
-  });
-  assert.equal(new Date(state.rows[0].record.ts).toISOString(), state.rows[0].record.ts, 'ts 为 ISO-8601 字符串');
+  assert.equal(state.rows.length, 0, 'pending 腿不写 transcript_rounds');
+  assert.equal(state.insertAttempts, 0, 'pending 腿不写轮记录（不 INSERT transcript_rounds）');
+  const evs = facts().events.filter((e) => e.key === KEY);
+  assert.equal(evs.length, 1, '恰好落一条 events 行');
+  assert.equal(evs[0].kind, 'input-pending', 'events 行 kind=input-pending');
+  assert.equal(evs[0].eventKey, 'input-pending:m1', 'eventKey=input-pending:<extId>');
+  assert.equal(evs[0].payload.extId, 'm1');
+  assert.equal(evs[0].payload.message.role, 'user');
+  assert.equal(evs[0].payload.message.content[0].text, '你好，引擎');
 });
 
-test('appendUserInputTurn：同 messageId 顺序重放（崩溃重跑）幂等命中，不产生第二笔 INSERT', async () => {
-  const { client, state } = fakeClient();
-  await appendUserInputTurn(client, { key: KEY, text: '首轮', messageId: 'm1' });
+test('appendUserInputTurn（pending）：同 messageId 重放幂等（eventKey 唯一），不产生第二笔 events INSERT', async () => {
+  const { client, facts } = fakeClient();
+  const first = await appendUserInputTurn(client, { key: KEY, text: '首轮', messageId: 'm1' });
   const second = await appendUserInputTurn(client, { key: KEY, text: '首轮', messageId: 'm1' });
-  assert.equal(second.written, false, '幂等判据：load 已见同 dedupKey → written=false 并回带既有 record');
-  assert.deepEqual(second.record, state.rows[0].record);
-  assert.equal(state.insertAttempts, 1, 'written=false 分支不再发起第二笔 INSERT');
-  assert.equal(state.rows.length, 1);
+  assert.equal(first.written, true);
+  assert.equal(second.written, false, 'eventKey 命中 ⇒ appendEvent 幂等 no-op ⇒ written=false');
+  assert.equal(second.round, null);
+  assert.equal(
+    facts().events.filter((e) => e.key === KEY && e.kind === 'input-pending').length,
+    1, '恰好一条 pending 事件行（重放不新增）',
+  );
 });
 
-test('appendUserInputTurn：round 复用现有最大 round（引擎 resume 续点），空 store 为 0', async () => {
-  const { client, state } = fakeClient([
+test('appendUserInputTurn（pending）：即便账本已有轮也不分配 round（round 恒 null），只追加 pending 事件', async () => {
+  const { client, facts } = fakeClient([
     { transcript_key: KEY, dedup_key: `${KEY}:engine:round:6`, round: 6, record: { round: 6 } },
     { transcript_key: KEY, dedup_key: `${KEY}:input:m1`, round: 2, record: { round: 2 } },
   ]);
   const r1 = await appendUserInputTurn(client, { key: KEY, text: '继续', messageId: 'm2' });
-  assert.equal(r1.round, 6, '复用最大 round，不 +1');
+  assert.equal(r1.round, null, 'pending 腿不分配 round（收件不碰轮计数）');
   assert.equal(r1.written, true);
-  assert.equal(state.rows.at(-1).round, 6);
+  assert.equal(r1.dedupKey, 'input-pending:m2');
+  assert.equal(facts().events.filter((e) => e.eventKey === 'input-pending:m2').length, 1);
+});
+
+test('appendUserInputTurn：mode:"row" 退回旧行为（钉住预-3-b 路径仍可用：首轮 round=0、落轮记录）', async () => {
+  const { client, state, facts } = fakeClient();
+  const result = await appendUserInputTurn(client, { key: KEY, text: '旧行为', messageId: 'mr', mode: 'row' });
+  assert.equal(result.round, 0, 'row 腿分配 round');
+  assert.equal(result.dedupKey, `${KEY}:input:mr`);
+  assert.equal(result.written, true);
+  assert.equal(state.rows.length, 1, 'row 腿写轮记录');
+  assert.equal(facts().events.filter((e) => e.kind === 'input-pending').length, 0, 'row 腿不写 pending 事件');
 });
 
 test('appendUserInputTurn：纯空白 text 抛 TypeError（postMessage 的前置校验保证该路径 HTTP 侧不可达）', async () => {
@@ -216,7 +231,7 @@ test('loadByDedupKey/loadMaxRound 成对存在（缺一如缺二，引擎会整�
 
 test('探针（a）：全新预写走点查快路径，全程不调 store.load（#501 后唯一的整形读是 loadRawRows 探针，与 load 同一条 SELECT）', async () => {
   const { client, order, state } = fakeClient();
-  const result = await appendUserInputTurn(client, { key: KEY, text: '快路径', messageId: 'm1' });
+  const result = await appendUserInputTurn(client, { key: KEY, text: '快路径', messageId: 'm1', mode: 'row' });
   assert.equal(result.written, true);
   assert.equal(result.round, 0, '空 store：loadMaxRound 返回 null → 引擎派生 round 0');
   // #501：引擎快路径**从不调 `store.load` 方法**（#157 的性能承诺不变），但自 0.33 #765 起会调**第三根
@@ -235,9 +250,9 @@ test('探针（a）：全新预写走点查快路径，全程不调 store.load�
 
 test('探针（b）：同 messageId 重放→点查命中 written=false、record 为库内原样，不 INSERT、不再调 loadMaxRound', async () => {
   const { client, order, state } = fakeClient();
-  await appendUserInputTurn(client, { key: KEY, text: '首轮', messageId: 'm1' });
+  await appendUserInputTurn(client, { key: KEY, text: '首轮', messageId: 'm1', mode: 'row' });
   order.length = 0;
-  const second = await appendUserInputTurn(client, { key: KEY, text: '首轮', messageId: 'm1' });
+  const second = await appendUserInputTurn(client, { key: KEY, text: '首轮', messageId: 'm1', mode: 'row' });
   assert.equal(second.written, false);
   assert.deepEqual(second.record, state.rows[0].record, '命中透传库内 record 原样');
   assert.equal(state.insertAttempts, 1, '命中分支不再发第二笔 INSERT');
@@ -300,13 +315,15 @@ test('探针（e）：两探针与 load/appendRound 同经**传入的事务 clie
   await store.appendRound(KEY, { round: 3, dedupKey: 'dk', messages: [] });
   assert.deepEqual(
     sqlTrace(seen),
-    ['loadByDedupKey', 'loadMaxRound', 'load', 'messagesChannelRead', 'foldsChannelRead', 'appendRound'],
-    '四次读写（+#1347 的合并投影腿）全部落在注入 client 上',
+    // issue #261231-09：`store.load()` 现在多一条 events 通道读腿（未物化待办投影的守卫读，与上游同口径）。
+    ['loadByDedupKey', 'loadMaxRound', 'load', 'messagesChannelRead', 'foldsChannelRead', 'eventsChannelRead', 'appendRound'],
+    '四次读写（+#1347 的合并投影腿 + #261231-09 的 events 投影腿）全部落在注入 client 上',
   );
   assert.deepEqual(seen.map((entry) => entry.params), [
     [KEY, 'dk'], [KEY], [KEY],
-    // #1347 切片 A：合并投影的 messages 通道读腿（只带 key）；#1347 切片 C：再加一条折叠通道读腿。
-    [KEY], [KEY],
+    // #1347 切片 A：合并投影的 messages 通道读腿（只带 key）；#1347 切片 C：再加一条折叠通道读腿；
+    // #261231-09：再加一条 events 通道读腿（零待办时只读这一条，不再读 messages）。
+    [KEY], [KEY], [KEY],
     [KEY, 'dk', 3, JSON.stringify({ round: 3, dedupKey: 'dk', messages: [] }), JSON.stringify([])],
   ]);
 });
@@ -546,10 +563,62 @@ test('#346 幂等面没被顺带打破：重发被取消的同一 messageId ⇒ 
     { transcript_key: KEY, dedup_key: `${KEY}:input:m-cancel`, round: 0, record: stored },
   ], { cancelledMessageIds: ['m-cancel'] });
 
-  const again = await appendUserInputTurn(client, { key: KEY, text: '请执行 shell 命令：sleep 60', messageId: 'm-cancel' });
+  const again = await appendUserInputTurn(client, { key: KEY, text: '请执行 shell 命令：sleep 60', messageId: 'm-cancel', mode: 'row' });
 
   assert.equal(again.written, false, '点查仍必须命中（引擎侧过滤不许蔓延到幂等判据）');
   assert.deepEqual(again.record, stored);
   assert.equal(state.insertAttempts, 0, 'HIT 分支不得再插一行（否则同一句话会有两条账）');
   assert.equal(state.rows.length, 1);
+});
+
+// ---------- issue #261231-09（erix-agent 0.44 方案 C）：`load()` 尾部投影未物化待办 ----------
+
+/** 造一条未物化的 input-pending events 行（表行形状，供 selectEventRows 读）。 */
+const pendingEventRow = (extId, text) => ({
+  transcript_key: KEY, event_key: `input-pending:${extId}`, kind: 'input-pending',
+  payload: { extId, message: { role: 'user', content: [{ type: 'text', text }] } }, ts: '2026-01-01T00:00:00.000Z',
+});
+/** 造一条已物化的 messages 通道行（extId 命中 ⇒ pending 不再投影）。 */
+const materializedMessageRow = (extId, round, text) => ({
+  transcript_key: KEY, round, seq: 0, role: 'user', origin: 'host',
+  message: { role: 'user', content: [{ type: 'text', text }] }, ext_id: extId, ts: '2026-01-01T00:00:00.000Z',
+});
+
+test('load()（pending）：未物化待办投影在**尾部**伪行（pending:true / extId / roundKey:pending:<extId>）', async () => {
+  const { client } = fakeClient([], { channels: createChannelTables({ events: [pendingEventRow('m9', '还有一句')] }) });
+  const records = await createSessionTranscriptStore(client).load(KEY);
+  assert.equal(records.length, 1, '零轮 + 一条未物化待办 ⇒ 尾部一条伪行');
+  const tail = records[0];
+  assert.equal(tail.pending, true, '伪行带 pending:true');
+  assert.equal(tail.extId, 'm9');
+  assert.equal(tail.roundKey, 'pending:m9');
+  assert.equal(tail.round, 1, '上游 maxRound 缺省 0 ⇒ 空账本伪行 round=1');
+  assert.equal(tail.messages[0].content[0].text, '还有一句');
+});
+
+test('load()（pending）：extId 已物化（messages 通道有同 extId 行）⇒ **不再投影**', async () => {
+  const { client } = fakeClient([], {
+    channels: createChannelTables({
+      events: [pendingEventRow('m9', '已物化')],
+      messages: [materializedMessageRow('m9', 0, '已物化')],
+    }),
+  });
+  const records = await createSessionTranscriptStore(client).load(KEY);
+  // 已物化⇒不投影伪行；但 messages 通道自身会被合并（不是伪行）。伪行特征：pending:true。
+  assert.equal(records.filter((r) => r.pending === true).length, 0, '已物化⇒无 pending 伪行');
+});
+
+test('loadRawRows()（pending）：保持原始行，**不投影** pending（契约 C3）', async () => {
+  const { client } = fakeClient([], { channels: createChannelTables({ events: [pendingEventRow('m9', '待办')] }) });
+  const raw = await createSessionTranscriptStore(client).loadRawRows(KEY);
+  assert.equal(raw.filter((r) => r.pending === true).length, 0, 'loadRawRows 不投 pending');
+});
+
+test('load()（pending）：events 里无 input-pending ⇒ **逐字返回** records（零待办零回归）', async () => {
+  const rows = [{ transcript_key: KEY, dedup_key: `${KEY}:engine:round:0`, round: 0, record: { round: 0, dedupKey: `${KEY}:engine:round:0` } }];
+  const a = fakeClient(rows);
+  const b = fakeClient(rows, { channels: createChannelTables({ events: [] }) });
+  const ra = await createSessionTranscriptStore(a.client).load(KEY);
+  const rb = await createSessionTranscriptStore(b.client).load(KEY);
+  assert.deepEqual(rb, ra, '无待办 events 与不注入 events 结果逐字一致');
 });
