@@ -29,8 +29,11 @@ const session = (token = TOKEN_ID) => ({ user: { id: USER_ID }, token: { id: tok
 const q = (params = {}) => new URLSearchParams(params);
 
 /** 内存 fake pool：扮 agent-api + idempotency + postMessage/listSessions 用到的核心 SQL。 */
+import { createChannelHandler } from './fake-transcript-channels.js';
+
 class FakeAgentPool {
   constructor(seed = {}) {
+    this._channel = createChannelHandler();   // #261231-09：真通道腿（预写走 pending ⇒ 写 events 行）
     this.sessions = seed.sessions ?? [];           // chat_sessions 行（含 subject_type/subject_id/origin/last_seq/title）
     this.runs = seed.runs ?? [];                   // runs 行（含 status/termination/executor/tool_snapshot/queued_at）
     this.messages = seed.messages ?? [];
@@ -257,6 +260,9 @@ class FakeAgentPool {
       return { rows: [] };
     }
     if (sql.includes('COUNT')) return { rows: [{ total: 0 }] };
+    // #261231-09（方案 C）：messages / events 两条通道走真仿真（与产品同一把尺）。
+    const channelBranch = this._channel.handle(sqlRaw, params);
+    if (channelBranch) return channelBranch;
     throw new Error(`FakeAgentPool: 未识别的 SQL: ${sql.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
   }
 

@@ -12,7 +12,7 @@ import { createSubagentSession, heartbeat, InternalError } from '../src/internal
 import { getSession } from '../src/sessions.js';
 import { seedClaimable } from './fake-internal-pool.js';
 // #1347 切片 A：本文件不碰 messages/events 通道 ⇒ 那两条 SQL 回落成空表（判据在 transcript-store.test.js）。
-import { emptyChannelBranch } from './fake-transcript-channels.js';
+import { emptyChannelBranch, createChannelHandler } from './fake-transcript-channels.js';
 
 const USER = '11111111-1111-4111-8111-111111111111';
 const OTHER_USER = '22222222-2222-4222-8222-222222222222';
@@ -29,6 +29,7 @@ class Pool {
     platformPromptRow, platformPromptThrows, fdeGitHost, parentRunStatus, inputTextReadFails,
     compensationThrows, compensationNoRow, compensateWhileCancelling, connectThrowsAt } = {}) {
     this.parentSessionMissing = parentSessionMissing;
+    this._channel = createChannelHandler();   // #261231-09：真通道腿（pending 写 events 行）
     this.sessions = sessions;   // chat_sessions 行
     this.runs = runs;           // runs 行
     this.leases = leases;       // run_queue 行（父租约）
@@ -434,8 +435,9 @@ class Pool {
     if (/\bFROM users u\b[\s\S]*\bfde_git_accounts\b/i.test(q)) {
       return { rows: this.fdeGitHost ? [{ base_url: this.fdeGitHost }] : [] };
     }
-    // #1347 切片 A：账本读现在多一条 messages 腿（本文件不碰通道 ⇒ 空表）。
-    const channelBranch = emptyChannelBranch(q);
+    // #1347 切片 A / #261231-09：messages / events 两条通道走真仿真（预写走 pending ⇒ 写 events 行，
+    // emptyChannelBranch 会把一次正常写入误读成 vanishing 冲突）。
+    const channelBranch = this._channel.handle(sql, params);
     if (channelBranch) return channelBranch;
     throw new Error(`假池未登记的语句：${sql.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
   }

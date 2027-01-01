@@ -104,10 +104,57 @@ export async function fetchInputTextByMessageId(executor, { sessionId, messageId
     [sessionId, `${sessionId}:input:${messageId}`],
   );
   const row = res.rows?.[0];
-  if (!row) return null;
-  const { record } = recordForProjection(row);
-  const texts = userTurnTexts(projectTranscriptForDisplay([record]));
-  return texts.at(-1) ?? null;
+  if (row) {
+    const { record } = recordForProjection(row);
+    const texts = userTurnTexts(projectTranscriptForDisplay([record]));
+    const text = texts.at(-1) ?? null;
+    if (text) return text;
+  }
+  // issue #261231-09（方案 C）：`:input:` 轮行缺席（pending 未物化 / 已物化成 messages 通道行）
+  // ⇒ 从 messages 通道（已物化）/ events 通道（pending）取同一 messageId 的正文。
+  return fetchInputTextFromChannels(executor, sessionId, messageId);
+}
+
+/**
+ * issue #261231-09（erix-agent 0.44 方案 C）：从**未物化的 pending 事件**或**已物化的 messages 通道行**
+ * 取用户输入正文（点查，与 `extId = String(messageId)` 对齐）。
+ *
+ * 为什么需要：切 `mode: "pending"` 后用户输入**不再写** `transcript_rounds` 的 `:input:<messageId>` 轮行；
+ * 引擎物化时写的是 `transcript_messages` 通道行（`ext_id = messageId`），未物化时只在
+ * `transcript_events` 躺一条 `input-pending`（`event_key = input-pending:<messageId>`）。两条都不在
+ * `transcript_rounds` ⇒ 旧的 `:input:` 点查永不会命中。本函数是 run claim ticket 的 `task` 与自动标题的
+ * 取文路径⇒必须能从这两条通道取到正文（否则 task/标题变空）。
+ * @returns {Promise<string|null>} 取到正文或 null（调用方再走 legacy `messages.content` 回退）。
+ */
+async function fetchInputTextFromChannels(executor, sessionId, messageId) {
+  const textOfMessage = (message) => {
+    if (message === null || typeof message !== 'object') return null;
+    const texts = userTurnTexts(projectTranscriptForDisplay([{ round: 0, messages: [message] }]));
+    return texts.at(-1) ?? null;
+  };
+  // ① 已物化：messages 通道行按 `ext_id`（引擎写下的权威行）。
+  try {
+    const mres = await executor.query(
+      `SELECT round, seq, role, origin, message, ext_id, ts, append_seq, extra
+         FROM transcript_messages
+        WHERE transcript_key = $1 AND ext_id = $2`,
+      [sessionId, messageId],
+    );
+    const text = textOfMessage(mres.rows?.[0]?.message);
+    if (text) return text;
+  } catch { /* 通道读不动⇒退回下一条 */ }
+  // ② 未物化：events 通道 `input-pending` 按 `event_key = input-pending:<messageId>`。
+  try {
+    const eres = await executor.query(
+      `SELECT event_key, kind, round, payload, invocation_id, ts, append_seq, extra
+         FROM transcript_events
+        WHERE transcript_key = $1 AND event_key = $2`,
+      [sessionId, `input-pending:${messageId}`],
+    );
+    const text = textOfMessage(eres.rows?.[0]?.payload?.message);
+    if (text) return text;
+  } catch { /* 通道读不动⇒退回 null，调用方走 legacy 回退 */ }
+  return null;
 }
 
 /**

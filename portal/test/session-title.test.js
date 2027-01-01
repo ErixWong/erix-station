@@ -12,7 +12,7 @@
 // 隔离约定（docs/testing.md §2.1）：内存 fake pool，不碰真实 DB / 网络。
 import test from 'node:test';
 // #1347 切片 A：不碰通道 ⇒ 账本读多出的那一句 `transcript_messages` 回落成空表。
-import { emptyChannelBranch } from './fake-transcript-channels.js';
+import { emptyChannelBranch, createChannelHandler } from './fake-transcript-channels.js';
 import assert from 'node:assert/strict';
 
 import { createUserActivityWorld } from './fake-user-activity.js';
@@ -251,6 +251,10 @@ function postMessageClient({
   // issue #497：发送路的用户活动位（共用仿真件，按 SQL 真改行；`activity.writes` 是「写了几次」的判据面）
   const activity = createUserActivityWorld({ users: [{ id: 'u1', last_activity_at: null }] });
   const order = [];
+  // issue #261231-09（方案 C）：预写走 pending ⇒ 写 `transcript_events` 一条 input-pending 行，
+  // 需真通道腿（insert/select/去重），不能再用 `emptyChannelBranch`（会把写入误读成 vanishing 冲突）。
+  const channel = createChannelHandler();
+  state.channelTables = channel.tables;
   const client = {
     async query(sql, params = []) {
       order.push({ sql, params });
@@ -321,8 +325,8 @@ function postMessageClient({
       if (activityHit) return activityHit;
       // issue #1303 T10 评审 P1-3：用户发消息时清「父已被停住」的阻塞标记（同事务，不断言它）
       if (s.includes('notify_blocked_at')) return { rows: [], rowCount: 0 };
-      // #1347 切片 A：账本读现在多一条 messages 腿（本文件不碰通道 ⇒ 空表）。
-      const channelBranch = emptyChannelBranch(sql);
+      // #1347 切片 A / #261231-09：messages / events 两条通道走真仿真（与产品同一把尺）。
+      const channelBranch = channel.handle(sql, params);
       if (channelBranch) return channelBranch;
       throw new Error(`unexpected SQL: ${sql}`);
     },
@@ -375,125 +379,71 @@ test('issue #114：首条消息 >30 字 → 标题 = 前 30 字 + `…`（零 LL
   assert.deepEqual(titles, [stmt.params[1]], 'COMMIT 后回调一次新标题（供 SSE 推送）');
 });
 
-test('P3 PR②a（0.15.0 appendUserTurn）：POST 在同一事务内先写 transcript 再入队，round/record 与 runner 预写形态一致', async () => {
+test('P3 PR②a（方案 C / pending）：POST 在同一事务内先写 pending 事件再入队，不写 transcript_rounds', async () => {
   const content = '来自 POST 入参的用户文本';
   const { pool, order, state } = postMessageClient({ existingRounds: [2, 7, 4] });
   const posted = await postMessage(pool, {
-    userId: 'u1',
-    sessionId: PM_SESSION_ID,
-    content,
+    userId: 'u1', sessionId: PM_SESSION_ID, content,
     attachments: [{ kind: 'file', path: '/repo/readme.md', name: 'readme.md' }],
   });
   const normalize = (sql) => sql.replace(/\s+/g, ' ').trim();
   const messageInsert = order.findIndex(({ sql }) => normalize(sql).startsWith('INSERT INTO messages'));
-  // 0.17.0 快路径（#193）：store 在事务内的读点 = dedupKey 点查 + MAX(round) 两点查，引擎从不调 `store.load`。
-  const storeProbe = order.findIndex(({ sql }) => normalize(sql).startsWith('SELECT record FROM transcript_rounds'));
-  const storeLoad = order.findIndex(({ sql }) => normalize(sql).startsWith('SELECT round, dedup_key, record'));
+  const eventsInsert = order.findIndex(({ sql }) => normalize(sql).startsWith('INSERT INTO transcript_events'));
   const transcriptInsert = order.findIndex(({ sql }) => normalize(sql).startsWith('INSERT INTO transcript_rounds'));
   const runQueueInsert = order.findIndex(({ sql }) => normalize(sql).startsWith('INSERT INTO run_queue'));
   const begin = order.findIndex(({ sql }) => sql === 'BEGIN');
   const commit = order.findIndex(({ sql }) => sql === 'COMMIT');
-
-  assert.ok(begin < messageInsert && messageInsert < storeProbe && storeProbe < transcriptInsert);
-  assert.ok(transcriptInsert < runQueueInsert && runQueueInsert < commit, 'transcript INSERT 位于入队之前且同属提交事务');
-  assert.ok(begin < transcriptInsert && transcriptInsert < commit);
-  // 预写与读取都只用传入的事务 client（同一连接：order 是单 client 的流水）。
-  // #501：自 0.33 #765 起，全新预写（MISS）在落 `:input:` 行前会调**第三根探针 `loadRawRows`** 结清悬空
-  // `tool_use`；它与 `load()` **共用同一条 SELECT** ⇒ 事务内出现**恰好一条**全量形状 SELECT（就是探针，
-  // 引擎仍从不调 `store.load` 方法）；点查命中（HIT）路径不触发探针。
-  const fullLoadCount = order.filter(({ sql }) => normalize(sql).startsWith('SELECT round, dedup_key, record')).length;
-  assert.equal(fullLoadCount, 1, '#501：MISS 快路径只发一条全量形状 SELECT = loadRawRows 探针（非引擎退回 store.load）');
-  assert.ok(storeLoad > storeProbe && storeLoad < transcriptInsert,
-    '#501：探针在两点查之后、写 :input: 行之前，且同属提交事务');
-  assert.equal(order.filter(({ sql }) => normalize(sql).startsWith('SELECT record FROM transcript_rounds')).length, 1,
-    'appendUserTurn 只点查一次，且与业务写入同一事务连接');
-  assert.equal(order.filter(({ sql }) => normalize(sql).startsWith('SELECT MAX(round)')).length, 1,
-    '未命中后取一次 MAX(round)');
-  assert.equal(state.transcriptRows.length, 4);
+  assert.ok(begin < messageInsert, '锚点行在事务内');
+  assert.ok(messageInsert < eventsInsert && eventsInsert < runQueueInsert && runQueueInsert < commit,
+    'pending 事件位于入队之前且同属提交事务');
+  assert.equal(transcriptInsert, -1, '方案 C：pending 收件不写 transcript_rounds');
   assert.equal(posted.run.status, 'queued');
-
-  const insert = order[transcriptInsert];
-  const sql = normalize(insert.sql);
-  assert.match(sql, /VALUES \(NULL, \$1, \$2, \$3, \$4, false, \$5, NULL\)/);
-  assert.match(sql, /ON CONFLICT \(transcript_key, dedup_key\) WHERE transcript_key IS NOT NULL DO NOTHING/);
-  assert.deepEqual(order[storeProbe].params, [PM_SESSION_ID, `${PM_SESSION_ID}:input:m1`],
-    '点查只取本 session key + 该 messageId 的 dedupKey');
-  assert.deepEqual(insert.params.slice(0, 3), [PM_SESSION_ID, `${PM_SESSION_ID}:input:m1`, 7]);
+  const ev = state.channelTables.events.find((e) => e.transcript_key === PM_SESSION_ID);
+  assert.ok(ev, '落了一条 transcript_events 行');
+  assert.equal(ev.kind, 'input-pending');
+  assert.equal(ev.event_key, 'input-pending:m1');
+  assert.equal(ev.payload.extId, 'm1');
+  assert.equal(ev.payload.message.role, 'user');
+  assert.deepEqual(ev.payload.message.content, [{ type: 'text', text: content }]);
   const userMessageInsert = order[messageInsert];
-  // P3 PR②b B2（写入点①）：用户行的 `content` 恒为空串字面量（正文不再写进 messages），
-  // 入参只剩 锚点元数据（session_id/seq/attachments）。
   assert.match(normalize(userMessageInsert.sql), /VALUES \(\$1, \$2, 'user', '', \$3\)/);
   assert.equal(userMessageInsert.params.length, 3, '用户输入文本不再作为 messages INSERT 的参数');
-  assert.equal(userMessageInsert.params[2], JSON.stringify([{ kind: 'file', path: '/repo/readme.md', name: 'readme.md' }]));
   assert.ok(!JSON.stringify(userMessageInsert.params).includes(content), '用户正文不得出现在锚点行参数里');
   assert.equal(posted.message.content, content, '202 响应体回显请求正文（前端气泡渲染依赖）');
-  const expectedMessages = [{ role: 'user', content: [{ type: 'text', text: content }] }];
-  const record = JSON.parse(insert.params[3]);
-  assert.deepEqual(record, {
-    round: 7,
-    roundKey: `${PM_SESSION_ID}:input:m1`,
-    dedupKey: `${PM_SESSION_ID}:input:m1`,
-    messages: expectedMessages,
-    ts: record.ts,
-  });
-  assert.equal(typeof record.ts, 'string');
-  assert.equal(new Date(record.ts).toISOString(), record.ts);
-  assert.deepEqual(JSON.parse(insert.params[4]), expectedMessages);
-  assert.equal(state.transcriptRows.at(-1).round, 7, 'round 由引擎 appendUserTurn 从 loadMaxRound 结果复用现有 max(round)');
 });
 
-test('P3 PR②a：重放相同 transcript INSERT 时，部分唯一冲突使 transcript 只保留一行', async () => {
-  const { pool, order, state } = postMessageClient();
-  await postMessage(pool, {
-    userId: 'u1',
-    sessionId: PM_SESSION_ID,
-    content: '重放文本',
-    attachments: [],
-  });
-  const transcriptWrite = order.find(({ sql }) => sql.includes('INSERT INTO transcript_rounds'));
-  const client = await pool.connect();
-  await client.query(transcriptWrite.sql, transcriptWrite.params);
-  client.release();
-
-  assert.equal(state.transcriptInsertAttempts, 2);
-  assert.equal(state.transcriptRows.length, 1);
-  assert.ok(order.filter(({ sql }) => sql.includes('INSERT INTO transcript_rounds'))
-    .every(({ sql }) => /ON CONFLICT \(transcript_key, dedup_key\) WHERE transcript_key IS NOT NULL DO NOTHING/.test(sql)));
+test('P3 PR②a（方案 C）：同 messageId 重放 ⇒ pending 事件幂等，只保留一条 input-pending 行', async () => {
+  const { pool, state } = postMessageClient();
+  await postMessage(pool, { userId: 'u1', sessionId: PM_SESSION_ID, content: '重放文本', attachments: [] });
+  await postMessage(pool, { userId: 'u1', sessionId: PM_SESSION_ID, content: '重放文本', attachments: [] });
+  const evs = state.channelTables.events.filter((e) => e.transcript_key === PM_SESSION_ID && e.kind === 'input-pending');
+  assert.equal(evs.length, 1, '同 extId ⇒ appendEvent 幂等（eventKey 唯一），重放不新增');
 });
 
-test('0.17.0 appendUserTurn：点查命中同 dedupKey 时引擎直接判幂等，不再发第二笔 INSERT、也不再取 MAX(round)', async () => {
-  // 崩溃重跑/顺序重放语义：同 messageId 的预写在 store 已有同 dedupKey 记录时 written=false，
-  // 引擎不发 appendRound（DB 的 ON CONFLICT 只作并发防线，不再是幂等主判据）。
+test('方案 C：同 messageId 重放走 appendEvent 幂等（不抛 dedup 冲突），不取 MAX(round)、不写轮记录', async () => {
   const { pool, order, state } = postMessageClient();
-  await postMessage(pool, {
-    userId: 'u1', sessionId: PM_SESSION_ID, content: '首轮文本', attachments: [],
-  });
-  // 同一 fake client 再发一次：messages INSERT 仍返回同一 messageId（m1）→ dedupKey 相同。
-  await postMessage(pool, {
-    userId: 'u1', sessionId: PM_SESSION_ID, content: '首轮文本', attachments: [],
-  });
-
-  assert.equal(state.transcriptInsertAttempts, 1, '第二次 postMessage 因 appendUserTurn 幂等判据命中，不发起 INSERT');
-  assert.equal(state.transcriptRows.length, 1);
+  await postMessage(pool, { userId: 'u1', sessionId: PM_SESSION_ID, content: '首轮文本', attachments: [] });
+  await postMessage(pool, { userId: 'u1', sessionId: PM_SESSION_ID, content: '首轮文本', attachments: [] });
+  assert.equal(state.channelTables.events.filter((e) => e.kind === 'input-pending').length, 1, '重放无冲突、只一条');
   const n = (prefix) => order.filter(({ sql }) => sql.replace(/\s+/g, ' ').trim().startsWith(prefix)).length;
-  assert.equal(n('SELECT record FROM transcript_rounds'), 2, '两次调用各点查一次（幂等判据读自同一事务连接）');
-  assert.equal(n('SELECT MAX(round)'), 1, '第二次点查即命中→不再取 MAX(round)');
-  // #501：首次 MISS 会调一次 loadRawRows 探针（与 load 同一条 SELECT）；第二次点查命中→不再取 MAX(round)、也不再探针。
-  assert.equal(n('SELECT round, dedup_key, record'), 1, '#501：仅首次 MISS 发一条 loadRawRows 探针（HIT 不探针）');
+  assert.equal(n('SELECT MAX(round)'), 0, '方案 C：pending 收件不取 MAX(round)');
+  assert.equal(n('INSERT INTO transcript_rounds'), 0, '方案 C：pending 不写轮记录');
 });
 
-test('0.15.0 appendUserTurn：空 transcript 首轮预写 round=0，有历史轮时复用现有最大 round（不 +1）', async () => {
-  const roundFor = async (existingRounds) => {
-    const { pool, order } = postMessageClient({ existingRounds });
-    await postMessage(pool, {
-      userId: 'u1', sessionId: PM_SESSION_ID, content: '新输入', attachments: [],
-    });
-    const insert = order.find(({ sql }) => sql.replace(/\s+/g, ' ').trim().startsWith('INSERT INTO transcript_rounds'));
-    return insert.params[2];
+test('方案 C：pending 收件不分配 round（无 transcript INSERT），不受现有轮数影响', async () => {
+  const runFor = async (existingRounds) => {
+    const { pool, order, state } = postMessageClient({ existingRounds });
+    await postMessage(pool, { userId: 'u1', sessionId: PM_SESSION_ID, content: '新输入', attachments: [] });
+    return {
+      hasTranscript: order.some(({ sql }) => sql.replace(/\s+/g, ' ').trim().startsWith('INSERT INTO transcript_rounds')),
+      ev: state.channelTables.events.find((e) => e.kind === 'input-pending'),
+    };
   };
-  assert.equal(await roundFor([]), 0, '空 transcript：种子路径 round=0');
-  assert.equal(await roundFor([0]), 0, '只有 round 0：复用它（引擎 resume 从最大 round 续起，预写不得 +1）');
-  assert.equal(await roundFor([3, 1, 2]), 3, '多轮取最大');
+  for (const rounds of [[], [0], [3, 1, 2]]) {
+    const r = await runFor(rounds);
+    assert.equal(r.hasTranscript, false, '现有轮 ⇒ 仍不写 transcript_rounds');
+    assert.ok(r.ev && r.ev.event_key === 'input-pending:m1', '落一条 pending 事件');
+  }
 });
 
 test('issue #114：首条消息 ≤30 字 → 标题 = 原文（不加 `…`）', async () => {

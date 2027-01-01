@@ -281,6 +281,22 @@ export function emptyChannelBranch(sql) {
 }
 
 /**
+ * issue #261231-09（方案 C）：为「会写 pending 事件」的测试 harness 提供**真通道腿**（代替
+ * `emptyChannelBranch`）：`emptyChannelBranch` 对 `INSERT INTO transcript_events` 也回 `{rows:[],rowCount:0}`，
+ * 会让 `appendEvent` 把一次正常写入误读成「插前没看见、插时撞键」的 vanishing 冲突。
+ * 本工厂开一份真 `createChannelTables()` 并把通道 SQL 交给 `handleTranscriptChannelSql`（与产品同一把尺）。
+ * @returns {{ tables: any, handle: (sql:string, params?:any[])=>({rows,rowCount}|null) }}
+ *   `handle` 命中通道 SQL ⇒ 回结果（与 `emptyChannelBranch` 可直接替换），否则 null。
+ */
+export function createChannelHandler(seed = {}) {
+  const tables = createChannelTables({ messages: seed.messages ?? [], events: seed.events ?? [] });
+  return {
+    tables,
+    handle: (sql, params = []) => handleTranscriptChannelSql(tables, sql, params, { readRoundRows: () => [] }),
+  };
+}
+
+/**
  * 把桩里的 messages 通道行**投影成旧 `kind:"message"` 账本行**（口径与产品同一个件：
  * `transcript-channels.js#mergeChannelRows`）。引擎 0.44「换道」（#1270/#1274 §12.2）后，
  * 正文行走 `store.appendMessage` 而不是 `appendRound`，所以「只记账」的 store 桩必须把

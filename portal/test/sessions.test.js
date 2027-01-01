@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { createChannelHandler } from './fake-transcript-channels.js';
 
 import { validateRunCwd, validateSessionCwd, postMessage, SessionError } from '../src/sessions.js';
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
@@ -213,6 +214,10 @@ test('#890 调用点：postMessage 传绝对 projects/<name> ⇒ 落库 cwd 是�
     if (/SELECT round, dedup_key, record\s+FROM transcript_rounds/.test(sql)) return { rows: [] };
     if (/INSERT INTO transcript_rounds/.test(sql)) return { rows: [{ id: 1 }] };
     if (/INSERT INTO runs /.test(sql)) return { rows: [{ id: crypto.randomUUID(), status: 'queued', trigger_kind: params[2] }] };
+    // #261231-09（方案 C）：pending 预写走 events 通道 ⇒ 用真通道腿（否则 appendEvent 把正常写入误读成 vanishing 冲突）。
+    if (!dispatch._chan) dispatch._chan = createChannelHandler();
+    const chan = dispatch._chan.handle(sql, params);
+    if (chan) return chan;
     return { rows: [] };
   };
   const client = { async query(sql, params = []) { queries.push({ sql, params }); return dispatch(sql, params); }, release() {} };
