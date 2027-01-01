@@ -90,8 +90,13 @@ function makeWatchdogPool(tables = {}, initialEvents = []) {
     if (/^(UPDATE|DELETE)/i.test(flat)) writes.push(flat);
     if (flat.includes('INSERT INTO audit_log')) writes.push(flat);
     if (flat.includes('FROM run_queue q JOIN runs r')) {
-      // detectJobTimeouts 拆两支后按谓词路由（同一条假表不会重复喂给两支）。
-      return { rows: flat.includes("r.error ->> 'code' = 'max_attempts_exceeded'") ? (tables.jobTimeoutsExhausted ?? []) : (tables.jobTimeoutsLease ?? []) };
+      // detectJobTimeouts 拆两支后按真 SQL 谓词路由（同一条假表不会重复喂给两支）；同时镜像 LIMIT
+      // （最后一个参数）——终态支的 LIMIT 是 scanLimit+1（截断探针，PR #1394 建议①），钉截断面要靠这里。
+      const isExhausted = flat.includes("r.error ->> 'code' = 'max_attempts_exceeded'");
+      const limit = Number(params.at(-1));
+      const tOf = (v) => (v == null ? 0 : new Date(v).getTime());
+      const src = isExhausted ? [...(tables.jobTimeoutsExhausted ?? [])].sort((a, b) => tOf(a.ended_at) - tOf(b.ended_at)) : (tables.jobTimeoutsLease ?? []);
+      return { rows: Number.isFinite(limit) && limit > 0 ? src.slice(0, limit) : src };
     }
     // ⚠ 顺序敏感：findPlatformManager 的 EXISTS 子查询里也有 `FROM containers`，users/roles 必须先判。
     if (flat.includes('FROM users u JOIN roles r')) return { rows: tables.managerRow ? [tables.managerRow] : [] };
@@ -106,9 +111,15 @@ function makeWatchdogPool(tables = {}, initialEvents = []) {
     if (flat.includes('FROM application_releases r JOIN run_queue q')) return { rows: tables.noSubmission ?? [] };
     if (flat.includes("FROM application_releases WHERE status = 'precheck_failed'")) return { rows: tables.precheckFailed ?? [] };
     if (flat.includes('FROM audit_log')) {
-      // 镜像真 SQL 形状：ORDER BY ts ASC + LIMIT（评审④：旧 DESC 会静默漏窗内更老的行）。
-      const limit = Number(params[2]);
-      const rows = [...(tables.sweepWarnings ?? [])].sort((a, b) => new Date(a.ts) - new Date(b.ts));
+      // 镜像真 SQL 的 WHERE/ORDER/LIMIT：action = $1 AND ts >= $2 ORDER BY ts ASC LIMIT $3
+      //（评审④ + PR #1394 建议⑤：假腿此前无视前两参 ⇒ 「传错 action / 传错窗口」测不红）。
+      // 夹具不带 action 列 ⇒ 缺省视为本探测器的 action（这批夹具本就只喂 sweep）。
+      const [action, tsFrom, limitRaw] = params;
+      const limit = Number(limitRaw);
+      const rows = (tables.sweepWarnings ?? [])
+        .filter((r) => (r.action ?? ACTIONS.INTERNAL_PORT_SWEEP_WARNED) === action)
+        .filter((r) => tsFrom == null || new Date(r.ts).getTime() >= new Date(tsFrom).getTime())
+        .sort((a, b) => new Date(a.ts) - new Date(b.ts));
       return { rows: Number.isFinite(limit) && limit > 0 ? rows.slice(0, limit) : rows };
     }
     if (flat.includes('FROM platform_events')) return { rows: escalationScan(params) };
@@ -597,12 +608,44 @@ test('job_timeout 不饿死（评审 nit）：租约支排序不再共用 ended_
   assert.equal(calls.length, 2);
   for (const c of calls) {
     assert.ok(!c.sql.includes('NULLS LAST'), '共用 LIMIT 的 NULLS LAST 排序会饿死 ended_at 恒 NULL 的租约行');
-    assert.equal(c.params.at(-1), 13, '两支各自吃满 scanLimit');
   }
   const leaseCall = calls.find((c) => c.sql.includes("q.status = 'claimed'"));
   const exhCall = calls.find((c) => c.sql.includes("q.status = 'done'"));
+  // 参数面整支钉死（PR #1394 建议④：只断言 at(-1) 会漏「混进多余参数」或「终态支探针被拆」）：
+  // 租约支无回看窗 ⇒ 参数恰好只有 [scanLimit]；终态支是 [cutoff, scanLimit+1]（+1 = 截断探针）。
+  assert.deepEqual(leaseCall.params, [13]);
+  assert.equal(new Date(exhCall.params[0]).getTime(), T0.getTime() - WATCHDOG_LOOKBACK_MS, '终态支首参是回看窗起点');
+  assert.equal(exhCall.params.at(-1), 14, '终态支 LIMIT = scanLimit+1（截断探针行）');
+  assert.equal(exhCall.params.length, 2);
   assert.ok(/ORDER BY q\.lease_until ASC/.test(leaseCall.sql), '租约支从最早过期的吃起（不被 LIMIT 挤尾）');
   assert.ok(/ORDER BY r\.ended_at ASC/.test(exhCall.sql), '终态支从窗内最老吃起，不被 LIMIT 静默挤掉');
+});
+
+test('job_timeout 终态支截断探针（PR #1394 建议①，同 sweep 口径）：LIMIT+1 命中 ⇒ log.warn + 只转最老的 scanLimit 条；租约支不带探针', async () => {
+  const rows = (n) => Array.from({ length: n }, (_, i) => ({
+    run_id: `run-x${i}`, attempts: 3, max_attempts: 3, lease_until: null,
+    queue_status: 'done', session_id: null, run_status: 'failed',
+    error: { code: 'max_attempts_exceeded' }, ended_at: new Date(T0.getTime() - (n - i) * 60_000), // 越大越新
+  }));
+  const pool = makeWatchdogPool({ jobTimeoutsExhausted: rows(4) });
+  const log = makeLog();
+  const events = await detectJobTimeouts({ pool, now: () => T0, log, scanLimit: 2 });
+  assert.equal(events.length, 2);
+  assert.deepEqual(events.map((e) => e.event_key), ['job_timeout:run-x0:exhausted', 'job_timeout:run-x1:exhausted'], '先转最老的（ASC）');
+  assert.equal(byKey(pool, 'job_timeout:run-x2:exhausted'), undefined, '探针行（第 3 条）只报截断，不进台账');
+  assert.ok(log.lines.warn.some((m) => m.includes('job_timeout') && m.includes('超扫描上限')), '截断必须可观测，不静默');
+  // 未超限（LIMIT+1 未命中）不报。
+  const okPool = makeWatchdogPool({ jobTimeoutsExhausted: rows(2) });
+  const okLog = makeLog();
+  await detectJobTimeouts({ pool: okPool, now: () => T0, log: okLog, scanLimit: 2 });
+  assert.equal(okLog.lines.warn.filter((m) => m.includes('超扫描上限')).length, 0, '未超限不得误报截断');
+  // 租约支是当下事实、无回看窗 ⇒ 截断只延迟不丢事实，不带 +1 探针（参数面钉住这个不对称）。
+  const leasePool = makeWatchdogPool({ jobTimeoutsLease: [{
+    run_id: 'run-l', attempts: 1, max_attempts: 3, lease_until: new Date(T0.getTime() - 60_000),
+    queue_status: 'claimed', session_id: null, run_status: 'running', error: null,
+  }] });
+  await detectJobTimeouts({ pool: leasePool, now: () => T0, log: makeLog(), scanLimit: 5 });
+  assert.deepEqual(leasePool.calls.find((c) => c.sql.includes("q.status = 'claimed'")).params, [5], '租约支 LIMIT 就是 scanLimit，不加探针');
 });
 
 test('WATCHDOG_EVENT_TYPES 与 §3.6 举例类型逐字对表（§3.6 加 manager_escalation 由 platform-manager 产出）', async () => {

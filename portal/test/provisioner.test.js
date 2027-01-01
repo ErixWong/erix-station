@@ -1537,6 +1537,86 @@ test('#404 写面：三条容器写路径都必须更新 image（复用写实际
   const adopt = blocks.filter((b) => b.includes('UPDATE containers SET image = COALESCE($2, image)') && b.includes('user_id = $1'));
   assert.ok(adopt.length >= 1, 'reconcile 的 adopt 分支必须写实际镜像（res.image）');
   assert.ok(src.includes('res.image ?? null'), 'reconcile 必须用 ensureFdeContainer 带回的 res.image，而不是自己猜期望值');
+  // PR #1394 评审 BLOCKER（择 A 案）：adopt 必须**有差异才写**——同值拍不得刷 updated_at，否则
+  // agent_dead 的启动宽限（用 updated_at 当新鲜度信号）被 ≤15s 一拍的无条件写永久顶住 ⇒ 静音。
+  // 口径同 internal.js 心跳写面的 `agent_version IS DISTINCT FROM`；行为面另钉在下方实跑用例。
+  assert.ok(adopt.every((b) => b.includes('image IS DISTINCT FROM COALESCE($2, image)')),
+    'reconcile adopt 的镜像写必须带 `image IS DISTINCT FROM COALESCE($2, image)` 守卫（同值不写，updated_at 不被空闲拍刷成噪音）');
+});
+
+// ---------------------------------------------------------------------------
+// PR #1394 评审 BLOCKER 行为面：reconcile 空闲拍对**无变化的容器**不得刷 containers.updated_at。
+// 背景：adopt 镜像写此前无条件执行（≤15s 一拍）⇒ updated_at 年龄恒 ≤15s < 心跳阈值 60s，
+// platform-watchdog `agent_dead` 的谓词 `updated_at < now()-60s` 永不成立 ⇒ agent 真死也不产事件。
+// 假 pool 按 WHERE 语义仿真两条 UPDATE：守卫在 ⇒ 同值 rowCount=0 不碰 updated_at；守卫被拆
+// （旧形状）⇒ 每拍都碰 ⇒ 本用例变红。另钉「真漂移仍写账」（#404 账实一致不回退）。
+// ---------------------------------------------------------------------------
+test('PR #1394 blocker：reconcile 空闲拍不刷 updated_at（无变化容器）；镜像真变了才写账', async () => {
+  const plain = 'tok_quiet_tick';
+  const H = hashToken(plain);
+  const qlog = { log() {}, warn() {}, error() {} };
+  const config = {
+    userSpaceRoot: RECONCILE_USER_SPACE_ROOT,
+    userSpaceRootHost: '/tmp/erix-users-test',
+    fdeUid: SELF_UID, fdeGid: SELF_GID,
+    fdeImage: 'traefik/whoami', fdeCmd: ['-port', '4000'], fdeMemoryLimit: '512m',
+    fdeAgentVersion: 'dev', baseDomain: 'localhost', llmHost: 'llm.localhost',
+  };
+  let actualImage = 'img:run'; // 容器实际镜像（adopt 把 inspect 到的值带回写账）
+  const docker = {
+    async inspectNetwork() { return { status: 404, data: null }; },
+    async createNetwork() { return { status: 201, data: { Id: 'nid' } }; },
+    async inspectContainer() {
+      return { status: 200, data: { Id: 'c1', State: { Status: 'running' }, Config: { Image: actualImage, Env: [`ERIX_STATION_TOKEN=${plain}`] } } };
+    },
+    async startContainer() { return { status: 204 }; },
+    async stopContainer() { return { status: 204 }; },
+    async removeContainer() { return { status: 204 }; },
+    async createContainer() { return { status: 201, data: { Id: 'c1' } }; },
+    async listContainers() { return { status: 200, data: [] }; },
+    async listNetworks() { return { status: 200, data: [] }; },
+    async removeNetwork() { return { status: 204 }; },
+  };
+  // 内存容器行 + 按 WHERE 语义仿真的两条 UPDATE（守卫在否决定同值拍写不写，这正是被审的形状）。
+  const row = { user_id: 'u1', image: 'img:run', status: 'running', updatedBumps: 0 };
+  const bump = () => { row.updatedBumps += 1; };
+  const pool = {
+    async query(sql, params = []) {
+      const head = String(sql).trim().toUpperCase();
+      if (head === 'BEGIN' || head === 'COMMIT' || head === 'ROLLBACK') return { rows: [] };
+      if (sql.includes('FROM users u') && sql.includes('JOIN fde_networks n')) {
+        return { rows: [{ user_id: 'u1', fde_name: 'alice', subnet: '10.200.1.0/29', gateway: '10.200.1.1', network_name: 'fde-alice', container_id: 'c1', container_name: 'fde-alice', container_status: 'running', active_token_hash: H }] };
+      }
+      if (sql.includes('SELECT 1 FROM fde_networks WHERE fde_id')) return { rows: [{ '?column?': 1 }] };
+      if (sql.includes('FROM api_tokens') && sql.includes('container_id = $1') && sql.includes('token_hash = $2')) return { rows: [{ id: 'at-existing' }] };
+      if (sql.includes('UPDATE containers SET image = COALESCE($2, image)')) {
+        const guarded = /image IS DISTINCT FROM COALESCE\(\$2, image\)/.test(String(sql).replace(/\s+/g, ' '));
+        const next = params[1] ?? row.image; // COALESCE($2, image) 的 WHERE/SET 同值语义
+        const changed = next !== row.image;
+        if (row.status !== 'removed' && (!guarded || changed)) {
+          row.image = next;
+          bump(); // 真写了（SET updated_at = now()）
+          return { rows: [], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 }; // 守卫命中同值 ⇒ 整行不动，updated_at 保持旧值
+      }
+      if (sql.includes("UPDATE containers SET status = 'running'") && sql.includes("status IN ('creating','stopped','exited')")) {
+        if (['creating', 'stopped', 'exited'].includes(row.status)) { row.status = 'running'; bump(); return { rows: [], rowCount: 1 }; }
+        return { rows: [], rowCount: 0 }; // 已是 running ⇒ WHERE 不命中（兑底腿自带守卫，不刷 updated_at）
+      }
+      return { rows: [] };
+    },
+    async connect() { return { query: (sql, params) => this.query(sql, params), release() {} }; },
+    async end() {},
+  };
+  // 对账跑 3 拍：容器在跑、镜像没变、令牌已有 ⇒ 一条 UPDATE 都不许碰 updated_at。
+  for (let i = 0; i < 3; i += 1) await reconcileOnce(pool, config, { docker, log: qlog });
+  assert.equal(row.updatedBumps, 0, `无变化的 3 拍里 updated_at 被刷了 ${row.updatedBumps} 次（agent_dead 宽限会被顶成永久静音）`);
+  // 真漂移：换了镜像 ⇒ 守卫放行，写账跟上实际（#404 不回退，且只有这一拍刷 updated_at）。
+  actualImage = 'img:new';
+  await reconcileOnce(pool, config, { docker, log: qlog });
+  assert.equal(row.image, 'img:new', '镜像真变了必须写账');
+  assert.equal(row.updatedBumps, 1, '只有真漂移那一拍刷 updated_at');
 });
 
 // ---------------------------------------------------------------------------
