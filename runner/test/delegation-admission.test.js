@@ -17,7 +17,7 @@ import path from 'node:path';
 import {
   createStationDelegation, DISPATCH_ACK_TIMEOUT_MS, UNCERTAIN_DISPATCH_CODES, UNKNOWN_LEASE_MAX_AGE_MS,
 } from '../lib/delegation.js';
-import { readRecord, list, acquire, sweep } from 'erix-agent/tools';
+import { readRecord, list, acquire, sweep, reconcile } from 'erix-agent/tools';
 import { buildDelegateContext } from '../worker.js';
 
 const PARENT = 'parent-admission-01';
@@ -314,4 +314,68 @@ test('#1373 盘上无该 runId 的槽位 / 槽位 JSON 损坏 / `.tmp-*` 残留 
     clock: () => 10_000_000,
   });
   assert.equal(del2.isRunAlive({ runId: 'sub-anything' }), undefined, `租约目录不存在（${missingDir}）⇒ undefined（不抛）`);
+});
+
+// ---------------------------------------------------------------------------
+// issue #1375（PR #1374 复评 P3）：槽位里的 `acquiredAt` 是**非有限数字**（JSON 字面量 `-1e400` /
+// `1e400` 经 `JSON.parse` 得到 `-Infinity` / `+Infinity`，typeof 仍是 `number`）时，不得拿它算年龄：
+// `-Infinity` 会被算成 `clock() - (-Infinity) = +Infinity > 300_000` ⇒ 一个时间戳不可信的租约被误判
+// 超龄判死并回收。与上游口径一致（capacity `cleanLease`/`parseHolder` 拒绝非有限 `acquiredAt`）：
+// 不可信 ≠ 超龄，保守忽略（undefined ⇒ fail-safe 保留）。
+// ---------------------------------------------------------------------------
+test('#1375 槽位 acquiredAt 非有限（-Infinity / +Infinity）⇒ 不参与超龄判定：isRunAlive=undefined、sweep 不回收', () => {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nonfinite-lease-'));
+  const leaseDir = path.join(delegationDir, 'leases');
+  fs.mkdirSync(leaseDir, { recursive: true });
+  // 手工写合法槽位文件（名字/slot 字段合法，能过 capacity 的 slot 形状），但时间戳是非有限值。
+  fs.writeFileSync(path.join(leaseDir, 'slot-0.lock'), '{"runId":"sub-neg-inf","acquiredAt":-1e400,"pid":1,"slot":0}');
+  fs.writeFileSync(path.join(leaseDir, 'slot-1.lock'), '{"runId":"sub-pos-inf","acquiredAt":1e400,"pid":2,"slot":1}');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(leaseDir, 'slot-0.lock'), 'utf8')).acquiredAt, Number.NEGATIVE_INFINITY, '夹具自检：JSON.parse(-1e400) 确实是 -Infinity（不是解析失败）');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(leaseDir, 'slot-1.lock'), 'utf8')).acquiredAt, Number.POSITIVE_INFINITY, '夹具自检：JSON.parse(1e400) 确实是 +Infinity');
+  const del = createStationDelegation({
+    parentRunId: PARENT, delegationDir, submitRunRequest: async () => { throw new Error('不该被派子'); },
+    clock: () => 10_000_000,
+  });
+  // 旧实现：-Infinity 分支会被算成超龄 ⇒ false（误判死）；修复后：非有限一律保守忽略 ⇒ undefined。
+  assert.equal(del.isRunAlive({ runId: 'sub-neg-inf' }), undefined, 'acquiredAt=-Infinity ⇒ 非有限 ⇒ undefined（旧实现误判 false ⇒ 活租约被误收）');
+  assert.equal(del.isRunAlive({ runId: 'sub-pos-inf' }), undefined, 'acquiredAt=+Infinity ⇒ 非有限 ⇒ undefined（保守忽略，与损坏/半写同族）');
+  const swept = sweep(leaseDir, { now: 10_000_000, maxConcurrent: 2, isRunAlive: del.isRunAlive });
+  assert.deepEqual(swept.swept.map((s) => s.runId), [], '非有限时间戳的槽位不被 sweep 回收（两格都保留）');
+  assert.ok(fs.existsSync(path.join(leaseDir, 'slot-0.lock')), 'slot-0 仍在盘上（不被误收）');
+  assert.ok(fs.existsSync(path.join(leaseDir, 'slot-1.lock')), 'slot-1 仍在盘上（不被误收）');
+});
+
+// ---------------------------------------------------------------------------
+// issue #1375（PR #1374 复评 P3）：同一谓词被上游 `roster.reconcile` 复用的链路直接驱动（旧测试只覆盖
+// 本地容量 sweep 一条消费方）：超龄未知的 running 名册记录 ⇒ `interrupted`（自愈）；未超龄未知 ⇒
+// `unverified` 且记录不动（fail-safe）。
+// ---------------------------------------------------------------------------
+test('#1375 roster.reconcile：超龄未知的 running 记录被标 interrupted，未超龄的进 unverified 且不动', () => {
+  const delegationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reconcile-lease-'));
+  const rosterDir = path.join(delegationDir, 'roster', PARENT);
+  const leaseDir = path.join(delegationDir, 'leases');
+  fs.mkdirSync(rosterDir, { recursive: true });
+  const now = 5_000_000;
+  // 两条 running 名册记录（合法 RosterRecord 形状：文件名身份===runId、state 在 7 值内、updatedAt 有限）。
+  for (const runId of ['sub-aged-roster', 'sub-fresh-roster']) {
+    fs.writeFileSync(path.join(rosterDir, `${runId}.json`), JSON.stringify({
+      runId, parentRunId: PARENT, state: 'running', createdAt: now - 400_000, updatedAt: now - 400_000,
+    }));
+  }
+  // 盘上配套两份租约：一份超龄（age = 阈值+1ms），一份未超龄（age = 阈值-1ms）——reconcile 经 del.isRunAlive
+  // 读的就是这些槽位文件的 acquiredAt。
+  assert.equal(acquire(leaseDir, { runId: 'sub-aged-roster', pid: 999_995, now: now - UNKNOWN_LEASE_MAX_AGE_MS - 1, maxConcurrent: 2 }).ok, true);
+  assert.equal(acquire(leaseDir, { runId: 'sub-fresh-roster', pid: 999_994, now: now - (UNKNOWN_LEASE_MAX_AGE_MS - 1), maxConcurrent: 2 }).ok, true);
+  const del = createStationDelegation({
+    parentRunId: PARENT, delegationDir, submitRunRequest: async () => { throw new Error('不该被派子'); },
+    clock: () => now,
+  });
+  const out = reconcile(rosterDir, { isRunAlive: del.isRunAlive, now });
+  // 超龄未知 ⇒ 谓词答 false ⇒ reconcile 走 interrupted 支（自愈方向；读侧读 DB，名册只是展示面）。
+  assert.ok(out.interrupted.some((r) => r.runId === 'sub-aged-roster'), `超龄未知的 running 记录进 interrupted（实际 ${JSON.stringify(out.interrupted.map((r) => r.runId))}）`);
+  assert.equal(readRecord(rosterDir, 'sub-aged-roster').state, 'interrupted', '盘上名册被改写为 interrupted');
+  // 未超龄未知 ⇒ 谓词答 undefined（非布尔）⇒ unverified 桶，记录不动（fail-safe，不许判死）。
+  assert.ok(out.unverified.some((r) => r.runId === 'sub-fresh-roster'), `未超龄未知的 running 记录进 unverified（实际 ${JSON.stringify(out.unverified.map((r) => r.runId))}）`);
+  assert.equal(readRecord(rosterDir, 'sub-fresh-roster').state, 'running', '未超龄记录**不被改动**（仍 running）');
+  assert.ok(!out.interrupted.some((r) => r.runId === 'sub-fresh-roster'), '未超龄记录不得被误标 interrupted');
 });
