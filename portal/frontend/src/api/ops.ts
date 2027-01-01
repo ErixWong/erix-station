@@ -513,6 +513,21 @@ export async function fetchOpsWarnings(): Promise<OpsWarnings> {
   return normalizeOpsWarnings(await api<unknown>(OPS_WARNINGS_PATH));
 }
 
+/**
+ * 「运维」导航角标的 open 事件只读计数（PR #1397 评审建议 7：形状知识从视图收进数据访问层）。
+ * `GET /api/admin/events?status=open&page_size=1`（不带 page ⇒ 服务端缺省第 1 页），只取
+ * `pagination.total`（服务端 count(*) 的真实总数；page_size=1 的条目数永远骗人）。
+ *
+ * ⚠ **不收口成 normalizePagination**：它的兜底链会把缺/脏的 `total` 退到 `fallback.itemCount`，
+ * 而角标请求只回 1 条 ⇒ 「脏值 ⇒ 假的 1」会被画出来。这里保留视图原口径的严格收窄：
+ * 只认服务端明说的正整数；缺键/脏值/0/请求失败 ⇒ null（调用方静默不画）。*/
+export async function fetchOpenEventCount(): Promise<number | null> {
+  const raw = await api<unknown>(`${ADMIN_EVENTS_PATH}?status=open&page_size=1`);
+  const p = record(record(raw).pagination);
+  const total = p.total;
+  return typeof total === 'number' && Number.isInteger(total) && total > 0 ? total : null;
+}
+
 export async function fetchEvents(filters: EventsFilters = {}, page = 1, pageSize = 10): Promise<EventsPage> {
   const q = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
   if (filters.status) q.set('status', filters.status);

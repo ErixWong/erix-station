@@ -7,8 +7,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
-import { api } from '../api';
-import { ADMIN_EVENTS_PATH } from '../api/ops';
+import { fetchOpenEventCount } from '../api/ops';
 import { useAuthStore } from '../stores/auth';
 // #804：管理台必须自己挂语言切换。它是独立 origin（`admin.<伞域>:<端口>`），偏好不跟用户面共享；
 // 且 #450 边缘隔离之后「先在用户面切好再进来」这条前提已不成立（两个 host 各发一份 SPA）。
@@ -243,23 +242,18 @@ function skipToMain(): void {
 const rail = ref(false);
 
 // ── 「运维」项的 open 事件角标（§3.6「…and a nav badge」；切片 9 挂账）───────────────
-// 只读计数，不拉列表：`GET /api/admin/events?status=open&page_size=1`（不带 page ⇒ 服务端缺省第 1 页），
-// 取 `pagination.total`（服务端 count(*) 的真实总数，与条目腿的截断无关）。
+// 只读计数不拉列表：计数请求与 `pagination.total` 收窄已收进 `api/ops.ts#fetchOpenEventCount`（PR #1397 评审建议 7）。
 // 纪律：计数 0 ⇒ 不画；请求失败 / 形状不认识 ⇒ 静默不画、不报错（角标是便利读数，不是承重——
 // 拿不到就当没有，不许为这一个数字在管理台外壳里挂红色错误态）。
+// ⚠ 副作用记账（PR #1397 评审建议 2）：`GET /api/admin/events` 不是零成本读——
+//   `platform-events.js#listEvents` 的 `recordReadAuditLike` 会为此记一条 `admin.events_listed` 审计。
+//   每次打开管理台都会多一行审计日志；后续应在服务端补一个**零审计**的 count 端点，届时只改这里。
 const openEventCount = ref<number | null>(null);
 
 async function loadOpsBadge(): Promise<void> {
   try {
-    const raw = await api<unknown>(`${ADMIN_EVENTS_PATH}?status=open&page_size=1`);
-    const p = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
-      ? (raw as Record<string, unknown>).pagination
-      : null;
-    const total = p !== null && typeof p === 'object' && !Array.isArray(p)
-      ? (p as Record<string, unknown>).total
-      : null;
-    // 只认服务端明说的正整数；缺键/脏值/0 ⇒ null（不画，也不拿编出来的数字充数）。
-    openEventCount.value = typeof total === 'number' && Number.isInteger(total) && total > 0 ? total : null;
+    const total = await fetchOpenEventCount();
+    openEventCount.value = total; // null（缺键/脏值/0）⇒ 不画，也不拿编出来的数字充数
   } catch {
     openEventCount.value = null; // 静默：收件箱计数拉不到 ⇒ 角标不出，导航照常
   }

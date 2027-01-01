@@ -12,6 +12,8 @@
 //   ⑤ 只读详情：点「详情」恰好 1 次 GET /api/applications/<id>（走既有接口，不新造）；面板无进入/编辑/审批动作
 //   ⑤b 公开文档区（切片 9 挂账，§4.3）：点详情另发 1 次 GET .../docs；六类固定成行；
 //      markdown 正文走站内渲染出口（**粗** ⇒ <strong>）；缺类显 —；docs 腿失败不牵连详情腿；无编辑入口
+//   ⑤c 详情两条腿的独立与代次守卫（PR #1397 评审建议 1/8 跟进）：docs 永不 resolve 不拖死详情本体；
+//      迟到的旧代次回包（成/败都有）不许盖新账、不污染 docsError
 //   ⑥ 最近批准发布：应用名/release_no/批准时刻/短 SHA 逐条渲染；缺值 ⇒ —
 //   ⑦ 双语成对：`dashboard.*` 叶子键 zh/en 一致，zh 真中文、en 真英文
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,7 +26,8 @@ import { en } from '../i18n/locales/en';
 import { DASHBOARD_PATH, normalizeDashboard } from '../api/dashboard';
 
 interface Recorded { url: string; method: string; body: unknown }
-type Handler = (call: Recorded) => Response | undefined;
+// 返回 Promise ⇒ 该请求挂在途中（⑤c 的代次守卫/挂死腿用例靠这个控制回包时机）；async fetch 桩会自动接住。
+type Handler = (call: Recorded) => Response | Promise<Response> | undefined;
 
 const isDashboardUrl = (url: string) => url === DASHBOARD_PATH || url.startsWith(`${DASHBOARD_PATH}?`);
 // 详情与文档两条腿各自可寻址（切片 9 挂账后一次点开会发两条 /api/applications/ 前缀的请求，
@@ -457,6 +460,70 @@ describe('⑤b 只读详情公开文档区（切片 9 挂账，§4.3：六类固
     const docsSection = wrapper.get('[data-test="dashboard-detail-docs"]');
     expect(docsSection.findAll('button')).toHaveLength(0);
     expect(docsSection.findAll('input, textarea, select')).toHaveLength(0);
+  });
+});
+
+describe('⑤c 详情两条腿独立落地与 detailSeq 代次守卫（PR #1397 评审建议 1/8 跟进）', () => {
+  /** 手动可控的 fetch 桩：按 URL 登记 deferred，测试自己决定谁先回包、谁迟到。 */
+  interface Deferred { promise: Promise<Response>; resolve: (r: Response) => void; reject: (e: unknown) => void }
+  function makeDeferred(): Deferred {
+    let resolve!: (r: Response) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<Response>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  it('docs 腿永不 resolve ⇒ 详情本体照常出现（docs 慢/挂住不许把详情钉在 loading，建议 1）', async () => {
+    // 永不 settle 的 docs 腿（挂在 fetch 里）：只验「详情腿不等它」，测试本身不阻塞在它上面。
+    const never: Promise<Response> = new Promise(() => {});
+    const { wrapper } = await mountWith((call) => {
+      if (isDashboardUrl(call.url)) return json(200, dashboardBody());
+      if (isDetailUrl(call.url)) return json(200, appDetail());
+      if (isDocsUrl(call.url)) return never;
+      return undefined;
+    });
+    await wrapper.get('[data-test="dashboard-card-detail-app_proj0000000000001"]').trigger('click');
+    await flushPromises();
+    // 详情腿自己落地：简介/仓库照常渲染，详情 loading 已收（此前 allSettled 写法会整块钉在 loading）。
+    expect(exists(wrapper, 'dashboard-detail-loading')).toBe(false);
+    expect(text(wrapper, 'dashboard-detail-summary')).toBe('git 快照与巡检');
+    expect(text(wrapper, 'dashboard-detail-repo')).toBe('primary/org/gitlight');
+    expect(exists(wrapper, 'dashboard-detail-readonly')).toBe(true);
+    // docs 区老实显示自己的 loading（诚实读数：还在转，不是报错也不是空）。
+    expect(exists(wrapper, 'dashboard-detail-docs-loading')).toBe(true);
+  });
+
+  it('点 A（两腿挂起）→ 点 B（立刻回包）→ 放行 A 迟到：面板仍是 B，docsError 不被 A 的失败污染（建议 8）', async () => {
+    // A = idea 卡（app_idea…），两腿都拿 deferred 挂住；B = project 卡（app_proj…），两腿立刻回包。
+    const detailA = makeDeferred();
+    const docsA = makeDeferred();
+    const { wrapper } = await mountWith((call) => {
+      if (isDashboardUrl(call.url)) return json(200, dashboardBody());
+      if (call.url === '/api/applications/app_idea0000000000001') return detailA.promise;
+      if (call.url === '/api/applications/app_idea0000000000001/docs') return docsA.promise;
+      if (isDetailUrl(call.url)) return json(200, appDetail()); // B：GitLight
+      if (isDocsUrl(call.url)) return json(200, docsBody()); // B 的 docs
+      return undefined;
+    });
+    await wrapper.get('[data-test="dashboard-card-detail-app_idea0000000000001"]').trigger('click');
+    await flushPromises();
+    expect(exists(wrapper, 'dashboard-detail-loading')).toBe(true); // A 在途：详情转 loading
+    // 切去 B：两腿立刻回包 ⇒ 面板已是 B。
+    await wrapper.get('[data-test="dashboard-card-detail-app_proj0000000000001"]').trigger('click');
+    await flushPromises();
+    expect(text(wrapper, 'dashboard-detail-name')).toBe('GitLight');
+    expect(text(wrapper, 'dashboard-detail-doc-title-overview')).toBe('项目概览');
+    // 放行 A 的迟到回包：详情腿「成功」但带着 A 的名字，docs 腿直接失败。
+    detailA.resolve(json(200, appDetail({ id: 'app_idea0000000000001', display_name: '计费想法', summary: 'A 的迟到简介' })));
+    docsA.reject(new Error('A 的文档腿迟到了'));
+    await flushPromises();
+    // 代次守卫：迟到的 A 不许盖 B 的账（名称/简介/文档都仍是 B）。
+    expect(text(wrapper, 'dashboard-detail-name')).toBe('GitLight');
+    expect(text(wrapper, 'dashboard-detail-summary')).toBe('git 快照与巡检');
+    expect(text(wrapper, 'dashboard-detail-doc-title-overview')).toBe('项目概览');
+    // docsError 不被 A 的失败污染：B 的文档区照常是六行，没有红色错误。
+    expect(exists(wrapper, 'dashboard-detail-docs-error')).toBe(false);
+    expect(exists(wrapper, 'dashboard-detail-doc-overview')).toBe(true);
   });
 });
 

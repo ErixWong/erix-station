@@ -147,7 +147,7 @@ const docsError = ref<string | null>(null);
 /** 详情面板两条腿的请求代次：切应用/收起后迟到的旧回包不许盖新账（口径同 `load()` 的 loadSeq）。 */
 let detailSeq = 0;
 
-async function openDetail(card: DashboardCard): Promise<void> {
+function openDetail(card: DashboardCard): void {
   const seq = ++detailSeq;
   selected.value = card;
   detail.value = null;
@@ -156,18 +156,32 @@ async function openDetail(card: DashboardCard): Promise<void> {
   docs.value = [];
   docsError.value = null;
   docsLoading.value = true;
-  // 两条腿各自收口、互不牵连（口径同 ShelfAppOpsPanel）：文档拉失败不挡详情，反之亦然。
-  const [detailRes, docsRes] = await Promise.allSettled([
-    api(`/api/applications/${encodeURIComponent(card.id)}`),
-    fetchApplicationDocs(card.id),
-  ]);
-  if (seq !== detailSeq) return;
-  detailLoading.value = false;
-  docsLoading.value = false;
-  if (detailRes.status === 'fulfilled') detail.value = normalizeApplication(detailRes.value);
-  else detailError.value = errorText(detailRes.reason);
-  if (docsRes.status === 'fulfilled') docs.value = docsRes.value;
-  else docsError.value = errorText(docsRes.reason);
+  // 两条腿各自落地、互不拖延（PR #1397 评审建议 1：此前 `await Promise.allSettled` 后才统一写回，
+  // docs 慢/挂住会把简介/owner/仓库/最新发布一起钉死在 loading）。详情腿只写 detail/detailError/
+  // detailLoading，docs 腿只写 docs/docsError/docsLoading；`detailSeq` 代次守卫照旧：
+  // 切应用/收起后迟到的旧回包不许盖新账（口径同 `load()` 的 loadSeq）。
+  api(`/api/applications/${encodeURIComponent(card.id)}`)
+    .then((raw) => {
+      if (seq !== detailSeq) return;
+      detail.value = normalizeApplication(raw);
+      detailLoading.value = false;
+    })
+    .catch((e: unknown) => {
+      if (seq !== detailSeq) return;
+      detailError.value = errorText(e);
+      detailLoading.value = false;
+    });
+  fetchApplicationDocs(card.id)
+    .then((rows) => {
+      if (seq !== detailSeq) return;
+      docs.value = rows;
+      docsLoading.value = false;
+    })
+    .catch((e: unknown) => {
+      if (seq !== detailSeq) return;
+      docsError.value = errorText(e);
+      docsLoading.value = false;
+    });
 }
 
 function closeDetail(): void {
@@ -175,6 +189,7 @@ function closeDetail(): void {
   selected.value = null;
   detail.value = null;
   detailError.value = null;
+  detailLoading.value = false; // 与 docsLoading 对称复位（PR #1397 评审建议 5）：在途详情腿作废后不许留 spinning 残影
   docs.value = [];
   docsError.value = null;
   docsLoading.value = false;
@@ -185,11 +200,16 @@ const docsByType = computed(() => {
   for (const d of docs.value) map.set(d.docType, d);
   return map;
 });
-/** 六类固定成行（§3.2 枚举）；缺行 ⇒ 界面画 `—`（「不知道/未创建」不拿空壳冒充正文）。 */
+/** 六类固定成行（§3.2 枚举）；缺行 ⇒ 界面画 `—`（「不知道/未创建」不拿空壳冒充正文）。
+ *  markdown 渲染烘进 computed（PR #1397 评审建议 4）：此前模板每次重渲染都现调 `docHtml(row.doc)`
+ *  ⇒ 搜索框每敲一键 `renderMarkdown` 全体重跑一遍；现在只在 `docs` 变化（新回包落地）时重算，
+ *  缓存按 docs 内容走。 */
 const docRows = computed(() =>
-  DOC_TYPES.map((docType) => ({ docType, doc: docsByType.value.get(docType) ?? null })),
+  DOC_TYPES.map((docType) => {
+    const doc = docsByType.value.get(docType) ?? null;
+    return { docType, doc, html: doc === null ? '' : renderMarkdown(doc.contentMd) };
+  }),
 );
-const docHtml = (doc: ApplicationDoc): string => renderMarkdown(doc.contentMd);
 
 // ── 卡片图标（画法逐条同 ShelfAppCard：① 预设键 → 站内 SVG；② emoji/短非 ASCII → 文本字形；③ 其余 → kind 回退）──
 const KIND_ICON: Record<DashboardKind, string> = { idea: 'bulb', project: 'folder' };
@@ -474,7 +494,7 @@ const isEmpty = computed(() => !loading.value && loadError.value === null && all
                 v-if="row.doc"
                 :data-test="`dashboard-detail-doc-content-${row.docType}`"
                 class="md-body max-h-40 overflow-auto break-words rounded bg-black/[0.03] p-1.5 text-xs text-black/70"
-                v-html="docHtml(row.doc)"
+                v-html="row.html"
               ></div>
             </div>
           </template>
