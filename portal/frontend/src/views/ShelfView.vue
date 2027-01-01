@@ -25,6 +25,7 @@ import {
   type ShelfApplication,
 } from '../api/applications';
 import ShelfAppCard from '../components/ShelfAppCard.vue';
+import ShelfAppOpsPanel from '../components/ShelfAppOpsPanel.vue';
 import ShelfDetailPanel from '../components/ShelfDetailPanel.vue';
 
 const { t } = useI18n();
@@ -109,6 +110,12 @@ function onEnter(): void {
           class="text-sm underline text-black/60"
         >{{ t('shelf.backToWorkbench') }}</router-link>
         <h2 class="text-lg font-medium">{{ t('shelf.title') }}</h2>
+        <!-- 审批工作台入口（切片 5/7）：书架头部的并列链接，不动顶栏下拉（工单红线）。 -->
+        <router-link
+          data-test="shelf-approvals-entry"
+          :to="{ name: 'approvals' }"
+          class="text-sm underline text-black/60"
+        >{{ t('shelf.approvalsEntry') }}</router-link>
         <button
           data-test="shelf-reload"
           type="button"
@@ -154,14 +161,20 @@ function onEnter(): void {
         </section>
       </div>
 
-      <!-- 右 1/3：选中应用的详情面板（未选中给占位说明） -->
-      <aside class="lg:sticky lg:top-3 lg:w-1/3">
-        <ShelfDetailPanel
-          v-if="selected"
-          :app="selected"
-          :is-owner="selectedIsOwner"
-          @enter="onEnter"
-        />
+      <!-- 右 1/3：选中应用的详情面板（未选中给占位说明）+ 生命周期面板（切片 5/7：跃迁/文档/发布/issue） -->
+      <aside class="lg:sticky lg:top-3 lg:w-1/3 grid gap-3">
+        <template v-if="selected">
+          <ShelfDetailPanel
+            :app="selected"
+            :is-owner="selectedIsOwner"
+            @enter="onEnter"
+          />
+          <ShelfAppOpsPanel
+            :key="selected.id"
+            :app="selected"
+            :is-owner="selectedIsOwner"
+          />
+        </template>
         <p
           v-else
           data-test="shelf-detail-placeholder"

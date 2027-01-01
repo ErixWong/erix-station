@@ -86,6 +86,9 @@ function makeRouter(): Router {
     routes: [
       { path: '/', name: 'workbench', component: { template: '<div />' } },
       { path: '/shelf', name: 'shelf', component: ShelfView },
+      // 书架头部现在挂「审批工作台」入口（切片 5/7）：测试路由表得带这条命名路由，
+      // 否则 router-link 解析 `{name:'approvals'}` 直接抛「No match」（夹具补齐，非断言改动）。
+      { path: '/approvals', name: 'approvals', component: { template: '<div />' } },
     ],
   });
 }

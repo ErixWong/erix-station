@@ -41,6 +41,10 @@ export const routes: RouteRecordRaw[] = [
   // issue #1244 切片 9：平台级业务看板（设计 §4.3）`#/dashboard`。与 `/` / `/shelf` 同属用户面
   //（登录即可，无 requiresRole）；只读展示公开 idea/project，无排名。
   { path: '/dashboard', name: 'dashboard', component: () => import('./views/DashboardView.vue') },
+  // issue #1244 切片 5/7：审批工作台（设计 §4.2「审批属业务面」）`#/approvals`。与 `/`、`/shelf` 同属
+  // 业务面登录即可（无 requiresRole：主管批 playground_to_idea 不是管理员专属；发布队列的 admin 判据在
+  // 服务端 403，前端只据此控制渲不渲染）。审批不依赖容器：本页不调任何容器侧 API。
+  { path: '/approvals', name: 'approvals', component: () => import('./views/ApprovalsView.vue') },
   // issue #595 M1：能力市场用户面（`#/market`）。与 `/` 同属用户面（登录即可，无 requiresRole）。
   // issue #1051：顶栏入口已撤（用户面不再有入口），深链仍可达；页面自带「← 返回工作台」。
   { path: '/market', name: 'market', component: () => import('./views/MarketView.vue') },
