@@ -1182,6 +1182,25 @@ usage 与保活（M1 后）：子是**自己的一条 run**，其 usage 落在**
 - `state` 封闭 5 值映射（不发明 `timeout`/`interrupted`）；`cancel` 是唯一写（置 `cancelling`，不直写 finished）。
 - 控制面完整契约见 `docs/api/portal.md` §9.12c；设计与判据表见 `docs/design/subagent-sessions.md` §16 / `.zh.md` §16。
 
+---
+
+### 18.9 M4：后台派发的同步受理屏障（issue #1369）
+
+全后台化下上游 `executeTool` 的 detached 分支**不 await** `runChild`——无论 agentd 最终接受还是拒绝，它都先回一个 `{ok:true,runId,state:'running',background:true,detached:true}`。于是**所有派发期的明确拒绝都被藏成假 `ok:true`**：模型告诉用户“已派发”，但 `delegate status/tail <runId>` 答 `not_found`、UI 无行、**永无完成通知**（幽灵 runId）。修复不动上游，只在宿主 `execute` 加屏障。
+
+1. **`runChild` 留存原始派发 IPC 的落定**：按 `childRunId` 用一个**独立观察者**（`Promise.resolve(ipcPromise).then(ok, err)` ⇒ 永不 reject 的 `{kind,value|error}`）登记。观察在 `await` **之前**同步挂上，因此覆盖「IPC 先于 `execute` 取值就已 settle」。条目**不一 settle 就删**——保留到屏障消费（外加 `>2×超时` 陈旧项淘汰防泄漏）。
+2. **`execute` 屏障**：对 `action==='run'` 且上游返 `ok:true …detached:true` 带 `runId` 的结果，最多等该落定 `DISPATCH_ACK_TIMEOUT_MS = 15_000`（导出；可用 `dispatchAckTimeoutMs` 注入）：
+   - **精确 ack** `{state:'running', background:true, detached:true, childRunId}` 且 `childRunId === runId` ⇒ **原样**返回上游 `{ok:true,…}`（普通终态结果**不是** ack；后台语义不变——父仍可立即结束）。**屏障比对的 `runId` 是引擎 id** `sub-<uuid>`（`createDelegateTool` 的 `acquire` id），所以 `sendDetachedAck` 必须回这个引擎 id（`childKey`），**不是** DB run id——见第 6 点。
+   - **明确拒绝**（`SUBAGENT_RUN_RESPONSE ok:false`：`child_capacity_full` / `invalid_cwd` / `cwd_out_of_project` / `parent_gone` / `parent_run_not_active` / `lease_lost` / `fork_failed` / `run_data_failed` / portal 4xx；`child_already_running` 例外见下方判据）⇒ 模型可见 **`{ok:false, runId, reason:<code>, error:<message>, retryable:<bool>}`**（绝不 `ok:true`）；本地名册行标终态（`failed`）并用上游 `recordChildTerminal` 释放租约（best-effort、只 warn、**不重写 portal**——ticket 之后失败已有 agentd 的 `failChildRow*`/`finishChildRowAborted*` 兑底）。
+   - **不确定**（屏障**超时**，或 IPC `ipc_timeout` / `aborted` / `ipc_closed`——子可能已 spawn）⇒ **`dispatch_unconfirmed`**：保留 `detachedLive`、**不**清名册/租约、**不**自动重派。晚到的 ack 不回改已返回的结果，但子仍 status 可查（`delegate status <runId>`），让模型去确认而不是盲目重派。
+3. **三态 `isRunAlive`**（`true`/`false`/`undefined`）：本 worker 派发且未见终态的子⇒`true`；本 worker 确知死的子（明确拒绝已清理 / 已报终态，记在 `detachedKnownDead`）⇒`false`；**其余（如别的父的活子）⇒`undefined`**。上游 `capacity.js` 的 `reclaimReason` 只把 `=== false` 当 `run-dead`（优先于 pid），其余一律保留——旧布尔（`detachedLive.has(...)`，对别的父的活子答 `false`，让本地容量 sweep 回收了**活**租约）被换为 fail-safe 的 `undefined`。
+4. **取消竞争**（`startSubagentWorker`）：用户 stop 已把 portal 行置 `cancelling`；mark-running 的 `PUT /runs/:id/state` 此时回 `200 {state:'cancelling', idempotent:true}`（**不抛**、**不改回** `running`）。agentd 现在读响应体，`state !== 'running'` 时**不 spawn**——摘 ctx、行保持 `cancelling`（不重复写终态；portal 行由 **reaper 在租约 ~90s 到期时收敛**，即该行保持 `cancelling` 的上界），并回父一条明确拒绝 **`cancelled_before_start`**（经 `rosterTerminationForCode` 归 `aborted` 终态），使屏障走明确失败分支（模型得到确定回答 + 宿主释放本地租约）而不是 `dispatch_unconfirmed`，`runChild` 也立即返回而不是干等 IPC 超时。
+5. **预留双算窗口**：`subagentRunRequest` 过去只在外层 `finally` 才 `reservedSubagents -= 1`，慢 mark-running PUT 期间该子被 `state.runs` 与预留**两处同时**计数 ⇒ 并发下提前 `child_capacity_full`。现在预留**在 ctx 入 `state.runs` 的同一同步步**转成交付（`countSubagentRuns() + reservedSubagents` 永不双算）；未交付路径（早退/抛错/`child_already_running`）仍释放。
+6. **两个 id 空间（PR #1371 两个 BLOCKER 的根因）**：一个子 run 有**两个** id——**引擎 id** `sub-<uuid>`（`createDelegateTool` 的 `acquire` id = 宿主 `runId`；agentd 存为 `childCtx.childKey`）与 **DB run id**（`ticket.run.id`，portal `runs` 行的新 uuid，`childCtx.runId`，`state.runs` 的键）。二者**永远不相等**。一切面向父的接口——detached ack 的 `childRunId`、`SUBAGENT_CHILD_TERMINAL` / `SUBAGENT_LIVE_CHILDREN` 载荷、`recordChildTerminal` 的 `runId`（父名册 + 租约）、待报终态表的键、`subagentCancelRequest` 的查找（`msg.child_run_id`）——统一用**引擎 `childKey`**；而一切 portal DB 操作（U2 终态写、行状态、claim token、队列）保留 **DB `runId`**。#1369 前两者都用 `childCtx.runId`，于是：屏障的 `childRunId === runId` 永不相等（每次成功都退化成 `dispatch_unconfirmed`），且 `recordChildTerminal` / `release` 恒 `not_found`（**叠加的租约槽位永不归还**——三态化后旧的“误回收兼带还槽”兜底已消失，租约池会堆到 `maxConcurrent` 饱和）。单测两侧回声同一个 id 会掩盖这个 bug；`#1369-REVIEW ①②③` 用 `childKey ≠ runId` 的真实形状钉住契约。
+   - **已知代价（三态，有意设计）**。`isRunAlive` 对未知 id 返 `undefined` 后，一个**不确定**的租约（agentd 重启/崩溃于终态或明确拒绝前，或属别的父的子）会被本地容量 sweep **永远不回收**——直到 agentd 终态上报 / re-claim 后 reconcile / 人工清理把它清掉。又因为 `isRunAlive` 对这类 id 答非布尔，上游 `roster.reconcile` 会把那些 running 记录标 **`unverified`** 且**原样不动**（旧的布尔会误判上个 worker 的 running 记录为 `interrupted`）。读侧读 DB（§18.8 / §16），对模型影响有限；这是“宁可漏回收也不误回收活租约”的 fail-safe 代价，不是 bug。
+
+**判据**（`runner/test/delegation-admission.test.js`、`agentd-subagent-lifecycle.test.js` 的 `#1369-*`）：`child_capacity_full` 拒绝产出模型可见 `ok:false`（非 `ok:true`）且名册终态 + 租约释放；成功 ack 仍 `ok:true`；超时 / `ipc_*` / abort 产出 `dispatch_unconfirmed` 且不清理；mark-running PUT 回 `cancelling` 不产生 worker 且回 `cancelled_before_start`；慢 PUT 并发不双算；别的父的活租约在本地 sweep 下存活、而明确拒绝的租约被回收；`child_already_running` 回 `ok:false` 但**不**清同名活子的名册/租约；`sendDetachedAck` / `recordChildTerminal` / 通知 / 播种 / cancel 全用**引擎 `childKey`**（`#1369-REVIEW ①②③` 用 `childKey ≠ runId`）。撤任一实现对应测试必红。
+
 ## 附录：关键上游事实速查（erix-agent v0.3.5 实测）
 
 | 事实 | 位置 |

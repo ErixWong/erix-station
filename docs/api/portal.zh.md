@@ -6560,6 +6560,8 @@ reaper（`max_attempts=1` + 90s 租约到期后收敛 `failed`），所以「补
 
 **调用之后，子在每一条读路径上就是一个普通会话**：`GET /api/sessions/:id`（消息 + 事件）、transcript 系列端点（worker 用 `makeStore(session_id, { runId, claim_token })` 写），而 `GET /api/sessions/:id/delegates[/:childRunId]` 对旧子照旧可用（它们的 `sessionId` 是 `null`）。
 
+**issue #1369**：runner 宿主的 `execute` 现在对派发 IPC 上了一道**同步受理屏障**（见 `docs/design/subagent-sessions.md` §13.1 / `runner-integration` §18.9），于是 agentd 回的那个 `child_capacity_full` tool error 会以真实的 `{ok:false, reason:'child_capacity_full', …}` 传到模型，不再被假 `ok:true` 掩盖；屏障另引入**宿主侧**的 `dispatch_unconfirmed`（派发结果不确定——屏障超时 / `ipc_timeout` / `aborted` / `ipc_closed`），同样不会变成 portal 的 HTTP 状态码。
+
 ### 9.12b `PUT /api/internal/git-light`（U14：存一颗收工灯的**事实**快照）
 
 issue #1274——**只做存储与入口**（读侧 #1276、采集 #1275、前端 #1277）。背景（决策 D9 → 方案 B）：旧实现在 portal **宿主**以 **uid 0** spawn `git status`，而 git 会执行**用户自己仓库** `.git/config` 里的 `core.fsmonitor` ⇒ 用户可控代码在宿主以 root 执行。#1272 把那条路径整条摘掉（留了一个临时的 ⚪ `snapshot_unavailable` 占位）；读侧现已接上这张表（#1276），于是 `GET /api/git-light` 不再恒返 `snapshot_unavailable`——它从库里存的事实做投影（无行⇒⚪ `no_snapshot`、过旧或时间戳无效⇒`stale`、容器不在⇒`container_unavailable`）。方案 B 把「量仓库」搬进容器：FDE 容器内低权限扫描 → agentd 经 L3 上报 → 本端点把事实落进 `git_light_snapshots`（迁移 `0071`）→ 读侧从库里的事实推导颜色。**本端点不 spawn 任何子进程、不碰文件系统。**

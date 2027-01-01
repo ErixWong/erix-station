@@ -380,7 +380,7 @@ Background completion **wake-up** in M2 is the portal outbox's job (#1303 T10); 
 | Behavior | Test |
 | --- | --- |
 | `background:true` ⇒ immediate detached ack, `submitRunRequest` carries `background`, roster stays `running` | `runner/test/delegation.test.js` `T9-DETACHED` |
-| `isRunAlive`: false before dispatch, true after background dispatch, false after dispatch error | `runner/test/delegation.test.js` `T9-ISALIVE` |
+| `isRunAlive` three-state (#1369): `undefined` for unknown (e.g. another parent's live child — fail-safe keep, not reclaimed by the local capacity sweep), `true` after background dispatch, `false` after a **definite** reject; an **uncertain** IPC (`ipc_closed`) keeps it `true` | `runner/test/delegation.test.js` `T9-ISALIVE`, `runner/test/delegation-admission.test.js` (sweep) |
 | `cancel` of a non-owned runId is handed to `cancelChild`; success spreads, rejection ⇒ `cancel_failed`, unwired ⇒ `not_owned` | `runner/test/delegation.test.js` `T9-CANCEL` |
 | Detached ack is sent immediately and does **not** set `childResultSent` | `runner/test/agentd-subagent-lifecycle.test.js` `T9-ACK` |
 | `replyToParent`(detached) ⇒ `recordChildTerminal` writes the roster terminal row + releases the slot, sends no IPC; `aborted` is not misreported as `failed`; missing record ⇒ `not_found` | same file `T9-RECORD-OK` / `T9-RECORD-ABORT` / `T9-RECORD-NOTFOUND` |
@@ -395,6 +395,16 @@ Background completion **wake-up** in M2 is the portal outbox's job (#1303 T10); 
 | Strong-kill timeout ⇒ portal `termination.reason` and roster both normalize to the engine-legal `failed` (not misread as a user stop; fact kept in `error.code=timeout`) | same file `T9-CONSIST-TIMEOUT-EXIT` / `T9-ROSTERTERM-UNIT` / `L3` |
 | `replyToParent`(detached) real notify ordering: zero notify after the first failure, exactly one `SUBAGENT_CHILD_TERMINAL` after retry success; real `startRun` seed consumption | same file `T9-RETRY-VIA-REPLYTO-IPC`; `runner/test/delegation.test.js` `T9-SEED-STARTRUN-CONSUME` (real runtime) |
 | `replyToParent`(detached) integration: first write failure sends no notify, retry success sends it; `shutdown()` really clears retry timers + pending-terminal set | same file `T9-RETRY-VIA-REPLYTO` / `T9-SHUTDOWN-CLEARS` |
+
+### 13.1 Synchronous acceptance barrier (issue #1369)
+
+A detached ack says only "forked", **not** "agentd accepted it". Before #1369 the upstream `executeTool` returned the fake `ok:true` whether or not agentd later rejected, so a `child_capacity_full` / `invalid_cwd` / portal-4xx / `fork_failed` reject still reported "dispatched" to the model — a **phantom runId** with no DB row and no completion notice. The host `execute` now waits for the raw dispatch IPC outcome (`runner/lib/delegation.js`, §18.9 of `runner-integration`) and turns it into what the model actually sees:
+
+- **model-visible acceptance**: a definite reject returns `{ok:false, runId, reason:<code>, error, retryable}` (e.g. `child_capacity_full`) and cleans the local roster/lease — never a fake `ok:true`.
+- **uncertain is honest, not fatal**: a barrier timeout or `ipc_timeout`/`aborted`/`ipc_closed` returns `reason:'dispatch_unconfirmed'`, keeps the lease/roster, and tells the model to `delegate status <runId>` rather than blindly re-dispatch.
+- **no phantom id on the happy path**: an exact ack `{state:'running',background:true,detached:true,childRunId}` returns the upstream `{ok:true,…}` verbatim; background semantics (parent may end immediately, notice via outbox) are unchanged.
+- **two id spaces, one contract** (PR #1371 BLOCKER): a child has an **engine id** `sub-<uuid>` (`createDelegateTool`'s `acquire` id = the host `runId`; stored as `childCtx.childKey`) and a **DB run id** (`ticket.run.id`); they are never equal. The ack's `childRunId` and every parent-facing signal (`SUBAGENT_CHILD_TERMINAL` / `SUBAGENT_LIVE_CHILDREN`, `recordChildTerminal`'s roster/lease key, the pending-terminal key, `subagentCancelRequest`'s lookup) use the **engine `childKey`**; portal DB ops keep the DB run id. The barrier's "ack matches" test is `childRunId === runId` where **`runId` is the engine id** — so agentd must echo `childKey`, not the DB uuid (echoing the DB uuid makes every dispatch fall to `dispatch_unconfirmed`; a `childKey ≠ runId` test set, `#1369-REVIEW ①②③`, pins it). Full detail: §18.9 point 6 of `runner-integration`.
+- **cancel race / capacity**: a mark-running `PUT` that comes back `cancelling` spawns nothing (§18.9 M2.2), and the reservation/count double-count window that caused premature `child_capacity_full` is closed (§18.9 M2.3).
 
 ## 14. Telling the parent that a background child finished (issue #1303, T10)
 
@@ -548,6 +558,8 @@ now produces background children **only**:
 The "file mirror" that §7/§9 set up covers exactly two things: the engine's own bookkeeping and the portal UI's `GET /api/sessions/:id/delegates`.
 **The delegate tool's own read side** (`list` / `status` / `result` / `tail` / `cancel`) used to read that same roster file too, inheriting the whole set of file side-effects: roster sharding is parent-run-scoped (a child dispatched by a previous run is invisible to a later run), leases are guessed from mtime, and `tail` reads the disk by path.
 Upstream `erix-agent@0.40.1`'s `createDelegateTool` has **no injectable roster read** (`rosterDir` file read is hard-coded in the library), so we cannot fix it upstream. The station's ruling: **the engine keeps writing** roster / lease files (its own reconcile / lease logic still needs them), but **the read side's single source of truth becomes the DB**.
+
+With issue #1369's admission barrier (§13.1 / §18.9), this stays consistent: a definite dispatch reject returns a model-visible `ok:false` and never leaves a phantom `running` row — before a portal ticket exists there is no DB row at all, and after one, agentd's `failChildRow*` marks it terminal. `delegate status` therefore reports real state, and `dispatch_unconfirmed` (uncertain) honestly reports "check status" rather than inventing a success the DB can't see.
 
 The chain: the host intercepts non-`run` actions in the `execute` wrapper of `runner/lib/delegation.js` (`run` still goes through the upstream `executeTool` + forced background) → `subagent_control_request` (worker→agentd IPC) → agentd posts `POST /api/internal/subagent-control` on the parent's behalf (container token + parent `X-Claim-Token`) → portal `controlSubagent` reads the DB → the result returns unchanged as `{type:'subagent_control_response', req_id, ok, result|error}`.
 **Judgement criterion**: delete the roster files, and all five actions still answer correctly (the read side no longer depends on the file).

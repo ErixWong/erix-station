@@ -714,7 +714,10 @@ function sendDetachedAck(childCtx) {
     type: MSG.SUBAGENT_RUN_RESPONSE,
     req_id: childCtx.parentReqId,
     ok: true,
-    result: { state: 'running', background: true, detached: true, childRunId: childCtx.runId },
+    // issue #1369（评审 BLOCKER-1）：ack 载荷只给父侧 `runChild` 消费，必须用**引擎 id**（`sub-<uuid>`
+    //   = `childKey`），不是 DB run id（`ticket.run.id`）——否则宿主屏障 `childRunId===runId` 恒不等 ⇒ 每次
+    //   成功派发都退化成 dispatch_unconfirmed。回退到 runId 只为兼容无 childKey 的旧形状。
+    result: { state: 'running', background: true, detached: true, childRunId: childCtx.childKey ?? childCtx.runId },
   });
 }
 
@@ -767,7 +770,7 @@ function rosterTerminationForCode(code) {
   // final_guard_unverified/aborted/failed/persistence_failed），**无 `timeout`**。评审 #1322 五轮 P1：`aborted` 在前端 = 用户
   // 主动停止（中性分隔条），把 timeout 归 `aborted` 会误显为用户停止 ⇒ timeout 家族**不归 aborted**，而是落到下面默认
   // `failed`（红色、与真失败同格），事实留在 `error.code`。`aborted` 只给真用户/级联停止。
-  if (code === 'aborted' || code === 'parent_gone' || code === 'parent_run_not_active' || code === 'revoked' || code === 'stop_request' || code === 'stop_heartbeat' || code === 'child_cancel') return 'aborted';
+  if (code === 'aborted' || code === 'parent_gone' || code === 'parent_run_not_active' || code === 'revoked' || code === 'stop_request' || code === 'stop_heartbeat' || code === 'child_cancel' || code === 'cancelled_before_start') return 'aborted';
   // timeout 家族（timeout/child_timeout/ipc_timeout）与其余额外值 ⇒ 引擎合法值 `failed`（不谎报为用户停止）。
   return 'failed';
 }
@@ -780,7 +783,8 @@ function rosterTerminationForCode(code) {
 function notifyDetachedChildTerminal(childCtx) {
   const target = childCtx.parentWorker;
   if (!target || !target.connected) return;
-  try { sendIpc(target, { type: MSG.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx.runId }); } catch { /* best-effort */ }
+  // issue #1369（评审 BLOCKER-2）：宿主 `markChildTerminal` 按引擎 id 从 `detachedLive` 删 ⇒ 发 `childKey`（引擎 `sub-<uuid>`），不是 DB run id。
+  try { sendIpc(target, { type: MSG.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx.childKey ?? childCtx.runId }); } catch { /* best-effort */ }
 }
 
 /**
@@ -797,7 +801,10 @@ function clearDetachedRetryTimers() {
 function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {}) {
   const delegationDir = childCtx.delegationDir;
   const parentRunId = childCtx.parentRunId;
-  const runId = childCtx.runId;
+  // issue #1369（评审 BLOCKER-2）：父名册/租约/pending 的键是**引擎 id**（`sub-<uuid>` = `childKey`），不是 DB run id
+  //   （`ticket.run.id`）。用 `childKey` 调 `recordChildTerminal` / 登记 pending / 日志 ⇒ 记录命中、槽位真还。
+  //   （面向 portal DB 的 U2/行状态/claimToken 仍用 `childCtx.runId`，在别的函数里，不在此处。）
+  const runId = childCtx.childKey ?? childCtx.runId;
   if (typeof delegationDir !== 'string' || delegationDir === '' || typeof parentRunId !== 'string' || parentRunId === '') {
     log('warn', 'detached child terminal report skipped (no roster path)', { run_id: runId, parent_run_id: parentRunId ?? null });
     return undefined;
@@ -941,7 +948,7 @@ function reportDetachedChildTerminal(childCtx, { ok, result, error }, deps = {})
  * 返回子 ctx；返回 `null` ⇒ 已在内部直接回父失败（mark-running lease_lost / 装配错 / fork 败）。
  */
 async function startSubagentWorker(ticket, opts) {
-  const { parentCtx, childKey, task, cwd, deadlineMs, deadlineAt, reqId, background, maxConcurrent } = opts;
+  const { parentCtx, childKey, task, cwd, deadlineMs, deadlineAt, reqId, background, maxConcurrent, deliverReservation } = opts;
   const childRunId = ticket.run.id;
   const failParent = (code, message, retryable = false) => {
     if (parentCtx.worker?.connected && reqId != null) {
@@ -973,6 +980,9 @@ async function startSubagentWorker(ticket, opts) {
   ctx.detachedBackground = background === true;
   ctx.delegateMaxConcurrent = maxConcurrent;
   state.runs.set(childRunId, ctx);
+  // issue #1369 M2.3：ctx 已同步入 `state.runs` ⇒ `countSubagentRuns()` 现在数得到它。**同一同步步**
+  // 把预留转成交付（无 await 隔），保证 `countSubagentRuns() + reservedSubagents` 不双算。
+  if (typeof deliverReservation === 'function') deliverReservation();
   // issue #1303 T9（评审 #1322）：**detached 子不记进父的 foregroundChildren**。那个集合的语义是
   // 「父在等这些子」：sweepWatchdog 见非空就给父刷活免死（:1783）、abortRun 会级联停它。
   // 父发出 detached ack 后已不等该子 ⇒ 不该因它免死（否则父挂了也不被 watchdog 处理）。cascade 本来就跳过 detached。
@@ -997,8 +1007,14 @@ async function startSubagentWorker(ticket, opts) {
   // （`$HOME/delegation`，与 worker.js 的 fallback 同一句），别让子 worker 的账本镜像因空值静默不接线。
   ctx.delegationDir = parentCtx.delegationDir ?? delegationRootDir(CFG.home);
   // 先 PUT running（子自己的行、子自己的 token）；lease_lost ⇒ 直接判失、回父。
+  // issue #1369 M2.2（取消竞争）：portal `setRunState`（`internal.js`）对用户 stop 已置 `cancelling` 的行，
+  //   这次**正常** markRunning 回 **200 + `{state:'cancelling', idempotent:true}`**（不抛、不改回 running）；
+  //   已被别处收敛成终态则回 `{state:'finished'|'failed', idempotent:true}`。两种都**不能 spawn**（否则起
+  //   一个 portal 已判取消/终态的孤儿子 worker）。
+  let putState;
   try {
-    await internalRequest('PUT', `/runs/${childRunId}/state`, { body: { state: 'running' }, claimToken: ctx.claimToken });
+    const putRes = await internalRequest('PUT', `/runs/${childRunId}/state`, { body: { state: 'running' }, claimToken: ctx.claimToken });
+    putState = typeof putRes?.data?.state === 'string' ? putRes.data.state : undefined;
   } catch (err) {
     if (err instanceof InternalError && err.code === 'lease_lost') {
       state.runs.delete(childRunId);
@@ -1007,6 +1023,17 @@ async function startSubagentWorker(ticket, opts) {
       return null;
     }
     log('warn', 'subagent mark running failed', { run_id: childRunId, code: err?.code, msg: String(err?.message ?? err) });
+  }
+  // issue #1369 M2.2：PUT 回体 state 已是 cancelling / 终态（非 running）⇒ **不得 spawn**。
+  if (putState && putState !== 'running') {
+    log('warn', 'subagent skip spawn (run cancelling/terminal before spawn)', { run_id: childRunId, put_state: putState, parent_run_id: parentCtx.runId });
+    state.runs.delete(childRunId);
+    parentCtx.foregroundChildren.delete(childRunId);
+    // portal 行已 cancelling/终态 ⇒ **不重复写终态**（留给 reaper / 已有终态收敛）；子未 ack ⇒ 回父一条
+    //   失败，让父侧 runChild 立刻拿到结果（不等兵超时）；replyToParent 会顺带 recordChildTerminal。
+    replyToParent(ctx, { ok: false, error: { code: 'cancelled_before_start', message: `子 run 在启动前已被取消（state=${putState}），未起用`, retryable: false } });
+    cleanupRun(ctx, { archiveRunData: false });
+    return null;
   }
   // #1314 X1/X2：PUT running **之后、spawn 之前**重算权威预算并复检父存活。PUT 自身可能耗掉剩余预算
   //   （X1），await 期间父也可能被 stop 级联把子 ctx abortRun ⇒ dropped（X2）；此时照样 spawn
@@ -1108,14 +1135,16 @@ async function startSubagentWorker(ticket, opts) {
  */
 function subagentCancelRequest(ctx, msg) {
   const reqId = msg.req_id;
-  const childRunId = typeof msg.child_run_id === 'string' ? msg.child_run_id : '';
+  const childKey = typeof msg.child_run_id === 'string' ? msg.child_run_id : ''; // issue #1369：父发来的是引擎 `sub-<uuid>`（childKey），不是 DB run id
   const reply = (payload) => {
     if (ctx.worker?.connected && reqId != null) {
       sendIpc(ctx.worker, { type: MSG.SUBAGENT_CANCEL_RESPONSE, req_id: reqId, ...payload });
     }
   };
-  if (childRunId === '') return reply({ ok: false, reason: 'invalid_message' });
-  const childCtx = state.runs.get(childRunId);
+  if (childKey === '') return reply({ ok: false, reason: 'invalid_message' });
+  // issue #1369（评审 BLOCKER-2）：`state.runs` 以 DB run id 为键，而 `msg.child_run_id` 是引擎 `sub-<uuid>`（childKey）
+  //   ⇒ 旧代码 `state.runs.get(msg.child_run_id)` 生产上恒 not_found。改按 childKey 遍历（childKey 全局唯一）。
+  const childCtx = [...state.runs.values()].find((c) => c.sessionKind === 'subagent' && c.childKey === childKey);
   if (!childCtx
     || childCtx.sessionKind !== 'subagent'
     || childCtx.parentRunId !== ctx.runId        // 跨父越权：只能停本父自己的子
@@ -1191,6 +1220,12 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
     return replyFail('child_capacity_full', `并发子 run 已达上限 ${CFG.childCapacity}`);
   }
   state.reservedSubagents += 1;
+  // issue #1369 M2.3：预留**只占一处**。`ctx` 同步进 `state.runs`（`startSubagentWorker` 里
+  // `state.runs.set` 那一行）时，`countSubagentRuns()` 开始数它；同一同步步里把预留转成交付（
+  // `deliverReservation`），保证 `countSubagentRuns() + reservedSubagents` 在并发/慢 PUT 下不双算。
+  // 未交付（早退/异常）⇒ 下面 `finally` 释放；已交付 ⇒ no-op。
+  let reservationDelivered = false;
+  const deliverReservation = () => { if (!reservationDelivered) { reservationDelivered = true; state.reservedSubagents -= 1; } };
   try {
     // item 6：child cwd **越界校验**（realpath 后必须在父项目目录内或相等）。
     const requestedCwd = typeof msg.cwd === 'string' && msg.cwd !== '' ? msg.cwd : parentCtx.projectDir;
@@ -1270,10 +1305,13 @@ async function subagentRunRequest(parentCtx, msg, deps = {}) {
       parentCtx, childKey, task, cwd: realCwd, deadlineMs, deadlineAt, reqId,
       background: msg.background === true,
       maxConcurrent: Number.isInteger(msg.max_concurrent) && msg.max_concurrent >= 1 ? msg.max_concurrent : undefined,
+      // issue #1369 M2.3：ctx 入 `state.runs` 的**同步点**把预留转成交付（原子，与计数同一同步步）。
+      deliverReservation,
     });
     // 成功（返回子 ctx）或内部已回父失败，这里都不再回包。
   } finally {
-    state.reservedSubagents -= 1;
+    // 未交付（早退 / 抛错 / child_already_running 早返）⇒ 释放预留；已交付（ctx 已在 runs）⇒ no-op。
+    deliverReservation();
   }
 }
 
@@ -2331,13 +2369,19 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
       // issue #1303（评审 #1322 P1-3）：启动父 worker 时先播种它名下仍在跑的 detached 子（RUN_START 之前），
       // 新 worker 首个 reconcile 前 `detachedLive` 就已含它们（否则父崩溃重排后被保留、仍在跑的子会被误判 interrupted）。
       // 评审 #1322 三轮 P1-1：播种条件 = 在跑 OR 待报终态（重试中/耗尽）——后者名册仍 running，且 ctx 可能已从 state.runs 移除。
+      // issue #1369 M2.4（评估）：播种**仍只按本父 `parentRunId === ctx.runId` 分片**，不补别的父的活子。
+      //   理由：`isRunAlive` 三态后，**别的父的活子**在本 worker 里既不在 detachedLive 也不在 knownDead
+      //   ⇒ 答 `undefined` ⇒ 上游 `sweep`/`reconcile` 保守**保留**其租约（不再误回收）。把别的父的子播进本
+      //   worker 的 detachedLive 反而会让它们被当作本 worker「已知活」而错误享受 watchdog 免死/级联语义。
+      //   所以 M2.4 的修复落在 isRunAlive 三态（见 delegation.js），播种面逐字不变（测试：delegation-admission 的 sweep 用例）。
       const liveDetached = new Set();
       for (const c of state.runs.values()) {
         if (c.sessionKind === 'subagent' && c.detachedBackground === true && c.parentRunId === ctx.runId
-          && c.dropped !== true && c.finishing !== true && c.childResultSent !== true) liveDetached.add(c.runId);
+          && c.dropped !== true && c.finishing !== true && c.childResultSent !== true) liveDetached.add(c.childKey ?? c.runId);
       }
+      // issue #1369（评审 BLOCKER-2）：播种发引擎 id（childKey）——宿主 `markChildLive`/`detachedLive` 按引擎 id 记账。
       for (const c of state.detachedPendingTerminal.values()) {
-        if (c.sessionKind === 'subagent' && c.parentRunId === ctx.runId) liveDetached.add(c.runId);
+        if (c.sessionKind === 'subagent' && c.parentRunId === ctx.runId) liveDetached.add(c.childKey ?? c.runId);
       }
       const liveIds = [...liveDetached];
       if (liveIds.length > 0) sendIpc(ctx.worker, { type: MSG.SUBAGENT_LIVE_CHILDREN, child_run_ids: liveIds });

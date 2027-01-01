@@ -47,7 +47,10 @@ function stubSubmit(handler) {
 
 function mk(overrides = {}) {
   const delegationDir = tmpDelegation();
-  const { calls, submitRunRequest } = stubSubmit(overrides.handler ?? (async () => ({ text: 'ok', termination: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 }, rounds: 1 })));
+  const { calls, submitRunRequest } = stubSubmit(overrides.handler ?? (async (req) => req?.background === true
+    // issue #1369 M1：后台派发 agentd 先回**精确 detached ack**（不是终态）；默认 handler 按真实链路给 ack。
+    ? { state: 'running', background: true, detached: true, childRunId: req.childRunId }
+    : { text: 'ok', termination: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 }, rounds: 1 }));
   const logs = [];
   const del = createStationDelegation({
     parentRunId: PARENT,
@@ -418,7 +421,7 @@ test('R18 config：isDelegateEnabled 默认开、显式非 1 关；parseDelegate
 // issue #1303 T9：脱离式后台子（erix-agent 0.40.1 四端口）
 // ---------------------------------------------------------------------------
 test('T9-DETACHED background:true ⇒ execute 立刻返回 detached ack、submitRunRequest 带 background、名册停在 running', async () => {
-  const { del, calls, delegationDir } = mk({ handler: async () => ({ text: '终稿', termination: 'end_turn' }) });
+  const { del, calls, delegationDir } = mk({ handler: async (req) => ({ state: 'running', background: true, detached: true, childRunId: req.childRunId }) });
   const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
   // #261227-08：这个 `background:true` 现在是「写了也白写」（模型面已无此参数），写上只为保留 T9 的原始形状。
   const out = await del.execute({ action: 'run', task: '后台干一件事', cwd: os.tmpdir(), background: true }, ctx);
@@ -438,16 +441,22 @@ test('T9-DETACHED background:true ⇒ execute 立刻返回 detached ack、submit
   assert.equal(row.state, 'running', 'detached 后台子的名册不写终态（running 留给宿主）');
 });
 
-test('T9-ISALIVE isRunAlive：未派发=false、后台派发后=true、派发报错后=false（不探 pid）', async () => {
-  const { del } = mk({ handler: async (req) => ({ __childRunId: req.childRunId }) });
+test('T9-ISALIVE isRunAlive 三态：未派发=undefined、后台派发后=true、明确拒绝=false、不确定(ipc_closed)=true（不探 pid）', async () => {
+  const { del } = mk({ handler: async (req) => ({ state: 'running', background: true, detached: true, childRunId: req.childRunId }) });
   const ctx = buildDelegateContext({ runId: PARENT }, PARENT);
-  assert.equal(del.isRunAlive({ runId: 'sub-never' }), false, '没派发的 runId 不算活');
+  // issue #1369 M2.4：未派发（本进程从未派过，可能是别的父的活子）⇒ **undefined**（fail-safe 保留），
+  // 不再是旧的 false（旧行为会把别的父的活租约当 run-dead 误回收）。
+  assert.equal(del.isRunAlive({ runId: 'sub-never' }), undefined, '未派发 ⇒ undefined（未知⇒不回收）');
   const out = await del.execute({ action: 'run', task: 'x', cwd: os.tmpdir(), background: true }, ctx);
   assert.equal(del.isRunAlive({ runId: out.runId }), true, '后台子派发后 isRunAlive 应为真（本进程已派发生）');
-  // 派发即报错 ⇒ 从存活集出集。
-  const { del: del2 } = mk({ handler: async () => { throw Object.assign(new Error('ipc closed'), { code: 'ipc_closed' }); } });
+  // 明确拒绝（非不确定 code）⇒ 出集并标已知死 ⇒ isRunAlive=false（可回收）。
+  const { del: del2 } = mk({ handler: async () => { throw Object.assign(new Error('child capacity full'), { code: 'child_capacity_full' }); } });
   await del2.runChild({ runId: 'sub-boom', task: 'x', background: true });
-  assert.equal(del2.isRunAlive({ runId: 'sub-boom' }), false, '后台子派发就报错 ⇒ 不再谎报“活”');
+  assert.equal(del2.isRunAlive({ runId: 'sub-boom' }), false, '后台子明确拒绝派发⇒不再谎报“活”（已知死）');
+  // issue #1369 M2.1：不确定 code（ipc_closed ⇒ 子可能已 spawn）⇒ **保留** detachedLive⇒true（不判死）。
+  const { del: del3 } = mk({ handler: async () => { throw Object.assign(new Error('ipc closed'), { code: 'ipc_closed' }); } });
+  await del3.runChild({ runId: 'sub-maybe', task: 'x', background: true });
+  assert.equal(del3.isRunAlive({ runId: 'sub-maybe' }), true, 'ipc_closed（不确定）⇒ 保留存活，不标死');
 });
 
 test('T9-CANCEL 不在 owned 的 runId 的 cancel ⇒ 转交 submitCancelRequest；成功展开、拒绝⇒cancel_failed、未接线⇒not_owned', async () => {
@@ -566,16 +575,16 @@ test('T9-TERMINAL-WIRING worker 处理 SUBAGENT_CHILD_TERMINAL→detachedTermina
   assert.match(WORKER_SRC, /detachedTerminalSink\(\s*msg\.child_run_id\s*\)/, '分支把 child_run_id 交给 sink');
   assert.match(WORKER_SRC, /detachedTerminalSink = \(rid\) => \{ delegation\?\.markChildTerminal\(rid\); \}/, 'sink 接到 markChildTerminal');
   const agentdSrc = fs.readFileSync(path.join(RUNNER_DIR, 'agentd.js'), 'utf8');
-  assert.match(agentdSrc, /type: MSG\.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx\.runId/, 'agentd 在 detached 终态尽力发通知');
+  assert.match(agentdSrc, /type: MSG\.SUBAGENT_CHILD_TERMINAL, child_run_id: childCtx\.childKey \?\? childCtx\.runId/, 'agentd 在 detached 终态尽力发通知（引擎 childKey，非 DB runId——#1369 BLOCKER-2）');
 });
 
 test('T9-SEED-DELEGATION markChildLive 播种使 isRunAlive 为 true（父崩溃重排后新 worker 不再误判 interrupted）', () => {
   const { del } = mk({ handler: async (req) => ({ __childRunId: req.childRunId }) });
-  assert.equal(del.isRunAlive({ runId: 'seeded-child-1' }), false, '未播种 ⇒ false（旧行为：新 worker detachedLive 空）');
+  assert.equal(del.isRunAlive({ runId: 'seeded-child-1' }), undefined, '未播种 ⇒ undefined（issue #1369 三态：新 worker 不认识 ⇒ 未知不回收）');
   del.markChildLive('seeded-child-1');
   assert.equal(del.isRunAlive({ runId: 'seeded-child-1' }), true, '播种后 ⇒ true');
   del.markChildLive(''); del.markChildLive(null); // 空/非法 id 不入集
-  assert.equal(del.isRunAlive({ runId: '' }), false, '空 id 不播种');
+  assert.equal(del.isRunAlive({ runId: '' }), undefined, '空 id 不播种 ⇒ 未知⇒undefined');
 });
 
 test('T9-SEED-STARTRUN-CONSUME 真运行时消费播种：真实 handler 缓存 → 真实 wireDetachedSeedSink flush 进 live 集 → 就绪后直达（四轮测试质量，非源码锁）', () => {
