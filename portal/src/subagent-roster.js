@@ -107,8 +107,9 @@ export function normalizeChildRow(raw) {
   };
 }
 
-// SELECT 口径：联 `chat_sessions`（作用域 = parent_session_id + kind='subagent'）与 `runs`
-// （子 max_attempts=1 ⇒ 每子会话恰一行；仍 `ORDER BY queued_at DESC LIMIT 1` 兜底）。
+// SELECT 口径：联 `chat_sessions`（作用域 = parent_session_id + kind='subagent'）与 `runs`。
+// 一个子 run 一次入队 ⇒ 每子会话一行 `runs`（#1304 T11a 同口径；注意 `max_attempts` 是 `run_queue` 列、
+// 不是 `runs` 列，不能据此断言行数）；仍 `ORDER BY r.queued_at DESC LIMIT 1` 兜底防御意外多行。
 export const CHILD_SELECT_COLUMNS = `
        s.id AS child_session_id, s.parent_run_id, s.cwd,
        r.id AS run_id, r.model, r.termination, r.status, r.error,
