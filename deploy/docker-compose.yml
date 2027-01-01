@@ -307,7 +307,7 @@ services:
       ERIX_SHELL_LIVENESS_MS: ${ERIX_SHELL_LIVENESS_MS:-}
       # issue #1244 切片 8（端口 claim + 非法监听清扫）：三腿与口径同里程碑①（默认段留空，
       # 默认唯一真值在 `runner/agentd.js`：清扫周期 45s / enforce 默认关（warn-only）/ 宽限 5s /
-      # claim 集过期 120s / 事件去重 600s）。`ENFORCE` 的默认关是 rollout 安全口径，宿主设 1 才真杀。
+      # claim 集过期 60s / 事件去重 600s）。`ENFORCE` 的默认关是 rollout 安全口径，宿主设 1 才真杀。
       ERIX_PORT_SWEEP_MS: ${ERIX_PORT_SWEEP_MS:-}
       ERIX_PORT_SWEEP_ENFORCE: ${ERIX_PORT_SWEEP_ENFORCE:-}
       ERIX_PORT_SWEEP_GRACE_MS: ${ERIX_PORT_SWEEP_GRACE_MS:-}
