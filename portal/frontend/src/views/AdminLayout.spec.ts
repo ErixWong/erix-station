@@ -15,6 +15,7 @@ import { useAuthStore } from '../stores/auth';
 import { i18n, setLocale } from '../i18n';
 import { clearLocaleCookie } from '../lib/localeCookie';
 import { routes } from '../router';
+import { ADMIN_EVENTS_PATH } from '../api/ops';
 import { setUserScopeResetListener } from '../lib/userScope';
 
 const ADMIN_WITH_SEAT = {
@@ -574,5 +575,77 @@ describe('AdminLayout 左侧分组侧栏（#818）', () => {
     expect(icons).toHaveLength(6);
     expect(icons.map((icon) => icon.attributes('data-icon'))).toEqual(['users', 'cpu', 'plug', 'sliders', 'activity', 'zap']);
     expect(wrapper.findAll('path').length).toBeGreaterThan(0);
+  });
+});
+
+// ============================ 切片 9 挂账：「运维」事件导航角标（§3.6「…and a nav badge」）============================
+// 只读 `GET /api/admin/events?status=open&page_size=1` 的 `pagination.total` 画角标，三态各钉一条：
+// 计数 >0 ⇒ 画 N；计数 0 ⇒ 不画；请求失败 ⇒ 静默不画、不报错（角标是便利读数，不是承重）。
+// 红线：计数取 total 不取条目数（page_size=1 只回一行，条目数永远骗人）。
+describe('AdminLayout「运维」事件角标（§3.6 nav badge）', () => {
+  function json(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  async function mountWithEvents(eventsBody: unknown, status = 200) {
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push(url);
+      if (url.startsWith(`${ADMIN_EVENTS_PATH}?`)) return json(status, eventsBody);
+      return new Response(null, { status: 204 });
+    }));
+    const auth = useAuthStore();
+    auth.user = ADMIN_WITH_SEAT as never;
+    auth.ready = true;
+    const router = makeRouter();
+    await router.push('/');
+    await router.isReady();
+    const wrapper = mount(AdminLayout, { global: { plugins: [router, i18n] } });
+    await flushPromises();
+    return { wrapper, calls };
+  }
+
+  it('有 open 事件 ⇒「运维」项角标显 N（计数取 pagination.total，不取条目数）', async () => {
+    const { wrapper, calls } = await mountWithEvents({
+      // page_size=1 ⇒ 条目只回一行；总数 7 只在 pagination.total 里。
+      items: [{ id: 'evt_aaaaaaaaaaaaaaaa', status: 'open', title: '任务超时' }],
+      pagination: { page: 1, page_size: 1, total: 7, total_pages: 7 },
+    });
+    const badge = wrapper.get('[data-test="ops-badge"]');
+    expect(badge.text()).toBe('7');
+    // 角标挂在「运维」那一项上（不挂 footer、不挂别的项）
+    expect(wrapper.get('[data-test="nav-link-admin-ops"]').find('[data-test="ops-badge"]').exists()).toBe(true);
+    // 请求恰好 1 次，且带 status=open 与 page_size=1（计数在服务端做，不拉全量列表）
+    const eventCalls = calls.filter((u) => u.startsWith(`${ADMIN_EVENTS_PATH}?`));
+    expect(eventCalls).toHaveLength(1);
+    const params = new URLSearchParams(eventCalls[0].split('?')[1] ?? '');
+    expect(params.get('status')).toBe('open');
+    expect(params.get('page_size')).toBe('1');
+    // 读数不只靠颜色/数字：title 给双语可读文案（中文界面下含计数）
+    expect(badge.attributes('title')).toContain('7');
+  });
+
+  it('open 事件为 0 ⇒ 不画角标（没有欠账不该立一个 0 骗眼睛）', async () => {
+    const { wrapper } = await mountWithEvents({
+      items: [],
+      pagination: { page: 1, page_size: 1, total: 0, total_pages: 0 },
+    });
+    expect(wrapper.find('[data-test="ops-badge"]').exists()).toBe(false);
+  });
+
+  it('请求失败 ⇒ 静默：不画角标也不报错（导航照常 19 项，外壳里没有任何错误态）', async () => {
+    const { wrapper } = await mountWithEvents({ error: { code: 'internal', message: '收件箱读不了' } }, 500);
+    expect(wrapper.find('[data-test="ops-badge"]').exists()).toBe(false);
+    expect(navLinks(wrapper)).toHaveLength(19);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('收件箱读不了');
+  });
+
+  it('回包形状不认识（缺 pagination / total 脏值）⇒ 不拿编出来的数充数，角标不出', async () => {
+    const noPagination = await mountWithEvents({ items: [{ id: 'evt_bbbbbbbbbbbbbbbb', status: 'open' }] });
+    expect(noPagination.wrapper.find('[data-test="ops-badge"]').exists()).toBe(false);
+    const dirtyTotal = await mountWithEvents({ items: [], pagination: { page: 1, page_size: 1, total: '7' } });
+    expect(dirtyTotal.wrapper.find('[data-test="ops-badge"]').exists()).toBe(false);
   });
 });

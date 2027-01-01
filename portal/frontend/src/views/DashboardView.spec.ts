@@ -10,6 +10,8 @@
 //   ④ 搜索/过滤/排序/分页：kind/owner/q/sort 变成 query 参数、翻页带 page；过滤变化页码归 1；
 //      owner 候选项标签走 i18n（zh 全角/en 半角，不写死全角进 en 界面）
 //   ⑤ 只读详情：点「详情」恰好 1 次 GET /api/applications/<id>（走既有接口，不新造）；面板无进入/编辑/审批动作
+//   ⑤b 公开文档区（切片 9 挂账，§4.3）：点详情另发 1 次 GET .../docs；六类固定成行；
+//      markdown 正文走站内渲染出口（**粗** ⇒ <strong>）；缺类显 —；docs 腿失败不牵连详情腿；无编辑入口
 //   ⑥ 最近批准发布：应用名/release_no/批准时刻/短 SHA 逐条渲染；缺值 ⇒ —
 //   ⑦ 双语成对：`dashboard.*` 叶子键 zh/en 一致，zh 真中文、en 真英文
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,7 +27,10 @@ interface Recorded { url: string; method: string; body: unknown }
 type Handler = (call: Recorded) => Response | undefined;
 
 const isDashboardUrl = (url: string) => url === DASHBOARD_PATH || url.startsWith(`${DASHBOARD_PATH}?`);
-const isDetailUrl = (url: string) => url.startsWith('/api/applications/');
+// 详情与文档两条腿各自可寻址（切片 9 挂账后一次点开会发两条 /api/applications/ 前缀的请求，
+// 分类器必须把 `/docs` 从「详情本体」里分出去，否则⑤的「恰好 1 次」判据会被文档腿误伤）。
+const isDetailUrl = (url: string) => url.startsWith('/api/applications/') && !url.endsWith('/docs');
+const isDocsUrl = (url: string) => url.startsWith('/api/applications/') && url.endsWith('/docs');
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -97,6 +102,27 @@ function appDetail(over: Record<string, unknown> = {}): Record<string, unknown> 
   };
 }
 
+/** docDto（逐键照后端 `application-transitions.js` 的 docDto 投影）。 */
+function docRow(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'doc_overview0000001', application_id: 'app_proj0000000000001',
+    doc_type: 'overview', title: '项目概览', content_md: '## 一句话\n\n**要粗**的正文',
+    content_sha256: 'a'.repeat(64), source_commit: null, updated_at: '2026-09-20T10:00:00Z',
+    ...over,
+  };
+}
+
+/** 默认只给两类（overview/links）——缺的四类就该显 —。 */
+function docsBody(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    items: [
+      docRow(),
+      docRow({ id: 'doc_links000000000001', doc_type: 'links', title: '相关链接', content_md: '- [仓库](https://gitea.example/org/gitlight)' }),
+    ],
+    ...over,
+  };
+}
+
 function makeRouter() {
   return createRouter({
     history: createWebHashHistory(),
@@ -114,10 +140,11 @@ async function mountWith(handler: Handler): Promise<{ wrapper: VueWrapper; calls
   return { wrapper, calls };
 }
 
-/** 默认桩：看板两行 + 详情一份。 */
+/** 默认桩：看板两行 + 详情一份 + 文档一份。 */
 function defaultHandler(extra: Handler = () => undefined): Handler {
   return (call) => {
     if (call.method === 'GET' && isDashboardUrl(call.url)) return json(200, dashboardBody());
+    if (call.method === 'GET' && isDocsUrl(call.url)) return json(200, docsBody());
     if (call.method === 'GET' && isDetailUrl(call.url)) return json(200, appDetail());
     return extra(call);
   };
@@ -347,6 +374,10 @@ describe('⑤ 只读详情（走既有 GET /api/applications/:id，不新造接�
     expect(details).toHaveLength(1);
     expect(details[0].url).toBe('/api/applications/app_proj0000000000001');
     expect(details[0].method).toBe('GET');
+    // 文档腿另计 1 次（不新造接口：走审批片已合入的 GET /api/applications/:id/docs）
+    const docsCalls = calls.filter((c) => isDocsUrl(c.url));
+    expect(docsCalls).toHaveLength(1);
+    expect(docsCalls[0].url).toBe('/api/applications/app_proj0000000000001/docs');
 
     expect(text(wrapper, 'dashboard-detail-name')).toBe('GitLight');
     expect(text(wrapper, 'dashboard-detail-summary')).toBe('git 快照与巡检');
@@ -363,12 +394,69 @@ describe('⑤ 只读详情（走既有 GET /api/applications/:id，不新造接�
     const { wrapper } = await mountWith((call) => {
       if (isDashboardUrl(call.url)) return json(200, dashboardBody());
       if (isDetailUrl(call.url)) return json(404, { error: { code: 'not_found', message: '应用不存在' } });
+      if (isDocsUrl(call.url)) return json(404, { error: { code: 'not_found', message: '应用不存在' } });
       return undefined;
     });
     await wrapper.get('[data-test="dashboard-card-detail-app_proj0000000000001"]').trigger('click');
     await flushPromises();
     expect(exists(wrapper, 'dashboard-detail-error')).toBe(true);
     expect(text(wrapper, 'dashboard-detail-error')).toContain('应用不存在');
+  });
+});
+
+describe('⑤b 只读详情公开文档区（切片 9 挂账，§4.3：六类固定成行；markdown 走站内渲染出口；缺类显 —；只读）', () => {
+  const SIX = ['overview', 'requirements', 'design', 'operations', 'decisions', 'links'];
+
+  it('点详情另发恰好 1 次 GET .../docs；六类固定成行全在，有类的标题与正文都渲染', async () => {
+    const { wrapper } = await mountWith(defaultHandler());
+    await wrapper.get('[data-test="dashboard-card-detail-app_proj0000000000001"]').trigger('click');
+    await flushPromises();
+    expect(exists(wrapper, 'dashboard-detail-docs')).toBe(true);
+    for (const docType of SIX) expect(exists(wrapper, `dashboard-detail-doc-${docType}`), docType).toBe(true);
+    expect(text(wrapper, 'dashboard-detail-doc-title-overview')).toBe('项目概览');
+    // markdown 走站内统一出口 `lib/markdown`（不自造渲染器）：**粗** ⇒ <strong>，## 标题 ⇒ <h2>，而不是裸星号
+    const overviewHtml = wrapper.get('[data-test="dashboard-detail-doc-content-overview"]').element.innerHTML;
+    expect(overviewHtml).toContain('<strong>要粗</strong>');
+    expect(overviewHtml).toContain('<h2>');
+    expect(overviewHtml).not.toContain('**要粗**');
+    // links 正文里的 markdown 链接渲染成真链接（href 原样，target/rel 由渲染器白名单口径自带）
+    expect(wrapper.get('[data-test="dashboard-detail-doc-content-links"]').element.innerHTML)
+      .toContain('href="https://gitea.example/org/gitlight"');
+  });
+
+  it('缺类显 —（不拿空壳冒充有正文）；有类不显缺失标记', async () => {
+    const { wrapper } = await mountWith(defaultHandler());
+    await wrapper.get('[data-test="dashboard-card-detail-app_proj0000000000001"]').trigger('click');
+    await flushPromises();
+    for (const docType of ['requirements', 'design', 'operations', 'decisions']) {
+      expect(text(wrapper, `dashboard-detail-doc-missing-${docType}`), docType).toBe('—');
+      expect(exists(wrapper, `dashboard-detail-doc-content-${docType}`), docType).toBe(false);
+    }
+    expect(exists(wrapper, 'dashboard-detail-doc-missing-overview')).toBe(false);
+  });
+
+  it('docs 腿失败不牵连详情腿：docs 500 ⇒ 只有文档区报错（message 原样），简介照常渲染', async () => {
+    const { wrapper } = await mountWith((call) => {
+      if (isDashboardUrl(call.url)) return json(200, dashboardBody());
+      if (isDetailUrl(call.url)) return json(200, appDetail());
+      if (isDocsUrl(call.url)) return json(500, { error: { code: 'internal', message: '文档服务炸了' } });
+      return undefined;
+    });
+    await wrapper.get('[data-test="dashboard-card-detail-app_proj0000000000001"]').trigger('click');
+    await flushPromises();
+    expect(text(wrapper, 'dashboard-detail-docs-error')).toContain('文档服务炸了');
+    expect(text(wrapper, 'dashboard-detail-summary')).toBe('git 快照与巡检');
+    // 出错态不拿六行假「—」冒充「查过且没有」
+    expect(exists(wrapper, 'dashboard-detail-doc-overview')).toBe(false);
+  });
+
+  it('只读：文档区零按钮/零输入（编辑入口都在书架，不在这里）', async () => {
+    const { wrapper } = await mountWith(defaultHandler());
+    await wrapper.get('[data-test="dashboard-card-detail-app_proj0000000000001"]').trigger('click');
+    await flushPromises();
+    const docsSection = wrapper.get('[data-test="dashboard-detail-docs"]');
+    expect(docsSection.findAll('button')).toHaveLength(0);
+    expect(docsSection.findAll('input, textarea, select')).toHaveLength(0);
   });
 });
 

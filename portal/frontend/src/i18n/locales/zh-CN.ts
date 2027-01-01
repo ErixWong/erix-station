@@ -1090,6 +1090,10 @@ export const zhCN = {
       repo: '代码仓库',
       branch: '分支 {branch}',
       latestRelease: '最新已批准发布',
+      // §4.3 只读详情的公开文档区：六类按类固定成行（类名走 appOps.docType.*，不各写一份）；
+      // 缺类显示 —，只读（没有编辑入口）。
+      docsTitle: '公开文档',
+      docsLoading: '正在读取公开文档…',
       readonly: '只读详情：总览不提供编辑/审批/进入会话的动作。',
     },
     releases: {
@@ -1386,6 +1390,8 @@ export const zhCN = {
       noMatch: '没有匹配项',
       collapse: '收起侧栏（只留图标）',
       expand: '展开侧栏',
+      // 切片 9 挂账（§3.6「and a nav badge」）：「运维」项的 open 事件计数角标；计数为 0 或请求失败都不画。
+      opsBadge: '未处理事件 {count}',
     },
     // issue #727 片 2：「工位内容」页（views/AdminSeatContentView.vue + components/AdminTranscript.vue，
     // 契约 §4.22）。只读页：文案里不得出现「发送/停止/上传」这类写侧动词。

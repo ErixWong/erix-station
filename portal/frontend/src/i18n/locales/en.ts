@@ -1091,6 +1091,10 @@ export const en = {
       repo: 'Repository',
       branch: 'Branch {branch}',
       latestRelease: 'Latest approved release',
+      // §4.3 read-only detail's public-docs section: six fixed rows by type (labels reuse appOps.docType.*,
+      // one copy not two); missing types show a dash, read-only (no edit affordance).
+      docsTitle: 'Public documents',
+      docsLoading: 'Loading public documents…',
       readonly: 'Read-only details: the dashboard offers no edit/approval/session actions.',
     },
     releases: {
@@ -1392,6 +1396,9 @@ export const en = {
       noMatch: 'No matches',
       collapse: 'Collapse sidebar (icons only)',
       expand: 'Expand sidebar',
+      // slice-9 follow-up (§3.6 "and a nav badge"): open-event count badge on the Operations item;
+      // never drawn when the count is 0 or the request failed.
+      opsBadge: '{count} open events',
     },
     // issue #727 slice 2: the seat-content page (views/AdminSeatContentView.vue +
     // components/AdminTranscript.vue, contract §4.22). Read-only page: no wording here may use a

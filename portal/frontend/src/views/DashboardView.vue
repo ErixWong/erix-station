@@ -19,9 +19,11 @@ import { api } from '../api';
 import AppIcon from '../components/AppIcon.vue';
 import Pagination from '../components/Pagination.vue';
 import { clampPageOf, normalizePagination } from '../lib/pagination';
+import { renderMarkdown } from '../lib/markdown';
 import { ICON_PATHS } from '../lib/icons';
 import { hasOwnKey } from '../lib/ownValue';
 import { normalizeApplication } from '../api/applications';
+import { DOC_TYPES, fetchApplicationDocs, type ApplicationDoc, type DocType } from '../api/approvals';
 import {
   DASHBOARD_PATH,
   DASHBOARD_SORTS,
@@ -136,26 +138,58 @@ const detail = ref<ReturnType<typeof normalizeApplication>>(null);
 const detailLoading = ref(false);
 const detailError = ref<string | null>(null);
 
+// ── 公开文档区（§4.3 v1：六类 public docs，读侧可见性随应用详情；**只读，无编辑入口**）──
+// 复用审批片已合入的 `fetchApplicationDocs`（`GET /api/applications/:id/docs`）；六类固定成行
+// （口径同 ShelfAppOpsPanel 文档区），缺的类显示 `—`；正文走站内统一 markdown 出口 `lib/markdown`（不自造渲染器）。
+const docs = ref<ApplicationDoc[]>([]);
+const docsLoading = ref(false);
+const docsError = ref<string | null>(null);
+/** 详情面板两条腿的请求代次：切应用/收起后迟到的旧回包不许盖新账（口径同 `load()` 的 loadSeq）。 */
+let detailSeq = 0;
+
 async function openDetail(card: DashboardCard): Promise<void> {
+  const seq = ++detailSeq;
   selected.value = card;
   detail.value = null;
   detailError.value = null;
   detailLoading.value = true;
-  try {
-    detail.value = normalizeApplication(await api(`/api/applications/${encodeURIComponent(card.id)}`));
-  } catch (e) {
-    detail.value = null;
-    detailError.value = errorText(e);
-  } finally {
-    detailLoading.value = false;
-  }
+  docs.value = [];
+  docsError.value = null;
+  docsLoading.value = true;
+  // 两条腿各自收口、互不牵连（口径同 ShelfAppOpsPanel）：文档拉失败不挡详情，反之亦然。
+  const [detailRes, docsRes] = await Promise.allSettled([
+    api(`/api/applications/${encodeURIComponent(card.id)}`),
+    fetchApplicationDocs(card.id),
+  ]);
+  if (seq !== detailSeq) return;
+  detailLoading.value = false;
+  docsLoading.value = false;
+  if (detailRes.status === 'fulfilled') detail.value = normalizeApplication(detailRes.value);
+  else detailError.value = errorText(detailRes.reason);
+  if (docsRes.status === 'fulfilled') docs.value = docsRes.value;
+  else docsError.value = errorText(docsRes.reason);
 }
 
 function closeDetail(): void {
+  detailSeq += 1; // 作废在途回包
   selected.value = null;
   detail.value = null;
   detailError.value = null;
+  docs.value = [];
+  docsError.value = null;
+  docsLoading.value = false;
 }
+
+const docsByType = computed(() => {
+  const map = new Map<DocType, ApplicationDoc>();
+  for (const d of docs.value) map.set(d.docType, d);
+  return map;
+});
+/** 六类固定成行（§3.2 枚举）；缺行 ⇒ 界面画 `—`（「不知道/未创建」不拿空壳冒充正文）。 */
+const docRows = computed(() =>
+  DOC_TYPES.map((docType) => ({ docType, doc: docsByType.value.get(docType) ?? null })),
+);
+const docHtml = (doc: ApplicationDoc): string => renderMarkdown(doc.contentMd);
 
 // ── 卡片图标（画法逐条同 ShelfAppCard：① 预设键 → 站内 SVG；② emoji/短非 ASCII → 文本字形；③ 其余 → kind 回退）──
 const KIND_ICON: Record<DashboardKind, string> = { idea: 'bulb', project: 'folder' };
@@ -410,6 +444,41 @@ const isEmpty = computed(() => !loading.value && loadError.value === null && all
             <p data-test="dashboard-detail-release" class="text-sm text-black/75">{{ releaseText(selected.latestReleaseNo) }}</p>
           </section>
         </template>
+
+        <!-- 公开文档区（§4.3：六类固定成行；只读——没有编辑/新建按钮；缺类 ⇒ —） -->
+        <section data-test="dashboard-detail-docs" class="grid gap-1.5">
+          <h4 class="text-xs font-semibold text-black/55">{{ t('dashboard.detail.docsTitle') }}</h4>
+          <p v-if="docsLoading" data-test="dashboard-detail-docs-loading" class="text-sm text-black/50" role="status">
+            {{ t('dashboard.detail.docsLoading') }}
+          </p>
+          <p v-if="docsError" data-test="dashboard-detail-docs-error" class="syserr text-xs" role="alert">{{ docsError }}</p>
+          <template v-if="!docsLoading && docsError === null">
+            <div
+              v-for="row in docRows"
+              :key="row.docType"
+              :data-test="`dashboard-detail-doc-${row.docType}`"
+              class="grid gap-1 border-t border-black/5 pt-1.5"
+            >
+              <div class="flex flex-wrap items-baseline gap-2">
+                <span class="text-sm">{{ t(`appOps.docType.${row.docType}`) }}</span>
+                <span
+                  v-if="row.doc"
+                  :data-test="`dashboard-detail-doc-title-${row.docType}`"
+                  class="min-w-0 flex-1 truncate text-xs text-black/55"
+                  :title="row.doc.title ?? ''"
+                >{{ row.doc.title ?? dash }}</span>
+                <span v-else :data-test="`dashboard-detail-doc-missing-${row.docType}`" class="text-xs text-black/45">{{ dash }}</span>
+              </div>
+              <!-- eslint-disable-next-line vue/no-v-html —— 站内统一的 markdown 出口（lib/markdown：先整体转义再替换，白名单标签）-->
+              <div
+                v-if="row.doc"
+                :data-test="`dashboard-detail-doc-content-${row.docType}`"
+                class="md-body max-h-40 overflow-auto break-words rounded bg-black/[0.03] p-1.5 text-xs text-black/70"
+                v-html="docHtml(row.doc)"
+              ></div>
+            </div>
+          </template>
+        </section>
         <p data-test="dashboard-detail-readonly" class="text-xs text-black/45">{{ t('dashboard.detail.readonly') }}</p>
       </aside>
     </div>

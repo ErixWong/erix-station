@@ -4,9 +4,11 @@
 // 会让长页面把导航顶出视野）。窄屏（< 900px）自动收成 44px 图标轨，全词提示靠 CSS 的
 // :focus-within / :focus-visible 出（**不是** mouseenter —— 本仓库 #691 的教训：只绑鼠标的
 // 提示键盘用户永远看不到）。
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
+import { api } from '../api';
+import { ADMIN_EVENTS_PATH } from '../api/ops';
 import { useAuthStore } from '../stores/auth';
 // #804：管理台必须自己挂语言切换。它是独立 origin（`admin.<伞域>:<端口>`），偏好不跟用户面共享；
 // 且 #450 边缘隔离之后「先在用户面切好再进来」这条前提已不成立（两个 host 各发一份 SPA）。
@@ -240,6 +242,31 @@ function skipToMain(): void {
 // 窄屏靠 CSS 媒体查询自动收；这一颗是**宽屏上手也能动**的开关（侧栏常驻 210px 时也想看内容区）。
 const rail = ref(false);
 
+// ── 「运维」项的 open 事件角标（§3.6「…and a nav badge」；切片 9 挂账）───────────────
+// 只读计数，不拉列表：`GET /api/admin/events?status=open&page_size=1`（不带 page ⇒ 服务端缺省第 1 页），
+// 取 `pagination.total`（服务端 count(*) 的真实总数，与条目腿的截断无关）。
+// 纪律：计数 0 ⇒ 不画；请求失败 / 形状不认识 ⇒ 静默不画、不报错（角标是便利读数，不是承重——
+// 拿不到就当没有，不许为这一个数字在管理台外壳里挂红色错误态）。
+const openEventCount = ref<number | null>(null);
+
+async function loadOpsBadge(): Promise<void> {
+  try {
+    const raw = await api<unknown>(`${ADMIN_EVENTS_PATH}?status=open&page_size=1`);
+    const p = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>).pagination
+      : null;
+    const total = p !== null && typeof p === 'object' && !Array.isArray(p)
+      ? (p as Record<string, unknown>).total
+      : null;
+    // 只认服务端明说的正整数；缺键/脏值/0 ⇒ null（不画，也不拿编出来的数字充数）。
+    openEventCount.value = typeof total === 'number' && Number.isInteger(total) && total > 0 ? total : null;
+  } catch {
+    openEventCount.value = null; // 静默：收件箱计数拉不到 ⇒ 角标不出，导航照常
+  }
+}
+
+onMounted(() => { void loadOpsBadge(); });
+
 async function onLogout() {
   await auth.logout();
   router.replace('/login');
@@ -322,7 +349,12 @@ async function onLogout() {
                   :class="route.name === item.name
                     ? 'bg-brand/10 font-semibold text-brand'
                     : 'text-black/70 hover:bg-black/5 hover:text-black'"
-                ><span class="nav-label">{{ t(item.label) }}</span></router-link>
+                ><span class="nav-label">{{ t(item.label) }}</span><span
+                  v-if="item.name === 'admin-ops' && openEventCount !== null"
+                  data-test="ops-badge"
+                  class="shrink-0 rounded-full bg-brand/15 px-1.5 py-0.5 text-xs font-medium leading-none text-brand"
+                  :title="t('admin.nav.opsBadge', { count: openEventCount })"
+                >{{ openEventCount }}</span></router-link>
               </li>
             </ul>
           </div>
