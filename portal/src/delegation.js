@@ -214,15 +214,15 @@ export function summarizeActivity(messages) {
 // ---------------------------------------------------------------------------
 
 /**
- * 键 = `childRunId|size|mtimeMs`（设计口径），值 = **不含 `at` / `stale`** 的摘要核心：
- * `at` 每次现取（它就是这条键的一部分，重取零成本），`stale` 来自 DB 的父 run 状态，
- * **不能**进缓存（父终态那一瞬间要立刻反映，缓存里没有）。
+ * 键 = `childSessionId|rowCount|bytes`（#270101-01 DB 读侧；字节数让原地 UPDATE 行数不变也能失效），
+ * 值 = **不含 `at` / `stale`** 的摘要核心：`at` 每次从探针现取（重取零成本），`stale` 恒 `false`
+ * （全后台 + DB 读侧后父 run 终态不再是 stale 判据）。
  *
- * 为什么必须有上限（不写成永不清的 Map）：键里带 `(size,mtime)` ⇒ 子每写一行就多一个新键，
- * 一个长 run 能造出上百条，而**旧键永远不会再命中**（mtime 只往前走）。两道闸：
+ * 为什么必须有上限（不写成永不清的 Map）：键里带 `(rowCount, bytes)` ⇒ 子每写一行就多一个新键，
+ * 一个长 run 能造出上百条，而**旧键永远不会再命中**（行数/字节数只往前走）。两道闸：
  *   · LRU 上限 `ACTIVITY_CACHE_MAX_ENTRIES`（Map 保留插入序 ⇒ 淘汰第一个就是最久未用）；
  *   · TTL `ACTIVITY_CACHE_TTL_MS`：子 run 终态后再没人轮它，靠 TTL 把那些死键收掉。
- * 缓存丢失只意味着「多读一次盘」，不改变任何返回值 ⇒ 测试用 `clearActivityCache()` 保证隔离。
+ * 缓存丢失只意味着「多读一次账本行」，不改变任何返回值 ⇒ 测试用 `clearActivityCache()` 保证隔离。
  */
 export const ACTIVITY_CACHE_MAX_ENTRIES = 256;
 export const ACTIVITY_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -351,9 +351,8 @@ async function resolveScope({ pool, sessionId, userId, parentRunId }) {
   await fetchSession(pool, sessionId, userId);
   assertShape(parentRunId, PARENT_RUN_ID_RE, 'runId', 'runId'); // 形状 400（会话 404 之后，不泄存在性）
   const owned = await pool.query(
-    // 取 `status`（而非旧日的 `SELECT 1`）：同一个查询、同一个行数，只是多一列；保留它是为了与
-    // `resolveScopeWithRunStatus` 的返回形状一致（`parentRunStatus`）。#270101-01 起 `live_count` /
-    // `stale_count` / `activity.stale` 都不再读父 run 状态（全后台子下父终态是常态）。
+    // 仍取 `status` 仅为与 `resolveScopeWithRunStatus` 的返回形状一致（`parentRunStatus`）；#270101-01 起
+    // `live_count` / `stale_count` / `activity.stale` 都不再读父 run 状态（全后台子下父终态是常态）。
     `SELECT status FROM runs WHERE id = $1 AND session_id = $2`,
     [parentRunId, sessionId],
   );
