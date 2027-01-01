@@ -56,6 +56,8 @@ import { readLedgerRows } from './transcript-store.js';
 import { createRecoveryRowStore, appendUserInputTurn } from './transcript-store.js';
 import { maybeWriteSubagentSnapshot } from './subagent-snapshot.js'; // issue #1304 M3 / T12：认领时刻写运行中子 run 快照宿主行
 import { partialOutputs } from './run-partial-buffer.js'; // issue #502 D-4：stream 档正文的进程内缓冲
+import { listHeartbeatPortClaims, sanitizeSweepEvents } from './port-claims.js'; // application-shelf 切片 8：端口 claim 集合下行 + 清扫事件上行
+import { ACTIONS } from '../shared/audit-actions.js'; // 清扫执法事件落 audit_log 的动作名单一真源
 import { enqueueMaterializeChange } from './outbox.js';
 import { attachLoopWatch, sleepCancellable } from './loop-timing.js'; // issue #520
 // issue #646：终态宏意图产生端（M1 终态通知 / M9 完成审查）用宏平台的**唯一认领口**做幂等占位。
@@ -1882,7 +1884,23 @@ export async function heartbeat(pool, { container, user, body, llmGateway = null
   // 口径：缺字段（旧 agentd）⇒ 不碰观测；有字段 ⇒ 对该容器**整批替换**（未观测到的端口自然消失）。
   // **best-effort**：表缺失（新 agentd + 未跑 0022 的库）/权限问题一律吐警告，绝不影响心跳其余语义。
   await recordPortObservations(pool, { container, user, listeners: body?.listeners, log });
-  return { now: now.toISOString(), stop_run_ids: stopRunIds, revoked: false, runs: results, models };
+
+  // application-shelf 切片 8（§10.2）：清扫事件上行（agentd 无 DB，执法留痕经心跳转 audit_log）。
+  // 选 audit_log 而非事件表：§3.6 的 platform_events 是后续切片、今日无表可落；执法事件本质是
+  // 「平台在谁的容器里处置了谁的进程」的运维留痕，与 container.orphan_removed 同类，audit_log 已有
+  // 覆盖闸与管理员读面（§10.2 未决项在此定标，将来事件表落地可归家）。best-effort：失败只警告。
+  await recordSweepEvents(pool, { user, events: body?.sweep_events, log });
+
+  // application-shelf 切片 8（§10.2）：claim 集合下行 —— agentd 无 DB 访问，claim 集只能经心跳载荷下发；
+  // 每次心跳现查 = 「claims change 即刷新」的最简实现。**best-effort**：表缺失（0081 未合入）/读失败
+  // ⇒ port_claims=null ⇒ agentd 按「claim 集合缺失」处理 ⇒ 只告警不杀（§10.2 红线，宁告不误杀）。
+  let portClaims = null;
+  try {
+    portClaims = await listHeartbeatPortClaims(pool, { fdeId: user.id });
+  } catch (err) {
+    log.warn?.(`[internal] port_claims 下行失败（按缺失处理：清扫只告警不杀）：${err?.code || err?.message}`);
+  }
+  return { now: now.toISOString(), stop_run_ids: stopRunIds, revoked: false, runs: results, models, port_claims: portClaims };
 }
 
 /** 心跳 `listeners` 的消毒（容器上报 = 半可信输入）：非法条目丢弃、字符串截断、封顶；非数组 ⇒ null（=「未上报」，与「上报了但都非法」的空数组区分）。 */
@@ -1952,6 +1970,43 @@ async function recordPortObservations(pool, { container, user, listeners, log = 
     }
   } catch (err) {
     log.warn?.(`[internal] port_observations 写入失败（观测层，心跳继续）：${err?.code || err?.message}`);
+  }
+}
+
+/**
+ * 心跳上行 `sweep_events` 落 audit_log（application-shelf 切片 8，§10.2 未决项取 audit_log，理由见
+ * heartbeat() 内注释）。actor=NULL（系统动作，照 container.orphan_removed 同族）；target 只记
+ * `fde:<id>:<port>` 形状。消毒（sanitizeSweepEvents）在前、逐条 best-effort：审计写失败只警告，
+ * 不阻断其余事件与心跳语义（观测/执法留痕层都不许把心跳打成 500）。
+ */
+async function recordSweepEvents(pool, { user, events, log = console }) {
+  const rows = sanitizeSweepEvents(events);
+  if (rows.length === 0) return;
+  const SWEEP_AUDIT_ACTION = {
+    killed: ACTIONS.INTERNAL_PORT_SWEEP_KILLED,
+    warn: ACTIONS.INTERNAL_PORT_SWEEP_WARNED,
+  };
+  for (const ev of rows) {
+    try {
+      await audit(pool, {
+        actorId: null,
+        action: SWEEP_AUDIT_ACTION[ev.event],
+        target: `fde:${user?.id ?? ''}:${ev.port}`,
+        details: {
+          fde: user?.fde_name ?? null,
+          port: ev.port,
+          listen_addr: ev.listen_addr,
+          pid: ev.pid,
+          cwd: ev.cwd,
+          cmd: ev.cmd,
+          reason: ev.reason,
+          signals: ev.signals,
+          at: ev.at,
+        },
+      });
+    } catch (err) {
+      log.warn?.(`[internal] sweep 事件落审计失败（留痕层，心跳继续）：${err?.code || err?.message}`);
+    }
   }
 }
 
