@@ -1078,9 +1078,17 @@ export async function reconcileOnce(pool, config, { docker, log = console } = {}
           stats.rebuilt += 1;
         } else {
           // issue #404：adopt（容器已存在、本轮没创建）同样要让账跟上**实际**镜像。
+          // PR #1394 评审 BLOCKER（择 A 案）：**有差异才写**。此前这条每拍无条件执行（空闲退避下也是
+          // ≤15s 一拍），`updated_at` 年龄恒 ≤15s < 心跳新鲜度阈值 60s ⇒ 「这行什么时候真变过」被对账
+          // 刷成噪音，platform-watchdog `agent_dead` 的启动宽限谓词（`updated_at < cutoff`，见
+          // platform-watchdog.js 文件头）永远成立不了 ⇒ agent 真死也静音——恰在最该报警处失声。
+          // 口径逐字照 internal.js 心跳写面的 `agent_version IS DISTINCT FROM`（「同值不写，否则 15s
+          // 一次的心跳会把 updated_at 刷成噪音」）。右侧重复 SET 表达式 `COALESCE($2, image)`：$2 为空
+          // ⇒ 新值即旧值 ⇒ 不触发、不写。
           await pool.query(
             `UPDATE containers SET image = COALESCE($2, image), updated_at = now()
-              WHERE user_id = $1 AND status <> 'removed'`,
+              WHERE user_id = $1 AND status <> 'removed'
+                AND image IS DISTINCT FROM COALESCE($2, image)`,
             [row.user_id, res.image ?? null],
           );
           // #1339 评审阻断项 2：adopt（本轮没创建）也要幂等补上统一令牌——迁移前旧容器 /
@@ -1092,6 +1100,9 @@ export async function reconcileOnce(pool, config, { docker, log = console } = {}
             }));
           }
           if (res.started) {
+            // PR #1394 评审复核：这条也刷 updated_at，但它只在**本轮真的把容器启动起来**时执行
+            // （ensureFdeContainer 的 started=true 要求 inspect 非 running 且 start 拿到 204/304；
+            // 409「本来就在跑」不算）⇒ 是真实状态变化的时刻，不是每拍噪音，宽限信号语义正确，不加守卫。
             await pool.query(
               `UPDATE containers SET status = 'running', updated_at = now()
                 WHERE user_id = $1 AND status <> 'removed'`,
@@ -1101,6 +1112,8 @@ export async function reconcileOnce(pool, config, { docker, log = console } = {}
           }
         }
         // 兑底：确保 status 收敛到 running。
+        // PR #1394 评审复核：这条谓词自带守卫——`status IN ('creating','stopped','exited')` 命中即
+        // 状态真的在收敛；已是 running 的行不命中 ⇒ 空闲拍 rowCount=0，不刷 updated_at。
         await pool.query(
           `UPDATE containers SET status = 'running', updated_at = now()
             WHERE user_id = $1 AND status IN ('creating','stopped','exited')`,
@@ -1855,7 +1868,8 @@ const BACKOFF_MS = [1000, 2000, 5000, 10000, 30000];
 // **这个循环是空闲开销的头号来源**（不是估的：dev 真库 30.29s 窗口现测 `containers` 被扫 107 次
 // 丩约 40 次写、`fde_networks` 63 次、`users` 133 次，见 `docs/ops/db-idle-load.md` §2 的逐表读数）。
 // 量对得上：对账周期 5s（拍/秒 0.2）× 当时 6 个 FDE × 每 FDE 约 4 条语句（advisory lock
-// + `SELECT 1 FROM fde_networks` + adopt 分支那条无条件 `UPDATE containers SET image=...`
+// + `SELECT 1 FROM fde_networks` + adopt 分支那条 `UPDATE containers SET image=...`（PR #1394 评审后
+// 已带 `image IS DISTINCT FROM` 守卫：同值拍 rowCount=0 不刷 updated_at，但语句本身仍每拍发）
 // + 兼底的 `UPDATE ... status IN (...)`）+ 每拍两次 `readFdeDesired()`。
 // **改后**：本轮没发生任何收敛动作 ⇒ 5000 → 10000 → 15000 封顶（`PROVISIONER_IDLE_BACKOFF_MAX_MS`，
 // 缺省 15000）；发生了一次收敛就退回 5000。
