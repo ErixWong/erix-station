@@ -74,6 +74,7 @@ import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系�
 import * as applicationTransitions from './application-transitions.js'; // #1244 切片 5：kind 跃迁/审批/文档门禁/应用文档（业务全在该模块，本文件只鉴权与透传）
 import { createDuplicateCheck } from './duplicate-check.js'; // #1244 gap 3：§8.3 应用查重的 agent 语义评估生产者（钩子的注入点在此，业务不在本文件）
 import * as appReleases from './application-releases.js'; // #1244 切片 7：发布流（申请/预检/审批/发号），本文件只「匹配+鉴权+转发」
+import * as portClaims from './port-claims.js'; // #1244 切片 8 接线片：端口 claim 的 HTTP 面（本文件同样零 SQL：匹配+鉴权+转发，状态机/可见性全在模块）
 // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）。
 // #1031 第 1 片：`resolveMailLocale`（发信只发单语：账号 locale 优先，NULL 才谈判请求）+ `DEFAULT_LOCALE`（模板表落回键）。
 import { DEFAULT_LOCALE, resolveMailLocale, resolveRequestLocale } from './locale.js';
@@ -1317,6 +1318,12 @@ export function createServer({
         sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
+      if (err instanceof portClaims.PortClaimError) {
+        // #1244 切片 8 接线片：端口 claim 域的错误载体（port-claims.js）——httpStatus/code/en/details
+        // 自带 ⇒ 与 ReleaseError 同形映射，零新映射规则。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        return;
+      }
       log.error?.('[portal] unhandled:', err);
       // #803：兜底文案原来只有英文一种 ⇒ 中文用户看到的 500 是英文。
       if (!res.headersSent) sendJson(res, 500, errorBody('internal', locale === 'en' ? 'internal error' : '服务器内部错误'));
@@ -1852,6 +1859,22 @@ async function routeApi(req, res, ctx, url) {
   const applicationIssuesMatch = pathname.match(/^\/api\/applications\/([^/]+)\/issues$/);
   if (applicationIssuesMatch && req.method === 'GET') {
     return handleListApplicationIssues(req, res, ctx, decodePathSegment(applicationIssuesMatch[1], 'application_id'), url);
+  }
+  // ---- 端口 claim（application-shelf 切片 8 接线片，§10.1）：owner 显式登记（port + launch_command 是
+  // 清扫执法判据）。可见性/越权/状态机全在 port-claims.js（别人的应用 ⇒ 404 不留探测面，§4.1 同口径）。
+  const appPortClaimsMatch = pathname.match(/^\/api\/applications\/([^/]+)\/port-claims$/);
+  if (appPortClaimsMatch) {
+    const applicationId = decodeApplicationId(appPortClaimsMatch[1]);
+    if (req.method === 'GET') return handleListApplicationPortClaims(req, res, ctx, applicationId);
+    if (req.method === 'POST') return handleCreateApplicationPortClaim(req, res, ctx, applicationId);
+  }
+  const appPortClaimRevokeMatch = pathname.match(/^\/api\/applications\/([^/]+)\/port-claims\/([^/]+)\/revoke$/);
+  if (appPortClaimRevokeMatch && req.method === 'POST') {
+    return handleRevokeApplicationPortClaim(req, res, ctx, decodeApplicationId(appPortClaimRevokeMatch[1]), decodeApplicationId(appPortClaimRevokeMatch[2]));
+  }
+  const appPortClaimItemMatch = pathname.match(/^\/api\/applications\/([^/]+)\/port-claims\/([^/]+)$/);
+  if (appPortClaimItemMatch && req.method === 'DELETE') {
+    return handleRevokeApplicationPortClaim(req, res, ctx, decodeApplicationId(appPortClaimItemMatch[1]), decodeApplicationId(appPortClaimItemMatch[2]));
   }
   // 审批工作台（§4.2 业务面）：只回当前 actor 有权审批的（主管看直属下级的 playground_to_idea；admin 看所有 idea_to_project）。
   if (pathname === '/api/approvals/transitions' && req.method === 'GET') {
@@ -2470,6 +2493,16 @@ async function handleAdminApi(req, res, ctx, url) {
   // 只读、**零审计**（每次挂载都发，同 GET /api/admin/prompts 口径）；直接由 AUDIT_ACTIONS 投影，不另拄一份清单。
   if (pathname === '/api/admin/audit/actions' && req.method === 'GET') {
     return handleAdminAuditActions(req, res);
+  }
+
+  // ---- 端口 claim 管理面（application-shelf 切片 8 接线片，§10.1）：列表（status 过滤 + 页码分页）与
+  // pending 的批准/驳回/代撤。鉴权继承本函数顶部的 requireAdmin；状态机与审计全在 port-claims.js。
+  if (pathname === '/api/admin/port-claims' && req.method === 'GET') {
+    return handleAdminListPortClaims(req, res, ctx, url);
+  }
+  const adminPortClaimDecideMatch = pathname.match(/^\/api\/admin\/port-claims\/([^/]+)\/(approve|reject|revoke)$/);
+  if (adminPortClaimDecideMatch && req.method === 'POST') { // audit: 状态变更与审计在 port-claims.js approveClaim/rejectClaim/revokeClaimChecked 同一事务内完成（admin.port_claim_approved / admin.port_claim_rejected / user.port_claim_revoked，admin 代撤按 N2 口径同走 user 命名空间），本层只做鉴权透传。
+    return handleAdminDecidePortClaim(req, res, ctx, decodeApplicationId(adminPortClaimDecideMatch[1]), adminPortClaimDecideMatch[2], session);
   }
 
   // ---- #1244 切片 9（application-shelf §3.6/§4.4）：平台事件收件箱 + 运维视图（全 admin only）。
@@ -4608,7 +4641,10 @@ async function handleAdminListFdePorts(req, res, ctx, session, fdeName) {
  *      isAlignedPreviewBlockStart；**不**把 `preview_port_block_invalid` 直直透给前端，那是开户路径的码）；
  *   ② FDE 名预览域名预算（portalloc 里走 validateFdeNameForHostname）→ 400 `preview_hostname_invalid`（不降级为 warn）；
  *   ③ 目标块 == 当前块 → 200 `{changed:false}`，零写库零入队零审计；
- *   ④ 目标块有**外来**活行 → 409 `preview_port_block_taken`，**禁止**偷偷换成第一个空闲块。
+ *   ④ 目标块有**外来**活行 → 409 `preview_port_block_taken`，**禁止**偷偷换成第一个空闲块；
+ *   ⑤ 本 FDE 还有 `active|pending` 的端口 claim → 409 `port_block_has_active_claims`（B-1，PR #1408 复审：
+ *      改块的释放语句按 fde 整批扫活行，分不出 claim 建的 allocation 行，不拦就会把 claim 的
+ *      `port_allocation_id` 指向已释放行；要改块先 revoke 这些 claim）。
  * 409 的 `retryable=false`：开户路径同码是 retryable（会自动重算下一段），而改块是管理员显式指定的块，
  * 盲试同一段必败 ⇒ 要先换一个起点（口径见 portal.md §4.7a）。
  */
@@ -4639,6 +4675,10 @@ async function handleAdminMoveFdePortsBlock(req, res, ctx, session, fdeName) {
     // 这里只透传。
     if (err?.code === 'preview_port_block_taken') {
       throw new HttpError(409, 'preview_port_block_taken', String(err?.message ?? err), { en: err?.en });
+    }
+    // B-1（PR #1408 复审）：活 claim 拒改块。英文腿同样在抛点处自拼（只有那边能拼出端口列表），这里只透传。
+    if (err?.code === 'port_block_has_active_claims') {
+      throw new HttpError(409, 'port_block_has_active_claims', String(err?.message ?? err), { en: err?.en });
     }
     if (err?.code === 'preview_hostname_invalid') {
       throw new HttpError(400, 'preview_hostname_invalid', String(err?.message ?? err), { details: { field: 'fde_name' }, en: err?.en });
@@ -8234,6 +8274,50 @@ async function handleInternal(req, res, ctx, url) {
     return sendJson(res, 200, result);
   }
 
+  // ---- 端口 claim 的 agent 通道（application-shelf 切片 8 接线片，§10.1/§11）：runner 工具
+  // port.list / port.claim / port.revoke 的落点，**不是 MCP**：容器 token 已在函数头统一验过（
+  // authenticateContainer），身份 = 本容器属主（user.id），body 从不提供身份；能动谁的应用由
+  // claimPort 的跨表一致性判据（claim.fde_id = application.owner_user_id）与 revokeClaimChecked
+  // 的归属判据在模块内 fail-closed。审计在同事务（user.port_claim_created / _revoked）。----
+  if (pathname === '/api/internal/port-claims') {
+    if (req.method === 'GET') {
+      // port.list：本 FDE 的执法相关 claim 集（active+pending，与 U4 心跳下行同形同口径）。只读。
+      const data = await portClaims.listHeartbeatPortClaims(ctx.pool, { fdeId: user.id });
+      return sendJson(res, 200, data);
+    }
+    if (req.method === 'POST') {
+      // port.claim：body `{application_id, port, launch_command}`；≤10 自动 active、超额 pending。
+      requireJson(req);
+      const body = await readJsonBody(req);
+      const data = await portClaims.claimPort(ctx.pool, {
+        fdeId: user.id,
+        applicationId: body?.application_id,
+        port: body?.port,
+        launchCommand: body?.launch_command,
+        requestedBy: user.id,
+        baseDomain: ctx.config.baseDomain,
+        publicBaseUrl: ctx.config.portalPublicBaseUrl ?? null,
+        fdeName: container?.fde_name ?? null,
+        log: ctx.log,
+      });
+      return sendJson(res, 201, data);
+    }
+    throw methodNotAllowed();
+  }
+  if (pathname === '/api/internal/port-claims/revoke') {
+    if (req.method !== 'POST') throw methodNotAllowed();
+    requireJson(req);
+    const body = await readJsonBody(req);
+    const data = await portClaims.revokeClaimChecked(ctx.pool, {
+      claimId: body?.claim_id,
+      applicationId: body?.application_id ?? null,
+      actorId: user.id,
+      reason: typeof body?.reason === 'string' && body.reason.trim() !== '' ? body.reason.trim() : null,
+      log: ctx.log,
+    });
+    return sendJson(res, 200, data);
+  }
+
   // 子 agent 会话（issue #1288，docs/design/subagent-sessions.md §5）：worker 经 agentd 为 `delegate` 的
   // 一个子 run 领本站身份（子会话 + 子 run + **已认领**的队列行，三条 INSERT 同事务）。
   // 容器 token 已在 `handleInternal` 开头统一验过；**父 run 的 `X-Claim-Token` 才是派生资格**（fence：
@@ -8693,6 +8777,100 @@ async function handleListApplicationIssues(req, res, ctx, applicationId, url) {
   const status = url.searchParams.get('status') ?? 'open';
   const data = await applicationTransitions.listApplicationIssues({
     pool: ctx.pool, actorId: session.user.id, applicationId, status,
+  });
+  return sendJson(res, 200, data);
+}
+
+// ---- 端口 claim HTTP 面（application-shelf 切片 8 接线片，§10.1）。本文件零 SQL：鉴权 + 转发；
+// 状态机/预留唯一/配额/审计全在 port-claims.js（假 pool 单测钉语义）。----
+
+/**
+ * POST /api/applications/:id/port-claims → 201（owner 显式登记）：body `{port, launch_command}`。
+ * ≤10 active 自动通过、超额落 pending 走审批（claimPort 同事务判）；同应用重登同端口幂等
+ * （响应体 `idempotent:true`，同 201）。owner/归档/预留冲突等全部由模块抛 PortClaimError 映 4xx。
+ */
+async function handleCreateApplicationPortClaim(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const data = await portClaims.claimPort(ctx.pool, {
+    fdeId: session.user.id,
+    applicationId,
+    port: body?.port,
+    launchCommand: body?.launch_command,
+    requestedBy: session.user.id,
+    baseDomain: ctx.config.baseDomain,
+    publicBaseUrl: ctx.config.portalPublicBaseUrl ?? null,
+    fdeName: session.user.fde_name ?? null,
+    log: ctx.log,
+  });
+  return sendJson(res, 201, data);
+}
+
+/** GET /api/applications/:id/port-claims → 本应用全部 claim（含终态历史）；owner/admin 可见，第三方 404。只读零审计。 */
+async function handleListApplicationPortClaims(req, res, ctx, applicationId) {
+  const session = await requireSession(req, ctx);
+  const data = await portClaims.listApplicationPortClaims(ctx.pool, {
+    applicationId,
+    actorId: session.user.id,
+    actorIsAdmin: session.user.is_admin === true,
+  });
+  return sendJson(res, 200, data);
+}
+
+/**
+ * POST /api/applications/:id/port-claims/:claimId/revoke 与 DELETE /api/applications/:id/port-claims/:claimId
+ * ⇒ 撤销（active|pending 均可）：owner 只能撤自己的；admin 代撤同路（审计按 N2 口径走 user 命名空间）。
+ * 越权/别人的应用/不属于本应用 ⇒ 404（查无口径，不留探测面）。
+ */
+async function handleRevokeApplicationPortClaim(req, res, ctx, applicationId, claimId) {
+  const session = await requireSession(req, ctx);
+  const data = await portClaims.revokeClaimChecked(ctx.pool, {
+    claimId,
+    applicationId,
+    actorId: session.user.id,
+    actorIsAdmin: session.user.is_admin === true,
+    log: ctx.log,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** GET /api/admin/port-claims?status=&page=&page_size=（§1.3 页码式）。鉴权继承 handleAdminApi 顶部的 requireAdmin。只读零审计。 */
+async function handleAdminListPortClaims(req, res, ctx, url) {
+  const data = await portClaims.listAdminPortClaims(ctx.pool, {
+    status: url.searchParams.get('status'),
+    page: url.searchParams.get('page'),
+    pageSize: url.searchParams.get('page_size'),
+  });
+  return sendJson(res, 200, data);
+}
+
+/**
+ * POST /api/admin/port-claims/:id/(approve|reject|revoke)（仅 admin，入口已 requireAdmin）：
+ * body `{note?}`（approve/reject 的审批备注落 decision_note；revoke 同键当撤销理由）。非 pending ⇒ 409。
+ */
+async function handleAdminDecidePortClaim(req, res, ctx, claimId, action, session) {
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const note = typeof body?.note === 'string' && body.note.trim() !== '' ? body.note.trim() : null;
+  const log = ctx.log;
+  if (action === 'approve') {
+    const data = await portClaims.approveClaim(ctx.pool, {
+      claimId,
+      decidedBy: session.user.id,
+      note,
+      baseDomain: ctx.config.baseDomain,
+      publicBaseUrl: ctx.config.portalPublicBaseUrl ?? null,
+      log,
+    });
+    return sendJson(res, 200, data);
+  }
+  if (action === 'reject') {
+    const data = await portClaims.rejectClaim(ctx.pool, { claimId, decidedBy: session.user.id, note, log });
+    return sendJson(res, 200, data);
+  }
+  const data = await portClaims.revokeClaimChecked(ctx.pool, {
+    claimId, actorId: session.user.id, actorIsAdmin: true, reason: note, log,
   });
   return sendJson(res, 200, data);
 }

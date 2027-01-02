@@ -28,10 +28,46 @@ import { newId } from './id.js';
 import { isPreviewPortInPool, PREVIEW_PORT_POOL_START, PREVIEW_PORT_POOL_END } from './previewpool.js';
 import { buildHostname, previewUrl } from './projects.js';
 import { enqueueMaterializeChange, enqueueRouteChange } from './outbox.js';
+import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js';
 import { ACTIONS } from '../shared/audit-actions.js';
 
 /** 每 FDE 的 active claim 自动通过上限（§10.1「≤10 自动 active」，超额进 pending）。 */
 export const PORT_CLAIM_ACTIVE_AUTO_LIMIT = 10;
+
+/**
+ * claim 域错误载体（#1244 切片 8 接线片）：`httpStatus` 随 code 自带 ⇒ http.js 的 catch 链与
+ * ApplicationError/MacroError 同形映射（零新映射规则）。`code`/`en`/`cause` 三格与接线前逐字一致
+ * （port-claims.test.js 钉的就是这三格），只是从「裸 Error + 手挂属性」换成带类型的载体。
+ */
+export class PortClaimError extends Error {
+  constructor(code, message, { httpStatus = 400, en = undefined, details = undefined, cause = undefined } = {}) {
+    super(message, cause ? { cause } : undefined);
+    this.name = 'PortClaimError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+    if (en !== undefined) this.en = en;
+    if (details !== undefined) this.details = details;
+  }
+}
+
+/** code → HTTP 状态（§10.1 的错误面：400 参数 / 404 查无 / 403 越权 / 409 状态机与预留冲突）。 */
+export const PORT_CLAIM_HTTP_STATUS = Object.freeze({
+  port_claim_invalid_args: 400,
+  port_claim_application_not_found: 404,
+  port_claim_not_found: 404,
+  port_claim_owner_mismatch: 403,
+  port_claim_bad_status: 409,
+  port_claim_reserved: 409,
+  // S2（PR #1408 评审）：claim 与 FDE 预览块共用 `port_allocations`（同 `(fde_id, port)` 活行唯一索引、
+  // 同号池）⇒ claim **绝不复用**既有活行（否则撤销 claim 会把预览块的行置 released、挖掉一个端口位）。
+  port_claim_allocation_conflict: 409,
+  // B-1（PR #1408 复审）：「本 FDE 还有 `active|pending` claim ⇒ 管理员改块被拒」。抱点在
+  // `portalloc.js` 的 `moveFdePreviewBlock`（走 `portsError` + `http.js` 重包链，不走本表），
+  // 这里登记只为「同一码在 claim 侧也查得到状态」，`claimError` 本身不会用这个码。
+  port_block_has_active_claims: 409,
+  port_claim_launch_command_drift: 409,
+  port_claim_application_archived: 409,
+});
 
 /** claim 状态机（§3.4）：active+pending 预留端口；rejected/revoked 不占位。 */
 export const PORT_CLAIM_STATUSES = Object.freeze(['pending', 'active', 'rejected', 'revoked']);
@@ -48,11 +84,9 @@ export const PORT_CLAIM_LAUNCH_COMMAND_MAX = 512;
 export const PORT_CLAIM_ROUTE_AGGREGATE = 'port_allocation';
 
 function claimError(code, message, en, cause) {
-  const err = new Error(message);
-  err.code = code;
-  if (en !== undefined) err.en = en;
-  if (cause) err.cause = cause;
-  return err;
+  return new PortClaimError(code, message, {
+    httpStatus: PORT_CLAIM_HTTP_STATUS[code] ?? 400, en, cause,
+  });
 }
 
 function invalidArgs(message, en) {
@@ -134,7 +168,19 @@ async function ensureActiveAllocation(client, { fdeId, fdeName, baseDomain, publ
     `SELECT id FROM port_allocations WHERE fde_id = $1 AND port = $2 AND state <> 'released'`,
     [fdeId, port],
   );
-  if (sel.rows?.length > 0) return { id: sel.rows[0].id, created: false, hostname };
+  if (sel.rows?.length > 0) {
+    // S2（PR #1408 评审）：DO NOTHING 命中的既有活行**不是本次 claim 建的**（典型 = 该端口是 FDE 预览块
+    // 成员）。复用它 ⇒ 本 claim 撤销时 `revokeClaim` 会把这行置 `released` 并撤 active preview_grants，
+    // 顺带挖掉预览块一个端口位。fail-closed：拒绝复用。
+    // B-1（PR #1408 复审）：**不要建议「先移动预览块腾位」**——`moveFdePreviewBlock` 现在对本 FDE 只要
+    // 有 active/pending claim 就一律 409 `port_block_has_active_claims`（它按 fde 整批释放，分不出 claim 行），
+    // 而走到本分支的 FDE 恰恰正拿着 claim ⇒ 那条建议是死路。唯一的出路就是换端口。
+    throw claimError(
+      'port_claim_allocation_conflict',
+      `端口 ${port} 在 FDE ${fdeId} 已有活 allocation 行（如预览块端口），claim 不复用既有 allocation（撤销会连带释放预览位）：请换一个端口`,
+      `port ${port} already has a live allocation row for fde ${fdeId} (e.g. a preview-block port): claims never reuse an existing allocation (revoking one would release the preview slot); pick another port`,
+    );
+  }
   throw claimError(
     'port_claim_reserved',
     `端口 ${port} 的 allocation 写入被并发事务抢占（DO NOTHING 未命中且活行不可见）：请重试本次 claim`,
@@ -179,10 +225,12 @@ export async function claimPort(pool, {
       throw claimError('port_claim_application_not_found', `application ${applicationId} 不存在（claim 必须挂在注册应用上）`, `application ${applicationId} does not exist`);
     }
     if (appRow.owner_user_id !== fdeId) {
+      // S-2（PR #1408 复审）：文案**不带 `appRow.owner_user_id`**——这条 403 任何登录用户对任意
+      // application id POST 就能拿到，拼上属主 uuid = 把「这个应用属于谁」当免费情报送出去（探测面）。
       throw claimError(
         'port_claim_owner_mismatch',
-        `application ${applicationId} 的 owner 是 ${appRow.owner_user_id}，不是 claim 的 fde_id=${fdeId}（§10.1 跨表一致性）`,
-        `application ${applicationId} is owned by ${appRow.owner_user_id}, not the claiming fde_id=${fdeId}`,
+        `application ${applicationId} 的 owner 不是 claim 的 fde_id=${fdeId}（§10.1 跨表一致性）`,
+        `application ${applicationId} is not owned by the claiming fde_id=${fdeId} (§10.1 cross-table consistency)`,
       );
     }
     if (appRow.status === 'archived') {
@@ -348,7 +396,7 @@ export async function approveClaim(pool, { claimId, decidedBy = null, note = nul
       actorId: decidedBy,
       action: ACTIONS.ADMIN_PORT_CLAIM_APPROVED,
       target: `fde:${claim.fde_id}:${claim.port}`,
-      details: { application_id: claim.application_id, port: Number(claim.port), note },
+      details: { application_id: claim.application_id, port: Number(claim.port), allocation_id: alloc.id, note },
     });
     await client.query('COMMIT');
     log.log?.(`[port-claims] claim=${claimId} pending → active（管理员批准，可超 ${PORT_CLAIM_ACTIVE_AUTO_LIMIT} 上限）`);
@@ -538,3 +586,132 @@ export function sanitizeSweepEvents(raw) {
   }
   return out;
 }
+
+// ---------------------------------------------------------------------------
+// HTTP 接线面（#1244 切片 8 接线片）：列表 / 单行读 / 带权限撤销 / active claims 的路由派生。
+// 口径与上面状态机家族一致：**SQL 只在模块**，http.js 只鉴权与转发；假 pool 直测本模块。
+// ---------------------------------------------------------------------------
+
+/** 读面 DTO：写面 toClaimDto 的八键 + 撤销/审批留痕（decided_*、requested_by、created_at）。 */
+function toClaimReadDto(row) {
+  return {
+    ...toClaimDto(row),
+    requested_by: row.requested_by ?? null,
+    decided_by: row.decided_by ?? null,
+    decided_at: row.decided_at ?? null,
+    decision_note: row.decision_note ?? null,
+    created_at: row.created_at ?? null,
+  };
+}
+
+const CLAIM_READ_COLUMNS = `id, fde_id, application_id, port_allocation_id, port, launch_command, status,
+        requested_by, decided_by, decided_at, decision_note, created_at`;
+
+/** 应用存在性 + owner 校验（读面用；查无 ⇒ 404 `port_claim_application_not_found`）。 */
+async function assertApplicationReadable(clientOrPool, { applicationId, actorId, actorIsAdmin }) {
+  const r = await clientOrPool.query(
+    `SELECT id, owner_user_id, status FROM applications WHERE id = $1`,
+    [applicationId],
+  );
+  const row = r.rows?.[0];
+  if (!row) {
+    throw claimError('port_claim_application_not_found', `application ${applicationId} 不存在`, `application ${applicationId} does not exist`);
+  }
+  // owner/admin 之外 ⇒ 404（§4.1 口径：claim 是 owner 私域数据，不给第三方留探测面，与 archived 同格）。
+  if (row.owner_user_id !== actorId && actorIsAdmin !== true) {
+    throw claimError('port_claim_application_not_found', `application ${applicationId} 对本actor 不可见（查无口径）`, `application ${applicationId} is not visible to this actor (answered as not-found)`);
+  }
+  return row;
+}
+
+/**
+ * **GET /api/applications/:id/port-claims**：本应用的全部 claim（含终态历史，port 升序）。
+ * 可见性：owner 与 admin；第三方一律 404（不留探测面）。只读、零审计。
+ */
+export async function listApplicationPortClaims(clientOrPool, {
+  applicationId, actorId, actorIsAdmin = false,
+} = {}) {
+  if (!applicationId || !actorId) throw invalidArgs('applicationId/actorId required', 'applicationId/actorId are required');
+  await assertApplicationReadable(clientOrPool, { applicationId, actorId, actorIsAdmin });
+  const r = await clientOrPool.query(
+    `SELECT ${CLAIM_READ_COLUMNS} FROM application_port_claims
+      WHERE application_id = $1 ORDER BY port ASC, created_at DESC`,
+    [applicationId],
+  );
+  return { items: (r.rows ?? []).map(toClaimReadDto) };
+}
+
+/** 按 id 读单条 claim（撤销/审批前先取行拿 fde_id 做越权判定）；查无 ⇒ null（调用方映 404）。 */
+export async function getPortClaimById(clientOrPool, { claimId } = {}) {
+  if (!claimId) throw invalidArgs('claimId required', 'claimId is required');
+  const r = await clientOrPool.query(
+    `SELECT ${CLAIM_READ_COLUMNS} FROM application_port_claims WHERE id = $1`,
+    [claimId],
+  );
+  const row = r.rows?.[0];
+  return row ? toClaimReadDto(row) : null;
+}
+
+/**
+ * **GET /api/admin/port-claims**：跨 FDE 列表（status 过滤 + 页码分页，§1.3 口径同 audit 面）。
+ * `status` 非法 ⇒ 400；缺省 = 全状态。附 `fde_name`（管理台要认人）。只读、零审计。
+ */
+export async function listAdminPortClaims(pool, {
+  status = null, page = null, pageSize = null,
+} = {}) {
+  if (status !== null && status !== '' && !PORT_CLAIM_STATUSES.includes(status)) {
+    throw invalidArgs(
+      `status 只能是 ${PORT_CLAIM_STATUSES.join('|')} 或留空`,
+      `status must be one of ${PORT_CLAIM_STATUSES.join('|')} or empty`,
+    );
+  }
+  const p = parsePageNumber(page);
+  const ps = parsePageSize(pageSize);
+  const where = status ? 'WHERE c.status = $1' : '';
+  const baseParams = status ? [status] : [];
+  const cnt = await pool.query(
+    `SELECT count(*)::int AS total FROM application_port_claims c ${where}`,
+    baseParams,
+  );
+  const total = Number(cnt.rows?.[0]?.total ?? 0);
+  const r = await pool.query(
+    `SELECT ${CLAIM_READ_COLUMNS.split(',').map((c) => `c.${c.trim()}`).join(', ')}, u.fde_name
+       FROM application_port_claims c
+       LEFT JOIN users u ON u.id = c.fde_id
+       ${where}
+      ORDER BY c.created_at DESC, c.id DESC
+      LIMIT $${baseParams.length + 1} OFFSET $${baseParams.length + 2}`,
+    [...baseParams, ps, (p - 1) * ps],
+  );
+  return {
+    items: (r.rows ?? []).map((row) => ({ ...toClaimReadDto(row), fde_name: row.fde_name ?? null })),
+    pagination: paginationOf({ page: p, pageSize: ps, total }),
+  };
+}
+
+/**
+ * **带越权判据的撤销**（owner 撤自己的 / admin 代撤；revokeClaim 本身只管状态机）：
+ * 先读行（查无 ⇒ 404），`fde_id` 对不上且非 admin ⇒ 404（与读面同口径：不给别人的 claim 留探测面），
+ * 通过后转 revokeClaim（allocation 释放、派生链、审计都在那一笔事务里）。
+ */
+export async function revokeClaimChecked(pool, {
+  claimId, actorId, actorIsAdmin = false, applicationId = null, reason = null, log = console,
+} = {}) {
+  const claim = await getPortClaimById(pool, { claimId });
+  if (!claim) {
+    throw claimError('port_claim_not_found', `claim ${claimId} 不存在`, `claim ${claimId} does not exist`);
+  }
+  // 路径里的应用与 claim 不同行 ⇒ 同「查无」口径（不给别人的应用套一个 claim 号碰运气）。
+  if (applicationId && claim.application_id !== applicationId) {
+    throw claimError('port_claim_not_found', `claim ${claimId} 不属于应用 ${applicationId}（查无口径）`, `claim ${claimId} does not belong to application ${applicationId} (answered as not-found)`);
+  }
+  if (claim.fde_id !== actorId && actorIsAdmin !== true) {
+    throw claimError('port_claim_not_found', `claim ${claimId} 不存在或不属于本actor（查无口径）`, `claim ${claimId} does not exist or belongs to another actor (answered as not-found)`);
+  }
+  return revokeClaim(pool, { claimId, actorId, reason, log });
+}
+
+// 路由派生（M3 曾在此：routesFromActiveClaims / listActiveClaimRoutes / regenerateRoutesFromActiveClaims）
+// 已由 `port_allocation` outbox 承担：claimPort/approveClaim/revokeClaim 在同一事务里
+// `enqueueAllocationDerivation` 写 route/materialize outbox，`routes.js#readRouteDesiredState`（routes.js:636-643）
+// 现查 `port_allocations WHERE state <> 'released'` ⇒ 路由恒跟着 claim 走，PR #1408 评审 B2 删除死代码。

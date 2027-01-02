@@ -75,6 +75,10 @@ import { platformSkillsDir } from './lib/skill-snapshot.js';
 // 目录来自平台（经 agentd 代取），**只有 `mcp` 一个网关工具**；装配失败只降级成「本次 run 无 MCP」，
 // 绝不允许把 run 打死（与 notes/skills 同口径）。
 import { createMcpPlatformTool, renderMcpCatalogSection, MCP_GATEWAY_TOOL } from './lib/mcp-platform-tool.js';
+// application-shelf 切片 8（§10.1/§11）：端口 claim 的三个 runner 工具 `port.list` / `port.claim` /
+// `port.revoke`。与 MCP 同口径「worker 不持凭据」：调用走 `MSG.PORT_TOOLS_CALL`，由 agentd 代发
+// internal API（身份 = 容器属主，portal 侧 fail-closed）；一切失败内化成工具结果，不抛宿主异常。
+import { createPortTools, PORT_TOOL_NAMES } from './lib/port-tools.js';
 import { renderRoleSection } from './lib/role-context.js';
 
 // issue #64（R2）：system prompt 为 runToolLoop 合法顶层选项（erix-llm-kit
@@ -243,8 +247,11 @@ process.on('message', (msg) => {
       break;
     // 切片 3（MCP 平台）：目录回包与调用回包都是「整条消息」resolve（归一化在调用方，
     // 它需要 ok / servers / result / error 四个字段，只递 result 会丢掉降级信息）。
+    // 切片 8（端口 claim）：`PORT_TOOLS_CALL_RESPONSE` 同形——agentd 回 `{req_id, ok, data}` 或
+    // `{req_id, ok:false, error:{code,message}}`，port-tools.js 需要 ok/error 两格做失败内化。
     case MSG.MCP_CATALOG_RESPONSE:
-    case MSG.MCP_PLATFORM_CALL_RESPONSE: {
+    case MSG.MCP_PLATFORM_CALL_RESPONSE:
+    case MSG.PORT_TOOLS_CALL_RESPONSE: {
       const p = pendingStore.get(msg.req_id);
       if (p) {
         pendingStore.delete(msg.req_id);
@@ -1234,6 +1241,18 @@ async function startRun(msg) {
       });
     }
   }
+  // application-shelf 切片 8（§10.1/§11）：端口 claim 工具装配（port.list / port.claim / port.revoke）。
+  // 与 MCP 同口径「worker 不持容器 token」：调用经 `MSG.PORT_TOOLS_CALL` 由 agentd 代发 internal API；
+  // 装配本身零 IO（目录不用代取），审查 run / 子 run 不给（工具面隔离，同 mcp/recall 三面口径）。
+  const portTools = (reviewOnly || isSubagent) ? null : createPortTools({
+    callInternal: (tool, args) => ipcRequest(MSG.PORT_TOOLS_CALL, { run_id: runId, tool, args }),
+    log: (level, text, extra) => sendIpc(process, {
+      type: MSG.LOG, run_id: runId, level,
+      msg: extra && Object.keys(extra).length > 0
+        ? `${text} ${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join(' ')}`
+        : text,
+    }),
+  });
   // 工单 261204-09 / 261204-10：recall 工具 + recallProvider 端口装配（纯 helper 见上方 `buildRecallAssembly`）。
   //   `foldSlot` **取自容器 config.json 的 `fold` 槽**（`resolve('fold')`，与主 provider 同一个实例、同一个文件）——
   //   心跳下行里没有 fold（`parseHeartbeatModels` 只认 main/embedding/vision），但 portal 的 `renderConfigJson`
@@ -1270,6 +1289,8 @@ async function startRun(msg) {
           ...(mcpPlatformTool ? mcpPlatformTool.schemas : []),
           // 工单 261204-09 / 261204-10：两个 recall 工具；审查 run 已在上面的 `filterReviewSchemas` 分支隔掉。
           ...recallUse.schemas,
+          // 切片 8：端口 claim 三工具（审查/子 run 的 portTools === null ⇒ 一个 schema 字节都不多带）。
+          ...(portTools ? portTools.schemas : []),
         ],
     scenes: (reviewOnly || isSubagent) ? [] : [...skillScenes],
   });
@@ -1329,6 +1350,12 @@ async function startRun(msg) {
       return mcpPlatformTool.executeTool(options.name, options.input, {
         signal: options.signal, runId,
       });
+    }
+    // application-shelf 切片 8（端口 claim）：`port.list` / `port.claim` / `port.revoke`。
+    // 同为**独立分支**：port-tools.js 永远返回工具结果（失败内化，不抛），执行经 IPC 由 agentd 代发。
+    // 审查/子 run 的 portTools === null ⇒ 不路由；子 run 另有上方 declaredToolNames 白名单兜底。
+    if (portTools !== null && PORT_TOOL_NAMES.includes(options.name)) {
+      return portTools.executeTool(options.name, options.input);
     }
     // 工单 261204-09 / 261204-10：`recall_read`（零模型成本）吃结构化 options；`recall_ask`（花钱的子代理）要把
     //   signal 搭进 context（引擎把它放在顶层 options.signal，run-snapshot-executor.js:298，而子代理读

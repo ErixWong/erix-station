@@ -61,6 +61,13 @@ export const MSG = {
    * ⇒ `MCP_PLATFORM_CALL_RESPONSE`。worker 不持 token、也看不到平台凭据。
    */
   MCP_PLATFORM_CALL: 'mcp_platform_call',
+  /**
+   * application-shelf 切片 8（§10.1/§11）：worker → agentd，代跑一次**端口 claim runner 工具**调用
+   * （`port.list` / `port.claim` / `port.revoke`，**不是 MCP**）。同 MCP 代发的理由：worker 不持
+   * per-container token。`{ run_id, tool, args }` ⇒ agentd 代发 `GET/POST /api/internal/port-claims*`
+   * ⇒ `PORT_TOOLS_CALL_RESPONSE`（`{req_id, ok, data}` 或 `{req_id, ok:false, error:{code,message}}`）。
+   */
+  PORT_TOOLS_CALL: 'port_tools_call',
   // agentd → worker
   RUN_START: 'run_start',
   STORE_RESPONSE: 'store_response',
@@ -105,6 +112,12 @@ export const MSG = {
    * `error.message` 只含错误码/短描述，**不含 args、不含结果正文**。
    */
   MCP_PLATFORM_CALL_RESPONSE: 'mcp_platform_call_response',
+  /**
+   * application-shelf 切片 8：agentd → worker，代 portal 回一次端口 claim 工具调用的结果。
+   * `{ ok, data }`（成功，`data` = portal internal 端点的响应体）或 `{ ok:false, error:{ code, message } }`。
+   * `data`/`error.message` 不含容器 token、不含堆栈。
+   */
+  PORT_TOOLS_CALL_RESPONSE: 'port_tools_call_response',
 };
 
 /**

@@ -47,6 +47,7 @@ import {
   PREVIEW_PORT_POOL_START,
   previewBlockPorts,
   listFdePreviewPorts,
+  listOccupiedPreviewPorts,
   resolveFdeByName,
   moveFdePreviewBlock,
   provisionFdePreviewPorts,
@@ -97,10 +98,13 @@ function seedGrant(grant) {
 }
 
 class PortsStore {
-  constructor({ users = [], rows = [], grants = [] } = {}) {
+  constructor({ users = [], rows = [], grants = [], claims = [] } = {}) {
     this.users = users;                                     // [{id, fde_name}]
     this.rows = rows.map((row, i) => ({ run_id: null, released_at: null, id: `pa-${i + 1}`, ...row }));
     this.grants = grants.map((grant, i) => seedGrant({ id: `pg-${i + 1}`, ...grant }));
+    // B-1（PR #1408 复审）：`application_port_claims` 的内存表（只建模改块路径要看的那几列）。
+    // 默认空⇒ 既有搬迁测试逐字不变；seed 一条活 claim 就能钉「改块被 409 拒」。
+    this.claims = claims.map((claim, i) => ({ status: 'active', port_allocation_id: null, id: `apc-${i + 1}`, ...claim }));
     this.seq = [];                                          // SQL 前 3 段，逐序（④ 的顺序断言）
     this.writes = [];                                       // 真正改过库的语句（⑥⑧ 的「零 SQL 写」）
     this.outbox = { route: [], materialize: [] };
@@ -122,7 +126,7 @@ class PortsStore {
   }
 
   clone() {
-    return { rows: JSON.parse(JSON.stringify(this.rows)), grants: JSON.parse(JSON.stringify(this.grants)) };
+    return { rows: JSON.parse(JSON.stringify(this.rows)), grants: JSON.parse(JSON.stringify(this.grants)), claims: JSON.parse(JSON.stringify(this.claims)) };
   }
 
   countTx(label) {
@@ -132,6 +136,15 @@ class PortsStore {
   /** 只数「碰端口域那张表的语句」（HTTP 测试里会话取数也会进 seq，所以上面的 seq 不能直接当写次数用）。 */
   portSql() {
     return this.seq.filter((x) => /port_allocations|preview_grants|route_revisions|route_outbox|materialize_/.test(x));
+  }
+
+  /** 活 claim（`active|pending`）引用的 allocation id 集合——fake 的「这行是不是 claim 建的」判据。
+   * SQL 里的谓词（`status IN ('active','pending')`）在 fake 里同样由 **SQL 决定是否生效**：
+   * 带 `application_port_claims` 的那两条取数才过滤，不带就返回全部活行。 */
+  claimAllocIds() {
+    return new Set(this.claims
+      .filter((c) => c.status === 'active' || c.status === 'pending')
+      .map((c) => String(c.port_allocation_id)));
   }
 
   live(fdeId = null) {
@@ -157,7 +170,7 @@ class PortsStore {
     if (s === 'BEGIN') { this.snapshot = this.clone(); this.txBlewUp = false; return { rows: [] }; }
     if (s === 'COMMIT') { this.snapshot = null; return { rows: [] }; }
     if (s === 'ROLLBACK') {
-      if (this.snapshot) { this.rows = this.snapshot.rows; this.grants = this.snapshot.grants; }
+      if (this.snapshot) { this.rows = this.snapshot.rows; this.grants = this.snapshot.grants; this.claims = this.snapshot.claims; }
       this.snapshot = null;
       return { rows: [] };
     }
@@ -167,10 +180,21 @@ class PortsStore {
       return { rows: u ? [{ id: u.id, fde_name: u.fde_name }] : [] };
     }
 
-    // 列端点的取数（portalloc.listFdePreviewPorts）
+    // B-1（PR #1408 复审）：改块前的「活 claim」预检（portalloc.assertNoLivePortClaims）。
+    if (s.startsWith('SELECT id, port, status FROM application_port_claims')) {
+      const rows = this.claims
+        .filter((c) => c.fde_id === params[0] && (c.status === 'active' || c.status === 'pending'))
+        .sort((a, b) => a.port - b.port)
+        .map(({ id, port, status }) => ({ id, port, status }));
+      return { rows, rowCount: rows.length };
+    }
+
+    // 列端点的取数（portalloc.listFdePreviewPorts）——B-1：SQL 带了 claim 谓词 ⇒ claim 行不算预览块行。
     if (s.startsWith('SELECT id, port, hostname, url, state, scope, role, exposure FROM port_allocations')) {
+      const claimIds = s.includes('application_port_claims') ? this.claimAllocIds() : null;
       const rows = this.rows
         .filter((r) => r.fde_id === params[0] && r.state !== 'released')
+        .filter((r) => (claimIds === null ? true : !claimIds.has(String(r.id))))
         .sort((a, b) => a.port - b.port)
         .map(({ id, port, hostname, url, state, scope, role, exposure }) => ({ id, port, hostname, url, state, scope, role, exposure }));
       return { rows, rowCount: rows.length };
@@ -185,12 +209,15 @@ class PortsStore {
       return { rows, rowCount: rows.length };
     }
 
-    // 占用取数（portalloc.listOccupiedPreviewPorts）
+    // 占用取数（portalloc.listOccupiedPreviewPorts）——同一个函数服务两个问题（B-1）：
+    // SQL 里带 claim 谓词的那一条是「预览块成员」（排除 claim 行），不带的是「全局占用」（含 claim 行）。
     if (s.startsWith('SELECT DISTINCT port FROM port_allocations')) {
       if (this.occupiedOverride) return { rows: this.occupiedOverride.map((port) => ({ port })) };
       const [start, end, fdeId] = params;
+      const claimIds = s.includes('application_port_claims') ? this.claimAllocIds() : null;
       const rows = this.live(fdeId ?? null)
         .filter((r) => r.port >= start && r.port <= end)
+        .filter((r) => (claimIds === null ? true : !claimIds.has(String(r.id))))
         .map((r) => ({ port: r.port }));
       return { rows, rowCount: rows.length };
     }
@@ -429,6 +456,8 @@ test('④ 搬迁事务顺序：BEGIN < 旧行 UPDATE < grant UPDATE < INSERT×10
   });
   assert.deepEqual(store.seq, [
     'BEGIN',
+    // ⓪ B-1（PR #1408 复审）：活 claim 预检——它必须在事务内、且在释放语句之前。
+    'SELECT id, port,',
     'SELECT DISTINCT port',
     'SELECT DISTINCT port',
     'UPDATE port_allocations SET',
@@ -615,8 +644,8 @@ test('⑧ 幂等：目标块 == 当前块 → changed:false 且零 SQL 写（没
   assert.deepEqual(store.outbox.materialize, [], '零入队');
   assert.equal(store.seq.filter((x) => x.startsWith('UPDATE')).length, 0);
   assert.equal(store.seq.filter((x) => x.startsWith('INSERT')).length, 0);
-  assert.equal(store.countTx('COMMIT'), 1, '幂等路径也要正常收尾（BEGIN + 两条占用取数 + COMMIT）');
-  assert.deepEqual(store.seq, ['BEGIN', 'SELECT DISTINCT port', 'SELECT DISTINCT port', 'COMMIT']);
+  assert.equal(store.countTx('COMMIT'), 1, '幂等路径也要正常收尾（BEGIN + 活 claim 预检 + 两条占用取数 + COMMIT）');
+  assert.deepEqual(store.seq, ['BEGIN', 'SELECT id, port,', 'SELECT DISTINCT port', 'SELECT DISTINCT port', 'COMMIT']);
   assert.equal(store.rows.length, PREVIEW_PORT_COUNT, '总行数不变');
 });
 
@@ -678,6 +707,90 @@ test('搬迁的 400 类校验前置到开事务之前：块非法 / 名超预算
     (err) => err.code === 'preview_hostname_invalid' && /55/.test(err.message),
   );
   assert.deepEqual(store.seq, [], '校验不过连 BEGIN 都不该发（400 路径零 SQL）');
+});
+
+// ---------------------------------------------------------------------------
+// B-1（PR #1408 复审 BLOCKER）：活 claim 拦住改块
+//   改块的释放语句是 `UPDATE port_allocations … WHERE fde_id = $1 AND state <> 'released'`（按 fde 整批扫），
+//   而 claim 建的 allocation 行与预览块行**元组逐字相同**（scope=fde / role=spare / exposure=private）
+//   ⇒ 不拦就会把 claim 的 allocation 行一起置 released：claim 仍 active 但 port_allocation_id 指向已释放行
+//   （§10.1 跨表一致性破坏）+ 该应用的 Traefik 路由凭空消失。
+// ---------------------------------------------------------------------------
+
+/** alice 的一块预览行 + 一条 claim（claim 自己建的 allocation 行也在活行里，元组与预览块行逐字相同）。 */
+function aliceWithClaim({ status = 'active', claimPort = 22020 } = {}) {
+  return new PortsStore({
+    users: [{ id: 'u-alice', fde_name: 'alice' }],
+    rows: [
+      ...FIRST_BLOCK.map((port) => liveRow('alice', 'u-alice', port)),
+      liveRow('alice', 'u-alice', claimPort, { id: 'pa-claim' }),
+    ],
+    claims: [{ fde_id: 'u-alice', port: claimPort, status, port_allocation_id: 'pa-claim' }],
+  });
+}
+
+test('B-1① 本 FDE 有 active claim ⇒ 改块 409 port_block_has_active_claims，且**一行 allocation 都没被释放**', async () => {
+  const store = aliceWithClaim();
+  const before = store.clone();
+  let err = null;
+  await moveFdePreviewBlock(store.pool(), CONFIG, {
+    fdeId: 'u-alice', fdeName: 'alice', blockStart: SECOND_BLOCK[0], log: LOG,
+  }).then(() => {}, (e) => { err = e; });
+  assert.ok(err instanceof Error, `应抛错，实得 ${String(err)}`);
+  assert.equal(err.code, 'port_block_has_active_claims');
+  assert.match(err.message, /22020/, '文案要指名是哪条 claim（端口）拦下的');
+  assert.match(err.message, /revoke/, '要给出唯一出路：先 revoke 这些 claim');
+  assert.ok(err.en && /Revoke those claims first/.test(err.en) && !/[\u4e00-\u9fff]/.test(err.en),
+    '#803 口径：英文腿自带且不拼中文');
+
+  assert.equal(store.countTx('COMMIT'), 0, '必须回滚');
+  assert.equal(store.countTx('ROLLBACK'), 1);
+  assert.deepEqual(store.writes, [], '预检在任何写之前拦住 ⇒ 连一条 UPDATE 都没发（不靠 ROLLBACK 兜）');
+  assert.equal(store.seq[1], 'SELECT id, port,', '预检是事务内的**第一条**取数（在两次占用取数之前）');
+  assert.deepEqual(store.clone(), before, '零释放：port_allocations 与调用前逐字段一致');
+  assert.equal(store.rows.find((r) => r.id === 'pa-claim').state, 'allocated',
+    'claim 的 allocation 行不得被改块扫成 released（那会让 claim 指向已释放行）');
+  assert.equal(store.live('u-alice').length, PREVIEW_PORT_COUNT + 1, '10 预览 + 1 claim 行都还活着');
+  assert.deepEqual(store.outbox.route, [], '零入队（路由没被动过）');
+  // 重包链：portalloc 抱的是「裸 Error + code」，不映到 HttpError 就是 **500**（与文档的 409 不一致）。
+  const httpSrc = fs.readFileSync(new URL('../src/http.js', import.meta.url), 'utf8');
+  assert.match(httpSrc,
+    /err\?\.code === 'port_block_has_active_claims'[\s\S]{0,200}new HttpError\(409, 'port_block_has_active_claims'/,
+    'http.js 的改块重包链缺 port_block_has_active_claims ⇒ 409 的映射（漏了就是 500，文档写的是 409）');
+});
+
+test('B-1② pending claim 同样拒绝（预留也占位）；revoked claim 不拦（既有行为逐字不变）', async () => {
+  for (const status of ['pending']) {
+    const store = aliceWithClaim({ status });
+    await assert.rejects(
+      () => moveFdePreviewBlock(store.pool(), CONFIG, {
+        fdeId: 'u-alice', fdeName: 'alice', blockStart: SECOND_BLOCK[0], log: LOG,
+      }),
+      (e) => e.code === 'port_block_has_active_claims', `${status} 也算活 claim`,
+    );
+  }
+  // 终态 claim（revoked/rejected）不拦：它们不占位（§10.1），改块回到既有行为。
+  const store = aliceWithClaim({ status: 'revoked' });
+  const out = await moveFdePreviewBlock(store.pool(), CONFIG, {
+    fdeId: 'u-alice', fdeName: 'alice', blockStart: SECOND_BLOCK[0], log: LOG,
+  });
+  assert.equal(out.changed, true, '无活 claim ⇒ 搬迁照旧成功');
+  assert.equal(out.releasedAllocations, PREVIEW_PORT_COUNT + 1, '整批活行（含终态 claim 留下的活行）照旧被释放');
+  assert.equal(out.inserted, PREVIEW_PORT_COUNT);
+});
+
+test('B-1③ claim 行不算「预览块」：列端点不列它，但「全局占用」仍算它占号（两个口径分开）', async () => {
+  const store = aliceWithClaim();
+  const items = await listFdePreviewPorts(store.pool(), { fdeId: 'u-alice' });
+  assert.deepEqual(items.map((item) => item.port), FIRST_BLOCK,
+    'claim 的 22020 不得混进「我的预览端口」（那列表的契约是一块 N 个预览位，batch-tickets 也按它取默认目标）');
+
+  const occupied = await listOccupiedPreviewPorts(store.pool());
+  assert.ok(occupied.includes(22020), '全局占用口径**含** claim 行：0019 的全局唯一索引真的钉住了那个号');
+
+  const ownPreview = await listOccupiedPreviewPorts(store.pool(), { fdeId: 'u-alice', excludeClaimRows: true });
+  assert.deepEqual(ownPreview.sort((a, b) => a - b), FIRST_BLOCK,
+    '块几何口径**不含** claim 行：否则 10+1=11 行会把幂等判据 ownPorts.length === PREVIEW_PORT_COUNT 撑坏');
 });
 
 // ---------------------------------------------------------------------------
