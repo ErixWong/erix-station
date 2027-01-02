@@ -2,9 +2,10 @@
 // #1244 slice 11：§12 旧目录迁移的**只读 dry-run 扫描器**（配套指南 docs/guides/legacy-directory-migration.md）。
 // 定位：给宿主机 agent 在维护窗口**之前**跑的报告工具——只读文件系统、不写库、不改目录。
 // 真迁移（expand → backfill → contract，目录改名、cwd 重指、subject 回填）由 §12 的迁移切片执行，本脚本只出账。
-// 入驻 kind 口径（§8.5 / §12）：注册时**有远端仓库**（`.git/config` 里声明了 `remote.origin.url`）的目录
-// 建为 `project`，其余（无 `.git`、无远端、或远端读不到）建为 `playground`。本扫描器只报 `.git` 存在性
-// 这一事实，kind 由注册步自己按上述判据定（本脚本不判 kind，也不改判据）。
+// 入驻 kind 口径（§8.5 / §12）：注册时按容器侧 git-light 快照事实判——**有 `branch` 且 `push_state`
+// 是 `synced` / `unpushed_or_diverged`**（仓库确有跟踪的远端）⇒ `project`，其余（无快照 / 无分支 /
+// `push_state` 为 `unknown`）⇒ `playground`。本扫描器只报 `.git` 存在性这一事实，kind 由注册步自己按
+// 上述判据定（本脚本不判 kind，也不改判据）。
 //
 // 用法：
 //   node scripts/legacy-dir-migration-dryrun.mjs [--root <dir>] [--database-url <url>] [--json]

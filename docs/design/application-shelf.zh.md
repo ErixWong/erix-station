@@ -253,7 +253,7 @@
 
 - 切换已按裁决落地：书架（`applications` 注册表）是**唯一应用入口**。`GET /api/dirs` 退役（回 `410`，注册表改从 `/api/applications` 读），`POST /api/sessions` **只**接受 `(subject_type, subject_id, mode)` 并拒绝未注册/未授权 subject——不再接受任意 `~/projects/<name>` cwd，也不再自动建目录；手工新建目录不再是选项；左上角目录选择器移除；默认落地页就是书架。前端工作台状态从 cwd 驱动改为 subject 绑定。没有多版本兼容窗口，也没有 alias 层。
 - **书架靠扫描建立，不是手工建**：cwd 入口整体退役后，旧机器上的书架会是空的，因此用户面提供「**扫描磁盘并创建书架**」按钮（`POST /api/applications/scan`）——与 §12 的同一次扫描是同一个操作，只是从维护窗口里的脚本变成可点按钮。
-  - **扫描时的 kind 判据**：被扫的一级目录，若其本地仓库声明了远端（`.git/config` 里有 `remote.origin.url`，纯文本读，不执行 git 命令）⇒ 建为 `project`；其余一律 `playground`——没有 `.git` 的目录，以及根本没有远端的仓库。远端读不到时保持 `playground`（保守：事实不可读绝不升级为 `project`）。`display_name` = 旧目录名。
+  - **扫描时的 kind 判据**：读该目录的容器侧 git-light 扫描事实（`git_light_snapshots.facts`；portal 不执行 git 命令、也不读 `.git` 文件）。事实里**有 `branch` 且 `push_state` 是 `synced` 或 `unpushed_or_diverged`**（即仓库确有它跟踪的远端）⇒ 建为 `project`；其余一律 `playground`——没有快照、没有分支、或 `push_state` 是 `unknown`（从未 fetch 过远端的仓库、根本没有远端的仓库、detached HEAD 全都折叠成 `unknown`）。保守是有意的：读不到或含糊的事实绝不升级为 `project`。`display_name` = 旧目录名。
   - **目录形态按 §2.1**：应用路径是 `~/projects/<applicationId>`，所以扫描会**把旧目录改名为新的短 ID**，并重指改名涉及的全部入库 cwd 引用（`chat_sessions.cwd`、`macro_assignments.cwd`、`port_observations.cwd`、`git_light_snapshots.cwd`——全量清单见 §12）。
 - runner 的 cwd 白名单只扩展到派生的 subject 路径（owner 可写 application 路径、supervisor `/run/erix/projects_ro/...` 路径或评审工作区）；任意绝对路径仍拒绝。
 - 既有 session 保留 ID；迁移把旧 `cwd` 映射到 application subject（能映射的），不可映射/隐藏目录 session 归为 legacy（只读/审计）。旧 cwd 深链不保留 alias 映射；迁移指导会说明。

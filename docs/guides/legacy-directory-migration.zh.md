@@ -37,8 +37,10 @@ runner 停下期间唯一可用的路径）；§3 的扫描器是它的只读预
    （application-shelf 切片 0–10 的功能迁移已各自落过 expand，这里只复核已应用。）
 4. **扫描并注册**——书架扫描（`POST /api/applications/scan`）或其脚本等价物：对每个 FDE
    `projects` 目录的每个一级目录建 `applications` 行（`display_name` = 旧目录名），`kind` 按仓库远端判
-   （§8.5）：**被扫目录的仓库声明了远端 ⇒ `project`**（`.git/config` 里有 `remote.origin.url`），
-   **否则 `playground`**——无 `.git`、仓库无任何远端、或远端读不到（事实不可读绝不升为 `project`）。
+   （§8.5）：**容器侧 git-light 快照事实里有 `branch` 且 `push_state` 是 `synced` 或
+   `unpushed_or_diverged` ⇒ `project`**（仓库确有它跟踪的远端），**否则 `playground`**——没有快照、
+   没有分支、或 `push_state` 是 `unknown`（无远端 / 从未 fetch / detached HEAD）。含糊的事实绝不
+   升为 `project`。
 5. **改名**：每个旧目录改为其应用短 ID。
 6. **重指存量 cwd 引用**——**全部**：`chat_sessions.cwd`、`macro_assignments.cwd`、
    `port_observations.cwd`、`git_light_snapshots.cwd`（其主键是 `(fde_id, cwd)`），以及其他任何入库 cwd。

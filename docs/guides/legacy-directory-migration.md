@@ -46,11 +46,11 @@ Migrations are split so **no constraint is added before its data is backfilled**
    0–10 already landed their expand migrations with the features; re-confirm they are applied.)
 4. **Scan and register** — the bookshelf scan (`POST /api/applications/scan`) or its script
    equivalent: for every first-level directory of every FDE's `projects` directory, create an
-   `applications` row with `display_name` = old directory name, and `kind` decided by the repository
-   remote (§8.5): **`project` when the scanned directory's repository declares a remote**
-   (`remote.origin.url` present in `.git/config`), **otherwise `playground`** — no `.git`, a
-   repository without any remote, or a remote that cannot be read (an unreadable fact never
-   promotes to `project`).
+   `applications` row with `display_name` = old directory name, and `kind` decided from the
+   container-side git-light snapshot facts (§8.5): **`project` when the facts show a branch and a
+   `push_state` of `synced` or `unpushed_or_diverged`** (the repository tracks a remote),
+   **otherwise `playground`** — no snapshot, no branch, or `push_state` `unknown` (no remote, never
+   fetched, detached HEAD). An ambiguous fact never promotes to `project`.
 5. **Rename** each legacy directory to its new application short id.
 6. **Re-point stored cwd references** — **all** of them: `chat_sessions.cwd`,
    `macro_assignments.cwd`, `port_observations.cwd`, `git_light_snapshots.cwd` (PK is
