@@ -17,10 +17,22 @@
 - **What it does**: creates `applications` registry rows for pre-registry legacy directories,
   renames those directories to application short ids, re-points every stored cwd reference, backfills
   session subjects, then adds the contract-phase constraints and regenerates port/route state.
+- **What is retired by it** (§8.5, no compatibility window): `GET /api/dirs` answers `410` and the
+  registry is read from `/api/applications`; `POST /api/sessions` accepts only
+  `(subject_type, subject_id, mode)` — no cwd, no auto-created directory; creating a directory by
+  hand under `<user-space-root>/*/projects` is no longer a supported path; the top-left directory
+  dropdown is gone and the bookshelf is the landing page.
 - **What it does not do**: it does not touch repository contents inside directories, does not create
   git state that isn't there (non-git directories stay non-git; they simply arrive as
   `playground`-shaped rows the owner can later grow), and does not delete anything (§3.1: only an
   explicit admin hard delete removes an application directory; offboarding preserves them).
+
+## 1.1 How the register step is triggered
+
+The primary user-facing path is the bookshelf action **"scan the disk and build the bookshelf"**
+(`POST /api/applications/scan`): an empty shelf after the switch is filled from the UI, no manual
+directory creation involved. The numbered sequence below is the equivalent execution (and the only
+one available while the runners are stopped); the scanner of §3 is its read-only preview.
 
 ## 2. The one-shot sequence (expand → backfill → contract)
 
@@ -32,8 +44,13 @@ Migrations are split so **no constraint is added before its data is backfilled**
 3. **Expand phase** — additive migrations only (new tables, nullable columns, indexes; no
    NOT NULL / CHECK / FK / unique on columns without backfilled values). (Application-shelf slices
    0–10 already landed their expand migrations with the features; re-confirm they are applied.)
-4. **Scan and register**: for every first-level directory of every FDE's `projects` directory,
-   create an `applications` row (`display_name` = old directory name, `kind='playground'` default).
+4. **Scan and register** — the bookshelf scan (`POST /api/applications/scan`) or its script
+   equivalent: for every first-level directory of every FDE's `projects` directory, create an
+   `applications` row with `display_name` = old directory name, and `kind` decided by the repository
+   remote (§8.5): **`project` when the scanned directory's repository declares a remote**
+   (`remote.origin.url` present in `.git/config`), **otherwise `playground`** — no `.git`, a
+   repository without any remote, or a remote that cannot be read (an unreadable fact never
+   promotes to `project`).
 5. **Rename** each legacy directory to its new application short id.
 6. **Re-point stored cwd references** — **all** of them: `chat_sessions.cwd`,
    `macro_assignments.cwd`, `port_observations.cwd`, `git_light_snapshots.cwd` (PK is
@@ -71,7 +88,8 @@ It reports:
 
 - **hidden / tool directories** at the first level (`.…`) and the sessions bound to them — these go
   to `legacy` subjects, never renamed blindly;
-- **non-git directories** (no `.git`) — they register as rows without repository expectations;
+- **non-git directories** (no `.git`) — they register as `playground` rows without repository
+  expectations (only a repository that declares a remote becomes `project`);
 - **session binding stats** (per directory, incl. subagent children; requires `--database-url`,
   else the DB sections are explicitly marked skipped);
 - **ID/name collisions** — legacy names already shaped like application short ids, and case-folded
@@ -101,6 +119,8 @@ Act on the report (e.g. clean up stray tool dirs, note the collisions) before pr
 
 - [ ] Every legacy first-level directory now has a registry row and an `app_…`-named directory;
       `dryrun --root` reports zero non-id-named user directories.
+- [ ] Row kinds follow the remote rule: every registered directory whose repository declares a
+      remote is `project`, everything else (no `.git`, no remote, unreadable config) is `playground`.
 - [ ] Zero stored cwd rows still point at old directory names (re-run the scanner's
       reference-surface section: no unmappable rows outside the accepted `legacy` set).
 - [ ] Session subject counts match the backfill plan: `SELECT subject_type, count(*) FROM

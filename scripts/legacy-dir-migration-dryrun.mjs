@@ -2,6 +2,9 @@
 // #1244 slice 11：§12 旧目录迁移的**只读 dry-run 扫描器**（配套指南 docs/guides/legacy-directory-migration.md）。
 // 定位：给宿主机 agent 在维护窗口**之前**跑的报告工具——只读文件系统、不写库、不改目录。
 // 真迁移（expand → backfill → contract，目录改名、cwd 重指、subject 回填）由 §12 的迁移切片执行，本脚本只出账。
+// 入驻 kind 口径（§8.5 / §12）：注册时**有远端仓库**（`.git/config` 里声明了 `remote.origin.url`）的目录
+// 建为 `project`，其余（无 `.git`、无远端、或远端读不到）建为 `playground`。本扫描器只报 `.git` 存在性
+// 这一事实，kind 由注册步自己按上述判据定（本脚本不判 kind，也不改判据）。
 //
 // 用法：
 //   node scripts/legacy-dir-migration-dryrun.mjs [--root <dir>] [--database-url <url>] [--json]
@@ -136,7 +139,7 @@ const L = [];
 L.push(`dry-run root: ${report.root}`);
 L.push(`entries=${fsReport.counts.entries} dirs=${fsReport.counts.dirs} hidden=${fsReport.counts.hidden_dirs} non_git=${fsReport.counts.non_git_dirs}`);
 if (fsReport.hidden_dirs.length) L.push(`hidden/tool dirs: ${fsReport.hidden_dirs.join(', ')}`);
-if (fsReport.non_git_dirs.length) L.push(`non-git dirs: ${fsReport.non_git_dirs.join(', ')}`);
+if (fsReport.non_git_dirs.length) L.push(`non-git dirs (registered as playground; a repository that declares a remote would be registered as project): ${fsReport.non_git_dirs.join(', ')}`);
 if (fsReport.id_like_names.length) L.push(`names already shaped like application ids: ${fsReport.id_like_names.join(', ')}`);
 if (fsReport.case_folded_dupes.length) L.push(`case-folded duplicate names: ${fsReport.case_folded_dupes.map((p) => p.join('~')).join(', ')}`);
 if (report.db?.skipped) L.push(`db: skipped (${report.db.note})`);

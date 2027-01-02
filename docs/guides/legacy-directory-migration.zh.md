@@ -13,8 +13,18 @@
   旧的仅-cwd 建会话入口与旧目录名深链直接退役（§12）。
 - **它做的**：为注册表之前的旧目录建 `applications` 行、把目录改名为应用短 ID、重指全部存量 cwd、
   回填会话主体，然后上 contract 阶段约束并重建端口/路由。
+- **它退役的东西**（§8.5，无兼容窗口）：`GET /api/dirs` 回 `410`，注册表改从 `/api/applications` 读；
+  `POST /api/sessions` 只接受 `(subject_type, subject_id, mode)`——不再收 cwd，也不再自动建目录；
+  在 `<user-space-root>/*/projects` 下手工建目录不再是受支持的路径；左上角目录下拉框移除，
+  书架就是落地页。
 - **它不做的**：不动目录内的仓库内容；不凭空造 git（非 git 目录继续非 git，只是以 `playground` 形状的
   行入驻，日后由属主养大）；不删任何东西（§3.1：只有管理员显式硬删才删应用目录，离职清理保留）。
+
+## 1.1 注册步怎么触发
+
+用户面上的主路径是书架上的「**扫描磁盘并创建书架**」按钮（`POST /api/applications/scan`）：
+切换后空下来的书架直接从界面录入，全程不涉及手工建目录。下面的编号序列是它的等价执行（也是
+runner 停下期间唯一可用的路径）；§3 的扫描器是它的只读预演。
 
 ## 2. 一次性序列（expand → backfill → contract）
 
@@ -25,8 +35,10 @@
    的清单快照（记名字，不记内容）。
 3. **expand 阶段**——只做加法迁移（新表、可空列、索引；未回填的列不加 NOT NULL / CHECK / FK / 唯一）。
    （application-shelf 切片 0–10 的功能迁移已各自落过 expand，这里只复核已应用。）
-4. **扫描并注册**：对每个 FDE `projects` 目录的每个一级目录建 `applications` 行
-   （`display_name` = 旧目录名，`kind` 缺省 `playground`）。
+4. **扫描并注册**——书架扫描（`POST /api/applications/scan`）或其脚本等价物：对每个 FDE
+   `projects` 目录的每个一级目录建 `applications` 行（`display_name` = 旧目录名），`kind` 按仓库远端判
+   （§8.5）：**被扫目录的仓库声明了远端 ⇒ `project`**（`.git/config` 里有 `remote.origin.url`），
+   **否则 `playground`**——无 `.git`、仓库无任何远端、或远端读不到（事实不可读绝不升为 `project`）。
 5. **改名**：每个旧目录改为其应用短 ID。
 6. **重指存量 cwd 引用**——**全部**：`chat_sessions.cwd`、`macro_assignments.cwd`、
    `port_observations.cwd`、`git_light_snapshots.cwd`（其主键是 `(fde_id, cwd)`），以及其他任何入库 cwd。
@@ -58,7 +70,7 @@ node scripts/legacy-dir-migration-dryrun.mjs --root "<user-space-root>/<fde>/pro
 它报告：
 
 - 一级的**隐藏/工具目录**（`.…`）与绑在它们上的会话——这些进 `legacy` 主体，绝不盲改；
-- **非 git 目录**（无 `.git`）——按无仓库预期的行入驻；
+- **非 git 目录**（无 `.git`）——按无仓库预期的 `playground` 行入驻（有远端的仓库才会被建为 `project`）；
 - **会话绑定统计**（逐目录，含子会话；需 `--database-url`，不给则 DB 段落显式标跳过）；
 - **ID/名冲突**——旧目录名已撞应用短 ID 形态者、大小写折叠后重名者（display_name 折叠后不可辨）；
 - `chat_sessions.cwd` **之外的引用面**（`macro_assignments`、`port_observations`、
@@ -80,6 +92,8 @@ node scripts/legacy-dir-migration-dryrun.mjs --root "<user-space-root>/<fde>/pro
 ## 5. 验收清单
 
 - [ ] 每个旧一级目录现在都有注册行且有 `app_…` 目录；`dryrun --root` 报零个非短-ID 命名的用户目录。
+- [ ] 行的 kind 符合远端规则：声明了远端的仓库都是 `project`，其余（无 `.git`、无远端、config 读不到）
+      都是 `playground`。
 - [ ] 零条存量 cwd 仍指旧目录名（重跑扫描器引用面段：除被接受的 `legacy` 集合外无 unmappable）。
 - [ ] 会话主体计数与回填计划相符：`SELECT subject_type, count(*) FROM chat_sessions GROUP BY 1`——
       无非预期 NULL 残留，子会话与父主体一致。
