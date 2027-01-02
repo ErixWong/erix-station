@@ -137,6 +137,35 @@ function assertRealDirectory(fsImpl, dir, expectedInside, { code, why }) {
 // 拷贝 + 原子发布（同目录临时目录 + rename）
 // ---------------------------------------------------------------------------
 
+/**
+ * 评审暂存（reviewer staging）的排除清单（application-shelf §9.2 / checklist-gate §3.3 的
+ * 「排除 `node_modules`、`.git`、`dist`/`build`、`.venv`、缓存」逐字落地；单一真值放这里，
+ * 调用方只引用常量，不许在别处再抄一份）。
+ *
+ * ⚠ 只有**评审暂存腿**用它（`publishReviewerReviewCopy`）：主管只读副本（§5.2，切片 6）自落地起
+ * 就是全量拷贝、其测试钉的是全量语义，本切片不改它（加排除会翻那些既有判据，且文档没要求）。
+ * 命中口径 = **路径任一段**等于清单名（任意深度：嵌套 `node_modules`、worktree 的 `.git` 文件都盖）。
+ */
+export const REVIEWER_COPY_EXCLUDES = Object.freeze([
+  'node_modules', '.git', 'dist', 'build', '.venv',
+  '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.cache',
+  '.next', '.nuxt', 'target',
+]);
+
+/**
+ * `cpSync` 的 filter：源根内**相对路径任一段**命中排除清单 ⇒ 跳过（整棵子树连根剪）。
+ * 根自身（rel=''）与根外路径（不该出现，真出现也让 cpSync 自己处置）恒放行。
+ */
+function makeExcludeFilter(srcRoot, excludeDirs) {
+  const set = new Set(excludeDirs ?? []);
+  const base = path.resolve(srcRoot);
+  return (candidate) => {
+    const rel = path.relative(base, candidate);
+    if (rel === '' || rel === '.' || rel.startsWith(`..${path.sep}`) || rel === '..' || path.isAbsolute(rel)) return true;
+    return !rel.split(path.sep).some((seg) => set.has(seg));
+  };
+}
+
 /** 拷贝签名：realpath + 源根 mtimeMs + size（源内容变化的廉价判据；v1 够用，深度内容哈希归后续）。 */
 function sourceSignature(fsImpl, realSrc) {
   const st = fsImpl.statSync(realSrc);
@@ -152,9 +181,13 @@ function sourceSignature(fsImpl, realSrc) {
  *      不会读到新旧混杂）；rename 新拷贝就位；清理挪开的旧目录。
  * `verbatimSymlinks: true`：应用内部符号链接按**链**复制（不 follow）——指向源树外部的链在主管容器里
  * 指向不存在的路径，读它得到 ENOENT，绝不把源 FDE 家目录的树外内容顺链漏进主管视图。
+ *
+ * `excludeDirs`（可选，缺省 null=全量拷贝，主管腿行为逐字不变）：命中清单的目录/文件按**路径段**
+ * 整棵剪掉（评审暂存腿传 `REVIEWER_COPY_EXCLUDES`）。排除发生在读源侧（filter），落点形状不受影响。
  */
 export function publishApplicationCopy({
   userSpaceRoot, supervisorFdeName, ownerFdeName, reportUserId, applicationId,
+  excludeDirs = null,
   fs: fsImpl = fs, log = console,
 } = {}) {
   const src = applicationHostDir(userSpaceRoot, ownerFdeName, applicationId);
@@ -185,7 +218,11 @@ export function publishApplicationCopy({
   const tmp = path.join(parent, `.tmp-${path.basename(dest)}-${crypto.randomBytes(6).toString('hex')}`);
   let movedAside = null;
   try {
-    fsImpl.cpSync(src, tmp, { recursive: true, verbatimSymlinks: true });
+    fsImpl.cpSync(src, tmp, {
+      recursive: true,
+      verbatimSymlinks: true,
+      ...(excludeDirs && excludeDirs.length > 0 ? { filter: makeExcludeFilter(src, excludeDirs) } : {}),
+    });
     if (fsImpl.existsSync(dest)) {
       movedAside = `${dest}.old-${crypto.randomBytes(6).toString('hex')}`;
       fsImpl.renameSync(dest, movedAside);
@@ -235,6 +272,48 @@ export function removeApplicationCopy({
     if (parent !== roRoot && fsImpl.readdirSync(parent).length === 0) fsImpl.rmdirSync(parent);
   } catch { /* best-effort */ }
   return { removed: true, dest };
+}
+
+// ---------------------------------------------------------------------------
+// 评审暂存（reviewer staging，application-shelf §9.2 / issue 切片 7 最后一环）
+// ---------------------------------------------------------------------------
+//
+// 发布预检的评审 run 跑在 reviewer 容器的 projects_ro 只读工位（`precheckReviewCwd` =
+// `projectsRoContainerCwd(<reviewerUserId>, <applicationId>)`，注意第一段是**容器归属人** = 评审腿的
+// reviewer 自己，第二段是应用 id）。runner `resolveRunCwd` 对该形态做 existsSync：拷贝不在盘 ⇒
+// `prepare_cwd_failed` 重排队 ⇒ 重试耗尽 ⇒ `precheck_failed`（fail-closed）。本段就是「发布那份
+// 只读副本」的发布/移除面：**复用上面同一套拷贝机制**（realpath 拒链/原子发布/挪开旧拷贝），
+// 只是把参数名字从「主管-报告人」换成「reviewer 容器-评审腿」并附上 §9.2 的排除清单：
+//   · 落点根 = `<userSpaceRoot>/<reviewerFdeName>/projects_ro`（主管腿的 supervisorFdeName 位）；
+//   · 段一 = reviewer 自己的 user id（容器归属人，与 `precheckReviewCwd` 逐字同序）；
+//   · 源 = 申请人（owner）的 `projects/<applicationId>`（`applicationHostDir` 同一拼法）。
+
+/** 发布评审只读副本（入队评审作业前调；原子发布天然覆盖旧副本 = 重跑预检的覆盖语义）。 */
+export function publishReviewerReviewCopy({
+  userSpaceRoot, reviewerFdeName, reviewerUserId, ownerFdeName, applicationId, fs: fsImpl = fs, log = console,
+} = {}) {
+  return publishApplicationCopy({
+    userSpaceRoot,
+    supervisorFdeName: reviewerFdeName,
+    reportUserId: reviewerUserId,
+    ownerFdeName,
+    applicationId,
+    excludeDirs: REVIEWER_COPY_EXCLUDES,
+    fs: fsImpl, log,
+  });
+}
+
+/** 评审 run 终态后移除其只读副本（终态即删，不留过期拷贝；realpath 判据同 `removeApplicationCopy`）。 */
+export function removeReviewerReviewCopy({
+  userSpaceRoot, reviewerFdeName, reviewerUserId, applicationId, fs: fsImpl = fs,
+} = {}) {
+  return removeApplicationCopy({
+    userSpaceRoot,
+    supervisorFdeName: reviewerFdeName,
+    reportUserId: reviewerUserId,
+    applicationId,
+    fs: fsImpl,
+  });
 }
 
 // ---------------------------------------------------------------------------

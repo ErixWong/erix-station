@@ -40,17 +40,31 @@
 // ⚠ 文档门禁：切片 5（`application-transitions.js` 的 checkDocsGate）在并发分支上、本分支不可
 // import；本模块自带最小判据 `checkDocsGate`，**合流后可改为复用切片 5 的实现**。
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { newId } from './id.js';
 import { ACTIONS } from '../shared/audit-actions.js';
 import { allocSeq } from './seq.js'; // 评审会话的输入消息要按 §7.3 同一口径发号
 import { readGitLightSnapshot } from './gitlight-snapshot.js';
 // BLOCKER-1（PR #1403 评审）：评审会话的 cwd 形态**必须**是 runner 认得了的那一种，所以复用
 // `projects-ro.js` 的唯一拼法（`projectsRoContainerCwd`），绝不在本模块再拼一遍字面。
+// 评审只读副本的发布/移除（§9.2 评审暂存）同样复用 `projects-ro.js` 的拷贝机制（realpath 拒链/
+// 原子发布/终态移除），**不在本模块另写第二套 cpSync**。
 // 循环引用（application-releases → projects-ro → internal → application-releases）安全：
 // 只在函数体里取用（模块顶层取会踩 ESM 部分初始化的 TDZ）。
-import { projectsRoContainerCwd } from './projects-ro.js';
+import { projectsRoContainerCwd, publishReviewerReviewCopy, removeReviewerReviewCopy } from './projects-ro.js';
 // PR #1388 评审 N3：per_fde_pat 凭据路径/读取复用 git-credential 的同一条路（逃逸检查 + O_NOFOLLOW）。
 import { getPlatformCredentialPath, readCredentialFile } from './git-credential.js';
+// 宿主用户空间根的缺省源（http.js 不传 config 给本工厂，红线不许改 http.js；单测从注入参数走）。
+import { loadConfig } from './config.js';
+
+let envUserSpaceRootCache;
+/** 懒取 `loadConfig(process.env).userSpaceRoot`（配置炸了当「拿不到」，调用侧 fail-closed；单测不碰）。 */
+function envUserSpaceRoot() {
+  if (envUserSpaceRootCache === undefined) {
+    try { envUserSpaceRootCache = loadConfig(process.env)?.userSpaceRoot || null; } catch { envUserSpaceRootCache = null; }
+  }
+  return envUserSpaceRootCache;
+}
 
 /** 发布域错误载体：形状与 `SessionError`/`DirError` 一致（code/httpStatus/details/en），http.js 边界翻成 HTTP。 */
 export class ReleaseError extends Error {
@@ -153,10 +167,33 @@ export const RELEASE_PRECHECK_ATTEMPTS_CAP = 20;
  * 只读形态，拼法复用 `projectsRoContainerCwd`（唯一真值，不在此再抄一份字面）。
  *
  * ⚠ runner 对该形态做 `existsSync`：拷贝不在盘 ⇒ 抛错 ⇒ `prepare_cwd_failed` 重排队（fail-closed，
- * 正是想要的行为，**别在这里兜**）。为 reviewer 发布该拷贝属后续切片（见交付报告「未做」）。
+ * 正是想要的行为，**别在这里兜**）。评审副本的发布已接线：`runPlatformPrecheck` 通过腿在**入队前**
+ * 把申请人应用目录发布进 reviewer 自己的 `projects_ro/<reviewerUserId>/<appId>`（§9.2 评审暂存，
+ * 排除 `node_modules`/`.git`/`dist` 等）；评审 run 终态（`settlePrecheckRunOutcome` 两条路）即删。
  */
 export function precheckReviewCwd(reportUserId, applicationId) {
   return projectsRoContainerCwd(reportUserId, applicationId);
+}
+
+/**
+ * 评审 run 终态后移除其只读副本（§9.2/checklist-gate「终态立即删」；best-effort：删失败只告警，
+ * 过期拷贝永不被信任 ⇒ 没有「留着更坏」的分支；下一次重跑会原子覆盖）。参数不够/查不到 fde_name
+ * ⇒ 跳过（不猜拷贝根）；绝不从本函数抛错出去拖垮终态。
+ */
+async function settleReviewerStagingCleanup(clientOrPool, { applicationId, reviewerUserId, fs: fsImpl, userSpaceRoot, log }) {
+  if (!applicationId || !reviewerUserId) return;
+  const root = userSpaceRoot || envUserSpaceRoot();
+  if (!root) { log?.warn?.(`[releases] 无 userSpaceRoot ⇒ 跳过评审副本清理（app=${applicationId}）`); return; }
+  try {
+    // 「副本在哪个 FDE 根下」只有 users.fde_name 能说实话（reaper 不传；fake 库查不到 ⇒ 跳过，不猜）。
+    const res = await clientOrPool.query('SELECT fde_name FROM users WHERE id = $1', [reviewerUserId]);
+    const fdeName = res.rows?.[0]?.fde_name ?? null;
+    if (!fdeName) { log?.warn?.(`[releases] reviewer ${reviewerUserId} 无 fde_name ⇒ 无从定位拷贝根，跳过清理`); return; }
+    const out = removeReviewerReviewCopy({ userSpaceRoot: root, reviewerFdeName: fdeName, reviewerUserId, applicationId, fs: fsImpl });
+    log?.log?.(`[releases] 评审副本已移除（app=${applicationId}，removed=${out.removed}）`);
+  } catch (err) {
+    log?.warn?.(`[releases] 评审副本清理失败（不拖垮终态；过期拷贝永不被信任）：${err?.message ?? err}`);
+  }
 }
 
 /**
@@ -168,9 +205,12 @@ export function precheckReviewCwd(reportUserId, applicationId) {
  *   · 失败/超时 ⇒ `precheck_failed` + `precheck_note` + 开 issue（口径同平台侧机械预检失败腿）。
  * 调用方：`internal.js#convergeTerminalState`（容器 `finishRun` 与 portal 执行器共用）与 reaper 的
  * 两个终态分支（租约过期/崩溃循环耗尽 = 「超时」）。best-effort：调用点包 try/catch，绝不拖垮 run 收尾。
+ * 终态后顺带删除评审只读副本（§9.2「终态即删」；`fs`/`userSpaceRoot` 单测注入，生产缺省真 fs +
+ * `loadConfig().userSpaceRoot`；清理 best-effort，绝不从这里抛出去）。
  */
 export async function settlePrecheckRunOutcome(clientOrPool, {
   runId, passed, note = null, reviewerUserId = null, actorId = null, now = () => new Date(), log,
+  fs: fsImpl = fs, userSpaceRoot = null,
 } = {}) {
   if (!runId) return { settled: false, reason: 'no_run_id' };
   // 「谁跑的评审」只有顺着 run→session→属主才能说实话（reaper 的锁后重读不 JOIN，拿不到 user_id）；
@@ -207,6 +247,7 @@ export async function settlePrecheckRunOutcome(clientOrPool, {
       details: { application_id: row.application_id, release_id: row.id, outcome: 'review_passed', run_id: runId, reviewer_user_id: reviewer, attempts: Number(row.precheck_attempts) },
     });
     log?.log?.(`[releases] 评审 run=${runId} 通过 → release ${row.id} pending_approval`);
+    await settleReviewerStagingCleanup(clientOrPool, { applicationId: row.application_id, reviewerUserId: reviewer, fs: fsImpl, userSpaceRoot, log });
     return { settled: true, outcome: 'review_passed', release: row };
   }
   const failNote = String(note ?? '评审 agent 未通过（未给出通过结论）');
@@ -230,6 +271,7 @@ export async function settlePrecheckRunOutcome(clientOrPool, {
     details: { application_id: row.application_id, release_id: row.id, outcome: 'review_failed', run_id: runId, reviewer_user_id: reviewer, note: failNote.slice(0, 400), issue_id: issueId },
   });
   log?.warn?.(`[releases] 评审 run=${runId} 未通过 → release ${row.id} precheck_failed`);
+  await settleReviewerStagingCleanup(clientOrPool, { applicationId: row.application_id, reviewerUserId: reviewer, fs: fsImpl, userSpaceRoot, log });
   return { settled: true, outcome: 'review_failed', release: row, issue_id: issueId };
 }
 
@@ -338,6 +380,8 @@ export function checkDocsGate(docs, commitSha) {
  * @param {() => Date} [deps.now] 时间源（0081 时间列由应用侧写）
  * @param {(ctx:{fdeId:string, cwd:string}) => Promise<object>} [deps.readSnapshot]
  *   缺省 `gitlight-snapshot.js#readGitLightSnapshot`（读 `git_light_snapshots` + 判容器存活）
+ * @param {string} [deps.userSpaceRoot] 宿主用户空间根（评审只读副本发布用；缺省 `loadConfig().userSpaceRoot`）
+ * @param {object} [deps.fs] fs 实现（单测注入；缺省 node:fs）
  */
 /**
  * 开预检失败 issue（`source='precheck'`，§9.2）。平台侧机械预检不是评审 agent ⇒
@@ -370,7 +414,7 @@ async function openPrecheckIssue(client, { applicationId, note, reason, actorId,
   return issueId;
 }
 
-export function createApplicationReleases({ pool, gitHost, now = () => new Date(), readSnapshot, log = console } = {}) {
+export function createApplicationReleases({ pool, gitHost, now = () => new Date(), readSnapshot, log = console, userSpaceRoot = null, fs: fsImpl = fs } = {}) {
   if (!pool || typeof pool.query !== 'function') throw new ReleaseError('release_invalid_args', 'releases: pool required', { en: 'releases: pool is required' });
   if (!gitHost || typeof gitHost.readBranchHead !== 'function') throw new ReleaseError('release_invalid_args', 'releases: gitHost.readBranchHead required', { en: 'releases: gitHost.readBranchHead is required' });
   const readFacts = readSnapshot ?? (({ fdeId, cwd }) => readGitLightSnapshot(pool, { fdeId, cwd }));
@@ -642,15 +686,80 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
         log?.warn?.(`[releases] release=${releaseId} 预检已过但无 reviewer 工位 → 停在 pending_precheck`);
         return { outcome: 'waiting_reviewer', release: toReleaseDto(waiting.rows[0]), note: waitingNote };
       }
-      const { runId: reviewRunId, sessionId: reviewSessionId } = await enqueuePrecheckReviewRun(client, { row, releaseId, seat });
+
+      // ③.5 **评审暂存（§9.2 / checklist-gate §3.3，切片 7 最后一环）**：runner 对
+      // `projects_ro/<reviewerUserId>/<appId>` 做 existsSync，拷贝不在盘 ⇒ `prepare_cwd_failed` 重排队
+      // 烧 attempts ⇒ 重试耗尽 `precheck_failed`。所以**入队之前**把申请人应用目录发布进 reviewer
+      // 自己的 projects_ro（复用 `projects-ro.js` 的同一套拷贝机制：realpath 拒链/原子发布/重跑覆盖；
+      // 排除清单 `REVIEWER_COPY_EXCLUDES`）。fs 纪律：不在 DB 事务里做——先提交这条只读事务
+      // （通过腿零写入，提交只为放锁），fs 完再开**事务 2** 拿锁重读做入队写。
+      const ownerFacts = await loadUserFacts(client, row.owner_user_id);
+      const prevRunId = row.precheck_run_id ?? null;
+      await client.query('COMMIT'); // 事务 1（只读）到此为止；下面的写全部在事务 2
+
+      const stageRoot = userSpaceRoot || envUserSpaceRoot();
+      if (stageRoot) {
+        try {
+          // 目标形状与 `precheckReviewCwd(seat.reviewer_user_id, app)` 逐字同序：段一 = 容器归属人
+          // （评审腿 = reviewer 自己的 user id），段二 = 应用 id；源 = owner 的 `projects/<appId>`。
+          publishReviewerReviewCopy({
+            userSpaceRoot: stageRoot,
+            reviewerFdeName: seat.fde_name,
+            reviewerUserId: seat.reviewer_user_id,
+            ownerFdeName: ownerFacts?.fde_name ?? null,
+            applicationId: row.application_id,
+            fs: fsImpl, log,
+          });
+        } catch (err) {
+          // 发布失败 ⇒ fail-closed 的失败腿（口径同「钉死 commit 漂移」腿）：`precheck_failed` +
+          // `precheck_note`，**不开 issue**（发布环节的基础设施错，不归 owner 的错；owner 侧无新处置
+          // 动作可教，note 里带真实原因即可）。评审作业未入队，重跑预检会重新发布（原子覆盖）。
+          const failNote = `评审只读副本发布失败（fail-closed，评审作业未入队）：${err?.message ?? err}`;
+          await client.query('BEGIN');
+          await lockApplication(client, row.application_id);
+          const stagedFailed = await client.query(
+            `UPDATE application_releases
+                SET status = 'precheck_failed', precheck_note = $2, precheck_attempts = precheck_attempts + 1
+              WHERE id = $1 AND status = $3
+              RETURNING ${RELEASE_COLUMNS}`,
+            [releaseId, failNote, guardStatus],
+          );
+          if (stagedFailed.rows?.length !== 1) throw lostStatusRace(releaseId, guardStatus);
+          await insertAudit(client, {
+            actorId, action: ACTIONS.USER_RELEASE_PRECHECK_RAN, target: releaseId,
+            details: {
+              application_id: row.application_id, release_id: releaseId, outcome: 'staging_failed',
+              attempts: Number(stagedFailed.rows[0].precheck_attempts), note: failNote.slice(0, 400),
+            },
+          });
+          await client.query('COMMIT');
+          log?.warn?.(`[releases] release=${releaseId} 评审副本发布失败 → precheck_failed：${err?.message ?? err}`);
+          return { outcome: 'failed', release: toReleaseDto(stagedFailed.rows[0]), note: failNote };
+        }
+      } else {
+        // 拿不到宿主根（配置炸了/旧调用方显式置空）：不发布，runner 的 existsSync fail-closed 链兜住
+        // （宁可 `prepare_cwd_failed` 重排队烧尽后 `precheck_failed`，不可静默放行）。
+        log?.warn?.(`[releases] release=${releaseId} 无 userSpaceRoot ⇒ 跳过评审副本发布（runner 侧 fail-closed 兜底）`);
+      }
+
+      // 事务 2（入队写腿）：重新拿锁 + 全量重读，判据只认锁后行（TOCTOU 口径同事务 1）；fs 窗口里
+      // 并发重跑可能已抢先入队 ⇒ 状态 + `precheck_run_id` 双守卫，输了 ⇒ 409（已发布的副本不脏：
+      // 赢家 run 终态时同路径删除，或下次重跑原子覆盖）。
+      await client.query('BEGIN');
+      await lockApplication(client, row.application_id);
+      const reread = await client.query(RELEASE_LOCKED_REREAD_SQL, [releaseId]);
+      const row2 = reread.rows?.[0];
+      if (!row2) throw new ReleaseError('release_not_found', `发布 ${releaseId} 在副本发布窗口内被删除`, { httpStatus: 404, en: `release ${releaseId} vanished while the reviewer copy was being published` });
+      if (row2.status !== guardStatus || (row2.precheck_run_id ?? null) !== prevRunId) throw lostStatusRace(releaseId, guardStatus);
+      const { runId: reviewRunId, sessionId: reviewSessionId } = await enqueuePrecheckReviewRun(client, { row: row2, releaseId, seat });
 
       const updated = await client.query(
         `UPDATE application_releases
             SET status = 'pending_precheck', precheck_note = NULL, precheck_run_id = $2,
                 precheck_attempts = precheck_attempts + 1
-          WHERE id = $1 AND status = $3
+          WHERE id = $1 AND status = $3 AND precheck_run_id IS NOT DISTINCT FROM $4
           RETURNING ${RELEASE_COLUMNS}`,
-        [releaseId, reviewRunId, guardStatus],
+        [releaseId, reviewRunId, guardStatus, prevRunId],
       );
       if (updated.rows?.length !== 1) throw lostStatusRace(releaseId, guardStatus);
       // 确定性预检通过 ⇒ 同事务关闭本应用 `source='precheck'` 的 open issue（带 note，PR #1388 评审：
@@ -659,18 +768,18 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
         `UPDATE application_issues
             SET status = 'closed', closed_by = $2, closed_at = $3, closed_note = $4
           WHERE application_id = $1 AND source = 'precheck' AND status = 'open'`,
-        [row.application_id, actorId, now(), `平台侧确定性预检已通过（release ${releaseId}，commit ${String(row.commit_sha).slice(0, 12)}…）；评审作业已入队 run ${reviewRunId}`],
+        [row2.application_id, actorId, now(), `平台侧确定性预检已通过（release ${releaseId}，commit ${String(row2.commit_sha).slice(0, 12)}…）；评审作业已入队 run ${reviewRunId}`],
       );
       await insertAudit(client, {
         actorId, action: ACTIONS.USER_RELEASE_PRECHECK_RAN, target: releaseId,
         details: {
-          application_id: row.application_id, release_id: releaseId, outcome: 'queued',
-          attempts: Number(updated.rows[0].precheck_attempts), commit_sha: row.commit_sha,
+          application_id: row2.application_id, release_id: releaseId, outcome: 'queued',
+          attempts: Number(updated.rows[0].precheck_attempts), commit_sha: row2.commit_sha,
           precheck_run_id: reviewRunId, reviewer_user_id: seat.reviewer_user_id,
         },
       });
       await client.query('COMMIT');
-      log.log?.(`[releases] release=${releaseId} 确定性预检通过 → 评审作业入队 run=${reviewRunId}（session ${reviewSessionId}），release 停在 pending_precheck`);
+      log.log?.(`[releases] release=${releaseId} 确定性预检通过 → 评审副本已发布 + 评审作业入队 run=${reviewRunId}（session ${reviewSessionId}），release 停在 pending_precheck`);
       return { outcome: 'queued', release: toReleaseDto(updated.rows[0]), review_run_id: reviewRunId };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
