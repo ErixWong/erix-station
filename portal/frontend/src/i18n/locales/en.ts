@@ -932,6 +932,15 @@ export const en = {
     enterUnavailable: 'Conversation entry unlocks once initialization completes.',
     readonlyHint: 'Read-only details: you are not the owner of this application.',
     approvalsEntry: 'Approval workbench',
+    // Slice 6 (§7 supervisor tabs): visibility is decided server-side (the list SQL's supervisor branch); this face only renders.
+    // Review S2: this tab renders everything visible to me (own + site-wide public); 'My applications' lied.
+    tabOwn: 'My shelf',
+    tabSub: 'My direct reports',
+    // Review B2: the old copy implied 'you are not a supervisor', but a supervisor without reports
+    // sees the same line ⇒ it lied. State the fact instead.
+    subEmpty: 'No applications from your direct reports right now.',
+    subOwner: 'Report: {name}',
+    readonlySession: 'Ask in a read-only session',
   },
   // Approval workbench (views/ApprovalsView.vue, issue #1244 slices 5/7, design §4.2/§8.1/§9.2).
   // Authorization lives entirely server-side (the queue returns only what the actor may decide; the

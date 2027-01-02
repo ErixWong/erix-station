@@ -118,6 +118,10 @@ function applicationDto(row) {
     // join 不到用户行 ⇒ null，不编值）。
     owner_login: row.owner_login ?? null,
     owner_display_name: row.owner_display_name ?? null,
+    // 属主的直属主管 user id（PR #1407 评审 B1：书架主管页签的成员判据由服务端直接下发，不再由「非本人
+    // playground」反推——`playground_to_idea` 批准时原地翻 kind，反推判据会被正常晋升流程摧毁。
+    // 列名取法与 `fetchApplicationRow` 既有列一致；join 不到用户 ⇒ null，不编值）。
+    owner_supervisor_id: row.owner_supervisor_id ?? null,
     repo_host: row.repo_host ?? null,
     repo_org: row.repo_org ?? null,
     repo_name: row.repo_name ?? null,
@@ -133,6 +137,7 @@ function applicationDto(row) {
 
 const APP_COLUMNS = `a.id, a.display_name, a.icon, a.kind, a.status, a.summary, a.owner_user_id,
        owner.login AS owner_login, owner.display_name AS owner_display_name,
+       owner.supervisor_id AS owner_supervisor_id,
        a.repo_host, a.repo_org, a.repo_name, a.repo_branch, a.repo_verified_at,
        a.created_at, a.updated_at, a.archived_at, a.archived_by`;
 
@@ -234,7 +239,7 @@ function appForbidden(message = '无权访问该应用', en = 'no access to this
 async function fetchApplicationRow(pool, applicationId) {
   const res = await pool.query(
     `SELECT ${APP_COLUMNS},
-            owner.supervisor_id AS owner_supervisor_id, owner.fde_name AS owner_fde_name
+            owner.fde_name AS owner_fde_name
        FROM applications a
        LEFT JOIN users owner ON owner.id = a.owner_user_id
       WHERE a.id = $1`,

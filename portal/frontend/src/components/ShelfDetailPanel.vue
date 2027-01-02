@@ -7,14 +7,25 @@
 //     改出一行中性说明（`shelf-enter-unavailable`）+ 上方那段初始化状态文案；
 //   · **非 owner** ⇒ 只读详情，**没有任何 writable 入口**（按钮整段不出，不是禁用——
 //     disabled 按钮仍是一张「点不动的入口」，对只读者是假选项）；给一行中性只读说明。
-//   · supervisor 的 readonly 入口是切片 6（`projects_ro`）的事，本片不预埋。
+//   · supervisor 档（切片 6 已落地，§7）：`isSupervisor`（主管页签选中的下级应用）且应用已就绪 ⇒
+//     出「只读提问会话」入口（在 `projects_ro` 上建只读会话，授权真值在服务端 resolver，非主管照 403
+//     上屏）；未就绪/非主管仍是上面那条中性只读说明，两种缺席原因不叠加。
 // 缺键纪律与列表同一套：「不知道」显示 `—`，不写「没有」（#390-A）。
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { ShelfApplication } from '../api/applications';
 
-const props = defineProps<{ app: ShelfApplication; isOwner: boolean }>();
-defineEmits<{ (e: 'enter'): void }>();
+const props = defineProps<{
+  app: ShelfApplication;
+  isOwner: boolean;
+  /** 主管视角（切片 6，§7）：仅在「我的下级」页里选中的非 owner 应用上为 true。 */
+  isSupervisor?: boolean;
+  /** 只读会话建会话请求在途 ⇒ 按钮禁用防双发。 */
+  readonlyBusy?: boolean;
+  /** 建只读会话失败的服务端 message（原样透传，站内口径）。 */
+  readonlyError?: string | null;
+}>();
+defineEmits<{ (e: 'enter'): void; (e: 'enterReadonly'): void }>();
 
 const { t } = useI18n();
 
@@ -42,6 +53,17 @@ const repoText = computed<string | null>(() => {
  * 于是初始化中不给按钮，只给下面那行状态说明（不拿 disabled 按钮冒充入口）。
  */
 const canEnter = computed(() => props.isOwner && props.app.status !== 'initializing');
+/**
+ * 主管的只读提问会话入口（切片 6，§5/§7：主管可对直属下级应用开 readonly 会话）：
+ * 只在「下级页选中的非 owner 应用」上出（`isSupervisor` 由父组件按页签判，面板不自己猜关系）；
+ * `initializing` 不出（目录未就绪，resolver 那边同样拒，给了入口也是一跳必败）。前端不伪造 mode、
+ * 不绕 resolver：点击只发 `{subject_type, subject_id, mode:'readonly'}`，授权真值在服务端（
+ * `users.supervisor_id` 等值判据，PR #1396 B1 还含 owner 停用腿）；非主管/未授权 ⇒ 服务端 403，
+ * message 原样上屏（`shelf-enter-readonly-error`），前端不拿它冒充「无关系 ⇒ 无入口」的判据。
+ */
+const canEnterReadonly = computed(
+  () => props.isSupervisor === true && !props.isOwner && props.app.status !== 'initializing',
+);
 </script>
 
 <template>
@@ -89,6 +111,15 @@ const canEnter = computed(() => props.isOwner && props.app.status !== 'initializ
       class="justify-self-start rounded-md bg-brand px-3 py-1.5 text-sm text-white"
       @click="$emit('enter')"
     >{{ t('shelf.enterConversation') }}</button>
+    <!-- 只读提问会话入口（切片 6）：只在主管视角的下级应用上出；writable 入口照旧只属于 owner。 -->
+    <button
+      v-else-if="canEnterReadonly"
+      data-test="shelf-enter-readonly"
+      type="button"
+      class="justify-self-start rounded-md border border-black/20 px-3 py-1.5 text-sm hover:bg-black/5 disabled:opacity-50"
+      :disabled="readonlyBusy === true"
+      @click="$emit('enterReadonly')"
+    >{{ t('shelf.readonlySession') }}</button>
     <p
       v-else-if="!isOwner"
       data-test="shelf-readonly-hint"
@@ -99,5 +130,12 @@ const canEnter = computed(() => props.isOwner && props.app.status !== 'initializ
       data-test="shelf-enter-unavailable"
       class="text-xs text-black/45"
     >{{ t('shelf.enterUnavailable') }}</p>
+    <!-- 建只读会话的失败腿：服务端 message 原样上屏（站内口径），不拿它冒充入口判据。 -->
+    <p
+      v-if="readonlyError"
+      data-test="shelf-enter-readonly-error"
+      class="syserr text-sm"
+      role="alert"
+    >{{ readonlyError }}</p>
   </div>
 </template>

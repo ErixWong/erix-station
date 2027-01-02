@@ -14,7 +14,8 @@
 //   ⑦ 错误态：500 信封的服务端 message 原样上屏（role=alert）
 //   ⑧ 细节钉：加载恰好一次 GET；不认识的值不猜（未知 kind / 未知 status 都不进架，缺键才按 active）；
 //      initializing 在详情标注且**不出**「进入对话」（评审 ④）；icon 三选一（预设键走 SVG / emoji 走字形 / 认不出回退 kind，评审 ①）
-//   ⑨ 双语成对：`shelf.*` 叶子键两边一致，zh 真中文、en 真英文
+//   ⑨ 主管页签（切片 6）：下级栏渲染（成员判据 = owner_supervisor_id，评审 B1）+ 只读提问会话 + 服务端 message 透传
+//   ⑩ 双语成对：`shelf.*` 叶子键两边一致，zh 真中文、en 真英文
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
@@ -89,6 +90,8 @@ function makeRouter(): Router {
       // 书架头部现在挂「审批工作台」入口（切片 5/7）：测试路由表得带这条命名路由，
       // 否则 router-link 解析 `{name:'approvals'}` 直接抛「No match」（夹具补齐，非断言改动）。
       { path: '/approvals', name: 'approvals', component: { template: '<div />' } },
+      // 切片 6：只读提问会话建好后跳 `/session/<id>`（与 router.ts 同名路由），故测试路由表也得带它。
+      { path: '/session/:id', name: 'session', component: { template: '<div />' } },
     ],
   });
 }
@@ -282,6 +285,13 @@ describe('③ owner 的 writable 入口', () => {
 });
 
 describe('④ 非 owner 只读', () => {
+  it('评审 S5：本人页签选中非 owner 公开件 ⇒ 既无 shelf-enter 也无 shelf-enter-readonly（公开件不给只读会话入口）', async () => {
+    const { wrapper } = await mountShelf(json(200, { applications: ALL_APPS }));
+    await select(wrapper, OTHER_PROJECT.id);
+    expect(exists(wrapper, 'shelf-enter')).toBe(false);
+    expect(exists(wrapper, 'shelf-enter-readonly')).toBe(false);
+  });
+
   it("别人的应用：'进入对话' 整段不渲染（不是禁用），只读说明在屏", async () => {
     const { wrapper } = await mountShelf(json(200, { applications: ALL_APPS }));
     await select(wrapper, OTHER_PROJECT.id);
@@ -351,7 +361,133 @@ describe('⑧ 请求与不认识的值', () => {
   });
 });
 
-describe('⑨ shelf.* 双语成对', () => {
+describe('⑨ 主管页签（切片 6，§7：下级视图 + 只读提问会话）', () => {
+  /** 最近一次 POST /api/sessions 的请求体（只读入口断言用；由 stubSessions 桩写入；评审 S5：闭包不外泄）。 */
+  const lastSessionBody: { value: unknown } = { value: undefined };
+  /** 下级的 playground：DTO 带 owner_supervisor_id = 我（评审 B1：与 resolver 同源判据，不再由 kind 反推）。 */
+  const SUB_PLAYGROUND = {
+    id: 'app_sub00000000000a1', display_name: 'Sub Playground', kind: 'playground', status: 'active',
+    owner_user_id: 'u-sub', owner_login: 'carol', owner_supervisor_id: ME,
+  };
+  /** 同一 lower 的 project：DTO 明说 owner 是我的直属下级 ⇒ 进同一栏。 */
+  const SUB_PROJECT = {
+    id: 'app_sub00000000000a2', display_name: 'Sub Project', kind: 'project', status: 'active',
+    owner_user_id: 'u-sub', owner_login: 'carol', owner_supervisor_id: ME,
+  };
+  /** 下级的归档件：后端已滤，前端再兑一层（归一化层剔 archived），页签里不许出现。 */
+  const SUB_ARCHIVED = {
+    id: 'app_sub00000000000a3', display_name: 'Sub Archived', kind: 'idea', status: 'archived',
+    owner_user_id: 'u-sub',
+  };
+  /** 下级的「晋升后」project：playground 已被原地批成 project（列表里再无 playground）⇒ 旧判据下它消失，新判据（owner_supervisor_id）下仍在栏。 */
+  const PROMOTED_PROJECT = {
+    id: 'app_amb00000000000a4', display_name: 'Promoted Project', kind: 'project', status: 'active',
+    owner_user_id: 'u-ambig', owner_login: 'dave', owner_supervisor_id: ME,
+  };
+
+  function stubSessions(listResponse: Response, sessionResponse: Response): Recorded[] {
+    const calls: Recorded[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      calls.push({ url, method });
+      if (url === APPLICATIONS_PATH && method === 'GET') return listResponse;
+      if (url === '/api/sessions' && method === 'POST') {
+        lastSessionBody.value = init?.body === undefined ? undefined : JSON.parse(String(init.body));
+        return sessionResponse;
+      }
+      throw new Error(`fetch 桩没有处理 ${method} ${url}`);
+    }));
+    return calls;
+  }
+
+  async function mountSub(
+    list: unknown[],
+    sessionResponse = json(201, { session: { id: 'sess-ro-1' } }),
+  ): Promise<{ wrapper: VueWrapper; calls: Recorded[]; router: Router }> {
+    const calls = stubSessions(json(200, { applications: list }), sessionResponse);
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useAuthStore().user = ME_USER;
+    const router = makeRouter();
+    const wrapper = mount(ShelfView, { global: { plugins: [pinia, router, i18n] } });
+    await flushPromises();
+    await wrapper.get('[data-test="shelf-tab-sub"]').trigger('click');
+    await flushPromises();
+    return { wrapper, calls, router };
+  }
+
+  it('有下级 ⇒ 每个下级一栏（ownerName 上屏），栏内按 kind 分组；archived 不渲染；公开件（无 owner_supervisor_id）不猜关系', async () => {
+    const { wrapper } = await mountSub([MINE_PLAYGROUND, SUB_PLAYGROUND, SUB_PROJECT, SUB_ARCHIVED, PROMOTED_PROJECT, OTHER_PROJECT]);
+    const col = wrapper.get('[data-test="shelf-sub-owner-u-sub"]');
+    expect(col.text()).toContain('下级：carol');
+    expect(col.find(`[data-test="shelf-card-${SUB_PLAYGROUND.id}"]`).exists()).toBe(true);
+    expect(col.find(`[data-test="shelf-card-${SUB_PROJECT.id}"]`).exists()).toBe(true);
+    expect(col.find('[data-test="shelf-sub-group-u-sub-playground"]').exists()).toBe(true);
+    expect(col.find('[data-test="shelf-sub-group-u-sub-project"]').exists()).toBe(true);
+    // archived 不渲染（后端已滤 + 归一化层再兑）；栏内也没有本人的应用。
+    expect(wrapper.html()).not.toContain('Sub Archived');
+    expect(wrapper.find('[data-test="shelf-sub-owner-u-mine"]').exists()).toBe(false);
+    // 评审 B1：晋升后的下级（DTO 明说 owner_supervisor_id = 我，列表里已无 playground）仍是下级 ⇒ 渲染
+    // （旧断言「不渲染」钉的是缺陷本身）。评审 S5：公开件（无 owner_supervisor_id）不是下级，不猜关系。
+    const promoted = wrapper.get('[data-test="shelf-sub-owner-u-ambig"]');
+    expect(promoted.text()).toContain('下级：dave');
+    expect(promoted.find(`[data-test="shelf-card-${PROMOTED_PROJECT.id}"]`).exists()).toBe(true);
+    expect(wrapper.find('[data-test="shelf-sub-owner-u-other"]').exists()).toBe(false);
+    // 空态不出（有下级栏）。
+    expect(exists(wrapper, 'shelf-sub-empty')).toBe(false);
+  });
+
+  it('评审 B1 回归：下级应用已晋升为 idea/project（完全不再有 playground）仍出现在下级页签', async () => {
+    const { wrapper } = await mountSub([MINE_PLAYGROUND, PROMOTED_PROJECT]);
+    expect(exists(wrapper, 'shelf-sub-owner-u-ambig')).toBe(true);
+    expect(exists(wrapper, `shelf-card-${PROMOTED_PROJECT.id}`)).toBe(true);
+    expect(exists(wrapper, 'shelf-sub-empty')).toBe(false);
+  });
+
+  it('无下级 ⇒ 空态文案（不是空白页）', async () => {
+    const { wrapper } = await mountSub([MINE_PLAYGROUND, MINE_IDEA]);
+    expect(wrapper.get('[data-test="shelf-sub-empty"]').text())
+      .toBe('当前没有直属下级的应用。');
+  });
+
+  it('只读入口：下级应用详情出「只读提问会话」；点击 = POST /api/sessions 带 subject_type/subject_id/mode=readonly，成功后跳会话视图；本人应用无此入口', async () => {
+    const { wrapper, calls, router } = await mountSub([MINE_PLAYGROUND, SUB_PLAYGROUND]);
+    await select(wrapper, SUB_PLAYGROUND.id);
+    expect(wrapper.get('[data-test="shelf-enter-readonly"]').text()).toBe('只读提问会话');
+    // writable 入口在主管视角的下级应用上整段不出（只属于 owner）。
+    expect(exists(wrapper, 'shelf-enter')).toBe(false);
+    await wrapper.get('[data-test="shelf-enter-readonly"]').trigger('click');
+    await flushPromises();
+    expect(calls.filter((c) => c.url === '/api/sessions' && c.method === 'POST')).toHaveLength(1);
+    expect(lastSessionBody.value).toEqual({ subject_type: 'application', subject_id: SUB_PLAYGROUND.id, mode: 'readonly' });
+    expect(router.currentRoute.value.path).toBe('/session/sess-ro-1');
+  });
+
+  it('非主管/未授权腿：403 的服务端 message 原样上屏 role=alert，不导航', async () => {
+    const { wrapper, router } = await mountSub(
+      [SUB_PLAYGROUND],
+      json(403, { error: { code: 'subject_forbidden', message: '无权在该主体上开会话' } }),
+    );
+    // hash 历史在套件内共享 window.location（前一条用例可能把 hash 停在会话路由）⇒ 断言「点击后路由
+    // 没动」用**本用例自己的起点**作基准，而不是硬编码 '/'（那会把套件执行顺序编进断言）。
+    const before = router.currentRoute.value.path;
+    await select(wrapper, SUB_PLAYGROUND.id);
+    await wrapper.get('[data-test="shelf-enter-readonly"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="shelf-enter-readonly-error"]').text()).toContain('无权在该主体上开会话');
+    expect(router.currentRoute.value.path).toBe(before);
+  });
+
+  it('initializing 的下级应用不出只读入口（目录未就绪，resolver 同样拒，不给必败入口）', async () => {
+    const { wrapper } = await mountSub([{ ...SUB_PLAYGROUND, status: 'initializing' }]);
+    await select(wrapper, SUB_PLAYGROUND.id);
+    expect(exists(wrapper, 'shelf-enter-readonly')).toBe(false);
+    expect(exists(wrapper, 'shelf-readonly-hint')).toBe(true);
+  });
+});
+
+describe('⑩ shelf.* 双语成对', () => {
   it('叶子键集合两边一致，zh 真中文、en 真英文', () => {
     const leaves = (value: unknown, prefix = ''): string[] =>
       value !== null && typeof value === 'object'

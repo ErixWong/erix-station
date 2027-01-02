@@ -39,6 +39,12 @@ export interface ShelfApplication {
   summary: string | null;
   /** §3.1 `owner_user_id`。`''` = 服务端没说（此时谁都进不去，宁可不给 writable 入口）。 */
   ownerId: string;
+  /**
+   * owner 的直属主管 user id（PR #1407 评审 B1：主管页签成员判据的服务端真源，= `users.supervisor_id`，
+   * 与后端 resolver 同源：等值、不递归）。`''` = 没说（公开件 / owner 无上级 / join 不到）——
+   * 此时**不**把它的应用归入任何下级栏（不猜关系）。
+   */
+  ownerSupervisorId: string;
   /** owner 的登录名/显示名（读侧若下发则用于详情面板；没说 ⇒ null，面板显示 `—`）。 */
   ownerName: string | null;
   updated_at: string | null;
@@ -91,6 +97,7 @@ export function normalizeApplication(raw: unknown): ShelfApplication | null {
     status,
     summary: strOrNull(v.summary),
     ownerId: strOrNull(v.owner_user_id ?? v.ownerId) ?? '',
+    ownerSupervisorId: strOrNull(v.owner_supervisor_id ?? v.ownerSupervisorId) ?? '',
     // 取法对齐 `api/dashboard.ts` 的同一口径：先 strOrNull 再退化（PR #1391 评审 S1 后后端真的下发两键；
     // 旧写法 `strOrNull(a ?? b)` 会把「display_name 是空串」当成命中 ⇒ 丢 login 退化腿，这里一并修正）。
     ownerName: strOrNull(v.owner_display_name) ?? strOrNull(v.owner_login) ?? strOrNull(v.ownerName),

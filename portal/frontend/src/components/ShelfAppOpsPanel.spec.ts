@@ -56,7 +56,7 @@ function stubFetch(handler: Handler): Recorded[] {
 function app(over: Partial<ShelfApplication> = {}): ShelfApplication {
   return {
     id: APP_ID, displayName: '应用一', icon: null, kind: 'playground', status: 'active',
-    summary: null, ownerId: 'u-mine', ownerName: 'alice', updated_at: null, repo: null, ...over,
+    summary: null, ownerId: 'u-mine', ownerSupervisorId: '', ownerName: 'alice', updated_at: null, repo: null, ...over,
   };
 }
 

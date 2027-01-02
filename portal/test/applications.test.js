@@ -166,6 +166,7 @@ test('列表 DTO：每格含契约键集 + repo 四键 + 派生 cwd（字面）'
       {
         id: APP_ID, display_name: '我的试验田', icon: '🧪', kind: 'playground', status: 'active',
         summary: '一句话简介', owner_user_id: OWNER, owner_login: 'alice', owner_display_name: '爱丽丝',
+        owner_supervisor_id: SUP,
         repo_host: null, repo_org: null, repo_name: null, repo_branch: null, repo_verified_at: null,
         created_at: T0, updated_at: T1, archived_at: null, archived_by: null,
         cwd: `~/projects/${APP_ID}`,
@@ -173,6 +174,7 @@ test('列表 DTO：每格含契约键集 + repo 四键 + 派生 cwd（字面）'
       {
         id: 'app_3bcdefgh4jkmnpqr', display_name: '正式项目', icon: '🧪', kind: 'project', status: 'active',
         summary: '一句话简介', owner_user_id: OWNER, owner_login: 'alice', owner_display_name: '爱丽丝',
+        owner_supervisor_id: SUP,
         repo_host: 'git.example.test', repo_org: 'acme', repo_name: 'widget', repo_branch: 'main', repo_verified_at: T1,
         created_at: T0, updated_at: T1, archived_at: null, archived_by: null,
         cwd: '~/projects/app_3bcdefgh4jkmnpqr',
@@ -230,6 +232,29 @@ test('S1：列表/详情行带 owner_login 与 owner_display_name；join 不到�
   assert.ok('owner_login' in noUser && 'owner_display_name' in noUser, 'join 不到时两键仍在');
   assert.equal(noUser.owner_login, null);
   assert.equal(noUser.owner_display_name, null);
+});
+
+// ── PR #1407 评审 B1：主管页签成员判据改由服务端下发（不再由「非本人 playground」反推）──────
+
+test('B1：列表 DTO 下发 owner_supervisor_id（主管页签成员判据的单一真源，与 resolver 同源）', async () => {
+  // 列表 SQL 必带该列（前端 `subordinateOwnerIds` 的数据源；与 resolver 同源：users.supervisor_id 等值）。
+  // 只加读侧字段，可见性 WHERE 不动（B1 修法的红线）。
+  const listPool = makePool({});
+  await listApplicationsForActor(listPool, { actorId: SUP });
+  const sql = listPool.calls[0].sql;
+  assert.ok(sql.includes('owner.supervisor_id AS owner_supervisor_id'), '列表 SELECT 必带 owner_supervisor_id');
+  assert.ok(sql.includes('LEFT JOIN users owner ON owner.id = a.owner_user_id'), '列表腿必带 owner join');
+
+  // 值透传（appRow 默认 owner_supervisor_id = SUP）。
+  const [row] = (await listApplicationsForActor(makePool({ 'FROM applications a': [appRow()] }), { actorId: SUP })).items;
+  assert.equal(row.owner_supervisor_id, SUP);
+
+  // join 不到用户 ⇒ 键在且为 null（不删键：前端 `=== me` 判据与 `?? null` 口径都依赖键存在）。
+  const bare = { ...appRow() };
+  delete bare.owner_supervisor_id;
+  const [noUser] = (await listApplicationsForActor(makePool({ 'FROM applications a': [bare] }), { actorId: SUP })).items;
+  assert.ok('owner_supervisor_id' in noUser, 'join 不到时键仍在');
+  assert.equal(noUser.owner_supervisor_id, null);
 });
 
 // ── admin 列表（§13 切片 3：按 FDE 看注册表，含 archived + 读反记账）─────────
