@@ -1539,6 +1539,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 - 胜出写入的 `agent_tool_result` 事件会推送在线 SSE 客户端（提交后 best-effort；漏推靠重连补发覆盖）。它同时会叫醒同进程里等这一次调用的中继（`portal/src/agent-tools.js`），所以模型立即拿到结果，不必等兜底轮询（切片 3b）。
 - 同一规范化结果幂等 ⇒ `200`（不新增事件/审计）；对已解决的 call 回传不同结果 ⇒ `409 tool_call_already_resolved`；已过期/取消的 call ⇒ `409 tool_call_expired`（不改行，迟到结果记 `agent_api.tool_result` 审计，`status=timeout|cancelled`）。
 - 结果正文入模型上下文前裁到 20 KiB（头 12 KiB + 尾 8 KiB，UTF-8 字节边界安全）（§6.4）。
+- **模型那一侧收到的正文与这里不同形**（切片 4 / 第 26 项，`docs/design/agent-api.md` §6.4）：在模型上下文出口，Worker 会把每一条工具结果（含这一次）包进 `<<<UNTRUSTED_TOOL_RESULT nonce=…>>>` 与 `<<<END_UNTRUSTED_TOOL_RESULT nonce=…>>>`，每条结果一个新 nonce，因此 payload 不能扮成指令、也伪造不了结束边界。这层包裹**不属于本 API**：落库的 `agent_tool_calls.result`、`agent_tool_result` 事件 payload、§2.18.4 历史投影与 SSE 帧都保持裁剪后的原值。
 - 谁在这里等（切片 3b）：portal 执行器会中继模型发的每一次调用方工具调用——它写那行 pending（§2.18.5 的 `agent_tool_call` 事件就是同一个事务产出的），默认最多等 60s，拿不到回答就给模型一条**工具错误**（run 继续跑）。run 因任何原因收尾（取消、超时、崩溃、关闭、offboard，**或属主的令牌被吊销**——§2.13.3）时，它仍 pending 的调用会被置 `cancelled`，之后回传到本端点会被拒 `409 tool_call_expired`。
 
 > 错误信封与通用码见 §1.1/§1.2；本面专属码（`session_not_found`、`tool_call_not_found`、`run_in_progress`、`no_active_run`、`tool_call_already_resolved`、`tool_call_expired`）与完整形状见 `docs/design/agent-api.md` §3。v1 没有 session 列表端点。
