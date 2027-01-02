@@ -161,8 +161,8 @@ class MacroPrecheckPool {
 
 const tickIntent = (macroRunId) => ({
   assignmentId: 'a1', templateId: 't1', templateKind: 'scheduled-task',
-  templateName: 'daily-demo', params: { at: '09:00', cwd: '~/projects/demo', task: '整理今日变更', maxRounds: 16 },
-  userId: USER_ID, sessionId: null, cwd: '~/projects/demo',
+  templateName: 'daily-demo', params: { at: '09:00', cwd: '~/projects/app_23456789abcdefgh', task: '整理今日变更', maxRounds: 16 },
+  userId: USER_ID, sessionId: null, cwd: '~/projects/app_23456789abcdefgh',
   anchor: 'clock:2026-11-16', criterion: 'tick', bucket: '2026-11-16', evidence: {}, macroRunId,
 });
 
@@ -202,7 +202,9 @@ test('#905 ③：审查腿 runReviewTaskDefault 无 active binding ⇒ 抛出，
       pool,
       brief: '审一下这次变更',
       macroRunId: crypto.randomUUID(),
-      cwd: '~/projects/review',
+      // §8.5（#270102-29 M2）：run cwd 的一级目录名必须是合法 app_ 短 ID（assertApplicationDirName），
+      // 夹具随之换真 ID 形态（旧任意目录名 `review` 已退役）。
+      cwd: '~/projects/app_98765432hgfedcba',
       reviewTask: async () => { reviewTaskCalls += 1; return { ok: true, text: 'x' }; },
       log: { info() {}, warn() {}, error() {} },
     }),

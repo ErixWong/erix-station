@@ -1783,9 +1783,11 @@ async function routeApi(req, res, ctx, url) {
     return handleForwardAuth(req, res, ctx);
   }
 
-  // ---- 目录视图（P5 directory-as-project §4：目录下拉 + 目录树，portal 直读 bind mount） ----
+  // ---- 目录视图退役（#270102-29 M2，§8.5 一次性切换）：书架（GET /api/applications）是唯一真值，
+  // 存量目录收编走 POST /api/applications/scan。照 `project_api_retired` 的 410 退役先例（本文件下方
+  // /api/projects 分支）：路由保留、方法处直接抛错，响应体携 code 供客户端分流。----
   if (pathname === '/api/dirs' && req.method === 'GET') {
-    return handleListDirs(req, res, ctx, url);
+    throw new HttpError(410, 'dirs_api_retired', '目录派生视图已退役（§8.5 书架即真值）：应用列表用 GET /api/applications，存量目录收编用 POST /api/applications/scan', { en: 'The directory derived view is retired (§8.5: the shelf is the ground truth): list applications via GET /api/applications; adopt legacy on-disk directories via POST /api/applications/scan' });
   }
   // ---- 应用注册表（#1244 切片 3，application-shelf.md §2.1/§4.1/§13）：注册行是真值，`/api/dirs` 的目录派生视图保留不动。
   // id 不做形状预判：非 `app_…` 形态的串在注册表里必无行，落进模块自然 404（口径同 sessions 面的 UUID 段）。
@@ -1794,6 +1796,11 @@ async function routeApi(req, res, ctx, url) {
   }
   if (pathname === '/api/applications' && req.method === 'POST') {
     return handleCreateApplication(req, res, ctx);
+  }
+  // #270102-29 扫描建书架（§8.5 一次性切换后的盘→书架收编）：**必须先于**下面的 `/api/applications/:id` 通用匹配，
+  // 否则 `scan` 会被当成应用 id 落进 404。
+  if (pathname === '/api/applications/scan' && req.method === 'POST') {
+    return handleScanApplications(req, res, ctx);
   }
   const applicationMatch = pathname.match(/^\/api\/applications\/([^/]+)$/);
   if (applicationMatch) {
@@ -4753,16 +4760,17 @@ async function handleListSessions(req, res, ctx) {
   return sendJson(res, 200, result);
 }
 
-/** P5：POST /api/sessions —— project_id 即目录名（cwd 绑定；目录不存在时服务端 mkdir）。 */
+/** P5→#270102-29 M2：POST /api/sessions —— 只认 subject 三键；cwd/project_id 为退役入参（传了即 400，判据在 sessions.createSession）。 */
 async function handleCreateSession(req, res, ctx) {
   const session = await requireSession(req, ctx);
   requireJson(req);
   const body = await readJsonBody(req);
   const created = await sessions.createSession(ctx.pool, {
     userId: session.user.id,
-    projectId: body?.cwd ?? body?.project_id, // P5：cwd 为准；project_id 为过渡别名（并行 worker 契约漂移兼容，issue #84）
-    // #1244 切片 3（application-shelf §5.3）：带 subject_type ⇒ 一律走主体解析器（未注册/未授权当场拒）；
-    //   不带 ⇒ 既有 cwd 路径逐字不变（一次性切换与旧端点退役归迁移切片 §8.5，不在本单）。
+    projectId: body?.cwd ?? body?.project_id, // 两键归一进形参只为让模块层统一拒（退役判据单点在 createSession）
+    // #1244 切片 3（application-shelf §5.3）：带 subject_type ⇒ 一律走主体解析器（未注册/未授权当场拒）。
+    //   §8.5（#270102-29，就是本切片）之后**没有**「不带 ⇒ 走既有 cwd 路径」这一档：`subject_type` 必填，
+    //   旧 cwd 路径含服务端 mkdir 一并退役（判据单点在 sessions.createSession，上面那条归一注即它的入口）。
     subjectType: body?.subject_type,
     subjectId: body?.subject_id,
     mode: body?.mode,
@@ -7718,18 +7726,8 @@ async function handleChangeMyPassword(req, res, ctx) {
   return sendJson(res, 200, result);
 }
 
-async function handleListDirs(req, res, ctx, url) {
-  const session = await requireSession(req, ctx);
-  // issue #1213 分页切片 3：页码式分页（`?page=&page_size=`），响应 `{ items, pagination }`。
-  return sendJson(res, 200, await dirs.listApplications(ctx.pool, {
-    userId: session.user.id,
-    userSpaceRoot: ctx.config.userSpaceRoot,
-    fdeName: session.user.fde_name,
-    page: url?.searchParams?.get('page') ?? undefined,
-    page_size: url?.searchParams?.get('page_size') ?? undefined,
-    log: ctx.log,
-  }));
-}
+// handleListDirs 已随 `GET /api/dirs` 退役删除（#270102-29 M2，§8.5）；目录派生视图的真值逻辑仍在
+// dirs.js（管理面 /api/admin/fdes/:fdeName/dirs 与其共用），只是用户面入口改回 410。
 
 // ---- #1244 切片 3：应用注册表端点（业务全在 applications.js，本文件只做鉴权与透传）----
 // 受限会话门：这族端点**不进** RESTRICTED_SESSION_ALLOWLIST（与 /api/dirs 同口径：欠改密的会话
@@ -7762,6 +7760,24 @@ async function handleCreateApplication(req, res, ctx) {
     log: ctx.log,
   });
   return sendJson(res, 201, data);
+}
+
+/**
+ * POST /api/applications/scan → 200（#270102-29，§8.5）：扫自己工位的 `projects/` 一级目录，把未注册
+ * 目录收编上书架（kind 按 git-light 快照定、目录改名成短 ID、重指四表 cwd；逐目录隔离失败）。
+ * 无请求体；审计在每个成功目录的事务内（`user.application_created`），故本层标 delegated 指向模块。
+ */
+// audit: delegated — handleScanApplications（audit 在 applications.js#scanApplicationsFromDisk 每目录事务内 auditOrThrow）
+async function handleScanApplications(req, res, ctx) {
+  const session = await requireSession(req, ctx);
+  const data = await applications.scanApplicationsFromDisk({
+    pool: ctx.pool,
+    userSpaceRoot: ctx.config.userSpaceRoot,
+    actorId: session.user.id,
+    fdeName: session.user.fde_name,
+    log: ctx.log,
+  });
+  return sendJson(res, 200, data);
 }
 
 /** GET /api/dashboard（#1244 切片 9，§4.3）：摘要计数 + 分组卡片 + 过滤/排序/分页 + 最近批准发布；无排名。 */

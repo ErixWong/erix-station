@@ -50,7 +50,7 @@
 | 项目 | `GET /api/projects/:id` | 项目详情（留档只读；`ports` 恒空，§3.4） |
 | 项目 | `PATCH /api/projects/:id` | **已退役 `410 project_api_retired`**（§3.5） |
 | 项目 | `DELETE /api/projects/:id` | **已退役 `410 project_api_retired`**（§3.6） |
-| 目录 | `GET /api/dirs` | 目录下拉：`~/projects/` 一级目录 + 非终态 run 徽标（P5「目录即项目」；**本表此前漏记，现补**）。**页码式分页（#1213，§1.3）**：`?page=&page_size=` ⇒ `{ items: [{name, cwd, running_count, queued_count}], pagination: {page, page_size, total, total_pages} }`（排序 `name ASC`） |
+| 目录 | `GET /api/dirs` | **已退役 `410 dirs_api_retired`**（#270102-29 M2，§8.5 一次性切换——书架即真值）：列表用 `GET /api/applications`（§4.27），存量磁盘目录收编用 `POST /api/applications/scan`；退役前契约（目录下拉 + 页码式分页）留作历史参考 |
 | 目录 | `GET /api/files/tree?cwd=&path=&after=&limit=` | 目录树单层懒展开（只读、逐段拒 symlink；此前漏记，现补）。**keyset 分页（#1213）**：`limit` 默认 500、上限 2000；`after` 是不透明的复合游标 `<rank>:<name>`（`rank` ∈ `d`\|`f`，目录在前 + name 码点字典序，非法 `after` ⇒ 400 `validation_failed` + `details.field='after'`）；响应 `{entries, truncated, next_after}`（`truncated === false` ⇒ `next_after` 为 `null`）。**`.git` 目录不列出**（牢笼拒绝进入它，#726 —— 列出来就是一个必然 400 的死节点） |
 | 目录 | `GET /api/file?cwd=&path=` | 单文件只读预览（≤ 2MB，超限报错不截断；此前漏记，现补） |
 | 目录 | `GET /api/git-light?cwd=` | **收工灯**（issue #359，决策 D9）：`{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`；只读零写；颜色是对 `git_light_snapshots` 里快照的**纯投影**（`portal/src/gitlight.js#projectGitLightFacts`）——**portal 宿主零子进程、不碰 `.git`**（采集在 FDE 容器内 `runner/lib/git-light.js`）。DTO 另带 `snapshot_available`（bool）。**发现范围限项目目录 2 级以内**（root=深度 0，`root/x`=1，`root/x/y`=2；深度 3 及以下的仓库不参与，且不记 `partial`，#494）。**没扫完（预算/目录数耗尽或仓库数封顶）只作废绿/黄承诺，不作废已见红**（`partial:true` 但 `light:red` 保留，#494）。**读侧在快照不可信时返灰**：`container_unavailable`（容器不在）→ `no_snapshot`（无行）→ `stale`（缺失 / 超 60s / 未来时间戳），每个都带 `partial:true` 与 `snapshot_available:false`。逐仓库灰 reason 保留原名（`unchecked_partial` / `git_unavailable` / `busy` / `unreadable`；其它 `check_state` 一律归一为 `unchecked_partial`）；仓库判定为 `uncommitted`/`untracked`/`no_commits`（红）、`shell`/`empty`/`no_repo`/`covered_by_outer_repo`（灰）、`synced`（绿）、`unpushed_or_diverged`/`unknown`（黄——`unknown` 收编旧 `no_remote`/`no_upstream`/`never_fetched`/`detached`）。⚪ 绝不显绿。 |
@@ -101,7 +101,7 @@
 | 管理 | `POST /api/admin/tls/verify` | **真机校验**（#456，§4.13）：连默认网关的 `TRAEFIK_ADMIN_PORT` + `servername=adminHost`，比 `fingerprint256` ⇒ `live`/`mismatch`/`unreachable`。每管理员 30 次/小时 |
 | 管理 | `POST /api/admin/tls/rollback` | **回滚到上一代**（#456，§4.13）。从 `certs/prev/` 还原 + 重写 `tls.yml` + 台账（`kind='rollback'`）+ 审计；无 prev ⇒ `404 tls_no_previous` |
 | 会话 | `GET /api/sessions` | 会话列表（双形态分页，§1.3：带 `page` ⇒ `{items, pagination}`，不带 ⇒ 游标 `next_cursor`；`exclude_macro=1` 在服务端滤宏会话；`kind=main|subagent` 选会话种类——**子 agent 会话默认不列**） |
-| 会话 | `POST /api/sessions` | 创建会话 |
+| 会话 | `POST /api/sessions` | 建会话——**#270102-29 M2（§8.5）**：只认 `{subject_type, subject_id, mode}`（外加 `title?`）；缺 `subject_type` ⇒ `400 validation_failed`（`details.field='subject_type'`）；带 `cwd`/`project_id` ⇒ `400 validation_failed`（`details.field='cwd'`，`details.retired=['cwd','project_id']`）——服务端不再 mkdir（见 §4.27.3） |
 | 会话 | `GET /api/sessions/:id` | 会话详情（含消息历史 + `last_seq`） |
 | 会话 | `PATCH /api/sessions/:id` | 改标题 |
 | 会话 | `POST /api/sessions/:id/ai-title` | AI 改名（按需调一次 LLM 生成标题，§4.5a） |
@@ -169,6 +169,7 @@
 | 宏（管理台） | `GET /api/admin/macro-runs/summary` | 判决汇总（**跟着同一组筛选变**）：`{triggered, done, skipped, failed, byVerdict, usage}`；`byVerdict` 的分母是 `done`，不是 `triggered`（§4.24.12）|
 | 应用 | `GET /api/applications` | **#1244 应用注册表列表（§4.27）**：`{items:[application]}`；未归档的本人件（含 playground）/ 公开 `idea|project` / 直属下级件，加 `?include_archived=1|true` 才带**自己的**归档件；`updated_at DESC, id` 稳定全序。只读零审计 |
 | 应用 | `POST /api/applications` | **#1244 建应用（唯一创建入口，§4.27）**：`{display_name ≤200 必填, icon? ≤512, summary? ≤2000, kind?（v1 只收 `playground`）}`；写注册行 + `mkdir ~/projects/<app_…>`（**目录名就是短 ID**），不碰 git；`201` + DTO；无工位 ⇒ `400 fde_name_required`；审计 `user.application_created` |
+| 应用 | `POST /api/applications/scan` | **#270102-29 扫描磁盘建书架（§8.5 一次性切换，§4.27）**：无请求体；只扫**自己工位** `~/projects/` 的**一级目录**，把未注册目录登记上架（`kind` 读 `git_light_snapshots.facts`：有远端证据 ⇒ `project`，否则/无快照 ⇒ 保守 `playground` 并给 `kind_reason`），目录改名为新短 ID，并重指四张存量 cwd 表；逐目录失败隔离；`200 {created[], skipped[], errors[]}`（幂等：再扫一次 `created` 为空）；每个成功目录事务内审计 `user.application_created` |
 | 应用 | `GET /api/applications/:id` | **#1244 详情（§4.27）**：三档可见性（owner 含归档 / 直属主管非归档 / 任何人读公开 `idea|project`）；其余一律 `404`（他人的 playground 与任何人的归档件不留探测面）；有行无目录 ⇒ `409 directory_missing` |
 | 应用 | `PATCH /api/applications/:id` | **#1244 改元数据（owner，§4.27）**：白名单 `{display_name,icon,summary}`；空体/陌生字段 ⇒ `400 validation_failed`；归档 ⇒ `409 application_archived`；无变化不写不记账；审计 `user.application_updated` |
 | 应用 | `POST /api/applications/:id/archive` | **#1244 软归档（owner，§4.27）**：行与文件全保留，主体解析器随后对新会话报 `409 subject_archived`；活跃 run 连带取消（响应带 `runs_cancelled`）；`409 already_archived`；审计 `user.application_archived` |
@@ -369,7 +370,7 @@
 哪些端点用哪套：`GET /api/admin/users`、`GET /api/admin/audit`、`GET /api/admin/macro-runs`、
 `GET /api/admin/macro-templates`、`GET /api/admin/fdes/:fdeName/sessions`、`GET /api/admin/market/items`、
 `GET /api/market/items`、`GET /api/admin/version` 的 FDE 列表、`GET /api/admin/git-hosts`、
-`GET /api/dirs`、`GET /api/admin/fdes/:fdeName/dirs`、`GET /api/sessions/:id/delegates`（子 run 名册，§4.4c）目前都是页码式；**`GET /api/sessions` 是双形态**——带 `page` 时页码式（回 `pagination`）、不带 `page` 时游标式（`next_cursor`，见上）；其余列表
+`GET /api/dirs`（#270102-29 M2 已退役，下述形状为历史）、`GET /api/admin/fdes/:fdeName/dirs`、`GET /api/sessions/:id/delegates`（子 run 名册，§4.4c）目前都是页码式；**`GET /api/sessions` 是双形态**——带 `page` 时页码式（回 `pagination`）、不带 `page` 时游标式（`next_cursor`，见上）；其余列表
 （用户面 `/api/macro-templates`、文件树、事件历史，以及 `GET /api/admin/fdes` /
 `GET /api/admin/git-hosts/options` 这类全量下拉读面）仍是 cursor 式或保持全量。
 `GET /api/admin/preview-ports/usage` 的 `free_blocks` 空闲段列表是一份「有界但很长」的流：保留 `?limit=`，
@@ -1715,7 +1716,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | 端点 | 请求 | 响应 |
 |---|---|---|
 | `GET /api/sessions?project_id=<id> [&page=&page_size=&exclude_macro=1&kind=main|subagent]` | 可选按项目过滤，分页（双形态：**带 `page`** ⇒ 页码式，`page_size` 缺省 10 / 上限 100；`exclude_macro=1` 在服务端滤宏会话；**不带 `page`** ⇒ 游标式） | 带 `page` 时 `200 {items, pagination}`，否则 `200 {items, next_cursor}` |
-| `POST /api/sessions` | `{ "cwd": "~/projects/<目录名>", "title": "可选" }`（`project_id` 为 P5 过渡别名，语义就是 cwd；**`model` 入参已删**（issue #1081）——会话模型改为读时派生自 FDE 绑定，写了也没人读）。**#1244 切片 3**：请求体也可改带 `{ "subject_type": "application", "subject_id": "<app_…>", "mode": "writable" }`（外加 `title`）——主体路径的 cwd 由注册表派生、不再 mkdir；解析器错误全表见 §4.27.3；旧 `cwd`/`project_id` 路径在 §12 迁移前逐字不变 | `201 { "session": ChatSession }` |
+| `POST /api/sessions` | **#270102-29 M2（§8.5）：只认主体**——`{ "subject_type": "application", "subject_id": "<app_…>", "mode": "writable", "title": "可选" }`（解析器错误全表见 §4.27.3）。缺 `subject_type` ⇒ `400 validation_failed`（`details.field='subject_type'`）。`cwd`/`project_id` 是**退役入参**：**键在即拒**——除 `undefined`/`null` 之外的任何值都算带了，**含空串与纯空白串**（`{"cwd": ""}` ⇒ `400`）⇒ `400 validation_failed`（`details.field='cwd'`，`details.retired=['cwd','project_id']`）；不给旧客户端留「传了被默默忽略」的第二档——选 400 而非 410 的理由：端点本身仍在服务，拒的是两个参数键，会话面保持单一错误形状（资源级退役另有 410 码，如 `project_api_retired`/`dirs_api_retired`）。服务端**不再 mkdir**——目录归注册表（`POST /api/applications`、`POST /api/applications/scan`）。`model` 入参仍已删（#1081，读时派生） | `201 { "session": ChatSession }` |
 | `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...]（按 seq 升序、分页参数同 §1.3）, "last_seq": 128 }` |
 | `PATCH /api/sessions/:id` | `{ "title": "新标题" }` | `200 ChatSession` |
 | `DELETE /api/sessions/:id` | — | `204`（归档，`status → archived`；有进行中 run 时 `409 run_in_progress`） |
@@ -7036,6 +7037,7 @@ key 不得出现两次（大小写不敏感）——一次请求的列表里如�
 |---|---|
 | `GET /api/applications?include_archived=` | `{items:[application]}`，`updated_at DESC, id`。未归档：本人件（含 playground）∪ 公开 idea/project ∪ 直属下级件；`include_archived=1|true` 只加**自己的**归档（别人无后门）。只读零审计 |
 | `POST /api/applications` | **唯一创建入口**（§3.1）：`{display_name（必填 ≤200）, icon?, summary?, kind?（v1 只收 playground，其余 `400`，`details.field='kind'`；带 `status` 同样 `400`）}` ⇒ `201` + DTO。副作用：注册行（`status='initializing'`）+ `mkdir <用户空间>/projects/<app_id>`（`0750`，属主 `fdeUid:fdeGid`）——**不做任何 git 操作**、无仓库绑定。无工位 ⇒ `400 fde_name_required`。审计 `user.application_created`（同事务） |
+| `POST /api/applications/scan` | **#270102-29 扫描磁盘建书架**（§8.5：一次性切换后书架为空，这就是「扫描磁盘并创建书架」的动作）。无请求体；登录即可；只扫**自己工位**（`<用户空间根>/<fde_name>/projects/`，一级）。跳过：软链 / 非目录 / 隐藏 `.xxx` / 与本人已注册 id 同名的目录（`reason:'symlink'|'not_a_directory'|'hidden'|'already_registered'`）。对每个未注册目录 `D`：`kind` 读 `git_light_snapshots`（`(fde_id, cwd='~/projects/<D>')`）的 facts——**有远端 git 证据 ⇒ `project`**，否则（无快照 / 只有 `push_state:'unknown'`）⇒ 保守 **`playground`**，每条带 `kind_reason`（`snapshot_remote_git` / `snapshot_no_remote` / `no_snapshot`）；`display_name` = 原目录名；`status='active'`（扫描件内容已在盘上，与 `create` 不同，没有「等初始化」可言，理由见模块注释）；**含未提交 / 未跟踪改动的仓库同样落 `playground`**——git-light 把脏树判成「没判推送」，`push_state` 折叠为 `unknown`（`runner/lib/git-light.js:395-396`），于是即便真有远端也拿不出远端证据，保守判据只能给 `playground`；这类行要纠正走 §8.1 的 kind 跃迁（需直属主管 + 文档门禁），重扫没用；名字本就是合法 `app_…` 短 ID 的孤儿目录（「有目录无行」的残留）会被原样收编，其 `display_name` **就是那串 id**——货架上会出现标题为 `app_…` 的卡片；目录**改名** `D → <app_id>` 后，一个事务写注册行 + 重指 `chat_sessions` / `macro_assignments` / `port_observations` / `git_light_snapshots` 四表存量 cwd（`git_light_snapshots` PK 是 `(fde_id,cwd)` ⇒ 先删新 cwd 位陈行防 PK 冲突）+ 审计 `user.application_created`。改名在事务**之前**：改名失败 ⇒ 不落行；事务失败 ⇒ 行回滚留「有目录无行」（§2.1 正常态，可再扫收编），绝不留「行在目录不在」。扫描**按用户在单个 portal 进程内串行**（进程内 per-actor 互斥），这句「绝不」正是靠它才对该进程无条件成立；多副本部署下跨进程的窗口仍在，此时该保证降级为「单进程内单次扫描不会」。单目录失败隔离进 `errors`。响应 `200 {created:[{id,display_name,kind,renamed_from,kind_reason}], skipped:[{dir,reason}], errors:[{dir,code,message}]}`。幂等：第二次扫不新建。无工位 ⇒ `400 fde_name_required` |
 | `GET /api/applications/:id` | DTO；按上三档可见；有行而目录缺失（或被换成软链/文件）⇒ `409 directory_missing`（`details.application_id`）——「不可进入」，绝不静默修复 |
 | `PATCH /api/applications/:id` | 仅 owner（`403 forbidden`）。白名单 `{display_name, icon, summary}`；空体 ⇒ `400 validation_failed`；陌生键 ⇒ `400`（`details.field`、`details.allowed`）；归档 ⇒ `409 application_archived`；无变化不写不记账。审计 `user.application_updated` 带 `{changes:{字段:{from,to}}}` |
 | `POST /api/applications/:id/archive` | 仅 owner；`409 already_archived`。置 `status='archived'` + `archived_at/archived_by`，行与文件全保留；**连带取消该应用的活跃 run**（与 §4.2 取消同一套 CAS：`active → cancelling`、`queued → finished`、排队输入结算）；响应 `{...dto, status:'archived', archived_at, archived_by, updated_at, runs_cancelled:<n>}`。主体解析器随后对新会话答 `409 subject_archived`（§4.27.3）。审计 `user.application_archived` |
@@ -7045,7 +7047,7 @@ key 不得出现两次（大小写不敏感）——一次请求的列表里如�
 
 #### 4.27.3 主体绑定的建会话（`POST /api/sessions`，#1244 切片 3）
 
-`POST /api/sessions` 新增主体路径：`{subject_type, subject_id, mode?, title?}`（实现 `portal/src/subject-resolver.js`；**只要带 `subject_type` 就走解析器**；旧 `cwd`/`project_id` 路径在 §12 迁移前逐字不变）。设计使然的差异（§5.1/§5.3）：cwd 由解析器**派生**（不 mkdir——「＋新建目录」语义随旧路径在 §12 退役）；部分主体 cwd 合法地为 `NULL`（无 workspace），不查工位、不需要 userSpaceRoot。
+`POST /api/sessions` 自 #270102-29 M2（§8.5 一次性切换）起**只认主体路径**：`{subject_type, subject_id, mode?, title?}`（实现 `portal/src/subject-resolver.js`；`createSession` 把 `cwd`/`project_id` 当作退役入参拒绝——`400 validation_failed`，`details.field='cwd'`，`details.retired=['cwd','project_id']`；`subject_type` 必填；旧 cwd 路径含服务端 mkdir 一并消失，无别名无兼容窗口，§8.5 原样落地——磁盘存量目录的对应动作是 `POST /api/applications/scan`，§4.27.2）。设计使然的差异（§5.1/§5.3）：cwd 由解析器**派生**（不 mkdir）；部分主体 cwd 合法地为 `NULL`（无 workspace），不查工位、不需要 userSpaceRoot。相关边界：`validateRunCwd` 的 `~/projects/<name>` 现只接受合法应用短 ID（`APPLICATION_ID_RE`，任意旧目录名拒），`/run/erix/projects_ro/...` 只读与评审路径照旧。
 
 解析器登记（主体类型）：`application`（owner ⇒ `writable`，cwd `~/projects/<id>`；owner 的**直属**主管 ⇒ `readonly`，cwd `/run/erix/projects_ro/<owner_user_id>/<app_id>`；其他人无会话——公开 idea/project 只给只读**详情**，不给会话）、`macro`（属主/admin，仅 `writable`，复用既有 workspace）、`evaluation`（受派 reviewer/admin，`writable`，cwd `~/review/<evaluationId>`），另有 `system|documentation|agent_api|legacy` 占位。未接线类型（`evaluation`、`system`）在公开端点报 **`501 subject_type_unavailable`**（「没接线」≠ 服务器坏了）。
 

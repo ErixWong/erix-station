@@ -17,6 +17,9 @@ const withFreshDb = (fn) => fixture.withFreshDatabase(({ pool }) => fn(pool), { 
 
 const USR = '/srv/erix/users';
 const FDE = 'erix';
+// #270102-29 M2：§8.5 后 `~/projects/<name>` 的 name 必须是合法应用短 ID（`APPLICATION_ID_RE` 同形）。
+// 旧夹具里的 `x`/`app_a` 不再能过闸 ⇒ 正例换成真形 id，并把它们本身降为负例（形态不对就拒）。
+const APP = 'app_2abcdefg3hjkmnpq';
 
 // —— 用例 2（#890 收紧后的重写，取代旧 #676-2）：绝对 `<fde>/projects/<name>` ⇒ 归一 tilde；home/cache ⇒ 拒 ——
 // 旧 #676 口径把 home/cache 当「jail 内合法」并原样返回**绝对路径**；#890 起 runner
@@ -27,13 +30,18 @@ const FDE = 'erix';
 test('#890-2 绝对 projects/<name> ⇒ 归一 tilde；绝对 home/cache ⇒ validation_failed', () => {
   // ① projects/<name>：归一为 tilde 形态（宿主绝对路径不再原样返回）。
   assert.equal(
-    validateRunCwd(`${USR}/${FDE}/projects/x`, { userSpaceRoot: USR, fdeName: FDE }),
-    '~/projects/x',
+    validateRunCwd(`${USR}/${FDE}/projects/${APP}`, { userSpaceRoot: USR, fdeName: FDE }),
+    `~/projects/${APP}`,
   );
-  assert.equal(
-    validateRunCwd(`${USR}/${FDE}/projects/app_a`, { userSpaceRoot: USR, fdeName: FDE }),
-    '~/projects/app_a',
-  );
+  // #270102-29 M2：非应用短 ID 形态的目录名（含形似而形不对的 `app_a`）在绝对支同样被拒——
+  // 绝对形态只是同一目录的另一副面孔，不在闸上放它=绕过。
+  for (const legacy of ['x', 'app_a']) {
+    assert.throws(
+      () => validateRunCwd(`${USR}/${FDE}/projects/${legacy}`, { userSpaceRoot: USR, fdeName: FDE }),
+      (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'cwd',
+      `§8.5 非短 ID 目录名必须拒：${legacy}`,
+    );
+  }
   // ② home / cache 绝对路径：runner 还原不出等价目录 ⇒ 当场拒（旧口径在此返回绝对，现收紧为抛错）。
   for (const abs of [`${USR}/${FDE}/home/.snapshots/x`, `${USR}/${FDE}/cache/tmp`]) {
     assert.throws(
@@ -44,12 +52,20 @@ test('#890-2 绝对 projects/<name> ⇒ 归一 tilde；绝对 home/cache ⇒ val
   }
 });
 
-// —— 用例 3：`~/projects/<name>` 形式仍通过（回归）——
-test('#676-3 ~/projects/<name> 形式仍通过（回归）', () => {
-  assert.equal(validateRunCwd('~/projects/app_a', {}), '~/projects/app_a');
-  assert.equal(validateRunCwd('~/projects/app_a', { userSpaceRoot: USR, fdeName: FDE }), '~/projects/app_a');
+// —— 用例 3：`~/projects/<name>` 形式仍通过（回归）—— #270102-29 M2 后 name 必须是应用短 ID ——
+test('#676-3 ~/projects/<短ID> 通过；任意旧目录名拒（§8.5）', () => {
+  assert.equal(validateRunCwd(`~/projects/${APP}`, {}), `~/projects/${APP}`);
+  assert.equal(validateRunCwd(`~/projects/${APP}`, { userSpaceRoot: USR, fdeName: FDE }), `~/projects/${APP}`);
   // 与 validateSessionCwd 同口径：非法形态仍拒。
   assert.throws(() => validateRunCwd('~/projects/a/b', {}), SessionError);
+  // §8.5 一次性切换：任意旧目录名（foo）与非定长 app_ 前缀名均拒，details.field='cwd'。
+  for (const legacy of ['foo', 'app_a']) {
+    assert.throws(
+      () => validateRunCwd(`~/projects/${legacy}`, {}),
+      (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'cwd',
+      `§8.5 任意旧目录名必须拒：${legacy}`,
+    );
+  }
 });
 
 // —— 用例 4：`..` 穿越被拒（resolve 后越界）——
@@ -109,11 +125,11 @@ test('#919-A 绝对 cwd 带首尾空白 ⇒ validation_failed（details.field=cw
     () => validateRunCwd(`  ${USR}/${FDE}/projects/x\t`, { userSpaceRoot: USR, fdeName: FDE }),
     (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details.field === 'cwd',
   );
-  // ③ 反面对照：tilde 形态的尾部空格仍按既有行为通过（不能被一并拒）
-  assert.equal(validateRunCwd('~/projects/x ', { userSpaceRoot: USR, fdeName: FDE }), '~/projects/x');
-  assert.equal(validateRunCwd('  ~/projects/x', {}), '~/projects/x');
+  // ③ 反面对照：tilde 形态的尾部空格仍按既有行为通过（不能被一并拒）——夹具换成合法短 ID（M2 后 `x` 先撞短 ID 闸）
+  assert.equal(validateRunCwd(`~/projects/${APP} `, { userSpaceRoot: USR, fdeName: FDE }), `~/projects/${APP}`);
+  assert.equal(validateRunCwd(`  ~/projects/${APP}`, {}), `~/projects/${APP}`);
   // 反面对照：绝对且无首尾空白仍正常折叠
-  assert.equal(validateRunCwd(`${USR}/${FDE}/projects/x`, { userSpaceRoot: USR, fdeName: FDE }), '~/projects/x');
+  assert.equal(validateRunCwd(`${USR}/${FDE}/projects/${APP}`, { userSpaceRoot: USR, fdeName: FDE }), `~/projects/${APP}`);
 });
 
 // —— issue #919-C：恢复被 #890 误删的 details.allowed（API 契约回归）——
@@ -238,7 +254,7 @@ test('#890 调用点：postMessage 传绝对 projects/<name> ⇒ 落库 cwd 是�
 
   await postMessage(pool, {
     userId, sessionId, content: 'hi',
-    cwd: '/srv/erix/users/erix/projects/demo_app',
+    cwd: `/srv/erix/users/erix/projects/${APP}`, // #270102-29 M2：折叠支也要过短 ID 闸，旧夹具 demo_app 会被拒
     config: { userSpaceRoot: '/srv/erix/users' },
   });
 
@@ -246,8 +262,8 @@ test('#890 调用点：postMessage 传绝对 projects/<name> ⇒ 落库 cwd 是�
   assert.equal(precheckCalls, 1, 'LLM 上游预检 SQL 在一次 postMessage 期间必须恰好被调用一次');
   const cwdUpd = queries.find((q) => /UPDATE chat_sessions SET cwd/.test(q.sql));
   assert.ok(cwdUpd, 'cwd 与会话原值不同 ⇒ 必须发出 UPDATE chat_sessions SET cwd');
-  assert.equal(cwdUpd.params[1], '~/projects/demo_app', '落库 cwd 必须是校验器归一的 tilde 形态');
-  assert.notEqual(cwdUpd.params[1], '/srv/erix/users/erix/projects/demo_app', '宿主绝对路径绝不能原样落库');
+  assert.equal(cwdUpd.params[1], `~/projects/${APP}`, '落库 cwd 必须是校验器归一的 tilde 形态');
+  assert.notEqual(cwdUpd.params[1], `/srv/erix/users/erix/projects/${APP}`, '宿主绝对路径绝不能原样落库');
 });
 
 // —— issue #919②：postMessage 自己不再先 trim ⇒ 绝对 cwd 带首尾空白在这条主写入路径也被拒 ——

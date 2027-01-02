@@ -78,6 +78,13 @@ class ModelPool extends FakePool {
   async query(sql, params = []) {
     this.queries.push({ sql, params });
     if (sql.includes('SELECT fde_name FROM users')) return { rows: [{ fde_name: 'alice' }] };
+    // #270102-29 M2：POST 腿的 subject 解析（defaultSubjectDeps 经 pool）——两条行查询按 resolver 同侧真值建模。
+    if (/FROM applications WHERE id = \$1/.test(sql)) {
+      return { rows: [{ id: params[0], owner_user_id: UID, kind: 'playground', status: 'active' }] };
+    }
+    if (/SELECT id, supervisor_id, status FROM users WHERE id = \$1/.test(sql)) {
+      return { rows: [{ id: params[0], supervisor_id: null, status: 'active' }] };
+    }
     if (/^\s*INSERT INTO chat_sessions/.test(sql)) {
       const cols = /INSERT INTO chat_sessions \(([^)]*)\)/.exec(sql)[1].split(',').map((c) => c.trim());
       const row = {
@@ -144,6 +151,13 @@ async function startHttp(pool) {
 
 const insertOf = (pool) => pool.queries.find((q) => /^\s*INSERT INTO chat_sessions/.test(q.sql));
 
+// §8.5 后 createSession 的唯一活腿 = subject 三键；假注入同 subject-resolver.test.js 口径（不碰 pool）。
+const APP_ID_1081 = 'app_23456789abcdefg';
+const appDeps1081 = () => ({
+  async getApplication(id) { return id === APP_ID_1081 ? { id: APP_ID_1081, owner_user_id: UID, kind: 'playground', status: 'active' } : null; },
+  async getUser(id) { return { id, supervisor_id: null, status: 'active' }; },
+});
+
 // ---------------------------------------------------------------------------
 // ① 有 active binding ⇒ DTO 的 model == main_model_name（五处读侧同一口径）
 // ---------------------------------------------------------------------------
@@ -159,7 +173,10 @@ test('#1081① 有 active 绑定：getSession / listSessions / createSession / u
     const { items } = await listSessions(pool, { userId: UID });
     assert.equal(items[0].model, 'deepseek-flash', '列表：同一份片段');
 
-    const created = await createSession(pool, { userId: UID, projectId: '~/projects/demo', config: cfg });
+    const created = await createSession(pool, {
+      // §8.5（#270102-29 M2）：建会话只认主体三键（cwd 入参已退役）——派生列断言不变，只换进腿形态。
+      userId: UID, subjectType: 'application', subjectId: APP_ID_1081, subjectDeps: appDeps1081(), config: cfg,
+    });
     assert.equal(created.model, 'deepseek-flash', '建会话：RETURNING 里的派生列');
 
     const patched = await updateSession(pool, { userId: UID, sessionId: SID, title: '新标题' });
@@ -175,13 +192,15 @@ test('#1081① 有 active 绑定：getSession / listSessions / createSession / u
   }
 });
 
-test('#1081①b 源层面钉「六处共用片段常量」：sessions.js 六处 + internal.js 一处，零手写 SQL 副本', () => {
+test('#1081①b 源层面钉「共用片段常量」：sessions.js 五处 + internal.js 一处，零手写 SQL 副本', () => {
   const sessionsSrc = fs.readFileSync(new URL('../src/sessions.js', import.meta.url), 'utf8');
   const internalSrc = fs.readFileSync(new URL('../src/internal.js', import.meta.url), 'utf8');
   const calls = (src) => (src.match(/sessionBoundModelSelectSql\(/g) ?? []).length;
-  // sessions.js：fetchSession / listSessions / 旧 cwd 路径 INSERT RETURNING / createSubjectSession INSERT RETURNING
-  //   （#1244 切片 3 新增：主体建会话路径照旧复用片段工厂 ⇒ 计数 5→6，不是手写 SQL 副本）/ updateSession / ai-title UPDATE
-  assert.equal(calls(sessionsSrc), 6, 'sessions.js 恰好六处引用片段工厂');
+  // sessions.js：fetchSession / SESSION_LIST_SELECT（listSessions+分页共用）/ createSubjectSession INSERT RETURNING /
+  //   updateSession RETURNING / ai-title UPDATE RETURNING
+  // ⚠ 计数 6→5 是**有意为之**（#270102-29 M2，PR #1416 复审显式确认）：旧 cwd 路径的 INSERT RETURNING 随
+  //   「cwd 建会话」整条腿退役而被删——不是「手写 SQL 副本又长回来了」。internal.js 那 1 处（claim 的 run SELECT）未变。
+  assert.equal(calls(sessionsSrc), 5, 'sessions.js 恰好五处引用片段工厂（M2 后口径；回到 6 = 旧 cwd INSERT 那条腿被挠尸复活）');
   assert.equal(calls(internalSrc), 1, 'internal.js claim 的 run SELECT 用同一片段');
   // rowToSession 取派生列走常量；且写入侧的 `model !== undefined` 校验已整块删掉（判据 3）
   assert.ok(sessionsSrc.includes('r[llm.SESSION_BOUND_MODEL_COLUMN]'), 'rowToSession 取派生列常量');
@@ -290,7 +309,8 @@ test('#1081④ POST /api/sessions 带 model：不进 INSERT 列、不进参数�
     const res = await fetch(`${app.base}/api/sessions`, {
       method: 'POST',
       headers: app.headers,
-      body: JSON.stringify({ cwd: '~/projects/demo', title: '我的会话', model: 'client-sent-model' }),
+      // §8.5（#270102-29 M2）：POST /api/sessions 只认主体三键（cwd 入参传了即 400）。
+      body: JSON.stringify({ subject_type: 'application', subject_id: APP_ID_1081, title: '我的会话', model: 'client-sent-model' }),
     });
     const body = await res.json();   // 先读体再断言（res.text() 会把体提前消耗掉）
     assert.equal(res.status, 201, JSON.stringify(body));
@@ -300,8 +320,8 @@ test('#1081④ POST /api/sessions 带 model：不进 INSERT 列、不进参数�
     assert.ok(ins, '确实发了 INSERT');
     const cols = /INSERT INTO chat_sessions \(([^)]*)\)/.exec(ins.sql)[1];
     assert.equal(/\bmodel\b/.test(cols), false, `INSERT 列里不得再有 model：${cols}`);
-    assert.deepEqual(ins.params, [UID, '~/projects/demo', '我的会话', 'manual'],
-      '参数恰好四个（user_id/cwd/title/title_source），客户端送的 model 一个字节都没落库');
+    assert.deepEqual(ins.params, [UID, '~/projects/app_23456789abcdefg', '我的会话', 'manual', 'application', APP_ID_1081, 'writable', 'human'],
+      '参数恰好八个（user_id/cwd/标题/标题源 + 主体三键 + origin），客户端送的 model 一个字节都没落库');
     assert.equal(ins.params.includes('client-sent-model'), false, '参数里找不到那个值');
   } finally {
     await app.close();

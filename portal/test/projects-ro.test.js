@@ -106,8 +106,15 @@ test('#1244 validateRunCwd：只读支的负例族 + 既有绝对路径口径不
   }
   // 任意绝对路径照旧拒（§8.5：arbitrary absolute paths remain rejected）
   assert.throws(() => validateRunCwd('/etc/passwd', ctx), (err) => err?.code === 'validation_failed');
-  // jail 内 projects/<name> 折叠回归口径一字不动
-  assert.equal(validateRunCwd('/srv/erix/users/alice/projects/x', ctx), '~/projects/x');
+  // jail 内 projects/<name> 的**折叠口径**一字不动（折叠成 `~/projects/<name>`、不留宿主绝对形态）；
+  // §8.5（#270102-29）之后 <name> 必须是合法应用短 ID——旧钉子用的 `x` 现在先撞目录名闸，
+  // 于是把它换成 app_ 形态真 ID：折叠口径这条钉子继续成立，只是夹具跟着新契约走。
+  // ⚠ 这里不能复用上面的 `APP`：它是给只读支段名用的（safeSegment 口径，含 `i`/`l`），
+  // 而 jail 支的目录名闸是 `APPLICATION_ID_RE`（31 安全字符，不含 i/l/o/u）⇒ 夹具另取一个合法短 ID。
+  const APP_JAIL = 'app_2abcdefg3hjkmnpq';
+  assert.equal(validateRunCwd(`${ctx.userSpaceRoot}/alice/projects/${APP_JAIL}`, ctx), `~/projects/${APP_JAIL}`);
+  assert.throws(() => validateRunCwd(`${ctx.userSpaceRoot}/alice/projects/x`, ctx),
+    (e) => e?.code === 'validation_failed' && e?.details?.field === 'cwd', '§8.5：旧任意目录名必须仍被拒');
 });
 
 // ---------------------------------------------------------------------------

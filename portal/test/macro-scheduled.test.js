@@ -60,28 +60,28 @@ test('#919-B 宏会话 getOrCreateMacroSession：绝对 projects/<name> ⇒ SELE
   const pool = fakeMacroPool();
   const out = await getOrCreateMacroSession(pool, {
     userId: crypto.randomUUID(), templateName: 'daily-report',
-    cwd: '/srv/erix/users/erix/projects/demo_app', config: { userSpaceRoot: '/srv/erix/users' },
+    cwd: '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq', config: { userSpaceRoot: '/srv/erix/users' },
   });
   assert.equal(out.created, true);
   const ins = pool.queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
   assert.ok(ins, '未命中 ⇒ 必须 INSERT');
-  assert.equal(ins.params[2], '~/projects/demo_app', 'INSERT 的 cwd 参数必须是归一的 tilde');
-  assert.notEqual(ins.params[2], '/srv/erix/users/erix/projects/demo_app', '宿主绝对路径绝不能原样落库');
+  assert.equal(ins.params[2], '~/projects/app_2abcdefg3hjkmnpq', 'INSERT 的 cwd 参数必须是归一的 tilde');
+  assert.notEqual(ins.params[2], '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq', '宿主绝对路径绝不能原样落库');
   // SELECT 比对参数与 INSERT 参数必须一致（同一个归一值），否则会查不中已有会话、重复建。
   const sel = pool.queries.find((q) => /SELECT id FROM chat_sessions/.test(q.sql));
   assert.ok(sel, '必须先按 (user,origin,cwd) 查复用');
   assert.equal(sel.params[2], ins.params[2], 'SELECT 比对参数必须等于 INSERT 的归一值');
-  assert.equal(sel.params[2], '~/projects/demo_app');
+  assert.equal(sel.params[2], '~/projects/app_2abcdefg3hjkmnpq');
 });
 
 test('#919-B 宏会话：~/projects/<name> 原样透传（不折叠、不报错）', async () => {
   const pool = fakeMacroPool();
   await getOrCreateMacroSession(pool, {
     userId: crypto.randomUUID(), templateName: 'daily-report',
-    cwd: '~/projects/demo_app', config: { userSpaceRoot: '/srv/erix/users' },
+    cwd: '~/projects/app_2abcdefg3hjkmnpq', config: { userSpaceRoot: '/srv/erix/users' },
   });
   const ins = pool.queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
-  assert.equal(ins.params[2], '~/projects/demo_app', 'tilde 形态原样透传');
+  assert.equal(ins.params[2], '~/projects/app_2abcdefg3hjkmnpq', 'tilde 形态原样透传');
 });
 
 test('#919-B 宏会话：cwd=null / 空串(\'\') / 纯空格 ⇒ INSERT 落 NULL 且不调用校验器（不查 fde_name、不抛）', async () => {
@@ -513,8 +513,8 @@ test('#919① executeScheduledIntent：绝对 cwd ⇒ 会话行与传给 postMes
   };
   const intent = {
     macroRunId: 'm-919', userId: crypto.randomUUID(), templateName: 'daily-report', bucket: '2026-11-16',
-    cwd: '/srv/erix/users/erix/projects/demo_app',
-    params: { cwd: '/srv/erix/users/erix/projects/demo_app', task: '整理今日变更', maxRounds: 16 },
+    cwd: '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq',
+    params: { cwd: '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq', task: '整理今日变更', maxRounds: 16 },
   };
   let out;
   try {
@@ -539,10 +539,10 @@ test('#919① executeScheduledIntent：绝对 cwd ⇒ 会话行与传给 postMes
   // (a) 会话行 INSERT 的 cwd 参数是归一的 ~/projects/<name>。
   const ins = queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
   assert.ok(ins, '必须建宏会话');
-  assert.equal(ins.params[2], '~/projects/demo_app', 'INSERT 的 cwd 必须是归一 tilde');
+  assert.equal(ins.params[2], '~/projects/app_2abcdefg3hjkmnpq', 'INSERT 的 cwd 必须是归一 tilde');
 
   // (b) 传给 postMessageImpl 的 cwd 也是归一值，且带上了 config.userSpaceRoot。
   assert.ok(seen.args, '必须调用 postMessageImpl');
-  assert.equal(seen.args.cwd, '~/projects/demo_app', '传给 postMessage 的 cwd 必须是归一 tilde（不是原始绝对）');
+  assert.equal(seen.args.cwd, '~/projects/app_2abcdefg3hjkmnpq', '传给 postMessage 的 cwd 必须是归一 tilde（不是原始绝对）');
   assert.equal(seen.args.config?.userSpaceRoot, '/srv/erix/users', '必须把 config 透给 postMessage');
 });
