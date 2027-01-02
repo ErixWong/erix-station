@@ -290,8 +290,10 @@ async function pollUntil(fn, pred, { timeoutMs, everyMs = 1500, label }) {
   }
 }
 
+// 真实模型每轮几秒到几十秒，整条链路要 4~5 次模型往回：实机实测 ~216s，故 harness 上限给 360s
+// （只是不给慢模型造假红；下面各步的断言强度不放宽）。
 test('agent-api 真机 e2e：令牌全生命周期 + 会话/工具/续话/取消/吊销连带取消',
-  { skip: probe.reason || false, timeout: 240_000 }, async (t) => {
+  { skip: probe.reason || false, timeout: 360_000 }, async (t) => {
     assert.equal(probe.loginStatus, 200, `登录期望 200，得到 ${probe.loginStatus}`);
     assert.ok(cookieHeader(), '登录没带回会话 cookie');
 
