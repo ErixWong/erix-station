@@ -6,23 +6,31 @@
 //   · 管理面列表（listAdminPortClaims：status 过滤 + 页码分页 + 非法 status 400）；
 //   · 带越权判据的撤销（revokeClaimChecked：别人的 claim / 跨应用 ⇒ 查无 404；admin 代撤放行）；
 //   · admin approve/reject 的落库与审计（走模块，本文件不重复测状态机，只验接线口径）；
-//   · 纯函数 routesFromActiveClaims + listActiveClaimRoutes：**路由只含 active claim**；
-//   · regenerateRoutesFromActiveClaims：复用 routes.js 全量重建入队（不直写路由文件）；
+//   · S2：claim **不复用**预览块既有 allocation（同 (fde,port) 活行 ⇒ 409 port_claim_allocation_conflict）；
+//   · M1 HTTP 面直测（S3，createServer）：owner 建 claim 路由命中 / admin 路由 requireAdmin 拒非 admin /
+//     internal 端点未带容器令牌 401；
+//   · B1 worker 接线：port.* 三工具在 worker 的工具面/路由/IPC 回包上真实存在（source 级断言）；
 //   · runner 工具 createPortTools（port-tools.js）：参数校验 / 失败内化 / 未知工具；
 //   · agentd 代发 portToolsCallResponse：工具名→端点映射 + 鉴权失败（unauthorized）内化 + lease_lost 置 dropped。
 // 假 pool 与 port-claims.test.js 同族语义（BEGIN 快照 / ROLLBACK 撤销 / 部分唯一索引 23505 /
 // 0081 CHECK），另加接线函数用到的几条 SELECT 的建模。零真库零真盘。
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   claimPort, approveClaim, rejectClaim, revokeClaim,
   listApplicationPortClaims, listAdminPortClaims, getPortClaimById, revokeClaimChecked,
-  routesFromActiveClaims, listActiveClaimRoutes, regenerateRoutesFromActiveClaims,
   PortClaimError, PORT_CLAIM_ACTIVE_AUTO_LIMIT,
 } from '../src/port-claims.js';
-import { createPortTools, PORT_TOOL_NAMES } from '../../runner/lib/port-tools.js';
+import { createPortTools, PORT_TOOL_NAMES, PORT_TOOL_SCHEMAS } from '../../runner/lib/port-tools.js';
 import { portToolsCallResponse } from '../../runner/agentd.js';
 import { MSG } from '../../runner/lib/ipc.js';
+import { createServer } from '../src/http.js';
+import { cookieSettings } from '../src/config.js';
+import { hashToken } from '../src/auth.js';
+import { FakePool } from './fake-pool.js';
 
 const BASE = 'fde.erix.vip';
 const PUBLIC_BASE = 'http://station.fde.erix.vip:8090';
@@ -112,22 +120,8 @@ function makeClient(store) {
           .slice(offset, offset + limit);
         return { rows };
       }
-      // active claims 路由派生（JOIN users + LEFT JOIN port_allocations，只取 active）。
-      if (s.includes('NULLS LAST, c.port ASC')) {
-        const fdeId = params[0] ?? null;
-        const rows = store.claims
-          .filter((c) => c.status === 'active' && (!fdeId || c.fde_id === fdeId))
-          .map((c) => {
-            const alloc = store.allocations.find((a) => a.id === c.port_allocation_id && isLiveAlloc(a));
-            const user = store.users.find((u) => u.id === c.fde_id);
-            return {
-              id: c.id, fde_id: c.fde_id, application_id: c.application_id, port_allocation_id: c.port_allocation_id,
-              port: c.port, status: c.status, fde_name: user?.fde_name ?? null,
-              hostname: alloc?.hostname ?? null, url: alloc?.url ?? null,
-            };
-          });
-        return { rows };
-      }
+      // active claims 路由派生（JOIN users + LEFT JOIN port_allocations，只取 active）——B2 删 M3 后
+      // 此 SELECT 已无生产调用方；fake 分支保留仅作历史形状记录，不再被任何接线函数命中。
       // ---- 状态机内核 SELECT（与 port-claims.test.js 同）----
       if (s.includes('FROM application_port_claims WHERE fde_id = $1 AND port = $2')) {
         const [fdeId, port] = params;
@@ -334,6 +328,8 @@ test('③b admin approve：pending→active 落 allocation + 派生链 + 审计 
   assert.ok(approved.port_allocation_id, '批准时才落 allocation');
   assert.deepEqual(store.routeOutbox.map((r) => [r.aggregate, r.op]), [['port_allocation', 'upsert']]);
   assert.deepEqual(store.audit.map((a) => [a.actor_id, a.action]), [[ADMIN, 'admin.port_claim_approved']]);
+  // S4（PR #1408）：批准审计 details 必须带批准时新建的 allocation_id（事后审计能直接指到权威行）。
+  assert.equal(store.audit[0].details.allocation_id, approved.port_allocation_id, '审计 details.allocation_id = 新建 allocation');
 
   const store2 = makeStore({
     apps: [appA],
@@ -347,38 +343,43 @@ test('③b admin approve：pending→active 落 allocation + 派生链 + 审计 
   assert.equal(store2.allocations.length, 0, 'rejected 不落 allocation');
 });
 
-// ── ④ 路由生成只含 active claim ────────────────────────────────────────────────────────────────
-test('④ routesFromActiveClaims：pending/rejected/revoked 一律不进路由；active 用 allocation hostname/url 权威行', () => {
-  const routes = routesFromActiveClaims([
-    { id: 'apc-a', application_id: APP_A, port: 22001, status: 'active', fde_name: FDE_NAME, port_allocation_id: 'alloc-1', hostname: 'a.fde.erix.vip', url: 'https://a.fde.erix.vip' },
-    { id: 'apc-p', application_id: APP_A, port: 22002, status: 'pending', fde_name: FDE_NAME },
-    { id: 'apc-r', application_id: APP_A, port: 22003, status: 'rejected', fde_name: FDE_NAME },
-    { id: 'apc-v', application_id: APP_A, port: 22004, status: 'revoked', fde_name: FDE_NAME },
-    { id: 'apc-b', application_id: APP_A, port: 22005, status: 'active', fde_name: FDE_NAME, port_allocation_id: null },
-  ], { baseDomain: BASE, publicBaseUrl: PUBLIC_BASE });
-  assert.deepEqual(routes.map((r) => r.claim_id), ['apc-a', 'apc-b'], '只 active 进路由，hostname 升序');
-  assert.equal(routes[0].hostname, 'a.fde.erix.vip');
-  // 缺 hostname 的 active claim ⇒ §8.5 同源重算兜底。
-  assert.match(routes[1].hostname, new RegExp(`22005.*${BASE.replace('.', '\\.')}`));
-  assert.equal(routesFromActiveClaims([], { baseDomain: BASE }).length, 0);
+// ── ④（B2）路由派生已由 port_allocation outbox 承担（routes.js:636-643 现查活行）；M3 死代码已删，
+//    此处留一条防回潮断言：port-claims.js 不得再导出 routesFromActiveClaims 一族。────
+test('④ B2 防回潮：M3 路由再生成三函数已从 port-claims.js 删除（路由恒由 outbox/现查活行派生）', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '../src/port-claims.js'), 'utf8');
+  for (const name of ['routesFromActiveClaims', 'listActiveClaimRoutes', 'regenerateRoutesFromActiveClaims']) {
+    assert.doesNotMatch(src, new RegExp(`export (async )?function ${name}`), `${name} 不得回来（零生产调用 ⇒ 死代码）`);
+  }
+  assert.match(src, /enqueueAllocationDerivation/, '路由派生的真入口仍在（同事务入队 outbox）');
 });
 
-test('④b listActiveClaimRoutes：DB 腿只取 active；regenerateRoutesFromActiveClaims 走 enqueueFullRebuild（不直写文件）', async () => {
+// ── ④b S2（PR #1408）：claim 与预览块同号池同唯一索引 ⇒ **不复用**既有活 allocation 行 ────
+test('④b S2：(fde, port) 已有活 allocation（如预览块行）⇒ claim/approve 拒绝复用 ⇒ 409 port_claim_allocation_conflict', async () => {
+  // claimPort 自动 active 腿：预览块活行占位 ⇒ 409，零 claim/零 allocation 写入。
   const store = makeStore({
     apps: [appA],
-    claims: [
-      { id: 'apc-a', fde_id: FDE, application_id: APP_A, port: 22001, status: 'active', port_allocation_id: 'alloc-1' },
-      { id: 'apc-p', fde_id: FDE, application_id: APP_A, port: 22002, status: 'pending' },
-    ],
-    allocations: [{ id: 'alloc-1', fde_id: FDE, port: 22001, state: 'allocated', hostname: 'a.fde.erix.vip', url: 'https://a.fde.erix.vip' }],
+    allocations: [{ id: 'alloc-preview', fde_id: FDE, port: 22030, state: 'allocated', role: 'preview', hostname: 'p.fde.erix.vip', url: 'https://p.fde.erix.vip' }],
   });
   const { pool } = makeClient(store);
-  const { routes } = await listActiveClaimRoutes(pool, { baseDomain: BASE, publicBaseUrl: PUBLIC_BASE });
-  assert.deepEqual(routes.map((r) => r.claim_id), ['apc-a']);
-  const out = await regenerateRoutesFromActiveClaims(pool, { log: QUIET });
-  assert.equal(out.enqueued, true);
-  const rebuild = store.routeOutbox.at(-1);
-  assert.equal(rebuild.aggregate, 'full_rebuild', '全量重建入队，路由 desired state 由 reconciler 现查 DB');
+  await expectCode(claimPort(pool, {
+    fdeId: FDE, applicationId: APP_A, port: 22030, launchCommand: 'npm run dev',
+    requestedBy: FDE, baseDomain: BASE, publicBaseUrl: PUBLIC_BASE, fdeName: FDE_NAME, log: QUIET,
+  }), 'port_claim_allocation_conflict', 409);
+  assert.equal(store.claims.length, 0, '冲突 ⇒ 整笔回滚，零 claim 行');
+  assert.equal(store.allocations[0].id, 'alloc-preview', '预览块行原样不动（不被 claim 抓走）');
+
+  // approveClaim 腿：pending claim 批准时撞上预览块活行 ⇒ 同样 409，claim 不得被置 active。
+  const store2 = makeStore({
+    apps: [appA],
+    claims: [{ id: 'apc-p3', fde_id: FDE, application_id: APP_A, port: 22031, status: 'pending', launch_command: 'x' }],
+    allocations: [{ id: 'alloc-preview2', fde_id: FDE, port: 22031, state: 'allocated', role: 'preview' }],
+  });
+  const { pool: pool2 } = makeClient(store2);
+  await expectCode(
+    approveClaim(pool2, { claimId: 'apc-p3', decidedBy: ADMIN, baseDomain: BASE, publicBaseUrl: PUBLIC_BASE, log: QUIET }),
+    'port_claim_allocation_conflict', 409,
+  );
+  assert.equal(store2.claims[0].status, 'pending', '批准失败 ⇒ claim 留在 pending，零半途状态');
 });
 
 // ── ⑤ runner 工具走 internal 端点的鉴权与参数 ──────────────────────────────────────────────────
@@ -457,4 +458,181 @@ test('⑤b agentd portToolsCallResponse：工具名→internal 端点映射 + �
   assert.equal(out4.ok, false);
   assert.equal(out4.error.code, 'port_tool_unknown');
   assert.equal(reqs4.length, 0);
+});
+
+// ── ⑥ B1（PR #1408）：worker 接线——三个端口工具对 agent **可见且可执行** ──────────────────────
+// 判据分两层：① 功能面（模块导出自洽：schema 名 ⇔ 路由名）；② worker 接线面（source 级断言，
+// 照 `runner/test/abort-signal.test.js` / `agents-md.test.js` 既有写法——worker 装配在 startRun
+// 闭包里跑不了脱离 IPC 的实例，用源码锚点钉五处接线，评审 B1 的「零命中」判据就此反着钉回去）。
+test('⑥ B1：worker.js 五处接线（import / 装配 / directTools / executeTool 路由 / 回包 case）', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '../../runner/worker.js'), 'utf8');
+  assert.match(src, /import \{ createPortTools, PORT_TOOL_NAMES \} from '\.\/lib\/port-tools\.js'/,
+    '① import');
+  assert.match(src, /createPortTools\(\{/, '② 装配');
+  assert.match(src, /ipcRequest\(MSG\.PORT_TOOLS_CALL, \{ run_id: runId, tool, args \}\)/,
+    '② 装配走 PORT_TOOLS_CALL 代发');
+  assert.match(src, /\.\.\.\(portTools \? portTools\.schemas : \[\]\)/, '③ schemas 并入 directTools');
+  assert.match(src, /portTools !== null && PORT_TOOL_NAMES\.includes\(options\.name\)/, '④ executeTool 路由分支');
+  assert.match(src, /case MSG\.PORT_TOOLS_CALL_RESPONSE: \{/, '⑤ 回包 case（整条消息 resolve）');
+  // 功能面：工具的 schema 名与执行路由名同源（一个名字对不上 = 模型看得见但调不动，或反之）。
+  assert.deepEqual(PORT_TOOL_SCHEMAS.map((s) => s.name), [...PORT_TOOL_NAMES]);
+});
+
+// ── ⑦ S3（PR #1408）：M1 的 HTTP 面直测（createServer，照 admin-*.test.js 写法）───────────────
+const HTTP_USERS = {
+  admin: {
+    id: 'e0000000-0000-4000-8000-0000000000b1', login: 'root', display_name: 'Root',
+    role: 'admin', fde_name: null, auth_source: 'local', status: 'active', file_upload_enabled: false,
+  },
+  fde: {
+    id: 'e0000000-0000-4000-8000-0000000000b2', login: 'alice', display_name: 'Alice',
+    role: 'fde', fde_name: 'alice', auth_source: 'local', status: 'active', file_upload_enabled: true,
+  },
+};
+
+/** FakePool（认证/会话）+ 端口 claim 那条事务的 SQL 建模（认领在子类，其余落基类兜底）。 */
+class PortClaimHttpPool extends FakePool {
+  constructor(opts = {}) {
+    super(opts);
+    this.apps = opts.apps ?? [];
+    this.pcClaims = [];
+    this.pcAllocs = [];
+    this.pcAudit = [];
+    this.pcOutbox = [];
+  }
+
+  async query(sql, params = []) {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    if (s.includes('FROM applications WHERE id = $1')) {
+      const row = this.apps.find((a) => a.id === params[0]) ?? null;
+      return { rows: row ? [row] : [] };
+    }
+    if (s.startsWith('SELECT pg_advisory_xact_lock')) return { rows: [] };
+    if (s.includes('FROM application_port_claims WHERE fde_id = $1 AND port = $2')) {
+      return { rows: this.pcClaims.filter((c) => c.fde_id === params[0] && c.port === params[1] && (c.status === 'active' || c.status === 'pending')) };
+    }
+    if (s.includes('AS active_count')) {
+      return { rows: [{ active_count: this.pcClaims.filter((c) => c.fde_id === params[0] && c.status === 'active').length }] };
+    }
+    if (s.startsWith('INSERT INTO application_port_claims')) {
+      const [id, fdeId, applicationId, allocationId, port, launchCommand, status, requestedBy] = params;
+      const row = {
+        id, fde_id: fdeId, application_id: applicationId, port_allocation_id: allocationId,
+        port, launch_command: launchCommand, status, requested_by: requestedBy,
+      };
+      this.pcClaims.push(row);
+      return { rows: [row] };
+    }
+    if (s.startsWith('INSERT INTO port_allocations')) {
+      const [fdeId, port, hostname, url] = params;
+      const row = { id: `alloc-http-${this.pcAllocs.length + 1}`, fde_id: fdeId, port, hostname, url, state: 'allocated' };
+      this.pcAllocs.push(row);
+      return { rows: [{ id: row.id }] };
+    }
+    if (s.startsWith('UPDATE port_allocations')) return { rows: [], rowCount: 0 };
+    if (s.includes('INSERT INTO route_revisions') || s.includes('INSERT INTO materialize_revisions')) return { rows: [{ revision: 1 }] };
+    if (s.includes('INSERT INTO route_outbox')) { this.pcOutbox.push(params[0]); return { rows: [] }; }
+    if (s.includes('INSERT INTO materialize_outbox')) { this.pcOutbox.push('materialize'); return { rows: [] }; }
+    if (s.startsWith('INSERT INTO audit_log')) {
+      this.pcAudit.push({ actor_id: params[0], action: params[1], target: params[2], details: JSON.parse(params[3]) });
+      return { rows: [] };
+    }
+    return super.query(sql, params);
+  }
+}
+
+const httpTmpDirs = [];
+afterEach(() => {
+  while (httpTmpDirs.length > 0) fs.rmSync(httpTmpDirs.pop(), { recursive: true, maxRetries: 3 });
+});
+
+async function startClaimStack({ apps = [] } = {}) {
+  const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-claim-http-'));
+  httpTmpDirs.push(userspace);
+  const users = Object.values(HTTP_USERS);
+  const pool = new PortClaimHttpPool({ users, apps });
+  const tokens = new Map();
+  for (const u of users) {
+    const token = `${u.login}-tok`;
+    tokens.set(u.login, token);
+    pool.sessions.push({
+      id: `s-${u.login}`, user_id: u.id, token_hash: hashToken(token),
+      created_at: new Date(), expires_at: new Date(Date.now() + 3_600_000),
+      last_seen_at: new Date(), revoked_at: null,
+    });
+  }
+  const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'station-static-'));
+  httpTmpDirs.push(staticDir);
+  const config = {
+    cookie: cookieSettings('dev-http', 604800),
+    sessionTtlSeconds: 86400, sessionTtlSecondsSource: 'env', sessionRenewIntervalSeconds: 3600,
+    pendingTokenTtlSeconds: 120,
+    totp: { issuer: 'T', digits: 6, period: 30, window: 1 },
+    loginRateLimit: { maxFailures: 5, windowMs: 60_000, blockMs: 60_000, maxEntries: 100 },
+    totpRateLimit: { maxFailures: 5, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 5, maxEntries: 100 },
+    kdfConcurrency: 2, kdfQueueLimit: 10, kdfQueueTimeoutMs: 30_000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    staticDir, userSpaceRoot: userspace,
+    fdeUid: process.getuid?.() ?? 1000, fdeGid: process.getgid?.() ?? 1000,
+    fileUploadMaxBytes: 32 * 1024 * 1024, fileUploadMaxBytesSource: 'env',
+    baseDomain: 'fde.erix.vip', portalPublicBaseUrl: 'http://station.fde.erix.vip:8090',
+  };
+  const server = createServer({
+    pool, config,
+    llmGateway: { async listCredentials() { return { credentials: [] }; }, async listModels() { return { data: [] }; } },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return {
+    pool,
+    base: `http://127.0.0.1:${server.address().port}`,
+    cookieFor: (login) => `fde_session_dev=${tokens.get(login)}`,
+    close: () => new Promise((r) => server.close(r)),
+  };
+}
+
+test('⑦a S3：owner POST /api/applications/:id/port-claims 路由命中 ⇒ 201 + 同事务落 allocation/审计', async () => {
+  const s = await startClaimStack({
+    apps: [{ id: 'app-http', owner_user_id: HTTP_USERS.fde.id, status: 'active' }],
+  });
+  try {
+    const res = await fetch(`${s.base}/api/applications/app-http/port-claims`, {
+      method: 'POST',
+      headers: { cookie: s.cookieFor('alice'), 'content-type': 'application/json' },
+      body: JSON.stringify({ port: 22042, launch_command: 'npm run dev' }),
+    });
+    assert.equal(res.status, 201, `201 期望（实得 ${res.status}：${await res.clone().text()}）`);
+    const body = await res.json();
+    assert.equal(body.status, 'active');
+    assert.equal(body.port, 22042);
+    assert.equal(s.pool.pcClaims.length, 1);
+    assert.equal(s.pool.pcAllocs.length, 1, 'active 同事务落 allocation');
+    assert.deepEqual(s.pool.pcAudit.map((a) => a.action), ['user.port_claim_created']);
+  } finally { await s.close(); }
+});
+
+test('⑦b S3：/api/admin/port-claims 继承 requireAdmin ⇒ 非 admin 403 forbidden（零触达 claim 表）', async () => {
+  const s = await startClaimStack();
+  try {
+    const asFde = await fetch(`${s.base}/api/admin/port-claims`, { headers: { cookie: s.cookieFor('alice') } });
+    assert.equal(asFde.status, 403);
+    assert.equal((await asFde.json()).error.code, 'forbidden');
+    assert.equal(s.pool.pcClaims.length, 0);
+    const asAdmin = await fetch(`${s.base}/api/admin/port-claims`, { headers: { cookie: s.cookieFor('root') } });
+    assert.equal(asAdmin.status, 200, 'admin 同路由放行（空队列 + 分页形状）');
+  } finally { await s.close(); }
+});
+
+test('⑦c S3：internal 端口端点未带容器令牌 ⇒ 401（鉴权在 authenticateContainer，不落业务 SQL）', async () => {
+  const s = await startClaimStack();
+  try {
+    for (const [method, path] of [['GET', '/api/internal/port-claims'], ['POST', '/api/internal/port-claims/revoke']]) {
+      const res = await fetch(`${s.base}${path}`, {
+        method,
+        headers: { 'content-type': 'application/json' },
+        body: method === 'POST' ? JSON.stringify({ claim_id: 'apc-x' }) : undefined,
+      });
+      assert.equal(res.status, 401, `${method} ${path} 无 bearer 应 401（实得 ${res.status}）`);
+      assert.equal((await res.json()).error.code, 'token_invalid');
+    }
+  } finally { await s.close(); }
 });

@@ -8813,7 +8813,7 @@ async function handleListApplicationPortClaims(req, res, ctx, applicationId) {
 
 /**
  * POST /api/applications/:id/port-claims/:claimId/revoke 与 DELETE /api/applications/:id/port-claims/:claimId
- * ⇒ 撤销（active|pending 均可）：owner 只能撙自己的；admin 代撤同路（审计按 N2 口径走 user 命名空间）。
+ * ⇒ 撤销（active|pending 均可）：owner 只能撤自己的；admin 代撤同路（审计按 N2 口径走 user 命名空间）。
  * 越权/别人的应用/不属于本应用 ⇒ 404（查无口径，不留探测面）。
  */
 async function handleRevokeApplicationPortClaim(req, res, ctx, applicationId, claimId) {

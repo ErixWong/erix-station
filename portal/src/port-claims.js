@@ -28,7 +28,6 @@ import { newId } from './id.js';
 import { isPreviewPortInPool, PREVIEW_PORT_POOL_START, PREVIEW_PORT_POOL_END } from './previewpool.js';
 import { buildHostname, previewUrl } from './projects.js';
 import { enqueueMaterializeChange, enqueueRouteChange } from './outbox.js';
-import { enqueueFullRebuild } from './routes.js';
 import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js';
 import { ACTIONS } from '../shared/audit-actions.js';
 
@@ -57,9 +56,11 @@ export const PORT_CLAIM_HTTP_STATUS = Object.freeze({
   port_claim_application_not_found: 404,
   port_claim_not_found: 404,
   port_claim_owner_mismatch: 403,
-  port_claim_forbidden: 403,
   port_claim_bad_status: 409,
   port_claim_reserved: 409,
+  // S2（PR #1408 评审）：claim 与 FDE 预览块共用 `port_allocations`（同 `(fde_id, port)` 活行唯一索引、
+  // 同号池）⇒ claim **绝不复用**既有活行（否则撤销 claim 会把预览块的行置 released、挖掉一个端口位）。
+  port_claim_allocation_conflict: 409,
   port_claim_launch_command_drift: 409,
   port_claim_application_archived: 409,
 });
@@ -163,7 +164,16 @@ async function ensureActiveAllocation(client, { fdeId, fdeName, baseDomain, publ
     `SELECT id FROM port_allocations WHERE fde_id = $1 AND port = $2 AND state <> 'released'`,
     [fdeId, port],
   );
-  if (sel.rows?.length > 0) return { id: sel.rows[0].id, created: false, hostname };
+  if (sel.rows?.length > 0) {
+    // S2（PR #1408 评审）：DO NOTHING 命中的既有活行**不是本次 claim 建的**（典型 = 该端口是 FDE 预览块
+    // 成员）。复用它 ⇒ 本 claim 撤销时 `revokeClaim` 会把这行置 `released` 并撤 active preview_grants，
+    // 顺带挖掉预览块一个端口位。fail-closed：拒绝复用，换端口或先走 `moveFdePreviewBlock` 腾位。
+    throw claimError(
+      'port_claim_allocation_conflict',
+      `端口 ${port} 在 FDE ${fdeId} 已有活 allocation 行（如预览块端口），claim 不复用既有 allocation（撤销会连带释放预览位）：请换端口或先移动预览块`,
+      `port ${port} already has a live allocation row for fde ${fdeId} (e.g. a preview-block port): claims never reuse an existing allocation (revoking one would release the preview slot); pick another port or move the preview block first`,
+    );
+  }
   throw claimError(
     'port_claim_reserved',
     `端口 ${port} 的 allocation 写入被并发事务抢占（DO NOTHING 未命中且活行不可见）：请重试本次 claim`,
@@ -377,7 +387,7 @@ export async function approveClaim(pool, { claimId, decidedBy = null, note = nul
       actorId: decidedBy,
       action: ACTIONS.ADMIN_PORT_CLAIM_APPROVED,
       target: `fde:${claim.fde_id}:${claim.port}`,
-      details: { application_id: claim.application_id, port: Number(claim.port), note },
+      details: { application_id: claim.application_id, port: Number(claim.port), allocation_id: alloc.id, note },
     });
     await client.query('COMMIT');
     log.log?.(`[port-claims] claim=${claimId} pending → active（管理员批准，可超 ${PORT_CLAIM_ACTIVE_AUTO_LIMIT} 上限）`);
@@ -692,62 +702,7 @@ export async function revokeClaimChecked(pool, {
   return revokeClaim(pool, { claimId, actorId, reason, log });
 }
 
-/**
- * **纯函数：按 active claims 生成路由定义**（§10.1「路由派生自 active claims」，M3 的第一块）。
- * 入参是「claim 行 + fde_name + 活 allocation 的 hostname/url」（调用方负责 JOIN，本函数零 SQL、零 IO）；
- * 非 active 的行**直接不进路由**（pending/rejected/revoked 一律排除）。hostname/url 以 allocation 行为准
- * （§10.1 跨表一致性的权威行）；行缺 hostname 时按 §8.5 同源重算兜底。
- */
-export function routesFromActiveClaims(rows, { baseDomain, publicBaseUrl = null } = {}) {
-  if (!baseDomain) throw invalidArgs('baseDomain required', 'baseDomain is required');
-  const out = [];
-  for (const row of Array.isArray(rows) ? rows : []) {
-    if (!row || row.status !== 'active') continue;
-    const port = Number(row.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-    const hostname = (typeof row.hostname === 'string' && row.hostname !== '')
-      ? row.hostname
-      : (row.fde_name ? buildHostname({ fdeName: row.fde_name, port, baseDomain }) : null);
-    if (!hostname) continue;
-    out.push({
-      claim_id: row.id,
-      application_id: row.application_id,
-      port,
-      hostname,
-      url: row.url ?? previewUrl(hostname, { publicBaseUrl }),
-      allocation_id: row.port_allocation_id ?? null,
-    });
-  }
-  return out.sort((a, b) => (a.hostname < b.hostname ? -1 : a.hostname > b.hostname ? 1 : 0));
-}
-
-/** DB 腿：active claims × 活 allocation（JOIN users/allocation）→ routesFromActiveClaims。只读。 */
-export async function listActiveClaimRoutes(pool, { baseDomain, publicBaseUrl = null, fdeId = null } = {}) {
-  const params = [];
-  let where = `WHERE c.status = 'active'`;
-  if (fdeId) { params.push(fdeId); where += ` AND c.fde_id = $${params.length}`; }
-  const r = await pool.query(
-    `SELECT c.id, c.fde_id, c.application_id, c.port_allocation_id, c.port, c.status,
-            u.fde_name, a.hostname, a.url
-       FROM application_port_claims c
-       JOIN users u ON u.id = c.fde_id
-       LEFT JOIN port_allocations a ON a.id = c.port_allocation_id AND a.state <> 'released'
-       ${where}
-      ORDER BY a.hostname NULLS LAST, c.port ASC`,
-    params,
-  );
-  return { routes: routesFromActiveClaims(r.rows ?? [], { baseDomain, publicBaseUrl }) };
-}
-
-/**
- * 全量重生成入口（§10.1「迁移/变更后从当前 claims 重新生成 Traefik 定义」）：复用 routes.js 的
- * `enqueueFullRebuild`（全量重建不读 payload，desired state 由 readRouteDesiredState 现查 DB ⇒
- * 路由集合恒等于「活 allocation 行」= active claims 的同事务镜像；pending/rejected/revoked 天然不在）。
- * 端口 claim 的状态机三笔（active/approve/revoke）已在各自事务里 enqueueAllocationDerivation；
- * 本函数是「迁移收口/漂移修复」时的兜底入口。
- */
-export async function regenerateRoutesFromActiveClaims(pool, { log = console } = {}) {
-  await enqueueFullRebuild(pool);
-  log.log?.('[port-claims] active claims ⇒ 已入队 Traefik 全量重建（routes.js reconciler 消费）');
-  return { enqueued: true };
-}
+// 路由派生（M3 曾在此：routesFromActiveClaims / listActiveClaimRoutes / regenerateRoutesFromActiveClaims）
+// 已由 `port_allocation` outbox 承担：claimPort/approveClaim/revokeClaim 在同一事务里
+// `enqueueAllocationDerivation` 写 route/materialize outbox，`routes.js#readRouteDesiredState`（routes.js:636-643）
+// 现查 `port_allocations WHERE state <> 'released'` ⇒ 路由恒跟着 claim 走，PR #1408 评审 B2 删除死代码。

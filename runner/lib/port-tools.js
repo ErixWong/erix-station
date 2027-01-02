@@ -15,6 +15,10 @@ export const PORT_TOOL_NAMES = Object.freeze(['port.list', 'port.claim', 'port.r
 /** claim 命令参数上限（与 portal `PORT_CLAIM_LAUNCH_COMMAND_MAX` 同值；超限本地先挡，省一次往返）。 */
 export const PORT_LAUNCH_COMMAND_MAX = 512;
 
+/** 号池范围（S4/PR #1408：与 portal `previewpool.js` 的 `PREVIEW_PORT_POOL_START/END` 同值；本地预校验收窄，
+ * 越界号在 worker 侧先挡省一次往返；portal 侧 `assertClaimInput` 仍是唯一真门禁）。 */
+export const PORT_CLAIM_PORT_POOL = Object.freeze({ min: 22000, max: 29999 });
+
 /** 工具 schemas（registry/baseToolSchemas 注册用）。 */
 export const PORT_TOOL_SCHEMAS = Object.freeze([
   {
@@ -107,6 +111,11 @@ export function createPortTools({ callInternal, log = null } = {}) {
           const cmd = typeof input?.launch_command === 'string' ? input.launch_command.trim() : '';
           if (applicationId === '') return toolError('port_claim_invalid_args', 'application_id 必填', { tool: name });
           if (!Number.isInteger(port)) return toolError('port_claim_invalid_args', 'port 必须是整数', { tool: name });
+          // S4（PR #1408）：本地预校验补号池范围（22000–29999）——越界号不必白跑一趟 internal 往返。
+          if (port < PORT_CLAIM_PORT_POOL.min || port > PORT_CLAIM_PORT_POOL.max) {
+            return toolError('port_claim_invalid_args',
+              `port 必须落在安全高端号池 ${PORT_CLAIM_PORT_POOL.min}-${PORT_CLAIM_PORT_POOL.max}`, { tool: name });
+          }
           if (cmd === '' || cmd.length > PORT_LAUNCH_COMMAND_MAX) {
             return toolError('port_claim_invalid_args', `launch_command 必填且 ≤${PORT_LAUNCH_COMMAND_MAX} 字符`, { tool: name });
           }
