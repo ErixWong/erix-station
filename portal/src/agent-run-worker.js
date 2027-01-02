@@ -105,6 +105,67 @@ export const TOOL_PARALLEL_LIMIT = 4;
 // 超过它就是「回包丢了 / 主线程忘了发」这种 bug 面：给模型一条工具错误比让 run 挂死好。
 export const TOOL_REPLY_GRACE_MS = 15_000;
 
+/**
+ * run-start 的 `resume` 判定（对齐 `runner/lib/transcript-seed.js#planTranscriptSeed` 的口径）：
+ * `store.load(key)` 投影出的 records 非空 ⇒ 走 resume。
+ *
+ * 为什么 portal 这边恒需要 true：每次起 run 前，主线程已在同一个事务里预写了
+ * `input-pending` 用户轮，所以上行到 Worker 时账本**恒非空**（rounds 占用 = 1）。不传 resume
+ * （引擎默认 false）时 run-start guard 以「已有轮次的旧本子不准 fresh start」直接拒起：
+ * 实测报 `run_id_not_fresh`（rounds=1, events=0）⇒ run 立即 failed、工具调用永不出现。
+ *
+ * 为什么不能等 guard 自己排掉伪行：Worker 侧的 store 是 IPC 代理，投影伪行身上的
+ * `PENDING_PROJECTION_MARKER` Symbol 经 structured clone 会丢 ⇒ Worker 眼里它就是一条真轮。
+ * 上游 0.44 的 resume 路径自己剥 `pending: true` 并在开轮前物化 pending 输入，所以这里
+ * 必须像 runner 一样把 resume 传进去。
+ *
+ * @param {unknown} records `store.load(storeKey)` 的返回（IPC 代理下应为数组）
+ * @returns {boolean}
+ */
+export function transcriptResumeFlag(records) {
+  return Array.isArray(records) && records.length > 0;
+}
+
+/**
+ * Worker 递给引擎的 run 配置（抽成导出纯函数：接线形状可单测，不必起真 Worker 猜）。
+ *
+ * `run.completion = false` 是这里的第二个旋钮（与 `run.resume` 一样，都是“portal 这个
+ * 宿主的形状”逼出来的）：
+ *
+ * · 引擎缺省 `completion = { signals: [], maxNoToolRounds: 3 }`。agent-api 的 run 一旦调过
+ *   工具，`runLoopState.hadToolUse` 就为真 ⇒ 后续**纯自然语言**那一轮会被判
+ *   `noToolRound`（orchestrator.js `noToolRound = !hasToolUse && completionEnabled &&
+ *   !completionSignalDetected && hadToolUse`），governor 于是发 `noTool` nudge 让模型继续
+ *   （governor.js：`noToolRound && noToolStreak > 0 ⇒ nudge`）。真机实测：模型已给出带工具
+ *   结果的完整自然语言终稿（`end_turn`）却不被收尾，又被拉去调 `recall_read` /
+ *   `lookup_weather`；caller 侧没听到第二个工具调用就 60s 超时，run 拖到 8 轮 / 150s+，
+ *   而 history 的 assistant anchor 只在 run 终态才落 ⇒ 调用方永远读不到答案。
+ * · §6.5 第四段的口径是：agent-api 的终稿就是给 caller 的简短自然语言摘要（JSON 信封已由
+ *   `input.wrapup = false` 关掉）。自然语言 `end_turn` 就该收尾，不该被“还没调工具”拖着。
+ * · 为什么选 `completion:false` 而不是 `maxNoToolRounds:0`：后者仍算 `completionEnabled`，
+ *   `noToolRound && noToolStreak >= 0` 会立即命中 governor 的 `stop noTool` 分支 ⇒ 终态变
+ *   `no_tool`（对 caller 来说是「没工具所以停了」，不是「答完了」）；`completion:false` 使
+ *   `noToolRound` 恒为 false，治理层落到最后一支 `shouldContinue ? continue : stop complete`，
+ *   而 `shouldContinue = response.stopReason === "tool_use"` ⇒ 自然语言 `end_turn` 轮直接
+ *   `stop complete` → 终态 `end_turn`。对 caller 才是正确的「任务完成」。
+ * · 落点必须是 `config.run.completion`：平铺的 `completion` 已被引擎选项名 gate 退役
+ *   （option-names.js：“`completion` left this list; home `config.run.completion`”），写平铺会被拒。
+ * · 只改 agent-api Worker：runner 是「对话 + 工具」型宿主，它的 reflection/completion 治理照旧。
+ *
+ * @param {{ storeKey: string, resume: boolean, systemPrompt: string }} input
+ * @returns {{ run: { runId: string, resume: boolean, completion: false, stream: true }, input: { system: string, wrapup: false } }}
+ */
+export function buildWorkerRunConfig({ storeKey, resume, systemPrompt }) {
+  return {
+    // 引擎 store key = transcript key = sessionId（#81 P2）；`stream` 必须是布尔 true，否则
+    // onDelta/onReasoningDelta 不出；`input.system` 是命名空间的合法叶子（平铺 `system` 已被拒）。
+    run: { runId: storeKey, resume, completion: false, stream: true },
+    // `wrapup:false`：引擎收尾段会追加「只输出 {"done":true,…} JSON」指令，与 §6.5 第四段相左；
+    // 照 runner/worker.js:1627 的先例关掉。caller 原文一个字都不进系统段（§6.5）。
+    input: { system: systemPrompt, wrapup: false },
+  };
+}
+
 /** 结果正文（已被结果端点按 §6.4 裁到 20KiB）→ 引擎要的 `content`（字符串）。 */
 export function toToolContent(value) {
   if (typeof value === 'string') return value;
@@ -410,6 +471,11 @@ async function main() {
   // §6.5：system prompt 由平台固定，caller 只以数据身份出现在里面（裁剪后的引擎声明）。
   const systemPrompt = buildAgentSystemPrompt({ toolDeclarations: toolSurface.callerTools });
   try {
+    // resume 判定（对齐 runner 的 planTranscriptSeed）：账本非空 ⇒ resume。
+    // portal 预写的 `input-pending` 轮使账本恒非空 ⇒ 恒走 resume；load 抛错不在这里掉：
+    // 它落下面的 catch，走既有「崩溃 ⇒ failed 终态」路径，绝不静默当空账本去 fresh start。
+    const ledgerRecords = await store.load(storeKey);
+    const resume = transcriptResumeFlag(ledgerRecords);
     const result = await runToolLoop({
       provider,
       store,
@@ -419,7 +485,7 @@ async function main() {
       // 平铺的 `system` 已被引擎拒收），这是 system 的正解落点：caller 的原文一句话都不进系统段（§6.5）。
       // `wrapup: false`：引擎的收尾段会追加「只输出 {"done":true,"summary":..,"output":..} JSON」的指令，
       // 与 §6.5 第四段（终稿是给 caller 的简短自然语言摘要）直接相左；照 runner/worker.js:1627 的先例关掉。
-      config: { run: { runId: storeKey, stream: true }, input: { system: systemPrompt, wrapup: false } },
+      config: buildWorkerRunConfig({ storeKey, resume, systemPrompt }),
       tools: toolSurface.tools,
       executeTool: toolSurface.executeTool,
       signal: controller.signal,
