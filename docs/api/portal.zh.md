@@ -62,6 +62,10 @@
 | 管理 | `POST /api/admin/roles` | 新建角色：`{name, display_name, description?, is_admin?}` ⇒ `201 {role}`；撞名 ⇒ `409 role_name_conflict`（`details.field='name'`）；审计 `admin.role_created` 同事务写 |
 | 管理 | `PUT /api/admin/roles/:id` | 改角色（部分更新，至少提供一个字段）：`name` / `display_name` / `description` / `is_admin` ⇒ `200 {role}`；撞名 ⇒ `409 role_name_conflict`；关闭 `is_admin` 而系统将无活跃管理员 ⇒ `409 last_admin`；角色不存在 ⇒ `404 not_found`；审计 `admin.role_updated` |
 | 管理 | `DELETE /api/admin/roles/:id` | 删角色 ⇒ `200 {deleted:true}`；仍被用户引用 ⇒ `409 role_in_use`（`details.user_count`）；删掉仅剩的管理员角色 ⇒ `409 last_admin`；角色不存在 ⇒ `404 not_found`；审计 `admin.role_deleted` |
+| 管理 | `GET /api/admin/port-claims?status=&page=&page_size=` | **端口 claim 审批队列（切片 8，§10.1）**：`status ∈ {pending,active,rejected,revoked}` 可选；页码分页（§1.3）`{items:[claim + fde_name], pagination}`；非法 `status` ⇒ `400 port_claim_invalid_args`；只读零审计 |
+| 管理 | `POST /api/admin/port-claims/:id/approve` | 批准 `pending` claim ⇒ `200 {claim}`（批准时才同事务落 allocation + route/materialize 入队）；非 pending ⇒ `409 port_claim_not_pending`；body `{note?}` 落 `decision_note`；审计 `admin.port_claim_approved` |
+| 管理 | `POST /api/admin/port-claims/:id/reject` | 驳回 `pending` claim ⇒ `200 {claim}`（不落 allocation）；非 pending ⇒ `409 port_claim_not_pending`；body `{note?}`；审计 `admin.port_claim_rejected` |
+| 管理 | `POST /api/admin/port-claims/:id/revoke` | admin 代撤 `active|pending`——与 owner 撤销同路（N2：审计仍走 `user.port_claim_revoked`）；body `{note?}` 当撤销理由 |
 | 管理 | `GET /api/admin/users?q=&page=&page_size=` | 用户列表（不含密码哈希/TOTP 种子）。**页码式分页（#1213，§1.3）**：`q` 对 `login`/`display_name`/`fde_name` 大小写无关子串匹配（空/纯空白视同未给；超过 100 字符 ⇒ 400 `validation_failed`，`details.field='q'`）；`page` 从 1 开始（非法 ⇒ 1），`page_size` 缺省 10、上限 100（非法 ⇒ 10，超上限 ⇒ 100）；响应 `{items, pagination: {page, page_size, total, total_pages}}`，`total_pages = ceil(total / page_size)`（`total = 0` ⇒ 0），越界页返回空 `items` + 真实元数据；排序为全序 `created_at ASC, login ASC, id ASC` |
 | 管理 | `POST /api/admin/users` | 创建本地 FDE 用户 |
 | 管理 | `PATCH /api/admin/users/:id` | 更新用户资料、角色、FDE 名称或状态 |
@@ -178,6 +182,10 @@
 | 应用 | `GET /api/applications/:id/docs/:docType` | **#1244 单篇文档（同上，§4.28）**：含 `content_md` 与 `content_sha256`（后者就是 PUT 的乐观并发基线）；未知类型 `400`；无行 `404` |
 | 应用 | `PUT /api/applications/:id/docs/:docType` | **#1244 写文档（owner，§4.28）**：`{content_md ≤262144 必填, title? ≤200, source_commit? 40hex, base_sha256? 64hex}`；新建免基线，更新必须带现行 `content_sha256`（不带 `400`，不符 `409 doc_conflict`——本次内容存为**提案修订**，现行行不动）；响应 `{doc, revision_id, created}`；审计 `user.application_doc_updated` / `user.application_doc_conflict` |
 | 应用 | `GET /api/applications/:id/issues` | **#1244 应用 issues（可见性随应用，§4.28）**：`?status=open|closed|all`（缺省 open，其余 `400`）；机器开的行按 `line_key` 幂等去重（门禁 `docs_gate:<doc_type>`、预检 `precheck:<reason>`）；`{items:[issue]}` |
+| 应用 | `GET /api/applications/:id/port-claims` | **本应用端口 claim（切片 8，§10.1）**：全状态含终态历史，`{items:[claim]}`；owner/admin 可见，第三方 ⇒ `404 port_claim_application_not_found`（不留探测面）；只读零审计 |
+| 应用 | `POST /api/applications/:id/port-claims` | **登记端口 claim（切片 8，§10.1）**：body `{port, launch_command}` ⇒ `201 {claim}`；同 FDE active ≤10 自动通过（同事务落 allocation + route/materialize 入队），第 11 个起落 `pending` 等审批；同应用重登存活端口幂等（`idempotent:true`，同 `201`）；`400 port_claim_invalid_args` / `403 port_claim_forbidden` / `409 port_claim_reserved` / `409 application_archived`；审计 `user.port_claim_created` 同事务 |
+| 应用 | `POST /api/applications/:id/port-claims/:claimId/revoke` | **撤销 claim（切片 8）**：owner 只能撙自己的；`active|pending` 均可撤，同事务释放 allocation + active preview grants；别人的 claim/路径应用不对 ⇒ `404`；审计 `user.port_claim_revoked` |
+| 应用 | `DELETE /api/applications/:id/port-claims/:claimId` | 与上条 `…/revoke` 同语义（动词别名，切片 8） |
 | 审批 | `GET /api/approvals/transitions` | **#1244 业务审批队列·跃迁（§4.28）**：`?status=pending|decided|all`（缺省 pending）；只回当前人有权批的格子（主管看直属下级的 `playground_to_idea`，admin 看全部 `idea_to_project`）；自己的申请与归档件排除；`{items, duplicate_check:{status:'unavailable', pending_evaluation:true}}` |
 | 应用 | `POST /api/applications/:id/releases` | **#1244 申请发布（owner，仅 `kind=project`，§4.29）**：`{notes? ≤2000, source_branch? 缺省 main}`；commit 在申请时点钉死为 **Git host 远端** `source_branch` 头，之后全程只认这个 sha（漂移 fail-closed `502`，绝不悄悄换）；`201 {release, precheck:{outcome, note, issue_id}}`（同调用内跑一次平台侧预检）；错误码登记见 §4.29 |
 | 应用 | `GET /api/applications/:id/releases` | **#1244 发布历史（owner/直属主管/admin，§4.29）**：`{items:[release]}`；外人 `403 release_forbidden` |
@@ -5774,6 +5782,9 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | U15 | `POST /api/internal/subagent-control` | delegate **控制面**（list / status / result / tail / cancel）读侧改读 DB（§9.12c；issue #1304 M3 T11a） | **只读**：唯一写动作是 `cancel`（置 `cancelling`）；其余四个不改库 ⇒ 天然幂等；`cancel` 以子 run id 幂等 |
 | U14 | `PUT /api/internal/git-light` | 存下容器内低权限扫描量出来的收工灯**事实**（§9.12b；issue #1274；表 = 迁移 `0071`） | **按契约不幂等**（易失状态）：以 `base_version` 做 CAS——旧的那一份吃 `409 version_conflict` + `details.current_version`，下一轮自然覆盖；**没有** `report_id`、没有重试队列 |
 | U13 | `PUT /api/internal/runs/:id/artifact` | **run 终态产物 bundle 上传**（issue #64 R1，runner §6.6） | `UNIQUE(run_id, kind)`；重复上传 409 `artifact_exists`（不覆盖） |
+| U16 | `GET /api/internal/port-claims` | **runner 工具 `port.list`**（切片 8，§10.1）：本容器属主的执法 claim 集（`active+pending`，与 U4 心跳 `port_claims` 下行同形） | 只读 |
+| U17 | `POST /api/internal/port-claims` | **runner 工具 `port.claim`**（切片 8）：body `{application_id, port, launch_command}` ⇒ `201 {claim}`；身份 = 容器令牌属主，body 从不带身份；跨表归属（`claim.fde_id = application.owner_user_id`）fail-closed | 存活 `(应用, 端口)` 幂等——重放回同一条 claim（`idempotent:true`） |
+| U18 | `POST /api/internal/port-claims/revoke` | **runner 工具 `port.revoke`**（切片 8）：body `{claim_id, reason?}`；只能撙本容器名下的 claim | 重复撤销 ⇒ `409`（已终态） |
 | S1 | `GET /api/internal/transcript/:key` | store：`load`（session 维度，§9.8b，issue #81 P2） | 只读 |
 | S2 | `PUT /api/internal/transcript/:key/rounds/:round` | store：`appendRound`（§9.8b） | `(transcript_key, dedup_key)` 部分唯一索引 |
 | ~~S3~~ | ~~`PUT /api/internal/transcript/:key/checkpoint`~~ | **已退役（#640）** | 任何方法都 `404 not_found`（见 §9.8b） |
