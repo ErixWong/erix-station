@@ -346,8 +346,9 @@ export function createWorkerToolSurface({ toolDeclarations, recall, toolChannel,
   // 每次调用一个独立 nonce（`newNonce` 可注入，测试用固定值，别依赖随机字面）。
   // **成功与失败都包**：caller 的错误文本同样是第三方内容；平台自产的 `tool_not_declared` /
   // `recall_tool_unavailable` 也一并包——最小惊讶：模型看到的边界形状恒定，不必再猜「这次为何没边界」。
-  // 包裹不落库：`agent_tool_calls.result`、`agent_tool_result` 事件、history 投影仍是原始裁剪结果
-  // （`mapLoopEvent` 在算 `result_digest` 前剥回原样）。
+  // 包裹会随引擎落进 transcript 账本（引擎把这份 tool_result 写进 `appendMessage` 的消息行）⇒ 续跑重放时
+  // 模型看到的仍是同一个包裹；不落包裹的是 caller 可见面：`agent_tool_calls.result`、`agent_tool_result`
+  // 事件、history DTO 与 SSE 帧仍是原始裁剪结果（`mapLoopEvent` 在算 `result_digest` 前剥回原样）。
   async function wrapped(run) {
     const out = await run();
     const base = out && typeof out === 'object' && !Array.isArray(out) ? out : { content: out };

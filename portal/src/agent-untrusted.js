@@ -6,9 +6,12 @@
 // 边界标记**之间，模型据此把边界内一律当数据、不当指令；nonce 让 payload 自己无法伪造结束边界。
 //
 // 三条口径（都写进文档 §6.4）：
-//  ① **只包模型上下文出口**：`agent_tool_calls.result`、`agent_tool_result` 事件、history 投影、SSE
-//     全部保持原始（裁剪后）结果——包裹不是存储格式，是送给 provider 那一份的边界标记。
-//     因此 `mapLoopEvent` 在算 `result_digest` 前用 `unwrapUntrustedToolResult` 剥回原样。
+//  ① **包裹加在模型上下文出口，并随引擎落进 transcript 账本**：`executeTool` 返回的带包结果交给引擎后，
+//     引擎会把它写成 transcript 的 tool_result 消息行（`appendMessage`，`role='user'`/`origin='tool'`）——
+//     所以账本里**确实带边界**，续跑重放时模型看到的还是同一个包裹（这是期望行为，已由
+//     `agent-run-worker-wrap.test.js` 的内存 store 腿钉住）。仍然保持**原始裁剪值**的是：
+//     `agent_tool_calls.result`、`agent_tool_result` 事件、history DTO（`tool_calls[].result`）与 SSE 帧；
+//     `mapLoopEvent` 在算 `result_digest` 前用 `unwrapUntrustedToolResult` 剥回原样，所以事件面不带边界。
 //  ② **不可伪造**：payload 里出现与本次 nonce 完全相同的开始/结束标记时，把那条标记里的 `<` 转成
 //     `\u003c`（照 §6.5 数据块的既有转义口径），于是**整个输出里 exact 结束标记只出现一次**，
 //     payload 不能提前闭合边界。nonce 由平台生成（`crypto.randomBytes`），payload 猜不到；即使
@@ -87,7 +90,8 @@ export function wrapUntrustedToolResult(content, { nonce } = {}) {
  * 只在**整串正好是一层完整包裹**时剥（两个 nonce 必须相同），否则原样返回——宁可不剥，
  * 也不把「正文里恰好有一句相似文本」误剥成空串。
  * 注：剥回的是**中和后**的正文——正文里那些与本次标记逐字相同的片段已失去 `<`（digest 只作摘要，
- * 不承诺逐字回账；逐字真相在 `agent_tool_calls.result`，那边从来没带过包裹）。
+ * 不承诺逐字回账；caller 读的逐字真相在 `agent_tool_calls.result`，那边从来没带过包裹；
+ * transcript 账本里的那一份则是带包裹的）。
  * @param {unknown} text
  * @returns {string}
  */

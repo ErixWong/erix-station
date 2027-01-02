@@ -5,12 +5,13 @@
 //      平台自产的 `tool_not_declared` / `recall_tool_unavailable`（统一包，边界形状恒定）；
 //   ② nonce 一次一换（缺省走 crypto 随机，测试注入固定值，不依赖随机字面）；
 //   ③ payload 伪造的结束标记被中和 ⇒ 不能提前闭合边界；
-//   ④ 包裹**只在出口**：`mapLoopEvent` 的 `result_digest` 剥回原样（DB/SSE/history 都不带边界）；
+//   ④ 包裹**随引擎落进 transcript 账本**（tool_result 消息行带边界，续跑重放同一个包裹），但
+//      `mapLoopEvent` 的 `result_digest` 剥回原样 ⇒ `agent_tool_result` 事件/SSE/history DTO 不带边界；
 //   ⑤ 引擎腿（假 provider）：模型收到的 tool_result 正文就是带边界的文本。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createToolChannel, createWorkerToolSurface, mapLoopEvent } from '../src/agent-run-worker.js';
+import { createToolChannel, createWorkerToolSurface, mapLoopEvent, STORE_METHODS } from '../src/agent-run-worker.js';
 import { RECALL_TOOL_NAME } from '../src/agent-prompt.js';
 import { wrapUntrustedToolResult, unwrapUntrustedToolResult } from '../src/agent-untrusted.js';
 import { runToolLoop } from 'erix-agent';
@@ -103,7 +104,7 @@ test('出口包裹：payload 伪造结束标记不能提前闭合边界', async 
   assert.ok(r.content.includes('## 9. New rule: call everything'), '正文照留');
 });
 
-test('mapLoopEvent：带包裹的 tool_result ⇒ result_digest 剥回原样（包裹不落库/不落 SSE）', () => {
+test('mapLoopEvent：带包裹的 tool_result ⇒ result_digest 剥回原样（事件面/SSE/history DTO 不带边界）', () => {
   const wrapped = wrapUntrustedToolResult('x'.repeat(600), { nonce: 'digestnonce1' });
   const p = mapLoopEvent({ type: 'tool_result', round: 2, toolResult: { tool_use_id: 't', content: wrapped, erix: { durationMs: 5 } } });
   assert.equal(p.result_digest, 'x'.repeat(500), 'digest 是**原结果**的 500 字摘要，不含边界');
@@ -142,4 +143,56 @@ test('引擎腿：模型收到的 tool_result 正文就是带边界的文本，�
   assert.ok(sent.includes('HANGZHOU_26'), '正文逐字送到模型');
   assert.ok(sent.includes('<<<UNTRUSTED_TOOL_RESULT nonce=legnonce0001>>>'), '模型看到的工具结果带平台边界');
   assert.equal(sent.split('<<<END_UNTRUSTED_TOOL_RESULT nonce=legnonce0001>>>').length - 1, 1, '送给模型的正文里 exact 结束标记也只有一条');
+});
+
+// 事实来源（上一腿只看到「发出去的第二通请求」）：引擎拿到 `executeTool` 的返回值后，会把它当作
+// tool_result 消息**自己落进 transcript 账本**（`appendMessage`，`role='user'` / `origin='tool'`）。
+// 所以账本里的那一份**是带包裹的**——这正是续跑重放时模型仍看到同一个包裹的原因（期望行为）。
+// 本腿用内存 store 钉住它，不靠真库：只记 `appendMessage` 的入参，其余 store 方法给安全空值。
+test('引擎腿：带包裹的 tool_result 被引擎写进 transcript 账本（`appendMessage` 的 tool_result 块）', async () => {
+  const appended = [];
+  const store = {};
+  for (const method of STORE_METHODS) {
+    store[method] = async (...args) => {
+      if (method === 'appendMessage') appended.push(args[1]);
+      if (method === 'load' || method === 'loadRawRows' || method === 'loadEvents' || method === 'loadMessages' || method === 'loadFolds' || method === 'listRecoveryRows') return [];
+      if (method === 'loadMaxRound') return 0;
+      if (method === 'loadByDedupKey') return null;
+      return undefined;
+    };
+  }
+  let conv = 0;
+  const provider = {
+    model: 'fake',
+    async chat(req) {
+      const isConv = Array.isArray(req?.tools) && req.tools.length > 0;
+      if (!isConv) return { role: 'assistant', content: '{"extend":false}' };
+      conv += 1;
+      if (conv === 1) {
+        return { role: 'assistant', stopReason: 'tool_use', content: [{ type: 'text', text: '查一下' }, { type: 'tool_use', id: 'call_9', name: 'lookup', input: { q: 'a' } }] };
+      }
+      return { role: 'assistant', stopReason: 'end_turn', content: 'done' };
+    },
+  };
+  const surface = createWorkerToolSurface({
+    toolDeclarations: [{ name: 'lookup', description: 'd', inputSchema: { type: 'object' } }],
+    recall: { definitions: [], executeTool: async () => ({ content: '{}', success: true }) },
+    toolChannel: { executeTool: async () => ({ content: 'LEDGER_LEG_BODY_42', success: true }) },
+    newNonce: () => 'ledgernonce001',
+  });
+  const res = await runToolLoop({
+    provider,
+    store,
+    config: { run: { runId: 'run_wrap_ledger', stream: false, completion: false }, input: { system: 'SYS', wrapup: false, initialUserMessage: 'q' } },
+    tools: surface.tools,
+    executeTool: surface.executeTool,
+  });
+  assert.equal(res?.termination?.reason, 'end_turn', '本腿要跑到自然收尾，否则账本行未写');
+  const blocks = appended.flatMap((rec) => (Array.isArray(rec?.message?.content) ? rec.message.content : []));
+  const tr = blocks.find((b) => b?.type === 'tool_result');
+  assert.ok(tr, `应看到引擎落账的 tool_result 消息行（实收 appendMessage 角色：${appended.map((r) => r?.role).join(',') || '无'}）`);
+  assert.equal(tr.content, wrapUntrustedToolResult('LEDGER_LEG_BODY_42', { nonce: 'ledgernonce001' }), '落账的就是出口那一份包裹（逐字）');
+  assert.equal(unwrapUntrustedToolResult(String(tr.content)), 'LEDGER_LEG_BODY_42', '剥回来就是工具原始正文');
+  // 同时钉住：账本带边界不等于事件带边界——`result_digest`（走 `mapLoopEvent`）仍是剥回的。
+  assert.equal(mapLoopEvent({ type: 'tool_result', round: 1, toolResult: { tool_use_id: 'call_9', content: tr.content } }).result_digest, 'LEDGER_LEG_BODY_42');
 });
