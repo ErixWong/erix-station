@@ -574,8 +574,13 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   // 不新造第二套）；被拒 ⇒ 就地终态化该 run（与撤销 ② 同一条终态 SQL；首次领取 ⇒ 票从未送达、输入打
   // 未执行标记；attempts≥2 不打，见 N3 注记）+ 记审计，本程领空而归（return null；长轮询下一程再捞）。
   // attempts 已 +1：撤销是低频管理动作，不值得为它回退租约账（max_attempts 默认远大于 1）。
+  // BLOCKER-1 接线（PR #1403）：评审作业的 cwd 与主管只读 run **同形**（projects_ro 两段），而本段只读
+  // 复验的整条判据链是「主管 ↔ 下级 ↔ 拷贝在盘」：`revalidateReadonlyRunTicket` 开头就卡在
+  // `mode !== 'readonly'`（评审会话是 `mode='review'`）⇒ 不豁免就会把评审作业在领取点当场
+  // 终态化掉（票从未送达 worker）。评审作业的信任不靠主管授权链，靠上面的 reviewer 双向门禁
+  // （`is_review_job` ⇔ `reviewerCaller`）⇒ 本段对评审作业不适用，**不新造第二套判据**。
   const roParts = projectsRoRunCwdParts(runRow.cwd);
-  if (roParts) {
+  if (roParts && !runRow.is_review_job) {
     try {
       await revalidateReadonlyRunTicket({
         pool,
@@ -1475,8 +1480,10 @@ export async function emitTerminalMacroIntents(pool, {
  * 建议 3（PR #1403）：本函数**跑在终态事务内** ⇒ catch 里只 warn 会污染事务（PG 事务一旦 aborted，
  * 后面的 `COMMIT` 静默变 ROLLBACK，run 终态本体也连带丢了 yet 调用方以为成了）⇒ **显式重抛**：
  * 让容器 `finishRun` / reaper / releaseRun 的既有 catch 去回滚与重试，而不是静默丢数据。
+ *
+ * 导出给单测直接钉「通过判据」的字面期望（口径同 `application-releases.js` 的纯判据导出）。
  */
-async function settlePrecheckOutcome(client, { runId, state, storedTermination, error, reviewerUserId, log }) {
+export async function settlePrecheckOutcome(client, { runId, state, storedTermination, error, reviewerUserId, log }) {
   try {
     const reason = storedTermination?.reason ?? null;
     const passed = state === 'finished' && (reason === null || NORMAL_END_REASONS.has(reason));

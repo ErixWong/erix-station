@@ -17,6 +17,7 @@ import {
   releaseRun,
   heartbeat,
   reapExpiredRuns,
+  settlePrecheckOutcome,
   putRound,
   putSessionRound,
   recallTranscript,
@@ -1683,4 +1684,82 @@ test('#442 幂等重放对称：带兜底标记的终态重放仍判「载荷相
   assert.equal(r2.state, 'finished');
   assert.equal(r2.idempotent, true,
     '同一次终态重放被判成「载荷不同」⇒ 409 run_terminal：agentd 会把重试当失败（假 409）');
+});
+
+// ── PR #1403 BLOCKER-2：`releaseRun` 的两条**终态腿**必须同事务回写 release ──────────────
+// 场景（`runner/agentd.js#releaseAndRequeue()`）：worker 崩溃 / `prepare_cwd_failed` /
+// `run_data_failed` ⇒ 前两次走 requeue（不回写，run 还活着），第 3 次落「attempts 耗尽」腿。
+// 旧代码那两条腿都不接 `settlePrecheckRunOutcome` ⇒ 队列行已 `done` ⇒ reaper 扫不到 ⇒ release
+// 永久停在 `pending_precheck`（note 空、无 issue、无人再动它）。
+function seedPrecheckRelease(pool, { runId = 'run1' } = {}) {
+  pool.releases.push({
+    id: 'rel_1', application_id: 'app_aaaaaaaaaaaaaaaa', commit_sha: 'a'.repeat(40),
+    status: 'pending_precheck', precheck_run_id: runId, precheck_attempts: 1, precheck_note: null,
+  });
+}
+
+test('BLOCKER-2：releaseRun attempts 耗尽腿 ⇒ 同事务回写 release = precheck_failed + 开 issue', async () => {
+  const { pool, userId, containerId, runId } = seedClaimable();
+  seedPrecheckRelease(pool, { runId });
+  const container = { id: containerId, user_id: userId };
+  const user = { id: userId, login: 'alice' };
+  const ticket = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
+  await setRunState(pool, { container, user, runId, claimToken: ticket.claim_token, body: { state: 'running' } });
+  pool.queue[0].attempts = pool.queue[0].max_attempts; // 最后一次 attempt
+
+  const rel = await releaseRun(pool, { container, user, runId, claimToken: ticket.claim_token, body: { reason: 'worker_crashed' } });
+  assert.equal(rel.outcome, 'failed_max_attempts');
+  assert.equal(pool.releases[0].status, 'precheck_failed', '耗尽腿必须回写 release（旧行为：永久 pending_precheck）');
+  assert.match(pool.releases[0].precheck_note, /attempts exhausted/, 'note 要说清是怎么死的');
+  assert.equal(pool.issues.length, 1, '失败腿开恰一条 precheck issue');
+  // 同事务：回写发生在 BEGIN…COMMIT 窗口内（COMMIT 之后 release 已被回滚掉的话这条就红）。
+  const commitIdx = pool.sqlLog.findIndex((x) => /^COMMIT\b/i.test(x.sql));
+  const settleIdx = pool.sqlLog.findIndex((x) => x.sql.includes('UPDATE application_releases'));
+  assert.ok(settleIdx >= 0 && commitIdx > settleIdx, '回写在 COMMIT 之前（与 run 终态同事务）');
+});
+
+test('BLOCKER-2：releaseRun cancelling 腿 ⇒ 回写 precheck_failed（被停掉的评审 = 没给出通过结论）', async () => {
+  const { pool, userId, containerId, runId } = seedClaimable();
+  seedPrecheckRelease(pool, { runId });
+  const container = { id: containerId, user_id: userId };
+  const user = { id: userId, login: 'alice' };
+  const ticket = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
+  pool.runs[0].status = 'cancelling'; // stopSession 已置停标，容器随后上报 release
+
+  const rel = await releaseRun(pool, { container, user, runId, claimToken: ticket.claim_token, body: { reason: 'stop' } });
+  assert.equal(rel.outcome, 'cancelled');
+  assert.equal(pool.releases[0].status, 'precheck_failed');
+  assert.match(pool.releases[0].precheck_note, /termination\.reason=aborted/);
+});
+
+test('BLOCKER-2 反向：requeue 腿（run 还活着）不许提前回写 release', async () => {
+  const { pool, userId, containerId, runId } = seedClaimable();
+  seedPrecheckRelease(pool, { runId });
+  const container = { id: containerId, user_id: userId };
+  const user = { id: userId, login: 'alice' };
+  const ticket = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
+  await setRunState(pool, { container, user, runId, claimToken: ticket.claim_token, body: { state: 'running' } });
+
+  const rel = await releaseRun(pool, { container, user, runId, claimToken: ticket.claim_token, body: { reason: 'worker_crashed' } });
+  assert.equal(rel.outcome, 'requeued');
+  assert.equal(pool.releases[0].status, 'pending_precheck', '还有下一次 attempt ⇒ release 原地等，不许提前判死');
+  assert.equal(pool.issues.length, 0);
+});
+
+test('建议 1：通过判据与站内「正常收尾」同源——no_tool / judge_done 算通过，continuation_exhausted 不算', async () => {
+  const { pool } = seedClaimable();
+  seedPrecheckRelease(pool);
+  const verdict = async (state, reason) => {
+    pool.releases[0].status = 'pending_precheck';
+    pool.releases[0].precheck_note = null;
+    await settlePrecheckOutcome(pool, { runId: 'run1', state, storedTermination: reason === null ? null : { reason } });
+    return pool.releases[0].status;
+  };
+  assert.equal(await verdict('finished', 'end_turn'), 'pending_approval');
+  assert.equal(await verdict('finished', 'no_tool'), 'pending_approval', 'no_tool 是站内正常终态（旧口径误判 precheck_failed）');
+  assert.equal(await verdict('finished', 'judge_done'), 'pending_approval', 'judge_done 同上');
+  assert.equal(await verdict('finished', null), 'pending_approval', '缺省 termination 仍算通过（旧行为零变化）');
+  assert.equal(await verdict('finished', 'continuation_exhausted'), 'precheck_failed', '续跑额度耗尽 = 引擎被迫收手，不是给出终稿（fail-closed，理由见函数注）');
+  assert.equal(await verdict('failed', 'engine_error'), 'precheck_failed');
+  assert.equal(await verdict('finished', 'aborted'), 'precheck_failed', '用户停止不算通过');
 });

@@ -15,9 +15,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createApplicationReleases, settlePrecheckRunOutcome,
-  PRECHECK_REVIEW_RUN_KEY, PRECHECK_REVIEW_RUN_KIND, precheckReviewCwd,
+  PRECHECK_REVIEW_RUN_KEY, PRECHECK_REVIEW_RUN_KIND, precheckReviewCwd, RELEASE_PRECHECK_ATTEMPTS_CAP,
 } from '../src/application-releases.js';
 import { claimRun, isReviewerWorkstation } from '../src/internal.js';
+// BLOCKER-1（PR #1403）：评审 cwd 的形态要两边都能认——runner 的 `parseProjectsRoRunCwd`（worker 侧
+// 唯一入口，红线不许改）与 portal 侧 `projectsRoRunCwdParts`。这两个解析器就是「评审 agent 真的
+// 在应用代码目录里跑」的全部承重，以字面钉住。
+import { parseProjectsRoRunCwd } from '../../runner/lib/file-tools.js';
+import { projectsRoRunCwdParts, PROJECTS_RO_DEST } from '../src/projects-ro.js';
 import { SESSION_BOUND_MODEL_COLUMN } from '../src/llm.js';
 
 const OWNER = 'u-owner';
@@ -142,7 +147,11 @@ function makePool(store) {
     [(s) => s.includes("SET status = 'pending_precheck', precheck_note = $2"), (s, p) => {
       const r = store.releases.find((x) => x.id === p[0]);
       if (r.status !== p[2]) return { rows: [] };
-      r.status = 'pending_precheck'; r.precheck_note = p[1]; r.precheck_attempts += 1; r.precheck_run_id = null;
+      r.status = 'pending_precheck'; r.precheck_note = p[1];
+      // nit（PR #1403）：无工位腿的 attempts 不再裸 `+1`，而是 `LEAST(precheck_attempts + 1, $4)`——
+      // fake 按 SQL 说的做（产品代码把 LEAST 删回 `+ 1` ⇒ 本行参数变成 undefined ⇒ 计数照涨，用例红）。
+      r.precheck_attempts = Math.min(r.precheck_attempts + 1, Number(p[3]));
+      r.precheck_run_id = null;
       return { rows: [view(r)] };
     }],
     // 终态回写（两条路都按 `precheck_run_id` 命中 + 状态守卫）
@@ -262,7 +271,7 @@ async function rejects(promise) {
 function seedReviewJob(store, { runId = REVIEW_RUN, reviewerCaller } = {}) {
   const sessionId = 'sess-review-1';
   const owner = reviewerCaller === true ? REVIEWER_UID : OWNER;
-  store.sessions.push({ id: sessionId, user_id: owner, cwd: precheckReviewCwd(APP_ID), subject_type: 'application', subject_id: APP_ID, mode: 'review', last_seq: 1 });
+  store.sessions.push({ id: sessionId, user_id: owner, cwd: precheckReviewCwd(REVIEWER_UID, APP_ID), subject_type: 'application', subject_id: APP_ID, mode: 'review', last_seq: 1 });
   store.runs.push({ id: runId, session_id: sessionId, status: 'queued', trigger_kind: 'synthetic', run_state: { [PRECHECK_REVIEW_RUN_KEY]: PRECHECK_REVIEW_RUN_KIND, release_id: 'rel_x', commit_sha: HEAD, source_branch: 'main' } });
   store.queue.push({ id: 'q-review', run_id: runId, container_id: REVIEWER_CONTAINER, status: 'pending', attempts: 0, max_attempts: 3, claim_token: null, owner_container_id: null, lease_until: null, claimed_at: null, created_at: 1 });
   store.messages.push({ id: 'm-review', run_id: runId, session_id: sessionId, role: 'user', content: '评审作业', seq: 1 });
@@ -319,8 +328,12 @@ test('预检通过 ⇒ 评审作业进既有 run_queue + precheck_run_id 关联 
   assert.equal(ses.user_id, REVIEWER_UID, '会话属主必须是 reviewer 服务账号（claim 的天然作用域）');
   assert.equal(ses.subject_type, 'application');
   assert.equal(ses.subject_id, APP_ID);
-  assert.equal(ses.cwd, precheckReviewCwd(APP_ID));
-  assert.ok(!ses.cwd.startsWith('~/projects/'), '不许踩只读共享工位的前缀');
+  assert.equal(ses.cwd, precheckReviewCwd(REVIEWER_UID, APP_ID));
+  // BLOCKER-1（PR #1403）：cwd 必须是 runner `resolveRunCwd` 认得的**只读工位形态**（旧值
+  // `~/reviews/<app>` 两条形态都不匹配 ⇒ 静默回落到 `~/projects/~/reviews/<app>` 空目录）。
+  assert.equal(ses.cwd, `${PROJECTS_RO_DEST}/${REVIEWER_UID}/${APP_ID}`, '评审 cwd = projects_ro 两段安全段');
+  assert.ok(parseProjectsRoRunCwd(ses.cwd) === ses.cwd, 'runner 侧解析器必须逐字认下这个 cwd');
+  assert.ok(projectsRoRunCwdParts(ses.cwd)?.applicationId === APP_ID, 'portal 侧只读形态解析也要命中');
 
   const q = s.store.queue.find((x) => x.run_id === runId);
   assert.equal(q.status, 'pending');
@@ -344,6 +357,10 @@ test('没有 reviewer 工位 ⇒ 不入队也不静默放行：停 pending_prech
   assert.equal(s.store.queue.length, 0);
   assert.equal(s.store.issues.length, 0, '平台缺工位不是 owner 的错');
   assert.equal(s.store.audit.at(-1).details.outcome, 'waiting_reviewer');
+  // nit（PR #1403）：无工位是平台状态，不是 owner 的尝试次数 ⇒ admin 反复点不会把计数顶天。
+  for (let i = 0; i < 40; i += 1) await s.service.runPlatformPrecheck({ releaseId: out.release.id, actorId: OWNER });
+  assert.equal(s.store.releases[0].precheck_attempts, RELEASE_PRECHECK_ATTEMPTS_CAP,
+    'waiting_reviewer 腿的 precheck_attempts 封顶（不随重复点击无限涨）');
 });
 
 // ---------------------------------------------------------------------------
@@ -384,7 +401,10 @@ test('reviewer 容器领评审作业 ⇒ 成功（ticket + claimed + attempts=1�
   assert.ok(ticket, 'reviewer 领评审作业必须成功');
   assert.equal(ticket.run.id, runId);
   assert.equal(ticket.run.attempt, 1);
-  assert.equal(ticket.run.cwd, precheckReviewCwd(APP_ID));
+  assert.equal(ticket.run.cwd, precheckReviewCwd(REVIEWER_UID, APP_ID));
+  // BLOCKER-1：ticket 的 `project.name` 对 projects_ro 形态**不承重**（runner 先匹配只读形态，
+  // 绝不拿 project.name 去拼目录）；这里钉住「它是原样透传的全路径」，免人误以为它被剥了前缀。
+  assert.equal(ticket.run.project.name, ticket.run.cwd);
   const q = store.queue.find((x) => x.run_id === runId);
   assert.equal(q.status, 'claimed');
   assert.equal(q.attempts, 1);

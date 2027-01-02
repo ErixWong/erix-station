@@ -992,6 +992,8 @@ export const zhCN = {
     releaseNotesLabel: '发布说明（可留空）',
     submitRelease: '提交发布',
     releaseAccepted: '发布申请已受理，预检通过，已进入待审批。',
+    releaseQueuedForReview: '发布申请已受理，确定性预检已过；评审作业已排队，评审收尾后才决定进待审批还是退回预检失败。',
+    releaseWaitingReviewer: '发布申请已受理，但平台上暂无可用的 reviewer 工位：发布停在待预检，等工位上线后重跑预检即可入队。',
     releasePrecheckFailed: '发布已受理但预检未通过，原因见下；修复后重新申请。',
     docsTitle: '应用文档',
     docMissing: '未创建',

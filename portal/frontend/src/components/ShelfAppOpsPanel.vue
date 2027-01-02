@@ -183,9 +183,16 @@ async function onSubmitRelease(): Promise<void> {
     // 仓库绑定分支跟着请求走（PR #1391 评审 S2）：不是 `main` 的绑定分支不递上去 ⇒ 服务端永远拿
     // `main` 去对 ⇒ 预置条件恒 `wrong_branch`。没绑仓库/无分支 ⇒ 传 null ⇒ 不带键，服务端回落 `main`。
     const out = await requestReleaseApi(props.app.id, releaseNotes.value, props.app.repo?.branch ?? null);
+    // PR #1403 建议 2：不再对「已入队」弹「预检通过，现待审批」——M2 起确定性预检过了只是
+    // **排了一条评审作业**（`queued`），终态由评审 run 异步回写；缺工位是 `waiting_reviewer`。
+    // 未知/旧值（含旧服务端的 `passed`）仍回旧文案，不因前端先发而把成功说成错。
     releaseMsg.value = out.precheckOutcome === 'failed'
       ? t('appOps.releasePrecheckFailed')
-      : t('appOps.releaseAccepted');
+      : out.precheckOutcome === 'queued'
+        ? t('appOps.releaseQueuedForReview')
+        : out.precheckOutcome === 'waiting_reviewer'
+          ? t('appOps.releaseWaitingReviewer')
+          : t('appOps.releaseAccepted');
     releasePrecheckNote.value = out.precheckNote;
     releaseNotes.value = '';
     await load();

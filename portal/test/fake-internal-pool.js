@@ -44,6 +44,11 @@ export class FakeInternalPool {
       result_digest: row.result_digest ?? null,
     }));
     this.usage = seed.usage ?? [];
+    // PR #1403 BLOCKER-2：评审 run 终态腿（releaseRun 的 cancelling / attempts 耗尽）必须同事务回写
+    // `application_releases`。fake 只实现那三条 SQL（守卫与 RETURNING 按 SQL 说的做）——产品代码里
+    // 漏接那一腿，下面的 UPDATE 根本不会发生，用例就红。
+    this.releases = seed.releases ?? [];
+    this.issues = seed.issues ?? [];
     // issue #117：binding slots hold LiteLLM model_info.id strings; credentials/models live upstream.
     this.llm = {
       providers: seed.llm?.providers ?? [],
@@ -843,6 +848,30 @@ export class FakeInternalPool {
       const content = sql.match(/'assistant',\s*'([^']*)'/)?.[1];
       this.messages.push({ id: 'm' + (this.messages.length + 1), session_id: sessionId, run_id: runId, seq, role: 'assistant', content });
       return { rows: [] };
+    }
+
+    // ---- application_releases 的评审终态回写（PR #1403 BLOCKER-2）----
+    // 自守卫（`precheck_run_id = $1 AND status = 'pending_precheck'`）从 SQL 里读：把守卫删了 fake
+    // 就会真的覆盖已裁决的行 ⇒ 变异测试必红。
+    if (sql.includes('UPDATE application_releases') && sql.includes('WHERE precheck_run_id = $1')) {
+      const note = sql.includes('precheck_note = $2') ? params[1] : null;
+      const toStatus = /SET status = 'pending_approval'/.test(sql) ? 'pending_approval' : 'precheck_failed';
+      const guardOpen = sql.includes("AND status = 'pending_precheck'");
+      const r = this.releases.find((x) => x.precheck_run_id === params[0] && (!guardOpen || x.status === 'pending_precheck'));
+      if (!r) return { rows: [], rowCount: 0 };
+      r.status = toStatus;
+      r.precheck_note = note;
+      return { rows: [{ id: r.id, application_id: r.application_id, commit_sha: r.commit_sha, precheck_attempts: r.precheck_attempts ?? 0 }], rowCount: 1 };
+    }
+    if (sql.includes('FROM runs r JOIN chat_sessions s ON s.id = r.session_id')) {
+      const run = this._run(params[0]);
+      const ses = run ? this._session(run.session_id) : null;
+      return { rows: ses ? [{ reviewer_user_id: ses.user_id }] : [] };
+    }
+    if (sql.includes('UPDATE application_issues')) return { rows: [], rowCount: 0 };
+    if (sql.includes('INSERT INTO application_issues')) {
+      this.issues.push({ id: params[0], application_id: params[1], title: params[2], body_md: params[3], line_key: params[4], created_by: params[5], created_by_kind: params[6] });
+      return { rows: [], rowCount: 1 };
     }
 
     // ---- audit ----
