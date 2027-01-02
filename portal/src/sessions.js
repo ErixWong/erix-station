@@ -1437,18 +1437,27 @@ export async function postMessage(pool, {
     // 会话人不拥有该应用 ⇒ 403 `subject_forbidden`（fail-closed，SessionError ⇒ 本事务 ROLLBACK，
     // 不留消息/run/队列行的半截账）。主管只读会话（cwd 在 projects_ro）由上面的 ro 闸整段负责，
     // 不在此重复（roParts 命中即跳过）。审计同 ro 闸的 `auditRevalidateRejection`（best-effort）。
-    if (s.subject_type === 'application' && s.subject_id && !roParts) {
-      const appRes = await client.query(
-        `SELECT owner_user_id, status FROM applications WHERE id = $1`, [s.subject_id],
-      );
-      const app = appRes.rows?.[0];
-      let appGate = null;
-      if (!app) appGate = { code: 'subject_not_found', httpStatus: 404, message: `会话主体的应用不存在，拒绝新 run：${s.subject_id}`, en: 'the application subject of this session no longer exists: new runs are rejected' };
-      else if (app.status === 'archived') appGate = { code: 'subject_archived', httpStatus: 409, message: `会话主体的应用已归档，拒绝新 run：${s.subject_id}`, en: 'the application subject is archived: new runs are rejected' };
-      else if (app.owner_user_id !== userId) appGate = { code: 'subject_forbidden', httpStatus: 403, message: '无权对该主体起 run', en: 'no run access for this subject' };
-      if (appGate) {
-        await auditRevalidateRejection({ pool, actorId: userId, point: 'enqueue', applicationId: s.subject_id, reportUserId: app?.owner_user_id ?? null, code: appGate.code, log });
-        throw new SessionError(appGate.code, appGate.message, { httpStatus: appGate.httpStatus, details: { subject_type: 'application', subject_id: s.subject_id, status: app?.status ?? null }, en: appGate.en });
+    // PR #1420 评审 B1（死代码修复）：旧写法判 `s.subject_id`，但 `fetchSession` 的 SELECT 投影里
+    // **没有** `subject_id`/`mode`（热路径 SQL 逐字不变，见 `sessions.js#fetchSession`）——`s.subject_id`
+    // 恒 undefined ⇒ 整段闸（含审计与 404/409/403 三分支）永不执行，「归档后旧会话仍能入队」原缺陷依旧。
+    // 修法照上面 ro 闸的做法：外层仍用**在投影里**的 `subject_type` 圈定，`subject_id` 在本事务内现查。
+    if (s.subject_type === 'application' && !roParts) {
+      const subj = await client.query(`SELECT subject_type, subject_id, mode FROM chat_sessions WHERE id = $1`, [s.id]);
+      const subjectId = subj.rows?.[0]?.subject_id;
+      // 无主体的旧会话（现查 subject_id 为 NULL：迁移前态/宏 null-cwd 态）维持现状不触发（与修前语义一致）。
+      if (subjectId) {
+        const appRes = await client.query(
+          `SELECT owner_user_id, status FROM applications WHERE id = $1`, [subjectId],
+        );
+        const app = appRes.rows?.[0];
+        let appGate = null;
+        if (!app) appGate = { code: 'subject_not_found', httpStatus: 404, message: `会话主体的应用不存在，拒绝新 run：${subjectId}`, en: 'the application subject of this session no longer exists: new runs are rejected' };
+        else if (app.status === 'archived') appGate = { code: 'subject_archived', httpStatus: 409, message: `会话主体的应用已归档，拒绝新 run：${subjectId}`, en: 'the application subject is archived: new runs are rejected' };
+        else if (app.owner_user_id !== userId) appGate = { code: 'subject_forbidden', httpStatus: 403, message: '无权对该主体起 run', en: 'no run access for this subject' };
+        if (appGate) {
+          await auditRevalidateRejection({ pool, actorId: userId, point: 'enqueue', applicationId: subjectId, reportUserId: app?.owner_user_id ?? null, code: appGate.code, log });
+          throw new SessionError(appGate.code, appGate.message, { httpStatus: appGate.httpStatus, details: { subject_type: 'application', subject_id: subjectId, status: app?.status ?? null }, en: appGate.en });
+        }
       }
     }
 

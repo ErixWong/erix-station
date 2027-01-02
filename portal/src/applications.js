@@ -612,13 +612,25 @@ async function scanApplicationsFromDiskOnce({
           `UPDATE chat_sessions SET cwd = $2 WHERE user_id = $1 AND cwd = $3`,
           [actorId, newCwd, oldCwd],
         );
+        // PR #1420 评审 B2：`macro_assignments` 的重指必须在下面 macro 回填**之前**——回填 join 的
+        // 用户级订阅支是 `a.session_id IS NULL AND a.cwd = s2.cwd`，而 `s2.cwd` 在上一步已重指成 `newCwd`；
+        // 若重指晚于回填，join 时两值永不相等 ⇒ 用户级订阅的旧宏会话命中不了 (1)，掉进 (3) 兜底
+        // 拿 `application`+`writable`，与 §12「macro/review → macro」矛盾。
+        await client.query(
+          `UPDATE macro_assignments SET cwd = $2 WHERE user_id = $1 AND cwd = $3`,
+          [actorId, newCwd, oldCwd],
+        );
         // §12 优先级回填主体（fix-270102-32 B1）：扫描前建的 `subject_type IS NULL` 旧会话若不回填，
         // 归档对应应用后仍能继续入队新 run（postMessage 过去只查会话状态/cwd 形状，不复验应用主体）。
         // 优先级（§12，合法值域照 `subject-resolver.js#SUBJECT_TYPES`/`SUBJECT_MODES`，不自造）：
-        //  (1) macro：origin 前缀 `macro:%`（0037 写入侧口径）且能经订阅账关联到 macro_run（订阅的
-        //      session_id 或 user-scope 的 cwd 同值，cwd 已在上面重指完 ⇒ 用新值）；subject_id = 最近
-        //      一次 run 的 id（resolver 的 macro 主体 = macroRunId，取最新一条是承诺「复用现有 workspace」
-        //      而非历史流水）。宏会话 mode='writable'（macro 只开放 writable）。
+        //  (1) macro：origin 前缀 `macro:%`（0037 写入侧口径）**或 `review:%`**（审查会话 origin=
+        //      `review:<macroRunId>`，`macro-dispatcher.js#createReviewSession`；§12/§5「macro/review → macro」
+        //      的字面覆盖，PR #1420 评审 S1），且能经订阅账关联到 macro_run（订阅的 session_id 或 user-scope
+        //      的 cwd 同值——`macro_assignments.cwd` 已在上一步重指完 ⇒ join 谓词在其成立时点用新值，评审 B2）；
+        //      subject_id = 最近一次**带子会话**的 run 的 id（resolver 的 macro 主体 = macroRunId，取最新一条是
+        //      承诺「复用现有 workspace」而非历史流水；`r.child_session_id IS NOT NULL` 是评审 B2 的硬守卫：
+        //      macro resolver 经 `LEFT JOIN chat_sessions ON id = child_session_id` 取 cwd，无子会话的 run ⇒
+        //      s.cwd 空 ⇒ `subject_source_invalid` 500）。宏会话 mode='writable'（macro 只开放 writable）。
         //  (2) evaluation / review：其 cwd 落在 `~/review/…`，不是本目录的 `~/projects/<D>`，等值 UPDATE
         //      命不中 ⇒ 本事务天然无此类行可回填（读侧 §12 全量扫描归迁移脚本）。
         //  (3) 其余落在本目录的 ⇒ application + 本次新建的 appId + mode='writable'。
@@ -635,7 +647,8 @@ async function scanApplicationsFromDiskOnce({
                      AND (a.session_id = s2.id OR (a.session_id IS NULL AND a.cwd = s2.cwd))
                    JOIN macro_runs r ON r.assignment_id = a.id
                   WHERE s2.user_id = $1 AND s2.cwd = $2 AND s2.subject_type IS NULL
-                    AND s2.origin LIKE 'macro:%'
+                    AND (s2.origin LIKE 'macro:%' OR s2.origin LIKE 'review:%')
+                    AND r.child_session_id IS NOT NULL
                   ORDER BY s2.id, r.started_at DESC) m
             WHERE s.id = m.sid AND s.subject_type IS NULL`,
           [actorId, newCwd],
@@ -653,10 +666,6 @@ async function scanApplicationsFromDiskOnce({
               SET subject_type = 'application', subject_id = $2, mode = 'writable'
             WHERE user_id = $1 AND cwd = $2 AND subject_type IS NULL`,
           [actorId, newCwd],
-        );
-        await client.query(
-          `UPDATE macro_assignments SET cwd = $2 WHERE user_id = $1 AND cwd = $3`,
-          [actorId, newCwd, oldCwd],
         );
         await client.query(
           `UPDATE port_observations SET cwd = $2 WHERE fde_id = $1 AND cwd = $3`,
@@ -695,11 +704,13 @@ async function scanApplicationsFromDiskOnce({
 /**
  * S1（fix-270102-32 验收）：扫描失败条目的**响应安全文案**——只含短 ID/errno 码，不含宿主绝对路径。
  * 自造的 `ApplicationError` 文案本就不含路径（只含应用短 ID/目录名），逐字保留；其余（fs 系统调用、
- * pg 驱动异常）只留 errno 码（大写串）或通用句，原文另走日志。不抹 `code` 字段（机器码照旧下发）。
+ * pg 驱动异常）只留短机器码或通用句，原文另走日志。不抹 `code` 字段（机器码照旧下发）。
+ * PR #1420 评审 N2：放行两类短码——errno 大写串（EXDEV/EACCES…）与 pg 的 5 位 SQLSTATE（`23505`
+ * unique violation、`42501` 权限不足——事务腿最常见的两类）；都是定长短码，不含路径。
  */
 function safeScanErrorMessage(err) {
   if (err instanceof ApplicationError) return String(err?.message ?? err);
-  const code = typeof err?.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(err.code) ? err.code : null;
+  const code = typeof err?.code === 'string' && (/^[A-Z][A-Z0-9_]*$/.test(err.code) || /^[0-9A-Z]{5}$/.test(err.code)) ? err.code : null;
   return code ? `扫描目录失败（${code}）` : '扫描目录失败';
 }
 

@@ -126,12 +126,16 @@ export async function getOrCreateMacroSession(pool, { userId, templateName, cwd 
     normalizedCwd = validateRunCwd(cwd, { userSpaceRoot: config?.userSpaceRoot, fdeName: fdeRes.rows?.[0]?.fde_name ?? null });
   }
   // B2（fix-270102-32，§8.5）：宏会话必须绑已注册应用主体，不能继续「只写 cwd 不写主体」绕过
-  // resolver。归一后的 cwd 必须是 `~/projects/<app_…>` 才能立主体；`applications` 行必须存在且属本人
-  //（否则抛 MacroError：与 validateRunCwd 坏 cwd 同一口径——**原样上抛、不写 failed 账**，旧代码对
-  // 建会话前的参数/形态错从不写 failed；调度侧见 executeScheduledIntent 注释）。归档**不在这里拦**：
-  // 复用命中的会话交给 postMessage 的归档复验闸（B1 新闸，与无容器/LLM 未配同路：统一「起 run 失败」
-  // failed 账 + 通知，不补跑不重试）；新建路径命中归档行时也照立主体入队，由同一闸拒，账面一致。
-  // `cwd` 为 null（既有语义：未指定目录）⇒ 无主体可立，三列维持 NULL（历史兼容，见完成报告）。
+  // resolver。归一后的 cwd 必须是 `~/projects/<app_…>` 才能立主体；`applications` 行必须存在且属本人，
+  // 且**未归档**（PR #1420 评审 B3/S3：旧注释把归档外包给 postMessage 闸，但那闸只圈
+  // `subject_type='application'` 的会话——§12 回填后旧宏会话带 `subject_type='macro'` 会绕过它，
+  // 归档应用照旧每拍起 run；全仓 macro 链路无第二处归档判据）。归档 ⇒ `subject_archived` 409，
+  // 与 postMessage 闸同场景同码；三态（不存在/非本人/归档）都在**查会话之前**拦，复用与新建同路。
+  // 账面口径（评审 S2 订正旧注释「不写 failed 账」的事实错）：本抛错从 executeScheduledIntent 的 ① 段
+  // （try 外）上抛 ⇒ dispatcher 的 dispatch try/catch 接住并 finishFailed（macro-dispatcher.js:411-425，
+  // reason=`dispatch_failed: …`）⇒ 账落 **failed**，绝不停 pending；不补跑不重试，也不发通知
+  //（通知只来自 failRun 的「起 run 失败」路径，建会话前的参数/形态错从不补——既有口径）。
+  // `cwd` 为 null（既有语义：未指定目录）⇒ 无主体可立也无主体可查归档，三列维持 NULL（历史兼容）。
   let subjectAppId = null;
   if (normalizedCwd !== null) {
     const m = /^~\/projects\/(.+)$/.exec(normalizedCwd);
@@ -141,11 +145,19 @@ export async function getOrCreateMacroSession(pool, { userId, templateName, cwd 
         details: { field: 'cwd' }, en: 'the macro cwd must be a registered application directory (~/projects/<application id>)',
       });
     }
-    const appRes = await pool.query(`SELECT owner_user_id FROM applications WHERE id = $1`, [appId]);
+    const appRes = await pool.query(`SELECT owner_user_id, status FROM applications WHERE id = $1`, [appId]);
     const app = appRes.rows?.[0];
     if (!app) {
       throw new MacroError('validation_failed', `宏任务 cwd 指向的应用未注册：${appId}`, {
         details: { field: 'cwd' }, en: `the application the macro cwd points to is not registered: ${appId}`,
+      });
+    }
+    // B3（PR #1420 评审）：归档闸前移到这里（查会话之前，复用/新建同拦）；码与 postMessage 入队闸
+    // 同场景同名（`subject_archived`），账面由 dispatcher 的 finishFailed 兜成 failed（见上注释）。
+    if (app.status === 'archived') {
+      throw new MacroError('subject_archived', `宏任务 cwd 指向的应用已归档：${appId}`, {
+        httpStatus: 409, details: { field: 'cwd', application_id: appId },
+        en: 'the application the macro cwd points to is archived',
       });
     }
     if (app.owner_user_id !== userId) {
