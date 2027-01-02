@@ -347,6 +347,23 @@ export function evaluatePreconditions(dto, { sourceBranch }) {
 }
 
 /**
+ * 发布窗口 TOCTOU 复核（copilot 独立验收 B2，纯函数好测）：入队评审作业前用**现查**的容器侧事实
+ * 确认「预置条件仍然成立且工作区 HEAD 就是钉死的那个 commit」。
+ * @returns {string|null} 漂移描述（供 fail-closed note）；`null` = 未漂移、可入队。
+ */
+export function evaluatePublishWindowDrift(dto, { sourceBranch, commitSha }) {
+  if (!dto || dto.snapshot_available !== true) return '容器侧 git 事实不可用（容器不在线/无新鲜快照），无法确认发布副本期间工作区未变（fail-closed，不猜）';
+  if (dto.partial === true) return '容器侧扫描未完成（partial），没有完整结论就没资格确认工作区仍干净';
+  const root = (dto.repos ?? []).find((r) => r && r.rel === '');
+  if (!root) return '应用目录里没有了本地仓库（事实窗口内被删/被外层仓覆盖）';
+  if (root.branch !== sourceBranch) return `当前分支已是 ${root.branch ?? '(无分支/detached)'}，不是申请的目标分支 ${sourceBranch}`;
+  if (root.tracked_count > 0 || root.untracked_count > 0) return `工作区已不再干净（未提交 ${root.tracked_count ?? '?'} / 未跟踪 ${root.untracked_count ?? '?'}）：副本与钉死 commit 未必一致`;
+  if (typeof root.head_sha !== 'string' || root.head_sha.length === 0) return '事实里没有 head_sha 格（旧版上报），无法确认 HEAD 就是钉死 commit（口径同 application-transitions 的 no_commit，fail-closed）';
+  if (root.head_sha !== commitSha) return `工作区 HEAD 已漂：事实 ${root.head_sha} ≠ 钉死 commit ${commitSha}：副本内容未必就是被钉死的那份代码`;
+  return null;
+}
+
+/**
  * 文档门禁最小判据（§8.2.1「required docs」；切片 5 的 checkDocsGate 合流后可替换为它的超集）：
  * `overview/requirements/design/operations` 四类都在 `application_docs`、`content_md` 非空、
  * `source_commit == commit_sha`（「docs 不能悄悄描述一个旧提交」）。
@@ -759,6 +776,42 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
       const row2 = reread.rows?.[0];
       if (!row2) throw new ReleaseError('release_not_found', `发布 ${releaseId} 在副本发布窗口内被删除`, { httpStatus: 404, en: `release ${releaseId} vanished while the reviewer copy was being published` });
       if (row2.status !== guardStatus || (row2.precheck_run_id ?? null) !== prevRunId) throw lostStatusRace(releaseId, guardStatus);
+
+      // copilot 独立验收 B2 的第二条腿（TOCTOU 收窗，事实侧）：预置条件事实与钉 SHA 都发生在**发布副本
+      // 之前**；若 owner 的 run 在「读事实 → cpSync → 入队」窗口里改了工作区/漂了 HEAD，副本内容就与钉住的
+      // commit 对不上。这里在发布副本**之后**、入队之前，现查 `git_light_snapshots`（读既有快照表，不跑 git，
+      // 口径同预置条件腿 D9）复核两条：① 工作区仍干净；② 事实的 root.head_sha === 钉死的 commit_sha。
+      // 不满足 ⇒ 既有 fail-closed 腿（precheck_failed + note，不入队，不开 issue：基础设施/竞态窗口，
+      // 非 owner 的新处置动作；重跑预检会重新发布副本再复核）。
+      // 取舍：事实是 runner 周期上报的，不是实时 git —— 这里只能保证「最后一次上报时仍一致」，把窗口从
+      // 「申请→入队」收到「最后一次上报→入队」；零窗口要求 portal 跑 git，那违反 D9（平台不跑 git）。另：
+      // 无 userSpaceRoot（上面跳过发布）时不复核：runner 的 existsSync fail-closed 链本就兑住那条腿。
+      if (stageRoot) {
+        const factsNow = await readFacts({ fdeId: row2.owner_user_id, cwd: `~/projects/${row2.application_id}` });
+        const drift = evaluatePublishWindowDrift(factsNow, { sourceBranch: row2.source_branch, commitSha: row2.commit_sha });
+        if (drift) {
+          const driftNote = `发布副本后的 TOCTOU 复核未通过（fail-closed，评审作业未入队）：${drift}`;
+          const drifted = await client.query(
+            `UPDATE application_releases
+                SET status = 'precheck_failed', precheck_note = $2, precheck_attempts = precheck_attempts + 1
+              WHERE id = $1 AND status = $3
+              RETURNING ${RELEASE_COLUMNS}`,
+            [releaseId, driftNote, guardStatus],
+          );
+          if (drifted.rows?.length !== 1) throw lostStatusRace(releaseId, guardStatus);
+          await insertAudit(client, {
+            actorId, action: ACTIONS.USER_RELEASE_PRECHECK_RAN, target: releaseId,
+            details: {
+              application_id: row2.application_id, release_id: releaseId, outcome: 'toctou_recheck_failed',
+              attempts: Number(drifted.rows[0].precheck_attempts), note: driftNote.slice(0, 400),
+            },
+          });
+          await client.query('COMMIT');
+          log?.warn?.(`[releases] release=${releaseId} 发布窗口 TOCTOU 复核失败 → precheck_failed：${drift}`);
+          return { outcome: 'failed', release: toReleaseDto(drifted.rows[0]), note: driftNote };
+        }
+      }
+
       const { runId: reviewRunId, sessionId: reviewSessionId } = await enqueuePrecheckReviewRun(client, { row: row2, releaseId, seat });
 
       const updated = await client.query(

@@ -730,7 +730,15 @@ export async function moveFdePreviewBlock(pool, config, {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // ⓪ B-1（PR #1408 复审）：活 claim 一律拒绝改块。本步零写，抛错 ⇒ ROLLBACK 零残留，
+    // ⓪a copilot 独立验收 B3：**先拿与 claim 路径同一把每 FDE 锁**（语句与键拼法逐字复用
+    //     `port-claims.js#lockFde`：`SELECT pg_advisory_xact_lock(hashtext($1))` + `port-claims:<fde>`，
+    //     同一把锁由键拼法保证而非 import——防漂钉子见 port-claim-wiring.test.js，两处的锁键漂了即红），
+    //     再做下面的活 claim 预检。没这把锁时：预检查到「无活 claim」后、本事务提交前，并发
+    //     `claimPort` 可以提交一行新 claim（它自己的锁与本路径无交集），而本路径 ③ 按 FDE 批量释放
+    //     会把那条**新 claim 的 allocation** 扫成 released，claim 却仍 `active`（指向已释放行，
+    //     §10.1 跨表一致性破）。锁后：预检与释放同处一把锁的临界区，并发 claim 只能排在本事务之后。
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`port-claims:${fdeId}`]);
+    // ⓪b B-1（PR #1408 复审）：活 claim 一律拒绝改块。本步零写，抛错 ⇒ ROLLBACK 零残留，
     //    **一行 allocation 也不会被释放**（测试钉的就是这条）。
     await assertNoLivePortClaims(client, { fdeId, fdeName });
     // 两次取数串行跑（同一连接）：与 ensureFdePreviewPorts 里的候选块取数同理，保证落在同一语句快照上。

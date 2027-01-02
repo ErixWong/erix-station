@@ -292,7 +292,7 @@ export function removeApplicationCopy({
 export function publishReviewerReviewCopy({
   userSpaceRoot, reviewerFdeName, reviewerUserId, ownerFdeName, applicationId, fs: fsImpl = fs, log = console,
 } = {}) {
-  return publishApplicationCopy({
+  const publishOnce = () => publishApplicationCopy({
     userSpaceRoot,
     supervisorFdeName: reviewerFdeName,
     reportUserId: reviewerUserId,
@@ -301,6 +301,31 @@ export function publishReviewerReviewCopy({
     excludeDirs: REVIEWER_COPY_EXCLUDES,
     fs: fsImpl, log,
   });
+  const first = publishOnce();
+  // copilot 独立验收 B2（TOCTOU 收窗，最小可行）：发布前 portal 已把「事实干净 + 钉死 SHA」
+  // 判过，但**复制期间** owner 的 run 仍可能改工作区 ⇒ 副本含新内容而作业带旧 SHA。
+  // 修法 = 复制完再算一次源签名，与复制前（`publishApplicationCopy` 返回的那份）比对；
+  // 不一致 ⇒ 重试一次（可能只是撞上瞬态写入）；仍不一致 ⇒ 抛错，由调用方走既有 fail-closed 腿。
+  // 取舍：签名是 realpath+根 mtime+size 的廉价判据（根 mtime 不随子文件内容变 ⇒ 这是**收窄**窗口，
+  // 不是零窗口；零窗口要冻结源目录，代价不成比例），真正的硬闸在调用方的 head_sha 复核腿
+  // （`application-releases.js` 的发布窗口事实复核）。
+  if (sourceSignatureStable(fsImpl, userSpaceRoot, ownerFdeName, applicationId, first.signature)) return first;
+  log?.warn?.(`[projects-ro] 评审副本复制期间源签名变化，重试一次：app=${applicationId} owner=${ownerFdeName}`);
+  const second = publishOnce();
+  if (sourceSignatureStable(fsImpl, userSpaceRoot, ownerFdeName, applicationId, second.signature)) return second;
+  throw new ProjectsRoError(
+    'reviewer_copy_source_drift',
+    `评审只读副本发布失败：重试一次后源目录仍在变化（app=${applicationId}，owner=${ownerFdeName}），拒绝用一份与钉死 commit 未必对应的副本开评审`,
+  );
+}
+
+/** 复制后复核：按 `publishApplicationCopy` 同一拼法取源目录的 realpath 重算签名，与复制前那份比。 */
+function sourceSignatureStable(fsImpl, userSpaceRoot, ownerFdeName, applicationId, before) {
+  try {
+    return sourceSignature(fsImpl, fsImpl.realpathSync(applicationHostDir(userSpaceRoot, ownerFdeName, applicationId))) === before;
+  } catch {
+    return false; // 源目录消失/不可读同样按「变了」处置（fail-closed，调用方翻 precheck_failed）
+  }
 }
 
 /** 评审 run 终态后移除其只读副本（终态即删，不留过期拷贝；realpath 判据同 `removeApplicationCopy`）。 */

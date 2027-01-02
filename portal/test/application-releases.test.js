@@ -28,7 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   createApplicationReleases, createGitHostReader,
-  evaluatePreconditions, checkDocsGate, RELEASE_DEFAULT_BRANCH, RELEASE_PRECHECK_RERUN,
+  evaluatePreconditions, evaluatePublishWindowDrift, checkDocsGate, RELEASE_DEFAULT_BRANCH, RELEASE_PRECHECK_RERUN,
   settlePrecheckRunOutcome, PRECHECK_REVIEW_RUN_KIND,
 } from '../src/application-releases.js';
 import { getPlatformCredentialPath } from '../src/git-credential.js';
@@ -49,7 +49,9 @@ function sqlErr(code, constraint) { const e = new Error(constraint); e.code = co
 function cleanFacts(overrides = {}) {
   return {
     snapshot_available: true, partial: false,
-    repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced', ...overrides.root }],
+    // head_sha 默认钉到 HEAD：发布窗口 TOCTOU 复核（copilot B2）要求事实的 root.head_sha === 钉死 commit；
+    // 缺格的存量夹具会在复核腿 fail-closed ⇒ 这里按契约补齐（internal.js GIT_LIGHT_REPO_FIELDS 含 head_sha）。
+    repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced', head_sha: HEAD, ...overrides.root }],
     ...overrides.top,
   };
 }
@@ -376,6 +378,34 @@ async function toPendingApproval(svcObj, { actorId = OWNER, passed = true, note 
 // 纯判据
 // ---------------------------------------------------------------------------
 
+// copilot 独立验收 B2（纯判据）：发布窗口 TOCTOU 复核的五条 fail-closed 分支 + 干净未漂放行。
+test('evaluatePublishWindowDrift：head_sha 漂/缺格/变脏/换分支/快照不可用都报漂移；干净且 head_sha==commit 才 null', () => {
+  assert.equal(evaluatePublishWindowDrift(cleanFacts(), { sourceBranch: 'main', commitSha: HEAD }), null);
+  const driftCases = [
+    [cleanFacts({ root: { head_sha: HEAD2 } }), /已漂/],
+    [cleanFacts({ root: { head_sha: undefined } }), /head_sha/],
+    [cleanFacts({ root: { tracked_count: 1 } }), /不再干净/],
+    [cleanFacts({ root: { untracked_count: 3 } }), /不再干净/],
+    [cleanFacts({ root: { branch: 'dev' } }), /分支/],
+    [cleanFacts({ top: { snapshot_available: false } }), /不可用/],
+    [null, /不可用/],
+  ];
+  for (const [facts, re] of driftCases) {
+    const msg = evaluatePublishWindowDrift(facts, { sourceBranch: 'main', commitSha: HEAD });
+    assert.ok(typeof msg === 'string' && msg.length > 0, '漂移必须给人可读描述（进 precheck_note）');
+    assert.match(msg, re);
+  }
+});
+
+test('copilot B2：入队评审作业的 run_state 带 host_review_only:true（评审 run 只读隔离的开关）', async () => {
+  const t = svc();
+  t.store.docs = makeDocs(HEAD);
+  const out = await t.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out.precheck.outcome, 'queued');
+  const run = t.store.runs.find((r) => r.id === out.precheck.review_run_id);
+  assert.equal(run.run_state.host_review_only, true, '缺这键 ⇒ ticket.review_only 恒 null ⇒ worker 拿到全套工具（B1 回归）');
+});
+
 test('evaluatePreconditions：七条判据各钉字面 reason（含快照不可用与 partial 的 fail-closed）', () => {
   const ok = evaluatePreconditions(cleanFacts(), { sourceBranch: 'main' });
   assert.deepEqual(ok, { ok: true });
@@ -584,6 +614,47 @@ test('文档门禁失败 ⇒ precheck_failed + note + 开 issue（合流后可�
   // 门禁没过就不许进审批队列（§9.2：precheck 与 docs gate 都过了才能批）
   const err = await rejects(s.service.decideRelease({ releaseId: out.release.id, decision: 'approved', actorId: ADMIN }));
   assert.equal(err.code, 'release_bad_status');
+});
+
+// copilot 独立验收 B2（TOCTOU 事实腿集成）：预置条件过了、副本也发了，但发布窗口里 owner 的 run
+// 把 HEAD 漂走 → 入队前的现查复核必须把单子拦在 precheck_failed（不入队、不开 issue，重跑即自愈）。
+test('copilot B2：预置条件后 head_sha 漂离钉死 commit ⇒ 发布窗口复核 fail-closed（不入队/不开 issue/审计留痕）', async () => {
+  let factsCalls = 0;
+  const t = svc({ extra: { readSnapshot: async () => {
+    factsCalls += 1;
+    // 第一次（预置条件）干净且 HEAD 正；第二次（副本发布后复核）HEAD 已漂到 HEAD2。
+    return factsCalls === 1 ? cleanFacts() : cleanFacts({ root: { head_sha: HEAD2 } });
+  } } });
+  t.store.docs = makeDocs(HEAD);
+  const out = await t.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out.precheck.outcome, 'failed', '预置条件过了但发布窗口复核飘红 ⇒ 整次预检记 failed');
+  assert.match(out.precheck.note, /TOCTOU 复核未通过/);
+  assert.match(out.precheck.note, /已漂/);
+  assert.equal(out.release.status, 'precheck_failed');
+  assert.equal(t.store.queue.length, 0, '评审作业未入队（副本带新内容而任务带旧 SHA，不可信）');
+  assert.equal(t.store.issues.length, 0, '窗口竞态不是 owner 的新处置动作 ⇒ 不开 issue（口径同发布失败腿）');
+  const audit = t.store.audit.filter((a) => a.action === 'user.release_precheck_ran').at(-1);
+  assert.equal(audit.details.outcome, 'toctou_recheck_failed');
+  assert.ok(factsCalls >= 2, '复核腿真的现查了第二次事实（不是复用申请时的旧读）');
+
+  // 重跑自愈：事实回到钉死 HEAD ⇒ 同一单子重新预检能入队。
+  t.store.releases[0].status = 'pending_precheck';
+  factsCalls = 0; // 重置：重跑时两次都干净
+  const retry = await t.service.runPlatformPrecheck({ releaseId: out.release.id, actorId: OWNER });
+  assert.equal(retry.outcome, 'queued', '事实恢复 ⇒ 重跑能入队（fail-closed 不是一棒子打死）');
+});
+
+test('copilot B2：发布窗口内工作区变脏（tracked_count>0）⇒ 同一条复核腿 fail-closed', async () => {
+  let factsCalls = 0;
+  const t = svc({ extra: { readSnapshot: async () => {
+    factsCalls += 1;
+    return factsCalls === 1 ? cleanFacts() : cleanFacts({ root: { tracked_count: 2, head_sha: HEAD2 } });
+  } } });
+  t.store.docs = makeDocs(HEAD);
+  const out = await t.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out.precheck.outcome, 'failed');
+  assert.match(out.precheck.note, /不再干净/);
+  assert.equal(t.store.queue.length, 0);
 });
 
 test('重跑预检：远端头漂移 ⇒ precheck_failed 留原因；不可达 fail-closed 同样留原因；attempts 递增', async () => {

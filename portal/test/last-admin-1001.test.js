@@ -761,7 +761,8 @@ test('#1001 ④ 谓词格：护栏谓词被改坏（id <> users.id → id <> use
 // 防漂移格（源码级）
 // ============================================================================
 test('#1001 防漂移：三条路径都调 lockLastAdminGuard，锁键仅 admin.js 一处定义、无第二处字面量', () => {
-  const src = (rel) => fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+  // 相对 import.meta 解析（原来按 process.cwd() 拼 'portal/src/…'：`cd portal && node --test` 下 ENOENT）。
+  const src = (rel) => fs.readFileSync(new URL(`../src/${rel.replace('portal/src/', '')}`, import.meta.url), 'utf8');
   for (const rel of ['portal/src/git-credential.js', 'portal/src/provisioner.js', 'portal/src/offboarding.js']) {
     assert.match(src(rel), /lockLastAdminGuard\(/, `${rel} 必须调用 lockLastAdminGuard(`);
     assert.match(src(rel), /lastAdminGuardSql\(/, `${rel} 必须调用 lastAdminGuardSql(`);
@@ -776,9 +777,9 @@ test('#1001 防漂移：三条路径都调 lockLastAdminGuard，锁键仅 admin.
   const adminSrc = src('portal/src/admin.js');
   assert.match(adminSrc, /export const LAST_ADMIN_LOCK_KEY = 74452313;/);
   // 除 admin.js 外，任何源文件不许再写死字面量 74452313
-  const offenders = fs.readdirSync(path.join(process.cwd(), 'portal/src'), { recursive: true })
+  const offenders = fs.readdirSync(new URL('../src', import.meta.url), { recursive: true })
     .filter((f) => typeof f === 'string' && f.endsWith('.js') && f !== 'admin.js')
-    .filter((f) => src(path.join('portal/src', f)).includes('74452313'));
+    .filter((f) => src(`portal/src/${f}`).includes('74452313'));
   assert.deepEqual(offenders, [], `这些文件不该写死锁键字面量：${offenders.join(', ')}`);
   // 抽出的导出确实是同一把键
   assert.equal(LAST_ADMIN_LOCK_KEY, 74452313);

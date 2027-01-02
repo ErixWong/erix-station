@@ -886,7 +886,9 @@ export async function createUser(pool, {
   }
 
   const existingResult = seatName === null ? { rows: [] } : await pool.query(
-    `SELECT id, status FROM users WHERE fde_name = $1 FOR UPDATE`,
+    // copilot 独立验收 B4：补取 `account_type`——不取它就拦不住「human 建号重激活停用 service 行」
+    // （重激活 UPDATE 不写 account_type ⇒ 重活出来的仍是 service，随后被 auth.js 按类型拒登，用户一脸懵）。
+    `SELECT id, status, account_type FROM users WHERE fde_name = $1 FOR UPDATE`,
     [seatName],
   );
   const existing = existingResult.rows[0] ?? null;
@@ -899,6 +901,15 @@ export async function createUser(pool, {
     throw new AdminError('account_type_immutable', `fde_name ${seatName} 是一个已存在的账号（已停用），服务账号不复用停用行重激活`, {
       en: `fde_name ${seatName} belongs to an existing (disabled) account; a service account never reactivates a retired row`,
       httpStatus: 409, details: { field: 'account_type' },
+    });
+  }
+  // copilot 独立验收 B4 的另一半：human 请求也不得顶替停用的 **service** 行——`account_type` 建后不可变
+  // 对两个方向都成立。缺列（迁移 0081 之前的历史假池/存量旧行）按 `human` 处置（与列 DEFAULT 同口径，
+  // 不拿缺列当「非 human」误拒存量重激活）。错误码沿用既有 `account_type_immutable`（409）。
+  if (existing && (existing.account_type ?? 'human') !== accountType) {
+    throw new AdminError('account_type_immutable', `fde_name ${seatName} 是一个停用的 ${existing.account_type ?? 'human'} 账号，不能被 ${accountType} 建号重激活：account_type 建后不可变（要重开 service 工位请走 service 建号/服务账号流程）`, {
+      en: `fde_name ${seatName} belongs to a retired ${existing.account_type ?? 'human'} account and cannot be reactivated by a ${accountType} request: account_type is immutable after creation (to reuse the seat for a service workload, go through the service-account flow)`,
+      httpStatus: 409, details: { field: 'account_type', row_account_type: existing.account_type ?? 'human', requested_account_type: accountType },
     });
   }
   let previousGitAccount = null;

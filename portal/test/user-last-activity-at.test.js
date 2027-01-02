@@ -595,9 +595,9 @@ class AdminActivityPool {
     }
     if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
     // createUser 的开户前置检查（fde_name 是否已被非 disabled 行占着）
-    if (sql.includes('SELECT id, status FROM users WHERE fde_name')) {
+    if (sql.includes('FROM users WHERE fde_name') && sql.includes('FOR UPDATE')) {
       const u = this.users.find((x) => x.fde_name === params[0]);
-      return { rows: u ? [{ id: u.id, status: u.status }] : [] };
+      return { rows: u ? [{ id: u.id, status: u.status, account_type: u.account_type ?? 'human' }] : [] };
     }
     if (sql.includes('SELECT git_host_id, token_ref FROM fde_git_accounts')) return { rows: [] };
     if (/SELECT 1 FROM users WHERE (login|email|fde_name)/.test(sql)) return { rows: [] };

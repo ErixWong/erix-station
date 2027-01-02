@@ -138,9 +138,9 @@ class TotpLoginPool extends FakePool {
       const u = this.users.find((x) => x.id === params[0]);
       return { rows: u ? [{ email: u.email ?? null, mail_otp_enabled: u.mail_otp_enabled === true }] : [] };
     }
-    if (sql.includes('SELECT id, status FROM users WHERE fde_name')) {
+    if (sql.includes('FROM users WHERE fde_name') && sql.includes('FOR UPDATE')) {
       const u = this.users.find((x) => x.fde_name === params[0]);
-      return { rows: u ? [{ id: u.id, status: u.status }] : [] };
+      return { rows: u ? [{ id: u.id, status: u.status, account_type: u.account_type ?? 'human' }] : [] };
     }
     if (sql.includes('SELECT state FROM fde_offboarding')) return { rows: [] };
     if (sql.includes('SELECT git_host_id, token_ref FROM fde_git_accounts')) return { rows: [] };

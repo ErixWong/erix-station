@@ -205,9 +205,9 @@ class AdminPolicyPool extends FakePool {
     }
 
     // ---- 其余管理台读面（createUser 的重名/重邮箱检查、fde_name 查重等）----
-    if (sql.includes('SELECT id, status FROM users WHERE fde_name')) {
+    if (sql.includes('FROM users WHERE fde_name') && sql.includes('FOR UPDATE')) {
       const u = this.users.find((x) => x.fde_name === params[0]);
-      return { rows: u ? [{ id: u.id, status: u.status }] : [] };
+      return { rows: u ? [{ id: u.id, status: u.status, account_type: u.account_type ?? 'human' }] : [] };
     }
     if (sql.includes('SELECT state FROM fde_offboarding')) return { rows: [] };
     if (sql.includes('SELECT git_host_id, token_ref FROM fde_git_accounts')) return { rows: [] };

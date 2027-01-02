@@ -87,9 +87,9 @@ class MustChangePool extends FakePool {
     this.sqlLog.push({ sql, params });
 
     // ---- users 查重 / 查行（createUser、resetUserPassword、自助改密）----
-    if (sql.includes('SELECT id, status FROM users WHERE fde_name')) {
+    if (sql.includes('FROM users WHERE fde_name') && sql.includes('FOR UPDATE')) {
       const user = this.users.find((u) => u.fde_name === params[0]);
-      return { rows: user ? [{ id: user.id, status: user.status }] : [] };
+      return { rows: user ? [{ id: user.id, status: user.status, account_type: user.account_type ?? 'human' }] : [] };
     }
     // #1011：占用预检已改 SQL 侧 `lower(...) = lower($1)` ⇒ 假库必须两侧折小写再比。
     // 条件文案也得跟着改，否则这里不命中 → 落到 `super.query` 静默回空（= “永远不撞”）。
