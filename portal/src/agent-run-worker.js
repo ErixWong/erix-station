@@ -126,6 +126,46 @@ export function transcriptResumeFlag(records) {
   return Array.isArray(records) && records.length > 0;
 }
 
+/**
+ * Worker 递给引擎的 run 配置（抽成导出纯函数：接线形状可单测，不必起真 Worker 猜）。
+ *
+ * `run.completion = false` 是这里的第二个旋钮（与 `run.resume` 一样，都是“portal 这个
+ * 宿主的形状”逼出来的）：
+ *
+ * · 引擎缺省 `completion = { signals: [], maxNoToolRounds: 3 }`。agent-api 的 run 一旦调过
+ *   工具，`runLoopState.hadToolUse` 就为真 ⇒ 后续**纯自然语言**那一轮会被判
+ *   `noToolRound`（orchestrator.js `noToolRound = !hasToolUse && completionEnabled &&
+ *   !completionSignalDetected && hadToolUse`），governor 于是发 `noTool` nudge 让模型继续
+ *   （governor.js：`noToolRound && noToolStreak > 0 ⇒ nudge`）。真机实测：模型已给出带工具
+ *   结果的完整自然语言终稿（`end_turn`）却不被收尾，又被拉去调 `recall_read` /
+ *   `lookup_weather`；caller 侧没听到第二个工具调用就 60s 超时，run 拖到 8 轮 / 150s+，
+ *   而 history 的 assistant anchor 只在 run 终态才落 ⇒ 调用方永远读不到答案。
+ * · §6.5 第四段的口径是：agent-api 的终稿就是给 caller 的简短自然语言摘要（JSON 信封已由
+ *   `input.wrapup = false` 关掉）。自然语言 `end_turn` 就该收尾，不该被“还没调工具”拖着。
+ * · 为什么选 `completion:false` 而不是 `maxNoToolRounds:0`：后者仍算 `completionEnabled`，
+ *   `noToolRound && noToolStreak >= 0` 会立即命中 governor 的 `stop noTool` 分支 ⇒ 终态变
+ *   `no_tool`（对 caller 来说是「没工具所以停了」，不是「答完了」）；`completion:false` 使
+ *   `noToolRound` 恒为 false，治理层落到最后一支 `shouldContinue ? continue : stop complete`，
+ *   而 `shouldContinue = response.stopReason === "tool_use"` ⇒ 自然语言 `end_turn` 轮直接
+ *   `stop complete` → 终态 `end_turn`。对 caller 才是正确的「任务完成」。
+ * · 落点必须是 `config.run.completion`：平铺的 `completion` 已被引擎选项名 gate 退役
+ *   （option-names.js：“`completion` left this list; home `config.run.completion`”），写平铺会被拒。
+ * · 只改 agent-api Worker：runner 是「对话 + 工具」型宿主，它的 reflection/completion 治理照旧。
+ *
+ * @param {{ storeKey: string, resume: boolean, systemPrompt: string }} input
+ * @returns {{ run: { runId: string, resume: boolean, completion: false, stream: true }, input: { system: string, wrapup: false } }}
+ */
+export function buildWorkerRunConfig({ storeKey, resume, systemPrompt }) {
+  return {
+    // 引擎 store key = transcript key = sessionId（#81 P2）；`stream` 必须是布尔 true，否则
+    // onDelta/onReasoningDelta 不出；`input.system` 是命名空间的合法叶子（平铺 `system` 已被拒）。
+    run: { runId: storeKey, resume, completion: false, stream: true },
+    // `wrapup:false`：引擎收尾段会追加「只输出 {"done":true,…} JSON」指令，与 §6.5 第四段相左；
+    // 照 runner/worker.js:1627 的先例关掉。caller 原文一个字都不进系统段（§6.5）。
+    input: { system: systemPrompt, wrapup: false },
+  };
+}
+
 /** 结果正文（已被结果端点按 §6.4 裁到 20KiB）→ 引擎要的 `content`（字符串）。 */
 export function toToolContent(value) {
   if (typeof value === 'string') return value;
@@ -445,7 +485,7 @@ async function main() {
       // 平铺的 `system` 已被引擎拒收），这是 system 的正解落点：caller 的原文一句话都不进系统段（§6.5）。
       // `wrapup: false`：引擎的收尾段会追加「只输出 {"done":true,"summary":..,"output":..} JSON」的指令，
       // 与 §6.5 第四段（终稿是给 caller 的简短自然语言摘要）直接相左；照 runner/worker.js:1627 的先例关掉。
-      config: { run: { runId: storeKey, resume, stream: true }, input: { system: systemPrompt, wrapup: false } },
+      config: buildWorkerRunConfig({ storeKey, resume, systemPrompt }),
       tools: toolSurface.tools,
       executeTool: toolSurface.executeTool,
       signal: controller.signal,

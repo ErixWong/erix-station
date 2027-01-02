@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 
-import { mapLoopEvent, toolCallDeltaPayload, createToolChannel, toToolContent, toToolErrorText, createWorkerToolSurface, createRecallBuiltin, createStoreProxyChannel, buildStoreProxy, STORE_METHODS, TOOL_PARALLEL_LIMIT, TOOL_REPLY_GRACE_MS, transcriptResumeFlag } from '../src/agent-run-worker.js';
+import { mapLoopEvent, toolCallDeltaPayload, createToolChannel, toToolContent, toToolErrorText, createWorkerToolSurface, createRecallBuiltin, createStoreProxyChannel, buildStoreProxy, STORE_METHODS, TOOL_PARALLEL_LIMIT, TOOL_REPLY_GRACE_MS, transcriptResumeFlag, buildWorkerRunConfig } from '../src/agent-run-worker.js';
 import { buildAgentSystemPrompt, AGENT_SYSTEM_PROMPT_VERSION, RECALL_TOOL_NAME } from '../src/agent-prompt.js';
 import { runToolLoop } from 'erix-agent';
 
@@ -501,4 +501,80 @@ test('真 worker_threads：非空账本 ⇒ 起 run 带 resume（不再被 guard
   assert.ok(!blob.includes('run_id_not_fresh'), `resume 未生效，run-start 又被拒为 run_id_not_fresh：${blob.slice(0, 600)}`);
   // ③ 本腿必须真的走到引擎（连不上假 provider 而终态 failed）；如果连 store 都没走就是更早就挂了。
   assert.ok(messages.some((m) => m && m.type === 'terminal'), `应收到 terminal 上报，实收：${blob.slice(0, 400)}`);
+});
+
+// ── ⑧ run 配置形状 + `completion:false`（真机第二个缺陷：自然语言 end_turn 被 noTool nudge 拖着）─
+// 真机现象（会话 f8897262 / run 5854a0e5）：round 1 调工具、回带结果后 round 2 模型已产出含
+// 「杭州 26 度晴」的完整自然语言回答（stop_reason=end_turn）但 run 不停：引擎缺省
+// completion={signals:[],maxNoToolRounds:3} 且 hadToolUse=true ⇒ 该轮被判 noToolRound ⇒ governor
+// 发 noTool nudge 让模型继续调工具 ⇒ caller 侧等不到第二个回带而超时，run 拖到 8 轮/150s+。
+test('buildWorkerRunConfig：runId/resume/stream + completion:false + input.wrapup:false', () => {
+  const cfg = buildWorkerRunConfig({ storeKey: 'sess_cfg', resume: true, systemPrompt: 'SYS_TEXT' });
+  assert.equal(cfg.run.runId, 'sess_cfg');
+  assert.equal(cfg.run.resume, true, 'resume 照递（run-start guard 需要）');
+  assert.equal(cfg.run.completion, false, '自然语言 end_turn 必须能收尾：关掉 completion 治理');
+  assert.equal(cfg.run.stream, true, 'stream 必须是布尔 true，否则 delta 事件不出');
+  assert.equal(cfg.input.wrapup, false, 'JSON 信封已关（§6.5 第四段）');
+  assert.equal(cfg.input.system, 'SYS_TEXT', 'system 逐字落 config.input.system 这个合法叶子');
+  // 平铺位置不能再有 completion：平铺写法已被引擎选项名 gate 退役，写了会被拒。
+  assert.equal('completion' in cfg, false, 'completion 只能住在 config.run');
+  assert.equal(buildWorkerRunConfig({ storeKey: 's', resume: false, systemPrompt: '' }).run.resume, false);
+});
+
+test('引擎腿：completion:false ⇒ 工具轮后的自然语言 end_turn 立即收尾；缺省值则被 noTool 拖住', async () => {
+  // 假 provider：第一条「对话轮」返 tool_use，之后的对话轮都返纯自然语言 end_turn。
+  // 只数带 tools 的请求：judge/summarizer 那类辅助请求不算对话轮。
+  function makeProvider() {
+    const conv = [];
+    return {
+      model: 'fake',
+      conv,
+      async chat(req) {
+        const isConv = Array.isArray(req?.tools) && req.tools.length > 0;
+        if (!isConv) return { role: 'assistant', content: '{"extend":false}' };
+        conv.push(req);
+        if (conv.length === 1) {
+          return {
+            role: 'assistant',
+            stopReason: 'tool_use',
+            content: [{ type: 'text', text: '先查一下。' }, { type: 'tool_use', id: 'call_1', name: 'lookup', input: { city: '杭州' } }],
+          };
+        }
+        return { role: 'assistant', stopReason: 'end_turn', content: '杭州 26 度晴' };
+      },
+    };
+  }
+  const tools = [{ name: 'lookup', description: '查天气', inputSchema: { type: 'object' } }];
+  const executeTool = async () => ({ content: '杭州 26 度晴', success: true });
+  // 引擎侧只需工具面 + executeTool 这两件（真 Worker 里它们由 IPC 中继，与本旋钮无关）。
+  const base = (runId, run) => ({
+    provider: makeProvider(),
+    store: undefined,
+    // 引擎选项名 gate：`initialUserMessage` 的合法家是 `config.input.initialUserMessage`（平铺被拒）。
+    config: {
+      run: { runId, stream: false, persistence: 'none', ...run },
+      input: { system: 'SYS', wrapup: false, initialUserMessage: '杭州天气怎么样？' },
+    },
+    tools,
+    executeTool,
+  });
+
+  // ① 修好之后：Worker 给的形状（completion:false）⇒ 两轮对话就收尾，终态 end_turn。
+  const fixedCfg = buildWorkerRunConfig({ storeKey: 'sess_completion_fixed', resume: false, systemPrompt: 'SYS' });
+  const fixedProvider = makeProvider();
+  const fixed = await runToolLoop({
+    ...base('sess_completion_fixed', { resume: false, completion: fixedCfg.run.completion }),
+    provider: fixedProvider,
+  });
+  assert.equal(fixedProvider.conv.length, 2, `关掉 completion 后应两轮对话就收尾（实得 ${fixedProvider.conv.length} 轮）`);
+  assert.equal(fixed?.termination?.reason, 'end_turn', `终态应是 end_turn（答完了），实得 ${JSON.stringify(fixed?.termination)}`);
+  assert.ok(String(fixed?.finalText ?? '').includes('26'), `终稿应含工具结果里的数字，实得 ${JSON.stringify(fixed?.finalText)}`);
+
+  // ② 对照：摘掉旋钮（引擎缺省 maxNoToolRounds:3）⇒ 自然语言 end_turn 被 noTool nudge 拖住，
+  //    多出第 3+ 轮对话——这正是真机拖到 8 轮/150s+ 的形状（断言不放宽，只换成轮数）。
+  const defProvider = makeProvider();
+  const def = await runToolLoop({ ...base('sess_completion_default', { resume: false }), provider: defProvider });
+  assert.ok(defProvider.conv.length >= 3,
+    `缺省 completion 应当重现 nudge 拖尾（至少第 3 轮），实得 ${defProvider.conv.length} 轮`);
+  assert.notEqual(def?.termination?.reason, 'end_turn', `缺省形状下自然语言轮不能直接拿 end_turn（否则①不是变量）`);
 });
