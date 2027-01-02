@@ -936,6 +936,12 @@ export const zhCN = {
     enterUnavailable: '初始化完成后才能进入对话。',
     readonlyHint: '只读详情：你不是这个应用的属主。',
     approvalsEntry: '审批工作台',
+    // 切片 6（§7 主管页签）：可见性判据在服务端（list SQL 的 supervisor 分支），这里只呈现。
+    tabOwn: '我的应用',
+    tabSub: '我的下级',
+    subEmpty: '没有可见的下级应用：只有直属主管能看到下级的应用（含试验场）。',
+    subOwner: '下级：{name}',
+    readonlySession: '只读提问会话',
   },
   // 审批工作台（views/ApprovalsView.vue，issue #1244 切片 5/7，设计 §4.2/§8.1/§9.2）。
   // 权限判据全在服务端（队列只回有权的；发布队列 admin 专用）；这里只管呈现。

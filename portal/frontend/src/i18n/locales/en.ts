@@ -932,6 +932,12 @@ export const en = {
     enterUnavailable: 'Conversation entry unlocks once initialization completes.',
     readonlyHint: 'Read-only details: you are not the owner of this application.',
     approvalsEntry: 'Approval workbench',
+    // Slice 6 (§7 supervisor tabs): visibility is decided server-side (the list SQL's supervisor branch); this face only renders.
+    tabOwn: 'My applications',
+    tabSub: 'My direct reports',
+    subEmpty: 'No direct-report applications are visible: only a direct supervisor can see their reports applications (playgrounds included).',
+    subOwner: 'Report: {name}',
+    readonlySession: 'Ask in a read-only session',
   },
   // Approval workbench (views/ApprovalsView.vue, issue #1244 slices 5/7, design §4.2/§8.1/§9.2).
   // Authorization lives entirely server-side (the queue returns only what the actor may decide; the
