@@ -350,10 +350,16 @@ async function inspectRepo({ rel, abs, remainingMs, now, ...gitOpts }) {
     status_truncated: false,
     check_state: 'unreadable',
     push_state: 'unknown',
+    has_remote: false,
     head_sha: null,
   };
   const dirs = resolveGitDirs(abs);
   if (!dirs) return fact;
+  // `has_remote`（fix-270102-32 B3）：**独立事实**——`.git/config`（worktree 走 commonDir）是否声明了
+  // `[remote]` 段，就地如实报，**不受脏工作区（push_state 折叠 unknown）/ 未 fetch / 预算耗尽影响**。
+  // 消费方：portal §8.5 kind 判据「声明了远端 ⇒ project」（`applications.js#kindFromSnapshotRow`）。
+  // 与 remote URL 不同，这是纯布尔，不含 `user:token@` 泄露面（#359 §4.2 的原文不外传红线不动）。
+  fact.has_remote = readBranchConfig(dirs.commonDir, null).hasAnyRemote === true;
   if (fs.existsSync(path.join(dirs.gitDir, 'index.lock'))) { fact.check_state = 'busy'; return fact; }
 
   // HEAD → 分支 / detached / 0 提交（全纯文本）
@@ -458,11 +464,12 @@ function discoverRepos(rootAbs, { budgetMs, maxDirs, now }) {
 // ---------------------------------------------------------------------------
 
 /** 事实 DTO 的键集（与 #1274 `GIT_LIGHT_FACT_FIELDS` 逐字对齐；单测逐一比对。`head_sha` 为
- *  PR #1385 评审补的格位，portal 侧白名单在 `internal.js#GIT_LIGHT_REPO_FIELDS` 同步落）。 */
+ *  PR #1385 评审补的格位，`has_remote` 为 fix-270102-32 B3 补的格位，portal 侧白名单在
+ *  `internal.js#GIT_LIGHT_REPO_FIELDS` 同步落；两者都是「后补格位」——旧采集端报不了，缺键按未知收）。 */
 export const GIT_LIGHT_FACT_FIELDS = Object.freeze(['partial', 'git_available', 'outer_repo_covered', 'truncated_repos', 'repos']);
 export const GIT_LIGHT_REPO_FIELDS = Object.freeze([
   'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
-  'status_truncated', 'check_state', 'push_state', 'head_sha',
+  'status_truncated', 'check_state', 'push_state', 'has_remote', 'head_sha',
 ]);
 
 /**

@@ -423,20 +423,16 @@ export async function createApplication({
 const SNAPSHOT_REMOTE_PUSH_STATES = new Set(['synced', 'unpushed_or_diverged']);
 
 /**
- * kind 判据（§2.1/§8.5：有远端 git 仓库 ⇒ project，没有 ⇒ playground，无快照 ⇒ 保守 playground）。
- * 判据不是任务书原话的 `facts.push_state !== 'no_remote'`——读 `runner/lib/git-light.js` 的 facts 契约
- * （`GIT_LIGHT_REPO_FIELDS`，PR #1385 定版）后定准：`push_state` 的值域只有
- * `synced | unpushed_or_diverged | unknown`，`no_remote` 从未作为值存在（detached / no_upstream /
- * no_remote / never_fetched 全部折叠成 `unknown`），且 `facts` 顶层没有 push_state/remote 字段，
- * 事实在 `repos[]` 每仓库一条。因此「有远端」的可判定证据 = 某个仓库 `branch` 非空且
- * `push_state ∈ {synced, unpushed_or_diverged}`（这两个值只在读到上游 ref、比过 SHA 后出现，
- * 必然以「配置了 remote」为前提；`unknown` 不承诺）。快照缺行 / 解析不出 repos / 只有 unknown
- * ⇒ `playground`（保守：绿是承诺，没证据就不能承诺它是 project；误判可由 kind 跃迁审批面纠正）。
- * ⚠ S2（PR #1416 评审）：**含未提交 / 未跟踪改动的仓库同样落 `playground`**——git-light 把脏树视为
- *   「没判推送」，`push_state` 直接折叠成 `unknown`（`runner/lib/git-light.js:395-396`：
- *   `tracked_count > 0 || untracked_count > 0` ⇒ 不比对上游直接 return），所以这类目录即便真有远端也
- *   拿不出远端证据。这不是漏判而是保守判据的必然后果；纠正走 §8.1 kind 跃迁（需直属主管 + 文档门禁），
- *   `docs/api/portal.md` / `portal.zh.md` 的 scan 条目已同步写明。
+ * kind 判据（§2.1/§8.5/§12：仓库声明了远端 ⇒ project，没有 ⇒ playground，无快照 ⇒ 保守 playground）。
+ * 主判据（fix-270102-32 B3，用户裁决「有远端 git ⇒ project」）：某个仓库 `has_remote === true` ⇒
+ * `project`——这是 git-light 新补的独立事实（`runner/lib/git-light.js`：`.git/config` 声明了 `[remote]`
+ * 段即真，**不受脏工作区 / 未 fetch 影响**），所以上一轮评审里「含未提交 / 未跟踪改动的真项目被建成
+ * playground」的误判就此根治（旧版 git-light 把脏树的 `push_state` 折叠成 `unknown`，拿不出远端证据）。
+ * 退回判据（`has_remote` 缺键 ⇒ null，旧快照/旧采集端没报这一格）：沿用原保守判据——某仓库 `branch`
+ * 非空且 `push_state ∈ {synced, unpushed_or_diverged}`（这两个值只在读到上游 ref、比过 SHA 后出现，
+ * 必然以配置了 remote 为前提）⇒ project；否则 playground（保守：绿是承诺，没证据就不能承诺；误判
+ * 可由 §8.1 kind 跃迁纠正）。`has_remote === false` 是「报了没远端」的事实 ⇒ 不再进保守判据的
+ * “没证据”档（它有了否定的证据）：playground。`display_name` = 旧目录名。
  */
 function kindFromSnapshotRow(row) {
   if (!row) return { kind: 'playground', kind_reason: 'no_snapshot' };
@@ -445,9 +441,17 @@ function kindFromSnapshotRow(row) {
     try { facts = JSON.parse(facts); } catch { facts = null; }
   }
   const repos = Array.isArray(facts?.repos) ? facts.repos : [];
-  const hasRemote = repos.some((r) => r && typeof r.branch === 'string' && r.branch !== ''
+  // B3 主判据：声明了远端即 project（脏工作区不再降级）。
+  if (repos.some((r) => r && r.has_remote === true)) {
+    return { kind: 'project', kind_reason: 'snapshot_remote_git' };
+  }
+  // 退回判据：仅当 `has_remote` 缺键（undefined/null，旧快照）时才走；false = 「报了没远端」的事实，
+  // 不再回退（即便 push_state 落在远端集也不可能是旧保守判据的漏网：新版报 has_remote=false 的仓库
+  // 不可能同时有 synced/unpushed 上游，但保守起见只把「缺键」当旧快照）。
+  const legacyEvidence = repos.some((r) => r && r.has_remote !== false
+    && typeof r.branch === 'string' && r.branch !== ''
     && SNAPSHOT_REMOTE_PUSH_STATES.has(r.push_state));
-  return hasRemote
+  return legacyEvidence
     ? { kind: 'project', kind_reason: 'snapshot_remote_git' }
     : { kind: 'playground', kind_reason: 'snapshot_no_remote' };
 }
@@ -608,6 +612,48 @@ async function scanApplicationsFromDiskOnce({
           `UPDATE chat_sessions SET cwd = $2 WHERE user_id = $1 AND cwd = $3`,
           [actorId, newCwd, oldCwd],
         );
+        // §12 优先级回填主体（fix-270102-32 B1）：扫描前建的 `subject_type IS NULL` 旧会话若不回填，
+        // 归档对应应用后仍能继续入队新 run（postMessage 过去只查会话状态/cwd 形状，不复验应用主体）。
+        // 优先级（§12，合法值域照 `subject-resolver.js#SUBJECT_TYPES`/`SUBJECT_MODES`，不自造）：
+        //  (1) macro：origin 前缀 `macro:%`（0037 写入侧口径）且能经订阅账关联到 macro_run（订阅的
+        //      session_id 或 user-scope 的 cwd 同值，cwd 已在上面重指完 ⇒ 用新值）；subject_id = 最近
+        //      一次 run 的 id（resolver 的 macro 主体 = macroRunId，取最新一条是承诺「复用现有 workspace」
+        //      而非历史流水）。宏会话 mode='writable'（macro 只开放 writable）。
+        //  (2) evaluation / review：其 cwd 落在 `~/review/…`，不是本目录的 `~/projects/<D>`，等值 UPDATE
+        //      命不中 ⇒ 本事务天然无此类行可回填（读侧 §12 全量扫描归迁移脚本）。
+        //  (3) 其余落在本目录的 ⇒ application + 本次新建的 appId + mode='writable'。
+        //      subagent 子会话先于 (3) 继承父主体（§12：同主体同 mode；父没映射上时子会话由 (3) 接住，
+        //      父若是 application 结果一致；父若是 macro 则上面已先把子接走）。
+        //  (4) legacy：本目录内不存在「映射不上」的行（cwd 就是正在注册的应用 ⇒ 必映射得上 application）；
+        //      隐藏/工具目录的会话本扫描不碰（目录被 skip，不重指也不回填，留在迁移脚本的 §12 全量清理）。
+        await client.query(
+          `UPDATE chat_sessions s
+              SET subject_type = 'macro', subject_id = m.run_id, mode = 'writable'
+           FROM (SELECT DISTINCT ON (s2.id) r.id AS run_id, s2.id AS sid
+                   FROM chat_sessions s2
+                   JOIN macro_assignments a ON a.user_id = s2.user_id
+                     AND (a.session_id = s2.id OR (a.session_id IS NULL AND a.cwd = s2.cwd))
+                   JOIN macro_runs r ON r.assignment_id = a.id
+                  WHERE s2.user_id = $1 AND s2.cwd = $2 AND s2.subject_type IS NULL
+                    AND s2.origin LIKE 'macro:%'
+                  ORDER BY s2.id, r.started_at DESC) m
+            WHERE s.id = m.sid AND s.subject_type IS NULL`,
+          [actorId, newCwd],
+        );
+        await client.query(
+          `UPDATE chat_sessions c
+              SET subject_type = p.subject_type, subject_id = p.subject_id, mode = p.mode
+             FROM chat_sessions p
+            WHERE c.parent_session_id = p.id AND c.user_id = $1 AND c.cwd = $2
+              AND c.subject_type IS NULL AND c.kind = 'subagent' AND p.subject_type IS NOT NULL`,
+          [actorId, newCwd],
+        );
+        await client.query(
+          `UPDATE chat_sessions
+              SET subject_type = 'application', subject_id = $2, mode = 'writable'
+            WHERE user_id = $1 AND cwd = $2 AND subject_type IS NULL`,
+          [actorId, newCwd],
+        );
         await client.query(
           `UPDATE macro_assignments SET cwd = $2 WHERE user_id = $1 AND cwd = $3`,
           [actorId, newCwd, oldCwd],
@@ -635,11 +681,26 @@ async function scanApplicationsFromDiskOnce({
       created.push({ id, display_name: name, kind, renamed_from: name, kind_reason: kindReason });
     } catch (err) {
       // 失败隔离：记进 errors 继续下一个目录（改名已成功而事务失败的残留是 §2.1 的「有目录无行」，可再扫收编）。
-      errors.push({ dir: name, code: err?.code ?? 'scan_failed', message: String(err?.message ?? err) });
-      log.warn?.(`[applications] 扫描目录 ${name} 失败已隔离: ${String(err?.message ?? err)}`);
+      // S1（fix-270102-32 验收）：底层异常原文可能含宿主绝对路径（fs 系统调用错：`EACCES: permission
+      // denied, rename '/srv/erix/users/…'`），而前端 ShelfView 把 `errors[].message` 原样显示 ⇒ 响应里
+      // 只给不含路径的安全文案（errno 码或通用句），细节进服务端日志（下面 log.warn）。
+      const detail = String(err?.message ?? err);
+      errors.push({ dir: name, code: err?.code ?? 'scan_failed', message: safeScanErrorMessage(err) });
+      log.warn?.(`[applications] 扫描目录 ${name} 失败已隔离: ${detail}`);
     }
   }
   return { created, skipped, errors };
+}
+
+/**
+ * S1（fix-270102-32 验收）：扫描失败条目的**响应安全文案**——只含短 ID/errno 码，不含宿主绝对路径。
+ * 自造的 `ApplicationError` 文案本就不含路径（只含应用短 ID/目录名），逐字保留；其余（fs 系统调用、
+ * pg 驱动异常）只留 errno 码（大写串）或通用句，原文另走日志。不抹 `code` 字段（机器码照旧下发）。
+ */
+function safeScanErrorMessage(err) {
+  if (err instanceof ApplicationError) return String(err?.message ?? err);
+  const code = typeof err?.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(err.code) ? err.code : null;
+  return code ? `扫描目录失败（${code}）` : '扫描目录失败';
 }
 
 /** PATCH 白名单（kind/status 不在其中：kind 走切片 5 的迁移审批，status 走归档/恢复）。 */

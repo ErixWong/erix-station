@@ -13,6 +13,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 
 import { postMessage, validateRunCwd } from './sessions.js';
+import { APPLICATION_ID_RE } from './applications.js';
 import { userSpaceDir } from '../shared/user-space-dir.js';
 import { finishMacroRun, MacroError } from './macros.js';
 import { deliverIntent } from './notifications.js';
@@ -124,6 +125,34 @@ export async function getOrCreateMacroSession(pool, { userId, templateName, cwd 
     const fdeRes = await pool.query('SELECT fde_name FROM users WHERE id = $1', [userId]);
     normalizedCwd = validateRunCwd(cwd, { userSpaceRoot: config?.userSpaceRoot, fdeName: fdeRes.rows?.[0]?.fde_name ?? null });
   }
+  // B2（fix-270102-32，§8.5）：宏会话必须绑已注册应用主体，不能继续「只写 cwd 不写主体」绕过
+  // resolver。归一后的 cwd 必须是 `~/projects/<app_…>` 才能立主体；`applications` 行必须存在且属本人
+  //（否则抛 MacroError：与 validateRunCwd 坏 cwd 同一口径——**原样上抛、不写 failed 账**，旧代码对
+  // 建会话前的参数/形态错从不写 failed；调度侧见 executeScheduledIntent 注释）。归档**不在这里拦**：
+  // 复用命中的会话交给 postMessage 的归档复验闸（B1 新闸，与无容器/LLM 未配同路：统一「起 run 失败」
+  // failed 账 + 通知，不补跑不重试）；新建路径命中归档行时也照立主体入队，由同一闸拒，账面一致。
+  // `cwd` 为 null（既有语义：未指定目录）⇒ 无主体可立，三列维持 NULL（历史兼容，见完成报告）。
+  let subjectAppId = null;
+  if (normalizedCwd !== null) {
+    const m = /^~\/projects\/(.+)$/.exec(normalizedCwd);
+    const appId = m?.[1] ?? '';
+    if (!APPLICATION_ID_RE.test(appId)) {
+      throw new MacroError('validation_failed', '宏任务 cwd 必须是已注册应用的目录（~/projects/<应用ID>）', {
+        details: { field: 'cwd' }, en: 'the macro cwd must be a registered application directory (~/projects/<application id>)',
+      });
+    }
+    const appRes = await pool.query(`SELECT owner_user_id FROM applications WHERE id = $1`, [appId]);
+    const app = appRes.rows?.[0];
+    if (!app) {
+      throw new MacroError('validation_failed', `宏任务 cwd 指向的应用未注册：${appId}`, {
+        details: { field: 'cwd' }, en: `the application the macro cwd points to is not registered: ${appId}`,
+      });
+    }
+    if (app.owner_user_id !== userId) {
+      throw new MacroError('subject_forbidden', '宏任务 cwd 指向的应用不属于该用户', { httpStatus: 403, details: { field: 'cwd' }, en: 'the application the macro cwd points to is not owned by this user' });
+    }
+    subjectAppId = appId;
+  }
   // 先按 (user, origin, cwd) 找最早的活跃宏会话；命中即复用（这是 notes 跨 tick 累积的来源）。
   // issue #627 ②：cwd 进复用判据。run 的 cwd 是 claim 时从 `chat_sessions.cwd` 取的
   // （`internal.js` tryClaim 的 `SELECT … s.cwd`），所以**复用了旧会话 = 旧 cwd 又跑了一天**：
@@ -135,23 +164,35 @@ export async function getOrCreateMacroSession(pool, { userId, templateName, cwd 
   // 比较用 `IS NOT DISTINCT FROM`：cwd 允许 NULL（未指定目录），普通 `=` 对 NULL 恒不命中
   //   ⇒ 会把「两边都没 cwd」也当成变化，每拍新建一条会话（比原来的 bug 更糟）。
   const found = await pool.query(
-    `SELECT id FROM chat_sessions
+    `SELECT id, subject_type FROM chat_sessions
       WHERE user_id = $1 AND origin = $2 AND status = 'active'
         AND cwd IS NOT DISTINCT FROM $3
       ORDER BY created_at ASC
       LIMIT 1`,
     [userId, origin, normalizedCwd],
   );
-  if (found.rows[0]?.id) return { sessionId: found.rows[0].id, created: false, cwd: normalizedCwd };
+  if (found.rows[0]?.id) {
+    // B2（fix-270102-32）：修复前建的宏会话 subject 为空 ⇒ 复用时就地补绑（不补的话旧会话永久
+    // 停在「无主体裸 cwd」态，绕过 postMessage 的归档复验闸）。只在能立主体且行上确实没绑时补。
+    if (!found.rows[0].subject_type && subjectAppId) {
+      await pool.query(
+        `UPDATE chat_sessions SET subject_type = 'application', subject_id = $2, mode = 'writable'
+          WHERE id = $1 AND subject_type IS NULL`,
+        [found.rows[0].id, subjectAppId],
+      );
+    }
+    return { sessionId: found.rows[0].id, created: false, cwd: normalizedCwd };
+  }
 
   // 未命中 ⇒ 建。不走 sessions.createSession：那条路要求 userSpaceRoot / fde_name 并建家目录，
   // 且**不写 origin**（宏会话的 origin 写入按 `10` 篇 §4 归本单）。title_source='manual'：
   // 标题平台写死，自动改名（session-title）不得覆盖。
+  // B2：同写主体三列（§8.5 唯一入口：cwd 必须绑已注册应用，subject_type/subject_id/mode 不再留空）。
   const res = await pool.query(
-    `INSERT INTO chat_sessions (user_id, project_id, title, title_source, cwd, origin, status, last_seq)
-     VALUES ($1, NULL, $2, 'manual', $3, $4, 'active', 0)
+    `INSERT INTO chat_sessions (user_id, project_id, title, title_source, cwd, origin, status, last_seq, subject_type, subject_id, mode)
+     VALUES ($1, NULL, $2, 'manual', $3, $4, 'active', 0, $5, $6, $7)
      RETURNING id`,
-    [userId, macroSessionTitle(templateName), normalizedCwd, origin],
+    [userId, macroSessionTitle(templateName), normalizedCwd, origin, subjectAppId ? 'application' : null, subjectAppId, subjectAppId ? 'writable' : null],
   );
   // issue #919 ①：一并回**归一后的 cwd**（`normalizedCwd`；null/空/纯空格时就是 null）——
   // 复用命中的会话行本就是按 normalizedCwd 匹上的，故两支都回同一个归一值。
