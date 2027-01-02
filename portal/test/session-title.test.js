@@ -195,24 +195,26 @@ function sessionsPool() {
   return pool;
 }
 
-test('createSession：不传 title → title_source=auto（等待自动标题）；显式传 title → manual（手工优先）', async () => {
-  const userSpaceRoot = tmpRoot();
-  try {
-    const cfg = { userSpaceRoot };
-    const p1 = sessionsPool();
-    const s1 = await createSession(p1, { userId: 'u1', projectId: '~/projects/demo', config: cfg });
-    assert.equal(s1.title_source, 'auto');
-    const insert1 = p1.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions'));
-    assert.equal(insert1.params[3], 'auto');
+// §8.5（#270102-29 M2）：createSession 的 cwd/project_id 入参已退役 ⇒ 夹具换 subject 形态
+//（title 规则两路径同款，subject 腿是现在唯一的建会话路径；假注入同 subject-resolver.test.js 口径）。
+const APP_ID_TITLE = 'app_23456789abcdefg';
+const subjectDepsTitle = () => ({
+  async getApplication(id) { return id === APP_ID_TITLE ? { id: APP_ID_TITLE, owner_user_id: 'u1', kind: 'playground', status: 'active' } : null; },
+  async getUser(id) { return { id, supervisor_id: null, status: 'active' }; },
+});
 
-    const p2 = sessionsPool();
-    const s2 = await createSession(p2, { userId: 'u1', projectId: '~/projects/demo', title: '我的会话', config: cfg });
-    assert.equal(s2.title_source, 'manual', '建会话显式起名 = 手工标题，自动更新不得覆盖');
-    const insert2 = p2.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions'));
-    assert.equal(insert2.params[3], 'manual');
-  } finally {
-    fs.rmSync(userSpaceRoot, { recursive: true, force: true });
-  }
+test('createSession：不传 title → title_source=auto（等待自动标题）；显式传 title → manual（手工优先）', async () => {
+  const p1 = sessionsPool();
+  const s1 = await createSession(p1, { userId: 'u1', subjectType: 'application', subjectId: APP_ID_TITLE, subjectDeps: subjectDepsTitle() });
+  assert.equal(s1.title_source, 'auto');
+  const insert1 = p1.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions'));
+  assert.equal(insert1.params[3], 'auto');
+
+  const p2 = sessionsPool();
+  const s2 = await createSession(p2, { userId: 'u1', subjectType: 'application', subjectId: APP_ID_TITLE, title: '我的会话', subjectDeps: subjectDepsTitle() });
+  assert.equal(s2.title_source, 'manual', '建会话显式起名 = 手工标题，自动更新不得覆盖');
+  const insert2 = p2.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions'));
+  assert.equal(insert2.params[3], 'manual');
 });
 
 test('updateSession：改 title → title_source=manual', async () => {

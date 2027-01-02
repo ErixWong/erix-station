@@ -430,6 +430,7 @@ test('接线：未知主体 / 归档主体 / 未授权主体 → SessionError（
 });
 
 // 旧 cwd 路径的 pool 桩：形状照 portal/test/sessions-cwd.test.js 的 poolWith（带 fde_name 查询）。
+// §8.5 后它只用来钉「退役闸在任何查询/落盘之前」：带旧键的调用必须零查询、零 INSERT、零 mkdir。
 function cwdPool() {
   const queries = [];
   return {
@@ -451,43 +452,40 @@ function cwdPool() {
   };
 }
 
-test('接线：不带 subjectType 的既有 cwd 路径不变（真旧路径：查 fde_name + INSERT 四列、参数逐字），且 title 规则同款', async () => {
+test('接线：不带 subjectType 的旧 cwd 路径已退役（§8.5 一次性切换）——带旧键 400、缺 subject_type 400，且零查询零落盘；title 规则主体腿同款', async () => {
+  // 本用例的前提「不带 subjectType ⇒ 既有 cwd 路径不变」被 §8.5 推翻 ⇒ 改写成退役钉子，不是删断言：
+  // 旧路径的全部行为面（查 fde_name、mkdir、四列 INSERT）现在都必须是「不发生」。
   const userSpaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-subject-cwd-'));
   try {
-    const pool = cwdPool();
-    const created = await createSession(pool, {
-      userId: OWNER, projectId: '~/projects/demo', title: '命名', config: { userSpaceRoot },
-    });
-    assert.equal(created.cwd, '~/projects/demo');
-    const insert = pool.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions'));
-    assert.ok(insert, '旧路径必有 INSERT');
-    assert.equal(insert.params.length, 4, '旧路径 INSERT 参数恰好四列（subject 三列不得混进旧路径）');
-    assert.deepEqual(insert.params, [OWNER, '~/projects/demo', '命名', 'manual']);
-    const cols = /INSERT INTO chat_sessions \(([^)]*)\)/.exec(insert.sql)[1];
-    assert.equal(/subject_type|subject_id|\bmode\b/.test(cols), false, `旧路径列清单不得带主体三列：${cols}`);
-    assert.ok(pool.queries.some((q) => q.sql.includes('SELECT fde_name FROM users')), '走的是旧路径（查 fde_name + mkdir）');
-
-    // 判空统一口径（#1379 评审）：空串与纯空白串一律当「没带」⇒ 同样走旧 cwd 路径（不另开 400 那把尺）。
-    for (const blank of ['', '   ', '\t']) {
-      const p = cwdPool();
-      await createSession(p, { userId: OWNER, projectId: '~/projects/demo', subjectType: blank, config: { userSpaceRoot } });
-      const ins = p.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions'));
-      assert.equal(ins.params.length, 4, `subjectType=${JSON.stringify(blank)} 必须走旧路径（INSERT 四参数）`);
-      assert.ok(p.queries.some((q) => q.sql.includes('SELECT fde_name FROM users')), `空白串 ${JSON.stringify(blank)} 必须走旧路径`);
+    // 带 cwd/project_id ⇒ 400 退役（键在即拒：空串/空白串也算带了键）；退役闸在任何查询/落盘之前。
+    for (const legacy of ['~/projects/demo', '', '   ', '~/projects/app_23456789abcdefg']) {
+      const pool = cwdPool();
+      await assert.rejects(
+        () => createSession(pool, { userId: OWNER, projectId: legacy, title: '命名', config: { userSpaceRoot } }),
+        (e) => e instanceof SessionError && e.code === 'validation_failed' && e.httpStatus === 400
+          && e.details.field === 'cwd' && e.details.retired.includes('cwd') && e.details.retired.includes('project_id'),
+        `cwd=${JSON.stringify(legacy)} 必须 400 退役`,
+      );
+      assert.equal(pool.queries.length, 0, '退役闸在任何查询之前（旧路径的 fde_name 查询与 INSERT 都不发）');
+      assert.equal(fs.existsSync(path.join(userSpaceRoot, 'alice')), false, '旧「不存在则 mkdir」已随路径退役');
     }
-
-    // title 规则与旧路径同款：显式 title ⇒ manual；缺省 ⇒ auto；>200 ⇒ 400（旧路径）。
-    const auto = cwdPool();
-    await createSession(auto, { userId: OWNER, projectId: '~/projects/demo', config: { userSpaceRoot } });
-    assert.equal(auto.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions')).params[3], 'auto');
-    await assert.rejects(
-      () => createSession(cwdPool(), { userId: OWNER, projectId: '~/projects/demo', title: 'x'.repeat(201), config: { userSpaceRoot } }),
-      (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details.field === 'title',
-    );
-    // 主体路径的 title 规则也同款（原用例保留）。
+    // 不带 subjectType（含缺省/空串/纯空白）⇒ 一律 400 subject_type 必填（不再有「没带⇒走旧路径」那一档）。
+    for (const blank of [undefined, null, '', '   ', '\t']) {
+      const p = cwdPool();
+      await assert.rejects(
+        () => createSession(p, { userId: OWNER, subjectType: blank, config: { userSpaceRoot } }),
+        (e) => e instanceof SessionError && e.code === 'validation_failed' && e.httpStatus === 400 && e.details.field === 'subject_type',
+        `subjectType=${JSON.stringify(blank)} 必须 400 subject_type 必填`,
+      );
+      assert.equal(p.queries.length, 0);
+    }
+    // title 规则同款（判据单点在 createSubjectSession，与进腿形态无关）：显式 ⇒ manual；缺省 ⇒ auto；>200 ⇒ 400。
     const subj = insertPool();
     await createSession(subj, { userId: OWNER, subjectType: 'application', subjectId: APP_ID, title: '命名', subjectDeps: appDeps() });
     assert.equal(subj.queries[0].params[3], 'manual');
+    const auto = insertPool();
+    await createSession(auto, { userId: OWNER, subjectType: 'application', subjectId: APP_ID, subjectDeps: appDeps() });
+    assert.equal(auto.queries[0].params[3], 'auto');
     await assert.rejects(
       () => createSession(insertPool(), { userId: OWNER, subjectType: 'application', subjectId: APP_ID, title: 'x'.repeat(201), subjectDeps: appDeps() }),
       (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details.field === 'title',
