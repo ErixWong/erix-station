@@ -399,18 +399,20 @@ test('agent-api 真机 e2e：令牌全生命周期 + 会话/工具/续话/取消
         mintErr = err;
       }
       bearer = mint?.json?.token ?? null;
-      tokenId = mint?.json?.id ?? null;
-      // 三条非成功路径（transport 异常 / 非 201 含 409 / 201 但缺 id）都**先回查**再判红：
-      // 只要 name 对得上就说明令牌真的存在，必须把它交给 finally 吊销，不能留孤儿。
-      if (!tokenId) tokenId = await recoverMintTokenId(mintName);
-      const recoveredNote = tokenId ? '；已按 name 回查到 id，收尾会吊销' : '；按 name 回查也未找到';
+      // 「响应里的 id」与「清理用的 id」必须分开（评审 cp-2701021118-6db9kf）：回查只为不留孤儿
+      // 令牌，不能拿它替响应作证——201 却缺 id 仍是响应契约缺陷，必须判红而不是被假绿抹平。
+      const responseId = mint?.json?.id ?? null;
+      tokenId = responseId ?? await recoverMintTokenId(mintName); // 只供 finally 吊销用
+      const recoveredNote = responseId ? ''
+        : (tokenId ? '；已按 name 回查到 id，收尾会吊销' : '；按 name 回查也未找到');
       // 诊断一律不打 mint 响应原文：成功体里就有一次性明文令牌，截断前缀也可能把它带进日志。
       if (mintErr) {
         assert.fail(`签发令牌请求没拿到 HTTP 响应（${String(mintErr?.message || mintErr).split('\n')[0]}）${recoveredNote}`);
       }
       assert.equal(mint.status, 201, `签发令牌期望 201，得到 ${mint.status}（错误码=${mint.json?.error?.code ?? 'n/a'}）${recoveredNote}`);
       assert.ok(typeof bearer === 'string' && bearer.length > 0, `签发响应缺一次性明文 token 字段${recoveredNote}`);
-      assert.ok(tokenId, `签发响应缺 id 字段（HTTP ${mint.status}）${recoveredNote}`);
+      // 断言看的是**响应**里的 id（不是回查结果）：缺它就说明契约不对，哪怕清理已经有着落。
+      assert.ok(responseId, `签发响应缺 id 字段（HTTP ${mint.status}）${recoveredNote}`);
       t.diagnostic('# 已为脚本账号签发 agent_api 令牌（明文不入日志）');
 
       // ── a+b) 建会话（强制先调工具）→ 开 SSE 等出真实 lookup_weather 调用 ───────
