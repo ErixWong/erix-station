@@ -34,9 +34,12 @@ export const routes: RouteRecordRaw[] = [
     component: () => import('./views/ForcePasswordRouteShim.vue'),
     meta: { public: true },
   },
-  { path: '/', name: 'workbench', component: () => import('./views/WorkbenchView.vue') },
-  // issue #1244 切片 4：应用书架（设计 §6）`#/shelf`。与 `/` 同属用户面（登录即可，无 requiresRole）。
-  // ⚠ 本片**不改** `/` 的落点、**不撤**顶栏目录下拉：书架成为唯一入口要等后端注册表/迁移（切片 2-3）落地。
+  // issue #1244 §8.5 一次性切换：书架成为唯一应用入口——`/` 落到书架；工作台迁到 `/workbench`
+  //（name 仍是 `workbench`，`{ name: 'workbench' }` 的既有跳转/返回链接逐处沿用；`/session/:id`
+  // 深链、admin 路径、`/login` 回跳均不受影响）。
+  { path: '/', name: 'home', redirect: { name: 'shelf' } },
+  { path: '/workbench', name: 'workbench', component: () => import('./views/WorkbenchView.vue') },
+  // issue #1244 切片 4：应用书架（设计 §6）`#/shelf`（登录即可，无 requiresRole）。§8.5 起它同时是 `/` 的落点。
   { path: '/shelf', name: 'shelf', component: () => import('./views/ShelfView.vue') },
   // issue #1244 切片 9：平台级业务看板（设计 §4.3）`#/dashboard`。与 `/` / `/shelf` 同属用户面
   //（登录即可，无 requiresRole）；只读展示公开 idea/project，无排名。

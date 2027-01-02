@@ -26,6 +26,8 @@ import { APP_NAME_RE, SESSION_TITLE_MAX_LEN } from '../lib/constants';
 import { clearExpandedToolCalls } from '../lib/toolCallExpansion';
 // issue #1213 分页切片 3：目录下拉改页码式（`GET /api/dirs?page=&page_size=` → `{items, pagination}`）。
 import { clampPageOf, legacySinglePageMeta, normalizePagination, type PaginatedResponse } from '../lib/pagination';
+// issue #1244 §8.5：应用列表端点唯一拼法（`/api/dirs` 退役，书架注册表成为唯一数据源）。
+import { APPLICATIONS_PATH } from '../api/applications';
 // #449：换账号复位要把登录第二步的待决凭证（pending_token/factor）一起清掉——它住在 auth store。
 // 方向只有这一个（workbench → auth）：反向 import 会把整个工作台面拖进登录页首屏 chunk，
 // 理由与 lib/userScope.ts 头注同源。
@@ -67,8 +69,10 @@ export interface DelegateViewerState {
  */
 export const RUN_TERMINATION_TYPE = 'run_termination';
 
-/** 目录项（GET /api/dirs）：~/projects/ 一级目录 + 跨目录运行态计数。 */
+/** 目录项（GET /api/applications 的目录派生腿；issue #1244 §8.5：`/api/dirs` 已退役返 410）。 */
 export interface ApplicationInfo {
+  /** 注册表 ID（`app_…`）。合成行（深链兜底/新建目录）可能没有 ⇒ null；subject 绑定建会话需要它。 */
+  id?: string | null;
   name: string;
   cwd: string; // 相对形式 ~/projects/<name>
   running_count: number;
@@ -390,7 +394,13 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const applicationsTotal = ref(0);
   const applicationsTotalPages = ref(0);
   const applicationsLoading = ref(false);
-  const applicationCwd = ref<string | null>(null); // 选中目录（页面级状态）
+  const applicationCwd = ref<string | null>(null); // 选中目录（页面级状态；列表过滤/树/展示仍用）
+  // issue #1244 §8.5：**当前应用 = 注册表身份**。`POST /api/sessions` 的 cwd 腿退役后，建会话只认
+  // subject 三键；cwd 只是展示/列表过滤维度。派生自 `applications`（按 cwd 反查 id ⇒ 选中/深链/
+  // 复位全部自动同步，不新增一处需要人工对齐的可变状态）。合成行（id=null）⇒ null ⇒ 不建会话。
+  const applicationId = computed<string | null>(
+    () => applications.value.find((d) => d.cwd === applicationCwd.value)?.id ?? null,
+  );
   const sessions = ref<Session[]>([]);
   // issue #1240：侧栏会话列表改页码式（固定每页 10 条、无页长下拉、服务端 exclude_macro=1）。
   const SESSIONS_PAGE_SIZE = 10;
@@ -1221,9 +1231,13 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   // ---- initWorkspace ----
   // issue #332：不再接 `user` 参数（原参数只为算 isPlatformAdmin，而它已不可达）——
   // 「谁能走到这里」归路由守卫管，不再归 store 管。
-  async function initWorkspace() {
+  // issue #1244 §8.5：`preferredApplicationId` = 书架「进入对话」带进来的 `?app=<id>`——命中优先选中。
+  async function initWorkspace(preferredApplicationId?: string | null) {
     await loadApplications();
-    applicationCwd.value = applications.value[0]?.cwd ?? null;
+    const preferred = preferredApplicationId != null && preferredApplicationId !== ''
+      ? applications.value.find((a) => a.id === preferredApplicationId) ?? null
+      : null;
+    applicationCwd.value = (preferred ?? applications.value[0] ?? null)?.cwd ?? null;
     updateAvailability();
     if (applications.value.length === 0) {
       // issue #42 语义平移：无目录空态（「先创建目录」）
@@ -1233,10 +1247,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   }
 
   /**
-   * issue #84 P5：拉取目录下拉数据源（GET /api/dirs）。↻ 刷新与 initWorkspace 共用。
-   *
-   * issue #1213 分页切片 3：端点改**页码式**（§1.3）——`?page=&page_size=` → `{ items, pagination }`。
-   * 兼容回落：旧后端 / 旧桩只回 `{ dirs }` 时照旧读 `dirs`（契约差异期双保险）。
+   * issue #1244 §8.5：应用列表数据源改 `GET /api/applications`（`/api/dirs` 退役返 410）。
+   * 信封宽容（`api/applications.ts` 同口径）：`items` / `applications` / `dirs` 三种回法都收；
+   * 行认 `id`（注册表 ID，subject 绑定用）/ `display_name|name` / `cwd` / 运行态计数。
+   * **`cwd` 缺失的行不进**：工作台没有 cwd 就无法过滤会话列表（不猜目录）。
    */
   async function loadApplications(opts: { page?: number; pageSize?: number } = {}) {
     // issue #428：与 loadSessions 同口径的迟到响应守卫（复位会撞这个序号）。
@@ -1246,12 +1260,32 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     applicationsLoading.value = true;
     try {
       const qs = new URLSearchParams({ page: String(wantPage), page_size: String(wantSize) });
-      const data = await api<PaginatedResponse<ApplicationInfo> & { dirs?: ApplicationInfo[] }>(`/api/dirs?${qs.toString()}`);
-      if (reqSeq !== applicationsReqSeq.value) return; // 过期响应：这轮目录列表已被更新的请求（或换账号复位）接管
-      const items = Array.isArray(data.items) ? data.items : (data.dirs ?? []);
-      // issue #1213 评审返修：旧后端/旧桩只回 `{ dirs }`（没有 `items`）⇒ 那一份就是**全量**，
-      // 固定成单页（`page_size = items.length`）；再按请求的 page_size 推 total_pages 会凭空
-      // 生成多页页码条，翻页却还是拿回同一份全量列表。
+      const data = await api<
+        PaginatedResponse<Record<string, unknown>> & { applications?: unknown[]; dirs?: unknown[] }
+      >(`${APPLICATIONS_PATH}?${qs.toString()}`);
+      if (reqSeq !== applicationsReqSeq.value) return; // 过期响应：这轮应用列表已被更新的请求（或换账号复位）接管
+      const rawItems = Array.isArray(data.items)
+        ? data.items
+        : Array.isArray(data.applications)
+          ? data.applications
+          : (Array.isArray(data.dirs) ? data.dirs : []);
+      const items: ApplicationInfo[] = [];
+      for (const raw of rawItems) {
+        const row = (raw ?? {}) as Record<string, unknown>;
+        if (typeof row.cwd !== 'string' || row.cwd === '') continue; // 不猜目录（见头注）
+        const name = (typeof row.display_name === 'string' && row.display_name !== '' ? row.display_name
+          : typeof row.name === 'string' && row.name !== '' ? row.name : null)
+          ?? row.cwd.split('/').pop() ?? row.cwd;
+        items.push({
+          id: typeof row.id === 'string' && row.id !== '' ? row.id : null,
+          name,
+          cwd: row.cwd,
+          running_count: Number.isFinite(Number(row.running_count)) ? Number(row.running_count) : 0,
+          queued_count: Number.isFinite(Number(row.queued_count)) ? Number(row.queued_count) : 0,
+        });
+      }
+      // issue #1213 评审返修：宽容信封没有 `items` 键 ⇒ 那一份就是**全量**，固定成单页；
+      // 再按请求的 page_size 推 total_pages 会凭空生成多页页码条。
       const meta = Array.isArray(data.items)
         ? normalizePagination(data.pagination, {
           page: wantPage, pageSize: wantSize, itemCount: items.length,
@@ -1268,7 +1302,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   }
 
   /**
-   * ↻ 按钮语义：重拉 /api/dirs；选中目录已不在磁盘上时回退到第一个目录并重载会话。
+   * ↻ 语义：重拉应用列表；选中目录已不在列表里时回退到第一个应用并重载会话。
    * 目录树刷新由 SidebarPanel 调 DirectoryTree.reload()（组件持有树状态）。
    *
    * 注意（#1213）：分页后「不在当前页」≠「已不存在」——多页时（total_pages > 1）只当选中目录确实
@@ -1529,10 +1563,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     const ctx = ctxSeq.value;
     creatingSession.value = true;
     try {
-      // issue #84 P5：project_id 退役，改传 cwd（相对形式 ~/projects/<name>，服务端校验 + mkdir）。
+      // issue #1244 §8.5：cwd 腿退役（带 `cwd`/`project_id` 会被 400 拒）——subject 三键，应用来自书架注册表。
+      const subjectId = applicationId.value;
+      if (subjectId === null) {
+        // 当前目录不是注册表应用（合成行/旧数据）：宁可不发这发请求，也不拿脏 subject 去烧服务端校验。
+        alert(t('errors.noApplicationSelected'));
+        return null;
+      }
       const { session } = await api<{ session: Session }>('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ cwd: applicationCwd.value }),
+        body: JSON.stringify({ subject_type: 'application', subject_id: subjectId, mode: 'writable' }),
       });
       if (ctx !== ctxSeq.value) return null;
       // issue #1240：新建会话 ⇒ 一律重取第 1 页（取消 unshift 这个「第二份真相」）：
@@ -2261,7 +2301,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   return {
     // state
-    applications, applicationCwd, sessions, sessionId, noApplication,
+    applications, applicationCwd, applicationId, sessions, sessionId, noApplication,
     // issue #1213 分页切片 3：目录分页 + 事件 #1240：侧栏会话页码式分页状态
     applicationsPage, applicationsPageSize, applicationsTotal, applicationsTotalPages, applicationsLoading,
     sessionsPage, sessionsTotal, sessionsTotalPages, SESSIONS_PAGE_SIZE,

@@ -506,3 +506,111 @@ describe('⑩ shelf.* 双语成对', () => {
     }
   });
 });
+
+// ── ⑪ 扫描磁盘并创建书架（issue #1244 §8.5 一次性切换：空书架冷启动 + 工具条小入口）──
+describe('⑪ 扫描磁盘并创建书架（§8.5）', () => {
+  const SCAN_BODY = {
+    created: [
+      { id: 'app_scan0000000000001', display_name: 'Scanned One', kind: 'project', renamed_from: 'one', kind_reason: 'remote_git' },
+      { id: 'app_scan0000000000002', display_name: 'Scanned Two', kind: 'playground', renamed_from: 'two', kind_reason: 'no_remote' },
+    ],
+    skipped: [{ dir: '~/projects/skipme', reason: 'hidden' }],
+    errors: [{ dir: '~/projects/broken', code: 'EACCES', message: '磁盘不可读' }],
+  };
+  const SCANNED_LIST = [
+    { id: 'app_scan0000000000001', display_name: 'Scanned One', kind: 'project', status: 'active', owner_user_id: ME },
+    { id: 'app_scan0000000000002', display_name: 'Scanned Two', kind: 'playground', status: 'active', owner_user_id: ME },
+  ];
+
+  /** GET 书架（第一次 mount、第二次 = 扫描成功后的刷新）+ POST scan（可换回包/延迟释放）。 */
+  async function mountScan(opts: {
+    initial?: unknown[];
+    afterScan?: unknown[];
+    scanResponse?: () => Response | Promise<Response>;
+  } = {}): Promise<{ wrapper: VueWrapper; calls: Recorded[] }> {
+    const initial = opts.initial ?? [];
+    const afterScan = opts.afterScan ?? SCANNED_LIST;
+    const scanResponse = opts.scanResponse ?? (() => json(200, SCAN_BODY));
+    const calls: Recorded[] = [];
+    let getList = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      calls.push({ url, method });
+      if (url === APPLICATIONS_PATH && method === 'GET') return json(200, { applications: getList++ === 0 ? initial : afterScan });
+      if (url === '/api/applications/scan' && method === 'POST') return scanResponse();
+      throw new Error(`fetch 桩没有处理 ${method} ${url}`);
+    }));
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useAuthStore().user = ME_USER;
+    const router = makeRouter();
+    const wrapper = mount(ShelfView, { global: { plugins: [pinia, router, i18n] } });
+    await flushPromises();
+    return { wrapper, calls };
+  }
+
+  const disabled = (w: VueWrapper, testId: string): boolean =>
+    (w.get(`[data-test="${testId}"]`).element as HTMLButtonElement).disabled;
+
+  it('空书架 ⇒ 空态引导 + 「扫描磁盘并创建书架」按钮在场（不是空白页，初始可点）', async () => {
+    const { wrapper } = await mountScan();
+    expect(exists(wrapper, 'shelf-empty')).toBe(true);
+    expect(exists(wrapper, 'shelf-empty-guide')).toBe(true);
+    expect(wrapper.get('[data-test="shelf-scan-hint"]').text()).toContain('扫描磁盘');
+    expect(wrapper.get('[data-test="shelf-scan-cta"]').text()).toContain('扫描磁盘并创建书架');
+    expect(disabled(wrapper, 'shelf-scan-cta')).toBe(false);
+  });
+
+  it('点击扫描 ⇒ 发出 POST /api/applications/scan；在途 ⇒ 按钮禁用 + loading 态', async () => {
+    let release: (r: Response) => void = () => {};
+    const { wrapper, calls } = await mountScan({ scanResponse: () => new Promise<Response>((r) => { release = r; }) });
+    await wrapper.get('[data-test="shelf-scan-cta"]').trigger('click');
+    await flushPromises();
+    expect(calls.filter((c) => c.url === '/api/applications/scan' && c.method === 'POST')).toHaveLength(1);
+    expect(disabled(wrapper, 'shelf-scan-cta')).toBe(true);
+    expect(disabled(wrapper, 'shelf-scan')).toBe(true); // 工具条小入口同步禁用（双击不双发）
+    expect(exists(wrapper, 'shelf-scanning')).toBe(true);
+    release(json(200, SCAN_BODY));
+    await flushPromises();
+    expect(disabled(wrapper, 'shelf-scan-cta')).toBe(false);
+  });
+
+  it('成功 ⇒ 刷新书架（第二次 GET）并展示 created/skipped/errors 摘要；errors 逐条上屏不藏', async () => {
+    const { wrapper, calls } = await mountScan();
+    await wrapper.get('[data-test="shelf-scan-cta"]').trigger('click');
+    await flushPromises();
+    expect(calls.filter((c) => c.url === APPLICATIONS_PATH && c.method === 'GET')).toHaveLength(2); // 扫描成功后刷新
+    const summary = wrapper.get('[data-test="shelf-scan-result"]').text();
+    expect(summary).toContain('新建 2 个');
+    expect(summary).toContain('跳过 1 个');
+    expect(summary).toContain('错误 1 个');
+    // errors 不许藏：逐条（dir + message 原样）上屏，且带 role=alert
+    const errs = wrapper.findAll('[data-test="shelf-scan-error-item"]');
+    expect(errs).toHaveLength(1);
+    expect(errs[0]!.attributes('role')).toBe('alert');
+    expect(errs[0]!.text()).toContain('~/projects/broken');
+    expect(errs[0]!.text()).toContain('磁盘不可读');
+    // 刷新后的新应用真的进架（不是只改了摘要）
+    expect(exists(wrapper, 'shelf-card-app_scan0000000000001')).toBe(true);
+    expect(exists(wrapper, 'shelf-empty')).toBe(false);
+  });
+
+  it('失败 ⇒ 服务端 message 上屏（role=alert），不刷新书架', async () => {
+    const { wrapper, calls } = await mountScan({ scanResponse: () => json(500, { error: { code: 'scan_failed', message: '磁盘不可读' } }) });
+    await wrapper.get('[data-test="shelf-scan-cta"]').trigger('click');
+    await flushPromises();
+    expect(exists(wrapper, 'shelf-scan-error')).toBe(true);
+    expect(wrapper.get('[data-test="shelf-scan-error"]').attributes('role')).toBe('alert');
+    expect(wrapper.get('[data-test="shelf-scan-error"]').text()).toContain('磁盘不可读');
+    expect(exists(wrapper, 'shelf-scan-result')).toBe(false);
+    expect(calls.filter((c) => c.url === APPLICATIONS_PATH && c.method === 'GET')).toHaveLength(1); // 失败不刷新
+  });
+
+  it('非空书架 ⇒ 工具条小入口「扫描磁盘」也在场（不只藏在空态）', async () => {
+    const { wrapper } = await mountScan({ initial: SCANNED_LIST });
+    expect(exists(wrapper, 'shelf-empty-guide')).toBe(false);
+    expect(wrapper.get('[data-test="shelf-scan"]').text()).toBe('扫描磁盘');
+    expect(disabled(wrapper, 'shelf-scan')).toBe(false);
+  });
+});

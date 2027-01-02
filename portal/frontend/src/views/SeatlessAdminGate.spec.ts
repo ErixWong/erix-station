@@ -1,7 +1,7 @@
 // issue #332：入口拦截的**挂载级**证据（工单 §二.2「拦截之后一条都不该发」）。
 // 分工：`lib/workbenchGate.spec.ts` 钉判据算得对，`router.spec.ts` 钉守卫接对了地方，
 // **本文件钉后果**：WorkbenchView 整棵子树根本没挂载 ⇒
-// `GET /api/dirs` + `GET /api/sessions` + `GET /api/me/ports` 三趟一条都不发。
+// `GET /api/applications` + `GET /api/sessions` + `GET /api/me/ports` 三趟一条都不发。
 //
 // 为什么必须挂 App 而不是 WorkbenchView：`WorkbenchView.spec.ts` / `WorkbenchPreviewPorts.spec.ts`
 // 那两类用例是**直接 mount 视图组件**的，全局守卫压根不参与 ⇒ 它们验不到「不挂载」。
@@ -46,7 +46,7 @@ const WORKBENCH_MARKER = '[data-test="sidebar-aside"]';
 /** 用户面 host（地址栏与 `/api/site` 的 `userBaseUrl` 必须一致，守卫才认得出「这是用户面」）。 */
 const USER_ORIGIN = 'http://station.test';
 /** 工单 §二.2 点名要省下的那三趟。 */
-const WORKBENCH_FETCHES = ['/api/dirs', '/api/sessions', '/api/me/ports'];
+const WORKBENCH_FETCHES = ['/api/applications', '/api/sessions', '/api/me/ports'];
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -67,7 +67,7 @@ async function mountAppAt(initialPath: string, user: AuthUser) {
     // ⚠ `/api/me/ports` 必须以 `/api/me` 之前判（前缀包含关系）。
     if (url.startsWith('/api/me/ports')) return jsonResponse(200, { items: [] });
     if (url.startsWith('/api/me')) return jsonResponse(200, { user });
-    if (url.startsWith('/api/dirs')) {
+    if (url.startsWith('/api/applications')) {
       return jsonResponse(200, { dirs: [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }] });
     }
     // 深链的会话详情给 404 ⇒ 走 `resolveRouteSession` 的「静默回退」分支（workbench.ts:747-751）。
@@ -155,7 +155,7 @@ describe(
   });
 
   // ---- #648：第 ④ 类人（`role='fde'` 且 `fde_name` 为 null）同样没有工位 ----
-  // 他以前能进来，代价是工单点名的那三趟：`/api/dirs` ⇒ 500 `internal`（dirs.js:57）、
+  // 他以前能进来，代价是工单点名的那三趟：`/api/applications` ⇒ 500 `internal`（dirs.js:57）、
   // `/api/sessions` ⇒ `validation_failed`（sessions.js:333）。断言形状照抄上面 ③ 类人那三条。
   it('#648 第 ④ 类人（无工位 fde）访 / ⇒ 登出到 /login，工作台不挂载，三趟各 0 条', async () => {
     const { wrapper, urls, landed } = await mountAppAt('/', SEATLESS_FDE);

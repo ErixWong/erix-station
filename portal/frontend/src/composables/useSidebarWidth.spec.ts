@@ -251,7 +251,7 @@ describe('WorkbenchView · 把手集成（aside 兄弟元素 + aria + 宽度绑�
     const router = createAppRouter(createMemoryHistory());
     router.push('/');
     await router.isReady();
-    // 无目录空态：/api/dirs 返回空，initWorkspace 提前返回，不触其余 API
+    // 无目录空态：/api/applications 返回空，initWorkspace 提前返回，不触其余 API
     vi.stubGlobal('fetch', vi.fn(async () =>
       new Response(JSON.stringify({ dirs: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })));
     const wrapper = mount(WorkbenchView, { global: { plugins: [pinia, router, i18n] } });

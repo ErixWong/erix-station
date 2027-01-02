@@ -1,4 +1,4 @@
-// workbench store 单测（issue #84 P5 改版）：目录即项目——/api/dirs 数据源、cwd 过滤、
+// workbench store 单测（issue #84 P5 改版）：目录即项目——/api/applications 数据源、cwd 过滤、
 // createApplication（POST /api/sessions {cwd}）、selectApplication 复位语义、跨目录深链。
 // 语义锚点：旧 index.html 内联 JS + 本 store 头注。消息/草稿/发送守卫用例不受 P5 影响，保留。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -65,13 +65,13 @@ beforeEach(() => {
   setWorkbenchHooks({});
 });
 
-const APPLICATION_A = { name: 'demo', cwd: '~/projects/demo', running_count: 1, queued_count: 1 };
-const APPLICATION_B = { name: 'other', cwd: '~/projects/other', running_count: 0, queued_count: 0 };
+const APPLICATION_A = { id: 'app_demo0000000000001', name: 'demo', cwd: '~/projects/demo', running_count: 1, queued_count: 1 };
+const APPLICATION_B = { id: 'app_other00000000000021', name: 'other', cwd: '~/projects/other', running_count: 0, queued_count: 0 };
 
-/** 标准 handler：/api/dirs 返回 [APPLICATION_A, APPLICATION_B]；/api/sessions 按 cwd 参数分派。 */
+/** 标准 handler：/api/applications 返回 [APPLICATION_A, APPLICATION_B]；/api/sessions 按 cwd 参数分派。 */
 function dirsAwareHandler(lists: Record<string, unknown[]>) {
   return (url: string, init?: RequestInit) => {
-    if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
+    if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
     if (url.startsWith('/api/sessions') && init?.method === 'POST') {
       lastSessionPostBody = JSON.parse(String(init.body));
       return { status: 200, body: { session: { id: 's-new', cwd: (lastSessionPostBody as { cwd: string }).cwd } } };
@@ -142,7 +142,7 @@ describe('workbench store（P5 目录即项目）', () => {
     await store.initWorkspace();
     const s = await store.createSession();
     expect(s?.id).toBe('s-new');
-    expect(lastSessionPostBody).toEqual({ cwd: '~/projects/demo' });
+    expect(lastSessionPostBody).toEqual({ subject_type: 'application', subject_id: 'app_demo0000000000001', mode: 'writable' });
     expect(store.sessions[0]?.id).toBe('s-new'); // 重取第 1 页后新会话在列表首位（来自响应，非 unshift）
   });
 
@@ -189,7 +189,7 @@ describe('workbench store（P5 目录即项目）', () => {
   it('refreshApplications：选中目录仍在 → 不动；已消失 → 回退第一个目录并重载会话', async () => {
     let dirs = [APPLICATION_A, APPLICATION_B];
     mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs } };
       const m = url.match(/[?&]cwd=([^&]*)/);
       const cwd = m ? decodeURIComponent(m[1]) : '';
       const lists: Record<string, unknown[]> = {
@@ -231,7 +231,7 @@ describe('workbench store（P5 目录即项目）', () => {
 
   it('深链解析：列表内直开；跨目录切目录后打开并写回深链；404 静默回退', async () => {
     mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: [APPLICATION_A] } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: [APPLICATION_A] } };
       if (url.includes('/api/sessions/deep')) {
         return { status: 200, body: { session: { id: 'deep', cwd: '~/projects/other' }, messages: [], last_seq: 0 } };
       }
@@ -1666,7 +1666,7 @@ describe('issue #261B：一键「重试上一条」（retryAvailable / retryLast
   /** 标准舞台：会话 s1/s2 可开（active_run_id 一律 null），POST /messages 依次回 r1、r2… */
   function retryStage() {
     mockFetch((url, init) => {
-      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
       if (url.endsWith('/events/history')) return { status: 200, body: { events: [] } };
       if (url.endsWith('/messages') && init?.method === 'POST') {
         const body = JSON.parse(String(init.body)) as { content: string };
@@ -2614,7 +2614,7 @@ describe('#428 换账号复位（claimOwnership / resetForUserSwitch）', () => 
   /** 目录 + 会话详情 + 历史的最小完整桩（openSession 需要三端点齐）。 */
   function userHandler(dirName: string) {
     return (url: string) => {
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { dirs: [{ name: dirName, cwd: `~/projects/${dirName}`, running_count: 0, queued_count: 0 }] } };
       }
       if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
@@ -2674,7 +2674,7 @@ describe('#428 换账号复位（claimOwnership / resetForUserSwitch）', () => 
 
   it('#1081 sessionModel：换账号复位当场清空——不得把上一个账号的绑定名留给新账号（最严重那条）', async () => {
     mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { dirs: [{ name: 'alpha', cwd: '~/projects/alpha', running_count: 0, queued_count: 0 }] } };
       }
       if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
@@ -2730,7 +2730,7 @@ describe('#428 换账号复位（claimOwnership / resetForUserSwitch）', () => 
     expect(store.inputValue).toBe('');
   });
 
-  it('复位后上一账号那次在途 /api/dirs 的迟到响应不得覆盖界面', async () => {
+  it('复位后上一账号那次在途 /api/applications 的迟到响应不得覆盖界面', async () => {
     const APPLICATION_B = { name: 'beta', cwd: '~/projects/beta', running_count: 0, queued_count: 0 };
     let resolveLate: (r: Response) => void = () => {};
     let calls = 0;
@@ -2759,7 +2759,7 @@ describe('#431 迟到写回的三条守卫（createApplication / recallQueue / s
 
   /** 会话详情 + 历史（openSession 用）+ 目录（B 的）；POST/DELETE 由各用例自己接管。 */
   function sessionHandler(url: string, init?: RequestInit) {
-    if (url.startsWith('/api/dirs')) return jsonResponse(200, { dirs: [APPLICATION_B] });
+    if (url.startsWith('/api/applications')) return jsonResponse(200, { dirs: [APPLICATION_B] });
     if (url.includes('/events/history')) return jsonResponse(200, { events: [], next_cursor: null });
     if (url.includes('/api/sessions/s1') && init?.method !== 'DELETE') {
       return jsonResponse(200, {
@@ -3534,7 +3534,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       return {
@@ -3560,7 +3560,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       const page = new URL(url, 'http://x').searchParams.get('page');
@@ -3581,7 +3581,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url, init) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A, APPLICATION_B], pagination: { page: 1, page_size: 100, total: 2, total_pages: 1 } } };
       }
       if (url.startsWith('/api/sessions') && init?.method === 'POST') {
@@ -3617,7 +3617,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       const page = new URL(url, 'http://x').searchParams.get('page');
@@ -3638,7 +3638,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       const page = new URL(url, 'http://x').searchParams.get('page');
@@ -3664,7 +3664,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       const page = new URL(url, 'http://x').searchParams.get('page');
@@ -3685,7 +3685,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url, init) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A, APPLICATION_B], pagination: { page: 1, page_size: 100, total: 2, total_pages: 1 } } };
       }
       if (url.startsWith('/api/sessions') && init?.method === 'POST') {
@@ -3710,7 +3710,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
 
   it('createApplication ⇒ 新目录的 sessionsTotal/sessionsTotalPages 来自响应（不残留上一个目录）', async () => {
     mockFetch((url, init) => {
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       if (url.startsWith('/api/sessions') && init?.method === 'POST') {
@@ -3749,7 +3749,7 @@ describe('workbench store · issue #1213 评审返修：旧 `{dirs}` 形状不�
 
   it('旧形状 15 个目录 ⇒ 分页元数据固定单页（page_size=15、total_pages=1），不按请求的 10 推多页', async () => {
     mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: MANY_APPLICATIONS } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: MANY_APPLICATIONS } };
       return { status: 200, body: { items: [], next_cursor: null } };
     });
     const store = useWorkbenchStore();

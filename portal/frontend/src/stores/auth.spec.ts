@@ -211,7 +211,7 @@ describe('afterLoginRoute（旧版语义）', () => {
     expect(afterLoginRoute({ ...ADMIN_USER, fde_name: 'root' })).toBe('/');
   });
   // #648：判据只看「有没有工位」⇒ `role='fde'` 但 `fde_name` 为空的人登录后也不落工作台
-  //（变异靶子：判据退回 `role === 'admin' && !fde_name` ⇒ 本格红，他一登录就吃 `/api/dirs` 的 500）。
+  //（变异靶子：判据退回 `role === 'admin' && !fde_name` ⇒ 本格红，他一登录就吃 `/api/applications` 的 500）。
   it('#648 fde 且无 fde_name（第 ④ 类人）→ /admin（没工位就不该落工作台）', () => {
     expect(afterLoginRoute({ ...FDE_USER, fde_name: null })).toBe('/admin');
     expect(afterLoginRoute({ ...FDE_USER, fde_name: '' })).toBe('/admin');

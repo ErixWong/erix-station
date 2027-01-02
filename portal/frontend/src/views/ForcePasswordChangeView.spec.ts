@@ -114,7 +114,7 @@ function stubFetch(opts: StubOptions) {
       if (opts.loginFlag !== undefined) body.password_change_required = opts.loginFlag;
       return jsonResponse(200, body);
     }
-    if (url.startsWith('/api/dirs')) return jsonResponse(200, { dirs: [] });
+    if (url.startsWith('/api/applications')) return jsonResponse(200, { dirs: [] });
     if (url.startsWith('/api/sessions')) return jsonResponse(200, { items: [] });
     return jsonResponse(200, {});
   });

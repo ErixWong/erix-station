@@ -134,13 +134,14 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
     expect(tree.textContent).toContain('文件树');
   });
 
-  it('固定头 shrink-0：含目录下拉（DirSelect）与「＋ 新会话」按钮', async () => {
+  it('固定头 shrink-0：目录下拉已退役（不再渲染 select），保留「＋ 新会话」按钮', async () => {
+    // issue #1244 §8.5：书架成为唯一应用入口，左上角 DirSelect 整块退役。
     const wrapper = await mountPanel({
-      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ id: 'app_a000000000000001', name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
     });
     const { head } = paneEls(wrapper);
     expect(head.classList).toContain('shrink-0');
-    expect(head.querySelector('select')).not.toBeNull(); // DirSelect 的目录下拉
+    expect(head.querySelector('select')).toBeNull(); // 不再有目录下拉
     const newSess = Array.from(head.querySelectorAll('button')).find((b) => b.textContent?.includes('＋ 新会话'));
     expect(newSess).toBeDefined();
   });
@@ -411,7 +412,7 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
     expect(wrapper.find('[data-test="admin-console-link"]').exists()).toBe(false);
   });
 
-  it('切 English：侧栏（含 DirSelect 子组件）文案即时变英文', async () => {
+  it('切 English：侧栏文案即时变英文（目录下拉已移除，不再渲染 select）', async () => {
     const wrapper = await mountPanel({ applications: APPLICATION, sessions: [] });
     setLocale('en');
     await flushPromises();
@@ -419,16 +420,9 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
     expect(wrapper.text()).toContain('No sessions');
     expect(wrapper.get('button[aria-label="Browse sessions"]').attributes('title'))
       .toBe('Browse sessions (Ctrl/⌘+K)');
-    expect(wrapper.get('label[for="dirSel"]').text()).toBe('Application');
-    expect(wrapper.get('select').find('option[value="__new__"]').text()).toBe('＋ New application');
-
-    await wrapper.get('select').setValue('__new__');
-    await flushPromises();
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('New application'); // modal 标题
-    expect(wrapper.get('label[for="newDirName"]').text())
-      .toBe('Application name (lowercase letters, digits, underscores, hyphens; must not start or end with a hyphen or underscore; max 63 characters)');
-    expect(wrapper.findAll('form button').map((b) => b.text())).toEqual(['Create', 'Cancel']);
+    // §8.5：DirSelect 退役 ⇒ 侧栏不再有任何 select，也不再从侧栏弹「新建应用」modal。
+    expect(wrapper.find('select').exists()).toBe(false);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
   });
 
   it('切 English：被删掉的两句指路文案与管理台入口不会以任何形态回潮', async () => {

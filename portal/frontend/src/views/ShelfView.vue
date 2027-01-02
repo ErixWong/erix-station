@@ -186,6 +186,40 @@ async function onEnterReadonly(): Promise<void> {
   }
 }
 
+// ── 扫描磁盘并创建书架（issue #1244 §8.5 一次性切换：旧 cwd 路径退役后的冷启动入口）──────────
+// 契约：`POST /api/applications/scan` ⇒ 200 `{ created[], skipped[], errors[] }`（幂等）。
+// 界面口径：成功后**刷新书架**并给结果摘要；errors **不许藏**（逐条上屏，不只报数）；
+// 失败服务端 message 上屏（role=alert）；请求期间按钮禁用 + 文字转 loading。
+const scanning = ref(false);
+const scanSummary = ref<{ created: number; skipped: number; errors: number } | null>(null);
+const scanErrors = ref<{ dir: string; message: string }[]>([]);
+const scanError = ref<string | null>(null);
+
+async function onScan(): Promise<void> {
+  if (scanning.value) return; // 双击双发拦截（同站内 in-flight 闸口径）
+  scanning.value = true;
+  scanError.value = null;
+  try {
+    const res = await api<{ created?: unknown; skipped?: unknown; errors?: unknown }>(
+      '/api/applications/scan', { method: 'POST' },
+    );
+    const arr = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
+    scanErrors.value = arr(res.errors).map((e) => {
+      const o = (e ?? {}) as Record<string, unknown>;
+      return {
+        dir: typeof o.dir === 'string' && o.dir !== '' ? o.dir : '—',
+        message: typeof o.message === 'string' && o.message !== '' ? o.message : String(o.code ?? '—'),
+      };
+    });
+    scanSummary.value = { created: arr(res.created).length, skipped: arr(res.skipped).length, errors: scanErrors.value.length };
+    await load(); // 新建的行当场进架（刷新走既有 `load()`，迟到回包守卫同口径）
+  } catch (e) {
+    scanError.value = t('shelf.scanFailed', { message: toDisplayText((e as { message?: unknown })?.message ?? e) });
+  } finally {
+    scanning.value = false;
+  }
+}
+
 function selectTab(tab: ShelfTab): void {
   activeTab.value = tab;
   selectedId.value = null; // 两页签的选中集不重叠（本人 vs 下级），切页签就收详情，不悬浮过期选中
@@ -229,6 +263,14 @@ function onEnter(): void {
           :disabled="loading"
           @click="load()"
         >{{ t('shelf.reload') }}</button>
+        <!-- §8.5：扫描入口不只藏在空态——非空书架也给工具条小入口（补扫新目录） -->
+        <button
+          data-test="shelf-scan"
+          type="button"
+          class="rounded-md border border-black/20 px-2.5 py-1 text-sm hover:bg-black/5 disabled:opacity-50"
+          :disabled="scanning || loading"
+          @click="onScan"
+        >{{ scanning ? t('shelf.scanning') : t('shelf.scanToolbar') }}</button>
       </div>
       <p class="text-xs text-black/55">{{ t('shelf.intro') }}</p>
       <!-- 页签（§7）：本人书架 / 主管的下级视图。无下级时页签照出，页内给空态（入口存在性不靠猜）。 -->
@@ -258,11 +300,44 @@ function onEnter(): void {
     <p v-if="loadError" data-test="shelf-load-error" class="syserr text-sm" role="alert">
       {{ loadError }}
     </p>
-    <p
-      v-if="!loading && !loadError && apps.length === 0"
-      data-test="shelf-empty"
-      class="text-sm text-black/50"
-    >{{ t('shelf.empty') }}</p>
+    <p v-if="scanning" data-test="shelf-scanning" class="text-sm text-black/50" role="status">
+      {{ t('shelf.scanning') }}
+    </p>
+    <p v-if="scanError" data-test="shelf-scan-error" class="syserr text-sm" role="alert">
+      {{ scanError }}
+    </p>
+    <template v-if="scanSummary !== null">
+      <p data-test="shelf-scan-result" role="status" class="text-sm text-black/70">
+        {{ t('shelf.scanResult', scanSummary) }}
+      </p>
+      <!-- errors 不许藏：有错逐条上屏（dir + message 原样透传，服务端文案不译） -->
+      <ul v-if="scanErrors.length > 0" data-test="shelf-scan-errors" class="grid gap-1">
+        <li
+          v-for="(e, i) in scanErrors"
+          :key="i"
+          data-test="shelf-scan-error-item"
+          class="syserr text-xs"
+          role="alert"
+        >{{ t('shelf.scanErrorItem', e) }}</li>
+      </ul>
+    </template>
+    <!-- §8.5 空态引导：扫描磁盘并创建书架（一次性切换后的冷启动入口） -->
+    <div v-if="!loading && !loadError && apps.length === 0" data-test="shelf-empty-guide" class="grid gap-2">
+      <p
+        data-test="shelf-empty"
+        class="text-sm text-black/50"
+      >{{ t('shelf.empty') }}</p>
+      <p data-test="shelf-scan-hint" class="text-xs text-black/55">{{ t('shelf.scanHint') }}</p>
+      <div>
+        <button
+          data-test="shelf-scan-cta"
+          type="button"
+          class="rounded-md border border-black/25 bg-black/[.04] px-3 py-1.5 text-sm hover:bg-black/10 disabled:opacity-50"
+          :disabled="scanning"
+          @click="onScan"
+        >{{ scanning ? t('shelf.scanning') : t('shelf.scan') }}</button>
+      </div>
+    </div>
 
     <div v-if="activeTab === 'own' && apps.length > 0" class="flex flex-col gap-4 lg:flex-row lg:items-start">
       <!-- 左 2/3：按 kind 分组的 icon 网格（§6） -->

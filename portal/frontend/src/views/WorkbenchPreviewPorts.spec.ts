@@ -67,7 +67,7 @@ async function mountWorkbench(user: AuthUser, portsHandler: Handler) {
     const handled = portsHandler(url, init);
     if (handled) return handled;
     if (url.startsWith('/api/me')) return jsonResponse(200, { user });
-    if (url.startsWith('/api/dirs')) return jsonResponse(200, { dirs: APPLICATIONS });
+    if (url.startsWith('/api/applications')) return jsonResponse(200, { dirs: APPLICATIONS });
     if (url.startsWith('/api/sessions')) return jsonResponse(200, { items: [] });
     return jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
   });
