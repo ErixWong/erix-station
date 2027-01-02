@@ -601,7 +601,8 @@ export async function requestTransition({ pool, actorId, applicationId, kind, bo
  * 「blocks admin approval until fixed/resubmitted」）；申请后 HEAD 动了 ⇒ 文档要重钉，门禁会挡下来。
  * 查重（§8.3）：**硬拦与 IT override 都在这里行使**（PR #1385 评审裁决）：批准时点重评，判 duplicate ⇒
  * 批准被挡（409 `duplicate_found`）；管理员可带 `duplicate_override_reason`（非空、进审计）代批——
- * 非 admin 的直属主管遇 duplicate 只能拒（override 是 IT/管理员的动作；v1 钩子缺省不注入 ⇒ 永不触发）。
+ * 非 admin 的直属主管遇 duplicate 只能拒（override 是 IT/管理员的动作；钩子由 http.js 注入真生产者
+ * `duplicate-check.js#createDuplicateCheck`，评估不可用时仍落 unavailable ⇒ 不触发硬拦）。
  * ⚠ 0081 的 transitions 表没有 commit 列（§3.2 明文无 evidence 列），钉住的 commit 只能逐次从新鲜事实重取并记进审计。
  */
 export async function decideTransition({ pool, actorId, transitionId, decision, note, body = {},
@@ -708,7 +709,7 @@ export async function decideTransition({ pool, actorId, transitionId, decision, 
     if (!overrideReason) {
       throw new TransitionError('duplicate_found', '平台查重判定为重复应用，批准被挡（修复后重新申请，或由管理员带 duplicate_override_reason 代批）', {
         httpStatus: 409,
-        details: { reason: duplicate.reason ?? null, matched: duplicate.matched ?? null },
+        details: { reason: duplicate.reason ?? null, matched: duplicate.matched ?? duplicate.matches ?? null },
         en: 'the platform duplicate assessment concluded duplicate; approval is blocked until resubmission or an admin override',
       });
     }
