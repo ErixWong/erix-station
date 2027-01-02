@@ -437,7 +437,11 @@ async function fetchRun(pool, runId, userId, { forUpdate = false } = {}) {
   const lock = forUpdate ? ' FOR UPDATE' : '';
   const res = await pool.query(
     `SELECT r.id, r.session_id, r.status, r.cancel_requested_at, r.rounds, r.usage, r.error, r.termination,
-            s.user_id, s.project_id, s.cwd, s.subject_type, s.subject_id, s.mode
+            s.user_id, s.project_id, s.cwd, s.subject_type, s.subject_id, s.mode,
+            -- BLOCKER-1 接线（PR #1403）：同行带出「是不是评审作业」（口径与 tryClaim 的 is_review_job
+            -- 逐字一致），execute 点的只读复验要用它豁免——评审会话 mode='review'，不豁免就会在
+            -- markRunning 处被 revalidateReadonlyRunTicket 判 mode_not_allowed 当场终态化。
+            (COALESCE(r.run_state ->> '${PRECHECK_REVIEW_RUN_KEY}', '') = '${PRECHECK_REVIEW_RUN_KIND}') AS is_review_job
        FROM runs r
        JOIN chat_sessions s ON s.id = r.session_id
       WHERE r.id = $1${lock}`,
@@ -1158,8 +1162,11 @@ export async function setRunState(pool, { container, user, runId, claimToken, bo
     //  （红线：本单不改 runner）。真正的止血是另两条既有通道：撤销 ②/就地终态已清空 run_queue 的
     //   claim_token/lease_until ⇒ worker 下次心跳拿到逐条目 lease_lost → abortRun；迟到的终态 PUT 拿
     //   409 `run_terminal`（载荷与被合成终态不一致，**不是** F4 幂等命中，runner 对 4xx 不重试、只留痕）。
+    // BLOCKER-1 接线（PR #1403）：与 claim 点同一处理——评审作业的 cwd 与只读工位同形，但只读授权链
+    // （主管↔下级↔拷贝在盘）不描述 reviewer 服务账号 ⇒ 本闸对它不适用，评审作业的信任来自领取点的
+    // reviewer 双向门禁；**不新造第二套判据**。
     const roParts = projectsRoRunCwdParts(run.cwd);
-    if (roParts) {
+    if (roParts && !run.is_review_job) {
       try {
         await revalidateReadonlyRunTicket({
           pool,

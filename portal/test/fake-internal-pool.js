@@ -265,6 +265,12 @@ export class FakeInternalPool {
             // #1081：`run.model` 不再是 `chat_sessions.model` 列 ⇒ 派生列只在 SQL 点了名时才给
             //（按 SQL 说的做）：产品漏了那段片段 ⇒ 这一格 undefined ⇒ ticket 里是 null，用例会红。
             cwd: s?.cwd ?? null,
+            // PR #1403 BLOCKER-1 接线：`is_review_job` 只在 SQL 点了名时才给（按 SQL 说的做，同
+            // deriveSessionBoundModelColumn 的口径）——产品把那段片段删掉 ⇒ 这里 undefined ⇒
+            // execute 点不再豁免评审作业 ⇒ 下面的豁免用例红。
+            ...(/AS is_review_job/.test(sql)
+              ? { is_review_job: r.run_state?.review_kind === 'release_precheck' }
+              : {}),
             ...deriveSessionBoundModelColumn(sql, { ownerUserId: s?.user_id ?? null, bindings: this.llm.bindings }),
           },
         ],
@@ -863,7 +869,9 @@ export class FakeInternalPool {
       r.precheck_note = note;
       return { rows: [{ id: r.id, application_id: r.application_id, commit_sha: r.commit_sha, precheck_attempts: r.precheck_attempts ?? 0 }], rowCount: 1 };
     }
-    if (sql.includes('FROM runs r JOIN chat_sessions s ON s.id = r.session_id')) {
+    // 只认这条查询自己的**别名**（`AS reviewer_user_id`）：`fetchRun` 用的是同一张 JOIN，按 JOIN 文本
+    // 匹配会把它一起吃掉（换行会让字面串不匹配，那种「碰巧对」的匹配下次重构就静默失效）。
+    if (sql.includes('AS reviewer_user_id')) {
       const run = this._run(params[0]);
       const ses = run ? this._session(run.session_id) : null;
       return { rows: ses ? [{ reviewer_user_id: ses.user_id }] : [] };

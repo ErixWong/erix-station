@@ -36,6 +36,7 @@ import {
 } from '../src/internal.js';
 import fs from 'node:fs';
 import { FakeInternalPool, seedClaimable } from './fake-internal-pool.js';
+import { PROJECTS_RO_DEST } from '../shared/jail-mounts.js';
 
 test('validateTransition：合法/非法转换（portal.md §9.6）', () => {
   assert.equal(validateTransition('queued', 'running'), true);
@@ -1762,4 +1763,24 @@ test('建议 1：通过判据与站内「正常收尾」同源——no_tool / ju
   assert.equal(await verdict('finished', 'continuation_exhausted'), 'precheck_failed', '续跑额度耗尽 = 引擎被迫收手，不是给出终稿（fail-closed，理由见函数注）');
   assert.equal(await verdict('failed', 'engine_error'), 'precheck_failed');
   assert.equal(await verdict('finished', 'aborted'), 'precheck_failed', '用户停止不算通过');
+});
+
+test('BLOCKER-1 接线：execute 点（markRunning）不许把评审作业当主管只读 run 复验', async () => {
+  // 评审会话的 cwd 与只读工位同形（BLOCKER-1 的修法），但 `mode='review'` ⇒
+  // `revalidateReadonlyRunTicket` 第一道就判 `mode_not_allowed`。不豁免 ⇒ 评审 agent 刚 ack 票
+  // 就被就地终态化，票从未送达 worker（比旧实现更静默的死法）。
+  const { pool, userId, containerId, runId } = seedClaimable();
+  pool.sessions[0].cwd = `${PROJECTS_RO_DEST}/${userId}/app_aaaaaaaaaaaaaaaa`;
+  pool.sessions[0].mode = 'review';
+  pool.runs[0].run_state = { review_kind: 'release_precheck' };
+  pool.queue[0].status = 'claimed';
+  pool.queue[0].claim_token = 'ct-ro';
+  pool.queue[0].lease_until = Date.now() + 60_000;
+
+  const res = await setRunState(pool, {
+    container: { id: containerId, user_id: userId }, user: { id: userId, login: 'alice' },
+    runId, claimToken: 'ct-ro', body: { state: 'running' },
+  });
+  assert.notEqual(res?.readonly_revoked, true, '评审作业不得被只读复验就地终态化');
+  assert.equal(pool.runs[0].status, 'running', '评审 run 正常进入 running');
 });
