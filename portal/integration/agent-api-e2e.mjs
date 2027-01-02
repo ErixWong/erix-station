@@ -134,15 +134,43 @@ function absorbCookies(list) { for (const c of list || []) cookies.add(c); }
 function cookieHeader() { return [...cookies].join('; '); }
 const ORIGIN = BASE;
 
-/** 管理台（带会话 cookie + 同源 Origin）请求。 */
-function adminReq(p, { method = 'GET', body } = {}) {
-  return fetchJson(BASE + p, { method, body, headers: { Cookie: cookieHeader(), Origin: ORIGIN } });
+/** 管理台（带会话 cookie + 同源 Origin）请求。`retries` 可透传：非幂等的 POST 要传 0。 */
+function adminReq(p, { method = 'GET', body, retries } = {}) {
+  const opts = { method, body, headers: { Cookie: cookieHeader(), Origin: ORIGIN } };
+  if (retries !== undefined) opts.retries = retries;
+  return fetchJson(BASE + p, opts);
 }
 /** agent-api（Bearer + 每次 POST 一个新的幂等键）请求。 */
 function agentReq(bearer, p, { method = 'GET', body } = {}) {
   const headers = { Authorization: `Bearer ${bearer}`, Origin: ORIGIN };
   if (method === 'POST') headers['Idempotency-Key'] = randomUUID();
   return fetchJson(BASE + p, { method, body, headers });
+}
+
+/**
+ * 按唯一 name 从管理台列表里找回刚签令牌的 id（评审 cp-2701021106-9mnj68）。
+ *
+ * 为什么需要：`POST /tokens` 不吃 `Idempotency-Key`，所以「服务端已建成但响应丢了」这件事
+ * 无法从响应里知道（重试还会撞 409 `token_name_taken`）。只靠响应里的 id 就会留下
+ * 一把**有效但没人负责吊销**的令牌。name 是本脚本生成且唯一 ⇒ 列表里能精确对上。
+ *
+ * 只取 id 字段：行体可能带 `token`/`token_prefix`，一律不进诊断。回查自己出错不算新失败
+ * （不能把它顶在原始失败前面），返回 null 让调用方拿原因为主判红。
+ *
+ * @param {string} name 刚签令牌用的唯一 name
+ * @returns {Promise<string|null>}
+ */
+async function recoverMintTokenId(name) {
+  try {
+    const list = await adminReq(`/api/admin/users/${encodeURIComponent(AGENT_LOGIN)}/tokens?kind=agent_api`);
+    const rows = Array.isArray(list.json?.tokens) ? list.json.tokens
+      : Array.isArray(list.json?.items) ? list.json.items
+        : Array.isArray(list.json) ? list.json : [];
+    const hit = rows.find((r) => r?.name === name);
+    return typeof hit?.id === 'string' && hit.id !== '' ? hit.id : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -355,27 +383,34 @@ test('agent-api 真机 e2e：令牌全生命周期 + 会话/工具/续话/取消
 
     try {
       // ── 令牌：管理台代签一把 agent_api 令牌（一次性明文只留内存）───────────────
-      const mintName = `e2e-agent-${Date.now()}`;
-      const mint = await adminReq(`/api/admin/users/${encodeURIComponent(AGENT_LOGIN)}/tokens`, {
-        method: 'POST',
-        body: { name: mintName, kind: 'agent_api' },
-      });
-      // 诊断一律不打 mint 响应原文：成功体里就有一次性明文令牌，截断前缀也可能把它带进日志。
-      assert.equal(mint.status, 201, `签发令牌期望 201，得到 ${mint.status}（错误码=${mint.json?.error?.code ?? 'n/a'}）`);
-      tokenId = mint.json?.id;
-      bearer = mint.json?.token;
-      assert.ok(typeof bearer === 'string' && bearer.length > 0, '签发响应缺一次性明文 token 字段');
-      if (!tokenId) {
-        // 有明文却没 id：按唯一 name 从管理台列表里把 id 找回来，否则 finally 没得吊销⇒ 孤儿令牌。
-        // 只取 id 字段，绝不把行体（可能带 token/token_prefix）拼进诊断。
-        const list = await adminReq(`/api/admin/users/${encodeURIComponent(AGENT_LOGIN)}/tokens?kind=agent_api`);
-        const rows = Array.isArray(list.json?.tokens) ? list.json.tokens
-          : Array.isArray(list.json?.items) ? list.json.items
-            : Array.isArray(list.json) ? list.json : [];
-        const hit = rows.find((r) => r?.name === mintName);
-        if (hit?.id) tokenId = hit.id;
+      // name 真唯一（同 ms 也不碰）：后面「按 name 回查 id」就靠它。
+      const mintName = `e2e-agent-${Date.now()}-${randomUUID().slice(0, 8)}`;
+      // mint 是**不幂等的 POST**（这个端点不吃 Idempotency-Key）⇒ 不盲目重试：
+      // 重试在「服务端已建成但响应丢了」时只会撞 409 token_name_taken，反而把真实形状遮住。
+      let mint = null;
+      let mintErr = null;
+      try {
+        mint = await adminReq(`/api/admin/users/${encodeURIComponent(AGENT_LOGIN)}/tokens`, {
+          method: 'POST',
+          body: { name: mintName, kind: 'agent_api' },
+          retries: 0,
+        });
+      } catch (err) {
+        mintErr = err;
       }
-      assert.ok(tokenId, `签发响应缺 id 字段（HTTP ${mint.status}；按 name 回查列表${tokenId ? '已找回' : '也未找回'}）`);
+      bearer = mint?.json?.token ?? null;
+      tokenId = mint?.json?.id ?? null;
+      // 三条非成功路径（transport 异常 / 非 201 含 409 / 201 但缺 id）都**先回查**再判红：
+      // 只要 name 对得上就说明令牌真的存在，必须把它交给 finally 吊销，不能留孤儿。
+      if (!tokenId) tokenId = await recoverMintTokenId(mintName);
+      const recoveredNote = tokenId ? '；已按 name 回查到 id，收尾会吊销' : '；按 name 回查也未找到';
+      // 诊断一律不打 mint 响应原文：成功体里就有一次性明文令牌，截断前缀也可能把它带进日志。
+      if (mintErr) {
+        assert.fail(`签发令牌请求没拿到 HTTP 响应（${String(mintErr?.message || mintErr).split('\n')[0]}）${recoveredNote}`);
+      }
+      assert.equal(mint.status, 201, `签发令牌期望 201，得到 ${mint.status}（错误码=${mint.json?.error?.code ?? 'n/a'}）${recoveredNote}`);
+      assert.ok(typeof bearer === 'string' && bearer.length > 0, `签发响应缺一次性明文 token 字段${recoveredNote}`);
+      assert.ok(tokenId, `签发响应缺 id 字段（HTTP ${mint.status}）${recoveredNote}`);
       t.diagnostic('# 已为脚本账号签发 agent_api 令牌（明文不入日志）');
 
       // ── a+b) 建会话（强制先调工具）→ 开 SSE 等出真实 lookup_weather 调用 ───────
