@@ -22,6 +22,7 @@ const FDE_USER = {
 const ADMIN_WITH_SEAT = {
   id: 'u0', login: 'root', display_name: 'Root', role: 'admin', role_id: 'r-admin', role_name: 'admin', is_admin: true, fde_name: 'root', auth_source: 'local',
 } as AuthUser;
+// B-1：桩里的目录必须属于当前挂载者（`loadApplications` 按 actor 筛行），故在回包里补 owner_user_id。
 const APPLICATIONS = [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }];
 
 const UUID_22000 = 'aaaaaaaa-0000-4000-8000-000000002200';
@@ -67,7 +68,7 @@ async function mountWorkbench(user: AuthUser, portsHandler: Handler) {
     const handled = portsHandler(url, init);
     if (handled) return handled;
     if (url.startsWith('/api/me')) return jsonResponse(200, { user });
-    if (url.startsWith('/api/applications')) return jsonResponse(200, { dirs: APPLICATIONS });
+    if (url.startsWith('/api/applications')) return jsonResponse(200, { dirs: APPLICATIONS.map((a) => ({ owner_user_id: user.id, ...a })) });
     if (url.startsWith('/api/sessions')) return jsonResponse(200, { items: [] });
     return jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
   });

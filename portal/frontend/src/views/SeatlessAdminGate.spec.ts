@@ -68,7 +68,8 @@ async function mountAppAt(initialPath: string, user: AuthUser) {
     if (url.startsWith('/api/me/ports')) return jsonResponse(200, { items: [] });
     if (url.startsWith('/api/me')) return jsonResponse(200, { user });
     if (url.startsWith('/api/applications')) {
-      return jsonResponse(200, { dirs: [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }] });
+      // B-1：`loadApplications` 只收 `owner_user_id === auth.user.id` 的行 ⇒ 桩里的目录必须属于挂载者本人
+      return jsonResponse(200, { dirs: [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0, owner_user_id: user.id }] });
     }
     // 深链的会话详情给 404 ⇒ 走 `resolveRouteSession` 的「静默回退」分支（workbench.ts:747-751）。
     // 给 200 但形状不对会踩到它未 catch 的 `session.cwd`（已另单的产品缺陷，见

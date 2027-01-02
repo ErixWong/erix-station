@@ -160,7 +160,9 @@ interface StubOptions {
 function makeApiFetchStub(o: StubOptions) {
   const user = o.user ?? RESTRICTED_USER;
   const meFlag = o.meFlag ?? { value: true };
-  const dirs = o.dirs ?? [];
+  // PR #1415 评审 B-1：`loadApplications` 只收 `owner_user_id === auth.user.id` 的行 ⇒ 桩里的目录
+  // 默认标成「属于本例的登录者」（否则 `initWorkspace` 会当成空目录，深链/会话列表那几条判据失去对象）。
+  const dirs = (o.dirs ?? []).map((d) => ({ owner_user_id: (user as { id: string }).id, ...(d as object) }));
   const sessions = o.sessions ?? [];
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = urlOf(input);
