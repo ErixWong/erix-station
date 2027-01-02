@@ -47,8 +47,8 @@ const emit = defineEmits<{
   (e: 'preview-file', payload: { cwd: string; path: string }): void;
 }>();
 
-// issue #1244 §8.5：左上角目录下拉（DirSelect）与其 ↻ 双刷、NewDirectoryModal 入口已退役
-//（应用列表数据源改书架注册表，目录创建改走 `POST /api/applications/scan`，入口在书架空态）。
+// issue #1244 §8.5：左上角目录下拉（DirSelect）与其 ↻ 双刷、新建应用弹窗（NewDirectoryModal）
+// 已一并删除（应用列表数据源改书架注册表，目录创建改走 `POST /api/applications/scan`，入口在书架空态）。
 // DirectoryTree 自带折叠头与内部刷新，不再需要外部 reload 句柄。
 
 // ---- issue #308：预览端口段（从工作台顶栏搬进侧栏底部，与目录树各自独立折叠）----
@@ -286,8 +286,12 @@ function messageCountSuffix(s: Session): string {
       <!-- issue #112：空态文案 11px / text-dim / padding 8px 10px（对齐 pi-web 空态规格） -->
       <!-- issue #332：这里原有 `v-if="store.isPlatformAdmin"` 分支（「平台管理员：请到管理台…」+「进入管理台」
            链接）已删——无工位的平台管理员被路由守卫挡在管理台，该分支在工作台上不可达。 -->
+      <!-- 评审 N-3：§8.5 起创建入口（＋ 扫描建架）只在书架上 ⇒ 这里不能只留一句「先创建应用」
+           （死胡同），要给一条真的去书架的路（hash 模式 ⇒ `#/shelf`；工作台侧没有别的创建入口）。 -->
       <div v-if="store.noApplication">
-        <p class="px-2.5 py-2 text-[11px] leading-[1.5] text-black/50">{{ t('common.createFirstDir') }}</p>
+        <p data-test="sidebar-no-app-hint" class="px-2.5 py-2 text-[11px] leading-[1.5] text-black/50">{{ t('sidebar.noAppGoShelf') }}</p>
+        <a data-test="sidebar-shelf-link" href="#/shelf"
+           class="px-2.5 pb-2 text-[11px] leading-[1.5] text-brand underline decoration-dotted underline-offset-2">{{ t('sidebar.goShelf') }}</a>
       </div>
       <div v-else>
         <p v-if="visibleSessions.length === 0" class="px-2.5 py-2 text-[11px] leading-[1.5] text-black/50">{{ t('sidebar.noSessions') }}</p>

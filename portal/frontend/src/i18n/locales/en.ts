@@ -266,6 +266,9 @@ export const en = {
     browse: 'Browse sessions',
     browseTitle: 'Browse sessions (Ctrl/⌘+K)',
     noSessions: 'No sessions',
+    // PR #1415 review N-3: since §8.5 the create entry lives only on the shelf ⇒ the workbench empty state must offer a way there.
+    noAppGoShelf: 'No applications of your own yet: scan the disk on the Application Shelf first, then come back here.',
+    goShelf: '→ Go to the Application Shelf',
     // issue #1240：目录数 > 100 时下拉旁的一行提示
     dirsOverflowHint: '{total} directories · showing first 100',
     // issue #107：inline rename entry（pencil button title/aria-label + edit input placeholder；#112 SVG icon）
@@ -2861,8 +2864,6 @@ export const en = {
     createSessionFailed: 'Failed to create session: {message}',
     noApplicationSelected: 'No application selected: open the shelf to pick or scan one first.',
     stopFailed: 'Failed to stop: {message}',
-    dirNameInvalid:
-      'Application names may only use lowercase letters, digits, underscores and hyphens; they must not start or end with a hyphen or underscore; max 63 characters. Applications that already exist in the container (even with other characters) can be selected directly from the application dropdown.',
     sendFailed: 'Send failed: {message}',
     sendFailedLlmNotConfigured:
       'Send failed: this FDE has no LLM upstream configured. Set it up in the admin console at /admin (contact your administrator if you lack access)',

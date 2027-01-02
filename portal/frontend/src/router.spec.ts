@@ -170,6 +170,16 @@ describe('全局路由守卫', () => {
     expect(router.currentRoute.value.path).toBe('/shelf');
   });
 
+  it('评审 N-5：redirect 目标自带 query ⇒ 回跳不丢 query（书架 `?app=<id>` 深链就靠这个）', { timeout: 20_000 }, async () => {
+    // 守卫把 `?redirect=` 当**字符串**目标返回：对象形式 `{ path: '/workbench?app=…' }` 只取 path 段，
+    // query 会被静默丢掉 ⇒ 登录后落回工作台却不知道自己该开哪个应用。这里钉 query 原样落地。
+    fetchMe(200, { user: FDE_USER });
+    const router = await freshRouter();
+    await router.push({ path: '/login', query: { redirect: '/workbench?app=app_demo0000000000001' } });
+    expect(router.currentRoute.value.path).toBe('/workbench');
+    expect(router.currentRoute.value.query.app, '回跳目标的 query 必须原样保留').toBe('app_demo0000000000001');
+  });
+
   it('/session/:id 路由存在且复用工作台组件', { timeout: 20_000 }, async () => {
     fetchMe(200, { user: FDE_USER });
     const router = await freshRouter();

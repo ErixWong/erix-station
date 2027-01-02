@@ -5,11 +5,13 @@
 // 小号显示名 caption；**右 1/3** 选中应用的详情面板（owner 见「进入对话」，非 owner 只读）。
 // 归档不进架（判据在 `api/applications.ts` 归一化层，这里只呈现界面事实）。
 //
-// 本片边界（纯前端，后端切片 3 未落地）：
+// 本片边界（纯前端）：
 //   · 数据只走 `GET /api/applications`（fetch 桩可测，不发真请求）；
-//   · 「进入对话」= 带着应用 ID 跳工作台（`#/?app=<id>`）。工作台消费该参数（按 subject 开会话）
-//     是后端 subject 绑定落地后的后续切片，这里**不**抢跑 `POST /api/sessions`（cwd 语义会被 §8.5 退役）；
-//   · 顶栏目录下拉**保留**（撤除是后端 + 迁移落地后的事，工单红线）；`/` 落点不变。
+//   · 「进入对话」= 带着应用 ID 跳工作台（`#/workbench?app=<id>`，§8.5 起工作台在 `/workbench`）：
+//     工作台在 `initWorkspace` 里按该 ID 选中应用（找不到回退第一个）；建会话仍是工作台自己的事，
+//     书架不抢跑 `POST /api/sessions`；
+//   · 顶栏目录下拉**已撤**（§8.5 一次性切换），书架是唯一的入口，而「＋ 扫描磁盘建架」的入口就在本页
+//     空态与工具条上；`/` 现在也落到这里（书架是唯一应用入口）。
 // 加载/空态/错误态照 `MarketView` 的站内惯例（role=status / role=alert / syserr）。
 //
 // 切片 6（主管视角，§7）：新增「我的下级」页签。下级成员判据与后端 resolver **同源**：list DTO 的
@@ -198,7 +200,10 @@ const scanError = ref<string | null>(null);
 async function onScan(): Promise<void> {
   if (scanning.value) return; // 双击双发拦截（同站内 in-flight 闸口径）
   scanning.value = true;
+  // 评审 N-4：三个结果槽一起清——只清 `scanError` 会让上一次的摘要/逐条 errors 与这次的新错误同屏。
   scanError.value = null;
+  scanSummary.value = null;
+  scanErrors.value = [];
   try {
     const res = await api<{ created?: unknown; skipped?: unknown; errors?: unknown }>(
       '/api/applications/scan', { method: 'POST' },
@@ -230,8 +235,8 @@ function selectTab(tab: ShelfTab): void {
 }
 
 /**
- * 「进入对话」（§6：owner 的 writable 入口）。本片只把应用 ID 带进工作台 URL——
- * 真正的 subject 绑定建会话等后端切片 3 落地后由工作台消费（红线：不猜 cwd 语义、不建会话）。
+ * 「进入对话」（§6：owner 的 writable 入口）：把应用 ID 带进工作台 URL（`#/workbench?app=<id>`），
+ * 工作台用它选中该应用；**这里不建会话**（红线：不猜 cwd 语义，建会话是工作台的事）。
  */
 function onEnter(): void {
   if (selected.value === null) return;

@@ -315,14 +315,16 @@ export function createAppRouter(
     // `allow` = 受限态下改密屏本身（它 meta.public，交给下面的分支会被当成「已登录访 public ⇒ 回落地页」）。
     if (decision.action === 'allow') return true;
     if (to.meta.public) {
-      // 已登录访问 /login → 回工作台（带 redirect 时优先回跳原目标）。
+      // 已登录访问 /login → 回落地页（§8.5 起 `/` = 书架；带 redirect 时优先回跳原目标）。
       if (!auth.user) return true;
       const redirect = typeof to.query.redirect === 'string' ? to.query.redirect : '/';
-      return { path: redirect.startsWith('/') ? redirect : '/' };
+      // 评审 N-5：必须用**字符串**形式的目标。对象形式 `{ path }` 只取 path 段，回跳目标自带的 query
+      // 会被丢掉（`?redirect=/workbench?app=app_x` 落地就变成没有 app 的工作台）。
+      return redirect.startsWith('/') ? redirect : '/';
     }
     // 未登录访问受保护路由 → /login，并带 redirect 回跳（登录后恢复原目标，如深链会话）。
     if (!auth.user) return { path: '/login', query: { redirect: to.fullPath } };
-    // requiresRole 不满足 → 回工作台（旧版 /admin 403 的 SPA 等价）。两面隔离后无工位/非管理员会话已在④
+    // requiresRole 不满足 → 回 `/`（§8.5 起 = 书架；旧版 /admin 403 的 SPA 等价）。两面隔离后无工位/非管理员会话已在④
     // 被就地登出，能走到这条的要么是命中的 admin、要么是有工位的人访了别的 requiresRole 路由 ⇒ 不再需要 `!hasNoSeat` 兜环。
     if (to.meta.requiresRole) {
       // 当前只有 `admin` 一个 requiredRole；切片 1 起判据是 `is_admin === true`（不是角色名）。

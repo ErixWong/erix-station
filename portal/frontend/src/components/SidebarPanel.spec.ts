@@ -159,20 +159,23 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
     expect(list.textContent).toContain('s2');
   });
 
-  it('空态文案随列表段：「先创建应用」/「暂无会话」都在滚动段内', async () => {
-    // 无目录普通用户：「先创建应用」
+  it('空态文案随列表段：「去书架建应用」/「暂无会话」都在滚动段内', async () => {
+    // 无目录普通用户：引导 + 一条真的去书架的路（评审 N-3：§8.5 起创建入口只在书架，这里不能是死胡同）
     const w1 = await mountPanel({ noApplication: true });
     const { list: l1, head: h1 } = paneEls(w1);
-    expect(l1.textContent).toContain('先创建应用');
-    expect(h1.textContent).not.toContain('先创建应用');
+    expect(l1.textContent).toContain('先到应用书架');
+    expect(h1.textContent).not.toContain('先到应用书架');
+    const link = l1.querySelector('[data-test="sidebar-shelf-link"]')!;
+    expect(link.getAttribute('href'), '链接必须真的指向书架（hash 模式）').toBe('#/shelf');
 
     // issue #332：原本这里还钉「无目录的平台管理员 ⇒ 管理台提示 + 进入管理台链接」。
-    // 入口拦截后他到不了工作台 ⇒ 分支与文案一起删；这里改钉「有工位的人（含第 ② 类人 admin）只看到建目录引导」。
+    // 入口拦截后他到不了工作台 ⇒ 分支与文案一起删；这里改钉「有工位的人（含第 ② 类人 admin）只看到去书架的引导」。
     const w2 = await mountPanel({ noApplication: true, adminUser: true });
     const { list: l2 } = paneEls(w2);
-    expect(l2.textContent).toContain('先创建应用');
+    expect(l2.textContent).toContain('先到应用书架');
     expect(l2.textContent).not.toContain('请到管理台');
-    expect(Array.from(l2.querySelectorAll('a'))).toHaveLength(0);
+    // 评审 N-3：这里**不再**是「零链接」——唯一的链接就是去书架的那条。
+    expect(Array.from(l2.querySelectorAll('a')).map((a) => a.getAttribute('href'))).toEqual(['#/shelf']);
 
     // 有目录无会话：「暂无会话」
     const w3 = await mountPanel({
@@ -295,7 +298,7 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
     expect(meta.textContent).toBe(store.sessMeta(store.sessions[0]));
   });
 
-  it('空态文案 11px（「暂无会话」/「先创建应用」/平台管理员提示）', async () => {
+  it('空态文案 11px（「暂无会话」/「去书架建应用」/第 ② 类人同文案）', async () => {
     const w1 = await mountPanel({ applications: APPLICATION });
     const p = paneEls(w1).list.querySelector('p')!;
     expect(p.textContent).toBe('暂无会话');
@@ -303,13 +306,13 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
 
     const w2 = await mountPanel({ noApplication: true });
     const p2 = paneEls(w2).list.querySelector('p')!;
-    expect(p2.textContent).toBe('先创建应用');
+    expect(p2.textContent).toBe('还没有属于你的应用：先到应用书架扫描磁盘建架，再回来开对话。');
     expect(p2.classList).toContain('text-[11px]');
 
     // issue #332：第 ② 类人（admin 且有工位）的空态与普通 FDE 同一条文案，字号同 11px。
     const w3 = await mountPanel({ noApplication: true, adminUser: true });
     const p3 = paneEls(w3).list.querySelector('p')!;
-    expect(p3.textContent).toBe('先创建应用');
+    expect(p3.textContent).toBe('还没有属于你的应用：先到应用书架扫描磁盘建架，再回来开对话。');
     expect(p3.classList).toContain('text-[11px]');
   });
 
@@ -424,7 +427,9 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
     const wrapper = await mountPanel({ noApplication: true, adminUser: true });
     setLocale('en');
     await flushPromises();
-    expect(wrapper.text()).toContain('Create an application first');
+    // 评审 N-3：空态引导改指向书架（en 侧同口径），并带一条 `#/shelf` 的链接。
+    expect(wrapper.text()).toContain('Application Shelf');
+    expect(wrapper.get('[data-test="sidebar-shelf-link"]').attributes('href')).toBe('#/shelf');
     expect(wrapper.text()).not.toContain('Platform admin');
     expect(wrapper.text()).not.toContain('Go to admin console');
     expect(wrapper.find('[data-test="admin-console-link"]').exists()).toBe(false);

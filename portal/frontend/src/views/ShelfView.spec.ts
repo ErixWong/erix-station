@@ -609,6 +609,27 @@ describe('⑪ 扫描磁盘并创建书架（§8.5）', () => {
     expect(calls.filter((c) => c.url === APPLICATIONS_PATH && c.method === 'GET')).toHaveLength(1); // 失败不刷新
   });
 
+  it('评审 N-4：先成功后失败 ⇒ 上一次的摘要与逐条 errors 一起退场（不与新错误同屏）', async () => {
+    let n = 0;
+    const { wrapper } = await mountScan({
+      scanResponse: () => {
+        n += 1;
+        return n === 1 ? json(200, SCAN_BODY) : json(500, { error: { code: 'scan_failed', message: '扫描第二次炸了' } });
+      },
+    });
+    await wrapper.get('[data-test="shelf-scan-cta"]').trigger('click');
+    await flushPromises();
+    expect(exists(wrapper, 'shelf-scan-result')).toBe(true); // 前置：第一次的摘要在场
+    expect(wrapper.findAll('[data-test="shelf-scan-error-item"]')).toHaveLength(1);
+
+    await wrapper.get('[data-test="shelf-scan"]').trigger('click'); // 工具条小入口再扫一次
+    await flushPromises();
+    expect(exists(wrapper, 'shelf-scan-error'), '新的失败必须上屏').toBe(true);
+    expect(wrapper.get('[data-test="shelf-scan-error"]').text()).toContain('扫描第二次炸了');
+    expect(exists(wrapper, 'shelf-scan-result'), '上一次的摘要不得与新错误同屏').toBe(false);
+    expect(wrapper.findAll('[data-test="shelf-scan-error-item"]'), '上一次的逐条 errors 也要清').toHaveLength(0);
+  });
+
   it('非空书架 ⇒ 工具条小入口「扫描磁盘」也在场（不只藏在空态）', async () => {
     const { wrapper } = await mountScan({ initial: SCANNED_LIST });
     expect(exists(wrapper, 'shelf-empty-guide')).toBe(false);
