@@ -4237,7 +4237,7 @@ const GIT_LIGHT_FACT_FIELDS = Object.freeze(['partial', 'git_available', 'outer_
  *  理由见 `gitLightRejectUnknown`），下一轮新鲜上报即自愈。 */
 const GIT_LIGHT_REPO_FIELDS = Object.freeze([
   'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
-  'status_truncated', 'check_state', 'push_state', 'head_sha',
+  'status_truncated', 'check_state', 'push_state', 'has_remote', 'head_sha',
 ]);
 /**
  * 客户端**不许**自己报的字段（评审口径：出现即 400，且要在白名单之前点名——白名单只会说「未知键」，
@@ -4327,10 +4327,11 @@ function gitLightRepo(item, prefix) {
   }
   gitLightRejectUnknown(item, GIT_LIGHT_REPO_FIELDS, prefix);
   for (const key of GIT_LIGHT_REPO_FIELDS) {
-    // `head_sha` 例外（PR #1385 评审）：它是后补的格位，旧版 agentd/worker 报不了 ⇒ 缺键按 null 收
-    //（升级顺序上 portal 先于存量 FDE 容器换像，缺键 400 会把旧容器的整份 git-light 上报拒掉）；
+    // `head_sha` / `has_remote` 例外（PR #1385 评审 / fix-270102-32 B3）：两者都是后补的格位，旧版
+    // agentd/worker 报不了 ⇒ 缺键按未知收（`head_sha`→null、`has_remote`→null）；升级顺序上 portal
+    // 先于存量 FDE 容器换像，缺键 400 会把旧容器的整份 git-light 上报拒掉）；
     // 其余格位继续要求「全部出现」。
-    if (key === 'head_sha') continue;
+    if (key === 'head_sha' || key === 'has_remote') continue;
     if (item[key] === undefined) gitLightInvalid(`${prefix}.${key}`, `缺少 ${prefix}.${key}`, `missing ${prefix}.${key}`);
   }
   return {
@@ -4349,6 +4350,11 @@ function gitLightRepo(item, prefix) {
     status_truncated: gitLightBool(item, 'status_truncated', `${prefix}.status_truncated`),
     check_state: gitLightEnum(item, 'check_state', `${prefix}.check_state`, GIT_LIGHT_CHECK_STATES),
     push_state: gitLightEnum(item, 'push_state', `${prefix}.push_state`, GIT_LIGHT_PUSH_STATES),
+    // `has_remote`（fix-270102-32 B3，PR #1420 评审 N1）：**缺键或显式 null 按 null（未知）收**（与下面
+    // `head_sha` 同形：采集端可显式报「不知道」，不是谎话），与 false（「报了没有远端」）严格分开——
+    // 读侧 `applications.js#kindFromSnapshotRow` 只认 `=== true`，null/false 都走保守判据；键在场且非 null
+    // 时必须是布尔（谎话 400，与白名单「拒绝而不是丢弃」同口径）。
+    has_remote: item.has_remote === undefined || item.has_remote === null ? null : gitLightBool(item, 'has_remote', `${prefix}.has_remote`),
     // `head_sha`：**缺键（旧版 agentd/worker 还没采这一格）按 null 收** —— 升级顺序上 portal 会先于存量 FDE
     // 容器换像，若缺键 400 会让旧容器的整份 git-light 上报被拒（灯直接熄）。键**在场**时形状不对（大写/短串/
     // 非 hex/数字）就是说谎 ⇒ 400（与白名单「拒绝而不是丢弃」同口径）。

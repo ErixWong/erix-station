@@ -126,7 +126,7 @@ test('facts 键集与 #1274 白名单逐字相等（键一个不多一个不少�
   assert.deepEqual([...GIT_LIGHT_FACT_FIELDS], ['partial', 'git_available', 'outer_repo_covered', 'truncated_repos', 'repos']);
   assert.deepEqual([...GIT_LIGHT_REPO_FIELDS], [
     'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
-    'status_truncated', 'check_state', 'push_state', 'head_sha',
+    'status_truncated', 'check_state', 'push_state', 'has_remote', 'head_sha',
   ]);
   assert.deepEqual([...GIT_LIGHT_CHECK_STATES], ['ok', 'busy', 'unreadable', 'unchecked_partial', 'git_unavailable']);
   assert.deepEqual([...GIT_LIGHT_PUSH_STATES], ['synced', 'unpushed_or_diverged', 'unknown']);
@@ -143,6 +143,8 @@ test('facts 键集与 #1274 白名单逐字相等（键一个不多一个不少�
     assert.deepEqual(Object.keys(r).sort(), [...GIT_LIGHT_REPO_FIELDS].sort(), '每条仓库事实的键必须与白名单逐一相同');
     assert.ok(GIT_LIGHT_CHECK_STATES.includes(r.check_state));
     assert.ok(GIT_LIGHT_PUSH_STATES.includes(r.push_state));
+    // has_remote（fix-270102-32 B3 补格）：采集侧必须恒产出布尔（portal 侧白名单同尺）。
+    assert.ok(typeof r.has_remote === 'boolean', 'has_remote 只能是布尔');
     assert.ok(typeof r.branch === 'string' || r.branch === null);
     // head_sha（PR #1385 评审补格）：形状在采集侧就不产出非法值（portal 侧 400 的判据同尺）。
     assert.ok(r.head_sha === null || /^[0-9a-f]{40}$/.test(r.head_sha), 'head_sha 只能是 null 或 40 位小写 hex');
@@ -712,4 +714,41 @@ test('对照：close 非 0 但不是「exec 失败」⇒ 仍记 unchecked_partia
   const facts = await scan(projects, 'p1', { spawnImpl: fakeSpawn });
   assert.equal(repoOf(facts, '').check_state, 'unchecked_partial');
   assert.equal(facts.git_available, true, '普通失败不得冒充「没有 git」');
+});
+
+// ---------------------------------------------------------------------------
+// has_remote（fix-270102-32 B3）：「声明了远端」是独立事实，不受脏工作区/未 fetch 影响
+// （消费方：portal applications.js#kindFromSnapshotRow 的「有远端 ⇒ project」主判据）
+// ---------------------------------------------------------------------------
+
+test('has_remote：config 声明 [remote] ⇒ true，即便脏工作区 + 从未 fetch（push_state 照旧折叠 unknown）；无远端 ⇒ false', async () => {
+  const { projects } = tmpProjects();
+  // ① 有远端 + 脏 + 从未 fetch：旧版只能折叠成 unknown（拿不出远端证据）；现在 has_remote 如实报 true。
+  const dirty = makeRepo(projects, 'dirty-remote', { commits: 1, remote: path.join(projects, 'nowhere.git') });
+  fs.writeFileSync(path.join(dirty, 'junk.txt'), 'x'); // 未跟踪改动 ⇒ 脏
+  const fa = await scan(projects, 'dirty-remote');
+  const ra = repoOf(fa, '');
+  assert.equal(ra.has_remote, true, '声明了 [remote] ⇒ true（不受脏/未 fetch 影响）');
+  assert.equal(ra.push_state, 'unknown', '脏树照旧不判推送（本格只回答「有没有远端」）');
+  assert.equal(ra.untracked_count, 1, '前置条件：这确实是个脏仓库');
+  // ② 无远端（哪怕有提交、干净）⇒ false（不是缺键，是如实报「没有」）。
+  makeRepo(projects, 'no-remote', { commits: 1 });
+  const fb = await scan(projects, 'no-remote');
+  assert.equal(repoOf(fb, '').has_remote, false);
+  // ③ 已推送且干净：两个证据同时在场。
+  makeSyncedRepo(projects, 'synced1');
+  const fc = await scan(projects, 'synced1');
+  const rc = repoOf(fc, '');
+  assert.equal(rc.has_remote, true);
+  assert.equal(rc.push_state, 'synced');
+});
+
+test('has_remote：HEAD 读不动/0 提交/0 commit 仓库也如实报（纯文本读 config，不依赖 HEAD 形态）', async () => {
+  const { projects } = tmpProjects();
+  // 0 提交（刚 init，加了 remote 配置）⇒ has_remote 仍 true（no_commits 是另一格的事）。
+  makeRepo(projects, 'empty-remote', { commits: 0, remote: '/tmp/x.git' });
+  const f = await scan(projects, 'empty-remote');
+  const r = repoOf(f, '');
+  assert.equal(r.no_commits, true);
+  assert.equal(r.has_remote, true, '0 提交不抹掉「声明了远端」的事实');
 });

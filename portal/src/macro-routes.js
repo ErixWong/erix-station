@@ -28,6 +28,7 @@ import {
   listNotifications, markRead, unreadCount, normalizeNotificationsLimit,
 } from './notifications.js';
 import { fetchSession, validateSessionCwd } from './sessions.js';
+import { APPLICATION_ID_RE } from './applications.js';
 import { parsePageNumber, parsePageSize, paginationOf } from './pagination.js'; // #1213：页码式分页 helpers（§1.3）
 
 const DEFAULT_LIMIT = 50;
@@ -90,6 +91,39 @@ function requireUserScopeCwd(cwd) {
 }
 
 /**
+ * B2（fix-270102-32，§8.5：注册表是应用唯一入口）：用户级订阅的 cwd 必须**解析并授权到一个已注册
+ * 应用**——形状闸（validateSessionCwd）之外还要：目录段必须是 `app_…` 短 ID、`applications` 行存在、
+ * `owner_user_id === 订阅人`、未归档。否则订阅就是绕过注册表的第三条建会话路（旧态：只过形状校验，
+ * 手填 `~/projects/foo` 就能让调度器在未注册目录里长期起 run）。
+ * 错误口径照既有族：形状/未注册 ⇒ 400 `validation_failed`（不泄露存在性，非本人未注册与不存在同文）；
+ * 非本人 ⇒ 403 `subject_forbidden`（resolver 同族码）；归档 ⇒ 409 `subject_archived`（归档 = 从入口
+ * 消失，订一个进不去的目录没有意义；resolver 同族码）。
+ */
+async function assertUserScopeCwdApplication({ pool, userId, cwd }) {
+  const m = /^~\/projects\/(.+)$/.exec(cwd);
+  const appId = m?.[1] ?? '';
+  if (!APPLICATION_ID_RE.test(appId)) {
+    throw new MacroError('validation_failed', 'cwd 必须是已注册应用的目录（~/projects/<应用ID>）', {
+      details: { field: 'cwd' }, en: 'cwd must be a registered application directory (~/projects/<application id>)',
+    });
+  }
+  const res = await pool.query(`SELECT owner_user_id, status FROM applications WHERE id = $1`, [appId]);
+  const row = res.rows?.[0];
+  if (!row) {
+    throw new MacroError('validation_failed', 'cwd 指向的应用未注册', {
+      details: { field: 'cwd' }, en: 'the application the cwd points to is not registered',
+    });
+  }
+  if (row.owner_user_id !== userId) {
+    throw new MacroError('subject_forbidden', 'cwd 指向的应用不属于当前用户', { httpStatus: 403, details: { field: 'cwd' }, en: 'the application the cwd points to is not owned by this user' });
+  }
+  if (row.status === 'archived') {
+    throw new MacroError('subject_archived', 'cwd 指向的应用已归档，不能订阅', { httpStatus: 409, details: { field: 'cwd' }, en: 'the application the cwd points to is archived and cannot be subscribed' });
+  }
+  return appId;
+}
+
+/**
  * GET /api/macro-assignments：我的用户级订阅。
  * ⚠ 只返回 `scope='user'` 的（会话级订阅在会话页看，别混进来）：先取 user-scope 模板 id 集合再按
  *   `template_id` 过滤，`listAssignments` 不带 scope 维度（它只按 user/session 圈）。
@@ -113,6 +147,9 @@ export async function putUserAssignment({ pool, userId, body = {} }) {
     throw new MacroError('validation_failed', 'templateId 必填', { details: { field: 'templateId' }, en: 'templateId is required' });
   }
   const cwd = requireUserScopeCwd(body?.cwd);
+  // B2（fix-270102-32）：形状合格后必须解析并授权到已注册应用（存在 + 本人 + 未归档），
+  // 否则订阅就是绕过注册表的建会话路（调度器会拿它在未注册目录里长期起 run）。
+  await assertUserScopeCwdApplication({ pool, userId, cwd });
   const assignment = await assignTemplate(pool, { templateId, userId, sessionId: null, cwd, until: body?.until ?? null });
   return { assignment };
 }

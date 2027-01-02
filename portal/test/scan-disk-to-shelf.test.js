@@ -226,7 +226,12 @@ test('M1：失败隔离——改名失败不落行；单目录事务失败只毒
   assert.equal(out.created[0].display_name, 'good');
   const errByDir = Object.fromEntries(out.errors.map((e) => [e.dir, e]));
   assert.equal(errByDir.doomed.code, 'EXDEV', '改名失败：真实 errno 上招');
-  assert.equal(errByDir.badaudit.message, 'audit boom', '审计失败只毒掉自己这个目录');
+  // S1（fix-270102-32 验收）：响应 message 不再原样带底层异常原文（fs 错含宿主绝对路径，前端会原样显示）
+  // ——只留 errno 码；「审计失败只毒掉自己这个目录」的隔离语义改由 code/dir 承载，细节留在服务端日志。
+  assert.match(errByDir.doomed.message, /EXDEV/, 'errno 码仍在安全文案里');
+  assert.ok(!errByDir.doomed.message.includes(root), '响应文案不含宿主绝对路径');
+  assert.equal(errByDir.badaudit.code, 'scan_failed', '无机器码的错（audit boom）不泄露原文');
+  assert.equal(errByDir.badaudit.message, '扫描目录失败', '审计失败只毒掉自己这个目录（响应只给安全文案）');
   assert.equal(out.errors.length, 2);
   // doomed 保持原名（rename 先败 ⇒ 什么都没发生，也没有 INSERT）。
   assert.ok(fs.existsSync(path.join(projects, 'doomed')));
@@ -487,4 +492,117 @@ test('M2 HTTP：POST /api/sessions 缺 subject ⇒ 400 subject_type；带 cwd �
     assert.equal(withProjectId.status, 400);
     assert.equal(withProjectId.error.details?.field, 'cwd');
   } finally { await s.close(); }
+});
+
+// ── fix-270102-32 B1：扫描同事务按 §12 优先级回填会话主体（假 pool 钉 SQL 形状与顺序）──
+test('B1：重指 chat_sessions 后同事务发三支主体回填 UPDATE（macro 关联→subagent 继承→application 兜底），参数钉新 cwd', async () => {
+  const { root } = makeProjectsRoot({ dirs: ['legacy-shop'] });
+  const pool = makePool({
+    'SELECT id FROM applications': { rows: [], rowCount: 0 },
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({}),
+  });
+  const out = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  assert.equal(out.errors.length, 0, JSON.stringify(out.errors));
+  const newCwd = `~/projects/${out.created[0].id}`;
+  const sqls = pool.calls.map((q) => q.sql);
+  const idxRepoint = sqls.findIndex((x) => x.startsWith('UPDATE chat_sessions SET cwd'));
+  const idxMacro = sqls.findIndex((x) => /SET subject_type = 'macro'/.test(x));
+  const idxInherit = sqls.findIndex((x) => /SET subject_type = p\.subject_type/.test(x));
+  const idxApp = sqls.findIndex((x) => /SET subject_type = 'application'/.test(x));
+  assert.ok(idxRepoint >= 0, 'cwd 重指必须在');
+  // PR #1420 评审 B2：macro 回填必须落在 `macro_assignments` 重指**之后**——用户级订阅 join 支
+  // `a.cwd = s2.cwd` 里 s2.cwd 已是新值，a.cwd 晚重指则谓词永假 ⇒ 旧宏会话掉进 (3) 兜底。
+  // 假 pool 按真实顺序收语句 ⇒ 索引顺序即语句下发顺序；再钉两处回填占位值同源（正确时点谓词成立）。
+  const idxAssign = sqls.findIndex((x) => x.startsWith('UPDATE macro_assignments SET cwd'));
+  assert.ok(idxAssign >= 0, 'macro_assignments 重指必须在');
+  assert.ok(idxRepoint < idxMacro && idxMacro < idxInherit && idxInherit < idxApp && idxAssign < idxMacro,
+    `顺序必须 重指(sessions)→重指(assigns)→macro→subagent继承→application兜底：${idxRepoint}/${idxAssign}/${idxMacro}/${idxInherit}/${idxApp}`);
+  assert.equal(pool.calls[idxAssign].params[1], pool.calls[idxMacro].params[1],
+    'join 谓词 a.cwd = s2.cwd 在回填时点碰到的值 = macro_assignments 重指目标值（newCwd）');
+  for (const i of [idxMacro, idxInherit, idxApp]) {
+    assert.deepEqual(pool.calls[i].params, [OWNER, newCwd], '回填只圈本人 + 新 cwd');
+    assert.match(pool.calls[i].sql, /subject_type IS NULL/, '只回填无主体的旧行（幂等，不动已绑会话）');
+  }
+  // §12 (1) macro：origin 前缀 + macro_run 关联（订阅账 join），subject_id 取最近一条。
+  assert.match(pool.calls[idxMacro].sql, /origin LIKE 'macro:%'/);
+  // PR #1420 评审 S1：§12「macro/review sessions」的字面覆盖——审查会话 origin=`review:<macroRunId>`。
+  assert.match(pool.calls[idxMacro].sql, /\(s2\.origin LIKE 'macro:%' OR s2\.origin LIKE 'review:%'\)/,
+    "origin 判据必须同时覆盖 macro:% 与 review:%（§12 字面，评审 S1）");
+  // PR #1420 评审 B2 守卫：无子会话的 run 会给 resolver 空 cwd ⇒ subject_source_invalid 500。
+  assert.match(pool.calls[idxMacro].sql, /r\.child_session_id IS NOT NULL/,
+    'macro 回填只允许可解析出 cwd 的 run（带 child_session_id）');
+  assert.match(pool.calls[idxMacro].sql, /JOIN macro_runs r ON r\.assignment_id = a\.id/);
+  assert.match(pool.calls[idxMacro].sql, /ORDER BY s2\.id, r\.started_at DESC/);
+  // §12 subagent 继承：只碰 kind='subagent' 且有父且父已绑。
+  assert.match(pool.calls[idxInherit].sql, /kind = 'subagent'/);
+  assert.match(pool.calls[idxInherit].sql, /p\.subject_type IS NOT NULL/);
+  // §12 (3) 兜底：application + 本次新 appId + writable（合法值域照 subject-resolver）。
+  assert.match(pool.calls[idxApp].sql, /SET subject_type = 'application', subject_id = \$2, mode = 'writable'/);
+});
+
+// ── fix-270102-32 B3：kind 主判据 = git-light `has_remote`（脏工作区不再降级）──
+const factsDirtyWithRemote = JSON.stringify({
+  partial: false, git_available: true, outer_repo_covered: true, truncated_repos: [],
+  // 脏工作区：push_state 折叠 unknown，但 has_remote 是独立事实（git-light B3 补格）。
+  repos: [{ rel: '', branch: 'main', no_commits: false, has_content: true, nested_count: 0, tracked_count: 2,
+    untracked_count: 1, status_truncated: false, check_state: 'ok', push_state: 'unknown', has_remote: true, head_sha: 'b'.repeat(40) }],
+});
+const factsHasRemoteFalseSynced = JSON.stringify({
+  partial: false, git_available: true, outer_repo_covered: true, truncated_repos: [],
+  repos: [{ rel: '', branch: 'main', push_state: 'synced', has_remote: false, head_sha: 'c'.repeat(40) }],
+});
+const factsNoHasRemoteKey = (pushState) => JSON.stringify({
+  partial: false, git_available: true, outer_repo_covered: true, truncated_repos: [],
+  repos: [{ rel: '', branch: 'main', push_state: pushState, head_sha: 'd'.repeat(40) }], // 旧快照：没有 has_remote 键
+});
+
+async function scanOneSnapshot(factsJson) {
+  const { root } = makeProjectsRoot({ dirs: ['legacy-shop'] });
+  const pool = makePool({
+    'SELECT id FROM applications': { rows: [], rowCount: 0 },
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({ '~/projects/legacy-shop': factsJson }),
+  });
+  const out = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  assert.equal(out.errors.length, 0, JSON.stringify(out.errors));
+  assert.equal(out.created.length, 1);
+  return out.created[0];
+}
+
+test('B3：has_remote:true + 脏工作区（push_state unknown）⇒ project（有远端 ⇒ project，脏树不再降级）', async () => {
+  const c = await scanOneSnapshot(factsDirtyWithRemote);
+  assert.equal(c.kind, 'project');
+  assert.equal(c.kind_reason, 'snapshot_remote_git');
+});
+
+test('B3：has_remote:false ⇒ playground（即便 push_state=synced 的矛盾组合也不升级）', async () => {
+  const c = await scanOneSnapshot(factsHasRemoteFalseSynced);
+  assert.equal(c.kind, 'playground');
+  assert.equal(c.kind_reason, 'snapshot_no_remote');
+});
+
+test('B3：has_remote 缺键（旧快照）⇒ 退回保守判据（synced⇒project，unknown⇒playground）', async () => {
+  const synced = await scanOneSnapshot(factsNoHasRemoteKey('synced'));
+  assert.equal(synced.kind, 'project', '缺键 + synced ⇒ 旧保守判据仍承诺 project');
+  const unknown = await scanOneSnapshot(factsNoHasRemoteKey('unknown'));
+  assert.equal(unknown.kind, 'playground', '缺键 + unknown ⇒ 保守 playground（旧行为逐字不变）');
+});
+
+// ── PR #1420 评审 N2：pg SQLSTATE（5 位大写 alnum）进安全文案，不再落通用句 ──
+test('N2：pg SQLSTATE（23505 这类 5 位数字码）作为短机器码进 errors[].message（不含路径），通用句只留给无码错', async () => {
+  const { root } = makeProjectsRoot({ dirs: ['pgboom'] });
+  const pool = makePool({
+    'SELECT id FROM applications': { rows: [], rowCount: 0 },
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({}),
+    'UPDATE git_light_snapshots SET cwd': () => {
+      const e = new Error('duplicate key value violates unique constraint "git_light_snapshots_pkey"');
+      e.code = '23505'; // pg SQLSTATE：旧正则只收 ^[A-Z] 开头 ⇒ 这类码被抹成通用句（评审 N2）
+      throw e;
+    },
+  });
+  const out = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  assert.equal(out.created.length, 0);
+  assert.equal(out.errors.length, 1, JSON.stringify(out.errors));
+  assert.equal(out.errors[0].code, '23505', 'code 字段照旧原样下发');
+  assert.equal(out.errors[0].message, '扫描目录失败（23505）', 'SQLSTATE 进短码文案');
+  assert.ok(!out.errors[0].message.includes(root), '响应文案仍不含宿主绝对路径');
 });

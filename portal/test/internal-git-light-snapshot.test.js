@@ -408,7 +408,7 @@ test('规范化返回：只含白名单键、键序固定；branch=null 合法�
   assert.deepEqual(Object.keys(f), ['partial', 'git_available', 'outer_repo_covered', 'truncated_repos', 'repos']);
   assert.deepEqual(Object.keys(f.repos[0]), [
     'rel', 'branch', 'no_commits', 'has_content', 'nested_count', 'tracked_count', 'untracked_count',
-    'status_truncated', 'check_state', 'push_state', 'head_sha',
+    'status_truncated', 'check_state', 'push_state', 'has_remote', 'head_sha',
   ]);
   assert.equal(f.repos[0].branch, null);
   assert.equal(f.repos[0].rel, '', "rel='' = 外层仓库本身（合法且是主用例）");
@@ -577,4 +577,20 @@ test('路由面：已吊销的容器 token 被拒（复用 authenticateContainer
     await new Promise((res) => server.close(res));
     fs.rmSync(staticDir, { recursive: true, force: true });
   }
+});
+
+test('has_remote（fix-270102-32 B3）：缺键按未知收（null，旧采集端兼容）；在场必须布尔（true/false 如实，其它 400 点名）', () => {
+  assert.equal(validateGitLightFacts(facts({ repos: [repo()] })).repos[0].has_remote, null,
+    '缺键 ⇒ null（≠false：「没报」与「报了没有」是两个事实）');
+  assert.equal(validateGitLightFacts(facts({ repos: [repo({ has_remote: true })] })).repos[0].has_remote, true);
+  assert.equal(validateGitLightFacts(facts({ repos: [repo({ has_remote: false })] })).repos[0].has_remote, false);
+  // PR #1420 评审 N1：显式 null 也按 null（未知）收——与 head_sha 同形，采集端报「不知道」不是谎话；
+  // 在场且非 null 仍必须布尔（400 点名不变）。
+  assert.equal(validateGitLightFacts(facts({ repos: [repo({ has_remote: null })] })).repos[0].has_remote, null,
+    '显式 null ⇒ null（不是 400，也不是 false）');
+  assert.throws(() => validateGitLightFacts(facts({ repos: [repo({ has_remote: 'yes' })] })), (err) => {
+    assert.equal(err.status, 400);
+    assert.equal(err.details.field, 'facts.repos[0].has_remote');
+    return true;
+  });
 });

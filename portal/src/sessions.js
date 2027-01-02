@@ -1430,6 +1430,37 @@ export async function postMessage(pool, {
       }
     }
 
+    // fix-270102-32 B1（§8.6 入队点复验，照上面只读 projects_ro 复验闸同族口径）：绑定了应用主体的
+    // **可写**会话必须在本事务内现查应用现状——扫描回填（或 createSession）后的旧账同样受归档/吊销
+    // 约束（copilot 验收复现：扫描前建的会话在归档对应应用后仍能入队新 run）。判据照 subject-resolver
+    // 的 application 同族：行不存在 ⇒ 404 `subject_not_found`，归档 ⇒ 409 `subject_archived`，
+    // 会话人不拥有该应用 ⇒ 403 `subject_forbidden`（fail-closed，SessionError ⇒ 本事务 ROLLBACK，
+    // 不留消息/run/队列行的半截账）。主管只读会话（cwd 在 projects_ro）由上面的 ro 闸整段负责，
+    // 不在此重复（roParts 命中即跳过）。审计同 ro 闸的 `auditRevalidateRejection`（best-effort）。
+    // PR #1420 评审 B1（死代码修复）：旧写法判 `s.subject_id`，但 `fetchSession` 的 SELECT 投影里
+    // **没有** `subject_id`/`mode`（热路径 SQL 逐字不变，见 `sessions.js#fetchSession`）——`s.subject_id`
+    // 恒 undefined ⇒ 整段闸（含审计与 404/409/403 三分支）永不执行，「归档后旧会话仍能入队」原缺陷依旧。
+    // 修法照上面 ro 闸的做法：外层仍用**在投影里**的 `subject_type` 圈定，`subject_id` 在本事务内现查。
+    if (s.subject_type === 'application' && !roParts) {
+      const subj = await client.query(`SELECT subject_type, subject_id, mode FROM chat_sessions WHERE id = $1`, [s.id]);
+      const subjectId = subj.rows?.[0]?.subject_id;
+      // 无主体的旧会话（现查 subject_id 为 NULL：迁移前态/宏 null-cwd 态）维持现状不触发（与修前语义一致）。
+      if (subjectId) {
+        const appRes = await client.query(
+          `SELECT owner_user_id, status FROM applications WHERE id = $1`, [subjectId],
+        );
+        const app = appRes.rows?.[0];
+        let appGate = null;
+        if (!app) appGate = { code: 'subject_not_found', httpStatus: 404, message: `会话主体的应用不存在，拒绝新 run：${subjectId}`, en: 'the application subject of this session no longer exists: new runs are rejected' };
+        else if (app.status === 'archived') appGate = { code: 'subject_archived', httpStatus: 409, message: `会话主体的应用已归档，拒绝新 run：${subjectId}`, en: 'the application subject is archived: new runs are rejected' };
+        else if (app.owner_user_id !== userId) appGate = { code: 'subject_forbidden', httpStatus: 403, message: '无权对该主体起 run', en: 'no run access for this subject' };
+        if (appGate) {
+          await auditRevalidateRejection({ pool, actorId: userId, point: 'enqueue', applicationId: subjectId, reportUserId: app?.owner_user_id ?? null, code: appGate.code, log });
+          throw new SessionError(appGate.code, appGate.message, { httpStatus: appGate.httpStatus, details: { subject_type: 'application', subject_id: subjectId, status: app?.status ?? null }, en: appGate.en });
+        }
+      }
+    }
+
     // seq 原子分配（§9.3）+ user 消息
     const seqRes = await client.query(
       `UPDATE chat_sessions SET last_seq = last_seq + 1, updated_at = now() WHERE id = $1 RETURNING last_seq`,
