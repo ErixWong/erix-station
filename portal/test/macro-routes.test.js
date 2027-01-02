@@ -24,6 +24,7 @@ import {
   userAssignments, putUserAssignment, deleteUserAssignment,
 } from '../src/macro-routes.js';
 import { MacroError, createTemplate, assignTemplate, claimMacroRun, finishMacroRun, deleteTemplate, updateTemplate } from '../src/macros.js';
+import { newId } from '../src/id.js';
 import { SessionError } from '../src/sessions.js';
 
 const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
@@ -45,7 +46,14 @@ async function seedScene(pool, tag) {
   await pool.query(
     `INSERT INTO chat_sessions (id, user_id, project_id, title) VALUES ($1, $2, $3, 's')`,
     [sessionId, userId, projectId]);
-  return { userId, projectId, sessionId };
+  // fix-270102-32 B2：user-scope 订阅的 cwd 必须是**已注册应用**目录 ⇒ 场景自带一个本人应用行。
+  const appId = newId('app');
+  await pool.query(
+    `INSERT INTO applications (id, display_name, owner_user_id, kind, status, created_at, updated_at)
+     VALUES ($1, $2, $3, 'playground', 'active', now(), now())`,
+    [appId, `app-${tag}`, userId],
+  );
+  return { userId, projectId, sessionId, appId, appCwd: `~/projects/${appId}` };
 }
 
 // ── 纯逻辑（响应形状的白名单闸，无 PG 也要跑）────────────────────────────────
@@ -341,18 +349,18 @@ async function seedUserScopeTemplate(pool, tag) {
 
 test('#623 PUT 建 user-scope 订阅 ⇒ 库里一行、session_id 为 NULL、cwd 有值', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
-    const { userId } = await seedScene(pool, 'ua1');
+    const { userId, appCwd } = await seedScene(pool, 'ua1');
     const tpl = await seedUserScopeTemplate(pool, 'ua1');
-    const { assignment } = await putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: '~/projects/acme' } });
+    const { assignment } = await putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: appCwd } });
     assert.equal(assignment.session_id, null, 'user-scope 订阅 session_id 必须 NULL');
-    assert.equal(assignment.cwd, '~/projects/acme', 'cwd 落库');
+    assert.equal(assignment.cwd, appCwd, 'cwd 落库');
     assert.equal(assignment.user_id, userId);
     assert.ok(assignment.effective_enabled, '新建即生效');
     // 直查库：恰一行，且 session_id IS NULL、cwd 非空
     const rows = await pool.query('SELECT id, session_id, cwd FROM macro_assignments WHERE user_id = $1', [userId]);
     assert.equal(rows.rowCount, 1, '库里恰一行');
     assert.equal(rows.rows[0].session_id, null);
-    assert.equal(rows.rows[0].cwd, '~/projects/acme');
+    assert.equal(rows.rows[0].cwd, appCwd);
     // 响应形状复用 toAssignmentSnapshot：不含 worktree_path 之类运维字段
     assert.ok(!('worktree_path' in assignment), '用户面订阅不下发 worktree_path');
   });
@@ -360,10 +368,10 @@ test('#623 PUT 建 user-scope 订阅 ⇒ 库里一行、session_id 为 NULL、cw
 
 test('#623 同 templateId 再 PUT ⇒ 幂等（UNIQUE NULLS NOT DISTINCT，不新增行）', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
-    const { userId } = await seedScene(pool, 'ua2');
+    const { userId, appCwd } = await seedScene(pool, 'ua2');
     const tpl = await seedUserScopeTemplate(pool, 'ua2');
-    const first = await putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: '~/projects/acme' } });
-    const second = await putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: '~/projects/acme' } });
+    const first = await putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: appCwd } });
+    const second = await putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: appCwd } });
     assert.equal(first.assignment.id, second.assignment.id, '命中幂等键 ⇒ 同一行');
     const cnt = await pool.query('SELECT COUNT(*)::int AS n FROM macro_assignments WHERE user_id = $1', [userId]);
     assert.equal(cnt.rows[0].n, 1, '重复 PUT 不新增行');
@@ -372,7 +380,7 @@ test('#623 同 templateId 再 PUT ⇒ 幂等（UNIQUE NULLS NOT DISTINCT，不�
 
 test('#623 cwd 不是 ~/projects/<name> 形式 ⇒ 400（拒绝 .. / 绝对路径 / 多级目录 / 缺失）', { skip: SKIP }, async () => {
   await withFreshDb(async (pool) => {
-    const { userId } = await seedScene(pool, 'ua3');
+    const { userId, appCwd, appId } = await seedScene(pool, 'ua3');
     const tpl = await seedUserScopeTemplate(pool, 'ua3');
     for (const bad of ['../etc', '/home/x/y', '~/projects/a/b', '~/other/x', '~/projects', '']) {
       await assert.rejects(
@@ -381,9 +389,25 @@ test('#623 cwd 不是 ~/projects/<name> 形式 ⇒ 400（拒绝 .. / 绝对路�
         `非法 cwd 应 400: ${JSON.stringify(bad)}`,
       );
     }
-    // 合法值应通过
-    const ok = await putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: '~/projects/acme' } });
-    assert.equal(ok.assignment.cwd, '~/projects/acme');
+    // B2（fix-270102-32）：形状合格但**未注册**（`acme` 不是 app_ 短 ID）同样 400；本人未注册与不存在同文案。
+    for (const notReg of ['~/projects/acme', '~/projects/app_zzzzzzzzzzzzzzzz']) {
+      await assert.rejects(
+        () => putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: notReg } }),
+        (e) => e.httpStatus === 400 && e.code === 'validation_failed' && e.details?.field === 'cwd',
+        `未注册应用目录应 400 validation_failed: ${notReg}`,
+      );
+    }
+    // 合法值（本人已注册应用）应通过
+    const ok = await putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: appCwd } });
+    assert.equal(ok.assignment.cwd, appCwd);
+    // B2：别人的已注册应用 ⇒ 403（订到别人目录是越权）
+    const other = await seedScene(pool, 'ua3b');
+    await assert.rejects(
+      () => putUserAssignment({ pool, userId, body: { templateId: tpl.id, cwd: other.appCwd } }),
+      (e) => e.httpStatus === 403 && e.code === 'subject_forbidden',
+      '订别人目录应 403',
+    );
+    assert.ok(appId);
   });
 });
 
@@ -392,12 +416,12 @@ test('#623 GET 只返回当前用户、且只含 scope=user 的订阅', { skip: 
     const u1 = await seedScene(pool, 'ua4a');
     const u2 = await seedScene(pool, 'ua4b');
     const tpl = await seedUserScopeTemplate(pool, 'ua4');
-    await putUserAssignment({ pool, userId: u1.userId, body: { templateId: tpl.id, cwd: '~/projects/p1' } });
-    await putUserAssignment({ pool, userId: u2.userId, body: { templateId: tpl.id, cwd: '~/projects/p2' } });
+    await putUserAssignment({ pool, userId: u1.userId, body: { templateId: tpl.id, cwd: u1.appCwd } });
+    await putUserAssignment({ pool, userId: u2.userId, body: { templateId: tpl.id, cwd: u2.appCwd } });
     const g1 = await userAssignments({ pool, userId: u1.userId });
     assert.equal(g1.items.length, 1, 'u1 只看自己一条');
     assert.equal(g1.items[0].user_id, u1.userId);
-    assert.equal(g1.items[0].cwd, '~/projects/p1');
+    assert.equal(g1.items[0].cwd, u1.appCwd);
     // user 订阅不会混进会话级模板的订阅：造一个 session-scope 模板的会话订阅，不应出现在 userAssignments
     const sTpl = await createTemplate(pool, { kind: 'run-review', name: 'rev', scope: 'session', params: {} });
     await assignTemplate(pool, { templateId: sTpl.id, userId: u1.userId, sessionId: u1.sessionId });
@@ -411,7 +435,7 @@ test('#623 DELETE 取消自己的订阅成功；取消别人的 ⇒ 404（不泄
     const u1 = await seedScene(pool, 'ua5a');
     const u2 = await seedScene(pool, 'ua5b');
     const tpl = await seedUserScopeTemplate(pool, 'ua5');
-    const own = await putUserAssignment({ pool, userId: u1.userId, body: { templateId: tpl.id, cwd: '~/projects/p1' } });
+    const own = await putUserAssignment({ pool, userId: u1.userId, body: { templateId: tpl.id, cwd: u1.appCwd } });
     // 别人先删 ⇒ 404
     await assert.rejects(
       () => deleteUserAssignment({ pool, userId: u2.userId, assignmentId: own.assignment.id }),
@@ -425,4 +449,62 @@ test('#623 DELETE 取消自己的订阅成功；取消别人的 ⇒ 404（不泄
     const g = await userAssignments({ pool, userId: u1.userId });
     assert.equal(g.items.filter((a) => a.effective_enabled).length, 0, '取消后无生效订阅');
   });
+});
+
+// ── fix-270102-32 B2（假 pool，无 PG 也跑）：user-scope 订阅的 cwd 必须解析并授权到已注册应用 ──
+
+/** 只认 applications 查询的假 pool；`app=null` ⇒ 未注册。calls 记全量 SQL（验闸序用）。 */
+function b2Pool({ app } = {}) {
+  const calls = [];
+  return {
+    calls,
+    async query(sql, params = []) {
+      calls.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params });
+      if (/FROM applications/.test(sql)) return { rows: app ? [app] : [] };
+      return { rows: [] };
+    },
+  };
+}
+const B2_APP_ID = 'app_23456789abcdefgh';
+const B2_USER = 'b2b2b2b2-1111-4111-8111-111111111111';
+const B2_OTHER = 'cccccccc-1111-4111-8111-111111111111';
+
+test('B2：cwd 非 app_ 短 ID 形态 ⇒ 400 validation_failed（field 点名 cwd，且不查注册表）', async () => {
+  const pool = b2Pool();
+  await assert.rejects(
+    () => putUserAssignment({ pool, userId: B2_USER, body: { templateId: 't1', cwd: '~/projects/legacy-shop' } }),
+    (e) => e instanceof MacroError && e.httpStatus === 400 && e.code === 'validation_failed' && e.details.field === 'cwd',
+  );
+  assert.ok(!pool.calls.some((q) => /FROM applications/.test(q.sql)), '形状闸先于注册表查询');
+});
+
+test('B2：cwd 是 app_ 但未注册 ⇒ 400；非本人 ⇒ 403 subject_forbidden；归档 ⇒ 409 subject_archived', async () => {
+  await assert.rejects(
+    () => putUserAssignment({ pool: b2Pool(), userId: B2_USER, body: { templateId: 't1', cwd: `~/projects/${B2_APP_ID}` } }),
+    (e) => e.httpStatus === 400 && e.code === 'validation_failed' && e.details.field === 'cwd',
+    '未注册 ⇒ 400',
+  );
+  await assert.rejects(
+    () => putUserAssignment({ pool: b2Pool({ app: { owner_user_id: B2_OTHER, status: 'active' } }), userId: B2_USER, body: { templateId: 't1', cwd: `~/projects/${B2_APP_ID}` } }),
+    (e) => e.httpStatus === 403 && e.code === 'subject_forbidden',
+    '订别人目录 ⇒ 403',
+  );
+  await assert.rejects(
+    () => putUserAssignment({ pool: b2Pool({ app: { owner_user_id: B2_USER, status: 'archived' } }), userId: B2_USER, body: { templateId: 't1', cwd: `~/projects/${B2_APP_ID}` } }),
+    (e) => e.httpStatus === 409 && e.code === 'subject_archived',
+    '订归档应用 ⇒ 409',
+  );
+});
+
+test('B2：本人 + active 应用 ⇒ 授权放行（applications SELECT 先于任何 macro_* 查询）', async () => {
+  const pool = b2Pool({ app: { owner_user_id: B2_USER, status: 'active' } });
+  // 后续 `assignTemplate` 在假 pool 里查不到模板 ⇒ 404 not_found（不是本片判据）；
+  // 本片要的是「授权闸确实放行且先于订阅写」。
+  await assert.rejects(
+    () => putUserAssignment({ pool, userId: B2_USER, body: { templateId: 't1', cwd: `~/projects/${B2_APP_ID}` } }),
+    (e) => e.httpStatus === 404,
+  );
+  assert.match(pool.calls[0].sql, /FROM applications/, '首查必是注册表授权');
+  assert.deepEqual(pool.calls[0].params, [B2_APP_ID], '解析出的应用短 ID 逐字进查询');
+  assert.ok(pool.calls.some((q) => /macro_templates|macro_assignments/.test(q.sql)), '闸过才走订阅路');
 });

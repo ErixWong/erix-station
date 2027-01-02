@@ -682,7 +682,7 @@ async function scanApplicationsFromDiskOnce({
     } catch (err) {
       // 失败隔离：记进 errors 继续下一个目录（改名已成功而事务失败的残留是 §2.1 的「有目录无行」，可再扫收编）。
       // S1（fix-270102-32 验收）：底层异常原文可能含宿主绝对路径（fs 系统调用错：`EACCES: permission
-      // denied, rename '/srv/erix/users/…'`），而前端 ShelfView 把 `errors[].message` 原样显示 ⇒ 响应里
+      // denied, rename '<userSpaceRoot>/<fde>/projects/…'`），而前端 ShelfView 把 `errors[].message` 原样显示 ⇒ 响应里
       // 只给不含路径的安全文案（errno 码或通用句），细节进服务端日志（下面 log.warn）。
       const detail = String(err?.message ?? err);
       errors.push({ dir: name, code: err?.code ?? 'scan_failed', message: safeScanErrorMessage(err) });

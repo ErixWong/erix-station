@@ -135,6 +135,8 @@ class MacroPrecheckPool {
     }
     // 审查腿：宏账 → 属主
     if (/FROM macro_runs r JOIN macro_assignments a/i.test(sql)) return { rows: [{ user_id: USER_ID }] };
+    // fix-270102-32 B2：宏会话 cwd 必须绑已注册应用（本人 + active）
+    if (/FROM applications/i.test(sql)) return { rows: [{ owner_user_id: USER_ID, status: 'active' }] };
     // 宏会话复用（getOrCreateMacroSession 的查找命中 ⇒ 不新建）
     if (/FROM chat_sessions/i.test(sql)) return { rows: [{ id: SESSION_ID }] };
     // finishMacroRun 的收口 UPDATE（`SET status = $2 … reason = $N … RETURNING *`）

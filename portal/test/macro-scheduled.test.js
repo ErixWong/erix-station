@@ -17,7 +17,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
-import { claimMacroRun } from '../src/macros.js';
+import { claimMacroRun, MacroError } from '../src/macros.js';
 import { claimRun } from '../src/internal.js';
 import { validateRunCwd } from '../src/sessions.js';
 import {
@@ -42,14 +42,19 @@ const ids = (tag) => ({
 // —— issue #919-B：宏会话是第三条写 cwd 的路径（#890 只修了 postMessage 与 createReviewSession）——
 // 假 pool（写法照 macro-dispatcher.test.js 的 #890 createReviewSession 那格），无需 DB：
 // 只驱动 SELECT 复用查 + （必要时）fde_name 查 + INSERT，断言三者的 cwd 参数。
-function fakeMacroPool({ fdeName = 'erix' } = {}) {
+// fix-270102-32 B2：宏会话 cwd 必须绑已注册应用 ⇒ 假 pool 要能报 applications 行。
+// `appOwner=null` ⇒ 无行（未注册）；给 userId ⇒ 本人应用。
+const MACRO_APP_OWNER = '99999999-1111-4111-8111-111111111111';
+function fakeMacroPool({ fdeName = 'erix', appOwner = MACRO_APP_OWNER } = {}) {
   const queries = [];
   return {
     queries,
     async query(sql, params = []) {
       queries.push({ sql: String(sql), params });
       if (/fde_name FROM users/.test(sql)) return { rows: fdeName ? [{ fde_name: fdeName }] : [] };
-      if (/SELECT id FROM chat_sessions/.test(sql)) return { rows: [] }; // 未命中 ⇒ 建
+      if (/FROM applications/.test(sql)) return { rows: appOwner ? [{ owner_user_id: appOwner, status: 'active' }] : [] };
+      if (/SELECT id.*FROM chat_sessions/.test(sql)) return { rows: [] }; // 未命中 ⇒ 建
+      if (/UPDATE chat_sessions SET subject_type/.test(sql)) return { rows: [] }; // B2 复用补绑
       if (/INSERT INTO chat_sessions/.test(sql)) return { rows: [{ id: 's-macro' }] };
       return { rows: [] };
     },
@@ -59,7 +64,7 @@ function fakeMacroPool({ fdeName = 'erix' } = {}) {
 test('#919-B 宏会话 getOrCreateMacroSession：绝对 projects/<name> ⇒ SELECT 比对与 INSERT 都用归一的 ~/projects/<name>', async () => {
   const pool = fakeMacroPool();
   const out = await getOrCreateMacroSession(pool, {
-    userId: crypto.randomUUID(), templateName: 'daily-report',
+    userId: MACRO_APP_OWNER, templateName: 'daily-report',
     cwd: '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq', config: { userSpaceRoot: '/srv/erix/users' },
   });
   assert.equal(out.created, true);
@@ -68,7 +73,7 @@ test('#919-B 宏会话 getOrCreateMacroSession：绝对 projects/<name> ⇒ SELE
   assert.equal(ins.params[2], '~/projects/app_2abcdefg3hjkmnpq', 'INSERT 的 cwd 参数必须是归一的 tilde');
   assert.notEqual(ins.params[2], '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq', '宿主绝对路径绝不能原样落库');
   // SELECT 比对参数与 INSERT 参数必须一致（同一个归一值），否则会查不中已有会话、重复建。
-  const sel = pool.queries.find((q) => /SELECT id FROM chat_sessions/.test(q.sql));
+  const sel = pool.queries.find((q) => /SELECT id.*FROM chat_sessions/.test(q.sql));
   assert.ok(sel, '必须先按 (user,origin,cwd) 查复用');
   assert.equal(sel.params[2], ins.params[2], 'SELECT 比对参数必须等于 INSERT 的归一值');
   assert.equal(sel.params[2], '~/projects/app_2abcdefg3hjkmnpq');
@@ -77,7 +82,7 @@ test('#919-B 宏会话 getOrCreateMacroSession：绝对 projects/<name> ⇒ SELE
 test('#919-B 宏会话：~/projects/<name> 原样透传（不折叠、不报错）', async () => {
   const pool = fakeMacroPool();
   await getOrCreateMacroSession(pool, {
-    userId: crypto.randomUUID(), templateName: 'daily-report',
+    userId: MACRO_APP_OWNER, templateName: 'daily-report',
     cwd: '~/projects/app_2abcdefg3hjkmnpq', config: { userSpaceRoot: '/srv/erix/users' },
   });
   const ins = pool.queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
@@ -497,7 +502,9 @@ test('#919① executeScheduledIntent：绝对 cwd ⇒ 会话行与传给 postMes
     async query(sql, params = []) {
       queries.push({ sql: String(sql), params });
       if (/fde_name FROM users/.test(sql)) return { rows: [{ fde_name: 'erix' }] };
-      if (/SELECT id FROM chat_sessions/.test(sql)) return { rows: [] }; // 未命中 ⇒ 建
+      if (/FROM applications/.test(sql)) return { rows: [{ owner_user_id: MACRO_APP_OWNER, status: 'active' }] };
+      if (/SELECT id.*FROM chat_sessions/.test(sql)) return { rows: [] }; // 未命中 ⇒ 建
+      if (/UPDATE chat_sessions SET subject_type/.test(sql)) return { rows: [] };
       if (/INSERT INTO chat_sessions/.test(sql)) return { rows: [{ id: 'sess-919' }] };
       if (/UPDATE macro_runs/.test(sql)) return { rows: [{ id: 'm-919', assignment_id: 'a', status: 'done', verdict: 'unclassified', started_at: new Date() }] };
       return { rows: [] };
@@ -512,7 +519,7 @@ test('#919① executeScheduledIntent：绝对 cwd ⇒ 会话行与传给 postMes
     return { run: { id: 'child-run-919' } };
   };
   const intent = {
-    macroRunId: 'm-919', userId: crypto.randomUUID(), templateName: 'daily-report', bucket: '2026-11-16',
+    macroRunId: 'm-919', userId: MACRO_APP_OWNER, templateName: 'daily-report', bucket: '2026-11-16',
     cwd: '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq',
     params: { cwd: '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq', task: '整理今日变更', maxRounds: 16 },
   };
@@ -545,4 +552,70 @@ test('#919① executeScheduledIntent：绝对 cwd ⇒ 会话行与传给 postMes
   assert.ok(seen.args, '必须调用 postMessageImpl');
   assert.equal(seen.args.cwd, '~/projects/app_2abcdefg3hjkmnpq', '传给 postMessage 的 cwd 必须是归一 tilde（不是原始绝对）');
   assert.equal(seen.args.config?.userSpaceRoot, '/srv/erix/users', '必须把 config 透给 postMessage');
+});
+
+// —— fix-270102-32 B2：宏会话必须绑已注册应用主体（假 pool，无 PG 也跑）——
+const B2_OTHER_OWNER = '88888888-1111-4111-8111-111111111111';
+const B2_APP_CWD = '~/projects/app_2abcdefg3hjkmnpq';
+
+test('B2 getOrCreateMacroSession：cwd 非 app_ 短 ID ⇒ 拒（validation_failed，不建会话）', async () => {
+  const pool = fakeMacroPool();
+  // 非 app_ 名先被 `validateRunCwd` 挡（SessionError），MacroError 支是正则兜底（两支都必须拒且不建会话）。
+  await assert.rejects(
+    () => getOrCreateMacroSession(pool, { userId: MACRO_APP_OWNER, templateName: 'daily', cwd: '~/projects/legacy-shop', config: { userSpaceRoot: '/srv/erix/users' } }),
+    (e) => e.code === 'validation_failed',
+  );
+  assert.ok(!pool.queries.some((q) => /INSERT INTO chat_sessions/.test(q.sql)), '拒绝必须不建会话');
+});
+
+test('B2：cwd 是 app_ 但未注册 ⇒ validation_failed；指向他人应用 ⇒ subject_forbidden 403', async () => {
+  await assert.rejects(
+    () => getOrCreateMacroSession(fakeMacroPool({ appOwner: null }), { userId: MACRO_APP_OWNER, templateName: 'daily', cwd: B2_APP_CWD }),
+    (e) => e instanceof MacroError && e.code === 'validation_failed',
+  );
+  await assert.rejects(
+    () => getOrCreateMacroSession(fakeMacroPool({ appOwner: B2_OTHER_OWNER }), { userId: MACRO_APP_OWNER, templateName: 'daily', cwd: B2_APP_CWD }),
+    (e) => e instanceof MacroError && e.code === 'subject_forbidden' && e.httpStatus === 403,
+  );
+});
+
+test('B2：新建宏会话同写 subject_type=application / subject_id=appId / mode=writable', async () => {
+  const pool = fakeMacroPool();
+  await getOrCreateMacroSession(pool, { userId: MACRO_APP_OWNER, templateName: 'daily', cwd: B2_APP_CWD });
+  const ins = pool.queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
+  assert.match(ins.sql, /subject_type, subject_id, mode/, 'INSERT 必须带主体三列');
+  assert.equal(ins.params[4], 'application');
+  assert.equal(ins.params[5], 'app_2abcdefg3hjkmnpq');
+  assert.equal(ins.params[6], 'writable');
+});
+
+test('B2：cwd=null ⇒ INSERT 主体三列保持 NULL（历史「未指定目录」语义不动）', async () => {
+  const pool = fakeMacroPool({ fdeName: null });
+  await getOrCreateMacroSession(pool, { userId: MACRO_APP_OWNER, templateName: 'daily', cwd: null });
+  const ins = pool.queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
+  assert.deepEqual(ins.params.slice(4, 7), [null, null, null]);
+});
+
+test('B2：复用命中的无主体旧宏会话 ⇒ 就地补绑 UPDATE（已绑的不重复补）', async () => {
+  for (const [subjectType, expectUpdate] of [[null, true], ['application', false]]) {
+    const queries = [];
+    const pool = {
+      async query(sql, params = []) {
+        queries.push({ sql: String(sql), params });
+        if (/FROM applications/.test(sql)) return { rows: [{ owner_user_id: MACRO_APP_OWNER, status: 'active' }] };
+        if (/SELECT id.*FROM chat_sessions/.test(sql)) return { rows: [{ id: 's-old', subject_type: subjectType }] };
+        if (/UPDATE chat_sessions SET subject_type/.test(sql)) return { rows: [] };
+        return { rows: [] };
+      },
+    };
+    const out = await getOrCreateMacroSession(pool, { userId: MACRO_APP_OWNER, templateName: 'daily', cwd: B2_APP_CWD });
+    assert.equal(out.created, false, '复用命中');
+    const upd = queries.find((q) => /UPDATE chat_sessions SET subject_type/.test(q.sql));
+    if (expectUpdate) {
+      assert.ok(upd, '无主体旧会话必须就地补绑');
+      assert.deepEqual(upd.params, ['s-old', 'app_2abcdefg3hjkmnpq']);
+    } else {
+      assert.ok(!upd, '已绑主体的会话不得反复 UPDATE');
+    }
+  }
 });
