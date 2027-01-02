@@ -70,6 +70,7 @@ const PAIR_WHITELIST = [
   'docs/design/application-shelf.md',
   'docs/design/checklist-gate.md',
   'docs/design/agent-api.md',
+  'docs/design/visual-standards.md',
   'docs/design/llm-gateway/llm-gateway-selection.md',
   'docs/design/skill-snapshot.md',
   'docs/design/toolcall-args-truncation.md',
