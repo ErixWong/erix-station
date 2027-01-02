@@ -32,6 +32,9 @@ import {
   settlePrecheckRunOutcome, PRECHECK_REVIEW_RUN_KIND,
 } from '../src/application-releases.js';
 import { getPlatformCredentialPath } from '../src/git-credential.js';
+// 评审暂存（切片 7 最后一环）：预检通过腿入队前会发布只读副本（宿主 fs），终态回写会删副本；
+// 本文件只钉假库流程，磁盘形状归 reviewer-staging.test.js——用零副作用桩固定发布/移除，与真盘解耦。
+import { makeStagingNoopFs } from './fake-staging-fs.js';
 
 const OWNER = 'u-owner';
 const ADMIN = 'u-admin';
@@ -345,6 +348,7 @@ function svc(over = {}) {
     now: () => new Date(Date.parse('2026-01-01T00:00:00Z') + (calls.pin.length * 1000)),
     readSnapshot: (over.extra?.readSnapshot) ?? (async () => ('facts' in over ? over.facts : cleanFacts())),
     log: { log() {}, warn() {} },
+    userSpaceRoot: '/fake-userspace', fs: makeStagingNoopFs(),
   });
   return { service, store, calls, pool };
 }
@@ -362,6 +366,7 @@ async function toPendingApproval(svcObj, { actorId = OWNER, passed = true, note 
   await settlePrecheckRunOutcome(svcObj.pool, {
     runId: out.precheck.review_run_id, passed, note, reviewerUserId: svcObj.store.reviewerSeat?.reviewer_user_id ?? null,
     log: { log() {}, warn() {} },
+    userSpaceRoot: '/fake-userspace', fs: makeStagingNoopFs(),
   });
   const reread = await svcObj.service.getRelease({ releaseId: out.release.id, actorId });
   return { ...out, release: reread.release };

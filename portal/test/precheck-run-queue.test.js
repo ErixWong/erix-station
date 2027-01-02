@@ -24,6 +24,9 @@ import { claimRun, isReviewerWorkstation } from '../src/internal.js';
 import { parseProjectsRoRunCwd } from '../../runner/lib/file-tools.js';
 import { projectsRoRunCwdParts, PROJECTS_RO_DEST } from '../src/projects-ro.js';
 import { SESSION_BOUND_MODEL_COLUMN } from '../src/llm.js';
+// 评审暂存（切片 7 最后一环）：预检通过腿现在会在入队前发布只读副本（宿主 fs）；本文件的假库流程
+// 测试不钉磁盘形状（那是 reviewer-staging.test.js 的活），用零副作用桩把发布固定成成功，与真盘/环境解耦。
+import { makeStagingNoopFs } from './fake-staging-fs.js';
 
 const OWNER = 'u-owner';
 const ADMIN = 'u-admin';
@@ -255,6 +258,7 @@ function makeService(store, { head = HEAD } = {}) {
     now: () => new Date('2026-01-01T00:00:00Z'),
     readSnapshot: async () => ({ snapshot_available: true, partial: false, repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced' }] }),
     log: { log() {}, warn() {} },
+    userSpaceRoot: '/fake-userspace', fs: makeStagingNoopFs(),
   });
   return { service, pool, store };
 }
