@@ -14,7 +14,8 @@
 //   ⑦ 错误态：500 信封的服务端 message 原样上屏（role=alert）
 //   ⑧ 细节钉：加载恰好一次 GET；不认识的值不猜（未知 kind / 未知 status 都不进架，缺键才按 active）；
 //      initializing 在详情标注且**不出**「进入对话」（评审 ④）；icon 三选一（预设键走 SVG / emoji 走字形 / 认不出回退 kind，评审 ①）
-//   ⑨ 双语成对：`shelf.*` 叶子键两边一致，zh 真中文、en 真英文
+//   ⑨ 主管页签（切片 6）：下级栏渲染（成员判据 = owner_supervisor_id，评审 B1）+ 只读提问会话 + 服务端 message 透传
+//   ⑩ 双语成对：`shelf.*` 叶子键两边一致，zh 真中文、en 真英文
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
@@ -46,9 +47,6 @@ function stubFetch(listResponse: Response): Recorded[] {
   }));
   return calls;
 }
-
-/** 最近一次 POST /api/sessions 的请求体（⑨ 只读入口断言用；由 mountSub 里的桩写入）。 */
-const lastSessionBody: { value: unknown } = { value: undefined };
 
 // ── 夹具 ─────────────────────────────────────────────────────────────────────
 const ME = 'u-mine';
@@ -287,6 +285,13 @@ describe('③ owner 的 writable 入口', () => {
 });
 
 describe('④ 非 owner 只读', () => {
+  it('评审 S5：本人页签选中非 owner 公开件 ⇒ 既无 shelf-enter 也无 shelf-enter-readonly（公开件不给只读会话入口）', async () => {
+    const { wrapper } = await mountShelf(json(200, { applications: ALL_APPS }));
+    await select(wrapper, OTHER_PROJECT.id);
+    expect(exists(wrapper, 'shelf-enter')).toBe(false);
+    expect(exists(wrapper, 'shelf-enter-readonly')).toBe(false);
+  });
+
   it("别人的应用：'进入对话' 整段不渲染（不是禁用），只读说明在屏", async () => {
     const { wrapper } = await mountShelf(json(200, { applications: ALL_APPS }));
     await select(wrapper, OTHER_PROJECT.id);
@@ -357,25 +362,27 @@ describe('⑧ 请求与不认识的值', () => {
 });
 
 describe('⑨ 主管页签（切片 6，§7：下级视图 + 只读提问会话）', () => {
-  /** 下级的 playground：非本人可见的 playground 只能经 supervisor 分支下发（公开面无 playground）。 */
+  /** 最近一次 POST /api/sessions 的请求体（只读入口断言用；由 stubSessions 桩写入；评审 S5：闭包不外泄）。 */
+  const lastSessionBody: { value: unknown } = { value: undefined };
+  /** 下级的 playground：DTO 带 owner_supervisor_id = 我（评审 B1：与 resolver 同源判据，不再由 kind 反推）。 */
   const SUB_PLAYGROUND = {
     id: 'app_sub00000000000a1', display_name: 'Sub Playground', kind: 'playground', status: 'active',
-    owner_user_id: 'u-sub', owner_login: 'carol',
+    owner_user_id: 'u-sub', owner_login: 'carol', owner_supervisor_id: ME,
   };
-  /** 同一 lower 的 project：owner 已被上面的 playground 证实为下级 ⇒ 进同一栏。 */
+  /** 同一 lower 的 project：DTO 明说 owner 是我的直属下级 ⇒ 进同一栏。 */
   const SUB_PROJECT = {
     id: 'app_sub00000000000a2', display_name: 'Sub Project', kind: 'project', status: 'active',
-    owner_user_id: 'u-sub', owner_login: 'carol',
+    owner_user_id: 'u-sub', owner_login: 'carol', owner_supervisor_id: ME,
   };
   /** 下级的归档件：后端已滤，前端再兑一层（归一化层剔 archived），页签里不许出现。 */
   const SUB_ARCHIVED = {
     id: 'app_sub00000000000a3', display_name: 'Sub Archived', kind: 'idea', status: 'archived',
     owner_user_id: 'u-sub',
   };
-  /** 无 playground 的非本人 project：在现有 DTO 下与公开件不可区分 ⇒ 不进下级栏（不猜关系）。 */
-  const AMBIGUOUS_PROJECT = {
-    id: 'app_amb00000000000a4', display_name: 'Ambiguous Project', kind: 'project', status: 'active',
-    owner_user_id: 'u-ambig', owner_login: 'dave',
+  /** 下级的「晋升后」project：playground 已被原地批成 project（列表里再无 playground）⇒ 旧判据下它消失，新判据（owner_supervisor_id）下仍在栏。 */
+  const PROMOTED_PROJECT = {
+    id: 'app_amb00000000000a4', display_name: 'Promoted Project', kind: 'project', status: 'active',
+    owner_user_id: 'u-ambig', owner_login: 'dave', owner_supervisor_id: ME,
   };
 
   function stubSessions(listResponse: Response, sessionResponse: Response): Recorded[] {
@@ -410,8 +417,8 @@ describe('⑨ 主管页签（切片 6，§7：下级视图 + 只读提问会话�
     return { wrapper, calls, router };
   }
 
-  it('有下级 ⇒ 每个下级一栏（ownerName 上屏），栏内按 kind 分组；archived 不渲染；无 playground 的非本人件不猜关系', async () => {
-    const { wrapper } = await mountSub([MINE_PLAYGROUND, SUB_PLAYGROUND, SUB_PROJECT, SUB_ARCHIVED, AMBIGUOUS_PROJECT]);
+  it('有下级 ⇒ 每个下级一栏（ownerName 上屏），栏内按 kind 分组；archived 不渲染；公开件（无 owner_supervisor_id）不猜关系', async () => {
+    const { wrapper } = await mountSub([MINE_PLAYGROUND, SUB_PLAYGROUND, SUB_PROJECT, SUB_ARCHIVED, PROMOTED_PROJECT, OTHER_PROJECT]);
     const col = wrapper.get('[data-test="shelf-sub-owner-u-sub"]');
     expect(col.text()).toContain('下级：carol');
     expect(col.find(`[data-test="shelf-card-${SUB_PLAYGROUND.id}"]`).exists()).toBe(true);
@@ -421,16 +428,27 @@ describe('⑨ 主管页签（切片 6，§7：下级视图 + 只读提问会话�
     // archived 不渲染（后端已滤 + 归一化层再兑）；栏内也没有本人的应用。
     expect(wrapper.html()).not.toContain('Sub Archived');
     expect(wrapper.find('[data-test="shelf-sub-owner-u-mine"]').exists()).toBe(false);
-    // 无 playground 的下级与公开件在现有 DTO 下不可区分 ⇒ 不猜（不编一个下级关系），记入交付报告。
-    expect(wrapper.html()).not.toContain('shelf-sub-owner-u-ambig');
+    // 评审 B1：晋升后的下级（DTO 明说 owner_supervisor_id = 我，列表里已无 playground）仍是下级 ⇒ 渲染
+    // （旧断言「不渲染」钉的是缺陷本身）。评审 S5：公开件（无 owner_supervisor_id）不是下级，不猜关系。
+    const promoted = wrapper.get('[data-test="shelf-sub-owner-u-ambig"]');
+    expect(promoted.text()).toContain('下级：dave');
+    expect(promoted.find(`[data-test="shelf-card-${PROMOTED_PROJECT.id}"]`).exists()).toBe(true);
+    expect(wrapper.find('[data-test="shelf-sub-owner-u-other"]').exists()).toBe(false);
     // 空态不出（有下级栏）。
+    expect(exists(wrapper, 'shelf-sub-empty')).toBe(false);
+  });
+
+  it('评审 B1 回归：下级应用已晋升为 idea/project（完全不再有 playground）仍出现在下级页签', async () => {
+    const { wrapper } = await mountSub([MINE_PLAYGROUND, PROMOTED_PROJECT]);
+    expect(exists(wrapper, 'shelf-sub-owner-u-ambig')).toBe(true);
+    expect(exists(wrapper, `shelf-card-${PROMOTED_PROJECT.id}`)).toBe(true);
     expect(exists(wrapper, 'shelf-sub-empty')).toBe(false);
   });
 
   it('无下级 ⇒ 空态文案（不是空白页）', async () => {
     const { wrapper } = await mountSub([MINE_PLAYGROUND, MINE_IDEA]);
     expect(wrapper.get('[data-test="shelf-sub-empty"]').text())
-      .toBe('没有可见的下级应用：只有直属主管能看到下级的应用（含试验场）。');
+      .toBe('当前没有直属下级的应用。');
   });
 
   it('只读入口：下级应用详情出「只读提问会话」；点击 = POST /api/sessions 带 subject_type/subject_id/mode=readonly，成功后跳会话视图；本人应用无此入口', async () => {
@@ -469,7 +487,7 @@ describe('⑨ 主管页签（切片 6，§7：下级视图 + 只读提问会话�
   });
 });
 
-describe('⑨ shelf.* 双语成对', () => {
+describe('⑩ shelf.* 双语成对', () => {
   it('叶子键集合两边一致，zh 真中文、en 真英文', () => {
     const leaves = (value: unknown, prefix = ''): string[] =>
       value !== null && typeof value === 'object'

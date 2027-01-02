@@ -933,9 +933,12 @@ export const en = {
     readonlyHint: 'Read-only details: you are not the owner of this application.',
     approvalsEntry: 'Approval workbench',
     // Slice 6 (§7 supervisor tabs): visibility is decided server-side (the list SQL's supervisor branch); this face only renders.
-    tabOwn: 'My applications',
+    // Review S2: this tab renders everything visible to me (own + site-wide public); 'My applications' lied.
+    tabOwn: 'My shelf',
     tabSub: 'My direct reports',
-    subEmpty: 'No direct-report applications are visible: only a direct supervisor can see their reports applications (playgrounds included).',
+    // Review B2: the old copy implied 'you are not a supervisor', but a supervisor without reports
+    // sees the same line ⇒ it lied. State the fact instead.
+    subEmpty: 'No applications from your direct reports right now.',
     subOwner: 'Report: {name}',
     readonlySession: 'Ask in a read-only session',
   },

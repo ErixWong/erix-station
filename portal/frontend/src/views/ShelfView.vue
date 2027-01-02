@@ -12,14 +12,14 @@
 //   · 顶栏目录下拉**保留**（撤除是后端 + 迁移落地后的事，工单红线）；`/` 落点不变。
 // 加载/空态/错误态照 `MarketView` 的站内惯例（role=status / role=alert / syserr）。
 //
-// 切片 6（主管视角，§7）：新增「我的下级」页签。前端可见性判据的**可推导事实**：公开面只含
-// idea|project（§4.1），所以「别人的 playground 出现在我的列表里」当且仅当「我是其 owner 的
-// 直属主管」（list SQL 的 supervisor 分支）——于是「下级的 user id 集」= 我可见的非本人 playground
-// 的 owner 集，这些 owner 的全部可见应用（playground/idea/project）归入其名下的栏。只读提问会话
+// 切片 6（主管视角，§7）：新增「我的下级」页签。下级成员判据与后端 resolver **同源**：list DTO 的
+// `owner_supervisor_id`（= `users.supervisor_id`，等值、不递归）——`ownerId !== me && ownerSupervisorId === me`
+// 的应用，其 owner 就是我的直属下级，其名下全部可见应用归入其名下栏（PR #1407 评审 B1：旧判据
+// 「非本人 playground ⇒ 其 owner 是下级」会被正常晋升摧毁——批准 `playground_to_idea` 原地翻 kind，
+// 下级批完第一条晋升后就再无 playground，页签永久变空）。只读提问会话
 // 照 resolver 契约发 `POST /api/sessions {subject_type:'application', subject_id, mode:'readonly'}`
-//（docs/api/portal.md §4.27.2）：前端不伪造 mode、不绕解析器，授权真值（supervisor_id 等值 +
-// owner 停用腿）在服务端，非主管照 403 上屏。已知缺口：没有 playground 的下级（只有 idea/project）
-// 在现有 DTO 下与公开应用不可区分（服务端未下发可见性通道字段），这类下级不进页签——记入交付报告。
+// 授权真值（supervisor_id 等值 +
+// owner 停用腿）在服务端，非主管照 403 上屏。
 import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
@@ -94,19 +94,35 @@ const selectedIsOwner = computed(
   () => selected.value !== null && isApplicationOwner(selected.value, auth.user?.id),
 );
 
+// ── 只读提问会话的共享态（声明须在 `onSelect` 之前：后者要 bump/清空它们，PR #1377 评审 ⑥ 同口径）──
+const readonlyBusy = ref(false);
+const readonlyError = ref<string | null>(null);
+/** 请求代次：↻ 迟到回包不许导航/挂错；`onSelect`、`selectTab` 也会 bump（评审 S1：换选中即作废在途请求）。 */
+let readonlySeq = 0;
+
 function onSelect(id: string): void {
   selectedId.value = id;
+  // 评审 S1：换选中就作废在途只读请求（seq++ ⇒ 迟到回包既不导航也不挂错），并清掉错误与 busy——
+  // 否则上一个应用迟到的 403 会挂到新选应用的详情面板上（面板不分 app 地读 `readonlyError`）。
+  readonlySeq += 1;
+  readonlyError.value = null;
+  readonlyBusy.value = false;
 }
 
 // ── 主管页签（切片 6，§7）────────────────────────────────────────────────────────
 type ShelfTab = 'own' | 'sub';
 const activeTab = ref<ShelfTab>('own');
-/** 下级 owner 集：见文件头——非本人的 playground 只能经 supervisor 分支可见（判据可推导）。 */
+/**
+ * 下级 owner 集：与后端 resolver **同源**判据 —— `owner_supervisor_id` 等值（`users.supervisor_id`，
+ * 不递归）。评审 B1：旧判据「非本人 playground ⇒ 其 owner 是下级」被 `playground_to_idea` 的
+ * 原地翻 kind 摧毁（下级批完第一条晋升后页签永久变空）；评审 S6：未登录 ⇒ 空集早退。
+ */
 const subordinateOwnerIds = computed(() => {
   const me = auth.user?.id;
   const ids = new Set<string>();
+  if (me === undefined || me === '') return ids;
   for (const app of apps.value) {
-    if (app.kind === 'playground' && app.ownerId !== '' && !isApplicationOwner(app, me)) ids.add(app.ownerId);
+    if (app.ownerId !== '' && app.ownerId !== me && app.ownerSupervisorId === me) ids.add(app.ownerId);
   }
   return ids;
 });
@@ -141,16 +157,12 @@ const selectedIsSubordinate = computed(
     && subordinateOwnerIds.value.has(selected.value.ownerId),
 );
 
-const readonlyBusy = ref(false);
-const readonlyError = ref<string | null>(null);
-
 /**
  * 「只读提问会话」：按 §4.27.2 的 subject 路径建会话（不带 cwd：resolver 派生
  * `/run/erix/projects_ro/<report>/<app>`），成功后跳会话视图。失败把服务端 message 上屏
  *（403 `subject_forbidden`/`mode_not_allowed`、409 `subject_archived`、409 `directory_missing` 等，
  * 原样透传不在前端翻译）；请求代次守卫同 `load()`：迟到的回包不许导航新账。
  */
-let readonlySeq = 0;
 async function onEnterReadonly(): Promise<void> {
   const app = selected.value;
   if (app === null || readonlyBusy.value) return;
@@ -177,6 +189,10 @@ async function onEnterReadonly(): Promise<void> {
 function selectTab(tab: ShelfTab): void {
   activeTab.value = tab;
   selectedId.value = null; // 两页签的选中集不重叠（本人 vs 下级），切页签就收详情，不悬浮过期选中
+  // 评审 S1：与 `onSelect` 同一口径——切页签也作废在途只读请求，并清错误与 busy。
+  readonlySeq += 1;
+  readonlyError.value = null;
+  readonlyBusy.value = false;
 }
 
 /**

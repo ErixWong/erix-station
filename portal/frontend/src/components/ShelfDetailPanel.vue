@@ -7,7 +7,9 @@
 //     改出一行中性说明（`shelf-enter-unavailable`）+ 上方那段初始化状态文案；
 //   · **非 owner** ⇒ 只读详情，**没有任何 writable 入口**（按钮整段不出，不是禁用——
 //     disabled 按钮仍是一张「点不动的入口」，对只读者是假选项）；给一行中性只读说明。
-//   · supervisor 的 readonly 入口是切片 6（`projects_ro`）的事，本片不预埋。
+//   · supervisor 档（切片 6 已落地，§7）：`isSupervisor`（主管页签选中的下级应用）且应用已就绪 ⇒
+//     出「只读提问会话」入口（在 `projects_ro` 上建只读会话，授权真值在服务端 resolver，非主管照 403
+//     上屏）；未就绪/非主管仍是上面那条中性只读说明，两种缺席原因不叠加。
 // 缺键纪律与列表同一套：「不知道」显示 `—`，不写「没有」（#390-A）。
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';

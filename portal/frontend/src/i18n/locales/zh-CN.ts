@@ -937,9 +937,11 @@ export const zhCN = {
     readonlyHint: '只读详情：你不是这个应用的属主。',
     approvalsEntry: '审批工作台',
     // 切片 6（§7 主管页签）：可见性判据在服务端（list SQL 的 supervisor 分支），这里只呈现。
-    tabOwn: '我的应用',
+    // 评审 S2：这一页签渲染的是「我可见的全部」（本人件 + 全站公开件），叫「我的应用」名不符实。
+    tabOwn: '我的书架',
     tabSub: '我的下级',
-    subEmpty: '没有可见的下级应用：只有直属主管能看到下级的应用（含试验场）。',
+    // 评审 B2：旧文案暗示「你不是主管」，但主管没有下级时同样看到它 ⇒ 说假话。改成如实陈述。
+    subEmpty: '当前没有直属下级的应用。',
     subOwner: '下级：{name}',
     readonlySession: '只读提问会话',
   },
