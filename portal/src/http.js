@@ -4768,8 +4768,9 @@ async function handleCreateSession(req, res, ctx) {
   const created = await sessions.createSession(ctx.pool, {
     userId: session.user.id,
     projectId: body?.cwd ?? body?.project_id, // 两键归一进形参只为让模块层统一拒（退役判据单点在 createSession）
-    // #1244 切片 3（application-shelf §5.3）：带 subject_type ⇒ 一律走主体解析器（未注册/未授权当场拒）；
-    //   不带 ⇒ 既有 cwd 路径逐字不变（一次性切换与旧端点退役归迁移切片 §8.5，不在本单）。
+    // #1244 切片 3（application-shelf §5.3）：带 subject_type ⇒ 一律走主体解析器（未注册/未授权当场拒）。
+    //   §8.5（#270102-29，就是本切片）之后**没有**「不带 ⇒ 走既有 cwd 路径」这一档：`subject_type` 必填，
+    //   旧 cwd 路径含服务端 mkdir 一并退役（判据单点在 sessions.createSession，上面那条归一注即它的入口）。
     subjectType: body?.subject_type,
     subjectId: body?.subject_id,
     mode: body?.mode,
@@ -7779,7 +7780,8 @@ async function handleScanApplications(req, res, ctx) {
   return sendJson(res, 200, data);
 }
 
-/** GET /api/dashboard（#1244 切片 9，§4.3）：摘要计数 + 分组卡片 + 过滤/排序/分页 + 最近批准发布；无排名。 */async function handleDashboard(req, res, ctx, url) {
+/** GET /api/dashboard（#1244 切片 9，§4.3）：摘要计数 + 分组卡片 + 过滤/排序/分页 + 最近批准发布；无排名。 */
+async function handleDashboard(req, res, ctx, url) {
   await requireSession(req, ctx); // 登录即可读（公开面数据）；受限会话不放行（与货架同口径）
   const data = await dashboard.getDashboard({
     pool: ctx.pool,

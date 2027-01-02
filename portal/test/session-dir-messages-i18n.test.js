@@ -120,19 +120,31 @@ async function hit(base, { method, p, cookie, ct = 'application/json', body }) {
  * 后三条验的是 `notFoundDirError` 的 hint→中文词映射（path/directory/file 每一个都要腿）。
  */
 const CASES = [
+  // #270102-29 M2 后 `POST /api/sessions` 只认主体三键：`project_id` 的形态校验腿已从**建会话**
+  // 挪到仍调用 `validateSessionCwd` 的文件树面（`dirs.js#resolveJailedRoot` 把 SessionError 连同 `en`
+  // 一起换成 DirError 抛出，文案逐字不变），文案钉子因此跟着搬家，不是删掉。
   {
-    name: '会话·建会话：cwd 形态非法（validateSessionCwd）',
+    name: '会话·cwd 形态非法（validateSessionCwd，§8.5 后经文件树面触达）',
     cookieOf: (s) => s.fdeCookie,
-    req: (cookie) => ({ method: 'POST', p: '/api/sessions', cookie, body: { project_id: 'bad' } }),
+    req: (cookie) => ({ method: 'GET', p: '/api/files/tree?cwd=bad&path=.', cookie, ct: null }),
     zh: 'project_id（cwd）必须是 ~/projects/<name> 一级目录形式',
     en: 'project_id (cwd) must be a single-level directory of the form ~/projects/<name>',
   },
   {
     name: '会话·建会话：title 超过 200 字符（同文案另有 PATCH 一处，已一并补）',
     cookieOf: (s) => s.fdeCookie,
-    req: (cookie) => ({ method: 'POST', p: '/api/sessions', cookie, body: { cwd: '~/projects/demo', title: 'x'.repeat(201) } }),
+    req: (cookie) => ({ method: 'POST', p: '/api/sessions', cookie, body: { subject_type: 'application', subject_id: 'app_2abcdefg3hjkmnpq', title: 'x'.repeat(201) } }),
     zh: 'title 必须为 ≤200 字符的字符串',
     en: 'title must be a string of at most 200 characters',
+  },
+  // 本单新增的抛出点也要两腿：建会话的退役入参（S3 的 `cwd:''` 空串形态——键在即拒）。
+  {
+    name: '会话·建会话：退役入参 cwd 空串（§8.5 键在即拒，details.retired）',
+    cookieOf: (s) => s.fdeCookie,
+    req: (cookie) => ({ method: 'POST', p: '/api/sessions', cookie, body: { cwd: '', subject_type: 'application', subject_id: 'app_2abcdefg3hjkmnpq' } }),
+    zh: '建会话入参 cwd/project_id 已退役（§8.5）：只认 subject_type/subject_id/mode，目录归应用注册表（POST /api/applications 建行建目录、/api/applications/scan 收编存量）',
+    en: 'the cwd/project_id session-creation fields are retired (§8.5): only subject_type/subject_id/mode are accepted; directories come from the application registry (POST /api/applications creates, /api/applications/scan adopts)',
+    withDetails: true,
   },
   {
     name: '会话·发消息：content 必填（唯一文案，负向自证取它）',
@@ -148,10 +160,12 @@ const CASES = [
     zh: 'attachments 必须为数组',
     en: 'attachments must be an array',
   },
+  // `GET /api/dirs` 已 410 退役（§8.5），这条 DirError 文案改由**同文案的另一处抛出点**
+  // `dirs.js#resolveJailedRoot`（文件树面）触达——三个抛出点的同一句照旧逐字钉住。
   {
-    name: '目录·列目录：userSpaceRoot/fde_name 缺失（同文案另有两处，已一并补）',
+    name: '目录·文件树：userSpaceRoot/fde_name 缺失（同文案另有两处，已一并补）',
     cookieOf: (s) => s.nofdeCookie,
-    req: (cookie) => ({ method: 'GET', p: '/api/dirs', cookie, ct: null }),
+    req: (cookie) => ({ method: 'GET', p: '/api/files/tree?cwd=~/projects/demo&path=.', cookie, ct: null }),
     zh: 'userSpaceRoot/fde_name 缺失',
     en: 'userSpaceRoot/fde_name is missing',
   },
@@ -222,6 +236,12 @@ test('会话/目录报错文案：locale=en 出英文逐字、缺省出中文逐
       const zhRes = await hit(s.base, { ...c.req(zhCookie), cookie: zhCookie });
       assert.ok(zhRes.error, `${c.name}：zh 腿应返回 error 信封（实际 status=${zhRes.status}）`);
       assert.equal(zhRes.error.message, c.zh, `${c.name}：zh 腿文案逐字`);
+      // 新契约把退役键集合写进 details：两腿都必须带（en 腿只换 message 的值，形状不换）。
+      if (c.withDetails) {
+        for (const [leg, r] of [['en', enRes], ['zh', zhRes]]) {
+          assert.deepEqual(r.error.details, { field: 'cwd', retired: ['cwd', 'project_id'] }, `${c.name}：${leg} 腿 details 形状`);
+        }
+      }
     }
   } finally {
     await s.close();
@@ -231,9 +251,10 @@ test('会话/目录报错文案：locale=en 出英文逐字、缺省出中文逐
 test('错误体键集合不变（code/message/retryable，给了才有 details）且 en 不外泄', async () => {
   const s = await startServer();
   try {
-    // 无 details 的一条（`/api/dirs` 缺 fde_name ⇒ DirError internal 不带 details）：键集合恰为 {code,message,retryable}
+    // 无 details 的一条（缺 fde_name ⇒ DirError internal 不带 details；§8.5 后 `/api/dirs` 恒 410，
+    // 改由文件树面的同文案抛出点触达）：键集合恰为 {code,message,retryable}
     const noDetails = await hit(s.base, {
-      method: 'GET', p: '/api/dirs', cookie: s.nofdeCookie, ct: null,
+      method: 'GET', p: '/api/files/tree?cwd=~/projects/demo&path=.', cookie: s.nofdeCookie, ct: null,
     });
     assert.ok(noDetails.error, 'noDetails 腿应返回 error 信封');
     assert.deepEqual(Object.keys(noDetails.error).sort(), ['code', 'message', 'retryable']);
@@ -262,7 +283,7 @@ test('目录面经 HTTP 出的错误 retryable 恒 false（非 upload_interrupte
   const s = await startServer();
   try {
     const probes = [
-      { method: 'GET', p: '/api/dirs', cookie: s.nofdeCookie, ct: null },
+      { method: 'GET', p: '/api/files/tree?cwd=~/projects/demo&path=.', cookie: s.nofdeCookie, ct: null },
       { method: 'GET', p: '/api/files/tree?cwd=~/projects/demo&path=../escape', cookie: s.fdeCookie, ct: null },
       { method: 'POST', p: '/api/files/upload?cwd=~/projects/demo&path=.&name=hello.txt', cookie: s.fdeCookie, ct: 'application/octet-stream', body: 'data' },
     ];

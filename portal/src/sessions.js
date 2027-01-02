@@ -229,8 +229,9 @@ export function validateRunCwd(cwd, { userSpaceRoot, fdeName } = {}) {
 /**
  * §8.5（M2，#270102-29）：`~/projects/` 一级目录名必须是合法应用短 ID（§2.1「目录名 = 应用短 ID」）。
  * 旧任意目录名退役：书架（applications 注册表）是唯一真值，run 只能进注册表派生的目录。
- * 只读支（`/run/erix/projects_ro/<report_user_id>/<application_id>`）不受本闸管辖：它的段名判据是
- * safeSegment（主管拷贝面，第二段本就是应用 id），既有口径照旧（projects-ro.test.js 钉）。
+ * 只读支（`PROJECTS_RO_DEST` 派生的两段路径，真值在 `shared/jail-mounts.js`）不受本闸管辖：
+ * 它的段名判据是 safeSegment（主管拷贝面，第二段本就是应用 id），既有口径照旧（projects-ro.test.js 钉）。
+ * 这里**不许**再抄一份容器根字面：`test/projects-ro.test.js` 的守卫只剥 `//` 行注释，块注释算代码面。
  */
 function assertApplicationDirName(name, shown) {
   if (!APPLICATION_ID_RE.test(name)) {
@@ -528,8 +529,10 @@ export async function listSessionsPaged(
  *   · agent_api 的创建路径（agent-api.js 自带 INSERT）不经这里，行为逐字不变。
  */
 export async function createSession(pool, { userId, projectId, title, config, subjectType, subjectId, mode, subjectDeps, log = console }) {
-  // 退役键判据：只要带了就算带（键在值空 = 旧客户端传了空串，同样拒，不静默放行）。
-  if (projectId !== undefined && projectId !== null && String(projectId).trim() !== '') {
+  // 退役键判据（S3 / PR #1416 评审）：**键在即拒**——值只要不是 undefined/null 就算带了，
+  // 空串与纯空白串同样拒。早先多了一道 `String(projectId).trim() !== ''`，让 `cwd:''` 漏了过去，
+  // 与本函数头及 docs/api/portal*.md 写的「键在即拒（含空串/空白串）」对不上（docs 是真值，判据跟它）。
+  if (projectId !== undefined && projectId !== null) {
     throw new SessionError('validation_failed', '建会话入参 cwd/project_id 已退役（§8.5）：只认 subject_type/subject_id/mode，目录归应用注册表（POST /api/applications 建行建目录、/api/applications/scan 收编存量）', {
       details: { field: 'cwd', retired: ['cwd', 'project_id'] },
       en: 'the cwd/project_id session-creation fields are retired (§8.5): only subject_type/subject_id/mode are accepted; directories come from the application registry (POST /api/applications creates, /api/applications/scan adopts)',

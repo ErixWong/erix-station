@@ -432,6 +432,11 @@ const SNAPSHOT_REMOTE_PUSH_STATES = new Set(['synced', 'unpushed_or_diverged']);
  * `push_state ∈ {synced, unpushed_or_diverged}`（这两个值只在读到上游 ref、比过 SHA 后出现，
  * 必然以「配置了 remote」为前提；`unknown` 不承诺）。快照缺行 / 解析不出 repos / 只有 unknown
  * ⇒ `playground`（保守：绿是承诺，没证据就不能承诺它是 project；误判可由 kind 跃迁审批面纠正）。
+ * ⚠ S2（PR #1416 评审）：**含未提交 / 未跟踪改动的仓库同样落 `playground`**——git-light 把脏树视为
+ *   「没判推送」，`push_state` 直接折叠成 `unknown`（`runner/lib/git-light.js:395-396`：
+ *   `tracked_count > 0 || untracked_count > 0` ⇒ 不比对上游直接 return），所以这类目录即便真有远端也
+ *   拿不出远端证据。这不是漏判而是保守判据的必然后果；纠正走 §8.1 kind 跃迁（需直属主管 + 文档门禁），
+ *   `docs/api/portal.md` / `portal.zh.md` 的 scan 条目已同步写明。
  */
 function kindFromSnapshotRow(row) {
   if (!row) return { kind: 'playground', kind_reason: 'no_snapshot' };
@@ -474,13 +479,50 @@ function kindFromSnapshotRow(row) {
  *   · 每目录一个事务：INSERT 注册行 + 四表 cwd 重指 + 审计（`user.application_created`，registry 已有
  *     且 `fields` 恰为 {kind, display_name, status}，不新造动作）同生共死；审计失败即回滚。
  *     顺序先改名后落行：改名失败 ⇒ 不落行（本函数在事务前抛）；落行失败 ⇒ 回滚行，留下「有目录无行」
- *     （§2.1 明文认可的正常态，再扫一次会重新收编），绝不留下「行在目录不在」。
+ *     （§2.1 明文认可的正常态，再扫一次会重新收编），绝不留下「行在目录不在」——
+ *     这一句无条件的部分靠 S1 的入口串行化（{@link withActorScanLock}）：它成立在**单个 portal 进程**内；
+ *     多副本部署下跨进程的窗口仍在（每个进程各一条链），那时这句要降级成「单进程内不会」。
  *   · 失败隔离：单目录的任何异常记进 `errors`，不中断其余目录。
  *   · 鉴权：登录即可（http.js），只扫**自己**工位目录（`fdeName` 取 session.user.fde_name，
  *     路径由 `userSpaceDir` 单一真值派生，够不到别人的 jail）。
  *   · 幂等：再点一次全部落 `already_registered` ⇒ `created` 为空。
  */
-export async function scanApplicationsFromDisk({
+export async function scanApplicationsFromDisk(args = {}) {
+  // S1（PR #1416 评审）：入口按 actor 串行化——临界区是「读注册集 → 改名 → 落行」，
+  // 无锁时同用户并发两次扫描会让 B 把 A 刚改名、还没落行的目录当孤儿收编 ⇒ A 留下「有行无目录」。
+  return withActorScanLock(args.actorId, () => scanApplicationsFromDiskOnce(args));
+}
+
+/** 进程内 per-actor 互斥链（同 actor 排成一条 FIFO，不同 actor 互不阻塞）。 */
+const actorScanChains = new Map();
+
+/**
+ * S1 的修法（PR #1416 评审二选一，选「进程内 per-actor 互斥」）：
+ *   · 为什么不用 `pg_advisory_xact_lock`：本函数的临界区**跨**事务（改名在事务之前），事务级 advisory
+ *     锁在每次 COMMIT 就放手，恰好覆盖不到「A 已改名、B 已读注册集」这个窗口；要覆盖就得用会话级
+ *     `pg_advisory_lock` + 显式释放（连接归还前不 release），比现在这条链更重、更容易漏放。
+ *   · 边界（诚实写明）：这条链只在**单个 portal 进程**内成立。多副本部署下每个进程各有一条链，
+ *     跨进程的并发扫描窗口仍在（那时「绝不留下『行在目录不在』」要降级为「单进程内不会」）。
+ */
+function withActorScanLock(actorId, run) {
+  if (typeof actorId !== 'string' || actorId === '') return run(); // 形态非法：交内层当场拒，不占链
+  const prev = actorScanChains.get(actorId) ?? Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const chain = prev.then(() => gate); // 恒不 reject：链上的等待者不会因上一次扫描的失败而连带断链
+  actorScanChains.set(actorId, chain);
+  return prev.then(async () => {
+    try {
+      return await run();
+    } finally {
+      release();
+      // 只有仍指向自己这条链时才摘（后来者已换尾就留着它，各自负责摘自己）。
+      if (actorScanChains.get(actorId) === chain) actorScanChains.delete(actorId);
+    }
+  });
+}
+
+async function scanApplicationsFromDiskOnce({
   pool, fsImpl = fs, userSpaceRoot, actorId, fdeName, now = () => new Date(), log = console,
 } = {}) {
   if (typeof actorId !== 'string' || actorId === '') throw appActorRequired();
@@ -507,9 +549,10 @@ export async function scanApplicationsFromDisk({
   );
   const registered = new Set((regRes.rows ?? []).map((r) => r.id));
 
-  const names = entries.map((e) => e.name).sort();
-  for (const name of names) {
-    const entry = entries.find((e) => e.name === name);
+  // N3（PR #1416 评审）：名字→条目建索引，别在循环里对 entries 做线性 `find`。
+  const byName = new Map(entries.map((e) => [e.name, e]));
+  for (const name of [...byName.keys()].sort()) {
+    const entry = byName.get(name);
     try {
       if (entry.isSymbolicLink()) { skipped.push({ dir: name, reason: 'symlink' }); continue; }
       if (!entry.isDirectory()) { skipped.push({ dir: name, reason: 'not_a_directory' }); continue; }

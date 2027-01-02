@@ -293,6 +293,75 @@ test('M2 createSession：带 cwd/project_id ⇒ 400（details.field=cwd + retire
   assert.deepEqual(pool.calls, [], '带退役键时必须直接拒，不发出任何 SQL（旧实现会先查 fde_name 再 ensureDirSafe）');
 });
 
+test('M2 createSession：空串/纯空白串的 cwd 同样按退役键拒（S3：判据是「键在即拒」，不是「非空才拒」）', async () => {
+  const pool = makePool({});
+  for (const blank of ['', '   ', '\t\n']) {
+    await assert.rejects(
+      () => createSession(pool, {
+        userId: OWNER, projectId: blank, subjectType: 'application', subjectId: 'app_2abcdefg3hjkmnpq',
+      }),
+      (e) => e instanceof SessionError && e.code === 'validation_failed' && e.httpStatus === 400
+        && e.details?.field === 'cwd' && e.details?.retired?.join() === 'cwd,project_id',
+      `空串形态的退役键必须 400（got ${JSON.stringify(blank)}）`,
+    );
+  }
+  assert.deepEqual(pool.calls, [], '退役键判据仍先于一切 SQL');
+  // 反向自证：`null`（= 没带这个键）不许撞退役闸——否则主体正例会被同一把尺误伤。
+  await assert.rejects(
+    () => createSession(pool, { userId: OWNER, projectId: null, subjectType: 'nosuch_kind', subjectId: 'app_2abcdefg3hjkmnpq' }),
+    (e) => !(e?.details?.retired ?? []).includes('cwd'),
+    '`null` 不等于「带了退役键」：必须走到主体解析器再报错',
+  );
+});
+
+test('S1 同用户并发扫描按 actor 串行化 ⇒ B 不会把 A 刚改名的目录当孤儿收编（不留「行在目录不在」）', async () => {
+  // 病根（PR #1416 评审 S1）：两条扫描各自先读「已注册 id 集 + 目录列表」，A 改名并落行提交后，
+  // B 手里的列表还是改名前的 ⇒ B 把 A 的新目录当孤儿再改名一次 ⇒ A 那行从此「有行无目录」。
+  const { root, projects } = makeProjectsRoot({ dirs: ['legacy-shop'] });
+  const registered = []; // 真值书架：INSERT 之后才可见（模拟 A 的提交对 B 可见）
+  const pool = makePool({
+    'SELECT id FROM applications': () => ({ rows: registered.map((id) => ({ id })), rowCount: registered.length }),
+    'SELECT facts FROM git_light_snapshots': () => ({ rows: [], rowCount: 0 }),
+    'INSERT INTO applications': (params) => { registered.push(params[0]); return { rows: [], rowCount: 1 }; },
+  });
+  const args = { pool, fsImpl: fs, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' };
+  const [a, b] = await Promise.all([scanApplicationsFromDisk(args), scanApplicationsFromDisk(args)]);
+
+  assert.deepEqual(a.errors, [], `A 不得失败：${JSON.stringify(a.errors)}`);
+  assert.equal(a.created.length, 1, 'A 建一条');
+  // 没串行时 B 的 `renameSync` 会撞 ENOENT（源目录已被 A 改名）⇒ errors 非空，这条就是那把尺。
+  assert.deepEqual(b.errors, [], `B 不得失败（改名撞 ENOENT = 没串行的证据）：${JSON.stringify(b.errors)}`);
+  assert.equal(b.created.length, 0, 'B 一行都不该新建');
+  assert.deepEqual(b.skipped, [{ dir: a.created[0].id, reason: 'already_registered' }],
+    'B 必须看到 A 已注册的目录，而不是把它当孤儿再改一次名');
+  assert.deepEqual(fs.readdirSync(projects), [a.created[0].id], '盘上只剩 A 的新 ID 目录：没有第二次改名');
+  // 「行在目录不在」判据（S1 要钉的那件事本身）：A 的注册行对应的目录必须在盘上。
+  assert.ok(fs.statSync(path.join(projects, a.created[0].id)).isDirectory());
+});
+
+test('S1 互斥按 actor 分链：不同用户的扫描不互相排队（不是一把全局锁）', async () => {
+  const wA = makeProjectsRoot({ dirs: ['mine-app'] });
+  const wB = makeProjectsRoot({ dirs: [] });
+  fs.mkdirSync(path.join(wB.root, 'bob', 'projects', 'other-app'), { recursive: true });
+  let release; const gate = new Promise((res) => { release = res; });
+  const OTHER = '22222222-2222-4222-8222-222222222222';
+  const pool = makePool({
+    'SELECT id FROM applications': (params) => (params[0] === OWNER
+      ? gate.then(() => ({ rows: [], rowCount: 0 }))
+      : Promise.resolve({ rows: [], rowCount: 0 })),
+    'SELECT facts FROM git_light_snapshots': () => ({ rows: [], rowCount: 0 }),
+    'INSERT INTO applications': () => ({ rows: [], rowCount: 1 }),
+  });
+  const pMine = scanApplicationsFromDisk({ pool, fsImpl: fs, userSpaceRoot: wA.root, actorId: OWNER, fdeName: 'alice' });
+  const pOther = scanApplicationsFromDisk({ pool, fsImpl: fs, userSpaceRoot: wB.root, actorId: OTHER, fdeName: 'bob' });
+  // alice 还堵在 gate 上时 bob 必须已经跑完；若互斥是一把全局锁，这一句会直接挂到超时。
+  const other = await pOther;
+  assert.equal(other.created.length, 1);
+  release();
+  const mine = await pMine;
+  assert.equal(mine.created.length, 1);
+});
+
 test('M2 createSession：subject 形态照常走解析器（INSERT 带 subject 三键，零 mkdir 前置查询）', async () => {
   const APP = 'app_2abcdefg3hjkmnpq';
   const inserted = [];

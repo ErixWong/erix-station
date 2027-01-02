@@ -820,13 +820,15 @@ test('#890 调用点：createReviewSession 传绝对 projects/<name> ⇒ 落库 
       return { rows: [] };
     },
   };
+  // §8.5（#270102-29）：`~/projects/<name>` 的 <name> 必须是应用短 ID，旧任意目录名（`review_dir`）
+  // 在 validateRunCwd 上就被拒 ⇒ 夹具换成 app_ 形态真 ID（归一口径本身不变，仍是折叠成 tilde 形态）。
   const id = await createReviewSession(pool, {
-    userId: crypto.randomUUID(), cwd: '/srv/erix/users/erix/projects/review_dir',
+    userId: crypto.randomUUID(), cwd: '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq',
     originalRunId: 'r-orig-12345678', macroRunId: 'm-1', config: { userSpaceRoot: '/srv/erix/users' },
   });
   assert.equal(id, 's-rv');
   const ins = queries.find((q) => /INSERT INTO chat_sessions/.test(q.sql));
   assert.ok(ins, 'cwd 非空 ⇒ 必须发出 INSERT INTO chat_sessions');
-  assert.equal(ins.params[1], '~/projects/review_dir', '落库 cwd 必须是校验器归一的 tilde 形态');
-  assert.notEqual(ins.params[1], '/srv/erix/users/erix/projects/review_dir', '宿主绝对路径绝不能原样落库');
+  assert.equal(ins.params[1], '~/projects/app_2abcdefg3hjkmnpq', '落库 cwd 必须是校验器归一的 tilde 形态');
+  assert.notEqual(ins.params[1], '/srv/erix/users/erix/projects/app_2abcdefg3hjkmnpq', '宿主绝对路径绝不能原样落库');
 });
