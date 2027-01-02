@@ -2174,6 +2174,58 @@ async function mcpPlatformCallResponse(ctx, msg, { request = internalRequest, lo
 }
 
 /**
+ * 代 worker 跑一次**端口 claim runner 工具**调用（application-shelf 切片 8，§10.1/§11）。
+ * worker 不持 per-container token ⇒ 只递 `{tool, args}`，由 agentd 按工具名分派到 portal internal 端点：
+ *   · `port.list`   → `GET  /port-claims`
+ *   · `port.claim`  → `POST /port-claims`（body `{application_id, port, launch_command}`）
+ *   · `port.revoke` → `POST /port-claims/revoke`（body `{claim_id, reason}`）
+ * 身份 = 容器令牌属主（portal 侧 `authenticateContainer`），**body 从不提供身份**；「能动谁」在 portal
+ * 模块内 fail-closed。回包 `{ok:true, data}` 或 `{ok:false, error:{code,message}}`；`lease_lost` 置
+ * `ctx.dropped`；**失败只记日志、不抛**（内化成 `ok:false`）。`retries: 0`（claim 有副作用，不重试）。
+ */
+async function portToolsCallResponse(ctx, msg, { request = internalRequest, logImpl = log } = {}) {
+  const tool = typeof msg.tool === 'string' ? msg.tool : '';
+  const args = msg.args && typeof msg.args === 'object' && !Array.isArray(msg.args) ? msg.args : {};
+  let out;
+  try {
+    if (tool === 'port.list') {
+      const { data } = await request('GET', '/port-claims', { retries: 0 });
+      out = { req_id: msg.req_id, ok: true, data };
+    } else if (tool === 'port.claim') {
+      const { data } = await request('POST', '/port-claims', {
+        body: { application_id: args.application_id, port: args.port, launch_command: args.launch_command },
+        retries: 0,
+      });
+      out = { req_id: msg.req_id, ok: true, data };
+    } else if (tool === 'port.revoke') {
+      const { data } = await request('POST', '/port-claims/revoke', {
+        body: { claim_id: args.claim_id, reason: args.reason ?? null },
+        retries: 0,
+      });
+      out = { req_id: msg.req_id, ok: true, data };
+    } else {
+      out = { req_id: msg.req_id, ok: false, error: { code: 'port_tool_unknown', message: `未知端口工具：${tool || '(空)'}` } };
+    }
+    logImpl('info', 'port tools call proxied for run', {
+      run_id: ctx.runId, tool, ok: out.ok, error_code: out.error?.code ?? null,
+    });
+  } catch (err) {
+    if (err?.code === 'lease_lost') { ctx.dropped = true; ctx.dropReason ??= 'lease_lost'; }
+    const rawMsg = String(err?.message ?? err).replace(/\s+/g, ' ').trim();
+    out = {
+      req_id: msg.req_id,
+      ok: false,
+      error: { code: err?.code ?? 'internal', message: rawMsg.slice(0, 300) },
+    };
+    logImpl('warn', 'port tools call proxy failed', {
+      run_id: ctx.runId, tool, code: err?.code ?? null,
+    });
+  }
+  sendIpc(ctx.worker, { type: MSG.PORT_TOOLS_CALL_RESPONSE, ...out });
+  return out;
+}
+
+/**
  * F6 watchdog 单轮巡检（从 heartbeatLoop 里抽出：「谁被杀、按什么顺序杀」必须可被单测确定性驱动）。
  * 行为与抽出前逐字一致：跳过无 worker / 正在收尾的 ctx → 刷 run 数据目录活动戳 → 静默超阈值则
  * **先 SIGKILL worker 组，再补杀登记的 shell 子进程组**（issue #288 缺陷 D 的顺序红线）。
@@ -2602,6 +2654,12 @@ function onWorkerMessage(ctx, runStart, msg, deps = {}) {
       // 切片 3：代 worker 跑一次平台 MCP 调用（worker 没 token，也看不到凭据）。
       // 同目录代取：异步回包不卡消息循环，失败在 `mcpPlatformCallResponse` 内内化成 `ok:false`。
       void mcpPlatformCallResponse(ctx, msg);
+      break;
+    }
+    case MSG.PORT_TOOLS_CALL: {
+      // 切片 8：代 worker 跑一次端口 claim 工具调用（port.list/port.claim/port.revoke，worker 没 token）。
+      // 异步回包不卡消息循环，失败在 `portToolsCallResponse` 内内化成 `ok:false`。
+      void portToolsCallResponse(ctx, msg);
       break;
     }
     default:
@@ -3483,6 +3541,8 @@ export {
   sweepWatchdog, killShellChildGroups, applyShellLiveness, warnIfWatchdogBelowShellMax, makeRunCtx,
   // 切片 3：MCP 侧的代理（目录 + 平台调用）与 shell 侧同一批测试入口。
   killChildGroups, mcpCatalogResponse, mcpPlatformCallResponse,
+  // 切片 8：端口 claim runner 工具的 agentd 代发（`deps.request` 可注入假 HTTP，同 mcp 口径）。
+  portToolsCallResponse,
   // 「代 worker 取配置」的**承重项是 token**，所以必须能让单测注入假 fetch 验一遍请求头。
   internalRequest as testInternalRequest,
   // issue #1275：git-light 采集侧的单测可见面（非对外契约）。函数本身就地 `export function`，
