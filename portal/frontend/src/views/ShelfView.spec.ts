@@ -573,7 +573,9 @@ describe('⑪ 扫描磁盘并创建书架（§8.5）', () => {
     expect(exists(wrapper, 'shelf-scanning')).toBe(true);
     release(json(200, SCAN_BODY));
     await flushPromises();
-    expect(disabled(wrapper, 'shelf-scan-cta')).toBe(false);
+    // 成功后空态整块退场（新应用进架）⇒ 收摊判据落在恒在的工具条小入口上：解除禁用、loading 消失。
+    expect(disabled(wrapper, 'shelf-scan')).toBe(false);
+    expect(exists(wrapper, 'shelf-scanning')).toBe(false);
   });
 
   it('成功 ⇒ 刷新书架（第二次 GET）并展示 created/skipped/errors 摘要；errors 逐条上屏不藏', async () => {

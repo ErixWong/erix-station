@@ -951,7 +951,7 @@ export const zhCN = {
     scanHint: '书架是空的。扫描磁盘会把已有项目目录一次性收进来（有远端 git 的建为 project，其余建为 playground）。',
     scanResult: '扫描完成：新建 {created} 个，跳过 {skipped} 个，错误 {errors} 个',
     scanFailed: '扫描失败：{message}',
-    scanErrorItem: '{dir}：{message}',
+    scanErrorItem: '目录 {dir}：{message}',
   },
   // 审批工作台（views/ApprovalsView.vue，issue #1244 切片 5/7，设计 §4.2/§8.1/§9.2）。
   // 权限判据全在服务端（队列只回有权的；发布队列 admin 专用）；这里只管呈现。

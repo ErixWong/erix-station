@@ -137,8 +137,8 @@ describe(
 
   // ↓↓ 反空操作对照：证明上面的「0 条」不是夹具坏了（fetch 桩没接上 / 标记选错也会得到 0）。
   it('对照：第 ② 类人（admin + 有工位）访 / ⇒ 工作台挂载，三趟各 ≥1 条', async () => {
-    const { wrapper, urls, landed } = await mountAppAt('/', ADMIN_WITH_SEAT);
-    expect(await landed).toBe('/');
+    const { wrapper, urls, landed } = await mountAppAt('/workbench', ADMIN_WITH_SEAT);
+    expect(await landed).toBe('/workbench');
     expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(true);
     for (const path of WORKBENCH_FETCHES) {
       expect(countOf(urls, path), `${path} 一条都没打 ⇒ 对照失效（判据将失去意义）`).toBeGreaterThanOrEqual(1);
@@ -150,7 +150,7 @@ describe(
     // 会话详情被测试桩回 404 ⇒ `resolveRouteSession` 的静默回退会把 URL 收回 `/`（既有语义），
     // 所以这里只断言「落在工作台这一侧」（`/` 或 `/session/:id`）+ 真的挂载了，不死盯具体地址。
     await vi.waitFor(() => expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(true));
-    expect(['/', '/session/alice-session-1']).toContain(router.currentRoute.value.path);
+    expect(['/', '/workbench', '/session/alice-session-1']).toContain(router.currentRoute.value.path);
     expect(countOf(urls, '/api/me/ports')).toBeGreaterThanOrEqual(1);
   });
 

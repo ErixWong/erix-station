@@ -215,7 +215,7 @@ describe('#1220 一次点击串联与免口令', { timeout: 20_000 }, () => {
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
     expect(seen).toEqual(['login', 'totp']);
-    expect(await landed).toBe('/');
+    expect(await landed).toBe('/shelf');
     expect(auth.user?.login).toBe('alice');
   });
 
@@ -240,7 +240,7 @@ describe('#1220 一次点击串联与免口令', { timeout: 20_000 }, () => {
     await flushPromises();
     expect(bodies[0]).toBe(JSON.stringify({ login: 'alice', password: '' }));
     expect(bodies[1]).toBe(JSON.stringify({ pending_token: 'ptok', code: '654321' }));
-    expect(await landed).toBe('/');
+    expect(await landed).toBe('/shelf');
     expect(auth.user?.login).toBe('alice');
   });
 
@@ -264,7 +264,7 @@ describe('#1220 一次点击串联与免口令', { timeout: 20_000 }, () => {
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
     expect(seen).toEqual(['login', 'email-code']);
-    expect(await landed).toBe('/');
+    expect(await landed).toBe('/shelf');
     expect(auth.user?.login).toBe('alice');
   });
 
@@ -279,7 +279,7 @@ describe('#1220 一次点击串联与免口令', { timeout: 20_000 }, () => {
     const landed = nextRouteLanding(router);
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
-    expect(await landed).toBe('/');
+    expect(await landed).toBe('/shelf');
     expect(auth.user?.login).toBe('alice');
   });
 

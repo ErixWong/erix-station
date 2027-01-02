@@ -329,20 +329,19 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
     expect(input.classes()).toContain('border-brand');
   });
 
-  it('侧栏头控件统一 32px 高 / 7px 圆角 / 12px 字号（新会话、🔍、目录下拉、↻）', async () => {
+  it('侧栏头控件统一 32px 高 / 7px 圆角 / 12px 字号（新会话、🔍）；目录下拉与 ↻ 已退役（§8.5）', async () => {
     const wrapper = await mountPanel({ applications: APPLICATION, adminUser: true });
     const { head } = paneEls(wrapper);
-    const ctrl = (sel: string) => head.querySelector<HTMLElement>(sel)!;
     const newSess = Array.from(head.querySelectorAll('button')).find((b) => b.textContent?.includes('＋ 新会话'))!;
     expect(newSess.classList).toContain('h-8');
     expect(newSess.classList).toContain('rounded-[7px]');
     expect(newSess.classList).toContain('text-[12px]');
-    expect(ctrl('button[aria-label="浏览会话"]').classList).toContain('h-8');
-    expect(ctrl('select').classList).toContain('h-8');
-    expect(ctrl('select').classList).toContain('text-[12px]');
-    expect(ctrl('button[title="刷新应用列表与文件树"]').classList).toContain('h-8');
+    expect(head.querySelector('button[aria-label="浏览会话"]')!.classList).toContain('h-8');
+    // §8.5：DirSelect 整块退役 ⇒ 头部不再有 select / label[for=dirSel] / ↻ 刷新按钮。
+    expect(head.querySelector('select')).toBeNull();
+    expect(head.querySelector('label[for="dirSel"]')).toBeNull();
+    expect(head.querySelector('button[title="刷新应用列表与文件树"]')).toBeNull();
     expect(head.querySelector('[data-test="admin-console-link"]')).toBeNull();
-    expect(ctrl('label[for="dirSel"]').classList).toContain('text-[11px]');
   });
 });
 
@@ -386,21 +385,15 @@ describe('SidebarPanel · issue #94 会话浏览入口', () => {
 describe('SidebarPanel · i18n（issue #101 P2）', () => {
   const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
-  it('zh-CN 基线：＋ 新会话 / 暂无会话 / 浏览会话入口 / 新建应用 modal 文案', async () => {
+  it('zh-CN 基线：＋ 新会话 / 暂无会话 / 浏览会话入口（新建应用 modal 随目录下拉退役，§8.5）', async () => {
     const wrapper = await mountPanel({ applications: APPLICATION, sessions: [] });
     expect(wrapper.text()).toContain('＋ 新会话');
     expect(wrapper.text()).toContain('暂无会话');
     expect(wrapper.get('button[aria-label="浏览会话"]').attributes('title')).toBe('浏览会话（Ctrl/⌘+K）');
-
-    await wrapper.get('select').setValue('__new__'); // 末项「＋ 新建应用」→ modal（不再内联表单）
-    await flushPromises();
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('新建应用'); // modal 标题
-    // issue #284：label 补上「下划线」并写全首尾/长度规则（旧文案只说连字符，与后端口径不符）
-    expect(wrapper.get('label[for="newDirName"]').text())
-      .toBe('应用名（小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符）');
-    expect(wrapper.get('#newDirName').attributes('placeholder')).toBe('例如 my-app');
-    expect(wrapper.findAll('form button').map((b) => b.text())).toEqual(['创建', '取消']);
+    // §8.5：旧「末项新建应用 → modal」入口已退役（新建应用 = 书架扫描）。
+    expect(wrapper.find('select').exists()).toBe(false);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('新建应用');
   });
 
   it('zh-CN 基线：管理员（第 ② 类人：有工位）空态只剩建目录引导', async () => {

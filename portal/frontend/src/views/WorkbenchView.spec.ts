@@ -173,9 +173,10 @@ describe('WorkbenchView 顶栏 · i18n（issue #101 P2）', () => {
     expect(wrapper.find('header [data-test="admin-console-link"]').exists()).toBe(false);
     expect(wrapper.findAll('header > button').at(-1)!.text()).toBe('Sign out');
     expect(wrapper.find('[role="separator"]').attributes('aria-label')).toBe('Resize sidebar');
-    // 嵌套子组件（SidebarPanel/DirSelect）同样响应（全局 locale 向子树传播）
+    // 嵌套子组件（SidebarPanel）同样响应（全局 locale 向子树传播）
     expect(wrapper.text()).toContain('＋ New session');
-    expect(wrapper.text()).toContain('＋ New application');
+    // issue #1244 §8.5：目录下拉（DirSelect）退役 ⇒ 「＋ New application」不再以任何形态回潮
+    expect(wrapper.text()).not.toContain('＋ New application');
     // 持久化 + <html lang> 同步
     expect(localStorage.getItem('locale')).toBe('en');
     expect(document.documentElement.lang).toBe('en');
