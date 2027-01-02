@@ -21,8 +21,12 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates, defaultScriptLogin } from './lib/dev-creds.mjs';
 
-// 默认入口可能是自签证书：只在这个测试进程里关掉 TLS 校验。
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+// TLS 证书校验默认**开着**（评审 cp-2701021047-7t4weu High）：本脚本拿 admin 口令与 Bearer
+// 走这条通道，无条件关掉等于对外部 HTTPS 入口也不验证书。
+// 只有隔离自签栈才显式放宽：`E2E_INSECURE_TLS=1` 时才在本进程设
+// NODE_TLS_REJECT_UNAUTHORIZED=0（请求级也只看这个开关）；跑默认部署入口（自签）时才需要它。
+const INSECURE_TLS = process.env.E2E_INSECURE_TLS === '1';
+if (INSECURE_TLS) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 // ---------------------------------------------------------------------------
 // 坐标（全部 env 可覆盖；缺省值是部署机默认入口，本机跑用 E2E_BASE 指到隔离栈）
@@ -36,7 +40,7 @@ const ADMIN_PASSWORD_FILE_CANDIDATES = (process.env.ADMIN_PASSWORD_FILE
   ? [process.env.ADMIN_PASSWORD_FILE]
   : credsFileCandidates('admin'))
   .map((p) => p.replace(/^~/, os.homedir()));
-const ADMIN_PASSWORD_FILE = ADMIN_PASSWORD_FILE_CANDIDATES.join(' 或 ');
+// 故意不再拼出候选路径字符串：诊断里只说「哪个 env / 默认凭据目录」，不印本机绝对路径。
 
 // caller 工具声明：真实模型可能不听话，提示词写死「必须先调工具」，工具名与结果都钉死。
 const WEATHER_TOOL = Object.freeze({
@@ -85,7 +89,7 @@ async function httpRequest(urlStr, { method = 'GET', body, headers = {}, timeout
       path: u.pathname + u.search,
       method,
       headers: allHeaders,
-      ...(secure ? { servername: u.hostname, rejectUnauthorized: false } : {}),
+      ...(secure ? { servername: u.hostname, rejectUnauthorized: !INSECURE_TLS } : {}),
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -116,7 +120,10 @@ async function fetchJson(url, { method = 'GET', body, headers = {}, timeoutMs = 
     }
   }
   const cause = last?.code || last?.cause?.code || last?.cause?.message || last?.message || String(last);
-  const e = new Error(`${url} 连不上：${cause}`);
+  // 诊断不带 URL（可能含主机/端口坐标），只给错误码；自签证书一类失败点名 opt-in 开关。
+  const tlsHint = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(String(cause))
+    ? '（若为隔离自签栈，可用 E2E_INSECURE_TLS=1 显式放宽）' : '';
+  const e = new Error(`入口连不上（${cause}）${tlsHint}`.split('\n')[0]);
   e.transport = true;
   throw e;
 }
@@ -165,7 +172,7 @@ class SseClient {
       path: u.pathname + u.search,
       method: 'GET',
       headers: { Accept: 'text/event-stream', Authorization: `Bearer ${this.bearer}`, Host: u.host, 'Cache-Control': 'no-cache' },
-      ...(secure ? { servername: u.hostname, rejectUnauthorized: false } : {}),
+      ...(secure ? { servername: u.hostname, rejectUnauthorized: !INSECURE_TLS } : {}),
     }, (res) => {
       this.status = res.statusCode;
       if (res.statusCode !== 200) {
@@ -249,26 +256,30 @@ class SseClient {
 }
 
 // ---------------------------------------------------------------------------
-// 探测：模块加载时先试一次 admin 登录；登不进去就整支 skip（环境形状，不算产品红）。
+// 探测：只把「环境形状」归 skip（缺口令文件 / transport 连不上）。
+// 拿到了 HTTP 响应却没登进去（401/403/429/5xx/多因素 pending 等）是**判红**而不是 skip
+//（评审 cp-2701021047-7t4weu Medium：否则认证坏掉也能假绿）。诊断不印路径/URL/登录名。
 // ---------------------------------------------------------------------------
-const probe = { reason: null, loginStatus: null };
+const probe = { reason: null, loginStatus: null, authNote: null };
 async function gather() {
   const password = readAdminPassword();
   if (password === null) {
-    probe.reason = `缺管理员口令文件 ${ADMIN_PASSWORD_FILE}（明文不入库）`;
+    probe.reason = '管理员口令文件缺失（ADMIN_PASSWORD_FILE 或默认凭据目录）';
     return;
   }
   let login;
   try {
     login = await fetchJson(`${BASE}/api/auth/login`, { method: 'POST', body: { login: ADMIN_LOGIN, password } });
   } catch (err) {
-    probe.reason = err.message;
+    probe.reason = err?.transport === true
+      ? String(err.message || '入口连不上').split('\n')[0]
+      : `登录请求异常（${String(err?.name || 'Error')}）`;
     return;
   }
   probe.loginStatus = login.status;
   if (login.status !== 200 || login.cookies.length === 0) {
     const code = login.json?.error?.code;
-    probe.reason = `登录没拿到会话 cookie（HTTP ${login.status}${code ? ` ${code}` : ''}）`;
+    probe.authNote = `登录未拿到会话 cookie（HTTP ${login.status}${code ? ` ${code}` : ''}）`;
     return;
   }
   absorbCookies(login.cookies);
@@ -294,6 +305,7 @@ async function pollUntil(fn, pred, { timeoutMs, everyMs = 1500, label }) {
 // （只是不给慢模型造假红；下面各步的断言强度不放宽）。
 test('agent-api 真机 e2e：令牌全生命周期 + 会话/工具/续话/取消/吊销连带取消',
   { skip: probe.reason || false, timeout: 360_000 }, async (t) => {
+    assert.equal(probe.authNote, null, `认证失败按判红处理（不是 skip）：${probe.authNote}`);
     assert.equal(probe.loginStatus, 200, `登录期望 200，得到 ${probe.loginStatus}`);
     assert.ok(cookieHeader(), '登录没带回会话 cookie');
 
@@ -343,16 +355,28 @@ test('agent-api 真机 e2e：令牌全生命周期 + 会话/工具/续话/取消
 
     try {
       // ── 令牌：管理台代签一把 agent_api 令牌（一次性明文只留内存）───────────────
+      const mintName = `e2e-agent-${Date.now()}`;
       const mint = await adminReq(`/api/admin/users/${encodeURIComponent(AGENT_LOGIN)}/tokens`, {
         method: 'POST',
-        body: { name: `e2e-agent-${Date.now()}`, kind: 'agent_api' },
+        body: { name: mintName, kind: 'agent_api' },
       });
-      assert.equal(mint.status, 201, `签发令牌期望 201，得到 ${mint.status}：${mint.text.slice(0, 200)}`);
+      // 诊断一律不打 mint 响应原文：成功体里就有一次性明文令牌，截断前缀也可能把它带进日志。
+      assert.equal(mint.status, 201, `签发令牌期望 201，得到 ${mint.status}（错误码=${mint.json?.error?.code ?? 'n/a'}）`);
       tokenId = mint.json?.id;
       bearer = mint.json?.token;
-      assert.ok(tokenId, `签发响应缺 id（body=${mint.text.slice(0, 200)}）`);
-      assert.ok(typeof bearer === 'string' && bearer.length > 0, '签发响应缺一次性明文 token');
-      t.diagnostic(`# 已为 ${AGENT_LOGIN} 签发 agent_api 令牌（明文不入日志）`);
+      assert.ok(typeof bearer === 'string' && bearer.length > 0, '签发响应缺一次性明文 token 字段');
+      if (!tokenId) {
+        // 有明文却没 id：按唯一 name 从管理台列表里把 id 找回来，否则 finally 没得吊销⇒ 孤儿令牌。
+        // 只取 id 字段，绝不把行体（可能带 token/token_prefix）拼进诊断。
+        const list = await adminReq(`/api/admin/users/${encodeURIComponent(AGENT_LOGIN)}/tokens?kind=agent_api`);
+        const rows = Array.isArray(list.json?.tokens) ? list.json.tokens
+          : Array.isArray(list.json?.items) ? list.json.items
+            : Array.isArray(list.json) ? list.json : [];
+        const hit = rows.find((r) => r?.name === mintName);
+        if (hit?.id) tokenId = hit.id;
+      }
+      assert.ok(tokenId, `签发响应缺 id 字段（HTTP ${mint.status}；按 name 回查列表${tokenId ? '已找回' : '也未找回'}）`);
+      t.diagnostic('# 已为脚本账号签发 agent_api 令牌（明文不入日志）');
 
       // ── a+b) 建会话（强制先调工具）→ 开 SSE 等出真实 lookup_weather 调用 ───────
       const first = await awaitToolCallSession({ label: '会话①' });
@@ -377,7 +401,9 @@ test('agent-api 真机 e2e：令牌全生命周期 + 会话/工具/续话/取消
       // ── d) 会话回 idle、pending 空；history 三类记录齐 ──────────────────────────
       const sess = await agentReq(bearer, `/api/agent/sessions/${sessionId}`);
       assert.equal(sess.status, 200, `读会话期望 200，得到 ${sess.status}：${sess.text.slice(0, 200)}`);
-      assert.notEqual(sess.json?.state, 'busy', `会话应已回到非 busy，实际 state=${sess.json?.state}`);
+      // §3.3 的暴露态只有 idle/busy/done/error：这一条 run 是完整跑完的（finished 且非 aborted），
+      // 所以成功态就是 done（评审 cp-2701021047-7t4weu Medium：`!== 'busy'` 会放过 error/缺字段）。
+      assert.equal(sess.json?.state, 'done', `完整跑完的会话按 §3.3 应是 state=done，实际 ${JSON.stringify(sess.json?.state)}`);
       assert.ok(Array.isArray(sess.json?.pending_tool_calls) && sess.json.pending_tool_calls.length === 0,
         `pending_tool_calls 应为空（实际=${JSON.stringify(sess.json?.pending_tool_calls)}）`);
       const hist = await agentReq(bearer, `/api/agent/sessions/${sessionId}/messages`);
@@ -425,6 +451,9 @@ test('agent-api 真机 e2e：令牌全生命周期 + 会话/工具/续话/取消
           && r.s?.state !== 'busy',
         { timeoutMs: 90_000, label: '会话②取消收敛（工具 cancelled + 回 idle）' },
       );
+      // 同样按 §3.3：被取消（aborted）的 run 在无活动 run 后暴露为 `error`，不是「非 busy」就算过。
+      const sess2 = await agentReq(bearer, `/api/agent/sessions/${session2}`);
+      assert.equal(sess2.json?.state, 'error', `取消后的会话按 §3.3 应是 state=error，实际 ${JSON.stringify(sess2.json?.state)}`);
       // run_end 从这条流也收到了（不指定终态词：aborted 记 finished 是设计口径）。
       await sse2.waitFor((e) => e.event === 'run_end', 20_000, '会话② run_end');
 
