@@ -524,6 +524,14 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
        VALUES ($1, $2, 'queued', 'synthetic', $3)`,
       [runId, sessionId, JSON.stringify({
         [PRECHECK_REVIEW_RUN_KEY]: PRECHECK_REVIEW_RUN_KIND,
+        // copilot 独立验收 B1：评审 run 必须走**既有** per-run 只读通道（`host_review_only`，
+        // issue #662 同一机制，不新造第二套）。键名与 `internal.js` claim SQL 的
+        // `(r.run_state ->> 'host_review_only')::boolean AS review_only` 逐字对齐：下行到 ticket 的
+        // `review_only` ⇒ `runner/agentd.js` 仅 `=== true` 置 `RUN_REVIEW_ONLY='1'` ⇒
+        // `runner/lib/review-tools.js#isReviewOnly()` ⇒ worker 工具面收窄成只读三件套
+        // （readFile/searchText/tree，无 shell/无写/无端口/无 mcp/无 recall）——§3.5「docs 只读、
+        // 只读 staging 副本」由此落地；缺这个键评审 run 会拿到普通 run 全套工具（BLOCKER）。
+        host_review_only: true,
         release_id: releaseId,
         application_id: row.application_id,
         commit_sha: row.commit_sha,
