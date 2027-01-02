@@ -4,12 +4,15 @@
 // SSE 流（GET /api/sessions/:id/events）在 http.js 组装：DB 补发（§5.2 Last-Event-ID）+ 实时注册（session hub）。
 // 依据：规格 §10.2/§13.2-4（多轮显式传 task）、D7（事件先落 DB）、§9.3（seq 由宿主原子分配）。
 //
-// P5：会话 = cwd + transcript 的绑定体。请求体仍叫 project_id（前端契约），语义 = 目录名
-// （相对形式 ~/projects/<name>）：服务端校验形态 + 目录不存在时 mkdir（「＋新建目录」语义，
-// 直接写 FDE 家目录 bind mount）。projects 表写入路径退役（留档只读）。
+// P5：会话 = cwd + transcript 的绑定体。#270102-29 M2（§8.5 一次性切换）起建会话**只认主体三键**
+// （subject_type/subject_id/mode）：旧 cwd 驱动路径（project_id = 目录名 + 不存在则 mkdir）整体退役；
+// 目录归应用注册表（POST /api/applications 建行建目录，POST /api/applications/scan 收编存量目录）。
+// projects 表写入路径退役（留档只读）。
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { ensureDirSafe } from './fsutil.js';
+// #270102-29 M2：应用短 ID 形态的单一真值在 `applications.js`（`APPLICATION_ID_RE`，与 0081 DDL CHECK
+// 同形）。两文件互 import 构成 ESM 环，但两侧都只在**函数调用时**读对方绑定（本文件在
+// validateRunCwd 内、applications.js 在 SQL 模板里），顶层零求值 ⇒ 环安全；不为避环而复制第二把尺。
 import { clipTitleFromMessage, sanitizeTitle, AUTO_TITLE_MAX_LEN } from './session-title.js';
 import {
   buildAiTitlePrompt, generateTitle, resolveTitleLlmProvider,
@@ -53,6 +56,7 @@ import { userSpaceDir } from '../shared/user-space-dir.js';
 // #1244 切片 3：会话主体解析器（application-shelf §5.3）。方向单向：sessions.js → subject-resolver.js
 // （后者零 import，错误载体 SubjectError 在这里翻成 SessionError，HTTP 形状零新映射分支）。
 import { resolveSessionSubject, defaultSubjectDeps, SubjectError } from './subject-resolver.js';
+import { APPLICATION_ID_RE } from './applications.js';
 // 应用货架片 10（§8.6 生命周期点）：只读 run 在 create session / enqueue（postMessage）两点的复验闸。
 // 不成环：projects-ro 不 import sessions；本文件单向引入它（projects-ro → internal 的既有依赖与本文件无关）。
 import { revalidateReadonlyRunTicket, projectsRoRunCwdParts, auditRevalidateRejection } from './projects-ro.js';
@@ -133,9 +137,11 @@ export function validateRunCwd(cwd, { userSpaceRoot, fdeName } = {}) {
   }
   const value = cwd.trim();
 
-  // 形态 1：`~/projects/<name>`——交给既有校验器（其内部已拒 . / .. / 穿越）。
+  // 形态 1：`~/projects/<name>`——交给既有校验器（其内部已拒 . / .. / 穿越），再过应用短 ID 闸（§8.5）。
   if (value.startsWith('~/')) {
-    return validateSessionCwd(value);
+    const norm = validateSessionCwd(value);
+    assertApplicationDirName(CWD_RE.exec(norm)[1], value);
+    return norm;
   }
 
   // 非绝对路径（如 `projects/x`、相对 `foo`）既不是会话约定也不可信 ⇒ 拒。
@@ -215,7 +221,24 @@ export function validateRunCwd(cwd, { userSpaceRoot, fdeName } = {}) {
       details: { field: 'cwd' },
     });
   }
+  // §8.5（M2）：折叠后的目录名同样必须是应用短 ID——绝对形态只是同一目录的另一副面孔，不在闸上放它=绕过。
+  assertApplicationDirName(name, value);
   return `~/projects/${name}`;
+}
+
+/**
+ * §8.5（M2，#270102-29）：`~/projects/` 一级目录名必须是合法应用短 ID（§2.1「目录名 = 应用短 ID」）。
+ * 旧任意目录名退役：书架（applications 注册表）是唯一真值，run 只能进注册表派生的目录。
+ * 只读支（`/run/erix/projects_ro/<report_user_id>/<application_id>`）不受本闸管辖：它的段名判据是
+ * safeSegment（主管拷贝面，第二段本就是应用 id），既有口径照旧（projects-ro.test.js 钉）。
+ */
+function assertApplicationDirName(name, shown) {
+  if (!APPLICATION_ID_RE.test(name)) {
+    throw new SessionError('validation_failed', `应用目录名必须是合法 app_ 短 ID（§8.5：书架是唯一真值，任意旧目录名已退役）：${shown}`, {
+      en: `the application directory name must be a valid app_ short id (§8.5: the shelf is the single source of truth; arbitrary legacy directory names are retired): ${shown}`,
+      details: { field: 'cwd' },
+    });
+  }
 }
 /** 单条 user 消息内容上限（portal.md §4.3）。 */
 export const MAX_MESSAGE_CONTENT_LENGTH = 100_000;
@@ -493,68 +516,34 @@ export async function listSessionsPaged(
 }
 
 /**
- * POST /api/sessions —— 建会话（P5：请求体 project_id = 目录名 → 绑定 cwd）。
- * 校验 `~/projects/<name>` 形态（validateSessionCwd）→ 目录存在性确保（不存在则 mkdir，
- * 「＋新建目录」语义；直写 FDE 家目录 bind mount <userSpaceRoot>/<fde>/projects/<name>）。
- * projects 表写入路径已退役：不再要求/不再写 project_id（列留档，迁移 0008 解除 NOT NULL）。
- *
- * #1244 切片 3（application-shelf §5.3）：入参带 `subjectType`（+`subjectId`/`mode`）⇒ **一律走主体解析器**
- *   校验授权并派生 cwd（不接受任意 cwd；不认识/未授权/已归档的主体当场拒）；落库写
- *   `subject_type/subject_id/mode`（列见迁移 0075）。**不带 subjectType 的既有 cwd 路径逐字不变**
- *   ——一次性切换与旧端点退役归迁移切片（§8.5），不在本单；agent_api 的创建路径（agent-api.js 自带
- *   INSERT）也不经过这里，行为逐字不变。
+ * POST /api/sessions —— 建会话（**只认主体三键**，§8.5 一次性切换，#270102-29 M2）。
+ *   · 带 `cwd`/`project_id`（http.js 把两键归一进 `projectId` 形参）⇒ `400 validation_failed`，
+ *     `details.field='cwd'` + `details.retired=['cwd','project_id']`。选 **400 而非 410**并写进 docs
+ *     （裁决记录，口径同§8.5「无兼容窗口」）：端点本身仍在服务，退役的是两个入参键——参数校验
+ *     失败用 validation_failed，不新开错误码、http 边界零新映射；资源级退役另有先例（项目写面/目录视图 410）。
+ *     键在即拒（含空串/空白串）：不给旧客户端留「传了被默默忽略」的第二档。
+ *   · 缺 `subject_type`（含空串/空白串）⇒ `400 validation_failed`，`details.field='subject_type'`。
+ *   · **不再 mkdir**：「＋新建目录」语义随旧路径退役，目录归注册表（POST /api/applications 建行建目录，
+ *     POST /api/applications/scan 收编存量）；fde_name/userSpaceRoot 预检也随 mkdir 一并移除。
+ *   · agent_api 的创建路径（agent-api.js 自带 INSERT）不经这里，行为逐字不变。
  */
 export async function createSession(pool, { userId, projectId, title, config, subjectType, subjectId, mode, subjectDeps, log = console }) {
-  // 判空口径（#1379 评审）：统一 `String(...).trim()`——**空串与纯空白串一律当「没带」**⇒ 走既有 cwd 路径
-  //   （与旧客户端 '' 字段的既有行为逐字一致，不给空白串开第二把尺）；非空但类型不对（数字/布尔等）
-  //   原样交给解析器，由它的 typeof 判据当场 400 `validation_failed`（field=subject_type，fail-loud）。
-  // PR #1396 复审 nit 2：`log` 入参必须透传给 createSubjectSession——它里面的只读票复验拒答审计
-  //（auditRevalidateRejection）是 best-effort 告警面，不透传则告警绕过调用方的 ctx.log 默默走 console。
-  if (subjectType != null && String(subjectType).trim() !== '') {
-    return createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps, config, log });
-  }
-  const cwd = validateSessionCwd(projectId);
-  const name = CWD_RE.exec(cwd)[1];
-  if (title !== undefined && (typeof title !== 'string' || title.length > 200)) {
-    throw new SessionError('validation_failed', 'title 必须为 ≤200 字符的字符串', { en: 'title must be a string of at most 200 characters', details: { field: 'title' } });
-  }
-
-  // 「＋新建目录」语义：目录不存在则创建（权限口径同 provisioner/materializer 工作区目录：
-  // mode 传 2770、**落盘 0770**，口径定在 0770（setgid 不承载行为，issue #273）；+ erix 属主；root 创建即
-  // chown，非 root 环境 best-effort 告警不阻断——fsutil 语义）。
-  const fde = await pool.query(
-    `SELECT fde_name FROM users WHERE id = $1 AND status = 'active'`,
-    [userId],
-  );
-  const fdeName = fde.rows?.[0]?.fde_name;
-  if (!fdeName) {
-    throw new SessionError('validation_failed', '当前用户未配置 fde_name，无法确定家目录', {
-      en: 'the current user has no fde_name configured, so the home directory cannot be determined',
-      details: { field: 'fde_name' },
+  // 退役键判据：只要带了就算带（键在值空 = 旧客户端传了空串，同样拒，不静默放行）。
+  if (projectId !== undefined && projectId !== null && String(projectId).trim() !== '') {
+    throw new SessionError('validation_failed', '建会话入参 cwd/project_id 已退役（§8.5）：只认 subject_type/subject_id/mode，目录归应用注册表（POST /api/applications 建行建目录、/api/applications/scan 收编存量）', {
+      details: { field: 'cwd', retired: ['cwd', 'project_id'] },
+      en: 'the cwd/project_id session-creation fields are retired (§8.5): only subject_type/subject_id/mode are accepted; directories come from the application registry (POST /api/applications creates, /api/applications/scan adopts)',
     });
   }
-  const userSpaceRoot = config?.userSpaceRoot;
-  if (!userSpaceRoot) {
-    throw new SessionError('internal', 'userSpaceRoot 未配置', { httpStatus: 500, en: 'userSpaceRoot is not configured' });
+  // 判空口径沿用 #1379：`String(...).trim()`——空串/纯空白串 = 没带 ⇒ 当场拒（旧口径里「没带⇒走 cwd 路径」，
+  // 而 cwd 路径已退役，两把尺合成一把：没带就是缺必填）。非空但类型不对原样交给解析器 fail-loud。
+  if (subjectType == null || String(subjectType).trim() === '') {
+    throw new SessionError('validation_failed', 'subject_type 为必填（§8.5）：建会话只认 subject_type/subject_id/mode', {
+      details: { field: 'subject_type' }, en: 'subject_type is required (§8.5): session creation only accepts subject_type/subject_id/mode',
+    });
   }
-  ensureDirSafe(
-    userSpaceRoot,
-    path.join(userSpaceDir(userSpaceRoot, fdeName), 'projects', name),
-    { mode: 0o2770, uid: config?.fdeUid ?? 1000, gid: config?.fdeGid ?? 1000 },
-  );
-
-  // issue #88：显式传 title = 用户起名（含空串显式置空视为接管）→ 'manual'，自动更新不再覆盖；
-  // 未传 → 'auto'，等首条消息后的自动标题（session-title.js）。
-  const titleSource = title === undefined ? 'auto' : 'manual';
-  // issue #1081：不再写 `chat_sessions.model`（入参与列均已退役 ⇒ 列留档不写）；DTO 的 `model`
-  // 由下面 RETURNING 里的派生子查询给出（与 fetchSession/listSessions 同一份片段）。
-  const res = await pool.query(
-    `INSERT INTO chat_sessions (user_id, cwd, title, title_source)
-     VALUES ($1, $2, $3, $4)
-     RETURNING id, user_id, project_id, cwd, title, title_source, ${llm.sessionBoundModelSelectSql('chat_sessions.user_id')}, status, last_seq, created_at, updated_at`,
-    [userId, cwd, title ?? '', titleSource],
-  );
-  return rowToSession(res.rows[0]);
+  // PR #1396 复审 nit 2：`log` 入参必须透传给 createSubjectSession（只读票复验拒答审计的告警面）。
+  return createSubjectSession(pool, { userId, subjectType, subjectId, mode, title, subjectDeps, config, log });
 }
 
 /**

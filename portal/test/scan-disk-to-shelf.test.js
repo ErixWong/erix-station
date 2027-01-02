@@ -1,0 +1,409 @@
+// #270102-29：扫描建书架（M1 `scanApplicationsFromDisk`）+ 旧 cwd 驱动路径退役（M2）。
+// 纪律（AGENTS §4）：假 pool + 真 tmp 盘（mkdtemp 同用例内闭环 rm，tmp-hygiene 口径），零真库零 PG。
+// 期望全部钉字面量：SQL 形状、cwd 值形状（`~/projects/<D>` → `~/projects/<appId>`）、响应形状。
+import test, { afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createServer } from '../src/http.js';
+import { cookieSettings } from '../src/config.js';
+import * as auth from '../src/auth.js';
+import { FakePool } from './fake-pool.js';
+import { scanApplicationsFromDisk, APPLICATION_ID_RE, ApplicationError } from '../src/applications.js';
+import { createSession, validateRunCwd, SessionError } from '../src/sessions.js';
+
+const tmpDirs = [];
+function mkTmp(prefix) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+}
+afterEach(() => {
+  while (tmpDirs.length > 0) fs.rmSync(tmpDirs.pop(), { recursive: true, force: true });
+});
+
+const ROOT = '/srv/erix/users';
+const OWNER = '11111111-1111-1111-1111-111111111111';
+
+/** 假 pool：按「SQL 片段 → 处理器」插入序首个命中派发（口径同 applications.test.js）；calls 记全量 SQL。 */
+function makePool(handlers = {}) {
+  const calls = [];
+  const run = (sql, params) => {
+    calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), params });
+    for (const [key, fn] of Object.entries(handlers)) {
+      if (sql.includes(key)) {
+        if (typeof fn === 'function') return fn(params, calls);
+        if (Array.isArray(fn)) return { rows: fn, rowCount: fn.length };
+        return fn;
+      }
+    }
+    return { rows: [], rowCount: 1 };
+  };
+  return {
+    calls,
+    query: async (sql, params) => run(sql, params),
+    connect: async () => ({ query: async (sql, params) => run(sql, params), release() {} }),
+  };
+}
+
+/** 造一个真 tmp 的 projects 根：dirs 建目录，files 建文件，symlinks 建指向别处的软链。 */
+function makeProjectsRoot({ dirs = [], files = [], symlinks = [] } = {}) {
+  const root = mkTmp('station-scan-userspace-');
+  const projects = path.join(root, 'alice', 'projects');
+  fs.mkdirSync(projects, { recursive: true });
+  for (const d of dirs) fs.mkdirSync(path.join(projects, d), { recursive: true });
+  for (const f of files) fs.writeFileSync(path.join(projects, f), 'x');
+  for (const [name, target] of symlinks) fs.symlinkSync(target, path.join(projects, name));
+  return { root, projects };
+}
+
+const factsWithRemote = JSON.stringify({
+  partial: false, git_available: true, outer_repo_covered: true, truncated_repos: [],
+  repos: [{ rel: '', branch: 'main', push_state: 'synced', check_state: 'ok', head_sha: 'a'.repeat(40) }],
+});
+const factsNoRemote = JSON.stringify({
+  partial: false, git_available: true, outer_repo_covered: true, truncated_repos: [],
+  // git-light 契约：detached/no_upstream/no_remote/never_fetched 全部折叠成 unknown（'no_remote' 从未是值）。
+  repos: [{ rel: '', branch: null, push_state: 'unknown', check_state: 'ok', head_sha: null }],
+});
+
+/** 按 cwd 派发快照行的 pool 片段处理器。 */
+function snapshotHandler(byCwd) {
+  return (params) => {
+    const row = byCwd[params[1]];
+    return { rows: row === undefined ? [] : [{ facts: row }], rowCount: row === undefined ? 0 : 1 };
+  };
+}
+
+test('M1：有远端 git 快照的目录 ⇒ 建为 project、目录改名为新短 ID、四表 cwd 重指、审计同事务', async () => {
+  const { root, projects } = makeProjectsRoot({ dirs: ['legacy-shop'] });
+  const inserted = [];
+  const repoint = [];
+  const audits = [];
+  const pool = makePool({
+    'SELECT id FROM applications': { rows: [], rowCount: 0 },
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({ '~/projects/legacy-shop': factsWithRemote }),
+    'INSERT INTO applications': (params) => { inserted.push(params); return { rows: [], rowCount: 1 }; },
+    'UPDATE chat_sessions SET cwd': (params) => { repoint.push(['chat_sessions', params]); return { rows: [], rowCount: 2 }; },
+    'UPDATE macro_assignments SET cwd': (params) => { repoint.push(['macro_assignments', params]); return { rows: [], rowCount: 0 }; },
+    'UPDATE port_observations SET cwd': (params) => { repoint.push(['port_observations', params]); return { rows: [], rowCount: 1 }; },
+    'UPDATE git_light_snapshots SET cwd': (params) => { repoint.push(['git_light_snapshots', params]); return { rows: [], rowCount: 1 }; },
+    'INSERT INTO audit_log': (params) => { audits.push(params); return { rows: [], rowCount: 1 }; },
+  });
+  const out = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+
+  assert.equal(out.errors.length, 0, JSON.stringify(out.errors));
+  assert.equal(out.created.length, 1);
+  const [c] = out.created;
+  assert.equal(c.display_name, 'legacy-shop');
+  assert.equal(c.renamed_from, 'legacy-shop');
+  assert.equal(c.kind, 'project');
+  assert.equal(c.kind_reason, 'snapshot_remote_git');
+  assert.ok(APPLICATION_ID_RE.test(c.id), `id 必须是应用短 ID：${c.id}`);
+  assert.equal(c.cwd_implicit_dir_check ?? undefined, undefined); // 形状钉子：条目恰为声明的键
+  assert.deepEqual(Object.keys(c).sort(), ['display_name', 'id', 'kind', 'kind_reason', 'renamed_from']);
+
+  // 目录真的被改名：旧名消失、新名存在（真盘）。
+  assert.ok(!fs.existsSync(path.join(projects, 'legacy-shop')));
+  assert.ok(fs.statSync(path.join(projects, c.id)).isDirectory());
+
+  // 注册行：status=active（理由长注释在函数头），display_name=原目录名。
+  assert.equal(inserted.length, 1);
+  const [id, displayName, icon, owner, kind, status, summary] = inserted[0];
+  assert.equal(id, c.id);
+  assert.equal(displayName, 'legacy-shop');
+  assert.equal(icon, null);
+  assert.equal(owner, OWNER);
+  assert.equal(kind, 'project');
+  assert.equal(status, 'active');
+  assert.equal(summary, null);
+
+  // 四表重指：值形状逐表钉 `~/projects/<D>` → `~/projects/<id>`（chat_sessions/macro_assignments 按 user_id，
+  // port_observations/git_light_snapshots 按 fde_id）；git_light_snapshots 的 UPDATE 前必有同键 DELETE（防 PK 冲突）。
+  const byTable = Object.fromEntries(repoint);
+  assert.deepEqual(byTable.chat_sessions, [OWNER, `~/projects/${c.id}`, '~/projects/legacy-shop']);
+  assert.deepEqual(byTable.macro_assignments, [OWNER, `~/projects/${c.id}`, '~/projects/legacy-shop']);
+  assert.deepEqual(byTable.port_observations, [OWNER, `~/projects/${c.id}`, '~/projects/legacy-shop']);
+  assert.deepEqual(byTable.git_light_snapshots, [OWNER, `~/projects/${c.id}`, '~/projects/legacy-shop']);
+  const sqls = pool.calls.map((q) => q.sql);
+  const delIdx = sqls.findIndex((s) => s.startsWith('DELETE FROM git_light_snapshots'));
+  const updIdx = sqls.findIndex((s) => s.startsWith('UPDATE git_light_snapshots SET cwd'));
+  assert.ok(delIdx >= 0 && updIdx > delIdx, 'git_light_snapshots 必须先删新 cwd 位陈行再 UPDATE');
+
+  // 审计：复用既有动作，details 恰为 registry 白名单三键。
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0][1], 'user.application_created');
+  assert.equal(audits[0][2], c.id);
+  assert.deepEqual(JSON.parse(audits[0][3]), { kind: 'project', display_name: 'legacy-shop', status: 'active' });
+});
+
+test('M1：无快照 ⇒ 保守 playground + kind_reason=no_snapshot；有快照无远端证据 ⇒ playground + snapshot_no_remote', async () => {
+  const { root } = makeProjectsRoot({ dirs: ['no-snap', 'no-remote'] });
+  const pool = makePool({
+    'SELECT id FROM applications': { rows: [], rowCount: 0 },
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({ '~/projects/no-remote': factsNoRemote }),
+  });
+  const out = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  assert.equal(out.errors.length, 0, JSON.stringify(out.errors));
+  const byName = Object.fromEntries(out.created.map((c) => [c.display_name, c]));
+  assert.equal(byName['no-snap'].kind, 'playground');
+  assert.equal(byName['no-snap'].kind_reason, 'no_snapshot');
+  assert.equal(byName['no-remote'].kind, 'playground');
+  assert.equal(byName['no-remote'].kind_reason, 'snapshot_no_remote');
+  // facts 以对象（pg jsonb 解析形状）下发时同判据（不能只吃字符串形状）。
+  const { root: root2 } = makeProjectsRoot({ dirs: ['obj-shape'] });
+  const pool2 = makePool({
+    'SELECT id FROM applications': { rows: [], rowCount: 0 },
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({
+      '~/projects/obj-shape': JSON.parse(factsWithRemote),
+    }),
+  });
+  const out2 = await scanApplicationsFromDisk({ pool: pool2, userSpaceRoot: root2, actorId: OWNER, fdeName: 'alice' });
+  assert.equal(out2.created[0].kind, 'project');
+  assert.equal(out2.created[0].kind_reason, 'snapshot_remote_git');
+});
+
+test('M1：隐藏目录 / symlink / 非目录 / 已注册目录被跳过（reason 逐格钉）', async () => {
+  const { root } = makeProjectsRoot({
+    dirs: ['.hidden', 'registered', 'fresh'],
+    files: ['loose-file'],
+    symlinks: [['link-out', '/etc']],
+  });
+  const pool = makePool({
+    'SELECT id FROM applications': [{ id: 'registered' }],
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({}),
+  });
+  const out = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  const byDir = Object.fromEntries(out.skipped.map((s) => [s.dir, s.reason]));
+  assert.equal(byDir['.hidden'], 'hidden');
+  assert.equal(byDir['link-out'], 'symlink');
+  assert.equal(byDir['loose-file'], 'not_a_directory');
+  assert.equal(byDir.registered, 'already_registered');
+  assert.equal(out.created.length, 1); // 只有 fresh 被收编
+  assert.equal(out.created[0].display_name, 'fresh');
+});
+
+test('M1：幂等——再扫一次 created 为空（已收编目录全部 already_registered）', async () => {
+  const { root } = makeProjectsRoot({ dirs: ['once'] });
+  const registered = [];
+  const pool = makePool({
+    'SELECT id FROM applications': () => ({ rows: registered.map((id) => ({ id })), rowCount: registered.length }),
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({}),
+    'INSERT INTO applications': (params) => { registered.push(params[0]); return { rows: [], rowCount: 1 }; },
+  });
+  const a = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  assert.equal(a.created.length, 1);
+  const b = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  assert.deepEqual(b.created, []);
+  assert.equal(b.skipped.length, 1);
+  assert.equal(b.skipped[0].reason, 'already_registered');
+  assert.equal(b.skipped[0].dir, a.created[0].id);
+});
+
+test('M1：失败隔离——改名失败不落行；单目录事务失败只毒掉自己，其它目录照常收编', async () => {
+  const { root, projects } = makeProjectsRoot({ dirs: ['doomed', 'badaudit', 'good'] });
+  const realRename = fs.renameSync.bind(fs);
+  const fsImpl = {
+    readdirSync: (p, o) => fs.readdirSync(p, o),
+    lstatSync: (p) => fs.lstatSync(p),
+    renameSync: (a, b) => {
+      if (path.basename(a) === 'doomed') { const e = new Error(`EXDEV: cross-device link not permitted '${a}'`); e.code = 'EXDEV'; throw e; }
+      return realRename(a, b);
+    },
+  };
+  const pool = makePool({
+    'SELECT id FROM applications': { rows: [], rowCount: 0 },
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({}),
+    // badaudit 的事务在审计腿爆：行回滚（假 pool 无真事务，验的是「该目录进 errors、不进气 created」）。
+    'INSERT INTO audit_log': (params) => {
+      if (JSON.parse(params[3]).display_name === 'badaudit') throw new Error('audit boom');
+      return { rows: [], rowCount: 1 };
+    },
+  });
+  const out = await scanApplicationsFromDisk({ pool, fsImpl, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  assert.equal(out.created.length, 1, JSON.stringify(out));
+  assert.equal(out.created[0].display_name, 'good');
+  const errByDir = Object.fromEntries(out.errors.map((e) => [e.dir, e]));
+  assert.equal(errByDir.doomed.code, 'EXDEV', '改名失败：真实 errno 上招');
+  assert.equal(errByDir.badaudit.message, 'audit boom', '审计失败只毒掉自己这个目录');
+  assert.equal(out.errors.length, 2);
+  // doomed 保持原名（rename 先败 ⇒ 什么都没发生，也没有 INSERT）。
+  assert.ok(fs.existsSync(path.join(projects, 'doomed')));
+  const insertForDoomed = pool.calls.filter((q) => q.sql.startsWith('INSERT INTO applications') && q.params[1] === 'doomed');
+  assert.equal(insertForDoomed.length, 0, '改名失败 ⇒ 不落行');
+  // badaudit：改名已成而落行失败 ⇒ 留下的是「有目录无行」（§2.1 正常态，可再扫收编），绝非「行在目录不在」。
+  const badauditId = pool.calls.find((q) => q.sql.startsWith('INSERT INTO applications') && q.params[1] === 'badaudit').params[0];
+  assert.ok(fs.statSync(path.join(projects, badauditId)).isDirectory());
+});
+
+test('M1：目标目录位已被占 ⇒ 记 target_exists，不改名不落行（宁可漏收编不可覆盖）', async () => {
+  const { root, projects } = makeProjectsRoot({ dirs: ['collide'] });
+  // 让新 ID 的 lstat 命中：伪造 fsImpl 只对新路径撒谎。
+  const fsImpl = {
+    readdirSync: (p, o) => fs.readdirSync(p, o),
+    lstatSync: (p) => (p.startsWith(path.join(projects, 'app_')) ? { isDirectory: () => true } : fs.lstatSync(p)),
+    renameSync: () => { throw new Error('rename 不该被调到'); },
+  };
+  const pool = makePool({
+    'SELECT id FROM applications': { rows: [], rowCount: 0 },
+    'SELECT facts FROM git_light_snapshots': snapshotHandler({}),
+  });
+  const out = await scanApplicationsFromDisk({ pool, fsImpl, userSpaceRoot: root, actorId: OWNER, fdeName: 'alice' });
+  assert.equal(out.created.length, 0);
+  assert.equal(out.errors.length, 1);
+  assert.equal(out.errors[0].code, 'target_exists');
+  assert.ok(fs.existsSync(path.join(projects, 'collide')), '目录不许被动过');
+});
+
+test('M1：鉴权边界——无工位 400；只扫自己工位（路径由 fdeName 派生，projects 根不存在 ⇒ 空扫描）', async () => {
+  const { root } = makeProjectsRoot({});
+  const pool = makePool({});
+  await assert.rejects(
+    () => scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: null }),
+    (e) => e instanceof ApplicationError && e.code === 'fde_name_required' && e.httpStatus === 400,
+  );
+  // 别人的工位（本 tmp 里不存在该目录）⇒ 空扫描不炸。
+  const out = await scanApplicationsFromDisk({ pool, userSpaceRoot: root, actorId: OWNER, fdeName: 'bob' });
+  assert.deepEqual(out, { created: [], skipped: [], errors: [] });
+});
+
+// ── M2：旧 cwd 驱动路径退役 ─────────────────────────────────────────────────
+
+test('M2 createSession：缺 subject_type ⇒ 400 validation_failed（details.field=subject_type）；空白串同拒', async () => {
+  const pool = makePool({});
+  for (const blank of [undefined, null, '', '   ']) {
+    await assert.rejects(
+      () => createSession(pool, { userId: OWNER, projectId: undefined, subjectType: blank }),
+      (e) => e instanceof SessionError && e.code === 'validation_failed' && e.httpStatus === 400
+        && e.details?.field === 'subject_type',
+      `缺 subject_type 必须 400（got ${JSON.stringify(blank)}）`,
+    );
+  }
+});
+
+test('M2 createSession：带 cwd/project_id ⇒ 400（details.field=cwd + retired 键）；不再查工位、不再 mkdir', async () => {
+  const pool = makePool({});
+  await assert.rejects(
+    () => createSession(pool, { userId: OWNER, projectId: '~/projects/foo', config: { userSpaceRoot: ROOT } }),
+    (e) => e instanceof SessionError && e.code === 'validation_failed'
+      && e.details?.field === 'cwd' && Array.isArray(e.details?.retired) && e.details.retired.join() === 'cwd,project_id',
+  );
+  // 旧 mkdir 腿的两条前置查询（active 用户 fde_name + userSpaceRoot 判缺）不许再出现——退役判据先于一切。
+  assert.deepEqual(pool.calls, [], '带退役键时必须直接拒，不发出任何 SQL（旧实现会先查 fde_name 再 ensureDirSafe）');
+});
+
+test('M2 createSession：subject 形态照常走解析器（INSERT 带 subject 三键，零 mkdir 前置查询）', async () => {
+  const APP = 'app_2abcdefg3hjkmnpq';
+  const inserted = [];
+  const pool = makePool({
+    'INSERT INTO chat_sessions': (params) => {
+      inserted.push(params);
+      return { rows: [{ id: 's1', user_id: OWNER, project_id: null, cwd: `~/projects/${APP}`, title: '', title_source: 'auto', model: null, status: 'active', last_seq: 0, created_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    },
+  });
+  const subjectDeps = {
+    getApplication: async () => ({ id: APP, owner_user_id: OWNER, kind: 'playground', status: 'active' }),
+    getUser: async () => ({ id: OWNER, supervisor_id: null, status: 'active' }),
+  };
+  const dto = await createSession(pool, {
+    userId: OWNER, projectId: undefined, subjectType: 'application', subjectId: APP, mode: 'writable',
+    title: 't', subjectDeps, config: { userSpaceRoot: ROOT },
+  });
+  assert.equal(dto.cwd, `~/projects/${APP}`);
+  assert.equal(inserted.length, 1);
+  const params = inserted[0];
+  assert.equal(params[1], `~/projects/${APP}`); // cwd 由解析器派生
+  assert.equal(params[4], 'application');
+  assert.equal(params[5], APP);
+  assert.equal(params[6], 'writable');
+  // 旧「＋新建目录」腿的 fde_name 预检（writable 主体根本不需要工位）不得出现。
+  assert.equal(pool.calls.filter((q) => /fde_name FROM users/.test(q.sql)).length, 0);
+});
+
+test('M2 validateRunCwd：~/projects/foo 拒；~/projects/<合法短 ID> 过（绝对折叠支同闸）', () => {
+  const APP = 'app_2abcdefg3hjkmnpq';
+  assert.equal(validateRunCwd(`~/projects/${APP}`, {}), `~/projects/${APP}`);
+  assert.throws(() => validateRunCwd('~/projects/foo', {}),
+    (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'cwd');
+  assert.throws(() => validateRunCwd(`${ROOT}/alice/projects/foo`, { userSpaceRoot: ROOT, fdeName: 'alice' }),
+    (e) => e instanceof SessionError && e.code === 'validation_failed' && e.details?.field === 'cwd');
+  assert.equal(validateRunCwd(`${ROOT}/alice/projects/${APP}`, { userSpaceRoot: ROOT, fdeName: 'alice' }), `~/projects/${APP}`);
+});
+
+// ── M2 HTTP 面：GET /api/dirs ⇒ 410 dirs_api_retired；POST /api/sessions 的退役入参在 HTTP 层同样 400 ──
+
+const HTTP_FDE = {
+  id: OWNER, login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alice',
+  auth_source: 'local', status: 'active',
+};
+const HTTP_TOKEN = 'tok-scan-shelf';
+
+async function startServer() {
+  const userspace = mkTmp('station-scan-http-');
+  const staticDir = mkTmp('station-scan-static-');
+  const pool = new FakePool({ users: [{ ...HTTP_FDE }] });
+  pool.sessions.push({
+    id: 'ls-scan', user_id: OWNER, token_hash: auth.hashToken(HTTP_TOKEN),
+    created_at: new Date(), expires_at: new Date(Date.now() + 86_400_000), last_seen_at: new Date(), revoked_at: null,
+  });
+  const config = {
+    cookie: cookieSettings('dev-scan', 604800),
+    sessionTtlSeconds: 604800,
+    sessionRenewIntervalSeconds: 3600,
+    loginRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 100, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    totp: { issuer: 'erix-station-test', digits: 6, period: 30, window: 1 },
+    dockerHost: 'tcp://127.0.0.1:1', staticDir,
+    userSpaceRoot: userspace, fdeUid: process.getuid?.() ?? 1000, fdeGid: process.getgid?.() ?? 1000,
+    fileUploadMaxBytes: 32 * 1024 * 1024,
+  };
+  const server = createServer({
+    pool, config, docker: null,
+    llmGateway: { async listCredentials() { return { credentials: [] }; }, async listModels() { return { data: [] }; } },
+    log: { error: () => {}, warn: () => {}, log: () => {} },
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    cookie: `${config.cookie.name}=${HTTP_TOKEN}`,
+    close: () => new Promise((res) => server.close(res)),
+  };
+}
+
+test('M2 HTTP：GET /api/dirs ⇒ 410 dirs_api_retired（照 project_api_retired 先例，登录腿）', async () => {
+  const s = await startServer();
+  try {
+    const res = await fetch(`${s.base}/api/dirs`, { headers: { cookie: s.cookie } });
+    assert.equal(res.status, 410);
+    const body = await res.json();
+    assert.equal(body.error.code, 'dirs_api_retired');
+    assert.match(body.error.message, /书架|\/api\/applications/);
+  } finally { await s.close(); }
+});
+
+test('M2 HTTP：POST /api/sessions 缺 subject ⇒ 400 subject_type；带 cwd ⇒ 400 retired；都不落 SQL 之外的 mkdir', async () => {
+  const s = await startServer();
+  try {
+    const hit = async (body) => {
+      const res = await fetch(`${s.base}/api/sessions`, {
+        method: 'POST',
+        headers: { cookie: s.cookie, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, error: (await res.json())?.error };
+    };
+    const noSubject = await hit({ title: 'x' });
+    assert.equal(noSubject.status, 400);
+    assert.equal(noSubject.error.details?.field, 'subject_type');
+    const withCwd = await hit({ cwd: '~/projects/foo' });
+    assert.equal(withCwd.status, 400);
+    assert.equal(withCwd.error.details?.field, 'cwd');
+    assert.deepEqual(withCwd.error.details?.retired, ['cwd', 'project_id']);
+    const withProjectId = await hit({ project_id: '~/projects/foo' });
+    assert.equal(withProjectId.status, 400);
+    assert.equal(withProjectId.error.details?.field, 'cwd');
+  } finally { await s.close(); }
+});
