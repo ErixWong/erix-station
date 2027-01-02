@@ -1504,7 +1504,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 - Body `{text?, tools?}`；**只要带了 `text`，`tools` 必传**（每次 run 的调用方工具声明，见设计草案 §6.1）。必须带 `Idempotency-Key` 头（走现有 `idempotency_keys` 账本）。
 - ⇒ `202 {session_id, run_id?, state}`。
-- 错误：`400 validation_failed`、`401 unauthorized`、`403 forbidden`、`409 llm_not_configured`、`409 llm_model_not_found`、`409 idempotency_key_reuse`（同 key 已完成但请求体不同，§1.4）、`409 idempotency_conflict`（并发同 key 未收敛，`retryable: true`）、`429 rate_limited`。
+- 错误：`400 validation_failed`、`401 unauthorized`、`403 forbidden`、`409 llm_not_configured`、`409 llm_model_not_found`、`409 idempotency_key_reuse`（同 key 已完成但请求体不同，§1.4）、`409 idempotency_conflict`（并发同 key 未收敛，`retryable: true`）、`429 rate_limited`（**三道**闸共用这个码：每令牌请求限流、每 owner 4 个并发 portal run 上限，以及——issue #270102-25——每令牌同时活跃 portal run 上限（默认 4，可在管理台 §4.21 改，键 `agent_api.max_active_runs_per_token`）；只有令牌那一道的响应体带 `details = {scope: 'token', limit, active}`）。
 
 #### 2.18.2 `POST /api/agent/sessions/:id/messages` — 继续 session
 
@@ -4613,7 +4613,7 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 （迁移 `0046`，key-value，`value jsonb`），**优先级 `DB > env > 默认`**；底座（读侧/写侧/覆盖层、
 六条硬口径）见 `portal/src/runtime-settings.js` 头注释与 issue #677 P1。
 
-**已迁的旋钮（二十一格）**（其余旋钮归 P3 逐批迁；本表行集合与 registry 键集合一致，由判据 RS-48 钉住）：
+**已迁的旋钮（二十二格）**（其余旋钮归 P3 逐批迁；本表行集合与 registry 键集合一致，由判据 RS-48 钉住）：
 
 | key | env 兜底位 | 值域 | `applyMode` | 生效点 |
 | --- | --- | --- | --- | --- |
@@ -4638,8 +4638,9 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 | `artifact.capture_budget_ms` | `ERIX_ARTIFACT_CAPTURE_BUDGET_MS` | 整数 `1000..3600000` 毫秒（默认 `60000`；runner 侧只要求正整数，区间上界由管理台闸） | `restart` | 同上：建容器时现读并注入容器 env ⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
 | `mcp.config_timeout_ms` | `ERIX_MCP_CONFIG_TIMEOUT_MS` | 整数 `1000..600000` 毫秒（默认 `10000`；只影响容器内 agent 启动，不影响 portal 本体） | `restart` | 同上：建容器时现读并注入容器 env ⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
 | `agentd.capacity` | `ERIX_AGENTD_CAPACITY` | 整数 `1..64` 路（默认 `2`；每路 = 一个完整 worker，上界 64 是管理台天花板，runner 侧不设区间） | `restart` | 同上：建容器时现读并注入容器 env ⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
+| `agent_api.max_active_runs_per_token` | **无**——刻意不设 env 兜底位（注册表条目的 env 槽是空串，于是 env 那一档永远算「没给」），生效两档 `DB > 默认` | 整数 `1..64` 个 run（默认 `4`；`0` 非法：一个永远建不出 run 的令牌该被吊销，而不是被调成 0；上界 64 与 `agentd.capacity` 共用那个管理台天花板） | `hot` | agent-api 两个建 run 端点**在开事务之前**现读，计数在同一事务的 owner advisory 锁之后 ⇒ 保存后的下一次建 run 就用新值（本进程立刻、跨副本最多 5 秒）；与硬编码的「每 owner 4 个并发 portal run」叠加，取更严的那个；超限 ⇒ `429 rate_limited` 且 `details.scope = 'token'`（§2.18.1；`docs/design/agent-api.md` §7.3） |
 
-二十一格共用同一套机件（`parse`/`validate`/5s 缓存/在飞合并/写路径失效），差别只在「谁在什么时候读它」。
+二十二格共用同一套机件（`parse`/`validate`/5s 缓存/在飞合并/写路径失效），差别只在「谁在什么时候读它」。
 
 后三格（#677 P3 第六批：三个循环的空闲退避上限）也是同一套机件，但是**三份独立实例**（各自一份
 缓存与在飞槽）：共用一份就是「保存开户那格的上限，把对账那一格的缓存一起抹掉」。现读位置是
