@@ -752,6 +752,11 @@ test('B-1① 本 FDE 有 active claim ⇒ 改块 409 port_block_has_active_claim
     'claim 的 allocation 行不得被改块扫成 released（那会让 claim 指向已释放行）');
   assert.equal(store.live('u-alice').length, PREVIEW_PORT_COUNT + 1, '10 预览 + 1 claim 行都还活着');
   assert.deepEqual(store.outbox.route, [], '零入队（路由没被动过）');
+  // 重包链：portalloc 抱的是「裸 Error + code」，不映到 HttpError 就是 **500**（与文档的 409 不一致）。
+  const httpSrc = fs.readFileSync(new URL('../src/http.js', import.meta.url), 'utf8');
+  assert.match(httpSrc,
+    /err\?\.code === 'port_block_has_active_claims'[\s\S]{0,200}new HttpError\(409, 'port_block_has_active_claims'/,
+    'http.js 的改块重包链缺 port_block_has_active_claims ⇒ 409 的映射（漏了就是 500，文档写的是 409）');
 });
 
 test('B-1② pending claim 同样拒绝（预留也占位）；revoked claim 不拦（既有行为逐字不变）', async () => {

@@ -657,6 +657,10 @@ export async function resolveFdeByName(clientOrPool, fdeName) {
  *
  * ⚠ 本查询跑在**改块事务内**（与后面的释放语句同一个事务 / 同一语句快照），不是事务外「先查后开事务」：
  * 后者在两步之间新落一个 claim，释放语句依旧会扫到它。
+
+ * ⚠ **只有改块需要这道预检**：`ensureFdePreviewPorts`（开户 / 补齐）全文件零 `UPDATE port_allocations`，
+ * insert-only ⇒ 它**不可能**释放 claim 的行；撞到 claim 占着的号时 `ON CONFLICT … DO NOTHING` 直接跳过那条
+ * （而候选块本身也选不到那个号——全局占用把 claim 行算作占位）。所以开户路径不需要、也不该加这道闸。
  *
  * @throws `port_block_has_active_claims`（409）
  */
