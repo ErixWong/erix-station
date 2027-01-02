@@ -196,9 +196,10 @@ class AdminPool extends FakePool {
     // #1011：删了旧的 `SELECT 1 FROM users WHERE email` 分支——新 SQL 文案是
     // `SELECT 1 FROM users WHERE lower(email) = lower($1)`，该子串已不命中（死分支）；
     // email 占用预检统一由下面那个按小写比的 handler 接住（createUser / updateUser 两条都适配）。
-    if (sql.includes('SELECT id, status FROM users WHERE fde_name')) {
+    if (sql.includes('FROM users WHERE fde_name') && sql.includes('FOR UPDATE')) {
+      // copilot B4：createUser 的重名锁查现在取 `account_type`（建后不可变的判据）⇒ 假池按 SQL 说的回。
       const user = this.users.find((u) => u.fde_name === params[0]);
-      return { rows: user ? [{ id: user.id, status: user.status }] : [] };
+      return { rows: user ? [{ id: user.id, status: user.status, account_type: user.account_type ?? 'human' }] : [] };
     }
     if (sql.includes('SELECT git_host_id, token_ref FROM fde_git_accounts')) {
       const account = this.gitAccounts.find((item) => item.fde_id === params[0]);
@@ -835,6 +836,74 @@ test('admin 用户管理：同名 disabled FDE 原行重新激活、清凭据并
   } finally {
     await close();
   }
+});
+
+// copilot 独立验收 B4：停用行重激活必须同类型才允许——`account_type` 建后不可变，而重激活 UPDATE
+// 不写这列 ⇒ human 请求顶停用 service 行会重活出一个「登录闸按 account_type 拒登」的账号（用户懵）。
+test('copilot B4：停用 service 行 + human 建号 ⇒ 409 account_type_immutable，绝不静默重激活', async () => {
+  const disabledService = {
+    ...FDE_USER,
+    id: 'b0000000-0000-4000-8000-000000000051',
+    login: 'svc-reviewer-old',
+    email: 'svc-old@example.test',
+    fde_name: 'svc-seat',
+    status: 'disabled',
+    disabled_at: new Date(),
+    account_type: 'service',
+  };
+  const { base, cookie, pool, close } = await startAdminServer({ seed: { users: [ADMIN, disabledService] } });
+  try {
+    const res = await fetch(`${base}/api/admin/users`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        login: 'human-new', display_name: 'New Human', password: 'secret-pass-9',
+        email: 'human-new@example.test', fde_name: 'svc-seat', git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM,
+      }),
+    });
+    assert.equal(res.status, 409, 'human 建号不得顶停用 service 行');
+    const body = await res.json();
+    assert.equal(body.error.code, 'account_type_immutable', '错误码沿用既有 account_type_immutable');
+    assert.match(body.error.message, /service/);
+    const row = pool.users.find((u) => u.fde_name === 'svc-seat');
+    assert.equal(row.status, 'disabled', '被拒的建号不得把停用行重激活');
+    assert.equal(row.login, 'svc-reviewer-old', '停用行一字不动');
+    // 线上错误体只带按 locale 挑好的 message（#1031 pickMessage：en 不外露）；英文腿的自带性由
+    // admin.js 抛出点的 `en:` 保证——这里改成扫源码钉住（与本文件既有 i18n 断言同法）。
+    const adminSrc = fs.readFileSync(new URL('../src/admin.js', import.meta.url), 'utf8');
+    const at = adminSrc.indexOf("'account_type_immutable', `fde_name ${seatName} 是一个停用的");
+    assert.ok(at > 0, 'B4 的新护栏必须存在');
+    assert.match(adminSrc.slice(at, at + 1200), /en: `fde_name \$\{seatName\} belongs to a retired/, '英文腿自带（#803）');
+  } finally { await close(); }
+});
+
+test('copilot B4 对照组：停用 human 行 + human 建号 ⇒ 照旧重激活成功（account_type 不变仍是 human）', async () => {
+  const disabledHuman = {
+    ...FDE_USER,
+    id: 'b0000000-0000-4000-8000-000000000052',
+    login: 'alice-old',
+    email: 'alice-old2@example.test',
+    fde_name: 'alice-comeback',
+    status: 'disabled',
+    disabled_at: new Date(),
+    account_type: 'human',
+  };
+  const { base, cookie, pool, close } = await startAdminServer({ seed: { users: [ADMIN, disabledHuman] } });
+  try {
+    const res = await fetch(`${base}/api/admin/users`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        login: 'alice-new', display_name: 'Alice Back', password: 'secret-pass-9',
+        email: 'alice-new@example.test', fde_name: 'alice-comeback', git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM,
+      }),
+    });
+    assert.equal(res.status, 201, '同类型（human←停用 human 行）重激活是既有合法路径');
+    const row = pool.users.find((u) => u.fde_name === 'alice-comeback');
+    assert.equal(row.status, 'active');
+    assert.equal(row.login, 'alice-new');
+    assert.equal(row.account_type ?? 'human', 'human', '重激活不改 account_type（建后不可变）');
+  } finally { await close(); }
 });
 
 test('admin 用户管理：显式启用 TOTP 时一次性下发种子与 URI，审计不含种子', async () => {

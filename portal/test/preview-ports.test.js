@@ -456,7 +456,10 @@ test('④ 搬迁事务顺序：BEGIN < 旧行 UPDATE < grant UPDATE < INSERT×10
   });
   assert.deepEqual(store.seq, [
     'BEGIN',
-    // ⓪ B-1（PR #1408 复审）：活 claim 预检——它必须在事务内、且在释放语句之前。
+    // ⓪a copilot B3：与 claim 路径同一把每 FDE advisory 锁——必须在活 claim 预检与释放之前取到，
+    //     否则「预检看到无 claim → 并发 claimPort 提交 → 本事务按 FDE 批量释放」会拆掉新 claim 的 allocation。
+    'SELECT pg_advisory_xact_lock(hashtext($1))',
+    // ⓪b B-1（PR #1408 复审）：活 claim 预检——它必须在事务内、且在释放语句之前。
     'SELECT id, port,',
     'SELECT DISTINCT port',
     'SELECT DISTINCT port',
@@ -467,7 +470,13 @@ test('④ 搬迁事务顺序：BEGIN < 旧行 UPDATE < grant UPDATE < INSERT×10
     'INSERT INTO materialize_revisions',
     'INSERT INTO materialize_outbox',
     'COMMIT',
-  ], '事务内语句必须逐条同序（route 先、materialize 后；派生链在 COMMIT 之前）');
+  ], '事务内语句必须逐条同序（FDE 锁在预检/释放之前；route 先、materialize 后；派生链在 COMMIT 之前）');
+  // copilot B3 单独点名：锁语句必须在释放语句之前发出（深比较已钉，这里另钉一根可读的钉子）。
+  assert.ok(store.seq.indexOf('SELECT pg_advisory_xact_lock(hashtext($1))')
+    < store.seq.findIndex((x) => x.startsWith('UPDATE port_allocations')), '锁必须先于释放');
+  // 锁键必须与 port-claims.js#lockFde 同一拼法（同一把锁由同一个键保证；两处分字面量 ⇒ 这里防漂）。
+  const claimSrc = fs.readFileSync(new URL('../src/port-claims.js', import.meta.url), 'utf8');
+  assert.match(claimSrc, /`port-claims:\$\{fdeId\}`/, 'port-claims 的锁键拼法变了就得同步改 portalloc');
 });
 
 test('④ 旧行被释放但未命中任何 grant：撤权语句**无条件照发**（#252：不再挂在「本次释放了行」上）、命中 0 行、不报错', async () => {
@@ -644,8 +653,8 @@ test('⑧ 幂等：目标块 == 当前块 → changed:false 且零 SQL 写（没
   assert.deepEqual(store.outbox.materialize, [], '零入队');
   assert.equal(store.seq.filter((x) => x.startsWith('UPDATE')).length, 0);
   assert.equal(store.seq.filter((x) => x.startsWith('INSERT')).length, 0);
-  assert.equal(store.countTx('COMMIT'), 1, '幂等路径也要正常收尾（BEGIN + 活 claim 预检 + 两条占用取数 + COMMIT）');
-  assert.deepEqual(store.seq, ['BEGIN', 'SELECT id, port,', 'SELECT DISTINCT port', 'SELECT DISTINCT port', 'COMMIT']);
+  assert.equal(store.countTx('COMMIT'), 1, '幂等路径也要正常收尾（BEGIN + FDE 锁 + 活 claim 预检 + 两条占用取数 + COMMIT）');
+  assert.deepEqual(store.seq, ['BEGIN', 'SELECT pg_advisory_xact_lock(hashtext($1))', 'SELECT id, port,', 'SELECT DISTINCT port', 'SELECT DISTINCT port', 'COMMIT']);
   assert.equal(store.rows.length, PREVIEW_PORT_COUNT, '总行数不变');
 });
 
@@ -746,7 +755,8 @@ test('B-1① 本 FDE 有 active claim ⇒ 改块 409 port_block_has_active_claim
   assert.equal(store.countTx('COMMIT'), 0, '必须回滚');
   assert.equal(store.countTx('ROLLBACK'), 1);
   assert.deepEqual(store.writes, [], '预检在任何写之前拦住 ⇒ 连一条 UPDATE 都没发（不靠 ROLLBACK 兜）');
-  assert.equal(store.seq[1], 'SELECT id, port,', '预检是事务内的**第一条**取数（在两次占用取数之前）');
+  assert.equal(store.seq[1], 'SELECT pg_advisory_xact_lock(hashtext($1))', 'copilot B3：事务内第一条就是与 claim 同款的 FDE 锁');
+  assert.equal(store.seq[2], 'SELECT id, port,', '预检是锁后的**第一条**取数（在两次占用取数之前）');
   assert.deepEqual(store.clone(), before, '零释放：port_allocations 与调用前逐字段一致');
   assert.equal(store.rows.find((r) => r.id === 'pa-claim').state, 'allocated',
     'claim 的 allocation 行不得被改块扫成 released（那会让 claim 指向已释放行）');

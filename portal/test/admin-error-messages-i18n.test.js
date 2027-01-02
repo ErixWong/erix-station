@@ -297,7 +297,8 @@ test('#1031 手搓 last_admin（provisioner / offboarding）自带中文 + en �
     ['provisioner.js', '没有 active 管理员', 'this is the last active administrator'],
     ['offboarding.js', '没有 active 管理员', 'this is the last active administrator'],
   ]) {
-    const src = fs.readFileSync(path.join('portal/src', file), 'utf8');
+    // 相对 import.meta 解析（原来写 cwd 相对 'portal/src'：`cd portal && node --test` 下直接 ENOENT）。
+    const src = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
     const at = src.indexOf("err.code = 'last_admin'");
     assert.ok(at > 0, `${file} 应有 last_admin 手搓错误`);
     // 往前 6 行内必须同时出现中文 message 与 err.en

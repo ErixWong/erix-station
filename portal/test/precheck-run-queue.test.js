@@ -232,7 +232,9 @@ function makePool(store) {
           trigger_kind: r.trigger_kind ?? null,
           // RETURNING 点了 review_kind 才回这列（与真库同一纪律：漏列 ⇒ 门禁看不见 ⇒ 用例必红）
           ...(s.includes('review_kind') ? { is_review_job: isReviewRun(r) } : {}),
-          max_rounds: null, review_only: null,
+          // copilot B1：真库这列是 `(r.run_state ->> 'host_review_only')::boolean AS review_only`——
+          // 假池按 SQL 说的做（从 run_state 取），否则「ticket 导出 review_only:true」这条判据在假库里假绿。
+          max_rounds: null, review_only: r.run_state?.host_review_only === true ? true : null,
         }],
       };
     }],
@@ -256,7 +258,10 @@ function makeService(store, { head = HEAD } = {}) {
     pool,
     gitHost: { async readBranchHead() { return head; } },
     now: () => new Date('2026-01-01T00:00:00Z'),
-    readSnapshot: async () => ({ snapshot_available: true, partial: false, repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced' }] }),
+    readSnapshot: async () => ({ snapshot_available: true, partial: false, repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced', head_sha: HEAD }] }),
+    // B-1（PR #1421）后发布窗口复核腿缺省改读原表（readLocalGitFacts）；本文件只钉排队/领取/回写，
+    // 事实形状归 application-releases.test.js ⇒ 注入原表形状的零副作用假件（head 钉到 HEAD）。
+    readDriftFacts: async () => ({ present: true, fresh: true, reason: 'ok', has_commit: true, head_sha: HEAD, clean: true }),
     log: { log() {}, warn() {} },
     userSpaceRoot: '/fake-userspace', fs: makeStagingNoopFs(),
   });
@@ -276,7 +281,7 @@ function seedReviewJob(store, { runId = REVIEW_RUN, reviewerCaller } = {}) {
   const sessionId = 'sess-review-1';
   const owner = reviewerCaller === true ? REVIEWER_UID : OWNER;
   store.sessions.push({ id: sessionId, user_id: owner, cwd: precheckReviewCwd(REVIEWER_UID, APP_ID), subject_type: 'application', subject_id: APP_ID, mode: 'review', last_seq: 1 });
-  store.runs.push({ id: runId, session_id: sessionId, status: 'queued', trigger_kind: 'synthetic', run_state: { [PRECHECK_REVIEW_RUN_KEY]: PRECHECK_REVIEW_RUN_KIND, release_id: 'rel_x', commit_sha: HEAD, source_branch: 'main' } });
+  store.runs.push({ id: runId, session_id: sessionId, status: 'queued', trigger_kind: 'synthetic', run_state: { [PRECHECK_REVIEW_RUN_KEY]: PRECHECK_REVIEW_RUN_KIND, host_review_only: true, release_id: 'rel_x', commit_sha: HEAD, source_branch: 'main' } });
   store.queue.push({ id: 'q-review', run_id: runId, container_id: REVIEWER_CONTAINER, status: 'pending', attempts: 0, max_attempts: 3, claim_token: null, owner_container_id: null, lease_until: null, claimed_at: null, created_at: 1 });
   store.messages.push({ id: 'm-review', run_id: runId, session_id: sessionId, role: 'user', content: '评审作业', seq: 1 });
   const release = {
@@ -323,6 +328,10 @@ test('预检通过 ⇒ 评审作业进既有 run_queue + precheck_run_id 关联 
   assert.equal(run.status, 'queued');
   assert.equal(run.trigger_kind, 'synthetic');
   assert.equal(run.run_state[PRECHECK_REVIEW_RUN_KEY], PRECHECK_REVIEW_RUN_KIND);
+  // copilot 独立验收 B1：评审 run 的只读隔离必须入队就声明（键名与 internal.js claim SQL 的
+  // `(r.run_state ->> 'host_review_only')` 逐字同）——链路：run_state → ticket.review_only →
+  // agentd RUN_REVIEW_ONLY=1 → worker 工具面只剩只读三件套（无 shell/写/端口）。
+  assert.equal(run.run_state.host_review_only, true, '评审 run 必须声明 host_review_only（§3.5 只读面的唯一开关）');
   assert.equal(run.run_state.release_id, out.release.id);
   assert.equal(run.run_state.commit_sha, HEAD);
   assert.equal(run.run_state.source_branch, 'main');
@@ -406,6 +415,9 @@ test('reviewer 容器领评审作业 ⇒ 成功（ticket + claimed + attempts=1�
   assert.equal(ticket.run.id, runId);
   assert.equal(ticket.run.attempt, 1);
   assert.equal(ticket.run.cwd, precheckReviewCwd(REVIEWER_UID, APP_ID));
+  // copilot 独立验收 B1（ticket 腿）：入队写的 host_review_only 必须经 claim SQL 导出成票面的
+  // review_only:true（下游 agentd 仅认这个才置 RUN_REVIEW_ONLY='1'；worker 工具面由此收窄）。
+  assert.equal(ticket.run.review_only, true, '评审作业 ticket 必须带 review_only:true');
   // BLOCKER-1：ticket 的 `project.name` 对 projects_ro 形态**不承重**（runner 先匹配只读形态，
   // 绝不拿 project.name 去拼目录）；这里钉住「它是原样透传的全路径」，免人误以为它被剥了前缀。
   assert.equal(ticket.run.project.name, ticket.run.cwd);
@@ -437,6 +449,7 @@ test('人类容器领普通作业 ⇒ 成功（旧行为零变化）', async () 
     container: { id: HUMAN_CONTAINER, user_id: OWNER }, user: humanUser, capacity: 1, holdMs: 10,
   });
   assert.equal(ticket.run.id, runId);
+  assert.equal(ticket.run.review_only, null, '普通作业未声明 host_review_only ⇒ 票面 review_only 恒 null（不把只读面漏给普通 run）');
 });
 
 test('同类优先：reviewer 同时有普通与评审作业 ⇒ 领走评审作业（不被异类卡队头）', async () => {
@@ -526,4 +539,32 @@ test('完整闭环：申请 → 入队 → reviewer 领走 → 终态通过 ⇒ 
   assert.equal(s.store.audit.map((a) => a.action).join(','),
     'user.release_requested,user.release_precheck_ran,run.claim,user.release_precheck_ran',
     '入队 → 领取（既有 run.claim 审计）→ 终态回写，四步都要有账');
+});
+
+// ---------------------------------------------------------------------------
+// copilot 独立验收 B1：只读隔离整链的源码钉（入队 run_state 的数据断言见 ①；ticket 导出断言见 ③）。
+// 这里钉剩下的两侧：portal claim SQL 的键名、runner 的 env 下行与 worker 的工具面收窄。
+// 跨侧读源码是本文件既有纪律（`parseProjectsRoRunCwd` 同一手法）；任何一环掉线 ⇒ 对应正则变红。
+// ---------------------------------------------------------------------------
+
+test('copilot B1：host_review_only → claim SQL → RUN_REVIEW_ONLY → worker 只读装配，逐环钉死', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { REVIEW_ONLY_TOOL_NAMES } = await import('../../runner/lib/review-tools.js');
+  // ① portal claim SQL：键名必须与 enqueuePrecheckReviewRun 写的逐字同（漂一个字符 ⇒ review_only 恒 null）。
+  const internalSrc = readFileSync(new URL('../src/internal.js', import.meta.url), 'utf8');
+  assert.match(internalSrc, /\(r\.run_state ->> 'host_review_only'\)::boolean AS review_only/,
+    'internal.js 的 review_only 导出 SQL 变了 ⇒ 同步评审作业链');
+  // ② agentd：仅 `=== true` 才置 RUN_REVIEW_ONLY='1'（区分「没声明」与「声明关」）。
+  const agentdSrc = readFileSync(new URL('../../runner/agentd.js', import.meta.url), 'utf8');
+  assert.match(agentdSrc, /runStart\?\.review_only === true[\s\S]{0,80}childEnv\.RUN_REVIEW_ONLY = '1'/);
+  // ③ worker：审查 run 的 registry 与 baseToolSchemas 两处装配点共用只读过滤（少一处 = 没改）。
+  const workerSrc = readFileSync(new URL('../../runner/worker.js', import.meta.url), 'utf8');
+  assert.match(workerSrc, /executors: reviewOnly \? filterReviewExecutors\(fileTools\.executors\)/,
+    'registry 装配点必须过 filterReviewExecutors（审查 run 不给 shell）');
+  assert.match(workerSrc, /schemas: reviewOnly \? filterReviewSchemas\(fileTools\.schemas\)/,
+    'registry 的 schemas 装配点必须过 filterReviewSchemas');
+  assert.match(workerSrc, /const portTools = \(reviewOnly \|\| isSubagent\) \? null : createPortTools/,
+    '审查 run 不给端口工具');
+  // ④ 工具面事实源：只读三件套，§3.5「docs 只读、只看 staging 副本」的字面落点（无 shell/无写/无端口）。
+  assert.deepEqual([...REVIEW_ONLY_TOOL_NAMES].sort(), ['readFile', 'searchText', 'tree']);
 });

@@ -28,10 +28,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   createApplicationReleases, createGitHostReader,
-  evaluatePreconditions, checkDocsGate, RELEASE_DEFAULT_BRANCH, RELEASE_PRECHECK_RERUN,
+  evaluatePreconditions, evaluatePublishWindowDrift, checkDocsGate, RELEASE_DEFAULT_BRANCH, RELEASE_PRECHECK_RERUN,
   settlePrecheckRunOutcome, PRECHECK_REVIEW_RUN_KIND,
 } from '../src/application-releases.js';
 import { getPlatformCredentialPath } from '../src/git-credential.js';
+import { projectGitLightFacts } from '../src/gitlight.js'; // B-1 复现判据：钉住「灯投影键集合不含 head_sha」这个根因
 // 评审暂存（切片 7 最后一环）：预检通过腿入队前会发布只读副本（宿主 fs），终态回写会删副本；
 // 本文件只钉假库流程，磁盘形状归 reviewer-staging.test.js——用零副作用桩固定发布/移除，与真盘解耦。
 import { makeStagingNoopFs } from './fake-staging-fs.js';
@@ -49,9 +50,21 @@ function sqlErr(code, constraint) { const e = new Error(constraint); e.code = co
 function cleanFacts(overrides = {}) {
   return {
     snapshot_available: true, partial: false,
-    repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced', ...overrides.root }],
+    // head_sha 默认钉到 HEAD：发布窗口 TOCTOU 复核（copilot B2）要求事实的 root.head_sha === 钉死 commit；
+    // 缺格的存量夹具会在复核腿 fail-closed ⇒ 这里按契约补齐（internal.js GIT_LIGHT_REPO_FIELDS 含 head_sha）。
+    repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced', head_sha: HEAD, ...overrides.root }],
     ...overrides.top,
   };
+}
+
+/** `git_light_snapshots.facts` **原表行**的形状（写侧契约 internal.js#GIT_LIGHT_REPO_FIELDS，head_sha 只在这里有；灯投影不含）。 */
+function rawGitFacts(sha = HEAD, rootOver = {}) {
+  return { repos: [{ rel: '', branch: 'main', check_state: 'ok', no_commits: false, head_sha: sha, tracked_count: 0, untracked_count: 0, push_state: 'synced', ...rootOver }] };
+}
+
+/** `readLocalGitFacts` 的输出形状（B-1 后发布窗口复核腿的缺省数据面）。 */
+function localFacts(sha = HEAD, over = {}) {
+  return { present: true, fresh: true, reason: 'ok', has_commit: true, head_sha: sha, clean: true, ...over };
 }
 
 function makeDocs(commitSha) {
@@ -80,6 +93,10 @@ function makeStore(over = {}) {
     seatAbsent: false,
     sessions: [], runs: [], queue: [], msgs: [],
     hideInflight: false,   // 模拟「预检看不见、INSERT 撞 23505」的并发窗口
+    // B-1（PR #1421）：发布窗口复核腿缺省走 `readLocalGitFacts`（真读 `git_light_snapshots` 原表）⇒ 假库要能回原表行。
+    // 缺省行新鲜（相对 svc 假钟 2026-01-01）且 head_sha 钉到 HEAD ⇒ 既有 happy path 在缺省数据面下照走。
+    gitSnapshot: { fde_id: OWNER, cwd: `~/projects/${APP_ID}`, received_at: new Date('2026-01-01T00:00:00Z'), facts: rawGitFacts() },
+    containerRow: null, // 只有不注入 readSnapshot（走真缺省 readGitLightSnapshot）的用例才需要
     failNoOnce: false,     // 模拟 approved UPDATE 第一次撞 (app, release_no) 23505
     failNoConstraint: null, // 发号 UPDATE 撞的约束名（缺省 app_no_uq；注入异名验证「不重试不翻码」）
     failOtherUq: false,    // INSERT release 撞异约束 23505（验证不按「任意 23505」翻在飞码）
@@ -181,6 +198,13 @@ function makeFakePool(store) {
     }],
     // ---- M2：评审作业入队（reviewer 工位 + session/run/message/queue）与终态回写 ----
     [(s) => s.includes('JOIN containers c ON c.user_id = u.id'), () => ({ rows: store.seatAbsent ? [] : [store.reviewerSeat] })],
+    // B-1：缺省数据面的两条读 SQL（gitlight-snapshot.js：原表快照 + 容器存活），让真读取器在假库上可跑。
+    [(s) => s.startsWith('SELECT facts, received_at FROM git_light_snapshots'), (s, p) => ({
+      rows: store.gitSnapshot && store.gitSnapshot.fde_id === p[0] && store.gitSnapshot.cwd === p[1]
+        ? [{ facts: store.gitSnapshot.facts, received_at: store.gitSnapshot.received_at }]
+        : [],
+    })],
+    [(s) => s.includes('FROM containers WHERE user_id = $1 AND status'), () => ({ rows: store.containerRow ? [store.containerRow] : [] })],
     [(s) => s.startsWith('INSERT INTO chat_sessions'), (s, p) => {
       // 参数就四个（title/cwd/origin/subject_type/mode 与 'active'/'reviewer'/'application'/'review' 都是 SQL 字面量）
       const row = { id: p[0], user_id: p[1], project_id: null, title: p[2], status: 'active', cwd: p[3], origin: 'reviewer', subject_type: 'application', subject_id: p[4], mode: 'review', last_seq: 0 };
@@ -375,6 +399,34 @@ async function toPendingApproval(svcObj, { actorId = OWNER, passed = true, note 
 // ---------------------------------------------------------------------------
 // 纯判据
 // ---------------------------------------------------------------------------
+
+// copilot 独立验收 B2（纯判据）：发布窗口 TOCTOU 复核的五条 fail-closed 分支 + 干净未漂放行。
+test('evaluatePublishWindowDrift：head_sha 漂/缺格/变脏/换分支/快照不可用都报漂移；干净且 head_sha==commit 才 null', () => {
+  assert.equal(evaluatePublishWindowDrift(cleanFacts(), { sourceBranch: 'main', commitSha: HEAD }), null);
+  const driftCases = [
+    [cleanFacts({ root: { head_sha: HEAD2 } }), /已漂/],
+    [cleanFacts({ root: { head_sha: undefined } }), /head_sha/],
+    [cleanFacts({ root: { tracked_count: 1 } }), /不再干净/],
+    [cleanFacts({ root: { untracked_count: 3 } }), /不再干净/],
+    [cleanFacts({ root: { branch: 'dev' } }), /分支/],
+    [cleanFacts({ top: { snapshot_available: false } }), /不可用/],
+    [null, /不可用/],
+  ];
+  for (const [facts, re] of driftCases) {
+    const msg = evaluatePublishWindowDrift(facts, { sourceBranch: 'main', commitSha: HEAD });
+    assert.ok(typeof msg === 'string' && msg.length > 0, '漂移必须给人可读描述（进 precheck_note）');
+    assert.match(msg, re);
+  }
+});
+
+test('copilot B2：入队评审作业的 run_state 带 host_review_only:true（评审 run 只读隔离的开关）', async () => {
+  const t = svc();
+  t.store.docs = makeDocs(HEAD);
+  const out = await t.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out.precheck.outcome, 'queued');
+  const run = t.store.runs.find((r) => r.id === out.precheck.review_run_id);
+  assert.equal(run.run_state.host_review_only, true, '缺这键 ⇒ ticket.review_only 恒 null ⇒ worker 拿到全套工具（B1 回归）');
+});
 
 test('evaluatePreconditions：七条判据各钉字面 reason（含快照不可用与 partial 的 fail-closed）', () => {
   const ok = evaluatePreconditions(cleanFacts(), { sourceBranch: 'main' });
@@ -584,6 +636,116 @@ test('文档门禁失败 ⇒ precheck_failed + note + 开 issue（合流后可�
   // 门禁没过就不许进审批队列（§9.2：precheck 与 docs gate 都过了才能批）
   const err = await rejects(s.service.decideRelease({ releaseId: out.release.id, decision: 'approved', actorId: ADMIN }));
   assert.equal(err.code, 'release_bad_status');
+});
+
+// copilot 独立验收 B2（TOCTOU 事实腿集成）+ PR #1421 B-1：复核腿不再吃灯投影（投影无 head_sha，生产缺省面恒拒）
+// ——缺省直读 `git_light_snapshots` 原表 facts（`readLocalGitFacts`）。这两条用例改用**真实缺省数据面**
+// （假库原表行）控制窗口里的变化，而不是往复核腿注入假对象（那正是 B-1 的假绿根源）。
+test('copilot B2：预置条件后原表 facts 的 HEAD 已漂离钉死 commit ⇒ 发布窗口复核 fail-closed（不入队/不开 issue/审计留痕）', async () => {
+  const t = svc();
+  t.store.docs = makeDocs(HEAD);
+  // 预置条件腿（注入的灯投影）仍干净；发布副本后的复核腿现查原表 ⇒ 窗口里 owner 的 run 把 HEAD 漂到了 HEAD2。
+  t.store.gitSnapshot = { ...t.store.gitSnapshot, facts: rawGitFacts(HEAD2) };
+  const out = await t.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out.precheck.outcome, 'failed', '预置条件过了但发布窗口复核飘红 ⇒ 整次预检记 failed');
+  assert.match(out.precheck.note, /TOCTOU 复核未通过/);
+  assert.match(out.precheck.note, /已漂/);
+  assert.equal(out.release.status, 'precheck_failed');
+  assert.equal(t.store.queue.length, 0, '评审作业未入队（副本带新内容而任务带旧 SHA，不可信）');
+  assert.equal(t.store.issues.length, 0, '窗口竞态不是 owner 的新处置动作 ⇒ 不开 issue（口径同发布失败腿）');
+  const audit = t.store.audit.filter((a) => a.action === 'user.release_precheck_ran').at(-1);
+  assert.equal(audit.details.outcome, 'toctou_recheck_failed');
+
+  // 重跑自愈：原表事实回到钉死 HEAD ⇒ 同一单子重新预检能入队。
+  t.store.releases[0].status = 'pending_precheck';
+  t.store.gitSnapshot = { ...t.store.gitSnapshot, facts: rawGitFacts(HEAD) };
+  const retry = await t.service.runPlatformPrecheck({ releaseId: out.release.id, actorId: OWNER });
+  assert.equal(retry.outcome, 'queued', '事实恢复 ⇒ 重跑能入队（fail-closed 不是一棒子打死）');
+});
+
+test('copilot B2：发布窗口内工作区变脏（原表 facts tracked_count>0）⇒ 同一条复核腿 fail-closed', async () => {
+  const t = svc();
+  t.store.docs = makeDocs(HEAD);
+  t.store.gitSnapshot = { ...t.store.gitSnapshot, facts: rawGitFacts(HEAD2, { tracked_count: 2 }) };
+  const out = await t.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out.precheck.outcome, 'failed');
+  assert.match(out.precheck.note, /不再干净/);
+  assert.equal(t.store.queue.length, 0);
+});
+
+// ── PR #1421 B-1（BLOCKER）回归：复核腿曾吃灯投影 DTO——`gitlight.js#projectRepo` 键集合固定**不含** head_sha
+// ⇒ 生产缺省数据面（http.js 不注入 readSnapshot ⇒ readGitLightSnapshot）恒命中「没有 head_sha 格」⇒ 每次发布预检
+// 被拒、评审作业永不入队。修法：复核腿缺省改吃 `application-transitions.js#readLocalGitFacts` 的原表形状。 ──
+test('B-1 复现判据（评审实跑的那条）：同一份原表 facts（head_sha=HEAD2、干净、push synced）⇒ 预置条件腿过，但旧复核面（灯投影）恒报「没有 head_sha 格」；新缺省面（原表）过', () => {
+  const facts = rawGitFacts(HEAD2);
+  const clock = Date.parse('2026-01-01T00:00:00Z');
+  const dto = projectGitLightFacts(facts, { cwd: `~/projects/${APP_ID}`, receivedAt: clock, now: () => clock + 1000 });
+  assert.deepEqual(evaluatePreconditions(dto, { sourceBranch: 'main' }), { ok: true }, '预置条件腿吃灯投影没问题（它不需要 head_sha）');
+  assert.equal(dto.repos[0].head_sha, undefined, '根因钉住：灯投影键集合里没有 head_sha 格，拿它复核就是恒拒');
+  assert.match(evaluatePublishWindowDrift(dto, { sourceBranch: 'main', commitSha: HEAD2 }), /head_sha 格/);
+  assert.equal(evaluatePublishWindowDrift(localFacts(HEAD2), { sourceBranch: 'main', commitSha: HEAD2 }), null, '新缺省面（原表 facts 形状）同一条事实过');
+});
+
+test('evaluatePublishWindowDrift（原表 facts 形状 = readLocalGitFacts 输出）：reason 非 ok/脏/缺 head_sha/head_sha 不一致都拒；ok+干净+等于钉死 commit 才 null', () => {
+  assert.equal(evaluatePublishWindowDrift(localFacts(), { sourceBranch: 'main', commitSha: HEAD }), null);
+  const cases = [
+    [{ present: false, fresh: false, reason: 'no_snapshot' }, /不可确认（reason=no_snapshot）/],
+    [{ present: true, fresh: false, reason: 'stale' }, /reason=stale/],
+    [{ present: true, fresh: true, reason: 'no_repo' }, /reason=no_repo/],
+    [{ present: true, fresh: true, reason: 'unchecked', check_state: 'unreadable' }, /reason=unchecked/],
+    [localFacts(HEAD, { clean: false }), /不再干净/],
+    [localFacts(HEAD, { head_sha: null }), /head_sha 格/],
+    [localFacts(HEAD2), /已漂/],
+  ];
+  for (const [facts, re] of cases) {
+    const msg = evaluatePublishWindowDrift(facts, { sourceBranch: 'main', commitSha: HEAD });
+    assert.ok(typeof msg === 'string' && msg.length > 0, '漂移必须给人可读描述（进 precheck_note）');
+    assert.match(msg, re);
+  }
+});
+
+test('B-1 回归自查（真实缺省数据面，零读取器注入）：申请→预检→复核→入队走通；head_sha 不一致/过期/无快照全 fail-closed', async () => {
+  const mkSvc = ({ pinnedHead = HEAD, rawHead = HEAD, receivedAgoMs = 1_000, snapshot = true, readSnapshot = null } = {}) => {
+    const store = makeStore();
+    store.docs = makeDocs(HEAD); // 钉死的是 HEAD（gitHost 恒回 HEAD）
+    store.containerRow = { status: 'running', last_heartbeat: new Date() }; // readGitLightSnapshot 判存活走真实墙钟
+    store.gitSnapshot = snapshot
+      ? { fde_id: OWNER, cwd: `~/projects/${APP_ID}`, received_at: new Date(Date.now() - receivedAgoMs), facts: rawGitFacts(rawHead) }
+      : null;
+    const { pool, store: _s } = makeFakePool(store);
+    const service = createApplicationReleases({
+      pool,
+      gitHost: { async readBranchHead() { return pinnedHead; } },
+      log: { log() {}, warn() {} },
+      userSpaceRoot: '/fake-userspace', fs: makeStagingNoopFs(),
+      ...(readSnapshot ? { readSnapshot } : {}), // ⚠ 不传 ⇒ 预置条件腿也是真缺省 readGitLightSnapshot
+    });
+    return { service, store };
+  };
+  // ① 缺省面 happy path（B-1 前这里恒 precheck_failed「没有 head_sha 格」）
+  const s1 = mkSvc();
+  const out1 = await s1.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out1.precheck.outcome, 'queued', '缺省数据面正常路径必须走通（别又造出一条恒拒）');
+  assert.equal(out1.release.status, 'pending_precheck');
+  assert.equal(s1.store.queue.length, 1, '评审作业真的入了队');
+  // ② 原表 head_sha ≠ 钉死 commit ⇒ 复核 fail-closed（预置条件腿看不见 head_sha，不会提前拦）
+  const s2 = mkSvc({ rawHead: HEAD2 });
+  const out2 = await s2.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out2.precheck.outcome, 'failed');
+  assert.match(out2.precheck.note, /已漂/);
+  assert.equal(s2.store.queue.length, 0);
+  // ③④ 复核腿遇过期/无快照 ⇒ fail-closed（预置条件腿注入干净假件，把变量隔离到复核腿）
+  const clean = async () => cleanFacts();
+  const s3 = mkSvc({ receivedAgoMs: 10 * 60_000, readSnapshot: clean });
+  const out3 = await s3.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out3.precheck.outcome, 'failed');
+  assert.match(out3.precheck.note, /reason=stale/);
+  assert.equal(s3.store.queue.length, 0);
+  const s4 = mkSvc({ snapshot: false, readSnapshot: clean });
+  const out4 = await s4.service.requestRelease({ applicationId: APP_ID, actorId: OWNER });
+  assert.equal(out4.precheck.outcome, 'failed');
+  assert.match(out4.precheck.note, /reason=no_snapshot/);
+  assert.equal(s4.store.queue.length, 0);
 });
 
 test('重跑预检：远端头漂移 ⇒ precheck_failed 留原因；不可达 fail-closed 同样留原因；attempts 递增', async () => {

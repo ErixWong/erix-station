@@ -17,7 +17,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createApplicationReleases, settlePrecheckRunOutcome } from '../src/application-releases.js';
-import { REVIEWER_COPY_EXCLUDES, projectsRoContainerCwd } from '../src/projects-ro.js';
+import { REVIEWER_COPY_EXCLUDES, projectsRoContainerCwd, publishReviewerReviewCopy } from '../src/projects-ro.js';
+import { makeStagingNoopFs } from './fake-staging-fs.js';
 
 const OWNER = 'u-owner';
 const OWNER_FDE = 'alice';
@@ -67,7 +68,7 @@ function seedWorld({ src = 'ok' } = {}) {
   return { srcDir };
 }
 
-const cleanFacts = () => ({ snapshot_available: true, partial: false, repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced' }] });
+const cleanFacts = (over = {}) => ({ snapshot_available: true, partial: false, repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced', head_sha: HEAD, ...over }] });
 const makeDocs = () => ['overview', 'requirements', 'design', 'operations'].map((t) => ({ application_id: APP_ID, doc_type: t, content_md: `# ${t}`, source_commit: HEAD }));
 
 function makeStore() {
@@ -241,6 +242,9 @@ function makeHarness({ src = 'ok' } = {}) {
     gitHost: { async readBranchHead() { return HEAD; } },
     now: () => new Date('2026-01-01T00:00:00Z'),
     readSnapshot: async () => cleanFacts(),
+    // B-1（PR #1421）后复核腿缺省读原表 facts（readLocalGitFacts）；本文件钉磁盘副本形状，事实形状归
+    // application-releases.test.js ⇒ 注入原表形状的零副作用假件（head 钉到 HEAD）。
+    readDriftFacts: async () => ({ present: true, fresh: true, reason: 'ok', has_commit: true, head_sha: HEAD, clean: true }),
     log: { log() {}, warn() {} },
     userSpaceRoot: USERSPACE,
     fs, // 真 fs：磁盘形状就是本切片的判据本体
@@ -383,6 +387,7 @@ test('无工位腿不受暂存影响（seat 缺席 ⇒ 连副本都不发布，�
     gitHost: { async readBranchHead() { return HEAD; } },
     now: () => new Date('2026-01-01T00:00:00Z'),
     readSnapshot: async () => cleanFacts(),
+    readDriftFacts: async () => ({ present: true, fresh: true, reason: 'ok', has_commit: true, head_sha: HEAD, clean: true }),
     log: { log() {}, warn() {} },
     userSpaceRoot: USERSPACE, fs,
   });
@@ -390,4 +395,47 @@ test('无工位腿不受暂存影响（seat 缺席 ⇒ 连副本都不发布，�
   assert.equal(out.precheck.outcome, 'waiting_reviewer');
   assert.ok(!fs.existsSync(path.join(USERSPACE, REVIEWER_FDE, 'projects_ro', REVIEWER_UID)), '无工位 ⇒ 不发布副本（发布只属于有座的通过腿）');
   assert.match(out.precheck.note, /reviewer 工位/);
+});
+
+// ---------------------------------------------------------------------------
+// copilot 独立验收 B2（复制侧）：cpSync 期间 owner 的 run 改工作区 ⇒ 复制完复算的源签名与复制前
+// 不一致 ⇒ 重试一次；仍在变 ⇒ `reviewer_copy_source_drift` 抛错（调用方走既有 fail-closed 腿）。
+// ---------------------------------------------------------------------------
+
+/** 包一层假 fs：`cpSync` 每跑一次就把源根的 stat 结果推进一格（模拟复制期间的目录写入）。 */
+function makeDriftFs({ changesAfterFirstCopy = Infinity }) {
+  let copyCount = 0;
+  let stamps = 0;
+  const base = makeStagingNoopFs();
+  return {
+    ...base,
+    statSync: () => ({ mtimeMs: stamps, size: 0 }),
+    cpSync: (...args) => {
+      copyCount += 1;
+      base.cpSync(...args);
+      // 第一次复制后源根 mtime 必变；第二次起按参数决定是否继续变（Infinity=一直变，1=只撞一次）。
+      if (copyCount === 1 || copyCount < changesAfterFirstCopy) stamps += 1000;
+    },
+  };
+}
+
+test('copilot B2：复制期间源目录一直在变 ⇒ 重试一次后抛 reviewer_copy_source_drift（不发布可疑副本）', () => {
+  const driftFs = makeDriftFs({ changesAfterFirstCopy: Infinity });
+  assert.throws(
+    () => publishReviewerReviewCopy({
+      userSpaceRoot: USERSPACE, reviewerFdeName: REVIEWER_FDE, reviewerUserId: REVIEWER_UID,
+      ownerFdeName: OWNER_FDE, applicationId: APP_ID, fs: driftFs, log: { log() {}, warn() {} },
+    }),
+    (err) => err.name === 'ProjectsRoError' && err.code === 'reviewer_copy_source_drift'
+      && /重试一次/.test(err.message),
+  );
+});
+
+test('copilot B2：只在第一次复制时撞上源变更 ⇒ 重试一次发布成功（不因为一次抖动打死单子）', () => {
+  const driftFs = makeDriftFs({ changesAfterFirstCopy: 1 });
+  const out = publishReviewerReviewCopy({
+    userSpaceRoot: USERSPACE, reviewerFdeName: REVIEWER_FDE, reviewerUserId: REVIEWER_UID,
+    ownerFdeName: OWNER_FDE, applicationId: APP_ID, fs: driftFs, log: { log() {}, warn() {} },
+  });
+  assert.ok(out.dest.endsWith(path.join('projects_ro', REVIEWER_UID, APP_ID)), '重试成功的落点形状不变');
 });
