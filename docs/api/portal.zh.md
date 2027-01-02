@@ -1504,7 +1504,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 
 - Body `{text?, tools?}`；**只要带了 `text`，`tools` 必传**（每次 run 的调用方工具声明，见设计草案 §6.1）。必须带 `Idempotency-Key` 头（走现有 `idempotency_keys` 账本）。
 - ⇒ `202 {session_id, run_id?, state}`。
-- 错误：`400 validation_failed`、`401 unauthorized`、`403 forbidden`、`409 llm_not_configured`、`409 llm_model_not_found`、`409 idempotency_key_reuse`（同 key 已完成但请求体不同，§1.4）、`409 idempotency_conflict`（并发同 key 未收敛，`retryable: true`）、`429 rate_limited`（**三道**闸共用这个码：每令牌请求限流、每 owner 4 个并发 portal run 上限，以及——issue #270102-25——每令牌同时活跃 portal run 上限（默认 4，可在管理台 §4.21 改，键 `agent_api.max_active_runs_per_token`）；只有令牌那一道的响应体带 `details = {scope: 'token', limit, active}`）。
+- 错误：`400 validation_failed`、`401 unauthorized`、`403 forbidden`、`409 llm_not_configured`、`409 llm_model_not_found`、`409 idempotency_key_reuse`（同 key 已完成但请求体不同，§1.4）、`409 idempotency_conflict`（并发同 key 未收敛，`retryable: true`）、`429 rate_limited`（**三道**闸共用这个码：每令牌请求限流、每 owner 4 个并发 portal run 上限，以及——issue #1362——每令牌同时活跃 portal run 上限（默认 4，可在管理台 §4.21 改，键 `agent_api.max_active_runs_per_token`）；只有令牌那一道的响应体带 `details = {scope: 'token', limit, active}`）。
 
 #### 2.18.2 `POST /api/agent/sessions/:id/messages` — 继续 session
 
