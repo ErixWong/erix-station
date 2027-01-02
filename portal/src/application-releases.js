@@ -25,7 +25,8 @@
 // （line_key）重复失败不堆 open（先关旧再开新；`application_issues_eval_line_uq` 只在 evaluation_id 非空时生效，不可依赖）。
 //
 // 依赖注入（假库单测零 PG/零网络）：pool / gitHost（只读分支头客户端）/ now（时间源，0081 的
-// 时间列由应用侧写）/ readSnapshot（缺省 `gitlight-snapshot.js#readGitLightSnapshot`）/ log。
+// 时间列由应用侧写）/ readSnapshot（预置条件腿，缺省 `gitlight-snapshot.js#readGitLightSnapshot`）/
+// readDriftFacts（发布窗口复核腿，缺省 `application-transitions.js#readLocalGitFacts`，B-1）/ log。
 //
 // **M2（切片 7 后半）：评审 agent 的 run 排队已接线**——确定性预检通过**不再**直接跳
 // `pending_approval`，而是把评审作业排进**既有** `run_queue`（`enqueuePrecheckReviewRun`：一条
@@ -45,6 +46,13 @@ import { newId } from './id.js';
 import { ACTIONS } from '../shared/audit-actions.js';
 import { allocSeq } from './seq.js'; // 评审会话的输入消息要按 §7.3 同一口径发号
 import { readGitLightSnapshot } from './gitlight-snapshot.js';
+// B-1（PR #1421 评审 BLOCKER）：发布窗口 TOCTOU 复核腿要 `head_sha`，而灯投影 `gitlight.js#projectRepo`
+// 的键集合固定**不含** `head_sha`（灯 DTO 是给前端/DTO 用的）——复核腿若吃灯投影，生产缺省数据面
+// （`http.js` 不注入 `readSnapshot` ⇒ `readGitLightSnapshot`）恒判「没有 head_sha 格」⇒ 每次预检被拒、
+// 评审作业永不入队。故复核腿缺省改用 `application-transitions.js#readLocalGitFacts`（直读
+// `git_light_snapshots.facts` 原表；新鲜度与灯共用 `GIT_LIGHT_FRESH_MS` 一份口径，#1276）。
+// 无环：application-transitions 不 import application-releases（见其 import 清单）。
+import { readLocalGitFacts } from './application-transitions.js';
 // BLOCKER-1（PR #1403 评审）：评审会话的 cwd 形态**必须**是 runner 认得了的那一种，所以复用
 // `projects-ro.js` 的唯一拼法（`projectsRoContainerCwd`），绝不在本模块再拼一遍字面。
 // 评审只读副本的发布/移除（§9.2 评审暂存）同样复用 `projects-ro.js` 的拷贝机制（realpath 拒链/
@@ -347,12 +355,26 @@ export function evaluatePreconditions(dto, { sourceBranch }) {
 }
 
 /**
- * 发布窗口 TOCTOU 复核（copilot 独立验收 B2，纯函数好测）：入队评审作业前用**现查**的容器侧事实
+ * 发布窗口 TOCTOU 复核（copilot 独立验收 B2 + PR #1421 评审 B-1，纯函数好测）：入队评审作业前用**现查**的容器侧事实
  * 确认「预置条件仍然成立且工作区 HEAD 就是钉死的那个 commit」。
+ * 入参支持**两种形状**（B-1 的教训：缺省复核数据面不能是灯投影——`projectRepo` 键集合没有 head_sha 格）：
+ *  · **原表 facts 形状**（缺省复核面 `application-transitions.js#readLocalGitFacts`）：`{present, fresh, reason, has_commit, head_sha, clean}`。
+ *    fail-closed 判据：`reason !== 'ok'`（no_snapshot/stale/no_repo/unchecked）∨ `clean !== true` ∨ `head_sha !== commitSha`。
+ *    新鲜度在读取器内部按 `GIT_LIGHT_FRESH_MS` 判（与灯同口径），这里不另判；该投影不带 branch——
+ *    「head_sha 等于钉死 commit + 工作区干净」是比分支名更强的内容锚，分支/已推送仍由预置条件腿判。
+ *  · **灯 DTO 形状**（测试注入 `readSnapshot` 等现查面）：`{snapshot_available, partial, repos[]}` 原判据。
  * @returns {string|null} 漂移描述（供 fail-closed note）；`null` = 未漂移、可入队。
  */
 export function evaluatePublishWindowDrift(dto, { sourceBranch, commitSha }) {
-  if (!dto || dto.snapshot_available !== true) return '容器侧 git 事实不可用（容器不在线/无新鲜快照），无法确认发布副本期间工作区未变（fail-closed，不猜）';
+  if (!dto || typeof dto !== 'object') return '容器侧 git 事实不可用（容器不在线/无新鲜快照），无法确认发布副本期间工作区未变（fail-closed，不猜）';
+  if ('present' in dto) { // 原表 facts 形状（readLocalGitFacts；'present' 是它的形状判别键，灯 DTO 没有这格）
+    if (dto.reason !== 'ok') return `容器侧 git 事实不可确认（reason=${dto.reason}），无法确认发布副本期间工作区未变（fail-closed，不猜）`;
+    if (dto.clean !== true) return '工作区已不再干净（未提交/未跟踪非零）：副本与钉死 commit 未必一致';
+    if (typeof dto.head_sha !== 'string' || dto.head_sha.length === 0) return '事实里没有 head_sha 格（旧版上报），无法确认 HEAD 就是钉死 commit（口径同 application-transitions 的 no_commit，fail-closed）';
+    if (dto.head_sha !== commitSha) return `工作区 HEAD 已漂：事实 ${dto.head_sha} ≠ 钉死 commit ${commitSha}：副本内容未必就是被钉死的那份代码`;
+    return null;
+  }
+  if (dto.snapshot_available !== true) return '容器侧 git 事实不可用（容器不在线/无新鲜快照），无法确认发布副本期间工作区未变（fail-closed，不猜）';
   if (dto.partial === true) return '容器侧扫描未完成（partial），没有完整结论就没资格确认工作区仍干净';
   const root = (dto.repos ?? []).find((r) => r && r.rel === '');
   if (!root) return '应用目录里没有了本地仓库（事实窗口内被删/被外层仓覆盖）';
@@ -396,7 +418,10 @@ export function checkDocsGate(docs, commitSha) {
  *   只读 Git host 客户端（两种 mode 由 createGitHostReader 实现；单测注入假件）
  * @param {() => Date} [deps.now] 时间源（0081 时间列由应用侧写）
  * @param {(ctx:{fdeId:string, cwd:string}) => Promise<object>} [deps.readSnapshot]
- *   缺省 `gitlight-snapshot.js#readGitLightSnapshot`（读 `git_light_snapshots` + 判容器存活）
+ *   预置条件腿缺省 `gitlight-snapshot.js#readGitLightSnapshot`（读 `git_light_snapshots` + 判容器存活）
+ * @param {(ctx:{fdeId:string, cwd:string, nowMs:number}) => Promise<object>} [deps.readDriftFacts]
+ *   发布窗口 TOCTOU 复核腿（B-1）缺省 `application-transitions.js#readLocalGitFacts`——直读
+ *   `git_light_snapshots.facts` **原表**（`head_sha` 只在原表里有；灯投影键集合固定不含它）。
  * @param {string} [deps.userSpaceRoot] 宿主用户空间根（评审只读副本发布用；缺省 `loadConfig().userSpaceRoot`）
  * @param {object} [deps.fs] fs 实现（单测注入；缺省 node:fs）
  */
@@ -431,10 +456,12 @@ async function openPrecheckIssue(client, { applicationId, note, reason, actorId,
   return issueId;
 }
 
-export function createApplicationReleases({ pool, gitHost, now = () => new Date(), readSnapshot, log = console, userSpaceRoot = null, fs: fsImpl = fs } = {}) {
+export function createApplicationReleases({ pool, gitHost, now = () => new Date(), readSnapshot, readDriftFacts, log = console, userSpaceRoot = null, fs: fsImpl = fs } = {}) {
   if (!pool || typeof pool.query !== 'function') throw new ReleaseError('release_invalid_args', 'releases: pool required', { en: 'releases: pool is required' });
   if (!gitHost || typeof gitHost.readBranchHead !== 'function') throw new ReleaseError('release_invalid_args', 'releases: gitHost.readBranchHead required', { en: 'releases: gitHost.readBranchHead is required' });
   const readFacts = readSnapshot ?? (({ fdeId, cwd }) => readGitLightSnapshot(pool, { fdeId, cwd }));
+  // B-1：复核腿**必须**读原表 facts（灯投影没有 head_sha ⇒ 拿投影复核会让生产缺省面恒 precheck_failed、永不入队）。
+  const readWindowFacts = readDriftFacts ?? (({ fdeId, cwd, nowMs }) => readLocalGitFacts({ pool, fdeId, cwd, nowMs }));
 
   /** 角色事实（is_admin / supervisor_id / fde_name）——一次查询取全（形状同 auth.js 的 users JOIN roles）。 */
   async function loadUserFacts(clientOrPool, userId) {
@@ -779,15 +806,17 @@ export function createApplicationReleases({ pool, gitHost, now = () => new Date(
 
       // copilot 独立验收 B2 的第二条腿（TOCTOU 收窗，事实侧）：预置条件事实与钉 SHA 都发生在**发布副本
       // 之前**；若 owner 的 run 在「读事实 → cpSync → 入队」窗口里改了工作区/漂了 HEAD，副本内容就与钉住的
-      // commit 对不上。这里在发布副本**之后**、入队之前，现查 `git_light_snapshots`（读既有快照表，不跑 git，
-      // 口径同预置条件腿 D9）复核两条：① 工作区仍干净；② 事实的 root.head_sha === 钉死的 commit_sha。
+      // commit 对不上。这里在发布副本**之后**、入队之前，现查 `git_light_snapshots` 的**原表 facts**
+      // （缺省 `readLocalGitFacts`，读原表不跑 git，新鲜度与灯共用 `GIT_LIGHT_FRESH_MS` 一份口径 D9/#1276；
+      // B-1：不能读灯投影——`projectRepo` 键集合不含 head_sha，读投影会让生产缺省数据面恒判「没有 head_sha 格」）
+      // 复核两条：① 工作区仍干净；② 事实的 head_sha === 钉死的 commit_sha。
       // 不满足 ⇒ 既有 fail-closed 腿（precheck_failed + note，不入队，不开 issue：基础设施/竞态窗口，
       // 非 owner 的新处置动作；重跑预检会重新发布副本再复核）。
       // 取舍：事实是 runner 周期上报的，不是实时 git —— 这里只能保证「最后一次上报时仍一致」，把窗口从
       // 「申请→入队」收到「最后一次上报→入队」；零窗口要求 portal 跑 git，那违反 D9（平台不跑 git）。另：
       // 无 userSpaceRoot（上面跳过发布）时不复核：runner 的 existsSync fail-closed 链本就兑住那条腿。
       if (stageRoot) {
-        const factsNow = await readFacts({ fdeId: row2.owner_user_id, cwd: `~/projects/${row2.application_id}` });
+        const factsNow = await readWindowFacts({ fdeId: row2.owner_user_id, cwd: `~/projects/${row2.application_id}`, nowMs: now().getTime() });
         const drift = evaluatePublishWindowDrift(factsNow, { sourceBranch: row2.source_branch, commitSha: row2.commit_sha });
         if (drift) {
           const driftNote = `发布副本后的 TOCTOU 复核未通过（fail-closed，评审作业未入队）：${drift}`;

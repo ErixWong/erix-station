@@ -242,6 +242,9 @@ function makeHarness({ src = 'ok' } = {}) {
     gitHost: { async readBranchHead() { return HEAD; } },
     now: () => new Date('2026-01-01T00:00:00Z'),
     readSnapshot: async () => cleanFacts(),
+    // B-1（PR #1421）后复核腿缺省读原表 facts（readLocalGitFacts）；本文件钉磁盘副本形状，事实形状归
+    // application-releases.test.js ⇒ 注入原表形状的零副作用假件（head 钉到 HEAD）。
+    readDriftFacts: async () => ({ present: true, fresh: true, reason: 'ok', has_commit: true, head_sha: HEAD, clean: true }),
     log: { log() {}, warn() {} },
     userSpaceRoot: USERSPACE,
     fs, // 真 fs：磁盘形状就是本切片的判据本体
@@ -384,6 +387,7 @@ test('无工位腿不受暂存影响（seat 缺席 ⇒ 连副本都不发布，�
     gitHost: { async readBranchHead() { return HEAD; } },
     now: () => new Date('2026-01-01T00:00:00Z'),
     readSnapshot: async () => cleanFacts(),
+    readDriftFacts: async () => ({ present: true, fresh: true, reason: 'ok', has_commit: true, head_sha: HEAD, clean: true }),
     log: { log() {}, warn() {} },
     userSpaceRoot: USERSPACE, fs,
   });

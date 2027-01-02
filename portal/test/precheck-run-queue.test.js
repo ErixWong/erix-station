@@ -259,6 +259,9 @@ function makeService(store, { head = HEAD } = {}) {
     gitHost: { async readBranchHead() { return head; } },
     now: () => new Date('2026-01-01T00:00:00Z'),
     readSnapshot: async () => ({ snapshot_available: true, partial: false, repos: [{ rel: '', branch: 'main', tracked_count: 0, untracked_count: 0, push_state: 'synced', head_sha: HEAD }] }),
+    // B-1（PR #1421）后发布窗口复核腿缺省改读原表（readLocalGitFacts）；本文件只钉排队/领取/回写，
+    // 事实形状归 application-releases.test.js ⇒ 注入原表形状的零副作用假件（head 钉到 HEAD）。
+    readDriftFacts: async () => ({ present: true, fresh: true, reason: 'ok', has_commit: true, head_sha: HEAD, clean: true }),
     log: { log() {}, warn() {} },
     userSpaceRoot: '/fake-userspace', fs: makeStagingNoopFs(),
   });
