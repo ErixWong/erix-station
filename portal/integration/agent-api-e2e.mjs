@@ -401,7 +401,10 @@ test('agent-api 真机 e2e：令牌全生命周期 + 会话/工具/续话/取消
       bearer = mint?.json?.token ?? null;
       // 「响应里的 id」与「清理用的 id」必须分开（评审 cp-2701021118-6db9kf）：回查只为不留孤儿
       // 令牌，不能拿它替响应作证——201 却缺 id 仍是响应契约缺陷，必须判红而不是被假绿抹平。
-      const responseId = mint?.json?.id ?? null;
+      // 只认**非空字符串**（评审 cp-2701021127-c3aab6）：`id: ""` 过 `?? null` 会被当成「有 id」，
+      // 于是断言判红而 tokenId 是空串（falsy）⇒ finally 跳过吊销 ⇒ 令牌留在有效态。
+      const rawId = mint?.json?.id;
+      const responseId = typeof rawId === 'string' && rawId !== '' ? rawId : null;
       tokenId = responseId ?? await recoverMintTokenId(mintName); // 只供 finally 吊销用
       const recoveredNote = responseId ? ''
         : (tokenId ? '；已按 name 回查到 id，收尾会吊销' : '；按 name 回查也未找到');
