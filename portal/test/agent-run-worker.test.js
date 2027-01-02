@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 import { mapLoopEvent, toolCallDeltaPayload, createToolChannel, toToolContent, toToolErrorText, createWorkerToolSurface, createRecallBuiltin, createStoreProxyChannel, buildStoreProxy, STORE_METHODS, TOOL_PARALLEL_LIMIT, TOOL_REPLY_GRACE_MS, transcriptResumeFlag, buildWorkerRunConfig } from '../src/agent-run-worker.js';
 import { buildAgentSystemPrompt, AGENT_SYSTEM_PROMPT_VERSION, RECALL_TOOL_NAME } from '../src/agent-prompt.js';
+import { wrapUntrustedToolResult, unwrapUntrustedToolResult } from '../src/agent-untrusted.js';
 import { runToolLoop } from 'erix-agent';
 
 // ── ① 纯函数映射口径 ────────────────────────────────────────────────────────────────
@@ -209,15 +210,21 @@ test('toolChannel：缺 callId 用本地序号；limit 可注入（下限 1）�
 // 容器能力（readFile/shell/…）与其它内置（note_*/recall_ask/MCP/场景工具/delegate）一律不在。
 const FORBIDDEN_NAMES = ['readFile', 'searchText', 'tree', 'edit', 'writeFile', 'shell', 'note_take', 'note_read', 'recall_ask', 'mcp', 'scene_tools', 'delegate'];
 
-function makeSurface({ decls = [{ name: 'lookup', description: 'd', inputSchema: { type: 'object' } }], recall } = {}) {
+function makeSurface({ decls = [{ name: 'lookup', description: 'd', inputSchema: { type: 'object' } }], recall, newNonce = nonceSequence('wrapnonce') } = {}) {
   const { channel, posted } = makeChannel();
   const recallCalls = [];
   const recallImpl = recall || {
     definitions: [{ name: RECALL_TOOL_NAME, description: 'builtin', inputSchema: { type: 'object' } }],
     executeTool: async (req) => { recallCalls.push(req); return { content: '{"status":"found"}', success: true }; },
   };
-  const surface = createWorkerToolSurface({ toolDeclarations: decls, recall: recallImpl, toolChannel: channel });
+  const surface = createWorkerToolSurface({ toolDeclarations: decls, recall: recallImpl, toolChannel: channel, newNonce });
   return { surface, posted, recallCalls, channel };
+}
+
+/** 可预测的 nonce 序列（测试不依赖随机字面；形状合 `agent-untrusted` 的合形口径）。 */
+function nonceSequence(tag) {
+  let i = 0;
+  return () => `${tag}${String(i += 1).padStart(2, '0')}`;
 }
 
 test('工具面：tools = caller 声明 + recall_read；容器能力与其它内置一个都不进（§6.1）', () => {
@@ -237,7 +244,7 @@ test('工具面：tools = caller 声明 + recall_read；容器能力与其它内
 test('分发：recall_read 走内置（不碰 caller 中继），caller 走中继，未声明名兼工具错误', async () => {
   const { surface, posted, recallCalls, channel } = makeSurface();
   const req = { id: 'tu_r', name: RECALL_TOOL_NAME, input: { round: 3 } };
-  assert.deepEqual(await surface.executeTool(req), { content: '{"status":"found"}', success: true });
+  assert.deepEqual(await surface.executeTool(req), { content: wrapUntrustedToolResult('{"status":"found"}', { nonce: 'wrapnonce01' }), success: true }, 'recall 结果在出口被包（nonce 来自注入的生成器）');
   assert.deepEqual(recallCalls, [req], '内置拿到原始 req（含 callId/input）');
   assert.equal(posted.length, 0, 'recall_read 不经过 caller 中继 ⇒ 不产 tool_call 消息、主线程不写 agent_tool_calls');
 
@@ -245,11 +252,12 @@ test('分发：recall_read 走内置（不碰 caller 中继），caller 走中�
   await micro();
   assert.deepEqual(posted.map((m) => [m.type, m.callId, m.name]), [['tool_call', 'tu_c', 'lookup']], 'caller 仍走原中继');
   channel.handleResult({ callId: 'tu_c', ok: true, content: 'ok' });
-  assert.deepEqual(await p, { content: 'ok', success: true });
+  assert.deepEqual(await p, { content: wrapUntrustedToolResult('ok', { nonce: 'wrapnonce02' }), success: true }, 'caller 成功结果也被包，且 nonce 与上一次不同');
   assert.equal(recallCalls.length, 1, 'caller 工具不会被误送进 recall');
 
   const bad = await surface.executeTool({ id: 'tu_x', name: 'readFile', input: {} });
   assert.equal(bad.success, false);
+  assert.match(bad.content, /^<<<UNTRUSTED_TOOL_RESULT nonce=wrapnonce03>>>/, '未声明名的平台错误也被包（边界形状恒定）');
   assert.match(bad.content, /tool_not_declared/);
   assert.equal(posted.length, 1, '未声明名也不得被当作 caller 工具发出去');
   assert.equal(recallCalls.length, 1);
@@ -269,7 +277,7 @@ test('caller 工具的并行与 abort 语义不变（上限 4、按 callId 配�
   await micro();
   assert.equal(posted.length, TOOL_PARALLEL_LIMIT, '并行上限仍在发起侧');
   for (let i = 1; i <= TOOL_PARALLEL_LIMIT; i += 1) channel.handleResult({ callId: `c${i}`, ok: true, content: `r${i}` });
-  assert.deepEqual(await Promise.all(ps.slice(0, TOOL_PARALLEL_LIMIT)).then((rs) => rs.map((r) => r.content)), ['r1', 'r2', 'r3', 'r4']);
+  assert.deepEqual(await Promise.all(ps.slice(0, TOOL_PARALLEL_LIMIT)).then((rs) => rs.map((r) => unwrapUntrustedToolResult(r.content))), ['r1', 'r2', 'r3', 'r4'], '出口带包裹，剥回来就是原结果（配对与顺序不受包裹影响）');
   channel.rejectAll('tool call aborted');
   for (const p of ps.slice(TOOL_PARALLEL_LIMIT)) await assert.rejects(p, /abort/i);
 });
