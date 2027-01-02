@@ -58,7 +58,8 @@ test('P5：capacity 默认 1 → 2（同项目并行放行，pi 对齐；env 可
 test('#890 跨侧一致性：portal 归一的 cwd ⇒ runner resolveRunCwd 解析出同一项目目录', () => {
   const USR = '/docker/fde-station/users';
   const FDE = 'erix';
-  const name = 'demo_app';
+  // §8.5 一次性切换：目录名是应用短 ID（`app_` + 16 个 31 安全字符），任意旧目录名已被 `assertApplicationDirName` 拒。
+  const name = 'app_2abcdefg3hjkmnpq';
   const hostAbs = path.join(USR, FDE, 'projects', name); // #1216：宿主目录名 = `<fde_name>`（不带 `fde-` 前缀）
   // portal 侧：绝对 → 归一必须是 tilde（这就是跨侧唯一的可传输契约形态）。
   const normalized = validateRunCwd(hostAbs, { userSpaceRoot: USR, fdeName: FDE });
