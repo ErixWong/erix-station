@@ -251,8 +251,10 @@
 
 ### 8.5 从 cwd 驱动 session 迁移（P5 API 切换）
 
-- 迁移是**一步到位**（见 §12）：迁移指导/脚本执行后，`POST /api/sessions` 停止自动建目录、停止接受任意 `~/projects/<name>` cwd；建 session 必须传 `(subject_type, subject_id, mode)`，并拒绝未注册/未授权 subject。旧 cwd-only 端点在同一次迁移中退役；没有多版本兼容窗口。
-- 书架取代左上角目录选择器；前端工作台状态从 cwd 驱动改为 subject 绑定。
+- 切换已按裁决落地：书架（`applications` 注册表）是**唯一应用入口**。`GET /api/dirs` 退役（回 `410`，注册表改从 `/api/applications` 读），`POST /api/sessions` **只**接受 `(subject_type, subject_id, mode)` 并拒绝未注册/未授权 subject——不再接受任意 `~/projects/<name>` cwd，也不再自动建目录；手工新建目录不再是选项；左上角目录选择器移除；默认落地页就是书架。前端工作台状态从 cwd 驱动改为 subject 绑定。没有多版本兼容窗口，也没有 alias 层。
+- **书架靠扫描建立，不是手工建**：cwd 入口整体退役后，旧机器上的书架会是空的，因此用户面提供「**扫描磁盘并创建书架**」按钮（`POST /api/applications/scan`）——与 §12 的同一次扫描是同一个操作，只是从维护窗口里的脚本变成可点按钮。
+  - **扫描时的 kind 判据**：被扫的一级目录，若其本地仓库声明了远端（`.git/config` 里有 `remote.origin.url`，纯文本读，不执行 git 命令）⇒ 建为 `project`；其余一律 `playground`——没有 `.git` 的目录，以及根本没有远端的仓库。远端读不到时保持 `playground`（保守：事实不可读绝不升级为 `project`）。`display_name` = 旧目录名。
+  - **目录形态按 §2.1**：应用路径是 `~/projects/<applicationId>`，所以扫描会**把旧目录改名为新的短 ID**，并重指改名涉及的全部入库 cwd 引用（`chat_sessions.cwd`、`macro_assignments.cwd`、`port_observations.cwd`、`git_light_snapshots.cwd`——全量清单见 §12）。
 - runner 的 cwd 白名单只扩展到派生的 subject 路径（owner 可写 application 路径、supervisor `/run/erix/projects_ro/...` 路径或评审工作区）；任意绝对路径仍拒绝。
 - 既有 session 保留 ID；迁移把旧 `cwd` 映射到 application subject（能映射的），不可映射/隐藏目录 session 归为 legacy（只读/审计）。旧 cwd 深链不保留 alias 映射；迁移指导会说明。
 
@@ -337,7 +339,8 @@
 ## 12. 旧目录迁移（一步到位指导）
 
 - 提供**迁移指导/HOWTO + 脚本**，交宿主机 agent 在一个维护窗口内一步执行；**不做多阶段兼容窗口，不建 alias 表**。
-- 一步流程（写在指导里），迁移拆为 **expand → 回填 → contract** 三段，保证不在数据回填前加约束：停止/确保零活跃 run → 备份 DB + 相关目录 → **expand 段**：只应用加法迁移（新表、可空列、索引；对尚未回填的列不加 NOT NULL/CHECK/FK/unique）→ 扫 `~/projects/` 一级目录并创建 `applications` 行（`display_name` = 旧目录名，默认 `playground`）→ **把旧目录重命名为新短 ID** → 更新**全部**已存的 cwd 引用：`chat_sessions.cwd`、`macro_assignments.cwd`、`port_observations.cwd`、`git_light_snapshots.cwd`（其 PK 是 `(fde_id, cwd)`）及其他任何存了 cwd 的地方 → 按显式优先级回填 session subject：(1) 按 `origin`/macro-run 关联的 macro/review session -> `macro`；(2) 按 origin 的 evaluation/review session -> `evaluation`；(3) 其余 cwd 映射到已注册 application 的 -> `application` + `mode='writable'`；(4) 不可映射/隐藏/未知 -> `legacy`（只读/审计，无 writable run）；`session_coach` 仍是附着状态，不是 subject → **既有 `kind='subagent'` 子 session 继承其 `parent_session_id` 映射后的 subject 与 `mode`**（同一 subject；无映射父会话的孤儿 → `legacy`）→ **contract 段**：加 NOT NULL/CHECK/FK/unique 约束（单独一个迁移，仅在回填校验通过后）→ **把所有既有 port allocations 置 released**、吊销旧 preview grants、移除旧路由、按当前注册表/claim 重生成 Traefik 定义 → 既有容器一次性重建/升级以获得稳定 `projects_ro` 挂载 → 校验。
+- 一步流程（写在指导里），迁移拆为 **expand → 回填 → contract** 三段，保证不在数据回填前加约束：停止/确保零活跃 run → 备份 DB + 相关目录 → **expand 段**：只应用加法迁移（新表、可空列、索引；对尚未回填的列不加 NOT NULL/CHECK/FK/unique）→ 扫 `~/projects/` 一级目录并创建 `applications` 行（`display_name` = 旧目录名；`kind` = 被扫目录的仓库声明了远端则 `project`，否则 `playground`——见 §8.5）→ **把旧目录重命名为新短 ID** → 更新**全部**已存的 cwd 引用：`chat_sessions.cwd`、`macro_assignments.cwd`、`port_observations.cwd`、`git_light_snapshots.cwd`（其 PK 是 `(fde_id, cwd)`）及其他任何存了 cwd 的地方 → 按显式优先级回填 session subject：(1) 按 `origin`/macro-run 关联的 macro/review session -> `macro`；(2) 按 origin 的 evaluation/review session -> `evaluation`；(3) 其余 cwd 映射到已注册 application 的 -> `application` + `mode='writable'`；(4) 不可映射/隐藏/未知 -> `legacy`（只读/审计，无 writable run）；`session_coach` 仍是附着状态，不是 subject → **既有 `kind='subagent'` 子 session 继承其 `parent_session_id` 映射后的 subject 与 `mode`**（同一 subject；无映射父会话的孤儿 → `legacy`）→ **contract 段**：加 NOT NULL/CHECK/FK/unique 约束（单独一个迁移，仅在回填校验通过后）→ **把所有既有 port allocations 置 released**、吊销旧 preview grants、移除旧路由、按当前注册表/claim 重生成 Traefik 定义 → 既有容器一次性重建/升级以获得稳定 `projects_ro` 挂载 → 校验。
+- 同一次扫描也是**用户动作**：书架上提供「扫描磁盘并创建书架」按钮（`POST /api/applications/scan`），空书架可以从界面直接录入，不必等维护窗口；脚本/指导路径与按钮路径是同一个操作（§8.5）。
 - 指导必须包含 precheck/dry-run 报告、备份/回滚步骤、崩溃恢复说明和校验；脚本在可行范围内支持幂等/回滚。dry-run 报告隐藏/工具目录、绑定到它们的 session、无 git 目录、ID/名称冲突、除 `chat_sessions.cwd` 外需更新的引用，以及不可映射 session 的保留/回滚策略。
 - 旧 cwd-only session 端点和旧目录名链接随本次迁移退役；既有 session ID 保持有效；旧 cwd 深链不支持（指导中说明）。
 - **离职清理**：用户停用/用户空间清理必须保留已注册 application 的目录；只有管理员显式硬删才移除 application 目录（见 §3.1）。
@@ -347,8 +350,8 @@
 0. **切片 0 —— 前置**：凭据统一（issue #1324：`api_tokens.kind` + `container_id` + 路由白名单；`api_tokens` 今天 0 行，改语义零成本）与迁移安全（expand → 回填 → contract；不在数据前加约束）。必须在下列切片之前落地。
 1. **设计拍板 + schema 设计**：有序 ID 方案与迁移、元数据/icon 字段、Git 托管验证（两种模式）、`users.supervisor_id`、服务账号/reviewer 角色、`projects_ro` 挂载、端口策略、session subject resolver。
 2. **DB + 迁移脚本/HOWTO**：新的有序 ID 表（`applications`、`application_docs`、`application_doc_revisions`、`application_transitions`、`application_releases`、`application_issues`、`application_port_claims`）、`users.supervisor_id`、服务账号字段/角色、`chat_sessions.subject_type + subject_id + mode`、端口观测/访问列；**一步到位迁移指导/脚本**；释放全部旧 port allocations 并重生成路由；判据：空库重放、dry-run/校验/回滚、现有 session 对齐。
-3. **注册表 API + session 创建**：application 创建（owner、自定义 icon、不限数量）、软归档/恢复、admin 彻底删除、目录缺失报错；经 resolver 按 `(subject_type, subject_id, mode)` 建 session；`/api/dirs` 退为派生视图并改名 `/api/applications`（admin 列表 `/api/admin/fdes/:fdeName/applications`），旧 cwd-only session 端点在同一次切换里退役、不留别名（§8.5）；权限（owner / supervisor 经 `supervisor_id`）、审计。
-4. **书架 UI（自留地）**：FDE 用户面按类型分组、icon + 小字标题、详情 panel、进入对话（owner 可写）、去掉左上角 application 下拉框；归档隐藏。
+3. **注册表 API + session 创建**：application 创建（owner、自定义 icon、不限数量）、软归档/恢复、admin 彻底删除、目录缺失报错；经 resolver 按 `(subject_type, subject_id, mode)` 建 session；`/api/dirs` 退役并由注册表视图 `/api/applications` 取代（admin 列表 `/api/admin/fdes/:fdeName/applications`），旧 cwd-only session 端点在同一次切换里退役、不留别名（§8.5）；权限（owner / supervisor 经 `supervisor_id`）、审计。
+4. **书架 UI（自留地）**：FDE 用户面按类型分组、icon + 小字标题、详情 panel、进入对话（owner 可写）、左上角 application 下拉框已移除（书架是唯一入口）、空书架提供「扫描磁盘并创建书架」动作（§8.5）；归档隐藏。
 5. **流转/审批**：流转请求、写死在代码里的确定性检查、agent 语义查重硬阻止 + admin override、文档门禁（`idea → project`）+ 文档 issue 流程（reviewer 开 issue；owner/owner-agent 修文档）、supervisor 审批（`playground → idea`）、admin 审批（`idea → project`）、Git 托管绑定验证、待审角标（刷新计算；SSE 可选）、业务面审批工作台（无容器也可访问）。
 6. **supervisor tabs + `projects_ro`**：`users.supervisor_id` 维护、自己 tab + 每个直接汇报者一个 tab 带角标、provisioner/fde-proxy/runner 边界的稳定每 FDE `projects_ro` 只读挂载、宿主机侧 copy/更新/删除授权 application 副本、supervisor 容器内用自己 LLM 跑只读 session；撤权删除副本并取消活跃只读 run；不需要按关系重建容器；判据：真机验证目标不可写、文件可读、transcript 不可读、跨汇报者隔离。
 7. **发布流程**：发布请求 + reviewer 服务账号 + 长驻 reviewer 容器（§3.5）+ 请求时钉死 commit（Git 托管 API 读远端 `source_branch` head；分支/干净/已推前置条件来自容器侧即时扫描）+ 平台侧预检（钉死的 commit 在远端分支上存在、仓库可达）+ 只读副本暂存进 `projects_ro` + reviewer 内容/文档检查 + 文档 issue 流程 + 预检打回理由 + admin 审批 + 自动分配 `release_no`；仅手动交接；不做环境管理。
