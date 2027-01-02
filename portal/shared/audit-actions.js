@@ -811,7 +811,10 @@ export const AUDIT_ACTIONS = Object.freeze([
   Object.freeze({
     action: 'user.release_precheck_ran', namespace: 'user', severity: 'normal',
     readAudit: 'not_required', why: '平台侧预检执行（钉死 commit 远端核对 + 文档门禁），owner/admin 均可触发重跑；结果（passed/failed+原因）是审批依据，必须可审。', labelKey: 'audit.action.user.release_precheck_ran',
-    fields: Object.freeze(['application_id', 'release_id', 'outcome', 'attempts', 'note', 'issue_id', 'commit_sha']),
+    // PR #1403 建议 5：补「哪条评审 run / 哪个 reviewer 账号跑的」三个字段——入队腿写 `precheck_run_id`
+    // + `reviewer_user_id`，终态回写腿写 `run_id`；没它们则审计里看不出「这条预检结论出自哪次评审作业」，
+    // 而出 issue / 改状态的动作主体正是那个服务账号。
+    fields: Object.freeze(['application_id', 'release_id', 'outcome', 'attempts', 'note', 'issue_id', 'commit_sha', 'run_id', 'precheck_run_id', 'reviewer_user_id']),
   }),
   Object.freeze({
     action: 'admin.release_approved', namespace: 'admin', severity: 'normal',

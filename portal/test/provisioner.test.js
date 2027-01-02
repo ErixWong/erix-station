@@ -2,6 +2,7 @@
 //       Docker API 调用序列（fake server）/ 对账逻辑（重建 + 孤儿清理）。
 import test from 'node:test';
 import { PROJECTS_RO_DEST } from '../shared/jail-mounts.js';
+import { terminateActiveRuns } from '../src/provisioner.js'; // PR #1403 BLOCKER-2 同族漏点：停用腿要回写 release
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -1739,4 +1740,33 @@ test('#1244/#1387 ensureFdeContainer 复用带 projects_ro bind 的容器 ⇒ �
     { log: { warn: (m) => warns.push(m), info: () => {}, log: () => {} } });
   assert.equal(res.created, false);
   assert.ok(!warns.some((w) => w.includes(PROJECTS_RO_DEST)), `带挂载不应 warn（实际 ${JSON.stringify(warns)}）`);
+});
+
+// ── PR #1403 BLOCKER-2 同族漏点：停用/清空间的 run 终态腿必须回写 release ────────────────
+// `terminateActiveRuns` 按 `chat_sessions.user_id = $1` 收 run ⇒ **reviewer 服务账号也命中**。
+// 不接 `settlePrecheckRunOutcome`，评审作业被停掉后 release 会永久停在 `pending_precheck`
+// （队列行已 cancelled ⇒ reaper 的租约扫描根本不命中它）。这里钉「对每条被终态化的 run 都发了
+// 那条自守卫 UPDATE」——命中与否由真库的 `precheck_run_id` 守卫决定，不由本 fake 决定。
+test('terminateActiveRuns：对每条被终态化的 run（含 portal 执行体）都试回写 release', async () => {
+  const sqls = [];
+  const fake = {
+    async connect() {
+      return {
+        async query(sql) {
+          sqls.push(sql.replace(/\s+/g, ' ').trim());
+          if (sql.includes('FROM runs r') && sql.includes("JOIN run_queue q ON q.run_id = r.id") && sql.includes('WHERE r.session_id IN')) {
+            return { rows: [{ id: 'r-queue', session_id: 's1', attempts: 1, run_status: 'running', queue_status: 'claimed', claimed_at: new Date() }] };
+          }
+          if (sql.includes("r.executor = 'portal'")) {
+            return { rows: [{ id: 'r-portal', session_id: 's1' }] };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release() {},
+      };
+    },
+  };
+  await terminateActiveRuns(fake, { userId: 'u-reviewer', log: { warn() {}, info() {}, log() {} } });
+  const settles = sqls.filter((x) => x.includes('UPDATE application_releases') && x.includes('WHERE precheck_run_id = $1'));
+  assert.equal(settles.length, 2, '队列腿 + portal 腿各一条（漏接 ⇒ release 永久 pending_precheck）');
 });

@@ -991,6 +991,8 @@ export const en = {
     releaseNotesLabel: 'Release notes (optional)',
     submitRelease: 'Submit release',
     releaseAccepted: 'Release accepted; precheck passed, now pending approval.',
+    releaseQueuedForReview: 'Release accepted; the deterministic checks passed and a review run is queued — it moves to pending approval or back to precheck_failed once that run finishes.',
+    releaseWaitingReviewer: 'Release accepted, but the platform has no usable reviewer seat right now: the release stays in pending_precheck until a seat comes up and the precheck is re-run.',
     releasePrecheckFailed: 'Release accepted but the precheck failed; see the reason below, fix it and request again.',
     docsTitle: 'Application docs',
     docMissing: 'Not created',

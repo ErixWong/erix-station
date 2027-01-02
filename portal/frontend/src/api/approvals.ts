@@ -150,10 +150,14 @@ export interface TransitionRequestResult {
   duplicateCheck: 'ok' | 'duplicate' | 'unavailable' | null;
 }
 
-/** 申请发布的返回（预检同调用内跑；失败不抛而是带 note）。 */
+/** 申请发布的返回（预检同调用内跑；失败不抛而是带 note）。
+ * PR #1403 建议 2（契约与前端漂移）：M2 起服务端的 `outcome` 是 `{queued, waiting_reviewer, failed}`
+ * ——确定性预检过了**不再**等于「预检通过、待审批」，而是排一条评审作业（`queued`），缺 reviewer
+ * 工位则 `waiting_reviewer`；终态由评审 run 的终态异步回写（本响应里拿不到）。`passed` 只剩
+ * 「旧服务端兼容」意义（现行代码已不产），保留是为了不对旧部署直接降级成 null。 */
 export interface ReleaseRequestResult {
   release: ApplicationRelease | null;
-  precheckOutcome: 'passed' | 'failed' | null;
+  precheckOutcome: 'queued' | 'waiting_reviewer' | 'failed' | 'passed' | null;
   precheckNote: string | null;
 }
 
@@ -413,7 +417,9 @@ export async function requestReleaseApi(
     : null;
   return {
     release: normalizeRelease(v.release),
-    precheckOutcome: precheck === null ? null : oneOf(precheck.outcome, ['passed', 'failed'] as const),
+    precheckOutcome: precheck === null
+      ? null
+      : oneOf(precheck.outcome, ['queued', 'waiting_reviewer', 'failed', 'passed'] as const),
     precheckNote: precheck === null ? null : strOrNull(precheck.note),
   };
 }

@@ -559,6 +559,10 @@ test('归档：置 archived + 同事务取消该应用活跃 run（reaper A2 形
   assert.deepEqual(msgMarks[0].params, ['r-queued']);
   // portal 执行体的 run（无 queue 行）单独收敛。
   assert.equal(sqlCalls(pool, "SET status = 'finished'").length, 1);
+  // BLOCKER-2 同族漏点（PR #1403）：**每条**被终态化的 run 都要试回写 release（自守卫 SQL 按
+  // `precheck_run_id` 命中；假库里没那条 UPDATE 的处理器 ⇒ 0 行空操作，但**发没发**是可判的事实）。
+  assert.equal(sqlCalls(pool, 'WHERE precheck_run_id = $1').length, 3,
+    '归档/硬删腿必须对每条被终态化的 run 试回写 release（漏接 ⇒ release 永久停在 pending_precheck）');
 
   const audit = sqlCalls(pool, 'INSERT INTO audit_log')[0];
   assert.deepEqual(audit.params.slice(0, 3), [OWNER, 'user.application_archived', APP_ID]);

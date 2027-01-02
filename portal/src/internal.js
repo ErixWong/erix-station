@@ -17,7 +17,7 @@ import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js
 //   由 `portal/test/idle-backoff-520.test.js`（真进 internal.js）与 `system-metrics.test.js` 两侧单测兼面。
 import { purgeSystemMetrics } from './system-metrics.js';
 import { allocSeq } from './seq.js';
-import { snapshotQueuedInputs, drainAfterRunTerminal } from './queued-inputs.js'; // #370
+import { snapshotQueuedInputs, drainAfterRunTerminal, NORMAL_END_REASONS } from './queued-inputs.js'; // #370
 import { getFdeLlmHeartbeatModels, sessionBoundModelSelectSql, fdeActiveBindingModelNameSql, SESSION_BOUND_MODEL_COLUMN } from './llm.js'; // #1081：会话 model 的派生片段与心跳同源（#1088：claim 写 runs.model 复用同一份谓词）
 import { scheduleAutoTitle } from './session-title.js';
 import { fetchInputTextByMessageId, fetchRunAssistantText } from './session-text.js';
@@ -37,6 +37,10 @@ import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transc
 // 环说明：本模块 → projects-ro → 本模块是**既有**依赖（projects-ro 的撤销 ② 本来就从这里拿 run_end 合成件）
 // 加上新边的直环；两边的导入引用都只在函数体内用（无顶层求值）⇒ ESM 活绑定安全（http.js 的 import 冒烟验证）。
 import { revalidateReadonlyRunTicket, projectsRoRunCwdParts, cancelActiveReadonlyRun, auditRevalidateRejection } from './projects-ro.js';
+// application-shelf 切片 7 后半 M2：评审 agent 的 run 排队（入队在 application-releases.js，本文件只做
+// 领取门禁与终态回写）。admin.js 只取角色名常量（无循环依赖：admin.js 不 import internal.js）。
+import { settlePrecheckRunOutcome, PRECHECK_REVIEW_RUN_KEY, PRECHECK_REVIEW_RUN_KIND } from './application-releases.js';
+import { REVIEWER_ROLE_NAME } from './admin.js';
 // issue #1347 切片 A：events / messages 两条必需通道的共用件（守卫 + 幂等 SQL + 读回形状）。
 // 与进程内适配器 `transcript-store.js` 同一份 ⇒ 不会出现「store 幂等、端点不幂等」这种单侧可观测行为
 //（先例：恢复行三个端点也是复用 store 层的 SQL）。
@@ -366,6 +370,7 @@ export async function authenticateContainer(pool, token, { now = new Date() } = 
     `SELECT c.id AS container_id, c.user_id, COALESCE(t.revoked_at, c.revoked_at) AS revoked_at,
             c.status AS container_status, c.fde_name, c.container_name,
             u.login, u.display_name, u.email, u.status AS user_status, u.locale,
+            u.account_type,
             r.name AS role_name, r.description AS role_description
        FROM api_tokens t
        JOIN containers c ON c.id = t.container_id
@@ -416,6 +421,9 @@ export async function authenticateContainer(pool, token, { now = new Date() } = 
       // issue #1237 切片 2a-2（设计 §4）：角色名/描述顺带 JOIN 取出（零额外查询），供 claim ticket 下行。
       role_name: row.role_name ?? null,
       role_description: row.role_description ?? null,
+      // M2（application-shelf §3.5）：claim 侧的**评审作业门禁**需要「service 账号 + reviewer 角色」两件事；
+      // 旧行无此列（或旧调用方直接手拼 user）⇒ 当 `human` 处理（fail-closed：拿不到评审作业）。
+      account_type: row.account_type ?? 'human',
     },
   };
 }
@@ -429,7 +437,11 @@ async function fetchRun(pool, runId, userId, { forUpdate = false } = {}) {
   const lock = forUpdate ? ' FOR UPDATE' : '';
   const res = await pool.query(
     `SELECT r.id, r.session_id, r.status, r.cancel_requested_at, r.rounds, r.usage, r.error, r.termination,
-            s.user_id, s.project_id, s.cwd, s.subject_type, s.subject_id, s.mode
+            s.user_id, s.project_id, s.cwd, s.subject_type, s.subject_id, s.mode,
+            -- BLOCKER-1 接线（PR #1403）：同行带出「是不是评审作业」（口径与 tryClaim 的 is_review_job
+            -- 逐字一致），execute 点的只读复验要用它豁免——评审会话 mode='review'，不豁免就会在
+            -- markRunning 处被 revalidateReadonlyRunTicket 判 mode_not_allowed 当场终态化。
+            (COALESCE(r.run_state ->> '${PRECHECK_REVIEW_RUN_KEY}', '') = '${PRECHECK_REVIEW_RUN_KIND}') AS is_review_job
        FROM runs r
        JOIN chat_sessions s ON s.id = r.session_id
       WHERE r.id = $1${lock}`,
@@ -466,8 +478,21 @@ function isTerminal(status) {
 // ---------------------------------------------------------------------------
 
 /** 单次原子认领（FOR UPDATE SKIP LOCKED，schema.sql §8 认领 SQL）。返回 ticket 或 null。 */
-async function tryClaim(pool, { container, user, capacity, now = new Date(), baseDomain, log, userSpaceRoot } = {}) {
+/**
+ * M2：本容器是不是**评审工位**（application-shelf §3.5）：`users.account_type='service'`
+ * 且角色名 = `reviewer`。事实全部来自 `authenticateContainer` 那条既有 JOIN（零额外查询）；
+ * 旧调用方手拼的 `user` 没有这两列 ⇒ 当普通人类容器处理（fail-closed：拿不到评审作业）。
+ */
+export function isReviewerWorkstation(user) {
+  return user?.account_type === 'service' && user?.role_name === REVIEWER_ROLE_NAME;
+}
+
+async function tryClaim(pool, { container, user, capacity, now = new Date(), baseDomain, log, userSpaceRoot, reviewerCaller = false } = {}) {
   const claimToken = crypto.randomBytes(24).toString('base64url');
+  // M2 领取门禁（**双向**）：评审作业（`runs.run_state.review_kind = 'release_precheck'`）只允许
+  // reviewer 服务账号领，reviewer 也只准领评审作业。排序上「同类优先」⇒ 同类有货时永不让异类占位；
+  // 只有「同类没货、只能领到异类」时才会真领到异类——下面随即把它**退回并拒答**（越权 ⇒ 拒，
+  // 既有 InternalError 形状），而不是默默 204，也不会把同类队列卡死（head-of-line）。
   const claimed = await pool.query(
     `UPDATE run_queue q
         SET status = 'claimed',
@@ -486,12 +511,13 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
            AND q2.attempts < q2.max_attempts              -- 未达崩溃循环上限
            AND (q2.status = 'pending'
                 OR (q2.status = 'claimed' AND q2.lease_until < now()))  -- 租约过期可重领
-         ORDER BY q2.created_at
+         ORDER BY (COALESCE(r.run_state ->> '${PRECHECK_REVIEW_RUN_KEY}', '') = '${PRECHECK_REVIEW_RUN_KIND}') = $4::boolean DESC,
+                  q2.created_at
          FOR UPDATE SKIP LOCKED
          LIMIT 1
       )
       RETURNING q.id AS queue_id, q.run_id, q.claim_token, q.lease_until, q.attempts`,
-    [container.id, claimToken, user.id],
+    [container.id, claimToken, user.id, reviewerCaller],
   );
   const row = claimed.rows?.[0];
   if (!row) return null;
@@ -514,6 +540,7 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
       RETURNING r.id, r.session_id, ${sessionBoundModelSelectSql('s.user_id')}, s.cwd,
                 s.subject_type, s.subject_id, s.mode,
                 r.trigger_kind,
+                (COALESCE(r.run_state ->> '${PRECHECK_REVIEW_RUN_KEY}', '') = '${PRECHECK_REVIEW_RUN_KIND}') AS is_review_job,
                 (r.run_state ->> 'host_max_rounds')::int AS max_rounds,
                 (r.run_state ->> 'host_review_only')::boolean AS review_only`,
     [row.run_id],
@@ -528,13 +555,36 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     return null;
   }
 
+  // M2 越权拒答：同类队列已空 ⇒ 本程只能领到「异类」作业（人类容器撞上评审作业 / reviewer 撞上
+  // 普通作业）。把认领**原样退回**（pending + `attempts-1`，不烧重试预算，口径同 #180 的「未送达」）
+  // 再抛 403 —— 照 `run_ownership_mismatch` 那条既有拒答形状。
+  if (Boolean(runRow.is_review_job) !== Boolean(reviewerCaller)) {
+    await pool.query(
+      `UPDATE run_queue
+          SET status = 'pending', claimed_at = NULL, lease_until = NULL, owner_container_id = NULL,
+              claim_token = NULL, attempts = GREATEST(attempts - 1, 0)
+        WHERE run_id = $1 AND claim_token = $2 AND status = 'claimed'`,
+      [row.run_id, claimToken],
+    ).catch(() => {});
+    const want = reviewerCaller ? 'non-review' : 'review';
+    log?.warn?.(`[internal] claim refused by review gate: run_id=${row.run_id} container=${container.id} caller_reviewer=${reviewerCaller} job_is_review=${Boolean(runRow.is_review_job)}`);
+    throw new InternalError(403, 'review_claim_forbidden',
+      reviewerCaller ? 'reviewer 工位只能领评审作业，不能领普通作业' : '评审作业只允许 reviewer 服务账号（account_type=service）的容器领取',
+      { en: `a ${reviewerCaller ? 'reviewer workstation' : 'human container'} may not claim the ${want} job`, details: { run_id: row.run_id, job_is_review: Boolean(runRow.is_review_job), caller_reviewer: Boolean(reviewerCaller) } });
+  }
+
   // 应用货架片 10（§8.6 claim 点）：只读 run 在「入队之后、票送达之前」被撤销（换上级/停用/归档/删拷贝）
   // ⇒ 这张票不许送达 worker。判据复用 `revalidateReadonlyRunTicket`（与 create/enqueue/execute 同一套，
   // 不新造第二套）；被拒 ⇒ 就地终态化该 run（与撤销 ② 同一条终态 SQL；首次领取 ⇒ 票从未送达、输入打
   // 未执行标记；attempts≥2 不打，见 N3 注记）+ 记审计，本程领空而归（return null；长轮询下一程再捞）。
   // attempts 已 +1：撤销是低频管理动作，不值得为它回退租约账（max_attempts 默认远大于 1）。
+  // BLOCKER-1 接线（PR #1403）：评审作业的 cwd 与主管只读 run **同形**（projects_ro 两段），而本段只读
+  // 复验的整条判据链是「主管 ↔ 下级 ↔ 拷贝在盘」：`revalidateReadonlyRunTicket` 开头就卡在
+  // `mode !== 'readonly'`（评审会话是 `mode='review'`）⇒ 不豁免就会把评审作业在领取点当场
+  // 终态化掉（票从未送达 worker）。评审作业的信任不靠主管授权链，靠上面的 reviewer 双向门禁
+  // （`is_review_job` ⇔ `reviewerCaller`）⇒ 本段对评审作业不适用，**不新造第二套判据**。
   const roParts = projectsRoRunCwdParts(runRow.cwd);
-  if (roParts) {
+  if (roParts && !runRow.is_review_job) {
     try {
       await revalidateReadonlyRunTicket({
         pool,
@@ -1017,7 +1067,7 @@ export async function claimRun(pool, {
     throw new InternalError(400, 'validation_failed', `hold_ms 越界（1..${HOLD_MS_MAX}）`, { details: { field: 'hold_ms' }, en: `hold_ms out of range (1..${HOLD_MS_MAX})` });
   }
 
-  const ticket = await tryClaim(pool, { container, user, capacity, now, baseDomain, log, userSpaceRoot });
+  const ticket = await tryClaim(pool, { container, user, capacity, now, baseDomain, log, userSpaceRoot, reviewerCaller: isReviewerWorkstation(user) });
   if (ticket) {
     await audit(pool, { actorId: user.id, action: 'run.claim', target: ticket.run.id, details: { attempt: ticket.run.attempt } }).catch(() => {});
     return ticket;
@@ -1029,7 +1079,7 @@ export async function claimRun(pool, {
   await waitForWakeup(user.id, deadline, signal);
   // 等待被 abort 中断（客户端断开）→ 不 tryClaim（否则 attempts+1、占租约，响应却写向死连接）。
   if (signal?.aborted) return null;
-  const retry = await tryClaim(pool, { container, user, capacity, now, baseDomain, log, userSpaceRoot });
+  const retry = await tryClaim(pool, { container, user, capacity, now, baseDomain, log, userSpaceRoot, reviewerCaller: isReviewerWorkstation(user) });
   if (retry) {
     await audit(pool, { actorId: user.id, action: 'run.claim', target: retry.run.id, details: { attempt: retry.run.attempt } }).catch(() => {});
     return retry;
@@ -1112,8 +1162,11 @@ export async function setRunState(pool, { container, user, runId, claimToken, bo
     //  （红线：本单不改 runner）。真正的止血是另两条既有通道：撤销 ②/就地终态已清空 run_queue 的
     //   claim_token/lease_until ⇒ worker 下次心跳拿到逐条目 lease_lost → abortRun；迟到的终态 PUT 拿
     //   409 `run_terminal`（载荷与被合成终态不一致，**不是** F4 幂等命中，runner 对 4xx 不重试、只留痕）。
+    // BLOCKER-1 接线（PR #1403）：与 claim 点同一处理——评审作业的 cwd 与只读工位同形，但只读授权链
+    // （主管↔下级↔拷贝在盘）不描述 reviewer 服务账号 ⇒ 本闸对它不适用，评审作业的信任来自领取点的
+    // reviewer 双向门禁；**不新造第二套判据**。
     const roParts = projectsRoRunCwdParts(run.cwd);
-    if (roParts) {
+    if (roParts && !run.is_review_job) {
       try {
         await revalidateReadonlyRunTicket({
           pool,
@@ -1418,6 +1471,38 @@ export async function emitTerminalMacroIntents(pool, {
 }
 
 /**
+ * M2：评审 run 终态 ⇒ 回写 release（只住一个入口，容器 / portal 执行器 / reaper / releaseRun 终态腿共用）。
+ *
+ * 裁决载体（M2 口径，结构化裁决通道属 M3）：`state === 'finished'` 且 `termination.reason` 是
+ * 「正常收尾」那一档 ⇒ 通过；其余（`failed` / `aborted` / `stall` / `max_rounds_cap` / 租约过期被回收…）
+ * ⇒ 不通过（fail-closed：说不清「过了」就是没过）。
+ *
+ * 建议 1（PR #1403）：「正常收尾」的尺**全站只一把**——直接用 `queued-inputs.js#NORMAL_END_REASONS`
+ * （`end_turn` / `no_tool` / `judge_done`；旧写法只认 `end_turn`/缺省，会把 `no_tool`（agent 没再调
+ * 工具而自然结束，站内同口径下是正常终态）误判成 `precheck_failed`）。**不加**
+ * `subagent-roster.js#STATION_OK_REASONS` 多出的 `continuation_exhausted`：那一档的语义是「续跑额度
+ * 用完了」——引擎被迫收手，而不是给出了终稿；把它当「评审通过」是 fail-open（一个还在干的 run 被
+ * 当成已给出结论），而评审门禁宁可回到「owner 重跑预检」的可恢复态。
+ *
+ * 建议 3（PR #1403）：本函数**跑在终态事务内** ⇒ catch 里只 warn 会污染事务（PG 事务一旦 aborted，
+ * 后面的 `COMMIT` 静默变 ROLLBACK，run 终态本体也连带丢了 yet 调用方以为成了）⇒ **显式重抛**：
+ * 让容器 `finishRun` / reaper / releaseRun 的既有 catch 去回滚与重试，而不是静默丢数据。
+ *
+ * 导出给单测直接钉「通过判据」的字面期望（口径同 `application-releases.js` 的纯判据导出）。
+ */
+export async function settlePrecheckOutcome(client, { runId, state, storedTermination, error, reviewerUserId, log }) {
+  try {
+    const reason = storedTermination?.reason ?? null;
+    const passed = state === 'finished' && (reason === null || NORMAL_END_REASONS.has(reason));
+    const note = passed ? null : `评审 agent 未通过（state=${state}，termination.reason=${reason ?? 'null'}${error?.message ? `：${error.message}` : ''}）`;
+    await settlePrecheckRunOutcome(client, { runId, passed, note, reviewerUserId, log });
+  } catch (err) {
+    (log ?? console).warn?.(`[internal] 评审终态回写失败（run ${runId}，事务整笔回滚后由调用方重试；release 停在 pending_precheck，重跑预检可重新入队）：${err?.message ?? err}`);
+    throw err; // 事务已被 PG 判 aborted，静默吞下只会把 COMMIT 骗成 ROLLBACK（建议 3）
+  }
+}
+
+/**
  * 终态收敛事务的**共享核心**（issue #1362 切片 3a 抽出：容器 `finishRun` 与 portal 执行器共用）。
  *
  * 只做与执行体无关的一组写：`runs` 终态 + `run_queue` 收敛（可选）+ 子 run 待投通知 + assistant 锚点 +
@@ -1433,6 +1518,7 @@ export async function convergeTerminalState(client, {
   runId, sessionId, userId, state,
   storedTermination, usage, rounds, error, attempt, runQueueStatus,
   finalText, textualizedToolCall, rawToolCallMarker,
+  log,
 }) {
   const payload = {
     termination: storedTermination,
@@ -1455,6 +1541,10 @@ export async function convergeTerminalState(client, {
       [runId, runQueueStatus],
     );
   }
+  // M2（application-shelf §9.2）：评审 agent 的 run 终态 ⇒ **同一事务**回写 release。
+  // 自守卫（`WHERE precheck_run_id = $1 AND status='pending_precheck'`）⇒ 非评审 run 一律 0 行空操作，
+  // 不依赖调用方告知「这是不是一个评审 run」（也不额外多一条探探查询）。
+  await settlePrecheckOutcome(client, { runId, state, storedTermination, error, reviewerUserId: userId, log });
   // issue #1303 T10：**子 run 终态 ⇒ 同一事务**落一条待投通知（后台子的终态产出点之一）。
   // 幂等：主键就是 `child_run_id` ⇒ reaper 与迟到的终态撞车时第二条落不下去（正确答案）。
   await recordSubagentTerminalNotification(client, runId);
@@ -1608,6 +1698,7 @@ async function finishRun(pool, { user, runId, claimToken, state, body, config, l
       finalText,
       textualizedToolCall,
       rawToolCallMarker,
+      log,
     });
 
     await client.query('COMMIT');
@@ -2899,6 +2990,12 @@ export async function releaseRun(pool, { container, user, runId, claimToken, bod
     if (qrow.status === 'cancelled' || r.status === 'cancelling') {
       await client.query(`UPDATE run_queue SET status='cancelled', owner_container_id=NULL, lease_until=NULL, claimed_at=NULL WHERE run_id=$1`, [runId]);
       await client.query(`UPDATE runs SET status='finished', termination='{"reason":"aborted"}'::jsonb, ended_at=now() WHERE id=$1`, [runId]);
+      // BLOCKER-2（PR #1403）：本分支同样把 run 终态化（`finished` + `aborted`），不回写 release 就会把
+      // release 永久留在 `pending_precheck`。`runner/agentd.js#releaseAndRequeue()` 在 worker 崩溃 /
+      // `prepare_cwd_failed` / `run_data_failed` 时就走这条（与下面耗尽分支同一条死路：第 3 次 attempts
+      // 耗尽 ⇒ 队列行已 `done` ⇒ reaper 也扫不到）。`aborted` 不在「正常收尾」集 ⇒ fail-closed 回写
+      // `precheck_failed`（与 reaper 分支 ① 同一口径、同一入口，不抄第二份逻辑）。
+      await settlePrecheckOutcome(client, { runId, state: 'finished', storedTermination: { reason: 'aborted' }, reviewerUserId: r.user_id ?? null });
       await recordSubagentTerminalNotification(client, runId); // #1303 T10：同一事务落通知（release 取消支）
       outcome = 'cancelled';
       runStatus = 'finished';
@@ -2962,6 +3059,14 @@ export async function releaseRun(pool, { container, user, runId, claimToken, bod
         `UPDATE runs SET status='failed', error='{"code":"max_attempts_exceeded","message":"attempts exhausted","retryable":false}'::jsonb, ended_at=now() WHERE id=$1`,
         [runId],
       );
+      // BLOCKER-2（PR #1403）：attempts 耗尽（`run_queue='done'` + `runs.status='failed'`）也是**终态腿**。
+      // 不接回写 ⇒ 评审 run 耗完额度后 release 永追在 `pending_precheck`、`precheck_note` 空、无 issue，
+      // 且队列行已 `done` ⇒ reaper 的租约过期扫描根本不命中它（#1403 评审点名的永久卡死）。
+      await settlePrecheckOutcome(client, {
+        runId, state: 'failed', storedTermination: null,
+        error: { code: 'max_attempts_exceeded', message: 'attempts exhausted', retryable: false },
+        reviewerUserId: r.user_id ?? null,
+      });
       await recordSubagentTerminalNotification(client, runId); // #1303 T10：同一事务落通知（release 额度耗尽支）
       outcome = 'failed_max_attempts';
       runStatus = 'failed';
@@ -3103,6 +3208,11 @@ export async function reapExpiredRuns(pool) {
       if (r.status === 'cancelling') {
         await client.query(`UPDATE run_queue SET status='cancelled', claim_token=NULL, owner_container_id=NULL, lease_until=NULL, claimed_at=NULL WHERE run_id=$1`, [runId]);
         await client.query(`UPDATE runs SET status='finished', termination='{"reason":"aborted"}'::jsonb, ended_at=now() WHERE id=$1`, [runId]);
+        // M2：被停掉的评审 run = 没给出通过结论 ⇒ fail-closed 回写 `precheck_failed`。
+        // nit（PR #1403）：不传 `reviewerUserId`——reaper 锁后重读的 SELECT 没选 `user_id`（不动它的锁序），
+        // 传 `r.user_id ?? null` 永远只是 `null`，不如不传，让 `settlePrecheckRunOutcome` 自己顺着
+        // run→session→属主查真 reviewer。
+        await settlePrecheckOutcome(client, { runId, state: 'finished', storedTermination: { reason: 'aborted' } });
         await recordSubagentTerminalNotification(client, runId); // #1303 T10：reaper 分支 ①（cancelling + 租约过期）同事务落通知
         const runEndSeq = await allocSeq(client, r.session_id);
         // issue #502 D-3（形态 M）：回收路径同样无锚点 ⇒ 半截正文并进既有的 `run_end` 行。
@@ -3140,6 +3250,11 @@ export async function reapExpiredRuns(pool) {
           `UPDATE runs SET status='failed', error=$2::jsonb, ended_at=now() WHERE id=$1`,
           [runId, JSON.stringify(terminalError)],
         );
+        // M2：崩溃循环耗尽/租约过期的评审 run ⇒ 「超时」⇒ 回写 `precheck_failed` + 开 issue。
+        // nit（PR #1403）：同上，不传永远为 `null` 的 `r.user_id`（reaper 重读 SQL 不选该列）。
+        await settlePrecheckOutcome(client, {
+          runId, state: 'failed', storedTermination: { reason: 'lease_expired' }, error: terminalError,
+        });
         await recordSubagentTerminalNotification(client, runId); // #1303 T10：reaper 分支 ②（lease_expired 子收敛）同事务落通知
         const runEndSeq = await allocSeq(client, r.session_id);
         let runEndPayload = { termination: null, usage: { input_tokens: 0, output_tokens: 0 }, rounds: 0, attempt: Number(qrow.attempts),

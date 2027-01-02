@@ -34,6 +34,9 @@ import { lockLastAdminGuard, lastAdminGuardSql } from './admin.js';
 import { mintGitAccount } from './git-mint.js';
 import { attachLoopWatch, envInt, idleDelayMs, MAX_BACKOFF_MS_SAFE, sleepCancellable } from './loop-timing.js';
 import { markPendingCallsCancelledTx, insertToolResultLedgerTx } from './agent-tools.js'; // #1362 切片 3b：offboard 时收敛该用户 portal run 的 pending caller 工具调用
+// BLOCKER-2 同族漏点（PR #1403）：停用/清空间按 `chat_sessions.user_id = $1` 收 run，**服务账号也命中**
+// ⇒ reviewer 服务账号的评审作业会被这里终态化。不回写就留下「run 已死、release 永追 pending_precheck」。
+import { settlePrecheckRunOutcome } from './application-releases.js';
 // #677 P3 第六批：对账的空闲退避上限是**现读**的（不是启动快照）。
 // #677 P3 第七批：delegate 子 run 的三个数值旋钮也从「启动期 env 快照」改成**建容器时现读**：
 // DB > env（过闸）> registry 默认。它们进的是**容器**的 env（容器内的 worker 读），所以
@@ -1655,6 +1658,12 @@ export async function terminateActiveRuns(pool, { userId, log = console } = {}) 
         );
       }
       runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: Number(row.attempts ?? 1) });
+      // BLOCKER-2 同族漏点：本次终态化的若是评审作业 ⇒ fail-closed 回写 release（自守卫 SQL ⇒
+      // 非评审 run 恒 0 行空操作；失败不吞：吞下会让事务 aborted 后的 `COMMIT` 静默变 ROLLBACK）。
+      await settlePrecheckRunOutcome(client, {
+        runId: row.id, passed: false,
+        note: '评审 run 已随用户停用/清空间被终止（未给出通过结论）：工位上线后重跑预检可重新入队',
+      });
     }
     // issue #1362 切片 3a：`terminateActiveRuns` 的上面的查询 JOIN `run_queue` ⇒ 天然漏掉
     // `executor='portal'` 的 run（无 run_queue 行）。用户 disable/offboard 时 portal run 不能泄漏（§5.3
@@ -1688,6 +1697,11 @@ export async function terminateActiveRuns(pool, { userId, log = console } = {}) 
         detail: 'user was disabled or offboarded while a caller tool call was in flight',
       });
       runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: 1, cancelledCalls });
+      // 同上：portal 执行体的评审 run（若有）也要 fail-closed 回写 release。
+      await settlePrecheckRunOutcome(client, {
+        runId: row.id, passed: false,
+        note: '评审 run 已随用户停用/清空间被终止（未给出通过结论）：工位上线后重跑预检可重新入队',
+      });
     }
     await client.query('COMMIT');
   } catch (err) {

@@ -44,6 +44,11 @@ export class FakeInternalPool {
       result_digest: row.result_digest ?? null,
     }));
     this.usage = seed.usage ?? [];
+    // PR #1403 BLOCKER-2：评审 run 终态腿（releaseRun 的 cancelling / attempts 耗尽）必须同事务回写
+    // `application_releases`。fake 只实现那三条 SQL（守卫与 RETURNING 按 SQL 说的做）——产品代码里
+    // 漏接那一腿，下面的 UPDATE 根本不会发生，用例就红。
+    this.releases = seed.releases ?? [];
+    this.issues = seed.issues ?? [];
     // issue #117：binding slots hold LiteLLM model_info.id strings; credentials/models live upstream.
     this.llm = {
       providers: seed.llm?.providers ?? [],
@@ -260,6 +265,12 @@ export class FakeInternalPool {
             // #1081：`run.model` 不再是 `chat_sessions.model` 列 ⇒ 派生列只在 SQL 点了名时才给
             //（按 SQL 说的做）：产品漏了那段片段 ⇒ 这一格 undefined ⇒ ticket 里是 null，用例会红。
             cwd: s?.cwd ?? null,
+            // PR #1403 BLOCKER-1 接线：`is_review_job` 只在 SQL 点了名时才给（按 SQL 说的做，同
+            // deriveSessionBoundModelColumn 的口径）——产品把那段片段删掉 ⇒ 这里 undefined ⇒
+            // execute 点不再豁免评审作业 ⇒ 下面的豁免用例红。
+            ...(/AS is_review_job/.test(sql)
+              ? { is_review_job: r.run_state?.review_kind === 'release_precheck' }
+              : {}),
             ...deriveSessionBoundModelColumn(sql, { ownerUserId: s?.user_id ?? null, bindings: this.llm.bindings }),
           },
         ],
@@ -843,6 +854,32 @@ export class FakeInternalPool {
       const content = sql.match(/'assistant',\s*'([^']*)'/)?.[1];
       this.messages.push({ id: 'm' + (this.messages.length + 1), session_id: sessionId, run_id: runId, seq, role: 'assistant', content });
       return { rows: [] };
+    }
+
+    // ---- application_releases 的评审终态回写（PR #1403 BLOCKER-2）----
+    // 自守卫（`precheck_run_id = $1 AND status = 'pending_precheck'`）从 SQL 里读：把守卫删了 fake
+    // 就会真的覆盖已裁决的行 ⇒ 变异测试必红。
+    if (sql.includes('UPDATE application_releases') && sql.includes('WHERE precheck_run_id = $1')) {
+      const note = sql.includes('precheck_note = $2') ? params[1] : null;
+      const toStatus = /SET status = 'pending_approval'/.test(sql) ? 'pending_approval' : 'precheck_failed';
+      const guardOpen = sql.includes("AND status = 'pending_precheck'");
+      const r = this.releases.find((x) => x.precheck_run_id === params[0] && (!guardOpen || x.status === 'pending_precheck'));
+      if (!r) return { rows: [], rowCount: 0 };
+      r.status = toStatus;
+      r.precheck_note = note;
+      return { rows: [{ id: r.id, application_id: r.application_id, commit_sha: r.commit_sha, precheck_attempts: r.precheck_attempts ?? 0 }], rowCount: 1 };
+    }
+    // 只认这条查询自己的**别名**（`AS reviewer_user_id`）：`fetchRun` 用的是同一张 JOIN，按 JOIN 文本
+    // 匹配会把它一起吃掉（换行会让字面串不匹配，那种「碰巧对」的匹配下次重构就静默失效）。
+    if (sql.includes('AS reviewer_user_id')) {
+      const run = this._run(params[0]);
+      const ses = run ? this._session(run.session_id) : null;
+      return { rows: ses ? [{ reviewer_user_id: ses.user_id }] : [] };
+    }
+    if (sql.includes('UPDATE application_issues')) return { rows: [], rowCount: 0 };
+    if (sql.includes('INSERT INTO application_issues')) {
+      this.issues.push({ id: params[0], application_id: params[1], title: params[2], body_md: params[3], line_key: params[4], created_by: params[5], created_by_kind: params[6] });
+      return { rows: [], rowCount: 1 };
     }
 
     // ---- audit ----
