@@ -72,6 +72,7 @@ import * as market from './market.js'; // #595：能力市场（校验/安装面
 import * as mcpPlatform from './mcp-platform.js'; // #1237 切片 2a-1：MCP 平台后端核心（服务器/凭据/授权矩阵/调用历史）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
 import * as applicationTransitions from './application-transitions.js'; // #1244 切片 5：kind 跃迁/审批/文档门禁/应用文档（业务全在该模块，本文件只鉴权与透传）
+import { createDuplicateCheck } from './duplicate-check.js'; // #1244 gap 3：§8.3 应用查重的 agent 语义评估生产者（钩子的注入点在此，业务不在本文件）
 import * as appReleases from './application-releases.js'; // #1244 切片 7：发布流（申请/预检/审批/发号），本文件只「匹配+鉴权+转发」
 // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）。
 // #1031 第 1 片：`resolveMailLocale`（发信只发单语：账号 locale 优先，NULL 才谈判请求）+ `DEFAULT_LOCALE`（模板表落回键）。
@@ -945,6 +946,7 @@ export function createServer({
   pool, config, log = console, docker = null, llmGateway = null, mailerProvider = null,
   tlsConnect = null, tlsRoutePath = '/proc/net/route',
   giteaProbe = null, dockerInspector = null, opsDiskScanner = null, opsRoScanner = null,
+  duplicateCheck = null,
 }) {
   const loginLimiter = createRateLimiter(config.loginRateLimit);
   // #1220 片 1：preflight（identifier-first 预检）限流。两把键共用同一把闸、阈值同 `loginRateLimit`：
@@ -1141,6 +1143,14 @@ export function createServer({
     if (ctx.docker) return ctx.docker;
     if (!lazyDocker) lazyDocker = createDockerClient({ dockerHost: ctx.config.dockerHost });
     return lazyDocker;
+  };
+  // #1244 gap 3（§8.3）：应用查重的 agent 语义评估钩子（`requestTransition`/`decideTransition` 的 `duplicateCheck` 注入点）。
+  // 懒建工厂，**每 server 一份**（不在每次请求里重建）；钩子自身永不抛错，失败落 `{status:'unavailable'}`（待评估），
+  // 申请/批准请求不会被查重评估的失败炸掉。单测可经 `createServer({ duplicateCheck: async () => ({status:'ok'}) })` 注入假钩子。
+  let lazyDuplicateCheck = duplicateCheck;
+  ctx.duplicateCheck = () => {
+    if (!lazyDuplicateCheck) lazyDuplicateCheck = createDuplicateCheck({ pool, config, log });
+    return lazyDuplicateCheck;
   };
 
   const server = http.createServer(async (req, res) => {
@@ -8609,6 +8619,7 @@ async function handleRequestTransition(req, res, ctx, applicationId) {
     kind: body?.kind,
     body,
     userSpaceRoot: ctx.config.userSpaceRoot,
+    duplicateCheck: typeof ctx.duplicateCheck === 'function' ? ctx.duplicateCheck() : null,
   });
   return sendJson(res, 201, data);
 }
@@ -8633,6 +8644,7 @@ async function handleDecideTransition(req, res, ctx, transitionId) {
     transitionId,
     body,
     userSpaceRoot: ctx.config.userSpaceRoot,
+    duplicateCheck: typeof ctx.duplicateCheck === 'function' ? ctx.duplicateCheck() : null,
   });
   return sendJson(res, 200, data);
 }
