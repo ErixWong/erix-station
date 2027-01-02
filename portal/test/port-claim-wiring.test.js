@@ -24,7 +24,8 @@ import {
   listApplicationPortClaims, listAdminPortClaims, getPortClaimById, revokeClaimChecked,
   PortClaimError, PORT_CLAIM_ACTIVE_AUTO_LIMIT,
 } from '../src/port-claims.js';
-import { createPortTools, PORT_TOOL_NAMES, PORT_TOOL_SCHEMAS } from '../../runner/lib/port-tools.js';
+import { createPortTools, PORT_TOOL_NAMES, PORT_TOOL_SCHEMAS, PORT_CLAIM_PORT_POOL } from '../../runner/lib/port-tools.js';
+import { PREVIEW_PORT_POOL_START, PREVIEW_PORT_POOL_END } from '../src/previewpool.js';
 import { portToolsCallResponse } from '../../runner/agentd.js';
 import { MSG } from '../../runner/lib/ipc.js';
 import { createServer } from '../src/http.js';
@@ -120,8 +121,9 @@ function makeClient(store) {
           .slice(offset, offset + limit);
         return { rows };
       }
-      // active claims 路由派生（JOIN users + LEFT JOIN port_allocations，只取 active）——B2 删 M3 后
-      // 此 SELECT 已无生产调用方；fake 分支保留仅作历史形状记录，不再被任何接线函数命中。
+      // active claims 路由派生（JOIN users + LEFT JOIN port_allocations，只取 active）——B2（PR #1408 评审）
+      // 删掉 M3 那三个死函数后，本 fake 里对应的那条分支**已跟着删**（不是「保留作历史形状」，
+      // N-1：旧注释与代码相反）；现在命中本位置的只有上面三条列表取数，下面直接进状态机内核。
       // ---- 状态机内核 SELECT（与 port-claims.test.js 同）----
       if (s.includes('FROM application_port_claims WHERE fde_id = $1 AND port = $2')) {
         const [fdeId, port] = params;
@@ -473,9 +475,37 @@ test('⑥ B1：worker.js 五处接线（import / 装配 / directTools / executeT
     '② 装配走 PORT_TOOLS_CALL 代发');
   assert.match(src, /\.\.\.\(portTools \? portTools\.schemas : \[\]\)/, '③ schemas 并入 directTools');
   assert.match(src, /portTools !== null && PORT_TOOL_NAMES\.includes\(options\.name\)/, '④ executeTool 路由分支');
-  assert.match(src, /case MSG\.PORT_TOOLS_CALL_RESPONSE: \{/, '⑤ 回包 case（整条消息 resolve）');
+  assert.match(src, /case MSG\.PORT_TOOLS_CALL_RESPONSE: \{/, '⑥ 回包 case（整条消息 resolve）');
+  // S-4（PR #1408 复审）：**负向**接线——审查 run / 子 run 一律不给端口工具（`portTools === null`）。
+  // 不钉住这一行，「③ schemas 并入」与「④ 路由分支」两处守卫就只是防御性代码，谁都可以把它改成
+  // 「无条件 createPortTools」而单测不会红 ⇒ 审查 run 会多拿三个能真的改库的工具（§10.1 的写面）。
+  assert.match(src, /const portTools = \(reviewOnly \|\| isSubagent\) \? null : createPortTools\(\{/,
+    'S-4：审查/子 run 的 portTools 必须是 null（否则 schemas/路由两处守卫同时变成摆设）');
   // 功能面：工具的 schema 名与执行路由名同源（一个名字对不上 = 模型看得见但调不动，或反之）。
   assert.deepEqual(PORT_TOOL_SCHEMAS.map((s) => s.name), [...PORT_TOOL_NAMES]);
+});
+
+// ── ⑧ S-3（PR #1408 复审）：runner 侧硬编码的号池边界与 portal 的真值不漂 ────────────────────
+// `runner/lib/port-tools.js` **不能** import portal 的 `previewpool.js`（runner 与 portal 是两个部署物，
+// runner 容器里没有 portal 源码），所以 `PORT_CLAIM_PORT_POOL` 是抄的一份。抄的东西就会漂 ⇒
+// 这里同时钉两层：值（导出的常量）与形（源码里的字面量，否则有人把描述文案里的范围改了而常量没改）。
+test('⑧ S-3：port-tools 的号池边界必须与 portal previewpool 同值（两份真值的跨文件闸）', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '../../runner/lib/port-tools.js'), 'utf8');
+  // 值：导出的常量对得上 portal 的唯一真值。
+  assert.deepEqual(
+    { min: PORT_CLAIM_PORT_POOL.min, max: PORT_CLAIM_PORT_POOL.max },
+    { min: PREVIEW_PORT_POOL_START, max: PREVIEW_PORT_POOL_END },
+    'runner 侧硬编码的号池边界与 portal/src/previewpool.js 不同值 ⇒ 本地预校验会把合法号挡在 worker 侧',
+  );
+  // 形：源码里确实是写死的字面量（而不是不当心变成了 undefined / 另一个数字）。
+  const m = /PORT_CLAIM_PORT_POOL = Object\.freeze\(\{ min: (\d+), max: (\d+) \}\)/.exec(src);
+  assert.ok(m, 'port-tools.js 里找不到 `PORT_CLAIM_PORT_POOL = Object.freeze({ min: …, max: … })`（形状改了？）');
+  assert.equal(Number(m[1]), PREVIEW_PORT_POOL_START, '硬编码的 min 漂了');
+  assert.equal(Number(m[2]), PREVIEW_PORT_POOL_END, '硬编码的 max 漂了');
+  // 兼带：模型看到的工具描述里那个号池范围也得是真值（它直接决定模型递什么数过来）。
+  const described = PORT_TOOL_SCHEMAS.map((s) => s.description).join('\n');
+  assert.ok(described.includes(`${PREVIEW_PORT_POOL_START}-${PREVIEW_PORT_POOL_END}`),
+    'port.claim 的工具描述里的号池范围不再是 previewpool 的真值 ⇒ 模型会按旧范围递端口');
 });
 
 // ── ⑦ S3（PR #1408）：M1 的 HTTP 面直测（createServer，照 admin-*.test.js 写法）───────────────

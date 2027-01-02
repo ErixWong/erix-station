@@ -147,7 +147,7 @@ export function previewAllocationPlan({ fdeName, baseDomain, publicBaseUrl = nul
  *     把它当空闲会让候选块落在真插入必撞 23505 的位置上（能自愈，但白烧重算次数）。
  *   - **本 FDE 的预览块成员**（传 `fdeId` 且 `excludeClaimRows:true`）：回答「这些行是不是预览块的地」。
  *     claim 行**不算**（`LIVE_CLAIM_ON_ALLOCATION_SQL`）——否则 `moveFdePreviewBlock` 的幂等判据
- *     `ownPorts.length === PREVIEW_PORT_COUNT` 会被 claim 行填水（10 块 + 2 claim = 12 ⇒ 幂等判定失效，
+ *     `ownPorts.length === PREVIEW_PORT_COUNT` 会被 claim 行撑坏（10 块 + 2 claim = 12 ⇒ 幂等判定失效，
  *     「已是这一块」的重放会走完整搬迁），`choosePreviewBlockStart` 也会把 claim 号当成自己的块起点。
  *   两个调用点各取所需，别顺手把 `excludeClaimRows` 也给全局占用（那会让块几何与 0019 索引打架）。
  */
@@ -652,7 +652,7 @@ export async function resolveFdeByName(clientOrPool, fdeName) {
  * `PREVIEW_SCOPE/PREVIEW_ROLE/PREVIEW_EXPOSURE`），而改块的释放语句是
  * `UPDATE port_allocations SET state='released' WHERE fde_id = $1 AND state <> 'released'`——
  * **按 fde 整批扫**，不区分行是谁建的。不拦就会把 claim 的 allocation 行一并置 `released`：claim 仍
- * `status='active'` 但 `port_allocation_id` 指向已释放行 ⇒ §10.1 跳表一致性破坏，而该应用的 Traefik
+ * `status='active'` 但 `port_allocation_id` 指向已释放行 ⇒ §10.1 跨表一致性破坏，而该应用的 Traefik
  * 路由凭空消失（`routes.js` 的期望态只取活行）。⇒ 409 拒改块，让管理员先 revoke 这些 claim。
  *
  * ⚠ 本查询跑在**改块事务内**（与后面的释放语句同一个事务 / 同一语句快照），不是事务外「先查后开事务」：
@@ -674,7 +674,7 @@ async function assertNoLivePortClaims(client, { fdeId, fdeName }) {
     'port_block_has_active_claims',
     `FDE ${fdeName} 还有 ${claims.length} 条存活 claim（端口：${ports}），拒绝改块：`
     + '改块会把本 FDE 的**整批**活 allocation 行置 released（释放判据按 fde 扇，分不出预览块行与 claim 行），'
-    + '而 claim 的 `port_allocation_id` 会变成指向已释放行（§10.1 跳表一致性）：请先逐条 revoke 这些 claim 再改块',
+    + '而 claim 的 `port_allocation_id` 会变成指向已释放行（§10.1 跨表一致性）：请先逐条 revoke 这些 claim 再改块',
     null,
     `fde ${fdeName} still has ${claims.length} live claim(s) (ports: ${ports}); the block move is refused: ` +
     'moving releases **every** live allocation row of this FDE (the release predicate sweeps by fde, it cannot tell a preview-block row from a claim row), '
@@ -726,7 +726,7 @@ export async function moveFdePreviewBlock(pool, config, {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // ⓪ B-1（PR #1408 复审）：活 claim 一律拒绝改块。本步零写，抱错 ⇒ ROLLBACK 零残留，
+    // ⓪ B-1（PR #1408 复审）：活 claim 一律拒绝改块。本步零写，抛错 ⇒ ROLLBACK 零残留，
     //    **一行 allocation 也不会被释放**（测试钉的就是这条）。
     await assertNoLivePortClaims(client, { fdeId, fdeName });
     // 两次取数串行跑（同一连接）：与 ensureFdePreviewPorts 里的候选块取数同理，保证落在同一语句快照上。

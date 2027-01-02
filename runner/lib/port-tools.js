@@ -16,7 +16,9 @@ export const PORT_TOOL_NAMES = Object.freeze(['port.list', 'port.claim', 'port.r
 export const PORT_LAUNCH_COMMAND_MAX = 512;
 
 /** 号池范围（S4/PR #1408：与 portal `previewpool.js` 的 `PREVIEW_PORT_POOL_START/END` 同值；本地预校验收窄，
- * 越界号在 worker 侧先挡省一次往返；portal 侧 `assertClaimInput` 仍是唯一真门禁）。 */
+ * 越界号在 worker 侧先挡省一次往返；portal 侧 `assertClaimInput` 仍是唯一真门禁）。
+ * ⚠ **这是抄来的一份**（runner 是另一个部署物，容器里没有 portal 源码，import 不到 `previewpool.js`），
+ * 漂了会被 `portal/test/port-claim-wiring.test.js` ⑧ 当场钉红（值与源码字面量两层各钉一次，S-3）。 */
 export const PORT_CLAIM_PORT_POOL = Object.freeze({ min: 22000, max: 29999 });
 
 /** 工具 schemas（registry/baseToolSchemas 注册用）。 */
