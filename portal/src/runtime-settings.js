@@ -1027,6 +1027,50 @@ export function validateFdeAgentdCapacity(value) {
   });
 }
 
+// ---- 工单 270102-25：agent-api 每令牌同时活跃 run 上限（`agent_api.*`，热读）----------------
+// 口径（owner 已拍板）：这一格只管「**一个 agent_api 令牌同时活跃的 portal run 数**」，与既有的
+// 「每用户 4 个并发 run」（硬编码在 `agent-api.js`）**同时生效、取更严的那个**；不改成可配 owner 上限。
+// ⚠ **刻意不新增 env 旋钮**（env-knob 台账零改动，口径同 `agent-api.js` 的限流常量）：条目里的
+//   `envVar: ''` = env 那一档永远「没给」（`resolveEnvTier` 认这个形状），于是生效只有两档：
+//   **DB（管理台）> 默认 4**。`configPath` 仍给真值：它是管理台的**可见性开关**
+//   （`listRuntimeSettingsAdmin` 按它 filter），并且让「启动时 DB 快照」那一档照常工作。
+// 值域 1..64 的理由：下界 1（0 = 这个令牌永远建不出 run，那是「该吊销令牌」而不是「该调旋钮」）；
+// 上界 64 取与 `agentd.capacity` 同一个管理台天花板——一个令牌同时几十路 run 已是编排器规模，
+// 再往上只是把 DB 连接与 portal 执行器额度借走，不是能力。
+export const AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_KEY = 'agent_api.max_active_runs_per_token';
+export const AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_MIN = 1;
+export const AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_MAX = 64;
+export const AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_DEFAULT = 4; // 与 agent-api.js 的每 owner 上限同量级
+export const AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_HINT =
+  '同一个 agent-api 令牌同时处于 queued/running/cancelling 的 portal run 数上限；1..64（默认 4）；' +
+  '保存后下一次建 run 就生效（本进程立刻，跨副本最多 5 秒）；与「每用户 4 个并发 run」那个上限同时生效，取更严的那个';
+export const AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_HINT_EN =
+  'Cap on how many portal runs of one agent-api token may sit in queued/running/cancelling at the same ' +
+  'time; 1..64 (default 4); takes effect on the next run creation after saving (immediately in this ' +
+  'process, at most 5s across replicas); it applies alongside the per-user cap of 4 concurrent runs — ' +
+  'whichever of the two is stricter wins';
+
+/** `agent_api.max_active_runs_per_token` 的形状闸（reason 点名本格：日志里不许出现别的旋钮的名字）。 */
+export function parseAgentApiMaxActiveRunsPerToken(raw) {
+  return parsePositiveInt(raw, {
+    min: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_MIN,
+    max: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_MAX,
+    notReason: 'not_an_agent_api_max_active_runs_per_token',
+    rangeReason: 'agent_api_max_active_runs_per_token_out_of_range',
+  });
+}
+
+/** `agent_api.max_active_runs_per_token` 的取值闸：上下界来历见上面那段。 */
+export function validateAgentApiMaxActiveRunsPerToken(value) {
+  return validatePositiveInt(value, {
+    min: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_MIN,
+    max: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_MAX,
+    unit: '个 run',
+    minWhy: '至少 1 个；0 个 = 这个令牌永远建不出 run（那该吊销令牌，而不是把旋钮调成 0）',
+    maxWhy: '64 与 agentd 并行度共用那个管理台天花板；一个令牌同时几十路 run 已是编排器规模，再高只是借走 DB 连接与 portal 执行器额度',
+  });
+}
+
 export const RUNTIME_SETTING_REGISTRY = Object.freeze({
   [SESSION_TTL_KEY]: Object.freeze({
     key: SESSION_TTL_KEY,
@@ -1314,6 +1358,22 @@ export const RUNTIME_SETTING_REGISTRY = Object.freeze({
     validate: validateFdeAgentdCapacity,
     hint: '单个 agentd 同时执行的 run 上限（并行度）；1..64（默认 2）' + RESTART_TAIL,
     hintEn: 'Number of runs a single agentd executes concurrently (parallelism); 1..64 (default 2)' + RESTART_TAIL_EN,
+  }),
+  // ---- 工单 270102-25：agent-api 每令牌同时活跃 run 上限（热读：两个建 run 端点每次现读）----
+  [AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_KEY]: Object.freeze({
+    key: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_KEY,
+    label: '每个 agent-api 令牌同时活跃 run 上限',
+    labelEn: 'Active run cap per agent-api token',
+    // config 里永不提供这一档（本单不新增 env 旋钮）⇒ 生效两档：DB（管理台）> 默认 4。
+    // `configPath` 在这里承担的是**可见性开关**与「启动时 DB 快照」那一档的落点（口径同 delegate.*）。
+    configPath: 'agentApi.maxActiveRunsPerToken',
+    envVar: '',                 // 空串 = 没有 env 兜底位（`resolveEnvTier` 把它当「env 没给」）
+    defaultValue: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_DEFAULT,
+    applyMode: 'hot',
+    parse: parseAgentApiMaxActiveRunsPerToken,
+    validate: validateAgentApiMaxActiveRunsPerToken,
+    hint: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_HINT,
+    hintEn: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_HINT_EN,
   }),
 });
 
@@ -2123,6 +2183,15 @@ const fdeAgentdCapacityHotReader = createHotReader({
   fallbackDefault: FDE_AGENTD_CAPACITY_DEFAULT,
 });
 
+// 工单 270102-25：agent-api 每令牌活跃 run 上限 = **自己一份实例**（自己的缓存 / 代际号 / 在飞槽）。
+// 消费点是 `agent-api.js` 的两个建 run 端点：每次要起 run 时读一次（**在开业务事务之前**，见那边的
+// 注释：热读自己会向池子再借一条连接，在事务里读就是拿两条连接做一件事，小池子会自己咬死自己）。
+const agentApiMaxActiveRunsPerTokenHotReader = createHotReader({
+  key: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_KEY,
+  warnLabel: 'agent-api 每令牌活跃 run 上限',
+  fallbackDefault: AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_DEFAULT,
+});
+
 /**
  * 丢弃 TTL 缓存（P2a 对外的名字；实现是上面那个工厂里每一格自己的 `invalidate`）。
  * 它必须是 `HOT_READ_INVALIDATORS` 里登记的那一个（RS-7 钉住身份），P3 抽工厂后也不能换成间接层。
@@ -2222,6 +2291,11 @@ export function invalidateFdeAgentdCapacityCache() {
   fdeAgentdCapacityHotReader.invalidate();
 }
 
+/** 丢弃 `agent_api.max_active_runs_per_token` 的缓存与在飞槽（hot：下一个建 run 请求就吃新值）。 */
+export function invalidateAgentApiMaxActiveRunsPerTokenCache() {
+  agentApiMaxActiveRunsPerTokenHotReader.invalidate();
+}
+
 /**
  * `applyMode: 'hot'` 的旋钮 ⇒ 保存后要失效的缓存。一格一行；加新的热读旋钮就在这里多登记一行，
  * **不要**在 `saveRuntimeSetting` 里堆 `if`（那会把「谁需要失效」摊到两处）。
@@ -2254,6 +2328,8 @@ export const HOT_READ_INVALIDATORS = new Map([
   [FDE_ARTIFACT_CAPTURE_BUDGET_MS_KEY, invalidateFdeArtifactCaptureBudgetMsCache],
   [FDE_MCP_CONFIG_TIMEOUT_MS_KEY, invalidateFdeMcpConfigTimeoutMsCache],
   [FDE_AGENTD_CAPACITY_KEY, invalidateFdeAgentdCapacityCache],
+  // 工单 270102-25：hot 旋钮 ⇒ 必须登记，否则「管理台保存成功、下一个建 run 还吃旧值」。
+  [AGENT_API_MAX_ACTIVE_RUNS_PER_TOKEN_KEY, invalidateAgentApiMaxActiveRunsPerTokenCache],
 ]);
 
 /**
@@ -2593,6 +2669,21 @@ export function readFdeMcpConfigTimeoutMs(options = {}) {
 /** `agentd.capacity` 的热读入口（默认 2，自己一份缓存）。 */
 export function readFdeAgentdCapacity(options = {}) {
   return fdeAgentdCapacityHotReader.read(options);
+}
+
+/**
+ * `agent_api.max_active_runs_per_token` 的热读入口（默认 4，自己一份缓存）。
+ *
+ * 消费点是 `agent-api.js` 的两个建 run 端点（create 带 `text` / continue）：**每次要起 run 前读一次**。
+ * 口径与上面每一格同一套（DB 有效值 > env（过闸）> registry 默认，5s 缓存 + 同池在飞合并 +
+ * 写路径失效，**读侧永不抛**）；本格没有 env 档 ⇒ 实际是「DB > 默认 4」，DB 读失败就回落 4。
+ *
+ * @param {object} opts `{ pool, config, now?, log?, env?, registry?, ttlMs?, timeoutMs? }`
+ * @returns {Promise<number>} 生效的每令牌活跃 run 上限；三档都给不出 ⇒ `4`（绝不回 `undefined`：
+ *   调用方拿它去比 `active >= limit`，`undefined` 会把闸变成不设防）。
+ */
+export function readAgentApiMaxActiveRunsPerToken(options = {}) {
+  return agentApiMaxActiveRunsPerTokenHotReader.read(options);
 }
 
 // ---------------------------------------------------------------------------

@@ -26,6 +26,7 @@ import { notifySessionEvents } from './internal.js'; // #1359 评审：工具结
 import { notifyToolResultSettled } from './agent-tools.js'; // #1362 切片 3b：同进程的结果唤醒（等结果的中继不必等轮询）
 import { AGENT_SYSTEM_PROMPT_VERSION, RECALL_TOOL_NAME } from './agent-prompt.js'; // #1362 切片 3c-1：prompt 版本记账 + 内置名单一来源
 import { clipToolResultPayload } from '../shared/tool-result-truncate.js'; // #1359 切片 2：caller 工具结果 20KiB 截断（§6.4）
+import { readAgentApiMaxActiveRunsPerToken } from './runtime-settings.js'; // 工单 270102-25：每令牌活跃 run 上限（管理台运行时配置，热读）
 
 // ── 常量（设计 §6.1 / §6.4）─────────────────────────────────────────────────────
 // 引擎保留名：caller 工具不得与之冲突。切片 1 可枚举的保留名只有 `recall_read`（工具面白名单里
@@ -44,7 +45,10 @@ const MAX_HISTORY_LIMIT = 1000;
 // 故意**不新增 env 旋钮**（env-knob 台账零改动）：阈值是常量，测试用
 // `__resetAgentRateLimitsForTests()` 重置。两条防线：
 //   ① 每 token 请求限流（所有 5 个端点，在 `routeAgentApi` 入口按 `session.token.id` 计）；
-//   ② 每 owner 并发 portal run 上限（只卡真要建 run 的两个写端点）。
+//   ② 每 owner 并发 portal run 上限（只卡真要建 run 的两个写端点）；
+//   ③ 每 token 同时活跃 portal run 上限（工单 270102-25，同样只卡两个写端点）——**这一条的阈值不在
+//      本文件**，而是管理台运行时配置 `agent_api.max_active_runs_per_token`（默认 4，热生效，见
+//      `runtime-settings.js`）；② 与 ③ 同时生效，取更严的那个（owner 上限仍是硬编码的 4）。
 const AGENT_REQUEST_LIMIT = 60;                     // 每 token 每窗口最多请求数
 const AGENT_REQUEST_WINDOW_MS = 60_000;             // 固定窗口长度（1 分钟）
 const AGENT_MAX_ACTIVE_RUNS_PER_OWNER = 4;          // 每 owner 最多同时在跑的 portal run
@@ -94,6 +98,37 @@ async function assertOwnerRunQuota(client, userId) {
   if (active >= AGENT_MAX_ACTIVE_RUNS_PER_OWNER) {
     throw rateLimited('并发运行的会话数已达上限，请等待已有 run 结束', 'too many active runs for this owner',
       { limit: AGENT_MAX_ACTIVE_RUNS_PER_OWNER, active });
+  }
+}
+
+/**
+ * 每**令牌**同时活跃 portal run 上限（工单 270102-25）：超限 ⇒ 429 `rate_limited`。
+ *
+ * 口径：
+ *   * 只数「属于这个 agent_api 令牌、执行器为 portal、且还在 `ACTIVE_RUN_STATES` 里」的 run
+ *     （= 会话 `subject_type='agent_api' AND subject_id=tokenId`），终态 run 不算；
+ *   * 与 `assertOwnerRunQuota` 同临界区：**必须在业务事务内、持有 owner advisory 锁之后调用**；
+ *   * `limit` 由调用方在**开事务之前**从运行时配置热读进来（上限本身不需要与计数同快照，热读
+ *     口径就是最多 5s 陈旧；必须同临界区的是计数）。
+ *   * `details` 只放非敏感的 `{ scope: 'token', limit, active }`；`scope` 让调用方能分辨是哪一道闸；
+ *     owner 那条的 details 形状保持不变（既有断言不弄坏）。
+ */
+async function assertTokenRunQuota(client, tokenId, limit) {
+  const res = await client.query(
+    `SELECT count(*)::int AS n
+       FROM runs r JOIN chat_sessions s ON s.id = r.session_id
+      WHERE s.subject_type = 'agent_api' AND s.subject_id = $1
+        AND r.executor = 'portal'
+        AND r.status IN ${ACTIVE_RUN_STATES}`,
+    [tokenId],
+  );
+  const active = Number(res.rows?.[0]?.n ?? 0);
+  if (active >= limit) {
+    throw rateLimited(
+      '该令牌并发运行的会话数已达上限，请等待已有 run 结束',
+      'too many active runs for this token, please wait for an existing run to finish',
+      { scope: 'token', limit, active },
+    );
   }
 }
 
@@ -327,6 +362,12 @@ async function createAgentSession(pool, { userId, subjectId, body, headers, ctx 
       if (hasText) {
         await llm.assertFdeLlmReady(pool, userId, { gateway: ctx?.llmGateway ?? null });
       }
+      // 工单 270102-25：每令牌活跃 run 上限从运行时配置热读。**在开业务事务之前**读：热读自己会向
+      // 池子再借一条连接，在事务里读 = 一个请求同时占两条连接，小池子会自己咬死自己（而这一格
+      // 的读侧永不抛、最多等 1.5s，挂在那里的形状是「每个建 run 都慢一下」，更难查）。
+      const tokenRunLimit = hasText
+        ? await readAgentApiMaxActiveRunsPerToken({ pool, config: ctx?.config, log: ctx?.log ?? console })
+        : null;
 
       const client = await pool.connect();
       try {
@@ -336,6 +377,8 @@ async function createAgentSession(pool, { userId, subjectId, body, headers, ctx 
         if (hasText) {
           await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`agent_api_owner:${userId}`]);
           await assertOwnerRunQuota(client, userId);
+          // 工单 270102-25：同一把锁下再卡一道每令牌闸（两个上限取更严者）。
+          await assertTokenRunQuota(client, subjectId, tokenRunLimit);
         }
         const title = hasText && typeof text === 'string' ? clipTitle(text) : '';
         const ins = await client.query(
@@ -392,6 +435,10 @@ async function continueAgentSession(pool, { userId, subjectId, sessionId, body, 
     pool, { userId, endpoint, key, requestHash, log: ctx?.log ?? console },
     async (record) => {
       await llm.assertFdeLlmReady(pool, userId, { gateway: ctx?.llmGateway ?? null });
+      // 工单 270102-25：同 create，每令牌上限在**开事务之前**热读（那里写了为什么不能在事务里读）。
+      const tokenRunLimit = await readAgentApiMaxActiveRunsPerToken(
+        { pool, config: ctx?.config, log: ctx?.log ?? console },
+      );
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -411,6 +458,8 @@ async function continueAgentSession(pool, { userId, subjectId, sessionId, body, 
         // 评审 BLOCKING #1：owner 并发上限与建 run 同临界区（owner advisory 事务锁 + 事务内计数）。
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`agent_api_owner:${userId}`]);
         await assertOwnerRunQuota(client, userId);
+        // 工单 270102-25：同 create，同锁下再卡每令牌闸。
+        await assertTokenRunQuota(client, subjectId, tokenRunLimit);
         const started = await startAgentRun(client, { sessionId, text, toolSnapshot: tools });
         // 评审 #6：发消息（起新 run）同事务留审计。
         await auth.audit(client, {

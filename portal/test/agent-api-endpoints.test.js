@@ -44,6 +44,10 @@ class FakeAgentPool {
     this.llmOk = seed.llmOk ?? true;
     this.auditRows = seed.auditRows ?? [];            // audit_log 行（action/target/actor_id/details）
     this.activePortalRuns = seed.activePortalRuns ?? 0; // 每 owner 并发 portal run 计数预置（限流测试用）
+    // 工单 270102-25：每令牌活跃 run 计数（按 tokenId 预置）与 `runtime_settings` 表行（热读上限用）。
+    // `runtimeSettingRows = null` 模拟「表里一行都没有」⇒ 上限落到 registry 默认 4。
+    this.activeTokenRuns = seed.activeTokenRuns ?? {};
+    this.runtimeSettingRows = seed.runtimeSettingRows ?? null;
     this.idem = new Map();
     this.seq = seed.seq ?? 0;
     this.connects = 0;
@@ -173,6 +177,17 @@ class FakeAgentPool {
       const [actorId, action, target, details] = params;
       this.auditRows.push({ actor_id: actorId, action, target, details });
       return { rows: [], rowCount: 1 };
+    }
+
+    // ── 运行时配置热读（工单 270102-25：每令牌活跃 run 上限，`SELECT key, value FROM runtime_settings`）──
+    if (sql.includes('FROM runtime_settings')) {
+      return { rows: this.runtimeSettingRows ?? [] };
+    }
+    // ── 每令牌活跃 run 计数（工单 270102-25）──
+    // ⚠ 条件比下面那条 owner 计数更具体，**必须排在它之前**：两条 SQL 共用 `FROM runs r JOIN chat_sessions s`
+    //   这个 join 形状，晚一步就被 owner 分支抢先命中（那后令牌闸看起来形同虚设）。
+    if (sql.includes("s.subject_type = 'agent_api' AND s.subject_id = $1") && sql.includes('FROM runs r JOIN chat_sessions s')) {
+      return { rows: [{ n: this.activeTokenRuns[params[0]] ?? 0 }] };
     }
 
     // ── 每 owner 并发 portal run 计数（评审 SHOULD-FIX #5：建 run 前的上限查面）──
@@ -1038,4 +1053,126 @@ test('isAgentSsePath：命中回 sessionId、非法 id→null、非 events→nul
   assert.equal(isAgentSsePath(`/api/agent/sessions/${SESSION_ID}/events`), SESSION_ID);
   assert.equal(isAgentSsePath('/api/agent/sessions/not-a-uuid/events'), null);
   assert.equal(isAgentSsePath(`/api/agent/sessions/${SESSION_ID}/messages`), null);
+});
+
+// ── 工单 270102-25：每令牌同时活跃 portal run 上限（管理台运行时配置，热读）───────────────────
+// 与 owner 那道闸的分工：owner 上限是硬编码的 4（上面已钉），本闸门这一道**阈值住在管理台**
+// （`agent_api.max_active_runs_per_token`，默认 4）。所以下面把上限调到 1，用来把它和 owner 那道
+// 区分开：owner 只用了 1 个 run 也会被拦，且 details 带 `scope:'token'`。
+const TOKEN_CAP_KEY = 'agent_api.max_active_runs_per_token';
+
+test('每令牌活跃 run 上限（调到 1）：同令牌的 create 与 continue 都 429，details.scope=token', async () => {
+  const pool = new FakeAgentPool({
+    sessions: [agentSessionRow()],
+    activeTokenRuns: { [TOKEN_ID]: 1 },
+    runtimeSettingRows: [{ key: TOKEN_CAP_KEY, value: 1 }],
+  });
+  const calls = [
+    ['create', () => routeAgentApi({
+      method: 'POST', pathname: '/api/agent/sessions', query: q(),
+      headers: { 'idempotency-key': 'k-tcap-1' }, body: { text: 'hi', tools: [] },
+      pool, session: session(), ctx: {},
+    })],
+    ['continue', () => routeAgentApi({
+      method: 'POST', pathname: `/api/agent/sessions/${SESSION_ID}/messages`, query: q(),
+      headers: { 'idempotency-key': 'k-tcap-2' }, body: { text: 'hi', tools: [] },
+      pool, session: session(), ctx: {},
+    })],
+  ];
+  for (const [name, call] of calls) {
+    await assert.rejects(call, (e) => {
+      assert.equal(e.httpStatus, 429, `${name} 必须是 429`);
+      assert.equal(e.code, 'rate_limited', `${name} 必须是 rate_limited`);
+      assert.equal(e.retryable, true, `${name} 必须可重试`);
+      assert.equal(e.details?.scope, 'token', `${name} 的 details 必须标出是令牌那道闸`);
+      assert.equal(e.details?.limit, 1, `${name} 的 details.limit`);
+      assert.equal(e.details?.active, 1, `${name} 的 details.active`);
+      return true;
+    }, `${name} 应被每令牌闸拦下`);
+  }
+  assert.equal(pool.runs.length, 0, '超限不建 run');
+  // 计数口径钉住：按令牌归属 + 活跃三态（终态不计就是靠这个 status 集合）+ 只数 portal 执行器
+  const tokenSql = pool.sqlLog.find((s) => s.sql.includes("s.subject_type = 'agent_api' AND s.subject_id = $1"));
+  assert.ok(tokenSql, '必须发出按令牌的活跃 run 计数查询');
+  assert.match(tokenSql.sql, /'queued', 'running', 'cancelling'/, '活跃集合必须与执行器共用同一份定义');
+  assert.match(tokenSql.sql, /r\.executor = 'portal'/, '只数 portal 执行器的 run');
+  // 不建 run 时也不该把上限读到事务里去（热读在 BEGIN 之前 ⇒ 事务内不再借第二条连接）
+  const beginAt = pool.sqlLog.findIndex((s) => /^\s*BEGIN\b/i.test(s.sql));
+  const readAt = pool.sqlLog.findIndex((s) => s.sql.includes('FROM runtime_settings'));
+  assert.ok(beginAt === -1 || readAt < beginAt, '每令牌上限必须在开事务之前读');
+});
+
+test('每令牌上限不误伤：别的令牌照跑（owner 未满）；owner 那道闸仍按原 details 形状生效', async () => {
+  // 上限 1，但活跃 run 都在**别的令牌**名下 ⇒ 本令牌照建（owner 只用了 0 个）
+  const other = new FakeAgentPool({
+    activeTokenRuns: { tok_other: 9 },
+    runtimeSettingRows: [{ key: TOKEN_CAP_KEY, value: 1 }],
+  });
+  const out = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(),
+    headers: { 'idempotency-key': 'k-tcap-other' }, body: { text: 'hi', tools: [] },
+    pool: other, session: session(), ctx: {},
+  });
+  assert.equal(out.status, 202, '别的令牌的活跃 run 不占本令牌的额度');
+  assert.equal(other.runs.length, 1);
+
+  // owner 先到上限（owner 4、本令牌 0）⇒ 仍是 owner 那条闸报，details 形状保持不变（无 scope）
+  const owner = new FakeAgentPool({
+    activePortalRuns: __internals.AGENT_MAX_ACTIVE_RUNS_PER_OWNER,
+    activeTokenRuns: { [TOKEN_ID]: 0 },
+  });
+  await assert.rejects(() => routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(),
+    headers: { 'idempotency-key': 'k-tcap-owner' }, body: { text: 'hi', tools: [] },
+    pool: owner, session: session(), ctx: {},
+  }), (e) => {
+    assert.equal(e.httpStatus, 429);
+    assert.equal(e.code, 'rate_limited');
+    assert.equal(e.details?.scope, undefined, 'owner 那条的 details 形状不许被改动');
+    assert.equal(e.details?.limit, __internals.AGENT_MAX_ACTIVE_RUNS_PER_OWNER);
+    assert.equal(e.details?.active, __internals.AGENT_MAX_ACTIVE_RUNS_PER_OWNER);
+    return true;
+  }, 'owner 上限仍生效（两个上限取更严者）');
+
+  // 没有 `runtime_settings` 行（表空 / 读不到）⇒ 回落默认 4：3 个活跃放行、4 个活跃被拦
+  const atDefault3 = new FakeAgentPool({ activeTokenRuns: { [TOKEN_ID]: 3 } });
+  assert.equal((await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(),
+    headers: { 'idempotency-key': 'k-tcap-d3' }, body: { text: 'hi', tools: [] },
+    pool: atDefault3, session: session(), ctx: {},
+  })).status, 202, '默认上限 4 ⇒ 3 个活跃仍可建');
+  const atDefault4 = new FakeAgentPool({ activeTokenRuns: { [TOKEN_ID]: 4 } });
+  await assert.rejects(() => routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(),
+    headers: { 'idempotency-key': 'k-tcap-d4' }, body: { text: 'hi', tools: [] },
+    pool: atDefault4, session: session(), ctx: {},
+  }), (e) => e.httpStatus === 429 && e.details?.scope === 'token' && e.details?.limit === 4,
+    '读不到配置也要按默认 4 拦（不许把闸变成不设防）');
+});
+
+test('管理台改上限热生效：保存路径的失效钩子已登记，下一个建 run 就吃新值', async () => {
+  const { HOT_READ_INVALIDATORS, invalidateAgentApiMaxActiveRunsPerTokenCache } =
+    await import('../src/runtime-settings.js');
+  assert.equal(HOT_READ_INVALIDATORS.get(TOKEN_CAP_KEY), invalidateAgentApiMaxActiveRunsPerTokenCache,
+    'hot 旋钮必须登记失效钩子，否则「保存成功但下一个建 run 还吃旧值」');
+
+  const pool = new FakeAgentPool({
+    activeTokenRuns: { [TOKEN_ID]: 2 },
+    runtimeSettingRows: [{ key: TOKEN_CAP_KEY, value: 2 }],
+  });
+  await assert.rejects(() => routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(),
+    headers: { 'idempotency-key': 'k-tcap-hot1' }, body: { text: 'hi', tools: [] },
+    pool, session: session(), ctx: {},
+  }), (e) => e.httpStatus === 429 && e.details?.limit === 2, '改之前：上限 2 ⇒ 被拦');
+
+  // 模拟管理台把上限改成 5 并保存（写侧会调用同一份失效钩子）
+  pool.runtimeSettingRows = [{ key: TOKEN_CAP_KEY, value: 5 }];
+  invalidateAgentApiMaxActiveRunsPerTokenCache();
+  const out = await routeAgentApi({
+    method: 'POST', pathname: '/api/agent/sessions', query: q(),
+    headers: { 'idempotency-key': 'k-tcap-hot2' }, body: { text: 'hi', tools: [] },
+    pool, session: session(), ctx: {},
+  });
+  assert.equal(out.status, 202, '改完之后的下一个建 run 必须吃新上限');
 });

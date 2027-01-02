@@ -656,7 +656,7 @@ test('RS-7 P3 边界：registry 有 session.ttl_seconds + workspace.retention_da
   // P3 第七批迁 delegate 三格（**第一批不是热改的**，见下面钉 applyMode）；#1280 又退役其中一格
   //（`delegate.child_rounds`：子 run 的唯一硬闸改成 `delegate.child_timeout_ms` 的宿主侧时间闸）
   // #677 P3 第八批迁 FDE env 七格；工单 261204-09 曾加 recall 一格、261204-12 又撤掉（策略参数不暴露）
-  // ⇒ 判据改成「就这**二十一格**，不多不少」（数字按现树实测：格数 21 / labelEn 21 / hintEn 20，
+  // ⇒ 判据改成「就这**二十二格**，不多不少」（数字按现树实测：格数 22 / labelEn 22 / hintEn 21，
   //    #1280 退役 delegate.child_rounds 使三个计数各 −1：那一格 label/hint 双语都齐）。
   // 它红了的读法不变：有人顺手多迁了一格（或把热读口径弄丢了）。
   assert.deepEqual(Object.keys(RUNTIME_SETTING_REGISTRY),
@@ -669,8 +669,9 @@ test('RS-7 P3 边界：registry 有 session.ttl_seconds + workspace.retention_da
       'delegate.max', 'delegate.child_timeout_ms',
       'run.max_rounds', 'shell.timeout_ms', 'shell.max_timeout_ms',
       'shell.output_max_bytes', 'artifact.capture_budget_ms',
-      'mcp.config_timeout_ms', 'agentd.capacity'],
-    '只许迁这二十一格（#795 删了 preview.kk_base_url；#677 第八批 +7：FDE env 旋钮；' +
+      'mcp.config_timeout_ms', 'agentd.capacity',
+      'agent_api.max_active_runs_per_token'],
+    '只许迁这二十二格（#795 删了 preview.kk_base_url；#677 第八批 +7：FDE env 旋钮；' +
        '#261204-12 −1：撤掉 recall 子代理工具调用上限那格——它是策略参数，且没有到 runner 的下发线；' +
        '#1280 −1：退役 delegate.child_rounds——轮数不再是可配旋钮，子 run 的唯一硬闸是 child_timeout_ms）');
   assert.ok(Object.isFrozen(RUNTIME_SETTING_REGISTRY), 'registry 必须冻结（运行期没人能塞旋钮进来）');
@@ -764,7 +765,7 @@ test('RS-7 P3 边界：registry 有 session.ttl_seconds + workspace.retention_da
   assert.notEqual(HOT_READ_INVALIDATORS.get(PREVIEW_SESSION_TTL_KEY),
     HOT_READ_INVALIDATORS.get(PREVIEW_TICKET_TTL_KEY),
     '第五格不许共用第三格的失效函数（会话 TTL 与票 TTL 各有各的缓存）');
-  assert.equal(HOT_READ_INVALIDATORS.size, 21, '登记表里就是二十一格（热读旋钮数 = 失效钩子数；#677 第八批 +7，#1280 退役 child_rounds −1）');
+  assert.equal(HOT_READ_INVALIDATORS.size, 22, '登记表里就是二十二格（热读旋钮数 = 失效钩子数；#677 第八批 +7，#1280 退役 child_rounds −1）');
 
   // P3 第六批的三格：同一个口径再钉一次（各自一个导出的失效函数，且互相不许共用）。
   assert.equal(HOT_READ_INVALIDATORS.get(ONBOARDING_IDLE_BACKOFF_MS_KEY),
@@ -775,7 +776,7 @@ test('RS-7 P3 边界：registry 有 session.ttl_seconds + workspace.retention_da
     invalidateProvisionerIdleBackoffCache);
   assert.equal(new Set([...HOT_READ_INVALIDATORS.values()]).size, HOT_READ_INVALIDATORS.size,
     '一格一个失效函数：共用就是「保存开户那格把对账那格的缓存也抹了」（RS-51 钉另一面）');
-  assert.equal(HOT_READ_INVALIDATORS.size, 21, '登记表里就是二十一格（热读旋钮数 = 失效钩子数；#677 第八批 +7，#1280 退役 child_rounds −1）');
+  assert.equal(HOT_READ_INVALIDATORS.size, 22, '登记表里就是二十二格（热读旋钮数 = 失效钩子数；#677 第八批 +7，#1280 退役 child_rounds −1）');
 
   // P3 第七批（delegate）：#1280 退役 `delegate.child_rounds` 后这里只剩两格，本体的判据不变。
   // 这两格的**核心是 applyMode 不许谎报成 hot**。
@@ -1310,7 +1311,7 @@ test('RS-16 管理台读侧 listRuntimeSettingsAdmin：source 三档如实 + 读
   const fromDb = await listRuntimeSettingsAdmin({
     pool: dbPool, config: CONFIG_ENV, env: {}, log: silentLog,
   });
-  assert.equal(fromDb.items.length, 21, '#1280 退役 delegate.child_rounds ⇒ DTO 行从 22 降到 21');
+  assert.equal(fromDb.items.length, 22, '#1280 退役 delegate.child_rounds ⇒ DTO 行从 22 降到 21');
   assert.deepEqual(Object.keys(fromDb.items[0]).sort(),
     ['applyMode', 'key', 'label', 'reason', 'source', 'updatedAt', 'updatedBy', 'value'].sort());
   assert.deepEqual(fromDb.items[0], {
@@ -1370,7 +1371,7 @@ test('RS-16 管理台读侧 listRuntimeSettingsAdmin：source 三档如实 + 读
     pool: ttlPool({ throwOnSelect: Object.assign(new Error('relation "runtime_settings" does not exist'), { code: '42P01' }) }),
     config: CONFIG_ENV, log: deadLog,
   });
-  assert.equal(dead.items.length, 21, '读失败时二十一格都要给得出来（不是只给前几格；#1280 退役 child_rounds）');
+  assert.equal(dead.items.length, 22, '读失败时二十一格都要给得出来（不是只给前几格；#1280 退役 child_rounds）');
   assert.equal(dead.items[0].source, 'env');
   assert.equal(dead.items[0].reason, 'read_failed');
   assert.equal(deadLog.seen.warn.length, 1, '有人在屏幕前等答案 ⇒ 读失败要 warn（不像启动路径只能 debug）');
@@ -2371,7 +2372,7 @@ test('RS-29 第二格的 hint：registry 登记了才进 DTO，没登记的那�
   // GET 两格：登记了的那格原样带出，没登记的那格**不许**出现这个键（缺席 ≠ null ≠ 空串）。
   const cfg = { workspaceRetentionDays: 30, workspaceRetentionDaysSource: 'env' };
   const list = await listRuntimeSettingsAdmin({ pool: ttlPool(), config: cfg, env: {}, log: silentLog });
-  assert.equal(list.items.length, 21, '#1280 退役 delegate.child_rounds ⇒ 21 格');
+  assert.equal(list.items.length, 22, '#1280 退役 delegate.child_rounds ⇒ 21 格');
   const retItem = list.items.find((i) => i.key === WORKSPACE_RETENTION_KEY);
   assert.equal(retItem.hint, WORKSPACE_RETENTION_HINT,
     'DTO 必须逐字透出 registry 那句话（前端自己另写一份 = 第二份真相）');
@@ -4242,15 +4243,15 @@ test('RS-64 注册表 label/hint ⇒ labelEn/hintEn parity（有中文必有英�
       assert.ok(entry.hintEn === undefined, `${key}: 没 hint 就不该有 hintEn（否则界面凭空多一行提示）`);
     }
   }
-  assert.equal(labels, 21, '产品 registry 有 21 条 label（#677 P3 第七批 +3：delegate 三格；#677 第八批 +7：FDE env 旋钮；#261204-12 −1：撤掉 recall 子代理工具调用上限那格；#1280 −1：退役 delegate.child_rounds）');
-  assert.equal(hints, 20, '产品 registry 有 20 条 hint（第一格 session.ttl_seconds 无 hint；#677 P3 第七批 +3；#677 第八批 +7；#261204-12 −1；#1280 −1：退役 delegate.child_rounds，它原本 hint/hintEn 双语都齐）');
+  assert.equal(labels, 22, '产品 registry 有 21 条 label（#677 P3 第七批 +3：delegate 三格；#677 第八批 +7：FDE env 旋钮；#261204-12 −1：撤掉 recall 子代理工具调用上限那格；#1280 −1：退役 delegate.child_rounds）');
+  assert.equal(hints, 21, '产品 registry 有 20 条 hint（第一格 session.ttl_seconds 无 hint；#677 P3 第七批 +3；#677 第八批 +7；#261204-12 −1；#1280 −1：退役 delegate.child_rounds，它原本 hint/hintEn 双语都齐）');
 });
 
-test('RS-65 管理台 locale=en：21 条 label、20 条 hint 全英文且不含 CJK', async () => {
+test('RS-65 管理台 locale=en：22 条 label、21 条 hint 全英文且不含 CJK', async () => {
   const { items } = await listRuntimeSettingsAdmin({
     pool: ttlPool(), config: {}, log: silentLog, locale: 'en',
   });
-  assert.equal(items.length, 21);
+  assert.equal(items.length, 22);
   const byKey = Object.fromEntries(items.map((i) => [i.key, i]));
   for (const [key, entry] of Object.entries(RUNTIME_SETTING_REGISTRY)) {
     const item = byKey[key];
@@ -4613,4 +4614,36 @@ test('RS-79 §4.21 中文镜像钉：被英文化迁走的标题与关键词仍�
   assert.match(zh, /#### 与 §4\.15 \/ §4\.19 的关系/, '镜像的 §4.15/§4.19 小节标题必须在');
   assert.match(zh, /刻意不对称[\s\S]*A 方向[\s\S]*B 方向/, '镜像的 A/B 方向与刻意不对称必须在');
   assert.match(zh, /取消已排定的删除/, '镜像 retention 那句关键词必须在');
+});
+
+// ── 工单 270102-25：`agent_api.max_active_runs_per_token`（agent-api 每令牌活跃 run 上限）──────
+// 这一格的两个特别之处都在这里钉住：① **没有 env 档**（`envVar: ''` ⇒ env 那一档永远算「没给」，
+// 生效只有 DB > 默认）；② `configPath` 给真值只为管理台可见性与启动快照的落点。
+test('RS-80 agent_api 每令牌活跃 run 上限：条目形状 + 三档（DB 有效值 / 越界值 / 无行）的读数', async () => {
+  const rs = await import('../src/runtime-settings.js');
+  const KEY = 'agent_api.max_active_runs_per_token';
+  const entry = rs.RUNTIME_SETTING_REGISTRY[KEY];
+  assert.ok(entry, 'registry 里必须有这一格');
+  assert.equal(entry.envVar, '', '刻意不设 env 兜底位（本单不新增 env 旋钮）');
+  assert.equal(entry.configPath, 'agentApi.maxActiveRunsPerToken', 'configPath 是管理台可见性开关');
+  assert.equal(entry.applyMode, 'hot', '保存后不必重启');
+  assert.equal(entry.defaultValue, 4, '默认与每 owner 上限同量级');
+  assert.ok(entry.label && entry.labelEn && entry.hint && entry.hintEn, '中英 label/hint 齐（管理台双语渲染）');
+  assert.ok(entry.hint.indexOf('1..64') >= 0 && entry.hintEn.indexOf('1..64') >= 0, '中英 hint 都写出值域');
+
+  const mkPool = (rows) => ({ query: async () => ({ rows }) });
+  const quiet = { warn() {} };
+  const read = (rows) => rs.readAgentApiMaxActiveRunsPerToken({ pool: mkPool(rows), config: {}, log: quiet });
+  // 值域用「过闸后能不能落进生效档」来验（不依赖判定对象的字段形状）：合法端点落进去，
+  // 越界与非数字一律回落默认 4（坏配置不许把闸调到天上，也不许把它调成不设防）。
+  const cases = [[1, 1], [64, 64], [65, 4], [0, 4], [-3, 4], ['abc', 4]];
+  for (const item of cases) {
+    assert.equal(await read([{ key: KEY, value: item[0] }]), item[1], 'DB 值 ' + String(item[0]) + ' 的过闸结果');
+  }
+  assert.equal(await read([]), 4, '表里没这一行 ⇒ 默认 4');
+  assert.equal(rs.HOT_READ_INVALIDATORS.get(KEY), rs.invalidateAgentApiMaxActiveRunsPerTokenCache,
+    'hot 旋钮必须登记失效钩子（否则管理台保存后下一个建 run 还吃旧值）');
+  let threw = null;
+  try { entry.parse('abc'); entry.parse('7'); entry.validate(0); entry.validate(64); } catch (e) { threw = String(e); }
+  assert.equal(threw, null, 'parse/validate 不许抛（读侧永不抛的口径）');
 });

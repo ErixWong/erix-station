@@ -1511,7 +1511,7 @@ and does not parse the body. When none of the three `version` fields can be read
 
 - Body `{text?, tools?}`; `tools` is **required whenever `text` is given** (per-run caller tool declaration, §6.1 of the design draft). `Idempotency-Key` header required (existing `idempotency_keys` ledger).
 - ⇒ `202 {session_id, run_id?, state}`.
-- Errors: `400 validation_failed`, `401 unauthorized`, `403 forbidden`, `409 llm_not_configured`, `409 llm_model_not_found`, `409 idempotency_key_reuse` (same key already completed with a different body, §1.4), `409 idempotency_conflict` (concurrent same key not yet converged, `retryable: true`), `429 rate_limited`.
+- Errors: `400 validation_failed`, `401 unauthorized`, `403 forbidden`, `409 llm_not_configured`, `409 llm_model_not_found`, `409 idempotency_key_reuse` (same key already completed with a different body, §1.4), `409 idempotency_conflict` (concurrent same key not yet converged, `retryable: true`), `429 rate_limited` (**three** gates share this code: the per-token request limit, the per-owner cap of 4 concurrent portal runs, and — issue #1362 — the per-token cap of concurrently active portal runs (default 4, adjustable in the admin console under §4.21 with the key `agent_api.max_active_runs_per_token`); only that token gate's envelope carries `details = {scope: 'token', limit, active}`).
 
 #### 2.18.2 `POST /api/agent/sessions/:id/messages` — continue a session
 
@@ -4639,7 +4639,7 @@ So the two may differ by one sampling period (the card just sampled a new tick, 
 (migration `0046`, key-value, `value jsonb`), **precedence `DB > env > default`**; the base (read side / write side / override layer,
 the six hard rules) is in the header comment of `portal/src/runtime-settings.js` and in issue #677 P1.
 
-**Knobs already migrated (twenty-one cells)** (the remaining knobs belong to P3 and move batch by batch; this table's row set equals the registry's key set, pinned by gate RS-48):
+**Knobs already migrated (twenty-two cells)** (the remaining knobs belong to P3 and move batch by batch; this table's row set equals the registry's key set, pinned by gate RS-48):
 
 | key | env fallback slot | value range | `applyMode` | when it takes effect |
 | --- | --- | --- | --- | --- |
@@ -4664,8 +4664,9 @@ the six hard rules) is in the header comment of `portal/src/runtime-settings.js`
 | `artifact.capture_budget_ms` | `ERIX_ARTIFACT_CAPTURE_BUDGET_MS` | integer `1000..3600000` ms (default `60000`; the runner side only requires a positive integer, the interval's upper bound is the admin console's gate) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 | `mcp.config_timeout_ms` | `ERIX_MCP_CONFIG_TIMEOUT_MS` | integer `1000..600000` ms (default `10000`; only affects agent startup inside the container, not the portal process itself) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 | `agentd.capacity` | `ERIX_AGENTD_CAPACITY` | integer `1..64` lanes (default `2`; each lane = one full worker, the 64 upper bound is the admin console's ceiling, the runner side sets no interval) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
+| `agent_api.max_active_runs_per_token` | **none** — deliberately no env slot (the registry entry's env slot is an empty string, so the env tier always counts as "not given"); effective tiers are `DB > default` | integer `1..64` runs (default `4`; `0` is invalid: a token that can never start a run should be revoked, not dialled down to zero; the 64 ceiling shares `agentd.capacity`'s admin-console ceiling) | `hot` | read live by the two run-creating agent-api endpoints **before the transaction opens**, and counted inside that transaction under the owner advisory lock ⇒ the next run creation after a save already uses the new value (immediately in this process, at most 5 s across replicas); it stacks with the hard-coded per-owner cap of 4 concurrent portal runs (whichever is stricter wins); over the cap ⇒ `429 rate_limited` with `details.scope = 'token'` (§2.18.1; `docs/design/agent-api.md` §7.3) |
 
-The twenty-one cells share one and the same machinery (`parse`/`validate`/a 5s cache/in-flight coalescing/write-path invalidation); they differ only in "who reads it, and when".
+The twenty-two cells share one and the same machinery (`parse`/`validate`/a 5s cache/in-flight coalescing/write-path invalidation); they differ only in "who reads it, and when".
 
 The last three cells (#677 P3 batch six: the idle-backoff ceilings of three loops) use that same machinery too, but as **three independent instances** (each with its own
 cache and in-flight slot): sharing one instance would mean "saving the onboarding cell's ceiling wipes the reconciliation cell's cache along with it". The read-live site is
