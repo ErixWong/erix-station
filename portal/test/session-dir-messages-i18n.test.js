@@ -112,7 +112,7 @@ async function hit(base, { method, p, cookie, ct = 'application/json', body }) {
 }
 
 /**
- * 12 类真能到达的抛出点（会话 5 + 目录 7）。`cookieOf(s)` 给出该用例要带的**基线会话 cookie**
+ * 13 类真能到达的抛出点（会话 6 + 目录 7）。`cookieOf(s)` 给出该用例要带的**基线会话 cookie**
  * （会话面走 alice、`userSpaceRoot/fde_name 缺失` 走 root）；locale 腿由测试外层拼。
  * zh/en 逐字抄自抛出点。`withDetails` 标记该用例错误体是否本就带 `details`（供键集合钉子复用）。
  *
@@ -123,8 +123,11 @@ const CASES = [
   // #270102-29 M2 后 `POST /api/sessions` 只认主体三键：`project_id` 的形态校验腿已从**建会话**
   // 挪到仍调用 `validateSessionCwd` 的文件树面（`dirs.js#resolveJailedRoot` 把 SessionError 连同 `en`
   // 一起换成 DirError 抛出，文案逐字不变），文案钉子因此跟着搬家，不是删掉。
+  // ⚠ 文案里只提 `project_id（cwd）`（抛出点 validateSessionCwd 的逐字原文，不许改），而本用例的**触达面**
+  //   是 `GET /api/files/tree?cwd=`：两个键名都认——建会话侧 `cwd`/`project_id` 已退役（传了即 400），
+  //   文件树侧的 `cwd` 查询参数仍在服务并共用同一条形态文案。
   {
-    name: '会话·cwd 形态非法（validateSessionCwd，§8.5 后经文件树面触达）',
+    name: '会话·cwd 形态非法（validateSessionCwd 文案；§8.5 后经 GET /api/files/tree?cwd= 触达，建会话侧同名键已退役）',
     cookieOf: (s) => s.fdeCookie,
     req: (cookie) => ({ method: 'GET', p: '/api/files/tree?cwd=bad&path=.', cookie, ct: null }),
     zh: 'project_id（cwd）必须是 ~/projects/<name> 一级目录形式',
@@ -221,7 +224,7 @@ const CASES = [
   },
 ];
 
-test('会话/目录报错文案：locale=en 出英文逐字、缺省出中文逐字（12 类各两腿）', async () => {
+test('会话/目录报错文案：locale=en 出英文逐字、缺省出中文逐字（13 类各两腿；CASES 条数为准，标题跟表走）', async () => {
   const s = await startServer();
   try {
     for (const c of CASES) {

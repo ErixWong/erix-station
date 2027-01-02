@@ -314,7 +314,7 @@ test('M2 createSession：空串/纯空白串的 cwd 同样按退役键拒（S3�
   );
 });
 
-test('S1 同用户并发扫描按 actor 串行化 ⇒ B 不会把 A 刚改名的目录当孤儿收编（不留「行在目录不在」）', async () => {
+test('S1 同座位并发扫描串行化 ⇒ B 不会把 A 刚改名的目录当孤儿收编（不留「行在目录不在」；键 = 座位不是 actor）', async () => {
   // 病根（PR #1416 评审 S1）：两条扫描各自先读「已注册 id 集 + 目录列表」，A 改名并落行提交后，
   // B 手里的列表还是改名前的 ⇒ B 把 A 的新目录当孤儿再改名一次 ⇒ A 那行从此「有行无目录」。
   const { root, projects } = makeProjectsRoot({ dirs: ['legacy-shop'] });
@@ -337,6 +337,18 @@ test('S1 同用户并发扫描按 actor 串行化 ⇒ B 不会把 A 刚改名的
   assert.deepEqual(fs.readdirSync(projects), [a.created[0].id], '盘上只剩 A 的新 ID 目录：没有第二次改名');
   // 「行在目录不在」判据（S1 要钉的那件事本身）：A 的注册行对应的目录必须在盘上。
   assert.ok(fs.statSync(path.join(projects, a.created[0].id)).isDirectory());
+
+  // 复审 S1：互斥键 = 座位（userSpaceRoot+fdeName）不是 actorId——**不同 actor 扫同一座位**也得同链串行。
+  // 键若还是 actorId，这两条各排一条链 ⇒ 后手改名撞 ENOENT（errors 非空），就是这把新尺的量物。
+  fs.mkdirSync(path.join(projects, 'second-shop'));
+  const [c, d] = await Promise.all([
+    scanApplicationsFromDisk({ ...args, actorId: OWNER }),
+    scanApplicationsFromDisk({ ...args, actorId: '44444444-4444-4444-8444-444444444444' }),
+  ]);
+  assert.deepEqual(c.errors, [], `同座位不同 actor 必须同链（不同链 = 键没换成座位的证据）：${JSON.stringify(c.errors)}`);
+  assert.deepEqual(d.errors, [], `同上：${JSON.stringify(d.errors)}`);
+  assert.equal(c.created.length + d.created.length, 1, 'second-shop 恰好被收编一次');
+  assert.equal(fs.readdirSync(projects).length, 2, '盘上两个目录：没有第二次改名');
 });
 
 test('S1 互斥按 actor 分链：不同用户的扫描不互相排队（不是一把全局锁）', async () => {

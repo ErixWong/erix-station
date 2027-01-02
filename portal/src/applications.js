@@ -480,7 +480,7 @@ function kindFromSnapshotRow(row) {
  *     且 `fields` 恰为 {kind, display_name, status}，不新造动作）同生共死；审计失败即回滚。
  *     顺序先改名后落行：改名失败 ⇒ 不落行（本函数在事务前抛）；落行失败 ⇒ 回滚行，留下「有目录无行」
  *     （§2.1 明文认可的正常态，再扫一次会重新收编），绝不留下「行在目录不在」——
- *     这一句无条件的部分靠 S1 的入口串行化（{@link withActorScanLock}）：它成立在**单个 portal 进程**内；
+ *     这一句无条件的部分靠 S1 的入口串行化（{@link withSeatScanLock}，键 = 座位）：它成立在**单个 portal 进程**内；
  *     多副本部署下跨进程的窗口仍在（每个进程各一条链），那时这句要降级成「单进程内不会」。
  *   · 失败隔离：单目录的任何异常记进 `errors`，不中断其余目录。
  *   · 鉴权：登录即可（http.js），只扫**自己**工位目录（`fdeName` 取 session.user.fde_name，
@@ -488,36 +488,47 @@ function kindFromSnapshotRow(row) {
  *   · 幂等：再点一次全部落 `already_registered` ⇒ `created` 为空。
  */
 export async function scanApplicationsFromDisk(args = {}) {
-  // S1（PR #1416 评审）：入口按 actor 串行化——临界区是「读注册集 → 改名 → 落行」，
-  // 无锁时同用户并发两次扫描会让 B 把 A 刚改名、还没落行的目录当孤儿收编 ⇒ A 留下「有行无目录」。
-  return withActorScanLock(args.actorId, () => scanApplicationsFromDiskOnce(args));
+  // S1（PR #1416 评审）：入口串行化——临界区是「读注册集 → 改名 → 落行」，
+  // 无锁时同座位并发两次扫描会让 B 把 A 刚改名、还没落行的目录当孤儿收编 ⇒ A 留下「有行无目录」。
+  // 复审 S1：互斥键从 actorId 换成**争用资源本身**（文件系统座位 `userSpaceRoot`\0`fdeName`）：
+  // 临界区争的是同一个 jail 的 projects 目录；「两个 actor 扫同一座位」（如代扫/脚本带错 actorId）
+  // 用 actorId 作键会各排一条链、互不串行，用座位作键才与争用面对齐。
+  return withSeatScanLock(seatScanKey(args), () => scanApplicationsFromDiskOnce(args));
 }
 
-/** 进程内 per-actor 互斥链（同 actor 排成一条 FIFO，不同 actor 互不阻塞）。 */
-const actorScanChains = new Map();
+/** 互斥键 = 被争用的文件系统座位（`userSpaceRoot` + NUL + `fdeName`；NUL 不会出现在两段里，拼接无歧义）。 */
+function seatScanKey({ userSpaceRoot, fdeName } = {}) {
+  return `${userSpaceRoot ?? ''}\u0000${fdeName ?? ''}`;
+}
+
+/** 进程内 per-座位互斥链（同座位排成一条 FIFO，不同座位互不阻塞；同座位不同 actor 也串行——复审 S1）。 */
+const seatScanChains = new Map();
 
 /**
- * S1 的修法（PR #1416 评审二选一，选「进程内 per-actor 互斥」）：
+ * S1 的修法（PR #1416 评审二选一，选「进程内互斥」；复审 S1 把键从 actorId 换成座位）：
  *   · 为什么不用 `pg_advisory_xact_lock`：本函数的临界区**跨**事务（改名在事务之前），事务级 advisory
  *     锁在每次 COMMIT 就放手，恰好覆盖不到「A 已改名、B 已读注册集」这个窗口；要覆盖就得用会话级
  *     `pg_advisory_lock` + 显式释放（连接归还前不 release），比现在这条链更重、更容易漏放。
  *   · 边界（诚实写明）：这条链只在**单个 portal 进程**内成立。多副本部署下每个进程各有一条链，
  *     跨进程的并发扫描窗口仍在（那时「绝不留下『行在目录不在』」要降级为「单进程内不会」）。
+ *   · 无超时（复审 nit）：链不掐表——某次扫描的 DB 挂死时，同座位的后续扫描会无限排队；
+ *     这与**无锁时等价**（没锁它们同样卡在同一个挂死的 DB 上，只是卡的层次不同），而且比
+ *     「超时后放两个扫描同时进改名窗口」更安全：扫描是低频人工动作，挂死的代价是晚点扫，
+ *     而丢互斥的代价是「有行无目录」的脏盘。真挂死由连接池自身超时兜底，不在这里叠第二层定时器。
  */
-function withActorScanLock(actorId, run) {
-  if (typeof actorId !== 'string' || actorId === '') return run(); // 形态非法：交内层当场拒，不占链
-  const prev = actorScanChains.get(actorId) ?? Promise.resolve();
+function withSeatScanLock(seatKey, run) {
+  const prev = seatScanChains.get(seatKey) ?? Promise.resolve();
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const chain = prev.then(() => gate); // 恒不 reject：链上的等待者不会因上一次扫描的失败而连带断链
-  actorScanChains.set(actorId, chain);
+  seatScanChains.set(seatKey, chain);
   return prev.then(async () => {
     try {
       return await run();
     } finally {
       release();
       // 只有仍指向自己这条链时才摘（后来者已换尾就留着它，各自负责摘自己）。
-      if (actorScanChains.get(actorId) === chain) actorScanChains.delete(actorId);
+      if (seatScanChains.get(seatKey) === chain) seatScanChains.delete(seatKey);
     }
   });
 }
