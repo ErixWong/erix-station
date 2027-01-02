@@ -1795,6 +1795,11 @@ async function routeApi(req, res, ctx, url) {
   if (pathname === '/api/applications' && req.method === 'POST') {
     return handleCreateApplication(req, res, ctx);
   }
+  // #270102-29 扫描建书架（§8.5 一次性切换后的盘→书架收编）：**必须先于**下面的 `/api/applications/:id` 通用匹配，
+  // 否则 `scan` 会被当成应用 id 落进 404。
+  if (pathname === '/api/applications/scan' && req.method === 'POST') {
+    return handleScanApplications(req, res, ctx);
+  }
   const applicationMatch = pathname.match(/^\/api\/applications\/([^/]+)$/);
   if (applicationMatch) {
     const applicationId = decodeApplicationId(applicationMatch[1]);
@@ -7764,8 +7769,25 @@ async function handleCreateApplication(req, res, ctx) {
   return sendJson(res, 201, data);
 }
 
-/** GET /api/dashboard（#1244 切片 9，§4.3）：摘要计数 + 分组卡片 + 过滤/排序/分页 + 最近批准发布；无排名。 */
-async function handleDashboard(req, res, ctx, url) {
+/**
+ * POST /api/applications/scan → 200（#270102-29，§8.5）：扫自己工位的 `projects/` 一级目录，把未注册
+ * 目录收编上书架（kind 按 git-light 快照定、目录改名成短 ID、重指四表 cwd；逐目录隔离失败）。
+ * 无请求体；审计在每个成功目录的事务内（`user.application_created`），故本层标 delegated 指向模块。
+ */
+// audit: delegated — handleScanApplications（audit 在 applications.js#scanApplicationsFromDisk 每目录事务内 auditOrThrow）
+async function handleScanApplications(req, res, ctx) {
+  const session = await requireSession(req, ctx);
+  const data = await applications.scanApplicationsFromDisk({
+    pool: ctx.pool,
+    userSpaceRoot: ctx.config.userSpaceRoot,
+    actorId: session.user.id,
+    fdeName: session.user.fde_name,
+    log: ctx.log,
+  });
+  return sendJson(res, 200, data);
+}
+
+/** GET /api/dashboard（#1244 切片 9，§4.3）：摘要计数 + 分组卡片 + 过滤/排序/分页 + 最近批准发布；无排名。 */async function handleDashboard(req, res, ctx, url) {
   await requireSession(req, ctx); // 登录即可读（公开面数据）；受限会话不放行（与货架同口径）
   const data = await dashboard.getDashboard({
     pool: ctx.pool,

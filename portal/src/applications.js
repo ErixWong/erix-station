@@ -417,6 +417,177 @@ export async function createApplication({
   };
 }
 
+// ── 扫描建书架（§8.5 一次性切换：书架空了 ⇒ 「扫描磁盘并创建书架」，#270102-29）─────
+
+/** git-light facts 里「这条目录有远端 git 仓库」的证据形状（判据定准见 `kindFromSnapshotFacts`）。 */
+const SNAPSHOT_REMOTE_PUSH_STATES = new Set(['synced', 'unpushed_or_diverged']);
+
+/**
+ * kind 判据（§2.1/§8.5：有远端 git 仓库 ⇒ project，没有 ⇒ playground，无快照 ⇒ 保守 playground）。
+ * 判据不是任务书原话的 `facts.push_state !== 'no_remote'`——读 `runner/lib/git-light.js` 的 facts 契约
+ * （`GIT_LIGHT_REPO_FIELDS`，PR #1385 定版）后定准：`push_state` 的值域只有
+ * `synced | unpushed_or_diverged | unknown`，`no_remote` 从未作为值存在（detached / no_upstream /
+ * no_remote / never_fetched 全部折叠成 `unknown`），且 `facts` 顶层没有 push_state/remote 字段，
+ * 事实在 `repos[]` 每仓库一条。因此「有远端」的可判定证据 = 某个仓库 `branch` 非空且
+ * `push_state ∈ {synced, unpushed_or_diverged}`（这两个值只在读到上游 ref、比过 SHA 后出现，
+ * 必然以「配置了 remote」为前提；`unknown` 不承诺）。快照缺行 / 解析不出 repos / 只有 unknown
+ * ⇒ `playground`（保守：绿是承诺，没证据就不能承诺它是 project；误判可由 kind 跃迁审批面纠正）。
+ */
+function kindFromSnapshotRow(row) {
+  if (!row) return { kind: 'playground', kind_reason: 'no_snapshot' };
+  let facts = row.facts;
+  if (typeof facts === 'string') {
+    try { facts = JSON.parse(facts); } catch { facts = null; }
+  }
+  const repos = Array.isArray(facts?.repos) ? facts.repos : [];
+  const hasRemote = repos.some((r) => r && typeof r.branch === 'string' && r.branch !== ''
+    && SNAPSHOT_REMOTE_PUSH_STATES.has(r.push_state));
+  return hasRemote
+    ? { kind: 'project', kind_reason: 'snapshot_remote_git' }
+    : { kind: 'playground', kind_reason: 'snapshot_no_remote' };
+}
+
+/**
+ * `POST /api/applications/scan`（§8.5：一次性切换后书架为空，给用户一个「扫描磁盘并创建书架」的动作）。
+ *
+ * 扫 `<userSpaceRoot>/<fde>/projects/` **一级目录**，把每个未注册目录登记成应用并改成短 ID 目录名：
+ *   · 跳过：symlink / 非目录（不跟随，口径同 `assertDirectoryPresent` 的 lstat 判据）、隐藏 `.xxx`、
+ *     已注册行对应的目录（`name ∈ 本人注册 id 集`——§12 改名后「目录名 = 注册 id」恒成立，这一条同时
+ *     覆盖「合法 app_… 且已注册」；合法形态但无行的孤儿目录不跳，正是 §12 说的「可被收编」）；
+ *   · kind：读 `git_light_snapshots` 的 facts（见 {@link kindFromSnapshotRow}）；
+ *   · 目录改名 `<D>` → `<appId>`（同父目录 `renameSync`），并**重指存量 cwd 引用**（§12 清单四张表；
+ *     各表 cwd 值形状已逐张核实：`chat_sessions.cwd`/`git_light_snapshots.cwd` 是 `validateSessionCwd`
+ *     尺下的 `~/projects/<name>`（0071 注②），`macro_assignments.cwd` 由 `GET /api/dirs` 族与订阅写入
+ *     前过 `validateSessionCwd`（http.js 目录树/订阅腿），`port_observations.cwd` 由 agentd `normalizeCwd`
+ *     把家目录绝对路径归一成 `~/projects/<name>`（容器外进程保留的原绝对路径不指向 projects 一级，
+ *     天然不命中等值 UPDATE）⇒ 四张表统一按 `~/projects/<D>` → `~/projects/<appId>` 等值重指）；
+ *     `git_light_snapshots` 的 PK 是 `(fde_id, cwd)` ⇒ 先删新 cwd 位的陈行再 UPDATE（防 PK 冲突）。
+ *   · **status 直接写 `active`**（与 create 的 `initializing` 不同，理由按任务书要求写在这里）：
+ *     create 的 `initializing` 语义是「空目录刚建、等属主初始化 run 去 git init + 首次 commit，
+ *     runner 确认本地仓库后幂等翻 active」（application-shelf.md §3.1）。扫描目录没有「等初始化」可言：
+ *     ① 内容本就在盘上；② kind=project 的证据本身就来自 runner 容器侧 git 扫描上报的快照——
+ *     「runner 确认本地 git 仓库」这一确认条件对 project 已经是既成事实；③ 全仓 grep 现无
+ *     `UPDATE applications SET status = 'active'` 的任何写点（确认翻转路径尚未落码，见
+ *     `restoreApplication` 注记里「确认路径幂等写 active」的悬空指涉），写 `initializing` 会把这批应用
+ *     永久悬在「初始化中」徽标下进不去。失败面反过来也不更糟：误 active 只多开入口，误 initializing
+ *     是锁死入口。
+ *   · 每目录一个事务：INSERT 注册行 + 四表 cwd 重指 + 审计（`user.application_created`，registry 已有
+ *     且 `fields` 恰为 {kind, display_name, status}，不新造动作）同生共死；审计失败即回滚。
+ *     顺序先改名后落行：改名失败 ⇒ 不落行（本函数在事务前抛）；落行失败 ⇒ 回滚行，留下「有目录无行」
+ *     （§2.1 明文认可的正常态，再扫一次会重新收编），绝不留下「行在目录不在」。
+ *   · 失败隔离：单目录的任何异常记进 `errors`，不中断其余目录。
+ *   · 鉴权：登录即可（http.js），只扫**自己**工位目录（`fdeName` 取 session.user.fde_name，
+ *     路径由 `userSpaceDir` 单一真值派生，够不到别人的 jail）。
+ *   · 幂等：再点一次全部落 `already_registered` ⇒ `created` 为空。
+ */
+export async function scanApplicationsFromDisk({
+  pool, fsImpl = fs, userSpaceRoot, actorId, fdeName, now = () => new Date(), log = console,
+} = {}) {
+  if (typeof actorId !== 'string' || actorId === '') throw appActorRequired();
+  if (!fdeName) {
+    throw new ApplicationError('fde_name_required', '当前用户未分配工位，无处安放应用', {
+      httpStatus: 400, details: { field: 'fde_name' }, en: 'the current user has no seat assigned, so there is nowhere to place an application',
+    });
+  }
+  // 复用 applicationDir 的根校验/拼接真值：占位 id 只为拿到 `<userSpaceRoot>/<fde>/projects` 父段。
+  const projectsRoot = path.dirname(applicationDir({ userSpaceRoot, fdeName, applicationId: 'app_placeholder000' }));
+  const created = [];
+  const skipped = [];
+  const errors = [];
+
+  let entries;
+  try {
+    entries = fsImpl.readdirSync(projectsRoot, { withFileTypes: true });
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { created, skipped, errors }; // 还没有 projects 目录 ⇒ 无物可扫
+    throw err;
+  }
+  const regRes = await pool.query(
+    `SELECT id FROM applications WHERE owner_user_id = $1`, [actorId],
+  );
+  const registered = new Set((regRes.rows ?? []).map((r) => r.id));
+
+  const names = entries.map((e) => e.name).sort();
+  for (const name of names) {
+    const entry = entries.find((e) => e.name === name);
+    try {
+      if (entry.isSymbolicLink()) { skipped.push({ dir: name, reason: 'symlink' }); continue; }
+      if (!entry.isDirectory()) { skipped.push({ dir: name, reason: 'not_a_directory' }); continue; }
+      if (name.startsWith('.')) { skipped.push({ dir: name, reason: 'hidden' }); continue; }
+      if (registered.has(name)) { skipped.push({ dir: name, reason: 'already_registered' }); continue; }
+
+      const oldCwd = applicationCwd(name); // 存量引用里的旧值形状（~/projects/<D>）
+      const snap = await pool.query(
+        `SELECT facts FROM git_light_snapshots WHERE fde_id = $1 AND cwd = $2`,
+        [actorId, oldCwd],
+      );
+      const { kind, kind_reason: kindReason } = kindFromSnapshotRow(snap.rows?.[0]);
+
+      const id = newId('app');
+      if (!APPLICATION_ID_RE.test(id)) {
+        // 生成器形态漂移（id.js 改动）必须当场炸（口径同 createApplication）——在 errors 里点名，不炸整场扫描。
+        throw new ApplicationError('internal', '生成的应用 ID 形态非法', { httpStatus: 500, en: 'the generated application id is malformed' });
+      }
+      const oldDir = path.join(projectsRoot, name);
+      const newDir = applicationDir({ userSpaceRoot, fdeName, applicationId: id });
+      try {
+        fsImpl.lstatSync(newDir);
+        // 新 ID 目录位已被占（撞名 / 上次半途中断的孤儿）：不覆盖、不落行，留给下一轮人工处置。
+        throw new ApplicationError('target_exists', `目标目录已存在，未改名未落行：${id}`, {
+          httpStatus: 409, details: { dir: name }, en: `the target directory already exists; directory not renamed and no row written: ${id}`,
+        });
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err; // 含上面的 target_exists（ApplicationError 无 ENOENT code，直接透传）
+      }
+      // 先改名后落行：改名失败在事务之前抛 ⇒ 什么都没发生；改名成功、事务失败 ⇒ 回滚行留「有目录无行」。
+      fsImpl.renameSync(oldDir, newDir);
+      const ts = now();
+      const newCwd = applicationCwd(id);
+      await withTx(pool, async (client) => {
+        await client.query(
+          `INSERT INTO applications (id, display_name, icon, owner_user_id, kind, status, summary, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [id, name, null, actorId, kind, 'active', null, ts, ts],
+        );
+        // §12 清单的 cwd 重指（等值命中，形状见函数头「值形状已逐张核实」）。
+        await client.query(
+          `UPDATE chat_sessions SET cwd = $2 WHERE user_id = $1 AND cwd = $3`,
+          [actorId, newCwd, oldCwd],
+        );
+        await client.query(
+          `UPDATE macro_assignments SET cwd = $2 WHERE user_id = $1 AND cwd = $3`,
+          [actorId, newCwd, oldCwd],
+        );
+        await client.query(
+          `UPDATE port_observations SET cwd = $2 WHERE fde_id = $1 AND cwd = $3`,
+          [actorId, newCwd, oldCwd],
+        );
+        // PK 是 (fde_id, cwd)：先删「新 cwd 位上的陈快照」（历史冲突位），再 UPDATE，避免 23505。
+        await client.query(
+          `DELETE FROM git_light_snapshots WHERE fde_id = $1 AND cwd = $2`,
+          [actorId, newCwd],
+        );
+        await client.query(
+          `UPDATE git_light_snapshots SET cwd = $2 WHERE fde_id = $1 AND cwd = $3`,
+          [actorId, newCwd, oldCwd],
+        );
+        await auditOrThrow(client, actorId, {
+          action: ACTIONS.USER_APPLICATION_CREATED,
+          target: id,
+          details: { kind, display_name: name, status: 'active' },
+        });
+      });
+      registered.add(id);
+      created.push({ id, display_name: name, kind, renamed_from: name, kind_reason: kindReason });
+    } catch (err) {
+      // 失败隔离：记进 errors 继续下一个目录（改名已成功而事务失败的残留是 §2.1 的「有目录无行」，可再扫收编）。
+      errors.push({ dir: name, code: err?.code ?? 'scan_failed', message: String(err?.message ?? err) });
+      log.warn?.(`[applications] 扫描目录 ${name} 失败已隔离: ${String(err?.message ?? err)}`);
+    }
+  }
+  return { created, skipped, errors };
+}
+
 /** PATCH 白名单（kind/status 不在其中：kind 走切片 5 的迁移审批，status 走归档/恢复）。 */
 const PATCHABLE = Object.freeze(['display_name', 'icon', 'summary']);
 
