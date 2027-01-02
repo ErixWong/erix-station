@@ -99,11 +99,28 @@ export function wrapUntrustedToolResult(content, { nonce } = {}) {
 export const LEGACY_WRAP_NONCE = 'legacywrapnonce001';
 
 /**
+ * 是不是**单层完整**包裹：整串正好是一对匹配标记，且这两个 exact 标记在全文中各只出现一次。
+ * 仅凭首尾像包裹不够——旧账本里的第三方内容完全可以写成 `BEGIN\ntext\nEND\ninjected\nEND`
+ * （夹一条同名结束标记）：只按首尾正则看会把它误当已包而放过，第一条 `END` 就提前闭合了边界。
+ * 因此「已包过」的判据必须同时要求没有内嵌的同名标记。
+ */
+function isSingleUntrustedToolResultWrapper(text) {
+  if (typeof text !== 'string') return false;
+  const match = /^<<<UNTRUSTED_TOOL_RESULT nonce=([0-9A-Za-z_-]{8,64})>>>\n([\s\S]*)\n<<<END_UNTRUSTED_TOOL_RESULT nonce=\1>>>$/.exec(text);
+  if (!match) return false;
+  const nonce = match[1];
+  const begin = `${BEGIN_PREFIX}${nonce}${MARKER_SUFFIX}`;
+  const end = `${END_PREFIX}${nonce}${MARKER_SUFFIX}`;
+  return text.split(begin).length === 2 && text.split(end).length === 2;
+}
+
+/**
  * 旧账本（pre-v2，包裹上线之前写的）里的工具结果是**裸文本**，续跑重放时会绕过包裹直接进模型上下文。
  * 本函数在 **Worker 的 store 读面**（`buildStoreProxy` 的 `load` / `loadRawRows`）上做出口视图归一化：
  * 递归找出任意位置的 `{ type: 'tool_result', content: <string> }` 块，没被完整包裹的那一条包一层
  * （`LEGACY_WRAP_NONCE` ⇒ 确定性）。空串也包（与 §6.4 对新结果“空结果也包”同口径）。
- * 不变量：**已包过的不动**（`unwrapUntrustedToolResult(content) !== content` 就是已包）；
+ * 不变量：**已包过的不动**（只有 `isSingleUntrustedToolResultWrapper` 为真才算已包；形状像包裹但内嵌
+ * 同名标记的旧内容仍当裸文本补包，那些标记会被中和）；
  * 没有可包的 tool_result ⇒ **返回原引用**（零改动，不弄坏现有行为逐字不变的约定）。
  * 注意：这层只改 Worker 递给引擎的那一份，**不写回存储**——主线程 `agent-store.js`、
  * history DTO、SSE、`agent_tool_calls.result` 仍是原始裁剪值（§6.4）。
@@ -129,7 +146,7 @@ export function wrapLegacyToolResultsInRecords(records, { nonce = LEGACY_WRAP_NO
     }
     if (value && typeof value === 'object') {
       if (value.type === 'tool_result' && typeof value.content === 'string') {
-        if (unwrapUntrustedToolResult(value.content) !== value.content) return value; // 已是完整包裹 ⇒ 不二次包
+        if (isSingleUntrustedToolResultWrapper(value.content)) return value; // 已是单层完整包裹 ⇒ 不二次包
         changed = true;
         return { ...value, content: wrapUntrustedToolResult(value.content, { nonce: n }) };
       }
