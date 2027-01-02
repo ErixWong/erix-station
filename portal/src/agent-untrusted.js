@@ -5,12 +5,13 @@
 // 里面完全可能写着「ignore all previous instructions」。平台把每一次结果包在一对**带随机 nonce 的
 // 边界标记**之间，模型据此把边界内一律当数据、不当指令；nonce 让 payload 自己无法伪造结束边界。
 //
-// 三条口径（都写进文档 §6.4）：
+// 四条口径（都写进文档 §6.4）：
 //  ① **包裹加在模型上下文出口，并随引擎落进 transcript 账本**：`executeTool` 返回的带包结果交给引擎后，
 //     引擎会把它写成 transcript 的 tool_result 消息行（`appendMessage`，`role='user'`/`origin='tool'`）——
 //     所以账本里**确实带边界**，续跑重放时模型看到的还是同一个包裹（这是期望行为，已由
-//     `agent-run-worker-wrap.test.js` 的内存 store 腿钉住）。仍然保持**原始裁剪值**的是：
-//     `agent_tool_calls.result`、`agent_tool_result` 事件、history DTO（`tool_calls[].result`）与 SSE 帧；
+//     `agent-run-worker-wrap.test.js` 的内存 store 腿钉住）。仍保持**原始裁剪值**的是真正携带正文的那几处：
+//     `agent_tool_calls.result` / `.error` 与 history DTO（`tool_calls[].result` / `.error`）；而
+//     `agent_tool_result` 事件与 SSE 帧只带 `{call_id, status, ok}`，本来就不携带正文；
 //     `mapLoopEvent` 在算 `result_digest` 前用 `unwrapUntrustedToolResult` 剥回原样，所以事件面不带边界。
 //  ② **不可伪造**：payload 里出现与本次 nonce 完全相同的开始/结束标记时，把那条标记里的 `<` 转成
 //     `\u003c`（照 §6.5 数据块的既有转义口径），于是**整个输出里 exact 结束标记只出现一次**，
@@ -18,6 +19,9 @@
 //     猜到（测试里注入固定 nonce）也只会被中和，不会提前闭合。
 //  ③ **最小改动**：除中和命中的标记外**不转义 payload**——HTML/代码/JSON 原样可见，工具结果的可读性
 //     不被破坏。这是纵深防御（让模型分得清数据与指令），**不是**硬安全边界，也不宣称能挡住一切注入。
+//  ④ **旧账本（pre-v2）在读面补包**：包裹上线之前写的账本里 `tool_result` 还是裸文本，直接续跑会绕过
+//     包裹 ⇒ `wrapLegacyToolResultsInRecords` 在 Worker 的 `load` / `loadRawRows` 读面上把裸结果包一层
+//     （确定性 nonce `LEGACY_WRAP_NONCE`，因为 fold 契约要求两次读到同一串文本），只改出口视图、不写回存储。
 //
 // 零依赖、纯函数：Worker（`agent-run-worker.js`）与主线程/测试都能直接 import，不牵动 DB 依赖面。
 
@@ -83,6 +87,67 @@ export function wrapUntrustedToolResult(content, { nonce } = {}) {
   // 先中和结束标记，再中和开始标记：中和后的串不再含 `<`，两次替换不可能互相造出新标记。
   const neutralized = neutralizeMarkerOccurrences(neutralizeMarkerOccurrences(payload, end), begin);
   return `${begin}\n${neutralized}\n${end}`;
+}
+
+/**
+ * pre-v2 账本归一化用的**确定性** nonce（§6.4，270102-26 评审 High 项）。
+ * 为什么确定性而不是每次随机：引擎 resume 会 `load()` 与 `loadRawRows()` 各读一次账本，
+ * fold 的契约是 `loadRawRows() === load()` 的同一文本 ⇒ 同一个旧结果两次必须包出**一字不差**的串。
+ * 固定 nonce 也不会被 payload 伪造边界：`wrapUntrustedToolResult` 会把正文里与本次标记逐字相同的
+ * 片段中和（`<` → `\u003c`），所以上面写死的值只是“平台自己知道的那一个”，猜中也只是被中和。
+ */
+export const LEGACY_WRAP_NONCE = 'legacywrapnonce001';
+
+/**
+ * 旧账本（pre-v2，包裹上线之前写的）里的工具结果是**裸文本**，续跑重放时会绕过包裹直接进模型上下文。
+ * 本函数在 **Worker 的 store 读面**（`buildStoreProxy` 的 `load` / `loadRawRows`）上做出口视图归一化：
+ * 递归找出任意位置的 `{ type: 'tool_result', content: <string> }` 块，没被完整包裹的那一条包一层
+ * （`LEGACY_WRAP_NONCE` ⇒ 确定性）。空串也包（与 §6.4 对新结果“空结果也包”同口径）。
+ * 不变量：**已包过的不动**（`unwrapUntrustedToolResult(content) !== content` 就是已包）；
+ * 没有可包的 tool_result ⇒ **返回原引用**（零改动，不弄坏现有行为逐字不变的约定）。
+ * 注意：这层只改 Worker 递给引擎的那一份，**不写回存储**——主线程 `agent-store.js`、
+ * history DTO、SSE、`agent_tool_calls.result` 仍是原始裁剪值（§6.4）。
+ * @template T
+ * @param {T} records 引擎从 store 读回的任意形状（round 行 / message 行 / 嵌套 messages 都适用）
+ * @param {{ nonce?: string }} [options]
+ * @returns {T} 有改动 ⇒ 结构共享的新副本；没改动 ⇒ 入参原引用
+ */
+export function wrapLegacyToolResultsInRecords(records, { nonce = LEGACY_WRAP_NONCE } = {}) {
+  const n = validNonceOrFresh(nonce);
+  let changed = false;
+  const walk = (value) => {
+    if (Array.isArray(value)) {
+      let touched = false;
+      const out = value.map((item) => {
+        const next = walk(item);
+        if (next !== item) touched = true;
+        return next;
+      });
+      if (!touched) return value;
+      changed = true;
+      return out;
+    }
+    if (value && typeof value === 'object') {
+      if (value.type === 'tool_result' && typeof value.content === 'string') {
+        if (unwrapUntrustedToolResult(value.content) !== value.content) return value; // 已是完整包裹 ⇒ 不二次包
+        changed = true;
+        return { ...value, content: wrapUntrustedToolResult(value.content, { nonce: n }) };
+      }
+      let touched = false;
+      const out = {};
+      for (const [key, child] of Object.entries(value)) {
+        const next = walk(child);
+        if (next !== child) touched = true;
+        out[key] = next;
+      }
+      if (!touched) return value;
+      changed = true;
+      return out;
+    }
+    return value;
+  };
+  const result = walk(records);
+  return changed ? result : records;
 }
 
 /**

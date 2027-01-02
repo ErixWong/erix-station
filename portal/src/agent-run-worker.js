@@ -24,7 +24,7 @@ import { runToolLoop, createBuiltinRecallTools } from 'erix-agent';
 import { createAgentProvider } from './agent-provider.js';
 import { buildAgentSystemPrompt, RECALL_TOOL_NAME } from './agent-prompt.js';
 // §6.4（工单 270102-26）：工具结果进模型上下文前的 untrusted-data 包裹（零依赖纯函数模块）。
-import { wrapUntrustedToolResult, unwrapUntrustedToolResult, newUntrustedToolResultNonce } from './agent-untrusted.js';
+import { wrapUntrustedToolResult, unwrapUntrustedToolResult, newUntrustedToolResultNonce, wrapLegacyToolResultsInRecords } from './agent-untrusted.js';
 
 const init = workerData ?? {};
 const { runId, storeKey, provider: providerCfg, toolDeclarations = [] } = init;
@@ -73,7 +73,14 @@ export function createStoreProxyChannel({ post }) {
 export function buildStoreProxy(callStoreFn = callStore) {
   const store = { __requestIdFromParent: true };
   for (const method of STORE_METHODS) {
-    store[method] = (...args) => callStoreFn(method, args);
+    // §6.4（270102-26 评审 High）：pre-v2 的旧账本里 `tool_result` 是裸文本，续跑重放会绕过包裹。
+    // 引擎 resume 只经 `load` / `loadRawRows` 读账本 ⇒ 在这两个**读面**上把裸结果补包（确定性 nonce，
+    // 所以 fold 的 `loadRawRows()` 与 `load()` 文本一致）。已包过的不动；无裸 tool_result 的账本
+    // ⇒ 原引用原样返回（行为逐字不变）。这层只改递给引擎的那一份，**不写回存储**：主线程
+    // `agent-store.js`、history DTO、SSE 与 `agent_tool_calls.result` 仍是原始裁剪值。
+    store[method] = (method === 'load' || method === 'loadRawRows')
+      ? async (...args) => wrapLegacyToolResultsInRecords(await callStoreFn(method, args))
+      : (...args) => callStoreFn(method, args);
   }
   return store;
 }
@@ -407,8 +414,10 @@ export function mapLoopEvent(event, meta = {}) {
         tool_call_id: tr.tool_use_id ?? null,
         round: event.round,
         name: null,
-        // 模型出口带 untrusted-data 包裹（§6.4，270102-26）；事件/DB 侧剥回原样——digest 是**结果事实**的
-        // 摘要，不是「模型看到的那串字符」的摘要（包裹不进任何存储/API 读面）。
+        // 模型出口带 untrusted-data 包裹（§6.4，270102-26）；本行只保证两件事：`result_digest` 已剥包，
+        // 以及 caller 可见面（`agent_tool_calls.result`/`error`、history DTO、`agent_tool_result` 事件）保持原值。
+        // digest 是**结果事实**的摘要，不是「模型看到的那串字符」的摘要；但包裹本身会随引擎落进
+        // transcript 账本的 tool_result 消息行（那边确实带边界，§6.4）。
         result_digest: unwrapUntrustedToolResult(String(tr.content ?? '')).slice(0, 500),
         // 引擎 0.20.0+：耗时事实从块顶层搬进 `erix.durationMs`（顶层 `duration` 已退役）；缺 ⇒ null（不是 0）。
         duration_ms: Number.isFinite(tr.erix?.durationMs) ? tr.erix.durationMs : null,

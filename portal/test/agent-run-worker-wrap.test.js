@@ -11,9 +11,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createToolChannel, createWorkerToolSurface, mapLoopEvent, STORE_METHODS } from '../src/agent-run-worker.js';
+import { createToolChannel, createWorkerToolSurface, mapLoopEvent, buildStoreProxy, STORE_METHODS } from '../src/agent-run-worker.js';
 import { RECALL_TOOL_NAME } from '../src/agent-prompt.js';
-import { wrapUntrustedToolResult, unwrapUntrustedToolResult } from '../src/agent-untrusted.js';
+import { wrapUntrustedToolResult, unwrapUntrustedToolResult, LEGACY_WRAP_NONCE } from '../src/agent-untrusted.js';
 import { runToolLoop } from 'erix-agent';
 
 const micro = () => new Promise((resolve) => setImmediate(resolve));
@@ -195,4 +195,87 @@ test('引擎腿：带包裹的 tool_result 被引擎写进 transcript 账本（`
   assert.equal(unwrapUntrustedToolResult(String(tr.content)), 'LEDGER_LEG_BODY_42', '剥回来就是工具原始正文');
   // 同时钉住：账本带边界不等于事件带边界——`result_digest`（走 `mapLoopEvent`）仍是剥回的。
   assert.equal(mapLoopEvent({ type: 'tool_result', round: 1, toolResult: { tool_use_id: 'call_9', content: tr.content } }).result_digest, 'LEDGER_LEG_BODY_42');
+});
+
+// ── pre-v2 旧账本（评审 High）：续跑重放时旧 tool_result 不能绕过包裹 ───────────────────
+// 引擎 resume 经 store proxy 读账本（`load` / `loadRawRows`），所以旧账本的裸结果在**读面**上补包。
+// 下面的假 callStore 就是 IPC 另一端的化身：不需要真库，但真的跑过了 proxy 本身。
+/** 引擎 `appendMessage` 落账的行形状（pre-v2：tool_result 的 content 是裸文本）。 */
+const legacyRow = (body) => ({ round: 1, seq: 1, role: 'user', origin: 'tool', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_old', content: body }] } });
+function fakeCallStoreFrom(rows) {
+  const callStore = async (method, args) => {
+    if (method === 'load' || method === 'loadRawRows' || method === 'loadEvents' || method === 'loadMessages' || method === 'loadFolds' || method === 'listRecoveryRows') return rows;
+    if (method === 'loadMaxRound') return 0;
+    if (method === 'loadByDedupKey') return null;
+    if (method === 'appendMessage') { rows.push(args[1]); return undefined; }
+    return undefined;
+  };
+  return callStore;
+}
+function firstToolResultContent(records) {
+  let hit;
+  const walk = (v) => {
+    if (hit !== undefined || v === null || typeof v !== 'object') return;
+    if (Array.isArray(v)) { for (const item of v) walk(item); return; }
+    if (v.type === 'tool_result' && typeof v.content === 'string') { hit = v.content; return; }
+    for (const child of Object.values(v)) walk(child);
+  };
+  walk(records);
+  return hit;
+}
+
+test('store proxy：`load` / `loadRawRows` 把 pre-v2 裸 tool_result 补包（两次读文本一致，不写回存储）', async () => {
+  const legacy = [legacyRow('LEGACY_BODY_PROXY')];
+  const store = buildStoreProxy(fakeCallStoreFrom(legacy));
+  const viaLoad = await store.load('sk_legacy');
+  const viaRaw = await store.loadRawRows('sk_legacy');
+  assert.equal(firstToolResultContent(viaLoad), wrapUntrustedToolResult('LEGACY_BODY_PROXY', { nonce: LEGACY_WRAP_NONCE }), '递给引擎的旧结果已带边界');
+  assert.equal(firstToolResultContent(viaRaw), firstToolResultContent(viaLoad), 'fold 契约：loadRawRows() 与 load() 读到同一串文本');
+  assert.equal(legacy[0].message.content[0].content, 'LEGACY_BODY_PROXY', '主线程/存储那一份没被改写（只改出口视图）');
+});
+
+test('store proxy：已包过的账本原样透传（无 legacy 时行为逐字不变，其他方法不包）', async () => {
+  const rows = [legacyRow(wrapUntrustedToolResult('FRESH', { nonce: 'freshnonce00001' }))];
+  const store = buildStoreProxy(fakeCallStoreFrom(rows));
+  assert.equal(await store.load('sk_fresh'), rows, '无裸结果 ⇒ 原引用返回');
+  assert.equal(await store.loadRawRows('sk_fresh'), rows);
+  assert.equal(await store.loadEvents('sk_fresh'), rows, '不在归一化面上的方法（如 `loadEvents`）原引用透传');
+  assert.equal(firstToolResultContent(await store.load('sk_fresh')), wrapUntrustedToolResult('FRESH', { nonce: 'freshnonce00001' }), '不二次包');
+});
+
+test('引擎腿经 store proxy：新结果只包一层，下次 resume 读回时也不会变两层', async () => {
+  const reqs = [];
+  let conv = 0;
+  const provider = {
+    model: 'fake',
+    async chat(req) {
+      const isConv = Array.isArray(req?.tools) && req.tools.length > 0;
+      if (!isConv) return { role: 'assistant', content: '{"extend":false}' };
+      conv += 1;
+      reqs.push(req);
+      if (conv === 1) return { role: 'assistant', stopReason: 'tool_use', content: [{ type: 'text', text: 'q' }, { type: 'tool_use', id: 'call_p', name: 'lookup', input: {} }] };
+      return { role: 'assistant', stopReason: 'end_turn', content: 'done' };
+    },
+  };
+  const rows = [];
+  const store = buildStoreProxy(fakeCallStoreFrom(rows));
+  const surface = createWorkerToolSurface({
+    toolDeclarations: [{ name: 'lookup', description: 'd', inputSchema: { type: 'object' } }],
+    recall: { definitions: [], executeTool: async () => ({ content: '{}', success: true }) },
+    toolChannel: { executeTool: async () => ({ content: 'PROXY_BODY', success: true }) },
+    newNonce: () => 'proxynonce00001',
+  });
+  const res = await runToolLoop({
+    provider,
+    store,
+    config: { run: { runId: 'run_proxy_leg', stream: false, completion: false }, input: { system: 'SYS', wrapup: false, initialUserMessage: 'q' } },
+    tools: surface.tools,
+    executeTool: surface.executeTool,
+  });
+  assert.equal(res?.termination?.reason, 'end_turn');
+  const BEGIN = '<<<UNTRUSTED_TOOL_RESULT nonce=proxynonce00001>>>';
+  const sent = JSON.stringify(reqs[1] ?? {});
+  assert.equal(sent.split(BEGIN).length - 1, 1, '模型第二通请求里这条结果只有一层边界');
+  const again = await store.load('run_proxy_leg');
+  assert.equal(firstToolResultContent(again), wrapUntrustedToolResult('PROXY_BODY', { nonce: 'proxynonce00001' }), '下次 resume 读回：仍是一层（proxy 不会叠包）');
 });
