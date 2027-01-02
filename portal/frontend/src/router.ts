@@ -34,9 +34,12 @@ export const routes: RouteRecordRaw[] = [
     component: () => import('./views/ForcePasswordRouteShim.vue'),
     meta: { public: true },
   },
-  { path: '/', name: 'workbench', component: () => import('./views/WorkbenchView.vue') },
-  // issue #1244 切片 4：应用书架（设计 §6）`#/shelf`。与 `/` 同属用户面（登录即可，无 requiresRole）。
-  // ⚠ 本片**不改** `/` 的落点、**不撤**顶栏目录下拉：书架成为唯一入口要等后端注册表/迁移（切片 2-3）落地。
+  // issue #1244 §8.5 一次性切换：书架成为唯一应用入口——`/` 落到书架；工作台迁到 `/workbench`
+  //（name 仍是 `workbench`，`{ name: 'workbench' }` 的既有跳转/返回链接逐处沿用；`/session/:id`
+  // 深链、admin 路径、`/login` 回跳均不受影响）。
+  { path: '/', name: 'home', redirect: { name: 'shelf' } },
+  { path: '/workbench', name: 'workbench', component: () => import('./views/WorkbenchView.vue') },
+  // issue #1244 切片 4：应用书架（设计 §6）`#/shelf`（登录即可，无 requiresRole）。§8.5 起它同时是 `/` 的落点。
   { path: '/shelf', name: 'shelf', component: () => import('./views/ShelfView.vue') },
   // issue #1244 切片 9：平台级业务看板（设计 §4.3）`#/dashboard`。与 `/` / `/shelf` 同属用户面
   //（登录即可，无 requiresRole）；只读展示公开 idea/project，无排名。
@@ -312,14 +315,16 @@ export function createAppRouter(
     // `allow` = 受限态下改密屏本身（它 meta.public，交给下面的分支会被当成「已登录访 public ⇒ 回落地页」）。
     if (decision.action === 'allow') return true;
     if (to.meta.public) {
-      // 已登录访问 /login → 回工作台（带 redirect 时优先回跳原目标）。
+      // 已登录访问 /login → 回落地页（§8.5 起 `/` = 书架；带 redirect 时优先回跳原目标）。
       if (!auth.user) return true;
       const redirect = typeof to.query.redirect === 'string' ? to.query.redirect : '/';
-      return { path: redirect.startsWith('/') ? redirect : '/' };
+      // 评审 N-5：必须用**字符串**形式的目标。对象形式 `{ path }` 只取 path 段，回跳目标自带的 query
+      // 会被丢掉（`?redirect=/workbench?app=app_x` 落地就变成没有 app 的工作台）。
+      return redirect.startsWith('/') ? redirect : '/';
     }
     // 未登录访问受保护路由 → /login，并带 redirect 回跳（登录后恢复原目标，如深链会话）。
     if (!auth.user) return { path: '/login', query: { redirect: to.fullPath } };
-    // requiresRole 不满足 → 回工作台（旧版 /admin 403 的 SPA 等价）。两面隔离后无工位/非管理员会话已在④
+    // requiresRole 不满足 → 回 `/`（§8.5 起 = 书架；旧版 /admin 403 的 SPA 等价）。两面隔离后无工位/非管理员会话已在④
     // 被就地登出，能走到这条的要么是命中的 admin、要么是有工位的人访了别的 requiresRole 路由 ⇒ 不再需要 `!hasNoSeat` 兜环。
     if (to.meta.requiresRole) {
       // 当前只有 `admin` 一个 requiredRole；切片 1 起判据是 `is_admin === true`（不是角色名）。

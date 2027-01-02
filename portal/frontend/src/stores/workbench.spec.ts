@@ -1,9 +1,10 @@
-// workbench store 单测（issue #84 P5 改版）：目录即项目——/api/dirs 数据源、cwd 过滤、
-// createApplication（POST /api/sessions {cwd}）、selectApplication 复位语义、跨目录深链。
+// workbench store 单测（issue #84 P5 改版）：目录即项目——/api/applications 数据源（按 actor 筛行）、
+// cwd 过滤、selectApplication 复位语义、跨目录深链。
 // 语义锚点：旧 index.html 内联 JS + 本 store 头注。消息/草稿/发送守卫用例不受 P5 影响，保留。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { setWorkbenchHooks, useWorkbenchStore, type StreamEntry } from './workbench';
+import { useAuthStore, type AuthUser } from './auth';
 import type { RunHistoryEvent } from '../composables/useEventStream';
 import { setLocale } from '../i18n';
 // 源码钉用的**同一份**源码文本（vite `?raw` 构建期读盘，不用 `node:fs`——jsdom 下会被 externalize，#349 的坑）。
@@ -50,7 +51,7 @@ function mockFetch(handler: (url: string, init?: RequestInit) => { status: numbe
   }));
 }
 
-/** 捕获最近一次 POST /api/sessions 的请求体（createSession/createApplication 断言用）。 */
+/** 捕获最近一次 POST /api/sessions 的请求体（createSession 断言用）。 */
 let lastSessionPostBody: unknown = null;
 
 beforeEach(() => {
@@ -58,6 +59,9 @@ beforeEach(() => {
   localStorage.clear();
   setLocale('zh-CN');
   setActivePinia(createPinia());
+  // PR #1415 评审 B-1：`loadApplications` 现在按 actor 作用域筛行（只收 `owner_user_id === auth.user.id`
+  // 的行，等价旧 `/api/dirs` 的语义）⇒ store 侧用例必须有一个登录者，桩里的应用行一律带 `owner_user_id: ME`。
+  useAuthStore().user = ME_USER;
   FakeEventSource.instances = [];
   lastSessionPostBody = null;
   vi.stubGlobal('EventSource', FakeEventSource);
@@ -65,13 +69,18 @@ beforeEach(() => {
   setWorkbenchHooks({});
 });
 
-const APPLICATION_A = { name: 'demo', cwd: '~/projects/demo', running_count: 1, queued_count: 1 };
-const APPLICATION_B = { name: 'other', cwd: '~/projects/other', running_count: 0, queued_count: 0 };
+// PR #1415 评审 B-1：`GET /api/applications` 的可见性比旧 `/api/dirs` 宽（全站公开 idea/project + 下级），
+// store 必须自己按 actor 筛 ⇒ 桩里的应用行一律带「属于我」的 owner_user_id（本文件测复位/分页/会话语义，
+// 归属判据单独钉在下面那组 B-1 用例里）。
+const ME = 'u-self';
+const ME_USER = { id: ME, login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alice', auth_source: 'local' } as AuthUser;
+const APPLICATION_A = { id: 'app_demo0000000000001', name: 'demo', cwd: '~/projects/demo', running_count: 1, queued_count: 1, owner_user_id: ME };
+const APPLICATION_B = { id: 'app_other00000000000021', name: 'other', cwd: '~/projects/other', running_count: 0, queued_count: 0, owner_user_id: ME };
 
-/** 标准 handler：/api/dirs 返回 [APPLICATION_A, APPLICATION_B]；/api/sessions 按 cwd 参数分派。 */
+/** 标准 handler：/api/applications 返回 [APPLICATION_A, APPLICATION_B]；/api/sessions 按 cwd 参数分派。 */
 function dirsAwareHandler(lists: Record<string, unknown[]>) {
   return (url: string, init?: RequestInit) => {
-    if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
+    if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
     if (url.startsWith('/api/sessions') && init?.method === 'POST') {
       lastSessionPostBody = JSON.parse(String(init.body));
       return { status: 200, body: { session: { id: 's-new', cwd: (lastSessionPostBody as { cwd: string }).cwd } } };
@@ -142,54 +151,60 @@ describe('workbench store（P5 目录即项目）', () => {
     await store.initWorkspace();
     const s = await store.createSession();
     expect(s?.id).toBe('s-new');
-    expect(lastSessionPostBody).toEqual({ cwd: '~/projects/demo' });
+    expect(lastSessionPostBody).toEqual({ subject_type: 'application', subject_id: 'app_demo0000000000001', mode: 'writable' });
     expect(store.sessions[0]?.id).toBe('s-new'); // 重取第 1 页后新会话在列表首位（来自响应，非 unshift）
   });
 
-  it('createApplication：非法名本地校验不发请求；合法名以该 cwd 建会话（服务端 mkdir），切目录并置顶', async () => {
-    // issue #1240：createApplication 也改为「POST 成功后切到新目录并重取第 1 页」，新会话由服务端返回进入列表（不再 unshift）。
-    mockFetch(dirsAwareHandler({ '~/projects/my-app': [{ id: 's-new', cwd: '~/projects/my-app' }] }));
+  // PR #1415 评审 B-1（BLOCKER）：`GET /api/applications` 的可见性是「自己的 + 全站公开 idea/project
+  // + 下级应用」，**不是**旧 `/api/dirs` 的 actor 作用域。不筛归属就会把别人的公开应用当默认选中，
+  // 而「＋ 新会话」的 writable subject 只能落在自己名下的应用 ⇒ 必然 403；同时 `noApplication` 为 false
+  // 让空态引导不渲染。下面三例钉「别人的行不进 applications」。
+  it('B-1：别人的公开应用（全站 idea/project）不进应用列表，默认选中的始终是自己的应用', async () => {
+    const MINE = { id: 'app_mine00000000000001', name: 'mine', cwd: '~/projects/mine', running_count: 0, queued_count: 0, owner_user_id: ME };
+    const OTHER_PUBLIC = {
+      id: 'app_public000000000001', name: 'public-by-bob', cwd: '~/projects/public-by-bob',
+      running_count: 3, queued_count: 0, owner_user_id: 'u-other', kind: 'project',
+    };
+    mockFetch(dirsAwareHandler({
+      '~/projects/mine': [{ id: 's-mine', cwd: '~/projects/mine' }],
+      '~/projects/public-by-bob': [{ id: 's-bob', cwd: '~/projects/public-by-bob' }],
+    }));
     const store = useWorkbenchStore();
+    // 服务端按 updated_at DESC 回：别人的公开应用排在前（这正是 B-1 的病形状：`applications[0]` 是别人的）
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(200, { dirs: [OTHER_PUBLIC, MINE] })));
     await store.initWorkspace();
 
-    const bad = await store.createApplication('Bad_Name');
-    expect(bad.error).toContain('应用名只能用');
-    expect(lastSessionPostBody).toBeNull(); // 未发请求
-
-    const ok = await store.createApplication('my-app');
-    expect(ok.error).toBeNull();
-    expect(lastSessionPostBody).toEqual({ cwd: '~/projects/my-app' });
-    expect(store.applicationCwd).toBe('~/projects/my-app');
-    expect(store.applications.some((d) => d.cwd === '~/projects/my-app')).toBe(true);
-    expect(store.sessions[0]?.id).toBe('s-new'); // 重取新目录第 1 页后新会话在列表首位（来自响应，非 unshift）
+    expect(store.applications.map((a) => a.name), '别人的公开应用不得进工作台的应用列表').toEqual(['mine']);
+    expect(store.applicationCwd, '默认选中的必须是自己名下的应用（否则＋新会话必 403）').toBe('~/projects/mine');
+    expect(store.applicationId).toBe('app_mine00000000000001');
     expect(store.noApplication).toBe(false);
   });
 
-  // issue #284：前端表单原先比后端更严，把下划线目录名误拒（后端 validateSessionCwd 一直允许 `_`）。
-  // 这里走 store 全链路（本地校验 → POST /api/sessions {cwd}）钉「下划线能建」。
-  it('createApplication（#284）：带下划线的目录名通过本地校验并以该 cwd 建会话', async () => {
-    mockFetch(dirsAwareHandler({}));
+  it('B-1：只看得见别人的公开应用（自己没有应用）⇒ 列表空 + noApplication=true（空态引导才能渲染）', async () => {
+    const PUBLIC = {
+      id: 'app_public000000000002', name: 'public-only', cwd: '~/projects/public-only',
+      running_count: 0, queued_count: 0, owner_user_id: 'u-other', kind: 'idea',
+    };
+    mockFetch(() => ({ status: 200, body: { dirs: [PUBLIC] } }));
     const store = useWorkbenchStore();
     await store.initWorkspace();
 
-    const ok = await store.createApplication('cmms_test');
-    expect(ok.error).toBeNull();
-    expect(lastSessionPostBody).toEqual({ cwd: '~/projects/cmms_test' });
-    expect(store.applicationCwd).toBe('~/projects/cmms_test');
+    expect(store.applications).toEqual([]);
+    expect(store.applicationCwd).toBeNull();
+    expect(store.noApplication, '空态引导（去书架）必须能渲染').toBe(true);
+  });
 
-    // 首尾下划线仍然拒（与 `-x` / `x-` 对称）：本地拦截，不发请求。
-    lastSessionPostBody = null;
-    for (const name of ['_cmms', 'cmms_']) {
-      const bad = await store.createApplication(name);
-      expect(bad.error).toContain('应用名只能用');
-      expect(lastSessionPostBody, `${name} 不应发请求`).toBeNull();
-    }
+  it('B-1：服务端没说 owner_user_id 的行也不收（证明不了是自己的）', async () => {
+    mockFetch(() => ({ status: 200, body: { dirs: [{ name: 'noowner', cwd: '~/projects/noowner', running_count: 0, queued_count: 0 }] } }));
+    const store = useWorkbenchStore();
+    await store.loadApplications();
+    expect(store.applications).toEqual([]);
   });
 
   it('refreshApplications：选中目录仍在 → 不动；已消失 → 回退第一个目录并重载会话', async () => {
     let dirs = [APPLICATION_A, APPLICATION_B];
     mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs } };
       const m = url.match(/[?&]cwd=([^&]*)/);
       const cwd = m ? decodeURIComponent(m[1]) : '';
       const lists: Record<string, unknown[]> = {
@@ -231,7 +246,7 @@ describe('workbench store（P5 目录即项目）', () => {
 
   it('深链解析：列表内直开；跨目录切目录后打开并写回深链；404 静默回退', async () => {
     mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: [APPLICATION_A] } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: [APPLICATION_A] } };
       if (url.includes('/api/sessions/deep')) {
         return { status: 200, body: { session: { id: 'deep', cwd: '~/projects/other' }, messages: [], last_seq: 0 } };
       }
@@ -828,7 +843,7 @@ describe('workbench store（P5 前既有语义，回归保留）', () => {
 // issue #101 P2：store 用户可见文案走 i18n（i18n.global.t；zh-CN 基线逐字不变，切 en 即时生效）
 // ---------------------------------------------------------------------------
 describe('workbench store · i18n（issue #101 P2）', () => {
-  it('zh-CN 基线：占位符两态（有目录/无目录）+ 目录名校验错误 / synthetic 前缀 / 停止分隔行', async () => {
+  it('zh-CN 基线：占位符两态（有目录/无目录）+ synthetic 前缀 / 停止分隔行', async () => {
     mockFetch(dirsAwareHandler({}));
     const store = useWorkbenchStore();
     await store.initWorkspace();
@@ -839,16 +854,14 @@ describe('workbench store · i18n（issue #101 P2）', () => {
     // issue #332：原先紧跟一行 `store.isPlatformAdmin = true` 把占位符改成「请到管理台…」——
     // 入口拦截后这类人进不到工作台，store 已没有 isPlatformAdmin 这个态（占位符恒为两态）。
 
-    const bad = await store.createApplication('Bad_Name');
-    expect(bad.error).toBe('应用名只能用小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符。容器里已存在的应用（哪怕含其它字符）可直接在应用下拉里选中使用。');
-
+    // PR #1415 评审 S-1：目录名校验文案（errors.dirNameInvalid）随「＋ 新建目录」表单一起退役 ⇒ 不再断言。
     store.renderedIds = new Set();
     store.addMessage({ id: 'm1', role: 'assistant', content: '内容', synthetic: true });
     const syn = store.entries.find((e) => e.kind === 'msg' && e.synthetic);
     expect(syn && 'text' in syn ? syn.text : '').toBe('〔系统注入〕内容');
   });
 
-  it('切 English：占位符 / 校验错误 / synthetic 前缀即时变英文（computed 响应式）', async () => {
+  it('切 English：占位符 / synthetic 前缀即时变英文（computed 响应式）', async () => {
     mockFetch(dirsAwareHandler({}));
     const store = useWorkbenchStore();
     await store.initWorkspace();
@@ -859,9 +872,7 @@ describe('workbench store · i18n（issue #101 P2）', () => {
     expect(store.inputPlaceholder).toBe('Create an application first');
     // issue #332：平台管理员占位符那三行已随入口拦截拆除（同上，zh 侧同口径）。
 
-    const bad = await store.createApplication('Bad_Name');
-    expect(bad.error).toContain('Application names may only use lowercase letters, digits, underscores and hyphens');
-
+    // PR #1415 评审 S-1：同 zh 侧，目录名校验文案已随表单退役。
     store.renderedIds = new Set();
     store.addMessage({ id: 'm1', role: 'assistant', content: 'body', synthetic: true });
     const syn = store.entries.find((e) => e.kind === 'msg' && e.synthetic);
@@ -1460,31 +1471,26 @@ describe('issue #189：折叠段 folded 字段与原文懒加载', () => {
     expect(store.sessionModel).toBeNull();
   });
 
-  // #1081 评审补漏：`sessionId.value = null` 有四处（selectApplication / createApplication 的目录切换 / resetSessionView /
-  // resetForUserSwitch），模型名必须**逐处**跟着清——createApplication 那一处最初被漏掉（新建应用后旧会话的
-  // 绑定名会留在顶标上）。这里钉 createApplication 路径。
-  it('#1081 sessionModel：createApplication 的目录切换也清空（四处复位点逐处对齐）', async () => {
-    mockFetch((url, init) => {
+  // #1081 评审补漏：`sessionId.value = null` 的每处复位点（selectApplication / resetSessionView /
+  // resetForUserSwitch）模型名必须**逐处**跟着清——目录切换那一处最初被漏掉（切走后旧会话的绑定名会留在顶标上）。
+  // PR #1415 评审 S-1：这里原本钉 `createApplication` 的目录切换，那条腿随「＋ 新建目录」退役 ⇒ 同族断言改走
+  // `selectApplication`（同一个复位块，语义一致）。
+  it('#1081 sessionModel：selectApplication 的目录切换也清空（每处复位点逐处对齐）', async () => {
+    mockFetch((url) => {
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
       if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
       if (url.includes('/api/sessions/s1')) {
         return { status: 200, body: { session: { id: 's1', active_run_id: null, model: 'deepseek-flash' }, messages: [], last_seq: 0 } };
       }
-      if (url.startsWith('/api/sessions') && init?.method === 'POST') {
-        return { status: 201, body: { session: { id: 's9', active_run_id: null, model: 'deepseek-flash' } } };
-      }
       return { status: 200, body: { items: [] } };
     });
     const store = useWorkbenchStore();
+    await store.initWorkspace();
     await store.openSession('s1');
     expect(store.sessionModel, '前置自检：model 已进 store').toBe('deepseek-flash');
-    await store.createApplication('newproj');
-    // 钉住「真的发过 POST /api/sessions」：桩的默认返回值也是成功形状，不 assert 的话
-    // 将来路由/方法改了（不再 POST 或不走 /api/sessions）会假绿。
-    const posted = vi.mocked(fetch).mock.calls.some(
-      ([u, init]) => String(u).startsWith('/api/sessions') && (init as RequestInit | undefined)?.method === 'POST',
-    );
-    expect(posted, 'createApplication 期间必须真的发过一次 POST /api/sessions').toBe(true);
-    expect(store.sessionModel, '新建应用切走后不得残留上一个会话的绑定名').toBeNull();
+    store.selectApplication('~/projects/other');
+    expect(store.applicationCwd, '前置自检：确实切到了另一个目录').toBe('~/projects/other');
+    expect(store.sessionModel, '切目录后不得残留上一个会话的绑定名').toBeNull();
   });
 
   // #816 第③步：折叠索引的 store 接线（与上面 #451 同一形状，但**空态不同**：无折叠是 `[]` 而不是 null）。
@@ -1666,7 +1672,7 @@ describe('issue #261B：一键「重试上一条」（retryAvailable / retryLast
   /** 标准舞台：会话 s1/s2 可开（active_run_id 一律 null），POST /messages 依次回 r1、r2… */
   function retryStage() {
     mockFetch((url, init) => {
-      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: [APPLICATION_A, APPLICATION_B] } };
       if (url.endsWith('/events/history')) return { status: 200, body: { events: [] } };
       if (url.endsWith('/messages') && init?.method === 'POST') {
         const body = JSON.parse(String(init.body)) as { content: string };
@@ -2614,8 +2620,8 @@ describe('#428 换账号复位（claimOwnership / resetForUserSwitch）', () => 
   /** 目录 + 会话详情 + 历史的最小完整桩（openSession 需要三端点齐）。 */
   function userHandler(dirName: string) {
     return (url: string) => {
-      if (url.startsWith('/api/dirs')) {
-        return { status: 200, body: { dirs: [{ name: dirName, cwd: `~/projects/${dirName}`, running_count: 0, queued_count: 0 }] } };
+      if (url.startsWith('/api/applications')) {
+        return { status: 200, body: { dirs: [{ name: dirName, cwd: `~/projects/${dirName}`, running_count: 0, queued_count: 0, owner_user_id: ME }] } };
       }
       if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
       if (url.includes('/api/sessions/s1')) {
@@ -2674,8 +2680,8 @@ describe('#428 换账号复位（claimOwnership / resetForUserSwitch）', () => 
 
   it('#1081 sessionModel：换账号复位当场清空——不得把上一个账号的绑定名留给新账号（最严重那条）', async () => {
     mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) {
-        return { status: 200, body: { dirs: [{ name: 'alpha', cwd: '~/projects/alpha', running_count: 0, queued_count: 0 }] } };
+      if (url.startsWith('/api/applications')) {
+        return { status: 200, body: { dirs: [{ name: 'alpha', cwd: '~/projects/alpha', running_count: 0, queued_count: 0, owner_user_id: ME }] } };
       }
       if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
       if (url.includes('/api/sessions/s1')) {
@@ -2730,8 +2736,8 @@ describe('#428 换账号复位（claimOwnership / resetForUserSwitch）', () => 
     expect(store.inputValue).toBe('');
   });
 
-  it('复位后上一账号那次在途 /api/dirs 的迟到响应不得覆盖界面', async () => {
-    const APPLICATION_B = { name: 'beta', cwd: '~/projects/beta', running_count: 0, queued_count: 0 };
+  it('复位后上一账号那次在途 /api/applications 的迟到响应不得覆盖界面', async () => {
+    const APPLICATION_B = { name: 'beta', cwd: '~/projects/beta', running_count: 0, queued_count: 0, owner_user_id: ME };
     let resolveLate: (r: Response) => void = () => {};
     let calls = 0;
     vi.stubGlobal('fetch', vi.fn((url: string) => {
@@ -2745,21 +2751,23 @@ describe('#428 换账号复位（claimOwnership / resetForUserSwitch）', () => 
     store.resetForUserSwitch(); // 撞开 applicationsReqSeq
     await store.loadApplications(); // B 的目录回来并落地
     expect(store.applications.map((d) => d.name)).toEqual(['beta']);
-    resolveLate(jsonResponse(200, { dirs: [{ name: 'alpha', cwd: '~/projects/alpha', running_count: 0, queued_count: 0 }] }));
+    resolveLate(jsonResponse(200, { dirs: [{ name: 'alpha', cwd: '~/projects/alpha', running_count: 0, queued_count: 0, owner_user_id: ME }] }));
     await late;
     expect(store.applications.map((d) => d.name)).toEqual(['beta']); // A 的迟到响应被守卫丢弃
   });
 });
 
-// ---- issue #431：#428 声称「在途响应全部作废」，本片把漏掉的三条路径补上守卫 ----
+// ---- issue #431：#428 声称「在途响应全部作废」，本片把漏掉的路径补上守卫 ----
 // 病根形状都一样：`await` 之后不看代次就写界面。窗口 = 「A 的操作在途 → 登出 → B 秒登录 →
-// A 的回包最后落地」。第四条（`loadFoldedOriginal`）**故意不加守卫**，理由写在源码注释里。
-describe('#431 迟到写回的三条守卫（createApplication / recallQueue / stop）', () => {
-  const APPLICATION_B = { name: 'beta', cwd: '~/projects/beta', running_count: 0, queued_count: 0 };
+// A 的回包最后落地」。`loadFoldedOriginal` **故意不加守卫**，理由写在源码注释里。
+// PR #1415 评审 S-1：原三条里的 `createApplication`（「＋ 新建目录」→ POST /api/sessions {cwd}）随
+// NewDirectoryModal 一起退役 ⇒ 本组只剩 recallQueue / stop 两条（同样是 await 之后写界面的形状）。
+describe('#431 迟到写回的守卫（recallQueue / stop）', () => {
+  const APPLICATION_B = { name: 'beta', cwd: '~/projects/beta', running_count: 0, queued_count: 0, owner_user_id: ME };
 
   /** 会话详情 + 历史（openSession 用）+ 目录（B 的）；POST/DELETE 由各用例自己接管。 */
   function sessionHandler(url: string, init?: RequestInit) {
-    if (url.startsWith('/api/dirs')) return jsonResponse(200, { dirs: [APPLICATION_B] });
+    if (url.startsWith('/api/applications')) return jsonResponse(200, { dirs: [APPLICATION_B] });
     if (url.includes('/events/history')) return jsonResponse(200, { events: [], next_cursor: null });
     if (url.includes('/api/sessions/s1') && init?.method !== 'DELETE') {
       return jsonResponse(200, {
@@ -2785,40 +2793,6 @@ describe('#431 迟到写回的三条守卫（createApplication / recallQueue / s
     }));
     return { release: (body: unknown) => release(jsonResponse(200, body)) };
   }
-
-  it('createApplication 在途时换账号：不把目录上下文抢回来，也不把上一账号的 session 递回视图', async () => {
-    const { release } = deferOnce((url, init) => init?.method === 'POST' && url.startsWith('/api/sessions'));
-    const store = useWorkbenchStore();
-    store.claimOwnership('u1');
-    const inflight = store.createApplication('late-dir'); // POST 挂起
-    store.claimOwnership('u2'); // 换账号（复位会撞 ctxSeq）
-    await store.loadApplications(); // B 的目录已就位
-    store.applicationCwd = APPLICATION_B.cwd;
-    release({ session: { id: 's-a', cwd: '~/projects/late-dir' } });
-    const out = await inflight;
-
-    expect(out.error, '服务端确实建出来了 ⇒ 不算失败').toBeNull();
-    expect(out.session, '不得把上一账号的会话递回视图（否则会被路由到一个不属于当前登录者的会话）').toBeUndefined();
-    expect(store.applicationCwd, 'B 刚加载好的目录上下文不得被盖掉').toBe(APPLICATION_B.cwd);
-    expect(store.sessions).toEqual([]);
-    expect(store.applications.map((d) => d.name)).toEqual(['beta']);
-  });
-
-  it('同一个人切目录（selectApplication 会撞 ctxSeq）**不得**把新建成功的目录吞掉（评审实测的回归）', async () => {
-    // 守卫比的是**用户代次**（scopeSeq），不是 ctxSeq：否则「点新建应用 → 在途中 ↻ / 切目录 →
-    // 回包落地」会变成「服务端目录建了、modal 既不报错也不跳转、界面无声消失」。
-    const { release } = deferOnce((url, init) => init?.method === 'POST' && url.startsWith('/api/sessions'));
-    const store = useWorkbenchStore();
-    store.claimOwnership('u1');
-    const inflight = store.createApplication('my-new');
-    store.selectApplication(APPLICATION_B.cwd); // 同一个人切目录：撞 ctxSeq，不撞 scopeSeq
-    release({ session: { id: 's-new', cwd: '~/projects/my-new' } });
-    const out = await inflight;
-
-    expect(out.session?.id, '同一个人的并发操作不得把新建结果判成作废').toBe('s-new');
-    expect(store.applicationCwd, '建目录的语义就是切进那个目录').toBe('~/projects/my-new');
-    expect(store.applications.map((d) => d.name)).toContain('my-new');
-  });
 
   it('recallQueue 在途时换账号：文本存回**原会话草稿**，不写进新账号的输入框', async () => {
     const { release } = deferOnce((url, init) => init?.method === 'DELETE');
@@ -3459,7 +3433,7 @@ describe('copilot 最终验收 ①：未知身份只有一个判据，`unknown` 
   //     ⇒ 「正文非空而条目为空」只剩**同一个 tick 内先写 `deltaText`、立刻调 `addPartialOutput`** 这一扇
   //     窗（watcher 是 `'pre'` 异步刷），而真实事件面里 delta 帧与 partial 帧各是一个任务（SSE 帧、
   //     `GET /events/history` 的响应期），中间必有微任务刷 ⇒ 这个窗口产品路拿不到；
-  //   · 清 `entries` 的四处（`selectApplication` / `createApplication` / `resetSessionView` / `openSession`）全部先跑
+  //   · 清 `entries` 的三处（`selectApplication` / `resetSessionView` / `openSession`）全部先跑
   //     `es.resetStreamState()`（内含 `deltaText = null`）⇒ 也造不出这个组合。
   // ⇒ **不为了测试去造一份产品路不存在的假状态**（那测的是测试自己），改成钉源码：
   //   谁要往这个早退里塞「顺手删 partial」，这条用例就红。运行时该分支不可达，所以只能这么钉。
@@ -3534,7 +3508,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       return {
@@ -3560,7 +3534,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       const page = new URL(url, 'http://x').searchParams.get('page');
@@ -3581,7 +3555,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url, init) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A, APPLICATION_B], pagination: { page: 1, page_size: 100, total: 2, total_pages: 1 } } };
       }
       if (url.startsWith('/api/sessions') && init?.method === 'POST') {
@@ -3617,7 +3591,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       const page = new URL(url, 'http://x').searchParams.get('page');
@@ -3638,7 +3612,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       const page = new URL(url, 'http://x').searchParams.get('page');
@@ -3664,7 +3638,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
       }
       const page = new URL(url, 'http://x').searchParams.get('page');
@@ -3685,7 +3659,7 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     const calls: string[] = [];
     mockFetch((url, init) => {
       calls.push(url);
-      if (url.startsWith('/api/dirs')) {
+      if (url.startsWith('/api/applications')) {
         return { status: 200, body: { items: [APPLICATION_A, APPLICATION_B], pagination: { page: 1, page_size: 100, total: 2, total_pages: 1 } } };
       }
       if (url.startsWith('/api/sessions') && init?.method === 'POST') {
@@ -3708,32 +3682,6 @@ describe('workbench store · issue #1240 会话列表页码式分页', () => {
     expect(sessionGetPages).toEqual(['1', '2', '1']); // 建会话后确实重取了 page=1
   });
 
-  it('createApplication ⇒ 新目录的 sessionsTotal/sessionsTotalPages 来自响应（不残留上一个目录）', async () => {
-    mockFetch((url, init) => {
-      if (url.startsWith('/api/dirs')) {
-        return { status: 200, body: { items: [APPLICATION_A], pagination: { page: 1, page_size: 100, total: 1, total_pages: 1 } } };
-      }
-      if (url.startsWith('/api/sessions') && init?.method === 'POST') {
-        return { status: 200, body: { session: { id: 's-new', cwd: '~/projects/new-app' } } };
-      }
-      const m = url.match(/[?&]cwd=([^&]*)/);
-      const cwd = m ? decodeURIComponent(m[1]) : '';
-      // demo：total 12；新目录 new-app：total 5 —— 建目录后必须换成 5/1，不残留 12/2
-      if (cwd === '~/projects/new-app') return { status: 200, body: { items: [S1], pagination: { page: 1, page_size: 10, total: 5, total_pages: 1 } } };
-      return { status: 200, body: { items: [S1, S2], pagination: { page: 1, page_size: 10, total: 12, total_pages: 2 } } };
-    });
-    const store = useWorkbenchStore();
-    await store.initWorkspace();
-    expect(store.applicationCwd).toBe('~/projects/demo');
-    expect(store.sessionsTotal).toBe(12);
-    expect(store.sessionsTotalPages).toBe(2);
-    const r = await store.createApplication('new-app');
-    expect(r.error).toBeNull();
-    expect(store.applicationCwd).toBe('~/projects/new-app');
-    expect(store.sessionsPage).toBe(1);
-    expect(store.sessionsTotal).toBe(5); // 新目录响应值
-    expect(store.sessionsTotalPages).toBe(1); // 不残留 2
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3745,11 +3693,12 @@ describe('workbench store · issue #1213 评审返修：旧 `{dirs}` 形状不�
     cwd: `~/projects/d${i + 1}`,
     running_count: 0,
     queued_count: 0,
+    owner_user_id: ME,
   }));
 
   it('旧形状 15 个目录 ⇒ 分页元数据固定单页（page_size=15、total_pages=1），不按请求的 10 推多页', async () => {
     mockFetch((url) => {
-      if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: MANY_APPLICATIONS } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: MANY_APPLICATIONS } };
       return { status: 200, body: { items: [], next_cursor: null } };
     });
     const store = useWorkbenchStore();

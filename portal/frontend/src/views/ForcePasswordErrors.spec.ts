@@ -58,7 +58,7 @@ const tick = async (ms = 30) => {
 //   This error originated in "src/views/ForcePasswordErrors.spec.ts" test file
 // 机制（那两个 await 缺 catch 是产品侧问题，已另单，**本单不碰产品代码**）：
 //   `WorkbenchView.vue:109-114` 的 onMounted 里 `await store.initWorkspace()`（#332 后不再接 user）与
-//   `await store.resolveRouteSession(...)` 都没有 catch ⇒ 夹具只要让 /api/dirs、/api/sessions* 失败或
+//   `await store.resolveRouteSession(...)` 都没有 catch ⇒ 夹具只要让 /api/applications、/api/sessions* 失败或
 //   缺形状，那个 async 钩子的 promise 就拒绝；Vue 的 callWithAsyncErrorHandling 把它交给
 //   handleError → logError(throwInDev=true) **再 throw**（@vue/runtime-core 的 logError），于是 catch
 //   自己派生出的那条 promise 无人处理 ⇒ Node 报 unhandledRejection ⇒ vitest 把整个文件判失败。
@@ -129,7 +129,7 @@ async function closeApps(): Promise<void> {
 
 // ==================== 确定成功夹具：只有「本次要测的那一个」端点允许失败 ====================
 // 工作台挂载会打的每一个端点都给形状正确的最小成功回包：/api/me、/api/me/ports（顶栏预览端口）、
-// /api/dirs、/api/files/tree、/api/sessions[?cwd=…]、/api/sessions/:id、/api/sessions/:id/events/history。
+// /api/applications、/api/files/tree、/api/sessions[?cwd=…]、/api/sessions/:id、/api/sessions/:id/events/history。
 // 「所有请求一律 403」那种夹具正是 CI 红灯的来源（机制见本节开头注记），本文件不再使用它。
 const WORKBENCH_APPLICATION = { name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 };
 /** 完整会话数据：深链 /session/s1 由此走 resolveRouteSession 的正路（不撞 session 为 undefined 时读 .cwd 的那条产品侧路径）。 */
@@ -160,7 +160,9 @@ interface StubOptions {
 function makeApiFetchStub(o: StubOptions) {
   const user = o.user ?? RESTRICTED_USER;
   const meFlag = o.meFlag ?? { value: true };
-  const dirs = o.dirs ?? [];
+  // PR #1415 评审 B-1：`loadApplications` 只收 `owner_user_id === auth.user.id` 的行 ⇒ 桩里的目录
+  // 默认标成「属于本例的登录者」（否则 `initWorkspace` 会当成空目录，深链/会话列表那几条判据失去对象）。
+  const dirs = (o.dirs ?? []).map((d) => ({ owner_user_id: (user as { id: string }).id, ...(d as object) }));
   const sessions = o.sessions ?? [];
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = urlOf(input);
@@ -176,7 +178,7 @@ function makeApiFetchStub(o: StubOptions) {
     if (url.startsWith('/api/me/ports')) return jsonResponse(200, { items: [] });
     if (url.startsWith('/api/me')) return jsonResponse(200, { user: { ...user, must_change_password: meFlag.value } });
     if (url.startsWith('/api/files/tree')) return jsonResponse(200, { entries: [] });
-    if (url.startsWith('/api/dirs')) return jsonResponse(200, { dirs });
+    if (url.startsWith('/api/applications')) return jsonResponse(200, { dirs });
     if (/^\/api\/sessions\/[^/]+\/events\/history/.test(url)) return jsonResponse(200, { events: [] });
     if (/^\/api\/sessions\//.test(url)) {
       const sid = decodeURIComponent(url.slice('/api/sessions/'.length).split('?')[0] ?? '');
@@ -215,7 +217,7 @@ function stubEventSource(): void {
 /**
  * 进改密屏的**唯一进路**：`GET /api/me` 回答 must_change_password=true（§2.11a：刷新后重建改密屏
  * 的唯一数据源）。`changeResponse` 决定改密那次 POST 的回包 —— 它才是**本次要测的端点**；
- * 其余端点（含工作台会打的 /api/dirs、/api/sessions、/api/me/ports）一律走确定成功的最小回包。
+ * 其余端点（含工作台会打的 /api/applications、/api/sessions、/api/me/ports）一律走确定成功的最小回包。
  */
 interface Opts {
   changeResponse?: { status: number; body: unknown; headers?: Record<string, string> };
@@ -535,7 +537,7 @@ describe('#255 前端② 全局 403 password_change_required 兜底（不在视�
     const auth = useAuthStore();
     expect(auth.passwordChangeRequired, '前置：还没撞上受限会话门').toBe(false);
     expect(wrapper.find(FORCE_SCREEN).exists(), '前置：人在工作台').toBe(false);
-    expect(seen.some((u) => u.startsWith('/api/dirs')), '前置：工作台自己打过 /api/dirs').toBe(true);
+    expect(seen.some((u) => u.startsWith('/api/applications')), '前置：工作台自己打过 /api/applications').toBe(true);
 
     // 撞门：下一次任意请求（这里直接调 api()，代表任何一个视图的调用）返回该码。
     // A 类：导航由「403 撞门 ⇒ restrictedSession 监听器 ⇒ router.replace(改密屏)」触发
@@ -574,12 +576,12 @@ describe('#255 前端② 全局 403 password_change_required 兜底（不在视�
       const wrapper = mountApp({ pinia, router });
       await tick(80);
       expect(useAuthStore().passwordChangeRequired, code).toBe(false);
-      expect(router.currentRoute.value.path, code).toBe('/');
+      expect(router.currentRoute.value.path, code).toBe('/shelf');
       // 再拿一个工作台端点显式撞一次（本例接住拒绝）：两个方向都不许误置旗标。
       const { api } = await import('../api');
       await expect(api('/api/sessions')).rejects.toBeTruthy();
       expect(useAuthStore().passwordChangeRequired, code).toBe(false);
-      expect(router.currentRoute.value.path, code).toBe('/');
+      expect(router.currentRoute.value.path, code).toBe('/shelf');
       wrapper.unmount(); // 收尾：卸载后再冲刷一次，让 onMounted 在途的 promise 全部落地
       await tick();
       expectNoLeakedRejections(`403 code=${code}`);
@@ -605,7 +607,7 @@ describe('#255 前端② 全局 403 password_change_required 兜底（不在视�
     mountApp({ pinia, router }); // 卸载交给 closeApps（见 afterEach）
     await tick(80);
     expect(useAuthStore().passwordChangeRequired).toBe(false);
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
     await closeApps();
     expectNoLeakedRejections('200 响应体带同名 code');
   });
@@ -647,7 +649,7 @@ describe('#255 前端② 改密成功瞬间不把同一个组件重挂一帧', (
     const landed = nextRouteLanding(router);
     await submitWrongButWellFormed(wrapper);
     await vi.waitFor(() => expect(auth.passwordChangeRequired).toBe(false));
-    expect(await landed).toBe('/');
+    expect(await landed, '§8.5：落地页 = 书架').toBe('/shelf');
     expect(wrapper.find(FORCE_SCREEN).exists()).toBe(false);
   });
 });

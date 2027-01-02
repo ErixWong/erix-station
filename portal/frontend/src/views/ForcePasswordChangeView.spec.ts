@@ -114,7 +114,7 @@ function stubFetch(opts: StubOptions) {
       if (opts.loginFlag !== undefined) body.password_change_required = opts.loginFlag;
       return jsonResponse(200, body);
     }
-    if (url.startsWith('/api/dirs')) return jsonResponse(200, { dirs: [] });
+    if (url.startsWith('/api/applications')) return jsonResponse(200, { dirs: [] });
     if (url.startsWith('/api/sessions')) return jsonResponse(200, { items: [] });
     return jsonResponse(200, {});
   });
@@ -138,7 +138,9 @@ async function mountApp(initialPath: string) {
 // 退役**（用户裁定：池的总量/空闲只挂在进程监听折叠条上）⇒ 标记换成侧栏根节点 `[data-test="sidebar-aside"]`。
 // 为什么不选另一条折叠条 `process-watch-toggle`：它带 `observationsAvailable || listError` 的闸，而本文件的
 // fetch 桩把 /api/me/ports 打成空列表 ⇒ 折叠条本来就不存在，拿它当「是否挂载」的标记会假红。
+// issue #1244 §8.5：`/` 的落点从工作台改为书架——「登录后进正常界面」的判据跟着落在书架挂载。
 const WORKBENCH_MARKER = '[data-test="sidebar-aside"]';
+const SHELF_MARKER = '[data-test="shelf-view"]';
 const FORCE_SCREEN = '[data-test="force-password"]';
 
 beforeEach(() => {
@@ -251,8 +253,8 @@ describe('#255 强制改密屏 · 闸门（挂 App 验「工作台没挂载」�
     await tick();
 
     expect(wrapper.find(FORCE_SCREEN).exists()).toBe(false);
-    expect(await landed).toBe('/');
-    await vi.waitFor(() => expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(true));
+    expect(await landed, '§8.5：落地页 = 书架').toBe('/shelf');
+    await vi.waitFor(() => expect(wrapper.find(SHELF_MARKER).exists()).toBe(true));
   });
 
   it('刷新（深链 #/session/<id> + /api/me 回答 true）⇒ 直接落在改密屏，会话视图没挂载', { timeout: 20_000 }, async () => {
@@ -342,10 +344,10 @@ describe('#255 改密表单与成功链路', () => {
     expect(meIndex, 'POST 成功后必须重新 GET /api/me').toBeGreaterThan(postIndex);
     expect(auth.passwordChangeRequired).toBe(false);
 
-    // 之后才进正常界面（工作台挂载、改密屏消失、落在工作台而不是登录页）
-    expect(await landed).toBe('/');
+    // 之后才进正常界面（§8.5：落地页 = 书架；改密屏消失、落在站内而不是登录页）
+    expect(await landed).toBe('/shelf');
     expect(wrapper.find(FORCE_SCREEN).exists()).toBe(false);
-    await vi.waitFor(() => expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(true));
+    await vi.waitFor(() => expect(wrapper.find(SHELF_MARKER).exists()).toBe(true));
     // §2.6a：当前会话保留 ⇒ 绝不能调登出把人踢回登录页
     expect(calls.some((c) => c.url.startsWith('/api/auth/logout'))).toBe(false);
     expect(auth.user?.login).toBe('alice');

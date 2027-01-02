@@ -266,6 +266,9 @@ export const en = {
     browse: 'Browse sessions',
     browseTitle: 'Browse sessions (Ctrl/⌘+K)',
     noSessions: 'No sessions',
+    // PR #1415 review N-3: since §8.5 the create entry lives only on the shelf ⇒ the workbench empty state must offer a way there.
+    noAppGoShelf: 'No applications of your own yet: scan the disk on the Application Shelf first, then come back here.',
+    goShelf: '→ Go to the Application Shelf',
     // issue #1240：目录数 > 100 时下拉旁的一行提示
     dirsOverflowHint: '{total} directories · showing first 100',
     // issue #107：inline rename entry（pencil button title/aria-label + edit input placeholder；#112 SVG icon）
@@ -941,6 +944,14 @@ export const en = {
     subEmpty: 'No applications from your direct reports right now.',
     subOwner: 'Report: {name}',
     readonlySession: 'Ask in a read-only session',
+    // §8.5 one-shot switch: cold-start entry after the legacy cwd path retires (`POST /api/applications/scan`).
+    scan: 'Scan the disk and build the shelf',
+    scanToolbar: 'Scan disk',
+    scanning: 'Scanning…',
+    scanHint: 'The shelf is empty. Scanning the disk imports your existing project directories in one pass (directories with a remote git become projects, the rest playgrounds).',
+    scanResult: 'Scan finished: {created} created, {skipped} skipped, {errors} error(s)',
+    scanFailed: 'Scan failed: {message}',
+    scanErrorItem: '{dir}: {message}',
   },
   // Approval workbench (views/ApprovalsView.vue, issue #1244 slices 5/7, design §4.2/§8.1/§9.2).
   // Authorization lives entirely server-side (the queue returns only what the actor may decide; the
@@ -2851,9 +2862,8 @@ export const en = {
     // issue #281：与 zh-CN 成对（localeParity 钉住两份键集一致）。
     workspaceLoadFailed: 'Failed to initialize the workspace: {message} (refresh to retry; contact your admin if it keeps failing)',
     createSessionFailed: 'Failed to create session: {message}',
+    noApplicationSelected: 'No application selected: open the shelf to pick or scan one first.',
     stopFailed: 'Failed to stop: {message}',
-    dirNameInvalid:
-      'Application names may only use lowercase letters, digits, underscores and hyphens; they must not start or end with a hyphen or underscore; max 63 characters. Applications that already exist in the container (even with other characters) can be selected directly from the application dropdown.',
     sendFailed: 'Send failed: {message}',
     sendFailedLlmNotConfigured:
       'Send failed: this FDE has no LLM upstream configured. Set it up in the admin console at /admin (contact your administrator if you lack access)',

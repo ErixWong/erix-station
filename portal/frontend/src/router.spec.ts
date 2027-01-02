@@ -104,14 +104,14 @@ describe('全局路由守卫', () => {
     fetchMe(200, { user: FDE_USER });
     const router = await freshRouter();
     await router.push('/');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
   });
 
   it('已登录访问 /login → 回工作台 /', { timeout: 20_000 }, async () => {
     fetchMe(200, { user: FDE_USER });
     const router = await freshRouter();
     await router.push('/login');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
   });
 
   it('非 admin 访问 /admin → 回工作台 /', { timeout: 20_000 }, async () => {
@@ -120,7 +120,7 @@ describe('全局路由守卫', () => {
     stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
     const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
   });
 
   it('用户面 admin 访问 /admin → 也回工作台 /（两面严格隔离，用户面不渲染管理台）', { timeout: 20_000 }, async () => {
@@ -131,14 +131,14 @@ describe('全局路由守卫', () => {
     });
     const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
   });
 
   it('非 admin 访问任一管理台 tab → 回工作台', { timeout: 20_000 }, async () => {
     stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
     const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin/llm');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
   });
 
   it('无 session cookie（无响应体 401）也能落到 /login', { timeout: 20_000 }, async () => {
@@ -167,7 +167,17 @@ describe('全局路由守卫', () => {
     fetchMe(200, { user: FDE_USER });
     const router = await freshRouter();
     await router.push('/login');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
+  });
+
+  it('评审 N-5：redirect 目标自带 query ⇒ 回跳不丢 query（书架 `?app=<id>` 深链就靠这个）', { timeout: 20_000 }, async () => {
+    // 守卫把 `?redirect=` 当**字符串**目标返回：对象形式 `{ path: '/workbench?app=…' }` 只取 path 段，
+    // query 会被静默丢掉 ⇒ 登录后落回工作台却不知道自己该开哪个应用。这里钉 query 原样落地。
+    fetchMe(200, { user: FDE_USER });
+    const router = await freshRouter();
+    await router.push({ path: '/login', query: { redirect: '/workbench?app=app_demo0000000000001' } });
+    expect(router.currentRoute.value.path).toBe('/workbench');
+    expect(router.currentRoute.value.query.app, '回跳目标的 query 必须原样保留').toBe('app_demo0000000000001');
   });
 
   it('/session/:id 路由存在且复用工作台组件', { timeout: 20_000 }, async () => {
@@ -241,7 +251,7 @@ describe('#332 用户面无工位准入闸的守卫接线', () => {
   it('第 ② 类人有工位 admin 进 / 与 /session/:id → 照常落地（挡的是没工位，不是 admin）', { timeout: 20_000 }, async () => {
     const { router } = await atUserFace(ADMIN_WITH_SEAT);
     await router.push('/');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
     await router.push('/session/s1');
     expect(router.currentRoute.value.path).toBe('/session/s1');
   });
@@ -249,7 +259,7 @@ describe('#332 用户面无工位准入闸的守卫接线', () => {
   it('有工位 fde 进 / 与 /session/:id → 落地不受影响（零回归）', { timeout: 20_000 }, async () => {
     const { router } = await atUserFace(FDE_USER);
     await router.push('/');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
     await router.push('/session/s2');
     expect(router.currentRoute.value.path).toBe('/session/s2');
   });
@@ -257,7 +267,7 @@ describe('#332 用户面无工位准入闸的守卫接线', () => {
   it('用户面 /admin/users → 回 /（② 在 ensureMe 之前，一次都不换 host）', { timeout: 20_000 }, async () => {
     const { router } = await atUserFace(ADMIN_WITH_SEAT);
     await router.push('/admin/users');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
   });
 });
 
@@ -288,7 +298,7 @@ describe('#255 守卫重定向链条的熔断接线', () => {
     const NAVIGATIONS = 16; // > REDIRECT_BUDGET_DEFAULT_LIMIT（12）
 
     for (let i = 0; i < NAVIGATIONS; i += 1) {
-      const target = i % 2 === 0 ? `/session/s${i}` : '/';
+      const target = i % 2 === 0 ? `/session/s${i}` : '/workbench';
       const failure = await router.push(target);
       // vue-router 导航成功时 push **resolve undefined**；任何失败（aborted / duplicated / …）都
       // resolve 一个 NavigationFailure 对象 ⇒ 「成功」的判据就是「没有 failure」。
@@ -459,7 +469,7 @@ describe('#450 A2 host 闸的守卫接线（只管管理台 host）', () => {
     stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: { ...ADMIN_USER, fde_name: 'root' } } } });
     const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin/users');
-    expect(router.currentRoute.value.path).toBe('/');
+    expect(router.currentRoute.value.path).toBe('/shelf');
   });
 
   it('管理台 host + FDE 登录成功落地 / ⇒ 登出 + 停在 /login（不跨 host）', { timeout: 20_000 }, async () => {

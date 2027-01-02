@@ -1,10 +1,10 @@
 <script setup lang="ts">
 // 侧栏（issue #84 P5.4，设计文档 §4 左栏竖排三段；issue #92 改 aside 内 flex-col 三段布局）：
-//   ① 固定头：目录下拉（DirSelect：目录名 + ●N 运行态徽标 + ↻ 双刷；末项「＋ 新建目录」
-//      选中新版弹 modal —— NewDirectoryModal，不再内联挤在头部）+ 「＋ 新会话」按钮 +
-//      🔍 浏览会话（issue #94 入口；Ctrl/⌘+K 同语义）——不随列表滚动
-//   ② 会话列表段：flex-1 min-h-0 overflow-y-auto，独立内部滚动（空态文案「先创建目录」/
-//      「暂无会话」/平台管理员提示也放这里）——列表再长也不推挤头与树
+//   ① 固定头：「＋ 新会话」按钮 + 🔍 浏览会话（issue #94 入口；Ctrl/⌘+K 同语义）——不随列表滚动。
+//      issue #1244 §8.5 一次性切换：左上角目录下拉（DirSelect）已退役——应用入口归书架（`#/shelf`，
+//      含「扫描磁盘并创建书架」），「＋ 新建目录」modal 随之撤除；`GET /api/dirs` 也已退役。
+//   ② 会话列表段：flex-1 min-h-0 overflow-y-auto，独立内部滚动（空态文案「先创建应用」/
+//      「暂无会话」也放这里）——列表再长也不推挤头与树
 //   ③ 底部堆叠区（issue #308）：**一个**滚动容器（shrink-0 max-h-[50vh] overflow-y-auto）里装
 //      「进程监听段 + 目录树面板」，两段**各自一个折叠开关**（都默认折叠、不持久化、不共用总开关）。
 //      issue #468 追加 A：原本的「端口池面板」整块退役（用户裁定只要折叠条上的「端口池 总量/空闲」两个数），
@@ -23,9 +23,7 @@ import { useI18n } from 'vue-i18n';
 import { useWorkbenchStore } from '../stores/workbench';
 import type { Session } from '../stores/workbench';
 import { SESSION_TITLE_MAX_LEN } from '../lib/constants';
-import DirSelect from './DirSelect.vue';
 import DirectoryTree from './DirectoryTree.vue';
-import NewDirectoryModal from './NewDirectoryModal.vue';
 import { listenerItemsForProject } from '../lib/previewPorts';
 import PreviewPortsPanel from './PreviewPortsPanel.vue';
 import SessionPickerModal from './SessionPickerModal.vue';
@@ -49,14 +47,9 @@ const emit = defineEmits<{
   (e: 'preview-file', payload: { cwd: string; path: string }): void;
 }>();
 
-// ---- ↻ 单按钮双刷：/api/dirs（store.refreshApplications）+ 目录树（组件 reload → 全折叠重载根层）----
-// issue #308 §四：↻ 语义**不动**——它继续只刷「目录列表 + 目录树」，**不**扩到刷新预览端口
-// （端口段有自己的「重试」按钮；且 usePreviewPorts.load() 没有 in-flight 守卫，扩功能要先自己加并发闸门，本单不做）。
-const treeRef = ref<InstanceType<typeof DirectoryTree> | null>(null);
-function onRefresh() {
-  void store.refreshApplications().catch(() => { /* loadApplications 失败静默：下拉保留旧数据，下次刷新重试 */ });
-  treeRef.value?.reload();
-}
+// issue #1244 §8.5：左上角目录下拉（DirSelect）与其 ↻ 双刷、新建应用弹窗（NewDirectoryModal）
+// 已一并删除（应用列表数据源改书架注册表，目录创建改走 `POST /api/applications/scan`，入口在书架空态）。
+// DirectoryTree 自带折叠头与内部刷新，不再需要外部 reload 句柄。
 
 // ---- issue #308：预览端口段（从工作台顶栏搬进侧栏底部，与目录树各自独立折叠）----
 // 语义逐字保持 #246：进视图就拉一次 GET /api/me/ports（折叠也拉，aside 在移动端是「类隐藏」不是 v-if）；
@@ -128,12 +121,7 @@ function onPickerSelect(id: string) {
   emit('select-session', id); // 路由 push/跨目录逻辑由视图 onSelectSession 统一处理
 }
 
-// ---- 「＋ 新建目录」modal（原内联表单迁出至 NewDirectoryModal，创建成功后打开新会话）----
-const newApplicationOpen = ref(false);
-function onNewApplicationCreated(sessionId: string) {
-  newApplicationOpen.value = false;
-  emit('select-session', sessionId); // 新目录 + 首个会话：路由 push 由视图做
-}
+// ---- issue #1244 §8.5：「＋ 新建目录」modal 随目录下拉一并退场（新建应用 = 书架扫描/注册表）----
 
 // ---- issue #107：会话卡片内联重命名（PATCH /api/sessions/:id，零后端接口改动）----
 // 交互：hover 卡片右端浮现铅笔按钮 → 点击原地换 <input>（不弹 modal；autofocus + 全选）；Enter 提交 /
@@ -272,13 +260,8 @@ function messageCountSuffix(s: Session): string {
   <div data-test="sidebar-aside" class="flex h-full min-h-0 flex-col">
     <!-- issue #92：aside 内 flex-col 三段（固定头 / 列表独立滚 / 底部栈）；h-full 铺满 aside 高 -->
     <!-- ⚠️ 根级不放注释：注释+元素会被 Vue 3 编成多根 fragment（禁用属性透传，也破坏单根断言） -->
-    <!-- ① 固定头：不随会话列表滚动 -->
+    <!-- ① 固定头：不随会话列表滚动（issue #1244 §8.5：目录下拉已退役，入口归书架） -->
     <div class="shrink-0">
-      <!-- 目录下拉 + ↻ 双刷（issue #84 P5：替换原项目 select + 新项目表单） -->
-      <DirSelect @refresh="onRefresh" @new-application="newApplicationOpen = true" />
-
-      <!-- 「＋ 新建目录」选 → 弹 NewDirectoryModal（表单不再内联挤在头部） -->
-
       <!-- 「＋ 新会话」+ 🔍 浏览会话（issue #94：默认当前目录，无目录时全量；Ctrl/⌘+K 同语义） -->
       <!-- issue #112：控件 32px 高 / 7px 圆角 / 12px 字号（bg-hover→bg-selected 映射为本项目黑阶两档） -->
       <div class="mt-3 flex gap-2">
@@ -303,8 +286,12 @@ function messageCountSuffix(s: Session): string {
       <!-- issue #112：空态文案 11px / text-dim / padding 8px 10px（对齐 pi-web 空态规格） -->
       <!-- issue #332：这里原有 `v-if="store.isPlatformAdmin"` 分支（「平台管理员：请到管理台…」+「进入管理台」
            链接）已删——无工位的平台管理员被路由守卫挡在管理台，该分支在工作台上不可达。 -->
+      <!-- 评审 N-3：§8.5 起创建入口（＋ 扫描建架）只在书架上 ⇒ 这里不能只留一句「先创建应用」
+           （死胡同），要给一条真的去书架的路（hash 模式 ⇒ `#/shelf`；工作台侧没有别的创建入口）。 -->
       <div v-if="store.noApplication">
-        <p class="px-2.5 py-2 text-[11px] leading-[1.5] text-black/50">{{ t('common.createFirstDir') }}</p>
+        <p data-test="sidebar-no-app-hint" class="px-2.5 py-2 text-[11px] leading-[1.5] text-black/50">{{ t('sidebar.noAppGoShelf') }}</p>
+        <a data-test="sidebar-shelf-link" href="#/shelf"
+           class="px-2.5 pb-2 text-[11px] leading-[1.5] text-brand underline decoration-dotted underline-offset-2">{{ t('sidebar.goShelf') }}</a>
       </div>
       <div v-else>
         <p v-if="visibleSessions.length === 0" class="px-2.5 py-2 text-[11px] leading-[1.5] text-black/50">{{ t('sidebar.noSessions') }}</p>
@@ -572,19 +559,12 @@ function messageCountSuffix(s: Session): string {
       <!-- issue #308：树自己那层 max-h-[40vh] overflow-y-auto 已撤（滚动预算只留底部栈一层），
            shrink-0 / mt-3 / border-t 的分隔与「不缩列表」语义保留。 -->
       <DirectoryTree
-        ref="treeRef"
         class="shrink-0"
         :cwd="store.applicationCwd"
         @file-click="onPreviewFile"
         @files-changed="emit('files-changed')"
       />
     </div>
-
-    <NewDirectoryModal
-      v-if="newApplicationOpen"
-      @created="onNewApplicationCreated"
-      @close="newApplicationOpen = false"
-    />
 
     <!-- issue #94：会话选择 modal（teleport 无必要——侧栏抽屉/桌面布局下 fixed 遮罩均覆盖全屏） -->
     <SessionPickerModal

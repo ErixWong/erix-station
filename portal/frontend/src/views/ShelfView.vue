@@ -5,11 +5,13 @@
 // 小号显示名 caption；**右 1/3** 选中应用的详情面板（owner 见「进入对话」，非 owner 只读）。
 // 归档不进架（判据在 `api/applications.ts` 归一化层，这里只呈现界面事实）。
 //
-// 本片边界（纯前端，后端切片 3 未落地）：
+// 本片边界（纯前端）：
 //   · 数据只走 `GET /api/applications`（fetch 桩可测，不发真请求）；
-//   · 「进入对话」= 带着应用 ID 跳工作台（`#/?app=<id>`）。工作台消费该参数（按 subject 开会话）
-//     是后端 subject 绑定落地后的后续切片，这里**不**抢跑 `POST /api/sessions`（cwd 语义会被 §8.5 退役）；
-//   · 顶栏目录下拉**保留**（撤除是后端 + 迁移落地后的事，工单红线）；`/` 落点不变。
+//   · 「进入对话」= 带着应用 ID 跳工作台（`#/workbench?app=<id>`，§8.5 起工作台在 `/workbench`）：
+//     工作台在 `initWorkspace` 里按该 ID 选中应用（找不到回退第一个）；建会话仍是工作台自己的事，
+//     书架不抢跑 `POST /api/sessions`；
+//   · 顶栏目录下拉**已撤**（§8.5 一次性切换），书架是唯一的入口，而「＋ 扫描磁盘建架」的入口就在本页
+//     空态与工具条上；`/` 现在也落到这里（书架是唯一应用入口）。
 // 加载/空态/错误态照 `MarketView` 的站内惯例（role=status / role=alert / syserr）。
 //
 // 切片 6（主管视角，§7）：新增「我的下级」页签。下级成员判据与后端 resolver **同源**：list DTO 的
@@ -186,6 +188,43 @@ async function onEnterReadonly(): Promise<void> {
   }
 }
 
+// ── 扫描磁盘并创建书架（issue #1244 §8.5 一次性切换：旧 cwd 路径退役后的冷启动入口）──────────
+// 契约：`POST /api/applications/scan` ⇒ 200 `{ created[], skipped[], errors[] }`（幂等）。
+// 界面口径：成功后**刷新书架**并给结果摘要；errors **不许藏**（逐条上屏，不只报数）；
+// 失败服务端 message 上屏（role=alert）；请求期间按钮禁用 + 文字转 loading。
+const scanning = ref(false);
+const scanSummary = ref<{ created: number; skipped: number; errors: number } | null>(null);
+const scanErrors = ref<{ dir: string; message: string }[]>([]);
+const scanError = ref<string | null>(null);
+
+async function onScan(): Promise<void> {
+  if (scanning.value) return; // 双击双发拦截（同站内 in-flight 闸口径）
+  scanning.value = true;
+  // 评审 N-4：三个结果槽一起清——只清 `scanError` 会让上一次的摘要/逐条 errors 与这次的新错误同屏。
+  scanError.value = null;
+  scanSummary.value = null;
+  scanErrors.value = [];
+  try {
+    const res = await api<{ created?: unknown; skipped?: unknown; errors?: unknown }>(
+      '/api/applications/scan', { method: 'POST' },
+    );
+    const arr = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
+    scanErrors.value = arr(res.errors).map((e) => {
+      const o = (e ?? {}) as Record<string, unknown>;
+      return {
+        dir: typeof o.dir === 'string' && o.dir !== '' ? o.dir : '—',
+        message: typeof o.message === 'string' && o.message !== '' ? o.message : String(o.code ?? '—'),
+      };
+    });
+    scanSummary.value = { created: arr(res.created).length, skipped: arr(res.skipped).length, errors: scanErrors.value.length };
+    await load(); // 新建的行当场进架（刷新走既有 `load()`，迟到回包守卫同口径）
+  } catch (e) {
+    scanError.value = t('shelf.scanFailed', { message: toDisplayText((e as { message?: unknown })?.message ?? e) });
+  } finally {
+    scanning.value = false;
+  }
+}
+
 function selectTab(tab: ShelfTab): void {
   activeTab.value = tab;
   selectedId.value = null; // 两页签的选中集不重叠（本人 vs 下级），切页签就收详情，不悬浮过期选中
@@ -196,8 +235,8 @@ function selectTab(tab: ShelfTab): void {
 }
 
 /**
- * 「进入对话」（§6：owner 的 writable 入口）。本片只把应用 ID 带进工作台 URL——
- * 真正的 subject 绑定建会话等后端切片 3 落地后由工作台消费（红线：不猜 cwd 语义、不建会话）。
+ * 「进入对话」（§6：owner 的 writable 入口）：把应用 ID 带进工作台 URL（`#/workbench?app=<id>`），
+ * 工作台用它选中该应用；**这里不建会话**（红线：不猜 cwd 语义，建会话是工作台的事）。
  */
 function onEnter(): void {
   if (selected.value === null) return;
@@ -229,6 +268,14 @@ function onEnter(): void {
           :disabled="loading"
           @click="load()"
         >{{ t('shelf.reload') }}</button>
+        <!-- §8.5：扫描入口不只藏在空态——非空书架也给工具条小入口（补扫新目录） -->
+        <button
+          data-test="shelf-scan"
+          type="button"
+          class="rounded-md border border-black/20 px-2.5 py-1 text-sm hover:bg-black/5 disabled:opacity-50"
+          :disabled="scanning || loading"
+          @click="onScan"
+        >{{ scanning ? t('shelf.scanning') : t('shelf.scanToolbar') }}</button>
       </div>
       <p class="text-xs text-black/55">{{ t('shelf.intro') }}</p>
       <!-- 页签（§7）：本人书架 / 主管的下级视图。无下级时页签照出，页内给空态（入口存在性不靠猜）。 -->
@@ -258,11 +305,44 @@ function onEnter(): void {
     <p v-if="loadError" data-test="shelf-load-error" class="syserr text-sm" role="alert">
       {{ loadError }}
     </p>
-    <p
-      v-if="!loading && !loadError && apps.length === 0"
-      data-test="shelf-empty"
-      class="text-sm text-black/50"
-    >{{ t('shelf.empty') }}</p>
+    <p v-if="scanning" data-test="shelf-scanning" class="text-sm text-black/50" role="status">
+      {{ t('shelf.scanning') }}
+    </p>
+    <p v-if="scanError" data-test="shelf-scan-error" class="syserr text-sm" role="alert">
+      {{ scanError }}
+    </p>
+    <template v-if="scanSummary !== null">
+      <p data-test="shelf-scan-result" role="status" class="text-sm text-black/70">
+        {{ t('shelf.scanResult', scanSummary) }}
+      </p>
+      <!-- errors 不许藏：有错逐条上屏（dir + message 原样透传，服务端文案不译） -->
+      <ul v-if="scanErrors.length > 0" data-test="shelf-scan-errors" class="grid gap-1">
+        <li
+          v-for="(e, i) in scanErrors"
+          :key="i"
+          data-test="shelf-scan-error-item"
+          class="syserr text-xs"
+          role="alert"
+        >{{ t('shelf.scanErrorItem', e) }}</li>
+      </ul>
+    </template>
+    <!-- §8.5 空态引导：扫描磁盘并创建书架（一次性切换后的冷启动入口） -->
+    <div v-if="!loading && !loadError && apps.length === 0" data-test="shelf-empty-guide" class="grid gap-2">
+      <p
+        data-test="shelf-empty"
+        class="text-sm text-black/50"
+      >{{ t('shelf.empty') }}</p>
+      <p data-test="shelf-scan-hint" class="text-xs text-black/55">{{ t('shelf.scanHint') }}</p>
+      <div>
+        <button
+          data-test="shelf-scan-cta"
+          type="button"
+          class="rounded-md border border-black/25 bg-black/[.04] px-3 py-1.5 text-sm hover:bg-black/10 disabled:opacity-50"
+          :disabled="scanning"
+          @click="onScan"
+        >{{ scanning ? t('shelf.scanning') : t('shelf.scan') }}</button>
+      </div>
+    </div>
 
     <div v-if="activeTab === 'own' && apps.length > 0" class="flex flex-col gap-4 lg:flex-row lg:items-start">
       <!-- 左 2/3：按 kind 分组的 icon 网格（§6） -->

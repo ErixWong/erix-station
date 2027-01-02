@@ -66,7 +66,9 @@ const who = computed(() => {
 
 // ---- 路由钩子注入（store 保持 router 无关，便于单测）----
 setWorkbenchHooks({
-  onClearRoute: () => router.replace('/'),
+  // issue #1244 §8.5：「默认视图」的落点从 `/`（工作台）改为 `/workbench`——`/` 现在重定向到书架，
+  // 清路由只该抹掉 `#/session/<id>`，不该把人从工作台弹去书架。
+  onClearRoute: () => router.replace({ name: 'workbench' }),
   onDeepLinkRestored: (sid) => router.replace(`/session/${encodeURIComponent(sid)}`),
 });
 
@@ -161,7 +163,8 @@ onMounted(async () => {
   // 界面上看得见的错误行（以前是「空着像服务没起」，只有控制台知道）。准入闸（lib/workbenchGate.ts，
   // #332/#334）不在本钩子里，本钩子只改失败的可观测性，不改谁能进来。
   try {
-    await store.initWorkspace();
+    // issue #1244 §8.5：书架「进入对话」带 `?app=<id>` 进工作台——优先选中该应用（找不到回退第一个）。
+    await store.initWorkspace(typeof route.query.app === 'string' ? route.query.app : null);
   } catch (e) {
     store.pushStreamError(t('errors.workspaceLoadFailed', {
       message: toDisplayText(e instanceof Error ? e.message : e),

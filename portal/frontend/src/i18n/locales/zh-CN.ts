@@ -272,6 +272,9 @@ export const zhCN = {
     browse: '浏览会话',
     browseTitle: '浏览会话（Ctrl/⌘+K）',
     noSessions: '暂无会话',
+    // PR #1415 评审 N-3：§8.5 起创建入口只在书架 ⇒ 工作台空态必须给一条去书架的路（不是死胡同）。
+    noAppGoShelf: '还没有属于你的应用：先到应用书架扫描磁盘建架，再回来开对话。',
+    goShelf: '→ 去应用书架',
     // issue #1240：目录数 > 100 时下拉旁的一行提示（不做目录翻页）
     dirsOverflowHint: '共 {total} 个目录，仅列前 100',
     // issue #107：会话卡片内联重命名（铅笔图标按钮的 title/aria-label + 编辑框占位符；#112 改 SVG 图标）
@@ -944,6 +947,14 @@ export const zhCN = {
     subEmpty: '当前没有直属下级的应用。',
     subOwner: '下级：{name}',
     readonlySession: '只读提问会话',
+    // §8.5 一次性切换：旧 cwd 路径退役后的冷启动入口（`POST /api/applications/scan`）。
+    scan: '扫描磁盘并创建书架',
+    scanToolbar: '扫描磁盘',
+    scanning: '扫描中…',
+    scanHint: '书架是空的。扫描磁盘会把已有项目目录一次性收进来（有远端 git 的建为 project，其余建为 playground）。',
+    scanResult: '扫描完成：新建 {created} 个，跳过 {skipped} 个，错误 {errors} 个',
+    scanFailed: '扫描失败：{message}',
+    scanErrorItem: '目录 {dir}：{message}',
   },
   // 审批工作台（views/ApprovalsView.vue，issue #1244 切片 5/7，设计 §4.2/§8.1/§9.2）。
   // 权限判据全在服务端（队列只回有权的；发布队列 admin 专用）；这里只管呈现。
@@ -2829,8 +2840,8 @@ export const zhCN = {
     // 没人 catch ⇒ 失败只在控制台，界面停在「选择或新建会话」空态，用户以为服务没起。
     workspaceLoadFailed: '工作台初始化失败：{message}（可刷新重试；持续失败请联系管理员）',
     createSessionFailed: '建会话失败：{message}',
+    noApplicationSelected: '未选择应用：请先到书架选择或扫描创建应用。',
     stopFailed: '停止失败：{message}',
-    dirNameInvalid: '应用名只能用小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符。容器里已存在的应用（哪怕含其它字符）可直接在应用下拉里选中使用。',
     sendFailed: '发送失败：{message}',
     // issue #41：LLM 未绑定预检 409 → 友好指引（fde 角色可能无 /admin 权限 → 措辞兜底「联系管理员」）
     sendFailedLlmNotConfigured: '发送失败：该 FDE 未配置 LLM 上游，请到管理台 /admin 配置（无权限请联系管理员）',

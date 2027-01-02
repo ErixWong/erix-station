@@ -1,7 +1,7 @@
 // issue #332：入口拦截的**挂载级**证据（工单 §二.2「拦截之后一条都不该发」）。
 // 分工：`lib/workbenchGate.spec.ts` 钉判据算得对，`router.spec.ts` 钉守卫接对了地方，
 // **本文件钉后果**：WorkbenchView 整棵子树根本没挂载 ⇒
-// `GET /api/dirs` + `GET /api/sessions` + `GET /api/me/ports` 三趟一条都不发。
+// `GET /api/applications` + `GET /api/sessions` + `GET /api/me/ports` 三趟一条都不发。
 //
 // 为什么必须挂 App 而不是 WorkbenchView：`WorkbenchView.spec.ts` / `WorkbenchPreviewPorts.spec.ts`
 // 那两类用例是**直接 mount 视图组件**的，全局守卫压根不参与 ⇒ 它们验不到「不挂载」。
@@ -46,7 +46,7 @@ const WORKBENCH_MARKER = '[data-test="sidebar-aside"]';
 /** 用户面 host（地址栏与 `/api/site` 的 `userBaseUrl` 必须一致，守卫才认得出「这是用户面」）。 */
 const USER_ORIGIN = 'http://station.test';
 /** 工单 §二.2 点名要省下的那三趟。 */
-const WORKBENCH_FETCHES = ['/api/dirs', '/api/sessions', '/api/me/ports'];
+const WORKBENCH_FETCHES = ['/api/applications', '/api/sessions', '/api/me/ports'];
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -67,8 +67,9 @@ async function mountAppAt(initialPath: string, user: AuthUser) {
     // ⚠ `/api/me/ports` 必须以 `/api/me` 之前判（前缀包含关系）。
     if (url.startsWith('/api/me/ports')) return jsonResponse(200, { items: [] });
     if (url.startsWith('/api/me')) return jsonResponse(200, { user });
-    if (url.startsWith('/api/dirs')) {
-      return jsonResponse(200, { dirs: [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }] });
+    if (url.startsWith('/api/applications')) {
+      // B-1：`loadApplications` 只收 `owner_user_id === auth.user.id` 的行 ⇒ 桩里的目录必须属于挂载者本人
+      return jsonResponse(200, { dirs: [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0, owner_user_id: user.id }] });
     }
     // 深链的会话详情给 404 ⇒ 走 `resolveRouteSession` 的「静默回退」分支（workbench.ts:747-751）。
     // 给 200 但形状不对会踩到它未 catch 的 `session.cwd`（已另单的产品缺陷，见
@@ -137,8 +138,8 @@ describe(
 
   // ↓↓ 反空操作对照：证明上面的「0 条」不是夹具坏了（fetch 桩没接上 / 标记选错也会得到 0）。
   it('对照：第 ② 类人（admin + 有工位）访 / ⇒ 工作台挂载，三趟各 ≥1 条', async () => {
-    const { wrapper, urls, landed } = await mountAppAt('/', ADMIN_WITH_SEAT);
-    expect(await landed).toBe('/');
+    const { wrapper, urls, landed } = await mountAppAt('/workbench', ADMIN_WITH_SEAT);
+    expect(await landed).toBe('/workbench');
     expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(true);
     for (const path of WORKBENCH_FETCHES) {
       expect(countOf(urls, path), `${path} 一条都没打 ⇒ 对照失效（判据将失去意义）`).toBeGreaterThanOrEqual(1);
@@ -150,12 +151,12 @@ describe(
     // 会话详情被测试桩回 404 ⇒ `resolveRouteSession` 的静默回退会把 URL 收回 `/`（既有语义），
     // 所以这里只断言「落在工作台这一侧」（`/` 或 `/session/:id`）+ 真的挂载了，不死盯具体地址。
     await vi.waitFor(() => expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(true));
-    expect(['/', '/session/alice-session-1']).toContain(router.currentRoute.value.path);
+    expect(['/', '/workbench', '/session/alice-session-1']).toContain(router.currentRoute.value.path);
     expect(countOf(urls, '/api/me/ports')).toBeGreaterThanOrEqual(1);
   });
 
   // ---- #648：第 ④ 类人（`role='fde'` 且 `fde_name` 为 null）同样没有工位 ----
-  // 他以前能进来，代价是工单点名的那三趟：`/api/dirs` ⇒ 500 `internal`（dirs.js:57）、
+  // 他以前能进来，代价是工单点名的那三趟：`/api/applications` ⇒ 500 `internal`（dirs.js:57）、
   // `/api/sessions` ⇒ `validation_failed`（sessions.js:333）。断言形状照抄上面 ③ 类人那三条。
   it('#648 第 ④ 类人（无工位 fde）访 / ⇒ 登出到 /login，工作台不挂载，三趟各 0 条', async () => {
     const { wrapper, urls, landed } = await mountAppAt('/', SEATLESS_FDE);

@@ -38,7 +38,9 @@ const ADMIN_WITH_SEAT = {
 const FDE_NO_SEAT = {
   id: 'u2', login: 'bob', display_name: 'Bob', role: 'fde', fde_name: null, auth_source: 'local',
 } as AuthUser;
-const APPLICATIONS = [{ name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }];
+// PR #1415 评审 B-1：`loadApplications` 只收 `owner_user_id === auth.user.id` 的行（等价旧 `/api/dirs`
+// 的 actor 作用域）⇒ fetch 桩默认把行标成「属于当前挂载者」；要测「别人的公开应用」就在行里自带 owner_user_id。
+const APPLICATIONS = [{ id: 'app_demo0000000000001', name: 'demo', cwd: '~/projects/demo', running_count: 0, queued_count: 0 }];
 // issue #359 P0b：收工灯的默认夹具（已收工）。脏载荷由个别用例自己传进 mountWorkbench 第三参。
 const GIT_LIGHT_GREEN = {
   light: 'green', reason: 'synced', primary: null, cwd: '~/projects/demo',
@@ -73,6 +75,8 @@ async function mountWorkbench(
   gitLightBody: unknown = GIT_LIGHT_GREEN,
   quotaBody: unknown = { quota: null, reason: 'no_binding' },
   usageBody: unknown = { days: [], totals: { spend: 0, total_tokens: 0 } },
+  // 评审 S-2：落地路由可配。`/` 现在重定向到 `/shelf`（§8.5），拿它当工作台夹具是错位的 ⇒ 默认 `/workbench`。
+  entryPath = '/workbench',
 ) {
   const pinia = createPinia();
   setActivePinia(pinia);
@@ -84,7 +88,7 @@ async function mountWorkbench(
     if (url.startsWith('/api/me/llm-quota')) return jsonResponse(quotaBody);
     if (url.startsWith('/api/me/llm-usage')) return jsonResponse(usageBody);
     if (url.startsWith('/api/me')) return jsonResponse({ user });
-    if (url.startsWith('/api/dirs')) return jsonResponse({ dirs: applications });
+    if (url.startsWith('/api/applications')) return jsonResponse({ dirs: applications.map((a) => ({ owner_user_id: user.id, ...a })) });
     if (url.startsWith('/api/sessions')) return jsonResponse({ items: [] });
     // issue #359 P0b：收工灯（默认给"已收工"，个别用例自己换成脏载荷）
     if (url.startsWith('/api/git-light')) return jsonResponse(gitLightBody);
@@ -94,10 +98,10 @@ async function mountWorkbench(
   auth.user = user;
   auth.ready = true; // 已探测过：守卫不再打 /api/me
   const router = createAppRouter(createMemoryHistory());
-  router.push('/');
+  router.push(entryPath);
   await router.isReady();
   const wrapper = mount(WorkbenchView, { global: { plugins: [pinia, router, i18n] } });
-  await tick(); // initWorkspace（/api/dirs → loadSessions）真实落地
+  await tick(); // initWorkspace（/api/applications → loadSessions）真实落地
   return wrapper;
 }
 
@@ -173,9 +177,10 @@ describe('WorkbenchView 顶栏 · i18n（issue #101 P2）', () => {
     expect(wrapper.find('header [data-test="admin-console-link"]').exists()).toBe(false);
     expect(wrapper.findAll('header > button').at(-1)!.text()).toBe('Sign out');
     expect(wrapper.find('[role="separator"]').attributes('aria-label')).toBe('Resize sidebar');
-    // 嵌套子组件（SidebarPanel/DirSelect）同样响应（全局 locale 向子树传播）
+    // 嵌套子组件（SidebarPanel）同样响应（全局 locale 向子树传播）
     expect(wrapper.text()).toContain('＋ New session');
-    expect(wrapper.text()).toContain('＋ New application');
+    // issue #1244 §8.5：目录下拉（DirSelect）退役 ⇒ 「＋ New application」不再以任何形态回潮
+    expect(wrapper.text()).not.toContain('＋ New application');
     // 持久化 + <html lang> 同步
     expect(localStorage.getItem('locale')).toBe('en');
     expect(document.documentElement.lang).toBe('en');
@@ -226,7 +231,7 @@ describe('issue #281：onMounted 的 await 失败 ⇒ 零未捕获拒绝 + 界�
   /** 成功基线：只有 special 点名的端点允许非 2xx / 缺形状（「所有请求一律失败」那种夹具正是 CI 红灯的来源）。 */
   function defaultReply(url: string): Reply {
     if (url.startsWith('/api/me')) return { status: 200, body: { user: FDE_USER } };
-    if (url.startsWith('/api/dirs')) return { status: 200, body: { dirs: APPLICATIONS } };
+      if (url.startsWith('/api/applications')) return { status: 200, body: { dirs: APPLICATIONS.map((a) => ({ owner_user_id: 'u1', ...a })) } };
     if (url.startsWith('/api/me/ports')) return { status: 200, body: { items: [] } };
     if (/^\/api\/sessions\?/.test(url)) return { status: 200, body: { items: [] } };
     if (/\/events\/history$/.test(url)) return { status: 200, body: { events: [], next_cursor: null } };
@@ -260,10 +265,10 @@ describe('issue #281：onMounted 的 await 失败 ⇒ 零未捕获拒绝 + 界�
   const syserrTexts = (store: ReturnType<typeof useWorkbenchStore>) =>
     store.entries.filter((e) => e.kind === 'syserr').map((e) => ('text' in e ? e.text : ''));
 
-  it('initWorkspace 失败（GET /api/dirs 500）⇒ 零未捕获拒绝，且消息流里有可见错误行', async () => {
+  it('initWorkspace 失败（GET /api/applications 500）⇒ 零未捕获拒绝，且消息流里有可见错误行', async () => {
     const { wrapper, store } = await mountFailing((url) =>
       // 错误信封按契约给（`api.ts` 取 `body.error.message`，兜底才是 `请求失败（HTTP 500）`）
-      url.startsWith('/api/dirs') ? { status: 500, body: { error: { code: 'internal', message: 'db down' } } } : undefined);
+      url.startsWith('/api/applications') ? { status: 500, body: { error: { code: 'internal', message: 'db down' } } } : undefined);
     const errs = syserrTexts(store);
     expect(errs.length, '初始化失败必须落一条可见错误行（不是只进控制台）').toBeGreaterThan(0);
     expect(errs.join('\n')).toContain('工作台初始化失败');
@@ -335,7 +340,7 @@ describe('issue #281：onMounted 的 await 失败 ⇒ 零未捕获拒绝 + 界�
   it('脏失败（reject 一个非 Error 的对象）⇒ 文案过 toDisplayText，不退化成 [object Object]', async () => {
     // 信封里 message 是空串 ⇒ api 层兜底成 `请求失败（HTTP 500）`；本条钉的是兜底串也不许演脏。
     const { store } = await mountFailing((url) =>
-      url.startsWith('/api/dirs') ? { status: 500, body: { error: { code: 'internal', message: '' } } } : undefined);
+      url.startsWith('/api/applications') ? { status: 500, body: { error: { code: 'internal', message: '' } } } : undefined);
     const line = syserrTexts(store).join('\n');
     expect(line).toContain('工作台初始化失败');
     expect(line).toContain('HTTP 500');
@@ -595,7 +600,8 @@ describe('#428 换账号时的视图接线', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url.startsWith('/api/me')) return jsonResponse({ user });
-      if (url.startsWith('/api/dirs')) return jsonResponse({ dirs: APPLICATIONS });
+      // B-1：桩里的应用必须属于**当前挂载者**（否则 actor 筛行会把它筛掉）
+      if (url.startsWith('/api/applications')) return jsonResponse({ dirs: APPLICATIONS.map((a) => ({ owner_user_id: user.id, ...a })) });
       if (url.includes('/events/history')) return jsonResponse({ events: [], next_cursor: null });
       if (url.includes('/api/sessions/s1')) {
         return jsonResponse({
@@ -612,7 +618,7 @@ describe('#428 换账号时的视图接线', () => {
     auth.user = user;
     auth.ready = true;
     const router = createAppRouter(createMemoryHistory());
-    router.push('/');
+    router.push('/workbench'); // §8.5 起 `/` 是书架的重定向，工作台夹具走 `/workbench`（评审 S-2）
     await router.isReady();
     const wrapper = mount(WorkbenchView, { global: { plugins: [pinia, router, i18n] } });
     await tick();
@@ -1397,5 +1403,72 @@ describe('WorkbenchView · 顶栏窄视口换行（issue #1045）', () => {
     expect(header.className).not.toContain('overflow-hidden');
     const directButtons = Array.from(header.children).filter((c) => c.tagName === 'BUTTON');
     expect(directButtons.at(-1)?.textContent?.trim()).toMatch(/登出|Sign out/);
+  });
+});
+
+// issue #1244 §8.5：cwd 腿退役——`POST /api/sessions` 只认 subject 三键（钉字面，多一键都算红）。
+describe('§8.5 subject 绑定：新建会话请求体', () => {
+  it('createSession ⇒ POST /api/sessions 恰为 {subject_type,subject_id,mode}（无 cwd/project_id）', async () => {
+    const wrapper = await mountWorkbench();
+    void wrapper; // 本用例判据在请求体与返回的会话，不在 DOM
+    const posts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/sessions' && method === 'POST') {
+        posts.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonResponse({ session: { id: 's-subj', cwd: '~/projects/demo' } });
+      }
+      return jsonResponse({ items: [] });
+    }));
+    const store = useWorkbenchStore();
+    const session = await store.createSession();
+    expect(session?.id).toBe('s-subj');
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toEqual({ subject_type: 'application', subject_id: 'app_demo0000000000001', mode: 'writable' });
+    expect(Object.keys(posts[0]!).sort()).toEqual(['mode', 'subject_id', 'subject_type']); // 钉三键，不多不少
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 评审 S-2：`?app=<id>`（书架「进入对话」带进来的应用 ID）此前零覆盖。
+// 消费点在 `WorkbenchView.onMounted` → `store.initWorkspace(preferredApplicationId)`。
+// ---------------------------------------------------------------------------
+describe('§8.5 `?app=<id>`：书架带进来的应用 ID', () => {
+  // 两个自己的应用：第一个是 `demo`（服务端按 updated_at DESC 回，默认选中它），第二个是被 `?app=` 指定的。
+  const SECOND = { id: 'app_second00000000001', name: 'beta', cwd: '~/projects/beta', running_count: 0, queued_count: 0 };
+
+  it('?app=<命中> ⇒ applicationCwd 切到该应用（不是回退第一个）', async () => {
+    const wrapper = await mountWorkbench(FDE_USER, [...APPLICATIONS, SECOND], GIT_LIGHT_GREEN,
+      { quota: null, reason: 'no_binding' }, { days: [], totals: { spend: 0, total_tokens: 0 } },
+      '/workbench?app=app_second00000000001');
+    void wrapper;
+    const store = useWorkbenchStore();
+    expect(store.applications.map((a) => a.name), '前置自检：两个应用都在列表里').toEqual(['demo', 'beta']);
+    expect(store.applicationCwd, '?app 命中的应用必须被选中').toBe('~/projects/beta');
+    expect(store.applicationId).toBe('app_second00000000001');
+  });
+
+  it('?app=<不存在> ⇒ 回退列表第一个应用（不空态、不报错）', async () => {
+    const wrapper = await mountWorkbench(FDE_USER, [...APPLICATIONS, SECOND], GIT_LIGHT_GREEN,
+      { quota: null, reason: 'no_binding' }, { days: [], totals: { spend: 0, total_tokens: 0 } },
+      '/workbench?app=app_nope0000000000009');
+    void wrapper;
+    const store = useWorkbenchStore();
+    expect(store.applicationCwd, '找不到的 ID 不得把工作台弄成空态').toBe('~/projects/demo');
+    expect(store.noApplication).toBe(false);
+  });
+
+  it('B-1 视图侧：别人的公开应用即使排在最前也不进列表（默认选中不被抢走）', async () => {
+    // 行里自带 owner_user_id ⇒ 夹具不再覆盖成「我的」
+    const OTHERS_PUBLIC = {
+      id: 'app_public000000000003', name: 'public-by-bob', cwd: '~/projects/public-by-bob',
+      running_count: 0, queued_count: 0, owner_user_id: 'u-other',
+    };
+    const wrapper = await mountWorkbench(FDE_USER, [OTHERS_PUBLIC, ...APPLICATIONS]);
+    const store = useWorkbenchStore();
+    expect(store.applications.map((a) => a.name), '别人的公开应用不得出现在顶栏/侧栏的应用面里').toEqual(['demo']);
+    expect(store.applicationCwd).toBe('~/projects/demo');
+    expect(wrapper.text(), '别人的目录名不得出现在界面上').not.toContain('public-by-bob');
   });
 });

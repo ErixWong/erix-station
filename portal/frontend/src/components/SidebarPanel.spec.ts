@@ -134,13 +134,14 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
     expect(tree.textContent).toContain('文件树');
   });
 
-  it('固定头 shrink-0：含目录下拉（DirSelect）与「＋ 新会话」按钮', async () => {
+  it('固定头 shrink-0：目录下拉已退役（不再渲染 select），保留「＋ 新会话」按钮', async () => {
+    // issue #1244 §8.5：书架成为唯一应用入口，左上角 DirSelect 整块退役。
     const wrapper = await mountPanel({
-      applications: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      applications: [{ id: 'app_a000000000000001', name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
     });
     const { head } = paneEls(wrapper);
     expect(head.classList).toContain('shrink-0');
-    expect(head.querySelector('select')).not.toBeNull(); // DirSelect 的目录下拉
+    expect(head.querySelector('select')).toBeNull(); // 不再有目录下拉
     const newSess = Array.from(head.querySelectorAll('button')).find((b) => b.textContent?.includes('＋ 新会话'));
     expect(newSess).toBeDefined();
   });
@@ -158,20 +159,23 @@ describe('SidebarPanel · 三段布局（issue #92）', { timeout: 20_000 }, () 
     expect(list.textContent).toContain('s2');
   });
 
-  it('空态文案随列表段：「先创建应用」/「暂无会话」都在滚动段内', async () => {
-    // 无目录普通用户：「先创建应用」
+  it('空态文案随列表段：「去书架建应用」/「暂无会话」都在滚动段内', async () => {
+    // 无目录普通用户：引导 + 一条真的去书架的路（评审 N-3：§8.5 起创建入口只在书架，这里不能是死胡同）
     const w1 = await mountPanel({ noApplication: true });
     const { list: l1, head: h1 } = paneEls(w1);
-    expect(l1.textContent).toContain('先创建应用');
-    expect(h1.textContent).not.toContain('先创建应用');
+    expect(l1.textContent).toContain('先到应用书架');
+    expect(h1.textContent).not.toContain('先到应用书架');
+    const link = l1.querySelector('[data-test="sidebar-shelf-link"]')!;
+    expect(link.getAttribute('href'), '链接必须真的指向书架（hash 模式）').toBe('#/shelf');
 
     // issue #332：原本这里还钉「无目录的平台管理员 ⇒ 管理台提示 + 进入管理台链接」。
-    // 入口拦截后他到不了工作台 ⇒ 分支与文案一起删；这里改钉「有工位的人（含第 ② 类人 admin）只看到建目录引导」。
+    // 入口拦截后他到不了工作台 ⇒ 分支与文案一起删；这里改钉「有工位的人（含第 ② 类人 admin）只看到去书架的引导」。
     const w2 = await mountPanel({ noApplication: true, adminUser: true });
     const { list: l2 } = paneEls(w2);
-    expect(l2.textContent).toContain('先创建应用');
+    expect(l2.textContent).toContain('先到应用书架');
     expect(l2.textContent).not.toContain('请到管理台');
-    expect(Array.from(l2.querySelectorAll('a'))).toHaveLength(0);
+    // 评审 N-3：这里**不再**是「零链接」——唯一的链接就是去书架的那条。
+    expect(Array.from(l2.querySelectorAll('a')).map((a) => a.getAttribute('href'))).toEqual(['#/shelf']);
 
     // 有目录无会话：「暂无会话」
     const w3 = await mountPanel({
@@ -294,7 +298,7 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
     expect(meta.textContent).toBe(store.sessMeta(store.sessions[0]));
   });
 
-  it('空态文案 11px（「暂无会话」/「先创建应用」/平台管理员提示）', async () => {
+  it('空态文案 11px（「暂无会话」/「去书架建应用」/第 ② 类人同文案）', async () => {
     const w1 = await mountPanel({ applications: APPLICATION });
     const p = paneEls(w1).list.querySelector('p')!;
     expect(p.textContent).toBe('暂无会话');
@@ -302,13 +306,13 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
 
     const w2 = await mountPanel({ noApplication: true });
     const p2 = paneEls(w2).list.querySelector('p')!;
-    expect(p2.textContent).toBe('先创建应用');
+    expect(p2.textContent).toBe('还没有属于你的应用：先到应用书架扫描磁盘建架，再回来开对话。');
     expect(p2.classList).toContain('text-[11px]');
 
     // issue #332：第 ② 类人（admin 且有工位）的空态与普通 FDE 同一条文案，字号同 11px。
     const w3 = await mountPanel({ noApplication: true, adminUser: true });
     const p3 = paneEls(w3).list.querySelector('p')!;
-    expect(p3.textContent).toBe('先创建应用');
+    expect(p3.textContent).toBe('还没有属于你的应用：先到应用书架扫描磁盘建架，再回来开对话。');
     expect(p3.classList).toContain('text-[11px]');
   });
 
@@ -328,20 +332,19 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
     expect(input.classes()).toContain('border-brand');
   });
 
-  it('侧栏头控件统一 32px 高 / 7px 圆角 / 12px 字号（新会话、🔍、目录下拉、↻）', async () => {
+  it('侧栏头控件统一 32px 高 / 7px 圆角 / 12px 字号（新会话、🔍）；目录下拉与 ↻ 已退役（§8.5）', async () => {
     const wrapper = await mountPanel({ applications: APPLICATION, adminUser: true });
     const { head } = paneEls(wrapper);
-    const ctrl = (sel: string) => head.querySelector<HTMLElement>(sel)!;
     const newSess = Array.from(head.querySelectorAll('button')).find((b) => b.textContent?.includes('＋ 新会话'))!;
     expect(newSess.classList).toContain('h-8');
     expect(newSess.classList).toContain('rounded-[7px]');
     expect(newSess.classList).toContain('text-[12px]');
-    expect(ctrl('button[aria-label="浏览会话"]').classList).toContain('h-8');
-    expect(ctrl('select').classList).toContain('h-8');
-    expect(ctrl('select').classList).toContain('text-[12px]');
-    expect(ctrl('button[title="刷新应用列表与文件树"]').classList).toContain('h-8');
+    expect(head.querySelector('button[aria-label="浏览会话"]')!.classList).toContain('h-8');
+    // §8.5：DirSelect 整块退役 ⇒ 头部不再有 select / label[for=dirSel] / ↻ 刷新按钮。
+    expect(head.querySelector('select')).toBeNull();
+    expect(head.querySelector('label[for="dirSel"]')).toBeNull();
+    expect(head.querySelector('button[title="刷新应用列表与文件树"]')).toBeNull();
     expect(head.querySelector('[data-test="admin-console-link"]')).toBeNull();
-    expect(ctrl('label[for="dirSel"]').classList).toContain('text-[11px]');
   });
 });
 
@@ -385,21 +388,15 @@ describe('SidebarPanel · issue #94 会话浏览入口', () => {
 describe('SidebarPanel · i18n（issue #101 P2）', () => {
   const APPLICATION: ApplicationInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
-  it('zh-CN 基线：＋ 新会话 / 暂无会话 / 浏览会话入口 / 新建应用 modal 文案', async () => {
+  it('zh-CN 基线：＋ 新会话 / 暂无会话 / 浏览会话入口（新建应用 modal 随目录下拉退役，§8.5）', async () => {
     const wrapper = await mountPanel({ applications: APPLICATION, sessions: [] });
     expect(wrapper.text()).toContain('＋ 新会话');
     expect(wrapper.text()).toContain('暂无会话');
     expect(wrapper.get('button[aria-label="浏览会话"]').attributes('title')).toBe('浏览会话（Ctrl/⌘+K）');
-
-    await wrapper.get('select').setValue('__new__'); // 末项「＋ 新建应用」→ modal（不再内联表单）
-    await flushPromises();
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('新建应用'); // modal 标题
-    // issue #284：label 补上「下划线」并写全首尾/长度规则（旧文案只说连字符，与后端口径不符）
-    expect(wrapper.get('label[for="newDirName"]').text())
-      .toBe('应用名（小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符）');
-    expect(wrapper.get('#newDirName').attributes('placeholder')).toBe('例如 my-app');
-    expect(wrapper.findAll('form button').map((b) => b.text())).toEqual(['创建', '取消']);
+    // §8.5：旧「末项新建应用 → modal」入口已退役（新建应用 = 书架扫描）。
+    expect(wrapper.find('select').exists()).toBe(false);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('新建应用');
   });
 
   it('zh-CN 基线：管理员（第 ② 类人：有工位）空态只剩建目录引导', async () => {
@@ -411,7 +408,7 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
     expect(wrapper.find('[data-test="admin-console-link"]').exists()).toBe(false);
   });
 
-  it('切 English：侧栏（含 DirSelect 子组件）文案即时变英文', async () => {
+  it('切 English：侧栏文案即时变英文（目录下拉已移除，不再渲染 select）', async () => {
     const wrapper = await mountPanel({ applications: APPLICATION, sessions: [] });
     setLocale('en');
     await flushPromises();
@@ -419,16 +416,9 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
     expect(wrapper.text()).toContain('No sessions');
     expect(wrapper.get('button[aria-label="Browse sessions"]').attributes('title'))
       .toBe('Browse sessions (Ctrl/⌘+K)');
-    expect(wrapper.get('label[for="dirSel"]').text()).toBe('Application');
-    expect(wrapper.get('select').find('option[value="__new__"]').text()).toBe('＋ New application');
-
-    await wrapper.get('select').setValue('__new__');
-    await flushPromises();
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('New application'); // modal 标题
-    expect(wrapper.get('label[for="newDirName"]').text())
-      .toBe('Application name (lowercase letters, digits, underscores, hyphens; must not start or end with a hyphen or underscore; max 63 characters)');
-    expect(wrapper.findAll('form button').map((b) => b.text())).toEqual(['Create', 'Cancel']);
+    // §8.5：DirSelect 退役 ⇒ 侧栏不再有任何 select，也不再从侧栏弹「新建应用」modal。
+    expect(wrapper.find('select').exists()).toBe(false);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
   });
 
   it('切 English：被删掉的两句指路文案与管理台入口不会以任何形态回潮', async () => {
@@ -437,7 +427,9 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
     const wrapper = await mountPanel({ noApplication: true, adminUser: true });
     setLocale('en');
     await flushPromises();
-    expect(wrapper.text()).toContain('Create an application first');
+    // 评审 N-3：空态引导改指向书架（en 侧同口径），并带一条 `#/shelf` 的链接。
+    expect(wrapper.text()).toContain('Application Shelf');
+    expect(wrapper.get('[data-test="sidebar-shelf-link"]').attributes('href')).toBe('#/shelf');
     expect(wrapper.text()).not.toContain('Platform admin');
     expect(wrapper.text()).not.toContain('Go to admin console');
     expect(wrapper.find('[data-test="admin-console-link"]').exists()).toBe(false);
