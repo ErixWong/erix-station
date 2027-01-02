@@ -4641,7 +4641,10 @@ async function handleAdminListFdePorts(req, res, ctx, session, fdeName) {
  *      isAlignedPreviewBlockStart；**不**把 `preview_port_block_invalid` 直直透给前端，那是开户路径的码）；
  *   ② FDE 名预览域名预算（portalloc 里走 validateFdeNameForHostname）→ 400 `preview_hostname_invalid`（不降级为 warn）；
  *   ③ 目标块 == 当前块 → 200 `{changed:false}`，零写库零入队零审计；
- *   ④ 目标块有**外来**活行 → 409 `preview_port_block_taken`，**禁止**偷偷换成第一个空闲块。
+ *   ④ 目标块有**外来**活行 → 409 `preview_port_block_taken`，**禁止**偷偷换成第一个空闲块；
+ *   ⑤ 本 FDE 还有 `active|pending` 的端口 claim → 409 `port_block_has_active_claims`（B-1，PR #1408 复审：
+ *      改块的释放语句按 fde 整批扫活行，分不出 claim 建的 allocation 行，不拦就会把 claim 的
+ *      `port_allocation_id` 指向已释放行；要改块先 revoke 这些 claim）。
  * 409 的 `retryable=false`：开户路径同码是 retryable（会自动重算下一段），而改块是管理员显式指定的块，
  * 盲试同一段必败 ⇒ 要先换一个起点（口径见 portal.md §4.7a）。
  */
@@ -4672,6 +4675,10 @@ async function handleAdminMoveFdePortsBlock(req, res, ctx, session, fdeName) {
     // 这里只透传。
     if (err?.code === 'preview_port_block_taken') {
       throw new HttpError(409, 'preview_port_block_taken', String(err?.message ?? err), { en: err?.en });
+    }
+    // B-1（PR #1408 复审）：活 claim 拒改块。英文腿同样在抛点处自拼（只有那边能拼出端口列表），这里只透传。
+    if (err?.code === 'port_block_has_active_claims') {
+      throw new HttpError(409, 'port_block_has_active_claims', String(err?.message ?? err), { en: err?.en });
     }
     if (err?.code === 'preview_hostname_invalid') {
       throw new HttpError(400, 'preview_hostname_invalid', String(err?.message ?? err), { details: { field: 'fde_name' }, en: err?.en });

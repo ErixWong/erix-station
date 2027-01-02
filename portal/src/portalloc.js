@@ -68,6 +68,26 @@ export const PREVIEW_EXPOSURE = 'private';
 /** route_outbox 聚合名（schema.sql §9 注释里的 'port_allocation'）。 */
 export const PREVIEW_ROUTE_AGGREGATE = 'port_allocation';
 
+/**
+ * B-1（PR #1408 复审）：claim 建的 allocation 行与预览块行的**元组逐字相同**
+ * （`port-claims.js` 的 `ensureActiveAllocation` 写的就是 `scope='fde' / role='spare' / exposure='private'`，
+ * 即本文件的 `PREVIEW_SCOPE/PREVIEW_ROLE/PREVIEW_EXPOSURE`）⇒ **元组分不出二者**，只能反过来问
+ * 「这行是不是被一条活 claim 引用着」。本谓词就是这一问（状态取 §10.1 的「存活」口径 `active+pending`，
+ * 与 `port-claims.js` 的 `PORT_CLAIM_LIVE` 同集合）。
+ *
+ * ⚠ 依赖外层查询里的 `port_allocations`（谓词里直接引用外层表名，不需额外别名）。
+ *
+ * 取舍（评审给的两个修法里选了这个）：
+ *   - 改「让 claim 行的元组可区分」（如 `role='claim'`）要同时动 `0019` 的 port CHECK / role 白名单、
+ *     materializer 与 Traefik 读侧、以及**真机存量行**（已落的 claim 行仍是 `spare`）⇒ 迁移片，不在本片；
+ *   - 本谓词零迁移、零存量改写，且是 **fail-closed**：判据取不到（表还没建）就是 SQL 报错，
+ *     不会把 claim 行悄悄当成预览块行。
+ */
+const LIVE_CLAIM_ON_ALLOCATION_SQL = `NOT EXISTS (
+        SELECT 1 FROM application_port_claims apc
+         WHERE apc.port_allocation_id = port_allocations.id
+           AND apc.status IN ('active', 'pending'))`;
+
 /** 块尾（含）。 */
 export function previewBlockEnd(blockStart) {
   return blockStart + PREVIEW_PORT_COUNT - 1;
@@ -120,17 +140,28 @@ export function previewAllocationPlan({ fdeName, baseDomain, publicBaseUrl = nul
  * 占用判据的取数面：**全局活行**端口（`state <> 'released'`，不分 FDE / scope / role）——
  * 与迁移 0019 那条全局部分唯一索引的谓词逐字同口径；`released` 行不返回 ⇒ 号码可回收复用。
  * 只用于算候选块，不参与「是否插入」的判定（那由索引 + ON CONFLICT 决定）。
+ *
+ * ⚠ **两种口径**（B-1，PR #1408 复审；同一个函数服务两个问题，必须分开）：
+ *   - **全局占用**（不传 `fdeId`、`excludeClaimRows:false`，默认）：回答「这个号还被占着吗」。
+ *     claim 建的活行**算占用**——那号在 DB 里真的被 `port_allocations_live_global_port_key` 钉住了，
+ *     把它当空闲会让候选块落在真插入必撞 23505 的位置上（能自愈，但白烧重算次数）。
+ *   - **本 FDE 的预览块成员**（传 `fdeId` 且 `excludeClaimRows:true`）：回答「这些行是不是预览块的地」。
+ *     claim 行**不算**（`LIVE_CLAIM_ON_ALLOCATION_SQL`）——否则 `moveFdePreviewBlock` 的幂等判据
+ *     `ownPorts.length === PREVIEW_PORT_COUNT` 会被 claim 行填水（10 块 + 2 claim = 12 ⇒ 幂等判定失效，
+ *     「已是这一块」的重放会走完整搬迁），`choosePreviewBlockStart` 也会把 claim 号当成自己的块起点。
+ *   两个调用点各取所需，别顺手把 `excludeClaimRows` 也给全局占用（那会让块几何与 0019 索引打架）。
  */
-export async function listOccupiedPreviewPorts(client, { fdeId = null } = {}) {
+export async function listOccupiedPreviewPorts(client, { fdeId = null, excludeClaimRows = false } = {}) {
   const params = [PREVIEW_PORT_POOL_START, PREVIEW_PORT_POOL_END];
   let ownFilter = '';
   if (fdeId) {
     params.push(fdeId);
     ownFilter = ` AND fde_id = $3`;
   }
+  const claimFilter = excludeClaimRows ? ` AND ${LIVE_CLAIM_ON_ALLOCATION_SQL}` : '';
   const r = await client.query(
     `SELECT DISTINCT port FROM port_allocations
-      WHERE state <> 'released' AND port BETWEEN $1 AND $2${ownFilter}`,
+      WHERE state <> 'released' AND port BETWEEN $1 AND $2${claimFilter}${ownFilter}`,
     params,
   );
   return r.rows.map((row) => Number(row.port));
@@ -148,7 +179,8 @@ export async function choosePreviewBlockStart(client, { fdeId }) {
   // 两次取数**顺序**跑（不 Promise.all）：调用方传的是**事务内同一连接**，串行才能保证两次读
   // 落在同一个语句快照上，也不会与同事务里尚未完成的写入乱序。
   const occupied = await listOccupiedPreviewPorts(client);
-  const ownPorts = await listOccupiedPreviewPorts(client, { fdeId });
+  // 块几何只认「预览块的地」：claim 行不算本 FDE 的既有块（B-1，见 `listOccupiedPreviewPorts` 的口径注释）。
+  const ownPorts = await listOccupiedPreviewPorts(client, { fdeId, excludeClaimRows: true });
   const own = new Set(ownPorts);
   const foreign = occupied.filter((port) => !own.has(port));
 
@@ -409,6 +441,12 @@ export const OBSERVATION_FRESHNESS_SECONDS = 45;
  * 两个列端点（本人 / admin 面）共用同一个取数与 DTO，避免两个端点漂成两套字段。
  * 只读 ⇒ 不加事务、不取锁（列表容忍并发：读到的是「那一刻的活行」，前端每次签票前重取即可）。
  *
+ * ⚠ B-1（PR #1408 复审）：**claim 建的 allocation 行不算预览块行**（谓词与
+ * `listOccupiedPreviewPorts` 的 `excludeClaimRows` 口径同源）——否则 claim 端口会混进「我的预览端口」
+ * 列表与 `POST /api/me/ports/batch-tickets` 的默认目标（那个列表的契约是「一块 N 个预览位」，前端按此
+ * 计数），而 claim 自己的读面是 `GET /api/applications/:id/port-claims`（§10.1）。口径取舍写在
+ * `LIVE_CLAIM_ON_ALLOCATION_SQL` 的注释里。
+ *
  * 端口呈现优化·观测层 MVP（迁移 0022）：每条附 `observed`——该端口此刻容器内是否真有进程在听、
  * 在哪个目录/分支、起了多久（agentd /proc 采样随心跳落库，只读观测非管控，#246 不变式）。
  * **best-effort**：表缺失（未跑 0022 的部署）/ 读失败 ⇒ 全部 `observed:null`，列表照常。
@@ -418,7 +456,7 @@ export async function listFdePreviewPorts(clientOrPool, { fdeId }) {
   if (!fdeId) throw portsError('preview_ports_invalid_args', 'listFdePreviewPorts: fdeId required');
   const r = await clientOrPool.query(
     `SELECT ${PREVIEW_PORT_LIST_COLUMNS} FROM port_allocations
-      WHERE fde_id = $1 AND state <> 'released'
+      WHERE fde_id = $1 AND state <> 'released' AND ${LIVE_CLAIM_ON_ALLOCATION_SQL}
       ORDER BY port ASC`,
     [fdeId],
   );
@@ -607,6 +645,45 @@ export async function resolveFdeByName(clientOrPool, fdeName) {
 }
 
 /**
+ * B-1（PR #1408 复审 BLOCKER）：**有活 claim 就不允许改块**（fail-closed）。
+ *
+ * 事实链：claim 落的 allocation 行与预览块行**元组逐字相同**（`port-claims.js` 的
+ * `ensureActiveAllocation` 写的就是 `scope='fde' / role='spare' / exposure='private'` ⇒ 等于本文件的
+ * `PREVIEW_SCOPE/PREVIEW_ROLE/PREVIEW_EXPOSURE`），而改块的释放语句是
+ * `UPDATE port_allocations SET state='released' WHERE fde_id = $1 AND state <> 'released'`——
+ * **按 fde 整批扫**，不区分行是谁建的。不拦就会把 claim 的 allocation 行一并置 `released`：claim 仍
+ * `status='active'` 但 `port_allocation_id` 指向已释放行 ⇒ §10.1 跳表一致性破坏，而该应用的 Traefik
+ * 路由凭空消失（`routes.js` 的期望态只取活行）。⇒ 409 拒改块，让管理员先 revoke 这些 claim。
+ *
+ * ⚠ 本查询跑在**改块事务内**（与后面的释放语句同一个事务 / 同一语句快照），不是事务外「先查后开事务」：
+ * 后者在两步之间新落一个 claim，释放语句依旧会扫到它。
+ *
+ * @throws `port_block_has_active_claims`（409）
+ */
+async function assertNoLivePortClaims(client, { fdeId, fdeName }) {
+  const r = await client.query(
+    `SELECT id, port, status FROM application_port_claims
+      WHERE fde_id = $1 AND status IN ('active', 'pending')
+      ORDER BY port ASC`,
+    [fdeId],
+  );
+  const claims = r.rows ?? [];
+  if (claims.length === 0) return;
+  const ports = claims.map((row) => row.port).join(',');
+  throw portsError(
+    'port_block_has_active_claims',
+    `FDE ${fdeName} 还有 ${claims.length} 条存活 claim（端口：${ports}），拒绝改块：`
+    + '改块会把本 FDE 的**整批**活 allocation 行置 released（释放判据按 fde 扇，分不出预览块行与 claim 行），'
+    + '而 claim 的 `port_allocation_id` 会变成指向已释放行（§10.1 跳表一致性）：请先逐条 revoke 这些 claim 再改块',
+    null,
+    `fde ${fdeName} still has ${claims.length} live claim(s) (ports: ${ports}); the block move is refused: ` +
+    'moving releases **every** live allocation row of this FDE (the release predicate sweeps by fde, it cannot tell a preview-block row from a claim row), '
+    + 'which would leave each claim pointing at a released allocation row (§10.1 cross-table consistency). '
+    + 'Revoke those claims first, then move the block',
+  );
+}
+
+/**
  * **管理员改块 = 搬迁事务**（issue #246 交付②）。不是「追加」：
  * `ensureFdePreviewPorts` 全文件零 `UPDATE port_allocations`（insert-only），直接复用它补一段
  * 会让旧 10 条行继续活着占号、旧域名继续可访问（真机就会是 20 条活行）。所以这里
@@ -620,13 +697,15 @@ export async function resolveFdeByName(clientOrPool, fdeName) {
  * 任一步失败 ⇒ 整笔 ROLLBACK，零残留（旧行仍活、无新行、两条 outbox 都没有新行）。
  *
  * 幂等：目标块已经是本 FDE 的**整块**活行 ⇒ 直接返回 `changed:false`，**一个 SQL 写都不发**
- * （也不写审计；审计在 http 层、只在 `changed:true` 时落一行）。
+ * （也不写审计；审计在 http 层、只在 `changed:true` 时落一行）。判据里的「本 FDE 的活行」**不含 claim 行**
+ * （`excludeClaimRows:true`）——否则一个有 claim 的 FDE 会因「10 预览 + 2 claim = 12 行」而幂等判定失效。
  * 号码回收：`released` 行不占位 ⇒ 搬出去再搬回同一块能成功。
  *
  * @returns {Promise<{changed, blockStart, blockEnd, ports, releasedAllocations, revokedGrants,
  *                    inserted, routeRevisions, materializeRevision}>}
  * @throws `preview_port_block_invalid`（块起点非法）/ `preview_hostname_invalid`（FDE 名超域名预算）
  *         / `preview_port_block_taken`（块内有外来活行，或并发抢号导致插入数 ≠ 10）
+ *         / `port_block_has_active_claims`（本 FDE 还有 `active|pending` claim；B-1 fail-closed，零写）
  */
 export async function moveFdePreviewBlock(pool, config, {
   fdeId, fdeName, blockStart, log = console,
@@ -647,8 +726,12 @@ export async function moveFdePreviewBlock(pool, config, {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // ⓪ B-1（PR #1408 复审）：活 claim 一律拒绝改块。本步零写，抱错 ⇒ ROLLBACK 零残留，
+    //    **一行 allocation 也不会被释放**（测试钉的就是这条）。
+    await assertNoLivePortClaims(client, { fdeId, fdeName });
     // 两次取数串行跑（同一连接）：与 ensureFdePreviewPorts 里的候选块取数同理，保证落在同一语句快照上。
-    const ownPorts = await listOccupiedPreviewPorts(client, { fdeId });
+    // ownPorts 只数「预览块的地」（排除 claim 行，B-1）；occupied 仍是全局活行（含 claim 行——号真的被占）。
+    const ownPorts = await listOccupiedPreviewPorts(client, { fdeId, excludeClaimRows: true });
     const occupied = await listOccupiedPreviewPorts(client);
     const own = new Set(ownPorts);
 

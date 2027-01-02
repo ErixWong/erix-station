@@ -61,6 +61,10 @@ export const PORT_CLAIM_HTTP_STATUS = Object.freeze({
   // S2（PR #1408 评审）：claim 与 FDE 预览块共用 `port_allocations`（同 `(fde_id, port)` 活行唯一索引、
   // 同号池）⇒ claim **绝不复用**既有活行（否则撤销 claim 会把预览块的行置 released、挖掉一个端口位）。
   port_claim_allocation_conflict: 409,
+  // B-1（PR #1408 复审）：「本 FDE 还有 `active|pending` claim ⇒ 管理员改块被拒」。抱点在
+  // `portalloc.js` 的 `moveFdePreviewBlock`（走 `portsError` + `http.js` 重包链，不走本表），
+  // 这里登记只为「同一码在 claim 侧也查得到状态」，`claimError` 本身不会用这个码。
+  port_block_has_active_claims: 409,
   port_claim_launch_command_drift: 409,
   port_claim_application_archived: 409,
 });
@@ -167,11 +171,14 @@ async function ensureActiveAllocation(client, { fdeId, fdeName, baseDomain, publ
   if (sel.rows?.length > 0) {
     // S2（PR #1408 评审）：DO NOTHING 命中的既有活行**不是本次 claim 建的**（典型 = 该端口是 FDE 预览块
     // 成员）。复用它 ⇒ 本 claim 撤销时 `revokeClaim` 会把这行置 `released` 并撤 active preview_grants，
-    // 顺带挖掉预览块一个端口位。fail-closed：拒绝复用，换端口或先走 `moveFdePreviewBlock` 腾位。
+    // 顺带挖掉预览块一个端口位。fail-closed：拒绝复用。
+    // B-1（PR #1408 复审）：**不要建议「先移动预览块腾位」**——`moveFdePreviewBlock` 现在对本 FDE 只要
+    // 有 active/pending claim 就一律 409 `port_block_has_active_claims`（它按 fde 整批释放，分不出 claim 行），
+    // 而走到本分支的 FDE 恰恰正拿着 claim ⇒ 那条建议是死路。唯一的出路就是换端口。
     throw claimError(
       'port_claim_allocation_conflict',
-      `端口 ${port} 在 FDE ${fdeId} 已有活 allocation 行（如预览块端口），claim 不复用既有 allocation（撤销会连带释放预览位）：请换端口或先移动预览块`,
-      `port ${port} already has a live allocation row for fde ${fdeId} (e.g. a preview-block port): claims never reuse an existing allocation (revoking one would release the preview slot); pick another port or move the preview block first`,
+      `端口 ${port} 在 FDE ${fdeId} 已有活 allocation 行（如预览块端口），claim 不复用既有 allocation（撤销会连带释放预览位）：请换一个端口`,
+      `port ${port} already has a live allocation row for fde ${fdeId} (e.g. a preview-block port): claims never reuse an existing allocation (revoking one would release the preview slot); pick another port`,
     );
   }
   throw claimError(
@@ -218,10 +225,12 @@ export async function claimPort(pool, {
       throw claimError('port_claim_application_not_found', `application ${applicationId} 不存在（claim 必须挂在注册应用上）`, `application ${applicationId} does not exist`);
     }
     if (appRow.owner_user_id !== fdeId) {
+      // S-2（PR #1408 复审）：文案**不带 `appRow.owner_user_id`**——这条 403 任何登录用户对任意
+      // application id POST 就能拿到，拼上属主 uuid = 把「这个应用属于谁」当免费情报送出去（探测面）。
       throw claimError(
         'port_claim_owner_mismatch',
-        `application ${applicationId} 的 owner 是 ${appRow.owner_user_id}，不是 claim 的 fde_id=${fdeId}（§10.1 跨表一致性）`,
-        `application ${applicationId} is owned by ${appRow.owner_user_id}, not the claiming fde_id=${fdeId}`,
+        `application ${applicationId} 的 owner 不是 claim 的 fde_id=${fdeId}（§10.1 跨表一致性）`,
+        `application ${applicationId} is not owned by the claiming fde_id=${fdeId} (§10.1 cross-table consistency)`,
       );
     }
     if (appRow.status === 'archived') {
