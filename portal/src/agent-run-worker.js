@@ -105,6 +105,27 @@ export const TOOL_PARALLEL_LIMIT = 4;
 // 超过它就是「回包丢了 / 主线程忘了发」这种 bug 面：给模型一条工具错误比让 run 挂死好。
 export const TOOL_REPLY_GRACE_MS = 15_000;
 
+/**
+ * run-start 的 `resume` 判定（对齐 `runner/lib/transcript-seed.js#planTranscriptSeed` 的口径）：
+ * `store.load(key)` 投影出的 records 非空 ⇒ 走 resume。
+ *
+ * 为什么 portal 这边恒需要 true：每次起 run 前，主线程已在同一个事务里预写了
+ * `input-pending` 用户轮，所以上行到 Worker 时账本**恒非空**（rounds 占用 = 1）。不传 resume
+ * （引擎默认 false）时 run-start guard 以「已有轮次的旧本子不准 fresh start」直接拒起：
+ * 实测报 `run_id_not_fresh`（rounds=1, events=0）⇒ run 立即 failed、工具调用永不出现。
+ *
+ * 为什么不能等 guard 自己排掉伪行：Worker 侧的 store 是 IPC 代理，投影伪行身上的
+ * `PENDING_PROJECTION_MARKER` Symbol 经 structured clone 会丢 ⇒ Worker 眼里它就是一条真轮。
+ * 上游 0.44 的 resume 路径自己剥 `pending: true` 并在开轮前物化 pending 输入，所以这里
+ * 必须像 runner 一样把 resume 传进去。
+ *
+ * @param {unknown} records `store.load(storeKey)` 的返回（IPC 代理下应为数组）
+ * @returns {boolean}
+ */
+export function transcriptResumeFlag(records) {
+  return Array.isArray(records) && records.length > 0;
+}
+
 /** 结果正文（已被结果端点按 §6.4 裁到 20KiB）→ 引擎要的 `content`（字符串）。 */
 export function toToolContent(value) {
   if (typeof value === 'string') return value;
@@ -410,6 +431,11 @@ async function main() {
   // §6.5：system prompt 由平台固定，caller 只以数据身份出现在里面（裁剪后的引擎声明）。
   const systemPrompt = buildAgentSystemPrompt({ toolDeclarations: toolSurface.callerTools });
   try {
+    // resume 判定（对齐 runner 的 planTranscriptSeed）：账本非空 ⇒ resume。
+    // portal 预写的 `input-pending` 轮使账本恒非空 ⇒ 恒走 resume；load 抛错不在这里掉：
+    // 它落下面的 catch，走既有「崩溃 ⇒ failed 终态」路径，绝不静默当空账本去 fresh start。
+    const ledgerRecords = await store.load(storeKey);
+    const resume = transcriptResumeFlag(ledgerRecords);
     const result = await runToolLoop({
       provider,
       store,
@@ -419,7 +445,7 @@ async function main() {
       // 平铺的 `system` 已被引擎拒收），这是 system 的正解落点：caller 的原文一句话都不进系统段（§6.5）。
       // `wrapup: false`：引擎的收尾段会追加「只输出 {"done":true,"summary":..,"output":..} JSON」的指令，
       // 与 §6.5 第四段（终稿是给 caller 的简短自然语言摘要）直接相左；照 runner/worker.js:1627 的先例关掉。
-      config: { run: { runId: storeKey, stream: true }, input: { system: systemPrompt, wrapup: false } },
+      config: { run: { runId: storeKey, resume, stream: true }, input: { system: systemPrompt, wrapup: false } },
       tools: toolSurface.tools,
       executeTool: toolSurface.executeTool,
       signal: controller.signal,

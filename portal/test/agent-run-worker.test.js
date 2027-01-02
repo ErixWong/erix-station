@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 
-import { mapLoopEvent, toolCallDeltaPayload, createToolChannel, toToolContent, toToolErrorText, createWorkerToolSurface, createRecallBuiltin, createStoreProxyChannel, buildStoreProxy, STORE_METHODS, TOOL_PARALLEL_LIMIT, TOOL_REPLY_GRACE_MS } from '../src/agent-run-worker.js';
+import { mapLoopEvent, toolCallDeltaPayload, createToolChannel, toToolContent, toToolErrorText, createWorkerToolSurface, createRecallBuiltin, createStoreProxyChannel, buildStoreProxy, STORE_METHODS, TOOL_PARALLEL_LIMIT, TOOL_REPLY_GRACE_MS, transcriptResumeFlag } from '../src/agent-run-worker.js';
 import { buildAgentSystemPrompt, AGENT_SYSTEM_PROMPT_VERSION, RECALL_TOOL_NAME } from '../src/agent-prompt.js';
 import { runToolLoop } from 'erix-agent';
 
@@ -445,4 +445,60 @@ test('store 代理本体：requestId 单调、乱序回包按 requestId 配对�
   assert.equal(store.__requestIdFromParent, true, '主线程靠这个标记识别代理 store');
   assert.throws(() => createStoreProxyChannel({}), TypeError);
   assert.throws(() => createStoreProxyChannel({ post: null }), TypeError);
+});
+
+// ── ⑦ run-start 的 resume 判定（真机缺陷回归：e2e 发现 run 秒退 run_id_not_fresh）──────
+// portal 每次起 run 前已在同一事务里预写 input-pending 用户轮 ⇒ 上行到 Worker 的账本恒非空；
+// 不传 resume（引擎默认 false）时 run-start guard 不准 fresh start，run 立即 failed、
+// 工具调用永不出现（真机实测：rounds=1, events=0）。口径对齐 runner 的 planTranscriptSeed。
+test('transcriptResumeFlag：账本非空 ⇒ resume；空账本与非数组 ⇒ false', () => {
+  assert.equal(transcriptResumeFlag([{ round: 1, pending: true }]), true, '预写的 pending 投影轮 ⇒ 必须 resume');
+  assert.equal(transcriptResumeFlag([{ round: 1 }, { round: 2 }]), true);
+  assert.equal(transcriptResumeFlag([]), false, '空本子才走 fresh start');
+  assert.equal(transcriptResumeFlag(null), false);
+  assert.equal(transcriptResumeFlag(undefined), false);
+  assert.equal(transcriptResumeFlag({ round: 1 }), false, '非数组（IPC 形状不对）不能当非空账本');
+  assert.equal(transcriptResumeFlag('rows'), false);
+});
+
+test('真 worker_threads：非空账本 ⇒ 起 run 带 resume（不再被 guard 拒为 run_id_not_fresh）', async () => {
+  const workerPath = fileURLToPath(new URL('../src/agent-run-worker.js', import.meta.url));
+  const storeKey = 'sess-resume-leg';
+  const worker = new Worker(workerPath, {
+    // provider 形状合法但 baseUrl 指向一个没人听的端口 ⇒ 不会真调 LLM，连不上就错；
+    // 本腿只判「resume 有没有传给引擎」，不判模型回答。
+    workerData: {
+      runId: 'run-resume-leg', sessionId: storeKey, storeKey,
+      provider: { baseUrl: 'http://127.0.0.1:1', apiKey: 'sk-test', model: 'test-model' },
+      toolDeclarations: [], timeouts: {},
+    },
+    resourceLimits: { maxOldGenerationSizeMb: 256 },
+  });
+  const messages = [];
+  const storeCalls = [];
+  worker.on('message', (m) => {
+    messages.push(m);
+    if (m && m.type === 'store') {
+      storeCalls.push({ method: m.method, args: m.args });
+      // load ⇒ 返回一条非空账本（就是 portal 预写的 input-pending 投影轮）；其余方法给空。
+      const rows = m.method === 'load' || m.method === 'loadRawRows'
+        ? [{ round: 1, messages: [], pending: true }]
+        : [];
+      worker.postMessage({ type: 'store_result', requestId: m.requestId, ok: true, result: rows });
+    }
+  });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { worker.terminate().then(() => reject(new Error('worker 未在 12s 内退出（可能卡在真 LLM 调用）'))); }, 12_000);
+    worker.on('exit', () => { clearTimeout(timer); resolve(); });
+    worker.on('error', (err) => { clearTimeout(timer); reject(err); });
+  });
+
+  // ① resume 判定确实跑了：起 run 前先 load 了本 run 的 storeKey。
+  assert.ok(storeCalls.some((c) => c.method === 'load' && c.args?.[0] === storeKey),
+    `应先到账本探一次 resume（load ${storeKey}），实收 store 调用：${JSON.stringify(storeCalls.slice(0, 8))}`);
+  const blob = JSON.stringify(messages);
+  // ② 回归守卫：不再被引擎 run-start guard 拒（这是真机跑出来的错码，丢了 resume 就会重现）。
+  assert.ok(!blob.includes('run_id_not_fresh'), `resume 未生效，run-start 又被拒为 run_id_not_fresh：${blob.slice(0, 600)}`);
+  // ③ 本腿必须真的走到引擎（连不上假 provider 而终态 failed）；如果连 store 都没走就是更早就挂了。
+  assert.ok(messages.some((m) => m && m.type === 'terminal'), `应收到 terminal 上报，实收：${blob.slice(0, 400)}`);
 });
