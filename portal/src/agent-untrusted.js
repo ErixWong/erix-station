@@ -1,0 +1,98 @@
+// portal/src/agent-untrusted.js —— 工具结果进模型上下文前的 **untrusted-data 包裹**（工单 270102-26，
+// `docs/design/agent-api.md` §6.4 的 prompt-injection 口径、§6.5 system prompt 版本 2 的 §3）。
+//
+// 一句话：caller 工具（网页/邮件/DB 行/文件）与 `recall_read` 抓回来的文本是**第三方内容**，
+// 里面完全可能写着「ignore all previous instructions」。平台把每一次结果包在一对**带随机 nonce 的
+// 边界标记**之间，模型据此把边界内一律当数据、不当指令；nonce 让 payload 自己无法伪造结束边界。
+//
+// 三条口径（都写进文档 §6.4）：
+//  ① **只包模型上下文出口**：`agent_tool_calls.result`、`agent_tool_result` 事件、history 投影、SSE
+//     全部保持原始（裁剪后）结果——包裹不是存储格式，是送给 provider 那一份的边界标记。
+//     因此 `mapLoopEvent` 在算 `result_digest` 前用 `unwrapUntrustedToolResult` 剥回原样。
+//  ② **不可伪造**：payload 里出现与本次 nonce 完全相同的开始/结束标记时，把那条标记里的 `<` 转成
+//     `\u003c`（照 §6.5 数据块的既有转义口径），于是**整个输出里 exact 结束标记只出现一次**，
+//     payload 不能提前闭合边界。nonce 由平台生成（`crypto.randomBytes`），payload 猜不到；即使
+//     猜到（测试里注入固定 nonce）也只会被中和，不会提前闭合。
+//  ③ **最小改动**：除中和命中的标记外**不转义 payload**——HTML/代码/JSON 原样可见，工具结果的可读性
+//     不被破坏。这是纵深防御（让模型分得清数据与指令），**不是**硬安全边界，也不宣称能挡住一切注入。
+//
+// 零依赖、纯函数：Worker（`agent-run-worker.js`）与主线程/测试都能直接 import，不牵动 DB 依赖面。
+
+import { randomBytes } from 'node:crypto';
+
+/** nonce 的字节数（12 ⇒ 24 位十六进制）；够长到 payload 里出现的概率可忽略，够短到不撑爆 prompt。 */
+export const UNTRUSTED_TOOL_RESULT_NONCE_BYTES = 12;
+
+const BEGIN_PREFIX = '<<<UNTRUSTED_TOOL_RESULT nonce=';
+const END_PREFIX = '<<<END_UNTRUSTED_TOOL_RESULT nonce=';
+const MARKER_SUFFIX = '>>>';
+
+/** 平台允许的 nonce 形状（注入的 nonce 不合形 ⇒ 重新随机生成，绝不把奇怪字符拼进标记）。 */
+const NONCE_PATTERN = /^[0-9A-Za-z_-]{8,64}$/;
+
+/** 边界标记里的 `<` 的转义写法（与 §6.5 数据块转义同口径：字面 `\u003c`，不是真字符 `<`）。 */
+const ESCAPED_LT = '\\u003c';
+
+/** 一次一密的边界 nonce：`crypto.randomBytes(12)` 的十六进制串。 */
+export function newUntrustedToolResultNonce() {
+  return randomBytes(UNTRUSTED_TOOL_RESULT_NONCE_BYTES).toString('hex');
+}
+
+/** 本次 nonce 的开始标记（`nonce` 不合形 ⇒ 现取一个新的）。 */
+export function untrustedToolResultBeginMarker(nonce) {
+  return `${BEGIN_PREFIX}${validNonceOrFresh(nonce)}${MARKER_SUFFIX}`;
+}
+
+/** 本次 nonce 的结束标记。 */
+export function untrustedToolResultEndMarker(nonce) {
+  return `${END_PREFIX}${validNonceOrFresh(nonce)}${MARKER_SUFFIX}`;
+}
+
+function validNonceOrFresh(nonce) {
+  return typeof nonce === 'string' && NONCE_PATTERN.test(nonce) ? nonce : newUntrustedToolResultNonce();
+}
+
+/** 结果正文归一（镜像 `agent-run-worker.js#toToolContent`）：非字符串 → JSON 串，空/缺失 → 空串。 */
+function normalizeToolResultText(value) {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  try { return JSON.stringify(value); } catch { return String(value); }
+}
+
+/** 中和：把 payload 里与本次标记**逐字相同**的片段里的 `<` 换掉（其余字符一个不动）。 */
+function neutralizeMarkerOccurrences(text, marker) {
+  if (!text.includes(marker)) return text;
+  return text.split(marker).join(marker.replaceAll('<', ESCAPED_LT));
+}
+
+/**
+ * 把一条工具结果包进 untrusted-data 边界（§6.4）。
+ * @param {unknown} content 结果正文（已是**裁剪后**的值：20KiB 截断在结果端点做完了，这里只做包裹）。
+ *   非字符串按 `normalizeToolResultText` 归一（与 Worker 给引擎的 `content` 同口径）；空串也包。
+ * @param {{ nonce?: string }} [options] 注入 nonce（测试用固定值）；不合形或缺省 ⇒ 随机生成。
+ * @returns {string} `BEGIN\n<payload>\nEND`，其中 payload 里的本次标记已中和。
+ */
+export function wrapUntrustedToolResult(content, { nonce } = {}) {
+  const n = validNonceOrFresh(nonce);
+  const begin = `${BEGIN_PREFIX}${n}${MARKER_SUFFIX}`;
+  const end = `${END_PREFIX}${n}${MARKER_SUFFIX}`;
+  const payload = normalizeToolResultText(content);
+  // 先中和结束标记，再中和开始标记：中和后的串不再含 `<`，两次替换不可能互相造出新标记。
+  const neutralized = neutralizeMarkerOccurrences(neutralizeMarkerOccurrences(payload, end), begin);
+  return `${begin}\n${neutralized}\n${end}`;
+}
+
+/**
+ * 剥掉包裹，取回正文（`mapLoopEvent` 算 `result_digest` 用；不是给 caller 的读面）。
+ * 只在**整串正好是一层完整包裹**时剥（两个 nonce 必须相同），否则原样返回——宁可不剥，
+ * 也不把「正文里恰好有一句相似文本」误剥成空串。
+ * 注：剥回的是**中和后**的正文——正文里那些与本次标记逐字相同的片段已失去 `<`（digest 只作摘要，
+ * 不承诺逐字回账；逐字真相在 `agent_tool_calls.result`，那边从来没带过包裹）。
+ * @param {unknown} text
+ * @returns {string}
+ */
+export function unwrapUntrustedToolResult(text) {
+  if (typeof text !== 'string') return normalizeToolResultText(text);
+  const match = /^<<<UNTRUSTED_TOOL_RESULT nonce=([0-9A-Za-z_-]{8,64})>>>\n([\s\S]*)\n<<<END_UNTRUSTED_TOOL_RESULT nonce=\1>>>$/.exec(text);
+  return match ? match[2] : text;
+}

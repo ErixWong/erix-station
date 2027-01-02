@@ -23,6 +23,8 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { runToolLoop, createBuiltinRecallTools } from 'erix-agent';
 import { createAgentProvider } from './agent-provider.js';
 import { buildAgentSystemPrompt, RECALL_TOOL_NAME } from './agent-prompt.js';
+// §6.4（工单 270102-26）：工具结果进模型上下文前的 untrusted-data 包裹（零依赖纯函数模块）。
+import { wrapUntrustedToolResult, unwrapUntrustedToolResult, newUntrustedToolResultNonce } from './agent-untrusted.js';
 
 const init = workerData ?? {};
 const { runId, storeKey, provider: providerCfg, toolDeclarations = [] } = init;
@@ -327,9 +329,9 @@ export function createRecallBuiltin({ readLedgerRows, factory = createBuiltinRec
  * 本 run 的工具面（§6.1 白名单的唯一实现处）：caller 声明 + `recall_read`，**没有第三样**。
  * 未声明的名字走不到这里（引擎按声明发调用），但仍兜一条工具错误：一旦有 replay/装配路径递来
  * 别的名字，也绝不会静默落到 caller 中继上「当作 caller 的工具跑」。
- * @param {{ toolDeclarations?: any[], recall: {definitions: any[], executeTool: Function}, toolChannel: {executeTool: Function} }} opts
+ * @param {{ toolDeclarations?: any[], recall: {definitions: any[], executeTool: Function}, toolChannel: {executeTool: Function}, newNonce?: () => string }} opts
  */
-export function createWorkerToolSurface({ toolDeclarations, recall, toolChannel }) {
+export function createWorkerToolSurface({ toolDeclarations, recall, toolChannel, newNonce = newUntrustedToolResultNonce }) {
   const seen = new Set();
   const callerTools = [];
   for (const decl of Array.isArray(toolDeclarations) ? toolDeclarations : []) {
@@ -340,18 +342,29 @@ export function createWorkerToolSurface({ toolDeclarations, recall, toolChannel 
     callerTools.push(decl);
   }
   const tools = [...callerTools, ...((recall && recall.definitions) || [])];
+  // §6.4（工单 270102-26）：本函数是工具结果进**模型上下文**的唯一出口 ⇒ untrusted-data 包裹只加在这层。
+  // 每次调用一个独立 nonce（`newNonce` 可注入，测试用固定值，别依赖随机字面）。
+  // **成功与失败都包**：caller 的错误文本同样是第三方内容；平台自产的 `tool_not_declared` /
+  // `recall_tool_unavailable` 也一并包——最小惊讶：模型看到的边界形状恒定，不必再猜「这次为何没边界」。
+  // 包裹不落库：`agent_tool_calls.result`、`agent_tool_result` 事件、history 投影仍是原始裁剪结果
+  // （`mapLoopEvent` 在算 `result_digest` 前剥回原样）。
+  async function wrapped(run) {
+    const out = await run();
+    const base = out && typeof out === 'object' && !Array.isArray(out) ? out : { content: out };
+    return { ...base, content: wrapUntrustedToolResult(base.content, { nonce: newNonce() }) };
+  }
   async function executeTool(req) {
     const name = req?.name;
     if (name === RECALL_TOOL_NAME) {
       if (!recall || typeof recall.executeTool !== 'function') {
-        return { content: recallErrorContent('recall_tool_unavailable', 'recall_read is not wired'), success: false };
+        return wrapped(async () => ({ content: recallErrorContent('recall_tool_unavailable', 'recall_read is not wired'), success: false }));
       }
-      return recall.executeTool(req);
+      return wrapped(() => recall.executeTool(req));
     }
     if (!seen.has(name)) {
-      return { content: recallErrorContent('tool_not_declared', `tool ${String(name)} is not on this run's tool surface`), success: false };
+      return wrapped(async () => ({ content: recallErrorContent('tool_not_declared', `tool ${String(name)} is not on this run's tool surface`), success: false }));
     }
-    return toolChannel.executeTool(req);
+    return wrapped(() => toolChannel.executeTool(req));
   }
   return { tools, executeTool, callerTools };
 }
@@ -393,7 +406,9 @@ export function mapLoopEvent(event, meta = {}) {
         tool_call_id: tr.tool_use_id ?? null,
         round: event.round,
         name: null,
-        result_digest: String(tr.content ?? '').slice(0, 500),
+        // 模型出口带 untrusted-data 包裹（§6.4，270102-26）；事件/DB 侧剥回原样——digest 是**结果事实**的
+        // 摘要，不是「模型看到的那串字符」的摘要（包裹不进任何存储/API 读面）。
+        result_digest: unwrapUntrustedToolResult(String(tr.content ?? '')).slice(0, 500),
         // 引擎 0.20.0+：耗时事实从块顶层搬进 `erix.durationMs`（顶层 `duration` 已退役）；缺 ⇒ null（不是 0）。
         duration_ms: Number.isFinite(tr.erix?.durationMs) ? tr.erix.durationMs : null,
         ok: tr.is_error !== true,
